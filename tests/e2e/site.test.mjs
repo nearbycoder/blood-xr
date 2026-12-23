@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test, { before } from 'node:test';
-import { build } from '../../tools/build.mjs';
 import { assemble, serveSite } from '../../tools/site.mjs';
 import { open } from './browser.mjs';
 
@@ -12,7 +11,6 @@ const page = (path) => readFileSync(join(SITE, path, 'index.html'), 'utf8');
 
 before(() => {
   mkdirSync('dist/shots', { recursive: true });
-  if (!existsSync('dist/hello.wasm')) build('hello');
   assemble();
 });
 
@@ -35,6 +33,16 @@ test('no page loads anything from elsewhere', () => {
     assert.deepEqual(loads.map((m) => m[0]), []);
   }
   assert.doesNotMatch(readFileSync(join(SITE, 'site/site.css'), 'utf8'), /https?:/);
+});
+
+test('nothing on the site can be edited live', () => {
+  assert.ok(!existsSync(join(SITE, 'host/live')));
+  for (const file of readdirSync(SITE, { recursive: true })) {
+    if (file.endsWith('.html')) assert.doesNotMatch(readFileSync(join(SITE, file), 'utf8'), /bxr-live/, file);
+    if (!file.endsWith('.wasm') || !file.startsWith('dist')) continue;
+    const exported = WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(join(SITE, file)))).map((e) => e.name);
+    assert.deepEqual(exported.filter((name) => /command|snapshot|resume|reply/.test(name)), [], file);
+  }
 });
 
 test('Blood shown on the site is copied from code that compiles', () => {

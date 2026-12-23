@@ -1,6 +1,6 @@
 // Puts the website together in dist/site, laid out for GitHub Pages under /blood-xr/.
 //
-//   node tools/site.mjs             build the worlds that aren't built yet, then the site
+//   node tools/site.mjs             build every world for publishing, then the site
 //   node tools/site.mjs --serve     and serve it the way GitHub Pages does
 //   node tools/site.mjs --pictures  retake the posters and the social card first (needs Chrome)
 //
@@ -11,7 +11,7 @@ import { createServer } from 'node:http';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { build } from './build.mjs';
+import { publish } from './live/publish.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'dist/site');
@@ -68,27 +68,39 @@ export function fill(html, worlds, up) {
 }
 
 export const allWorlds = () => JSON.parse(readFileSync(join(root, 'site/worlds.json'), 'utf8'));
-const built = (w) => existsSync(join(root, `dist/${w.id}.wasm`)) && existsSync(join(root, `demos/${w.id}/index.html`));
 
+/** Builds a world into the site, without the exports that let an agent change it. */
+function published({ id }) {
+  if (!existsSync(join(root, `demos/${id}/index.html`))) return false;
+  try {
+    publish(id, join(out, `dist/${id}.wasm`));
+    return true;
+  } catch {
+    // `blood` has said why. One world that doesn't compile shouldn't take the site down with it.
+    console.error(`${id}: build failed, so the site leaves it out`);
+    return false;
+  }
+}
+
+/** Writes dist/site and returns the worlds that are in it. */
 export function assemble() {
-  const worlds = allWorlds().filter(built);
-  if (!worlds.length) throw new Error('No world is built. Run node tools/build.mjs first.');
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, 'dist'), { recursive: true });
+  const worlds = allWorlds().filter(published);
+  if (!worlds.length) throw new Error('No world could be built, so there is no site.');
   const copy = (path, keep = () => true) => cpSync(join(root, path), join(out, path), { recursive: true, filter: (from) => keep(relative(root, from)) });
   const page = (from, to, change = (html) => html) => {
     mkdirSync(join(out, to, '..'), { recursive: true });
     writeFileSync(join(out, to), change(readFileSync(join(root, from), 'utf8')));
   };
 
-  copy('host', (path) => !path.endsWith('.test.mjs') && !path.endsWith('.md'));
+  copy('host', (path) => !path.endsWith('.test.mjs') && !path.endsWith('.md') && path !== 'host/live');
   copy('assets/icon.svg');
   copy('assets/brand');
   copy('assets/font', (path) => !/\.(ttf|md)$/.test(path));
   copy('LICENSE');
   copy('site', (path) => !/\.html$|worlds\.json$/.test(path) && !PAGES.includes(path.slice('site/'.length)));
   for (const w of worlds) {
-    copy(`dist/${w.id}.wasm`);
     copy(`demos/${w.id}`, (path) => !/\.(blood|mjs|lock|md)$/.test(path));
   }
 
@@ -140,7 +152,7 @@ export function serveSite(port = 0) {
 }
 
 /** Retakes site/posters and the social card from the worlds themselves. */
-async function pictures() {
+async function pictures(worlds) {
   const { chromium } = await import('playwright-core');
   const { server, port } = await serveSite();
   const browser = await chromium.launch({ channel: 'chrome' });
@@ -157,16 +169,16 @@ async function pictures() {
     writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
     console.log(path);
   };
-  for (const w of allWorlds().filter(built)) {
+  for (const w of worlds) {
     await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
     await page.addStyleTag({ content: 'body > :not(canvas, blood-xr) { display: none !important }' });
     await page.waitForTimeout(w.pictureAfter ?? 4000);
     await save(`site/posters/${w.id}.webp`, 'image/webp', 0.8);
   }
-  assemble();
+  worlds = assemble();
   await page.setViewportSize({ width: 1200, height: 630 });
   await page.goto(`http://localhost:${port}/blood-xr/`);
-  await page.setContent(fill(readFileSync(join(root, 'site/card.html'), 'utf8'), allWorlds().filter(built), ''), { waitUntil: 'networkidle' });
+  await page.setContent(fill(readFileSync(join(root, 'site/card.html'), 'utf8'), worlds, ''), { waitUntil: 'networkidle' });
   await page.evaluate(() => document.fonts.ready);
   await save('assets/brand/card.png', 'image/png');
   await browser.close();
@@ -175,17 +187,12 @@ async function pictures() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const wants = (flag) => process.argv.includes(flag);
-  for (const name of readdirSync(join(root, 'demos'))) {
-    if (!allWorlds().some((w) => w.id === name) || existsSync(join(root, `dist/${name}.wasm`))) continue;
-    // One world that doesn't compile shouldn't take the site down with it; it just isn't shown.
-    try { build(name); } catch { console.error(`${name}: build failed, so the site leaves it out`); }
-  }
-  assemble();
+  let worlds = assemble();
   if (wants('--pictures')) {
-    await pictures();
-    assemble();
+    await pictures(worlds);
+    worlds = assemble();
   }
-  console.log(`dist/site: ${allWorlds().filter(built).map((w) => w.id).join(', ')}`);
+  console.log(`dist/site: ${worlds.map((w) => w.id).join(', ')}`);
   if (wants('--serve')) {
     const { port } = await serveSite(8081);
     console.log(`http://localhost:${port}/blood-xr/`);
