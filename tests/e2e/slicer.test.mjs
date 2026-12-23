@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
+import { decode } from '../../tools/songs/score.mjs';
 import { open } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -170,13 +171,15 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
   assert.ok(heard[abi.SND_SLICE] > 80, `cut ${heard[abi.SND_SLICE]}`);
   assert.ok(best > 8000, `scored ${best}`);
 
-  // Shapes are due on sixteenths where the recording has something to hear.
-  const off = lands.map((b) => Math.abs(b * 4 - Math.round(b * 4)) / 4).sort((a, b) => a - b);
-  const silent = lands.filter((b) => song.hits[Math.round(b * 4)] === '0' && song.notes[Math.round(b * 4)] === '.');
+  // Project observed depth back to the cutting plane on the host audio clock.
+  // The mouse uses the single-hand chart, including unquantised attacks.
+  const arrivals = decode(song.score, 1, true).map(n => n.ms);
+  const off = lands.map(b => Math.min(...arrivals.map(ms =>
+    Math.abs((song.offset + b * 60 / song.bpm) * 1000 - ms)))).sort((a, b) => a - b);
   assert.ok(off.length > 80, `saw ${off.length}`);
-  assert.ok(off[Math.floor(off.length * 0.9)] < 0.07, `90% land within ${off[Math.floor(off.length * 0.9)]} beats`);
-  assert.ok(silent.length < lands.length * 0.1, `${silent.length} of ${lands.length} land on nothing`);
-  t.diagnostic(`cut ${heard[abi.SND_SLICE]}, scored ${best}, 90% within ${off[Math.floor(off.length * 0.9)].toFixed(3)} beats`);
+  const p90 = off[Math.floor(off.length * 0.9)];
+  assert.ok(p90 < 30, `90% land within ${p90} ms`);
+  t.diagnostic(`cut ${heard[abi.SND_SLICE]}, scored ${best}, 90% within ${p90.toFixed(1)} ms`);
 
   // Another round starts from the result.
   await page.keyboard.press('Space');

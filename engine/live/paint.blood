@@ -2,7 +2,7 @@
 ///
 /// A vertex has no colour of its own, so the surface becomes a thing by itself: its triangles leave the
 /// mesh for a new entity that hangs on the old one and has another colour. They keep their texture
-/// coordinates, so light that was baked for them stays. It costs one more draw for each painted surface
+/// coordinates, so light that was baked for them stays, unless it is in the same picture as their colour. It costs one more draw for each painted surface
 /// and no more triangles or pixels.
 namespace bxr.live
 
@@ -46,7 +46,7 @@ fn Live.paint(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
     let point = vec3(v.get_view("point") ?? fail Fault { text: "paint needs a \"point\" [x, y, z] on the surface, in the world, such as the \"point\" that pick gives." }, "point")?
     if v.get_view("color") is .None && v.get_view("material") is .None { fail Fault { text: "paint needs a \"color\", or a \"material\"." } }
     // It was painted before, or it is all one surface.
-    let done: Option<CutOut> = if l.patch_of(e) { .None } else { l.cut_out(mut w, e, point, v.get_view("material") is .None)? }
+    let done: Option<CutOut> = if l.patch_of(e) { .None } else { l.cut_out(mut w, e, point)? }
     let target = match done { .Some(c) => c.e, .None => e }
     let fresh = match done { .Some(c) => c.fresh, .None => false }
     let before = look(w, target)
@@ -90,8 +90,15 @@ priv fn Live.coat(mut l: Live, mut w: bxr.World, e: bxr.Entity, v: std.json.Valu
         w.set_material(e, id)
         w.set_color(e, 0x00ff_ffff | (w.color(e) & 0xff00_0000))
     }
-    if v.get_view("color") is .Some(c) { return l.recolour(mut w, e, colour(c, "color")?)? }
-    ""
+    let .Some(c) = v.get_view("color") else { return "" }
+    let want = colour(c, "color")?
+    if !in_picture(w.material_at(w.material_of(e))) { return l.recolour(mut w, e, want)? }
+    // Someone is waiting for a blue wall, and undo brings the picture back.
+    let plain = l.material_like(mut w, bxr.Material { roughness: 0.7 })?
+    w.set_material(e, plain)
+    w.set_color(e, 0x00ff_ffff | (w.color(e) & 0xff00_0000))
+    let _ = l.recolour(mut w, e, want)?
+    "This surface had a picture, which the paint now covers, with any shadows baked into it. To keep those, the picture's file has to change in the source."
 }
 
 @derive(Copy)
@@ -99,12 +106,9 @@ struct CutOut { e: bxr.Entity, area: f32, triangles: u64, fresh: bool }
 
 /// Makes the surface at `point` an entity. None if that is all there is to the thing.
 fn Live.cut_out(
-    mut l: Live, mut w: bxr.World, e: bxr.Entity, point: math.Vec3, keeps_material: bool,
+    mut l: Live, mut w: bxr.World, e: bxr.Entity, point: math.Vec3,
 ) -> Option<CutOut> fails { Fault } {
     let m = w.material_at(w.material_of(e))
-    if keeps_material && in_picture(m) {
-        fail Fault { text: "The colour of this surface is in a picture (texture ${m.texture} of ${material_label(w, w.material_of(e))}), not in the material, so paint can't change it alone. To cover the picture, and any light baked into it, give a \"material\" such as {\"color\": \"blue\", \"roughness\": 0.6}. To keep the picture's light, its file has to change in the source." }
-    }
     // These bend the mesh as it is drawn, so a point in the world says nothing about its triangles.
     if (m.flags & (bxr.abi.MATF_TUBE | bxr.abi.MATF_MORPH)) != 0 { return .None }
     let whole = w.mesh_of(e)

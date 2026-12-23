@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { install } from '../fakes/kit.mjs';
 import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
-import { person, SPOTS } from './live-panel-kit.mjs';
+import { item, person, SPOTS } from './live-panel-kit.mjs';
 
 const skip = process.platform === 'win32' && 'the stand-ins are shell scripts';
 
@@ -157,27 +157,22 @@ test('a voice is chosen on the panel in the headset', { skip, timeout: 90_000 },
     await me.press('left', 'y-button', 60);
     await me.frames(20);
   });
-  await press(SPOTS.commands);
-  await page.evaluate(() => me.frames(20));
-  const item = (n, i) => {
-    const rows = Math.ceil(n / 2), high = 0.032 + 0.034 + 0.0133 + rows * 0.040 + 0.009 * (rows + 1);
-    return [i === n - 1 && n % 2 ? 0 : i % 2 ? 0.0845 : -0.0845, -high / 2 + 0.036 + (rows - 1 - Math.floor(i / 2)) * 0.049];
-  };
-  // Bigger, Smaller, Take it away, What is this?, Yes, No, spin, Voice.
-  await press(item(8, 7));
+  // Each voice has a line about it.
+  const voice = (i) => item(7, i, 1, [0, 1, 2]);
+  await press(SPOTS.voice);
   await page.evaluate(() => me.frames(20));
   // Scarlet, Graves, Countess, Marrow, Droplet, the pace, Don't speak.
-  await press(item(7, 3));
+  await press(voice(3));
   await pitch('marrow');
   assert.equal(await page.evaluate(() => app.live.state.voice), 'marrow');
   await page.evaluate(() => me.frames(20));
-  await press(item(7, 5));
+  await press(voice(5));
   await page.waitForFunction(() => app.live.state.speed === 1.25);
   await page.evaluate(() => me.frames(20));
-  await press(item(7, 6));
+  await press(voice(6));
   await page.waitForFunction(() => app.live.muted === true);
   await page.evaluate(() => me.frames(20));
-  await press(item(7, 6));
+  await press(voice(6));
   await page.waitForFunction(() => app.live.muted === false);
   // In a headset every answer is read, however the question came.
   await agent.call('say', { text: 'This is read to you.' });
