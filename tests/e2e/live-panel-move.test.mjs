@@ -256,7 +256,7 @@ test('a list with a chosen one and small print, and approving everything', { tim
   await page.evaluate(() => me.frames(10));
   await press(SPOTS.commands);
   await page.evaluate(() => me.frames(10));
-  const n = 8;
+  const n = 9;
   await png('commands');
   await press(item(n, 6, 1, [3]));
   await page.evaluate(() => me.frames(10));
