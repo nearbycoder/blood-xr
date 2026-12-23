@@ -1,0 +1,127 @@
+/// Reaching and looking. A bone or a gaze points along -Z, with +Y up, like a headset's view.
+/// Bad input, such as a hand that lost tracking, gives a sane pose and never a NaN.
+namespace bxr.anim
+
+/// The rotation that points -Z along `forward`, with +Y as close to `up` as it can be.
+pub fn look_rotation(forward: math.Vec3, up: math.Vec3) -> math.Quat {
+    let back = match forward.neg().try_normalize() { .Some(v) => v, .None => return math.Quat.IDENTITY }
+    let right = side(up, back)
+    basis(right, back.cross(right), back)
+}
+
+/// A unit vector square to `back` and `up`, or to any other axis when those two line up.
+priv fn side(up: math.Vec3, back: math.Vec3) -> math.Vec3 {
+    let r = up.normalize_or_zero().cross(back)
+    if r.length_sq() > 0.00001 { return r.normalize_or_zero() }
+    let spare = if back.x.abs() < 0.8 { math.Vec3.X } else { math.Vec3.Z }
+    spare.cross(back).normalize_or_zero()
+}
+
+priv fn basis(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    // Divides by the largest component, so it is accurate at every angle.
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + trace)
+    } else if x.x > y.y && x.x > z.z {
+        math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y)
+    } else if y.y > z.z {
+        math.Quat.from_xyzw(x.y + y.x, 1.0 + y.y - x.x - z.z, y.z + z.y, z.x - x.z)
+    } else {
+        math.Quat.from_xyzw(z.x + x.z, y.z + z.y, 1.0 + z.z - x.x - y.y, x.y - y.x)
+    }
+    q.normalize_or_identity()
+}
+
+/// Turns from `rest` to look at a point, no further than `max_yaw` sideways and `max_pitch` up or
+/// down. Damp the result for eyes and heads that follow people.
+pub fn look_at(rest: math.Quat, from: math.Vec3, target: math.Vec3, max_yaw: f32, max_pitch: f32) -> math.Quat {
+    let home = rest.normalize_or_identity()
+    let to = home.conjugate().mul_vec3(target.sub(from)).normalize_or_zero()
+    if to.length_sq() < 0.5 { return home }
+    let flat = std.f32.hypot(to.x, to.z)
+    // Straight up or down has no yaw.
+    let yaw = if flat < 0.00001 { 0.0 } else { std.f32.atan2(-to.x, -to.z) }
+    let pitch = std.f32.atan2(to.y, flat)
+    let y = std.f32.clamp(yaw, -max_yaw.abs(), max_yaw.abs())
+    let p = std.f32.clamp(pitch, -max_pitch.abs(), max_pitch.abs())
+    home.mul(math.Quat.from_rotation_y(y)).mul(math.Quat.from_rotation_x(p))
+}
+
+/// Two bones from `root` through `joint` to `end`.
+@derive(Copy)
+pub struct Limb {
+    pub root: math.Vec3
+    pub joint: math.Vec3
+    pub end: math.Vec3
+    /// Each bone's -Z runs along it and its +Y faces the way the joint bends.
+    pub upper: math.Quat
+    pub lower: math.Quat
+    /// False when the target was out of range. `end` is then as close as the bones allow.
+    pub reached: bool
+}
+
+/// Bends two bones of the given lengths so that the end meets `target`. The joint bends toward
+/// `bend`, a direction such as down and back for an elbow.
+pub fn two_bone(root: math.Vec3, target: math.Vec3, bend: math.Vec3, upper: f32, lower: f32) -> Limb {
+    let start = if root.is_finite() { root } else { math.Vec3.ZERO }
+    let a = if upper > 0.0001 { upper } else { 0.0001 }
+    let b = if lower > 0.0001 { lower } else { 0.0001 }
+    let gap = target.sub(start)
+    let wanted = if gap.is_finite() { gap.length() } else { 0.0 }
+    let near = (a - b).abs()
+    let far = a + b
+    let along = gap.try_normalize() ?? (bend.neg().try_normalize() ?? math.Vec3.NEG_Y)
+    let d = std.f32.clamp(wanted, std.f32.max(near, 0.0001), far)
+    // Distance along the line to the point under the joint, then the joint's height above it.
+    let x = std.f32.clamp((a * a - b * b + d * d) / (2.0 * d), -a, a)
+    let h = std.f32.sqrt(std.f32.max(0.0, a * a - x * x))
+    let out = away(bend, along)
+    let joint = start.add(along.scale(x)).add(out.scale(h))
+    let end = start.add(along.scale(d))
+    Limb {
+        root: start
+        joint
+        end
+        upper: look_rotation(joint.sub(start), out)
+        lower: look_rotation(end.sub(joint), out)
+        reached: gap.is_finite() && wanted <= far + 0.0001 && wanted >= near - 0.0001
+    }
+}
+
+/// The unit part of `v` square to `axis`.
+priv fn away(v: math.Vec3, axis: math.Vec3) -> math.Vec3 {
+    let unit = v.normalize_or_zero()
+    let flat = unit.sub(axis.scale(unit.dot(axis)))
+    if flat.length_sq() > 0.00001 { return flat.normalize_or_zero() }
+    let spare = if axis.y.abs() < 0.8 { math.Vec3.NEG_Y } else { math.Vec3.Z }
+    spare.sub(axis.scale(spare.dot(axis))).normalize_or_zero()
+}
+
+/// Sizes in metres, for an adult of average height.
+@derive(Copy)
+pub struct Build {
+    /// From between the eyes to the middle of the shoulders, in the body's own space.
+    pub neck: math.Vec3 = math.Vec3 { x: 0.0, y: -0.24, z: 0.08 }
+    pub half_shoulders: f32 = 0.18
+    pub upper_arm: f32 = 0.29
+    pub forearm: f32 = 0.27
+}
+
+/// Guesses an arm from the head and one hand. `hand` is 0 for left and 1 for right, and `wrist`
+/// is where the arm should end. Bodies turn slower than heads, so pass a damped `body` heading.
+pub fn arm(head: math.Vec3, body: math.Quat, wrist: math.Vec3, hand: u32, build: Build) -> Limb {
+    let out: f32 = if hand == 0 { -1.0 } else { 1.0 }
+    let shoulder = head.add(body.mul_vec3(build.neck.add(math.Vec3.X.scale(out * build.half_shoulders))))
+    let elbow = body.mul_vec3(math.Vec3.new(out * 0.45, -1.0, 0.35))
+    two_bone(shoulder, wrist, elbow, build.upper_arm, build.forearm)
+}
+
+/// The way a head faces, with nodding and tilting removed. It holds when looking straight down.
+pub fn heading(head: math.Quat) -> math.Quat {
+    let f = head.mul_vec3(math.Vec3.NEG_Z)
+    let u = head.mul_vec3(math.Vec3.Y)
+    // Looking down, the top of the head points forward; looking up, it points back.
+    let lean = f.y.abs()
+    let flat = f.scale(1.0 - lean).add(u.scale(if f.y < 0.0 { lean } else { -lean }))
+    look_rotation(math.Vec3.new(flat.x, 0.0, flat.z), math.Vec3.Y)
+}

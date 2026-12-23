@@ -1,0 +1,141 @@
+namespace bxr.anim
+
+fn close(a: f32, b: f32, slack: f32) -> bool { (a - b).abs() <= slack }
+
+test "damping covers the same ground however time is sliced" {
+    let once = damp(3.0, 10.0, 8.0, 1.0 / 45.0)
+    let twice = damp(damp(3.0, 10.0, 8.0, 1.0 / 90.0), 10.0, 8.0, 1.0 / 90.0)
+    assert close(once, twice, 0.00001)
+    let from = math.Quat.from_rotation_y(-0.4)
+    let to = math.Quat.from_euler(.Yxz, 1.9, 0.8, -0.3)
+    let a = damp_quat(from, to, 8.0, 1.0 / 45.0)
+    let b = damp_quat(damp_quat(from, to, 8.0, 1.0 / 90.0), to, 8.0, 1.0 / 90.0)
+    assert a.dot(b).abs() > 0.999999
+}
+
+test "springs of every feel settle, even in steps of a tenth of a second" {
+    let target = math.Quat.from_euler(.Yxz, 2.5, 0.7, -1.0)
+    for hz in [0.5f32, 3.0, 12.0, 60.0] {
+        for damping in [0.2f32, 0.7, 1.0, 3.0] {
+            let feel = Feel { hz, damping }
+            let s = Spring { velocity: 40.0, feel }
+            let q = SpringQuat { velocity: math.Vec3.new(9.0, -30.0, 5.0), feel }
+            // The most an undamped spring could swing with this start.
+            let limit = 1.0 + std.f32.hypot(5.0, 40.0 / (hz * std.f32.TAU))
+            for _ in 0..600u64 {
+                assert (s.step(5.0, 0.1) - 5.0).abs() <= limit
+                assert q.step(target, 0.1).is_finite()
+            }
+            assert close(s.value, 5.0, 0.001)
+            assert close(s.velocity, 0.0, 0.01)
+            assert q.value.dot(target).abs() > 0.9999
+        }
+    }
+}
+
+test "one long spring step equals many short ones" {
+    for damping in [0.3f32, 1.0, 2.5] {
+        let feel = Feel { hz: 2.0, damping }
+        let one = Spring3 { velocity: math.Vec3.new(3.0, 0.0, -8.0), feel }
+        let many = one
+        let goal = math.Vec3.new(1.0, -2.0, 0.5)
+        let _ = one.step(goal, 0.1)
+        for _ in 0..10u64 { let _ = many.step(goal, 0.01) }
+        assert one.value.distance(many.value) < 0.0001
+        assert one.velocity.distance(many.velocity) < 0.001
+    }
+}
+
+test "a critically damped spring never overshoots" {
+    let s = Spring {}
+    for _ in 0..200u64 { assert s.step(1.0, 1.0 / 72.0) <= 1.00001 }
+}
+
+test "easing curves meet their ends and don't jump" {
+    let kinds: Vec<Ease> = [
+        .Linear, .InQuad, .OutQuad, .InOutQuad, .InCubic, .OutCubic, .InOutCubic, .InSine, .OutSine,
+        .InOutSine, .InExpo, .OutExpo, .InBack, .OutBack, .OutElastic, .OutBounce,
+    ]
+    for k in kinds {
+        let last: f32 = 0.0
+        for i in 0..1001u64 {
+            let v = ease(k, i.to_f32() / 1000.0)
+            assert (v - last).abs() < 0.03
+            last = v
+        }
+        assert last == 1.0
+    }
+}
+
+test "a retargeted tween carries on from where it is" {
+    let t = Tween { from: 0.0, to: 10.0, seconds: 1.0, delay: 0.5, ease: .Linear }
+    assert t.step(0.4) == 0.0
+    assert close(t.step(0.6), 5.0, 0.0001)
+    t.retarget(-5.0)
+    assert close(t.value(), 5.0, 0.0001)
+    assert t.step(2.0) == -5.0
+    assert t.done()
+}
+
+test "every clip of a timeline starts exactly once per pass" {
+    let t = Timeline { looped: true }
+    let first = t.then(0.3, .Linear)
+    let second = t.then(0.7, .Linear)
+    let a: u32 = 0
+    let b: u32 = 0
+    // Stops at 9.9 seconds, inside the tenth pass.
+    for _ in 0..99u64 {
+        t.step(0.1)
+        if t.started(first) { a += 1 }
+        if t.started(second) { b += 1 }
+    }
+    assert a == 10
+    assert b == 10
+}
+
+test "shake stays in its range and stops" {
+    let s = Shake {}
+    s.hit(0.7)
+    s.hit(0.7)
+    for _ in 0..60u64 {
+        s.step(1.0 / 90.0)
+        let o = s.offset(0.05).abs()
+        assert o.x <= 0.05 && o.y <= 0.05 && o.z <= 0.05
+    }
+    s.step(1.0)
+    assert s.offset(0.05) == math.Vec3.ZERO
+}
+
+test "random numbers repeat for a seed and fill their range evenly" {
+    let a = Rng.new(9)
+    let b = Rng.new(9)
+    let c = Rng.new(10)
+    let same: u32 = 0
+    let bins: [u32; 8] = [0; 8]
+    let mean = math.Vec3.ZERO
+    for _ in 0..8000u64 {
+        let x = a.next()
+        assert x == b.next()
+        if x == c.next() { same += 1 }
+        let k = c.below(8).to_u64()
+        bins[k] = bins[k] + 1
+        let p = c.in_sphere()
+        assert p.length() <= 1.00001
+        mean = mean.add(p.scale(1.0 / 8000.0))
+    }
+    assert same < 3
+    assert mean.length() < 0.03
+    for n in bins { assert n > 850 && n < 1150 }
+}
+
+test "a shuffle keeps every item" {
+    let items: Vec<u32> = []
+    for i in 0..100u32 { items.push(i) }
+    let r = Rng.new(4)
+    r.shuffle(mut items)
+    let moved: u32 = 0
+    for i in 0..100u64 { if items[i].to_u64() != i { moved += 1 } }
+    assert moved > 80
+    items.sort()
+    for i in 0..100u64 { assert items[i].to_u64() == i }
+}

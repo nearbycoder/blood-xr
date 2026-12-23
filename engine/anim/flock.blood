@@ -1,0 +1,481 @@
+/// Thousands of birds that move as one, in the manner of a starling murmuration.
+///
+/// Each bird steers by a bounded number of those around it, so the cost per bird stays level when
+/// the flock bunches up. Birds are kept in parallel arrays, sorted into a grid once per step and
+/// processed four at a time.
+namespace bxr.anim
+
+/// Something birds react to, such as a hand. `pull` is metres per second squared at the centre:
+/// above zero attracts and below zero scares. `swirl` drives birds round the vertical axis.
+@derive(Copy)
+pub struct Lure {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 2.0
+    pub pull: f32 = 0.0
+    pub swirl: f32 = 0.0
+}
+
+/// How a flock flies. Distances are metres. Change any of it while running.
+@derive(Copy)
+pub struct FlockSpec {
+    /// The roost: an ellipsoid the flock stays around.
+    pub center: math.Vec3 = math.Vec3 { x: 0.0, y: 9.0, z: -14.0 }
+    pub half: math.Vec3 = math.Vec3 { x: 18.0, y: 7.0, z: 12.0 }
+    /// How far a bird sees, and how close it lets others come.
+    pub sight: f32 = 1.3
+    pub personal: f32 = 0.6
+    /// Strength of keeping apart, matching direction and staying together.
+    pub separation: f32 = 5.0
+    pub alignment: f32 = 4.0
+    pub cohesion: f32 = 7.0
+    /// Strength of the slow winds that fold and stretch the flock, and of the pull back home.
+    pub wander: f32 = 3.0
+    pub homing: f32 = 14.0
+    /// Usual speed in metres per second. Each bird has its own, up to `vary` either way.
+    pub cruise: f32 = 7.0
+    pub vary: f32 = 0.18
+    /// The hardest a bird can turn or brake, in metres per second squared.
+    pub agility: f32 = 22.0
+    /// What a turn leans against. A small flock needs less of it to bank as steeply.
+    pub gravity: f32 = 9.81
+    /// Seconds a bird takes to act on what it sees.
+    pub reaction: f32 = 0.09
+    /// Roughly how many others a bird looks at. In a dense crowd it samples them, and a setting
+    /// below about 36 changes little.
+    pub looks: u32 = 48
+    /// Look at neighbours every this many steps. 2 saves about a quarter of the time.
+    pub stagger: u32 = 1
+}
+
+/// The same flight at another size: 0.1 turns a sky full of starlings into a tabletop of them.
+/// `center` stays where it is.
+pub fn FlockSpec.scaled(s: FlockSpec, k: f32) -> FlockSpec {
+    FlockSpec {
+        half: s.half.scale(k)
+        sight: s.sight * k
+        personal: s.personal * k
+        separation: s.separation * k * k
+        wander: s.wander * k
+        homing: s.homing * k
+        cruise: s.cruise * k
+        agility: s.agility * k
+        gravity: s.gravity * k
+        ..s
+    }
+}
+
+pub struct Flock {
+    pub spec: FlockSpec
+    pub lures: Vec<Lure> = []
+    priv n: u64
+    priv time: f32 = 0.0
+    priv tick: u32 = 0
+    priv grid: Grid = Grid.new()
+    // Bird order. These hold `n` rounded up to 4.
+    priv px: Vec<f32>
+    priv py: Vec<f32>
+    priv pz: Vec<f32>
+    priv vx: Vec<f32>
+    priv vy: Vec<f32>
+    priv vz: Vec<f32>
+    /// What each bird wants to do about its neighbours.
+    priv wx: Vec<f32>
+    priv wy: Vec<f32>
+    priv wz: Vec<f32>
+    /// Acceleration it has got round to.
+    priv ax: Vec<f32>
+    priv ay: Vec<f32>
+    priv az: Vec<f32>
+    /// Tangent of the roll angle.
+    priv bank: Vec<f32>
+    priv pace: Vec<f32>
+    priv crowd: Vec<f32>
+    // Grid order, with four spare entries so that the last load stays in bounds.
+    priv sx: Vec<f32>
+    priv sy: Vec<f32>
+    priv sz: Vec<f32>
+    priv su: Vec<f32>
+    priv sv: Vec<f32>
+    priv sw: Vec<f32>
+    priv pos: Vec<math.Vec3>
+    priv rot: Vec<math.Quat>
+}
+
+/// Scatters `count` birds through the middle of the roost, all heading roughly the same way.
+pub fn Flock.new(count: u64, spec: FlockSpec, seed: u64) -> Flock {
+    let wide = (count + 3) / 4 * 4
+    let zeros: Vec<f32> = Vec.filled(wide, 0.0)
+    let sorted: Vec<f32> = Vec.filled(count + 4, 0.0)
+    let f = Flock {
+        spec, n: count
+        px: zeros.clone(), py: zeros.clone(), pz: zeros.clone()
+        vx: zeros.clone(), vy: zeros.clone(), vz: zeros.clone()
+        wx: zeros.clone(), wy: zeros.clone(), wz: zeros.clone()
+        ax: zeros.clone(), ay: zeros.clone(), az: zeros.clone()
+        bank: zeros.clone(), pace: zeros.clone(), crowd: zeros
+        sx: sorted.clone(), sy: sorted.clone(), sz: sorted.clone()
+        su: sorted.clone(), sv: sorted.clone(), sw: sorted
+        pos: Vec.filled(wide, math.Vec3.ZERO)
+        rot: Vec.filled(wide, math.Quat.IDENTITY)
+    }
+    let r = Rng.new(seed)
+    let course = r.range(0.0, std.f32.TAU)
+    for i in 0..wide {
+        let p = spec.center.add(r.in_sphere().mul(spec.half).scale(0.6))
+        let v = math.Vec3.new(std.f32.cos(course), 0.0, std.f32.sin(course)).add(r.in_sphere().scale(0.3)).scale(spec.cruise)
+        f.px[i] = p.x
+        f.py[i] = p.y
+        f.pz[i] = p.z
+        f.vx[i] = v.x
+        f.vy[i] = v.y
+        f.vz[i] = v.z
+        f.pace[i] = 1.0 + spec.vary * r.range(-1.0, 1.0)
+        f.pos[i] = p
+    }
+    f
+}
+
+pub fn Flock.count(f: Flock) -> u64 { f.n }
+
+/// Where each bird is. A bird keeps its place in every one of these slices.
+pub fn Flock.positions(f: Flock) -> [math.Vec3] { f.pos.view_of()[0..f.n] }
+
+/// Which way each bird faces: beak along -Z, back along +Y, banked into its turn.
+pub fn Flock.facings(f: Flock) -> [math.Quat] { f.rot.view_of()[0..f.n] }
+
+/// How crowded each bird is: neighbours in sight, counting near ones more. Good for shading.
+pub fn Flock.crowding(f: Flock) -> [f32] { f.crowd.view_of()[0..f.n] }
+
+pub fn Flock.velocity(f: Flock, i: u64) -> math.Vec3 { math.Vec3.new(f.vx[i], f.vy[i], f.vz[i]) }
+
+/// The birds within `radius` of a point. They are sorted before they move, so one that has just
+/// flown in at the rim may be missing.
+pub fn Flock.near(f: Flock, at: math.Vec3, radius: f32, mut out: Vec<u32>) {
+    f.grid.near(f.px, f.py, f.pz, at, radius, mut out)
+}
+
+/// Moves every bird. After a long hitch the flock advances by at most a thirtieth of a second,
+/// which looks better than a jump.
+pub fn Flock.step(mut f: Flock, dt: f32) {
+    if f.n == 0 || !(dt > 0.0) { return }
+    let h = std.f32.min(dt, 1.0 / 30.0)
+    let c = f.spec.center
+    // Birds overshoot the roost a little, so the grid is larger than it.
+    let reach = f.spec.half.scale(1.3)
+    f.grid.build(c.sub(reach), c.add(reach), f.spec.sight, f.n, f.px, f.py, f.pz)
+    f.gather()
+    f.look()
+    f.fly(h)
+    f.time = std.f32.rem_euclid(f.time + h, 3600.0)
+    f.tick = f.tick.wrapping_add(1)
+}
+
+/// Copies birds into grid order, so that neighbours in space are neighbours in memory.
+@overflow(wrap)
+priv fn Flock.gather(mut f: Flock) {
+    for k in 0..f.n {
+        let i = f.grid.order[k].to_u64()
+        f.sx[k] = f.px[i]
+        f.sy[k] = f.py[i]
+        f.sz[k] = f.pz[i]
+        f.su[k] = f.vx[i]
+        f.sv[k] = f.vy[i]
+        f.sw[k] = f.vz[i]
+    }
+}
+
+/// A stretch of birds to look at: one row of three cells. When it holds more than `take`, each
+/// bird sees a different part of it and `scale` makes up for the rest.
+@derive(Copy)
+priv struct Run { from: u64 = 0, take: u64 = 0, slack: u32 = 0, scale: f32 = 1.0 }
+
+@overflow(wrap)
+priv fn Flock.look(mut f: Flock) {
+    let nx = f.grid.nx
+    let ny = f.grid.ny
+    let nz = f.grid.nz
+    let runs: [Run; 9] = [Run {}; 9]
+    for cz in 0..nz {
+        for cy in 0..ny {
+            let row = (cz * ny + cy) * nx
+            if f.grid.start[row] == f.grid.start[row + nx] { continue }
+            for cx in 0..nx {
+                let from = f.grid.start[row + cx].to_u64()
+                let to = f.grid.start[row + cx + 1].to_u64()
+                if from == to { continue }
+                let used = plan(f.grid, cx, cy, cz, f.spec.looks, mut runs)
+                f.steer(from, to, runs, used)
+            }
+        }
+    }
+}
+
+/// Lists the rows around a cell and shares the looks out between them. Returns how many rows
+/// have birds in them.
+@overflow(wrap)
+priv fn plan(g: Grid, cx: u64, cy: u64, cz: u64, looks: u32, mut runs: [Run; 9]) -> u64 {
+    let x0 = if cx == 0 { 0 } else { cx - 1 }
+    let x1 = if cx + 1 == g.nx { cx + 1 } else { cx + 2 }
+    let y0 = if cy == 0 { 0 } else { cy - 1 }
+    let y1 = if cy + 1 == g.ny { cy + 1 } else { cy + 2 }
+    let z0 = if cz == 0 { 0 } else { cz - 1 }
+    let z1 = if cz + 1 == g.nz { cz + 1 } else { cz + 2 }
+    let used: u64 = 0
+    let total: u64 = 0
+    for z in z0..z1 {
+        for y in y0..y1 {
+            let row = (z * g.ny + y) * g.nx
+            let from = g.start[row + x0].to_u64()
+            let size = g.start[row + x1].to_u64() - from
+            if size == 0 { continue }
+            runs[used] = Run { from, take: size }
+            used += 1
+            total += size
+        }
+    }
+    let most = looks.to_u64()
+    if total <= most { return used }
+    for k in 0..used {
+        let size = runs[k].take
+        let take = std.num.max((size * most / total + 3) / 4, 1) * 4
+        if take >= size { continue }
+        runs[k].take = take
+        runs[k].slack = (size - take + 1).to_u32()
+        runs[k].scale = size.to_f32() / take.to_f32()
+    }
+    used
+}
+
+/// The first 3, 2 or 1 lanes, read from offset 0, 1 or 2.
+const FIRST: [f32; 6] = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+
+/// Works out what the birds of one cell want to do about the birds around them.
+@overflow(wrap)
+priv fn Flock.steer(mut f: Flock, from: u64, to: u64, runs: [Run; 9], used: u64) {
+    let see = 1.0 / (f.spec.sight * f.spec.sight)
+    let close = std.f32.min(f.spec.personal, f.spec.sight)
+    let room = 1.0 / (close * close)
+    let zero = std.simd.f32x4.splat(0.0)
+    let tiny = std.simd.f32x4.splat(close * close * 0.005)
+    let stagger = std.num.max(f.spec.stagger, 1)
+    for k in from..to {
+        let bird = f.grid.order[k]
+        if stagger > 1 && (bird + f.tick) % stagger != 0 { continue }
+        let luck = (((bird + f.tick) * 0x9e37_79b1) >> 16).to_u64()
+        let x = std.simd.f32x4.splat(f.sx[k])
+        let y = std.simd.f32x4.splat(f.sy[k])
+        let z = std.simd.f32x4.splat(f.sz[k])
+        let near = zero
+        let cx = zero
+        let cy = zero
+        let cz = zero
+        let mx = zero
+        let my = zero
+        let mz = zero
+        let px = zero
+        let py = zero
+        let pz = zero
+        for r in 0..used {
+            let run = runs[r]
+            let at = run.from + ((luck * run.slack.to_u64()) >> 16)
+            let end = at + run.take
+            let full = std.simd.f32x4.splat(run.scale)
+            let fade = std.simd.f32x4.splat(run.scale * see)
+            let push = std.simd.f32x4.splat(run.scale * room)
+            while at < end {
+                // The last load reads past the end of the run. Those birds must weigh nothing.
+                if end - at < 4 { full = full * std.simd.f32x4.load_slice(FIRST, 3 - (end - at)) }
+                let dx = std.simd.f32x4.load_slice(f.sx, at) - x
+                let dy = std.simd.f32x4.load_slice(f.sy, at) - y
+                let dz = std.simd.f32x4.load_slice(f.sz, at) - z
+                let d2 = dx * dx + dy * dy + dz * dz
+                let w = greater(full - d2 * fade, zero)
+                near = near + w
+                cx = cx + w * dx
+                cy = cy + w * dy
+                cz = cz + w * dz
+                mx = mx + w * std.simd.f32x4.load_slice(f.su, at)
+                my = my + w * std.simd.f32x4.load_slice(f.sv, at)
+                mz = mz + w * std.simd.f32x4.load_slice(f.sw, at)
+                let p = greater(full - d2 * push, zero) / (d2 + tiny)
+                px = px + p * dx
+                py = py + p * dy
+                pz = pz + p * dz
+                at += 4
+            }
+        }
+        // The bird counts itself, which also keeps this above zero.
+        let sum = near.reduce_add()
+        let inv = 1.0 / std.f32.max(sum, 0.5)
+        let join = f.spec.cohesion * inv
+        let follow = f.spec.alignment * inv
+        let own = f.spec.alignment * sum * inv
+        let apart = f.spec.separation
+        let i = bird.to_u64()
+        f.wx[i] = cx.reduce_add() * join + mx.reduce_add() * follow - f.su[k] * own - px.reduce_add() * apart
+        f.wy[i] = cy.reduce_add() * join + my.reduce_add() * follow - f.sv[k] * own - py.reduce_add() * apart
+        f.wz[i] = cz.reduce_add() * join + mz.reduce_add() * follow - f.sw[k] * own - pz.reduce_add() * apart
+        f.crowd[i] = std.f32.max(sum - 1.0, 0.0)
+    }
+}
+
+/// A sine of `turns`, near enough for wind. Good for -64 turns and up.
+@inline(always)
+priv fn wave(turns: simd<f32, 4>) -> simd<f32, 4> {
+    let up = turns + std.simd.f32x4.splat(64.5)
+    let t = up - up.to_i32().to_f32() - std.simd.f32x4.splat(0.5)
+    t * (std.simd.f32x4.splat(8.0) - std.simd.f32x4.splat(16.0) * t.abs())
+}
+
+/// Adds the home pull, winds and lures to what each bird wants, then moves and turns it.
+@overflow(wrap)
+priv fn Flock.fly(mut f: Flock, h: f32) {
+    let s = f.spec
+    let one = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let half = std.simd.f32x4.splat(0.5)
+    let tiny = std.simd.f32x4.splat(0.0001)
+    let dt = std.simd.f32x4.splat(h)
+    let react = std.simd.f32x4.splat(damp_factor(1.0 / std.f32.max(s.reaction, 0.001), h))
+    let roll = std.simd.f32x4.splat(damp_factor(7.0, h))
+    let cx = std.simd.f32x4.splat(s.center.x)
+    let cy = std.simd.f32x4.splat(s.center.y)
+    let cz = std.simd.f32x4.splat(s.center.z)
+    let ix = std.simd.f32x4.splat(1.0 / std.f32.max(s.half.x, 0.1))
+    let iy = std.simd.f32x4.splat(1.0 / std.f32.max(s.half.y, 0.1))
+    let iz = std.simd.f32x4.splat(1.0 / std.f32.max(s.half.z, 0.1))
+    let homing = std.simd.f32x4.splat(s.homing)
+    let edge = std.simd.f32x4.splat(0.55)
+    let wander = std.simd.f32x4.splat(s.wander)
+    let lift = std.simd.f32x4.splat(s.wander * 0.5)
+    let level = std.simd.f32x4.splat(0.6)
+    let cruise = std.simd.f32x4.splat(s.cruise)
+    let slowest = std.simd.f32x4.splat(s.cruise * 0.55)
+    let fastest = std.simd.f32x4.splat(s.cruise * 1.7)
+    let agility = std.simd.f32x4.splat(s.agility)
+    let steepest = std.simd.f32x4.splat(1.6)
+    let keen = std.simd.f32x4.splat(2.0)
+    // Each wind drifts at its own rate. The rates divide the hour that the clock wraps at.
+    let t1 = std.simd.f32x4.splat(phase(f.time, 0.05))
+    let t2 = std.simd.f32x4.splat(phase(f.time, 0.035))
+    let t3 = std.simd.f32x4.splat(phase(f.time, 0.06))
+    let t4 = std.simd.f32x4.splat(phase(f.time, 0.045))
+    let long = std.simd.f32x4.splat(0.45)
+    let short = std.simd.f32x4.splat(0.8)
+    let i: u64 = 0
+    while i < f.n {
+        let x = std.simd.f32x4.load_slice(f.px, i)
+        let y = std.simd.f32x4.load_slice(f.py, i)
+        let z = std.simd.f32x4.load_slice(f.pz, i)
+        let vx = std.simd.f32x4.load_slice(f.vx, i)
+        let vy = std.simd.f32x4.load_slice(f.vy, i)
+        let vz = std.simd.f32x4.load_slice(f.vz, i)
+        let ax = std.simd.f32x4.load_slice(f.wx, i)
+        let ay = std.simd.f32x4.load_slice(f.wy, i)
+        let az = std.simd.f32x4.load_slice(f.wz, i)
+
+        // Home: nothing in the middle, then a growing pull back.
+        let qx = (x - cx) * ix
+        let qy = (y - cy) * iy
+        let qz = (z - cz) * iz
+        let out = (qx * qx + qy * qy + qz * qz).sqrt()
+        let pull = lesser(greater(out - edge, zero), one) * homing
+        // No wind blows along its own axis, so winds stir the flock without squeezing it.
+        ax = ax - qx * pull + wander * wave(qz * long + t1) + wander * wave(qy * short + t2)
+        ay = ay - qy * pull + lift * wave(qx * short + t3) - vy * level
+        az = az - qz * pull + wander * wave(qx * long + t4) - wander * wave(qy * short + t1)
+
+        for lure in f.lures {
+            if !lure.at.is_finite() || !(lure.radius > 0.0) { continue }
+            let dx = std.simd.f32x4.splat(lure.at.x) - x
+            let dy = std.simd.f32x4.splat(lure.at.y) - y
+            let dz = std.simd.f32x4.splat(lure.at.z) - z
+            let d = (dx * dx + dy * dy + dz * dz + tiny).sqrt()
+            let w = greater(one - d * std.simd.f32x4.splat(1.0 / lure.radius), zero) / d
+            let p = w * std.simd.f32x4.splat(lure.pull)
+            let turn = w * std.simd.f32x4.splat(lure.swirl)
+            ax = ax + dx * p - dz * turn
+            ay = ay + dy * p
+            az = az + dz * p + dx * turn
+        }
+
+        // Hold a personal speed, gaining some in a dive and losing some in a climb.
+        let speed = (vx * vx + vy * vy + vz * vz + tiny).sqrt()
+        let want = cruise * std.simd.f32x4.load_slice(f.pace, i) - vy * half
+        let gain = (want - speed) * keen / speed
+        ax = ax + vx * gain
+        ay = ay + vy * gain
+        az = az + vz * gain
+        let cap = lesser(one, agility / (ax * ax + ay * ay + az * az + tiny).sqrt())
+        let bx = std.simd.f32x4.load_slice(f.ax, i)
+        let by = std.simd.f32x4.load_slice(f.ay, i)
+        let bz = std.simd.f32x4.load_slice(f.az, i)
+        ax = bx + (ax * cap - bx) * react
+        ay = by + (ay * cap - by) * react
+        az = bz + (az * cap - bz) * react
+        ax.store_slice(mut f.ax, i)
+        ay.store_slice(mut f.ay, i)
+        az.store_slice(mut f.az, i)
+
+        vx = vx + ax * dt
+        vy = vy + ay * dt
+        vz = vz + az * dt
+        // Birds never fly straight up or down, where a heading would spin.
+        let slope = (vx * vx + vz * vz).sqrt() * steepest + tiny
+        vy = lesser(greater(vy, zero - slope), slope)
+        let raw = (vx * vx + vy * vy + vz * vz + tiny).sqrt()
+        let held = lesser(greater(raw, slowest), fastest)
+        let fix = held / raw
+        vx = vx * fix
+        vy = vy * fix
+        vz = vz * fix
+        vx.store_slice(mut f.vx, i)
+        vy.store_slice(mut f.vy, i)
+        vz.store_slice(mut f.vz, i)
+        x = x + vx * dt
+        y = y + vy * dt
+        z = z + vz * dt
+        x.store_slice(mut f.px, i)
+        y.store_slice(mut f.py, i)
+        z.store_slice(mut f.pz, i)
+
+        // Roll until lift points along gravity plus the sideways pull of the turn.
+        let flat = (vx * vx + vz * vz + tiny).sqrt()
+        let inv = one / flat
+        let side = (az * vx - ax * vz) * inv
+        let steep = std.simd.f32x4.splat(4.0)
+        let goal = lesser(greater(zero - side / std.simd.f32x4.splat(std.f32.max(s.gravity, 0.001)), zero - steep), steep)
+        let bank = std.simd.f32x4.load_slice(f.bank, i)
+        bank = bank + (goal - bank) * roll
+        bank.store_slice(mut f.bank, i)
+
+        // Facing is yaw, then pitch, then roll, each from half-angle identities with no trigonometry.
+        let cos_yaw = zero - vz * inv
+        let yc = greater((one + cos_yaw) * half, zero).sqrt()
+        let ys = greater((one - cos_yaw) * half, zero).sqrt()
+        ys = std.simd.f32x4.select(vx > zero, zero - ys, ys)
+        let pc = ((one + flat / held) * half).sqrt()
+        let ps = vy / held * half / pc
+        let cos_roll = one / (one + bank * bank).sqrt()
+        let rc = ((one + cos_roll) * half).sqrt()
+        let rs = bank * cos_roll * half / rc
+        let a = yc * ps
+        let b = ys * pc
+        let c = zero - ys * ps
+        let d = yc * pc
+        let q0 = (a * rc + b * rs).to_array()
+        let q1 = (b * rc - a * rs).to_array()
+        let q2 = (c * rc + d * rs).to_array()
+        let q3 = (d * rc - c * rs).to_array()
+        let p0 = x.to_array()
+        let p1 = y.to_array()
+        let p2 = z.to_array()
+        for k in 0..4u64 {
+            f.pos[i + k] = math.Vec3 { x: p0[k], y: p1[k], z: p2[k] }
+            f.rot[i + k] = math.Quat { x: q0[k], y: q1[k], z: q2[k], w: q3[k] }
+        }
+        i += 4
+    }
+}
+
+priv fn phase(time: f32, rate: f32) -> f32 { std.f32.fract(time * rate) }
