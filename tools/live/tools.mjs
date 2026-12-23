@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
+import { MODEL_EXAMPLE, MODEL_HELP, TOPICS, guide } from './models.mjs';
 import { BrowserFault } from './browse/chrome.mjs';
 import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
 import { EFFORTS } from './agents/models.mjs';
@@ -27,6 +28,7 @@ export const HOSTED_INSTRUCTIONS = `${WHERE}
 
 Each message is one thing the person just said in the world, with what this computer knows about it already: where they are, what they point at and its size, what is in the world and its own tools, and the code. "this", "that" and "here" mean "best" in "pointing". They stand there waiting and every call costs them a second or two, so act on what you were given, in one call where you can:
 - how something looks, its size, its place, adding or removing things, light: world_edit, with everything in one call. For a hat on something, its position and size are in "pointing" already.
+- something new that is more than a plain shape, such as a car, an animal or a chair: world_edit with "model". In your very first message send a rough one of 3 to 5 parts together with a call to model_help, so that they see it begin; then the details, about a dozen parts in each call, and "say" with the last.
 - something one of the world's own tools does, such as a speed: experience_call.
 - new behaviour, or a change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
@@ -44,17 +46,19 @@ const EXPERIENCE = { experience: { type: 'string', description: 'A folder of dem
 const SAY = { say: { type: 'string', maxLength: 1000, description: 'What to tell the person. Read aloud as soon as this call has worked, and not if it fails.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 
-const EDITS = ['set', 'paint', 'spawn', 'despawn', 'material', 'env', 'reset'];
+const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
 - paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
-- despawn: entity or entities. Things the experience's code made are hidden instead, because it may still use them
+${MODEL_HELP}
+- despawn: entity or entities. A part of a model has a name too, "car/spoiler", which works in set and despawn. Things the experience's code made are hidden instead, because it may still use them
 - material: name (makes it if new); color, roughness 0-1, metallic 0-1, emissive, emissive_strength, opacity, shade (lit, unlit, glow, grid, text), two_sided, additive, params. Affects everything that uses it
 - env: sun_direction, sun_color, sun_strength, exposure, sky_top, sky_horizon, sky_ground, fog_start, fog_end
 - reset: entity or entities, to put them back as the experience's code has them; with neither, everything anybody changed here, so only when the person asks for that
 "material" in set and spawn is a name, or an object with those fields to make one on the spot. A failed edit changes nothing and says what would have worked.
-Example: [{"op":"spawn","shape":"sphere","position":[0,1.5,-2],"size":0.4,"color":"gold","name":"moon"},{"op":"set","entity":"lamp","grow":1.5}]`;
+Example: [{"op":"spawn","shape":"sphere","position":[0,1.5,-2],"size":0.4,"color":"gold","name":"moon"},{"op":"set","entity":"lamp","grow":1.5}]
+${MODEL_EXAMPLE}`;
 
 const tool = (name, description, properties, required, run, hints = {}) => ({
   definition: { name, description, inputSchema: { type: 'object', properties, ...(required.length ? { required } : {}), additionalProperties: false }, annotations: { openWorldHint: false, ...hints } },
@@ -151,7 +155,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       limit: { type: 'integer', minimum: 1, maximum: 100, description: '20 unless given.' }, offset: { type: 'integer', minimum: 0 }, ...DEVICE,
     }, [], async ({ device, ...q }) => [fromWorld(await world(device, { op: 'list', ...q }))], READ),
 
-    tool('world_get', 'Everything about one or more entities, now.', { entities: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Names, or ids like "3:1".' }, ...DEVICE }, ['entities'],
+    tool('world_get', 'Everything about one or more entities, now. For one model, or a part of one ("car/hull"), with its description.', { entities: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Names, or ids like "3:1".' }, ...DEVICE }, ['entities'],
       async (a) => [fromWorld(await world(a.device, { op: 'get', entities: a.entities }))], READ),
 
     tool('world_pointing', 'Where the person is, what they look at and what each hand points at, now. With a message from them, use the "pointing" that came with it instead.', DEVICE, [],
@@ -163,6 +167,16 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         if (other) throw new ToolFault(`world_edit takes ${EDITS.join(', ')}; got ${JSON.stringify(other?.op ?? null)}.`);
         return [fromWorld(await world(a.device, a.operations))];
       }, { destructiveHint: false }),
+
+    tool('model_help', 'How to describe a model for world_edit: the whole language, how to make one look good, or an example to work from. Or the ready parts with their parameters. Ask for all you need in one call, in the same message as a rough first model.', {
+      about: { type: 'array', items: { type: 'string', enum: TOPICS }, minItems: 1, description: '"format" is the language; car, creature, building and furniture are whole examples.' },
+      parts: { type: 'string', maxLength: 200, description: 'Names or kinds of ready parts, with commas: "wheel, headlight".' }, ...DEVICE,
+    }, [], async ({ device, about = [], parts }) => {
+      const wrong = about.find((t) => !TOPICS.includes(t));
+      if (wrong !== undefined) throw new ToolFault(`"about" is any of ${TOPICS.join(', ')}.`);
+      const found = parts === undefined ? null : (await world(device, { op: 'parts', find: parts })).parts;
+      return [...(about.length || found ? about : ['format', 'quality']).map((t) => plain(guide(t))), ...(found ? [plain({ parts: found })] : [])];
+    }, READ),
 
     tool('world_undo', 'Take back the last edits made with world_edit, or put them back with "redo".', { steps: { type: 'integer', minimum: 1, description: '1 unless given.' }, redo: { type: 'boolean' }, ...DEVICE }, [],
       async (a) => [fromWorld(await world(a.device, { op: a.redo ? 'redo' : 'undo', ...(a.steps ? { steps: a.steps } : {}) }))], { destructiveHint: false }),

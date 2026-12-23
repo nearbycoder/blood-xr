@@ -1,0 +1,459 @@
+/// One shape out of its description: the solid itself, then what is cut into it and swells out of it.
+namespace bxr.model
+
+/// What one shape comes to: a mesh for each look it uses. The shape's own comes first and has no name,
+/// because the same piece may be used again with another.
+pub struct Piece { key: u64, looks: Vec<str>, meshes: Vec<bxr.geo.Mesh> }
+
+fn Piece.triangles(p: Piece) -> u64 { let n: u64 = 0; for m in p.meshes { n += m.triangle_count() }; n }
+
+/// About how large a shape is, before it is made.
+fn reach_of(spec: std.json.Value) -> f32 {
+    let far: f32 = 0.0
+    if spec is .Object { keys, values } {
+        for i in 0..keys.len() { for s in SHAPES { if s == keys[i] { far = std.f32.max(far, largest(values[i])) } } }
+    }
+    far
+}
+
+priv fn largest(v: std.json.Value) -> f32 {
+    match v {
+        .Number { .. } => (v.as_f64() ?? 0.0).to_f32().abs()
+        .List { .. } => { let far: f32 = 0.0; for i in 0..v.len() { if v.at_view(i) is .Some(x) { far = std.f32.max(far, largest(x)) } }; far }
+        .Object { values, .. } => { let far: f32 = 0.0; for i in 0..values.len() { far = std.f32.max(far, largest(values[i])) }; far }
+        _ => 0.0
+    }
+}
+
+/// The blended limbs of a skin, which is made a little at a time.
+fn skin_of(spec: std.json.Value, f: Fine) -> Skin fails { Wrong } {
+    let limbs: Vec<Vec<Knot>> = []
+    let .Some(v) = spec.get_view("skin") else { fail Wrong { text: "needs its limbs" } }
+    // One limb alone may be written without the outer list.
+    let one = v.at_view(0) is .Some(a) && a.at_view(0) is .Some(b) && b.is_number()
+    let size: f32 = 0.0
+    let count: f32 = 0.0
+    for i in 0..(if one { 1 } else { v.len() }) {
+        let limb: Vec<Knot> = []
+        let rows = if one { table(v, "skin", 4, 4, 1)? } else { match v.at_view(i) { .Some(l) => table(l, "skin", 4, 4, 1)?, .None => break } }
+        for r in rows {
+            limb.push(Knot { p: math.Vec3.new(r[0], r[1], r[2]), w: std.f32.max(r[3], 0.001), h: std.f32.max(r[3], 0.001) })
+            size += r[3]
+            count += 1.0
+        }
+        limbs.push(move limb)
+    }
+    if spec.get_view("both") is .Some(b) {
+        for i in 0..b.len() {
+            let .Some(l) = b.at_view(i) else { break }
+            for side in 0..2u64 {
+                let limb: Vec<Knot> = []
+                for r in table(l, "both", 4, 4, 1)? {
+                    limb.push(Knot { p: math.Vec3.new(if side == 0 { r[0] } else { -r[0] }, r[1], r[2]), w: std.f32.max(r[3], 0.001), h: std.f32.max(r[3], 0.001) })
+                    size += r[3]
+                    count += 1.0
+                }
+                limbs.push(move limb)
+            }
+        }
+    }
+    if limbs.len() == 0 { fail Wrong { text: "\"skin\" is a list of limbs, each a list of [x, y, z, radius]" } }
+    let blend = num_or(spec, "blend", size / std.f32.max(count, 1.0) * 0.6)?
+    Skin.new(limbs, std.f32.max(blend, 0.0005), f)
+}
+
+/// The solid that a description stands for, apart from its cuts.
+fn solid(spec: std.json.Value, f: Fine) -> bxr.geo.Mesh fails { Wrong } {
+    let shape = shape_of(spec)?
+    let .Some(v) = spec.get_view(shape) else { fail Wrong { text: "needs a shape" } }
+    if shape == "box" {
+        let s = xyz_or_one(v, "box")?.abs().max(math.Vec3.splat(0.0002))
+        let least = std.f32.min(s.x, std.f32.min(s.y, s.z))
+        let r = std.f32.clamp(num_or(spec, "round", std.f32.min(least * 0.12, 0.02))?, 0.0, least * 0.499)
+        let m = if r < 0.00005 { bxr.geo.cuboid(s) } else { bxr.geo.rounded_box(s, r, std.num.clamp(arc_steps(r, std.f32.HALF_PI, f.tol), 1, 8)) }
+        bare(mut m)
+        return m
+    }
+    if shape == "ball" {
+        let s = xyz_or_one(v, "ball")?.abs().max(math.Vec3.splat(0.0002)).scale(0.5)
+        let big = std.f32.max(s.x, std.f32.max(s.y, s.z))
+        let n = round_steps(big, f.tol, 8, 72)
+        let m = bxr.geo.sphere(1.0, n, std.num.max(n / 2, 5))
+        for i in 0..m.vertex_count() {
+            let p = m.position(i)
+            m.set_normal(i, p.div(s).normalize_or_zero())
+            m.set_position(i, p.mul(s))
+        }
+        bare(mut m)
+        return m
+    }
+    if shape == "rod" {
+        let n = nums(v, "rod", 2, 3)?
+        let r0 = n[0].abs()
+        let r1 = if n.len() == 3 { n[1].abs() } else { r0 }
+        let h = n[n.len() - 1].abs() * 0.5
+        let e = std.f32.clamp(num_or(spec, "round", std.f32.min(std.f32.min(r0, h) * 0.12, 0.01))?, 0.0, std.f32.min(std.f32.max(r0, r1), h) * 0.98)
+        // An edge that nobody could see would only cost.
+        if e < f.tol * 0.7 { e = 0.0 }
+        let line = [math.Vec3.new(0.0, -h, 0.0), math.Vec3.new(r0, -h, if r0 > e { e } else { 0.0 }), math.Vec3.new(r1, h, if r1 > e { e } else { 0.0 }), math.Vec3.new(0.0, h, 0.0)]
+        return turned(outline(line, false, false, 0.0, f.tol), 0.0, f)
+    }
+    if shape == "ring" {
+        let n = nums(v, "ring", 2, 2)?
+        let m = bxr.geo.torus(n[0].abs(), n[1].abs(), round_steps(n[0].abs(), f.tol, 8, 128), round_steps(n[1].abs(), f.tol, if n[1].abs() < f.tol * 4.0 { 4 } else { 6 }, 32))
+        bare(mut m)
+        return m
+    }
+    if shape == "lathe" {
+        let line = points(v, "lathe", 2)?
+        let thick = num_or(spec, "thick", 0.0)?
+        let corner = num_or(spec, "round", 0.0)?
+        return turned(outline(line, yes(spec, "smooth"), false, corner, f.tol), thick, f)
+    }
+    if shape == "plate" { return plate_of(spec, v, f)? }
+    if shape == "tube" { return tube_of(spec, v, f)? }
+    if shape == "coil" {
+        // Radius, thickness, height and turns.
+        let n = nums(v, "coil", 4, 4)?
+        let turns = std.f32.clamp(n[3].abs(), 0.25, 60.0)
+        let each = round_steps(n[0].abs(), f.tol * 2.0, 8, 40)
+        let count = std.num.max(whole(turns * each.to_f32()), 2)
+        let path: Vec<Knot> = []
+        for i in 0..=count {
+            let t = i.to_f32() / count.to_f32()
+            let (s, c) = std.f32.sin_cos(t * turns * std.f32.TAU)
+            path.push(Knot { p: math.Vec3.new(c * n[0], n[2] * (t - 0.5), s * n[0]), w: n[1].abs(), h: n[1].abs() })
+        }
+        return tube(Tube { path, straight: true, loops: false, flat: false, shape: oval(1.0, round_steps(n[1].abs(), f.tol, 6, 20)), twist: 0.0 }, f)
+    }
+    if shape == "sheet" {
+        let curves: Vec<Vec<math.Vec3>> = []
+        for i in 0..v.len() {
+            let .Some(l) = v.at_view(i) else { break }
+            let line: Vec<math.Vec3> = []
+            for r in table(l, "sheet", 3, 3, 2)? { line.push(math.Vec3.new(r[0], r[1], r[2])) }
+            curves.push(move line)
+        }
+        if curves.len() < 2 { fail Wrong { text: "\"sheet\" is a list of two or more curves, each a list of [x, y, z]; the surface runs smoothly from one to the next" } }
+        return cloth(curves, std.f32.max(num_or(spec, "thick", 0.004)?.abs(), 0.0002), yes(spec, "straight"), f)
+    }
+    if shape == "leaf" {
+        let n = nums(v, "leaf", 2, 3)?
+        return leaf(n[0].abs(), n[1].abs(), if n.len() > 2 { n[2] } else { 0.2 })
+    }
+    if shape == "body" { return body_of(v, f)? }
+    fail Wrong { text: "\"$shape\" can't be made here" }
+}
+
+/// A cross-section, from a roundness or half an outline.
+priv fn section(v: std.json.Value, count: u64) -> Vec<math.Vec2> fails { Wrong } {
+    if v.is_number() { return oval(num(v, "section")?, count) }
+    drawn_section(points(v, "section", 3)?, count)
+}
+
+priv fn body_of(v: std.json.Value, f: Fine) -> bxr.geo.Mesh fails { Wrong } {
+    known(v, ["top", "low", "half", "section", "ends"], "\"body\"")?
+    let top = Line.new(body_line(v, "top")?)
+    let low = Line.new(body_line(v, "low")?)
+    let half = Line.new(body_line(v, "half")?)
+    let big: f32 = 0.0
+    for x in half.v { big = std.f32.max(big, x) }
+    for z in top.at { big = std.f32.max(big, (top.value(z) - low.value(z)) * 0.5) }
+    let count = std.num.max(round_steps(big, f.tol * 2.0, 16, 48), 16)
+    let slices: Vec<Slice> = []
+    match v.get_view("section") {
+        .None => slices.push(Slice { at: 0.0, shape: oval(0.6, count) })
+        .Some(s) => {
+            if s.is_object() {
+                // Different along the way: {"-1.2": 0.8, "0": [[...]]}.
+                let .Object { keys, values } = s else { fail Wrong { text: "\"section\" is a roundness, points, or both by place" } }
+                for i in 0..keys.len() {
+                    let at = std.json.Value.parse(keys[i]) catch { std.json.Bad { .. } => fail Wrong { text: "\"section\" by place has places along z as its keys, not \"${keys[i]}\"" } }
+                    slices.push(Slice { at: num(at, "section")?, shape: section(values[i], count)? })
+                }
+                for i in 1..slices.len() { if slices[i].at <= slices[i - 1].at { fail Wrong { text: "the places in \"section\" go from low z to high" } } }
+            } else { slices.push(Slice { at: 0.0, shape: section(s, count)? }) }
+        }
+    }
+    if slices.len() == 0 { slices.push(Slice { at: 0.0, shape: oval(0.6, count) }) }
+    let ends = match v.get_view("ends") { .Some(e) => { let n = nums(e, "ends", 1, 2)?; math.Vec2.new(n[0], n[n.len() - 1]) }, .None => math.Vec2.splat(UNSAID) }
+    body(Body { top, low, half, slices, ends }, f)
+}
+
+/// One of the three lines of a body. A number is the same all along, which needs another to end it.
+priv fn body_line(v: std.json.Value, key: str) -> Vec<math.Vec3> fails { Wrong } {
+    match v.get_view(key) {
+        .Some(l) => { if l.is_number() { let y = num(l, key)?; [math.Vec3.new(-1000.0, y, 0.0), math.Vec3.new(1000.0, y, 0.0)] } else { points(l, key, 2)? } },
+        .None => fail Wrong { text: "\"body\" needs \"top\", \"low\" and \"half\": the top line [[z, y], ...], the underside [[z, y], ...] and half the width [[z, x], ...]" }
+    }
+}
+
+priv fn tube_of(spec: std.json.Value, v: std.json.Value, f: Fine) -> bxr.geo.Mesh fails { Wrong } {
+    let path: Vec<Knot> = []
+    let last: f32 = UNSAID
+    let big: f32 = 0.0
+    for r in table(v, "tube", 3, 5, 2)? {
+        // A radius that isn't said stays what it was.
+        let w = if r.len() > 3 { r[3].abs() } else { last }
+        if w < 0.0 { fail Wrong { text: "\"tube\" is points of [x, y, z, radius] or [x, y, z, half width, half height]; the first one needs its radius" } }
+        last = w
+        let h = if r.len() > 4 { r[4].abs() } else { w }
+        big = std.f32.max(big, std.f32.max(w, h))
+        let p = math.Vec3.new(r[0], r[1], r[2])
+        if path.len() > 0 { if path[path.len() - 1].p.distance_sq(p) < 1.0e-10 { continue } }
+        path.push(Knot { p, w: std.f32.max(w, 0.0001), h: std.f32.max(h, 0.0001) })
+    }
+    if path.len() < 2 { fail Wrong { text: "\"tube\" needs two points that are apart" } }
+    let shape = match spec.get_view("section") {
+        .None => oval(1.0, round_steps(big, f.tol, 6, 40))
+        .Some(s) => {
+            if s.is_number() { oval(num(s, "section")?, round_steps(big, f.tol, 12, 40)) }
+            else {
+                let line = outline(points(s, "section", 3)?, false, true, 0.0, 0.01)
+                if bxr.geo.area(line) < 0.0 { line.reverse() }
+                spread(line, std.num.max(line.len() * 2, 12))
+            }
+        }
+    }
+    tube(Tube { path, straight: yes(spec, "straight"), loops: yes(spec, "loop"), flat: yes(spec, "flat"), shape, twist: num_or(spec, "twist", 0.0)? }, f)
+}
+
+priv fn plate_of(spec: std.json.Value, v: std.json.Value, f: Fine) -> bxr.geo.Mesh fails { Wrong } {
+    let smooth = yes(spec, "smooth")
+    let corner = num_or(spec, "round", 0.0)?
+    let outer = outline(points(v, "plate", 3)?, smooth, true, corner, f.tol)
+    let deep = std.f32.max(num_or(spec, "deep", 0.02)?.abs(), 0.0002)
+    let holes: Vec<Vec<math.Vec2>> = []
+    if spec.get_view("holes") is .Some(hs) {
+        for i in 0..hs.len() {
+            let .Some(h) = hs.at_view(i) else { break }
+            // Three plain numbers are a round hole.
+            if h.at_view(0) is .Some(x) && x.is_number() {
+                let n = nums(h, "holes", 3, 3)?
+                let round: Vec<math.Vec2> = []
+                let count = round_steps(n[2].abs(), f.tol, 8, 64)
+                for k in 0..count { let (s, c) = std.f32.sin_cos(k.to_f32() / count.to_f32() * std.f32.TAU); round.push(math.Vec2.new(n[0] + c * n[2], n[1] + s * n[2])) }
+                holes.push(move round)
+            } else { holes.push(outline(points(h, "holes", 3)?, smooth, true, corner, f.tol)) }
+        }
+    }
+    let m = plate(outer, holes, deep, num_or(spec, "bevel", std.f32.min(deep * 0.18, 0.01))?, f)
+    let view = match spec.get_view("view") { .Some(s) => s.as_str() ?? "", .None => "front" }
+    if view == "front" { return m }
+    // Seen from the side, the outline is (z, y), and from above it is (x, z).
+    if view != "side" && view != "top" { fail Wrong { text: "\"view\" is \"front\" for an outline of [x, y], \"side\" for [z, y] or \"top\" for [x, z]" } }
+    let side = view == "side"
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        m.set_position(i, if side { math.Vec3.new(p.z, p.y, p.x) } else { math.Vec3.new(p.x, p.z, p.y) })
+        m.set_normal(i, if side { math.Vec3.new(n.z, n.y, n.x) } else { math.Vec3.new(n.x, n.z, n.y) })
+    }
+    // Two axes changed places, which turns every triangle over.
+    for t in 0..m.triangle_count() {
+        let b = m.indices[t * 3 + 1]
+        m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+        m.indices[t * 3 + 2] = b
+    }
+    m
+}
+
+/// Narrows a shape towards its top.
+priv fn taper(mut m: bxr.geo.Mesh, k: math.Vec2) {
+    let b = m.bounds()
+    let tall = std.f32.max(b.max.y - b.min.y, 0.00001)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let t = (p.y - b.min.y) / tall
+        let sx = 1.0 + (k.x - 1.0) * t
+        let sz = 1.0 + (k.y - 1.0) * t
+        m.set_position(i, math.Vec3.new(p.x * sx, p.y, p.z * sz))
+        let ax = std.f32.max(sx.abs(), 0.05)
+        let az = std.f32.max(sz.abs(), 0.05)
+        let up = n.y - (n.x / ax * p.x * (k.x - 1.0) + n.z / az * p.z * (k.y - 1.0)) / tall
+        m.set_normal(i, math.Vec3.new(n.x / ax, up, n.z / az).normalize_or_zero())
+    }
+}
+
+/// Hills and hollows all over a surface, `deep` high and about `wide` apart, sharp like broken stone.
+priv fn bumps(mut m: bxr.geo.Mesh, deep: f32, wide: f32, seed: f32) {
+    let k = 1.0 / std.f32.max(wide, 0.0005)
+    let e = wide * 0.05
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let h = hill(p, k, seed)
+        let slope = math.Vec3.new(hill(p.add(math.Vec3.X.scale(e)), k, seed) - h, hill(p.add(math.Vec3.Y.scale(e)), k, seed) - h, hill(p.add(math.Vec3.Z.scale(e)), k, seed) - h).scale(deep / e)
+        m.set_position(i, p.add(n.scale(h * deep)))
+        m.set_normal(i, n.sub(slope.sub(n.scale(slope.dot(n)))).normalize_or_zero())
+    }
+}
+
+priv fn hill(p: math.Vec3, k: f32, seed: f32) -> f32 {
+    let q = p.scale(k).add(math.Vec3.splat(seed * 17.3 + 5.1))
+    let a = 1.0 - (2.0 * smooth_noise(q) - 1.0).abs() * 1.6
+    let b = smooth_noise(q.scale(2.3)) - 0.5
+    let c = 1.0 - (2.0 * smooth_noise(q.scale(4.9)) - 1.0).abs() * 2.0
+    a * 0.55 + b * 0.35 + c * 0.1 - 0.2
+}
+
+@overflow(wrap)
+priv fn corner(x: u32, y: u32, z: u32) -> f32 {
+    let h: u32 = x * 0x8da6_b343 ^ y * 0xd816_3841 ^ z * 0xcb1a_b31f
+    h = (h ^ (h >> 13)) * 0x5bd1_e995
+    ((h ^ (h >> 15)) & 0xffff).to_f32() / 65535.0
+}
+
+priv fn smooth_noise(p: math.Vec3) -> f32 {
+    let f = math.Vec3.new(std.f32.floor(p.x), std.f32.floor(p.y), std.f32.floor(p.z))
+    let t = p.sub(f)
+    let s = math.Vec3.new(t.x * t.x * (3.0 - 2.0 * t.x), t.y * t.y * (3.0 - 2.0 * t.y), t.z * t.z * (3.0 - 2.0 * t.z))
+    // Far enough from zero that no place is below it.
+    let (x, y, z) = (whole(f.x + 65536.0).to_u32(), whole(f.y + 65536.0).to_u32(), whole(f.z + 65536.0).to_u32())
+    let row = [0.0f32, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        let dy = if i & 1 == 1 { 1u32 } else { 0 }
+        let dz = if i > 1 { 1u32 } else { 0 }
+        let a = corner(x, y + dy, z + dz)
+        row[i] = a + (corner(x + 1, y + dy, z + dz) - a) * s.x
+    }
+    let low = row[0] + (row[1] - row[0]) * s.y
+    let high = row[2] + (row[3] - row[2]) * s.y
+    low + (high - low) * s.z
+}
+
+/// The drawing of one cut.
+priv fn cut_of(v: std.json.Value, p: Plan, f: Fine) -> Cut fails { Wrong } {
+    known(v, ["from", "circle", "box", "path", "line", "smooth", "wide", "deep", "look", "lip", "trim", "hole", "mirror", "copies"], "a cut")?
+    let c = Cut { view: view_named(match v.get_view("from") { .Some(s) => s.as_str() ?? "", .None => "side" })? }
+    if v.get_view("circle") is .Some(n) {
+        let q = nums(n, "circle", 3, 3)?
+        c.at = math.Vec2.new(q[0], q[1])
+        c.half = math.Vec2.splat(q[2].abs())
+    } else if v.get_view("box") is .Some(n) {
+        let q = nums(n, "box", 4, 5)?
+        c.drawn = .Box
+        c.at = math.Vec2.new(q[0], q[1])
+        c.half = math.Vec2.new(q[2].abs(), q[3].abs()).scale(0.5)
+        c.round = std.f32.clamp(if q.len() > 4 { q[4] } else { 0.0 }, 0.0, std.f32.min(c.half.x, c.half.y))
+    } else if v.get_view("path") is .Some(n) {
+        c.drawn = .Path
+        c.path = outline(points(n, "path", 3)?, yes(v, "smooth"), true, 0.0, f.tol)
+    } else if v.get_view("line") is .Some(n) {
+        c.drawn = .Line
+        c.path = outline(points(n, "line", 2)?, v.get_view("smooth") is .None || yes(v, "smooth"), false, 0.0, f.tol)
+        c.wide = 0.005
+    } else { fail Wrong { text: "a cut needs its drawing: \"circle\": [a, b, radius], \"box\": [a, b, width, height, round], \"path\": closed points, or \"line\": open points; a and b are [z, y] from the side, [x, y] from the front and [x, z] from the top" } }
+    c.wide = num_or(v, "wide", c.wide)?.abs()
+    c.deep = num_or(v, "deep", 0.0)?
+    c.lip = num_or(v, "lip", 0.0)?
+    c.hole = yes(v, "hole")
+    if v.get_view("look") is .Some(l) { c.look = p.look_named(look_name(l)) }
+    if v.get_view("trim") is .Some(t) {
+        let r = if t.is_array() { t.at_view(0) ?? t } else { t }
+        c.trim = num(r, "trim")?.abs()
+        if t.at_view(1) is .Some(l) { c.trim_look = p.look_named(look_name(l)) }
+    }
+    c
+}
+
+priv fn Piece.add(mut p: Piece, look: str, move m: bxr.geo.Mesh) {
+    if m.triangle_count() == 0 { return }
+    for i in 0..p.looks.len() { if p.looks[i] == look { p.meshes[i].append(m); return } }
+    p.looks.push(look.clone())
+    p.meshes.push(m)
+}
+
+/// A shape that is being worked on: solid already, with cuts still to make.
+struct Rough { mesh: bxr.geo.Mesh, cuts: Vec<Cut>, next: u64, extra: Vec<bxr.geo.Mesh>, extra_look: Vec<u32>, told: str }
+
+/// Swellings and the list of cuts.
+fn rough(move m: bxr.geo.Mesh, item: Item, p: Plan, f: Fine) -> Rough fails { Wrong } {
+    let spec = item.spec
+    if spec.get_view("taper") is .Some(t) { let k = nums(t, "taper", 1, 2)?; taper(mut m, math.Vec2.new(k[0], k[k.len() - 1])) }
+    if spec.get_view("bumps") is .Some(t) { let k = nums(t, "bumps", 2, 3)?; bumps(mut m, k[0], k[1].abs(), if k.len() > 2 { k[2] } else { 0.0 }) }
+    if spec.get_view("swell") is .Some(s) {
+        let list = s.is_array()
+        for i in 0..(if list { s.len() } else { 1 }) {
+            let one = if list { match s.at_view(i) { .Some(x) => x.to_owned(), .None => break } } else { s.to_owned() }
+            known(one, ["at", "r", "by", "mirror"], "a swelling")?
+            let .Some(at) = one.get_view("at") else { fail Wrong { text: "a swelling needs \"at\" [x, y, z], \"r\" and \"by\"" } }
+            let b = Swell { at: xyz(at, "at")?, r: (match one.get_view("r") { .Some(r) => xyz_or_one(r, "r")?, .None => math.Vec3.splat(0.1) }).abs().max(math.Vec3.splat(0.002)), by: num_or(one, "by", 0.02)? }
+            swell(mut m, b, f)
+            if yes(one, "mirror") { b.at.x = -b.at.x; swell(mut m, b, f) }
+        }
+    }
+    let out = Rough { mesh: move m, cuts: [], next: 0, extra: [], extra_look: [], told: "" }
+    if spec.get_view("cut") is .Some(cs) {
+        let list = cs.is_array()
+        let middle = out.mesh.bounds().center()
+        // Both sides of a seam have to be divided in the same places, so it is one row of points from here.
+        out.mesh.weld()
+        for i in 0..(if list { cs.len() } else { 1 }) {
+            let one = if list { match cs.at_view(i) { .Some(x) => x.to_owned(), .None => break } } else { cs.to_owned() }
+            let first = cut_of(one, p, f)?
+            first.middle = middle
+            let away = cut_place(first, out.mesh, item.put)
+            if away is .Some(d) { first.at = first.at.sub(d); for q in mut first.path { q = q.sub(d) } }
+            else if out.told.is_empty() { out.told = missed_cut(first, out.mesh) }
+            let row = nums_or(one, "copies", 3, 3, [1.0f32, 0.0, 0.0])?
+            for k in 0..std.num.clamp(whole(row[0] - 0.5), 1, 60) {
+                for side in 0..(if yes(one, "mirror") { 2u64 } else { 1 }) {
+                    let c = first.clone()
+                    let by = math.Vec2.new(row[1], row[2]).scale(k.to_f32())
+                    c.at = c.at.add(by)
+                    for q in mut c.path { q = q.add(by) }
+                    if side == 1 { c.at.x = -c.at.x; for q in mut c.path { q.x = -q.x } }
+                    c.measure()
+                    out.cuts.push(c)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How far a drawing has to be moved to be on its part: not at all, or by where the part goes, for one
+/// that was drawn there. Nothing if it is beside the part either way.
+priv fn cut_place(c: Cut, m: bxr.geo.Mesh, put: math.Vec3) -> Option<math.Vec2> {
+    let d = c.clone()
+    d.measure()
+    let b = m.bounds()
+    let (lo, hi) = (flatten(c.view, b.min), flatten(c.view, b.max))
+    for by in [math.Vec2.ZERO, flatten(c.view, put)] {
+        let (a, z) = (d.lo.sub(by), d.hi.sub(by))
+        if a.x < hi.x && z.x > lo.x && a.y < hi.y && z.y > lo.y { return .Some(by) }
+        // A straight line has no width.
+        if c.drawn == .Line && a.x <= hi.x && z.x >= lo.x && a.y <= hi.y && z.y >= lo.y { return .Some(by) }
+    }
+    .None
+}
+
+priv fn missed_cut(c: Cut, m: bxr.geo.Mesh) -> str {
+    let b = m.bounds()
+    let (lo, hi) = (flatten(c.view, b.min), flatten(c.view, b.max))
+    "a cut is beside the part. From that side the part goes from [${cents(lo.x)}, ${cents(lo.y)}] to [${cents(hi.x)}, ${cents(hi.y)}] in its own places, before \"at\" moves it"
+}
+
+priv fn cents(n: f32) -> f32 { std.f32.floor(n * 100.0 + 0.5) / 100.0 }
+
+/// Makes the next cut. True when none is left.
+fn Rough.step(mut r: Rough, f: Fine) -> bool {
+    if r.next >= r.cuts.len() { return true }
+    let c = r.cuts[r.next].clone()
+    c.level(r.mesh)
+    let made = cut(mut r.mesh, c, f)
+    if made.floor.triangle_count() > 0 { r.extra.push(made.floor.clone()); r.extra_look.push(c.look) }
+    if made.trim.triangle_count() > 0 { r.extra.push(made.trim.clone()); r.extra_look.push(c.trim_look) }
+    r.next += 1
+    r.next >= r.cuts.len()
+}
+
+fn Rough.piece(r: Rough, p: Plan) -> Piece {
+    let out = Piece { key: 0, looks: [], meshes: [] }
+    out.looks.push("")
+    out.meshes.push(r.mesh.clone())
+    for i in 0..r.extra.len() { out.add(if r.extra_look[i] == NONE { "" } else { p.looks[r.extra_look[i].to_u64()].clone() }, r.extra[i].clone()) }
+    out
+}

@@ -10,7 +10,7 @@ import { diff, line, printed, readable, visible } from './words.mjs';
 const TITLES = {
   world_describe: ['Looking around', 'Looked around'], world_list: ['Looking for things', 'Looked for things'], world_get: ['Looking closely', 'Looked closely'],
   world_pointing: ['Looking where you point', 'Looked where you point'], world_screenshot: ['Looking at the picture', 'Looked at a picture'],
-  world_edit: ['Changing the world', 'Changed the world'], world_undo: ['Undoing', 'Took changes back'],
+  world_edit: ['Changing the world', 'Changed the world'], model_help: ['Reading how to make models', 'Read how to make models'], world_undo: ['Undoing', 'Took changes back'],
   experience_tools: ['Looking around', 'Looked at what the experience can do'], experience_call: ['Using the experience', 'Used the experience'],
   browser: ['Using the browser', 'Used the browser'], browser_pluck: ['Taking it out of the page', 'Took it out of the page'], browser_look: ['Looking at the page', 'Looked at the page'],
   source_read: ['Reading the code', 'Read the code'], source_write: ['Changing the code', 'Changed the code'], rebuild: ['Building', 'Built it'],
