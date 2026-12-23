@@ -7,7 +7,10 @@ const EYE_HEIGHT = 1.6;
 
 /** Why a session didn't open. `message` is fit to show; `code` is for branching. */
 export class SessionError extends Error {
-  /** @param {'unsupported'|'insecure'|'no-headset'|'denied'|'gesture'|'busy'|'ended'|'failed'} code */
+  /**
+   * 'renderer' means the headset works but not with this renderer: try again with a WebGL2 one.
+   * @param {'unsupported'|'insecure'|'no-headset'|'renderer'|'denied'|'gesture'|'busy'|'ended'|'failed'} code
+   */
   constructor(code, message, cause) {
     super(message, { cause });
     this.name = 'SessionError';
@@ -50,8 +53,9 @@ export function sessionInit({ mode, wants = 0, renderer = null, features = [], f
     optional.push(`${level}-fixed-foveation-level`);
   }
   for (const feature of features) if (!optional.includes(feature)) optional.push(feature);
-  // A WebGPU renderer has nothing to draw into without this, so it can't be optional.
-  if (renderer?.kind === 'webgpu') init.requiredFeatures = ['webgpu'];
+  // Without these the renderer has nothing to draw into, so they can't be optional.
+  const required = renderer?.sessionFeatures ?? [];
+  if (required.length) init.requiredFeatures = [...required];
   return init;
 }
 
@@ -74,7 +78,11 @@ export function chooseFrameRate(rates, targetHz = 0, maxHz = Infinity) {
   return best || fastest;
 }
 
-async function explain(error, mode) {
+const wrongRenderer = (cause) => new SessionError(
+  'renderer', 'This headset\'s browser cannot show this renderer.', cause,
+);
+
+async function explain(error, mode, init) {
   const { name } = error;
   const kind = mode === 'immersive-ar' ? 'mixed reality' : 'VR';
   if (name === 'SecurityError') {
@@ -86,6 +94,9 @@ async function explain(error, mode) {
   // Chromium reports a refused permission as NotSupportedError, the same as having no headset, so
   // ask again whether the mode works to tell them apart.
   const supported = await navigator.xr.isSessionSupported(mode).catch(() => false);
+  // It is also how a missing required feature looks. If it was a permission after all, trying again
+  // without the feature says so.
+  if (name === 'NotSupportedError' && supported && init.requiredFeatures) return wrongRenderer(error);
   if (name === 'NotAllowedError' || (name === 'NotSupportedError' && supported)) {
     return new SessionError(
       'denied', `The browser did not allow ${kind}. Check this site's permissions, then try again.`, error,
@@ -102,14 +113,14 @@ async function requestSession(mode, init) {
   } catch (error) {
     // Optional features should never fail a session, but a browser that doesn't know a depth
     // setting throws a TypeError. Asking again after any other error could prompt someone twice.
-    if (!(error instanceof TypeError) || !init.depthSensing) throw await explain(error, mode);
+    if (!(error instanceof TypeError) || !init.depthSensing) throw await explain(error, mode, init);
   }
   const { depthSensing, ...rest } = init;
   rest.optionalFeatures = init.optionalFeatures.filter((f) => f !== 'depth-sensing');
   try {
     return { session: await navigator.xr.requestSession(mode, rest), asked: rest };
   } catch (error) {
-    throw await explain(error, mode);
+    throw await explain(error, mode, rest);
   }
 }
 
@@ -139,11 +150,15 @@ export async function openSession({
   }
   if (!navigator.xr) throw new SessionError('unsupported', 'This browser cannot open a headset session.');
 
+  // Known before asking, so the click is still good for another try.
+  if (renderer?.capabilities?.xr === false) throw wrongRenderer();
+
   const early = detectProfile();
   const init = sessionInit({
     mode, wants, renderer, features, foveation: early.foveation, quest: early.device === abi.DEVICE_QUEST,
   });
   const { session, asked } = await requestSession(mode, init);
+  const granted = session.enabledFeatures;
 
   let ended = false;
   let bound = false;
@@ -157,6 +172,7 @@ export async function openSession({
   });
 
   try {
+    if (granted && init.requiredFeatures?.some((f) => !granted.includes(f))) throw wrongRenderer();
     await askFormFactors();
     const profile = detectProfile(session);
     let { device } = profile;
@@ -178,9 +194,11 @@ export async function openSession({
       mode: mode === 'immersive-ar' ? abi.MODE_AR : abi.MODE_VR,
       profile,
       /** What the browser granted, or what was asked for if it is too old to say. */
-      features: new Set(session.enabledFeatures ?? [...(asked.requiredFeatures ?? []), ...asked.optionalFeatures]),
+      features: new Set(granted ?? [...(asked.requiredFeatures ?? []), ...asked.optionalFeatures]),
       /** True when the floor's height is an assumption. */
       floorGuessed,
+      /** True when `XRView.projectionMatrix` maps depth to 0..1, as it does in a WebGPU session. */
+      zeroToOne: renderer?.kind === 'webgpu',
       visible: session.visibilityState === 'visible',
       /** Set by `createQuality` from frame timing. */
       measuredHz: 0,

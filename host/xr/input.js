@@ -153,7 +153,11 @@ class XRInput {
     session.addEventListener('squeezeend', (e) => { this.record(e.inputSource).pressed &= ~abi.BTN_SQUEEZE; });
   }
 
-  /** Fills everything about the headset for this frame: all of `input` but the time and `dt`. */
+  /**
+   * Fills everything about the headset for this frame: all of `input` but the time and `dt`.
+   * Call it before every `bxr_frame`, which moves the head and views it finds into the world. In a
+   * frame with no viewer pose there are none to write, so skip `bxr_frame` too.
+   */
   write(frame, pose, input) {
     if (this.fresh) {
       this.fresh = false;
@@ -213,6 +217,10 @@ class XRInput {
       const at = abi.IN_VIEWS + i * abi.VIEW_STRIDE;
       writeInverse(input, at, views[i].transform.matrix);
       input.set(views[i].projectionMatrix, at + 16);
+      if (this.xr.zeroToOne) {
+        // The contract has depth at -1..1, which Blood culls with.
+        for (let c = at + 16; c < at + 32; c += 4) input[c + 2] = 2 * input[c + 2] - input[c + 3];
+      }
     }
   }
 

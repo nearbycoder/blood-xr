@@ -398,6 +398,6 @@ test('a frame allocates nothing in host/xr', async (t) => {
   const sum = (file) => Object.entries(bytes).reduce((n, [key, size]) => n + (key.startsWith(file) ? size : 0), 0) / frames;
   console.log(`bytes a frame over ${frames} frames: input.js ${sum('input.js').toFixed(1)}, adapt.js ${sum('adapt.js').toFixed(1)}`);
   assert.ok(sum('input.js') < 8, JSON.stringify(bytes));
-  // A few numbers get boxed until V8 has optimised this file; it does so after some minutes.
+  // V8 boxes a few numbers until it has optimised this file.
   assert.ok(sum('adapt.js') < 100, JSON.stringify(bytes));
 });
