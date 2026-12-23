@@ -18,7 +18,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
       assert.deepEqual(checkWasm(wasm, { edit }), []);
       // The largest today are slicer, 728 KB, and nightwatch, 1370 KB to change. Look at what brought in the rest.
-      assert.ok(bytes < (edit ? 1536 : 768) * 1024, `${bytes} bytes`);
+      // The playground carries a builder of anything, its physics and what is ready-made, about half of it for the first two.
+      const most = name === 'playground' ? [1600, 2176] : [768, 1536];
+      assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
     });
