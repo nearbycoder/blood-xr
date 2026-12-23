@@ -22,9 +22,6 @@ const hex = (h) => (h >>> 0).toString(16).padStart(8, '0');
 /** What native/host.c does, in JavaScript. */
 async function inNode(wasm) {
   const x = await Experience.load(readFileSync(wasm));
-  // Not every experience writes every word, and these start as whatever the memory held.
-  x.out.fill(0);
-  x.env.fill(0);
   let hash = 2166136261;
   const frames = script();
   for (const input of frames) {
