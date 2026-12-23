@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { open } from './browser.mjs';
+import { startWorld } from './browse-kit.mjs';
+import { inside, prepare, travel } from './menu-kit.mjs';
 import { buildPortal, buildPublished } from './portal.mjs';
 
 buildPortal();
@@ -219,3 +221,28 @@ for (const kind of ['webgl2', 'webgpu']) {
     assert.deepEqual(errors, []);
   });
 }
+
+test('from the middle of a round to the hall and on into other worlds, by ☰ alone', { timeout: 120_000 }, async (t) => {
+  const { page, errors, close } = await inside('/demos/viscera/');
+  t.after(close);
+  await page.evaluate(() => app.x.command('{"op":"tool","name":"round","args":{"action":"start","mode":"calm"}}'));
+  await page.waitForTimeout(1000);
+  await travel(page);
+  assert.deepEqual(errors, []);
+});
+
+test('the same on the live server, where every world is built as it is asked for', { timeout: 240_000 }, async (t) => {
+  const lines = [];
+  const world = await startWorld({ experience: 'slicer' });
+  t.after(world.close);
+  const { page, bridge, errors } = world;
+  bridge.on('controller', (line) => lines.push(line));
+  await page.waitForFunction(() => app.menu);
+  await prepare(page);
+  errors.length = 0; // the page that asks for a code has some of its own
+  await page.evaluate(() => app.x.command('{"op":"tool","name":"round","args":{"action":"start"}}'));
+  await page.waitForTimeout(1000);
+  await travel(page);
+  assert.ok(lines.includes('left controller: button 7 was pressed. It opens the menu.'), lines.join('\n'));
+  assert.deepEqual(errors, []);
+});

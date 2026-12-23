@@ -239,6 +239,19 @@ test('a lost context comes back with everything in it', async (t) => {
   assert.deepEqual(errors, []);
 });
 
+test('what the host draws over a world has materials of its own, and no wall hides it', async (t) => {
+  const { page, errors } = await scene(t);
+  const seen = await page.evaluate(() => fixture.overlaid(renderer, async (x) => {
+    renderer.begin(x);
+    await renderer.ready();
+    for (let i = 0; i < 5; i++) draw(x);
+    return [probe(0.5, 0.5), probe(0.1, 0.5)];
+  }));
+  assert.deepEqual(seen, { with: ['green', 'red'], reset: ['green', 'none'], without: ['red', 'red'] });
+  assert.deepEqual(await page.evaluate(() => fixture.glErrors(gl)), []);
+  assert.deepEqual(errors, []);
+});
+
 test('a mesh that streams gives everything back when it changes kind or the experience ends', async (t) => {
   const { page, errors } = await scene(t);
   const seen = await page.evaluate(() => {

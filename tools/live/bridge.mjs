@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { Library } from './keep.mjs';
 import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BROWSER } from '../build.mjs';
+import { BROWSER, MENU } from '../build.mjs';
 import { BrowseService } from './browse/service.mjs';
 import { Builder } from './builder.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
@@ -42,7 +42,7 @@ const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src '
 
 export class DeviceFault extends Error {}
 
-/** Events: `joined`, `left`, `said`, `agent`, `problem`, `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
+/** Events: `joined`, `left`, `controller` (what one reports, as a line), `said`, `agent`, `problem`, `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
 export class Bridge extends EventEmitter {
   static async start(options = {}) {
     const bridge = new Bridge(options);
@@ -332,7 +332,7 @@ export class Bridge extends EventEmitter {
     if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
     const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
     let body;
-    if (wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
+    if (wasm === MENU || wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
       const build = await this.builder.current(wasm);
       if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
       res.setHeader('x-bxr-build', build.id);
@@ -432,6 +432,8 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'mode') {
       peer.mode = mode(m.mode);
       if (peer.mode !== 'flat') this.touch(peer);
+    } else if (m.type === 'controller') {
+      this.emit('controller', clip(m.text, 400), peer);
     } else if (m.type === 'problem') {
       const problem = { kind: clip(m.kind, 20), text: clip(m.text, 4000), device: peer.name };
       if (peer.problems.push(problem) > 50) peer.problems.shift();

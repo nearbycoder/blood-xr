@@ -1,6 +1,6 @@
 // Builds experiences to dist/<name>.wasm.
 //
-//   node tools/build.mjs [name ...]     every experience in demos/, or the ones named
+//   node tools/build.mjs [name ...]     every experience in demos/, or the ones named, and the menu
 //     --publish         build for a website: smaller, and without live editing. Beside it goes
 //                       <name>.edit.wasm, which a page fetches only when somebody changes things by hand
 //     --jobs <n>        how many to build at once
@@ -29,18 +29,23 @@ export function experiences() {
   return readdirSync(join(root, 'demos')).filter((d) => existsSync(join(root, 'demos', d, 'package.blood'))).sort();
 }
 
+/** The headset's menu, which every page needs beside its own experience. */
+export const MENU = 'menu';
+
 /** The web browser that stands in a world. Only tools/live serves it, so no website has it. */
 export const BROWSER = 'browse';
 
 /** The folder that a name is built from. */
-export const folderOf = (name) => (name === BROWSER ? 'engine/browse' : `demos/${name}`);
+export const folderOf = (name) => (name === MENU ? 'engine/menu' : name === BROWSER ? 'engine/browse' : `demos/${name}`);
 
 async function run(command, args) {
   let result;
   // Of several compilers that start together, one is sometimes told that another has taken over.
   for (let tries = 0; tries < 4; tries++) {
     result = await once(command, args);
-    if (!/superseded by a newer owner/.test(result.text)) break;
+    // The packages that all projects on a computer share are away for a moment while another one fetches them.
+    if (/cannot read safe package tree/.test(result.text)) await once('blood', ['pkg', 'fetch']);
+    else if (!/superseded by a newer owner/.test(result.text)) break;
   }
   return result;
 }
@@ -143,8 +148,8 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
 
 /** Builds several at once and calls `done` with each result as it arrives. */
 export async function buildAll(names, { jobs = Math.min(8, Math.ceil(availableParallelism() / 2)), done = () => {}, ...options } = {}) {
-  // A published world has a second build, for changing things by hand.
-  const queue = names.flatMap((name) => (options.publish ? [[name, false], [name, true]] : [[name, false]]));
+  // A published world has a second build, for changing things by hand. The menu can't be changed.
+  const queue = names.flatMap((name) => (options.publish && name !== MENU ? [[name, false], [name, true]] : [[name, false]]));
   const results = [];
   await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
     while (queue.length) {
@@ -219,9 +224,9 @@ async function main(args) {
   }
   if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
   const all = experiences();
-  const unknown = names.filter((n) => n !== BROWSER && !all.includes(n));
+  const unknown = names.filter((n) => n !== MENU && n !== BROWSER && !all.includes(n));
   if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
-  const wanted = names.length ? [...new Set(names)] : all;
+  const wanted = [...new Set([...(names.length ? names : all), MENU])];
   const wide = Math.max(...wanted.map((n) => n.length)) + (options.publish ? ', to change by hand'.length : 0);
   const results = await buildAll(wanted, {
     ...options,

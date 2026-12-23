@@ -17,7 +17,8 @@ export function copyRepo() {
     cpSync(join(root, part), join(dir, part), { recursive: true });
   }
   mkdirSync(join(dir, 'home'));
-  return { dir, remove: () => rmSync(dir, { recursive: true, force: true }) };
+  // A build that was stopped may still be writing its last file.
+  return { dir, remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) };
 }
 
 /** Starts tools/live/mcp.mjs and speaks MCP to it. `era` picks the handshake, and `env` adds to its environment. */
@@ -67,9 +68,13 @@ export async function openBrowser({ headset = false, args = [], ...context } = {
   });
   if (headset) {
     await tab.addInitScript({ content: `${iwer};
+      // The emulator doesn't know ☰, which newer browsers report last.
+      const { buttons } = IWER.metaQuest3.controllerConfig.layout.left.gamepad;
+      if (buttons.length === 7) buttons.push({ id: 'menu', type: 'binary' });
       window.headset = new IWER.XRDevice(IWER.metaQuest3);
       window.headset.installRuntime({ forceInstall: true });
-      window.headset.position.set(0, 1.6, 0);` });
+      window.headset.position.set(0, 1.6, 0);
+      localStorage.setItem('bxr.menu', 'seen');` });
   }
   return { browser, tab, close: () => browser.close() };
 }

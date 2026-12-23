@@ -15,7 +15,7 @@ import { availableParallelism } from 'node:os';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { build } from './build.mjs';
+import { build, MENU } from './build.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'dist/site');
@@ -71,10 +71,13 @@ export function fill(html, worlds, up) {
 
 export const allWorlds = () => JSON.parse(readFileSync(join(root, 'site/worlds.json'), 'utf8'));
 
-/** The files of a world: what every visitor gets, and what a page fetches when somebody changes things by hand. */
-const files = ({ id }) => [`${id}.wasm`, `${id}.edit.wasm`];
+/** What the menu is built and named by, like a world. */
+const THE_MENU = { id: MENU };
 
-/** Builds what isn't there yet, a few at a time, and returns the worlds that have both their files. */
+/** The files of a world: what every visitor gets, and what a page fetches when somebody changes things by hand. */
+const files = (w) => (w === THE_MENU ? ['menu.wasm'] : [`${w.id}.wasm`, `${w.id}.edit.wasm`]);
+
+/** Builds what isn't there yet, a few at a time, and returns the worlds that have all their files. */
 async function published(worlds, keep) {
   const queue = worlds.flatMap((w) => files(w).map((file, i) => ({ w, edit: i === 1, built: join(root, 'dist/published', file) })))
     .filter(({ built }) => !keep || !existsSync(built));
@@ -85,6 +88,7 @@ async function published(worlds, keep) {
       const { ok, diagnostics } = await build(w.id, { publish: true, edit, out: built, optimize: false });
       if (ok || failed.has(w)) continue;
       failed.add(w);
+      if (w === THE_MENU) throw new Error(`${diagnostics}\nThe menu could not be built, and every world needs it.`);
       // One world that doesn't compile shouldn't take the site down with it.
       console.error(`${diagnostics}\n${w.id}: build failed, so the site leaves it out`);
     }
@@ -94,10 +98,11 @@ async function published(worlds, keep) {
 
 /** Writes dist/site and returns the worlds that are in it. `keep` uses worlds that are already built. */
 export async function assemble({ keep = false } = {}) {
-  const worlds = await published(allWorlds().filter(({ id }) => existsSync(join(root, `demos/${id}/index.html`))), keep);
+  const there = allWorlds().filter(({ id }) => existsSync(join(root, `demos/${id}/index.html`)));
+  const worlds = (await published([THE_MENU, ...there], keep)).filter((w) => w !== THE_MENU);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, 'dist'), { recursive: true });
-  for (const w of worlds) for (const file of files(w)) cpSync(join(root, 'dist/published', file), join(out, 'dist', file));
+  for (const w of [...worlds, THE_MENU]) for (const file of files(w)) cpSync(join(root, 'dist/published', file), join(out, 'dist', file));
   if (!worlds.length) throw new Error('No world could be built, so there is no site.');
   const copy = (path, keep = () => true) => cpSync(join(root, path), join(out, path), { recursive: true, filter: (from) => keep(relative(root, from)) });
   const page = (from, to, change = (html) => html) => {

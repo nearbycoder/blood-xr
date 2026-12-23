@@ -4,7 +4,7 @@ Anyone can change what is in any world, on the public site too. What they change
 
 ## How it's used
 
-**Change things** is the pencil beside the full-screen button. While it is on, the world holds still, so nothing is played by accident.
+**Change things** is the pencil beside the full-screen button. In a headset it is in the menu, under **Things**, with **Put everything back**. While it is on, the world holds still, so nothing is played by accident.
 
 | | With a mouse or a finger | In a headset |
 |---|---|---|
