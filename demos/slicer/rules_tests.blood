@@ -1,28 +1,20 @@
 namespace slicer
 
-// The same list is checked against the host's own score by tests/e2e/slicer.test.mjs.
-/// Sixteenths of the loop on which the melody has a note, for `SEED`.
-const MELODY: [u8; 47] = [
-    0, 3, 6, 8, 11, 14, 16, 19, 22, 24, 27, 30, 32, 35, 38, 40, 43, 46, 48, 51, 54, 56, 59, 62,
-    64, 67, 70, 72, 75, 78, 80, 83, 86, 88, 91, 94, 96, 99, 102, 104, 107, 112, 115, 118, 120, 123, 126,
-]
-
-test "the melody is the one the host plays" {
-    let song = Song.compose(SEED)
-    assert song.root == 46
-    let n: u64 = 0
-    for i in 0..STEPS {
-        if song.lead[i] == 0 { continue }
-        assert n < MELODY.len() && MELODY[n].to_u64() == i
-        assert song.lead[i] <= 5
-        n += 1
+test "every song has a chart that fits it" {
+    assert count() > 0
+    for i in 0..count() {
+        let t = track(i)
+        assert t.beats % 4 == 0 && t.steps() == t.beats.to_u64() * 4 && t.notes.len() == t.steps()
+        assert t.energy.len() >= t.beats.to_u64() / 4
+        assert t.bpm >= 60.0 && t.bpm <= 200.0 && t.level >= 1 && t.level <= 5 && t.preview < t.beats
+        for k in 0..t.steps() { assert t.hit(k) <= 9 && t.note(k) <= 5 }
+        for bar in 0..t.energy.len() { assert t.force(bar) >= 0.0 && t.force(bar) <= 1.0 }
     }
-    assert n == MELODY.len()
 }
 
-fn round_of(s: Setup) -> Vec<Note> {
+fn round_of(t: Track, s: Setup) -> Vec<Note> {
     let out: Vec<Note> = []
-    compose_round(Song.compose(SEED), s, mut out)
+    compose_round(t, s, mut out)
     out
 }
 
@@ -32,43 +24,59 @@ fn between(notes: Vec<Note>, from: f32, to: f32) -> u64 {
     n
 }
 
-test "every shape lands on a beat or a note of the melody" (seed: u64) {
-    let song = Song.compose(SEED)
-    let bar = (seed % 8).to_u32()
-    for one in [false, true] {
-        let notes = round_of(Setup { seed, bar, one })
-        for n in notes {
-            let k = ((n.beat * 4.0 + 0.5).to_u64() + bar.to_u64() * 16) % STEPS
-            // The last three sixteenths of the loop are the claps that close it.
-            assert song.lead[k] != 0 || k % 4 == 0 || k >= 125
-            assert n.beat >= 0.0 && n.beat < ROUND
+test "in every song, shapes land on what is heard and leave each hand time" {
+    for i in 0..count() {
+        let t = track(i)
+        for level in [Level.Gentle, Level.Usual, Level.Busy] {
+            for one in [false, true] {
+                let notes = round_of(t, Setup { seed: i + 1, one, level })
+                let seconds = t.beats.to_f32() * t.spb()
+                let rate = notes.len().to_f32() / seconds
+                assert rate > 0.6 && rate < 3.4
+                let last: [f32; 2] = [-9.0; 2]
+                let heard: u64 = 0
+                for n in notes {
+                    let k = (n.beat * 4.0 + 0.5).to_u64()
+                    if t.hit(k) >= 3 || t.note(k) != 0 || k % 4 == 0 { heard += 1 }
+                    assert n.beat >= 0.0 && n.beat < t.beats.to_f32()
+                    let h = if one { 0u64 } else { n.hand.to_u64() }
+                    // Together is a pair, which one swing takes.
+                    assert n.beat == last[h] || (n.beat - last[h]) * t.spb() > 0.31
+                    last[h] = n.beat
+                }
+                assert heard * 20 > notes.len() * 19
+            }
         }
     }
 }
 
-test "a round gets harder and leaves each hand time" (seed: u64) {
-    for one in [false, true] {
-        let notes = round_of(Setup { seed, bar: (seed % 8).to_u32(), one })
-        let parts = [between(notes, 0.0, 32.0), between(notes, 32.0, 64.0), between(notes, 64.0, 96.0), between(notes, 96.0, 128.0)]
-        assert parts[0] < parts[1] && parts[1] < parts[2] && parts[2] < parts[3]
-        assert notes.len() > 90 && notes.len() < 260
-        let last: [f32; 2] = [-9.0; 2]
-        for n in notes {
-            let h = if one { 0u64 } else { n.hand.to_u64() }
-            // Together is a pair, which one swing takes. Otherwise at least a quarter of a second.
-            assert n.beat == last[h] || (n.beat - last[h]) * SPB > 0.25
-            last[h] = n.beat
+test "a song asks for more as it goes on, and a harder pace asks for more throughout" {
+    let early: u64 = 0
+    let late: u64 = 0
+    for i in 0..count() {
+        let t = track(i)
+        let seconds = 1.0 / t.spb()
+        for one in [true, false] {
+            let last: u64 = 0
+            for level in [Level.Gentle, Level.Usual, Level.Busy] {
+                let notes = round_of(t, Setup { seed: i + 1, one, level })
+                assert notes.len() > last + 5
+                last = notes.len()
+                early += between(notes, 0.0, 25.0 * seconds)
+                late += between(notes, 60.0 * seconds, 85.0 * seconds)
+            }
         }
     }
+    assert late.to_f32() > early.to_f32() * 1.4
 }
 
-test "the same setup is the same round, and writing it again allocates nothing" {
-    let song = Song.compose(SEED)
-    let a = round_of(Setup { seed: 4 })
+test "the same song and setup is the same round, and writing it again allocates nothing" {
+    let t = track(0)
+    let a = round_of(t, Setup { seed: 4 })
     let b: Vec<Note> = []
-    compose_round(song, Setup { seed: 4 }, mut b)
+    compose_round(t, Setup { seed: 4 }, mut b)
     let before = std.perf.heap_allocs()
-    compose_round(song, Setup { seed: 4 }, mut b)
+    compose_round(t, Setup { seed: 4 }, mut b)
     assert std.perf.heap_allocs() == before
     assert a.len() == b.len()
     for i in 0..a.len() { assert a[i].x == b[i].x && a[i].angle == b[i].angle && a[i].beat == b[i].beat }
@@ -77,7 +85,7 @@ test "the same setup is the same round, and writing it again allocates nothing" 
 test "everybody can reach everything, sitting or standing" (seed: u64) {
     for one in [false, true] {
         let hand: u32 = if one && seed % 2 == 0 { LEFT } else { RIGHT }
-        let notes = round_of(Setup { seed, one, hand })
+        let notes = round_of(track(seed % count()), Setup { seed, one, hand })
         let eye: f32 = 0.95
         while eye < 2.0 {
             let l = Layout.fit(eye)
@@ -85,7 +93,7 @@ test "everybody can reach everything, sitting or standing" (seed: u64) {
             // shortest arm that eye height can mean.
             let arm = 0.36 * std.f32.clamp(eye, 1.05, 1.9)
             for n in notes {
-                let at = l.at(n, n.beat)
+                let at = l.at(n, 0.0)
                 let side: f32 = if (if one { hand } else { n.hand }) == LEFT { -1.0 } else { 1.0 }
                 let shoulder = math.Vec3.new(side * 0.17, eye - 0.2, 0.0)
                 assert at.distance(shoulder) < arm + LENGTH - 0.05
@@ -218,71 +226,97 @@ test "a row multiplies, and a miss or the wrong blade ends it" {
 
 // ── Time ───────────────────────────────────────────────────────────────────────────────────────
 
-/// How far the round is from the music, in beats, once whole bars are taken off.
-fn drift(c: Clock, music: f32) -> f32 {
-    let off = std.f32.rem_euclid(music - c.beat - c.bar.to_f32() * 4.0 + 16.0, LOOP) - 16.0
-    off.abs()
-}
-
 test "without music the round runs on its own clock" {
-    let c = Clock {}
-    let _ = c.step(0.01, bxr.abi.NO_BEAT)
-    c.start()
-    let from = c.beat
+    let c = Clock { spb: 0.4 }
     for _ in 0..720u64 { assert !c.step(1.0 / 72.0, bxr.abi.NO_BEAT) }
-    assert near(c.beat - from, 10.0 / SPB, 0.01) && !c.locked
+    assert near(c.beat, 25.0, 0.01) && !c.locked && !c.heard_any
 }
 
-test "music that starts late, stops, or freezes never stops the round" (seed: u64) {
+test "the round keeps to the song through a slow page, a pause and a hole" (seed: u64) {
     let rng = bxr.anim.Rng.new(seed)
-    let c = Clock {}
-    c.start()
-    let dt: f32 = 1.0 / 72.0
-    let late = rng.range(0.1, 20.0)
-    let time: f32 = 0.0
-    let music = bxr.abi.NO_BEAT
-    for _ in 0..4000u64 {
-        time += dt
-        let playing = time > late && !(time > late + 15.0 && time < late + 17.0)
-        // Paused, a page repeats the beat it had. Afterwards it goes on from there.
-        if playing { music = if music < -900.0 { -0.05 } else { music + dt / SPB } }
+    let spb: f32 = 60.0 / rng.range(80.0, 178.0)
+    let c = Clock { spb, beat: -8.0 }
+    let music: f32 = -8.0
+    let jumps: u64 = 0
+    for i in 0..4000u64 {
+        let dt = rng.range(0.006, 0.03)
+        // Paused, a page repeats the beat it had, and for a while there is no sound at all.
+        let paused = i > 900 && i < 960
+        let gone = i > 1500 && i < 1700
+        if !paused { music += dt / spb }
+        // A second passes while the page is hidden, and frames come no longer than a tenth.
+        if i == 2500 { music += 1.0 / spb }
         let was = c.beat
-        let _ = c.step(dt, music)
-        let ran = c.beat - was
-        // It may jump while nothing is in sight. After that it only leans.
-        if was > QUIET { assert ran < dt / SPB * 1.13 && ran > dt / SPB * 0.87 }
-        // Long enough after each start for any lean to be over.
-        if playing && ((time > late + 13.0 && time < late + 15.0) || time > late + 31.0) {
-            assert drift(c, music) < 0.02
+        if c.step(dt, if gone { bxr.abi.NO_BEAT } else { music }) { jumps += 1 } else {
+            assert c.beat - was < dt / spb * 1.13 && c.beat - was > dt / spb * 0.87
+        }
+        if (i > 800 && i < 900) || (i > 2300 && i < 2500) || i > 3500 { assert (c.beat - music).abs() < 0.03 }
+    }
+    assert jumps >= 1 && jumps < 4
+}
+
+test "the host's own music only sets the beat, not the place in the song" {
+    let c = Clock { spb: 0.5, beat: 41.2, loose: true }
+    let music: f32 = 3.0
+    for _ in 0..1500u64 {
+        music += 0.02
+        assert !c.step(0.01, music)
+    }
+    assert c.beat > 70.0
+    let off = c.beat - music
+    assert near(off, std.f32.round(off * 0.25) * 4.0, 0.03)
+}
+
+test "a song comes early enough to see the first shape on its way" {
+    for i in 0..count() {
+        let t = track(i)
+        let up = t.run_up()
+        assert up * t.spb() > LEAD + 0.5 && up * t.spb() < 7.0 && std.f32.rem_euclid(up, 4.0) == 0.0
+    }
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────────────────────────
+
+const SONG_TEXT: str = "0:You 2:said 4:it,\n16:I 18:agree 20:with 22:everything 24:you 26:have 28:ever 30:said\nbad 40: x:y\n48:You 50:said 52:it,"
+
+test "a line of a song is laid out without overlapping, and one sung twice is the chorus" {
+    let w = bxr.World.new()
+    let ui = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let l = Lyrics.new(mut w, ui)
+    l.load(mut w, SONG_TEXT)
+    assert l.words.len() == 14 && l.verses.len() == 3
+    assert l.verses[0].big && !l.verses[1].big && l.verses[2].big
+    assert l.verses[1].rows == 2 && l.verses[0].rows == 1 && l.verses[1].begin == 4.0 && l.verses[1].end == 7.5
+    for v in l.verses {
+        assert v.wide <= ROW
+        for i in v.first + 1..v.first + v.count {
+            let (a, b) = (l.words[i - 1], l.words[i])
+            assert b.row == a.row + 1 || b.x - a.x > (l.wide(i) + l.wide(i - 1)) * 0.5 + SPACE - 0.01
         }
     }
 }
 
-test "a round started over music begins on a bar" (seed: u64) {
-    let rng = bxr.anim.Rng.new(seed)
-    let music = rng.range(0.0, 200.0)
-    let c = Clock {}
-    for _ in 0..10u64 {
-        music += 0.03
-        let _ = c.step(0.016, music)
+test "words come on their beat, stay to be read, and allocate nothing" {
+    let w = bxr.World.new()
+    let ui = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let l = Lyrics.new(mut w, ui)
+    let spill = Spill.new()
+    l.load(mut w, SONG_TEXT)
+    let place = Place { pose: bxr.input.Pose { pos: math.Vec3.new(0.0, 2.0, -13.0), rot: math.Quat.IDENTITY }, size: 0.33, widest: 9.0, far: 13.0 }
+    let before = std.perf.heap_allocs()
+    let beat: f32 = -2.0
+    while beat < 20.0 {
+        beat += 0.03
+        l.step(mut w, mut spill, beat, 0.5, place)
+        let up: u64 = 0
+        for s in l.shown { if s.used { up += 1 } }
+        if beat < 0.0 { assert up == 0 }
+        if beat > 1.05 && beat < 3.9 { assert up == 3 }
+        // The end of the line stays a second and a half after it was sung.
+        if beat > 7.55 && beat < 10.0 { assert up >= 8 }
+        if beat > 18.5 { assert up == 0 }
     }
-    c.start()
-    assert c.beat > -10.1 && c.beat <= -5.9
-    assert drift(c, music) < 0.01
-    assert !c.step(0.016, music + 0.03)
-}
-
-test "a gentle round has fewer shapes than a usual one, and a busy one more" {
-    let song = Song.compose(SEED)
-    for one in [true, false] {
-        let last: u64 = 0
-        for level in [Level.Gentle, Level.Usual, Level.Busy] {
-            let notes: Vec<Note> = []
-            compose_round(song, Setup { seed: 41, one, level }, mut notes)
-            assert notes.len() > last + 10
-            last = notes.len()
-        }
-    }
+    assert std.perf.heap_allocs() == before
 }
 
 test "the light behind a blade runs smoothly through every place it has been" {

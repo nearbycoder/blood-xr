@@ -3,11 +3,19 @@ namespace slicer
 
 pub const TOOLS: str = r#"[{
     "name": "round",
-    "description": "Start a round, stop it and go back to the title, or ask how it is going. A round lasts 69 seconds and its first shape lands about four seconds after the start.",
+    "description": "Start a round, stop it and go back to the title, or ask how it is going. A round is one song, about two minutes, and its first shape lands a few seconds after the start.",
     "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "stop", "score"]}}, "required": ["action"]}
 }, {
+    "name": "song",
+    "description": "Choose the song for the next round by its title, or list the songs there are by leaving the title out.",
+    "params": {"type": "object", "properties": {"title": {"type": "string"}}}
+}, {
+    "name": "setting",
+    "description": "Switch the words of sung songs (lyrics) or the calmer light with less movement in it (calm) on or off. It is remembered.",
+    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["lyrics", "calm"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
+}, {
     "name": "level",
-    "description": "Choose how many shapes come: gentle, usual or busy. Works at once, also in the middle of a round. Only usual rounds with shapes of size 1 count for the best score.",
+    "description": "Choose how many shapes come: gentle, usual or busy. Works at once, also in the middle of a round. Each has a best score of its own for every song.",
     "params": {"type": "object", "properties": {"level": {"type": "string", "enum": ["gentle", "usual", "busy"]}}, "required": ["level"]}
 }, {
     "name": "shape_size",
@@ -42,13 +50,37 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                 "busy" => .Busy
                 _ => return "\"level\" is \"gentle\", \"usual\" or \"busy\"."
             }
-            g.level = now
-            g.setup.level = now
+            // Changing it on the way would make two different rounds of one.
             if g.stage == .Playing {
-                g.fair = g.fair && now == .Usual
-                rewrite(mut g)
+                g.fair = g.fair && now == g.level
+                g.setup.level = now
+                rewrite(mut g, mut w)
             }
+            set_level(mut g, mut w, now)
             "Rounds are $level now."
+        }
+        "song" => {
+            let title = bxr.live.text_arg(args, "title") ?? ""
+            for i in 0..count() {
+                if track(i).title != title { continue }
+                if g.stage == .Playing { return "A round is being played. Stop it first." }
+                choose_song(mut g, mut w, i)
+                g.preview_in = 0.1
+                return "The next round is $title."
+            }
+            let all = "\"title\" is one of:"
+            for i in 0..count() {
+                let t = track(i)
+                all.push(" ${t.title} (${t.genre}, difficulty ${t.level} of 5);")
+            }
+            all
+        }
+        "setting" => {
+            let which = bxr.live.text_arg(args, "name") ?? ""
+            let to = bxr.live.text_arg(args, "to") ?? ""
+            if (which != "lyrics" && which != "calm") || (to != "on" && to != "off") { return "\"name\" is \"lyrics\" or \"calm\", and \"to\" is \"on\" or \"off\"." }
+            if which == "calm" { set_calm(mut g, mut w, to == "on") } else { set_words(mut g, mut w, to == "on") }
+            "Done: $which $to."
         }
         "shape_size" => {
             let size = bxr.live.number_arg(args, "size") ?? return "\"size\" is a number; it is ${g.size} now."
@@ -67,10 +99,10 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 priv fn Game.describe(g: Game) -> str {
     let t = g.tally
-    let best = "Best with one hand ${g.best[0]}, with two ${g.best[1]}."
+    let best = "The song is ${g.track.title}; the best at this pace is ${g.best[g.pick * 3 + g.level.index()]}."
     match g.stage {
         .Title => "Nobody is playing. $best"
-        .Playing => "Playing, beat ${std.f32.max(g.clock.beat, 0.0).to_u32()} of ${ROUND.to_u32()}: score ${t.score}, cut ${t.cut}, missed ${t.missed}, ${t.combo} in a row. $best"
+        .Playing => "Playing, beat ${std.f32.max(g.clock.beat, 0.0).to_u32()} of ${g.track.beats}: score ${t.score}, cut ${t.cut}, missed ${t.missed}, ${t.combo} in a row. $best"
         .Over => "The round is over: score ${t.score}, cut ${t.cut}, missed ${t.missed}, cleanness ${t.percent()} out of 100. $best"
     }
 }
@@ -83,9 +115,9 @@ priv fn Game.pack(g: Game) -> str {
     let level: u32 = match g.level { .Gentle => 0, .Usual => 1, .Busy => 2 }
     let p = g.home.pos
     let who = "\"mode\":${g.mode},\"blend\":${g.blend},\"eye\":${g.eye},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"turn\":${bxr.input.heading(g.home)}"
-    let when = "\"stage\":$stage,\"beat\":${g.clock.beat},\"bar\":${g.clock.bar},\"rounds\":${g.rounds},\"grace\":${g.mood.grace},\"idle\":${g.idle}"
+    let when = "\"stage\":$stage,\"beat\":${g.clock.beat},\"loose\":${bit(g.clock.loose)},\"wait\":${g.wait},\"song\":${g.pick},\"rounds\":${g.rounds},\"grace\":${g.mood.grace},\"idle\":${g.idle}"
     let how = "\"one\":${bit(g.one)},\"hand\":${g.setup.hand},\"level\":$level,\"size\":${g.size},\"fair\":${bit(g.fair)}"
-    let score = "\"score\":${t.score},\"cut\":${t.cut},\"missed\":${t.missed},\"combo\":${t.combo},\"longest\":${t.longest},\"raw\":${t.raw},\"best1\":${g.best[0]},\"best2\":${g.best[1]}"
+    let score = "\"score\":${t.score},\"cut\":${t.cut},\"missed\":${t.missed},\"combo\":${t.combo},\"longest\":${t.longest},\"raw\":${t.raw}"
     "{$who,$when,$how,$score}"
 }
 
@@ -104,7 +136,10 @@ priv fn unpack(mut g: Game, mut w: bxr.World, s: str) {
     g.placed = true
     g.level = match whole(s, "level") { 0 => .Gentle, 2 => .Busy, _ => .Usual }
     g.size = std.f32.clamp(real(s, "size", 1.0), 0.6, 1.8)
-    g.best = [whole(s, "best1"), whole(s, "best2")]
+    recall(mut g, mut w)
+    g.pick = whole(s, "song").to_u64() % count()
+    g.track = track(g.pick)
+    g.lyrics.load(mut w, g.track.lyrics)
     g.idle = real(s, "idle", 0.0)
     g.mood.grace = real(s, "grace", 0.3)
     g.rounds = whole(s, "rounds").to_u64()
@@ -115,20 +150,25 @@ priv fn unpack(mut g: Game, mut w: bxr.World, s: str) {
     g.one = whole(s, "one") == 1
     g.fair = whole(s, "fair") == 1
     g.clock.beat = real(s, "beat", 0.0)
-    g.clock.bar = whole(s, "bar") % 8
+    g.clock.spb = g.track.spb()
+    g.clock.loose = whole(s, "loose") == 1
+    g.wait = real(s, "wait", -1.0)
+    // Sound goes on through a rebuild, so nothing has to be asked for again.
+    g.heard = g.pick
     g.stage = match whole(s, "stage") { 1 => .Playing, 2 => .Over, _ => .Title }
     g.setup = if g.stage == .Title {
-        Setup { idle: true, seed: 7 }
+        Setup { idle: true, seed: 7, from: g.clock.beat }
     } else {
-        Setup { bar: g.clock.bar, seed: g.rounds + 40, one: g.one, hand: whole(s, "hand") % 2, level: g.level }
+        Setup { seed: g.pick + 1, one: g.one, hand: whole(s, "hand") % 2, level: g.level }
     }
-    compose_round(g.song, g.setup, mut g.notes)
+    compose_round(g.track, g.setup, mut g.notes)
     g.next = 0
     ground(mut g, mut w)
     dress(mut g, mut w)
     place_words(mut g, mut w)
     if g.stage == .Over { write_result(mut g, mut w, false) }
     offer(mut g, g.stage != .Playing)
+    g.lyrics.seek(mut w, g.clock.beat)
 }
 
 priv fn real(s: str, key: str, or: f32) -> f32 { bxr.live.number_arg(s, key) ?? or }
