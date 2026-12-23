@@ -46,9 +46,9 @@ try {
   bridge.ask = async (peer, method, params, timeout) => {
     // Measure the first substantial geometry change as well as the end of a sliced build.
     const current = row;
-    if (current && [].concat(params?.request ?? []).some((r) => r?.op === 'workshop')) {
+    if (current && current.visible === undefined && [].concat(params?.request ?? []).some((r) => ['model', 'workshop'].includes(r?.op))) {
       const triangles = await page.evaluate(() => app.renderer.stats.triangles);
-      void page.waitForFunction((n) => Math.abs(app.renderer.stats.triangles - n) > 1500, triangles, { timeout: 5000 })
+      void page.waitForFunction((n) => Math.abs(app.renderer.stats.triangles - n) > 400, triangles, { timeout: 5000 })
         .then(() => { if (current === row) current.visible ??= since(); }, () => {});
     }
     const reply = await ask.call(bridge, peer, method, params, timeout);
@@ -73,8 +73,15 @@ try {
     const over = new Promise((done) => { const f = (state) => { if (['ready', 'failed'].includes(state.state)) { host.off('state', f); done(); } }; host.on('state', f); });
     const reply = page.evaluate((w) => new Promise((done) => { app.live.addEventListener('reply', (e) => done(e.detail.text), { once: true }); app.live.say(w); }), words);
     from = performance.now();
+    const timed = o.shots ? [5, 30].map(seconds => setTimeout(async () => {
+      try {
+        const { image } = await page.evaluate(() => app.live.screenshot(1600));
+        writeFileSync(join(o.shots, `world-${key}-${seconds}s.jpg`), Buffer.from(image, 'base64'));
+      } catch { /* The page may have closed. */ }
+    }, seconds * 1000)) : [];
     const text = await reply;
     await over;
+    timed.forEach(clearTimeout);
     const took = [row.changed, row.answer, since()];
     took.forEach((v, i) => { total[i] += v ?? 0; });
     console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.steps.length > 1 ? ` changed at ${row.steps.join(', ')}` : ''}${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);

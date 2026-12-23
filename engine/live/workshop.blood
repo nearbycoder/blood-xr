@@ -5,11 +5,13 @@ fn empty_bay() -> bxr.workshop.Options {
     bxr.workshop.Options { room:0, car:false, arms:false, mill:false, rain:false, candles:false }
 }
 
-fn design(d: bxr.workshop.Options) -> str {
+fn design(d: bxr.workshop.Options,scene: str) -> str {
     if d.room == 0 && !d.car && !d.arms && !d.mill && !d.rain && !d.candles { return "" }
     let o = std.json.Writer.new()
     o.begin_object()
-    o.field_str("room", ["none","factory","chapel","floor"][d.room.to_u64()])
+    o.field_str("room", ["none","factory","chapel","floor","plan"][d.room.to_u64()])
+    if !scene.is_empty() { o.key("plan"); put_raw(mut o,scene) }
+    o.field_bool("storage",d.storage)
     o.field_bool("car",d.car)
     o.field_bool("arms",d.arms)
     o.field_bool("mill",d.mill)
@@ -25,7 +27,7 @@ fn design(d: bxr.workshop.Options) -> str {
 }
 
 fn options(v: std.json.Value, old: bxr.workshop.Options) -> bxr.workshop.Options fails { Fault } {
-    only(v, "workshop", ["room","car","arms","mill","rain","candles","wet","chips","rust","cool","warm"])?
+    only(v, "workshop", ["room","car","arms","mill","rain","candles","wet","chips","rust","cool","warm","plan","storage"])?
     let d = old
     if v.get_view("room") is .Some(a) {
         d.room = match words(a,"room")? {
@@ -33,9 +35,11 @@ fn options(v: std.json.Value, old: bxr.workshop.Options) -> bxr.workshop.Options
             "factory" => 1u32
             "chapel" => 2u32
             "floor" => 3u32
+            "plan" => 4u32
             _ => fail Fault { text: "room takes factory, chapel, floor or none" }
         }
     }
+    if v.get_view("storage") is .Some(a) { d.storage=flag(a,"storage")? }
     if v.get_view("car") is .Some(a) { d.car = flag(a,"car")? }
     if v.get_view("arms") is .Some(a) { d.arms = flag(a,"arms")? }
     if v.get_view("mill") is .Some(a) { d.mill = flag(a,"mill")? }
@@ -49,19 +53,28 @@ fn options(v: std.json.Value, old: bxr.workshop.Options) -> bxr.workshop.Options
     d
 }
 
-fn Live.install(mut l: Live, mut w: bxr.World, d: bxr.workshop.Options) {
-    l.workshop_text = design(d)
+fn Live.install(mut l: Live, mut w: bxr.World, d: bxr.workshop.Options,plan: str = "") {
+    l.workshop_text = design(d,plan)
     if l.workshops.len() == 0 {
         if l.workshop_text.is_empty() { return }
         l.workshops.push(bxr.workshop.Stage.new(mut w,d))
     } else { l.workshops[0].change(mut w,d) }
+    if plan!=l.effects.source {
+        l.effects.set(mut w,mut l.workshops[0],plan)
+        for m in mut l.models { if !m.source.is_empty() { m.due=true } }
+    }
     l.build_room = !l.workshop_text.is_empty()
 }
 
 fn Live.restore_room(mut l: Live, mut w: bxr.World, text: str) {
     if text.is_empty() { l.install(mut w,empty_bay()); return }
     let d = options(read_source(text),empty_bay()) catch { Fault { .. } => { return } }
-    l.install(mut w,d)
+    l.install(mut w,d,plan_text(read_source(text),""))
+}
+
+fn plan_text(v: std.json.Value,fallback: str) -> str {
+    if v.get_view("plan") is .Some(p) { return p.to_owned().encode() }
+    fallback.clone()
 }
 
 fn Live.workshop(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
@@ -69,7 +82,22 @@ fn Live.workshop(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Ste
     let was = if l.workshops.len() == 0 { empty_bay() } else { l.workshops[0].design }
     let d = options(v,was)?
     let before = l.workshop_text.clone()
-    l.install(mut w,d)
+    let plan = if d.room==4 { plan_text(v,l.effects.source) } else { "" }
+    if !plan.is_empty() { let _=read_scene(read_source(plan))? }
+    // Changing a lamp or adding rain reuses the whole table, even in a crowded world.
+    let needed = if l.workshops.len()==0 { 13u64 } else { 0u64 }
+    if !plan.is_empty() && l.effects.mesh.len()==0 { needed+=5 }
+    if d.car && !was.car { needed+=6 }
+    if d.arms && !was.arms { needed+=4 }
+    if d.mill && !was.mill { needed+=1 }
+    if d.room==1 && was.room!=1 { needed+=2 }
+    if d.room==2 && was.room!=2 { needed+=1 }
+    if d.candles && !was.candles { needed+=2 }
+    if d.rain && !was.rain { needed+=1 }
+    if w.material_count()+needed > bxr.abi.MAX_MATERIALS {
+        fail Fault { text:"Not enough free materials for this room." }
+    }
+    l.install(mut w,d,plan)
     step.changes.push(Change.Workshop { before, after:l.workshop_text.clone() })
     if l.build_room { return "{\"ok\":true,\"building\":true}" }
     "{\"ok\":true}"
@@ -84,6 +112,22 @@ pub fn Live.operate(mut l: Live, mut w: bxr.World, f: bxr.input.Frame) -> bool {
 
 /// Put the light back after a world with its own sky has updated.
 pub fn Live.illuminate(mut l: Live, mut w: bxr.World, f: bxr.input.Frame) {
+    if l.effects.first {
+        // Keep the measured head height and heading in tracking space. Move its floor origin once.
+        let tracked=f.rig.to_room(f.head)
+        let forward=tracked.forward()
+        let rig=bxr.input.Rig { yaw:std.f32.atan2(forward.x,-forward.z) }
+        rig.pos=l.effects.entry.sub(rig.rot().mul_vec3(math.Vec3.new(tracked.pos.x,0.0,tracked.pos.z)))
+        w.rig=rig
+        l.effects.first=false
+    }
+    l.effects.eye=f.head.pos
+    for m in mut l.models {
+        if m.motion.len()>0 && !m.due && w.alive(m.standing.root) && w.shown(m.standing.root) {
+            m.motion[0].tick(mut w,f,m.standing.root)
+        }
+    }
+    if !l.effects.source.is_empty() { l.effects.tick(mut w,f.dt) }
     if l.workshops.len() > 0 && !l.workshops[0].driving() { l.workshops[0].tick(mut w,f) }
 }
 //-agent

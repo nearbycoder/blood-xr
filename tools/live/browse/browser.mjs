@@ -5,15 +5,15 @@
 // network (guard.mjs), can't save a file, can't ask for the camera, the microphone or the place, and
 // what is read out of them is only ever data.
 import { EventEmitter } from 'node:events';
-import { Chrome, BrowserFault } from './chrome.mjs';
+import { Chrome, BrowserFault, TRIM } from './chrome.mjs';
 import { Guard } from './guard.mjs';
-import { look, state } from './look.js';
+import { look, state, writing } from './look.js';
 
 export { BrowserFault };
 /** The page's size in its own units. The picture is 1.5 times as fine. */
 export const WIDTH = 1024, HEIGHT = 640, SHARPNESS = 1.5;
 const READ_EVERY = 500;
-const IDLE = 10 * 60_000;
+const IDLE = 10 * 60_000, IDLE_WINDOW = 60 * 60_000;
 const LARGEST_FILE = 40 << 20;
 const PATIENCE = 8000;
 /** How long one press, move or scroll may take before the next goes anyway. */
@@ -67,11 +67,14 @@ export function sniff(b) {
  * forward, typing }), `note` (something to tell the person) and `closed` (why).
  */
 export class Browser extends EventEmitter {
-  #options; #chrome = null; #guard = null; #session; #target; #frame; #world = null; #idle = null; #reading = null; #queue = []; #busy = false; #frames = false; #starting = null;
+  #windowId = null; #options; #chrome = null; #guard = null; #session; #target; #frame; #world = null; #idle = null; #reading = null; #queue = []; #busy = false; #frames = false; #starting = null;
   page = { address: '', title: '', loading: false, back: false, forward: false, typing: false };
   engine = 'google';
 
-  /** `home` is the bridge's own folder. `also` lets tests serve pages from here. */
+  /** Whether the running one has a window on the computer's screen. */
+  windowed = false;
+
+  /** `home` is the bridge's own folder. `also` lets tests serve pages from here. `window()` says whether to open one. */
   constructor(options) {
     super();
     this.#options = options;
@@ -91,10 +94,13 @@ export class Browser extends EventEmitter {
     guard.on('refused', (host) => { try { if (new URL(this.#wanted).hostname.replace(/^\[|\]$/g, '') === host) this.emit('note', 'That address is not on the public internet, and this browser opens nothing else.'); } catch { /* nothing asked for yet */ } });
     let chrome;
     try {
-      chrome = this.#chrome = new Chrome({ home, exe, proxy: guard.port, width: WIDTH, height: HEIGHT, sharpness: SHARPNESS });
-      chrome.on('gone', () => this.#over(chrome, 'stopped'));
+      const window = this.windowed = this.#options.window?.() === true;
+      chrome = this.#chrome = new Chrome({ home, exe, proxy: guard.port, width: WIDTH, height: HEIGHT, sharpness: SHARPNESS, window });
+      // Someone at the computer can quit it, and that is no fault.
+      chrome.on('gone', () => this.#over(chrome, window ? 'window' : 'stopped'));
       const { targetInfos } = await chrome.send('Target.getTargets');
-      this.#target = targetInfos.find((t) => t.type === 'page')?.targetId ?? (await chrome.send('Target.createTarget', { url: 'about:blank' })).targetId;
+      this.#target = targetInfos.find((t) => t.type === 'page')?.targetId
+        ?? (await chrome.send('Target.createTarget', { url: 'about:blank', ...(window ? { newWindow: true, background: true, width: WIDTH, height: HEIGHT + TRIM } : {}) })).targetId;
       this.#session = (await chrome.send('Target.attachToTarget', { targetId: this.#target, flatten: true })).sessionId;
       this.#listen(chrome);
       await Promise.all([
@@ -105,6 +111,7 @@ export class Browser extends EventEmitter {
         this.#do('Page.setLifecycleEventsEnabled', { enabled: true }),
       ]);
       this.#frame = (await this.#do('Page.getFrameTree')).frameTree.frame.id;
+      if (window) this.#windowId = (await chrome.send('Browser.getWindowForTarget', { targetId: this.#target })).windowId;
     } catch (e) {
       await this.close('stopped');
       throw e;
@@ -122,7 +129,7 @@ export class Browser extends EventEmitter {
     mine('Page.screencastFrame', (p) => {
       this.emit('frame', Buffer.from(p.data, 'base64'), p.sessionId);
       const now = `${p.metadata.scrollOffsetX} ${p.metadata.scrollOffsetY}`;
-      if (now !== scrolled) this.emit('scrolled');
+      if (now !== scrolled) { this.emit('scrolled'); this.#awake(); }
       scrolled = now;
     });
     mine('Page.frameNavigated', ({ frame }) => { if (!frame.parentId) { this.#frame = frame.id; this.#world = null; this.#moved(); this.#say({ address: frame.url, typing: false }); } });
@@ -137,6 +144,7 @@ export class Browser extends EventEmitter {
       if (type !== 'beforeunload') this.emit('note', `The page says: ${String(message).slice(0, 200)}`);
     });
     mine('Inspector.targetCrashed', () => { this.emit('note', 'The page crashed.'); this.#do('Page.reload').catch(() => {}); });
+    chrome.on('Target.targetDestroyed', ({ targetId }) => { if (targetId === this.#target && this.#chrome === chrome) this.close('window'); });
     chrome.on('Target.targetInfoChanged', ({ targetInfo: t }) => this.#other(t));
     chrome.on('Target.targetCreated', ({ targetInfo: t }) => this.#other(t));
   }
@@ -153,6 +161,8 @@ export class Browser extends EventEmitter {
   #other({ type, targetId, url, openerId }) {
     if (type !== 'page' || targetId === this.#target || this.#others.has(targetId)) return;
     if (openerId && /^(about:blank)?$/.test(url)) return;
+    // In a window, a tab that no page opened is one that the person at the computer wanted.
+    if (this.windowed && !openerId) return;
     this.#others.add(targetId);
     this.#chrome?.send('Target.closeTarget', { targetId }).catch(() => {});
     if (/^https?:/.test(url)) this.#to(url).catch(() => {});
@@ -174,15 +184,27 @@ export class Browser extends EventEmitter {
 
   #awake() {
     clearTimeout(this.#idle);
-    this.#idle = setTimeout(() => this.close('idle'), this.#options.idle ?? IDLE);
+    this.#idle = setTimeout(() => this.close('idle'), this.#options.idle ?? (this.windowed ? IDLE_WINDOW : IDLE));
     this.#idle.unref();
   }
+
+  /** A minimised window doesn't paint. Whoever uses it from the headset wants it back, and gets it. */
+  async #raise() {
+    if (this.#windowId === null || this.#raising) return;
+    this.#raising = true;
+    try {
+      const { bounds } = await this.#chrome.send('Browser.getWindowBounds', { windowId: this.#windowId });
+      if (bounds.windowState === 'minimized') await this.#chrome.send('Browser.setWindowBounds', { windowId: this.#windowId, bounds: { windowState: 'normal' } });
+    } catch { /* it is closing */ } finally { this.#raising = false; }
+  }
+  #raising = false;
 
   // ── Going somewhere ──
 
   #wanted = '';
   async #to(url) {
     this.#wanted = url;
+    this.#raise();
     this.#say({ address: url, loading: true });
     const { errorText } = await this.#do('Page.navigate', { url });
     if (errorText && errorText !== 'net::ERR_ABORTED') this.#say({ loading: false });
@@ -217,7 +239,7 @@ export class Browser extends EventEmitter {
     if (!on) return void await this.#do('Page.stopScreencast').catch(() => {});
     // Between two sites there is a moment with no page to take a picture of.
     for (let tries = 0; this.#frames && this.open; tries++) {
-      try { return void await this.#do('Page.startScreencast', { format: 'jpeg', quality: 82, maxWidth: WIDTH * 2, maxHeight: HEIGHT * 2, everyNthFrame: 1 }); } catch (e) {
+      try { return void await this.#do('Page.startScreencast', { format: 'jpeg', quality: 82, maxWidth: WIDTH * SHARPNESS, maxHeight: HEIGHT * SHARPNESS, everyNthFrame: 1 }); } catch (e) {
         if (tries > 50) { this.#frames = false; throw e; }
         await new Promise((r) => setTimeout(r, 100));
       }
@@ -244,6 +266,7 @@ export class Browser extends EventEmitter {
   input(m) {
     if (!this.open) return;
     this.#awake();
+    if (m.do === 'press' || m.do === 'scroll') this.#raise();
     const last = this.#queue.at(-1);
     if (last?.do === m.do && m.do === 'move') Object.assign(last, m);
     else if (last?.do === m.do && m.do === 'scroll') Object.assign(last, m, { dx: last.dx + m.dx, dy: last.dy + m.dy });
@@ -281,6 +304,20 @@ export class Browser extends EventEmitter {
       await this.#do('Input.dispatchKeyEvent', { type: key.text ? 'keyDown' : 'rawKeyDown', ...key });
       await this.#do('Input.dispatchKeyEvent', { type: 'keyUp', ...key, text: undefined });
     }
+  }
+
+  /**
+   * Puts what someone said into the field at a place, or without one into the field that has the keyboard.
+   * One for searching is emptied first, and then begins to search.
+   */
+  async dictate(text, x = null, y = null) {
+    this.#awake();
+    if (x !== null) for (const what of ['press', 'release']) await this.#one({ do: what, x, y });
+    const into = await this.#ask(writing, x !== null);
+    if (!into) throw new BrowserFault('Nothing there takes words. Point at a field, or use the button on the bar to search.');
+    if (into.secret) throw new BrowserFault('Passwords are typed here, not spoken.');
+    await this.#one({ do: 'text', text: into.space ? ` ${text}` : text });
+    if (into.search) await this.#one({ do: 'key', key: 'Enter' });
   }
 
   /** Scrolls by so many screens, down or up. */
@@ -368,7 +405,7 @@ export class Browser extends EventEmitter {
     if (this.#chrome !== chrome) return;
     this.#chrome = null;
     this.#guard?.close();
-    this.#guard = this.#world = null;
+    this.#guard = this.#world = this.#windowId = null;
     this.#frames = this.#down = false;
     this.#queue.length = 0;
     clearTimeout(this.#idle);

@@ -49,7 +49,10 @@ const PAGES = {
     <a href="/long" style="position:absolute;left:750px;top:50px;width:200px;height:200px"><img src="/large.png" alt="Deaf" style="pointer-events:none;width:200px;height:200px"></a>`),
   '/tall': page('Tall', '<img src="/large.png" style="position:absolute;left:50px;top:50px;width:200px"><div style="height:3000px"></div>'),
   '/opened': page('Opened', '<img src="/large.png" alt="Fitted" style="width:580px;height:300px;object-fit:contain">'),
-  '/sorry/index': page('Sorry', 'Are you a person?'),
+  '/sorry/index': page('Sorry', '<a href="/" style="position:absolute;left:50px;top:50px;width:300px;height:100px;background:#def">I am a person</a>'),
+  '/form': page('Form', `<form role="search" onsubmit="event.preventDefault();document.title='Sought '+this.q.value"><input name="q" value="old words" style="position:absolute;left:50px;top:50px;width:300px;height:60px"></form>
+    <textarea id="note" oninput="document.title='Wrote '+this.value" style="position:absolute;left:50px;top:200px;width:300px;height:100px"></textarea>
+    <input type="password" id="secret" style="position:absolute;left:50px;top:350px;width:300px;height:60px">`),
   '/found': page('Found', 'What was looked for'),
   '/popup': page('Popup', 'Opened by a link'),
   '/asks': page('Asks', `<script>

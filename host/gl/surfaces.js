@@ -76,7 +76,11 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   highp vec3 axis = abs(cross(dFdx(local), dFdy(local)));
   highp vec2 q = axis.y > max(axis.x, axis.z) ? local.xz : axis.x > axis.z ? local.zy : local.xy;
   highp vec2 st = q * 0.83;
-  vec4 broad = texture(u_noise, q * 0.54);
+  // Bend the grain over several metres. Different finishes sample different patches.
+  highp vec2 drift = vec2(q.x + q.y * 0.46, q.y - q.x * 0.46) * 0.083 + paint.rg * 0.31;
+  vec4 cloud = texture(u_noise, drift);
+  vec4 broad = texture(u_noise, q * 0.63 + (cloud.ba - 0.5) * 0.34 + cloud.g * 0.11);
+  float tracks = texture(u_noise, vec2(q.x * 3.6 + cloud.a * 0.13, q.y * 0.19)).g;
   vec4 fine = texture(u_noise, q * 4.6);
   float detail = 1.0 - smoothstep(0.004, 0.032, length(fwidth(q)));
   fine = mix(vec4(0.5), fine, 0.18 + 0.82 * detail);
@@ -86,14 +90,24 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
     grit = textureGrad(u_texture, vec2(0.002, 0.0) + fract(st) * vec2(0.496, 1.0), dFdx(st) * vec2(0.5, 1.0), dFdy(st) * vec2(0.5, 1.0)).rgb;
   }
 #endif
-  float stain = broad.g * 0.48 + fine.g * 0.31 + grit.r * 0.21;
-  float pits = smoothstep(0.54, 0.8, stain);
+  float stain = broad.g * 0.33 + cloud.g * 0.23 + fine.g * 0.27 + grit.r * 0.17;
+  float age = max(max(m_params.x, m_params.y), max(m_params.z, m_emissive.x));
+  float upright = 1.0 - abs(normal.y);
+  float foot = upright * (1.0 - smoothstep(0.0, 0.39, abs(at.y - (e_rooms[0].y - e_rooms[1].y))));
+  float shelter = min(1.0, (1.0 - wear.x) * 1.6 + foot);
+  float run = smoothstep(0.51, 0.88, tracks) * upright * (0.13 + shelter);
   float scar = grit.g * m_emissive.x;
-  float exposed = wear.y * (0.45 + pits);
-  float chip = smoothstep(0.64, 0.79, stain + m_params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, m_params.x * 3.0);
-  float oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + m_params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, m_params.y * 3.0);
+  float chip = smoothstep(0.69, 0.84, stain + m_params.x * (0.06 + 0.46 * wear.y) + scar * 0.49) * min(1.0, m_params.x * 2.0);
+  float oxide = smoothstep(0.69, 0.87, stain + m_params.y * (0.08 + 0.37 * shelter + 0.28 * run + 0.18 * chip)) * m_params.y;
+  float dirt = clamp(0.19 * broad.g + 0.48 * shelter + 0.46 * run + 0.19 * cloud.g, 0.0, 0.88);
   float wet = smoothstep(0.47, 0.71, broad.g * 0.70 + fine.g * 0.08 + m_params.w * 0.28) * m_params.w;
   vec3 base = paint;
+  if (v_param > 99.0) {
+    float line = at.y - (v_param - 200.0) + (broad.g - 0.5) * 0.042;
+    float damp = 1.0 - smoothstep(0.025, 0.12, line);
+    wet = max(wet, damp);
+    base *= 1.0 - 0.47 * damp;
+  }
   if (m_emissive.z > 0.0) {
     highp float line = (local.x + local.y + local.z) / m_emissive.z;
     float w = min(fwidth(line), 0.25);
@@ -108,9 +122,9 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   }
   base = mix(base, vec3(0.25, 0.26, 0.27), chip);
   base = mix(base, vec3(0.21, 0.047, 0.012) * (0.3 + fine.g), oxide);
-  base *= (0.63 + 0.7 * grit.r) * (1.0 - m_params.z * (0.9 * pits + 0.36 * (1.0 - wear.x)));
-  float rough = clamp(m_info.w + 0.32 * (stain - 0.5) + oxide * 0.27 - wet * 0.51 - scar * 0.3, 0.09, 0.95);
-  vec2 bump = (fine.ba - 0.5) * (0.05 + rough * 0.16) + (grit.rb - 0.5) * (0.04 + oxide * 0.13) + (broad.ba - 0.5) * 0.035;
+  base *= (1.0 + age * 0.59 * (grit.r - 0.5)) * (1.0 - m_params.z * dirt);
+  float rough = clamp(m_info.w + age * 0.45 * (stain - 0.5) + oxide * 0.27 - wet * 0.51 - scar * 0.3, 0.06, 0.95);
+  vec2 bump = (fine.ba - 0.5) * (age * 0.14 + rough * 0.07) + (grit.rb - 0.5) * (age * 0.05 + oxide * 0.13) + (broad.ba - 0.5) * (age + wet) * 0.035;
   vec3 n = normalize(normal + vec3(bump.x, bump.y, bump.x - bump.y));
   vec3 r = reflect(-v, n);
   vec3 mirror = look(0, at, r, rough);
@@ -120,7 +134,7 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   vec2 spot = lamp(n, v, 48.0);
   vec3 diffuse = base * (irradiance + e_lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
   vec3 spec = (mirror + e_lamp_color.rgb * spot.x) * shine;
-  return (diffuse + spec) * (0.14 + 0.86 * wear.x * wear.x) * (1.0 - 0.91 * joint);
+  return (diffuse + spec) * (0.25 + 0.75 * wear.x * wear.x) * (1.0 - 0.91 * joint);
 }
 `;
 

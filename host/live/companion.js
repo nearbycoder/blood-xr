@@ -392,10 +392,22 @@ export class Companion {
       }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: live.state.agent.web ? 'On, but it asks after reading the web' : 'On. It never asks', chosen: true }],
       ['Show', () => this.#levels(), { about: LEVELS.find(([level]) => level === live.log.level)[1] }],
       ['New conversation', () => { live.renew(); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
+      // Wanted rarely, so after all else.
+      ...(live.state.browser ? [
+        ['Browser window', () => { live.browse.inWindow(!live.state.browserWindow); setTimeout(() => this.#commands(), 300); }, live.state.browserWindow ? { about: 'On the computer as well', chosen: true } : { about: 'Only in here' }],
+        ['Forget browsing', () => this.#forget()],
+      ] : []),
     ];
     this.#pages('Commands', note ?? (live.mute
       ? "This browser can't turn speech into text, so choose instead. Point at something, then press."
       : 'Point at something, then press.'), all, () => this.#commands());
+  }
+
+  /** It can't be taken back, so it is asked. */
+  #forget() {
+    this.#list('Forget browsing?', 'Its history, cookies, sign-ins and answers. What you took out of pages stays.', [
+      ['Forget it all', () => { this.#live.browse.forget(); this.panel.tell({ list: null }); }], ['Keep it', () => this.#commands()],
+    ]);
   }
 
   #tools() {

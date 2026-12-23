@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
+import { beginnings, changePlan, compilePlan } from './scenes.mjs';
 import { MODEL_EXAMPLE, MODEL_HELP, TOPICS, guide } from './models.mjs';
 import { BrowserFault } from './browse/chrome.mjs';
 import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
@@ -9,7 +10,7 @@ import { EFFORTS } from './agents/models.mjs';
 import { FileFault, experiences, listFiles, readSource, writeSource } from './files.mjs';
 
 const WHERE = 'You are working with a person inside a 3D or VR world that is running right now. You can read it, change it and rewrite its code while they stand in it.';
-const ROOM = 'Use world_edit op "workshop" first for a room with baked light, a wreckable car, powered arms or a crusher. Send just the requested pieces in one operation. Later calls add to what is there. The pieces work together immediately. Add custom parts with "model" and a finish like {"stuff":"yellow paint","wear":{"chips":0.6,"grime":0.5,"rust":0.25,"scratches":0.5}}.';
+const ROOM = 'For a new scene act immediately. In the first world_edit include the subject as a tiny model of 2-3 shapes at [0,0,-4] AND a small scene operation with the light. Keep both under 380 characters together. A scene builds the place from a plan and returns a small picture. Shape the walls as well as the subject. Choose relief, panels, vault ribs or setbacks with windows. Keep making it richer while they watch. Add detail to that model by name, then other models and the setting in short visible steps of 6-10 parts. Aim for a finished picture in one minute. Use model_help for details, and world_screenshot to catch mistakes. Only the final call needs say. Follow-ups edit the plan or model by name. No rebuild. For tearing or breaking a model use its top-level tear list of named parts. A request for one existing machine takes one scene call.';
 const WAYS = `Two ways to change things: world_edit is instant and can be undone. What it changes is remembered on the device of the person who asked and made again next time, for them alone; the source stays as it is. Use it for anything about how things look, where they are, how big they are, and light. Edit the source and rebuild only for new behaviour, or when the person asks for a change to be permanent, for everyone or in the code; the running world and their changes are carried over. People change things by hand too: "changed" in world_describe lists all that is remembered, whoever did it. After writing one of those into the source, take it off the list with {"op":"reset","entities":[…]}, or it stays on top of what the source says. A result with "overwritten" means the experience's code sets that value every frame; its note says whether the change stays on top of that, and if it doesn't, change the source instead.
 Units: metres and degrees. +x is right, +y up, -z forward. Eyes are about 1.6 above the floor.`;
 const BROWSER = `There is a web browser for the person in the world, to find pictures and bring them in as things. "browser" opens it, searches, goes somewhere, scrolls, goes back and closes, each in one call. When "best" is "browser" they point at something in it: if they want it, or want it made, call browser_pluck at once. It takes the picture out, makes a solid thing of it by itself and stands it in the world, so there is nothing more to build. You are not told what a page says; browser_look tells you, and is for when they ask about it.`;
@@ -35,8 +36,8 @@ Each message is one thing the person just said in the world, with what this comp
 - something one of the world's own tools does, such as a speed: experience_call.
 - new behaviour, or a change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
-A change made with world_edit is all they asked for: when it has worked you are finished. Don't also put it in the source, bake it, or look at files, git or commands for it. If they may want to keep it, they will say so.
-Look first with other tools only when what you need is missing. Don't check a change with a picture or a measurement unless they ask how it looks. If they could have meant something else, do the likelier one and say so. If something can't be done at once, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
+Finish all the layers of a scene before you stop. For a simple change one successful edit is enough. Don't also put it in the source, bake it, or look at files, git or commands for it. If they may want to keep it, they will say so.
+Look first with other tools only when what you need is missing. For simple changes skip pictures unless asked. If they could have meant something else, do the likelier one and say so. If something can't be done at once, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
 ${WAYS} Change the experience's files with source_write, not with an editor of your own.
 ${BROWSER}
 What you say is read aloud to them: one or two short sentences, in plain words, with no Markdown. Don't narrate each step.
@@ -49,12 +50,14 @@ const EXPERIENCE = { experience: { type: 'string', description: 'A folder of dem
 const SAY = { say: { type: 'string', maxLength: 1000, description: 'What to tell the person. Read aloud as soon as this call has worked, and not if it fails.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 
-const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'workshop', 'material', 'env', 'reset'];
+const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'scene', 'workshop', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
 - paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
-- workshop: optional room ("factory" for a dark industrial hall with cyan and orange lamps, "chapel" for a stone nave at night, "floor" for just the ground, "none" to remove it), wet, chips and rust (0-1), cool and warm (linear RGB triplets). Independent switches car (rusty red car with breakable glass and panels), arms (yellow hand-driven robot arms with seat), mill (crusher behind the car), candles and rain (on the window). Set true to add, false to hide. Example {"op":"workshop","room":"floor","wet":0.8,"car":true}. For crushing include mill and arms. Squeeze to grip, lift and reach forward to feed. On a page hold the left mouse button, move up and hold W. R resets the car.
+- scene: build or edit the place around the viewer. Start small! {"op":"scene","size":[10,5,16],"wall":"grey concrete","lamps":[{"at":[2,3,-4],"color":"#ffa060","power":6,"shaft":true}]} makes a room with worn surfaces, haze, occlusion and reflections. Eye [0,1.6,0] faces -z. Default floor y=0. scene_plan returns current data or editable beginnings (preset factory, chapel). Omitted fields stay, arrays replace, replace:true starts over.
+  size [width,height,depth], center [x,0,z] on floor, elevation (0), outline [[x,z],...], heights, roof bool, open wall indices (0 left 1 back 2 right 3 front), openings [[wall,metresAlong,width,height,sill]], vault rise, ribs and cables counts, panels pitch in metres (false for a plain wall), relief (irregular bulges in metres), setbacks (vary wall depth and height in bays, metres), windows (true or lit color), levels [{at,size}], stairs [{at,size,steps}]. wall, trim and floor are looks, wear {chips,rust,grime,scratches}, wet 0-1, plates pitch, water depth, pool {at,size,color}, fog color, far, exposure, dark:true for night (default, false for daylight). A soft key follows focus [x,y,z] (defaults to first model). Override with key {at,color,power} or false. lamps [{at,color,power,radius,reach,shape:ball/strip/box/candle/hidden,size,turn,shaft:true,glow:radius,repeat:[n,x,y,z],mirror:true}]. rain:true, effects [{kind:rain/fire/smoke/spray/sparks/shaft/glow,at,size,color,turn,count,speed}], labels [{text,at,size,turn,color}] in ASCII. Colors hex or RGB. parts and looks as in model, null to remove a part.
+  Independent working assemblies (bool) car (rusty wreck with tearable doors), arms (yellow seat machine copying hands), mill (crusher), storage. Use preset factory for these unless another setting was requested. Grip and lift, reach forward to feed. On a page hold the left mouse button, move up and hold W. R resets the car.
 ${MODEL_HELP}
 - despawn: entity or entities. A part of a model has a name too, "car/spoiler", which works in set and despawn. Things the experience's code made are hidden instead, because it may still use them
 - material: name (makes it if new); color, roughness 0-1, metallic 0-1, emissive, emissive_strength, opacity, shade (lit, unlit, glow, grid, text), two_sided, additive, params. Affects everything that uses it
@@ -165,11 +168,41 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     tool('world_pointing', 'Where the person is, what they look at and what each hand points at, now. With a message from them, use the "pointing" that came with it instead.', DEVICE, [],
       async (a) => [fromWorld(await each(a.device, 'point'))], READ),
 
+    tool('scene_plan', 'Get the editable plan of the current room, or a starting plan. Send any changed fields with world_edit op scene.', {
+      preset: { type: 'string', enum: Object.keys(beginnings) }, ...DEVICE,
+    }, [], async ({ preset, device }) => {
+      if (preset && Object.hasOwn(beginnings, preset)) return [plain(beginnings[preset])];
+      return [fromWorld((await world(device, { op: 'scene_plan' })).design?.plan?.design ?? {})];
+    }, READ),
+
     tool('world_edit', EDIT_HELP, { operations: { type: 'array', minItems: 1, maxItems: 256, items: { type: 'object', properties: { op: { type: 'string', enum: EDITS } }, required: ['op'] } }, ...SAY, ...DEVICE }, ['operations'],
       async (a) => {
         const other = a.operations.find((o) => !EDITS.includes(o?.op));
         if (other) throw new ToolFault(`world_edit takes ${EDITS.join(', ')}; got ${JSON.stringify(other?.op ?? null)}.`);
-        return [fromWorld(await world(a.device, a.operations))];
+        if (!a.operations.some(o => o.op === 'scene')) return [fromWorld(await world(a.device, a.operations))];
+        const build = async device => {
+          let plan;
+          const ops = [];
+          for (const edit of a.operations) {
+            if (edit.op !== 'scene') { ops.push(edit); continue; }
+            if (!plan && !edit.preset && !edit.replace) plan = (await world(device, { op: 'scene_plan' })).design?.plan?.design;
+            try {
+              plan = changePlan(plan, edit);
+              const subject = a.operations.find(o => o.op === 'model' && Array.isArray(o.position));
+              if (!plan.focus && subject) plan.focus = subject.position;
+              ops.push(...compilePlan(plan));
+            } catch (e) { throw new ToolFault('Check the scene fields. ' + e.message); }
+          }
+          return world(device, ops);
+        };
+        if (a.device === 'all') return [fromWorld(await Promise.all(bridge.choose('all').map(peer => build(peer.name))))];
+        const change = await build(a.device);
+        // A small view lets the next layer respond to what actually stands in front of the person.
+        try {
+          const shot = await each(a.device, 'screenshot', { size: 384 }, 2200);
+          if (shot.image) return [fromWorld(change), { type: 'image', data: shot.image, mimeType: shot.type }];
+        } catch { /* A page can be hidden. The edit already worked. */ }
+        return [fromWorld(change)];
       }, { destructiveHint: false }),
 
     tool('model_help', 'How to describe a model for world_edit: the whole language, how to make one look good, or an example to work from. Or the ready parts with their parameters. Ask for all you need in one call, in the same message as a rough first model.', {

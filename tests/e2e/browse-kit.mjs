@@ -37,23 +37,34 @@ export function standIn(home, more) {
   return Object.assign(new Plucker(join(home, 'plucked'), home, { cutter, ...more }), { cutter });
 }
 
-export async function startWorld({ site, headset = true, experience = 'hello', browse = {}, home: given } = {}) {
+export async function startWorld({ site, headset = true, experience = 'hello', browse = {}, home: given, open = {} } = {}) {
   const home = given ?? mkdtempSync(join(tmpdir(), 'bxr-browse-'));
   const bridge = await Bridge.start({ root, port: 0, home, watch: false, experience, browse: { plucker: standIn(home), ...(site ? { also: [`127.0.0.1:${site.port}`] } : {}), ...browse } });
-  const { tab, close } = await openBrowser({ headset });
+  const { tab, close } = await openBrowser({ headset, ...open });
   await tab.addInitScript(person);
+  const end = async () => {
+    await close();
+    await bridge.close();
+    if (!given) rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  };
   const page = await tab.newPage();
   const errors = [];
-  page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-  await page.goto(`${bridge.addresses[0]}/demos/${experience}/#pair=${bridge.pairing.link()}`);
-  await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 60_000 });
-  if (headset) {
-    await page.waitForFunction(() => document.querySelector('blood-xr')?.app?.canEnter !== false);
-    await page.locator('button', { hasText: 'Enter VR' }).first().click();
-    await page.waitForFunction(() => app.x.input[3] === 1);
-    // The left hand rests out of the way.
-    await page.evaluate(async () => { me.watch(); me.put('left', [-0.4, 0.8, 0.2]); await me.aim('left', [-1, 0, 0.5]); me.put('right', [0.2, 1.3, -0.2]); });
+  try {
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    await page.goto(`${bridge.addresses[0]}/demos/${experience}/#pair=${bridge.pairing.link()}`);
+    await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 60_000 });
+    if (headset) {
+      await page.waitForFunction(() => document.querySelector('blood-xr')?.app?.canEnter !== false);
+      await page.locator('button', { hasText: 'Enter VR' }).first().click();
+      await page.waitForFunction(() => app.x.input[3] === 1);
+      // The left hand rests out of the way.
+      await page.evaluate(async () => { me.watch(); me.put('left', [-0.4, 0.8, 0.2]); await me.aim('left', [-1, 0, 0.5]); me.put('right', [0.2, 1.3, -0.2]); });
+    }
+  } catch (e) {
+    // A Chrome that is left running would keep the tests from ever ending.
+    await end();
+    throw e;
   }
   return {
     bridge, page, errors, home,
@@ -62,10 +73,6 @@ export async function startWorld({ site, headset = true, experience = 'hello', b
       const image = await page.evaluate((n) => app.live.screenshot(n, { panel: true }).then((r) => r.image), size);
       writeFileSync(file, Buffer.from(image, 'base64'));
     },
-    async close() {
-      await close();
-      await bridge.close();
-      if (!given) rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-    },
+    close: end,
   };
 }

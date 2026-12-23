@@ -4,22 +4,25 @@
 // Two kinds of words come through here and must not be mixed up. What the person or the agent asks for
 // is done. What a web page says or shows leaves by `look` alone, and whoever gives that to an agent has to
 // take the agent's freedom away first: see agents/host.mjs.
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Browser, BrowserFault, ENGINES } from './browser.mjs';
-import { findChrome } from './chrome.mjs';
+import { findChrome, profileIn } from './chrome.mjs';
 import { Plucker } from './pluck.mjs';
 
 /** A thing pointed at for this long before someone finished speaking of it is still "this". */
 const JUST_NOW = 4000;
 
 export class BrowseService {
-  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false;
+  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false; #home; #window; #questioned = false; #field = false;
 
-  constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker } = {}) {
+  /** `window` is for this run alone. Without it, what the person chose last counts, and at first there is none. */
+  constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker, window } = {}) {
     this.#bridge = bridge;
+    this.#home = home;
+    this.#window = window ?? this.#kept().window === true;
     this.available = exe !== null;
-    this.#browser = new Browser({ home, exe, also, idle, find });
+    this.#browser = new Browser({ home, exe, also, idle, find, window: () => this.#window });
     this.#plucker = plucker ?? new Plucker(join(home, 'plucked'), home);
     this.#browser.on('frame', (jpeg, n) => {
       const head = Buffer.alloc(5);
@@ -33,16 +36,49 @@ export class BrowseService {
       if (page.address !== was) this.#here = null;
       was = page.address;
       if (this.#refused(page.address)) return;
+      this.#answered(page.address);
       this.#tell({ page });
       if (!page.loading) this.#peek();
     });
     this.#browser.on('scrolled', () => this.#shifted());
     this.#browser.on('note', (note) => this.#tell({ note }));
-    this.#browser.on('closed', (why) => { this.#here = this.#at = null; this.#tell({ closed: why }); this.#viewer = null; });
+    this.#browser.on('closed', (why) => { this.#here = this.#at = null; this.#field = this.#questioned = false; this.#tell({ closed: why }); this.#viewer = null; });
     bridge.on('left', (peer) => { if (peer === this.#viewer) this.#leave(); });
   }
 
   get open() { return this.#browser.open; }
+  /** Whether it has a window on the computer's screen, now or the next time it opens. */
+  get window() { return this.#window; }
+
+  // ── What the person chose, in browse.json ──
+
+  #kept() { try { return JSON.parse(readFileSync(join(this.#home, 'browse.json'), 'utf8')) ?? {}; } catch { return {}; } }
+
+  /** With a window on the computer or without. An open one closes and comes back at the same page. */
+  async choose(window) {
+    if (window === this.#window) return;
+    this.#window = window;
+    mkdirSync(this.#home, { recursive: true, mode: 0o700 });
+    const file = join(this.#home, 'browse.json'), next = `${file}.${process.pid}`;
+    writeFileSync(next, JSON.stringify({ ...this.#kept(), window }), { mode: 0o600 });
+    renameSync(next, file);
+    this.#bridge.tell?.({ type: 'browse', window });
+    if (!this.open) return;
+    const { address } = this.#browser.page, peer = this.#viewer, asked = this.#asked;
+    await this.#browser.close('again');
+    if (peer) await this.show(peer, /^https?:/.test(address) ? address : '');
+    this.#asked = asked;
+  }
+
+  /** Its cookies, history, sign-ins and answers, all of it. What was plucked is in worlds now, and stays. */
+  async forget(peer) {
+    await this.#browser.close('forgot');
+    rmSync(profileIn(this.#home), { recursive: true, force: true, maxRetries: 5 });
+    this.#asked = '';
+    this.#chosen = false;
+    this.#browser.engine = 'google';
+    peer?.ws.send(JSON.stringify({ type: 'note', text: 'The browser has forgotten everything: its history, cookies and sign-ins.' }));
+  }
   get plucker() { return this.#plucker; }
 
   #tell(m) { this.#viewer?.ws.send(JSON.stringify({ type: 'browse', ...m })); }
@@ -62,7 +98,7 @@ export class BrowseService {
   async #show(peer) {
     if (this.#viewer && this.#viewer !== peer) this.#tell({ closed: 'moved' });
     this.#viewer = peer;
-    this.#tell({ open: true, page: this.#browser.page, engine: ENGINES[this.#browser.engine].name });
+    this.#tell({ open: true, page: this.#browser.page, field: this.#field, ...this.#asking });
     await this.#browser.again();
     await this.#browser.watch(true);
   }
@@ -94,18 +130,41 @@ export class BrowseService {
 
   /**
    * A search engine that asks whether a person is there gets no answer from here, and no disguise: the
-   * same search goes to the next one, and the person is told. If they chose this one themselves, they see
-   * what it asks and can answer it.
+   * same search goes to the next one, and the person is told. If they chose this one themselves, or have it
+   * in a window, they see what it asks and can answer it.
    */
   #refused(address) {
     const b = this.#browser;
-    if (this.#chosen || !ENGINES[b.engine].refuses?.test(address) || !this.#searches()) return false;
+    if (!ENGINES[b.engine].refuses?.test(address)) return false;
+    if (this.#chosen || this.#window || !this.#searches()) { this.#question(true); return false; }
     const was = ENGINES[b.engine].name;
     b.engine = 'bing';
     const { name } = ENGINES[b.engine];
     this.#tell({ engine: name, note: `${was} wants to know if you are a person, so this went to ${name}. The button beside the address changes it.` });
     b.go(this.#asked).catch(() => {});
     return true;
+  }
+
+  /** Tells them that the search engine asks, or that it no longer does. The button beside the address says what else there is. */
+  #question(on) {
+    if (on === this.#questioned) return;
+    this.#questioned = on;
+    this.#tell(this.#asking);
+  }
+  get #asking() {
+    const names = Object.keys(ENGINES), { engine } = this.#browser, { name } = ENGINES[engine];
+    if (!this.#questioned) return { asks: null, engine: name };
+    const other = ENGINES[names[(names.indexOf(engine) + 1) % names.length]].name;
+    return { asks: { who: name, other, window: this.#window }, engine: `Use ${other}` };
+  }
+
+  /** They have answered. If that didn't lead to what they were looking for, this does. */
+  #answered(address) {
+    const b = this.#browser, engine = ENGINES[b.engine];
+    if (!this.#questioned || !/^https?:/.test(address) || engine.refuses?.test(address)) return;
+    this.#question(false);
+    if (!this.#searches() || !this.#asked || !same(address, engine.home) || address.startsWith(engine.find)) return;
+    b.go(this.#asked).catch(() => {});
   }
 
   /** Whether they are where words or nothing at all took them, and not at an address they gave. */
@@ -115,7 +174,8 @@ export class BrowseService {
     this.#chosen = true;
     const names = Object.keys(ENGINES), b = this.#browser;
     b.engine = names[(names.indexOf(b.engine) + 1) % names.length];
-    this.#tell({ engine: ENGINES[b.engine].name });
+    this.#questioned = false;
+    this.#tell(this.#asking);
     await b.go(this.#searches() ? this.#asked : '');
   }
 
@@ -161,11 +221,14 @@ export class BrowseService {
   heard(m, peer) {
     const oops = (e) => peer.ws.send(JSON.stringify({ type: 'note', text: e instanceof BrowserFault ? e.message : 'The browser could not do that.' }));
     if (m.do === 'open') return void this.show(peer, typeof m.to === 'string' ? m.to : '').catch(oops);
+    if (m.do === 'window') return void this.choose(m.on === true).catch(oops);
+    if (m.do === 'forget') return void this.forget(peer).catch(oops);
     if (peer !== this.#viewer) return;
     if (m.do === 'shown') return void this.#browser.shown(Number(m.n));
     if (m.do === 'again') return void this.#browser.again().catch(() => {});
     if (m.do === 'go') { this.#asked = String(m.to ?? ''); return void this.#browser.go(this.#asked).catch((e) => this.#tell({ note: e.message })); }
     if (m.do === 'input' && m.input && typeof m.input === 'object') return this.#input(m.input);
+    if (m.do === 'dictate' && typeof m.text === 'string') return void this.#browser.dictate(m.text.slice(0, 2000), Number.isFinite(m.x) ? m.x : null, Number.isFinite(m.y) ? m.y : null).catch((e) => this.#tell({ note: e instanceof BrowserFault ? e.message : 'That could not be written there.' }));
     if (m.do === 'take' && /^[\w-]{8,64}$/.test(m.id)) return void this.#take(peer, m.id, Number(m.x), Number(m.y), null);
     if (['back', 'forward', 'reload', 'close', 'engine'].includes(m.do)) this.act(m.do).catch(oops);
   }
@@ -196,6 +259,7 @@ export class BrowseService {
       const was = this.#here?.now ? this.#here.thing : null;
       if (taken) this.#here = { ...at, thing: taken, at: Date.now(), now: true };
       else if (this.#here?.now) this.#here = { ...this.#here, now: false, at: Date.now() };
+      if (this.#field !== (thing?.kind === 'field')) this.#tell({ field: this.#field = !this.#field });
       if (JSON.stringify(taken?.rect) !== JSON.stringify(was?.rect)) this.#tell({ under: taken && { rect: taken.rect, kind: taken.kind } });
       await new Promise((r) => setTimeout(r, 30));
     } while (this.#again);
@@ -227,3 +291,6 @@ export class BrowseService {
 
   close() { this.#plucker.close?.(); return this.#browser.close('bridge'); }
 }
+
+/** Whether both are on the same site. */
+const same = (a, b) => { try { return new URL(a).hostname === new URL(b).hostname; } catch { return false; } };
