@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import * as abi from '../../host/abi.js';
-import { copy, run } from '../unit/tools-kit.mjs';
+import { copy, followGuide, run } from '../unit/tools-kit.mjs';
 import { openBrowser } from './live-kit.mjs';
 
 const from = (dir, file) => import(pathToFileURL(join(dir, file)));
@@ -77,4 +77,38 @@ test('every template can be entered, with controllers and with hands', async (t)
     assert.deepEqual(errors, [], name);
     await page.close();
   }
+});
+
+test('the guide ends with a ball that a mouse can throw into a basket', async (t) => {
+  const dir = copy(t);
+  followGuide(dir);
+  assert.equal(run(dir, 'node', 'tools/build.mjs', 'basket').code, 0);
+  const { server, port } = await (await from(dir, 'tools/serve.mjs')).serve();
+  t.after(() => server.close());
+  const { tab, close } = await openBrowser();
+  t.after(close);
+  const page = await tab.newPage();
+  await page.goto(`http://localhost:${port}/demos/basket/`);
+  await page.waitForFunction(() => window.app?.frames > 10);
+  // Where a place in the world is on the page, from the matrices the page draws with.
+  const spot = (x, y, z) => page.evaluate(({ p, v }) => {
+    const { input } = app.x;
+    const mul = (m, q) => [0, 1, 2, 3].map((r) => q.reduce((s, c, i) => s + input[m + i * 4 + r] * c, 0));
+    const c = mul(v + 16, mul(v, [...p, 1]));
+    return [(c[0] / c[3] + 1) * innerWidth / 2, (1 - c[1] / c[3]) * innerHeight / 2];
+  }, { p: [x, y, z], v: abi.IN_VIEWS });
+  // Where the words over the ring begin, which moves when they change.
+  const words = await page.evaluate(() => {
+    window.words = () => JSON.parse(app.x.command('{"op":"describe"}')).unnamed.find((g) => g.from?.[1] > 1.7).from[0];
+    return window.words();
+  });
+  await page.mouse.move(...await spot(0, 1.25, -0.9));
+  await page.waitForTimeout(200);
+  await page.mouse.down();
+  await page.waitForTimeout(200);
+  await page.mouse.move(...await spot(0, 1.3, -2.2), { steps: 12 });
+  await page.waitForTimeout(300);
+  await page.mouse.up();
+  await page.waitForFunction((was) => window.words() !== was, words, { timeout: 5000 });
+  if (process.env.GUIDE_PICTURE) await page.screenshot({ path: process.env.GUIDE_PICTURE, type: 'jpeg', quality: 85 });
 });
