@@ -90,6 +90,8 @@ pub struct Gore {
     ropes: bxr.Batch
     marks: bxr.Batch
     clouds: bxr.Batch
+    /// The drop behind each one in its rope, this frame.
+    behind: Vec<u32>
     rng: bxr.anim.Rng
     pub ground: Ground
     /// Times the usual amount.
@@ -104,16 +106,17 @@ pub struct Gore {
     /// The loudest thing that landed this frame.
     pub heard: f32
     pub heard_at: math.Vec3
+    /// Nothing in the air is drawn nearer to the eye than this, so that it never covers a menu.
+    pub near: f32
     /// Splashes made this frame.
     fresh: u32
     time: f32
 }
 
 pub fn Gore.new(mut w: bxr.World) -> Gore {
-    let wet = bxr.Material { roughness: 0.10, color: math.Vec3.new(0.30, 0.0016, 0.0030), emissive: math.Vec3.new(0.020, 0.0001, 0.0002) }
-    let bead = w.mesh(bxr.geo.sphere(1.0, 9, 6))
-    let blood = w.material(wet)
-    let rope = w.material(bxr.Material { flags: bxr.abi.MATF_TUBE, ..wet })
+    let bead = w.mesh(bxr.geo.sphere(1.0, 8, 5))
+    let blood = w.material(bxr.Material { shade: bxr.abi.SHADE_BLOOD })
+    let rope = w.material(bxr.Material { shade: bxr.abi.SHADE_BLOOD, params: math.Vec4.new(1.0, 0.0, 0.0, 0.0) })
     let mark = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1 })
     let cloud = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 4 })
     let square = w.mesh(bxr.geo.quad(1.0, 1.0))
@@ -122,28 +125,31 @@ pub fn Gore.new(mut w: bxr.World) -> Gore {
     let g = Gore {
         drops: Vec.filled(DROPS, Drop {}), next: 0, splats: Vec.filled(SPLATS, Splat {}), next_floor: 0, next_wall: 0
         puffs: Vec.filled(PUFFS, Puff {}), next_puff: 0, jets: Vec.filled(JETS, Jet {})
-        beads: w.spawn_batch(bead, blood, DROPS), ropes: w.spawn_batch(w.mesh(rope_mesh()), rope, ROPES)
+        beads: w.spawn_batch(bead, blood, DROPS), ropes: w.spawn_batch(w.mesh(tube_mesh(5, 3)), rope, ROPES)
         marks: w.spawn_batch(square, mark, SPLATS), clouds: w.spawn_batch(square, cloud, PUFFS)
-        rng: bxr.anim.Rng.new(5), ground: Ground {}, amount: 1.0, level: 0.0
-        gush: 0.0, gush_power: 1.0, gush_last: [LOOSE; 6], gush_owed: 0.0, heard: 0.0, heard_at: math.Vec3.ZERO, fresh: 0, time: 0.0
+        behind: Vec.filled(DROPS, LOOSE), rng: bxr.anim.Rng.new(5), ground: Ground {}, amount: 1.0, level: 0.0
+        gush: 0.0, gush_power: 1.0, gush_last: [LOOSE; 6], gush_owed: 0.0, heard: 0.0, heard_at: math.Vec3.ZERO, near: 0.0, fresh: 0, time: 0.0
     }
     for b in [g.beads, g.ropes, g.marks, g.clouds] { w.show_first(b, 0) }
     g
 }
 
 /// A round tube along +Z, 1 long and 1 in radius, open at both ends because beads cover them.
-fn rope_mesh() -> bxr.geo.Mesh {
+fn rope_mesh() -> bxr.geo.Mesh { tube_mesh(6, 1) }
+
+priv fn tube_mesh(sides: u32, parts: u32) -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
-    let n: u32 = 6
-    for i in 0..=n {
-        let (s, c) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
-        let _ = m.vertex(v3(c, s, 0.0), v3(c, s, 0.0), i.to_f32() / n.to_f32(), 0.0)
-        let _ = m.vertex(v3(c, s, 1.0), v3(c, s, 0.0), i.to_f32() / n.to_f32(), 1.0)
+    for i in 0..=sides {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+        for k in 0..=parts { let _ = m.vertex(v3(c, s, k.to_f32() / parts.to_f32()), v3(c, s, 0.0), i.to_f32() / sides.to_f32(), k.to_f32() / parts.to_f32()) }
     }
-    for i in 0..n {
-        let a = i * 2
-        m.triangle(a, a + 2, a + 3)
-        m.triangle(a, a + 3, a + 1)
+    let row = parts + 1
+    for i in 0..sides {
+        for k in 0..parts {
+            let a = i * row + k
+            m.triangle(a, a + row, a + row + 1)
+            m.triangle(a, a + row + 1, a + 1)
+        }
     }
     m
 }
@@ -194,7 +200,7 @@ pub fn Gore.rope(mut g: Gore, at: math.Vec3, vel: math.Vec3, slow: f32, n: u64, 
         let u = i.to_f32() / n.to_f32()
         let v = vel.scale(1.0 - (1.0 - slow) * u).add(side.scale(std.f32.sin(u * 3.4 + turn))).add(curl.scale(std.f32.sin(u * 9.0 + turn)))
         // Full at the front, thin behind, with knots that become drops.
-        let thick = size * (0.80 + 0.45 * g.rng.unit()) * (1.15 - 0.70 * u)
+        let thick = size * (0.93 + 0.14 * g.rng.unit()) * (1.0 + 0.22 * std.f32.sin(u * 13.0 + turn)) * (1.15 - 0.70 * u)
         last = g.add(at.add(v.scale(0.012)), v, thick, last)
     }
 }
@@ -351,7 +357,7 @@ pub fn Gore.step(mut g: Gore, mut w: bxr.World, flock: Flock, eye: math.Vec3, dt
         g.hold(mut d, dt)
         g.drops[i] = d
     }
-    g.draw_flying(mut w)
+    g.draw_flying(mut w, eye)
     g.draw_marks(mut w, dt)
     g.draw_puffs(mut w, eye, dt)
 }
@@ -375,21 +381,47 @@ priv fn Gore.hold(g: Gore, mut d: Drop, dt: f32) {
             want = (0.98 - 0.70 * std.f32.sqrt(far) / limit) * (1.0 - 0.45 * d.age / d.lets_go)
         }
     }
-    if !d.held { d.link = LOOSE }
+    if !d.held {
+        d.link = LOOSE
+        // What lets go falls apart into small drops, however thick the rope was.
+        want = smaller(1.0, 0.013 / d.size)
+    }
     d.thick += (want - d.thick) * smaller(dt * 16.0, 1.0)
 }
 
-priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World) {
+/// Which way the rope runs at drop `i`, from the one behind it to the one in front.
+@inline
+priv fn Gore.runs(g: Gore, i: u64) -> math.Vec3 {
+    let d = g.drops[i]
+    let front = if d.held { g.drops[d.link.to_u64()].pos } else { d.pos }
+    let back = if g.behind[i] != LOOSE { g.drops[g.behind[i].to_u64()].pos } else { d.pos }
+    front.sub(back).normalize_or_zero()
+}
 
+/// How far a direction leans from +Z of `turn`, as two bytes.
+@inline
+priv fn lean(turn: math.Quat, dir: math.Vec3) -> (f32, f32) {
+    let d = turn.conjugate().mul_vec3(dir)
+    let k = 1.0 / larger(d.z, 0.4)
+    (smaller(larger(d.x * k, -1.0), 1.0) * 0.5 + 0.5, smaller(larger(d.y * k, -1.0), 1.0) * 0.5 + 0.5)
+}
+
+priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World, eye: math.Vec3) {
+    let clear = g.near * g.near
+    for i in 0..DROPS { g.behind[i] = LOOSE }
+    for i in 0..DROPS {
+        let d = g.drops[i]
+        if d.live && d.held { g.behind[d.link.to_u64()] = i.to_u32() }
+    }
     let beads: u64 = 0
-    let ropes: u64 = 0
     w.edit_batch(g.beads) { mut pos, mut rot, mut size =>
         for i in 0..DROPS {
             let d = g.drops[i]
-            if !d.live { continue }
+            if !d.live || d.pos.distance_sq(eye) < clear { continue }
             let fast = d.vel.length()
-            // Faster ones are longer and thinner. In a rope they are round, and as thin as it is there.
-            let free = unit((d.thick - 0.75) * 4.0) * if d.held { 0.0 } else { 1.0 }
+            let roped = d.held || g.behind[i] != LOOSE
+            // Faster ones are longer and thinner. In a rope they are as thin as it is there.
+            let free = if roped { 0.0 } else { 1.0 }
             let long = d.thick * (1.0 + smaller(fast * 0.40, 2.0) * free)
             let thin = d.thick / (1.0 + 0.45 * free)
             pos[beads] = d.pos
@@ -398,22 +430,36 @@ priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World) {
             beads += 1
         }
     }
+    w.show_first(g.beads, beads)
+    let ropes: u64 = 0
     w.edit_batch(g.ropes) { mut pos, mut rot, mut size =>
         for i in 0..DROPS {
             let d = g.drops[i]
-            if ropes >= ROPES { continue }
-            if !d.live || !d.held { continue }
+            if ropes >= ROPES { break }
+            if !d.live || !d.held || d.pos.distance_sq(eye) < clear { continue }
             let o = g.drops[d.link.to_u64()]
-            let far = o.pos.distance(d.pos)
-            if far < 0.001 { continue }
+            let far = larger(o.pos.distance(d.pos), 0.0005)
             pos[ropes] = d.pos
             rot[ropes] = towards(o.pos.sub(d.pos).scale(1.0 / far))
             size[ropes] = v3(d.size * d.thick, o.size * o.thick, far)
             ropes += 1
         }
     }
-    w.show_first(g.beads, beads)
     w.show_first(g.ropes, ropes)
+    ropes = 0
+    let bends = w.colors(g.ropes)
+    for i in 0..DROPS {
+        let d = g.drops[i]
+        if ropes >= ROPES { break }
+        if !d.live || !d.held || d.pos.distance_sq(eye) < clear { continue }
+        let k = d.link.to_u64()
+        let far = larger(g.drops[k].pos.distance(d.pos), 0.0005)
+        let turn = towards(g.drops[k].pos.sub(d.pos).scale(1.0 / far))
+        let (ax, ay) = lean(turn, g.runs(i))
+        let (bx, by) = lean(turn, g.runs(k))
+        bends[ropes] = bxr.rgba(ax, ay, bx, by)
+        ropes += 1
+    }
 }
 
 /// The turn that takes +Z to `d`.
@@ -545,9 +591,10 @@ priv fn Gore.erupt(mut g: Gore, dt: f32) {
             let (s, c) = std.f32.sin_cos(turn)
             let lean = if k == 0 { 0.03 } else { 0.17 + 0.05 * std.f32.sin(g.time * 3.0 + k.to_f32() * 2.0) }
             let up = v3(s * lean, 1.0, c * lean * 0.8)
-            let v = up.scale((3.1 + 0.8 * strong) * (0.72 + 0.28 * strong) * if k == 0 { 1.12 } else { 0.94 }).add(g.rng.in_sphere().scale(0.10))
+            let v = up.scale((3.1 + 0.8 * strong) * (0.72 + 0.28 * strong) * if k == 0 { 1.12 } else { 0.94 }).add(g.rng.in_sphere().scale(0.07))
             let at = g.ground.pool.add(v3(s * 0.05, 0.03 + r.to_f32() * 0.03, c * 0.05))
-            g.gush_last[k] = g.add(at, v, g.rng.range(0.015, 0.030) * std.f32.sqrt(strong + 0.2), g.gush_last[k])
+            let thick = 0.019 + 0.006 * std.f32.sin(g.time * 23.0 + k.to_f32() * 1.7) + 0.003 * g.rng.unit()
+            g.gush_last[k] = g.add(at, v, thick * std.f32.sqrt(strong + 0.2), g.gush_last[k])
         }
     }
     if g.gush <= 0.0 { g.gush_last = [LOOSE; 6] }

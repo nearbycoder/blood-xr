@@ -6,7 +6,7 @@
 // browser that has XRGPUBinding may still refuse a WebGPU one. Then use WebGL2 on a new canvas.
 import * as abi from '../abi.js';
 import { Pool } from './pool.js';
-import { sceneShader } from './shaders.js';
+import { goreShader, sceneShader } from './shaders.js';
 import { COMPRESSION, TextureMaker } from './textures.js';
 import { isZeroToOne, VIEW_FLOATS, writeLight, writeView } from './view.js';
 
@@ -214,6 +214,8 @@ class GPURenderer {
     this.white = this.maker.solid('white', 255, 255, 255, 255);
     this.blank = this.maker.solid('no font', 0, 0, 0, 0);
     this.module = device.createShaderModule({ label: 'scene', code: sceneShader(f16) });
+    this.goreModule = null;
+    this.f16 = f16;
 
     this.timers = [];
     if (timing) {
@@ -459,26 +461,28 @@ class GPURenderer {
   #pipeline(set, key) {
     const known = set.compiling.get(key);
     if (known) return known;
-    const shade = key & 7;
+    const more = (key & 7) === MORE;
+    const shade = more ? 60 + (key >> MORE_AT) : key & 7;
     const flags = (key >> 3) & FLAGS;
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];
     const twoSided = (flags & abi.MATF_TWO_SIDED) !== 0;
     const cut = (flags & abi.MATF_CUT) !== 0;
     const morph = (flags & abi.MATF_MORPH) !== 0;
-    const { module } = this;
+    if (more) this.goreModule ??= this.device.createShaderModule({ label: 'gore', code: goreShader(this.f16) });
+    const module = more ? this.goreModule : this.module;
     const promise = this.#compile(set, {
       label: `shade ${shade}, flags ${flags}`,
       layout: this.layout,
       vertex: {
         module,
-        entryPoint: morph ? 'vertex_morph' : 'vertex',
-        buffers: morph ? MORPH_BUFFERS : VERTEX_BUFFERS,
+        entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
+        buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
         constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
       },
       fragment: {
         module,
-        entryPoint: 'fragment',
+        entryPoint: more ? 'fragment_gore' : 'fragment',
         constants: {
           SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
           TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,
@@ -925,14 +929,18 @@ class Timer {
 // Where a pipeline's key keeps the material's flags and whether it has a texture.
 const FLAGS = 127;
 const TEXTURED = 1 << 10;
+// In the low three bits: one of the shades from 60 up, and the bits from MORE_AT say which.
+const MORE = 6;
+const MORE_AT = 16;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
 function pipelineKey(shade, flags, textured) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
   if (shade !== abi.SHADE_LIT) flags &= ~abi.MATF_CUT;
-  // Three bits hold the shade, and SHADE_WET's own number is larger.
-  return (shade === abi.SHADE_WET ? 7 : shade) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
+  // Three bits hold the shade, and some have larger numbers.
+  const kind = shade === abi.SHADE_WET ? 7 : shade >= 60 ? MORE | ((shade - 60) << MORE_AT) : shade;
+  return kind | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
 }
 
 /** WebGPU multisamples by 4 or not at all. */

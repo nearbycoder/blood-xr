@@ -321,6 +321,8 @@ void main() {
   alpha = drop.a;
 #elif SHADE == STEEL
   c = steel(gl_FrontFacing ? n : -n, v, v_uv);
+#elif SHADE == BLOOD
+  c = blood(n, v);
 #elif SHADE == GLOW
   float facing = clamp(dot(n, v), 0.001, 1.0);
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
@@ -388,6 +390,7 @@ export function programSource(key) {
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define WET ${KEY_WET}`, `#define SHADE ${shade}`,
     `#define FLESH ${abi.SHADE_FLESH}`, `#define TILE ${abi.SHADE_TILE}`, `#define SPLASH ${abi.SHADE_SPLASH}`, `#define STEEL ${abi.SHADE_STEEL}`,
+    `#define BLOOD ${abi.SHADE_BLOOD}`,
   ];
   const gore = low === KEY_MORE;
   if (gore) defines.push('#define GORE');

@@ -2,6 +2,8 @@
 // Positions are f32; colours and directions are f16 where the GPU has it, as `mediump` is in WebGL.
 // One module serves every pipeline: the overrides cut it down to one model.
 
+import { GORE } from './gore.js';
+
 const REAL = `
 alias real = f32;
 alias real3 = vec3f;
@@ -264,6 +266,13 @@ fn relief(at: vec3f) -> vec4f {
     c += real3(material.emissive);
   }
 
+  return finish(c, alpha, away, v);
+}
+
+// Fog, tone mapping and what the display wants. v points to the eye, which is so far away.
+fn finish(linear: real3, cover: real, away: f32, v: real3) -> vec4f {
+  var c = linear;
+  var alpha = cover;
   if (!BLEND) { alpha = 1.0; }
   // A branch on a uniform, so turning fog on never compiles a pipeline.
   if (view.fog_rate > 0.0 && SHADE != GRID) {
@@ -291,6 +300,11 @@ struct SkyRay { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
 
 export function sceneShader(f16) {
   return (f16 ? REAL_F16 : REAL) + BODY;
+}
+
+/** The same with the shades from 60 up, which have entry points of their own. */
+export function goreShader(f16) {
+  return sceneShader(f16) + GORE;
 }
 
 /** Draws one mip level from the level above it. */

@@ -31,6 +31,24 @@ export const GORE_VERTEX_MAIN = `
   v_one = vec4(i_scale.w);
   v_two = vec4(0.0);
   v_from = vec3(0.0);
+#elif SHADE == BLOOD
+  v_at = world;
+  v_one = vec4(max(i_scale.x, i_scale.y));
+  v_two = vec4(0.0);
+  v_from = vec3(0.0);
+  if (m_params.x > 0.5) {
+    // A curve that leaves both ends the way the rope runs there, thinner in the middle, as a thread of
+    // liquid is before it parts.
+    highp float u = a_pos.z, r = 1.0 - u;
+    highp vec4 bend = i_tint * 2.0 - 1.0;
+    highp vec2 off = (bend.xy * u * r * r - bend.zw * u * u * r) * i_scale.z;
+    highp vec2 slope = bend.xy * r * (1.0 - 3.0 * u) - bend.zw * u * (2.0 - 3.0 * u);
+    highp float thick = mix(i_scale.x, i_scale.y, u) * (1.0 - 0.4 * u * r);
+    world = i_pos + turn(i_rot, vec3(a_pos.xy * thick + off, u * i_scale.z));
+    gl_Position = VIEW.viewproj * vec4(world, 1.0);
+    v_view = VIEW.eye.xyz - world;
+    v_normal = turn(i_rot, normalize(vec3(a_normal.xy, -dot(slope, a_normal.xy))));
+  }
 #else
   v_at = world;
   v_one = i_tint;
@@ -354,11 +372,12 @@ vec4 outside(int kind, vec3 p, vec2 uv, inout vec3 n) {
     rise *= 0.4;
     c *= 1.0 + 0.5 * smoothstep(0.2, 1.0, fine);
   } else if (kind == 10) {
-    // The label, with the blood group's cross.
+    // The label, with a drop on it.
     if (p.z > 0.0 && uv.x < 0.5) {
       vec2 e = abs(p.xy - vec2(0.0, 0.16));
       float card = max(e.x - 0.33, e.y - 0.27);
-      float mark = min(max(e.x - 0.055, e.y - 0.17), max(e.x - 0.17, e.y - 0.055));
+      float t = clamp((p.y + 0.03) / 0.38, 0.0, 1.0);
+      float mark = abs(p.x) - 0.30 * sqrt(t) * (1.0 - t);
       c = mix(c, vec3(0.92, 0.88, 0.80), smoothstep(0.012, 0.0, card));
       c = mix(c, vec3(0.78, 0.010, 0.016), smoothstep(0.010, 0.0, mark));
     }
@@ -387,7 +406,7 @@ vec3 wet_light(vec3 base, vec3 n, vec3 v, float wet) {
   vec3 l = e_sun.xyz;
   float nl = dot(n, l), nv = clamp(dot(n, v), 0.0, 1.0);
   vec3 soak = smoothstep(vec3(-0.55, -0.22, -0.18), vec3(1.0), vec3(nl));
-  vec3 c = base * (e_sun_color.rgb * soak + mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) * 1.25);
+  vec3 c = base * 0.80 * (e_sun_color.rgb * soak + mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) * 1.25);
   vec3 h = normalize(l + v);
   float nh = max(dot(n, h), 0.0);
   float broad = pow(nh, 42.0) * 0.55, tight = pow(nh, 420.0) * 5.5;
@@ -445,6 +464,29 @@ vec3 flesh(vec3 n, vec3 v, vec2 uv, bool front) {
 }
 #endif
 
+#if SHADE == BLOOD
+// Blood in the air: dark where it is deep, bright red where it is thin enough for light to come through,
+// and as shiny as water. A drop mirrors the lamp over it and the warm lights round the wall.
+vec3 blood(vec3 n, vec3 v) {
+  vec3 l = e_sun.xyz;
+  float nv = clamp(dot(n, v), 0.0, 1.0), nl = dot(n, l);
+  float deep = nv * smoothstep(0.001, 0.016, v_one.x);
+  vec3 c = mix(vec3(0.50, 0.0050, 0.0060), vec3(0.105, 0.0004, 0.0012), deep);
+  vec3 light = c * (e_sun_color.rgb * smoothstep(-0.75, 1.0, nl) + mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5));
+  // Light that went in at the far side gathers opposite the lamp.
+  light += vec3(0.30, 0.0016, 0.0020) * e_sun_color.rgb * pow(clamp(0.5 - 0.5 * nl, 0.0, 1.0), 3.0) * (0.25 + 0.75 * nv);
+  vec3 r = 2.0 * dot(n, v) * n - v;
+  float edge = 0.03 + 0.80 * pow(1.0 - nv, 5.0);
+  // A small thing is a mirror of the whole room: a pane of light above, a warm band beside, dark below.
+  float pane = smoothstep(0.80, 0.93, dot(r, l));
+  float band = smoothstep(0.28, 0.0, abs(r.y - 0.18)) * smoothstep(0.55, 1.0, sin(atan(r.x, -r.z) * 6.0 - 1.5708) * 0.5 + 0.5);
+  light += e_sun_color.rgb * pane * 0.34;
+  light += vec3(1.0, 0.52, 0.20) * band * (0.05 + edge * 0.9);
+  light += sky(r.y, 0.1) * edge * 1.6;
+  return light;
+}
+#endif
+
 #if SHADE == TILE
 // Glazed tile under one lamp. The mesh's uv is metres along the surface. m_params: the size of a tile,
 // 0 for a wall and 1 for a floor, how much brass band there is, and how strong the lamps on the wall
@@ -486,6 +528,8 @@ vec3 tiled(vec3 n, vec3 v, vec2 uv, float dist) {
   float px = max(wide.x, wide.y);
   float seen = clamp(size * 0.35 / px - 0.6, 0.0, 1.0);
   float h1 = hash1(id * 7.13 + 3.1), h2 = hash1(id * 3.71 + 11.7);
+  // An edge narrower than a pixel would only sparkle.
+  float crisp = clamp(0.011 / px - 0.6, 0.0, 1.0);
   float grout = smoothstep(0.0024 + 0.7 * px, 0.0010, edge) * seen;
   float bevel = smoothstep(0.013, 0.003, edge) * seen;
 
@@ -500,7 +544,7 @@ vec3 tiled(vec3 n, vec3 v, vec2 uv, float dist) {
   c = mix(c, c * 0.22 + vec3(0.003), grout);
   float gloss = mix(1.0, 0.06, grout);
 
-  vec2 tilt = lean * bevel * 0.55 + (vec2(h1, h2) - 0.5) * 0.055 * seen + 0.012 * gyr_rise(vec3(uv * 21.0, h1 * 7.0)).xy * seen;
+  vec2 tilt = lean * bevel * 0.55 * crisp + (vec2(h1, h2) - 0.5) * 0.055 * seen + 0.012 * gyr_rise(vec3(uv * 21.0, h1 * 7.0)).xy * seen;
   vec3 m = normalize(n + side * tilt.x + (flat_ > 0.5 ? -up : up) * tilt.y);
 
   // Blood finds the joints first, then the low places, then all of it.
@@ -563,11 +607,6 @@ vec4 splash(vec3 n, vec3 v, vec2 uv, float dist) {
   vec2 p = uv * 2.0 - 1.0;
   float seed = v_one.x * 40.0 + 1.0;
   float age = v_two.w;
-  if (age < 0.0) {
-    float r = length(p);
-    float cloud = smoothstep(1.0, 0.1, r + 0.22 * gyr(vec3(p * 3.6, seed + age)));
-    return vec4(vec3(0.30, 0.004, 0.006) * (0.35 + 0.65 * e_sun_color.rgb * 0.3), cloud * cloud * v_one.w);
-  }
   float run = v_one.y;
   float grown = 1.0 - exp(-age * 16.0);
   // A body, thin rays thrown out by how it landed, a bead at the end of each, and some that flew further.
@@ -618,12 +657,17 @@ vec4 splash(vec3 n, vec3 v, vec2 uv, float dist) {
   float nv = clamp(dot(m, v), 0.0, 1.0), nh = max(dot(m, h), 0.0);
   float shine = 1.0 - 0.75 * dry;
   vec3 light = c * (e_sun_color.rgb * max(dot(m, l), 0.0) + mix(e_below.rgb, e_above.rgb, m.y * 0.5 + 0.5) * 1.2);
-  light += e_sun_color.rgb * shine * (0.015 * pow(nh, 40.0) + 0.75 * pow(nh, 350.0));
+  light += e_sun_color.rgb * shine * (0.010 * pow(nh, 40.0) + 0.38 * pow(nh, 600.0));
   light += sky(2.0 * dot(m, v) * m.y - v.y, 0.15) * (0.05 + 0.7 * pow(1.0 - nv, 5.0)) * shine;
   // Whatever is bright on the far side of it, mirrored in patches.
   vec3 over = normalize(vec3(-v.x, 0.55, -v.z) + n * 0.4);
   float glint = max(dot(normalize(m + 0.10 * lumps * n.zxy), normalize(over + v)), 0.0);
-  light += vec3(1.0, 0.82, 0.60) * shine * (0.006 * pow(glint, 30.0) + 0.55 * pow(glint, 700.0)) * (0.3 + 0.7 * thick);
+  light += vec3(1.0, 0.82, 0.60) * shine * (0.005 * pow(glint, 30.0) + 0.34 * pow(glint, 900.0)) * (0.3 + 0.7 * thick);
+  if (age < 0.0) {
+    float cloud = smoothstep(1.0, 0.1, length(p) + 0.22 * gyr(vec3(p * 3.6, seed + age)));
+    light = vec3(0.30, 0.004, 0.006) * (0.35 + 0.65 * e_sun_color.rgb * 0.3);
+    cover = cloud * cloud;
+  }
   return vec4(light, cover * v_one.w);
 }
 #endif
