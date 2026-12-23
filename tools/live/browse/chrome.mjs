@@ -1,9 +1,10 @@
-// The person's installed Chrome, unmodified and without a window, as a process of its own. It is told
-// what to do over a pipe that only this process holds, so there is no port for anyone to find. It has a
-// profile of its own: none of the person's cookies, passwords, history or extensions.
+// The person's installed Chrome, unmodified, as a process of its own: without a window, or with one that
+// they can use at the computer too. It is told what to do over a pipe that only this process holds, so
+// there is no port for anyone to find. It has a profile of its own: none of the person's cookies,
+// passwords, history or extensions. Pages can see that it is driven, and nothing here hides it.
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { accessSync, constants, existsSync, mkdirSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const PLACES = {
@@ -18,15 +19,25 @@ export class BrowserFault extends Error {}
 /** Where Chrome is, or null. */
 export const findChrome = () => (PLACES[process.platform] ?? []).find((file) => { try { accessSync(file, constants.X_OK); return true; } catch { return false; } }) ?? null;
 
-/** Its arguments. Nothing here hides that it runs without a window, and nothing takes its sandbox away. */
-export const chromeArgs = ({ profile, proxy, width, height, sharpness }) => [
-  '--headless=new', '--remote-debugging-pipe', `--user-data-dir=${profile}`,
+/** The bar with the tabs and the address, about. It is measured once there is a window. */
+export const TRIM = 87;
+
+/** Where it keeps its cookies and history between runs. */
+export const profileIn = (home) => join(home, 'browser');
+
+/** Its arguments. Nothing takes its sandbox away. */
+export const chromeArgs = ({ profile, proxy, width, height, sharpness, window }) => [
+  // A window is opened later, behind what the person is doing. It has to go on painting where nobody at the
+  // computer sees it: covered, on another desktop, and with the screen locked or asleep.
+  ...(window ? ['--no-startup-window', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--hide-crash-restore-bubble']
+    : ['--headless=new', `--force-device-scale-factor=${sharpness}`]),
+  '--remote-debugging-pipe', `--user-data-dir=${profile}`,
   // Everything goes through the guard, what is on this computer too, and nothing looks up a name around it.
   `--proxy-server=http://127.0.0.1:${proxy}`, '--proxy-bypass-list=<-loopback>', '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-quic',
   '--deny-permission-prompts', '--use-mock-keychain', '--password-store=basic', '--disable-extensions', '--disable-sync',
   '--disable-background-networking', '--disable-component-update', '--disable-breakpad', '--no-pings', '--no-first-run', '--no-default-browser-check', '--mute-audio',
-  `--window-size=${width},${height}`, `--force-device-scale-factor=${sharpness}`, 'about:blank',
+  `--window-size=${width},${height + (window ? TRIM : 0)}`, ...(window ? [] : ['about:blank']),
 ];
 
 const alive = new Set();
@@ -36,13 +47,14 @@ process.on('exit', () => { for (const c of alive) c.kill('SIGKILL'); });
 export class Chrome extends EventEmitter {
   #child; #waiting = new Map(); #id = 0; #parts = []; #bytes = 0;
 
-  constructor({ exe = findChrome(), home, proxy, width = 1024, height = 640, sharpness = 1.5 }) {
+  constructor({ exe = findChrome(), home, proxy, width = 1024, height = 640, sharpness = 1.5, window = false }) {
     super();
     this.setMaxListeners(0);
     if (!exe) throw new BrowserFault('The browser needs Google Chrome on the computer, and it is not in its usual place.');
-    const profile = join(home, 'browser');
+    const profile = profileIn(home);
     if (!existsSync(profile)) mkdirSync(profile, { recursive: true, mode: 0o700 });
-    const child = this.#child = spawn(exe, chromeArgs({ profile, proxy, width, height, sharpness }), { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    chmodSync(profile, 0o700);
+    const child = this.#child = spawn(exe, chromeArgs({ profile, proxy, width, height, sharpness, window }), { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
     alive.add(child);
     this.gone = false;
     const end = () => {

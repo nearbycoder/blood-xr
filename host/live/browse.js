@@ -10,11 +10,9 @@ import { Beside, textureOf } from './beside.js';
 // Mirrors engine/browse/browse.blood.
 const STRIDE = 9;
 const MOVED = 1, PRESSED = 2, SCROLLED = 3, KEYED = 4, CHOSE = 5, PULLED = 6, PLACED = 7;
-const BACK = 1, FORWARD = 2, RELOAD = 3, ADDRESS = 4, ENGINE = 5, CLOSE = 6;
+const BACK = 1, FORWARD = 2, RELOAD = 3, ADDRESS = 4, ENGINE = 5, CLOSE = 6, TALK = 7;
 const TEX_PAGE = 2, TEX_PICTURE = 3;
 const TAKEN = 28, PINNED = 16, SEEN = 32;
-/** Google's question whether a person is there. The bridge goes elsewhere by itself unless they chose Google. */
-const SORRY = /^https:\/\/www\.google\.[a-z.]+\/sorry\//;
 const PAGE_W = 1024;
 /** Between two pictures of the page, in milliseconds. */
 const APART = 33;
@@ -22,10 +20,12 @@ const HELP = 'Point at a picture. Pull it out, or hold still on it.';
 const NAMED = { Backspace: 8, Enter: 13, Escape: 27 };
 
 export class Browse extends EventTarget {
-  #live; #app; #beside = null; #starting = null; #x = null; #page = {}; #sent = {}; #bitmap = null; #said = null; #entry = null; #quiet = false;
+  #live; #app; #beside = null; #starting = null; #x = null; #page = {}; #sent = {}; #bitmap = null; #entry = null; #quiet = false;
   // One message after another: the first has to wait until the panel is there.
   #turn = Promise.resolve();
   #acts = null; #under = null; #notes = 0; #pulls = []; #figures;
+  // Where words that are spoken go now: `{ to: 'search' | 'page', at, text }`. And what is there to say instead of the help.
+  #hears = null; #field = false; #pressed = false; #asks = null;
   open = false;
 
   constructor(live, app, figures) {
@@ -43,6 +43,11 @@ export class Browse extends EventTarget {
   /** Opens it, and goes somewhere: an address, words to look for, or where a search begins. */
   show(to) { return this.#live.send({ type: 'browse', do: 'open', to }); }
   close() { this.#live.send({ type: 'browse', do: 'close' }); }
+
+  /** With a window on the computer that serves the page, or without. */
+  inWindow(on) { this.#live.send({ type: 'browse', do: 'window', on }); }
+  /** Its history, cookies and sign-ins, for good. */
+  forget() { this.#live.send({ type: 'browse', do: 'forget' }); }
 
   /** The world has another instance, or another renderer. */
   wrap(x) {
@@ -76,6 +81,45 @@ export class Browse extends EventTarget {
     return { pos: [x, y, z], rot: [qx, qy, qz, qw], high, line };
   }
 
+  // ── Speaking, in place of typing ──
+
+  /** Whether they are at a place for words: an address they began, or a field they point at or have pressed. */
+  get takesWords() { return this.seen && (this.#entry !== null || this.#field || this.#pressed && !!this.#page.typing); }
+  /** Whether it is the browser that listens, and not the agent. */
+  get listening() { return this.#hears !== null; }
+
+  /**
+   * Hold to talk, for the browser. The words are typed where they are, and no agent hears them. `to` is
+   * 'search' or 'page'; without it, wherever they would type.
+   */
+  talk(on, to = this.#entry !== null ? 'search' : 'page') {
+    const { voice } = this.#live;
+    if (!on) { if (this.#hears) voice.stop(); return; }
+    if (this.#hears) return;
+    if (!voice.supported) return this.#note('This browser has no speech recognition. Type instead.');
+    const hears = { to, at: to === 'page' && this.#field ? this.#mouse : null, text: '' };
+    voice.start({
+      soon: true,
+      hearing: (now) => {
+        this.#hears = now ? hears : null;
+        this.#tell({ listening: now });
+        this.#hint();
+        this.#paged(this.#page);
+      },
+      heardSoFar: (text) => { hears.text = to === 'search' ? wished(text) : text; this.#paged(this.#page); },
+      say: (text) => this.#said(text.trim(), hears),
+      voiceProblem: (text) => { if (text) this.#note(text); },
+    });
+  }
+
+  #said(text, { to, at }) {
+    if (!this.open) return;
+    if (to === 'page') return void this.#live.send({ type: 'browse', do: 'dictate', text, ...(at && { x: at[0], y: at[1] }) });
+    this.#entry = null;
+    this.#live.send({ type: 'browse', do: 'go', to: wished(text) });
+    this.#paged(this.#page);
+  }
+
   // ── From the bridge ──
 
   async #heard(m) {
@@ -83,6 +127,8 @@ export class Browse extends EventTarget {
     if (m.open) await this.#start();
     if (!this.#beside) return;
     if (m.page) this.#paged(m.page);
+    if ('field' in m) { this.#field = m.field; this.#hint(); }
+    if ('asks' in m) { this.#asks = m.asks; this.#hint(); }
     if ('under' in m) this.#look(m.under);
     if (m.engine) this.#tell({ engine: m.engine });
     if (m.note) this.#note(m.note);
@@ -142,17 +188,22 @@ export class Browse extends EventTarget {
     })().finally(() => { this.#starting = null; }));
     if (!this.#beside) return;
     this.#beside.busy = true;
-    this.#tell({ shown: true, note: HELP });
+    this.#tell({ shown: true, speech: this.#live.voice?.supported ?? false });
+    this.#hint();
     this.dispatchEvent(new Event('change'));
   }
 
   #shut(why) {
     this.open = false;
-    this.#entry = null;
+    if (this.#hears) this.#live.voice.stop();
+    this.#entry = this.#asks = null;
+    this.#field = this.#pressed = false;
+    this.#page = {};
     this.#tell({ shown: false, keys: false });
     // One frame more, so that the hands it had are given back.
     setTimeout(() => { if (!this.open && this.#beside && !this.#pulls.length) this.#beside.busy = false; }, 100);
     if (why === 'idle') this.#live.tellPerson('The browser closed, because nobody used it for a while.');
+    if (why === 'window') this.#live.tellPerson('The browser was closed at the computer.');
     if (why === 'stopped') this.#live.tellPerson('The browser stopped. Open it again to go on.');
     this.dispatchEvent(new Event('change'));
   }
@@ -160,11 +211,11 @@ export class Browse extends EventTarget {
   #paged(page) {
     const was = this.#page;
     this.#page = page;
-    if (page.address !== was.address) { this.#look(null); this.#quiet = false; }
+    if (page.address !== was.address) { this.#look(null); this.#quiet = this.#pressed = false; }
     if (!page.typing) this.#quiet = false;
     const host = short(page.address);
-    if (page.address !== was.address && SORRY.test(page.address)) this.#note('Google asks whether you are a person. Answer it here, or press the button beside the address to search somewhere else.', 60);
-    this.#tell({ address: this.#entry !== null ? this.#entry : page.loading ? `${host}  …` : page.title ? `${host}   ${page.title}`.slice(0, 58) : host, back: page.back, forward: page.forward });
+    const heard = this.#hears && (this.#hears.text ? `“${this.#hears.text.length > 54 ? `…${this.#hears.text.slice(-53)}` : this.#hears.text}”` : 'Listening…');
+    this.#tell({ address: heard ? heard : this.#entry !== null ? this.#entry : page.loading ? `${host}  …` : page.title ? `${host}   ${page.title}`.slice(0, 58) : host, back: page.back, forward: page.forward });
     this.#keys();
   }
 
@@ -176,7 +227,19 @@ export class Browse extends EventTarget {
   #note(text, seconds = 8) {
     this.#tell({ note: text.slice(0, 110) });
     clearTimeout(this.#notes);
-    this.#notes = setTimeout(() => this.#tell({ note: HELP }), seconds * 1000);
+    this.#notes = setTimeout(() => this.#hint(), seconds * 1000);
+  }
+
+  /** What is said under the page while there is nothing else to say. */
+  #hint() {
+    clearTimeout(this.#notes);
+    const { input } = this.#app.x;
+    const button = input[abi.IN_MODE] !== abi.MODE_FLAT && input[abi.IN_HANDS] === abi.HAND_CONTROLLER && this.#live.voice?.supported;
+    this.#tell({
+      note: this.#hears ? (this.#hears.to === 'search' ? 'The browser listens. Let go to search for it.' : 'The browser listens. Let go to write it in the field.')
+        : this.#asks ? `${this.#asks.who} asks if you are a person. Answer it here${this.#asks.window ? ' or at the computer' : ''}, or press “Use ${this.#asks.other}”.`
+          : this.#field && button ? 'Hold Y and speak to write in here.' : HELP,
+    });
   }
 
   // ── Typing ──
@@ -186,7 +249,7 @@ export class Browse extends EventTarget {
     const flat = this.#app.x.input[abi.IN_MODE] === abi.MODE_FLAT;
     const on = this.#entry !== null || (this.#page.typing && !this.#quiet);
     this.#tell({ keys: on && !flat, entry: this.#entry !== null ? `${this.#entry}▏`.replace('▏', '_') : 'Typing on the page' });
-    if (this.#entry !== null) this.#tell({ address: `${this.#entry}_` });
+    if (this.#entry !== null && !this.#hears) this.#tell({ address: `${this.#entry}_` });
   }
 
   #typed(code) {
@@ -259,16 +322,18 @@ export class Browse extends EventTarget {
     for (let i = 0; i < n; i++) {
       const [kind, a, b, c, d, ...rest] = list.subarray(i * STRIDE, (i + 1) * STRIDE);
       if (kind === MOVED) { this.#mouse = [a, b]; this.#input({ do: 'move', x: a, y: b }); }
-      else if (kind === PRESSED) { this.#input({ do: 'press', x: a, y: b }); this.#input({ do: 'release', x: a, y: b }); }
+      else if (kind === PRESSED) { this.#pressed = this.#field; this.#input({ do: 'press', x: a, y: b }); this.#input({ do: 'release', x: a, y: b }); }
       else if (kind === SCROLLED) { this.#look(null); this.#input({ do: 'scroll', x: a, y: b, dx: c, dy: d }); }
       else if (kind === KEYED) this.#typed(a);
-      else if (kind === CHOSE) this.#chose(a);
+      else if (kind === CHOSE) this.#chose(a, b);
       else if (kind === PULLED && this.#pulls.at(-1)?.id === undefined) this.#pulled(a, b);
       else if (kind === PLACED) this.#placed([a, b, c, d, ...rest.slice(0, 3)], rest[3]);
     }
   }
 
-  #chose(what) {
+  #chose(what, how) {
+    // From the bar it is a search, and from the keyboard it goes where the keyboard types.
+    if (what === TALK) return this.talk(how > 0, how === 2 ? undefined : 'search');
     if (what === CLOSE) return this.close();
     if (what === ADDRESS) { this.#entry = this.#entry === null ? '' : null; return this.#paged(this.#page); }
     this.#live.send({ type: 'browse', do: { [BACK]: 'back', [FORWARD]: 'forward', [RELOAD]: 'reload', [ENGINE]: 'engine' }[what] });
@@ -320,6 +385,9 @@ export class Browse extends EventTarget {
     if (!this.open && this.#beside) this.#beside.busy = false;
   }
 }
+
+/** The recogniser ends a sentence, and nobody looks for a full stop. */
+const wished = (text) => text.replace(/[\s.…!?。]+$/u, '');
 
 /** An address, without what nobody reads. */
 const short = (address = '') => {

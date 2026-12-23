@@ -81,6 +81,10 @@ export function createConsole(live) {
   const halt = make('button', { type: 'button', className: 'x', textContent: 'Stop', hidden: true });
   const web = make('button', { type: 'button', className: 'x', textContent: 'Browser', title: 'A web browser in the world, to take pictures from', hidden: true });
   web.onclick = () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); };
+  const seen = make('input', { type: 'checkbox' }), forget = make('button', { type: 'button', className: 'x', textContent: 'Forget browsing', title: 'Its history, cookies and sign-ins. What you took out of pages stays.' });
+  const browsing = make('div', { className: 'free', hidden: true }, make('label', { title: 'A window of its own, with a profile of its own' }, seen, 'Browser window on the computer'), forget);
+  seen.onchange = () => live.browse.inWindow(seen.checked);
+  forget.onclick = () => { if (confirm('Forget the history, cookies and sign-ins of the browser in the world? What you took out of pages stays.')) live.browse.forget(); };
   const head = make('header', {}, dot, title, who, halt, web, tune);
   const voice = make('select', { ariaLabel: 'Voice' }), try_ = make('button', { type: 'button', className: 'x', textContent: 'Hear it' });
   const pace = make('select', { ariaLabel: 'How fast' }, ...PACES.map(([value, textContent]) => make('option', { value, textContent })));
@@ -117,7 +121,7 @@ export function createConsole(live) {
     permit.hidden = await live.voice.allow();
     live.dispatchEvent(new CustomEvent('note', { detail: { text: permit.hidden ? 'The microphone is ready, in VR too.' : 'The browser refused the microphone. Allow it for this page next to the address.' } }));
   };
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, show, make('div', { className: 'log' }, log, latest), asking, chosen, hearing, permit, form));
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, browsing, show, make('div', { className: 'log' }, log, latest), asking, chosen, hearing, permit, form));
   if (live.voice.supported) live.voice.microphone().then((state) => { permit.hidden = state !== 'prompt'; });
 
   // One button at a time: talk while the box is empty, send once it isn't.
@@ -169,7 +173,8 @@ export function createConsole(live) {
   live.addEventListener('state', ({ detail: s }) => {
     const name = s.agent.name || 'Your agent';
     halt.hidden = !s.agent.working;
-    web.hidden = !s.browser;
+    web.hidden = browsing.hidden = !s.browser;
+    seen.checked = !!s.browserWindow;
     who.hidden = s.agents.length < 2;
     const list = JSON.stringify([s.agents, s.agent.id]);
     if (list !== listed) {
