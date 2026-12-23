@@ -190,8 +190,7 @@ test('the model: shown and changed on the page, and in a headset on the panel', 
   };
   const shot = async (name) => writeFileSync(`dist/shots/${name}.jpg`, Buffer.from((await page.evaluate(() => app.live.screenshot(1024, { panel: true }))).image, 'base64'));
   await shot('agent-model-panel');
-  await page.evaluate(async (s) => { await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, SPOTS.commands);
-  await pick('Model...');
+  await page.evaluate(async (s) => { await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, SPOTS.model);
   await shot('agent-model-list');
   assert.deepEqual(await page.evaluate(() => window.shown.items.map((it) => [it.text ?? it, !!it.chosen])), [['Opus 9', false], ['Haiku 9', true], ['Older models', false]]);
   await pick('Opus 9');

@@ -76,7 +76,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, locomotion |
-| `engine/ui` | `bxr.ui` | Text and panels in space |
+| `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |

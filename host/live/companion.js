@@ -345,7 +345,6 @@ export class Companion {
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
       ['Yes', say('Yes.')], ['No', say('No.')],
-      ...(live.state.models.list.length ? [['Model...', () => { this.#page = 0; this.#models(); }]] : []),
       ...(live.state.agent.id ? [['Approve everything', () => {
         this.#asked = performance.now();
         live.setAsking(!live.state.agent.asks);
