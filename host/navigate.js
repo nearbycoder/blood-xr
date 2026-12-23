@@ -16,6 +16,13 @@ export const worldsAt = WORLDS;
 let riding = null; // the app whose session is carrying the person from page to page
 let staying = null; // the app that opens worlds in place on this page, headset or not
 let heading = null; // where to, while it loads
+let turning = false; // back was asked for, and the browser has yet to say where that is
+/** The addresses that led here, newest last. It goes with each history entry, so it outlasts a reload. */
+const trail = () => history.state?.[MARK]?.trail ?? [];
+const LONGEST_TRAIL = 30;
+// History entries from before the browser loaded this page can only be reached by loading another, which
+// would end the session. So it counts how much of the trail is older than that.
+let older = globalThis.history ? trail().length : 0;
 
 function withoutHash(url) {
   return url.href.slice(0, url.href.length - url.hash.length);
@@ -32,14 +39,55 @@ export const startOf = (app) => (app.base && isWorld(app.base) ? app.base.slice(
 /** The id of the person's own world that an address asks for, or null. It means nothing in another browser. */
 export const ownWorldIn = (url) => /^#world=([a-z0-9]{12})$/.exec(url?.hash ?? '')?.[1] ?? null;
 
-/** The experience on a page: `{ src, base, title, icon }`, or null if it has none. */
+/** The world that led to this page by an ordinary link, if one did and nothing has been opened since. */
+function cameFrom() {
+  if (!globalThis.document?.referrer || withoutHash(location) !== loaded) return null;
+  const from = new URL(document.referrer);
+  return isWorld(from.href) && withoutHash(from) !== loaded ? from : null;
+}
+
+/** Whether another experience is on its way. */
+export function isLeaving() { return heading !== null || turning; }
+
+/** Whether there is an experience to go back to. */
+export function canGoBack() { return trail().length > 0 || cameFrom() !== null; }
+
+/** Goes back to the experience the person came from, without leaving the headset. */
+export function goBack(app) {
+  if (isLeaving() || !canGoBack()) return;
+  const behind = trail();
+  if (behind.length <= older) {
+    follow(app, behind.length ? new URL(behind.at(-1)) : cameFrom(), { replace: true });
+    return;
+  }
+  // `moved` does the rest.
+  turning = true;
+  if (app.xr) landLater(app);
+  history.back();
+  setTimeout(() => { turning = false; }, 3000);
+}
+
+/**
+ * The world that leads to all the others, or null if there is none or this is it. A page says which in
+ * the `home` attribute of its <blood-xr>. Those kept where this repository keeps them needn't.
+ */
+export function homeOf(app) {
+  if (!app.base) return null;
+  const { home } = app;
+  if (home === '' || (home == null && !isWorld(app.base))) return null;
+  const url = home == null ? new URL('atrium/', WORLDS) : new URL(home, app.base);
+  return url.href === new URL('.', app.base).href && !app.world ? null : url;
+}
+
+/** The experience on a page: `{ src, base, home, title, icon }`, or null if it has none. */
 export function findExperience(html, url) {
   const page = new DOMParser().parseFromString(html, 'text/html');
-  const src = page.querySelector('blood-xr[src]')?.getAttribute('src');
+  const element = page.querySelector('blood-xr[src]');
+  const src = element?.getAttribute('src');
   if (!src) return null;
   const base = new URL(page.querySelector('base[href]')?.getAttribute('href') ?? '', url).href;
   const icon = page.querySelector('link[rel~="icon"]')?.getAttribute('href');
-  return { src: new URL(src, base).href, base, title: page.title, icon: icon && new URL(icon, base).href };
+  return { src: new URL(src, base).href, base, home: element.getAttribute('home'), title: page.title, icon: icon && new URL(icon, base).href };
 }
 
 /** What is at `url`: `findExperience` plus `page`, where `page` is its address, or null for a bare .wasm. */
@@ -59,7 +107,7 @@ async function swap(app, url, anyway = false) {
   // Another link was followed, or back was pressed, while this one was looked at.
   if (heading !== url.href) return false;
   if (!found || !(app.xr || anyway)) return null;
-  if (!(await app.open(found.src, { base: found.base, world: ownWorldIn(found.page) }))) return false;
+  if (!(await app.open(found.src, { base: found.base, home: found.home, world: ownWorldIn(found.page) }))) return false;
   return app.world ? { ...found, title: app.world.name } : found;
 }
 
@@ -92,11 +140,12 @@ async function leaveTo(app, url) {
 /**
  * Goes to `url`, a URL object. In a headset, an experience from the same site opens in place;
  * anything else ends the session and is followed like any link. Asking again for a page that is
- * already on its way does nothing.
+ * already on its way does nothing. `replace` takes this page's place in the browser's history.
  */
-export async function follow(app, url) {
+export async function follow(app, url, { replace = false } = {}) {
   if (!app.xr) {
-    location.assign(url);
+    if (replace) location.replace(url);
+    else location.assign(url);
     return;
   }
   if (heading === url.href) return;
@@ -110,17 +159,26 @@ export async function follow(app, url) {
       return;
     }
     if (!found.page) return;
-    arrive(found);
-    landLater(app);
+    arrive(app, found, replace);
   } finally {
     if (heading === url.href) heading = null;
   }
 }
 
-function arrive(found) {
-  if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: true }, '');
+/** Moves the address on to the page that runs now. `replace` leaves none to go back to. */
+function arrive(app, found, replace = false) {
+  const behind = trail();
+  if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: { trail: behind } }, '');
   relabel(found);
-  history.pushState({ [MARK]: true }, '', found.page);
+  if (replace) {
+    const left = behind.slice(0, -1);
+    older = left.length;
+    history.replaceState({ [MARK]: { trail: left } }, '', found.page);
+  } else {
+    history.pushState({ [MARK]: { trail: [...behind, location.href].slice(-LONGEST_TRAIL) } }, '', found.page);
+  }
+  if (app.xr) landLater(app);
+  app.arrived();
 }
 
 /**
@@ -138,9 +196,8 @@ export async function settle(app, url) {
     const found = await swap(app, url, true);
     if (!found && found !== false) throw new Error('That world could not be opened. Check the connection.');
     if (!found) return;
-    arrive(found);
     staying = app;
-    if (app.xr) landLater(app);
+    arrive(app, found);
   } finally {
     if (heading === url.href) heading = null;
   }
@@ -155,7 +212,12 @@ export function nowAt(url, title) {
 
 /** Back and forward between pages reached in a headset. */
 async function moved({ state }) {
-  if (!state?.[MARK]) return;
+  turning = false;
+  if (!state?.[MARK]) {
+    // An address of the same page with another world behind it, typed or from a bookmark.
+    if (onWorldPage() && ownWorldIn(location)) location.reload();
+    return;
+  }
   const app = riding ?? staying;
   if (!app?.xr && !staying) {
     if (withoutHash(location) !== loaded) location.reload();
@@ -166,8 +228,10 @@ async function moved({ state }) {
   const found = await swap(app, url, app === staying).catch(() => null);
   if (heading !== url.href) return;
   heading = null;
-  if (found) relabel(found);
-  else if (found === null) {
+  if (found) {
+    relabel(found);
+    app.arrived();
+  } else if (found === null) {
     // Its page is the right one now, even if its experience couldn't be opened.
     if (app.xr) await app.leave();
     else location.reload();

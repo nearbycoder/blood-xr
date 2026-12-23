@@ -7,7 +7,7 @@ import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { toolEnv } from '../build.mjs';
+import { folderOf, MENU, toolEnv } from '../build.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -37,9 +37,10 @@ export const withoutAgent = (source) => without(source, ['agent']);
 export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), { symbols = false, edit = false } = {}) {
   const work = mkdtempSync(join(tmpdir(), 'bxr-publish-'));
   try {
-    for (const file of ['engine', 'package.lock', `demos/${name}`]) cpSync(join(root, file), join(work, file), { recursive: true });
+    const folder = folderOf(name);
+    for (const file of ['engine', 'package.lock', ...(name === MENU ? [] : [folder])]) cpSync(join(root, file), join(work, file), { recursive: true });
     writeFileSync(join(work, 'workspace.blood'), readFileSync(join(root, 'workspace.blood')));
-    const exports = join(work, 'demos', name, 'exports.blood');
+    const exports = join(work, folder, 'exports.blood');
     writeFileSync(exports, (edit ? withoutAgent : withoutLive)(readFileSync(exports, 'utf8')));
     for (const file of globSync('engine/live/*.blood', { cwd: work })) {
       const path = join(work, file);
@@ -47,7 +48,7 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), 
       if (source.includes('//+agent')) writeFileSync(path, withoutAgent(source));
     }
     mkdirSync(join(root, 'dist'), { recursive: true });
-    execFileSync('blood', ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', resolve(out)], {
+    execFileSync('blood', ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', resolve(out)], {
       cwd: work, env: toolEnv(), stdio: ['ignore', 'inherit', 'inherit'],
     });
     return { out, bytes: statSync(out).size };

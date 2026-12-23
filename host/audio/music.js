@@ -59,6 +59,9 @@ class Track {
     return true;
   }
 
+  /** Goes on from a beat that `position` gave. */
+  resume(beat) { return this.start(undefined, beat); }
+
   stop(fade = 0.05) {
     if (!this.playing) return;
     this.playing = false;

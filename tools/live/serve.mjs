@@ -57,6 +57,7 @@ export async function serveLive(argv) {
   bridge.on('left', (p) => say(`${p.name} disconnected.`));
   bridge.on('address', () => { say('This computer has a new address.'); invite(); });
   bridge.on('problem', (p) => { if (p.kind !== 'warn') say(`${p.device}: ${p.text}`); });
+  bridge.on('controller', (text, p) => say(`${p.name}: ${text}`));
   bridge.on('built', (name, r) => say(r.ok ? `${name} rebuilt in ${r.ms} ms.` : r.diagnostics));
 
   // Without --agent nothing can be started from a page.

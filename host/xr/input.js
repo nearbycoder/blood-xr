@@ -26,17 +26,27 @@ export const PLANE_LABELS = {
 
 // Where each control sits in an `xr-standard` gamepad, from the W3C input profiles registry. Quest
 // Touch Plus and the Galaxy XR controllers have the same layout. -1 is a control that isn't there.
-const TOUCH = { stick: 3, axis: 2, primary: 4, secondary: 5 };
-const TOUCHPAD = { stick: 2, axis: 0, primary: -1, secondary: -1 };
+const TOUCH = { stick: 3, axis: 2, primary: 4, secondary: 5, menu: -1 };
+const TOUCH_MENU = { ...TOUCH, menu: 7 };
+const TOUCHPAD = { stick: 2, axis: 0, primary: -1, secondary: -1, menu: -1 };
 // A hand's extra buttons are gestures, such as Quest's menu pinch on 4 and thumb swipes from 5.
-const HAND = { stick: -1, axis: -1, primary: -1, secondary: -1 };
+const HAND = { stick: -1, axis: -1, primary: -1, secondary: -1, menu: -1 };
 // Button 5 is how hard the tip presses.
-const PEN = { stick: -1, axis: -1, primary: 4, secondary: -1 };
+const PEN = { stick: -1, axis: -1, primary: 4, secondary: -1, menu: -1 };
+// ☰ is the eighth button of these, on the left. Older browsers don't report it, and list seven.
+const WITH_MENU = new Set(['meta-quest-touch-plus-v2', 'meta-quest-touch-plus', 'oculus-touch-v3', 'samsung-galaxyxr']);
+/** Whether a left controller's button 7 is ☰. Some versions of the Touch Pro list more, in another order. */
+function hasMenu({ handedness, profiles, gamepad }) {
+  if (handedness !== 'left' || !gamepad) return false;
+  if (profiles.includes('meta-quest-touch-pro')) return gamepad.buttons.length === 8;
+  return profiles.some((name) => WITH_MENU.has(name));
+}
 
 function layoutOf(source, isHand) {
   if (isHand) return HAND;
   if (source.profiles.includes('logitech-mx-ink')) return PEN;
-  return source.gamepad?.axes.length < 4 ? TOUCHPAD : TOUCH;
+  if (source.gamepad?.axes.length < 4) return TOUCHPAD;
+  return hasMenu(source) ? TOUCH_MENU : TOUCH;
 }
 
 const BLENDS = { opaque: abi.BLEND_OPAQUE, 'alpha-blend': abi.BLEND_ALPHA, additive: abi.BLEND_ADDITIVE };
@@ -50,6 +60,8 @@ function describe(source) {
     joints: source.hand ? JOINTS.map((name) => source.hand.get(name)) : null,
     layout: layoutOf(source, isHand),
     pressed: 0,
+    /** Buttons that `tell` has heard of, one bit each, or -1 before it knows the controller. */
+    told: -1,
   };
 }
 
@@ -139,6 +151,9 @@ class XRInput {
     this.frame = null;
     this.input = null;
     this.eachPlane = (plane) => this.writePlane(plane);
+
+    /** Called with a line about each controller, for whoever has to find out what a headset reports. */
+    this.tell = null;
 
     this.probe = null;
     this.lightIn = 0;
@@ -348,6 +363,7 @@ class XRInput {
         if (b.pressed) buttons |= abi.BTN_SECONDARY;
         if (b.touched) touches |= abi.BTN_SECONDARY;
       }
+      if (layout.menu >= 0 && layout.menu < n && list[layout.menu].pressed) buttons |= abi.BTN_MENU;
       if (layout.axis >= 0) {
         const { axes } = pad;
         if (axes.length > layout.axis + 1) {
@@ -360,12 +376,29 @@ class XRInput {
       if (buttons & abi.BTN_TRIGGER) trigger = 1;
       if (buttons & abi.BTN_SQUEEZE) squeeze = 1;
     }
+    if (this.tell && pad && !record.isHand) this.report(source, record);
     input[at + abi.HAND_BUTTONS] = buttons;
     input[at + abi.HAND_TOUCHES] = touches;
     input[at + abi.HAND_TRIGGER] = trigger;
     input[at + abi.HAND_SQUEEZE] = squeeze;
     input[at + abi.HAND_STICK_X] = x;
     input[at + abi.HAND_STICK_Y] = y;
+  }
+
+  /** Tells of a controller once, and once of each button that it presses and nothing here has a name for. */
+  report({ handedness, profiles, gamepad }, record) {
+    const { layout } = record;
+    const { buttons } = gamepad;
+    if (record.told < 0) {
+      record.told = 0;
+      this.tell(`${handedness} controller: ${profiles.join(', ')}. ${buttons.length} buttons, ${gamepad.axes.length} axes, mapping "${gamepad.mapping}".`);
+    }
+    for (let i = 2; i < buttons.length && i < 31; i++) {
+      if (!buttons[i].pressed || record.told & (1 << i)) continue;
+      if (i === layout.stick || i === layout.primary || i === layout.secondary) continue;
+      record.told |= 1 << i;
+      this.tell(`${handedness} controller: button ${i} was pressed. ${i === layout.menu ? 'It opens the menu.' : 'Nothing uses it.'}`);
+    }
   }
 
   /** Gives each gaze, pinch or tap a record of its own and keeps it there until it ends. */

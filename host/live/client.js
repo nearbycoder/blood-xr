@@ -14,7 +14,7 @@ import { Stats } from './stats.js';
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
 const SILENCE = 12_000;
 // Of a frame, for making models. At 90 Hz a frame has 11.
-const BUILD_MS = 3;
+const BUILD_MS = 1.3;
 const building = (reply) => reply.building || reply.results?.some((r) => r.building);
 const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'draft', 'scene_plan']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
@@ -23,6 +23,7 @@ const MODES = ['flat', 'vr', 'ar'];
 
 export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
+  #worked = null;
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false; #talksTo = this;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
   #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
@@ -214,7 +215,12 @@ export class Client extends EventTarget {
   async #build(request, reply) {
     let built;
     // A page that isn't drawing has nothing to keep smooth.
-    do built = this.#run({ op: 'work', steps: (await this.#frames(1)) ? 1 : 100 }); while (built.building && !this.stopped);
+    do {
+      this.#worked = null;
+      const drawn = await this.#frames(1);
+      // If the frame already spent its allowance, use that answer without doing an extra step.
+      built = this.#worked ?? this.#run({ op: 'work', steps: drawn ? 1 : 100 });
+    } while (built.building && !this.stopped);
     // In a batch, or after an undo, the reply says more than the last model does.
     if (Array.isArray(request)) return { ...reply, built };
     return reply.undone || reply.redone ? { ...reply, building: undefined } : built;
@@ -343,7 +349,10 @@ export class Client extends EventTarget {
   /** Goes on with a model. */
   #make() {
     const from = performance.now();
-    try { while (this.#run({ op: 'work' }).building && performance.now() - from < BUILD_MS); } catch { /* it is told */ }
+    try {
+      do this.#worked = this.#run({ op: 'work' });
+      while (this.#worked.building && performance.now() - from < BUILD_MS);
+    } catch { /* it is told */ }
   }
 
   // ── What the person sees ──
@@ -475,6 +484,9 @@ export class Client extends EventTarget {
     this.#emit('said', { text, how, ref });
     this.#set({});
   }
+
+  /** What a controller reports, for the server's log. A real headset is the only place to find that out. */
+  controller(text) { if (!this.send({ type: 'controller', text })) this.#outbox.push({ type: 'controller', text }); }
 
   /** Push-to-talk. Call with true on press and false on release. */
   talk(on) {

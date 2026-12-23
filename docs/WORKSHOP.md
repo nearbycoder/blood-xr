@@ -43,6 +43,15 @@ called architecture. Change the plan for lasting changes to its parts.
   of ball, strip, box, candle or hidden. Set `shaft:true` for a beam. Use `fog` and
   `far` for the haze. Each item of `effects` has a `kind` of rain, spray, sparks,
   fire, smoke, shaft or glow, with `at`, `size`, `turn`, `count`, `speed` and `color`.
+- Give a moving part or group a `pivot` and a `moves` object. The pivot is local to
+  the part. The axis is in model space. `{"axis":"y","spin":45}` turns 45 degrees per
+  second. `{"axis":"z","swing":15,"period":2}` swings 15 degrees each way in two
+  seconds. `{"axis":"x","grip":true,"min":0,"max":95}` lets the person lift a lid.
+  A tap changes ends. Leave out the limits to turn freely.
+- Flat `scatter` on a single solid places each copy on the solid surface beneath
+  it in the same model, or at the model's base. Put the supporting shape in the
+  model too. By default spreads with a vertical radius above 24 cm or centres
+  at least 1.6 m up keep their height. Set `settle` true or false to choose.
 - A model's `tear` takes up to 24 named parts. Squeeze and pull or drag with the mouse.
   Each part bends and comes free as one rigid body. A model can also take
   `"rig":{"links":["upper","lower","tool"],"hand":"left","base":[0,1,0],"bend":[-1,0,0],"lengths":[1,1,0],"gain":3}`.
@@ -148,3 +157,20 @@ claw alone. R brings a fresh car. The agent can call `fresh_car` or `finish` wit
 The car uses a single box for physics. Dents change the rendered shell and the hood and front doors have their own
 breakable seams. After the rollers take hold the mill drives the car and compresses its visible
 parts. A rebuild keeps the roller phase and starts a fresh car.
+
+
+## Measure a plan
+
+Save the edits with `node tools/live/time-agent.mjs --experience playground --keep DIR`
+and the usual agent and sentence options. Build Playground, then use
+`node tools/live/replay.mjs DIR`. It replays the accepted edits in a fresh desktop
+Chrome page, 1280 by 720. The output includes the load average at the start, final
+and peak triangles and draws, allocated material slots, lamps, and texture bytes
+including the shared font and noise. Times are milliseconds. `frame` is the longest
+interval between frame callbacks. `editMs` measures accepting an edit, `longest`
+one build call, and `batch` the build calls together between callbacks.
+
+A live room reduces detail on distant models and as other models take up the
+triangle allowance. If a view still exceeds 200,000 triangles or 120 draws,
+the world omits whole instances and counts them in `World.dropped`. Check the
+result from several places. A desktop replay cannot tell you the headset rate.

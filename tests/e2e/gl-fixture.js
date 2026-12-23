@@ -327,3 +327,35 @@ export function pixel(gl, x, y) {
   gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out);
   return [...out];
 }
+
+/**
+ * A world that uses every material and has a red wall in front of the eye, and a green square that the
+ * host draws, far behind that wall. `look(x)` draws and returns the pixels in the middle and at the side.
+ */
+export async function overlaid(renderer, look) {
+  const paint = (color) => ({ shade: abi.SHADE_UNLIT, color: [0, 0, 0], emissive: color });
+  const { vertices, indices } = quad();
+  const x = experience();
+  camera(x, 0, [0, 0, 2]);
+  const wall = { mesh: 0, material: abi.MAX_MATERIALS - 1, at: [{ pos: [0, 0, 1], scale: [20, 20, 1] }] };
+  const build = () => {
+    renderer.setMesh(0, vertices, indices);
+    renderer.setMaterials(materials(Array.from({ length: abi.MAX_MATERIALS }, () => paint([9, 0, 0]))), abi.MAX_MATERIALS);
+  };
+  build();
+  x.setDraws([wall]);
+  const over = experience({ maxInstances: 8 });
+  over.setDraws([{ mesh: 3, material: 1, at: [{ pos: [0, 0, -6], scale: [4, 4, 1] }] }]);
+  renderer.setOverlayMesh(3, vertices, indices);
+  renderer.setOverlayMaterials(materials([paint([0, 0, 9]), paint([0, 9, 0])]), 2);
+  renderer.overlay = { inst: over.inst, draws: over.draws, instanceCount: over.out[abi.OUT_INSTANCES], drawCount: over.out[abi.OUT_DRAWS] };
+  const see = async () => (await look(x)).map(([r, g]) => (r > 200 ? 'red' : g > 200 ? 'green' : 'none'));
+  const out = { with: await see() };
+  // Going to another world clears the world's things and keeps the host's.
+  renderer.reset();
+  out.reset = await see();
+  build();
+  renderer.overlay = null;
+  out.without = await see();
+  return out;
+}

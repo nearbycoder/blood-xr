@@ -348,14 +348,13 @@ priv fn passes(a: f32, mid: f32, b: f32, level: f32, miss: f32, long: f32, featu
 /// What a cut leaves: the part itself, changed; and what now has another material.
 struct Carved { floor: bxr.geo.Mesh, trim: bxr.geo.Mesh }
 
-/// Makes one cut in `m`.
-fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
-    let floor = bxr.geo.Mesh.new()
-    let trim = bxr.geo.Mesh.new()
+/// Keep the distances across frames. Large panels need several passes around a small opening.
+struct Cutting { band: Band, s: Vec<f32>, e: Vec<f32>, pass: u64 = 0 }
+
+fn Cutting.new(m: bxr.geo.Mesh, c: Cut, f: Fine) -> Cutting {
     let line = c.drawn == .Line || c.wide > 0.0
     // A panel is a little smaller than its hole, which leaves the gap that is seen around a door.
     let half = if line { std.f32.max(c.wide, 0.0005) * 0.5 } else if c.keep { -0.006 } else { 0.0 }
-    let low = if line { -half } else { -1.0e9 }
     let swell = c.lip * 4.0
     let least = f.tol * 4.0
     let miss = f.tol * 0.8
@@ -373,15 +372,39 @@ fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
         e.push(b)
     }
     let band = Band { half, line, swell, least, miss, feature }
-    for _ in 0..9u64 {
-        if m.triangle_count() > 60000 || !finer(mut m, c, band, mut s, mut e) { break }
+    Cutting { band,s,e }
+}
+
+fn Cutting.step(mut j: Cutting,mut m: bxr.geo.Mesh,c: Cut) -> bool {
+    let b=j.band
+    if j.pass<9 {
+        j.pass+=1
+        if m.triangle_count()>60000 || !finer(mut m,c,b,mut j.s,mut j.e) { j.pass=9 }
+        return false
     }
-    divide_at(mut m, c, mut s, mut e, false, half, half, line)
-    if line { divide_at(mut m, c, mut s, mut e, false, -half, half, line) }
-    divide_at(mut m, c, mut s, mut e, true, 0.0, half, line)
+    if j.pass==9 {
+        divide_at(mut m,c,mut j.s,mut j.e,false,b.half,b.half,b.line)
+        if b.line { divide_at(mut m,c,mut j.s,mut j.e,false,-b.half,b.half,b.line) }
+        j.pass+=1
+        return false
+    }
+    if j.pass==10 {
+        divide_at(mut m,c,mut j.s,mut j.e,true,0.0,b.half,b.line)
+        if c.lip>0.0 { flare(mut m,c,j.s,j.e,b.swell) }
+        j.pass+=1
+        return false
+    }
+    true
+}
 
-    if c.lip > 0.0 { flare(mut m, c, s, e, swell) }
-
+fn Cutting.finish(j: Cutting,mut m: bxr.geo.Mesh,c: Cut,f: Fine) -> Carved {
+    let floor = bxr.geo.Mesh.new()
+    let trim = bxr.geo.Mesh.new()
+    let half=j.band.half
+    let line=j.band.line
+    let low=if line { -half } else { -1.0e9 }
+    let s=j.s.view_of()
+    let e=j.e.view_of()
     // Sort the triangles into inside and outside.
     let stay: Vec<u32> = []
     stay.reserve(m.indices.len())

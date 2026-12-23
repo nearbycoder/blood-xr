@@ -56,9 +56,9 @@ const HANDS_OVER = ['bxr_snapshot', 'bxr_reply'];
 
 /**
  * Problems with one WebAssembly file. `edit` says that it is the build of a world that takes changes, which
- * has another name on the site. Only experiences are looked at closely.
+ * has another name on the site, and `menu` that it is the headset's menu, which is nobody's world. Only experiences are looked at closely.
  */
-export function checkWasm(bytes, { edit = false } = {}) {
+export function checkWasm(bytes, { edit = false, menu = false } = {}) {
   const names = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name);
   if (!names.some((name) => name.startsWith('bxr_'))) return [];
   const has = (name) => names.includes(name);
@@ -66,7 +66,7 @@ export function checkWasm(bytes, { edit = false } = {}) {
   if (edit) problems.push(...EDITS.filter((name) => !has(name)).map((name) => `has no ${name}, so nothing in it can be changed`));
   else problems.push(...EDITS.filter(has).map((name) => `exports ${name}, so it was not built for publishing`));
   if (Buffer.from(bytes).includes('/live/plucked/')) problems.push('asks for things out of the browser that only an agent has');
-  problems.push(...['bxr_frame', ...HANDS_OVER].filter((name) => !has(name)).map((name) => `has no ${name}`));
+  problems.push(...['bxr_frame', ...(menu ? [] : HANDS_OVER)].filter((name) => !has(name)).map((name) => `has no ${name}`));
   return problems;
 }
 
@@ -123,8 +123,9 @@ export function checkSite(folder) {
     } else if (file.endsWith('.wasm')) {
       const bytes = readFileSync(file);
       const edit = file.endsWith('.edit.wasm');
-      found.push(...checkWasm(bytes, { edit }));
-      if (bytes.includes('bxr_frame')) {
+      const menu = relative(folder, file) === join('dist', 'menu.wasm');
+      found.push(...checkWasm(bytes, { edit, menu }));
+      if (!menu && bytes.includes('bxr_frame')) {
         if (!edit) worlds++;
         const other = edit ? file.replace(/\.edit\.wasm$/, '.wasm') : file.replace(/\.wasm$/, '.edit.wasm');
         if (!existsSync(other)) found.push(`has no ${basename(other)} beside it`);

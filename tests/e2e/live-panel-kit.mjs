@@ -211,8 +211,10 @@ export const person = () => {
     async pinch(side, to) {
       const hand = headset.hands[side], at = () => { const i = 80 + (side === 'left' ? 0 : 232) + 32 + 9 * 8; return window.me.raw.slice(i, i + 3); };
       const { x, y, z } = hand.position;
-      hand.position.set(x, y - 0.5, z + 0.3);
-      await window.me.frames(3);
+      // Off to the side, where the hand points past everything that a pinch could press. A pinch selects what
+      // the hand pointed at just before it, so it has to have been there for a while.
+      hand.position.set(x + (side === 'left' ? -1 : 1), y - 0.5, z + 0.3);
+      await window.me.frames(30);
       const open = at();
       hand.updatePinchValue(1);
       await window.me.frames(3);
