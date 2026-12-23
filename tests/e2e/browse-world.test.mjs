@@ -185,6 +185,27 @@ test('the agent takes out what is pointed at in one call, and is told nothing th
   await assert.rejects(bridge.browse.pluck(peer), /not pointing at a picture/);
 });
 
+test('of two pictures on their way, the older never ends on top', { skip }, async () => {
+  await go('/');
+  await wait(300);
+  const wide = await page.evaluate(async () => {
+    const jpeg = async (size) => {
+      const c = new OffscreenCanvas(size, size), g = c.getContext('2d');
+      for (let i = 0; i < 400; i++) { g.fillStyle = `hsl(${i * 37} 80% 50%)`; g.fillRect((i * 97) % size, (i * 61) % size, size / 9, size / 9); }
+      const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg' })).arrayBuffer()), all = new Uint8Array(5 + bytes.length);
+      all[0] = 1;
+      all.set(bytes, 5);
+      return all.buffer;
+    };
+    const [old, young] = [await jpeg(4000), await jpeg(16)];
+    await Promise.all([app.live.browse.picture(old), app.live.browse.picture(young)]);
+    return app.renderer.textures.sources[1002].width;
+  });
+  assert.equal(wide, 16);
+  await page.evaluate(() => app.live.send({ type: 'browse', do: 'again' }));
+  await until(() => page.evaluate(() => app.renderer.textures.sources[1002].width === 1536), 'the page itself again');
+});
+
 test('its bar moves it, and letting go pins it', { skip }, async () => {
   const place = () => page.evaluate(() => window.sheet());
   await page.evaluate(sheetFinder);

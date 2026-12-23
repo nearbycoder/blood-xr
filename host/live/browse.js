@@ -16,6 +16,8 @@ const TAKEN = 28, PINNED = 16;
 /** Google's question whether a person is there. The bridge goes elsewhere by itself unless they chose Google. */
 const SORRY = /^https:\/\/www\.google\.[a-z.]+\/sorry\//;
 const PAGE_W = 1024;
+/** Between two pictures of the page, in milliseconds. */
+const APART = 33;
 const HELP = 'Point at a picture. Pull it out, or hold still on it.';
 const NAMED = { Backspace: 8, Enter: 13, Escape: 27 };
 
@@ -35,6 +37,7 @@ export class Browse extends EventTarget {
     live.addEventListener('lost', () => { if (this.open) this.#note('The connection is gone. The page comes back with it.'); });
     // The world's own keys would walk away while someone types an address.
     addEventListener('keydown', (e) => this.#key(e), true);
+    addEventListener('wheel', (e) => this.#wheel(e), { capture: true, passive: false });
   }
 
   /** Opens it, and goes somewhere: an address, words to look for, or where a search begins. */
@@ -91,20 +94,27 @@ export class Browse extends EventTarget {
   async picture(data) {
     const view = new DataView(data);
     if (view.getUint8(0) !== 1) return;
-    const n = view.getUint32(1, true);
+    const n = view.getUint32(1, true), order = ++this.#came;
     let bitmap = null;
     try {
       bitmap = await createImageBitmap(new Blob([new Uint8Array(data, 5)], { type: 'image/jpeg' }), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
     } catch { /* half a picture: the next one will do */ }
-    if (bitmap && this.open) {
+    // Two can be on their way at once, and the older may be ready last.
+    if (bitmap && this.open && order > this.#latest) {
+      this.#latest = order;
       this.#app.renderer?.setTexture(textureOf(TEX_PAGE), bitmap);
       this.#bitmap?.close();
       this.#bitmap = bitmap;
       this.pictures++;
     }
-    // Only now is the next one sent, so a slow connection shows fewer pictures and never old ones.
+    // Only now is the next one sent, so a slow connection shows fewer pictures and never old ones. While
+    // a page scrolls there are at most 30 a second: each is a texture that a headset has to take in.
+    const now = performance.now(), at = Math.max(now, this.#next);
+    this.#next = at + APART;
+    if (at - now > 1) await new Promise((r) => setTimeout(r, at - now));
     this.#live.send({ type: 'browse', do: 'shown', n });
   }
+  #next = 0; #came = 0; #latest = 0; #mouse = [0, 0];
   /** How many have been shown. */
   pictures = 0;
 
@@ -205,6 +215,16 @@ export class Browse extends EventTarget {
     if (code !== null) this.#typed(code); else if (this.#entry === null) this.#input({ do: 'key', key: e.key });
   }
 
+  /** Over the page the wheel is the page's, and doesn't move the hand. */
+  #wheel(e) {
+    if (e.ctrlKey || !this.caught(1) || this.#app.x.input[abi.IN_MODE] !== abi.MODE_FLAT) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+    this.#look(null);
+    this.#input({ do: 'scroll', x: this.#mouse[0], y: this.#mouse[1], dx: e.deltaX * unit, dy: e.deltaY * unit });
+  }
+
   // ── From the panel ──
 
   #tell(change) {
@@ -236,7 +256,7 @@ export class Browse extends EventTarget {
     const list = new Float32Array(me.e.memory.buffer, at, n * STRIDE);
     for (let i = 0; i < n; i++) {
       const [kind, a, b, c, d, ...rest] = list.subarray(i * STRIDE, (i + 1) * STRIDE);
-      if (kind === MOVED) this.#input({ do: 'move', x: a, y: b });
+      if (kind === MOVED) { this.#mouse = [a, b]; this.#input({ do: 'move', x: a, y: b }); }
       else if (kind === PRESSED) { this.#input({ do: 'press', x: a, y: b }); this.#input({ do: 'release', x: a, y: b }); }
       else if (kind === SCROLLED) { this.#look(null); this.#input({ do: 'scroll', x: a, y: b, dx: c, dy: d }); }
       else if (kind === KEYED) this.#typed(a);

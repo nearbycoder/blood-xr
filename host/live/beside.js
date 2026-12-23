@@ -65,6 +65,8 @@ export class Beside {
     try { inner(); } finally { this.#unhide(x.input); }
     if (this.#readRig(x.input) && this.#hooks.fixed() && !this.#run(true)) return;
     this.own.draws = x.out[abi.OUT_DRAWS];
+    // The mouse's ray stays on what it has.
+    if (this.#taken & 2 && me.outFloats[abi.OUT_POINTED] > 0) x.outFloats[abi.OUT_POINTED] = me.outFloats[abi.OUT_POINTED];
     this.#append(x);
     this.#hooks.after();
   }

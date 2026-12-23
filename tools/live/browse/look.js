@@ -47,6 +47,15 @@ export function look(x, y) {
     // Wikimedia makes copies of any picture in a few set sizes.
     const copy = /^https:\/\/\w+\.wikimedia\.org(\/.+)\/thumb(\/.+)\/\d+px-([^/?]+)/.exec(el.currentSrc || el.src || '');
     if (copy) out.push(`https://upload.wikimedia.org${copy[1]}/thumb${copy[2]}/1280px-${copy[3]}`, `https://upload.wikimedia.org${copy[1]}${copy[2]}`);
+    const small = [];
+    try {
+      // Bing's copies are cut to the size that is asked for, and whole when none is.
+      const it = new URL(el.currentSrc || el.src || '');
+      if (/\.bing\.(com|net)$/.test(it.host) && it.pathname.startsWith('/th')) {
+        for (const name of ['w', 'h', 'c', 'dpr', 'rs']) it.searchParams.delete(name);
+        small.push(it.href);
+      }
+    } catch { /* it has no address */ }
     for (let at = el, up = 0; at && up < 6; at = at.parentElement ?? at.getRootNode().host, up++) {
       for (const name of ['data-original', 'data-full-url', 'data-zoom-image', 'data-src-large']) if (at.hasAttribute?.(name)) out.push(at.getAttribute(name));
       const m = at.getAttribute?.('m');
@@ -59,7 +68,7 @@ export function look(x, y) {
       } catch { /* not an address */ }
       break;
     }
-    return out;
+    return [...out, ...small];
   };
   const answer = (kind, el, sources, more = {}) => ({
     kind, rect: box(el), label: short(el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || el.closest?.('figure')?.querySelector('figcaption')?.textContent),
