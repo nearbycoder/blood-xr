@@ -2,7 +2,10 @@
 // The right square uses the same folded directions as the Atrium. The left holds a tiling sheet of
 // pitting, scratches and grain. All levels are linear, so either renderer can upload the same bytes.
 export function roomPicture(url) {
-  const a = url.slice(9).split(',').map(Number);
+  const [lightMap, shapes] = url.slice(9).split('~');
+  const a = lightMap.split(',').map(Number);
+  const boxes = shapes ? shapes.split(',').map(Number) : [];
+  if (boxes.length % 9 || boxes.length > 24 * 9 || !boxes.every(Number.isFinite)) throw Error('Invalid reflection bounds');
   if (a.length < 3 || a.length > 3 + 64 * 7 || (a.length - 3) % 7 || !a.every(Number.isFinite)
       || Math.min(...a.slice(0, 3)) <= 0) throw Error('Invalid room or lamp');
   const n = 512;
@@ -39,6 +42,17 @@ export function roomPicture(url) {
         r += a[k+3] * power;
         g += a[k+4] * power;
         b += a[k+5] * power;
+      }
+      let nearest = d;
+      for (let k = 0; k < boxes.length; k += 9) {
+        const ix = 1 / (x || 1e-7), iy = 1 / (y || 1e-7), iz = 1 / (z || 1e-7);
+        const px = boxes[k] * ix, py = boxes[k+1] * iy, pz = boxes[k+2] * iz;
+        const hx = Math.abs(boxes[k+3] * ix), hy = Math.abs(boxes[k+4] * iy), hz = Math.abs(boxes[k+5] * iz);
+        const front = Math.max(px-hx, py-hy, pz-hz);
+        if (front <= 0 || front >= nearest || front > Math.min(px+hx, py+hy, pz+hz)) continue;
+        nearest = front;
+        const shade = front === py-hy ? 1.2 : front === px-hx ? 0.81 : 0.64;
+        r = boxes[k+6] * shade; g = boxes[k+7] * shade; b = boxes[k+8] * shade;
       }
       pixels[at] = fold(r);
       pixels[at+1] = fold(g);

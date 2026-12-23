@@ -76,7 +76,8 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   highp vec3 axis = abs(cross(dFdx(local), dFdy(local)));
   highp vec2 q = axis.y > max(axis.x, axis.z) ? local.xz : axis.x > axis.z ? local.zy : local.xy;
   highp vec2 st = q * 0.83;
-  vec4 broad = texture(u_noise, q * 0.54);
+  float grain = 0.91 + 0.78 * m_params.z + 0.39 * abs(axis.x - axis.z) / max(0.0000001, axis.x + axis.y + axis.z);
+  vec4 broad = texture(u_noise, q * (0.51 * grain));
   vec4 fine = texture(u_noise, q * 4.6);
   float detail = 1.0 - smoothstep(0.004, 0.032, length(fwidth(q)));
   fine = mix(vec4(0.5), fine, 0.18 + 0.82 * detail);
@@ -91,9 +92,15 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   float scar = grit.g * m_emissive.x;
   float exposed = wear.y * (0.45 + pits);
   float chip = smoothstep(0.64, 0.79, stain + m_params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, m_params.x * 3.0);
-  float oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + m_params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, m_params.y * 3.0);
+  float oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + m_params.y * (0.15 + 0.28 * (1.0 - wear.x))) * min(1.0, m_params.y * 3.0);
   float wet = smoothstep(0.47, 0.71, broad.g * 0.70 + fine.g * 0.08 + m_params.w * 0.28) * m_params.w;
   vec3 base = paint;
+  if (v_param > 99.0) {
+    float line = at.y - (v_param - 200.0) + (broad.g - 0.5) * 0.042;
+    float damp = 1.0 - smoothstep(0.025, 0.12, line);
+    wet = max(wet, damp);
+    base *= 1.0 - 0.47 * damp;
+  }
   if (m_emissive.z > 0.0) {
     highp float line = (local.x + local.y + local.z) / m_emissive.z;
     float w = min(fwidth(line), 0.25);
@@ -120,7 +127,7 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   vec2 spot = lamp(n, v, 48.0);
   vec3 diffuse = base * (irradiance + e_lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
   vec3 spec = (mirror + e_lamp_color.rgb * spot.x) * shine;
-  return (diffuse + spec) * (0.14 + 0.86 * wear.x * wear.x) * (1.0 - 0.91 * joint);
+  return (diffuse + spec) * (0.25 + 0.75 * wear.x * wear.x) * (1.0 - 0.91 * joint);
 }
 `;
 
