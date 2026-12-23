@@ -1,0 +1,182 @@
+/// One heartbeat, and the pace of many. Times are seconds, and a beat starts when the atria do.
+///
+/// At 75 beats a minute the atria squeeze for about a tenth of a second and the ventricles for about
+/// three (OpenStax, Anatomy and Physiology 2e, 19.3). A faster heart shortens its rest far more than
+/// its squeeze, which is why the two aren't one curve played faster.
+namespace heart
+
+/// A resting adult is between 60 and 100.
+pub const REST: f32 = 66.0
+pub const SLOWEST: f32 = 40.0
+pub const FASTEST: f32 = 180.0
+
+/// When things happen in a beat of a given length.
+@derive(Copy)
+pub struct Timing {
+    pub length: f32
+    /// The ventricles start, and the inlet valves shut: the first sound.
+    pub lub: f32
+    /// Pressure passes that in the arteries, and the outlet valves open.
+    pub out: f32
+    /// The outlet valves shut: the second sound.
+    pub dub: f32
+    /// The ventricles have let go, and the inlet valves open.
+    pub fill: f32
+}
+
+pub fn Timing.at(bpm: f32) -> Timing {
+    let length = 60.0 / bpm
+    let lub = smaller(0.11, 0.18 * length)
+    let dub = lub + larger(0.42 - 0.0014 * bpm, 0.17)
+    Timing { length, lub, out: lub + smaller(0.05, 0.07 * length), dub, fill: dub + smaller(0.07, 0.10 * length) }
+}
+
+/// Where everything is at one moment of a beat.
+@derive(Copy)
+pub struct Pulse {
+    /// The ventricles: 0 at rest, 1 squeezed, a little below 0 when the atria top them up.
+    pub squeeze: f32 = 0.0
+    /// The atria: 0 at rest, 1 squeezed.
+    pub atria: f32 = 0.0
+    /// The two valves into the ventricles, 0 shut and 1 open.
+    pub inlet: f32 = 0.0
+    /// The two valves out of them.
+    pub outlet: f32 = 0.0
+    /// How hard blood runs into the ventricles, and out of them.
+    pub filling: f32 = 0.0
+    pub leaving: f32 = 0.0
+}
+
+/// How far the atria's push stretches the ventricles.
+const KICK: f32 = 0.13
+
+pub fn Timing.pulse(t: Timing, at: f32) -> Pulse {
+    let p = Pulse {}
+    let squeezing = t.dub - t.lub
+    let rest = t.length - t.dub
+    if at < t.lub {
+        p.squeeze = -KICK * ease(0.0, t.lub, at)
+    } else if at < t.dub {
+        p.squeeze = -KICK + (1.0 + KICK) * ease(-0.12, 0.92, (at - t.lub) / squeezing)
+        // It starts from where the atria left it.
+        p.squeeze -= (1.0 + KICK) * ease(-0.12, 0.92, 0.0) * (1.0 - unit((at - t.lub) / squeezing))
+    } else {
+        let k = (at - t.dub) / rest
+        let quick = smaller(0.30 / rest, 0.75)
+        p.squeeze = if k < quick { 1.0 - 0.9 * ease(0.0, 1.0, k / quick) } else { 0.1 * (1.0 - ease(quick, 1.0, k)) }
+    }
+    p.atria = ease(0.0, t.lub * 0.8, at) * (1.0 - ease(t.lub, t.lub + 0.13, at))
+    let slack = if at > t.fill { 1.0 - 0.35 * ease(t.fill + 0.12, t.fill + 0.32, at) } else { 1.0 }
+    p.inlet = if at < t.lub {
+        // The push opens them again, and they swing shut behind it.
+        larger(0.65, ease(0.0, t.lub * 0.4, at)) * (1.0 - ease(t.lub - 0.03, t.lub, at))
+    } else {
+        ease(t.fill, t.fill + 0.05, at) * slack
+    }
+    p.outlet = ease(t.out, t.out + 0.035, at) * (1.0 - ease(t.dub - 0.045, t.dub, at))
+    let rush = ease(t.fill, t.fill + 0.05, at) * (1.0 - 0.8 * ease(t.fill + 0.08, t.fill + 0.25, at))
+    p.filling = larger(rush, if at < t.lub { larger(0.2, p.atria) * (1.0 - ease(t.lub - 0.03, t.lub, at)) } else { 0.0 })
+    p.leaving = ease(t.out, t.out + 0.05, at) * (1.0 - ease(t.out + 0.06, t.dub, at) * 0.8) * (1.0 - ease(t.dub - 0.03, t.dub, at))
+    p
+}
+
+/// The clock, and who sets it.
+pub struct Pace {
+    pub bpm: f32 = 66.0
+    /// Where it is heading.
+    pub goal: f32 = 66.0
+    /// Seconds into this beat.
+    pub at: f32 = 0.0
+    pub beats: u32 = 0
+    /// True on the frame each sound is made.
+    pub lub: bool = false
+    pub dub: bool = false
+    /// Somebody is setting the rhythm.
+    pub led: bool = false
+    /// Sounds made in this beat. A changing pace moves their times, and must not skip one.
+    priv made: u32 = 0
+    priv since: f32 = 100.0
+    priv gaps: [f32; 3] = [0.0; 3]
+    priv known: u64 = 0
+    /// Seconds the beat still has to make up to land under the hand.
+    priv behind: f32 = 0.0
+    /// An agent asked for this pace, so it doesn't settle back.
+    pub fixed: bool = false
+}
+
+/// A gap longer than this starts a new rhythm.
+const LONGEST: f32 = 1.75
+
+/// A squeeze of the hand, `ago` seconds back.
+pub fn Pace.press(mut p: Pace, ago: f32) {
+    let gap = p.since - ago
+    if gap < 0.24 { return }
+    p.since = ago
+    p.fixed = false
+    if gap > LONGEST {
+        p.known = 0
+    } else {
+        p.gaps[2] = p.gaps[1]
+        p.gaps[1] = p.gaps[0]
+        p.gaps[0] = gap
+        p.known = std.num.min(p.known + 1, 3)
+        p.goal = std.f32.clamp(60.0 / p.usual(), SLOWEST, FASTEST)
+        p.led = true
+    }
+    // The hand means the first sound. Whichever beat is nearer moves to meet it.
+    let t = Timing.at(p.bpm)
+    let off = t.lub - (p.at - ago)
+    if off > t.length * 0.5 { off -= t.length }
+    if off < -t.length * 0.5 { off += t.length }
+    p.behind = off
+}
+
+/// The middle one of the last three gaps, or the mean of fewer.
+priv fn Pace.usual(p: Pace) -> f32 {
+    let a = p.gaps[0]
+    if p.known == 1 { return a }
+    let b = p.gaps[1]
+    if p.known == 2 { return (a + b) * 0.5 }
+    let c = p.gaps[2]
+    larger(smaller(a, b), smaller(larger(a, b), c))
+}
+
+pub fn Pace.set(mut p: Pace, bpm: f32) {
+    p.goal = std.f32.clamp(bpm, SLOWEST, FASTEST)
+    p.fixed = true
+    p.led = false
+    p.known = 0
+}
+
+pub fn Pace.step(mut p: Pace, dt: f32) {
+    p.since += dt
+    if p.led && p.since > larger(1.6, 130.0 / p.goal) { p.led = false }
+    // Left alone it recovers, as a heart does after a run.
+    if !p.led && !p.fixed { p.goal += (REST - p.goal) * (1.0 - std.f32.exp(-dt / 9.0)) }
+    p.bpm += (p.goal - p.bpm) * (1.0 - std.f32.exp(-dt * 5.0))
+    let made = std.f32.clamp(p.behind, -dt * 0.6, dt * 1.6)
+    p.behind -= made
+    let t = Timing.at(p.bpm)
+    p.at += dt + made
+    p.lub = p.made == 0 && p.at >= t.lub
+    p.dub = p.made == 1 && p.at >= t.dub
+    if p.lub || p.dub { p.made += 1 }
+    if p.at >= t.length {
+        p.at = smaller(p.at - t.length, t.lub * 0.9)
+        p.beats += 1
+        p.made = 0
+    }
+}
+
+pub fn Pace.pulse(p: Pace) -> Pulse { Timing.at(p.bpm).pulse(p.at) }
+
+/// What a heart at this pace is usually doing.
+pub fn doing(bpm: f32) -> str {
+    if bpm < 59.5 { "Slower than most at rest" }
+    else if bpm < 100.0 { "At rest" }
+    else if bpm < 135.0 { "Moderate exercise" }
+    else { "Hard exercise" }
+}
+
+/// Litres a minute: 70 ml a beat at rest, and up to 130 when working hard (OpenStax, 19.4).
+pub fn litres(bpm: f32) -> f32 { bpm * (0.070 + 0.060 * ease(75.0, 150.0, bpm)) }

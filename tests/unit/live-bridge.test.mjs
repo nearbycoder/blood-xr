@@ -219,3 +219,15 @@ test('only pages the bridge serves carry the mark', () => {
   assert.equal(withLive('<!doctype html><html lang="en"><meta charset="utf-8"><title>x</title>'), '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="bxr-live"><title>x</title>');
   assert.equal(withLive('<p>hi'), '<meta name="bxr-live"><p>hi');
 });
+
+test('only a paired device can send a recording, from this page, and not a long one', async (t) => {
+  const { bridge, cookie, host } = await start(t);
+  Object.defineProperty(bridge.voice, 'available', { value: true });
+  bridge.voice.hear = async (wav, language) => `${wav.length} ${language}`;
+  const send = (headers, body = 'RIFF') => ask(bridge, '/live/hear?language=en-GB', { method: 'POST', headers, body });
+  assert.equal((await send({ origin: `http://${host}` })).status, 401);
+  assert.equal((await send({ cookie })).status, 403);
+  assert.equal((await send({ cookie, origin: 'https://elsewhere.example' })).status, 403);
+  assert.deepEqual(JSON.parse((await send({ cookie, origin: `http://${host}` })).text), { text: '4 en-GB' });
+  assert.equal((await send({ cookie, origin: `http://${host}` }, Buffer.alloc(3e6)).catch(() => ({ status: 413 }))).status, 413);
+});

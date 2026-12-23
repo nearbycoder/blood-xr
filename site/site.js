@@ -96,7 +96,7 @@ class Skin {
       Object.assign(word, { x: r.x, y: r.y - from, w: r.width, h: r.height });
     }
     const pinned = (e) => Boolean(this.#pin?.contains(e));
-    this.#solids = all('main p, main ul, main ol, main dl, main table, main pre, main h2:not([data-wet]), main h3').filter((e) => seen(e) && !e.closest('[data-pool]')).map((e) => {
+    this.#solids = all('main p, main ul, main ol, main dl, main table, main pre, main h2:not([data-wet]), main h3, footer p, footer > a').filter((e) => seen(e) && !e.closest('[data-pool]')).map((e) => {
       const b = { ...box(e, 10), r: 14, pinned: pinned(e) };
       if (b.pinned) b.y -= this.#pin.getBoundingClientRect().top + y0;
       return b;

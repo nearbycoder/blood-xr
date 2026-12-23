@@ -425,16 +425,19 @@ export const CELL_V = `${HEAD}
 layout(location = 0) in vec4 where;   // x, y, radius, how lit
 layout(location = 1) in vec4 form;    // the way its axis points, and nothing
 uniform vec2 screen;
-out vec2 at;
+out vec2 at, place;
 flat out vec4 a, b;
 void main() {
   at = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.2 - 1.1;
+  place = where.xy + at * where.z;
   a = where; b = form;
-  gl_Position = vec4(((where.xy + at * where.z) / screen * 2.0 - 1.0) * vec2(1, -1), 0, 1);
+  gl_Position = vec4((place / screen * 2.0 - 1.0) * vec2(1, -1), 0, 1);
 }`;
 /** A disc with a dent in both faces, met by a ray. */
 export const CELL = `${HEAD}
-in vec2 at;
+uniform sampler2D solid;
+uniform float cell;
+in vec2 at, place;
 flat in vec4 a, b;
 out vec4 o;
 float thickness(float r2) { return 0.30 * sqrt(max(0.0, 1.0 - r2)) * (0.34 + 1.35 * r2 - 0.72 * r2 * r2); }
@@ -458,7 +461,9 @@ void main() {
   vec3 n = normalize(side * (-2.0 * q.x * fall) + up * (-2.0 * q.y * fall) + axis * sign(q.z));
   float lamp = max(0.0, dot(n, normalize(vec3(-0.5, -0.75, 0.55))));
   float edge = pow(1.0 - max(n.z, 0.0), 2.5);
-  vec3 c = mix(vec3(0.20, 0.002, 0.010), vec3(0.74, 0.030, 0.040), 0.25 + 0.75 * lamp) + vec3(0.9, 0.10, 0.09) * edge * 0.35;
-  c += vec3(1.0, 0.7, 0.62) * pow(lamp, 24.0) * 0.35;
+  // Behind words it neither shines nor glows at the rim, and is a shade darker.
+  float words = texture(solid, place / cell / vec2(textureSize(solid, 0))).r;
+  vec3 c = mix(vec3(0.20, 0.002, 0.010), vec3(0.74, 0.030, 0.040), 0.25 + 0.75 * lamp) * (1.0 - 0.25 * words);
+  c += (vec3(0.9, 0.10, 0.09) * edge + vec3(1.0, 0.7, 0.62) * pow(lamp, 24.0)) * 0.35 * (1.0 - words);
   o = vec4(c * a.w, 1.0) * smoothstep(1.06, 0.98, length(at) * 0.99);
 }`;

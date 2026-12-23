@@ -1,0 +1,246 @@
+/// The four valves. Each is one mesh with two shapes, shut and open, so that a single number a frame
+/// swings every flap. The flaps between atrium and ventricle hang from cords, which stop them from
+/// blowing back.
+namespace heart
+
+pub const VALVES: u64 = 4
+/// The part each valve stays with when the heart comes apart.
+pub fn valve_part(i: u64) -> u64 { [RV, LV, PULMONARY, AORTA][i] }
+pub fn valve_ring(i: u64) -> Ring { [TRICUSPID, MITRAL, PULMONIC, AORTIC][i] }
+/// Into a ventricle, so it opens while the ventricle fills.
+pub fn is_inlet(i: u64) -> bool { i < 2 }
+
+const ACROSS: u64 = 8
+const ALONG: u64 = 4
+/// Thicker than life, so that an edge can be seen from a metre away.
+const LEAF: f32 = 0.075
+
+/// A ring's own directions: along the blood, towards the middle of the first flap, and the third.
+@derive(Copy)
+struct Rim { ring: Ring, first: math.Vec3, second: math.Vec3 }
+
+priv fn rim(i: u64) -> Rim {
+    let ring = valve_ring(i)
+    // The front flap of the mitral valve is the one beside the aorta.
+    let toward = [BASE, AORTIC.at, AORTIC.at, PULMONIC.at][i].sub(ring.at)
+    let first = toward.sub(ring.way.scale(toward.dot(ring.way))).normalize_or_zero()
+    Rim { ring, first, second: ring.way.cross(first) }
+}
+
+priv fn Rim.around(r: Rim, angle: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    r.first.scale(c).add(r.second.scale(s))
+}
+
+/// A point of a flap, from the ring's middle. `u` runs across it from -1 to 1 and `v` from the ring to
+/// the free edge.
+priv fn Rim.flap(r: Rim, middle: f32, half: f32, inlet: bool, open: bool, u: f32, v: f32) -> math.Vec3 {
+    let size = r.ring.radius
+    let hinge = r.around(middle + u * half)
+    let way = r.ring.way
+    let belly = std.f32.sin(v * std.f32.PI)
+    if open {
+        let short = 1.0 - 0.75 * u * u
+        if inlet {
+            return hinge.scale(size * (0.97 - 0.22 * v * short)).add(way.scale(size * 1.05 * v * short))
+        }
+        return hinge.scale(size * (0.98 - 0.10 * v)).add(way.scale(size * 1.0 * v * short))
+    }
+    // Shut, each flap fills its share of the circle and meets the others along the lines between.
+    let edge = r.around(middle + (if u < 0.0 { -half } else { half })).scale(size * u.abs() * 0.985)
+    let flat = hinge.scale(size).lerp(edge, v)
+    if inlet { return flat.add(way.scale(size * (0.42 * v * v - 0.16 * belly))) }
+    flat.add(way.scale(size * (0.16 * v * v - 0.42 * belly * (1.0 - 0.5 * u * u))))
+}
+
+/// Points in two poses, and the faces between them.
+struct Twin { shut: Vec<math.Vec3>, open: Vec<math.Vec3>, looks: Vec<math.Vec2>, faces: Vec<u32> }
+
+priv fn normals(points: [math.Vec3], faces: [u32]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity(points.len)
+    for _ in 0..points.len { out.push(math.Vec3.ZERO) }
+    for t in 0..faces.len / 3 {
+        let a = faces[t * 3].to_u64()
+        let b = faces[t * 3 + 1].to_u64()
+        let c = faces[t * 3 + 2].to_u64()
+        let n = points[b].sub(points[a]).cross(points[c].sub(points[a]))
+        out[a] = out[a].add(n)
+        out[b] = out[b].add(n)
+        out[c] = out[c].add(n)
+    }
+    for i in 0..points.len { out[i] = out[i].normalize_or_zero() }
+    out
+}
+
+priv fn Twin.face(mut t: Twin, a: u32, b: u32, c: u32) {
+    t.faces.push(a)
+    t.faces.push(b)
+    t.faces.push(c)
+}
+
+/// One flap with a front, a back and a rounded edge.
+priv fn Rim.leaf(r: Rim, mut t: Twin, middle: f32, half: f32, inlet: bool) {
+    let row = (ACROSS + 1).to_u32()
+    let one = (ACROSS + 1) * (ALONG + 1)
+    let first = t.shut.len()
+    let sheet: Vec<u32> = []
+    for j in 0..ALONG.to_u32() {
+        for i in 0..ACROSS.to_u32() {
+            let a = j * row + i
+            for v in [a, a + 1, a + row + 1, a, a + row + 1, a + row] { sheet.push(v) }
+        }
+    }
+    for pose in 0..2u64 {
+        let flat: Vec<math.Vec3> = []
+        for j in 0..=ALONG {
+            for i in 0..=ACROSS {
+                flat.push(r.flap(middle, half, inlet, pose == 1, i.to_f32() / 4.0 - 1.0, j.to_f32() / ALONG.to_f32()))
+            }
+        }
+        let up = normals(flat, sheet)
+        for side in 0..2u64 {
+            let off: f32 = if side == 0 { LEAF * 0.5 } else { -LEAF * 0.5 }
+            for k in 0..one {
+                let p = flat[k].add(up[k].scale(off))
+                if pose == 0 { t.shut.push(p) } else { t.open.push(p) }
+            }
+        }
+    }
+    for side in 0..2u64 {
+        for k in 0..one {
+            let j = k / (ACROSS + 1)
+            t.looks.push(math.Vec2.new(0.72 - 0.05 * j.to_f32() / ALONG.to_f32(), (k % (ACROSS + 1)).to_f32() * 0.05))
+        }
+    }
+    let base = first.to_u32()
+    let back = base + one.to_u32()
+    for q in 0..sheet.len() / 3 {
+        t.face(base + sheet[q * 3], base + sheet[q * 3 + 1], base + sheet[q * 3 + 2])
+        t.face(back + sheet[q * 3], back + sheet[q * 3 + 2], back + sheet[q * 3 + 1])
+    }
+    // Round the outside, so that a cut through it finds a closed shape.
+    let ring: Vec<u32> = []
+    for i in 0..row { ring.push(i) }
+    for j in 1..=ALONG.to_u32() { ring.push(j * row + row - 1) }
+    for i in 1..row { ring.push(ALONG.to_u32() * row + row - 1 - i) }
+    for j in 1..ALONG.to_u32() { ring.push((ALONG.to_u32() - j) * row) }
+    for k in 0..ring.len() {
+        let a = ring[k]
+        let b = ring[(k + 1) % ring.len()]
+        t.face(base + a, back + b, base + b)
+        t.face(base + a, back + a, back + b)
+    }
+}
+
+/// A cord from a flap's edge down to a muscle on the wall.
+priv fn Rim.cord(r: Rim, mut t: Twin, middle: f32, half: f32, u: f32, v: f32, foot: math.Vec3) {
+    let first = t.shut.len().to_u32()
+    for pose in 0..2u64 {
+        let top = r.flap(middle, half, true, pose == 1, u, v)
+        let run = foot.sub(top)
+        let side = run.cross(r.ring.way.add(r.first.scale(0.3))).normalize_or_zero()
+        let other = side.cross(run.normalize_or_zero())
+        // Slack while the valve is open.
+        let sag = other.scale(if pose == 1 { 0.16 } else { 0.0 })
+        for k in 0..5u64 {
+            let at = k.to_f32() / 4.0
+            let p = top.add(run.scale(at)).add(sag.scale(4.0 * at * (1.0 - at)))
+            for c in 0..3u64 {
+                let (sn, cs) = std.f32.sin_cos(c.to_f32() * 2.0943951)
+                let q = p.add(side.scale(cs * 0.042)).add(other.scale(sn * 0.042))
+                if pose == 0 { t.shut.push(q) } else { t.open.push(q) }
+            }
+        }
+    }
+    for _ in 0..15u64 { t.looks.push(math.Vec2.new(0.72, 0.3)) }
+    for k in 0..4u32 {
+        for c in 0..3u32 {
+            let a = first + k * 3 + c
+            let b = first + k * 3 + (c + 1) % 3
+            t.face(a, b, b + 3)
+            t.face(a, b + 3, a + 3)
+        }
+    }
+    t.face(first, first + 2, first + 1)
+    t.face(first + 12, first + 13, first + 14)
+}
+
+/// The muscles that hold the cords: where each tip is, and the way to the wall it stands on.
+@derive(Copy)
+struct Peg { part: u64, tip: math.Vec3, way: math.Vec3 }
+
+priv fn pegs() -> [Peg; 5] {
+    let side = rim(1).second
+    [
+        Peg { part: LV, tip: along(4.1).add(side.scale(0.75)), way: side.add(AXIS.scale(0.9)) }
+        Peg { part: LV, tip: along(4.1).sub(side.scale(0.75)), way: AXIS.scale(0.9).sub(side) }
+        Peg { part: RV, tip: v3(0.35, -1.75, 2.35), way: v3(0.35, -0.75, 0.9) }
+        Peg { part: RV, tip: v3(-0.75, -2.05, 1.35), way: v3(-0.1, -1.0, 0.1) }
+        Peg { part: RV, tip: v3(0.35, -1.55, 1.45), way: v3(0.5, -0.5, -0.9) }
+    ]
+}
+
+/// The muscles inside a ventricle, in the heart's own space.
+pub fn muscles(b: Body, part: u64) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for g in pegs() {
+        if g.part != part { continue }
+        let way = g.way.normalize_or_zero()
+        let foot: f32 = 0.0
+        while foot < 3.0 && b.sample(g.tip.add(way.scale(foot))).blood < 0.12 { foot += 0.05 }
+        let side = way.cross(AXIS.add(math.Vec3.X.scale(0.4))).normalize_or_zero()
+        let up = side.cross(way)
+        let first = m.vertex_count().to_u32()
+        for k in 0..=6u64 {
+            let t = k.to_f32() / 6.0
+            let r = 0.12 + 0.36 * std.f32.sqrt(t)
+            let at = g.tip.add(way.scale(foot * t))
+            for c in 0..=8u64 {
+                let (s, q) = std.f32.sin_cos(c.to_f32() / 8.0 * std.f32.TAU)
+                let out = side.scale(q).add(up.scale(s))
+                let _ = m.vertex(at.add(out.scale(r)), out.sub(way.scale(0.4)).normalize_or_zero(), MUSCLE - 0.02, t * 0.2 + c.to_f32() * 0.05)
+            }
+        }
+        for k in 0..6u32 {
+            for c in 0..8u32 {
+                let a = first + k * 9 + c
+                m.triangle(a, a + 9, a + 10)
+                m.triangle(a, a + 10, a + 1)
+            }
+        }
+        for c in 1..7u32 {
+            m.triangle(first, first + c, first + c + 1)
+            m.triangle(first + 54, first + 54 + c + 1, first + 54 + c)
+        }
+    }
+    m
+}
+
+/// A valve about the middle of its ring, shut and then open.
+pub fn valve(i: u64) -> bxr.geo.Mesh {
+    let r = rim(i)
+    let t = Twin { shut: [], open: [], looks: [], faces: [] }
+    let flaps: u64 = if i == 1 { 2 } else { 3 }
+    let half = std.f32.PI / flaps.to_f32()
+    let inlet = is_inlet(i)
+    for k in 0..flaps {
+        let middle = k.to_f32() * 2.0 * half
+        r.leaf(mut t, middle, half, inlet)
+        if !inlet { continue }
+        // Each half of a flap is held by the muscle nearest to it.
+        for u in [-0.75f32, -0.45, -0.15, 0.15, 0.45, 0.75] {
+            let top = r.ring.at.add(r.flap(middle, half, true, false, u, 0.95))
+            let best = v3(0.0, 0.0, 0.0)
+            let near: f32 = 1000.0
+            for g in pegs() {
+                let far = g.tip.distance(top)
+                if g.part == valve_part(i) && far < near { near = far; best = g.tip.add(g.way.normalize_or_zero().scale(0.12)) }
+            }
+            r.cord(mut t, middle, half, u, 0.95, best.sub(r.ring.at))
+        }
+    }
+    let shut = normals(t.shut, t.faces)
+    let open = normals(t.open, t.faces)
+    let d = Dressed { points: t.shut, normals: shut, looks: t.looks, moved: t.open, faces: open }
+    d.pick(t.faces)
+}
