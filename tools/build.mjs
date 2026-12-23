@@ -1,44 +1,222 @@
-// Builds every experience in demos/ (or the ones named on the command line) to dist/<name>.wasm.
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+// Builds experiences to dist/<name>.wasm.
+//
+//   node tools/build.mjs [name ...]     every experience in demos/, or the ones named
+//     --jobs <n>        how many to build at once
+//     --no-wasm-opt     skip Binaryen's wasm-opt, which is used when it is installed
+//     --sizes           also show which packages the bytes come from
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { availableParallelism, homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
+import { gzipSync } from 'node:zlib';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
+export const root = fileURLToPath(new URL('..', import.meta.url));
+
+// Homebrew keeps versioned formulae off PATH.
+const EXTRA = ['/opt/homebrew/opt/lld/bin', '/opt/homebrew/opt/lld@22/bin', '/usr/local/opt/lld/bin'];
 
 export function toolEnv() {
-  const env = { ...process.env };
-  const extra = [
-    join(homedir(), '.blood/bin'),
-    '/opt/homebrew/opt/lld/bin',
-    '/opt/homebrew/opt/lld@22/bin',
-  ].filter(existsSync);
-  env.PATH = [env.PATH, ...extra].join(':');
-  return env;
+  const extra = [join(homedir(), '.blood/bin'), ...EXTRA].filter(existsSync);
+  return { ...process.env, PATH: [process.env.PATH, ...extra].join(delimiter) };
 }
 
-export function build(name) {
-  mkdirSync(join(root, 'dist'), { recursive: true });
-  const out = join(root, 'dist', `${name}.wasm`);
-  execFileSync(
-    'blood',
-    ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', out],
-    { cwd: root, env: toolEnv(), stdio: ['ignore', 'inherit', 'inherit'] },
-  );
-  return { out, bytes: statSync(out).size };
+/** The folders of demos/ that hold a package. */
+export function experiences() {
+  return readdirSync(join(root, 'demos')).filter((d) => existsSync(join(root, 'demos', d, 'package.blood'))).sort();
+}
+
+function run(command, args) {
+  return new Promise((done) => {
+    let text = '';
+    const child = spawn(command, args, { cwd: root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.on('data', (d) => (text += d));
+    child.stderr.on('data', (d) => (text += d));
+    child.on('error', (e) => done({ ok: false, missing: e.code === 'ENOENT', text: e.message }));
+    child.on('close', (code) => done({ ok: code === 0, missing: false, text: stripVTControlCharacters(text).trim() }));
+  });
+}
+
+/** Runs the `blood` command. Resolves to `{ ok, missing, text }`. */
+export async function blood(args) {
+  const result = await run('blood', args);
+  if (result.missing) result.text = 'The `blood` compiler was not found. README.md says how to install it.';
+  return result;
+}
+
+/** Compiler output with the place first, one thing said once, and a mark under the column. */
+export function readable(text) {
+  const out = [];
+  let mark = 0;
+  for (const line of text.split('\n')) {
+    const said = /^\[\w+\] rejected (\w+)(?:: (.*?))?(?: \([^()]*\))? (?:at |\(in )(\S+?:\d+:(\d+))\)?(?: \(expr \d+\))?$/.exec(line);
+    const also = /^ at (\S+:\d+:(\d+)) \(expr \d+\): (.*)$/.exec(line);
+    const code = /^( *\d+ \| )/.exec(line);
+    if (said) {
+      if (out.length) out.push('');
+      const kind = said[1].replaceAll('_', ' ');
+      const why = said[2]?.replace(/ \(moved at expr \d+\)/, '');
+      // Sometimes the reason is a bare name, which says nothing without the kind of mistake.
+      out.push(said[3], `  ${!why ? kind : why.includes(' ') ? why : `${kind}: ${why}`}`);
+      mark = Number(said[4]);
+    } else if (also) {
+      out.push(also[1], `  ${also[3]}`);
+      mark = Number(also[2]);
+    } else if (code && mark) {
+      out.push(`  ${line}`);
+      const before = line.slice(code[0].length, code[0].length + mark - 1).replace(/[^\t]/g, ' ');
+      out.push(`  ${' '.repeat(code[0].length - 2)}| ${before}^`);
+      mark = 0;
+    } else if (!/^ *(-->|\|$)|^error: \d+ definition/.test(line)) out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+// The features Blood compiles for. Naming them stops wasm-opt from using any others.
+const FEATURES = ['simd', 'bulk-memory', 'mutable-globals', 'sign-ext', 'nontrapping-float-to-int'].map((f) => `--enable-${f}`);
+
+/** Replaces a wasm file by a smaller one that exports the same things, or leaves it alone. */
+async function shrink(file) {
+  const small = `${file}.small`;
+  // -O2: the smaller levels make some frames slower, for no more than 1% less to download.
+  const { ok } = await run('wasm-opt', ['-O2', ...FEATURES, file, '-o', small]);
+  if (!ok) return false;
+  try {
+    const [before, after] = [file, small].map((f) => new WebAssembly.Module(readFileSync(f)));
+    const names = (m) => WebAssembly.Module.exports(m).map((e) => `${e.kind} ${e.name}`).sort().join();
+    if (names(before) !== names(after)) return false;
+    renameSync(small, file);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(small, { force: true });
+  }
+}
+
+/**
+ * Builds one experience. Resolves to `{ ok, name, ms, diagnostics }`, and when it worked also
+ * `{ out, id, bytes, gzip, shrunk }`. A failed build leaves the last good file in place.
+ *
+ * Options: `out`, `symbols` (keep function names, so a trap says where it happened) and `optimize`
+ * (use wasm-opt if it is there).
+ */
+export async function build(name, { out = join(root, 'dist', `${name}.wasm`), symbols = false, optimize = !symbols } = {}) {
+  const started = performance.now();
+  mkdirSync(join(out, '..'), { recursive: true });
+  const fresh = `${out}.fresh`;
+  const args = ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', fresh];
+  const { ok, text } = await blood(args);
+  const ms = () => Math.round(performance.now() - started);
+  if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text) };
+  const shrunk = optimize && (await shrink(fresh));
+  const data = readFileSync(fresh);
+  renameSync(fresh, out);
+  const id = createHash('sha256').update(data).digest('hex').slice(0, 12);
+  return { ok, name, ms: ms(), diagnostics: '', out, id, bytes: data.length, gzip: gzipSync(data, { level: 9 }).length, shrunk };
+}
+
+/** Builds several at once and calls `done` with each result as it arrives. */
+export async function buildAll(names, { jobs = Math.min(8, Math.ceil(availableParallelism() / 2)), done = () => {}, ...options } = {}) {
+  const queue = [...names];
+  const results = [];
+  await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
+    while (queue.length) {
+      const result = await build(queue.shift(), options);
+      results.push(result);
+      done(result);
+    }
+  }));
+  return results;
+}
+
+/** Bytes of code by Blood package, from a build that kept its symbols. */
+export function sizes(wasm) {
+  let at = 8;
+  const number = () => {
+    let value = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = wasm[at++];
+      value += (byte & 127) * 2 ** shift;
+      if (byte < 128) return value;
+    }
+  };
+  const text = () => {
+    const length = number();
+    return wasm.toString('utf8', at, (at += length));
+  };
+  const code = [];
+  const names = new Map();
+  let imported = 0;
+  while (at < wasm.length) {
+    const id = wasm[at++];
+    const size = number();
+    const end = at + size;
+    if (id === 2) imported = WebAssembly.Module.imports(new WebAssembly.Module(wasm)).filter((i) => i.kind === 'function').length;
+    if (id === 10) for (let n = number(); n > 0; n--) { const size = number(); code.push(size); at += size; }
+    if (id === 0 && text() === 'name') {
+      while (at < end) {
+        const kind = wasm[at++];
+        const stop = number() + at;
+        if (kind === 1) for (let n = number(); n > 0; n--) names.set(number(), text());
+        at = stop;
+      }
+    }
+    at = end;
+  }
+  const total = new Map();
+  code.forEach((size, i) => {
+    const name = names.get(i + imported) ?? '';
+    // `blood$bxr.geo_bxr.geo.face$<hash>` and `blood$std.hash.blake3_tag$<hash>`.
+    const from = /^blood\$(?:(std)\.|(.+?)_\2\.)/.exec(name);
+    const group = from?.[1] ?? from?.[2] ?? (name.startsWith('bxr_') ? 'exports' : 'runtime');
+    total.set(group, (total.get(group) ?? 0) + size);
+  });
+  return [...total].sort((a, b) => b[1] - a[1]);
+}
+
+const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
+
+async function main(args) {
+  const names = [];
+  const options = {};
+  let detail = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--jobs') options.jobs = Number(args[++i]);
+    else if (args[i] === '--no-wasm-opt') options.optimize = false;
+    else if (args[i] === '--sizes') detail = true;
+    else if (args[i].startsWith('-')) return `Unknown option ${args[i]}. Options: --jobs <n>, --no-wasm-opt, --sizes.`;
+    else names.push(args[i]);
+  }
+  if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
+  const all = experiences();
+  const unknown = names.filter((n) => !all.includes(n));
+  if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
+  const wanted = names.length ? [...new Set(names)] : all;
+  const wide = Math.max(...wanted.map((n) => n.length));
+  const results = await buildAll(wanted, {
+    ...options,
+    done(r) {
+      if (!r.ok) return console.error(`${r.name} did not compile.\n\n${r.diagnostics}\n`);
+      console.log(`${r.name.padEnd(wide)}  ${kb(r.bytes).padStart(9)}  ${kb(r.gzip).padStart(9)} gzipped${r.shrunk ? '  with wasm-opt' : ''}  ${r.ms} ms`);
+    },
+  });
+  if (detail) {
+    for (const { name } of results.filter((r) => r.ok)) {
+      const out = join(root, 'dist', `${name}.symbols.wasm`);
+      if (!(await build(name, { out, symbols: true })).ok) continue;
+      console.log(`\n${name}, code by package, before wasm-opt`);
+      for (const [from, size] of sizes(readFileSync(out))) console.log(`  ${from.padEnd(14)}${kb(size).padStart(9)}`);
+      rmSync(out);
+    }
+  }
+  return results.every((r) => r.ok) ? null : '';
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const named = process.argv.slice(2);
-  const all = readdirSync(join(root, 'demos')).filter((d) => existsSync(join(root, 'demos', d, 'package.blood')));
-  for (const name of named.length ? named : all) {
-    try {
-      console.log(`${name}: ${(build(name).bytes / 1024).toFixed(1)} KB`);
-    } catch {
-      // `blood` has already printed why.
-      console.error(`${name}: build failed`);
-      process.exitCode = 1;
-    }
-  }
+  const problem = await main(process.argv.slice(2));
+  if (problem) console.error(problem);
+  if (problem !== null) process.exitCode = 1;
 }

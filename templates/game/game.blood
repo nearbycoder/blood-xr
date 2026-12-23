@@ -1,0 +1,301 @@
+/// A fairground stall: throw balls until every block is off the shelf.
+namespace template
+
+/// What to ask the headset for.
+pub const WANTS: u32 = bxr.abi.WANT_VR | bxr.abi.WANT_HANDS
+
+const SHELF: math.Vec3 = math.Vec3 { x: 0.0, y: 1.05, z: -2.3 }
+const COUNTER: math.Vec3 = math.Vec3 { x: 0.0, y: 1.12, z: -0.8 }
+/// Side of a block, and how many stand in the bottom row.
+const SIDE: f32 = 0.17
+const ROWS: u64 = 4
+const BLOCKS: u64 = 10
+const BALLS: u64 = 3
+const BALL: f32 = 0.045
+/// Seconds a thrown ball lies about before it comes back to the counter.
+const RETURN_AFTER: f32 = 2.5
+const BULBS: u64 = 13
+
+const BRASS: u32 = 0xffc46a
+
+/// Something drawn where a physics body is.
+@derive(Copy)
+struct Thing { entity: bxr.Entity, body: bxr.phys.BodyId, home: math.Vec3 }
+
+pub struct Game {
+    tracker: bxr.input.Tracker
+    hands: Hands
+    grabber: bxr.interact.Grabber
+    phys: bxr.phys.Physics
+    blocks: Vec<Thing>
+    /// Blocks that are off the shelf and have been counted.
+    down: Vec<bool>
+    balls: Vec<Thing>
+    /// Seconds each ball has been away from the counter and out of a hand.
+    away: Vec<f32>
+    bulbs: Vec<bxr.Entity>
+    panel: bxr.ui.Panel
+    count: bxr.ui.Id
+    note: bxr.ui.Id
+    again: bxr.ui.Id
+    pub score: u64
+    pub throws: u64
+    best: u64
+    /// Seconds since anyone picked something up.
+    idle: f32
+    restored: bool
+}
+
+pub fn setup(mut w: bxr.World) -> Game {
+    w.env.sky_top = math.Vec3.new(0.006, 0.014, 0.040)
+    w.env.sky_horizon = math.Vec3.new(0.20, 0.085, 0.060)
+    w.env.sky_ground = math.Vec3.new(0.035, 0.025, 0.025)
+    w.env.sun_dir = math.Vec3.new(0.35, -0.75, -0.6)
+    w.env.sun_color = math.Vec3.new(3.6, 2.5, 1.5)
+    w.env.exposure = 1.1
+
+    let paint = w.material(bxr.Material { roughness: 0.9 })
+    let wood = w.material(bxr.Material { color: math.Vec3.new(0.20, 0.075, 0.028), roughness: 0.9 })
+    let grass = w.material(bxr.Material { color: math.Vec3.new(0.018, 0.040, 0.026), roughness: 1.0 })
+    let lamp = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(6.0, 3.6, 1.4) })
+    let skin = w.material(bxr.Material { color: math.Vec3.new(0.85, 0.80, 0.72), roughness: 0.6 })
+    let plank = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let field = w.mesh(bxr.geo.cylinder(9.0, 0.1, 48))
+    let cube = w.mesh(bxr.geo.rounded_box(math.Vec3.splat(SIDE), 0.014, 2))
+    let round = w.mesh(bxr.geo.icosphere(BALL, 3))
+    let bulb = w.mesh(bxr.geo.icosphere(0.028, 2))
+
+    let phys = bxr.phys.Physics.new()
+    let _ = phys.add(bxr.phys.Body { shape: .Plane, kind: .Static, friction: 0.9 })
+    let _ = w.spawn(field, grass, math.Vec3.new(0.0, -0.05, 0.0))
+    let cream = bxr.rgba(0.80, 0.62, 0.38, 1.0)
+    let red = bxr.rgba(0.50, 0.016, 0.012, 1.0)
+    let navy = bxr.rgba(0.012, 0.028, 0.075, 1.0)
+
+    // The stall: a shelf, a counter, a back wall and a striped awning.
+    solid(mut w, mut phys, plank, wood, 0xffff_ffff, SHELF.sub(math.Vec3.new(0.0, 0.03, 0.0)), math.Vec3.new(1.5, 0.06, 0.24))
+    solid(mut w, mut phys, plank, wood, 0xffff_ffff, COUNTER.sub(math.Vec3.new(0.0, 0.02, 0.0)), math.Vec3.new(0.62, 0.04, 0.2))
+    solid(mut w, mut phys, plank, paint, navy, math.Vec3.new(0.0, 1.3, -3.2), math.Vec3.new(3.0, 2.6, 0.06))
+    for x in [-0.6f32, 0.6] { part(mut w, plank, wood, 0xffff_ffff, math.Vec3.new(x, 0.51, -2.3), math.Vec3.new(0.07, 1.0, 0.16)) }
+    for x in [-1.47f32, 1.47] { part(mut w, plank, paint, cream, math.Vec3.new(x, 1.3, -2.0), math.Vec3.new(0.07, 2.6, 0.07)) }
+    part(mut w, plank, wood, 0xffff_ffff, math.Vec3.new(0.0, 0.55, -0.8), math.Vec3.new(0.09, 1.1, 0.09))
+    let slope = math.Quat.from_rotation_x(0.22)
+    for i in 0..11u64 {
+        let x = (i.to_f32() - 5.0) * 0.28
+        let color = if i % 2 == 0 { red } else { cream }
+        let cloth = part(mut w, plank, paint, color, math.Vec3.new(x, 2.66, -2.55), math.Vec3.new(0.28, 0.03, 1.4))
+        w.set_rot(cloth, slope)
+        part(mut w, plank, paint, color, math.Vec3.new(x, 2.42, -1.87), math.Vec3.new(0.28, 0.2, 0.02))
+    }
+    let bulbs: Vec<bxr.Entity> = []
+    for i in 0..BULBS {
+        let x = (i.to_f32() - (BULBS - 1).to_f32() * 0.5) * 0.23
+        bulbs.push(w.spawn(bulb, lamp, math.Vec3.new(x, 2.29, -1.85)))
+    }
+
+    let blocks: Vec<Thing> = []
+    let down: Vec<bool> = []
+    let colors = [red, cream, bxr.rgba(0.78, 0.27, 0.012, 1.0), bxr.rgba(0.012, 0.15, 0.16, 1.0)]
+    for row in 0..ROWS {
+        for i in 0..ROWS - row {
+            let x = (i.to_f32() - (ROWS - row - 1).to_f32() * 0.5) * (SIDE + 0.012)
+            let home = SHELF.add(math.Vec3.new(x, SIDE * (row.to_f32() + 0.5), 0.0))
+            let entity = w.spawn(cube, paint, home)
+            w.set_color(entity, colors[(row + i) % 4])
+            let body = phys.add(bxr.phys.Body { shape: .Box { half: math.Vec3.splat(SIDE * 0.5) }, pos: home, density: 75.0 })
+            blocks.push(Thing { entity, body, home })
+            down.push(false)
+        }
+    }
+
+    let look = bxr.interact.Look.new(mut w)
+    let hands = Hands.new(mut w, look, skin)
+    let grabber = bxr.interact.Grabber.new(mut w, look)
+    let balls: Vec<Thing> = []
+    let away: Vec<f32> = []
+    for i in 0..BALLS {
+        let home = COUNTER.add(math.Vec3.new((i.to_f32() - 1.0) * 0.16, BALL, 0.0))
+        let entity = w.spawn(round, paint, home)
+        w.set_color(entity, cream)
+        let body = phys.add(bxr.phys.Body {
+            shape: .Sphere { radius: BALL }, pos: home, mass: 0.6, restitution: 0.35, angular_damping: 1.5
+        })
+        // The hand says where a ball should be, and physics takes it there.
+        grabber.add(w, bxr.interact.Grabbable { entity, shape: .Sphere { radius: BALL }, moves: false, two_handed: false })
+        balls.push(Thing { entity, body, home })
+        away.push(0.0)
+    }
+
+    // Text after the other materials, because it blends over what is already drawn.
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme { surface: 0x1c1512, rim: 0x6b4a2a, fill: 0xd8432e, primary: 0xb3301e })
+    let _ = bxr.ui.Text.new(mut w, kit, "Knock them all off", bxr.input.Pose {
+        pos: math.Vec3.new(0.0, 2.02, -3.15), rot: math.Quat.IDENTITY
+    }, bxr.ui.TextStyle { size: 0.12, color: BRASS, align: .Center })
+    let panel = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.27 })
+    let count = panel.title("0 of 10 down")
+    let note = panel.label("Grab a ball and throw it.")
+    let again = panel.primary("Stack them again")
+    let at = math.Vec3.new(-0.5, 1.4, -0.72)
+    panel.build(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, math.Vec3.new(0.0, 1.55, 0.0)) })
+
+    Game {
+        tracker: bxr.input.Tracker.new(), hands, grabber, phys, blocks, down, balls, away, bulbs
+        panel, count, note, again, score: 0, throws: 0, best: 0, idle: 0.0, restored: false
+    }
+}
+
+priv fn part(
+    mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, color: u32, at: math.Vec3, size: math.Vec3,
+) -> bxr.Entity {
+    let e = w.spawn(mesh, material, at)
+    w.set_scale(e, size)
+    w.set_color(e, color)
+    e
+}
+
+/// A part that things can hit.
+priv fn solid(
+    mut w: bxr.World, mut phys: bxr.phys.Physics, mesh: bxr.MeshId, material: bxr.MaterialId, color: u32,
+    at: math.Vec3, size: math.Vec3,
+) {
+    part(mut w, mesh, material, color, at, size)
+    let _ = phys.add(bxr.phys.Body { shape: .Box { half: size.scale(0.5) }, kind: .Static, pos: at, friction: 0.7 })
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if !g.restored {
+        g.restored = true
+        g.best = std.num.parse_u64(w.saved("best") ?? "0") ?? 0
+    }
+    g.tracker.update(f)
+    let actors = bxr.interact.actors(g.tracker, f)
+    g.hands.draw(mut w, g.tracker, f)
+
+    let pressed = g.hands.use_panel(mut w, mut g.panel, actors, f.head.pos)
+    if pressed is .Some(.Click(id)) && id == g.again { g.restack(mut w) }
+    g.grabber.mute = g.hands.busy
+    g.carry(mut w, actors, f)
+    g.phys.step(f.dt)
+    g.fetch(mut w, f.dt)
+    for t in g.blocks { follow(mut w, g.phys, t) }
+    for t in g.balls { follow(mut w, g.phys, t) }
+    g.knocks(mut w)
+    g.tally(mut w)
+    g.liven(mut w, f)
+    g.panel.update(mut w, f.dt, f.blend)
+}
+
+/// Moves held balls with the hands, and throws the ones let go.
+priv fn Game.carry(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2], f: bxr.input.Frame) {
+    let grabs = g.grabber.update(mut w, actors, f.head.pos, f.dt)
+    g.idle += f.dt
+    for i in 0..BALLS {
+        let ball = g.balls[i]
+        if g.grabber.target(ball.entity) is .Some(t) {
+            g.phys.hold(ball.body, t.pose.pos, t.pose.rot, 1.0)
+            g.idle = 0.0
+        }
+        for h in 0..2u64 {
+            if grabs.released[h] is .Some(thrown) && thrown.entity == ball.entity {
+                let vel = thrown.linear_vel
+                if f.mode == bxr.abi.MODE_FLAT { vel = lob(actors[h].aim, vel.length()) }
+                g.phys.release(ball.body, vel, thrown.angular_vel)
+                if vel.length() > 1.0 && g.score < BLOCKS { g.throws += 1 }
+            }
+        }
+    }
+}
+
+/// A mouse or a finger on a screen can't really throw, so there a ball goes where it is pointed, and
+/// harder after a flick.
+priv fn lob(aim: bxr.input.Pose, flick: f32) -> math.Vec3 {
+    let speed = std.f32.clamp(flick * 1.5, 5.5, 9.0)
+    // Aimed high by as much as it will fall on the way to the shelf.
+    let flight = (aim.pos.z - SHELF.z).abs() / speed
+    aim.forward().scale(speed).add(math.Vec3.new(0.0, 4.9 * flight, 0.0))
+}
+
+/// Brings balls back once they have had time to land.
+priv fn Game.fetch(mut g: Game, mut w: bxr.World, dt: f32) {
+    for i in 0..BALLS {
+        let ball = g.balls[i]
+        let (at, _) = g.phys.pose(ball.body)
+        let gone = !g.phys.held(ball.body) && at.distance(ball.home) > 0.12
+        g.away[i] = if gone { g.away[i] + dt } else { 0.0 }
+        if g.away[i] < RETURN_AFTER { continue }
+        g.away[i] = 0.0
+        g.phys.teleport(ball.body, ball.home, math.Quat.IDENTITY)
+        w.sound(bxr.abi.SND_HOVER, ball.home, 0.3, 0.8)
+    }
+}
+
+priv fn follow(mut w: bxr.World, p: bxr.phys.Physics, t: Thing) {
+    let (at, turn) = p.pose(t.body)
+    w.set_pos(t.entity, at)
+    w.set_rot(t.entity, turn)
+}
+
+/// A knock for everything that landed hard enough to hear.
+priv fn Game.knocks(g: Game, mut w: bxr.World) {
+    for hit in g.phys.contacts_begun() {
+        if hit.speed < 0.5 { continue }
+        w.sound(bxr.abi.SND_IMPACT, hit.point, std.f32.min(hit.speed * 0.12, 0.8), 0.9 + std.f32.min(hit.speed * 0.06, 0.4))
+    }
+}
+
+/// Counts the blocks that have left the shelf.
+priv fn Game.tally(mut g: Game, mut w: bxr.World) {
+    let before = g.score
+    for i in 0..BLOCKS {
+        if g.down[i] { continue }
+        let (at, _) = g.phys.pose(g.blocks[i].body)
+        if at.y > SHELF.y - 0.05 { continue }
+        g.down[i] = true
+        g.score += 1
+        // Each one rings a little higher than the last.
+        w.sound(bxr.abi.SND_CHIME, at, 0.35, 0.8 + g.score.to_f32() * 0.07)
+    }
+    if g.score == before { return }
+    g.panel.set_text(mut w, g.count, SCORES[g.score])
+    if g.score < BLOCKS { return }
+    let record = g.best == 0 || g.throws < g.best
+    if record {
+        g.best = g.throws
+        w.save("best", "${g.best}")
+    }
+    g.panel.set_int(mut w, g.note, if record { "Your best yet. Throws: " } else { "All down. Throws: " }, g.throws.to_i64())
+    w.sound(bxr.abi.SND_CHIME, SHELF, 0.8, 0.6)
+}
+
+/// Written out, so that scoring never has to build a string.
+const SCORES: [str; 11] = [
+    "0 of 10 down", "1 of 10 down", "2 of 10 down", "3 of 10 down", "4 of 10 down", "5 of 10 down",
+    "6 of 10 down", "7 of 10 down", "8 of 10 down", "9 of 10 down", "All 10 down",
+]
+
+pub fn Game.restack(mut g: Game, mut w: bxr.World) {
+    for i in 0..BLOCKS {
+        g.phys.teleport(g.blocks[i].body, g.blocks[i].home, math.Quat.IDENTITY)
+        g.down[i] = false
+    }
+    g.score = 0
+    g.throws = 0
+    g.panel.set_text(mut w, g.count, SCORES[0])
+    if g.best > 0 { g.panel.set_int(mut w, g.note, "Fewest throws so far: ", g.best.to_i64()) }
+    else { g.panel.set_text(mut w, g.note, "Grab a ball and throw it.") }
+    w.sound(bxr.abi.SND_WHOOSH, SHELF, 0.4, 1.0)
+}
+
+/// Lights run along the awning, and when nobody is playing a ball hops to be noticed.
+priv fn Game.liven(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    for i in 0..BULBS {
+        let wave = std.f32.sin(f.time * 2.2 - i.to_f32() * 0.9)
+        let glow = 0.55 + 0.45 * wave
+        w.set_color(g.bulbs[i], bxr.rgba(glow, glow, glow, 1.0))
+    }
+    if g.idle < 4.0 { return }
+    g.idle = 2.2
+    let i = (f.time / 2.2).to_u64() % BALLS
+    let body = g.balls[i].body
+    if g.away[i] == 0.0 && !g.phys.held(body) { g.phys.set_velocity(body, math.Vec3.new(0.0, 1.1, 0.0), math.Vec3.ZERO) }
+}
