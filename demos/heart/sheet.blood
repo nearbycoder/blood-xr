@@ -11,38 +11,43 @@ pub struct Sheet {
     pub apart: bxr.ui.Id
     pub depth: bxr.ui.Id
     hint: bxr.ui.Id
-    bpm: i64
-    tenths: i64
+    bpm: u64
     said: u64
+    /// Every line it may need to say, from the slowest pace up, so that saying one costs nothing.
+    paces: Vec<str>
+    litres: Vec<str>
+    hints: Vec<str>
+    states: Vec<str>
 }
 
-const HINTS: [str; 7] = [
+const HINTS: [str; 8] = [
     "Click it in rhythm to set the pace. Drag to turn it."
     "Keep that rhythm going."
     "It is following you. Stop, and it settles down."
-    "Pull the trigger, or pinch, in rhythm to set the pace."
+    "Pull the trigger in rhythm to set the pace."
     "Hold it and turn it. Two hands stretch it, then pull it apart."
     "Drag the knob to tilt the cut. Slide to move it."
     "Drag any part. Let go, and it drifts back."
+    "Pinch in rhythm to set the pace."
 ]
 
 pub fn theme() -> bxr.ui.Theme {
     bxr.ui.Theme {
         surface: 0x1d0e0d, rim: 0x5a3a30, ink: 0xf3e6d6, muted: 0xc9ad98, raised: 0x3c211d, hover: 0x5a332c, edge: 0x0c0504, edge_hover: 0x8a5a4a
         track: 0x6b4a40, fill: 0xb3231f, thumb: 0xf3e6d6, primary: 0x9c1b1a, primary_hover: 0xb82624, primary_edge: 0x3f0a09
-        title: 0.0165, body: 0.0112, note: 0.0108, control: 0.028, radius: 0.010, control_radius: 0.007
+        title: 0.0185, body: 0.0134, note: 0.0128, control: 0.030, radius: 0.010, control_radius: 0.007
     }
 }
 
 pub fn Sheet.new(mut w: bxr.World, k: bxr.ui.Kit) -> Sheet {
-    let p = bxr.ui.Panel.new(k, bxr.ui.PanelStyle { width: 0.40, padding: 0.012, gap: 0.007 })
+    let p = bxr.ui.Panel.new(k, bxr.ui.PanelStyle { width: 0.46, padding: 0.013, gap: 0.0065 })
     let _ = p.row(bxr.ui.Flow { gap: 0.014 })
     let _ = p.column(bxr.ui.Flow { gap: 0.008 })
     let pace = p.title("66 beats a minute")
     let state = p.label("At rest")
     let litre = p.note("About 4.6 litres a minute")
     p.end()
-    let _ = p.column(bxr.ui.Flow { gap: 0.004, width: .Fixed(0.125) })
+    let _ = p.column(bxr.ui.Flow { gap: 0.004, width: .Fixed(0.145) })
     let slice = p.toggle("Slice", false)
     let apart = p.toggle("Take apart", false)
     p.end()
@@ -52,25 +57,33 @@ pub fn Sheet.new(mut w: bxr.World, k: bxr.ui.Kit) -> Sheet {
     let _ = p.note("A model, not medical advice.")
     p.build(mut w, bxr.input.Pose.IDENTITY)
     p.enable(mut w, depth, false)
-    Sheet { panel: move p, pace, state, litre, slice, apart, depth, hint, bpm: 66, tenths: 0, said: 0 }
+    let paces: Vec<str> = []
+    let litres_: Vec<str> = []
+    let hints: Vec<str> = []
+    let states: Vec<str> = []
+    for i in 0..(FASTEST - SLOWEST).to_u64() + 1 {
+        let bpm = SLOWEST + i.to_f32()
+        let tenths = (litres(bpm) * 10.0 + 0.5).to_i64()
+        paces.push("${bpm.to_i64()} beats a minute")
+        litres_.push("About ${tenths / 10}.${tenths % 10} litres a minute")
+        states.push(doing(bpm).clone())
+    }
+    for h in HINTS { hints.push(h.clone()) }
+    Sheet { panel: move p, pace, state, litre, slice, apart, depth, hint, bpm: 26, said: 0, paces, litres: litres_, hints, states }
 }
 
 /// Brings the words up to date. They are only laid out again when they change.
 pub fn Sheet.tell(mut s: Sheet, mut w: bxr.World, bpm: f32, hint: u64) {
-    let n = (bpm + 0.5).to_i64()
+    let n = (std.f32.clamp(bpm, SLOWEST, FASTEST) - SLOWEST + 0.5).to_u64()
     if n != s.bpm {
         s.bpm = n
-        s.panel.set_text(mut w, s.pace, "$n beats a minute")
-    }
-    let tenths = (litres(bpm) * 10.0 + 0.5).to_i64()
-    if tenths != s.tenths {
-        s.tenths = tenths
-        s.panel.set_text(mut w, s.litre, "About ${tenths / 10}.${tenths % 10} litres a minute")
-        s.panel.set_text(mut w, s.state, doing(bpm))
+        s.panel.set_text(mut w, s.pace, s.paces[n])
+        s.panel.set_text(mut w, s.litre, s.litres[n])
+        s.panel.set_text(mut w, s.state, s.states[n])
     }
     if hint != s.said {
         s.said = hint
-        s.panel.set_text(mut w, s.hint, HINTS[hint])
+        s.panel.set_text(mut w, s.hint, s.hints[hint])
     }
 }
 
@@ -80,8 +93,10 @@ pub struct Tag {
     title: bxr.ui.Id
     note: bxr.ui.Id
     thread: bxr.Entity
+    pin: bxr.Entity
     bead: bxr.Entity
     pub label: u64
+    labels: Vec<Label>
     at: math.Vec3
     pub shown: f32
 }
@@ -89,20 +104,26 @@ pub struct Tag {
 const NOTHING: u64 = 1000
 
 pub fn Tag.new(mut w: bxr.World, k: bxr.ui.Kit) -> Tag {
-    let p = bxr.ui.Panel.new(k, bxr.ui.PanelStyle { width: 0.29, padding: 0.013, gap: 0.007 })
-    let title = p.title("Posterior descending artery")
+    let p = bxr.ui.Panel.new(k, bxr.ui.PanelStyle { width: 0.335, padding: 0.013, gap: 0.007 })
+    let title = p.title("Left anterior descending")
     // Built with the longest line, so that every other fits.
     let note = p.label("An artery of the heart itself. It feeds the front, and the wall between the ventricles.")
     p.build(mut w, bxr.input.Pose.IDENTITY)
     p.show(mut w, false)
     let bone = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: v3(0.95, 0.80, 0.62) })
-    let thread = w.spawn(w.mesh(bxr.geo.cylinder(1.0, 1.0, 6)), bone, math.Vec3.ZERO)
+    let rod = w.mesh(bxr.geo.cylinder(1.0, 1.0, 6))
+    let thread = w.spawn(rod, bone, math.Vec3.ZERO)
+    let pin = w.spawn(rod, bone, math.Vec3.ZERO)
     let bead = w.spawn(w.mesh(bxr.geo.icosphere(1.0, 1)), bone, math.Vec3.ZERO)
     w.set_shown(thread, false)
+    w.set_shown(pin, false)
+    w.set_pickable(pin, false)
     w.set_shown(bead, false)
     w.set_pickable(thread, false)
     w.set_pickable(bead, false)
-    Tag { panel: move p, title, note, thread, bead, label: NOTHING, at: math.Vec3.ZERO, shown: 0.0 }
+    let labels: Vec<Label> = []
+    for i in 0..LABELS.len { labels.push(Label { title: LABELS[i].title.clone(), note: LABELS[i].note.clone() }) }
+    Tag { panel: move p, title, note, thread, pin, bead, label: NOTHING, labels, at: math.Vec3.ZERO, shown: 0.0 }
 }
 
 /// Points at `found`, or puts the tag away. `side` is where the tag hangs.
@@ -110,8 +131,8 @@ pub fn Tag.show(mut t: Tag, mut w: bxr.World, found: Option<Found>, side: math.V
     if found is .Some(f) {
         if f.label != t.label {
             t.label = f.label
-            t.panel.set_text(mut w, t.title, LABELS[f.label].title)
-            t.panel.set_text(mut w, t.note, LABELS[f.label].note)
+            t.panel.set_text(mut w, t.title, t.labels[f.label].title)
+            t.panel.set_text(mut w, t.note, t.labels[f.label].note)
             if t.shown <= 0.0 { t.at = f.at }
         }
         t.at = bxr.anim.damp_vec3(t.at, f.at, 22.0, dt)
@@ -125,17 +146,32 @@ pub fn Tag.show(mut t: Tag, mut w: bxr.World, found: Option<Found>, side: math.V
     if on != t.panel.shown() {
         t.panel.show(mut w, on)
         w.set_shown(t.thread, on)
+        w.set_shown(t.pin, on)
         w.set_shown(t.bead, on)
     }
     if !on { return }
     t.panel.place(bxr.input.Pose { pos: side, rot: bxr.ui.facing(side, eye) })
-    let half = t.panel.extent().x * 0.5
-    let right = bxr.ui.facing(side, eye).mul_vec3(math.Vec3.X)
-    let near = if t.at.sub(side).dot(right) < 0.0 { side.sub(right.scale(half)) } else { side.add(right.scale(half)) }
-    let run = t.at.sub(near)
-    w.set_pos(t.thread, near.lerp(t.at, 0.5))
-    w.set_rot(t.thread, math.Quat.from_rotation_arc(math.Vec3.Y, run.normalize_or_zero()))
-    w.set_scale(t.thread, v3(0.0007, run.length(), 0.0007))
+    let half = t.panel.extent().scale(0.5)
+    let rot = bxr.ui.facing(side, eye)
+    let right = rot.mul_vec3(math.Vec3.X)
+    let up = rot.mul_vec3(math.Vec3.Y)
+    let to = t.at.sub(side)
+    // From the edge that faces the part: below it when the tag hangs above, and otherwise beside it.
+    let across = to.dot(right)
+    let near = if across.abs() < half.x { side.add(right.scale(across * 0.5)).sub(up.scale(half.y)) }
+        else if across < 0.0 { side.sub(right.scale(half.x)) } else { side.add(right.scale(half.x)) }
+    // A pin stands out of the part towards the eye, so the thread never runs behind the heart.
+    let head = t.at.add(eye.sub(t.at).normalize_or_zero().scale(0.05))
+    string(mut w, t.thread, near, head)
+    string(mut w, t.pin, t.at, head)
     w.set_pos(t.bead, t.at)
     w.set_scale(t.bead, math.Vec3.splat(0.0035))
+}
+
+/// Lays a thin rod from `a` to `b`.
+priv fn string(mut w: bxr.World, rod: bxr.Entity, a: math.Vec3, b: math.Vec3) {
+    let run = b.sub(a)
+    w.set_pos(rod, a.lerp(b, 0.5))
+    w.set_rot(rod, math.Quat.from_rotation_arc(math.Vec3.Y, run.normalize_or_zero()))
+    w.set_scale(rod, v3(0.0007, run.length(), 0.0007))
 }

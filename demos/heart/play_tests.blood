@@ -1,0 +1,301 @@
+namespace heart
+
+const HZ: f32 = 72.0
+
+/// A page or a headset around the heart: the buffers a host owns, and hands to play with.
+struct Rig {
+    w: bxr.World
+    g: Game
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn stand(cell: f32 = 0.45) -> Rig {
+    let w = bxr.World.new()
+    // A coarser heart, which plays the same and is ready sooner.
+    let g = begin(mut w, cell)
+    let input: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    input[bxr.abi.IN_DT] = 1.0 / HZ
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_HEAD + 1] = 1.6
+    input[bxr.abi.IN_HEAD + 6] = 1.0
+    let v = bxr.abi.IN_VIEWS
+    let f = 1.0 / std.f32.tan(0.55)
+    for i in 0..4u64 { input[v + i * 5] = 1.0 }
+    input[v + 13] = -1.6
+    let proj = [f / 1.78, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, -1.0005, -1.0, 0.0, 0.0, -0.1, 0.0]
+    for i in 0..16u64 { input[v + 16 + i] = proj[i] }
+    let r = Rig {
+        w, g, input, out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+    r.hand(1, v3(0.15, 1.4, -0.3), 0.0, 0.0)
+    r.run(3)
+    r
+}
+
+fn Rig.hand(mut r: Rig, h: u64, at: math.Vec3, trigger: f32, squeeze: f32) {
+    let k = bxr.abi.IN_HANDS + h * bxr.abi.HAND_STRIDE
+    r.input[k + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+    r.input[k + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    r.input[k + bxr.abi.HAND_TRIGGER] = trigger
+    r.input[k + bxr.abi.HAND_SQUEEZE] = squeeze
+    for pose in [bxr.abi.HAND_GRIP, bxr.abi.HAND_AIM] {
+        let words = [at.x, at.y, at.z, 0.0, 0.0, 0.0, 1.0]
+        for i in 0..7u64 { r.input[k + pose + i] = words[i] }
+    }
+}
+
+/// Puts the cursor over a point of the room, with the button down or up.
+fn Rig.mouse(mut r: Rig, at: math.Vec3, down: bool) {
+    let f = 1.0 / std.f32.tan(0.55)
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_X] = at.x / -at.z * f / 1.78
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_Y] = (at.y - 1.6) / -at.z * f
+    r.hand(1, v3(0.15, 1.4, -0.3), if down { 1.0 } else { 0.0 }, 0.0)
+}
+
+fn Rig.run(mut r: Rig, frames: u64) {
+    for _ in 0..frames {
+        r.input[bxr.abi.IN_TIME] = r.input[bxr.abi.IN_TIME] + r.input[bxr.abi.IN_DT]
+        let f = bxr.input.Frame.decode(r.input)
+        r.w.begin()
+        update(mut r.g, mut r.w, f)
+        r.w.finish(f, mut r.out, mut r.inst, mut r.draws, mut r.events, mut r.env)
+    }
+}
+
+fn Rig.enter(mut r: Rig, mode: u32) {
+    r.input[bxr.abi.IN_MODE] = mode.to_f32()
+    r.hand(0, v3(-0.3, 1.0, 0.1), 0.0, 0.0)
+    r.hand(1, v3(0.3, 1.0, 0.1), 0.0, 0.0)
+    r.run(20)
+}
+
+test "clicks in rhythm set the pace" {
+    let r = stand()
+    for _ in 0..9u64 {
+        r.mouse(FLAT_HOME, true)
+        r.run(5)
+        r.mouse(FLAT_HOME, false)
+        r.run(31)
+    }
+    // Every half second.
+    assert r.g.pace.led
+    assert (r.g.pace.bpm - 120.0).abs() < 5.0
+}
+
+test "a drag turns it and is not a beat" {
+    let r = stand()
+    let before = r.g.rot
+    r.mouse(FLAT_HOME, true)
+    r.run(2)
+    for i in 0..12u64 { r.mouse(FLAT_HOME.add(v3(0.01 * i.to_f32(), 0.0, 0.0)), true); r.run(1) }
+    r.mouse(FLAT_HOME.add(v3(0.12, 0.0, 0.0)), false)
+    r.run(2)
+    assert before.dot(r.g.rot).abs() < 0.98
+    assert r.g.taps == 0
+}
+
+test "in a headset it hangs in front, and a trigger sets its pace" {
+    let r = stand()
+    r.enter(bxr.abi.MODE_AR)
+    let away = r.g.heart.pose.pos.sub(v3(0.0, 1.6, 0.0))
+    assert away.z < -0.5 && away.z > -1.0 && away.y.abs() < 0.3
+    assert !r.w.shown(r.g.theatre.root)
+    for _ in 0..8u64 {
+        r.hand(1, v3(0.3, 1.0, 0.1), 1.0, 0.0)
+        r.run(6)
+        r.hand(1, v3(0.3, 1.0, 0.1), 0.0, 0.0)
+        r.run(42)
+    }
+    assert (r.g.pace.bpm - 90.0).abs() < 4.0
+}
+
+test "two hands stretch it until it comes apart, and pressing two parts together closes it" {
+    let r = stand()
+    r.enter(bxr.abi.MODE_VR)
+    let at = r.g.heart.pose.pos
+    for i in 0..40u64 {
+        let x = 0.06 + 0.003 * i.to_f32()
+        for h in 0..2u64 { r.hand(h, at.add(v3(if h == 0 { -x } else { x }, 0.0, 0.0)), 0.0, if i > 2 { 1.0 } else { 0.0 }) }
+        r.run(1)
+        if i == 20 { assert r.g.grown > 1.3 && !r.g.taken }
+    }
+    assert r.g.taken
+    r.hand(0, v3(-0.3, 1.0, 0.1), 0.0, 0.0)
+    r.hand(1, v3(0.3, 1.0, 0.1), 0.0, 0.0)
+    r.run(200)
+    assert r.g.heart.apart > 0.95
+    let a = r.g.heart.places[RV].pos
+    let b = r.g.heart.places[LV].pos
+    assert a.distance(b) > 0.07
+    // One in each hand, then together.
+    r.hand(0, a, 0.0, 0.0)
+    r.hand(1, b, 0.0, 0.0)
+    r.run(3)
+    for i in 0..40u64 {
+        let k = i.to_f32() / 39.0
+        r.hand(0, a.lerp(b, k * 0.5), 0.0, 1.0)
+        r.hand(1, b.lerp(a, k * 0.5), 0.0, 1.0)
+        r.run(1)
+    }
+    assert !r.g.taken
+    r.hand(0, v3(-0.3, 1.0, 0.1), 0.0, 0.0)
+    r.hand(1, v3(0.3, 1.0, 0.1), 0.0, 0.0)
+    r.run(300)
+    assert r.g.heart.apart == 0.0
+}
+
+test "a part pulled away drifts back" {
+    let r = stand()
+    r.enter(bxr.abi.MODE_AR)
+    r.g.view(mut r.w, false, true)
+    r.run(200)
+    let at = r.g.heart.places[RA].pos
+    r.hand(0, at, 0.0, 0.0)
+    r.run(3)
+    r.hand(0, at, 0.0, 1.0)
+    r.run(2)
+    for i in 0..20u64 { r.hand(0, at.add(v3(-0.01 * i.to_f32(), 0.0, 0.0)), 0.0, 1.0); r.run(1) }
+    assert r.g.heart.pulled[RA].x < -0.15
+    r.hand(0, v3(-0.3, 1.0, 0.1), 0.0, 0.0)
+    r.run(150)
+    assert r.g.heart.pulled[RA].length() < 0.002
+}
+
+test "no cell passes a valve that is shut, and every way keeps moving" {
+    let b = Body.new()
+    let f = Flow.new(b)
+    let p = Pace {}
+    let moved: [u64; 6] = [0; 6]
+    let was: Vec<f32> = f.at.clone()
+    for k in 0..1500u64 {
+        p.step(1.0 / HZ)
+        let pulse = p.pulse()
+        f.step(pulse, 1.0, 1.0 / HZ)
+        for i in 0..CELLS {
+            let w = f.ways[f.way[i].to_u64()]
+            if k > 80 && was[i] < w.inlet && f.at[i] >= w.inlet { assert pulse.inlet >= 0.1 }
+            if k > 80 && was[i] < w.outlet && f.at[i] >= w.outlet {
+                assert pulse.outlet >= 0.1
+                moved[f.way[i].to_u64()] += 1
+            }
+            was[i] = f.at[i]
+        }
+    }
+    for n in moved { assert n > 60 }
+}
+
+test "cells stay inside the blood" {
+    let b = Body.new()
+    let f = Flow.new(b)
+    let outside: u64 = 0
+    let n: u64 = 0
+    for i in 0..CELLS {
+        let p = f.place(i, 0.0)
+        n += 1
+        if b.sample(p).blood > 0.12 { outside += 1; }
+    }
+    assert outside * 50 < n
+}
+
+test "what is pointed at gets its right name" {
+    let r = stand()
+    let eye = v3(0.0, 1.55, 1.0)
+    r.g.rot = math.Quat.IDENTITY
+    r.run(1)
+    let h = r.g.heart
+    let named = [
+        (v3(0.0, -2.0, 4.0), RV), (v3(4.6, -2.8, 1.5), LV), (v3(-4.0, 1.5, 1.0), RA), (v3(-0.7, 5.6, 1.4), AORTA), (v3(1.5, 4.4, 2.4), PULMONARY)
+        (v3(-2.85, 7.5, 0.0), 10), (v3(-1.2, 10.0, 0.0), 17), (v3(3.0, -0.6, 2.9), 22),
+    ]
+    for q in named {
+        let to = h.to_room(q.0)
+        let v = h.look(eye, to.sub(eye).normalize_or_zero(), .None)
+        if v is .Some(found) { assert found.label == q.1 } else { assert false }
+    }
+    // From behind, the first thing is the left atrium.
+    let back = v3(0.0, 1.55, -2.5)
+    if h.look(back, h.to_room(v3(0.4, 2.3, -5.0)).sub(back).normalize_or_zero(), .None) is .Some(v) { assert v.label == LA } else { assert false }
+}
+
+test "a cut shows the insides, and names them" {
+    let r = stand()
+    r.g.view(mut r.w, true, false)
+    r.run(200)
+    let h = r.g.heart
+    assert h.cells_seen > 80
+    let eye = v3(0.0, 1.6, 0.0)
+    for q in [(MITRAL.at, 7u64), (TRICUSPID.at, 6), (v3(1.35, -2.75, 1.85), SEPTUM)] {
+        let to = h.to_room(q.0)
+        if h.look(eye, to.sub(eye).normalize_or_zero(), r.g.slice()) is .Some(v) { assert v.label == q.1 } else { assert false }
+    }
+    // Nothing in front of the glass is found.
+    if h.look(eye, math.Vec3.NEG_Z, r.g.slice()) is .Some(v) { assert v.far >= 0.4 }
+}
+
+test "a page left alone opens the heart, and a hand takes over" {
+    let r = stand()
+    let cut = false
+    let apart = false
+    for _ in 0..(72u64 * 34) {
+        r.run(1)
+        if r.g.sliced { cut = true }
+        if r.g.taken { apart = true }
+    }
+    assert cut && apart
+    r.mouse(FLAT_HOME, true)
+    r.run(3)
+    r.mouse(FLAT_HOME, false)
+    r.run(3)
+    assert !r.g.showing
+}
+
+test "an agent can set the pace, change the view and point something out" {
+    let r = stand()
+    let _ = tool(mut r.g, mut r.w, "pace", "{\"bpm\":150}")
+    r.run(300)
+    assert (r.g.pace.bpm - 150.0).abs() < 1.0
+    let _ = tool(mut r.g, mut r.w, "view", "{\"as\":\"sliced\"}")
+    assert r.g.sliced
+    let said = tool(mut r.g, mut r.w, "point_out", "{\"part\":\"Mitral\"}")
+    assert said.contains("Mitral valve")
+    r.run(5)
+    assert r.g.tag.label == 7
+    let saved = tool(mut r.g, mut r.w, "@save", "")
+    r.g.view(mut r.w, false, false)
+    r.g.pace = Pace {}
+    let _ = tool(mut r.g, mut r.w, "@load", saved)
+    assert r.g.sliced && r.g.pace.fixed && (r.g.pace.bpm - 150.0).abs() < 1.0
+}
+
+test "a warm frame allocates nothing, and stays within what a headset can draw" {
+    let r = stand(CELL)
+    let before: u64 = 0
+    let draws: u32 = 0
+    let triangles: u32 = 0
+    // The first round warms everything up.
+    for round in 0..3u64 {
+        before = std.perf.heap_allocs()
+        for part in 0..5u64 {
+            if part == 4 { r.enter(bxr.abi.MODE_AR) } else { r.input[bxr.abi.IN_MODE] = 0.0 }
+            r.run(2)
+            r.g.view(mut r.w, part == 1 || part >= 3, part >= 2)
+            for i in 0..12u64 {
+                r.mouse(FLAT_HOME.add(v3(0.03 * i.to_f32() - 0.15, 0.02 * i.to_f32() - 0.1, 0.0)), i % 3 == 0)
+                r.run(9)
+                draws = std.num.max(draws, r.out[bxr.abi.OUT_DRAWS])
+                triangles = std.num.max(triangles, r.out[bxr.abi.OUT_TRIANGLES])
+            }
+        }
+        if round == 2 { assert std.perf.heap_allocs() == before }
+    }
+    assert draws < 150 && triangles < 200000
+}
