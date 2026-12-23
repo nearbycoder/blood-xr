@@ -64,6 +64,8 @@ prints a package's signatures.
 - Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
 - Put a floating panel on a `bxr.ui.Holder`, and people can move, pin and resize it: `docs/PANELS.md`.
 - `World.finish` can run twice after one `begin`; the same sounds are written again.
+- Move the player with `bxr.interact.Locomotion.step`, which knows hands, controllers and keys. Setting
+  `w.rig` takes effect from the next frame.
 - `math.Quat.mul_vec3` normalises every time. In a hot loop, cache a `Mat3`.
 - `Vec3` maths doesn't turn into vector code by itself. Write hot loops with `simd<f32, 4>`.
 - `Vec.reserve(n)` reserves `n` beyond the current length. Reserve when things are added, so that
