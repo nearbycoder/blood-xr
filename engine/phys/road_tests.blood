@@ -1,0 +1,69 @@
+namespace bxr.phys
+
+fn straight(surface: u32) -> Road {
+    let r = Road { closed: false }
+    for i in 0..60u64 {
+        r.stations.push(Station {
+            pos: math.Vec3.new(0.0, 0.03, -10.0 * i.to_f32()), ahead: math.Vec3.NEG_Z, right: math.Vec3.X, up: math.Vec3.Y, at: 10.0 * i.to_f32()
+            half: if surface == ON_TARMAC { 6.0 } else { 0.01 }, kerbs: if surface == ON_KERB { math.Vec2.splat(6.0) } else { math.Vec2.ZERO }
+            beside: [surface, surface], verge: if surface == ON_TARMAC || surface == ON_KERB { 0.0 } else { 6.0 }
+        })
+    }
+    r.length = 590.0
+    r
+}
+
+/// Metres a box on four wheels needs to stop from 20 m/s with its wheels locked.
+fn stopping(surface: u32) -> f32 {
+    let p = Physics.new()
+    let _ = p.add(Body { shape: .Plane, kind: .Static, friction: 0.9 })
+    let _ = p.lay_road(straight(surface))
+    let car = p.add(Body { shape: .Box { half: math.Vec3.new(0.8, 0.3, 2.0) }, pos: math.Vec3.new(0.0, 0.7, -5.0), mass: 1000.0 })
+    let wheels: Vec<WheelId> = []
+    for x in [-0.75f32, 0.75] { for z in [-1.3f32, 1.3] { wheels.push(p.add_wheel(Wheel { body: car, at: math.Vec3.new(x, -0.32, z), load: 250.0, grip: 1.0 })) } }
+    for _ in 0..90u64 { p.step(1.0 / 90.0) }
+    for w in wheels { assert p.wheel(w).surface == surface && p.wheel(w).grounded; p.set_wheel(w, Pedals { brake: 5000.0 }) }
+    p.set_velocity(car, math.Vec3.new(0.0, 0.0, -20.0), math.Vec3.ZERO)
+    let (from, _) = p.pose(car)
+    for _ in 0..1500u64 { p.step(1.0 / 90.0); if p.velocity(car).length() < 0.05 { break } }
+    let (to, rot) = p.pose(car)
+    assert rot.mul_vec3(math.Vec3.Y).y > 0.98
+    from.distance(to)
+}
+
+test "each surface holds a sliding car as much as it should" {
+    let tarmac = stopping(ON_TARMAC)
+    let kerb = stopping(ON_KERB)
+    let grass = stopping(ON_GRASS)
+    let gravel = stopping(ON_GRAVEL)
+    dbg("tarmac $tarmac kerb $kerb grass $grass gravel $gravel")
+    // v^2 / 2 g grip
+    assert (tarmac - 20.4).abs() < 2.0
+    assert kerb > tarmac * 0.95 && kerb < tarmac * 1.5
+    assert (grass - 39.2).abs() < 4.0
+    assert (gravel - 48.5).abs() < 6.0
+}
+
+test "a point on a road is found from anywhere, and found again from where it was" (seed: u64) {
+    let r = Road {}
+    let n: u64 = 120
+    let big: f32 = 80.0
+    for i in 0..n {
+        let a = i.to_f32() / n.to_f32() * std.f32.TAU
+        let (s, c) = std.f32.sin_cos(a)
+        let pos = math.Vec3.new(big * c, 0.0, -big * s)
+        r.stations.push(Station { pos, ahead: math.Vec3.new(-s, 0.0, -c), right: math.Vec3.new(c, 0.0, -s), up: math.Vec3.Y, at: a * big, half: 5.0, bend: 1.0 / big })
+    }
+    r.length = std.f32.TAU * big
+    let a = (seed.to_f32() * 0.37 + 0.1) % std.f32.TAU
+    let off = 4.0 * std.f32.sin(seed.to_f32())
+    let p = math.Vec3.new((big + off) * std.f32.cos(a), 0.5, -(big + off) * std.f32.sin(a))
+    let .Some(s) = r.find(p) else { assert false; return }
+    assert (s.along - a * big).abs() < 0.3 && (s.aside - off).abs() < 0.1 && (s.above - 0.5).abs() < 0.01
+    let .Some(again) = r.find(p, (s.station + 119) % 120) else { assert false; return }
+    assert again.station == s.station
+    assert r.find(math.Vec3.new(0.0, 0.0, 0.0)) is .None
+    assert r.at(s.along).pos.distance(s.point) < off.abs() + 0.2
+    r.set_pace(9.0, 7.0, 60.0)
+    assert (r.stations[3].pace - std.f32.sqrt(9.0 * big)).abs() < 0.2
+}

@@ -1,0 +1,560 @@
+/// Every built thing in a world, the physics they share, and what makes them run.
+///
+/// ```blood
+/// let yard = bxr.craft.Yard.new(mut w)
+/// let plan = bxr.craft.read_plan(json)
+/// let id = yard.add(mut w, plan, text, at, facing)
+/// yard.step(mut w, dt, bxr.craft.Person { head })     // once a frame
+/// ```
+namespace bxr.craft
+
+/// Who is looking and touching.
+@derive(Copy)
+pub struct Person {
+    pub head: math.Vec3
+    pub hands: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    pub hand_on: [bool; 2] = [false; 2]
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    Grew, Shot, Blast, Thud, Snap, Puff
+}
+
+/// Something to hear or see, for the world to show in its own way.
+@derive(Copy)
+pub struct Cue {
+    pub kind: Event
+    pub at: math.Vec3
+    /// Metres a second for a thud, metres across for a blast, the bore for a shot.
+    pub strength: f32
+    pub thing: u32
+    pub toward: math.Vec3 = math.Vec3.ZERO
+}
+
+struct Shell {
+    body: bxr.phys.BodyId
+    look: bxr.Entity
+    age: f32
+    blast: f32
+    thing: u32
+    radius: f32
+}
+
+pub struct Yard {
+    pub phys: bxr.phys.Physics
+    pub kit: Kit
+    pub things: Vec<Thing> = []
+    pub cues: Vec<Cue> = []
+    shells: Vec<Shell> = []
+    /// Shells that wait to be fired again.
+    spare: Vec<bxr.Entity> = []
+    next: u32 = 1
+    pub clock: f32 = 0.0
+    /// Where the eyes were at the last step, for lights that face them.
+    watched: math.Vec3 = math.Vec3.ZERO
+    /// Metres a second. It leans on whatever is loose.
+    pub wind: math.Vec3 = math.Vec3.ZERO
+    near: Vec<bxr.phys.BodyId> = []
+    free_cards: Vec<bxr.Entity> = []
+    card_count: u64 = 0
+}
+
+const MOST_SHELLS: u64 = 40
+/// What a headset can carry. See docs/PLAYGROUND.md for how they were chosen.
+pub const MOST_BITS: u64 = 3000
+pub const MOST_SHAPES: u64 = 900
+
+pub fn Yard.new(mut w: bxr.World) -> Yard { Yard { phys: bxr.phys.Physics.new(), kit: Kit.new(mut w) } }
+
+pub fn Yard.find(y: Yard, id: u32) -> Option<u64> {
+    for i in 0..y.things.len() { if y.things[i].id == id && !y.things[i].gone { return .Some(i) } }
+    .None
+}
+
+/// The newest thing of that name, whatever the case.
+pub fn Yard.named(y: Yard, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    let found: Option<u64> = .None
+    for i in 0..y.things.len() { if !y.things[i].gone && std.text.ascii_lower_str(y.things[i].name) == want { found = .Some(i) } }
+    found
+}
+
+/// Pieces drawn and colliders used, against [`MOST_BITS`] and [`MOST_SHAPES`].
+pub fn Yard.load(y: Yard) -> (u64, u64) {
+    let bits: u64 = 0
+    for t in y.things { bits += t.bits.len() }
+    (bits, y.phys.shapes())
+}
+
+/// Puts a thing down with its own origin at `pos`. It grows there over a second and then comes alive.
+pub fn Yard.add(mut y: Yard, mut w: bxr.World, move plan: Plan, source: str, pos: math.Vec3, facing: f32) -> u32 {
+    let id = y.next
+    y.next += 1
+    let t = Thing { id, name: plan.name.clone(), source: source.clone(), plan: move plan, pos, rot: math.Quat.from_rotation_y(facing) }
+    t.fit(mut y.kit, mut w, 0)
+    y.things.push(move t)
+    y.lay_cards(mut w, y.things.len() - 1)
+    id
+}
+
+/// Gives a thing the parts of another plan where it stands. Parts it already had by name stay as they
+/// are and new ones grow, and a thing on the move keeps moving.
+pub fn Yard.remake(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan, source: str) {
+    let had: Vec<str> = []
+    for p in y.things[i].plan.parts { had.push(p.name.clone()) }
+    let live = y.things[i].stage == .Live && !y.things[i].bodies.is_empty()
+    let t = Thing {
+        id: y.things[i].id, name: plan.name.clone(), source: source.clone(), plan: move plan, pos: y.things[i].pos, rot: y.things[i].rot
+        ridden: y.things[i].ridden, controls: y.things[i].controls, engine: y.things[i].engine, age: y.things[i].age
+    }
+    if live {
+        t.start = y.phys.velocity(y.things[i].bodies[0])
+        t.start_spin = y.phys.angular_velocity(y.things[i].bodies[0])
+    }
+    y.clear_away(mut w, i)
+    t.fit(mut y.kit, mut w, 0)
+    let young = false
+    for k in 0..t.plan.parts.len() {
+        let old = false
+        for h in had { if h == t.plan.parts[k].name { old = true; break } }
+        if old { t.born[k] = -10.0 } else { t.born[k] = t.age; young = true }
+    }
+    let _ = young
+    if live { t.wake_up(mut y.phys) }
+    y.things[i] = move t
+    y.lay_cards(mut w, i)
+}
+
+/// Dresses its parts from `from` on, and works out its size.
+fn Thing.fit(mut t: Thing, mut k: Kit, mut w: bxr.World, from: u64) {
+    let n = t.plan.parts.len()
+    let gap = if n > 1 { std.f32.min(SPREAD / n.to_f32(), 0.06) } else { 0.0 }
+    for i in from..n {
+        t.born.push(t.age + (i - from).to_f32() * gap)
+        for b in dress(mut k, mut w, t.plan.parts[i], i) {
+            let e = w.spawn(b.mesh, b.material, t.pos)
+            w.set_color(e, b.tint)
+            w.set_param(e, b.param)
+            w.set_scale(e, math.Vec3.ZERO)
+            // Light and blur can't be pointed at.
+            if b.motion == .BlurY || b.motion == .BlurZ || b.motion == .Flame || (b.motion == .Glow && b.share > 0.0) { w.set_pickable(e, false) }
+            t.bits.push(b)
+            t.looks.push(e)
+        }
+        t.told.push(if t.plan.parts[i].kind == .Lamp { 1.0 } else { 0.0 })
+        t.reads.push(0.0)
+        t.turns.push(0.0)
+        t.waits.push(0.0)
+        t.touched.push(0.0)
+        t.keep_at.push(t.keep.len().to_u32())
+        for _ in 0..t.plan.parts[i].run.slots { t.keep.push(0.0) }
+        if t.plan.parts[i].kind == .Seat { t.seats.push(i.to_u32()) }
+    }
+    t.middle = t.plan.low.add(t.plan.high).scale(0.5)
+    t.reach = std.f32.max(t.plan.high.sub(t.plan.low).length() * 0.5, 0.05)
+}
+
+/// Adds parts to a thing that is still growing, as they arrive.
+pub fn Yard.extend(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan) {
+    let from = y.things[i].plan.parts.len()
+    if y.things[i].stage != .Growing || plan.parts.len() < from { return }
+    y.things[i].plan = move plan
+    y.things[i].fit(mut y.kit, mut w, from)
+    y.lay_cards(mut w, i)
+}
+
+/// Takes its bodies and its pieces away, and leaves the thing on the list.
+fn Yard.clear_away(mut y: Yard, mut w: bxr.World, i: u64) {
+    y.things[i].take_down(mut y.phys)
+    for e in y.things[i].looks { w.despawn(e) }
+    undress(mut y.kit, y.things[i].bits)
+    y.pick_up_cards(i, mut w)
+    y.things[i].looks.clear()
+    y.things[i].bits.clear()
+}
+
+pub fn Yard.remove(mut y: Yard, mut w: bxr.World, i: u64) {
+    y.clear_away(mut w, i)
+    let _ = y.things.swap_remove(i) catch { _ => return }
+}
+
+pub fn Yard.clear(mut y: Yard, mut w: bxr.World) {
+    while y.things.len() > 0 { let last = y.things.len() - 1; y.clear_away(mut w, last); y.things.truncate(last) }
+    while y.shells.len() > 0 { y.end_shell(mut w, y.shells.len() - 1) }
+    for e in y.free_cards { w.despawn(e) }
+    y.free_cards.clear()
+    y.card_count = 0
+}
+
+/// Moves a thing to a place, standing still and the right way up.
+pub fn Yard.put(mut y: Yard, i: u64, pos: math.Vec3, facing: f32) {
+    let rot = math.Quat.from_rotation_y(facing)
+    y.things[i].pos = pos
+    y.things[i].rot = rot
+    y.things[i].idle = false
+    for b in y.things[i].bodies { y.phys.teleport(b, pos, rot); y.phys.set_velocity(b, math.Vec3.ZERO, math.Vec3.ZERO) }
+}
+
+/// Where the eyes of someone in a seat are, and which way they look. `seat` counts its seats.
+pub fn Yard.eyes(y: Yard, i: u64, seat: u64) -> (math.Vec3, math.Quat) {
+    if y.things[i].seats.is_empty() { return (y.things[i].pos.add(y.things[i].rot.mul_vec3(y.things[i].middle)), y.things[i].rot) }
+    let part = y.things[i].seats[seat % y.things[i].seats.len()].to_u64()
+    let (pos, rot) = y.things[i].part_pose(y.phys, part)
+    (pos.add(rot.mul_vec3(EYES)), rot)
+}
+
+/// Changes how fast all of a thing goes.
+pub fn Yard.push(mut y: Yard, i: u64, by: math.Vec3) {
+    y.things[i].idle = false
+    for b in y.things[i].bodies {
+        if y.phys.mass(b) <= 0.0 { continue }
+        y.phys.wake(b)
+        y.phys.set_velocity(b, y.phys.velocity(b).add(by), y.phys.angular_velocity(b))
+    }
+}
+
+/// Wakes everything, for when the world itself has changed.
+pub fn Yard.stir(mut y: Yard) {
+    for i in 0..y.things.len() {
+        y.things[i].idle = false
+        for b in y.things[i].bodies { if y.phys.mass(b) > 0.0 { y.phys.wake(b) } }
+    }
+}
+
+priv fn Yard.blow_about(mut y: Yard) {
+    for t in y.things {
+        if t.stage == .Growing || t.bodies.is_empty() { continue }
+        let share = 1.0 / t.bodies.len().to_f32()
+        let area = t.reach * t.reach * 0.8 * share
+        for b in t.bodies {
+            let m = y.phys.mass(b)
+            if m <= 0.0 { continue }
+            let rush = y.wind.sub(y.phys.velocity(b))
+            // No gust throws a thing about faster than ten metres a second in a second.
+            let force = std.f32.min(0.6 * rush.length() * area, m * 10.0 / std.f32.max(rush.length(), 0.1))
+            y.phys.push(b, rush.scale(force), y.phys.center(b))
+        }
+    }
+}
+
+/// Metres a second of its first body.
+pub fn Yard.velocity(y: Yard, i: u64) -> math.Vec3 { if y.things[i].bodies.is_empty() { math.Vec3.ZERO } else { y.phys.velocity(y.things[i].bodies[0]) } }
+
+/// From the hips to the eyes of someone who sits.
+const EYES: math.Vec3 = math.Vec3 { x: 0.0, y: 0.68, z: -0.06 }
+
+/// The part a ray meets first, with its thing and how far away it is.
+pub fn Yard.aim(y: Yard, w: bxr.World, from: math.Vec3, dir: math.Vec3, reach: f32) -> Option<(u64, u64, f32)> {
+    let hit = w.pick(from, dir, reach)?
+    y.owner(hit.entity)?
+    let (i, part) = y.owner(hit.entity)?
+    .Some((i, part, hit.distance))
+}
+
+/// Whose piece an entity is.
+pub fn Yard.owner(y: Yard, e: bxr.Entity) -> Option<(u64, u64)> {
+    for i in 0..y.things.len() {
+        for k in 0..y.things[i].looks.len() { if y.things[i].looks[k] == e { return .Some((i, y.things[i].bits[k].part.to_u64())) } }
+    }
+    .None
+}
+
+fn Yard.of_body(y: Yard, b: bxr.phys.BodyId) -> Option<u64> {
+    for i in 0..y.things.len() { for c in y.things[i].bodies { if c == b { return .Some(i) } } }
+    .None
+}
+
+// ── One frame ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn Yard.step(mut y: Yard, mut w: bxr.World, dt: f32, who: Person) {
+    y.watched = who.head
+    y.clock += dt
+    y.cues.clear()
+    for i in 0..y.things.len() {
+        y.things[i].age += dt
+        if y.things[i].stage == .Growing {
+            let last = if y.things[i].born.is_empty() { 0.0 } else { y.things[i].born[y.things[i].born.len() - 1] }
+            if y.things[i].age > last + GROW && !y.things[i].plan.parts.is_empty() && !y.things[i].waiting {
+                y.things[i].wake_up(mut y.phys)
+                y.cues.push(Cue { kind: .Grew, at: y.things[i].pos, strength: y.things[i].reach, thing: y.things[i].id })
+            }
+            continue
+        }
+        // It drives whoever sits in it too, until they take the wheel.
+        let c = y.things[i].controls
+        let idle = c.left.length() + c.right.length() + c.triggers.length() + c.brake < 0.1
+        if y.things[i].plan.pilot == .Race && (!y.things[i].ridden || idle) { y.race(i, dt) }
+        else if !y.things[i].ridden && y.things[i].plan.pilot != .Nobody { y.things[i].pilot_controls(who.head, y.clock) }
+        y.sense(i, who)
+        y.things[i].read_controls(dt)
+        y.run_parts(mut w, i, who, dt)
+        if y.things[i].bodies.is_empty() { continue }
+        y.things[i].run_drive(mut y.phys, y.clock, dt)
+    }
+    if y.wind != math.Vec3.ZERO { y.blow_about() }
+    y.phys.step(dt)
+    y.after(mut w, dt)
+}
+
+/// Moves what is drawn to where everything is now. Someone who rides along sees this frame from where
+/// the last one left them, so draw before `step`, not after it.
+pub fn Yard.show(mut y: Yard, mut w: bxr.World, dt: f32) {
+    for i in 0..y.things.len() { y.draw(mut w, i, dt) }
+    for s in y.shells { let (pos, _) = y.phys.pose(s.body); w.set_pos(s.look, pos) }
+}
+
+/// What it can feel: how fast it goes, how high it is, and what its joints read.
+priv fn Yard.sense(mut y: Yard, i: u64, who: Person) {
+    let main = y.things[i].bodies[0]
+    let v = y.phys.velocity(main)
+    y.things[i].speed = v.length()
+    y.things[i].forward = v.dot(y.things[i].rot.mul_vec3(math.Vec3.NEG_Z))
+    if y.things[i].plan.drive != .None {
+        // Down from its middle, past its own parts, which a ray can't meet from inside.
+        let low = y.things[i].plan.low.y
+        let from = y.phys.center(main)
+        let under = from.y - (y.things[i].pos.y + low)
+        y.things[i].height = std.f32.max(y.below(i, from, 60.0) - std.f32.max(under, 0.0), 0.0)
+    }
+    for k in 0..y.things[i].ties.len() {
+        let tie = y.things[i].ties[k]
+        let q = y.things[i].plan.parts[tie.part.to_u64()]
+        let at = y.phys.link_at(tie.id)
+        y.things[i].reads[tie.part.to_u64()] = if q.joint == .Slide || q.kind == .Rope { at } else { at * 180.0 / std.f32.PI }
+    }
+    let _ = who
+}
+
+/// Metres down to whatever isn't part of the thing, or `reach`.
+priv fn Yard.below(y: Yard, i: u64, from: math.Vec3, reach: f32) -> f32 {
+    let at = from
+    let gone: f32 = 0.0
+    for _ in 0..12u64 {
+        let .Some(hit) = y.phys.raycast(at, math.Vec3.NEG_Y, reach - gone) else { return reach }
+        gone += hit.distance
+        let own = false
+        for b in y.things[i].bodies { if b == hit.body { own = true; break } }
+        if !own { return gone }
+        at = hit.point.add(math.Vec3.NEG_Y.scale(0.02))
+        gone += 0.02
+    }
+    gone
+}
+
+/// Works out every formula and gives each part its number.
+priv fn Yard.run_parts(mut y: Yard, mut w: bxr.World, i: u64, who: Person, dt: f32) {
+    let vars: [f32; 28] = [0.0f32; 28]
+    let c = y.things[i].controls
+    vars[VAR_T] = y.things[i].age
+    vars[VAR_DT] = dt
+    vars[VAR_LX] = c.left.x
+    vars[VAR_LX + 1] = c.left.y
+    vars[VAR_LX + 2] = c.right.x
+    vars[VAR_LX + 3] = c.right.y
+    vars[VAR_LT] = c.triggers.x
+    vars[VAR_LT + 1] = c.triggers.y
+    vars[VAR_LT + 2] = c.grips.x
+    vars[VAR_LT + 3] = c.grips.y
+    vars[VAR_A] = c.a
+    vars[VAR_A + 1] = c.b
+    vars[VAR_A + 2] = c.x
+    vars[VAR_A + 3] = c.y
+    vars[VAR_SPEED] = y.things[i].speed
+    vars[VAR_FORWARD] = y.things[i].forward
+    vars[VAR_HEIGHT] = y.things[i].height
+    vars[VAR_RIDDEN] = if y.things[i].ridden { 1.0 } else { 0.0 }
+    vars[VAR_HIT] = y.things[i].hit
+    vars[VAR_STEER] = y.things[i].steer
+    vars[VAR_GAS] = y.things[i].gas
+    vars[VAR_LIFT] = y.things[i].lift
+    vars[VAR_PI] = std.f32.PI
+    vars[VAR_SEED] = y.things[i].id.to_f32()
+    y.things[i].hit = 0.0
+    let shots: [u32; 8] = [0u32; 8]
+    let fired: u64 = 0
+    for k in 0..y.things[i].plan.parts.len() {
+        let kind = y.things[i].plan.parts[k].kind
+        if y.things[i].plan.parts[k].run.is_empty() {
+            // A gun nobody wired fires with the trigger, or with A where the trigger is a pedal.
+            if kind == .Gun {
+                let pedal = y.things[i].plan.drive == .Car || y.things[i].plan.drive == .Bike || y.things[i].plan.drive == .Plane
+                y.things[i].told[k] = if pedal { c.a } else { c.triggers.y }
+            }
+        } else {
+            let (pos, _) = y.things[i].part_pose(y.phys, k)
+            vars[VAR_NEAR] = pos.distance(who.head)
+            vars[VAR_TOUCHED] = y.things[i].touched[k]
+            vars[VAR_SIDE] = y.things[i].plan.parts[k].side
+            vars[VAR_I] = y.things[i].plan.parts[k].copy.to_f32()
+            let from = y.things[i].keep_at[k].to_u64()
+            let slots = y.things[i].plan.parts[k].run.slots
+            // Copied out and back, so that the formula can be read while it remembers.
+            let mind: [f32; 32] = [0.0f32; 32]
+            for s in 0..std.num.min(slots, 32) { mind[s] = y.things[i].keep[from + s] }
+            y.things[i].told[k] = y.things[i].plan.parts[k].run.value(vars, y.things[i].reads, mut mind)
+            for s in 0..std.num.min(slots, 32) { y.things[i].keep[from + s] = mind[s] }
+        }
+        if y.things[i].waits[k] > 0.0 { y.things[i].waits[k] -= dt }
+        if kind == .Gun && y.things[i].told[k] > 0.5 && y.things[i].waits[k] <= 0.0 && fired < 8 { shots[fired] = k.to_u32(); fired += 1 }
+        if kind == .Magnet { y.pull(i, k, y.things[i].told[k]) }
+        if y.things[i].plan.parts[k].joint == .Welded { y.things[i].reads[k] = y.things[i].told[k] }
+    }
+    for s in 0..fired { y.fire(mut w, i, shots[s].to_u64()) }
+    for j in 0..y.things[i].ties.len() {
+        let tie = y.things[i].ties[j]
+        let k = tie.part.to_u64()
+        if y.things[i].plan.parts[k].run.is_empty() { continue }
+        let told = y.things[i].told[k]
+        let quick = y.things[i].plan.parts[k].quick
+        if y.things[i].plan.parts[k].kind == .Rope { y.phys.set_limits(tie.id, 0.0, std.f32.max(told, 0.05)); continue }
+        match y.things[i].plan.parts[k].joint {
+            .Hinge => y.phys.drive(tie.id, .Goal { at: told * std.f32.PI / 180.0, speed: if quick > 0.0 { quick } else { 8.0 }, force: tie.load })
+            .Slide => y.phys.drive(tie.id, .Goal { at: told, speed: if quick > 0.0 { quick } else { 3.0 }, force: tie.load })
+            .Spin => y.phys.drive(tie.id, .Speed { speed: told * std.f32.TAU, force: tie.load })
+            _ => {}
+        }
+    }
+    for j in 0..y.things[i].puffs.len() {
+        let u = y.things[i].puffs[j]
+        let k = u.part.to_u64()
+        let told = if y.things[i].plan.parts[k].run.is_empty() { if y.things[i].plan.parts[k].kind == .Wing { 0.0 } else { std.f32.max(y.things[i].gas, 0.0) * y.things[i].engine } } else { y.things[i].told[k] }
+        y.phys.blow(u.id, bxr.phys.Blow { input: std.f32.clamp(told, -1.0, 1.0) })
+    }
+}
+
+/// Draws the nearest loose thing in, and holds on to it.
+priv fn Yard.pull(mut y: Yard, i: u64, part: u64, told: f32) {
+    if told < 0.5 {
+        if y.things[i].held is .Some(id) { y.phys.unlink(id); y.things[i].held = .None }
+        return
+    }
+    if y.things[i].held is .Some(id) { if y.phys.link_alive(id) { return }; y.things[i].held = .None }
+    let (pos, rot) = y.things[i].part_pose(y.phys, part)
+    let r = y.things[i].plan.parts[part].size.x * 0.5
+    let face = pos.add(rot.mul_vec3(math.Vec3.new(0.0, -0.5 * y.things[i].plan.parts[part].size.y, 0.0)))
+    let reach = r * 4.0 + 1.0
+    let found = std.mem.take(mut y.near)
+    found.clear()
+    y.phys.overlap(face, reach, mut found)
+    let best: Option<bxr.phys.BodyId> = .None
+    let nearest = reach
+    for b in found {
+        if y.phys.mass(b) <= 0.0 { continue }
+        let own = false
+        for c in y.things[i].bodies { if c == b { own = true; break } }
+        if own { continue }
+        let d = y.phys.center(b).distance(face)
+        if d < nearest { nearest = d; best = .Some(b) }
+    }
+    // Touching the face is close enough to stick.
+    let touching = false
+    if best is .Some(b) {
+        found.clear()
+        y.phys.overlap(face, r * 0.6 + 0.06, mut found)
+        for c in found { if c == b { touching = true; break } }
+        let main = y.things[i].bodies[y.things[i].body_of[part].to_u64()]
+        if touching { y.things[i].held = .Some(y.phys.link(bxr.phys.Link { a: main, b, kind: .Fixed, at: face })) }
+        else {
+            let m = std.f32.min(y.phys.mass(b), 3000.0)
+            let d = face.sub(y.phys.center(b)).normalize_or_zero()
+            y.phys.push(b, d.scale(m * 16.0).sub(y.phys.velocity(b).scale(m * 2.0)), y.phys.center(b))
+        }
+    }
+    y.near = move found
+}
+
+priv fn Yard.fire(mut y: Yard, mut w: bxr.World, i: u64, part: u64) {
+    let (pos, rot) = y.things[i].part_pose(y.phys, part)
+    let q = y.things[i].plan.parts[part]
+    let r = q.size.x * 0.5
+    let way = rot.mul_vec3(math.Vec3.NEG_Z)
+    let mouth = pos.add(way.scale(q.size.z + r))
+    let power = std.f32.clamp(q.power, 1.0, 250.0)
+    let blast = q.blast
+    let wait = q.quick
+    let main = y.things[i].bodies[y.things[i].body_of[part].to_u64()]
+    let carried = y.phys.velocity_at(main, mouth)
+    let mass = std.f32.max(7800.0 * 4.19 * r * r * r * 0.4, 0.02)
+    if y.shells.len() >= MOST_SHELLS { y.end_shell(mut w, 0) }
+    let body = y.phys.add(bxr.phys.Body {
+        shape: .Sphere { radius: r }, pos: mouth, linear: carried.add(way.scale(power)), mass, friction: 0.5, restitution: 0.3
+        linear_damping: 0.0, family: y.things[i].id * 200 + 1
+    })
+    let look = y.spare.pop() ?? w.spawn(y.kit.ball, y.kit.paints.plain[3], mouth)
+    w.set_shown(look, true)
+    w.set_pickable(look, false)
+    w.set_pos(look, mouth)
+    w.set_scale(look, math.Vec3.splat(2.0 * r))
+    w.set_color(look, bxr.rgba(0.06, 0.05, 0.05, 1.0))
+    y.shells.push(Shell { body, look, age: 0.0, blast, thing: y.things[i].id, radius: r })
+    // It kicks, but never so hard that the thing falls over.
+    let kick = std.f32.min(mass * power, y.things[i].mass * 0.5)
+    y.phys.impulse_at(main, way.scale(-kick), mouth)
+    y.things[i].waits[part] = wait
+    y.cues.push(Cue { kind: .Shot, at: mouth, strength: r, thing: y.things[i].id, toward: way })
+}
+
+priv fn Yard.end_shell(mut y: Yard, mut w: bxr.World, k: u64) {
+    y.phys.remove(y.shells[k].body)
+    w.set_shown(y.shells[k].look, false)
+    y.spare.push(y.shells[k].look)
+    let _ = y.shells.swap_remove(k) catch { _ => return }
+}
+
+/// Hits, blasts and broken joints of the step that was just taken.
+priv fn Yard.after(mut y: Yard, mut w: bxr.World, dt: f32) {
+    let loud: u64 = 0
+    let blasts: [math.Vec4; 8] = [math.Vec4.ZERO; 8]
+    let booms: u64 = 0
+    for k in 0..y.phys.contacts_begun().len() {
+        let c = y.phys.contacts_begun()[k]
+        for s in 0..y.shells.len() {
+            if y.shells[s].body != c.a && y.shells[s].body != c.b { continue }
+            if y.shells[s].blast > 0.0 && y.shells[s].age < 90.0 && booms < 8 {
+                blasts[booms] = math.Vec4.new(c.point.x, c.point.y, c.point.z, y.shells[s].blast)
+                booms += 1
+                y.shells[s].age = 100.0
+            }
+        }
+        if c.speed > 0.6 && loud < 12 {
+            loud += 1
+            y.cues.push(Cue { kind: .Thud, at: c.point, strength: c.speed, thing: 0 })
+        }
+        for side in 0..2u64 {
+            if y.of_body(if side == 0 { c.a } else { c.b }) is .Some(i) { if c.speed > y.things[i].hit { y.things[i].hit = c.speed } }
+        }
+    }
+    for b in 0..booms {
+        let at = math.Vec3.new(blasts[b].x, blasts[b].y, blasts[b].z)
+        y.burst(at, blasts[b].w)
+    }
+    let s: u64 = 0
+    while s < y.shells.len() {
+        y.shells[s].age += dt
+        let (pos, _) = y.phys.pose(y.shells[s].body)
+        if y.shells[s].age > 9.0 || pos.y < -50.0 { y.end_shell(mut w, s) } else { s += 1 }
+    }
+    for id in y.phys.links_broken() {
+        for t in y.things { for tie in t.ties { if tie.id == id {
+            y.cues.push(Cue { kind: .Snap, at: t.pos, strength: 1.0, thing: t.id })
+        } } }
+    }
+}
+
+/// An explosion, `size` metres across.
+pub fn Yard.burst(mut y: Yard, at: math.Vec3, size: f32) {
+    y.phys.explode(at, size, size * size * 45.0)
+    y.cues.push(Cue { kind: .Blast, at, strength: size, thing: 0 })
+}
+
+/// Where the driven or sliding wheels of a thing touch the ground, with how fast each slides over it.
+pub fn Yard.contact_spots(y: Yard, i: u64) -> Vec<(math.Vec3, f32)> {
+    let out: Vec<(math.Vec3, f32)> = []
+    for r in y.things[i].rims {
+        if !r.grounded || r.role == .Pad || r.role == .Foot { continue }
+        let s = y.phys.wheel(r.id)
+        if r.steer == 0.0 || s.slip > 1.6 { out.push((s.point, s.slip)) }
+    }
+    out
+}

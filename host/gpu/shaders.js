@@ -69,6 +69,7 @@ override CUT: bool = false;
 // SHADE_MADE is LIT with more to it, and draws one of these patterns.
 override MADE: bool = false;
 override PATTERN: u32 = 0;
+override ROUND: bool = false;
 
 const UNLIT = 0u;
 const LIT = 1u;
@@ -127,6 +128,10 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   var local = position * s;
   // Points the same way as normal / scale, and stays finite when an object is squashed flat.
   var n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  if (ROUND) {
+    local = position * (s - 2.0 * scale.w) + normal * scale.w;
+    n = normal;
+  }
   if (TUBE) {
     // Along the arc by position.z. The chord to there turns by half as much as the tube does.
     let h = 0.5 * scale.w * position.z;

@@ -1,5 +1,5 @@
 // Speaks the Agent Client Protocol, version 1, as the four apps that have it do.
-import { COMMAND, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
 
 if (args[0] === 'auth') { console.log(JSON.stringify(set().signedOut ? [] : [{ id: 'x' }])); process.exit(); }
 if (args[0] === 'status') { console.log(JSON.stringify({ isAuthenticated: !set().signedOut })); process.exit(); }
@@ -53,7 +53,11 @@ eachMessage(async (m) => {
       else {
         answer = await act(text, {
           tools, stopped, use: (tool) => update({ sessionUpdate: 'tool_call', toolCallId: 'c0', title: `blood-xr_${tool}`, kind: 'other' }), say,
-          allowed: async () => (await permission({ toolCallId: 'c1', title: COMMAND, kind: 'execute', rawInput: { command: COMMAND } })).optionId === 'once',
+          async allowed() {
+            const yes = (await permission({ toolCallId: 'c1', title: COMMAND, kind: 'execute', rawInput: { command: COMMAND } })).optionId === 'once';
+            update({ sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: yes ? 'completed' : 'failed', ...(yes ? { content: [{ type: 'content', content: { type: 'text', text: WROTE } }] } : {}) });
+            return yes;
+          },
         });
       }
       if (answer === null) return reply({ stopReason: 'cancelled' });

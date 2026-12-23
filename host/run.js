@@ -486,7 +486,9 @@ class App extends EventTarget {
       const a = x.events[at + 1];
       switch (x.events[at]) {
         case abi.EVENT_SOUND:
-          this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6]);
+          // No place means inside the head, for the engine of what someone sits in.
+          if (Number.isNaN(f[at + 4])) this.audio.play(a, f[at + 2], f[at + 3]);
+          else this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6]);
           break;
         case abi.EVENT_HAPTIC:
           this.input?.pulse(a, f[at + 2], f[at + 3]);

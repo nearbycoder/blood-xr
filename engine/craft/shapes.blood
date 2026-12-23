@@ -1,0 +1,203 @@
+/// Meshes a blueprint can ask for that aren't primitives: hulls, wings, cut-outs and pipes.
+namespace bxr.craft
+
+/// Points along a curve through rows of numbers, `fine` of them for each gap. It passes through every
+/// row and doesn't swing past a row that is higher or lower than both its neighbours.
+fn smooth_rows(rows: [f32], wide: u64, fine: u64) -> Vec<f32> {
+    let n = rows.len() / wide
+    let out: Vec<f32> = Vec.with_capacity(((n - 1) * fine + 1) * wide)
+    for i in 0..n - 1 {
+        for k in 0..fine {
+            let t = k.to_f32() / fine.to_f32()
+            for c in 0..wide {
+                let b = rows[i * wide + c]
+                let d = rows[(i + 1) * wide + c]
+                let a = if i > 0 { rows[(i - 1) * wide + c] } else { 2.0 * b - d }
+                let e = if i + 2 < n { rows[(i + 2) * wide + c] } else { 2.0 * d - b }
+                let m0 = slope(b - a, d - b)
+                let m1 = slope(d - b, e - d)
+                let t2 = t * t
+                let t3 = t2 * t
+                out.push((2.0 * t3 - 3.0 * t2 + 1.0) * b + (t3 - 2.0 * t2 + t) * m0 + (3.0 * t2 - 2.0 * t3) * d + (t3 - t2) * m1)
+            }
+        }
+    }
+    for c in 0..wide { out.push(rows[(n - 1) * wide + c]) }
+    out
+}
+
+/// The harmonic mean, which is flat at a peak.
+priv fn slope(a: f32, b: f32) -> f32 { if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) } }
+
+/// Skins `[z, width, height, y, top]` rows. `round` is 0 for a box with softened edges and 1 for an
+/// ellipse; `top` is how wide the upper side is beside the lower.
+pub fn hull(rows: [f32], wide: u64, round: f32) -> bxr.geo.Mesh {
+    let n = rows.len() / wide
+    let fine = std.num.max(std.num.min(20 / std.num.max(n - 1, 1), 5), 1)
+    let all = smooth_rows(rows, wide, fine)
+    let m = bxr.geo.Mesh.new()
+    let rings = all.len() / wide
+    // From nose to tail or the other way round, the skin has to face out.
+    let ahead = all[(rings - 1) * wide] >= all[0]
+    let power = 2.0 / (2.0 + 6.0 * (1.0 - round) * (1.0 - round))
+    let around: u64 = 24
+    for i in 0..rings {
+        let k = if ahead { i } else { rings - 1 - i }
+        let at = k * wide
+        let top = if wide > 4 { all[at + 4] } else { 1.0 }
+        for j in 0..=around {
+            let (s, c) = std.f32.sin_cos(j.to_f32() / around.to_f32() * std.f32.TAU)
+            let x = signed_pow(c, power)
+            let y = signed_pow(s, power)
+            let lean = mix(1.0, top, y * 0.5 + 0.5)
+            let _ = m.vertex(
+                math.Vec3.new(x * 0.5 * all[at + 1] * lean, (if wide > 3 { all[at + 3] } else { 0.0 }) + y * 0.5 * all[at + 2], all[at]),
+                math.Vec3.Y, j.to_f32() / around.to_f32(), i.to_f32() / (rings - 1).to_f32(),
+            )
+        }
+    }
+    let row = around.to_u32() + 1
+    for i in 0..(rings - 1).to_u32() { for j in 0..around.to_u32() {
+        let a = i * row + j
+        m.triangle(a, a + 1, a + row + 1)
+        m.triangle(a, a + row + 1, a + row)
+    } }
+    // Its ends, closed flat.
+    for end in 0..2u64 {
+        let i = if end == 0 { 0 } else { rings - 1 }
+        let first = m.vertex_count().to_u32()
+        let middle = math.Vec3.ZERO
+        for j in 0..around { middle = middle.add(m.position(i * (around + 1) + j)) }
+        let n = math.Vec3.Z.scale(if end == 0 { -1.0 } else { 1.0 })
+        let _ = m.vertex(middle.scale(1.0 / around.to_f32()), n, 0.5, 0.5)
+        for j in 0..=around { let q = m.position(i * (around + 1) + j); let _ = m.vertex(q, n, 0.5, 0.5) }
+        for j in 0..around.to_u32() {
+            if end == 0 { m.triangle(first, first + 2 + j, first + 1 + j) } else { m.triangle(first, first + 1 + j, first + 2 + j) }
+        }
+    }
+    m.recompute_normals(0.9)
+    m
+}
+
+priv fn signed_pow(v: f32, p: f32) -> f32 { if v < 0.0 { -std.f32.pow(-v, p) } else { std.f32.pow(v, p) } }
+
+/// A wing one metre across, deep and thick, for scaling. `tip` is how deep it is at its ends beside
+/// its middle; `ends` is 0 for both, 1 for a right half and -1 for a left one, which are full at their root.
+fn wing(tip: f32, ends: i32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    // Upper side from the nose back, then the lower side forwards.
+    let shape: [f32; 20] = [-0.5f32, 0.0, -0.46, 0.22, -0.36, 0.42, -0.2, 0.5, 0.05, 0.42, 0.3, 0.2, 0.5, 0.02, 0.3, -0.12, -0.1, -0.3, -0.42, -0.2]
+    let steps: u64 = if ends == 0 { 4 } else { 3 }
+    for i in 0..=steps {
+        let u = i.to_f32() / steps.to_f32()
+        let x = u - 0.5
+        let out = if ends == 0 { x.abs() * 2.0 } else if ends > 0 { u } else { 1.0 - u }
+        // Rounded off just at the tip.
+        let deep = mix(1.0, tip, out) * (if out > 0.99 { 0.86 } else { 1.0 })
+        let thick = mix(1.0, 0.5 * tip + 0.2, out) * (if out > 0.99 { 0.3 } else { 1.0 })
+        for k in 0..11u64 {
+            let j = k % 10
+            let _ = m.vertex(math.Vec3.new(x, shape[j * 2 + 1] * thick, shape[j * 2] * deep + 0.12 * (deep - 1.0)), math.Vec3.Y, u, k.to_f32() / 10.0)
+        }
+    }
+    for i in 0..steps.to_u32() { for j in 0..10u32 {
+        let a = i * 11 + j
+        m.triangle(a, a + 1, a + 12)
+        m.triangle(a, a + 12, a + 11)
+    } }
+    for end in 0..2u64 {
+        let i = if end == 0 { 0 } else { steps }
+        let first = m.vertex_count().to_u32()
+        for j in 0..10u64 { let q = m.position(i * 11 + j); let _ = m.vertex(q, math.Vec3.X.scale(if end == 0 { -1.0 } else { 1.0 }), 0.5, 0.5) }
+        for j in 1..9u32 { if end == 0 { m.triangle(first, first + j + 1, first + j) } else { m.triangle(first, first + j, first + j + 1) } }
+    }
+    m.recompute_normals(1.0)
+    m
+}
+
+/// A cone one metre wide and tall, cut off where it is `taper` as wide. Its middle is half way up.
+fn frustum(taper: f32) -> bxr.geo.Mesh {
+    if taper < 0.02 { return bxr.geo.cone(0.5, 1.0, 24) }
+    bxr.geo.lathe([math.Vec2.new(0.0, -0.5), math.Vec2.new(0.5, -0.5), math.Vec2.new(0.5 * taper, 0.5), math.Vec2.new(0.0, 0.5)], 24)
+}
+
+/// One metre each way, rising forwards.
+fn slant() -> bxr.geo.Mesh {
+    turned_side([0.5f32, -0.5, -0.5, 0.5, -0.5, -0.5], 1.0)
+}
+
+/// Cuts `[z, y]` corners out of a slab `deep` metres across.
+fn turned_side(rows: [f32], deep: f32) -> bxr.geo.Mesh {
+    let outline: Vec<math.Vec2> = []
+    let n = rows.len() / 2
+    for i in 0..n { outline.push(math.Vec2.new(rows[i * 2], rows[i * 2 + 1])) }
+    let m = bxr.geo.extrude(outline, deep)
+    m.transformed(math.Transform.from_axis_angle(math.Vec3.Y, -std.f32.HALF_PI))
+}
+
+fn turned(rows: [f32]) -> bxr.geo.Mesh {
+    let profile: Vec<math.Vec2> = []
+    let n = rows.len() / 2
+    let up = rows[n * 2 - 1] >= rows[1]
+    // Closed at both ends.
+    let foot = if up { 0 } else { n - 1 }
+    if rows[foot * 2] > 0.0 { profile.push(math.Vec2.new(0.0, rows[foot * 2 + 1])) }
+    for i in 0..n { let k = if up { i } else { n - 1 - i }; profile.push(math.Vec2.new(std.f32.max(rows[k * 2], 0.0), rows[k * 2 + 1])) }
+    if profile[profile.len() - 1].x > 0.0 { let y = profile[profile.len() - 1].y; profile.push(math.Vec2.new(0.0, y)) }
+    bxr.geo.lathe(profile, 28)
+}
+
+fn pipe(rows: [f32], r: f32) -> bxr.geo.Mesh {
+    let n = rows.len() / 3
+    let all = smooth_rows(rows, 3, std.num.max(std.num.min(18 / std.num.max(n - 1, 1), 6), 1))
+    let path: Vec<math.Vec3> = []
+    for i in 0..all.len() / 3 {
+        let q = math.Vec3.new(all[i * 3], all[i * 3 + 1], all[i * 3 + 2])
+        if path.is_empty() || path[path.len() - 1].distance(q) > 0.002 { path.push(q) }
+    }
+    if path.len() < 2 { let q = path[0].add(math.Vec3.Y.scale(0.01)); path.push(q) }
+    bxr.geo.tube(path, r, 10)
+}
+
+// ── A book of meshes, so that two things of one shape share one ────────────────────────────────
+
+struct Page { key: u64, id: bxr.MeshId, uses: u32 }
+
+/// Meshes by what they were made from. One that nothing uses any longer is made over for the next
+/// shape, as a world never lets go of a mesh.
+pub struct Book {
+    pages: Vec<Page> = []
+}
+
+@overflow(wrap)
+fn hash(rows: [f32], seed: u64) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed
+    for v in rows {
+        h = (h ^ v.to_bits().to_u64()) * 0x0000_0100_0000_01b3
+        h = h ^ (h >> 29)
+    }
+    h
+}
+
+fn Book.find(mut b: Book, key: u64) -> Option<bxr.MeshId> {
+    for i in 0..b.pages.len() { if b.pages[i].key == key { b.pages[i].uses += 1; return .Some(b.pages[i].id) } }
+    .None
+}
+
+fn Book.keep(mut b: Book, mut w: bxr.World, key: u64, move m: bxr.geo.Mesh) -> bxr.MeshId {
+    for i in 0..b.pages.len() {
+        if b.pages[i].uses > 0 || b.pages[i].key == 0 { continue }
+        let id = b.pages[i].id
+        w.update_mesh(id, move m)
+        b.pages[i] = Page { key, id, uses: 1 }
+        return id
+    }
+    let id = w.mesh(move m)
+    b.pages.push(Page { key, id, uses: 1 })
+    id
+}
+
+/// Says that one user of the mesh is gone.
+fn Book.drop(mut b: Book, id: bxr.MeshId) {
+    for i in 0..b.pages.len() { if b.pages[i].id == id && b.pages[i].uses > 0 { b.pages[i].uses -= 1; return } }
+}

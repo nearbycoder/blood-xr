@@ -30,6 +30,8 @@ export const KEY_CUT = 2048;
 export const KEY_MADE = 1 << 19;
 export const PATTERN_SHIFT = 20;
 export const PATTERNS = 31;
+/** Rounds edges by a radius in metres, see `MATF_ROUND`. */
+export const KEY_ROUND = 65536;
 
 /** Uniform block binding points. */
 export const BLOCK_VIEWS = 0;
@@ -133,7 +135,11 @@ void main() {
   highp vec2 ring = a_pos.xy * mix(i_scale.x, i_scale.y, a_pos.z);
   vec3 world = i_pos + turn(i_rot, vec3(ring.x, at.x + ring.y * end.y, at.y - ring.y * end.x));
 #else
+#ifdef ROUND
+  vec3 world = i_pos + turn(i_rot, local * (i_scale.xyz - 2.0 * i_scale.w) + facing * i_scale.w);
+#else
   vec3 world = i_pos + turn(i_rot, local * i_scale.xyz);
+#endif
 #endif
 #if SHADE == BEAM
   world = beam(i_pos, turn(i_rot, vec3(0.0, 1.0, 0.0)), VIEW.eye.xyz, i_scale.xyz, a_uv);
@@ -173,7 +179,11 @@ void main() {
 #else
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
   // when an object is squashed flat. Normalised here because a tiny object's would underflow mediump.
+#ifdef ROUND
+  vec3 s = vec3(1.0);
+#else
   vec3 s = i_scale.xyz;
+#endif
   vec3 n = facing * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
 #endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
@@ -750,6 +760,7 @@ export function programSource(key) {
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
   if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
+  if (on(KEY_ROUND)) defines.push('#define ROUND');
   const top = [...head, ...defines].join('\n');
   const views = multiview
     ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'

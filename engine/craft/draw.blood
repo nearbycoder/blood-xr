@@ -1,0 +1,315 @@
+/// Moves the pieces of a thing to where its parts are.
+namespace bxr.craft
+
+fn turn(q: math.Quat, v: math.Vec3) -> math.Vec3 {
+    let a = math.Vec3.new(q.x, q.y, q.z)
+    let t = a.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(a.cross(t))
+}
+
+fn Yard.draw(mut y: Yard, mut w: bxr.World, i: u64, dt: f32) {
+    let growing = y.things[i].stage == .Growing
+    if !growing && !y.things[i].bodies.is_empty() {
+        let main = y.things[i].bodies[0]
+        let (pos, rot) = y.phys.pose(main)
+        y.things[i].pos = pos
+        y.things[i].rot = rot
+    }
+    // A thing at rest is drawn where it already is.
+    let asleep = !growing && y.things[i].plan.drive == .None
+    if asleep { for b in y.things[i].bodies { if !y.phys.asleep(b) && y.phys.mass(b) > 0.0 { asleep = false; break } } }
+    let settled = asleep && y.things[i].age > y.things[i].youngest() + GROW
+    if settled && y.things[i].idle && !y.things[i].lively() { return }
+    y.things[i].idle = settled
+
+    y.things[i].turn_parts(dt)
+    let bpos = y.things[i].pos
+    let brot = y.things[i].rot
+    let ppos = math.Vec3.ZERO
+    let prot = math.Quat.IDENTITY
+    let grown: f32 = 1.0
+    let part: u64 = NOWHERE
+    let body: u64 = NOWHERE
+    if !y.things[i].steps.is_empty() && !growing { y.stride(i, dt) }
+    for k in 0..y.things[i].bits.len() {
+        let b = y.things[i].bits[k]
+        let e = y.things[i].looks[k]
+        let at = b.part.to_u64()
+        if at != part {
+            part = at
+            if !growing {
+                let of = y.things[i].body_of[part].to_u64()
+                if of != body { body = of; let (a, c) = y.phys.pose(y.things[i].bodies[of]); bpos = a; brot = c }
+            }
+            let (lpos, lrot) = y.things[i].shown_place(part)
+            ppos = bpos.add(turn(brot, lpos))
+            prot = brot.mul(lrot)
+            grown = springy((y.things[i].age - y.things[i].born[part]) / GROW)
+        }
+        let told = y.things[i].told[part]
+        let turned = y.things[i].turns[part]
+        let pos = b.pos
+        let rot = b.rot
+        let scale = b.scale
+        let param = b.param
+        match b.motion {
+            .Still => {
+                // A part with a formula of its own swells and shrinks, or glows.
+                let q = y.things[i].plan.parts[part]
+                if !q.run.is_empty() && q.kind == .Plain && q.joint == .Welded {
+                    let k = std.f32.clamp(told, 0.0, 20.0)
+                    scale = scale.scale(k)
+                    param *= k
+                    pos = pos.scale(k)
+                }
+            }
+            .SpinX => { let t = math.Quat.from_rotation_x(-turned); pos = turn(t, pos); rot = t.mul(rot) }
+            .SpinY => { let t = math.Quat.from_rotation_y(turned); pos = turn(t, pos); rot = t.mul(rot) }
+            .SpinZ => { let t = math.Quat.from_rotation_z(-turned); pos = turn(t, pos); rot = t.mul(rot) }
+            .BlurY | .BlurZ => scale = scale.scale(if y.things[i].reads[part].abs() > 9.0 { 1.0 } else { 0.0 })
+            .Flame => {
+                let k = std.f32.clamp(y.things[i].reads[part], 0.0, 1.5)
+                let lick = 0.85 + 0.15 * std.f32.sin(y.clock * 61.0 + part.to_f32() * 2.0) + 0.1 * std.f32.sin(y.clock * 37.0)
+                scale = math.Vec3.new(scale.x * std.f32.min(k * 3.0, 1.0), scale.y * std.f32.min(k * 3.0, 1.0), scale.z * k * lick)
+            }
+            .Belt => { let (p2, r2) = belt(y.things[i].plan.parts[part].size, b.share + turned / std.f32.max(y.things[i].plan.parts[part].size.y * 3.14 + 2.0 * (y.things[i].plan.parts[part].size.z - y.things[i].plan.parts[part].size.y), 0.1)); pos = p2; rot = r2 }
+            .Thigh | .Shin | .Knee | .Foot => {
+                let (wpos, wrot) = y.things[i].limb(part, b.motion, ppos, prot, growing)
+                w.set_pos(e, wpos)
+                w.set_rot(e, wrot)
+                w.set_scale(e, scale.scale(grown))
+                w.set_param(e, param * grown)
+                continue
+            }
+            .Cable => { y.hang(mut w, i, part, e, b, grown); continue }
+            .Kick => { let since = y.things[i].plan.parts[part].quick - y.things[i].waits[part]; if y.things[i].waits[part] > 0.0 && since < 0.35 { pos.z += y.things[i].plan.parts[part].size.x * 1.6 * (1.0 - since / 0.35) } }
+            .Glow => {
+                let k = std.f32.clamp(told, 0.0, 4.0)
+                if b.share >= 0.0 { scale = scale.scale(std.f32.min(k, 1.3)) } else {
+                    let c = y.things[i].plan.parts[part].look.color
+                    let has = y.things[i].plan.parts[part].looked
+                    let s = std.f32.clamp(k, 0.04, 1.0)
+                    if has { w.set_color(e, bxr.rgba(c.x * s, c.y * s, c.z * s, 1.0)) } else { w.set_color(e, bxr.rgba(s, 0.7 * s, 0.36 * s, 1.0)) }
+                }
+            }
+        }
+        let place = ppos.add(turn(prot, pos.scale(grown)))
+        w.set_pos(e, place)
+        w.set_rot(e, if b.share < 0.0 && b.motion == .Glow { math.Quat.from_rotation_arc(math.Vec3.Y, y.watched.sub(place).normalize_or_zero()) } else { prot.mul(rot) })
+        w.set_scale(e, scale.scale(grown))
+        w.set_param(e, if b.motion == .Glow { param } else { param * grown })
+    }
+    y.throw_shade(mut w, i)
+}
+
+/// When the last of its parts began to grow.
+priv fn Thing.youngest(t: Thing) -> f32 { let b: f32 = 0.0; for v in t.born { if v > b { b = v } }; b }
+
+/// Whether anything on it moves without its bodies moving.
+priv fn Thing.lively(t: Thing) -> bool {
+    for q in t.plan.parts { if !q.run.is_empty() { return true } }
+    false
+}
+
+/// How far wheels and blades have turned.
+priv fn Thing.turn_parts(mut t: Thing, dt: f32) {
+    for r in t.rims {
+        if r.part == NO_PART { continue }
+        let k = r.part.to_u64()
+        t.reads[k] = r.spin * r.radius
+        if r.role == .Wheel { t.turns[k] = r.turned } else if r.role == .Track { t.turns[k] = r.turned * r.radius }
+    }
+    for k in 0..t.plan.parts.len() {
+        let kind = t.plan.parts[k].kind
+        if kind != .Rotor && kind != .Prop && kind != .Jet { continue }
+        let told = t.told[k]
+        let ask = if !t.plan.parts[k].run.is_empty() { told } else if kind == .Jet {
+            t.engine * (0.25 + 0.75 * std.f32.max(t.gas.abs(), std.f32.max(t.lift, 0.0))) * (if t.plan.drive == .None { 0.0 } else { 1.0 })
+        } else { t.engine * t.engine * (1.0 + 0.15 * t.lift.abs()) }
+        if kind == .Jet { t.reads[k] += (ask - t.reads[k]) * (1.0 - std.f32.exp(-dt * 7.0)); continue }
+        // Tips go no faster than looks right, however large it is.
+        let r = std.f32.max(t.plan.parts[k].size.x * 0.5, 0.1)
+        let quick = std.f32.min(26.0, 90.0 / r + 6.0)
+        let speed = t.reads[k] + (ask * quick - t.reads[k]) * (1.0 - std.f32.exp(-dt * 1.5))
+        t.reads[k] = speed
+        t.turns[k] += speed * dt * t.plan.parts[k].side
+        if t.turns[k] > 1000.0 { t.turns[k] -= 318.0 * std.f32.PI }
+    }
+}
+
+/// Where a part is drawn in its body's frame. Wheels ride up and down and steer, and so does whatever
+/// is turned with them, without being bodies of their own.
+fn Thing.shown_place(t: Thing, part: u64) -> (math.Vec3, math.Quat) {
+    let q = t.plan.parts[part]
+    let pos = q.pos
+    let rot = q.rot
+    if q.kind == .Wheel {
+        for r in t.rims { if r.part.to_u64() == part {
+            pos.y += r.lift
+            if r.angle != 0.0 { rot = math.Quat.from_rotation_y(r.angle).mul(rot) }
+            break
+        } }
+    }
+    // Handlebars, forks and steering wheels, and what sits on them.
+    let up = part
+    for _ in 0..6u64 {
+        let u = t.plan.parts[up]
+        if u.kind != .Wheel && u.steer != 0.0 && u.joint == .Welded {
+            let axis = if u.axis == math.Vec3.X { math.Vec3.Y } else { u.axis }
+            let turning = math.Quat.from_axis_angle(axis, -t.steer * u.steer)
+            pos = u.pivot.add(turn(turning, pos.sub(u.pivot)))
+            rot = turning.mul(rot)
+        }
+        if u.kind == .Lever && u.run.is_empty() {
+            let tip = math.Quat.from_rotation_x((-t.gas - t.lift) * 0.3).mul(math.Quat.from_rotation_z(-t.steer * 0.3))
+            let foot = u.pos.sub(turn(u.rot, math.Vec3.new(0.0, 0.5 * u.size.y, 0.0)))
+            pos = foot.add(turn(tip, pos.sub(foot)))
+            rot = tip.mul(rot)
+        }
+        if u.on == NOWHERE || u.joint != .Welded { break }
+        up = u.on
+    }
+    (pos, rot)
+}
+
+/// A link of a track, `u` of the way round a belt that is round at both ends.
+priv fn belt(s: math.Vec3, u: f32) -> (math.Vec3, math.Quat) {
+    let r = s.y * 0.5
+    let straight = s.z - s.y
+    let curve = std.f32.PI * r
+    let all = 2.0 * straight + 2.0 * curve
+    let d = (u - std.f32.floor(u)) * all
+    // Along the ground to the back, up and round, along the top to the front, and down.
+    if d < straight { return (math.Vec3.new(0.0, -r, -0.5 * straight + d), math.Quat.IDENTITY) }
+    if d < straight + curve {
+        let a = (d - straight) / r
+        return (math.Vec3.new(0.0, -r * std.f32.cos(a), 0.5 * straight + r * std.f32.sin(a)), math.Quat.from_rotation_x(-a))
+    }
+    if d < 2.0 * straight + curve { return (math.Vec3.new(0.0, r, 0.5 * straight - (d - straight - curve)), math.Quat.from_rotation_x(std.f32.PI)) }
+    let a = (d - 2.0 * straight - curve) / r
+    (math.Vec3.new(0.0, r * std.f32.cos(a), -0.5 * straight - r * std.f32.sin(a)), math.Quat.from_rotation_x(std.f32.PI - a))
+}
+
+/// Plants the feet, and lifts one when it has been left behind.
+priv fn Yard.stride(mut y: Yard, i: u64, dt: f32) {
+    let vel = y.phys.velocity(y.things[i].bodies[0])
+    let n = y.things[i].steps.len()
+    for k in 0..n {
+        let s = y.things[i].steps[k]
+        let q = y.things[i].plan.parts[s.part.to_u64()]
+        let r = y.things[i].rims[s.rim.to_u64()]
+        // Under its hip, as far ahead as half a stride at this speed.
+        let home = y.things[i].pos.add(turn(y.things[i].rot, math.Vec3.new(q.pos.x + r.side * 0.45 * q.length, q.pos.y, q.pos.z)))
+        let state = y.phys.wheel(r.id)
+        let floor = if state.grounded { state.point.y } else { home.y - 0.9 * q.length }
+        let want = math.Vec3.new(home.x + vel.x * 0.18, floor, home.z + vel.z * 0.18)
+        if !s.set { s.at = want; s.from = want; s.to = want; s.set = true }
+        if s.done >= 1.0 {
+            // Neighbours take turns: those next to it have to stand.
+            let free = true
+            for j in 0..n { if j != k && y.things[i].steps[j].done < 0.7 && (j + k) % 2 == 1 { free = false } }
+            let far = math.Vec2.new(want.x - s.at.x, want.z - s.at.z).length()
+            if (far > 0.32 * q.length && free) || far > 0.8 * q.length { s.from = s.at; s.done = 0.0 }
+        }
+        if s.done < 1.0 {
+            s.to = want
+            s.done = std.f32.min(s.done + dt * (3.5 + 2.2 * vel.length() / std.f32.max(q.length, 0.1)), 1.0)
+            let u = s.done * s.done * (3.0 - 2.0 * s.done)
+            s.at = s.from.lerp(s.to, u).add(math.Vec3.Y.scale(std.f32.sin(s.done * std.f32.PI) * 0.22 * q.length))
+            if s.done >= 1.0 { y.cues.push(Cue { kind: .Puff, at: s.at, strength: q.length, thing: y.things[i].id }) }
+        }
+        y.things[i].steps[k] = s
+    }
+}
+
+/// Where the pieces of a leg go: two bones between the hip and the planted foot, with the knee out.
+priv fn Thing.limb(t: Thing, part: u64, which: Motion, hip: math.Vec3, rot: math.Quat, growing: bool) -> (math.Vec3, math.Quat) {
+    let q = t.plan.parts[part]
+    let side: f32 = if q.pos.x < t.heart.x { -1.0 } else { 1.0 }
+    let out = turn(t.rot, math.Vec3.X.scale(side))
+    let foot = hip.add(out.scale(0.45 * q.length)).add(math.Vec3.NEG_Y.scale(0.86 * q.length))
+    if !growing { for s in t.steps { if s.part.to_u64() == part { foot = s.at; break } } }
+    let bone = q.length * 0.5
+    let d = foot.sub(hip)
+    let long = std.f32.clamp(d.length(), 0.05, 2.0 * bone * 0.998)
+    let way = d.normalize_or_zero()
+    foot = hip.add(way.scale(long))
+    let rise = std.f32.sqrt(std.f32.max(bone * bone - 0.25 * long * long, 0.0))
+    let bend = math.Vec3.Y.scale(0.8).add(out)
+    bend = bend.sub(way.scale(bend.dot(way))).normalize_or_zero()
+    let knee = hip.add(way.scale(0.5 * long)).add(bend.scale(rise))
+    let _ = rot
+    match which {
+        .Thigh => (hip.add(knee).scale(0.5), math.Quat.from_rotation_arc(math.Vec3.Y, knee.sub(hip).normalize_or_zero()))
+        .Shin => (knee.add(foot).scale(0.5), math.Quat.from_rotation_arc(math.Vec3.Y, foot.sub(knee).normalize_or_zero()))
+        .Knee => (knee, math.Quat.IDENTITY)
+        _ => (foot.add(math.Vec3.Y.scale(q.size.x * 0.3)), t.rot)
+    }
+}
+
+/// Hangs a rope between its ends, deeper the slacker it is.
+priv fn Yard.hang(mut y: Yard, mut w: bxr.World, i: u64, part: u64, e: bxr.Entity, b: Bit, grown: f32) {
+    let q = y.things[i].plan.parts[part]
+    let (fp, fr) = y.things[i].frame_of(y.phys, part)
+    let a = fp.add(turn(fr, q.pos))
+    let c = a
+    if q.to != NOWHERE { let (tp, tr) = y.things[i].frame_of(y.phys, q.to); c = tp.add(turn(tr, q.end)) }
+    let d = c.sub(a)
+    let straight = std.f32.max(d.length(), 0.001)
+    let long = straight
+    for t in y.things[i].ties { if t.part.to_u64() == part { long = std.f32.max(if q.run.is_empty() { t.load } else { y.things[i].told[part] }, straight); break } }
+    // An arc of this length over this chord turns by so much.
+    let over = std.f32.clamp(long / straight - 1.0, 0.0, 0.35)
+    let bend = std.f32.sqrt(24.0 * over)
+    let along = d.scale(1.0 / straight)
+    // The tube bends towards its own +Y, which has to be up for the middle to hang.
+    let up = math.Vec3.Y.sub(along.scale(along.y))
+    if up.length() < 0.01 { up = math.Vec3.X }
+    up = up.normalize_or_zero()
+    let half = 0.5 * bend
+    let z = along.scale(std.f32.cos(half)).sub(up.scale(std.f32.sin(half)))
+    let y_axis = up.scale(std.f32.cos(half)).add(along.scale(std.f32.sin(half)))
+    w.set_pos(e, a)
+    w.set_rot(e, frame_along(z, y_axis))
+    w.set_scale(e, math.Vec3.new(b.scale.x, b.scale.y, long * grown))
+    w.set_param(e, bend)
+}
+
+/// Turns +Z to `z` and +Y to `y`, which is square to it.
+pub fn frame_along(z: math.Vec3, y: math.Vec3) -> math.Quat {
+    let first = math.Quat.from_rotation_arc(math.Vec3.Z, z)
+    let have = turn(first, math.Vec3.Y)
+    let twist = std.f32.atan2(have.cross(y).dot(z), have.dot(y))
+    math.Quat.from_axis_angle(z, twist).mul(first)
+}
+
+/// One piece of a pale copy of a thing.
+@derive(Copy)
+pub struct Wisp { pub entity: bxr.Entity, pub pos: math.Vec3, pub rot: math.Quat }
+
+/// Copies what a thing looks like now in one material, with nothing solid about it. Whoever asked
+/// moves the pieces with [`carry_wisps`] and despawns them.
+pub fn Yard.wisps(y: Yard, mut w: bxr.World, i: u64, material: bxr.MaterialId) -> Vec<Wisp> {
+    let out: Vec<Wisp> = []
+    let t = y.things[i]
+    for b in t.bits {
+        let shown = match b.motion { .Still | .SpinX | .SpinY | .SpinZ => true, _ => false }
+        if !shown || out.len() >= 48 { continue }
+        let (pos, rot) = t.shown_place(b.part.to_u64())
+        let e = w.spawn(b.mesh, material, math.Vec3.ZERO)
+        w.set_scale(e, b.scale)
+        w.set_pickable(e, false)
+        w.set_shown(e, false)
+        out.push(Wisp { entity: e, pos: pos.add(turn(rot, b.pos)), rot: rot.mul(b.rot) })
+    }
+    out
+}
+
+pub fn carry_wisps(mut w: bxr.World, all: [Wisp], pos: math.Vec3, rot: math.Quat, shown: bool) {
+    for q in all {
+        w.set_shown(q.entity, shown)
+        if !shown { continue }
+        w.set_pos(q.entity, pos.add(turn(rot, q.pos)))
+        w.set_rot(q.entity, rot.mul(q.rot))
+    }
+}

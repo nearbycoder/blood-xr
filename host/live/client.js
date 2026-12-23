@@ -4,6 +4,7 @@ import * as abi from '../abi.js';
 import { summary } from './changes.js';
 import { Companion } from './companion.js';
 import { forEar } from './ear.js';
+import { Log } from './log.js';
 import { Reloader } from '../edit/reload.js';
 import { Stats } from './stats.js';
 
@@ -32,6 +33,7 @@ export class Client extends EventTarget {
       agent: { id: null, name: '', working: false, asks: true }, agents: [], models: { list: [], model: '', effort: '' }, ask: null, change: '', canUndo: false, canRedo: false,
       voices: [], voice: null, speed: 1, muted: false,
     };
+    this.log = new Log(this);
     this.#companion = new Companion(this, app);
     app.addEventListener('edit', (e) => this.#byHand(e.detail));
     this.#reloader = new Reloader(app, this);
@@ -440,7 +442,8 @@ export class Client extends EventTarget {
     // Turning speech into words can take a second, and by then they look elsewhere.
     const pointing = (how === 'spoken' && this.#atEnd) || this.pointing();
     this.#atEnd = null;
-    const message = { type: 'said', text, how, pointing };
+    const ref = crypto.randomUUID();
+    const message = { type: 'said', text, how, pointing, ref };
     // People point while they say "this", and may have moved on by the end of the sentence.
     if (this.#atStart && this.#atStart.best !== pointing.best) message.pointing_at_start = this.#atStart;
     this.#atStart = null;
@@ -453,7 +456,7 @@ export class Client extends EventTarget {
       if (this.#outbox.length > 20) this.#outbox.shift();
       this.#note('Not connected right now. This will be sent when the connection is back.');
     }
-    this.#emit('said', { text, how });
+    this.#emit('said', { text, how, ref });
     this.#set({});
   }
 
@@ -529,6 +532,8 @@ export class Client extends EventTarget {
     this.#emit('stop', { agent: this.state.agent.id });
   }
   choose(id) { this.#emit('choose', { id }); }
+  /** An empty conversation with the same agent. */
+  renew() { this.#emit('renew', {}); }
   /** Another model, or another effort with the model there is. The conversation goes on. */
   useModel(model, effort) { this.#emit('model', { model, effort }); }
 
@@ -554,13 +559,13 @@ export class Client extends EventTarget {
     if (!quietly) this.#emit('decision', { id: ask.id, allow: allow === true });
   }
 
-  #reply({ text, speak }) {
+  #reply({ text, speak, n }) {
     // An agent that has said it already ends its turn without a word, or with a full stop.
     if (!/[^\s.]/.test(text ?? '')) { this.#pending = false; this.#set({}); return { shown: false, spoken: false }; }
     // Answer the way the person asked, and always aloud in a headset, where the page is out of sight.
     const aloud = (speak ?? (this.spoke || this.#mode !== 0)) && this.voice.canSpeak && !this.muted;
     this.#pending = false;
-    this.#emit('reply', { text, spoken: aloud });
+    this.#emit('reply', { text, spoken: aloud, n });
     if (aloud) this.voice.speak(forEar(text, this.#mode === 0 ? 'page' : 'panel'));
     this.#set({});
     return { shown: this.#mode === 0, spoken: aloud };

@@ -1,0 +1,74 @@
+# Playground
+
+An empty plain, and things that are asked for: cars to drive, tracks to drive them on, aircraft, creatures, towers, machines. Everything is data sent to the running world, so nothing is built again and nobody waits for a compiler.
+
+```sh
+node tools/dev.mjs playground
+```
+
+## Driving
+
+Ask for "a fast oval and my car", or open the menu and choose **Track**. Then get in.
+
+| To | In a headset | With bare hands | On a page |
+|---|---|---|---|
+| Open the menu | **Y** | Hold your left palm up | `Q` |
+| Get in and out | **B** | Point at it and pinch briefly | `E` |
+| Go | Right trigger | Close both hands on the wheel and push it away | `W` |
+| Brake, then reverse | Left trigger | Pull the wheel towards you | `S` |
+| Steer | Left stick, or squeeze both grips and turn the wheel | Turn the wheel | `A`, `D` |
+| Handbrake | **A** | | `Space` |
+| Put it upright | The menu | The menu | `R` |
+
+The menu also has the view (from the seat or from behind) and how dark the edges get at speed. In the seat the car's body stays still around you and the horizon stays level.
+
+A helicopter takes the left stick for up, down and turning, and the right one for where to go. Let go and it hovers.
+
+## What an agent sends
+
+The world has five tools. An agent is told about them before its first word.
+
+| Tool | For |
+|---|---|
+| `build` | A thing: ready-made, changed, or made of parts |
+| `track` | A racetrack |
+| `change` | Parts, colours, size and place of what is there |
+| `things` | What is there, and the blueprint of one of them |
+| `world` | Getting in and out, removing, undoing, time of day, gravity, wind, water |
+
+```json
+{"from": "helicopter", "look": "gold", "scale": 1.5}
+{"name": "table", "parts": [{"box": [1.6, 0.06, 0.8], "at": [0, 0.75, 0], "look": "wood"},
+                            {"box": [0.06, 0.72, 0.06], "at": [0.7, 0.36, 0.3], "copies": [2, 0, 0, -0.6], "mirror": true}]}
+```
+
+A part has a shape or a job (wheel, rotor, wing, jet, seat, gun, lamp, rope ...), a place in metres and a look. The whole format is in the text of `TOOLS` in [orders.blood](../demos/playground/orders.blood). Whatever couldn't be done is named in the answer, with what would have worked.
+
+### Tracks
+
+```json
+{"shape": "oval", "car": "comet hopper", "ride": true}
+{"path": "S180 L90/40 S60 R60/25^4 S80 J1.2 L330/45", "walls": true, "rivals": 3}
+```
+
+`S180` is 180 m straight. `L90/40` is a left bend of 90 degrees with a radius of 40 m, and `R` a right one. `^4` climbs 4 m, `~10` banks by 10 degrees, and `J1.2` is a jump 1.2 m high. The track closes itself: straights are stretched until its ends meet. The answer gives the path, so a corner is changed by sending it back with one number different.
+
+Tarmac, kerb, grass and gravel hold differently. From 20 m/s the simulated car stops in 19.8, 21.5, 37.2 and 45.6 m.
+
+## A car of your own
+
+`"model": "name"` gives a part the look of a mesh, and the part's own shape stays what collides. The name is either any mesh of the world that has one (`w.name_mesh`), or a look of several meshes and materials added with `yard.kit.add_model`. See [hopper.blood](../demos/playground/hopper.blood).
+
+## Using it elsewhere
+
+`bxr.craft` is a package. Any world can have a yard:
+
+```blood
+let yard = bxr.craft.Yard.new(mut w)
+yard.show(mut w, dt)
+yard.step(mut w, dt, bxr.craft.Person { head: f.head.pos })
+```
+
+## Limits
+
+At most 160 things. The yard counts pieces and solid shapes too, and says so when a headset could carry no more. What is there is kept in the browser and comes back on the next visit.
