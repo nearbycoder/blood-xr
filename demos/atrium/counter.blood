@@ -1,0 +1,214 @@
+/// The frame room: what the last frame drew, counted here and now. `Counter.count` repeats the
+/// engine's own test on every entity, so the numbers on the wall are this frame's and not an example.
+namespace atrium
+
+const DOTS: u64 = 1400
+pub const MOST_STONES: u64 = 2000
+
+@derive(Copy)
+pub struct Totals {
+    /// Entities in the world, hidden ones too.
+    pub all: u64 = 0
+    /// Those in rooms that could be seen.
+    pub shown: u64 = 0
+    /// Those in front of the visitor.
+    pub seen: u64 = 0
+    pub draws: u64 = 0
+    pub triangles: u64 = 0
+}
+
+pub struct Counter {
+    pub totals: Totals = Totals {}
+    /// Radius and triangles by mesh.
+    priv radius: Vec<f32> = []
+    priv triangles: Vec<u64> = []
+    /// When each mesh and material was last seen together, to count draws.
+    priv last: Vec<u32> = []
+    priv stamp: u32 = 0
+    dots: bxr.Batch
+    priv stones: bxr.Batch
+    stone_crowd: u64
+    pub stone_count: u64 = 0
+    priv signs: [u64; 6]
+    priv bars: [bxr.Entity; 3]
+    priv edges: [bxr.Entity; 2]
+    /// Seconds between frames, smoothed.
+    priv pace: f32 = 0.0
+    priv wait: f32 = 0.0
+}
+
+/// Where the live plan lies.
+pub fn plan_pose() -> bxr.input.Pose { in_room(FRAME, math.Vec3.new(0.0, 0.87, -2.9), 0.0) }
+pub const PLAN_SCALE: f32 = 0.052
+
+priv const ROW_X: f32 = 0.2
+priv const ROW_W: f32 = 2.45
+
+pub fn Counter.new(mut w: bxr.World, mut s: Stage, kit: bxr.ui.Kit, stroke: bxr.MeshId) -> Counter {
+    let dark: u32 = 0xfff1d6
+    let _ = s.write(mut w, kit, FRAME, "A frame", math.Vec3.new(-2.6, 2.42, -5.59), 0.0, title_style(dark))
+    let _ = s.write(
+        mut w, kit, FRAME,
+        "Each frame, the engine skips what you can't see. The rest goes to the GPU in groups: everything with the same mesh and material is one draw. Once warm, a frame allocates no memory.",
+        math.Vec3.new(-2.6, 2.12, -5.59), 0.0, wall_style(dark, 2.55),
+    )
+    let names = [
+        "Things in this world", "In rooms in sight", "In front of you", "Draw calls", "Triangles", "Milliseconds a frame",
+    ]
+    let signs: [u64; 6] = [0; 6]
+    for i in 0..6u64 {
+        let y = 2.42 - i.to_f32() * 0.27
+        let _ = s.write(mut w, kit, FRAME, names[i], math.Vec3.new(ROW_X, y, -5.59), 0.0, bxr.ui.TextStyle { size: 0.097, color: dark })
+        signs[i] = s.write(mut w, kit, FRAME, "0", math.Vec3.new(ROW_X + ROW_W, y, -5.59), 0.0, bxr.ui.TextStyle {
+            size: 0.13, color: 0xffe0a0, align: .Right
+        })
+    }
+    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT })
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let bar = w.spawn(cube, flat, math.Vec3.ZERO)
+    let bars = [bar; 3]
+    for i in 1..3u64 { bars[i] = w.spawn(cube, flat, math.Vec3.ZERO) }
+    for b in bars {
+        w.set_color(b, bxr.rgba(1.5, 0.75, 0.22, 1.0))
+        w.set_rot(b, in_room(FRAME, math.Vec3.ZERO, 0.0).rot)
+        s.add(FRAME, b)
+    }
+    let edge = w.spawn(cube, flat, math.Vec3.ZERO)
+    let edges = [edge, w.spawn(cube, flat, math.Vec3.ZERO)]
+    for e in edges {
+        w.set_color(e, bxr.rgba(0.60, 0.04, 0.02, 1.0))
+        s.add(FRAME, e)
+    }
+    let dots = w.spawn_batch(cube, flat, DOTS)
+    let _ = s.crowd(FRAME, dots)
+    let pebble = w.mesh(bxr.geo.icosphere(1.0, 0))
+    let chalk = w.material(bxr.Material { roughness: 0.7 })
+    let stones = w.spawn_batch(pebble, chalk, MOST_STONES)
+    let tint = w.colors(stones)
+    for i in 0..MOST_STONES {
+        let k = 0.5 + 0.4 * chance(i, 70)
+        tint[i] = bxr.rgba(k, k * 0.80, k * 0.58, 1.0)
+    }
+    let stone_crowd = s.crowd(FRAME, stones)
+    let c = Counter { dots, stones, stone_crowd, signs, bars, edges }
+    c.set_stones(mut w, mut s, 300)
+    c
+}
+
+pub fn Counter.set_stones(mut c: Counter, mut w: bxr.World, mut s: Stage, n: u64) {
+    c.stone_count = std.num.min(n, MOST_STONES)
+    s.show_first(mut w, c.stone_crowd, c.stone_count)
+}
+
+/// Learns every mesh's size. Call once, when all of them are made.
+pub fn Counter.learn(mut c: Counter, w: bxr.World) {
+    for id in 0..w.mesh_count() {
+        let info: [u32; 4] = [0; 4]
+        w.mesh_info(id.to_u32(), mut info)
+        let verts: Vec<f32> = []
+        let indices: Vec<u32> = []
+        for _ in 0..info[0].to_u64() * bxr.abi.VERTEX_STRIDE { verts.push(0.0) }
+        for _ in 0..info[1] { indices.push(0) }
+        w.copy_mesh(id.to_u32(), mut verts, mut indices)
+        let far: f32 = 0.0
+        for v in 0..info[0].to_u64() {
+            let at = v * bxr.abi.VERTEX_STRIDE
+            far = std.f32.max(far, math.Vec3.new(verts[at], verts[at + 1], verts[at + 2]).length_sq())
+        }
+        c.radius.push(std.f32.sqrt(far))
+        c.triangles.push((info[1] / 3).to_u64())
+        for _ in 0..bxr.abi.MAX_MATERIALS { c.last.push(0) }
+    }
+}
+
+priv fn deep_enough(p: [f32; 24], at: math.Vec3, reach: f32) -> bool {
+    for i in 0..6u64 {
+        let k = i * 4
+        if at.x * p[k] + at.y * p[k + 1] + at.z * p[k + 2] + p[k + 3] < -reach { return false }
+    }
+    true
+}
+
+/// Counts everything, and marks it on the plan. Call after the last change to the world.
+pub fn Counter.count(mut c: Counter, mut w: bxr.World, plan: Model, f: bxr.input.Frame) {
+    let planes = [bxr.frustum(f.views[0]), bxr.frustum(f.views[if f.view_count > 1 { 1 } else { 0 }])]
+    c.stamp += 1
+    let t = Totals { all: w.count() }
+    let step = w.slots() / DOTS + 1
+    let dot: u64 = 0
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let mesh = w.mesh_of(e).raw.to_u64()
+        let at = w.pos(e)
+        let shown = w.shown(e) && c.triangles[mesh] > 0
+        let seen = false
+        if shown {
+            t.shown += 1
+            let s = w.scale(e).abs()
+            let reach = c.radius[mesh] * std.f32.max(s.x, std.f32.max(s.y, s.z))
+            seen = deep_enough(planes[0], at, reach) || deep_enough(planes[1], at, reach)
+            if seen {
+                t.seen += 1
+                t.triangles += c.triangles[mesh]
+                let group = mesh * bxr.abi.MAX_MATERIALS + w.material_of(e).raw.to_u64()
+                if c.last[group] != c.stamp { c.last[group] = c.stamp; t.draws += 1 }
+            }
+        }
+        if i % step != 0 || dot >= DOTS { continue }
+        let on = plan.at(at)
+        let pos = w.positions(c.dots)
+        pos[dot] = on
+        let tint = w.colors(c.dots)
+        tint[dot] = if seen { 0xff30_60ff } else if shown { 0xff20_3050 } else { 0xff60_7890 }
+        let size = w.scales(c.dots)
+        size[dot] = math.Vec3.splat(if seen { 0.009 } else { 0.006 })
+        dot += 1
+    }
+    let size = w.scales(c.dots)
+    for i in dot..DOTS { size[i] = math.Vec3.ZERO }
+    c.totals = t
+}
+
+/// Moves the stones and the view's edges, and now and then writes the numbers.
+pub fn Counter.update(mut c: Counter, mut w: bxr.World, mut s: Stage, plan: Model, f: bxr.input.Frame) {
+    c.pace = if c.pace == 0.0 { f.dt } else { c.pace + (f.dt - c.pace) * 0.05 }
+    let pos = w.positions(c.stones)
+    let room = room_pose(FRAME)
+    for i in 0..c.stone_count {
+        let row = i / 20
+        let x = -2.68 + (i % 20).to_f32() * 0.062
+        let z = -5.35 + (row % 50).to_f32() * 0.092
+        let layer = (row / 50).to_f32()
+        let wave = std.f32.sin(x * 4.0 + f.time * 1.3) + std.f32.sin(z * 2.1 - f.time * 0.9)
+        pos[i] = room.point(math.Vec3.new(x, 0.24 + wave * 0.07 + layer * 0.30, z))
+    }
+    let size = w.scales(c.stones)
+    for i in 0..c.stone_count { size[i] = math.Vec3.splat(0.017 + 0.011 * chance(i, 71)) }
+
+    // The sides of the view, from where the visitor stands, on the plan.
+    let half = std.f32.atan(1.0 / f.views[0].proj.x_axis.x)
+    let yaw = bxr.input.heading(f.head)
+    for i in 0..2u64 {
+        let turn = math.Quat.from_rotation_y(yaw + (if i == 0 { half } else { -half }))
+        let long: f32 = 5.0
+        let eye = math.Vec3.new(f.head.pos.x, 2.4, f.head.pos.z)
+        let mid = eye.add(turn.mul_vec3(math.Vec3.new(0.0, 0.0, -long * 0.5)))
+        w.set_pos(c.edges[i], plan.at(mid))
+        w.set_rot(c.edges[i], plan.pose.rot.mul(turn))
+        w.set_scale(c.edges[i], math.Vec3.new(0.004, 0.004, long * plan.scale))
+    }
+
+    c.wait -= f.dt
+    if c.wait > 0.0 { return }
+    c.wait = 0.2
+    let t = c.totals
+    let ms = (c.pace * 1000.0 + 0.5).to_u64()
+    let numbers = [t.all, t.shown, t.seen, t.draws, t.triangles, ms]
+    for i in 0..6u64 { s.count_to(mut w, c.signs[i], numbers[i]) }
+    for i in 0..3u64 {
+        let long = std.f32.max(ROW_W * numbers[i].to_f32() / std.f32.max(t.all.to_f32(), 1.0), 0.004)
+        let at = math.Vec3.new(ROW_X + long * 0.5, 2.42 - i.to_f32() * 0.27 - 0.062, -5.59)
+        w.set_pos(c.bars[i], room.point(at))
+        w.set_scale(c.bars[i], math.Vec3.new(long, 0.022, 0.012))
+    }
+}

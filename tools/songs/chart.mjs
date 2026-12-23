@@ -2,7 +2,7 @@
 // chart of what happens on every sixteenth out.
 //
 //   node tools/songs/chart.mjs demos/slicer                 pack every song in songs/songs.json
-//   node tools/songs/chart.mjs demos/slicer --only garnet   pack one again, keep the others' charts
+//   node tools/songs/chart.mjs demos/slicer --only garnet,nave   pack these again, keep the others' charts
 //   node tools/songs/chart.mjs --scan [folder]              measure every take, to choose from
 //   node tools/songs/chart.mjs demos/slicer --clicks <dir>  mixes with a click on each beat, to judge by ear
 import { execFile } from 'node:child_process';
@@ -69,7 +69,7 @@ async function scan(folder) {
     return { file, wanted, seconds, ...await analyse(samples, { bpm: wanted, spread: +(option('--spread') ?? 0.3) }) };
   });
   for (const r of rows) {
-    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
+    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)} ${r.starts}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
   }
 }
 
@@ -80,13 +80,13 @@ async function scan(folder) {
 function straighten(pcm, rate, wander) {
   const out = new Float32Array(pcm.length);
   const last = pcm.length / 2 - 3;
-  let g = 0;
+  let off = strayed(wander, 0) * rate;
+  let step = 0;
   for (let i = 0; i < pcm.length / 2; i++) {
-    const time = i / rate;
-    while (g < wander.length - 2 && time > wander[g + 1].time) g++;
-    const [a, b] = [wander[g], wander[g + 1]];
-    const t = Math.min(1, Math.max(0, (time - a.time) / (b.time - a.time)));
-    const x = Math.min(last, Math.max(1, i + (a.off + (b.off - a.off) * t * t * (3 - 2 * t)) * rate));
+    // Looked up every 10 ms and followed in a straight line between.
+    if (i % 480 === 0) step = (strayed(wander, (i + 480) / rate) * rate - off) / 480;
+    off += step;
+    const x = Math.min(last, Math.max(1, i + off));
     const k = Math.floor(x);
     const f = x - k;
     for (let c = 0; c < 2; c++) {
@@ -95,6 +95,26 @@ function straighten(pcm, rate, wander) {
     }
   }
   return out;
+}
+
+/** How far the music has strayed at `time`. */
+function strayed(wander, time) {
+  const g = Math.max(0, wander.findLastIndex((w) => w.time <= time));
+  const [a, b] = [wander[g], wander[g + 1] ?? wander[g]];
+  const t = Math.min(1, Math.max(0, (time - a.time) / (b.time - a.time || 1)));
+  return a.off + (b.off - a.off) * t * t * (3 - 2 * t);
+}
+
+/** The words of a sung take, each on the sixteenth it is sung on: "49:We 51:fall", a line for each line. */
+function lyrics(song, beatAt) {
+  const file = join(masters, `${song.id}-${song.take}.words.json`);
+  if (!existsSync(file)) return '';
+  let last = -1;
+  return JSON.parse(readFileSync(file)).lines.map((line) => line.words.map(({ w, at }) => {
+    // Two words sung within a sixteenth still come one after the other.
+    last = Math.max(last + 1, Math.round(beatAt(at) * 4));
+    return `${last}:${w.replace(/[\s:"\\]/g, '')}`;
+  }).join(' ')).filter(Boolean).join('\n');
 }
 
 /** Cuts and packs one song, then charts the packed file, because that is the one that plays. */
@@ -110,10 +130,21 @@ async function pack(demo, song) {
   const cut = [...(song.start ? ['-ss', `${song.start}`] : []), ...(song.end ? ['-to', `${song.end}`] : [])];
   const level = ['-af', `volume=${gain.toFixed(2)}dB`, '-ar', '48000', '-ac', '2'];
   const { stdout } = await ffmpeg([...cut, '-i', source, ...level, '-f', 'f32le', '-']);
-  const pcm = new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + (stdout.length & ~7)));
-  const loose = await analyse(Float32Array.from({ length: pcm.length >> 2 }, (_, i) => (pcm[4 * i] + pcm[4 * i + 1] + pcm[4 * i + 2] + pcm[4 * i + 3]) / 4), { bpm: song.bpm, spread: song.spread ?? 0.02 });
+  let pcm = new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + (stdout.length & ~7)));
+  // Once is enough for most. Where the beat was hard to follow, a straighter song shows the rest.
+  const passes = [];
+  let loose;
+  let first;
+  for (let turn = 0; turn < 3; turn++) {
+    const mono = Float32Array.from({ length: pcm.length >> 2 }, (_, i) => (pcm[4 * i] + pcm[4 * i + 1] + pcm[4 * i + 2] + pcm[4 * i + 3]) / 4);
+    loose = await analyse(mono, { bpm: loose?.bpm ?? song.bpm, spread: loose ? 0.004 : song.spread ?? 0.02 });
+    first ??= worst(loose.drift);
+    if (worst(loose.drift) <= 0.003) break;
+    passes.push(loose.wander);
+    pcm = straighten(pcm, 48000, loose.wander);
+  }
   const raw = `${out}.f32`;
-  writeFileSync(raw, new Uint8Array((worst(loose.drift) > 0.003 ? straighten(pcm, 48000, loose.wander) : pcm).buffer));
+  writeFileSync(raw, new Uint8Array(pcm.buffer));
   await ffmpeg(['-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', raw, '-c:a', 'libopus', '-b:a', '96k', out]);
   rmSync(raw);
   const found = await analyse(await read(out), { bpm: loose.bpm, spread: 0.002, shift: song.shift ?? 0 });
@@ -128,13 +159,19 @@ async function pack(demo, song) {
     const sum = energy.slice(b, b + 8).reduce((s, v) => s + v, 0);
     if (sum > best) [best, preview] = [sum, b * 4];
   }
-  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(worst(loose.drift) * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)}`);
+  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(first * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)} ${found.starts}`);
   return {
     title: song.title, genre: song.genre, file: `songs/${file}`, bpm: found.bpm, offset: found.offset,
-    beats: bars * 4, root: found.root, preview: song.preview ?? preview,
+    beats: bars * 4, root: found.root, level: song.level ?? 3,
+    // Asked for in seconds, by ear, and moved to the start of its bar.
+    preview: song.preview === undefined ? preview : Math.max(0, 4 * Math.round(((song.preview - found.offset) * found.bpm) / 240)),
     hits: found.hits.slice(0, bars * 16).join(''),
     notes: found.notes.slice(0, bars * 16).map((n) => n || '.').join(''),
     energy: energy.join(''),
+    lyrics: lyrics(song, (at) => {
+      const time = passes.reduce((t, wander) => t - strayed(wander, t), at - (song.start ?? 0));
+      return ((time - found.offset) * found.bpm) / 60;
+    }),
   };
 }
 
@@ -156,6 +193,8 @@ pub struct Track {
     pub beats: u32
     /// Midi note of the key.
     pub root: u32
+    /// How hard it is to follow, 1 to 5.
+    pub level: u32
     /// A good beat to preview from.
     pub preview: u32
     /// For each sixteenth, how hard something hits: 0 nothing, 9 the most.
@@ -164,6 +203,9 @@ pub struct Track {
     pub notes: str
     /// For each bar, how much is going on: 0 to 9.
     pub energy: str
+    /// Sung words, each after the sixteenth it is sung on, as in 49:We 51:fall. One line for each line. Empty
+    /// when nobody sings.
+    pub lyrics: str
 }
 
 pub fn count() -> u64 { ${tracks.length} }
@@ -172,10 +214,11 @@ pub fn track(i: u64) -> Track {
     match i {
 ${tracks.map((t, i) => `        ${i === tracks.length - 1 ? '_' : i} => Track {
             title: ${JSON.stringify(t.title)}, genre: ${JSON.stringify(t.genre)}, file: ${JSON.stringify(t.file)}
-            bpm: ${f(t.bpm)}, offset: ${f(t.offset)}, beats: ${t.beats}, root: ${t.root}, preview: ${t.preview}
+            bpm: ${f(t.bpm)}, offset: ${f(t.offset)}, beats: ${t.beats}, root: ${t.root}, level: ${t.level}, preview: ${t.preview}
             hits: "${t.hits}"
             notes: "${t.notes}"
             energy: "${t.energy}"
+            lyrics: ${JSON.stringify(t.lyrics)}
         }`).join('\n')}
     }
 }
@@ -214,7 +257,7 @@ else if (!args[0]) {
   const old = existsSync(store) ? JSON.parse(readFileSync(store)) : [];
   const only = option('--only');
   const tracks = option('--clicks') !== null ? old : await each(songs, (s) => {
-    const kept = only && s.id !== only && old.find((t) => t.file === `songs/${s.id}.ogg`);
+    const kept = only && !only.split(',').includes(s.id) && old.find((t) => t.file === `songs/${s.id}.ogg`);
     return kept || pack(demo, s);
   });
   if (option('--clicks') !== null) await clicks(demo, tracks, option('--clicks'));

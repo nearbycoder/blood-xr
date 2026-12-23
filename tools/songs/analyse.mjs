@@ -8,6 +8,7 @@ export const RATE = 24000;
 const HOP = 120;
 const SIZE = 1024;
 const STEP = HOP / RATE;
+const COLOURS = 24;
 // Edges of the bands onsets are looked for in: kick and bass, voice and leads, snare, hats.
 const BANDS = [[30, 160], [160, 1500], [1500, 5000], [5000, 11500]];
 // How long after a hit its rise in the spectrum peaks, less half a window. Measured on music drawn at known times.
@@ -50,6 +51,15 @@ function listen(samples) {
   const power = new Float64Array(frames);
   const chroma = Array.from({ length: frames }, () => null);
   const height = new Float64Array(frames);
+  // The colour of the sound, in 24 steps from 40 Hz up: what changes when a new section begins.
+  const colour = new Float64Array(frames * COLOURS);
+  const step = new Int8Array(SIZE / 2);
+  const width = new Float64Array(COLOURS);
+  for (let k = 0; k < SIZE / 2; k++) {
+    step[k] = Math.floor((COLOURS * Math.log((k * RATE) / SIZE / 40)) / Math.log(11000 / 40));
+    if (step[k] >= 0 && step[k] < COLOURS) width[step[k]]++;
+    else step[k] = -1;
+  }
   const re = new Float64Array(SIZE);
   const im = new Float64Array(SIZE);
   // Compared with 15 ms earlier, so a rise that takes a few frames counts whole.
@@ -75,6 +85,7 @@ function listen(samples) {
         sum += Math.max(0, level - before[k]);
         before[k] = level;
         total += p;
+        if (step[k] >= 0) colour[f * COLOURS + step[k]] += level / width[step[k]];
         const hz = k * bin;
         if (notes && hz > 90 && hz < 1500) notes[(((Math.round(12 * Math.log2(hz / 440)) + 69) % 12) + 12) % 12] += Math.sqrt(p);
         // The strongest partial where tunes are, leaning upwards because basses are louder.
@@ -88,7 +99,7 @@ function listen(samples) {
     power[f] = total;
     chroma[f] = notes;
   }
-  return { frames, rise, power, chroma, height };
+  return { frames, rise, power, chroma, height, colour };
 }
 
 /** Takes away the local average, so a loud passage doesn't outvote a quiet one. */
@@ -142,7 +153,7 @@ const most = (x, time, reach) => {
  * moves the bar line by that many beats when the guess was wrong.
  */
 export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
-  const { frames, rise, power, chroma, height } = listen(samples);
+  const { frames, rise, power, chroma, height, colour } = listen(samples);
   const bands = rise.map((x) => flatten(x, 60));
   const all = new Float64Array(frames);
   for (let i = 0; i < frames; i++) all[i] = bands[0][i] * 1.2 + bands[1][i] * 0.7 + bands[2][i] + bands[3][i] * 0.6;
@@ -247,21 +258,44 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     for (let f = from; f < to; f++) sum += power[f];
     return 10 * Math.log10(sum / Math.max(1, to - from) + 1e-6);
   });
+  // Sections begin on the first beat of a bar. A beat begins one if the two bars after it sound more
+  // unlike the two before it than at any beat nearby.
+  const hues = Array.from({ length: beats }, (_, k) => {
+    const sum = new Float64Array(COLOURS);
+    const from = Math.max(0, Math.round((zero + k * beat) / STEP));
+    const to = Math.min(frames, Math.round((zero + (k + 1) * beat) / STEP));
+    for (let f = from; f < to; f++) for (let c = 0; c < COLOURS; c++) sum[c] += colour[f * COLOURS + c] / (to - from);
+    return sum;
+  });
+  const fresh = hues.map((_, k) => {
+    if (k < 8 || k > beats - 8) return 0;
+    let size = 0;
+    for (let c = 0; c < COLOURS; c++) {
+      let turn = 0;
+      for (let i = 0; i < 8; i++) turn += hues[k + i][c] - hues[k - 1 - i][c];
+      size += turn * turn;
+    }
+    return Math.sqrt(size);
+  });
+  const usual = fresh.reduce((s, v) => s + v, 0) / beats;
+  const swing = Math.sqrt(fresh.reduce((s, v) => s + (v - usual) ** 2, 0) / beats);
+  const starts = [0, 0, 0, 0];
+  fresh.forEach((v, k) => {
+    if (v > usual + 0.5 * swing && v >= Math.max(...fresh.slice(Math.max(0, k - 6), k + 7))) starts[k % 4]++;
+  });
   const bars = [0, 1, 2, 3].map((first) => {
     let change = 0;
     let low = 0;
     let snare = 0;
-    let turn = 0;
     let n = 0;
     for (let k = first; k < beats; k += 4) {
       const time = zero + k * beat;
       if (k > 0) change += 1 - tones[k].reduce((s, v, i) => s + v * tones[k - 1][i], 0);
       low += most(bands[0], time, 0.02);
       snare += most(bands[2], time + beat, 0.02) + most(bands[2], time + 3 * beat, 0.02) - most(bands[2], time, 0.02) - most(bands[2], time + 2 * beat, 0.02);
-      if (k > 0) turn += Math.max(0, Math.abs(loud[k] - loud[k - 1]) - 3);
       n++;
     }
-    return { first, change: change / n, low: low / n, snare: snare / n, turn: turn / n };
+    return { first, change: change / n, low: low / n, snare: snare / n, starts: starts[first] };
   });
   const share = (key) => {
     const list = bars.map((b) => b[key]);
@@ -269,8 +303,13 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     const size = Math.max(...list) - lo || 1;
     return (b) => (b[key] - lo) / size;
   };
-  const [change, low, snare, turn] = ['change', 'low', 'snare', 'turn'].map(share);
-  const votes = bars.map((b) => change(b) * 1.3 + low(b) * 0.7 + snare(b) * 0.5 + turn(b));
+  const [change, low, snare] = ['change', 'low', 'snare'].map(share);
+  // A song that opens right on a beat most likely opens with a bar. One that fades in says nothing.
+  const peak = power.reduce((m, v) => Math.max(m, v), 0);
+  const opens = (power.findIndex((v) => v > peak * 0.003) * STEP - zero) / beat;
+  const opening = Math.abs(opens - Math.round(opens)) < 0.12 ? ((Math.round(opens) % 4) + 4) % 4 : -1;
+  const sections = Math.max(1, starts.reduce((s, v) => s + v, 0));
+  const votes = bars.map((b) => change(b) + low(b) * 0.5 + snare(b) * 0.6 + (3 * b.starts) / sections + (b.first === opening ? 0.8 : 0));
   const first = (votes.indexOf(Math.max(...votes)) + shift) % 4;
   const ordered = [...votes].sort((a, b) => b - a);
 
@@ -316,6 +355,8 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     drift: wander.map((s) => s.off), wander,
     /** How clearly the bar line won, 0 for a tie. Under about 0.4 somebody should listen. */
     sure: ordered[0] - ordered[1],
+    /** How many sections begin on each beat of the bar. Nearly all should be on the first. */
+    starts: starts.map((_, i) => starts[(i + first) % 4]),
   };
 }
 
