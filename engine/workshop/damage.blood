@@ -1,6 +1,22 @@
-namespace crusher
+namespace bxr.workshop
+
+struct Door {
+    panel: bxr.model.Panel
+    body: bxr.phys.BodyId
+    mount: math.Vec3
+    side: f32
+    angle: f32 = 0.0
+}
+
+fn Door.pose(d: Door,at: math.Vec3,q: math.Quat,scale: math.Vec3) -> (math.Vec3, math.Quat) {
+    let hinge = v(0.0,0.0,0.448)
+    let swing = ry(-d.side*d.angle)
+    let offset = d.mount.add(hinge).sub(swing.mul_vec3(hinge))
+    (at.add(q.mul_vec3(offset.mul(scale))),q.mul(swing))
+}
 
 struct Wreck {
+    doors: Vec<Door>
     shell: bxr.model.Panel
     lid: bxr.model.Panel
     bonnet: bxr.phys.BodyId
@@ -61,13 +77,44 @@ fn wreck(mut b: Batch,mut w: bxr.World,s: Shop,mut phys: bxr.phys.Physics) -> Wr
     let spark=w.mesh(bxr.geo.icosphere(0.022,0))
     let flare=w.material(bxr.Material { shade:0,color:v(15.0,2.4,0.14) })
     let sparks=bxr.anim.Particles.new(mut w,spark,flare,168,79)
-    Wreck { shell,lid,bonnet:loose,windows,glass,shards,sparks }
+    let doors: Vec<Door> = []
+    for side in SIDES {
+        let mount = v(side*0.916,0.618,0.405)
+        let panel = bxr.geo.rounded_box(v(0.117,0.644,0.907),0.042,1)
+        bxr.model.panel_detail(mut panel,0.115,880)
+        for j in 0..3u64 {
+            panel.append(bxr.geo.rounded_box(v(0.034,0.021,0.87),0.006,1),
+                math.Transform.from_translation(v(side*0.057,-0.229+j.to_f32()*0.027,0.0)))
+        }
+        panel.append(bxr.geo.rounded_box(v(0.042,0.04,0.19),0.014,1),math.Transform.from_translation(v(side*0.075,0.23,-0.264)))
+        let shadow = bxr.model.Occlusion.new(panel.bounds())
+        shadow.add(panel)
+        shadow.finish_surface(mut panel,s.lamps,math.Transform.from_rotation_translation(turn(),pose.transform_point3(mount)))
+        let body = phys.add(bxr.phys.Body { shape:.Box { half:v(0.062,0.322,0.453) }, mass:18.0,pos:park,layer:4,hits:1,angular_damping:1.8 })
+        doors.push(Door { mount,side,body,panel:bxr.model.Panel.new(mut w,move panel,s.looks[RED]) })
+    }
+    Wreck { shell,lid,bonnet:loose,windows,glass,shards,sparks,doors }
 }
 
 fn Wreck.strike(mut d: Wreck,mut w: bxr.World,mut phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,local: math.Vec3,force: f32) {
     let point=at.add(q.mul_vec3(local))
     let dir=v(-local.x,-0.8,-local.z*0.25).normalize_or_zero()
-    let _=d.shell.press(mut w,local,1.01,dir.scale(force))
+    let hit = local.max(v(-0.89,0.62,-1.84)).min(v(0.89,1.55,1.84))
+    let _=d.shell.press(mut w,hit,1.37,dir.scale(force*1.58))
+    // A pillar buckles through the roof even when the jaw catches the glazing.
+    let shoulder = v(hit.x*0.81,1.54,std.f32.clamp(hit.z,-0.93,0.56))
+    let _=d.shell.press(mut w,shoulder,0.91,v(-hit.x*0.12,-force,0.11))
+    for door in mut d.doors {
+        if door.panel.torn || (hit.x*door.side < -0.1 && force < 0.36) { continue }
+        let contact = hit.sub(door.mount).max(v(-0.05,-0.28,-0.37)).min(v(0.05,0.28,0.37))
+        door.angle = std.f32.min(1.45,door.angle+force*3.8)
+        if door.panel.press(mut w,contact,0.81,v(-door.side*force,-force*0.35,0.12),0.51) {
+            let (p,r) = door.pose(at,q,math.Vec3.ONE)
+            phys.teleport(door.body,p,r)
+            phys.set_velocity(door.body,q.mul_vec3(v(door.side*3.95,3.2,1.87)),v(2.7,5.8*door.side,4.15))
+            w.sound(bxr.abi.SND_SLICE,p,0.77,0.64)
+        }
+    }
     d.hits+=1
     w.env.lamp=bxr.Lamp { pos:point.add(v(0.0,0.22,0.17)), reach:2.35, color:v(3.5,0.69,0.08) }
     d.sparks.burst(point,math.Vec3.Y,52,bxr.anim.Burst { spread:0.94,speed:5.25,life:0.54,size:1.13 })
@@ -79,7 +126,8 @@ fn Wreck.strike(mut d: Wreck,mut w: bxr.World,mut phys: bxr.phys.Physics,at: mat
         w.sound(bxr.abi.SND_BURST,point,0.56,1.7)
     }
     let grip=local.sub(bonnet()).max(v(-0.76,0.0,-0.45)).min(v(0.76,0.0,0.45))
-    if d.lid.press(mut w,grip,0.81,v(0.06,-force,0.09),0.73) {
+    // Draw up a ridge beside the crease, leaving daylight through the seam.
+    if d.lid.press(mut w,grip,1.04,v(0.1,force*1.35,0.09),0.83) {
         phys.teleport(d.bonnet,at.add(q.mul_vec3(bonnet())),q)
         phys.set_velocity(d.bonnet,v(-2.8,3.9,1.27),v(3.5,0.36,2.9))
         w.sound(bxr.abi.SND_SLICE,point,0.78,0.45)
@@ -91,6 +139,12 @@ fn Wreck.show(mut d: Wreck,mut w: bxr.World,phys: bxr.phys.Physics,at: math.Vec3
         w.set_pos(e,at)
         w.set_rot(e,q)
         w.set_scale(e,scale)
+    }
+    for door in d.doors {
+        let (pos,rot) = if door.panel.torn { phys.pose(door.body) } else { door.pose(at,q,scale) }
+        w.set_pos(door.panel.entity,pos)
+        w.set_rot(door.panel.entity,rot)
+        w.set_scale(door.panel.entity,if door.panel.torn { math.Vec3.ONE } else { scale })
     }
     let (p,r)=if d.lid.torn { phys.pose(d.bonnet) } else { (at.add(q.mul_vec3(bonnet().mul(scale))),q) }
     w.set_pos(d.lid.entity,p)

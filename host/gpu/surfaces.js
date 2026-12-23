@@ -62,11 +62,12 @@ fn lamp(at: vec3f, n: vec3f, v: vec3f, shine: f32) -> vec2f {
 fn flatten_out(p: vec3f) -> vec2f { return vec2f(p.x + 0.5 * p.y - 0.5 * p.z, 0.866 * (p.y + p.z)); }
 
 fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, normal: vec3f, v: vec3f) -> vec3f {
-  var q = flatten_out(local);
-  var broad = pattern(q * 0.54);
-  var fine = pattern(q * 4.6);
   let axis = abs(cross(dpdx(local), dpdy(local)));
-  let st = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z)) * 0.83;
+  let q = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z));
+  let st = q * 0.83;
+  let broad = pattern(q * 0.54);
+  let detail = 1.0 - smoothstep(0.004, 0.032, length(fwidth(q)));
+  let fine = mix(vec4f(0.5), pattern(q * 4.6), 0.18 + 0.82 * detail);
   var grit = vec3f(0.5, 0.0, 0.5);
   if (TEXTURED && textureDimensions(tex, 0).x > 1u) {
     grit = textureSampleGrad(tex, tex_sampler, vec2f(0.002, 0.0) + fract(st) * vec2f(0.496, 1.0), dpdx(st) * vec2f(0.5, 1.0), dpdy(st) * vec2f(0.5, 1.0)).rgb;
@@ -75,9 +76,9 @@ fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, n
   var pits = smoothstep(0.54, 0.8, stain);
   var scar = grit.g * material.emissive.x;
   var exposed = wear.y * (0.45 + pits);
-  var chip = smoothstep(0.68, 0.75, stain + material.params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, material.params.x * 3.0);
+  var chip = smoothstep(0.64, 0.79, stain + material.params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, material.params.x * 3.0);
   var oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + material.params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, material.params.y * 3.0);
-  var wet = smoothstep(0.52, 0.66, broad.g * 0.62 + fine.g * 0.16 + material.params.w * 0.28) * material.params.w;
+  var wet = smoothstep(0.47, 0.71, broad.g * 0.70 + fine.g * 0.08 + material.params.w * 0.28) * material.params.w;
   var base = paint;
   if (material.emissive.z > 0.0) {
     var line = (local.x + local.y + local.z) / material.emissive.z;
