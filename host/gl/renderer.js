@@ -1,183 +1,585 @@
 // WebGL2 renderer. Implements the renderer interface in docs/ARCHITECTURE.md.
+//
+// A frame is one upload of instances, one of cameras and environment, then one pass: solid draws,
+// the sky behind them, blended draws. Nothing per draw goes through a uniform; a material is a range
+// of one buffer.
 import * as abi from '../abi.js';
+import { Mesh, pointInstances } from './meshes.js';
+import { Programs } from './programs.js';
+import {
+  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_DISSOLVE, KEY_FOG, KEY_MULTIVIEW, KEY_SHADE,
+  KEY_TEXTURE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey,
+} from './shaders.js';
+import { createTarget, multiviewSupport } from './targets.js';
+import { Textures } from './textures.js';
+import { GpuTimer } from './timer.js';
 
-const VERTEX = `#version 300 es
-layout(location=0) in vec3 a_pos;
-layout(location=1) in vec3 a_normal;
-layout(location=2) in vec2 a_uv;
-layout(location=3) in vec3 i_pos;
-layout(location=4) in vec4 i_color;
-layout(location=5) in vec4 i_rot;
-layout(location=6) in vec4 i_scale;
-uniform mat4 u_viewproj;
-out vec3 v_normal;
-out vec4 v_color;
-vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
-void main() {
-  vec3 world = i_pos + turn(i_rot, a_pos * i_scale.xyz);
-  v_normal = turn(i_rot, a_normal / i_scale.xyz);
-  v_color = i_color;
-  gl_Position = u_viewproj * vec4(world, 1.0);
-}`;
+// Frames in flight. Writing to a buffer the GPU is still reading would stall or make the driver copy
+// it, so each frame writes to the one used longest ago. Orphaning one buffer would avoid the stall
+// too, but asks the browser for zeroed storage of the full size every frame.
+const RING = 3;
+/** Every WebGL2 device accepts uniform ranges at this alignment. */
+const ALIGN = 256;
+const MATERIAL_FLOATS = ALIGN / 4;
+// The two views together for multiview, then the second again where its own range may start.
+const SECOND_VIEW_AT = 256;
+const ENV_AT = 512;
+const FRAME_FLOATS = ENV_AT / 4 + ENV_FLOATS;
 
-const FRAGMENT = `#version 300 es
-precision mediump float;
-in vec3 v_normal;
-in vec4 v_color;
-uniform vec4 u_color;
-uniform vec3 u_emissive;
-uniform vec3 u_sun_dir;
-uniform vec3 u_sun_color;
-uniform vec3 u_sky;
-uniform vec3 u_ground;
-out vec4 color;
-void main() {
-  vec3 n = normalize(v_normal);
-  vec3 light = u_sun_color * max(dot(n, -u_sun_dir), 0.0) + mix(u_ground, u_sky, n.y * 0.5 + 0.5);
-  vec3 c = u_color.rgb * v_color.rgb * light + u_emissive;
-  color = vec4(pow(c / (1.0 + c), vec3(1.0 / 2.2)), u_color.a * v_color.a);
-}`;
+const SOLID = 0;
+const BLEND = 1;
+const ADDITIVE = 2;
+const DEFAULTS = { scale: 1, foveation: 0.5, samples: 4, multiview: true, depth: false };
 
-function compile(gl, type, source) {
-  const shader = gl.createShader(type);
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
-  return shader;
-}
-
-export async function createGLRenderer(canvas) {
-  const gl = canvas.getContext('webgl2', { xrCompatible: true, antialias: true, powerPreference: 'high-performance' });
+/** Resolves to null without WebGL2. `options.font` is the font atlas's URL, if it isn't the engine's own. */
+export async function createGLRenderer(canvas, options = {}) {
+  const gl = canvas.getContext('webgl2', {
+    xrCompatible: true, antialias: true, alpha: false, stencil: false, powerPreference: 'high-performance',
+  });
   if (!gl) return null;
-  return new GLRenderer(gl);
+  return new GLRenderer(gl, options);
 }
 
-class GLRenderer {
-  constructor(gl) {
+export class GLRenderer {
+  #slot = 0;
+  #count = 0;
+  #program = null;
+  #vao = null;
+  #blend = -1;
+  #cull = null;
+  #depthWrite = null;
+  #texture = null;
+  #material = -1;
+  #fog = 0;
+  #dissolve = 0;
+  #seeThrough = false;
+  #stale = true;
+  #warmed = 0;
+  #session = null;
+  #target = null;
+  #next = null;
+  #options = { ...DEFAULTS };
+
+  constructor(gl, options) {
     this.gl = gl;
     this.kind = 'webgl2';
+    this.lost = false;
+    /**
+     * Called after a lost context with the ids of textures that must be set again, because their
+     * sources have been closed. Until then their materials show a plain colour.
+     */
+    this.onTexturesLost = null;
     this.meshes = [];
-    this.materials = null;
-    const p = (this.program = gl.createProgram());
-    gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, VERTEX));
-    gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, FRAGMENT));
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-    this.u = {};
-    for (const name of ['viewproj', 'color', 'emissive', 'sun_dir', 'sun_color', 'sky', 'ground']) {
-      this.u[name] = gl.getUniformLocation(p, `u_${name}`);
-    }
-    this.instances = gl.createBuffer();
-    this.instanceBytes = 0;
-    this.viewproj = new Float32Array(16);
+    /** Draws, triangles and program switches of the last pass; `gpuMs` is 0 where it can't be measured. */
+    this.stats = { draws: 0, triangles: 0, programSwitches: 0, gpuMs: 0, compiling: 0 };
+    this.capabilities = { multiview: false, msaa: 0, foveation: false };
+    this.table = new Float32Array(abi.MAX_MATERIALS * MATERIAL_FLOATS);
+    this.keys = new Int32Array(abi.MAX_MATERIALS);
+    this.blends = new Uint8Array(abi.MAX_MATERIALS);
+    this.flags = new Uint8Array(abi.MAX_MATERIALS);
+    this.textureIds = new Int32Array(abi.MAX_MATERIALS);
+    this.frameData = new Float32Array(FRAME_FLOATS);
+    this.clear = new Float32Array(3);
+    this.textures = new Textures(gl, options.font ?? new URL('../../assets/font/atlas.png', import.meta.url).href);
+    this.#create();
+    const { canvas } = gl;
+    canvas.addEventListener('webglcontextlost', (event) => {
+      event.preventDefault();
+      this.lost = true;
+    });
+    canvas.addEventListener('webglcontextrestored', () => this.#restore());
   }
 
-  setMesh(id, verts, indices) {
+  // ── GPU objects ──────────────────────────────────────────────────────────────────────────────
+
+  #create() {
     const { gl } = this;
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
-    for (const [slot, size, at] of [[0, 3, 0], [1, 3, 12], [2, 2, 24]]) {
-      gl.enableVertexAttribArray(slot);
-      gl.vertexAttribPointer(slot, size, gl.FLOAT, false, abi.VERTEX_STRIDE * 4, at);
+    const support = multiviewSupport(gl);
+    this.capabilities.multiview = support !== null;
+    this.capabilities.msaa = gl.getParameter(gl.MAX_SAMPLES);
+    this.multiviewMsaa = support?.msaa ?? false;
+    this.baseInstance = gl.getExtension('WEBGL_draw_instanced_base_vertex_base_instance');
+    this.programs = new Programs(gl);
+    this.timer = new GpuTimer(gl);
+    this.instances = Array.from({ length: RING }, () => gl.createBuffer());
+    this.instanceBytes = new Int32Array(RING);
+    this.frames = this.instances.map(() => {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
+      gl.bufferData(gl.UNIFORM_BUFFER, FRAME_FLOATS * 4, gl.DYNAMIC_DRAW);
+      return buffer;
+    });
+    this.materialBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.materialBuffer);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.table, gl.DYNAMIC_DRAW);
+    this.empty = gl.createVertexArray();
+    this.#stale = true;
+    this.#warmed = 0;
+  }
+
+  #restore() {
+    this.#create();
+    this.textures.create(this.gl);
+    for (let id = 0; id < this.meshes.length; id++) this.meshes[id]?.create(this.gl, this.instances);
+    this.lost = false;
+    const missing = this.textures.missing();
+    if (missing.length > 0) this.onTexturesLost?.(missing);
+    if (this.#session) {
+      this.#target = this.#next = null;
+      this.#makeTarget();
     }
-    for (let slot = 3; slot < 7; slot++) {
-      gl.enableVertexAttribArray(slot);
-      gl.vertexAttribDivisor(slot, 1);
-    }
-    gl.bindVertexArray(null);
-    this.meshes[id] = { vao, count: indices.length };
+  }
+
+  setMesh(id, vertices, indices) {
+    const { gl } = this;
+    this.#vao = null;
+    (this.meshes[id] ??= new Mesh(gl, this.instances)).set(gl, vertices, indices);
   }
 
   setMaterials(table, count) {
-    this.materials = table.slice(0, count * abi.MATERIAL_STRIDE);
+    const { gl } = this;
+    this.#count = Math.min(count, abi.MAX_MATERIALS);
+    for (let i = 0; i < this.#count; i++) this.#readMaterial(table, i);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.materialBuffer);
+    // New storage, because the last frame may still be reading the old.
+    gl.bufferData(gl.UNIFORM_BUFFER, this.table, gl.DYNAMIC_DRAW);
+    this.#stale = true;
   }
+
+  #readMaterial(from, i) {
+    const src = i * abi.MATERIAL_STRIDE;
+    const at = i * MATERIAL_FLOATS;
+    const { table } = this;
+    for (let k = 0; k < abi.MATERIAL_STRIDE; k++) table[at + k] = from[src + k];
+    const shade = from[src + abi.MAT_SHADE];
+    const flags = from[src + abi.MAT_FLAGS];
+    const texture = from[src + abi.MAT_TEXTURE];
+
+    // Smoother than this and the highlight's peak leaves the range of a 16-bit float.
+    table[at + abi.MAT_ROUGHNESS] = Math.max(table[at + abi.MAT_ROUGHNESS], 0.1);
+    const p = at + abi.MAT_PARAMS;
+    if (shade === abi.SHADE_GLOW) {
+      table[p] ||= 1.8; // rim strength
+      table[p + 1] ||= 2.5; // rim sharpness
+    } else if (shade === abi.SHADE_GRID) {
+      table[p] ||= 1;
+      table[p + 1] ||= 0.02;
+      if (table[p + 3] <= table[p + 2]) table[p + 3] = table[p + 2] + 40;
+    }
+
+    const additive = (flags & abi.MATF_ADDITIVE) !== 0;
+    const coverage = shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID;
+    this.blends[i] = additive ? ADDITIVE : flags & abi.MATF_BLEND || coverage ? BLEND : SOLID;
+    this.flags[i] = coverage ? flags | abi.MATF_NO_DEPTH_WRITE : flags;
+    this.textureIds[i] = shade === abi.SHADE_TEXT ? abi.TEX_FONT : texture;
+    this.keys[i] = shade
+      | (texture ? KEY_TEXTURE : 0)
+      | (flags & abi.MATF_TWO_SIDED ? KEY_TWO_SIDED : 0)
+      | (this.blends[i] !== SOLID ? KEY_BLEND : 0)
+      | (additive ? KEY_DISSOLVE : 0);
+    if (shade === abi.SHADE_TEXT) this.textures.loadFont();
+  }
+
+  setTexture(id, source) {
+    this.#texture = null;
+    this.textures.set(id, source);
+  }
+
+  // ── Programs ─────────────────────────────────────────────────────────────────────────────────
+
+  /** Asks for every program the current materials need, for one kind of target. */
+  #compile(multiview) {
+    for (let i = 0; i < this.#count; i++) {
+      this.programs.get(normalizeKey(this.keys[i] | this.#fog | this.#dissolve | multiview));
+    }
+    this.programs.get(SHADE_SKY | multiview);
+  }
+
+  // The headset's programs compile while the page is still flat, so entering doesn't wait for them.
+  #warm() {
+    const { programs, stats } = this;
+    if (this.#stale) {
+      this.#stale = false;
+      this.#warmed = 0;
+      this.#compile(this.#target?.multiview ? KEY_MULTIVIEW : 0);
+    }
+    if (programs.waiting.length > 0) stats.compiling = programs.poll();
+    else if (this.#warmed === 0) {
+      this.#warmed = 1;
+      if (this.capabilities.multiview && this.#options.multiview) this.#compile(KEY_MULTIVIEW);
+    }
+  }
+
+  /** Resolves once everything the current materials need has compiled. */
+  async ready() {
+    this.#compile(this.#target?.multiview ? KEY_MULTIVIEW : 0);
+    await this.programs.settle(5000);
+    this.stats.compiling = this.programs.waiting.length;
+  }
+
+  // ── Frame ────────────────────────────────────────────────────────────────────────────────────
 
   /** Uploads this frame's instances once, however many views follow. */
   begin(x) {
+    if (this.lost) return;
     const { gl } = this;
-    const used = x.out[abi.OUT_INSTANCES] * abi.INSTANCE_STRIDE;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-    if (this.instanceBytes < x.inst.byteLength) {
-      this.instanceBytes = x.inst.byteLength;
-      gl.bufferData(gl.ARRAY_BUFFER, this.instanceBytes, gl.DYNAMIC_DRAW);
+    const { env } = x;
+    const fog = env[abi.ENV_FOG_START] > 0 && env[abi.ENV_FOG_END] > env[abi.ENV_FOG_START] ? KEY_FOG : 0;
+    // Where the room shows, distance fades things into it: there is no sky for them to take on.
+    this.#seeThrough = x.input[abi.IN_BLEND] !== abi.BLEND_OPAQUE;
+    const dissolve = this.#seeThrough ? KEY_DISSOLVE : 0;
+    if (fog !== this.#fog || dissolve !== this.#dissolve) {
+      this.#fog = fog;
+      this.#dissolve = dissolve;
+      this.#stale = true;
     }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, x.inst, 0, used);
+    this.#warm();
+
+    const slot = (this.#slot = (this.#slot + 1) % RING);
+    const used = Math.min(x.out[abi.OUT_INSTANCES] * abi.INSTANCE_STRIDE, x.inst.length);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances[slot]);
+    if (this.instanceBytes[slot] < x.inst.byteLength) {
+      this.instanceBytes[slot] = x.inst.byteLength;
+      gl.bufferData(gl.ARRAY_BUFFER, x.inst.byteLength, gl.DYNAMIC_DRAW);
+    }
+    if (used > 0) gl.bufferSubData(gl.ARRAY_BUFFER, 0, x.inst, 0, used);
   }
 
   /** Draws view 0 to the canvas. */
   drawFlat(x) {
-    const { canvas } = this.gl;
-    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
-    this.#draw(x, 0, { x: 0, y: 0, width: canvas.width, height: canvas.height }, true);
-  }
-
-  async bindSession(session) {
-    await this.gl.makeXRCompatible();
-    this.layer = new XRWebGLLayer(session, this.gl);
-    session.updateRenderState({ baseLayer: this.layer });
+    if (this.lost) return;
+    const { gl } = this;
+    this.#upload(x, 1, false);
+    this.timer.begin();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    this.#start();
+    this.#pass(x, 0, 0);
+    this.#finish();
   }
 
   drawXR(x, frame, pose) {
-    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, this.layer.framebuffer);
-    for (let i = 0; i < pose.views.length; i++) this.#draw(x, i, this.layer.getViewport(pose.views[i]), i === 0);
+    if (this.lost || !this.#target) return;
+    const { gl } = this;
+    // A replaced layer takes effect when the browser says so, not when it was asked for.
+    if (this.#next?.isActive(this.#session)) {
+      this.#target.dispose();
+      this.#adopt(this.#next);
+    }
+    const target = this.#target;
+    const { views } = pose;
+    const count = Math.min(views.length, 2);
+    // A timer query makes a multiview draw fail, so that path has no GPU time.
+    if (!target.multiview) this.timer.begin();
+    target.bind(pose);
+    this.#upload(x, count, target.swapped);
+    this.#start();
+    if (target.multiview) {
+      this.#pass(x, 0, KEY_MULTIVIEW);
+    } else {
+      for (let i = 0; i < count; i++) {
+        target.viewport(views[i]);
+        this.#pass(x, i, 0);
+      }
+    }
+    target.end();
+    this.#finish();
+  }
+
+  /** Writes the cameras and environment, and binds them. */
+  #upload(x, views, swapped) {
+    const { gl, frameData } = this;
+    const first = swapped && views === 2 ? 1 : 0;
+    writeView(frameData, 0, x.input, first);
+    // A lone view fills both layers, so an array target never shows a stale eye.
+    writeView(frameData, VIEW_FLOATS, x.input, views === 2 ? 1 - first : 0);
+    frameData.copyWithin(SECOND_VIEW_AT / 4, VIEW_FLOATS, VIEW_FLOATS * 2);
+    writeEnv(frameData, ENV_AT / 4, x.env, this.#fog !== 0);
+    const h = abi.ENV_SKY_HORIZON;
+    for (let i = 0; i < 3; i++) this.clear[i] = this.#seeThrough ? 0 : encode(x.env[h + i] * x.env[abi.ENV_EXPOSURE]);
+    const buffer = this.frames[this.#slot];
+    gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, frameData);
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, BLOCK_ENV, buffer, ENV_AT, ENV_FLOATS * 4);
+  }
+
+  // Other code shares this context (the page, a compositor), so a pass assumes nothing about state.
+  #start() {
+    const { gl, stats, clear } = this;
+    this.#program = this.#vao = this.#texture = this.#cull = null;
+    this.#blend = this.#material = -1;
+    stats.draws = stats.triangles = stats.programSwitches = 0;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    this.#depthWrite = true;
+    gl.colorMask(true, true, true, true);
+    gl.cullFace(gl.BACK);
+    gl.frontFace(gl.CCW);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances[this.#slot]);
+    gl.clearColor(clear[0], clear[1], clear[2], this.#seeThrough ? 0 : 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  }
+
+  #finish() {
+    this.timer.end();
+    this.stats.gpuMs = this.#target?.multiview ? 0 : this.timer.ms;
+    this.gl.bindVertexArray(null);
+  }
+
+  #pass(x, view, multiview) {
+    const { gl } = this;
+    const bytes = VIEW_FLOATS * 4;
+    gl.bindBufferRange(
+      gl.UNIFORM_BUFFER, BLOCK_VIEWS, this.frames[this.#slot], view * SECOND_VIEW_AT, multiview ? bytes * 2 : bytes,
+    );
+    const blended = this.#draws(x, false, multiview);
+    if (!this.#seeThrough) this.#sky(multiview);
+    if (blended) this.#draws(x, true, multiview);
+  }
+
+  /** Submits the solid or the blended draws. Returns whether any blended ones were seen. */
+  #draws(x, wantBlended, multiview) {
+    const { gl, stats, meshes, blends, baseInstance } = this;
+    const { draws } = x;
+    const count = x.out[abi.OUT_DRAWS];
+    const slot = this.#slot;
+    let blended = false;
+    for (let i = 0, d = 0; i < count; i++, d += abi.DRAW_STRIDE) {
+      const material = draws[d + abi.DRAW_MATERIAL];
+      if (material >= this.#count) continue;
+      if ((blends[material] !== SOLID) !== wantBlended) {
+        blended = true;
+        continue;
+      }
+      const mesh = meshes[draws[d + abi.DRAW_MESH]];
+      const n = draws[d + abi.DRAW_COUNT];
+      if (mesh === undefined || mesh.count === 0 || n === 0) continue;
+      if (material !== this.#material && !this.#useMaterial(material, multiview)) continue;
+      const vao = mesh.vaos[slot];
+      if (vao !== this.#vao) {
+        gl.bindVertexArray(vao);
+        this.#vao = vao;
+      }
+      const first = draws[d + abi.DRAW_FIRST];
+      if (baseInstance) {
+        baseInstance.drawElementsInstancedBaseVertexBaseInstanceWEBGL(gl.TRIANGLES, mesh.count, mesh.type, 0, n, 0, first);
+      } else {
+        if (mesh.firsts[slot] !== first) {
+          pointInstances(gl, first);
+          mesh.firsts[slot] = first;
+        }
+        gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, mesh.type, 0, n);
+      }
+      stats.draws++;
+      stats.triangles += (mesh.count / 3) * n;
+    }
+    return blended;
+  }
+
+  /** Binds what a material needs. False while its program is compiling or its font is missing. */
+  #useMaterial(i, multiview) {
+    const { gl } = this;
+    const shade = this.keys[i] & KEY_SHADE;
+    if (shade === abi.SHADE_TEXT && this.textures.font === null) return false;
+    // While fog's programs compile, the ones without it are better than nothing, and the reverse.
+    const key = this.keys[i] | this.#dissolve | multiview;
+    if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG)))) {
+      return false;
+    }
+    this.#material = i;
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, BLOCK_MATERIAL, this.materialBuffer, i * ALIGN, abi.MATERIAL_STRIDE * 4);
+    if (this.textureIds[i] !== 0) {
+      const texture = this.textures.get(this.textureIds[i]);
+      if (texture !== this.#texture) {
+        this.#texture = texture;
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+      }
+    }
+    const flags = this.flags[i];
+    this.#setState(this.blends[i], (flags & abi.MATF_TWO_SIDED) === 0, (flags & abi.MATF_NO_DEPTH_WRITE) === 0);
+    return true;
+  }
+
+  #useProgram(key) {
+    const program = this.programs.get(key);
+    if (program === null) return false;
+    if (program !== this.#program) {
+      this.#program = program;
+      this.gl.useProgram(program);
+      this.stats.programSwitches++;
+    }
+    return true;
+  }
+
+  #setState(blend, cull, depthWrite) {
+    const { gl } = this;
+    if (blend !== this.#blend) {
+      this.#blend = blend;
+      if (blend === SOLID) gl.disable(gl.BLEND);
+      else {
+        gl.enable(gl.BLEND);
+        // Shaders write premultiplied colour, which is also what a headset's room view expects. Added
+        // light leaves alpha alone, so in AR it brightens the room instead of hiding it.
+        if (blend === BLEND) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        else gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
+      }
+    }
+    if (cull !== this.#cull) {
+      this.#cull = cull;
+      if (cull) gl.enable(gl.CULL_FACE);
+      else gl.disable(gl.CULL_FACE);
+    }
+    if (depthWrite !== this.#depthWrite) {
+      this.#depthWrite = depthWrite;
+      gl.depthMask(depthWrite);
+    }
+  }
+
+  // Drawn at the far plane after everything solid, so it only shades what is left.
+  #sky(multiview) {
+    const { gl } = this;
+    if (!this.#useProgram(SHADE_SKY | multiview)) return;
+    this.#setState(SOLID, false, false);
+    this.#vao = this.empty;
+    this.#material = -1;
+    gl.bindVertexArray(this.empty);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ── Session ──────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Takes over an immersive session's output. `scale` multiplies the recommended resolution,
+   * `foveation` runs 0 to 1, `samples` is the MSAA count (0 for none), `multiview: false` forces
+   * two passes, `depth: true` hands our depth to the headset's compositor.
+   */
+  async bindSession(session, options = {}) {
+    if (!this.gl.getContextAttributes()?.xrCompatible) await this.gl.makeXRCompatible();
+    this.#options = { ...DEFAULTS };
+    for (const name in DEFAULTS) if (options[name] !== undefined) this.#options[name] = options[name];
+    this.#session = session;
+    this.#target = this.#next = null;
+    this.#makeTarget();
+    // Known before the first frame, so its programs can be too.
+    if (session.environmentBlendMode) this.#dissolve = session.environmentBlendMode === 'opaque' ? 0 : KEY_DISSOLVE;
+    this.#compile(this.#target.multiview ? KEY_MULTIVIEW : 0);
+    await this.programs.settle(3000);
+    return this.capabilities;
   }
 
   unbindSession() {
-    this.layer = null;
+    this.#target?.dispose();
+    this.#next?.dispose();
+    this.#session = this.#target = this.#next = null;
+    this.capabilities.multiview = multiviewSupport(this.gl) !== null;
+    this.capabilities.msaa = this.gl.getParameter(this.gl.MAX_SAMPLES);
+    this.capabilities.foveation = false;
+    this.#stale = true;
   }
 
-  #draw(x, view, viewport, clear) {
-    const { gl, u } = this;
-    const { env, draws } = x;
-    gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
-    gl.enable(gl.DEPTH_TEST);
-    gl.enable(gl.CULL_FACE);
-    if (clear) {
-      const h = abi.ENV_SKY_HORIZON;
-      const c = (v) => (v / (1 + v)) ** (1 / 2.2);
-      gl.clearColor(c(env[h]), c(env[h + 1]), c(env[h + 2]), 1);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    }
-    gl.useProgram(this.program);
-    const base = abi.IN_VIEWS + view * abi.VIEW_STRIDE;
-    multiply(this.viewproj, x.input, base + 16, base);
-    gl.uniformMatrix4fv(u.viewproj, false, this.viewproj);
-    gl.uniform3fv(u.sun_dir, env, abi.ENV_SUN_DIR, 3);
-    gl.uniform3fv(u.sun_color, env, abi.ENV_SUN_COLOR, 3);
-    gl.uniform3fv(u.sky, env, abi.ENV_SKY_TOP, 3);
-    gl.uniform3fv(u.ground, env, abi.ENV_SKY_GROUND, 3);
-    const count = x.out[abi.OUT_DRAWS];
-    for (let i = 0; i < count; i++) {
-      const d = i * abi.DRAW_STRIDE;
-      const mesh = this.meshes[draws[d + abi.DRAW_MESH]];
-      const m = draws[d + abi.DRAW_MATERIAL] * abi.MATERIAL_STRIDE;
-      gl.uniform4fv(u.color, this.materials, m + abi.MAT_COLOR, 4);
-      gl.uniform3fv(u.emissive, this.materials, m + abi.MAT_EMISSIVE, 3);
-      gl.bindVertexArray(mesh.vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.instances);
-      const stride = abi.INSTANCE_STRIDE * 4;
-      const first = draws[d + abi.DRAW_FIRST] * stride;
-      gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, first);
-      gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, true, stride, first + abi.INST_COLOR * 4);
-      gl.vertexAttribPointer(5, 4, gl.FLOAT, false, stride, first + abi.INST_ROT * 4);
-      gl.vertexAttribPointer(6, 4, gl.FLOAT, false, stride, first + abi.INST_SCALE * 4);
-      gl.drawElementsInstanced(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0, draws[d + abi.DRAW_COUNT]);
-    }
-    gl.bindVertexArray(null);
+  #makeTarget() {
+    const target = createTarget(this.gl, this.#session, this.#options);
+    if (this.#target) {
+      this.#next?.dispose();
+      this.#next = target;
+    } else this.#adopt(target);
+    target.layer.fixedFoveation = this.#options.foveation;
+  }
+
+  #adopt(target) {
+    this.#target = target;
+    this.#next = null;
+    this.capabilities.multiview = target.multiview;
+    this.capabilities.msaa = target.samples;
+    this.capabilities.foveation = typeof target.layer.fixedFoveation === 'number';
+  }
+
+  /** 0 for none, 1 for the most. Takes effect next frame, for free. */
+  get foveation() {
+    return this.#options.foveation;
+  }
+
+  set foveation(value) {
+    this.#options.foveation = Math.max(0, Math.min(1, value));
+    if (this.#target) this.#target.layer.fixedFoveation = this.#options.foveation;
+    if (this.#next) this.#next.layer.fixedFoveation = this.#options.foveation;
+  }
+
+  /**
+   * Multiplies the recommended resolution. Allocates new buffers, so expect a dropped frame. To follow
+   * load from frame to frame, call `view.requestViewportScale` before `drawXR`; that costs nothing.
+   */
+  get scale() {
+    return this.#options.scale;
+  }
+
+  set scale(value) {
+    if (value === this.#options.scale) return;
+    this.#options.scale = value;
+    if (this.#session) this.#makeTarget();
+  }
+
+  /** MSAA samples per pixel. Allocates, like `scale`. */
+  get samples() {
+    return this.#options.samples;
+  }
+
+  set samples(value) {
+    if (value === this.#options.samples) return;
+    this.#options.samples = value;
+    if (this.#session) this.#makeTarget();
   }
 }
 
-/** out = a[ai..] * b[bi..], column-major, where a and b share one array. */
-function multiply(out, m, ai, bi) {
+/** Matches `encode` in the shaders, for the clear colour. */
+function encode(v) {
+  const c = v / (1 + v);
+  return c < 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055;
+}
+
+/** Writes view `i` of a frame's input as a `View` block: view-projection, eye, and the sky's rays. */
+export function writeView(out, at, input, i) {
+  const v = abi.IN_VIEWS + i * abi.VIEW_STRIDE;
+  const p = v + 16;
   for (let c = 0; c < 4; c++) {
     for (let r = 0; r < 4; r++) {
-      let sum = 0;
-      for (let k = 0; k < 4; k++) sum += m[ai + k * 4 + r] * m[bi + c * 4 + k];
-      out[c * 4 + r] = sum;
+      out[at + c * 4 + r] = input[p + r] * input[v + c * 4] + input[p + 4 + r] * input[v + c * 4 + 1]
+        + input[p + 8 + r] * input[v + c * 4 + 2] + input[p + 12 + r] * input[v + c * 4 + 3];
     }
   }
+  const tx = input[v + 12], ty = input[v + 13], tz = input[v + 14];
+  // Half the width and height of the view at one metre, and where its centre lies.
+  const w = 1 / input[p], h = 1 / input[p + 5];
+  const cx = input[p + 8] * w, cy = input[p + 9] * h;
+  for (let k = 0; k < 3; k++) {
+    // Rows of the view matrix are the camera's axes in the world.
+    const right = input[v + k * 4], up = input[v + k * 4 + 1], back = input[v + k * 4 + 2];
+    out[at + 16 + k] = -(right * tx + up * ty + back * tz);
+    out[at + 20 + k] = right * cx + up * cy - back;
+    out[at + 24 + k] = right * w;
+    out[at + 28 + k] = up * h;
+  }
+}
+
+/** Writes the `Env` block. */
+export function writeEnv(out, at, env, foggy) {
+  const top = abi.ENV_SKY_TOP, horizon = abi.ENV_SKY_HORIZON, ground = abi.ENV_SKY_GROUND;
+  for (let k = 0; k < 3; k++) {
+    out[at + k] = -env[abi.ENV_SUN_DIR + k];
+    out[at + 4 + k] = env[abi.ENV_SUN_COLOR + k];
+    out[at + 8 + k] = env[top + k];
+    out[at + 12 + k] = env[horizon + k];
+    out[at + 16 + k] = env[ground + k];
+    // The sky fades from horizon to top quickly, so its average leans towards the top.
+    out[at + 20 + k] = env[top + k] * 0.65 + env[horizon + k] * 0.35;
+    out[at + 24 + k] = env[ground + k] * 0.8 + env[horizon + k] * 0.2;
+  }
+  out[at + 3] = env[abi.ENV_EXPOSURE];
+  out[at + 7] = env[abi.ENV_FOG_START];
+  // Zero makes a program compiled for fog draw none, so either kind can stand in for the other.
+  out[at + 11] = !foggy ? 0 : 1 / Math.max(env[abi.ENV_FOG_END] - env[abi.ENV_FOG_START], 1e-3);
 }
