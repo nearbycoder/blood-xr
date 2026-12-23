@@ -96,7 +96,11 @@ Both renderers export `create…Renderer(canvas, options)`, which resolves to `n
 
 ```js
 renderer.kind                                   // 'webgl2' | 'webgpu'
-renderer.capabilities                           // { multiview, msaa, foveation }
+renderer.capabilities                           // { multiview, msaa, foveation, textures }
+renderer.sessionFeatures                        // features openSession must require, if any
+await renderer.ready()                          // shaders compiled
+renderer.lost, renderer.stats                   // context gone; draws and triangles last frame
+renderer.scale, .foveation, .samples, .viewportScale   // may be set during a session
 renderer.setMesh(id, vertices, indices)         // copies; views die when wasm memory grows
 renderer.setMaterials(table, count)             // Float32Array, MATERIAL_STRIDE per material
 renderer.setTexture(id, source)                 // ImageBitmap, or { format, width, height, levels }
@@ -110,6 +114,13 @@ renderer.unbindSession()
 `x` is an `Experience` from `host/core.js`. Colours are linear until the last line of the fragment
 shader, where both renderers apply exposure, `c / (1 + c)` and an sRGB curve.
 
+WebGL2 is the default because it can draw both eyes in one pass. WebGPU has no multiview in WebXR
+yet, so it is an opt-in until it has been measured on a headset. A canvas can't change API: if the
+browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
+
+`IN_VIEWS` projections map depth to -1..1, because culling reads them. A WebGPU session reports
+0..1, so the session code converts.
+
 ## Host modules
 
 ```js
@@ -121,10 +132,9 @@ createXRInput(session, space)                   // { write(frame, pose, input), 
 // host/flat/controls.js
 createFlatControls(canvas)                      // { write(input, width, height, dt), dispose() }
 // host/audio/audio.js
-createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, url) }
+createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, arrayBuffer) }
 // host/assets/index.js
-await loadMesh(url)                             // { vertices, indices, radius }
-await loadTexture(url, gl)                      // a renderer.setTexture source
+createLoader({ renderer, experience, audio })   // { handle(url, kind, id), dispose() }
 ```
 
 ## Roadmap

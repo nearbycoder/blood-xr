@@ -1,0 +1,405 @@
+/// Finding which bodies are near each other, and remembering what they had between them.
+///
+/// Boxes are kept a little fat, so pairs are searched for again only when a body leaves its box. The
+/// search sorts bodies along x inside strips of z. Bodies much longer than a strip, floors and walls
+/// mostly, are tested against everything instead.
+namespace bxr.phys
+
+struct Contact {
+    /// Slots. `a` has the lower shape kind.
+    a: u32
+    b: u32
+    key: u64
+    /// The search that last saw these two near each other.
+    seen: u32
+    count: u64 = 0
+    touching: bool = false
+    /// Set while a hand holds the other body and until they part, so letting go doesn't kick it.
+    muted: bool = false
+    /// Started this step, and not reported yet.
+    began: bool = false
+    /// The manifold below may be reused while the bodies keep their relative pose.
+    settled: bool = false
+    normal: math.Vec3 = math.Vec3.Y
+    /// Each surface's point, in its own body's frame.
+    on_a: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    on_b: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    sep: [f32; 4] = [0.0; 4]
+    /// Impulses the solver starts from: along the normal at each point, then sideways and around it.
+    push: [f32; 4] = [0.0; 4]
+    drag: math.Vec3 = math.Vec3.ZERO
+    twist: f32 = 0.0
+    /// `normal` in A's frame, and B's pose in A's frame, when the points were found.
+    normal_in_a: math.Vec3 = math.Vec3.Y
+    rel_pos: math.Vec3 = math.Vec3.ZERO
+    rel_rot: math.Quat = math.Quat.IDENTITY
+}
+
+@derive(Copy)
+struct Near {
+    min: math.Vec3
+    max: math.Vec3
+    slot: u32
+    /// Not a fixed or sleeping body.
+    moving: bool
+    loose: bool
+    layer: u32
+    hits: u32
+}
+
+const STRIPS: u64 = 128
+
+struct Pairs {
+    contacts: Vec<Contact> = []
+    /// Open addressing from pair key to contact index. Zero is an empty key.
+    keys: Vec<u64> = []
+    slots: Vec<u32> = []
+    members: Vec<u32> = []
+    members_stale: bool = true
+    stale: bool = true
+    search: u32 = 0
+    near: Vec<Near> = []
+    wide: Vec<Near> = []
+    /// Slots of fixed bodies, for the check against passing through them.
+    fixed: Vec<u32> = []
+    starts: Vec<u32> = []
+    items: Vec<u32> = []
+    inv_strip: f32 = 1.0
+    /// Bodies the buffers were sized for.
+    room: u64 = 0
+}
+
+fn Pairs.reserve(mut s: Pairs, bodies: u64) {
+    s.room = bodies
+    s.contacts.reserve(bodies * 10)
+    s.members.reserve(bodies)
+    s.near.reserve(bodies)
+    s.wide.reserve(bodies)
+    s.fixed.reserve(bodies)
+    s.items.reserve(bodies * 4)
+    s.starts.reserve(STRIPS + 1)
+    if s.keys.len() < bodies * 20 { s.rehash(bodies * 20) }
+}
+
+// ── Pair table ─────────────────────────────────────────────────────────────────────────────────
+
+@inline
+fn pair_key(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+@inline
+@overflow(wrap)
+priv fn home(key: u64, mask: u64) -> u64 { ((key * 0x9e37_79b9_7f4a_7c15u64) >> 32) & mask }
+
+priv fn Pairs.rehash(mut s: Pairs, want: u64) {
+    let size: u64 = 256
+    while size < want { size = size * 2 }
+    s.keys = Vec.filled(size, 0u64)
+    s.slots = Vec.filled(size, 0u32)
+    for c in 0..s.contacts.len() {
+        let i = find(s, s.contacts[c].key)
+        s.keys[i] = s.contacts[c].key
+        s.slots[i] = c.to_u32()
+    }
+}
+
+/// Where a key is, or the empty place it would go.
+@inline
+priv fn find(s: Pairs, key: u64) -> u64 {
+    let mask = s.keys.len() - 1
+    let i = home(key, mask)
+    while s.keys[i] != 0 && s.keys[i] != key { i = (i + 1) & mask }
+    i
+}
+
+priv fn Pairs.meet(mut s: Pairs, a: u32, b: u32) {
+    let key = pair_key(a, b)
+    let i = find(s, key)
+    if s.keys[i] == key {
+        s.contacts[s.slots[i].to_u64()].seen = s.search
+        return
+    }
+    s.keys[i] = key
+    s.slots[i] = s.contacts.len().to_u32()
+    s.contacts.push(Contact { a, b, key, seen: s.search })
+    if s.contacts.len() * 2 > s.keys.len() { s.rehash(s.keys.len() * 2) }
+}
+
+/// Forgets a contact. The last one takes its index.
+fn Pairs.drop_contact(mut s: Pairs, c: u64) {
+    let mask = s.keys.len() - 1
+    let hole = find(s, s.contacts[c].key)
+    // Move later entries of the run back over the hole, so that searches still reach them.
+    let i = hole
+    loop {
+        i = (i + 1) & mask
+        let k = s.keys[i]
+        if k == 0 { break }
+        let h = home(k, mask)
+        if ((i + mask + 1 - h) & mask) >= ((i + mask + 1 - hole) & mask) {
+            s.keys[hole] = k
+            s.slots[hole] = s.slots[i]
+            hole = i
+        }
+    }
+    s.keys[hole] = 0
+    let last = s.contacts.len() - 1
+    if c != last {
+        let key = s.contacts[last].key
+        s.contacts.swap(c, last)
+        let at = find(s, key)
+        s.slots[at] = c.to_u32()
+    }
+    s.contacts.truncate(last)
+}
+
+// ── Search ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The space a body may touch this step.
+@inline
+priv fn swept(s: Solid, pos: math.Vec3, r: math.Mat3, vel: math.Vec3) -> math.Aabb {
+    let e = math.Vec3.splat(s.radius + SKIN * 0.5)
+    if s.kind == BOX {
+        e = e.add(r.x_axis.abs().scale(s.half.x)).add(r.y_axis.abs().scale(s.half.y)).add(r.z_axis.abs().scale(s.half.z))
+    } else {
+        e = e.add(r.y_axis.abs().scale(s.half.y))
+    }
+    let go = vel.scale(STEP)
+    math.Aabb {
+        min: math.Vec3 {
+            x: pos.x - e.x + (if go.x < 0.0 { go.x } else { 0.0 })
+            y: pos.y - e.y + (if go.y < 0.0 { go.y } else { 0.0 })
+            z: pos.z - e.z + (if go.z < 0.0 { go.z } else { 0.0 })
+        }
+        max: math.Vec3 {
+            x: pos.x + e.x + (if go.x > 0.0 { go.x } else { 0.0 })
+            y: pos.y + e.y + (if go.y > 0.0 { go.y } else { 0.0 })
+            z: pos.z + e.z + (if go.z > 0.0 { go.z } else { 0.0 })
+        }
+    }
+}
+
+@inline
+priv fn holds(o: math.Aabb, i: math.Aabb) -> bool {
+    o.min.x <= i.min.x && o.min.y <= i.min.y && o.min.z <= i.min.z
+        && o.max.x >= i.max.x && o.max.y >= i.max.y && o.max.z >= i.max.z
+}
+
+priv const SLACK: f32 = 0.01
+
+/// Refreshes the boxes of moving bodies and finds pairs again if any left its box.
+fn update_pairs(mut p: Physics) {
+    for i in 0..p.live.len() {
+        if !p.live[i] || p.solid[i].kind == PLANE { continue }
+        let fresh = p.fat[i].min.x > p.fat[i].max.x
+        if !fresh && !p.awake[i] && p.class[i] != HAND { continue }
+        let tight = swept(p.solid[i], p.pos[i], p.basis[i], p.vel[i])
+        if holds(p.fat[i], tight) { continue }
+        // Room for another step or two in the direction of travel.
+        let go = p.vel[i].scale(STEP)
+        let pad = math.Vec3.splat(SLACK)
+        p.fat[i] = math.Aabb {
+            min: tight.min.sub(pad).add(go.min(math.Vec3.ZERO))
+            max: tight.max.add(pad).add(go.max(math.Vec3.ZERO))
+        }
+        p.pairs.stale = true
+    }
+    if !p.pairs.stale { return }
+    p.pairs.stale = false
+    p.pairs.search = if p.pairs.search == std.u32.MAX { 1 } else { p.pairs.search + 1 }
+    gather(mut p)
+    sweep(mut p.pairs, p.solid.view_of())
+    against_wide(mut p)
+    let c: u64 = 0
+    while c < p.pairs.contacts.len() {
+        let a = p.pairs.contacts[c].a.to_u64()
+        let b = p.pairs.contacts[c].b.to_u64()
+        // Sleeping bodies keep their contacts, or a stack would wake up slack.
+        let asleep = !p.awake[a] && !p.awake[b] && p.class[a] != HAND && p.class[b] != HAND
+        if p.pairs.contacts[c].seen == p.pairs.search || asleep {
+            c += 1
+        } else {
+            p.pairs.drop_contact(c)
+        }
+    }
+}
+
+/// Sorts bodies into `near` along x, and into `wide`.
+priv fn gather(mut p: Physics) {
+    let unsorted = p.pairs.members_stale
+    if unsorted {
+        p.pairs.members.clear()
+        for i in 0..p.live.len() {
+            if p.live[i] { p.pairs.members.push(i.to_u32()) }
+        }
+        p.pairs.members_stale = false
+    }
+    // Order barely changes between searches, so insertion is nearly free. Wider gaps come first only
+    // when the list is new.
+    let gap: u64 = 1
+    if unsorted { while gap < p.pairs.members.len() / 3 { gap = gap * 3 + 1 } }
+    loop {
+        for i in gap..p.pairs.members.len() {
+            let slot = p.pairs.members[i]
+            let x = p.fat[slot.to_u64()].min.x
+            let j = i
+            while j >= gap && p.fat[p.pairs.members[j - gap].to_u64()].min.x > x {
+                p.pairs.members[j] = p.pairs.members[j - gap]
+                j -= gap
+            }
+            p.pairs.members[j] = slot
+        }
+        if gap == 1 { break }
+        gap = gap / 3
+    }
+
+    let size: f32 = 0.0
+    let loose: f32 = 0.0
+    for i in 0..p.live.len() {
+        if p.live[i] && p.class[i] == LOOSE {
+            size += p.solid[i].bound * 2.0
+            loose += 1.0
+        }
+    }
+    let strip = std.f32.max(0.05, if loose > 0.0 { size / loose * 1.5 } else { 1.0 })
+
+    p.pairs.near.clear()
+    p.pairs.wide.clear()
+    p.pairs.fixed.clear()
+    for m in 0..p.pairs.members.len() {
+        let slot = p.pairs.members[m]
+        let i = slot.to_u64()
+        let box = p.fat[i]
+        if p.class[i] == FIXED { p.pairs.fixed.push(slot) }
+        let n = Near {
+            min: box.min
+            max: box.max
+            slot
+            moving: p.awake[i] || p.class[i] == HAND
+            loose: p.class[i] == LOOSE
+            layer: p.traits[i].layer
+            hits: p.traits[i].hits
+        }
+        if p.solid[i].kind == PLANE || box.max.z - box.min.z > strip * 3.0 || box.max.x - box.min.x > strip * 12.0 {
+            p.pairs.wide.push(n)
+        } else {
+            p.pairs.near.push(n)
+        }
+    }
+    fill_strips(mut p.pairs, 1.0 / strip)
+}
+
+/// Strips repeat every `STRIPS`, so the world has no edges.
+@inline
+priv fn strip_of(z: f32, inv: f32) -> i64 {
+    std.f32.floor(bound_z(z) * inv).to_i64()
+}
+@inline
+priv fn bound_z(z: f32) -> f32 { std.f32.max(-1.0e6, std.f32.min(z, 1.0e6)) }
+@inline
+priv fn strip_index(s: i64) -> u64 { (s + 0x4000_0000).to_u64() & (STRIPS - 1) }
+
+priv fn fill_strips(mut s: Pairs, inv: f32) {
+    s.starts.clear()
+    for _ in 0..STRIPS + 1 { s.starts.push(0) }
+    let total: u64 = 0
+    for i in 0..s.near.len() {
+        let hi = strip_of(s.near[i].max.z, inv)
+        let k = strip_of(s.near[i].min.z, inv)
+        while k <= hi {
+            let at = strip_index(k)
+            s.starts[at] = s.starts[at] + 1
+            total += 1
+            k += 1
+        }
+    }
+    // Counts become the end of each strip; filling backwards turns them into starts and keeps
+    // every strip sorted along x.
+    let sum: u32 = 0
+    for k in 0..STRIPS + 1 {
+        sum += s.starts[k]
+        s.starts[k] = sum
+    }
+    s.items.clear()
+    for _ in 0..total { s.items.push(0) }
+    let i = s.near.len()
+    while i > 0 {
+        i -= 1
+        let hi = strip_of(s.near[i].max.z, inv)
+        let k = strip_of(s.near[i].min.z, inv)
+        while k <= hi {
+            let at = strip_index(k)
+            s.starts[at] = s.starts[at] - 1
+            s.items[s.starts[at].to_u64()] = i.to_u32()
+            k += 1
+        }
+    }
+    s.inv_strip = inv
+}
+
+@inline
+priv fn wants(a: Near, b: Near) -> bool {
+    (a.moving || b.moving) && (a.loose || b.loose) && (a.layer & b.hits) != 0 && (b.layer & a.hits) != 0
+}
+
+@inline
+priv fn Pairs.pair(mut s: Pairs, solids: [Solid], a: u32, b: u32) {
+    let ka = solids[a.to_u64()].kind
+    let kb = solids[b.to_u64()].kind
+    if ka < kb || (ka == kb && a < b) { s.meet(a, b) } else { s.meet(b, a) }
+}
+
+priv fn sweep(mut s: Pairs, solids: [Solid]) {
+    for k in 0..STRIPS {
+        let end = s.starts[k + 1].to_u64()
+        let i = s.starts[k].to_u64()
+        while i < end {
+            let a = s.near[s.items[i].to_u64()]
+            let j = i + 1
+            while j < end {
+                let at = s.items[j].to_u64()
+                if s.near[at].min.x > a.max.x { break }
+                j += 1
+                if s.near[at].min.z > a.max.z || s.near[at].max.z < a.min.z { continue }
+                if s.near[at].min.y > a.max.y || s.near[at].max.y < a.min.y { continue }
+                let b = s.near[at]
+                if !wants(a, b) { continue }
+                // Two bodies can share several strips. Only the first one counts.
+                let first = strip_index(strip_of(std.f32.max(a.min.z, b.min.z), s.inv_strip))
+                if first != k { continue }
+                s.pair(solids, a.slot, b.slot)
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn against_wide(mut p: Physics) {
+    for w in 0..p.pairs.wide.len() {
+        let a = p.pairs.wide[w]
+        let i = a.slot.to_u64()
+        let plane = p.solid[i].kind == PLANE
+        let up = p.basis[i].y_axis
+        let level = up.dot(p.pos[i])
+        for n in 0..p.pairs.near.len() + p.pairs.wide.len() - w - 1 {
+            let b = if n < p.pairs.near.len() { p.pairs.near[n] } else { p.pairs.wide[w + 1 + n - p.pairs.near.len()] }
+            if !wants(a, b) { continue }
+            let apart = if plane { above(b, up, level) }
+                else if p.solid[b.slot.to_u64()].kind == PLANE {
+                    let r = b.slot.to_u64()
+                    above(a, p.basis[r].y_axis, p.basis[r].y_axis.dot(p.pos[r]))
+                } else {
+                    b.min.x > a.max.x || b.max.x < a.min.x || b.min.y > a.max.y || b.max.y < a.min.y
+                        || b.min.z > a.max.z || b.max.z < a.min.z
+                }
+            if !apart { p.pairs.pair(p.solid.view_of(), a.slot, b.slot) }
+        }
+    }
+}
+
+/// Whether a box is entirely on the open side of a plane.
+@inline
+priv fn above(b: Near, up: math.Vec3, level: f32) -> bool {
+    let c = b.min.add(b.max).scale(0.5)
+    let e = b.max.sub(b.min).scale(0.5)
+    c.dot(up) - e.dot(up.abs()) > level
+}

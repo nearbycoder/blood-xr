@@ -245,7 +245,7 @@ export function createLoader({
       else if (value) await audio.load(id, value.slice(0));
       if (disposed) break;
       const mesh = kind === LOAD_MESH;
-      experience.e.bxr_loaded(experience.h, kind, id, mesh ? value.radius : 0, mesh ? value.indices.length / 3 : 0);
+      experience.loaded(kind, id, mesh ? value.radius : 0, mesh ? value.indices.length / 3 : 0);
     }
     value?.close?.();
   }

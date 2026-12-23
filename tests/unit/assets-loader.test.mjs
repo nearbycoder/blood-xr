@@ -36,7 +36,7 @@ function setup(options = {}) {
         setTexture: (id, source) => calls.push(['texture', id, source.format]),
       },
       audio: { load: async (id, bytes) => calls.push(['sound', id, Buffer.from(bytes).toString()]) },
-      experience: { h: 7n, e: { bxr_loaded: (h, kind, id, radius, triangles) => calls.push(['loaded', h, kind, id, radius, triangles]) } },
+      experience: { loaded: (kind, id, radius, triangles) => calls.push(['loaded', kind, id, radius, triangles]) },
       base,
       onProgress: (p) => p.done === p.total && done(),
       ...options,
@@ -54,8 +54,8 @@ test('a mesh asked for twice is fetched once and delivered to both ids', async (
   const mesh = await loadMesh(new URL('/ball.glb', base));
   const [vertices, triangles] = [mesh.vertices.length / 8, mesh.indices.length / 3];
   assert.deepEqual(calls, [
-    ['mesh', 3, vertices, triangles], ['loaded', 7n, LOAD_MESH, 3, mesh.radius, triangles],
-    ['mesh', 4, vertices, triangles], ['loaded', 7n, LOAD_MESH, 4, mesh.radius, triangles],
+    ['mesh', 3, vertices, triangles], ['loaded', LOAD_MESH, 3, mesh.radius, triangles],
+    ['mesh', 4, vertices, triangles], ['loaded', LOAD_MESH, 4, mesh.radius, triangles],
   ]);
   assert.deepEqual({ ...loader.progress }, { total: 1, done: 1, failed: 0 });
 });
@@ -86,7 +86,7 @@ test('a missing file leaves a placeholder and one message', async () => {
   loader.handle('http://', LOAD_SOUND, 64);
   await finished;
   assert.deepEqual(hits, ['/gone.glb']);
-  assert.deepEqual(calls.filter((c) => c[3] !== 64), [['mesh', 1, 24, 8], ['loaded', 7n, LOAD_MESH, 1, 0.1, 8]]);
+  assert.deepEqual(calls.filter((c) => c[2] !== 64), [['mesh', 1, 24, 8], ['loaded', LOAD_MESH, 1, 0.1, 8]]);
   assert.equal(messages.length, 2);
   assert.match(messages.join(), /Could not load the mesh http:.*gone\.glb: the server answered 404\. A placeholder/);
   assert.equal(loader.progress.failed, 2);

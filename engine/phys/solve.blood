@@ -1,0 +1,536 @@
+/// The contact solver: sequential impulses over substeps with soft constraints, the approach of Box2D
+/// 3 ("TGS soft"). Overlap is corrected through a damped spring, then a second pass without the
+/// spring takes back the speed it added, so stacks neither sink nor jitter.
+namespace bxr.phys
+
+/// Vectors in the hot loops use four lanes, the last one zero.
+const NIL: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+
+@inline(always)
+fn lift(v: math.Vec3) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, 0.0]) }
+@inline(always)
+fn lower(v: simd<f32, 4>) -> math.Vec3 {
+    math.Vec3 { x: std.simd.f32x4.lane(v, 0), y: std.simd.f32x4.lane(v, 1), z: std.simd.f32x4.lane(v, 2) }
+}
+@inline(always)
+priv fn times(s: f32) -> simd<f32, 4> { std.simd.f32x4.splat(s) }
+/// Adds up x, y and z: a dot product, once two vectors are multiplied.
+@inline(always)
+priv fn sum(v: simd<f32, 4>) -> f32 {
+    std.simd.f32x4.lane(v, 0) + std.simd.f32x4.lane(v, 1) + std.simd.f32x4.lane(v, 2)
+}
+
+/// A body as the solver sees it. Entry 0 stands for everything that can't move.
+@derive(Copy)
+struct Mover {
+    v: simd<f32, 4> = NIL
+    w: simd<f32, 4> = NIL
+    /// Motion since the step began. `turn` is a rotation vector.
+    move_by: simd<f32, 4> = NIL
+    turn: simd<f32, 4> = NIL
+}
+
+struct Gear {
+    slot: u32 = NO_SLOT
+    loose: bool = false
+    inv_mass: f32 = 0.0
+    inv_inertia: math.Mat3 = math.Mat3.ZERO
+    /// Speed gained per substep, and what damping leaves of it.
+    fall: simd<f32, 4> = NIL
+    keep_v: f32 = 1.0
+    keep_w: f32 = 1.0
+    /// A held body's way to the hand by the end of the step.
+    strength: f32 = 0.0
+    aim_move: simd<f32, 4> = NIL
+    aim_turn: simd<f32, 4> = NIL
+    /// How fast the hand itself moves and turns.
+    pace: f32 = 0.0
+    pace_turn: f32 = 0.0
+}
+
+/// One contact. Friction acts at the middle of its points: two directions along the surface and a
+/// twist around the normal.
+struct Joint {
+    a: u64
+    b: u64
+    contact: u64
+    first: u64
+    end: u64
+    inv_a: f32
+    inv_b: f32
+    friction: f32
+    bounce: f32
+    rate: f32
+    firm: f32
+    slack: f32
+    n: simd<f32, 4>
+    t1: simd<f32, 4>
+    t2: simd<f32, 4>
+    a1: simd<f32, 4>
+    b1: simd<f32, 4>
+    ia1: simd<f32, 4>
+    ib1: simd<f32, 4>
+    a2: simd<f32, 4>
+    b2: simd<f32, 4>
+    ia2: simd<f32, 4>
+    ib2: simd<f32, 4>
+    ian: simd<f32, 4>
+    ibn: simd<f32, 4>
+    k1: f32
+    k2: f32
+    kn: f32
+    j1: f32
+    j2: f32
+    jn: f32
+    /// Rolling resistance: a lever for the push, and the inverse of what it turns.
+    roll: f32
+    kr: f32
+}
+
+/// One contact point, along the normal.
+struct Row {
+    a: simd<f32, 4>
+    b: simd<f32, 4>
+    ia: simd<f32, 4>
+    ib: simd<f32, 4>
+    k: f32
+    sep: f32
+    push: f32
+    total: f32
+    speed: f32
+    lever: f32
+}
+
+struct Solver {
+    /// Contacts in solving order, and where each layer of height starts in it.
+    queue: Vec<u32> = []
+    layers: Vec<u32> = []
+    movers: Vec<Mover> = []
+    gears: Vec<Gear> = []
+    joints: Vec<Joint> = []
+    rows: Vec<Row> = []
+    /// Slot to mover.
+    index: Vec<u32> = []
+    calm: Vec<f32> = []
+}
+
+fn Solver.reserve(mut s: Solver, bodies: u64) {
+    s.movers.reserve(bodies + 1)
+    s.gears.reserve(bodies + 1)
+    s.joints.reserve(bodies * 6)
+    s.queue.reserve(bodies * 6)
+    s.layers.reserve(LAYERS)
+    s.rows.reserve(bodies * 24)
+    s.index.reserve(bodies)
+    s.calm.reserve(bodies)
+}
+
+/// Fastest that overlapping bodies are pushed apart, in metres per second.
+priv const PUSH_OUT: f32 = 3.0
+/// Slower hits than this don't bounce.
+priv const BOUNCE_FROM: f32 = 0.5
+/// Rolling resistance, as a share of the radius.
+priv const ROLLING: f32 = 0.015
+/// The most a hand can accelerate what it holds at full strength, in metres per second squared.
+priv const GRIP: f32 = 600.0
+priv const GRIP_TURN: f32 = 6000.0
+
+@derive(Copy)
+priv struct Soft { rate: f32, firm: f32, slack: f32 }
+
+/// A heavily damped spring at a quarter of the substep rate. Stiffer, stacks never settle; softer, tall
+/// ones buckle.
+priv fn soft(sub: f32) -> Soft {
+    let zeta: f32 = 10.0
+    let omega = 2.0 * std.f32.PI * 0.25 / sub
+    let a1 = 2.0 * zeta + sub * omega
+    let a2 = sub * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { rate: omega / a1, firm: a2 * a3, slack: a3 }
+}
+
+/// Runs the substeps and writes impulses back to the contacts.
+fn solve(mut p: Physics) {
+    let subs = std.num.max(p.substeps, 1)
+    let sub = STEP / subs.to_f32()
+    let give = soft(sub)
+    prepare(mut p, give)
+    for i in 0..subs {
+        let left = STEP - i.to_f32() * sub
+        push_bodies(mut p.solver.movers, p.solver.gears, sub, left)
+        warm(mut p.solver.movers, p.solver.joints, p.solver.rows)
+        relax(mut p.solver.movers, p.solver.gears, mut p.solver.joints, mut p.solver.rows, 1.0 / sub, true)
+        for m in mut p.solver.movers {
+            let spin = sum(m.w * m.w)
+            if spin > MAX_SPIN * MAX_SPIN { m.w = m.w * times(MAX_SPIN / std.f32.sqrt(spin)) }
+            m.move_by = m.move_by + m.v * times(sub)
+            m.turn = m.turn + m.w * times(sub)
+        }
+        relax(mut p.solver.movers, p.solver.gears, mut p.solver.joints, mut p.solver.rows, 1.0 / sub, false)
+        for r in mut p.solver.rows { r.total += r.push }
+    }
+    for j in 0..p.solver.joints.len() {
+        let c = p.solver.joints[j].contact
+        let first = p.solver.joints[j].first
+        for r in first..p.solver.joints[j].end { p.pairs.contacts[c].push[r - first] = p.solver.rows[r].push }
+        p.pairs.contacts[c].drag = lower(
+            p.solver.joints[j].t1 * times(p.solver.joints[j].j1) + p.solver.joints[j].t2 * times(p.solver.joints[j].j2),
+        )
+        p.pairs.contacts[c].twist = p.solver.joints[j].jn
+    }
+    // After the impulses are saved: next step shouldn't start from a bounce.
+    bounce(mut p.solver.movers, p.solver.joints, mut p.solver.rows)
+}
+
+priv fn prepare(mut p: Physics, give: Soft) {
+    p.solver.joints.clear()
+    p.solver.rows.clear()
+    // Contacts with fixed things go last: the ground gets the final word.
+    order(mut p)
+    for pass in 0..2u64 {
+        for o in 0..p.solver.queue.len() {
+            let c = p.solver.queue[o].to_u64()
+            let count = p.pairs.contacts[c].count
+            if count == 0 { continue }
+            let sa = p.pairs.contacts[c].a.to_u64()
+            let sb = p.pairs.contacts[c].b.to_u64()
+            let a = p.solver.index[sa].to_u64()
+            let b = p.solver.index[sb].to_u64()
+            let inv_a = p.solver.gears[a].inv_mass
+            let inv_b = p.solver.gears[b].inv_mass
+            if inv_a + inv_b == 0.0 { continue }
+            let firm = inv_a == 0.0 || inv_b == 0.0
+            if firm != (pass == 1) { continue }
+
+            let first = p.solver.rows.len()
+            let n = p.pairs.contacts[c].normal
+            let ia = p.solver.gears[a].inv_inertia
+            let ib = p.solver.gears[b].inv_inertia
+            let va = lower(p.solver.movers[a].v)
+            let wa = lower(p.solver.movers[a].w)
+            let vb = lower(p.solver.movers[b].v)
+            let wb = lower(p.solver.movers[b].w)
+            let ca = math.Vec3.ZERO
+            let cb = math.Vec3.ZERO
+            for i in 0..count {
+                let ra = out_of(p.basis[sa], p.pairs.contacts[c].on_a[i])
+                let rb = out_of(p.basis[sb], p.pairs.contacts[c].on_b[i])
+                ca = ca.add(ra)
+                cb = cb.add(rb)
+                let xa = ra.cross(n)
+                let xb = rb.cross(n)
+                let ta = out_of(ia, xa)
+                let tb = out_of(ib, xb)
+                p.solver.rows.push(Row {
+                    a: lift(xa)
+                    b: lift(xb)
+                    ia: lift(ta)
+                    ib: lift(tb)
+                    k: 1.0 / (inv_a + inv_b + xa.dot(ta) + xb.dot(tb))
+                    sep: p.pairs.contacts[c].sep[i]
+                    push: p.pairs.contacts[c].push[i]
+                    total: 0.0
+                    speed: n.dot(vb.sub(va)) + xb.dot(wb) - xa.dot(wa)
+                    lever: 0.0
+                })
+            }
+            let share = 1.0 / count.to_f32()
+            ca = ca.scale(share)
+            cb = cb.scale(share)
+            if count > 1 {
+                for i in 0..count {
+                    let ra = out_of(p.basis[sa], p.pairs.contacts[c].on_a[i])
+                    p.solver.rows[first + i].lever = ra.distance(ca)
+                }
+            }
+            let (t1, t2) = tangents(n)
+            let a1 = ca.cross(t1)
+            let b1 = cb.cross(t1)
+            let a2 = ca.cross(t2)
+            let b2 = cb.cross(t2)
+            let ia1 = out_of(ia, a1)
+            let ib1 = out_of(ib, b1)
+            let ia2 = out_of(ia, a2)
+            let ib2 = out_of(ib, b2)
+            let ian = out_of(ia, n)
+            let ibn = out_of(ib, n)
+            let around = ian.dot(n) + ibn.dot(n)
+            let drag = p.pairs.contacts[c].drag
+            // Nothing round is perfectly hard. Without this, a ball on a floor never stops.
+            let roll = ROLLING * std.f32.max(p.solid[sa].radius, p.solid[sb].radius)
+            p.solver.joints.push(Joint {
+                a, b, contact: c, first, end: first + count, inv_a, inv_b
+                friction: std.f32.sqrt(p.traits[sa].friction * p.traits[sb].friction)
+                bounce: std.f32.max(p.traits[sa].restitution, p.traits[sb].restitution)
+                rate: give.rate
+                firm: give.firm
+                slack: give.slack
+                n: lift(n)
+                t1: lift(t1)
+                t2: lift(t2)
+                a1: lift(a1)
+                b1: lift(b1)
+                ia1: lift(ia1)
+                ib1: lift(ib1)
+                a2: lift(a2)
+                b2: lift(b2)
+                ia2: lift(ia2)
+                ib2: lift(ib2)
+                ian: lift(ian)
+                ibn: lift(ibn)
+                k1: 1.0 / (inv_a + inv_b + a1.dot(ia1) + b1.dot(ib1))
+                k2: 1.0 / (inv_a + inv_b + a2.dot(ia2) + b2.dot(ib2))
+                kn: if count > 1 && around > 0.0 { 1.0 / around } else { 0.0 }
+                j1: drag.dot(t1)
+                j2: drag.dot(t2)
+                jn: if count > 1 { p.pairs.contacts[c].twist } else { 0.0 }
+                roll
+                kr: if roll > 0.0 { 3.0 / (trace(ia) + trace(ib)) } else { 0.0 }
+            })
+        }
+    }
+}
+
+priv const LAYERS: u64 = 256
+
+/// Queues contacts from the highest down. A stack solved toward the ground settles much better than
+/// one solved in any other order.
+priv fn order(mut p: Physics) {
+    p.solver.queue.clear()
+    p.solver.layers.clear()
+    for _ in 0..LAYERS { p.solver.layers.push(0) }
+    let up = p.gravity.neg().normalize_or_zero()
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for i in 0..p.live.len() {
+        if !p.awake[i] { continue }
+        let h = p.pos[i].dot(up)
+        lo = std.f32.min(lo, h)
+        hi = std.f32.max(hi, h)
+    }
+    let scale = (LAYERS - 1).to_f32() / std.f32.max(hi - lo, 0.001)
+    let total: u32 = 0
+    for c in 0..p.pairs.contacts.len() {
+        if p.pairs.contacts[c].count == 0 { continue }
+        let k = layer_of(p, c, up, hi, scale)
+        p.solver.layers[k] = p.solver.layers[k] + 1
+        p.solver.queue.push(0)
+        total += 1
+    }
+    for k in 0..LAYERS {
+        let n = p.solver.layers[LAYERS - 1 - k]
+        total -= n
+        p.solver.layers[LAYERS - 1 - k] = total
+    }
+    for c in 0..p.pairs.contacts.len() {
+        if p.pairs.contacts[c].count == 0 { continue }
+        let k = layer_of(p, c, up, hi, scale)
+        p.solver.queue[p.solver.layers[k].to_u64()] = c.to_u32()
+        p.solver.layers[k] = p.solver.layers[k] + 1
+    }
+}
+
+/// Which slice of the pile, counted from the top, a contact is in.
+@inline
+priv fn layer_of(p: Physics, c: u64, up: math.Vec3, hi: f32, scale: f32) -> u64 {
+    let a = p.pairs.contacts[c].a.to_u64()
+    let b = p.pairs.contacts[c].b.to_u64()
+    // Fixed bodies say nothing about height: a floor's centre can be anywhere.
+    let ha = if p.awake[a] { p.pos[a].dot(up) } else { std.f32.NEG_INFINITY }
+    let hb = if p.awake[b] { p.pos[b].dot(up) } else { std.f32.NEG_INFINITY }
+    let h = if ha == std.f32.NEG_INFINITY { hb } else if hb == std.f32.NEG_INFINITY { ha } else { (ha + hb) * 0.5 }
+    if h == std.f32.NEG_INFINITY { return LAYERS - 1 }
+    std.num.min(((hi - h) * scale).to_u64(), LAYERS - 1)
+}
+
+@inline
+priv fn trace(m: math.Mat3) -> f32 { m.x_axis.x + m.y_axis.y + m.z_axis.z }
+
+/// Two directions along a surface.
+@inline
+priv fn tangents(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let t = if n.x.abs() < 0.57735 { math.Vec3 { x: 0.0, y: n.z, z: -n.y } } else { math.Vec3 { x: n.y, y: -n.x, z: 0.0 } }
+    let u = t.scale(1.0 / t.length())
+    (u, n.cross(u))
+}
+
+@inline
+priv fn limit(v: math.Vec3, most: f32) -> math.Vec3 {
+    let l2 = v.length_sq()
+    if l2 > most * most { v.scale(most / std.f32.sqrt(l2)) } else { v }
+}
+
+/// Gravity and damping, and the pull of a hand on what it holds.
+priv fn push_bodies(mut movers: [Mover], gears: [Gear], sub: f32, left: f32) {
+    for i in 1..movers.len() {
+        if !gears[i].loose { continue }
+        if gears[i].strength > 0.0 {
+            pull(mut movers[i], gears[i], sub, left)
+        } else {
+            movers[i].v = (movers[i].v + gears[i].fall) * times(gears[i].keep_v)
+            movers[i].w = movers[i].w * times(gears[i].keep_w)
+        }
+    }
+}
+
+/// Steers a held body to reach the hand in `left` seconds. It never gains on the hand faster than it
+/// could still brake from.
+priv fn pull(mut m: Mover, g: Gear, sub: f32, left: f32) {
+    let v = lower(m.v)
+    let way = lower(g.aim_move - m.move_by)
+    let grip = GRIP * g.strength
+    let want = limit(way.scale(g.strength / left), g.pace + std.f32.sqrt(2.0 * grip * way.length()))
+    m.v = lift(v.add(limit(want.sub(v), grip * sub)))
+    let w = lower(m.w)
+    let round = lower(g.aim_turn - m.turn)
+    let twist = GRIP_TURN * g.strength
+    let want_w = limit(round.scale(g.strength / left), g.pace_turn + std.f32.sqrt(2.0 * twist * round.length()))
+    m.w = lift(w.add(limit(want_w.sub(w), twist * sub)))
+}
+
+/// Applies the impulses of the last substep again: they are nearly right.
+priv fn warm(mut movers: [Mover], joints: [Joint], rows: [Row]) {
+    for j in joints {
+        let wa = movers[j.a].w
+        let wb = movers[j.b].w
+        let push: f32 = 0.0
+        for r in rows[j.first..j.end] {
+            push += r.push
+            wa = wa - r.ia * times(r.push)
+            wb = wb + r.ib * times(r.push)
+        }
+        let j1 = times(j.j1)
+        let j2 = times(j.j2)
+        let jn = times(j.jn)
+        let q = j.n * times(push) + j.t1 * j1 + j.t2 * j2
+        if j.a != 0 {
+            movers[j.a].v = movers[j.a].v - q * times(j.inv_a)
+            movers[j.a].w = wa - j.ia1 * j1 - j.ia2 * j2 - j.ian * jn
+        }
+        if j.b != 0 {
+            movers[j.b].v = movers[j.b].v + q * times(j.inv_b)
+            movers[j.b].w = wb + j.ib1 * j1 + j.ib2 * j2 + j.ibn * jn
+        }
+    }
+}
+
+/// One pass over the contacts. `spring` also corrects overlap.
+priv fn relax(
+    mut movers: [Mover], gears: [Gear], mut joints: [Joint], mut rows: [Row], inv_sub: f32, spring: bool,
+) {
+    for j in mut joints {
+        let va = movers[j.a].v
+        let wa = movers[j.a].w
+        let vb = movers[j.b].v
+        let wb = movers[j.b].w
+        let inv_a = times(j.inv_a)
+        let inv_b = times(j.inv_b)
+
+        // Friction first, limited by the push found before: the push then has the last word.
+        let hold: f32 = 0.0
+        let hold_twist: f32 = 0.0
+        for r in rows[j.first..j.end] {
+            hold += r.push
+            hold_twist += r.push * r.lever
+        }
+        if hold > 0.0 || j.j1 != 0.0 || j.j2 != 0.0 {
+            if j.kn > 0.0 {
+                let most = j.friction * hold_twist
+                let want = j.jn - j.kn * sum(j.n * (wb - wa))
+                let next = std.f32.max(-most, std.f32.min(want, most))
+                let d = times(next - j.jn)
+                j.jn = next
+                wa = wa - j.ian * d
+                wb = wb + j.ibn * d
+            }
+            if j.roll > 0.0 && !spring {
+                let q = limit(lower(wa - wb).scale(j.kr), j.roll * hold)
+                wa = wa - lift(out_of(gears[j.a].inv_inertia, q))
+                wb = wb + lift(out_of(gears[j.b].inv_inertia, q))
+            }
+            let slip = vb - va
+            let n1 = j.j1 - j.k1 * sum(slip * j.t1 + j.b1 * wb - j.a1 * wa)
+            let n2 = j.j2 - j.k2 * sum(slip * j.t2 + j.b2 * wb - j.a2 * wa)
+            let most = j.friction * hold
+            let l2 = n1 * n1 + n2 * n2
+            if l2 > most * most {
+                let s = most / std.f32.sqrt(l2)
+                n1 *= s
+                n2 *= s
+            }
+            let d1 = times(n1 - j.j1)
+            let d2 = times(n2 - j.j2)
+            j.j1 = n1
+            j.j2 = n2
+            let q = j.t1 * d1 + j.t2 * d2
+            va = va - q * inv_a
+            vb = vb + q * inv_b
+            wa = wa - j.ia1 * d1 - j.ia2 * d2
+            wb = wb + j.ib1 * d1 + j.ib2 * d2
+        }
+
+        let moved = j.n * (movers[j.b].move_by - movers[j.a].move_by)
+        let turn_a = movers[j.a].turn
+        let turn_b = movers[j.b].turn
+        let na = j.n * inv_a
+        let nb = j.n * inv_b
+        for k in j.first..j.end {
+            let r = rows[k]
+            let sep = r.sep + sum(moved + r.b * turn_b - r.a * turn_a)
+            let bias: f32 = 0.0
+            let firm: f32 = 1.0
+            let slack: f32 = 0.0
+            if sep > 0.0 {
+                // Not there yet: allow exactly the speed that arrives by the end of the substep.
+                bias = sep * inv_sub
+            } else if spring {
+                bias = std.f32.max(j.rate * sep, -PUSH_OUT)
+                firm = j.firm
+                slack = j.slack
+            }
+            let speed = sum(j.n * (vb - va) + r.b * wb - r.a * wa)
+            let next = std.f32.max(r.push - r.k * firm * (speed + bias) - slack * r.push, 0.0)
+            let d = times(next - r.push)
+            rows[k].push = next
+            va = va - na * d
+            wa = wa - r.ia * d
+            vb = vb + nb * d
+            wb = wb + r.ib * d
+        }
+        if j.a != 0 {
+            movers[j.a].v = va
+            movers[j.a].w = wa
+        }
+        if j.b != 0 {
+            movers[j.b].v = vb
+            movers[j.b].w = wb
+        }
+    }
+}
+
+/// Gives back speed to points that hit hard. It comes last, from the speeds before the step, so a
+/// bounce never returns more than it took.
+priv fn bounce(mut movers: [Mover], joints: [Joint], mut rows: [Row]) {
+    for j in joints {
+        if j.bounce == 0.0 { continue }
+        for k in j.first..j.end {
+            let r = rows[k]
+            if r.speed > -BOUNCE_FROM || r.total == 0.0 { continue }
+            let ma = movers[j.a]
+            let mb = movers[j.b]
+            let speed = sum(j.n * (mb.v - ma.v) + r.b * mb.w - r.a * ma.w)
+            let next = std.f32.max(r.push - r.k * (speed + j.bounce * r.speed), 0.0)
+            let d = next - r.push
+            rows[k].push = next
+            rows[k].total = r.total + d
+            if j.a != 0 {
+                movers[j.a].v = ma.v - j.n * times(d * j.inv_a)
+                movers[j.a].w = ma.w - r.ia * times(d)
+            }
+            if j.b != 0 {
+                movers[j.b].v = mb.v + j.n * times(d * j.inv_b)
+                movers[j.b].w = mb.w + r.ib * times(d)
+            }
+        }
+    }
+}

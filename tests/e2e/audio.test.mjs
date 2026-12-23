@@ -1,0 +1,259 @@
+// The audio graph in a real browser: rendered offline and measured, then run live.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { open } from './browser.mjs';
+
+async function stage(t, script = '') {
+  const s = await open('/assets/icon.svg');
+  t.after(s.close);
+  const { page } = s;
+  const url = new URL('/audio-stage.html', page.url()).href;
+  await page.route(url, (route) => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><link rel="icon" href="data:,"><button>sound</button><script type="module">${script}</script>`,
+  }));
+  await page.goto(url);
+  // The first page asks for a favicon that isn't there.
+  s.problems = () => s.errors.filter((e) => !e.includes('404'));
+  // `evaluate` counts as a gesture, so what must happen before one has to finish by itself.
+  if (script) await page.waitForTimeout(500);
+  await page.evaluate(async () => {
+    const [{ Mixer, toBuffer }, { synthesize }, abi] = await Promise.all([
+      import('/host/audio/mixer.js'), import('/host/audio/sounds.js'), import('/host/abi.js'),
+    ]);
+    // Renders `seconds` of a mixer. `script` is a list of [when, (mixer, ctx) => …].
+    const render = async (seconds, script) => {
+      const ctx = new OfflineAudioContext(2, seconds * 48000, 48000);
+      const mixer = new Mixer(ctx);
+      for (const [when, act] of script) {
+        if (when) ctx.suspend(when).then(() => { act(mixer, ctx); ctx.resume(); });
+        else act(mixer, ctx);
+      }
+      const out = await ctx.startRendering();
+      return [out.getChannelData(0), out.getChannelData(1)];
+    };
+    const energy = (x, from, to) => {
+      let e = 0;
+      for (let i = Math.round(from * 48000); i < to * 48000; i++) e += x[i] ** 2;
+      return 10 * Math.log10(e + 1e-12);
+    };
+    const peak = (x) => x.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    const head = (yaw = 0, x = 0) => new Float32Array([x, 1.6, 0, 0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)]);
+    window.lab = { render, energy, peak, head, toBuffer, synthesize, abi };
+  });
+  return s;
+}
+
+test('audio: a full pool of loud voices stays below full scale', async (t) => {
+  const { page } = await stage(t);
+  const result = await page.evaluate(async () => {
+    const { render, peak, head, toBuffer, synthesize, abi } = window.lab;
+    const ids = [abi.SND_BURST, abi.SND_IMPACT, abi.SND_BEAT, abi.SND_SHOOT, abi.SND_FAIL, abi.SND_DROP, abi.SND_SLICE, abi.SND_CHIME, abi.SND_GRAB, abi.SND_WHOOSH];
+    const buffers = ids.map((id) => toBuffer([synthesize(id, 0)]));
+    let most = 0;
+    let started = 0;
+    const [left, right] = await render(2, [0, 0.1, 0.2, 0.3].map((when) => [when, (mixer) => {
+      mixer.listen(head(), 0);
+      for (let i = 0; i < 40; i++) started += mixer.play(ids[i % 10], buffers[i % 10], 2, 1, Math.sin(i), 1.6, Math.cos(i));
+      most = Math.max(most, mixer.active);
+    }]));
+    return { peak: Math.max(peak(left), peak(right)), finite: left.every(Number.isFinite), most, started };
+  });
+  console.log(`  peak ${(20 * Math.log10(result.peak)).toFixed(2)} dBFS with ${result.most} voices, ${result.started} started`);
+  assert.ok(result.finite && result.peak < 0.98 && result.peak > 0.3);
+  assert.equal(result.most, 32);
+  assert.ok(result.started > 32, 'voices are stolen, not refused');
+});
+
+test('audio: quiet sounds pass at their own level, and the room is small', async (t) => {
+  const { page } = await stage(t);
+  const [gain, room, tail] = await page.evaluate(async () => {
+    const { render, energy, toBuffer } = window.lab;
+    const tone = toBuffer([Float32Array.from({ length: 24000 }, (_, i) => 0.05 * Math.sin(i * 0.13) * Math.min(1, i / 500, (24000 - i) / 500))]);
+    const [music] = await render(1, [[0, (mixer, ctx) => {
+      const source = new AudioBufferSourceNode(ctx, { buffer: tone });
+      source.connect(mixer.music);
+      source.start();
+    }]]);
+    const [voice] = await render(2, [[0, (mixer) => mixer.play(1, tone, 1, 1)]]);
+    const dry = energy(tone.getChannelData(0), 0, 0.5);
+    return [energy(music, 0, 0.6) - dry, energy(voice, 0.51, 1.5) - energy(voice, 0, 0.5), energy(voice, 1.2, 1.9)];
+  });
+  assert.ok(Math.abs(gain) < 0.5, `the master chain changes level by ${gain} dB`);
+  assert.ok(room < -20 && room > -60, `the room is ${room} dB under the sound`);
+  assert.ok(tail < -100, 'and gone within a second');
+});
+
+test('audio: a short sound comes from where it is, whatever its voice did before', async (t) => {
+  const { page } = await stage(t);
+  const sides = await page.evaluate(async () => {
+    const { render, energy, head, toBuffer, synthesize, abi } = window.lab;
+    const click = toBuffer([synthesize(abi.SND_CLICK, 0)]);
+    const places = [[-1, 0], [1, 0], [-1, 0], [1, 0]];
+    const script = places.map(([x], i) => [i * 0.8, (mixer) => {
+      mixer.listen(head(), 0);
+      mixer.play(1, click, 1, 1, x, 1.6, 0);
+    }]);
+    // The same place again after turning round: it changes ears.
+    script.push([3.2, (mixer) => mixer.listen(head(Math.PI), 0)]);
+    script.push([3.6, (mixer) => mixer.play(1, click, 1, 1, 1, 1.6, 0)]);
+    // Eight metres off.
+    script.push([4.4, (mixer) => mixer.play(1, click, 1, 1, 8, 1.6, 0)]);
+    const [l, r] = await render(5.2, script);
+    return [0, 0.8, 1.6, 2.4, 3.6, 4.4].map((at) => [energy(l, at, at + 0.1), energy(r, at, at + 0.1)]);
+  });
+  const lean = sides.map(([l, r]) => r - l);
+  console.log(`  right minus left: ${lean.map((v) => v.toFixed(1))} dB`);
+  assert.ok(lean[0] < -3 && lean[1] > 3 && lean[2] < -3 && lean[3] > 3 && lean[4] < -3);
+  assert.ok(sides[5][0] < sides[4][0] - 12, 'distance quietens');
+});
+
+test('audio: stealing a voice does not click', async (t) => {
+  const { page } = await stage(t);
+  const step = await page.evaluate(async () => {
+    const { render, toBuffer } = window.lab;
+    const low = toBuffer([Float32Array.from({ length: 48000 }, (_, i) => 0.3 * Math.sin(i * 0.01) * Math.min(1, i / 2000, (48000 - i) / 2000))]);
+    const silent = toBuffer([new Float32Array(4800)]);
+    const [x] = await render(1, [
+      [0, (mixer) => { for (let i = 0; i < 32; i++) mixer.play(i, low, i ? 0.001 : 0.0009, 1); mixer.play(99, low, 1, 1); }],
+      [0.4, (mixer) => { for (let i = 0; i < 40; i++) mixer.play(200 + i, silent, 4, 1); }],
+    ]);
+    let most = 0;
+    for (let i = 2; i < x.length; i++) most = Math.max(most, Math.abs(x[i] - 2 * x[i - 1] + x[i - 2]));
+    return most;
+  });
+  // A hard cut of this 0.3 tone would bend the wave by up to 0.3 in one sample.
+  assert.ok(step < 0.004, `bends by ${step}`);
+});
+
+test('audio: silent until a gesture, then live', async (t) => {
+  const { page, problems } = await stage(t, `
+    import { createAudio } from '/host/audio/audio.js';
+    const audio = (window.audio = createAudio());
+    window.before = { played: audio.play(1, 1, 1, 0, 1, 0), resumed: await audio.resume(), context: audio.context };
+  `);
+  const before = await page.evaluate(() => window.before);
+  assert.deepEqual(before, { played: false, resumed: false, context: null });
+
+  await page.evaluate(() => {
+    document.querySelector('button').onclick = () => { window.resumed = window.audio.resume(); };
+  });
+  await page.click('button');
+  const after = await page.evaluate(async () => {
+    const { audio, lab } = window;
+    const on = await window.resumed;
+    const queued = audio.voices;
+    const input = new Float32Array(1024);
+    input.set(lab.head(), lab.abi.IN_HEAD);
+    audio.listen(input);
+    const all = [];
+    for (let id = 1; id <= 12; id++) all.push(audio.play(id, 1, 1, 0.5, 1.4, -1));
+    const bad = [audio.play(1, NaN), audio.play(1, 1, 1, NaN, 0, 0), audio.play(1, 0), audio.play(777), audio.play(64)];
+    const voices = audio.voices;
+    await audio.ready;
+
+    // A minimal WAV, loaded as a user sound.
+    const wav = new DataView(new ArrayBuffer(44 + 9600));
+    const text = (at, s) => [...s].forEach((c, i) => wav.setUint8(at + i, c.charCodeAt(0)));
+    text(0, 'RIFF'); wav.setUint32(4, 36 + 9600, true); text(8, 'WAVEfmt '); wav.setUint32(16, 16, true);
+    wav.setUint16(20, 1, true); wav.setUint16(22, 1, true); wav.setUint32(24, 48000, true);
+    wav.setUint32(28, 96000, true); wav.setUint16(32, 2, true); wav.setUint16(34, 16, true);
+    text(36, 'data'); wav.setUint32(40, 9600, true);
+    await audio.load(64, URL.createObjectURL(new Blob([wav])));
+    const loaded = audio.play(64, 1, 1, 0, 1, -1);
+    const missing = await audio.load(65, '/nope.wav').then(() => '', (e) => e.message);
+
+    audio.setVolume(0.5);
+    await audio.suspend();
+    const suspended = audio.play(1);
+    return { on, queued, all, bad, voices, loaded, missing, suspended, again: await audio.resume(), played: audio.play(1) };
+  });
+  assert.equal(after.on, true);
+  assert.equal(after.queued, 0, 'what was asked for earlier is not played late');
+  assert.ok(after.all.every(Boolean));
+  assert.deepEqual(after.bad, [false, false, false, false, false]);
+  assert.equal(after.voices, 12);
+  assert.equal(after.loaded, true);
+  assert.match(after.missing, /404/);
+  assert.deepEqual([after.suspended, after.again, after.played], [false, true, true]);
+  assert.deepEqual(problems(), []);
+});
+
+test('music: stems start on one sample, loop on the beat and can be muted', async (t) => {
+  const { page } = await stage(t);
+  const result = await page.evaluate(async () => {
+    const { Mixer } = await import('/host/audio/mixer.js');
+    const { createTrack } = await import('/host/audio/music.js');
+    // A stand-in for createAudio() on an offline context.
+    const ctx = new OfflineAudioContext(2, 48000 * 13, 48000);
+    const mixer = new Mixer(ctx);
+    const audio = { context: ctx, running: true, musicInput: mixer.music, now: () => ctx.currentTime, heard: () => ctx.currentTime };
+    const track = createTrack({ audio, bpm: 180, seed: 4 });
+    const early = track.start(0.25);
+    await track.ready;
+    for (const stem of ['bass', 'chords', 'lead']) track.mute(stem);
+    track.start(0.25);
+    const seen = [];
+    ctx.suspend(5).then(() => { seen.push(track.position()); track.mute('drums'); ctx.resume(); });
+    ctx.suspend(7).then(() => { track.mute('drums', false); ctx.resume(); });
+    ctx.suspend(12.5).then(() => { track.stop(); ctx.resume(); });
+    const x = (await ctx.startRendering()).getChannelData(0);
+    const start = x.findIndex((v) => Math.abs(v) > 0.004);
+    // The second time round is the first, one loop of samples later.
+    const lap = Math.round((32 * 60 * 48000) / track.bpm);
+    let drift = 0;
+    for (let i = start; i < start + 48000; i++) drift = Math.max(drift, Math.abs(x[i + lap] - x[i]));
+    const { energy } = window.lab;
+    return {
+      early, seen, bpm: track.bpm,
+      start: start / 48000, drift, peak: window.lab.peak(x),
+      muted: energy(x, 5.3, 6.9), back: energy(x, 7.2, 8.2), stopped: energy(x, 12.8, 13), playing: track.playing,
+    };
+  });
+  assert.equal(result.early, false);
+  assert.ok(Math.abs(result.start - 0.256) < 0.001, `heard at ${result.start}`);
+  assert.ok(result.drift < result.peak * 0.02, `the second lap is off by ${result.drift} of ${result.peak}`);
+  assert.ok(Math.abs(result.seen[0] - 4.75 * 3) < 0.01, `beat ${result.seen[0]}`);
+  assert.ok(result.muted < -70 && result.back > -10 && result.stopped < -70 && !result.playing);
+});
+
+test('music: the heard clock is smooth, latency-compensated and in step', async (t) => {
+  const { page, problems } = await stage(t);
+  await page.evaluate(async () => {
+    const { createAudio } = await import('/host/audio/audio.js');
+    const { createTrack } = await import('/host/audio/music.js');
+    window.audio = createAudio();
+    window.track = createTrack({ audio: window.audio, bpm: 120, seed: 1 });
+    document.querySelector('button').onclick = () => { window.resumed = window.audio.resume(); };
+  });
+  await page.click('button');
+  const { rows, started } = await page.evaluate(async () => {
+    const { audio, track } = window;
+    await Promise.all([window.resumed, track.ready]);
+    const started = track.start(audio.now() + 0.2);
+    const rows = [];
+    await new Promise((done) => {
+      const tick = () => {
+        rows.push([performance.now() / 1000, track.position(), audio.now() - audio.heard(), audio.context.outputLatency || audio.context.baseLatency]);
+        if (rows.length < 150) requestAnimationFrame(tick);
+        else done();
+      };
+      requestAnimationFrame(tick);
+    });
+    track.stop();
+    return { rows, started };
+  });
+  assert.equal(started, true);
+  assert.ok(rows[0][1] < 0, 'negative before the first beat');
+  let worst = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const beats = rows[i][1] - rows[i - 1][1];
+    assert.ok(beats > 0, 'never goes back');
+    worst = Math.max(worst, Math.abs(beats / 2 - (rows[i][0] - rows[i - 1][0])));
+  }
+  const lag = rows.slice(50).reduce((sum, r) => sum + r[2] - r[3], 0) / (rows.length - 50);
+  console.log(`  uneven by ${(worst * 1000).toFixed(2)} ms at most; ${(lag * 1000).toFixed(1)} ms past the output latency`);
+  assert.ok(worst < 0.004, `jumps by ${worst * 1000} ms`);
+  assert.ok(Math.abs(lag - 0.006) < 0.006, `${lag * 1000} ms`);
+  assert.deepEqual(problems(), []);
+});
