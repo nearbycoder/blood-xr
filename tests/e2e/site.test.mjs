@@ -104,7 +104,7 @@ test('what is written can be read, whatever is running behind it', async (t) => 
     for (let y = 0; y < tall - 200; y += 560) {
       await p.evaluate((to) => scrollTo(0, to), y);
       await p.waitForTimeout(500);
-      const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go):not([data-wet])')].flatMap((e) => {
+      const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
         // Where its letters are: a button's corners are not behind any.
         const range = document.createRange();
         range.selectNodeContents(e);
@@ -115,7 +115,7 @@ test('what is written can be read, whatever is running behind it', async (t) => 
         if (r.top < 90 || r.bottom > innerHeight || r.width < 4 || style.visibility === 'hidden' || !e.checkVisibility({ opacityProperty: true })) return [];
         return [{ x: r.x, y: r.y, w: r.width, h: r.height, color: style.color.match(/[\d.]+/g).map(Number), needs: parseFloat(style.fontSize) > 24 ? 3 : 4.5, text: e.textContent.trim().slice(0, 40) }];
       }));
-      await p.addStyleTag({ content: 'main *, .go { color: transparent !important; text-decoration-color: transparent !important }' }).then((tag) => tag.evaluate((e) => { e.id = 'blank'; }));
+      await p.addStyleTag({ content: 'main *, footer *, .go { color: transparent !important; text-decoration-color: transparent !important }' }).then((tag) => tag.evaluate((e) => { e.id = 'blank'; }));
       const png = (await p.screenshot()).toString('base64');
       await p.evaluate(() => document.getElementById('blank').remove());
       poor.push(...await p.evaluate(async ([src, list, where]) => {
