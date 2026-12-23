@@ -35,7 +35,7 @@ export class Session {
 
   /**
    * `on` has: `ask(session, request)`, `say(session, text)` for what it says with a change, `tell(message)`
-   * to every page, `web(session)`, `using(session, u)`, `began(session, id)`, `settings`, `goes(session, address)`, `background`, `others()` for the jobs that go on, `turn()` for a number.
+   * to every page, `web(session)`, `using(session, u)`, `began(session, id)`, `settings`, `goes(session, address)`, `background`, `turn()` for a number.
    */
   constructor({ bridge, app, exe, journal, instructions, on, web = false, job = null }) {
     Object.assign(this, { journal, web, job });
@@ -51,7 +51,7 @@ export class Session {
     this.#tools = createTools(bridge, {
       ask: (request) => on.ask(this, request), say: (text, tool) => this.#aside(text, tool), use: on.settings && ((settings) => on.settings(settings)), background: on.background?.(this),
       before: () => this.#growing.settle(), at: async () => this.#files(await this.place), here: (peer) => this.job?.here(peer),
-      by: () => this.job?.id ?? null, others: () => on.others?.() ?? [],
+      by: () => this.job?.id ?? null,
       wrote: (name, path, text, old) => {
         this.#context.wrote(name, path, text);
         const file = `demos/${name}/${path}`;

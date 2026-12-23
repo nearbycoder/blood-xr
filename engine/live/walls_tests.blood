@@ -1,0 +1,90 @@
+namespace bxr.live
+
+/// A wall, 12 by 6 m, whose front is at z = -5. In front of it and one mesh with each other: five
+/// pillars, a rail along the floor, a crate and a beam that hangs a good way off.
+fn factory() -> bxr.World {
+    let w = bxr.World.new()
+    let grey = w.material(bxr.Material { color: math.Vec3.new(0.5, 0.5, 0.5) })
+    let wall = w.mesh(bxr.geo.rounded_box(math.Vec3.new(12.0, 6.0, 0.2), 0.0, 1))
+    let e = w.spawn(wall, grey, math.Vec3.new(0.0, 3.0, -5.1))
+    w.set_name(e, "wall")
+    let m = bxr.geo.Mesh.new()
+    for i in 0..5u64 { boxed(mut m, math.Vec3.new(0.5, 5.8, 0.4), i.to_f32() * 2.5 - 5.0, 3.0, -4.6) }
+    boxed(mut m, math.Vec3.new(11.0, 0.2, 0.1), 0.0, 0.1, -4.9)
+    boxed(mut m, math.Vec3.new(0.8, 0.8, 0.8), 1.2, 0.4, -4.5)
+    boxed(mut m, math.Vec3.new(11.0, 0.3, 0.3), 0.0, 5.0, -3.0)
+    let steel = w.mesh(move m)
+    let s = w.spawn(steel, grey, math.Vec3.ZERO)
+    w.set_name(s, "steel")
+    w
+}
+
+fn boxed(mut m: bxr.geo.Mesh, size: math.Vec3, x: f32, y: f32, z: f32) {
+    m.append(bxr.geo.rounded_box(size, 0.0, 1), math.Transform.from_translation(math.Vec3.new(x, y, z)))
+}
+
+fn pointing_at(mut l: Live, mut w: bxr.World, x: f32, y: f32) -> std.json.Value {
+    ask(mut l, mut w, "{\"op\":\"pick\",\"head\":{\"from\":[$x,$y,0],\"direction\":[0,0,-1]}}")
+}
+
+test "a pillar is known to stand on the wall behind it" {
+    let w = factory()
+    let l = Live.new("[]")
+    let v = pointing_at(mut l, mut w, 2.5, 2.0)
+    let .Some(head) = v.get_view("head") else { assert false; return }
+    let .Some(on) = head.get_view("stands_on") else { assert false; return }
+    let wall = id_text(entity(w, "wall"))
+    let steel = id_text(entity(w, "steel"))
+    let text = on.encode()
+    assert text.contains("\"entity\":\"$wall\"") && text.contains("\"with\":[\"$steel\"]")
+    // The wall itself, and a crate, which is no part of it but stands before it too.
+    let bare = pointing_at(mut l, mut w, 3.7, 2.0)
+    let .Some(plain) = bare.get_view("head") else { assert false; return }
+    assert plain.get_view("stands_on") is .None && plain.encode().contains(wall)
+}
+
+test "that wall takes its pillars along in one step, and nothing else" {
+    let w = factory()
+    let l = Live.new("[]")
+    let all = triangles(w, entity(w, "steel"))
+    let request = "{\"op\":\"paint\",\"entity\":\"wall\",\"point\":[2.5,2,-5],\"with\":[\"steel\"],\"color\":\"blue\"}"
+    assert ok(ask(mut l, mut w, request))
+    // Five pillars and the rail are out of the mesh; the crate and the beam are left.
+    assert triangles(w, entity(w, "steel")) == all / 4
+    assert w.count() == 4
+    // Pointed at again, the painted pillars lead to the painted wall, which can be painted over.
+    let v = pointing_at(mut l, mut w, 2.5, 2.0)
+    let .Some(head) = v.get_view("head") else { assert false; return }
+    assert head.get_view("stands_on") is .Some(_)
+    assert ok(ask(mut l, mut w, request.replace("blue", "red")))
+    assert w.count() == 4
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\",\"steps\":2}"))
+    assert triangles(w, entity(w, "steel")) == all && w.count() == 2
+    assert ok(ask(mut l, mut w, "{\"op\":\"redo\"}"))
+    assert triangles(w, entity(w, "steel")) == all / 4
+}
+
+test "a pillar with one side painted before is painted whole with its wall" {
+    let w = factory()
+    let l = Live.new("[]")
+    let all = triangles(w, entity(w, "steel"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"steel\",\"point\":[2.5,2,-4.4],\"color\":\"red\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"wall\",\"point\":[2.5,2,-5],\"with\":[\"steel\"],\"color\":\"blue\"}"))
+    assert triangles(w, entity(w, "steel")) == all / 4
+    for p in l.patches { assert w.alive(p.e) && seen_colour(w, p.e).distance(seen_colour(w, l.patches[0].e)) < 0.01 }
+}
+
+test "a painted wall and its pillars are there again on the next visit" {
+    let w = factory()
+    let l = Live.new("[]")
+    l.begin(w)
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"wall\",\"point\":[2.5,2,-5],\"with\":[\"steel\"],\"color\":\"blue\"}"))
+    let left = triangles(w, entity(w, "steel"))
+    let v = ask(mut l, mut w, "{\"op\":\"changes\"}")
+    let .Some(changes) = v.get_view("changes") else { assert false; return }
+    let next = factory()
+    let k = Live.new("[]")
+    k.begin(next)
+    assert ok(ask(mut k, mut next, "{\"op\":\"apply\",\"changes\":${changes.encode()},\"same_code\":true}"))
+    assert triangles(next, entity(next, "steel")) == left && next.count() == w.count()
+}

@@ -355,13 +355,13 @@ test('what a job builds in the world is signed, and undo keeps to whoever it is 
   await w.bridge.say('paint this blue');
   await w.bridge.say('undo');
   const requests = () => w.bridge.edits.filter((e) => e.method === 'command').map((e) => e.params.request);
-  assert.deepEqual(requests().find((r) => r.op === 'undo'), { op: 'undo', but: ['job1'] });
+  assert.deepEqual(requests().find((r) => r.op === 'undo'), { op: 'undo', by: '' });
   w.go();
   const job = await w.job(1, 'done');
   assert.deepEqual([job.files, job.undo], [0, true]);
   assert.equal(requests().find((r) => r.do)?.by, 'job1');
   await w.bridge.say('undo');
-  assert.deepEqual(requests().at(-1), { op: 'undo' }, 'what has finished is a change like any other');
+  assert.deepEqual(requests().at(-1), { op: 'undo', by: '' }, 'what has finished has its own way back');
   assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
   assert.deepEqual(requests().at(-1), { op: 'undo', by: 'job1', steps: 64 });
   await w.job(1, 'undone');

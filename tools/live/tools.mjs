@@ -78,7 +78,7 @@ The headset stays on and this conversation goes on in the other world; what you 
 const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'scene', 'workshop', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
-- paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
+- paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. If that has "stands_on", they point at a pillar or panel of a larger wall or floor: for "that wall" take "entity", "point" and "with" from "stands_on" as they are, which paints the wall and what of it stands out. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
 - scene: build or edit the place around the viewer. Start small! {"op":"scene","size":[10,5,16],"wall":"grey concrete","lamps":[{"at":[2,3,-4],"color":"#ffa060","power":6,"shaft":true}]} makes a room with worn surfaces, haze, occlusion and reflections. Eye [0,1.6,0] faces -z. Default floor y=0. scene_plan returns current data or editable beginnings (preset factory, chapel). Omitted fields stay, arrays replace, replace:true starts over.
   size [width,height,depth], center [x,0,z] on floor, elevation (0), outline [[x,z],...], heights, roof bool, open wall indices (0 left 1 back 2 right 3 front), openings [[wall,metresAlong,width,height,sill]], vault rise, ribs and cables counts, panels pitch in metres (false for a plain wall), relief (irregular bulges in metres), setbacks (vary wall depth and height in bays, metres), windows (true or lit color), levels [{at,size}], stairs [{at,size,steps}]. wall, trim and floor are looks, wear {chips,rust,grime,scratches}, wet 0-1, plates pitch, water depth, pool {at,size,color}, fog color, far, exposure, dark:true for night (default, false for daylight). A soft key follows focus [x,y,z] (defaults to first model). Override with key {at,color,power} or false. lamps [{at,color,power,radius,reach,shape:ball/strip/box/candle/hidden,size,turn,shaft:true,glow:radius,repeat:[n,x,y,z],mirror:true}]. rain:true, effects [{kind:rain/fire/smoke/spray/sparks/shaft/glow,at,size,color,turn,count,speed}], labels [{text,at,size,turn,color}] in ASCII. Colors hex or RGB. parts and looks as in model, null to remove a part.
@@ -120,11 +120,11 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `at()` says where the experience's files are, for work in a copy of the project: `{ root, experience, copy, rebuild(name), wrote(name, path, text) }`.
  * `background` starts and steers work that goes on beside the conversation, see agents/jobs.mjs. `here(peer)` throws when what is
  * done in the world would be done in another one than was meant. `by()` is the job that is at work here, if one is: its steps in the
- * world are signed with that, and undo keeps to them. `others()` are the jobs that go on, whose steps the person's undo leaves alone.
+ * world are signed with that, and undo keeps to them.
  * `web.saw()` is called before anything that came off the web is given to it, and `web.goes(address)`
  * resolves true if it may open that address. `web.chooser()` starts something that looks at pictures in its place. `web.read` is whether it has been given any.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {}, by = () => null, others = () => [] } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {}, by = () => null } = {}) {
   const live = { root: bridge.root, rebuild: (name) => bridge.rebuild(name), wrote: (...file) => bridge.wrote(...file) };
   const place = async () => (await at()) ?? live;
   const said = [];
@@ -157,8 +157,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
 
   /** So that undo can tell whose step is whose. */
   const signed = (request) => {
-    const job = by(), going = others();
-    if (request.op === 'undo' || request.op === 'redo') return { ...request, ...(job ? { by: job } : going.length ? { but: going } : {}) };
+    const job = by();
+    if (request.op === 'undo' || request.op === 'redo') return { ...request, by: job ?? '' };
     return job ? { by: job, do: request } : request;
   };
 

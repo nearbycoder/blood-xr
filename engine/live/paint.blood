@@ -14,6 +14,8 @@ struct Patch {
     /// Where it was pointed at, in the space of `on`.
     point: math.Vec3
     triangles: Vec<u32>
+    /// If it is whole pieces and not one surface: a spot on each.
+    spots: Vec<math.Vec3>
 }
 
 /// An entity with surfaces cut out. It has a mesh to itself, as others may use the whole one.
@@ -44,9 +46,9 @@ fn Live.whole_mesh(l: Live, e: bxr.Entity, mesh: bxr.MeshId) -> bxr.MeshId {
     mesh
 }
 
-/// {"op":"paint","entity":"3:1","point":[x,y,z],"color":"blue"}
+/// {"op":"paint","entity":"3:1","point":[x,y,z],"color":"blue","with":["4:1"]}
 fn Live.paint(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
-    only(v, "paint", ["entity", "point", "color", "material"])?
+    only(v, "paint", ["entity", "point", "color", "material", "with"])?
     let given = v.get_view("entity") ?? fail Fault { text: "paint needs an \"entity\" and a \"point\" on it, which pick gives." }
     let e = l.resolve(w, given)?
     let point = vec3(v.get_view("point") ?? fail Fault { text: "paint needs a \"point\" [x, y, z] on the surface, in the world, such as the \"point\" that pick gives." }, "point")?
@@ -54,19 +56,29 @@ fn Live.paint(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
     // It was painted before, or it is all one surface.
     let done: Option<CutOut> = if l.patch_of(e) { .None } else { l.cut_out(mut w, e, point)? }
     let target = match done { .Some(c) => c.e, .None => e }
-    let fresh = match done { .Some(c) => c.fresh, .None => false }
-    let before = look(w, target)
-    let note = try { l.coat(mut w, target, v)? } catch {
-        Fault { text } => {
-            if fresh { w.despawn(target) } else { dress(mut w, target, look(w, target), before) }
-            fail Fault { text }
+    let note = l.paint_one(mut w, target, match done { .Some(c) => c.fresh, .None => false }, v, mut step)?
+    let others: Vec<bxr.Entity> = []
+    if v.get_view("with") is .Some(list) {
+        if !list.is_array() || list.len() > 8 { fail Fault { text: "\"with\" is a list of at most 8 things, such as [\"4:1\"]: what stands on this wall in them is painted too." } }
+        let wall = wall_at(w, target, point) ?? fail Fault { text: "There is no surface at that point to find what stands on it." }
+        for i in 0..list.len() {
+            let one = l.resolve(w, list.at_view(i) ?? continue)?
+            if one == target { continue }
+            if l.patch_of(one) {
+                let _ = l.paint_one(mut w, one, false, v, mut step)?
+                others.push(one)
+                continue
+            }
+            let whole = l.whole_mesh(one, w.mesh_of(one))
+            if !has_triangles(w, whole) { continue }
+            let mesh = fetch(w, whole)
+            for c in l.cut_pieces(mut w, one, mesh, whole, pieces_on(w, one, mesh, wall))? {
+                let _ = l.paint_one(mut w, c.e, c.fresh, v, mut step)?
+                others.push(c.e)
+            }
         }
+        if others.is_empty() && list.len() > 0 { note = "Nothing of what \"with\" names stands on this wall, so only the wall is painted. $note" }
     }
-    step.changes.push(if fresh {
-        Change.Spawned { e: target, look: look(w, target) }
-    } else {
-        Change.Edited { e: target, before, after: look(w, target) }
-    })
     l.mend(mut w)
 
     let o = std.json.Writer.new()
@@ -83,10 +95,27 @@ fn Live.paint(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
     o.key("entities")
     o.begin_array()
     put_row(mut o, w, target)
+    for e in others { put_row(mut o, w, e) }
     o.end_array()
     if !note.is_empty() { o.field_str("note", note) }
     o.end_object()
     o.finish()
+}
+
+priv fn Live.paint_one(mut l: Live, mut w: bxr.World, e: bxr.Entity, fresh: bool, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    let before = look(w, e)
+    let note = try { l.coat(mut w, e, v)? } catch {
+        Fault { text } => {
+            if fresh { w.despawn(e) } else { dress(mut w, e, look(w, e), before) }
+            fail Fault { text }
+        }
+    }
+    step.changes.push(if fresh {
+        Change.Spawned { e, look: look(w, e) }
+    } else {
+        Change.Edited { e, before, after: look(w, e) }
+    })
+    note
 }
 
 /// The looks of a request, as `set` has them.
@@ -134,21 +163,65 @@ fn Live.cut_out(
         }
     }
     if s.triangles.len() * 3 == mesh.indices.len() { return .None }
-    if w.count() >= bxr.MAX_INSTANCES { fail Fault { text: "The world is full: it draws at most ${bxr.MAX_INSTANCES} things." } }
+    let count = s.triangles.len()
+    let fresh = l.take_off(mut w, e, mesh, whole, Patch { on: e, e, point: local, triangles: s.triangles, spots: [] })?
+    .Some(CutOut { e: fresh, area: s.area, triangles: count, fresh: true })
+}
 
-    let id = w.mesh(piece(mesh, s.triangles))
+/// Makes an entity of the triangles of `p`, which is an entity's mesh in part.
+priv fn Live.take_off(mut l: Live, mut w: bxr.World, e: bxr.Entity, mesh: bxr.geo.Mesh, whole: bxr.MeshId, p: Patch) -> bxr.Entity fails { Fault } {
+    if w.count() >= bxr.MAX_INSTANCES { fail Fault { text: "The world is full: it draws at most ${bxr.MAX_INSTANCES} things." } }
+    let id = w.mesh(piece(mesh, p.triangles))
     w.name_mesh(id, "painted surface")
     let fresh = w.spawn(id, w.material_of(e), math.Vec3.ZERO)
     w.set_color(fresh, w.color(e))
     w.set_param(fresh, w.param(e))
     w.set_pickable(fresh, w.pickable(e))
     w.set_parent(fresh, .Some(e))
-    let count = s.triangles.len()
-    l.patches.push(Patch { on: e, e: fresh, point: local, triangles: s.triangles })
+    l.patches.push(Patch { on: e, e: fresh, point: p.point, triangles: p.triangles.clone(), spots: p.spots.clone() })
     let known = false
     for c in l.cuts { if c.on == e { known = true } }
     if !known { l.cuts.push(Cut { on: e, whole, own: whole, out: 0 }) }
-    .Some(CutOut { e: fresh, area: s.area, triangles: count, fresh: true })
+    fresh
+}
+
+/// Makes whole pieces of `e` one entity. Where some of them were painted before, those come too.
+fn Live.cut_pieces(mut l: Live, mut w: bxr.World, e: bxr.Entity, mesh: bxr.geo.Mesh, whole: bxr.MeshId, p: Pieces) -> Vec<CutOut> fails { Fault } {
+    let out: Vec<CutOut> = []
+    if p.triangles.is_empty() { return out }
+    let n = mesh.indices.len() / 3
+    if p.triangles.len() == n && !l.painted(w, e) {
+        out.push(CutOut { e, area: p.area, triangles: n, fresh: false })
+        return out
+    }
+    let wanted: Vec<bool> = Vec.filled(n, false)
+    for t in p.triangles { wanted[t.to_u64()] = true }
+    for q in l.patches {
+        if q.on != e || !w.alive(q.e) { continue }
+        let some = false
+        for t in q.triangles { if wanted[t.to_u64()] { some = true; wanted[t.to_u64()] = false } }
+        if some { out.push(CutOut { e: q.e, area: 0.0, triangles: q.triangles.len(), fresh: false }) }
+    }
+    let rest: Vec<u32> = []
+    for t in p.triangles { if wanted[t.to_u64()] { rest.push(t) } }
+    if rest.is_empty() { return out }
+    let count = rest.len()
+    let fresh = l.take_off(mut w, e, mesh, whole, Patch { on: e, e, point: p.spots[0], triangles: move rest, spots: p.spots.clone() })?
+    out.push(CutOut { e: fresh, area: p.area, triangles: count, fresh: true })
+    out
+}
+
+/// The surface at `local`, or the pieces at `spots`, of `e` as an entity: what a patch was, once more.
+fn Live.cut_again(mut l: Live, mut w: bxr.World, e: bxr.Entity, local: math.Vec3, spots: [math.Vec3]) -> Option<bxr.Entity> fails { Fault } {
+    if spots.len() == 0 {
+        let c = l.cut_out(mut w, e, in_world(w, e, local))? ?? return .None
+        return .Some(c.e)
+    }
+    let whole = l.whole_mesh(e, w.mesh_of(e))
+    if !has_triangles(w, whole) { return .None }
+    let mesh = fetch(w, whole)
+    for c in l.cut_pieces(mut w, e, mesh, whole, pieces_at(mesh, spots, w.world_scale(e)))? { if c.fresh { return .Some(c.e) } }
+    .None
 }
 
 /// A white material shows its picture's colours and has none of its own to change. Shades after the

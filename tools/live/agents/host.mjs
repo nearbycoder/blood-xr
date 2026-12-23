@@ -93,7 +93,7 @@ export class Host extends EventEmitter {
         goes: (session, to) => this.#goes(session, to), web: (session) => this.#sawWeb(session),
         using: (session, u) => { if (session === this.#main) this.#uses(u); },
         began: (session, id) => { if (session.job) session.job.conversation = id; },
-        ...(job ? {} : { settings: (settings) => this.#settings(settings), others: () => this.#jobs.list.filter((j) => j.live).map((j) => j.id), background: (session) => this.#background(session), hands: () => !this.#single }),
+        ...(job ? {} : { settings: (settings) => this.#settings(settings), background: (session) => this.#background(session), hands: () => !this.#single }),
       },
     });
   }

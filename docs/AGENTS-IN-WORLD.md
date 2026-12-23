@@ -166,7 +166,7 @@ New code never comes in the middle of a round. If the world says that one is goi
 
 A job says one sentence when it is finished. If you are in another world, or the headset lies on the table, it waits until you are back, and so does a request for permission.
 
-A job can also build in the world itself, such as a large model. Those steps are its own. **Undo** passes over them while the job goes on, and taking the job back takes back all of them, as long as no later change stands on them and no new code has come in since.
+A job can also build in the world itself, such as a large model. Those steps are its own. **Undo** always passes over them, also when the job is done. Taking the job back in the list takes back all of them, as long as no later change stands on them and no new code has come in since.
 
 Builds and commands of a job run at a low priority. A job asks for what it may do like any other turn, and if the conversation it comes from had read the web, it asks about everything outside the world too. After a restart of the server it goes on where it was, as far as its app can.
 

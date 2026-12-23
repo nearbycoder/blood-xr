@@ -1,0 +1,164 @@
+/// A wall with its pillars is one wall to whoever looks at it, and several meshes to the world. This
+/// finds the wall from a pillar, and the pillars from the wall.
+namespace bxr.live
+
+/// Smaller things are pointed at whole, so what they consist of is of no interest here. In metres.
+const SCENERY: f32 = 4.0
+/// Meshes with more triangles take too long to look through while somebody waits.
+const LOOKED_THROUGH: u64 = 60_000
+/// How far the front of what stands against a wall can be from it, and how far its back.
+const STANDS_OUT: f32 = 1.2
+const AGAINST: f32 = 0.5
+/// How much of the wall's height or width a piece has to cover to be a part of it. A crate isn't.
+const PART: f32 = 0.25
+/// A wall has this many times the area of the piece in front of it.
+const LARGER: f32 = 4.0
+
+/// Something flat, in the world.
+@derive(Copy)
+struct Wall {
+    e: bxr.Entity
+    point: math.Vec3
+    area: f32
+    /// Out of the wall, and two directions along it.
+    out: math.Vec3
+    side: math.Vec3
+    up: math.Vec3
+    /// What it covers along `side` and `up`, counted from `point`.
+    low: math.Vec2
+    high: math.Vec2
+}
+
+/// What hangs together in a mesh and stands on a wall.
+struct Pieces {
+    triangles: Vec<u32>
+    /// A spot on each, in the space of the mesh, to find it again by.
+    spots: Vec<math.Vec3>
+    area: f32
+}
+
+fn is_scenery(w: bxr.World, e: bxr.Entity) -> bool {
+    let id = w.mesh_of(e)
+    let info: [u32; 4] = [0; 4]
+    w.mesh_info(id.raw, mut info)
+    if info[1] == 0 || info[1].to_u64() / 3 > LOOKED_THROUGH { return false }
+    if (w.material_at(w.material_of(e)).flags & (bxr.abi.MATF_TUBE | bxr.abi.MATF_MORPH)) != 0 { return false }
+    let (lo, hi) = w.mesh_bounds(id)
+    hi.sub(lo).mul(w.world_scale(e)).length() > SCENERY
+}
+
+/// A point of the world as the mesh of `e` has it. None if `e` is flattened to nothing.
+fn inward(w: bxr.World, e: bxr.Entity, p: math.Vec3) -> Option<math.Vec3> {
+    let s = w.world_scale(e)
+    if s.x.abs() < 0.000001 || s.y.abs() < 0.000001 || s.z.abs() < 0.000001 { return .None }
+    .Some(w.world_rot(e).conjugate().mul_vec3(p.sub(w.world_pos(e))).div(s))
+}
+
+/// A point of the mesh of `e`, in the world.
+fn in_world(w: bxr.World, e: bxr.Entity, p: math.Vec3) -> math.Vec3 {
+    w.world_pos(e).add(w.world_rot(e).mul_vec3(p.mul(w.world_scale(e))))
+}
+
+/// The surface of `e` at `point`.
+fn wall_at(w: bxr.World, e: bxr.Entity, point: math.Vec3) -> Option<Wall> {
+    let local = inward(w, e, point) ?? return .None
+    let m = fetch(w, w.mesh_of(e))
+    let size = w.world_scale(e)
+    let s = surface_at(m, local, size) ?? return .None
+    if s.away > OFF { return .None }
+    let turn = w.world_rot(e)
+    let way: f32 = if size.x * size.y * size.z < 0.0 { -1.0 } else { 1.0 }
+    let t = s.triangles[0].to_u64() * 3
+    let a = corner(m, m.indices[t].to_u64()).mul(size)
+    let across = corner(m, m.indices[t + 1].to_u64()).mul(size).sub(a).cross(corner(m, m.indices[t + 2].to_u64()).mul(size).sub(a))
+    let out = turn.mul_vec3(across.scale(way)).try_normalize() ?? return .None
+    let side = (if out.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y.cross(out) }).sub(out.scale(if out.y.abs() > 0.9 { out.x } else { 0.0 })).try_normalize() ?? return .None
+    let up = out.cross(side)
+    let f = Wall { e, point, area: s.area, out, side, up, low: math.Vec2.ZERO, high: math.Vec2.ZERO }
+    for t in s.triangles {
+        for k in 0..3u64 {
+            let p = in_world(w, e, corner(m, m.indices[t.to_u64() * 3 + k].to_u64())).sub(point)
+            let (x, y) = (p.dot(f.side), p.dot(f.up))
+            f.low = math.Vec2.new(std.f32.min(f.low.x, x), std.f32.min(f.low.y, y))
+            f.high = math.Vec2.new(std.f32.max(f.high.x, x), std.f32.max(f.high.y, y))
+        }
+    }
+    .Some(f)
+}
+
+/// The far larger surface close behind the one at `h`, if that is a small piece in front of a wall or
+/// on a floor.
+fn behind(w: bxr.World, h: Hit, point: math.Vec3) -> Option<Wall> {
+    let front = wall_at(w, h.e, point) ?? return .None
+    let gone: f32 = 0.0
+    for _ in 0..12u64 {
+        gone += 0.003
+        let from = point.sub(front.out.scale(gone))
+        let (next, _) = cast(w, Ray { from, dir: front.out.neg() }, STANDS_OUT - gone)
+        let n = next ?? return .None
+        gone += n.away
+        if !n.exact || !is_scenery(w, n.e) { continue }
+        let wall = wall_at(w, n.e, point.sub(front.out.scale(gone))) ?? continue
+        if wall.out.dot(front.out) > 0.97 && wall.area > front.area * LARGER { return .Some(wall) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Reach { near: f32, far: f32, low: math.Vec2, high: math.Vec2, spot: u32, stands: bool }
+
+/// What stands on `f` of the mesh `m` that belongs to `e`.
+fn pieces_on(w: bxr.World, e: bxr.Entity, m: bxr.geo.Mesh, f: Wall) -> Pieces {
+    let shape = shape_of(m, w.world_scale(e))
+    let of = bodies(shape)
+    let inf = std.f32.INFINITY
+    let none = Reach { near: inf, far: -inf, low: math.Vec2.new(inf, inf), high: math.Vec2.new(-inf, -inf), spot: std.u32.MAX, stands: false }
+    let all: Vec<Reach> = Vec.filled(of.len(), none)
+    for t in 0..of.len() {
+        if shape.area[t] == 0.0 { continue }
+        let b = all[of[t].to_u64()]
+        if b.spot == std.u32.MAX { b.spot = t.to_u32() }
+        for k in 0..3u64 {
+            let p = in_world(w, e, corner(m, m.indices[t * 3 + k].to_u64())).sub(f.point)
+            let (d, x, y) = (p.dot(f.out), p.dot(f.side), p.dot(f.up))
+            b.near = std.f32.min(b.near, d)
+            b.far = std.f32.max(b.far, d)
+            b.low = math.Vec2.new(std.f32.min(b.low.x, x), std.f32.min(b.low.y, y))
+            b.high = math.Vec2.new(std.f32.max(b.high.x, x), std.f32.max(b.high.y, y))
+        }
+        all[of[t].to_u64()] = b
+    }
+    let wide = f.high.x - f.low.x
+    let tall = f.high.y - f.low.y
+    for i in 0..all.len() {
+        let b = all[i]
+        if b.spot == std.u32.MAX { continue }
+        let x = (b.low.x + b.high.x) * 0.5
+        let y = (b.low.y + b.high.y) * 0.5
+        all[i].stands = b.near.abs() < AGAINST && b.far > 0.005 && b.far < STANDS_OUT
+            && x > f.low.x && x < f.high.x && y > f.low.y && y < f.high.y
+            && (b.high.x - b.low.x > wide * PART || b.high.y - b.low.y > tall * PART)
+    }
+    let out = Pieces { triangles: [], spots: [], area: 0.0 }
+    for i in 0..all.len() { if all[i].stands { out.spots.push(middle(m, all[i].spot)) } }
+    for t in 0..of.len() { if all[of[t].to_u64()].stands { out.triangles.push(t.to_u32()); out.area += shape.area[t] } }
+    out
+}
+
+/// The pieces of `m` that have these spots on them.
+fn pieces_at(m: bxr.geo.Mesh, spots: [math.Vec3], size: math.Vec3) -> Pieces {
+    let shape = shape_of(m, size)
+    let of = bodies(shape)
+    let wanted: Vec<bool> = Vec.filled(of.len(), false)
+    let out = Pieces { triangles: [], spots: [], area: 0.0 }
+    for s in spots {
+        if nearest(shape, s.mul(size)) is .Some(n) { if n.1 < OFF { wanted[of[n.0].to_u64()] = true; out.spots.push(s) } }
+    }
+    for t in 0..of.len() { if wanted[of[t].to_u64()] { out.triangles.push(t.to_u32()); out.area += shape.area[t] } }
+    out
+}
+
+priv fn middle(m: bxr.geo.Mesh, t: u32) -> math.Vec3 {
+    let i = t.to_u64() * 3
+    corner(m, m.indices[i].to_u64()).add(corner(m, m.indices[i + 1].to_u64())).add(corner(m, m.indices[i + 2].to_u64())).scale(1.0 / 3.0)
+}

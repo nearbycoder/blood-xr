@@ -34,7 +34,7 @@ export class Jobs extends EventTarget {
 
   get(id) { return this.list.find((j) => j.id === id); }
   going(job) { return LIVE.includes(job.state); }
-  /** Those that go on, which undo leaves alone. */
+  /** Those that go on. */
   get running() { return this.list.filter((j) => this.going(j)); }
 
   /** The small sign of it all, or nothing. */

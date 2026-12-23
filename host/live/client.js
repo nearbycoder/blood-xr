@@ -285,7 +285,7 @@ export class Client extends EventTarget {
   /** Keeps what the person is told about edits, and can take back, in step with the world's own history. */
   #changed(request, reply, by) {
     const undone = reply.undone?.length ?? 0, redone = reply.redone?.length ?? 0;
-    const theirs = (step) => (request.by === undefined ? !request.but?.includes(step.by) : step.by === request.by);
+    const theirs = (step) => request.by === undefined || step.by === request.by;
     let change;
     if (undone) {
       for (let i = 0; i < undone; i++) carry(this.#done, this.#undone, theirs);
@@ -307,7 +307,7 @@ export class Client extends EventTarget {
 
   /** Whether there is something for the person's own undo and redo. */
   get #ways() {
-    const going = this.jobs.running.map((j) => j.id), own = (s) => !going.includes(s.by);
+    const own = (s) => !s.by;
     return { canUndo: this.#done.some(own), canRedo: this.#undone.some(own) };
   }
 
@@ -333,8 +333,8 @@ export class Client extends EventTarget {
   /** Takes back the last edit, or puts it back, for the person. The agent hears of it with their next words. */
   async undo(redo = false) {
     try {
-      const going = this.jobs.running.map((j) => j.id);
-      const { reply } = await this.command({ op: redo ? 'redo' : 'undo', ...(going.length ? { but: going } : {}) });
+      // What a job did in the background is taken back in the list of jobs.
+      const { reply } = await this.command({ op: redo ? 'redo' : 'undo', by: '' });
       if (!reply.ok) return this.#note(reply.error);
       this.#did.push(this.state.change);
       if (this.#did.length > 10) this.#did.shift();
