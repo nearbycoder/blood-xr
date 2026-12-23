@@ -1,0 +1,72 @@
+/// Which of the things that edits added can be bumped into, for an experience with physics. See
+/// `World.guests`.
+///
+/// What comes from a picture and models are solid by themselves: loose if a person could carry them, fixed
+/// if they are larger, and not at all if they are as large as a room, which people walk about in. "solid"
+/// in an edit says otherwise, and makes a plain shape solid too.
+namespace bxr.live
+
+/// Metres along the longest side.
+const SPECK: f32 = 0.03
+const CARRIED: f32 = 1.6
+const ROOMY: f32 = 8.0
+
+fn read_firm(v: std.json.Value) -> Option<bxr.Firm> fails { Fault } {
+    if v.is_null() { return .None }
+    let s = v.as_str() ?? ""
+    match s {
+        "no" => .Some(.No)
+        "fixed" => .Some(.Fixed)
+        "loose" => .Some(.Loose)
+        _ => fail Fault { text: "\"solid\" is \"loose\" (it falls and can be thrown), \"fixed\" (it can be stood on), \"no\", or null to go by its size." }
+    }
+}
+
+fn firm_name(f: bxr.Firm) -> str { match f { .No => "no", .Fixed => "fixed", .Loose => "loose" } }
+
+/// Makes `World.guests` again if anything changed. It costs a comparison in every other frame.
+fn Live.restock(mut l: Live, mut w: bxr.World) {
+    //+agent
+    if l.stocked == l.rev && !l.refit { return }
+    l.stocked = l.rev
+    l.refit = false
+    let old = std.mem.take(mut w.guests)
+    for e in l.owned {
+        if !w.alive(e) || !w.shown(e) || w.parent_of(e) is .Some(_) || l.draft_of(e) is .Some(_) { continue }
+        let (firm, rev) = l.firmness(w, e)
+        if firm == .No { continue }
+        let rests = l.let_go != .Some(e)
+        for g in old { if g.e == e { rests = g.rests } }
+        w.guests.push(bxr.Guest { e, firm, rev, rests })
+    }
+    //-agent
+}
+
+/// How firm something is, and a number that is another one once its shape is.
+priv fn Live.firmness(l: Live, w: bxr.World, e: bxr.Entity) -> (bxr.Firm, u32) {
+    let mesh = w.mesh_of(e)
+    let rev = mesh.raw
+    let size = math.Vec3.ZERO
+    let known = false
+    if l.modelled(e) is .Some(i) {
+        if l.models[i].due || l.models[i].standing.made.is_empty() { return (.No, 0) }
+        for b in l.building { if b.root == e { return (.No, 0) } }
+        rev = l.models[i].rev
+        size = l.models[i].standing.high.sub(l.models[i].standing.low)
+        known = true
+    }
+    for f in l.figures {
+        if f.mesh != mesh { continue }
+        // Nothing has come yet.
+        if f.rev == 0 { return (.No, 0) }
+        rev = f.rev
+        let (lo, hi) = w.mesh_bounds(mesh)
+        size = hi.sub(lo)
+        known = true
+    }
+    if w.firm(e) is .Some(f) { return (f, rev) }
+    if !known { return (.No, rev) }
+    size = size.mul(w.scale(e)).abs()
+    let longest = std.f32.max(size.x, std.f32.max(size.y, size.z))
+    (if longest < SPECK || longest > ROOMY { .No } else if longest <= CARRIED { .Loose } else { .Fixed }, rev)
+}

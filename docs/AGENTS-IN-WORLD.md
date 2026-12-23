@@ -397,6 +397,16 @@ Measured on an Apple M5 Max that was busy with other work, with an emulated Ques
 
 Having something found took 4.5 s from the typed sentence to the thing standing there, measured once with Claude Opus 5.6 and Wikimedia Commons, with Chrome not running before. 2.4 s of that was the agent writing its request; the search begins while it still writes. Without the agent's part, three searches took 1.9 to 4.0 s, of which choosing was 0.6 to 0.8 s. Changing to the next one took 1.7 s by asking for it.
 
+## Things with weight
+
+In a world with physics, what an agent or a picture adds is solid too. Up to 1.6 m long it is loose: it falls, can be pushed, and can be taken by either hand, near or along its ray, and thrown. Up to 8 m it stands fast, and can be stood on. Anything larger, such as a room, is left out, and so is what is hidden or hangs on something else. `"solid": "loose"`, `"fixed"` or `"no"` in an edit says otherwise, and makes a plain shape solid as well. It is undone and kept like every other change.
+
+A thing out of the browser falls when it is let go. Whatever an edit puts somewhere stays there, even in the air, until something touches it.
+
+Its shape is a few boxes, up to 12 for a loose thing and 28 for a fixed one, on a grid of at most 8 cells along its longest side. So a table keeps the room between its legs, but a ball doesn't roll like one. At most 48 things have a body.
+
+The Playground and the Workbench do this. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
+
 ## Give your experience its own verbs
 
 Declare them in `game.blood`, and answer them in `tool`:

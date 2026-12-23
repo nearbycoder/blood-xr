@@ -82,6 +82,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/model` | `bxr.model` | Detailed objects from a description in JSON, made a little each frame: [MODELS.md](MODELS.md) |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
+| `engine/solid` | `bxr.solid` | Bodies in an experience's own physics for what edits added: [Things with weight](AGENTS-IN-WORLD.md#things-with-weight) |
 | `engine/sculpt` | `bxr.sculpt` | Makes a thing for a headset of a block of numbers that says how solid each place is. The live server runs it, see [Whole things](AGENTS-IN-WORLD.md#whole-things) |
 | `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
@@ -95,7 +96,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/menu.js`, `host/settings.js`, `host/choices.js` | | The menu's other half, what people chose, and the same choices on a page |
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
-other beyond that. The exceptions are `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
+other beyond that. The exceptions are `bxr.solid`, which lets hands use what is in `bxr.phys`, `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
 `bxr.model`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
 contains the last three.
 
