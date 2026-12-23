@@ -4,6 +4,7 @@ import * as abi from '../abi.js';
 import { summary } from './changes.js';
 import { Companion } from './companion.js';
 import { forEar } from './ear.js';
+import { done, edits, parse } from './quick.js';
 import { Reloader } from './reload.js';
 import { Stats } from './stats.js';
 
@@ -18,7 +19,7 @@ export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
-  #cursor = null; #clicked = null; #atStart = null; #unsaved = {}; #page = crypto.randomUUID();
+  #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
 
   constructor(app, canvas) {
     super();
@@ -26,7 +27,7 @@ export class Client extends EventTarget {
     this.#canvas = canvas;
     this.state = {
       connected: false, agentListening: false, talking: false, device: '', phase: 'idle', stopped: null,
-      agent: { id: null, name: '', working: false }, agents: [], ask: null, change: '', canUndo: false, canRedo: false,
+      agent: { id: null, name: '', working: false, asks: true }, agents: [], models: { list: [], model: '', effort: '' }, ask: null, change: '', canUndo: false, canRedo: false,
       voices: [], voice: null, speed: 1, muted: false,
     };
     this.#companion = new Companion(this, app);
@@ -393,12 +394,47 @@ export class Client extends EventTarget {
 
   // ── Talking ──
 
-  /** Sends the agent a message. Kept and sent later if the connection is down. */
+  /** Does what the person says at once if it is a plain wish about what they point at, and otherwise tells the agent. */
   say(text, how = 'typed') {
     text = text.trim();
     if (!text) return;
     if (/^(stop|cancel|stop it|never ?mind|be quiet)[\s.!]*$/i.test(text)) this.voice.quiet();
-    const pointing = this.pointing();
+    // Turning speech into words can take a second, and by then they look elsewhere.
+    const pointing = (how === 'spoken' && this.#atEnd) || this.pointing();
+    this.#atEnd = null;
+    const wish = this.#reloader.editable && !this.stopped && parse(text);
+    if (!wish) return this.#tell(text, how, pointing);
+    this.#quickly(wish, pointing).then((said) => {
+      if (said === null) return this.#tell(text, how, pointing);
+      this.#atStart = null;
+      this.#emit('said', { text, how });
+      if (said) this.#note(said);
+      this.#set({});
+    });
+  }
+
+  /** What was done, or null when it takes more than this. */
+  async #quickly(wish, pointing) {
+    // The last change may have been to the code, which the agent has to take back.
+    if (wish.undo && !this.state.canUndo) return null;
+    const at = pointing.best ? pointing : this.#atStart ?? pointing;
+    const target = [at.clicked, at.right_hand, at.left_hand, at.cursor, at.pointed_at_just_before, at.looking_at].find((h) => h?.id && h.id === at.best);
+    try {
+      const box = target && this.#run({ op: 'outline', entity: target.id });
+      const list = edits(wish, target, box?.half);
+      if (!Array.isArray(list)) return list;
+      const { reply, overwritten } = await this.command(list.length > 1 ? list : list[0]);
+      if (!reply.ok) return wish.undo || wish.redo ? reply.error : null;
+      // The experience's own code sets that, so it takes a change to the code.
+      if (overwritten?.length) { await this.command({ op: 'undo' }); return null; }
+      this.#did.push(this.state.change);
+      if (this.#did.length > 10) this.#did.shift();
+      return done(wish, target) || this.state.change;
+    } catch { return null; }
+  }
+
+  /** Sends the agent a message. Kept and sent later if the connection is down. */
+  #tell(text, how, pointing) {
     const message = { type: 'said', text, how, pointing };
     // People point while they say "this", and may have moved on by the end of the sentence.
     if (this.#atStart && this.#atStart.best !== pointing.best) message.pointing_at_start = this.#atStart;
@@ -422,7 +458,10 @@ export class Client extends EventTarget {
       if (!this.voice.supported) return this.#note('This browser has no speech recognition. Type instead.');
       this.#atStart = this.pointing();
       this.voice.start();
-    } else this.voice.stop();
+    } else {
+      this.#atEnd = this.pointing();
+      this.voice.stop();
+    }
   }
 
   /** The person's words can't be heard here: the browser has no speech recognition. */
@@ -468,18 +507,25 @@ export class Client extends EventTarget {
   /**
    * Says who is on the other end: `{ id, name, working }`, any part of it, and with `agents`, a list of
    * `{ id, name }`, who else there is to choose from. The person's choice is a 'choose' event, and
-   * their wish that it stops working is a 'stop' event.
+   * their wish that it stops working is a 'stop' event. `models` is `{ list, model, effort }`: what the
+   * agent can use, as `[{ id, name, about, older, efforts }]`, and what it uses now. Choosing among
+   * those is a 'model' event, `{ model, effort }`.
    */
-  setAgent({ agents = this.state.agents, ...change }) {
+  setAgent({ agents = this.state.agents, models = this.state.models, ...change }) {
     if (change.working === false) this.#pending = false;
-    this.#set({ agents, agent: { ...this.state.agent, ...change } });
+    this.#set({ agents, models, agent: { ...this.state.agent, ...change } });
   }
+
+  /** Whether the agent has to ask before it acts on the computer. */
+  setAsking(on) { this.#emit('asking', { on }); }
 
   stop() {
     this.voice.quiet();
     this.#emit('stop', { agent: this.state.agent.id });
   }
   choose(id) { this.#emit('choose', { id }); }
+  /** Another model, or another effort with the model there is. The conversation goes on. */
+  useModel(model, effort) { this.#emit('model', { model, effort }); }
 
   /**
    * Asks the person to allow one thing: `{ id, text, title, seconds }`. `text` is shown whole, page by

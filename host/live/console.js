@@ -21,11 +21,15 @@ li.note { color: #9ba1ac; font-size: 13px; max-height: 180px; overflow: auto; }
 .ask { margin: 0 14px 8px; padding: 10px; border-radius: 8px; background: #2a2e37; }
 .ask pre { margin: 6px 0 10px; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; }
 .ask button + button { margin-left: 8px; }
-select { height: 26px; border: 0; border-radius: 6px; background: #353a45; }
+select { height: 26px; max-width: 150px; border: 0; border-radius: 6px; background: #353a45; }
+.model { display: flex; align-items: center; gap: 8px; margin: 0 14px 8px; font-size: 13px; color: #aeb3bd; }
+.free { display: flex; align-items: center; gap: 8px; margin: 0 14px 8px; font-size: 13px; color: #aeb3bd; cursor: pointer; }
+.free input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #b3121d; }
+.model select { flex: 1; min-width: 0; max-width: none; } .model select + select { flex: none; }
 .voice { display: grid; gap: 8px; margin: 0 14px 8px; padding: 10px; border-radius: 8px; background: #2a2e37; font-size: 13px; }
 .voice p { margin: 0; color: #aeb3bd; }
 .row { display: flex; align-items: center; gap: 8px; }
-.row select { flex: 1; min-width: 0; padding: 0 6px; }
+.row select { flex: 1; min-width: 0; max-width: none; padding: 0 6px; }
 .row input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #b3121d; }
 form { display: flex; gap: 8px; padding: 0 10px 10px; }
 input { flex: 1; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid #3a3f4a; border-radius: 8px; background: #14161a; }
@@ -64,6 +68,10 @@ export function createConsole(live) {
   const wish = make('pre'), asks = make('b');
   const refuse = make('button', { type: 'button', textContent: 'Refuse' }), allow = make('button', { type: 'button', textContent: 'Allow once' });
   const asking = make('div', { className: 'ask', hidden: true, role: 'alertdialog' }, asks, wish, refuse, allow);
+  const which = make('select', { ariaLabel: 'Model' }), effort = make('select', { ariaLabel: 'How hard it thinks' });
+  const free = make('input', { type: 'checkbox' });
+  const freely = make('label', { className: 'free', hidden: true, title: 'It can then run commands and change files on your computer without a question.' }, free, 'Approve everything');
+  const model = make('div', { className: 'model', hidden: true }, make('span', { textContent: 'Model' }), which, effort);
   const log = make('ol', { ariaLive: 'polite' });
   const what = make('span'), drop = make('button', { type: 'button', className: 'x', textContent: 'Clear' });
   const chosen = make('div', { className: 'this', hidden: true }, make('b', { textContent: 'This:' }), what, drop);
@@ -89,7 +97,7 @@ export function createConsole(live) {
     permit.hidden = await live.voice.allow();
     add('note', permit.hidden ? 'The microphone is ready, in VR too.' : 'The browser refused the microphone. Allow it for this page next to the address.');
   };
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, log, asking, chosen, hearing, permit, form));
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, log, asking, chosen, hearing, permit, form));
   if (live.voice.supported) live.voice.microphone().then((state) => { permit.hidden = state !== 'prompt'; });
 
   // One button at a time: talk while the box is empty, send once it isn't.
@@ -112,14 +120,28 @@ export function createConsole(live) {
   try_.onclick = () => live.sampleVoice(voice.value);
   pace.onchange = () => { live.setSpeed(Number(pace.value)); live.sampleVoice(voice.value); };
   aloud.onchange = () => { live.muted = !aloud.checked; };
-  let offered = '';
   drop.onclick = () => live.clearPicked();
 
   refuse.onclick = () => live.decide(false);
   allow.onclick = () => live.decide(true);
   halt.onclick = () => live.stop();
   who.onchange = () => live.choose(who.value);
-  let listed = '';
+  which.onchange = () => live.useModel(which.value);
+  effort.onchange = () => live.useModel(undefined, effort.value);
+  free.onchange = () => live.setAsking(!free.checked);
+  let listed = '', offered = '', voiced = '';
+  const offer = ({ list, model: now, effort: how }) => {
+    const text = JSON.stringify([list, now, how]);
+    if (text === offered) return;
+    offered = text;
+    const option = (value, words, about = '') => make('option', { value, textContent: words, title: about, selected: value === now });
+    const older = list.filter((m) => m.older), found = list.find((m) => m.id === now);
+    model.hidden = !list.length;
+    which.replaceChildren(...(found ? [] : [make('option', { textContent: now || 'Its own choice', selected: true, disabled: true })]), ...list.filter((m) => !m.older).map((m) => option(m.id, m.name, m.about)));
+    if (older.length) which.append(make('optgroup', { label: 'Older' }, ...older.map((m) => option(m.id, m.name, m.about))));
+    effort.hidden = !found?.efforts.length;
+    effort.replaceChildren(...(how ? [] : [make('option', { textContent: 'Its own effort', selected: true, disabled: true })]), ...(found?.efforts ?? []).map((e) => make('option', { value: e, textContent: `${e === 'xhigh' ? 'extra high' : e} effort`, selected: e === how })));
+  };
 
   live.addEventListener('state', ({ detail: s }) => {
     const name = s.agent.name || 'Your agent';
@@ -130,8 +152,8 @@ export function createConsole(live) {
       listed = list;
       who.replaceChildren(...s.agents.map((a) => make('option', { value: a.id, textContent: a.name, selected: a.id === s.agent.id })));
     }
-    if (JSON.stringify(s.voices) !== offered) {
-      offered = JSON.stringify(s.voices);
+    if (JSON.stringify(s.voices) !== voiced) {
+      voiced = JSON.stringify(s.voices);
       voice.replaceChildren(...s.voices.map((v) => make('option', { value: v.id, textContent: v.name })));
     }
     choice.hidden = about.hidden = speed.hidden = !s.voices.length;
@@ -140,6 +162,9 @@ export function createConsole(live) {
     pace.value = s.speed;
     aloud.checked = !s.muted;
     tune.textContent = s.muted ? 'Voice off' : 'Voice';
+    offer(s.models);
+    freely.hidden = !s.agent.id;
+    free.checked = !s.agent.asks;
     asking.hidden = !s.ask;
     if (s.ask) { asks.textContent = s.ask.title ?? `${name} asks for permission`; wish.textContent = s.ask.text; }
     called = s.agent.name;

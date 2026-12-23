@@ -139,7 +139,7 @@ export class Companion {
     const chat = state.talking ? [...this.#log, { who: YOU, text: `You: ${this.#heard || '…'}` }] : this.#log;
     const mute = !this.#live.voice?.supported;
     const next = {
-      name, status, about, chat: chat.slice(-7), change: state.change || 'Nothing has been changed yet.',
+      name: state.agent.model ? `${name}, ${state.agent.model}` : name, status, about, chat: chat.slice(-7), change: state.change || 'Nothing has been changed yet.',
       phase: PHASES[state.phase], voice: !mute, button: mute ? 'No speech in this browser' : state.talking ? 'Listening' : 'Hold to talk',
       undo: state.canUndo, redo: state.canRedo, stop: state.agent.working, switch: state.agents.length > 1,
       ask: state.ask && { title: state.ask.title ?? `${name} asks for permission`, text: state.ask.text },
@@ -187,6 +187,7 @@ export class Companion {
       case 'commands': this.#page = 0; this.#commands(); break;
       case 'switch': this.#agents(); break;
       case 'voice': this.#voices(); break;
+      case 'model': this.#page = 0; this.#models(); break;
       case 'chose': this.#choices[n]?.(); break;
       default:
     }
@@ -226,6 +227,41 @@ export class Companion {
     ]);
   }
 
+  /** The models the agent has, newest first, and how hard it thinks. */
+  #models(older = false) {
+    const live = this.#live, { list, model, effort } = live.state.models;
+    const now = list.find((m) => m.id === model);
+    const use = (...choice) => () => {
+      live.useModel(...choice);
+      this.panel.tell({ list: null });
+    };
+    const mark = (on, text) => (on ? `✓ ${text}` : text);
+    const shown = list.filter((m) => older === !!m.older);
+    const all = shown.map((m) => [mark(m === now, m.name), use(m.id)]);
+    if (!older && now?.efforts.length) all.push([`Effort: ${wordsFor(effort)}`, () => this.#efforts()]);
+    if (!older && shown.length < list.length) all.push(['Older models', () => { this.#page = 0; this.#models(true); }]);
+    const note = !list.length ? `${this.#name} hasn't said which models it has.` : now && !older ? now.about : '';
+    this.#pages(older ? 'Older models' : 'Model', note, all, () => this.#models(older));
+  }
+
+  #efforts() {
+    const { list, model, effort } = this.#live.state.models;
+    this.#list('Effort', 'Lower answers sooner. Higher thinks longer.', (list.find((m) => m.id === model)?.efforts ?? []).map((e) => [e === effort ? `✓ ${wordsFor(e)}` : wordsFor(e), () => {
+      this.#live.useModel(undefined, e);
+      this.panel.tell({ list: null });
+    }]));
+  }
+
+  /** A list that may need more than one page. */
+  #pages(title, note, all, again) {
+    const pages = all.length <= ROOM ? 1 : Math.ceil(all.length / (ROOM - 1));
+    const size = pages === 1 ? ROOM : ROOM - 1;
+    this.#page %= pages;
+    const shown = all.slice(this.#page * size, (this.#page + 1) * size);
+    if (pages > 1) shown.push(['More', () => { this.#page++; again(); }]);
+    this.#list(title, note, shown);
+  }
+
   /** Everything that can be asked for without words: a few edits, short answers and the experience's own verbs. */
   #commands(note) {
     const live = this.#live;
@@ -244,17 +280,14 @@ export class Companion {
     const all = [
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
-      ['Yes', say('Yes.')], ['No', say('No.')], ...this.#tools(),
+      ['Yes', say('Yes.')], ['No', say('No.')],
+      ...(live.state.models.list.length ? [['Model...', () => { this.#page = 0; this.#models(); }]] : []),
+      ...(live.state.agent.id ? [[live.state.agent.asks ? 'Approve everything' : 'Ask me first', () => { live.setAsking(!live.state.agent.asks); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
       ...(live.voice?.canSpeak ? [['Voice', () => this.#voices()]] : []),
     ];
-    const pages = all.length <= ROOM ? 1 : Math.ceil(all.length / (ROOM - 1));
-    const size = pages === 1 ? ROOM : ROOM - 1;
-    this.#page %= pages;
-    const shown = all.slice(this.#page * size, (this.#page + 1) * size);
-    if (pages > 1) shown.push(['More', () => { this.#page++; this.#commands(); }]);
-    this.#list('Commands', note ?? (live.mute
+    this.#pages('Commands', note ?? (live.mute
       ? "This browser can't turn speech into text, so choose instead. Point at something, then press."
-      : 'Point at something, then press.'), shown);
+      : 'Point at something, then press.'), all, () => this.#commands());
   }
 
   #tools() {
@@ -278,6 +311,8 @@ export class Companion {
     });
   }
 }
+
+const wordsFor = (effort) => ({ '': 'its own', xhigh: 'extra high' }[effort] ?? effort);
 
 /**
  * Arguments a button can go through, one press each, as `[args, label]`. Null when the tool needs
