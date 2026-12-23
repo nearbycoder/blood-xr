@@ -137,10 +137,10 @@ Turning a short spoken sentence into words took 0.2 seconds more, on the same co
 
 ### While it works
 
-- What it does on the way shows in the transcript, and its last words are read to you.
+- Each thing it does is a line of its own in the conversation, with a clock while it works, and its last words are read to you. [More on that](#the-conversation).
 - **Stop** ends the turn. So does saying "stop".
 - What you say during a turn waits for it, up to ten things.
-- The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
+- The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. The app keeps the conversation for itself, and Blood XR keeps its id, in `~/.blood-xr/live/agents.json`, and what you see of it.
 - If the app is missing, too old, not signed in, at a limit or crashed, you are told which and what to do. At a limit it stops. It never tries another account or another app.
 
 ### What it may do
@@ -234,7 +234,27 @@ Every experience has a panel for this in the headset, and a small console on its
 
 **You don't need the panel to talk.** Without it, a caption low in view shows what was heard, what the agent is doing as soon as it starts, and then its answer. A long answer turns its pages by itself, or with **More**. It goes when you have had time to read it, and it never opens the panel.
 
-Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Turn back through the conversation with the arrows, or with the stick while you point at it. Yellow corners mark what "this" means.
+Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Yellow corners mark what "this" means.
+
+### The conversation
+
+The page and the panel show all of it, also after a reload and on another device you have paired. This is for an agent that Blood XR starts. With one that you start, each page shows what it has heard itself.
+
+| To | In the headset | On the page |
+| --- | --- | --- |
+| Scroll | Pull the text with a ray, a pinch or a fingertip, and throw it to go far. Or the stick while you point at the panel, or the bar beside the text | The wheel, or the bar |
+| Go to the end | **Latest**, which is there when you aren't, and lights up when something new came | **Latest** |
+| See what a step did | Tap it. **Back** closes it | Click it |
+| Choose how much to show | **Commands**, then **Show** | **Show** |
+| Start afresh | **Commands**, then **New conversation**, or say it | **New conversation** |
+
+It stays where you scrolled to while new lines come in below.
+
+A step is one use of a tool, with a plain name such as "Changed the world", a few words about it, and how long it took or that it failed. Opened, it shows all that the tool was given and what came back: code as a difference, with what went in green and what came out red, edits one to a line, commands as they are, and the picture the agent looked at. A long text comes in parts as you scroll. The panel shows one picture for each step.
+
+**Show** has three settings: **Only answers**, **Steps**, and **Everything**, which adds how the inside of each step begins. Each browser remembers its own.
+
+The live server keeps the last 1,000 lines, with up to 8 MB of what was inside the steps. It writes them to `~/.blood-xr/live/conversations`, readable only by you, up to 1 MB for each app and project and without the pictures. **New conversation** empties that file.
 
 ### Where the panel stands
 
@@ -262,7 +282,7 @@ The panel has a world and an instance of its own, so it stays out of the way:
 - It uses the last 6 of the 128 materials. An experience with more than 122 has no panel.
 - A thing nearer than the panel hides it, as it would anything else.
 
-Closed, it adds about 1.4 µs to a frame. The caption adds 5 µs, the folded panel 5, and the open one 10, or 29 while it is pinned and the floor moves under you, because it is then placed twice. That was measured in Node on an Apple M5 Max without drawing. Open, it is about 510 instances in 9 draws. Moving it about has been tried in an emulated headset only. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
+Closed, it adds about 1.4 µs to a frame. The caption adds 5 µs, the folded panel 4, and the open one 10, with 1,000 lines in it and also while it is scrolled. Inside a long step it is 16. While the floor moves under you and the panel is pinned it is 32, because it is then placed twice. That was measured in Node on an Apple M5 Max without drawing, as the quickest of 400 runs of 100 frames, because the computer was busy. Open, it is about 520 instances in 9 draws, and up to 800 inside a step. Moving it about has been tried in an emulated headset only. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
 
 `app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
 
@@ -295,7 +315,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 ## Publishing
 
-`node tools/live/publish.mjs hello` builds without the live-editing exports: 89 KB instead of 742 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that. Starting agents is part of that server, so a published page can't do it or offer it.
+`node tools/live/publish.mjs hello` builds without the live-editing exports: 96 KB instead of 888 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that. Starting agents is part of that server, so a published page can't do it or offer it.
 
 ## Security
 
@@ -306,8 +326,9 @@ The live server can change source code on your computer, so it assumes that stra
 - **A paired device holds a random token** in a cookie that scripts can't read. Only its hash is kept on the computer. It lasts 60 days.
 - **`--forget` unpairs every device.** Start the server with it once if a headset is lost or lent out.
 - **Other websites can't reach it.** Requests must name an address of this computer, and sockets and pairing must come from the server's own pages.
-- **No request over the network can read or write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
+- **No request over the network can write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
 - **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests, or allow all of them. Pair only devices whose users you trust with that.
+- **A paired device can see all that your agent did:** what it read, wrote and ran, and what came back, and so parts of your source code. Nothing of it goes to a device that isn't paired, and nothing of it is in a published page. What a world, a file or a website wrote is shown as plain text, with its control characters made visible.
 - **An agent that Blood XR starts joins the running server through a private folder** that only your user can open. The key in it is never in a command line or an environment variable, and it is gone when the agent ends.
 - **It opens no sign-in or settings file of an agent,** and gives its true name, `blood-xr`, where an app asks.
 - **Text from a world is marked as untrusted** in what the agent reads, because names and logs may come from someone else. The mark helps, but no mark can stop every trick. Keep your agent's own permission prompts on.
@@ -324,11 +345,13 @@ From the server:
 | `agent_progress` | `turn`, and one of `text` (a piece of what it is saying), `doing` (a few words) or `done` with `stopped` |
 | `agent_request` | `id`, `name`, `what` (`command`, `file`, `network` or `tool`), `title`, `text`, `details`, `seconds` left to answer |
 | `agent_resolved` | `id`, `allowed` |
+| `agent_lines` | `talk` (a number for the conversation), `start` (its first line), `last` when the newest is among them, and `lines`: `[{ n, who, text, name, ref, title, state, ms, peek }]`. `who` is `you`, `agent`, `remark`, `news` or `step`, and a line that comes again has changed |
+| `agent_step` | `talk`, `n` and `parts` of what is inside a step: `[{ part, title, kind, from, text, size }]`, or a picture with `data` and `type`. `gone` when it is no longer kept |
 | `agent_models` | `agent`, `model` and `effort` in use, `models`: `[{ id, name, about, older, efforts }]` |
 
 `signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
 
-To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
+To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "lines", before }` for older lines, `{ do: "open", n }` for what is inside a step, or `{ do: "open", n, part, from }` for more of one part, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
 
 ## Over USB
 
