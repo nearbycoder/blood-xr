@@ -64,6 +64,8 @@ const LIT = 1u;
 const GLOW = 2u;
 const TEXT = 3u;
 const GRID = 4u;
+// SHADE_WET as a pipeline key has it.
+const WET = 7u;
 
 struct Surface {
   @builtin(position) clip: vec4f,
@@ -71,8 +73,10 @@ struct Surface {
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) @interpolate(flat, either) color: vec4f,
+  // A place on a wet skin, and its clock.
+  @location(4) skin: vec4f,
   // Metres past the plane of a cut.
-  @location(4) past: f32,
+  @location(5) past: f32,
 }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
@@ -118,6 +122,7 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   if (CUT) { out.past = dot(world, material.params.xyz) - material.params.w; }
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
+  out.skin = vec4f(position * scale.xyz * material.params.y, scale.w);
   if (SHADE == TEXT) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
     let cell = u32(scale.w + 0.5);
@@ -184,6 +189,14 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
   return sun + diffuse * ambient(n.y) + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 
+// A smooth, endless relief: which way it rises, and in w how high it is, from about -1.5 to 1.5.
+fn relief(at: vec3f) -> vec4f {
+  let p = at + 0.7 * sin(at.yzx * 0.77 + 1.3);
+  let s = sin(p);
+  let c = cos(p);
+  return vec4f(c * c.yzx - s * s.zxy, dot(s, c.yzx));
+}
+
 @fragment fn fragment(in: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
   let away = length(in.to_eye);
   let v = real3(in.to_eye / away);
@@ -225,9 +238,29 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
     }
   }
   if (SHADE == LIT) { c = lit(c, n, v); }
+  if (SHADE == WET) {
+    let across = fwidth(in.skin.xyz);
+    // Bumps smaller than a pixel would only sparkle, so they flatten out first.
+    let px = real(max(across.x, max(across.y, across.z)));
+    let clock = in.skin.w;
+    let flow = clock * material.params.w;
+    let big = relief(in.skin.xyz + vec3f(0.0, flow, 0.3 * flow));
+    let small = relief(in.skin.xyz * 2.7 - vec3f(0.4 * flow, 1.7 * flow, 0.0));
+    let rise = real3(big.xyz) / (1.0 + px * px) + real3(small.xyz) * 0.5 / (1.0 + 8.0 * px * px);
+    n = normalize(n - real(material.params.x) * (rise - n * dot(rise, n)));
+    c = lit(c, n, v);
+    if (material.params.z > 0.0) {
+      let wide = real(material.params.z) + 1.5 * px;
+      let vein = 1.0 - smoothstep(0.0, wide, abs(real(big.w + 0.3 * small.w)));
+      let since = real(fract(clock - away * 0.04));
+      let swell = smoothstep(0.0, 0.15, since) * (1.0 - since) * (1.0 - since);
+      c += real3(material.emissive) * vein * vein * (real(material.params.z) / wide) * (0.35 + 1.5 * swell);
+    }
+  }
   if (SHADE == GLOW) {
-    c *= 0.45 + real(material.params.x) * pow(1.0 - saturate(dot(n, v)), real(material.params.y));
-  } else if (!CUT) {
+    let facing = clamp(dot(n, v), 0.001, 1.0);
+    c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
+  } else if (SHADE != WET && !CUT) {
     c += real3(material.emissive);
   }
 
