@@ -21,13 +21,16 @@ const LONGEST = 300_000; // milliseconds for one suite
 const NEEDS_GPU = {
   gpu: { why: "Chrome's software WebGPU can't copy a picture into a texture" },
   'gpu-parity': { why: 'it compares WebGL2 with WebGPU, see gpu' },
-  // These two play in real time and expect to keep up. Their rules are tested by `blood` all the same.
-  murmuration: { why: 'a processor draws its sky and 9,000 birds too slowly to play' },
-  workbench: { why: 'a processor draws its shadows and blocks too slowly to play' },
   // With `tests`, only those are left out.
   flat: { tests: 'upward flick', why: 'it measures the speed of a flick, which needs even frames' },
-  'live-panel': { tests: 'asked by voice|which agent|rides with the player', why: 'they act within moments of a real frame rate' },
+  site: { tests: 'what is written can be read', why: 'it looks at pages with a world running behind them' },
+  'live-panel': { why: 'its hands and its agent act within moments of a real frame rate' },
 };
+
+// Suites named after a demo play it in real time, and a processor draws too slowly to keep up. The
+// rules of each are tested by `blood`, and that each opens and draws by `demos`.
+const PLAYED = { why: 'it plays a demo in real time, which a processor draws too slowly' };
+const played = (name) => !['hello', 'bench-world'].includes(name) && existsSync(join(root, 'demos', name));
 
 /**
  * Every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
@@ -80,7 +83,7 @@ function suites(software) {
   ];
   for (const file of globSync('tests/e2e/*.test.mjs', { cwd: root }).sort()) {
     const name = basename(file, '.test.mjs');
-    const rule = software ? NEEDS_GPU[name] : null;
+    const rule = software ? NEEDS_GPU[name] ?? (played(name) ? PLAYED : null) : null;
     const parts = rule ? [] : PARTS[name] ?? [];
     if (rule?.tests) {
       list.push({ name, file: name, browser: true, runs: [nodeTest('--test-timeout=180000', `--test-skip-pattern=${rule.tests}`, file)] });
