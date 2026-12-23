@@ -182,7 +182,7 @@ fn thin(tint: vec3f, local: vec3f, world: vec3f, param: f32, n: vec3f, v: vec3f)
 
 fn inlay(tint: vec3f, uv: vec2f, world: vec3f, n: vec3f, v: vec3f) -> vec4f {
   let edge = textureSample(tex, tex_sampler, uv).r;
-  let w = max(0.7 * fwidth(edge), 0.004);
+  let w = max(0.7 * fwidth(edge), softness(dpdx(uv), dpdy(uv)));
   // The slope of the letter's edge, turned from the screen into the world.
   let dx = dpdx(world);
   let dy = dpdy(world);

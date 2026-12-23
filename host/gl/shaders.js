@@ -234,6 +234,12 @@ ${SURFACE_IN}
 #endif
 out vec4 color;
 ${SKY}
+#if SHADE == TEXT || SHADE == INLAY
+// How far a pixel reaches in the distances of the letters' picture, from how its place there changes. The
+// distances themselves are level along the middle of a stroke, so a stroke a pixel wide would come out
+// sharp, just under the threshold, and gone.
+float softness(highp vec2 uv) { return clamp((length(dFdx(uv)) + length(dFdy(uv))) * 26.0, 0.004, 0.36); }
+#endif
 /*SURFACE*/
 
 #if SHADE == LIQUID
@@ -322,6 +328,20 @@ highp vec4 relief(highp vec3 p) {
 ${GORE_FRAGMENT}
 #endif
 
+#if SHADE == TEXT
+// How much of a pixel a letter covers. Four samples keep the smallest text whole, as it is at the edges
+// of a headset's view, where pixels are large.
+float letter(highp vec2 uv) {
+  highp vec2 dx = dFdx(uv), dy = dFdy(uv);
+  float w = softness(uv);
+  highp vec2 a = 0.125 * dx + 0.375 * dy, b = 0.375 * dx - 0.125 * dy;
+  vec4 edge = vec4(
+    texture(u_texture, uv + a, -1.0).r, texture(u_texture, uv - a, -1.0).r,
+    texture(u_texture, uv + b, -1.0).r, texture(u_texture, uv - b, -1.0).r);
+  return dot(smoothstep(0.5 - 1.2 * w, 0.5 + 0.8 * w, edge), vec4(0.25));
+}
+#endif
+
 void main() {
   vec3 c = v_color.rgb;
   float alpha = v_color.a;
@@ -355,9 +375,7 @@ void main() {
   c = metal.rgb;
   alpha *= metal.a;
 #elif SHADE == TEXT
-  float edge = texture(u_texture, v_uv).r;
-  float w = max(0.7 * fwidth(edge), 0.004);
-  alpha *= smoothstep(0.5 - w, 0.5 + w, edge);
+  alpha *= letter(v_uv);
   c += m_emissive.rgb;
 #elif SHADE == GRID
   // Thin lines are drawn one pixel wide and dimmed instead, and once cells shrink below a pixel the

@@ -12,8 +12,11 @@ import { HOSTED_INSTRUCTIONS, ToolFault, createTools, fromWorld } from '../tools
 import { APPS, inspect } from './apps.mjs';
 import { ClaudeAgent, approveTool } from './claude.mjs';
 import { Door } from './door.mjs';
+import { Journal } from './journal.mjs';
 import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
+import { begun, doingWords, ended } from './steps.mjs';
+import { visible } from './words.mjs';
 
 const MAX_QUEUE = 10;
 const MAX_REQUEST = 12_000;
@@ -23,17 +26,20 @@ const MAX_ANSWER = 4000;
 /**
  * Events, for the terminal: `state`, `model`, `asking`, `allowed` (without a question), `request`, `resolved`, `trouble` (what the app wrote as it failed).
  *
- * To pages it sends `agent_state`, `agent_models`, `agent_progress`, `agent_request` and `agent_resolved`,
- * and it takes `{ type: 'agent', do: 'choose' | 'model' | 'asking' | 'stop' | 'new' | 'answer' }`. docs/AGENTS-IN-WORLD.md has the fields.
+ * To pages it sends `agent_state`, `agent_models`, `agent_progress`, `agent_request`, `agent_resolved`,
+ * `agent_lines` and `agent_step`, and it takes
+ * `{ type: 'agent', do: 'choose' | 'model' | 'asking' | 'stop' | 'new' | 'answer' | 'lines' | 'open' }`. docs/AGENTS-IN-WORLD.md has the fields.
  */
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
   #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false;
+  #home; #journal = null; #steps = new Map(); #remark = ''; #lost = false;
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
     this.#bridge = bridge;
+    this.#home = home;
     this.#file = join(home, 'agents.json');
     this.#apps = apps;
     // Asked for in the terminal, so for the app that was named there and no other.
@@ -43,14 +49,16 @@ export class Host extends EventEmitter {
     this.#context = new Context(bridge);
     this.#tools = createTools(bridge, {
       ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
+      watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
     });
     this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
-    bridge.on('agent', (m) => this.#told(m));
+    bridge.on('agent', (m, peer) => this.#told(m, peer));
     bridge.on('joined', (peer) => {
       peer.ws.send(JSON.stringify(this.state));
       if (this.#using.models.length) peer.ws.send(JSON.stringify(this.models));
+      if (this.#journal) peer.ws.send(JSON.stringify(this.#journal.page()));
       for (const { message, until } of this.#requests.values()) peer.ws.send(JSON.stringify({ ...message, seconds: Math.max(0, (until - Date.now()) / 1000) }));
     });
     // Whoever spoke can't be asked any more, and silence means no.
@@ -111,10 +119,10 @@ export class Host extends EventEmitter {
       const app = this.#apps.find((a) => a.id === id);
       if (!app) throw new AgentFault('failed', `There is no agent "${String(id).slice(0, 40)}". There are: ${this.#apps.map((a) => a.id).join(', ')}.`);
       await this.#leave();
-      if (this.#forgetting) this.#remember(app.id, null);
+      if (this.#forgetting) { this.#remember(app.id, null); this.#journal?.clear(); }
       this.#forgetting = false;
       if (this.#app && this.#app !== app) this.#options = {};
-      if (this.#app !== app) this.#using = NOTHING;
+      if (this.#app !== app) { this.#using = NOTHING; this.#turnTo(app); }
       this.#app = app;
       this.#met = false;
       this.#set('starting');
@@ -147,18 +155,30 @@ export class Host extends EventEmitter {
     this.#closed = true;
     this.stop();
     await this.#leave();
+    this.#journal?.close();
     this.#app = null;
+  }
+
+  /** Every app has its own conversation, and shows its own lines. */
+  #turnTo(app) {
+    this.#journal?.close();
+    const name = createHash('sha256').update(`${app.id}\n${this.#bridge.root}`).digest('hex').slice(0, 16);
+    this.#journal = new Journal(join(this.#home, 'conversations', `${name}.json`), (m) => this.#bridge.tell(m));
+    this.#bridge.tell(this.#journal.page());
   }
 
   // ── From the pages ──
 
-  #told(m) {
+  #told(m, peer) {
     if (m.do === 'stop') this.stop();
     else if (m.do === 'choose' && typeof m.agent === 'string') this.choose(m.agent).catch(() => {});
     else if (m.do === 'model') this.use(m);
     else if (m.do === 'asking' && typeof m.on === 'boolean') this.asking(m.on);
     else if (m.do === 'new') this.forget().catch(() => {});
     else if (m.do === 'answer') this.answer(m.id, m.allow === true);
+    else if (!this.#journal || !peer) return;
+    else if (m.do === 'lines' && Number.isInteger(m.before)) peer.ws.send(JSON.stringify(this.#journal.page(m.before)));
+    else if (m.do === 'open' && Number.isInteger(m.n)) peer.ws.send(JSON.stringify(this.#journal.open(m.n, m.part, m.from)));
   }
 
   /**
@@ -215,6 +235,7 @@ export class Host extends EventEmitter {
     if (!this.#app || this.#closed) return;
     // The word alone is the quickest stop button there is in a headset.
     if (/^\s*new conversation[\s.!]*$/i.test(m.text)) return void this.forget().then(() => this.#speak(m, 'This is a new conversation.')).catch(() => {});
+    this.#journal.add({ who: 'you', text: m.text, device: m.device, ...(m.ref ? { ref: m.ref } : {}) });
     if (this.#running && /^\s*(stop|cancel|stop it|never ?mind)[\s.!]*$/i.test(m.text)) return this.stop();
     if (this.#queue.length >= MAX_QUEUE) return this.#bridge.tell({ type: 'note', text: `${this.#app.name} is still busy, so that was not passed on.` });
     this.#queue.push(m);
@@ -299,12 +320,20 @@ export class Host extends EventEmitter {
       if (e.kind !== 'gone' || again) throw e;
       // The conversation it was to go on with no longer exists, so nothing was sent to a model yet.
       this.#remember(this.#app.id, null);
+      this.#lost = true;
       await this.#drop(e);
       await this.#open();
       return this.#one(m, true);
-    } finally { this.#now = null; this.#send(true); }
+    } finally {
+      this.#now = null;
+      this.#send(true);
+      for (const key of [...this.#steps.keys()]) this.#stepped(key, { stopped: true });
+    }
     if (answer.session) this.#remember(this.#app.id, answer.session);
     this.#bridge.tell({ type: 'agent_progress', turn, done: true, stopped: answer.stopped });
+    // What came last is the answer, unless it never got to one.
+    if (answer.stopped) this.#remarked();
+    this.#remark = '';
     // What it said with a change that worked was the answer, and a full stop is how it adds nothing.
     if (!answer.stopped && this.#answered && !/[\p{L}\p{N}]/u.test(answer.text)) return;
     // Some apps end the turn when something is refused.
@@ -334,10 +363,13 @@ export class Host extends EventEmitter {
     }
     this.#door = await Door.open((write) => createServer(this.#bridge, write, { tools, instructions: HOSTED_INSTRUCTIONS }));
     this.#agent = new app.agent({
-      app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p), using: (u) => this.#uses(u),
+      app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p),
+      step: (key, tool, input) => this.#step(key, tool, input), stepped: (key, result) => this.#stepped(key, result), using: (u) => this.#uses(u),
     });
+    const before = this.#session(app.id);
+    this.#lost ||= !before && !!this.#sessions()[app.id]?.[this.#bridge.root];
     let opened;
-    try { opened = await this.#agent.open(this.#session(app.id)); } catch (e) {
+    try { opened = await this.#agent.open(before); } catch (e) {
       // A model chosen a while ago may be gone. That is no reason to fail for ever.
       if (!kept || !['failed', 'crashed'].includes(e.kind)) throw e;
       this.#choices.keep(app.id, {});
@@ -350,6 +382,9 @@ export class Host extends EventEmitter {
     if (!this.#cold) this.#uses({ models, model, effort });
     if (session) this.#remember(app.id, session);
     if (resumed && !this.#met) this.#bridge.tell({ type: 'note', text: `${app.name} remembers your last conversation.` });
+    // The lines are still there to read, but it would be wrong to think it has read them.
+    if (!resumed && (before || this.#lost) && this.#journal.length) this.#journal.add({ who: 'news', text: `${app.name} starts afresh here and doesn't remember what was said before.` });
+    this.#lost = false;
     this.#met = true;
   }
 
@@ -366,15 +401,18 @@ export class Host extends EventEmitter {
   /** Answers where they spoke, or on the page they use now if that one has gone. */
   async #speak(m, text) {
     const peer = this.#page(m) ?? this.#bridge.peers[0];
-    if (peer) await this.#bridge.ask(peer, 'say', { text: text.length > MAX_ANSWER ? `${text.slice(0, MAX_ANSWER)}…` : text }).catch(() => {});
+    const words = text.length > MAX_ANSWER ? `${text.slice(0, MAX_ANSWER)}…` : text;
+    const { n } = this.#journal.add({ who: 'agent', name: this.#app.name, text: words });
+    if (peer) await this.#bridge.ask(peer, 'say', { text: words, n }).catch(() => {});
   }
 
   // ── Progress ──
 
   #progress({ text, doing }) {
-    if (doing) { this.#send(true); this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, doing: doingWords(doing) }); return; }
+    if (doing) { this.#send(true); this.#remarked(); this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, doing: doingWords(doing) }); return; }
     // Words come many times a second; a page needs them only as often as it can show them.
     this.#text += text ?? '';
+    this.#remark += text ?? '';
     this.#flush ??= setTimeout(() => this.#send(), 100);
   }
 
@@ -383,6 +421,36 @@ export class Host extends EventEmitter {
     this.#flush = null;
     if (this.#text) this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, text: this.#text });
     this.#text = '';
+  }
+
+  /** What it said before it did something is a remark, and stays above what it did. */
+  #remarked() {
+    const text = this.#remark.trim();
+    this.#remark = '';
+    if (text) this.#journal.add({ who: 'remark', name: this.#app.name, text });
+  }
+
+  // ── What it does ──
+
+  /** A tool call begins. `key` is whatever will name it when it ends. */
+  #step(key, tool, input) {
+    if (!this.#journal || this.#steps.has(key)) return;
+    this.#remarked();
+    const { parts, ...words } = begun(tool, input);
+    const line = this.#journal.add({ who: 'step', tool, state: 'running', began: Date.now(), waited: 0, ...words });
+    this.#journal.fill(line.n, parts);
+    this.#steps.set(key, { line, tool, input, refused: false });
+  }
+
+  #stepped(key, { input, content = [], failed = false, refused = false, stopped = false, more } = {}) {
+    const step = this.#steps.get(key);
+    if (!step) return;
+    this.#steps.delete(key);
+    const { line } = step;
+    const { parts, ...words } = ended(step.tool, input ?? step.input, content, failed || stopped, more);
+    const state = stopped ? 'stopped' : refused || (failed && step.refused) ? 'refused' : failed ? 'failed' : 'done';
+    this.#journal.fill(line.n, parts);
+    this.#journal.change(line.n, { ...words, state, ms: Date.now() - line.began - line.waited });
   }
 
   // ── Permission ──
@@ -403,9 +471,15 @@ export class Host extends EventEmitter {
     }
     const id = randomBytes(9).toString('base64url');
     const message = { type: 'agent_request', id, name: this.#app.name, what, title: visible(title), text: shown, details, seconds: ANSWER_WITHIN / 1000 };
+    const asked = Date.now(), open = [...this.#steps.values()];
     return new Promise((done) => {
       const timer = setTimeout(() => this.answer(id, false), ANSWER_WITHIN);
-      this.#requests.set(id, { message, done, timer, until: Date.now() + ANSWER_WITHIN });
+      const end = (yes) => {
+        // How long it took is not how long the person did.
+        for (const step of open) { step.line.waited += Date.now() - asked; step.refused ||= !yes; }
+        done(yes);
+      };
+      this.#requests.set(id, { message, done: end, timer, until: Date.now() + ANSWER_WITHIN });
       this.#set('waiting');
       this.#bridge.tell(message);
       this.emit('request', message);
@@ -467,9 +541,6 @@ export function prompt({ text, how, device, pointing, pointing_at_start, world, 
   return `The person ${how === 'spoken' ? 'said' : 'typed'} on ${device}:\n${text}\n${code ? `\n${code}\n` : ''}\nWhere they are and what they point at, from the running world:\n${fromWorld(told).text}`;
 }
 
-/** Shows characters that could hide or reorder part of a request. */
-const visible = (text) => String(text).replace(/[^\P{C}\n\t]|[\u2028\u2029\u115f\u1160\u3164\uffa0]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
-
 /** The rest of a request, without what `text` already shows. Empty when there is nothing more. */
 function besides(more, text) {
   const strip = (v) => {
@@ -484,10 +555,3 @@ function besides(more, text) {
   // A text of several lines stays quoted, or it could pass for the lines after it.
   return Object.entries(rest).map(([k, v]) => `${k}: ${typeof v === 'string' && !/[\n\r]/.test(v) ? v : JSON.stringify(v, null, 2)}`).join('\n');
 }
-
-const DOING = {
-  world_describe: 'Looking around', world_list: 'Looking around', world_get: 'Looking closely', world_pointing: 'Looking where you point', world_screenshot: 'Looking at the picture',
-  world_edit: 'Changing the world', world_undo: 'Undoing', experience_tools: 'Looking around', experience_call: 'Using the experience', source_read: 'Reading the code', source_write: 'Changing the code',
-  rebuild: 'Building', agent_settings: 'Changing its settings', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
-};
-const doingWords = (name) => DOING[name] ?? 'Working';

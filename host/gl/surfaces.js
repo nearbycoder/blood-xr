@@ -199,7 +199,7 @@ vec3 thin(vec3 tint, vec3 n, vec3 v) {
 const INLAY = `
 vec4 inlay(vec3 tint, vec3 n, vec3 v) {
   float edge = texture(u_texture, v_uv).r;
-  float w = max(0.7 * fwidth(edge), 0.004);
+  float w = max(0.7 * fwidth(edge), softness(v_uv));
   // The slope of the letter's edge, turned from the screen into the world.
   highp vec3 dx = dFdx(v_world), dy = dFdy(v_world);
   highp vec3 a = cross(dy, n), b = cross(n, dx);

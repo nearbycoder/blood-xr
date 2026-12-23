@@ -72,7 +72,7 @@ export class CodexAgent {
   }
 
   #hear(method, p) {
-    const { progress } = this.#ctx;
+    const { progress, step, stepped } = this.#ctx;
     const turn = this.#turn;
     // News can come with the answer that names the thread, before that has been read.
     if (this.#thread === null && method === 'turn/started') this.#early.push(p);
@@ -88,8 +88,18 @@ export class CodexAgent {
       this.#items.set(p.item.id, p.item);
       const doing = { mcpToolCall: p.item.tool, commandExecution: 'command', fileChange: 'file', webSearch: 'search' }[p.item.type];
       if (doing) progress({ doing });
+      const call = plainly(p.item);
+      if (call) step(p.item.id, ...call);
     } else if (method === 'item/completed') {
       if (p.item.type === 'agentMessage' && p.item.text) turn.text = p.item.text;
+      const call = plainly(p.item), { status, error, exitCode, result, aggregatedOutput: wrote } = p.item;
+      const words = wrote ?? error?.message;
+      if (call) {
+        stepped(p.item.id, {
+          input: call[1], content: [...(result?.content ?? []), ...(words ? [{ type: 'text', text: words }] : []), ...(exitCode ? [{ type: 'text', text: `It ended with exit code ${exitCode}.` }] : [])],
+          failed: ['failed', 'declined'].includes(status), refused: status === 'declined',
+        });
+      }
     } else if (method === 'turn/completed' && (!turn.id || p.turn.id === turn.id)) {
       const { status, error } = p.turn;
       if (status === 'failed') {
@@ -143,3 +153,12 @@ export class CodexAgent {
 }
 
 const crashed = (child) => Object.assign(new AgentFault(kindOf(child.errors) === 'old' ? 'old' : 'crashed', ''), { errors: child.errors, code: child.code });
+
+/** An item that is a call of a tool, as `steps.mjs` knows them. Ours are heard of where they run. */
+function plainly(item) {
+  if (item.type === 'commandExecution') return ['command', { command: item.command }];
+  if (item.type === 'fileChange') return ['edit', { files: (item.changes ?? []).map((c) => ({ path: c.path, diff: String(c.diff ?? '') })) }];
+  if (item.type === 'webSearch') return ['web', { what: item.query }];
+  if (item.type === 'mcpToolCall' && item.server !== 'blood-xr') return [`${item.server}: ${item.tool}`, item.arguments ?? {}];
+  return null;
+}

@@ -48,6 +48,13 @@ const COMMANDS: u32 = 10
 
 const MODEL: u32 = 11
 const VOICE: u32 = 12
+/// Older lines are wanted.
+const OLDER: u32 = 13
+/// The rest of what line [`KEY_AT`] stands for is wanted, inside a tool call.
+const REST_OF: u32 = 14
+/// The tool call that is line [`KEY_AT`] was tapped.
+const OPEN_STEP: u32 = 15
+const BACK: u32 = 16
 
 /// The panel's own words, after the contract's. First the marker: on or off, a middle, half sizes and a
 /// rotation.
@@ -63,14 +70,16 @@ pub const IN_ALL: u64 = MARKER + 17
 /// that changes when it is worth keeping, and then what `tell({ place })` takes.
 pub const PLACE: u64 = bxr.abi.OUT_WORDS
 pub const PLACE_WORDS: u64 = 14
-pub const OUT_ALL: u64 = PLACE + 1 + PLACE_WORDS
+/// The key of the line an action is about.
+pub const KEY_AT: u64 = PLACE + 1 + PLACE_WORDS
+pub const OUT_ALL: u64 = KEY_AT + 1
 /// Materials it adds to the host's table.
 pub const MATERIALS: u64 = 6
 
 /// In front of the person, a little to the left, so that what they talk about isn't behind it.
 const AHEAD: bxr.ui.Follow = bxr.ui.Follow { distance: 0.8, drop: 0.16, aside: 0.25, slack: 0.85, loose: 0.45, rate: 3.0, patience: 0.6 }
 /// From the bar up to the point the panel turns around. About half of its height.
-const RISE: f32 = 0.225
+const RISE: f32 = 0.250
 /// Seconds the wrist panel waits before going when the palm turns away.
 const LINGER: f32 = 0.5
 /// Seconds before an approval can be given, so that a press meant for something else can't give it.
@@ -81,7 +90,7 @@ const SETTLE: u32 = 5
 const LOST: f32 = 10.0
 
 @derive(Copy, Eq)
-enum Screen { Closed, Talk, List, Ask }
+enum Screen { Closed, Talk, Detail, List, Ask }
 
 /// Someone has come into a world, with where the panel was on the last visit.
 @derive(Copy)
@@ -108,6 +117,8 @@ struct Companion {
     /// Moves the large panel, whichever screen it shows.
     hold: bxr.ui.Holder
     talk: Talk
+    /// What is inside a tool call.
+    detail: Detail
     wrist: Wrist
     ask: Ask
     /// None or one. Made afresh for each list, so its buttons fit what they say.
@@ -146,6 +157,7 @@ struct Companion {
     drawn: bool
     action: u32
     arg: u32
+    key: u32
 }
 
 fn Companion.new() -> Companion {
@@ -153,8 +165,9 @@ fn Companion.new() -> Companion {
     // The host divides the materials by the experience's own exposure.
     w.env.exposure = 1.0
     let kit = bxr.ui.Kit.new(mut w, theme())
-    let pens = Pens.new(mut w)
+    let pens = Pens.new(mut w, kit.plain())
     let talk = Talk.new(mut w, kit)
+    let detail = Detail.new(mut w, kit)
     let wrist = Wrist.new(mut w, kit)
     let ask = Ask.new(mut w, kit)
     let pill = Pill.new(mut w, kit)
@@ -163,10 +176,10 @@ fn Companion.new() -> Companion {
         width: WIDE, rise: RISE, fold: true, close: true, space: .Room, follow: AHEAD
     })
     Companion {
-        world: w, kit, tracker: bxr.input.Tracker.new(), hold, talk, wrist, ask, list: [], pill, caption, screen: .Closed
+        world: w, kit, tracker: bxr.input.Tracker.new(), hold, talk, detail, wrist, ask, list: [], pill, caption, screen: .Closed
         folded: false, seen: false, unread: false, arrival: .None, rev: 0, pens, reach: [Reach {}; 2], pointers: [false; 2]
         holder: .None, spoken: .Nothing, phase: 0, ready: "Ready", time: 0.0, notice: 0.0, linger: 0.0, wearer: 0
-        asked: false, waited: 0.0, blend: 0, drawn: false, action: 0, arg: 0
+        asked: false, waited: 0.0, blend: 0, drawn: false, action: 0, arg: 0, key: 0
     }
 }
 
@@ -232,6 +245,7 @@ pub fn frame(h: u64, input: [f32], mut out: [u32], mut inst: [f32], mut draws: [
     }
     c.drawn = on
     c.write_place(f, mut out)
+    out[KEY_AT] = c.key
     std.hot.box_restore<Companion>(move lease, move c)
     flags
 }
@@ -254,7 +268,6 @@ fn Companion.step(mut c: Companion, f: bxr.input.Frame, marker: [f32; 11], toggl
     c.tracker.update(f)
     if f.blend != c.blend {
         c.blend = f.blend
-        c.talk.recolour(mut c.world, c.kit.theme_for(c.blend))
         c.ask.recolour(mut c.world, c.kit.theme_for(c.blend))
     }
     c.arrive(f)
@@ -263,7 +276,8 @@ fn Companion.step(mut c: Companion, f: bxr.input.Frame, marker: [f32; 11], toggl
     c.wear(f, dt)
     c.stand(f)
     c.tuck(f, dt)
-    for i in 0..2u64 { c.serve(f, i) }
+    for i in 0..2u64 { c.serve(f, i); c.slide(i, dt) }
+    c.want()
     c.keep_talking(f)
     let flags = c.catch_pointers(f)
     for i in 0..2u64 { if c.reach[i].caught { flags = flags | HAND << i.to_u32() } }
@@ -299,6 +313,7 @@ fn Companion.go(mut c: Companion, screen: Screen, folded: bool = false) {
     if was != on || c.spoken == .Main { c.holder = .None }
     c.hold.show(mut c.world, on)
     c.talk.show(mut c.world, on && screen == .Talk)
+    c.detail.show(mut c.world, on && screen == .Detail)
     c.ask.show(mut c.world, on && screen == .Ask)
     for l in mut c.list { l.p.show(mut c.world, on && screen == .List) }
     if screen == .Closed || !folded { c.pill.p.show(mut c.world, false) }
@@ -379,6 +394,7 @@ fn Companion.free(c: Companion, f: bxr.input.Frame, i: u64) -> bool {
 fn Companion.put(mut c: Companion) {
     match c.screen {
         .Talk => c.hold.stand(mut c.talk.p)
+        .Detail => c.hold.stand(mut c.detail.p)
         .Ask => c.hold.stand(mut c.ask.p)
         .List => { for l in mut c.list { c.hold.stand(mut l.p) } }
         .Closed => {}
@@ -482,7 +498,8 @@ fn Companion.refresh(mut c: Companion, dt: f32) {
         return
     }
     match c.screen {
-        .Talk => c.talk.refresh(mut c.world, full, dt, c.blend)
+        .Talk => c.talk.refresh(mut c.world, c.kit.theme_for(c.blend), full, dt, c.blend)
+        .Detail => c.detail.refresh(mut c.world, c.kit.theme_for(c.blend), dt, c.blend)
         .Ask => c.ask.refresh(mut c.world, c.waited > CONSIDER, dt, c.blend)
         .List => { for l in mut c.list { l.p.update(mut c.world, dt, c.blend) } }
         .Closed => {}
@@ -566,6 +583,7 @@ fn Companion.under(c: Companion, h: bxr.input.HandState, tip: Option<math.Vec3>,
         let d = match s {
             .Main => match c.screen {
                 .Talk => meets(c.talk.p, h, tip, slack)
+                .Detail => meets(c.detail.p, h, tip, slack)
                 .Ask => meets(c.ask.p, h, tip, slack)
                 .List => if c.list.len() > 0 { meets(c.list[0].p, h, tip, slack) } else { Option<f32>.None }
                 .Closed => Option<f32>.None
@@ -608,6 +626,7 @@ fn Companion.serve(mut c: Companion, f: bxr.input.Frame, i: u64) {
         e = match on {
             .Main => match c.screen {
                 .Talk => feed(mut c.talk.p, mut c.reach[i], h, tip, i)
+                .Detail => feed(mut c.detail.p, mut c.reach[i], h, tip, i)
                 .Ask => feed(mut c.ask.p, mut c.reach[i], h, tip, i)
                 _ => if c.list.len() > 0 { feed(mut c.list[0].p, mut c.reach[i], h, tip, i) } else { Option<bxr.ui.Event>.None }
             }
@@ -625,6 +644,10 @@ fn Companion.serve(mut c: Companion, f: bxr.input.Frame, i: u64) {
                 c.talk.p.feedback(mut c.world, it, hand)
                 if it == bxr.ui.Event.Press(c.talk.talk) { c.holder = .Some(i); c.spoken = .Main }
                 if it is .Click(id) { c.press_talk(id) }
+            }
+            .Detail => {
+                c.detail.p.feedback(mut c.world, it, hand)
+                if it == bxr.ui.Event.Click(c.detail.back) { c.go(.Talk); c.act(BACK, 0) }
             }
             .Ask => {
                 c.ask.p.feedback(mut c.world, it, hand)
@@ -651,10 +674,31 @@ fn Companion.serve(mut c: Companion, f: bxr.input.Frame, i: u64) {
     }
 }
 
+/// Lets hand `i` scroll what is on show, and opens the tool call it taps.
+fn Companion.slide(mut c: Companion, i: u64, dt: f32) {
+    let h = c.tracker.hands[i]
+    let r = c.reach[i]
+    let tap = match c.screen {
+        .Talk => c.talk.feed.touch(c.talk.p, r, h, i, dt)
+        .Detail => c.detail.feed.touch(c.detail.p, r, h, i, dt)
+        _ => Option<u32>.None
+    }
+    let .Some(key) = tap else { return }
+    c.world.sound(bxr.abi.SND_CLICK, r.at, 0.5, 1.0)
+    c.world.haptic(i.to_u32(), 0.5, 12.0)
+    c.key = key
+    c.act(OPEN_STEP, 0)
+}
+
+/// Asks for what comes into view and isn't here yet, when there is nothing else to ask for.
+fn Companion.want(mut c: Companion) {
+    if c.action != 0 || !c.large() { return }
+    if c.screen == .Talk { if c.talk.feed.wants() is .Some(_) { c.act(OLDER, 0) } }
+    if c.screen == .Detail { if c.detail.feed.wants() is .Some(key) { c.key = key; c.act(REST_OF, 0) } }
+}
+
 fn Companion.press_talk(mut c: Companion, id: bxr.ui.Id) {
-    let page = CHAT_LINES.to_i64() - 1
-    if id == c.talk.earlier { c.talk.turn(mut c.world, -page, c.kit.theme_for(c.blend)) }
-    if id == c.talk.later { c.talk.turn(mut c.world, page, c.kit.theme_for(c.blend)) }
+    if id == c.talk.latest { c.talk.feed.newest() }
     if id == c.talk.undo { c.act(UNDO, 0) }
     if id == c.talk.redo { c.act(REDO, 0) }
     if id == c.talk.stop { c.act(STOP, 0) }
@@ -718,6 +762,7 @@ fn Companion.covers(c: Companion, ray: bxr.input.Pose) -> bool {
     if !c.large() { return false }
     c.hold.covers(ray) || match c.screen {
         .Talk => met(c.talk.p, ray)
+        .Detail => met(c.detail.p, ray)
         .Ask => met(c.ask.p, ray)
         _ => c.list.len() > 0 && met(c.list[0].p, ray)
     }
@@ -760,7 +805,13 @@ fn Companion.hear(mut c: Companion, v: std.json.Value) {
         if s.get_view("seconds") is .Some(n) { seconds = (n.as_f64() ?? -1.0).to_f32() }
         c.caption.say(mut c.world, text_of(s, "text") ?? "", text_of(s, "note") ?? "", seconds)
     }
-    if v.get_view("chat") is .Some(lines) { c.talk.chat(mut c.world, lines, c.kit.theme_for(c.blend)) }
+    if v.get_view("chat") is .Some(lines) { c.talk.feed.take(lines) }
+    if v.get_view("detail") is .Some(d) {
+        if d.is_object() {
+            c.detail.hear(mut c.world, d)
+            if flag_of(d, "fresh") ?? false { if c.screen == .Talk { c.go(.Detail, c.folded) } }
+        } else if c.screen == .Detail { c.go(.Talk, c.folded) }
+    }
     if v.get_view("ask") is .Some(a) {
         c.asked = a.is_object()
         if c.asked {

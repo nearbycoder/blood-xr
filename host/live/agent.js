@@ -1,6 +1,7 @@
 // Joins an agent app that runs on the person's computer to `app.live`, and so to the console on the
 // page and the panel in the headset: which one, whether it is busy, stopping it, and its requests for
-// permission. The live server adds this file to a page only when it was started with --agent.
+// permission. What it says and does is in `app.live.log`. The live server adds this file to a page
+// only when it was started with --agent.
 //
 // It is an EventTarget too, for anything that wants more than `app.live` shows:
 //   'state'     { state, agent, name, queued, choices, error }   state: off, starting, ready, working, waiting, failed
@@ -13,7 +14,7 @@
 const BUSY = ['starting', 'working', 'waiting'];
 
 class Agent extends EventTarget {
-  #live = null; #asked = null; #remark = ''; #last = '';
+  #live = null; #asked = null;
   state = { state: 'off', agent: null, name: null, queued: 0, choices: [] };
   models = null;
   /** Open requests by id, oldest first. The person sees one at a time. */
@@ -34,6 +35,7 @@ class Agent extends EventTarget {
     live.addEventListener('model', ({ detail }) => this.use(detail.model, detail.effort));
     live.addEventListener('asking', ({ detail }) => this.asking(detail.on));
     live.addEventListener('stop', () => this.stop());
+    live.addEventListener('renew', () => this.renew());
     live.addEventListener('decision', ({ detail }) => {
       if (detail.id !== this.#asked) return;
       this.#asked = null;
@@ -54,7 +56,7 @@ class Agent extends EventTarget {
       this.requests.delete(m.id);
       if (this.#asked === m.id) { this.#asked = null; this.#live?.ask(null); }
       this.#ask();
-    } else this.#tell(m);
+    }
   }
 
   #show() {
@@ -82,21 +84,8 @@ class Agent extends EventTarget {
     });
   }
 
-  /** What it does on the way goes in the transcript. Its last words arrive as its answer. */
-  #tell({ text, doing, done }) {
-    if (text) this.#remark += text;
-    if (doing) {
-      const line = this.#remark.trim() || doing;
-      if (line !== this.#last) this.#live?.dispatchEvent(new CustomEvent('note', { detail: { text: line } }));
-      this.#last = line;
-    }
-    if (doing || done) this.#remark = '';
-    if (done) this.#last = '';
-  }
-
   #drop() {
     this.requests.clear();
-    this.#remark = this.#last = '';
     if (this.#asked !== null) { this.#asked = null; this.#live?.ask(null); }
   }
 

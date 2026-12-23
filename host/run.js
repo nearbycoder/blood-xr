@@ -38,6 +38,8 @@ class App extends EventTarget {
   frames = 0;
   /** What `openSession` returned, while in a headset. */
   xr = null;
+  /** Whether there are words to read that may be off to the side. The edges of the view stay sharper then. */
+  reading = false;
   /** What stopped the experience, if something did. */
   error = null;
   x = null;
@@ -290,6 +292,7 @@ class App extends EventTarget {
       try {
         input.write(frame, pose, this.x.input);
         if (!this.#step(now)) return;
+        quality.reading = this.reading;
         quality.update(now, pose);
         renderer.drawXR(this.x, frame, pose);
       } catch (error) {

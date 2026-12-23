@@ -66,12 +66,18 @@ export class ClaudeAgent {
   }
 
   async turn(text) {
-    const { progress } = this.#ctx;
+    const { progress, step, stepped } = this.#ctx;
     this.#stopped = false;
     // One that gave up while it waited is replaced, and then says why.
     const child = this.#child = this.#next && !this.#next.exited ? this.#next : this.#start();
     this.#next = null;
     let result = null, broken = null;
+    const announced = new Set();
+    const doing = (block) => {
+      if (block?.type !== 'tool_use' || announced.has(block.id)) return;
+      if (block.id) announced.add(block.id);
+      progress({ doing: String(block.name).replace(SERVER, '') });
+    };
     child.on('message', (m) => {
       if (m.parent_tool_use_id) return;
       if (m.type === 'system' && m.subtype === 'init') {
@@ -80,8 +86,15 @@ export class ClaudeAgent {
         if (m.model) this.#ctx.using?.({ model: now?.id ?? m.model });
         if (!ours || ['failed', 'disabled', 'needs-auth'].includes(ours.status)) { broken = new AgentFault('tools', 'It started, but could not reach the tools for the world.'); child.interrupt(); }
       } else if (m.type === 'stream_event' && m.event?.delta?.type === 'text_delta') progress({ text: m.event.delta.text });
+      // It can take a while to write down all that a tool is to do, so what it is for is said before.
+      else if (m.type === 'stream_event' && m.event?.type === 'content_block_start') doing(m.event.content_block);
       else if (m.type === 'assistant') {
-        for (const block of m.message?.content ?? []) if (block.type === 'tool_use') progress({ doing: String(block.name).replace(SERVER, '') });
+        for (const block of m.message?.content ?? []) {
+          doing(block);
+          if (block.type === 'tool_use' && !String(block.name).startsWith(SERVER)) step(block.id, ...plainly(block.name, block.input ?? {}));
+        }
+      } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
+        for (const block of m.message.content) if (block.type === 'tool_result') stepped(block.tool_use_id, { content: contentOf(block.content), failed: block.is_error === true });
       } else if (m.type === 'result' && !result) {
         result = m;
         child.close(4000);
@@ -141,4 +154,22 @@ function describe(tool, input) {
   if (tool === 'Read') return { what: 'file', title: 'Read a file outside the project', text: input.file_path, more: input };
   if (tool === 'WebFetch' || tool === 'WebSearch') return { what: 'network', title: 'Use the internet', text: input.url ?? input.query, more: input };
   return { what: 'tool', title: `Use ${tool}`, text: '', more: input };
+}
+
+/** A call of one of its own tools, as `steps.mjs` knows them. */
+function plainly(tool, input) {
+  const file = input.file_path ?? input.notebook_path;
+  if (tool === 'Bash' || tool === 'PowerShell') return ['command', { command: input.command }];
+  if (tool === 'Edit') return ['edit', { files: [{ path: file, before: input.old_string, after: input.new_string }] }];
+  if (tool === 'Write' || tool === 'NotebookEdit') return ['edit', { files: [{ path: file, after: input.content ?? input.new_source }] }];
+  if (tool === 'Read') return ['read', { path: file, ...(input.offset ? { about: `from line ${input.offset}` } : {}) }];
+  if (tool === 'Grep' || tool === 'Glob') return ['search', { what: input.pattern, where: input.path ?? input.glob }];
+  if (tool === 'WebFetch' || tool === 'WebSearch') return ['web', { what: input.url ?? input.query }];
+  return [String(tool), input];
+}
+
+/** What a tool gave back, in the shape MCP has it. */
+function contentOf(content) {
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  return (Array.isArray(content) ? content : []).map((c) => (c.type === 'image' && c.source?.type === 'base64' ? { type: 'image', data: c.source.data, mimeType: c.source.media_type } : c));
 }

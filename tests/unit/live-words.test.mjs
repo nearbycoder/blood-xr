@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { calls, colour, summary } from '../../host/live/changes.js';
-import { brief, trials } from '../../host/live/companion.js';
+import { trials } from '../../host/live/companion.js';
+import { brief } from '../../host/live/panel-log.js';
 
 test('things are called by their name, or by what can be seen of them', () => {
   assert.equal(calls({ id: '1:2', name: 'lamp', color: '#ff0000' }), 'lamp');

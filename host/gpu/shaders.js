@@ -94,6 +94,11 @@ struct Surface {
   @location(9) @interpolate(flat, either) rotation: vec4f,
 }
 
+// How far a pixel reaches in the distances of the letters' picture, from how its place there changes.
+// The distances themselves are level along the middle of a stroke, so a stroke a pixel wide would come
+// out sharp, just under the threshold, and gone.
+fn softness(dx: vec2f, dy: vec2f) -> f32 { return clamp((length(dx) + length(dy)) * 26.0, 0.004, 0.36); }
+
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
 @vertex fn vertex(
@@ -273,9 +278,16 @@ fn relief(at: vec3f) -> vec4f {
       alpha *= real(metal.a);
     }
   } else if (SHADE == TEXT) {
-    let edge = textureSample(tex, tex_sampler, in.uv).r;
-    let w = max(0.7 * fwidth(edge), 0.004);
-    alpha *= real(smoothstep(0.5 - w, 0.5 + w, edge));
+    // How much of a pixel the letter covers, from four samples, which keep the smallest text whole.
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let w = softness(dx, dy);
+    let a = 0.125 * dx + 0.375 * dy;
+    let b = 0.375 * dx - 0.125 * dy;
+    let edge = vec4f(
+      textureSampleBias(tex, tex_sampler, in.uv + a, -1.0).r, textureSampleBias(tex, tex_sampler, in.uv - a, -1.0).r,
+      textureSampleBias(tex, tex_sampler, in.uv + b, -1.0).r, textureSampleBias(tex, tex_sampler, in.uv - b, -1.0).r);
+    alpha *= real(dot(smoothstep(vec4f(0.5 - 1.2 * w), vec4f(0.5 + 0.8 * w), edge), vec4f(0.25)));
   } else if (SHADE == GRID) {
     // Thin lines are drawn one pixel wide and dimmed instead, and once cells shrink below a pixel the
     // grid settles to its average, so nothing crawls in the distance.
