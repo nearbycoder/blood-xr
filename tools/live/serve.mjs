@@ -10,12 +10,13 @@ import { parseArgs } from './mcp.mjs';
 
 const AGENT_OPTIONS = { '--agent': 'agent', '--agent-command': 'command', '--agent-model': 'model', '--agent-effort': 'effort' };
 
-/** `{ agent, command, model, effort, list, rest }`, with the bridge's own options in `rest`. */
+/** `{ agent, command, model, effort, allowAll, list, rest }`, with the bridge's own options in `rest`. */
 export function parseServeArgs(argv) {
   const out = { rest: [] };
   for (let i = 0; i < argv.length; i++) {
     const key = AGENT_OPTIONS[argv[i]];
     if (argv[i] === '--agents') out.list = true;
+    else if (argv[i] === '--allow-all') out.allowAll = true;
     else if (!key) out.rest.push(argv[i]);
     else if (!argv[i + 1] || (argv[i + 1].startsWith('--') && key !== 'command')) throw new Error(`${argv[i]} needs a value.`);
     else out[key] = argv[++i];
@@ -23,6 +24,7 @@ export function parseServeArgs(argv) {
   if (out.agent && out.command) throw new Error('Give --agent or --agent-command, not both.');
   if (out.agent && out.agent !== 'ask' && !APPS.some((a) => a.id === out.agent)) throw new Error(`There is no agent "${out.agent}". There are: ${APPS.map((a) => a.id).join(', ')}, or "ask" to choose on the page.`);
   if ((out.model || out.effort) && !out.agent && !out.command) throw new Error('--agent-model and --agent-effort go with --agent.');
+  if (out.allowAll && !out.agent && !out.command) throw new Error('--allow-all goes with --agent.');
   return out;
 }
 
@@ -57,7 +59,11 @@ export async function serveLive(argv) {
   // Without --agent nothing can be started from a page.
   let pending = null;
   if (asked.agent || own) {
-    const host = bridge.host = new Host(bridge, { apps: own ? [own] : APPS, model: asked.model, effort: asked.effort });
+    const host = bridge.host = new Host(bridge, { apps: own ? [own] : APPS, model: asked.model, effort: asked.effort, allowAll: asked.allowAll });
+    const warn = () => say(host.state.asks ? 'It asks before it runs a command or changes a file outside the tools for the world.' : 'It does NOT ask first: whoever is paired can have it run commands and change files on this computer. Say "ask me first" in the world to change that.');
+    if (!host.state.asks) warn();
+    host.on('asking', warn);
+    host.on('allowed', (r) => say(`${r.name}, without asking: ${r.title}${r.text ? `\n${r.text}` : ''}`));
     let last = '', shown = '';
     host.on('state', (s) => {
       const line = s.error ? s.error.text : s.state === 'ready' && last !== 'working' ? `${s.name} is ready. It answers when you speak or type in the world.` : null;
@@ -65,6 +71,7 @@ export async function serveLive(argv) {
       shown = line ?? (s.state === 'starting' ? '' : shown);
       last = s.state;
     });
+    host.on('model', (m) => say(`${m.name} uses ${m.model}${m.effort ? `, ${m.effort} effort` : ''}.`));
     host.on('request', (r) => { pending = r.id; say(`\n${r.name} asks: ${r.title}\n${[r.text, r.details].filter(Boolean).join('\n')}\nAnswer in the page or the headset, or type yes or no here.`); });
     host.on('resolved', (id, allowed) => { if (pending === id) pending = null; say(allowed ? 'Allowed, this once.' : 'Refused.'); });
     host.on('trouble', (text) => say(text));

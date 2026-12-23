@@ -30,7 +30,7 @@ for (const [way, id] of Object.entries(WAYS)) {
   test(`${way}: what is said is one turn, with our tools and the answer spoken`, async (t) => {
     const { bridge, host, fakes } = await start(t, id);
     assert.equal(host.state.state, 'ready');
-    assert.equal(fakes.log.some((l) => l.got), false, 'nothing is sent before anyone speaks');
+    assert.equal(fakes.log.some((l) => JSON.stringify(l.got ?? '').includes('The person')), false, 'no turn before anyone speaks');
     assert.equal(await bridge.say('paint this blue'), 'It is blue now.');
     assert.deepEqual(bridge.edits.map((e) => e.method), ['command']);
     const tools = fakes.log.find((l) => l.tools).tools;
@@ -243,8 +243,8 @@ test('a request runs out, and is repeated to a page that joins', async (t) => {
   const { id } = await request;
   const again = [];
   bridge.emit('joined', { ws: { send: (text) => again.push(JSON.parse(text)) } });
-  assert.deepEqual(again.map((m) => m.type), ['agent_state', 'agent_request']);
-  assert.ok(again[1].seconds > 290 && again[1].seconds <= 300);
+  assert.deepEqual(again.map((m) => m.type), ['agent_state', 'agent_models', 'agent_request']);
+  assert.ok(again[2].seconds > 290 && again[2].seconds <= 300);
   const resolved = bridge.until((m) => m.type === 'agent_resolved');
   t.mock.timers.tick(5 * 60_000);
   assert.deepEqual(await resolved, { type: 'agent_resolved', id, allowed: false });

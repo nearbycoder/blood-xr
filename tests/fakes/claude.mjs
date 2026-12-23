@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs';
 import { COMMAND, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
 
 if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: !set().signedOut })); process.exit(); }
+const MODELS = [
+  { value: 'default', resolvedModel: 'claude-opus-9', displayName: 'Default (recommended)', description: 'Opus 9' },
+  { value: 'opus', resolvedModel: 'claude-opus-9', displayName: 'Opus 9', description: 'For complex work', supportedEffortLevels: ['low', 'high', 'ultra'] },
+  { value: 'haiku', resolvedModel: 'claude-haiku-9', displayName: 'Haiku 9', description: 'Fastest' },
+  { value: 'claude-opus-8', resolvedModel: 'claude-opus-8', displayName: 'Opus 8', description: 'For complex work', overflow: true, supportedEffortLevels: ['low', 'high'] },
+];
 const option = (name) => args[args.indexOf(name) + 1];
 const resume = args.includes('--resume') ? option('--resume') : null;
 
@@ -10,14 +16,15 @@ let stop;
 const stopped = new Promise((done) => { stop = done; });
 process.on('SIGINT', () => stop());
 
-const lines = eachMessage(async ({ message }) => {
+const lines = eachMessage(async ({ type, message }) => {
+  if (type === 'control_request') return set().noList || send({ type: 'control_response', response: { subtype: 'success', request_id: 'models', response: { models: MODELS } } });
   if (resume && !conversation.has(resume)) {
     send({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [`No conversation found with session ID: ${resume}`] });
     process.exit(1);
   }
   const id = resume ?? conversation.start();
   const server = await mcp(JSON.parse(readFileSync(option('--mcp-config'), 'utf8')).mcpServers['blood-xr']);
-  send({ type: 'system', subtype: 'init', session_id: id, mcp_servers: [{ name: 'blood-xr', status: set().noTools ? 'failed' : 'connected' }] });
+  send({ type: 'system', subtype: 'init', session_id: id, model: MODELS.find((m) => m.value === (args.includes('--model') ? option('--model') : 'default')).resolvedModel, mcp_servers: [{ name: 'blood-xr', status: set().noTools ? 'failed' : 'connected' }] });
   const text = message.content[0].text;
   conversation.add(id);
   const use = (name) => send({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } });
