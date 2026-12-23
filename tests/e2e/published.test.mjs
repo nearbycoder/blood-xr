@@ -22,7 +22,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
 }
 
 test('the check notices what must not be published', () => {
-  assert.match(checkWasm(readFileSync('dist/hello.wasm'))[0], /bxr_command/);
+  const found = checkWasm(readFileSync('dist/hello.wasm')).join();
+  assert.match(found, /bxr_command/);
+  assert.match(found, /bxr_panel_boot/);
   assert.equal(checkPage('<!doctype html><meta name="bxr-live">').length, 1);
   assert.equal(checkPage('<script src="/host/run.js"></script>').length, 1);
   assert.equal(checkPage('<script src="https://cdn.example/x.js"></script>').length, 1);

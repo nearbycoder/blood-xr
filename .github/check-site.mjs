@@ -44,7 +44,7 @@ export function checkPage(html) {
 export function checkWasm(bytes) {
   const names = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name);
   if (!names.some((name) => name.startsWith('bxr_'))) return [];
-  const problems = ['bxr_command', 'bxr_snapshot', 'bxr_resume', 'bxr_reply'].filter((name) => names.includes(name))
+  const problems = names.filter((name) => /^bxr_(command|snapshot|resume|reply|panel_.*)$/.test(name))
     .map((name) => `exports ${name}, so it was not built for publishing`);
   if (!names.includes('bxr_frame')) problems.push('has no bxr_frame');
   return problems;
