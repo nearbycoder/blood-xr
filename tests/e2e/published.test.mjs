@@ -1,6 +1,8 @@
 // What people download: every demo built for publishing, without the exports that let an agent in.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { checkPage, checkSite, checkWasm } from '../../.github/check-site.mjs';
@@ -31,4 +33,10 @@ test('the check notices what must not be published', () => {
   assert.deepEqual(checkPage(`<a href="https://github.com">x</a><link rel="canonical" href="https://bloodxr.com/">
     <meta property="og:image" content="https://bloodxr.com/site/card.png"><img src="a.png">`), []);
   assert.ok(checkSite('docs').problems.length >= 2, 'an empty site is a mistake too');
+  const site = mkdtempSync(join(tmpdir(), 'bxr-site-'));
+  try {
+    mkdirSync(join(site, 'x.mlmodelc'));
+    for (const file of ['a.gguf', 'a.gguf.neutts-sme', 'amelia.mtv', 'x.mlmodelc/w.bin', 'speak.py']) writeFileSync(join(site, file), '');
+    assert.equal(checkSite(site).problems.filter((p) => p.includes('belongs to the voices')).length, 5);
+  } finally { rmSync(site, { recursive: true, force: true }); }
 });
