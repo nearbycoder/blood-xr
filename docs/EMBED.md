@@ -1,0 +1,55 @@
+# Putting an experience on a page
+
+```html
+<style>
+  blood-xr { display: block; aspect-ratio: 16 / 9; }
+</style>
+<blood-xr src="game.wasm" poster="game.webp" aria-label="Skittles in a barn"></blood-xr>
+<script type="module" src="host/element.js"></script>
+```
+
+Set the size in your own CSS, as above, so that nothing moves when the script arrives.
+
+| Attribute | |
+|---|---|
+| `src` | The experience. Changing it swaps the running one in place. |
+| `poster` | A picture to show until there is something to see. |
+| `modes` | `vr ar` unless given. Which headset buttons to offer, favourite first. Only those that the device and the experience support appear. |
+| `activate` | `visible` (the default) starts it when it scrolls into view. `click` waits for a press, and downloads nothing before it. |
+| `aria-label` | What the scene is, for screen readers. |
+| `renderer`, `font` | `webgpu` to try WebGPU; another font atlas. |
+
+Someone who asks their system for less motion always gets a Start button.
+
+**Several on one page.** A browser allows a page 8 to 16 WebGL contexts. Give all but the first
+`activate="click"`, and call `stop()` on those nobody is using.
+
+| | |
+|---|---|
+| `start()`, `stop()` | Run it; end it and free its context. Both return promises. |
+| `enter('vr')` | Same as the button. Call it from a click. |
+| `app` | The running app from `host/run.js`, or `null`. |
+| `state` | `idle`, `loading`, `running` or `failed`. |
+
+Events don't bubble: `ready` (something is on screen), `enter` (`detail.mode`), `leave`, and `error`
+(`detail.code`, `detail.message`, and `detail.fatal` when it has stopped). The element already tells
+the person what went wrong and how to go on. `enter` can come before `ready` when someone goes
+straight in from a poster.
+
+**Style** it with `--bxr-accent`, `--bxr-on-accent`, `--bxr-background`, `--bxr-radius`, `--bxr-gap`
+and `--bxr-font`, or `::part()`: `button`, `start`, `enter`, `enter-vr`, `enter-ar`, `leave`, `fill`,
+`bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
+
+**Links.** `World.navigate(url)` in a headset opens another page of your site without leaving it, if
+that page has a `<blood-xr>`. Its experience runs on the host already loaded, and the page itself
+loads when the headset comes off. Any other link ends the session and is followed.
+
+**Offline and installable.** On the copy of the site you are about to publish, run this last:
+
+```sh
+node host/pwa/build.mjs site/demos/hello --root site
+```
+
+It writes `sw.js` and `app.webmanifest`, and edits the page to use them. Files an experience loads
+from outside its page's folder have to be named after the folder. Run it again for every release: it
+hashes each file, and visitors get a version whole or not at all. On localhost nothing is kept.
