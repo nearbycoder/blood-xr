@@ -1,0 +1,641 @@
+/// Changes as text, for the page to keep on the person's device, and back again.
+///
+/// The text may be old, cut short, or written by somebody else, and the world it is given to may have
+/// changed since. So every item is read on its own, checked like any request, and skipped if it no
+/// longer fits. Nothing in it is ever run, and nothing in it can stop a world from opening.
+namespace bxr.live
+
+const SAVED_VERSION: u64 = 1
+/// More than anybody changes by hand. The page has a limit in bytes as well.
+const MAX_SAVED: u64 = 1000
+
+// ── Writing ────────────────────────────────────────────────────────────────────────────────────
+
+/// Five decimals: a hundredth of a millimetre, and a turn of a thousandth of a degree.
+fn put_fine(mut o: std.json.Writer, v: f32) {
+    let n = v.to_f64() * 100000.0
+    let whole = if n < 0.0 { -((-n + 0.5).to_i64()) } else { (n + 0.5).to_i64() }
+    o.f64(whole.to_f64() / 100000.0)
+}
+
+fn put_fine3(mut o: std.json.Writer, name: str, v: math.Vec3) {
+    o.key(name)
+    o.begin_array()
+    for n in [v.x, v.y, v.z] { put_fine(mut o, n) }
+    o.end_array()
+}
+
+fn put_fine4(mut o: std.json.Writer, name: str, q: math.Quat) {
+    o.key(name)
+    o.begin_array()
+    for n in [q.x, q.y, q.z, q.w] { put_fine(mut o, n) }
+    o.end_array()
+}
+
+/// Meshes and materials without a name are numbered in the order the code makes them, which says nothing
+/// about the next visit. So what they are goes with the number.
+fn label_with(marks: [Mark], label: str, named: bool, i: u64) -> str {
+    if named || i >= marks.len { return label.clone() }
+    "$label ${marks[i].key}.${marks[i].nth}.${marks[i].of}"
+}
+
+fn Live.mesh_ref(l: Live, w: bxr.World, id: bxr.MeshId) -> str {
+    label_with(l.mesh_marks, mesh_label(w, id), !w.mesh_name(id).is_empty(), id.raw.to_u64())
+}
+
+fn Live.material_ref(l: Live, w: bxr.World, id: bxr.MaterialId) -> str {
+    label_with(l.material_marks, material_label(w, id), !w.material_name(id).is_empty(), id.raw.to_u64())
+}
+
+/// How the next visit finds a thing: by name, or else by what it was at the start. A thing that edits
+/// added is known by its number.
+fn Live.put_ref(l: Live, mut o: std.json.Writer, w: bxr.World, e: bxr.Entity) -> bool {
+    o.begin_object()
+    let found = false
+    for i in 0..l.owned.len() {
+        if l.owned[i] == e { o.field_u64("added", i); found = true }
+    }
+    if !found {
+        let i = l.start_of(e)
+        if i != NOWHERE { l.put_start(mut o, w, i); found = true }
+    }
+    o.end_object()
+    found
+}
+
+fn Live.put_start(l: Live, mut o: std.json.Writer, w: bxr.World, i: u64) {
+    let s = l.starts[i].look.clone()
+    let p = l.known.prints[i]
+    if !s.name.is_empty() {
+        o.field_str("name", s.name)
+        if p.kinds == 1 { return }
+    }
+    // The first three are for people and agents to read; `is` is what finds it.
+    o.field_str("mesh", mesh_label(w, s.mesh))
+    o.field_str("material", material_label(w, s.material))
+    put_fine3(mut o, "at", s.pos)
+    o.key("is")
+    o.begin_array()
+    for n in [p.whole, p.nth, p.of, p.spot, p.spots, p.kind, p.kinds] { o.u64(n) }
+    o.end_array()
+}
+
+fn Live.put_look(l: Live, mut o: std.json.Writer, w: bxr.World, k: Look, mask: u32) {
+    if (mask & POS) != 0 { put_fine3(mut o, "position", k.pos) }
+    if (mask & ROT) != 0 { put_fine4(mut o, "rotation", k.rot) }
+    if (mask & SCALE) != 0 { put_fine3(mut o, "scale", k.scale) }
+    if (mask & COLOR) != 0 { o.field_u64("tint", k.color.to_u64()) }
+    if (mask & PARAM) != 0 { o.key("param"); put_fine(mut o, k.param) }
+    if (mask & SHOWN) != 0 { o.field_bool("shown", k.shown) }
+    if (mask & MESH) != 0 { o.field_str("mesh", l.mesh_ref(w, k.mesh)) }
+    if (mask & MATERIAL) != 0 { o.field_str("material", l.material_ref(w, k.material)) }
+    if (mask & NAME) != 0 { o.field_str("name", k.name) }
+    if (mask & PARENT) != 0 {
+        o.key("parent")
+        match k.parent {
+            .Some(p) => { let _ = l.put_ref(mut o, w, p) }
+            .None => o.null()
+        }
+    }
+}
+
+fn put_material_fields(mut o: std.json.Writer, m: bxr.Material, mask: u32) {
+    if (mask & M_SHADE) != 0 { o.field_u64("shade", m.shade.to_u64()) }
+    if (mask & M_FLAGS) != 0 { o.field_u64("flags", m.flags.to_u64()) }
+    if (mask & M_TEXTURE) != 0 { o.field_u64("texture", m.texture.to_u64()) }
+    if (mask & M_ROUGH) != 0 { o.key("roughness"); put_fine(mut o, m.roughness) }
+    if (mask & M_METAL) != 0 { o.key("metallic"); put_fine(mut o, m.metallic) }
+    if (mask & M_COLOR) != 0 { put_fine3(mut o, "color", m.color) }
+    if (mask & M_OPACITY) != 0 { o.key("opacity"); put_fine(mut o, m.opacity) }
+    if (mask & M_EMISSIVE) != 0 { put_fine3(mut o, "emissive", m.emissive) }
+    if (mask & M_PARAMS) != 0 {
+        o.key("params")
+        o.begin_array()
+        for n in [m.params.x, m.params.y, m.params.z, m.params.w] { put_fine(mut o, n) }
+        o.end_array()
+    }
+}
+
+const ALL: u32 = 0xffff_ffff
+
+/// The text was JSON when it was read, so this can't fail.
+fn put_raw(mut o: std.json.Writer, s: str) { try { o.raw(s)? } catch { std.json.Bad { .. } => o.null() } }
+
+/// How many things differ from what the code made. A thing that is only here for now, because the code
+/// made it after it started and could make another in its place, doesn't count.
+pub fn Live.count(l: Live, w: bxr.World) -> u64 {
+    let n = l.changed.len() + l.asleep.len() + if l.sky_kept.mask != 0 { 1u64 } else { 0u64 }
+    for i in 0..l.kept.len() { if l.kept[i].start != NOWHERE { n += 1 } }
+    for e in l.owned { if w.alive(e) { n += 1 } }
+    for p in l.patches { if w.alive(p.e) && l.lasts(p.on) { n += 1 } }
+    n + l.asleep_paint.len()
+}
+
+/// Whether the next visit can tell which thing this is.
+fn Live.lasts(l: Live, e: bxr.Entity) -> bool { l.owned.contains(e) || l.start_of(e) != NOWHERE }
+
+fn Live.passing(l: Live, w: bxr.World) -> u64 {
+    let n: u64 = 0
+    for p in l.patches { if w.alive(p.e) && !l.lasts(p.on) { n += 1 } }
+    for i in 0..l.kept.len() { if l.kept[i].start == NOWHERE { n += 1 } }
+    n
+}
+
+/// Everything changed here, as one JSON object for [`Live.apply`].
+pub fn Live.saved(l: Live, w: bxr.World) -> str { l.written(w, false) }
+
+/// `running` adds what only the next build of a world that is still open needs to know.
+fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_u64("version", SAVED_VERSION)
+    o.key("things")
+    o.begin_array()
+    for i in 0..l.kept.len() {
+        if l.kept[i].start == NOWHERE { continue }
+        o.begin_object()
+        o.key("thing")
+        o.begin_object()
+        l.put_start(mut o, w, l.kept[i].start)
+        o.end_object()
+        let mask = l.kept[i].mask
+        let lifted = l.kept[i].lifted
+        o.key("set")
+        o.begin_object()
+        l.put_look(mut o, w, l.kept[i].want, mask & ~(lifted & (POS | ROT | SCALE)))
+        o.end_object()
+        // What the code writes every frame, so that the next visit needn't find out again.
+        if lifted != 0 { o.field_u64("lifted", lifted.to_u64()) }
+        // The code may have moved it before the person did, and then where it starts says nothing
+        // about how far they moved it.
+        let by = lifted | (mask & differs(l.kept[i].base, l.starts[l.kept[i].start].look))
+        if (by & POS) != 0 { put_fine3(mut o, "moved", l.kept[i].by.pos) }
+        if (by & ROT) != 0 { put_fine4(mut o, "turned", l.kept[i].by.turn) }
+        if (by & SCALE) != 0 { put_fine3(mut o, "grown", l.kept[i].by.grow) }
+        if running && l.kept[i].freed != 0 { o.field_u64("freed", l.kept[i].freed.to_u64()) }
+        o.key("was")
+        o.begin_object()
+        l.put_look(mut o, w, l.starts[l.kept[i].start].look, mask & ~(NAME | PARENT))
+        o.end_object()
+        o.end_object()
+    }
+    for s in l.asleep { put_raw(mut o, s) }
+    o.end_array()
+
+    o.key("added")
+    o.begin_array()
+    for i in 0..l.owned.len() {
+        let e = l.owned[i]
+        if !w.alive(e) { continue }
+        o.begin_object()
+        o.field_u64("number", i)
+        let k = look(w, e)
+        // The mesh of a painted thing has holes that only this visit has.
+        k.mesh = l.whole_mesh(e, k.mesh)
+        l.put_look(mut o, w, k, POS | ROT | SCALE | COLOR | PARAM | SHOWN | MESH | MATERIAL | NAME | if k.parent is .Some(_) { PARENT } else { 0u32 })
+        o.end_object()
+    }
+    o.end_array()
+
+    o.key("painted")
+    o.begin_array()
+    for p in l.patches {
+        if !w.alive(p.e) || !l.lasts(p.on) { continue }
+        o.begin_object()
+        o.key("thing")
+        let _ = l.put_ref(mut o, w, p.on)
+        put_fine3(mut o, "point", p.point)
+        let k = look(w, p.e)
+        l.put_look(mut o, w, k, COLOR | MATERIAL | (differs(nobody().want, k) & (POS | ROT | SCALE | SHOWN)))
+        o.end_object()
+    }
+    for s in l.asleep_paint { put_raw(mut o, s) }
+    o.end_array()
+
+    o.key("materials")
+    o.begin_array()
+    for id in l.made {
+        if !l.in_use(w, id) { continue }
+        o.begin_object()
+        o.field_str("name", w.material_name(id))
+        put_material_fields(mut o, w.material_at(id), ALL)
+        o.end_object()
+    }
+    o.end_array()
+    o.key("looks")
+    o.begin_array()
+    for c in l.changed {
+        o.begin_object()
+        o.field_str("material", l.material_ref(w, c.id))
+        o.key("set")
+        o.begin_object()
+        put_material_fields(mut o, c.want, c.mask)
+        o.end_object()
+        o.key("was")
+        o.begin_object()
+        put_material_fields(mut o, l.materials[c.id.raw.to_u64()], c.mask)
+        o.end_object()
+        o.end_object()
+    }
+    o.end_array()
+    if l.sky_kept.mask != 0 {
+        o.key("env")
+        o.begin_object()
+        for i in 0..ENV_FIELDS {
+            if (l.sky_kept.mask >> i.to_u32() & 1) == 0 { continue }
+            o.key("${env_name(i)}")
+            o.begin_array()
+            for v in [env_field(l.sky_kept.want, i), env_field(l.sky, i)] { for n in [v.x, v.y, v.z] { put_fine(mut o, n) } }
+            o.end_array()
+        }
+        o.end_object()
+    }
+    o.end_object()
+    o.finish()
+}
+
+fn env_name(i: u64) -> str {
+    match i {
+        0 => "sun_direction"
+        1 => "sun_color"
+        2 => "exposure"
+        3 => "fog_start"
+        4 => "fog_end"
+        5 => "sky_top"
+        6 => "sky_horizon"
+        _ => "sky_ground"
+    }
+}
+
+fn Live.in_use(l: Live, w: bxr.World, id: bxr.MaterialId) -> bool {
+    for i in 0..l.kept.len() { if (l.kept[i].mask & MATERIAL) != 0 && l.kept[i].want.material == id { return true } }
+    for i in 0..w.slots() { if w.entity_at(i) is .Some(e) { if w.material_of(e) == id { return true } } }
+    false
+}
+
+/// `changes`: what is different here, for the page to keep and for an agent to read.
+fn Live.changes(l: Live, w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    only(v, "changes", [])?
+    let passing = l.passing(w)
+    let note = if passing > 0 { ",\"passing\":$passing" } else { "" }
+    "{\"ok\":true,\"count\":${l.count(w)}$note,\"changes\":${l.saved(w)}}"
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────────────────────────
+
+fn numbers4(v: std.json.Value) -> math.Quat fails { Fault } {
+    if !v.is_array() || v.len() != 4 { fail Fault { text: "a turn is four numbers" } }
+    rotation(v, "rotation")?
+}
+
+fn whole_in(v: std.json.Value, what: str, most: u64) -> u32 fails { Fault } {
+    let n = v.as_u64() ?? fail Fault { text: "\"$what\" is a whole number." }
+    if n > most { fail Fault { text: "\"$what\" is at most $most." } }
+    n.to_u32()
+}
+
+struct Added { number: u64, e: bxr.Entity }
+
+/// Finds what a saved item is about, or nothing if there is any doubt.
+fn Live.thing(l: Live, w: bxr.World, v: std.json.Value, added: [Added]) -> Option<bxr.Entity> {
+    if v.get_view("added") is .Some(n) {
+        let number = n.as_u64()?
+        for a in added { if a.number == number { return .Some(a.e) } }
+        return .None
+    }
+    if v.get_view("is") is .Some(list) {
+        let n: [u64; 7] = [0; 7]
+        if list.len() != 7 { return .None }
+        for i in 0..7u64 { n[i] = list.at_view(i)?.as_u64()? }
+        // More than any world holds, and it is counted to.
+        if n[1] >= l.starts.len() { return .None }
+        let p = Print { whole: n[0], nth: n[1], of: n[2], spot: n[3], spots: n[4], kind: n[5], kinds: n[6], kth: 0 }
+        if l.bridge is .Some(b) { if b.was.find(p) is .Some(old) { return b.to[old.slot.to_u64()] } }
+        return l.known.find(p)
+    }
+    let name = v.get_view("name")?.as_str()?
+    let found: Option<bxr.Entity> = .None
+    for s in l.starts {
+        if s.look.name != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(s.e)
+    }
+    found
+}
+
+/// Reads what [`label_with`] wrote. A number alone is no answer here, unlike in a request.
+fn from_label(marks: [Mark], label: str, prefix: str) -> Option<u64> {
+    if !label.starts_with(prefix) { return .None }
+    let gap = label.find(" ") catch { std.NotFound { .. } => return .None }
+    let parts = label[gap + 1..label.len()].clone().split(".")
+    if parts.len() != 3 { return .None }
+    let n: [u64; 3] = [0; 3]
+    for i in 0..3u64 { n[i] = numbered(parts[i], "")? }
+    marked(marks, Mark { key: n[0], nth: n[1], of: n[2] })
+}
+
+fn Live.saved_mesh(l: Live, w: bxr.World, label: str) -> bxr.MeshId fails { Fault } {
+    if w.find_mesh(label) is .Some(id) { return id }
+    if l.bridge is .Some(b) { if from_label(b.meshes, label, "mesh:") is .Some(i) { if b.moves.meshes[i] is .Some(id) { return id } } }
+    let i = from_label(l.mesh_marks, label, "mesh:") ?? fail Fault { text: "that mesh is gone" }
+    bxr.MeshId { raw: i.to_u32() }
+}
+
+fn Live.has_mesh(l: Live, w: bxr.World, label: str) -> bool { try { let _ = l.saved_mesh(w, label)?; true } catch { Fault { .. } => false } }
+fn Live.has_material(l: Live, w: bxr.World, label: str) -> bool { try { let _ = l.saved_material(w, label)?; true } catch { Fault { .. } => false } }
+
+fn Live.saved_material(l: Live, w: bxr.World, label: str) -> bxr.MaterialId fails { Fault } {
+    if w.find_material(label) is .Some(id) { return id }
+    if l.bridge is .Some(b) { if from_label(b.materials, label, "material:") is .Some(i) { if b.moves.materials[i] is .Some(id) { return id } } }
+    let i = from_label(l.material_marks, label, "material:") ?? fail Fault { text: "that material is gone" }
+    bxr.MaterialId { raw: i.to_u32() }
+}
+
+/// Reads the fields of a look over `from`. Returns which were there.
+///
+/// `past` is for what the code had. A mesh or a material without a name that isn't there any more may just
+/// have been given another size or colour, so then that field is left out.
+fn Live.read_look(
+    mut l: Live, mut w: bxr.World, v: std.json.Value, mut to: Look, added: [Added], past: bool = false,
+) -> u32 fails { Fault } {
+    let mask: u32 = 0
+    if v.get_view("position") is .Some(p) { to.pos = vec3(p, "position")?; mask = mask | POS }
+    if v.get_view("rotation") is .Some(q) { to.rot = numbers4(q)?; mask = mask | ROT }
+    if v.get_view("scale") is .Some(s) { to.scale = vec3(s, "scale")?; mask = mask | SCALE }
+    if v.get_view("tint") is .Some(c) { to.color = whole_in(c, "tint", 0xffff_ffff)?; mask = mask | COLOR }
+    if v.get_view("param") is .Some(n) { to.param = number(n, "param")?; mask = mask | PARAM }
+    if v.get_view("shown") is .Some(b) { to.shown = flag(b, "shown")?; mask = mask | SHOWN }
+    if v.get_view("mesh") is .Some(m) {
+        let label = words(m, "mesh")?
+        if !past || !label.starts_with("mesh:") || l.has_mesh(w, label) {
+            to.mesh = if label.starts_with("shape ") { l.shape(mut w, label[6..label.len()].clone())? } else { l.saved_mesh(w, label)? }
+            mask = mask | MESH
+        }
+    }
+    if v.get_view("material") is .Some(m) {
+        let label = words(m, "material")?
+        if !past || !label.starts_with("material:") || l.has_material(w, label) { to.material = l.saved_material(w, label)?; mask = mask | MATERIAL }
+    }
+    if v.get_view("name") is .Some(n) { to.name = new_name(n)?; mask = mask | NAME }
+    if v.get_view("parent") is .Some(p) {
+        to.parent = if p.is_null() { .None } else {
+            .Some(l.thing(w, p, added) ?? fail Fault { text: "what it hangs on is gone" })
+        }
+        mask = mask | PARENT
+    }
+    mask
+}
+
+fn read_material(w: bxr.World, v: std.json.Value, from: bxr.Material) -> bxr.Material fails { Fault } {
+    let m = from
+    if v.get_view("shade") is .Some(n) { m.shade = whole_in(n, "shade", 15)? }
+    if v.get_view("flags") is .Some(n) { m.flags = whole_in(n, "flags", 0xffff)? }
+    if v.get_view("texture") is .Some(n) {
+        m.texture = whole_in(n, "texture", 4096)?
+        // A picture is a number the code was given for it, so only one that is in use means anything.
+        let known = m.texture == 0
+        for i in 0..w.material_count() { if w.material_at(bxr.MaterialId { raw: i.to_u32() }).texture == m.texture { known = true } }
+        if !known { m.texture = 0 }
+    }
+    if v.get_view("roughness") is .Some(n) { m.roughness = number_in(n, "roughness", 0.0, 1.0)? }
+    if v.get_view("metallic") is .Some(n) { m.metallic = number_in(n, "metallic", 0.0, 1.0)? }
+    if v.get_view("color") is .Some(c) { m.color = colour(c, "color")? }
+    if v.get_view("opacity") is .Some(n) { m.opacity = number_in(n, "opacity", 0.0, 1.0)? }
+    if v.get_view("emissive") is .Some(c) { m.emissive = colour(c, "emissive")? }
+    if v.get_view("params") is .Some(p) {
+        let q: [f32; 4] = [0.0; 4]
+        if p.len() != 4 { fail Fault { text: "params are four numbers" } }
+        for i in 0..4u64 { if p.at_view(i) is .Some(n) { q[i] = number(n, "params")? } }
+        m.params = math.Vec4.new(q[0], q[1], q[2], q[3])
+    }
+    m
+}
+
+/// Fields where the code's own starting value is no longer what it was when the person changed it.
+fn moved_on(was: Look, is_now: Look, mask: u32) -> u32 {
+    let same_as: u32 = 0
+    if was.pos.distance(is_now.pos) < 0.001 { same_as = same_as | POS }
+    if was.rot.dot(is_now.rot).abs() > 0.99999 { same_as = same_as | ROT }
+    if was.scale.distance(is_now.scale) < 0.001 { same_as = same_as | SCALE }
+    if was.color == is_now.color { same_as = same_as | COLOR }
+    if (was.param - is_now.param).abs() < 0.001 { same_as = same_as | PARAM }
+    if was.shown == is_now.shown { same_as = same_as | SHOWN }
+    if was.mesh == is_now.mesh { same_as = same_as | MESH }
+    if was.material == is_now.material { same_as = same_as | MATERIAL }
+    mask & ~same_as & ~(NAME | PARENT)
+}
+
+fn items(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) { .Some(list) => if list.is_array() { std.num.min(list.len(), MAX_SAVED) } else { 0 }, .None => 0 }
+}
+
+fn item(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> {
+    match v.get_view(key) { .Some(list) => list.at_view(i), .None => .None }
+}
+
+struct Applied { done: u64, skipped: u64, newer: u64 }
+
+/// Puts saved changes into a world that has just been set up; call [`Live.begin`] first. They aren't
+/// a step to undo. `same_code` says that the world is the very build they were made in. When it isn't,
+/// a value that the new code itself sets differently wins, because somebody changed it on purpose.
+pub fn Live.apply(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool) -> Applied {
+    let added: Vec<Added> = []
+    l.apply_all(mut w, v, same_code, mut added)
+}
+
+fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool, mut added: Vec<Added>) -> Applied {
+    let t = Applied { done: 0, skipped: 0, newer: 0 }
+    if (match v.get_view("version") { .Some(n) => n.as_u64() ?? 0, .None => 0 }) != SAVED_VERSION { return t }
+    for i in 0..items(v, "materials") {
+        let .Some(m) = item(v, "materials", i) else { continue }
+        try { l.apply_made(mut w, m)? } catch { Fault { .. } => t.skipped += 1 }
+    }
+    for i in 0..items(v, "looks") {
+        let .Some(m) = item(v, "looks", i) else { continue }
+        try { l.apply_material(mut w, m, same_code, mut t)? } catch { Fault { .. } => t.skipped += 1 }
+    }
+    for i in 0..items(v, "added") {
+        let .Some(a) = item(v, "added", i) else { continue }
+        try { l.apply_added(mut w, a, mut added)?; t.done += 1 } catch { Fault { .. } => t.skipped += 1 }
+    }
+    for i in 0..items(v, "things") {
+        let .Some(a) = item(v, "things", i) else { continue }
+        let fits = try { l.apply_thing(mut w, a, added, same_code, mut t)? } catch { Fault { .. } => false }
+        if fits { t.done += 1; continue }
+        t.skipped += 1
+        // It may come back in a later version of the world, so it is kept, and not applied.
+        if l.asleep.len() < MAX_SAVED { l.asleep.push(a.encode()) }
+    }
+    for i in 0..items(v, "painted") {
+        let .Some(a) = item(v, "painted", i) else { continue }
+        let fits = try { l.apply_paint(mut w, a, added)? } catch { Fault { .. } => false }
+        if fits { t.done += 1; continue }
+        t.skipped += 1
+        if l.asleep_paint.len() < MAX_SAVED { l.asleep_paint.push(a.encode()) }
+    }
+    l.mend(mut w)
+    if v.get_view("env") is .Some(e) { l.apply_env(mut w, e, same_code, mut t) }
+    l.moved()
+    t
+}
+
+fn Live.apply_made(mut l: Live, mut w: bxr.World, v: std.json.Value) fails { Fault } {
+    let name = new_name(v.get_view("name") ?? fail Fault { text: "no name" })?
+    // The code has a material of that name by now: then it is that one.
+    if name.is_empty() || w.find_material(name) is .Some(_) { return }
+    let _ = l.add_material(mut w, read_material(w, v, bxr.Material {})?, name)?
+}
+
+fn Live.apply_material(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool, mut t: Applied) fails { Fault } {
+    let id = l.saved_material(w, words(v.get_view("material") ?? fail Fault { text: "no material" }, "material")?)?
+    if id.raw.to_u64() >= l.materials.len() { fail Fault { text: "not one of the code's" } }
+    let before = w.material_at(id)
+    let set = v.get_view("set") ?? fail Fault { text: "nothing set" }
+    let after = read_material(w, set, before)?
+    let mask = material_fields(before, after)
+    if !same_code {
+        if v.get_view("was") is .Some(was) {
+            let newer = material_fields(l.materials[id.raw.to_u64()], read_material(w, was, l.materials[id.raw.to_u64()])?) & mask
+            if newer != 0 { t.newer += 1; mask = mask & ~newer }
+        }
+    }
+    if mask == 0 { return }
+    after = put_fields(after, before, mask)
+    w.update_material(id, after)
+    l.note_material(id, after)
+    t.done += 1
+}
+
+fn Live.apply_added(mut l: Live, mut w: bxr.World, v: std.json.Value, mut added: Vec<Added>) fails { Fault } {
+    if w.count() >= bxr.MAX_INSTANCES { fail Fault { text: "the world is full" } }
+    let k = nobody().want.clone()
+    let mask = l.read_look(mut w, v, mut k, added)?
+    if (mask & (MESH | MATERIAL | POS)) != (MESH | MATERIAL | POS) { fail Fault { text: "not a whole thing" } }
+    if !k.name.is_empty() { if w.find(k.name) is .Some(_) { k.name = free_name(w, k.name) } }
+    let e = w.spawn(k.mesh, k.material, k.pos)
+    dress(mut w, e, look(w, e), k)
+    l.owned.push(e)
+    let number = match v.get_view("number") { .Some(n) => n.as_u64() ?? NOWHERE, .None => NOWHERE }
+    added.push(Added { number, e })
+}
+
+fn Live.apply_thing(
+    mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added], same_code: bool, mut t: Applied,
+) -> bool fails { Fault } {
+    let which = v.get_view("thing") ?? fail Fault { text: "no thing" }
+    let set = v.get_view("set") ?? fail Fault { text: "nothing set" }
+    let e = l.thing(w, which, added) ?? return false
+    let before = look(w, e)
+    let after = before.clone()
+    let mask = l.read_look(mut w, set, mut after, added)?
+    let lifted = match v.get_view("lifted") { .Some(n) => whole_in(n, "lifted", 0xffff)?, .None => 0 }
+    let by = NO_LIFT
+    let far: u32 = 0
+    if v.get_view("moved") is .Some(m) { by.pos = vec3(m, "moved")?; far = far | POS }
+    if v.get_view("turned") is .Some(m) { by.turn = numbers4(m)?; far = far | ROT }
+    if v.get_view("grown") is .Some(m) { by.grow = vec3(m, "grown")?; far = far | SCALE }
+    if (lifted & (POS | ROT | SCALE) & ~far) != 0 { fail Fault { text: "it doesn't say how far" } }
+    if (lifted & POS) != 0 { after.pos = before.pos.add(by.pos); mask = mask | POS }
+    if (lifted & ROT) != 0 { after.rot = by.turn.mul(before.rot).normalize_or_identity(); mask = mask | ROT }
+    if (lifted & SCALE) != 0 { after.scale = before.scale.mul(by.grow); mask = mask | SCALE }
+    if !same_code {
+        if v.get_view("was") is .Some(old) {
+            // What can't be read any more, such as a mesh that is gone, has changed too.
+            let opening = match l.start_of(e) { NOWHERE => before.clone(), i => l.starts[i].look.clone() }
+            let was = opening.clone()
+            let read: Option<u32> = try { .Some(l.read_look(mut w, old, mut was, added, true)?) } catch { Fault { .. } => .None }
+            let newer = match read {
+                .Some(known) => moved_on(was, opening, mask & known) & ~(lifted & (POS | ROT | SCALE))
+                .None => mask & ~(NAME | PARENT)
+            }
+            if newer != 0 { t.newer += 1; mask = mask & ~newer }
+        }
+    }
+    if (mask & PARENT) != 0 {
+        // Two changes that were made in another order could end in a ring.
+        let up = after.parent
+        for _ in 0..64u64 { let .Some(p) = up else { break }; if p == e { fail Fault { text: "inside itself" } }; up = w.parent_of(p) }
+    }
+    if (mask & NAME) != 0 && !after.name.is_empty() {
+        if w.find(after.name) is .Some(other) { if other != e { mask = mask & ~NAME } }
+    }
+    let freed = match v.get_view("freed") { .Some(n) => whole_in(n, "freed", 0xffff)? & mask, .None => 0 }
+    let to = before.clone()
+    put(mut to, after, mask & ~freed)
+    dress(mut w, e, before, to)
+    if freed != 0 {
+        // The code has carried on from these, so they stay as they are. To put them back is to start over.
+        let i = l.start_of(e)
+        if i != NOWHERE { put(mut before, l.starts[i].look, freed) }
+        put(mut to, after, freed)
+    }
+    l.note(mut w, e, before, to)
+    let i = l.kept_at(e)
+    if i != NOWHERE {
+        l.kept[i].lifted = lifted & l.kept[i].mask
+        if (far & POS) != 0 { l.kept[i].by.pos = by.pos }
+        if (far & ROT) != 0 { l.kept[i].by.turn = by.turn }
+        if (far & SCALE) != 0 { l.kept[i].by.grow = by.grow }
+        l.kept[i].freed = freed & l.kept[i].mask
+    }
+    true
+}
+
+/// Paints the surface that is now where the painted one was.
+fn Live.apply_paint(mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added]) -> bool fails { Fault } {
+    let e = l.thing(w, v.get_view("thing") ?? fail Fault { text: "no thing" }, added) ?? return false
+    let local = vec3(v.get_view("point") ?? fail Fault { text: "no point" }, "point")?
+    let to = nobody().want.clone()
+    let mask = l.read_look(mut w, v, mut to, added)?
+    if (mask & (COLOR | MATERIAL)) != (COLOR | MATERIAL) { return false }
+    let at = w.world_pos(e).add(w.world_rot(e).mul_vec3(local.mul(w.world_scale(e))))
+    let c = l.cut_out(mut w, e, at)? ?? return false
+    let from = look(w, c.e)
+    let painted = from.clone()
+    put(mut painted, to, mask & (COLOR | MATERIAL | POS | ROT | SCALE | SHOWN))
+    dress(mut w, c.e, from, painted)
+    true
+}
+
+fn Live.apply_env(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool, mut t: Applied) {
+    let before = w.env
+    let after = before
+    for i in 0..ENV_FIELDS {
+        let .Some(list) = v.get_view("${env_name(i)}") else { continue }
+        let n: [f32; 6] = [0.0; 6]
+        if list.len() != 6 { t.skipped += 1; continue }
+        let good = true
+        for k in 0..6u64 {
+            n[k] = match list.at_view(k) { .Some(x) => number(x, "env") catch { Fault { .. } => std.f32.NAN }, .None => std.f32.NAN }
+            if n[k].is_nan() || (i > 0 && n[k] < 0.0) { good = false }
+        }
+        let want = math.Vec3.new(n[0], n[1], n[2])
+        if i == 0 { match want.try_normalize() { .Some(d) => { want = d }, .None => { good = false } } }
+        if !good { t.skipped += 1; continue }
+        if !same_code && env_field(l.sky, i).distance(math.Vec3.new(n[3], n[4], n[5])) > 0.001 { t.newer += 1; continue }
+        after = with_env_field(after, i, want)
+    }
+    if after.fog_start > 0.0 && after.fog_end <= after.fog_start { after.fog_end = after.fog_start + 1.0 }
+    w.env = after
+    l.note_env(before, after)
+    if l.sky_kept.mask != 0 { t.done += 1 }
+}
+
+/// `apply`: {"changes": what `changes` returned, "same_code": bool}.
+fn Live.apply_op(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    only(v, "apply", ["changes", "same_code"])?
+    if l.kept.len() + l.owned.len() + l.changed.len() + l.patches.len() > 0 || l.sky_kept.mask != 0 {
+        fail Fault { text: "apply is for a world that has just started; this one has changes already." }
+    }
+    let same_code = match v.get_view("same_code") { .Some(b) => flag(b, "same_code")?, .None => false }
+    let given = v.get_view("changes") ?? fail Fault { text: "apply needs \"changes\"." }
+    let t = l.apply(mut w, given, same_code)
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.field_u64("applied", t.done)
+    o.field_u64("skipped", t.skipped)
+    o.field_u64("newer", t.newer)
+    o.end_object()
+    o.finish()
+}

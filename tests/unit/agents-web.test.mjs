@@ -1,7 +1,7 @@
 // What a web page says must never run with the freedom the person gave their own words. Each agent app is
 // played by one that does whatever a page tells it.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BrowseService } from '../../tools/live/browse/service.mjs';
@@ -74,6 +74,26 @@ test('a picture of the world with something from the web in it counts as well', 
   await say('photo');
   assert.equal(host.state.web, true);
   assert.equal(await say('shell'), 'It was refused.');
+});
+
+test('what a page said is shown as what came back, marked, and not written down', async (t) => {
+  const { fakes, bridge, host, say } = await start(t, 'claude');
+  await say('shell', true);
+  await say('read');
+  const lines = new Map(bridge.sent.filter((m) => m.type === 'agent_lines').flatMap((m) => m.lines).map((l) => [l.n, l]));
+  const look = [...lines.values()].find((l) => l.tool === 'browser_look');
+  assert.equal(look.title, 'Looked at the page');
+  assert.equal(look.web, true);
+  assert.equal([...lines.values()].at(-1).web, true, 'an answer after it may quote the page');
+  assert.equal([...lines.values()].some((l) => l.n < look.n && l.web), false);
+  const got = [], peer = { ws: { send: (m) => got.push(JSON.parse(m)) } };
+  bridge.emit('agent', { do: 'open', n: look.n }, peer);
+  assert.ok(got[0].parts.some((p) => p.kind === 'text' && p.text.includes(ORDER)) && got[0].parts.some((p) => p.kind === 'picture'));
+  await host.close();
+  const folder = join(fakes.home, 'conversations');
+  const kept = readdirSync(folder).map((f) => readFileSync(join(folder, f), 'utf8')).join();
+  assert.match(kept, /Looked at the page/);
+  assert.doesNotMatch(kept, /touch owned/);
 });
 
 test('after reading a page, the code of the experience is not changed without a question', async (t) => {

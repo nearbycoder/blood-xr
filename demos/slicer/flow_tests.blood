@@ -1,0 +1,487 @@
+/// The way through the screens, and everything that must not be a way.
+namespace slicer
+
+/// A player in the middle of a song, with shapes in the air.
+fn mid_song(mode: u32) -> Player {
+    let p = player(mode, 1.6)
+    wait(mut p, 10)
+    choose(mut p)
+    wait(mut p, 700)
+    assert p.g.stage == .Playing && p.g.clock.beat > 0.0
+    p
+}
+
+/// Everything that has to be the same after something that must change nothing.
+struct Round { pick: u64, rounds: u64, file: str, seed: u64, notes: u64 }
+
+fn snap(g: Game) -> Round { Round { pick: g.pick, rounds: g.rounds, file: g.track.file.clone(), seed: g.setup.seed, notes: g.notes.len() } }
+
+fn same_round(g: Game, r: Round) -> bool {
+    g.pick == r.pick && g.rounds == r.rounds && g.track.file == r.file && g.setup.seed == r.seed && g.notes.len() == r.notes
+}
+
+test "each screen leads only where it should" {
+    // Rows are from, columns are to, in the order of `stage_at`.
+    let table = [
+        "01110000" // Menu
+        "10000000" // How
+        "10000000" // Settings
+        "10001000" // Songs
+        "00000101" // Playing
+        "00011010" // Paused
+        "00001100" // Counting
+        "00011000" // Results
+    ]
+    for a in 0..STAGES {
+        assert stage_at(a).index() == a
+        for b in 0..STAGES { assert stage_at(a).leads(stage_at(b)) == (table[a].byte(b) == 49) }
+    }
+}
+
+test "a step that isn't in the table does nothing at all" {
+    for from in 0..STAGES {
+        for to in 0..STAGES {
+            let p = player(bxr.abi.MODE_VR, 1.6)
+            wait(mut p, 2)
+            p.g.stage = stage_at(from)
+            let was = snap(p.g)
+            let went = go(mut p.g, mut p.w, stage_at(to))
+            assert went == stage_at(from).leads(stage_at(to))
+            assert p.g.stage == if went { stage_at(to) } else { stage_at(from) }
+            assert same_round(p.g, was)
+        }
+    }
+}
+
+test "no input during a song changes the song" (seed: u64) {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_FLAT] {
+        let p = mid_song(mode)
+        let was = snap(p.g)
+        let rng = bxr.anim.Rng.new(seed)
+        let keys = [bxr.abi.KEY_SPACE, bxr.abi.KEY_SHIFT, bxr.abi.KEY_E, bxr.abi.KEY_Q, bxr.abi.KEY_R, bxr.abi.KEY_ENTER]
+        for i in 0..1500u64 {
+            // Everything at once and at random, but for what pauses.
+            if i % 5 == 0 {
+                for h in 0..2u64 {
+                    let on = rng.unit() < 0.5
+                    p.f.hands[h].trigger = if on { 1.0 } else { 0.0 }
+                    p.f.hands[h].squeeze = rng.unit()
+                    p.f.hands[h].stick = math.Vec2.new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0))
+                    let other = if h == 0 { bxr.abi.BTN_SECONDARY } else { bxr.abi.BTN_PRIMARY }
+                    p.f.hands[h].buttons = if on { bxr.abi.BTN_TRIGGER | other | bxr.abi.BTN_STICK } else { 0 }
+                    p.f.hands[h].aim.rot = math.Quat.from_rotation_y(rng.range(-0.7, 0.7)).mul(math.Quat.from_rotation_x(rng.range(-0.6, 0.6)))
+                }
+                p.f.desktop.keys = keys[rng.below(6).to_u64()]
+                p.f.desktop.move_x = rng.range(-1.0, 1.0)
+                p.f.desktop.move_z = rng.range(-1.0, 1.0)
+                p.f.desktop.wheel = rng.range(-3.0, 3.0)
+                // Anywhere but the corner with the button.
+                p.f.desktop.cursor = math.Vec2.new(rng.range(-0.8, 1.0), rng.range(-1.0, 0.75))
+            }
+            frame(mut p)
+            assert p.g.stage == .Playing && same_round(p.g, was)
+        }
+        // Nor does asking for it directly.
+        choose_song(mut p.g, mut p.w, 5)
+        do_act(mut p.g, mut p.w, p.f, .Pick, 5)
+        do_act(mut p.g, mut p.w, p.f, .Next, 0)
+        do_act(mut p.g, mut p.w, p.f, .Play, 0)
+        do_act(mut p.g, mut p.w, p.f, .Songs, 0)
+        assert p.g.stage == .Playing && same_round(p.g, was)
+        assert tool(mut p.g, mut p.w, "song", "{\"title\":\"Six Fingers\"}").contains("Stop it first") && same_round(p.g, was)
+    }
+}
+
+test "a swing or a held trigger carried over from the last note presses nothing on the results" {
+    for held in 0..3u64 {
+        let p = mid_song(bxr.abi.MODE_VR)
+        p.g.clock.beat = p.g.track.beats.to_f32()
+        // Right where "Again" is going to be.
+        let there = math.Vec3.new(-0.29, p.g.eye - 0.40, -1.6)
+        let n: u64 = 0
+        while p.g.stage == .Playing && n < 400 {
+            if held > 0 { trigger(mut p, held == 1 || n % 8 < 4) }
+            point(mut p, there.add(math.Vec3.new(0.25 * std.f32.sin(n.to_f32() * 0.5), 0.0, 0.0)))
+            frame(mut p)
+            n += 1
+        }
+        assert p.g.stage == .Results
+        let rounds = p.g.rounds
+        // Most of a second of swinging on, with the trigger down, up, or both by turns.
+        for i in 0..50u64 {
+            if held > 0 { trigger(mut p, held == 1 || i % 8 < 4) }
+            point(mut p, there.add(math.Vec3.new(0.25 * std.f32.sin(i.to_f32() * 0.5), 0.0, 0.0)))
+            frame(mut p)
+        }
+        assert p.g.stage == .Results && p.g.rounds == rounds
+        // Letting go at last, over the button, is not a press either.
+        point(mut p, p.g.menu.place_of(.Again) ?? there)
+        wait(mut p, 30)
+        trigger(mut p, false)
+        wait(mut p, 10)
+        assert p.g.stage == .Results && p.g.rounds == rounds
+        // A real press is.
+        assert push(mut p, .Again)
+        assert p.g.stage == .Playing && p.g.rounds == rounds + 1
+    }
+}
+
+test "nothing can be pressed on a screen that has just appeared" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 60)
+    let at = p.g.menu.place_of(.Settings) ?? math.Vec3.ZERO
+    assert push(mut p, .Settings)
+    assert p.g.stage == .Settings
+    let back = p.g.menu.place_of(.Back) ?? at
+    point(mut p, back)
+    for _ in 0..3u64 {
+        trigger(mut p, true)
+        wait(mut p, 3)
+        trigger(mut p, false)
+        wait(mut p, 3)
+    }
+    assert p.g.stage == .Settings
+    // Pressing here and letting go there does nothing either.
+    wait(mut p, 40)
+    trigger(mut p, true)
+    wait(mut p, 5)
+    point(mut p, back.add(math.Vec3.new(0.35, 0.0, 0.0)))
+    wait(mut p, 40)
+    trigger(mut p, false)
+    wait(mut p, 5)
+    assert p.g.stage == .Settings
+    assert push(mut p, .Back)
+    assert p.g.stage == .Menu
+}
+
+test "swinging about in the menus starts nothing" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 60)
+    for stage in [Stage.Menu, .Songs] {
+        if stage == .Songs { assert push(mut p, .Songs) }
+        for i in 0..400u64 {
+            point(mut p, math.Vec3.new(0.8 * std.f32.sin(i.to_f32() * 0.3), p.g.eye - 0.3 + 0.4 * std.f32.cos(i.to_f32() * 0.19), -1.6))
+            frame(mut p)
+            assert p.g.stage == stage
+            assert !p.g.blades[0].live && !p.g.blades[1].live
+            for b in p.g.bodies { assert !p.w.shown(b) }
+        }
+    }
+}
+
+test "choosing a song only selects it, and Play starts that one" {
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_FLAT] {
+        let p = player(mode, 1.6)
+        wait(mut p, 5)
+        point(mut p, math.Vec3.new(0.1, 1.0, -1.6))
+        assert push(mut p, .Songs) && p.g.stage == .Songs
+        let third = p.g.shelves[0][3]
+        assert push(mut p, .Pick, third)
+        assert p.g.stage == .Songs && p.g.pick == third && p.g.rounds == 0
+        assert p.w.saved("song") == .Some(track(third).file)
+        // A moment later it can be heard.
+        wait(mut p, 40)
+        assert p.g.heard == third
+        assert push(mut p, .Shelf, 1)
+        assert p.g.shelf == 1 && p.g.pick == third
+        let tune = p.g.shelves[1][2]
+        assert push(mut p, .Pick, tune) && push(mut p, .Play)
+        assert p.g.stage == .Playing && p.g.pick == tune && p.g.rounds == 1
+    }
+}
+
+test "the list turns with a stick, a wheel, the arrows on it and a pull" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 60)
+    assert push(mut p, .Songs)
+    wait(mut p, 40)
+    assert p.g.top == 0
+    p.f.hands[0].stick = math.Vec2.new(0.0, 1.0)
+    wait(mut p, 80)
+    let far = p.g.top
+    assert far > 3
+    p.f.hands[0].stick = math.Vec2.new(0.0, -1.0)
+    wait(mut p, 160)
+    assert p.g.top == 0
+    p.f.hands[0].stick = math.Vec2.ZERO
+    wait(mut p, 5)
+    assert push(mut p, .Down)
+    assert p.g.top > 3
+    assert push(mut p, .Up) && p.g.top == 0
+    // Held and pulled upwards, the list follows, and letting go chooses nothing.
+    let was = p.g.pick
+    let from = p.g.menu.place_of(.Pick, p.g.shelves[0][5]) ?? math.Vec3.ZERO
+    point(mut p, from)
+    wait(mut p, 40)
+    trigger(mut p, true)
+    for i in 0..60u64 {
+        point(mut p, from.add(math.Vec3.new(0.0, 0.30 * i.to_f32() / 60.0, 0.0)))
+        frame(mut p)
+    }
+    wait(mut p, 30)
+    trigger(mut p, false)
+    wait(mut p, 4)
+    assert p.g.top >= 3 && p.g.top <= 5 && p.g.pick == was && p.g.stage == .Songs
+
+    let q = player(bxr.abi.MODE_FLAT, 1.6)
+    wait(mut q, 5)
+    point(mut q, math.Vec3.new(0.1, 1.0, -1.6))
+    assert push(mut q, .Songs)
+    wait(mut q, 40)
+    q.f.desktop.wheel = -2.0
+    frame(mut q)
+    q.f.desktop.wheel = 0.0
+    frame(mut q)
+    assert q.g.top == 2
+}
+
+test "the whole way round with nothing but a keyboard" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    wait(mut p, 10)
+    assert p.g.resting
+    key(mut p, bxr.abi.KEY_ENTER)
+    assert p.g.stage == .Menu && !p.g.resting
+    key(mut p, bxr.abi.KEY_ENTER)
+    assert p.g.stage == .Songs
+    let was = p.g.pick
+    arrow(mut p, 0.0, 1.0)
+    arrow(mut p, 0.0, 1.0)
+    assert p.g.pick == p.g.shelves[0][2] && p.g.pick != was
+    key(mut p, bxr.abi.KEY_ENTER)
+    assert p.g.stage == .Playing
+    wait(mut p, 400)
+    key(mut p, bxr.abi.KEY_ESCAPE)
+    assert p.g.stage == .Paused
+    // Down past Resume and Restart, to "End song", and then on to the answer.
+    arrow(mut p, 0.0, 1.0)
+    arrow(mut p, 0.0, 1.0)
+    arrow(mut p, 0.0, 1.0)
+    key(mut p, bxr.abi.KEY_ENTER)
+    assert p.g.stage == .Paused && p.g.asking == .End
+    arrow(mut p, 0.0, -1.0)
+    arrow(mut p, 0.0, -1.0)
+    key(mut p, bxr.abi.KEY_ENTER)
+    assert p.g.stage == .Songs && p.g.pick == p.g.shelves[0][2]
+    key(mut p, bxr.abi.KEY_ESCAPE)
+    assert p.g.stage == .Menu
+}
+
+fn key(mut p: Player, k: u32) {
+    wait(mut p, 30)
+    p.f.desktop.keys = k
+    wait(mut p, 3)
+    p.f.desktop.keys = 0
+    wait(mut p, 3)
+}
+
+/// `z` is backwards, as the page reports it.
+fn arrow(mut p: Player, x: f32, z: f32) {
+    wait(mut p, 30)
+    p.f.desktop.move_x = x
+    p.f.desktop.move_z = z
+    wait(mut p, 3)
+    p.f.desktop.move_x = 0.0
+    p.f.desktop.move_z = 0.0
+    wait(mut p, 3)
+}
+
+test "a pause stops everything, and the count brings it back where it was" {
+    let p = mid_song(bxr.abi.MODE_VR)
+    for _ in 0..600u64 { swing(mut p); frame(mut p) }
+    p.f.hands[1].buttons = bxr.abi.BTN_SECONDARY
+    wait(mut p, 2)
+    p.f.hands[1].buttons = 0
+    frame(mut p)
+    assert p.g.stage == .Paused
+    let was = snap(p.g)
+    let (beat, score) = (p.g.clock.beat, p.g.tally)
+    let air: Vec<Flying> = []
+    for i in 0..AIRBORNE { air.push(p.g.flying[i]) }
+    for i in 0..500u64 {
+        // Swinging at what hangs there cuts nothing.
+        point(mut p, math.Vec3.new(0.6 * std.f32.sin(i.to_f32() * 0.4), 1.2, -1.0))
+        frame(mut p)
+    }
+    assert p.g.clock.beat == beat && p.g.tally.cut == score.cut && p.g.tally.missed == score.missed
+    for i in 0..AIRBORNE { assert p.g.flying[i].used == air[i].used }
+    assert push(mut p, .Resume)
+    assert p.g.stage == .Counting
+    let frames: u64 = 0
+    while p.g.stage == .Counting && frames < 400 { frame(mut p); frames += 1 }
+    // Three numbers, about two seconds, and a little further back than it stopped.
+    assert p.g.stage == .Playing && frames > 100 && frames < 200
+    let back = (beat - p.g.clock.beat) * p.g.clock.spb
+    assert back > 0.6 && back < 0.85
+    assert same_round(p.g, was) && p.g.tally.score == score.score
+    for i in 0..AIRBORNE { assert p.g.flying[i].used == air[i].used }
+    wait(mut p, 600)
+    assert p.g.clock.beat > beat
+}
+
+test "pausing during the count goes back to the same pause" {
+    let p = mid_song(bxr.abi.MODE_VR)
+    set_paused(mut p.g, mut p.w, true)
+    let beat = p.g.clock.beat
+    assert push(mut p, .Resume)
+    wait(mut p, 60)
+    p.f.hands[0].buttons = bxr.abi.BTN_PRIMARY
+    wait(mut p, 2)
+    p.f.hands[0].buttons = 0
+    assert p.g.stage == .Paused && p.g.clock.beat < beat
+    // B goes on as well as the button does.
+    wait(mut p, 40)
+    p.f.hands[1].buttons = bxr.abi.BTN_SECONDARY
+    wait(mut p, 2)
+    p.f.hands[1].buttons = 0
+    assert p.g.stage == .Counting
+}
+
+test "ending and restarting ask first, and ending keeps the song selected" {
+    let p = mid_song(bxr.abi.MODE_VR)
+    let was = snap(p.g)
+    set_paused(mut p.g, mut p.w, true)
+    // Twice in the same place is not a yes.
+    for what in [Act.End, .Restart] {
+        assert push(mut p, what)
+        assert p.g.stage == .Paused && p.g.asking == what && same_round(p.g, was)
+        wait(mut p, 40)
+        trigger(mut p, true)
+        wait(mut p, 5)
+        trigger(mut p, false)
+        wait(mut p, 5)
+        assert p.g.stage == .Paused && p.g.asking == .Nothing && same_round(p.g, was)
+    }
+    assert push(mut p, .Restart) && push(mut p, .Sure)
+    assert p.g.stage == .Playing && p.g.rounds == was.rounds + 1 && p.g.pick == was.pick && p.g.tally.missed == 0 && p.g.clock.beat < 0.0
+    set_paused(mut p.g, mut p.w, true)
+    assert push(mut p, .End) && push(mut p, .Sure)
+    assert p.g.stage == .Songs && p.g.pick == was.pick
+    assert p.g.flying.count { s => s.used } == 0
+    assert p.g.menu.place_of(.Pick, was.pick).is_some()
+}
+
+test "what pauses: B, X, Escape, P and the corner, but not Y or A" {
+    for way in 0..7u64 {
+        let flat = way >= 4
+        let p = mid_song(if flat { bxr.abi.MODE_FLAT } else { bxr.abi.MODE_VR })
+        match way {
+            0 => { p.f.hands[1].buttons = bxr.abi.BTN_SECONDARY }
+            1 => { p.f.hands[0].buttons = bxr.abi.BTN_PRIMARY }
+            2 => { p.f.hands[0].buttons = bxr.abi.BTN_SECONDARY }
+            3 => { p.f.hands[1].buttons = bxr.abi.BTN_PRIMARY }
+            4 => { p.f.desktop.keys = bxr.abi.KEY_ESCAPE }
+            5 => { p.f.desktop.keys = bxr.abi.KEY_P }
+            _ => { assert push(mut p, .Pause) }
+        }
+        wait(mut p, 3)
+        assert p.g.stage == if way == 2 || way == 3 { Stage.Playing } else { Stage.Paused }
+    }
+}
+
+test "taking the headset off, hiding the page or putting the controllers down pauses" {
+    // Nothing runs while nobody can see it, so all that shows is that time went by and the song didn't.
+    for mode in [bxr.abi.MODE_VR, bxr.abi.MODE_FLAT] {
+        let p = mid_song(mode)
+        p.f.beat = p.g.clock.beat
+        for _ in 0..80u64 {
+            p.f.beat += DT / p.g.clock.spb
+            frame(mut p)
+        }
+        assert p.g.stage == .Playing
+        // A page that is only slow goes on hearing its song.
+        p.f.time += 0.7
+        p.f.beat += 0.7 / p.g.clock.spb
+        frame(mut p)
+        assert p.g.stage == .Playing
+        p.f.time += 0.7
+        frame(mut p)
+        assert p.g.stage == .Paused
+    }
+    let p = mid_song(bxr.abi.MODE_VR)
+    for i in 0..2u64 { p.f.hands[i].kind = bxr.abi.HAND_NONE; p.f.hands[i].tracked = 0 }
+    wait(mut p, 40)
+    assert p.g.stage == .Playing
+    wait(mut p, 80)
+    assert p.g.stage == .Paused
+    // One hand is enough to go on.
+    let q = mid_song(bxr.abi.MODE_VR)
+    q.f.hands[0].kind = bxr.abi.HAND_NONE
+    q.f.hands[0].tracked = 0
+    wait(mut q, 300)
+    assert q.g.stage == .Playing
+}
+
+test "results lead to the same song, the next one and the songs" {
+    for way in 0..3u64 {
+        let p = mid_song(bxr.abi.MODE_VR)
+        let was = p.g.pick
+        p.g.clock.beat = p.g.track.beats.to_f32() + 1.0
+        wait(mut p, 200)
+        assert p.g.stage == .Results
+        assert push(mut p, [Act.Again, .Next, .Songs][way])
+        assert p.g.stage == if way == 2 { Stage.Songs } else { Stage.Playing }
+        assert p.g.pick == if way == 1 { p.g.shelves[0][1] } else { was }
+    }
+}
+
+test "settings apply at once and are kept" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 60)
+    assert push(mut p, .Settings)
+    assert push(mut p, .Pace, 2) && p.g.level == .Busy && p.w.saved("pace") == .Some("3")
+    assert push(mut p, .Words, 1) && !p.g.lyrics.on && p.w.saved("no-words") == .Some("1")
+    assert push(mut p, .Calm, 0) && p.g.calm && p.w.saved("calm") == .Some("1")
+    // The middle of the volume.
+    assert push(mut p, .Volume, p.g.volume) && p.g.volume == 5 && p.w.saved("volume") == .Some("6")
+    assert p.g.loud() < 0.5
+    assert push(mut p, .Timing, 1) && push(mut p, .Timing, 1) && p.g.clock.timing == 20
+    assert push(mut p, .Timing, 0) && p.g.clock.timing == 10 && p.w.saved("timing") == .Some("261")
+    assert push(mut p, .Back) && p.g.stage == .Menu
+    let q = player(bxr.abi.MODE_FLAT, 1.6)
+    for k in ["pace", "no-words", "calm", "volume", "timing"] { q.w.restore(std.bytes.of_str(k), std.bytes.of_str(p.w.saved(k) ?? "")) }
+    wait(mut q, 3)
+    assert q.g.level == .Busy && !q.g.lyrics.on && q.g.calm && q.g.volume == 5 && q.g.clock.timing == 10
+}
+
+test "everything that can be pressed is large enough and stays apart, on every screen" {
+    for stage in 0..STAGES {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        wait(mut p, 3)
+        p.g.stage = stage_at(stage)
+        p.g.menu.turn_over()
+        wait(mut p, 20)
+        for i in p.g.menu.items {
+            assert i.h * 2.0 >= 0.05
+            for j in p.g.menu.items {
+                if i.leaf != j.leaf || (i.act == j.act && i.arg == j.arg) { continue }
+                assert (i.x - j.x).abs() >= i.w + j.w - 0.001 || (i.y - j.y).abs() >= i.h + j.h - 0.001
+            }
+        }
+        assert p.out[bxr.abi.OUT_DRAWS] < 150 && p.out[bxr.abi.OUT_TRIANGLES] < 200_000
+    }
+}
+
+test "grades" {
+    assert grade(100) == "S" && grade(91) == "A" && grade(70) == "B" && grade(50) == "C" && grade(0) == "D"
+}
+
+test "a menu allocates nothing once it is up, and costs less than a round" {
+    for stage in [Stage.Menu, .How, .Settings, .Songs, .Paused, .Results] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        wait(mut p, 3)
+        p.g.stage = stage
+        p.g.menu.turn_over()
+        // Hands that wander over it, so that things light up and the lines move.
+        for i in 0..200u64 {
+            point(mut p, math.Vec3.new(0.5 * std.f32.sin(i.to_f32() * 0.05), 1.4, -1.6))
+            frame(mut p)
+        }
+        let before = std.perf.heap_allocs()
+        for i in 0..200u64 {
+            point(mut p, math.Vec3.new(0.5 * std.f32.sin(i.to_f32() * 0.05), 1.4, -1.6))
+            frame(mut p)
+        }
+        assert std.perf.heap_allocs() == before
+        assert p.out[bxr.abi.OUT_DRAWS] <= 40 && p.out[bxr.abi.OUT_TRIANGLES] <= 160_000
+    }
+}

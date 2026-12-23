@@ -51,10 +51,21 @@ test('nothing of it is there until it is asked for', { skip }, async () => {
   assert.equal(await page.evaluate(() => app.x.beside === undefined && !app.live.browse.shown), true);
 });
 
+test('a picture with the panel in it counts as the web while the panel can show what a page said', { skip }, async () => {
+  const seen = () => page.evaluate(() => app.live.screenshot(256, { panel: true }).then((r) => r.web ?? false));
+  const lines = (talk, more) => page.evaluate(([id, l]) => app.live.dispatchEvent(new CustomEvent('message', { detail: { type: 'agent_lines', talk: id, start: 1, last: true, lines: l } })), [talk, more]);
+  assert.equal(await seen(), false);
+  await lines('one', [{ n: 1, who: 'step', title: 'Looked at the page', text: '', state: 'done', ms: 5, web: true }]);
+  assert.equal(await seen(), true);
+  await lines('two', []);
+  assert.equal(await seen(), false, 'a new conversation shows none of it');
+});
+
 test('it opens in front of the person, sharp, and in its own colours', { skip }, async () => {
   await go('/');
   await until(() => page.evaluate(() => app.live.browse.pictures > 0), 'a picture');
   assert.equal(await page.evaluate(() => app.renderer.textures.sources[1002].width), 1536);
+  assert.equal(await page.evaluate(() => app.reading), true, 'the edges of the view stay sharp for it');
   await wait(300);
   // Both are above the agent's greeting, which stands in front for the first seconds.
   const [white, blue] = await page.evaluate(async (at) => {
@@ -255,6 +266,7 @@ test('where a search engine asks if they are a person, the search goes to anothe
 test('it closes, gives the hands back, and has left no error behind', { skip }, async () => {
   await page.evaluate(() => app.live.browse.close());
   await until(() => !bridge.browse.open && page.evaluate(() => !app.live.browse.shown), 'it is gone');
+  assert.equal(await page.evaluate(() => app.reading), false);
   assert.deepEqual(w.errors.filter((e) => !/401|data:,/.test(e)), []);
 });
 

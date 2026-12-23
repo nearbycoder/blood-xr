@@ -73,4 +73,24 @@ It faces them while they move it, until they turn it on purpose. It never goes b
 - **`follow`** is how it behaves until it is pinned. It waits until they have turned or walked away from it, and then comes along gently.
 - A panel outside the world, which knows the room but not the player's place in it, uses `space: .Room` and `ride(rig)`. The agent's panel does.
 
+## Something long to scroll
+
+`bxr.ui.Scroller` turns what hands do into how far down the view is. It draws nothing, and knows nothing of what scrolls. Give it the height of the view and of its bar, and set `all` to the height of the whole:
+
+```blood
+let down = if touching { s.finger(i, tip.z) } else { h.select.held }
+if s.hand(i, at, .Content, down, f.dt) is .Some(tap) { open_what_is_at(tap) }
+s.stick(h.stick.y, f.dt)
+s.step(f.dt)
+```
+
+- **`at`** is where the hand is, in metres across and down from the top left of the view. `.Content`, `.Bar` or `.Outside` says what it is on.
+- **A press that moves less than 14 mm is a tap,** and `hand` returns where it was. Anything longer pulls the content along, and letting go in motion throws it.
+- **`thumb(long)`** is where to draw the thumb of a bar. `bxr.ui.Plate` draws one, and cards too. `bxr.ui.break_line` cuts a text into rows, so that only those in view need a `Text`.
+- **`shift`** keeps the view on the same thing when something is put in above it.
+
+The agent's panel, in `engine/live/panel_feed.blood`, is a whole example.
+
+## What it costs
+
 A holder that stands still costs a few comparisons a frame, and nothing on it allocates after the first frames. Hidden, it does nothing.

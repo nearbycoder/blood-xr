@@ -2,17 +2,19 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
+import { checkSite } from '../../.github/check-site.mjs';
 import { assemble, serveSite } from '../../tools/site.mjs';
-import { open } from './browser.mjs';
+import { drawn, open } from './browser.mjs';
 
 const SITE = 'dist/site';
 const PAGES = ['', 'demos/', 'start/', 'agents/'];
 const page = (path) => readFileSync(join(SITE, path, 'index.html'), 'utf8');
 
-before(() => {
+before(async () => {
   mkdirSync('dist/shots', { recursive: true });
-  assemble();
-});
+  await assemble();
+  // Twenty builds take longer than a test may on a busy computer.
+}, { timeout: 240_000 });
 
 test('every link, picture and script on the site leads somewhere', () => {
   const missing = [];
@@ -36,14 +38,10 @@ test('no page loads anything from elsewhere', () => {
   assert.doesNotMatch(readFileSync(join(SITE, 'site/site.css'), 'utf8'), /https?:/);
 });
 
-test('nothing on the site can be edited live', () => {
+test('on the site a world is changed only by hand, in a build fetched for it', () => {
+  assert.deepEqual(checkSite(SITE).problems, []);
   assert.ok(!existsSync(join(SITE, 'host/live')));
-  for (const file of readdirSync(SITE, { recursive: true })) {
-    if (file.endsWith('.html')) assert.doesNotMatch(readFileSync(join(SITE, file), 'utf8'), /bxr-live/, file);
-    if (!file.endsWith('.wasm') || !file.startsWith('dist')) continue;
-    const exported = WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(join(SITE, file)))).map((e) => e.name);
-    assert.deepEqual(exported.filter((name) => /command|snapshot|resume|reply/.test(name)), [], file);
-  }
+  assert.ok(existsSync(join(SITE, 'host/edit/index.js')));
 });
 
 test('Blood shown on the site is copied from code that compiles', () => {
@@ -60,7 +58,7 @@ test('Blood shown on the site is copied from code that compiles', () => {
 
 test('only worlds that were built are on the site', () => {
   const ids = [...page('demos').matchAll(/<article class="world"/g)].length;
-  assert.equal(ids, readdirSync(join(SITE, 'dist')).length);
+  assert.equal(ids, readdirSync(join(SITE, 'dist')).filter((file) => !file.endsWith('.edit.wasm')).length);
 });
 
 test('sound files are on the site once, and no page fetches one by itself', async (t) => {
@@ -204,6 +202,32 @@ test('a world opens to fill the window, takes the keyboard, and gives everything
   assert.deepEqual(errors, []);
 });
 
+test('the pencil is there once a world is opened, and Escape leaves it before it leaves the world', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/demos/');
+  t.after(close);
+  await settled(p);
+  const world = p.locator('.world').last();
+  const pencil = world.locator('blood-xr .change');
+  await world.scrollIntoViewIfNeeded();
+  await p.waitForFunction(() => [...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').state === 'running');
+  assert.equal(await pencil.isVisible(), false, 'not on a picture of a world');
+  await world.locator('[data-open]').click();
+  await p.waitForFunction(() => document.documentElement.classList.contains('inside') && !document.querySelector('canvas.over.on'));
+  await pencil.click();
+  await p.waitForFunction(() => [...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').app.editing);
+  assert.equal(await world.locator('.about').isVisible(), false);
+  await p.waitForTimeout(700);
+  await p.screenshot({ path: 'dist/shots/edit-site.png' });
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(() => ![...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').app.editing);
+  assert.ok(await p.evaluate(() => document.documentElement.classList.contains('inside')), 'still in the world');
+  assert.ok(await world.locator('.about').isVisible());
+  await p.screenshot({ path: 'dist/shots/edit-site-off.png' });
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(() => !document.documentElement.classList.contains('inside'));
+  assert.deepEqual(errors, []);
+});
+
 test('without WebGL2 it is an ordinary page, and still a readable one', async (t) => {
   const { page: p, close } = await open('/dist/site/');
   t.after(close);
@@ -281,6 +305,7 @@ test('keyboard and screen reader basics hold on every page', async (t) => {
       nameless: [...document.querySelectorAll('a,button')].filter((e) => !(e.ariaLabel ?? e.textContent).trim()).length,
     }));
     assert.deepEqual(found, { h1: 1, main: 1, jumps: false, noAlt: 0, nameless: 0 }, path);
+    await drawn(p);
     await p.keyboard.press('Tab');
     assert.match(await p.evaluate(() => document.activeElement.className), /skip/);
   }

@@ -1,0 +1,525 @@
+/// Lines one under another that can be scrolled by hand: the conversation, and what is inside a tool call.
+/// The whole of it is kept as text, cut into rows once, and only the rows in view are drawn.
+namespace bxr.live.panel
+
+/// What a line is; `host/live/panel.js` has these too.
+const PERSON: u32 = 0
+const AGENT: u32 = 1
+const NEWS: u32 = 2
+const REMARK: u32 = 3
+/// A tool call: a card with a title, how long it took, a line about it and sometimes how its details begin.
+const STEP: u32 = 4
+const HEAD: u32 = 5
+const PLAIN: u32 = 6
+const DIFF: u32 = 7
+const WRONG: u32 = 8
+/// Stands for what hasn't been fetched yet. It asks for that when it comes into view.
+const MORE: u32 = 9
+const PICTURE: u32 = 10
+
+/// Capital height of code and of what tools gave back.
+const CODE: f32 = 0.0094
+const CARD: f32 = 0.043
+const CARD_PAD: f32 = 0.010
+/// Between lines, and between a heading and what is under it.
+const APART: f32 = 0.0065
+const CARD_LIFT: f32 = 0.0012
+/// Texts and cards that can be in view at once.
+const SLOTS: u64 = 30
+const CARDS: u64 = 8
+/// How near to its top the view asks for older lines.
+const SOON: f32 = 0.30
+/// The highest a picture gets.
+const FRAME: f32 = 0.24
+/// The texture the host puts the open picture in; `host/live/panel.js` has it too.
+const PICTURE_TEXTURE: u32 = 4000
+
+/// A row of a text: its bytes, and the colour it has of its own, or 0.
+@derive(Copy)
+struct Row { from: u64, to: u64, tone: u32 }
+
+struct Item {
+    key: u32
+    who: u32
+    text: str
+    title: str
+    time: str
+    peek: str
+    /// Of a step: 0 while it runs, 1 when it worked, 2 when it didn't.
+    state: u32
+    /// Height over width.
+    aspect: f32
+    rows: Vec<Row>
+    /// From the top of everything, and how high it is with the gap under it.
+    top: f32
+    high: f32
+    rev: u32
+    /// The one below goes on from it without a gap: a long text comes in pieces.
+    joined: bool
+}
+
+/// Something in view: row or part `n` of an item, and where.
+@derive(Copy)
+struct Piece { item: u64, n: u32, x: f32, y: f32, size: f32, right: bool, colour: u32, fade: u32, there: bool }
+
+struct Slot { key: u32, n: u32, rev: u32, used: bool, taken: bool, size: f32, right: bool, text: bxr.ui.Text }
+
+struct Feed {
+    items: Vec<Item>
+    scroll: bxr.ui.Scroller
+    /// It goes along with what is new, until somebody scrolls away from it.
+    follow: bool
+    /// Something came that is out of sight.
+    fresh: bool
+    /// There is more above what is here.
+    more: bool
+    /// It has been asked for.
+    asked: bool
+    wide: f32
+    room: bxr.ui.Rect
+    bar: bxr.ui.Rect
+    pieces: Vec<Piece>
+    slots: Vec<Slot>
+    cards: Vec<bxr.ui.Plate>
+    track: bxr.ui.Plate
+    thumb: bxr.ui.Plate
+    picture: Option<bxr.Entity>
+    /// The item each hand points at, and whether it was a finger.
+    over: [u32; 2]
+    poking: [bool; 2]
+    shown: bool
+    dirty: bool
+    drawn_at: f32
+    at: bxr.input.Pose
+    zoom: f32
+    blend: u32
+    revs: u32
+}
+
+const NO_KEY: u32 = 0xffff_ffff
+
+fn Feed.new(mut w: bxr.World, kit: bxr.ui.Kit, p: bxr.ui.Panel, room: bxr.ui.Id, bar: bxr.ui.Id, pictures: bool) -> Feed {
+    let slots: Vec<Slot> = []
+    for _ in 0..SLOTS { slots.push(Slot { key: NO_KEY, n: 0, rev: 0, used: false, taken: false, size: BODY, right: false, text: blank(mut w, kit, 0.0) }) }
+    let cards: Vec<bxr.ui.Plate> = []
+    for _ in 0..CARDS { cards.push(bxr.ui.Plate.new(mut w, kit, .Card, 0.010, CARD_LIFT)) }
+    let r = p.rect(room)
+    Feed {
+        items: [], scroll: bxr.ui.Scroller.new(r.h, p.rect(bar).h), follow: true, fresh: false, more: false, asked: false
+        wide: r.w, room: r, bar: p.rect(bar), pieces: [], slots, cards
+        track: bxr.ui.Plate.new(mut w, kit, .Track, 0.004, 0.0006), thumb: bxr.ui.Plate.new(mut w, kit, .Thumb, 0.006, 0.0018)
+        picture: if pictures { .Some(picture_in(mut w)) } else { Option<bxr.Entity>.None }
+        over: [NO_KEY; 2], poking: [false; 2], shown: false, dirty: true, drawn_at: -1.0
+        at: bxr.input.Pose.IDENTITY, zoom: 1.0, blend: 0, revs: 0
+    }
+}
+
+fn picture_in(mut w: bxr.World) -> bxr.Entity {
+    let m = bxr.geo.Mesh.new()
+    let n = math.Vec3.Z
+    let a = m.vertex(math.Vec3.new(-0.5, -0.5, 0.0), n, 0.0, 0.0)
+    let b = m.vertex(math.Vec3.new(0.5, -0.5, 0.0), n, 1.0, 0.0)
+    let c = m.vertex(math.Vec3.new(0.5, 0.5, 0.0), n, 1.0, 1.0)
+    let d = m.vertex(math.Vec3.new(-0.5, 0.5, 0.0), n, 0.0, 1.0)
+    m.triangle(a, b, c)
+    m.triangle(a, c, d)
+    let e = w.spawn(w.mesh(m), w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, texture: PICTURE_TEXTURE, color: math.Vec3.splat(2.0) }), math.Vec3.ZERO)
+    w.set_shown(e, false)
+    e
+}
+
+// ── What is in it ──────────────────────────────────────────────────────────────────────────────
+
+/// Changes to the lines, from the host: `drop` this many of the oldest, put `before` in front of what is left,
+/// `keep` this many of all that and no more, and then `lines`, each new or, by its `key`, another one's
+/// new state. `more` says whether there is more above.
+fn Feed.take(mut f: Feed, v: std.json.Value) {
+    let first = f.first()
+    let held = if first < f.items.len() { f.items[first].key } else { NO_KEY }
+    let into = if first < f.items.len() { f.scroll.at - f.items[first].top } else { 0.0 }
+    let had = f.items.len()
+    if count_of(v, "drop") is .Some(n) { f.items.drop_front(std.num.min(n, f.items.len())) }
+    if v.get_view("before") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(it) = all.at_view(i) else { break }
+            let made = f.make(it)
+            try { f.items.insert(i, move made)? } catch { std.NotFound { .. } => {} }
+        }
+    }
+    if count_of(v, "keep") is .Some(n) { if n < f.items.len() { f.items.truncate(n) } }
+    if v.get_view("lines") is .Some(all) {
+        for i in 0..all.len() { if all.at_view(i) is .Some(it) { f.set(it) } }
+    }
+    if flag_of(v, "more") is .Some(on) { f.more = on }
+    f.asked = false
+    let top: f32 = 0.0
+    for i in 0..f.items.len() { f.items[i].top = top; top += f.items[i].high }
+    f.scroll.all = std.f32.max(top - APART, 0.0)
+    f.dirty = true
+    if f.follow { f.newest(); return }
+    f.fresh = f.fresh || f.items.len() > had && !f.scroll.at_end()
+    for i in 0..f.items.len() {
+        if f.items[i].key == held { f.scroll.shift(f.items[i].top + into); return }
+    }
+    f.scroll.go(f.scroll.at)
+}
+
+/// To the end, or to where a long last answer begins.
+fn Feed.newest(mut f: Feed) {
+    let n = f.items.len()
+    let to = f.scroll.end()
+    if n > 0 && f.items[n - 1].who == AGENT { to = std.f32.min(to, f.items[n - 1].top) }
+    f.scroll.go(to)
+    f.follow = true
+    f.fresh = false
+    f.dirty = true
+}
+
+fn Feed.set(mut f: Feed, v: std.json.Value) {
+    let .Some(key) = count_of(v, "key") else { return }
+    // Most changes are to one of the last.
+    let i = f.items.len()
+    while i > 0 {
+        i -= 1
+        if f.items[i].key.to_u64() == key { f.fill(i, v); return }
+    }
+    let made = f.make(v)
+    f.items.push(move made)
+}
+
+fn Feed.fill(mut f: Feed, i: u64, v: std.json.Value) {
+    // A clock that goes on changes nothing else.
+    f.revs += 1
+    f.items[i].rev = f.revs
+    if v.len() == 2 && text_of(v, "time") is .Some(s) { f.items[i].time = s.clone(); return }
+    let made = f.make(v)
+    made.top = f.items[i].top
+    f.items[i] = move made
+}
+
+fn Feed.make(mut f: Feed, v: std.json.Value) -> Item {
+    f.revs += 1
+    let it = Item {
+        key: (count_of(v, "key") ?? 0).to_u32(), who: (count_of(v, "who") ?? 1).to_u32(), state: (count_of(v, "state") ?? 0).to_u32()
+        text: (text_of(v, "text") ?? "").clone(), title: (text_of(v, "title") ?? "").clone(), time: (text_of(v, "time") ?? "").clone()
+        peek: (text_of(v, "peek") ?? "").clone(), aspect: 0.0, rows: [], top: 0.0, high: 0.0, rev: f.revs, joined: flag_of(v, "joined") ?? false
+    }
+    let inner = f.wide - CARD_PAD * 2.0
+    if it.who == STEP || it.who == MORE {
+        it.title = trimmed(it.title, BODY, inner - 0.115, 1)
+        it.text = trimmed(it.text, NOTE, inner, 1)
+        it.high = CARD + APART
+        if !it.peek.is_empty() {
+            cut(it.peek, NOTE, inner, false, 4, mut it.rows)
+            it.high += it.rows.len().to_f32() * NOTE * LINE + 0.004
+        }
+    } else if it.who == PICTURE {
+        it.aspect = std.f32.clamp((if v.get_view("aspect") is .Some(n) { n.as_f64() ?? 0.6 } else { 0.6 }).to_f32(), 0.1, 4.0)
+        it.high = std.f32.min(f.wide * it.aspect, FRAME) + APART
+    } else {
+        let size = size_of(it.who)
+        cut(it.text, size, f.wide, it.who == DIFF, 4000, mut it.rows)
+        it.high = it.rows.len().to_f32() * size * LINE + if it.who == HEAD || it.joined { 0.0 } else { APART }
+    }
+    it
+}
+
+fn size_of(who: u32) -> f32 { if who <= REMARK { BODY } else if who == HEAD { NOTE } else { CODE } }
+
+/// Cuts a text into rows. A difference is coloured by the first letter of each of its lines.
+fn cut(s: str, size: f32, wide: f32, diff: bool, most: u64, mut out: Vec<Row>) {
+    let bytes: [u8] = s
+    let from: u64 = 0
+    let tone: u32 = 0
+    let begins = true
+    while from < bytes.len() && out.len() < most {
+        if diff && begins {
+            tone = match bytes[from] { 43 => ADDED, 45 => TAKEN, 64 => LEFT_OUT, _ => 0 }
+            // That one says what was left out here, and its sign is only for this.
+            if tone == LEFT_OUT && from + 2 < bytes.len() { from += 2 }
+        }
+        let line = bxr.ui.break_line(bytes, from, size, wide)
+        out.push(Row { from, to: line.end, tone })
+        begins = line.next > from && line.next <= bytes.len() && bytes[line.next - 1] == 10
+        from = line.next
+    }
+}
+
+const ADDED: u32 = 0x8fe3a0
+const TAKEN: u32 = 0xff9d84
+const LEFT_OUT: u32 = 0xb08f86
+
+fn ink(it: Item, tone: u32, theme: bxr.ui.Theme) -> u32 {
+    if tone != 0 { return tone }
+    match it.who {
+        PERSON | REMARK | HEAD => theme.muted
+        // Coral for news, so that a build error doesn't read as something somebody said.
+        NEWS | WRONG => TAKEN
+        _ => theme.ink
+    }
+}
+
+/// The first item in view.
+fn Feed.first(f: Feed) -> u64 {
+    let lo: u64 = 0
+    let hi = f.items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.items[mid].top + f.items[mid].high <= f.scroll.at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The item at `y` metres below the top of the view.
+fn Feed.under(f: Feed, y: f32) -> Option<u64> {
+    let at = f.scroll.at + y
+    for i in f.first()..f.items.len() {
+        let it = f.items[i].top
+        if it > at { return .None }
+        if at < it + f.items[i].high - APART { return .Some(i) }
+    }
+    .None
+}
+
+/// What it wants from the host: `.Some(NO_KEY)` for older lines, or the key of an item that stands for
+/// what is missing. Once, until something comes.
+fn Feed.wants(mut f: Feed) -> Option<u32> {
+    if f.asked || !f.shown { return .None }
+    if f.more && f.scroll.at < SOON { f.asked = true; return .Some(NO_KEY) }
+    for i in f.first()..f.items.len() {
+        if f.items[i].top > f.scroll.at + f.scroll.room + 0.05 { break }
+        if f.items[i].who == MORE { f.asked = true; return .Some(f.items[i].key) }
+    }
+    .None
+}
+
+// ── Hands ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Hand `i`, which is on this panel as `r` says. Returns the step it tapped.
+fn Feed.touch(mut f: Feed, p: bxr.ui.Panel, r: Reach, h: bxr.input.HandState, i: u64, dt: f32) -> Option<u32> {
+    if !r.caught || r.of != .Main || r.poking != f.poking[i] {
+        f.scroll.lose(i)
+        f.poking[i] = r.poking
+        f.point(i, NO_KEY)
+        return .None
+    }
+    let l = p.local(r.at)
+    let at = math.Vec2.new(l.x - (f.room.x - f.room.w * 0.5), f.room.y + f.room.h * 0.5 - l.y)
+    let part: bxr.ui.ScrollPart = if at.y < 0.0 || at.y > f.room.h { .Outside } else if at.x >= 0.0 && at.x <= f.room.w { .Content }
+        else if (l.x - f.bar.x).abs() < f.bar.w * 0.5 && (l.y - f.bar.y).abs() < f.bar.h * 0.5 { .Bar } else { .Outside }
+    let down = if r.poking { f.scroll.finger(i, l.z * p.zoom()) } else { r.trigger }
+    let was = f.scroll.at
+    let tap = f.scroll.hand(i, at, part, down, dt)
+    if !r.poking { f.scroll.stick(h.stick.y, dt) }
+    if f.scroll.at != was { f.follow = f.scroll.at_end() }
+    let on = if part == .Content && !f.scroll.moving() { f.under(at.y) } else { Option<u64>.None }
+    f.point(i, if on is .Some(k) { if f.items[k].who == STEP { f.items[k].key } else { NO_KEY } } else { NO_KEY })
+    let .Some(t) = tap else { return .None }
+    let .Some(k) = f.under(t.y) else { return .None }
+    if f.items[k].who == STEP { .Some(f.items[k].key) } else { .None }
+}
+
+priv fn Feed.point(mut f: Feed, i: u64, key: u32) {
+    if f.over[i] == key { return }
+    f.over[i] = key
+    f.dirty = true
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+fn Feed.show(mut f: Feed, mut w: bxr.World, on: bool) {
+    if f.shown == on { return }
+    f.shown = on
+    f.dirty = true
+    if on { return }
+    for s in mut f.slots { s.text.show(mut w, false) }
+    for c in mut f.cards { c.show(mut w, false) }
+    f.track.show(mut w, false)
+    f.thumb.show(mut w, false)
+    if f.picture is .Some(e) { w.set_shown(e, false) }
+}
+
+/// Runs what was pushed on, and draws what is in view if any of it has changed or moved.
+fn Feed.refresh(mut f: Feed, mut w: bxr.World, p: bxr.ui.Panel, theme: bxr.ui.Theme, dt: f32, blend: u32) {
+    if !f.shown { return }
+    let was = f.scroll.at
+    f.scroll.step(dt)
+    if f.scroll.at != was { f.follow = f.scroll.at_end() }
+    if f.scroll.at_end() { f.fresh = false }
+    if !f.dirty && f.scroll.at == f.drawn_at && blend == f.blend && !moved(p, f.at, f.zoom) { return }
+    f.dirty = false
+    f.drawn_at = f.scroll.at
+    f.at = p.pose()
+    f.zoom = p.zoom()
+    f.blend = blend
+    f.gather(theme)
+    f.assign()
+    f.write(mut w, p, theme)
+    f.plates(mut w, p, blend)
+}
+
+/// How much of a row is there: 6 is all of it. One that leaves the view fades before it reaches what is next to it.
+fn faded(y: f32, high: f32, room: f32) -> u32 {
+    let out = std.f32.max(-y, y + high - room)
+    if out <= 0.0005 { return 6 }
+    let k = 1.0 - out / (high * 0.5)
+    if k <= 0.3 { 0 } else { (k * 5.0).ceil().to_u32() }
+}
+
+priv fn Feed.piece(mut f: Feed, item: u64, n: u32, x: f32, y: f32, size: f32, right: bool, colour: u32) {
+    let fade = faded(y, size * LINE, f.scroll.room)
+    if fade > 0 && f.pieces.len() < SLOTS { f.pieces.push(Piece { item, n, x, y, size, right, colour, fade, there: false }) }
+}
+
+priv fn Feed.gather(mut f: Feed, theme: bxr.ui.Theme) {
+    f.pieces.clear()
+    for i in f.first()..f.items.len() {
+        let y = f.items[i].top - f.scroll.at
+        if y > f.scroll.room { break }
+        let who = f.items[i].who
+        if who == PICTURE { continue }
+        if who == STEP || who == MORE {
+            let alone = f.items[i].text.is_empty()
+            let failed = f.items[i].state == 2
+            f.piece(i, 0, CARD_PAD, y + if alone { (CARD - BODY * LINE) * 0.5 } else { 0.0025 }, BODY, false, theme.ink)
+            f.piece(i, 1, f.wide - CARD_PAD, y + if alone { (CARD - NOTE * LINE) * 0.5 } else { 0.0045 }, NOTE, true, if failed { TAKEN } else { theme.muted })
+            if !alone { f.piece(i, 2, CARD_PAD, y + 0.0225, NOTE, false, theme.muted) }
+            for k in 0..f.items[i].rows.len() {
+                f.piece(i, 3 + k.to_u32(), CARD_PAD, y + CARD - 0.002 + k.to_f32() * NOTE * LINE, NOTE, false, theme.muted)
+            }
+            continue
+        }
+        let size = size_of(who)
+        let from = if y < 0.0 { (-y / (size * LINE)).floor().to_u64() } else { 0u64 }
+        for k in from..f.items[i].rows.len() {
+            let at = y + k.to_f32() * size * LINE
+            if at > f.scroll.room { break }
+            let tone = f.items[i].rows[k].tone
+            let colour = ink(f.items[i], tone, theme)
+            f.piece(i, k.to_u32(), 0.0, at, size, false, colour)
+        }
+    }
+}
+
+/// Gives each piece the text that showed it already, and the others one that is free.
+priv fn Feed.assign(mut f: Feed) {
+    for k in 0..f.slots.len() { f.slots[k].taken = false }
+    for i in 0..f.pieces.len() {
+        let c = f.pieces[i]
+        for k in 0..f.slots.len() {
+            if f.slots[k].used && !f.slots[k].taken && f.slots[k].n == c.n && f.slots[k].key == f.items[c.item].key {
+                f.slots[k].taken = true
+                f.pieces[i].there = true
+                break
+            }
+        }
+    }
+    let k: u64 = 0
+    for i in 0..f.pieces.len() {
+        if f.pieces[i].there { continue }
+        while k < f.slots.len() && f.slots[k].taken { k += 1 }
+        if k == f.slots.len() { return }
+        f.slots[k].taken = true
+        f.slots[k].used = true
+        f.slots[k].key = f.items[f.pieces[i].item].key
+        f.slots[k].n = f.pieces[i].n
+        f.slots[k].rev = 0
+    }
+}
+
+priv fn Feed.write(mut f: Feed, mut w: bxr.World, p: bxr.ui.Panel, theme: bxr.ui.Theme) {
+    for k in 0..f.slots.len() {
+        if !f.slots[k].taken { f.slots[k].used = false; f.slots[k].text.show(mut w, false); continue }
+        for i in 0..f.pieces.len() {
+            let c = f.pieces[i]
+            if f.slots[k].n != c.n || f.slots[k].key != f.items[c.item].key { continue }
+            let colour = if c.fade == 6 { c.colour } else { mix(theme.surface, c.colour, c.fade) }
+            if f.slots[k].size != c.size || f.slots[k].right != c.right {
+                f.slots[k].size = c.size
+                f.slots[k].right = c.right
+                f.slots[k].text.set_style(mut w, bxr.ui.TextStyle { size: c.size, color: colour, align: if c.right { .Right } else { .Left }, anchor: .Top })
+            }
+            f.slots[k].text.set_color(mut w, colour)
+            if f.slots[k].rev != f.items[c.item].rev {
+                f.slots[k].rev = f.items[c.item].rev
+                f.say(mut w, k, c.item, c.n)
+            }
+            let x = f.room.x - f.room.w * 0.5 + c.x
+            let y = f.room.y + f.room.h * 0.5 - c.y - (LINE - 1.0) * 0.5 * c.size
+            f.slots[k].text.place_at(mut w, bxr.input.Pose { pos: p.point(math.Vec3.new(x, y, CARD_LIFT + LIFT)), rot: p.pose().rot }, p.zoom())
+            f.slots[k].text.show(mut w, true)
+            break
+        }
+    }
+}
+
+priv fn Feed.say(mut f: Feed, mut w: bxr.World, k: u64, i: u64, n: u32) {
+    let step = f.items[i].who == STEP || f.items[i].who == MORE
+    if step && n < 3 {
+        match n {
+            0 => f.slots[k].text.set(mut w, f.items[i].title)
+            1 => f.slots[k].text.set(mut w, f.items[i].time)
+            _ => f.slots[k].text.set(mut w, f.items[i].text)
+        }
+        return
+    }
+    let r = f.items[i].rows[(if step { n - 3 } else { n }).to_u64()]
+    if step { f.slots[k].text.set(mut w, f.items[i].peek[r.from..r.to]) } else { f.slots[k].text.set(mut w, f.items[i].text[r.from..r.to]) }
+}
+
+/// The cards behind the steps, cut off at the edges of the view, the bar, and a picture.
+priv fn Feed.plates(mut f: Feed, mut w: bxr.World, p: bxr.ui.Panel, blend: u32) {
+    let used: u64 = 0
+    let pictured = false
+    let left = f.room.x - f.room.w * 0.5
+    let roof = f.room.y + f.room.h * 0.5
+    for i in f.first()..f.items.len() {
+        let y = f.items[i].top - f.scroll.at
+        if y > f.scroll.room { break }
+        let who = f.items[i].who
+        let from = std.f32.max(y, 0.0)
+        let to = std.f32.min(y + f.items[i].high - APART, f.scroll.room)
+        if to - from < 0.003 { continue }
+        if who == PICTURE {
+            let .Some(e) = f.picture else { continue }
+            // It shrinks as it leaves, for it can't be cut off.
+            let high = f.items[i].high - APART
+            let k = (to - from) / high
+            let tall = high * k * p.zoom()
+            w.set_pos(e, p.point(math.Vec3.new(left + high / f.items[i].aspect * k * 0.5, roof - (from + to) * 0.5, CARD_LIFT)))
+            w.set_rot(e, p.pose().rot)
+            w.set_scale(e, math.Vec3.new(tall / f.items[i].aspect, tall, 1.0))
+            pictured = true
+        }
+        if who != STEP && who != MORE || used == f.cards.len() { continue }
+        let key = f.items[i].key
+        f.cards[used].put(mut w, p, bxr.ui.Rect { x: f.room.x, y: roof - (from + to) * 0.5, w: f.room.w, h: to - from })
+        f.cards[used].colour(mut w, blend, if key == f.over[0] || key == f.over[1] { 1.0 } else { 0.0 })
+        f.cards[used].show(mut w, true)
+        used += 1
+    }
+    for k in used..f.cards.len() { f.cards[k].show(mut w, false) }
+    if f.picture is .Some(e) { w.set_shown(e, pictured) }
+    let long = f.scroll.all > f.scroll.room
+    f.track.show(mut w, long)
+    f.thumb.show(mut w, long)
+    if !long { return }
+    let t = f.scroll.thumb(f.bar.h)
+    let top = f.bar.y + f.bar.h * 0.5
+    f.track.put(mut w, p, bxr.ui.Rect { x: f.bar.x, y: f.bar.y, w: 0.008, h: f.bar.h })
+    f.track.colour(mut w, blend, 0.0)
+    f.thumb.put(mut w, p, bxr.ui.Rect { x: f.bar.x, y: top - (t.0 + t.1) * 0.5, w: 0.013, h: t.1 - t.0 })
+    f.thumb.colour(mut w, blend, if f.scroll.moving() { 1.0 } else { 0.0 })
+}
+
+/// `k` sixths of the way from one colour to another.
+fn mix(a: u32, b: u32, k: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..3u32 {
+        let s = i * 8
+        out = out | (((a >> s & 255) * (6 - k) + (b >> s & 255) * k) / 6) << s
+    }
+    out
+}
+
+fn count_of(v: std.json.Value, key: str) -> Option<u64> { v.get_view(key)?.as_u64() }

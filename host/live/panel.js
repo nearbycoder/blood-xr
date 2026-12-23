@@ -9,13 +9,17 @@ import { Experience, ExperienceError } from '../core.js';
 // Mirrors engine/live/panel.blood.
 const HAND = 1, POINTER = 4, DRAWN = 16, TALKING = 32, OPEN = 64, WORN = 128;
 const PINNED = 1 << 24, FOLDED = 1 << 25, SEEN = 1 << 26, CAPTION = 1 << 27;
-const ACTIONS = [null, 'undo', 'redo', 'chose', 'stop', 'allow', 'refuse', 'opened', 'closed', 'switch', 'commands', 'model', 'voice'];
+const ACTIONS = [null, 'undo', 'redo', 'chose', 'stop', 'allow', 'refuse', 'opened', 'closed', 'switch', 'commands', 'model', 'voice', 'older', 'more', 'open', 'back'];
+/** Actions about one line, which come with its key. */
+const ABOUT_LINE = ['more', 'open'];
 // The panel's own words come after the contract's.
 const MARKER = abi.IN_WORDS, TOGGLE = MARKER + 11, RIG = MARKER + 12, AGAIN = MARKER + 16;
-const PLACE = abi.OUT_WORDS, PLACE_WORDS = 14;
+const PLACE = abi.OUT_WORDS, PLACE_WORDS = 14, KEY = PLACE + 1 + PLACE_WORDS;
 const MATERIALS = 6;
+/** The texture of the picture in an opened tool call. No experience loads so many. */
+const PICTURE = 4000;
 
-const SIZE = { input: AGAIN + 1, out: PLACE + 1 + PLACE_WORDS, inst: 2048 * abi.INSTANCE_STRIDE, draws: 64 * abi.DRAW_STRIDE, events: 16 * abi.EVENT_STRIDE, env: abi.ENV_WORDS };
+const SIZE = { input: AGAIN + 1, out: KEY + 1, inst: 2048 * abi.INSTANCE_STRIDE, draws: 64 * abi.DRAW_STRIDE, events: 16 * abi.EVENT_STRIDE, env: abi.ENV_WORDS };
 /** The renderer's meshes from here are the panel's, unless an experience has that many of its own. */
 const FIRST_MESH = 256;
 /** The rig is worked out from the head, so it trembles in its last digits while nobody moves. Changes
@@ -25,7 +29,7 @@ const STILL = 2e-4, STILL_TURN = 5e-5;
 export class Panel {
   #e; #h; #at = {}; #buffer = null; #views = {}; #meshes = []; #table; #act;
   #renderer = null; #meshBase = 0; #exposure = 0; #crowded = false; #halted = null; #last = null;
-  #flags = 0; #toggle = false; #marker = null; #rig = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
+  #picture = null; #flags = 0; #toggle = false; #marker = null; #rig = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
   #mask = new Float32Array(4); #room = new Float32Array(7); #bitsOf = null; #bits = null;
   /** What the experience itself drew in the last frame, and what the panel added. */
   own = { draws: 0, instances: 0 };
@@ -115,7 +119,16 @@ export class Panel {
    *   mark                          a few words that stand out beside the status, '' for none
    *   ready                         what the folded panel says while nothing goes on
    *   wrist                         two lines at the wrist
-   *   chat [{ who, text }]          0 the person, 1 the agent, 2 news; replaces what was there
+   *   chat { drop, before, keep, lines, more }   changes to the conversation: so many of the oldest lines go, `before` comes
+   *                                 in front of the rest, only `keep` of those stay, and `lines` come after them, or in place
+   *                                 of the one with the same key. With `more` the action 'older' asks for what is above
+   *                                 A line is { key, who, text }, with `who` 0 the person, 1 the agent, 2 news, 3 what it said on
+   *                                 the way, 4 a tool call with title, time, state (0 running, 1 done, 2 failed) and peek,
+   *                                 5 a heading, 6 text, 7 a difference, 8 an error, 9 what is still to be fetched, which the
+   *                                 action 'more' asks for, 10 the `picture`, with its height over its width as `aspect`.
+   *                                 `joined` lines have no gap under them. { key, time } alone changes only the time
+   *   detail { title, about, fresh, ... } | null   what is inside the tool call that the action 'open' was about, with lines
+   *                                 as in `chat`. `fresh` opens it. The action 'back' closes it
    *   phase                         0 idle, 1 listening, 2 thinking, 3 answering
    *   button, speech                the talk button's words, and whether it can be used
    *   undo, redo, stop, switch      whether each button can be used
@@ -136,6 +149,12 @@ export class Panel {
     this.#e.bxr_panel_tell(this.#h, at, bytes.length);
     this.#e.blood_free(at, bytes.length);
     this.#view();
+  }
+
+  /** The picture that a line of `detail` shows. */
+  picture(image) {
+    this.#picture = image;
+    this.#renderer?.setTexture(PICTURE, image);
   }
 
   /** Puts the marker on something in the world, `{ center, half, rotation }`, or takes it away. */
@@ -204,7 +223,8 @@ export class Panel {
     const flags = this.#run();
     this.#flags = flags;
     const action = (flags >>> 8) & 255;
-    if (action) this.#act(ACTIONS[action], (flags >>> 16) & 255);
+    const name = ACTIONS[action];
+    if (name) this.#act(name, ABOUT_LINE.includes(name) ? this.#views.out[KEY] : (flags >>> 16) & 255);
   }
 
   #run() {
@@ -405,6 +425,7 @@ export class Panel {
       this.#renderer = renderer;
       this.#meshBase = Math.max(FIRST_MESH, out[abi.OUT_MESH_COUNT] + 64);
       this.#meshes.forEach(([vertices, indices], i) => renderer.setMesh(this.#meshBase + i, vertices, indices));
+      if (this.#picture) renderer.setTexture(PICTURE, this.#picture);
     }
     const exposure = Math.max(x.env[abi.ENV_EXPOSURE], 0.001);
     const changed = x.materialRev !== before;

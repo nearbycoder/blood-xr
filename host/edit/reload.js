@@ -1,4 +1,5 @@
-// Swapping the code under a running world: hot reload, and getting back up after a trap.
+// Swapping the code under a running world: hot reload, the build that can be changed by hand taking
+// over from the one that can't, and getting back up after a trap.
 //
 // Everything slow (download, compile) happens beside the frame loop. The swap itself is one
 // synchronous step between two frames, so the session never sees a missing one. The old instance
@@ -35,7 +36,10 @@ export function explain(x, error) {
 
 export class Reloader {
   #app;
-  /** `{ wrap(x), stopped }`: what every instance gets, and whether the running one has given up. */
+  /**
+   * `{ wrap(x), again(x, falls), stopped }`: what every instance gets, what one gets that starts again
+   * with no world to carry over, and whether the running one has given up.
+   */
   #live;
   /** How the running module's world looks before its first frame. */
   #base = null;
@@ -76,17 +80,29 @@ export class Reloader {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`The rebuilt code could not be fetched (${response.status}).`);
     const module = await WebAssembly.compileStreaming(response);
+    return this.take(module, started);
+  }
+
+  /** The same with code that is here already. */
+  async take(module, started = performance.now()) {
     const ready = performance.now();
-    // From here to the end of the swap nothing awaits, so no frame can run in between.
-    const old = this.#app.x;
-    const { stopped } = this.#live;
+    // Starting a world can take longer than a frame, so the running one gets a turn after each.
     const next = this.#boot(module);
-    const both = editable(old) && editable(next);
+    const fresh = next.e.bxr_snapshot ? next.snapshot() : null;
+    await turn();
+    if (this.#app.x?.e.bxr_snapshot) this.#start();
+    await turn();
+    const old = this.#app.x;
+    if (!old) throw new Error('The experience was closed.');
+    // From here to the end of the swap nothing awaits, so no frame can run in between.
+    const swapping = performance.now();
+    const { stopped } = this.#live;
+    const both = Boolean(old.e.bxr_snapshot && next.e.bxr_resume);
     const base = both ? this.#start() : null;
     // Code that has stopped can't be asked for its world; the last good one will have to do.
     const now = both ? (stopped ? this.#safe : old.snapshot()) : null;
-    const fresh = both ? next.snapshot() : null;
     const carried = now ? next.resume(base, now) : { ok: false, error: both ? 'There was no running world to carry over.' : 'This experience has no live-editing exports, so its world started afresh.' };
+    if (!now) this.#live.again?.(next, 1);
     this.#settle?.({ ok: false, error: 'A newer build replaced this one before it was drawn.' });
     this.#drop();
     this.#app.swap(next);
@@ -102,7 +118,7 @@ export class Reloader {
       setTimeout(done, 3000, { ok: true, note: 'Swapped, but no frame has been drawn since: the page is hidden or the headset is off.' });
     });
     this.#settle = null;
-    return { ...drawn, carried, ms: { fetch_and_compile: round(ready - started), swap: round(swapped - ready), until_drawn: round(performance.now() - started) } };
+    return { ...drawn, carried, ms: { fetch_and_compile: round(ready - started), start: round(swapping - ready), swap: round(swapped - swapping), until_drawn: round(performance.now() - started) } };
   }
 
   #drop() {
@@ -140,6 +156,7 @@ export class Reloader {
       const base = safe && this.#start();
       const next = this.#boot(x.module);
       if (safe) next.resume(base, safe);
+      else this.#live.again?.(next, this.#falls.length);
       this.#app.swap(next);
       this.#left = 0;
       const when = !safe ? 'from the beginning' : this.#trial > 0 ? 'as it was before the last edits' : 'as it was soon after the last edit';
@@ -152,4 +169,5 @@ export class Reloader {
 }
 
 const editable = (x) => typeof x.e.bxr_command === 'function';
+const turn = () => new Promise((done) => setTimeout(done));
 const round = (ms) => Math.round(ms * 10) / 10;

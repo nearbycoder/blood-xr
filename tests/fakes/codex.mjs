@@ -1,5 +1,5 @@
 // Speaks as `codex app-server` does: JSON-RPC without the version field.
-import { COMMAND, LIMIT, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, LIMIT, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
 
 if (args[0] === 'login') { console.log(set().signedOut ? 'Not logged in' : 'Logged in using ChatGPT'); process.exit(set().signedOut ? 1 : 0); }
 if (args[0] !== 'app-server') { console.error(`error: unrecognized subcommand '${args[0]}'`); process.exit(2); }
@@ -38,7 +38,9 @@ eachMessage(async (m) => {
         async allowed() {
           hear('item/started', { item: { id: 'c1', type: 'commandExecution', command: COMMAND } });
           const { decision } = await ask('item/commandExecution/requestApproval', { threadId: thread, turnId: id, itemId: 'c1', command: COMMAND, cwd: process.cwd() });
-          return decision === 'accept';
+          const yes = decision === 'accept';
+          hear('item/completed', { item: { id: 'c1', type: 'commandExecution', command: COMMAND, status: yes ? 'completed' : 'declined', ...(yes ? { aggregatedOutput: WROTE, exitCode: 0 } : {}) } });
+          return yes;
         },
       });
       if (answer !== null) hear('item/completed', { item: { id: 'a', type: 'agentMessage', text: answer } });

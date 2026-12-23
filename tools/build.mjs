@@ -1,7 +1,8 @@
 // Builds experiences to dist/<name>.wasm.
 //
 //   node tools/build.mjs [name ...]     every experience in demos/, or the ones named
-//     --publish         build for a website: smaller, and without live editing
+//     --publish         build for a website: smaller, and without live editing. Beside it goes
+//                       <name>.edit.wasm, which a page fetches only when somebody changes things by hand
 //     --jobs <n>        how many to build at once
 //     --no-wasm-opt     publish without Binaryen's wasm-opt, which is used when it is installed
 //     --sizes           also show which packages the bytes come from
@@ -116,17 +117,18 @@ async function shrink(file) {
  * Builds one experience. Resolves to `{ ok, name, ms, diagnostics }`, and when it worked also
  * `{ out, bytes, gzip, shrunk }`. A failed build leaves the last good file in place.
  *
- * Options: `out`, `publish` (leave out live editing), `symbols` (keep function names, so a trap says
- * where it happened) and `optimize` (use wasm-opt if it is there).
+ * Options: `out`, `publish` (leave out live editing), `edit` (with `publish`: leave out only what an agent
+ * uses), `symbols` (keep function names, so a trap says where it happened) and `optimize` (use wasm-opt if
+ * it is there).
  */
-export async function build(name, { out = join(root, 'dist', `${name}.wasm`), publish = false, symbols = false, optimize = publish && !symbols } = {}) {
+export async function build(name, { out = join(root, 'dist', `${name}.wasm`), publish = false, edit = false, symbols = false, optimize = publish && !symbols } = {}) {
   const started = performance.now();
   mkdirSync(join(out, '..'), { recursive: true });
   const fresh = `${out}.fresh`;
   const names = symbols ? ['--symbols'] : [];
   // publish.mjs compiles a copy of the source and waits for it, so it gets a process of its own.
   const { ok, text } = publish
-    ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...names])
+    ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...(edit ? ['--edit'] : []), ...names])
     : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
   const ms = () => Math.round(performance.now() - started);
   // Under a compiler error, publish.mjs adds where in itself it stopped.
@@ -134,16 +136,21 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
   const shrunk = optimize && (await shrink(fresh));
   const data = readFileSync(fresh);
   renameSync(fresh, out);
+  // One from an earlier `--publish` would be of another version, and a page would take it for this one's.
+  if (!publish) rmSync(out.replace(/\.wasm$/, '.edit.wasm'), { force: true });
   return { ok, name, ms: ms(), diagnostics: '', out, bytes: data.length, gzip: gzipSync(data, { level: 9 }).length, shrunk };
 }
 
 /** Builds several at once and calls `done` with each result as it arrives. */
 export async function buildAll(names, { jobs = Math.min(8, Math.ceil(availableParallelism() / 2)), done = () => {}, ...options } = {}) {
-  const queue = [...names];
+  // A published world has a second build, for changing things by hand.
+  const queue = names.flatMap((name) => (options.publish ? [[name, false], [name, true]] : [[name, false]]));
   const results = [];
   await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
     while (queue.length) {
-      const result = await build(queue.shift(), options);
+      const [name, edit] = queue.shift();
+      const result = await build(name, edit ? { ...options, edit, out: join(root, 'dist', `${name}.edit.wasm`) } : options);
+      if (edit) result.name = `${name}, to change by hand`;
       results.push(result);
       done(result);
     }
@@ -215,7 +222,7 @@ async function main(args) {
   const unknown = names.filter((n) => n !== BROWSER && !all.includes(n));
   if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
   const wanted = names.length ? [...new Set(names)] : all;
-  const wide = Math.max(...wanted.map((n) => n.length));
+  const wide = Math.max(...wanted.map((n) => n.length)) + (options.publish ? ', to change by hand'.length : 0);
   const results = await buildAll(wanted, {
     ...options,
     done(r) {
@@ -224,7 +231,7 @@ async function main(args) {
     },
   });
   if (detail) {
-    for (const { name } of results.filter((r) => r.ok)) {
+    for (const name of wanted.filter((n) => results.some((r) => r.ok && r.name === n))) {
       const out = join(root, 'dist', `${name}.symbols.wasm`);
       if (!(await build(name, { ...options, out, symbols: true, optimize: false })).ok) continue;
       console.log(`\n${name}, code by package${options.publish ? ', before wasm-opt' : ''}`);

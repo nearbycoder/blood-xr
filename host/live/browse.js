@@ -12,7 +12,7 @@ const STRIDE = 9;
 const MOVED = 1, PRESSED = 2, SCROLLED = 3, KEYED = 4, CHOSE = 5, PULLED = 6, PLACED = 7;
 const BACK = 1, FORWARD = 2, RELOAD = 3, ADDRESS = 4, ENGINE = 5, CLOSE = 6;
 const TEX_PAGE = 2, TEX_PICTURE = 3;
-const TAKEN = 28, PINNED = 16;
+const TAKEN = 28, PINNED = 16, SEEN = 32;
 /** Google's question whether a person is there. The bridge goes elsewhere by itself unless they chose Google. */
 const SORRY = /^https:\/\/www\.google\.[a-z.]+\/sorry\//;
 const PAGE_W = 1024;
@@ -63,6 +63,8 @@ export class Browse extends EventTarget {
   get under() { return this.#under; }
   /** Whether it stays at a place in the world, instead of following. */
   get pinned() { return ((this.#beside?.instance.out[TAKEN] ?? 0) & PINNED) !== 0; }
+  /** Whether it is in front of the person's eyes, more or less. */
+  get seen() { return this.shown && (this.#beside.instance.out[TAKEN] & SEEN) !== 0; }
   /** Nothing hangs between the page and the world. */
   get idle() { return this.#pulls.length === 0; }
   get keysShown() { return this.#sent.keys === 'true'; }

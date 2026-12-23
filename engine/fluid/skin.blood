@@ -1,0 +1,724 @@
+/// One smooth surface around all the particles, made anew each frame.
+///
+/// Every particle adds itself to the grid points near it. A point's distance to the liquid is how
+/// far it is from the average of the particles around it, less a radius (Zhu and Bridson, 2005),
+/// which gives flat pools and round drops where adding up blobs would give bumps. Each cell that
+/// the surface crosses gets one vertex and each crossed edge one quad (surface nets), so the mesh
+/// has shared vertices and even triangles from the start.
+namespace bxr.fluid
+
+/// Grid spacing over particle spacing.
+const VOXEL: f32 = 0.74
+/// How far a particle reaches, and the skin's distance from the outermost ones, in voxels.
+const SPLAT: f32 = 2.15
+const RADIUS: f32 = 1.12
+/// Sides of a block, the unit in which the grid is cleared and searched.
+const BLOCK: u64 = 8
+/// Voxels from the skin that something with no liquid near it is taken to be.
+const EMPTY: f32 = 1.0
+/// The distance written deep inside stone. No surface is looked for beside it.
+const DEAD: f32 = 1000.0
+/// How deep into stone the liquid's surface is carried on, in voxels, so that it meets the stone
+/// squarely instead of curling away from it.
+const UNDER: f32 = 2.3
+/// Metres per second from which a loose particle is drawn out, and the speed at which it is drawn
+/// out all the way.
+const DRAWN: f32 = 0.5
+const DRAWN_OUT: f32 = 1.3
+/// Slower than this doesn't count as moving, for telling whether the pool should be drawn level.
+const MOVES: f32 = 0.06
+/// The most dots.
+const DOTS: u64 = 32768
+/// Less weight than this is not liquid, however the average falls.
+const LEAST: f32 = 0.4
+
+pub struct Skin {
+    lo: math.Vec3
+    size: f32
+    // Points on each side, multiples of BLOCK.
+    nx: u64
+    ny: u64
+    nz: u64
+    bx: u64
+    by: u64
+    bz: u64
+    /// By point: the weighted offsets of the particles near it, then their weight.
+    sum: Vec<f32>
+    /// By point: distance to the skin in voxels, negative inside.
+    phi: Vec<f32>
+    /// What `phi` is where there is no liquid: `EMPTY`, or `DEAD` in stone.
+    base: Vec<f32>
+    /// Points just inside stone, block by block, each with the place outside it that it copies.
+    under: Vec<Under>
+    under_from: Vec<u32>
+    /// By cell: its vertex, where it has one.
+    vertex: Vec<u32>
+    /// By block, a bitset of `BUSY` and its companions.
+    flags: Vec<u8>
+    /// The busy blocks, and those of the frame before.
+    blocks: Vec<u32>
+    old: Vec<u32>
+    /// What the skin is wrapped around: every particle, and more dots along the way of those that fly
+    /// fast with few others about, so that a stream stays whole where it stretches.
+    qx: Vec<f32>
+    qy: Vec<f32>
+    qz: Vec<f32>
+    stirs: Vec<u8>
+    /// Dots that reach a block that has to be worked out again.
+    todo: Vec<u32>
+    /// The cells that the skin crosses, which are also the vertices.
+    cells: Vec<u32>
+    px: Vec<f32>
+    py: Vec<f32>
+    pz: Vec<f32>
+    depth: Vec<f32>
+    ax: Vec<f32>
+    ay: Vec<f32>
+    az: Vec<f32>
+    ad: Vec<f32>
+    links: Vec<f32>
+    quads: Vec<u32>
+    room: u64
+    n: u64 = 0
+    /// A vertex's u is how thick the liquid is behind it, counted in these, in metres.
+    pub unit: f32 = 0.01
+}
+
+/// Liquid reaches into this block.
+const BUSY: u8 = 1
+/// Liquid that is awake does, so it changes.
+const STIRRED: u8 = 2
+/// The same two, a frame ago.
+const WAS_BUSY: u8 = 4
+const WAS_STIRRED: u8 = 8
+/// It has to be worked out again. The others keep their distances: still liquid costs little.
+const STALE: u8 = 16
+
+/// A point in stone, the lowest corner of the cell it copies from, and where in that cell.
+@derive(Copy)
+priv struct Under { at: u32, from: u32, x: f32, y: f32, z: f32 }
+
+/// How much of a mesh was written.
+@derive(Copy)
+pub struct Extent { pub vertices: u64, pub indices: u64 }
+
+/// Makes skins of at most `vertices` vertices. It takes about 24 bytes for each cubic centimetre of
+/// the liquid's box, up front.
+pub fn Skin.new(spec: Spec, vertices: u64) -> Skin {
+    let size = spec.spacing * VOXEL
+    let span = spec.hi.sub(spec.lo).scale(1.0 / size)
+    let bx = (span.x.to_u64() + 2 * BLOCK) / BLOCK
+    let by = (span.y.to_u64() + 2 * BLOCK) / BLOCK
+    let bz = (span.z.to_u64() + 2 * BLOCK) / BLOCK
+    let points = bx * by * bz * BLOCK * BLOCK * BLOCK
+    let s = Skin {
+        // Half a block of margin, so nothing reaches past the edge.
+        lo: spec.lo.sub(math.Vec3.splat(size * 4.0)), size
+        nx: bx * BLOCK, ny: by * BLOCK, nz: bz * BLOCK, bx, by, bz
+        sum: zeros(points * 4), phi: Vec.with_capacity<f32>(points), base: Vec.with_capacity<f32>(points)
+        under: [], under_from: zeros_u(bx * by * bz + 1), vertex: zeros_u(points)
+        flags: [], blocks: Vec.with_capacity<u32>(bx * by * bz), old: Vec.with_capacity<u32>(bx * by * bz)
+        todo: Vec.with_capacity<u32>(DOTS), stirs: Vec.with_capacity<u8>(DOTS)
+        qx: Vec.with_capacity<f32>(DOTS), qy: Vec.with_capacity<f32>(DOTS), qz: Vec.with_capacity<f32>(DOTS), cells: Vec.with_capacity<u32>(vertices)
+        px: zeros(vertices), py: zeros(vertices), pz: zeros(vertices), depth: zeros(vertices)
+        ax: zeros(vertices), ay: zeros(vertices), az: zeros(vertices), ad: zeros(vertices), links: zeros(vertices)
+        quads: Vec.with_capacity<u32>(vertices * 4 + 8), room: vertices
+    }
+    for _ in 0..points { s.phi.push(EMPTY); s.base.push(EMPTY) }
+    for _ in 0..bx * by * bz { s.flags.push(0) }
+    s
+}
+
+/// Tells the skin about stone that never moves. Its surface then runs on into the stone, which hides
+/// the end of it, and none is made where liquid only touches stone. That halves a full basin's skin.
+pub fn Skin.set_stone(mut s: Skin, walls: [Shell]) {
+    s.under.clear()
+    let to_voxels = 1.0 / s.size
+    for b in 0..s.bx * s.by * s.bz {
+        s.under_from[b] = s.under.len().to_u32()
+        let o = s.origin(b)
+        for z in 0..BLOCK { for y in 0..BLOCK { for x in 0..BLOCK {
+            let at = o + (z * s.ny + y) * s.nx + x
+            let p = math.Vec3.new((at % s.nx).to_f32(), (at / s.nx % s.ny).to_f32(), (at / s.nx / s.ny).to_f32())
+            let q = s.lo.add(p.scale(s.size))
+            let out = math.Vec3.ZERO
+            let depth: f32 = -1.0
+            for w in walls {
+                let (d, n) = w.distance(q)
+                if d * to_voxels > 0.3 { continue }
+                depth = -d * to_voxels
+                out = n
+            }
+            s.base[at] = EMPTY
+            if depth < -0.4 { continue }
+            if depth > UNDER { s.base[at] = DEAD; continue }
+            let c = p.add(out.scale(depth + 1.1))
+            let f = c.floor()
+            if f.x < 0.0 || f.y < 0.0 || f.z < 0.0 { continue }
+            if f.x + 1.0 >= s.nx.to_f32() || f.y + 1.0 >= s.ny.to_f32() || f.z + 1.0 >= s.nz.to_f32() { continue }
+            let from = (f.z.to_u64() * s.ny + f.y.to_u64()) * s.nx + f.x.to_u64()
+            s.under.push(Under { at: at.to_u32(), from: from.to_u32(), x: c.x - f.x, y: c.y - f.y, z: c.z - f.z })
+        } } }
+    }
+    s.under_from[s.bx * s.by * s.bz] = s.under.len().to_u32()
+    for i in 0..s.base.len() { s.phi[i] = s.base[i] }
+}
+
+/// Most indices that a skin of `vertices` vertices is given.
+pub fn index_room(vertices: u64) -> u64 { vertices * 6 }
+
+pub fn Skin.vertices(s: Skin) -> u64 { s.n }
+pub fn Skin.busy_blocks(s: Skin) -> u64 { s.blocks.len() }
+
+/// Writes the skin of a liquid in the host's vertex layout. `u` is how thick the liquid is behind
+/// each vertex, in metres.
+pub fn Skin.build(mut s: Skin, f: Fluid, mut ripples: Ripples, mut verts: [f32], mut indices: [u32]) -> Extent {
+    s.dot(f, mut ripples)
+    s.mark()
+    s.clear()
+    splat(s.todo, s.qx, s.qy, s.qz, s.lo, 1.0 / s.size, s.nx, s.ny, s.nz, mut s.sum)
+    s.measure()
+    s.carry_under()
+    s.cross()
+    s.join()
+    s.thickness()
+    s.relax()
+    for w in f.shells { if w.thin && !w.off { s.cling(w) } }
+    s.write(mut ripples, mut verts, mut indices)
+}
+
+/// Empties the blocks that will be worked out again, and those that the liquid has left.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.clear(mut s: Skin) {
+    let zero = all(0.0)
+    for b in s.old { if (s.flags[b.to_u64()] & BUSY) == 0 { s.empty(b.to_u64()); s.flags[b.to_u64()] = 0 } }
+    for b in s.blocks {
+        if (s.flags[b.to_u64()] & STALE) == 0 { continue }
+        s.empty(b.to_u64())
+        let o = s.origin(b.to_u64())
+        for z in 0..BLOCK { for y in 0..BLOCK {
+            let row = o + (z * s.ny + y) * s.nx
+            for k in 0..BLOCK { zero.store_slice(mut s.sum, (row + k) * 4) }
+        } }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Skin.empty(mut s: Skin, b: u64) {
+    let o = s.origin(b)
+    for z in 0..BLOCK { for y in 0..BLOCK {
+        let row = o + (z * s.ny + y) * s.nx
+        at4(s.base, row).store_slice(mut s.phi, row)
+        at4(s.base, row + 4).store_slice(mut s.phi, row + 4)
+    } }
+}
+
+/// The first point of a block.
+@inline(always)
+@overflow(wrap)
+priv fn Skin.origin(s: Skin, b: u64) -> u64 {
+    let x = b % s.bx
+    let y = b / s.bx % s.by
+    let z = b / s.bx / s.by
+    ((z * s.ny + y) * s.nx + x) * BLOCK
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Skin.dot(mut s: Skin, f: Fluid, mut ripples: Ripples) {
+    s.qx.clear()
+    s.qy.clear()
+    s.qz.clear()
+    s.stirs.clear()
+    let gap = f.spec.spacing
+    for i in 0..f.n {
+        if f.drop_size(i) > 0.0 { continue }
+        let stirs = if f.still[i] < DOZE { STIRRED } else { 0 }
+        s.add_dot(f.sx[i], f.sy[i], f.sz[i], stirs)
+        if stirs == 0 { continue }
+        let v2 = f.u[i] * f.u[i] + f.v[i] * f.v[i] + f.w[i] * f.w[i]
+        if v2 > MOVES * MOVES { ripples.stirred(f.sx[i], f.sy[i], f.sz[i], (v2 - MOVES * MOVES) * 40.0) }
+        if f.full[i] > 0.85 { continue }
+        if v2 < DRAWN * DRAWN || s.qx.len() + 8 > DOTS { continue }
+        let v = std.f32.sqrt(v2)
+        let far = gap * 0.8 * std.f32.min((v - DRAWN) / (DRAWN_OUT - DRAWN), 1.0) / v
+        let x = f.u[i] * far
+        let y = f.v[i] * far
+        let z = f.w[i] * far
+        s.add_dot(f.sx[i] + x, f.sy[i] + y, f.sz[i] + z, stirs)
+        s.add_dot(f.sx[i] - x, f.sy[i] - y, f.sz[i] - z, stirs)
+        // A thread at full speed is a particle thick, with more than its own length between them.
+        if v < DRAWN_OUT { continue }
+        s.add_dot(f.sx[i] + x * 1.8, f.sy[i] + y * 1.8, f.sz[i] + z * 1.8, stirs)
+        s.add_dot(f.sx[i] - x * 1.8, f.sy[i] - y * 1.8, f.sz[i] - z * 1.8, stirs)
+    }
+}
+
+@inline(always)
+priv fn Skin.add_dot(mut s: Skin, x: f32, y: f32, z: f32, stirs: u8) {
+    s.qx.push(x)
+    s.qy.push(y)
+    s.qz.push(z)
+    s.stirs.push(stirs)
+}
+
+/// Finds the blocks that particles reach, which of those are stale, and which particles they need.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.mark(mut s: Skin) {
+    std.mem.swap(mut s.blocks, mut s.old)
+    s.blocks.clear()
+    for b in s.old { let i = b.to_u64(); s.flags[i] = (s.flags[i] & 3) << 2 }
+    for i in 0..s.qx.len() { let _ = s.reach(i, BUSY | s.stirs[i]) }
+    for b in s.blocks {
+        let i = b.to_u64()
+        let was = s.flags[i]
+        if (was & WAS_BUSY) == 0 || (was & (STIRRED | WAS_STIRRED)) != 0 { s.flags[i] = was | STALE }
+    }
+    s.todo.clear()
+    for i in 0..s.qx.len() { if (s.reach(i, 0) & STALE) != 0 { s.todo.push(i.to_u32()) } }
+}
+
+/// Adds flags to the blocks a particle reaches, and returns every flag they have between them.
+@inline(always)
+@overflow(wrap)
+priv fn Skin.reach(mut s: Skin, i: u64, add: u8) -> u8 {
+    let inv = 1.0 / s.size
+    let x = (s.qx[i] - s.lo.x) * inv
+    let y = (s.qy[i] - s.lo.y) * inv
+    let z = (s.qz[i] - s.lo.z) * inv
+    if !inside(x, y, z, s.nx, s.ny, s.nz) { return 0 }
+    // One point more on every side, because a cell starts at the point before it.
+    let x0 = ((x - SPLAT).to_u64() - 1) / BLOCK
+    let y0 = ((y - SPLAT).to_u64() - 1) / BLOCK
+    let z0 = ((z - SPLAT).to_u64() - 1) / BLOCK
+    let x1 = ((x + SPLAT).to_u64() + 1) / BLOCK
+    let y1 = ((y + SPLAT).to_u64() + 1) / BLOCK
+    let z1 = ((z + SPLAT).to_u64() + 1) / BLOCK
+    let found: u8 = 0
+    let bz = z0
+    while bz <= z1 {
+        let by = y0
+        while by <= y1 {
+            let bx = x0
+            while bx <= x1 {
+                let b = (bz * s.by + by) * s.bx + bx
+                let was = s.flags[b]
+                found = found | was
+                if add != 0 {
+                    s.flags[b] = was | add
+                    if (was & BUSY) == 0 { s.blocks.push(b.to_u32()) }
+                }
+                bx += 1
+            }
+            by += 1
+        }
+        bz += 1
+    }
+    found
+}
+
+@inline(always)
+priv fn inside(x: f32, y: f32, z: f32, nx: u64, ny: u64, nz: u64) -> bool {
+    x > 4.0 && y > 4.0 && z > 4.0 && x < (nx - 5).to_f32() && y < (ny - 5).to_f32() && z < (nz - 5).to_f32()
+}
+
+/// Adds every particle to the points around it.
+@inline(never)
+@overflow(wrap)
+priv fn splat(
+    todo: [u32], sx: [f32], sy: [f32], sz: [f32], lo: math.Vec3, inv: f32, nx: u64, ny: u64, nz: u64, mut sum: [f32],
+) {
+    let ir2 = 1.0 / (SPLAT * SPLAT)
+    let next = std.simd.f32x4.from_array([1.0, 0.0, 0.0, 0.0])
+    for k in todo {
+        let i = k.to_u64()
+        let x = (sx[i] - lo.x) * inv
+        let y = (sy[i] - lo.y) * inv
+        let z = (sz[i] - lo.z) * inv
+        if !inside(x, y, z, nx, ny, nz) { continue }
+        let z1 = (z + SPLAT).to_u64()
+        let y0 = (y - SPLAT).to_u64() + 1
+        let y1 = (y + SPLAT).to_u64()
+        let pz = (z - SPLAT).to_u64() + 1
+        while pz <= z1 {
+            let dz = z - pz.to_f32()
+            let py = y0
+            while py <= y1 {
+                let dy = y - py.to_f32()
+                let row = (pz * ny + py) * nx
+                py += 1
+                let left = SPLAT * SPLAT - dz * dz - dy * dy
+                if left <= 0.0 { continue }
+                let wide = std.f32.sqrt(left)
+                let from = (x - wide).to_u64() + 1
+                let end = (row + (x + wide).to_u64() + 1) * 4
+                let dx = x - from.to_f32()
+                let off = std.simd.f32x4.from_array([dx, dy, dz, 1.0])
+                let at = (row + from) * 4
+                while at < end {
+                    let w = (left - dx * dx) * ir2
+                    (at4(sum, at) + off * all(w * w * w)).store_slice(mut sum, at)
+                    off = off - next
+                    dx -= 1.0
+                    at += 4
+                }
+            }
+            pz += 1
+        }
+    }
+}
+
+/// Turns the sums into distances.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.measure(mut s: Skin) {
+    for b in s.blocks {
+        if (s.flags[b.to_u64()] & STALE) == 0 { continue }
+        let o = s.origin(b.to_u64())
+        for z in 0..BLOCK { for y in 0..BLOCK {
+            let row = o + (z * s.ny + y) * s.nx
+            for x in 0..BLOCK {
+                let v = at4(s.sum, (row + x) * 4)
+                let w = v.lane(3)
+                if w <= 0.02 || s.phi[row + x] == DEAD { continue }
+                let sq = v * v
+                let d = std.f32.sqrt(sq.lane(0) + sq.lane(1) + sq.lane(2)) / w - RADIUS
+                let thin = LEAST - w
+                let p = if d > thin { d } else { thin }
+                s.phi[row + x] = if p < EMPTY { p } else { EMPTY }
+            }
+        } }
+    }
+}
+
+/// Carries the distances outside stone into it.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.carry_under(mut s: Skin) {
+    let up = s.nx
+    let deep = s.nx * s.ny
+    for b in s.blocks {
+        for k in s.under_from[b.to_u64()].to_u64()..s.under_from[b.to_u64() + 1].to_u64() {
+            let u = s.under[k]
+            let a = u.from.to_u64()
+            let near = at4(s.phi, a)
+            let above = at4(s.phi, a + up)
+            let far = at4(s.phi, a + deep)
+            let over = at4(s.phi, a + deep + up)
+            let low = near + (above - near) * all(u.y)
+            let high = far + (over - far) * all(u.y)
+            let mid = low + (high - low) * all(u.z)
+            let p = mid.lane(0) + (mid.lane(1) - mid.lane(0)) * u.x
+            s.phi[u.at.to_u64()] = if p < EMPTY { p } else { EMPTY }
+        }
+    }
+}
+
+/// Finds the cells that the skin passes through and puts a vertex in the middle of its crossings.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.cross(mut s: Skin) {
+    let zero = all(0.0)
+    let dead = all(DEAD)
+    let up = s.nx
+    let deep = s.nx * s.ny
+    s.cells.clear()
+    for b in s.blocks {
+        let o = s.origin(b.to_u64())
+        for z in 0..BLOCK { for y in 0..BLOCK {
+            let row = o + (z * s.ny + y) * s.nx
+            let x: u64 = 0
+            while x < BLOCK {
+                let a = row + x
+                x += 4
+                if a + deep + up + 5 > s.phi.len() { continue }
+                let c0 = at4(s.phi, a)
+                let c1 = at4(s.phi, a + 1)
+                let c2 = at4(s.phi, a + up)
+                let c3 = at4(s.phi, a + up + 1)
+                let c4 = at4(s.phi, a + deep)
+                let c5 = at4(s.phi, a + deep + 1)
+                let c6 = at4(s.phi, a + deep + up)
+                let c7 = at4(s.phi, a + deep + up + 1)
+                let lo = less4(less4(less4(c0, c1), less4(c2, c3)), less4(less4(c4, c5), less4(c6, c7)))
+                let hi = more4(more4(more4(c0, c1), more4(c2, c3)), more4(more4(c4, c5), more4(c6, c7)))
+                let bits = (lo < zero).bitmask() & (hi >= zero).bitmask() & (hi < dead).bitmask()
+                if bits == 0 { continue }
+                for k in 0..4u64 { if (bits >> k.to_u32() & 1) != 0 { s.put(a + k) } }
+            }
+        } }
+    }
+    s.n = s.cells.len()
+}
+
+/// Places the vertex of one cell.
+@inline(always)
+@overflow(wrap)
+priv fn Skin.put(mut s: Skin, a: u64) {
+    let n = s.cells.len()
+    if n >= s.room { return }
+    let up = s.nx
+    let deep = s.nx * s.ny
+    let c: [f32; 8] = [
+        s.phi[a], s.phi[a + 1], s.phi[a + up], s.phi[a + up + 1],
+        s.phi[a + deep], s.phi[a + deep + 1], s.phi[a + deep + up], s.phi[a + deep + up + 1],
+    ]
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    let hits: f32 = 0.0
+    for k in 0..4u64 {
+        // The four edges along each axis. `k` numbers their other two coordinates.
+        let i = k * 2
+        if (c[i] < 0.0) != (c[i + 1] < 0.0) {
+            x += c[i] / (c[i] - c[i + 1])
+            y += (k & 1).to_f32()
+            z += (k >> 1).to_f32()
+            hits += 1.0
+        }
+        let j = (k & 1) + (k >> 1) * 4
+        if (c[j] < 0.0) != (c[j + 2] < 0.0) {
+            x += (k & 1).to_f32()
+            y += c[j] / (c[j] - c[j + 2])
+            z += (k >> 1).to_f32()
+            hits += 1.0
+        }
+        if (c[k] < 0.0) != (c[k + 4] < 0.0) {
+            x += (k & 1).to_f32()
+            y += (k >> 1).to_f32()
+            z += c[k] / (c[k] - c[k + 4])
+            hits += 1.0
+        }
+    }
+    let m = 1.0 / hits
+    s.px[n] = (a % s.nx).to_f32() + x * m
+    s.py[n] = (a / s.nx % s.ny).to_f32() + y * m
+    s.pz[n] = (a / deep).to_f32() + z * m
+    s.vertex[a] = n.to_u32()
+    s.cells.push(a.to_u32())
+}
+
+/// One quad for each grid edge the skin crosses, facing out.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.join(mut s: Skin) {
+    let up = s.nx
+    let deep = s.nx * s.ny
+    s.quads.clear()
+    let most = s.room * 4
+    for n in 0..s.n {
+        let a = s.cells[n].to_u64()
+        let here = s.phi[a] < 0.0
+        if s.quads.len() + 12 > most { break }
+        // The points of a crossing are inside the grid, so the cells before them exist.
+        if here != (s.phi[a + 1] < 0.0) { s.quad(a, a - up, a - up - deep, a - deep, here) }
+        if here != (s.phi[a + up] < 0.0) { s.quad(a, a - deep, a - deep - 1, a - 1, here) }
+        if here != (s.phi[a + deep] < 0.0) { s.quad(a, a - 1, a - 1 - up, a - up, here) }
+    }
+}
+
+@inline(always)
+priv fn Skin.quad(mut s: Skin, a: u64, b: u64, c: u64, d: u64, out: bool) {
+    // A cell in stone has no vertex, and what is noted for it is from some other frame.
+    if !(s.has(a) && s.has(b) && s.has(c) && s.has(d)) { return }
+    s.quads.push(s.vertex[a])
+    s.quads.push(s.vertex[if out { b } else { d }])
+    s.quads.push(s.vertex[c])
+    s.quads.push(s.vertex[if out { d } else { b }])
+}
+
+@inline(always)
+priv fn Skin.has(s: Skin, cell: u64) -> bool {
+    let v = s.vertex[cell].to_u64()
+    v < s.n && s.cells[v].to_u64() == cell
+}
+
+/// Voxels into the liquid at which it is looked for, and what finding it there adds.
+const PROBES: [f32; 5] = [1.6, 2.6, 3.8, 5.2, 7.0]
+const ADDS: [f32; 5] = [1.0, 1.1, 1.3, 1.6, 2.0]
+
+/// Looks for liquid behind each vertex.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.thickness(mut s: Skin) {
+    let up = s.nx
+    let deep = s.nx * s.ny
+    for n in 0..s.n {
+        let a = s.cells[n].to_u64()
+        // Uphill in distance is out of the liquid.
+        let g = math.Vec3.new(
+            s.phi[a + 1] - s.phi[a] + s.phi[a + up + deep + 1] - s.phi[a + up + deep],
+            s.phi[a + up] - s.phi[a] + s.phi[a + 1 + deep + up] - s.phi[a + 1 + deep],
+            s.phi[a + deep] - s.phi[a] + s.phi[a + 1 + up + deep] - s.phi[a + 1 + up],
+        ).normalize_or_zero()
+        let d: f32 = 0.6
+        for k in 0..5u64 {
+            let x = s.px[n] - g.x * PROBES[k] + 0.5
+            let y = s.py[n] - g.y * PROBES[k] + 0.5
+            let z = s.pz[n] - g.z * PROBES[k] + 0.5
+            if x < 0.0 || y < 0.0 || z < 0.0 { break }
+            let i = (z.to_u64() * s.ny + y.to_u64()) * s.nx + x.to_u64()
+            if i >= s.phi.len() { break }
+            let p = s.phi[i]
+            if p >= 0.0 { break }
+            d += ADDS[k]
+        }
+        s.depth[n] = d
+    }
+}
+
+/// Eases every vertex towards the middle of those it is joined to, which takes the grid out of it.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.relax(mut s: Skin) {
+    for pass in 0..2u64 {
+        for n in 0..s.n {
+            s.ax[n] = 0.0
+            s.ay[n] = 0.0
+            s.az[n] = 0.0
+            s.ad[n] = 0.0
+            s.links[n] = 0.0
+        }
+        let q: u64 = 0
+        while q < s.quads.len() {
+            let i = s.quads[q].to_u64()
+            let j = s.quads[q + 1].to_u64()
+            let k = s.quads[q + 2].to_u64()
+            let l = s.quads[q + 3].to_u64()
+            q += 4
+            // The whole quad pulls on each corner; the corner's own share is taken back out below.
+            let x = s.px[i] + s.px[j] + s.px[k] + s.px[l]
+            let y = s.py[i] + s.py[j] + s.py[k] + s.py[l]
+            let z = s.pz[i] + s.pz[j] + s.pz[k] + s.pz[l]
+            let d = s.depth[i] + s.depth[j] + s.depth[k] + s.depth[l]
+            s.pull(i, x, y, z, d)
+            s.pull(j, x, y, z, d)
+            s.pull(k, x, y, z, d)
+            s.pull(l, x, y, z, d)
+        }
+        let _ = pass
+        for n in 0..s.n {
+            if s.links[n] == 0.0 { continue }
+            let k = 0.25 / s.links[n]
+            s.px[n] = s.px[n] * 0.35 + s.ax[n] * k * 0.65
+            s.py[n] = s.py[n] * 0.35 + s.ay[n] * k * 0.65
+            s.pz[n] = s.pz[n] * 0.35 + s.az[n] * k * 0.65
+            s.depth[n] = s.ad[n] * k
+        }
+    }
+}
+
+/// Draws the skin into a thin wall that it touches. It stands a little off its particles, so a cup's
+/// liquid would show through the cup, and would curl away from it at the top.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.cling(mut s: Skin, w: Shell) {
+    let near = s.size * 1.05
+    let r = w.reach + near
+    for n in 0..s.n {
+        let p = math.Vec3.new(s.lo.x + s.px[n] * s.size, s.lo.y + s.py[n] * s.size, s.lo.z + s.pz[n] * s.size)
+        let o = p.sub(w.pos)
+        if o.dot(o) > r * r { continue }
+        let .Some((d, at)) = w.beside(p) else { continue }
+        if d > near { continue }
+        s.px[n] = (at.x - s.lo.x) / s.size
+        s.py[n] = (at.y - s.lo.y) / s.size
+        s.pz[n] = (at.z - s.lo.z) / s.size
+    }
+}
+
+@inline(always)
+priv fn Skin.pull(mut s: Skin, i: u64, x: f32, y: f32, z: f32, d: f32) {
+    s.ax[i] = s.ax[i] + x
+    s.ay[i] = s.ay[i] + y
+    s.az[i] = s.az[i] + z
+    s.ad[i] = s.ad[i] + d
+    s.links[i] = s.links[i] + 1.0
+}
+
+/// Adds the ripples, works out the normals and writes everything out.
+@inline(never)
+@overflow(wrap)
+priv fn Skin.write(mut s: Skin, mut ripples: Ripples, mut verts: [f32], mut indices: [u32]) -> Extent {
+    let size = s.size
+    for n in 0..s.n {
+        s.ax[n] = 0.0
+        s.ay[n] = 0.0
+        s.az[n] = 0.0
+    }
+    let q: u64 = 0
+    let out: u64 = 0
+    while q < s.quads.len() && out + 6 <= indices.len {
+        let i = s.quads[q].to_u64()
+        let j = s.quads[q + 1].to_u64()
+        let k = s.quads[q + 2].to_u64()
+        let l = s.quads[q + 3].to_u64()
+        // Half the cross product of the diagonals: the quad's area, facing out.
+        let ux = s.px[k] - s.px[i]
+        let uy = s.py[k] - s.py[i]
+        let uz = s.pz[k] - s.pz[i]
+        let vx = s.px[l] - s.px[j]
+        let vy = s.py[l] - s.py[j]
+        let vz = s.pz[l] - s.pz[j]
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        s.face(i, nx, ny, nz)
+        s.face(j, nx, ny, nz)
+        s.face(k, nx, ny, nz)
+        s.face(l, nx, ny, nz)
+        // Split along the shorter diagonal, so a fold follows the liquid.
+        if ux * ux + uy * uy + uz * uz <= vx * vx + vy * vy + vz * vz {
+            six(mut indices, out, i, j, k, i, k, l)
+        } else {
+            six(mut indices, out, i, j, l, j, k, l)
+        }
+        q += 4
+        out += 6
+    }
+    let count = std.num.min(s.n, verts.len / bxr.abi.VERTEX_STRIDE)
+    ripples.find_level(s.ax, s.ay, s.az, s.px, s.py, s.pz, s.lo, size, count)
+    for n in 0..count {
+        let nx = s.ax[n]
+        let ny = s.ay[n]
+        let nz = s.az[n]
+        let inv = 1.0 / std.f32.sqrt(nx * nx + ny * ny + nz * nz + 0.000001)
+        let x = s.lo.x + s.px[n] * size
+        let y = s.lo.y + s.py[n] * size
+        let z = s.lo.z + s.pz[n] * size
+        let up = ny * inv
+        let r = ripples.at(x, y, z, up)
+        let lean = inv * r.w
+        let at = n * bxr.abi.VERTEX_STRIDE
+        verts[at] = x
+        verts[at + 1] = y + r.y
+        verts[at + 2] = z
+        verts[at + 3] = nx * lean + r.x
+        verts[at + 4] = up
+        verts[at + 5] = nz * lean + r.z
+        verts[at + 6] = s.depth[n] * size / s.unit
+        verts[at + 7] = 0.0
+    }
+    Extent { vertices: count, indices: out }
+}
+
+@inline(always)
+priv fn Skin.face(mut s: Skin, i: u64, x: f32, y: f32, z: f32) {
+    s.ax[i] = s.ax[i] + x
+    s.ay[i] = s.ay[i] + y
+    s.az[i] = s.az[i] + z
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn six(mut out: [u32], at: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) {
+    out[at] = a.to_u32()
+    out[at + 1] = b.to_u32()
+    out[at + 2] = c.to_u32()
+    out[at + 3] = d.to_u32()
+    out[at + 4] = e.to_u32()
+    out[at + 5] = f.to_u32()
+}

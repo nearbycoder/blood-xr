@@ -16,13 +16,21 @@ export const chromeArgs = ({ multiview = false } = {}) => [
   ...(multiview || everywhere ? SOFTWARE : []),
 ];
 
+// A quarter of the pixels each way, so that a processor can keep up. Pages still measure in CSS pixels,
+// so what is clicked and where doesn't change.
+const COARSE = everywhere ? { deviceScaleFactor: 0.25 } : {};
+
+/** Waits until a new page has been drawn. Chrome drops keys that arrive before that. */
+export const drawn = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+
 export async function open(path, { headset = false, multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
   const { server, port } = await serve();
   const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
-  const page = await browser.newPage({ viewport });
+  const page = await browser.newPage({ viewport, ...COARSE });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  // Chrome asks for an icon by itself where a page names none, and as late as it likes.
+  page.on('console', (m) => m.type() === 'error' && !m.location().url.endsWith('/favicon.ico') && errors.push(m.text()));
   if (headset) {
     await page.addInitScript({
       content: `${iwer};
