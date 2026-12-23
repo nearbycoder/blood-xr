@@ -143,13 +143,14 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
         o.begin_object()
         l.put_look(mut o, w, l.kept[i].want, mask & ~(lifted & (POS | ROT | SCALE)))
         o.end_object()
-        if lifted != 0 {
-            // What the code writes every frame, so that the next visit needn't find out again.
-            o.field_u64("lifted", lifted.to_u64())
-            if (lifted & POS) != 0 { put_fine3(mut o, "moved", l.kept[i].by.pos) }
-            if (lifted & ROT) != 0 { put_fine4(mut o, "turned", l.kept[i].by.turn) }
-            if (lifted & SCALE) != 0 { put_fine3(mut o, "grown", l.kept[i].by.grow) }
-        }
+        // What the code writes every frame, so that the next visit needn't find out again.
+        if lifted != 0 { o.field_u64("lifted", lifted.to_u64()) }
+        // The code may have moved it before the person did, and then where it starts says nothing
+        // about how far they moved it.
+        let by = lifted | (mask & differs(l.kept[i].base, l.starts[l.kept[i].start].look))
+        if (by & POS) != 0 { put_fine3(mut o, "moved", l.kept[i].by.pos) }
+        if (by & ROT) != 0 { put_fine4(mut o, "turned", l.kept[i].by.turn) }
+        if (by & SCALE) != 0 { put_fine3(mut o, "grown", l.kept[i].by.grow) }
         if running && l.kept[i].freed != 0 { o.field_u64("freed", l.kept[i].freed.to_u64()) }
         o.key("was")
         o.begin_object()
@@ -422,6 +423,7 @@ fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
     }
     l.mend(mut w)
     if v.get_view("env") is .Some(e) { l.apply_env(mut w, e, same_code, mut t) }
+    l.moved()
     t
 }
 
@@ -477,9 +479,14 @@ fn Live.apply_thing(
     let mask = l.read_look(mut w, set, mut after, added)?
     let lifted = match v.get_view("lifted") { .Some(n) => whole_in(n, "lifted", 0xffff)?, .None => 0 }
     let by = NO_LIFT
-    if (lifted & POS) != 0 { by.pos = vec3(v.get_view("moved") ?? fail Fault { text: "" }, "moved")?; after.pos = before.pos.add(by.pos); mask = mask | POS }
-    if (lifted & ROT) != 0 { by.turn = numbers4(v.get_view("turned") ?? fail Fault { text: "" })?; after.rot = by.turn.mul(before.rot).normalize_or_identity(); mask = mask | ROT }
-    if (lifted & SCALE) != 0 { by.grow = vec3(v.get_view("grown") ?? fail Fault { text: "" }, "grown")?; after.scale = before.scale.mul(by.grow); mask = mask | SCALE }
+    let far: u32 = 0
+    if v.get_view("moved") is .Some(m) { by.pos = vec3(m, "moved")?; far = far | POS }
+    if v.get_view("turned") is .Some(m) { by.turn = numbers4(m)?; far = far | ROT }
+    if v.get_view("grown") is .Some(m) { by.grow = vec3(m, "grown")?; far = far | SCALE }
+    if (lifted & (POS | ROT | SCALE) & ~far) != 0 { fail Fault { text: "it doesn't say how far" } }
+    if (lifted & POS) != 0 { after.pos = before.pos.add(by.pos); mask = mask | POS }
+    if (lifted & ROT) != 0 { after.rot = by.turn.mul(before.rot).normalize_or_identity(); mask = mask | ROT }
+    if (lifted & SCALE) != 0 { after.scale = before.scale.mul(by.grow); mask = mask | SCALE }
     if !same_code {
         if v.get_view("was") is .Some(old) {
             // What can't be read any more, such as a mesh that is gone, has changed too.
@@ -513,7 +520,9 @@ fn Live.apply_thing(
     let i = l.kept_at(e)
     if i != NOWHERE {
         l.kept[i].lifted = lifted & l.kept[i].mask
-        l.kept[i].by = by
+        if (far & POS) != 0 { l.kept[i].by.pos = by.pos }
+        if (far & ROT) != 0 { l.kept[i].by.turn = by.turn }
+        if (far & SCALE) != 0 { l.kept[i].by.grow = by.grow }
         l.kept[i].freed = freed & l.kept[i].mask
     }
     true

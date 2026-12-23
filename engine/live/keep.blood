@@ -170,6 +170,8 @@ fn Live.note(mut l: Live, mut w: bxr.World, e: bxr.Entity, from: Look, to: Look)
     put(mut k.want, to, mask)
     k.mask = k.mask | mask
     k.freed = k.freed & ~mask
+    // The rest is known too, in case the code turns out to write it. By then it may have moved on.
+    measure(mut k, mask & ~up)
     if up != 0 && w.alive(e) { raise(mut w, k, up) }
 
     let back = same(k.base, k.want, mask & ~(up & (POS | ROT | SCALE)))
@@ -181,6 +183,12 @@ fn Live.note(mut l: Live, mut w: bxr.World, e: bxr.Entity, from: Look, to: Look)
     if k.mask == 0 { let _ = l.kept.swap_remove(i) ?? nobody() } else { l.kept[i] = move k }
 }
 
+fn measure(mut k: Kept, mask: u32) {
+    if (mask & POS) != 0 { k.by.pos = k.want.pos.sub(k.base.pos) }
+    if (mask & ROT) != 0 { k.by.turn = k.want.rot.mul(k.base.rot.conjugate()).normalize_or_identity() }
+    if (mask & SCALE) != 0 { k.by.grow = ratios(k.want.scale, k.base.scale) }
+}
+
 fn nobody() -> Kept {
     let e = bxr.Entity { slot: 0, gen: 0 }
     let none = Look {
@@ -190,8 +198,15 @@ fn nobody() -> Kept {
     Kept { e, start: NOWHERE, mask: 0, lifted: 0, freed: 0, base: none.clone(), want: none, by: NO_LIFT }
 }
 
+@overflow(wrap)
+fn Live.moved(mut l: Live) { l.rev += 1 }
+
+/// Tells the host whether there is something new to save. `out` is the frame's header.
+pub fn Live.report(l: Live, mut out: [u32]) { out[bxr.abi.OUT_CHANGES] = l.rev }
+
 /// Takes a whole step into account, forwards or back.
 fn Live.note_step(mut l: Live, mut w: bxr.World, step: Step, back: bool) {
+    l.moved()
     for c in step.changes {
         match c {
             .Edited { e, before, after } => { if back { l.note(mut w, e, after, before) } else { l.note(mut w, e, before, after) } }
@@ -319,7 +334,10 @@ pub fn Live.after(mut l: Live, mut w: bxr.World) {
             raise(mut w, l.kept[i], lifted)
         }
         let watched = l.kept[i].mask & ~(lifted | l.kept[i].freed)
-        if watched != 0 { settle(mut w, mut l.kept[i], watched) }
+        if watched != 0 {
+            settle(mut w, mut l.kept[i], watched)
+            if l.kept[i].lifted != lifted { l.moved() }
+        }
     }
     for i in 0..l.changed.len() {
         let id = l.changed[i].id
@@ -405,9 +423,6 @@ fn settle(mut w: bxr.World, mut k: Kept, watched: u32) {
     if (watched & MATERIAL) != 0 && w.material_of(k.e) != k.want.material { back = back | MATERIAL }
     k.freed = k.freed | on
     if back == 0 { return }
-    if (back & POS) != 0 { k.by.pos = k.want.pos.sub(k.base.pos) }
-    if (back & ROT) != 0 { k.by.turn = k.want.rot.mul(k.base.rot.conjugate()).normalize_or_identity() }
-    if (back & SCALE) != 0 { k.by.grow = ratios(k.want.scale, k.base.scale) }
     k.lifted = k.lifted | back
     learn(w, mut k, back)
     raise(mut w, k, back)
@@ -479,6 +494,7 @@ fn Live.reset(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
         }
         l.asleep.clear()
         l.asleep_paint.clear()
+        l.moved()
     }
     let o = std.json.Writer.new()
     o.begin_object()

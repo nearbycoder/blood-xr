@@ -7,7 +7,7 @@
 /// one is kept; where it did, the new code wins, because seeing that change is why it was rebuilt.
 namespace bxr.live
 
-const PACK_MAGIC: u32 = 0x4c58_4231
+const PACK_MAGIC: u32 = 0x4c58_4232
 
 /// The running world as bytes. `game` is what the experience's `@save` tool returned, or "".
 ///
@@ -46,22 +46,33 @@ pub fn Live.pack(l: Live, mut w: bxr.World, game: str) -> Vec<u8> {
 /// A changed thing that has the code's values on for a moment.
 struct Undressed { e: bxr.Entity, worn: Look, plain: Look }
 
-/// The same for a build that can't be edited, so that one that can may take over from it.
-pub fn pack_world(w: bxr.World, game: str) -> Vec<u8> { pack_with(w, game, [], [], [], "") }
+/// The same for a build that can't be edited, so that one that can may take over from it. It is part of
+/// what every visitor downloads, so it stays clear of JSON, which would add half as much again to a small
+/// world.
+pub fn pack_world(w: bxr.World, game: str) -> Vec<u8> { bare(w, game).into_vec() }
+
+/// The world, where the player is, what its meshes are called, and the game's own state.
+fn bare(w: bxr.World, game: str) -> std.bytes.Bytes {
+    let world = w.snapshot()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(PACK_MAGIC)
+    b.push_u32_le(world.len().to_u32())
+    b.push_bytes(world)
+    for n in [w.rig.pos.x, w.rig.pos.y, w.rig.pos.z, w.rig.yaw] { b.push_u32_le(n.to_bits()) }
+    b.push_u32_le(w.mesh_count().to_u32())
+    for i in 0..w.mesh_count() { push_text(mut b, w.mesh_name(bxr.MeshId { raw: i.to_u32() })) }
+    push_text(mut b, game)
+    b
+}
+
+fn push_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
 
 fn pack_with(w: bxr.World, game: str, owned: [bxr.Entity], patches: [Patch], made: [bxr.MaterialId], changes: str) -> Vec<u8> {
-    let world = w.snapshot()
     let o = std.json.Writer.new()
     o.begin_object()
-    o.field_str("game", game)
-    o.key("rig")
-    o.begin_array()
-    for n in [w.rig.pos.x, w.rig.pos.y, w.rig.pos.z, w.rig.yaw] { o.f64(n.to_f64()) }
-    o.end_array()
-    o.key("meshes")
-    o.begin_array()
-    for i in 0..w.mesh_count() { o.str(w.mesh_name(bxr.MeshId { raw: i.to_u32() })) }
-    o.end_array()
     o.key("made")
     o.begin_array()
     for id in made { o.u64(id.raw.to_u64()) }
@@ -74,42 +85,49 @@ fn pack_with(w: bxr.World, game: str, owned: [bxr.Entity], patches: [Patch], mad
     o.begin_array()
     for p in patches { o.str(id_text(p.e)) }
     o.end_array()
-    if !changes.is_empty() { o.field_str("changes", changes) }
+    o.field_str("changes", changes)
     o.end_object()
-    let meta = o.finish()
-
-    let b = std.bytes.Bytes.new()
-    b.push_u32_le(PACK_MAGIC)
-    b.push_u32_le(world.len().to_u32())
-    b.push_bytes(world)
-    b.push_str(meta)
+    let b = bare(w, game)
+    b.push_str(o.finish())
     b.into_vec()
 }
 
-struct Unpacked { world: bxr.World, meta: std.json.Value }
+struct Unpacked { world: bxr.World, names: Vec<str>, game: str, meta: std.json.Value }
 
 fn unpack(bytes: [u8]) -> Option<Unpacked> {
     let r = std.bytes.Reader.new(bytes)
     if r.u32_le()? != PACK_MAGIC { return .None }
     let n = r.u32_le()?.to_u64()
     let body = r.take(n)?.to_vec()
-    let rest = r.take(r.remaining())?
-    let meta = std.json.Value.parse_bytes(rest) catch { std.json.Bad { .. } => return .None }
     let rig = [0.0f32, 0.0, 0.0, 0.0]
-    for i in 0..4u64 { rig[i] = meta.get_view("rig")?.at_view(i)?.as_f64()?.to_f32() }
+    for i in 0..4u64 { rig[i] = std.f32.from_bits(r.u32_le()?) }
+    let meshes = r.u32_le()?.to_u64()
+    let names: Vec<str> = []
     // Only ids matter here, so empty meshes stand in for the real ones.
     let world = bxr.World.new()
-    for _ in 0..meta.get_view("meshes")?.len() { let _ = world.mesh(bxr.geo.Mesh.new()) }
+    for _ in 0..meshes {
+        names.push(take_text(mut r)?)
+        let _ = world.mesh(bxr.geo.Mesh.new())
+    }
+    let game = take_text(mut r)?
     if !world.apply_snapshot(body) { return .None }
     world.rig = bxr.input.Rig { pos: math.Vec3.new(rig[0], rig[1], rig[2]), yaw: rig[3] }
-    .Some(Unpacked { world, meta })
+    let left = r.remaining()
+    let rest = r.take(left)?
+    let meta = if left == 0 { std.json.Value.Null } else {
+        std.json.Value.parse_bytes(rest) catch { std.json.Bad { .. } => return .None }
+    }
+    .Some(Unpacked { world, names, game, meta })
+}
+
+fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?.to_u64()
+    let bytes = r.take(n)?
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
 }
 
 /// The game's own state inside a pack, for its `@load` tool.
-pub fn packed_game(pack: [u8]) -> str {
-    let .Some(p) = unpack(pack) else { return "" }
-    match p.meta.get_view("game") { .Some(g) => g.as_str() ?? "", .None => "" }
-}
+pub fn packed_game(pack: [u8]) -> str { match unpack(pack) { .Some(p) => p.game.clone(), .None => "" } }
 
 /// Where the old world's meshes and materials are in the new one, by old id.
 struct Moves { meshes: Vec<Option<bxr.MeshId>>, materials: Vec<Option<bxr.MaterialId>> }
@@ -240,14 +258,11 @@ fn moved_material(m: Moves, id: bxr.MaterialId) -> Option<bxr.MaterialId> {
 fn map_ids(w: bxr.World, base: bxr.World, n: Unpacked) -> Moves {
     let meshes: Vec<Option<bxr.MeshId>> = []
     let from_code = w.mesh_count()
-    if n.meta.get_view("meshes") is .Some(names) {
-        for i in 0..names.len() {
-            let name = match names.at_view(i) { .Some(s) => s.as_str() ?? "", .None => "" }
-            meshes.push(match w.find_mesh(name) {
-                .Some(id) => .Some(id)
-                .None => if i < from_code && i < base.mesh_count() && name.is_empty() { .Some(bxr.MeshId { raw: i.to_u32() }) } else { .None }
-            })
-        }
+    for i in 0..n.names.len() {
+        meshes.push(match w.find_mesh(n.names[i]) {
+            .Some(id) => .Some(id)
+            .None => if i < from_code && i < base.mesh_count() && n.names[i].is_empty() { .Some(bxr.MeshId { raw: i.to_u32() }) } else { .None }
+        })
     }
     let made: Vec<u64> = []
     if n.meta.get_view("made") is .Some(list) {
