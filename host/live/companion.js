@@ -386,6 +386,7 @@ export class Companion {
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
       ['Yes', say('Yes.')], ['No', say('No.')],
       ...(live.state.browser ? [[live.browse.open ? 'Close the browser' : 'Open the browser', () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); this.panel.tell({ list: null }); }]] : []),
+      ...(live.state.more ? [['Another one', () => { live.send({ type: 'browse', do: 'another' }); this.panel.tell({ list: null }); }, { about: `For the last thing found. ${live.state.more} more` }]] : []),
       ...(live.state.agent.id ? [['Approve everything', () => {
         this.#asked = performance.now();
         live.setAsking(!live.state.agent.asks);

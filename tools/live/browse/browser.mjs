@@ -7,7 +7,7 @@
 import { EventEmitter } from 'node:events';
 import { Chrome, BrowserFault, TRIM } from './chrome.mjs';
 import { Guard } from './guard.mjs';
-import { look, state, writing } from './look.js';
+import { look, opened, reveal, state, writing } from './look.js';
 
 export { BrowserFault };
 /** The page's size in its own units. The picture is 1.5 times as fine. */
@@ -84,9 +84,12 @@ export class Browser extends EventEmitter {
 
   /** Starts it if it isn't running, and goes somewhere. */
   async start(to = '') {
-    if (!this.open) await (this.#starting ??= this.#launch().finally(() => { this.#starting = null; }));
+    await this.wake();
     return this.go(to);
   }
+
+  /** Starts it if it isn't running, for whoever will want it in a moment. */
+  async wake() { if (!this.open || this.#starting) await (this.#starting ??= this.#launch().finally(() => { this.#starting = null; })); }
 
   async #launch() {
     const { home, exe, also, find } = this.#options;
@@ -338,6 +341,37 @@ export class Browser extends EventEmitter {
   /** What is at a point: `{ kind: 'picture' | 'model' | 'field' | 'link' | 'page', rect, label, sources }`. */
   look(x, y) { return this.#ask(look, x, y); }
 
+  /** The first `most` pictures of the page as it is now, in its order. None while another page is on its way. */
+  async pictures(most) {
+    const { address: at, found } = await this.#ask(look, 0, 0, most);
+    return at === this.page.address ? found.map((p) => ({ ...p, page: at })) : [];
+  }
+
+  /** The file the page itself shows a picture with, `{ type, bytes }`, or null. It is here already, so nothing is asked for again. */
+  async copy({ copy }) {
+    const bytes = copy.startsWith('data:') ? await this.#fetch(copy)
+      : await this.#do('Page.getResourceContent', { frameId: this.#frame, url: copy }).then((r) => Buffer.from(r.content, r.base64Encoded ? 'base64' : 'latin1'), () => this.#fetch(copy));
+    const type = bytes && sniff(bytes);
+    return type && type !== 'glb' && type !== 'avif' && bytes.length < 1 << 20 ? { type, bytes } : null;
+  }
+
+  /**
+   * Google names no original until a picture is opened, so this opens it as a person would. Not if they have
+   * gone somewhere else in the meantime: then the page is theirs.
+   */
+  async #larger({ page, copy, sources }) {
+    if (!page || sources.some((s) => !/^data:|^https:\/\/[^/]*\.gstatic\.com\//.test(s)) || this.page.address !== page) return [];
+    const at = await this.#ask(reveal, copy);
+    if (!at) return [];
+    for (const what of ['press', 'release']) await this.#one({ do: what, ...at });
+    for (let i = 0; i < 25; i++) {
+      await new Promise((r) => setTimeout(r, 60));
+      const url = await this.#ask(opened).catch(() => null);
+      if (url) return [url];
+    }
+    return [];
+  }
+
   /**
    * The picture or model at a point, as large as it can be had: `{ kind, label, rect, bytes, type, from }`.
    * `from` is 'original' or 'screen'.
@@ -345,6 +379,7 @@ export class Browser extends EventEmitter {
   async take(x, y, thing = null) {
     this.#awake();
     const it = thing ?? await this.look(x, y);
+    if (it.copy) it.sources = [...await this.#larger(it).catch(() => []), ...it.sources];
     const until = Date.now() + PATIENCE;
     let best = null;
     for (const url of it.sources) {
@@ -358,6 +393,8 @@ export class Browser extends EventEmitter {
       if (bytes.length > 60_000) break;
     }
     if (!best && it.kind === 'model') throw new BrowserFault('That model could not be fetched.');
+    // One of `pictures` may be out of view, but its small copy is at hand.
+    if (!best && it.bytes) best = { bytes: it.bytes, type: it.type, from: 'copy' };
     return { ...it, ...(best ?? await this.#clip(it.rect ?? around(x, y))) };
   }
 

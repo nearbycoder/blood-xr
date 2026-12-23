@@ -8,13 +8,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { Browser, BrowserFault, ENGINES } from './browser.mjs';
 import { findChrome, profileIn } from './chrome.mjs';
+import { Finder } from './find.mjs';
 import { Plucker } from './pluck.mjs';
 
 /** A thing pointed at for this long before someone finished speaking of it is still "this". */
 const JUST_NOW = 4000;
 
 export class BrowseService {
-  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false; #home; #window; #questioned = false; #field = false;
+  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false; #home; #window; #questioned = false; #field = false; #finder; #wondered = null; #early = 0;
 
   /** `window` is for this run alone. Without it, what the person chose last counts, and at first there is none. */
   constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker, window } = {}) {
@@ -24,6 +25,7 @@ export class BrowseService {
     this.available = exe !== null;
     this.#browser = new Browser({ home, exe, also, idle, find, window: () => this.#window });
     this.#plucker = plucker ?? new Plucker(join(home, 'plucked'), home);
+    this.#finder = new Finder(this.#browser, this.#plucker, (peer, figure, how) => bridge.ask(peer, 'stand', { figure, ...how }, 20_000));
     this.#browser.on('frame', (jpeg, n) => {
       const head = Buffer.alloc(5);
       head[0] = 1;
@@ -150,6 +152,7 @@ export class BrowseService {
     if (on === this.#questioned) return;
     this.#questioned = on;
     this.#tell(this.#asking);
+    if (on) this.#wondered?.();
   }
   get #asking() {
     const names = Object.keys(ENGINES), { engine } = this.#browser, { name } = ENGINES[engine];
@@ -190,6 +193,68 @@ export class BrowseService {
     return { id, kind: here.thing.kind };
   }
 
+  /**
+   * Looks for `find` and stands a thing made of the best picture at `at`, `height` metres tall, or without a place
+   * where they point. They don't have to have the browser in front of them, and it doesn't come there by itself.
+   * `chooser()` starts an agents/chooser.mjs. Resolves to where it stands, or to what it waits for.
+   */
+  async find(peer, what, chooser = null) {
+    if (!this.available) throw new BrowserFault('There is no Google Chrome on the computer, and the browser needs one.');
+    this.#asked = what.find;
+    this.#plucker.prepare?.();
+    // It may have asked already, if this was begun early.
+    const wonders = new Promise((ok) => { this.#wondered = () => ok(null); if (this.#questioned) ok(null); });
+    clearTimeout(this.#early);
+    const job = this.#finder.find(peer, what, this.#ways(chooser)).then((r) => { this.#left(peer); return r; });
+    const done = await Promise.race([job, wonders]);
+    this.#wondered = null;
+    if (done) return done;
+    // Only a person can go on from here, so now they have to see it.
+    const note = (text) => peer.ws.send(JSON.stringify({ type: 'note', text }));
+    job.then((r) => note(`Here it is: ${r.name}.`), (e) => note(e instanceof BrowserFault ? e.message : 'The search did not work.'));
+    if (this.#viewer !== peer) await this.#show(peer);
+    const { name } = ENGINES[this.#browser.engine];
+    return { waiting: `${name} asks if they are a person. They see it in the browser and can answer it, or press the button beside the address to use another search. Then it goes on by itself, so don't call this again.` };
+  }
+
+  /**
+   * An agent is about to ask for `find`, or for something it hasn't said yet. Writing down the whole call takes
+   * it a second or more, so what is needed for it begins now.
+   */
+  expect(find, chooser) {
+    if (!this.available || this.#finder.busy) return;
+    if (!find) { if (!this.#finder.more) this.#browser.wake().catch(() => {}); return; }
+    this.#asked = find;
+    this.#plucker.prepare?.();
+    this.#finder.look(find, this.#ways(chooser));
+    // It may never come to that.
+    clearTimeout(this.#early);
+    this.#early = setTimeout(() => this.#finder.forget(), 20_000).unref();
+  }
+
+  #ways(chooser) {
+    return {
+      chooser, asks: () => this.#questioned,
+      other: () => {
+        const b = this.#browser, was = ENGINES[b.engine].name;
+        if (b.engine === 'wikimedia') return false;
+        b.engine = 'wikimedia';
+        this.#tell({ ...this.#asking, note: `${was} showed nothing that fits, so this looks at ${ENGINES.wikimedia.name}.` });
+        return true;
+      },
+      arrived: (address) => { const { find, refuses } = ENGINES[this.#browser.engine]; return same(address, find) && !refuses?.test(address) && /[?&](q|search)=/.test(address); },
+    };
+  }
+
+  /** The next best picture of the last search, in the place of the one that stands there. */
+  async another(peer) {
+    const r = await this.#finder.another(peer);
+    this.#left(peer);
+    return r;
+  }
+
+  #left(peer) { peer.ws.send(JSON.stringify({ type: 'browse', more: this.#finder.more })); }
+
   #recent() {
     const h = this.#here;
     return h && (h.now || Date.now() - h.at < JUST_NOW) ? h : null;
@@ -221,6 +286,7 @@ export class BrowseService {
   heard(m, peer) {
     const oops = (e) => peer.ws.send(JSON.stringify({ type: 'note', text: e instanceof BrowserFault ? e.message : 'The browser could not do that.' }));
     if (m.do === 'open') return void this.show(peer, typeof m.to === 'string' ? m.to : '').catch(oops);
+    if (m.do === 'another') return void this.another(peer).catch(oops);
     if (m.do === 'window') return void this.choose(m.on === true).catch(oops);
     if (m.do === 'forget') return void this.forget(peer).catch(oops);
     if (peer !== this.#viewer) return;
@@ -289,7 +355,7 @@ export class BrowseService {
     return existsSync(file) ? file : null;
   }
 
-  close() { this.#plucker.close?.(); return this.#browser.close('bridge'); }
+  close() { clearTimeout(this.#early); this.#finder.close(); this.#plucker.close?.(); return this.#browser.close('bridge'); }
 }
 
 /** Whether both are on the same site. */
