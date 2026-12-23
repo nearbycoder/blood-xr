@@ -67,6 +67,14 @@ export class Mesh {
     this.#upload(gl);
   }
 
+  /** Gives everything back to the GPU. */
+  free(gl) {
+    for (const vao of this.vaos) gl.deleteVertexArray(vao);
+    gl.deleteBuffer(this.positionBuffer);
+    gl.deleteBuffer(this.surfaceBuffer);
+    gl.deleteBuffer(this.indexBuffer);
+  }
+
   // Fresh storage each time: a mesh being replaced may still be in use by the last frame.
   #upload(gl) {
     gl.bindVertexArray(null);

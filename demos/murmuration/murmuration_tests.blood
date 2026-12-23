@@ -1,0 +1,306 @@
+namespace murmuration
+
+const HZ: f32 = 72.0
+
+/// A page or a headset around the game: the buffers a host owns, and a right hand to play with.
+struct Rig {
+    w: bxr.World
+    g: Game
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn stand() -> Rig {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let input: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    input[bxr.abi.IN_DT] = 1.0 / HZ
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_HEAD + 1] = 1.6
+    input[bxr.abi.IN_HEAD + 6] = 1.0
+    let v = bxr.abi.IN_VIEWS
+    let f = 1.0 / std.f32.tan(0.55)
+    let tilt = std.f32.sin_cos(0.16)
+    let view = [1.0f32, 0.0, 0.0, 0.0, 0.0, tilt.1, -tilt.0, 0.0, 0.0, tilt.0, tilt.1, 0.0, 0.0, -1.6 * tilt.1, 1.6 * tilt.0, 1.0]
+    let proj = [f / 1.78, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, -1.0005, -1.0, 0.0, 0.0, -0.1, 0.0]
+    for i in 0..16u64 {
+        input[v + i] = view[i]
+        input[v + 16 + i] = proj[i]
+    }
+    Rig {
+        w, g, input, out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+/// Points the right hand along `dir` from beside the head.
+fn Rig.point(mut r: Rig, dir: math.Vec3, trigger: bool) {
+    let at = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+    let q = bxr.input.look_along(dir.normalize_or_zero())
+    r.input[at + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+    r.input[at + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    r.input[at + bxr.abi.HAND_TRIGGER] = if trigger { 1.0 } else { 0.0 }
+    for pose in [bxr.abi.HAND_GRIP, bxr.abi.HAND_AIM] {
+        let words = [0.15f32, 1.45, -0.35, q.x, q.y, q.z, q.w]
+        for k in 0..7u64 { r.input[at + pose + k] = words[k] }
+    }
+}
+
+fn Rig.run(mut r: Rig, frames: u64) {
+    for _ in 0..frames {
+        r.input[bxr.abi.IN_TIME] = r.input[bxr.abi.IN_TIME] + r.input[bxr.abi.IN_DT]
+        let f = bxr.input.Frame.decode(r.input)
+        r.w.begin()
+        update(mut r.g, mut r.w, f)
+        r.w.finish(f, mut r.out, mut r.inst, mut r.draws, mut r.events, mut r.env)
+    }
+}
+
+fn Rig.birds_near(r: Rig, at: math.Vec3, radius: f32) -> u64 {
+    let n: u64 = 0
+    for p in r.g.flock.positions() { if p.distance(at) < radius { n += 1 } }
+    n
+}
+
+// ── Pace ───────────────────────────────────────────────────────────────────────────────────────
+
+test "a fast display gets every bird within ten seconds" {
+    let p = Pace {}
+    for _ in 0..900u64 { p.step(1.0 / 90.0, 90.0) }
+    assert p.count == FULL
+}
+
+test "a slower device settles on what it can carry, whether or not it says its rate" (seed: u64) {
+    let r = bxr.anim.Rng.new(seed)
+    // Every frame past this many birds misses a refresh now and then.
+    let most = r.range(2500.0, 9000.0)
+    let hz: f32 = if seed % 2 == 0 { 72.0 } else { 0.0 }
+    let p = Pace {}
+    let late: u32 = 0
+    for tick in 0..72u64 * 180 {
+        let over = p.count.to_f32() / most
+        let missed = over > 1.0 && r.unit() < (over - 1.0) * 4.0 + 0.15
+        p.step(if missed { 2.0 / 72.0 } else { 1.0 / 72.0 }, hz)
+        if tick > 72 * 60 && missed { late += 1 }
+        assert p.count % 4 == 0 && p.count <= FULL
+    }
+    assert p.count.to_f32() > most * 0.55 && p.count.to_f32() < most * 1.16
+    // Trying again has to become rare: fewer than one frame in fifty over the last two minutes.
+    assert late < 72 * 120 / 50
+}
+
+test "a covered tab doesn't cost any birds" {
+    let p = Pace {}
+    for _ in 0..900u64 { p.step(1.0 / 60.0, 0.0) }
+    for _ in 0..300u64 { p.step(0.1, 0.0) }
+    assert p.count == FULL
+}
+
+// ── Hands ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn asking(dir: math.Vec3, scatter: bool, strike: bool) -> [Ask; 2] {
+    let a = Ask { live: true, dir: dir.normalize_or_zero(), from: math.Vec3.new(0.0, 1.5, 0.0), scatter, strike }
+    [Ask {}, a]
+}
+
+test "pointing leads, and a hand left lying stops leading" {
+    let c = Conductor {}
+    let up = math.Vec3.new(0.3, 0.5, -1.0)
+    // A hand that was there all along and never moved isn't asking for anything.
+    c.step(asking(up.add(math.Vec3.X), false, false), Stage {}, false, 1.0 / HZ)
+    assert c.goal() is .None
+    for _ in 0..60u64 { c.step(asking(up, false, false), Stage {}, false, 1.0 / HZ) }
+    if c.goal() is .Some(led) {
+        assert led.1 > 0.8
+        assert led.0.sub(math.Vec3.new(0.0, 1.5, 0.0)).normalize_or_zero().dot(up.normalize_or_zero()) > 0.999
+    } else { assert false }
+    for _ in 0..600u64 { c.step(asking(up, false, false), Stage {}, false, 1.0 / HZ) }
+    assert c.goal() is .None
+    assert c.idle > 2.0
+    // Moving it again takes the flock back.
+    for i in 0..90u64 { c.step(asking(up.add(math.Vec3.new(i.to_f32() * 0.004, 0.0, 0.0)), false, false), Stage {}, false, 1.0 / HZ) }
+    assert c.goal() is .Some(_)
+}
+
+test "a quick sweep sends one wave and a slow one none" {
+    let slow = Conductor {}
+    let quick = Conductor {}
+    for i in 0..72u64 {
+        let t = i.to_f32() / HZ
+        slow.step(asking(math.Vec3.new(t, 0.5, -1.0), false, false), Stage {}, false, 1.0 / HZ)
+        let x = std.f32.clamp(t - 0.3, 0.0, 0.25) * 5.0
+        quick.step(asking(math.Vec3.new(x, 0.5, -1.0), false, false), Stage {}, false, 1.0 / HZ)
+    }
+    assert slow.sweeps == 0
+    assert quick.sweeps == 1
+}
+
+test "a hand that comes back somewhere else hasn't swept" {
+    let c = Conductor {}
+    for _ in 0..30u64 { c.step(asking(math.Vec3.new(-1.0, 0.5, -1.0), false, false), Stage {}, false, 1.0 / HZ) }
+    c.step([Ask {}; 2], Stage {}, false, 1.0 / HZ)
+    for _ in 0..30u64 { c.step(asking(math.Vec3.new(1.0, 0.5, -1.0), false, false), Stage {}, false, 1.0 / HZ) }
+    assert c.sweeps == 0
+}
+
+test "in a room birds gather past the hand, never at the face" {
+    let c = Conductor {}
+    let stage = Stage { scale: 0.06, sky: math.Vec3.new(0.0, 13.0, -30.0), room: math.Vec3.new(0.0, 1.5, -1.5) }
+    let head = math.Vec3.new(0.0, 1.6, 0.0)
+    let a = Ask { live: true, open: true, eye: head, hand: math.Vec3.new(0.1, 1.5, -0.3) }
+    for _ in 0..60u64 { c.step([a, Ask {}], stage, true, 1.0 / HZ) }
+    if c.goal() is .Some(led) {
+        let at = stage.to_room(led.0)
+        assert (at.distance(head) - 0.9).abs() < 0.01
+        assert at.sub(head).dot(a.hand.sub(head)) > 0.0
+    } else { assert false }
+}
+
+// ── Falcon ─────────────────────────────────────────────────────────────────────────────────────
+
+test "a falcon answers within a second, passes close and goes back up" (seed: u64) {
+    let r = bxr.anim.Rng.new(seed)
+    let f = Falcon {}
+    let over = math.Vec3.new(0.0, 13.0, -30.0)
+    for _ in 0..400u64 { f.step(over, 1.0 / HZ) }
+    assert f.menace() == 0.0
+    let at = over.add(r.in_sphere().mul(math.Vec3.new(14.0, 6.0, 12.0)))
+    f.stoop(at)
+    let closest = std.f32.INFINITY
+    for i in 0..400u64 {
+        f.step(over, 1.0 / HZ)
+        if i < 65 { closest = std.f32.min(closest, f.pos.distance(at)) }
+        assert f.pos.y > WATER
+        assert f.rot.is_finite() && (f.rot.length() - 1.0).abs() < 0.01
+    }
+    assert closest < 3.5
+    assert f.state == .Waiting
+    assert f.pos.y > over.y
+}
+
+// ── The whole thing ────────────────────────────────────────────────────────────────────────────
+
+test "the flock comes to where you point, and a trigger clears the sky there" {
+    let r = stand()
+    let dir = math.Vec3.new(-0.55, 0.42, -1.0)
+    r.input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    r.point(dir, false)
+    let at = math.Vec3.new(0.15, 1.45, -0.35).add(dir.normalize_or_zero().scale(REACH))
+    r.run(600)
+    assert r.g.middle.distance(at) < 9.0
+    // Most of them, not just their average.
+    assert r.birds_near(at, 12.0) > r.g.flock.count() * 3 / 4
+    let before = r.birds_near(at, 6.0)
+    assert before > 300
+    r.point(dir, true)
+    r.run(70)
+    assert r.g.conductor.scatters == 1
+    assert r.birds_near(at, 6.0) < before / 3
+}
+
+test "left alone, a falcon hunts" {
+    let r = stand()
+    let stooped = false
+    for _ in 0..1200u64 {
+        r.run(1)
+        if r.g.falcon.state == .Stooping { stooped = true }
+    }
+    assert stooped
+    assert r.g.conductor.scatters == 0
+}
+
+test "a warm frame allocates nothing, with the numbers on or off, and in a room" {
+    let r = stand()
+    let before: u64 = 0
+    // The first round warms everything up.
+    for _ in 0..2u64 {
+        before = std.perf.heap_allocs()
+        for part in 0..4u64 {
+            r.input[bxr.abi.IN_MODE] = (if part == 3 { bxr.abi.MODE_AR } else { bxr.abi.MODE_FLAT }).to_f32()
+            r.input[bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE + bxr.abi.HAND_BUTTONS] = 0.0
+            for i in 0..12u64 {
+                r.point(math.Vec3.new(std.f32.sin(i.to_f32()) * 0.7, 0.4, -1.0), i % 5 == 0)
+                r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_KEYS] = if i == 1 && part != 2 { bxr.abi.KEY_Q.to_f32() } else { 0.0 }
+                r.run(6)
+            }
+        }
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "the numbers agree with what the engine drew" {
+    let r = stand()
+    r.run(700)
+    // Panels and words aren't counted, so they must be out of the way.
+    r.g.hint.show(mut r.w, false)
+    r.g.figures.switch.show(mut r.w, false)
+    r.g.hint_glow = 0.0
+    r.g.conductor.led = 10.0
+    r.g.conductor.scatters = 1
+    r.g.conductor.idle = 0.0
+    r.run(1)
+    let f = bxr.input.Frame.decode(r.input)
+    let c = count(r.w, f, r.g.birds, r.g.flock, r.g.stage, r.g.shore, true, r.g.look.triangles)
+    let drawn = r.out[bxr.abi.OUT_TRIANGLES].to_f32()
+    assert (c.triangles.to_f32() / drawn - 1.0).abs() < 0.02
+    assert c.draws == r.out[bxr.abi.OUT_DRAWS].to_u64()
+    assert r.out[bxr.abi.OUT_TRIANGLES] < 150000
+    assert r.out[bxr.abi.OUT_DRAWS] < 40
+}
+
+test "a room has birds and no sea" {
+    let r = stand()
+    r.input[bxr.abi.IN_MODE] = bxr.abi.MODE_AR.to_f32()
+    r.input[bxr.abi.IN_BLEND] = bxr.abi.BLEND_ADDITIVE.to_f32()
+    r.run(300)
+    assert r.env[bxr.abi.ENV_FOG_START] == 0.0
+    for p in r.g.shore.props { assert !r.w.shown(p.entity) }
+    let head = math.Vec3.new(0.0, 1.6, 0.0)
+    let close: u64 = 0
+    let all = r.w.positions(r.g.birds.far)
+    for i in 0..r.g.flock.count() {
+        let p = all[i]
+        assert p.distance(head) < 4.5
+        if p.distance(head) < 0.45 { close += 1 }
+    }
+    assert close < 40
+}
+
+// ── Verbs for an agent ─────────────────────────────────────────────────────────────────────────
+
+test "an agent can call the flock, send the falcon and ask for fewer birds" {
+    let r = stand()
+    let _ = tool(mut r.g, mut r.w, "gather", "{\"x\":20,\"y\":12,\"z\":-20,\"seconds\":60}")
+    r.run(600)
+    assert r.g.middle.distance(math.Vec3.new(20.0, 12.0, -20.0)) < 9.0
+    let _ = tool(mut r.g, mut r.w, "falcon", "{}")
+    assert r.g.falcon.state == .Stooping
+    let _ = tool(mut r.g, mut r.w, "birds", "{\"most\":3001}")
+    r.run(300)
+    assert r.g.flock.count() == 3000
+    assert tool(mut r.g, mut r.w, "gather", "{\"x\":1}").len() > 0
+    assert r.g.called_for > 0.0
+    assert tool(mut r.g, mut r.w, "dance", "{}") == ""
+}
+
+test "new code finds the flock as it was" {
+    let old = stand()
+    let _ = tool(mut old.g, mut old.w, "birds", "{\"most\":4000}")
+    old.g.figures.set(mut old.w, true)
+    old.run(300)
+    let kept = tool(mut old.g, mut old.w, "@save", "")
+    let new = stand()
+    let _ = tool(mut new.g, mut new.w, "@load", kept)
+    new.run(1)
+    assert new.g.flock.count() == 4000
+    assert new.g.pace.most == 4000
+    assert new.g.figures.on
+    assert (new.g.time - old.g.time).abs() < 0.1
+}
