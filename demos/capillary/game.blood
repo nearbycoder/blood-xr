@@ -1,0 +1,817 @@
+/// Capillary: draw in the air, and what you draw is alive.
+///
+/// `plant.blood` and `grow.blood` hold the drawing and its growth, `flesh.blood` shows it, `tray.blood`
+/// has the tools and `store.blood` keeps it for next time. This file joins them to hands, a room and a
+/// page.
+namespace capillary
+
+pub const WANTS: u32 = 15
+
+/// What an agent may ask for here, beyond editing things. See `bxr.live`.
+pub const TOOLS: str = r#"[{
+    "name": "grow_tree",
+    "description": "Plant a seed that grows into a whole tree of vessels over about ten seconds. Without a place it grows in front of the user. Positions are metres in the world, y up.",
+    "params": {"type": "object", "properties": {
+        "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"},
+        "height": {"type": "number", "description": "0.2 to 2 metres, usually 0.8"},
+        "crown": {"type": "string", "enum": ["round", "heart", "fan"]},
+        "material": {"type": "string", "enum": ["artery", "vein", "coral", "bone"]}}}
+}, {
+    "name": "draw_shape",
+    "description": "Draw a named shape as a living stroke that sprouts and flowers. The place is its middle; without one it is drawn in front of the user.",
+    "params": {"type": "object", "properties": {
+        "shape": {"type": "string", "enum": ["heart", "star", "spiral", "ring", "infinity", "wave", "knot", "helix", "rose"]},
+        "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"},
+        "size": {"type": "number", "description": "0.1 to 2 metres, usually 0.7"},
+        "material": {"type": "string", "enum": ["artery", "vein", "coral", "bone"]},
+        "symmetry": {"type": "string", "enum": ["none", "mirror", "wheel"]}}, "required": ["shape"]}
+}, {
+    "name": "set_material",
+    "description": "Turn what has been drawn into another material, and draw with it from now on.",
+    "params": {"type": "object", "properties": {
+        "material": {"type": "string", "enum": ["artery", "vein", "coral", "bone"]},
+        "which": {"type": "string", "enum": ["last", "all", "none"], "description": "What to change: the newest stroke, everything, or only the brush. Usually last."}}, "required": ["material"]}
+}, {
+    "name": "prune",
+    "description": "Make part of the drawing wither: near a place, the newest stroke, or everything.",
+    "params": {"type": "object", "properties": {
+        "which": {"type": "string", "enum": ["near", "last", "all"]},
+        "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"},
+        "radius": {"type": "number", "description": "Metres around the place, usually 0.1"}}, "required": ["which"]}
+}]"#
+
+/// Where the drawing starts out: in front of a standing player, at the height of the chest.
+const HOME: math.Vec3 = math.Vec3 { x: 0.0, y: 1.66, z: -1.45 }
+const DISH: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.5 }
+/// Top of the bowl.
+const BOWL: f32 = 0.995
+
+/// How far from the eye a page draws.
+const PAPER: f32 = 1.45
+
+@derive(Copy)
+priv struct Brush {
+    pen: Pen = Pen {}
+    /// The hand, smoothed.
+    at: math.Vec3 = math.Vec3.ZERO
+    raw: math.Vec3 = math.Vec3.ZERO
+    speed: f32 = 0.0
+    r: f32 = 0.006
+    /// Metres from the eye, when drawing on the paper.
+    depth: f32 = 1.45
+    /// Seconds since the press.
+    time: f32 = 0.0
+    erasing: bool = false
+}
+
+/// The drawing held by one hand or two.
+@derive(Copy)
+priv struct Hold {
+    hands: u32 = 0
+    /// The drawing seen from the hand, or from between both.
+    pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct Game {
+    pub plant: Plant
+    flesh: Flesh
+    tray: Tray
+    track: bxr.input.Tracker
+    pub at: bxr.input.Pose
+    pub scale: f32
+    pub kind: u32
+    pub tool: u64
+    pub sym: Symmetry
+    brush: [Brush; 2]
+    hold: Hold
+    /// True while everything on show was drawn by the demo itself.
+    pub showing: bool
+    started: bool
+    scene: u32
+    scene_time: f32
+    cue: u32
+    idle: f32
+    ghost: Ghost
+    unsaved: bool
+    /// Saved since the last change, though it was still growing.
+    kept: bool
+    quiet: f32
+    pub strokes: u32
+    hint: bxr.ui.Text
+    hint_time: f32
+    /// Strokes when the hint last started, and whether the player has moved the drawing yet.
+    told: u32
+    held: bool
+    light: bxr.Entity
+    axis: bxr.Entity
+    room: Vec<bxr.Entity>
+    /// The bowl and its stem, and how far they are up out of the floor, 0 to 1.
+    dish: [bxr.Entity; 2]
+    rise: f32
+    sky: bxr.Env
+    blend: u32
+    mode: u32
+    beat: f32
+    tick_wait: f32
+    note: u32
+    planes_done: bool
+}
+
+fn kind_of(name: str) -> Option<u32> {
+    if name == "artery" { return .Some(ARTERY) }
+    if name == "vein" { return .Some(VEIN) }
+    if name == "coral" { return .Some(CORAL) }
+    if name == "bone" { return .Some(BONE) }
+    .None
+}
+
+fn kind_name(k: u32) -> str { match k { 0 => "artery", 1 => "vein", 2 => "coral", _ => "bone" } }
+
+pub fn setup(mut w: bxr.World) -> Game {
+    let flesh = Flesh.new(mut w)
+    let room: Vec<bxr.Entity> = []
+    let shell = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, color: math.Vec3.new(1.0, 1.0, 1.0), emissive: math.Vec3.new(0.016, 0.0016, 0.0006)
+        params: math.Vec4.new(46.0, 1.25, 0.0, 0.0)
+    })
+    let e = w.spawn(w.mesh(shell_mesh()), shell, math.Vec3.new(0.0, 1.6, 0.0))
+    w.set_name(e, "shell")
+    w.set_pickable(e, false)
+    room.push(e)
+    let threads = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_NO_DEPTH_WRITE
+        color: math.Vec3.new(0.030, 0.0012, 0.0012), opacity: 0.6
+    })
+    let v = w.spawn(w.mesh(shell_veins()), threads, math.Vec3.new(0.0, 1.6, 0.0))
+    w.set_name(v, "vessels in the shell")
+    w.set_pickable(v, false)
+    room.push(v)
+    let floor = w.spawn(w.mesh(pool_mesh()), shell, math.Vec3.ZERO)
+    w.set_name(floor, "floor")
+    room.push(floor)
+    let bone = w.material(bxr.Material { color: math.Vec3.new(0.62, 0.48, 0.33), roughness: 0.42, emissive: math.Vec3.new(0.02, 0.012, 0.007) })
+    w.name_material(bone, "dish bone")
+    let dish = w.spawn(w.mesh(dish_mesh()), bone, DISH)
+    w.set_name(dish, "dish")
+    let horn = w.material(bxr.Material { color: math.Vec3.new(0.060, 0.008, 0.006), roughness: 0.24 })
+    let stem = w.spawn(w.mesh(stem_mesh()), horn, DISH)
+    w.set_name(stem, "stem")
+
+    w.env = bxr.Env {
+        sun_dir: math.Vec3.new(0.50, -0.72, -0.42), sun_color: math.Vec3.new(3.5, 2.5, 1.75), exposure: 1.0
+        sky_top: math.Vec3.new(0.30, 0.13, 0.09), sky_horizon: math.Vec3.new(0.30, 0.075, 0.035), sky_ground: math.Vec3.new(0.075, 0.018, 0.012)
+    }
+    let light = w.spawn(w.mesh(bead_mesh()), flesh.glow, HOME)
+    w.set_scale(light, math.Vec3.splat(0.009))
+    w.set_name(light, "pen light")
+    w.set_pickable(light, false)
+    w.set_shown(light, false)
+    let axis = w.spawn(flesh.meshes[COARSE.to_u64()], flesh.mats[BONE.to_u64()], HOME)
+    w.set_name(axis, "mirror line")
+    w.set_pickable(axis, false)
+    w.set_shown(axis, false)
+
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let look = bxr.interact.Look.new(mut w)
+    let tray = Tray.new(mut w, flesh, kit, look)
+    let hint = bxr.ui.Text.new(
+        mut w, kit, "Drag to draw. It grows.", bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY },
+        bxr.ui.TextStyle { size: 0.034, align: .Center, color: 0xf6e9d4 },
+    )
+    hint.show(mut w, false)
+    let sky = w.env
+    Game {
+        plant: Plant.new(7), flesh, tray, track: bxr.input.Tracker.new(), at: bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY }
+        scale: 1.0, kind: ARTERY, tool: 99, sym: Symmetry {}, brush: [Brush {}; 2], hold: Hold {}, showing: false, started: false
+        scene: 0, scene_time: 0.0, cue: 0, idle: 0.0, ghost: Ghost.new(), unsaved: false, kept: false, quiet: 0.0, strokes: 0, hint, hint_time: 0.0, told: 0, held: false
+        light, axis, room, dish: [dish, stem], rise: 1.0, sky, blend: 0, mode: bxr.abi.MODE_FLAT, beat: 0.0, tick_wait: 0.0, note: 0, planes_done: false
+    }
+}
+
+fn Game.local(g: Game, p: math.Vec3) -> math.Vec3 { g.at.rot.conjugate().mul_vec3(p.sub(g.at.pos)).scale(1.0 / g.scale) }
+
+fn Game.world(g: Game, p: math.Vec3) -> math.Vec3 { g.at.pos.add(g.at.rot.mul_vec3(p.scale(g.scale))) }
+
+fn Game.local_dir(g: Game, d: math.Vec3) -> math.Vec3 { g.at.rot.conjugate().mul_vec3(d) }
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = std.f32.min(f.dt, 0.05)
+    g.track.update(f)
+    let actors = bxr.interact.actors(g.track, f)
+    if !g.started { g.begin(w) }
+    if f.mode != g.mode || f.blend != g.blend { g.enter(mut w, f) }
+    g.plant.facing = g.local_dir(f.head.pos.sub(g.at.pos)).normalize_or_zero()
+
+    let chosen: [bool; 10] = [false; 10]
+    if g.tool == 99 { chosen[g.kind.to_u64()] = true } else { chosen[g.tool] = true }
+    chosen[MIRROR] = g.sym.mirror
+    chosen[WHEEL] = g.sym.wheel
+    if g.tray.update(mut w, f, g.track, actors, chosen) is .Some(k) { g.choose(mut w, k) }
+
+    g.carry(f, actors)
+    for h in 0..2u64 { g.draw_with(mut w, f, h, actors[h], dt) }
+    g.perform(f, dt)
+    g.plant.step(dt)
+    g.sing(mut w, f, dt)
+    g.flesh.show(mut w, mut g.plant, g.at, g.scale, f.head.pos, dt)
+    g.guides(mut w, f, dt)
+    g.keep(mut w, dt)
+}
+
+// ── Coming in ──────────────────────────────────────────────────────────────────────────────────
+
+/// The first frame. Whatever was saved arrived before it.
+priv fn Game.begin(mut g: Game, w: bxr.World) {
+    g.started = true
+    let back = g.plant.load(kept_drawing(w))
+    g.showing = back == 0
+    if back != 0 { g.hint_time = 100.0; g.held = true }
+}
+
+/// The page became a headset, or the other way round.
+priv fn Game.enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.mode = f.mode
+    g.blend = f.blend
+    let see_through = f.blend != bxr.abi.BLEND_OPAQUE
+    for k in 0..g.room.len() { w.set_shown(g.room[k], !see_through) }
+    // Over a real room the drawing takes a neutral light. Clear lenses can't show dark things, so there
+    // everything glows a little.
+    w.env = g.sky
+    if see_through {
+        w.env.sun_color = math.Vec3.new(2.7, 2.6, 2.4)
+        w.env.sky_top = math.Vec3.new(0.5, 0.48, 0.46)
+        w.env.sky_horizon = math.Vec3.new(0.62, 0.5, 0.44)
+        w.env.sky_ground = math.Vec3.new(0.20, 0.13, 0.11)
+    }
+    for k in 0..KINDS {
+        let m = tissue(k.to_u32())
+        if f.blend == bxr.abi.BLEND_ADDITIVE { m.emissive = m.color.scale(0.30) }
+        w.update_material(g.flesh.mats[k], m)
+    }
+    for h in 0..2u64 { g.brush[h].pen.lift(mut g.plant) }
+    g.hold = Hold {}
+    g.planes_done = false
+    // Somebody who sits, or is small, gets the drawing at their own height.
+    g.go_home()
+    if f.mode != bxr.abi.MODE_FLAT && f.head.pos.y > 0.5 {
+        g.at.pos = f.rig.point_to_world(HOME.add(math.Vec3.Y.scale(std.f32.clamp(f.head.pos.y - f.rig.pos.y - 1.6, -0.6, 0.3))))
+        g.at.rot = math.Quat.from_rotation_y(f.rig.yaw)
+    }
+    if g.strokes == 0 { g.hint_time = 0.0 }
+}
+
+// ── Tools ──────────────────────────────────────────────────────────────────────────────────────
+
+fn Game.choose(mut g: Game, mut w: bxr.World, k: u64) {
+    g.idle = 0.0
+    if k < KINDS { g.kind = k.to_u32(); g.tool = 99 }
+    if k == SEED || k == WITHER { g.tool = if g.tool == k { 99 } else { k } }
+    if k == UNDO {
+        if g.showing { g.clear_stage(); return }
+        if g.plant.newest() is .Some(act) { let _ = g.plant.wither_act(act) }
+        g.changed()
+    }
+    if k == CLEAR {
+        g.clear_stage()
+        g.plant.wither_all()
+        g.changed()
+    }
+    if k == MIRROR { g.sym.mirror = !g.sym.mirror }
+    if k == WHEEL { g.sym.wheel = !g.sym.wheel }
+    let _ = w
+}
+
+/// Something of the user's own changed.
+priv fn Game.changed(mut g: Game) { g.unsaved = true; g.kept = false; g.quiet = 0.0 }
+
+/// Lets the demo's own drawing wither to make room for the user's.
+priv fn Game.clear_stage(mut g: Game) {
+    g.idle = 0.0
+    if !g.showing { return }
+    g.showing = false
+    g.ghost.stop(mut g.plant)
+    g.plant.wither_all()
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+/// A page has no depth to point at, so there the hand draws on a sphere round the eye. A fast hand
+/// draws farther away, which gives a scribble its depth. The same goes for a gaze and a pinch.
+priv fn on_paper(source: bxr.input.Source) -> bool { source == .Mouse || source == .Pointer }
+
+priv fn Game.pen_point(mut g: Game, f: bxr.input.Frame, h: u64, a: bxr.interact.Actor) -> math.Vec3 {
+    let s = g.track.hands[h]
+    if !on_paper(s.source) {
+        return if s.source == .Hand { s.pinch_point } else { a.aim.pos.add(a.aim.forward().scale(0.025)) }
+    }
+    let b = g.brush[h]
+    let dir = a.aim.forward()
+    let o = a.aim.pos.sub(f.head.pos)
+    let along = o.dot(dir)
+    let away = std.f32.sqrt(std.f32.max(along * along - o.length_sq() + b.depth * b.depth, 0.0)) - along
+    a.aim.pos.add(dir.scale(std.f32.max(away, 0.3)))
+}
+
+/// Something of the drawing under the ray, so that a stroke can grow out of what is there.
+priv fn Game.under(g: Game, from: math.Vec3, dir: math.Vec3) -> Option<u32> {
+    let o = g.local(from)
+    let d = g.local_dir(dir)
+    let best: f32 = 0.018
+    let hit: Option<u32> = .None
+    for i in 0..g.plant.high {
+        if !g.plant.healthy(i.to_u32()) { continue }
+        let v = g.plant.pos[i].sub(o)
+        let t = v.dot(d)
+        if t < 0.3 { continue }
+        let miss = v.sub(d.scale(t)).length() / t
+        if miss < best { best = miss; hit = .Some(i.to_u32()) }
+    }
+    hit
+}
+
+priv fn Game.draw_with(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, h: u64, a: bxr.interact.Actor, dt: f32) {
+    let s = g.track.hands[h]
+    let b = g.brush[h]
+    let paper = on_paper(s.source)
+    let target = g.pen_point(f, h, a)
+    if paper && h == 1 && a.active && !g.tray.busy(h) { w.point_at(target.distance(a.aim.pos)) }
+    if a.select.down && a.active && !g.tray.busy(h) && g.hold.hands == 0 && !(s.source == .Hand && s.palm_to_face) {
+        g.clear_stage()
+        b.time = 0.0
+        b.speed = 0.0
+        if paper { b.depth = PAPER }
+        target = g.pen_point(f, h, a)
+        if g.tool == SEED {
+            g.plant_seed(mut w, f, target, a)
+        } else if g.tool == WITHER {
+            b.erasing = true
+        } else {
+            // Start from a vessel if there is one here.
+            let from = if paper { g.under(a.aim.pos, a.aim.forward()) } else { g.plant.nearest(g.local(target), 0.028 / g.scale) }
+            if from is .Some(i) {
+                target = g.world(g.plant.pos[i.to_u64()])
+                if paper { b.depth = target.distance(f.head.pos) }
+            } else if snap(f, target) is .Some(q) { target = q }
+            b.r = 0.006
+            b.pen = Pen.start(mut g.plant, g.local(target), b.r / g.scale, g.kind, g.sym, g.plant.new_act())
+            if !paper { b.pen.reach = 0.68 }
+            w.sound(bxr.abi.SND_GRAB, target, 0.10, 0.8)
+        }
+        b.at = target
+        b.raw = target
+    }
+    if (b.pen.on || b.erasing) && a.active {
+        b.time += dt
+        let v = target.distance(b.raw) / std.f32.max(dt, 0.001)
+        b.speed += (std.f32.min(v, 3.0) - b.speed) * (1.0 - std.f32.exp(-dt * 7.0))
+        b.raw = target
+        b.at = b.at.lerp(target, 1.0 - std.f32.exp(-dt * 24.0))
+        if paper {
+            let want = PAPER + std.f32.clamp(b.speed - 0.5, -0.4, 1.2) * 0.22
+            b.depth += (want - b.depth) * (1.0 - std.f32.exp(-dt * 1.6))
+        }
+    }
+    if b.erasing {
+        if a.active {
+            let n = if paper { g.erase_under(a) } else { g.plant.erase(g.local(b.at), 0.03 / g.scale) }
+            if n != 0 { w.haptic(h.to_u32(), 0.25, 20.0); g.changed() }
+        }
+        if !a.select.held { b.erasing = false }
+    }
+    if b.pen.on {
+        if a.active { b.r += (press(s, b.speed) - b.r) * (1.0 - std.f32.exp(-dt * 9.0)) }
+        let before = b.pen.length
+        b.pen.draw(mut g.plant, g.local(b.at), b.r / g.scale)
+        if (before / 0.06).to_u32() != (b.pen.length / 0.06).to_u32() { w.haptic(h.to_u32(), 0.12, 6.0) }
+        if b.pen.full { w.sound(bxr.abi.SND_FAIL, target, 0.2, 1.0); b.pen.full = false }
+        if !a.select.held {
+            // The smoothed line trails the hand, so finish where the hand was.
+            b.pen.draw(mut g.plant, g.local(b.raw), b.r * 0.7 / g.scale)
+            b.pen.lift(mut g.plant)
+        }
+        if !b.pen.on { g.strokes += 1; g.changed() }
+    }
+    g.brush[h] = b
+}
+
+/// How thick a line is: by the trigger where there is one, else a slow hand draws thick.
+priv fn press(s: bxr.input.HandState, speed: f32) -> f32 {
+    if s.source == .Controller {
+        let k = std.f32.clamp((s.select.value - 0.5) * 2.0, 0.0, 1.0)
+        return 0.0034 + 0.0116 * k * k
+    }
+    let slow = 1.0 - std.f32.clamp(speed / 1.5, 0.0, 1.0)
+    0.0050 + 0.0090 * slow * slow
+}
+
+/// The nearest point of a real surface, when the hand is on one.
+priv fn snap(f: bxr.input.Frame, p: math.Vec3) -> Option<math.Vec3> {
+    for i in 0..f.plane_count {
+        let q = f.plane(i)
+        let l = q.pose.relative(bxr.input.Pose { pos: p, rot: math.Quat.IDENTITY }).pos
+        if l.y.abs() < 0.05 && l.x.abs() < q.half.x && l.z.abs() < q.half.y { return .Some(q.pose.point(math.Vec3.new(l.x, 0.001, l.z))) }
+    }
+    .None
+}
+
+priv fn Game.erase_under(mut g: Game, a: bxr.interact.Actor) -> u64 {
+    let i = g.under(a.aim.pos, a.aim.forward()) ?? return 0
+    g.plant.erase(g.plant.pos[i.to_u64()], 0.02 / g.scale)
+}
+
+/// Plants a seed at the hand, or on the real surface it points at.
+priv fn Game.plant_seed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, at: math.Vec3, a: bxr.interact.Actor) {
+    let to = at
+    let up = math.Vec3.Y
+    let best: f32 = 5.0
+    for i in 0..f.plane_count {
+        let q = f.plane(i)
+        let n = q.pose.rot.mul_vec3(math.Vec3.Y)
+        let down = a.aim.forward().dot(n)
+        if down.abs() < 0.05 { continue }
+        let d = q.pose.pos.sub(a.aim.pos).dot(n) / down
+        if d <= 0.0 || d >= best { continue }
+        let l = q.pose.relative(bxr.input.Pose { pos: a.aim.pos.add(a.aim.forward().scale(d)), rot: math.Quat.IDENTITY }).pos
+        if l.x.abs() > q.half.x || l.z.abs() > q.half.y { continue }
+        best = d
+        to = q.pose.point(math.Vec3.new(l.x, 0.0, l.z))
+        up = n
+    }
+    let wall = up.y.abs() < 0.5
+    let size: f32 = if wall { 0.9 } else if g.sym.wheel { 0.5 } else { 0.72 }
+    if f.mode == bxr.abi.MODE_FLAT {
+        // A page can't look up, so a tree planted high stays small enough to be seen whole.
+        let top = f.head.pos.y + to.distance(f.head.pos) * 0.94 / std.f32.max(f.views[0].proj.y_axis.y, 0.01)
+        size = std.f32.clamp(top - to.y, 0.26, 0.9)
+    }
+    let act = g.plant.new_act()
+    let crown: Crown = if wall { .Creeper } else if g.kind == CORAL { .Fan } else { .Round }
+    let grow_up = if wall { math.Vec3.Y } else { up }
+    let copies = std.num.min(g.sym.count(), 3)
+    let any = false
+    for k in 0..copies {
+        // A seed's copies are planted apart but grow as they like. Only the mirror and every other spoke
+        // of the wheel get one, because a tree is a lot of vessel.
+        let place = g.sym.twin(if copies == 3 { k * 2 } else { k }, g.local(to))
+        any = g.plant.seed(place, g.local_dir(grow_up), g.kind, crown, size / g.scale, act) || any
+    }
+    if any {
+        w.sound(bxr.abi.SND_DROP, to, 0.4, 1.3)
+        w.haptic(a.hand, 0.4, 25.0)
+        g.strokes += 1
+        g.changed()
+    } else { w.sound(bxr.abi.SND_FAIL, to, 0.2, 1.0) }
+}
+
+// ── Holding ────────────────────────────────────────────────────────────────────────────────────
+
+/// Moves the whole drawing: squeeze to hold it, with both hands to turn and scale it. Bare hands close
+/// a fist, or pinch with both at once. On a page the wheel scales and Q and E turn.
+priv fn Game.carry(mut g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2]) {
+    if f.mode == bxr.abi.MODE_FLAT {
+        if f.desktop.wheel != 0.0 { g.scale = std.f32.clamp(g.scale * std.f32.exp(f.desktop.wheel * 0.09), 0.3, 3.0); g.idle = 0.0; g.held = true }
+        let turn: f32 = if (f.desktop.keys & bxr.abi.KEY_Q) != 0 { 1.0 } else if (f.desktop.keys & bxr.abi.KEY_E) != 0 { -1.0 } else { 0.0 }
+        if turn != 0.0 { g.at.rot = math.Quat.from_rotation_y(turn * f.dt * 1.4).mul(g.at.rot).normalize_or_identity(); g.idle = 0.0 }
+        return
+    }
+    let grips: [bool; 2] = [false; 2]
+    for h in 0..2u64 {
+        let s = g.track.hands[h]
+        grips[h] = s.grab.held && (s.source == .Controller || (s.source == .Hand && !s.select.held))
+    }
+    let pinches = g.track.hands[0].source == .Hand && g.track.hands[1].source == .Hand
+        && g.track.hands[0].select.held && g.track.hands[1].select.held
+    if pinches && (g.hold.hands == 2 || (g.track.hands[0].select.time - g.track.hands[1].select.time).abs() < 0.3) {
+        // One hand is always a moment early and has begun a line. Take it back.
+        for h in 0..2u64 { if g.brush[h].pen.length < 0.12 { g.brush[h].pen.cancel(mut g.plant) } }
+        grips = [true, true]
+    }
+    let n: u32 = (if grips[0] { 1u32 } else { 0 }) + (if grips[1] { 1u32 } else { 0 })
+    if n == 0 {
+        if g.hold.hands != 0 { g.changed() }
+        g.hold = Hold {}
+        return
+    }
+    g.idle = 0.0
+    g.held = true
+    if n == 1 {
+        let grip = actors[if grips[0] { 0 } else { 1 }].grip
+        if g.hold.hands != 1 { g.hold = Hold { hands: 1, pose: grip.relative(g.at) } }
+        g.at = grip.compose(g.hold.pose)
+        return
+    }
+    let a = actors[0].grip.pos
+    let b = actors[1].grip.pos
+    if g.hold.hands == 2 {
+        let was = g.hold.b.sub(g.hold.a)
+        let line = b.sub(a)
+        let turn = math.Quat.from_rotation_arc(was, line)
+        let grown = std.f32.clamp(g.scale * line.length() / std.f32.max(was.length(), 0.03), 0.2, 5.0) / g.scale
+        let middle = g.hold.a.lerp(g.hold.b, 0.5)
+        g.at.pos = a.lerp(b, 0.5).add(turn.mul_vec3(g.at.pos.sub(middle)).scale(grown))
+        g.at.rot = turn.mul(g.at.rot).normalize_or_identity()
+        g.scale *= grown
+    }
+    g.hold = Hold { hands: 2, a, b }
+}
+
+// ── The demo's own hand ────────────────────────────────────────────────────────────────────────
+
+/// Until somebody draws, the demo does. It starts over on an empty stage.
+priv fn Game.perform(mut g: Game, f: bxr.input.Frame, dt: f32) {
+    g.idle += dt
+    if g.mode == bxr.abi.MODE_AR && f.plane_count != 0 && !g.planes_done && (g.showing || g.plant.used == 0) {
+        g.planes_done = true
+        g.ghost.stop(mut g.plant)
+        g.plant.wither_all()
+        g.showing = true
+        g.take_root(f)
+        g.scene = 9
+        g.scene_time = 0.0
+        return
+    }
+    if !g.showing {
+        if g.plant.used == 0 && g.idle > 12.0 { g.showing = true; g.scene_time = 0.0; g.cue = 0; g.scene = 1; g.go_home() }
+        // An agent may have asked for something.
+        g.ghost.step(mut g.plant, dt)
+        return
+    }
+    g.scene_time += dt
+    let t = g.scene_time
+    if g.scene == 9 { return }
+    let act: u32 = 0
+    if g.cue == 0 {
+        act = g.plant.new_act()
+        if g.scene == 0 {
+            let root = g.local(DISH.add(math.Vec3.new(0.0, BOWL, 0.0)))
+            let _ = g.plant.seed(root, math.Vec3.Y, ARTERY, .Heart, 1.04, act)
+        } else if g.scene == 1 {
+            // A rosette: six copies of two lines.
+            let sym = Symmetry { wheel: true, mirror: true }
+            g.ghost.orders.push(Order { title: 5, kind: ARTERY, sym, at: math.Vec3.new(0.36, 0.0, 0.0), size: 0.62, turn: 0.12, r: 0.0085, speed: 0.42, act })
+            g.ghost.orders.push(Order { title: 3, kind: VEIN, sym: Symmetry {}, at: math.Vec3.new(0.0, 0.0, -0.05), size: 0.42, turn: 0.0, r: 0.006, speed: 0.6, act, lush: 0.6 })
+            g.ghost.orders.push(Order { title: 2, kind: BONE, sym, at: math.Vec3.new(0.40, 0.23, 0.04), size: 0.16, turn: 1.0, r: 0.005, speed: 0.34, act, lush: 0.4, to: 0.7 })
+        } else {
+            let root = g.local(DISH.add(math.Vec3.new(0.0, BOWL, 0.0)))
+            let _ = g.plant.seed(root, math.Vec3.Y, CORAL, .Fan, 1.0, act)
+        }
+        g.cue = 1
+    }
+    if g.scene == 0 && g.cue == 1 && t > 4.5 {
+        act = g.plant.new_act()
+        for side in [-1.0f32, 1.0] {
+            let root = g.local(DISH.add(math.Vec3.new(side * 0.13, BOWL + 0.012, 0.05)))
+            let _ = g.plant.seed(root, math.Vec3.new(side * 0.35, 1.0, 0.1).normalize_or_zero(), CORAL, .Round, 0.27, act)
+        }
+        g.cue = 2
+    }
+    if g.scene == 2 && g.cue == 1 && t > 5.0 {
+        act = g.plant.new_act()
+        g.ghost.orders.push(Order { title: 7, kind: VEIN, sym: Symmetry {}, at: math.Vec3.new(0.0, -0.16, 0.0), size: 1.0, turn: 0.0, r: 0.0065, speed: 0.55, act, lush: 0.7 })
+        g.cue = 2
+    }
+    g.ghost.step(mut g.plant, dt)
+    if t > 34.0 {
+        g.plant.wither_all()
+        g.cue = 9
+        if t > 36.5 { g.scene = (g.scene + 1) % 3; g.scene_time = 0.0; g.cue = 0 }
+    }
+}
+
+priv fn Game.go_home(mut g: Game) {
+    g.at = bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY }
+    g.scale = 1.0
+}
+
+/// Plants the first trees on the room's own table, wall and floor.
+priv fn Game.take_root(mut g: Game, f: bxr.input.Frame) {
+    let act = g.plant.new_act()
+    // Best of each: a table, a wall, the floor.
+    let best: [f32; 3] = [1000.0; 3]
+    let pick: [u64; 3] = [99; 3]
+    for i in 0..f.plane_count {
+        let q = f.plane(i)
+        let n = q.pose.rot.mul_vec3(math.Vec3.Y)
+        let what: u64 = if n.y > 0.8 && q.pose.pos.y > f.rig.pos.y + 0.35 { 0 } else if n.y.abs() < 0.35 { 1 } else if n.y > 0.8 { 2 } else { continue }
+        let away = q.pose.pos.sub(f.head.pos)
+        // Prefer what is ahead.
+        let score = away.length() + (1.0 - away.normalize_or_zero().dot(f.head.forward())) * 2.0
+        if score < best[what] { best[what] = score; pick[what] = i }
+    }
+    for what in 0..3u64 {
+        if pick[what] == 99 || (what == 2 && pick[0] != 99) { continue }
+        let q = f.plane(pick[what])
+        // The point of the surface nearest to a metre and a half ahead.
+        let ahead = f.head.pos.add(f.head.forward().scale(1.5))
+        let l = q.pose.relative(bxr.input.Pose { pos: ahead, rot: math.Quat.IDENTITY }).pos
+        let inset = 0.12f32
+        let x = std.f32.clamp(l.x, -std.f32.max(q.half.x - inset, 0.0), std.f32.max(q.half.x - inset, 0.0))
+        let z = std.f32.clamp(l.z, -std.f32.max(q.half.y - inset, 0.0), std.f32.max(q.half.y - inset, 0.0))
+        let at = q.pose.point(math.Vec3.new(x, 0.0, z))
+        if what == 1 { at = math.Vec3.new(at.x, std.f32.clamp(at.y - 0.4, f.rig.pos.y + 0.3, f.rig.pos.y + 1.4), at.z) }
+        let up = g.local_dir(if what == 1 { math.Vec3.Y } else { q.pose.rot.mul_vec3(math.Vec3.Y) })
+        let kind = if what == 1 { VEIN } else if what == 0 { ARTERY } else { CORAL }
+        let crown: Crown = if what == 1 { .Creeper } else if what == 0 { .Heart } else { .Fan }
+        if what == 1 { g.plant.facing = g.local_dir(q.pose.rot.mul_vec3(math.Vec3.Y)) }
+        let _ = g.plant.seed(g.local(at), up, kind, crown, (if what == 0 { 0.62f32 } else { 1.0f32 }) / g.scale, act)
+    }
+}
+
+// ── Sound ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Five notes that agree in any order.
+const NOTES: [f32; 5] = [1.0f32, 1.125, 1.25, 1.5, 1.6667]
+
+/// The drawing hums. On each heartbeat one vessel sings a low note, and growth taps along.
+priv fn Game.sing(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    g.tick_wait -= dt
+    for k in 0..g.plant.news.len() {
+        let n = g.plant.news[k]
+        let at = g.world(n.at)
+        if n.what == .Tick && g.tick_wait <= 0.0 {
+            g.tick_wait = 0.085
+            // Thin twigs tick higher.
+            w.sound(bxr.abi.SND_CLICK, at, 0.022, std.f32.clamp(2.3 - n.size * 160.0, 1.2, 2.3) + g.plant.rng.range(-0.15, 0.15))
+        }
+        if n.what == .Join {
+            g.note += 2
+            w.sound(bxr.abi.SND_CHIME, at, 0.10, NOTES[(g.note % 5).to_u64()] * 0.5)
+        }
+        if n.what == .Bloom { w.sound(bxr.abi.SND_HOVER, at, 0.10, 0.62) }
+        if n.what == .Wither { w.sound(bxr.abi.SND_WHOOSH, at, 0.10, 0.55) }
+    }
+    let was = g.beat
+    g.beat = g.plant.clock / BEAT
+    if std.f32.floor(was) == std.f32.floor(g.beat) || g.plant.used < 8 { return }
+    let i = g.plant.rng.below(g.plant.high.to_u32()).to_u64()
+    if !g.plant.healthy(i.to_u32()) { return }
+    let at = g.world(g.plant.pos[i])
+    w.sound(bxr.abi.SND_BEAT, at, 0.05, 0.55)
+    // Thick vessels sing lowest.
+    let step = NOTES[(g.plant.line[i] % 5).to_u64()] * (if g.plant.thick[i] > 0.006 { 0.125f32 } else { 0.25f32 })
+    w.sound(bxr.abi.SND_CHIME, at, 0.09, step)
+    let _ = f
+}
+
+// ── Signs ──────────────────────────────────────────────────────────────────────────────────────
+
+/// The pen's light, the mirror's line, and one sentence of help.
+priv fn Game.guides(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    let light: Option<math.Vec3> = match g.ghost.at { .Some(p) => .Some(g.world(p)), .None => .None }
+    for h in 0..2u64 { if g.brush[h].pen.on { light = .Some(g.brush[h].at) } }
+    if light is .Some(p) {
+        w.set_pos(g.light, p)
+        w.set_scale(g.light, math.Vec3.splat(0.0085 + 0.0015 * std.f32.sin(g.plant.clock * 9.0)))
+    }
+    w.set_shown(g.light, !(light is .None))
+
+    let guide = (g.sym.mirror || g.sym.wheel) && !g.showing
+    w.set_shown(g.axis, guide)
+    if guide {
+        // The mirror shows as a hair-thin line and the wheel as its axle.
+        let tall: f32 = if g.sym.wheel { 0.05 } else { 1.5 }
+        let dir = if g.sym.wheel { math.Vec3.Z } else { math.Vec3.Y }
+        w.set_pos(g.axis, g.world(dir.scale(-tall * 0.5)))
+        w.set_rot(g.axis, g.at.rot.mul(basis(dir, any_square(dir))))
+        w.set_scale(g.axis, math.Vec3.new(0.0016, 0.0016, tall).scale(g.scale))
+    }
+
+    // The bowl belongs to the demo's own trees. It sinks away once the player draws, and is held and
+    // scaled with the drawing until then.
+    let up = g.showing && g.scene != 1 && g.scene != 9 && g.blend == bxr.abi.BLEND_OPAQUE
+    g.rise = std.f32.clamp(g.rise + (if up { dt } else { -dt }) * 0.8, 0.0, 1.0)
+    let ease = g.rise * g.rise * (3.0 - 2.0 * g.rise)
+    for k in 0..2u64 {
+        w.set_shown(g.dish[k], g.rise > 0.0 && g.blend == bxr.abi.BLEND_OPAQUE)
+        w.set_pos(g.dish[k], g.world(DISH.sub(HOME)).sub(math.Vec3.Y.scale((1.0 - ease) * 1.15)))
+        w.set_rot(g.dish[k], g.at.rot)
+        w.set_scale(g.dish[k], math.Vec3.splat(g.scale))
+    }
+
+    g.hint_time += dt
+    if g.strokes != g.told { g.told = g.strokes; g.hint_time = 0.0 }
+    let first = g.strokes == 0 && g.hint_time > 1.2 && g.hint_time < 90.0
+    // How to hold the drawing, once there is one.
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let second = !g.held && g.strokes > 0 && g.strokes < 4 && g.hint_time > 3.0 && g.hint_time < 11.0
+        && !(flat && g.track.hands[1].source != .Mouse)
+    let show = first || second
+    g.hint.show(mut w, show)
+    if !show { return }
+    let right = g.track.hands[1]
+    if second {
+        g.hint.set(mut w, if flat { "Scroll to scale it. Q and E turn it." } else if right.source == .Controller { "Squeeze to hold it. Both hands scale it." } else { "Close a fist to hold it. Both hands scale it." })
+    } else { g.hint.set(mut w, if flat { "Drag to draw. It grows." } else if right.source == .Controller { "Hold the trigger and draw. It grows." } else { "Pinch and draw. It grows.\nTurn your left palm to you for tools." }) }
+    if flat {
+        let hy = 1.0 / std.f32.max(f.views[0].proj.y_axis.y, 0.01)
+        let y = hy - 0.075
+        g.hint.place(mut w, bxr.input.Pose { pos: f.head.point(math.Vec3.new(0.0, y, -1.0)), rot: f.head.rot })
+    } else {
+        g.hint.place(mut w, bxr.input.Pose { pos: g.at.pos.add(math.Vec3.Y.scale(0.56)), rot: math.Quat.from_rotation_y(f.rig.yaw) })
+    }
+}
+
+// ── Keeping ────────────────────────────────────────────────────────────────────────────────────
+
+/// Saves soon after the hand rests, in case the page closes, and once more when the growth has settled.
+priv fn Game.keep(mut g: Game, mut w: bxr.World, dt: f32) {
+    if !g.unsaved || g.showing { return }
+    if g.brush[0].pen.on || g.brush[1].pen.on { g.quiet = 0.0; return }
+    g.quiet += dt
+    let settled = !g.plant.busy()
+    if g.quiet < 1.2 || (!settled && g.kept) { return }
+    g.unsaved = !settled
+    g.kept = true
+    keep_drawing(mut w, g.plant.save())
+}
+
+// ── Agents ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Where an agent meant, in the drawing's own space.
+priv fn Game.spot(g: Game, args: str, or: math.Vec3) -> math.Vec3 {
+    let x = bxr.live.number_arg(args, "x")
+    let y = bxr.live.number_arg(args, "y")
+    let z = bxr.live.number_arg(args, "z")
+    if x is .None && y is .None && z is .None { return or }
+    let home = g.world(or)
+    g.local(math.Vec3.new(x ?? home.x, y ?? home.y, z ?? home.z))
+}
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "@save" {
+        return "{\"kind\":${g.kind},\"scale\":${g.scale},\"showing\":${g.showing},\"strokes\":${g.strokes},\"drawing\":\"${if g.showing { "" } else { g.plant.save() }}\"}"
+    }
+    if name == "@load" {
+        g.kind = (bxr.live.number_arg(args, "kind") ?? 0.0).to_u32() & 3
+        g.scale = std.f32.clamp(bxr.live.number_arg(args, "scale") ?? 1.0, 0.2, 5.0)
+        g.strokes = (bxr.live.number_arg(args, "strokes") ?? 0.0).to_u32()
+        let text = bxr.live.text_arg(args, "drawing") ?? ""
+        g.started = true
+        g.showing = g.plant.load(text) == 0
+        return "loaded"
+    }
+    let given = bxr.live.text_arg(args, "material")
+    let kind = g.kind
+    if given is .Some(m) { kind = kind_of(m) ?? return "There is no material \"$m\". Materials: artery, vein, coral, bone." }
+    if name == "grow_tree" {
+        let size = std.f32.clamp(bxr.live.number_arg(args, "height") ?? 0.8, 0.2, 2.0)
+        let shape = bxr.live.text_arg(args, "crown") ?? "round"
+        let crown: Crown = if shape == "round" { .Round } else if shape == "heart" { .Heart } else if shape == "fan" { .Fan } else { return "Crowns are round, heart and fan." }
+        g.clear_stage()
+        let at = g.spot(args, math.Vec3.new(0.0, -0.45 * size, 0.0))
+        if !g.plant.seed(at, g.local_dir(math.Vec3.Y), kind, crown, size / g.scale, g.plant.new_act()) {
+            return "Four trees are already growing. Wait a few seconds and ask again."
+        }
+        g.strokes += 1
+        g.changed()
+        return "A ${size} m $shape tree of ${kind_name(kind)} is growing. It takes about ten seconds."
+    }
+    if name == "draw_shape" {
+        let shape = bxr.live.text_arg(args, "shape") ?? return "\"shape\" is one of: $SHAPE_NAMES."
+        let title = title_index(shape) ?? return "There is no shape \"$shape\". Shapes: $SHAPE_NAMES."
+        let size = std.f32.clamp(bxr.live.number_arg(args, "size") ?? 0.7, 0.1, 2.0)
+        let sym = match bxr.live.text_arg(args, "symmetry") {
+            .Some(s) => if s == "mirror" { Symmetry { mirror: true } } else if s == "wheel" { Symmetry { wheel: true } } else { Symmetry {} }
+            .None => Symmetry {}
+        }
+        if g.ghost.orders.len() >= 30 { return "Too many shapes are waiting to be drawn. Try again shortly." }
+        g.clear_stage()
+        let at = g.spot(args, math.Vec3.ZERO)
+        g.ghost.orders.push(Order {
+            title, kind, sym, at, size: size / g.scale, turn: 0.0, r: std.f32.clamp(0.008 * std.f32.sqrt(size / 0.7), 0.003, 0.012), speed: 0.7, act: g.plant.new_act()
+        })
+        g.strokes += 1
+        g.changed()
+        return "Drawing a ${size} m $shape in ${kind_name(kind)}."
+    }
+    if name == "set_material" {
+        if given is .None { return "\"material\" is artery, vein, coral or bone." }
+        let which = bxr.live.text_arg(args, "which") ?? "last"
+        g.kind = kind
+        g.tool = 99
+        let n: u64 = 0
+        if which == "last" { if g.plant.newest() is .Some(act) { n = g.plant.remake(act, kind) } }
+        if which == "all" { for act in 1..=g.plant.last_act() { n += g.plant.remake(act, kind) } }
+        if n != 0 { g.changed() }
+        return "The brush is ${kind_name(kind)} now, and $n pieces of the drawing changed to it."
+    }
+    if name == "prune" {
+        let which = bxr.live.text_arg(args, "which") ?? "near"
+        if which == "all" { g.clear_stage(); g.plant.wither_all(); g.changed(); return "Everything is withering." }
+        if which == "last" {
+            let act = g.plant.newest() ?? return "There is nothing to prune."
+            let n = g.plant.wither_act(act)
+            g.changed()
+            return "The newest part is withering, $n pieces."
+        }
+        let r = std.f32.clamp(bxr.live.number_arg(args, "radius") ?? 0.1, 0.02, 2.0)
+        if bxr.live.number_arg(args, "x") is .None { return "Give x, y and z, or \"which\": \"last\" or \"all\"." }
+        let n = g.plant.erase(g.spot(args, math.Vec3.ZERO), r / g.scale)
+        g.changed()
+        return if n == 0 { "There was nothing within $r m of that place." } else { "Withering what grew within $r m." }
+    }
+    let _ = w
+    ""
+}

@@ -1,0 +1,544 @@
+/// The crowd in the stream. A cell is a place along the artery, a place across it and a way it tumbles,
+/// so the flow itself needs no memory; what hands and rays do to it is a push that wears off. Only a
+/// stretch around the visitor is simulated: cells that leave one end come back at the other.
+namespace bloodstream
+
+pub const RED: u64 = 8192
+const PLATELETS: u64 = 448
+const WHITE: u64 = 16
+const ALL: u64 = 8656
+
+/// Metres of artery that hold cells, and how many of them lie behind the visitor.
+const WINDOW: f32 = 42.0
+const BEHIND: f32 = 6.0
+/// No cell comes nearer to a face than this.
+const FACE: f32 = 1.0
+const SIZE: f32 = 0.072
+
+/// Steps of the table that says where the lanes run.
+const STEPS: f32 = 4.0
+const PLACES: u64 = 306
+
+// Which list a cell is drawn from.
+const NEAR: u64 = 0
+const BENT: u64 = 1
+const MIDDLE: u64 = 2
+const PLAIN: u64 = 3
+const FAR: u64 = 4
+const FARTHER: u64 = 5
+const SMALL: u64 = 6
+const PALE: u64 = 7
+const KINDS: u64 = 8
+
+/// Something cells move away from: a ball when `long` is 0, else a rod from `at` along `dir`.
+@derive(Copy)
+pub struct Push {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.ZERO
+    pub long: f32 = 0.0
+    pub wide: f32 = 0.0
+    /// How much wider it is per metre along.
+    pub spread: f32 = 0.0
+    /// Metres per second, per second, at its middle.
+    pub force: f32 = 0.0
+    /// What it carries along, such as a hand's own speed.
+    pub drag: math.Vec3 = math.Vec3.ZERO
+}
+
+/// How the artery's own space maps to where you are: one to one inside it, and shrunk for a table.
+@derive(Copy)
+pub struct Stage {
+    pub scale: f32 = 1.0
+    pub turn: math.Quat = math.Quat.IDENTITY
+    /// This point of the artery...
+    pub here: math.Vec3 = math.Vec3.ZERO
+    /// ...is at this point of the room.
+    pub room: math.Vec3 = math.Vec3.ZERO
+    /// How big cells are against the artery.
+    pub cell: f32 = 1.0
+}
+
+pub fn Stage.to_room(s: Stage, p: math.Vec3) -> math.Vec3 {
+    s.room.add(s.turn.mul_vec3(p.sub(s.here)).scale(s.scale))
+}
+pub fn Stage.to_blood(s: Stage, p: math.Vec3) -> math.Vec3 {
+    s.here.add(s.turn.conjugate().mul_vec3(p.sub(s.room)).scale(1.0 / s.scale))
+}
+
+pub struct Cells {
+    batches: Vec<bxr.Batch>
+    core: bxr.Batch
+    /// Red cells in use.
+    pub count: u64 = RED
+    /// Cells in view by kind, in the last frame.
+    pub drawn: [u64; 8] = [0; 8]
+    /// Cells moving because something pushed them.
+    pub stirred: u64 = 0
+    /// The stretch that holds cells.
+    pub from: f32 = -6.0
+    pub span: f32 = WINDOW
+    /// How far along each cell is.
+    along: Vec<f32>
+    out: Vec<f32>
+    angle: Vec<f32>
+    swirl: Vec<f32>
+    phase: Vec<f32>
+    spin: Vec<f32>
+    size: Vec<f32>
+    soft: Vec<f32>
+    /// 1 for cells that take the fork's other arm.
+    arm: Vec<u32>
+    rest: Vec<math.Quat>
+    tint: Vec<u32>
+    // How far a push has moved it off its lane, and how fast it is going.
+    ox: Vec<f32>
+    oy: Vec<f32>
+    oz: Vec<f32>
+    vx: Vec<f32>
+    vy: Vec<f32>
+    vz: Vec<f32>
+    px: Vec<f32>
+    py: Vec<f32>
+    pz: Vec<f32>
+    /// Centre x and y, lane radius and size at every step, for the artery and then the arm.
+    lanes: Vec<f32>
+    /// Speed at every step, this frame.
+    flow: Vec<f32>
+    /// How narrow every step is: blood runs faster there.
+    narrow: Vec<f32>
+    lists: Vec<Vec<u32>>
+}
+
+/// No cell is drawn beyond here, metres from the start.
+pub const CLOSED: f32 = 62.8
+
+/// The meshes and materials cells are drawn with.
+@derive(Copy)
+pub struct Dress {
+    pub red: bxr.MaterialId
+    pub pale: bxr.MaterialId
+    pub core: bxr.MaterialId
+    pub small: bxr.MaterialId
+}
+
+pub fn Cells.new(mut w: bxr.World, d: Dress) -> Cells {
+    let near = w.mesh(red_cell([0.50, 0.78, 0.95], 16, 0.0))
+    let bent = w.mesh(red_cell([0.50, 0.78, 0.95], 16, 0.34))
+    let middle = w.mesh(red_cell([0.66], 12, 0.0))
+    let simple = w.mesh(far_cell(9))
+    let far = w.mesh(far_cell(6))
+    let farther = w.mesh(far_cell(4))
+    let small = w.mesh(platelet())
+    let pale = w.mesh(white_cell())
+    let core = w.mesh(nucleus())
+    let c = Cells {
+        batches: [], core: w.spawn_batch(core, d.core, WHITE)
+        along: [], out: [], angle: [], swirl: [], phase: [], spin: [], size: [], soft: [], arm: [], rest: [], tint: []
+        ox: Vec.filled(ALL, 0.0), oy: Vec.filled(ALL, 0.0), oz: Vec.filled(ALL, 0.0)
+        vx: Vec.filled(ALL, 0.0), vy: Vec.filled(ALL, 0.0), vz: Vec.filled(ALL, 0.0)
+        px: Vec.filled(ALL, 0.0), py: Vec.filled(ALL, 0.0), pz: Vec.filled(ALL, 0.0)
+        lanes: [], flow: Vec.filled(PLACES * 2, 0.0), narrow: []
+        lists: []
+    }
+    c.batches.push(w.spawn_batch(near, d.red, 100))
+    c.batches.push(w.spawn_batch(bent, d.red, 40))
+    c.batches.push(w.spawn_batch(middle, d.red, 600))
+    c.batches.push(w.spawn_batch(simple, d.red, 1600))
+    c.batches.push(w.spawn_batch(far, d.red, 4000))
+    c.batches.push(w.spawn_batch(farther, d.red, RED))
+    c.batches.push(w.spawn_batch(small, d.small, PLATELETS))
+    c.batches.push(w.spawn_batch(pale, d.pale, WHITE))
+    for k in 0..KINDS { c.lists.push(Vec.filled(c.batches[k].len() + 4, 0)) }
+    c.scatter()
+    c.survey()
+    c
+}
+
+/// Deals every cell its place.
+priv fn Cells.scatter(mut c: Cells) {
+    let r = bxr.anim.Rng.new(77)
+    // Blood runs in a few streams that wind around the wall, with quieter water between them.
+    let streams = [0.02f32, 0.21, 0.42, 0.60, 0.83]
+    for i in 0..ALL {
+        let red = i < RED
+        let white = i >= RED + PLATELETS
+        c.along.push(r.unit() * WINDOW)
+        let across = std.f32.sqrt(r.range(0.20, 0.96))
+        // A few in the middle, where you are.
+        if i % 14 == 0 { across = r.range(0.1, 0.5) }
+        // White cells roll along the wall.
+        c.out.push(if white { r.range(0.80, 0.90) } else { across })
+        let stream = streams[r.below(5).to_u64()]
+        let a = stream + (r.unit() + r.unit() - 1.0) * 0.105
+        if i % 4 == 0 || !red { a = r.unit() }
+        c.angle.push(std.f32.fract(a + 1.0))
+        c.swirl.push(r.range(0.002, 0.016))
+        c.phase.push(r.unit())
+        c.spin.push(if white { 0.05 } else { r.range(0.05, 0.34) })
+        let plain = SIZE * r.range(0.86, 1.14)
+        c.size.push(if red { plain } else if white { r.range(0.17, 0.22) } else { r.range(0.018, 0.030) })
+        c.soft.push(r.range(0.04, 0.22))
+        c.arm.push(if red && i % 10 < 3 { 1 } else { 0 })
+        let axis = r.unit_vec3()
+        c.rest.push(math.Quat.from_axis_angle(axis, r.range(0.0, std.f32.TAU)).normalize_or_identity())
+        // Fresh blood is brighter than spent blood, and every cell is a little different.
+        let fresh = r.unit()
+        let v = 0.40 + 0.60 * fresh * fresh
+        c.tint.push(if red { bxr.rgba(v, v * (0.66 + 0.34 * r.unit()), v * (0.7 + 0.3 * r.unit()), 1.0) } else { 0xffff_ffff })
+    }
+}
+
+/// Measures the lanes.
+priv fn Cells.survey(mut c: Cells) {
+    c.lanes.clear()
+    c.narrow.clear()
+    for path in 0..2u64 {
+        for i in 0..PLACES {
+            let s = FIRST + i.to_f32() / STEPS
+            let o = centre(s)
+            let r = radius(s)
+            let size: f32 = 1.0
+            let t = (s - FORK) / 0.93
+            if path == 1 && t > 0.0 && t < ARM {
+                o = arm(t)
+                r = arm_radius(t)
+                // Where the arm ends, its cells shrink away and come back in the artery.
+                size = 1.0 - std.f32.smoothstep(ARM - 3.5, ARM - 1.6, t)
+            } else if path == 1 && t >= ARM {
+                size = std.f32.smoothstep(ARM, ARM + 2.4, t)
+            }
+            // The heart closes over quickly at its far end, and cells begin just short of that.
+            size *= 1.0 - std.f32.smoothstep(CLOSED - 1.6, CLOSED, s)
+            c.lanes.push(o.x)
+            c.lanes.push(o.y)
+            c.lanes.push(std.f32.max(r - 0.20, 0.05))
+            c.lanes.push(size)
+            c.narrow.push(std.f32.clamp(4.6 / std.f32.max(r * r, 0.5), 0.3, 1.3))
+        }
+    }
+}
+
+/// A sine of `turns`, which must not be negative. Within 0.001 of the real one.
+@inline(always)
+priv fn wave(turns: simd<f32, 4>) -> simd<f32, 4> {
+    let t = turns - turns.to_i32().to_f32() - std.simd.f32x4.splat(0.5)
+    let y = t * (std.simd.f32x4.splat(16.0) * t.abs() - std.simd.f32x4.splat(8.0))
+    y * (std.simd.f32x4.splat(0.775) + std.simd.f32x4.splat(0.225) * y.abs())
+}
+
+/// What the cells need to know about a frame.
+@derive(Copy)
+pub struct Now {
+    pub dt: f32
+    /// The visitor's head, in the artery's space.
+    pub eye: math.Vec3
+    /// Planes that bound what either eye sees, in the artery's space: normal and distance.
+    pub sight: [f32; 32]
+    /// Where the beat is, 0 to 1, and beats a second.
+    pub beat: f32
+    /// How fast blood runs, against the full speed of 1.
+    pub pace: f32
+    /// How open the way out of the heart is.
+    pub open: f32
+}
+
+/// Speed and lanes for this frame. The beat runs down the artery from the heart as a wave.
+priv fn Cells.prime(mut c: Cells, n: Now) {
+    for path in 0..2u64 {
+        for i in 0..PLACES {
+            let s = FIRST + i.to_f32() / STEPS
+            let k = path * PLACES + i
+            let behind = n.beat + 1.0 - (VALVE - s) / 48.0 + 2.0
+            let v = (0.35 + 2.3 * push_at(std.f32.fract(behind))) * c.narrow[k]
+            let door = 1.0 - bump(s, VALVE, 1.3)
+            c.flow[k] = v * n.pace * (door + (1.0 - door) * n.open)
+        }
+    }
+    // Cells squeeze through the valve only as far as it is open.
+    for i in ((VALVE - 1.5 - FIRST) * STEPS).to_u64()..((VALVE + 1.5 - FIRST) * STEPS).to_u64() {
+        let s = FIRST + i.to_f32() / STEPS
+        let squeeze = bump(s, VALVE - 0.3, 0.8) * (1.0 - n.open * 0.85)
+        let r = (radius(s) - 0.2) * (1.0 - 0.85 * squeeze)
+        c.lanes[i * 4 + 2] = r
+        c.lanes[(PLACES + i) * 4 + 2] = r
+    }
+}
+
+/// How hard the heart pushes at `beat`, 0 to 1.
+pub fn push_at(beat: f32) -> f32 {
+    std.f32.smoothstep(0.02, 0.13, beat) * (1.0 - std.f32.smoothstep(0.16, 0.52, beat))
+}
+
+@inline(always)
+priv fn sp(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+@inline(always)
+priv fn greater(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+@inline(always)
+priv fn lesser(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+
+/// Moves every cell and lists the ones in view.
+@overflow(wrap)
+pub fn Cells.step(mut c: Cells, n: Now, pushes: [Push]) {
+    c.prime(n)
+    c.drawn = [0; 8]
+    let stirred: u32 = 0
+    let dt = sp(n.dt)
+    let zero = sp(0.0)
+    let one = sp(1.0)
+    let from = sp(c.from)
+    let span = sp(c.span)
+    let less = sp(1.0 / c.span)
+    let ex = sp(n.eye.x)
+    let ey = sp(n.eye.y)
+    let ez = sp(n.eye.z)
+    let face = sp(FACE)
+    let i: u64 = 0
+    while i < ALL {
+        // Red cells above the count rest where they are.
+        if i >= c.count && i < RED { i = RED; continue }
+        // ── Along the lane ──
+        let s = std.simd.f32x4.load_slice(c.along, i)
+        let lane: [simd<f32, 4>; 4] = [zero; 4]
+        let fast: [f32; 4] = [0.0; 4]
+        let sa = s.to_array()
+        for k in 0..4u64 {
+            let at = std.f32.clamp((sa[k] - FIRST) * STEPS, 0.0, (PLACES - 2).to_f32())
+            let whole = at.to_i32()
+            let t = sp(at - whole.to_f32())
+            let j = whole.to_u64() + c.arm[i + k].to_u64() * PLACES
+            let a = std.simd.f32x4.load_slice(c.lanes, j * 4)
+            let b = std.simd.f32x4.load_slice(c.lanes, j * 4 + 4)
+            lane[k] = a + (b - a) * t
+            fast[k] = c.flow[j]
+        }
+        let l0 = lane[0].to_array()
+        let l1 = lane[1].to_array()
+        let l2 = lane[2].to_array()
+        let l3 = lane[3].to_array()
+        let cx = std.simd.f32x4.from_array([l0[0], l1[0], l2[0], l3[0]])
+        let cy = std.simd.f32x4.from_array([l0[1], l1[1], l2[1], l3[1]])
+        let wide = std.simd.f32x4.from_array([l0[2], l1[2], l2[2], l3[2]])
+        let grown = std.simd.f32x4.from_array([l0[3], l1[3], l2[3], l3[3]])
+        let across = std.simd.f32x4.load_slice(c.out, i)
+        // Blood is slower along the wall than in the middle.
+        let v = std.simd.f32x4.from_array(fast) * (sp(1.15) - sp(0.75) * across * across)
+        let next = s - v * dt - from
+        next = next - (next * less + sp(64.0)).to_i32().to_f32() * span + sp(64.0) * span
+        next = greater(lesser(next, span), zero) + from
+        next.store_slice(mut c.along, i)
+
+        let turn = std.simd.f32x4.load_slice(c.angle, i) + std.simd.f32x4.load_slice(c.swirl, i) * dt
+        turn = turn - turn.to_i32().to_f32()
+        turn.store_slice(mut c.angle, i)
+        let twist = turn + sp(2.0) + next * sp(0.022)
+        let reach = across * wide
+        let x = cx + reach * wave(twist + sp(0.25))
+        let y = cy + reach * wave(twist)
+        let z = zero - next
+
+        // ── Pushes ──
+        let ox = std.simd.f32x4.load_slice(c.ox, i)
+        let oy = std.simd.f32x4.load_slice(c.oy, i)
+        let oz = std.simd.f32x4.load_slice(c.oz, i)
+        let vx = std.simd.f32x4.load_slice(c.vx, i)
+        let vy = std.simd.f32x4.load_slice(c.vy, i)
+        let vz = std.simd.f32x4.load_slice(c.vz, i)
+        // The stream takes a cell back to its lane.
+        let ax = ox * sp(-3.2) - vx * sp(2.4)
+        let ay = oy * sp(-3.2) - vy * sp(2.4)
+        let az = oz * sp(-3.2) - vz * sp(2.4)
+        x = x + ox
+        y = y + oy
+        z = z + oz
+        for p in pushes {
+            if p.force == 0.0 { continue }
+            let rx = x - sp(p.at.x)
+            let ry = y - sp(p.at.y)
+            let rz = z - sp(p.at.z)
+            let t = lesser(greater(rx * sp(p.dir.x) + ry * sp(p.dir.y) + rz * sp(p.dir.z), zero), sp(p.long))
+            rx = rx - t * sp(p.dir.x)
+            ry = ry - t * sp(p.dir.y)
+            rz = rz - t * sp(p.dir.z)
+            let d = (rx * rx + ry * ry + rz * rz + sp(0.0001)).sqrt()
+            let close = greater(one - d / (sp(p.wide) + t * sp(p.spread)), zero)
+            let f = close * sp(p.force) / d
+            ax = ax + rx * f + close * sp(p.drag.x)
+            ay = ay + ry * f + close * sp(p.drag.y)
+            az = az + rz * f + close * sp(p.drag.z)
+        }
+        vx = vx + ax * dt
+        vy = vy + ay * dt
+        vz = vz + az * dt
+        ox = ox + vx * dt
+        oy = oy + vy * dt
+        oz = oz + vz * dt
+        ox.store_slice(mut c.ox, i)
+        oy.store_slice(mut c.oy, i)
+        oz.store_slice(mut c.oz, i)
+        vx.store_slice(mut c.vx, i)
+        vy.store_slice(mut c.vy, i)
+        vz.store_slice(mut c.vz, i)
+        x = x + vx * dt
+        y = y + vy * dt
+        z = z + vz * dt
+
+        // Never through the wall, and never in your face.
+        let wx = x - cx
+        let wy = y - cy
+        let away = (wx * wx + wy * wy + sp(0.0001)).sqrt()
+        let hold = lesser(one, (wide + sp(0.08)) / away)
+        x = cx + wx * hold
+        y = cy + wy * hold
+        let dx = x - ex
+        let dy = y - ey
+        let dz = z - ez
+        let far2 = dx * dx + dy * dy + dz * dz + sp(0.0001)
+        let shove = greater(one, face / far2.sqrt())
+        x = ex + dx * shove
+        y = ey + dy * shove
+        z = ez + dz * shove
+        x.store_slice(mut c.px, i)
+        y.store_slice(mut c.py, i)
+        z.store_slice(mut c.pz, i)
+
+        let speed = vx * vx + vy * vy + vz * vz
+        stirred += (speed > sp(0.2)).bitmask().popcount()
+        let phase = std.simd.f32x4.load_slice(c.phase, i)
+            + (std.simd.f32x4.load_slice(c.spin, i) + lesser(speed, sp(6.0)) * sp(0.16)) * dt
+        phase = phase - phase.to_i32().to_f32()
+        phase.store_slice(mut c.phase, i)
+
+        // ── In view? ──
+        let inside = (sided(n.sight, 0, x, y, z) > sp(-0.26)).bitmask() | (sided(n.sight, 16, x, y, z) > sp(-0.26)).bitmask()
+        let bits = inside & (grown > sp(0.02)).bitmask()
+        if bits != 0 {
+            let d2 = far2.to_array()
+            for k in 0..4u64 {
+                if (bits >> k.to_u32() & 1) == 0 { continue }
+                let id = i + k
+                // The farthest are specks in the murk, where half of them do for all.
+                if d2[k] > 310.0 && (id % 2 == 1 || d2[k] > 900.0) { continue }
+                let kind = if id < RED { how_near(d2[k], id) } else if id < RED + PLATELETS { SMALL } else { PALE }
+                // A full list passes the rest on to the plainer one.
+                while kind < FARTHER && c.drawn[kind] >= c.lists[kind].len() - 4 { kind += 1 }
+                let at = c.drawn[kind]
+                c.lists[kind][at] = id.to_u32()
+                c.drawn[kind] = at + 1
+            }
+        }
+        i += 4
+    }
+    c.stirred = stirred.to_u64()
+}
+
+@inline(always)
+priv fn how_near(d2: f32, id: u64) -> u64 {
+    if d2 > 52.0 { return if d2 > 140.0 { FARTHER } else { FAR } }
+    if d2 > 3.8 { return if d2 > 12.0 { PLAIN } else { MIDDLE } }
+    if id % 4 == 0 { BENT } else { NEAR }
+}
+
+/// How far inside the nearest of four planes from `at` in `p`.
+@inline(always)
+priv fn sided(p: [f32; 32], at: u64, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>) -> simd<f32, 4> {
+    let d = x * sp(p[at]) + y * sp(p[at + 1]) + z * sp(p[at + 2]) + sp(p[at + 3])
+    d = lesser(d, x * sp(p[at + 4]) + y * sp(p[at + 5]) + z * sp(p[at + 6]) + sp(p[at + 7]))
+    d = lesser(d, x * sp(p[at + 8]) + y * sp(p[at + 9]) + z * sp(p[at + 10]) + sp(p[at + 11]))
+    lesser(d, x * sp(p[at + 12]) + y * sp(p[at + 13]) + z * sp(p[at + 14]) + sp(p[at + 15]))
+}
+
+/// Flings cells away from a rod, all at once.
+@overflow(wrap)
+pub fn Cells.burst(mut c: Cells, at: math.Vec3, dir: math.Vec3, from: f32, to: f32, wide: f32, speed: f32) -> u64 {
+    let hit: u64 = 0
+    for i in 0..ALL {
+        if i >= c.count && i < RED { continue }
+        let r = math.Vec3.new(c.px[i], c.py[i], c.pz[i]).sub(at)
+        let t = std.f32.clamp(r.dot(dir), from, to)
+        let away = r.sub(dir.scale(t))
+        let d = away.length()
+        let w = wide * (0.6 + 0.09 * t)
+        if d >= w { continue }
+        let f = (1.0 - d / w) * speed / std.f32.max(d, 0.02)
+        c.vx[i] = c.vx[i] + away.x * f
+        c.vy[i] = c.vy[i] + away.y * f
+        c.vz[i] = c.vz[i] + away.z * f - speed * 0.15
+        hit += 1
+    }
+    hit
+}
+
+/// Puts what the last step listed into the world.
+pub fn Cells.draw(mut c: Cells, mut w: bxr.World, stage: Stage) {
+    let plain = stage.scale == 1.0
+    for kind in 0..KINDS {
+        let n = c.drawn[kind]
+        let b = c.batches[kind]
+        w.show_first(b, n)
+        c.place(mut w.positions(b), c.lists[kind], n, stage)
+        c.turn(mut w.rotations(b), c.lists[kind], n, if plain { math.Quat.IDENTITY } else { stage.turn }, plain)
+        c.shape(mut w.scales(b), c.lists[kind], n, stage.scale * stage.cell, kind < FAR)
+        let tint = w.colors(b)
+        for k in 0..n { tint[k] = c.tint[c.lists[kind][k].to_u64()] }
+    }
+    let n = c.drawn[PALE]
+    w.show_first(c.core, n)
+    c.place(mut w.positions(c.core), c.lists[PALE], n, stage)
+    c.turn(mut w.rotations(c.core), c.lists[PALE], n, stage.turn, plain)
+    c.shape(mut w.scales(c.core), c.lists[PALE], n, stage.scale * stage.cell, false)
+}
+
+@overflow(wrap)
+priv fn Cells.place(c: Cells, mut out: [math.Vec3], list: [u32], n: u64, stage: Stage) {
+    for k in 0..n {
+        let i = list[k].to_u64()
+        let p = math.Vec3 { x: c.px[i], y: c.py[i], z: c.pz[i] }
+        out[k] = if stage.scale == 1.0 { p } else { stage.to_room(p) }
+    }
+}
+
+/// Every cell tumbles about its own X axis from its own resting pose.
+@overflow(wrap)
+priv fn Cells.turn(c: Cells, mut out: [math.Quat], list: [u32], n: u64, by: math.Quat, plain: bool) {
+    for k in 0..n {
+        let i = list[k].to_u64()
+        let q = c.rest[i]
+        // Half a turn of phase is a whole turn of the cell.
+        let t = c.phase[i] - 0.5
+        let u = std.f32.fract(c.phase[i] + 0.25) - 0.5
+        let sin = t * (16.0 * t.abs() - 8.0)
+        let cos = u * (16.0 * u.abs() - 8.0)
+        sin *= 0.775 + 0.225 * sin.abs()
+        cos *= 0.775 + 0.225 * cos.abs()
+        let r = math.Quat {
+            x: q.w * sin + q.x * cos
+            y: q.y * cos + q.z * sin
+            z: q.z * cos - q.y * sin
+            w: q.w * cos - q.x * sin
+        }
+        out[k] = if plain { r } else { by.mul(r) }
+    }
+}
+
+/// Soft cells stretch and thin as they turn, and more while they are pushed about.
+@overflow(wrap)
+priv fn Cells.shape(c: Cells, mut out: [math.Vec3], list: [u32], n: u64, scale: f32, soft: bool) {
+    for k in 0..n {
+        let i = list[k].to_u64()
+        let shrink = if c.arm[i] == 1 { c.arm_size(c.along[i]) } else { 1.0 }
+        let r = c.size[i] * scale * shrink
+        if !soft { out[k] = math.Vec3 { x: r, y: r, z: r }; continue }
+        let hurry = c.vx[i] * c.vx[i] + c.vy[i] * c.vy[i] + c.vz[i] * c.vz[i]
+        let t = c.phase[i] - 0.5
+        let bend = (c.soft[i] + (if hurry > 4.0 { 0.24 } else { hurry * 0.06 })) * t * (16.0 * t.abs() - 8.0)
+        out[k] = math.Vec3 { x: r * (1.0 + bend), y: r * (1.0 + bend * 0.5), z: r * (1.0 - bend) }
+    }
+}
+
+@inline(always)
+priv fn Cells.arm_size(c: Cells, s: f32) -> f32 {
+    let at = std.f32.clamp((s - FIRST) * STEPS, 0.0, (PLACES - 2).to_f32())
+    let j = PLACES + at.to_u64()
+    let t = at - std.f32.floor(at)
+    std.f32.lerp(c.lanes[j * 4 + 3], c.lanes[j * 4 + 7], t)
+}

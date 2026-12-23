@@ -8,7 +8,7 @@ import { Mesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
   BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_DISSOLVE, KEY_FOG, KEY_MULTIVIEW, KEY_SHADE,
-  KEY_TEXTURE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey,
+  KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey,
 } from './shaders.js';
 import { createTarget, multiviewSupport } from './targets.js';
 import { Textures } from './textures.js';
@@ -58,6 +58,8 @@ export class GLRenderer {
   #session = null;
   #target = null;
   #next = null;
+  /** True until the first pass into a new target has been seen to work. */
+  #unproven = false;
   #options = { ...DEFAULTS };
 
   constructor(gl, options) {
@@ -186,6 +188,7 @@ export class GLRenderer {
       | (texture ? KEY_TEXTURE : 0)
       | (flags & abi.MATF_TWO_SIDED ? KEY_TWO_SIDED : 0)
       | (this.blends[i] !== SOLID ? KEY_BLEND : 0)
+      | (flags & abi.MATF_TUBE ? KEY_TUBE : 0)
       | (additive ? KEY_DISSOLVE : 0);
     if (shade === abi.SHADE_TEXT) this.textures.loadFont();
   }
@@ -294,6 +297,21 @@ export class GLRenderer {
     }
     target.end();
     this.#finish();
+    if (this.#unproven) this.#prove(target);
+  }
+
+  /**
+   * A browser can call a framebuffer complete and still refuse to draw to it, which nobody sees but
+   * the person in the dark. Asking costs a round trip to the GPU, so it happens once per target.
+   */
+  #prove(target) {
+    const { gl } = this;
+    this.#unproven = false;
+    if (!target.multiview || gl.getError() !== gl.INVALID_FRAMEBUFFER_OPERATION) return;
+    console.warn('Drawing each eye separately: the headset refused to draw both at once.');
+    this.#options.multiview = false;
+    this.#stale = true;
+    this.#makeTarget();
   }
 
   /** Writes the cameras and environment, and binds them. */
@@ -502,6 +520,8 @@ export class GLRenderer {
 
   #adopt(target) {
     this.#target = target;
+    this.#unproven = true;
+    this.#stale = true;
     this.#next = null;
     this.capabilities.multiview = target.multiview;
     this.capabilities.msaa = target.samples;

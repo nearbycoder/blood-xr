@@ -450,12 +450,12 @@ class GPURenderer {
     const promise = this.#compile(set, {
       label: `shade ${shade}, flags ${flags}`,
       layout: this.layout,
-      vertex: { module, entryPoint: 'vertex', buffers: VERTEX_BUFFERS, constants: { SHADE: shade } },
+      vertex: { module, entryPoint: 'vertex', buffers: VERTEX_BUFFERS, constants: { SHADE: shade, TUBE: key >> 8 } },
       fragment: {
         module,
         entryPoint: 'fragment',
         constants: {
-          SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +twoSided, TEXTURED: key >> 7,
+          SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +twoSided, TEXTURED: (key >> 7) & 1,
         },
         targets: [{ format: set.format, blend }],
       },
@@ -897,7 +897,7 @@ class Timer {
 function pipelineKey(shade, flags, textured) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
-  return shade | ((flags & 15) << 3) | (textured ? 128 : 0);
+  return shade | ((flags & 15) << 3) | (textured ? 128 : 0) | (flags & abi.MATF_TUBE ? 256 : 0);
 }
 
 /** WebGPU multisamples by 4 or not at all. */
