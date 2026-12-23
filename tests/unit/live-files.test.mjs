@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { codeId } from '../../tools/live/builder.mjs';
 import { listFiles, readSource, writeSource } from '../../tools/live/files.mjs';
-import { withoutLive } from '../../tools/live/publish.mjs';
+import { withoutAgent, withoutLive } from '../../tools/live/publish.mjs';
 
 function folder() {
   const root = mkdtempSync(join(tmpdir(), 'bxr-files-'));
@@ -54,7 +54,10 @@ test('publishing drops the marked lines and nothing else', () => {
   assert.throws(() => withoutLive('//+live\na'));
   assert.throws(() => withoutLive('//-live\na'));
   const exports = readFileSync(new URL('../../demos/hello/exports.blood', import.meta.url), 'utf8');
-  assert.ok(!/bxr\.live|bxr_command|bxr_snapshot/.test(withoutLive(exports).replace(/^\/\/\/.*$/gm, '')));
+  const [small, edit] = [withoutLive, withoutAgent].map((cut) => cut(exports).replace(/^\/\/\/.*$/gm, ''));
+  assert.doesNotMatch(small, /bxr_command|bxr_edit|bxr_resume|bxr_panel|bxr\.live\.(?!pack_world)/);
+  assert.match(edit, /"bxr_edit"/);
+  assert.doesNotMatch(edit, /bxr_panel|bxr\.live\.panel|tool_call/);
 });
 
 test('a build is known by its code, not by its debug names', () => {

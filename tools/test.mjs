@@ -58,11 +58,14 @@ function buildAll() {
  * whatever none of them picks is a part too, so a new test can't be left out.
  */
 const PARTS = {
+  edit: ['things in it can be changed', 'with controllers|bare hands|a world that stops'],
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
+  published: ['has a build that can be changed'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],
   xr: ['refresh rate measured|allocates nothing'],
-  slicer: ['whole song'],
+  slicer: ['whole song', 'in a headset|bare hands'],
+  viscera: ['classic round', 'in a headset'],
 };
 
 const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];

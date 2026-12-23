@@ -1,0 +1,378 @@
+/// A thick liquid: particles that keep their distance, stick together a little and share their
+/// motion. The method is position-based (Macklin and Müller, 2013): every step moves the particles
+/// freely, then pushes them apart until each has the room it needs, and takes the velocity from
+/// where they ended up. No force can grow without limit, so it can't explode.
+///
+/// Particles are kept sorted by grid cell, so a neighbourhood is a few short runs of memory that
+/// SIMD reads four at a time. Particles that have come to rest fall asleep and cost nearly nothing
+/// until something moves beside them.
+namespace bxr.fluid
+
+@derive(Copy)
+pub struct Spec {
+    /// Metres between particles at rest. Everything else scales with it.
+    pub spacing: f32 = 0.0155
+    /// The box it lives in. A particle that leaves is taken away and can be poured again.
+    pub lo: math.Vec3 = math.Vec3 { x: -0.6, y: -0.1, z: -0.6 }
+    pub hi: math.Vec3 = math.Vec3 { x: 0.6, y: 0.8, z: 0.6 }
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.8, z: 0.0 }
+    /// How much of its neighbours' motion a particle takes on in a 72nd of a second, 0 to 1.
+    pub viscosity: f32 = 0.25
+    /// How hard loose particles are drawn together, 0 to 1. It rounds drops and holds streams.
+    pub cohesion: f32 = 0.12
+    /// How much a wall holds what slides along it, 0 to 1.
+    pub grip: f32 = 0.12
+    /// Metres per second. A particle must not cross its own neighbourhood in one step.
+    pub max_speed: f32 = 1.9
+    /// Times each step pushes particles apart. More is stiffer.
+    pub rounds: u32 = 3
+    /// With more particles than this awake, one round is left out to keep the frame short.
+    pub busy: u32 = 2600
+}
+
+/// Neighbourhood radius over particle spacing.
+const REACH: f32 = 1.9
+/// Particles nearer a wall than this many spacings are pushed off it.
+const SKIN: f32 = 0.35
+/// Neighbour lists hold this many groups of four for each particle on average.
+const LIST: u64 = 40
+/// Slower than this, in metres per second, for `DOZE` steps in a row, and a particle sleeps.
+const SLOW: f32 = 0.05
+/// Drops creep on slowly over sloping stone, and sleep only when they lie still.
+const SLOW_DROP: f32 = 0.012
+const FEW: f32 = 4.5
+const DOZE: u32 = 24
+/// A particle this fast wakes the cells around it.
+const ROUSING: f32 = 0.2
+/// With no more company than this, a particle is a drop by itself. A pair is let off, and a few that
+/// lie still together.
+const ALONE: f32 = 1.7
+const ALONE_STILL: f32 = 3.1
+/// Below this speed, squared, a drop lies still.
+const LIES: f32 = 0.01
+/// Keeps distances above zero. Metres squared.
+const TINY: f32 = 0.00000001
+/// Where the padding after the last particle sits: near nothing.
+const FAR: f32 = 1000.0
+
+pub struct Fluid {
+    pub spec: Spec
+    pub capsules: Vec<Capsule> = []
+    pub shells: Vec<Shell> = []
+    /// Particles in use.
+    n: u64 = 0
+    capacity: u64
+    /// Neighbourhood radius.
+    h: f32
+    /// Crowding of a particle at rest, which every particle is brought back to.
+    rest: f32
+
+    // By particle, padded to a multiple of 4 with ones that are near nothing.
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    /// Where the step is taking them.
+    qx: Vec<f32>
+    qy: Vec<f32>
+    qz: Vec<f32>
+    u: Vec<f32>
+    v: Vec<f32>
+    w: Vec<f32>
+    /// Steps spent slow. Asleep from `DOZE`.
+    still: Vec<u32>
+    /// How hard a particle pushes, from its crowding.
+    push: Vec<f32>
+    /// 1 awake, 0 asleep.
+    awake: Vec<f32>
+    /// Where neighbours put it on average, which is smoother than where it is. The skin uses these.
+    sx: Vec<f32>
+    sy: Vec<f32>
+    sz: Vec<f32>
+    /// Crowding over that at rest: below 1 near the surface.
+    full: Vec<f32>
+    /// Particles around it and itself, each counted by how near it is.
+    company: Vec<f32>
+    spare: Vec<f32>
+    spare_u: Vec<u32>
+    slot: Vec<u32>
+    dx: Vec<f32>
+    dy: Vec<f32>
+    dz: Vec<f32>
+
+    // The grid.
+    nx: u64
+    ny: u64
+    nz: u64
+    cell: Vec<u32>
+    start: Vec<u32>
+    /// Cells to wake this step, and those already found for the next.
+    hot: Vec<u32>
+    is_hot: Vec<u8>
+
+    /// Awake particles, and for each the groups of four around it, as a range of `list`.
+    act: Vec<u32>
+    list: Vec<u32>
+    ends: Vec<u32>
+    lost: u64 = 0
+    steps: u64 = 0
+}
+
+pub fn Fluid.new(spec: Spec, capacity: u64) -> Fluid {
+    let room = (capacity + 7) / 4 * 4
+    let h = spec.spacing * REACH
+    let span = spec.hi.sub(spec.lo)
+    let nx = std.f32.ceil(span.x / h).to_u64()
+    let ny = std.f32.ceil(span.y / h).to_u64()
+    let nz = std.f32.ceil(span.z / h).to_u64()
+    let cells = nx * ny * nz
+    let f = Fluid {
+        spec, capacity, h, rest: 1.0
+        x: far(room), y: far(room), z: far(room), qx: far(room), qy: far(room), qz: far(room)
+        u: zeros(room), v: zeros(room), w: zeros(room), still: zeros_u(room), push: zeros(room), awake: zeros(room)
+        sx: far(room), sy: far(room), sz: far(room), full: zeros(room), company: zeros(room)
+        spare: zeros(room), spare_u: zeros_u(room), slot: zeros_u(room), dx: zeros(room), dy: zeros(room), dz: zeros(room)
+        nx, ny, nz, cell: zeros_u(room), start: zeros_u(cells + 1), hot: Vec.with_capacity<u32>(cells), is_hot: []
+        act: Vec.with_capacity<u32>(room), list: zeros_u(room * LIST), ends: zeros_u(room + 1)
+    }
+    for _ in 0..cells { f.is_hot.push(0) }
+    f.rest = packed(spec.spacing, h)
+    f
+}
+
+fn zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn far(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(FAR) }
+    v
+}
+
+fn zeros_u(n: u64) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+/// The crowding of one particle among others packed like oranges, each with `spacing` cubed to itself.
+priv fn packed(spacing: f32, h: f32) -> f32 {
+    // Face-centred cubic: every other corner of a grid of half this size.
+    let half = spacing * 1.5874011 * 0.5
+    let sum: f32 = 0.0
+    for i in 0..9i32 { for j in 0..9i32 { for k in 0..9i32 {
+        if (i + j + k) % 2 != 0 { continue }
+        let d = math.Vec3.new((i - 4).to_f32(), (j - 4).to_f32(), (k - 4).to_f32()).scale(half).length()
+        let t = std.f32.max(1.0 - d / h, 0.0)
+        sum += t * t * t
+    } } }
+    sum
+}
+
+// ── Particles ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn Fluid.count(f: Fluid) -> u64 { f.n }
+/// Particles that can still be poured.
+pub fn Fluid.room(f: Fluid) -> u64 { f.capacity - f.n }
+pub fn Fluid.awake_count(f: Fluid) -> u64 { f.act.len() }
+/// Particles that left the box in the last step.
+pub fn Fluid.lost(f: Fluid) -> u64 { f.lost }
+pub fn Fluid.position(f: Fluid, i: u64) -> math.Vec3 { assert i < f.n; math.Vec3.new(f.x[i], f.y[i], f.z[i]) }
+/// Where a particle is for the eye: drawn in towards its neighbours.
+pub fn Fluid.smoothed(f: Fluid, i: u64) -> math.Vec3 { assert i < f.n; math.Vec3.new(f.sx[i], f.sy[i], f.sz[i]) }
+pub fn Fluid.velocity(f: Fluid, i: u64) -> math.Vec3 { assert i < f.n; math.Vec3.new(f.u[i], f.v[i], f.w[i]) }
+/// Crowding over that at rest. Well above 1 is being squeezed.
+pub fn Fluid.crowding(f: Fluid, i: u64) -> f32 { assert i < f.n; f.full[i] }
+/// How many particles are a drop by themselves here, this one included, or 0 for one that is part of
+/// something larger. The skin leaves drops out, because its grid can't round them: draw a bead at
+/// `smoothed`, where those of one drop nearly meet.
+@inline
+pub fn Fluid.drop_size(f: Fluid, i: u64) -> f32 {
+    let n = f.company[i]
+    if n > ALONE_STILL { return 0.0 }
+    if n > ALONE && f.u[i] * f.u[i] + f.v[i] * f.v[i] + f.w[i] * f.w[i] > LIES { return 0.0 }
+    n
+}
+/// The litres that one particle stands for.
+pub fn Fluid.litres(f: Fluid) -> f32 { let s = f.spec.spacing; s * s * s * 1000.0 }
+
+/// Adds a particle. Returns false when there is no room.
+pub fn Fluid.pour(mut f: Fluid, at: math.Vec3, velocity: math.Vec3) -> bool {
+    if f.n >= f.capacity { return false }
+    let i = f.n
+    f.n += 1
+    // Two in the very same place would have no way to part.
+    let turn = (i % 64).to_f32() * 2.3999632
+    f.x[i] = at.x + std.f32.cos(turn) * f.spec.spacing * 0.02
+    f.y[i] = at.y
+    f.z[i] = at.z + std.f32.sin(turn) * f.spec.spacing * 0.02
+    f.sx[i] = at.x
+    f.sy[i] = at.y
+    f.sz[i] = at.z
+    f.u[i] = velocity.x
+    f.v[i] = velocity.y
+    f.w[i] = velocity.z
+    f.still[i] = 0
+    f.full[i] = 0.5
+    f.company[i] = 1.0
+    f.push[i] = 0.0
+    true
+}
+
+/// Takes away up to `most` particles within `radius` of a point, and returns how many.
+pub fn Fluid.drain(mut f: Fluid, at: math.Vec3, radius: f32, most: u64) -> u64 {
+    let gone: u64 = 0
+    let i = f.n
+    while i > 0 && gone < most {
+        i -= 1
+        if f.position(i).distance_sq(at) > radius * radius { continue }
+        f.rouse(at, radius)
+        f.take(i)
+        gone += 1
+    }
+    gone
+}
+
+/// Takes away one particle. Those after it may change places.
+pub fn Fluid.remove(mut f: Fluid, i: u64) {
+    assert i < f.n
+    let at = f.position(i)
+    f.rouse(at, f.h)
+    f.take(i)
+}
+
+/// Pushes everything within `radius` of a point, most in the middle.
+pub fn Fluid.kick(mut f: Fluid, at: math.Vec3, radius: f32, velocity: math.Vec3) {
+    f.rouse(at, radius)
+    for i in 0..f.n {
+        let d = f.position(i).distance(at) / radius
+        if d >= 1.0 { continue }
+        let k = (1.0 - d) * (1.0 + d)
+        f.u[i] = f.u[i] + velocity.x * k
+        f.v[i] = f.v[i] + velocity.y * k
+        f.w[i] = f.w[i] + velocity.z * k
+        f.still[i] = 0
+    }
+}
+
+/// Moves the last particle into the place of one that goes.
+fn Fluid.take(mut f: Fluid, i: u64) {
+    let last = f.n - 1
+    f.x[i] = f.x[last]
+    f.y[i] = f.y[last]
+    f.z[i] = f.z[last]
+    f.sx[i] = f.sx[last]
+    f.sy[i] = f.sy[last]
+    f.sz[i] = f.sz[last]
+    f.u[i] = f.u[last]
+    f.v[i] = f.v[last]
+    f.w[i] = f.w[last]
+    f.still[i] = f.still[last]
+    f.full[i] = f.full[last]
+    f.company[i] = f.company[last]
+    f.push[i] = f.push[last]
+    f.x[last] = FAR
+    f.y[last] = FAR
+    f.z[last] = FAR
+    f.sx[last] = FAR
+    f.n = last
+}
+
+/// What the liquid is like around a point.
+@derive(Copy)
+pub struct Sample {
+    /// How full of liquid the ball around the point is, 0 to 1.
+    pub full: f32 = 0.0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// The middle of the liquid found.
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub count: u32 = 0
+}
+
+/// Measures the liquid within `radius` of a point, for floating things on it and for meters.
+/// Uses the grid of the last step.
+pub fn Fluid.sample(f: Fluid, at: math.Vec3, radius: f32) -> Sample {
+    let b = f.box_cells(at.sub(math.Vec3.splat(radius)), at.add(math.Vec3.splat(radius)))
+    let v = math.Vec3.ZERO
+    let c = math.Vec3.ZERO
+    let n: u32 = 0
+    for cz in b.z0..=b.z1 { for cy in b.y0..=b.y1 {
+        let row = (cz * f.ny + cy) * f.nx
+        for i in f.start[row + b.x0].to_u64()..std.num.min(f.start[row + b.x1 + 1].to_u64(), f.n) {
+            let p = f.position(i)
+            if p.distance_sq(at) > radius * radius { continue }
+            v = v.add(f.velocity(i))
+            c = c.add(p)
+            n += 1
+        }
+    } }
+    if n == 0 { return Sample {} }
+    let k = 1.0 / n.to_f32()
+    let s = f.spec.spacing
+    let whole = 4.18879 * radius * radius * radius / (s * s * s)
+    Sample { full: std.f32.min(n.to_f32() / whole, 1.0), velocity: v.scale(k), center: c.scale(k), count: n }
+}
+
+/// Counts the particles that a cup holds: inside one of `shells`, up to its brim, however it is tipped.
+/// The cup's outline must widen all the way up.
+pub fn Fluid.held(f: Fluid, shell: u64) -> u64 {
+    let s = f.shells[shell]
+    let back = s.rot.conjugate()
+    let last = s.points.to_u64() - 1
+    let brim = s.outline[last]
+    let b = f.box_cells(s.pos.sub(math.Vec3.splat(s.reach)), s.pos.add(math.Vec3.splat(s.reach)))
+    let n: u64 = 0
+    for cz in b.z0..=b.z1 { for cy in b.y0..=b.y1 {
+        let row = (cz * f.ny + cy) * f.nx
+        for i in f.start[row + b.x0].to_u64()..std.num.min(f.start[row + b.x1 + 1].to_u64(), f.n) {
+            let p = back.mul_vec3(f.position(i).sub(s.pos))
+            let r2 = p.x * p.x + p.z * p.z
+            if p.y > brim.y + f.spec.spacing * 0.5 || p.y < s.outline[0].y || r2 > brim.x * brim.x { continue }
+            // The first point farther out than the particle is on the wall beside it.
+            let r = std.f32.sqrt(r2)
+            let k: u64 = 1
+            while k < last && s.outline[k].x < r { k += 1 }
+            let lo = s.outline[k - 1]
+            let hi = s.outline[k]
+            if p.y > lo.y + (hi.y - lo.y) * (r - lo.x) / std.f32.max(hi.x - lo.x, 0.0001) { n += 1 }
+        }
+    } }
+    n
+}
+
+// ── Cells ──────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+struct Cells { x0: u64, x1: u64, y0: u64, y1: u64, z0: u64, z1: u64 }
+
+fn Fluid.box_cells(f: Fluid, lo: math.Vec3, hi: math.Vec3) -> Cells {
+    let a = lo.sub(f.spec.lo).scale(1.0 / f.h)
+    let b = hi.sub(f.spec.lo).scale(1.0 / f.h)
+    Cells {
+        x0: cell_of(a.x, f.nx), x1: cell_of(b.x, f.nx)
+        y0: cell_of(a.y, f.ny), y1: cell_of(b.y, f.ny)
+        z0: cell_of(a.z, f.nz), z1: cell_of(b.z, f.nz)
+    }
+}
+
+@inline
+priv fn cell_of(v: f32, n: u64) -> u64 {
+    if !(v > 0.0) { return 0 }
+    std.num.min(v.to_u64(), n - 1)
+}
+
+/// Wakes whatever is within `radius` of a point.
+pub fn Fluid.rouse(mut f: Fluid, at: math.Vec3, radius: f32) {
+    let b = f.box_cells(at.sub(math.Vec3.splat(radius)), at.add(math.Vec3.splat(radius)))
+    for cz in b.z0..=b.z1 { for cy in b.y0..=b.y1 { for cx in b.x0..=b.x1 {
+        f.heat((cz * f.ny + cy) * f.nx + cx)
+    } } }
+}
+
+fn Fluid.heat(mut f: Fluid, c: u64) {
+    if f.is_hot[c] != 0 { return }
+    f.is_hot[c] = 1
+    f.hot.push(c.to_u32())
+}

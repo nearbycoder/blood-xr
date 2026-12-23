@@ -157,3 +157,21 @@ test('a renderer with its own foveation setting is told through it', () => {
   assert.ok(renderer.foveation > 0);
   assert.equal(renderer.foveation, quality.foveation);
 });
+
+test('while someone reads, the edges of the view stay sharp enough for it', () => {
+  const layer = { fixedFoveation: 0 };
+  const xr = {
+    session: { renderState: { layers: [layer] } }, profile: { foveation: 0, minScale: 0.7 }, visible: true, measuredHz: 0, refreshHz: 90,
+  };
+  const quality = createQuality(xr);
+  let now = 1000;
+  const struggle = () => { for (let i = 0; i < 400; i++) quality.update((now += TARGET * 2), { views: [] }); };
+  struggle();
+  assert.equal(layer.fixedFoveation, 1);
+  quality.reading = true;
+  assert.ok(Math.abs(layer.fixedFoveation - 1 / 3) < 1e-9, `${layer.fixedFoveation}`);
+  struggle();
+  assert.ok(Math.abs(layer.fixedFoveation - 1 / 3) < 1e-9, 'it holds, however slow the frames are');
+  quality.reading = false;
+  assert.equal(layer.fixedFoveation, 1);
+});

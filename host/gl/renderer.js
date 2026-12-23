@@ -4,12 +4,13 @@
 // the sky behind them, blended draws. Nothing per draw goes through a uniform; a material is a range
 // of one buffer.
 import * as abi from '../abi.js';
-import { Mesh, pointInstances } from './meshes.js';
+import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
-  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MORPH, KEY_MULTIVIEW, KEY_SHADE,
-  KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, KEY_WET, SHADE_SKY, VIEW_FLOATS, normalizeKey,
+  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MORPH, KEY_MULTIVIEW,
+  KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
 } from './shaders.js';
+import { isSurface } from './surfaces.js';
 import { createTarget, multiviewSupport } from './targets.js';
 import { Textures } from './textures.js';
 import { GpuTimer } from './timer.js';
@@ -145,7 +146,25 @@ export class GLRenderer {
   setMesh(id, vertices, indices) {
     const { gl } = this;
     this.#vao = null;
-    (this.meshes[id] ??= new Mesh(gl, this.instances)).set(gl, vertices, indices);
+    this.#mesh(id, Mesh).set(gl, vertices, indices);
+  }
+
+  /**
+   * Sets a mesh that changes all the time: the first `words` floats of `vertices` and the first
+   * `count` of `indices`. The arrays keep their size from call to call.
+   */
+  streamMesh(id, vertices, words, indices, count) {
+    const { gl } = this;
+    this.#vao = null;
+    this.#mesh(id, StreamMesh).set(gl, vertices, words, indices, count);
+  }
+
+  // A mesh can change kind when an edit to the experience renumbers them.
+  #mesh(id, Kind) {
+    const { gl, meshes } = this;
+    if (meshes[id] instanceof Kind) return meshes[id];
+    meshes[id]?.free(gl);
+    return (meshes[id] = new Kind(gl, this.instances));
   }
 
   setMaterials(table, count) {
@@ -180,11 +199,12 @@ export class GLRenderer {
     }
 
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
-    const coverage = shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID;
+    const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
+    const coverage = letters || shade === abi.SHADE_GRID;
     this.blends[i] = additive ? ADDITIVE : flags & abi.MATF_BLEND || coverage ? BLEND : SOLID;
     this.flags[i] = coverage ? flags | abi.MATF_NO_DEPTH_WRITE : flags;
-    this.textureIds[i] = shade === abi.SHADE_TEXT ? abi.TEX_FONT : texture;
-    this.keys[i] = (shade === abi.SHADE_WET ? KEY_WET : shade)
+    this.textureIds[i] = letters ? abi.TEX_FONT : texture;
+    this.keys[i] = shadeKey(shade)
       | (texture ? KEY_TEXTURE : 0)
       | (flags & abi.MATF_TWO_SIDED ? KEY_TWO_SIDED : 0)
       | (this.blends[i] !== SOLID ? KEY_BLEND : 0)
@@ -192,7 +212,8 @@ export class GLRenderer {
       | (additive ? KEY_DISSOLVE : 0)
       | (flags & abi.MATF_MORPH ? KEY_MORPH : 0)
       | (shade === abi.SHADE_LIT && flags & abi.MATF_CUT ? KEY_CUT : 0);
-    if (shade === abi.SHADE_TEXT) this.textures.loadFont();
+    if (letters) this.textures.loadFont();
+    if (isSurface(abi, shade)) this.textures.needNoise();
   }
 
   setTexture(id, source) {
@@ -324,7 +345,7 @@ export class GLRenderer {
     // A lone view fills both layers, so an array target never shows a stale eye.
     writeView(frameData, VIEW_FLOATS, x.input, views === 2 ? 1 - first : 0);
     frameData.copyWithin(SECOND_VIEW_AT / 4, VIEW_FLOATS, VIEW_FLOATS * 2);
-    writeEnv(frameData, ENV_AT / 4, x.env, this.#fog !== 0);
+    writeEnv(frameData, ENV_AT / 4, x.env, this.#fog !== 0, x.input[abi.IN_TIME]);
     const h = abi.ENV_SKY_HORIZON;
     for (let i = 0; i < 3; i++) this.clear[i] = this.#seeThrough ? 0 : encode(x.env[h + i] * x.env[abi.ENV_EXPOSURE]);
     const buffer = this.frames[this.#slot];
@@ -348,6 +369,7 @@ export class GLRenderer {
     gl.colorMask(true, true, true, true);
     gl.cullFace(gl.BACK);
     gl.frontFace(gl.CCW);
+    this.textures.bindNoise();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instances[this.#slot]);
     gl.clearColor(clear[0], clear[1], clear[2], this.#seeThrough ? 0 : 1);
@@ -418,8 +440,7 @@ export class GLRenderer {
   /** Binds what a material needs. False while its program is compiling or its font is missing. */
   #useMaterial(i, multiview) {
     const { gl } = this;
-    const shade = this.keys[i] & KEY_SHADE;
-    if (shade === abi.SHADE_TEXT && this.textures.font === null) return false;
+    if (this.textureIds[i] === abi.TEX_FONT && this.textures.font === null) return false;
     // While fog's programs compile, the ones without it are better than nothing, and the reverse.
     const key = this.keys[i] | this.#dissolve | multiview;
     if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG)))) {
@@ -604,7 +625,7 @@ export function writeView(out, at, input, i) {
 }
 
 /** Writes the `Env` block. */
-export function writeEnv(out, at, env, foggy) {
+export function writeEnv(out, at, env, foggy, time) {
   const top = abi.ENV_SKY_TOP, horizon = abi.ENV_SKY_HORIZON, ground = abi.ENV_SKY_GROUND;
   for (let k = 0; k < 3; k++) {
     out[at + k] = -env[abi.ENV_SUN_DIR + k];
@@ -620,4 +641,13 @@ export function writeEnv(out, at, env, foggy) {
   out[at + 7] = env[abi.ENV_FOG_START];
   // Zero makes a program compiled for fog draw none, so either kind can stand in for the other.
   out[at + 11] = !foggy ? 0 : 1 / Math.max(env[abi.ENV_FOG_END] - env[abi.ENV_FOG_START], 1e-3);
+  const reach = env[abi.ENV_LAMP_REACH];
+  for (let k = 0; k < 3; k++) {
+    out[at + 28 + k] = env[abi.ENV_LAMP + k];
+    out[at + 32 + k] = reach > 0 ? env[abi.ENV_LAMP_COLOR + k] : 0;
+  }
+  // Off, the lamp reaches a hundredth of a millimetre.
+  out[at + 31] = reach > 0 ? 1 / (reach * reach) : 1e10;
+  out[at + 35] = time;
+  for (let i = 0; i < abi.MAX_ROOMS * abi.ROOM_STRIDE; i++) out[at + 36 + i] = env[abi.ENV_ROOMS + i];
 }

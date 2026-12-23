@@ -3,7 +3,8 @@
 import * as abi from '../abi.js';
 import { summary } from './changes.js';
 import { Companion } from './companion.js';
-import { Reloader } from './reload.js';
+import { forEar } from './ear.js';
+import { Reloader } from '../edit/reload.js';
 import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
@@ -17,7 +18,7 @@ export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
-  #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #page = crypto.randomUUID();
+  #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
 
   constructor(app, canvas) {
     super();
@@ -26,8 +27,10 @@ export class Client extends EventTarget {
     this.state = {
       connected: false, agentListening: false, talking: false, device: '', phase: 'idle', stopped: null,
       agent: { id: null, name: '', working: false, asks: true }, agents: [], models: { list: [], model: '', effort: '' }, ask: null, change: '', canUndo: false, canRedo: false,
+      voices: [], voice: null, speed: 1, muted: false,
     };
     this.#companion = new Companion(this, app);
+    app.addEventListener('edit', (e) => this.#byHand(e.detail));
     this.#reloader = new Reloader(app, this);
     addEventListener('error', (e) => this.#problem('error', e.message || String(e.error)));
     addEventListener('unhandledrejection', (e) => this.#problem('error', String(e.reason?.message ?? e.reason)));
@@ -51,7 +54,7 @@ export class Client extends EventTarget {
     if (this.#ws) return;
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
     this.#heard = performance.now();
-    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page });
+    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page, language: navigator.language });
     ws.onmessage = (e) => { this.#heard = performance.now(); if (ws === this.#ws) this.#take(JSON.parse(e.data)); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
@@ -119,12 +122,15 @@ export class Client extends EventTarget {
     if (m.type === 'welcome') {
       this.#retry = 0;
       this.#set({ connected: true, agentListening: !!m.listening, device: m.name });
+      this.#voices({ ...m, ...this.#unsaved });
+      if (Object.keys(this.#unsaved).length && this.send({ type: 'voice', ...this.#unsaved })) this.#unsaved = {};
       for (const held of this.#outbox.splice(0)) this.send(held);
     } else if (m.type === 'listening') {
       // An agent that waits for the next thing has finished with the last.
       if (m.on) this.#pending = false;
       this.#set({ agentListening: m.on });
     }
+    else if (m.type === 'voice') { this.spoke ||= m.hear === true; this.#voices(m); }
     else if (m.type === 'note') this.#note(m.text);
     else if (m.type === 'build_failed') this.#note(`The code didn't compile, so nothing changed.\n${m.text}`);
     else if (m.type === 'ask') {
@@ -213,6 +219,17 @@ export class Client extends EventTarget {
     this.#set({ change, canUndo: this.#done.length > 0, canRedo: this.#undone.length > 0 });
   }
 
+  /** What the person changed by hand is in the same history, so undo here takes that back too. */
+  #byHand({ undo, redo }) {
+    if (undo === this.#done.length && redo === this.#undone.length) return;
+    const more = undo > this.#done.length;
+    while (this.#done.length < undo) this.#done.push('something by hand');
+    while (this.#undone.length < redo) this.#undone.push('something by hand');
+    this.#done.length = undo;
+    this.#undone.length = redo;
+    this.#set({ canUndo: undo > 0, canRedo: redo > 0, ...(more && { change: 'Last change: by hand' }) });
+  }
+
   /** New code and a restart both begin with an empty history. */
   #forget() {
     this.#done = [];
@@ -235,6 +252,9 @@ export class Client extends EventTarget {
 
   /** Every instance that is going to run passes through here. */
   wrap(x) { this.#companion.wrap(x); }
+
+  /** One that starts from the beginning gets what this device remembers. */
+  again(x, falls) { this.#app.remembered(x, falls); }
 
   /** `host/run.js` calls this when the experience traps. True if there is still something to draw. */
   trapped(error) {
@@ -392,6 +412,7 @@ export class Client extends EventTarget {
   say(text, how = 'typed') {
     text = text.trim();
     if (!text) return;
+    if (/^(stop|cancel|stop it|never ?mind|be quiet)[\s.!]*$/i.test(text)) this.voice.quiet();
     // Turning speech into words can take a second, and by then they look elsewhere.
     const pointing = (how === 'spoken' && this.#atEnd) || this.pointing();
     this.#atEnd = null;
@@ -428,12 +449,39 @@ export class Client extends EventTarget {
   get mute() { return !this.voice.supported; }
 
   hearing(talking) { this.#set({ talking }); }
-  speaking(on) {
+  /** Whether an answer is being read, and when it began or will, as performance.now() counts. */
+  speaking(on, at = performance.now()) {
+    if (on) this.#emit('spoken', { at });
+    if (on === this.#speaking) return;
     this.#speaking = on;
     this.#set({});
   }
   heardSoFar(text, final) { this.#emit('heard', { text, final }); }
   voiceProblem(text) { this.#note(text); }
+
+  // ── Which voice answers are read in ──
+
+  #voices({ voices = [], voice = null, speed = 1, muted = false }) { this.#set({ voices, voice, speed, muted }); }
+
+  /** The computer remembers it for this device. */
+  #prefer(change) {
+    this.#set(change);
+    if (!this.send({ type: 'voice', ...change })) Object.assign(this.#unsaved, change);
+  }
+
+  /** Answers are read in this voice from now on: an `id` from `state.voices`. */
+  setVoice(id) { if (this.state.voices.some((v) => v.id === id)) this.#prefer({ voice: id }); }
+  /** Reads a short line in a voice, to choose by. It changes nothing. */
+  sampleVoice(id) { if (this.state.voices.some((v) => v.id === id)) this.voice.sample(id); }
+  /** 0.8, 1, 1.25 or 1.5 times the voice's own pace. */
+  setSpeed(speed) { this.#prefer({ speed }); }
+
+  /** Whether answers are only shown. */
+  get muted() { return this.state.muted; }
+  set muted(on) {
+    this.#prefer({ muted: on === true });
+    if (on) this.voice.quiet();
+  }
 
   // ── Which agent, and what it may do ──
 
@@ -452,7 +500,10 @@ export class Client extends EventTarget {
   /** Whether the agent has to ask before it acts on the computer. */
   setAsking(on) { this.#emit('asking', { on }); }
 
-  stop() { this.#emit('stop', { agent: this.state.agent.id }); }
+  stop() {
+    this.voice.quiet();
+    this.#emit('stop', { agent: this.state.agent.id });
+  }
   choose(id) { this.#emit('choose', { id }); }
   /** Another model, or another effort with the model there is. The conversation goes on. */
   useModel(model, effort) { this.#emit('model', { model, effort }); }
@@ -480,11 +531,13 @@ export class Client extends EventTarget {
   }
 
   #reply({ text, speak }) {
+    // An agent that has said it already ends its turn without a word, or with a full stop.
+    if (!/[^\s.]/.test(text ?? '')) { this.#pending = false; this.#set({}); return { shown: false, spoken: false }; }
     // Answer the way the person asked, and always aloud in a headset, where the page is out of sight.
     const aloud = (speak ?? (this.spoke || this.#mode !== 0)) && this.voice.canSpeak && !this.muted;
     this.#pending = false;
     this.#emit('reply', { text, spoken: aloud });
-    if (aloud) this.voice.speak(text);
+    if (aloud) this.voice.speak(forEar(text, this.#mode === 0 ? 'page' : 'panel'));
     this.#set({});
     return { shown: this.#mode === 0, spoken: aloud };
   }

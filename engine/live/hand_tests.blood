@@ -1,0 +1,378 @@
+/// A person with controllers, bare hands or a mouse, changing a small room.
+namespace bxr.live.hand
+
+const CUBE: math.Vec3 = math.Vec3 { x: 0.0, y: 1.5, z: -2.0 }
+
+struct Room {
+    w: bxr.World
+    l: bxr.live.Live
+    e: Editor
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+const L: u64 = bxr.abi.IN_HANDS
+const R: u64 = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+
+fn cells(m: math.Mat4) -> [f32; 16] {
+    let (a, b, c, d) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    [a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w]
+}
+
+fn enter(mode: u32) -> Room {
+    let w = bxr.World.new()
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.4)))
+    let slab = w.mesh(bxr.geo.cuboid(math.Vec3.new(12.0, 0.1, 12.0)))
+    let red = w.material(bxr.Material { color: math.Vec3.new(0.65, 0.03, 0.05) })
+    let floor = w.spawn(slab, red, math.Vec3.new(0.0, -0.05, 0.0))
+    w.set_name(floor, "floor")
+    let lamp = w.spawn(cube, red, CUBE)
+    w.set_name(lamp, "lamp")
+    let shade = w.spawn(cube, red, math.Vec3.new(0.0, 0.5, 0.0))
+    w.set_parent(shade, .Some(lamp))
+    w.set_name(shade, "shade")
+    let l = bxr.live.Live.new("[]")
+    l.begin(w)
+    let r = Room {
+        w, l, e: Editor.new(), input: Vec<f32>.filled(bxr.abi.IN_WORDS, 0.0), out: Vec<u32>.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec<f32>.filled(4096 * bxr.abi.INSTANCE_STRIDE, 0.0), draws: Vec<u32>.filled(256 * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec<u32>.filled(128 * bxr.abi.EVENT_STRIDE, 0), env: Vec<f32>.filled(128, 0.0)
+    }
+    r.input[bxr.abi.IN_DT] = 1.0 / 72.0
+    r.input[bxr.abi.IN_MODE] = mode.to_f32()
+    r.input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    r.put(bxr.abi.IN_HEAD, EYE, math.Quat.IDENTITY)
+    let view = cells(math.Mat4.from_translation(EYE.neg()))
+    let lens = cells(math.Mat4.perspective_rh_no(1.1, 1.0, 0.05, 200.0))
+    for i in 0..16u64 { r.input[bxr.abi.IN_VIEWS + i] = view[i]; r.input[bxr.abi.IN_VIEWS + 16 + i] = lens[i] }
+    for at in [L, R] {
+        r.input[at + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+        r.input[at + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    }
+    r.aim(L, math.Vec3.new(-0.3, 0.9, 0.0), math.Vec3.new(-4.0, 0.0, 3.0))
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), CUBE)
+    r
+}
+
+fn Room.put(mut r: Room, at: u64, p: math.Vec3, q: math.Quat) {
+    let all: [f32; 7] = [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+    for i in 0..7u64 { r.input[at + i] = all[i] }
+}
+
+fn Room.aim(mut r: Room, hand: u64, from: math.Vec3, to: math.Vec3) {
+    let q = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero())
+    r.put(hand + bxr.abi.HAND_GRIP, from, q)
+    r.put(hand + bxr.abi.HAND_AIM, from, q)
+}
+
+fn Room.trigger(mut r: Room, hand: u64, on: bool) {
+    r.input[hand + bxr.abi.HAND_BUTTONS] = if on { bxr.abi.BTN_TRIGGER.to_f32() } else { 0.0 }
+    r.input[hand + bxr.abi.HAND_TRIGGER] = if on { 1.0 } else { 0.0 }
+}
+
+/// As exports.blood has it.
+fn Room.run(mut r: Room, n: u64) {
+    for _ in 0..n {
+        let f = bxr.input.Frame.decode(r.input)
+        r.w.begin()
+        if r.e.lends() {
+            let g = r.e.lend(f)
+            if r.e.on() {
+                if r.e.settling() { r.play(g) }
+                r.e.step(mut r.l, mut r.w, f)
+                let (i, d) = room(r.inst.len(), r.draws.len())
+                r.w.finish(f, mut r.out, mut r.inst[0..i], mut r.draws[0..d], mut r.events, mut r.env)
+                if r.e.on() { r.e.draw(r.w, f, mut r.out, mut r.inst, mut r.draws, mut r.events) }
+                r.e.report(mut r.out)
+                continue
+            }
+            f = g
+        }
+        r.play(f)
+        r.w.finish(f, mut r.out, mut r.inst, mut r.draws, mut r.events, mut r.env)
+        r.e.report(mut r.out)
+    }
+}
+
+/// A world that draws a thing at the right hand, and leaves it there when the hand is lost.
+fn Room.play(mut r: Room, f: bxr.input.Frame) {
+    if r.w.find("glove") is .Some(g) { if f.hands[1].kind != bxr.abi.HAND_NONE { r.w.set_pos(g, f.hands[1].grip.pos) } }
+}
+
+fn Room.does(mut r: Room, what: str, arg: str) -> std.json.Value {
+    let request: [u8] = "{\"do\":\"$what\",\"arg\":\"$arg\"}"
+    let head = bxr.input.Pose { pos: EYE, rot: math.Quat.IDENTITY }
+    std.json.Value.parse_bytes(r.e.answer(mut r.l, mut r.w, head, request)) ?? std.json.Value.Null
+}
+
+fn begun(mode: u32) -> Room {
+    let r = enter(mode)
+    let _ = r.does("on", "")
+    r.run(40)
+    r
+}
+
+fn thing(r: Room, name: str) -> bxr.Entity { r.w.find(name) ?? bxr.Entity { slot: 999, gen: 0 } }
+fn at(r: Room, name: str) -> math.Vec3 { r.w.world_pos(thing(r, name)) }
+fn near(a: math.Vec3, b: math.Vec3) -> bool { a.distance(b) < 0.02 }
+fn note_of(v: std.json.Value) -> str { match v.get_view("note") { .Some(s) => s.as_str() ?? "", .None => "" } }
+
+fn Room.tap(mut r: Room, hand: u64) {
+    r.trigger(hand, true)
+    r.run(3)
+    r.trigger(hand, false)
+    r.run(3)
+}
+
+test "off, the editor leaves everything alone" {
+    let r = enter(bxr.abi.MODE_VR)
+    r.trigger(R, true)
+    r.run(10)
+    assert !r.e.lends()
+    assert r.out[bxr.abi.OUT_EDITING] & 1 == 0
+    assert r.out[bxr.abi.OUT_MESH_COUNT] == 2
+    let _ = r.does("delete", "")
+    let _ = r.does("color", "#00ff00")
+    assert r.l.count(r.w) == 0
+}
+
+test "a press chooses, a pull moves, and undo puts it back" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.trigger(R, true)
+    r.run(3)
+    assert r.e.chosen == .Some(thing(r, "lamp"))
+    assert near(at(r, "lamp"), CUBE)
+    // Swing the ray a little to the right.
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), CUBE.add(math.Vec3.new(1.0, 0.0, 0.0)))
+    r.run(30)
+    r.trigger(R, false)
+    r.run(3)
+    let moved = at(r, "lamp")
+    assert moved.x > 0.6 && moved.x < 1.1
+    // What hangs on it came along.
+    assert near(at(r, "shade").sub(moved), r.w.world_rot(thing(r, "lamp")).mul_vec3(math.Vec3.new(0.0, 0.5, 0.0)))
+    assert r.l.count(r.w) == 1
+    let _ = r.does("undo", "")
+    assert near(at(r, "lamp"), CUBE)
+    assert r.l.count(r.w) == 0
+}
+
+test "what it draws has a place of its own in the host's tables" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.tap(R)
+    let own = r.w.mesh_count().to_u32()
+    let seen: u64 = 0
+    for d in 0..r.out[bxr.abi.OUT_DRAWS].to_u64() {
+        let at = d * bxr.abi.DRAW_STRIDE
+        if r.draws[at + bxr.abi.DRAW_MESH] < own { continue }
+        seen += 1
+        let m = r.draws[at + bxr.abi.DRAW_MATERIAL].to_u64()
+        assert m >= FIRST && m < FIRST + MATERIALS
+        assert r.draws[at + bxr.abi.DRAW_MESH] < r.out[bxr.abi.OUT_MESH_COUNT]
+    }
+    // The palette and the corners around what is chosen, at least.
+    assert seen >= 3
+}
+
+test "what the world draws at a hand stays on it and isn't in the way" {
+    let r = enter(bxr.abi.MODE_VR)
+    let lamp = thing(r, "lamp")
+    let glove = r.w.spawn(r.w.mesh_of(lamp), r.w.material_of(lamp), math.Vec3.ZERO)
+    r.w.set_name(glove, "glove")
+    r.run(5)
+    let _ = r.does("on", "")
+    r.run(40)
+    assert r.e.worn.len() == 1
+    r.tap(R)
+    assert r.e.chosen == .Some(lamp)
+    r.aim(R, math.Vec3.new(0.5, 1.3, 0.1), CUBE)
+    r.run(2)
+    assert near(at(r, "glove"), math.Vec3.new(0.5, 1.3, 0.1))
+    let _ = r.does("off", "")
+    r.run(10)
+    assert near(at(r, "glove"), math.Vec3.new(0.5, 1.3, 0.1)) && r.l.count(r.w) == 0
+}
+
+test "a shaky press doesn't move anything" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.trigger(R, true)
+    r.run(3)
+    r.aim(R, math.Vec3.new(0.305, 1.205, 0.0), CUBE.add(math.Vec3.new(0.03, 0.0, 0.0)))
+    r.run(10)
+    r.trigger(R, false)
+    r.run(3)
+    assert at(r, "lamp") == CUBE && r.l.count(r.w) == 0
+}
+
+test "both hands make it bigger" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.aim(L, math.Vec3.new(-0.1, 1.2, 0.0), CUBE.add(math.Vec3.new(-3.0, 0.0, 0.0)))
+    r.run(20)
+    r.trigger(R, true)
+    r.run(4)
+    r.trigger(L, true)
+    r.run(4)
+    r.aim(L, math.Vec3.new(-0.5, 1.2, 0.0), CUBE.add(math.Vec3.new(-3.0, 0.0, 0.0)))
+    r.run(30)
+    r.trigger(L, false)
+    r.trigger(R, false)
+    r.run(4)
+    let s = r.w.scale(thing(r, "lamp")).x
+    assert s > 1.8 && s < 2.2
+}
+
+test "a second tap picks the part, and the part is what gets the colour" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), CUBE.add(math.Vec3.new(0.0, 0.5, 0.0)))
+    r.run(30)
+    r.tap(R)
+    assert r.e.chosen == .Some(thing(r, "lamp")) && r.e.part == .Some(thing(r, "shade"))
+    let _ = r.does("color", "#2463eb")
+    assert r.w.color(thing(r, "lamp")) == 0xffff_ffff
+    assert r.w.color(thing(r, "shade")) != 0xffff_ffff
+    r.tap(R)
+    assert r.e.chosen == .Some(thing(r, "shade"))
+    let _ = r.does("delete", "")
+    assert !r.w.shown(thing(r, "shade")) && r.w.shown(thing(r, "lamp"))
+}
+
+test "every finish, and a copy that carries its parts" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.tap(R)
+    for how in ["matte", "metal", "glowing", "wet"] {
+        let _ = r.does("finish", how)
+        let m = r.w.material_at(r.w.material_of(thing(r, "lamp")))
+        assert (m.metallic == 1.0) == (how == "metal")
+        assert (m.emissive != math.Vec3.ZERO) == (how == "glowing")
+        assert m.color.x > 0.6 && m.color.y < 0.1
+    }
+    // The part above still has the first one.
+    assert r.w.material_of(thing(r, "shade")).raw == 0
+    let before = r.w.count()
+    let _ = r.does("copy", "")
+    assert r.w.count() == before + 2
+    let made = r.e.chosen ?? thing(r, "lamp")
+    assert made != thing(r, "lamp") && r.w.world_pos(made).x > 0.1
+    assert r.e.family.len() == 2
+    let _ = r.does("undo", "")
+    assert r.w.count() == before
+}
+
+test "the floor under someone doesn't move but can be painted" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), math.Vec3.new(1.0, 0.0, -3.0))
+    r.run(30)
+    r.trigger(R, true)
+    r.run(3)
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), math.Vec3.new(3.0, 1.0, -3.0))
+    r.run(20)
+    r.trigger(R, false)
+    r.run(3)
+    assert at(r, "floor") == math.Vec3.new(0.0, -0.05, 0.0)
+    let before = r.w.count()
+    let _ = r.does("color", "#2463eb")
+    assert r.w.count() == before + 1 && r.l.count(r.w) == 1
+}
+
+test "the sky is chosen by pointing at nothing, and has its own controls" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), math.Vec3.new(0.0, 60.0, -9.0))
+    r.run(30)
+    r.tap(R)
+    assert r.e.sky
+    let _ = r.does("color", "#2463eb")
+    assert r.w.env.sky_horizon.z > r.w.env.sky_horizon.x
+    let _ = r.does("exposure", "1.25")
+    let _ = r.does("fog", "0.67")
+    assert r.w.env.fog_start > 0.0 && r.w.env.fog_end > r.w.env.fog_start
+    let _ = r.does("reset light", "")
+    assert r.w.env.exposure == 1.0 && r.w.env.fog_start == 0.0 && r.l.count(r.w) == 0
+}
+
+test "putting everything back takes two presses" {
+    let r = begun(bxr.abi.MODE_VR)
+    let _ = r.does("add", "sphere")
+    let _ = r.does("color", "#2463eb")
+    assert note_of(r.does("reset", "")).contains("once more")
+    assert r.l.count(r.w) == 1
+    let _ = r.does("reset", "")
+    assert r.l.count(r.w) == 0 && r.w.count() == 3
+}
+
+test "a mouse chooses with a click, drags along the floor and lifts with Shift" {
+    let r = begun(bxr.abi.MODE_FLAT)
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_X] = 0.0
+    // Down at the lamp, 0.1 m under the eye two metres off.
+    let lens = 1.0 / std.f32.tan(0.55)
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_Y] = -0.05 * lens
+    r.run(5)
+    r.trigger(R, true)
+    r.run(3)
+    assert r.e.chosen == .Some(thing(r, "lamp"))
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_X] = 0.5 * lens
+    r.run(5)
+    r.trigger(R, false)
+    r.run(3)
+    let there = at(r, "lamp")
+    assert there.x > 0.7 && (there.y - 1.5).abs() < 0.05
+    r.trigger(R, true)
+    r.run(3)
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_KEYS] = bxr.abi.KEY_SHIFT.to_f32()
+    r.input[bxr.abi.IN_DESKTOP + bxr.abi.DESK_Y] = 0.2 * lens
+    r.run(5)
+    r.trigger(R, false)
+    r.run(3)
+    assert at(r, "lamp").y > there.y + 0.3
+    let v = r.does("", "")
+    assert v.get_view("chosen") is .Some(_)
+}
+
+test "the press that closes it never reaches the world" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.trigger(R, true)
+    r.run(3)
+    let _ = r.does("off", "")
+    let f = bxr.input.Frame.decode(r.input)
+    assert !r.e.on() && r.e.lend(f).hands[1].buttons == 0
+    r.trigger(R, false)
+    r.run(5)
+    for _ in 0..5u64 { let _ = r.e.lend(bxr.input.Frame.decode(r.input)) }
+    r.trigger(R, true)
+    let g = r.e.lend(bxr.input.Frame.decode(r.input))
+    assert g.hands[1].buttons == bxr.abi.BTN_TRIGGER
+    // Its clock goes on from where it stopped.
+    assert r.e.held > 0.0
+}
+
+test "pointing and dragging allocate nothing" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.trigger(R, true)
+    r.run(20)
+    r.aim(R, math.Vec3.new(0.3, 1.2, 0.0), CUBE.add(math.Vec3.new(1.0, 0.0, 0.0)))
+    r.run(20)
+    let before = std.perf.heap_allocs()
+    r.run(60)
+    assert std.perf.heap_allocs() == before
+    r.trigger(R, false)
+    r.run(30)
+    let calm = std.perf.heap_allocs()
+    r.run(60)
+    assert std.perf.heap_allocs() == calm
+}
+
+test "words from the page that mean nothing do nothing" {
+    let r = begun(bxr.abi.MODE_VR)
+    r.tap(R)
+    for w in [("grow", "1e30"), ("grow", "0"), ("grow", "x"), ("turn", "NaN"), ("color", "red); drop"), ("finish", "gold"), ("add", "dragon"), ("fly", "9"), ("exposure", "2")] {
+        let _ = r.does(w.0, w.1)
+    }
+    assert r.l.count(r.w) == 0
+    let request: [u8] = "not json"
+    let head = bxr.input.Pose { pos: EYE, rot: math.Quat.IDENTITY }
+    assert r.e.answer(mut r.l, mut r.w, head, request).len() > 0
+}

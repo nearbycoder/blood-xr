@@ -16,6 +16,7 @@ for (const name of readdirSync(join(root, 'demos'))) {
   const page = join(root, 'demos', name, 'index.html');
   if (!existsSync(page)) continue;
   publish(name, join(out, 'dist', `${name}.wasm`));
+  publish(name, join(out, 'dist', `${name}.edit.wasm`), { edit: true });
   cpSync(join(root, 'demos', name), join(out, 'demos', name), { recursive: true, filter: (from) => !/\.(blood|mjs)$/.test(from) });
   const title = readFileSync(page, 'utf8').match(/<title>([^<]*)/)?.[1] ?? name;
   links.push(`<li><a href="demos/${name}/">${title}</a></li>`);

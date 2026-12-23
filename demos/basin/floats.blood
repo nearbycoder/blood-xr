@@ -1,0 +1,100 @@
+/// Things dropped into the pool. Two balls of ivory float on it, and one of bronze sinks.
+namespace basin
+
+pub const FLOATS: u64 = 3
+
+@derive(Copy)
+pub struct Float {
+    pub entity: bxr.Entity
+    pub pos: math.Vec3
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32
+    /// How heavy it is for its size, over the liquid.
+    pub dense: f32
+    /// Its place in the liquid's list of capsules.
+    stick: u64
+    pub hand: u64 = 2
+    pub grip: math.Vec3 = math.Vec3.ZERO
+    /// How much of it is under.
+    pub under: f32 = 0.0
+}
+
+pub fn make_floats(mut w: bxr.World, mut f: bxr.fluid.Fluid, look: Look) -> [Float; 3] {
+    let ball = w.mesh(bxr.geo.icosphere(1.0, 4))
+    let made: Vec<Float> = []
+    let names = ["ivory ball", "small ivory ball", "bronze ball"]
+    let sizes = [0.024f32, 0.018, 0.0165]
+    let places = [v3(0.13, 0.13, 0.08), v3(-0.11, 0.13, 0.13), v3(-0.15, 0.13, -0.03)]
+    for i in 0..FLOATS {
+        let e = w.spawn(ball, if i == 2 { look.brass } else { look.bone }, places[i])
+        w.set_scale(e, math.Vec3.splat(sizes[i]))
+        w.set_name(e, names[i])
+        f.capsules.push(bxr.fluid.Capsule.new(places[i], places[i], sizes[i]))
+        made.push(Float { entity: e, pos: places[i], radius: sizes[i], dense: if i == 2 { 7.0 } else { 0.34 }, stick: f.capsules.len() - 1 })
+    }
+    [made[0], made[1], made[2]]
+}
+
+/// Moves a ball on. `hands` are the sticks of both hands, which push it about.
+pub fn Float.step(mut b: Float, mut f: bxr.fluid.Fluid, hands: u64, want: Option<math.Vec3>, dt: f32) {
+    if want is .Some(to) {
+        let go = to.sub(b.pos).scale(std.f32.min(dt * 22.0, 1.0))
+        b.vel = go.scale(1.0 / dt)
+        b.pos = b.pos.add(go)
+    } else {
+        let s = f.sample(b.pos, b.radius + f.spec.spacing)
+        // The ball itself takes up room that the liquid can't.
+        let whole = (b.radius + f.spec.spacing) / f.spec.spacing
+        let own = b.radius / f.spec.spacing
+        let share = 1.0 - own * own * own / (whole * whole * whole)
+        b.under = std.f32.min(s.full / (share * 0.80), 1.0)
+        let lift = b.under / b.dense
+        b.vel.y -= 9.81 * dt * (1.0 - std.f32.min(lift, 2.6))
+        // Thick liquid drags a ball along with it.
+        let drag = std.f32.min(b.under * dt * (if b.dense > 1.0 { 5.0 } else { 11.0 }), 0.9)
+        b.vel = b.vel.lerp(s.velocity, drag)
+        b.pos = b.pos.add(b.vel.scale(dt))
+        let (d, n) = f.shells[0].distance(b.pos)
+        if d < b.radius {
+            b.pos = b.pos.add(n.scale(b.radius - d))
+            let into = b.vel.dot(n)
+            if into < 0.0 { b.vel = b.vel.sub(n.scale(into * 1.25)) }
+            b.vel = b.vel.scale(1.0 - std.f32.min(dt * 1.5, 1.0))
+        }
+        for k in 0..hands {
+            let c = f.capsules[k]
+            let ab = c.b.sub(c.a)
+            let t = std.f32.clamp(b.pos.sub(c.a).dot(ab) / std.f32.max(ab.dot(ab), 0.000001), 0.0, 1.0)
+            let off = b.pos.sub(c.a.add(ab.scale(t)))
+            let gap = off.length()
+            if gap >= b.radius + c.radius || gap < 0.0001 { continue }
+            let n = off.scale(1.0 / gap)
+            b.pos = b.pos.add(n.scale(b.radius + c.radius - gap))
+            let v = c.a.lerp(c.b, t).sub(c.was_a.lerp(c.was_b, t)).scale(1.0 / dt)
+            let into = b.vel.sub(v).dot(n)
+            if into < 0.0 { b.vel = b.vel.sub(n.scale(into * 1.1)) }
+        }
+        if b.vel.length() > 2.5 { b.vel = b.vel.normalize_or_zero().scale(2.5) }
+        // Off the edge, or lost: it drops back in from above.
+        if b.pos.y < -0.05 || b.pos.length() > 0.75 { b.pos = v3(0.02 * b.dense, 0.42, 0.10); b.vel = math.Vec3.ZERO }
+    }
+    f.capsules[b.stick].go(b.pos, b.pos)
+}
+
+/// Keeps two balls apart.
+pub fn part_balls(mut all: [Float; 3]) {
+    for i in 0..FLOATS { for k in i + 1..FLOATS {
+        let off = all[k].pos.sub(all[i].pos)
+        let d = off.length()
+        let room = all[i].radius + all[k].radius
+        if d >= room || d < 0.0001 { continue }
+        let n = off.scale(0.5 * (room - d) / d)
+        all[i].pos = all[i].pos.sub(n)
+        all[k].pos = all[k].pos.add(n)
+        let along = all[k].vel.sub(all[i].vel).dot(off.scale(1.0 / d))
+        if along < 0.0 {
+            all[i].vel = all[i].vel.add(off.scale(along * 0.5 / d))
+            all[k].vel = all[k].vel.sub(off.scale(along * 0.5 / d))
+        }
+    } }
+}

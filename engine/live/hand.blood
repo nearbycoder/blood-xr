@@ -1,0 +1,685 @@
+/// Changing things by hand: the "Change things" mode, which somebody has to switch on.
+///
+/// While it is on the world holds still, so nothing is played by accident, and the hands belong to
+/// the editor. In a headset there is a palette beside the hand that isn't pointing. A flat page has
+/// the mouse, and a bar of buttons that `host/edit` draws; both end in [`Editor.act`].
+///
+/// What is done here goes through the same operations an agent uses, so it is undone, saved and put
+/// back in the same way. The palette and the outlines live in a world of their own and are drawn after
+/// the real one, so no edit, snapshot or undo ever meets them.
+namespace bxr.live.hand
+
+/// Seconds the world runs on without hands before it holds still. By then it has let go of what was
+/// held and put away the hands it draws.
+const SETTLE: f32 = 0.45
+/// The first frames of that. Hands are empty, then somewhere else for a moment, then back, then gone. What
+/// went along is drawn at the hand by the world, as a glove or a blade is: not a thing to point at.
+const EMPTY: u64 = 5
+const AWAY: u64 = 7
+const BACK: u64 = 9
+/// Metres that hands go down, the left one and the right one.
+const DOWN: [f32; 2] = [30.0f32, 40.0]
+/// How far a hand has to go before a press becomes a drag, in metres and radians.
+const DEAD: f32 = 0.03
+const DEAD_TURN: f32 = 0.045
+/// Bigger than this is scenery, which moves only when it was chosen first.
+const BIG: f32 = 4.0
+/// Bigger than this has more than one surface to paint.
+const WALL: f32 = 2.0
+const FAR: f32 = 200.0
+/// Materials of the editor's own, in the host's table just below the companion's.
+const MATERIALS: u64 = 6
+const FIRST: u64 = bxr.abi.MAX_MATERIALS - bxr.live.panel.MATERIALS - MATERIALS
+/// Room in the host's buffers that the world leaves for the editor.
+const SPARE: u64 = 1200
+const SPARE_DRAWS: u64 = 40
+/// The host's mesh revisions with this bit are the editor's.
+const OURS: u32 = 0x8000_0000
+const FAMILY: u64 = 256
+
+pub struct Editor {
+    on: bool = false
+    /// Seconds until the world holds still.
+    wake: f32 = 0.0
+    /// Seconds of the world's own time that went by while it held still.
+    held: f32 = 0.0
+    /// Hands that still press what closed the editor. The world mustn't see that.
+    busy: bool = false
+    tracker: bxr.input.Tracker
+    /// Frames since it was opened.
+    age: u64 = 0
+    /// Where each of the world's things was before the hands went away, by its slot.
+    stood: Vec<math.Vec3> = []
+    worn: Vec<Worn> = []
+    eye: Eye
+    ui: bxr.World
+    palette: Palette
+    pens: bxr.live.panel.Pens
+    hover: bxr.live.panel.Pens
+    reach: [bxr.live.panel.Reach; 2] = [bxr.live.panel.Reach {}; 2]
+    turn: bxr.interact.Turn
+    walk: bxr.interact.Walk
+    /// The world walks the player itself on a flat page, so the editor has to while it rests.
+    walks: bool = false
+
+    /// The thing that is chosen, everything it carries, and the very part and point that were hit.
+    chosen: Option<bxr.Entity> = .None
+    family: Vec<bxr.Entity> = []
+    part: Option<bxr.Entity> = .None
+    /// The point, as the part itself has it, so that it goes along when the part moves.
+    spot: math.Vec3 = math.Vec3.ZERO
+    /// The sky and the light are chosen instead.
+    sky: bool = false
+    /// Colours and finishes go to everything of the same material.
+    alike: bool = false
+    /// "Put everything back" was pressed once, and waits for the second time.
+    sure: bool = false
+    drag: Drag = Drag {}
+    note: str = ""
+    rev: u32 = 1
+    epoch: u32 = 0
+    exposure: f32 = 0.0
+}
+
+/// A thing in hand.
+@derive(Copy)
+struct Drag {
+    on: bool = false
+    hand: u64 = 0
+    e: bxr.Entity = bxr.Entity { slot: 0, gen: 0 }
+    /// It was chosen before this press.
+    ready: bool = false
+    moving: bool = false
+    /// Held by the hand itself and not at the end of its ray.
+    touched: bool = false
+    /// The hand when it was pressed, and the thing as seen from the hand.
+    from: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    rel: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    away: f32 = 1.0
+    /// The other hand helps to resize: how far apart they were, and how big it was.
+    both: bool = false
+    span: f32 = 1.0
+    size: math.Vec3 = math.Vec3.ONE
+    was: Pose3 = Pose3 {}
+    /// The height a mouse slides it over.
+    level: f32 = 0.0
+}
+
+/// Something the world draws at a hand, and where on it.
+@derive(Copy)
+struct Worn { e: bxr.Entity, hand: u64, at: bxr.input.Pose }
+
+@derive(Copy)
+struct Pose3 { pos: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, scale: math.Vec3 = math.Vec3.ONE }
+
+pub fn Editor.new() -> Editor {
+    let ui = bxr.World.new()
+    ui.env.exposure = 1.0
+    let pens = bxr.live.panel.Pens.new(mut ui)
+    let palette = Palette.new(mut ui, pens.ink(ui))
+    assert ui.material_count() <= MATERIALS
+    let hover = pens.twin(mut ui)
+    pens.dye(mut ui, 0xff5a4d)
+    hover.dye(mut ui, 0xe8dcc4)
+    Editor {
+        tracker: bxr.input.Tracker.new(), eye: Eye.new(), ui, palette, pens, hover
+        turn: bxr.interact.Turn.new(), walk: bxr.interact.Walk.new()
+    }
+}
+
+pub fn Editor.on(e: Editor) -> bool { e.on }
+
+/// Whether the world still runs, without hands.
+pub fn Editor.settling(e: Editor) -> bool { e.wake > 0.0 }
+
+/// What the world gets instead of `f` while the editor has the hands, or right after it had them.
+/// Its time stands still while it does.
+pub fn Editor.lend(mut e: Editor, f: bxr.input.Frame) -> bxr.input.Frame {
+    let g = f
+    if e.busy {
+        e.tracker.update(f)
+        let down = false
+        for h in e.tracker.hands { if h.select.held || h.grab.held { down = true } }
+        if (f.desktop.buttons & 1) != 0 || f.pointers[0].active || f.pointers[1].active { down = true }
+        e.busy = down
+    }
+    if e.on && e.age <= BACK {
+        for i in 0..2u64 {
+            g.hands[i].buttons = 0
+            g.hands[i].trigger = 0.0
+            g.hands[i].squeeze = 0.0
+            if e.age > EMPTY && e.age <= AWAY { lower(mut g, i) }
+        }
+        g.desktop.buttons = 0
+        g.desktop.keys = 0
+        g.pointers = [bxr.input.Pointer {}; 2]
+    } else if e.on || e.busy {
+        for i in 0..2u64 {
+            g.hands[i].kind = bxr.abi.HAND_NONE
+            g.hands[i].tracked = 0
+            g.hands[i].buttons = 0
+            g.pointers[i].active = false
+        }
+        g.desktop.buttons = 0
+        g.desktop.keys = 0
+        g.desktop.move_x = 0.0
+        g.desktop.move_z = 0.0
+    }
+    if e.on && e.wake <= 0.0 { e.held += f.dt }
+    g.time = f.time - e.held
+    g
+}
+
+fn lower(mut g: bxr.input.Frame, i: u64) {
+    g.hands[i].grip.pos.y -= DOWN[i]
+    g.hands[i].aim.pos.y -= DOWN[i]
+    for j in 0..bxr.abi.JOINT_COUNT { g.joint_words[(i * bxr.abi.JOINT_COUNT + j) * bxr.abi.JOINT_STRIDE + 1] -= DOWN[i] }
+}
+
+/// Finds out what the world draws at the hands, by whether it follows them.
+fn Editor.watch(mut e: Editor, w: bxr.World, f: bxr.input.Frame) {
+    if e.age == EMPTY {
+        e.stood.clear()
+        for i in 0..w.slots() { e.stood.push(if w.entity_at(i) is .Some(o) { w.world_pos(o) } else { math.Vec3.ZERO }) }
+    }
+    if e.age != AWAY { return }
+    for i in 0..std.num.min(w.slots(), e.stood.len()) {
+        let .Some(o) = w.entity_at(i) else { continue }
+        let went = e.stood[i].y - w.world_pos(o).y
+        for h in 0..2u64 {
+            if (went - DOWN[h]).abs() > 1.5 || f.hands[h].kind == bxr.abi.HAND_NONE { continue }
+            // One that hangs on another that follows comes along anyway.
+            if w.parent_of(o) is .Some(up) { if wears(e.worn, w, up) { continue } }
+            let from = f.hands[h].grip
+            from.pos.y -= DOWN[h]
+            e.worn.push(Worn { e: o, hand: h, at: from.relative(bxr.input.Pose { pos: w.world_pos(o), rot: w.world_rot(o) }) })
+        }
+    }
+}
+
+/// Whether something, or what it hangs on, is drawn at a hand.
+fn wears(worn: [Worn], w: bxr.World, o: bxr.Entity) -> bool {
+    if worn.len == 0 { return false }
+    let at = o
+    for _ in 0..64u64 {
+        for k in worn { if k.e == at { return true } }
+        at = w.parent_of(at) ?? return false
+    }
+    false
+}
+
+/// Whether [`Editor.lend`] has anything to do.
+pub fn Editor.lends(e: Editor) -> bool { e.on || e.busy || e.held > 0.0 }
+
+fn Editor.say(mut e: Editor, text: str) {
+    e.note = text.clone()
+    e.palette.tell(mut e.ui, text)
+    e.changed()
+}
+
+@overflow(wrap)
+fn Editor.changed(mut e: Editor) { e.rev += 1 }
+
+fn Editor.open(mut e: Editor, w: bxr.World) {
+    if e.on { return }
+    if w.material_count() > FIRST {
+        e.note = "This world uses every material there is room for, so it can't be changed by hand."
+        e.changed()
+        return
+    }
+    e.on = true
+    e.wake = SETTLE
+    e.age = 0
+    e.worn.clear()
+    e.epoch += 1
+    e.exposure = 0.0
+    e.reach = [bxr.live.panel.Reach {}; 2]
+    e.unchoose()
+    e.palette.open(mut e.ui)
+    e.say(HELP)
+}
+
+const HELP: str = "Point at anything and press to choose it. Hold to move it."
+
+fn Editor.close(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World) {
+    if !e.on { return }
+    e.let_go(mut l, mut w)
+    e.unchoose()
+    e.on = false
+    e.wake = 0.0
+    e.busy = true
+    e.note = ""
+    e.changed()
+}
+
+// ── A frame ────────────────────────────────────────────────────────────────────────────────────
+
+/// One frame of the editor, instead of the world's own.
+pub fn Editor.step(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = std.f32.clamp(f.dt, 0.0, 0.1)
+    // However slowly it runs, all of that has to happen before the world holds still.
+    e.wake = std.f32.max(e.wake - dt, if e.age <= BACK { 0.01 } else { 0.0 })
+    if e.age <= BACK { e.watch(w, f) }
+    e.age += 1
+    if e.age > BACK {
+        for k in e.worn {
+            if w.alive(k.e) && f.hands[k.hand].kind != bxr.abi.HAND_NONE { place(mut w, k.e, f.hands[k.hand].grip.compose(k.at)) }
+        }
+    }
+    e.ui.begin()
+    e.tracker.update(f)
+    if e.chosen is .Some(c) { if !w.alive(c) || !bxr.live.visible(w, c) { e.unchoose() } }
+    if f.mode == bxr.abi.MODE_FLAT { e.mouse(mut l, mut w, f) } else { e.hands(mut l, mut w, f, dt) }
+    e.go(mut w, f, dt)
+    let on: [f32; 11] = [0.0; 11]
+    if e.chosen is .Some(_) { on = e.outline(w) }
+    e.pens.mark(mut e.ui, f.head, on, dt)
+}
+
+/// Sticks still walk and turn, except the one of a hand that holds something.
+fn Editor.go(mut e: Editor, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    if e.wake > 0.0 { e.walks = w.walking; return }
+    if e.walks { w.walks() }
+    let left = e.tracker.hands[0].stick
+    let right = e.tracker.hands[1].stick
+    if f.mode == bxr.abi.MODE_FLAT && !e.walks { left = math.Vec2.ZERO }
+    if e.drag.on && f.mode != bxr.abi.MODE_FLAT { if e.drag.hand == 0 { left = math.Vec2.ZERO } else { right = math.Vec2.ZERO } }
+    let _ = e.walk.step(mut w.rig, left, f.head, dt)
+    let _ = e.turn.step(mut w.rig, right.x, f.head.pos, dt)
+}
+
+fn Editor.hands(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    let seen: Option<Seen> = .None
+    if !e.drag.on { e.palette.stand(f, e.tracker, e.reach, dt) }
+    for i in 0..2u64 {
+        let h = e.tracker.hands[i]
+        if e.drag.on && (e.drag.hand == i || e.drag.both) { e.show_hand(f, h, i, f.head.pos); continue }
+        let tip = bxr.ui.fingertip(f, h, i)
+        let event: Option<bxr.ui.Event> = if e.drag.on { e.reach[i].caught = false; .None } else { e.palette.feed(mut e.reach[i], h, tip, i) }
+        if e.reach[i].caught {
+            e.pens.hand(mut e.ui, f, h, e.reach[i], i)
+            if event is .Some(it) { e.pressed(mut l, mut w, f.head, it, i.to_u32()) }
+            if !e.on { return }
+            continue
+        }
+        if !h.live { e.show_hand(f, h, i, h.aim.pos); continue }
+        let s = e.eye.look(w, e.worn, h.aim.pos, h.aim.forward(), .Some(h.pinch_point))
+        // A ray into the sky would be a beam across the view.
+        e.show_hand(f, h, i, h.aim.pos.add(h.aim.forward().scale(if s.found { std.f32.min(s.away, 60.0) } else { 0.8 })))
+        if s.found { seen = .Some(s) }
+        let down = h.select.down || h.grab.down
+        if !down { continue }
+        if e.drag.on { e.join(w, i); continue }
+        let pose = if s.touched { h.grip } else { h.aim }
+        e.press(w, s, pose, i, f.head.pos)
+        e.ui.haptic(i.to_u32(), 0.4, 18.0)
+    }
+    if e.drag.on {
+        let h = e.tracker.hands[e.drag.hand]
+        let pose = if e.drag.touched { h.grip } else { h.aim }
+        if !(h.live && (h.select.held || h.grab.held)) { e.let_go(mut l, mut w); return }
+        if e.drag.moving && !e.drag.touched {
+            // The stick reels it in and out, and turns it.
+            e.drag.rel.pos.z = std.f32.min(e.drag.rel.pos.z + h.stick.y * dt * std.f32.max(e.drag.away, 1.0) * 1.5, -0.15)
+            e.drag.rel.rot = math.Quat.from_rotation_y(h.stick.x * dt * 2.5).mul(e.drag.rel.rot).normalize_or_identity()
+        }
+        e.carry(mut w, pose)
+        if e.drag.both { e.resize(mut w) }
+        return
+    }
+    e.point_out(w, f.head, seen, dt)
+}
+
+/// A ray and a dot while the hand points at the world.
+fn Editor.show_hand(mut e: Editor, f: bxr.input.Frame, h: bxr.input.HandState, i: u64, at: math.Vec3) {
+    e.pens.hand(mut e.ui, f, h, bxr.live.panel.Reach { caught: h.live, poking: false, at, busy: false, trigger: false }, i)
+}
+
+/// Corners around what a press would choose.
+fn Editor.point_out(mut e: Editor, w: bxr.World, head: bxr.input.Pose, seen: Option<Seen>, dt: f32) {
+    let m: [f32; 11] = [0.0; 11]
+    if seen is .Some(s) {
+        let root = top_of(w, s.e)
+        if e.chosen != .Some(root) && !e.family.contains(s.e) { m = box_of(w, s.e) }
+    }
+    e.hover.mark(mut e.ui, head, m, dt)
+}
+
+fn Editor.mouse(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, f: bxr.input.Frame) {
+    let lens = f.views[0].proj
+    let at = f.desktop.cursor
+    let dir = if lens.x_axis.x == 0.0 || lens.y_axis.y == 0.0 { f.head.forward() } else {
+        f.head.rot.mul_vec3(math.Vec3.new(at.x / lens.x_axis.x, at.y / lens.y_axis.y, -1.0)).normalize_or_zero()
+    }
+    let b = e.tracker.hands[1].select
+    if e.drag.on {
+        if !b.held { e.let_go(mut l, mut w); return }
+        e.slide(mut w, f, dir)
+        return
+    }
+    let s = e.eye.look(w, e.worn, f.head.pos, dir, .None)
+    if b.down {
+        e.press(w, s, bxr.input.Pose { pos: f.head.pos, rot: bxr.input.look_along(dir) }, 1, f.head.pos)
+        return
+    }
+    e.point_out(w, f.head, if s.found { .Some(s) } else { .None }, f.dt)
+}
+
+// ── Choosing ───────────────────────────────────────────────────────────────────────────────────
+
+/// The thing at the top of what this hangs on.
+fn top_of(w: bxr.World, e: bxr.Entity) -> bxr.Entity {
+    let at = e
+    for _ in 0..64u64 { at = w.parent_of(at) ?? return at }
+    at
+}
+
+fn Editor.unchoose(mut e: Editor) {
+    e.chosen = .None
+    e.part = .None
+    e.sky = false
+    e.family.clear()
+    e.drag = Drag {}
+}
+
+fn Editor.choose(mut e: Editor, w: bxr.World, it: bxr.Entity, part: bxr.Entity) {
+    e.sky = false
+    e.chosen = .Some(it)
+    e.part = .Some(part)
+    e.family.clear()
+    e.family.push(it)
+    let k: u64 = 0
+    // Things that carry nothing, which is most, are left alone at once.
+    while k < e.family.len() && e.family.len() < FAMILY {
+        for i in 0..w.slots() {
+            let .Some(c) = w.entity_at(i) else { continue }
+            if w.parent_of(c) == .Some(e.family[k]) && e.family.len() < FAMILY { e.family.push(c) }
+        }
+        k += 1
+    }
+    e.palette.name(mut e.ui, title(w, it, part), false)
+    e.changed()
+}
+
+fn title(w: bxr.World, it: bxr.Entity, part: bxr.Entity) -> str {
+    let name = w.name(it)
+    if name.is_empty() { name = w.mesh_name(w.mesh_of(it)) }
+    if name.starts_with("shape ") { name = name[6..name.len()].clone() }
+    if name.starts_with("what is left of ") { name = name[16..name.len()].clone() }
+    if name.is_empty() || name.starts_with("mesh:") { name = "This thing" }
+    if part != it { "$name, one part of it" } else { name }
+}
+
+/// How long its longest side is.
+fn extent(w: bxr.World, e: bxr.Entity) -> f32 {
+    let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+    let s = hi.sub(lo).mul(w.world_scale(e)).abs()
+    std.f32.max(s.x, std.f32.max(s.y, s.z))
+}
+
+fn surrounds(w: bxr.World, e: bxr.Entity, p: math.Vec3) -> bool {
+    let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+    bxr.live.within(local(w, e, p), lo, hi)
+}
+
+fn local(w: bxr.World, e: bxr.Entity, p: math.Vec3) -> math.Vec3 {
+    bxr.live.over(w.world_rot(e).conjugate().mul_vec3(p.sub(w.world_pos(e))), w.world_scale(e))
+}
+
+fn outward(w: bxr.World, e: bxr.Entity, p: math.Vec3) -> math.Vec3 {
+    w.world_pos(e).add(w.world_rot(e).mul_vec3(p.mul(w.world_scale(e))))
+}
+
+fn Editor.press(mut e: Editor, w: bxr.World, s: Seen, hand: bxr.input.Pose, i: u64, head: math.Vec3) {
+    if !s.found {
+        e.unchoose()
+        e.sky = true
+        e.palette.name(mut e.ui, "Sky and light", true)
+        e.say("Pick a colour for the sky, or change the light and the fog.")
+        return
+    }
+    if w.material_at(w.material_of(s.e)).shade == bxr.abi.SHADE_TEXT {
+        e.unchoose()
+        e.say("Writing belongs to the world and can't be changed by hand.")
+        return
+    }
+    let root = top_of(w, s.e)
+    let ready = e.family.contains(s.e) && e.chosen is .Some(_)
+    let it = if ready { e.chosen ?? root } else { root }
+    e.choose(w, it, s.e)
+    e.spot = local(w, s.e, s.point)
+    let pose = bxr.input.Pose { pos: w.world_pos(it), rot: w.world_rot(it) }
+    e.drag = Drag {
+        on: true, hand: i, e: it, ready, moving: false, touched: s.touched, from: hand, rel: hand.relative(pose)
+        away: s.away, both: false, span: 1.0, size: w.scale(it)
+        was: Pose3 { pos: w.pos(it), rot: w.rot(it), scale: w.scale(it) }
+        level: s.point.y
+    }
+    if surrounds(w, it, head) {
+        // Nobody means to pull the room they are in out from under themselves.
+        e.drag.on = false
+        e.say("You are inside this, so it stays where it is. Its surfaces can be painted.")
+    } else {
+        e.say(if extent(w, it) > BIG && !ready { "This is big. Press again and hold to move it." } else { HELP })
+    }
+    e.ui.sound(bxr.abi.SND_CLICK, s.point, 0.5, 1.0)
+}
+
+/// Another tap on something chosen picks the part of it that was hit, and one more goes back.
+fn Editor.tap(mut e: Editor, w: bxr.World) {
+    if !e.drag.ready { return }
+    let .Some(part) = e.part else { return }
+    let .Some(it) = e.chosen else { return }
+    let root = top_of(w, part)
+    if part == root { return }
+    let spot = e.spot
+    if it == root { e.choose(w, part, part) } else { e.choose(w, root, part) }
+    e.spot = spot
+}
+
+// ── Moving ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Puts something at a place in the world, whatever it hangs on.
+fn place(mut w: bxr.World, e: bxr.Entity, p: bxr.input.Pose) {
+    let pos = p.pos
+    let rot = p.rot
+    if w.parent_of(e) is .Some(up) {
+        let s = w.world_scale(up)
+        let back = w.world_rot(up).conjugate()
+        pos = bxr.live.over(back.mul_vec3(pos.sub(w.world_pos(up))), s)
+        rot = back.mul(rot).normalize_or_identity()
+    }
+    w.set_pos(e, pos)
+    w.set_rot(e, rot)
+}
+
+fn Editor.stuck(e: Editor, w: bxr.World) -> bool { !e.drag.ready && extent(w, e.drag.e) > BIG }
+
+fn Editor.carry(mut e: Editor, mut w: bxr.World, hand: bxr.input.Pose) {
+    if !e.drag.moving {
+        let turned = std.f32.acos(std.f32.clamp(hand.forward().dot(e.drag.from.forward()), -1.0, 1.0))
+        if hand.pos.distance(e.drag.from.pos) < DEAD && turned < DEAD_TURN || e.stuck(w) { return }
+        // From the edge of the slack, so that it neither jumps by it nor loses a quick start.
+        let far = std.f32.max(hand.pos.distance(e.drag.from.pos) / DEAD, turned / DEAD_TURN)
+        let k = 1.0 / std.f32.max(far, 1.0)
+        let edge = bxr.input.Pose { pos: e.drag.from.pos.lerp(hand.pos, k), rot: e.drag.from.rot.slerp(hand.rot, k) }
+        e.drag.rel = edge.relative(bxr.input.Pose { pos: w.world_pos(e.drag.e), rot: w.world_rot(e.drag.e) })
+        e.drag.moving = true
+        e.ui.sound(bxr.abi.SND_GRAB, w.world_pos(e.drag.e), 0.6, 1.0)
+    }
+    place(mut w, e.drag.e, hand.compose(e.drag.rel))
+}
+
+/// The second hand takes hold as well.
+fn Editor.join(mut e: Editor, w: bxr.World, i: u64) {
+    if i == e.drag.hand || e.stuck(w) { return }
+    e.drag.both = true
+    e.drag.moving = true
+    e.drag.span = std.f32.max(e.apart(), 0.05)
+    e.drag.size = w.scale(e.drag.e)
+    e.say("Hands apart is bigger, together is smaller.")
+}
+
+fn Editor.apart(e: Editor) -> f32 { e.tracker.hands[0].grip.pos.distance(e.tracker.hands[1].grip.pos) }
+
+fn Editor.resize(mut e: Editor, mut w: bxr.World) {
+    let h = e.tracker.hands[bxr.input.other_hand(e.drag.hand)]
+    if !(h.live && (h.select.held || h.grab.held)) { e.drag.both = false; return }
+    let k = std.f32.clamp(e.apart() / e.drag.span, 0.05, 20.0)
+    w.set_scale(e.drag.e, e.drag.size.scale(k))
+}
+
+/// Drags with a mouse or a finger. Something below the eye slides over the level it is on; with Shift,
+/// or against the sky, it goes up and down as well.
+fn Editor.slide(mut e: Editor, mut w: bxr.World, f: bxr.input.Frame, dir: math.Vec3) {
+    let from = e.drag.from.forward()
+    if !e.drag.moving {
+        if dir.dot(from) > 0.99995 || e.stuck(w) { return }
+        e.drag.moving = true
+        e.ui.sound(bxr.abi.SND_GRAB, w.world_pos(e.drag.e), 0.6, 1.0)
+        e.drag.rel.pos = w.world_pos(e.drag.e).sub(f.head.pos.add(from.scale(e.drag.away)))
+    }
+    if f.desktop.wheel != 0.0 { e.drag.away = std.f32.clamp(e.drag.away * std.f32.exp(f.desktop.wheel * 0.08), 0.2, FAR) }
+    let up = (f.desktop.keys & bxr.abi.KEY_SHIFT) != 0
+    let to = f.head.pos.add(dir.scale(e.drag.away))
+    let drop = e.drag.level - f.head.pos.y
+    if !up && drop < -0.1 && dir.y < -0.08 && from.y < -0.08 {
+        let away = drop / dir.y
+        if away < 60.0 { to = f.head.pos.add(dir.scale(away)); e.drag.away = away }
+    } else {
+        // The next level drag starts from here.
+        e.drag.level = to.y
+    }
+    place(mut w, e.drag.e, bxr.input.Pose { pos: to.add(e.drag.rel.pos), rot: w.world_rot(e.drag.e) })
+}
+
+/// The end of a press: a tap, or a move that becomes one step of undo.
+fn Editor.let_go(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World) {
+    if !e.drag.on { return }
+    let d = e.drag
+    e.drag.on = false
+    if !w.alive(d.e) { return }
+    if !d.moving { e.tap(w); return }
+    let after = bxr.live.look(w, d.e)
+    let before = after.clone()
+    before.pos = d.was.pos
+    before.rot = d.was.rot
+    before.scale = d.was.scale
+    let step = bxr.live.Step { label: "by hand", changes: [] }
+    step.changes.push(bxr.live.Change.Edited { e: d.e, before, after })
+    l.remember(mut w, move step)
+    e.ui.sound(bxr.abi.SND_DROP, w.world_pos(d.e), 0.5, 1.0)
+    e.changed()
+}
+
+// ── Outlines ───────────────────────────────────────────────────────────────────────────────────
+
+/// The box around one thing, as `Pens.mark` wants it.
+fn box_of(w: bxr.World, e: bxr.Entity) -> [f32; 11] {
+    let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+    let q = w.world_rot(e)
+    let s = w.world_scale(e)
+    let c = w.world_pos(e).add(q.mul_vec3(lo.add(hi).scale(0.5).mul(s)))
+    let h = hi.sub(lo).mul(s).abs().scale(0.5)
+    [1.0f32, c.x, c.y, c.z, h.x, h.y, h.z, q.x, q.y, q.z, q.w]
+}
+
+fn Editor.outline(e: Editor, w: bxr.World) -> [f32; 11] {
+    let .Some(it) = e.chosen else { return [0.0; 11] }
+    if e.family.len() < 2 { return box_of(w, it) }
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    for m in e.family {
+        if !w.alive(m) { continue }
+        let b = box_of(w, m)
+        let q = math.Quat.from_xyzw(b[7], b[8], b[9], b[10])
+        let c = math.Vec3.new(b[1], b[2], b[3])
+        let r = q.mul_vec3(math.Vec3.X).abs().scale(b[4]).add(q.mul_vec3(math.Vec3.Y).abs().scale(b[5])).add(q.mul_vec3(math.Vec3.Z).abs().scale(b[6]))
+        lo = lo.min(c.sub(r))
+        hi = hi.max(c.add(r))
+    }
+    let c = lo.add(hi).scale(0.5)
+    let h = hi.sub(lo).scale(0.5)
+    [1.0f32, c.x, c.y, c.z, h.x, h.y, h.z, 0.0, 0.0, 0.0, 1.0]
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+/// How much of the host's instances and draws the world may use while the editor is on.
+pub fn room(inst: u64, draws: u64) -> (u64, u64) {
+    (inst - SPARE * bxr.abi.INSTANCE_STRIDE, draws - SPARE_DRAWS * bxr.abi.DRAW_STRIDE)
+}
+
+/// Adds the palette and the outlines after what the world has drawn.
+pub fn Editor.draw(
+    mut e: Editor, w: bxr.World, f: bxr.input.Frame,
+    mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32],
+) {
+    e.palette.update(mut e.ui, std.f32.clamp(f.dt, 0.0, 0.1), f.blend, f.mode != bxr.abi.MODE_FLAT && e.wake <= 0.0)
+    let n = out[bxr.abi.OUT_INSTANCES].to_u64()
+    let d = out[bxr.abi.OUT_DRAWS].to_u64()
+    let v = out[bxr.abi.OUT_EVENTS].to_u64()
+    let head: [u32; 32] = [0; 32]
+    let env: [f32; 128] = [0.0; 128]
+    let i1 = inst.len()
+    let d1 = draws.len()
+    let v1 = events.len()
+    e.ui.finish(
+        f, mut head, mut inst[n * bxr.abi.INSTANCE_STRIDE..i1], mut draws[d * bxr.abi.DRAW_STRIDE..d1]
+        mut events[v * bxr.abi.EVENT_STRIDE..v1], mut env,
+    )
+    let base = w.mesh_count().to_u32()
+    let calls = head[bxr.abi.OUT_DRAWS].to_u64()
+    for i in 0..calls {
+        let at = (d + i) * bxr.abi.DRAW_STRIDE
+        draws[at + bxr.abi.DRAW_MESH] = draws[at + bxr.abi.DRAW_MESH] + base
+        draws[at + bxr.abi.DRAW_MATERIAL] = draws[at + bxr.abi.DRAW_MATERIAL] + FIRST.to_u32()
+        draws[at + bxr.abi.DRAW_FIRST] = draws[at + bxr.abi.DRAW_FIRST] + n.to_u32()
+    }
+    out[bxr.abi.OUT_DRAWS] = (d + calls).to_u32()
+    out[bxr.abi.OUT_INSTANCES] = n.to_u32() + head[bxr.abi.OUT_INSTANCES]
+    out[bxr.abi.OUT_EVENTS] = v.to_u32() + head[bxr.abi.OUT_EVENTS]
+    out[bxr.abi.OUT_MESH_COUNT] = base + e.ui.mesh_count().to_u32()
+    // The screen's own colours are made for one brightness of the world.
+    let now = std.f32.max(w.env.exposure, 0.001)
+    if (now - e.exposure).abs() > e.exposure * 0.01 { e.exposure = now; e.epoch += 1 }
+    out[bxr.abi.OUT_MATERIAL_COUNT] = (FIRST + MATERIALS).to_u32()
+}
+
+/// Keeps the host's copies right as the editor comes and goes. Call each frame, last.
+@overflow(wrap)
+pub fn Editor.report(e: Editor, mut out: [u32]) {
+    let come = e.epoch * 0x10_0000 + if e.on { 0x8_0000u32 } else { 0u32 }
+    out[bxr.abi.OUT_MESH_REV] = out[bxr.abi.OUT_MESH_REV] + come
+    out[bxr.abi.OUT_MATERIAL_REV] = out[bxr.abi.OUT_MATERIAL_REV] + come
+    out[bxr.abi.OUT_EDITING] = e.rev << 1 | if e.on { 1u32 } else { 0u32 }
+}
+
+/// Answers for a mesh after the world's own. False if it isn't one of the editor's.
+pub fn Editor.mesh_info(e: Editor, w: bxr.World, id: u32, mut out: [u32]) -> bool {
+    let first = w.mesh_count().to_u32()
+    if !e.on || id < first { return false }
+    e.ui.mesh_info(id - first, mut out)
+    out[2] = out[2] | OURS
+    true
+}
+
+pub fn Editor.copy_mesh(e: Editor, w: bxr.World, id: u32, mut verts: [f32], mut indices: [u32]) -> bool {
+    let first = w.mesh_count().to_u32()
+    if !e.on || id < first { return false }
+    e.ui.copy_mesh(id - first, mut verts, mut indices)
+    true
+}
+
+/// Adds the editor's materials to the table, in places of their own.
+pub fn Editor.copy_materials(e: Editor, w: bxr.World, mut out: [f32]) {
+    if !e.on { return }
+    let at = FIRST * bxr.abi.MATERIAL_STRIDE
+    for i in w.material_count() * bxr.abi.MATERIAL_STRIDE..at { out[i] = 0.0 }
+    e.ui.copy_materials(mut out[at..at + MATERIALS * bxr.abi.MATERIAL_STRIDE])
+    let k = 1.0 / std.f32.max(w.env.exposure, 0.001)
+    for m in 0..MATERIALS { for c in 0..3u64 {
+        let i = at + m * bxr.abi.MATERIAL_STRIDE + bxr.abi.MAT_COLOR + c
+        out[i] = out[i] * k
+    } }
+}

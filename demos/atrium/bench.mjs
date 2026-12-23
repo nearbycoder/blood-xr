@@ -8,15 +8,15 @@ const files = process.argv.slice(2);
 if (!files.length) files.push('dist/atrium.publish.wasm');
 // Where a headset's wearer is, measured from the middle of the building, and which way they face.
 const PLACES = {
-  court: [0, 4.6, 0], engine: [-7.9, -3.1, Math.PI / 2], frame: [-7.4, 3.1, Math.PI / 2],
-  workshop: [7.9, -3.1, -Math.PI / 2], headsets: [7.9, 3.1, -Math.PI / 2],
+  court: [0, 4.8, 0], arches: [0, -6, Math.PI / 2], engine: [-4.55, -16, 0], frame: [-7.4, 3.1, Math.PI / 2],
+  workshop: [4.55, -16, 0], headsets: [7.9, 3.1, -Math.PI / 2],
 };
 
-/** A headset that looks level from a place. The visitor starts at z = 4.6, so that comes off. */
+/** A headset that looks level from a place. The visitor starts at z = 4.8, so that comes off. */
 function look(input, [x, z, yaw]) {
   const s = Math.sin(yaw);
   const c = Math.cos(yaw);
-  const at = [x, 1.6, z - 4.6];
+  const at = [x, 1.6, z - 4.8];
   input.set([...at, 0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)], abi.IN_HEAD);
   for (let i = 0; i < 2; i++) {
     const eye = i ? 0.032 : -0.032;
