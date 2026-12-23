@@ -1,0 +1,457 @@
+/// Puts the drawing on screen. Every node is one instance of a tube, bent and tapered by the vertex
+/// shader, so vessels are smooth at any angle and a heartbeat can widen them a piece at a time.
+namespace capillary
+
+const CAPS: u64 = 2048
+const CELLS_OF_BLOOD: u64 = 420
+/// Tubes, from close to far, then coral's and bone's own shapes, then the end cap.
+const FINE: u32 = 0
+const PLAIN: u32 = 1
+const COARSE: u32 = 2
+const KNOTTED: u32 = 3
+const JOINTED: u32 = 4
+const BUD: u32 = 5
+/// A twig too thin to show its corners.
+const THREAD: u32 = 6
+const SHAPES: u64 = 7
+/// Marks a slot nobody has dressed yet.
+const BARE: u8 = 255
+
+@derive(Copy)
+struct Drop { node: u32, gen: u32, s: f32, pace: f32, size: f32 }
+
+pub struct Flesh {
+    tubes: bxr.Batch
+    caps: bxr.Batch
+    petals: bxr.Batch
+    hearts: bxr.Batch
+    blood: bxr.Batch
+    /// What each slot is wearing: shape times 4, plus the material.
+    worn: Vec<u8>
+    cap_worn: Vec<u8>
+    petal_worn: Vec<u8>
+    now: Vec<f32>
+    swell: Vec<f32>
+    /// Its arc changed this frame.
+    fresh: Vec<bool>
+    drops: Vec<Drop>
+    pub meshes: Vec<bxr.MeshId>
+    flowers: Vec<bxr.MeshId>
+    pub mats: Vec<bxr.MaterialId>
+    pub petal: bxr.MaterialId
+    pub glow: bxr.MaterialId
+    /// One heartbeat, sampled.
+    wave: Vec<f32>
+    /// Where the drawing was last frame.
+    was: bxr.input.Pose
+    was_scale: f32
+    turn: u64
+    /// More than 1 draws thick vessels with fewer triangles. Follows how much there is.
+    thrift: f32
+    pub triangles: f32
+    petal_triangles: f32
+    shown: u64
+}
+
+/// Seconds between heartbeats.
+pub const BEAT: f32 = 1.18
+/// How fast a pulse runs along a vessel, in metres per second.
+const PULSE_SPEED: f32 = 0.85
+
+/// Flesh as light sees it: dark where it is thick, bright where it is thin. `color` is the thin end.
+pub fn tissue(kind: u32) -> bxr.Material {
+    let m = bxr.Material { flags: bxr.abi.MATF_TUBE, roughness: 0.2 }
+    if kind == ARTERY { m.color = math.Vec3.new(0.86, 0.030, 0.018); m.emissive = math.Vec3.new(0.035, 0.0, 0.0) }
+    if kind == VEIN { m.color = math.Vec3.new(0.36, 0.012, 0.040); m.emissive = math.Vec3.new(0.010, 0.0, 0.002); m.roughness = 0.16 }
+    if kind == CORAL { m.color = math.Vec3.new(1.0, 0.25, 0.14); m.roughness = 0.42; m.emissive = math.Vec3.new(0.03, 0.004, 0.0) }
+    if kind == BONE { m.color = math.Vec3.new(0.90, 0.78, 0.58); m.roughness = 0.46 }
+    m
+}
+
+fn Flesh.new(mut w: bxr.World) -> Flesh {
+    let mats: Vec<bxr.MaterialId> = []
+    let names = ["artery", "vein", "coral", "bone"]
+    for k in 0..KINDS {
+        let id = w.material(tissue(k.to_u32()))
+        w.name_material(id, names[k])
+        mats.push(id)
+    }
+    let meshes: Vec<bxr.MeshId> = []
+    meshes.push(w.mesh(tube_mesh(10, [math.Vec2.new(-0.03, 1.0), math.Vec2.new(0.5, 1.0), math.Vec2.new(1.03, 1.0)])))
+    meshes.push(w.mesh(tube_mesh(7, [math.Vec2.new(-0.04, 1.0), math.Vec2.new(1.04, 1.0)])))
+    meshes.push(w.mesh(tube_mesh(5, [math.Vec2.new(-0.05, 1.0), math.Vec2.new(1.05, 1.0)])))
+    meshes.push(w.mesh(tube_mesh(8, [math.Vec2.new(-0.03, 0.88), math.Vec2.new(0.45, 1.16), math.Vec2.new(1.03, 0.88)])))
+    meshes.push(w.mesh(tube_mesh(8, [
+        math.Vec2.new(-0.04, 1.02), math.Vec2.new(0.12, 1.1), math.Vec2.new(0.34, 0.66), math.Vec2.new(0.66, 0.66), math.Vec2.new(0.88, 1.1), math.Vec2.new(1.04, 1.02),
+    ])))
+    meshes.push(w.mesh(bud_mesh(7, 3)))
+    meshes.push(w.mesh(tube_mesh(3, [math.Vec2.new(-0.05, 1.1), math.Vec2.new(1.05, 1.1)])))
+    let flowers: Vec<bxr.MeshId> = []
+    flowers.push(w.mesh(petal_mesh(5, 30, 4)))
+    flowers.push(w.mesh(petal_mesh(5, 15, 2)))
+    flowers.push(w.mesh(polyp_mesh(10, 3)))
+    flowers.push(w.mesh(polyp_mesh(6, 2)))
+    let petal = w.material(bxr.Material { flags: bxr.abi.MATF_TWO_SIDED, roughness: 0.5, emissive: math.Vec3.new(0.07, 0.003, 0.001) })
+    w.name_material(petal, "petal")
+    let glow = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: math.Vec3.new(2.2, 0.30, 0.09), params: math.Vec4.new(0.4, 1.6, 0.0, 0.0) })
+    w.name_material(glow, "blood light")
+    let bead = w.mesh(bead_mesh())
+    let tubes = w.spawn_batch(meshes[COARSE.to_u64()], mats[0], NODES)
+    let caps = w.spawn_batch(meshes[BUD.to_u64()], mats[0], CAPS)
+    let petals = w.spawn_batch(flowers[0], petal, MOST_FLOWERS * 2)
+    let hearts = w.spawn_batch(bead, glow, MOST_FLOWERS)
+    let blood = w.spawn_batch(bead, glow, CELLS_OF_BLOOD)
+    let f = Flesh {
+        tubes, caps, petals, hearts, blood, worn: [], cap_worn: [], petal_worn: [], now: [], swell: [], fresh: [], drops: []
+        meshes, flowers, mats, petal, glow, wave: [], was: bxr.input.Pose.IDENTITY, was_scale: 0.0, turn: 0, thrift: 1.0
+        triangles: 0.0, petal_triangles: 0.0, shown: 0
+    }
+    for i in 0..NODES {
+        f.worn.push(BARE)
+        f.now.push(0.0)
+        f.swell.push(0.0)
+        f.fresh.push(false)
+        if w.batch_entity(tubes, i) is .Some(e) { w.set_pickable(e, false) }
+    }
+    for i in 0..CAPS { f.cap_worn.push(0); if w.batch_entity(caps, i) is .Some(e) { w.set_pickable(e, false) } }
+    for _ in 0..MOST_FLOWERS * 2 { f.petal_worn.push(0) }
+    for _ in 0..CELLS_OF_BLOOD { f.drops.push(Drop { node: NONE, gen: 0, s: 0.0, pace: 1.0, size: 1.0 }) }
+    for i in 0..256u64 {
+        // Lub, then a softer dub.
+        let t = i.to_f32() / 256.0
+        f.wave.push(bump(t, 0.12, 0.075) + 0.55 * bump(t, 0.36, 0.085))
+    }
+    w.show_first(tubes, 0)
+    w.show_first(caps, 0)
+    w.show_first(petals, 0)
+    w.show_first(hearts, 0)
+    w.show_first(blood, 0)
+    f
+}
+
+priv fn bump(t: f32, at: f32, wide: f32) -> f32 {
+    let d = (t - at) / wide
+    std.f32.exp(-d * d)
+}
+
+/// The heartbeat `metres` along a vessel, 0 to about 1.
+fn Flesh.beat(f: Flesh, clock: f32, metres: f32) -> f32 {
+    let t = clock / BEAT - metres / (PULSE_SPEED * BEAT)
+    f.wave[std.num.min(((t - std.f32.floor(t)) * 256.0).to_u64(), 255)]
+}
+
+/// Darker where it is thick.
+@inline(always)
+fn depth_tint(r: f32, swell: f32, health: f32, kind: u32) -> u32 {
+    let thick = std.f32.clamp((r - 0.0016) / 0.0135, 0.0, 1.0)
+    let deep: f32 = if kind == BONE { 0.8 } else if kind == CORAL { 0.42 } else { 0.17 }
+    let k = (1.0 - (1.0 - deep) * thick * (2.0 - thick)) * (0.72 + 0.28 * std.f32.min(swell * 1.4, 1.0))
+    if health >= 1.0 { return bxr.rgba(k, k, k, 1.0) }
+    // Withering turns red to ash, whatever it was.
+    let ash = (1.0 - health) * 0.5 + 0.12
+    bxr.rgba(std.f32.lerp(ash * 0.35, k, health), std.f32.lerp(ash, k, health), std.f32.lerp(ash, k, health), 1.0)
+}
+
+/// Draws the drawing where `at` holds it, `scale` times its size.
+fn Flesh.show(mut f: Flesh, mut w: bxr.World, mut p: Plant, at: bxr.input.Pose, scale: f32, eye: math.Vec3, dt: f32) {
+    let moved = at.pos != f.was.pos || at.rot != f.was.rot || scale != f.was_scale
+    f.was = at
+    f.was_scale = scale
+    f.turn = (f.turn + 1) % 8
+    let high = p.high
+    f.swell_up(mut p, dt)
+    let near = at.rot.conjugate().mul_vec3(eye.sub(at.pos)).scale(1.0 / scale)
+    f.dress(mut w, p, high, near, scale)
+    f.pour(mut w, mut p, high, at, scale, moved)
+    w.show_first(f.tubes, high)
+    f.shown = high
+    f.cap(mut w, p, high, at, scale)
+    f.flower(mut w, p, at, scale, near)
+    f.flow(mut w, mut p, at, scale, near, dt)
+}
+
+/// Works out how thick every node is this moment.
+priv fn Flesh.swell_up(mut f: Flesh, mut p: Plant, dt: f32) {
+    let ease = 1.0 - std.f32.exp(-dt * 1.9)
+    let amount: [f32; 4] = [habit(0).pulse, habit(1).pulse, habit(2).pulse, habit(3).pulse]
+    let beats = p.clock / BEAT
+    let lag = 1.0 / (PULSE_SPEED * BEAT)
+    for i in 0..p.high {
+        if (p.state[i] & ALIVE) == 0 { f.now[i] = 0.0; continue }
+        let was = p.thick[i]
+        let thick = if p.clock < p.born[i] { 0.0 } else { was + (p.goal[i] - was) * ease }
+        p.thick[i] = thick
+        let t = beats - p.dist[i] * lag
+        let s = f.wave[std.num.min(((t - std.f32.floor(t)) * 256.0).to_u64(), 255)]
+        f.swell[i] = s
+        let r = thick * (1.0 + s * amount[p.kind[i].to_u64()])
+        if p.clock > p.dies[i] {
+            let k = std.f32.clamp(1.0 - (p.clock - p.dies[i]) / WITHERING, 0.0, 1.0)
+            r = r * k * (0.45 + 0.55 * k)
+        }
+        f.now[i] = r
+    }
+}
+
+/// Gives each node the shape and material it needs. One node in eight is asked each frame, and new ones
+/// at once.
+priv fn Flesh.dress(mut f: Flesh, mut w: bxr.World, p: Plant, high: u64, eye: math.Vec3, scale: f32) {
+    let count: [u32; 7] = [0; 7]
+    let i = f.turn
+    while i < high {
+        if (p.state[i] & ALIVE) != 0 && p.up[i] != NONE {
+            let kind = p.kind[i]
+            // Apparent radius: thickness over distance.
+            let big = std.f32.max(p.thick[i], p.goal[i]) / std.f32.max(p.pos[i].distance(eye), 0.05) / f.thrift
+            let shape = if big < 0.0010 { THREAD } else if big < 0.0021 { COARSE } else if kind == 3 { JOINTED } else if kind == 2 { KNOTTED } else if big < 0.0062 { PLAIN } else { FINE }
+            count[shape.to_u64()] = count[shape.to_u64()] + 1
+            f.wear(mut w, i, shape.to_u8() * 4 + kind)
+        }
+        i += 8
+    }
+    let sum = count[0].to_f32() * 40.0 + count[1].to_f32() * 14.0 + count[2].to_f32() * 10.0 + count[3].to_f32() * 32.0 + count[4].to_f32() * 80.0 + count[6].to_f32() * 6.0
+    f.triangles += (sum * 8.0 + f.petal_triangles - f.triangles) * 0.1
+    let want = std.f32.clamp(f.triangles / 115000.0, 0.25, 4.0)
+    f.thrift = std.f32.clamp(f.thrift * (1.0 + (want - 1.0) * 0.06), 1.0, 4.0)
+}
+
+priv fn Flesh.wear(mut f: Flesh, mut w: bxr.World, i: u64, look: u8) {
+    if f.worn[i] == look { return }
+    f.worn[i] = look
+    let e = w.batch_entity(f.tubes, i) ?? return
+    w.set_mesh(e, f.meshes[(look / 4).to_u64()])
+    w.set_material(e, f.mats[(look % 4).to_u64()])
+}
+
+/// Writes every tube.
+priv fn Flesh.pour(mut f: Flesh, mut w: bxr.World, mut p: Plant, high: u64, at: bxr.input.Pose, scale: f32, moved: bool) {
+    for i in 0..high {
+        if (p.state[i] & STALE) == 0 { continue }
+        p.shape(i)
+        if f.worn[i] == BARE || f.worn[i] % 4 != p.kind[i] { f.wear(mut w, i, COARSE.to_u8() * 4 + p.kind[i]) }
+        f.fresh[i] = true
+    }
+    let now: [f32] = f.now
+    w.edit_batch(f.tubes) { mut pos, mut rot, mut size =>
+        for i in 0..high {
+            let up = p.up[i]
+            if (p.state[i] & ALIVE) == 0 || up == NONE { size[i] = math.Vec3.ZERO; continue }
+            let u = up.to_u64()
+            let r = now[i]
+            let a = now[u]
+            let b = (a + r) * 0.5
+            if (p.state[i] & SIDE) != 0 {
+                // Starts inside the vessel it leaves, narrow enough not to poke out at the back.
+                b = (std.f32.min(a, r * 1.25) + r) * 0.5
+                a = std.f32.min(a * 0.78, r * 1.7)
+            } else if p.up[u] != NONE {
+                a = (now[p.up[u].to_u64()] + a) * 0.5
+            }
+            let arc = p.arc[i]
+            size[i] = if b <= 0.00002 { math.Vec3.ZERO } else { math.Vec3.new(a * scale, b * scale, arc.length * scale) }
+            if moved || f.fresh[i] {
+                pos[i] = at.pos.add(at.rot.mul_vec3(arc.at.scale(scale)))
+                rot[i] = at.rot.mul(arc.rot)
+            }
+        }
+    }
+    let bends = w.params(f.tubes)
+    for i in 0..high {
+        if f.fresh[i] {
+            f.fresh[i] = false
+            bends[i] = p.arc[i].bend
+        }
+    }
+    let tints = w.colors(f.tubes)
+    for i in 0..high {
+        if (p.state[i] & ALIVE) == 0 { continue }
+        tints[i] = depth_tint(p.thick[i], f.swell[i], health(p, i), p.kind[i].to_u32())
+    }
+}
+
+fn health(p: Plant, i: u64) -> f32 {
+    if p.clock <= p.dies[i] { 1.0 } else { std.f32.clamp(1.0 - (p.clock - p.dies[i]) * 1.6, 0.0, 1.0) }
+}
+
+/// Rounds off every end and every root, except on twigs too thin to show it.
+priv fn Flesh.cap(mut f: Flesh, mut w: bxr.World, p: Plant, high: u64, at: bxr.input.Pose, scale: f32) {
+    let n: u64 = 0
+    for i in 0..high {
+        if (p.state[i] & ALIVE) == 0 || n == CAPS { continue }
+        let root = p.up[i] == NONE
+        if !root && p.kid[i] != NONE { continue }
+        let r = f.now[i]
+        if r < 0.00005 || (!root && (f.worn[i] / 4 == THREAD.to_u8() || (f.thrift > 2.0 && f.worn[i] / 4 == COARSE.to_u8()))) { continue }
+        let from = p.pos[i]
+        let way = math.Vec3.ZERO
+        let long = r
+        if root {
+            let c = p.kid[i]
+            if c == NONE { continue }
+            way = from.sub(p.pos[c.to_u64()])
+        } else {
+            from = p.pos[p.up[i].to_u64()].lerp(p.pos[i], 0.5)
+            way = p.pos[i].sub(from)
+            long = way.length() + r * 0.6
+        }
+        way = way.normalize_or_zero()
+        if way == math.Vec3.ZERO { continue }
+        let kind = p.kind[i]
+        let e = w.batch_entity(f.caps, n) ?? continue
+        if f.cap_worn[n] != kind { f.cap_worn[n] = kind; w.set_material(e, f.mats[kind.to_u64()]) }
+        let wide = if root { r } else { (r + std.f32.min(f.now[p.up[i].to_u64()], r * 1.25)) * 0.5 }
+        w.set_pos(e, at.pos.add(at.rot.mul_vec3(from.scale(scale))))
+        w.set_rot(e, at.rot.mul(basis(way, any_square(way))))
+        w.set_scale(e, math.Vec3.new(wide * scale, wide * scale, long * scale))
+        w.set_color(e, depth_tint(p.thick[i], f.swell[i], health(p, i), kind.to_u32()))
+        n += 1
+    }
+    w.show_first(f.caps, n)
+}
+
+/// How far a flower has opened after `age` seconds: slowly, then a little too far, then it settles.
+pub fn opening(age: f32) -> f32 {
+    if age <= 0.0 { return 0.0 }
+    let t = std.f32.min(age / 1.9, 1.0)
+    let k = 1.0 - t
+    1.0 - k * k * k + 0.22 * std.f32.sin(t * std.f32.PI) * t
+}
+
+priv fn Flesh.flower(mut f: Flesh, mut w: bxr.World, p: Plant, at: bxr.input.Pose, scale: f32, eye: math.Vec3) {
+    let n: u64 = 0
+    let layers: u64 = 0
+    let sum: f32 = 0.0
+    for k in 0..p.flowers.len() {
+        let b = p.flowers[k]
+        let i = b.node.to_u64()
+        let open = opening(p.clock - b.born)
+        let fit = health(p, i)
+        if open <= 0.0 || fit <= 0.0 { continue }
+        let kind = p.kind[i].to_u32()
+        if kind == BONE { continue }
+        let beat = f.swell[i]
+        let size = b.size * (0.25 + 0.75 * open) * fit * (1.0 + beat * 0.07) * scale
+        let where_ = p.pos[i]
+        let far = where_.distance(eye)
+        let coarse: u64 = if b.size / std.f32.max(far, 0.05) < 0.0125 * f.thrift { 1 } else { 0 }
+        let shape = if kind == CORAL { 2 + coarse } else { coarse }
+        let pos = at.pos.add(at.rot.mul_vec3(where_.scale(scale)))
+        let rot = at.rot.mul(basis(b.dir, any_square(b.dir))).mul(math.Quat.from_rotation_z(b.spin))
+        // A closed bud is long and narrow.
+        let wide = size * (0.35 + 0.65 * open)
+        let tall = size * (1.25 - 0.3 * open)
+        let hue = petal_tint(kind, false, beat, fit)
+        f.put_petal(mut w, layers, shape, pos, rot, math.Vec3.new(wide, wide, tall), hue)
+        layers += 1
+        sum += TRIANGLES[shape]
+        if kind != CORAL {
+            // A smaller, brighter cup inside, turned half a petal.
+            let inner = rot.mul(math.Quat.from_rotation_z(0.63))
+            f.put_petal(mut w, layers, 1, pos, inner, math.Vec3.new(wide * 0.58, wide * 0.58, tall * 1.08), petal_tint(kind, true, beat, fit))
+            layers += 1
+            sum += TRIANGLES[1]
+        }
+        if w.batch_entity(f.hearts, n) is .Some(e) {
+            let out = rot.mul_vec3(math.Vec3.Z)
+            let r = size * (if kind == CORAL { 0.17f32 } else { 0.15f32 })
+            w.set_pos(e, pos.add(out.scale(tall * (if kind == CORAL { 0.22f32 } else { 0.42f32 }))))
+            w.set_rot(e, rot)
+            w.set_scale(e, math.Vec3.new(r, r, r * 1.5))
+            w.set_param(e, beat * 1.6 * fit - 0.35)
+        }
+        n += 1
+    }
+    f.petal_triangles = sum
+    w.show_first(f.petals, layers)
+    w.show_first(f.hearts, n)
+}
+
+/// Triangles in each of `Flesh.flowers`.
+const TRIANGLES: [f32; 4] = [240.0f32, 60.0, 180.0, 72.0]
+
+priv fn petal_tint(kind: u32, inner: bool, beat: f32, fit: f32) -> u32 {
+    let c = if kind == VEIN {
+        if inner { math.Vec3.new(0.62, 0.07, 0.10) } else { math.Vec3.new(0.26, 0.012, 0.045) }
+    } else if kind == CORAL {
+        math.Vec3.new(1.0, 0.34, 0.20)
+    } else {
+        if inner { math.Vec3.new(1.0, 0.20, 0.09) } else { math.Vec3.new(0.74, 0.022, 0.016) }
+    }
+    let k = 0.85 + 0.15 * beat
+    let ash = math.Vec3.splat(0.10)
+    let v = ash.lerp(c.scale(k), fit)
+    bxr.rgba(v.x, v.y, v.z, 1.0)
+}
+
+priv fn Flesh.put_petal(
+    mut f: Flesh, mut w: bxr.World, k: u64, shape: u64, pos: math.Vec3, rot: math.Quat, size: math.Vec3, tint: u32,
+) {
+    let e = w.batch_entity(f.petals, k) ?? return
+    if f.petal_worn[k].to_u64() != shape { f.petal_worn[k] = shape.to_u8(); w.set_mesh(e, f.flowers[shape]) }
+    w.set_pos(e, pos)
+    w.set_rot(e, rot)
+    w.set_scale(e, size)
+    w.set_color(e, tint)
+}
+
+/// Moves the blood. A cell sits on the wall that faces the eye, which looks like seeing it through the
+/// wall, and it surges with the beat.
+priv fn Flesh.flow(mut f: Flesh, mut w: bxr.World, mut p: Plant, at: bxr.input.Pose, scale: f32, eye: math.Vec3, dt: f32) {
+    let want = (std.num.min(p.used / 6, CELLS_OF_BLOOD).to_f32() / std.f32.min(f.thrift, 2.5)).to_u64()
+    let blood = bxr.rgba(1.0, 0.22, 0.15, 1.0)
+    let n: u64 = 0
+    for k in 0..want {
+        let d = f.drops[k]
+        if !f.runs(p, d) {
+            d = f.release(mut p)
+            f.drops[k] = d
+            if d.node == NONE { continue }
+        }
+        let i = d.node.to_u64()
+        d.s += (0.05 + 0.42 * f.swell[i]) * d.pace * dt / std.f32.max(p.arc[i].length, 0.002)
+        if d.s >= 1.0 {
+            // On into one of the vessels ahead, or through a join.
+            let c = p.kid[i]
+            if c == NONE { c = p.joined[i] }
+            else if p.next[c.to_u64()] != NONE && p.rng.unit() < 0.45 { c = p.next[c.to_u64()] }
+            if c == NONE || !p.alive(c) { f.drops[k].node = NONE; continue }
+            d.node = c
+            d.gen = p.gen[c.to_u64()]
+            d.s = 0.0
+            f.drops[k] = d
+            continue
+        }
+        f.drops[k] = d
+        let r = f.now[i]
+        let m = p.arc[i].point(d.s)
+        let see = eye.sub(m).normalize_or_zero()
+        let size = r * 0.34 * d.size
+        let e = w.batch_entity(f.blood, n) ?? continue
+        w.set_pos(e, at.pos.add(at.rot.mul_vec3(m.add(see.scale(r * 0.84)).scale(scale))))
+        w.set_rot(e, at.rot.mul(p.arc[i].rot))
+        w.set_scale(e, math.Vec3.new(size, size, size * 3.0).scale(scale))
+        w.set_color(e, blood)
+        w.set_param(e, f.swell[i] * 0.9 - 0.45)
+        n += 1
+    }
+    w.show_first(f.blood, n)
+}
+
+priv fn Flesh.runs(f: Flesh, p: Plant, d: Drop) -> bool {
+    if d.node == NONE { return false }
+    let i = d.node.to_u64()
+    p.gen[i] == d.gen && p.up[i] != NONE && p.dies[i] == std.f32.INFINITY && f.now[i] > 0.0009
+}
+
+/// Lets a cell in somewhere: anywhere at all, so that they spread evenly.
+priv fn Flesh.release(f: Flesh, mut p: Plant) -> Drop {
+    let nowhere = Drop { node: NONE, gen: 0, s: 0.0, pace: 1.0, size: 1.0 }
+    if p.high == 0 { return nowhere }
+    for _ in 0..4u64 {
+        let i = p.rng.below(p.high.to_u32())
+        let d = Drop { node: i, gen: p.gen[i.to_u64()], s: 0.0, pace: p.rng.range(0.7, 1.3), size: p.rng.range(0.7, 1.15) }
+        let kind = p.kind[i.to_u64()].to_u32()
+        if (p.state[i.to_u64()] & (ALIVE | LOOSE)) == ALIVE && kind != BONE && f.runs(p, d) { return d }
+    }
+    nowhere
+}
