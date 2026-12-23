@@ -1,0 +1,51 @@
+// The two renderers share no code, so this is what keeps their formulas the same.
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import test from 'node:test';
+import { open } from './browser.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
+
+async function picture(t, blend, path, create) {
+  const { page, errors, close } = await open('/tests/e2e/gpu-scene.html');
+  t.after(close);
+  await page.waitForFunction(() => window.ready);
+  const ok = await page.evaluate(async ([from, name, mode]) => {
+    const { [name]: make } = await import(from);
+    const renderer = await window.start(make, {});
+    if (!renderer.ready) return false;
+    window.x.input[6] = mode;
+    await window.frames(2);
+    await renderer.ready();
+    await window.frames(4);
+    return true;
+  }, [path, create, blend]);
+  const png = ok && (await page.screenshot({ path: `dist/shots/parity-${create}-${blend}.png` }));
+  assert.deepEqual(errors, []);
+  return { page, png };
+}
+
+for (const [name, blend] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2]]) {
+  test(`WebGL2 and WebGPU draw the same picture ${name}`, async (t) => {
+    const gl = await picture(t, blend, '/host/gl/renderer.js', 'createGLRenderer');
+    if (!gl.png) return t.skip('the WebGL2 renderer has no ready() yet');
+    const gpu = await picture(t, blend, '/host/gpu/renderer.js', 'createGPURenderer');
+    const [mean, far] = await gpu.page.evaluate(async (urls) => {
+      const [a, b] = await Promise.all(urls.map(async (url) => {
+        const image = await createImageBitmap(await (await fetch(url)).blob());
+        const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d');
+        ctx.drawImage(image, 0, 0);
+        return ctx.getImageData(0, 0, image.width, image.height).data;
+      }));
+      let sum = 0, off = 0;
+      for (let i = 0; i < a.length; i++) {
+        const d = Math.abs(a[i] - b[i]);
+        sum += d;
+        if (d > 8) off++;
+      }
+      return [sum / a.length, off / a.length];
+    }, [gl.png, gpu.png].map((png) => `data:image/png;base64,${png.toString('base64')}`));
+    // Edges differ a little, because the two APIs place their samples differently.
+    assert.ok(mean < 0.5 && far < 0.01, `mean difference ${mean} of 255, ${far} of values further than 8`);
+  });
+}
