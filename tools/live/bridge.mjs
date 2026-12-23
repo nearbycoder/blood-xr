@@ -511,7 +511,10 @@ export class Bridge extends EventEmitter {
   // ── Building ──
 
   /** Source the agent just wrote: its save should not also set off a build. */
-  wrote(name, path, text) { this.#written.set(`demos/${name}/${path}`, text); }
+  wrote(name, path, text) { this.wroteFile(`demos/${name}/${path}`, text); }
+
+  /** The same for any file of the project. `text` is null for one that was deleted. */
+  wroteFile(file, text) { this.#written.set(file, text); }
 
   #saved(folder, path) {
     const file = `${folder}/${path}`.split(sep).join('/');

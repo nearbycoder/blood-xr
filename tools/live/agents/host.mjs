@@ -1,44 +1,53 @@
-// Runs one agent app at a time on this computer, and makes each thing the person says in the world
-// one turn of it. Nothing else starts a turn: no timer, no retry, no other app when one hits a limit.
-// An app is opened as soon as it is chosen, so that the first answer doesn't wait for it to start.
+// Runs an agent app on this computer, and makes each thing the person says in the world one turn of it.
+// Nothing else starts a turn: no timer, no retry, no other app when one hits a limit. An app is opened as
+// soon as it is chosen, so that the first answer doesn't wait for it to start.
+//
+// The person can always speak and is answered at once. While a turn goes on, a second session of the same
+// app stands ready; if they say something else, the turn goes on in the background, see jobs.mjs, and the
+// second session is the conversation from then on.
 import { EventEmitter } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ENGINES, address } from '../browse/browser.mjs';
-import { createServer } from '../mcp.mjs';
-import { Context } from '../context.mjs';
-import { HOSTED_INSTRUCTIONS, ToolFault, createTools, fromWorld } from '../tools.mjs';
+import { HOSTED_INSTRUCTIONS, JOB_INSTRUCTIONS, ToolFault, fromWorld } from '../tools.mjs';
 import { APPS, inspect } from './apps.mjs';
-import { ClaudeAgent, approveTool } from './claude.mjs';
-import { Door } from './door.mjs';
-import { Growing } from './growing.mjs';
+import { Jobs } from './jobs.mjs';
 import { Journal } from './journal.mjs';
 import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
-import { begun, doingWords, ended } from './steps.mjs';
+import { Session } from './session.mjs';
 import { visible } from './words.mjs';
+
+export { wordsOf } from './session.mjs';
 
 const MAX_QUEUE = 10;
 const MAX_REQUEST = 12_000;
 const ANSWER_WITHIN = 5 * 60_000;
 const MAX_ANSWER = 4000;
+/** A turn that has gone on for this long is taken to go on for longer. A younger one gets a moment to end first. */
+const LONG = 6000, MOMENT = 1500;
+/** After this long a turn may turn out to be a long one, and a second session is made ready. */
+const SPARE_AFTER = 1500;
+/** Of the conversation, what a session is told that wasn't there. */
+const TOLD_LINES = 12, TOLD = 3500;
 
 /**
  * Events, for the terminal: `state`, `model`, `asking`, `allowed` (without a question), `request`, `resolved`, `trouble` (what the app wrote as it failed).
  *
  * To pages it sends `agent_state`, `agent_models`, `agent_progress`, `agent_request`, `agent_resolved`,
- * `agent_lines` and `agent_step`, and it takes
- * `{ type: 'agent', do: 'choose' | 'model' | 'asking' | 'stop' | 'new' | 'answer' | 'lines' | 'open' }`. docs/AGENTS-IN-WORLD.md has the fields.
+ * `agent_lines`, `agent_step` and `agent_jobs`, and it takes
+ * `{ type: 'agent', do: 'choose' | 'model' | 'asking' | 'stop' | 'new' | 'answer' | 'lines' | 'open' | 'job' }`. docs/AGENTS-IN-WORLD.md has the fields.
  */
 export class Host extends EventEmitter {
-  #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
-  #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
-  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false; #web = new Set(); #words = '';
-  #home; #journal = null; #steps = new Map(); #remark = ''; #lost = false;
-  // What it is writing goes to the page of whoever asked for it.
-  #growing = new Growing((request) => this.#bridge.ask(this.#speaker ?? this.#bridge.choose()[0], 'command', { request: this.#bridge.library?.expand(request) ?? request }));
+  #bridge; #file; #apps; #options; #app = null; #exe = null; #exes = new Map(); #queue = []; #running = null; #turn = 0;
+  #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #stopping = false; #forgetting = false; #closed = false;
+  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #ways; #web = new Set();
+  #home; #journal = null; #lost = false;
+  /** The conversation, and one that stands ready to take its place. */
+  #main = null; #waking = null; #single = false; #leaving = null; #left = null; #going = null;
+  #jobs; #telling = false;
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
@@ -50,15 +59,15 @@ export class Host extends EventEmitter {
     this.#options = { model, effort };
     this.#choices = new Choices(home);
     if (allowAll) this.#choices.asking = false;
-    const host = this;
-    this.#context = new Context(bridge);
-    this.#tools = createTools(bridge, {
-      ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
-      before: () => this.#growing.settle(),
-      web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to), chooser: () => this.#agent?.chooser?.() ?? null },
-      watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
+    const host = this, look = this.#session({ app: {}, instructions: '' });
+    this.#ways = hash(HOSTED_INSTRUCTIONS, look.definitions);
+    look.close();
+    this.#jobs = new Jobs(bridge, home, {
+      get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
+      session: ({ app, ...rest }) => this.#session({ ...rest, app: this.#apps.find((a) => a.id === app), exe: this.#exes.get(app) }),
+      settings: (id) => this.#choices.of(id), refuse: (session) => this.#refuse(session), news: () => { this.#tellNews(); if (this.#queue.length && this.#main?.busy) this.#makeRoom(); },
+      explain: (e, id) => this.#explain(e, this.#apps.find((a) => a.id === id)).message,
     });
-    this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
     bridge.on('agent', (m, peer) => this.#told(m, peer));
@@ -66,11 +75,41 @@ export class Host extends EventEmitter {
       peer.ws.send(JSON.stringify(this.state));
       if (this.#using.models.length) peer.ws.send(JSON.stringify(this.models));
       if (this.#journal) peer.ws.send(JSON.stringify(this.#journal.page()));
+      if (this.#jobs.list.length) peer.ws.send(JSON.stringify(this.#jobs.message));
       for (const { message, until } of this.#requests.values()) peer.ws.send(JSON.stringify({ ...message, seconds: Math.max(0, (until - Date.now()) / 1000) }));
+      this.#tellNews();
     });
-    // Whoever spoke can't be asked any more, and silence means no.
-    bridge.on('left', (peer) => { if (peer === this.#speaker) this.#refuse(); });
+    // Whoever spoke can't be asked any more, and silence means no. A job can wait for them to come back.
+    bridge.on('left', (peer) => { if (this.#main && peer === this.#main.speaker) this.#refuse(this.#main); });
   }
+
+  /** A session of an app. The person's conversation can hand work over and change the app's settings; a job can't. */
+  #session({ app, exe = this.#exe, instructions = HOSTED_INSTRUCTIONS, journal = this.#journal, web = false, job = null }) {
+    return new Session({
+      bridge: this.#bridge, app, exe, journal, instructions, web, job,
+      on: {
+        ask: (session, request) => this.#ask(session, request), say: (session, text, tool) => this.#says(session, text, tool), tell: (m) => this.#bridge.tell(m), turn: () => ++this.#turn,
+        goes: (session, to) => this.#goes(session, to), web: (session) => this.#sawWeb(session),
+        using: (session, u) => { if (session === this.#main) this.#uses(u); },
+        began: (session, id) => { if (session.job) session.job.conversation = id; },
+        ...(job ? {} : { settings: (settings) => this.#settings(settings), background: (session) => this.#background(session), hands: () => !this.#single }),
+      },
+    });
+  }
+
+  #background(session) {
+    const busy = () => { if (session.job) throw new ToolFault('You are in the background already, and nobody waits for you. Do it yourself.'); };
+    return {
+      start: ({ title, task }) => {
+        busy();
+        if (this.#single) throw new ToolFault(`${this.#app.name} can't do two things at once here. Do it yourself, and say that it takes a while.`);
+        return this.#jobs.start({ title, task, m: session.message, parent: session, before: this.#tail() });
+      },
+      steer: (a) => { busy(); return this.#jobs.steer(a, session); },
+    };
+  }
+
+  get jobs() { return this.#jobs; }
 
   get state() {
     return {
@@ -129,7 +168,7 @@ export class Host extends EventEmitter {
       if (this.#forgetting) { this.#remember(app.id, null); this.#journal?.clear(); }
       this.#forgetting = false;
       if (this.#app && this.#app !== app) this.#options = {};
-      if (this.#app !== app) { this.#using = NOTHING; this.#turnTo(app); }
+      if (this.#app !== app) { this.#using = NOTHING; this.#single = false; this.#turnTo(app); }
       this.#app = app;
       this.#met = false;
       this.#set('starting');
@@ -139,8 +178,10 @@ export class Host extends EventEmitter {
         if (old) throw new AgentFault('old', `It is version ${version}.`);
         if (signedIn === false) throw new AgentFault('signed_out', '');
         this.#exe = exe;
+        this.#exes.set(app.id, exe);
         this.#cold = true;
         this.#set('ready');
+        this.#jobs.resume(app.id);
       } catch (e) {
         this.#exe = null;
         this.#set('failed', this.#explain(e));
@@ -154,14 +195,14 @@ export class Host extends EventEmitter {
   /** Ends the app and forgets what was waiting. The conversation can be picked up again. */
   async #leave() {
     await this.#running;
-    await this.#shut();
+    await Promise.all([this.#shut(), this.#dismiss()]);
     this.#exe = null;
   }
 
   async close() {
     this.#closed = true;
     this.stop();
-    await this.#leave();
+    await Promise.all([this.#leave(), this.#jobs.close()]);
     this.#journal?.close();
     this.#app = null;
   }
@@ -183,9 +224,16 @@ export class Host extends EventEmitter {
     else if (m.do === 'asking' && typeof m.on === 'boolean') this.asking(m.on);
     else if (m.do === 'new') this.forget().catch(() => {});
     else if (m.do === 'answer') this.answer(m.id, m.allow === true);
-    else if (!this.#journal || !peer) return;
-    else if (m.do === 'lines' && Number.isInteger(m.before)) peer.ws.send(JSON.stringify(this.#journal.page(m.before)));
-    else if (m.do === 'open' && Number.isInteger(m.n)) peer.ws.send(JSON.stringify(this.#journal.open(m.n, m.part, m.from)));
+    else if (m.do === 'job' && ['stop', 'undo'].includes(m.what)) this.#jobs.steer({ job: m.job, do: m.what }).catch((e) => peer?.ws.send(JSON.stringify({ type: 'note', text: e.message })));
+    else if (!peer) return;
+    else {
+      // The conversation's own lines, or those of a job.
+      const job = m.job === undefined ? null : this.#jobs.list.find((j) => j.id === m.job), journal = m.job === undefined ? this.#journal : job?.journal;
+      const send = (message) => peer.ws.send(JSON.stringify({ ...message, ...(job ? { job: job.id } : {}) }));
+      if (!journal) return;
+      if (m.do === 'lines' && (Number.isInteger(m.before) || job)) send(journal.page(m.before ?? undefined));
+      else if (m.do === 'open' && Number.isInteger(m.n)) send(journal.open(m.n, m.part, m.from));
+    }
   }
 
   /**
@@ -209,7 +257,7 @@ export class Host extends EventEmitter {
   /** Whether each thing the app wants to do is put to the person first. Off, everything is allowed as it comes, and what is waiting now too. */
   asking(on) {
     this.#choices.asking = on;
-    if (!on && !this.#fromWeb) for (const id of [...this.#requests.keys()]) this.answer(id, true);
+    if (!on) for (const [id, { session }] of [...this.#requests]) if (!session.web) this.answer(id, true);
     this.#bridge.tell(this.state);
     this.emit('asking', on);
   }
@@ -232,11 +280,12 @@ export class Host extends EventEmitter {
   stop() {
     this.#queue.length = 0;
     this.#stopping = true;
-    this.#refuse();
-    this.#agent?.stop();
+    if (!this.#main) return;
+    this.#refuse(this.#main);
+    this.#main.stop();
   }
 
-  #refuse() { for (const id of [...this.#requests.keys()]) this.answer(id, false); }
+  #refuse(session) { for (const [id, r] of [...this.#requests]) if (r.session === session) this.answer(id, false); }
 
   #said(m) {
     if (!this.#app || this.#closed) return;
@@ -248,7 +297,7 @@ export class Host extends EventEmitter {
     this.#queue.push(m);
     if (this.#warming) this.#set('starting');
     else if (this.#running) this.#bridge.tell(this.state);
-    this.#begin();
+    if (this.#main?.busy) this.#makeRoom(); else this.#begin();
   }
 
   /** For the agent, when the person asks it for another model. It can't stop itself from asking: a world could have talked it into that. */
@@ -264,7 +313,7 @@ export class Host extends EventEmitter {
   /** Takes up what was said, unless a turn is running or the app is being changed. */
   #begin() {
     if (this.#running || this.#changing || this.#closed || !(this.#queue.length || (this.#cold && this.#exe))) return;
-    this.#running = (this.#queue.length ? this.#work() : this.#warm()).finally(() => { this.#running = null; this.#begin(); });
+    this.#running = (this.#queue.length ? this.#work() : this.#warm()).finally(() => { this.#running = null; this.#begin(); this.#tellNews(); });
   }
 
   /** Has the app ready before anyone speaks. No model hears of it. If it fails, the next thing said finds out and says why. */
@@ -279,10 +328,9 @@ export class Host extends EventEmitter {
   }
 
   async #shut() {
-    const [agent, door] = [this.#agent, this.#door];
-    this.#agent = this.#door = null;
-    await agent?.close();
-    door?.close();
+    const main = this.#main;
+    this.#main = null;
+    await main?.close();
   }
 
   async #work() {
@@ -295,9 +343,10 @@ export class Host extends EventEmitter {
           const { exe, old, signedIn } = await inspect(this.#app);
           if (!exe || old || signedIn === false) throw new AgentFault(!exe ? 'missing' : old ? 'old' : 'signed_out', '');
           this.#exe = exe;
+          this.#exes.set(this.#app.id, exe);
         }
         if (this.#cold) await this.#shut();
-        if (!this.#agent) await this.#open();
+        if (!this.#main) await this.#open();
         await this.#one(m);
         if (!this.#queue.length) this.#set('ready');
       } catch (e) {
@@ -305,7 +354,6 @@ export class Host extends EventEmitter {
         await this.#drop(e);
         const error = this.#explain(e);
         this.#set('failed', error);
-        if (e.errors) this.emit('trouble', e.errors);
         await this.#speak(m, error.message);
       }
     }
@@ -313,19 +361,23 @@ export class Host extends EventEmitter {
 
   async #one(m, again = false) {
     if (this.#stopping) return this.#speak(m, 'Stopped.');
-    const turn = ++this.#turn;
-    this.#speaker = this.#page(m);
-    this.#words = m.text;
+    const session = this.#main;
+    session.speaker = this.#page(m) ?? null;
     this.#set('working');
-    this.#now = m;
-    this.#answered = false;
+    const moved = new Promise((done) => { this.#left = done; });
+    const turn = session.turn(m, async () => {
+      const known = await session.about(m), background = this.#jobs.about(!session.met);
+      const before = session.before;
+      session.before = '';
+      session.met = true;
+      return prompt({ ...m, ...known, background, before });
+    });
+    this.#going = turn;
+    // Something may have been said while the app was still starting.
+    if (this.#queue.length) this.#makeRoom();
+    const early = setTimeout(() => { this.#wake().catch(() => {}); }, SPARE_AFTER);
     let answer;
-    try {
-      const known = this.#speaker ? await this.#context.about(m, this.#speaker) : {};
-      if (this.#stopping) return await this.#speak(m, 'Stopped.');
-      this.#growing.knows(this.#context.tools);
-      answer = await this.#agent.turn(prompt({ ...m, ...known }));
-    } catch (e) {
+    try { answer = await Promise.race([turn, moved]); } catch (e) {
       if (e.kind !== 'gone' || again) throw e;
       // The conversation it was to go on with no longer exists, so nothing was sent to a model yet.
       this.#remember(this.#app.id, null);
@@ -334,54 +386,29 @@ export class Host extends EventEmitter {
       await this.#open();
       return this.#one(m, true);
     } finally {
-      this.#now = null;
-      await this.#growing.end();
-      this.#send(true);
-      for (const key of [...this.#steps.keys()]) this.#stepped(key, { stopped: true });
+      clearTimeout(early);
+      clearTimeout(this.#leaving);
+      this.#leaving = this.#left = this.#going = null;
     }
+    // It goes on in the background, and whoever waits is next.
+    if (!answer) return;
     if (answer.session) this.#remember(this.#app.id, answer.session);
-    this.#bridge.tell({ type: 'agent_progress', turn, done: true, stopped: answer.stopped });
-    // What came last is the answer, unless it never got to one.
-    if (answer.stopped) this.#remarked();
-    this.#remark = '';
     // What it said with a change that worked was the answer, and a full stop is how it adds nothing.
-    if (!answer.stopped && this.#answered && !/[\p{L}\p{N}]/u.test(answer.text)) return;
+    if (!answer.stopped && answer.answered && !/[\p{L}\p{N}]/u.test(answer.text)) return;
     // Some apps end the turn when something is refused.
     await this.#speak(m, answer.stopped ? (this.#stopping ? 'Stopped.' : `${this.#app.name} stopped there.`) : answer.text || `${this.#app.name} finished without saying anything.`);
-  }
-
-  /** Something the agent says while its turn goes on. */
-  async #aside(text) {
-    if (!this.#now || this.#stopping) return;
-    this.#answered = true;
-    await this.#speak(this.#now, text);
   }
 
   async #open(early = false) {
     if (!early) this.#set('starting');
     this.#cold = false;
-    this.#context.forget();
-    const app = this.#app;
-    const ask = (request) => this.#ask(request);
-    const wanted = this.#wanted();
+    const app = this.#app, wanted = this.#wanted();
     const kept = !this.#options.model && !this.#options.effort && !!(wanted.model || wanted.effort);
-    let tools = this.#tools;
-    const names = tools.definitions.map((d) => d.name);
-    if (app.agent === ClaudeAgent) {
-      const approve = approveTool(ask), own = tools;
-      tools = { definitions: [...own.definitions, approve.definition], call: (name, args, context) => (name === 'approve' ? approve.call(args ?? {}) : own.call(name, args, context)) };
-    }
-    this.#door = await Door.open((write) => createServer(this.#bridge, write, { tools, instructions: HOSTED_INSTRUCTIONS }));
-    this.#agent = new app.agent({
-      app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p),
-      step: (key, tool, input) => this.#step(key, tool, input), stepped: (key, result) => this.#stepped(key, result), using: (u) => this.#uses(u),
-      writing: ({ tool, id, more, ended }) => { if (tool) this.#growing.begin(tool, id); else if (more) this.#growing.more(more); else if (ended) this.#growing.ended(ended); },
-      coming: (name, json) => { if (name === 'browser_find') this.#bridge.browse?.expect?.(wordsOf(json), () => this.#agent?.chooser?.() ?? null); },
-    });
-    const before = this.#session(app.id);
+    const session = this.#main = this.#session({ app, web: this.#fromWeb });
+    const before = this.#conversation(app.id);
     this.#lost ||= !before && !!this.#sessions()[app.id]?.[this.#bridge.root];
     let opened;
-    try { opened = await this.#agent.open(before); } catch (e) {
+    try { opened = await session.open(before, { ...wanted, kept }); } catch (e) {
       // A model chosen a while ago may be gone. That is no reason to fail for ever.
       if (!kept || !['failed', 'crashed'].includes(e.kind)) throw e;
       this.#choices.keep(app.id, {});
@@ -389,10 +416,10 @@ export class Host extends EventEmitter {
       this.#bridge.tell({ type: 'note', text: `${app.name} would not start with ${wanted.model ?? `${effortName(wanted.effort)} effort`}, so it uses its own choice again.` });
       return this.#open(early);
     }
-    const { session, resumed, models = [], model = '', effort = '' } = opened;
+    const { session: id, resumed, models = [], model = '', effort = '' } = opened;
     // Unless they chose another while this one started.
     if (!this.#cold) this.#uses({ models, model, effort });
-    if (session) this.#remember(app.id, session);
+    if (id) this.#remember(app.id, id);
     if (resumed && !this.#met) this.#bridge.tell({ type: 'note', text: `${app.name} remembers your last conversation.` });
     // The lines are still there to read, but it would be wrong to think it has read them.
     if (!resumed && (before || this.#lost) && this.#journal.length) this.#journal.add({ who: 'news', text: `${app.name} starts afresh here and doesn't remember what was said before.` });
@@ -401,101 +428,145 @@ export class Host extends EventEmitter {
   }
 
   async #drop(e) {
+    const main = this.#main;
     // After a limit the app is well and keeps its place; after anything else it starts afresh.
-    if (e.kind !== 'limit') {
-      await this.#shut();
+    if (e.kind !== 'limit') await this.#shut();
+    if (main) this.#refuse(main);
+  }
+
+  // ── A second session, so that nobody waits ──
+
+  /** Makes one ready, unless there is one. Resolves to it, or to null where the app can't have two. */
+  #wake() {
+    const wanted = this.#wanted(), key = JSON.stringify([this.#app?.id, wanted.model, wanted.effort]);
+    if (this.#waking?.key === key) return this.#waking.session;
+    if (this.#single || this.#closed || this.#changing || !this.#exe) return Promise.resolve(null);
+    const app = this.#app, waking = { key };
+    waking.session = this.#dismiss().then(async () => {
+      const session = this.#session({ app });
+      try { await session.open(undefined, { ...wanted, kept: true }); } catch (e) {
+        await session.close();
+        if (this.#waking === waking) this.#waking = null;
+        // It may only be that a limit was reached, and then the next thing said finds out.
+        if (this.#app === app && !this.#closed && !['limit', 'signed_out'].includes(e.kind)) this.#single = true;
+        return null;
+      }
+      return session;
+    });
+    this.#waking = waking;
+    return waking.session;
+  }
+
+  async #dismiss() {
+    const waking = this.#waking;
+    this.#waking = null;
+    await (await waking?.session)?.close();
+  }
+
+  /** Something was said while a turn goes on. It ends in a moment, or it goes on without them. */
+  #makeRoom() {
+    if (this.#leaving) return;
+    const wait = Math.max(0, Math.min(MOMENT, LONG - (Date.now() - this.#main.since)));
+    this.#leaving = setTimeout(() => this.#moveOn(this.#main).catch(() => {}).finally(() => { this.#leaving = null; }), wait);
+  }
+
+  async #moveOn(session) {
+    const still = () => session.busy && session === this.#main && this.#left && this.#queue.length > 0 && !this.#stopping && !this.#changing && !this.#closed;
+    if (!still()) return;
+    if (!this.#jobs.room) return this.#bridge.tell({ type: 'note', text: 'Three things are going on already, so that waits until one of them is finished.' });
+    const next = await this.#wake();
+    if (!still()) return;
+    if (!next) {
+      if (this.#single) this.#bridge.tell({ type: 'note', text: `${this.#app.name} can't do two things at once here, so that waits until this is finished.` });
+      return;
     }
-    this.#refuse();
+    this.#waking = null;
+    next.before = this.#tail();
+    this.#journal.add({ who: 'news', text: `That goes on in the background: ${session.words.slice(0, 200)}` });
+    this.#jobs.adopt(session, this.#going);
+    this.#main = next;
+    next.journal = this.#journal;
+    this.#remember(this.#app.id, null);
+    // What it is told of the conversation may quote what came off the web.
+    if (session.web) next.taint();
+    this.#left(null);
+  }
+
+  /** The last things said, for a session that wasn't there. */
+  #tail(waiting = this.#queue.length) {
+    const out = [];
+    let left = TOLD;
+    // What waits for its turn was said already, and isn't what came before.
+    const lines = this.#journal.spoken(TOLD_LINES + waiting);
+    for (const l of (waiting ? lines.slice(0, -waiting) : lines).toReversed()) {
+      const row = `${l.who === 'you' ? 'The person' : 'You'}: ${l.text.slice(0, 800)}`;
+      if ((left -= row.length) < 0) break;
+      out.unshift(row);
+    }
+    return out.join('\n');
+  }
+
+  // ── Speaking ──
+
+  /** What an agent says with a change that worked. From the background it waits for a quiet moment. */
+  async #says(session, text, tool) {
+    const { job } = session;
+    if (!job) return this.#speak(session.message, text);
+    session.line({ who: 'agent', name: session.app.name, text });
+    // It asked for nobody's attention when it was handed over. What moved here is still the answer to something they said.
+    if (job.moved) job.says(text, ['source_write', 'rebuild', 'model_keep'].includes(tool));
+    this.#tellNews();
+  }
+
+  /** Tells what has finished in the background, when nobody is speaking and somebody is there to hear it. */
+  async #tellNews() {
+    if (this.#telling || this.#closed) return;
+    this.#telling = true;
+    try {
+      while (!this.#running && !this.#queue.length && this.#bridge.peers.length && !this.#closed) {
+        const [job] = this.#jobs.notices;
+        if (!job) return;
+        const text = job.notice;
+        this.#jobs.heard(job);
+        await this.#speak({ device: job.device }, text, job.web);
+      }
+    } finally { this.#telling = false; }
   }
 
   #page(m) { return this.#bridge.peers.find((p) => p.name === m.device); }
 
   /** Answers where they spoke, or on the page they use now if that one has gone. */
-  async #speak(m, text) {
+  async #speak(m, text, web = this.#fromWeb) {
     const peer = this.#page(m) ?? this.#bridge.peers[0];
     const words = text.length > MAX_ANSWER ? `${text.slice(0, MAX_ANSWER)}…` : text;
-    const { n } = this.#line({ who: 'agent', name: this.#app.name, text: words });
+    const { n } = this.#journal.add({ who: 'agent', name: this.#app.name, text: words, ...(web ? { web: true } : {}) });
     if (peer) await this.#bridge.ask(peer, 'say', { text: words, n }).catch(() => {});
-  }
-
-  // ── Progress ──
-
-  #progress({ text, doing }) {
-    if (doing) { this.#send(true); this.#remarked(); this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, doing: doingWords(doing) }); return; }
-    // Words come many times a second; a page needs them only as often as it can show them.
-    this.#text += text ?? '';
-    this.#remark += text ?? '';
-    this.#flush ??= setTimeout(() => this.#send(), 100);
-  }
-
-  #send(now) {
-    if (now) clearTimeout(this.#flush);
-    this.#flush = null;
-    if (this.#text) this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, text: this.#text });
-    this.#text = '';
-  }
-
-  /** A line of the agent's. After it has read the web, it may be quoting a stranger. */
-  #line(line) { return this.#journal.add({ ...line, ...(this.#fromWeb ? { web: true } : {}) }); }
-
-  /** What it said before it did something is a remark, and stays above what it did. */
-  #remarked() {
-    const text = this.#remark.trim();
-    this.#remark = '';
-    if (text) this.#line({ who: 'remark', name: this.#app.name, text });
-  }
-
-  // ── What it does ──
-
-  /** A tool call begins. `key` is whatever will name it when it ends. */
-  #step(key, tool, input) {
-    if (!this.#journal || this.#steps.has(key)) return;
-    this.#remarked();
-    const { parts, ...words } = begun(tool, input);
-    const line = this.#journal.add({ who: 'step', tool, state: 'running', began: Date.now(), waited: 0, ...words });
-    this.#journal.fill(line.n, parts);
-    this.#steps.set(key, { line, tool, input, refused: false });
-  }
-
-  #stepped(key, { input, content = [], failed = false, refused = false, stopped = false, more } = {}) {
-    const step = this.#steps.get(key);
-    if (!step) return;
-    this.#steps.delete(key);
-    const { line } = step;
-    const { parts, ...words } = ended(step.tool, input ?? step.input, content, failed || stopped, more);
-    const state = stopped ? 'stopped' : refused || (failed && step.refused) ? 'refused' : failed ? 'failed' : 'done';
-    this.#journal.fill(line.n, parts);
-    this.#journal.change(line.n, { ...words, ...(this.#fromWeb ? { web: true } : {}), state, ms: Date.now() - line.began - line.waited });
   }
 
   // ── Permission ──
 
   /** Shows one request and resolves true only if the person allows it. */
-  async #ask({ what, title, text, more }) {
+  async #ask(session, { what, title, text, more }) {
+    const { job } = session;
     // Between turns there is nobody's request to act on.
-    if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping) return false;
-    if (!this.#choices.asking && !this.#fromWeb) {
-      this.emit('allowed', { name: this.#app.name, title: visible(title), text: visible(String(text ?? '')) });
+    if (!session.busy || session.stopping) return false;
+    if (!this.#choices.asking && !session.web) {
+      this.emit('allowed', { name: session.app.name, title: visible(title), text: visible(String(text ?? '')) });
       return true;
     }
-    if (!this.#bridge.peers.includes(this.#speaker)) return false;
+    if (!job && !this.#bridge.peers.includes(session.speaker)) return false;
     const shown = visible(String(text ?? '')), details = visible(besides(more, text));
     if (shown.length + details.length > MAX_REQUEST) {
-      this.#bridge.tell({ type: 'note', text: `${this.#app.name} wanted to do something too long to show here in full, so it was refused.` });
+      this.#bridge.tell({ type: 'note', text: `${session.app.name} wanted to do something too long to show here in full, so it was refused.` });
       return false;
     }
     const id = randomBytes(9).toString('base64url');
-    const message = { type: 'agent_request', id, name: this.#app.name, what, title: visible(title), text: shown, details, seconds: ANSWER_WITHIN / 1000 };
-    const asked = Date.now(), open = [...this.#steps.values()];
+    const message = { type: 'agent_request', id, name: job ? `${session.app.name}, in the background` : session.app.name, ...(job ? { job: job.id } : {}), what, title: visible(title), text: shown, details, seconds: ANSWER_WITHIN / 1000 };
+    const over = session.waits();
     return new Promise((done) => {
       const timer = setTimeout(() => this.answer(id, false), ANSWER_WITHIN);
-      const end = (yes) => {
-        // How long it took is not how long the person did.
-        for (const step of open) { step.line.waited += Date.now() - asked; step.refused ||= !yes; }
-        done(yes);
-      };
-      this.#requests.set(id, { message, done: end, timer, until: Date.now() + ANSWER_WITHIN });
-      this.#set('waiting');
+      this.#requests.set(id, { message, session, done: (yes) => { over(yes); done(yes); }, timer, until: Date.now() + ANSWER_WITHIN });
+      if (session === this.#main) this.#set('waiting');
       this.#bridge.tell(message);
       this.emit('request', message);
     });
@@ -514,8 +585,10 @@ export class Host extends EventEmitter {
     return this.#web.has(this.#app.id) || (kept?.web === true && kept.ways === this.#ways);
   }
 
-  #sawWeb() {
-    if (this.#fromWeb || !this.#app) return;
+  #sawWeb(session) {
+    // A job keeps it to itself; what it has to say about it stays marked.
+    if (session.job) session.job.web = true;
+    if (session !== this.#main || this.#fromWeb || !this.#app) return;
     const { id } = this.#app, { root } = this.#bridge;
     this.#web.add(id);
     const all = this.#sessions(), kept = all[id]?.[root];
@@ -528,15 +601,15 @@ export class Host extends EventEmitter {
    * An address is also a way to send something out: a page could have the agent open one with a file of
    * the person's in it. After reading the web it opens a site by itself only if the person just named it.
    */
-  async #goes(to) {
-    if (!this.#fromWeb) return true;
+  async #goes(session, to) {
+    if (!session.web) return true;
     let url;
     try { url = new URL(address(to)); } catch { return true; }
     if (url.href === address('') || Object.values(ENGINES).some((e) => url.href.startsWith(e.find) || url.href === e.home)) return true;
     // Just the site they named: a long path or a question mark has room for more than a name.
-    const words = this.#words.toLowerCase().replace(/[^\p{L}\p{N}-]/gu, ''), site = url.hostname.split('.').at(-2) ?? '';
+    const words = session.words.toLowerCase().replace(/[^\p{L}\p{N}-]/gu, ''), site = url.hostname.split('.').at(-2) ?? '';
     if (url.hostname.split('.').length < 4 && site.length > 3 && words.includes(site) && !url.search && url.pathname.length < 30) return true;
-    return this.#ask({ what: 'network', title: 'Open a web address', text: url.href, more: {} });
+    return this.#ask(session, { what: 'network', title: 'Open a web address', text: url.href, more: {} });
   }
 
   answer(id, allow) {
@@ -546,15 +619,16 @@ export class Host extends EventEmitter {
     clearTimeout(r.timer);
     this.#bridge.tell({ type: 'agent_resolved', id, allowed: allow });
     this.emit('resolved', id, allow);
-    if (!this.#requests.size && this.#state === 'waiting') this.#set('working');
+    if (this.#state === 'waiting' && ![...this.#requests.values()].some((q) => q.session === this.#main)) this.#set('working');
     r.done(allow);
     return true;
   }
 
   // ── Words ──
 
-  #explain(e) {
-    const { name, login, install, least, command } = this.#app;
+  #explain(e, app = this.#app) {
+    if (e.errors) this.emit('trouble', e.errors);
+    const { name, login, install, least, command } = app;
     const own = e.message ? ` It says: ${visible(e.message).slice(0, 600)}` : '';
     const text = {
       missing: `${name} is not installed here: there is no "${command}" on the PATH.${install ? ` See ${install}` : ''}`,
@@ -574,13 +648,13 @@ export class Host extends EventEmitter {
   #sessions() { try { return JSON.parse(readFileSync(this.#file, 'utf8')) ?? {}; } catch { return {}; } }
 
   /** None from before the instructions or tools changed: an agent goes on as it did then, whatever it is told now. */
-  #session(app) {
+  #conversation(app) {
     const kept = this.#sessions()[app]?.[this.#bridge.root];
     return kept?.ways === this.#ways ? kept.id : undefined;
   }
 
   #remember(app, session) {
-    if ((this.#session(app) ?? null) === (session ?? null) && (session || !this.#fromWeb)) return;
+    if ((this.#conversation(app) ?? null) === (session ?? null) && (session || !this.#fromWeb)) return;
     const all = this.#sessions();
     // What the old conversation had read is gone with it.
     if (!session) this.#web.delete(app);
@@ -595,10 +669,12 @@ export class Host extends EventEmitter {
   }
 }
 
+const hash = (...parts) => { const h = createHash('sha256'); for (const p of parts) h.update(typeof p === 'string' ? p : JSON.stringify(p)); return h.digest('hex').slice(0, 12); };
+
 /** One turn: the person's words, then the code, then what the world says about itself and where they were, fenced off. */
-export function prompt({ text, how, device, pointing, pointing_at_start, world, code }) {
+export function prompt({ text, how, device, pointing, pointing_at_start, world, code, background = [], before = '' }) {
   const told = { ...(world ? { world } : {}), pointing, ...(pointing_at_start ? { pointing_at_start } : {}) };
-  return `The person ${how === 'spoken' ? 'said' : 'typed'} on ${device}:\n${text}\n${code ? `\n${code}\n` : ''}\nWhere they are and what they point at, from the running world:\n${fromWorld(told).text}`;
+  return `The person ${how === 'spoken' ? 'said' : 'typed'} on ${device}:\n${text}\n${before ? `\nThe conversation before this, which was yours too:\n${before}\n` : ''}${code ? `\n${code}\n` : ''}${background.length ? `\nWhat goes on in the background, or has ended since you last heard of it, for background_job:\n${JSON.stringify(background)}\n` : ''}\nWhere they are and what they point at, from the running world:\n${fromWorld(told).text}`;
 }
 
 /** The rest of a request, without what `text` already shows. Empty when there is nothing more. */
@@ -614,10 +690,4 @@ function besides(more, text) {
   if (Object.keys(rest).join() === 'input' && typeof rest.input === 'object') rest = rest.input;
   // A text of several lines stays quoted, or it could pass for the lines after it.
   return Object.entries(rest).map(([k, v]) => `${k}: ${typeof v === 'string' && !/[\n\r]/.test(v) ? v : JSON.stringify(v, null, 2)}`).join('\n');
-}
-
-/** What a call to look for something that is still being written will look for, once that much of it is there. */
-export function wordsOf(json) {
-  const m = /(?:^\s*\{|,)\s*"find"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(json);
-  try { return m ? JSON.parse(m[1]) : ''; } catch { return ''; }
 }

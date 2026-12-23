@@ -9,7 +9,7 @@ export class CodexAgent {
 
   async open(resume) {
     const { exe, cwd, door, instructions, model } = this.#ctx;
-    const child = this.#child = new Child(exe, ['app-server'], { cwd, env: agentEnv() });
+    const child = this.#child = new Child(exe, ['app-server'], { cwd, env: agentEnv(), calm: this.#ctx.calm });
     this.#rpc = new Rpc(child, { on: (m, p) => this.#hear(m, p), serve: (m, p) => this.#serve(m, p), version: null });
     child.on('exit', () => this.#turn?.fail(crashed(child)));
     try {
@@ -139,6 +139,16 @@ export class CodexAgent {
     if (method === 'execCommandApproval' || method === 'applyPatchApproval') return { decision: 'denied' };
     throw unsupported(method);
   }
+
+  /** Adds to the turn that is running. Versions that can't say so. */
+  async steer(text) {
+    const turn = this.#turn;
+    if (!turn?.id || turn.stopping) return false;
+    await this.#rpc.request('turn/steer', { threadId: this.#thread, expectedTurnId: turn.id, input: [{ type: 'text', text }] }, 20);
+    return true;
+  }
+
+  calm() { this.#child?.calm(); }
 
   stop() {
     const turn = this.#turn;

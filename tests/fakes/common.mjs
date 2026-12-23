@@ -1,6 +1,7 @@
 // What the fake agent apps share. They act on words in the request: "paint" uses our tools,
 // "shell" wants to run a command, "wait" goes on until it is stopped, "crash" and "limit" fail,
-// "model" writes a model a little at a time, and "count" tells how many turns the conversation has had.
+// "model" writes a model a little at a time, "long" changes a file and goes on until the test lets it
+// finish, "hand" and "job" use the background, and "count" tells how many turns the conversation has had.
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -59,11 +60,67 @@ export async function mcp({ command, args: list, env = {} }) {
   return { tools, call: (name, input) => request('tools/call', { name, arguments: input }), close: () => child.stdin.end() };
 }
 
+/** Whether no other process of this app runs. For an app that allows only one. */
+export function alone() {
+  const file = join(folder, `${app}.pid`);
+  try { process.kill(Number(readFileSync(file, 'utf8')), 0); return false; } catch { writeFileSync(file, String(process.pid)); return true; }
+}
+
+/** What it was told while it worked. */
+export const told = [];
+
+/** Something that takes long: it changes a file, and is done when the test has put `go` in the folder. */
+async function long(text, { tools, say, stopped, use }) {
+  const [, path, from, to] = /^long (\S+) (.+?) => (.+)$/m.exec(text) ?? [];
+  if (path) { use('source_write'); await tools.call('source_write', { path, edits: [{ find: from, replace: to }], rebuild: /^long and build/m.test(text) }); }
+  say('I will take my time.');
+  let over = false;
+  stopped.then(() => { over = true; });
+  const heard = [];
+  while (!existsSync(join(folder, 'go'))) {
+    if (over) return null;
+    // An app that can't be told while it works hears it with a result.
+    const r = await tools.call('source_read', {});
+    heard.push(...told.splice(0), ...r.content.slice(1).map((c) => c.text));
+    if (heard.length) { note({ heard: heard.splice(0) }); }
+    await new Promise((done) => { setTimeout(done, 40); });
+  }
+  if (/^long then tint/m.test(text)) { await tools.call('world_edit', { operations: [{ op: 'set', entity: '1:2', color: 'blue' }], say: 'It is tinted.' }); return '.'; }
+  return 'The long one is ready.';
+}
+
+/** Puts right what kept its work out of the project. */
+async function mend(text, tools) {
+  note({ mending: text });
+  for (const [, path] of text.matchAll(/demos\/hello\/(\S+?\.blood)\b/g)) {
+    const r = await tools.call('source_read', { path });
+    if (r.isError) continue;
+    const content = r.content[0].text.replace(/^(<{7}|={7}|>{7}|\|{7}).*\n/gm, '').replaceAll('BROKEN', 'mended');
+    await tools.call('source_write', { path, content });
+  }
+  return 'It fits now.';
+}
+
 /** What the person said, without what came along with it. */
 const has = (all, word, text = /^The person [^\n]*:\n([^]*?)\n\n/.exec(all)?.[1] ?? all) => new RegExp(`\\n${word}\\b|^${word}\\b`, 'm').test(text);
 
 /** One turn. Returns the answer, or throws. `ways` has the app's own way to do each thing. */
 export async function act(text, { tools, use, allowed, say, stopped, write }) {
+  if (/^(This can't go into the project yet|It compiled, but failed)/.test(text)) return mend(text, tools);
+  if (has(text, 'long')) return long(/^The person [^\n]*:\n([^]*?)\n\n/.exec(text)?.[1] ?? text, { tools, say, stopped, use });
+  if (has(text, 'hand')) {
+    const [, title, task] = /^hand (.+?): (.+)$/m.exec(text);
+    use('background_start');
+    const input = { say: 'I am on it.', title, task };
+    if (write) await write('background_start', JSON.stringify(input));
+    const r = await tools.call('background_start', input);
+    return r.isError ? r.content[0].text : '.';
+  }
+  if (has(text, 'job')) {
+    const [, job, what, message] = /^job (\S+) (\w+) ?(.*)$/m.exec(text);
+    const r = await tools.call('background_job', { job, do: what, ...(message ? { message } : {}) });
+    return r.content[0].text;
+  }
   if (has(text, 'crash')) { process.stderr.write('Segmentation fault, sorry\n'); process.exit(3); }
   if (has(text, 'limit')) throw new Error(LIMIT);
   if (has(text, 'wait')) { say('Working on it'); await stopped; return null; }

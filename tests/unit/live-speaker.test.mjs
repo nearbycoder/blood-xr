@@ -248,6 +248,7 @@ test('words are made before the page asks for them, once, and only if they will 
   for (let i = 0; i < 5; i++) bridge.speakSoon(peer, { text: `This is number ${i}, and it takes a while to say.` });
   await until(() => fakes.log.some((l) => l.got?.stop), 'the oldest to stop');
   await createTools(bridge).call('world_edit', { operations: [{ op: 'set', entity: 'cube', grow: 2 }], say: 'It is bigger now.' });
+  // It is another process that writes down what it was given.
   await until(() => made().includes('It is bigger now.'), 'the words with the edit');
   assert.equal(made().filter((m) => m === 'It is bigger now.').length, 1, 'with the edit, and once');
   bridge.prefer(peer, { muted: true });
