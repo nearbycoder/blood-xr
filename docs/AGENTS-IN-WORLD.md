@@ -423,7 +423,7 @@ In a world with physics, what an agent or a picture adds is solid too. Up to 1.6
 
 A thing out of the browser falls when it is let go. Whatever an edit puts somewhere stays there, even in the air, until something touches it.
 
-Its shape is a few boxes, up to 12 for a loose thing and 28 for a fixed one, on a grid of at most 8 cells along its longest side. So a table keeps the room between its legs, but a ball doesn't roll like one. At most 48 things have a body.
+Its shape is a few boxes, up to 12 for a loose thing and 28 for a fixed one, on a grid of at most 8 cells along its longest side. So a table keeps the room between its legs, but a ball doesn't roll like one. At most 48 things have a body. In the Playground, twelve chairs of six parts took 3 µs more of a frame at rest, and 0.2 ms at worst while they were knocked about. That was in Node on an Apple M5 Max, not in a headset.
 
 The Playground and the Workbench do this. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
 

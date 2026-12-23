@@ -67,7 +67,7 @@ export function sniff(b) {
  * forward, typing }), `note` (something to tell the person) and `closed` (why).
  */
 export class Browser extends EventEmitter {
-  #windowId = null; #options; #chrome = null; #guard = null; #session; #target; #frame; #world = null; #idle = null; #reading = null; #queue = []; #busy = false; #frames = false; #starting = null;
+  #windowId = null; #options; #chrome = null; #guard = null; #session; #target; #frame; #world = null; #idle = null; #reading = null; #queue = []; #busy = false; #frames = false; #starting = null; #closing = null; #closes = 0;
   page = { address: '', title: '', loading: false, back: false, forward: false, typing: false };
   engine = 'google';
 
@@ -92,11 +92,14 @@ export class Browser extends EventEmitter {
   async wake() { if (!this.open || this.#starting) await (this.#starting ??= this.#launch().finally(() => { this.#starting = null; })); }
 
   async #launch() {
-    const { home, exe, also, find } = this.#options;
+    const { home, exe, also, find } = this.#options, closes = this.#closes;
+    // A second Chrome on the same profile hands over to the first and ends, even while that one is on its way out.
+    await this.#closing;
     const guard = this.#guard = await Guard.start({ also, find });
     guard.on('refused', (host) => { try { if (new URL(this.#wanted).hostname.replace(/^\[|\]$/g, '') === host) this.emit('note', 'That address is not on the public internet, and this browser opens nothing else.'); } catch { /* nothing asked for yet */ } });
     let chrome;
     try {
+      if (closes !== this.#closes) throw new BrowserFault('The browser was closed.');
       const window = this.windowed = this.#options.window?.() === true;
       chrome = this.#chrome = new Chrome({ home, exe, proxy: guard.port, width: WIDTH, height: HEIGHT, sharpness: SHARPNESS, window });
       // Someone at the computer can quit it, and that is no fault.
@@ -364,7 +367,7 @@ export class Browser extends EventEmitter {
     const at = await this.#ask(reveal, copy);
     if (!at) return [];
     for (const what of ['press', 'release']) await this.#one({ do: what, ...at });
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 45; i++) {
       await new Promise((r) => setTimeout(r, 60));
       const url = await this.#ask(opened).catch(() => null);
       if (url) return [url];
@@ -451,11 +454,15 @@ export class Browser extends EventEmitter {
     this.emit('closed', why);
   }
 
+  /** Resolves when its process has gone and its profile is free, whoever closed it. */
   async close(why = 'asked') {
     const chrome = this.#chrome;
-    if (!chrome) { this.#guard?.close(); this.#guard = null; return; }
-    this.#over(chrome, why);
-    await chrome.close();
+    this.#closes++;
+    if (chrome) {
+      this.#over(chrome, why);
+      const gone = this.#closing = chrome.close().finally(() => { if (this.#closing === gone) this.#closing = null; });
+    } else { this.#guard?.close(); this.#guard = null; }
+    await this.#closing;
   }
 }
 

@@ -428,6 +428,18 @@ test('if the search asks whether they are a person, they are shown it, and it go
   } finally { Object.assign(google, was); }
 });
 
+test('closed and wanted again at once, it opens every time', { skip }, async () => {
+  const s = bridge.browse, [peer] = bridge.peers;
+  await s.show(peer, `${site.url}/`);
+  for (let i = 0; i < 6; i++) {
+    const over = s.act('close');
+    await s.show(peer, `${site.url}/`);
+    assert.ok(s.open);
+    await over;
+  }
+  await until(() => page.evaluate((to) => app.live.browse.page.address === to, `${site.url}/`), 'the page');
+});
+
 // The window itself is for browse-window.test.mjs, so here it is chosen while the browser is closed.
 test('a window on the computer is a choice that is kept', { skip }, async () => {
   assert.equal(bridge.browse.window, false, 'there is none until someone wants it');
