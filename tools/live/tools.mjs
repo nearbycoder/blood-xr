@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
 import { MODEL_EXAMPLE, MODEL_HELP, TOPICS, guide } from './models.mjs';
+import { KeepFault, namespaceOf, noModels, onceMore, withModel } from './keep.mjs';
 import { BrowserFault } from './browse/chrome.mjs';
 import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
 import { EFFORTS } from './agents/models.mjs';
@@ -30,7 +31,8 @@ Each message is one thing the person just said in the world, with what this comp
 - how something looks, its size, its place, adding or removing things, light: world_edit, with everything in one call. For a hat on something, its position and size are in "pointing" already.
 - something new that is more than a plain shape, such as a car, an animal or a chair: world_edit with "model". If a whole thing is "like" it, one call from that shows it finished. If not, send in your very first message a rough one of 3 to 5 parts, then its big shape made right, then a call to model_help, all without waiting for answers, so that they see it grow; then the details, about eight parts in each call, and "say" with the last.
 - something one of the world's own tools does, such as a speed: experience_call.
-- new behaviour, or a change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
+- a model they want to keep: model_keep, in the "source" for this world, or in their "library" to have it again in others. What is there already is in "their_own_models", and a model can be "like" one of those.
+- new behaviour, or another change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
 A change made with world_edit is all they asked for: when it has worked you are finished. Don't also put it in the source, bake it, or look at files, git or commands for it. If they may want to keep it, they will say so.
 Look first with other tools only when what you need is missing. Don't check a change with a picture or a measurement unless they ask how it looks. If they could have meant something else, do the likelier one and say so. If something can't be done at once, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
@@ -167,7 +169,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         const other = a.operations.find((o) => !EDITS.includes(o?.op));
         if (other) throw new ToolFault(`world_edit takes ${EDITS.join(', ')}; got ${JSON.stringify(other?.op ?? null)}.`);
         const after = await before();
-        try { return [fromWorld(await world(a.device, a.operations))]; } finally { after(); }
+        try { return [fromWorld(await world(a.device, a.operations.map((o) => bridge.library?.expand(o) ?? o)))]; } finally { after(); }
       }, { destructiveHint: false }),
 
     tool('model_help', 'How to describe a model for world_edit: the whole language, how to make one look good, or an example to work from. Or the ready parts with their parameters. Ask for all you need in one call, in the same message as a rough first model.', {
@@ -177,8 +179,38 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       const wrong = about.find((t) => !TOPICS.includes(t));
       if (wrong !== undefined) throw new ToolFault(`"about" is any of ${TOPICS.join(', ')}.`);
       const found = parts === undefined ? null : (await world(device, { op: 'parts', find: parts })).parts;
-      return [...(about.length || found ? about : ['format', 'quality']).map((t) => plain(guide(t))), ...(found ? [plain({ parts: found })] : [])];
+      const own = bridge.library?.list() ?? [];
+      return [...(own.length ? [plain({ their_own_models: own })] : []), ...(about.length || found ? about : ['format', 'quality']).map((t) => plain(guide(t))), ...(found ? [plain({ parts: found })] : [])];
     }, READ),
+
+    tool('model_keep', 'Keep a model that stands in the world, when they ask to keep it. In "source" it becomes part of the experience\'s code, so that everyone who opens it finds it there; this rebuilds. In "library" it is kept on this computer, to be made again at once in any world: {"op":"model","name":…,"position":…,"like":"its name"}, or {"use":"its name"} as a part of another model. One part of a model, "car/wheel", can go there too.', {
+      model: { type: 'string', description: 'Its name in the world.' }, in: { type: 'string', enum: ['source', 'library'] },
+      as: { type: 'string', maxLength: 40, description: 'Its name in the library, if it should have another.' }, about: { type: 'string', maxLength: 200, description: 'For the library: what it is, in a few words.' }, ...SAY, ...DEVICE,
+    }, ['model', 'in'], async (a) => {
+      const it = await world(a.device ?? bridge.peers[0]?.name, { op: 'get', entities: [a.model] });
+      const [whole] = a.model.split('/');
+      const model = it.part ? { ...(await world(it.device, { op: 'get', entities: [whole] })).model, parts: { [a.model.slice(whole.length + 1)]: it.part } } : it.model;
+      if (!model?.parts) throw new ToolFault(`"${a.model.slice(0, 60)}" is not a model that was made with world_edit, so there is no description of it to keep.`);
+      if (a.in === 'library') {
+        const name = a.as ?? a.model.split('/').at(-1);
+        const again = bridge.library.keep(name, a.about ?? '', model);
+        return [plain({ kept: name, in: 'the library on this computer', ...(again ? { note: 'It took the place of an earlier one of that name.' } : {}) })];
+      }
+      if (it.part) throw new ToolFault('Only a whole model can go into the source. A part of one can be kept in the library.');
+      const name = running({}), at = folder(name);
+      if (ask && web?.read && !(await ask({ what: 'file', title: 'Change the experience\'s code', text: `demos/${name}/models.blood`, more: { model } }))) throw new ToolFault('The person did not allow this file to be changed. After reading the web, every file needs their approval.');
+      let old;
+      try { old = readSource(at, 'models.blood'); } catch { old = undefined; }
+      const read = (path) => readSource(at, path);
+      const next = { ...onceMore(read), 'models.blood': withModel(old, namespaceOf(read('exports.blood')), { ...it, model }) };
+      const before = Object.fromEntries(Object.keys(next).map((path) => [path, path === 'models.blood' ? old : read(path)]));
+      const put = (files) => { for (const [path, content] of Object.entries(files)) { const text = writeSource(at, path, { content }); bridge.wrote(name, path, text); wrote(name, path, text); } };
+      put(next);
+      try { return [plain({ kept: it.name, in: `demos/${name}/models.blood`, note: 'It comes from the code now. To change it, change its description there with source_write.' }), ...(await rebuild(name))]; } catch (e) {
+        put({ ...before, 'models.blood': old ?? noModels(namespaceOf(read('exports.blood'))) });
+        throw e;
+      }
+    }, { destructiveHint: true }),
 
     tool('world_undo', 'Take back the last edits made with world_edit, or put them back with "redo".', { steps: { type: 'integer', minimum: 1, description: '1 unless given.' }, redo: { type: 'boolean' }, ...DEVICE }, [],
       async (a) => [fromWorld(await world(a.device, { op: a.redo ? 'redo' : 'undo', ...(a.steps ? { steps: a.steps } : {}) }))], { destructiveHint: false }),
@@ -354,7 +386,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         // It has worked, so they needn't wait for the turn to end to hear so.
         if (name !== 'say' && args.say?.trim()) await (say ? say(args.say) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
-        if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof ToolFault || e instanceof BrowserFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
+        if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof KeepFault || e instanceof ToolFault || e instanceof BrowserFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
         // Messages from a page can quote names from its world.
         result = { content: [e instanceof DeviceFault ? fromWorld({ error: e.message }) : plain(e.message)], isError: true };
         over(result.content, true, more);

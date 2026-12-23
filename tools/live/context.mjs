@@ -115,8 +115,9 @@ export class Context {
       out.pointing = measured(pointing, meshes, materials);
       out.pointing_at_start = measured(before, meshes, materials);
       // What moves or was just made isn't news. Another page, other code or another set of things is.
-      const is = JSON.stringify([peer.experience, peer.name, this.#bridge.lastBuild?.at ?? '', tools]);
-      if (is !== this.#world) out.world = fit({ ...world, tools }, MAX_WORLD);
+      const own = this.#bridge.library?.list().map((m) => m.name) ?? [];
+      const is = JSON.stringify([own, peer.experience, peer.name, this.#bridge.lastBuild?.at ?? '', tools]);
+      if (is !== this.#world) out.world = fit({ ...world, tools, ...(own.length ? { their_own_models: own } : {}) }, MAX_WORLD);
       this.#world = is;
       const at = [pointing, before].flatMap((p) => Object.values(p ?? {})).filter((h) => h?.id && h.id === pointing?.best);
       names = at.map((h) => [h.name, h.mesh, h.material].filter((n) => n && !/^(mesh|material):\d+$/.test(n)).join(' ')).join(' ');

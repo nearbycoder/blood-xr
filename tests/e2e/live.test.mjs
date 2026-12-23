@@ -71,6 +71,27 @@ test('an agent makes a model in steps, changes a part of it, and it is there on 
   assert.deepEqual(errors, []);
 });
 
+test('a model is kept in the code of the world, and in the library for another', { timeout: 90_000 }, async (t) => {
+  const { agent, page, errors, repo } = await scene(t);
+  const call = async (name, args) => { const r = await agent.call(name, args); assert.ok(!r.error, r.text); return r.data; };
+  const parts = { bed: { box: [1, 0.3, 2], at: [0, 0.6, 0], look: 'wood' }, wheel: { use: 'classic wheel', axis: 'x', at: [0.6, 0.34, 0.6], mirror: true, moves: 'spin' } };
+  await call('world_edit', { operations: [{ op: 'model', name: 'cart', position: [1, 0, -3], rotation: [0, 40, 0], looks: { wood: 'oak' }, parts }] });
+  const found = () => page.evaluate(() => app.live.command({ op: 'list', name: 'cart/wheel left' }).then((r) => r.reply.entities.map((e) => [e.position, e.name])));
+  const before = await found();
+  await call('model_keep', { model: 'cart', in: 'library', as: 'hay cart' });
+  await call('model_keep', { model: 'cart', in: 'source' });
+  assert.deepEqual(await found(), before, 'it stands where it stood, once');
+  assert.match(readFileSync(join(repo.dir, 'demos/hello/models.blood'), 'utf8'), /"use":"classic wheel"/);
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await connected(page);
+  assert.deepEqual(await found(), before, 'and for somebody who changed nothing');
+  const again = await call('world_edit', { operations: [{ op: 'model', name: 'second', position: [-1, 0, -3], like: 'hay cart' }] });
+  assert.deepEqual(again.built.parts, ['bed', 'wheel']);
+  assert.ok((await agent.call('world_edit', { operations: [{ op: 'model', name: 'cart', looks: { wood: 'pine' } }] })).text.includes('models.blood'));
+  assert.deepEqual(errors, []);
+});
+
 test('an agent describes, edits, sees and undoes', { timeout: 60_000 }, async (t) => {
   const { agent, page, errors } = await scene(t, { era: '2025-06-18' });
   const world = await agent.call('world_describe');

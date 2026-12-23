@@ -38,7 +38,7 @@ export class Host extends EventEmitter {
   #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false; #web = new Set(); #words = '';
   #home; #journal = null; #steps = new Map(); #remark = ''; #lost = false;
   // What it is writing goes to the page of whoever asked for it.
-  #growing = new Growing((request) => this.#bridge.ask(this.#speaker ?? this.#bridge.choose()[0], 'command', { request }));
+  #growing = new Growing((request) => this.#bridge.ask(this.#speaker ?? this.#bridge.choose()[0], 'command', { request: this.#bridge.library?.expand(request) ?? request }));
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();

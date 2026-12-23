@@ -54,6 +54,8 @@ Metres and degrees. x is right, y up, and **the front of a thing faces +z**. `po
 
 **Limits.** At most 80,000 triangles, and best under 12 materials. More is made coarser by itself, and the reply says so. `detail` 0.5 makes the whole coarser.
 
+**Keeping one.** `model_keep` with `"in": "source"` writes the description into `models.blood` of the experience and rebuilds: from then on the code makes it, for everyone. With `"in": "library"` it goes under a name into the person's own library on their computer; `like` begins from it in any world, and `use` puts it into another model as a part. The first model in the code of a world brings the builder with it: the published `hello` with a sports car in it is 361 KB zipped instead of 57, and took 0.10 to 0.31 seconds longer to start in Node on an M5 Max.
+
 ## How to make it good
 
 1. Get the proportions right first. Think of the real thing's length, width and height in metres and of where its lines run, and put 6 to 9 points on each line of a body.
