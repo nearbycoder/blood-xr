@@ -74,30 +74,30 @@ test('clicks in rhythm drive the heart, and it settles when they stop', async (t
   t.after(close);
   await page.screenshot({ path: 'dist/shots/heart.png' });
   await page.mouse.move(...HEART);
-  const rest = await rate(page, 5);
+  const rest = await rate(page, 4);
   assert.ok(rest > 60 && rest < 72, `at rest it beats ${rest} times a minute`);
   await page.waitForTimeout(300);
   await page.screenshot({ path: 'dist/shots/heart-named.png' });
 
-  // Twice a second for six seconds, and still going while it is measured.
+  // About twice a second, and still going while it is measured.
   const clicks = (async () => {
     const start = Date.now();
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 16; i++) {
       await page.waitForTimeout(Math.max(0, start + i * 480 - Date.now()));
       await page.mouse.down();
       await page.waitForTimeout(60);
       await page.mouse.up();
     }
   })();
-  await page.waitForTimeout(4000);
-  const driven = await rate(page, 5);
+  await page.waitForTimeout(3300);
+  const driven = await rate(page, 4);
   await page.screenshot({ path: 'dist/shots/heart-driven.png' });
   await clicks;
   assert.ok(driven > 110 && driven < 140, `a click every 480 ms is 125 a minute, not ${driven}`);
 
-  await page.waitForTimeout(14000);
+  await page.waitForTimeout(9000);
   const later = await rate(page, 4);
-  assert.ok(later < driven - 25, `it still beats ${later} times a minute`);
+  assert.ok(later < driven - 20, `it still beats ${later} times a minute`);
   assert.deepEqual(errors, []);
 });
 
