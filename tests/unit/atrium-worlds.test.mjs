@@ -9,11 +9,11 @@ const list = readFileSync(new URL('atrium/worlds.blood', demos), 'utf8');
 const places = [...list.matchAll(/Place \{ name: "([^"]*)", folder: "([^"]*)", mini: (\d+)/g)]
   .map(([, name, folder, mini]) => ({ name, folder, mini }));
 const open = places.filter((p) => p.folder);
-/** Worlds that aren't for visitors, the atrium itself, and the playground, as all ten arches are taken. */
-const NOT_SHOWN = ['atrium', 'bench-world', 'playground'];
+/** Worlds that aren't for visitors, and the atrium itself. */
+const NOT_SHOWN = ['atrium', 'bench-world'];
 
 test('every arch leads to a world that exists', () => {
-  assert.equal(places.length, 10);
+  assert.equal(places.length, 11);
   for (const { name, folder } of open) {
     assert.ok(existsSync(new URL(`${folder}/index.html`, demos)), `${name} leads to demos/${folder}, which isn't there`);
   }
