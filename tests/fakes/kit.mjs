@@ -33,16 +33,17 @@ export function install(t, names = Object.keys(SPEAKS)) {
 }
 
 /** A bridge with one page, which keeps what it was sent. */
-export function fakeBridge({ mode = 'flat', root = repo } = {}) {
+export function fakeBridge({ mode = 'flat', root = repo, browse, screenshot = {} } = {}) {
   const sent = [], said = [], edits = [];
   const keep = (m) => { sent.push(m); bridge.emit('sent', m); };
   const peer = { name: 'Quest 3', experience: 'hello', mode, problems: [], ws: { send: (text) => keep(JSON.parse(text)) } };
   const bridge = Object.assign(new EventEmitter(), {
-    root, peers: [peer], speaker: peer, experience: 'hello', hearing: false, wifi: false, addresses: ['http://localhost:1'],
+    root, browse, peers: [peer], speaker: peer, experience: 'hello', hearing: false, wifi: false, addresses: ['http://localhost:1'],
     pairing: { code: () => ({ code: '123456', seconds: 300 }), link: () => 'link', paired: [] },
     choose: () => [peer], tell: keep, sent, said, edits,
     async ask(_, method, params) {
       if (method === 'say') { said.push(params.text); bridge.emit('spoken', params.text); return { reply: { ok: true } }; }
+      if (method === 'screenshot') return screenshot;
       edits.push({ method, params });
       return { reply: { ok: true, results: [{ ok: true }] } };
     },

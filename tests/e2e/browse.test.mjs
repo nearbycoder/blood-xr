@@ -130,7 +130,7 @@ test('what is under a point, and the largest copy of it', { skip }, async () => 
 });
 
 test('it closes by itself when nobody uses it, and opens again', { skip }, async () => {
-  const mine = new Browser({ home: mkdtempSync(join(home, 'idle-')), also: [`127.0.0.1:${site.port}`], idle: 300 });
+  const mine = new Browser({ home: mkdtempSync(join(home, 'idle-')), also: [`127.0.0.1:${site.port}`], idle: 1500 });
   const closed = new Promise((done) => mine.once('closed', done));
   await mine.start(`${site.url}/long`);
   assert.equal(await closed, 'idle');

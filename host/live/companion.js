@@ -259,6 +259,7 @@ export class Companion {
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
       ['Yes', say('Yes.')], ['No', say('No.')],
+      ...(live.state.browser ? [[live.browse.open ? 'Close the browser' : 'Open the browser', () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); this.panel.tell({ list: null }); }]] : []),
       ...(live.state.models.list.length ? [['Model...', () => { this.#page = 0; this.#models(); }]] : []),
       ...(live.state.agent.id ? [[live.state.agent.asks ? 'Approve everything' : 'Ask me first', () => { live.setAsking(!live.state.agent.asks); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
     ];

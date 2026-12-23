@@ -16,6 +16,8 @@ const READ_EVERY = 500;
 const IDLE = 10 * 60_000;
 const LARGEST_FILE = 40 << 20;
 const PATIENCE = 8000;
+/** How long one press, move or scroll may take before the next goes anyway. */
+const ANSWERS_IN = 1000;
 
 /** Where a search goes. The first is where the browser starts. */
 export const ENGINES = {
@@ -113,7 +115,7 @@ export class Browser extends EventEmitter {
   #listen(chrome) {
     const mine = (name, run) => chrome.on(name, (p, session) => { if (session === this.#session) run(p); });
     mine('Page.screencastFrame', (p) => this.emit('frame', Buffer.from(p.data, 'base64'), p.sessionId));
-    mine('Page.frameNavigated', ({ frame }) => { if (!frame.parentId) { this.#frame = frame.id; this.#world = null; this.#say({ address: frame.url, typing: false }); } });
+    mine('Page.frameNavigated', ({ frame }) => { if (!frame.parentId) { this.#frame = frame.id; this.#world = null; this.#moved(); this.#say({ address: frame.url, typing: false }); } });
     mine('Page.navigatedWithinDocument', ({ frameId, url }) => { if (frameId === this.#frame) { this.#say({ address: url }); this.#read(); } });
     mine('Page.frameStartedLoading', ({ frameId }) => { if (frameId === this.#frame) this.#say({ loading: true }); });
     mine('Page.frameStoppedLoading', ({ frameId }) => { if (frameId === this.#frame) { this.#say({ loading: false }); this.#read(); } });
@@ -200,14 +202,21 @@ export class Browser extends EventEmitter {
   async watch(on) {
     if (on === this.#frames) return;
     this.#frames = on;
-    await this.#do(on ? 'Page.startScreencast' : 'Page.stopScreencast', on ? { format: 'jpeg', quality: 82, maxWidth: WIDTH * 2, maxHeight: HEIGHT * 2, everyNthFrame: 1 } : {});
+    if (!on) return void await this.#do('Page.stopScreencast').catch(() => {});
+    // Between two sites there is a moment with no page to take a picture of.
+    for (let tries = 0; this.#frames && this.open; tries++) {
+      try { return void await this.#do('Page.startScreencast', { format: 'jpeg', quality: 82, maxWidth: WIDTH * 2, maxHeight: HEIGHT * 2, everyNthFrame: 1 }); } catch (e) {
+        if (tries > 50) { this.#frames = false; throw e; }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
   }
 
   /** The whole picture again, for someone who has none yet. */
   async again() {
     if (!this.#frames) return;
     this.#frames = false;
-    await this.#do('Page.stopScreencast');
+    await this.#do('Page.stopScreencast').catch(() => {});
     await this.watch(true);
   }
 
@@ -230,9 +239,15 @@ export class Browser extends EventEmitter {
     if (!this.#busy) this.#work();
   }
 
+  #moved = () => {};
   async #work() {
     this.#busy = true;
-    while (this.#queue.length) await this.#one(this.#queue.shift()).catch(() => {});
+    while (this.#queue.length) {
+      // Chrome never answers for an event that was on its way while the page changed to another.
+      let late;
+      await Promise.race([this.#one(this.#queue.shift()).catch(() => {}), new Promise((ok) => { late = setTimeout(ok, ANSWERS_IN); this.#moved = ok; })]);
+      clearTimeout(late);
+    }
     this.#busy = false;
   }
 
@@ -324,6 +339,15 @@ export class Browser extends EventEmitter {
     const { cssVisualViewport: v } = await this.#do('Page.getLayoutMetrics');
     const { data } = await this.#do('Page.captureScreenshot', { format: 'png', clip: { x: v.pageX + x, y: v.pageY + y, width: Math.max(w, 8), height: Math.max(h, 8), scale: Math.min(3, Math.max(1, 1000 / Math.max(w, h))) } });
     return { bytes: Buffer.from(data, 'base64'), type: 'png', from: 'screen' };
+  }
+
+  /** A JPEG of a part of what is shown, or of all of it, in base64. */
+  async see(rect) {
+    this.#awake();
+    const { x, y, w, h } = rect ?? { x: 0, y: 0, w: WIDTH, h: HEIGHT };
+    const { cssVisualViewport: v } = await this.#do('Page.getLayoutMetrics');
+    const { data } = await this.#do('Page.captureScreenshot', { format: 'jpeg', quality: 80, clip: { x: v.pageX + x, y: v.pageY + y, width: Math.max(w, 8), height: Math.max(h, 8), scale: Math.min(2, Math.max(0.5, 1000 / Math.max(w, h))) } });
+    return data;
   }
 
   // ── The end ──

@@ -28,6 +28,12 @@ export function experiences() {
   return readdirSync(join(root, 'demos')).filter((d) => existsSync(join(root, 'demos', d, 'package.blood'))).sort();
 }
 
+/** The web browser that stands in a world. Only tools/live serves it, so no website has it. */
+export const BROWSER = 'browse';
+
+/** The folder that a name is built from. */
+export const folderOf = (name) => (name === BROWSER ? 'engine/browse' : `demos/${name}`);
+
 async function run(command, args) {
   let result;
   // Of several compilers that start together, one is sometimes told that another has taken over.
@@ -121,7 +127,7 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
   // publish.mjs compiles a copy of the source and waits for it, so it gets a process of its own.
   const { ok, text } = publish
     ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...names])
-    : await blood(['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
+    : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
   const ms = () => Math.round(performance.now() - started);
   // Under a compiler error, publish.mjs adds where in itself it stopped.
   if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text.split(/\n(?:file|node):/)[0]) };
@@ -206,7 +212,7 @@ async function main(args) {
   }
   if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
   const all = experiences();
-  const unknown = names.filter((n) => !all.includes(n));
+  const unknown = names.filter((n) => n !== BROWSER && !all.includes(n));
   if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
   const wanted = names.length ? [...new Set(names)] : all;
   const wide = Math.max(...wanted.map((n) => n.length));

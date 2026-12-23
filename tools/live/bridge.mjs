@@ -13,6 +13,8 @@ import { createServer as createNet } from 'node:net';
 import { homedir } from 'node:os';
 import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BROWSER } from '../build.mjs';
+import { BrowseService } from './browse/service.mjs';
 import { Builder } from './builder.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
 import { experiences } from './files.mjs';
@@ -45,7 +47,7 @@ export class Bridge extends EventEmitter {
 
   #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map();
 
-  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true } = {}) {
+  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true, browse } = {}) {
     super();
     this.root = realpathSync(root);
     this.wifi = wifi;
@@ -53,6 +55,7 @@ export class Bridge extends EventEmitter {
     this.pairing = new Pairing(home, { forget });
     this.builder = new Builder(this.root);
     this.voice = new Voice(home);
+    this.browse = new BrowseService(this, home, browse);
     /** Connected pages, most recently active first. */
     this.peers = [];
     this.lastBuild = null;
@@ -148,6 +151,7 @@ export class Bridge extends EventEmitter {
   }
 
   close() {
+    this.browse.close();
     for (const t of this.#timers) clearInterval(t);
     for (const stop of this.#stops) stop();
     for (const ws of this.#sockets) ws.close(1001);
@@ -191,7 +195,16 @@ export class Bridge extends EventEmitter {
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
     if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
+    if (path.startsWith('/live/plucked/')) return this.#plucked(path, res);
     return this.#file(path, req, res);
+  }
+
+  /** A picture or model taken out of a web page. They stay on this computer, outside of the repository. */
+  #plucked(path, res) {
+    const file = this.browse.file(path.slice('/live/plucked/'.length));
+    if (!file) return void res.writeHead(404).end();
+    // Whatever it really is, it can only be shown as what its name says, and never run.
+    res.writeHead(200, { 'content-type': TYPES[extname(file)], 'content-security-policy': "default-src 'none'; sandbox" }).end(readFileSync(file));
   }
 
   /** Speech for a paired device whose browser has none: a recording in and words out, or the reverse. */
@@ -240,7 +253,7 @@ export class Bridge extends EventEmitter {
     if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
     const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
     let body;
-    if (wasm && experiences(this.root).includes(wasm)) {
+    if (wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
       const build = await this.builder.current(wasm);
       if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
       res.setHeader('x-bxr-build', build.id);
@@ -311,7 +324,7 @@ export class Bridge extends EventEmitter {
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
     peer.page = clip(m.page, 64);
     this.peers.unshift(peer);
-    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening }));
+    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available }));
     this.emit('joined', peer);
     // It may have missed a rebuild while it was away.
     const good = this.builder.good.get(peer.experience);
@@ -326,7 +339,10 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'said') {
       this.touch(peer);
       const text = clip(m.text, 2000).trim();
-      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), ...this.browse.told(peer, m) });
+    } else if (m.type === 'browse') {
+      this.touch(peer);
+      this.browse.heard(m, peer);
     } else if (m.type === 'agent') {
       this.emit('agent', m, peer);
     } else if (m.type === 'mode') {
@@ -395,6 +411,7 @@ export class Bridge extends EventEmitter {
       try { if (readFileSync(join(this.root, file), 'utf8') === this.#written.get(file)) return; } catch { return; }
       this.#written.delete(file);
     }
+    if (folder === 'engine') this.builder.good.delete(BROWSER);
     const name = folder === 'demos' ? path.split(sep)[0] : null;
     const running = new Set(this.peers.map((p) => p.experience).filter((e) => !name || e === name));
     if (!file.endsWith('.blood')) {

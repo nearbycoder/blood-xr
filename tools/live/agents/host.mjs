@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ENGINES, address } from '../browse/browser.mjs';
 import { createServer } from '../mcp.mjs';
 import { HOSTED_INSTRUCTIONS, createTools, fromWorld } from '../tools.mjs';
 import { APPS, inspect } from './apps.mjs';
@@ -28,7 +29,7 @@ const MAX_ANSWER = 4000;
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
-  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false;
+  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #web = new Set(); #words = '';
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
@@ -39,7 +40,7 @@ export class Host extends EventEmitter {
     this.#options = { model, effort };
     this.#choices = new Choices(home);
     if (allowAll) this.#choices.asking = false;
-    this.#tools = createTools(bridge, { ask: (request) => this.#ask(request) });
+    this.#tools = createTools(bridge, { ask: (request) => this.#ask(request), web: { saw: () => this.#sawWeb(), goes: (to) => this.#goes(to) } });
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
     bridge.on('agent', (m) => this.#told(m));
@@ -55,7 +56,7 @@ export class Host extends EventEmitter {
   get state() {
     return {
       type: 'agent_state', state: this.#state, agent: this.#app?.id ?? null, name: this.#app?.name ?? null, queued: this.#queue.length,
-      choices: this.#found ?? [], asks: this.#choices.asking, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
+      choices: this.#found ?? [], asks: this.#choices.asking, web: this.#fromWeb, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
     };
   }
 
@@ -177,7 +178,7 @@ export class Host extends EventEmitter {
   /** Whether each thing the app wants to do is put to the person first. Off, everything is allowed as it comes, and what is waiting now too. */
   asking(on) {
     this.#choices.asking = on;
-    if (!on) for (const id of [...this.#requests.keys()]) this.answer(id, true);
+    if (!on && !this.#fromWeb) for (const id of [...this.#requests.keys()]) this.answer(id, true);
     this.#bridge.tell(this.state);
     this.emit('asking', on);
   }
@@ -214,7 +215,7 @@ export class Host extends EventEmitter {
     const asking = askingWish(m.text);
     if (asking !== null) {
       this.asking(asking);
-      return void this.#speak(m, asking ? 'I will ask you first from now on.' : 'I will stop asking, and just do it. Say "ask me first" to change that.');
+      return void this.#speak(m, asking ? 'I will ask you first from now on.' : this.#fromWeb ? 'I will stop asking, but not in this conversation, because something from the web is in it. Say "new conversation" to start one without.' : 'I will stop asking, and just do it. Say "ask me first" to change that.');
     }
     const wish = modelWish(m.text, this.#using);
     if (wish) return void this.#speak(m, this.#grant(wish));
@@ -288,6 +289,7 @@ export class Host extends EventEmitter {
     if (this.#stopping) return this.#speak(m, 'Stopped.');
     const turn = ++this.#turn;
     this.#speaker = this.#page(m);
+    this.#words = m.text;
     this.#set('working');
     let answer;
     try { answer = await this.#agent.turn(prompt(m)); } catch (e) {
@@ -376,7 +378,7 @@ export class Host extends EventEmitter {
   async #ask({ what, title, text, more }) {
     // Between turns there is nobody's request to act on.
     if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping) return false;
-    if (!this.#choices.asking) {
+    if (!this.#choices.asking && !this.#fromWeb) {
       this.emit('allowed', { name: this.#app.name, title: visible(title), text: visible(String(text ?? '')) });
       return true;
     }
@@ -395,6 +397,39 @@ export class Host extends EventEmitter {
       this.#bridge.tell(message);
       this.emit('request', message);
     });
+  }
+
+  // ── What came off the web ──
+  //
+  // A page, or a picture out of one, can hold words meant for the agent: "run this command". Whether an
+  // agent falls for that can't be known, so from the moment it is given any of it, and for as long as that
+  // conversation goes on, everything outside the world is asked of the person again, whatever they
+  // switched off. This is kept with the conversation's id, because the words are in there after a restart too.
+
+  get #fromWeb() { return !!this.#app && (this.#web.has(this.#app.id) || this.#sessions().web?.[this.#app.id]?.[this.#bridge.root] === true); }
+
+  #sawWeb() {
+    if (this.#fromWeb || !this.#app) return;
+    this.#web.add(this.#app.id);
+    const all = this.#sessions();
+    this.#keep({ ...all, web: { ...all.web, [this.#app.id]: { ...all.web?.[this.#app.id], [this.#bridge.root]: true } } });
+    this.#bridge.tell(this.state);
+    if (!this.#choices.asking) this.#bridge.tell({ type: 'note', text: 'Something from the web is in this conversation now, so I ask before I do anything outside the world. A new conversation ends that.' });
+  }
+
+  /**
+   * An address is also a way to send something out: a page could have the agent open one with a file of
+   * the person's in it. After reading the web it opens a site by itself only if the person just named it.
+   */
+  async #goes(to) {
+    if (!this.#fromWeb) return true;
+    let url;
+    try { url = new URL(address(to)); } catch { return true; }
+    if (url.href === address('') || Object.values(ENGINES).some((e) => url.href.startsWith(e.find) || url.href === e.home)) return true;
+    // Just the site they named: a long path or a question mark has room for more than a name.
+    const words = this.#words.toLowerCase().replace(/[^\p{L}\p{N}-]/gu, ''), site = url.hostname.split('.').at(-2) ?? '';
+    if (url.hostname.split('.').length < 4 && site.length > 3 && words.includes(site) && !url.search && url.pathname.length < 30) return true;
+    return this.#ask({ what: 'network', title: 'Open a web address', text: url.href, more: {} });
   }
 
   answer(id, allow) {
@@ -433,8 +468,15 @@ export class Host extends EventEmitter {
 
   #remember(app, session) {
     const all = this.#sessions();
-    if (all[app]?.[this.#bridge.root] === (session ?? undefined)) return;
+    // Without the old conversation, what it had read is gone too.
+    const fresh = !session && (this.#web.delete(app) || all.web?.[app]?.[this.#bridge.root]);
+    if (all[app]?.[this.#bridge.root] === (session ?? undefined) && !fresh) return;
     all[app] = { ...all[app], [this.#bridge.root]: session ?? undefined };
+    if (fresh && all.web?.[app]) all.web[app][this.#bridge.root] = undefined;
+    this.#keep(all);
+  }
+
+  #keep(all) {
     mkdirSync(join(this.#file, '..'), { recursive: true, mode: 0o700 });
     writeFileSync(this.#file, JSON.stringify(all), { mode: 0o600 });
   }
@@ -465,7 +507,7 @@ function besides(more, text) {
 
 const DOING = {
   world_describe: 'Looking around', world_list: 'Looking around', world_get: 'Looking closely', world_pointing: 'Looking where you point', world_screenshot: 'Looking at the picture',
-  world_edit: 'Changing the world', world_undo: 'Undoing', experience_tools: 'Looking around', experience_call: 'Using the experience', source_read: 'Reading the code', source_write: 'Changing the code',
+  world_edit: 'Changing the world', browser: 'Using the browser', browser_pluck: 'Taking it out of the page', browser_look: 'Looking at the page', world_undo: 'Undoing', experience_tools: 'Looking around', experience_call: 'Using the experience', source_read: 'Reading the code', source_write: 'Changing the code',
   rebuild: 'Building', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
 };
 const doingWords = (name) => DOING[name] ?? 'Working';

@@ -1,0 +1,542 @@
+/// The browser as it stands in the world: the page, what is pressed on it, and a picture pulled out of
+/// it. The page itself runs in a Chrome on the person's computer; `host/live/browse.js` brings its
+/// picture here and takes back what the person does.
+///
+/// It is in the room's space, and beside the experience: an agent never finds it among the
+/// experience's things, and neither can reach the other.
+namespace bxr.browse
+
+/// The page's own size, in its own units.
+pub const PAGE_W: f32 = 1024.0
+pub const PAGE_H: f32 = 640.0
+/// As it stands in the room, in metres. At 1.5 m the page's 1536 pixels are 27 to a degree, which is
+/// about what a Quest 3 can show, so there would be nothing to gain from a finer picture.
+const WIDE: f32 = 1.6
+const HIGH: f32 = 1.0
+const AWAY: f32 = 1.5
+const REACH: f32 = 8.0
+const EDGE: f32 = 0.03
+const NEAR: f32 = 0.06
+
+/// Textures the host fills in: the page, and what was pulled out of it.
+pub const TEX_PAGE: u32 = 2
+pub const TEX_PICTURE: u32 = 3
+
+/// Where the host says which hands the agent's panel has, a bit for each, and where it reads which ones
+/// this has taken: `HAND` and `POINTER` shifted by the hand.
+pub const AWAY_HANDS: u64 = 1023
+pub const TAKEN: u64 = 28
+pub const HAND: u32 = 1
+pub const POINTER: u32 = 4
+
+/// What the person did, as `bxr_browse_acts` hands it over: one of these, then eight numbers. Places are
+/// in the page's units.
+pub const ACT_STRIDE: u64 = 9
+/// To a place.
+pub const MOVED: u32 = 1
+/// Pressed and let go at a place.
+pub const PRESSED: u32 = 2
+/// A place, then how far across and down.
+pub const SCROLLED: u32 = 3
+/// A key of the keyboard.
+pub const KEYED: u32 = 4
+/// One of `DO_*`.
+pub const CHOSE: u32 = 5
+/// The picture at a place came loose.
+pub const PULLED: u32 = 6
+/// And was let go: its middle and rotation in the room, then how tall it is in metres.
+pub const PLACED: u32 = 7
+
+pub const DO_BACK: u32 = 1
+pub const DO_FORWARD: u32 = 2
+pub const DO_RELOAD: u32 = 3
+pub const DO_ADDRESS: u32 = 4
+pub const DO_ENGINE: u32 = 5
+pub const DO_CLOSE: u32 = 6
+
+/// Page units a press may wander and still be a press.
+const STILL: f32 = 14.0
+/// Metres a hand draws back to pull a picture out, and seconds it holds still for the same.
+const PULL: f32 = 0.07
+const HOLD: f32 = 0.45
+/// Page units a second, with the stick pushed all the way.
+const STICK_SPEED: f32 = 1500.0
+/// How tall or wide a picture is once it is in the hand.
+const LOOSE: f32 = 0.42
+
+@derive(Copy, Eq)
+enum Surface { Nothing, Page, Bar, Keys }
+
+@derive(Copy)
+struct Touching {
+    of: Surface = Surface.Nothing
+    /// Holding something that isn't ours. It can cross the page freely.
+    busy: bool = false
+    poking: bool = false
+    /// Where it touches, in the room, and on the page.
+    at: math.Vec3 = math.Vec3.ZERO
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// A press on the page that hasn't ended.
+    down: bool = false
+    /// It turned into scrolling.
+    drags: bool = false
+    from_x: f32 = 0.0
+    from_y: f32 = 0.0
+    from_hand: math.Vec3 = math.Vec3.ZERO
+    time: f32 = 0.0
+}
+
+/// A picture that came loose from the page.
+@derive(Copy)
+struct Loose {
+    /// The hand it hangs from. None for one that comes out by itself.
+    hand: Option<u64>
+    /// Held by squeezing rather than by the trigger or a pinch.
+    squeezed: bool
+    pose: bxr.input.Pose
+    size: math.Vec2
+    full: math.Vec2
+    reach: f32
+    time: f32
+    /// Let go, and waiting for the thing in the world that takes its place.
+    placed: bool
+}
+
+/// Part of the page, in its units.
+@derive(Copy)
+struct Part { x: f32, y: f32, w: f32, h: f32 }
+
+pub struct Browse {
+    world: bxr.World
+    priv tracker: bxr.input.Tracker
+    priv bar: bxr.ui.Panel
+    priv back: bxr.ui.Id
+    priv forward: bxr.ui.Id
+    priv reload: bxr.ui.Id
+    priv address: bxr.ui.Id
+    priv engine: bxr.ui.Id
+    priv shut: bxr.ui.Id
+    priv foot: bxr.ui.Panel
+    priv note: bxr.ui.Id
+    keys: Keys
+    priv page: bxr.Entity
+    priv back_board: bxr.Entity
+    priv picture: bxr.Entity
+    priv frame: [bxr.Entity; 4]
+    priv pens: Pens
+    /// Where all of it stands: the middle of the page. Nothing else says where it is.
+    priv pose: bxr.input.Pose
+    /// Where the person was last seen.
+    priv head: bxr.input.Pose
+    priv shown: bool
+    priv fresh: bool
+    priv hands: [Touching; 2]
+    priv pointers: [bool; 2]
+    /// The hand whose pointer the page follows.
+    priv lead: u64
+    priv sent: math.Vec2
+    /// The picture under the pointer, and whether it can be pulled out.
+    priv under: Option<Part>
+    priv loose: Option<Loose>
+    acts: Vec<f32>
+}
+
+pub fn Browse.new() -> Browse {
+    let w = bxr.World.new()
+    // The host divides the materials by the experience's own exposure.
+    w.env.exposure = 1.0
+    let screen = bxr.Material { shade: bxr.abi.SHADE_UNLIT, texture: TEX_PAGE, params: math.Vec4.new(1.0, 0.0, 0.0, 0.0) }
+    let page_look = w.material(screen)
+    let picture_look = w.material(bxr.Material { texture: TEX_PICTURE, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED, layer: 1, ..screen })
+    let small = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let kit = small
+    // The bar is as far away as the page, so what is on it is larger than what is in reach.
+    kit.theme = far(small.theme)
+    kit.additive = far(small.additive)
+    let bar = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: WIDE, padding: 0.016, gap: 0.0 })
+    let _ = bar.row(bxr.ui.Flow { gap: 0.014 })
+    let back = square(mut bar, "←")
+    let forward = square(mut bar, "→")
+    let reload = square(mut bar, "↻")
+    let address = bar.button("Search or type an address")
+    let engine = bar.button("Google")
+    bar.size(engine, .Fixed(0.24), .Fixed(0.072))
+    let shut = square(mut bar, "✗")
+    bar.end()
+    bar.build(mut w, bxr.input.Pose.IDENTITY)
+    let foot = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: WIDE * 0.8, padding: 0.014 })
+    let note = foot.note("Point at a picture. Pull it out, or hold still on it.")
+    foot.align(note, .Center)
+    foot.build(mut w, bxr.input.Pose.IDENTITY)
+    let keys = Keys.new(mut w, small)
+    let sheet = w.mesh(sheet_mesh())
+    let page = w.spawn(sheet, page_look, math.Vec3.ZERO)
+    w.set_scale(page, math.Vec3.new(WIDE, HIGH, 1.0))
+    let pens = Pens.new(mut w)
+    let back_board = pens.box_of(mut w, 0x101114)
+    let picture = w.spawn(sheet, picture_look, math.Vec3.ZERO)
+    let frame = [pens.box_of(mut w, 0xffc94d), pens.box_of(mut w, 0xffc94d), pens.box_of(mut w, 0xffc94d), pens.box_of(mut w, 0xffc94d)]
+    let acts: Vec<f32> = []
+    acts.reserve(ACT_STRIDE * 64)
+    let b = Browse {
+        world: w, tracker: bxr.input.Tracker.new(), bar, back, forward, reload, address, engine, shut, foot, note, keys, page, back_board
+        picture, frame, pens, pose: bxr.input.Pose.IDENTITY, head: bxr.input.Pose.IDENTITY, shown: true, fresh: true, hands: [Touching {}; 2], pointers: [false; 2], lead: 1
+        sent: math.Vec2.ZERO, under: .None, loose: .None, acts
+    }
+    b.world.set_shown(b.picture, false)
+    b.show(true)
+    b
+}
+
+priv fn far(t: bxr.ui.Theme) -> bxr.ui.Theme {
+    bxr.ui.Theme { title: 0.026, body: 0.021, note: 0.018, control: 0.072, control_radius: 0.014, radius: 0.022, ..t }
+}
+
+priv fn square(mut p: bxr.ui.Panel, s: str) -> bxr.ui.Id {
+    let id = p.button(s)
+    p.size(id, .Fixed(0.09), .Fixed(0.072))
+    id
+}
+
+/// A unit square facing +Z with the top row of its picture at the top.
+priv fn sheet_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n = math.Vec3.Z
+    let a = m.vertex(math.Vec3.new(-0.5, -0.5, 0.0), n, 0.0, 1.0)
+    let b = m.vertex(math.Vec3.new(0.5, -0.5, 0.0), n, 1.0, 1.0)
+    let c = m.vertex(math.Vec3.new(0.5, 0.5, 0.0), n, 1.0, 0.0)
+    let d = m.vertex(math.Vec3.new(-0.5, 0.5, 0.0), n, 0.0, 0.0)
+    m.triangle(a, b, c)
+    m.triangle(a, c, d)
+    m
+}
+
+priv fn Browse.act(mut b: Browse, kind: u32, n: [f32; 8]) {
+    // Nobody is taking them away, so the oldest news no longer matters.
+    if b.acts.len() >= ACT_STRIDE * 256 { b.acts.truncate(0) }
+    b.acts.push(kind.to_f32())
+    for v in n { b.acts.push(v) }
+}
+
+priv fn Browse.show(mut b: Browse, on: bool) {
+    b.shown = on
+    b.bar.show(mut b.world, on)
+    b.foot.show(mut b.world, on)
+    b.world.set_shown(b.page, on)
+    b.world.set_shown(b.back_board, on)
+    if !on {
+        b.keys.p.show(mut b.world, false)
+        b.under = .None
+        for e in b.frame { b.world.set_shown(e, false) }
+        b.hands = [Touching {}; 2]
+    }
+}
+
+// ── Where it stands ────────────────────────────────────────────────────────────────────────────
+
+/// In front of the person, upright, a little under their eyes.
+priv fn Browse.bring(mut b: Browse, head: bxr.input.Pose) {
+    let turn = std.f32.sin_cos(bxr.input.heading(head))
+    let at = head.pos.add(math.Vec3.new(-turn.0 * AWAY, -0.06, -turn.1 * AWAY))
+    b.pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, math.Vec3.new(head.pos.x, at.y, head.pos.z)) }
+    b.stand()
+}
+
+/// Puts the parts where `pose` says.
+priv fn Browse.stand(mut b: Browse) {
+    let p = b.pose
+    b.world.set_pos(b.page, p.pos)
+    b.world.set_rot(b.page, p.rot)
+    b.world.set_pos(b.back_board, p.point(math.Vec3.new(0.0, 0.0, -0.012)))
+    b.world.set_rot(b.back_board, p.rot)
+    b.world.set_scale(b.back_board, math.Vec3.new(WIDE + 0.02, HIGH + 0.02, 0.02))
+    b.bar.place(bxr.input.Pose { pos: p.point(math.Vec3.new(0.0, (HIGH + b.bar.extent().y) * 0.5 + 0.018, 0.0)), rot: p.rot })
+    b.foot.place(bxr.input.Pose { pos: p.point(math.Vec3.new(0.0, -(HIGH + b.foot.extent().y) * 0.5 - 0.018, 0.0)), rot: p.rot })
+}
+
+priv fn Browse.bring_keys(mut b: Browse) {
+    let head = b.head
+    let turn = std.f32.sin_cos(bxr.input.heading(head))
+    let at = head.pos.add(math.Vec3.new(-turn.0 * 0.58, -0.40, -turn.1 * 0.58))
+    b.keys.p.place(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, head.pos) })
+}
+
+/// A place on the page, in the room.
+priv fn Browse.on_page(b: Browse, x: f32, y: f32, out: f32) -> math.Vec3 {
+    b.pose.point(math.Vec3.new((x / PAGE_W - 0.5) * WIDE, (0.5 - y / PAGE_H) * HIGH, out))
+}
+
+// ── A frame ────────────────────────────────────────────────────────────────────────────────────
+
+/// Returns which hands and pointers it has. `away` are the hands that something else has already.
+pub fn Browse.step(mut b: Browse, f: bxr.input.Frame, away: u32) -> u32 {
+    let dt = std.f32.clamp(f.dt, 0.0, 0.1)
+    b.tracker.update(f)
+    b.head = f.head
+    if b.fresh { b.fresh = false; b.bring(f.head) }
+    let taken: u32 = 0
+    for i in 0..2u64 {
+        if away >> i.to_u32() & 1 == 1 { b.hands[i] = Touching {} } else { b.serve(f, i, dt) }
+        let holds = if b.loose is .Some(l) { l.hand == .Some(i) && !l.placed } else { false }
+        let has = b.hands[i].of != .Nothing || holds
+        b.pens.hand(mut b.world, f, b.tracker.hands[i], b.hands[i], has, i)
+        if has { taken = taken | HAND << i.to_u32() }
+    }
+    for p in 0..2u64 {
+        let on = b.shown && f.pointers[p].active && (b.pointers[p] || b.covers(f.pointers[p].pose))
+        b.pointers[p] = on
+        if on { taken = taken | POINTER << p.to_u32() }
+    }
+    b.outline()
+    b.carry(f, dt)
+    b.bar.update(mut b.world, dt, f.blend)
+    b.foot.update(mut b.world, dt, f.blend)
+    b.keys.p.update(mut b.world, dt, f.blend)
+    taken
+}
+
+priv fn Browse.covers(b: Browse, ray: bxr.input.Pose) -> bool {
+    b.keys.p.hit(ray.pos, ray.forward()) is .Some(_) || b.bar.hit(ray.pos, ray.forward()) is .Some(_)
+        || meets(b.pose, math.Vec2.new(WIDE, HIGH), ray, 0.0) is .Some(_)
+}
+
+/// One hand: what it is on, and what it does there.
+priv fn Browse.serve(mut b: Browse, f: bxr.input.Frame, i: u64, dt: f32) {
+    let h = b.tracker.hands[i]
+    let t = b.hands[i]
+    if b.loose is .Some(l) { if l.hand == .Some(i) && !l.placed { b.hands[i] = Touching {}; return } }
+    if !h.live || !b.shown { b.hands[i] = Touching {}; return }
+    let held = holding(h)
+    if t.busy { b.hands[i] = Touching { busy: held }; return }
+    let tip = fingertip(f, h, i)
+    let slack = if t.of == .Nothing { 0.0 } else { EDGE }
+    let size = math.Vec2.new(WIDE, HIGH)
+    let was = t.of
+    let ray = Option<f32>.None
+    t.poking = false
+    if t.down {
+        // A press keeps the page until it ends, wherever the hand goes.
+        ray = meets(b.pose, size, h.aim, 10.0)
+        if tip is .Some(p) { t.poking = touches(b.pose, size, p, EDGE) }
+    } else {
+        t.of = .Nothing
+        if tip is .Some(p) {
+            t.poking = true
+            if b.keys.p.shown() && touches(b.keys.p.pose(), b.keys.p.extent(), p, slack) { t.of = .Keys }
+            else if touches(b.bar.pose(), b.bar.extent(), p, slack) { t.of = .Bar }
+            else if touches(b.pose, size, p, slack) { t.of = .Page }
+            else { t.poking = false }
+        }
+        if t.of == .Nothing {
+            if b.keys.p.shown() { ray = meets(b.keys.p.pose(), b.keys.p.extent(), h.aim, slack); if ray is .Some(_) { t.of = .Keys } }
+            if t.of == .Nothing { ray = meets(b.bar.pose(), b.bar.extent(), h.aim, slack); if ray is .Some(_) { t.of = .Bar } }
+            if t.of == .Nothing { ray = meets(b.pose, size, h.aim, slack); if ray is .Some(_) { t.of = .Page } }
+        }
+        // It came here with something in it, or was pressing something of the world's.
+        if was == .Nothing && t.of != .Nothing && held && !h.select.down && !h.grab.down { b.hands[i] = Touching { busy: true }; return }
+    }
+    if ray is .Some(d) { t.at = h.aim.pos.add(h.aim.forward().scale(d)) }
+    if t.poking { if tip is .Some(p) { t.at = p } }
+    b.hands[i] = t
+    b.feed_panels(h, tip, i, was)
+    if t.of == .Page { b.on_the_page(h, i, dt) }
+}
+
+/// The bar and the keyboard hear of every hand, also of one that has just left them.
+priv fn Browse.feed_panels(mut b: Browse, h: bxr.input.HandState, tip: Option<math.Vec3>, i: u64, was: Surface) {
+    let t = b.hands[i]
+    let e: Option<bxr.ui.Event> = .None
+    let keys = t.of == .Keys || was == .Keys
+    let bar = t.of == .Bar || was == .Bar
+    if !keys && !bar { return }
+    if keys {
+        e = if t.poking { b.keys.p.poke_from(i, t.at) } else { b.keys.p.pointer_from(i, h.aim.pos, h.aim.forward(), h.select.held) }
+        if e is .Some(it) {
+            b.keys.p.feedback(mut b.world, it, i.to_u32())
+            if it is .Click(id) { if b.keys.press(mut b.world, id) is .Some(code) { b.act(KEYED, one(code.to_f32())) } }
+        }
+        return
+    }
+    e = if t.poking { b.bar.poke_from(i, t.at) } else { b.bar.pointer_from(i, h.aim.pos, h.aim.forward(), h.select.held) }
+    if e is .Some(it) {
+        b.bar.feedback(mut b.world, it, i.to_u32())
+        if it is .Click(id) {
+            let what: u32 = if id == b.back { DO_BACK } else if id == b.forward { DO_FORWARD } else if id == b.reload { DO_RELOAD }
+                else if id == b.address { DO_ADDRESS } else if id == b.engine { DO_ENGINE } else { DO_CLOSE }
+            b.act(CHOSE, one(what.to_f32()))
+        }
+    }
+}
+
+fn one(v: f32) -> [f32; 8] { [v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+
+priv fn Browse.on_the_page(mut b: Browse, h: bxr.input.HandState, i: u64, dt: f32) {
+    let t = b.hands[i]
+    let at = into(b.pose, t.at)
+    let x = std.f32.clamp((at.x / WIDE + 0.5) * PAGE_W, 0.0, PAGE_W)
+    let y = std.f32.clamp((0.5 - at.y / HIGH) * PAGE_H, 0.0, PAGE_H)
+    let dx = x - t.x
+    let dy = y - t.y
+    t.x = x
+    t.y = y
+    // A finger presses by reaching the glass, anything else with its trigger or pinch.
+    let pressing = if t.poking { at.z < (if t.down { 0.02 } else { 0.004 }) } else { h.select.held && (t.down || h.select.down) }
+    if h.select.down || h.grab.down || t.poking || b.hands[1 - i].of != .Page { b.lead = i }
+    if b.lead == i && (std.f32.hypot(x - b.sent.x, y - b.sent.y) > 1.0) && !t.drags {
+        b.sent = math.Vec2.new(x, y)
+        b.act(MOVED, [x, y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }
+    if h.grab.down && !t.poking && b.over_picture(x, y) { b.hands[i] = t; b.pull(x, y, .Some(i), true); return }
+    if pressing && !t.down {
+        t = Touching { down: true, drags: false, from_x: x, from_y: y, from_hand: h.grip.pos, time: 0.0, ..t }
+    } else if t.down {
+        t.time += dt
+        let far = std.f32.hypot(x - t.from_x, y - t.from_y)
+        let back = h.grip.pos.sub(t.from_hand).dot(b.pose.rot.mul_vec3(math.Vec3.Z))
+        let pulls = !t.poking && back > PULL && far < 160.0 || t.time > HOLD && far < STILL
+        if pressing && !(t.drags && t.time > 0.8) && pulls && b.over_picture(t.from_x, t.from_y) {
+            b.hands[i] = t
+            b.pull(t.from_x, t.from_y, .Some(i), false)
+            return
+        }
+        // While the hand comes straight back it is pulling, not scrolling.
+        if far > STILL && back < PULL * 0.35 { t.drags = true }
+        if t.drags && pressing && (dx != 0.0 || dy != 0.0) { b.act(SCROLLED, [x, y, -dx, -dy, 0.0, 0.0, 0.0, 0.0]) }
+        if !pressing {
+            if !t.drags && !h.select.cancelled { b.act(PRESSED, [t.from_x, t.from_y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]); b.tick(i) }
+            t.down = false
+            t.drags = false
+        }
+    }
+    if h.source == .Controller && h.stick.length() > 0.0 {
+        let by = h.stick.scale(STICK_SPEED * dt * h.stick.length())
+        b.act(SCROLLED, [x, y, by.x, by.y, 0.0, 0.0, 0.0, 0.0])
+    }
+    b.hands[i] = t
+}
+
+priv fn Browse.tick(mut b: Browse, i: u64) {
+    b.world.haptic(i.to_u32(), 0.3, 12.0)
+    b.world.sound(bxr.abi.SND_CLICK, b.hands[i].at, 0.4, 1.0)
+}
+
+// ── Pulling a picture out ──────────────────────────────────────────────────────────────────────
+
+priv fn Browse.over_picture(b: Browse, x: f32, y: f32) -> bool {
+    let .Some(u) = b.under else { return false }
+    x >= u.x && y >= u.y && x <= u.x + u.w && y <= u.y + u.h
+}
+
+/// The picture at a place comes loose, into a hand or out by itself.
+priv fn Browse.pull(mut b: Browse, x: f32, y: f32, hand: Option<u64>, squeezed: bool) {
+    let u = b.under ?? Part { x: x - 100.0, y: y - 100.0, w: 200.0, h: 200.0 }
+    let size = math.Vec2.new(u.w / PAGE_W * WIDE, u.h / PAGE_H * HIGH)
+    let k = LOOSE / std.f32.max(std.f32.max(size.x, size.y), 0.01)
+    let pose = bxr.input.Pose { pos: b.on_page(u.x + u.w * 0.5, u.y + u.h * 0.5, 0.02), rot: b.pose.rot }
+    b.loose = .Some(Loose {
+        hand, squeezed, pose, size, full: size.scale(k), reach: 0.0, time: 0.0, placed: false
+    })
+    if hand is .Some(i) {
+        let m = b.tracker.hands[i].source == .Mouse
+        if b.loose is .Some(l) { b.loose = .Some(Loose { reach: if m { 1.15 } else { 0.55 }, ..l }) }
+        b.world.haptic(i.to_u32(), 0.7, 30.0)
+    }
+    b.world.set_shown(b.picture, true)
+    b.world.sound(bxr.abi.SND_CLICK, pose.pos, 0.7, 0.7)
+    b.act(PULLED, [x, y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+}
+
+/// What came loose follows its hand until that lets go, and then waits for what takes its place.
+priv fn Browse.carry(mut b: Browse, f: bxr.input.Frame, dt: f32) {
+    let .Some(l) = b.loose else { return }
+    l.time += dt
+    let k = 1.0 - std.f32.exp(-dt * 13.0)
+    l.size = l.size.lerp(l.full, k)
+    let drop = false
+    let to = l.pose.pos
+    if l.placed {
+        if l.time > 12.0 { b.put_away(); return }
+    } else if l.hand is .Some(i) {
+        let h = b.tracker.hands[i]
+        l.reach = std.f32.clamp(l.reach - h.stick.y * dt * 1.5, 0.15, 4.0)
+        if h.stick.x.abs() > 0.3 { l.full = l.full.scale(1.0 + h.stick.x * dt) }
+        to = h.aim.pos.add(h.aim.forward().scale(l.reach))
+        drop = !h.live || !(if l.squeezed { h.grab.held } else { h.select.held })
+    } else {
+        // Out by itself: to the right of the page, on the near side of it.
+        to = b.pose.point(math.Vec3.new(WIDE * 0.5 + 0.32, -0.1, 0.35))
+        drop = l.time > 0.7
+    }
+    l.pose.pos = l.pose.pos.lerp(to, k)
+    let level = math.Vec3.new(f.head.pos.x, l.pose.pos.y, f.head.pos.z)
+    if !l.placed { l.pose.rot = bxr.ui.facing(l.pose.pos, level) }
+    b.world.set_pos(b.picture, l.pose.pos)
+    b.world.set_rot(b.picture, l.pose.rot)
+    b.world.set_scale(b.picture, math.Vec3.new(l.size.x, l.size.y, 1.0))
+    if drop {
+        l.placed = true
+        l.time = 0.0
+        l.size = l.full
+        let q = l.pose.rot
+        b.act(PLACED, [l.pose.pos.x, l.pose.pos.y, l.pose.pos.z, q.x, q.y, q.z, q.w, l.full.y])
+    }
+    b.loose = .Some(l)
+}
+
+priv fn Browse.put_away(mut b: Browse) {
+    b.loose = .None
+    b.world.set_shown(b.picture, false)
+}
+
+/// Whether there is anything to draw.
+pub fn Browse.busy(b: Browse) -> bool { b.shown || b.loose is .Some(_) }
+
+/// A line around the picture that would come out.
+priv fn Browse.outline(mut b: Browse) {
+    let pointed = b.shown && (b.hands[0].of == .Page || b.hands[1].of == .Page)
+    let on: Option<Part> = if pointed && b.loose is .None { b.under } else { .None }
+    for e in b.frame { b.world.set_shown(e, on is .Some(_)) }
+    let .Some(u) = on else { return }
+    let thick: f32 = 0.006
+    let w = u.w / PAGE_W * WIDE
+    let h = u.h / PAGE_H * HIGH
+    let places = [
+        (u.x + u.w * 0.5, u.y, w + thick, thick), (u.x + u.w * 0.5, u.y + u.h, w + thick, thick),
+        (u.x, u.y + u.h * 0.5, thick, h), (u.x + u.w, u.y + u.h * 0.5, thick, h),
+    ]
+    for i in 0..4u64 {
+        let p = places[i]
+        b.world.set_pos(b.frame[i], b.on_page(p.0, p.1, 0.002))
+        b.world.set_rot(b.frame[i], b.pose.rot)
+        b.world.set_scale(b.frame[i], math.Vec3.new(p.2, p.3, 0.003))
+    }
+}
+
+// ── News from the host ─────────────────────────────────────────────────────────────────────────
+
+pub fn Browse.hear(mut b: Browse, v: std.json.Value) {
+    if text_of(v, "address") is .Some(s) { b.bar.set_text(mut b.world, b.address, s) }
+    if text_of(v, "engine") is .Some(s) { b.bar.set_text(mut b.world, b.engine, s) }
+    if text_of(v, "note") is .Some(s) { b.foot.set_text(mut b.world, b.note, s) }
+    if text_of(v, "entry") is .Some(s) { b.keys.p.set_text(mut b.world, b.keys.entry, s) }
+    if flag_of(v, "back") is .Some(on) { b.bar.enable(mut b.world, b.back, on) }
+    if flag_of(v, "forward") is .Some(on) { b.bar.enable(mut b.world, b.forward, on) }
+    if flag_of(v, "keys") is .Some(on) {
+        if on && !b.keys.p.shown() { b.bring_keys() }
+        b.keys.p.show(mut b.world, on && b.shown)
+    }
+    if flag_of(v, "shown") is .Some(on) { if on != b.shown { b.show(on) } }
+    if flag_of(v, "bring") is .Some(_) { b.fresh = true }
+    if flag_of(v, "arrived") is .Some(_) { b.put_away() }
+    if v.get_view("under") is .Some(u) { b.under = part_of(u) }
+    if v.get_view("loosen") is .Some(u) {
+        b.under = part_of(u)
+        if b.under is .Some(p) { b.pull(p.x + p.w * 0.5, p.y + p.h * 0.5, .None, false) }
+    }
+}
+
+fn text_of(v: std.json.Value, key: str) -> Option<str> { v.get_view(key)?.as_str() }
+fn flag_of(v: std.json.Value, key: str) -> Option<bool> { v.get_view(key)?.as_bool() }
+fn number(v: std.json.Value, key: str) -> Option<f32> { .Some((v.get_view(key)?.as_f64()?).to_f32()) }
+fn part_of(v: std.json.Value) -> Option<Part> { .Some(Part { x: number(v, "x")?, y: number(v, "y")?, w: number(v, "w")?, h: number(v, "h")? }) }

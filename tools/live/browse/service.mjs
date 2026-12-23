@@ -1,0 +1,191 @@
+// The browser as pages and agents of the bridge know it: who looks at it, what they do to it, and what
+// they take out of it. The browser itself is browser.mjs.
+//
+// Two kinds of words come through here and must not be mixed up. What the person or the agent asks for
+// is done. What a web page says or shows leaves by `look` alone, and whoever gives that to an agent has to
+// take the agent's freedom away first: see agents/host.mjs.
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { Browser, BrowserFault, ENGINES } from './browser.mjs';
+import { findChrome } from './chrome.mjs';
+import { Plucker } from './pluck.mjs';
+
+/** A thing pointed at for this long before someone finished speaking of it is still "this". */
+const JUST_NOW = 4000;
+
+export class BrowseService {
+  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = '';
+
+  constructor(bridge, home, { exe = findChrome(), also, idle, find, plucker } = {}) {
+    this.#bridge = bridge;
+    this.available = exe !== null;
+    this.#browser = new Browser({ home, exe, also, idle, find });
+    this.#plucker = plucker ?? new Plucker(join(home, 'plucked'), home);
+    this.#browser.on('frame', (jpeg, n) => {
+      const head = Buffer.alloc(5);
+      head[0] = 1;
+      head.writeUInt32LE(n, 1);
+      this.#viewer?.ws.sendBytes(Buffer.concat([head, jpeg]));
+    });
+    this.#browser.on('page', (page) => { this.#tell({ page }); });
+    this.#browser.on('note', (note) => this.#tell({ note }));
+    this.#browser.on('closed', (why) => { this.#here = this.#at = null; this.#tell({ closed: why }); this.#viewer = null; });
+    bridge.on('left', (peer) => { if (peer === this.#viewer) this.#leave(); });
+  }
+
+  get open() { return this.#browser.open; }
+  get plucker() { return this.#plucker; }
+
+  #tell(m) { this.#viewer?.ws.send(JSON.stringify({ type: 'browse', ...m })); }
+
+  /** The page that looked at it has gone. It may come back: a headset sleeps, or loses its Wi-Fi for a moment. */
+  #leave() {
+    const page = this.#viewer.page;
+    this.#viewer = null;
+    this.#browser.watch(false).catch(() => {});
+    const back = (peer) => {
+      if (peer.page !== page || !this.open || this.#viewer) return;
+      this.#show(peer).catch(() => {});
+    };
+    this.#bridge.once('joined', back);
+  }
+
+  async #show(peer) {
+    if (this.#viewer && this.#viewer !== peer) this.#tell({ closed: 'moved' });
+    this.#viewer = peer;
+    this.#tell({ open: true, page: this.#browser.page, engine: ENGINES[this.#browser.engine].name });
+    await this.#browser.again();
+    await this.#browser.watch(true);
+  }
+
+  // ── For the person and for an agent ──
+
+  /** Opens it in front of whoever is on `peer`: at an address, at a search, or where a search begins. */
+  async show(peer, to = '') {
+    if (!this.available) throw new BrowserFault('There is no Google Chrome on the computer, and the browser needs one.');
+    const was = this.open;
+    this.#asked = String(to);
+    if (was && this.#viewer === peer) this.#tell({ bring: !to });
+    if (!was || to) await this.#browser.start(to);
+    if (this.#viewer !== peer) await this.#show(peer);
+  }
+
+  async act(what, { screens } = {}) {
+    if (!this.open) throw new BrowserFault('The browser is not open.');
+    if (what === 'back') return this.#browser.back();
+    if (what === 'forward') return this.#browser.forward();
+    if (what === 'reload') return this.#browser.reload();
+    if (what === 'scroll') return this.#browser.scroll(Math.min(Math.max(Number(screens) || 1, -20), 20));
+    if (what === 'close') return this.#browser.close();
+    if (what === 'engine') return this.#engine();
+    throw new BrowserFault(`The browser can't do "${String(what).slice(0, 20)}".`);
+  }
+
+  async #engine() {
+    const names = Object.keys(ENGINES), b = this.#browser;
+    b.engine = names[(names.indexOf(b.engine) + 1) % names.length];
+    this.#tell({ engine: ENGINES[b.engine].name });
+    await b.go(this.#asked && !/^https?:|^\S+\.\S+$/.test(this.#asked) ? this.#asked : '');
+  }
+
+  /** Takes out what `peer` points at in the page. It comes loose by itself and stands beside them. */
+  async pluck(peer) {
+    if (!this.open || this.#viewer !== peer) throw new BrowserFault('The browser is not open in front of them.');
+    const here = this.#recent();
+    if (!here) throw new BrowserFault('They are not pointing at a picture in the browser. Ask them to point at one.');
+    const id = crypto.randomUUID();
+    this.#tell({ loosen: { id, rect: here.thing.rect } });
+    this.#take(peer, id, here.x, here.y, here.thing);
+    return { id, kind: here.thing.kind };
+  }
+
+  #recent() {
+    const h = this.#here;
+    return h && (h.now || Date.now() - h.at < JUST_NOW) ? h : null;
+  }
+
+  /**
+   * What to pass on of something the person said, with what in the page it is about. Only what no page
+   * can write: which kind of thing, and how large it is. Its words and its picture are a stranger's, and
+   * an agent gets those from `look` alone.
+   */
+  told(peer, m) {
+    const out = { pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start };
+    if (!this.open || this.#viewer !== peer || !out.pointing) return out;
+    const on = out.pointing.browser || out.pointing_at_start?.browser;
+    const here = this.#recent();
+    const at = here ? { kind: here.thing.kind, size_on_page: [Math.round(here.thing.rect.w), Math.round(here.thing.rect.h)] } : { kind: 'page' };
+    return { ...out, pointing: { ...out.pointing, browser: on ? { open: true, pointing_at: at } : { open: true }, ...(on ? { best: 'browser' } : {}) } };
+  }
+
+  /** The words and the picture under the pointer, or of the whole page. Whoever is given this has read the web. */
+  async look(peer) {
+    if (!this.open || this.#viewer !== peer) throw new BrowserFault('The browser is not open in front of them.');
+    const thing = this.#recent()?.thing;
+    return { address: this.#browser.page.address, title: this.#browser.page.title, ...(thing ? { pointing_at: { kind: thing.kind, words: thing.label } } : {}), image: await this.#browser.see(thing?.rect) };
+  }
+
+  // ── From the page of the bridge ──
+
+  heard(m, peer) {
+    const oops = (e) => peer.ws.send(JSON.stringify({ type: 'note', text: e instanceof BrowserFault ? e.message : 'The browser could not do that.' }));
+    if (m.do === 'open') return void this.show(peer, typeof m.to === 'string' ? m.to : '').catch(oops);
+    if (peer !== this.#viewer) return;
+    if (m.do === 'shown') return void this.#browser.shown(Number(m.n));
+    if (m.do === 'again') return void this.#browser.again().catch(() => {});
+    if (m.do === 'go') { this.#asked = String(m.to ?? ''); return void this.#browser.go(this.#asked).catch((e) => this.#tell({ note: e.message })); }
+    if (m.do === 'input' && m.input && typeof m.input === 'object') return this.#input(m.input);
+    if (m.do === 'take' && /^[\w-]{8,64}$/.test(m.id)) return void this.#take(peer, m.id, Number(m.x), Number(m.y), null);
+    if (['back', 'forward', 'reload', 'close', 'engine'].includes(m.do)) this.act(m.do).catch(oops);
+  }
+
+  #input(m) {
+    this.#browser.input(m);
+    if (m.do === 'move' || m.do === 'scroll') this.#at = { x: Number(m.x) || 0, y: Number(m.y) || 0 };
+    clearTimeout(this.#later);
+    if (m.do === 'move') this.#peek();
+    // What is under a pointer after scrolling, or a press, is known once the page has moved.
+    else if (m.do !== 'text' && m.do !== 'key') { if (this.#here) this.#here.now = false; this.#later = setTimeout(() => this.#peek(), 150); }
+  }
+
+  /** What is under the pointer now, one look at a time. */
+  async #peek() {
+    if (this.#looking) { this.#again = true; return; }
+    this.#looking = true;
+    do {
+      this.#again = false;
+      const at = this.#at;
+      if (!at || !this.open) break;
+      const thing = await this.#browser.look(at.x, at.y).catch(() => null);
+      const taken = thing && (thing.kind === 'picture' || thing.kind === 'model') ? thing : null;
+      const was = this.#here?.now ? this.#here.thing : null;
+      if (taken) this.#here = { ...at, thing: taken, at: Date.now(), now: true };
+      else if (this.#here?.now) this.#here = { ...this.#here, now: false, at: Date.now() };
+      if (JSON.stringify(taken?.rect) !== JSON.stringify(was?.rect)) this.#tell({ under: taken && { rect: taken.rect, kind: taken.kind } });
+      await new Promise((r) => setTimeout(r, 30));
+    } while (this.#again);
+    this.#looking = false;
+  }
+
+  // ── Taking something out ──
+
+  async #take(peer, id, x, y, thing) {
+    const say = (m) => peer.ws.send(JSON.stringify({ type: 'browse', plucked: { id, ...m } }));
+    try {
+      const got = await this.#browser.take(x, y, thing);
+      await this.#plucker.make(id, got, say);
+    } catch (e) {
+      say({ error: e instanceof BrowserFault ? e.message : 'That picture could not be taken out.' });
+      if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: String(e.stack ?? e), device: peer.name });
+    }
+  }
+
+  /** The file behind `/live/plucked/<path>`, or null. */
+  file(path) {
+    if (!/^[\w-]{1,64}\/[\w-]{1,40}\.(png|jpg|webp|glb)$/.test(path)) return null;
+    const file = join(this.#plucker.folder, path);
+    return existsSync(file) ? file : null;
+  }
+
+  close() { this.#plucker.close?.(); return this.#browser.close('bridge'); }
+}

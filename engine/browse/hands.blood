@@ -1,0 +1,96 @@
+/// What hands touch, and what is drawn of a hand while the page has it.
+namespace bxr.browse
+
+fn into(pose: bxr.input.Pose, at: math.Vec3) -> math.Vec3 { pose.rot.conjugate().mul_vec3(at.sub(pose.pos)) }
+
+/// How far along a ray a flat thing of this size is, `slack` metres past its edge included.
+fn meets(pose: bxr.input.Pose, size: math.Vec2, ray: bxr.input.Pose, slack: f32) -> Option<f32> {
+    let from = into(pose, ray.pos)
+    let dir = pose.rot.conjugate().mul_vec3(ray.forward())
+    if from.z <= 0.0 || dir.z > -0.0001 { return .None }
+    let t = -from.z / dir.z
+    if t > REACH || (from.x + dir.x * t).abs() > size.x * 0.5 + slack || (from.y + dir.y * t).abs() > size.y * 0.5 + slack { return .None }
+    .Some(t)
+}
+
+fn touches(pose: bxr.input.Pose, size: math.Vec2, tip: math.Vec3, slack: f32) -> bool {
+    let at = into(pose, tip)
+    at.x.abs() < size.x * 0.5 + slack && at.y.abs() < size.y * 0.5 + slack && at.z < NEAR + slack && at.z > -NEAR
+}
+
+/// What pokes: a finger, or the nose of a controller.
+fn fingertip(f: bxr.input.Frame, h: bxr.input.HandState, i: u64) -> Option<math.Vec3> {
+    if !h.tracked { return .None }
+    if h.source == .Controller { return .Some(h.aim.pos) }
+    if h.source == .Hand && f.has_joints(i) { return .Some(f.joint_pos(i, bxr.input.JOINT_INDEX_TIP)) }
+    .None
+}
+
+/// A pointing finger leaves the others curled, which reads as a grab, and it is how people poke.
+fn holding(h: bxr.input.HandState) -> bool {
+    h.select.held || h.grab.held && !(h.source == .Hand && h.shape.gesture == .Point)
+}
+
+struct Pens {
+    flat: bxr.MaterialId
+    cube: bxr.MeshId
+    rays: [bxr.Entity; 2]
+    dots: [bxr.Entity; 2]
+    joints: Vec<bxr.Entity>
+    boned: [bool; 2]
+}
+
+fn Pens.new(mut w: bxr.World) -> Pens {
+    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: bxr.ui.light(0xffffff, 1.0) })
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let ball = w.mesh(bxr.geo.sphere(1.0))
+    let joints: Vec<bxr.Entity> = []
+    for _ in 0..bxr.abi.JOINT_COUNT * 2 { joints.push(hidden(mut w, ball, flat, 0xc99a8c)) }
+    Pens {
+        flat, cube, joints, boned: [false; 2]
+        rays: [hidden(mut w, cube, flat, 0xf3e6da), hidden(mut w, cube, flat, 0xf3e6da)]
+        dots: [hidden(mut w, ball, flat, 0xd8323a), hidden(mut w, ball, flat, 0xd8323a)]
+    }
+}
+
+fn Pens.box_of(s: Pens, mut w: bxr.World, colour: u32) -> bxr.Entity { hidden(mut w, s.cube, s.flat, colour) }
+
+fn hidden(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, colour: u32) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    let c = bxr.ui.light(colour, 1.0).div(bxr.ui.light(0xffffff, 1.0))
+    w.set_color(e, bxr.rgba(c.x, c.y, c.z, 1.0))
+    w.set_shown(e, false)
+    e
+}
+
+/// The experience no longer sees this hand, so the page draws it: a ray and a dot, and in VR, where
+/// nobody can see their own hands, the hand.
+fn Pens.hand(mut s: Pens, mut w: bxr.World, f: bxr.input.Frame, h: bxr.input.HandState, t: Touching, has: bool, i: u64) {
+    let bones = has && f.mode == bxr.abi.MODE_VR && f.has_joints(i)
+    if bones != s.boned[i] {
+        for k in 0..bxr.abi.JOINT_COUNT { w.set_shown(s.joints[i * bxr.abi.JOINT_COUNT + k], bones) }
+        s.boned[i] = bones
+    }
+    if bones {
+        for k in 0..bxr.abi.JOINT_COUNT {
+            let e = s.joints[i * bxr.abi.JOINT_COUNT + k]
+            w.set_pos(e, f.joint_pos(i, k))
+            w.set_scale(e, math.Vec3.splat(std.f32.clamp(f.joint_radius(i, k), 0.005, 0.02) * 0.8))
+        }
+    }
+    let on = t.of != .Nothing
+    // A mouse has its own arrow, and a ray from the eyes would only be a dot.
+    let ray = on && !t.poking && h.source != .Pointer && h.source != .Mouse
+    w.set_shown(s.dots[i], on && h.source != .Mouse)
+    w.set_shown(s.rays[i], ray)
+    if !on { return }
+    let away = t.at.distance(f.head.pos)
+    w.set_pos(s.dots[i], t.at)
+    w.set_scale(s.dots[i], math.Vec3.splat(away * (if t.poking { 0.005 } else { 0.006 })))
+    if !ray { return }
+    let e = s.rays[i]
+    w.set_pos(e, h.aim.pos.lerp(t.at, 0.5))
+    w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.NEG_Z, t.at.sub(h.aim.pos)))
+    let thick = away * 0.0022
+    w.set_scale(e, math.Vec3.new(thick, thick, std.f32.max(h.aim.pos.distance(t.at), 0.0001)))
+}

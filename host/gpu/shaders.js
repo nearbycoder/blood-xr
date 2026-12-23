@@ -263,6 +263,8 @@ fn relief(at: vec3f) -> vec4f {
   } else if (SHADE != WET && !CUT) {
     c += real3(material.emissive);
   }
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  if (SHADE == UNLIT && TEXTURED) { c = mix(c, c / (max(1.0 - c, real3(0.015)) * real(view.exposure)), real(material.params.x)); }
 
   if (!BLEND) { alpha = 1.0; }
   // A branch on a uniform, so turning fog on never compiles a pipeline.

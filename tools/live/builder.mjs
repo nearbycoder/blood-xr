@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { readable, toolEnv } from '../build.mjs';
+import { folderOf, readable, toolEnv } from '../build.mjs';
 
 const TIMEOUT = 180_000;
 
@@ -56,7 +56,7 @@ export class Builder {
     const started = performance.now();
     const file = join(this.#out, `${name}.wasm`);
     // --symbols keeps function names, so a trap names the function it happened in.
-    const args = ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', '-o', file];
+    const args = ['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', '-o', file];
     const { code, text } = await new Promise((done) => {
       let text = '';
       const child = spawn('blood', args, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT });

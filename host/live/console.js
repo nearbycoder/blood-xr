@@ -50,7 +50,9 @@ export function createConsole(live) {
   const mute = make('button', { type: 'button', className: 'x', textContent: 'Sound on', title: 'Read answers aloud' });
   const who = make('select', { hidden: true, ariaLabel: 'Which agent' });
   const halt = make('button', { type: 'button', className: 'x', textContent: 'Stop', hidden: true });
-  const head = make('header', {}, dot, title, who, halt, mute);
+  const web = make('button', { type: 'button', className: 'x', textContent: 'Browser', title: 'A web browser in the world, to take pictures from', hidden: true });
+  web.onclick = () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); };
+  const head = make('header', {}, dot, title, who, halt, web, mute);
   const wish = make('pre'), asks = make('b');
   const refuse = make('button', { type: 'button', textContent: 'Refuse' }), allow = make('button', { type: 'button', textContent: 'Allow once' });
   const asking = make('div', { className: 'ask', hidden: true, role: 'alertdialog' }, asks, wish, refuse, allow);
@@ -131,6 +133,7 @@ export function createConsole(live) {
   live.addEventListener('state', ({ detail: s }) => {
     const name = s.agent.name || 'Your agent';
     halt.hidden = !s.agent.working;
+    web.hidden = !s.browser;
     who.hidden = s.agents.length < 2;
     const list = JSON.stringify([s.agents, s.agent.id]);
     if (list !== listed) {

@@ -1,0 +1,291 @@
+// The web browser that stands in the world, from the page's side: shows its picture, tells the bridge
+// what the person does to it, and turns a picture they pull out of it into a thing in the world.
+//
+// The browser runs on the computer that serves this page, see tools/live/browse. Nothing a web page says
+// or does arrives here except as pixels and as a few short texts that are only ever shown.
+import * as abi from '../abi.js';
+import { Experience } from '../core.js';
+import { Beside, textureOf } from './beside.js';
+
+// Mirrors engine/browse/browse.blood.
+const STRIDE = 9;
+const MOVED = 1, PRESSED = 2, SCROLLED = 3, KEYED = 4, CHOSE = 5, PULLED = 6, PLACED = 7;
+const BACK = 1, FORWARD = 2, RELOAD = 3, ADDRESS = 4, ENGINE = 5, CLOSE = 6;
+const TEX_PAGE = 2, TEX_PICTURE = 3;
+const PAGE_W = 1024;
+const HELP = 'Point at a picture. Pull it out, or hold still on it.';
+const NAMED = { Backspace: 8, Enter: 13, Escape: 27 };
+
+export class Browse extends EventTarget {
+  #live; #app; #beside = null; #starting = null; #x = null; #page = {}; #sent = {}; #bitmap = null; #said = null; #entry = null; #quiet = false;
+  // One message after another: the first has to wait until the panel is there.
+  #turn = Promise.resolve();
+  #acts = null; #under = null; #notes = 0; #pulls = []; #figures;
+  open = false;
+
+  constructor(live, app, figures) {
+    super();
+    this.#live = live;
+    this.#app = app;
+    this.#figures = figures;
+    live.addEventListener('message', ({ detail }) => { if (detail.type === 'browse') this.#turn = this.#turn.then(() => this.#heard(detail)).catch((e) => console.error(e)); });
+    live.addEventListener('lost', () => { if (this.open) this.#note('The connection is gone. The page comes back with it.'); });
+    // The world's own keys would walk away while someone types an address.
+    addEventListener('keydown', (e) => this.#key(e), true);
+  }
+
+  /** Opens it, and goes somewhere: an address, words to look for, or where a search begins. */
+  show(to) { return this.#live.send({ type: 'browse', do: 'open', to }); }
+  close() { this.#live.send({ type: 'browse', do: 'close' }); }
+
+  /** The world has another instance, or another renderer. */
+  wrap(x) {
+    this.#x = x;
+    this.#beside?.wrap(x);
+    if (this.#beside) this.#beside.forget();
+    if (this.open) this.#live.send({ type: 'browse', do: 'again' });
+  }
+
+  caught(hand) { return this.#beside?.caught(hand) ?? false; }
+  get shown() { return this.#beside?.shown ?? false; }
+  /** How much was drawn before it. */
+  get own() { return this.#beside?.own; }
+  get instance() { return this.#beside?.instance; }
+  get page() { return this.#page; }
+  get under() { return this.#under; }
+  get keysShown() { return this.#sent.keys === 'true'; }
+  /** Where the keyboard stands in the room, how tall it is, and how tall its line of text. */
+  get keysPose() {
+    const me = this.#beside.instance, at = this.#acts.at;
+    me.e.bxr_browse_keys(me.h, at, 9);
+    const [x, y, z, qx, qy, qz, qw, high, line] = new Float32Array(me.e.memory.buffer, at, 9);
+    return { pos: [x, y, z], rot: [qx, qy, qz, qw], high, line };
+  }
+
+  // ── From the bridge ──
+
+  async #heard(m) {
+    if (m.closed) return this.#shut(m.closed);
+    if (m.open) await this.#start();
+    if (!this.#beside) return;
+    if (m.page) this.#paged(m.page);
+    if ('under' in m) this.#look(m.under);
+    if (m.engine) this.#tell({ engine: m.engine });
+    if (m.note) this.#note(m.note);
+    if (m.bring) this.#tell({ bring: true });
+    // The agent took it out for them, so it comes loose by itself.
+    if (m.loosen) { this.#pulls.push({ id: m.loosen.id }); this.#crop(m.loosen.rect); this.#tell({ loosen: m.loosen.rect }); }
+    if (m.plucked) this.#plucked(m.plucked);
+  }
+
+  /** Bytes from the bridge that aren't a message: the page's picture. */
+  async picture(data) {
+    const view = new DataView(data);
+    if (view.getUint8(0) !== 1) return;
+    const n = view.getUint32(1, true);
+    let bitmap = null;
+    try {
+      bitmap = await createImageBitmap(new Blob([new Uint8Array(data, 5)], { type: 'image/jpeg' }), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+    } catch { /* half a picture: the next one will do */ }
+    if (bitmap && this.open) {
+      this.#app.renderer?.setTexture(textureOf(TEX_PAGE), bitmap);
+      this.#bitmap?.close();
+      this.#bitmap = bitmap;
+      this.pictures++;
+    }
+    // Only now is the next one sent, so a slow connection shows fewer pictures and never old ones.
+    this.#live.send({ type: 'browse', do: 'shown', n });
+  }
+  /** How many have been shown. */
+  pictures = 0;
+
+  async #start() {
+    this.open = true;
+    this.#beside ?? await (this.#starting ??= (async () => {
+      const me = await Experience.load(fetch('/dist/browse.wasm'));
+      const at = me.e.blood_alloc(64 * STRIDE * 4, 16) >>> 0;
+      this.#acts = { at, words: 64 * STRIDE };
+      this.#sent = {};
+      const { companion } = this.#live;
+      this.#beside = new Beside(me, {
+        away: (hand) => companion?.panel?.caught(hand) ?? false,
+        before: () => {},
+        after: () => this.#take(),
+        failed: (error) => { console.error('The browser stopped:', error); this.#beside = null; this.open = false; this.close(); },
+      });
+      this.#beside.wrap(this.#x ?? this.#app.x);
+      if (!this.#app.x.sync) return;
+    })().finally(() => { this.#starting = null; }));
+    if (!this.#beside) return;
+    this.#beside.busy = true;
+    this.#tell({ shown: true, note: HELP });
+    this.dispatchEvent(new Event('change'));
+  }
+
+  #shut(why) {
+    this.open = false;
+    this.#entry = null;
+    this.#tell({ shown: false, keys: false });
+    // One frame more, so that the hands it had are given back.
+    setTimeout(() => { if (!this.open && this.#beside && !this.#pulls.length) this.#beside.busy = false; }, 100);
+    if (why === 'idle') this.#live.tellPerson('The browser closed, because nobody used it for a while.');
+    if (why === 'stopped') this.#live.tellPerson('The browser stopped. Open it again to go on.');
+    this.dispatchEvent(new Event('change'));
+  }
+
+  #paged(page) {
+    const was = this.#page;
+    this.#page = page;
+    if (page.address !== was.address) { this.#look(null); this.#quiet = false; }
+    if (!page.typing) this.#quiet = false;
+    const host = short(page.address);
+    if (page.address !== was.address && /^https:\/\/www\.google\.[a-z.]+\/sorry\//.test(page.address)) this.#note('Google asks whether you are a person. Answer it here, or press Google to search somewhere else.', 60);
+    this.#tell({ address: this.#entry !== null ? this.#entry : page.loading ? `${host}  …` : page.title ? `${host}   ${page.title}`.slice(0, 58) : host, back: page.back, forward: page.forward });
+    this.#keys();
+  }
+
+  #look(under) {
+    this.#under = under;
+    this.#tell({ under: under?.rect ?? {} });
+  }
+
+  #note(text, seconds = 8) {
+    this.#tell({ note: text.slice(0, 110) });
+    clearTimeout(this.#notes);
+    this.#notes = setTimeout(() => this.#tell({ note: HELP }), seconds * 1000);
+  }
+
+  // ── Typing ──
+
+  /** The keyboard is there while an address is typed, and while something on the page takes text. */
+  #keys() {
+    const flat = this.#app.x.input[abi.IN_MODE] === abi.MODE_FLAT;
+    const on = this.#entry !== null || (this.#page.typing && !this.#quiet);
+    this.#tell({ keys: on && !flat, entry: this.#entry !== null ? `${this.#entry}▏`.replace('▏', '_') : 'Typing on the page' });
+    if (this.#entry !== null) this.#tell({ address: `${this.#entry}_` });
+  }
+
+  #typed(code) {
+    if (code === NAMED.Escape) {
+      if (this.#entry !== null) this.#entry = null; else this.#quiet = true;
+      return this.#paged(this.#page);
+    }
+    if (this.#entry === null) {
+      return this.#input(code === 8 || code === 13 ? { do: 'key', key: code === 8 ? 'Backspace' : 'Enter' } : { do: 'text', text: String.fromCodePoint(code) });
+    }
+    if (code === NAMED.Enter) {
+      const to = this.#entry;
+      this.#entry = null;
+      this.#live.send({ type: 'browse', do: 'go', to });
+      return this.#paged(this.#page);
+    }
+    this.#entry = code === 8 ? this.#entry.slice(0, -1) : (this.#entry + String.fromCodePoint(code)).slice(0, 300);
+    this.#keys();
+  }
+
+  #key(e) {
+    if (!this.open || !this.shown || e.metaKey || e.ctrlKey || e.altKey || !(this.#entry !== null || this.#page.typing)) return;
+    if (e.target instanceof Element && e.target.closest('input,textarea,[contenteditable]') || e.composedPath?.()[0]?.localName === 'textarea' || e.composedPath?.()[0]?.localName === 'input') return;
+    const code = NAMED[e.key] ?? ([...e.key].length === 1 ? e.key.codePointAt(0) : null);
+    if (code === null && !/^(Arrow|Tab|Delete)/.test(e.key)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (code !== null) this.#typed(code); else if (this.#entry === null) this.#input({ do: 'key', key: e.key });
+  }
+
+  // ── From the panel ──
+
+  #tell(change) {
+    const next = {};
+    for (const [key, value] of Object.entries(change)) {
+      const text = JSON.stringify(value);
+      // These are things to do, and doing one twice is not the same as once.
+      if (key !== 'bring' && key !== 'loosen' && key !== 'arrived' && this.#sent[key] === text) continue;
+      this.#sent[key] = text;
+      next[key] = value;
+    }
+    const me = this.#beside?.instance;
+    if (!me || !Object.keys(next).length) return;
+    const bytes = new TextEncoder().encode(JSON.stringify(next));
+    const at = me.e.blood_alloc(bytes.length, 16) >>> 0;
+    if (!at) return;
+    new Uint8Array(me.e.memory.buffer, at, bytes.length).set(bytes);
+    me.e.bxr_browse_tell(me.h, at, bytes.length);
+    me.e.blood_free(at, bytes.length);
+  }
+
+  #input(m) { this.#live.send({ type: 'browse', do: 'input', input: m }); }
+
+  /** What the person did in this frame. */
+  #take() {
+    const me = this.#beside.instance, { at, words } = this.#acts;
+    const n = me.e.bxr_browse_acts(me.h, at, words);
+    if (!n) return;
+    const list = new Float32Array(me.e.memory.buffer, at, n * STRIDE);
+    for (let i = 0; i < n; i++) {
+      const [kind, a, b, c, d, ...rest] = list.subarray(i * STRIDE, (i + 1) * STRIDE);
+      if (kind === MOVED) this.#input({ do: 'move', x: a, y: b });
+      else if (kind === PRESSED) { this.#input({ do: 'press', x: a, y: b }); this.#input({ do: 'release', x: a, y: b }); }
+      else if (kind === SCROLLED) { this.#look(null); this.#input({ do: 'scroll', x: a, y: b, dx: c, dy: d }); }
+      else if (kind === KEYED) this.#typed(a);
+      else if (kind === CHOSE) this.#chose(a);
+      else if (kind === PULLED && this.#pulls.at(-1)?.id === undefined) this.#pulled(a, b);
+      else if (kind === PLACED) this.#placed([a, b, c, d, ...rest.slice(0, 3)], rest[3]);
+    }
+  }
+
+  #chose(what) {
+    if (what === CLOSE) return this.close();
+    if (what === ADDRESS) { this.#entry = this.#entry === null ? '' : null; return this.#paged(this.#page); }
+    this.#live.send({ type: 'browse', do: { [BACK]: 'back', [FORWARD]: 'forward', [RELOAD]: 'reload', [ENGINE]: 'engine' }[what] });
+  }
+
+  // ── Out of the page and into the world ──
+
+  /** What was pulled out hangs in the hand as the page shows it, until the real thing is ready. */
+  async #crop(rect) {
+    if (!this.#bitmap || !rect) return;
+    const k = this.#bitmap.width / PAGE_W;
+    const piece = await createImageBitmap(this.#bitmap, Math.max(0, rect.x * k), Math.max(0, rect.y * k), Math.max(1, rect.w * k), Math.max(1, rect.h * k)).catch(() => null);
+    if (piece) this.#app.renderer?.setTexture(textureOf(TEX_PICTURE), piece);
+  }
+
+  #pulled(x, y) {
+    const id = crypto.randomUUID();
+    this.#pulls.push({ id, at: performance.now() });
+    this.#crop(this.#under?.rect);
+    this.#note('Let go where it should stand.');
+    this.#live.send({ type: 'browse', do: 'take', x, y, id });
+  }
+
+  #placed(pose, height) {
+    const pull = this.#pulls.at(-1);
+    if (!pull) return;
+    pull.place = { pose: this.#beside.toWorld(pose), height };
+    this.#stand(pull);
+  }
+
+  #plucked(m) {
+    if (m.error) {
+      this.#pulls = this.#pulls.filter((p) => p.id !== m.id);
+      this.#tell({ arrived: true });
+      return this.#note(m.error);
+    }
+    const pull = this.#pulls.find((p) => p.id === m.id);
+    if (pull) { pull.figure = m; this.#stand(pull); } else this.#figures.better(m);
+  }
+
+  /** Both the place and the thing are known. */
+  async #stand(pull) {
+    if (!pull.place || !pull.figure) return;
+    this.#pulls = this.#pulls.filter((p) => p !== pull);
+    try { await this.#figures.stand(pull.figure, pull.place); } catch (e) { this.#note(e.message); }
+    this.#tell({ arrived: true });
+    if (!this.open && this.#beside) this.#beside.busy = false;
+  }
+}
+
+/** An address, without what nobody reads. */
+const short = (address = '') => {
+  try { const u = new URL(address); return u.host.replace(/^www\./, '') + (u.pathname.length > 1 && u.pathname.length < 20 ? u.pathname : ''); } catch { return 'Search or type an address'; }
+};

