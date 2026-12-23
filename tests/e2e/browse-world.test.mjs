@@ -341,6 +341,73 @@ test('where a search engine asks if they are a person, the search goes to anothe
   }
 });
 
+test('the agent has something found, chosen and stood where they said, and changed for the next, without the browser in front', { skip }, async () => {
+  const { google } = ENGINES, was = google.find;
+  const s = bridge.browse, peer = bridge.peers[0], shown = [];
+  const chooser = () => ({ pick: async (wanted, list) => { shown.push([wanted, list.map((p) => p.bytes.readUInt32BE(16))]); return [3, 1]; }, close() {} });
+  const named = async (name) => (await page.evaluate((n) => app.live.command({ op: 'list', name: n, limit: 20 }).then((r) => r.reply.entities), name)).filter((e) => e.name === name);
+  const near = (a, b, by = 0.03) => assert.ok(a.every((v, i) => Math.abs(v - b[i]) < by), `${a} is not ${b}`);
+  try {
+    await page.evaluate(() => app.live.browse.close());
+    await until(() => !s.open);
+    google.find = `${site.url}/shelf?q=`;
+    await page.evaluate(() => { window.told = []; app.live.addEventListener('state', () => window.told.push(app.live.state.more)); });
+    const got = await s.find(peer, { find: 'one red pear', name: 'red pear', at: [0.5, 0.75, -1.2], height: 0.4 }, chooser);
+    assert.deepEqual(shown, [['one red pear', [121, 122, 123, 124, 125, 126]]], 'the small copies, in their order, and no signs');
+    assert.deepEqual([got.name, got.foot, got.height, got.more], ['red pear', [0.5, 0.75, -1.2], 0.4, 1]);
+    assert.ok(site.asked.includes('/full-4.png'), 'the original of the fourth');
+    assert.equal(await page.evaluate(() => app.live.browse.shown), false);
+    const [one] = await named('red pear');
+    near(one.position, [0.5, 0.95, -1.2]);
+    // It faces the person, who stands in the middle.
+    assert.ok(Math.abs(one.rotation[1] - Math.atan2(-0.5, 1.2) * 180 / Math.PI) < 2, `${one.rotation}`);
+    await until(() => page.evaluate(() => window.told.at(-1) === 1), 'the page knows that there is another');
+    // They move it and make it twice as big, and the next one stands as this one did.
+    await page.evaluate(() => app.live.command({ op: 'set', entity: 'red pear', position: [-0.5, 1, -1.5], grow: 2 }));
+    await page.evaluate(() => app.live.send({ type: 'browse', do: 'another' }));
+    let two;
+    await until(async () => { two = (await named('red pear')).filter((e) => e.shown); return two.length === 1 && two[0].mesh !== one.mesh; }, 'the next one');
+    near(two[0].position, [-0.5, 1, -1.5]);
+    near(two[0].scale, one.scale.map((v) => v * 2));
+    await page.evaluate(() => app.live.undo());
+    assert.equal((await named('red pear')).filter((e) => e.shown)[0].mesh, one.mesh, 'one step back is the one before');
+    await page.evaluate(() => app.live.undo(true));
+    // Round again to one that has stood here before.
+    assert.equal((await s.another(peer)).name, 'red pear');
+    assert.equal((await named('red pear')).filter((e) => e.shown)[0].mesh, one.mesh);
+    // Without a place it goes where they point, or in front of them.
+    const free = await s.find(peer, { find: 'red pear', name: 'free pear' }, chooser);
+    assert.ok(Math.hypot(free.foot[0], free.foot[2]) > 0.3 && Math.hypot(free.foot[0], free.foot[2]) < 6, `${free.foot}`);
+  } finally { google.find = was; }
+});
+
+test('where a search shows only small copies, the chosen one is opened to get the large one', { skip }, async () => {
+  const { google } = ENGINES, was = google.find;
+  google.find = `${site.url}/closed?q=`;
+  try {
+    const before = site.asked.length;
+    await bridge.browse.find(bridge.peers[0], { find: 'pear', name: 'opened pear', at: [0, 0, -2] }, () => ({ pick: async () => [2], close() {} }));
+    assert.ok(site.asked.slice(before).includes('/full-3.png'));
+  } finally { google.find = was; }
+});
+
+test('if the search asks whether they are a person, they are shown it, and it goes on once they have answered', { skip }, async () => {
+  const { google } = ENGINES, was = { ...google }, s = bridge.browse;
+  // They have chosen Google before, so the question stays with them.
+  Object.assign(google, { home: `${site.url}/`, find: `${site.url}/sorry/index?q=`, refuses: /\/sorry\// });
+  try {
+    await s.act('close').catch(() => {});
+    const got = await s.find(bridge.peers[0], { find: 'pear', name: 'late pear', at: [0, 0, -2] }, () => ({ pick: async () => [0], close() {} }));
+    assert.match(got.waiting, /^Google asks if they are a person/);
+    await until(() => page.evaluate(() => app.live.browse.shown), 'it stands in front of them');
+    google.find = `${site.url}/shelf?q=`;
+    await aim(150, 90);
+    await press();
+    await until(() => page.evaluate(() => app.live.command({ op: 'list', name: 'late pear' }).then((r) => r.reply.entities.length === 1)), 'the thing');
+    assert.equal(await page.evaluate(() => app.live.browse.page.address), `${site.url}/shelf?q=pear`);
+  } finally { Object.assign(google, was); }
+});
+
 // The window itself is for browse-window.test.mjs, so here it is chosen while the browser is closed.
 test('a window on the computer is a choice that is kept', { skip }, async () => {
   assert.equal(bridge.browse.window, false, 'there is none until someone wants it');

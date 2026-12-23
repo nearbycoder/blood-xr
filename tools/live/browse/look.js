@@ -1,8 +1,11 @@
 // Runs inside a page, in a world of its own that the page's scripts can't see or change. It only
 // reads. What it returns was written by strangers and is treated so by whoever gets it.
 
-/** What is at a point of the page: a picture, a model, text to type in, a link, or nothing much. */
-export function look(x, y) {
+/**
+ * What is at a point of the page: a picture, a model, text to type in, a link, or nothing much. With `most`,
+ * the first so many pictures of the page instead, in its order, each with `copy`, the file it shows them.
+ */
+export function look(x, y, most = 0) {
   // A frame of the same site is part of the page to whoever looks at it. Another site's is closed to us.
   let doc = document, left0 = 0, top0 = 0;
   for (let deep = 0; deep < 4; deep++) {
@@ -74,6 +77,17 @@ export function look(x, y) {
     kind, rect: box(el), label: short(el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || el.closest?.('figure')?.querySelector('figcaption')?.textContent),
     sources: [...new Set(sources.filter(Boolean).map(web).filter(Boolean))].slice(0, 6), ...more,
   });
+  if (most) {
+    const found = [];
+    for (const el of document.images) {
+      const r = el.getBoundingClientRect(), copy = el.currentSrc;
+      // Smaller ones are signs and buttons, and far down the page nothing has been loaded yet.
+      if (!el.complete || el.naturalWidth < 80 || r.width < 80 || r.height < 80 || r.top > innerHeight * 3 || found.some((f) => f.copy === copy)) continue;
+      found.push(answer('picture', el, [...originals(el), ...widest(el.srcset).slice(0, 1), copy], { rect: { x: r.left, y: r.top, w: r.width, h: r.height }, copy }));
+      if (found.length === most) break;
+    }
+    return { address: location.href, found };
+  }
   const here = all(doc);
   const within = (el) => { const r = el.getBoundingClientRect(); return x >= r.left && y >= r.top && x <= r.right && y <= r.bottom && r.width >= 40 && r.height >= 40; };
   // A picture can be deaf to the pointer, and then only the link around it is found.
@@ -106,6 +120,22 @@ export function look(x, y) {
   const link = top?.closest?.('a[href],button,[role=button],input,select,summary,label');
   if (link) return answer('link', link, [], { label: short(link.innerText || link.getAttribute('aria-label') || link.value) });
   return { kind: 'page', rect: null, label: '', sources: [] };
+}
+
+/** Brings the picture that shows `copy` into view, and says where its middle is. */
+export function reveal(copy) {
+  const el = [...document.images].find((i) => i.currentSrc === copy);
+  if (!el) return null;
+  el.scrollIntoView({ block: 'center', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}
+
+/** The address of the large picture that has opened since, for one that was only known by a small copy. */
+export function opened() {
+  const small = /^(data|blob):|^https:\/\/[^/]*\.gstatic\.com\//;
+  return [...document.images].filter((i) => i.complete && i.naturalWidth > 300 && !small.test(i.currentSrc) && i.getBoundingClientRect().width > 200)
+    .sort((a, b) => b.naturalWidth - a.naturalWidth)[0]?.currentSrc ?? null;
 }
 
 /**

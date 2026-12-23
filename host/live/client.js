@@ -154,6 +154,7 @@ export class Client extends EventTarget {
     }
     // For whoever else on the page talks to the server, as host/live/agent.js does.
     else if (m.type === 'browse' && 'window' in m) this.#set({ browserWindow: m.window });
+    else if (m.type === 'browse' && 'more' in m) this.#set({ more: m.more });
     else this.#emit('message', m);
   }
 
@@ -162,6 +163,7 @@ export class Client extends EventTarget {
     if (method === 'point') return this.pointing();
     if (method === 'screenshot') return this.screenshot(params.size);
     if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app, this.#companion.panel) };
+    if (method === 'stand') return this.figures.place(params.figure, params);
     if (method === 'say') return this.#reply(params);
     if (method === 'reload') {
       const result = await this.#reloader.load(params.url);
