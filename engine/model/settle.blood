@@ -1,0 +1,99 @@
+/// Scattered small solids settle on the assembled surface beneath them. A column contains
+/// only the copies whose centres fall in it, so each triangle tests very few points.
+namespace bxr.model
+
+struct Drop {
+    item: u64
+    copy: u64
+    at: math.Vec3
+    bottom: f32
+    height: f32
+}
+struct Landing {
+    low: math.Vec3
+    scale: math.Vec3
+    columns: Vec<Vec<Drop>>
+    part: u64 = 0
+    copy: u64 = 0
+    mesh: u64 = 0
+    triangle: u64 = 0
+}
+
+fn column(x: f32) -> u64 { std.f32.clamp(x,0.0,31.0).to_u64() }
+
+fn Job.scatter(mut j: Job) {
+    let b=math.Aabb.EMPTY
+    for i in 0..j.plan.items.len() {
+        if !j.plan.items[i].settle { continue }
+        for f in j.places[i] { b=b.expand(f.t) }
+    }
+    if b.min.x>b.max.x { return }
+    let size=b.extents().max(math.Vec3.splat(0.001))
+    let grid=Landing { low:b.min, scale:math.Vec3.splat(31.99).div(size),columns:[] }
+    for _ in 0..1024u64 { grid.columns.push([]) }
+    for i in 0..j.plan.items.len() {
+        if !j.plan.items[i].settle { continue }
+        let piece=j.pieces[j.piece_of[i].to_u64()]
+        for k in 0..j.places[i].len() {
+            let f=j.places[i][k]
+            let bottom=std.f32.INFINITY
+            for m in piece.meshes { for v in 0..m.vertex_count() {
+                bottom=std.f32.min(bottom,f.m.mul_vec3(m.position(v)).y)
+            } }
+            if !bottom.is_finite() { continue }
+            let p=f.t.sub(grid.low).mul(grid.scale)
+            grid.columns[column(p.z)*32+column(p.x)].push(Drop { item:i,copy:k,at:f.t,bottom,height:0.0 })
+        }
+    }
+    j.landing.push(move grid)
+}
+
+fn Landing.face(mut g: Landing,a: math.Vec3,b: math.Vec3,c: math.Vec3) {
+    let lo=a.min(b).min(c).sub(g.low).mul(g.scale)
+    let hi=a.max(b).max(c).sub(g.low).mul(g.scale)
+    if hi.x<0.0 || hi.z<0.0 || lo.x>32.0 || lo.z>32.0 { return }
+    let u=b.sub(a)
+    let v=c.sub(a)
+    let det=u.x*v.z-u.z*v.x
+    if det.abs()<0.00000001 { return }
+    for z in column(lo.z)..=column(hi.z) { for x in column(lo.x)..=column(hi.x) {
+        for p in mut g.columns[z*32+x] {
+            let d=p.at.sub(a)
+            let s=(d.x*v.z-d.z*v.x)/det
+            let t=(u.x*d.z-u.z*d.x)/det
+            if s<0.0 || t<0.0 || s+t>1.0 { continue }
+            let h=a.y+s*u.y+t*v.y
+            if h>p.height && h<=p.at.y+0.6 { p.height=h }
+        }
+    } }
+}
+
+/// Work in small batches before laying the scattered copies into their material sheets.
+fn Job.settle(mut j: Job) -> bool {
+    if j.landing.len()==0 { return true }
+    let g=j.landing.pop() ?? return true
+    let left:u64=1800
+    while g.part<j.plan.items.len() {
+        let i=g.part
+        if j.plan.items[i].settle || j.plan.items[i].mover!=NONE || g.copy>=j.places[i].len() {
+            g.part+=1; g.copy=0; continue
+        }
+        let f=j.places[i][g.copy]
+        let piece=j.pieces[j.piece_of[i].to_u64()]
+        if g.mesh>=piece.meshes.len() { g.copy+=1; g.mesh=0; continue }
+        let m=piece.meshes[g.mesh]
+        while g.triangle<m.triangle_count() {
+            let t=3*g.triangle
+            g.face(f.point(m.position(m.indices[t].to_u64())),f.point(m.position(m.indices[t+1].to_u64())),f.point(m.position(m.indices[t+2].to_u64())))
+            g.triangle+=1
+            left-=1
+            if left==0 { j.landing.push(move g); return false }
+        }
+        g.mesh+=1
+        g.triangle=0
+    }
+    for cell in g.columns { for drop in cell {
+        j.places[drop.item][drop.copy].t.y=drop.height-drop.bottom
+    } }
+    true
+}

@@ -27,6 +27,7 @@ fn turned_by(d: math.Vec3) -> math.Mat3 {
 struct Laid { part: str, near: str, view: View, at: math.Vec2, off: f32 }
 
 struct Item {
+    settle: bool = false
     /// Which of the named parts it belongs to, and which moving part, or `NONE`.
     part: u32
     mover: u32
@@ -46,6 +47,7 @@ fn Item.places(i: Item) -> u64 { i.before.len() * i.after.len() }
 
 /// A part that is an entity of its own, so that it can turn or open.
 struct Mover {
+    motion: std.json.Value
     part: u32
     spin: bool
     before: Vec<Frame>
@@ -85,7 +87,7 @@ struct Fetched { name: str, what: std.json.Value }
 
 const SHAPES: [str; 14] = ["body", "tube", "lathe", "plate", "box", "ball", "rod", "ring", "skin", "coil", "leaf", "sheet", "parts", "use"]
 const ALSO: [str; 28] = ["cylinder", "rod", "cone", "rod", "sphere", "ball", "ellipsoid", "ball", "torus", "ring", "pipe", "tube", "sweep", "tube", "extrude", "plate", "revolve", "lathe", "group", "parts", "blob", "skin", "surface", "sheet", "cloth", "sheet", "loft", "body"]
-const PLACING: [str; 21] = ["name", "at", "turn", "scale", "axis", "look", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot", "cut", "swell", "round", "taper", "bumps", "detail"]
+const PLACING: [str; 22] = ["settle", "name", "at", "turn", "scale", "axis", "look", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot", "cut", "swell", "round", "taper", "bumps", "detail"]
 
 /// Everything a description says, with whatever could not be used left out and told in `problems`.
 fn read(source: std.json.Value) -> Plan {
@@ -210,7 +212,7 @@ fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: 
         // It turns around the pivot, and everything stays where it was described.
         let there = [Frame { m: math.Mat3.IDENTITY, t: pivot }]
         if laid is .Some(_) { after = combine(after, there)? } else { before = combine(before, there)? }
-        r.plan.movers.push(Mover { part, spin: (m.as_str() ?? "") == "spin", before, laid, after })
+        r.plan.movers.push(Mover { part, motion:m.to_owned(), spin: (m.as_str() ?? "") == "spin", before, laid, after })
         before = [Frame { m: math.Mat3.IDENTITY, t: pivot.neg() }]
         after = [HERE]
         laid = .None
@@ -227,7 +229,7 @@ fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: 
         return
     }
     known(given, joined(PLACING, fields_of(shape)), "a \"$shape\"")?
-    let spec = without(given, ["name", "at", "turn", "scale", "axis", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot"])
+    let spec = without(given, ["settle", "name", "at", "turn", "scale", "axis", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot"])
     let put = if given.get_view("cut") is .Some(_) { local_frame(given, false)?.t } else { math.Vec3.ZERO }
     // The place matters to a piece only when its cuts may be drawn there.
     let text = if put == math.Vec3.ZERO { spec.encode() } else { "${spec.encode()}${put.x} ${put.y} ${put.z}" }
@@ -236,7 +238,16 @@ fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: 
     if given.get_view("cut") is .Some(c) { r.cut_looks(c, label) }
     if inner.before.len() * inner.after.len() > 3000 { fail Wrong { text: "has more than 3000 copies" } }
     if r.plan.items.len() >= 4000 { fail Wrong { text: "is one too many: a model has at most 4000 separate shapes" } }
+    let settle=false
+    if given.get_view("scatter") is .Some(sc) && mover==NONE && inner.laid is .None {
+        let spread=nums(sc,"scatter",4,6)?
+        let at=local_frame(given,false)?.t
+        // A tall cloud or something hung near the ceiling keeps its three-dimensional spread.
+        settle=spread[2].abs()<=0.24 && at.y.abs()<1.6
+        if given.get_view("settle") is .Some(mode) { settle=mode.as_bool() ?? settle }
+    }
     r.plan.items.push(Item {
+        settle
         part, mover, label: label.clone(), spec, key: fingerprint(text), look: id, put
         before: inner.before.clone(), laid: inner.laid.clone(), after: inner.after.clone()
     })
@@ -341,7 +352,13 @@ fn Reader.copies(r: Reader, p: std.json.Value) -> Vec<Frame> fails { Wrong } {
         out = combine(row, out)?
     }
     if p.get_view("along") is .Some(a) { out = combine(along(a)?, out)? }
-    if p.get_view("scatter") is .Some(s) { out = combine(scattered(nums(s, "scatter", 4, 6)?), out)? }
+    if p.get_view("scatter") is .Some(s) {
+        // Rotate the object at each sample, keeping the centre of the spread at the requested place.
+        let centre=local_frame(p,false)?.t
+        for a in mut out { a.t=a.t.sub(centre) }
+        out=combine(scattered(nums(s,"scatter",4,6)?),out)?
+        for a in mut out { a.t=a.t.add(centre) }
+    }
     if p.get_view("mirror") is .Some(m) {
         let axis = if m.as_str_view() is .Some(s) { axis_named(s)? } else { math.Vec3.X }
         if m.as_bool() ?? true {
