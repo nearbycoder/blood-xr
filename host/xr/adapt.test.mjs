@@ -117,6 +117,7 @@ test('the refresh rate is measured, even from an app that always misses', () => 
   assert.equal(measure(1000 / 45), 90);
   assert.equal(measure(1000 / 36), 72);
   assert.equal(measure(1000 / 24), 72);
+  assert.equal(measure(1000 / 72, 3), 72, 'late callbacks average out');
   assert.equal(measure(12, 8), 0, 'an unsteady cadence proves nothing');
 });
 
@@ -143,4 +144,16 @@ test('quality reaches the layer and the views, and yields to the browser', () =>
   xr.visible = false;
   for (let i = 0; i < 200; i++) quality.update((now += TARGET * 3), pose);
   assert.equal(quality.level, level, 'a covered session is not judged');
+});
+
+test('a renderer with its own foveation setting is told through it', () => {
+  const renderer = { capabilities: { foveation: true }, foveation: 0 };
+  const xr = {
+    session: { renderState: {} }, profile: { foveation: 0, minScale: 0.7 }, visible: true, measuredHz: 0, refreshHz: 90,
+  };
+  const quality = createQuality(xr, renderer);
+  let now = 1000;
+  for (let i = 0; i < 120; i++) quality.update((now += TARGET * 2), { views: [] });
+  assert.ok(renderer.foveation > 0);
+  assert.equal(renderer.foveation, quality.foveation);
 });

@@ -123,10 +123,12 @@ export function createRefreshMeter() {
       if (n < window.length) return false;
       n = 0;
       window.sort();
-      const low = window[16];
       // Only a steady cadence is evidence; a struggling one would read as a slower display.
-      if (!(low > 0) || window[48] > low * 1.04) return false;
-      let rate = 1000 / low;
+      if (!(window[16] > 0) || window[48] > window[16] * 1.2) return false;
+      // Some browsers stamp frames when they get round to them, so average the wobble away.
+      let total = 0;
+      for (let i = 16; i < 48; i++) total += window[i];
+      let rate = 32000 / total;
       // Compositors halve or third the cadence of an app that keeps missing. No headset display
       // runs this slowly, so read it as a multiple.
       let times = 1;
@@ -180,7 +182,11 @@ export function createQuality(xr, renderer = null) {
       if (xr.visible && ms > 0 && ms < 250) {
         if (meter.sample(ms)) xr.measuredHz = meter.hz;
         const hz = xr.refreshHz;
-        if (hz && adapt.update(ms, 1000 / hz)) setFoveation(session, adapt.foveation);
+        if (hz && adapt.update(ms, 1000 / hz)) {
+          // A renderer that can replace its layer has to know the setting, to carry it over.
+          if (renderer && 'foveation' in renderer) renderer.foveation = adapt.foveation;
+          else setFoveation(session, adapt.foveation);
+        }
       }
       const { views } = pose;
       for (let i = 0; i < views.length; i++) {

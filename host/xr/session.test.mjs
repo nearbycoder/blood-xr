@@ -50,8 +50,8 @@ test('Quest is told how strongly to foveate, others are not', () => {
   assert.deepEqual(has({ foveation: 1, quest: true }), ['high-fixed-foveation-level']);
 });
 
-test('WebGPU is required only by a WebGPU renderer', () => {
-  assert.deepEqual(sessionInit({ mode: 'immersive-vr', renderer: { kind: 'webgpu' } }).requiredFeatures, ['webgpu']);
+test('a session requires what its renderer needs', () => {
+  assert.deepEqual(sessionInit({ mode: 'immersive-vr', renderer: { sessionFeatures: ['webgpu'] } }).requiredFeatures, ['webgpu']);
   assert.equal(sessionInit({ mode: 'immersive-vr', renderer: { kind: 'webgl2' } }).requiredFeatures, undefined);
 });
 
@@ -83,6 +83,38 @@ test('each failure says what went wrong', async () => {
   assert.equal(await code(openSession({})), 'busy');
   browser({ isSessionSupported: async () => { throw new DOMException('', 'SecurityError'); } });
   assert.deepEqual(await supportedModes(), { vr: false, ar: false });
+});
+
+test('a session the renderer cannot use is told apart, so the page can fall back', async () => {
+  const bound = [];
+  const gpu = {
+    kind: 'webgpu', sessionFeatures: ['webgpu'], capabilities: { xr: true },
+    bindSession: async () => bound.push('bind'), unbindSession() {},
+  };
+  const refused = () => new DOMException('', 'NotSupportedError');
+  browser(refusing(refused()));
+  assert.equal(await code(openSession({ renderer: gpu })), 'renderer');
+  browser(refusing(refused(), false));
+  assert.equal(await code(openSession({ renderer: gpu })), 'no-headset');
+  browser(refusing(new DOMException('', 'NotAllowedError')));
+  assert.equal(await code(openSession({ renderer: gpu })), 'denied');
+
+  const session = new FakeSession();
+  session.enabledFeatures = ['local-floor'];
+  let ended = false;
+  session.addEventListener('end', () => { ended = true; });
+  let asked = 0;
+  browser({ isSessionSupported: async () => true, requestSession: async () => { asked++; return session; } });
+  assert.equal(await code(openSession({ renderer: gpu })), 'renderer');
+  assert.ok(ended, 'the useless session is closed');
+  assert.deepEqual(bound, []);
+  assert.equal(await code(openSession({ renderer: { ...gpu, capabilities: { xr: false } } })), 'renderer');
+  assert.equal(asked, 1, 'a renderer that knows it cannot does not use up the click');
+
+  session.enabledFeatures = ['local-floor', 'webgpu'];
+  const xr = await openSession({ renderer: gpu });
+  assert.equal(xr.zeroToOne, true);
+  await xr.end();
 });
 
 test('a browser that does not know the depth settings still opens, without depth', async () => {

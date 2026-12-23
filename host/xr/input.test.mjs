@@ -300,6 +300,25 @@ test('views are inverted, and a third is ignored', () => {
   assert.equal(input[abi.IN_HANDS], 0);
 });
 
+test('WebGPU projections are written the way the contract has them', () => {
+  const near = 0.1;
+  const far = 100;
+  // Off-centre, as headsets are. Column-major, depth 0..1.
+  const gpu = [1, 0, 0, 0, 0, 1.2, 0, 0, 0.1, -0.2, far / (near - far), -1, 0, 0, (far * near) / (near - far), 0];
+  const gl = [...gpu];
+  gl[10] = (far + near) / (near - far);
+  gl[14] = (2 * far * near) / (near - far);
+  const eye = (m) => ({ transform: pose(0, 0, 0).transform, projectionMatrix: new Float32Array(m) });
+  for (const [xr, matrix] of [[{ zeroToOne: true }, gpu], [{}, gl]]) {
+    const { io, input } = setup([], xr);
+    // Twice, since the buffer keeps last frame's.
+    for (let n = 0; n < 2; n++) io.write(frame(), { ...pose(0, 0, 0), views: [eye(matrix), eye(matrix)] }, input);
+    for (const at of [abi.IN_VIEWS + 16, abi.IN_VIEWS + abi.VIEW_STRIDE + 16]) {
+      gl.forEach((v, i) => assert.ok(Math.abs(input[at + i] - v) < 1e-5, `word ${i}`));
+    }
+  }
+});
+
 test('what the session knows about itself is passed on', () => {
   const xr = { mode: abi.MODE_AR, device: abi.DEVICE_ANDROID_XR, refreshHz: 72 };
   const { input, step } = setup([], xr, { environmentBlendMode: 'additive' });
