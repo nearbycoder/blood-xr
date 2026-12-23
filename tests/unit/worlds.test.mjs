@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MOST, VERSION, WorldFault, begin, card, empty, isId, line, read } from '../../host/worlds/format.js';
+import { MenuPage } from '../../host/worlds/menu.js';
 import { Shelf } from '../../host/worlds/shelf.js';
 
 const PICTURE = 'data:image/webp;base64,UklGRg==';
@@ -129,4 +130,38 @@ test('a browser that keeps nothing still has them until the page closes, and say
     assert.deepEqual(await shelf.get(world.id), world);
     assert.equal((await shelf.list()).length, 1);
   }
+});
+
+test('the headset\'s menu is told of six at a time, and does only what it can ask for', async () => {
+  const cards = Array.from({ length: 8 }, (_, i) => ({ id: `id${i}`, name: `World ${i}`, picture: '' }));
+  const said = [], did = [];
+  const page = new MenuPage({
+    app: { world: { id: 'id7' }, menu: { tell: (key, text) => said.push([key, ...text.split('\n')]), show: () => did.push('show') } },
+    shelf: { lasting: true }, list: async () => cards,
+    open: async (id) => { did.push(id); if (id === 'id7') throw new Error('It is\ngone.'); }, make: async () => did.push('new'), save: async () => ({ name: 'Harbour' }),
+  });
+  const last = () => said.at(-1);
+  await page.asked('#worlds/list/0');
+  assert.deepEqual(last(), ['@worlds', '0 8 0 0 1', '', ...cards.slice(0, 6).map((w) => w.name)]);
+  await page.asked('#worlds/list/900');
+  assert.deepEqual(last(), ['@worlds', '6 8 2 0 1', '', 'World 6', 'World 7']);
+  await page.asked('#worlds/open/0');
+  // There is no sixth card on that page, and only the menu's own links are heard.
+  for (const odd of ['#worlds/open/5', '#worlds/open/', '#worlds/open/-1', '#worlds/open/id1', '#worlds/remove/1', '#worlds/list/1/2', 'https://evil.example/#worlds/new']) await page.asked(odd);
+  assert.deepEqual(did, ['id6']);
+  await page.asked('#worlds/open/1');
+  assert.equal(last()[2], 'It is gone.');
+  await page.asked('#worlds/save');
+  assert.deepEqual(last().slice(1, 3), ['0 8 0 0 1', 'Kept as Harbour. You start here next time.']);
+  page.show();
+  assert.deepEqual([last(), did.at(-1)], [['@worlds', 'open'], 'show']);
+});
+
+test('a name that is taken gets a number', async () => {
+  const shelf = new Shelf(() => { throw new Error('none'); });
+  assert.equal(await shelf.freeName('Harbour'), 'Harbour');
+  for (const name of ['Harbour', 'harbour 2']) await shelf.put(begin({ name }));
+  assert.equal(await shelf.freeName('Harbour'), 'Harbour 3');
+  await shelf.put(begin({ name: 'x'.repeat(MOST.name) }));
+  assert.equal(await shelf.freeName('X'.repeat(MOST.name)), `${'X'.repeat(MOST.name - 5)} 2`);
 });

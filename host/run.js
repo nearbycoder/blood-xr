@@ -341,6 +341,9 @@ class App extends EventTarget {
     return this.#worlds;
   }
 
+  /** The list of them, on the page or in the headset's menu. A link to `#worlds` leads here too. */
+  async showWorlds() { await (await this.worlds()).show(this.#canvas); }
+
   /** What changes things here, for host/worlds. */
   editor() { return this.#changing(); }
 
@@ -889,6 +892,10 @@ class App extends EventTarget {
   }
 
   #navigate(link) {
+    if (link === '#worlds' && startOf(this)) {
+      this.showWorlds();
+      return;
+    }
     if (!URL.canParse(link, this.base)) return;
     const url = new URL(link, this.base);
     if (!/^https?:$/.test(url.protocol)) return;

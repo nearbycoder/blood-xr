@@ -138,7 +138,7 @@ class Own {
         return '';
       }
       const { id, made } = begin({ name: '' });
-      Object.assign(this.world, { id, made, name: await this.#worlds.freeName(world.name) });
+      Object.assign(this.world, { id, made, name: await shelf.freeName(world.name) });
       Object.assign(world, { id, made, name: this.world.name });
       await shelf.put(world);
       this.#since = world.changed;
@@ -221,7 +221,7 @@ export class Worlds {
   async make({ name = '', about = '', start = BLANK } = {}) {
     if (!isStart(start)) throw new WorldFault(`"${line(start, 60)}" isn't a world to start from.`);
     const wanted = line(name, MOST.name);
-    const world = begin({ name: await this.freeName(wanted || 'New world'), named: Boolean(wanted), about: line(about, MOST.about), start });
+    const world = begin({ name: await this.shelf.freeName(wanted || 'New world'), named: Boolean(wanted), about: line(about, MOST.about), start });
     await this.#keep(world);
     try { await this.#go(world); } catch (error) {
       await this.shelf.remove(world.id);
@@ -253,13 +253,13 @@ export class Worlds {
     const same = own && (!wanted || wanted === own.name || !own.world.named);
     if (same) {
       edit.settle();
-      if (wanted && wanted !== own.name) Object.assign(own.world, { name: await this.freeName(wanted), named: true });
+      if (wanted && wanted !== own.name) Object.assign(own.world, { name: await this.shelf.freeName(wanted), named: true });
     } else {
       const start = own?.world.start ?? startOf(app);
       if (!start) throw new WorldFault('This world is part of somebody\'s page, so it can\'t be saved as one of yours.');
       const now = edit.now() ?? own?.store.read() ?? { changes: {}, code: '' };
       await own?.flush();
-      const world = begin({ name: await this.freeName(wanted || `My ${start}`), named: Boolean(wanted), about: own?.world.about ?? '', start });
+      const world = begin({ name: await this.shelf.freeName(wanted || `My ${start}`), named: Boolean(wanted), about: own?.world.about ?? '', start });
       Object.assign(world, { changes: empty(now.changes) ? {} : now.changes, code: now.code, saves: { ...app.saves() } });
       await this.#keep(world);
       own = new Own(this, world);
@@ -339,14 +339,6 @@ export class Worlds {
   }
 
   #go({ id, start }) { return settle(this.app, new URL(`${start}/#world=${id}`, worldsAt)); }
-
-  /** `name`, or the first of `name 2`, `name 3` that nobody has. */
-  async freeName(name) {
-    const taken = new Set((await this.shelf.list()).map((w) => w.name.toLowerCase()));
-    if (!taken.has(name.toLowerCase())) return name;
-    const short = name.replace(/ \d+$/, '').slice(0, MOST.name - 5);
-    for (let n = 2; ; n++) if (!taken.has(`${short} ${n}`.toLowerCase())) return `${short} ${n}`;
-  }
 
   /** The world on the page has another id or name now. */
   moved(own, note = '') {

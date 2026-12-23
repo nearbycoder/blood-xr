@@ -1,7 +1,7 @@
 // <blood-xr src="game.wasm">: an experience on a page. See docs/EMBED.md.
 //
 // The player itself is imported when an experience first starts, so a page of posters stays light.
-import { onWorldPage, ownWorldIn } from './navigate.js';
+import { listAsked, onWorldPage, ownWorldIn } from './navigate.js';
 import { supportedModes } from './xr/session.js';
 
 const MODES = { vr: 'immersive-vr', ar: 'immersive-ar' };
@@ -180,7 +180,7 @@ export class BloodXR extends HTMLElement {
       this.app?.edit(!this.app.editing).catch((error) => console.warn('[blood-xr]', error));
       this.#canvas?.focus({ preventScroll: true });
     };
-    worlds.onclick = async () => (await this.app?.worlds())?.show(this.#canvas);
+    worlds.onclick = () => this.app?.showWorlds();
     dismiss.onclick = () => this.#retry();
     // Fetch the player when someone is about to press, so that the press feels quick.
     this.addEventListener('pointerenter', () => this.#wantsPress() && player(), { once: true });
@@ -197,6 +197,13 @@ export class BloodXR extends HTMLElement {
     addEventListener('pointerdown', () => this.toggleAttribute('data-keys', false), { signal, capture: true });
     this.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && this.hasAttribute('data-filled')) this.#toggleFill();
+    }, { signal });
+    addEventListener('hashchange', () => { if (this.app && listAsked(this.app)) this.app.showWorlds(); }, { signal });
+    // A page's own link to them, kept out of the browser's history: nobody goes anywhere.
+    document.addEventListener('click', (e) => {
+      if (!this.app || !onWorldPage() || !e.target.closest?.('a[href="#worlds"]')) return;
+      e.preventDefault();
+      this.app.showWorlds();
     }, { signal });
     navigator.xr?.addEventListener?.('devicechange', () => this.#detect(), { signal });
     this.#seen = new IntersectionObserver((entries) => {
@@ -453,6 +460,7 @@ export class BloodXR extends HTMLElement {
   #showing() {
     this.#parts.poster.classList.add('gone');
     this.#parts.loading.hidden = true;
+    if (listAsked(this.app)) this.app.showWorlds();
     this.dispatchEvent(new CustomEvent('ready'));
   }
 

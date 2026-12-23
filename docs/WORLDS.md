@@ -12,7 +12,14 @@ Anyone can begin a new world, or keep any world as one of theirs, and build in i
 | Go to one | Press its picture | "Open my racetrack" |
 | See which there are | **Your worlds** | "What worlds do I have?" |
 
-**Your worlds** is the button beside the pencil, on the page of any world. In a headset with an agent's panel it is under **Commands**. The headset stays on from one world to the next, and a talk with an agent goes on.
+**Your worlds** is in these places:
+
+- the button beside the pencil, on the page of any world
+- ☰ in a headset: six pictures at a time, the last changed first
+- a stand beside the pool in the Atrium, which opens whichever of those two fits
+- cards on the site's Worlds page, above the built-in ones once you have any
+
+The headset stays on from one world to the next, and a talk with an agent goes on. A headset has no keyboard for names. There a world is called "New world 2" or "My heart" until you name it on a page or by asking an agent.
 
 - **A new world is empty:** ground, sky and haze. It can also begin from any other world.
 - **What you change is kept by itself.** Saving also keeps where you stand, so you begin there next time, and takes a new picture.
@@ -56,8 +63,11 @@ await worlds.save({ name: 'Harbour' });   // the one that is open
 await worlds.open('Harbour');             // a name or an id
 await worlds.list();                      // [{ id, name, about, start, made, changed, picture }]
 app.world;                                // the open one, or null
+app.showWorlds();                         // the list: on the page, or in the headset's menu
 app.addEventListener('world', ({ detail }) => { /* world, note */ });
 ```
+
+A link to `#worlds` shows the list too: `<a href="#worlds">` on a world's page, that ending on its address, or `w.navigate("#worlds")` in a world's code.
 
 Each rejects with a sentence for people. A world can only begin from one in this site's `demos/` folder. For a world to be a good start, everything in it that people build has to be in the [changes](CHANGING.md) or saved with `World.save`.
 

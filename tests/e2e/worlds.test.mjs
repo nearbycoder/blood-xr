@@ -337,3 +337,27 @@ test('in the headset\'s menu: begun, kept, seen with pictures, opened, and back 
   assert.ok(await page.evaluate(() => app.menu.open));
   assert.deepEqual(errors, []);
 });
+
+test('an address that ends in #worlds shows the list once, and a link on the page does too', { timeout: 60_000 }, async (t) => {
+  const { page, errors, again, go } = await visit(t, { at: '/demos/hello/#worlds' });
+  await box(page).waitFor();
+  assert.equal(new URL(page.url()).hash, '');
+  await press(page, 'New world');
+  await page.waitForFunction(() => app.world && location.pathname === '/demos/blank/' && !document.querySelector('blood-xr').shadowRoot.querySelector('dialog[open]'));
+  const own = page.url();
+  // Typed behind the address of a world of one's own, it must not lose that world.
+  await page.evaluate(() => { location.hash = 'worlds'; });
+  await box(page).waitFor();
+  assert.equal(page.url(), own);
+  await again();
+  assert.equal((await here(page)).name, 'New world');
+  await go('/demos/hello/');
+  const depth = await page.evaluate(() => {
+    document.body.insertAdjacentHTML('beforeend', '<a href="#worlds" style="position: fixed; left: 0; top: 0; z-index: 9">Mine</a>');
+    return history.length;
+  });
+  await page.getByRole('link', { name: 'Mine' }).click();
+  await box(page).locator('b', { hasText: 'New world' }).waitFor();
+  assert.equal(await page.evaluate(() => history.length), depth);
+  assert.deepEqual(errors, []);
+});

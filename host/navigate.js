@@ -39,6 +39,16 @@ export const startOf = (app) => (app.base && isWorld(app.base) ? app.base.slice(
 /** The id of the person's own world that an address asks for, or null. It means nothing in another browser. */
 export const ownWorldIn = (url) => /^#world=([a-z0-9]{12})$/.exec(url?.hash ?? '')?.[1] ?? null;
 
+/**
+ * Whether the address asks for the list of the person's own worlds, by ending in `#worlds`. It asks once:
+ * from then on it is the address of the world that runs again, so that a reload leads there.
+ */
+export function listAsked(app) {
+  if (globalThis.location?.hash !== '#worlds' || !onWorldPage()) return false;
+  history.replaceState(history.state, '', app.world ? `#world=${app.world.id}` : location.pathname + location.search);
+  return true;
+}
+
 /** The world that led to this page by an ordinary link, if one did and nothing has been opened since. */
 function cameFrom() {
   if (!globalThis.document?.referrer || withoutHash(location) !== loaded) return null;

@@ -93,6 +93,41 @@ test('the front page runs, wet, and without an error', async (t) => {
   assert.deepEqual(errors, []);
 });
 
+/** What can't be read of what is in the window now: words on something too close to their own colour. */
+async function unreadable(p, where) {
+  const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
+    // Where its letters are: a button's corners are not behind any.
+    const range = document.createRange();
+    range.selectNodeContents(e);
+    const inner = range.getBoundingClientRect(), box = e.getBoundingClientRect(), style = getComputedStyle(e);
+    const x = Math.max(inner.x, box.x), y = Math.max(inner.y, box.y);
+    const r = new DOMRect(x, y, Math.min(inner.right, box.right) - x, Math.min(inner.bottom, box.bottom) - y);
+    // The header covers the top.
+    if (r.top < 90 || r.bottom > innerHeight || r.width < 4 || style.visibility === 'hidden' || !e.checkVisibility({ opacityProperty: true })) return [];
+    return [{ x: r.x, y: r.y, w: r.width, h: r.height, color: style.color.match(/[\d.]+/g).map(Number), needs: parseFloat(style.fontSize) > 24 ? 3 : 4.5, text: e.textContent.trim().slice(0, 40) }];
+  }));
+  await p.addStyleTag({ content: 'main *, footer *, .go { color: transparent !important; text-decoration-color: transparent !important }' }).then((tag) => tag.evaluate((e) => { e.id = 'blank'; }));
+  const png = (await p.screenshot()).toString('base64');
+  await p.evaluate(() => document.getElementById('blank').remove());
+  return p.evaluate(async ([src, list, where]) => {
+    const picture = await createImageBitmap(await (await fetch(`data:image/png;base64,${src}`)).blob());
+    const c = new OffscreenCanvas(picture.width, picture.height).getContext('2d');
+    c.drawImage(picture, 0, 0);
+    const light = ([r, g, b]) => [r, g, b].map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    return list.flatMap(({ x, y: top, w, h, color, needs, text }) => {
+      const { data } = c.getImageData(x, top, Math.max(1, w), Math.max(1, h));
+      const own = light(color), all = [];
+      for (let i = 0; i < data.length; i += 4 * 7) {
+        const other = light(data.slice(i, i + 3));
+        all.push((Math.max(own, other) + 0.05) / (Math.min(own, other) + 0.05));
+      }
+      // A glint may pass behind a word. It may not sit behind more than a sliver of one.
+      const worst = all.sort((a, b) => a - b)[Math.floor(all.length * 0.03)];
+      return worst < needs ? [`${where}: "${text}" ${worst.toFixed(1)}`] : [];
+    });
+  }, [png, texts, where]);
+}
+
 test('what is written can be read, whatever is running behind it', async (t) => {
   const { page: p, close } = await open('/dist/site/');
   t.after(close);
@@ -106,40 +141,53 @@ test('what is written can be read, whatever is running behind it', async (t) => 
     for (let y = 0; y < tall - 200; y += 560) {
       await p.evaluate((to) => scrollTo(0, to), y);
       await p.waitForTimeout(500);
-      const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
-        // Where its letters are: a button's corners are not behind any.
-        const range = document.createRange();
-        range.selectNodeContents(e);
-        const inner = range.getBoundingClientRect(), box = e.getBoundingClientRect(), style = getComputedStyle(e);
-        const x = Math.max(inner.x, box.x), y = Math.max(inner.y, box.y);
-        const r = new DOMRect(x, y, Math.min(inner.right, box.right) - x, Math.min(inner.bottom, box.bottom) - y);
-        // The header covers the top.
-        if (r.top < 90 || r.bottom > innerHeight || r.width < 4 || style.visibility === 'hidden' || !e.checkVisibility({ opacityProperty: true })) return [];
-        return [{ x: r.x, y: r.y, w: r.width, h: r.height, color: style.color.match(/[\d.]+/g).map(Number), needs: parseFloat(style.fontSize) > 24 ? 3 : 4.5, text: e.textContent.trim().slice(0, 40) }];
-      }));
-      await p.addStyleTag({ content: 'main *, footer *, .go { color: transparent !important; text-decoration-color: transparent !important }' }).then((tag) => tag.evaluate((e) => { e.id = 'blank'; }));
-      const png = (await p.screenshot()).toString('base64');
-      await p.evaluate(() => document.getElementById('blank').remove());
-      poor.push(...await p.evaluate(async ([src, list, where]) => {
-        const picture = await createImageBitmap(await (await fetch(`data:image/png;base64,${src}`)).blob());
-        const c = new OffscreenCanvas(picture.width, picture.height).getContext('2d');
-        c.drawImage(picture, 0, 0);
-        const light = ([r, g, b]) => [r, g, b].map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
-        return list.flatMap(({ x, y: top, w, h, color, needs, text }) => {
-          const { data } = c.getImageData(x, top, Math.max(1, w), Math.max(1, h));
-          const own = light(color), all = [];
-          for (let i = 0; i < data.length; i += 4 * 7) {
-            const other = light(data.slice(i, i + 3));
-            all.push((Math.max(own, other) + 0.05) / (Math.min(own, other) + 0.05));
-          }
-          // A glint may pass behind a word. It may not sit behind more than a sliver of one.
-          const worst = all.sort((a, b) => a - b)[Math.floor(all.length * 0.03)];
-          return worst < needs ? [`${where}: "${text}" ${worst.toFixed(1)}`] : [];
-        });
-      }, [png, texts, `${path || 'home'} at ${y}`]));
+      poor.push(...await unreadable(p, `${path || 'home'} at ${y}`));
     }
   }
   assert.deepEqual(poor, []);
+});
+
+test('somebody\'s own worlds: begun on the page, and there with a picture when they come back', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/demos/');
+  t.after(close);
+  await settled(p);
+  const first = () => p.evaluate(() => document.querySelector('main > .chambers').id);
+  assert.equal(await first(), 'worlds');
+  await p.locator('.top a[href="#yours"]').click();
+  await p.locator('#yours').getByRole('button', { name: 'New world' }).click();
+  await p.waitForURL('**/dist/site/demos/blank/#world=*');
+  const made = p.url();
+  const running = () => p.waitForFunction(() => { const { app } = document.querySelector('blood-xr'); return app?.world && app.frames > 30; });
+  await running();
+  // A name and a sentence that somebody else may have written.
+  await p.evaluate(() => document.querySelector('blood-xr').app.worlds().then((w) => w.save({ name: '<img src=x onerror=alert(1)>', about: 'A harbour <b>at night</b>' })));
+  await p.goto(new URL('../', made).href);
+  await settled(p);
+  const card = p.locator('#yours .kept a');
+  await card.waitFor();
+  assert.equal(await first(), 'yours');
+  assert.equal(await card.getAttribute('href'), made);
+  assert.equal(await card.locator('h3').textContent(), '<img src=x onerror=alert(1)>');
+  assert.equal(await card.locator('.words *').count(), 3);
+  assert.ok(await card.locator('.chamber img').evaluate((e) => e.decode().then(() => e.naturalWidth > 300)));
+  await card.locator('.words').evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  await p.waitForTimeout(1500);
+  await p.screenshot({ path: 'dist/shots/site-yours.png' });
+  assert.deepEqual(await unreadable(p, 'yours'), []);
+  await card.click();
+  await running();
+  assert.equal(p.url(), made);
+  assert.deepEqual(errors, []);
+});
+
+test('a browser that keeps nothing is told so before a world is begun', async (t) => {
+  const { page: p, close } = await open('/assets/icon.svg');
+  t.after(close);
+  await p.addInitScript(() => Object.defineProperty(window, 'indexedDB', { get() { throw new DOMException('no', 'SecurityError'); } }));
+  await p.goto(new URL('/dist/site/demos/#yours', p.url()).href);
+  await settled(p);
+  await p.locator('#yours').getByRole('button', { name: 'New world' }).click();
+  await p.locator('#yours [data-said]', { hasText: 'letting the page keep anything' }).waitFor();
 });
 
 test('one press goes from the page into the headset, and the page keeps out of its way', async (t) => {

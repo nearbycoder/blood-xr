@@ -1,6 +1,6 @@
 // Where somebody's own worlds are kept: this browser's IndexedDB. A list of cards is kept beside the
 // worlds, so that showing it doesn't mean reading them all.
-import { card, read } from './format.js';
+import { MOST, card, read } from './format.js';
 
 const NAME = 'blood-xr';
 const EDITION = 1;
@@ -70,6 +70,14 @@ export class Shelf {
   async list() {
     const cards = await this.#use('readonly', (cards) => done(cards.getAll()));
     return cards.sort((a, b) => b.changed - a.changed);
+  }
+
+  /** `name`, or the first of `name 2`, `name 3` that nobody has. */
+  async freeName(name) {
+    const taken = new Set((await this.list()).map((w) => w.name.toLowerCase()));
+    if (!taken.has(name.toLowerCase())) return name;
+    const short = name.replace(/ \d+$/, '').slice(0, MOST.name - 5);
+    for (let n = 2; ; n++) if (!taken.has(`${short} ${n}`.toLowerCase())) return `${short} ${n}`;
   }
 
   /** A whole world, or null. Throws a `WorldFault` if what is kept there can't be read. */
