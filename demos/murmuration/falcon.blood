@@ -1,0 +1,123 @@
+/// A peregrine. It waits on above the flock, stoops through it and climbs out the other side. Left
+/// alone it hunts by itself; a press sends it where you point.
+namespace murmuration
+
+@derive(Copy, Eq)
+pub enum Hunt { Waiting, Stooping, Climbing }
+
+const STOOP: f32 = 44.0
+/// The longest a stoop you called for may take to arrive.
+const ANSWER: f32 = 0.5
+
+pub struct Falcon {
+    pub state: Hunt = .Waiting
+    pub pos: math.Vec3 = math.Vec3 { x: 24.0, y: 34.0, z: -40.0 }
+    pub vel: math.Vec3 = math.Vec3 { x: 12.0, y: 0.0, z: 0.0 }
+    pub rot: math.Quat = math.Quat.IDENTITY
+    target: math.Vec3 = math.Vec3.ZERO
+    speed: f32 = STOOP
+    /// Seconds in this state.
+    pub spent: f32 = 0.0
+    turn: f32 = 0.0
+}
+
+/// Sends it at a point, arriving within half a second or so.
+pub fn Falcon.stoop(mut f: Falcon, at: math.Vec3) {
+    f.state = .Stooping
+    f.target = at
+    f.speed = std.f32.max(STOOP, f.pos.distance(at) / ANSWER)
+    f.spent = 0.0
+}
+
+/// How frightening it is just now, 0 to 1.
+pub fn Falcon.menace(f: Falcon) -> f32 {
+    match f.state {
+        .Waiting => 0.0
+        .Stooping => 1.0
+        .Climbing => std.f32.clamp(1.0 - f.spent * 1.2, 0.0, 1.0)
+    }
+}
+
+/// `over` is the middle of the flock.
+pub fn Falcon.step(mut f: Falcon, over: math.Vec3, dt: f32) {
+    f.spent += dt
+    f.turn = std.f32.rem_euclid(f.turn + dt * 0.42, std.f32.TAU)
+    let want = f.vel
+    let keen: f32 = 1.6
+    match f.state {
+        .Waiting => {
+            let post = over.add(math.Vec3.new(std.f32.cos(f.turn) * 24.0, 15.0, std.f32.sin(f.turn) * 18.0))
+            let way = post.sub(f.pos)
+            want = way.scale(1.0 / std.f32.max(way.length(), 0.01)).scale(std.f32.clamp(way.length(), 6.0, 20.0))
+        }
+        .Stooping => {
+            let way = f.target.sub(f.pos)
+            let left = way.length()
+            want = way.scale(f.speed / std.f32.max(left, 0.01))
+            keen = 14.0
+            // It has arrived, or has flown past.
+            if left < f.speed * dt * 1.5 + 0.8 || f.spent > 2.5 || (f.spent > 0.2 && way.dot(f.vel) < 0.0) {
+                f.state = .Climbing
+                f.spent = 0.0
+                f.speed = std.f32.min(f.speed, STOOP)
+            }
+        }
+        .Climbing => {
+            let flat = math.Vec3.new(f.vel.x, 0.0, f.vel.z).normalize_or_zero()
+            want = flat.scale(20.0).add(math.Vec3.new(0.0, 15.0, 0.0))
+            keen = 2.4
+            if f.spent > 1.6 { f.state = .Waiting; f.spent = 0.0 }
+        }
+    }
+    let was = f.vel
+    f.vel = bxr.anim.damp_vec3(f.vel, want, keen, dt)
+    // It pulls out above the water and never comes at anyone's face.
+    if f.pos.y < 3.0 && f.vel.y < 0.0 { f.vel.y = f.vel.y.abs() * 0.5 }
+    f.pos = f.pos.add(f.vel.scale(dt))
+    if dt > 0.0 {
+        let pull = f.vel.sub(was).scale(1.0 / dt)
+        let up = math.Vec3.Y.scale(9.8).add(pull)
+        let heading = bxr.anim.look_rotation(f.vel.normalize_or_zero(), up.normalize_or_zero())
+        f.rot = bxr.anim.damp_quat(f.rot, heading, 9.0, dt)
+    }
+}
+
+@derive(Copy)
+pub struct FalconLook { body: bxr.Entity, wing: bxr.Entity, phase: f32 = 0.0, pub triangles: u64 }
+
+pub fn FalconLook.new(mut w: bxr.World) -> FalconLook {
+    let slate = w.material(bxr.Material {
+        flags: bxr.abi.MATF_TWO_SIDED, roughness: 0.6, color: math.Vec3.new(0.21, 0.19, 0.20)
+    })
+    let trunk = torso()
+    let wide = wings(1.12)
+    let triangles = trunk.triangle_count() + wide.triangle_count()
+    let body = w.spawn(w.mesh(move trunk), slate, math.Vec3.ZERO)
+    let wing = w.spawn(w.mesh(move wide), slate, math.Vec3.ZERO)
+    w.set_name(body, "falcon")
+    w.set_name(wing, "falcon wings")
+    FalconLook { body, wing, triangles }
+}
+
+/// Three times a starling, which is a little more than life.
+const FALCON_SIZE: f32 = 3.4
+
+pub fn FalconLook.draw(mut l: FalconLook, mut w: bxr.World, f: Falcon, stage: Stage, light: bool, dt: f32) {
+    l.phase = std.f32.fract(l.phase + dt * 4.2)
+    let beat = std.f32.sin(l.phase * std.f32.TAU)
+    // Wings fold back in a stoop and beat in a climb.
+    let folded = f.state == .Stooping
+    let size = FALCON_SIZE * stage.scale
+    let flap = if folded { 0.25 } else if f.state == .Climbing { beat * 0.8 } else { 0.15 + beat * 0.3 }
+    let span: f32 = if folded { 0.42 } else { 1.0 }
+    let at = stage.to_room(f.pos)
+    w.set_pos(l.body, at)
+    w.set_rot(l.body, f.rot)
+    w.set_scale(l.body, math.Vec3.splat(size))
+    w.set_pos(l.wing, at)
+    w.set_rot(l.wing, f.rot)
+    w.set_scale(l.wing, math.Vec3.new(size * span, size * flap, size * (if folded { 1.5 } else { 1.0 })))
+    let tint = if light { bxr.rgba(1.0, 1.0, 1.0, 1.0) } else { bxr.rgba(0.8, 0.75, 0.75, 1.0) }
+    w.set_color(l.body, tint)
+    w.set_color(l.wing, tint)
+}

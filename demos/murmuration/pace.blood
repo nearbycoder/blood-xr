@@ -1,0 +1,101 @@
+/// How many birds this device can carry, found by trying. Only frame intervals decide: nothing asks
+/// what the device is called.
+namespace murmuration
+
+/// The flock's full size. A multiple of 4, as every count here is.
+pub const FULL: u64 = 10000
+const FEWEST: u64 = 1200
+/// Where a visit starts. The rest arrive over the next few seconds if there is time for them.
+const START: u64 = 7000
+/// Most birds that come or go in one frame, so that nobody sees it happen.
+const DRIFT: u64 = 32
+
+/// Mean interval over the display's own: below the first a window was on time, above the second late.
+const ON_TIME: f32 = 1.05
+const LATE: f32 = 1.12
+const WINDOW: f32 = 1.0
+const FIRST_WAIT: f32 = 1.0
+const LONGEST_WAIT: f32 = 240.0
+/// A window this soon after birds were added blames them for being late.
+const BLAME: f32 = 4.0
+
+@derive(Copy)
+pub struct Pace {
+    /// Birds it is heading for.
+    pub want: u64 = START
+    /// The most it may try, for anyone who asks for fewer.
+    pub most: u64 = FULL
+    /// Birds flying now.
+    pub count: u64 = START
+    /// Seconds between frames, over the last window.
+    pub interval: f32 = 0.0
+    /// The display's own interval, when it doesn't say.
+    shortest: f32 = 1.0
+    spent: f32 = 0.0
+    frames: u32 = 0
+    calm: f32 = 0.0
+    wait: f32 = FIRST_WAIT
+    since_added: f32 = 1000.0
+    late: u32 = 0
+    settling: bool = true
+}
+
+/// A new display: what the last one could carry says nothing about this one.
+pub fn Pace.restart(mut p: Pace) { p = Pace { most: p.most, want: std.num.min(START, p.most), count: p.count } }
+
+/// Flies no more than `birds`, and returns how many that comes to.
+pub fn Pace.limit(mut p: Pace, birds: f32) -> u64 {
+    p.most = std.num.max(whole(std.f32.clamp(birds, 0.0, FULL.to_f32())), FEWEST)
+    p.want = p.most
+    p.calm = 0.0
+    p.most
+}
+
+/// One frame. `hz` is the display's refresh rate, or 0 when it isn't known.
+pub fn Pace.step(mut p: Pace, dt: f32, hz: f32) {
+    if p.count < p.want {
+        p.count = std.num.min(p.count + DRIFT, p.want)
+    } else {
+        p.count = p.count - std.num.min(p.count - p.want, DRIFT)
+    }
+    // A covered tab or a pause says nothing about the device.
+    if !(dt > 0.002) || dt > 0.09 { return }
+    p.shortest = std.f32.min(p.shortest, dt)
+    p.since_added += dt
+    p.spent += dt
+    p.frames += 1
+    if p.spent < WINDOW { return }
+    p.interval = p.spent / p.frames.to_f32()
+    p.spent = 0.0
+    p.frames = 0
+    // The first second is loading and compiling.
+    if p.settling {
+        p.settling = false
+        return
+    }
+    let goal = if hz > 0.0 { 1.0 / hz } else { std.f32.clamp(p.shortest, 1.0 / 144.0, 1.0 / 60.0) }
+    let load = p.interval / goal
+    if load > LATE {
+        p.calm = 0.0
+        p.late += 1
+        // One bad second is a hiccup, unless birds have just been added.
+        if p.since_added < BLAME {
+            p.wait = std.f32.min(p.wait * 3.0, LONGEST_WAIT)
+        } else if p.late < 2 {
+            return
+        }
+        p.late = 0
+        p.since_added = 1000.0
+        p.want = std.num.max(whole(p.want.to_f32() * std.f32.max(1.0 / load, 0.6)), FEWEST)
+    } else {
+        p.late = 0
+        p.calm = if load < ON_TIME { p.calm + WINDOW } else { 0.0 }
+        if p.calm >= p.wait && p.want < p.most {
+            p.calm = 0.0
+            p.since_added = 0.0
+            p.want = std.num.min(whole(p.want.to_f32() * 1.15), p.most)
+        }
+    }
+}
+
+priv fn whole(birds: f32) -> u64 { birds.to_u64() / 4 * 4 }

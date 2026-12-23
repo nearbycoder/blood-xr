@@ -5,21 +5,23 @@ import { open } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
-test('hello runs on a flat page', async () => {
+test('hello runs on a flat page', async (t) => {
   const { page, errors, close } = await open('/demos/hello/');
-  await page.waitForFunction(() => window.app?.frames > 30);
+  t.after(close);
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 30);
   await page.screenshot({ path: 'dist/shots/hello-flat.png' });
   assert.deepEqual(errors, []);
-  await close();
 });
 
-test('hello renders both eyes in a headset', async () => {
+test('hello renders both eyes in a headset', async (t) => {
   const { page, errors, close } = await open('/demos/hello/', { headset: true });
-  await page.waitForFunction(() => window.app && !document.querySelector('button').hidden);
-  await page.click('button');
-  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
-  assert.equal(await page.evaluate(() => window.app.x.input[2]), 2);
+  t.after(close);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => {
+    const { app } = document.querySelector('blood-xr');
+    return app?.session && app.frames > 60;
+  });
+  assert.equal(await page.evaluate(() => document.querySelector('blood-xr').app.x.input[2]), 2);
   await page.screenshot({ path: 'dist/shots/hello-xr.png' });
   assert.deepEqual(errors, []);
-  await close();
 });
