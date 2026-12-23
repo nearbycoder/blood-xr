@@ -1,0 +1,389 @@
+namespace bloodstream
+
+const HZ: f32 = 72.0
+
+/// A page or a headset around the game: the buffers a host owns, a head and a right hand.
+struct Rig {
+    w: bxr.World
+    g: Game
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn visit(mode: u32) -> Rig {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let r = Rig {
+        w, g, input: Vec.filled(bxr.abi.IN_WORDS, 0.0), out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+    r.input[bxr.abi.IN_DT] = 1.0 / HZ
+    r.input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    r.input[bxr.abi.IN_MODE] = mode.to_f32()
+    let f = 1.0 / std.f32.tan(0.55)
+    let proj = [f / 1.78, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, -1.0005, -1.0, 0.0, 0.0, -0.1, 0.0]
+    for i in 0..16u64 { r.input[bxr.abi.IN_VIEWS + 16 + i] = proj[i] }
+    r.look_from(math.Vec3.new(0.0, 1.6, 0.0))
+    r
+}
+
+/// Puts the head somewhere, looking along -Z.
+fn Rig.look_from(mut r: Rig, p: math.Vec3) {
+    let head = [p.x, p.y, p.z, 0.0, 0.0, 0.0, 1.0]
+    for i in 0..7u64 { r.input[bxr.abi.IN_HEAD + i] = head[i] }
+    let view = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -p.x, -p.y, -p.z, 1.0]
+    for i in 0..16u64 { r.input[bxr.abi.IN_VIEWS + i] = view[i] }
+}
+
+/// Points the right hand from `from` along `dir`.
+fn Rig.point(mut r: Rig, from: math.Vec3, dir: math.Vec3, trigger: bool) {
+    let at = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+    let q = bxr.input.look_along(dir.normalize_or_zero())
+    r.input[at + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+    r.input[at + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    r.input[at + bxr.abi.HAND_TRIGGER] = if trigger { 1.0 } else { 0.0 }
+    for pose in [bxr.abi.HAND_GRIP, bxr.abi.HAND_AIM] {
+        let words = [from.x, from.y, from.z, q.x, q.y, q.z, q.w]
+        for k in 0..7u64 { r.input[at + pose + k] = words[k] }
+    }
+}
+
+fn Rig.run(mut r: Rig, frames: u64) {
+    for _ in 0..frames {
+        r.input[bxr.abi.IN_TIME] = r.input[bxr.abi.IN_TIME] + r.input[bxr.abi.IN_DT]
+        let f = bxr.input.Frame.decode(r.input)
+        r.w.rig.apply(mut f)
+        r.w.begin()
+        update(mut r.g, mut r.w, f)
+        r.w.finish(f, mut r.out, mut r.inst, mut r.draws, mut r.events, mut r.env)
+    }
+}
+
+/// Cells within `wide` of a ray, from 1 m to 9 m along it.
+fn Rig.along(r: Rig, from: math.Vec3, dir: math.Vec3, wide: f32) -> u64 {
+    let n: u64 = 0
+    for i in 0..RED {
+        let p = math.Vec3.new(r.g.cells.px[i], r.g.cells.py[i], r.g.cells.pz[i]).sub(from)
+        let t = p.dot(dir)
+        if t > 1.0 && t < 9.0 && p.sub(dir.scale(t)).length() < wide { n += 1 }
+    }
+    n
+}
+
+// ── The way through ────────────────────────────────────────────────────────────────────────────
+
+fn close_to(a: math.Vec3, b: math.Vec3) -> bool { a.distance(b) < 0.0005 }
+
+test "the centre line is the one in path.js" {
+    // tests/e2e/bloodstream.test.mjs holds path.js to the same numbers.
+    assert close_to(centre(0.0), math.Vec3.new(0.0, 1.6, 0.0))
+    assert close_to(centre(12.0), math.Vec3.new(0.81056, 2.03823, -12.0))
+    assert close_to(centre(41.0), math.Vec3.new(0.56444, 1.57042, -41.0))
+    assert close_to(centre(57.0), math.Vec3.new(0.0, 1.6, -57.0))
+}
+
+test "there is room for a head all along the centre line, and on a straight line" {
+    let all = branches()
+    let s: f32 = -5.0
+    while s < FARTHEST {
+        assert hollow(all, centre(s)) < -1.3
+        assert hollow(all, math.Vec3.new(0.0, 1.6, -s)) < -0.7
+        s += 0.25
+    }
+}
+
+test "the wall keeps its distance and faces the visitor" {
+    let all = branches()
+    for p in artery(all) {
+        assert p.coarse.triangle_count() * 3 < p.fine.triangle_count() || p.fine.triangle_count() < 5000
+        if p.to < 0.0 || p.from > FARTHEST { continue }
+        let inwards: u64 = 0
+        for t in 0..p.fine.triangle_count() {
+            let a = p.fine.position(p.fine.indices[t * 3].to_u64())
+            let b = p.fine.position(p.fine.indices[t * 3 + 1].to_u64())
+            let c = p.fine.position(p.fine.indices[t * 3 + 2].to_u64())
+            let o = centre(std.f32.clamp(-a.z, 0.0, FARTHEST))
+            assert a.distance(o) > 1.2
+            if b.sub(a).cross(c.sub(a)).dot(o.sub(a)) > 0.0 { inwards += 1 }
+        }
+        // A few fold over; the rest must be seen from inside.
+        assert inwards * 100 > p.fine.triangle_count() * 93
+    }
+}
+
+test "a junction reaches both tubes it joins" {
+    let all = branches()
+    let b = all[0]
+    let m = junction(all, 0)
+    let artery_side = false
+    let branch_side = false
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        assert hollow(all, p).abs() < 0.35
+        if b.outside(p) - outside(p) > CLEAR { artery_side = true }
+        if outside(p) - b.outside(p) > CLEAR { branch_side = true }
+    }
+    assert artery_side && branch_side
+}
+
+// ── The beat ───────────────────────────────────────────────────────────────────────────────────
+
+test "the two valves take turns" {
+    let most: f32 = 0.0
+    let least: f32 = 1.0
+    for i in 0..200u64 {
+        let beat = i.to_f32() / 200.0
+        let out = outlet_at(beat)
+        most = std.f32.max(most, out)
+        least = std.f32.min(least, out)
+        assert out < 0.02 || inlet_at(beat) < 0.35
+    }
+    assert most > 0.99 && least < 0.01
+    // Blood can't leave before the heart starts to push.
+    assert outlet_at(0.04) == 0.0 && squeeze_at(0.3) > 0.9
+}
+
+test "a shut valve meets in the middle and an open one leaves a way through" {
+    for k in 0..3u64 {
+        for i in 0..21u64 {
+            let a = i.to_f32() / 10.0 - 1.0
+            let shut = OUTLET.at(k, a, 1.0, 0.0)
+            let open = OUTLET.at(k, a, 1.0, 1.0)
+            assert std.f32.hypot(open.x, open.y) > 1.4
+            if a.abs() < 0.01 { assert std.f32.hypot(shut.x, shut.y) < 0.05 }
+        }
+    }
+}
+
+test "the valve in the world opens and shuts with the heart" {
+    let r = visit(bxr.abi.MODE_FLAT)
+    r.look_from(centre(38.0))
+    let most: f32 = 0.0
+    let least: f32 = 1.0
+    for _ in 0..90u64 {
+        r.run(1)
+        most = std.f32.max(most, r.g.vessel.outlet.open)
+        least = std.f32.min(least, r.g.vessel.outlet.open)
+    }
+    assert most > 0.95 && least < 0.05
+    // Up close it stays open, so that no leaflet passes through a face.
+    r.look_from(centre(VALVE))
+    for _ in 0..90u64 { r.run(1); assert r.g.vessel.outlet.open > 0.95 }
+}
+
+// ── Cells ──────────────────────────────────────────────────────────────────────────────────────
+
+test "cells stay inside, out of your face and around you wherever a page puts you" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    let r = visit(bxr.abi.MODE_FLAT)
+    for _ in 0..6u64 {
+        let s = rng.range(0.0, FARTHEST)
+        let eye = centre(s)
+        r.look_from(eye)
+        r.run(12)
+        let ahead: u64 = 0
+        for i in 0..ALL {
+            let p = math.Vec3.new(r.g.cells.px[i], r.g.cells.py[i], r.g.cells.pz[i])
+            assert p.is_finite()
+            assert p.distance(eye) > FACE - 0.01
+            assert -p.z > r.g.cells.from - 1.5 && -p.z < r.g.cells.from + WINDOW + 1.5
+            if r.g.cells.arm[i] == 0 && -p.z < CLOSED && p.distance(eye) > FACE + 0.1 { assert outside(p) < 0.25 }
+            if p.distance(eye) < 9.0 { ahead += 1 }
+        }
+        assert ahead > 150
+    }
+}
+
+test "pointing opens a way through the cells, and they close it again" {
+    let r = visit(bxr.abi.MODE_FLAT)
+    let from = math.Vec3.new(0.13, 1.44, -0.5)
+    let dir = math.Vec3.new(0.16, -0.05, -1.0).normalize_or_zero()
+    r.run(120)
+    let before = r.along(from, dir, 0.32)
+    for i in 0..90u64 {
+        r.point(from, dir.add(math.Vec3.new((i % 2).to_f32() * 0.004, 0.0, 0.0)), false)
+        r.run(1)
+    }
+    let parted = r.along(from, dir, 0.32)
+    assert before > 12 && parted * 3 < before
+    // The hand lies still, so the stream takes over.
+    r.point(from, dir, false)
+    r.run(500)
+    assert r.along(from, dir, 0.32) * 2 > before
+}
+
+test "a press scatters them" {
+    let r = visit(bxr.abi.MODE_FLAT)
+    let from = math.Vec3.new(0.13, 1.44, -0.5)
+    let dir = math.Vec3.new(0.16, -0.05, -1.0).normalize_or_zero()
+    r.point(from, dir, false)
+    r.run(200)
+    let before = r.along(from, dir, 0.8)
+    let calm = r.g.cells.stirred
+    r.point(from, dir, true)
+    r.run(1)
+    assert r.g.flung > 60 && r.g.cells.stirred > calm + 40
+    r.point(from, dir, false)
+    r.run(14)
+    assert r.along(from, dir, 0.8) * 2 < before
+}
+
+// ── In a headset ───────────────────────────────────────────────────────────────────────────────
+
+test "nothing moves a visitor in a headset until they choose a disc" {
+    let r = visit(bxr.abi.MODE_VR)
+    r.run(2)
+    let start = r.w.rig
+    assert r.g.places.on && close_to(start.pos, stop(0))
+    r.run(400)
+    assert r.w.rig == start
+    // Blood goes by, gently.
+    let s0 = r.g.cells.along[0]
+    let gone: f32 = 0.0
+    for _ in 0..72u64 {
+        let was = r.g.cells.along[40]
+        r.run(1)
+        let step = was - r.g.cells.along[40]
+        if step > 0.0 && step < 1.0 { gone += step; assert step * HZ < 1.5 }
+    }
+    assert gone > 0.05
+    // Point at the next disc, press and let go.
+    let from = math.Vec3.new(0.2, 1.4, -0.3)
+    let dir = stop(1).sub(from.add(start.pos))
+    r.point(from, dir, false)
+    r.run(30)
+    r.point(from, dir, true)
+    r.run(3)
+    assert r.w.rig == start
+    r.point(from, dir, false)
+    r.run(2)
+    assert r.g.places.at == 1 && r.w.rig.pos.distance(stop(1)) < 0.02
+}
+
+test "a headset starts on the disc nearest to where the page was" {
+    let r = visit(bxr.abi.MODE_FLAT)
+    r.look_from(centre(29.0))
+    r.run(3)
+    r.input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    r.look_from(math.Vec3.new(0.0, 1.6, 0.0))
+    r.run(2)
+    assert STOPS[r.g.places.at] == 30.0
+    r.input[bxr.abi.IN_MODE] = bxr.abi.MODE_FLAT.to_f32()
+    r.run(2)
+    assert r.w.rig == bxr.input.Rig {} && !r.g.places.on
+}
+
+test "in a room the heart floats within reach and nothing comes too close" {
+    let r = visit(bxr.abi.MODE_AR)
+    r.run(60)
+    let head = math.Vec3.new(0.0, 1.6, 0.0)
+    let n = r.out[bxr.abi.OUT_INSTANCES].to_u64()
+    assert n > 1500
+    for i in 0..n {
+        let p = bxr.input.vec3_at(r.inst, i * bxr.abi.INSTANCE_STRIDE)
+        // Walls are placed by the artery's own origin, which is far off to the side.
+        if r.inst[i * bxr.abi.INSTANCE_STRIDE + bxr.abi.INST_SCALE] > SMALL_SCALE * 0.5 { continue }
+        assert p.distance(head) > 0.5 && p.distance(head) < 2.2
+    }
+    assert r.w.rig == bxr.input.Rig {}
+}
+
+// ── Cost ───────────────────────────────────────────────────────────────────────────────────────
+
+test "warm frames don't allocate, wherever you go and whatever you press" {
+    let r = visit(bxr.abi.MODE_FLAT)
+    let from = math.Vec3.new(0.13, 1.44, -0.5)
+    // Every length of wall once, near and far, so that the frame's own buffers are as big as they get.
+    for i in 0..60u64 { r.look_from(centre(i.to_f32())); r.point(from, math.Vec3.NEG_Z, i % 9 == 0); r.run(1) }
+    let before = std.perf.heap_allocs()
+    for i in 0..400u64 {
+        let s = i.to_f32() * FARTHEST / 400.0
+        r.look_from(centre(s))
+        r.point(centre(s).add(math.Vec3.new(0.1, -0.2, -0.5)), math.Vec3.new((i % 7).to_f32() * 0.05, 0.0, -1.0), i % 40 < 3)
+        r.run(1)
+        assert r.out[bxr.abi.OUT_TRIANGLES] < 150_000 && r.out[bxr.abi.OUT_DRAWS] < 60
+        assert r.w.dropped() == 0
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+// ── What an agent can ask for ──────────────────────────────────────────────────────────────────
+
+test "an agent can change the heart, the crowd and the place, and all of it is carried over" {
+    let r = visit(bxr.abi.MODE_VR)
+    r.run(2)
+    let _ = tool(mut r.g, mut r.w, "heart_rate", "{\"bpm\":90}")
+    let _ = tool(mut r.g, mut r.w, "cells", "{\"count\":2001}")
+    let _ = tool(mut r.g, mut r.w, "go", "{\"metres\":51}")
+    r.run(2)
+    assert r.g.bpm == 90.0 && r.g.cells.count == 2000 && r.w.rig.pos.distance(stop(6)) < 0.02
+    let saved = tool(mut r.g, mut r.w, "@save", "")
+    let next = visit(bxr.abi.MODE_VR)
+    let _ = tool(mut next.g, mut next.w, "@load", saved)
+    next.run(2)
+    assert next.g.bpm == 90.0 && next.g.cells.count == 2000 && next.w.rig.pos.distance(stop(6)) < 0.02
+    assert tool(mut r.g, mut r.w, "heart_rate", "{}").contains("number")
+}
+
+/// Triangles as nine numbers each: a corner and two edges.
+fn soup(mut to: Vec<f32>, m: bxr.geo.Mesh) {
+    for t in 0..m.triangle_count() {
+        let a = m.position(m.indices[t * 3].to_u64())
+        let ab = m.position(m.indices[t * 3 + 1].to_u64()).sub(a)
+        let ac = m.position(m.indices[t * 3 + 2].to_u64()).sub(a)
+        for v in [a.x, a.y, a.z, ab.x, ab.y, ab.z, ac.x, ac.y, ac.z] { to.push(v) }
+    }
+}
+
+/// True when a ray meets the side of a triangle that is drawn.
+fn seen(s: [f32], o: math.Vec3, d: math.Vec3) -> bool {
+    let k: u64 = 0
+    while k < s.len() {
+        let ab = math.Vec3.new(s[k + 3], s[k + 4], s[k + 5])
+        let ac = math.Vec3.new(s[k + 6], s[k + 7], s[k + 8])
+        let to = o.sub(math.Vec3.new(s[k], s[k + 1], s[k + 2]))
+        k += 9
+        let p = d.cross(ac)
+        let det = ab.dot(p)
+        if det <= 0.0 { continue }
+        let u = to.dot(p)
+        if u < -0.0001 * det || u > det * 1.0001 { continue }
+        let q = to.cross(ab)
+        let v = d.dot(q)
+        if v < -0.0001 * det || u + v > det * 1.0001 { continue }
+        if ac.dot(q) > 0.0 { return true }
+    }
+    false
+}
+
+test "no light shows through the wall where branches leave it, near or far" {
+    let rng = bxr.anim.Rng.new(5)
+    let all = branches()
+    let walls = artery(all)
+    for coarse in [false, true] {
+        let s: Vec<f32> = []
+        for i in 0..all.len() {
+            let tube = branch(all, i)
+            soup(mut s, if coarse { tube.coarse } else { tube.fine })
+            soup(mut s, junction(all, i))
+        }
+        for p in walls { if p.to > 1.0 && p.from < 46.0 { soup(mut s, if coarse { p.coarse } else { p.fine }) } }
+        for b in all {
+            // Where its middle passes through the artery's wall.
+            let root: u64 = 0
+            while root + 1 < b.points.len() && outside(b.points[root]) < 0.0 { root += 1 }
+            for _ in 0..500u64 {
+                let eye = centre(-b.points[root].z + rng.range(-3.0, 3.0))
+                let to = b.points[root].add(rng.unit_vec3().scale(b.radii[root] + rng.range(-0.2, 1.8))).sub(eye)
+                if to.z.abs() < to.length() * 0.8 { assert seen(s, eye, to) }
+            }
+        }
+    }
+}
