@@ -1,0 +1,300 @@
+/// The shape of a heart, as distances. Units are centimetres of a real heart, seen from the front:
+/// +X is the person's own left, +Y up and +Z towards the viewer.
+///
+/// Six parts have an outside, and the blood has a shape of its own: the inside of every chamber and
+/// vessel, joined through the valves. A part is its outside less the blood, so walls, openings and
+/// the space for flow all come from the same description. Walls that are thinner than a few
+/// millimetres in life are drawn a little thicker, so that they hold together as a mesh.
+namespace heart
+
+pub const LV: u64 = 0
+pub const RV: u64 = 1
+pub const RA: u64 = 2
+pub const LA: u64 = 3
+pub const AORTA: u64 = 4
+pub const PULMONARY: u64 = 5
+pub const PARTS: u64 = 6
+
+/// The left ventricle's long axis, from the middle of its base to its tip.
+pub const BASE: math.Vec3 = math.Vec3 { x: 0.9, y: 1.2, z: -1.3 }
+pub const AXIS: math.Vec3 = math.Vec3 { x: 0.4507, y: -0.8039, z: 0.3898 }
+pub const LENGTH: f32 = 8.6
+/// The middle of the whole heart, which it turns about.
+pub const MID: math.Vec3 = math.Vec3 { x: 0.3, y: 1.1, z: -0.6 }
+
+/// A valve: the middle of its ring, the way blood goes through it, and the ring's radius.
+@derive(Copy)
+pub struct Ring { pub at: math.Vec3, pub way: math.Vec3, pub radius: f32 }
+
+pub const TRICUSPID: Ring = Ring { at: math.Vec3 { x: -2.0, y: 0.35, z: 0.1 }, way: math.Vec3 { x: 0.64, y: -0.64, z: 0.425 }, radius: 1.35 }
+pub const MITRAL: Ring = Ring { at: math.Vec3 { x: 1.25, y: 1.0, z: -2.1 }, way: math.Vec3 { x: 0.42, y: -0.79, z: 0.447 }, radius: 1.25 }
+pub const PULMONIC: Ring = Ring { at: math.Vec3 { x: 1.25, y: 3.1, z: 2.0 }, way: math.Vec3 { x: 0.16, y: 0.88, z: -0.447 }, radius: 0.98 }
+pub const AORTIC: Ring = Ring { at: math.Vec3 { x: 0.05, y: 2.1, z: -0.5 }, way: math.Vec3 { x: -0.29, y: 0.91, z: 0.296 }, radius: 1.0 }
+
+/// A tapering rod with round ends, or an ellipsoid with radii `b` about `a`.
+@derive(Copy)
+struct Lump {
+    a: math.Vec3
+    b: math.Vec3
+    ra: f32
+    rb: f32
+    /// How softly it joins the lumps before it.
+    soft: f32
+    round: bool
+    /// Cut square at `b`, for the open end of a vessel.
+    square: bool
+}
+
+pub struct Body {
+    outside: Vec<Lump>
+    inside: Vec<Lump>
+    /// Where each part's lumps start, and one past the last.
+    out_at: [u64; 7]
+    in_at: [u64; 7]
+    /// The middle of every open end.
+    ends: Vec<math.Vec3>
+}
+
+@derive(Copy)
+pub struct Sample {
+    /// Distance to each part's outside.
+    pub out: [f32; 6]
+    /// Distance to everything's outside, with the grooves between parts filled.
+    pub skin: f32
+    /// Distance to the blood.
+    pub blood: f32
+    /// Distance to the blood in each part.
+    pub within: [f32; 6]
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn rod(a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, soft: f32) -> Lump {
+    Lump { a, b, ra, rb, soft, round: false, square: false }
+}
+priv fn stub(a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, soft: f32) -> Lump {
+    Lump { a, b, ra, rb, soft, round: false, square: true }
+}
+priv fn egg(at: math.Vec3, radii: math.Vec3, soft: f32) -> Lump {
+    Lump { a: at, b: radii, ra: 0.0, rb: 0.0, soft, round: true, square: false }
+}
+
+/// Smaller of two distances, rounded where they are within `k` of each other.
+@inline(always)
+fn blend(a: f32, b: f32, k: f32) -> f32 {
+    let d = (a - b).abs()
+    let least = if a < b { a } else { b }
+    if d >= k { return least }
+    let h = k - d
+    least - h * h * 0.25 / k
+}
+
+@inline(always)
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// `std.f32.clamp(x, 0.0, 1.0)` without its checks.
+@inline(always)
+fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// 0 below `a`, 1 above `b`, eased between.
+fn ease(a: f32, b: f32, x: f32) -> f32 {
+    let t = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline(always)
+priv fn Lump.distance(l: Lump, p: math.Vec3) -> f32 {
+    if l.round {
+        let q = p.sub(l.a)
+        let n = v3(q.x / l.b.x, q.y / l.b.y, q.z / l.b.z)
+        let g = v3(n.x / l.b.x, n.y / l.b.y, n.z / l.b.z)
+        let k = n.length()
+        return k * (k - 1.0) / larger(g.length(), 0.0001)
+    }
+    let ab = l.b.sub(l.a)
+    let ap = p.sub(l.a)
+    let long = ab.dot(ab)
+    let t = ap.dot(ab) / long
+    let h = unit(t)
+    let d = ap.sub(ab.scale(h)).length() - (l.ra + (l.rb - l.ra) * h)
+    if l.square { larger(d, (t - 1.0) * std.f32.sqrt(long)) } else { d }
+}
+
+priv fn chain(lumps: [Lump], from: u64, to: u64, p: math.Vec3) -> f32 {
+    let d: f32 = 1000.0
+    for i in from..to { d = blend(d, lumps[i].distance(p), lumps[i].soft) }
+    d
+}
+
+/// A vessel: its wall and its lumen along the same line. The first and last points get open ends
+/// when asked, with the lumen running on so that nothing closes it.
+priv fn Body.vessel(mut b: Body, path: [math.Vec3], from: f32, to: f32, wall: f32, soft: f32, open: bool) {
+    let n = path.len()
+    for i in 0..n - 1 {
+        let k0 = i.to_f32() / (n - 1).to_f32()
+        let k1 = (i + 1).to_f32() / (n - 1).to_f32()
+        let r0 = from + (to - from) * k0
+        let r1 = from + (to - from) * k1
+        let last = open && i + 2 == n
+        let ahead = path[i + 1].sub(path[i]).normalize_or_zero()
+        b.outside.push(if last { stub(path[i], path[i + 1], r0, r1, soft) } else { rod(path[i], path[i + 1], r0, r1, soft) })
+        let end = if last { path[i + 1].add(ahead) } else { path[i + 1] }
+        if last { b.ends.push(path[i + 1]) }
+        b.inside.push(rod(path[i], end, r0 - wall, r1 - wall, soft * 0.6))
+    }
+}
+
+priv fn Body.next(mut b: Body, part: u64) {
+    b.out_at[part + 1] = b.outside.len()
+    b.in_at[part + 1] = b.inside.len()
+}
+
+/// A point on the left ventricle's axis, `t` centimetres from its base.
+pub fn along(t: f32) -> math.Vec3 { BASE.add(AXIS.scale(t)) }
+
+/// Every lump of the heart. The numbers are read off anatomical plates by eye, then adjusted until
+/// the valves meet: the aortic root sits wedged between the two inlets, the pulmonary trunk crosses in
+/// front of it, and the left atrium is at the back.
+pub fn Body.new() -> Body {
+    let b = Body { outside: [], inside: [], out_at: [0; 7], in_at: [0; 7], ends: [] }
+
+    // Left ventricle: a thick-walled cone.
+    b.outside.push(rod(along(0.1), along(2.6), 3.0, 3.15, 0.1))
+    b.outside.push(rod(along(2.6), along(5.6), 3.0, 2.15, 1.8))
+    b.outside.push(rod(along(5.2), along(7.4), 2.2, 1.15, 1.8))
+    b.inside.push(rod(along(1.2), along(3.2), 2.0, 2.0, 0.1))
+    b.inside.push(rod(along(3.2), along(6.1), 1.95, 0.95, 0.6))
+    b.inside.push(rod(MITRAL.at.sub(MITRAL.way.scale(0.7)), MITRAL.at.add(MITRAL.way.scale(1.3)), 1.2, 1.3, 0.5))
+    b.inside.push(rod(AORTIC.at.sub(AORTIC.way.scale(1.7)), AORTIC.at.add(AORTIC.way.scale(0.4)), 1.05, 0.98, 0.5))
+    b.next(LV)
+
+    // Right ventricle: wraps round the front of the left one, up to the pulmonary valve.
+    let hinge = TRICUSPID.at.add(TRICUSPID.way.scale(1.0))
+    b.outside.push(rod(hinge, v3(1.0, -2.6, 2.2), 2.05, 2.0, 0.1))
+    b.outside.push(rod(v3(0.8, -2.4, 2.15), v3(3.5, -4.9, 2.6), 1.9, 0.95, 1.8))
+    b.outside.push(rod(v3(0.3, -0.6, 2.25), PULMONIC.at, 1.9, 1.3, 1.9))
+    b.outside.push(rod(v3(-1.6, -2.1, 0.6), v3(1.6, -4.6, 1.4), 1.35, 0.9, 1.8))
+    b.inside.push(rod(hinge, v3(1.0, -2.6, 2.2), 1.62, 1.55, 0.1))
+    b.inside.push(rod(v3(0.8, -2.4, 2.15), v3(3.2, -4.6, 2.55), 1.46, 0.55, 1.6))
+    b.inside.push(rod(v3(0.3, -0.6, 2.25), PULMONIC.at, 1.46, 0.95, 1.6))
+    b.inside.push(rod(v3(-1.6, -2.1, 0.6), v3(1.4, -4.4, 1.4), 0.93, 0.5, 1.2))
+    b.inside.push(rod(TRICUSPID.at.sub(TRICUSPID.way.scale(0.6)), hinge, 1.3, 1.35, 0.6))
+    b.next(RV)
+
+    // Right atrium, the auricle that laps round the root of the aorta, and the two great veins.
+    b.outside.push(egg(v3(-3.35, 1.75, -0.75), v3(2.05, 2.55, 2.1), 0.1))
+    b.outside.push(rod(v3(-3.2, 3.1, 0.3), v3(-1.9, 3.75, 1.35), 1.15, 0.85, 0.9))
+    b.outside.push(rod(v3(-1.9, 3.75, 1.35), v3(-0.75, 3.55, 1.95), 0.8, 0.55, 0.5))
+    b.outside.push(rod(v3(-2.6, 2.7, 1.1), v3(-1.45, 2.75, 1.75), 0.7, 0.45, 0.4))
+    b.inside.push(egg(v3(-3.35, 1.75, -0.75), v3(1.68, 2.18, 1.72), 0.1))
+    b.inside.push(rod(v3(-3.2, 3.1, 0.3), v3(-1.9, 3.75, 1.35), 0.8, 0.5, 0.7))
+    b.inside.push(rod(v3(-1.9, 3.75, 1.35), v3(-0.9, 3.58, 1.88), 0.45, 0.22, 0.3))
+    b.inside.push(rod(v3(-3.0, 1.3, -0.5), TRICUSPID.at, 1.4, 1.3, 0.8))
+    b.vessel([v3(-3.0, 3.3, -0.95), v3(-2.75, 5.4, -0.95), v3(-2.6, 8.6, -0.85)], 1.15, 1.0, 0.34, 0.8, true)
+    b.vessel([v3(-3.2, 0.5, -1.7), v3(-3.0, -1.2, -2.2), v3(-2.8, -3.3, -2.4)], 1.35, 1.25, 0.34, 0.8, true)
+    b.next(RA)
+
+    // Left atrium, its narrow auricle, and four pulmonary veins.
+    b.outside.push(egg(v3(0.55, 2.35, -3.5), v3(2.75, 1.9, 1.75), 0.1))
+    b.outside.push(rod(v3(2.3, 2.9, -2.6), v3(3.5, 3.3, -0.7), 0.95, 0.8, 0.7))
+    b.outside.push(rod(v3(3.5, 3.3, -0.7), v3(3.15, 3.0, 0.75), 0.78, 0.5, 0.35))
+    b.outside.push(rod(v3(3.6, 2.7, -0.9), v3(3.55, 2.3, 0.3), 0.55, 0.38, 0.35))
+    b.inside.push(egg(v3(0.55, 2.35, -3.5), v3(2.36, 1.5, 1.36), 0.1))
+    b.inside.push(rod(v3(2.3, 2.9, -2.6), v3(3.5, 3.3, -0.7), 0.6, 0.45, 0.5))
+    b.inside.push(rod(v3(3.5, 3.3, -0.7), v3(3.2, 3.05, 0.6), 0.42, 0.2, 0.3))
+    b.inside.push(rod(v3(0.8, 1.9, -3.1), MITRAL.at, 1.3, 1.2, 0.8))
+    b.vessel([v3(-1.2, 2.95, -3.9), v3(-4.6, 3.55, -4.3)], 0.92, 0.82, 0.34, 0.6, true)
+    b.vessel([v3(-1.2, 1.75, -4.1), v3(-4.5, 1.05, -4.7)], 0.92, 0.82, 0.34, 0.6, true)
+    b.vessel([v3(2.2, 2.95, -4.0), v3(5.3, 3.7, -4.3)], 0.9, 0.8, 0.34, 0.6, true)
+    b.vessel([v3(2.2, 1.75, -4.2), v3(5.2, 1.0, -4.8)], 0.9, 0.8, 0.34, 0.6, true)
+    b.next(LA)
+
+    // Aorta: the bulge above the valve, up, over to the left and down behind; three branches on top.
+    b.outside.push(rod(AORTIC.at.sub(AORTIC.way.scale(0.2)), AORTIC.at.add(AORTIC.way.scale(1.0)), 1.32, 1.42, 0.1))
+    b.inside.push(rod(AORTIC.at.sub(AORTIC.way.scale(0.4)), AORTIC.at.add(AORTIC.way.scale(1.0)), 1.0, 1.14, 0.1))
+    b.vessel([
+        v3(-0.2, 3.0, -0.2), v3(-0.65, 4.6, 0.15), v3(-0.75, 6.2, -0.05), v3(-0.4, 7.45, -0.65), v3(0.45, 8.15, -1.5)
+        v3(1.4, 8.0, -2.5), v3(2.0, 7.0, -3.4), v3(2.15, 5.6, -3.95), v3(2.15, 4.6, -4.75)
+    ], 1.34, 1.12, 0.34, 0.5, true)
+    b.vessel([v3(-0.35, 7.6, -0.7), v3(-0.85, 9.3, -0.6), v3(-1.25, 10.5, -0.5)], 0.74, 0.66, 0.34, 0.45, true)
+    b.vessel([v3(0.4, 8.2, -1.45), v3(0.35, 9.6, -1.4), v3(0.3, 10.7, -1.3)], 0.58, 0.54, 0.34, 0.4, true)
+    b.vessel([v3(1.2, 8.1, -2.3), v3(1.65, 9.5, -2.4), v3(2.05, 10.5, -2.4)], 0.64, 0.58, 0.34, 0.4, true)
+    b.next(AORTA)
+
+    // Pulmonary trunk: up and back across the aorta, then a branch to each lung.
+    b.vessel([
+        v3(1.22, 2.95, 2.08), PULMONIC.at.add(PULMONIC.way.scale(0.8)), v3(1.65, 4.7, 1.25), v3(1.85, 5.6, 0.15), v3(1.8, 6.0, -1.1)
+    ], 1.28, 1.14, 0.34, 0.5, false)
+    b.vessel([v3(1.8, 6.0, -1.1), v3(2.9, 6.25, -1.9), v3(4.9, 6.0, -2.7)], 1.0, 0.84, 0.34, 0.5, true)
+    b.vessel([v3(1.8, 6.0, -1.1), v3(0.6, 5.7, -2.1), v3(-1.4, 5.35, -2.55), v3(-4.7, 5.15, -2.75)], 1.0, 0.84, 0.34, 0.5, true)
+    b.next(PULMONARY)
+    b
+}
+
+/// Everything there is to know about a point.
+pub fn Body.sample(b: Body, p: math.Vec3) -> Sample {
+    let out: [f32; 6] = [0.0; 6]
+    let within: [f32; 6] = [0.0; 6]
+    for i in 0..PARTS {
+        out[i] = chain(b.outside, b.out_at[i], b.out_at[i + 1], p)
+        within[i] = chain(b.inside, b.in_at[i], b.in_at[i + 1], p)
+    }
+    // The base of the left ventricle is flat, or it would swallow the root of the aorta.
+    let above = BASE.sub(p).dot(AXIS) - 0.35
+    out[LV] = -blend(-out[LV], -above, 1.6)
+    // The left ventricle keeps the wall between the two, so the right one is a shell against it.
+    out[RV] = larger(out[RV], -out[LV])
+    within[RV] = larger(within[RV], 0.05 - out[LV])
+    let muscle = blend(blend(out[LV], out[RV], 1.1), blend(out[RA], out[LA], 0.5), 0.9)
+    let skin = blend(blend(muscle, out[AORTA], 0.45), out[PULMONARY], 0.45)
+    let blood = smaller(
+        blend(blend(within[LV], within[LA], 0.3), within[AORTA], 0.2),
+        blend(blend(within[RV], within[RA], 0.3), within[PULMONARY], 0.2),
+    )
+    Sample { out, within, skin, blood }
+}
+
+/// Distance to one part's solid: inside the skin, outside the blood, and nearer to this part than to
+/// any other.
+pub fn Sample.solid(s: Sample, part: u64) -> f32 {
+    let other: f32 = 1000.0
+    for i in 0..PARTS { if i != part { other = smaller(other, s.out[i]) } }
+    larger(larger(s.skin, -s.blood), (s.out[part] - other) * 0.6)
+}
+
+/// The part a point belongs to.
+pub fn Sample.part(s: Sample) -> u64 {
+    let best: u64 = 0
+    for i in 1..PARTS { if s.out[i] < s.out[best] { best = i } }
+    best
+}
+
+/// How far a point has moved at the end of a full contraction of the ventricles. The walls of the heart
+/// follow it, and so does everything on them or in them.
+///
+/// The tip hardly moves: the ring of valves is drawn down towards it, which also stretches the
+/// atria and fills them. The inside closes in much further than the outside, because the wall
+/// thickens. And the heart wrings itself: seen from the tip, the tip turns anticlockwise and the base
+/// a little clockwise.
+pub fn squeeze(p: math.Vec3, s: Sample) -> math.Vec3 {
+    let q = p.sub(BASE)
+    let t = q.dot(AXIS)
+    let out = q.sub(AXIS.scale(t))
+    let down = unit(t / LENGTH)
+    let up = larger(-t, 0.0)
+    // Closing in on the axis: most for the lining of the left ventricle, least for its outside.
+    let lining = 1.0 - ease(0.0, 1.1, s.within[LV])
+    let left = 0.075 + 0.235 * lining
+    let right = 0.13 + 0.05 * (1.0 - ease(0.0, 0.5, s.within[RV]))
+    let close = left + (right - left) * ease(0.0, 0.7, s.out[LV])
+    let below = ease(-0.8, 2.2, t)
+    let faded = 1.0 - ease(0.0, 5.0, up)
+    let angle = (-0.07 + 0.29 * down * down) * faded
+    let turned = math.Quat.from_axis_angle(AXIS, angle).mul_vec3(out.scale(1.0 - close * below))
+    turned.sub(out).add(AXIS.scale(DROP * (1.0 - down) * faded))
+}
+
+/// How far the ring of valves comes down, in centimetres.
+pub const DROP: f32 = 1.35
