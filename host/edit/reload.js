@@ -1,14 +1,16 @@
 // Swapping the code under a running world: hot reload, the build that can be changed by hand taking
 // over from the one that can't, and getting back up after a trap.
 //
-// Everything slow (download, compile) happens beside the frame loop. The swap itself is one
+// Everything slow (download, compile, setting up) happens beside the frame loop. The swap itself is one
 // synchronous step between two frames, so the session never sees a missing one. The old instance
 // stays until the new one has drawn for a while; if the new one traps first, the old one resumes
 // exactly where it stopped.
 import { Experience } from '../core.js';
+import { firstSnapshot, startModule } from '../start.js';
 
 /** Frames the new code has to survive before the old instance is let go. */
 const PROBATION = 120;
+const OVERTAKEN = 'A newer build replaced this one before it was drawn.';
 
 const TRAPS = {
   1: 'integer overflow', 2: 'division by zero', 3: 'shift out of bounds', 4: 'index out of bounds', 5: 'a requires contract was broken',
@@ -50,6 +52,8 @@ export class Reloader {
   #previous = null;
   #left = 0;
   #settle = null;
+  /** Counts the builds that were to take over: only the newest may. */
+  #taking = 0;
   #falls = [];
 
   constructor(app, live) { this.#app = app; this.#live = live; }
@@ -86,14 +90,23 @@ export class Reloader {
   /** The same with code that is here already. */
   async take(module, started = performance.now()) {
     const ready = performance.now();
-    // Starting a world can take longer than a frame, so the running one gets a turn after each.
-    const next = this.#boot(module);
-    const fresh = next.e.bxr_snapshot ? next.snapshot() : null;
-    await turn();
-    if (this.#app.x?.e.bxr_snapshot) this.#start();
-    await turn();
+    const turn = ++this.#taking;
+    const { url, x: from } = this.#app;
+    const saved = this.#app.saved();
+    // The running world goes on meanwhile: starting one can take longer than many frames.
+    const [next, first] = await Promise.all([
+      startModule(module, { saved, snapshot: true }),
+      this.#base || !from?.e.bxr_snapshot ? this.#base : firstSnapshot(from.module, saved),
+    ]);
+    const fresh = next.first;
+    next.first = null;
     const old = this.#app.x;
-    if (!old) throw new Error('The experience was closed.');
+    if (!old || this.#app.url !== url || turn !== this.#taking) {
+      next.free();
+      throw new Error(!old ? 'The experience was closed.' : this.#app.url !== url ? 'Another world was opened.' : OVERTAKEN);
+    }
+    this.#base ??= first;
+    this.#live.wrap(next);
     // From here to the end of the swap nothing awaits, so no frame can run in between.
     const swapping = performance.now();
     const { stopped } = this.#live;
@@ -103,7 +116,7 @@ export class Reloader {
     const now = both ? (stopped ? this.#safe : old.snapshot()) : null;
     const carried = now ? next.resume(base, now) : { ok: false, error: both ? 'There was no running world to carry over.' : 'This experience has no live-editing exports, so its world started afresh.' };
     if (!now) this.#live.again?.(next, 1);
-    this.#settle?.({ ok: false, error: 'A newer build replaced this one before it was drawn.' });
+    this.#settle?.({ ok: false, error: OVERTAKEN });
     this.#drop();
     this.#app.swap(next);
     this.#previous = stopped ? null : { x: old, base };
@@ -169,5 +182,4 @@ export class Reloader {
 }
 
 const editable = (x) => typeof x.e.bxr_command === 'function';
-const turn = () => new Promise((done) => setTimeout(done));
 const round = (ms) => Math.round(ms * 10) / 10;

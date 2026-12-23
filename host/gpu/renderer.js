@@ -278,6 +278,9 @@ class GPURenderer {
     else console[recovered ? 'warn' : 'error'](`WebGPU: ${reason}`);
   }
 
+  /** Gets ready to draw `x`, whose materials it has been given. Returns how many things are still on their way. */
+  prepare() { return this.#pending.size; }
+
   /** Resolves once everything the current materials need has compiled and loaded. */
   async ready() {
     while (this.#pending.size) await Promise.all(this.#pending);
@@ -599,7 +602,7 @@ class GPURenderer {
   /** Uploads this frame's instances once, however many views follow. */
   begin(x) {
     if (this.lost) return;
-    if (this.#staleExperience) {
+    if (this.#staleExperience && !x.blank) {
       this.#staleExperience = false;
       x.meshRev = -1;
       x.materialRev = -1;

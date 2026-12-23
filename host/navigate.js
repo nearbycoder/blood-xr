@@ -4,6 +4,9 @@
 // experience into the running one. The address and title change at once. The rest of the page can't
 // be swapped safely, so when the headset comes off the browser loads the page it is now on.
 
+import { ExperienceError } from './core.js';
+import { nameOf, titleOf } from './wait.js';
+
 /** The page the browser really loaded, as opposed to the one the address bar has been moved to. */
 const loaded = globalThis.location ? withoutHash(location) : '';
 /** Marks history entries made here, so that a site's own are left alone. */
@@ -12,12 +15,15 @@ const MARK = 'bloodXR';
 let riding = null; // the app whose session is carrying the person from page to page
 let heading = null; // where to, while it loads
 let turning = false; // back was asked for, and the browser has yet to say where that is
+let returning = false; // the address is on its way back to that of the world still running
 /** The addresses that led here, newest last. It goes with each history entry, so it outlasts a reload. */
 const trail = () => history.state?.[MARK]?.trail ?? [];
 const LONGEST_TRAIL = 30;
 // History entries from before the browser loaded this page can only be reached by loading another, which
 // would end the session. So it counts how much of the trail is older than that.
 let older = globalThis.history ? trail().length : 0;
+/** How many addresses lead to the world that is running. The browser moves on before the world does. */
+let reached = older;
 
 /** Where worlds are kept, on a site laid out as this repository is. */
 const WORLDS = new URL('../demos/', import.meta.url).href;
@@ -83,21 +89,23 @@ export function findExperience(html, url) {
 async function look(url) {
   if (url.pathname.endsWith('.wasm')) return { src: url.href, base: document.baseURI, page: null };
   const response = await fetch(url, { headers: { accept: 'text/html' } });
-  if (!response.ok || !response.headers.get('content-type')?.includes('html')) return null;
+  if (!response.ok) throw new ExperienceError('fetch', `There is nothing to open there (${response.status}).`);
+  if (!response.headers.get('content-type')?.includes('html')) return null;
   const page = new URL(response.url || url);
   page.hash ||= url.hash;
   const found = findExperience(await response.text(), page.href);
   return found && { ...found, page };
 }
 
-/** Swaps in what is at `url`. Resolves to null if there is nothing to swap in, or false if overtaken. */
-async function swap(app, url) {
-  const found = await look(url);
-  // Another link was followed, or back was pressed, while this one was looked at.
-  if (heading !== url.href) return false;
-  if (!found || !app.xr) return null;
-  if (!(await app.open(found.src, { base: found.base, home: found.home }))) return false;
-  return found;
+/**
+ * Swaps in what is at `url`, while the person waits in the room. Resolves to null if there is nothing to swap
+ * in, or false if they returned from there or went somewhere else.
+ */
+function swap(app, url) {
+  return app.travel(nameOf(url), async () => {
+    const found = await look(url);
+    return found && { ...found, home: found.home ?? null, name: found.title ? titleOf(found.title) : nameOf(url) };
+  });
 }
 
 /** Gives the tab the new page's name and icon. Call it before the address changes: links are relative to that. */
@@ -141,7 +149,7 @@ export async function follow(app, url, { replace = false } = {}) {
   heading = url.href;
   try {
     let found = null;
-    if (url.origin === location.origin) found = await swap(app, url).catch(() => null);
+    if (url.origin === location.origin) found = await swap(app, url);
     if (heading !== url.href || found === false) return;
     if (!found) {
       await leaveTo(app, url);
@@ -158,6 +166,7 @@ export async function follow(app, url, { replace = false } = {}) {
     } else {
       history.pushState({ [MARK]: { trail: [...behind, location.href].slice(-LONGEST_TRAIL) } }, '', found.page);
     }
+    reached = trail().length;
     landLater(app);
     app.arrived();
   } finally {
@@ -168,6 +177,10 @@ export async function follow(app, url, { replace = false } = {}) {
 /** Back and forward between pages reached in a headset. */
 async function moved({ state }) {
   turning = false;
+  if (returning) {
+    returning = false;
+    return;
+  }
   if (!state?.[MARK]) return;
   const app = riding;
   if (!app?.xr) {
@@ -176,12 +189,19 @@ async function moved({ state }) {
   }
   const url = new URL(location.href);
   heading = url.href;
-  const found = await swap(app, url).catch(() => null);
+  const found = await swap(app, url);
   if (heading !== url.href) return;
   heading = null;
   if (found) {
+    reached = trail().length;
     relabel(found);
     app.arrived();
+  } else if (found === false) {
+    // They stayed where they were, so the address goes back there too.
+    const away = reached - trail().length;
+    if (away === 0) return;
+    returning = true;
+    history.go(away);
   } else if (found === null) {
     // Its page is the right one now, even if its experience couldn't be opened.
     await app.leave();

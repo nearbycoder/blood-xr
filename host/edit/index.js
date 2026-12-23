@@ -6,6 +6,7 @@
 // and this browser's own storage get to `Experience.edit`.
 import * as abi from '../abi.js';
 import { Experience } from '../core.js';
+import { startModule } from '../start.js';
 import { Reloader } from './reload.js';
 import { Store } from './store.js';
 
@@ -50,15 +51,14 @@ export class Edit {
 
   /**
    * The build of a world that takes changes: `{ x, build }`, or null if it can't be had. A developer's
-   * server has only one build, which takes them already.
+   * server has only one build, which takes them already. `on.compiled()` hears when it has been downloaded.
    */
-  async fetch(url) {
+  async fetch(url, on = {}) {
     if (document.querySelector('meta[name="bxr-live"]')) return null;
     try {
       const { module, code } = await download(url);
-      const x = new Experience(new WebAssembly.Instance(module, {}).exports);
-      x.module = module;
-      return { x, build: code };
+      on.compiled?.();
+      return { x: await startModule(module), build: code };
     } catch {
       return null;
     }
@@ -90,6 +90,21 @@ export class Edit {
       this.#x = again;
       return again;
     }
+  }
+
+  /** The person went back to a world that `opened` has seen, so it holds its changes already. */
+  returned(x) {
+    this.#store = new Store(this.#app.url);
+    this.#swapper = null;
+    this.#getting = null;
+    this.#code = this.#app.build ?? '';
+    this.#x = x;
+    this.#rev = -1;
+    this.#calm = this.#proof = 0;
+    this.#set({ on: false, loading: false, note: '', undo: 0, redo: 0, chosen: null });
+    if (!x.changeable) return;
+    // Nobody had pressed "Done", but coming back to things with a palette out is no welcome.
+    this.press('off');
   }
 
   #apply(x, { changes, code }) {

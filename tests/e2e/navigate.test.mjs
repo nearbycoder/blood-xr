@@ -187,12 +187,17 @@ for (const kind of ['webgl2', 'webgpu']) {
       if (renderer === 'webgl2') await app.enter('immersive-vr');
       const settle = async () => {
         const goal = app.frames + 8;
-        while (app.frames < goal) await new Promise((done) => setTimeout(done, 5));
+        while (app.frames < goal || app.wait.up) await new Promise((done) => setTimeout(done, 5));
         await app.renderer.ready();
       };
       const picture = () => createImageBitmap(new ImageData(64, 64));
       const measure = () => ({ ...live, draws: app.renderer.stats.draws, meshes: app.renderer.meshes.filter(Boolean).length });
       await settle();
+      if (app.session) {
+        // The room between worlds is made once, for the first that needs it, and stays.
+        await app.open('/dist/portal.wasm');
+        await settle();
+      }
       const swaps = [measure()];
       for (let i = 1; i <= 20; i++) {
         await app.open(i % 2 ? '/dist/hello.wasm' : '/dist/portal.wasm');

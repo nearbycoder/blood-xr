@@ -51,6 +51,8 @@ export class Programs {
       if (parallel && !gl.getProgramParameter(entry.program, parallel.COMPLETION_STATUS_KHR)) continue;
       waiting.splice(i, 1);
       this.#finish(entry);
+      // Here finishing one may mean compiling it, on this thread. The others wait for the next frame.
+      if (!parallel) break;
     }
     return waiting.length;
   }
