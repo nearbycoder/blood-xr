@@ -11,6 +11,15 @@ mkdirSync('dist/shots', { recursive: true });
 const BENCH = [0, 0.92, -0.72];
 const RING = [0.47, 0, 0.205];
 
+/** Opens the demo, with its running app as `window.app`. */
+async function visit(options) {
+  const it = await open('/demos/workbench/', options);
+  const app = () => Object.defineProperty(window, 'app', { get: () => document.querySelector('blood-xr')?.app, configurable: true });
+  await it.page.addInitScript(app);
+  await it.page.evaluate(app);
+  return it;
+}
+
 /** Where a point of the bench is on the page. */
 const onPage = (page, [x, y, z]) => page.evaluate(([p, views]) => {
   const { input } = window.app.x;
@@ -38,7 +47,7 @@ async function drag(page, from, to, wait = 500) {
 }
 
 test('a visitor builds a tower with the mouse, and it is remembered', async (t) => {
-  const { page, errors, close } = await open('/demos/workbench/');
+  const { page, errors, close } = await visit();
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   await page.screenshot({ path: 'dist/shots/workbench-flat.png' });
@@ -59,7 +68,7 @@ test('a visitor builds a tower with the mouse, and it is remembered', async (t) 
 });
 
 test('clicking the first domino topples the whole chain', async (t) => {
-  const { page, errors, close } = await open('/demos/workbench/');
+  const { page, errors, close } = await visit();
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   // Reset calls the opening show off.
@@ -113,11 +122,11 @@ async function carry(page, bench, from, to) {
 const lookDown = (page) => page.evaluate(() => window.headset.quaternion.set(-0.27, 0, 0, 0.963));
 
 test('in VR a controller stacks blocks', async (t) => {
-  const { page, errors, close } = await open('/demos/workbench/', { headset: true });
+  const { page, errors, close } = await visit({ headset: true });
   t.after(close);
   await lookDown(page);
-  await page.click('button[data-mode=immersive-vr]');
-  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
   const bench = [0, 0.94, -0.72];
   await carry(page, bench, [0.246, 0.075, 0.036], [0.47, 0.025, 0.205]);
   await page.screenshot({ path: 'dist/shots/workbench-vr.png' });
@@ -131,7 +140,7 @@ test('in VR a controller stacks blocks', async (t) => {
 
 for (const blend of ['alpha-blend', 'additive']) {
   test(`in a real room (${blend}) the bench lies on the table`, async (t) => {
-    const { page, errors, close } = await open('/demos/workbench/', { headset: true });
+    const { page, errors, close } = await visit({ headset: true });
     t.after(close);
     // A display with this blend, and a room with a floor and a table.
     await page.addInitScript({ content: `
@@ -152,9 +161,9 @@ for (const blend of ['alpha-blend', 'additive']) {
       Object.defineProperty(XRFrame.prototype, 'detectedPlanes', { get: () => planes });` });
     await page.reload();
     await lookDown(page);
-    await page.click('button[data-mode=immersive-ar]');
-    await page.waitForFunction(() => window.app.session);
-    await page.evaluate(() => window.furnish(window.app.session));
+    await page.getByRole('button', { name: 'Enter AR' }).click();
+    await page.waitForFunction(() => window.app?.session);
+    await page.evaluate(() => window.furnish(window.app?.session));
     await page.waitForTimeout(3000);
     await page.screenshot({ path: `dist/shots/workbench-ar-${blend}.png` });
     // 72 cm up, and as near to the table's front edge as the strip with the buttons allows.
@@ -170,7 +179,7 @@ for (const blend of ['alpha-blend', 'additive']) {
 }
 
 test('on a phone the whole bench is in view, and a finger can stack blocks', async (t) => {
-  const { page, errors, close } = await open('/demos/workbench/', { viewport: { width: 390, height: 780 } });
+  const { page, errors, close } = await visit({ viewport: { width: 390, height: 780 } });
   t.after(close);
   await page.waitForFunction(() => window.app?.frames > 5);
   const cdp = await page.context().newCDPSession(page);
