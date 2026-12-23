@@ -323,11 +323,12 @@ allocate.
 
 ## Next
 
-- `node tools/build.mjs basket --publish` makes the file for a website, without live editing. The
-  site needs `demos/basket/index.html`, `dist/basket.wasm`, and the `host` and `assets` folders, kept
-  in the same places relative to each other. [EMBED.md](EMBED.md) puts it on a page of your own.
+- `node tools/build.mjs basket --publish` makes the files for a website, without live editing. The
+  site needs `demos/basket/index.html`, `dist/basket.wasm`, `dist/basket.edit.wasm`, and the `host` and
+  `assets` folders, kept in the same places relative to each other. [EMBED.md](EMBED.md) puts it on a page of your own.
 - `--template game`, `site` and `ar` are bigger examples: a throwing game with a high score, a page
   with panels and links, and flowers to plant on your own table.
+- [CHANGING.md](CHANGING.md) is about the pencil: anyone can change your world for themselves.
 - [AGENTS-IN-WORLD.md](AGENTS-IN-WORLD.md) lets an AI agent change the world while you stand in it.
 - [ARCHITECTURE.md](ARCHITECTURE.md) has the interfaces and the rules for speed.
 - `blood map --sig 'bxr.interact.*'` lists what a package offers, and `blood guide` explains the

@@ -38,6 +38,8 @@ export function collectFiles(folder, root, more = []) {
     if (statSync(file).isDirectory()) return;
     files.add(file);
     const type = extname(file);
+    // What somebody changed by hand has to be there without a connection too, and needs this build.
+    if (type === '.wasm' && !file.endsWith('.edit.wasm')) visit(file.replace(/\.wasm$/, '.edit.wasm'));
     if (!['.html', '.js', '.css'].includes(type)) return;
     for (const ref of references(readFileSync(file, 'utf8'), type)) {
       const path = decodeURIComponent(ref.split(/[?#]/)[0]);

@@ -6,8 +6,8 @@ import { open } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
-async function picture(t, blend, path, create) {
-  const { page, errors, close } = await open('/tests/e2e/gpu-scene.html');
+async function picture(t, blend, path, create, scene) {
+  const { page, errors, close } = await open(`/tests/e2e/gpu-scene.html${scene}`);
   t.after(close);
   await page.waitForFunction(() => window.ready);
   const ok = await page.evaluate(async ([from, name, mode]) => {
@@ -20,16 +20,17 @@ async function picture(t, blend, path, create) {
     await window.frames(4);
     return true;
   }, [path, create, blend]);
-  const png = ok && (await page.screenshot({ path: `dist/shots/parity-${create}-${blend}.png` }));
+  const png = ok && (await page.screenshot({ path: `dist/shots/parity-${create}-${blend}${scene.slice(1)}.png` }));
+  assert.deepEqual(await page.evaluate(() => window.problems.map((p) => p.slice(0, 400))), []);
   assert.deepEqual(errors, []);
   return { page, png };
 }
 
-for (const [name, blend] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2]]) {
+for (const [name, blend, scene = ''] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2], ['of flesh and blood', 0, '?gore']]) {
   test(`WebGL2 and WebGPU draw the same picture ${name}`, async (t) => {
-    const gl = await picture(t, blend, '/host/gl/renderer.js', 'createGLRenderer');
+    const gl = await picture(t, blend, '/host/gl/renderer.js', 'createGLRenderer', scene);
     if (!gl.png) return t.skip('the WebGL2 renderer has no ready() yet');
-    const gpu = await picture(t, blend, '/host/gpu/renderer.js', 'createGPURenderer');
+    const gpu = await picture(t, blend, '/host/gpu/renderer.js', 'createGPURenderer', scene);
     const [mean, far] = await gpu.page.evaluate(async (urls) => {
       const [a, b] = await Promise.all(urls.map(async (url) => {
         const image = await createImageBitmap(await (await fetch(url)).blob());

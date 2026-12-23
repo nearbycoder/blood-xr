@@ -1,0 +1,396 @@
+/// What the liquid meets: capsules for fingers, and shells for anything turned on a lathe, from the
+/// basin it lies in to a cup that carries it.
+namespace bxr.fluid
+
+/// A rounded stick, or a ball where both ends are the same. Set it anew before every step.
+@derive(Copy)
+pub struct Capsule {
+    pub a: math.Vec3
+    pub b: math.Vec3
+    pub radius: f32
+    /// Where the ends were a step ago, for their speed.
+    pub was_a: math.Vec3
+    pub was_b: math.Vec3
+    /// How far its touch moved particles in the last step, summed, away from it. The liquid pushes
+    /// back by this, times a particle's mass, over the step's length.
+    pub felt: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn Capsule.new(a: math.Vec3, b: math.Vec3, radius: f32) -> Capsule { Capsule { a, b, radius, was_a: a, was_b: b } }
+
+/// Moves a capsule on, remembering where it was.
+pub fn Capsule.go(mut c: Capsule, a: math.Vec3, b: math.Vec3) {
+    c.was_a = c.a
+    c.was_b = c.b
+    c.a = a
+    c.b = b
+}
+
+/// Most points in a shell's outline.
+pub const OUTLINE: u64 = 12
+
+/// A wall turned about its own Y axis: `outline` is distance from the axis and height, from the
+/// middle of the bottom outwards and up. Liquid belongs on the left as you follow it.
+@derive(Copy)
+pub struct Shell {
+    pub outline: [math.Vec2; 12]
+    pub points: u32
+    /// Half the wall's thickness.
+    pub half: f32
+    /// A thin shell has two sides, and a particle stays on the one it is on. Otherwise the right of
+    /// the outline is stone all the way through.
+    pub thin: bool
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub was_pos: math.Vec3 = math.Vec3.ZERO
+    pub was_rot: math.Quat = math.Quat.IDENTITY
+    /// Out of the way: it touches nothing.
+    pub off: bool = false
+    pub felt: math.Vec3 = math.Vec3.ZERO
+    /// The turning half of `felt`, about `pos`.
+    pub twist: math.Vec3 = math.Vec3.ZERO
+    /// The ball about `pos` that holds it.
+    reach: f32 = 0.0
+    /// Inside this upright cylinder a particle is clear of the wall.
+    clear_r: f32 = 0.0
+    clear_y: f32 = 0.0
+}
+
+pub fn Shell.new(points: [math.Vec2], half: f32, thin: bool) -> Shell {
+    assert points.len >= 2 && points.len <= OUTLINE
+    let s = Shell { outline: [math.Vec2.new(0.0, 0.0); 12], points: points.len.to_u32(), half, thin }
+    for i in 0..points.len {
+        s.outline[i] = points[i]
+        s.reach = std.f32.max(s.reach, points[i].length() + half)
+    }
+    // The roomiest cylinder that starts just above some point of the outline and stays inside.
+    let best: f32 = 0.0
+    for i in 0..points.len {
+        let y = points[i].y
+        let r = std.f32.INFINITY
+        for k in i + 1..points.len { if points[k].y > y { r = std.f32.min(r, points[k].x) } }
+        r = std.f32.min(r, 100.0)
+        if points[i].x < r { r = points[i].x }
+        let top = points[points.len - 1].y
+        let room = r * r * std.f32.max(top - y, 0.0)
+        if room > best {
+            best = room
+            s.clear_r = r
+            s.clear_y = y
+        }
+    }
+    s
+}
+
+/// Moves a shell on, remembering where it was.
+pub fn Shell.go(mut s: Shell, pos: math.Vec3, rot: math.Quat) {
+    s.was_pos = s.pos
+    s.was_rot = s.rot
+    s.pos = pos
+    s.rot = rot
+}
+
+/// Puts a shell somewhere without it having moved there.
+pub fn Shell.put(mut s: Shell, pos: math.Vec3, rot: math.Quat) {
+    s.go(pos, rot)
+    s.go(pos, rot)
+}
+
+/// Distance from a solid wall to a point, negative in the stone, and the way out of it.
+pub fn Shell.distance(s: Shell, p: math.Vec3) -> (f32, math.Vec3) {
+    let l = s.rot.conjugate().mul_vec3(p.sub(s.pos))
+    let r = std.f32.sqrt(l.x * l.x + l.z * l.z)
+    let n = s.nearest(all(r), all(l.y))
+    let side = n.side.lane(0)
+    let d = std.f32.sqrt(n.d2.lane(0))
+    if d < 0.000001 { return (0.0, math.Vec3.Y) }
+    let k = side / d
+    let inward = if r > 0.000001 { n.er.lane(0) * k / r } else { 0.0 }
+    let out = math.Vec3.new(l.x * inward, n.ey.lane(0) * k, l.z * inward)
+    (d * side - s.half, s.rot.mul_vec3(out))
+}
+
+/// How far a point is from a thin wall's middle, and the nearest place on it. None at the rim, where
+/// liquid pours over, or farther away than the shell reaches.
+@overflow(wrap)
+fn Shell.beside(s: Shell, p: math.Vec3) -> Option<(f32, math.Vec3)> {
+    let o = p.sub(s.pos)
+    if o.dot(o) > (s.reach + 0.02) * (s.reach + 0.02) { return .None }
+    let l = s.rot.conjugate().mul_vec3(o)
+    let r = std.f32.sqrt(l.x * l.x + l.z * l.z)
+    let n = s.nearest(all(r), all(l.y))
+    if n.rim.lane(0) > 0.0 || r < 0.0001 { return .None }
+    let k = (r - n.er.lane(0)) / r
+    .Some((std.f32.sqrt(n.d2.lane(0)), s.pos.add(s.rot.mul_vec3(math.Vec3.new(l.x * k, l.y - n.ey.lane(0), l.z * k)))))
+}
+
+/// Slower than this, in metres per second, a wall wakes nothing.
+const NUDGE: f32 = 0.015
+
+/// Wakes what lies around walls that move.
+fn Fluid.rouse_movers(mut f: Fluid, dt: f32) {
+    let least = NUDGE * dt
+    for k in 0..f.capsules.len() {
+        let c = f.capsules[k]
+        if c.a.distance(c.was_a) < least && c.b.distance(c.was_b) < least { continue }
+        let mid = c.a.lerp(c.b, 0.5)
+        f.rouse(mid, c.a.distance(c.b) * 0.5 + c.radius + f.spec.spacing)
+    }
+    for k in 0..f.shells.len() {
+        let s = f.shells[k]
+        if s.off { continue }
+        let swing = (s.rot.dot(s.was_rot).abs() - 1.0).abs()
+        if s.pos.distance(s.was_pos) < least && swing < 0.000001 { continue }
+        f.rouse(s.pos, s.reach + f.spec.spacing)
+    }
+}
+
+/// Pushes particles out of everything they have gone into.
+fn Fluid.walls(mut f: Fluid, dt: f32, last: bool) {
+    let grip = f.spec.grip
+    for k in 0..f.capsules.len() {
+        let c = f.capsules[k]
+        let m = math.Vec3.splat(c.radius + f.spec.spacing * 1.5)
+        let b = f.box_cells(c.a.min(c.b).sub(m), c.a.max(c.b).add(m))
+        let felt = c.felt
+        for cz in b.z0..=b.z1 { for cy in b.y0..=b.y1 {
+            let row = (cz * f.ny + cy) * f.nx
+            let from = f.start[row + b.x0].to_u64()
+            let to = f.start[row + b.x1 + 1].to_u64()
+            if from < to { felt = felt.add(f.meet_capsule(c, from, to, grip)) }
+        } }
+        f.capsules[k].felt = felt
+    }
+    for k in 0..f.shells.len() {
+        let s = f.shells[k]
+        if s.off { continue }
+        let whole = s.reach > f.h * 6.0 && !s.thin
+        if whole {
+            f.meet_shell(k, 0, f.n, grip)
+            continue
+        }
+        let m = math.Vec3.splat(s.reach + f.spec.spacing)
+        let b = f.box_cells(s.pos.sub(m), s.pos.add(m))
+        for cz in b.z0..=b.z1 { for cy in b.y0..=b.y1 {
+            let row = (cz * f.ny + cy) * f.nx
+            let from = f.start[row + b.x0].to_u64()
+            let to = f.start[row + b.x1 + 1].to_u64()
+            if from < to { f.meet_shell(k, from, to, grip) }
+        } }
+    }
+}
+
+/// Stone turns away what comes nearer than this many spacings, by up to `SHY` metres a step. Without
+/// it, particles line a steep wall in a sheet that stands up by itself, like the bricks of a well.
+const LINING: f32 = 1.2
+const SHY: f32 = 0.0007
+
+/// Lane numbers, for leaving out the ones before and after a run.
+const LANES: [f32; 4] = [0.0, 1.0, 2.0, 3.0]
+
+@inline(always)
+priv fn in_run(a: u64, from: u64, to: u64) -> simd<f32, 4> {
+    let lane = at4(LANES, 0) + all(a.to_f32())
+    std.simd.f32x4.select(lane < all(from.to_f32()), all(0.0), std.simd.f32x4.select(lane < all(to.to_f32()), all(1.0), all(0.0)))
+}
+
+@overflow(wrap)
+priv fn Fluid.meet_capsule(mut f: Fluid, c: Capsule, from: u64, to: u64, grip: f32) -> math.Vec3 {
+    let zero = all(0.0)
+    let one = all(1.0)
+    let ax = all(c.a.x)
+    let ay = all(c.a.y)
+    let az = all(c.a.z)
+    let ab = c.b.sub(c.a)
+    let bx = all(ab.x)
+    let by = all(ab.y)
+    let bz = all(ab.z)
+    let il = all(1.0 / std.f32.max(ab.length_sq(), TINY))
+    let reach = all(c.radius + f.spec.spacing * SKIN)
+    // How far each end moved.
+    let ma = c.a.sub(c.was_a)
+    let mb = c.b.sub(c.was_b).sub(ma)
+    let hold = all(grip)
+    let fx = zero
+    let fy = zero
+    let fz = zero
+    let a = from & 0xffff_ffff_ffff_fffc
+    while a < to {
+        let qx = at4(f.qx, a)
+        let qy = at4(f.qy, a)
+        let qz = at4(f.qz, a)
+        let px = qx - ax
+        let py = qy - ay
+        let pz = qz - az
+        let t = less4(more4((px * bx + py * by + pz * bz) * il, zero), one)
+        let ex = px - bx * t
+        let ey = py - by * t
+        let ez = pz - bz * t
+        let d = (ex * ex + ey * ey + ez * ez + all(TINY)).sqrt()
+        let deep = reach - d
+        if (deep > zero).bitmask() == 0 { a += 4; continue }
+        let on = std.simd.f32x4.select(deep > zero, at4(f.awake, a) * in_run(a, from, to), zero)
+        let nx = ex / d
+        let ny = ey / d
+        let nz = ez / d
+        // How the particle has moved beside the capsule, less what is along the normal.
+        let rx = qx - at4(f.x, a) - all(ma.x) - all(mb.x) * t
+        let ry = qy - at4(f.y, a) - all(ma.y) - all(mb.y) * t
+        let rz = qz - at4(f.z, a) - all(ma.z) - all(mb.z) * t
+        let rn = rx * nx + ry * ny + rz * nz
+        let mx = (nx * deep - (rx - nx * rn) * hold) * on
+        let my = (ny * deep - (ry - ny * rn) * hold) * on
+        let mz = (nz * deep - (rz - nz * rn) * hold) * on
+        (qx + mx).store_slice(mut f.qx, a)
+        (qy + my).store_slice(mut f.qy, a)
+        (qz + mz).store_slice(mut f.qz, a)
+        fx = fx + mx
+        fy = fy + my
+        fz = fz + mz
+        a += 4
+    }
+    math.Vec3.new(fx.reduce_add(), fy.reduce_add(), fz.reduce_add())
+}
+
+/// The nearest place on an outline to four points: offset from it, and which side they are on.
+@derive(Copy)
+priv struct Nearest { er: simd<f32, 4>, ey: simd<f32, 4>, d2: simd<f32, 4>, side: simd<f32, 4>, rim: simd<f32, 4> }
+
+@inline(always)
+@overflow(wrap)
+priv fn Shell.nearest(s: Shell, r: simd<f32, 4>, y: simd<f32, 4>) -> Nearest {
+    let zero = all(0.0)
+    let one = all(1.0)
+    let best = all(1000000.0)
+    let er = zero
+    let ey = zero
+    let side = zero
+    let rim = zero
+    let off = zero
+    for k in 0..s.points.to_u64() - 1 {
+        let a = s.outline[k]
+        let ab = s.outline[k + 1].sub(a)
+        let l2 = ab.x * ab.x + ab.y * ab.y
+        let pr = r - all(a.x)
+        let py = y - all(a.y)
+        let t0 = (pr * all(ab.x) + py * all(ab.y)) * all(1.0 / l2)
+        let t = less4(more4(t0, zero), one)
+        let dr = pr - all(ab.x) * t
+        let dy = py - all(ab.y) * t
+        // Positive on the left of the outline. Where two pieces are as near as each other, at a
+        // corner, the one it is more squarely beside knows the side.
+        let across = (all(ab.x) * py - all(ab.y) * pr) * all(1.0 / std.f32.sqrt(l2))
+        let d2 = dr * dr + dy * dy
+        let nearer = d2 < best - all(0.0000000001)
+        let tied = std.simd.f32x4.select(d2 < best + all(0.0000000001), across.abs(), all(-1.0)) > off
+        let won = std.simd.f32x4.select(nearer, one, std.simd.f32x4.select(tied, one, zero)) > zero
+        best = std.simd.f32x4.select(won, d2, best)
+        er = std.simd.f32x4.select(won, dr, er)
+        ey = std.simd.f32x4.select(won, dy, ey)
+        side = std.simd.f32x4.select(won, across, side)
+        off = std.simd.f32x4.select(won, across.abs(), off)
+        let end = if k + 2 == s.points.to_u64() { one } else { zero }
+        rim = std.simd.f32x4.select(won, std.simd.f32x4.select(t0 > one, end, zero), rim)
+    }
+    Nearest { er, ey, d2: best, side: std.simd.f32x4.select(side < zero, all(-1.0), one), rim }
+}
+
+@overflow(wrap)
+priv fn Fluid.meet_shell(mut f: Fluid, which: u64, from: u64, to: u64, grip: f32) {
+    let s = f.shells[which]
+    let zero = all(0.0)
+    let one = all(1.0)
+    // Rows of the rotation, to go in and out of the shell's own space.
+    let bx = s.rot.mul_vec3(math.Vec3.X)
+    let by = s.rot.mul_vec3(math.Vec3.Y)
+    let bz = s.rot.mul_vec3(math.Vec3.Z)
+    let wx = s.was_rot.mul_vec3(math.Vec3.X)
+    let wy = s.was_rot.mul_vec3(math.Vec3.Y)
+    let wz = s.was_rot.mul_vec3(math.Vec3.Z)
+    let skin = f.spec.spacing * SKIN
+    let reach = all(s.half + skin)
+    let clear_r = std.f32.max(s.clear_r - (s.half + skin) * 1.5, 0.0)
+    let clear_r2 = all(clear_r * clear_r)
+    let clear_y = all(s.clear_y + (s.half + skin) * 1.5)
+    let hold = all(grip)
+    let fx = zero
+    let fy = zero
+    let fz = zero
+    let tx = zero
+    let ty = zero
+    let tz = zero
+    let a = from & 0xffff_ffff_ffff_fffc
+    while a < to {
+        if (at4(f.awake, a) > zero).bitmask() == 0 { a += 4; continue }
+        let qx = at4(f.qx, a)
+        let qy = at4(f.qy, a)
+        let qz = at4(f.qz, a)
+        let ox = qx - all(s.pos.x)
+        let oy = qy - all(s.pos.y)
+        let oz = qz - all(s.pos.z)
+        let ly = ox * all(by.x) + oy * all(by.y) + oz * all(by.z)
+        let lx = ox * all(bx.x) + oy * all(bx.y) + oz * all(bx.z)
+        let lz = ox * all(bz.x) + oy * all(bz.y) + oz * all(bz.z)
+        let r2 = lx * lx + lz * lz
+        let at = a
+        a += 4
+        if (r2 < clear_r2).bitmask() == 15 && (ly > clear_y).bitmask() == 15 && !s.thin { continue }
+        let r = (r2 + all(TINY)).sqrt()
+        let n = s.nearest(r, ly)
+        let d = (n.d2 + all(TINY)).sqrt()
+        // Liquid belongs on the left of a solid wall.
+        let side = one
+        if s.thin {
+            // The side it was on a step ago is the side it stays on.
+            let px = at4(f.x, at) - all(s.was_pos.x)
+            let py = at4(f.y, at) - all(s.was_pos.y)
+            let pz = at4(f.z, at) - all(s.was_pos.z)
+            let hy = px * all(wy.x) + py * all(wy.y) + pz * all(wy.z)
+            let hx = px * all(wx.x) + py * all(wx.y) + pz * all(wx.z)
+            let hz = px * all(wz.x) + py * all(wz.y) + pz * all(wz.z)
+            let before = s.nearest((hx * hx + hz * hz + all(TINY)).sqrt(), hy)
+            side = std.simd.f32x4.select(before.rim > zero, side, before.side)
+        }
+        // At the rim there are no sides, only a round edge.
+        let same = std.simd.f32x4.select(n.rim > zero, one, side * n.side)
+        let deep = reach - d * same
+        if !s.thin {
+            let near = less4(more4(one - (d * same - all(s.half)) * all(1.0 / (LINING * f.spec.spacing)), zero), one)
+            deep = more4(deep, near * all(SHY))
+        }
+        let on = std.simd.f32x4.select(deep > zero, at4(f.awake, at) * in_run(at, from, to), zero)
+        if (on > zero).bitmask() == 0 { continue }
+        // Out of the wall, in the shell's space.
+        let nr = n.er / d * same
+        let ny = n.ey / d * same
+        let ux = lx / r * nr
+        let uz = lz / r * nr
+        let nx = ux * all(bx.x) + ny * all(by.x) + uz * all(bz.x)
+        let nyw = ux * all(bx.y) + ny * all(by.y) + uz * all(bz.y)
+        let nz = ux * all(bx.z) + ny * all(by.z) + uz * all(bz.z)
+        // Where this part of the wall was a step ago.
+        let gx = all(s.was_pos.x) + lx * all(wx.x) + ly * all(wy.x) + lz * all(wz.x)
+        let gy = all(s.was_pos.y) + lx * all(wx.y) + ly * all(wy.y) + lz * all(wz.y)
+        let gz = all(s.was_pos.z) + lx * all(wx.z) + ly * all(wy.z) + lz * all(wz.z)
+        let rx = gx - at4(f.x, at)
+        let ry = gy - at4(f.y, at)
+        let rz = gz - at4(f.z, at)
+        let rn = rx * nx + ry * nyw + rz * nz
+        let mx = (nx * deep - (rx - nx * rn) * hold) * on
+        let my = (nyw * deep - (ry - nyw * rn) * hold) * on
+        let mz = (nz * deep - (rz - nz * rn) * hold) * on
+        (qx + mx).store_slice(mut f.qx, at)
+        (qy + my).store_slice(mut f.qy, at)
+        (qz + mz).store_slice(mut f.qz, at)
+        if !s.thin { continue }
+        fx = fx + mx
+        fy = fy + my
+        fz = fz + mz
+        tx = tx + oy * mz - oz * my
+        ty = ty + oz * mx - ox * mz
+        tz = tz + ox * my - oy * mx
+    }
+    if !s.thin { return }
+    f.shells[which].felt = s.felt.add(math.Vec3.new(fx.reduce_add(), fy.reduce_add(), fz.reduce_add()))
+    f.shells[which].twist = s.twist.add(math.Vec3.new(tx.reduce_add(), ty.reduce_add(), tz.reduce_add()))
+}

@@ -57,3 +57,19 @@ test('the first flat frame after a headset session is a flat page again', () => 
   `, fileURLToPath(new URL('./controls.js', import.meta.url)), fileURLToPath(new URL('../abi.js', import.meta.url))], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(out), [abi.BLEND_OPAQUE, 0]);
 });
+
+test('Enter and P reach the world, also when they are let go before the next frame', () => {
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', `${PAGE}
+    const abi = await import(process.argv[2]);
+    const seen = [];
+    for (const code of ['Enter', 'NumpadEnter', 'KeyP']) {
+      for (const type of ['keydown', 'keyup']) window.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { code }));
+      controls.write(input, 800, 600, 0.011);
+      seen.push(input[abi.IN_DESKTOP + abi.DESK_KEYS]);
+      controls.write(input, 800, 600, 0.011);
+      seen.push(input[abi.IN_DESKTOP + abi.DESK_KEYS]);
+    }
+    console.log(JSON.stringify(seen));
+  `, fileURLToPath(new URL('./controls.js', import.meta.url)), fileURLToPath(new URL('../abi.js', import.meta.url))], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(out), [abi.KEY_ENTER, 0, abi.KEY_ENTER, 0, abi.KEY_P, 0]);
+});

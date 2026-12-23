@@ -1,0 +1,256 @@
+/// The rules, without a picture: what is thrown when, what a cut is worth, and when it is over.
+namespace viscera
+
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Three misses and it is over, and two things that mustn't be cut.
+    Classic
+    /// 90 seconds. Nothing is lost but points.
+    Timed
+    /// No end and nothing to lose.
+    Calm
+}
+
+pub const MODES: [Mode; 3] = [Mode.Classic, Mode.Timed, Mode.Calm]
+/// Misses that end a classic round.
+pub const LIVES: u32 = 3
+pub const TIMED: f32 = 90.0
+
+pub fn Mode.index(m: Mode) -> u64 { match m { .Classic => 0, .Timed => 1, .Calm => 2 } }
+
+pub fn Mode.name(m: Mode) -> str { match m { .Classic => "Classic", .Timed => "Timed", .Calm => "Calm" } }
+
+/// What the best score is saved as.
+pub fn Mode.key(m: Mode) -> str { match m { .Classic => "best classic", .Timed => "best timed", .Calm => "best calm" } }
+
+/// One thing to throw. Places are shares of the field, -1 to 1, and heights are 0 to 1.
+@derive(Copy)
+pub struct Throw {
+    pub kind: u32 = HEART
+    /// Seconds until it goes.
+    pub after: f32 = 0.0
+    pub from: f32 = 0.0
+    pub to: f32 = 0.0
+    pub high: f32 = 0.5
+    pub deep: f32 = 0.0
+}
+
+/// Cuts by one hand that come this soon after each other are one combo, in seconds.
+pub const TOGETHER: f32 = 0.26
+/// Fewer than this is no combo.
+pub const COMBO: u32 = 3
+/// This many send up the fountain.
+pub const FOUNTAIN: u32 = 4
+
+@derive(Copy)
+priv struct Chain { count: u32 = 0, since: f32 = 0.0 }
+
+/// What a finished combo came to.
+@derive(Copy)
+pub struct Combo { pub hand: u64, pub count: u32, pub bonus: u32 }
+
+/// What one cut came to.
+@derive(Copy)
+pub struct Gain { pub points: u32, pub critical: bool }
+
+const QUEUE: u64 = 10
+
+@derive(Copy)
+pub struct Round {
+    pub mode: Mode = .Classic
+    pub score: u32 = 0
+    /// Lives lost.
+    pub lost: u32 = 0
+    /// Seconds left of a timed round.
+    pub left: f32 = TIMED
+    pub time: f32 = 0.0
+    pub cut: u32 = 0
+    pub missed: u32 = 0
+    pub critical: u32 = 0
+    pub longest: u32 = 0
+    pub over: bool = false
+    /// Seconds left in which everything is slow, and in which points count twice.
+    pub slow: f32 = 0.0
+    pub double: f32 = 0.0
+    chains: [Chain; 2] = [Chain {}; 2]
+    queue: [Throw; 10] = [Throw {}; 10]
+    queued: u64 = 0
+    /// Seconds until the next wave, and until the next special one.
+    rest: f32 = 0.7
+    treat: f32 = 11.0
+    waves: u32 = 0
+    /// The kinds thrown last, so that they vary.
+    last: [u32; 3] = [99; 3]
+    rng: bxr.anim.Rng
+}
+
+pub fn Round.new(mode: Mode, seed: u64) -> Round { Round { mode, rng: bxr.anim.Rng.new(seed) } }
+
+/// How hard it is now, from 0 to 1. It only ever goes up, and never in a step.
+pub fn Round.heat(r: Round) -> f32 {
+    match r.mode {
+        .Classic => 1.0 - std.f32.exp(-r.time / 75.0)
+        .Timed => 0.35 + 0.65 * unit(r.time / TIMED)
+        .Calm => 0.22
+    }
+}
+
+/// How tense it is, for the pulse under the music.
+pub fn Round.tension(r: Round) -> f32 {
+    let t = match r.mode {
+        .Classic => 0.55 * r.heat() + 0.22 * r.lost.to_f32()
+        .Timed => larger(0.5 * r.heat(), 1.0 - r.left / 18.0)
+        .Calm => 0.0
+    }
+    unit(t)
+}
+
+/// Lets time pass. `dt` is in the round's own time, which is slower while a beating heart's spell lasts, and `real` isn't.
+pub fn Round.step(mut r: Round, dt: f32, real: f32) {
+    if r.over { return }
+    r.time += dt
+    r.slow = larger(r.slow - real, 0.0)
+    r.double = larger(r.double - real, 0.0)
+    for i in 0..r.queued { r.queue[i].after -= dt }
+    if r.mode == .Timed {
+        r.left -= dt
+        if r.left <= 0.0 {
+            r.left = 0.0
+            r.over = true
+            return
+        }
+    }
+    r.treat -= dt
+    r.rest -= dt
+    // What goes up in the last moments couldn't be reached.
+    if r.rest <= 0.0 && (r.mode != .Timed || r.left > 1.3) { r.wave() }
+}
+
+/// Takes the next thing whose time has come.
+pub fn Round.next(mut r: Round) -> Option<Throw> {
+    for i in 0..r.queued {
+        if r.queue[i].after > 0.0 { continue }
+        let t = r.queue[i]
+        r.queued -= 1
+        r.queue[i] = r.queue[r.queued]
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn Round.put(mut r: Round, t: Throw) {
+    if r.queued >= QUEUE { return }
+    r.queue[r.queued] = t
+    r.queued += 1
+}
+
+/// An ordinary organ that wasn't among the last few.
+priv fn Round.organ(mut r: Round) -> u32 {
+    let k = r.rng.below(PLAIN)
+    while k == r.last[0] || k == r.last[1] || k == r.last[2] { k = (k + 1) % PLAIN }
+    r.last = [k, r.last[0], r.last[1]]
+    k
+}
+
+/// Plans what comes next.
+priv fn Round.wave(mut r: Round) {
+    let h = r.heat()
+    r.waves += 1
+    let n: u64 = 1
+    if r.waves > 2 { n = 1 + (r.rng.unit() * (1.6 + 3.6 * h)).to_u64() }
+    // Every so often everything comes at once, which is what combos are made of.
+    if r.waves % 5 == 0 { n = std.num.max(n, 3 + (h * 2.4).to_u64()) }
+    n = std.num.min(n, 6)
+    let danger = r.mode != .Calm && r.waves > 5 && r.rng.unit() < 0.18 + 0.42 * h
+    let bad: u64 = if danger { if h > 0.7 && r.rng.unit() < 0.35 { 2 } else { 1 } } else { 0 }
+    let all = n + bad
+    // Together, one after another, or a fan from one place.
+    let way = r.rng.below(3)
+    let gap: f32 = if way == 1 { r.rng.range(0.24, 0.42) } else { 0.045 }
+    let shift = r.rng.range(-0.25, 0.25)
+    // The odd ones out go anywhere in the row.
+    let first = r.rng.below(all.to_u32()).to_u64()
+    let turned = r.rng.unit() < 0.5
+    for i in 0..all {
+        let at = if all == 1 { r.rng.range(-0.7, 0.7) } else { (i.to_f32() / (all - 1).to_f32() * 2.0 - 1.0) * smaller(0.42 + 0.14 * all.to_f32(), 1.0) + shift * (1.0 - 0.13 * all.to_f32()) }
+        if turned { at = -at }
+        let is_bad = bad > 0 && (i == first || (bad == 2 && i == (first + 2) % all))
+        let kind = if is_bad { if r.rng.unit() < 0.58 { VIAL } else { MINE } } else { r.organ() }
+        let from = if way == 2 { shift * 1.6 + at * 0.12 } else { at * 0.75 + r.rng.range(-0.22, 0.22) }
+        r.put(Throw {
+            kind, after: i.to_f32() * gap, from: smaller(larger(from, -1.0), 1.0), to: smaller(larger(at, -1.0), 1.0)
+            high: r.rng.range(0.25, 1.0), deep: r.rng.range(-1.0, 1.0)
+        })
+    }
+    let calm = r.mode == .Calm
+    if r.treat <= 0.0 {
+        r.treat = r.rng.range(12.0, 19.0)
+        let u = r.rng.unit()
+        // Blood for somebody who has lost some.
+        let needs = (r.mode == .Classic && r.lost > 0) || r.mode == .Timed
+        let kind = if needs && u < 0.45 { BAG } else if u < 0.72 { BEATING } else { STONE }
+        r.put(Throw { kind, after: 0.55, from: r.rng.range(-0.5, 0.5), to: r.rng.range(-0.5, 0.5), high: 0.95, deep: 0.0 })
+    }
+    let pause = match r.mode { .Classic => 2.35 - 1.15 * h, .Timed => 1.95 - 0.95 * h, .Calm => 2.3 }
+    r.rest = pause + if way == 1 && !calm { all.to_f32() * gap * 0.8 } else { 0.12 * all.to_f32() }
+}
+
+/// Something was cut. `middle` is how far from its middle the cut went, as a share of its size.
+pub fn Round.slice(mut r: Round, kind: u32, hand: u64, middle: f32) -> Gain {
+    if r.over { return Gain { points: 0, critical: false } }
+    if deadly(kind) {
+        r.chains[hand] = Chain {}
+        match r.mode {
+            .Classic => {
+                // Acid eats a life. A mine takes everything.
+                r.lost = if kind == MINE { LIVES } else { std.num.min(r.lost + 1, LIVES) }
+                r.over = r.lost >= LIVES
+            }
+            _ => { r.score -= std.num.min(r.score, if kind == MINE { 50 } else { 25 }) }
+        }
+        return Gain { points: 0, critical: false }
+    }
+    r.cut += 1
+    r.chains[hand].count += 1
+    r.chains[hand].since = 0.0
+    let critical = middle.abs() < 0.10
+    if critical { r.critical += 1 }
+    let points = trait_of(kind).points * (if critical { 2 } else { 1 }) * (if r.double > 0.0 { 2 } else { 1 })
+    r.score += points
+    if kind == BEATING { r.slow = 4.5 }
+    if kind == STONE { r.double = 6.0 }
+    if kind == BAG {
+        if r.mode == .Classic && r.lost > 0 { r.lost -= 1 }
+        if r.mode == .Timed { r.left = smaller(r.left + 5.0, TIMED) }
+    }
+    Gain { points, critical }
+}
+
+/// Something fell without having been cut. True if that cost a life.
+pub fn Round.drop(mut r: Round, kind: u32) -> bool {
+    if r.over || kind >= PLAIN { return false }
+    r.missed += 1
+    if r.mode != .Classic { return false }
+    r.lost += 1
+    if r.lost >= LIVES { r.over = true }
+    true
+}
+
+/// A combo that has just ended, if there is one. Ask until there is none.
+pub fn Round.combo(mut r: Round, real: f32) -> Option<Combo> {
+    let done: Option<Combo> = .None
+    for i in 0..2u64 {
+        if r.chains[i].count == 0 { continue }
+        r.chains[i].since += real
+        if r.chains[i].since <= TOGETHER { continue }
+        let n = r.chains[i].count
+        r.chains[i] = Chain {}
+        if n < COMBO { continue }
+        r.longest = std.num.max(r.longest, n)
+        let bonus = n * n * 2 * if r.double > 0.0 { 2 } else { 1 }
+        if !r.over { r.score += bonus }
+        // Two in the same frame are one after the other, and nobody notices.
+        if done.is_none() { done = .Some(Combo { hand: i, count: n, bonus }) }
+    }
+    done
+}

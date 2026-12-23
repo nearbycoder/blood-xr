@@ -1,0 +1,215 @@
+namespace viscera
+
+test "three misses end a classic round, and nothing else does" {
+    let r = Round.new(.Classic, 1)
+    assert r.drop(HEART) && !r.over
+    assert !r.drop(VIAL) && !r.drop(MINE) && !r.drop(BEATING) && r.lost == 1
+    assert r.drop(BONE) && !r.over
+    assert r.drop(GUT) && r.over && r.lost == LIVES
+    assert !r.drop(GUT) && r.missed == 3
+}
+
+test "acid takes a life and a mine takes them all" {
+    let r = Round.new(.Classic, 1)
+    let a = r.slice(VIAL, 0, 0.0)
+    assert a.points == 0 && r.lost == 1 && !r.over && r.cut == 0
+    let _ = r.slice(MINE, 0, 0.0)
+    assert r.over
+}
+
+test "a timed round loses only points, and ends after its time" {
+    let r = Round.new(.Timed, 4)
+    let _ = r.slice(HEART, 1, 0.3)
+    let had = r.score
+    let _ = r.slice(VIAL, 1, 0.0)
+    assert had == 12 && r.score == 0 && !r.over
+    for _ in 0..9u64 { assert !r.drop(LIVER) }
+    assert !r.over && r.lost == 0
+    let n: u32 = 0
+    while !r.over && n < 20000 {
+        r.step(0.0125, 0.0125)
+        while r.next().is_some() {}
+        n += 1
+    }
+    assert (n.to_f32() * 0.0125 - TIMED).abs() < 0.1
+}
+
+test "a calm round never ends and never throws anything that mustn't be cut" (seed: u64) {
+    let r = Round.new(.Calm, seed)
+    let thrown: u32 = 0
+    for _ in 0..24000u64 {
+        r.step(0.0125, 0.0125)
+        while r.next() is .Some(t) {
+            assert !deadly(t.kind)
+            thrown += 1
+            assert !r.drop(t.kind)
+        }
+    }
+    assert !r.over && thrown > 120
+}
+
+test "cuts in one swing are a combo, and cuts apart aren't" {
+    let r = Round.new(.Classic, 1)
+    for k in [HEART, BRAIN, LIVER] {
+        let _ = r.slice(k, 1, 0.4)
+        assert r.combo(0.05).is_none()
+    }
+    let before = r.score
+    let found: u32 = 0
+    for _ in 0..20u64 { if r.combo(0.05) is .Some(c) { found = c.count } }
+    assert found == 3 && r.score == before + 18 && r.longest == 3
+    for k in [HEART, BRAIN, LIVER] {
+        let _ = r.slice(k, 1, 0.4)
+        for _ in 0..10u64 { assert r.combo(0.05).is_none() }
+    }
+    // Two hands are two swings.
+    for i in 0..4u64 { let _ = r.slice(HEART, i % 2, 0.4) }
+    for _ in 0..10u64 { assert r.combo(0.05).is_none() }
+}
+
+test "the middle counts twice, and gold doubles that" {
+    let r = Round.new(.Classic, 1)
+    assert r.slice(HEART, 0, 0.3).points == 12
+    let c = r.slice(HEART, 0, -0.04)
+    assert c.critical && c.points == 24
+    let _ = r.slice(STONE, 0, 0.5)
+    assert r.slice(HEART, 0, 0.0).points == 48
+    for _ in 0..100u64 { r.step(0.07, 0.07) }
+    assert r.double == 0.0 && r.slice(HEART, 0, 0.3).points == 12
+}
+
+test "a bag gives back one life, and never more than there were" {
+    let r = Round.new(.Classic, 1)
+    let _ = r.drop(HEART)
+    let _ = r.slice(BAG, 0, 0.3)
+    assert r.lost == 0
+    let _ = r.slice(BAG, 0, 0.3)
+    assert r.lost == 0
+    let t = Round.new(.Timed, 1)
+    let _ = t.slice(BAG, 0, 0.3)
+    assert t.left == TIMED
+}
+
+test "it gets harder smoothly, and every wave fits" (seed: u64) {
+    let r = Round.new(.Classic, seed)
+    let was = r.heat()
+    let early: u32 = 0
+    let late: u32 = 0
+    let bad: u32 = 0
+    for i in 0..16000u64 {
+        r.step(0.0125, 0.0125)
+        let now = r.heat()
+        assert now >= was && now - was < 0.001
+        was = now
+        assert r.queued <= QUEUE
+        while r.next() is .Some(t) {
+            assert t.from.abs() <= 1.0 && t.to.abs() <= 1.0 && t.high >= 0.0 && t.high <= 1.0
+            if deadly(t.kind) { bad += 1 }
+            if i < 2400 { early += 1 } else if i >= 13600 { late += 1 }
+        }
+    }
+    assert late > early && bad > 4 && early >= 8
+}
+
+// ── Cutting ────────────────────────────────────────────────────────────────────────────────────
+
+test "a plane survives being packed, and its other side is exactly the other half" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    for _ in 0..200u64 {
+        let p = Plane { n: rng.unit_vec3(), d: rng.range(-0.8, 0.8), cuts: true }
+        let a = p.tint()
+        let b = p.other().tint()
+        for k in 0..4u32 {
+            let x = (a >> (k * 8)) & 255
+            let y = (b >> (k * 8)) & 255
+            assert x + y == 255
+            let v = x.to_f32() / 127.5 - 1.0
+            let want = match k { 0 => p.n.x, 1 => p.n.y, 2 => p.n.z, _ => p.d }
+            assert (v - want).abs() < 0.0045
+        }
+        assert (a >> 24) != 255 && (b >> 24) != 255
+        // A float holds the second one exactly.
+        let q = p.param()
+        assert q >= 65536.0 && q < 16777216.0 && q == std.f32.floor(q)
+    }
+    assert Plane {}.tint() == 0xffff_ffff && Plane {}.param() == 0.0
+}
+
+fn thrown(kind: u32) -> (Flock, u64) {
+    let g = Flock.new()
+    let i = g.throw(Field.around(1.6), Throw { kind })
+    g.all[i].pos = v3(0.0, 1.3, -1.0)
+    (g, i)
+}
+
+test "a cut makes two parts that fly apart along the plane's normal, with the swing" {
+    let (g, i) = thrown(HEART)
+    let n = math.Vec3.Y
+    let (a, b, off) = g.part(i, v3(0.0, 1.31, -1.0), n, v3(4.0, 0.0, 0.0))
+    assert a != b && off.abs() < 0.1
+    let p = g.all[a]
+    let q = g.all[b]
+    assert p.cuts == 1 && q.cuts == 1 && p.kind == HEART && q.kind == HEART
+    assert p.pos.y < q.pos.y && p.vel.y < q.vel.y
+    assert p.vel.x > 0.1 && q.vel.x > 0.1
+    // Both still sit where the whole one was: the mesh's middle is in the same place for both.
+    assert p.point(math.Vec3.ZERO).distance(v3(0.0, 1.3, -1.0)) < 0.001
+    assert q.point(math.Vec3.ZERO).distance(v3(0.0, 1.3, -1.0)) < 0.001
+    // Halves part once more, and then no further.
+    let (c, d, _) = g.part(a, p.pos, math.Vec3.X, v3(0.0, -4.0, 0.0))
+    assert g.all[c].cuts == 2 && g.all[d].cuts == 2 && g.all[c].one.d == p.one.d && g.all[d].two.cuts
+}
+
+test "a graze still takes a slice off" {
+    let (g, i) = thrown(BRAIN)
+    let (a, b, off) = g.part(i, v3(0.0, 1.6, -1.0), math.Vec3.Y, v3(4.0, 0.0, 0.0))
+    assert off > 1.0 && g.all[a].one.d.abs() < 0.5 && g.all[b].one.d.abs() < 0.5
+}
+
+test "a throw turns round where it was meant to, in reach, and comes back down" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    for eye in [1.15f32, 1.6, 1.85] {
+        let l = Field.around(eye)
+        let g = Flock.new()
+        for _ in 0..30u64 {
+            let t = Throw { kind: rng.below(PLAIN), from: rng.range(-1.0, 1.0), to: rng.range(-1.0, 1.0), high: rng.unit(), deep: rng.range(-1.0, 1.0) }
+            let i = g.throw(l, t)
+            let top: f32 = -9.0
+            let n: u32 = 0
+            while g.all[i].used && n < 400 {
+                let fate = g.step(i, l, 0.0, 1.0 / 90.0)
+                let p = g.all[i].pos
+                top = larger(top, p.y)
+                // Never nearer than this to the face, and never where somebody has to turn round.
+                assert -p.z > 0.80 && -p.z < 1.15 && p.x.abs() < 1.0
+                n += 1
+                if !g.all[i].used { assert fate == .Missed }
+            }
+            assert (top - (l.under + (l.over - l.under) * t.high)).abs() < 0.03
+            assert n > 60 && n < 230
+        }
+    }
+}
+
+test "everything is a closed shape that fits in its ball" {
+    for k in 0..KINDS.to_u32() {
+        if k == BEATING { continue }
+        let m = organ_mesh(k)
+        assert m.triangle_count() > 200 && m.triangle_count() < 7000
+        assert m.radius() < 1.15 && m.radius() > 0.6
+        if !deadly(k) {
+            // The outward areas of a closed surface cancel out. Two folds may share an edge, which is why
+            // this isn't `is_watertight`.
+            let sum = math.Vec3.ZERO
+            let all: f32 = 0.0
+            for t in 0..m.triangle_count() {
+                let a = m.position(m.indices[t * 3].to_u64())
+                let c = m.position(m.indices[t * 3 + 1].to_u64()).sub(a).cross(m.position(m.indices[t * 3 + 2].to_u64()).sub(a))
+                sum = sum.add(c)
+                all += c.length()
+            }
+            assert sum.length() < all * 0.0005
+            assert m.volume() > 0.05
+        }
+    }
+}

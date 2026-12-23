@@ -6,9 +6,10 @@
 // browser that has XRGPUBinding may still refuse a WebGPU one. Then use WebGL2 on a new canvas.
 import * as abi from '../abi.js';
 import { Pool } from './pool.js';
-import { sceneShader } from './shaders.js';
+import { goreShader, sceneShader } from './shaders.js';
 import { COMPRESSION, TextureMaker } from './textures.js';
-import { isZeroToOne, VIEW_FLOATS, writeLight, writeView } from './view.js';
+import { NOISE_SIZE, noisePixels } from '../noise.js';
+import { isZeroToOne, VIEW_BYTES, VIEW_FLOATS, writeLight, writeView } from './view.js';
 
 const VIEWS = 2;
 const MATERIAL_BYTES = 256;
@@ -185,7 +186,7 @@ class GPURenderer {
     const { VERTEX: VS, FRAGMENT: FS } = GPUShaderStage;
     this.viewLayout = device.createBindGroupLayout({
       label: 'view',
-      entries: [{ binding: 0, visibility: VS | FS, buffer: { minBindingSize: 240 } }],
+      entries: [{ binding: 0, visibility: VS | FS, buffer: { minBindingSize: VIEW_BYTES } }],
     });
     this.materialLayout = device.createBindGroupLayout({
       label: 'material',
@@ -193,6 +194,7 @@ class GPURenderer {
         { binding: 0, visibility: VS | FS, buffer: { minBindingSize: abi.MATERIAL_STRIDE * 4 } },
         { binding: 1, visibility: FS, sampler: {} },
         { binding: 2, visibility: FS, texture: {} },
+        { binding: 3, visibility: FS, texture: {} },
       ],
     });
     this.layout = device.createPipelineLayout({ bindGroupLayouts: [this.viewLayout, this.materialLayout] });
@@ -213,7 +215,10 @@ class GPURenderer {
     this.maker = new TextureMaker(device);
     this.white = this.maker.solid('white', 255, 255, 255, 255);
     this.blank = this.maker.solid('no font', 0, 0, 0, 0);
+    this.noise = null;
     this.module = device.createShaderModule({ label: 'scene', code: sceneShader(f16) });
+    this.goreModule = null;
+    this.f16 = f16;
 
     this.timers = [];
     if (timing) {
@@ -327,6 +332,31 @@ class GPURenderer {
     }
   }
 
+  /**
+   * Sets a mesh that changes all the time: the first `words` floats of `vertices` and the first
+   * `count` of `indices`. The arrays keep their size from call to call, so its place is made once.
+   */
+  streamMesh(id, vertices, words, indices, count) {
+    const { queue } = this.device;
+    let mesh = this.meshes[id];
+    if (!mesh || mesh.vertexRoom < vertices.byteLength || mesh.indexRoom < indices.byteLength) {
+      mesh = this.meshes[id] = {
+        vertexRoom: vertices.byteLength,
+        indexRoom: indices.byteLength,
+        baseVertex: this.vertexPool.reserve(vertices.byteLength) / VERTEX_BYTES,
+        firstIndex: this.indexPool.reserve(indices.byteLength) / 4,
+        count: -1,
+      };
+      this.epoch++;
+    }
+    if (words) queue.writeBuffer(this.vertexPool.buffer, mesh.baseVertex * VERTEX_BYTES, vertices, 0, words);
+    if (count) queue.writeBuffer(this.indexPool.buffer, mesh.firstIndex * 4, indices, 0, count);
+    if (mesh.count !== count) {
+      mesh.count = count;
+      this.epoch++;
+    }
+  }
+
   setMaterials(table, total) {
     const { materialData: data } = this;
     const count = Math.min(total, abi.MAX_MATERIALS);
@@ -336,7 +366,9 @@ class GPURenderer {
       for (let k = 0; k < abi.MATERIAL_STRIDE; k++) data[to + k] = table[from + k];
       const shade = table[from + abi.MAT_SHADE];
       this.#fillDefaults(shade, to);
-      const texture = shade === abi.SHADE_TEXT ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
+      const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
+      const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
+      if (shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
       const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0);
       if (material.key !== key) {
@@ -355,6 +387,14 @@ class GPURenderer {
       if (texture === abi.TEX_FONT) this.#loadFont();
     }
     this.device.queue.writeBuffer(this.materialBuffer, 0, data, 0, (count * MATERIAL_BYTES) / 4);
+  }
+
+  /** Makes the pattern that surfaces share, the first time a material asks for it. */
+  #needNoise() {
+    if (this.noise) return;
+    const size = NOISE_SIZE;
+    this.noise = this.maker.pattern('noise', size, noisePixels());
+    for (let i = 0; i < this.materials.length; i++) if (this.materials[i]?.group) this.#bindMaterial(i);
   }
 
   /** The numbers a material may leave at zero, the same as in WebGL2. */
@@ -384,6 +424,7 @@ class GPURenderer {
         { binding: 0, resource: { buffer: this.materialBuffer, offset: i * MATERIAL_BYTES, size: abi.MATERIAL_STRIDE * 4 } },
         { binding: 1, resource: font ? this.fontSampler : this.imageSampler },
         { binding: 2, resource: texture.createView() },
+        { binding: 3, resource: (this.noise ?? this.white).createView() },
       ],
     });
     this.epoch++;
@@ -459,26 +500,28 @@ class GPURenderer {
   #pipeline(set, key) {
     const known = set.compiling.get(key);
     if (known) return known;
-    const shade = key & 7;
+    const shade = (key & 7) | (((key >> HIGH_SHIFT) & 15) << 3);
+    const more = shade >= abi.SHADE_FLESH;
     const flags = (key >> 3) & FLAGS;
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];
     const twoSided = (flags & abi.MATF_TWO_SIDED) !== 0;
     const cut = (flags & abi.MATF_CUT) !== 0;
     const morph = (flags & abi.MATF_MORPH) !== 0;
-    const { module } = this;
+    if (more) this.goreModule ??= this.device.createShaderModule({ label: 'gore', code: goreShader(this.f16) });
+    const module = more ? this.goreModule : this.module;
     const promise = this.#compile(set, {
       label: `shade ${shade}, flags ${flags}`,
       layout: this.layout,
       vertex: {
         module,
-        entryPoint: morph ? 'vertex_morph' : 'vertex',
-        buffers: morph ? MORPH_BUFFERS : VERTEX_BUFFERS,
+        entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
+        buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
         constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
       },
       fragment: {
         module,
-        entryPoint: 'fragment',
+        entryPoint: more ? 'fragment_gore' : 'fragment',
         constants: {
           SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
           TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,
@@ -569,7 +612,7 @@ class GPURenderer {
     const canvas = this.#canvas;
     if (this.lost || !canvas.width || !canvas.height) return;
     const target = this.flat;
-    writeLight(this.viewData, 0, x.env, this.blend);
+    writeLight(this.viewData, 0, x.env, this.blend, x.input[abi.IN_TIME]);
     writeView(this.viewData, 0, x.input, 0, false);
     this.device.queue.writeBuffer(this.viewBuffer, 0, this.viewData, 0, VIEW_FLOATS);
     this.#attach(target, canvas.width, canvas.height);
@@ -689,7 +732,7 @@ class GPURenderer {
     const near = renderState.depthNear;
     for (let i = 0; i < count; i++) {
       const projection = abi.IN_VIEWS + i * abi.VIEW_STRIDE + 16;
-      writeLight(this.viewData, i * VIEW_FLOATS, x.env, this.blend);
+      writeLight(this.viewData, i * VIEW_FLOATS, x.env, this.blend, x.input[abi.IN_TIME]);
       writeView(this.viewData, i * VIEW_FLOATS, x.input, i, isZeroToOne(x.input, projection, near));
     }
     this.device.queue.writeBuffer(this.viewBuffer, 0, this.viewData, 0, count * VIEW_FLOATS);
@@ -922,17 +965,17 @@ class Timer {
   }
 }
 
-// Where a pipeline's key keeps the material's flags and whether it has a texture.
+// Where a pipeline's key keeps the material's flags, whether it has a texture, and the rest of a shade past 7.
 const FLAGS = 127;
 const TEXTURED = 1 << 10;
+const HIGH_SHIFT = 12;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
 function pipelineKey(shade, flags, textured) {
   // Glyphs and grid lines are mostly holes.
-  if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
+  if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID || shade === abi.SHADE_INLAY) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
   if (shade !== abi.SHADE_LIT) flags &= ~abi.MATF_CUT;
-  // Three bits hold the shade, and SHADE_WET's own number is larger.
-  return (shade === abi.SHADE_WET ? 7 : shade) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
+  return (shade & 7) | ((shade >> 3) << HIGH_SHIFT) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
 }
 
 /** WebGPU multisamples by 4 or not at all. */
