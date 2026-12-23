@@ -1,5 +1,6 @@
-// Hearing and speaking for browsers that can't, such as the Quest's. The page records while the
-// person holds the talk button, and this computer turns that into text without the internet.
+// Hearing and speaking for pages, on this computer and without the internet. A browser such as the
+// Quest's can do neither: the page records while the person holds the talk button, and plays the answer.
+// Answers are read by the voices of tools/live/speaker.mjs, or by macOS's own where those can't be had.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,6 +8,8 @@ import { release, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { pieces } from '../../host/live/ear.js';
+import { Speaker } from './speaker.mjs';
 
 const run = promisify(execFile);
 const SOURCE = fileURLToPath(new URL('./hear.swift', import.meta.url));
@@ -14,16 +17,36 @@ const SOURCE = fileURLToPath(new URL('./hear.swift', import.meta.url));
 export const LONGEST = 60 * 32_000 + 1024;
 /** Darwin 25 is macOS 26, the first with this recogniser. */
 const FIRST_DARWIN = 25;
+/** Characters of one answer. Pages send less: host/live/ear.js cuts them for the ear. */
+const MOST = 1200;
+/** What the voices read numbers and dates in. Japanese would need another 107 MB. */
+const LANGUAGES = ['en', 'de', 'es', 'fr', 'it', 'pt', 'ko', 'zh'];
+/** Milliseconds worth waiting for a voice that is just starting. */
+const PATIENCE = 2500;
 
 export class Voice {
   #home; #ready = null; #last = Promise.resolve();
 
-  constructor(home) { this.#home = home; }
-
-  /** Whether this computer could do it, without trying. */
-  get available() {
-    return process.env.BXR_LIVE_VOICE !== 'off' && process.platform === 'darwin' && parseInt(release(), 10) >= FIRST_DARWIN && existsSync('/usr/bin/swiftc');
+  constructor(home) {
+    this.#home = home;
+    this.speaker = new Speaker(home);
   }
+
+  /** Whether this computer could turn speech into text, without trying. */
+  get available() {
+    return on() && process.platform === 'darwin' && parseInt(release(), 10) >= FIRST_DARWIN && existsSync('/usr/bin/swiftc');
+  }
+
+  /** Whether it could read answers aloud. */
+  get speaks() { return on() && (process.platform === 'darwin' || Speaker.possible); }
+
+  /** Whether there is a choice of voices, or will be shortly. */
+  get chooses() { return this.speaks && this.speaker.state !== 'failed'; }
+
+  /** Gets the voices ready, so that the first answer doesn't wait for them. */
+  start() { if (this.speaks) this.speaker.start(); }
+
+  close() { this.speaker.close(); }
 
   /** Compiles the recogniser the first time, which takes a few seconds, and keeps it. */
   prepare() {
@@ -55,14 +78,37 @@ export class Voice {
     });
   }
 
-  /** The text as a WAV file, in the voice chosen in the computer's settings. */
-  speak(text) {
+  /** The text as sound, in pieces as they are made: 16 bits, 24,000 times a second, one channel. */
+  async *speak(text, { voice, speed = 1, language } = {}) {
+    const lines = pieces(text.slice(0, MOST));
+    if (!lines.length) return;
+    const base = String(language ?? 'en').slice(0, 2).toLowerCase();
+    this.start();
+    // It may have only just started, or fallen a moment ago, and then it is soon back.
+    for (let turn = 0; turn < 2 && await this.speaker.ready(turn || this.speaker.settled ? PATIENCE : 0); turn++) {
+      let any = false;
+      try {
+        for await (const piece of this.speaker.say(lines, { voice, speed, language: LANGUAGES.includes(base) ? safeLanguage(language) : 'en' })) {
+          any = true;
+          yield piece;
+        }
+        return;
+      } catch (error) { if (any) throw error; }
+    }
+    if (process.platform !== 'darwin') throw new Error('This computer has no voice yet.');
+    yield await this.#system(lines.join(' '), speed);
+  }
+
+  /** The voice chosen in the computer's settings. */
+  #system(text, speed) {
     return this.#turn(async (folder) => {
       const from = join(folder, 'say.txt'), to = join(folder, 'say.wav');
       // Double brackets are commands to the voice.
-      writeFileSync(from, text.slice(0, 1000).replaceAll('[[', '['), { mode: 0o600 });
-      await run('/usr/bin/say', ['-f', from, '-o', to, '--data-format=LEI16@22050'], { timeout: 30_000 });
-      return readFileSync(to);
+      writeFileSync(from, text.replaceAll('[[', '['), { mode: 0o600 });
+      await run('/usr/bin/say', ['-f', from, '-o', to, '--data-format=LEI16@24000', ...(speed === 1 ? [] : ['-r', String(Math.round(175 * speed))])], { timeout: 30_000 });
+      const file = readFileSync(to);
+      const data = file.indexOf('data', 12, 'latin1');
+      return file.subarray(data + 8);
     });
   }
 
@@ -77,4 +123,5 @@ export class Voice {
   }
 }
 
+const on = () => process.env.BXR_LIVE_VOICE !== 'off';
 const safeLanguage = (language) => (/^[a-z]{2,3}(-[a-z0-9]{2,8}){0,3}$/i.test(language ?? '') ? language : 'en-US');

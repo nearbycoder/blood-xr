@@ -186,6 +186,7 @@ export class Companion {
       case 'opened': if (live.mute && !live.state.ask) this.#commands(); break;
       case 'commands': this.#page = 0; this.#commands(); break;
       case 'switch': this.#agents(); break;
+      case 'voice': this.#voices(); break;
       case 'chose': this.#choices[n]?.(); break;
       default:
     }
@@ -202,6 +203,27 @@ export class Companion {
       this.#live.choose(a.id);
       this.panel.tell({ list: null });
     }]));
+  }
+
+  /** Each press is heard at once, and the list stays, so that voices can be compared. */
+  #voices() {
+    const live = this.#live;
+    const { voices, voice, speed, muted } = live.state;
+    const again = (change) => () => { change(); this.#voices(); };
+    const paces = [1, 1.25, 1.5, 0.8];
+    const say = { 1: 'Its own pace', 1.25: 'Faster', 1.5: 'Much faster', 0.8: 'Slower' };
+    this.#list('Voice', muted ? 'Answers are only shown.' : voices.find((v) => v.id === voice)?.about ?? "This computer's own voice.", [
+      ...voices.slice(0, ROOM - 2).map((v) => [v.id === voice ? `✓ ${v.name}` : v.name, again(() => {
+        live.setVoice(v.id);
+        if (muted) live.muted = false;
+        live.sampleVoice(v.id);
+      })]),
+      ...(voices.length ? [[say[speed] ?? say[1], again(() => {
+        live.setSpeed(paces[(paces.indexOf(speed) + 1) % paces.length]);
+        if (!muted) live.sampleVoice(voice);
+      })]] : []),
+      [muted ? 'Read answers aloud' : "Don't speak", again(() => { live.muted = !muted; })],
+    ]);
   }
 
   /** Everything that can be asked for without words: a few edits, short answers and the experience's own verbs. */
@@ -223,6 +245,7 @@ export class Companion {
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
       ['Yes', say('Yes.')], ['No', say('No.')], ...this.#tools(),
+      ...(live.voice?.canSpeak ? [['Voice', () => this.#voices()]] : []),
     ];
     const pages = all.length <= ROOM ? 1 : Math.ceil(all.length / (ROOM - 1));
     const size = pages === 1 ? ROOM : ROOM - 1;

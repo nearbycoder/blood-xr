@@ -4,12 +4,15 @@
 //
 // The Quest's browser has neither. There the page records while the button is held, and the computer
 // that serves it turns that into text and answers into sound: tools/live/voice.mjs. That is used
-// wherever it is offered, because nothing leaves the local network.
+// wherever it is offered, because nothing leaves the local network and the voices are better.
+import { Player } from './player.js';
 
 export function createVoice(live) {
   const Recognition = globalThis.SpeechRecognition ?? globalThis.webkitSpeechRecognition;
   const speech = globalThis.speechSynthesis;
-  const computer = document.querySelector('meta[name="bxr-live"]')?.content === 'voice' && Boolean(navigator.mediaDevices?.getUserMedia && globalThis.MediaRecorder);
+  const can = (document.querySelector('meta[name="bxr-live"]')?.content ?? '').split(' ');
+  const computer = can.includes('hear') && Boolean(navigator.mediaDevices?.getUserMedia && globalThis.MediaRecorder);
+  const speaker = can.includes('speak') ? new Player() : null;
   const lang = navigator.language || 'en-US';
   /** True once the browser says it can recognise this language without sending sound away. */
   let local = false;
@@ -18,7 +21,8 @@ export function createVoice(live) {
   let now = null;
   let beeper = null;
   let saying = null;
-  let playing = null;
+  /** The request whose answer is being played, and what to say after it. */
+  let playing = null, next = null;
 
   /** Two notes up when listening starts, down when it ends: in a headset there is no page to look at. */
   function beep(from, to) {
@@ -37,7 +41,9 @@ export function createVoice(live) {
 
   return {
     supported: computer || !!Recognition,
-    canSpeak: computer || !!speech,
+    canSpeak: !!speaker || !!speech,
+    /** Times that speech broke off because the network was late. */
+    get gaps() { return speaker?.gaps ?? 0; },
     /** Where the sound goes, as a sentence. */
     get where() {
       return computer ? 'Your voice goes to your own computer, not the internet.'
@@ -63,6 +69,8 @@ export function createVoice(live) {
       if (now) return;
       // Hearing its own answer would confuse it.
       this.quiet();
+      // This press is what lets a page make a sound later.
+      speaker?.wake();
       if (computer) return record();
       const r = new Recognition();
       now = { r, text: '' };
@@ -95,25 +103,42 @@ export function createVoice(live) {
     /** Ends listening; what was heard is sent once the browser has finished with it. */
     stop() { if (now?.r) now.r.stop(); else now?.done(); },
 
+    /** Reads something aloud. What is being said is finished first. */
     speak(text) {
-      // Some browsers have the function and not one voice to use it with.
-      if (computer && !(speech && speech.getVoices?.().length !== 0)) return play(text);
-      speech.cancel();
-      const u = new SpeechSynthesisUtterance(text.slice(0, 1000));
-      u.lang = lang;
-      u.onstart = () => { if (saying === u) live.speaking(true); };
-      u.onend = u.onerror = () => { if (saying === u) { saying = null; live.speaking(false); } };
-      // Chrome drops an utterance's events if nothing else holds on to it.
-      saying = u;
-      speech.speak(u);
+      if (!speaker) return browser(text);
+      if (playing) next = text; else play(text);
+    },
+
+    /** Reads the line that shows what a voice is like, at once. */
+    sample(id) {
+      this.quiet();
+      if (speaker) play('', id);
     },
 
     quiet() {
+      next = null;
+      if (saying) { saying = null; live.speaking(false); }
       speech?.cancel();
-      playing?.stop();
+      if (!playing) return;
+      playing.abort();
       playing = null;
+      speaker.stop();
+      live.speaking(false);
     },
   };
+
+  /** Uses the browser's own voice. */
+  function browser(text) {
+    if (!speech) return;
+    speech.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = lang;
+    u.onstart = () => { if (saying === u) live.speaking(true); };
+    u.onend = u.onerror = () => { if (saying === u) { saying = null; live.speaking(false); } };
+    // Chrome drops an utterance's events if nothing else holds on to it.
+    saying = u;
+    speech.speak(u);
+  }
 
   /** Records until `now.done()`, and says what the computer makes of it. */
   async function record() {
@@ -155,22 +180,23 @@ export function createVoice(live) {
     else live.voiceProblem(problem);
   }
 
-  /** Has the computer say it, and plays that. */
-  async function play(text) {
-    const mine = playing = { stop() { this.source?.stop(); live.speaking(false); } };
+  /** Has the computer say it, and plays that as it comes. */
+  async function play(text, sample = '') {
+    const mine = playing = new AbortController();
+    let heard = false;
     try {
-      const reply = await fetch('/live/speak', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: text.slice(0, 1000) });
-      if (!reply.ok) return;
-      beeper ??= new AudioContext();
-      const sound = await beeper.decodeAudioData(await reply.arrayBuffer());
-      if (playing !== mine) return;
-      const source = mine.source = beeper.createBufferSource();
-      source.buffer = sound;
-      source.connect(beeper.destination);
-      source.onended = () => { if (playing === mine) { playing = null; live.speaking(false); } };
-      live.speaking(true);
-      source.start();
-    } catch { /* the answer is on the panel too */ }
+      const reply = await fetch(`/live/speak?${new URLSearchParams({ language: lang, sample })}`, {
+        method: 'POST', headers: { 'content-type': 'text/plain' }, body: text, signal: mine.signal,
+      });
+      if (reply.ok && playing === mine) {
+        heard = true;
+        await speaker.play(reply.body, (at) => live.speaking(true, at));
+      }
+    } catch { /* silenced, or the connection went; the answer is on the panel too */ }
+    if (playing !== mine) return;
+    playing = null;
+    live.speaking(false);
+    if (next !== null) { const after = next; next = null; play(after); } else if (!heard && !sample) browser(text);
   }
 }
 

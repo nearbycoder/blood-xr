@@ -18,6 +18,7 @@ import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs
 import { experiences } from './files.mjs';
 import { Pairing } from './pairing.mjs';
 import { LONGEST, Voice } from './voice.mjs';
+import { Choices, LIST, SPEEDS, VOICES, wish } from './voices.mjs';
 import { accept } from './ws.mjs';
 
 export const LOOPBACK_PORT = 8091;
@@ -25,6 +26,8 @@ export const WIFI_PORT = 8443;
 const COOKIE = 'bxr_live';
 const BEAT = 5000;
 const MAX_PEERS = 16;
+/** Answers one device can have read to it at once. */
+const MAX_SPEAKING = 3;
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm',
   '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ktx2': 'image/ktx2',
@@ -35,7 +38,7 @@ const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src '
 
 export class DeviceFault extends Error {}
 
-/** Events: `joined`, `left`, `said`, `agent`, `problem`, `paired`, `address`, `built`. */
+/** Events: `joined`, `left`, `said`, `agent`, `problem`, `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
 export class Bridge extends EventEmitter {
   static async start(options = {}) {
     const bridge = new Bridge(options);
@@ -43,9 +46,9 @@ export class Bridge extends EventEmitter {
     return bridge;
   }
 
-  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map();
+  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map(); #choices; #speaking = new Map(); #excuse = '';
 
-  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true } = {}) {
+  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true, voice } = {}) {
     super();
     this.root = realpathSync(root);
     this.wifi = wifi;
@@ -53,6 +56,9 @@ export class Bridge extends EventEmitter {
     this.pairing = new Pairing(home, { forget });
     this.builder = new Builder(this.root);
     this.voice = new Voice(home);
+    this.voice.speaker.on('news', (text) => this.emit('voice', text));
+    this.voice.speaker.on('state', () => this.#voicesChanged());
+    this.#choices = new Choices(home, voice);
     /** Connected pages, most recently active first. */
     this.peers = [];
     this.lastBuild = null;
@@ -150,6 +156,7 @@ export class Bridge extends EventEmitter {
   close() {
     for (const t of this.#timers) clearInterval(t);
     for (const stop of this.#stops) stop();
+    this.voice.close();
     for (const ws of this.#sockets) ws.close(1001);
     this.#front.close();
     this.#plain?.closeAllConnections();
@@ -187,18 +194,18 @@ export class Bridge extends EventEmitter {
       if (req.method !== 'GET' || (req.headers['sec-fetch-dest'] ?? 'document') !== 'document') return void res.writeHead(401).end();
       return void res.writeHead(401, { 'content-type': TYPES['.html'], 'content-security-policy': PAIR_POLICY }).end(PAIR_PAGE);
     }
-    if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res);
+    if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res, device);
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
     if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
     return this.#file(path, req, res);
   }
 
-  /** Speech for a paired device whose browser has none: a recording in and words out, or the reverse. */
-  async #voice(path, req, res) {
-    if (!this.voice.available) return void res.writeHead(404).end();
-    if (!this.#origin(req)) return void res.writeHead(403).end();
+  /** Speech for a paired device: a recording in and words out, or the reverse. */
+  async #voice(path, req, res, device) {
     const hears = path === '/live/hear';
+    if (!(hears ? this.voice.available : this.voice.speaks)) return void res.writeHead(404).end();
+    if (!this.#origin(req)) return void res.writeHead(403).end();
     const chunks = [];
     let bytes = 0;
     for await (const chunk of req) {
@@ -206,14 +213,91 @@ export class Bridge extends EventEmitter {
       chunks.push(chunk);
     }
     const body = Buffer.concat(chunks);
+    const asked = new URL(req.url, 'http://x').searchParams;
     try {
       if (hears) {
-        const text = await this.voice.hear(body, new URL(req.url, 'http://x').searchParams.get('language'));
+        const text = await this.voice.hear(body, asked.get('language'));
         res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ text }));
-      } else res.writeHead(200, { 'content-type': TYPES['.wav'] }).end(await this.voice.speak(body.toString('utf8')));
+      } else await this.#speak(body.toString('utf8'), asked, res, device);
     } catch (error) {
+      if (res.headersSent) return void res.destroy();
       res.writeHead(422, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ error: error.message }));
     }
+  }
+
+  /** Sends speech as it is made. The page plays it as it comes, and hangs up to silence it. */
+  async #speak(text, asked, res, device) {
+    const busy = this.#speaking.get(device.id) ?? 0;
+    if (busy >= MAX_SPEAKING) return void res.writeHead(429).end();
+    this.#speaking.set(device.id, busy + 1);
+    try {
+      const { voice, speed } = this.#choices.of(device.id);
+      const sample = VOICES.find((v) => v.id === asked.get('sample'));
+      for await (const sound of this.voice.speak(sample?.hello ?? text, { voice: sample?.id ?? voice, speed, language: sample ? 'en' : asked.get('language') ?? 'en' })) {
+        if (res.closed) return;
+        if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm' });
+        if (!res.write(sound) && !res.closed) await new Promise((on) => { res.once('drain', on); res.once('close', on); });
+      }
+      if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm' });
+      res.end();
+    } finally {
+      const left = this.#speaking.get(device.id) - 1;
+      if (left) this.#speaking.set(device.id, left); else this.#speaking.delete(device.id);
+    }
+  }
+
+  // ── Which voice ──
+
+  /** What a page needs to know: the voices there are, and what its device chose. */
+  #voices(peer) { return { voices: this.voice.chooses ? LIST : [], ...this.#choices.of(peer.device.id) }; }
+
+  #choose(peer, change) {
+    this.#choices.set(peer.device.id, change);
+    for (const p of this.peers) if (p.device.id === peer.device.id) p.ws.send(JSON.stringify({ type: 'voice', ...this.#voices(p) }));
+  }
+
+  #voicesChanged() {
+    const { state, why } = this.voice.speaker;
+    if (state === 'failed') this.#excuse = why;
+    if (state !== 'failed' && state !== 'ready') return;
+    for (const p of this.peers) p.ws.send(JSON.stringify({ type: 'voice', ...this.#voices(p) }));
+    this.#apologise();
+  }
+
+  /** Says once, to whoever is here first, why answers have a plainer voice than they should. */
+  #apologise() {
+    if (!this.#excuse || !this.peers.length) return;
+    this.tell({ type: 'note', text: this.#excuse });
+    this.#excuse = '';
+  }
+
+  /** Does what someone said about the voice itself, without troubling the agent. False if it's not for here. */
+  #wished(peer, text) {
+    if (!this.voice.speaks) return false;
+    const want = wish(text);
+    if (!want) return false;
+    const now = this.#choices.of(peer.device.id);
+    // Someone who hears it already means something else by "talk to me".
+    if (want.muted === false && !now.muted) return false;
+    const say = (answer, speak) => { this.ask(peer, 'say', { text: answer, ...(speak ? { speak } : {}) }).catch(() => {}); };
+    const names = `${VOICES.slice(0, -1).map((v) => v.name).join(', ')} and ${VOICES.at(-1).name}`;
+    if (want.muted !== undefined) {
+      this.#choose(peer, { muted: want.muted });
+      say(want.muted ? 'I\'ll keep quiet. Say "speak again" when you want to hear me.' : "I'll read my answers to you again.");
+    } else if (want.speed !== undefined) {
+      const at = want.speed ? SPEEDS[SPEEDS.indexOf(now.speed) + want.speed] : 1;
+      if (at) this.#choose(peer, { speed: at });
+      say(!at ? `This is as ${want.speed > 0 ? 'fast' : 'slowly'} as I can speak.` : at === 1 ? 'I speak at my own pace now.' : `I speak ${want.speed > 0 ? 'faster' : 'more slowly'} now.`);
+    } else if (!this.voice.chooses) say(`There is only this computer's own voice right now. ${this.voice.speaker.why}`);
+    else if (want.list) say(`${VOICES.map((v) => `${v.name}: ${v.about.toLowerCase()}`).join('. ')}. Say "change your voice to ${VOICES[1].name}", for example.`);
+    else if (want.unknown) say(`I have no voice called ${want.unknown}. There are ${names}.`);
+    else {
+      const at = VOICES.findIndex((v) => v.id === now.voice);
+      const next = want.voice ? VOICES.find((v) => v.id === want.voice) : VOICES.at((at + want.step) % VOICES.length);
+      this.#choose(peer, { voice: next.id, muted: false });
+      say(next.hello, true);
+    }
+    return true;
   }
 
   async #pair(req, res) {
@@ -257,7 +341,7 @@ export class Bridge extends EventEmitter {
         body = readFileSync(file);
         path = file;
       } catch { return missing(); }
-      if (extname(path) === '.html') body = withLive(body.toString('utf8'), this.hosting, this.voice.available);
+      if (extname(path) === '.html') body = withLive(body.toString('utf8'), this.hosting, [this.voice.available && 'hear', this.voice.speaks && 'speak'].filter(Boolean).join(' '));
     }
     res.writeHead(200, { 'content-type': TYPES[extname(path)] }).end(req.method === 'HEAD' ? undefined : body);
   }
@@ -311,7 +395,8 @@ export class Bridge extends EventEmitter {
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
     peer.page = clip(m.page, 64);
     this.peers.unshift(peer);
-    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening }));
+    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, ...this.#voices(peer) }));
+    this.#apologise();
     this.emit('joined', peer);
     // It may have missed a rebuild while it was away.
     const good = this.builder.good.get(peer.experience);
@@ -326,9 +411,11 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'said') {
       this.touch(peer);
       const text = clip(m.text, 2000).trim();
-      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+      if (text && !this.#wished(peer, text)) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
     } else if (m.type === 'agent') {
       this.emit('agent', m, peer);
+    } else if (m.type === 'voice') {
+      this.#choose(peer, m);
     } else if (m.type === 'mode') {
       peer.mode = mode(m.mode);
       if (peer.mode !== 'flat') this.touch(peer);
@@ -433,9 +520,12 @@ export class Bridge extends EventEmitter {
 const mode = (m) => (m === 'vr' || m === 'ar' ? m : 'flat');
 const clip = (v, n) => String(v ?? '').slice(0, n);
 
-/** Marks a page as served by the bridge. Published copies lack the mark, so they never look for one. */
-export function withLive(html, hosting = false, voice = false) {
-  const tag = `<meta name="bxr-live"${voice ? ' content="voice"' : ''}>${hosting ? '<script type="module" src="/host/live/agent.js"></script>' : ''}`;
+/**
+ * Marks a page as served by the bridge, with what the computer can do for it: "hear", "speak". Published
+ * copies lack the mark, so they never look for one.
+ */
+export function withLive(html, hosting = false, can = '') {
+  const tag = `<meta name="bxr-live"${can ? ` content="${can}"` : ''}>${hosting ? '<script type="module" src="/host/live/agent.js"></script>' : ''}`;
   const at = /<meta charset[^>]*>|<head[^>]*>|<html[^>]*>|<!doctype[^>]*>/gi;
   let end = 0;
   for (const m of html.matchAll(at)) end = m.index + m[0].length;

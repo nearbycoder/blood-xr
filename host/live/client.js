@@ -3,6 +3,7 @@
 import * as abi from '../abi.js';
 import { summary } from './changes.js';
 import { Companion } from './companion.js';
+import { forEar } from './ear.js';
 import { Reloader } from './reload.js';
 import { Stats } from './stats.js';
 
@@ -17,7 +18,7 @@ export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
-  #cursor = null; #clicked = null; #atStart = null; #page = crypto.randomUUID();
+  #cursor = null; #clicked = null; #atStart = null; #unsaved = {}; #page = crypto.randomUUID();
 
   constructor(app, canvas) {
     super();
@@ -26,6 +27,7 @@ export class Client extends EventTarget {
     this.state = {
       connected: false, agentListening: false, talking: false, device: '', phase: 'idle', stopped: null,
       agent: { id: null, name: '', working: false }, agents: [], ask: null, change: '', canUndo: false, canRedo: false,
+      voices: [], voice: null, speed: 1, muted: false,
     };
     this.#companion = new Companion(this, app);
     this.#reloader = new Reloader(app, this);
@@ -119,12 +121,15 @@ export class Client extends EventTarget {
     if (m.type === 'welcome') {
       this.#retry = 0;
       this.#set({ connected: true, agentListening: !!m.listening, device: m.name });
+      this.#voices({ ...m, ...this.#unsaved });
+      if (Object.keys(this.#unsaved).length && this.send({ type: 'voice', ...this.#unsaved })) this.#unsaved = {};
       for (const held of this.#outbox.splice(0)) this.send(held);
     } else if (m.type === 'listening') {
       // An agent that waits for the next thing has finished with the last.
       if (m.on) this.#pending = false;
       this.#set({ agentListening: m.on });
     }
+    else if (m.type === 'voice') this.#voices(m);
     else if (m.type === 'note') this.#note(m.text);
     else if (m.type === 'build_failed') this.#note(`The code didn't compile, so nothing changed.\n${m.text}`);
     else if (m.type === 'ask') {
@@ -392,6 +397,7 @@ export class Client extends EventTarget {
   say(text, how = 'typed') {
     text = text.trim();
     if (!text) return;
+    if (/^(stop|cancel|stop it|never ?mind|be quiet)[\s.!]*$/i.test(text)) this.voice.quiet();
     const pointing = this.pointing();
     const message = { type: 'said', text, how, pointing };
     // People point while they say "this", and may have moved on by the end of the sentence.
@@ -423,12 +429,39 @@ export class Client extends EventTarget {
   get mute() { return !this.voice.supported; }
 
   hearing(talking) { this.#set({ talking }); }
-  speaking(on) {
+  /** Whether an answer is being read, and when it began or will, as performance.now() counts. */
+  speaking(on, at = performance.now()) {
+    if (on) this.#emit('spoken', { at });
+    if (on === this.#speaking) return;
     this.#speaking = on;
     this.#set({});
   }
   heardSoFar(text, final) { this.#emit('heard', { text, final }); }
   voiceProblem(text) { this.#note(text); }
+
+  // ── Which voice answers are read in ──
+
+  #voices({ voices = [], voice = null, speed = 1, muted = false }) { this.#set({ voices, voice, speed, muted }); }
+
+  /** The computer remembers it for this device. */
+  #prefer(change) {
+    this.#set(change);
+    if (!this.send({ type: 'voice', ...change })) Object.assign(this.#unsaved, change);
+  }
+
+  /** Answers are read in this voice from now on: an `id` from `state.voices`. */
+  setVoice(id) { if (this.state.voices.some((v) => v.id === id)) this.#prefer({ voice: id }); }
+  /** Reads a short line in a voice, to choose by. It changes nothing. */
+  sampleVoice(id) { if (this.state.voices.some((v) => v.id === id)) this.voice.sample(id); }
+  /** 0.8, 1, 1.25 or 1.5 times the voice's own pace. */
+  setSpeed(speed) { this.#prefer({ speed }); }
+
+  /** Whether answers are only shown. */
+  get muted() { return this.state.muted; }
+  set muted(on) {
+    this.#prefer({ muted: on === true });
+    if (on) this.voice.quiet();
+  }
 
   // ── Which agent, and what it may do ──
 
@@ -442,7 +475,10 @@ export class Client extends EventTarget {
     this.#set({ agents, agent: { ...this.state.agent, ...change } });
   }
 
-  stop() { this.#emit('stop', { agent: this.state.agent.id }); }
+  stop() {
+    this.voice.quiet();
+    this.#emit('stop', { agent: this.state.agent.id });
+  }
   choose(id) { this.#emit('choose', { id }); }
 
   /**
@@ -472,7 +508,7 @@ export class Client extends EventTarget {
     const aloud = (speak ?? (this.spoke || this.#mode !== 0)) && this.voice.canSpeak && !this.muted;
     this.#pending = false;
     this.#emit('reply', { text, spoken: aloud });
-    if (aloud) this.voice.speak(text);
+    if (aloud) this.voice.speak(forEar(text, this.#mode === 0 ? 'page' : 'panel'));
     this.#set({});
     return { shown: this.#mode === 0, spoken: aloud };
   }
