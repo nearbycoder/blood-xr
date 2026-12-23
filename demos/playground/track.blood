@@ -36,6 +36,11 @@ pub struct Track {
     /// What drives the best lap again.
     wisps: Vec<bxr.craft.Wisp> = []
     pale: bxr.MaterialId
+    /// What stands up and throws a shadow, and the sheet all of those shadows are on.
+    casters: Vec<Caster> = []
+    shade: bxr.MeshId
+    dark: bxr.Entity
+    sun: math.Vec3 = math.Vec3.ZERO
     pub shown: bool = false
 }
 
@@ -59,6 +64,10 @@ pub struct Race {
     changed: bool = false
 }
 
+/// Something upright between two points on the ground, from `low` to `high` metres above it.
+@derive(Copy)
+struct Caster { a: math.Vec3, b: math.Vec3, low: f32, high: f32, soft: bool }
+
 @derive(Copy)
 struct Mark { pos: math.Vec3, rot: math.Quat }
 
@@ -66,14 +75,13 @@ const PIECES: u64 = 12
 
 struct Looks { meshes: Vec<bxr.MeshId>, entities: Vec<bxr.Entity> }
 
-pub fn Track.new(mut w: bxr.World) -> Track {
-    let grit = w.load_texture(GRIT)
+pub fn Track.new(mut w: bxr.World, melt: u32, grit: u32) -> Track {
     let turf = w.load_texture(TURF)
     let looks = [
         w.material(bxr.Material { color: math.Vec3.new(0.050, 0.043, 0.046), roughness: 0.42, texture: grit })
         w.material(bxr.Material { color: math.Vec3.new(0.74, 0.64, 0.50), roughness: 0.5 })
         w.material(bxr.Material { color: math.Vec3.new(0.50, 0.012, 0.014), roughness: 0.35 })
-        w.material(bxr.Material { color: math.Vec3.new(0.036, 0.050, 0.022), roughness: 0.95, texture: turf })
+        w.material(bxr.Material { color: math.Vec3.new(0.075, 0.125, 0.032), roughness: 0.95, texture: turf })
         w.material(bxr.Material { color: math.Vec3.new(0.34, 0.24, 0.18), roughness: 0.95, texture: grit })
         w.material(bxr.Material { color: math.Vec3.new(0.030, 0.024, 0.028), roughness: 0.55, metallic: 0.4 })
         w.material(bxr.Material { color: math.Vec3.new(0.60, 0.52, 0.42), roughness: 0.4, metallic: 0.3 })
@@ -94,7 +102,11 @@ pub fn Track.new(mut w: bxr.World) -> Track {
         entities.push(e)
     }
     let pale = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, color: math.Vec3.new(0.05, 0.04, 0.045), emissive: math.Vec3.new(0.55, 0.42, 0.38), params: math.Vec4.new(1.4, 2.2, 0.0, 0.0) })
-    Track { pale, looks: Looks { meshes, entities } }
+    let shade = w.mesh(bxr.geo.Mesh.new())
+    let dark = w.spawn(shade, w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, texture: melt, color: math.Vec3.ZERO, opacity: 0.46, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED }), math.Vec3.ZERO)
+    w.set_shown(dark, false)
+    w.set_pickable(dark, false)
+    Track { shade, dark, pale, looks: Looks { meshes, entities } }
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────────────────────────
@@ -502,6 +514,7 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
             let d = b.sub(a).normalize_or_zero()
             let rot = bxr.craft.frame_along(d.neg(), math.Vec3.Y.sub(d.scale(d.y)).normalize_or_zero())
             let mid = a.lerp(b, 0.5)
+            t.casters.push(Caster { a, b, low: 0.0, high: WALL_HIGH, soft: false })
             block(mut wall, mid.add(math.Vec3.Y.scale(WALL_HIGH * 0.36)), rot, math.Vec3.new(0.16, WALL_HIGH * 0.74, long + 0.05))
             block(mut red, mid.add(math.Vec3.Y.scale(WALL_HIGH * 0.86)), rot, math.Vec3.new(0.20, WALL_HIGH * 0.26, long + 0.05))
         }
@@ -580,6 +593,9 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
     }
     let yaw = math.Quat.from_rotation_y(std.f32.atan2(-s.ahead.x, -s.ahead.z))
     let wide = s.half + 1.4
+    let foot = math.Vec3.new(s.pos.x, s.pos.y + 0.02, s.pos.z)
+    t.casters.push(Caster { a: foot.sub(s.right.scale(wide)), b: foot.add(s.right.scale(wide)), low: 5.1, high: 6.2, soft: false })
+    for way in [-1.0f32, 1.0] { t.casters.push(Caster { a: foot.add(s.right.scale(way * wide - 0.2)), b: foot.add(s.right.scale(way * wide + 0.2)), low: 0.0, high: 5.2, soft: false }) }
     for way in [-1.0f32, 1.0] {
         block(mut deck, math.Vec3.new(s.pos.x, 0.0, s.pos.z).add(s.right.scale(way * wide)).add(math.Vec3.Y.scale(3.0)), yaw, math.Vec3.new(0.34, 6.0, 0.34))
     }
@@ -625,6 +641,8 @@ priv fn Track.plant(mut t: Track, mut fir: bxr.geo.Mesh, mut leaf: bxr.geo.Mesh,
             if !clear || made >= 220 { continue }
             made += 1
             let h = 3.2 + a * 3.4
+            let wide = math.Vec3.new(0.8, 0.0, 0.6).scale(h * 0.27)
+            t.casters.push(Caster { a: at.sub(wide), b: at.add(wide), low: 0.0, high: h, soft: true })
             block(mut trunk, at.add(math.Vec3.Y.scale(h * 0.12)), math.Quat.IDENTITY, math.Vec3.new(0.24, h * 0.24, 0.24))
             fir.append(bxr.geo.cone(h * 0.27, h * 0.62, 8), math.Transform.from_translation(at.add(math.Vec3.Y.scale(h * 0.46))))
             leaf.append(bxr.geo.cone(h * 0.19, h * 0.50, 8), math.Transform.from_translation(at.add(math.Vec3.Y.scale(h * 0.78))))
@@ -636,12 +654,42 @@ priv fn Track.plant(mut t: Track, mut fir: bxr.geo.Mesh, mut leaf: bxr.geo.Mesh,
 fn Track.take_down(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics) {
     for b in t.bodies { p.remove(b) }
     t.bodies.clear()
+    t.casters.clear()
+    t.sun = math.Vec3.ZERO
+    w.set_shown(t.dark, false)
     p.lift_roads()
     for e in t.looks.entities { w.set_shown(e, false) }
     t.shown = false
     t.race = Race {}
     for q in t.wisps { w.despawn(q.entity) }
     t.wisps.clear()
+}
+
+/// Lays the shadows of everything that stands along the track, when the light has come to rest.
+fn Track.throw_shade(mut t: Track, mut w: bxr.World, sun: math.Vec3) {
+    if !t.shown || t.casters.is_empty() || t.sun.distance(sun) < 0.002 { return }
+    t.sun = sun
+    // How far a shadow runs for each metre of height. A low sun would draw them out to the horizon.
+    let k = -1.0 / std.f32.min(sun.y, -0.40)
+    let run = math.Vec3.new(sun.x * k, 0.0, sun.z * k)
+    let m = bxr.geo.Mesh.new()
+    for c in t.casters {
+        let up = math.Vec3.Y.scale(0.045)
+        let near = run.scale(c.low)
+        let far = run.scale(c.high)
+        // The texture is a soft square: its middle is dark, and its edges melt.
+        let (u0, u1): (f32, f32) = if c.soft { (0.0, 1.0) } else { (0.5, 0.5) }
+        let v0: f32 = if c.soft { 0.18 } else if c.low > 0.0 { 0.12 } else { 0.4 }
+        let v1: f32 = if c.soft { 1.0 } else { 0.90 }
+        let p = m.vertex(c.a.add(near).add(up), math.Vec3.Y, u0, v0)
+        let q = m.vertex(c.b.add(near).add(up), math.Vec3.Y, u1, v0)
+        let r = m.vertex(c.b.add(far).add(up), math.Vec3.Y, u1, v1)
+        let o = m.vertex(c.a.add(far).add(up), math.Vec3.Y, u0, v1)
+        m.triangle(p, q, r)
+        m.triangle(p, r, o)
+    }
+    w.update_mesh(t.shade, move m)
+    w.set_shown(t.dark, true)
 }
 
 // ── The clock ──────────────────────────────────────────────────────────────────────────────────
