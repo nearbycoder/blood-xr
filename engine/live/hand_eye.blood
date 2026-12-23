@@ -1,0 +1,99 @@
+/// What a hand or the mouse points at, every frame and without allocating once it has seen a mesh.
+namespace bxr.live.hand
+
+/// A tree over the triangles of a mesh, made the first time a ray gets near one.
+struct Tree { rev: u32, b: Vec<bxr.geo.Bvh> }
+
+struct Eye { trees: Vec<Tree> }
+
+@derive(Copy)
+struct Seen {
+    found: bool = false
+    e: bxr.Entity = bxr.Entity { slot: 0, gen: 0 }
+    away: f32 = FAR
+    point: math.Vec3 = math.Vec3.ZERO
+    /// The hand is in it, so it is held like a real thing.
+    touched: bool = false
+}
+
+/// How near a hand has to be to take something without pointing.
+const TOUCH: f32 = 0.02
+/// Something bigger than this isn't taken in the hand.
+const HANDY: f32 = 1.2
+
+fn Eye.new() -> Eye { Eye { trees: [] } }
+
+/// The tree of a mesh, or `NONE` when the host has the triangles.
+fn Eye.tree(mut o: Eye, w: bxr.World, id: bxr.MeshId) -> bool {
+    let i = id.raw.to_u64()
+    while o.trees.len() <= i { o.trees.push(Tree { rev: 0, b: [] }) }
+    let info: [u32; 4] = [0; 4]
+    w.mesh_info(id.raw, mut info)
+    if info[1] == 0 { return false }
+    if o.trees[i].rev != info[2] {
+        o.trees[i].b.clear()
+        o.trees[i].b.push(bxr.geo.Bvh.build(bxr.live.fetch(w, id)))
+        o.trees[i].rev = info[2]
+    }
+    true
+}
+
+/// The first thing along a ray, or the small thing that `hand` is in.
+fn Eye.look(mut o: Eye, w: bxr.World, from: math.Vec3, dir: math.Vec3, hand: Option<math.Vec3>) -> Seen {
+    let best = Seen {}
+    let held = Seen {}
+    let held_size = HANDY
+    let close: Seen = Seen {}
+    let close_angle = bxr.live.NEARLY
+    let palm = hand ?? math.Vec3.splat(1.0e9)
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let pos = w.world_pos(e)
+        let s = w.world_scale(e)
+        let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+        // A ball around it first, which rules out nearly everything.
+        let r = lo.abs().max(hi.abs()).mul(s.abs()).length()
+        let to = pos.sub(from)
+        let along = to.dot(dir)
+        let beside = to.length_sq() - along * along
+        let reach = r + std.f32.max(along, 0.0) * bxr.live.NEARLY
+        let by_hand = pos.distance_sq(palm) < (r + TOUCH) * (r + TOUCH)
+        if (beside > reach * reach || along < -r || along - r > best.away) && !by_hand { continue }
+        if lo == hi || !w.pickable(e) || !bxr.live.visible(w, e) { continue }
+        if s.x.abs() < 0.000001 || s.y.abs() < 0.000001 || s.z.abs() < 0.000001 { continue }
+        let back = w.world_rot(e).conjugate()
+        let size = hi.sub(lo).mul(s.abs())
+        let long = std.f32.max(size.x, std.f32.max(size.y, size.z))
+        if by_hand && long < held_size {
+            let at = back.mul_vec3(palm.sub(pos)).div(s)
+            let edge = math.Vec3.splat(TOUCH).div(s.abs())
+            if bxr.live.within(at, lo.sub(edge), hi.add(edge)) {
+                held = Seen { found: true, e, away: palm.distance(from), point: palm, touched: true }
+                held_size = long
+            }
+        }
+        let ray = bxr.live.Ray { from: back.mul_vec3(from.sub(pos)).div(s), dir: back.mul_vec3(dir).div(s) }
+        if bxr.live.box_hit(ray, lo, hi) is .Some(t) {
+            if t >= best.away { continue }
+            let bent = (w.material_at(w.material_of(e)).flags & (bxr.abi.MATF_TUBE | bxr.abi.MATF_MORPH)) != 0
+            let id = w.mesh_of(e)
+            if bent || !o.tree(w, id) {
+                // From inside a box that isn't what it looks like, nothing can be said.
+                if t > 0.0 { best = Seen { found: true, e, away: t, point: from.add(dir.scale(t)), touched: false } }
+                continue
+            }
+            if o.trees[id.raw.to_u64()].b[0].raycast(math.Ray.new(ray.from, ray.dir), best.away) is .Some(h) {
+                if h.t > 0.0 { best = Seen { found: true, e, away: h.t, point: from.add(dir.scale(h.t)), touched: false } }
+            }
+            continue
+        }
+        if long < 0.6 && along > 0.05 {
+            let away = to.length()
+            let angle = std.f32.acos(std.f32.clamp(along / away, -1.0, 1.0)) - std.f32.atan(long * 0.5 / away)
+            if angle < close_angle { close_angle = angle; close = Seen { found: true, e, away, point: pos, touched: false } }
+        }
+    }
+    if held.found { return held }
+    if close.found && close.away < best.away - bxr.live.BESIDE { return close }
+    best
+}

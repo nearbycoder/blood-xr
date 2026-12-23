@@ -69,13 +69,19 @@ export function fill(html, worlds, up) {
 
 export const allWorlds = () => JSON.parse(readFileSync(join(root, 'site/worlds.json'), 'utf8'));
 
-/** Builds a world into the site, without the exports that let an agent change it. */
+/**
+ * Builds a world into the site, without anything that lets it be changed, and beside it the build that a
+ * page fetches when somebody wants to change things by hand. Neither answers to an agent.
+ */
 function published({ id }, keep) {
   if (!existsSync(join(root, `demos/${id}/index.html`))) return false;
-  const built = join(root, `dist/published/${id}.wasm`);
+  const files = [`${id}.wasm`, `${id}.edit.wasm`];
   try {
-    if (!keep || !existsSync(built)) publish(id, built);
-    cpSync(built, join(out, `dist/${id}.wasm`));
+    for (const [i, file] of files.entries()) {
+      const built = join(root, 'dist/published', file);
+      if (!keep || !existsSync(built)) publish(id, built, { edit: i === 1 });
+    }
+    for (const file of files) cpSync(join(root, 'dist/published', file), join(out, 'dist', file));
     return true;
   } catch {
     // `blood` has said why. One world that doesn't compile shouldn't take the site down with it.

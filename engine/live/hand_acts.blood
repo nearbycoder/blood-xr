@@ -1,0 +1,353 @@
+/// What the palette in a headset and the bar on a page can ask for.
+namespace bxr.live.hand
+
+/// Does one thing. `what` is a word of the editor's own, never code, and one it doesn't know does nothing.
+fn Editor.act(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, head: bxr.input.Pose, what: str, arg: str) {
+    if what == "on" { e.open(w); return }
+    if !e.on { return }
+    if what != "reset" { e.sure = false }
+    if what == "off" { e.close(mut l, mut w); return }
+    // Whatever is in hand is put down first, or undoing it would leave the hand holding something old.
+    e.let_go(mut l, mut w)
+    if what == "sky" {
+        e.unchoose()
+        e.sky = true
+        e.palette.name(mut e.ui, "", true)
+        e.say("Pick a colour for the sky, or change the light and the fog.")
+    } else if what == "things" {
+        e.unchoose()
+        e.palette.name(mut e.ui, "Change things", false)
+        e.say(HELP)
+    } else if what == "alike" {
+        e.alike = !e.alike
+        e.palette.set_alike(e.alike)
+        e.changed()
+    } else if what == "undo" || what == "redo" { e.travel(mut l, mut w, what)
+    } else if what == "reset" { e.put_back(mut l, mut w)
+    } else if what == "add" { e.add(mut l, mut w, head, arg)
+    } else if e.sky { e.light(mut l, mut w, what, arg)
+    } else {
+        let .Some(it) = e.chosen else { e.say("Point at something and press to choose it first."); return }
+        let said = e.change(mut l, mut w, head, it, what, arg)
+        e.say(said)
+    }
+}
+
+fn Editor.travel(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, what: str) {
+    let empty = if what == "undo" { l.undo.len() == 0 } else { l.redo.len() == 0 }
+    if empty { e.say("There is nothing to $what."); return }
+    let label = if what == "undo" { l.undo[l.undo.len() - 1].label.clone() } else { "" }
+    let _ = l.travel(mut w, 1, what == "undo")
+    let gone = if e.chosen is .Some(c) { !w.alive(c) } else { false }
+    if gone { e.unchoose(); e.palette.name(mut e.ui, "Change things", false) }
+    e.say(if what == "undo" { "Undone." } else { "Done again." })
+}
+
+fn Editor.put_back(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World) {
+    if l.count(w) == 0 && l.passing(w) == 0 { e.say("Nothing here has been changed."); return }
+    if !e.sure {
+        e.sure = true
+        e.say("Press it once more to put everything back as it was made.")
+        return
+    }
+    e.sure = false
+    e.unchoose()
+    e.palette.name(mut e.ui, "Change things", false)
+    e.say(if ask(mut l, mut w, "{\"op\":\"reset\"}").is_empty() { "Everything is as it was made. Undo brings your changes back." } else { NOT_THIS })
+}
+
+/// Sends an operation. Returns "" or why it was refused.
+fn ask(mut l: bxr.live.Live, mut w: bxr.World, request: str) -> str {
+    let bytes: [u8] = request
+    try { let _ = l.answer(mut w, bytes)?; "" } catch { bxr.live.Fault { text } => text }
+}
+
+const NOT_THIS: str = "That can't be done to this one."
+
+/// Why, for a person. Agents get the long version.
+fn plainly(why: str) -> str {
+    if why.is_empty() { return "" }
+    if why.contains("material table is full") { return "There is no room for another material here. Use a colour that is already in the world." }
+    if why.contains("world is full") { return "This world is full, so nothing can be added." }
+    if why.contains("from the nearest surface") { return "Point at it again and choose the surface to paint." }
+    NOT_THIS
+}
+
+/// Changes what is chosen. Returns what to tell the person.
+fn Editor.change(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, head: bxr.input.Pose, it: bxr.Entity, what: str, arg: str) -> str {
+    let id = bxr.live.id_text(it)
+    if what == "color" {
+        if bxr.live.read_hex(arg) is .None { return "" }
+        return e.colour(mut l, mut w, arg)
+    }
+    if what == "finish" { return e.finish(mut l, mut w, arg) }
+    if what == "delete" {
+        let why = ask(mut l, mut w, "{\"op\":\"despawn\",\"entity\":\"$id\"}")
+        if !why.is_empty() { return plainly(why) }
+        e.unchoose()
+        e.palette.name(mut e.ui, "Change things", false)
+        return "Deleted. Undo brings it back."
+    }
+    if what == "copy" { return e.double(mut l, mut w, head, it) }
+    if what == "reset this" {
+        let list = ""
+        for m in e.family { if !list.is_empty() { list.push(",") }; list.push("\"${bxr.live.id_text(m)}\"") }
+        let why = ask(mut l, mut w, "{\"op\":\"reset\",\"entities\":[$list]}")
+        if !w.alive(it) { e.unchoose(); e.palette.name(mut e.ui, "Change things", false) }
+        return if why.is_empty() { "It is as it was made." } else { plainly(why) }
+    }
+    let n = number_of(arg) ?? return ""
+    if what == "grow" {
+        if n < 0.05 || n > 20.0 { return "" }
+        return plainly(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"$id\",\"grow\":$n}"))
+    }
+    if what == "turn" { return plainly(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"$id\",\"turn\":[0,$n,0]}")) }
+    if what == "tip" { return plainly(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"$id\",\"turn\":[$n,0,0]}")) }
+    if what == "lift" { return plainly(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"$id\",\"move\":[0,$n,0]}")) }
+    ""
+}
+
+fn number_of(s: str) -> Option<f32> {
+    let v = std.json.Value.parse(s) catch { std.json.Bad { .. } => return .None }
+    let n = v.as_f64()?.to_f32()
+    if n.is_nan() || n.abs() > 10000.0 { .None } else { .Some(n) }
+}
+
+fn users(w: bxr.World, id: bxr.MaterialId) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.slots() { if w.entity_at(i) is .Some(o) { if w.material_of(o) == id { n += 1 } } }
+    n
+}
+
+/// Colours the part that was pointed at: one surface of something big, else all of the part.
+fn Editor.colour(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, hex: str) -> str {
+    let part = e.part ?? return ""
+    let id = bxr.live.id_text(part)
+    if e.alike {
+        let m = w.material_of(part)
+        let name = std.json.Value.Str { value: bxr.live.material_label(w, m) }.encode()
+        let why = ask(mut l, mut w, "{\"op\":\"material\",\"name\":$name,\"color\":\"$hex\"}")
+        return if why.is_empty() { "All ${users(w, m)} of them." } else { plainly(why) }
+    }
+    if extent(w, part) > WALL {
+        let p = outward(w, part, e.spot)
+        let at = "[${p.x},${p.y},${p.z}]"
+        let why = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"$id\",\"point\":$at,\"color\":\"$hex\"}")
+        if why.is_empty() { return "Point at another surface to paint that one too." }
+        if why.contains("in a picture") {
+            // A person who presses blue wants it blue, picture or no picture.
+            why = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"$id\",\"point\":$at,\"material\":{\"color\":\"$hex\",\"roughness\":0.6}}")
+            if why.is_empty() { return "The picture on it is painted over. Undo brings it back." }
+        }
+        if !why.contains("loaded from a file") { return plainly(why) }
+    }
+    let why = ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"$id\",\"color\":\"$hex\"}")
+    if !why.is_empty() { return plainly(why) }
+    let m = w.material_at(w.material_of(part))
+    if m.texture != 0 { return "It has a picture on it, so the colour goes over the picture." }
+    if m.emissive != math.Vec3.ZERO { return "It gives off light of its own colour. Matte puts that out." }
+    ""
+}
+
+/// A material's look with another finish. None if the word is unknown or the material can't have it.
+fn finished(m: bxr.Material, seen: math.Vec3, how: str) -> Option<bxr.Material> {
+    let to = m
+    if m.shade == bxr.abi.SHADE_UNLIT || m.shade == bxr.abi.SHADE_GLOW { to.shade = bxr.abi.SHADE_LIT }
+    // The later shades keep something else in their emissive colour.
+    let plain = m.shade <= bxr.abi.SHADE_GRID
+    if plain { to.emissive = math.Vec3.ZERO }
+    to.metallic = 0.0
+    if how == "matte" { to.roughness = 0.95 } else if how == "metal" { to.roughness = 0.28; to.metallic = 1.0
+    } else if how == "wet" { to.roughness = 0.05 } else if how == "glowing" {
+        if !plain { return .None }
+        to.roughness = 0.6
+        // Black can't glow.
+        to.emissive = seen.max(math.Vec3.splat(0.02)).scale(2.2)
+    } else { return .None }
+    .Some(to)
+}
+
+fn Editor.finish(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, how: str) -> str {
+    let part = e.part ?? return ""
+    let step = bxr.live.Step { label: how.clone(), changes: [] }
+    if e.alike {
+        let id = w.material_of(part)
+        let before = w.material_at(id)
+        let after = finished(before, bxr.live.seen_colour(w, part), how) ?? return NOT_THIS
+        w.update_material(id, after)
+        step.changes.push(bxr.live.Change.Material { id, before, after })
+        l.remember(mut w, move step)
+        return "All ${users(w, id)} of them."
+    }
+    let why = try { restyle(mut l, mut w, part, outward(w, part, e.spot), how, mut step)?; "" } catch { bxr.live.Fault { text } => text }
+    if !why.is_empty() {
+        let _ = l.revert(mut w, step)
+        return plainly(why)
+    }
+    l.remember(mut w, move step)
+    ""
+}
+
+/// Gives a thing, or the surface of a big one, a material of its own with another finish.
+fn restyle(
+    mut l: bxr.live.Live, mut w: bxr.World, part: bxr.Entity, at: math.Vec3, how: str, mut step: bxr.live.Step,
+) fails { bxr.live.Fault } {
+    let target = part
+    let fresh = false
+    if extent(w, part) > WALL && !l.patch_of(part) && bxr.live.has_triangles(w, w.mesh_of(part)) {
+        if l.cut_out(mut w, part, at, false)? is .Some(c) { target = c.e; fresh = c.fresh }
+    }
+    let before = bxr.live.look(w, target)
+    let made = try {
+        let m = w.material_at(before.material)
+        let to = finished(m, bxr.live.seen_colour(w, target), how) ?? fail bxr.live.Fault { text: "" }
+        l.like_material(mut w, to, before.material)?
+    } catch {
+        bxr.live.Fault { text } => {
+            if fresh { w.despawn(target); l.mend(mut w) }
+            fail bxr.live.Fault { text: if text.is_empty() { NOT_THIS.clone() } else { text } }
+        }
+    }
+    w.set_material(target, made)
+    step.changes.push(if fresh {
+        bxr.live.Change.Spawned { e: target, look: bxr.live.look(w, target) }
+    } else {
+        bxr.live.Change.Edited { e: target, before, after: bxr.live.look(w, target) }
+    })
+    l.mend(mut w)
+}
+
+/// Puts another one beside it, with all it carries.
+fn Editor.double(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, head: bxr.input.Pose, it: bxr.Entity) -> str {
+    let all = e.family.clone()
+    if w.count() + all.len() >= bxr.MAX_INSTANCES { return "This world is full, so nothing can be added." }
+    if all.len() >= FAMILY { return "This is made of too many parts to copy." }
+    let step = bxr.live.Step { label: "copy", changes: [] }
+    let made: Vec<bxr.Entity> = []
+    for i in 0..all.len() {
+        let k = bxr.live.look(w, all[i])
+        // A painted surface is made by painting the copy.
+        if l.patch_of(all[i]) { made.push(all[i]); continue }
+        k.mesh = l.whole_mesh(all[i], k.mesh)
+        k.name = ""
+        for j in 0..i { if k.parent == .Some(all[j]) { k.parent = .Some(made[j]) } }
+        let c = w.spawn(k.mesh, k.material, k.pos)
+        bxr.live.dress(mut w, c, bxr.live.look(w, c), k)
+        l.own(c)
+        made.push(c)
+    }
+    let right = math.Quat.from_rotation_y(bxr.input.heading(head)).mul_vec3(math.Vec3.X)
+    let b = e.outline(w)
+    let wide = std.f32.clamp(math.Vec3.new(b[4], b[5], b[6]).length() * 1.3, 0.1, 6.0)
+    place(mut w, made[0], bxr.input.Pose { pos: w.world_pos(it).add(right.scale(wide)), rot: w.world_rot(it) })
+    for i in 0..all.len() { if made[i] != all[i] { step.changes.push(bxr.live.Change.Spawned { e: made[i], look: bxr.live.look(w, made[i]) }) } }
+    for i in 0..all.len() {
+        if !l.patch_of(all[i]) { continue }
+        for k in 0..all.len() {
+            if w.parent_of(all[i]) != .Some(all[k]) { continue }
+            for q in 0..l.patches.len() {
+                if l.patches[q].e != all[i] { continue }
+                let at = outward(w, made[k], l.patches[q].point)
+                let c = try { l.cut_out(mut w, made[k], at, false)? } catch { bxr.live.Fault { .. } => .None }
+                if c is .Some(n) {
+                    w.set_material(n.e, w.material_of(all[i]))
+                    w.set_color(n.e, w.color(all[i]))
+                    step.changes.push(bxr.live.Change.Spawned { e: n.e, look: bxr.live.look(w, n.e) })
+                }
+                break
+            }
+        }
+    }
+    l.mend(mut w)
+    l.remember(mut w, move step)
+    e.choose(w, made[0], made[0])
+    e.spot = math.Vec3.ZERO
+    "This is the copy. Hold it to move it."
+}
+
+fn Editor.add(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, head: bxr.input.Pose, shape: str) {
+    if !bxr.live.listed(["sphere", "rounded box", "cylinder", "cone", "torus", "box", "capsule"], shape) { return }
+    let ahead = math.Quat.from_rotation_y(bxr.input.heading(head)).mul_vec3(math.Vec3.new(0.0, 0.0, -1.3))
+    let p = head.pos.add(ahead).add(math.Vec3.new(0.0, -0.35, 0.0))
+    let why = ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"$shape\",\"position\":[${p.x},${p.y},${p.z}],\"size\":0.3,\"color\":\"#e8dcc4\"}")
+    if !why.is_empty() { e.say(plainly(why)); return }
+    let it = l.owned[l.owned.len() - 1]
+    e.choose(w, it, it)
+    e.spot = math.Vec3.ZERO
+    e.say("Hold it to move it. Both hands make it bigger or smaller.")
+}
+
+/// The sky, the sun and the fog.
+fn Editor.light(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, what: str, arg: str) {
+    let before = w.env
+    let to = before
+    let said = ""
+    if what == "color" {
+        let c = bxr.live.read_hex(arg) ?? return
+        // A sky is darker overhead than where it meets the ground.
+        to.sky_top = c.scale(0.45)
+        to.sky_horizon = c
+        to.sky_ground = c.scale(0.3)
+        said = "If nothing shows, this world has walls or a dome in front of its sky."
+    } else if what == "reset light" {
+        if l.sky_kept.mask == 0 { e.say("The light hasn't been changed."); return }
+        to = bxr.live.env_with(before, l.sky_kept.base, l.sky_kept.mask)
+    } else {
+        let n = number_of(arg) ?? return
+        if what == "exposure" { to.exposure = std.f32.clamp(before.exposure * n, 0.05, 20.0)
+        } else if what == "sun" {
+            to.sun_color = before.sun_color.scale(n).min(math.Vec3.splat(60.0))
+            if before.sun_color == math.Vec3.ZERO { to.sun_color = math.Vec3.ONE }
+        } else if what == "sun turn" { to.sun_dir = math.Quat.from_rotation_y(n / 180.0 * std.f32.PI).mul_vec3(before.sun_dir)
+        } else if what == "fog" {
+            if before.fog_start <= 0.0 {
+                if n > 1.0 { e.say("There is no fog here."); return }
+                to.fog_start = 8.0
+                to.fog_end = 60.0
+            } else {
+                to.fog_start = before.fog_start * n
+                to.fog_end = before.fog_end * n
+                if to.fog_start > 200.0 { to.fog_start = 0.0; said = "The fog is gone." }
+                if to.fog_start > 0.0 && to.fog_start < 0.3 { return }
+            }
+        } else { return }
+    }
+    w.env = to
+    let step = bxr.live.Step { label: "sky and light", changes: [] }
+    step.changes.push(bxr.live.Change.Env { before, after: to })
+    l.remember(mut w, move step)
+    e.say(said)
+}
+
+// ── From the page ──────────────────────────────────────────────────────────────────────────────
+
+/// Answers the page: `{"do": word, "arg": word}`, and in reply how things stand. The page asks this of
+/// its own accord only when somebody presses something on it.
+pub fn Editor.answer(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, head: bxr.input.Pose, request: [u8]) -> Vec<u8> {
+    let v = std.json.Value.parse_bytes(request) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let what = match v.get_view("do") { .Some(s) => s.as_str() ?? "", .None => "" }
+    let arg = match v.get_view("arg") { .Some(s) => s.as_str() ?? "", .None => "" }
+    if !what.is_empty() { e.act(mut l, mut w, head, what, arg) }
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("on", e.on)
+    o.field_u64("count", l.count(w))
+    o.field_str("note", e.note)
+    o.field_bool("sky", e.sky)
+    o.field_bool("alike", e.alike)
+    o.field_bool("undo", l.undo.len() > 0)
+    o.field_bool("redo", l.redo.len() > 0)
+    if e.chosen is .Some(it) {
+        if w.alive(it) {
+            let part = e.part ?? it
+            o.key("chosen")
+            o.begin_object()
+            o.field_str("id", bxr.live.id_text(it))
+            o.field_str("name", title(w, it, part))
+            o.field_str("color", bxr.live.hex(bxr.live.seen_colour(w, part)))
+            o.end_object()
+        }
+    }
+    o.end_object()
+    std.bytes.of_str(o.finish())
+}
