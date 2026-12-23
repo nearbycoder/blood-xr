@@ -1,6 +1,6 @@
 /// The inside of a living artery. Blood comes from the heart in pulses and parts around you, your hands
 /// and whatever you point at. A page moves the visitor by placing the head on the centre line, see
-/// `path.js`; in a headset they stand on discs of bone and choose the next one.
+/// `path.js`; in a headset they walk through it, or go from one disc of bone to another.
 namespace bloodstream
 
 pub const WANTS: u32 = 7
@@ -31,11 +31,10 @@ pub struct Game {
     pub stage: Stage
     tracker: bxr.input.Tracker
     pointer: bxr.interact.Pointer
-    teleport: bxr.interact.Teleport
-    /// The stick has turned them and hasn't come back yet.
-    turned: bool
+    pub loco: bxr.interact.Locomotion
     hint: bxr.ui.Text
     hinted: f32
+    hint_bare: bool
     dress: Dress
     skin: u32
     mode: u32
@@ -68,7 +67,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
             return "They are ${-at.z} metres in, if the page has them at its start."
         }
         let i = nearest_stop(-s)
-        g.places.stand(mut w, i)
+        g.places.stand(mut w, i, true)
         w.rig.pos = stop(i)
         return "They stand on the disc ${STOPS[i]} metres in, the nearest to there."
     }
@@ -136,25 +135,54 @@ pub fn setup(mut w: bxr.World) -> Game {
             at: bxr.input.Pose { pos: stop(i), rot: math.Quat.IDENTITY }
         })
     }
-    let teleport = bxr.interact.Teleport.new(mut w, look)
+    let loco = bxr.interact.Locomotion.new(mut w, look)
     // The discs are far apart, so the arc is long. A held pinch parts the cells, so it doesn't aim.
-    teleport.speed = 10.5
-    teleport.hold = 0.0
+    loco.teleport.speed = 10.5
+    loco.teleport.hold = 0.0
     for i in 0..STOPS.len() {
-        teleport.ground.push(bxr.interact.Ground { center: stop(i), half: math.Vec2.new(1.0, 1.0) })
+        loco.teleport.ground.push(bxr.interact.Ground { center: stop(i), half: math.Vec2.new(WIDE, WIDE) })
+    }
+    // Between them people walk on the blood itself, as high as the discs stand.
+    let s: f32 = -1.0
+    while s <= FARTHEST {
+        let c = centre(s)
+        loco.lane.push(bxr.interact.Lane { at: math.Vec3.new(c.x, c.y - 1.6, c.z), half: room_beside(s) })
+        s += 0.5
     }
     let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let hint = bxr.ui.Text.new(mut w, kit, HINT, bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.027, align: .Center, color: 0xffe2d0 })
+    // Both are laid out now, so that changing between them later allocates nothing.
+    hint.set(mut w, HINT_HANDS)
+    hint.set(mut w, HINT)
     hint.show(mut w, false)
     Game {
-        cells, vessel, places, stage: Stage {}, tracker: bxr.input.Tracker.new(), pointer, teleport
-        turned: false, hint, hinted: 0.0, dress, skin
+        cells, vessel, places, stage: Stage {}, tracker: bxr.input.Tracker.new(), pointer, loco
+        hint, hinted: 0.0, hint_bare: false, dress, skin
         mode: bxr.abi.MODE_FLAT, blend: 0, bpm: CALM, beat: 0.55, age: 0.0
         awake: [0.0; 2], aimed: [math.Vec3.ZERO; 2], flung: 0, page_z: 0.0
     }
 }
 
-const HINT: str = "Point to part the cells. Press to scatter them.\nPress on a ringed disc to go there."
+const HINT: str = "Point to part the cells. Press to scatter them.\nWalk with the left stick, or press on a ringed disc."
+const HINT_HANDS: str = "Point to part the cells. Pinch to scatter them.\nSwing your arms to run, or pinch at a ringed disc."
+
+/// How far to each side of the middle there is room for a head. By the valve that is inside its open leaves.
+pub fn room_beside(s: f32) -> f32 {
+    let c = centre(s)
+    // Across the way they walk, which isn't straight to the side where the artery bends.
+    let on = centre(s + 0.25).sub(centre(s - 0.25))
+    let across = math.Vec3.new(on.z, 0.0, -on.x).normalize_or_zero()
+    let half: f32 = 0.4
+    while half < 3.4 {
+        let next = half + 0.1
+        let tight = false
+        for side in [-next, next] { if outside(c.add(across.scale(side))) > -0.6 { tight = true } }
+        if tight { break }
+        half = next
+    }
+    let by_valve = 0.9 + 3.0 * std.f32.smoothstep(1.4, 3.4, (s - VALVE).abs())
+    std.f32.min(half, by_valve)
+}
 
 /// Changes between the page, a headset and a real room.
 priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
@@ -183,6 +211,7 @@ priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.mode == bxr.abi.MODE_VR {
         if from_page { g.places.at = nearest_stop(g.page_z) }
         w.rig.pos = stop(g.places.at)
+        g.places.here = true
         g.hinted = 0.0
     }
     g.places.set_on(mut w, f.mode == bxr.abi.MODE_VR)
@@ -237,32 +266,34 @@ priv fn thump(mut w: bxr.World, was: f32, now: f32, stage: Stage, eye: math.Vec3
     }
 }
 
-/// Standing, turning and moving between the discs.
+/// Walking, running, turning, and going from disc to disc.
 priv fn Game.travel(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
-    let rig = w.rig
-    let push = hands[1].stick.x
-    if push.abs() < 0.4 { g.turned = false }
-    if push.abs() > 0.7 && !g.turned && g.teleport.aiming() is .None {
-        g.turned = true
-        rig.turn_about(f.head.pos, std.f32.copysign(std.f32.PI / 6.0, -push))
-    }
+    let moved = g.loco.step(mut w, g.tracker, f)
     let gone: Option<u64> = .None
-    if g.teleport.update(mut w, mut rig, hands, [false; 2], f.head, f.dt) is .Some(p) { gone = .Some(nearest_stop(p.z)) }
-    w.rig = rig
+    if moved.landed is .Some(p) { gone = .Some(nearest_stop(p.z)) }
+    g.pointer.mute = g.loco.busy
     for r in g.pointer.update(mut w, hands, f.head.pos) {
-        if r.clicked is .Some(id) && id.to_u64() != g.places.at {
+        if r.clicked is .Some(id) && !(id.to_u64() == g.places.at && g.places.here) {
             gone = .Some(id.to_u64())
             w.rig.stand(f.head, stop(id.to_u64()), bxr.input.heading(f.head))
             w.sound(bxr.abi.SND_WHOOSH, r.point, 0.3, 0.8)
         }
     }
     if gone is .Some(i) {
-        g.places.stand(mut w, i)
+        g.places.stand(mut w, i, true)
         g.hinted = 100.0
+    } else if moved.sliding {
+        g.places.pass(mut w, f.head.pos)
+        g.hinted += f.dt * 4.0
     }
     // The hint stands at the edge of the disc, nearer than cells come, until it has been read or used.
     g.hinted += f.dt
     if g.hinted > 14.0 { g.hint.show(mut w, false); return }
+    let bare = g.tracker.hands[0].source == .Hand || g.tracker.hands[1].source == .Hand
+    if bare != g.hint_bare {
+        g.hint_bare = bare
+        g.hint.set(mut w, if bare { HINT_HANDS } else { HINT })
+    }
     let at = stop(g.places.at)
     g.hint.place(mut w, bxr.input.Pose { pos: at.add(math.Vec3.new(0.0, 1.16, -0.84)), rot: math.Quat.from_rotation_x(-0.46) })
 }
@@ -292,7 +323,8 @@ priv fn Game.reach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bx
             let speed = back.mul_vec3(a.linear_vel).scale(k)
             out[h + 2] = Push { at: palm, wide: if k == 1.0 { 0.42 } else { 2.4 }, force: 34.0, drag: speed.scale(5.0) }
         }
-        let on_disc = f.mode == bxr.abi.MODE_VR && g.pointer.busy(h.to_u32())
+        // A hand that is closing to land isn't pressing.
+        let on_disc = f.mode == bxr.abi.MODE_VR && (g.pointer.busy(h.to_u32()) || g.loco.busy[h])
         if a.select.down && !on_disc {
             let near: f32 = if f.mode == bxr.abi.MODE_AR { 0.0 } else { 1.2 }
             let n = g.cells.burst(from, dir, near, long + near, if k == 1.0 { 1.7 } else { 3.0 }, if page { 9.0 } else { 5.0 })
