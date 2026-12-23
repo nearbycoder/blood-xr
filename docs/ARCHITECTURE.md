@@ -336,7 +336,7 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
 - **Your worlds.** The menu asks for [people's own worlds](WORLDS.md) with `EVENT_NAVIGATE` and an address
   that starts with `#worlds/`, and `host/worlds/menu.js` answers with `bxr_restore` under `@worlds`: how many
   there are, up to six names, and which of them have a picture. The pictures go to the renderer as one
-  texture, `TEX_OVERLAY`, which the host keeps when the world's own textures go. Names are only ever drawn.
+  texture, `TEX_CARDS`, which the host keeps when the world's own textures go. Names are only ever drawn.
 - **Words stay sharp.** While it is open `app.reading` is true, which holds foveation to one step at any
   level of picture. The agent's panel sets `app.reading` for itself, and neither undoes the other.
 - **Out of the way.** `WANT_MENU_RIGHT` puts the drop on the right hand, for a world with something on
