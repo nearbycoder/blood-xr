@@ -254,7 +254,7 @@ A step is one use of a tool, with a plain name such as "Changed the world", a fe
 
 **Show** has three settings: **Only answers**, **Steps**, and **Everything**, which adds how the inside of each step begins. Each browser remembers its own.
 
-The live server keeps the last 1,000 lines, with up to 8 MB of what was inside the steps. It writes them to `~/.blood-xr/live/conversations`, readable only by you, up to 1 MB for each app and project and without the pictures. **New conversation** empties that file.
+The live server keeps the last 1,000 lines, with up to 8 MB of what was inside the steps. It writes them to `~/.blood-xr/live/conversations`, readable only by you, up to 1 MB for each app and project and without the pictures. **New conversation** deletes that file.
 
 ### Where the panel stands
 
