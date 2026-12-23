@@ -1,15 +1,24 @@
 // Chrome with an emulated headset. `flat` runs on the real GPU; `multiview` uses a software GPU that
-// supports OVR_multiview2, so that path can be tested off-headset.
+// supports OVR_multiview2, so that path can be tested off-headset. With BXR_GPU=software in the
+// environment everything runs on that software GPU, which is how a machine without a GPU does it.
 import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 import { serve } from '../../tools/serve.mjs';
 
 const iwer = readFileSync(new URL('../../node_modules/iwer/build/iwer.min.js', import.meta.url), 'utf8');
 
+const everywhere = process.env.BXR_GPU === 'software';
+const SOFTWARE = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+
+/** Chrome's arguments for this machine. */
+export const chromeArgs = ({ multiview = false } = {}) => [
+  '--enable-unsafe-webgpu',
+  ...(multiview || everywhere ? SOFTWARE : []),
+];
+
 export async function open(path, { headset = false, multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
   const { server, port } = await serve();
-  const args = ['--enable-unsafe-webgpu', ...(multiview ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : [])];
-  const browser = await chromium.launch({ channel: 'chrome', headless: true, args });
+  const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
   const page = await browser.newPage({ viewport });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));

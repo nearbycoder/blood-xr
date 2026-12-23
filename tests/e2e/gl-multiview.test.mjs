@@ -65,7 +65,7 @@ for (const reversed of [false, true]) {
     assert.equal(seen.capabilities.multiview, true);
     assert.equal(seen.waiting, 0, 'the first frame waits for no shader');
     assert.equal(seen.init.textureType, 'texture-array');
-    assert.equal(seen.init.depthFormat, 0);
+    assert.equal(seen.init.depthFormat, 0x81a6, 'the headset brings its own depth');
     assert.equal(seen.init.scaleFactor, 1.2);
     assert.equal(seen.foveation, 0.25);
     assert.equal(seen.stats.draws, seen.flatStats.draws, 'one set of draws for both eyes');
@@ -110,8 +110,8 @@ test('OCULUS_multiview is preferred, with MSAA, and depth is dropped at the end 
   assert.deepEqual(seen.gl, []);
   assert.deepEqual(errors, []);
   assert.equal(seen.msaa, 4);
-  assert.deepEqual(seen.first, [['depth', 4, 2], ['color', 4, 2], ['color', 4, 2], ['invalidate', true]]);
-  assert.deepEqual(seen.second, [['color', 4, 2], ['invalidate', true]]);
+  assert.deepEqual(seen.first, [['color', 4, 2], ['color', 4, 2], ['depth', 4, 2], ['invalidate', true]]);
+  assert.deepEqual(seen.second, [['color', 4, 2], ['depth', 4, 2], ['invalidate', true]]);
   assert.equal(seen.targets, 1, 'one target for the whole frame');
 });
 
@@ -166,7 +166,34 @@ test('scale and samples change mid-session, once the browser switches layers', a
   assert.deepEqual(errors, []);
 });
 
-test('older browsers: a layer that needs depth, layers that fail, and no layers at all', async (t) => {
+test('a headset that refuses to draw both eyes at once gets them one by one', async (t) => {
+  const { page } = await scene(t);
+  const seen = await page.evaluate(async (size) => {
+    const x = await fixture.showcase(renderer, {});
+    const headset = fixture.fakeHeadset(gl, { width: size, height: size });
+    await renderer.bindSession(headset.session);
+    const real = gl.getError.bind(gl);
+    let asked = 0;
+    gl.getError = () => { asked++; return renderer.capabilities.multiview ? gl.INVALID_FRAMEBUFFER_OPERATION : real(); };
+    const first = stereo(x, headset);
+    const before = renderer.capabilities.multiview;
+    for (let i = 0; i < 4; i++) { stereo(x, headset); await fixture.nextFrame(); }
+    renderer.begin(x);
+    renderer.drawXR(x, null, headset.pose);
+    const out = { before, after: renderer.capabilities.multiview, asked, freed: first.destroyed, draws: renderer.stats.draws };
+    gl.getError = real;
+    const [left, right] = [0.25, 0.75].map((at) => fixture.pixel(gl, size * at, size * 0.8));
+    return { ...out, painted: left[2] > 80 && right[2] > 80, gl: fixture.glErrors(gl) };
+  }, SIZE);
+  assert.equal(seen.before, true);
+  assert.equal(seen.after, false);
+  assert.equal(seen.asked, 1, 'asked once, not every frame');
+  assert.equal(seen.freed, true);
+  assert.ok(seen.draws > 0 && seen.painted, 'both eyes are painted');
+  assert.deepEqual(seen.gl, []);
+});
+
+test('older browsers: layers that fail, and no layers at all', async (t) => {
   const { page, errors } = await scene(t);
   const seen = await page.evaluate(async (size) => {
     const x = await fixture.showcase(renderer, {});
@@ -183,7 +210,6 @@ test('older browsers: a layer that needs depth, layers that fail, and no layers 
       renderer.unbindSession();
     };
     const make = (options) => fixture.fakeHeadset(gl, { width: size, height: size, ...options });
-    await run('needsDepth', make({ needsDepth: true }));
     await run('broken', make({ broken: true }));
     const old = make({});
     old.session.enabledFeatures = ['local-floor'];
@@ -198,9 +224,9 @@ test('older browsers: a layer that needs depth, layers that fail, and no layers 
   }, SIZE);
   for (const [name, result] of Object.entries(seen)) {
     assert.deepEqual(result.gl, [], name);
-    assert.equal(result.multiview, name === 'needsDepth', name);
-    assert.equal(result.draws, name === 'needsDepth' ? 19 : 38, name);
-    if (name !== 'needsDepth') assert.ok(result.painted && !result.foveation, name);
+    assert.equal(result.multiview, false, name);
+    assert.equal(result.draws, 38, name);
+    assert.ok(result.painted && !result.foveation, name);
   }
   assert.deepEqual(errors, []);
 });

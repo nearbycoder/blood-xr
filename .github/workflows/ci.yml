@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Pages are published from finished runs on main, so those are never cut short.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          # The only thing worth caching. Blood downloads in seconds, compiles everything in a few
+          # more, and its standard library is kept by file times that a cache would round.
+          cache: npm
+      - name: Install Blood and the WebAssembly linker
+        run: |
+          .github/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-19 lld-19
+          # Blood writes LLVM 19 instructions, and the clang that comes with Ubuntu 24.04 is 18.
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+          /usr/lib/llvm-19/bin/wasm-ld --version
+          google-chrome --version
+      - run: npm ci
+      # A runner has no GPU. Chrome draws on the processor instead, which covers WebGL2; the WebGPU
+      # suites are listed as skipped, with the reason, and have to be run on a computer with a GPU.
+      - name: Every suite
+        run: node tools/test.mjs --software-gpu
+      - name: Keep the logs and pictures of a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs
+          path: |
+            dist/test-logs
+            dist/shots
+          retention-days: 7
+
+  speed:
+    # Both builds run on the same machine in turns, so a slow runner doesn't matter.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install Blood and the WebAssembly linker
+        run: |
+          .github/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-19 lld-19
+          # Blood writes LLVM 19 instructions, and the clang that comes with Ubuntu 24.04 is 18.
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+      - name: Compare with the branch this will join
+        shell: bash # for pipefail
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          status=0
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          node tools/perf.mjs hello --base "$BASE" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          node tools/perf.mjs bench-world --desk 10000,1 --base "$BASE" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $status

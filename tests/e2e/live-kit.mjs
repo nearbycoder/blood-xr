@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { chromeArgs } from './browser.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const iwer = readFileSync(join(root, 'node_modules/iwer/build/iwer.min.js'), 'utf8');
@@ -59,7 +60,7 @@ export async function startAgent(dir, args = [], { era = '2026-07-28', port = 0 
 }
 
 export async function openBrowser({ headset = false, ...context } = {}) {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs() });
   const tab = await browser.newContext({ viewport: { width: 1280, height: 720 }, ...context });
   await tab.addInitScript(() => {
     Object.defineProperty(window, 'app', { get: () => document.querySelector('blood-xr')?.app, configurable: true });
