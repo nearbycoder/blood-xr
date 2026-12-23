@@ -35,7 +35,14 @@ export class PiAgent {
     if (!commands.some((c) => c.name === 'blood-xr-asks')) throw new AgentFault('tools', 'It did not load the extension that asks before it acts, so nothing was sent to it.');
     if (!state.model) throw new AgentFault('signed_out', '');
     this.#session = state.sessionId;
-    return { session: this.#session, resumed };
+    const { models = [] } = await this.#request('get_available_models').catch(() => ({}));
+    const id = (m) => (m.provider ? `${m.provider}/${m.id}` : m.id);
+    const list = models.map((m) => ({
+      id: id(m), name: String(m.name ?? m.id), about: String(m.provider ?? ''), older: false,
+      efforts: m.reasoning ? Object.entries({ off: 'off', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', ...m.thinkingLevelMap }).filter(([, v]) => v !== null).map(([k]) => k) : [],
+    }));
+    const now = id(state.model);
+    return { session: this.#session, resumed, models: [...list.filter((m) => m.id === now), ...list.filter((m) => m.id !== now)], model: now, effort: state.thinkingLevel ?? effort ?? '' };
   }
 
   #request(type, fields = {}, seconds = 60) {

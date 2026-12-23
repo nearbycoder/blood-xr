@@ -3,7 +3,7 @@ import { AgentFault, Child, Rpc, agentEnv, kindOf, unsupported } from './process
 import { CLIENT } from './client.mjs';
 
 export class CodexAgent {
-  #ctx; #child; #rpc; #thread = null; #early = []; #turn = null; #items = new Map();
+  #ctx; #child; #rpc; #thread = null; #models = []; #early = []; #turn = null; #items = new Map();
 
   constructor(ctx) { this.#ctx = ctx; }
 
@@ -17,21 +17,36 @@ export class CodexAgent {
       this.#rpc.notify('initialized');
       const { account, requiresOpenaiAuth } = await this.#rpc.request('account/read', { refreshToken: false }, 30);
       if (!account && requiresOpenaiAuth) throw new AgentFault('signed_out', '');
+      this.#models = await this.#list();
       const settings = {
         cwd, approvalPolicy: 'untrusted', approvalsReviewer: 'user', sandbox: 'read-only', developerInstructions: instructions, ...(model ? { model } : {}),
         config: { mcp_servers: { 'blood-xr': { ...door.command, default_tools_approval_mode: 'approve', required: true } } },
       };
       if (resume) {
         try {
-          const { thread } = await this.#rpc.request('thread/resume', { threadId: resume, excludeTurns: true, ...settings }, 60);
-          this.#opened(thread.id);
-          return { session: thread.id, resumed: true };
+          const was = await this.#rpc.request('thread/resume', { threadId: resume, excludeTurns: true, ...settings }, 60);
+          this.#opened(was.thread.id);
+          return { session: was.thread.id, resumed: true, ...this.#using(was) };
         } catch (e) { if (child.exited) throw e; }
       }
-      const { thread } = await this.#rpc.request('thread/start', { ...settings, serviceName: CLIENT.name }, 60);
-      this.#opened(thread.id);
-      return { session: thread.id, resumed: false };
+      const made = await this.#rpc.request('thread/start', { ...settings, serviceName: CLIENT.name }, 60);
+      this.#opened(made.thread.id);
+      return { session: made.thread.id, resumed: false, ...this.#using(made) };
     } catch (e) { throw e.kind && e.kind !== 'crashed' ? e : child.exited ? crashed(child) : new AgentFault(kindOf(e.message), e.message); }
+  }
+
+  async #list() {
+    // Older versions can't say, and work without.
+    const { data = [] } = await this.#rpc.request('model/list', {}, 30).catch(() => ({}));
+    const list = data.filter((m) => !m.hidden).map((m) => ({
+      id: m.id, name: String(m.displayName ?? m.id).replaceAll('-', ' ').replace(/^GPT /, 'GPT-'), about: String(m.description ?? ''), older: false,
+      efforts: (m.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort), first: m.isDefault === true,
+    }));
+    return [...list.filter((m) => m.first), ...list.filter((m) => !m.first)];
+  }
+
+  #using({ model, reasoningEffort }) {
+    return { models: this.#models, model: model ?? this.#ctx.model ?? '', effort: this.#ctx.effort ?? reasoningEffort ?? '' };
   }
 
   #opened(thread) {
