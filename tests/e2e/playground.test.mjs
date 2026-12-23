@@ -183,3 +183,28 @@ test('in a headset the right hand holds a toy blaster in a race, and its grip fi
   assert.match(await ask(page, 'things', {}), /the blaster hit \d+ times/);
   assert.deepEqual(errors, []);
 });
+
+test('a detailed model is given physics and driven', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  const edit = (request) => page.evaluate((r) => JSON.parse(window.app.x.command(JSON.stringify(r))), request);
+  const wheel = { use: 'wheel', axis: 'x', at: [0.8, 0.34, 1.3], copies: [2, 0, 0, -2.6], mirror: true, moves: 'spin' };
+  const made = await edit({ op: 'model', name: 'red one', position: [0, 0, -6], parts: { hull: { box: [1.7, 0.5, 4.1], at: [0, 0.55, 0], look: 'red car paint' }, cabin: { box: [1.3, 0.45, 1.7], at: [0, 1, -0.2], look: 'tinted glass' }, wheel } });
+  assert.equal(made.ok, true, made.error);
+  await page.waitForFunction(() => window.app.x.command('{"op":"get","entity":"red one"}').match(/"triangles":[1-9]/));
+  assert.match(await ask(page, 'build', { wear: 'red one', ride: true }), /^Built "red one".*They sit in it now/);
+  const place = async () => (await edit({ op: 'get', entity: 'red one' })).position;
+  await page.waitForTimeout(1500);
+  const from = await place();
+  await page.keyboard.down('w');
+  await page.waitForTimeout(2500);
+  await page.keyboard.up('w');
+  await page.waitForTimeout(300);
+  const to = await place();
+  await shot(page, 'model');
+  assert.ok(Math.hypot(to[0] - from[0], to[2] - from[2]) > 15, `it went from ${from} to ${to}`);
+  assert.match(await ask(page, 'build', { wear: 'blue one' }), /no model called "blue one"/);
+  assert.match(await ask(page, 'world', { remove: 'red one' }), /still stands there/);
+  assert.match(await ask(page, 'things', {}), /Nothing yet/);
+  assert.deepEqual(errors, []);
+});

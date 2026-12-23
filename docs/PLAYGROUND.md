@@ -71,6 +71,18 @@ Tarmac, kerb, grass and gravel hold differently. From 20 m/s the simulated car s
 
 `"model": "name"` gives a part the look of a mesh, and the part's own shape stays what collides. The name is either any mesh of the world that has one (`w.name_mesh`), or a look of several meshes and materials added with `yard.kit.add_model`. See [hopper.blood](../demos/playground/hopper.blood).
 
+## Driving a detailed model
+
+A model made with `world_edit` ([MODELS.md](MODELS.md)) is only to be looked at. `build` gives it physics:
+
+```json
+{"wear": "sports car", "ride": true}
+```
+
+The hull is measured from its meshes, and so are its wheels, if they move and are called "wheel". A part called "steering wheel", "handlebars", "rotor", "propeller" or "wing" moves along, and an empty one called "seat" says where the driver's hips are. `drive`, `speed` and `mass` are optional; without them its name, its wheels and its size decide. A dragon flies.
+
+The model stays its maker's. Take the thing away with `world` and the model stands there as before; despawn the model and the thing goes too. After changing the shape of a model, send `wear` again.
+
 ## Using it elsewhere
 
 `bxr.craft` is a package. Any world can have a yard:

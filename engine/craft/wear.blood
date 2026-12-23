@@ -1,0 +1,411 @@
+/// A thing may wear a detailed model: an entity with a name, its parts below it, and its moving parts
+/// as children called "NAME/wheel front left", "NAME/steering wheel" or "NAME/seat". The physics is
+/// that of a blueprint measured from the model's own meshes, and the model is carried along with it.
+/// A model's front faces +z and a thing's -z, so the model stands turned halfway round in it.
+namespace bxr.craft
+
+@derive(Copy, Eq)
+enum Moves { Wheel, Helm, Bars, Blades, Wing }
+
+/// A part of the model that moves by itself.
+@derive(Copy)
+struct Mover {
+    e: bxr.Entity
+    does: Moves
+    /// The wheel of the blueprint that it is drawn for.
+    part: u64
+    /// Its turn when it was taken over, and what it turns about in the model's frame.
+    rest: math.Quat
+    axis: math.Vec3
+    side: f32
+}
+
+struct Wear {
+    root: Option<bxr.Entity> = .None
+    movers: Vec<Mover> = []
+    scale: f32 = 1.0
+    /// Seconds without the model.
+    lost: f32 = 0.0
+    turned: f32 = 0.0
+    /// How high it stood before.
+    foot: f32 = 0.0
+}
+
+/// What [`measure`] found: a blueprint, where the model stands as a thing, and what to know about it.
+pub struct Measured { pub text: str, pub at: math.Vec3, pub facing: f32, pub notes: Vec<str> }
+
+/// How its owner wants it, where that isn't left to its shape.
+pub struct Wanted { pub drive: str = "", pub speed: f32 = 0.0, pub mass: f32 = 0.0 }
+
+@derive(Copy)
+priv struct Spot { pos: math.Vec3, rot: math.Quat, scale: math.Vec3 }
+
+@derive(Copy)
+priv struct Box3 { low: math.Vec3, high: math.Vec3 }
+
+priv const NO_BOX: Box3 = Box3 { low: math.Vec3 { x: 1.0e6, y: 1.0e6, z: 1.0e6 }, high: math.Vec3 { x: -1.0e6, y: -1.0e6, z: -1.0e6 } }
+
+/// Where an entity is in the frame of `root`, times the root's scale: metres from its origin.
+priv fn below(w: bxr.World, root: bxr.Entity, e: bxr.Entity) -> Spot {
+    let s = Spot { pos: math.Vec3.ZERO, rot: math.Quat.IDENTITY, scale: math.Vec3.ONE }
+    let at = e
+    for _ in 0..12u64 {
+        if at == root { break }
+        let r = w.rot(at)
+        let k = w.scale(at)
+        s = Spot { pos: w.pos(at).add(turn(r, k.mul(s.pos))), rot: r.mul(s.rot), scale: k.mul(s.scale) }
+        let .Some(up) = w.parent_of(at) else { break }
+        at = up
+    }
+    let k = w.scale(root)
+    Spot { pos: k.mul(s.pos), rot: s.rot, scale: k.mul(s.scale) }
+}
+
+/// The soft shadow that a model brings along lies flat on the ground. A thing throws its own.
+priv fn is_shadow(w: bxr.World, e: bxr.Entity, high: f32) -> bool {
+    (w.material_at(w.material_of(e)).flags & bxr.abi.MATF_BLEND) != 0 && high < 0.03
+}
+
+/// The child of `root` that holds `e`, or `e` itself.
+priv fn branch(w: bxr.World, root: bxr.Entity, e: bxr.Entity) -> Option<bxr.Entity> {
+    let at = e
+    for _ in 0..12u64 {
+        let .Some(up) = w.parent_of(at) else { return .None }
+        if up == root { return .Some(at) }
+        at = up
+    }
+    .None
+}
+
+/// What a child of the model is called after the model's own name.
+priv fn leaf(w: bxr.World, e: bxr.Entity, title: str) -> str {
+    let n = w.name(e)
+    if n.len() <= title.len() + 1 || !n.starts_with("$title/") { return "" }
+    let own = n[title.len() + 1..n.len()]
+    std.text.ascii_lower_str(own.clone())
+}
+
+priv fn role_of(leaf: str) -> Option<Moves> {
+    if leaf.contains("steering") { return .Some(.Helm) }
+    if leaf.contains("handlebar") || leaf.contains("fork") { return .Some(.Bars) }
+    if leaf.contains("wheel") || leaf.contains("tyre") || leaf.contains("tire") { return .Some(.Wheel) }
+    if leaf.contains("rotor") || leaf.contains("propeller") || leaf.contains("blades") || leaf.contains("screw") || leaf.contains("fan") { return .Some(.Blades) }
+    if leaf.contains("wing") { return .Some(.Wing) }
+    .None
+}
+
+/// The box round all that a mover shows, in its own frame, before its scale.
+priv fn bounds_below(w: bxr.World, top: bxr.Entity) -> Box3 {
+    let b = NO_BOX
+    let k = w.scale(top)
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let inside = e == top
+        if !inside { if w.parent_of(e) is .Some(up) { inside = up == top } }
+        if !inside { continue }
+        let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+        if hi.x <= lo.x { continue }
+        let s = if e == top { Spot { pos: math.Vec3.ZERO, rot: math.Quat.IDENTITY, scale: math.Vec3.ONE } } else { Spot { pos: w.pos(e), rot: w.rot(e), scale: w.scale(e) } }
+        for c in 0..8u64 {
+            let p = s.pos.add(turn(s.rot, s.scale.mul(math.Vec3.new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }))))
+            b.low = b.low.min(k.mul(p))
+            b.high = b.high.max(k.mul(p))
+        }
+    }
+    b
+}
+
+/// What a wheel, a blade or a steering wheel turns about: the way it is thinnest, in the model's frame.
+/// Also half its width across, and its thickness.
+priv fn axle(b: Box3, rot: math.Quat) -> (math.Vec3, f32, f32) {
+    let s = b.high.sub(b.low)
+    if s.y <= s.x * 1.05 && s.y <= s.z * 1.05 { return (turn(rot, math.Vec3.Y), 0.5 * std.f32.max(s.x, s.z), s.y) }
+    if s.x <= s.z { (turn(rot, math.Vec3.X), 0.5 * std.f32.max(s.y, s.z), s.x) } else { (turn(rot, math.Vec3.Z), 0.5 * std.f32.max(s.x, s.y), s.z) }
+}
+
+const CUTS: u64 = 9
+
+/// The outline of a mesh where planes across the model cut it.
+priv fn slice(w: bxr.World, id: bxr.MeshId, s: Spot, planes: [f32; 9], mut cut: [Box3; 9]) {
+    let info: [u32; 8] = [0u32; 8]
+    w.mesh_info(id.raw, mut info)
+    let verts: Vec<f32> = Vec.filled(info[0].to_u64() * bxr.abi.VERTEX_STRIDE, 0.0)
+    let faces: Vec<u32> = Vec.filled(info[1].to_u64(), 0)
+    w.copy_mesh(id.raw, mut verts, mut faces)
+    let at: Vec<math.Vec3> = []
+    at.reserve(info[0].to_u64())
+    for i in 0..info[0].to_u64() {
+        let v = i * bxr.abi.VERTEX_STRIDE
+        at.push(s.pos.add(turn(s.rot, s.scale.mul(math.Vec3.new(verts[v], verts[v + 1], verts[v + 2])))))
+    }
+    for f in 0..faces.len() / 3 {
+        for k in 0..3u64 {
+            let a = at[faces[f * 3 + k].to_u64()]
+            let b = at[faces[f * 3 + (k + 1) % 3].to_u64()]
+            let from = std.f32.min(a.z, b.z)
+            let to = std.f32.max(a.z, b.z)
+            for p in 0..CUTS {
+                if planes[p] < from || planes[p] > to || to - from < 0.000001 { continue }
+                let q = a.lerp(b, (planes[p] - a.z) / (b.z - a.z))
+                cut[p].low = cut[p].low.min(q)
+                cut[p].high = cut[p].high.max(q)
+            }
+        }
+    }
+}
+
+/// Turns a named model into a blueprint: a hull along its outline, its wheels and its seats.
+pub fn measure(w: bxr.World, title: str, want: Wanted) -> Measured fails { Wrong } {
+    let .Some(root) = w.find(title) else { fail Wrong { text: "There is no model called \"$title\". Make it with world_edit first, or give its exact name." } }
+    let whole = NO_BOX
+    let wheels: Vec<(str, math.Vec3, f32, f32)> = []
+    let seats: Vec<math.Vec3> = []
+    let first: Option<math.Vec3> = .None
+    let helm: Option<math.Vec3> = .None
+    let solid: Vec<(bxr.MeshId, Spot)> = []
+    let blades = false
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let .Some(top) = branch(w, root, e) else { continue }
+        let name = leaf(w, top, title)
+        let role = role_of(name)
+        if e == top && name != "" {
+            let s = below(w, root, e)
+            if name == "seat" || name == "driver seat" { first = .Some(s.pos) } else if name.contains("seat") { seats.push(s.pos) }
+            if role == .Some(.Helm) { helm = .Some(s.pos) }
+            if role == .Some(.Blades) { blades = true }
+            if role == .Some(.Wheel) {
+                let b = bounds_below(w, e)
+                if b.high.x > b.low.x {
+                    let k = w.scale(root).x
+                    let (_, r, wide) = axle(b, s.rot)
+                    wheels.push((name, s.pos, r * k, wide * k))
+                }
+            }
+        }
+        if role == .Some(.Wheel) || role == .Some(.Blades) || role == .Some(.Wing) { continue }
+        let id = w.mesh_of(e)
+        let (lo, hi) = w.mesh_bounds(id)
+        if hi.x <= lo.x { continue }
+        let s = below(w, root, e)
+        let b = NO_BOX
+        for c in 0..8u64 {
+            let p = s.pos.add(turn(s.rot, s.scale.mul(math.Vec3.new(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }))))
+            b.low = b.low.min(p)
+            b.high = b.high.max(p)
+        }
+        if is_shadow(w, e, b.high.y) { continue }
+        whole.low = whole.low.min(b.low)
+        whole.high = whole.high.max(b.high)
+        solid.push((id, s))
+    }
+    if solid.is_empty() { fail Wrong { text: "\"$title\" has nothing to see yet. If it was only just sent, ask once more in a moment." } }
+    let notes: Vec<str> = []
+    let size = whole.high.sub(whole.low)
+    let drive = if want.drive != "" { want.drive.clone() } else { guess(std.text.ascii_lower_str(title), wheels.len(), blades) }
+
+    let planes: [f32; 9] = [0.0f32; 9]
+    let cut: [Box3; 9] = [NO_BOX; 9]
+    // From the nose to the tail, a little inside of both.
+    for p in 0..CUTS { planes[p] = whole.high.z - size.z * (0.015 + 0.97 * p.to_f32() / (CUTS - 1).to_f32()) }
+    for m in solid { slice(w, m.0, m.1, planes, mut cut) }
+    let low = whole.low.y
+    let wheel: f32 = 0.0
+    for q in wheels { wheel = std.f32.max(wheel, q.2) }
+    let rolls = drive == "car" || drive == "bike"
+    let floor = if rolls { std.f32.max(if wheel > 0.0 { wheel * 0.6 } else { 0.2 }, low) } else { low }
+
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_str("name", title)
+    o.field_str("wear", title)
+    if drive != "none" { o.field_str("drive", drive) }
+    if want.speed > 0.0 { o.field_f32("speed", want.speed) } else if drive == "car" { o.field_f32("speed", 200.0) } else if drive == "bike" { o.field_f32("speed", 180.0) }
+    let kg = if want.mass > 0.0 { want.mass } else { size.x * size.y * size.z * (if drive == "car" { 125.0 } else if drive == "bike" { 110.0 } else if drive == "tank" { 700.0 } else { 60.0 }) }
+    o.field_f32("mass", std.f32.round(std.f32.max(kg, 0.1) * 10.0) / 10.0)
+    o.key("parts")
+    o.begin_array()
+    o.begin_object()
+    o.field_str("name", "body")
+    o.key("hull")
+    o.begin_array()
+    for p in 0..CUTS {
+        let c = cut[p]
+        if c.high.x <= c.low.x { continue }
+        let foot = std.f32.max(c.low.y, floor)
+        numbers(mut o, [-planes[p], std.f32.max(c.high.x - c.low.x, 0.04), std.f32.max(c.high.y - foot, 0.04), 0.5 * (std.f32.max(c.high.y, foot + 0.04) + foot)])
+    }
+    o.end_array()
+    o.end_object()
+    for q in wheels {
+        o.begin_object()
+        o.field_str("name", q.0)
+        o.key("wheel")
+        numbers(mut o, [q.2, q.3])
+        o.key("at")
+        numbers(mut o, [-q.1.x, q.1.y, -q.1.z])
+        o.end_object()
+    }
+    if rolls && wheels.is_empty() {
+        notes.push("It has no part that moves and is called \"wheel\", so it rolls on wheels nobody sees. Give its wheels \"moves\":\"spin\" and build it again.")
+        for k in 0..(if drive == "bike" { 2u64 } else { 4u64 }) {
+            o.begin_object()
+            o.field_str("name", "hidden wheel ${k + 1}")
+            o.key("wheel")
+            numbers(mut o, [0.33, 0.2])
+            o.key("at")
+            numbers(mut o, [if drive == "bike" { 0.0 } else { size.x * (if k % 2 == 0 { -0.4 } else { 0.4 }) }, low + 0.33, (if drive == "bike" && k == 0 || drive != "bike" && k < 2 { -whole.high.z + size.z * 0.2 } else { -whole.low.z - size.z * 0.2 })])
+            o.end_object()
+        }
+    }
+    // The driver's place comes first, as that is where someone who gets in sits down.
+    let places: Vec<math.Vec3> = []
+    if first is .Some(p) { places.push(p) }
+    for p in seats { places.push(p) }
+    if places.is_empty() { places.push(sit(helm, cut, planes, drive == "car")) }
+    for k in 0..places.len() {
+        o.begin_object()
+        o.field_str("name", "place ${k + 1}")
+        o.key("seat")
+        o.bool(true)
+        o.key("at")
+        numbers(mut o, [-places[k].x, places[k].y, -places[k].z])
+        o.end_object()
+    }
+    o.end_array()
+    o.end_object()
+    let ahead = w.rot(root).mul_vec3(math.Vec3.Z)
+    Measured { text: o.finish(), at: w.pos(root), facing: std.f32.atan2(-ahead.x, -ahead.z), notes }
+}
+
+priv fn numbers(mut o: std.json.Writer, of: [f32]) {
+    o.begin_array()
+    for v in of { o.f32(std.f32.round(v * 1000.0) / 1000.0) }
+    o.end_array()
+}
+
+/// What drives it, by its name, its blades and its wheels.
+priv fn guess(name: str, wheels: u64, blades: bool) -> str {
+    for (word, drive) in [("helicopter", "helicopter"), ("chopper", "helicopter"), ("drone", "helicopter"), ("plane", "plane"), ("jet", "plane"), ("glider", "plane"), ("boat", "boat"), ("ship", "boat"), ("yacht", "boat"), ("canoe", "boat"), ("hover", "hover"), ("tank", "tank"), ("dragon", "fly"), ("spaceship", "fly"), ("ufo", "fly"), ("carpet", "fly")] {
+        if name.contains(word) && !(word == "ship" && name.contains("space")) { return drive.clone() }
+    }
+    if wheels >= 3 { "car" } else if wheels == 2 { "bike" } else if blades { "helicopter" } else { "none" }
+}
+
+/// The hips of a driver, where the model has no seat of its own: behind the steering wheel, or on top
+/// of its middle.
+priv fn sit(helm: Option<math.Vec3>, cut: [Box3; 9], planes: [f32; 9], inside: bool) -> math.Vec3 {
+    if helm is .Some(h) { return math.Vec3.new(h.x, h.y - 0.36, h.z - 0.52) }
+    let mid = cut[4]
+    let top = if mid.high.x > mid.low.x { mid.high.y } else { cut[3].high.y }
+    if inside { math.Vec3.new(0.0, std.f32.max(top - 0.85, 0.2), planes[4]) } else { math.Vec3.new(0.0, top + 0.05, planes[4]) }
+}
+
+// ── Carrying it along ──────────────────────────────────────────────────────────────────────────
+
+/// Turns what moves back to how it was found.
+priv fn Thing.settle_movers(mut t: Thing, mut w: bxr.World) {
+    for m in t.wear.movers { if w.alive(m.e) { w.set_rot(m.e, m.rest) } }
+    t.wear.movers.clear()
+}
+
+/// Finds the model and what moves on it.
+priv fn Thing.take_on(mut t: Thing, mut w: bxr.World) {
+    t.settle_movers(mut w)
+    t.wear.root = w.find(t.plan.wear)
+    let .Some(root) = t.wear.root else { return }
+    if t.wear.turned == 0.0 { t.wear.foot = w.pos(root).y }
+    t.wear.scale = std.f32.max(w.scale(root).x, 0.001)
+    let title = t.plan.wear.clone()
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        if w.parent_of(e) != .Some(root) { continue }
+        let name = leaf(w, e, title)
+        let (_, hi) = w.mesh_bounds(w.mesh_of(e))
+        if name == "" { if is_shadow(w, e, hi.y) { w.set_shown(e, false) }; continue }
+        let .Some(does) = role_of(name) else { continue }
+        let b = bounds_below(w, e)
+        let rest = w.rot(e)
+        let (axis, _, _) = axle(b, rest)
+        let part = NOWHERE
+        for k in 0..t.plan.parts.len() { if t.plan.parts[k].kind == .Wheel && t.plan.parts[k].name == name { part = k; break } }
+        if does == .Wheel && part == NOWHERE { continue }
+        if does == .Wheel && axis.x < 0.0 { axis = axis.neg() }
+        // A steering wheel is turned as its driver sees it, who sits behind it.
+        if does == .Helm && axis.z > 0.0 { axis = axis.neg() }
+        t.wear.movers.push(Mover { e, does, part, rest, axis, side: if w.pos(e).x < 0.0 { -1.0 } else { 1.0 } })
+    }
+}
+
+/// Puts the model where its thing is. False once the model has been gone for good.
+fn Thing.carry_model(mut t: Thing, mut w: bxr.World, dt: f32) -> bool {
+    let there = false
+    if t.wear.root is .Some(r) { if w.alive(r) { there = true; for m in t.wear.movers { if !w.alive(m.e) { there = false; break } } } }
+    if !there { t.take_on(mut w) }
+    let .Some(root) = t.wear.root else {
+        t.wear.lost += dt
+        // On a new visit the models come a little later than the things that wear them.
+        return t.wear.lost < (if t.wear.turned > 0.0 { 1.0 } else { 30.0 })
+    }
+    t.wear.lost = 0.0
+    let half = math.Quat.from_rotation_y(std.f32.PI)
+    w.set_pos(root, t.pos)
+    w.set_rot(root, t.rot.mul(half))
+    t.wear.turned += dt * (0.02 + t.engine * t.engine)
+    let beat = t.wear.turned
+    for m in t.wear.movers {
+        match m.does {
+            .Wheel => {
+                let (p, _) = t.shown_place(m.part)
+                let angle: f32 = 0.0
+                for r in t.rims { if r.part.to_u64() == m.part { angle = r.angle; break } }
+                w.set_pos(m.e, math.Vec3.new(-p.x, p.y, -p.z).scale(1.0 / t.wear.scale))
+                w.set_rot(m.e, math.Quat.from_rotation_y(angle).mul(math.Quat.from_axis_angle(m.axis, t.turns[m.part])).mul(m.rest))
+            }
+            .Helm => w.set_rot(m.e, math.Quat.from_axis_angle(m.axis, -t.steer * 1.5).mul(m.rest))
+            .Bars => w.set_rot(m.e, math.Quat.from_rotation_y(-t.steer * 0.5).mul(m.rest))
+            .Blades => w.set_rot(m.e, math.Quat.from_axis_angle(m.axis, wrap(beat * 24.0)).mul(m.rest))
+            .Wing => {
+                // Only what flies by itself beats its wings.
+                let lift = if t.plan.drive == .Fly { 0.12 + 0.5 * std.f32.sin(wrap(beat * (5.0 + 3.0 * std.f32.max(t.lift, 0.0)))) } else { 0.0 }
+                w.set_rot(m.e, math.Quat.from_rotation_z(lift * m.side).mul(m.rest))
+            }
+        }
+    }
+    true
+}
+
+priv fn wrap(a: f32) -> f32 { a - std.f32.floor(a / std.f32.TAU) * std.f32.TAU }
+
+/// How far the top of a worn model is above the eyes of whoever sits in it, or 0 for other things.
+pub fn Yard.headroom(y: Yard, i: u64, seat: u64) -> f32 {
+    let t = y.things[i]
+    if t.plan.wear == "" || t.seats.is_empty() || t.plan.parts[0].rows.is_empty() { return 0.0 }
+    let at = t.plan.parts[t.seats[seat % t.seats.len()].to_u64()].pos
+    let body = t.plan.parts[0]
+    let best = std.f32.INFINITY
+    let top: f32 = 0.0
+    for k in 0..body.rows.len() / body.wide {
+        let r = body.row(k)
+        if (r[0] - at.z).abs() < best { best = (r[0] - at.z).abs(); top = r[3] + 0.5 * r[2] }
+    }
+    top - at.y - EYES.y
+}
+
+/// Lets go of a model, which stays standing under where it was.
+fn Thing.take_off(mut t: Thing, mut w: bxr.World) {
+    t.settle_movers(mut w)
+    let .Some(root) = t.wear.root else { return }
+    t.wear.root = .None
+    if !w.alive(root) { return }
+    let at = w.pos(root)
+    let ahead = w.rot(root).mul_vec3(math.Vec3.Z)
+    w.set_pos(root, math.Vec3.new(at.x, t.wear.foot, at.z))
+    w.set_rot(root, math.Quat.from_rotation_y(std.f32.atan2(ahead.x, ahead.z)))
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        if w.parent_of(e) != .Some(root) || leaf(w, e, t.plan.wear) != "" { continue }
+        let (_, hi) = w.mesh_bounds(w.mesh_of(e))
+        if is_shadow(w, e, hi.y) { w.set_shown(e, true) }
+    }
+}
