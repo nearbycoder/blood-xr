@@ -278,9 +278,12 @@ test('in a headset a stick walks round the drawing, and a bare hand teleports wi
   await stick('left', 0, -1);
   await page.waitForTimeout(1700);
   await stick('left', 0, 0);
-  // A third of the way round, at 2 radians a second.
+  // Round to face the drawing again.
   await stick('right', -1, 0);
-  await page.waitForTimeout(1050);
+  await page.waitForFunction(([at, turn]) => {
+    const [x, y, z, w] = window.app.x.input.slice(at + 3, at + 7);
+    return Math.atan2(2 * (w * y + x * z), 1 - 2 * (x * x + y * y)) > turn;
+  }, [abi.IN_HEAD, 1.9]);
   await stick('right', 0, 0);
   await page.waitForTimeout(6000);
   await page.screenshot({ path: 'dist/shots/capillary-vr-round.png' });

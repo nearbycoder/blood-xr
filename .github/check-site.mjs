@@ -109,6 +109,7 @@ export function checkSite(folder) {
     const { size } = statSync(file);
     bytesInAll += size;
     if (/(^|\/)\.(?!well-known\/|nojekyll$)/.test(relative(folder, file))) found.push('is hidden, so it was probably not meant to be published');
+    if (/\.(gguf|mtv|mlmodelc|onnx|safetensors)(\.|\/|$)|(^|\/)(speak\.py|voices\.json)$/.test(relative(folder, file))) found.push('belongs to the voices, whose licence and place are on a developer\'s computer');
     if (size > LARGEST) found.push(`is ${Math.round(size / 1e6)} MB`);
     if (/^(sitemap.*\.xml|robots\.txt)$/.test(entry.name)) {
       for (const [, url] of readFileSync(file, 'utf8').matchAll(/(?:<loc>|^sitemap:)\s*([^<\s]+)/gim)) found.push(...checkAddress('address', url));

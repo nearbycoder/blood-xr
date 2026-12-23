@@ -1,15 +1,18 @@
-/// The first place in Blood XR: a site you walk through. A court with four doors to rooms and four
-/// arches to other experiences, a map of itself to press, and light that was worked out beforehand.
+/// The first place in Blood XR: a site you walk through. A long hall at dusk with a pool and a tree in
+/// it, doors to four rooms, arches to every other experience, a map of itself to press, and light that
+/// was worked out beforehand.
 ///
 /// | File | |
 /// |---|---|
 /// | `plan` | Where everything is, and how to get there |
-/// | `shell` | The walls, and their places on the light map |
+/// | `worlds` | The experiences behind the arches: add yours here |
+/// | `shell`, `stone` | The walls, their places on the light map, and what they are made of |
+/// | `light`, `water`, `tree`, `title` | The window and the sun, the pool, the tree, the name |
 /// | `sight`, `stage` | Which rooms can be seen, and hiding the rest |
 /// | `travel` | Moving around, on a page and in a headset |
 /// | `model` | The building as a map |
 /// | `parts`, `counter`, `pot`, `lamps` | What is in each room |
-/// | `minis`, `tree` | The small worlds, and the tree |
+/// | `minis` | The small worlds |
 ///
 /// To make a site of your own, start with `plan` and one room.
 namespace atrium
@@ -28,8 +31,8 @@ const PANELS: u64 = 7
 
 pub const TOOLS: str = r#"[{
     "name": "go_to",
-    "description": "Take the visitor to a room: court, engine, frame, workshop or headsets. On a page they walk there; in a headset the view goes dark for a moment.",
-    "params": {"type": "object", "properties": {"room": {"type": "string", "enum": ["court", "engine", "frame", "workshop", "headsets"]}}, "required": ["room"]}
+    "description": "Take the visitor to a room: court, engine, frame, workshop or headsets. On a page they walk there; in a headset the view goes dark for a moment. Or give x and z in metres, and yaw in radians with 0 facing the great window, to stand in an exact place.",
+    "params": {"type": "object", "properties": {"room": {"type": "string", "enum": ["court", "engine", "frame", "workshop", "headsets"]}, "x": {"type": "number"}, "z": {"type": "number"}, "yaw": {"type": "number"}}}
 }, {
     "name": "shape_vase",
     "description": "Change the vase in the workshop. Every number runs from 0 to 1; twist is straight at 0.5. Leave out what should stay.",
@@ -78,6 +81,9 @@ pub struct Game {
     beams: Vec<bxr.interact.Beam>
     look: bxr.interact.Look
     marker: bxr.Entity
+    roofs: Vec<bxr.Entity>
+    pool: Pool
+    light: Light
     tree: Tree
     pub minis: Minis
     pub map: Model
@@ -87,7 +93,8 @@ pub struct Game {
     lamps: Lamps
     pub pot: Pot
     board: bxr.Entity
-    rail: bxr.Entity
+    /// The stone and the brass of the parapet along the bottom of a page.
+    rail: [bxr.Entity; 2]
     /// Under the shop's, the frame room's and the guide's panels.
     posts: [bxr.Entity; 3]
     grabber: bxr.interact.Grabber
@@ -115,57 +122,93 @@ pub struct Game {
 
 const MOVE_HANDS: str = "Swing your arms to run. Or point with your thumb up, and close your hand to jump there. Turn an open palm to your face for a list of rooms."
 
-const RED: u32 = 0x8f1c12
 const CREAM: u32 = 0xfbead0
 
 pub fn setup(mut w: bxr.World) -> Game {
     w.env = bxr.Env {
-        sun_dir: math.Vec3.new(-0.42, -0.76, -0.50)
-        sun_color: math.Vec3.new(3.4, 2.7, 1.9)
-        sky_top: math.Vec3.new(0.10, 0.34, 1.15)
-        sky_horizon: math.Vec3.new(1.0, 1.15, 1.5)
-        sky_ground: math.Vec3.new(0.55, 0.42, 0.32)
+        sun_dir: SUN
+        sun_color: math.Vec3.new(3.4, 1.9, 0.95)
+        sky_top: math.Vec3.new(0.05, 0.07, 0.22)
+        sky_horizon: math.Vec3.new(0.52, 0.44, 0.66)
+        sky_ground: math.Vec3.new(0.10, 0.030, 0.022)
+        rooms: mirrors()
     }
-    // Meshes 0 to 8, in this order, are what bake.mjs reads.
-    let atlas = Atlas {}
-    let drafts: Vec<Shell> = [court_shell(mut atlas)]
-    for z in 1..ZONES { drafts.push(room_shell(mut atlas, z)) }
-    drafts.push(roof_shell(mut atlas))
-    atlas.pack()
-    let meshes: Vec<bxr.MeshId> = []
-    for s in move drafts { meshes.push(w.mesh(s.finish(atlas))) }
+    // The first of these meshes, in this order, are what bake.mjs reads: seven stones for each room, seven
+    // for each ceiling, then what glows.
+    let hall = Atlas { grain: HALL_GRAIN }
+    let rest = Atlas { grain: ROOM_GRAIN }
+    let drafts: Vec<Shell> = [court_shell(mut hall)]
+    for z in 1..ZONES { drafts.push(room_shell(mut rest, z)) }
+    drafts.push(vault_shell(mut hall))
+    for z in 1..ZONES { drafts.push(ceiling_shell(mut rest, z)) }
+    hall.pack()
+    rest.pack()
+    let shells: Vec<Vec<bxr.MeshId>> = []
+    for s in move drafts {
+        let court = shells.len() % ZONES == 0
+        shells.push(s.finish(mut w, if court { hall } else { rest }))
+    }
+    let pane = w.mesh(pane_mesh())
+    let bowl = w.mesh(bowl_mesh())
     let trunk = w.mesh(trunk_mesh())
-    let leaf = w.mesh(leaf_mesh())
-    let fruit = w.mesh(bxr.geo.icosphere(1.0, 1))
-    let light = w.material(bxr.Material {
-        shade: bxr.abi.SHADE_UNLIT, texture: w.load_texture("light.webp"), color: math.Vec3.splat(5.0)
-    })
-    let stage = Stage {}
-    for z in 0..ZONES {
-        let shell = w.spawn(meshes[z], light, math.Vec3.ZERO)
-        w.set_name(shell, zone_name(z))
-        stage.add(z, shell)
-    }
-    // One mesh for all the ceilings, so it belongs to the court, which is nearly always in sight.
-    let roof = w.spawn(meshes[5], light, math.Vec3.ZERO)
-    w.set_name(roof, "roof")
-    let tree = Tree.new(mut w, mut stage, trunk, leaf, fruit)
 
-    let kit = bxr.ui.Kit.new(mut w, walnut())
+    let court_picture = w.load_texture("court.webp")
+    let rooms_picture = w.load_texture("rooms.webp")
+    let stage = Stage {}
+    let roofs: Vec<bxr.Entity> = []
+    let paints: Vec<[bxr.MaterialId; 7]> = []
+    for z in 0..ZONES {
+        paints.push(stones(mut w, z, if z == COURT { court_picture } else { rooms_picture }))
+        for tone in 0..TONES {
+            for over in [0u64, ZONES] {
+                let mesh = shells[z + over][tone]
+                let info: [u32; 4] = [0; 4]
+                w.mesh_info(mesh.raw, mut info)
+                if info[1] == 0 { continue }
+                let e = w.spawn(mesh, paints[z][tone], math.Vec3.ZERO)
+                w.set_name(e, "${zone_name(z)} ${tone_name(tone)}${if over > 0 { " above" } else { "" }}")
+                stage.add(z, e)
+                if over > 0 { roofs.push(e) }
+            }
+        }
+    }
+    let pool = Pool.new(mut w, mut stage, court_picture)
+    let light = Light.new(mut w, mut stage, pane, bowl, court_picture)
+    let bark = bxr.Material { color: math.Vec3.new(0.030, 0.015, 0.012), roughness: 0.75 }
+    let leafy = bxr.Material {
+        shade: bxr.abi.SHADE_THIN, texture: court_picture, color: math.Vec3.new(0.78, 0.024, 0.018)
+        params: math.Vec4.new(0.9, 0.62, 0.5, 1.0), flags: bxr.abi.MATF_TWO_SIDED
+    }
+    let bark_there = w.material(bark)
+    let leafy_there = w.material(leafy)
+    // As much of them as the water gives back.
+    bark.flags = bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED
+    bark.opacity = 0.62
+    bark.layer = 2
+    leafy.flags |= bxr.abi.MATF_BLEND
+    leafy.opacity = 0.50
+    leafy.layer = 3
+    let tree = Tree.new(mut w, mut stage, trunk, bark_there, w.material(bark), leafy_there, w.material(leafy))
+    let metal = gilt(mut w)
+    let title = w.spawn(w.mesh(title_mesh()), metal, TITLE_AT)
+    w.set_name(title, "title")
+    stage.add(COURT, title)
+
+    let kit = bxr.ui.Kit.new(mut w, tablet())
     let look = bxr.interact.Look.new(mut w)
     look.idle = 0xffd0_e0ff
     look.active = 0xff20_40ff
     let travel = Travel.new(mut w, look)
-    let shells = [meshes[0], meshes[1], meshes[2], meshes[3], meshes[4]]
     let pin = w.mesh(pin_mesh())
     let red = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(1.3, 0.05, 0.03) })
-    let map = Model.new(mut w, kit, shells, light, pin, red, map_pose(), MAP_SCALE, true)
-    let plan = Model.new(mut w, kit, shells, light, pin, red, plan_pose(), PLAN_SCALE, false)
-    let minis = Minis.new(mut w)
-    sign_court(mut w, mut stage, kit)
-    let parts = Parts.new(mut w, mut stage, kit)
-    let counter = Counter.new(mut w, mut stage, kit, look.stroke)
-    let lamps = Lamps.new(mut w, mut stage, kit)
+    let map = Model.new(mut w, shells, paints, kit, pin, red, map_pose(), MAP_SCALE, true)
+    let plan = Model.new(mut w, shells, paints, kit, pin, red, plan_pose(), PLAN_SCALE, false)
+    let minis = Minis.new(mut w, court_picture, paints[COURT][BRASS])
+    let brass = kit.lettered(inlay(mut w))
+    sign_court(mut w, mut stage, brass)
+    let parts = Parts.new(mut w, mut stage, kit, brass, metal, rooms_picture)
+    let counter = Counter.new(mut w, mut stage, kit, brass, metal, look.stroke)
+    let lamps = Lamps.new(mut w, mut stage, kit, brass, metal)
 
     // ── Panels ─────────────────────────────────────────────────────────────────────────────────
     let near = sized(kit, 0.0195, 0.052)
@@ -187,7 +230,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     menu.build(mut w, far)
     menu.show(mut w, false)
 
-    let (pot, shop) = make_pot(mut w, mut stage, kit, near)
+    let (pot, shop) = make_pot(mut w, mut stage, kit, brass, near)
 
     let count = bxr.ui.Panel.new(sized(kit, 0.025, 0.064), bxr.ui.PanelStyle { width: 0.70, padding: 0.030, gap: 0.016 })
     let skip_rooms = count.toggle("Skip rooms out of sight", true)
@@ -224,20 +267,24 @@ pub fn setup(mut w: bxr.World) -> Game {
     w.set_shown(marker, false)
 
     // The board that carries the model on a real table.
-    let wood = w.material(bxr.Material { color: math.Vec3.new(0.030, 0.011, 0.006), roughness: 0.6 })
-    let board = w.spawn(w.mesh(bxr.geo.rounded_box(BOARD, 0.012)), wood, math.Vec3.ZERO)
+    let wood = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_STONE, texture: court_picture, color: math.Vec3.new(0.085, 0.006, 0.006), emissive: math.Vec3.new(0.20, 0.085, 0.06)
+        roughness: 0.22, params: math.Vec4.new(0.9, 0.0, 0.0, 1.0)
+    })
+    let board = w.spawn(w.mesh(loose(bxr.geo.rounded_box(BOARD, 0.012))), wood, math.Vec3.ZERO)
     w.set_shown(board, false)
     w.set_name(board, "table board")
     w.set_name(marker, "floor marker")
-    // The rail along the bottom of a page, and what panels stand on.
-    let beam = w.mesh(bxr.geo.rounded_box(math.Vec3.ONE, 0.04))
-    let rail = w.spawn(beam, wood, math.Vec3.ZERO)
-    let posts = [w.spawn(beam, wood, math.Vec3.ZERO), w.spawn(beam, wood, math.Vec3.ZERO), w.spawn(beam, wood, math.Vec3.ZERO)]
-    for e in [rail, posts[0], posts[1], posts[2]] {
+    // The parapet along the bottom of a page, and what panels stand on.
+    let (stone, line) = ledge()
+    let beam = w.mesh(loose(bxr.geo.rounded_box(math.Vec3.ONE, 0.04)))
+    let rail = [w.spawn(w.mesh(loose(stone)), wood, math.Vec3.ZERO), w.spawn(w.mesh(line), metal, math.Vec3.ZERO)]
+    let posts = [w.spawn(beam, metal, math.Vec3.ZERO), w.spawn(beam, metal, math.Vec3.ZERO), w.spawn(beam, metal, math.Vec3.ZERO)]
+    for e in [rail[0], rail[1], posts[0], posts[1], posts[2]] {
         w.set_shown(e, false)
         w.set_pickable(e, false)
     }
-    w.set_name(rail, "rail")
+    w.set_name(rail[0], "parapet")
     let grabber = bxr.interact.Grabber.new(mut w, look)
     grabber.pull = false
     grabber.add(w, bxr.interact.Grabbable {
@@ -245,7 +292,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     })
     let captions: Vec<bxr.ui.Text> = []
     for i in 0..ARCHES {
-        captions.push(bxr.ui.Text.new(mut w, kit, world_name(i), far, bxr.ui.TextStyle { size: 0.0165, align: .Center, anchor: .Top }))
+        captions.push(bxr.ui.Text.new(mut w, kit, PLACES[i].name, far, bxr.ui.TextStyle { size: 0.0165, align: .Center, anchor: .Top }))
         captions[i].show(mut w, false)
     }
 
@@ -254,7 +301,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let g = Game {
         tracker: bxr.input.Tracker.new(), travel, stage, panels: [bar, menu, shop, count, music, guide, hints]
         uses: [Use {}; 2], beams: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)]
-        look, marker, tree, minis, map, plan, parts, counter, lamps, pot, board, rail, posts, grabber, captions
+        look, marker, roofs, pool, light, tree, minis, map, plan, parts, counter, lamps, pot, board, rail, posts, grabber, captions
         bar_rooms, menu_rooms, menu_walk, skip_rooms, stones, play, guide_title, guide_body, hint
         playing: false, hint_for: 0, mode: 99, placed: 0, leaving: .None, left_for: 0.0, frames: 0
     }
@@ -265,12 +312,13 @@ pub fn setup(mut w: bxr.World) -> Game {
 /// Where the frame room's panel stands, beside the plan.
 priv fn count_pose() -> bxr.input.Pose { in_room(FRAME, math.Vec3.new(0.80, 1.15, -2.0), -0.5) }
 
-/// Everything that is pressed is dark wood with brass in it, so that it belongs to the building.
-priv fn walnut() -> bxr.ui.Theme {
+/// Everything that is pressed is a tablet of black stone with a brass edge, so that it belongs to the
+/// building.
+priv fn tablet() -> bxr.ui.Theme {
     bxr.ui.Theme {
-        surface: 0x2b1610, rim: 0x6b4326, ink: 0xf7e8cf, muted: 0xc9ab86, raised: 0x4a2819, hover: 0x7a4526
-        edge: 0x150906, edge_hover: 0xe9ab4c, track: 0x8a6038, fill: 0xd9912f, thumb: 0xf6c667, thumb_on: 0xfff0c8
-        primary: 0xa81d14, primary_hover: 0xc62a1e, primary_edge: 0x4a0a06, on_primary: 0xfff1dc
+        surface: 0x1c0a0a, rim: 0x7d5427, ink: 0xf8dfb0, muted: 0xc7a57a, raised: 0x120708, hover: 0x5e1512
+        edge: 0x8a5d2b, edge_hover: 0xffc866, track: 0x8a6038, fill: 0xb3231a, thumb: 0xf6c667, thumb_on: 0xfff0c8
+        primary: 0x8e1712, primary_hover: 0xb3241b, primary_edge: 0xd29a4a, on_primary: 0xffecc8
     }
 }
 
@@ -290,13 +338,13 @@ priv fn sized(kit: bxr.ui.Kit, body: f32, control: f32) -> bxr.ui.Kit {
     k
 }
 
-const MAP_SCALE: f32 = 0.0475
+const MAP_SCALE: f32 = 0.0295
 const BAR_W: f32 = 0.42
 /// The board under the model in AR.
-const BOARD: math.Vec3 = math.Vec3 { x: 0.86, y: 0.024, z: 0.74 }
+const BOARD: math.Vec3 = math.Vec3 { x: 0.90, y: 0.024, z: 0.88 }
 /// Half the width of the view, one metre away, under which a page counts as held upright.
 const NARROW: f32 = 0.6
-const TABLE_SCALE: f32 = 0.031
+const TABLE_SCALE: f32 = 0.0235
 
 priv fn map_pose() -> bxr.input.Pose {
     bxr.input.Pose { pos: math.Vec3.new(MAP_AT.x, MAP_AT.y + 0.006, MAP_AT.z), rot: math.Quat.IDENTITY }
@@ -311,26 +359,28 @@ priv fn pin_mesh() -> bxr.geo.Mesh {
     bxr.geo.lathe(line, 14)
 }
 
+/// Over each arch and each door, what is behind it.
 priv fn sign_court(mut w: bxr.World, mut s: Stage, kit: bxr.ui.Kit) {
-    let wall = -COURT_Z + 0.012
-    let _ = s.write(mut w, kit, COURT, "Blood XR", math.Vec3.new(0.0, 4.14, wall), 0.0, bxr.ui.TextStyle {
-        size: 0.46, color: CREAM, align: .Center
-    })
     let _ = s.write(
-        mut w, kit, COURT, "3D games and sites that run in a headset's browser",
-        math.Vec3.new(0.0, 3.74, wall), 0.0, bxr.ui.TextStyle { size: 0.2, color: 0xecc9a2, align: .Center },
+        mut w, kit, COURT, "Games and sites for a headset's browser", math.Vec3.new(0.0, 3.92, COURT_S + RECESS - 0.012), std.f32.PI,
+        bxr.ui.TextStyle { size: 0.150, color: 0xffffff, align: .Center },
     )
     for i in 0..ARCHES {
-        let _ = s.write(mut w, kit, COURT, world_name(i), math.Vec3.new(arch_x(i), 3.28, wall), 0.0, bxr.ui.TextStyle {
-            size: 0.17, color: CREAM, align: .Center
-        })
+        let open = PLACES[i].folder != ""
+        let at = arch_pose(i).point(math.Vec3.new(0.0, ARCH_SPRING + ARCH_HALF + (if open { 0.27 } else { 0.31 }), 0.012))
+        if PLACES[i].name != "" {
+            let _ = s.write(mut w, kit, COURT, PLACES[i].name, at, arch_yaw(i), bxr.ui.TextStyle { size: 0.17, color: 0xffffff, align: .Center })
+        }
+        if open { continue }
+        let under = arch_pose(i).point(math.Vec3.new(0.0, ARCH_SPRING + ARCH_HALF + (if PLACES[i].name != "" { 0.17 } else { 0.27 }), 0.012))
+        let _ = s.write(mut w, kit, COURT, "Coming soon", under, arch_yaw(i), bxr.ui.TextStyle { size: 0.085, color: 0xffffff, align: .Center })
     }
     for z in 1..ZONES {
         let _ = s.write(mut w, kit, COURT, zone_name(z), door_top(z), room_yaw(z), bxr.ui.TextStyle {
-            size: 0.22, color: RED, align: .Center
+            size: 0.20, color: 0xffffff, align: .Center
         })
-        let _ = s.write(mut w, kit, z, "Court", math.Vec3.new(0.0, 2.9, -0.012), std.f32.PI, bxr.ui.TextStyle {
-            size: 0.17, color: RED, align: .Center
+        let _ = s.write(mut w, kit, z, "Court", math.Vec3.new(0.0, 2.96, -0.012), std.f32.PI, bxr.ui.TextStyle {
+            size: 0.16, color: 0xffffff, align: .Center
         })
     }
 }
@@ -341,7 +391,7 @@ priv fn door_top(zone: u64) -> math.Vec3 { room_pose(zone).point(math.Vec3.new(0
 /// What the guide says about a room when the building is a model on a table.
 fn zone_says(zone: u64) -> str {
     match zone {
-        0 => "The way in. The four small worlds in front are other experiences: press one to go there."
+        0 => "The way in. The small worlds in front are other experiences: press one to go there."
         1 => "Blood XR runs one experience on Quest 3, Quest 2 and Android XR headsets. It compiles to one WebAssembly module."
         2 => "The engine skips what you can't see, and draws everything that shares a mesh and a material at once."
         3 => "In VR, or on a page, there is a vase here for you to shape."
@@ -374,7 +424,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.stage.show(mut w, zones)
     // A doorway counts as the room behind it.
     let feet = f.head.pos
-    if feet.x.abs() > COURT_X - 0.1 { feet.x += if feet.x > 0.0 { 0.5 } else { -0.5 } }
+    if feet.x.abs() > COURT_X - 0.1 && feet.z > 0.5 { feet.x += if feet.x > 0.0 { 0.5 } else { -0.5 } }
+    if feet.z < COURT_N + 0.1 { feet.z -= 0.5 }
     let here = zone_at(feet)
     g.minis.show(mut w, zones[COURT] || real)
     g.arrange(mut w, f, zones, here)
@@ -398,19 +449,27 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         leapt = g.travel.headset(mut w, g.tracker, f, busy)
     }
     if !real && g.leaving is .None {
-        if arch_at(g.travel.at) is .Some(i) { g.leave(mut w, i) }
+        if arch_at(g.travel.at) is .Some(i) { if PLACES[i].folder != "" { g.leave(mut w, i) } }
     }
     g.go_through(mut w, f)
 
     // ── What moves ─────────────────────────────────────────────────────────────────────────────
     if zones[COURT] || real {
-        g.tree.update(mut w, f.time)
+        g.tree.look_from(mut w, f.head.pos)
+        g.tree.update(mut w, mut g.pool, f.time, f.dt)
+        if !real {
+            if beside_water(g.travel.at) is .Some(p) { g.pool.stir(mut w, 2, p, 0.70, 0.9) }
+            g.hear_heart(mut w, f)
+        }
+        g.pool.update(mut w, f.time, f.dt)
+        g.light.update(mut w, f.time)
         for i in 0..ARCHES {
             let on = g.on(Spot.World { i })
             g.minis.glow[i] = g.minis.glow[i] + ((if on { 1.0 } else { 0.0 }) - g.minis.glow[i]) * (1.0 - std.f32.exp(-f.dt * 9.0))
         }
         g.minis.update(mut w, f.time)
     }
+    g.light.carry(mut w, g.ember_at(f, actors, flat), f.dt)
     g.map.hover = NOWHERE
     for z in 0..ZONES { if g.on(Spot.Room { zone: z }) { g.map.hover = z } }
     g.map.update(mut w, f.head.pos, f.head.pos.mul(math.Vec3.new(1.0, 0.0, 1.0)), [1.0; 5], f.dt)
@@ -428,6 +487,40 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
 }
 
+/// Where the small light goes: to a hand in a headset, and on a page to what the pointer is over.
+priv fn Game.ember_at(g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], flat: bool) -> Option<math.Vec3> {
+    let a = actors[if flat { 1u64 } else { g.tracker.primary() }]
+    if !a.active || g.frames < 3 { return .None }
+    if !flat { return .Some(a.aim.point(math.Vec3.new(0.0, 0.06, -0.18))) }
+    // Until the pointer has moved there is nowhere it is.
+    if f.desktop.cursor.x == 0.0 && f.desktop.cursor.y == 0.0 { return .None }
+    let far = std.f32.clamp(g.uses[1].far - 0.55, 0.8, 7.0)
+    .Some(a.aim.pos.add(a.aim.forward().scale(far)).add(math.Vec3.new(0.0, 0.25, 0.0)))
+}
+
+/// The heart can be heard from near its arch.
+priv fn Game.hear_heart(g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let at = g.minis.at[home_of(HEART)].pos
+    let near = 1.0 - f.head.pos.distance(at) / 6.0
+    if near <= 0.0 { return }
+    // Once at each of its two sounds.
+    let was = std.f32.fract((f.time - f.dt) / BEAT_TIME)
+    let now = std.f32.fract(f.time / BEAT_TIME)
+    if was < 0.10 && now >= 0.10 { w.sound(bxr.abi.SND_BEAT, at, 0.55 * near, 0.62) }
+    if was < 0.32 && now >= 0.32 { w.sound(bxr.abi.SND_BEAT, at, 0.32 * near, 0.78) }
+}
+
+/// Where a ray meets the pool, if nothing is in front of it.
+priv fn on_water(from: math.Vec3, dir: math.Vec3, far: f32) -> Option<math.Vec3> {
+    if dir.y > -0.01 { return .None }
+    let down = (WATER_Y - from.y) / dir.y
+    let p = from.add(dir.scale(down))
+    // The pool's own block, which keeps people out, ends a little above the water.
+    let above = far + (RIM_H - WATER_Y + 0.02) / -dir.y
+    if down < 0.0 || down > above || down > 14.0 || !over_water(p) { return .None }
+    .Some(p)
+}
+
 /// True while either hand is on something.
 priv fn Game.on(g: Game, what: Spot) -> bool {
     g.uses[0].spot == what || g.uses[1].spot == what || g.uses[0].tip == what || g.uses[1].tip == what
@@ -442,7 +535,7 @@ priv fn Game.enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.panels[MENU].show(mut w, false)
     g.panels[GUIDE].show(mut w, real)
     g.panels[BAR].show(mut w, f.mode == bxr.abi.MODE_FLAT)
-    if w.find("roof") is .Some(roof) { w.set_shown(roof, !real) }
+    if real { for e in g.roofs { w.set_shown(e, false) } }
     w.set_shown(g.board, real)
     w.set_shown(g.marker, false)
     g.map.chosen = NOWHERE
@@ -451,7 +544,7 @@ priv fn Game.enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if real {
         g.panels[GUIDE].set_text(mut w, g.guide_title, "Blood XR")
         g.panels[GUIDE].set_text(mut w, g.guide_body, zone_says(NOWHERE))
-        w.set_color(g.board, if f.blend == bxr.abi.BLEND_ADDITIVE { bxr.rgba(0.12, 0.12, 0.12, 1.0) } else { bxr.rgba(1.0, 1.0, 1.0, 1.0) })
+        w.set_color(g.board, if f.blend == bxr.abi.BLEND_ADDITIVE { bxr.rgba(0.12, 0.12, 0.12, 1.0) } else { bxr.rgba(0.30, 0.24, 0.24, 1.0) })
         return
     }
     g.map.pose = map_pose()
@@ -492,7 +585,7 @@ priv fn Game.arrange(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, zones: [
     g.stand_on(mut w, g.posts[0], SHOP, floor, !narrow)
     g.stand_on(mut w, g.posts[1], COUNT, floor, !narrow)
     g.stand_on(mut w, g.posts[2], GUIDE, floor, true)
-    w.set_shown(g.rail, flat)
+    for e in g.rail { w.set_shown(e, flat) }
     if flat {
         // Along the bottom of the page, as wide as the page allows.
         let p = f.views[0].proj
@@ -503,9 +596,11 @@ priv fn Game.arrange(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, zones: [
         let low = -up * away + size.y * 0.5 + 0.002 * away / 0.4
         let pose = bxr.input.Pose { pos: f.head.point(math.Vec3.new(0.0, low, -away)), rot: f.head.rot }
         g.panels[BAR].place(pose)
-        w.set_pos(g.rail, f.head.point(math.Vec3.new(0.0, low - size.y * 0.24, -away - 0.022)))
-        w.set_rot(g.rail, f.head.rot)
-        w.set_scale(g.rail, math.Vec3.new(across * away * 2.3, size.y * 0.52, 0.03))
+        for e in g.rail {
+            w.set_pos(e, f.head.point(math.Vec3.new(0.0, low - size.y * 0.5, -away - 0.026)))
+            w.set_rot(e, f.head.rot)
+            w.set_scale(e, math.Vec3.splat(BAR_W))
+        }
         // On a page held upright, a room's panel sits above the bar like a sheet.
         let sheet: u64 = if here == WORKSHOP { SHOP } else if here == FRAME { COUNT } else { NOWHERE }
         g.travel.across = across
@@ -564,6 +659,12 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     match name {
         "go_to" => {
             let room = bxr.live.text_arg(args, "room") ?? ""
+            if bxr.live.number_arg(args, "x") is .Some(x) {
+                if g.mode == bxr.abi.MODE_AR { return "The building is a model on a table now, so there is nowhere to stand." }
+                let at = clear_of(g.travel.solids, math.Vec3.new(x, 0.0, bxr.live.number_arg(args, "z") ?? g.travel.at.z))
+                g.travel.put(at, bxr.live.number_arg(args, "yaw") ?? g.travel.yaw)
+                return "Standing at ${at.x}, ${at.z}."
+            }
             for z in 0..ZONES { if room == ROOMS[z] { g.visit(mut w, z); return "On the way to the $room." } }
             "\"room\" is one of court, engine, frame, workshop, headsets."
         }
@@ -628,11 +729,8 @@ priv fn Game.look_along(g: Game, from: math.Vec3, dir: math.Vec3, real: bool) ->
     }
     if real || dir.y > -0.01 { return (spot, far) }
     let down = -from.y / dir.y
-    if down < far + 0.01 && down < 12.0 {
-        let p = from.add(dir.scale(down))
-        for b in g.travel.floors {
-            if (p.x - b.center.x).abs() < b.half.x && (p.z - b.center.z).abs() < b.half.y { return (Spot.Floor, down) }
-        }
+    if down < far + 0.01 && down < 16.0 {
+        if is_floor(g.travel.floors, from.add(dir.scale(down))) { return (Spot.Floor, down) }
     }
     (spot, far)
 }
@@ -667,6 +765,14 @@ priv fn Game.use_hand(
         let poked = g.panels[i].poke_from(h, a.tip)
         if poked is .Some(v) { g.panel_event(mut w, i, v, h) }
     }
+    // The pool answers to being pointed at, pressed and touched.
+    if !real && spot is .Nothing {
+        if on_water(from, dir, far) is .Some(p) {
+            if flat { g.pool.stir(mut w, h, p, 0.55, 0.75) }
+            if a.select.down { g.pool.splash(mut w, p) }
+        }
+    }
+    if !flat && !real && a.tip.y < WATER_Y + 0.02 { g.pool.stir(mut w, h, math.Vec3.new(a.tip.x, WATER_Y, a.tip.z), 0.09, 0.8) }
     let turn: f32 = 0.0
     if a.select.down {
         u.down = spot
@@ -726,7 +832,7 @@ priv fn Game.use_hand(
 }
 
 /// Something was pressed and let go.
-priv fn Game.press(mut g: Game, mut w: bxr.World, spot: Spot, at: math.Vec3, h: u64, flat: bool, real: bool) {
+fn Game.press(mut g: Game, mut w: bxr.World, spot: Spot, at: math.Vec3, h: u64, flat: bool, real: bool) {
     let cues = bxr.interact.Cues {}
     match spot {
         .Room(zone) => {
@@ -782,6 +888,11 @@ const PATIENCE: f32 = 6.0
 
 priv fn Game.leave(mut g: Game, mut w: bxr.World, i: u64) {
     if !(g.leaving is .None) { return }
+    if PLACES[i].folder == "" {
+        // Nothing behind it yet.
+        w.sound(bxr.abi.SND_HOVER, g.minis.at[i].pos, 0.4, 0.5)
+        return
+    }
     g.leaving = .Some(i)
     g.left_for = 0.0
     g.travel.darken = true
@@ -792,7 +903,7 @@ priv fn Game.go_through(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let .Some(i) = g.leaving else { return }
     let before = g.left_for
     g.left_for += f.dt
-    if before < 0.25 && g.left_for >= 0.25 { w.navigate(world_url(i)) }
+    if before < 0.25 && g.left_for >= 0.25 { w.navigate("../${PLACES[i].folder}/") }
     // Still here: the page kept us, or the other experience didn't load.
     if g.left_for > PATIENCE {
         g.leaving = .None
@@ -822,19 +933,34 @@ priv fn Game.place_table(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, acto
         w.set_rot(g.board, math.Quat.from_rotation_y(turn))
     }
     let base = bxr.input.Pose { pos: w.pos(g.board), rot: w.rot(g.board) }
-    g.map.pose = bxr.input.Pose { pos: base.point(math.Vec3.new(0.0, BOARD.y * 0.5 + 0.002, -0.10)), rot: base.rot }
+    g.map.pose = bxr.input.Pose { pos: base.point(math.Vec3.new(0.0, BOARD.y * 0.5 + 0.002, -0.19)), rot: base.rot }
     g.map.scale = TABLE_SCALE
-    g.minis.size = 0.062
+    g.minis.size = 0.060
     for i in 0..ARCHES {
-        let at = math.Vec3.new((i.to_f32() - 1.5) * 0.2, 0.085, 0.235)
+        // Two rows along the front, the one behind higher: five, and then six.
+        let row: u64 = if i < 5 { 0 } else { 1 }
+        let column = if row == 0 { (i.to_f32() - 2.0) * 0.174 } else { (i.to_f32() - 7.5) * 0.150 }
+        let at = math.Vec3.new(column, if row == 0 { 0.178 } else { 0.092 }, if row == 0 { 0.215 } else { 0.345 })
         g.minis.at[i] = bxr.input.Pose { pos: base.point(at), rot: base.rot }
-        let under = base.point(math.Vec3.new(at.x, 0.036, at.z + 0.085))
+        let under = base.point(math.Vec3.new(at.x, at.y - 0.054, at.z + 0.040))
         g.captions[i].show(mut w, true)
         g.captions[i].set_color(mut w, if f.blend == bxr.abi.BLEND_ADDITIVE { 0xffffff } else { CREAM })
-        g.captions[i].place(mut w, bxr.input.Pose { pos: under, rot: base.rot.mul(math.Quat.from_rotation_x(-0.9)) })
+        g.captions[i].place(mut w, bxr.input.Pose { pos: under, rot: base.rot.mul(math.Quat.from_rotation_x(-0.5)) })
     }
     g.panels[GUIDE].place(bxr.input.Pose {
-        pos: base.point(math.Vec3.new(0.0, 0.40, -0.40)), rot: base.rot
+        pos: base.point(math.Vec3.new(0.0, 0.40, -0.44)), rot: base.rot
     })
     g.panels[GUIDE].face(f.head.pos)
+}
+
+priv fn tone_name(tone: u64) -> str {
+    match tone {
+        0 => "marble"
+        1 => "black stone"
+        2 => "bone"
+        3 => "plaster"
+        4 => "brass"
+        5 => "niches"
+        _ => "mouldings"
+    }
 }

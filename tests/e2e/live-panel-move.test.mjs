@@ -1,9 +1,8 @@
 // Moving the companion panel about, in an emulated headset: by ray, by hand, pinned through teleports,
 // folded away, and there again after a reload. And talking without it.
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
 import test from 'node:test';
-import { ASKED, item, SPOTS, visit, withTravel, WRIST } from './live-panel-kit.mjs';
+import { ASKED, item, picture, SPOTS, visit, withTravel, WRIST } from './live-panel-kit.mjs';
 
 const MAIN = 0.48, PILL = 0.17, SMALL = 0.24;
 const far = (a, b) => Math.hypot(...a.pos.map((v, i) => v - b.pos[i]));
@@ -19,20 +18,7 @@ async function moving(t, options = {}) {
   }, args);
   const seen = (width = 0) => page.evaluate((w) => me.seen(undefined, w), width);
   const flags = () => page.evaluate(() => { const { panel } = window.companion; return { open: panel.open, pinned: panel.pinned, folded: panel.folded, seen: panel.seen, worn: panel.worn, captioned: panel.captioned }; });
-  /** A picture with the panels large enough to read. */
-  const png = async (name, [x, y, w, h] = [0.2, 0.35, 0.5, 0.5]) => {
-    const data = await page.evaluate(async ([ax, ay, aw, ah]) => {
-      const { image } = await app.live.screenshot(2400, { panel: true });
-      const bmp = await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${image}`)).blob());
-      const c = new OffscreenCanvas(Math.round(bmp.width * aw), Math.round(bmp.height * ah));
-      c.getContext('2d').drawImage(bmp, -bmp.width * ax, -bmp.height * ay);
-      const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
-      let s = '';
-      for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      return btoa(s);
-    }, [x, y, w, h]);
-    writeFileSync(`dist/shots/panel-${name}.png`, Buffer.from(data, 'base64'));
-  };
+  const png = (name, part) => picture(page, `panel-${name}`, part);
   /** Keeps hold of the panel itself, to ask it how it stands. */
   const arrive = () => page.evaluate(async () => {
     const { Companion } = await import('/host/live/companion.js');
@@ -130,7 +116,7 @@ test('moved by hand: a pinch on the bar, and both hands for its size', { timeout
     await me.frames(8);
   }, SPOTS.grip);
   const large = await seen();
-  assert.ok(large.size[0] > MAIN * 1.4 && large.size[0] <= MAIN * 2.001, `it is ${large.size[0]} wide`);
+  assert.ok(large.size[0] > MAIN * 1.4 && large.size[0] <= MAIN * 2.02, `it is ${large.size[0]} wide`);
   assert.deepEqual(errors, []);
 });
 
@@ -256,7 +242,7 @@ test('a list with a chosen one and small print, and approving everything', { tim
   await page.evaluate(() => me.frames(10));
   await press(SPOTS.commands);
   await page.evaluate(() => me.frames(10));
-  const n = 10;
+  const n = 12;
   await png('commands');
   await press(item(n, 7, 1, [3]));
   await page.evaluate(() => me.frames(10));

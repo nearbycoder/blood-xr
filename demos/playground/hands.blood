@@ -1,0 +1,85 @@
+/// The player's own hands: what they look like, and how they use a panel.
+namespace playground
+
+const JOINTS: u64 = bxr.abi.JOINT_COUNT
+
+pub struct Hands {
+    /// The hand is pointing at a panel or touching it, so it shouldn't also grab what is behind.
+    pub busy: [bool; 2] = [false; 2]
+    beams: Vec<bxr.interact.Beam>
+    /// Left hand's joints, then the right's.
+    beads: Vec<bxr.Entity>
+    grips: Vec<bxr.Entity>
+}
+
+pub fn Hands.new(mut w: bxr.World, look: bxr.interact.Look, skin: bxr.MaterialId) -> Hands {
+    let bead = w.mesh(bxr.geo.icosphere(1.0, 1))
+    let grip = w.mesh(bxr.geo.capsule(0.017, 0.12, 12))
+    let beams: Vec<bxr.interact.Beam> = []
+    let beads: Vec<bxr.Entity> = []
+    let grips: Vec<bxr.Entity> = []
+    for _ in 0..2u64 {
+        beams.push(bxr.interact.Beam.new(mut w, look))
+        grips.push(hidden(mut w, grip, skin))
+        for _ in 0..JOINTS { beads.push(hidden(mut w, bead, skin)) }
+    }
+    Hands { beams, beads, grips }
+}
+
+priv fn hidden(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_shown(e, false)
+    e
+}
+
+/// Draws the hands in VR. In AR the real ones are in view, and a flat page has none.
+pub fn Hands.draw(h: Hands, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.input.Frame) {
+    for i in 0..2u64 {
+        let s = t.hands[i]
+        let seen = f.mode == bxr.abi.MODE_VR && s.live
+        w.set_shown(h.grips[i], seen && s.source == .Controller)
+        if s.source == .Controller {
+            // A capsule stands along Y; a grip's handle runs along its Z.
+            w.set_pos(h.grips[i], s.grip.pos)
+            w.set_rot(h.grips[i], s.grip.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+        }
+        let fingers = seen && s.source == .Hand && f.has_joints(i)
+        for j in 0..JOINTS {
+            let e = h.beads[i * JOINTS + j]
+            w.set_shown(e, fingers)
+            if fingers {
+                w.set_pos(e, f.joint_pos(i, j))
+                w.set_scale(e, math.Vec3.splat(f.joint_radius(i, j)))
+            }
+        }
+    }
+}
+
+/// Lets both hands point at a panel and poke it. Returns what they did, if anything. Call it before
+/// the grabber, and mute the grabber with `busy`.
+pub fn Hands.use_panel(
+    mut h: Hands, mut w: bxr.World, mut p: bxr.ui.Panel, actors: [bxr.interact.Actor; 2], eye: math.Vec3,
+) -> Option<bxr.ui.Event> {
+    let out: Option<bxr.ui.Event> = .None
+    for i in 0..2u64 {
+        let a = actors[i]
+        h.busy[i] = false
+        if !a.active { h.beams[i].hide(mut w); continue }
+        let from = a.aim.pos
+        let dir = a.aim.forward()
+        if p.pointer_from(i, from, dir, a.select.held) is .Some(e) { p.feedback(mut w, e, a.hand); out = .Some(e) }
+        if p.poke_from(i, a.tip) is .Some(e) { p.feedback(mut w, e, a.hand); out = .Some(e) }
+        if p.hit(from, dir) is .Some(away) {
+            h.busy[i] = true
+            if i == 1 { w.point_at(away) }
+            let to = from.add(dir.scale(away))
+            h.beams[i].show(mut w, eye, from.lerp(to, 0.05), to, dir.neg(), 0xffff_ffff, a.select.held)
+        } else {
+            h.beams[i].hide(mut w)
+        }
+    }
+    out
+}
+
+/// Puts the beams away while there is no panel to point at.
+fn Hands.rest(mut h: Hands, mut w: bxr.World) { for i in 0..2u64 { h.beams[i].hide(mut w) } }

@@ -1,0 +1,296 @@
+namespace bxr.fluid
+
+const STEP: f32 = 0.0138889
+
+/// A round bowl 24 cm across and 9 cm deep, with a steep wall.
+fn bowl() -> Shell {
+    Shell.new([
+        math.Vec2.new(0.0, 0.0), math.Vec2.new(0.09, 0.004), math.Vec2.new(0.112, 0.024), math.Vec2.new(0.122, 0.09)
+        math.Vec2.new(0.20, 0.10), math.Vec2.new(0.21, -0.05),
+    ], 0.0, false)
+}
+
+fn cup() -> Shell {
+    Shell.new([
+        math.Vec2.new(0.0, 0.007), math.Vec2.new(0.026, 0.008), math.Vec2.new(0.044, 0.018), math.Vec2.new(0.056, 0.034)
+        math.Vec2.new(0.061, 0.048), math.Vec2.new(0.063, 0.058),
+    ], 0.003, true)
+}
+
+/// A bowl with `n` particles in it, a little apart, with room for `more`.
+fn filled(n: u64, more: u64) -> Fluid {
+    let f = Fluid.new(Spec {}, n + more)
+    f.shells.push(bowl())
+    let s = f.spec.spacing
+    let y: f32 = 0.012
+    while f.count() < n {
+        for i in 0..14u64 { for k in 0..14u64 {
+            let p = math.Vec3.new((i.to_f32() - 6.5) * s, y, (k.to_f32() - 6.5) * s)
+            if p.x * p.x + p.z * p.z < 0.085 * 0.085 && f.count() < n { let _ = f.pour(p, math.Vec3.ZERO) }
+        } }
+        y += s
+    }
+    f
+}
+
+fn run(mut f: Fluid, steps: u64) { for _ in 0..steps { f.step(STEP) } }
+
+/// The highest particle in each quarter of the bowl.
+fn tops(f: Fluid) -> [f32; 4] {
+    let top: [f32; 4] = [-1.0; 4]
+    for i in 0..f.count() {
+        let p = f.position(i)
+        let q = (if p.x > 0.0 { 1u64 } else { 0 }) + (if p.z > 0.0 { 2u64 } else { 0 })
+        top[q] = std.f32.max(top[q], p.y)
+    }
+    top
+}
+
+fn is_level(f: Fluid) -> bool {
+    let t = tops(f)
+    let lo = std.f32.min(std.f32.min(t[0], t[1]), std.f32.min(t[2], t[3]))
+    let hi = std.f32.max(std.f32.max(t[0], t[1]), std.f32.max(t[2], t[3]))
+    hi - lo < f.spec.spacing * 0.6
+}
+
+// ── Rest ───────────────────────────────────────────────────────────────────────────────────────
+
+// The last group of four is padded out with particles that are far away, and those must not count.
+test "a pool falls asleep, level, whatever the number of particles" (seed: u64) {
+    let n = 420 + seed % 4
+    let f = filled(n, 0)
+    run(mut f, 260)
+    assert f.count() == n
+    assert f.awake_count() == 0
+    assert is_level(f)
+}
+
+test "a pool that is stirred without end stays level" (seed: u64) {
+    let f = filled(420, 3)
+    for k in 0..240u64 {
+        // Never a multiple of four for long.
+        if k % 7 == 0 { let _ = f.pour(math.Vec3.new(0.0, 0.2, -0.05), math.Vec3.new(0.0, -1.0, 0.0)) }
+        if k % 21 == 20 { let _ = f.drain(math.Vec3.new(0.0, 0.0, 0.0), 0.05, 3) }
+        f.step(STEP)
+    }
+    run(mut f, 90)
+    assert is_level(f)
+}
+
+test "liquid thrown up a steep wall comes down again" {
+    let f = filled(420, 0)
+    run(mut f, 60)
+    let level = tops(f)[1]
+    f.kick(math.Vec3.new(0.10, 0.03, 0.0), 0.05, math.Vec3.new(0.5, 1.0, 0.0))
+    run(mut f, 10)
+    assert tops(f)[1] > level + 0.01 || tops(f)[3] > level + 0.01
+    run(mut f, 240)
+    let up: u64 = 0
+    for i in 0..f.count() { let p = f.position(i); if p.y > level + f.spec.spacing && p.y < 0.095 { up += 1 } }
+    assert up == 0
+}
+
+test "a push wakes a pool, and a wall that stands still doesn't" {
+    let f = filled(420, 0)
+    f.capsules.push(Capsule.new(math.Vec3.new(0.05, 0.03, 0.0), math.Vec3.new(0.05, 0.12, 0.0), 0.008))
+    run(mut f, 260)
+    assert f.awake_count() == 0
+    for k in 0..10u64 {
+        let x = 0.05 - k.to_f32() * 0.004
+        f.capsules[0].go(math.Vec3.new(x, 0.03, 0.0), math.Vec3.new(x, 0.12, 0.0))
+        f.step(STEP)
+    }
+    assert f.awake_count() > 60
+}
+
+// ── Rough handling ─────────────────────────────────────────────────────────────────────────────
+
+fn random(mut s: u64) -> f32 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    ((s >> 20) & 0xffff).to_f32() / 65535.0
+}
+
+test "nothing done to it makes it explode" (seed: u64) {
+    let f = filled(420, 0)
+    f.shells.push(cup())
+    for _ in 0..4u64 { f.capsules.push(Capsule.new(math.Vec3.ZERO, math.Vec3.ZERO, 0.014)) }
+    let s = seed * 7919 + 88172645463325252
+    let gone: u64 = 0
+    for k in 0..120u64 {
+        // Sticks that jump about the bowl from step to step, and a cup that is thrown around.
+        for c in 0..4u64 {
+            let a = math.Vec3.new((random(mut s) - 0.5) * 0.2, random(mut s) * 0.1, (random(mut s) - 0.5) * 0.2)
+            f.capsules[c].go(a, a.add(math.Vec3.new((random(mut s) - 0.5) * 0.1, random(mut s) * 0.1, 0.0)))
+        }
+        if k % 3 == 0 {
+            f.shells[1].go(math.Vec3.new((random(mut s) - 0.5) * 0.2, random(mut s) * 0.12, 0.0), math.Quat.from_rotation_z(random(mut s) * 6.0))
+        }
+        f.step(if k % 5 == 0 { 0.0167 } else { 0.004 + random(mut s) * 0.01 })
+        gone += f.lost()
+        // Written so that a NaN fails too.
+        for i in 0..f.count() { let p = f.position(i); if !(p.length() < 1.2) { assert false } }
+    }
+    assert f.count() + gone == 420
+    f.capsules.clear()
+    f.shells[1].off = true
+    run(mut f, 220)
+    for i in 0..f.count() { let p = f.position(i); if p.length() < 0.1 && p.y > 0.0 { assert f.velocity(i).length() < 1.0 } }
+}
+
+test "particles in one place part without harm" {
+    let f = Fluid.new(Spec {}, 64)
+    f.shells.push(bowl())
+    for _ in 0..64u64 { let _ = f.pour(math.Vec3.new(0.01, 0.05, 0.01), math.Vec3.ZERO) }
+    run(mut f, 200)
+    assert f.count() == 64
+    let wide: f32 = 0.0
+    for i in 0..64u64 { let p = f.position(i); wide = std.f32.max(wide, p.x * p.x + p.z * p.z) }
+    assert wide > 0.0004
+}
+
+test "what leaves the box is taken away and its place can be used again" {
+    let f = Fluid.new(Spec {}, 4)
+    for _ in 0..4u64 { assert f.pour(math.Vec3.new(0.0, 0.0, 0.0), math.Vec3.ZERO) }
+    assert !f.pour(math.Vec3.ZERO, math.Vec3.ZERO)
+    run(mut f, 60)
+    assert f.count() == 0
+    assert f.pour(math.Vec3.ZERO, math.Vec3.ZERO)
+}
+
+// ── Cups ───────────────────────────────────────────────────────────────────────────────────────
+
+test "a cup keeps what is in it while it is carried, and gives it up when it is tipped" (seed: u64) {
+    let speed = 0.3 + (seed % 5).to_f32() * 0.35
+    let f = Fluid.new(Spec {}, 80)
+    f.shells.push(cup())
+    let at = math.Vec3.new(-0.3, 0.2, 0.0)
+    f.shells[0].put(at, math.Quat.IDENTITY)
+    for i in 0..80u64 {
+        let _ = f.pour(at.add(math.Vec3.new((i % 5).to_f32() * 0.012 - 0.024, 0.032 + (i / 25).to_f32() * 0.013, (i / 5 % 5).to_f32() * 0.012 - 0.024)), math.Vec3.ZERO)
+    }
+    run(mut f, 90)
+    assert f.held(0) == 80
+    for k in 0..40u64 {
+        at = at.add(math.Vec3.new(speed * 0.6, speed * 0.8, 0.0).scale(STEP * std.f32.min(std.f32.min(k.to_f32(), 40.0 - k.to_f32()) / 14.0, 1.0)))
+        f.shells[0].go(at, math.Quat.IDENTITY)
+        f.step(STEP)
+    }
+    for _ in 0..20u64 { f.shells[0].go(at, math.Quat.IDENTITY); f.step(STEP) }
+    // A little may slop over the brim, but nothing goes through.
+    assert f.held(0) >= 74
+    for k in 0..50u64 { f.shells[0].go(at, math.Quat.from_rotation_z(std.f32.min(k.to_f32() * 0.08, 2.6))); f.step(STEP) }
+    assert f.held(0) < 12
+}
+
+test "a cup feels the weight in it" {
+    let f = Fluid.new(Spec {}, 60)
+    f.shells.push(cup())
+    f.shells[0].put(math.Vec3.ZERO, math.Quat.IDENTITY)
+    for i in 0..60u64 { let _ = f.pour(math.Vec3.new((i % 5).to_f32() * 0.012 - 0.024, 0.03 + (i / 25).to_f32() * 0.013, (i / 5 % 5).to_f32() * 0.012 - 0.024), math.Vec3.ZERO) }
+    run(mut f, 20)
+    assert f.shells[0].felt.y.abs() > f.shells[0].felt.x.abs() * 2.0
+}
+
+// ── Skin ───────────────────────────────────────────────────────────────────────────────────────
+
+struct Drawn { verts: Vec<f32>, indices: Vec<u32>, skin: Skin, ripples: Ripples }
+
+fn drawing(f: Fluid) -> Drawn {
+    let skin = Skin.new(f.spec, 6000)
+    skin.set_stone(f.shells)
+    Drawn { verts: zeros(6000 * 8), indices: zeros_u(index_room(6000)), skin, ripples: Ripples.new(0.12) }
+}
+
+test "the skin is whole, faces out and stays inside its room" {
+    let f = filled(420, 0)
+    run(mut f, 80)
+    let d = drawing(f)
+    let e = d.skin.build(f, mut d.ripples, mut d.verts, mut d.indices)
+    assert e.vertices > 200 && e.vertices < 6000
+    assert e.indices > 600 && e.indices % 3 == 0
+    let up: f32 = 0.0
+    let wrong: u64 = 0
+    for t in 0..e.indices / 3 {
+        let p: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        let n = math.Vec3.ZERO
+        for k in 0..3u64 {
+            let i = d.indices[t * 3 + k].to_u64()
+            assert i < e.vertices
+            p[k] = math.Vec3.new(d.verts[i * 8], d.verts[i * 8 + 1], d.verts[i * 8 + 2])
+            n = n.add(math.Vec3.new(d.verts[i * 8 + 3], d.verts[i * 8 + 4], d.verts[i * 8 + 5]))
+        }
+        let c = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        if c.dot(n) < 0.0 { wrong += 1 }
+        up += c.y * 0.5
+    }
+    assert wrong * 100 < e.indices / 3
+    // Seen from above it covers the pool, which is about 10 cm in radius here.
+    assert up > 0.028 && up < 0.05
+}
+
+test "a still pool is drawn dead level, and its skin finds the level by itself" {
+    let f = filled(420, 0)
+    run(mut f, 260)
+    let d = drawing(f)
+    d.ripples.level = 0.3
+    let e = Extent { vertices: 0, indices: 0 }
+    for _ in 0..60u64 { e = d.skin.build(f, mut d.ripples, mut d.verts, mut d.indices); d.ripples.step(STEP) }
+    assert (d.ripples.level - tops(f)[0]).abs() < f.spec.spacing
+    for i in 0..e.vertices {
+        let x = d.verts[i * 8]
+        let z = d.verts[i * 8 + 2]
+        if d.verts[i * 8 + 4] < 0.9 || x * x + z * z > 0.0081 { continue }
+        assert (d.verts[i * 8 + 1] - d.ripples.level).abs() < 0.0015
+    }
+}
+
+test "a drop is left to be drawn as a bead" {
+    let f = Fluid.new(Spec {}, 40)
+    let _ = f.pour(math.Vec3.new(0.3, 0.4, 0.0), math.Vec3.ZERO)
+    for i in 0..27u64 { let _ = f.pour(math.Vec3.new((i % 3).to_f32(), (i / 3 % 3).to_f32(), (i / 9).to_f32()).scale(0.0155), math.Vec3.ZERO) }
+    f.step(STEP)
+    let lone: u64 = 0
+    for i in 0..f.count() { if f.drop_size(i) > 0.0 { lone += 1; assert f.position(i).x > 0.25 } }
+    assert lone == 1
+    let d = drawing(f)
+    let e = d.skin.build(f, mut d.ripples, mut d.verts, mut d.indices)
+    assert e.vertices > 20
+    for i in 0..e.vertices { assert d.verts[i * 8] < 0.1 }
+}
+
+// ── Waves ──────────────────────────────────────────────────────────────────────────────────────
+
+test "waves spread, stay small and die down" {
+    let r = Ripples.new(0.2)
+    r.press(0.0, 0.0, 0.04, -0.3)
+    for _ in 0..20u64 { r.step(STEP) }
+    let early = r.swell
+    assert early > 0.0002 && early < 0.02
+    for _ in 0..600u64 { r.step(STEP); assert r.swell < 0.02 }
+    assert r.swell < early * 0.1
+}
+
+// ── Cost ───────────────────────────────────────────────────────────────────────────────────────
+
+test "a warm frame allocates nothing" {
+    let f = filled(420, 40)
+    f.shells.push(cup())
+    f.capsules.push(Capsule.new(math.Vec3.ZERO, math.Vec3.ZERO, 0.01))
+    let d = drawing(f)
+    for warm in [true, false] {
+        let before = std.perf.heap_allocs()
+        for k in 0..30u64 {
+            let x = std.f32.sin(k.to_f32() * 0.4) * 0.08
+            f.capsules[0].go(math.Vec3.new(x, 0.02, 0.0), math.Vec3.new(x, 0.1, 0.0))
+            f.shells[1].go(math.Vec3.new(0.0, 0.03 + x * 0.2, 0.0), math.Quat.IDENTITY)
+            let _ = f.pour(math.Vec3.new(0.0, 0.2, 0.0), math.Vec3.ZERO)
+            let _ = f.drain(math.Vec3.ZERO, 0.05, 1)
+            f.step(STEP)
+            d.ripples.step(STEP)
+            let _ = d.skin.build(f, mut d.ripples, mut d.verts, mut d.indices)
+        }
+        if !warm { assert std.perf.heap_allocs() == before }
+    }
+}

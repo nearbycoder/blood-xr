@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
+import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
 import { EFFORTS } from './agents/models.mjs';
 import { FileFault, experiences, listFiles, readSource, writeSource } from './files.mjs';
 
@@ -81,14 +82,16 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `ask(request)` is given for an app started here, and resolves true if the person allows it. Such
  * an app is told what they say and answers with its own words, so it gets no wait_for_user or say.
  * `say(text)` tells the person something in the middle of its turn. `wrote(experience, path, text)`
- * hears of each file it changed. `use(settings)` changes the app's own settings and says what they are.
+ * hears of each file it changed. `watch(tool, args)` hears of each call as it begins, and what it returns hears of the end:
+ * `(content, failed, { before })`, with the whole file as it was if all of it was replaced. `use(settings)` changes the app's own settings and says what they are.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use } = {}) {
   const said = [];
   const waiters = new Set();
   const problems = [];
   if (!ask) bridge.on('said', (m) => {
-    if (said.push(m) > 100) said.shift();
+    const { ref: _, ...rest } = m;
+    if (said.push(rest) > 100) said.shift();
     for (const wake of [...waiters]) wake();
   });
   bridge.on('problem', (p) => { if (problems.push(p) > 30) problems.shift(); });
@@ -188,11 +191,12 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
       path: { type: 'string' },
       edits: { type: 'array', minItems: 1, maxItems: 100, description: 'Applied in order. Each "find" occurs exactly once in the file.', items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } },
       content: { type: 'string' }, rebuild: { type: 'boolean' }, ...SAY, ...EXPERIENCE,
-    }, ['path'], async (a) => {
+    }, ['path'], async (a, { keep }) => {
       const name = running(a);
       if (ask && RUNS_IN_PAGE(a.path) && !(await ask({ what: 'file', title: 'Change a file that runs in the page', text: `demos/${name}/${a.path}`, more: { edits: a.edits, content: a.content } }))) {
         throw new ToolFault('The person did not allow this file to be changed. Files that run in the page need their approval each time; .blood files do not.');
       }
+      if (a.content !== undefined) try { keep({ before: readSource(folder(name), a.path) }); } catch { /* a new file */ }
       const next = writeSource(folder(name), a.path, a);
       bridge.wrote(name, a.path, next);
       wrote(name, a.path, next);
@@ -251,6 +255,38 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
 
     tool('say', 'Tell the person something: shown on the page, and read aloud in a headset or when they spoke. Keep it to a sentence or two.', { text: { type: 'string', maxLength: 1000 }, speak: { type: 'boolean', description: 'Force reading aloud on or off.' }, ...DEVICE }, ['text'],
       async (a) => [plain(await each(a.device, 'say', { text: a.text, speak: a.speak }))], { destructiveHint: false }),
+
+    tool('voice', `The voice that reads your answers aloud to them, when they want another one, a different pace, or silence. One call does it, and "say" is heard in the new voice. Voices: ${VOICES.map((v) => `${v.id} (${v.about.toLowerCase()})`).join(', ')}. Says how it is set now when called with nothing.`, {
+      voice: { type: 'string', maxLength: 40, description: `${VOICES.map((v) => v.id).join(', ')}, or "next" or "previous".` },
+      pace: { type: 'string', maxLength: 10, description: 'faster, slower or normal.' },
+      aloud: { type: 'boolean', description: 'false only shows your answers, true reads them aloud again.' },
+      ...SAY, ...DEVICE,
+    }, [], async (a) => {
+      const all = bridge.choose(a.device).map((peer) => {
+        const now = bridge.prefer(peer), change = {};
+        if (a.voice !== undefined) {
+          if (!bridge.voice.chooses) throw new ToolFault(`There is only the voice of the computer or the browser. ${bridge.voice.speaker.why}`.trim());
+          const step = { next: 1, previous: -1 }[a.voice.toLowerCase()];
+          const found = step ? VOICES.at((VOICES.findIndex((v) => v.id === now.voice) + step) % VOICES.length) : voiceCalled(a.voice);
+          if (!found) throw new ToolFault(`There is no voice "${a.voice}". Voices: ${VOICES.map((v) => v.id).join(', ')}.`);
+          Object.assign(change, { voice: found.id, muted: false });
+        }
+        if (a.pace !== undefined) {
+          const step = { faster: 1, slower: -1, normal: 0 }[a.pace.toLowerCase()];
+          if (step === undefined) throw new ToolFault('"pace" is faster, slower or normal.');
+          change.speed = step ? SPEEDS[SPEEDS.indexOf(now.speed) + step] : 1;
+          if (!change.speed) throw new ToolFault(`It can't speak ${a.pace.toLowerCase()} than it does.`);
+        }
+        if (a.aloud !== undefined) change.muted = !a.aloud;
+        return [peer, change];
+      });
+      const set = all.map(([peer, change]) => {
+        const { voice, speed, muted } = bridge.prefer(peer, change);
+        return { device: peer.name, voice: bridge.voice.chooses ? voice : "the computer's own", pace: speed, aloud: !muted };
+      });
+      const waiting = a.voice && bridge.voice.speaker.state !== 'ready';
+      return [plain({ ...(set.length === 1 ? set[0] : { devices: set }), ...(waiting ? { note: "The voices are still being set up. Until then the computer's own voice reads." } : {}) })];
+    }, { destructiveHint: false, idempotentHint: false }),
   ];
   if (use) list.push(tool('agent_settings', 'Which model you are and how hard you think, and to change that when the person asks: it takes effect with the next thing they say. "ask_first" makes this app ask them before each command and each file outside these tools. Only they can turn asking off, with the box in the agent\'s panel. With no arguments it only tells.', {
     model: { type: 'string', description: 'A name as they say it, such as "sonnet".' }, effort: { type: 'string', enum: EFFORTS }, ask_first: { type: 'boolean', enum: [true] },
@@ -273,16 +309,21 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
       const t = byName.get(name);
       if (!t) return null;
       const { signal = new AbortController().signal, progress = () => {} } = context;
+      const more = {}, over = watch(name, args);
       let result;
       try {
         check(t.definition.inputSchema, args);
-        result = { content: await t.run(args, { signal, progress }) };
+        // The sound is made while the call does its work. Not in a voice that is about to change.
+        if (args.say && name !== 'voice') for (const peer of bridge.peers.length ? bridge.choose(args.device) : []) bridge.speakSoon(peer, { text: args.say });
+        result = { content: await t.run(args, { signal, progress, keep: (what) => Object.assign(more, what) }) };
+        over(result.content, false, more);
         // It has worked, so they needn't wait for the turn to end to hear so.
         if (name !== 'say' && args.say?.trim()) await (say ? say(args.say) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
-        if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof ToolFault)) throw e;
+        if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof ToolFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
         // Messages from a page can quote names from its world.
         result = { content: [e instanceof DeviceFault ? fromWorld({ error: e.message }) : plain(e.message)], isError: true };
+        over(result.content, true, more);
       }
       // A trap after an edit is news the agent needs, whichever tool it calls next.
       const news = problems.splice(0).filter((p) => p.kind !== 'warn');

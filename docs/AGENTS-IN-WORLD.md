@@ -137,10 +137,10 @@ Turning a short spoken sentence into words took 0.2 seconds more, on the same co
 
 ### While it works
 
-- What it does on the way shows in the transcript, and its last words are read to you.
+- Each thing it does is a line of its own in the conversation, with a clock while it works, and its last words are read to you. [More on that](#the-conversation).
 - **Stop** ends the turn. So does saying "stop".
 - What you say during a turn waits for it, up to ten things.
-- The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
+- The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. The app keeps the conversation for itself, and Blood XR keeps its id, in `~/.blood-xr/live/agents.json`, and what you see of it.
 - If the app is missing, too old, not signed in, at a limit or crashed, you are told which and what to do. At a limit it stops. It never tries another account or another app.
 
 ### What it may do
@@ -203,6 +203,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |
 | `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world |
 | `frame_stats` | Frame times, what is drawn, and recent errors |
+| `voice` | Another [voice](#the-voices) for its answers, a faster or slower one, or none |
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
 | `agent_settings` | Its own model and effort, and asking you first, for an agent that Blood XR starts |
 
@@ -236,7 +237,27 @@ Every experience has a panel for this in the headset, and a small console on its
 
 **You don't need the panel to talk.** Without it, a caption low in view shows what was heard, what the agent is doing as soon as it starts, and then its answer. A long answer turns its pages by itself, or with **More**. It goes when you have had time to read it, and it never opens the panel.
 
-Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Turn back through the conversation with the arrows, or with the stick while you point at it. Yellow corners mark what "this" means.
+Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Yellow corners mark what "this" means.
+
+### The conversation
+
+The page and the panel show all of it, also after a reload and on another device you have paired. This is for an agent that Blood XR starts. With one that you start, each page shows what it has heard itself.
+
+| To | In the headset | On the page |
+| --- | --- | --- |
+| Scroll | Pull the text with a ray, a pinch or a fingertip, and throw it to go far. Or the stick while you point at the panel, or the bar beside the text | The wheel, or the bar |
+| Go to the end | **Latest**, which is there when you aren't, and lights up when something new came | **Latest** |
+| See what a step did | Tap it. **Back** closes it | Click it |
+| Choose how much to show | **Commands**, then **Show** | **Show** |
+| Start afresh | **Commands**, then **New conversation**, or say it | **New conversation** |
+
+It stays where you scrolled to while new lines come in below.
+
+A step is one use of a tool, with a plain name such as "Changed the world", a few words about it, and how long it took or that it failed. Opened, it shows all that the tool was given and what came back: code as a difference, with what went in green and what came out red, edits one to a line, commands as they are, and the picture the agent looked at. A long text comes in parts as you scroll. The panel shows one picture for each step.
+
+**Show** has three settings: **Only answers**, **Steps**, and **Everything**, which adds how the inside of each step begins. Each browser remembers its own.
+
+The live server keeps the last 1,000 lines, with up to 8 MB of what was inside the steps. It writes them to `~/.blood-xr/live/conversations`, readable only by you, up to 1 MB for each app and project and without the pictures. **New conversation** deletes that file.
 
 ### Where the panel stands
 
@@ -253,7 +274,7 @@ You hear a rising beep when it starts to listen and a falling one when it stops.
 
 - **Allow the microphone once on the page before you enter VR.** The browser's question can't be answered from inside.
 - **Speech may leave your device.** Many browsers send the sound to their maker to turn it into text. Where the browser can do it on the device, that is used.
-- Answers are read aloud in the headset. The page shows them too.
+- Answers are read aloud in the headset, in a [voice you choose](#the-voices). The page shows them too.
 - Speech recognition depends on the browser. Meta added it to Quest Browser in version 158. Without it, the panel says so and offers buttons instead: bigger, smaller, take it away, yes, no, and the experience's own verbs. On the page you can type.
 
 The panel has a world and an instance of its own, so it stays out of the way:
@@ -264,9 +285,45 @@ The panel has a world and an instance of its own, so it stays out of the way:
 - It uses the last 6 of the 128 materials. An experience with more than 122 has no panel.
 - A thing nearer than the panel hides it, as it would anything else.
 
-Closed, it adds about 1.4 µs to a frame. The caption adds 5 µs, the folded panel 5, and the open one 10, or 29 while it is pinned and the floor moves under you, because it is then placed twice. That was measured in Node on an Apple M5 Max without drawing. Open, it is about 510 instances in 9 draws. Moving it about has been tried in an emulated headset only. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
+Closed, it adds about 1.4 µs to a frame. The caption adds 5 µs, the folded panel 4, and the open one 10, with 1,000 lines in it and also while it is scrolled. Inside a long step it is 16. While the floor moves under you and the panel is pinned it is 32, because it is then placed twice. That was measured in Node on an Apple M5 Max without drawing, as the quickest of 400 runs of 100 frames, because the computer was busy. Open, it is about 520 instances in 9 draws, and up to 800 inside a step. Moving it about has been tried in an emulated headset only. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
 
 `app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
+
+### The voices
+
+Your computer reads the answers, and the words never leave it. There are five voices:
+
+| | |
+| --- | --- |
+| **Scarlet** | Warm, clear and natural. The one to begin with |
+| **Graves** | Low, calm and natural |
+| **Countess** | Slow and stately, from abroad, in a dark hall |
+| **Marrow** | Very deep, with something lower underneath |
+| **Droplet** | Small, quick and bright |
+
+To choose one:
+
+- **On the page:** **Voice**, then the menu. **Hear it** plays the voice, **Pace** sets how fast it speaks, and **Read answers aloud** turns it off.
+- **In the headset:** open the panel and press the button with the voice's name. Each voice you press is heard at once.
+- **By asking your agent,** in any words: "use a deeper voice", "speak faster", "just show me the answers". It has a tool for this.
+- **When starting the server:** `--voice countess`. It counts for every headset until somebody chooses another.
+
+Each paired device keeps its own choice, in `~/.blood-xr/live/voice.json`. Holding the talk button or saying "stop" silences an answer. A long one is cut after about four sentences, and code, addresses and tables aren't read out; the page has all of it.
+
+**The first time, two things are needed on the computer:**
+
+1. [uv](https://docs.astral.sh/uv), which sets up the Python that the voices run in.
+2. The model, [NeuTTS Mini 1](https://huggingface.co/neuphonic/neutts-mini-1). Its makers ask you to accept their terms: open that page signed in to Hugging Face and accept, then run `hf auth login` on the computer. Blood XR never sees the sign-in; the library that downloads the model uses it.
+
+The rest happens by itself when the server starts: about 80 MB of model and 73 MB of Python. Until it is ready, or if something is missing, a Mac reads with its own voice and other computers only show the answers. You are told once why. `BXR_LIVE_VOICE=off` turns off both listening and speaking on the computer.
+
+**Whether you may use it.** The model is under the NeuTTS Open License 1.1. When read on 23 December 2026, it was free for people and companies with less than 1 million US dollars of yearly revenue; [read it yourself](https://huggingface.co/neuphonic/neutts-mini-1) before you rely on that. Nothing of the model is in this repository or in what you publish. The voices are ones that come with it, changed in pitch, pace and echo. Nobody was recorded or copied for them here. Its makers list where theirs come from: Common Voice (CC0) for Scarlet and Graves, and FLEURS (CC BY 4.0) for the others. The library can send its makers anonymous counts of use, and that is always turned off here.
+
+Measured on an Apple M5 Max that was busy with other work, on 23 December 2026:
+
+- **From an answer to its first sound** in Chrome on the same computer: 71 ms, the median of 24, with 10 ms added each way to stand for Wi-Fi. The making starts before the page asks for it; without that it was 107 ms. macOS's `say`, used before, took 1.1 to 1.5 seconds without the added delay. A real headset has not been measured.
+- **Memory:** about 600 MB while the voices are ready.
+- **Clearness:** 416 words in each voice were turned back into text by macOS. It got 0 to 2.2% of them wrong, and 0.5% with the model's own `amelia`, unchanged.
 
 ## Give your experience its own verbs
 
@@ -309,8 +366,10 @@ The live server can change source code on your computer, so it assumes that stra
 - **A paired device holds a random token** in a cookie that scripts can't read. Only its hash is kept on the computer. It lasts 60 days.
 - **`--forget` unpairs every device.** Start the server with it once if a headset is lost or lent out.
 - **Other websites can't reach it.** Requests must name an address of this computer, and sockets and pairing must come from the server's own pages.
-- **No request over the network can read or write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
+- **A paired device can have text read aloud,** at most 1,200 letters at a time and three at once. The program that speaks has no network port; it is spoken to through a pipe, and ends with the server.
+- **No request over the network can write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
 - **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests, or allow all of them. Pair only devices whose users you trust with that.
+- **A paired device can see all that your agent did:** what it read, wrote and ran, and what came back, and so parts of your source code. Nothing of it goes to a device that isn't paired, and nothing of it is in a published page. What a world, a file or a website wrote is shown as plain text, with its control characters made visible.
 - **An agent that Blood XR starts joins the running server through a private folder** that only your user can open. The key in it is never in a command line or an environment variable, and it is gone when the agent ends.
 - **It opens no sign-in or settings file of an agent,** and gives its true name, `blood-xr`, where an app asks.
 - **Text from a world is marked as untrusted** in what the agent reads, because names and logs may come from someone else. The mark helps, but no mark can stop every trick. Keep your agent's own permission prompts on.
@@ -327,11 +386,15 @@ From the server:
 | `agent_progress` | `turn`, and one of `text` (a piece of what it is saying), `doing` (a few words) or `done` with `stopped` |
 | `agent_request` | `id`, `name`, `what` (`command`, `file`, `network` or `tool`), `title`, `text`, `details`, `seconds` left to answer |
 | `agent_resolved` | `id`, `allowed` |
+| `agent_lines` | `talk` (a number for the conversation), `start` (its first line), `last` when the newest is among them, and `lines`: `[{ n, who, text, name, ref, title, state, ms, peek }]`. `who` is `you`, `agent`, `remark`, `news` or `step`, and a line that comes again has changed |
+| `agent_step` | `talk`, `n` and `parts` of what is inside a step: `[{ part, title, kind, from, text, size }]`, or a picture with `data` and `type`. `gone` when it is no longer kept |
 | `agent_models` | `agent`, `model` and `effort` in use, `models`: `[{ id, name, about, older, efforts }]` |
+
+With or without `--agent`, `welcome` and `voice` say which voice reads answers: `voices: [{ id, name, about }]`, `voice`, `speed` and `muted`. The list is empty when there is only the computer's own voice. To change it, send `type: "voice"` with any of `voice`, `speed` (0.8, 1, 1.25 or 1.5) and `muted`; or use `app.live.setVoice(id)`, `sampleVoice(id)`, `setSpeed(speed)` and `muted`. A page gets the sound from `POST /live/speak`, as 16-bit samples, 24,000 a second, while it is being made.
 
 `signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
 
-To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
+To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "lines", before }` for older lines, `{ do: "open", n }` for what is inside a step, or `{ do: "open", n, part, from }` for more of one part, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
 
 ## Over USB
 

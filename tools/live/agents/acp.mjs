@@ -90,11 +90,16 @@ export class AcpAgent {
     } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
       const call = { ...this.#calls.get(u.toolCallId), ...u };
       this.#calls.set(u.toolCallId, call);
-      if (u.sessionUpdate !== 'tool_call') return;
+      const ours = ourTool(call, this.#ctx.tools);
+      if (u.sessionUpdate === 'tool_call_update') {
+        if (ours === null && ['completed', 'failed'].includes(call.status)) this.#ctx.stepped(u.toolCallId, { input: plainly(call)[1], content: wrote(call), failed: call.status === 'failed' });
+        return;
+      }
       // What it said before a tool was a remark; the answer is what follows the last one.
       if (turn.text.trim()) turn.last = turn.text;
       turn.text = '';
-      this.#ctx.progress({ doing: ourTool(call, this.#ctx.tools) ?? call.kind ?? 'tool' });
+      this.#ctx.progress({ doing: ours ?? call.kind ?? 'tool' });
+      if (ours === null) this.#ctx.step(u.toolCallId, ...plainly(call));
     }
   }
 
@@ -137,12 +142,35 @@ export function ourTool(call, tools) {
 
 const TITLES = { execute: ['command', 'Run a command'], edit: ['file', 'Change a file'], delete: ['file', 'Delete a file'], move: ['file', 'Move a file'], read: ['file', 'Read a file'], fetch: ['network', 'Use the internet'], search: ['file', 'Search files'] };
 
+/** A command as one line, in whichever form an app has it. */
+const commandOf = ({ command, CommandLine } = {}) => (Array.isArray(command) ? command.join(' ') : command ?? CommandLine);
+const wordsIn = (call) => call.content?.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text) ?? [];
+const diffsIn = (call) => call.content?.filter((c) => c.type === 'diff') ?? [];
+
+/** A call as `steps.mjs` knows them. */
+function plainly(call) {
+  const input = call.rawInput ?? {}, paths = call.locations?.map((l) => l.path) ?? [], diffs = diffsIn(call);
+  if (call.kind === 'execute') return ['command', { command: commandOf(input) ?? call.title }];
+  if (['edit', 'delete', 'move'].includes(call.kind)) return ['edit', { files: diffs.length ? diffs.map((d) => ({ path: d.path, before: d.oldText ?? '', after: d.newText })) : paths.map((path) => ({ path, diff: '' })) }];
+  if (call.kind === 'read') return ['read', { path: paths[0] ?? call.title }];
+  if (call.kind === 'search') return ['search', { what: call.title }];
+  if (call.kind === 'fetch') return ['web', { what: input.url ?? call.title }];
+  return [String(call.title ?? call.name ?? 'a tool'), input];
+}
+
+/** What it gave back. Some say it in `content`, some only in `rawOutput`. */
+function wrote(call) {
+  const words = wordsIn(call), raw = call.rawOutput;
+  const pictures = call.content?.filter((c) => c.type === 'content' && c.content?.type === 'image').map((c) => c.content) ?? [];
+  if (!words.length && raw !== undefined && raw !== null) words.push(typeof raw === 'string' ? raw : typeof raw.output === 'string' ? raw.output : JSON.stringify(raw));
+  return [...pictures, ...words.map((text) => ({ type: 'text', text }))];
+}
+
 function describe(call) {
   const [what, title] = TITLES[call.kind] ?? ['tool', 'Use a tool'];
-  const diffs = call.content?.filter((c) => c.type === 'diff') ?? [];
-  const words = call.content?.filter((c) => c.type === 'content' && c.content?.type === 'text').map((c) => c.content.text) ?? [];
+  const diffs = diffsIn(call), words = wordsIn(call);
   const input = call.rawInput ?? {};
-  const command = Array.isArray(input.command) ? input.command.join(' ') : input.command ?? input.CommandLine;
+  const command = commandOf(input);
   const text = command ?? (call.locations?.map((l) => l.path).join('\n') || call.title);
   return { what, title, text, more: { ...(call.title && call.title !== text ? { it_says: call.title } : {}), ...(Object.keys(input).length ? { input } : {}), ...(diffs.length ? { diffs } : {}), ...(words.length ? { words } : {}) } };
 }

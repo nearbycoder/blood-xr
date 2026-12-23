@@ -280,6 +280,7 @@ export class BloodXR extends HTMLElement {
         font: this.getAttribute('font') ?? undefined,
         base: this.#base,
         world: onWorldPage() ? ownWorldIn(location) : null,
+        controls: { twoHands: this.getAttribute('fingers') === 'two' },
         onStart: () => !overtaken() && this.#showing(),
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),

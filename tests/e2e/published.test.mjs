@@ -1,6 +1,8 @@
 // What people download: every demo built for publishing, without the exports that let an agent in.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { checkPage, checkScript, checkSite, checkWasm } from '../../.github/check-site.mjs';
@@ -15,8 +17,11 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       const wasm = readFileSync(out);
       t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
       assert.deepEqual(checkWasm(wasm, { edit }), []);
-      // The largest today are slicer, 728 KB, and nightwatch, 1370 KB to change. Look at what brought in the rest.
-      assert.ok(bytes < (edit ? 1536 : 768) * 1024, `${bytes} bytes`);
+      // The largest today is atrium: 772 KB, and 1523 KB to change. Packing a running world for the
+      // build that can be changed takes 38 KB of each. Look at what brought in the rest.
+      // The playground carries a builder of anything, its physics and what is ready-made.
+      const most = name === 'playground' ? [1600, 2176] : [832, 1600];
+      assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
     });
@@ -38,6 +43,12 @@ test('the check notices what must not be published', () => {
   assert.deepEqual(checkPage(`<a href="https://github.com">x</a><link rel="canonical" href="https://bloodxr.com/">
     <meta property="og:image" content="https://bloodxr.com/site/card.png"><img src="a.png">`), []);
   assert.ok(checkSite('docs').problems.length >= 2, 'an empty site is a mistake too');
+  const site = mkdtempSync(join(tmpdir(), 'bxr-site-'));
+  try {
+    mkdirSync(join(site, 'x.mlmodelc'));
+    for (const file of ['a.gguf', 'a.gguf.neutts-sme', 'amelia.mtv', 'x.mlmodelc/w.bin', 'speak.py']) writeFileSync(join(site, file), '');
+    assert.equal(checkSite(site).problems.filter((p) => p.includes('belongs to the voices')).length, 5);
+  } finally { rmSync(site, { recursive: true, force: true }); }
 });
 
 test('the check notices a script that would let somebody else change a world', () => {

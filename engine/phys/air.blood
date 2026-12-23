@@ -1,0 +1,253 @@
+/// Air and water: jets, propellers, rotors, wings, drag, stabilisers and floating. Each is attached to a
+/// body once and then only given an `input`. The forces are worked out every fixed step from how the
+/// body moves at that moment, so they are the same at any frame rate.
+namespace bxr.phys
+
+@derive(Copy, Eq)
+pub struct AirId { pub slot: u32, pub gen: u32 }
+
+@derive(Copy, Eq)
+pub enum AirKind {
+    /// Pushes along `along` with `input * force`, whatever the speed: a rocket.
+    Jet
+    /// Pushes along `along`, less as it moves faster that way, and nothing at `top`.
+    Propeller
+    /// Lifts along `along`, and resists moving along it, as a turning disc does.
+    Rotor
+    /// A surface of `area` square metres whose flat side faces `along` and whose nose points `ahead`.
+    /// `input` turns it like a flap, up to about 20 degrees.
+    Wing
+    /// Resists moving, by `area` square metres of flat plate.
+    Drag
+    /// Turns the body so that `along` points up, or leans as `lean` says, and turns about up at `rate`.
+    Gyro
+}
+
+/// What to attach. Places and directions are in the body's own frame.
+pub struct Air {
+    pub body: BodyId
+    pub kind: AirKind
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub along: math.Vec3 = math.Vec3.Y
+    pub ahead: math.Vec3 = math.Vec3.NEG_Z
+    /// Newtons at an input of 1.
+    pub force: f32 = 0.0
+    pub area: f32 = 0.0
+    /// Metres a second at which a propeller stops pushing.
+    pub top: f32 = 60.0
+    /// How many times a second a gyro would swing, and how fast its swinging dies.
+    pub hz: f32 = 0.8
+    pub damping: f32 = 1.0
+}
+
+/// What an attached thing is asked to do. It stays until it is changed.
+@derive(Copy, Eq)
+pub struct Blow {
+    pub input: f32 = 0.0
+    /// For a gyro: where its up should point in the world, how fast it should turn about that, in
+    /// radians a second, and how strongly it may act, 0 to 1.
+    pub up: math.Vec3 = math.Vec3.Y
+    pub rate: f32 = 0.0
+    /// True leaves turning about up alone.
+    pub free_turn: bool = false
+}
+
+@derive(Copy)
+struct Blown {
+    live: bool
+    gen: u32
+    slot: u32
+    kind: AirKind
+    at: math.Vec3
+    along: math.Vec3
+    ahead: math.Vec3
+    force: f32
+    area: f32
+    top: f32
+    hz: f32
+    damping: f32
+    now: Blow
+}
+
+/// A stretch of water, open to the sky. Bodies float in it by the size of their pieces.
+@derive(Copy)
+pub struct Water {
+    /// The middle of its surface.
+    pub at: math.Vec3
+    pub half: math.Vec2
+    pub depth: f32
+}
+
+/// Half the density of air, in kilograms per cubic metre.
+const HALF_AIR: f32 = 0.6
+const WATER_WEIGHT: f32 = 1000.0
+
+pub fn Physics.add_air(mut p: Physics, a: Air) -> AirId {
+    let i = slot_of(p, a.body)
+    let f = p.frame[i]
+    let blown = Blown {
+        live: true, gen: 1, slot: a.body.slot, kind: a.kind, at: f.pos.add(f.rot.mul_vec3(a.at))
+        along: f.rot.mul_vec3(a.along).normalize_or_zero(), ahead: f.rot.mul_vec3(a.ahead).normalize_or_zero()
+        force: a.force, area: a.area, top: std.f32.max(a.top, 0.1), hz: a.hz, damping: a.damping
+        now: Blow {}
+    }
+    let slot = p.free_airs.pop() ?? NO_SLOT
+    if slot == NO_SLOT {
+        slot = p.airs.len().to_u32()
+        p.airs.push(blown)
+        p.free_airs.reserve(p.airs.len())
+    } else {
+        blown.gen = p.airs[slot.to_u64()].gen
+        p.airs[slot.to_u64()] = blown
+    }
+    AirId { slot, gen: blown.gen }
+}
+
+pub fn Physics.air_alive(p: Physics, id: AirId) -> bool {
+    let i = id.slot.to_u64()
+    i < p.airs.len() && p.airs[i].live && p.airs[i].gen == id.gen
+}
+
+pub fn Physics.remove_air(mut p: Physics, id: AirId) {
+    if !p.air_alive(id) { return }
+    let i = id.slot.to_u64()
+    p.airs[i].live = false
+    p.airs[i].gen += 1
+    p.free_airs.push(id.slot)
+}
+
+pub fn Physics.blow(mut p: Physics, id: AirId, to: Blow) {
+    if !p.air_alive(id) { return }
+    let i = id.slot.to_u64()
+    let was = p.airs[i].now
+    if was == to { return }
+    p.airs[i].now = to
+    let slot = p.airs[i].slot
+    if to.input != 0.0 && to.input != was.input { wake_slot(mut p, slot) }
+}
+
+/// Adds what air and water do to every body that is awake.
+fn blow(mut p: Physics) {
+    for i in 0..p.live.len() {
+        p.gust[i] = math.Vec3.ZERO
+        p.swirl[i] = math.Vec3.ZERO
+    }
+    for i in 0..p.airs.len() {
+        let a = p.airs[i]
+        if !a.live { continue }
+        let k = a.slot.to_u64()
+        if !p.awake[k] || p.class[k] != LOOSE { continue }
+        let r = p.basis[k]
+        let arm = out_of(r, a.at)
+        let along = out_of(r, a.along)
+        if a.kind == .Gyro {
+            steady(mut p, k, a, along)
+            continue
+        }
+        let flow = p.vel[k].add(p.spin[k].cross(arm))
+        let f = match a.kind {
+            .Jet => along.scale(a.force * a.now.input)
+            .Propeller => {
+                let ratio = flow.dot(along) / a.top * (if a.now.input < 0.0 { -1.0 } else { 1.0 })
+                along.scale(a.force * a.now.input * std.f32.clamp(1.0 - ratio, 0.0, 1.0))
+            }
+            .Rotor => {
+                // Climbing takes lift away and sinking gives it back, but only while it turns.
+                let most = p.gravity.length() / p.inv_mass[k]
+                let turning = std.f32.clamp(a.now.input * 4.0, 0.0, 1.0)
+                along.scale(a.force * a.now.input - turning * std.f32.clamp(flow.dot(along) * most * 0.16, -most, most))
+            }
+            .Wing => lift_of(a, flow, along, out_of(r, a.ahead))
+            _ => flow.scale(-HALF_AIR * a.area * flow.length())
+        }
+        // Drag may stop a body within a step, never turn it round.
+        let v2 = flow.length_sq()
+        if a.kind != .Jet && v2 > 1.0e-4 {
+            let back = -f.dot(flow)
+            let most = v2 / p.inv_mass[k] * RATE * 0.5
+            if back > most { f = f.scale(most / back) }
+        }
+        p.gust[k] = p.gust[k].add(f)
+        p.swirl[k] = p.swirl[k].add(arm.cross(f))
+    }
+    if p.waters.len() > 0 { float(mut p) }
+}
+
+/// Lift and drag of a flat surface. Past about 15 degrees the lift lets go gently.
+priv fn lift_of(a: Blown, flow: math.Vec3, up: math.Vec3, ahead: math.Vec3) -> math.Vec3 {
+    let side = ahead.cross(up)
+    // Air that slides along the span does nothing.
+    let v = flow.sub(side.scale(flow.dot(side)))
+    let speed = v.length()
+    if speed < 0.3 { return math.Vec3.ZERO }
+    let into_wind = v.scale(1.0 / speed)
+    let sin = -into_wind.dot(up)
+    let cos = into_wind.dot(ahead)
+    let angle = std.f32.atan2(sin, cos.abs()) + a.now.input * 0.35
+    let press = HALF_AIR * speed * speed * a.area
+    let stall = std.f32.clamp(1.6 - angle.abs() * 3.0, 0.0, 1.0)
+    let gain = (4.6 * angle) * stall + std.f32.sin(2.0 * angle) * (1.0 - stall)
+    let s = std.f32.sin(angle)
+    let drag = 0.025 + gain * gain * 0.05 * stall + 1.8 * s * s * (1.0 - 0.6 * stall)
+    let rise = side.cross(into_wind).normalize_or_zero()
+    rise.scale(press * gain * (if rise.dot(up) < 0.0 { -1.0 } else { 1.0 })).sub(into_wind.scale(press * drag))
+}
+
+/// Turns a body towards an attitude, as a pilot's hands or an autopilot would.
+priv fn steady(mut p: Physics, k: u64, a: Blown, up: math.Vec3) {
+    if a.now.input <= 0.0 { return }
+    let want = a.now.up.normalize_or_zero()
+    let w = p.spin[k]
+    let omega = std.f32.TAU * a.hz
+    let about = up.cross(want)
+    let s = about.length()
+    let angle = std.f32.atan2(s, up.dot(want))
+    let bad = if s > 1.0e-5 { about.scale(angle / s) } else if up.dot(want) < 0.0 { out_of(p.basis[k], math.Vec3.X).scale(angle) } else { math.Vec3.ZERO }
+    let turn = w.dot(up)
+    let tilt = w.sub(up.scale(turn))
+    let push = bad.scale(omega * omega).sub(tilt.scale(2.0 * a.damping * omega))
+    if !a.now.free_turn { push = push.add(up.scale((a.now.rate - turn) * 2.0 * a.damping * omega)) }
+    // An angular acceleration, turned into a torque by the body's own inertia.
+    let most = omega * omega * 1.5
+    let l = push.length()
+    if l > most { push = push.scale(most / l) }
+    let r = p.basis[k]
+    let t = out_of(r, into(r, push.scale(a.now.input)).mul(p.inertia[k]))
+    p.swirl[k] = p.swirl[k].add(t)
+}
+
+/// Lifts what is under water, piece by piece, and slows it down there.
+priv fn float(mut p: Physics) {
+    for k in 0..p.live.len() {
+        if !p.awake[k] || (p.class[k] != LOOSE && p.class[k] != LIMB) || p.solid[k].kind == NOTHING { continue }
+        let o = p.owner[k].to_u64()
+        let at = p.pos[k]
+        for w in p.waters {
+            if (at.x - w.at.x).abs() > w.half.x || (at.z - w.at.z).abs() > w.half.y { continue }
+            let s = p.solid[k]
+            let r = p.basis[k]
+            // Half its height as it lies.
+            let tall = s.radius + (if s.kind == BOX { r.x_axis.y.abs() * s.half.x + r.y_axis.y.abs() * s.half.y + r.z_axis.y.abs() * s.half.z } else { r.y_axis.y.abs() * s.half.y })
+            if w.at.y <= at.y - tall || at.y < w.at.y - w.depth - tall { continue }
+            // In eighths, so that the deeper side is lifted more, which is what rights a boat.
+            let reach = if s.kind == BOX { s.half } else { math.Vec3 { x: s.radius, y: s.half.y + s.radius, z: s.radius } }
+            let part = volume(s) * WATER_WEIGHT * 0.125
+            let m = 1.0 / p.inv_mass[o]
+            for c in 0..8u64 {
+                let q = math.Vec3 { x: (if c & 1 == 0 { -0.5f32 } else { 0.5 }) * reach.x, y: (if c & 2 == 0 { -0.5f32 } else { 0.5 }) * reach.y, z: (if c & 4 == 0 { -0.5f32 } else { 0.5 }) * reach.z }
+                let arm = at.sub(p.pos[o]).add(out_of(r, q))
+                let under = w.at.y - (p.pos[o].y + arm.y - tall * 0.5)
+                if under <= 0.0 { continue }
+                let pushed = part * std.f32.min(under / tall, 1.0)
+                let flow = p.vel[o].add(p.spin[o].cross(arm))
+                // Water has to be moved out of the way. Softened so that it can't overshoot.
+                let rub = pushed * (1.2 + 1.5 * flow.length() / std.f32.max(tall, 0.05))
+                let slow = rub / (1.0 + rub / m * STEP * 8.0)
+                let f = p.gravity.scale(-pushed).sub(flow.scale(slow))
+                p.gust[o] = p.gust[o].add(f)
+                p.swirl[o] = p.swirl[o].add(arm.cross(f))
+            }
+            break
+        }
+    }
+}

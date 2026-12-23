@@ -1,0 +1,323 @@
+/// What gets thrown: each thing's shape as a distance, and what is known about it.
+///
+/// A shape fits in a ball of radius 1 about the origin. +X is right, +Y up and +Z towards the player.
+/// The insides are worked out in the shader (`host/gl/gore.js`), from the same numbers: change a shape
+/// here and its rim and hollows there.
+namespace viscera
+
+pub const HEART: u32 = 0
+pub const BRAIN: u32 = 1
+pub const LUNGS: u32 = 2
+pub const LIVER: u32 = 3
+pub const KIDNEY: u32 = 4
+pub const STOMACH: u32 = 5
+pub const EYE: u32 = 6
+pub const GUT: u32 = 7
+pub const BONE: u32 = 8
+/// A gallstone: gold, and for a while everything counts double.
+pub const STONE: u32 = 9
+/// A bag of donor blood: a life back, or some seconds.
+pub const BAG: u32 = 10
+/// Not to be cut.
+pub const VIAL: u32 = 11
+pub const MINE: u32 = 12
+/// A heart that still beats, and slows time.
+pub const BEATING: u32 = 13
+pub const KINDS: u64 = 14
+/// Kinds below this are ordinary organs.
+pub const PLAIN: u32 = 9
+
+/// What a kind is like to throw and to cut.
+@derive(Copy)
+pub struct Trait {
+    /// Metres from the middle to the furthest part.
+    pub size: f32
+    /// How much blood is in it, times that of a heart.
+    pub blood: f32
+    pub points: u32
+    /// How far from the middle a blade still meets it, as a share of its size.
+    pub reach: f32
+    /// It turns about this much, in radians a second.
+    pub spin: f32
+}
+
+pub fn trait_of(kind: u32) -> Trait {
+    match kind {
+        0 => Trait { size: 0.150, blood: 1.3, points: 12, reach: 0.72, spin: 1.5 }
+        1 => Trait { size: 0.158, blood: 0.8, points: 12, reach: 0.74, spin: 1.2 }
+        2 => Trait { size: 0.185, blood: 0.9, points: 10, reach: 0.74, spin: 0.9 }
+        3 => Trait { size: 0.180, blood: 1.2, points: 10, reach: 0.66, spin: 1.3 }
+        4 => Trait { size: 0.122, blood: 0.9, points: 14, reach: 0.76, spin: 1.9 }
+        5 => Trait { size: 0.165, blood: 0.7, points: 10, reach: 0.72, spin: 1.3 }
+        6 => Trait { size: 0.128, blood: 0.6, points: 16, reach: 0.72, spin: 0.7 }
+        7 => Trait { size: 0.178, blood: 0.8, points: 10, reach: 0.76, spin: 1.1 }
+        8 => Trait { size: 0.178, blood: 0.35, points: 14, reach: 0.62, spin: 2.6 }
+        9 => Trait { size: 0.092, blood: 0.5, points: 25, reach: 0.95, spin: 3.0 }
+        10 => Trait { size: 0.160, blood: 2.6, points: 15, reach: 0.70, spin: 0.8 }
+        11 => Trait { size: 0.150, blood: 0.0, points: 0, reach: 0.55, spin: 1.6 }
+        12 => Trait { size: 0.140, blood: 0.0, points: 0, reach: 0.72, spin: 1.2 }
+        _ => Trait { size: 0.160, blood: 1.8, points: 20, reach: 0.74, spin: 0.8 }
+    }
+}
+
+/// What a kind is called.
+pub fn name_of(kind: u32) -> str {
+    match kind {
+        0 => "heart"
+        1 => "brain"
+        2 => "lungs"
+        3 => "liver"
+        4 => "kidney"
+        5 => "stomach"
+        6 => "eyeball"
+        7 => "gut"
+        8 => "bone"
+        9 => "gallstone"
+        10 => "blood bag"
+        11 => "acid vial"
+        12 => "spiked mine"
+        _ => "beating heart"
+    }
+}
+
+pub fn kind_named(name: str) -> Option<u32> {
+    for k in 0..KINDS.to_u32() { if name_of(k) == name { return .Some(k) } }
+    .None
+}
+
+pub fn deadly(kind: u32) -> bool { kind == VIAL || kind == MINE }
+
+/// Which inside and outside the shader draws it with.
+pub fn drawn_as(kind: u32) -> u32 { if kind == BEATING { HEART } else { kind } }
+
+// ── Distances ──────────────────────────────────────────────────────────────────────────────────
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+@inline(always)
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// 0 at `a`, 1 at `b`, eased between.
+fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A tapering rod with round ends.
+priv fn rod(p: math.Vec3, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32) -> f32 {
+    let ab = b.sub(a)
+    let ap = p.sub(a)
+    let h = unit(ap.dot(ab) / ab.dot(ab))
+    ap.sub(ab.scale(h)).length() - (ra + (rb - ra) * h)
+}
+
+priv fn egg(p: math.Vec3, c: math.Vec3, r: math.Vec3) -> f32 {
+    let n = p.sub(c).div(r)
+    let k = n.length()
+    k * (k - 1.0) / larger(n.div(r).length(), 0.0001)
+}
+
+/// The smaller of two distances, rounded where they are within `k` of each other.
+priv fn join(a: f32, b: f32, k: f32) -> f32 {
+    let h = larger(k - (a - b).abs(), 0.0)
+    smaller(a, b) - h * h * 0.25 / k
+}
+
+/// `a` with `b` taken out of it.
+priv fn less(a: f32, b: f32, k: f32) -> f32 { -join(-a, b, k) }
+
+/// A smooth, endless field, from about -1.5 to 1.5.
+priv fn gyr(p: math.Vec3) -> f32 {
+    std.f32.sin(p.x) * std.f32.cos(p.y) + std.f32.sin(p.y) * std.f32.cos(p.z) + std.f32.sin(p.z) * std.f32.cos(p.x)
+}
+
+priv fn folds(p: math.Vec3) -> f32 {
+    let q = v3(
+        p.x * 8.2 + 0.9 * std.f32.sin(p.y * 5.0 + 0.7)
+        p.y * 8.2 + 0.9 * std.f32.sin(p.z * 5.0 + 0.7)
+        p.z * 8.2 + 0.9 * std.f32.sin(p.x * 5.0 + 0.7)
+    )
+    1.0 - ramp(0.0, 0.42, gyr(q).abs())
+}
+
+priv fn gut(p: math.Vec3) -> f32 {
+    let row = std.f32.clamp(std.f32.floor((p.y + 0.72) / 0.36), 0.0, 3.0)
+    let y = p.y + 0.54 - row * 0.36
+    let d = std.f32.hypot(larger(p.x.abs() - 0.46, 0.0), y)
+    let turn = std.f32.clamp(std.f32.floor((p.y + 0.54) / 0.36), 0.0, 2.0)
+    let s: f32 = if turn == 1.0 { -1.0 } else { 1.0 }
+    let ex = p.x * s - 0.46
+    if ex > 0.0 { d = (std.f32.hypot(ex, p.y + 0.36 - turn * 0.36) - 0.18).abs() }
+    let z = p.z - 0.07 * std.f32.sin(p.x * 4.0 + p.y * 3.0)
+    std.f32.hypot(d, z) - 0.17
+}
+
+/// Distance to a kind's surface, and which of its two colours it has there, 0 to 1.
+pub fn field(kind: u32, p: math.Vec3) -> (f32, f32) {
+    match kind {
+        0 => {
+            let body = join(
+                rod(p, v3(-0.05, 0.16, 0.0), v3(0.28, -0.60, 0.08), 0.49, 0.17)
+                rod(p, v3(-0.32, 0.10, 0.10), v3(0.08, -0.34, 0.16), 0.33, 0.22), 0.12
+            )
+            body = join(body, egg(p, v3(-0.40, 0.42, 0.0), v3(0.24, 0.22, 0.24)), 0.07)
+            body = join(body, egg(p, v3(0.30, 0.46, -0.10), v3(0.24, 0.20, 0.22)), 0.07)
+            let great = join(rod(p, v3(-0.02, 0.40, 0.0), v3(-0.04, 0.78, 0.0), 0.15, 0.14), rod(p, v3(-0.04, 0.80, 0.0), v3(0.20, 0.86, -0.08), 0.14, 0.12), 0.08)
+            great = join(great, rod(p, v3(0.20, 0.86, -0.08), v3(0.34, 0.62, -0.18), 0.12, 0.11), 0.05)
+            let blue = smaller(rod(p, v3(-0.35, 0.45, 0.0), v3(-0.37, 0.93, 0.0), 0.10, 0.10), rod(p, v3(0.10, 0.36, 0.26), v3(0.34, 0.72, 0.16), 0.125, 0.115))
+            let vessels = smaller(great, blue)
+            (join(body, vessels, 0.055), ramp(0.03, -0.03, vessels - body))
+        }
+        1 => {
+            let q = v3(p.x, p.y, p.z.abs() - 0.21)
+            let d = egg(q, v3(0.04, 0.12, 0.0), v3(0.74, 0.50, 0.30))
+            let low = egg(p, v3(-0.46, -0.32, 0.0), v3(0.30, 0.21, 0.34))
+            let stem = rod(p, v3(-0.18, -0.20, 0.0), v3(-0.30, -0.80, 0.0), 0.15, 0.095)
+            let all = join(join(d, low, 0.05), stem, 0.06)
+            // The little brain has finer folds, all level.
+            let fine = 0.022 * std.f32.sin(p.y * 62.0) * ramp(0.05, -0.05, low - d)
+            let on = ramp(-0.05, 0.06, stem - smaller(d, low))
+            (all + 0.085 * folds(p) * on * ramp(-0.05, 0.05, low - d) + fine * on, 1.0 - on)
+        }
+        2 => {
+            let m = v3(p.x.abs(), p.y, p.z)
+            // The left lung makes room for a heart.
+            let wide: f32 = if p.x > 0.0 { 0.36 } else { 0.40 }
+            let flat = v3(m.x, m.y, m.z / 0.80)
+            let lobe = join(rod(flat, v3(0.40, 0.42, 0.0), v3(0.53, -0.38, 0.0), 0.21, wide), egg(m, v3(0.60, -0.55, 0.0), v3(0.32, 0.30, 0.28)), 0.10)
+            lobe = less(lobe, egg(m, v3(0.06, -0.80, 0.0), v3(0.34, 0.50, 0.60)), 0.10)
+            // Clefts between the lobes.
+            let cleft = (m.y - 0.02 + 0.55 * (m.x - 0.5)).abs()
+            lobe += 0.055 * ramp(0.055, 0.0, cleft)
+            let ring = 0.012 * std.f32.sin(p.y * 58.0)
+            let pipe = smaller(rod(p, v3(0.0, 1.0, 0.0), v3(0.0, 0.36, 0.0), 0.095, 0.095) - ring, rod(m, v3(0.0, 0.40, 0.0), v3(0.36, 0.08, 0.0), 0.085, 0.07))
+            (join(lobe, pipe, 0.05), ramp(0.03, -0.03, pipe - lobe))
+        }
+        3 => {
+            let d = join(egg(p, v3(-0.34, 0.08, 0.0), v3(0.60, 0.50, 0.38)), egg(p, v3(0.42, 0.18, 0.0), v3(0.56, 0.28, 0.27)), 0.22)
+            d = less(d, egg(p, v3(0.30, -0.44, 0.10), v3(0.60, 0.42, 0.60)), 0.09)
+            d = less(d, rod(p, v3(0.13, 0.66, 0.40), v3(0.10, -0.40, 0.40), 0.10, 0.08), 0.09)
+            let gall = rod(p, v3(-0.06, -0.22, 0.24), v3(-0.12, -0.46, 0.25), 0.095, 0.135)
+            (join(d, gall, 0.03), ramp(0.02, -0.02, gall - d))
+        }
+        4 => {
+            let d = join(join(p.sub(v3(0.04, 0.40, 0.0)).length() - 0.41, p.sub(v3(0.04, -0.40, 0.0)).length() - 0.41, 0.1), p.sub(v3(0.17, 0.0, 0.0)).length() - 0.43, 0.2)
+            d = less(d, egg(p, v3(-0.47, 0.0, 0.0), v3(0.27, 0.24, 0.40)), 0.14)
+            let pipe = join(rod(p, v3(-0.05, 0.0, 0.0), v3(-0.40, -0.08, 0.02), 0.10, 0.075), rod(p, v3(-0.40, -0.08, 0.02), v3(-0.44, -0.78, 0.0), 0.075, 0.06), 0.06)
+            let red = rod(p, v3(0.0, 0.08, 0.05), v3(-0.62, 0.18, 0.05), 0.065, 0.060)
+            let cap = egg(p, v3(-0.02, 0.80, 0.0), v3(0.25, 0.13, 0.20))
+            let extra = smaller(smaller(pipe, red), cap)
+            (join(d, extra, 0.05), ramp(0.03, -0.03, extra - d))
+        }
+        5 => {
+            let d = join(p.sub(v3(0.34, 0.42, 0.0)).length() - 0.38, rod(p, v3(0.33, 0.30, 0.0), v3(0.24, -0.26, 0.0), 0.38, 0.33), 0.10)
+            d = join(d, rod(p, v3(0.24, -0.28, 0.0), v3(-0.34, -0.46, 0.0), 0.32, 0.18), 0.12)
+            let pipe = rod(p, v3(0.10, 0.98, 0.0), v3(0.16, 0.50, 0.0), 0.10, 0.12)
+            pipe = smaller(pipe, join(rod(p, v3(-0.34, -0.46, 0.0), v3(-0.52, -0.22, 0.0), 0.15, 0.145), rod(p, v3(-0.52, -0.22, 0.0), v3(-0.58, -0.74, 0.0), 0.145, 0.13), 0.05))
+            (join(d, pipe, 0.07), ramp(0.03, -0.03, pipe - d))
+        }
+        6 => {
+            let d = join(p.length() - 0.60, p.sub(v3(0.0, 0.0, 0.27)).length() - 0.40, 0.03)
+            let nerve = rod(p, v3(0.0, 0.0, -0.50), v3(0.14, -0.12, -1.0), 0.14, 0.12)
+            // Straps of the muscles that turned it.
+            for i in 0..4u32 {
+                let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.HALF_PI + 0.6)
+                nerve = smaller(nerve, rod(p, v3(c * 0.57, s * 0.57, -0.10), v3(c * 0.40, s * 0.40, -0.78), 0.075, 0.085))
+            }
+            (join(d, nerve, 0.05), ramp(0.03, -0.03, nerve - d))
+        }
+        7 => (gut(p), 0.0)
+        8 => {
+            let waist = 0.125 + 0.045 * p.x * p.x
+            let d = rod(p, v3(-0.62, 0.0, 0.0), v3(0.62, 0.0, 0.0), waist, waist)
+            let q = v3(p.x.abs(), p.y.abs(), p.z)
+            d = join(d, q.sub(v3(0.70, 0.15, 0.0)).length() - 0.21, 0.09)
+            (d, 0.0)
+        }
+        9 => {
+            // Cut like a gem by its neighbours.
+            let d = p.length() - 0.92
+            for i in 0..14u32 {
+                let y = 1.0 - (i.to_f32() + 0.5) / 7.0
+                let (s, c) = std.f32.sin_cos(i.to_f32() * 2.399963)
+                let r = std.f32.sqrt(1.0 - y * y)
+                d = larger(d, p.dot(v3(c * r, y, s * r)) - 0.74 - 0.07 * std.f32.sin(i.to_f32() * 2.7))
+            }
+            (d, 0.0)
+        }
+        _ => {
+            // A soft bag, fuller below, with two short tubes and a loop to hang it by.
+            let fat = 0.17 + 0.05 * std.f32.cos(p.y * 2.0 + 0.6) - 0.10 * p.x * p.x
+            let q = v3(larger(p.x.abs() - 0.36, 0.0), larger((p.y - 0.08).abs() - 0.48, 0.0), larger(p.z.abs() - fat + 0.14, 0.0))
+            let d = q.length() - 0.14
+            let m = v3(p.x.abs(), p.y, p.z)
+            let tube = smaller(rod(m, v3(0.16, -0.50, 0.0), v3(0.16, -0.88, 0.0), 0.055, 0.055), rod(m, v3(0.0, 0.88, 0.0), v3(0.17, 0.70, 0.0), 0.045, 0.05))
+            (join(d, tube, 0.03), ramp(0.02, -0.02, tube - d))
+        }
+    }
+}
+
+// ── Meshes ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Cells along each side of the ball a kind is made in. Folds and straps need smaller ones.
+priv fn fineness(kind: u32) -> u64 {
+    match kind { 1 => 35, 2 => 34, 7 => 34, 6 => 32, 8 => 34, 9 => 26, 10 => 28, _ => 30 }
+}
+
+pub fn organ_mesh(kind: u32) -> bxr.geo.Mesh {
+    match kind {
+        11 => vial_mesh()
+        12 => mine_mesh()
+        _ => {
+            let k = drawn_as(kind)
+            let m = net(k, fineness(k))
+            m.optimize()
+            m
+        }
+    }
+}
+
+/// Gives every vertex of `part` one of the two colours, and adds it to `m`.
+priv fn coloured(mut m: bxr.geo.Mesh, move part: bxr.geo.Mesh, u: f32, t: math.Transform) {
+    for i in 0..part.vertex_count() { part.set_uv(i, math.Vec2.new(u, 1.0)) }
+    m.append(part, t)
+}
+
+/// Straight glass with brass ends: nothing in a body has edges like these.
+priv fn vial_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let at = math.Transform.IDENTITY
+    coloured(mut m, bxr.geo.lathe([
+        math.Vec2.new(0.0, -0.60), math.Vec2.new(0.25, -0.60), math.Vec2.new(0.29, -0.54), math.Vec2.new(0.29, 0.40), math.Vec2.new(0.24, 0.52), math.Vec2.new(0.13, 0.60), math.Vec2.new(0.13, 0.72)
+    ], 24), 0.0, at)
+    coloured(mut m, bxr.geo.lathe([
+        math.Vec2.new(0.0, -0.78), math.Vec2.new(0.30, -0.78), math.Vec2.new(0.35, -0.73), math.Vec2.new(0.35, -0.52), math.Vec2.new(0.31, -0.47), math.Vec2.new(0.0, -0.47)
+    ], 24), 1.0, at)
+    coloured(mut m, bxr.geo.lathe([
+        math.Vec2.new(0.0, 0.66), math.Vec2.new(0.17, 0.66), math.Vec2.new(0.20, 0.70), math.Vec2.new(0.20, 0.88), math.Vec2.new(0.12, 0.96), math.Vec2.new(0.0, 0.97)
+    ], 24), 1.0, at)
+    for i in 0..3u64 {
+        let turn = math.Quat.from_rotation_y(i.to_f32() * std.f32.TAU / 3.0)
+        coloured(mut m, bxr.geo.capsule(0.035, 1.15, 8), 1.0, math.Transform.from_rotation_translation(turn, turn.mul_vec3(v3(0.0, -0.02, 0.325))))
+    }
+    m
+}
+
+priv fn mine_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    coloured(mut m, bxr.geo.icosphere(0.50, 3), 0.0, math.Transform.IDENTITY)
+    coloured(mut m, bxr.geo.torus(0.50, 0.045, 32, 8), 0.0, math.Transform.IDENTITY)
+    for i in 0..18u32 {
+        let y = 1.0 - (i.to_f32() + 0.5) / 9.0
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.399963)
+        let r = std.f32.sqrt(1.0 - y * y)
+        let way = v3(c * r, y, s * r)
+        let turn = math.Quat.from_rotation_arc(math.Vec3.Y, way)
+        coloured(mut m, bxr.geo.cone(0.105, 0.56, 10), 1.0, math.Transform.from_rotation_translation(turn, way.scale(0.72)))
+    }
+    m
+}

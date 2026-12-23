@@ -171,7 +171,7 @@ export const CUBE = 0, SPHERE = 1, QUAD = 2, FLOOR = 3;
 
 export async function showcase(renderer, options) {
   [cube(), sphere(), quad(), floor()].forEach((m, id) => renderer.setMesh(id, m.vertices, m.indices));
-  const { SHADE_UNLIT, SHADE_LIT, SHADE_GLOW, SHADE_TEXT, SHADE_GRID, MATF_BLEND, MATF_ADDITIVE, MATF_TWO_SIDED, MATF_NO_DEPTH_WRITE } = abi;
+  const { SHADE_UNLIT, SHADE_LIT, SHADE_GLOW, SHADE_TEXT, SHADE_GRID, SHADE_LIQUID, MATF_BLEND, MATF_ADDITIVE, MATF_TWO_SIDED, MATF_NO_DEPTH_WRITE } = abi;
   // Before the materials: a text material sends the renderer looking for the real font.
   renderer.setTexture(abi.TEX_FONT, await font());
   renderer.setTexture(2, await checker());
@@ -188,6 +188,10 @@ export async function showcase(renderer, options) {
     { shade: SHADE_UNLIT, color: [0.02, 0.03, 0.05], opacity: 0.7, flags: MATF_BLEND },
     { shade: SHADE_TEXT, color: [4, 4, 4], flags: MATF_BLEND },
     { shade: SHADE_LIT, metallic: 1, roughness: 0.2, color: [0.9, 0.9, 0.92] }, // 18
+    // Seen from close by, seen from far away, and mirroring the sky.
+    { shade: SHADE_LIQUID, texture: 2, roughness: 0.1, color: [0.8, 0.05, 0.03], emissive: [0.2, 0.004, 0.004], metallic: 1.5, params: [0, 0.1, 0, 0.9] },
+    { shade: SHADE_LIQUID, texture: 2, roughness: 0.3, color: [0.8, 0.3, 0.1], emissive: [0.2, 0.02, 0.01], metallic: 1 },
+    { shade: SHADE_LIQUID, roughness: 0.1, color: [0.8, 0.05, 0.03], emissive: [0.2, 0.004, 0.004] }, // 21
   ];
   renderer.setMaterials(materials(list), list.length);
   const x = experience(options);
@@ -200,6 +204,7 @@ export async function showcase(renderer, options) {
     { mesh: QUAD, material: 14, at: [{ pos: [1.9, 1.15, -3], scale: [0.45, 0.45, 1] }] },
     { mesh: CUBE, material: 15, at: [{ pos: [-0.9, 0.35, -2.6], scale: [0.4, 0.4, 0.4], rot: [0, 0.38, 0, 0.92] }] },
     { mesh: CUBE, material: 18, at: [-0.3, 0.3, 0.9].map((v, i) => ({ pos: [v, 0.35, -2.6], scale: [0.4, 0.2 + i * 0.1, 0.4], rot: [0, 0.2 * i, 0, 1 - 0.02 * i * i], color: rgba(1, 1 - i * 0.3, 1 - i * 0.4) })) },
+    ...[19, 20, 21].map((material, i) => ({ mesh: SPHERE, material, at: [{ pos: [-0.55 + i * 0.35, 0.2, -1.9], scale: [0.3, 0.3, 0.3] }] })),
     { mesh: QUAD, material: 16, at: [{ pos: [0, 2.35, -3], scale: [2.6, 0.45, 1] }] },
     { mesh: QUAD, material: 17, at: text('Blood XR, sharp text 0123', [-1.12, 2.38, -2.99], 0.15).concat(text('smaller text stays readable at a glance', [-1.0, 2.24, -2.99], 0.07, rgba(0.6, 0.8, 1))) },
   ]);

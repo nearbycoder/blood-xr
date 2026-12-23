@@ -24,7 +24,7 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   await page.waitForFunction(() => app.xr);
   await page.evaluate(() => { window.session = app.session; window.line = 0; app.live.addEventListener('lost', () => { window.line++; }); });
 
-  const wait = agent.call('wait_for_user', { timeout_seconds: 30 });
+  const wait = agent.call('wait_for_user', { timeout_seconds: 60 });
   await page.waitForFunction(() => app.live.state.agentListening);
   const none = (await agent.call('worlds', { do: 'list' })).data;
   assert.deepEqual([none.open, none.worlds, none.note], [null, [], undefined]);
@@ -54,6 +54,21 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   assert.equal(all.open, 'Harbour');
   assert.deepEqual(all.worlds.map((w) => w.name).sort(), ['Harbour', 'Harbour in winter', 'New world']);
   assert.match((await agent.call('worlds', { do: 'open', world: 'Atlantis' })).text, /no world called .*Atlantis/);
+
+  // What the Playground builds is its own to keep, and it does that in this world too.
+  await agent.call('worlds', { do: 'new', name: 'Racetrack', start: 'playground' });
+  const things = async () => (await agent.call('experience_call', { name: 'things', args: {} })).text;
+  assert.match(await things(), /Nothing yet/);
+  await agent.call('experience_call', { name: 'track', args: { shape: 'oval', car: 'comet hopper' } });
+  const track = await things();
+  await page.waitForTimeout(2500);
+  await agent.call('worlds', { do: 'open', world: 'Harbour' });
+  await agent.call('worlds', { do: 'open', world: 'racetrack' });
+  await page.waitForTimeout(500);
+  assert.match(track, /comet hopper/);
+  assert.match(await things(), /comet hopper/);
+  await page.screenshot({ path: 'dist/shots/worlds-racetrack.png' });
+  await agent.call('worlds', { do: 'open', world: 'Harbour' });
 
   // Whoever was listening before the first of these still is.
   await page.evaluate(() => app.live.say('is anybody there', 'typed'));

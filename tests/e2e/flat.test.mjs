@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { drawn, open } from './browser.mjs';
 
 const RIGHT = abi.IN_HANDS + abi.HAND_STRIDE;
 const LEFT = abi.IN_HANDS;
@@ -334,6 +334,7 @@ test('flat: pointer lock looks around from the centre', async (t) => {
 test('flat: an embedded canvas shares the page until it is used', async (t) => {
   const { page, input } = await stage(t, EMBEDDED);
   const scroll = () => page.evaluate(() => scrollY);
+  await drawn(page);
   await page.mouse.move(400, 450);
   await page.keyboard.press('ArrowDown');
   await page.waitForFunction(() => scrollY > 0);

@@ -1,5 +1,5 @@
 // Speaks as `pi --mode rpc` does, and loads the extension it is given as Pi would.
-import { COMMAND, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
 
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const resume = option('--session');
@@ -35,7 +35,12 @@ eachMessage(async (m) => {
         tools: { call: async (name, input) => ((await gate(`mcp__blood_xr__${name}`, input)) ? tools.call(name, input) : { isError: true, content: [{ text: 'blocked' }] }) }, stopped,
         use: (name) => send({ type: 'tool_execution_start', toolName: `mcp__blood_xr__${name}` }),
         say: (delta) => send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } }),
-        allowed: () => gate('bash', { command: COMMAND }),
+        async allowed() {
+          send({ type: 'tool_execution_start', toolCallId: 'b1', toolName: 'bash', args: { command: COMMAND } });
+          const yes = await gate('bash', { command: COMMAND });
+          send({ type: 'tool_execution_end', toolCallId: 'b1', toolName: 'bash', result: { content: [{ type: 'text', text: yes ? WROTE : 'blocked' }] }, isError: !yes });
+          return yes;
+        },
       });
       if (answer === null) send({ type: 'agent_settled', aborted: true }); else end(answer);
     } catch (e) { end('', e.message); }

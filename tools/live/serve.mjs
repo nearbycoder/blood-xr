@@ -49,6 +49,8 @@ export async function serveLive(argv) {
     say();
   };
   invite();
+  bridge.on('voice', (text) => say(text));
+  bridge.voice.start();
   bridge.on('paired', (name) => say(`${name} is paired. It won't need a code again.`));
   bridge.on('joined', (p) => say(`${p.name} opened ${p.experience}.`));
   bridge.on('opened', (p) => say(`${p.name} went on to ${p.world ? `"${p.world.name}", a world of their own` : p.experience}.`));

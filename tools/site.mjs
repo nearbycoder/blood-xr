@@ -5,6 +5,7 @@
 //   node tools/site.mjs --serve     and serve it, at / and at /blood-xr/
 //   node tools/site.mjs --keep      use the worlds it built last time
 //   node tools/site.mjs --pictures  retake the posters and the social card first (needs Chrome)
+//   node tools/site.mjs --pictures atrium heart   retake only these posters
 //
 // Pages are plain HTML that also works straight from the repository, where they show only `hello`.
 // Here, each marked part is written out again for every world in site/worlds.json that was built.
@@ -28,7 +29,7 @@ const text = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 const quoted = (s) => text(s).replace(/"/g, '&quot;');
 const poster = (w) => (existsSync(join(root, `site/posters/${w.id}.webp`)) ? `site/posters/${w.id}.webp` : '');
 
-const view = (w, up, label, more = '') => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click" aria-label="${quoted(label)}"${more}></blood-xr>${poster(w) && `<img src="${up}${poster(w)}" alt="" loading="lazy" decoding="async">`}`;
+const view = (w, up, label, more = '') => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click"${w.fingers ? ` fingers="${w.fingers}"` : ''} aria-label="${quoted(label)}"${more}></blood-xr>${poster(w) && `<img src="${up}${poster(w)}" alt="" loading="lazy" decoding="async">`}`;
 
 /** What goes between `<!-- name -->` and `<!-- /name -->`. `up` leads from the page to the root. */
 export const parts = {
@@ -153,7 +154,7 @@ export function serveSite(port = 0) {
 }
 
 /** Retakes site/posters and the social card from the worlds themselves. */
-async function pictures(worlds) {
+async function pictures(worlds, only) {
   const { chromium } = await import('playwright-core');
   const { server, port } = await serveSite();
   const browser = await chromium.launch({ channel: 'chrome' });
@@ -170,12 +171,23 @@ async function pictures(worlds) {
     writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
     console.log(path);
   };
-  for (const w of shown(worlds)) {
+  for (const w of shown(worlds).filter((w) => !only.length || only.includes(w.id))) {
     await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
     await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(worlds), blood-xr::part(bar) { display: none !important }' });
+    if (w.pictureOf) {
+      // A world that starts empty: what to put in it, and the key that sets it going.
+      await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 20);
+      for (const order of w.pictureOf.ask) {
+        await page.evaluate((order) => document.querySelector('blood-xr').app.x.restore('@do', order), order);
+        await page.waitForTimeout(1000);
+      }
+      await page.keyboard.down(w.pictureOf.hold);
+    }
     await page.waitForTimeout(w.pictureAfter ?? 4000);
     await save(`site/posters/${w.id}.webp`, 'image/webp', 0.8);
+    if (w.pictureOf) await page.keyboard.up(w.pictureOf.hold);
   }
+  if (only.length) { await browser.close(); server.close(); return; }
   worlds = await assemble({ keep: true });
   await page.setViewportSize({ width: 1200, height: 630 });
   await page.goto(`http://localhost:${port}/`);
@@ -191,7 +203,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const wants = (flag) => process.argv.includes(flag);
   let worlds = await assemble({ keep: wants('--keep') });
   if (wants('--pictures')) {
-    await pictures(worlds);
+    await pictures(worlds, process.argv.slice(process.argv.indexOf('--pictures') + 1).filter((a) => !a.startsWith('--')));
     worlds = await assemble({ keep: true });
   }
   console.log(`dist/site: ${worlds.map((w) => w.id).join(', ')}`);

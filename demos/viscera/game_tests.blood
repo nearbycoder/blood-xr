@@ -1,0 +1,357 @@
+namespace viscera
+
+const DT: f32 = 1.0 / 90.0
+
+/// A player made of numbers: a head and two controllers, or a mouse. It sees only where things are.
+struct Player {
+    w: bxr.World
+    g: Game
+    f: bxr.input.Frame
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+    /// What each hand is swinging at, how far through the swing it is, and which way it goes.
+    goal: [math.Vec3; 2]
+    phase: [f32; 2]
+    way: [math.Vec3; 2]
+}
+
+fn player(mode: u32, eye: f32) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(blank)
+    f.mode = mode
+    f.beat = bxr.abi.NO_BEAT
+    f.view_count = 1
+    f.head = bxr.input.Pose { pos: v3(0.0, eye, 0.0), rot: math.Quat.IDENTITY }
+    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 200.0) }
+    for i in 0..2u64 {
+        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
+        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    }
+    let p = Player {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 4096, 0.0)
+        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0), goal: [math.Vec3.ZERO; 2], phase: [9.0; 2], way: [math.Vec3.X; 2]
+    }
+    for i in 0..2u64 { point(mut p, i, v3(if i == 0 { -0.3 } else { 0.3 }, eye - 0.5, -1.5)) }
+    for _ in 0..40u64 { frame(mut p) }
+    p
+}
+
+/// One frame, as `exports.blood` runs it.
+fn frame(mut p: Player) {
+    p.f.dt = DT
+    p.f.time += DT
+    let f = p.f
+    p.w.rig.apply(mut f)
+    p.w.begin()
+    update(mut p.g, mut p.w, f)
+    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+
+/// Points hand `i`, or the mouse, at a place.
+fn point(mut p: Player, i: u64, at: math.Vec3) {
+    if p.f.mode == bxr.abi.MODE_FLAT {
+        let d = at.sub(p.f.head.pos)
+        p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
+        p.f.hands[1].linear_vel = v3(0.01, 0.0, 0.0)
+        return
+    }
+    let hand = v3(if i == 0 { -0.18 } else { 0.18 }, p.f.head.pos.y - 0.35, -0.32)
+    let rot = along(at.sub(hand).normalize_or_zero(), math.Quat.IDENTITY)
+    p.f.hands[i].aim = bxr.input.Pose { pos: hand, rot }
+    p.f.hands[i].grip = p.f.hands[i].aim
+}
+
+fn trigger(mut p: Player, i: u64, on: bool) {
+    p.f.hands[i].trigger = if on { 1.0 } else { 0.0 }
+    p.f.hands[i].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+/// Where a button is, in the world.
+fn button(p: Player, act: Act) -> math.Vec3 {
+    for wire in p.g.menu.wires {
+        if wire.screen != p.g.menu.screen || wire.act != act { continue }
+        let panel = p.g.menu.panels[index(wire.screen)]
+        let r = panel.rect(wire.id)
+        return panel.pose().point(v3(r.x, r.y, 0.0))
+    }
+    assert false
+    math.Vec3.ZERO
+}
+
+/// Waits a moment, points at a button and presses it as anyone would.
+fn press(mut p: Player, act: Act) {
+    for _ in 0..40u64 { frame(mut p) }
+    let at = button(p, act)
+    for _ in 0..12u64 {
+        point(mut p, 1, at)
+        frame(mut p)
+    }
+    trigger(mut p, 1, true)
+    for _ in 0..6u64 { frame(mut p) }
+    trigger(mut p, 1, false)
+    for _ in 0..4u64 { frame(mut p) }
+}
+
+fn start(mut p: Player, act: Act) {
+    press(mut p, .ChooseMode)
+    assert p.g.menu.screen == .Modes
+    press(mut p, act)
+    assert p.g.stage == .Playing && !p.g.menu.up()
+}
+
+/// Swings at whatever is high enough, and never at what mustn't be cut.
+fn swing(mut p: Player) {
+    let flat = p.f.mode == bxr.abi.MODE_FLAT
+    for i in 0..2u64 {
+        if flat && i == 0 { continue }
+        if p.phase[i] > 1.0 {
+            p.phase[i] = 9.0
+            for k in 0..PIECES {
+                let q = p.g.flock.all[k]
+                if !q.used || q.cuts > 0 || deadly(q.kind) || q.vel.y > 1.2 { continue }
+                if !flat && (q.pos.x < 0.0) != (i == 0) { continue }
+                let clear = true
+                for m in 0..PIECES {
+                    let o = p.g.flock.all[m]
+                    if o.used && deadly(o.kind) && o.pos.distance(q.pos) < 0.45 { clear = false }
+                }
+                if !clear { continue }
+                p.goal[i] = q.pos.add(q.vel.scale(0.075)).sub(v3(0.0, 0.5 * GRAVITY * 0.0056, 0.0))
+                let a = 0.7 * std.f32.sin(k.to_f32() * 2.0)
+                p.way[i] = v3(std.f32.cos(a), std.f32.sin(a), 0.0).scale(if i == 0 { -0.42 } else { 0.42 })
+                p.phase[i] = 0.0
+                break
+            }
+            if p.phase[i] > 1.0 { continue }
+        }
+        p.phase[i] += DT / 0.15
+        point(mut p, i, p.goal[i].add(p.way[i].scale(p.phase[i] * 2.0 - 1.0)))
+    }
+}
+
+test "a classic round from the menu to the result and back" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    assert p.g.stage == .Menu && p.g.menu.screen == .Main
+    start(mut p, .PlayClassic)
+    assert p.g.round.mode == .Classic
+    // Nobody swings, so three fall and it is over.
+    let n: u64 = 0
+    while p.g.stage == .Playing && n < 4000 {
+        frame(mut p)
+        n += 1
+    }
+    assert p.g.stage == .Over && p.g.round.lost == LIVES && p.g.round.missed == 3 && p.g.menu.screen == .Results
+    press(mut p, .Again)
+    assert p.g.stage == .Playing && p.g.round.lost == 0
+    set_paused(mut p.g, mut p.w, true)
+    assert p.g.paused && p.g.menu.screen == .Pause
+    press(mut p, .AskEnd)
+    assert p.g.menu.screen == .Confirm && p.g.stage == .Playing
+    press(mut p, .End)
+    assert p.g.stage == .Over
+    press(mut p, .MainMenu)
+    assert p.g.stage == .Menu && p.g.menu.screen == .Main
+}
+
+/// Plays the last `seconds` of a timed round with both blades.
+fn play_out(eye: f32, seconds: f32) -> Player {
+    let p = player(bxr.abi.MODE_VR, eye)
+    start(mut p, .PlayTimed)
+    p.g.round.left = seconds
+    let n: u64 = 0
+    while p.g.stage == .Playing && n < 12000 {
+        swing(mut p)
+        frame(mut p)
+        n += 1
+    }
+    let r = p.g.round
+    assert p.g.stage == .Over && r.cut > r.missed * 2
+    p
+}
+
+test "two blades cut nearly all of it, and the best score is kept" {
+    let p = play_out(1.65, 60.0)
+    let r = p.g.round
+    assert r.cut > 40 && r.critical > 0 && r.critical < r.cut
+    assert p.g.best[1] == r.score && r.score > 500
+    assert p.w.saved("best timed").is_some()
+    assert p.g.gore.level > 0.10 && p.g.gore.marks_left() > 40
+}
+
+test "it plays as well from a chair" {
+    let p = play_out(1.15, 40.0)
+    assert p.g.round.cut > 20
+}
+
+test "one mouse plays too" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    start(mut p, .PlayTimed)
+    p.g.round.left = 60.0
+    let n: u64 = 0
+    while p.g.stage == .Playing && n < 12000 {
+        swing(mut p)
+        frame(mut p)
+        n += 1
+    }
+    assert p.g.stage == .Over && p.g.round.cut > 25
+}
+
+test "a swinging hand presses nothing, with the trigger or without it" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    for screen in [Screen.Main, Screen.Pause, Screen.Results] {
+        p.g.menu.open(mut p.w, screen)
+        for i in 0..700u64 {
+            let a = std.f32.sin(i.to_f32() * 0.17)
+            let b = std.f32.sin(i.to_f32() * 0.031)
+            let at = v3(0.55 * a, 1.5 + 0.35 * b, -1.2)
+            for h in 0..2u64 {
+                point(mut p, h, at)
+                // Hands move with the swing, as arms do.
+                p.f.hands[h].grip.pos = p.f.hands[h].grip.pos.add(v3(0.3 * a, 0.0, 0.0))
+                p.f.hands[h].aim.pos = p.f.hands[h].grip.pos
+                p.f.hands[h].linear_vel = v3(4.0 * std.f32.cos(i.to_f32() * 0.17), 0.0, 0.0)
+                trigger(mut p, h, (i / 9) % 2 == 0)
+            }
+            // The ends of the swing are slow, but the trigger is let go while it is fast.
+            frame(mut p)
+            assert p.g.menu.screen == screen
+        }
+        for h in 0..2u64 {
+            trigger(mut p, h, false)
+            p.f.hands[h].linear_vel = math.Vec3.ZERO
+        }
+        for _ in 0..20u64 { frame(mut p) }
+    }
+}
+
+test "a screen that has just come up takes no press, not even one that is already down" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    for _ in 0..40u64 { frame(mut p) }
+    let at = button(p, .ChooseMode)
+    for _ in 0..10u64 {
+        point(mut p, 1, at)
+        frame(mut p)
+    }
+    trigger(mut p, 1, true)
+    for _ in 0..5u64 { frame(mut p) }
+    p.g.menu.open(mut p.w, .Main)
+    for _ in 0..60u64 { frame(mut p) }
+    trigger(mut p, 1, false)
+    for _ in 0..5u64 { frame(mut p) }
+    assert p.g.menu.screen == .Main
+    // Pressed and let go within the first moment.
+    p.g.menu.open(mut p.w, .Main)
+    trigger(mut p, 1, true)
+    for _ in 0..8u64 { frame(mut p) }
+    trigger(mut p, 1, false)
+    for _ in 0..8u64 { frame(mut p) }
+    assert p.g.menu.screen == .Main
+    // And afterwards it works.
+    press(mut p, .ChooseMode)
+    assert p.g.menu.screen == .Modes
+}
+
+test "a pause freezes everything, puts the blades away, and comes back after a count" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayClassic)
+    for _ in 0..90u64 { frame(mut p) }
+    assert p.g.blades[1].live
+    set_paused(mut p.g, mut p.w, true)
+    frame(mut p)
+    let was = p.g.round.time
+    let at = p.g.flock.all[0].pos
+    for _ in 0..200u64 { frame(mut p) }
+    assert p.g.round.time == was && p.g.flock.all[0].pos == at && !p.g.blades[0].live && !p.g.blades[1].live
+    press(mut p, .Resume)
+    assert !p.g.paused && p.g.count > 0.0 && p.g.round.time == was
+    let n: u64 = 0
+    while p.g.count > 0.0 {
+        frame(mut p)
+        n += 1
+        assert n < 400
+    }
+    assert n > 150
+    frame(mut p)
+    assert p.g.round.time > was
+}
+
+test "settings are kept, and the amount of blood is what flies" {
+    let most: [u64; 3] = [0; 3]
+    for amount in 0..3u32 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        press(mut p, .OpenSettings)
+        press(mut p, match amount { 0 => .Light, 1 => .Full, _ => .Flood })
+        assert p.g.set.blood == amount
+        assert (p.w.saved("blood") ?? "") == "$amount"
+        press(mut p, .Back)
+        start(mut p, .PlayCalm)
+        for _ in 0..1500u64 {
+            swing(mut p)
+            frame(mut p)
+            most[amount.to_u64()] = std.num.max(most[amount.to_u64()], p.g.gore.flying())
+        }
+    }
+    assert most[0] * 2 < most[1] && most[1] < most[2]
+}
+
+test "a beating heart slows the world and not the player" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayCalm)
+    let _ = p.g.round.slice(BEATING, 0, 0.3)
+    for _ in 0..60u64 { frame(mut p) }
+    assert p.g.pace < 0.45
+    for _ in 0..420u64 { frame(mut p) }
+    assert p.g.pace > 0.95
+}
+
+test "in a room the well stands where the player looked, on their floor" {
+    let p = player(bxr.abi.MODE_AR, 1.6)
+    let at = p.w.pos(p.g.place.pool)
+    assert at.z < -1.0 && at.y.abs() < 0.05
+    assert !p.w.shown(p.g.place.floor)
+    start(mut p, .PlayClassic)
+    assert p.g.gore.ground.wall == 0.0
+}
+
+test "a round allocates nothing once it is warm" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.g.set.blood = 2
+    start(mut p, .PlayTimed)
+    for _ in 0..500u64 {
+        swing(mut p)
+        frame(mut p)
+    }
+    let cut = p.g.round.cut
+    let before = std.perf.heap_allocs()
+    for _ in 0..6000u64 {
+        swing(mut p)
+        frame(mut p)
+    }
+    assert std.perf.heap_allocs() == before
+    assert p.g.round.cut > cut + 25 && p.g.stage == .Playing
+}
+
+test "the bloodiest round stays inside the budget" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.g.set.blood = 2
+    start(mut p, .PlayTimed)
+    let draws: u32 = 0
+    let triangles: u32 = 0
+    while p.g.stage == .Playing {
+        swing(mut p)
+        if p.g.time.to_u32() % 9 == 0 && p.g.gore.gush <= 0.0 { p.g.gore.fountain(2.0) }
+        frame(mut p)
+        draws = std.num.max(draws, p.out[bxr.abi.OUT_DRAWS])
+        triangles = std.num.max(triangles, p.out[bxr.abi.OUT_TRIANGLES])
+    }
+    dbg(draws)
+    dbg(triangles)
+    assert draws <= 60 && triangles <= 150_000
+}

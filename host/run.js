@@ -40,6 +40,8 @@ class App extends EventTarget {
   frames = 0;
   /** What `openSession` returned, while in a headset. */
   xr = null;
+  /** Whether there are words to read that may be off to the side. The edges of the view stay sharper then. */
+  reading = false;
   /** What stopped the experience, if something did. */
   error = null;
   x = null;
@@ -359,6 +361,7 @@ class App extends EventTarget {
       try {
         input.write(frame, pose, this.x.input);
         if (!this.#step(now)) return;
+        quality.reading = this.reading;
         quality.update(now, pose);
         renderer.drawXR(this.x, frame, pose);
       } catch (error) {
@@ -556,7 +559,9 @@ class App extends EventTarget {
       const a = x.events[at + 1];
       switch (x.events[at]) {
         case abi.EVENT_SOUND:
-          this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6]);
+          // No place means inside the head, for the engine of what someone sits in.
+          if (Number.isNaN(f[at + 4])) this.audio.play(a, f[at + 2], f[at + 3]);
+          else this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6]);
           break;
         case abi.EVENT_HAPTIC:
           this.input?.pulse(a, f[at + 2], f[at + 3]);
@@ -574,6 +579,9 @@ class App extends EventTarget {
           break;
         case abi.EVENT_SONG:
           this.#playSong(x.text(a), f[at + 2], f[at + 3], f[at + 4], f[at + 5]);
+          break;
+        case abi.EVENT_VOLUME:
+          this.#music?.setVolume(f[at + 1]);
           break;
         case abi.EVENT_LOG:
           console.log(x.text(a));

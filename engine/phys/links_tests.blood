@@ -1,0 +1,278 @@
+namespace bxr.phys
+
+const UP: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+
+fn post(mut p: Physics, pos: math.Vec3) -> BodyId {
+    p.add(Body { shape: .Box { half: math.Vec3.splat(0.05) }, kind: .Static, pos })
+}
+
+fn log(half: math.Vec3, pos: math.Vec3, mass: f32) -> Body {
+    Body { shape: .Box { half }, pos, mass, linear_damping: 0.0, angular_damping: 0.0 }
+}
+
+/// Energy of everything that moves, from the solver's own numbers.
+fn energy(p: Physics) -> f32 {
+    let e: f32 = 0.0
+    for i in 0..p.live.len() {
+        if !p.live[i] || p.class[i] != LOOSE { continue }
+        let w = into(p.basis[i], p.spin[i])
+        let m = 1.0 / p.inv_mass[i]
+        e += 0.5 * m * p.vel[i].length_sq() + 0.5 * w.mul(w).dot(p.inertia[i]) + m * 9.81 * p.pos[i].y
+    }
+    e
+}
+
+// ── Compounds ──────────────────────────────────────────────────────────────────────────────────
+
+test "a box made of two halves is the box" {
+    let p = Physics.new()
+    let whole = p.add(log(at(0.2, 0.1, 0.05), at(0.0, 0.0, 0.0), 8.0))
+    let halves = p.add_pieces(Body { shape: .Nothing, pos: at(3.0, 0.0, 0.0), rot: math.Quat.from_rotation_z(0.7) }, [
+        Piece { shape: .Box { half: at(0.1, 0.1, 0.05) }, pos: at(0.6, 1.0, 0.0), mass: 4.0 }
+        Piece { shape: .Box { half: at(0.1, 0.1, 0.05) }, pos: at(0.8, 1.0, 0.0), mass: 4.0 }
+    ])
+    assert near(p.mass(halves), 8.0, 0.001)
+    let a = p.inertia[whole.slot.to_u64()]
+    let b = p.inertia[halves.slot.to_u64()]
+    assert near(a.x + a.y + a.z, b.x + b.y + b.z, 0.001)
+    assert near(a.length(), b.length(), 0.001)
+    // The frame it was made in is the frame it is asked for.
+    let (pos, rot) = p.pose(halves)
+    assert pos.distance(at(3.0, 0.0, 0.0)) < 0.0001 && near(rot.dot(math.Quat.from_rotation_z(0.7)).abs(), 1.0, 0.0001)
+    assert p.center(halves).distance(at(3.0, 0.0, 0.0).add(math.Quat.from_rotation_z(0.7).mul_vec3(at(0.7, 1.0, 0.0)))) < 0.0001
+    assert p.count() == 2 && p.shapes() == 4
+}
+
+test "a slanted compound keeps its inertia whichever way it is built" (seed: u64) {
+    let turn = math.Quat.from_euler(.Xyz, seed.to_f32() * 0.7, seed.to_f32() * 1.3, 0.4)
+    let p = Physics.new()
+    let make = [
+        Piece { shape: .Box { half: at(0.3, 0.05, 0.05) }, mass: 3.0 }
+        Piece { shape: .Sphere { radius: 0.1 }, pos: at(0.3, 0.1, 0.0), mass: 2.0 }
+        Piece { shape: .Capsule { radius: 0.05, half: 0.2 }, pos: at(0.0, 0.2, 0.1), mass: 1.0 }
+    ]
+    let a = p.add_pieces(Body { shape: .Nothing, angular: at(1.0, 2.0, 3.0) }, make)
+    for i in 0..3u64 { make[i].pos = turn.mul_vec3(make[i].pos); make[i].rot = turn }
+    let b = p.add_pieces(Body { shape: .Nothing, rot: turn.conjugate(), pos: at(5.0, 0.0, 0.0), angular: at(1.0, 2.0, 3.0) }, make)
+    let ia = a.slot.to_u64()
+    let ib = b.slot.to_u64()
+    // The same thing turning the same way has the same angular momentum.
+    let la = out_of(p.basis[ia], into(p.basis[ia], p.spin[ia]).mul(p.inertia[ia]))
+    let lb = out_of(p.basis[ib], into(p.basis[ib], p.spin[ib]).mul(p.inertia[ib]))
+    assert la.distance(lb) < 0.001 * la.length()
+}
+
+test "a table stands on its legs and tips when it is pushed past them" {
+    let p = floored()
+    let legs: Vec<Piece> = [Piece { shape: .Box { half: at(0.6, 0.02, 0.4) }, pos: at(0.0, 0.72, 0.0) }]
+    for i in 0..4u64 {
+        let x: f32 = if i % 2 == 0 { -0.5 } else { 0.5 }
+        let z: f32 = if i < 2 { -0.3 } else { 0.3 }
+        legs.push(Piece { shape: .Box { half: at(0.03, 0.35, 0.03) }, pos: at(x, 0.35, z) })
+    }
+    let table = p.add_pieces(Body { shape: .Nothing, pos: at(0.0, 0.01, 0.0) }, legs)
+    let cup = p.add(cube(0.04, at(0.3, 0.80, 0.0)))
+    run(mut p, 3.0)
+    assert where_is(p, table).length() < 0.01
+    assert near(where_is(p, cup).y, 0.78, 0.01)
+    assert p.asleep(table) && p.asleep(cup)
+    // A hit on the cup's table wakes the cup too.
+    p.impulse_at(table, at(p.mass(table) * 8.0, 0.0, 0.0), at(-0.6, 0.72, 0.0))
+    assert !p.asleep(cup)
+    run(mut p, 4.0)
+    let (_, rot) = p.pose(table)
+    assert rot.mul_vec3(UP).y < 0.7
+    for i in 0..p.pos.len() { assert p.pos[i].y > -0.02 || p.solid[i].kind == PLANE }
+}
+
+test "a compound is found, hit and removed as one" {
+    let p = floored()
+    let id = p.add_pieces(Body { shape: .Nothing, pos: at(0.0, 1.0, 0.0) }, [
+        Piece { shape: .Sphere { radius: 0.1 }, pos: at(-0.5, 0.0, 0.0) }
+        Piece { shape: .Sphere { radius: 0.1 }, pos: at(0.5, 0.0, 0.0) }
+    ])
+    let .Some(hit) = p.raycast(at(0.5, 1.0, 2.0), at(0.0, 0.0, -1.0), 5.0) else { assert false; return }
+    assert hit.body == id && near(hit.distance, 1.9, 0.001)
+    assert p.raycast(at(0.0, 1.0, 2.0), at(0.0, 0.0, -1.0), 5.0) is .None
+    let .Some(n) = p.nearest(at(-0.5, 1.2, 0.0), 0.2) else { assert false; return }
+    assert n == id
+    p.remove(id)
+    assert p.count() == 1 && p.shapes() == 1
+    assert p.raycast(at(0.5, 1.0, 2.0), at(0.0, 0.0, -1.0), 5.0) is .None
+}
+
+// ── Links ──────────────────────────────────────────────────────────────────────────────────────
+
+test "a pendulum on a hinge keeps its energy and its pivot" {
+    let p = Physics.new()
+    let peg = post(mut p, at(0.0, 2.0, 0.0))
+    let arm = p.add(log(at(0.5, 0.03, 0.03), at(0.5, 2.0, 0.0), 2.0))
+    let h = p.link(Link { a: peg, b: arm, kind: .Hinge, at: at(0.0, 2.0, 0.0), axis: math.Vec3.Z })
+    let start = energy(p)
+    let lowest: f32 = 9.0
+    for _ in 0..900u64 {
+        p.step(FRAME)
+        lowest = std.f32.min(lowest, p.pos[arm.slot.to_u64()].y)
+        let (a, b) = p.link_ends(h)
+        assert a.distance(b) < 0.004
+        assert p.pos[arm.slot.to_u64()].z.abs() < 0.001
+        let e = energy(p)
+        assert e < start + 0.15 && e > start - 1.5
+    }
+    assert near(lowest, 1.5, 0.02)
+}
+
+test "a hinge stops at its limits, and its motor works against a load" {
+    let p = Physics.new()
+    let peg = post(mut p, at(0.0, 2.0, 0.0))
+    let arm = p.add(log(at(0.5, 0.03, 0.03), at(0.5, 2.0, 0.0), 2.0))
+    let h = p.link(Link { a: peg, b: arm, kind: .Hinge, at: at(0.0, 2.0, 0.0), axis: math.Vec3.Z, low: -0.5, high: 1.0 })
+    run(mut p, 3.0)
+    assert near(p.link_at(h), -0.5, 0.02)
+    // Lifting 2 kg half a metre out takes 9.8 newton metres.
+    p.drive(h, .Goal { at: 0.8, speed: 2.0, force: 30.0 })
+    run(mut p, 3.0)
+    assert near(p.link_at(h), 0.8, 0.02)
+    p.drive(h, .Goal { at: 0.8, speed: 2.0, force: 3.0 })
+    run(mut p, 3.0)
+    assert near(p.link_at(h), -0.5, 0.02)
+    p.drive(h, .Goal { at: 3.0, speed: 2.0, force: 30.0 })
+    run(mut p, 3.0)
+    assert near(p.link_at(h), 1.0, 0.02)
+}
+
+test "a motor turns a hinge at its speed, and the angle counts whole turns" {
+    let p = Physics.new()
+    let peg = post(mut p, at(0.0, 2.0, 0.0))
+    let wheel = p.add(log(at(0.3, 0.3, 0.05), at(0.0, 2.0, 0.0), 5.0))
+    let h = p.link(Link { a: peg, b: wheel, kind: .Hinge, at: at(0.0, 2.0, 0.0), axis: math.Vec3.Z })
+    p.drive(h, .Speed { speed: 12.0, force: 50.0 })
+    run(mut p, 4.0)
+    assert near(p.link_speed(h), 12.0, 0.05)
+    assert near(p.link_at(h), 48.0, 1.5)
+}
+
+test "a slider slides, springs and stops, and never turns" {
+    let p = Physics.new()
+    let peg = post(mut p, at(0.0, 2.0, 0.0))
+    let lift = p.add(log(at(0.3, 0.05, 0.1), at(0.2, 2.0, 0.0), 4.0))
+    let s = p.link(Link { a: peg, b: lift, kind: .Slider, at: at(0.0, 2.0, 0.0), axis: UP, low: -1.0, high: 1.0 })
+    run(mut p, 2.0)
+    assert near(p.link_at(s), -1.0, 0.01)
+    p.drive(s, .Goal { at: 0.5, speed: 1.0, force: 200.0 })
+    run(mut p, 3.0)
+    assert near(p.link_at(s), 0.5, 0.01)
+    let (_, rot) = p.pose(lift)
+    assert rot.w.abs() > 0.99999
+    // On a spring it hangs where the spring carries it: g / (2 pi hz)^2 below its rest.
+    let other = p.add(log(at(0.1, 0.1, 0.1), at(3.0, 2.0, 0.0), 1.0))
+    let peg2 = post(mut p, at(3.0, 2.0, 0.0))
+    let k = p.link(Link { a: peg2, b: other, kind: .Slider, at: at(3.0, 2.0, 0.0), axis: UP, spring: 1.5, damping: 0.4 })
+    run(mut p, 6.0)
+    assert near(p.link_at(k), -9.81 / (std.f32.TAU * 1.5 * std.f32.TAU * 1.5), 0.005)
+}
+
+test "a weld is stiff, and breaks when it is asked too much" {
+    let p = Physics.new()
+    let peg = post(mut p, at(0.0, 2.0, 0.0))
+    let arm = p.add(log(at(0.5, 0.05, 0.05), at(0.5, 2.0, 0.0), 10.0))
+    let w = p.link(Link { a: peg, b: arm, kind: .Fixed, at: at(0.0, 2.0, 0.0), strength: 400.0 })
+    run(mut p, 3.0)
+    assert where_is(p, arm).distance(at(0.5, 2.0, 0.0)) < 0.004
+    assert near(p.link_load(w), 98.1, 4.0)
+    let snapped: u64 = 0
+    p.impulse_at(arm, at(0.0, -60.0, 0.0), at(1.0, 2.0, 0.0))
+    for _ in 0..90u64 { p.step(FRAME); snapped += p.links_broken().len() }
+    assert snapped == 1 && !p.link_alive(w)
+    assert where_is(p, arm).y < 0.0
+}
+
+test "a rope holds a weight, hangs slack, and pulls when it is wound in" {
+    let p = floored()
+    let peg = post(mut p, at(0.0, 5.0, 0.0))
+    let b = p.add(log(at(0.1, 0.1, 0.1), at(1.0, 5.0, 0.0), 50.0))
+    let r = p.link(Link { a: peg, b, kind: .Rope, at: at(0.0, 5.0, 0.0), to: at(1.0, 5.0, 0.0), high: 2.0 })
+    let longest: f32 = 0.0
+    for _ in 0..900u64 { p.step(FRAME); longest = std.f32.max(longest, p.link_at(r)) }
+    assert longest < 2.02
+    p.set_velocity(b, math.Vec3.ZERO, math.Vec3.ZERO)
+    for i in 0..270u64 { p.set_limits(r, 0.0, 2.0 - i.to_f32() / 270.0); p.step(FRAME) }
+    assert p.link_at(r) < 1.02 && where_is(p, b).y > 3.7
+}
+
+test "a long chain with a weight at its end hangs together" {
+    let p = Physics.new()
+    let last = post(mut p, at(0.0, 10.0, 0.0))
+    let ids: Vec<LinkId> = []
+    for i in 0..20u64 {
+        let x = 0.15 + i.to_f32() * 0.3
+        let b = p.add(Body { shape: .Capsule { radius: 0.03, half: 0.12 }, pos: at(x, 10.0, 0.0), rot: math.Quat.from_rotation_z(std.f32.HALF_PI), mass: 0.5 })
+        ids.push(p.link(Link { a: last, b, kind: .Ball, at: at(x - 0.15, 10.0, 0.0) }))
+        last = b
+    }
+    // Twenty times the weight of a link.
+    let ball = p.add(Body { shape: .Sphere { radius: 0.2 }, pos: at(6.2, 10.0, 0.0), mass: 10.0 })
+    ids.push(p.link(Link { a: last, b: ball, kind: .Ball, at: at(6.0, 10.0, 0.0) }))
+    let gap: f32 = 0.0
+    for _ in 0..1350u64 {
+        p.step(FRAME)
+        for id in ids { let (a, b) = p.link_ends(id); gap = std.f32.max(gap, a.distance(b)) }
+        for v in p.vel { assert v.length() < 25.0 }
+    }
+    assert gap < 0.03
+    assert where_is(p, ball).distance(at(0.0, 10.0, 0.0)) < 6.4
+}
+
+test "a door can't be pushed off its hinges by a heavy body" {
+    let p = floored()
+    let frame = post(mut p, at(0.0, 1.0, 0.0))
+    let door = p.add(log(at(0.4, 0.95, 0.02), at(0.45, 1.0, 0.0), 15.0))
+    let h = p.link(Link { a: frame, b: door, kind: .Hinge, at: at(0.05, 1.0, 0.0), axis: UP, low: -1.5, high: 1.5 })
+    let heavy = p.add(Body { shape: .Sphere { radius: 0.4 }, pos: at(0.7, 0.4, 2.0), linear: at(0.0, 0.0, -6.0), mass: 400.0 })
+    for _ in 0..360u64 {
+        p.step(FRAME)
+        let (a, b) = p.link_ends(h)
+        assert a.distance(b) < 0.05
+    }
+    assert where_is(p, heavy).z < -1.0 && p.link_at(h).abs() < 1.56
+    let _ = door
+}
+
+test "a heap of linked dolls settles and sleeps" {
+    let p = floored()
+    for d in 0..6u64 {
+        let y = 1.0 + d.to_f32() * 0.8
+        let body = p.add(Body { shape: .Capsule { radius: 0.12, half: 0.2 }, pos: at(0.0, y, 0.0), mass: 30.0, family: (d + 1).to_u32() })
+        for k in 0..4u64 {
+            let side: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+            let up: f32 = if k < 2 { 0.2 } else { -0.3 }
+            let limb = p.add(Body { shape: .Capsule { radius: 0.05, half: 0.2 }, pos: at(side * 0.4, y + up, 0.0), rot: math.Quat.from_rotation_z(std.f32.HALF_PI), mass: 4.0, family: (d + 1).to_u32() })
+            let _ = p.link(Link { a: body, b: limb, kind: .Ball, at: at(side * 0.15, y + up, 0.0), axis: at(side, 0.0, 0.0), high: 1.2, friction: 1.0 })
+        }
+    }
+    for _ in 0..1080u64 {
+        p.step(FRAME)
+        for v in p.vel { assert v.length() < 14.0 }
+    }
+    for i in 1..p.pos.len() { assert p.pos[i].y > 0.0 && p.pos[i].length() < 6.0 }
+    assert p.awake_count() == 0
+}
+
+test "links and pieces don't allocate in a warm step" {
+    let p = floored()
+    let last = post(mut p, at(0.0, 3.0, 0.0))
+    for i in 0..8u64 {
+        let b = p.add_pieces(Body { shape: .Nothing, pos: at(0.3 + i.to_f32() * 0.3, 3.0, 0.0) }, [
+            Piece { shape: .Box { half: at(0.1, 0.03, 0.03) } }, Piece { shape: .Sphere { radius: 0.05 }, pos: at(0.1, 0.0, 0.0) }
+        ])
+        let _ = p.link(Link { a: last, b, kind: .Ball, at: at(0.15 + i.to_f32() * 0.3, 3.0, 0.0), strength: 5000.0 })
+        last = b
+    }
+    let before = std.perf.heap_allocs()
+    for i in 0..300u64 {
+        p.push(last, at(0.0, 0.0, 5.0), p.center(last))
+        p.step(FRAME)
+        if i == 150 { p.explode(at(0.0, 1.0, 0.0), 2.0, 5.0) }
+    }
+    assert std.perf.heap_allocs() == before
+}

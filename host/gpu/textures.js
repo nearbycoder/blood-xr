@@ -45,7 +45,7 @@ export class TextureMaker {
 
   /** Compiles the mip pipelines early, so the first image doesn't wait for them. */
   prepare() {
-    return Promise.all(['rgba8unorm-srgb', 'r8unorm'].map(async (format) => {
+    return Promise.all(['rgba8unorm-srgb', 'r8unorm', 'rgba8unorm'].map(async (format) => {
       this.pipelines[format] = await this.device.createRenderPipelineAsync(this.#mipPipeline(format));
     }));
   }
@@ -60,6 +60,18 @@ export class TextureMaker {
     const { COPY_DST, TEXTURE_BINDING } = GPUTextureUsage;
     const texture = this.device.createTexture({ label, size: [1, 1], format: 'rgba8unorm', usage: COPY_DST | TEXTURE_BINDING });
     this.device.queue.writeTexture({ texture }, new Uint8Array([r, g, b, a]), {}, [1, 1]);
+    return texture;
+  }
+
+  /** A square of plain numbers, with mips. */
+  pattern(label, size, bytes) {
+    const { COPY_DST, TEXTURE_BINDING, RENDER_ATTACHMENT } = GPUTextureUsage;
+    const texture = this.device.createTexture({
+      label, size: [size, size], format: 'rgba8unorm', mipLevelCount: 32 - Math.clz32(size),
+      usage: COPY_DST | TEXTURE_BINDING | RENDER_ATTACHMENT,
+    });
+    this.device.queue.writeTexture({ texture }, bytes, { bytesPerRow: size * 4 }, [size, size]);
+    this.#fillMips(texture);
     return texture;
   }
 

@@ -1,0 +1,247 @@
+namespace basin
+
+const HZ: f32 = 72.0
+/// Enough of a pool to try the rules in, and few enough to step quickly without optimisation.
+const LITTLE: u64 = 900
+
+/// A page around the game: the buffers a host owns.
+struct Rig {
+    w: bxr.World
+    g: Game
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn stand(most: u64) -> Rig {
+    let w = bxr.World.new()
+    let g = build(mut w, most)
+    let input: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    input[bxr.abi.IN_DT] = 1.0 / HZ
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_HEAD + 1] = 1.4
+    input[bxr.abi.IN_HEAD + 6] = 1.0
+    let view = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.4, 0.0, 1.0]
+    let proj = [0.9f32, 0.0, 0.0, 0.0, 0.0, 1.6, 0.0, 0.0, 0.0, 0.0, -1.0005, -1.0, 0.0, 0.0, -0.1, 0.0]
+    for i in 0..16u64 {
+        input[bxr.abi.IN_VIEWS + i] = view[i]
+        input[bxr.abi.IN_VIEWS + 16 + i] = proj[i]
+    }
+    Rig {
+        w, g, input, out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn Rig.run(mut r: Rig, frames: u64) {
+    for _ in 0..frames {
+        r.input[bxr.abi.IN_TIME] = r.input[bxr.abi.IN_TIME] + r.input[bxr.abi.IN_DT]
+        let f = bxr.input.Frame.decode(r.input)
+        r.w.begin()
+        update(mut r.g, mut r.w, f)
+        r.w.finish(f, mut r.out, mut r.inst, mut r.draws, mut r.events, mut r.env)
+    }
+}
+
+fn highest(f: bxr.fluid.Fluid, within: f32) -> f32 {
+    let top: f32 = -1.0
+    for i in 0..f.count() { let p = f.position(i); if p.x * p.x + (p.z - 0.05) * (p.z - 0.05) < within * within { top = std.f32.max(top, p.y) } }
+    top
+}
+
+// ── Things to do ───────────────────────────────────────────────────────────────────────────────
+
+test "a vessel fills under a stream, holds it while it is carried, and pours it out" {
+    let w = bxr.World.new()
+    let look = Look.new(mut w)
+    let f = bxr.fluid.Fluid.new(bxr.fluid.Spec {}, 400)
+    f.shells.push(bxr.fluid.Shell.new(basin_outline(), 0.0, false))
+    let all = make_vessels(mut w, mut f, look)
+    let v = all[1]
+    v.hand = 1
+    let at = bxr.input.Pose { pos: v3(0.05, 0.28, 0.05), rot: math.Quat.IDENTITY }
+    for _ in 0..40u64 { v.step(mut f, .Some(at), 1.0 / HZ); f.step(1.0 / HZ) }
+    assert v.pos.distance(at.pos) < 0.01 && v.fill < 0.01
+    for k in 0..110u64 {
+        let n = k.to_f32()
+        let _ = f.pour(at.pos.add(v3(std.f32.sin(n * 2.4) * 0.015, 0.12, std.f32.cos(n * 2.4) * 0.015)), v3(0.0, -0.4, 0.0))
+        v.step(mut f, .Some(at), 1.0 / HZ)
+        f.step(1.0 / HZ)
+    }
+    let full = v.fill
+    assert full > 0.6
+    for k in 0..40u64 {
+        at.pos.x -= 0.0045
+        v.step(mut f, .Some(at), 1.0 / HZ)
+        f.step(1.0 / HZ)
+    }
+    assert v.fill > full * 0.85
+    at.rot = math.Quat.from_rotation_z(2.2)
+    for _ in 0..80u64 { v.step(mut f, .Some(at), 1.0 / HZ); f.step(1.0 / HZ) }
+    assert v.fill < 0.15
+    // Let go, it finds its way back to the rim and stands there upright.
+    v.hand = 2
+    for _ in 0..160u64 { v.step(mut f, .None, 1.0 / HZ) }
+    assert v.pos.distance(standing(v.turn)) < 0.004
+    assert v.rot.mul_vec3(math.Vec3.Y).y > 0.999
+}
+
+test "the bell sounds lower the fuller it is" {
+    let last = bell_pitch(0.0)
+    assert last == 1.0
+    for k in 1..11u64 { let p = bell_pitch(k.to_f32() * 0.1); assert p < last; last = p }
+    assert last > 0.4
+    assert bell_pitch(3.0) == bell_pitch(1.0)
+}
+
+test "ivory floats and bronze sinks" {
+    let r = stand(2200)
+    r.g.flow = 0.0
+    r.run(130)
+    let level = highest(r.g.fluid, 0.12)
+    assert r.g.floats[0].pos.y > level - 0.004
+    assert r.g.floats[1].pos.y > level - 0.004
+    assert r.g.floats[2].pos.y < level - 0.004
+}
+
+test "a drop throws up a crown, and the pool takes it back" {
+    let r = stand(LITTLE)
+    r.g.flow = 0.0
+    r.run(20)
+    let level = highest(r.g.fluid, 0.10)
+    let before = r.g.fluid.count()
+    assert tool(mut r.g, mut r.w, "drop", "{}") == "A drop is falling."
+    let top: f32 = 0.0
+    for _ in 0..60u64 { r.run(1); if r.g.heart.crowns == 1 && r.g.heart.landed > 0.05 { top = std.f32.max(top, highest(r.g.fluid, 0.10)) } }
+    assert r.g.heart.crowns == 1
+    assert top > level + 0.045
+    r.run(60)
+    assert highest(r.g.fluid, 0.10) < level + 0.02
+    assert r.g.fluid.count() < before + 80
+}
+
+test "left alone, its heart is heard and a drop falls" {
+    let r = stand(200)
+    r.run(500)
+    assert r.g.heart.crowns >= 1
+    assert r.g.heart.quiet > 6.0
+}
+
+test "what is spilled on the rim runs back into the pool" {
+    let f = bxr.fluid.Fluid.new(bxr.fluid.Spec {}, 40)
+    f.shells.push(bxr.fluid.Shell.new(basin_outline(), 0.0, false))
+    for i in 0..12u64 { let a = i.to_f32() * 0.5; let _ = f.pour(v3(std.f32.sin(a) * 0.37, 0.13, std.f32.cos(a) * 0.37), math.Vec3.ZERO) }
+    for _ in 0..90u64 { f.step(1.0 / HZ) }
+    for i in 0..12u64 { assert f.position(i).y > 0.11 }
+    for _ in 0..500u64 { f.step(1.0 / HZ) }
+    assert f.count() == 12
+    for i in 0..12u64 { assert f.position(i).y < 0.05 }
+}
+
+test "what is caught behind a vessel soaks away" {
+    let w = bxr.World.new()
+    let look = Look.new(mut w)
+    let f = bxr.fluid.Fluid.new(bxr.fluid.Spec {}, 40)
+    // Nothing to stand on but a flat stone at the height of the rim.
+    f.shells.push(bxr.fluid.Shell.new([v2(0.0, RIM), v2(0.5, RIM), v2(0.5, 0.0)], 0.0, false))
+    for i in 0..12u64 { let a = i.to_f32() * 0.5; let _ = f.pour(v3(std.f32.sin(a) * 0.37, 0.13, std.f32.cos(a) * 0.37), math.Vec3.ZERO) }
+    for _ in 0..90u64 { f.step(1.0 / HZ) }
+    assert f.count() == 12
+    let d = Drops.new(mut w, look.bead)
+    for _ in 0..200u64 { d.soak(mut f); f.step(1.0 / HZ) }
+    assert f.count() == 0
+}
+
+// ── Hands ──────────────────────────────────────────────────────────────────────────────────────
+
+test "a cupped hand has a hollow, and a flat hand and a fist have none" {
+    let flat = made_up(bxr.input.Pose.IDENTITY, 1.0, Hold { index: 0.05, rest: 0.05 }).curl()
+    let cup = made_up(bxr.input.Pose.IDENTITY, 1.0, Hold { index: 0.40, rest: 0.46 }).curl()
+    let fist = made_up(bxr.input.Pose.IDENTITY, 1.0, Hold { index: 1.0, rest: 1.0 }).curl()
+    assert flat < 0.14
+    assert cup > 0.2 && cup < 1.0
+    assert fist > 1.05
+}
+
+test "both hands are whole, and mirror each other" {
+    let w = bxr.World.new()
+    let look = Look.new(mut w)
+    let cuff = w.mesh(bxr.geo.icosphere(0.01, 1))
+    let l = Hand.new(mut w, -1.0, look.china, cuff, look.brass)
+    let r = Hand.new(mut w, 1.0, look.china, cuff, look.brass)
+    let more = l.ties.len().to_i64() - r.ties.len().to_i64()
+    assert more.abs() < 60
+    for h in [l, r] {
+        // Every edge of a closed skin is walked once each way.
+        assert h.indices.len() % 3 == 0 && h.indices.len() > 9000
+        let sum: i64 = 0
+        for t in 0..h.indices.len() / 3 { for k in 0..3u64 {
+            let a = h.indices[t * 3 + k].to_i64()
+            let b = h.indices[t * 3 + (k + 1) % 3].to_i64()
+            sum += (a - b) * (a * 31 + b * 31) * 7 + (a - b)
+        } }
+        assert sum == 0
+    }
+}
+
+// ── Places ─────────────────────────────────────────────────────────────────────────────────────
+
+test "it stands within reach of someone sitting or standing, and faces them" (seed: u64) {
+    let turn = seed.to_f32() * 0.9
+    let head = bxr.input.Pose { pos: v3(0.4, 1.1 + (seed % 4).to_f32() * 0.2, -0.3), rot: math.Quat.from_rotation_y(turn) }
+    let s = before(head)
+    let flat = v2(s.pose.pos.x - 0.4, s.pose.pos.z + 0.3).length()
+    assert flat > 0.6 && flat < 0.75
+    assert s.pose.pos.y >= 0.46 && s.pose.pos.y < head.pos.y - 0.25
+    let front = s.pose.rot.mul_vec3(math.Vec3.Z)
+    assert front.dot(head.rot.mul_vec3(math.Vec3.NEG_Z)) < -0.99
+}
+
+test "vessels never stand on each other" (seed: u64) {
+    let w = bxr.World.new()
+    let look = Look.new(mut w)
+    let f = bxr.fluid.Fluid.new(bxr.fluid.Spec {}, 4)
+    let all = make_vessels(mut w, mut f, look)
+    let rng = bxr.anim.Rng.new(seed)
+    for _ in 0..40u64 {
+        let me = (rng.unit() * 2.99).to_u64()
+        all[me].turn = free_turn(all, me, v3(rng.unit() - 0.5, 0.2, rng.unit() - 0.5))
+        for i in 0..VESSELS { for k in i + 1..VESSELS { assert standing(all[i].turn).distance(standing(all[k].turn)) > 0.128 } }
+    }
+}
+
+// ── The host ───────────────────────────────────────────────────────────────────────────────────
+
+test "tools say what they did, and what they can't do" {
+    let r = stand(200)
+    assert tool(mut r.g, mut r.w, "flow", "{\"strength\":0}") == "The font runs at 0.0 times its usual strength."
+    assert r.g.flow == 0.0
+    assert tool(mut r.g, mut r.w, "flow", "{\"strength\":9}").starts_with("\"strength\"")
+    assert r.g.flow == 0.0
+    let _ = tool(mut r.g, mut r.w, "heartbeat", "{\"bpm\":60}")
+    let kept = keep(r.g)
+    // Changed and brought back in the same game: building a second one takes seconds unoptimised.
+    let _ = tool(mut r.g, mut r.w, "flow", "{\"strength\":1}")
+    let _ = tool(mut r.g, mut r.w, "heartbeat", "{\"bpm\":40}")
+    assert r.g.flow == 1.0 && r.g.heart.rate == 40.0
+    assert tool(mut r.g, mut r.w, "@load", kept) == "loaded"
+    assert r.g.flow == 0.0 && r.g.heart.rate == 60.0
+    assert tool(mut r.g, mut r.w, "dance", "{}") == ""
+}
+
+test "warm frames allocate nothing" {
+    let r = stand(LITTLE)
+    // Long enough for a drop and its crown.
+    let _ = tool(mut r.g, mut r.w, "drop", "{}")
+    r.run(60)
+    let _ = tool(mut r.g, mut r.w, "drop", "{}")
+    let before = std.perf.heap_allocs()
+    r.run(60)
+    assert std.perf.heap_allocs() == before
+}

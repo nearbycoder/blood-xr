@@ -7,7 +7,7 @@
 import * as abi from '../abi.js';
 
 const NEAR = 0.05;
-const FAR = 200;
+const FAR = 2000;
 const MAX_PITCH = 1.5;
 
 // How far the hand sits from the line of sight, in head space, and how far the aim origin (the
@@ -56,9 +56,12 @@ const K_E = 2048;
 const K_Q = 4096;
 const K_R = 8192;
 const K_ESCAPE = 16384;
+const K_ENTER = 32768;
+const K_P = 65536;
 const KEYS = {
   KeyW: 1, ArrowUp: 2, KeyS: 4, ArrowDown: 8, KeyA: 16, ArrowLeft: 32, KeyD: 64, ArrowRight: 128,
   Space: 256, ShiftLeft: 512, ShiftRight: 1024, KeyE: 2048, KeyQ: 4096, KeyR: 8192, Escape: 16384,
+  Enter: 32768, NumpadEnter: 32768, KeyP: 65536,
 };
 
 // Passing a fraction to a function that isn't inlined puts it on the heap, so within a frame poses
@@ -573,7 +576,7 @@ class FlatControls {
     input[d + abi.DESK_MOVE_Z] = moveZ;
     input[d + abi.DESK_KEYS] = (keys & K_SPACE ? abi.KEY_SPACE : 0) | (keys & K_SHIFT ? abi.KEY_SHIFT : 0)
       | (keys & K_E ? abi.KEY_E : 0) | (keys & K_Q ? abi.KEY_Q : 0) | (keys & K_R ? abi.KEY_R : 0)
-      | (keys & K_ESCAPE ? abi.KEY_ESCAPE : 0);
+      | (keys & K_ESCAPE ? abi.KEY_ESCAPE : 0) | (keys & K_ENTER ? abi.KEY_ENTER : 0) | (keys & K_P ? abi.KEY_P : 0);
     input[d + abi.DESK_LOOK_X] = this.#lookX;
     input[d + abi.DESK_LOOK_Y] = this.#lookY;
     this.#wheel = this.#lookX = this.#lookY = 0;
