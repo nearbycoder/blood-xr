@@ -1,0 +1,484 @@
+/// The bow: held in one hand, drawn with the other, along the line between them. One hand alone can
+/// draw it too, and so can a mouse or a thumb.
+namespace nightwatch
+
+@derive(Copy, Eq)
+pub enum Hold {
+    /// A hand on the bow and a hand on the string.
+    Two
+    /// One hand, or a gaze and a pinch: hold to draw, let go to loose.
+    One
+    /// A flat page.
+    Page
+}
+
+/// An arrow that has just left the string.
+@derive(Copy)
+pub struct Shot { pub from: math.Vec3, pub vel: math.Vec3, pub power: f32, pub ghost: bool }
+
+pub struct Bow {
+    pub hold: Hold = Hold.Page
+    /// The hand that holds the bow. The other one draws.
+    pub hand: u64 = 0
+    pub pos: math.Vec3 = math.Vec3 { x: 0.0, y: 1.3, z: -0.5 }
+    /// The arrow flies along its -Z.
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub drawing: bool = false
+    /// 0 to 1.
+    pub draw: f32 = 0.0
+    /// Where the arrow would go now, for the beads that show the way.
+    pub launch: math.Vec3 = math.Vec3.ZERO
+    /// Something the player did: moved, pressed or drew. In seconds since.
+    pub idle: f32 = 3.0
+    /// The bow is showing how it's done.
+    pub ghost: bool = false
+    /// The arrow is on the string, 0 to 1 as it slides on.
+    ready: f32 = 1.0
+    scale: f32 = 1.0
+    /// The string hand must open before it can draw again.
+    spent: bool = false
+    /// Counts of the ratchet felt in the hands.
+    notch: i32 = 0
+    hum: f32 = 0.0
+    twang: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 26.0, damping: 0.07 } }
+    kick: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 5.0, damping: 0.45 } }
+    lonely: f32 = 0.0
+    // On a page: where the press began, how much of the pull down has gone into the draw, and time held.
+    pressed_at: math.Vec2 = math.Vec2.ZERO
+    slack: f32 = 0.0
+    held: f32 = 0.0
+    cursor: math.Vec2 = math.Vec2.ZERO
+    aim: math.Vec3 = math.Vec3 { x: 0.0, y: 3.0, z: -20.0 }
+    fist: f32 = 0.0
+    priv parts: BowParts
+    priv beads: Vec<bxr.Entity> = []
+}
+
+@derive(Copy)
+priv struct BowParts {
+    upper: bxr.Entity
+    lower: bxr.Entity
+    grip: bxr.Entity
+    strings: [bxr.Entity; 2]
+    arrow: bxr.Entity
+    coal: bxr.Entity
+}
+
+priv const BEADS: u64 = 11
+/// Metres the string hand moves from rest to full draw.
+priv const PULL: f32 = 0.44
+/// The limbs are already bent this far by the string.
+priv const REST_BEND: f32 = 0.16
+/// How far down a page the pointer moves for a full draw, in half heights.
+priv const DRAG: f32 = 0.42
+/// Or how long it is held, in seconds.
+priv const SQUEEZE: f32 = 0.85
+/// A weaker draw than this puts the arrow back.
+pub const LEAST: f32 = 0.14
+/// The arrow lies this far above the hand.
+priv const SHELF: f32 = 0.035
+
+pub fn Bow.new(mut w: bxr.World, looks: Looks) -> Bow {
+    let limb = w.mesh(bow_limb())
+    let grip = w.mesh(bow_grip())
+    let cord = w.mesh(rod())
+    let shaft = w.mesh(arrow())
+    let coal = w.mesh(soft_disc(0.05, 2.4))
+    let bead = w.mesh(bxr.geo.icosphere(1.0, 1))
+    let o = math.Vec3.ZERO
+    let b = Bow {
+        parts: BowParts {
+            upper: w.spawn(limb, looks.wood, o), lower: w.spawn(limb, looks.wood, o), grip: w.spawn(grip, looks.shadow, o)
+            strings: [w.spawn(cord, looks.bone, o), w.spawn(cord, looks.bone, o)]
+            arrow: w.spawn(shaft, looks.bone, o), coal: w.spawn(coal, looks.soft, o)
+        }
+    }
+    w.set_name(b.parts.grip, "the bow")
+    for _ in 0..BEADS { b.beads.push(w.spawn(bead, looks.wash, o)) }
+    b
+}
+
+/// Metres per second at a draw of `d`.
+pub fn speed_at(d: f32, stage: Stage) -> f32 { (17.0 + 27.0 * d) * (if stage.room { 0.5 } else { 1.0 }) }
+
+/// Where the arrow's tip is when it leaves.
+priv fn Bow.mouth(b: Bow) -> math.Vec3 { b.pos.add(b.rot.mul_vec3(math.Vec3.new(0.0, SHELF, -0.10).scale(b.scale))) }
+
+/// How a bow hangs in a hand that isn't drawing. A fist round it points the way the knuckles do.
+priv fn resting(f: bxr.input.Frame, a: bxr.interact.Actor, hand: u64) -> math.Quat {
+    if !f.has_joints(hand) { return a.aim.rot }
+    let wrist = f.joint_pos(hand, bxr.input.JOINT_WRIST)
+    let index = f.joint_pos(hand, bxr.input.JOINT_INDEX_KNUCKLE)
+    let little = f.joint_pos(hand, bxr.input.JOINT_LITTLE_KNUCKLE)
+    bxr.anim.look_rotation(index.lerp(little, 0.5).sub(wrist), index.sub(little))
+}
+
+priv fn holding(f: bxr.input.Frame, t: bxr.input.Tracker, a: bxr.interact.Actor, hand: u64) -> math.Vec3 {
+    if f.has_joints(hand) { t.hands[hand].shape.palm.add(t.hands[hand].shape.palm_normal.scale(0.03)) } else { a.grip.pos }
+}
+
+/// One frame of the bow. `foes` are what a page's pointer can lock on to. With `show` it draws itself
+/// once the player has been away for a while.
+pub fn Bow.step(
+    mut b: Bow, mut w: bxr.World, snd: Sounds, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2],
+    stage: Stage, foes: Vec<Foe>, show: bool,
+) -> Option<Shot> {
+    let dt = f.dt
+    b.idle += dt
+    b.ready = std.f32.min(b.ready + dt * 4.0, 1.0)
+    let shot: Option<Shot> = .None
+    let before = b.draw
+    if f.mode == bxr.abi.MODE_FLAT {
+        b.change(.Page)
+        shot = b.step_page(f, a, stage, foes, show)
+    } else {
+        b.ghost = false
+        // A hand behind the cheek is often lost for a moment, so wait before giving up on it.
+        let alone = a[0].active != a[1].active
+        b.lonely = if alone { b.lonely + dt } else { 0.0 }
+        if a[0].active && a[1].active { b.change(.Two) } else if b.lonely > 0.8 && !b.drawing { b.change(.One) }
+        shot = if b.hold == .One { b.step_one(f, t, a, stage) } else { b.step_two(mut w, snd, f, t, a, stage) }
+    }
+    b.feel(mut w, snd, before, shot, dt)
+    b.launch = b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(b.draw, stage))
+    shot
+}
+
+priv fn Bow.change(mut b: Bow, to: Hold) {
+    if b.hold == to { return }
+    b.hold = to
+    b.drawing = false
+    b.draw = 0.0
+    b.spent = true
+}
+
+/// Ends a draw. `.None` if the arrow goes back instead.
+priv fn Bow.let_go(mut b: Bow, stage: Stage, ghost: bool) -> Option<Shot> {
+    b.drawing = false
+    let d = b.draw
+    b.draw = 0.0
+    b.slack = 0.0
+    b.held = 0.0
+    if d < LEAST { return .None }
+    b.ready = 0.0
+    b.twang.velocity = 9.0 * d
+    b.kick.velocity = -1.7 * d
+    .Some(Shot { from: b.mouth(), vel: b.rot.mul_vec3(math.Vec3.NEG_Z).scale(speed_at(d, stage)), power: d, ghost })
+}
+
+// ── In a headset ───────────────────────────────────────────────────────────────────────────────
+
+priv fn Bow.step_two(
+    mut b: Bow, mut w: bxr.World, snd: Sounds, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2], stage: Stage,
+) -> Option<Shot> {
+    let dt = f.dt
+    let puller = bxr.input.other_hand(b.hand)
+    let hold = a[b.hand]
+    let pull = a[puller]
+    b.scale = 1.0
+    b.pos = holding(f, t, hold, b.hand)
+    let idle = resting(f, hold, b.hand)
+    let held = pull.select.held || pull.grab.held
+    if !held { b.spent = false }
+    let hand_at = pull.pinch
+    let string_at = b.pos.add(b.rot.mul_vec3(math.Vec3.new(0.0, SHELF, tied_z(REST_BEND))))
+    let near = hand_at.distance(string_at)
+
+    if !b.drawing {
+        b.rot = bxr.anim.damp_quat(b.rot, idle, 30.0, dt)
+        // Taking the bow into the other hand: squeeze away from the string, or make a fist with it
+        // while the hand that has the bow is open.
+        let bare = pull.kind == bxr.abi.HAND_TRACKED_HAND
+        let wants = bare && t.hands[puller].gesture == .Fist && t.hands[b.hand].gesture == .OpenPalm
+        b.fist = if wants { b.fist + dt } else { 0.0 }
+        if (!bare && pull.grab.down && near > 0.35) || b.fist > 0.4 {
+            b.hand = puller
+            b.fist = 0.0
+            b.spent = true
+            w.haptic(b.hand.to_u32(), 0.5, 40.0)
+            w.sound(bxr.abi.SND_GRAB, b.pos, 0.6, 1.0)
+            return .None
+        }
+        let began = pull.select.down || pull.grab.down
+        if held && !b.spent && (near < 0.12 || (began && near < 0.24)) {
+            b.drawing = true
+            b.idle = 0.0
+            w.haptic(puller.to_u32(), 0.5, 18.0)
+            w.haptic(b.hand.to_u32(), 0.3, 12.0)
+            w.sound(bxr.abi.SND_CLICK, string_at, 0.7, 0.8)
+        }
+        return .None
+    }
+    b.idle = 0.0
+    let line = b.pos.sub(hand_at)
+    let long = line.length()
+    b.draw = std.f32.clamp((long - tied_z(REST_BEND)) / PULL, 0.0, 1.0)
+    // The line between the hands aims. It is steadied more as the string gets heavy.
+    let want = bxr.anim.look_rotation(if long > 0.06 { line } else { b.rot.mul_vec3(math.Vec3.NEG_Z) }, idle.mul_vec3(math.Vec3.Y))
+    b.rot = bxr.anim.damp_quat(b.rot, want, 48.0 - 26.0 * b.draw, dt)
+    if t.hands[puller].select.cancelled || t.hands[puller].grab.cancelled {
+        b.draw = 0.0
+        b.drawing = false
+        b.spent = true
+        return .None
+    }
+    if held { return .None }
+    b.let_go(stage, false)
+}
+
+priv fn Bow.step_one(mut b: Bow, f: bxr.input.Frame, t: bxr.input.Tracker, a: [bxr.interact.Actor; 2], stage: Stage) -> Option<Shot> {
+    let dt = f.dt
+    let hand: u64 = if a[1].active { 1 } else { 0 }
+    let h = a[hand]
+    let gaze = t.hands[hand].source == .Pointer
+    b.scale = 1.0
+    if !h.active {
+        if !b.drawing { return .None }
+    } else {
+        b.pos = if gaze { f.head.point(math.Vec3.new(0.12, -0.24, -0.5)) } else { holding(f, t, h, hand) }
+        let flat = bxr.anim.look_rotation(h.aim.forward(), math.Vec3.Y)
+        b.rot = bxr.anim.damp_quat(b.rot, flat, 26.0, dt)
+    }
+    let held = h.select.held || h.grab.held
+    if !held { b.spent = false }
+    if held && !b.spent {
+        b.drawing = true
+        b.idle = 0.0
+        b.draw = std.f32.min(b.draw + dt / SQUEEZE, 1.0)
+        return .None
+    }
+    if !b.drawing { return .None }
+    b.let_go(stage, false)
+}
+
+// ── On a page ──────────────────────────────────────────────────────────────────────────────────
+
+/// The ray through a point of the picture, from -1 to 1 each way.
+priv fn through(f: bxr.input.Frame, x: f32, y: f32) -> math.Vec3 {
+    let p = f.views[0].proj
+    f.head.rot.mul_vec3(math.Vec3.new(x / std.f32.max(p.x_axis.x, 0.1), y / std.f32.max(p.y_axis.y, 0.1), -1.0)).normalize_or_zero()
+}
+
+/// The point a pointer means: what it is on, or nearly on, and where that will be.
+priv fn meant(f: bxr.input.Frame, ray: math.Vec3, foes: Vec<Foe>, stage: Stage, thumb: bool) -> (math.Vec3, math.Vec3) {
+    let cone: f32 = if thumb { 0.085 } else { 0.06 }
+    let best = std.f32.INFINITY
+    let at = f.head.pos.add(ray.scale(if stage.room { 3.0 } else { 24.0 }))
+    let vel = math.Vec3.ZERO
+    for foe in foes {
+        let to = foe.pos.sub(f.head.pos)
+        let far = std.f32.max(to.length(), 0.1)
+        let off = std.f32.acos(std.f32.clamp(to.dot(ray) / far, -1.0, 1.0)) - foe.radius * 0.6 / far
+        // Everything else is worth more than his cloak.
+        let cost = off + (if foe.kind == .Cloak { 0.05 } else { 0.0 })
+        if off > cone || cost >= best { continue }
+        best = cost
+        let on_ray = f.head.pos.add(ray.scale(far))
+        at = foe.pos.lerp(on_ray, 0.75 * std.f32.smoothstep(cone * 0.35, cone, off))
+        vel = foe.vel
+    }
+    (at, vel)
+}
+
+priv fn Bow.step_page(mut b: Bow, f: bxr.input.Frame, a: [bxr.interact.Actor; 2], stage: Stage, foes: Vec<Foe>, show: bool) -> Option<Shot> {
+    let dt = f.dt
+    let c = f.desktop.cursor
+    let press = a[1].select
+    if press.held || c.distance(b.cursor) > 0.004 || f.desktop.look.length_sq() > 0.0 { b.idle = 0.0 }
+    b.cursor = c
+    let ghosting = show && b.idle > 3.5
+    if ghosting != b.ghost {
+        b.ghost = ghosting
+        b.drawing = false
+        b.draw = 0.0
+        b.held = -0.4
+    }
+    let power = 0.0f32
+    let ray = through(f, c.x, c.y)
+    if ghosting {
+        // It picks whoever is nearest the middle, and leads them.
+        let best = std.f32.INFINITY
+        let goal = b.aim
+        let vel = math.Vec3.ZERO
+        for foe in foes {
+            if foe.kind == .Lantern { continue }
+            let far = foe.pos.distance(b.aim) + foe.pos.sub(f.head.pos).length() * 0.2
+            if far < best { best = far; goal = foe.pos; vel = foe.vel }
+        }
+        b.aim = bxr.anim.damp_vec3(b.aim, goal, 7.0, dt)
+        b.held += dt
+        b.drawing = b.held > 0.0
+        b.draw = bxr.anim.ease(.OutQuad, b.held / 0.9)
+        b.carry(f, stage, b.aim, vel, dt)
+        if b.held > 1.35 {
+            let shot = b.let_go(stage, true)
+            b.held = -0.55
+            return shot
+        }
+        return .None
+    }
+    if press.down {
+        b.pressed_at = c
+        b.slack = 0.0
+        b.held = 0.0
+        b.drawing = true
+    }
+    if b.drawing {
+        b.held += dt
+        // Pulling down first goes into the string. What is left over aims, so the pointer can still
+        // follow something once the bow is drawn.
+        if b.draw < 1.0 { b.slack = std.f32.max(b.slack, std.f32.clamp(b.pressed_at.y - c.y, 0.0, DRAG)) }
+        power = std.f32.max(b.slack / DRAG, b.held / SQUEEZE - 0.25)
+        b.draw = std.f32.max(b.draw, std.f32.clamp(power, 0.0, 1.0))
+        ray = through(f, c.x, std.f32.min(c.y + b.slack, 0.98))
+    }
+    let (at, vel) = meant(f, ray, foes, stage, f.device == bxr.abi.DEVICE_PHONE)
+    b.aim = bxr.anim.damp_vec3(b.aim, at, 26.0, dt)
+    b.carry(f, stage, b.aim, vel, dt)
+    if b.drawing && !press.held { return b.let_go(stage, false) }
+    .None
+}
+
+/// Holds the bow in view of the page, pointing so that the arrow comes down on `at`.
+priv fn Bow.carry(mut b: Bow, f: bxr.input.Frame, stage: Stage, at: math.Vec3, vel: math.Vec3, dt: f32) {
+    let wide = std.f32.clamp(1.0 / std.f32.max(f.views[0].proj.x_axis.x, 0.1), 0.35, 1.0)
+    // A tall page has room below the words, so there it hangs lower and is smaller.
+    let tall = 1.0 - wide
+    b.scale = 0.66 - 0.16 * tall
+    let local = f.head.rot.conjugate().mul_vec3(at.sub(f.head.pos)).normalize_or_zero()
+    let hold = math.Vec3.new(0.275 * wide + 0.035 * tall + local.x * 0.16, -0.17 - 0.13 * tall + local.y * 0.14 - 0.02 * b.draw, -0.60 + 0.05 * b.draw)
+    b.pos = f.head.point(hold)
+    let way = solve(b.mouth(), at, vel, speed_at(std.f32.max(b.draw, 0.35), stage)).normalize_or_zero()
+    // Held at a slant, so it frames what it aims at and doesn't hide it.
+    let up = f.head.rot.mul_vec3(math.Vec3.new(0.58, 0.81, 0.0))
+    b.rot = bxr.anim.damp_quat(b.rot, bxr.anim.look_rotation(way, up), 40.0, dt)
+}
+
+// ── What it feels and sounds like ──────────────────────────────────────────────────────────────
+
+priv fn Bow.feel(mut b: Bow, mut w: bxr.World, snd: Sounds, before: f32, shot: Option<Shot>, dt: f32) {
+    let _ = b.twang.step(0.0, dt)
+    let _ = b.kick.step(0.0, dt)
+    let puller = bxr.input.other_hand(b.hand).to_u32()
+    let quiet: f32 = if b.ghost { 0.35 } else { 1.0 }
+    if shot is .Some(s) {
+        w.haptic(b.hand.to_u32(), 0.35 + 0.6 * s.power, 45.0 + 35.0 * s.power)
+        w.haptic(puller, 0.45, 22.0)
+        w.sound(snd.twang, b.pos, (0.45 + 0.75 * s.power) * quiet, 0.86 + 0.22 * s.power)
+        w.sound(bxr.abi.SND_CLICK, b.pos, 0.8 * s.power * quiet, 0.6)
+        w.sound(bxr.abi.SND_WHOOSH, b.pos, 0.30 * s.power * quiet, 2.1)
+        b.notch = 0
+        return
+    }
+    if !b.drawing { b.notch = 0; return }
+    // The limbs creak as they bend: a ratchet that tightens towards full draw.
+    let notch = (b.draw * 13.0).to_i32()
+    if notch != b.notch {
+        let harder = notch > b.notch
+        b.notch = notch
+        let k = if harder { 1.0 } else { 0.5 }
+        w.haptic(puller, (0.12 + 0.42 * b.draw * b.draw) * k, 9.0 + 7.0 * b.draw)
+        w.haptic(b.hand.to_u32(), (0.05 + 0.2 * b.draw) * k, 8.0)
+        w.sound(snd.creak, b.pos, (0.16 + 0.36 * b.draw) * k * quiet, 0.75 + 0.55 * b.draw)
+    }
+    if b.draw >= 1.0 && before < 1.0 {
+        w.haptic(puller, 0.7, 30.0)
+        w.sound(bxr.abi.SND_HOVER, b.pos, 0.5 * quiet, 0.7)
+    }
+    if b.draw > 0.96 {
+        b.hum += dt
+        if b.hum > 0.085 {
+            b.hum = 0.0
+            w.haptic(puller, 0.10, 30.0)
+        }
+    }
+}
+
+// ── What it looks like ─────────────────────────────────────────────────────────────────────────
+
+/// How far behind the hand the string is tied when the limbs bend by `bend`.
+priv fn tied_z(bend: f32) -> f32 { tied(bend).z }
+
+priv fn tied(bend: f32) -> math.Vec3 {
+    math.Vec3.new(0.0, ROOT_Y, 0.0).add(math.Quat.from_rotation_x(bend).mul_vec3(NOCK))
+}
+
+pub fn Bow.show(b: Bow, mut w: bxr.World, on: bool) {
+    let p = b.parts
+    for e in [p.upper, p.lower, p.grip, p.strings[0], p.strings[1], p.arrow, p.coal] { w.set_shown(e, on) }
+}
+
+pub fn Bow.draw_it(mut b: Bow, mut w: bxr.World, stage: Stage, eye: math.Vec3, ember: bool, time: f32) {
+    let p = b.parts
+    let k = b.scale
+    let shiver = if b.draw > 0.97 { 0.0012 * std.f32.sin(time * 140.0) } else { 0.0 }
+    let base = b.pos.add(b.rot.mul_vec3(math.Vec3.new(shiver, 0.0, b.kick.value * 0.25)))
+    let bend = REST_BEND + 0.36 * b.draw + b.twang.value * 0.10
+    let tip = tied(bend)
+    // Mid-string: on the line between the ends at rest, and in the fingers when drawn.
+    let mid = math.Vec3.new(b.twang.value * 0.12, SHELF * b.draw, tied_z(REST_BEND) + PULL * b.draw - b.twang.value * 0.10)
+    w.set_pos(p.grip, base)
+    w.set_rot(p.grip, b.rot)
+    w.set_scale(p.grip, math.Vec3.splat(k))
+    w.set_pos(p.upper, base.add(b.rot.mul_vec3(math.Vec3.new(0.0, ROOT_Y * k, 0.0))))
+    w.set_rot(p.upper, b.rot.mul(math.Quat.from_rotation_x(bend)))
+    w.set_scale(p.upper, math.Vec3.splat(k))
+    w.set_pos(p.lower, base.add(b.rot.mul_vec3(math.Vec3.new(0.0, -ROOT_Y * k, 0.0))))
+    w.set_rot(p.lower, b.rot.mul(math.Quat.from_rotation_x(-bend)).mul(math.Quat.from_rotation_z(std.f32.PI)))
+    w.set_scale(p.lower, math.Vec3.splat(k))
+    let middle = base.add(b.rot.mul_vec3(mid.scale(k)))
+    for i in 0..2u64 {
+        let end = base.add(b.rot.mul_vec3(math.Vec3.new(0.0, if i == 0 { tip.y } else { -tip.y }, tip.z).scale(k)))
+        w.set_pos(p.strings[i], end.lerp(middle, 0.5))
+        w.set_rot(p.strings[i], bxr.anim.look_rotation(end.sub(middle), b.rot.mul_vec3(math.Vec3.X)))
+        w.set_scale(p.strings[i], math.Vec3.new(0.0042 * k, 0.0042 * k, end.distance(middle)))
+        w.set_param(p.strings[i], 0.5 + 0.8 * b.draw)
+    }
+    // The next arrow slides on to the string.
+    let slide = bxr.anim.ease(.OutCubic, b.ready)
+    let tail = base.add(b.rot.mul_vec3(math.Vec3.new(0.0, SHELF, mid.z).scale(k)))
+    let point = tail.add(b.rot.mul_vec3(math.Vec3.new(0.0, 0.0, -ARROW * k + 0.22 * (1.0 - slide))))
+    w.set_shown(p.arrow, b.ready > 0.15)
+    w.set_pos(p.arrow, point)
+    w.set_rot(p.arrow, b.rot)
+    w.set_scale(p.arrow, math.Vec3.splat(k))
+    w.set_param(p.arrow, 0.2)
+    w.set_shown(p.coal, ember && b.ready > 0.15)
+    if ember {
+        w.set_pos(p.coal, point.add(b.rot.mul_vec3(math.Vec3.new(0.0, 0.0, 0.03 * k))))
+        w.set_rot(p.coal, bxr.ui.facing(point, eye))
+        w.set_scale(p.coal, math.Vec3.splat((0.12 + 0.012 * std.f32.sin(time * 17.0)) * k))
+        w.set_color(p.coal, bxr.rgba(0.60, 0.25, 0.06, 1.0))
+    }
+    // Beads along the first part of the flight. They fade well before anything they could hit, so
+    // aiming stays a skill.
+    let seen = std.f32.smoothstep(0.10, 0.45, b.draw) * (if b.ghost { 0.6 } else { 1.0 })
+    let from = b.mouth()
+    for i in 0..BEADS {
+        let on = b.drawing && seen > 0.01
+        w.set_shown(b.beads[i], on)
+        if !on { continue }
+        let t = (0.045 + 0.034 * i.to_f32()) * (if stage.room { 0.5 } else { 1.0 })
+        let at = arc(from, b.launch, t)
+        let u = i.to_f32() / BEADS.to_f32()
+        w.set_pos(b.beads[i], at)
+        w.set_scale(b.beads[i], math.Vec3.splat(std.f32.max(at.distance(eye) * 0.0030 * (1.0 - 0.45 * u), 0.002)))
+        w.set_color(b.beads[i], bxr.rgba(1.0, 0.80, 0.66, seen * (1.0 - u) * 0.95))
+    }
+}
+
+/// Bends a shot a little towards what it nearly hits, by at most `most` radians. Bare hands shake more
+/// than controllers, and need more of it.
+pub fn helped(s: Shot, foes: Vec<Foe>, most: f32) -> Shot {
+    let speed = s.vel.length()
+    let was = s.vel.scale(1.0 / std.f32.max(speed, 0.01))
+    let best = most
+    let out = s
+    for foe in foes {
+        if foe.kind == .Cloak { continue }
+        let want = solve(s.from, foe.pos, foe.vel, speed)
+        let off = std.f32.acos(std.f32.clamp(want.dot(was) / std.f32.max(speed, 0.01), -1.0, 1.0))
+        if off < best { best = off; out.vel = want }
+    }
+    out
+}

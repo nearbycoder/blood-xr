@@ -23,7 +23,9 @@ const STYLE = `
 /* The usual shape, for a page that gives none. On the host itself, a height would then decide the width. */
 .stage { aspect-ratio: 16 / 9; }
 canvas, .poster { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border-radius: inherit; }
-canvas:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
+/* Moving the focus here from a script counts as visible even after a click, so the last input decides. */
+canvas:focus-visible { outline: none; }
+:host([data-keys]) canvas:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
 .poster { object-fit: cover; transition: opacity 0.4s; pointer-events: none; }
 .poster.gone { opacity: 0; }
 .bar {
@@ -146,6 +148,10 @@ export class BloodXR extends HTMLElement {
     this.#page = new AbortController();
     const { signal } = this.#page;
     document.addEventListener('fullscreenchange', () => this.#showFill(), { signal });
+    // On the window, because the key that brings the focus in is pressed outside. Only Tab counts: other
+    // keys are for playing.
+    addEventListener('keydown', ({ key }) => { if (key === 'Tab') this.toggleAttribute('data-keys', true); }, { signal, capture: true });
+    addEventListener('pointerdown', () => this.toggleAttribute('data-keys', false), { signal, capture: true });
     this.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && this.hasAttribute('data-filled')) this.#toggleFill();
     }, { signal });
@@ -193,6 +199,9 @@ export class BloodXR extends HTMLElement {
 
   get src() { return this.getAttribute('src'); }
   set src(value) { this.setAttribute('src', value); }
+
+  /** What the experience's own files and links are relative to. */
+  get #base() { return new URL(this.getAttribute('base') ?? '', document.baseURI).href; }
 
   // ── Starting and stopping ────────────────────────────────────────────────────────────────────
 
@@ -254,6 +263,7 @@ export class BloodXR extends HTMLElement {
       const app = await run(canvas, new URL(src, document.baseURI).href, {
         renderer: this.#webgl ? 'webgl2' : this.getAttribute('renderer') ?? 'webgl2',
         font: this.getAttribute('font') ?? undefined,
+        base: this.#base,
         onStart: () => !overtaken() && this.#showing(),
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),
@@ -295,7 +305,7 @@ export class BloodXR extends HTMLElement {
       else this.#watch();
       return;
     }
-    if (this.src) this.app.open(this.src).catch((error) => this.#report(error, false));
+    if (this.src) this.app.open(new URL(this.src, document.baseURI).href, { base: this.#base }).catch((error) => this.#report(error, false));
     else this.stop();
   }
 

@@ -1,0 +1,381 @@
+/// The wall: the shape of `shape.blood` as meshes, folded, lit from outside and cut into lengths that
+/// are culled one by one. Its triangles face inwards, so from outside you look through the near side.
+namespace bloodstream
+
+/// Corners around the artery and rings in one length of it, at full detail.
+const AROUND: u64 = 80
+const HEART_AROUND: u64 = 128
+const LENGTH: u64 = 32
+/// Metres between rings.
+const APART: f32 = 0.135
+
+/// One stretch of wall, near and far.
+pub struct Piece {
+    pub fine: bxr.geo.Mesh
+    pub coarse: bxr.geo.Mesh
+    /// Where it lies along the artery.
+    pub from: f32
+    pub to: f32
+}
+
+/// Rings of points, with everything a vertex needs except its normal.
+struct Sheet {
+    across: u64
+    at: Vec<math.Vec3> = []
+    uv: Vec<math.Vec2> = []
+    /// Points in an opening, where another tube carries on instead.
+    open: Vec<bool> = []
+}
+
+fn Sheet.rings(s: Sheet) -> u64 { s.at.len() / (s.across + 1) }
+
+/// The normal at a point, from its neighbours, facing into the hollow.
+fn Sheet.normal(s: Sheet, ring: u64, i: u64) -> math.Vec3 {
+    let row = s.across + 1
+    let last = s.rings() - 1
+    let r0 = if ring == 0 { 0 } else { ring - 1 }
+    let r1 = std.num.min(ring + 1, last)
+    let i0 = if i == 0 { s.across - 1 } else { i - 1 }
+    let i1 = if i >= s.across { 1 } else { i + 1 }
+    let along = s.at[r1 * row + i].sub(s.at[r0 * row + i])
+    let round = s.at[ring * row + i1].sub(s.at[ring * row + i0])
+    round.cross(along).normalize_or_zero()
+}
+
+/// Rings `first` to `last`, taking one in `step` of the points. The mesh runs on for a ring at each end,
+/// tucked behind its neighbour, so that no light shows between a near length and a far one.
+fn Sheet.mesh(s: Sheet, first: u64, last: u64, step: u64) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let row = s.across + 1
+    let wide = (s.across / step + 1).to_u32()
+    let from = if first >= step { first - step } else { first }
+    let to = if last + step < s.rings() { last + step } else { last }
+    let ring = from
+    while ring <= to {
+        let tuck: f32 = if ring < first || ring > last { -0.07 } else { 0.0 }
+        let i: u64 = 0
+        while i <= s.across {
+            let uv = s.uv[ring * row + i]
+            let n = s.normal(ring, i)
+            let _ = m.vertex(s.at[ring * row + i].add(n.scale(tuck)), n, uv.x, uv.y)
+            i += step
+        }
+        ring += step
+    }
+    let r: u32 = 0
+    ring = from
+    while ring < to {
+        let i: u64 = 0
+        let k = r * wide
+        while i < s.across {
+            let a = ring * row + i
+            let b = (ring + step) * row + i
+            if !(s.open[a] || s.open[a + step] || s.open[b] || s.open[b + step]) {
+                m.triangle(k, k + 1, k + wide + 1)
+                m.triangle(k, k + wide + 1, k + wide)
+            }
+            i += step
+            k += 1
+        }
+        ring += step
+        r += 1
+    }
+    m
+}
+
+/// 1 along the lines where noise `n` crosses 0, falling to 0 beside them, with a rounded top.
+priv fn ridge(n: f32, steep: f32) -> f32 { std.f32.max(1.05 - std.f32.sqrt(n * n + 0.004) * steep, 0.0) }
+
+/// How deep the wall folds inwards at `p`, in metres. The heart's muscle is far rougher.
+fn fold(p: math.Vec3) -> f32 {
+    let heart = std.f32.smoothstep(47.0, 50.5, -p.z)
+    let ring = 1.0 - std.f32.smoothstep(0.5, 2.0, (-p.z - VALVE).abs()) * 0.92
+    let long = bxr.geo.simplex3(3, math.Vec3.new(p.x * 0.95, p.y * 0.95, p.z * 0.30))
+    let small = bxr.geo.simplex3(9, p.scale(1.9))
+    let wet = bxr.geo.simplex3(11, p.scale(3.1))
+    let h = 0.10 * long + 0.045 * small + 0.022 * wet
+    if heart > 0.0 {
+        // Strands of muscle that run along the chamber and cross each other.
+        let q = math.Vec3.new(p.x * 0.55, p.y * 0.55, p.z * 0.26)
+        let a = ridge(bxr.geo.simplex3(21, q), 1.7)
+        let b = ridge(bxr.geo.simplex3(22, math.Vec3.new(q.x * 1.6 + q.z, q.y * 1.6, q.z * 1.7)), 1.9)
+        h = std.f32.lerp(h, 0.55 * a * a + 0.28 * b * b + 0.05 * small + 0.012 * wet, heart)
+    }
+    // Where the way in opens the wall is smooth.
+    let door = std.f32.smoothstep(0.6, 2.6, p.distance(INLET_AT))
+    h * std.f32.max(1.0 - ring, 0.08) * door
+}
+
+/// How much light comes through the wall at `p`, 0 to 1, and which vein is near. `into` faces the
+/// hollow; `h` is the depth of the fold.
+fn glow(p: math.Vec3, into: math.Vec3, h: f32) -> math.Vec2 {
+    let heart = std.f32.smoothstep(46.0, 50.0, -p.z)
+    let slow = bxr.geo.simplex3(31, p.scale(0.23))
+    let mid = bxr.geo.simplex3(32, p.scale(0.8))
+    // More of it from above, and through the stretched wall of the wide chamber.
+    let light = 0.37 + 0.34 * slow + 0.10 * mid - 0.17 * into.y + 0.22 * bump(-p.z, POOL, 3.6)
+    // A fold is thick, and what lies between two folds is thin.
+    light -= h * 1.5
+    let deep = 0.66 - h * 0.85 + 0.20 * slow - 0.08 * into.y
+    light = std.f32.lerp(light, deep, heart)
+    light = std.f32.lerp(1.0, light, std.f32.smoothstep(1.0, 2.3, p.distance(INLET_AT)))
+    let vein = bxr.geo.simplex3(41, math.Vec3.new(p.x * 0.8, p.y * 0.8, p.z * 0.5)) * 0.7
+        + bxr.geo.simplex3(42, p.scale(2.1)) * 0.3
+    math.Vec2.new(std.f32.clamp(light, 0.02, 0.98), 0.38 + 0.34 * std.f32.clamp(vein, -1.0, 1.0))
+}
+
+/// Where a ray from inside comes to the wall, or `open` if it goes past `most`.
+@derive(Copy)
+struct Met { p: math.Vec3, into: math.Vec3, open: bool }
+
+fn meet(all: [Branch], o: math.Vec3, u: math.Vec3, most: f32) -> Met {
+    let t = most * 0.25
+    for _ in 0..40u64 {
+        let d = -hollow(all, o.add(u.scale(t)))
+        if d < 0.004 || t > most { break }
+        t += std.f32.max(d * 0.9, 0.01)
+    }
+    let p = o.add(u.scale(std.f32.min(t, most)))
+    Met { p, into: inwards(all, p), open: t > most }
+}
+
+fn Sheet.put(mut s: Sheet, p: math.Vec3, into: math.Vec3, open: bool) {
+    let h = fold(p)
+    s.at.push(p.add(into.scale(h)))
+    s.uv.push(glow(p, into, h))
+    s.open.push(open)
+}
+
+/// The slope of `hollow` at `p`, pointing into it, from four looks at the corners of a tetrahedron.
+fn inwards(all: [Branch], p: math.Vec3) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for k in [math.Vec3.new(1.0, -1.0, -1.0), math.Vec3.new(-1.0, -1.0, 1.0), math.Vec3.new(-1.0, 1.0, -1.0), math.Vec3.ONE] {
+        sum = sum.sub(k.scale(hollow(all, p.add(k.scale(0.04)))))
+    }
+    sum.normalize_or_zero()
+}
+
+/// Where the rings go between two places: evenly along the wall, so more of them where it turns
+/// outwards.
+fn rings(first: f32, last: f32) -> Vec<f32> {
+    let steps = ((last - first) * 20.0).to_u64()
+    let ds = (last - first) / steps.to_f32()
+    let sums: Vec<f32> = [0.0]
+    for i in 0..steps {
+        let s = first + i.to_f32() * ds
+        let dr = radius(s + ds) - radius(s)
+        sums.push(sums[i] + std.f32.min(std.f32.hypot(ds, dr), ds * 4.0) / APART)
+    }
+    let whole = sums[steps]
+    let n = ((whole / LENGTH.to_f32()).to_u64() + 1) * LENGTH
+    let out: Vec<f32> = []
+    let k: u64 = 0
+    for i in 0..=n {
+        let want = whole * i.to_f32() / n.to_f32()
+        while k + 1 < steps && sums[k + 1] < want { k += 1 }
+        let t = std.f32.clamp((want - sums[k]) / std.f32.max(sums[k + 1] - sums[k], 0.00001), 0.0, 1.0)
+        out.push(first + (k.to_f32() + t) * ds)
+    }
+    out
+}
+
+/// The artery and the heart, in lengths. One of them ends exactly at the valve's ring, because the
+/// heart beyond it moves by itself.
+pub fn artery(all: [Branch]) -> Vec<Piece> {
+    let out = stretch(all, FIRST, VALVE, AROUND)
+    out.append_move(stretch(all, VALVE, LAST, HEART_AROUND))
+    out
+}
+
+priv fn stretch(all: [Branch], first: f32, last: f32, across: u64) -> Vec<Piece> {
+    let where = rings(first, last)
+    let sheet = Sheet { across }
+    for s in where {
+        let o = centre(s)
+        let r = std.f32.max(radius(s), 0.01)
+        let slope = std.f32.clamp((radius(std.f32.min(s + 0.02, LAST)) - radius(std.f32.max(s - 0.02, FIRST))) / 0.04, -30.0, 30.0)
+        let near = false
+        for b in all { if s > b.from && s < b.to { near = true } }
+        for i in 0..=across {
+            let a = (i % across).to_f32() * std.f32.TAU / across.to_f32()
+            let u = math.Vec3.new(std.f32.cos(a), std.f32.sin(a), 0.0)
+            if !near {
+                sheet.put(o.add(u.scale(r)), math.Vec3.new(-u.x, -u.y, -slope).normalize_or_zero(), false)
+                continue
+            }
+            let m = meet(all, o, u, r * 1.9)
+            sheet.put(m.p, m.into, m.open || beyond(all, m.p))
+        }
+    }
+    let out: Vec<Piece> = []
+    let from: u64 = 0
+    while from + LENGTH < where.len() {
+        let to = from + LENGTH
+        out.push(Piece { fine: sheet.mesh(from, to, 1), coarse: sheet.mesh(from, to, 2), from: where[from], to: where[to] })
+        from = to
+    }
+    out
+}
+
+/// Where two tubes meet, neither's rings follow the wall well, so both stop this far short of the seam
+/// and a `junction`, which reaches further than that, fills it. It has to pass the ragged edge the rings
+/// leave, which is widest for a small branch on the wide chamber.
+const CLEAR: f32 = 0.55
+fn reach(which: u64) -> f32 { if which == 0 { 1.3 } else { 1.5 } }
+
+/// True where a branch's own wall is the nearer one, or nearly.
+priv fn beyond(all: [Branch], p: math.Vec3) -> bool {
+    let d = outside(p)
+    for b in all {
+        if -p.z > b.from && -p.z < b.to && d > b.outside(p) - CLEAR { return true }
+    }
+    false
+}
+
+/// One side branch.
+pub fn branch(all: [Branch], which: u64) -> Piece {
+    let b = all[which]
+    let across: u64 = if which == 0 { 64 } else { 40 }
+    let sheet = Sheet { across }
+    let n = b.points.len()
+    let up = math.Vec3.Y
+    for k in 0..n {
+        let ahead = b.points[std.num.min(k + 1, n - 1)].sub(b.points[if k == 0 { 0 } else { k - 1 }]).normalize_or_zero()
+        let side = ahead.cross(if ahead.y.abs() > 0.8 { math.Vec3.X } else { up }).normalize_or_zero()
+        let over = side.cross(ahead)
+        let r = std.f32.max(b.radii[k], 0.01)
+        for i in 0..=across {
+            let a = (i % across).to_f32() * std.f32.TAU / across.to_f32()
+            let u = side.scale(std.f32.cos(a)).add(over.scale(std.f32.sin(a)))
+            let m = meet(all, b.points[k], u, r * 1.9 + 0.5)
+            sheet.put(m.p, m.into, m.open || b.outside(m.p) > outside(m.p) - CLEAR)
+        }
+    }
+    // One more ring, drawn together to a point, closes the end.
+    let ahead = b.points[n - 1].sub(b.points[n - 2]).normalize_or_zero()
+    let tip = meet(all, b.points[n - 1], ahead, 1.0)
+    for _ in 0..=across { sheet.put(tip.p, tip.into, false) }
+    Piece { fine: sheet.mesh(0, n, 1), coarse: sheet.mesh(0, n / 2 * 2, 2), from: b.from, to: b.to }
+}
+
+/// Metres between the points of a junction.
+const GRAIN: f32 = 0.19
+
+/// The wall around the place where a branch leaves the artery, drawn out of `hollow` cell by cell
+/// (surface nets), so that the seam is as smooth as `hollow` is.
+pub fn junction(all: [Branch], which: u64) -> bxr.geo.Mesh {
+    let b = all[which]
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    // Only where the branch is still close to the artery.
+    for i in 0..b.points.len() {
+        if outside(b.points[i]) > b.radii[i] + 0.9 { continue }
+        let r = math.Vec3.splat(b.radii[i] + 1.3)
+        lo = lo.min(b.points[i].sub(r))
+        hi = hi.max(b.points[i].add(r))
+    }
+    let nx = ((hi.x - lo.x) / GRAIN).to_u64() / 4 * 4 + 5
+    let ny = ((hi.y - lo.y) / GRAIN).to_u64() / 4 * 4 + 5
+    let nz = ((hi.z - lo.z) / GRAIN).to_u64() / 4 * 4 + 5
+    let at: Vec<f32> = Vec.filled(nx * ny * nz, 1.0)
+    // Blocks that are nowhere near the wall are settled by one look at their middle.
+    let bz: u64 = 0
+    while bz < nz {
+        let by: u64 = 0
+        while by < ny {
+            let bx: u64 = 0
+            while bx < nx {
+                let o = lo.add(math.Vec3.new(bx.to_f32() + 1.5, by.to_f32() + 1.5, bz.to_f32() + 1.5).scale(GRAIN))
+                let mid = hollow(all, o)
+                // So are the ones the junction doesn't reach.
+                let far = mid.abs() > GRAIN * 4.5 || (outside(o) - b.outside(o)).abs() > reach(which) + GRAIN * 9.0
+                for z in bz..std.num.min(bz + 4, nz) {
+                    for y in by..std.num.min(by + 4, ny) {
+                        for x in bx..std.num.min(bx + 4, nx) {
+                            at[(z * ny + y) * nx + x] = if far {
+                                mid
+                            } else {
+                                hollow(all, lo.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).scale(GRAIN)))
+                            }
+                        }
+                    }
+                }
+                bx += 4
+            }
+            by += 4
+        }
+        bz += 4
+    }
+    let m = bxr.geo.Mesh.new()
+    let none = std.u32.MAX
+    let ids: Vec<u32> = Vec.filled(nx * ny * nz, none)
+    for z in 0..nz - 1 {
+        for y in 0..ny - 1 {
+            for x in 0..nx - 1 {
+                let k = (z * ny + y) * nx + x
+                if net_point(at, k, nx, ny) is .Some(q) {
+                    let p = lo.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).add(q).scale(GRAIN))
+                    p = p.add(inwards(all, p).scale(hollow(all, p)))
+                    if (outside(p) - b.outside(p)).abs() > reach(which) { continue }
+                    let into = inwards(all, p)
+                    let h = fold(p)
+                    let uv = glow(p, into, h)
+                    ids[k] = m.vertex(p.add(into.scale(h)), into, uv.x, uv.y)
+                }
+            }
+        }
+    }
+    let steps = [1u64, nx, nx * ny]
+    for z in 1..nz - 1 {
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                let k = (z * ny + y) * nx + x
+                for axis in 0..3u64 {
+                    let here = at[k] < 0.0
+                    if here == (at[k + steps[axis]] < 0.0) { continue }
+                    let u = steps[(axis + 1) % 3]
+                    let v = steps[(axis + 2) % 3]
+                    let a = ids[k - u - v]
+                    let c = ids[k - v]
+                    let d = ids[k]
+                    let e = ids[k - u]
+                    if a == none || c == none || d == none || e == none { continue }
+                    if here {
+                        m.triangle(a, d, c)
+                        m.triangle(a, e, d)
+                    } else {
+                        m.triangle(a, c, d)
+                        m.triangle(a, d, e)
+                    }
+                }
+            }
+        }
+    }
+    m.recompute_normals(3.0)
+    m
+}
+
+/// The middle of the places where the wall crosses the edges of the cell at `k`, from 0 to 1 each way.
+priv fn net_point(at: [f32], k: u64, nx: u64, ny: u64) -> Option<math.Vec3> {
+    let sum = math.Vec3.ZERO
+    let n: f32 = 0.0
+    let up = [1u64, nx, nx * ny]
+    for axis in 0..3u64 {
+        let u = (axis + 1) % 3
+        let v = (axis + 2) % 3
+        for c in 0..4u64 {
+            let from = k + (c & 1) * up[u] + (c >> 1) * up[v]
+            let a = at[from]
+            let b = at[from + up[axis]]
+            if (a < 0.0) == (b < 0.0) { continue }
+            let along = a / (a - b)
+            let q: [f32; 3] = [0.0; 3]
+            q[axis] = along
+            q[u] = (c & 1).to_f32()
+            q[v] = (c >> 1).to_f32()
+            sum = sum.add(math.Vec3.new(q[0], q[1], q[2]))
+            n += 1.0
+        }
+    }
+    if n == 0.0 { .None } else { .Some(sum.scale(1.0 / n)) }
+}

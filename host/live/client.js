@@ -1,25 +1,34 @@
 // The page's end of the bridge. Nothing here waits on the network inside a frame, and losing the
 // connection changes nothing about the running world: it keeps going and the page reconnects.
 import * as abi from '../abi.js';
+import { summary } from './changes.js';
+import { Companion } from './companion.js';
 import { Reloader } from './reload.js';
 import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
 const SILENCE = 12_000;
-const READS = new Set(['describe', 'list', 'get', 'pick', 'history', 'settled', 'tools']);
+const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools']);
+/** Milliseconds Y has to be down before it means talking and not opening the panel. */
+const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];
 
 export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false;
+  #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
   #cursor = null; #clicked = null; #atStart = null; #page = crypto.randomUUID();
 
   constructor(app, canvas) {
     super();
     this.#app = app;
     this.#canvas = canvas;
-    this.#reloader = new Reloader(app);
-    this.state = { connected: false, agentListening: false, talking: false, device: '' };
+    this.state = {
+      connected: false, agentListening: false, talking: false, device: '', phase: 'idle', stopped: null,
+      agent: { id: null, name: '', working: false }, agents: [], ask: null, change: '', canUndo: false, canRedo: false,
+    };
+    this.#companion = new Companion(this, app);
+    this.#reloader = new Reloader(app, this);
     addEventListener('error', (e) => this.#problem('error', e.message || String(e.error)));
     addEventListener('unhandledrejection', (e) => this.#problem('error', String(e.reason?.message ?? e.reason)));
     for (const kind of ['error', 'warn']) {
@@ -42,7 +51,7 @@ export class Client extends EventTarget {
     if (this.#ws) return;
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
     this.#heard = performance.now();
-    ws.onopen = () => this.#send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page });
+    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page });
     ws.onmessage = (e) => { this.#heard = performance.now(); if (ws === this.#ws) this.#take(JSON.parse(e.data)); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
@@ -51,12 +60,18 @@ export class Client extends EventTarget {
 
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
-    this.#reloader = new Reloader(this.#app);
+    this.#companion.adopt();
+    this.#reloader = new Reloader(this.#app, this);
+    this.#forget();
+    this.#set({ stopped: null });
     this.#clicked = this.#atStart = null;
     // The bridge learns what a page runs when it connects.
     const ws = this.#ws;
     this.#ws = null;
     if (ws) { ws.onclose = ws.onmessage = null; ws.close(); }
+    // The server takes the old connection's end as a refusal.
+    this.decide(false);
+    this.#emit('lost');
     this.connect();
   }
 
@@ -65,6 +80,9 @@ export class Client extends EventTarget {
     this.#ws = null;
     if (ws) { ws.onclose = ws.onmessage = null; ws.close(); }
     this.#set({ connected: false, agentListening: false });
+    // Whoever asked can't hear an answer now, and silence means no.
+    this.decide(false);
+    this.#emit('lost');
     const wait = Math.min(500 * 2 ** this.#retry++, 8000) * (0.7 + Math.random() * 0.6);
     this.#timer = setTimeout(async () => {
       // A refused socket gives no reason, so ask: a revoked device should stop trying.
@@ -74,14 +92,18 @@ export class Client extends EventTarget {
     }, wait);
   }
 
-  #send(message) {
+  /** Sends the server a message of its own `type`. False if it can't be sent now. */
+  send(message) {
     if (this.#ws?.readyState !== 1) return false;
     this.#ws.send(JSON.stringify(message));
     return true;
   }
 
   #set(change) {
-    Object.assign(this.state, change);
+    const { state } = this;
+    Object.assign(state, change);
+    state.phase = state.talking ? 'listening' : this.#speaking ? 'answering'
+      : state.agent.working || (this.#pending && !this.#waiting) ? 'thinking' : this.#pending ? 'waiting' : 'idle';
     this.#emit('state', this.state);
   }
 
@@ -90,34 +112,45 @@ export class Client extends EventTarget {
 
   #problem(kind, text) {
     if (kind !== 'warn') this.#note(text);
-    this.#send({ type: 'problem', kind, text });
+    this.send({ type: 'problem', kind, text });
   }
 
   #take(m) {
     if (m.type === 'welcome') {
       this.#retry = 0;
       this.#set({ connected: true, agentListening: !!m.listening, device: m.name });
-      for (const held of this.#outbox.splice(0)) this.#send(held);
-    } else if (m.type === 'listening') this.#set({ agentListening: m.on });
+      for (const held of this.#outbox.splice(0)) this.send(held);
+    } else if (m.type === 'listening') {
+      // An agent that waits for the next thing has finished with the last.
+      if (m.on) this.#pending = false;
+      this.#set({ agentListening: m.on });
+    }
     else if (m.type === 'note') this.#note(m.text);
     else if (m.type === 'build_failed') this.#note(`The code didn't compile, so nothing changed.\n${m.text}`);
     else if (m.type === 'ask') {
       this.#answer(m.method, m.params ?? {}).then(
-        (value) => this.#send({ type: 'result', id: m.id, value }),
-        (e) => this.#send({ type: 'result', id: m.id, error: e?.message ?? String(e) }),
+        (value) => this.send({ type: 'result', id: m.id, value }),
+        (e) => this.send({ type: 'result', id: m.id, error: e?.message ?? String(e) }),
       );
     }
+    // For whoever else on the page talks to the server, as host/live/agent.js does.
+    else this.#emit('message', m);
   }
 
   async #answer(method, params) {
     if (method === 'command') return this.command(params.request);
     if (method === 'point') return this.pointing();
     if (method === 'screenshot') return this.screenshot(params.size);
-    if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app) };
+    if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app, this.#companion.panel) };
     if (method === 'say') return this.#reply(params);
     if (method === 'reload') {
       const result = await this.#reloader.load(params.url);
-      if (result.ok) this.#app.build = params.build;
+      if (result.ok) {
+        this.#app.build = params.build;
+        this.#companion.adopt();
+        this.#set({ stopped: null });
+      }
+      this.#forget();
       this.#clicked = null;
       this.#note(result.ok ? 'New code is running.' : `The new code failed.\n${result.error}`);
       return result;
@@ -130,10 +163,11 @@ export class Client extends EventTarget {
   /** One request to the world, or an array of them. JavaScript runs one thing at a time, so this is always between frames. */
   async command(request) {
     if (!this.#reloader.editable) throw new Error('This build has no live editing: it was built for publishing.');
-    if (this.#app.error) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
+    if (this.stopped) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
     const edits = [].concat(request).some((r) => !READS.has(r?.op));
     if (edits) this.#reloader.mark();
     const reply = this.#run(request);
+    if (edits && reply.ok) this.#changed(request, reply);
     if (!edits || !reply.ok) return { reply };
     // Give the experience two frames to write over the edit, then see whether it did.
     if (!(await this.#frames(2))) return { reply };
@@ -158,11 +192,58 @@ export class Client extends EventTarget {
     });
   }
 
-  /** `host/run.js` calls this when the experience traps. True if something is running again. */
+  /** Keeps what the person is told about edits, and can take back, in step with the world's own history. */
+  #changed(request, reply) {
+    const undone = reply.undone?.length ?? 0, redone = reply.redone?.length ?? 0;
+    let change;
+    if (undone) {
+      for (let i = 0; i < undone && this.#done.length; i++) this.#undone.push(this.#done.pop());
+      change = `Took back: ${this.#undone.at(-1) ?? 'the last change'}`;
+    } else if (redone) {
+      for (let i = 0; i < redone && this.#undone.length; i++) this.#done.push(this.#undone.pop());
+      change = `Put back: ${this.#done.at(-1) ?? 'the last change'}`;
+    } else {
+      const what = summary(request, reply);
+      if (!what) return;
+      this.#undone = [];
+      this.#done.push(what);
+      if (this.#done.length > 64) this.#done.shift();
+      change = `Last change: ${what}`;
+    }
+    this.#set({ change, canUndo: this.#done.length > 0, canRedo: this.#undone.length > 0 });
+  }
+
+  /** New code and a restart both begin with an empty history. */
+  #forget() {
+    this.#done = [];
+    this.#undone = [];
+    this.#set({ canUndo: false, canRedo: false });
+  }
+
+  /** Takes back the last edit, or puts it back, for the person. The agent hears of it with their next words. */
+  async undo(redo = false) {
+    try {
+      const { reply } = await this.command({ op: redo ? 'redo' : 'undo' });
+      if (!reply.ok) return this.#note(reply.error);
+      this.#did.push(this.state.change);
+      if (this.#did.length > 10) this.#did.shift();
+    } catch (e) { this.#note(e.message); }
+  }
+
+  /** Why the experience stopped for good, or null while it runs. */
+  get stopped() { return this.state.stopped ?? this.#app.error; }
+
+  /** Every instance that is going to run passes through here. */
+  wrap(x) { this.#companion.wrap(x); }
+
+  /** `host/run.js` calls this when the experience traps. True if there is still something to draw. */
   trapped(error) {
     const text = this.#reloader.trapped(error);
-    this.#problem('trap', text ?? `${error.message}. It keeps stopping, so it was left stopped; fix the source and rebuild.`);
-    return text;
+    this.#forget();
+    const last = `${error.message}. It keeps stopping, so it was left stopped; fix the source and rebuild.`;
+    if (!text && this.#companion.halt()) this.#set({ stopped: last });
+    this.#problem('trap', text ?? last);
+    return text ?? this.state.stopped;
   }
 
   /** `host/run.js` calls this after each frame has been drawn, while the canvas still holds it. */
@@ -172,13 +253,20 @@ export class Client extends EventTarget {
     const { input } = this.#app.x;
     if (input[abi.IN_MODE] !== this.#mode) {
       this.#mode = input[abi.IN_MODE];
-      this.#send({ type: 'mode', mode: MODES[this.#mode] });
+      this.send({ type: 'mode', mode: MODES[this.#mode] });
     }
     if (this.#mode !== 0) {
-      // Hold Y on the left controller to talk.
+      // On the left controller, holding Y talks and tapping it opens the panel.
       const held = (input[abi.IN_HANDS + abi.HAND_BUTTONS] & abi.BTN_SECONDARY) !== 0;
-      if (held !== this.#talkKey) { this.#talkKey = held; this.talk(held); }
+      if (held && !this.#talkSince) this.#talkSince = now;
+      if (held && !this.#talkKey && now - this.#talkSince > HOLD) { this.#talkKey = true; this.talk(true); }
+      if (!held && this.#talkSince) {
+        if (this.#talkKey) this.talk(false); else this.#companion.toggle();
+        this.#talkSince = 0;
+        this.#talkKey = false;
+      }
     }
+    this.#companion.drawn(now, this.#mode);
     if (this.#shots.length) this.#shoot();
     if (this.#afterFrames.length) {
       for (const w of this.#afterFrames) if (--w.n <= 0) w.done();
@@ -188,13 +276,14 @@ export class Client extends EventTarget {
 
   // ── What the person sees ──
 
-  screenshot(size = 1024) {
+  /** A picture for the agent. The companion panel is left out unless `panel` is true. */
+  screenshot(size = 1024, { panel = false } = {}) {
     return new Promise((done, fail) => {
       const timer = setTimeout(() => {
         this.#shots = this.#shots.filter((s) => s !== shot);
         fail(new Error('The page is not drawing: its tab is hidden or the headset is off.'));
       }, 4000);
-      const shot = { size: Math.min(Math.max(Number(size) || 1024, 128), 2048), done: (v) => { clearTimeout(timer); done(v); }, fail };
+      const shot = { panel, size: Math.min(Math.max(Number(size) || 1024, 128), 2048), done: (v) => { clearTimeout(timer); done(v); }, fail };
       this.#shots.push(shot);
     });
   }
@@ -210,7 +299,13 @@ export class Client extends EventTarget {
       const aspect = Math.abs(input[p + 5] / input[p]) || 1;
       canvas.width = 1024;
       canvas.height = Math.round(1024 / aspect);
+      // The agent wants to see the world, not its own words in front of it.
+      const { panel } = this.#companion;
+      const { out } = x;
+      const all = out[abi.OUT_DRAWS];
+      if (panel?.shown && !this.#shots.some((s) => s.panel)) out[abi.OUT_DRAWS] = panel.own.draws;
       renderer.drawFlat(x);
+      out[abi.OUT_DRAWS] = all;
     }
     for (const { size, done, fail } of this.#shots.splice(0)) {
       const k = Math.min(1, size / Math.max(canvas.width, canvas.height));
@@ -241,7 +336,7 @@ export class Client extends EventTarget {
   }
 
   #click() {
-    if (this.#mode !== 0 || !this.#reloader.editable || this.#app.error) return;
+    if (this.#mode !== 0 || !this.#reloader.editable || this.stopped) return;
     const hit = this.#run({ op: 'pick', right: this.#ray(this.#cursor) }).right;
     this.#clicked = hit?.id ? hit : null;
     this.#emit('picked', this.#clicked);
@@ -263,13 +358,14 @@ export class Client extends EventTarget {
     } else {
       for (const [i, hand] of ['left', 'right'].entries()) {
         const at = abi.IN_HANDS + i * abi.HAND_STRIDE;
-        if (!input[at + abi.HAND_KIND]) continue;
+        // A hand on the panel points at the panel.
+        if (!input[at + abi.HAND_KIND] || this.#companion.panel?.caught(i)) continue;
         const aim = pose(at + (input[at + abi.HAND_TRACKED] & abi.TRACKED_AIM ? abi.HAND_AIM : abi.HAND_GRIP));
         if (aim[3] || aim[4] || aim[5] || aim[6]) ask[hand] = aim;
       }
     }
     const out = { mode: MODES[this.#mode], person: { position: head.slice(0, 3).map(short), facing: turn(head, 0, 0, -1), right: turn(head, 1, 0, 0) } };
-    if (!this.#reloader.editable || this.#app.error) return out;
+    if (!this.#reloader.editable || this.stopped) return out;
     const { ok, best, ...hits } = this.#run(ask);
     if (this.#mode === 0) {
       out.cursor = hits.right ?? null;
@@ -279,6 +375,12 @@ export class Client extends EventTarget {
       out.right_hand = hits.right ?? null;
       out.left_hand = hits.left ?? null;
       out.best = best;
+      // The hand that presses the talk button has just come from what it was pointing at.
+      const before = !hits.right?.id && !hits.left?.id ? this.#companion.pointedBefore() : null;
+      if (before) {
+        out.pointed_at_just_before = before;
+        out.best = before.id;
+      }
     }
     out.looking_at = hits.head ?? null;
     return out;
@@ -295,13 +397,17 @@ export class Client extends EventTarget {
     // People point while they say "this", and may have moved on by the end of the sentence.
     if (this.#atStart && this.#atStart.best !== pointing.best) message.pointing_at_start = this.#atStart;
     this.#atStart = null;
+    if (this.#did.length) message.pointing.person_did = this.#did.splice(0);
+    this.#pending = true;
+    this.#waiting = !this.state.agentListening && !this.state.agent.working;
     this.spoke = how === 'spoken';
-    if (!this.#send(message)) {
+    if (!this.send(message)) {
       this.#outbox.push(message);
       if (this.#outbox.length > 20) this.#outbox.shift();
       this.#note('Not connected right now. This will be sent when the connection is back.');
     }
     this.#emit('said', { text, how });
+    this.#set({});
   }
 
   /** Push-to-talk. Call with true on press and false on release. */
@@ -313,15 +419,61 @@ export class Client extends EventTarget {
     } else this.voice.stop();
   }
 
+  /** The person's words can't be heard here: the browser has no speech recognition. */
+  get mute() { return !this.voice.supported; }
+
   hearing(talking) { this.#set({ talking }); }
+  speaking(on) {
+    this.#speaking = on;
+    this.#set({});
+  }
   heardSoFar(text, final) { this.#emit('heard', { text, final }); }
   voiceProblem(text) { this.#note(text); }
+
+  // ── Which agent, and what it may do ──
+
+  /**
+   * Says who is on the other end: `{ id, name, working }`, any part of it, and with `agents`, a list of
+   * `{ id, name }`, who else there is to choose from. The person's choice is a 'choose' event, and
+   * their wish that it stops working is a 'stop' event.
+   */
+  setAgent({ agents = this.state.agents, ...change }) {
+    if (change.working === false) this.#pending = false;
+    this.#set({ agents, agent: { ...this.state.agent, ...change } });
+  }
+
+  stop() { this.#emit('stop', { agent: this.state.agent.id }); }
+  choose(id) { this.#emit('choose', { id }); }
+
+  /**
+   * Asks the person to allow one thing: `{ id, text, title, seconds }`. `text` is shown whole, page by
+   * page if it is long, so make it exactly what will happen. The answer is one 'decision' event,
+   * `{ id, allow }`. It is false when they refuse, close the panel, or don't answer within `seconds`
+   * (60 unless given), when the connection drops, and when another question comes. Null withdraws the
+   * question without an answer.
+   */
+  ask(question) {
+    this.decide(false, question === null);
+    if (!question) return;
+    this.#askTimer = setTimeout(() => this.decide(false), (question.seconds ?? 60) * 1000);
+    this.#set({ ask: question });
+  }
+
+  decide(allow, quietly = false) {
+    const { ask } = this.state;
+    if (!ask) return;
+    clearTimeout(this.#askTimer);
+    this.#set({ ask: null });
+    if (!quietly) this.#emit('decision', { id: ask.id, allow: allow === true });
+  }
 
   #reply({ text, speak }) {
     // Answer the way the person asked, and always aloud in a headset, where the page is out of sight.
     const aloud = (speak ?? (this.spoke || this.#mode !== 0)) && this.voice.canSpeak && !this.muted;
+    this.#pending = false;
     this.#emit('reply', { text, spoken: aloud });
     if (aloud) this.voice.speak(text);
+    this.#set({});
     return { shown: this.#mode === 0, spoken: aloud };
   }
 }

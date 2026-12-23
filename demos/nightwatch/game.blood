@@ -1,0 +1,187 @@
+/// A castle balcony, a red moon, and a bow. Keep the lanterns lit until dawn.
+namespace nightwatch
+
+pub const WANTS: u32 = 15
+
+/// What an agent may ask for here, beyond editing things. See `bxr.live`.
+pub const TOOLS: str = r#"[{
+    "name": "begin",
+    "description": "Light the lanterns and start the night from midnight. It lasts three minutes."
+}, {
+    "name": "send",
+    "description": "Send creatures at the castle now. A swarm drinks a lantern's light, a diver puts one out in a single pass, and the Count walks in from a swarm and must lose three red stones.",
+    "params": {"type": "object", "properties": {"what": {"type": "string", "enum": ["swarm", "diver", "count"]}, "from": {"type": "string", "enum": ["left", "middle", "right"]}, "bats": {"type": "number", "description": "How many in a swarm, 1 to 26. 12 if left out."}}, "required": ["what"]}
+}, {
+    "name": "hour",
+    "description": "Move the night on or back. 0 is midnight, 1 is dawn. Below 1 the night goes on from there.",
+    "params": {"type": "object", "properties": {"share": {"type": "number"}}, "required": ["share"]}
+}, {
+    "name": "pace",
+    "description": "Set how fast the night passes and its creatures come. 1 is as written, 0.5 is gentler.",
+    "params": {"type": "object", "properties": {"rate": {"type": "number"}}, "required": ["rate"]}
+}]"#
+
+pub struct Game {
+    pub night: Night
+    pub stage: Stage = Stage {}
+    pub creatures: Creatures
+    pub lanterns: Lanterns
+    pub arrows: Arrows
+    pub bow: Bow
+    pub gore: Gore
+    town: Town
+    doors: Doors
+    looks: Looks
+    snd: Sounds
+    tracker: bxr.input.Tracker
+    page: Page
+    eye: math.Vec3 = EYE
+    time: f32 = 0.0
+    burnt: u64 = 0
+    mode: u32 = 99
+    /// The hour hand turns smoothly even when the night starts again.
+    clock: f32 = 0.0
+}
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "begin" {
+        g.kindle(mut w, MIDDLE, 1.0)
+        g.begin(mut w)
+        return "The night has begun."
+    }
+    if name == "send" {
+        let what = bxr.live.text_arg(args, "what") ?? ""
+        let from = bxr.live.text_arg(args, "from") ?? "middle"
+        let k: u64 = if from == "left" { 0 } else if from == "right" { 2 } else { 1 }
+        if g.night.phase != .Night { return "Nothing comes until the night begins. Use \"begin\" first." }
+        let bats = std.f32.clamp(bxr.live.number_arg(args, "bats") ?? 12.0, 1.0, BATS.to_f32()).to_u64()
+        let sent = if what == "swarm" {
+            g.send_swarm(bats, k, false)
+        } else if what == "diver" {
+            g.send_diver(k)
+        } else if what == "count" {
+            g.creatures.count.doing == .Away && g.send_swarm(18, k, true)
+        } else {
+            return "\"what\" is swarm, diver or count."
+        }
+        return if sent { "On its way." } else { "There are as many of those as there can be. Try again when some are gone." }
+    }
+    if name == "hour" {
+        let share = bxr.live.number_arg(args, "share") ?? return "\"share\" is a number from 0 to 1; it is ${g.night.share()}."
+        if g.night.phase != .Night { g.kindle(mut w, MIDDLE, 1.0); g.begin(mut w) }
+        g.night.skip_to(std.f32.clamp(share, 0.0, 1.0) * NIGHT)
+        g.say(mut w, "")
+        return "The clock moves."
+    }
+    if name == "pace" {
+        g.night.rate = std.f32.clamp(bxr.live.number_arg(args, "rate") ?? return "\"rate\" is a number; it is ${g.night.rate}.", 0.1, 4.0)
+        return "The night runs at ${g.night.rate}."
+    }
+    // The two that carry the game through a hot reload.
+    if name == "@save" {
+        let lit: u32 = 0
+        for i in 0..LANTERNS { if g.lanterns.all[i].lit { lit += 1u32 << i.to_u32() } }
+        return "{\"night\":${g.night.phase == .Night},\"time\":${g.night.time},\"score\":${g.night.score},\"best\":${g.night.best},\"rate\":${g.night.rate},\"lit\":${lit}}"
+    }
+    if name == "@load" {
+        g.night.best = (bxr.live.number_arg(args, "best") ?? 0.0).to_i64()
+        g.night.rate = bxr.live.number_arg(args, "rate") ?? 1.0
+        let lit = (bxr.live.number_arg(args, "lit") ?? 0.0).to_u32()
+        let time = bxr.live.number_arg(args, "time") ?? 0.0
+        if lit != 0 {
+            g.begin(mut w)
+            g.night.lighting = 0.0
+            g.night.score = (bxr.live.number_arg(args, "score") ?? 0.0).to_i64()
+            g.night.skip_to(time)
+            for i in 0..LANTERNS { if ((lit >> i.to_u32()) & 1) != 0 { g.lanterns.all[i].kindle() } }
+        }
+        return "loaded"
+    }
+    ""
+}
+
+pub fn setup(mut w: bxr.World) -> Game {
+    let looks = Looks.new(mut w)
+    let snd = Sounds.new(mut w)
+    let town = Town.new(mut w, looks)
+    let doors = Doors.new(mut w, looks)
+    let lanterns = Lanterns.new(mut w, looks)
+    let creatures = Creatures.new(mut w, looks)
+    let arrows = Arrows.new(mut w, looks)
+    let gore = Gore.new(mut w, looks)
+    let bow = Bow.new(mut w, looks)
+    let page = Page.new(mut w)
+    Game { night: Night.new(), creatures, lanterns, arrows, bow, gore, town, doors, looks, snd, tracker: bxr.input.Tracker.new(), page }
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = f.dt
+    g.time = std.f32.rem_euclid(g.time + dt, 7200.0)
+    if g.mode != f.mode { g.arrive(mut w, f) }
+    g.stage.fit(f)
+    g.eye = f.head.pos
+    if f.mode == bxr.abi.MODE_FLAT { g.keep_on_balcony(mut w, f) }
+    g.tracker.update(f)
+    let hands = bxr.interact.actors(g.tracker, f)
+
+    let waiting = g.night.phase == .Waiting
+    g.town.step(mut w, g.time, g.clock, g.night.day, g.night.dim, dt)
+    g.clock = bxr.anim.damp(g.clock, g.night.share(), 1.6, dt)
+    g.lanterns.step(mut w, g.stage, g.eye, waiting && g.night.time > 1.0, g.time, g.night.day, dt)
+    g.run_night(mut w, dt)
+
+    g.creatures.list(g.stage, dt)
+    for i in 0..LANTERNS {
+        let l = g.lanterns.all[i]
+        // Unlit ones are what an aim should find. Lit ones only swing when something goes by.
+        if l.lit && g.night.phase != .Night { continue }
+        g.creatures.foes.push(Foe { kind: .Lantern, group: i, was: l.at, pos: l.at, radius: if l.lit { 0.16 * g.stage.size } else { 0.40 * g.stage.size } })
+    }
+    let shot = g.bow.step(mut w, g.snd, f, g.tracker, hands, g.stage, g.creatures.foes, waiting && g.night.time > 1.0)
+    if shot is .Some(s) { g.loose(s) }
+    g.arrows.fly(dt)
+    g.strike(mut w, f)
+
+    let doors: [f32; 3] = [0.0; 3]
+    if g.stage.room {
+        for k in 0..ENTRIES { doors[k] = if waiting { if k == 1 { 1.0 } else { 0.55 } } else if g.night.phase == .Night { 1.0 } else { 0.0 } }
+    }
+    g.doors.step(mut w, g.stage, doors, g.time, dt)
+    g.creatures.draw(mut w, g.stage, g.eye, g.town.moonward, g.time, dt)
+    g.arrows.draw(mut w, g.stage, g.eye, g.creatures.count, g.lanterns.all, dt)
+    g.gore.step(mut w, g.eye, dt)
+    g.bow.draw_it(mut w, g.stage, g.eye, g.night.ember, g.time)
+    g.write_page(mut w, f, dt)
+}
+
+/// The player has come from a page into a headset, or back, or this is the first frame.
+priv fn Game.arrive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.mode == 99 && w.saved("best") is .Some(s) {
+        g.night.best = std.num.parse_i64(s) ?? 0
+    }
+    g.mode = f.mode
+    let room = f.mode == bxr.abi.MODE_AR
+    g.town.show(mut w, !room)
+    // What was over the rooftops can't be inside the room, or the other way round.
+    if g.stage.room != room { g.clear_sky() }
+    g.looks.for_blend(mut w, f.blend)
+    // In VR you begin in the middle of the balcony facing the moon, wherever you stand in your room.
+    // In AR the world has to stay where the room is.
+    if f.mode == bxr.abi.MODE_VR { w.rig.stand(f.head, math.Vec3.ZERO, 0.0) } else { w.rig = bxr.input.Rig {} }
+}
+
+/// A page can walk. The wall of the balcony stops it.
+priv fn Game.keep_on_balcony(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let flat = math.Vec3.new(f.head.pos.x, 0.0, f.head.pos.z)
+    let far = flat.length()
+    if far > 0.8 { w.rig.pos = w.rig.pos.sub(flat.scale((far - 0.8) / far)) }
+}
+
+priv fn Game.loose(mut g: Game, s: Shot) {
+    let out = s
+    // A page has already aimed with help.
+    if g.bow.hold != .Page { out = helped(s, g.creatures.foes, if g.bow.hold == .One { 0.05 } else { 0.03 }) }
+    let ember = g.night.ember && !s.ghost
+    g.arrows.loose(out.from, out.vel, ember, s.ghost)
+    if ember { g.night.ember = false }
+}

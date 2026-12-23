@@ -1,0 +1,146 @@
+/// The shape of the artery as numbers: a centre line, a radius along it, and the branches that leave
+/// it. `s` is metres upstream of the start, so a point of the centre line lies at z = -s.
+///
+/// `path.js` repeats [`centre`] for a page that moves the visitor along. The tests of both hold the
+/// same numbers.
+namespace bloodstream
+
+/// Where the artery is closed off, behind the start and behind the heart.
+pub const FIRST: f32 = -12.0
+pub const LAST: f32 = 64.0
+/// The valve's ring, between the artery and the heart.
+pub const VALVE: f32 = 45.5
+/// Middle of the heart's chamber.
+pub const HEART: f32 = 55.0
+/// How far a visitor can go.
+pub const FARTHEST: f32 = 57.0
+/// Middle of the wide chamber on the way.
+pub const POOL: f32 = 30.0
+/// Where the artery forks.
+pub const FORK: f32 = 9.0
+
+/// The centre line. It winds until just before the valve, then runs straight into the heart.
+pub fn centre(s: f32) -> math.Vec3 {
+    let wind = 1.0 - std.f32.smoothstep(36.0, 46.0, s)
+    math.Vec3.new(1.2 * wind * std.f32.sin(0.2 * s), 1.6 + 0.45 * wind * std.f32.sin(0.15 * s), -s)
+}
+
+priv fn bump(s: f32, at: f32, wide: f32) -> f32 {
+    let t = (s - at) / wide
+    std.f32.exp(-t * t)
+}
+
+/// Inner radius of the artery and the heart, before folds.
+pub fn radius(s: f32) -> f32 {
+    let r = 2.3 + 0.10 * std.f32.sin(0.9 * s) + 0.06 * std.f32.sin(2.3 * s + 1.0)
+        + 2.1 * bump(s, POOL, 4.2) + 0.9 * bump(s, 41.8, 1.5)
+    // The ring that holds the valve is narrow and even.
+    let ring = std.f32.smoothstep(42.6, 44.3, s)
+    r = std.f32.lerp(r, 2.0, ring)
+    if s > VALVE {
+        let e = (s - HEART) / (LAST - HEART)
+        let heart = 5.3 * std.f32.sqrt(std.f32.max(1.0 - e * e, 0.0))
+        r = soft_max(2.0 * (1.0 - std.f32.smoothstep(46.0, 49.0, s)), heart, 0.7)
+        if s > LAST - 1.5 { r = heart }
+    }
+    if s < FIRST + 4.0 {
+        let e = (FIRST + 4.0 - s) / 4.0
+        r *= std.f32.sqrt(std.f32.max(1.0 - e * e, 0.0))
+    }
+    r
+}
+
+priv fn soft_max(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - (a - b).abs(), 0.0) / k
+    std.f32.max(a, b) + h * h * k * 0.25
+}
+
+priv fn soft_min(a: f32, b: f32, k: f32) -> f32 { -soft_max(-a, -b, k) }
+
+/// A side branch: points along its middle and a radius at each.
+pub struct Branch {
+    pub points: Vec<math.Vec3>
+    pub radii: Vec<f32>
+    /// The stretch of the artery it touches.
+    pub from: f32
+    pub to: f32
+}
+
+/// Middle of the fork's other arm, `t` metres along it.
+pub fn arm(t: f32) -> math.Vec3 {
+    centre(FORK).add(math.Vec3.new(0.16 * t + 0.028 * t * t, 0.03 * t + 0.006 * t * t, -t * 0.93))
+}
+pub const ARM: f32 = 17.0
+pub fn arm_radius(t: f32) -> f32 {
+    let e = std.f32.max(t - (ARM - 3.0), 0.0) / 3.0
+    (1.95 + 0.08 * std.f32.sin(1.3 * t)) * std.f32.sqrt(std.f32.max(1.0 - e * e, 0.0))
+}
+
+pub fn branches() -> Vec<Branch> {
+    let fork = Branch { points: [], radii: [], from: FORK - 3.0, to: FORK + 13.0 }
+    for i in 0..68u64 {
+        let t = i.to_f32() * ARM / 67.0
+        fork.points.push(arm(t))
+        fork.radii.push(arm_radius(t))
+    }
+    let out: Vec<Branch> = []
+    out.push(move fork)
+    // Small ones: where they leave, which way, and how wide they are.
+    out.push(twig(27.6, math.Vec3.new(-1.0, 0.75, -0.5), 0.95))
+    out.push(twig(32.4, math.Vec3.new(1.0, -0.25, -0.75), 1.15))
+    out.push(twig(31.0, math.Vec3.new(0.35, 1.0, 0.3), 0.7))
+    out.push(twig(34.8, math.Vec3.new(-1.0, 0.2, -0.3), 0.85))
+    out
+}
+
+priv fn twig(s: f32, dir: math.Vec3, r: f32) -> Branch {
+    let d = dir.normalize_or_zero()
+    let long = radius(s) + 5.0
+    let b = Branch { points: [], radii: [], from: s - 5.0, to: s + 5.0 }
+    for i in 0..32u64 {
+        let t = i.to_f32() / 31.0
+        let e = std.f32.max(t - 0.75, 0.0) * 4.0
+        // It bends away towards -z as it goes.
+        b.points.push(centre(s).add(d.scale(t * long)).add(math.Vec3.new(0.0, 0.0, -1.6 * t * t)))
+        b.radii.push(r * (1.25 - 0.35 * t) * std.f32.sqrt(std.f32.max(1.0 - e * e, 0.0)))
+    }
+    b
+}
+
+/// How far `p` is outside a branch; negative inside.
+pub fn Branch.outside(b: Branch, p: math.Vec3) -> f32 {
+    // Branches bend gently, so the nearest of every fourth point is close to the nearest place.
+    let last = b.points.len() - 1
+    let near: u64 = 0
+    let least = std.f32.INFINITY
+    let i: u64 = 0
+    while i <= last {
+        let d = p.distance_sq(b.points[i])
+        if d < least { least = d; near = i }
+        i += 4
+    }
+    let best = std.f32.INFINITY
+    for i in (if near > 4 { near - 3 } else { 1 })..=std.num.min(near + 4, last) {
+        let a = b.points[i - 1]
+        let ab = b.points[i].sub(a)
+        let t = std.f32.clamp(p.sub(a).dot(ab) / std.f32.max(ab.length_sq(), 0.000001), 0.0, 1.0)
+        let r = std.f32.lerp(b.radii[i - 1], b.radii[i], t)
+        best = std.f32.min(best, p.distance(a.add(ab.scale(t))) - r)
+    }
+    best
+}
+
+/// How far `p` is outside the artery itself; negative inside.
+pub fn outside(p: math.Vec3) -> f32 {
+    let c = centre(-p.z)
+    std.f32.hypot(p.x - c.x, p.y - c.y) - radius(-p.z)
+}
+
+/// How far `p` is outside the whole of it, with the seams between tubes rounded over.
+pub fn hollow(all: [Branch], p: math.Vec3) -> f32 {
+    let d = outside(p)
+    for b in all {
+        if -p.z > b.from && -p.z < b.to { d = soft_min(d, b.outside(p), 0.9) }
+    }
+    d
+}

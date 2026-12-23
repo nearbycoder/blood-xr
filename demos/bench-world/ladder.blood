@@ -1,0 +1,187 @@
+/// Finds how much of something a display can take: more of it, step by step, until frames are missed.
+namespace bench_world
+
+/// Seconds before frames count at each step, for the new load to settle and shaders to compile.
+const SETTLE: f32 = 0.7
+/// Seconds of counted frames at each step.
+const WATCH: f32 = 1.3
+/// Seconds of nothing between two loads, so that one can't be blamed for the other.
+const REST: f32 = 0.8
+/// Seconds of a nearly empty world at the start, to see what this display does when it is easy.
+const CALM: f32 = 2.0
+/// A step fails when more than one frame in this many comes late.
+const ONE_IN: u32 = 25
+/// A frame is late when it takes this many times the usual interval: past one refresh, short of two.
+const LATE: f32 = 1.5
+
+pub const LOADS: u64 = 4
+pub const DRAWS: u64 = 0
+pub const TRIANGLES: u64 = 1
+pub const MOVING: u64 = 2
+pub const LAYERS: u64 = 3
+
+const STEPS: u64 = 12
+/// What each step asks for, by load. A load stops at its first repeat.
+const LADDER: [[u32; 12]; 4] = [
+    [32u32, 64, 96, 128, 176, 224, 288, 352, 416, 480, 480, 480],
+    // Thousands.
+    [100u32, 200, 300, 450, 700, 1000, 1500, 2250, 3400, 5000, 7500, 11000],
+    // All round; about a quarter is in view, which is what a world is usually like.
+    [1000u32, 2000, 4000, 7000, 11000, 16000, 23000, 32000, 44000, 60000, 60000, 60000],
+    [1u32, 2, 3, 4, 6, 8, 11, 15, 20, 28, 40, 40],
+]
+
+@derive(Copy, Eq)
+pub enum Phase { Waiting, Calm, Rest, Climb, Done }
+
+/// What was found for one load.
+@derive(Copy)
+pub struct Found {
+    /// The most that held; 0 when even the first step didn't.
+    pub held: u32 = 0
+    /// The first that didn't, or 0 when everything held.
+    pub missed: u32 = 0
+    /// Milliseconds of Blood in a frame at `held`, when the page measured it.
+    pub blood_ms: f32 = 0.0
+}
+
+pub struct Ladder {
+    pub phase: Phase
+    pub load: u64
+    pub step: u64
+    pub found: [Found; 4]
+    /// The usual frame in seconds: the display's own figure, or the middle of what was seen.
+    pub period: f32
+    /// Whether `period` had to be measured.
+    pub guessed: bool
+    /// What the display says its rate is, in Hz, or 0.
+    pub told: f32
+    /// How many of the calm frames were late, out of `calm_seen`. Anything but a few spoils the rest.
+    pub calm_late: u32
+    pub calm_seen: u32
+    /// A failed step gets one more go, because a headset does other things too.
+    retried: bool
+    time: f32
+    seen: u32
+    late: u32
+    blood: f32
+    /// Frame lengths while calm, in half milliseconds.
+    lengths: [u32; 128]
+}
+
+pub fn Ladder.new() -> Ladder {
+    Ladder {
+        phase: .Waiting, load: 0, step: 0, found: [Found {}; 4], period: 0.0, guessed: false, told: 0.0
+        calm_late: 0, calm_seen: 0
+        retried: false, time: 0.0, seen: 0, late: 0, blood: 0.0, lengths: [0u32; 128]
+    }
+}
+
+pub fn Ladder.start(mut l: Ladder) {
+    l = Ladder.new()
+    l.phase = .Calm
+}
+
+/// How much of the current load to show, or 0.
+pub fn Ladder.amount(l: Ladder) -> u32 {
+    if l.phase == .Climb { LADDER[l.load][l.step] } else { 0 }
+}
+
+/// Takes the length of the last frame, in seconds. `hz` is 0 when the display doesn't say, and
+/// `blood_ms` when nobody measured it.
+pub fn Ladder.frame(mut l: Ladder, dt: f32, hz: f32, blood_ms: f32) {
+    if l.phase == .Waiting || l.phase == .Done || dt <= 0.0 { return }
+    l.time += dt
+    match l.phase {
+        .Calm => l.calm(dt, hz)
+        .Rest => if l.time >= REST { l.enter(.Climb) }
+        .Climb => l.climb(dt, blood_ms)
+        .Waiting | .Done => {}
+    }
+}
+
+fn Ladder.enter(mut l: Ladder, phase: Phase) {
+    l.phase = phase
+    l.time = 0.0
+    l.seen = 0
+    l.late = 0
+    l.blood = 0.0
+}
+
+fn Ladder.calm(mut l: Ladder, dt: f32, hz: f32) {
+    if l.time < SETTLE { return }
+    let slot = std.num.min((dt * 2000.0 + 0.5).to_u64(), 127)
+    l.lengths[slot] += 1
+    l.seen += 1
+    if l.time < SETTLE + CALM { return }
+    l.told = hz
+    // A display that can't reach its own figure with nothing to draw is judged by what it does.
+    l.guessed = hz < 1.0 || l.middle() * hz > 1.25
+    l.period = if l.guessed { l.middle() } else { 1.0 / hz }
+    l.calm_seen = l.seen
+    for i in 0..128u64 {
+        if i.to_f32() / 2000.0 > l.period * LATE { l.calm_late += l.lengths[i] }
+    }
+    l.enter(.Rest)
+}
+
+/// The middle frame length, in seconds.
+fn Ladder.middle(l: Ladder) -> f32 {
+    let sum: u32 = 0
+    for i in 0..128u64 {
+        sum += l.lengths[i]
+        if sum * 2 >= l.seen { return std.num.max(i, 1).to_f32() / 2000.0 }
+    }
+    1.0 / 60.0
+}
+
+/// Frames a second, as the display's maker would put it when it is close to a usual figure.
+pub fn Ladder.hz(l: Ladder) -> u32 {
+    let hz = 1.0 / l.period
+    for usual in [60.0f32, 72.0, 80.0, 90.0, 96.0, 100.0, 120.0] {
+        if (hz - usual).abs() < usual * 0.025 { return usual.to_u32() }
+    }
+    (hz + 0.5).to_u32()
+}
+
+fn Ladder.climb(mut l: Ladder, dt: f32, blood_ms: f32) {
+    if l.time < SETTLE { return }
+    l.seen += 1
+    l.blood += blood_ms
+    if dt > l.period * LATE { l.late += 1 }
+    // Nobody should have to look at a stutter for longer than it takes to be sure of it.
+    let sure = l.late > 12
+    if l.time < SETTLE + WATCH && !sure { return }
+    let amount = l.amount()
+    let blood = l.blood / l.seen.to_f32()
+    if l.late * ONE_IN > l.seen {
+        if !l.retried {
+            l.retried = true
+            l.enter(.Climb)
+            return
+        }
+        l.found[l.load].missed = amount
+        l.next_load()
+        return
+    }
+    l.retried = false
+    l.found[l.load].held = amount
+    l.found[l.load].blood_ms = blood
+    if l.step + 1 == STEPS || LADDER[l.load][l.step + 1] == amount {
+        l.next_load()
+        return
+    }
+    l.step += 1
+    l.enter(.Climb)
+}
+
+fn Ladder.next_load(mut l: Ladder) {
+    l.retried = false
+    l.step = 0
+    if l.load + 1 == LOADS {
+        l.enter(.Done)
+        return
+    }
+    l.load += 1
+    l.enter(.Rest)
+}

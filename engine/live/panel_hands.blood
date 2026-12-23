@@ -1,0 +1,210 @@
+/// Hands on the companion: when it takes one from the experience, and what is drawn in its place.
+namespace bxr.live.panel
+
+@derive(Copy)
+struct Reach {
+    /// The panel has this hand, and the experience doesn't see it.
+    caught: bool = false
+    /// Pressing or holding something of the experience's. Such a hand can cross the panel freely.
+    busy: bool = false
+    /// The trigger or pinch went down while it pointed here.
+    trigger: bool = false
+    /// Close enough to touch, so the ray is put away.
+    poking: bool = false
+    /// Where the ray meets the panel, or the fingertip.
+    at: math.Vec3 = math.Vec3.ZERO
+}
+
+/// How near a finger has to come to the panel to be poking at it.
+const NEAR: f32 = 0.05
+const BEHIND: f32 = 0.05
+/// Farther than this it is part of the scenery.
+const REACH: f32 = 2.5
+/// A hand that has the panel keeps it a little past the edge, or it would flicker between the two.
+const EDGE: f32 = 0.02
+
+/// What touches: the index finger, or the front of a controller.
+fn fingertip(f: bxr.input.Frame, h: bxr.input.HandState, i: u64) -> Option<math.Vec3> {
+    if !h.tracked { return .None }
+    if h.source == .Controller { return .Some(h.aim.pos) }
+    if h.source == .Hand && f.has_joints(i) { return .Some(f.joint_pos(i, bxr.input.JOINT_INDEX_TIP)) }
+    .None
+}
+
+fn into(pose: bxr.input.Pose, at: math.Vec3) -> math.Vec3 { pose.rot.conjugate().mul_vec3(at.sub(pose.pos)) }
+
+/// Whether the hand is doing something. A pointing finger leaves the others curled, which reads as a
+/// grab, and it is how people poke.
+fn holding(h: bxr.input.HandState) -> bool {
+    h.select.held || h.grab.held && !(h.source == .Hand && h.shape.gesture == .Point)
+}
+
+/// The panel isn't there for this hand.
+fn let_go(mut r: Reach, h: bxr.input.HandState) {
+    let down = holding(h)
+    // What it still holds down was meant for the panel.
+    if r.caught && down { return }
+    r = Reach { busy: down }
+}
+
+fn feed(mut p: bxr.ui.Panel, mut r: Reach, h: bxr.input.HandState, tip: Option<math.Vec3>, i: u64) -> Option<bxr.ui.Event> {
+    if !h.live { r = Reach {}; return .None }
+    let down = holding(h)
+    let half = p.extent().scale(0.5)
+    let slack = if r.caught { EDGE } else { 0.0 }
+    let near = false
+    if tip is .Some(t) {
+        let at = into(p.pose(), t)
+        near = at.x.abs() < half.x + slack && at.y.abs() < half.y + slack && at.z < NEAR + slack && at.z > -BEHIND
+    }
+    let ray = aimed(p, h.aim, slack)
+    let on = near || ray is .Some(_)
+    if on && !r.busy { r.caught = true }
+    if !on && !down { r.caught = false }
+    if !r.caught {
+        r.busy = down
+        r.trigger = false
+        r.poking = false
+        return .None
+    }
+    r.poking = near
+    if near {
+        r.trigger = false
+        let .Some(t) = tip else { return .None }
+        r.at = t
+        return p.poke_from(i, t)
+    }
+    if ray is .Some(d) { r.at = h.aim.pos.add(h.aim.forward().scale(d)) }
+    // Only a press that began on the panel counts, not a pinch a poking hand happens to make.
+    r.trigger = h.select.held && (r.trigger || h.select.down)
+    p.pointer_from(i, h.aim.pos, h.aim.forward(), r.trigger)
+}
+
+/// How far along a ray the panel is, `slack` metres past its edge included.
+fn aimed(p: bxr.ui.Panel, ray: bxr.input.Pose, slack: f32) -> Option<f32> {
+    let from = into(p.pose(), ray.pos)
+    let dir = p.pose().rot.conjugate().mul_vec3(ray.forward())
+    if from.z <= 0.0 || dir.z > -0.0001 { return .None }
+    let t = -from.z / dir.z
+    let half = p.extent().scale(0.5)
+    if t > REACH || (from.x + dir.x * t).abs() > half.x + slack || (from.y + dir.y * t).abs() > half.y + slack { return .None }
+    .Some(t)
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+/// Rays, fingertips and the marker: plain bright shapes in one material.
+struct Pens {
+    rays: [bxr.Entity; 2]
+    dots: [bxr.Entity; 2]
+    joints: Vec<bxr.Entity>
+    drawn: [bool; 2]
+    boned: [bool; 2]
+    corners: Vec<bxr.Entity>
+    marked: bool
+    middle: math.Vec3
+    size: math.Vec2
+}
+
+const PALE: u32 = 0xe9ecef
+const MARK: u32 = 0xffc94d
+
+fn tint(hex: u32) -> u32 {
+    let c = bxr.ui.light(hex, 1.0).div(bxr.ui.light(0xffffff, 1.0))
+    bxr.rgba(c.x, c.y, c.z, 1.0)
+}
+
+fn hidden(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, colour: u32) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_color(e, tint(colour))
+    w.set_shown(e, false)
+    e
+}
+
+fn Pens.new(mut w: bxr.World) -> Pens {
+    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: bxr.ui.light(0xffffff, 1.0) })
+    let stroke = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let ball = w.mesh(bxr.geo.sphere(1.0))
+    let joints: Vec<bxr.Entity> = []
+    for _ in 0..bxr.abi.JOINT_COUNT * 2 { joints.push(hidden(mut w, ball, flat, 0x8d949b)) }
+    let corners: Vec<bxr.Entity> = []
+    for _ in 0..8u64 { corners.push(hidden(mut w, stroke, flat, MARK)) }
+    Pens {
+        rays: [hidden(mut w, stroke, flat, PALE), hidden(mut w, stroke, flat, PALE)]
+        dots: [hidden(mut w, ball, flat, PALE), hidden(mut w, ball, flat, PALE)]
+        joints, drawn: [false; 2], boned: [false; 2], corners, marked: false, middle: math.Vec3.ZERO, size: math.Vec2.ZERO
+    }
+}
+
+/// A caught hand is gone from the experience, so the panel draws it: a ray and a dot, and in VR,
+/// where nobody can see their own hands, the hand.
+fn Pens.hand(mut s: Pens, mut w: bxr.World, f: bxr.input.Frame, h: bxr.input.HandState, r: Reach, i: u64) {
+    let bones = r.caught && f.mode == bxr.abi.MODE_VR && f.has_joints(i)
+    if bones != s.boned[i] {
+        for k in 0..bxr.abi.JOINT_COUNT { w.set_shown(s.joints[i * bxr.abi.JOINT_COUNT + k], bones) }
+        s.boned[i] = bones
+    }
+    if bones {
+        for k in 0..bxr.abi.JOINT_COUNT {
+            let e = s.joints[i * bxr.abi.JOINT_COUNT + k]
+            w.set_pos(e, f.joint_pos(i, k))
+            w.set_scale(e, math.Vec3.splat(std.f32.clamp(f.joint_radius(i, k), 0.005, 0.02) * 0.8))
+        }
+    }
+    if r.caught != s.drawn[i] {
+        s.drawn[i] = r.caught
+        w.set_shown(s.dots[i], r.caught)
+        if !r.caught { w.set_shown(s.rays[i], false) }
+    }
+    if !r.caught { return }
+    let away = r.at.distance(f.head.pos)
+    w.set_pos(s.dots[i], r.at)
+    w.set_scale(s.dots[i], math.Vec3.splat(away * (if r.poking { 0.005 } else { 0.007 })))
+    // A ray from the eyes would only be a dot, and gaze has no place to start one from.
+    let ray = !r.poking && h.source != .Pointer
+    w.set_shown(s.rays[i], ray)
+    if ray { line(mut w, s.rays[i], h.aim.pos, r.at, away * 0.0025) }
+}
+
+fn line(mut w: bxr.World, e: bxr.Entity, a: math.Vec3, b: math.Vec3, thick: f32) {
+    w.set_pos(e, a.lerp(b, 0.5))
+    w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.NEG_Z, b.sub(a)))
+    w.set_scale(e, math.Vec3.new(thick, thick, std.f32.max(a.distance(b), 0.0001)))
+}
+
+/// Four corners around the thing "this" means, facing the person. A frame in the plane of view fits
+/// anything, turning or not, without hiding it.
+fn Pens.mark(mut s: Pens, mut w: bxr.World, head: bxr.input.Pose, m: [f32; 11], dt: f32) {
+    let on = m[0] > 0.0
+    if on != s.marked { for e in s.corners { w.set_shown(e, on) } }
+    let fresh = !s.marked
+    s.marked = on
+    if !on { return }
+    let middle = math.Vec3.new(m[1], m[2], m[3])
+    let half = math.Vec3.new(m[4], m[5], m[6])
+    let turn = math.Quat.from_xyzw(m[7], m[8], m[9], m[10]).normalize_or_identity()
+    let to = head.pos.sub(middle)
+    let away = std.f32.max(to.length(), 0.05)
+    let rot = bxr.ui.facing(middle, head.pos)
+    let across = turn.conjugate().mul_vec3(rot.mul_vec3(math.Vec3.X)).abs().dot(half)
+    let up = turn.conjugate().mul_vec3(rot.mul_vec3(math.Vec3.Y)).abs().dot(half)
+    let deep = turn.conjugate().mul_vec3(rot.mul_vec3(math.Vec3.Z)).abs().dot(half)
+    // In front of the thing rather than through it, and smaller by as much as it is nearer.
+    let k = std.f32.clamp((away - deep) / away, 0.3, 1.0)
+    let gap = away * 0.012
+    let want = math.Vec2.new((across + gap) * k, (up + gap) * k)
+    let ease = if fresh { 1.0 } else { 1.0 - std.f32.exp(-dt * 14.0) }
+    s.middle = s.middle.lerp(middle.add(to.scale(1.0 - k)), ease)
+    s.size = s.size.lerp(want, ease)
+    let thick = away * k * 0.004
+    let arm = std.f32.min(std.f32.min(s.size.x, s.size.y) * 0.6, away * k * 0.05)
+    let x = rot.mul_vec3(math.Vec3.X)
+    let y = rot.mul_vec3(math.Vec3.Y)
+    for c in 0..4u64 {
+        let sx: f32 = if c % 2 == 0 { -1.0 } else { 1.0 }
+        let sy: f32 = if c < 2 { -1.0 } else { 1.0 }
+        let at = s.middle.add(x.scale(sx * s.size.x)).add(y.scale(sy * s.size.y))
+        line(mut w, s.corners[c * 2], at, at.sub(x.scale(sx * arm)), thick)
+        line(mut w, s.corners[c * 2 + 1], at, at.sub(y.scale(sy * arm)), thick)
+    }
+}

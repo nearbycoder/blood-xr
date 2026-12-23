@@ -35,6 +35,8 @@ export function explain(x, error) {
 
 export class Reloader {
   #app;
+  /** `{ wrap(x), stopped }`: what every instance gets, and whether the running one has given up. */
+  #live;
   /** How the running module's world looks before its first frame. */
   #base = null;
   /** A world known to be good, for getting back up after a trap. */
@@ -46,7 +48,7 @@ export class Reloader {
   #settle = null;
   #falls = [];
 
-  constructor(app) { this.#app = app; }
+  constructor(app, live) { this.#app = app; this.#live = live; }
 
   get editable() { return editable(this.#app.x); }
 
@@ -57,6 +59,7 @@ export class Reloader {
     const x = new Experience(new WebAssembly.Instance(module, {}).exports);
     x.module = module;
     this.#app.restoreSaved(x);
+    this.#live.wrap(x);
     return x;
   }
 
@@ -76,7 +79,7 @@ export class Reloader {
     const ready = performance.now();
     // From here to the end of the swap nothing awaits, so no frame can run in between.
     const old = this.#app.x;
-    const stopped = this.#app.error;
+    const { stopped } = this.#live;
     const next = this.#boot(module);
     const both = editable(old) && editable(next);
     const base = both ? this.#start() : null;

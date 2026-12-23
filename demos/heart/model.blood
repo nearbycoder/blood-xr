@@ -1,0 +1,271 @@
+/// The heart you see: its parts, their two sets of materials, and where everything is this frame.
+namespace heart
+
+/// Metres to one centimetre of heart, when it is as big as it arrives. About twice life size.
+pub const SIZE: f32 = 0.0195
+/// Size of the squares the surface is made from.
+const CELL: f32 = 0.175
+
+/// How far each part drifts when the heart comes apart, in its own centimetres.
+priv fn drift(part: u64) -> math.Vec3 {
+    [
+        v3(3.0, -1.6, -0.6), v3(-1.7, -2.0, 2.6), v3(-4.6, 0.6, 0.4), v3(4.8, 1.4, -2.4), v3(-1.4, 3.6, -0.6), v3(3.2, 3.6, 1.6)
+    ][part]
+}
+
+/// A plane in the room: what is in front of it isn't drawn.
+@derive(Copy)
+pub struct Slice { pub normal: math.Vec3, pub at: math.Vec3 }
+
+pub struct Heart {
+    pub body: Body
+    pub flow: Flow
+    pub shells: Vec<bxr.Entity>
+    linings: Vec<bxr.Entity>
+    seams: Vec<bxr.Entity>
+    /// Arteries then veins, for the left ventricle and then the right.
+    lines: Vec<bxr.Entity>
+    pub valves: Vec<bxr.Entity>
+    cells: bxr.Batch
+    whole: Coat
+    cut: Coat
+    /// Where each valve's ring goes in a full squeeze.
+    drop: [math.Vec3; 4]
+    wring: [math.Quat; 4]
+    /// Where each part stands, for picking and grabbing.
+    pub places: [bxr.input.Pose; 6]
+    stretch: [math.Vec3; 6]
+    pub pose: bxr.input.Pose
+    pub size: f32
+    /// How far it has come apart, 0 to 1, and how far a hand has pulled each part beyond that.
+    pub apart: f32
+    pub pulled: [math.Vec3; 6]
+    pub turned: [math.Quat; 6]
+    pub lit: u64
+    glow: [f32; 6]
+    open: bool
+    sliced: bool
+    joined: bool
+    pub cells_seen: u64
+}
+
+/// The materials of a heart, either whole or cut by a plane.
+@derive(Copy)
+struct Coat { muscle: bxr.MaterialId, wall: bxr.MaterialId, artery: bxr.MaterialId, vein: bxr.MaterialId, looks: [bxr.Material; 4] }
+
+priv fn coat(mut w: bxr.World, tissue: u32, cut: bool) -> Coat {
+    let flags = bxr.abi.MATF_MORPH | (if cut { bxr.abi.MATF_CUT } else { 0 })
+    // A cut surface is the colour of what it goes through.
+    let muscle = bxr.Material { flags, texture: tissue, roughness: 0.20, emissive: if cut { v3(0.19, 0.016, 0.014) } else { math.Vec3.ZERO } }
+    let wall = bxr.Material { emissive: if cut { v3(0.38, 0.105, 0.080) } else { math.Vec3.ZERO }, ..muscle }
+    let artery = bxr.Material { flags, color: v3(0.58, 0.035, 0.025), roughness: 0.26, emissive: if cut { v3(0.5, 0.02, 0.02) } else { math.Vec3.ZERO } }
+    let vein = bxr.Material { flags, color: v3(0.075, 0.060, 0.20), roughness: 0.26, emissive: if cut { v3(0.07, 0.03, 0.12) } else { math.Vec3.ZERO } }
+    Coat { muscle: w.material(muscle), wall: w.material(wall), artery: w.material(artery), vein: w.material(vein), looks: [muscle, wall, artery, vein] }
+}
+
+priv fn Coat.of(c: Coat, part: u64) -> bxr.MaterialId { if part == LV || part == RV { c.muscle } else { c.wall } }
+
+/// Where the four chambers show at once: through the middle of both atria and both ventricles.
+pub const FOUR: math.Vec3 = math.Vec3 { x: 0.313, y: 0.695, z: 0.647 }
+pub const FOUR_AT: math.Vec3 = math.Vec3 { x: -2.0, y: 0.35, z: 0.1 }
+
+pub fn Heart.new(mut w: bxr.World, cell: f32) -> Heart {
+    let body = Body.new()
+    let skins = skins(body, cell)
+    let tissue = w.load_texture(TISSUE)
+    let whole = coat(mut w, tissue, false)
+    let cut = coat(mut w, tissue, true)
+    let shells: Vec<bxr.Entity> = []
+    let linings: Vec<bxr.Entity> = []
+    let seams: Vec<bxr.Entity> = []
+    let lines: Vec<bxr.Entity> = []
+    let valves: Vec<bxr.Entity> = []
+    for i in 0..PARTS {
+        let p = piece(body, i, skins[i])
+        let inside = p.lining
+        if i == LV || i == RV { inside = joined(inside, dress(body, i, muscles(body, i))) }
+        let e = w.spawn(w.mesh(p.shell), whole.of(i), math.Vec3.ZERO)
+        w.set_name(e, PART_NAMES[i])
+        shells.push(e)
+        linings.push(w.spawn(w.mesh(inside), cut.of(i), math.Vec3.ZERO))
+        w.set_shown(linings[i], false)
+        seams.push(w.spawn(w.mesh(p.seam), whole.of(i), math.Vec3.ZERO))
+    }
+    for i in 0..2u64 { lines.push(w.spawn(w.mesh(dress(body, i, arteries(body, i))), whole.artery, math.Vec3.ZERO)) }
+    for i in 0..2u64 { lines.push(w.spawn(w.mesh(dress(body, i, veins(body, i))), whole.vein, math.Vec3.ZERO)) }
+    let drop: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let wring: [math.Quat; 4] = [math.Quat.IDENTITY; 4]
+    for i in 0..VALVES {
+        let e = w.spawn(w.mesh(valve(i)), cut.wall, math.Vec3.ZERO)
+        w.set_name(e, VALVE_NAMES[i])
+        w.set_shown(e, false)
+        valves.push(e)
+        let r = valve_ring(i)
+        drop[i] = squeeze(r.at, body.sample(r.at))
+        wring[i] = math.Quat.from_rotation_arc(r.way, squeezed_normal(body, r.at, r.way, r.at.add(drop[i])))
+    }
+    let red = w.material(bxr.Material { roughness: 0.30 })
+    let cells = w.spawn_batch(w.mesh(cell_mesh()), red, CELLS)
+    w.show_first(cells, 0)
+    let flow = Flow.new(body)
+    // Blood is already spread through it when it opens.
+    let pace = Pace {}
+    for _ in 0..500u64 { pace.step(0.02); flow.step(pace.pulse(), 1.0, 0.02) }
+    Heart {
+        body, flow, shells, linings, seams, lines, valves, cells, whole, cut, drop, wring
+        places: [bxr.input.Pose.IDENTITY; 6], stretch: [math.Vec3.ONE; 6], pose: bxr.input.Pose.IDENTITY, size: SIZE
+        apart: 0.0, pulled: [math.Vec3.ZERO; 6], turned: [math.Quat.IDENTITY; 6], lit: PARTS, glow: [0.0; 6]
+        open: false, sliced: false, joined: false, cells_seen: 0
+    }
+}
+
+/// Two meshes that each hold a second shape in their second half, as one that does.
+fn joined(a: bxr.geo.Mesh, b: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let half = bxr.abi.VERTEX_STRIDE
+    let na = a.verts.len() / 2
+    let nb = b.verts.len() / 2
+    m.verts.reserve((na + nb) * 2)
+    for side in 0..2u64 {
+        for i in 0..na { m.verts.push(a.verts[side * na + i]) }
+        for i in 0..nb { m.verts.push(b.verts[side * nb + i]) }
+    }
+    for i in a.indices { m.indices.push(i) }
+    let skip = (na / half).to_u32()
+    for i in b.indices { m.indices.push(i + skip) }
+    m
+}
+
+/// A point of the heart's own space, in the room, while it is whole.
+pub fn Heart.to_room(h: Heart, p: math.Vec3) -> math.Vec3 { h.pose.pos.add(h.pose.rot.mul_vec3(p.sub(MID).scale(h.size))) }
+
+/// A point of the room in the space of a part, in the heart's own centimetres.
+pub fn Heart.to_part(h: Heart, part: u64, p: math.Vec3) -> math.Vec3 {
+    let q = h.places[part]
+    q.rot.conjugate().mul_vec3(p.sub(q.pos)).scale(1.0 / h.size).div(h.stretch[part]).add(pivot(part))
+}
+
+/// And back.
+pub fn Heart.from_part(h: Heart, part: u64, p: math.Vec3) -> math.Vec3 {
+    let q = h.places[part]
+    q.pos.add(q.rot.mul_vec3(p.sub(pivot(part)).mul(h.stretch[part]).scale(h.size)))
+}
+
+/// Puts every part where it belongs at this moment of the beat.
+pub fn Heart.draw(mut h: Heart, mut w: bxr.World, p: Pulse, slice: Option<Slice>, clear: bool, dt: f32) {
+    let sliced = slice.is_some()
+    let open = sliced || h.apart > 0.004
+    if open != h.open || sliced != h.sliced { h.wear(mut w, open, sliced) }
+    let joined = sliced && h.apart < 0.004
+    if joined != h.joined {
+        h.joined = joined
+        for e in h.seams { w.set_shown(e, !joined) }
+    }
+    if slice is .Some(s) { h.move_cut(mut w, s) }
+    let size = h.size
+    for i in 0..PARTS {
+        // The atria narrow on their own, across the veins that run into them, held at the valve.
+        let narrow = 1.0 - 0.10 * p.atria
+        let k = if i == RA { v3(narrow, 1.0, narrow) } else if i == LA { v3(1.0, narrow, narrow) } else { math.Vec3.ONE }
+        h.stretch[i] = k
+        let hold = if i == RA { TRICUSPID.at } else if i == LA { MITRAL.at } else { pivot(i) }
+        let local = pivot(i).sub(hold).mul(k).add(hold).sub(MID).add(drift(i).scale(h.apart))
+        let rot = h.pose.rot.mul(h.turned[i])
+        let pos = h.pose.pos.add(h.pose.rot.mul_vec3(local.scale(size))).add(h.pulled[i])
+        h.places[i] = bxr.input.Pose { pos, rot }
+        h.glow[i] = bxr.anim.damp(h.glow[i], if h.lit == i { 1.0 } else { 0.0 }, 12.0, dt)
+        // Pointed at, a part is lit a little more than the rest.
+        let base: f32 = if clear { 0.90 } else { 0.80 }
+        let shade = base + (1.0 - base) * h.glow[i]
+        let tint = bxr.rgba(shade, shade, shade, 1.0)
+        for e in [h.shells[i], h.linings[i], h.seams[i]] { put(mut w, e, pos, rot, k.scale(size), p.squeeze, tint) }
+    }
+    for i in 0..4u64 {
+        let part = i % 2
+        put(mut w, h.lines[i], h.places[part].pos, h.places[part].rot, math.Vec3.splat(size), p.squeeze, 0xffff_ffff)
+    }
+    if !open {
+        if h.cells_seen > 0 { h.cells_seen = 0; w.show_first(h.cells, 0) }
+        return
+    }
+    for i in 0..VALVES {
+        let part = valve_part(i)
+        let at = h.from_part(part, valve_ring(i).at.add(h.drop[i].scale(p.squeeze)))
+        let rot = h.places[part].rot.mul(math.Quat.IDENTITY.slerp(h.wring[i], unit(p.squeeze)))
+        put(mut w, h.valves[i], at, rot, math.Vec3.splat(size), if is_inlet(i) { p.inlet } else { p.outlet }, 0xffff_ffff)
+    }
+    h.draw_cells(mut w, p.squeeze, slice, clear)
+}
+
+@inline(always)
+priv fn put(mut w: bxr.World, e: bxr.Entity, pos: math.Vec3, rot: math.Quat, scale: math.Vec3, param: f32, tint: u32) {
+    w.set_pos(e, pos)
+    w.set_rot(e, rot)
+    w.set_scale(e, scale)
+    w.set_param(e, param)
+    w.set_color(e, tint)
+}
+
+const DARK_CELL: u32 = 0xff52_1022
+const BRIGHT_CELL: u32 = 0xff10_12d8
+
+/// Cells show only behind the cut, and only while there is a whole heart for them to run through.
+priv fn Heart.draw_cells(mut h: Heart, mut w: bxr.World, squeezed: f32, slice: Option<Slice>, clear: bool) {
+    let n: u64 = 0
+    let there = 1.0 - unit(h.apart * 6.0)
+    if slice is .Some(s) {
+        if there > 0.0 {
+            let rot = math.Mat3.from_quat(h.pose.rot)
+            let radius = 0.18 * h.size * there
+            let at = w.positions(h.cells)
+            let limit = s.at.dot(s.normal) - radius * 0.3
+            for i in 0..h.flow.at.len() {
+                let p = h.pose.pos.add(rot.mul_vec3(h.flow.place(i, squeezed).sub(MID).scale(h.size)))
+                if p.dot(s.normal) > limit { continue }
+                at[n] = p
+                h.flow.shown[n] = i.to_u32()
+                n += 1
+            }
+            let turns = w.rotations(h.cells)
+            for k in 0..n { turns[k] = h.flow.turned(h.flow.shown[k].to_u64()) }
+            let sizes = w.scales(h.cells)
+            for k in 0..n { sizes[k] = math.Vec3.splat(radius) }
+            let colors = w.colors(h.cells)
+            let dark: u32 = if clear { 0xffb0_3050 } else { DARK_CELL }
+            for k in 0..n { colors[k] = if h.flow.is_dark(h.flow.shown[k].to_u64()) { dark } else { BRIGHT_CELL } }
+        }
+    }
+    h.cells_seen = n
+    w.show_first(h.cells, n)
+}
+
+/// Changes between the materials of a whole heart and of a cut one.
+priv fn Heart.wear(mut h: Heart, mut w: bxr.World, open: bool, sliced: bool) {
+    h.open = open
+    h.sliced = sliced
+    let c = if sliced { h.cut } else { h.whole }
+    for i in 0..PARTS {
+        w.set_material(h.shells[i], c.of(i))
+        w.set_material(h.linings[i], c.of(i))
+        w.set_material(h.seams[i], c.of(i))
+        w.set_shown(h.linings[i], open)
+    }
+    for i in 0..2u64 {
+        w.set_material(h.lines[i], c.artery)
+        w.set_material(h.lines[i + 2], c.vein)
+    }
+    for i in 0..VALVES {
+        w.set_material(h.valves[i], c.wall)
+        w.set_shown(h.valves[i], open)
+    }
+}
+
+priv fn Heart.move_cut(mut h: Heart, mut w: bxr.World, s: Slice) {
+    let params = s.normal.extend(s.at.dot(s.normal))
+    let ids = [h.cut.muscle, h.cut.wall, h.cut.artery, h.cut.vein]
+    for i in 0..4u64 {
+        let m = h.cut.looks[i]
+        m.params = params
+        w.update_material(ids[i], m)
+    }
+}

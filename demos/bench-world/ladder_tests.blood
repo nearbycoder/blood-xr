@@ -1,0 +1,96 @@
+namespace bench_world
+
+/// Runs a whole climb on a display that misses every other frame once `limit` of a load is passed.
+fn climb(limits: [u32; 4], hz: f32, told: bool) -> Ladder {
+    let l = Ladder.new()
+    l.start()
+    for i in 0..60000u64 {
+        if l.phase == .Done { break }
+        let over = l.phase == .Climb && l.amount() > limits[l.load]
+        let slow = over && i % 2 == 0
+        l.frame(if slow { 2.0 / hz } else { 1.0 / hz }, if told { hz } else { 0.0 }, 0.5)
+    }
+    l
+}
+
+test "each load stops at the last step that held" {
+    let l = climb([200u32, 1000, 60000, 0], 72.0, true)
+    assert l.phase == .Done && !l.guessed && l.calm_late == 0
+    assert l.found[DRAWS].held == 176 && l.found[DRAWS].missed == 224
+    assert l.found[TRIANGLES].held == 1000 && l.found[TRIANGLES].missed == 1500
+    assert l.found[MOVING].held == 60000 && l.found[MOVING].missed == 0
+    assert l.found[LAYERS].held == 0 && l.found[LAYERS].missed == 1
+    assert (l.found[DRAWS].blood_ms - 0.5).abs() < 0.001
+}
+
+test "a display that doesn't give its rate is measured" {
+    for hz in [60.0f32, 72.0, 90.0, 120.0] {
+        let l = climb([100u32, 100, 1000, 1], hz, false)
+        assert l.guessed && l.hz() == hz.to_u32()
+        assert l.found[DRAWS].held == 96
+    }
+}
+
+test "a display slower than it says is judged by what it does" {
+    let l = Ladder.new()
+    l.start()
+    for i in 0..60000u64 {
+        if l.phase == .Done { break }
+        l.frame(1.0 / 60.0, 120.0, 0.0)
+    }
+    assert l.guessed && l.hz() == 60 && l.found[LAYERS].held == 40
+}
+
+test "one hitch doesn't end a climb" {
+    let l = Ladder.new()
+    l.start()
+    let hitches: u32 = 0
+    for i in 0..60000u64 {
+        if l.phase == .Done { break }
+        // Six late frames in a row, every 10 seconds or so.
+        let hitch = i % 700 > 693
+        l.frame(if hitch { 3.0 / 72.0 } else { 1.0 / 72.0 }, 72.0, 0.0)
+        if hitch { hitches += 1 }
+    }
+    assert hitches > 20
+    assert l.found[DRAWS].missed == 0 && l.found[LAYERS].held == 40
+}
+
+test "a run ends within two minutes" {
+    let l = Ladder.new()
+    l.start()
+    let time: f32 = 0.0
+    while l.phase != .Done && time < 200.0 {
+        l.frame(1.0 / 72.0, 72.0, 0.0)
+        time += 1.0 / 72.0
+    }
+    assert l.phase == .Done && time < 120.0
+}
+
+fn rig() -> (bxr.World, Game) {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    (move w, move g)
+}
+
+test "a warm frame of any load allocates nothing" {
+    let (w, g) = rig()
+    let f = bxr.input.Frame.decode([0.0f32; 1024])
+    let out: Vec<u32> = std.Vec.filled(bxr.abi.OUT_WORDS, 0u32)
+    let inst: Vec<f32> = std.Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0f32)
+    let draws: Vec<u32> = std.Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0u32)
+    let events: Vec<u32> = std.Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0u32)
+    let env: Vec<f32> = std.Vec.filled(bxr.abi.ENV_WORDS, 0.0f32)
+    g.ladder.phase = .Climb
+    for load in 0..LOADS {
+        g.ladder.load = load
+        g.ladder.step = 3
+        for i in 0..10u64 {
+            let before = std.perf.heap_allocs()
+            w.begin()
+            show(mut g, mut w, f)
+            w.finish(f, mut out, mut inst, mut draws, mut events, mut env)
+            if i > 4 { assert std.perf.heap_allocs() == before }
+        }
+    }
+}

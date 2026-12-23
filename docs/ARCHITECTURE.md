@@ -87,7 +87,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/run.js`, `host/element.js` | | Putting it on a page |
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
-other beyond that.
+other beyond that. The exception is `bxr.live`, whose panel is made with `bxr.ui`.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in

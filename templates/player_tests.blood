@@ -1,0 +1,109 @@
+/// A pretend player for tests: a head and a right hand holding a controller, in VR.
+///
+/// ```blood
+/// let p = Player.new()
+/// p.point(math.Vec3.new(0.0, 1.2, 0.0), target)
+/// p.trigger(true)
+/// p.wait(0.5)
+/// ```
+namespace template
+
+const STEP: f32 = 1.0 / 72.0
+const RIGHT: u64 = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+
+struct Player {
+    world: bxr.World
+    game: Game
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn Player.new() -> Player {
+    let world = bxr.World.new()
+    let game = setup(mut world)
+    let input: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_DT] = STEP
+    put(mut input, bxr.abi.IN_HEAD, math.Vec3.new(0.0, 1.6, 0.0), math.Quat.IDENTITY)
+    let lens = math.Mat4.perspective_rh_no(1.5, 1.0, 0.1, 100.0)
+    for i in 0..4u64 {
+        // The view is the head's height undone; the rest of both matrices is their diagonal.
+        input[bxr.abi.IN_VIEWS + i * 5] = 1.0
+    }
+    input[bxr.abi.IN_VIEWS + 13] = -1.6
+    input[bxr.abi.IN_VIEWS + 16] = lens.x_axis.x
+    input[bxr.abi.IN_VIEWS + 21] = lens.y_axis.y
+    input[bxr.abi.IN_VIEWS + 26] = lens.z_axis.z
+    input[bxr.abi.IN_VIEWS + 27] = lens.z_axis.w
+    input[bxr.abi.IN_VIEWS + 30] = lens.w_axis.z
+    Player {
+        world, game, input
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+priv fn put(mut b: Vec<f32>, at: u64, pos: math.Vec3, rot: math.Quat) {
+    b[at] = pos.x
+    b[at + 1] = pos.y
+    b[at + 2] = pos.z
+    b[at + 3] = rot.x
+    b[at + 4] = rot.y
+    b[at + 5] = rot.z
+    b[at + 6] = rot.w
+}
+
+/// Puts the right hand at `from`, pointing at `to`.
+fn Player.point(mut p: Player, from: math.Vec3, to: math.Vec3) {
+    let rot = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero())
+    p.input[RIGHT + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+    p.input[RIGHT + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    put(mut p.input, RIGHT + bxr.abi.HAND_GRIP, from, rot)
+    put(mut p.input, RIGHT + bxr.abi.HAND_AIM, from, rot)
+}
+
+/// How fast the hand is going, which is what a throw gets.
+fn Player.swing(mut p: Player, speed: math.Vec3) {
+    p.input[RIGHT + bxr.abi.HAND_LINEAR_VEL] = speed.x
+    p.input[RIGHT + bxr.abi.HAND_LINEAR_VEL + 1] = speed.y
+    p.input[RIGHT + bxr.abi.HAND_LINEAR_VEL + 2] = speed.z
+}
+
+fn Player.trigger(mut p: Player, on: bool) { p.input[RIGHT + bxr.abi.HAND_TRIGGER] = if on { 1.0 } else { 0.0 } }
+fn Player.squeeze(mut p: Player, on: bool) { p.input[RIGHT + bxr.abi.HAND_SQUEEZE] = if on { 1.0 } else { 0.0 } }
+
+/// Lets time pass. The same steps as `bxr_frame` in `exports.blood`.
+fn Player.wait(mut p: Player, seconds: f32) {
+    let frames = (seconds / STEP).to_u64()
+    for _ in 0..frames {
+        p.input[bxr.abi.IN_TIME] += STEP
+        let f = bxr.input.Frame.decode(p.input)
+        p.world.rig.apply(mut f)
+        p.world.begin()
+        update(mut p.game, mut p.world, f)
+        p.world.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+    }
+}
+
+/// Allocations while the hands are busy but nothing special happens. Headsets notice them as stutter.
+fn Player.allocations(mut p: Player, seconds: f32) -> u64 {
+    let before = std.perf.heap_allocs()
+    p.wait(seconds)
+    std.perf.heap_allocs() - before
+}
+
+test "frames don't allocate" {
+    let p = Player.new()
+    p.point(math.Vec3.new(0.2, 1.3, -0.3), math.Vec3.new(0.0, 1.2, -1.0))
+    // Long enough for everything that happens by itself to have happened once.
+    p.wait(40.0)
+    assert p.allocations(10.0) == 0
+}

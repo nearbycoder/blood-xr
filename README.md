@@ -2,7 +2,74 @@
 
 # Blood XR
 
-An engine for 3D games and sites that run in the browser on Meta Quest 3 and Android XR, written in
-[Blood](https://blood-lang.org).
+An engine for 3D games and sites that run in the browser on Meta Quest and Android XR headsets. It
+is written in [Blood](https://blood-lang.org). The same page also works without a headset, with a
+mouse, a finger or a keyboard.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+![A fairground stall: a thrown ball knocks blocks off a shelf](docs/images/stall.jpg)
+
+This is the `game` template, a few seconds after `node tools/new.mjs`.
+
+- **Small.** An experience is one WebAssembly file, from about 95 KB (38 KB compressed), and plain
+  JavaScript modules around it. There are no other dependencies.
+- **Controllers, hands, mouse and touch** through one set of calls.
+- **Included:** physics, grabbing and throwing, panels and text, animation, spatial sound.
+- **Edit while you are inside.** Saved code appears in the running world, and
+  [your AI agent](docs/AGENTS-IN-WORLD.md) can change things while you stand there.
+
+## Quick start
+
+You need three things:
+
+| | macOS 15 or later, Apple silicon | Linux, x86-64 or arm64 |
+| --- | --- | --- |
+| [Node](https://nodejs.org) | `brew install node` | Your package manager, or nodejs.org |
+| Clang 16 or later | `xcode-select --install` | `sudo apt install clang` |
+| `wasm-ld`, which is part of LLD | `brew install lld` | `sudo apt install lld` |
+
+Then the Blood compiler:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+This project is pinned to Blood 0.0.19. If you install another version, Blood fetches that one when
+it needs it.
+
+Make something:
+
+```sh
+git clone https://github.com/nearbycoder/blood-xr
+cd blood-xr
+node tools/new.mjs my-game
+node tools/dev.mjs my-game
+```
+
+Your browser opens the game. Change `demos/my-game/game.blood`, save, and look at the page again.
+For a headset on the same Wi-Fi, add `--wifi` to the last command.
+
+`--template` chooses what to start from: `game`, `site`, `ar` or `empty`.
+
+**Next:** [Your first experience](docs/GUIDE.md) takes about ten minutes to read.
+
+## Status
+
+Early. The interfaces will change.
+
+- Tested in Chrome on a Mac, on flat pages and with an emulated headset.
+- **Only just run on a real headset,** a Quest 3. [HEADSETS.md](docs/HEADSETS.md) lists what is known about each.
+- The tools were tested on macOS with Node 26. They have not been tried on Linux.
+- An app version, without a browser, is planned.
+
+## More
+
+- [Your first experience](docs/GUIDE.md)
+- [Opening a build on a headset](docs/HEADSETS.md)
+- [Putting an experience on a page](docs/EMBED.md)
+- [Agents in your world](docs/AGENTS-IN-WORLD.md)
+- [Architecture](docs/ARCHITECTURE.md): the interfaces and the rules for speed
+- `npm install`, then `npm test` and `npm run e2e`, run the tests. The second needs Chrome.
+
+[MIT license](LICENSE)

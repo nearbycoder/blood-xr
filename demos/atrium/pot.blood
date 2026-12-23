@@ -1,0 +1,212 @@
+/// The workshop: a vase of thirty slices of one mesh, and a panel that shapes it.
+namespace atrium
+
+const SLICES: u64 = 30
+const COLORS: u64 = 5
+const FOOT: math.Vec3 = math.Vec3 { x: 0.5, y: 0.8, z: -2.75 }
+
+pub struct Pot {
+    slices: bxr.Batch
+    clay: bxr.MaterialId
+    priv height: bxr.ui.Id
+    priv belly: bxr.ui.Id
+    priv twist: bxr.ui.Id
+    priv shine: bxr.ui.Id
+    priv metal: bxr.ui.Id
+    priv turning: bxr.ui.Id
+    priv swatches: [bxr.ui.Id; 5]
+    priv dots: Vec<bxr.Entity>
+    pub color: u64 = 0
+    angle: f32 = 0.0
+    /// The vase changed and hasn't been kept yet.
+    priv unsaved: bool = false
+    priv stale: bool = true
+}
+
+priv fn glaze(i: u64) -> u32 {
+    match i {
+        0 => 0xc4532f
+        1 => 0xe0b04a
+        2 => 0x6f8f62
+        3 => 0x2f6da8
+        _ => 0xf0e6d6
+    }
+}
+
+/// A slice with soft lobes, which show how the vase twists. Radius 1 and height 1.
+priv fn slice_mesh() -> bxr.geo.Mesh {
+    let line: Vec<math.Vec2> = []
+    let n: u64 = 60
+    for i in 0..n {
+        let a = i.to_f32() * std.f32.TAU / n.to_f32()
+        let r = 0.93 + 0.07 * std.f32.cos(a * 6.0)
+        line.push(math.Vec2.new(std.f32.cos(a) * r, std.f32.sin(a) * r))
+    }
+    bxr.geo.extrude(line, 1.0).transformed(math.Transform.from_quat(math.Quat.from_rotation_x(-std.f32.HALF_PI)))
+}
+
+/// Builds the panel with the vase. Returns both; the caller keeps the panel with the others.
+pub fn make_pot(mut w: bxr.World, mut s: Stage, kit: bxr.ui.Kit, near: bxr.ui.Kit) -> (Pot, bxr.ui.Panel) {
+    let light: u32 = 0xeef2f6
+    let _ = s.write(mut w, kit, WORKSHOP, "Workshop", math.Vec3.new(-1.9, 2.95, -5.59), 0.0, title_style(light))
+    let _ = s.write(
+        mut w, kit, WORKSHOP,
+        "Shape the vase. Its thirty slices share one mesh, so they are one draw. This browser remembers it.",
+        math.Vec3.new(-1.9, 2.7, -5.59), 0.0, wall_style(light, 3.1),
+    )
+    let clay = w.material(bxr.Material {})
+    let slices = w.spawn_batch(w.mesh(slice_mesh()), clay, SLICES)
+    let _ = s.crowd(WORKSHOP, slices)
+
+    let p = bxr.ui.Panel.new(near, bxr.ui.PanelStyle { width: 0.56, padding: 0.022, gap: 0.008 })
+    let _ = p.title("Your vase")
+    let height = knob(mut p, "Height", 0.62)
+    let belly = knob(mut p, "Belly", 0.55)
+    let twist = knob(mut p, "Twist", 0.35)
+    let shine = knob(mut p, "Shine", 0.45)
+    let metal = p.toggle("Metal", false)
+    let turning = p.toggle("Turn slowly", true)
+    p.row(bxr.ui.Flow { gap: 0.010 })
+    let swatches = [p.button(" "), p.button(" "), p.button(" "), p.button(" "), p.button(" ")]
+    p.end()
+    p.build(mut w, shop_pose())
+
+    // bxr.ui has no colour swatch, so a disc of the colour sits on each empty button.
+    let bright: f32 = 8.0
+    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.splat(bright) })
+    let coin = w.mesh(bxr.geo.cylinder(1.0, 1.0, 28))
+    let dots: Vec<bxr.Entity> = []
+    for i in 0..COLORS {
+        let e = w.spawn(coin, flat, math.Vec3.ZERO)
+        let c = bxr.ui.light(glaze(i), w.env.exposure).scale(1.0 / bright)
+        w.set_color(e, bxr.rgba(c.x, c.y, c.z, 1.0))
+        s.add(WORKSHOP, e)
+        dots.push(e)
+    }
+    (Pot { slices, clay, height, belly, twist, shine, metal, turning, swatches, dots }, p)
+}
+
+/// Where the panel stands, beside the vase.
+pub fn shop_pose() -> bxr.input.Pose { in_room(WORKSHOP, math.Vec3.new(-0.44, 1.42, -1.98), 0.36) }
+
+priv fn knob(mut p: bxr.ui.Panel, name: str, value: f32) -> bxr.ui.Id {
+    p.row(bxr.ui.Flow { gap: 0.012 })
+    let label = p.label(name)
+    p.size(label, .Fixed(0.13), .Fit)
+    let id = p.slider(0.0, 1.0, value)
+    p.end()
+    id
+}
+
+/// How wide the vase is at a height from 0 to 1.
+pub fn outline(t: f32, belly: f32) -> f32 {
+    let body = std.f32.sin(std.f32.PI * std.f32.min(t / 0.86 + 0.06, 1.0))
+    let lip = std.f32.smoothstep(0.86, 1.0, t)
+    0.10 + 0.17 * belly * body + 0.05 * (1.0 - t) + 0.055 * lip
+}
+
+/// Answers the panel.
+pub fn Pot.handle(mut t: Pot, mut w: bxr.World, e: bxr.ui.Event) {
+    match e {
+        .Click(id) => { for i in 0..COLORS { if t.swatches[i] == id { t.color = i; t.changed() } } }
+        .Slide { .. } | .Toggle { .. } => t.changed()
+        _ => ()
+    }
+}
+
+priv fn Pot.changed(mut t: Pot) {
+    t.stale = true
+    t.unsaved = true
+}
+
+pub fn Pot.update(mut t: Pot, mut w: bxr.World, p: bxr.ui.Panel, dt: f32) {
+    if p.on(t.turning) { t.angle = std.f32.rem_euclid(t.angle + dt * 0.4, std.f32.TAU) }
+    let tall = 0.32 + 0.56 * p.value(t.height)
+    let belly = p.value(t.belly)
+    let twist = (p.value(t.twist) - 0.5) * 0.22
+    let thick = tall / SLICES.to_f32()
+    let room = room_pose(WORKSHOP)
+    w.edit_batch(t.slices) { mut pos, mut rot, mut scale =>
+        for i in 0..SLICES {
+            let k = (i.to_f32() + 0.5) / SLICES.to_f32()
+            let r = outline(k, belly)
+            pos[i] = room.point(FOOT.add(math.Vec3.new(0.0, k * tall, 0.0)))
+            rot[i] = math.Quat.from_rotation_y(t.angle + i.to_f32() * twist)
+            scale[i] = math.Vec3.new(r, thick * 0.94, r)
+        }
+    }
+    let pose = p.pose()
+    for i in 0..COLORS {
+        let r = p.rect(t.swatches[i])
+        w.set_pos(t.dots[i], pose.point(math.Vec3.new(r.x, r.y, bxr.ui.RAISE + 0.001)))
+        w.set_rot(t.dots[i], pose.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+        w.set_scale(t.dots[i], math.Vec3.new(1.0, 0.1, 1.0).scale(if i == t.color { 0.0185 } else { 0.0125 }))
+    }
+    if !t.stale { return }
+    t.stale = false
+    let hex = glaze(t.color)
+    let metal = p.on(t.metal)
+    w.update_material(t.clay, bxr.Material {
+        // Lit surfaces want the paint's own colour, not one that undoes the tone curve.
+        color: math.Vec3.new(paint(hex >> 16), paint(hex >> 8), paint(hex))
+        roughness: 0.9 - 0.75 * p.value(t.shine)
+        metallic: if metal { 1.0 } else { 0.0 }
+    })
+}
+
+priv fn paint(bits: u32) -> f32 { std.f32.pow((bits & 0xff).to_f32() / 255.0, 2.2) }
+
+/// Keeps the vase for the next visit. Call when the visitor lets go, not while they drag.
+pub fn Pot.keep(mut t: Pot, mut w: bxr.World, p: bxr.ui.Panel) {
+    if !t.unsaved { return }
+    t.unsaved = false
+    w.save("vase", t.words(p))
+}
+
+/// The vase as seven numbers.
+fn Pot.words(t: Pot, p: bxr.ui.Panel) -> str {
+    let h = percent(p.value(t.height))
+    let b = percent(p.value(t.belly))
+    let i = percent(p.value(t.twist))
+    let s = percent(p.value(t.shine))
+    let m = percent(p.value(t.metal))
+    let r = percent(p.value(t.turning))
+    "$h $b $i $s $m $r ${t.color}"
+}
+
+priv fn percent(v: f32) -> u64 { (v * 100.0 + 0.5).to_u64() }
+
+/// Puts back the vase from the last visit.
+pub fn Pot.recall(mut t: Pot, w: bxr.World, mut p: bxr.ui.Panel) {
+    if w.saved("vase") is .Some(words) { t.read(mut p, words) }
+}
+
+/// Sets the vase from `words`. Anything odd in there is ignored, since a browser's storage can hold
+/// whatever someone put in it.
+fn Pot.read(mut t: Pot, mut p: bxr.ui.Panel, words: str) {
+    let v: Vec<u64> = []
+    for part in std.text.split_whitespace(words) {
+        v.push(std.num.min(try { std.num.parse_u64(part)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }, 100))
+    }
+    if v.len() != 7 { return }
+    let ids = [t.height, t.belly, t.twist, t.shine, t.metal, t.turning]
+    for i in 0..6u64 { p.set_value(ids[i], v[i].to_f32() * 0.01) }
+    t.color = std.num.min(v[6], COLORS - 1)
+    t.stale = true
+}
+
+/// Shapes the vase for an agent.
+fn Pot.ask(mut t: Pot, mut w: bxr.World, mut p: bxr.ui.Panel, args: str) -> str {
+    let names = ["height", "belly", "twist", "shine", "metal"]
+    let ids = [t.height, t.belly, t.twist, t.shine, t.metal]
+    for i in 0..5u64 {
+        if bxr.live.number_arg(args, names[i]) is .Some(v) { p.set_value(ids[i], std.f32.clamp(v, 0.0, 1.0)) }
+    }
+    if bxr.live.text_arg(args, "color") is .Some(c) {
+        let colors = ["clay", "honey", "sage", "blue", "cream"]
+        for i in 0..COLORS { if colors[i] == c { t.color = i } }
+    }
+    t.changed()
+    t.keep(mut w, p)
+    "height ${p.value(t.height)}, belly ${p.value(t.belly)}, twist ${p.value(t.twist)}, shine ${p.value(t.shine)}, metal ${p.value(t.metal)}, color ${t.color}"
+}

@@ -227,7 +227,7 @@ export function glErrors(gl) {
  * A session, and an XRWebGLBinding on `globalThis`, that hand out a real texture array. `calls`
  * records what the renderer asked for. `broken` makes layers fail the way an old browser might.
  */
-export function fakeHeadset(gl, { width = 400, height = 400, blend = 'opaque', broken = false, needsDepth = false, reversed = false } = {}) {
+export function fakeHeadset(gl, { width = 400, height = 400, blend = 'opaque', broken = false, reversed = false } = {}) {
   // The real one waits for a headset that never comes.
   gl.makeXRCompatible = async () => {};
   const calls = { init: null };
@@ -241,11 +241,10 @@ export function fakeHeadset(gl, { width = 400, height = 400, blend = 'opaque', b
   globalThis.XRWebGLBinding = class {
     createProjectionLayer(init) {
       if (broken) throw new Error('layers are not available');
-      if (needsDepth && init.depthFormat === 0) throw new TypeError('a depth format is required');
       calls.init = init;
       return {
-        textureArrayLength: 2, textureWidth: width, textureHeight: height, ignoreDepthValues: init.depthFormat === 0,
-        fixedFoveation: 0, color: makeTexture(gl.RGBA8), depth: init.depthFormat ? makeTexture(init.depthFormat) : null,
+        textureArrayLength: 2, textureWidth: width, textureHeight: height, ignoreDepthValues: true,
+        fixedFoveation: 0, color: makeTexture(gl.RGBA8), depth: makeTexture(init.depthFormat),
         destroy() { this.destroyed = true; },
       };
     }
@@ -272,7 +271,11 @@ export function fakeHeadset(gl, { width = 400, height = 400, blend = 'opaque', b
     renderState: {},
     // As in a browser, a new state only applies from the next frame.
     pending: {},
-    updateRenderState(state) { Object.assign(session.pending, state); },
+    updateRenderState(state) {
+      // Quest Browser's words.
+      if (state.baseLayer && session.enabledFeatures?.includes('layers')) throw new DOMException("Can't use baseLayer with layers feature requested", 'InvalidStateError');
+      Object.assign(session.pending, state);
+    },
     nextFrame() { Object.assign(session.renderState, session.pending); },
   };
   return { session, calls, pose: { views: [{ eye: 'left' }, { eye: 'right' }] } };

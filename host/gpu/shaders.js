@@ -56,6 +56,8 @@ override BLEND: bool = false;
 override ADDITIVE: bool = false;
 override TWO_SIDED: bool = false;
 override TEXTURED: bool = false;
+override TUBE: bool = false;
+override CUT: bool = false;
 
 const UNLIT = 0u;
 const LIT = 1u;
@@ -73,6 +75,8 @@ struct Surface {
   // For liquid: the place in the mesh's own space from where its picture was taken, and the turn.
   @location(4) from_eye: vec3f,
   @location(5) @interpolate(flat, either) rotation: vec4f,
+  // Metres past the plane of a cut.
+  @location(6) past: f32,
 }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
@@ -81,15 +85,41 @@ fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz
   @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
   @location(3) at: vec3f, @location(4) tint: vec4f, @location(5) rotation: vec4f, @location(6) scale: vec4f,
 ) -> Surface {
+  return surface(position, normal, uv, at, tint, rotation, scale);
+}
+
+// The same for a mesh with a second shape, see MATF_MORPH.
+@vertex fn vertex_morph(
+  @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
+  @location(3) at: vec3f, @location(4) tint: vec4f, @location(5) rotation: vec4f, @location(6) scale: vec4f,
+  @location(7) position_b: vec3f, @location(8) normal_b: vec3f,
+) -> Surface {
+  return surface(mix(position, position_b, scale.w), mix(normal, normal_b, scale.w), uv, at, tint, rotation, scale);
+}
+
+fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, rotation: vec4f, scale: vec4f) -> Surface {
   var out: Surface;
-  let world = at + turn(rotation, position * scale.xyz);
+  let s = scale.xyz;
+  var local = position * s;
+  // Points the same way as normal / scale, and stays finite when an object is squashed flat.
+  var n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  if (TUBE) {
+    // Along the arc by position.z. The chord to there turns by half as much as the tube does.
+    let h = 0.5 * scale.w * position.z;
+    let chord = s.z * position.z * (1.0 - h * h * (1.0 - h * h * 0.05) / 6.0);
+    let along = vec2f(sin(h), cos(h)) * chord;
+    let end = vec2f(sin(2.0 * h), cos(2.0 * h));
+    let ring = position.xy * mix(s.x, s.y, position.z);
+    local = vec3f(ring.x, along.x + ring.y * end.y, along.y - ring.y * end.x);
+    n = vec3f(normal.xy, normal.z - (s.y - s.x) / max(s.z, 1e-6));
+    n = vec3f(n.x, n.y * end.y + n.z * end.x, n.z * end.y - n.y * end.x);
+  }
+  let world = at + turn(rotation, local);
   out.clip = view.view_proj * vec4f(world, 1.0);
   out.to_eye = view.eye.xyz - world;
-  // Points the same way as normal / scale, and stays finite when an object is squashed flat.
-  let s = scale.xyz;
-  let n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
   out.normal = turn(rotation, n / max(length(n), 1e-30));
   out.color = material.color * tint;
+  if (CUT) { out.past = dot(world, material.params.xyz) - material.params.w; }
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
   if (SHADE == LIQUID) { out.from_eye = position * scale.xyz - material.params.xyz; out.rotation = rotation; }
@@ -219,10 +249,19 @@ fn lit(base: real3, n: real3, v: real3, at: vec3f, rotation: vec4f) -> real3 {
     alpha *= texel.a;
   }
 
+  if (CUT) {
+    // Looking past the plane into a closed mesh, the first thing seen is its back, wherever the plane
+    // went through it. Shaded as the plane itself, that is exactly the face of the cut.
+    if (in.past > 0.0) { discard; }
+    if (!front) {
+      n = real3(material.params.xyz);
+      c = real3(material.emissive);
+    }
+  }
   if (SHADE == LIT) { c = lit(c, n, v, in.from_eye, in.rotation); }
   if (SHADE == GLOW) {
     c *= 0.45 + real(material.params.x) * pow(1.0 - saturate(dot(n, v)), real(material.params.y));
-  } else if (SHADE != LIQUID) {
+  } else if (SHADE != LIQUID && !CUT) {
     c += real3(material.emissive);
   }
 
