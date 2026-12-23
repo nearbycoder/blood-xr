@@ -54,6 +54,18 @@ Occupancy cones approximate shadowing and a small term represents light coming b
 Direct light is sampled at vertices. Subdivide large surfaces before baking. The mesh's two UV
 floats are then reserved for light, occlusion and edge wear.
 
+## Packing stock parts for publication
+
+For a wheel, motor or other assembly that will stay fixed, see `demos/crusher/bake.mjs`.
+Run `node demos/crusher/bake.mjs` after changing its stock parts. This asks the model builder
+for each shape, tolerance and placement, and saves them in `parts.blood`. The game calls
+`bxr.model.fixed(WHEEL)` to get a mesh and look name for each part. Group these by finish
+and bake their light with the rest of the car. The published game can then leave out the
+library and the code for reading descriptions. The live agent still has both.
+
+Use this only for trusted parts without moving joints, skins, cuts, bumps or swells.
+Keep using `bxr.model.place` for a model the agent changes at runtime.
+
 ## Moving and breaking things
 
 - `bxr.anim.Crane.follow` returns the two bones. Point the links along local −Z. Use
