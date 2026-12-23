@@ -26,6 +26,8 @@ const WORDS = { waiting: 'Waiting for its turn', joining: 'Putting it into the w
 const LOOK = 2000;
 /** What `#join` returns when now is a bad moment. */
 const LATER = Symbol('later');
+/** And when the job is to stop. */
+const HALT = Symbol('halt');
 
 export class JobFault extends Error {}
 
@@ -43,6 +45,8 @@ class Job {
   }
 
   get live() { return LIVE.includes(this.state); }
+  /** One that was stopped or failed may have put in a part before that. */
+  get canUndo() { return !this.live && this.state !== 'undone' && (this.files.length > 0 || this.built); }
 
   /** Whether that page is in the world this was asked for in. */
   at(peer) { return peer.experience === this.experience && (peer.world?.id ?? null) === this.world; }
@@ -69,7 +73,7 @@ class Job {
   row(ahead = 0) {
     const doing = this.cut ? `The server was started again. It goes on when you choose ${this.#jobs.nameOf(this.app)}` : WORDS[this.state] ?? (this.note || this.session?.doing || 'Thinking');
     return {
-      id: this.id, title: this.title, state: this.state, ms: (this.ended ?? Date.now()) - this.began, ...(this.live ? { doing } : { result: this.result, files: this.files.length, undo: this.state === 'done' && (this.files.length > 0 || this.built) }),
+      id: this.id, title: this.title, state: this.state, ms: (this.ended ?? Date.now()) - this.began, ...(this.live ? { doing } : { result: this.result, files: this.files.length, undo: this.canUndo }),
       ...(ahead ? { ahead } : {}), ...(this.web ? { web: true } : {}),
     };
   }
@@ -176,7 +180,17 @@ export class Jobs {
     job.builder = new Builder(job.copy.root, { calm: true });
   }
 
-  #place(job) { return { root: job.copy.root, experience: job.experience, copy: true, wrote() {}, rebuild: (name) => job.builder.build(name) }; }
+  #place(job) { return { root: job.copy.root, experience: job.experience, copy: true, wrote() {}, rebuild: (name, show) => (show ? this.#show(job) : job.builder.build(name)) }; }
+
+  /** Puts in what there is so far, and the job goes on. */
+  async #show(job) {
+    const started = Date.now(), why = await this.#alone(() => this.#join(job, 'Then show it again.'));
+    this.changed(true);
+    if (why === LATER) return { ok: true, ms: Date.now() - started, note: `They are in the middle of ${job.busy}, so it isn't in yet and they haven't heard of it. Go on. It goes in with your next step, or when you are done.` };
+    if (why === HALT) throw new ToolFault('This was stopped.');
+    if (why !== null) throw new ToolFault(why);
+    return { ok: true, ms: Date.now() - started, shown: true, note: job.names.some((n) => this.#bridge.peers.some((p) => p.experience === n)) ? 'They see it now. Your copy has what others changed meanwhile too. Go on.' : 'It is in the project now. Nobody is in that world at the moment. Go on.' };
+  }
 
   /**
    * Takes over the turn that `session` is in the middle of, because the person wants something else.
@@ -193,7 +207,7 @@ export class Jobs {
     job.state = 'working';
     const ready = this.#prepare(job).then(() => {
       for (const [file, { after }] of half) job.copy.write(file, after);
-      session.tell(`The person has asked for something else, so you go on with this in the background, and nobody waits for you. From here on source_read, source_write and rebuild work in a copy of the project: ${job.copy.root}. Do the same with files and commands of your own: use that folder, and leave ${this.#bridge.root} alone. When you end your turn, what you changed in the copy is merged into the project and goes into the world by itself. Then end with one short sentence for the person that says what is done.`, { only: true });
+      session.tell(`The person has asked for something else, so you go on with this in the background, and nobody waits for you. From here on source_read, source_write and rebuild work in a copy of the project: ${job.copy.root}. Do the same with files and commands of your own: use that folder, and leave ${this.#bridge.root} alone. When you end your turn, what you changed in the copy is merged into the project and goes into the world by itself. When a part of it is good to look at before that, rebuild with "show" puts it in at once, and you go on. Then end with one short sentence for the person that says what is done.`, { only: true });
       return this.#place(job);
     });
     session.place = ready;
@@ -229,16 +243,17 @@ export class Jobs {
         job.web ||= job.session?.web ?? false;
         if (answer.stopped || job.stopping) return this.#end(job, 'stopped', '');
         job.set('joining');
-        let why = await this.#alone(() => this.#join(job));
+        const over = 'Then rebuild, and end your turn with the sentence for the person.';
+        let why = await this.#alone(() => this.#join(job, over));
         while (why === LATER) {
           await this.#quiet(job, this.#words(job, answer));
           // What they added in the meantime comes first.
-          why = job.late.length ? job.late.splice(0).join('\n\n') : await this.#alone(() => this.#join(job));
+          why = job.late.length ? job.late.splice(0).join('\n\n') : await this.#alone(() => this.#join(job, over));
         }
+        if (why === HALT) return this.#end(job, 'stopped', '');
         why ??= job.late.length ? job.late.splice(0).join('\n\n') : null;
-        if (job.stopping && !job.files.length) return this.#end(job, 'stopped', '');
         if (why === null) return this.#end(job, 'done', this.#words(job, answer));
-        if (round === ROUNDS) throw new JobFault('It could not be made to fit with what changed meanwhile, so nothing of it went in.');
+        if (round === ROUNDS) throw new JobFault('It could not be made to fit with what changed meanwhile, so that did not go in.');
         job.set('working');
         answer = job.session ? await job.session.turn(job.message, async () => why) : await this.#begin(job, { conversation: job.conversation, text: why });
       }
@@ -300,7 +315,7 @@ export class Jobs {
     const news = known ? (job.now ? '' : `${job.title.replace(/[.!?…]+$/, '')}: that is in now.`) : state === 'failed' ? `${job.title.replace(/[.!?…]+$/, '')}: that didn't work. ${text}` : text;
     if (news) job.notice = [job.notice, news].filter(Boolean).join(' ');
     if (text && text !== job.said) job.journal.add({ who: 'agent', name: this.#host.nameOf(job.app), text, ...(job.web ? { web: true } : {}) });
-    if (state === 'stopped') job.copy?.remove(); else job.copy?.tidy({ work: state === 'failed' });
+    if (state === 'stopped' && !job.files.length) job.copy?.remove(); else job.copy?.tidy({ work: state === 'failed' });
     job.set(state);
     this.#host.news();
   }
@@ -312,26 +327,26 @@ export class Jobs {
     return result;
   }
 
-  /** Puts a job's work into the project. Returns what has to be seen to first, or null when it is in. */
-  async #join(job) {
+  /** Puts a job's work into the project. Returns what has to be seen to first, and `then`, or null when it is in. */
+  async #join(job, then) {
     const { copy } = job;
     const writing = (file, text) => { if (file.endsWith('.blood')) this.#bridge.wroteFile(file, text); };
     for (let tries = 0; tries < 5; tries++) {
-      if (job.stopping) return null;
+      if (job.stopping) return HALT;
       const torn = await copy.catchUp(), files = copy.changes(), marked = copy.marked(files);
       if (torn.length || marked.length) {
-        return `This can't go into the project yet. While you worked, the person or another agent changed the same things:\n${[...torn.map((t) => `- ${t.path}: ${t.why}`), ...marked.filter((p) => !torn.some((t) => t.path === p)).map((p) => `- ${p}: there are still marks in it`)].join('\n')}\nYour copy has everything of the project as it is now. Where both changed the same lines, a file has both versions between <<<<<<< and >>>>>>>. Make each of these files right, so that what they did is kept and yours works with it. Then rebuild, and end your turn with the sentence for the person.`;
+        return `This can't go into the project yet. While you worked, the person or another agent changed the same things:\n${[...torn.map((t) => `- ${t.path}: ${t.why}`), ...marked.filter((p) => !torn.some((t) => t.path === p)).map((p) => `- ${p}: there are still marks in it`)].join('\n')}\nYour copy has everything of the project as it is now. Where both changed the same lines, a file has both versions between <<<<<<< and >>>>>>>. Make each of these files right, so that what they did is kept and yours works with it. ${then}`;
       }
-      if (!files.length) { job.files = []; return null; }
+      if (!files.length) return null;
       const names = job.names = this.#touched(files, job);
       for (const name of names) {
         const built = await job.builder.build(name);
-        if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, demos/${name} does not compile.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there, rebuild, and end your turn with the sentence for the person.`;
+        if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, demos/${name} does not compile.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there. ${then}`;
       }
-      if (job.stopping) return null;
+      if (job.stopping) return HALT;
       if (!job.now && await this.#busy(job)) return LATER;
       if (!copy.put(writing)) continue;
-      job.files = files;
+      job.files = copy.files;
       const open = new Set(this.#bridge.peers.map((p) => p.experience));
       const fell = [];
       for (const name of names.filter((n) => open.has(n))) {
@@ -343,12 +358,12 @@ export class Jobs {
         if (pages.length) this.#bridge.tell({ type: 'note', text: `${pages.length === 1 ? `${pages[0].split('/').at(-1)} changed` : `${pages.length} files of the page changed`}. Reload the page to see it.` });
         return null;
       }
-      await copy.takeBack(writing);
-      job.files = [];
+      await copy.takeBack(writing, { last: true });
+      job.files = copy.files;
       for (const name of names.filter((n) => open.has(n))) await this.#bridge.rebuild(name);
-      return `It compiled, but failed as it was put into the running world, so it was taken out again:\n\n${fell.join('\n')}\n\nThe world's state is carried over into the new code. Put it right in your copy, rebuild, and end your turn with the sentence for the person.`;
+      return `It compiled, but failed as it was put into the running world, so it was taken out again:\n\n${fell.join('\n')}\n\nThe world's state is carried over into the new code. Put it right in your copy. ${then}`;
     }
-    throw new JobFault('The project kept changing while this was being put in, so nothing of it went in.');
+    throw new JobFault('The project kept changing while this was being put in, so that did not go in.');
   }
 
   /** The experiences whose code these files are part of. */
@@ -394,7 +409,6 @@ export class Jobs {
     job.journal.add({ who: 'you', text: message });
     Object.assign(job, { now: false, asked: false });
     this.#follow(job, async () => {
-      job.files = [];
       await this.#copy(job).make();
       return this.#begin(job, { conversation, text: `Your work went in, and there is more to do about it. ${job.moved ? `This goes on in the background, in a new copy of the project: ${job.copy.root}. ` : 'Your folder is a new copy of the project as it is now. '}What they want:\n${message}` });
     });
@@ -415,12 +429,12 @@ export class Jobs {
     job.wake();
     if (job.state === 'waiting') { job.set('stopped'); return { stopped: job.id }; }
     if (job.session) { this.#host.refuse(job.session); job.session.stop(); }
-    return { stopped: job.id, note: 'Nothing of it goes into the code.' };
+    return { stopped: job.id, note: job.files.length ? 'What it had put in already stays. It can be taken back with "undo" when it has ended.' : 'Nothing of it goes into the code.' };
   }
 
   /** Takes a finished one out of the world and the code again. */
   async undo(job) {
-    if (job.state !== 'done' || !(job.files.length || job.built)) throw new ToolFault('Nothing of that went in, so there is nothing to take back.');
+    if (!job.canUndo) throw new ToolFault('Nothing of that went in, so there is nothing to take back.');
     return this.#alone(async () => {
       // First, because new code begins with an empty history.
       const left = job.built ? await this.#unbuild(job) : '';

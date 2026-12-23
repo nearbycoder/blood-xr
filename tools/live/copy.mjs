@@ -73,14 +73,20 @@ export class Copy {
     this.#but = inside === '..' || isAbsolute(inside) ? undefined : inside;
     /** Where to work. */
     this.root = join(folder, 'work');
+    // Before work could be put in more than once, what was there before it lay in the folder itself.
+    if (existsSync(join(folder, 'put.json'))) {
+      const first = join(folder, 'puts', '000');
+      mkdirSync(first, { recursive: true });
+      for (const d of ['before', 'after', 'put.json']) if (existsSync(join(folder, d))) renameSync(join(folder, d), join(first, d));
+    }
   }
 
   get #base() { return join(this.#folder, 'base'); }
   get made() { return existsSync(this.#base); }
 
-  /** Copies the project as it is on disk now, whatever git thinks of it. */
+  /** Copies the project as it is on disk now, whatever git thinks of it. What was put in before can still be taken back. */
   async make() {
-    rmSync(this.#folder, { recursive: true, force: true });
+    for (const d of ['work', 'base', 'half']) rmSync(join(this.#folder, d), { recursive: true, force: true });
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     chmodSync(this.#folder, 0o700);
     const counts = (from) => !from.endsWith('.tmp') && !LEFT_OUT.has(from.split(sep).at(-1));
@@ -128,26 +134,33 @@ export class Copy {
   /**
    * Puts the work into the project, all of it in one go. Returns the files, or null when one of them has
    * changed since `catchUp`: then nothing is touched. `writing(path, text)` hears of each before it is written.
+   * The work can go on after it, and be put in again.
    */
   put(writing = () => {}) {
     const paths = this.changes();
     if (paths.some((p) => !same(read(join(this.#root, p)), read(join(this.#base, p))))) return null;
-    this.#exchange(paths.map((path) => ({ path, before: read(join(this.#root, path)), after: read(join(this.root, path)), mode: modeOf(join(this.root, path)) })), writing);
+    const files = paths.map((path) => ({ path, before: read(join(this.#root, path)), after: read(join(this.root, path)), mode: modeOf(join(this.root, path)) }));
+    const kept = join(this.#folder, 'puts', String(Number(basename(this.#puts.at(-1) ?? '0')) + 1).padStart(3, '0'));
+    mkdirSync(kept, { recursive: true });
+    for (const side of ['before', 'after']) {
+      mkdirSync(join(kept, side));
+      for (const f of files) if (f[side] !== null) place(join(kept, side), f.path, f[side], f.mode);
+    }
+    writeFileSync(join(kept, 'put.json'), JSON.stringify(paths));
+    try { this.#write(files, writing); } catch (e) { rmSync(kept, { recursive: true, force: true }); throw e; }
+    for (const f of files) place(this.#base, f.path, f.after, f.mode);
     return paths;
   }
 
-  /** Writes them, and puts everything back if one can't be. What was there is kept, for `takeBack`. */
-  #exchange(files, writing) {
-    for (const side of ['before', 'after']) {
-      rmSync(join(this.#folder, side), { recursive: true, force: true });
-      for (const f of files) if (f[side] !== null) place(this.#made(side), f.path, f[side], f.mode);
-    }
-    writeFileSync(join(this.#folder, 'put.json'), JSON.stringify(files.map((f) => f.path)));
-    this.#write(files, writing);
+  /** A folder for each time something was put in, oldest first. */
+  get #puts() {
+    try { return readdirSync(join(this.#folder, 'puts')).sort().map((d) => join(this.#folder, 'puts', d)).filter((d) => existsSync(join(d, 'put.json'))); } catch { return []; }
   }
 
-  #made(side) { const at = join(this.#folder, side); mkdirSync(at, { recursive: true }); return at; }
+  /** All files that were put in and not taken back. */
+  get files() { return [...new Set(this.#puts.flatMap((d) => JSON.parse(readFileSync(join(d, 'put.json'), 'utf8'))))].sort(); }
 
+  /** Writes them, and puts everything back if one can't be. */
   #write(files, writing) {
     const done = [];
     try {
@@ -159,29 +172,35 @@ export class Copy {
   }
 
   /**
-   * Takes out again what `put` put in, and leaves what changed since. Returns the files. Throws a
-   * CopyFault, having touched nothing, if later changes stand on the same lines.
+   * Takes out again what was put in, or with `last` only the last time, and leaves what others changed
+   * since. Returns the files. Throws a CopyFault, having touched nothing, if later changes stand on the same lines.
    */
-  async takeBack(writing = () => {}) {
-    let paths;
-    try { paths = JSON.parse(readFileSync(join(this.#folder, 'put.json'), 'utf8')); } catch { throw new CopyFault('There is nothing of it to take back.'); }
-    const files = [], stuck = [];
-    for (const path of paths) {
-      const now = read(join(this.#root, path)), was = read(join(this.#folder, 'before', path)), put = read(join(this.#folder, 'after', path));
-      const mode = modeOf(join(this.#root, path)) ?? modeOf(join(this.#folder, 'before', path));
-      if (same(now, was)) continue;
-      if (same(now, put)) files.push({ path, before: now, after: was, mode });
-      else if (isText(now) && isText(put) && isText(was)) {
-        const { bytes, clean } = await merged(now, put, was, ['now', 'then', 'before']);
-        if (clean) files.push({ path, before: now, after: bytes, mode }); else stuck.push(path);
-      } else stuck.push(path);
+  async takeBack(writing = () => {}, { last = false } = {}) {
+    const puts = this.#puts.reverse().slice(0, last ? 1 : undefined), files = new Map(), stuck = new Set();
+    if (!puts.length) throw new CopyFault('There is nothing of it to take back.');
+    for (const at of puts) {
+      for (const path of JSON.parse(readFileSync(join(at, 'put.json'), 'utf8'))) {
+        const here = join(this.#root, path), was = read(join(at, 'before', path)), put = read(join(at, 'after', path));
+        const f = files.get(path) ?? { path, before: read(here), after: read(here), mode: modeOf(here) };
+        files.set(path, f);
+        f.mode ??= modeOf(join(at, 'before', path));
+        if (same(f.after, was)) continue;
+        if (same(f.after, put)) f.after = was;
+        else if (isText(f.after) && isText(put) && isText(was)) {
+          const { bytes, clean } = await merged(f.after, put, was, ['now', 'then', 'before']);
+          if (clean) f.after = bytes; else stuck.add(path);
+        } else stuck.add(path);
+      }
     }
+    const changed = [...files.values()].filter((f) => !same(f.before, f.after));
     // The merges took a moment, and somebody may have saved.
-    for (const f of files) if (!same(read(join(this.#root, f.path)), f.before)) stuck.push(f.path);
-    if (stuck.length) throw new CopyFault(`Later changes stand on top of it in ${stuck.join(', ')}, so it can't be taken back by itself.`);
-    this.#write(files, writing);
-    rmSync(join(this.#folder, 'put.json'));
-    return files.map((f) => f.path);
+    for (const f of changed) if (!same(read(join(this.#root, f.path)), f.before)) stuck.add(f.path);
+    if (stuck.size) throw new CopyFault(`Later changes stand on top of it in ${[...stuck].join(', ')}, so it can't be taken back by itself.`);
+    this.#write(changed, writing);
+    // The work goes on from the project as it is now.
+    if (this.made) for (const f of changed) place(this.#base, f.path, f.after, f.mode);
+    for (const at of puts) rmSync(at, { recursive: true, force: true });
+    return changed.map((f) => f.path).sort();
   }
 
   /** Keeps what is needed to take it back, or with `work` to go on with it, and frees the rest. */

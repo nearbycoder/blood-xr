@@ -55,7 +55,7 @@ function about(tool, input, reply) {
     case 'browser_find': return input.next ? 'another one' : String(input.find ?? '');
     case 'browser_pluck': return reply?.taking ? `a ${readable(reply.taking)}` : '';
     case 'model_keep': return `${input.model ?? ''}, ${input.in === 'source' ? 'in the code' : 'in your library'}`;
-    case 'rebuild': return reply?.ms ? `in ${(reply.ms / 1000).toFixed(1)} s` : '';
+    case 'rebuild': return input.show ? 'and put it into the world' : reply?.ms ? `in ${(reply.ms / 1000).toFixed(1)} s` : '';
     case 'agent_settings': return readable(input);
     case 'command': return input.command ?? '';
     case 'edit': return names(input.files ?? []);

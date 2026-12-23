@@ -398,3 +398,60 @@ test('a job that needs a permission waits for somebody to be there to be asked',
   w.host.answer((await request).id, true);
   await w.heard('It ran.');
 });
+
+test('a job shows what there is so far, goes on, and is taken back whole', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  assert.match(w.code(), /body: better/);
+  assert.equal(w.bridge.builds.at(-1), w.code(), 'the running world has it');
+  assert.equal(w.jobs()[0].state, 'working');
+  // By hand meanwhile, in the same file.
+  writeFileSync(w.file('car.blood'), w.code().replace('doors: 2', 'doors: 4'));
+  w.go();
+  const job = await w.job(1, 'done');
+  assert.deepEqual([job.files, job.undo], [1, true]);
+  await w.heard('All of it is there.');
+  assert.match(w.code(), /body: real[^]*doors: 4/);
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(w.code(), /body: plain[^]*doors: 4/);
+  assert.equal(w.bridge.builds.at(-1), w.code());
+});
+
+test('what a job had shown stays when it is stopped, and can be taken back', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  assert.match(await w.bridge.say('job job1 stop'), /stopped/);
+  const job = await w.job(1, 'stopped');
+  assert.deepEqual([job.files, job.undo], [1, true]);
+  assert.match(w.code(), /body: better/);
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(w.code(), /body: plain/);
+  assert.equal((await w.job(1, 'undone')).undo, false);
+});
+
+test('a step that fails in the running world is taken out by itself, and the one before it stays', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  w.bridge.fails = 1;
+  w.go();
+  await w.job(1, 'done');
+  const at = w.bridge.builds.map((b) => /body: \w+/.exec(b)[0]);
+  assert.deepEqual(at, ['body: better', 'body: real', 'body: better', 'body: real']);
+});
+
+test('nothing is shown in the middle of a round, and nothing is said of it', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await until('it has heard why', () => w.fakes.log.some((l) => /in the middle of the round/.test(l.shown ?? '')));
+  assert.match(w.code(), /body: plain/);
+  await sleep(200);
+  assert.equal(w.bridge.said.includes('The first of it is there.'), false);
+  w.bridge.round = '';
+  w.go();
+  await w.job(1, 'done');
+  assert.match(w.code(), /body: real/);
+});

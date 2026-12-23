@@ -55,7 +55,8 @@ export const JOB_INSTRUCTIONS = `${WHERE}
 You work in the background. Another agent talks with the person; they go on with other things and don't wait for you, so take the time to do this well. You were given all that is known about it. Nobody answers questions: where something is open, choose what they would most likely want.
 - Your folder is a copy of the project, made for this. Change files, build and run things here and nowhere else. source_read, source_write and rebuild work in this copy too. When you end your turn, what you changed is merged into the real project, compiled there and put into the running world by itself, with its state carried over: don't copy, commit or publish anything. The experience is a folder of demos/.
 - The world_ tools act at once on the world where the person is, which runs the old code until you are done. Use them for what belongs in this world alone, such as a big model made with world_edit, and to see it as it is. They are changing things there too: work on your own things, and leave the rest alone.
-- See how it really looks and works before you stop, where the project gives you a way to. The copy has no git history. Test what you changed, and not the whole project. The person waits to see it: when it is good, stop.
+- They see it grow. Within about three minutes, show a first good version: the one or two changes that make the most difference, in small edits to what is there, and not everything written anew. rebuild with "show" puts what you have so far into the world they are in, and "say" tells them in one short sentence what is new. Then go on, and show each further step that they would notice, three or four in all. Each has to work by itself.
+- Be quick on the way. Build and test only the experience you change, by its name, never the whole project, and one test by its name rather than all. Look at one or two pictures for a step, where the project gives you a way to. The copy has no git history. When it is good, stop.
 - You may get a message while you work, with something they added. It counts as if it had been in the task.
 ${WAYS}
 End with what they should hear when it is done: one short plain sentence, such as "The new car is ready: its panels bend where you hit it." No Markdown, and no account of how you did it.
@@ -341,8 +342,15 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       return a.rebuild ? [plain(done), ...(await rebuild(name, files))] : [plain(done)];
     }, { destructiveHint: true }),
 
-    tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', EXPERIENCE, [],
-      async (a) => { const files = await place(); return rebuild(running(a, files), files); }, { destructiveHint: false }),
+    tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', {
+      show: { type: 'boolean', description: 'For work in the background: also put all that you changed so far into the world they are in, and go on. "say" then tells them what is new.' }, ...SAY, ...EXPERIENCE,
+    }, [], async (a) => {
+      const files = await place();
+      const out = await rebuild(running(a, files), files, a.show && files.copy);
+      // What isn't in yet is nothing to tell them of.
+      if (a.show && files.copy && !out.shown) a.say = '';
+      return out;
+    }, { destructiveHint: false }),
 
     tool('worlds', WORLDS_HELP, {
       do: { type: 'string', enum: ['new', 'save', 'open', 'list'] }, name: { type: 'string', maxLength: 60, description: 'As the person calls it, or a short one you make up.' },
@@ -486,10 +494,11 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       }, READ),
   );
 
-  async function rebuild(name, files) {
-    const r = await files.rebuild(name);
+  async function rebuild(name, files, show = false) {
+    const r = await files.rebuild(name, show);
     if (!r.ok) throw new ToolFault(`demos/${name} did not compile, so nothing changed and the old code is still running.\n\n${r.diagnostics}`);
     const { diagnostics, ...result } = r;
+    if (show) return Object.assign([plain({ ms: r.ms, note: r.note })], { shown: r.shown });
     if (files.copy) return [plain({ compiles: true, ms: r.ms, note: 'This is the copy. It goes into the world they are in when you are done.' })];
     const bad = r.devices.filter((d) => d.ok === false);
     if (bad.length && bad.length === r.devices.length) throw new ToolFault(`It compiled, but the new code failed while running, so the old code was put back.\n\n${bad.map((d) => `${d.device}: ${d.error}`).join('\n')}`);
@@ -515,7 +524,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         result = { content: await t.run(args, { signal, progress, keep: (what) => Object.assign(more, what) }) };
         over(result.content, false, more);
         // It has worked, so they needn't wait for the turn to end to hear so.
-        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say, name) : each(args.device, 'say', { text: args.say }));
+        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say, args.show ? 'show' : name) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
         if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof KeepFault || e instanceof ToolFault || e instanceof BrowserFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
         // Messages from a page can quote names from its world.

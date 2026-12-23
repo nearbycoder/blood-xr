@@ -48,6 +48,26 @@ test('someone who speaks during a long turn is answered, and its change arrives 
   assert.deepEqual(v.errors, []);
 });
 
+test('what a job has so far is shown, and it goes on', { timeout: 110_000 }, async (t) => {
+  const v = await open(t);
+  await v.page.evaluate(() => app.x.command('{"op":"tool","name":"spin","args":{"speed":0.25}}'));
+  await v.say('hand A new colour: grow game.blood color: math.Vec3.new(0.65, 0.03, 0.05) => color: math.Vec3.new(0.03, 0.05, 0.65) => color: math.Vec3.new(0.02, 0.5, 0.06)');
+  await v.heard('The first of it is there.');
+  assert.match(v.code(), /0\.03, 0\.05, 0\.65/);
+  assert.equal(await v.spin(), '0.25', 'the world went on');
+  assert.equal(await v.page.evaluate(() => window.jobs[0].state), 'working');
+  v.go();
+  await v.job('job1', 'done');
+  await v.heard('All of it is there.');
+  assert.match(v.code(), /0\.02, 0\.5, 0\.06/);
+  assert.equal(await v.spin(), '0.25');
+  await v.page.evaluate(() => app.live.jobs.undo('job1'));
+  await v.job('job1', 'undone');
+  assert.match(v.code(), /0\.65, 0\.03, 0\.05/);
+  assert.equal(await v.spin(), '0.25');
+  assert.deepEqual(v.errors, []);
+});
+
 test('two jobs and a hand in the same file, and one that is stopped', { timeout: 110_000 }, async (t) => {
   const v = await open(t);
   assert.equal(await v.say(`hand Blue: ${COLOR}`), 'I am on it.');

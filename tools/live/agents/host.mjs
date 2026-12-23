@@ -515,7 +515,8 @@ export class Host extends EventEmitter {
     if (!job) return this.#speak(session.message, text);
     session.line({ who: 'agent', name: session.app.name, text });
     // It asked for nobody's attention when it was handed over. What moved here is still the answer to something they said.
-    if (job.moved) job.says(text, ['source_write', 'rebuild', 'model_keep'].includes(tool));
+    // And what it shows on the way is there to be seen now.
+    if (job.moved || tool === 'show') job.says(text, ['source_write', 'rebuild', 'model_keep'].includes(tool));
     this.#tellNews();
   }
 

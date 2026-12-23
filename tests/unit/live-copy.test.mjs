@@ -113,3 +113,50 @@ test('copies that are kept inside the project are no part of it', async (t) => {
   assert.deepEqual(await copy.catchUp(), []);
   assert.equal(existsSync(join(copy.root, 'home')), false);
 });
+
+test('work that is put in step by step is taken back whole, or only its last step', async (t) => {
+  const { live, work, copy } = await project(t);
+  work.write('demos/car/game.blood', text({ 2: 'better 2' }));
+  assert.deepEqual(copy.put(), ['demos/car/game.blood']);
+  assert.deepEqual(copy.changes(), [], 'what is in is no longer a change');
+  live.write('demos/car/game.blood', text({ 2: 'better 2', 15: 'by hand' }));
+  work.write('demos/car/game.blood', text({ 2: 'best 2' }));
+  work.write('demos/car/doors.blood', 'open\n');
+  assert.deepEqual(await copy.catchUp(), []);
+  assert.deepEqual(copy.put(), ['demos/car/doors.blood', 'demos/car/game.blood']);
+  assert.equal(live.read('demos/car/game.blood'), text({ 2: 'best 2', 15: 'by hand' }));
+  assert.deepEqual(copy.files, ['demos/car/doors.blood', 'demos/car/game.blood']);
+
+  await copy.takeBack(undefined, { last: true });
+  assert.equal(live.read('demos/car/game.blood'), text({ 2: 'better 2', 15: 'by hand' }));
+  assert.equal(live.read('demos/car/doors.blood'), null);
+  assert.deepEqual(copy.changes(), ['demos/car/doors.blood', 'demos/car/game.blood'], 'the work is still in the copy');
+  assert.ok(copy.put());
+  // A new copy, to go on with, keeps the way back.
+  await copy.make();
+  assert.deepEqual(copy.changes(), []);
+  assert.equal(copy.files.length, 2);
+  assert.deepEqual(await copy.takeBack(), ['demos/car/doors.blood', 'demos/car/game.blood']);
+  assert.equal(live.read('demos/car/game.blood'), text({ 15: 'by hand' }));
+  assert.equal(live.read('demos/car/doors.blood'), null);
+  assert.deepEqual(copy.files, []);
+});
+
+test('all of the steps stay when one of them can\'t be taken back', async (t) => {
+  const { live, work, copy } = await project(t);
+  work.write('demos/car/doors.blood', 'open\n');
+  copy.put();
+  work.write('demos/car/game.blood', text({ 2: 'better 2' }));
+  copy.put();
+  live.write('demos/car/doors.blood', 'shut\n');
+  await assert.rejects(copy.takeBack(), /Later changes.*doors\.blood/);
+  assert.equal(live.read('demos/car/game.blood'), text({ 2: 'better 2' }), 'nothing was touched');
+});
+
+test('what was put in before there were steps can still be taken back', async (t) => {
+  const { at, root, live } = await project(t), old = join(at, 'old');
+  for (const [path, what] of [['put.json', '["demos/car/wheel.blood"]'], ['before/demos/car/wheel.blood', 'round\n'], ['after/demos/car/wheel.blood', 'square\n']]) { mkdirSync(dirname(join(old, path)), { recursive: true }); writeFileSync(join(old, path), what); }
+  live.write('demos/car/wheel.blood', 'square\n');
+  assert.deepEqual(await new Copy(root, old).takeBack(), ['demos/car/wheel.blood']);
+  assert.equal(live.read('demos/car/wheel.blood'), 'round\n');
+});
