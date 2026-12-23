@@ -81,6 +81,47 @@ test('in a headset the car is driven with triggers, and with both hands on the w
   assert.deepEqual(errors, []);
 });
 
+test('bare hands close round a wheel, push it to go, turn it, and pull it to stop', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.evaluate(async () => {
+    headset.stereoEnabled = false;
+    headset.primaryInputMode = 'hand';
+    window.put = (left, right, pose) => {
+      headset.hands.left.position.set(-0.2, ...left);
+      headset.hands.right.position.set(0.2, ...right);
+      for (const side of ['left', 'right']) headset.hands[side].poseId = pose;
+    };
+    put([1.1, -0.35], [1.1, -0.35], 'default');
+    await app.enter('immersive-vr');
+  });
+  await page.waitForTimeout(500);
+  await ask(page, 'track', { shape: 'oval', car: 'comet hopper', ride: true });
+  await page.waitForTimeout(1500);
+  const place = async () => (await ask(page, 'things', {})).match(/comet hopper \(\d+\) at \[([-\d.]+),([-\d.]+),([-\d.]+)\]/).slice(1).map(Number);
+  const speed = async () => {
+    const [a, from] = [await place(), Date.now()];
+    await page.waitForTimeout(400);
+    const b = await place();
+    return [Math.hypot(b[0] - a[0], b[2] - a[2]) / ((Date.now() - from) / 1000), b];
+  };
+  const hands = async (left, right, pose, seconds) => { await page.evaluate((a) => put(...a), [left, right, pose]); await page.waitForTimeout(seconds * 1000); };
+  await hands([1.1, -0.35], [1.1, -0.35], 'fist', 0.4);
+  assert.ok((await speed())[0] < 0.5, 'closing the hands alone moves nothing');
+  await hands([1.1, -0.48], [1.1, -0.48], 'fist', 2.5);
+  await shot(page, 'bare-hands');
+  const [fast, before] = await speed();
+  assert.ok(fast > 8, `pushing the wheel makes it go: ${fast} m/s`);
+  await hands([1.0, -0.48], [1.2, -0.48], 'fist', 0.5);
+  await shot(page, 'bare-turn');
+  const [, after] = await speed();
+  assert.ok(Math.abs(after[2] - before[2]) > 0.3, `turning it leads the car off its line: ${before} to ${after}`);
+  await hands([1.1, -0.2], [1.1, -0.2], 'fist', 2.5);
+  const [slow] = await speed();
+  assert.ok(slow < fast * 0.6, `pulling it brakes: ${slow} m/s after ${fast}`);
+  assert.deepEqual(errors, []);
+});
+
 test('on a phone the page has pedals, and one press puts someone in a car on a track', async (t) => {
   const { page, errors, close } = await visit({ viewport: { width: 844, height: 390 } });
   t.after(close);
