@@ -71,7 +71,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 |---|---|---|
 | `engine/abi` | `bxr.abi` | The host contract |
 | `engine/geo` | `bxr.geo` | Procedural meshes, bounds, mesh queries |
-| `engine/input` | `bxr.input` | Typed input and intent |
+| `engine/input` | `bxr.input` | Typed input, intent, and the rig that moves the player |
 | `engine/world` | `bxr` | Entities, materials, culling, events |
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |

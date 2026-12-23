@@ -1,0 +1,193 @@
+/// Values that chase a target: damping, springs and shake. All of them give the same motion at
+/// 72, 90 and 120 Hz.
+namespace bxr.anim
+
+/// The share of the remaining distance to cover in `dt` seconds. `rate` is per second: 5 is lazy
+/// and 20 is snappy.
+@inline
+pub fn damp_factor(rate: f32, dt: f32) -> f32 { 1.0 - std.f32.exp(-rate * dt) }
+
+pub fn damp(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    current + (target - current) * damp_factor(rate, dt)
+}
+
+pub fn damp_vec3(current: math.Vec3, target: math.Vec3, rate: f32, dt: f32) -> math.Vec3 {
+    current.lerp(target, damp_factor(rate, dt))
+}
+
+pub fn damp_quat(current: math.Quat, target: math.Quat, rate: f32, dt: f32) -> math.Quat {
+    current.slerp(target, damp_factor(rate, dt))
+}
+
+// ── Springs ────────────────────────────────────────────────────────────────────────────────────
+
+/// How a spring feels. `hz` is swings per second. `damping` is 0 for endless swinging, 0.5 for
+/// bouncy and 1 for the quickest arrival with no overshoot.
+@derive(Copy)
+pub struct Feel {
+    pub hz: f32 = 3.0
+    pub damping: f32 = 1.0
+}
+
+/// The exact solution of the spring equation over one step, as a 2x2 matrix on offset and
+/// velocity. Exact, so any step length is stable.
+@derive(Copy)
+priv struct Step { xx: f32, xv: f32, vx: f32, vv: f32 }
+
+priv fn solve(feel: Feel, dt: f32) -> Step {
+    let w = std.f32.max(feel.hz, 0.0) * std.f32.TAU
+    let z = std.f32.max(feel.damping, 0.0)
+    if dt <= 0.0 { return Step { xx: 1.0, xv: 0.0, vx: 0.0, vv: 1.0 } }
+    if w < 0.0001 { return Step { xx: 1.0, xv: dt, vx: 0.0, vv: 1.0 } }
+    if z > 1.001 {
+        let root = w * std.f32.sqrt(z * z - 1.0)
+        let slow = root - w * z
+        let fast = -root - w * z
+        let a = std.f32.exp(slow * dt)
+        let b = std.f32.exp(fast * dt)
+        let k = 0.5 / root
+        return Step {
+            xx: (slow * b - fast * a) * k
+            xv: (a - b) * k
+            vx: (a - b) * k * -(w * w)
+            vv: (slow * a - fast * b) * k
+        }
+    }
+    let decay = std.f32.exp(-w * z * dt)
+    if z > 0.999 {
+        let wt = w * dt
+        return Step { xx: decay * (1.0 + wt), xv: decay * dt, vx: decay * -(w * wt), vv: decay * (1.0 - wt) }
+    }
+    let ring = w * std.f32.sqrt(1.0 - z * z)
+    let (s, c) = std.f32.sin_cos(ring * dt)
+    let sr = s / ring
+    Step {
+        xx: decay * (c + w * z * sr)
+        xv: decay * sr
+        vx: decay * -(w * w * sr)
+        vv: decay * (c - w * z * sr)
+    }
+}
+
+@derive(Copy)
+pub struct Spring {
+    pub value: f32 = 0.0
+    pub velocity: f32 = 0.0
+    pub feel: Feel = Feel {}
+}
+
+/// Moves toward `target` and returns the new value.
+pub fn Spring.step(mut s: Spring, target: f32, dt: f32) -> f32 {
+    let k = solve(s.feel, dt)
+    let x = s.value - target
+    let v = s.velocity
+    s.value = target + k.xx * x + k.xv * v
+    s.velocity = k.vx * x + k.vv * v
+    s.value
+}
+
+@derive(Copy)
+pub struct Spring3 {
+    pub value: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub feel: Feel = Feel {}
+}
+
+/// Moves toward `target` and returns the new value.
+pub fn Spring3.step(mut s: Spring3, target: math.Vec3, dt: f32) -> math.Vec3 {
+    let k = solve(s.feel, dt)
+    let x = s.value.sub(target)
+    let v = s.velocity
+    s.value = target.add(x.scale(k.xx)).add(v.scale(k.xv))
+    s.velocity = x.scale(k.vx).add(v.scale(k.vv))
+    s.value
+}
+
+/// A rotation on a spring. `velocity` is radians per second about each world axis.
+@derive(Copy)
+pub struct SpringQuat {
+    pub value: math.Quat = math.Quat.IDENTITY
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub feel: Feel = Feel {}
+}
+
+/// Turns toward `target` the short way round and returns the new rotation.
+pub fn SpringQuat.step(mut s: SpringQuat, target: math.Quat, dt: f32) -> math.Quat {
+    let k = solve(s.feel, dt)
+    let goal = target.normalize_or_identity()
+    let x = rotation_vector(s.value.normalize_or_identity().mul(goal.conjugate()))
+    let v = s.velocity
+    s.value = goal.integrate(x.scale(k.xx).add(v.scale(k.xv)), 1.0)
+    s.velocity = x.scale(k.vx).add(v.scale(k.vv))
+    s.value
+}
+
+/// Axis times angle, with the angle at most half a turn.
+pub fn rotation_vector(q: math.Quat) -> math.Vec3 {
+    let u = q.canon()
+    let v = math.Vec3.new(u.x, u.y, u.z)
+    let s = v.length()
+    // For tiny turns, angle / sin(angle / 2) is 2.
+    if s < 0.0001 { return v.scale(2.0) }
+    v.scale(2.0 * std.f32.atan2(s, u.w) / s)
+}
+
+// ── Shake ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Smooth random motion that dies away. Apply it to an object, a panel or a flat page's camera.
+/// Never shake a headset's view: it makes people sick.
+@derive(Copy)
+pub struct Shake {
+    /// How hard it shakes now, 0 to 1.
+    pub amount: f32 = 0.0
+    /// How much `amount` falls per second.
+    pub decay: f32 = 1.5
+    /// Changes of direction per second.
+    pub hz: f32 = 14.0
+    /// Where it is along its random curves. Start two shakes apart to make them differ.
+    pub phase: f32 = 0.0
+}
+
+/// Adds a knock of `strength`, 0 to 1. Knocks add up.
+pub fn Shake.hit(mut s: Shake, strength: f32) { s.amount = std.f32.clamp(s.amount + strength, 0.0, 1.0) }
+
+pub fn Shake.step(mut s: Shake, dt: f32) {
+    s.amount = std.f32.max(0.0, s.amount - s.decay * dt)
+    // Wrapped so that hours of play don't cost precision.
+    s.phase = std.f32.rem_euclid(s.phase + s.hz * dt, 4096.0)
+}
+
+/// An offset of up to `metres` along each axis.
+pub fn Shake.offset(s: Shake, metres: f32) -> math.Vec3 { s.sway(0).scale(metres) }
+
+/// A turn of up to `radians` about each axis.
+pub fn Shake.turn(s: Shake, radians: f32) -> math.Quat {
+    let v = s.sway(3).scale(radians)
+    math.Quat.from_euler(.Yxz, v.y, v.x, v.z)
+}
+
+priv fn Shake.sway(s: Shake, lane: u32) -> math.Vec3 {
+    if s.amount <= 0.0 { return math.Vec3.ZERO }
+    // Squared, so small knocks stay subtle.
+    let k = s.amount * s.amount
+    math.Vec3.new(noise(s.phase, lane), noise(s.phase, lane + 1), noise(s.phase, lane + 2)).scale(k)
+}
+
+/// Smooth noise from -1 to 1 with one random value per unit of `t`. Each `lane` is a separate
+/// curve.
+pub fn noise(t: f32, lane: u32) -> f32 {
+    let cell = std.f32.floor(t)
+    let f = t - cell
+    let a = lattice(cell.to_i32(), lane)
+    let b = lattice(cell.to_i32().wrapping_add(1), lane)
+    a + (b - a) * (f * f * (3.0 - 2.0 * f))
+}
+
+@overflow(wrap)
+priv fn lattice(i: i32, lane: u32) -> f32 {
+    let h = i.to_u32() * 0x9e37_79b1 + lane * 0x85eb_ca77
+    h = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    h = (h ^ (h >> 12)) * 0x297a_2d39
+    h = h ^ (h >> 15)
+    (h >> 8).to_f32() * (2.0 / 16777215.0) - 1.0
+}

@@ -1,0 +1,211 @@
+/// A fixed pool of particles that share one mesh and one material, so they cost one draw.
+/// The pool makes its world entities once. After that nothing allocates, and when every particle
+/// is in use a new one takes the place of the oldest.
+namespace bxr.anim
+
+/// How the particles of a burst move and look. Colours are linear, with opacity in `w`; opacity
+/// needs a material with `bxr.abi.MATF_BLEND` or `MATF_ADDITIVE`.
+@derive(Copy)
+pub struct Burst {
+    /// Metres per second along the direction, and the share of it that varies from one to the next.
+    pub speed: f32 = 2.0
+    pub speed_vary: f32 = 0.5
+    /// 0 keeps to the direction, 1 sprays every way.
+    pub spread: f32 = 0.4
+    /// Particles begin within this many metres of the point.
+    pub radius: f32 = 0.0
+    pub life: f32 = 0.8
+    pub life_vary: f32 = 0.3
+    /// Scale of the mesh at birth and at death.
+    pub size: f32 = 1.0
+    pub size_end: f32 = 0.0
+    pub color: math.Vec4 = math.Vec4.ONE
+    pub color_end: math.Vec4 = math.Vec4.ONE
+    /// Metres per second squared, downward. Smoke wants a little less than zero.
+    pub gravity: f32 = 9.81
+    /// Share of speed lost per second, roughly. 0 is a vacuum.
+    pub drag: f32 = 0.6
+}
+
+const NONE: u32 = 0xffff_ffff
+
+pub struct Particles {
+    priv capacity: u64
+    priv alive: u64 = 0
+    priv rng: Rng
+    priv entities: Vec<bxr.Entity>
+    // One lane per particle, rounded up to 4.
+    priv x: Vec<f32>
+    priv y: Vec<f32>
+    priv z: Vec<f32>
+    priv vx: Vec<f32>
+    priv vy: Vec<f32>
+    priv vz: Vec<f32>
+    /// Age as a share of life. At 1 or more the particle is dead.
+    priv age: Vec<f32>
+    priv aging: Vec<f32>
+    priv drag: Vec<f32>
+    priv gravity: Vec<f32>
+    priv look: Vec<Look>
+    // Living particles are linked from oldest to newest, and spare ones through `newer`.
+    priv older: Vec<u32>
+    priv newer: Vec<u32>
+    priv live: Vec<bool>
+    priv shown: Vec<bool>
+    priv oldest: u32 = NONE
+    priv newest: u32 = NONE
+    priv spare: u32 = NONE
+}
+
+@derive(Copy)
+priv struct Look { size: f32, size_end: f32, color: math.Vec4, color_end: math.Vec4 }
+
+pub fn Particles.new(
+    mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, capacity: u64, seed: u64,
+) -> Particles {
+    let wide = (capacity + 3) / 4 * 4
+    let zeros: Vec<f32> = Vec.filled(wide, 0.0)
+    let blank = Look { size: 0.0, size_end: 0.0, color: math.Vec4.ZERO, color_end: math.Vec4.ZERO }
+    let p = Particles {
+        capacity, rng: Rng.new(seed), entities: Vec.with_capacity<bxr.Entity>(capacity)
+        x: zeros.clone(), y: zeros.clone(), z: zeros.clone()
+        vx: zeros.clone(), vy: zeros.clone(), vz: zeros.clone()
+        age: Vec.filled(wide, 1.0), aging: zeros.clone()
+        drag: zeros.clone(), gravity: zeros
+        look: Vec.filled(wide, blank)
+        older: Vec.filled(capacity, NONE), newer: Vec.filled(capacity, NONE)
+        live: Vec.filled(capacity, false), shown: Vec.filled(capacity, false)
+    }
+    let i = capacity
+    while i > 0 {
+        i -= 1
+        p.newer[i] = p.spare
+        p.spare = i.to_u32()
+    }
+    for _ in 0..capacity {
+        let e = w.spawn(mesh, material, math.Vec3.ZERO)
+        w.set_shown(e, false)
+        p.entities.push(e)
+    }
+    p
+}
+
+/// How many particles are alive.
+pub fn Particles.count(p: Particles) -> u64 { p.alive }
+
+/// Throws `count` particles from a point.
+pub fn Particles.burst(mut p: Particles, at: math.Vec3, dir: math.Vec3, count: u64, spec: Burst) {
+    if p.capacity == 0 || !at.is_finite() { return }
+    let aim = dir.normalize_or_zero()
+    for _ in 0..std.num.min(count, p.capacity) {
+        let i = p.claim()
+        let from = at.add(p.rng.in_sphere().scale(spec.radius))
+        let to = aim.lerp(p.rng.in_sphere(), std.f32.clamp(spec.spread, 0.0, 1.0))
+        let v = to.scale(spec.speed * p.rng.range(1.0 - spec.speed_vary, 1.0 + spec.speed_vary))
+        let life = spec.life * p.rng.range(1.0 - spec.life_vary, 1.0 + spec.life_vary)
+        p.x[i] = from.x
+        p.y[i] = from.y
+        p.z[i] = from.z
+        p.vx[i] = v.x
+        p.vy[i] = v.y
+        p.vz[i] = v.z
+        p.age[i] = 0.0
+        p.aging[i] = 1.0 / std.f32.max(life, 0.001)
+        p.drag[i] = std.f32.max(spec.drag, 0.0)
+        p.gravity[i] = spec.gravity
+        p.look[i] = Look { size: spec.size, size_end: spec.size_end, color: spec.color, color_end: spec.color_end }
+    }
+}
+
+/// A steady flow of particles, such as smoke or a jet. Keep one per source.
+@derive(Copy)
+pub struct Stream {
+    pub per_second: f32 = 60.0
+    /// The part of a particle not thrown yet.
+    pub owed: f32 = 0.0
+}
+
+pub fn Stream.step(mut s: Stream, mut p: Particles, at: math.Vec3, dir: math.Vec3, spec: Burst, dt: f32) {
+    // At most a tenth of a second's worth, so a hitch doesn't end in a clump.
+    s.owed += s.per_second * std.f32.clamp(dt, 0.0, 0.1)
+    let whole = std.f32.floor(std.f32.max(s.owed, 0.0))
+    s.owed -= whole
+    p.burst(at, dir, whole.to_u64(), spec)
+}
+
+/// Moves the particles and shows them. Call once per frame.
+pub fn Particles.step(mut p: Particles, mut w: bxr.World, dt: f32) {
+    if p.alive == 0 { return }
+    p.advance(dt)
+    p.write(mut w)
+}
+
+/// Takes a spare particle, or the oldest one, and makes it the newest.
+priv fn Particles.claim(mut p: Particles) -> u64 {
+    if p.spare == NONE { p.release(p.oldest) }
+    let id = p.spare
+    let i = id.to_u64()
+    p.spare = p.newer[i]
+    p.newer[i] = NONE
+    p.older[i] = p.newest
+    if p.newest == NONE { p.oldest = id } else { p.newer[p.newest.to_u64()] = id }
+    p.newest = id
+    p.live[i] = true
+    p.alive += 1
+    i
+}
+
+priv fn Particles.release(mut p: Particles, id: u32) {
+    let i = id.to_u64()
+    let before = p.older[i]
+    let after = p.newer[i]
+    if before == NONE { p.oldest = after } else { p.newer[before.to_u64()] = after }
+    if after == NONE { p.newest = before } else { p.older[after.to_u64()] = before }
+    p.newer[i] = p.spare
+    p.spare = id
+    p.live[i] = false
+    p.alive -= 1
+}
+
+@overflow(wrap)
+priv fn Particles.advance(mut p: Particles, dt: f32) {
+    let h = std.simd.f32x4.splat(dt)
+    let one = std.simd.f32x4.splat(1.0)
+    let i: u64 = 0
+    while i < p.age.len() {
+        let age = std.simd.f32x4.load_slice(p.age, i)
+        if !(age < one).any() { i += 4; continue }
+        (age + std.simd.f32x4.load_slice(p.aging, i) * h).store_slice(mut p.age, i)
+        // Dividing instead of subtracting stays stable however strong the drag or long the step.
+        let keep = one / (one + std.simd.f32x4.load_slice(p.drag, i) * h)
+        let vx = std.simd.f32x4.load_slice(p.vx, i) * keep
+        let vy = (std.simd.f32x4.load_slice(p.vy, i) - std.simd.f32x4.load_slice(p.gravity, i) * h) * keep
+        let vz = std.simd.f32x4.load_slice(p.vz, i) * keep
+        vx.store_slice(mut p.vx, i)
+        vy.store_slice(mut p.vy, i)
+        vz.store_slice(mut p.vz, i)
+        (std.simd.f32x4.load_slice(p.x, i) + vx * h).store_slice(mut p.x, i)
+        (std.simd.f32x4.load_slice(p.y, i) + vy * h).store_slice(mut p.y, i)
+        (std.simd.f32x4.load_slice(p.z, i) + vz * h).store_slice(mut p.z, i)
+        i += 4
+    }
+}
+
+/// Copies particles into the world. This is the only place that touches entities.
+priv fn Particles.write(mut p: Particles, mut w: bxr.World) {
+    for i in 0..p.capacity {
+        if p.live[i] && p.age[i] >= 1.0 { p.release(i.to_u32()) }
+        let e = p.entities[i]
+        if p.shown[i] != p.live[i] {
+            p.shown[i] = p.live[i]
+            w.set_shown(e, p.live[i])
+        }
+        if !p.live[i] { continue }
+        let t = p.age[i]
+        let look = p.look[i]
+        let c = look.color.lerp(look.color_end, t)
+        w.set_pos(e, math.Vec3.new(p.x[i], p.y[i], p.z[i]))
+        w.set_scale(e, math.Vec3.splat(look.size + (look.size_end - look.size) * t))
+        w.set_color(e, bxr.rgba(c.x, c.y, c.z, c.w))
+    }
+}

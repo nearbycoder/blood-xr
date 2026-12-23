@@ -1,9 +1,10 @@
-/// Entities live in parallel arrays indexed by slot. `order` lists live slots sorted by material
-/// and mesh and is rebuilt only when that set changes, so a frame is one linear pass that culls,
-/// writes instances and starts a new draw whenever the key changes.
+/// Entities live in parallel arrays indexed by slot, so a handle never moves. Each entity belongs
+/// to a group: one mesh with one material, which is what one instanced draw covers. Nothing keeps
+/// the entities sorted, so spawning and despawning cost the same however many there are;
+/// `frame.blood` sorts the visible ones by group as it writes them.
 namespace bxr
 
-/// A handle that goes stale when its entity is despawned.
+/// A handle that goes stale when its entity is despawned. `gen` is never 0 and never repeats.
 @derive(Copy, Eq)
 pub struct Entity { pub slot: u32, pub gen: u32 }
 
@@ -16,37 +17,88 @@ pub const MAX_DRAWS: u64 = 512
 pub const MAX_EVENTS: u64 = 128
 
 const WHITE: u32 = 0xffff_ffff
+const NONE: u32 = 0xffff_ffff
+/// The `reach` of a slot that must not be drawn. No distance to a plane is that generous.
+const UNSEEN: f32 = std.f32.NEG_INFINITY
 
-priv struct MeshSlot {
+const SHOWN: u8 = 1
+/// Has a parent, so its own transform is in `links` and the arrays hold the world transform.
+const CHILD: u8 = 2
+/// A parent, or a parent's parent, is hidden.
+const SHADED: u8 = 4
+/// Belongs to a batch, so its slot is not free until the whole batch goes.
+const BATCHED: u8 = 8
+const NAMED: u8 = 16
+const UNPICKABLE: u8 = 32
+
+struct MeshSlot {
     mesh: bxr.geo.Mesh
     radius: f32
     triangles: u32
     rev: u32
+    lo: math.Vec3
+    hi: math.Vec3
+    /// The host holds the vertices, so only the radius is known.
+    remote: bool
 }
+
+@derive(Copy)
+struct Group { mesh: u32, material: u32, radius: f32, triangles: u32 }
+
+/// Consecutive slots that nothing uses.
+@derive(Copy)
+struct Run { first: u32, count: u32 }
 
 pub struct World {
     pub env: Env = Env {}
+    /// Where the player's room stands in this world. Changing it moves the player from the next
+    /// frame on. Leave it alone in AR, or things stop lining up with the real room.
+    pub rig: bxr.input.Rig = bxr.input.Rig {}
     priv pos: Vec<math.Vec3> = []
     priv rot: Vec<math.Quat> = []
     priv scale: Vec<math.Vec3> = []
     priv color: Vec<u32> = []
     priv param: Vec<f32> = []
-    priv radius: Vec<f32> = []
-    /// Material in the high half, mesh in the low half.
-    priv key: Vec<u32> = []
+    /// Bounding radius after scaling, or `UNSEEN`.
+    priv reach: Vec<f32> = []
+    priv group: Vec<u32> = []
+    /// 0 marks an empty slot.
     priv gen: Vec<u32> = []
-    priv live: Vec<bool> = []
-    priv shown: Vec<bool> = []
+    priv state: Vec<u8> = []
+    /// Slots handed out so far. The arrays are longer: a multiple of 4, for SIMD.
+    priv used: u64 = 0
+    priv live: u64 = 0
+    priv drawable: u64 = 0
+    priv stamp: u32 = 0
     priv free: Vec<u32> = []
-    priv order: Vec<u32> = []
-    priv order_stale: bool = false
+    priv runs: Vec<Run> = []
+
     priv meshes: Vec<MeshSlot> = []
     priv mesh_rev: u32 = 0
     priv materials: Vec<Material> = []
     priv material_rev: u32 = 0
+    priv groups: Vec<Group> = []
+    /// Group of a mesh and material, `bxr.abi.MAX_MATERIALS` entries per mesh.
+    priv group_at: Vec<u32> = []
+
+    priv nodes: Vec<Node> = []
+    priv links: Vec<Link> = []
+    priv tick: u32 = 0
+    priv batches: Vec<BatchSlot> = []
+    /// Slots whose scales were lent out, so their `reach` is out of date.
+    priv rescaled: Run = Run { first: 0, count: 0 }
+
+    priv names: Map<u32, str> = Map.new()
+    priv mesh_names: Map<u32, str> = Map.new()
+    priv material_names: Map<u32, str> = Map.new()
+
+    priv scratch: Scratch = Scratch {}
+    priv dropped: u64 = 0
+
     priv events: Vec<u32> = []
     priv texts: Vec<str> = []
-    priv delivered: bool = false
+    /// Words of `events` the host took last frame.
+    priv sent: u64 = 0
     priv next_texture: u32 = 2
     priv next_sound: u32 = 64
     priv saved: Map<str, str> = Map.new()
@@ -54,16 +106,42 @@ pub struct World {
 
 pub fn World.new() -> World { World {} }
 
+/// The larger of two numbers. `std.f32.max` also orders NaN and signed zero, with four branches.
+@inline(always)
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
 // ── Meshes and materials ───────────────────────────────────────────────────────────────────────
+
+fn measured(move m: bxr.geo.Mesh, rev: u32) -> MeshSlot {
+    let lo = math.Vec3.ZERO
+    let hi = math.Vec3.ZERO
+    for i in 0..m.vertex_count() {
+        let at = i * bxr.abi.VERTEX_STRIDE
+        let p = math.Vec3.new(m.verts[at], m.verts[at + 1], m.verts[at + 2])
+        lo = if i == 0 { p } else { lo.min(p) }
+        hi = if i == 0 { p } else { hi.max(p) }
+    }
+    let radius = m.radius()
+    let triangles = (m.indices.len() / 3).to_u32()
+    MeshSlot { mesh: m, radius, triangles, rev, lo, hi, remote: false }
+}
 
 pub fn World.mesh(mut w: World, move m: bxr.geo.Mesh) -> MeshId {
     let id = w.meshes.len().to_u32()
-    let radius = m.radius()
-    let triangles = (m.indices.len() / 3).to_u32()
     w.mesh_rev += 1
-    w.meshes.push(MeshSlot { mesh: m, radius, triangles, rev: w.mesh_rev })
+    w.meshes.push(measured(move m, w.mesh_rev))
+    for _ in 0..bxr.abi.MAX_MATERIALS { w.group_at.push(NONE) }
     MeshId { raw: id }
 }
+
+/// Replaces a mesh's contents. Everything that uses it changes on the next frame.
+pub fn World.update_mesh(mut w: World, id: MeshId, move m: bxr.geo.Mesh) {
+    w.mesh_rev += 1
+    w.meshes[id.raw.to_u64()] = measured(move m, w.mesh_rev)
+    remeasure(mut w, id.raw)
+}
+
+pub fn World.mesh_count(w: World) -> u64 { w.meshes.len() }
 
 pub fn World.material(mut w: World, m: Material) -> MaterialId {
     let id = w.materials.len().to_u32()
@@ -72,6 +150,16 @@ pub fn World.material(mut w: World, m: Material) -> MaterialId {
     w.material_rev += 1
     MaterialId { raw: id }
 }
+
+/// Changes a material in place. Everything that uses it changes on the next frame.
+pub fn World.update_material(mut w: World, id: MaterialId, m: Material) {
+    w.materials[id.raw.to_u64()] = m
+    w.material_rev += 1
+}
+
+pub fn World.material_at(w: World, id: MaterialId) -> Material { w.materials[id.raw.to_u64()] }
+
+pub fn World.material_count(w: World) -> u64 { w.materials.len() }
 
 /// Reserves a mesh the host loads from `url`. It draws nothing until it arrives.
 pub fn World.load_mesh(mut w: World, url: str) -> MeshId {
@@ -96,267 +184,269 @@ pub fn World.load_sound(mut w: World, url: str) -> u32 {
     id
 }
 
-priv fn World.load(mut w: World, url: str, kind: u32, id: u32) {
-    let t = text(mut w, url)
-    event(mut w, bxr.abi.EVENT_LOAD, t, kind, id, math.Vec3.ZERO)
-}
-
 /// The host finished a load. Meshes report the bounding radius and triangle count that culling
 /// and statistics need, because their vertices stay on the host's side.
 pub fn World.loaded(mut w: World, kind: u32, id: u32, radius: f32, triangles: u32) {
-    if kind != bxr.abi.LOAD_MESH { return }
-    w.meshes[id.to_u64()].radius = radius
-    w.meshes[id.to_u64()].triangles = triangles
-    for i in 0..w.key.len() {
-        if (w.key[i] & 0xffff) == id { w.radius[i] = radius }
+    let i = id.to_u64()
+    if kind != bxr.abi.LOAD_MESH || i >= w.meshes.len() { return }
+    w.meshes[i].radius = radius
+    w.meshes[i].triangles = triangles
+    w.meshes[i].remote = true
+    remeasure(mut w, id)
+}
+
+/// Carries a mesh's new size to its groups and entities.
+priv fn remeasure(mut w: World, mesh: u32) {
+    let radius = w.meshes[mesh.to_u64()].radius
+    let triangles = w.meshes[mesh.to_u64()].triangles
+    for g in 0..w.groups.len() {
+        if w.groups[g].mesh != mesh { continue }
+        w.groups[g].radius = radius
+        w.groups[g].triangles = triangles
+    }
+    for i in 0..w.used {
+        if w.gen[i] != 0 && w.groups[w.group[i].to_u64()].mesh == mesh { refresh(mut w, i) }
     }
 }
 
-// ── Saved values ───────────────────────────────────────────────────────────────────────────────
-
-/// Keeps a value on this device for the next visit.
-pub fn World.save(mut w: World, key: str, value: str) {
-    w.saved.insert(key.clone(), value.clone())
-    let k = text(mut w, key)
-    let v = text(mut w, value)
-    event(mut w, bxr.abi.EVENT_SAVE, k, v, 0, math.Vec3.ZERO)
+fn group_of(mut w: World, mesh: MeshId, material: MaterialId) -> u32 {
+    assert material.raw.to_u64() < w.materials.len()
+    let at = mesh.raw.to_u64() * bxr.abi.MAX_MATERIALS + material.raw.to_u64()
+    let known = w.group_at[at]
+    if known != NONE { return known }
+    let id = w.groups.len().to_u32()
+    let m = mesh.raw.to_u64()
+    let radius = w.meshes[m].radius
+    let triangles = w.meshes[m].triangles
+    w.groups.push(Group { mesh: mesh.raw, material: material.raw, radius, triangles })
+    w.group_at[at] = id
+    w.scratch.tally.push(Tally {})
+    id
 }
 
-pub fn World.saved(w: World, key: str) -> Option<str> { w.saved.lookup(key) }
+// ── Slots ──────────────────────────────────────────────────────────────────────────────────────
 
-/// The host hands back one pair saved on an earlier visit.
-pub fn World.restore(mut w: World, key: [u8], value: [u8]) {
-    let k = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => return }
-    let v = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return }
-    w.saved.insert(k, v)
+/// Sets a slot's `reach` from its scale, mesh and visibility.
+fn refresh(mut w: World, i: u64) {
+    let was = w.reach[i] != UNSEEN
+    let g = w.groups[w.group[i].to_u64()]
+    let now = w.gen[i] != 0 && (w.state[i] & (SHOWN | SHADED)) == SHOWN && g.triangles != 0
+    w.reach[i] = if now { stretch(g.radius, w.scale[i]) } else { UNSEEN }
+    if was && !now { w.drawable -= 1 }
+    if now && !was { w.drawable += 1 }
 }
 
-// ── Entities ───────────────────────────────────────────────────────────────────────────────────
+/// A radius after a scale.
+@inline(always)
+fn stretch(radius: f32, s: math.Vec3) -> f32 {
+    radius * larger(s.x.abs(), larger(s.y.abs(), s.z.abs()))
+}
 
-pub fn World.spawn(mut w: World, mesh: MeshId, material: MaterialId, at: math.Vec3) -> Entity {
-    let key = (material.raw << 16) | mesh.raw
-    let radius = w.meshes[mesh.raw.to_u64()].radius
-    w.order_stale = true
-    if w.free.len() == 0 {
-        w.pos.push(at)
-        w.rot.push(math.Quat.IDENTITY)
-        w.scale.push(math.Vec3.ONE)
-        w.color.push(WHITE)
-        w.param.push(0.0)
-        w.radius.push(radius)
-        w.key.push(key)
-        w.gen.push(1)
-        w.live.push(true)
-        w.shown.push(true)
-        return Entity { slot: w.pos.len().to_u32() - 1, gen: 1 }
+fn next_stamp(mut w: World) -> u32 {
+    w.stamp = if w.stamp == std.u32.MAX { 1 } else { w.stamp + 1 }
+    w.stamp
+}
+
+/// Adds `count` empty slots at the end and returns the first.
+fn grow(mut w: World, count: u64) -> u64 {
+    let first = w.used
+    w.used += count
+    while w.pos.len() < w.used {
+        for _ in 0..4u64 {
+            w.pos.push(math.Vec3.ZERO)
+            w.rot.push(math.Quat.IDENTITY)
+            w.scale.push(math.Vec3.ONE)
+            w.color.push(WHITE)
+            w.param.push(0.0)
+            w.reach.push(UNSEEN)
+            w.group.push(0)
+            w.gen.push(0)
+            w.state.push(0)
+            w.scratch.seen.push(0)
+        }
     }
-    let slot = w.free.pop() ?? 0
-    let i = slot.to_u64()
+    while w.scratch.seen.len() < w.pos.len() + 4 { w.scratch.seen.push(0) }
+    first
+}
+
+priv fn take_slot(mut w: World) -> u64 {
+    if w.free.len() != 0 { return (w.free.pop() ?? 0).to_u64() }
+    let r = w.runs.len()
+    if r == 0 { return grow(mut w, 1) }
+    let run = w.runs[r - 1]
+    if run.count == 1 { let _ = w.runs.pop() ?? run } else { w.runs[r - 1] = Run { first: run.first, count: run.count - 1 } }
+    (run.first + run.count - 1).to_u64()
+}
+
+/// Puts a new entity in an empty slot.
+fn occupy(mut w: World, i: u64, group: u32, at: math.Vec3, state: u8) {
     w.pos[i] = at
     w.rot[i] = math.Quat.IDENTITY
     w.scale[i] = math.Vec3.ONE
     w.color[i] = WHITE
     w.param[i] = 0.0
-    w.radius[i] = radius
-    w.key[i] = key
-    w.live[i] = true
-    w.shown[i] = true
-    Entity { slot, gen: w.gen[i] }
+    w.group[i] = group
+    w.state[i] = state
+    w.gen[i] = next_stamp(mut w)
+    let g = w.groups[group.to_u64()]
+    if g.triangles != 0 {
+        w.reach[i] = g.radius
+        w.drawable += 1
+    }
+    w.live += 1
+}
+
+/// Empties a slot and everything parented to it.
+fn vacate(mut w: World, i: u64) {
+    let state = w.state[i]
+    if w.links.len() != 0 { detach_all(mut w, i) }
+    if (state & NAMED) != 0 { let _ = w.names.remove(i.to_u32()) }
+    if w.reach[i] != UNSEEN { w.drawable -= 1 }
+    w.reach[i] = UNSEEN
+    w.gen[i] = 0
+    w.state[i] = state & BATCHED
+    w.live -= 1
+    if (state & BATCHED) == 0 { w.free.push(i.to_u32()) }
+}
+
+// ── Entities ───────────────────────────────────────────────────────────────────────────────────
+
+pub fn World.spawn(mut w: World, mesh: MeshId, material: MaterialId, at: math.Vec3) -> Entity {
+    let group = group_of(mut w, mesh, material)
+    let i = take_slot(mut w)
+    occupy(mut w, i, group, at, SHOWN)
+    Entity { slot: i.to_u32(), gen: w.gen[i] }
 }
 
 pub fn World.alive(w: World, e: Entity) -> bool {
     let i = e.slot.to_u64()
-    i < w.gen.len() && w.live[i] && w.gen[i] == e.gen
+    i < w.gen.len() && w.gen[i] == e.gen && e.gen != 0
 }
 
-/// Removes an entity. A stale handle does nothing.
+/// Removes an entity and its children. A stale handle does nothing.
 pub fn World.despawn(mut w: World, e: Entity) {
-    if !w.alive(e) { return }
-    let i = e.slot.to_u64()
-    w.live[i] = false
-    w.gen[i] = w.gen[i] + 1
-    w.free.push(e.slot)
-    w.order_stale = true
+    if w.alive(e) { vacate(mut w, e.slot.to_u64()) }
 }
 
-pub fn World.count(w: World) -> u64 { w.pos.len() - w.free.len() }
+/// Removes every entity and batch. Meshes and materials stay, and old handles go stale.
+pub fn World.clear(mut w: World) {
+    for i in 0..w.used {
+        w.gen[i] = 0
+        w.reach[i] = UNSEEN
+        w.state[i] = 0
+    }
+    w.used = 0
+    w.live = 0
+    w.drawable = 0
+    w.free.clear()
+    w.runs.clear()
+    w.links.clear()
+    w.nodes.clear()
+    w.batches.clear()
+    w.names.clear()
+    w.rescaled = Run { first: 0, count: 0 }
+}
+
+pub fn World.count(w: World) -> u64 { w.live }
+
+/// One more than the highest slot in use. With [`World.entity_at`], visits every entity.
+pub fn World.slots(w: World) -> u64 { w.used }
+
+pub fn World.entity_at(w: World, slot: u64) -> Option<Entity> {
+    if slot >= w.used || w.gen[slot] == 0 { return .None }
+    .Some(Entity { slot: slot.to_u32(), gen: w.gen[slot] })
+}
 
 /// The slot of a live entity. A stale handle is a bug in the experience, so it traps.
-priv fn slot(w: World, e: Entity) -> u64 {
+@inline
+fn slot(w: World, e: Entity) -> u64 {
     assert w.alive(e)
     e.slot.to_u64()
 }
 
-pub fn World.pos(w: World, e: Entity) -> math.Vec3 { w.pos[slot(w, e)] }
-pub fn World.rot(w: World, e: Entity) -> math.Quat { w.rot[slot(w, e)] }
-pub fn World.scale(w: World, e: Entity) -> math.Vec3 { w.scale[slot(w, e)] }
+/// True if a slot has a parent. Costs one comparison in a world without any.
+@inline(always)
+fn child(w: World, i: u64) -> bool { w.links.len() != 0 && (w.state[i] & CHILD) != 0 }
 
-pub fn World.set_pos(mut w: World, e: Entity, v: math.Vec3) { let i = slot(w, e); w.pos[i] = v }
-pub fn World.set_rot(mut w: World, e: Entity, v: math.Quat) { let i = slot(w, e); w.rot[i] = v }
-pub fn World.set_scale(mut w: World, e: Entity, v: math.Vec3) { let i = slot(w, e); w.scale[i] = v }
+// `pos`, `rot` and `scale` are relative to the parent. Without one, that is the world.
+
+pub fn World.pos(w: World, e: Entity) -> math.Vec3 {
+    let i = slot(w, e)
+    if child(w, i) { w.links[link(w, i)].pos } else { w.pos[i] }
+}
+
+pub fn World.rot(w: World, e: Entity) -> math.Quat {
+    let i = slot(w, e)
+    if child(w, i) { w.links[link(w, i)].rot } else { w.rot[i] }
+}
+
+pub fn World.scale(w: World, e: Entity) -> math.Vec3 {
+    let i = slot(w, e)
+    if child(w, i) { w.links[link(w, i)].scale } else { w.scale[i] }
+}
+
+pub fn World.set_pos(mut w: World, e: Entity, v: math.Vec3) {
+    let i = slot(w, e)
+    if child(w, i) { let k = link(w, i); w.links[k].pos = v } else { w.pos[i] = v }
+}
+
+pub fn World.set_rot(mut w: World, e: Entity, v: math.Quat) {
+    let i = slot(w, e)
+    if child(w, i) { let k = link(w, i); w.links[k].rot = v } else { w.rot[i] = v }
+}
+
+pub fn World.set_scale(mut w: World, e: Entity, v: math.Vec3) {
+    let i = slot(w, e)
+    if child(w, i) { let k = link(w, i); w.links[k].scale = v; return }
+    w.scale[i] = v
+    if w.reach[i] != UNSEEN { w.reach[i] = stretch(w.groups[w.group[i].to_u64()].radius, v) }
+}
+
 /// Tint from [`rgba`]; it multiplies the material colour.
 pub fn World.set_color(mut w: World, e: Entity, v: u32) { let i = slot(w, e); w.color[i] = v }
+pub fn World.color(w: World, e: Entity) -> u32 { w.color[slot(w, e)] }
 pub fn World.set_param(mut w: World, e: Entity, v: f32) { let i = slot(w, e); w.param[i] = v }
-pub fn World.set_shown(mut w: World, e: Entity, v: bool) { let i = slot(w, e); w.shown[i] = v }
+pub fn World.param(w: World, e: Entity) -> f32 { w.param[slot(w, e)] }
 
-// ── Events ─────────────────────────────────────────────────────────────────────────────────────
-
-priv fn event(mut w: World, kind: u32, a: u32, b: u32, c: u32, d: math.Vec3) {
-    w.events.push(kind)
-    w.events.push(a)
-    w.events.push(b)
-    w.events.push(c)
-    w.events.push(d.x.to_bits())
-    w.events.push(d.y.to_bits())
-    w.events.push(d.z.to_bits())
-    w.events.push(0)
+/// Hides or shows an entity. Its children hide with it.
+pub fn World.set_shown(mut w: World, e: Entity, v: bool) {
+    let i = slot(w, e)
+    flag(mut w, i, SHOWN, v)
+    refresh(mut w, i)
 }
 
-/// Plays a `bxr.abi.SND_*` sound at a point in the world.
-pub fn World.sound(mut w: World, id: u32, at: math.Vec3, gain: f32, pitch: f32) {
-    event(mut w, bxr.abi.EVENT_SOUND, id, gain.to_bits(), pitch.to_bits(), at)
+/// What [`World.set_shown`] last said, whatever the parent does.
+pub fn World.shown(w: World, e: Entity) -> bool { (w.state[slot(w, e)] & SHOWN) != 0 }
+
+/// Lets [`World.pick`] pass through an entity, such as the pointer's own beam.
+pub fn World.set_pickable(mut w: World, e: Entity, v: bool) {
+    let i = slot(w, e)
+    flag(mut w, i, UNPICKABLE, !v)
 }
 
-/// Buzzes a hand (0 left, 1 right). Hands without a controller ignore it.
-pub fn World.haptic(mut w: World, hand: u32, strength: f32, ms: f32) {
-    event(mut w, bxr.abi.EVENT_HAPTIC, hand, strength.to_bits(), ms.to_bits(), math.Vec3.ZERO)
+fn flag(mut w: World, i: u64, bit: u8, on: bool) {
+    w.state[i] = if on { w.state[i] | bit } else { w.state[i] & (255 ^ bit) }
 }
 
-priv fn text(mut w: World, s: str) -> u32 {
-    w.texts.push(s.clone())
-    w.texts.len().to_u32() - 1
+pub fn World.mesh_of(w: World, e: Entity) -> MeshId {
+    MeshId { raw: w.groups[w.group[slot(w, e)].to_u64()].mesh }
 }
 
-/// Opens the experience at `url`.
-pub fn World.navigate(mut w: World, url: str) {
-    let id = text(mut w, url)
-    event(mut w, bxr.abi.EVENT_NAVIGATE, id, 0, 0, math.Vec3.ZERO)
+pub fn World.material_of(w: World, e: Entity) -> MaterialId {
+    MaterialId { raw: w.groups[w.group[slot(w, e)].to_u64()].material }
 }
 
-pub fn World.log(mut w: World, message: str) {
-    let id = text(mut w, message)
-    event(mut w, bxr.abi.EVENT_LOG, id, 0, 0, math.Vec3.ZERO)
+pub fn World.set_mesh(mut w: World, e: Entity, mesh: MeshId) {
+    let i = slot(w, e)
+    let material = w.material_of(e)
+    w.group[i] = group_of(mut w, mesh, material)
+    refresh(mut w, i)
 }
 
-// ── Frame ──────────────────────────────────────────────────────────────────────────────────────
-
-/// Drops the events the host has read. Call before the experience updates. Events queued during
-/// setup wait for the first frame.
-pub fn World.begin(mut w: World) {
-    if w.delivered {
-        w.events.clear()
-        w.texts.clear()
-    }
-    w.delivered = true
-}
-
-priv fn World.reorder(mut w: World) {
-    w.order.clear()
-    for i in 0..w.live.len() {
-        if w.live[i] { w.order.push(i.to_u32()) }
-    }
-    let keys = w.key.view_of()
-    w.order.sort_by { a, b => std.Ord.cmp(keys[a.to_u64()], keys[b.to_u64()]) }
-    w.order_stale = false
-}
-
-/// Six inward planes (normal xyz, distance) that hold everything either eye can see.
-pub fn frustum(f: bxr.input.Frame) -> [f32; 24] {
-    let out: [f32; 24] = [0.0; 24]
-    let head = f.views[0].proj.mul(f.views[0].view).transpose()
-    let rows = [head.x_axis, head.y_axis, head.z_axis]
-    for i in 0..3u64 {
-        plane(mut out, i * 2, head.w_axis, rows[i], 1.0)
-        plane(mut out, i * 2 + 1, head.w_axis, rows[i], -1.0)
-    }
-    if f.view_count == 2 {
-        // The right edge belongs to the right eye.
-        let right = f.views[1].proj.mul(f.views[1].view).transpose()
-        plane(mut out, 1, right.w_axis, right.x_axis, -1.0)
-    }
-    out
-}
-
-priv fn plane(mut out: [f32; 24], i: u64, w: math.Vec4, row: math.Vec4, sign: f32) {
-    let n = math.Vec3.new(w.x + row.x * sign, w.y + row.y * sign, w.z + row.z * sign)
-    let inv = 1.0 / std.f32.max(n.length(), 0.000001)
-    out[i * 4] = n.x * inv
-    out[i * 4 + 1] = n.y * inv
-    out[i * 4 + 2] = n.z * inv
-    out[i * 4 + 3] = (w.w + row.w * sign) * inv
-}
-
-/// Writes everything the host needs to draw this frame. Call after the experience updates.
-pub fn World.finish(
-    mut w: World, f: bxr.input.Frame,
-    mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32],
-) {
-    if w.order_stale { w.reorder() }
-    let planes = frustum(f)
-    let max_inst = inst.len() / bxr.abi.INSTANCE_STRIDE
-    let max_draws = draws.len() / bxr.abi.DRAW_STRIDE
-    let n: u64 = 0
-    let nd: u64 = 0
-    let culled: u32 = 0
-    let tris: u32 = 0
-    let open_key: u32 = std.u32.MAX
-    for slot in w.order {
-        let i = slot.to_u64()
-        if !w.shown[i] { continue }
-        let p = w.pos[i]
-        let s = w.scale[i]
-        let r = -w.radius[i] * std.f32.max(s.x.abs(), std.f32.max(s.y.abs(), s.z.abs()))
-        let seen = true
-        let k: u64 = 0
-        while k < 24 {
-            if planes[k] * p.x + planes[k + 1] * p.y + planes[k + 2] * p.z + planes[k + 3] < r { seen = false; break }
-            k += 4
-        }
-        if !seen { culled += 1; continue }
-        if n == max_inst { break }
-        let key = w.key[i]
-        if key != open_key {
-            if nd == max_draws { break }
-            let d = nd * bxr.abi.DRAW_STRIDE
-            draws[d + bxr.abi.DRAW_MESH] = key & 0xffff
-            draws[d + bxr.abi.DRAW_MATERIAL] = key >> 16
-            draws[d + bxr.abi.DRAW_FIRST] = n.to_u32()
-            draws[d + bxr.abi.DRAW_COUNT] = 0
-            open_key = key
-            nd += 1
-        }
-        let d = (nd - 1) * bxr.abi.DRAW_STRIDE + bxr.abi.DRAW_COUNT
-        draws[d] = draws[d] + 1
-        tris += w.meshes[(key & 0xffff).to_u64()].triangles
-        let q = w.rot[i]
-        let at = n * bxr.abi.INSTANCE_STRIDE
-        inst[at] = p.x
-        inst[at + 1] = p.y
-        inst[at + 2] = p.z
-        inst[at + 3] = std.f32.from_bits(w.color[i])
-        inst[at + 4] = q.x
-        inst[at + 5] = q.y
-        inst[at + 6] = q.z
-        inst[at + 7] = q.w
-        inst[at + 8] = s.x
-        inst[at + 9] = s.y
-        inst[at + 10] = s.z
-        inst[at + 11] = w.param[i]
-        n += 1
-    }
-    let ne = std.num.min(w.events.len(), events.len())
-    for i in 0..ne { events[i] = w.events[i] }
-    w.env.write(mut env)
-    out[bxr.abi.OUT_DRAWS] = nd.to_u32()
-    out[bxr.abi.OUT_INSTANCES] = n.to_u32()
-    out[bxr.abi.OUT_EVENTS] = (ne / bxr.abi.EVENT_STRIDE).to_u32()
-    out[bxr.abi.OUT_MESH_REV] = w.mesh_rev
-    out[bxr.abi.OUT_MESH_COUNT] = w.meshes.len().to_u32()
-    out[bxr.abi.OUT_MATERIAL_REV] = w.material_rev
-    out[bxr.abi.OUT_MATERIAL_COUNT] = w.materials.len().to_u32()
-    out[bxr.abi.OUT_ENTITIES] = w.count().to_u32()
-    out[bxr.abi.OUT_CULLED] = culled
-    out[bxr.abi.OUT_TRIANGLES] = tris
+pub fn World.set_material(mut w: World, e: Entity, material: MaterialId) {
+    let i = slot(w, e)
+    let mesh = w.mesh_of(e)
+    w.group[i] = group_of(mut w, mesh, material)
 }
 
 // ── Reads the host makes when a revision moves ─────────────────────────────────────────────────
@@ -371,19 +461,11 @@ pub fn World.mesh_info(w: World, id: u32, mut out: [u32]) {
 
 pub fn World.copy_mesh(w: World, id: u32, mut verts: [f32], mut indices: [u32]) {
     let slot = w.meshes[id.to_u64()]
-    for i in 0..slot.mesh.verts.len() { verts[i] = slot.mesh.verts[i] }
-    for i in 0..slot.mesh.indices.len() { indices[i] = slot.mesh.indices[i] }
+    let _ = std.slice.copy_from(mut verts, slot.mesh.verts)
+    let _ = std.slice.copy_from(mut indices, slot.mesh.indices)
 }
 
 pub fn World.copy_materials(w: World, mut out: [f32]) {
-    for i in 0..w.materials.len() { w.materials[i].write(mut out, i * bxr.abi.MATERIAL_STRIDE) }
-}
-
-/// Copies event text `id` as UTF-8 and returns its full byte length.
-pub fn World.copy_text(w: World, id: u32, mut out: [u8]) -> u32 {
-    let i = id.to_u64()
-    if i >= w.texts.len() { return 0 }
-    let bytes: [u8] = w.texts[i]
-    for k in 0..std.num.min(bytes.len(), out.len()) { out[k] = bytes[k] }
-    bytes.len().to_u32()
+    let n = std.num.min(w.materials.len(), out.len / bxr.abi.MATERIAL_STRIDE)
+    for i in 0..n { w.materials[i].write(mut out, i * bxr.abi.MATERIAL_STRIDE) }
 }

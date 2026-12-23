@@ -1,0 +1,130 @@
+namespace bxr.anim
+
+fn settled(count: u64, spec: FlockSpec) -> Flock {
+    let f = Flock.new(count, spec, 5)
+    for _ in 0..200u64 { f.step(1.0 / 60.0) }
+    f
+}
+
+test "the grid finds exactly the points that brute force finds" {
+    let r = Rng.new(2)
+    let n: u64 = 700
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    let z: Vec<f32> = []
+    // Some points lie well outside the grid's bounds.
+    for _ in 0..n {
+        x.push(r.range(-7.0, 7.0))
+        y.push(r.range(-3.0, 3.0))
+        z.push(r.range(-7.0, 7.0))
+    }
+    let g = Grid.new()
+    g.build(math.Vec3.new(-5.0, -1.0, -5.0), math.Vec3.new(5.0, 1.0, 5.0), 0.9, n, x, y, z)
+    let found: Vec<u32> = []
+    for _ in 0..100u64 {
+        let p = math.Vec3.new(r.range(-8.0, 8.0), r.range(-4.0, 4.0), r.range(-8.0, 8.0))
+        let radius = r.range(0.1, 2.5)
+        g.near(x, y, z, p, radius, mut found)
+        found.sort()
+        let want: Vec<u32> = []
+        for i in 0..n {
+            if math.Vec3.new(x[i], y[i], z[i]).distance_sq(p) <= radius * radius { want.push(i.to_u32()) }
+        }
+        assert found == want
+    }
+}
+
+test "a bird that looks at everyone sees what brute force sees" {
+    // A roost too small for its sight, so that rows of cells are as short as they get.
+    let roomy = FlockSpec { looks: 100000 }
+    let tight = FlockSpec { half: math.Vec3.splat(1.2), looks: 100000 }
+    for spec in [roomy, tight] {
+        let f = settled(501, spec)
+        let before = f.positions().to_vec()
+        f.step(1.0 / 60.0)
+        for i in 0..before.len() {
+            let want: f32 = 0.0
+            for j in 0..before.len() {
+                if i != j {
+                    want += std.f32.max(0.0, 1.0 - before[i].distance_sq(before[j]) / (spec.sight * spec.sight))
+                }
+            }
+            assert (f.crowding()[i] - want).abs() < 0.01 + want * 0.001
+        }
+    }
+}
+
+test "sampling a crowd gives nearly the same answer as looking at all of it" {
+    let dense = FlockSpec { half: math.Vec3.splat(3.0), looks: 100000 }
+    let all = settled(3000, dense)
+    all.spec.looks = 48
+    let some = all.clone()
+    all.spec.looks = 100000
+    all.step(1.0 / 60.0)
+    some.step(1.0 / 60.0)
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    for i in 0..3000u64 {
+        a += all.crowding()[i]
+        b += some.crowding()[i]
+    }
+    assert a > 3000.0 * 40.0
+    assert (a / b - 1.0).abs() < 0.03
+}
+
+test "birds face where they fly, stay near home and never go missing" {
+    let spec = FlockSpec {}
+    let f = Flock.new(1001, spec, 5)
+    let scare = Lure { at: spec.center, radius: 6.0, pull: -80.0 }
+    let lost = Lure { at: math.Vec3.splat(std.f32.NAN), pull: 50.0 }
+    f.lures = [scare, lost]
+    let banked: f32 = 0.0
+    for tick in 0..900u64 {
+        // Hitches of a tenth of a second and more, now and then.
+        f.step(if tick % 50 == 0 { 0.4 } else { 1.0 / 72.0 })
+        if tick % 60 != 0 { continue }
+        for i in 0..f.count() {
+            let q = f.facings()[i]
+            let v = f.velocity(i)
+            assert (q.length() - 1.0).abs() < 0.001
+            assert q.mul_vec3(math.Vec3.NEG_Z).dot(v.normalize_or_zero()) > 0.999
+            assert v.length() < spec.cruise * 1.71 && v.length() > spec.cruise * 0.54
+            let out = f.positions()[i].sub(spec.center).div(spec.half)
+            assert out.length() < 2.0
+            banked = std.f32.max(banked, 1.0 - q.mul_vec3(math.Vec3.Y).y)
+        }
+    }
+    assert banked > 0.3
+}
+
+test "a bird turning right drops its right wing" {
+    let quiet = FlockSpec { wander: 0.0, homing: 0.0, vary: 0.0, center: math.Vec3.ZERO }
+    let f = Flock.new(1, quiet, 1)
+    let v = f.velocity(0)
+    let right = v.cross(math.Vec3.Y).normalize_or_zero()
+    f.lures.push(Lure { at: f.positions()[0].add(right.scale(5.0)).add(v), radius: 50.0, pull: 3.0 })
+    for _ in 0..45u64 { f.step(1.0 / 90.0) }
+    assert f.velocity(0).dot(right) > 0.5
+    assert f.facings()[0].mul_vec3(math.Vec3.X).y < -0.1
+}
+
+test "a warm flock doesn't allocate" {
+    let f = settled(500, FlockSpec {})
+    let before = std.perf.heap_allocs()
+    for _ in 0..30u64 { f.step(1.0 / 90.0) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a tabletop flock flies like a big one" {
+    let spec = FlockSpec { center: math.Vec3.ZERO }
+    let big = Flock.new(300, spec, 6)
+    let small = Flock.new(300, spec.scaled(0.05), 6)
+    for _ in 0..60u64 {
+        big.step(1.0 / 60.0)
+        small.step(1.0 / 60.0)
+    }
+    for i in 0..300u64 {
+        assert small.positions()[i].scale(20.0).distance(big.positions()[i]) < 0.1
+        assert small.facings()[i].dot(big.facings()[i]).abs() > 0.99
+    }
+}

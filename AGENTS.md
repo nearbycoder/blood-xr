@@ -30,6 +30,21 @@ prints a package's signatures.
 - Indexing `v[i]` borrows; `v.get(i)` clones. `Vec.push` moves.
 - `priv` hides an item in its file. Write `pub` on everything others use, with a `///` line.
 - A struct with field defaults can be written `Material { roughness: 0.2 }`.
+- Default arguments work across packages, but only trailing ones can be left out, and a label can't
+  skip one.
+- Array lengths must be literals: `[u32; 64]`. In an array literal, suffix the first element:
+  `[0.5f32, 1.0]`.
+- `move` is a keyword, so nothing can be named that.
+- A struct holding a `view` can't be returned from the function that made the buffer it looks at.
+- In a test, `let .Some(h) = x else { return }` passes silently. Write `else { assert false; return }`.
+- `test "name" (seed: u64)` runs eight seeds, and `--seeds 0:300` sweeps more. Good for noisy input.
+- `bxr.input.Frame` is large. Borrow it as a parameter; don't store copies.
+- A struct with any `priv` field can't be written as a literal in another package, even if that field
+  has a default. Tests inside the package won't notice, so give it a `new`.
+- SIMD values do have operators (`+ * < &`), unlike `math` vectors. When a load runs past the end of
+  a range, mask the extra lanes.
+- A package can only depend on members of its own workspace, so an experiment outside this repository
+  needs a `workspace.blood` and a copy of `engine/`.
 - Wrap warm-frame tests around `std.perf.heap_allocs()`, and build inputs before measuring.
 
 ## Style

@@ -1,0 +1,176 @@
+/// Keyframed values and smooth paths through points.
+namespace bxr.anim
+
+@derive(Copy, Eq)
+pub enum Join {
+    Linear
+    /// Smooth, and never past a key's value: a curve stays flat at its peaks.
+    Cubic
+}
+
+@derive(Copy)
+priv struct Key { t: f32, v: f32 }
+
+pub struct Curve {
+    pub join: Join = .Cubic
+    priv keys: Vec<Key> = []
+}
+
+pub fn Curve.new(join: Join) -> Curve { Curve { join } }
+
+/// Adds a key. Keys go in time order; one that is not later than the last replaces it.
+pub fn Curve.key(mut c: Curve, t: f32, v: f32) {
+    let n = c.keys.len()
+    if n > 0 && t <= c.keys[n - 1].t {
+        c.keys[n - 1].v = v
+        return
+    }
+    c.keys.push(Key { t, v })
+}
+
+pub fn Curve.seconds(c: Curve) -> f32 {
+    if c.keys.len() == 0 { return 0.0 }
+    c.keys[c.keys.len() - 1].t
+}
+
+/// The value at `t`. Before the first key and after the last, it holds.
+pub fn Curve.at(c: Curve, t: f32) -> f32 {
+    let n = c.keys.len()
+    if n == 0 { return 0.0 }
+    if !(t > c.keys[0].t) { return c.keys[0].v }
+    if t >= c.keys[n - 1].t { return c.keys[n - 1].v }
+    let hi = std.slice.partition_point(c.keys) { k => k.t <= t }
+    let a = c.keys[hi - 1]
+    let b = c.keys[hi]
+    let span = b.t - a.t
+    let u = (t - a.t) / span
+    if c.join == .Linear { return a.v + (b.v - a.v) * u }
+    hermite(a.v, b.v, c.slope(hi - 1) * span, c.slope(hi) * span, u)
+}
+
+/// The slope at a key: zero at a peak, otherwise the harmonic mean of the slopes on either side,
+/// which is what keeps the curve between its keys.
+priv fn Curve.slope(c: Curve, i: u64) -> f32 {
+    if i == 0 || i + 1 == c.keys.len() { return 0.0 }
+    let a = c.keys[i - 1]
+    let k = c.keys[i]
+    let b = c.keys[i + 1]
+    let left = (k.v - a.v) / (k.t - a.t)
+    let right = (b.v - k.v) / (b.t - k.t)
+    if left * right <= 0.0 { return 0.0 }
+    2.0 * left * right / (left + right)
+}
+
+priv fn hermite(a: f32, b: f32, ma: f32, mb: f32, u: f32) -> f32 {
+    let v = 1.0 - u
+    (1.0 + 2.0 * u) * v * v * a + u * v * v * ma + u * u * (3.0 - 2.0 * u) * b - u * u * v * mb
+}
+
+// ── Paths ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Samples per segment in the length table.
+const SAMPLES: u64 = 24
+
+@derive(Copy)
+priv struct Segment { a: math.Vec3, b: math.Vec3, ma: math.Vec3, mb: math.Vec3 }
+
+/// A smooth path through every point, read by distance so that motion along it is even.
+/// It is a centripetal Catmull-Rom curve, which makes no loops or cusps between uneven points.
+pub struct Path {
+    pub closed: bool
+    priv segments: Vec<Segment> = []
+    /// Distance from the start at each sample.
+    priv table: Vec<f32> = []
+}
+
+pub fn Path.new(points: [math.Vec3], closed: bool) -> Path {
+    let p = Path { closed }
+    let n = points.len()
+    p.table.push(0.0)
+    if n == 0 { return p }
+    if n == 1 {
+        p.segments.push(Segment { a: points[0], b: points[0], ma: math.Vec3.ZERO, mb: math.Vec3.ZERO })
+        return p
+    }
+    let count = if closed { n } else { n - 1 }
+    let far: f32 = 0.0
+    for i in 0..count {
+        let b = points[i]
+        let c = points[(i + 1) % n]
+        // An open end continues in a straight line.
+        let a = if i > 0 || closed { points[(i + n - 1) % n] } else { b.add(b.sub(c)) }
+        let d = if i + 2 < n || closed { points[(i + 2) % n] } else { c.add(c.sub(b)) }
+        let s = segment(a, b, c, d)
+        p.segments.push(s)
+        let last = b
+        for k in 1..SAMPLES + 1 {
+            let here = s.at(k.to_f32() / SAMPLES.to_f32())
+            far += here.distance(last)
+            last = here
+            p.table.push(far)
+        }
+    }
+    p
+}
+
+priv fn segment(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> Segment {
+    // Knot spacing is the square root of distance. The floor keeps repeated points harmless.
+    let t0 = std.f32.max(std.f32.sqrt(a.distance(b)), 0.0001)
+    let t1 = std.f32.max(std.f32.sqrt(b.distance(c)), 0.0001)
+    let t2 = std.f32.max(std.f32.sqrt(c.distance(d)), 0.0001)
+    let mid = c.sub(b).scale(1.0 / t1)
+    let ma = b.sub(a).scale(1.0 / t0).sub(c.sub(a).scale(1.0 / (t0 + t1))).add(mid).scale(t1)
+    let mb = mid.sub(d.sub(b).scale(1.0 / (t1 + t2))).add(d.sub(c).scale(1.0 / t2)).scale(t1)
+    Segment { a: b, b: c, ma, mb }
+}
+
+priv fn Segment.at(s: Segment, u: f32) -> math.Vec3 {
+    math.Vec3.new(
+        hermite(s.a.x, s.b.x, s.ma.x, s.mb.x, u),
+        hermite(s.a.y, s.b.y, s.ma.y, s.mb.y, u),
+        hermite(s.a.z, s.b.z, s.ma.z, s.mb.z, u),
+    )
+}
+
+priv fn Segment.slope(s: Segment, u: f32) -> math.Vec3 {
+    let k = 6.0 * u * (1.0 - u)
+    s.b.sub(s.a).scale(k)
+        .add(s.ma.scale(1.0 - 4.0 * u + 3.0 * u * u))
+        .add(s.mb.scale(3.0 * u * u - 2.0 * u))
+}
+
+/// Length in metres.
+pub fn Path.length(p: Path) -> f32 { p.table[p.table.len() - 1] }
+
+/// The point `metres` along. Closed paths wrap round; open ones stop at the ends.
+pub fn Path.at(p: Path, metres: f32) -> math.Vec3 {
+    if p.segments.len() == 0 { return math.Vec3.ZERO }
+    let (i, u) = p.locate(metres)
+    p.segments[i].at(u)
+}
+
+/// The direction of travel `metres` along, one metre long. Zero if the path has no length.
+pub fn Path.direction(p: Path, metres: f32) -> math.Vec3 {
+    if p.segments.len() == 0 { return math.Vec3.ZERO }
+    let (i, u) = p.locate(metres)
+    p.segments[i].slope(u).normalize_or_zero()
+}
+
+priv fn Path.locate(p: Path, metres: f32) -> (u64, f32) {
+    let length = p.length()
+    if !(length > 0.0) || !std.f32.is_finite(metres) { return (0, 0.0) }
+    let d = if p.closed { std.f32.rem_euclid(metres, length) } else { std.f32.clamp(metres, 0.0, length) }
+    let hi = std.num.clamp(std.slice.partition_point(p.table) { x => x <= d }, 1, p.table.len() - 1)
+    let from = p.table[hi - 1]
+    let gap = p.table[hi] - from
+    let i = (hi - 1) / SAMPLES
+    let u0 = ((hi - 1) % SAMPLES).to_f32() / SAMPLES.to_f32()
+    if !(gap > 0.0) { return (i, u0) }
+    let u = u0 + (d - from) / gap / SAMPLES.to_f32()
+    // Speed changes between samples, so correct the guess once by how far off it landed.
+    let s = p.segments[i]
+    let miss = d - from - s.at(u).distance(s.at(u0))
+    let speed = s.slope(u).length()
+    if speed < 0.0001 { return (i, u) }
+    (i, std.f32.clamp(u + miss / speed, u0, u0 + 1.0 / SAMPLES.to_f32()))
+}

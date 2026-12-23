@@ -1,0 +1,100 @@
+/// What an experience asks of its host besides drawing: sound, buzzes, loads, links and storage.
+namespace bxr
+
+/// Sounds and buzzes beyond this backlog are dropped; they would arrive too late to make sense.
+const MAX_BACKLOG: u64 = 4096
+
+priv fn event(mut w: World, kind: u32, a: u32, b: u32, c: u32, d: math.Vec3) {
+    w.events.push(kind)
+    w.events.push(a)
+    w.events.push(b)
+    w.events.push(c)
+    w.events.push(d.x.to_bits())
+    w.events.push(d.y.to_bits())
+    w.events.push(d.z.to_bits())
+    w.events.push(0)
+}
+
+/// Drops the events the host has read. Call before the experience updates. Events it had no room
+/// for wait for the next frame, as do those queued during setup.
+pub fn World.begin(mut w: World) {
+    let left = w.events.len() - w.sent
+    if left == 0 {
+        w.events.clear()
+        w.texts.clear()
+    } else if w.sent != 0 {
+        for i in 0..left { w.events[i] = w.events[i + w.sent] }
+        w.events.truncate(left)
+    }
+    w.sent = 0
+}
+
+/// Copies as many whole events as fit and returns how many.
+fn send_events(mut w: World, mut out: [u32]) -> u64 {
+    let words = std.num.min(w.events.len(), out.len / bxr.abi.EVENT_STRIDE * bxr.abi.EVENT_STRIDE)
+    for i in 0..words { out[i] = w.events[i] }
+    w.sent = words
+    words / bxr.abi.EVENT_STRIDE
+}
+
+/// Plays a `bxr.abi.SND_*` sound at a point in the world.
+pub fn World.sound(mut w: World, id: u32, at: math.Vec3, gain: f32, pitch: f32) {
+    if w.events.len() >= MAX_BACKLOG { return }
+    event(mut w, bxr.abi.EVENT_SOUND, id, gain.to_bits(), pitch.to_bits(), at)
+}
+
+/// Buzzes a hand (0 left, 1 right). Hands without a controller ignore it.
+pub fn World.haptic(mut w: World, hand: u32, strength: f32, ms: f32) {
+    if w.events.len() >= MAX_BACKLOG { return }
+    event(mut w, bxr.abi.EVENT_HAPTIC, hand, strength.to_bits(), ms.to_bits(), math.Vec3.ZERO)
+}
+
+priv fn text(mut w: World, s: str) -> u32 {
+    w.texts.push(s.clone())
+    w.texts.len().to_u32() - 1
+}
+
+/// Opens the experience at `url`.
+pub fn World.navigate(mut w: World, url: str) {
+    let id = text(mut w, url)
+    event(mut w, bxr.abi.EVENT_NAVIGATE, id, 0, 0, math.Vec3.ZERO)
+}
+
+pub fn World.log(mut w: World, message: str) {
+    if w.events.len() >= MAX_BACKLOG { return }
+    let id = text(mut w, message)
+    event(mut w, bxr.abi.EVENT_LOG, id, 0, 0, math.Vec3.ZERO)
+}
+
+fn World.load(mut w: World, url: str, kind: u32, id: u32) {
+    let t = text(mut w, url)
+    event(mut w, bxr.abi.EVENT_LOAD, t, kind, id, math.Vec3.ZERO)
+}
+
+/// Copies event text `id` as UTF-8 and returns its full byte length.
+pub fn World.copy_text(w: World, id: u32, mut out: [u8]) -> u32 {
+    let i = id.to_u64()
+    if i >= w.texts.len() { return 0 }
+    let bytes: [u8] = w.texts[i]
+    for k in 0..std.num.min(bytes.len(), out.len()) { out[k] = bytes[k] }
+    bytes.len().to_u32()
+}
+
+// ── Saved values ───────────────────────────────────────────────────────────────────────────────
+
+/// Keeps a value on this device for the next visit.
+pub fn World.save(mut w: World, key: str, value: str) {
+    w.saved.insert(key.clone(), value.clone())
+    let k = text(mut w, key)
+    let v = text(mut w, value)
+    event(mut w, bxr.abi.EVENT_SAVE, k, v, 0, math.Vec3.ZERO)
+}
+
+pub fn World.saved(w: World, key: str) -> Option<str> { w.saved.lookup(key) }
+
+/// The host hands back one pair saved on an earlier visit.
+pub fn World.restore(mut w: World, key: [u8], value: [u8]) {
+    let k = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => return }
+    let v = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return }
+    w.saved.insert(k, v)
+}
