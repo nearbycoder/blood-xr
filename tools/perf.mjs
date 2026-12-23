@@ -44,10 +44,10 @@ function lens(input, at, x, yaw) {
   input.set([f, 0, 0, 0, 0, f, 0, 0, 0, 0, -1.001, -1, 0, 0, -0.1, 0], at + 16);
 }
 
-/** Fills the input for frame `n`: looking around, with both controllers waving and pressing. */
-function play(input, n, desk) {
+/** The input for frame `n`: looking around, with both controllers waving and pressing. */
+function moment(n, desk) {
+  const input = new Float32Array(abi.IN_WORDS);
   const t = n / 90;
-  input.fill(0);
   input[abi.IN_TIME] = t;
   input[abi.IN_DT] = 1 / 90;
   input[abi.IN_VIEW_COUNT] = 2;
@@ -76,20 +76,24 @@ function play(input, n, desk) {
     input[at + abi.HAND_BUTTONS] = (pressed ? abi.BTN_TRIGGER : 0) | (gripped ? abi.BTN_SQUEEZE : 0);
   }
   if (desk) input.set(desk, abi.IN_DESKTOP);
+  return input;
 }
+
+const LOOP = 1800; // twenty seconds of it, made in advance so that making it isn't timed
 
 class Session {
   static async open(bytes, desk) {
     const s = new Session();
     s.x = await Experience.load(bytes);
-    s.desk = desk;
+    s.script = Array.from({ length: LOOP }, (_, n) => moment(n, desk));
     s.n = 0;
     return s;
   }
 
   step() {
     const { x } = this;
-    play(x.input, this.n++, this.desk);
+    x.input.set(this.script[this.n % LOOP]);
+    x.input[abi.IN_TIME] = this.n++ / 90;
     x.frame();
     // Files never arrive here, so say that they did: their size stands in for the real one.
     for (let i = 0, at = 0; i < x.out[abi.OUT_EVENTS]; i++, at += abi.EVENT_STRIDE) {
@@ -246,12 +250,13 @@ export async function compare(a, b, { desk = null, seconds = 20 } = {}) {
   const judge = (name, x, y, worse, better, note = '') => {
     rows.push({ name, x, y, verdict: worse ? 'worse' : better ? 'better' : 'same', note });
   };
+  const micros = (n) => `${n.toFixed(n < 10 ? 2 : 1)} us`;
   const change = (x, y) => (x ? y / x - 1 : y ? Infinity : 0);
   const percent = (r) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
 
   const range = `${percent(time.middle - 1)}, between ${percent(time.low - 1)} and ${percent(time.high - 1)}`;
   const { time: least } = LIMITS;
-  judge('time per frame', `${us[0].toFixed(1)} us`, `${us[1].toFixed(1)} us`,
+  judge('time per frame', micros(us[0]), micros(us[1]),
     time.low > 1 && time.middle > 1 + least, time.high < 1 && time.middle < 1 - least, range);
   // A range that reaches past the limit on both sides can't rule a change out.
   const vague = time.high - time.low > 2 * least;
