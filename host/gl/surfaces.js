@@ -225,4 +225,4 @@ export function surfaceSource(abi, shade) {
 }
 
 /** Shades from here on have their functions in this file. */
-export const isSurface = (abi, shade) => shade >= abi.SHADE_STONE;
+export const isSurface = (abi, shade) => shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;

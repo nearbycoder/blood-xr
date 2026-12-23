@@ -122,7 +122,8 @@ yet, so it is an opt-in until it has been measured on a headset. A canvas can't 
 browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
 
 A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as bright as its colour,
-because `param` starts at 0. `TEXT` and `GRID` always blend and never write depth.
+because `param` starts at 0. Its third parameter fades it where it turns away from
+the eye, so with `MATF_ADDITIVE` a sphere becomes a soft light without an edge. `TEXT` and `GRID` always blend and never write depth.
 
 Shades from 8 on are for rooms with light and depth. Each is one function in `host/gl/surfaces.js` and
 its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.

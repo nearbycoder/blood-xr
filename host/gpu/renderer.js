@@ -341,7 +341,7 @@ class GPURenderer {
       this.#fillDefaults(shade, to);
       const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
-      if (shade >= abi.SHADE_STONE) this.#needNoise();
+      if (shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
       const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0);
       if (material.key !== key) {

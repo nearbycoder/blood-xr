@@ -10,6 +10,7 @@ import {
   BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MORPH, KEY_MULTIVIEW,
   KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
 } from './shaders.js';
+import { isSurface } from './surfaces.js';
 import { createTarget, multiviewSupport } from './targets.js';
 import { Textures } from './textures.js';
 import { GpuTimer } from './timer.js';
@@ -194,7 +195,7 @@ export class GLRenderer {
       | (flags & abi.MATF_MORPH ? KEY_MORPH : 0)
       | (shade === abi.SHADE_LIT && flags & abi.MATF_CUT ? KEY_CUT : 0);
     if (letters) this.textures.loadFont();
-    if (shade >= abi.SHADE_STONE) this.textures.needNoise();
+    if (isSurface(abi, shade)) this.textures.needNoise();
   }
 
   setTexture(id, source) {
