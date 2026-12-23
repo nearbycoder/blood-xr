@@ -1,0 +1,111 @@
+/// Workshop lighting and surface wear. Bake a rigid assembly together, before it moves.
+namespace bxr.model
+
+/// The first room in the environment and its reflection picture, made by the asset worker.
+pub fn workshop(mut w: bxr.World, room: bxr.Room, lamps: [bxr.Fixture]) -> u32 {
+    w.env.rooms[0] = room
+    let h = room.half
+    let url = "bxr-room:${h.x},${h.y},${h.z}"
+    for i in 0..std.num.min(lamps.len(), 64) {
+        let l = lamps[i]
+        let p = l.at.sub(room.center)
+        let c = l.light
+        let next = "${url},${p.x},${p.y},${p.z},${c.x},${c.y},${c.z},${l.radius}"
+        if next.len() > 4096 { break }
+        url = next
+    }
+    w.fixtures.clear()
+    for l in lamps { w.fixtures.push(l) }
+    w.reflection=w.load_texture(url)
+    w.reflection
+}
+
+/// Amounts run from zero to one. Plates and stripes give a repeat distance in metres.
+@derive(Copy)
+pub struct Finish {
+    pub paint: math.Vec3
+    pub rough: f32 = 0.38
+    pub metal: f32 = 0.2
+    pub chips: f32 = 0.5
+    pub rust: f32 = 0.2
+    pub grime: f32 = 0.45
+    pub wet: f32 = 0.0
+    pub scratches: f32 = 0.5
+    pub plates: f32 = 0.0
+    pub stripes: f32 = 0.0
+}
+
+/// A finish shares its picture with every other finish in the room.
+pub fn Finish.material(f: Finish, picture: u32) -> bxr.Material {
+    bxr.Material { shade: bxr.abi.SHADE_WORN, color: f.paint, roughness: f.rough, metallic: f.metal, texture: picture,
+        params: math.Vec4.new(f.chips, f.rust, f.grime, f.wet), emissive: math.Vec3.new(f.scratches, f.plates, f.stripes) }
+}
+
+/// One grid can see the gaps between parts even when they have different materials.
+pub struct Occlusion { grid: Shadow }
+
+/// Pass the bounds of the whole assembly.
+pub fn Occlusion.new(bounds: math.Aabb) -> Occlusion { Occlusion { grid: Shadow.new(bounds) } }
+
+/// Add each solid before baking any of the finishes.
+pub fn Occlusion.add(mut o: Occlusion, mesh: bxr.geo.Mesh) {
+    let t: u64 = 0
+    while t < mesh.triangle_count() { t = o.grid.draw(mesh, t) }
+    o.grid.shrink()
+}
+
+priv fn channel(x: f32) -> u32 { (std.f32.sqrt(std.f32.clamp(x, 0.0, 4.0)) * 127.5 + 0.5).to_u32() }
+
+/// The shader unpacks light before interpolation. A short, convex turn exposes the metal underneath.
+pub fn Occlusion.finish_surface(o: Occlusion, mut mesh: bxr.geo.Mesh, lamps: [bxr.Fixture], pose: math.Transform = math.Transform.IDENTITY) {
+    let edges=curvature(mesh)
+    for i in 0..mesh.vertex_count() {
+        let p=mesh.position(i)
+        let n=mesh.normal(i)
+        let ao=o.grid.open(p,n)
+        bake_point(mut mesh,i,pose,lamps,ao,edges[i])
+    }
+}
+
+fn curvature(mesh: bxr.geo.Mesh) -> Vec<f32> {
+    let edges = Vec.filled(mesh.vertex_count(), 0.0f32)
+    for t in 0..mesh.triangle_count() {
+        for k in 0..3u64 {
+            let i = mesh.indices[t*3+k].to_u64()
+            let j = mesh.indices[t*3+(k+1)%3].to_u64()
+            let d = mesh.position(j).sub(mesh.position(i))
+            let turn = mesh.normal(j).sub(mesh.normal(i)).dot(d) / (d.length_sq() + 0.000015)
+            let e = std.f32.clamp(turn * 0.038, 0.0, 1.0)
+            edges[i] = std.f32.max(edges[i], e)
+            edges[j] = std.f32.max(edges[j], e)
+        }
+    }
+    edges
+}
+
+// The model builder has already sampled the assembly's shadow. Keep it when replacing the grain axis.
+fn wear_model(mut mesh: bxr.geo.Mesh,w: bxr.World,pose: math.Transform) {
+    let edges=curvature(mesh)
+    for i in 0..mesh.vertex_count() {
+        let ao=std.f32.clamp(mesh.uv(i).x,0.0,1.0)
+        bake_point(mut mesh,i,pose,w.fixtures,ao,edges[i])
+    }
+}
+
+fn bake_point(mut mesh: bxr.geo.Mesh,i: u64,pose: math.Transform,lamps: [bxr.Fixture],ao: f32,edge: f32) {
+    let p=mesh.position(i)
+    let n=mesh.normal(i)
+    let at = pose.transform_point3(p)
+    let face = pose.transform_vector3(n).normalize_or_zero()
+    let c = math.Vec3.new(0.058, 0.089, 0.13).scale(0.83 + face.y * 0.71)
+    if lamps.len()==0 { c=c.add(math.Vec3.splat(0.43+face.y*0.32)) }
+    for l in lamps {
+        let d = l.at.sub(at)
+        let sq = d.length_sq() + 0.12
+        // A little light returns from the floor onto downward facing surfaces.
+        let bounce = 0.07 * (1.0 - face.y) / (sq + at.y.abs() * 2.0)
+        c = c.add(l.light.scale((bounce + std.f32.max(face.dot(d) / std.f32.sqrt(sq), 0.0) / sq) / (1.0 + sq * 0.027)))
+    }
+    let rgb = channel(c.x) | (channel(c.y) << 8) | (channel(c.z) << 16)
+    mesh.set_uv(i, math.Vec2.new(rgb.to_f32(), std.f32.floor(ao * 255.0) * 256.0 + std.f32.floor(edge * 255.0)))
+}

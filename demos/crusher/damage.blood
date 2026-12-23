@@ -1,0 +1,106 @@
+namespace crusher
+
+struct Wreck {
+    shell: bxr.model.Panel
+    lid: bxr.model.Panel
+    bonnet: bxr.phys.BodyId
+    windows: bxr.Entity
+    glass: bxr.phys.Fragments
+    shards: Vec<bxr.Entity>
+    sparks: bxr.anim.Particles
+    hits: u32 = 0
+    last: f32 = 0.0
+}
+
+fn take(mut b: Batch,k: u64) -> bxr.geo.Mesh {
+    bxr.geo.Mesh { verts:std.mem.take(mut b.pieces[k].verts),indices:std.mem.take(mut b.pieces[k].indices) }
+}
+
+fn bonnet() -> math.Vec3 { v(0.0,0.984,1.661) }
+
+fn wreck(mut b: Batch,mut w: bxr.World,s: Shop,mut phys: bxr.phys.Physics) -> Wreck {
+    let body=take(mut b,RED)
+    bxr.model.panel_detail(mut body,0.225,4400)
+    let panes=take(mut b,GLASS)
+    let shade=bxr.model.Occlusion.new(math.Aabb { min:v(-1.42,-0.1,-2.6),max:v(1.42,1.98,2.6) })
+    shade.add(body)
+    shade.add(panes)
+    for m in b.pieces { if m.vertex_count()>0 { shade.add(m) } }
+    let pose=math.Transform.from_rotation_translation(turn(),start())
+    shade.finish_surface(mut body,s.lamps,pose)
+    shade.finish_surface(mut panes,s.lamps,pose)
+    let shell=bxr.model.Panel.new(mut w,move body,s.looks[RED])
+    let clear=w.material_at(s.looks[GLASS])
+    clear.opacity=0.52
+    clear.flags=bxr.abi.MATF_BLEND|bxr.abi.MATF_NO_DEPTH_WRITE
+    let windows=w.spawn(w.mesh(move panes),w.material(clear),O)
+    let sheet=bxr.geo.plane(1.66,0.97,26)
+    for i in 0..sheet.vertex_count() {
+        let p=sheet.position(i)
+        let ridge=0.022*std.f32.exp(-260.0*(p.x.abs()-0.64)*(p.x.abs()-0.64))
+        sheet.set_position(i,v(p.x,0.034*(1.0-p.x*p.x)-p.z*0.03+ridge,p.z))
+    }
+    sheet.recompute_normals()
+    let lamps=bxr.model.Occlusion.new(sheet.bounds())
+    lamps.add(sheet)
+    lamps.finish_surface(mut sheet,s.lamps,math.Transform.from_rotation_translation(turn(),pose.transform_point3(bonnet())))
+    let painted=w.material_at(s.looks[RED])
+    painted.flags=bxr.abi.MATF_TWO_SIDED
+    let lid=bxr.model.Panel.new(mut w,move sheet,w.material(painted))
+    let park=v(35.0,FLOOR+0.06,0.0)
+    let loose=phys.add(bxr.phys.Body { shape:.Box { half:v(0.83,0.052,0.49) },mass:12.0,pos:park,layer:4,hits:1,angular_damping:1.7 })
+    let glass=bxr.phys.Fragments.new(mut phys,46,v(0.054,0.041,0.009),park)
+    let shards: Vec<bxr.Entity> = []
+    let shard=w.mesh(bxr.geo.extrude([math.Vec2.new(-0.047,-0.049),math.Vec2.new(0.038,-0.034),math.Vec2.new(0.021,0.074)],0.009))
+    let silver=w.material(bxr.Material { color:v(0.16,0.34,0.46),roughness:0.13, metallic:0.8,emissive:v(0.18,0.3,0.4) })
+    for _ in glass.pieces {
+        let e=w.spawn(shard,silver,O)
+        w.set_shown(e,false)
+        shards.push(e)
+    }
+    let spark=w.mesh(bxr.geo.icosphere(0.022,0))
+    let flare=w.material(bxr.Material { shade:0,color:v(15.0,2.4,0.14) })
+    let sparks=bxr.anim.Particles.new(mut w,spark,flare,168,79)
+    Wreck { shell,lid,bonnet:loose,windows,glass,shards,sparks }
+}
+
+fn Wreck.strike(mut d: Wreck,mut w: bxr.World,mut phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,local: math.Vec3,force: f32) {
+    let point=at.add(q.mul_vec3(local))
+    let dir=v(-local.x,-0.8,-local.z*0.25).normalize_or_zero()
+    let _=d.shell.press(mut w,local,1.01,dir.scale(force))
+    d.hits+=1
+    w.env.lamp=bxr.Lamp { pos:point.add(v(0.0,0.22,0.17)), reach:2.35, color:v(3.5,0.69,0.08) }
+    d.sparks.burst(point,math.Vec3.Y,52,bxr.anim.Burst { spread:0.94,speed:5.25,life:0.54,size:1.13 })
+    w.sound(bxr.abi.SND_IMPACT,point,0.83,0.56)
+    if !d.glass.broken && (d.hits>=2 || force>0.32) {
+        w.set_shown(d.windows,false)
+        d.glass.shatter(mut phys,at.add(q.mul_vec3(v(0.0,1.29,0.83))),v(0.0,0.38,0.46),0.44)
+        for e in d.shards { w.set_shown(e,true) }
+        w.sound(bxr.abi.SND_BURST,point,0.56,1.7)
+    }
+    let grip=local.sub(bonnet()).max(v(-0.76,0.0,-0.45)).min(v(0.76,0.0,0.45))
+    if d.lid.press(mut w,grip,0.81,v(0.06,-force,0.09),0.73) {
+        phys.teleport(d.bonnet,at.add(q.mul_vec3(bonnet())),q)
+        phys.set_velocity(d.bonnet,v(-2.8,3.9,1.27),v(3.5,0.36,2.9))
+        w.sound(bxr.abi.SND_SLICE,point,0.78,0.45)
+    }
+}
+
+fn Wreck.show(mut d: Wreck,mut w: bxr.World,phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,scale: math.Vec3,dt: f32) {
+    for e in [d.shell.entity,d.windows] {
+        w.set_pos(e,at)
+        w.set_rot(e,q)
+        w.set_scale(e,scale)
+    }
+    let (p,r)=if d.lid.torn { phys.pose(d.bonnet) } else { (at.add(q.mul_vec3(bonnet().mul(scale))),q) }
+    w.set_pos(d.lid.entity,p)
+    w.set_rot(d.lid.entity,r)
+    if d.glass.broken {
+        for i in 0..d.shards.len() {
+            let (pos,rot)=phys.pose(d.glass.pieces[i])
+            w.set_pos(d.shards[i],pos)
+            w.set_rot(d.shards[i],rot)
+        }
+    }
+    d.sparks.step(mut w,dt)
+}

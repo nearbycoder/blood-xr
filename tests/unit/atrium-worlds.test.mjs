@@ -13,7 +13,7 @@ const open = places.filter((p) => p.folder);
 const NOT_SHOWN = ['atrium', 'bench-world', 'blank'];
 
 test('every arch leads to a world that exists', () => {
-  assert.equal(places.length, 11);
+  assert.equal(places.length, 12);
   for (const { name, folder } of open) {
     assert.ok(existsSync(new URL(`${folder}/index.html`, demos)), `${name} leads to demos/${folder}, which isn't there`);
   }

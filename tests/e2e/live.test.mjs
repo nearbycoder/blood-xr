@@ -35,6 +35,42 @@ async function scene(t, { args, headset, port, era } = {}) {
   return { repo, agent, page, errors, tab: browser.tab, status: data, game: join(repo.dir, 'demos/hello/game.blood') };
 }
 
+test('an agent makes a model in steps, changes a part of it, and it is there on the next visit', { timeout: 60_000 }, async (t) => {
+  const { agent, page, errors } = await scene(t);
+  const found = await agent.call('model_help', { about: ['car'], parts: 'headlight' });
+  assert.equal(found.all.at(-1).parts.headlight.params.bezel, 'chrome');
+  const car = JSON.parse(/```json\n([^]*?)\n```/.exec(found.text)[1]);
+  const { hull, wheel, ...rest } = car.parts;
+  const edit = async (request) => {
+    const r = await agent.call('world_edit', { operations: [request] });
+    assert.ok(!r.error, r.text);
+    return r.data;
+  };
+  const first = await edit({ ...car, parts: { hull, wheel } });
+  assert.deepEqual(first.built.parts, ['hull', 'wheel']);
+  assert.ok(first.built.moving.includes('sports car/wheel front left'));
+  const whole = (await edit({ op: 'model', name: car.name, parts: rest })).built;
+  assert.ok(whole.parts.length > 8 && !whole.problems, JSON.stringify(whole));
+  assert.ok(whole.triangles < 80_000 && whole.draws < 16);
+  const red = await agent.call('world_screenshot');
+  keep('live-model', red.image);
+  await edit({ op: 'set', entity: 'sports car/hull', color: 'blue' });
+  const painted = (await agent.call('world_screenshot')).image;
+  keep('live-model-blue', painted);
+  const [a, b] = [await pixels(page, red.image.data), await pixels(page, painted.data)];
+  assert.ok(b.blue > a.blue + 2000, `blue went from ${a.blue} to ${b.blue}`);
+
+  // The page writes down what was changed once nothing has moved for a while.
+  await page.waitForFunction(() => Object.values(localStorage).some((v) => v.includes('sports car')), null, { timeout: 10_000 });
+  await page.reload();
+  await connected(page);
+  await page.waitForFunction(() => !window.app.x.out[17], null, { timeout: 10_000 });
+  const again = await agent.call('world_get', { entities: ['sports car'] });
+  assert.ok(!again.error, again.text);
+  assert.match(again.text, /spoiler/);
+  assert.deepEqual(errors, []);
+});
+
 test('an agent describes, edits, sees and undoes', { timeout: 60_000 }, async (t) => {
   const { agent, page, errors } = await scene(t, { era: '2025-06-18' });
   const world = await agent.call('world_describe');

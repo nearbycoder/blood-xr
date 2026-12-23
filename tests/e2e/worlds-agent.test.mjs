@@ -36,6 +36,7 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   const built = await agent.call('world_edit', { operations: [
     { op: 'env', fog_end: 40, sky_top: '#0b1220', sky_horizon: '#26303c', sky_ground: '#101418' }, { op: 'spawn', shape: 'cylinder', position: [0, 3, -8], size: [2, 6, 2], color: '#f1e6d0', name: 'lighthouse' },
     { op: 'spawn', shape: 'sphere', position: [0, 6.4, -8], size: 0.8, color: '#ffd27a', name: 'lamp' },
+    { op: 'model', name: 'boat', position: [3, 0.3, -5], parts: { hull: { box: [0.8, 0.4, 2], look: 'dark blue paint' } } },
   ] });
   assert.ok(!built.error, built.text);
   await page.screenshot({ path: 'dist/shots/worlds-agent.png' });
@@ -49,7 +50,7 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   const back = await agent.call('worlds', { do: 'open', world: 'harbour' });
   assert.equal(back.data.opened.name, 'Harbour');
   const names = (await agent.call('world_describe')).data.named.map((n) => n.name);
-  assert.ok(names.includes('lamp') && names.includes('lighthouse'), names.join());
+  assert.ok(['lamp', 'lighthouse', 'boat'].every((name) => names.includes(name)), names.join());
   const all = (await agent.call('worlds', { do: 'list' })).data;
   assert.equal(all.open, 'Harbour');
   assert.deepEqual(all.worlds.map((w) => w.name).sort(), ['Harbour', 'Harbour in winter', 'New world']);

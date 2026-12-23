@@ -2,8 +2,10 @@
 // connection changes nothing about the running world: it keeps going and the page reconnects.
 import * as abi from '../abi.js';
 import { summary } from './changes.js';
+import { Browse } from './browse.js';
 import { Companion } from './companion.js';
 import { forEar } from './ear.js';
+import { Figures } from './figures.js';
 import { Log } from './log.js';
 import { Reloader } from '../edit/reload.js';
 import { copyView, encode } from '../picture.js';
@@ -11,7 +13,10 @@ import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
 const SILENCE = 12_000;
-const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools']);
+// Of a frame, for making models. At 90 Hz a frame has 11.
+const BUILD_MS = 3;
+const building = (reply) => reply.building || reply.results?.some((r) => r.building);
+const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];
@@ -32,6 +37,8 @@ export class Client extends EventTarget {
       voices: [], voice: null, speed: 1, muted: false,
     };
     this.log = new Log(this);
+    this.figures = new Figures(this, app);
+    this.browse = new Browse(this, app, this.figures);
     this.#companion = new Companion(this, app);
     app.addEventListener('edit', (e) => this.#byHand(e.detail));
     app.addEventListener('world', ({ detail }) => {
@@ -60,9 +67,10 @@ export class Client extends EventTarget {
     clearTimeout(this.#timer);
     if (this.#ws) return;
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
+    ws.binaryType = 'arraybuffer';
     this.#heard = performance.now();
     ws.onopen = () => this.send({ type: 'hello', ...this.#where(), mode: MODES[this.#mode], page: this.#page, language: navigator.language });
-    ws.onmessage = (e) => { this.#heard = performance.now(); if (ws === this.#ws) this.#take(JSON.parse(e.data)); };
+    ws.onmessage = (e) => { this.#heard = performance.now(); if (ws !== this.#ws) return; if (typeof e.data === 'string') this.#take(JSON.parse(e.data)); else this.browse.picture(e.data); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
 
@@ -74,6 +82,8 @@ export class Client extends EventTarget {
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
     this.#companion.adopt();
+    this.browse.wrap(this.#app.x);
+    this.figures.forget();
     this.#reloader = new Reloader(this.#app, this);
     this.#forget();
     this.#set({ stopped: null });
@@ -116,6 +126,8 @@ export class Client extends EventTarget {
 
   #emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
   #note(text) { this.#emit('note', { text }); }
+  tellPerson(text) { this.#note(text); }
+  get companion() { return this.#companion; }
 
   #problem(kind, text) {
     if (kind !== 'warn') this.#note(text);
@@ -125,7 +137,7 @@ export class Client extends EventTarget {
   #take(m) {
     if (m.type === 'welcome') {
       this.#retry = 0;
-      this.#set({ connected: true, agentListening: !!m.listening, device: m.name });
+      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser });
       this.#voices({ ...m, ...this.#unsaved });
       if (Object.keys(this.#unsaved).length && this.send({ type: 'voice', ...this.#unsaved })) this.#unsaved = {};
       for (const held of this.#outbox.splice(0)) this.send(held);
@@ -177,13 +189,27 @@ export class Client extends EventTarget {
     if (this.stopped) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
     const edits = [].concat(request).some((r) => !READS.has(r?.op));
     if (edits) this.#reloader.mark();
-    const reply = this.#run(request);
+    let reply = this.#run(request);
+    if (reply.ok && building(reply)) reply = await this.#build(request, reply);
     if (edits && reply.ok) this.#changed(request, reply);
     if (!edits || !reply.ok) return { reply };
     // Give the experience two frames to write over the edit, then see whether it did.
     if (!(await this.#frames(2))) return { reply };
     const { overwritten } = this.#run({ op: 'settled' });
     return overwritten?.length ? { reply, overwritten } : { reply };
+  }
+
+  /**
+   * Waits for a model. `#make` makes it, a little after each frame, and the world shows each mesh as
+   * it is ready. The answer is about the finished model.
+   */
+  async #build(request, reply) {
+    let built;
+    // A page that isn't drawing has nothing to keep smooth.
+    do built = this.#run({ op: 'work', steps: (await this.#frames(1)) ? 1 : 100 }); while (built.building && !this.stopped);
+    // In a batch, or after an undo, the reply says more than the last model does.
+    if (Array.isArray(request)) return { ...reply, built };
+    return reply.undone || reply.redone ? { ...reply, building: undefined } : built;
   }
 
   #run(request) {
@@ -256,7 +282,10 @@ export class Client extends EventTarget {
   get stopped() { return this.state.stopped ?? this.#app.error; }
 
   /** Every instance that is going to run passes through here. */
-  wrap(x) { this.#companion.wrap(x); }
+  wrap(x) {
+    this.#companion.wrap(x);
+    this.browse.wrap(x);
+  }
 
   /** One that starts from the beginning gets what this device remembers. */
   again(x, falls) { this.#app.remembered(x, falls); }
@@ -291,12 +320,21 @@ export class Client extends EventTarget {
         this.#talkKey = false;
       }
     }
+    this.#app.reading = false;
     this.#companion.drawn(now, this.#mode);
+    this.#app.reading ||= this.#mode !== 0 && this.browse.seen;
     if (this.#shots.length) this.#shoot();
+    if (this.#app.x.out[abi.OUT_BUILDING]) this.#make();
     if (this.#afterFrames.length) {
       for (const w of this.#afterFrames) if (--w.n <= 0) w.done();
       this.#afterFrames = this.#afterFrames.filter((w) => w.n > 0);
     }
+  }
+
+  /** Goes on with a model. */
+  #make() {
+    const from = performance.now();
+    try { while (this.#run({ op: 'work' }).building && performance.now() - from < BUILD_MS); } catch { /* it is told */ }
   }
 
   // ── What the person sees ──
@@ -313,15 +351,22 @@ export class Client extends EventTarget {
     });
   }
 
+  /** How much a headset draws of the world itself, before what live editing puts in front of it. */
+  get ownDraws() {
+    const { panel } = this.#companion;
+    return (panel?.shown ? panel : this.browse.shown ? this.browse : null)?.own.draws;
+  }
+
   #shoot() {
     const { renderer, x } = this.#app;
     const inside = this.#mode !== 0;
-    // The agent wants to see the world, not its own words in front of it.
-    const { panel } = this.#companion;
     for (const { size, panel: withPanel, done, fail } of this.#shots.splice(0)) {
-      const copy = copyView(renderer, x, this.#canvas, { size, inside, draws: inside && panel?.shown && !withPanel ? panel.own.draws : undefined });
+      const copy = copyView(renderer, x, this.#canvas, { size, inside, draws: withPanel ? undefined : this.ownDraws });
       encode(copy, 'image/jpeg', 0.85).then((url) => done({
         image: url.slice(url.indexOf(',') + 1), type: 'image/jpeg', width: copy.width, height: copy.height, mode: MODES[this.#mode],
+        // It could have words of a stranger's on it, and whoever reads this should know. The conversation
+        // on the panel counts too: it can show what the agent once read, after the agent has forgotten it.
+        ...(this.figures.any || (withPanel || !inside) && this.browse.shown || withPanel && this.log.lines.some((l) => l.web) ? { web: true } : {}),
         ...(this.#mode === 2 ? { note: 'The room itself is missing: a page is not allowed to see the cameras.' } : {}),
       }), fail);
     }
@@ -365,12 +410,14 @@ export class Client extends EventTarget {
       for (const [i, hand] of ['left', 'right'].entries()) {
         const at = abi.IN_HANDS + i * abi.HAND_STRIDE;
         // A hand on the panel points at the panel.
-        if (!input[at + abi.HAND_KIND] || this.#companion.panel?.caught(i)) continue;
+        if (!input[at + abi.HAND_KIND] || this.#companion.panel?.caught(i) || this.browse.caught(i)) continue;
         const aim = pose(at + (input[at + abi.HAND_TRACKED] & abi.TRACKED_AIM ? abi.HAND_AIM : abi.HAND_GRIP));
         if (aim[3] || aim[4] || aim[5] || aim[6]) ask[hand] = aim;
       }
     }
     const out = { mode: MODES[this.#mode], person: { position: head.slice(0, 3).map(short), facing: turn(head, 0, 0, -1), right: turn(head, 1, 0, 0) } };
+    // The bridge knows what is under the pointer in the page, and says so to the agent.
+    if (this.browse.caught(0) || this.browse.caught(1)) out.browser = true;
     if (!this.#reloader.editable || this.stopped) return out;
     const { ok, best, ...hits } = this.#run(ask);
     if (this.#mode === 0) {

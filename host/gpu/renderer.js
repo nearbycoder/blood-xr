@@ -368,10 +368,10 @@ class GPURenderer {
       this.#fillDefaults(shade, to);
       const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
-      if (shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
+      if (shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
       const flags = table[from + abi.MAT_FLAGS];
-      const key = pipelineKey(shade, flags, texture > 0) | (flags & abi.MATF_ROUND ? ROUND : 0);
+      const key = pipelineKey(shade, flags, texture > 0, table[from + abi.MAT_PARAMS + 1]) | (flags & abi.MATF_ROUND ? ROUND : 0);
       if (material.key !== key) {
         material.key = key;
         material.morph = ((key >> 3) & abi.MATF_MORPH) !== 0;
@@ -502,12 +502,13 @@ class GPURenderer {
     const known = set.compiling.get(key);
     if (known) return known;
     const shade = (key & 7) | (((key >> HIGH_SHIFT) & 15) << 3);
-    const more = shade >= abi.SHADE_FLESH;
+    const more = shade >= abi.SHADE_FLESH && shade <= abi.SHADE_BLOOD;
     const flags = (key >> 3) & FLAGS;
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];
     const twoSided = (flags & abi.MATF_TWO_SIDED) !== 0;
     const cut = (flags & abi.MATF_CUT) !== 0;
+    const made = (key & MADE) !== 0;
     const morph = (flags & abi.MATF_MORPH) !== 0;
     if (more) this.goreModule ??= this.device.createShaderModule({ label: 'gore', code: goreShader(this.f16) });
     const module = more ? this.goreModule : this.module;
@@ -518,7 +519,7 @@ class GPURenderer {
         module,
         entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
         buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { ROUND: +((key & ROUND) !== 0) }) },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { ROUND: +((key & ROUND) !== 0), MADE: +made }) },
       },
       fragment: {
         module,
@@ -526,6 +527,7 @@ class GPURenderer {
         constants: {
           SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
           TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,
+          MADE: +made, PATTERN: made ? (key >> PATTERN_SHIFT) & PATTERNS : 0,
         },
         targets: [{ format: set.format, blend }],
       },
@@ -972,12 +974,18 @@ const TEXTURED = 1 << 10;
 const HIGH_SHIFT = 12;
 /** Edges rounded in metres. The bits below hold the rest of a shade. */
 const ROUND = 1 << 16;
+// SHADE_MADE, and above it the pattern it draws.
+const MADE = 1 << 19;
+const PATTERN_SHIFT = 20;
+const PATTERNS = 31;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
-function pipelineKey(shade, flags, textured) {
+function pipelineKey(shade, flags, textured, pattern = 0) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID || shade === abi.SHADE_INLAY) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
   if (shade !== abi.SHADE_LIT) flags &= ~abi.MATF_CUT;
+  // It is lit as SHADE_LIT is, with more to it.
+  if (shade === abi.SHADE_MADE) return abi.SHADE_LIT | ((flags & FLAGS) << 3) | MADE | (pattern & PATTERNS) << PATTERN_SHIFT;
   return (shade & 7) | ((shade >> 3) << HIGH_SHIFT) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
 }
 

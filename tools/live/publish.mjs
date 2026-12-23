@@ -3,7 +3,7 @@
 // With --edit it is the build that takes over when somebody changes things by hand: everything but
 // what only an agent uses.
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { toolEnv } from '../build.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 
-/** Drops the parts of exports.blood between `//+name` and `//-name`, for each of `names`. Marks of parts that stay go too. */
+/** Drops the parts of a Blood file between `//+name` and `//-name`, for each of `names`. Marks of parts that stay go too. */
 function without(source, names) {
   const open = [];
   const kept = [];
@@ -20,10 +20,10 @@ function without(source, names) {
     if (!way) {
       if (!open.some((n) => names.includes(n))) kept.push(line);
     } else if (way === '+' ? open.includes(name) : open.pop() !== name) {
-      throw new Error(`exports.blood has ${line.trim()} out of place.`);
+      throw new Error(`A file has ${line.trim()} out of place.`);
     } else if (way === '+') open.push(name);
   }
-  if (open.length) throw new Error(`exports.blood has //+${open[0]} without //-${open[0]}.`);
+  if (open.length) throw new Error(`A file has //+${open[0]} without //-${open[0]}.`);
   return kept.join('\n');
 }
 
@@ -41,6 +41,11 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), 
     writeFileSync(join(work, 'workspace.blood'), readFileSync(join(root, 'workspace.blood')));
     const exports = join(work, 'demos', name, 'exports.blood');
     writeFileSync(exports, (edit ? withoutAgent : withoutLive)(readFileSync(exports, 'utf8')));
+    for (const file of globSync('engine/live/*.blood', { cwd: work })) {
+      const path = join(work, file);
+      const source = readFileSync(path, 'utf8');
+      if (source.includes('//+agent')) writeFileSync(path, withoutAgent(source));
+    }
     mkdirSync(join(root, 'dist'), { recursive: true });
     execFileSync('blood', ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', resolve(out)], {
       cwd: work, env: toolEnv(), stdio: ['ignore', 'inherit', 'inherit'],

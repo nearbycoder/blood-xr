@@ -269,7 +269,7 @@ class App extends EventTarget {
     const { copyView, encode } = await pictures();
     if (this.x !== x) return;
     // The next frame, since this one may be gone from the canvas by now.
-    this.#shoot = () => { for (const take of waiting) take((how, type, quality) => encode(copyView(renderer, x, this.#canvas, how), type, quality)); };
+    this.#shoot = () => { for (const take of waiting) take((how, type, quality) => encode(copyView(renderer, x, this.#canvas, { ...how, draws: this.live?.ownDraws }), type, quality)); };
   }
 
   // `openSession` does this for the experience that opened the session.
@@ -304,6 +304,7 @@ class App extends EventTarget {
   #load(url, kind, id) {
     const key = `${kind} ${id}`;
     this.x.loads.set(key, url);
+    if (kind === abi.LOAD_FIGURE) return void this.live?.figures.wanted(url, id);
     if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
     const kept = this.#kept.get(key);
     if (kept?.url === url) {

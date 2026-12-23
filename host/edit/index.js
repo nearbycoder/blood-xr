@@ -14,6 +14,8 @@ const CALM = 30;
 const PROOF = 120;
 /** Milliseconds a page waits for the bigger build before it opens the world as it was made. */
 const PATIENCE = 15_000;
+/** Milliseconds of a frame that making models may take. */
+const BUILD_MS = 3;
 
 const NOTES = {
   large: 'That is more than this browser keeps for one world, so the last changes will be gone next time.',
@@ -233,6 +235,8 @@ export class Edit {
     if (!x?.changeable) return;
     const { out } = x;
     if (this.#proof && --this.#proof === 0) this.#store.proved();
+    // On a developer's page host/live does it.
+    if (out[abi.OUT_BUILDING] && !this.#app.live) this.#build(x);
     if (out[abi.OUT_EDITING] !== this.#news) {
       this.#news = out[abi.OUT_EDITING];
       this.press('');
@@ -244,6 +248,16 @@ export class Edit {
     if (Boolean(xr) !== this.#inside) {
       this.#inside = Boolean(xr);
       this.#show();
+    }
+  }
+
+  /** Makes models a little at a time, so that nobody in a headset feels it. */
+  #build(x) {
+    const from = performance.now();
+    try {
+      while (x.command('{"op":"work"}').includes('"building":true') && performance.now() - from < BUILD_MS);
+    } catch (error) {
+      if (!this.trapped(error)) throw error;
     }
   }
 

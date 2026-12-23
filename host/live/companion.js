@@ -385,10 +385,11 @@ export class Companion {
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
       ['Yes', say('Yes.')], ['No', say('No.')], ['Your worlds', () => { this.#page = 0; this.#worlds(); }],
+      ...(live.state.browser ? [[live.browse.open ? 'Close the browser' : 'Open the browser', () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); this.panel.tell({ list: null }); }]] : []),
       ...(live.state.agent.id ? [['Approve everything', () => {
         this.#asked = performance.now();
         live.setAsking(!live.state.agent.asks);
-      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: 'On. It never asks', chosen: true }],
+      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: live.state.agent.web ? 'On, but it asks after reading the web' : 'On. It never asks', chosen: true }],
       ['Show', () => this.#levels(), { about: LEVELS.find(([level]) => level === live.log.level)[1] }],
       ['New conversation', () => { live.renew(); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
     ];

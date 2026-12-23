@@ -28,6 +28,10 @@ export const KEY_MORPH = 1024;
 export const KEY_CUT = 2048;
 /** Rounds edges by a radius in metres, see `MATF_ROUND`. */
 export const KEY_ROUND = 65536;
+/** `SHADE_MADE`, which is `SHADE_LIT` with more to it, and above this bit the pattern it draws. */
+export const KEY_MADE = 1 << 19;
+export const PATTERN_SHIFT = 20;
+export const PATTERNS = 31;
 
 /** Uniform block binding points. */
 export const BLOCK_VIEWS = 0;
@@ -89,6 +93,9 @@ out mediump vec3 v_normal;
 #endif
 #ifdef NEEDS_UV
 out highp vec2 v_uv;
+#if SHADE == WORN
+out mediump vec3 v_light;
+#endif
 #endif
 #ifdef SURFACE
 ${SURFACE_OUT}
@@ -100,6 +107,10 @@ flat out highp float v_clock;
 #endif
 #ifdef CUT
 out highp float v_past;
+#endif
+#ifdef MADE
+out highp vec4 v_made;     // a place on the model in metres, and how much light reaches it
+out mediump vec4 v_facing; // where it faces there, and the axis of the grain
 #endif
 #ifdef GORE
 ${GORE_VERTEX_OUT}
@@ -144,6 +155,10 @@ void main() {
   v_skin = a_pos * i_scale.xyz * m_params.y;
   v_clock = i_scale.w;
 #endif
+#ifdef MADE
+  v_made = vec4(a_pos, a_uv.x);
+  v_facing = vec4(a_normal.xyz, a_uv.y);
+#endif
 #if SHADE == GLOW
   v_color.rgb *= m_emissive.rgb * (1.0 + i_scale.w);
 #endif
@@ -179,6 +194,11 @@ void main() {
   v_uv = (vec2(cell & 15, cell >> 4) + vec2(a_uv.x, 1.0 - a_uv.y)) / 16.0;
 #elif SHADE == GRID
   v_uv = world.xz / m_params.x;
+#elif SHADE == WORN
+  highp uint rgb = uint(a_uv.x);
+  vec3 light = vec3(uvec3(rgb, rgb >> 8, rgb >> 16) & 255u) / 127.5;
+  v_light = light * light;
+  v_uv = vec2(floor(a_uv.y / 256.0), mod(a_uv.y, 256.0)) / 255.0;
 #elif defined(NEEDS_UV)
   v_uv = a_uv;
 #endif
@@ -218,6 +238,9 @@ in mediump vec3 v_normal;
 #endif
 #ifdef NEEDS_UV
 in highp vec2 v_uv;
+#if SHADE == WORN
+in mediump vec3 v_light;
+#endif
 #endif
 #if SHADE == WET
 in highp vec3 v_skin;
@@ -225,6 +248,10 @@ flat in highp float v_clock;
 #endif
 #ifdef CUT
 in highp float v_past;
+#endif
+#ifdef MADE
+in highp vec4 v_made;
+in mediump vec4 v_facing;
 #endif
 #ifdef TEXTURED
 uniform mediump sampler2D u_texture;
@@ -315,6 +342,171 @@ vec3 lit(vec3 base, vec3 n, vec3 v) {
 }
 #endif
 
+#ifdef MADE
+float hash(highp vec3 p) {
+  highp vec3 q = fract(p * 0.1031);
+  q += dot(q, q.zyx + 31.32);
+  return float(fract((q.x + q.y) * q.z));
+}
+// Smooth noise from 0 to 1, one bump to a unit.
+float noise(highp vec3 p) {
+  highp vec3 i = floor(p);
+  vec3 t = vec3(p - i);
+  vec3 f = t * t * (3.0 - 2.0 * t);
+  return mix(
+    mix(mix(hash(i), hash(i + vec3(1, 0, 0)), f.x), mix(hash(i + vec3(0, 1, 0)), hash(i + vec3(1, 1, 0)), f.x), f.y),
+    mix(mix(hash(i + vec3(0, 0, 1)), hash(i + vec3(1, 0, 1)), f.x), mix(hash(i + vec3(0, 1, 1)), hash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+// How much of the second colour there is, how high the surface stands, how much rougher it is, and how
+// bright this brick, board or tile is among the others. p is in units of the pattern, along its grain.
+vec4 pattern(highp vec3 p, highp vec2 uv, highp float px) {
+  vec4 o = vec4(0.0, 0.0, 0.0, 1.0);
+  // What is smaller than a pixel would only sparkle.
+  float near = float(1.0 - smoothstep(0.25, 0.7, px));
+#if PATTERN == 1
+    float a = noise(vec3((p.x + p.z) * 60.0, p.y * 0.6, (p.x - p.z) * 60.0));
+    o = vec4(a * 0.6 * float(1.0 - smoothstep(0.01, 0.04, px)), 0.0, (a - 0.5) * 0.25, 1.0);
+#elif PATTERN == 2
+    highp vec3 q = vec3(p.x, p.y * 0.12, p.z);
+    highp float d = length(q.xz + vec2(0.31, 0.17)) * 5.0 + float(noise(q * 2.3)) * 2.6;
+    float ring = float(fract(d));
+    float fibre = noise(vec3(p.x * 34.0, p.y * 1.3, p.z * 34.0));
+    float fine = float(1.0 - smoothstep(0.02, 0.05, px));
+    o = vec4(ring * ring * (1.0 - smoothstep(0.86, 1.0, ring)) * 0.85 + (fibre - 0.4) * 0.5 * fine, -fibre * 0.02 * fine, 0.08 * ring, 1.0);
+#elif PATTERN == 3
+    float a = noise(p * 2.1);
+    float b = noise(p * 6.3 + 3.7);
+    float c = noise(p * 19.0);
+    float far = float(1.0 - smoothstep(0.03, 0.08, px));
+    o = vec4(clamp(a * 0.7 + b * 0.5 + (c - 0.5) * 0.4 * far - 0.25, 0.0, 1.0), (b * 0.05 + c * 0.025 * far) * near, 0.0, 1.0);
+#elif PATTERN == 4
+    highp float warp = float(noise(p * 1.7)) * 2.2;
+    float a = 1.0 - abs(2.0 * noise(p * 1.3 + warp) - 1.0);
+    float b = 1.0 - abs(2.0 * noise(p * 3.9 - warp) - 1.0);
+    o = vec4(clamp(pow(a, 9.0) + pow(b, 12.0) * 0.45 + 0.12 * a, 0.0, 1.0), 0.0, 0.0, 1.0);
+#elif PATTERN == 5
+    highp vec2 q = vec2(uv.x, uv.y * 2.9);
+    highp float row = floor(q.y);
+    q.x += 0.5 * fract(row * 0.5) * 2.0;
+    highp vec2 e = 0.5 - abs(fract(q) - 0.5);
+    float joint = float(1.0 - smoothstep(0.018, 0.04 + px, min(e.x, e.y * 0.36)));
+    float one = hash(vec3(floor(q.x), row, 3.0));
+    float grit = noise(p * 26.0) * near;
+    o = vec4(joint * (1.0 - smoothstep(0.3, 0.9, float(px))), (1.0 - joint) * 0.05 + grit * 0.012, 0.0, 0.7 + 0.5 * one + 0.12 * grit);
+#elif PATTERN == 6
+    highp vec2 q = vec2(uv.x, uv.y * 1.35);
+    highp float row = floor(q.y);
+    q.x += 0.5 * fract(row * 0.5) * 2.0;
+    highp vec2 f = fract(q);
+    // Each hangs over the one below, with a round lower edge.
+    highp float low = 0.24 * (1.0 - sqrt(max(1.0 - 4.0 * (f.x - 0.5) * (f.x - 0.5), 0.0)));
+    float edge = float(smoothstep(low, low + 0.1 + px, f.y));
+    float gap = float(smoothstep(0.0, 0.05 + px, 0.5 - abs(f.x - 0.5)));
+    float one = hash(vec3(floor(q.x), row, 7.0));
+    o = vec4((1.0 - edge * gap) * near, (edge * gap * (1.0 - float(f.y) * 0.6)) * 0.09 * near, 0.0, 0.72 + 0.45 * one - 0.18 * float(f.y) * near);
+#elif PATTERN == 7
+    highp float board = floor(uv.x);
+    highp float f = fract(uv.x);
+    float one = hash(vec3(board, 5.0, 2.0));
+    highp float run = uv.y * 0.14 + float(one) * 7.0;
+    float joint = float(1.0 - smoothstep(0.012, 0.03 + px, min(0.5 - abs(f - 0.5), (0.5 - abs(fract(run) - 0.5)) * 7.0)));
+    float fibre = noise(vec3(uv.x * 16.0, uv.y * 0.9 + float(one) * 40.0, 1.0)) * near;
+    o = vec4(clamp(joint + (fibre - 0.45) * 0.6, 0.0, 1.0), (1.0 - joint) * 0.04 - fibre * 0.008, 0.0, 0.75 + 0.4 * hash(vec3(board, floor(run), 9.0)));
+#elif PATTERN == 8
+    float a = smoothstep(0.0, 0.32, abs(2.0 * noise(p) - 1.0)) * smoothstep(0.0, 0.3, abs(2.0 * noise(p * 1.3 + 7.1) - 1.0));
+    float big = noise(p * 0.06);
+    o = vec4((1.0 - a) * 0.8 * near + 0.35 * big, a * 0.16 * near, (1.0 - a) * 0.2 * near, 1.0);
+#elif PATTERN == 9
+    highp vec2 q = uv * 3.14159;
+    float a = float(abs(sin(q.x)) * abs(cos(q.y * 0.5)) + abs(sin(q.y)) * abs(cos(q.x * 0.5))) * 0.7;
+    float big = noise(p * 0.05);
+    o = vec4(((1.0 - a) * near + big * 0.5) * 0.8, a * 0.25 * near, 0.0, 1.0);
+#elif PATTERN == 10
+    highp vec2 q = vec2(uv.x, uv.y * 1.6);
+    highp float row = floor(q.y);
+    q.x += 0.5 * fract(row * 0.5) * 2.0;
+    highp vec2 f = fract(q) - vec2(0.5, 0.0);
+    float d = float(length(f * vec2(1.0, 0.62)));
+    float rim = smoothstep(0.34, 0.52, d) * near;
+    float one = hash(vec3(floor(q.x), row, 4.0));
+    o = vec4(rim, (1.0 - d * 1.5) * 0.22 * near, rim * 0.3, 0.8 + 0.35 * one);
+#elif PATTERN == 11
+    float a = noise(vec3(p.x * 2.2, p.y * 0.28, p.z * 2.2));
+    float b = noise(vec3(p.x * 0.5, p.y * 0.12, p.z * 0.5));
+    o = vec4(clamp(1.35 - a * 1.6 * near - b * 0.5, 0.0, 1.0), a * 0.3 * near, 0.0, 0.8 + 0.4 * b);
+#elif PATTERN == 12
+    float a = noise(p * 1.1) * 0.6 + noise(p * 4.3 + 2.0) * 0.3 + noise(p * 17.0) * 0.18;
+    float bare = smoothstep(0.5, 0.64, a);
+    o = vec4(bare, bare * -0.01, bare * 0.4, 0.85 + 0.3 * a);
+#elif PATTERN == 13
+    highp vec2 q = uv * 2.0;
+    highp float over = floor(fract((floor(q.x) + floor(q.y)) * 0.25) * 2.0);
+    highp vec2 f = fract(q);
+    float a = float(mix(sin(f.x * 3.14159), sin(f.y * 3.14159), over));
+    o = vec4(a * near * float(0.3 + 0.7 * over), 0.0, 0.0, 1.0);
+#elif PATTERN == 14
+    highp vec2 e = 0.5 - abs(fract(uv) - 0.5);
+    float joint = float(1.0 - smoothstep(0.012, 0.03 + px, min(e.x, e.y)));
+    float one = hash(vec3(floor(uv), 1.0));
+    o = vec4(joint * near, (1.0 - joint) * 0.03 * near, joint * 0.5, 0.88 + 0.2 * one);
+#elif PATTERN == 15
+    highp vec2 q = abs(fract(vec2(uv.x + uv.y, uv.x - uv.y)) - 0.5);
+    float wire = float(smoothstep(0.32 - px, 0.4 + px, max(q.x, q.y)));
+    o = vec4(mix(0.35, wire, near), wire * 0.2 * near, 0.0, mix(0.3, 1.0, mix(0.5, wire, near)));
+#endif
+  return o;
+}
+// What a smooth surface mirrors: the sky, a darker world under it, and one long soft light overhead,
+// which draws the highlights that show how a surface bends.
+vec3 around(vec3 r, float rough) {
+  float soft = 0.12 + rough;
+  vec3 up = sky(r.y, rough);
+  float dusk = 1.0 - 0.45 * (1.0 - rough) * smoothstep(0.05, -0.12, r.y) * smoothstep(-0.9, -0.1, r.y);
+  float y = max(r.y, 0.04);
+  float strip = smoothstep(0.42 + soft, 0.42 - soft, abs(r.x + 0.35 * y) / y) * smoothstep(1.5 + soft, 1.5 - soft, abs(r.z) / y) * smoothstep(0.1, 0.4, r.y);
+  return up * dusk + e_above.rgb * strip * 2.2 / (1.0 + 5.0 * rough);
+}
+float glint(vec3 n, vec3 h, float lh, float a) {
+  vec3 nxh = cross(n, h);
+  float nh = max(dot(n, h), 0.0);
+  float d = a / (dot(nxh, nxh) + nh * nh * a * a);
+  return min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+}
+vec3 made_lit(vec3 base, vec3 n, vec3 flat_n, vec3 v, float rough, float metal, float coat, float open) {
+  vec3 f0 = mix(vec3(0.04), base, metal);
+  vec3 diffuse = base * (1.0 - metal);
+  float nv = clamp(dot(n, v), 0.0, 1.0);
+  highp vec3 dx = dFdx(vec3(n));
+  highp vec3 dy = dFdy(vec3(n));
+  float turning = float(min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18));
+  float a = sqrt(min(rough * rough * rough * rough + turning, 1.0));
+  vec3 l = e_sun.xyz;
+  vec3 h = normalize(l + v);
+  float lh = max(dot(l, h), 0.0);
+  // Deep inside, the sun has no way in either.
+  float sun = smoothstep(0.08, 0.5, open);
+  vec3 c = (diffuse + f0 * glint(n, h, lh, a)) * e_sun_color.rgb * max(dot(n, l), 0.0) * sun;
+  // Light goes round between bright surfaces, so they darken less.
+  vec3 reach = vec3(open) / (1.0 - (1.0 - open) * diffuse * 0.8);
+  c += diffuse * mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) * reach;
+  float shine = clamp(pow(nv + open, exp2(-14.0 * rough - 1.0)) - 1.0 + open, 0.0, 1.0);
+  vec3 m = 2.0 * dot(n, v) * n - v;
+  vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+  float k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  vec3 mirror = mix(around(m, rough), mix(e_below.rgb, e_above.rgb, m.y * 0.5 + 0.5), rough * rough);
+  c += mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k)) * shine;
+  if (coat > 0.0) {
+    float cv = clamp(dot(flat_n, v), 0.0, 1.0);
+    float e = 1.0 - cv;
+    float f = coat * (0.04 + 0.96 * e * e * e * e * e);
+    vec3 q = 2.0 * dot(flat_n, v) * flat_n - v;
+    c = c * (1.0 - f) + around(q, 0.06) * f * clamp(cv + open * 2.0 - 1.0, 0.0, 1.0)
+      + e_sun_color.rgb * glint(flat_n, h, lh, sqrt(0.0004 + turning)) * 0.04 * coat * max(dot(flat_n, l), 0.0) * sun;
+  }
+  return c;
+}
+#endif
+
 #if SHADE == WET
 // A smooth, endless relief: which way it rises, and in w how high it is, from about -1.5 to 1.5.
 highp vec4 relief(highp vec3 p) {
@@ -356,7 +548,9 @@ void main() {
 #endif
 #endif
 
-#if SHADE == STONE
+#if SHADE == WORN
+  c = worn(c, v_light, v_uv, v_local, v_world, n, v);
+#elif SHADE == STONE
 #ifdef TEXTURED
   c = stone(c, unfold_light(texture(u_texture, v_uv).rgb), n, v);
 #else
@@ -410,6 +604,41 @@ void main() {
     c = m_emissive.rgb;
   }
   c = lit(c, n, v);
+#elif defined(MADE) && PATTERN == 16
+  // The shadow under a model: nothing but how much light is missing.
+  alpha *= 1.0 - v_made.w;
+#elif defined(MADE)
+  float rough = m_info.w;
+  vec3 bumped = n;
+#if PATTERN > 0
+  // Along the grain is y from here on. Bricks and tiles lie level whichever way a part is longest.
+  highp vec3 p = v_made.xyz;
+  vec3 f = abs(v_facing.xyz);
+#if PATTERN != 5 && PATTERN != 6 && PATTERN != 14 && PATTERN != 15
+  if (v_facing.w > 1.5) { p = p.xzy; f = f.xzy; } else if (v_facing.w > 0.5) { p = p.yxz; f = f.yxz; }
+#endif
+  highp vec2 uv = f.y > max(f.x, f.z) ? (f.x > f.z ? p.zx : p.xz) : f.x > f.z ? p.zy : p.xy;
+  highp vec3 across = fwidth(p) / m_params.z;
+  vec4 o = pattern(p / m_params.z, uv / m_params.z, max(across.x, max(across.y, across.z)));
+  c = mix(c, m_emissive.rgb * (v_color.rgb / max(m_color.rgb, vec3(0.001))), clamp(o.x, 0.0, 1.0) * m_params.w) * mix(1.0, o.w, m_params.w);
+  rough = clamp(rough + o.z * m_params.w, 0.1, 1.0);
+  // The slope of the relief, from how it changes between this pixel and the next.
+  highp vec3 sx = dFdx(v_view), sy = dFdy(v_view);
+  highp vec3 r1 = cross(sy, n), r2 = cross(n, sx);
+  highp float det = dot(sx, r1);
+  // A model that was made smaller keeps its pattern, whose relief shrinks with it.
+  highp float shrunk = (length(sx) + length(sy)) / max(length(dFdx(p)) + length(dFdy(p)), 1e-9);
+  highp float rise = o.y * m_params.z * m_params.w * shrunk;
+  highp vec3 slope = (dFdx(rise) * r1 + dFdy(rise) * r2) * sign(det);
+  highp float size = abs(det);
+  bumped = normalize(n + vec3(clamp(slope / max(size, 1e-12), -1.2, 1.2)));
+#endif
+  c = made_lit(c, bumped, n, v, rough, m_emissive.w, m_params.x, v_made.w);
+#ifdef BLEND
+  // Glass shows more of what it mirrors, and less of what is behind, towards its edges.
+  float rim = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+  alpha = mix(alpha, 1.0, rim * rim * rim * 0.85);
+#endif
 #elif SHADE == LIT
   c = lit(c, n, v) + m_emissive.rgb;
 #elif SHADE == WET
@@ -446,6 +675,10 @@ void main() {
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
 #else
   c += m_emissive.rgb;
+#if SHADE == UNLIT && defined(TEXTURED)
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  c = mix(c, c / (max(1.0 - c, 0.015) * e_sun.w), m_params.x);
+#endif
 #endif
 #endif
 
@@ -489,7 +722,7 @@ void main() {
 export function normalizeKey(key) {
   const shade = shadeOf(key);
   if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
-  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN) key &= ~KEY_TWO_SIDED;
+  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN && shade !== abi.SHADE_WORN) key &= ~KEY_TWO_SIDED;
   if (shade !== abi.SHADE_LIT) key &= ~KEY_CUT;
   if (key & KEY_CUT) key &= ~KEY_TWO_SIDED;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
@@ -500,12 +733,14 @@ export function normalizeKey(key) {
 
 export function programSource(key) {
   const shade = shadeOf(key);
-  const gore = shade >= abi.SHADE_FLESH;
+  const gore = shade >= abi.SHADE_FLESH && shade <= abi.SHADE_BLOOD;
   const on = (bit) => (key & bit) !== 0;
   const multiview = on(KEY_MULTIVIEW);
   const head = ['#version 300 es'];
   if (multiview) head.push('#extension GL_OVR_multiview2 : require');
+  const made = on(KEY_MADE);
   const defines = [
+    `#define WORN ${abi.SHADE_WORN}`,
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
@@ -519,7 +754,7 @@ export function programSource(key) {
   const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || shade === abi.SHADE_LIQUID || gore;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_WORN || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_TUBE)) defines.push('#define TUBE');
@@ -529,6 +764,7 @@ export function programSource(key) {
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
   if (on(KEY_ROUND)) defines.push('#define ROUND');
+  if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
   const top = [...head, ...defines].join('\n');
   const views = multiview
     ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'
