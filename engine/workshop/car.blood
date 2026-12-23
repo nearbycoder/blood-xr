@@ -1,98 +1,363 @@
+/// The car: a two-door coupé made of sheets, as a real one is. The sides, nose and tail are one
+/// welded shell. Doors, bonnet, boot and bumpers are sheets of their own, cut from the same curves.
 namespace bxr.workshop
 
 fn start() -> math.Vec3 { v(0.0,FLOOR,-5.03) }
 fn turn() -> math.Quat { ry(-0.72) }
 
-fn car(mut w: bxr.World, mut s: Shop,mut phys: bxr.phys.Physics, wheel: [bxr.model.Fixed]) -> (Group,Wreck) {
+const AXLES: [f32;2] = [-1.42f32,1.4]
+const HUB: f32 = 0.379
+const ARCH: f32 = 0.435
+const SILL: f32 = 0.285
+/// Where the shell's sides end and the nose and the tail begin.
+const END: f32 = 2.12
+/// Half the width between the wings, where bonnet and boot lie.
+const DECK: f32 = 0.745
+/// Points in the outline of a side, from the sill over the shoulder to the deck.
+const ROWS: u64 = 11
+
+fn ease(x: f32) -> f32 { let t=std.f32.clamp(x,0.0,1.0); t*t*(3.0-2.0*t) }
+fn swell(d: f32) -> f32 { std.f32.exp(-d*d*5.7) }
+
+fn half_width(z: f32) -> f32 {
+    0.93-0.085*ease((z-1.3)/0.9)-0.05*ease((-z-1.5)/0.7)+0.022*swell(z-1.4)+0.030*swell(z+1.42)
+}
+fn belt(z: f32) -> f32 { 0.955-0.07*ease((z-0.9)/1.3)+0.022*swell(z+1.2)-0.02*ease((-z-1.6)/0.6) }
+
+/// The lower edge of a side, which goes up round the wheels.
+fn hem(z: f32) -> f32 {
+    for c in AXLES {
+        let d=z-c
+        if d.abs()<ARCH { return HUB+std.f32.sqrt(ARCH*ARCH-d*d) }
+    }
+    SILL
+}
+
+/// How far out a side is at a height, under its shoulder.
+fn flank(z: f32,y: f32) -> f32 {
+    let h=std.f32.clamp((y-SILL)/(belt(z)-0.075-SILL),0.0,1.0)
+    half_width(z)-0.07*(1.0-h)*(1.0-h)-0.02*h*h
+}
+
+fn outline(z: f32,k: u64,side: f32) -> math.Vec3 {
+    let top=belt(z)-0.075
+    if k<=6 {
+        let low=hem(z)
+        let y=low+(top-low)*k.to_f32()/6.0
+        return v(side*flank(z,y),y,z)
+    }
+    if k<=9 {
+        let (sn,cs)=std.f32.sin_cos((k-6).to_f32()*0.5236)
+        return v(side*(half_width(z)-0.09+0.07*cs),top+0.07*sn,z)
+    }
+    v(side*DECK,deck(DECK,z),z)
+}
+
+/// The top of the car without its cabin: bonnet, scuttle and boot, with a power bulge.
+fn deck(x: f32,z: f32) -> f32 {
+    let t=x/DECK
+    let bulge=(1.0-ease((x.abs()-0.17)/0.13))*ease((z-1.02)/0.16)*(1.0-ease((z-1.65)/0.3))
+    belt(z)+0.035*(1.0-t*t)+0.034*bulge
+}
+
+/// A grid of points as a surface that faces `out`.
+fn sheet(n: u64,m: u64,out: math.Vec3,at: |u64,u64| -> math.Vec3) -> bxr.geo.Mesh {
+    let mesh=bxr.geo.Mesh.new()
+    for i in 0..n { for j in 0..m { let _=mesh.vertex(at(i,j),math.Vec3.Y,0.0,0.0) } }
+    let lean: f32=0.0
+    for i in 0..n-1 { for j in 0..m-1 {
+        let a=i*m+j
+        let u=mesh.position(a+m+1).sub(mesh.position(a))
+        lean+=u.cross(mesh.position(a+1).sub(mesh.position(a+m))).dot(out)
+    } }
+    for i in 0..n-1 { for j in 0..m-1 {
+        let a=(i*m+j).to_u32()
+        let b=a+m.to_u32()
+        if lean>0.0 {
+            mesh.triangle(a,b,b+1)
+            mesh.triangle(a,b+1,a+1)
+        } else {
+            mesh.triangle(a,b+1,b)
+            mesh.triangle(a,a+1,b+1)
+        }
+    } }
+    mesh.recompute_normals(0.8)
+    mesh
+}
+
+/// Where along the car a side has its points: closer round a wheel, so that its arch is round.
+fn stations(from: f32,to: f32) -> Vec<f32> {
+    let keys: Vec<f32> = [from]
+    for c in AXLES {
+        if c<from || c>to { continue }
+        keys.push(c-ARCH-0.002)
+        for i in 0..17u64 { keys.push(c-ARCH*0.9999*std.f32.cos(i.to_f32()*std.f32.PI/16.0)) }
+        keys.push(c+ARCH+0.002)
+    }
+    keys.push(to)
+    let all: Vec<f32> = [from]
+    for i in 1..keys.len() {
+        let a=keys[i-1]
+        let gap=keys[i]-a
+        let n=std.f32.ceil(gap/0.085).to_u64()
+        for j in 1..=n { all.push(a+gap*j.to_f32()/n.to_f32()) }
+    }
+    all
+}
+
+fn mix(a: math.Vec3,b: math.Vec3,t: f32) -> math.Vec3 { a.lerp(b,t) }
+
+/// The nose or the tail. Its edges are the outline of the sides, and the nose is open for the grille.
+fn face(end: f32) -> bxr.geo.Mesh {
+    let z=END*end
+    let bow: f32=if end>0.0 { 0.11 } else { 0.07 }
+    let heights=[0.285f32,0.36,0.45,0.545,0.565,0.66,0.755,0.775]
+    let m=sheet(25,13,v(0.0,0.0,end)) { i,j =>
+        let t=i.to_f32()/12.0-1.0
+        let curve=bow*(1.0-t*t)
+        if j<8 { return v(t*flank(z,heights[j]),heights[j],z+end*curve) }
+        if j<12 {
+            let p=outline(z,j-2,1.0)
+            let back=0.07*(1.0-std.f32.cos((j-8).to_f32()*0.5236))
+            return v(t*p.x,p.y+(deck(t*DECK,z)-belt(z))*(j-8).to_f32()/3.0,z+end*(curve-back*(1.0-t*t)))
+        }
+        v(t*DECK,deck(t*DECK,2.06*end),2.06*end)
+    }
+    if end>0.0 {
+        let kept: Vec<u32> = []
+        for t in 0..m.indices.len()/6 {
+            let i=t/12
+            let j=t%12
+            if j>=4 && j<6 && i>=2 && i<22 { continue }
+            for k in 0..6u64 { kept.push(m.indices[t*6+k]) }
+        }
+        m.indices=kept
+    }
+    m
+}
+
+/// A flat-topped lid over the deck, about its own middle.
+fn lid(from: f32,to: f32,mount: math.Vec3) -> bxr.geo.Mesh {
+    let n: u64=19
+    let m=sheet(25,n,math.Vec3.Y) { i,j =>
+        let x=(i.to_f32()/12.0-1.0)*(DECK-0.006)
+        let z=from+(to-from)*j.to_f32()/(n-1).to_f32()
+        // Its edges fold down.
+        let rim=if i==0 || i==24 || j==0 || j==n-1 { 0.016 } else { 0.0 }
+        v(x,deck(x,z)+0.004-rim,z).sub(mount)
+    }
+    m
+}
+
+fn bumper(end: f32) -> bxr.geo.Mesh {
+    sheet(33,9,v(0.0,0.0,end)) { i,j =>
+        let t=i.to_f32()/16.0-1.0
+        let wrap=std.f32.max(t.abs()-0.78,0.0)
+        let (sn,cs)=std.f32.sin_cos((j.to_f32()/4.0-1.0)*1.75)
+        v(t*0.955,0.078*sn,end*((if end>0.0 { 0.11 } else { 0.07 })*(1.0-t*t)-wrap*wrap*5.2+0.052*cs))
+    }
+}
+
+fn door_mount(side: f32) -> math.Vec3 { v(side*0.9,0.60,0.15) }
+fn door(side: f32) -> bxr.geo.Mesh {
+    let mount=door_mount(side)
+    let m=sheet(19,ROWS,v(side,0.0,0.0)) { i,k => outline(-0.544+i.to_f32()*0.0771,k,side).sub(mount) }
+    // The inner skin, with an armrest, and the handle outside.
+    m.append(bxr.geo.rounded_box(v(0.035,0.53,1.33),0.012,1),math.Transform.from_translation(v(-side*0.085,-0.02,0.0)))
+    m.append(bxr.geo.rounded_box(v(0.07,0.06,0.5),0.02,1),math.Transform.from_translation(v(-side*0.13,0.05,-0.1)))
+    m.append(bxr.geo.rounded_box(v(0.03,0.03,0.17),0.01,1),math.Transform.from_translation(v(side*0.030,0.19,-0.55)))
+    m
+}
+
+const GLASS_FOOT: f32 = 0.90
+const GLASS_TOP: f32 = 0.22
+const TAIL_FOOT: f32 = -1.33
+const TAIL_TOP: f32 = -0.72
+
+fn roof_height(x: f32) -> f32 { 1.405+0.04*(1.0-x*x/0.36) }
+
+/// The panes: the windscreen, the rear window, then the left and the right.
+fn pane(k: u64) -> bxr.geo.Mesh {
+    if k<2 {
+        let end: f32=if k==0 { 1.0 } else { -1.0 }
+        let foot=if k==0 { GLASS_FOOT } else { TAIL_FOOT }
+        let top=if k==0 { GLASS_TOP } else { TAIL_TOP }
+        return sheet(13,7,v(0.0,0.5,end)) { i,j =>
+            let t=i.to_f32()/6.0-1.0
+            let u=j.to_f32()/6.0
+            let bow=end*0.05*(1.0-t*t)
+            let low=v(t*0.70,deck(t*0.70,foot),foot+bow)
+            mix(low,v(t*0.59,roof_height(t*0.59)-0.006,top+bow),u)
+        }
+    }
+    let side=SIDES[k-2]
+    sheet(15,6,v(side,0.0,0.0)) { i,j =>
+        let t=i.to_f32()/14.0
+        mix(v(side*0.735,0.955,0.84-1.86*t),v(side*0.605,1.395,0.21-0.74*t),j.to_f32()/5.0)
+    }
+}
+
+fn shell() -> bxr.geo.Mesh {
+    let m=bxr.geo.Mesh.new()
+    for side in SIDES {
+        for part in 0..2u64 {
+            let zs=if part==0 { stations(-END,-0.555) } else { stations(0.855,END) }
+            m.append(sheet(zs.len(),ROWS,v(side,0.0,0.0)) { i,k => outline(zs[i],k,side) })
+            // The metal turns in at its lower edge, so that it isn't paper round a wheel.
+            m.append(sheet(zs.len(),2,v(0.0,-1.0,0.0)) { i,k =>
+                let p=outline(zs[i],0,side)
+                v(p.x-side*0.07*k.to_f32(),p.y,p.z)
+            })
+        }
+        m.append(bxr.geo.tube([v(side*0.722,0.95,0.925),v(side*0.665,1.18,0.565),v(side*0.606,1.40,0.225)],0.027,8))
+        // The broad pillar behind the rear side window.
+        m.append(sheet(5,8,v(side,0.0,0.0)) { i,j =>
+            let t=i.to_f32()/4.0
+            mix(v(side*(0.742-0.035*t*t),0.945,-1.0-0.35*t),v(side*(0.61-0.02*t*t),1.402,-0.51-0.225*t),j.to_f32()/7.0)
+        })
+        // A mirror on its stalk.
+        m.append(bxr.geo.tube([v(side*0.80,0.945,0.80),v(side*0.90,1.0,0.79)],0.014,6))
+        m.append(bxr.geo.rounded_box(v(0.17,0.105,0.075),0.03,2),math.Transform.from_translation(v(side*0.945,1.035,0.785)))
+    }
+    m.append(face(1.0))
+    m.append(face(-1.0))
+    // Roof, scuttle and the shelf behind the rear window.
+    m.append(sheet(15,13,math.Vec3.Y) { i,j =>
+        let t=i.to_f32()/7.0-1.0
+        let bow=0.05*(1.0-t*t)
+        let u=j.to_f32()/12.0
+        let z=(GLASS_TOP+bow)*(1.0-u)+(TAIL_TOP-bow)*u
+        v(t*0.612,roof_height(t*0.6)+0.05*u*(1.0-u)-(if i==0 || i==14 { 0.014 } else { 0.0 }),z)
+    })
+    for (from,to) in [(0.845f32,0.954f32),(-1.415,-1.27)] {
+        m.append(sheet(13,3,math.Vec3.Y) { i,j =>
+            let x=(i.to_f32()/6.0-1.0)*DECK
+            let z=from+(to-from)*j.to_f32()*0.5
+            v(x,deck(x,z)-0.004,z)
+        })
+    }
+    m.recompute_normals(0.8)
+    m
+}
+
+/// What is fixed to the skin and buckles with it: grille, lamps, brightwork.
+fn trim() -> Batch {
     let b=batch()
-    b.box(BLACK,v(0.0,0.46,0.0),v(1.48,0.48,4.3),0.12)
-    b.box(BLACK,v(0.0,0.731,0.0),v(1.86,0.32,4.34),0.13)
-    b.box(RED,v(0.0,0.973,-1.69),v(1.86,0.14,0.96),0.062)
-    b.box(RED,v(0.0,1.574,-0.21),v(1.62,0.116,1.67),0.053)
-    b.box(GLASS,v(0.0,1.27,0.887),v(1.55,0.796,0.044),0.019,rx(-0.845))
-    b.box(GLASS,v(0.0,1.27,-1.228),v(1.55,0.68,0.046),0.018,rx(0.64))
-    for x in SIDES {
-        for i in 0..7u64 {
-            b.box(BLACK,v(x*0.53,1.04,1.311+i.to_f32()*0.039),v(0.324,0.017,0.022))
-        }
-        b.box(RED,v(x*0.685,1.022,1.606),v(0.061,0.043,1.04),0.021)
+    b.box(BLACK,v(0.0,0.66,2.075),v(1.56,0.25,0.05),0.0)
+    for i in 0..8u64 {
+        let y=0.578+i.to_f32()*0.0235
+        let bar: Vec<math.Vec3> = []
+        for j in 0..9u64 { let t=j.to_f32()/4.0-1.0; bar.push(v(t*0.37,y,2.195-0.03*t*t)) }
+        b.add(CHROME,bxr.geo.tube(bar,0.0045,6),O)
     }
-    b.box(BLACK,v(0.0,0.97,0.538),v(1.68,0.13,0.328),0.04)
+    for y in [0.563f32,0.757] {
+        let rim: Vec<math.Vec3> = []
+        for j in 0..17u64 { let t=(j.to_f32()/8.0-1.0)*0.835; rim.push(v(t*flank(END,y),y,2.123+0.11*(1.0-t*t))) }
+        b.add(CHROME,bxr.geo.tube(rim,0.009,8),O)
+    }
+    b.box(RED,v(0.0,0.66,2.205),v(0.10,0.06,0.02),0.008)
     for side in SIDES {
-        b.box(HIDE,v(side*0.405,1.059,-0.19),v(0.533,0.642,0.185),0.085,rx(-0.125))
-        b.box(BLACK,v(side*0.405,1.338,-0.22),v(0.366,0.201,0.17),0.065)
-    }
-    b.box(BLACK,v(0.0,0.67,2.175),v(1.88,0.418,0.085),0.037)
-    for i in 0..15u64 {
-        b.box(STEEL,v(-0.483+i.to_f32()*0.069,0.673,2.223),v(0.032,0.275,0.042))
-    }
-    for y in [0.51f32,0.834] { b.box(CHROME,v(0.0,y,2.225),v(1.83,0.024,0.043),0.01) }
-    b.box(CHROME,v(0.0,0.36,2.228),v(2.04,0.185,0.16),0.044)
-    b.box(BLACK,v(0.0,0.36,2.32),v(0.49,0.155,0.035),0.01)
-    b.box(CHROME,v(0.0,0.41,-2.18),v(1.94,0.14,0.16),0.04)
-    for side in SIDES {
-        let x=side*0.916
-        for z in [-1.42f32,1.4] {
-            for sheet in wheel {
-                let k = if sheet.look == "rubber" { BLACK } else { STEEL }
-                b.add(k,sheet.mesh,v(x*0.982,0.379,z),rz(-side*1.5708))
-            }
-            let arch: Vec<math.Vec3> = []
-            for j in 0..19u64 {
-                let a=j.to_f32()*0.17453
-                arch.push(v(side*0.996,0.365+0.442*std.f32.sin(a),z+0.472*std.f32.cos(a)))
-            }
-            b.add(RED,bxr.geo.tube(arch,0.046,8),O)
-            b.box(RED,v(x,0.858,z),v(0.172,0.196,1.33),0.071)
-            for end in SIDES { b.box(RED,v(x,0.559,z+end*0.592),v(0.13,0.521,0.246),0.059) }
-        }
         for i in 0..2u64 {
-            let z=if i==0 { -0.53 } else { 0.405 }
-            if i==0 {
-                b.box(RED,v(x,0.618,z),v(0.117,0.644,0.907),0.042)
-                b.box(CHROME,v(x*1.078,0.848,z-0.264),v(0.046,0.046,0.19),0.017)
-            }
-            b.box(RED,v(x*0.93,1.266,z),v(0.06,0.633,0.064),0.014,rz(side*0.23))
+            let p=v(side*(0.475+0.165*i.to_f32()),0.66,2.150-0.03*i.to_f32())
+            b.add(BLACK,bxr.geo.cylinder(0.083,0.05,20),p.add(v(0.0,0.0,-0.02)),rx(1.5708))
+            // A bowl with its bulb, behind ribbed glass.
+            b.add(CHROME,bxr.geo.lathe([math.Vec2.new(0.0,-0.03),math.Vec2.new(0.045,-0.022),math.Vec2.new(0.072,0.01),math.Vec2.new(0.082,0.022),math.Vec2.new(0.086,0.008)],22),p,rx(1.5708))
+            b.add(CHROME,bxr.geo.sphere(0.016,10,6),p.add(v(0.0,0.0,0.006)))
+            b.add(CHROME,bxr.geo.torus(0.083,0.008,28,6),p.add(v(0.0,0.0,0.018)),rx(1.5708))
+            for k in 0..5u64 { b.box(STEEL,p.add(v(0.0,-0.048+k.to_f32()*0.024,0.02)),v(0.13,0.003,0.004)) }
         }
-        b.box(GLASS,v(x*0.926,1.24,-0.15),v(0.035,0.6,1.87),0.012,rz(side*0.22))
-        b.box(RED,v(x*0.932,1.24,-0.1),v(0.083,0.63,0.102),0.02,rz(side*0.22))
-        for z in [0.899f32,-1.235] {
-            let a=if z>0.0 { -0.842 } else { 0.63 }
-            b.box(RED,v(x*0.917,1.25,z),v(0.126,0.89,0.087),0.03,rz(side*0.24).mul(rx(a)))
-        }
-        b.box(CHROME,v(x*1.046,0.949,-0.06),v(0.046,0.032,2.52),0.011)
-        b.box(BLACK,v(x*1.065,0.32,0.0),v(0.051,0.056,1.92),0.016)
-        b.box(RED,v(side*1.046,1.055,0.857),v(0.25,0.121,0.131),0.045)
-        b.box(HOT,v(x*0.77,0.711,-2.185),v(0.37,0.17,0.04),0.01)
-        for i in 0..2u64 {
-            let p=v(side*(0.604+0.208*i.to_f32()),0.679,2.24)
-            b.add(CHROME,bxr.geo.cylinder(0.104,0.062,18),p,rx(1.57))
-            b.add(BLACK,bxr.geo.cylinder(0.087,0.07,18),p,rx(1.57))
+        // Indicators low in the nose, repeaters on the wings.
+        b.box(HOT,v(side*0.60,0.405,2.176),v(0.13,0.04,0.02),0.006)
+        b.box(HOT,v(side*0.868,0.66,1.925),v(0.012,0.034,0.10),0.004)
+        // Round the windows.
+        b.add(CHROME,bxr.geo.tube([v(side*0.748,0.962,0.86),v(side*0.748,0.966,-0.1),v(side*0.75,0.968,-1.0)],0.008,6),O)
+        b.add(CHROME,bxr.geo.tube([v(side*0.744,0.966,0.855),v(side*0.616,1.405,0.215),v(side*0.616,1.412,-0.52),v(side*0.75,0.968,-1.02)],0.0075,6),O)
+        b.add(BLACK,bxr.geo.tube([v(side*0.738,0.96,-0.53),v(side*0.611,1.40,-0.22)],0.012,6),O)
+        // Wipers.
+        b.pipe(BLACK,v(side*0.10+0.12,deck(0.2,0.93)+0.012,0.945),v(side*0.10+0.50,deck(0.5,0.88)+0.045,0.885),0.007,6)
+        // Three lamps a side at the back.
+        for i in 0..3u64 {
+            let p=v(side*(0.36+0.145*i.to_f32()),0.665,-2.205+0.012*i.to_f32())
+            b.box(HOT,p,v(0.112,0.105,0.03),0.012)
+            for y in SIDES { b.box(CHROME,p.add(v(0.0,y*0.057,-0.006)),v(0.124,0.008,0.03)) }
         }
     }
+    b.box(BLACK,v(0.0,0.665,-2.172),v(1.46,0.17,0.045),0.012)
+    b.box(CHROME,v(0.0,0.665,-2.200),v(0.36,0.05,0.016),0.006)
+    b
+}
+
+/// What stays stiff: floor, seats, engine and wheels.
+fn running_gear(wheel: [bxr.model.Fixed]) -> Batch {
+    let b=batch()
+    b.box(BLACK,v(0.0,0.30,0.0),v(1.0,0.07,4.0),0.0)
+    b.box(BLACK,v(0.0,0.30,0.0),v(1.62,0.07,1.9),0.0)
+    b.box(BLACK,v(0.0,0.64,0.90),v(1.46,0.60,0.04),0.0)
+    b.box(BLACK,v(0.0,0.62,-1.26),v(1.46,0.60,0.04),0.0)
+    b.box(BLACK,v(0.0,0.42,-1.72),v(1.0,0.05,0.76),0.0)
+    b.box(BLACK,v(0.0,0.855,0.72),v(1.40,0.17,0.25),0.05)
     for side in SIDES {
-        for z in [-1.42f32,1.4] {
-            let axle=v(side*1.014,0.379,z)
-            b.add(CHROME,bxr.geo.torus(0.245,0.012,36,6),axle,rz(1.57))
+        b.box(BLACK,v(side*0.835,0.255,0.15),v(0.10,0.09,1.72),0.02)
+        for z in [0.872f32,-0.572] { b.box(BLACK,v(side*0.80,0.59,z),v(0.13,0.62,0.03),0.0) }
+        for z in AXLES {
+            // The well over a wheel, which is seen from below only.
+            b.add(BLACK,sheet(13,2,v(0.0,-1.0,0.0)) { i,k =>
+                let (sn,cs)=std.f32.sin_cos(i.to_f32()*std.f32.PI/12.0)
+                v(side*(0.86-0.37*k.to_f32()),HUB+0.43*sn,z+0.43*cs)
+            },O)
+            b.box(BLACK,v(side*0.48,0.56,z),v(0.03,0.50,0.87),0.0)
+            for part in wheel {
+                b.add(if part.look=="rubber" { BLACK } else { STEEL },part.mesh,v(side*0.815,HUB,z),rz(-side*1.5708))
+            }
+            let axle=v(side*0.932,HUB,z)
+            b.add(CHROME,bxr.geo.torus(0.245,0.012,32,6),axle,rz(1.5708))
             for j in 0..5u64 {
-                let a=j.to_f32()*1.25664
-                let p=axle.add(v(0.0,0.066*std.f32.sin(a),0.066*std.f32.cos(a)))
-                b.pipe(CHROME,p,p.add(v(side*0.027,0.0,0.0)),0.016,6)
+                let (sn,cs)=std.f32.sin_cos(j.to_f32()*1.25664)
+                let p=axle.add(v(0.0,0.066*sn,0.066*cs))
+                b.pipe(CHROME,p,p.add(v(side*0.022,0.0,0.0)),0.014,6)
             }
         }
-        b.pipe(BLACK,v(side*0.71,0.991,1.182),v(side*0.137,1.078,1.107),0.017)
-        b.pipe(STEEL,v(side*0.522,1.022,1.167),v(side*0.17,0.971,1.212),0.011)
-        for j in 0..2u64 {
-            let p=v(side*(0.604+0.208*j.to_f32()),0.679,2.279)
-            b.add(CHROME,bxr.geo.torus(0.09,0.008,28,6),p,rx(1.57))
-            for k in 0..7u64 {
-                b.box(STEEL,p.add(v(0.0,-0.06+k.to_f32()*0.02,0.0)),v(0.123,0.003,0.004))
-            }
+        b.box(HIDE,v(side*0.37,0.47,-0.02),v(0.52,0.17,0.52),0.06)
+        b.box(HIDE,v(side*0.37,0.78,-0.33),v(0.50,0.60,0.15),0.06,rx(-0.2))
+        b.box(HIDE,v(side*0.37,1.125,-0.405),v(0.27,0.14,0.09),0.04,rx(-0.2))
+        for i in 0..4u64 { b.box(BLACK,v(side*0.37-0.15+i.to_f32()*0.1,0.80,-0.248),v(0.006,0.44,0.006),0.0,rx(-0.2)) }
+        b.pipe(CHROME,v(side*0.42,0.265,-1.9),v(side*0.42,0.275,-2.27),0.032,14)
+        // Rocker covers, with their exhaust pipes.
+        b.box(CHROME,v(side*0.17,0.635,1.42),v(0.13,0.08,0.52),0.025,rz(-side*0.5))
+        for i in 0..4u64 {
+            let z=1.24+i.to_f32()*0.12
+            b.add(STEEL,bxr.geo.tube([v(side*0.22,0.560,z),v(side*0.33,0.540,z),v(side*0.36,0.420,z-0.03),v(side*0.34,0.300,1.2)],0.02,7),O)
+            b.pipe(BLACK,v(side*0.20,0.670,z),v(side*0.07,0.700,z*0.7+0.36),0.006,5)
         }
     }
-    let metal=wreck(mut b,mut w,s,mut phys)
+    b.box(HIDE,v(0.0,0.48,-0.80),v(1.26,0.17,0.46),0.06)
+    b.box(HIDE,v(0.0,0.76,-1.06),v(1.26,0.46,0.14),0.06,rx(-0.2))
+    b.add(BLACK,bxr.geo.torus(0.175,0.013,28,8),v(0.37,0.93,0.46),rx(1.18))
+    b.pipe(STEEL,v(0.37,0.93,0.46),v(0.37,0.84,0.66),0.018,8)
+    b.box(STEEL,v(0.37,0.93,0.46),v(0.32,0.012,0.035),0.0,rx(1.18))
+    for i in 0..3u64 { b.add(CHROME,bxr.geo.torus(0.045,0.005,20,5),v(0.25+i.to_f32()*0.12,0.865,0.592),rx(1.5708)) }
+    // The engine, for when the bonnet has gone.
+    b.box(STEEL,v(0.0,0.460,1.42),v(0.40,0.34,0.60),0.04)
+    b.box(STEEL,v(0.0,0.650,1.42),v(0.17,0.06,0.42),0.02)
+    b.add(CHROME,bxr.geo.cylinder(0.155,0.055,28),v(0.0,0.725,1.44))
+    b.add(BLACK,bxr.geo.cylinder(0.145,0.03,28),v(0.0,0.685,1.44))
+    b.pipe(STEEL,v(0.0,0.480,1.72),v(0.0,0.480,1.80),0.09,18)
+    for i in 0..5u64 { b.box(BLACK,v(0.0,0.480,1.83),v(0.40,0.05,0.012),0.0,rz(i.to_f32()*0.6283)) }
+    b.box(BLACK,v(0.0,0.500,1.94),v(1.0,0.40,0.06),0.01)
+    b.box(STEEL,v(0.0,0.715,1.94),v(1.04,0.035,0.08),0.01)
+    b.add(BLACK,bxr.geo.tube([v(0.1,0.640,1.66),v(0.22,0.700,1.78),v(0.30,0.660,1.91)],0.024,8),O)
+    b.box(BLACK,v(-0.40,0.560,1.68),v(0.17,0.19,0.25),0.015)
+    b.pipe(CHROME,v(-0.44,0.655,1.62),v(-0.44,0.675,1.62),0.013,8)
+    b.pipe(CHROME,v(-0.36,0.655,1.62),v(-0.36,0.675,1.62),0.013,8)
+    b.box(BLACK,v(0.0,0.318,2.262),v(0.50,0.115,0.018),0.006)
+    b
+}
+
+fn car(mut w: bxr.World, mut s: Shop,mut phys: bxr.phys.Physics, wheel: [bxr.model.Fixed]) -> (Group,Wreck) {
+    let b=running_gear(wheel)
+    let metal=wreck(b,mut w,s,mut phys)
     let frame=b.build(mut w,mut s,start(),turn())
     let plate=bxr.model.Stencil.new(mut w,v(1.35,1.24,0.94))
-    plate.print(mut w,"VLT 408",v(0.0,0.36,2.342),I,0.105,.Some(frame.parts[0]))
+    plate.print(mut w,"VLT 408",v(0.0,0.318,2.274),I,0.09,.Some(frame.parts[0]))
     (frame,metal)
 }

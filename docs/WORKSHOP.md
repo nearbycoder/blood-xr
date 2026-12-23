@@ -86,6 +86,9 @@ On the page, hold the mouse button near the middle of the car and drag up. W fee
 S pulls back, A and D move across. Space also closes the claws. Hold Shift to use the right
 claw alone. R brings a fresh car. The agent can call `fresh_car` or `finish` with wet, chips or rust.
 
-The car uses a single box for physics. Dents change the rendered shell and the hood has its own
-breakable seam. After the rollers take hold the mill drives the car and compresses its visible
+In VR a fast hit dents the car instead, and stops at the metal. To grip, reach in slowly and squeeze.
+
+The car uses a single box for physics. Dents change the rendered shell and its trim. The doors, bonnet,
+boot and bumpers have breakable seams, and each window breaks by itself. A car knocked out of reach
+comes back with its dents. After the rollers take hold the mill drives the car and compresses its visible
 parts. A rebuild keeps the roller phase and starts a fresh car.

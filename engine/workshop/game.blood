@@ -13,6 +13,10 @@ struct Arm {
     sleeve: bxr.Entity
     point: math.Vec3
     latched: bool = false
+    /// Clear of the car since it last touched it, so the next touch can be a blow.
+    ready: bool = true
+    /// Closed when it struck. It has to open before it can grip.
+    fist: bool = false
     anchor: math.Vec3 = math.Vec3.ZERO
 }
 
@@ -33,11 +37,13 @@ pub struct Game {
     depth: f32 = 0.0
     offset: f32 = 0.0
     feed: f32 = 0.0
+    /// Seconds the car has been where the arms can't get it.
+    lost: f32 = 0.0
 }
 
 /// Change the finish on the floor, arms and body without changing their light.
 pub fn Game.finish(mut g: Game, mut w: bxr.World, wet: Option<f32>, chips: Option<f32>, rust: Option<f32>) {
-    for id in [g.looks[WET],g.looks[GOLD],g.looks[RED],if g.wreck.len()>0 { w.material_of(g.wreck[0].lid.entity) } else { g.looks[RED] }] {
+    for id in [g.looks[WET],g.looks[GOLD],g.looks[RED],if g.wreck.len()>0 { w.material_of(g.wreck[0].shell.entity) } else { g.looks[RED] }] {
         let m=w.material_at(id)
         if id==g.looks[WET] { m.params.w=std.f32.clamp(wet ?? m.params.w,0.0,1.0) }
         else if id==g.looks[GOLD] { m.params.x=std.f32.clamp(chips ?? m.params.x,0.0,1.0) }
@@ -49,7 +55,35 @@ pub fn Game.finish(mut g: Game, mut w: bxr.World, wet: Option<f32>, chips: Optio
 fn height(side: f32) -> f32 { if side<0.0 { 0.83 } else { -0.21 } }
 fn rest(side: f32) -> math.Vec3 { v(side*2.13,1.31+height(side),-4.12) }
 fn facing(side: f32) -> math.Quat { ry(side*0.99).mul(rx(-0.35)) }
-fn center() -> math.Vec3 { v(0.0,0.792,0.0) }
+/// The gloves and the claws are smaller than they were made, or they hide what they touch.
+const GLOVE: f32 = 0.72
+const CLAW: f32 = 0.76
+/// Metres a second from which touching the car is a blow.
+const BLOW: f32 = 3.0
+
+/// Which way out of the car is shortest for something `r` round at `p`, and how far. `p` is from the
+/// car's middle. The cabin stands on a longer, lower body.
+fn way_out(p: math.Vec3,r: f32) -> Option<(math.Vec3,f32)> {
+    let high=p.y>0.25+r
+    let wide=(if high { 0.68 } else { 0.94 })+r
+    let front=(if high { 0.62 } else { 2.23 })+r
+    let back=(if high { 1.12 } else { 2.23 })+r
+    let under_cabin=p.z<0.62+r && p.z> -1.12-r
+    let top=(if high || under_cabin { 0.72 } else { 0.24 })+r
+    if p.x.abs()>=wide || p.z>=front || p.z<= -back || p.y>=top || p.y<= -0.735-r { return .None }
+    let n=v(if p.x<0.0 { -1.0 } else { 1.0 },0.0,0.0)
+    let far=wide-p.x.abs()
+    if front-p.z<far { far=front-p.z; n=v(0.0,0.0,1.0) }
+    if p.z+back<far { far=p.z+back; n=v(0.0,0.0,-1.0) }
+    if (high || !under_cabin) && top-p.y<far { far=top-p.y; n=math.Vec3.Y }
+    .Some((n,far))
+}
+
+/// From a glove, with its fingers along -Z and its back up, to a grip: there -Z runs up a handle past
+/// the thumb, the fingers' knuckles are along -Y, and X goes through the palm.
+fn worn(side: f32) -> math.Quat { ry(-side*std.f32.HALF_PI).mul(rx(-std.f32.HALF_PI)) }
+
+fn center() -> math.Vec3 { v(0.0,0.735,0.0) }
 
 /// Make everything at once for a world that opens in the machine.
 pub fn setup(mut w: bxr.World, wheel: [bxr.model.Fixed], motor: [bxr.model.Fixed]) -> Game {
@@ -67,7 +101,11 @@ pub fn setup(mut w: bxr.World, wheel: [bxr.model.Fixed], motor: [bxr.model.Fixed
 fn machine(s: Shop) -> Game {
     let phys=bxr.phys.Physics.new()
     let _=phys.add(bxr.phys.Body { kind:.Static, shape:.Plane, pos:v(0.0,FLOOR,0.0) })
-    let body=phys.add(bxr.phys.Body { shape:.Box { half:v(0.985,0.792,2.23) }, pos:start().add(center()), rot:turn(), layer:2, hits:1, mass:950.0, angular_damping:2.5 })
+    // The walls, and one in front of the driver, so that nothing leaves the bay or lands on anybody.
+    for (at,rot) in [(v(-5.5,0.0,0.0),rz(-std.f32.HALF_PI)),(v(5.5,0.0,0.0),rz(std.f32.HALF_PI)),(v(0.0,0.0,-0.95),rx(-std.f32.HALF_PI)),(v(0.0,0.0,-13.0),rx(std.f32.HALF_PI))] {
+        let _=phys.add(bxr.phys.Body { kind:.Static, shape:.Plane, pos:at, rot })
+    }
+    let body=phys.add(bxr.phys.Body { shape:.Box { half:v(0.96,0.735,2.23) }, pos:start().add(center()), rot:turn(), layer:2, hits:1, mass:950.0, angular_damping:2.5 })
     Game { looks:s.looks.clone(),tracker:bxr.input.Tracker.new(), arms:[], car:Group { parts:[] }, rollers:[], phys, body }
 }
 
@@ -93,8 +131,10 @@ fn Game.arm(mut g: Game, mut w: bxr.World, mut s: Shop) {
             rod:w.spawn(pin,rod,O), sleeve:w.spawn(pin,sleeve,O), point:rest(side)
         })
     for a in g.arms {
-        for e in a.palm.parts { w.set_scale(e,v(1.75,1.58,1.34)) }
-        for e in a.fingers.parts { w.set_scale(e,v(1.85,1.59,1.57)) }
+        for e in a.palm.parts { w.set_scale(e,v(1.75,1.58,1.34).scale(CLAW)) }
+        for e in a.fingers.parts { w.set_scale(e,v(1.85,1.59,1.57).scale(CLAW)) }
+        for e in a.glove.parts { w.set_scale(e,math.Vec3.splat(GLOVE)) }
+        for e in a.digits.parts { w.set_scale(e,math.Vec3.splat(GLOVE)) }
     }
 }
 
@@ -109,8 +149,8 @@ fn Arm.draw(mut a: Arm,mut w: bxr.World,side: f32,target: math.Vec3,rot: math.Qu
     bxr.anim.piston(mut w,a.sleeve,base,base.lerp(bones.joint,0.45),0.315)
     let q=a.machine.turn.value
     a.palm.place(mut w,bones.end,q)
-    a.fingers.place(mut w,bones.end.add(q.mul_vec3(v(0.0,0.0,-0.71))),q.mul(ry(side*(0.55+a.machine.grip.value*1.07))))
-    a.point=bones.end.add(q.mul_vec3(v(-side*0.32,0.0,-0.68)))
+    a.fingers.place(mut w,bones.end.add(q.mul_vec3(v(0.0,0.0,-0.71*CLAW))),q.mul(ry(side*(0.55+a.machine.grip.value*1.07))))
+    a.point=bones.end.add(q.mul_vec3(v(-side*0.32,0.0,-0.68).scale(CLAW)))
 }
 
 pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
@@ -159,27 +199,56 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
             }
         } else if hand.active {
             let p=hand.grip.pos.sub(f.head.pos)
-            glove=hand.grip.pos
-            angle=hand.grip.rot
+            angle=if f.has_joints(i) { f.joint(i,bxr.input.JOINT_WRIST).rot } else { hand.grip.rot.mul(worn(side)) }
+            // The handle lies in the palm, not in the middle of the hand.
+            glove=hand.grip.pos.add(angle.mul_vec3(v(0.0,0.022,0.01)))
             target=v(std.f32.clamp(p.x*6.7,-3.6,3.6),std.f32.clamp(1.9+p.y*4.6,-0.24,4.0),std.f32.clamp(p.z*13.2,-9.9,-1.92))
-            q=facing(side).slerp(hand.aim.rot,0.51)
+            q=hand.aim.rot
         }
 
         g.arms[i].glove.place(mut w,glove,angle)
         g.arms[i].draw(mut w,side,target,q,close,f.dt)
-        let knuckles = v(0.0,0.0,-0.059)
+        let knuckles = v(0.0,0.0,-0.059*GLOVE)
         let curl = angle.mul(rx(-0.94*g.arms[i].machine.grip.value))
         let pivot = glove.add(angle.mul_vec3(knuckles)).sub(curl.mul_vec3(knuckles))
         g.arms[i].digits.place(mut w,pivot,curl)
         if !has_car { continue }
         let point=g.arms[i].point
         let local=rot.conjugate().mul_vec3(point.sub(at))
-        let gap=local.abs().sub(v(0.98,0.79,2.23)).max(O).length()
-        if !close { g.arms[i].latched=false }
-        if close && !g.arms[i].latched && gap<0.235 && g.arms[i].machine.grip.value>0.39 {
+        let gap=local.abs().sub(v(0.96,0.735,2.23)).max(O).length()
+        // Over the bonnet there is nothing to hold. A cursor can't tell, so it may.
+        let near=if page { gap<0.235 } else { way_out(local,0.235).is_some() }
+        if !close {
+            g.arms[i].latched=false
+            g.arms[i].fist=false
+        }
+        // Hands meet the metal. A page has only a cursor, which grips.
+        if !page && !g.arms[i].latched && g.feed<=0.0 {
+            if way_out(local,0.26).is_none() { g.arms[i].ready=true }
+            if way_out(local,0.10) is .Some((out,far)) {
+                let n=rot.mul_vec3(out)
+                let speed= -g.arms[i].machine.wrist.velocity.sub(g.phys.velocity(g.body)).dot(n)
+                // One that glances off is still a fist.
+                if g.arms[i].ready && close && g.arms[i].machine.wrist.velocity.length()>BLOW { g.arms[i].fist=true }
+                if g.arms[i].ready && speed>BLOW {
+                    let force=std.f32.clamp(speed*0.035,0.12,0.36)
+                    g.wreck[0].strike(mut w,mut g.phys,origin,rot,local.add(center()),out.neg(),force)
+                    g.phys.impulse_at(g.body,n.scale(-57.0*std.f32.min(speed,10.0)),point)
+                    w.haptic(i.to_u32(),std.f32.min(0.3+force*1.9,1.0),90.0)
+                }
+                g.arms[i].ready=false
+                let arm=g.arms[i].machine.wrist
+                g.arms[i].machine.wrist.value=arm.value.add(n.scale(far))
+                g.arms[i].machine.wrist.velocity=arm.velocity.sub(n.scale(std.f32.min(arm.velocity.dot(n),0.0)))
+            }
+        }
+        // The grip reaches further than the metal, so one on its way to a blow has to wait.
+        let swinging=!page && g.arms[i].machine.wrist.velocity.length()>BLOW
+        if close && swinging && near && !g.arms[i].latched && g.arms[i].machine.grip.value>0.39 { g.arms[i].fist=true }
+        if close && !swinging && !g.arms[i].fist && !g.arms[i].latched && near && g.arms[i].machine.grip.value>0.39 {
             g.arms[i].latched=true
             g.arms[i].anchor=local
-            g.wreck[0].strike(mut w,mut g.phys,origin,rot,local.add(center()),0.284)
+            g.wreck[0].strike(mut w,mut g.phys,origin,rot,local.add(center()),inward(local.add(center())),0.284)
             w.haptic(i.to_u32(),0.67,65.0)
         }
         if g.arms[i].latched {
@@ -194,7 +263,7 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
         g.phys.hold(g.body,v(at.x*0.91,1.1,-8.65-t*3.3),turn().slerp(I,t),1.0)
         if g.feed-g.wreck[0].last>0.126 && t<0.93 {
             g.wreck[0].last=g.feed
-            g.wreck[0].strike(mut w,mut g.phys,origin,rot,v(std.f32.sin(g.feed*21.0)*0.61,1.12,-2.0+t*4.2),0.41)
+            g.wreck[0].strike(mut w,mut g.phys,origin,rot,v(std.f32.sin(g.feed*21.0)*0.61,1.12,-2.0+t*4.2),v(0.0,-0.95,-0.3),0.41)
         }
     } else if held>0 {
         goal=goal.scale(1.0/held.to_f32())
@@ -203,6 +272,14 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
     } else if g.phys.held(g.body) {
         let speed=g.phys.velocity(g.body)
         g.phys.release(g.body,speed.scale(8.0/std.f32.max(speed.length(),8.0)),O)
+    }
+    // Knocked out of reach, it comes back as it is, dents and all.
+    let astray=g.feed<=0.0 && held==0 && (at.x.abs()>3.7 || at.z< -8.6 || !at.is_finite())
+    g.lost=if astray { g.lost+f.dt } else { 0.0 }
+    if g.lost>2.5 {
+        g.phys.teleport(g.body,start().add(center()),turn())
+        g.phys.set_velocity(g.body,O,O)
+        g.lost=0.0
     }
     g.phys.step(f.dt)
     let (p,q)=g.phys.pose(g.body)
@@ -225,16 +302,10 @@ fn Game.reload(mut g: Game,mut w: bxr.World) {
     g.offset=0.0
     g.feed=0.0
     g.reset=false
-    g.wreck[0].hits=0
-    g.wreck[0].last=0.0
-    g.wreck[0].shell.restore(mut w)
-    g.wreck[0].lid.restore(mut w)
-    for door in mut g.wreck[0].doors {
-        door.panel.restore(mut w)
-        door.angle = 0.0
+    g.wreck[0].renew(mut w)
+    g.lost=0.0
+    for i in 0..g.arms.len() {
+        g.arms[i].latched=false
+        g.arms[i].fist=false
     }
-    g.wreck[0].glass.broken=false
-    w.set_shown(g.wreck[0].windows,true)
-    for e in g.wreck[0].shards { w.set_shown(e,false) }
-    for i in 0..g.arms.len() { g.arms[i].latched=false }
 }
