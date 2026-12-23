@@ -52,7 +52,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 | Leave it there | Let go | Let go |
 | Have it follow, or keep it where it is | **Unpin** and **Pin** on the bar | The same |
 
-It faces them while they move it, until they turn it on purpose. It never goes behind them, nearer than arm's length to the eyes, or under the floor. What a hand holds stays still while the fingers open.
+It faces them while they move it, until they turn it on purpose. It never goes behind them, nearer to the eyes than 35 cm, or under the floor. What a hand holds stays still while the fingers open.
 
 ## What it leaves to you
 
