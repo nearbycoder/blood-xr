@@ -1,13 +1,42 @@
-// The bridge without an agent, for a person at a terminal: view an experience on a headset over
-// Wi-Fi and see every save. `node tools/serve.mjs --wifi` runs this.
+// The bridge for a person at a terminal: view an experience on a headset over Wi-Fi, see every
+// save, and, with --agent, talk to an agent app that runs on this computer.
+// `node tools/live/serve.mjs --wifi --agent claude`, or `--agents` for a list of the apps.
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { APPS, customApp, describeApps } from './agents/apps.mjs';
+import { Host } from './agents/host.mjs';
 import { Bridge } from './bridge.mjs';
 import { parseArgs } from './mcp.mjs';
 
+const AGENT_OPTIONS = { '--agent': 'agent', '--agent-command': 'command', '--agent-model': 'model', '--agent-effort': 'effort' };
+
+/** `{ agent, command, model, effort, list, rest }`, with the bridge's own options in `rest`. */
+export function parseServeArgs(argv) {
+  const out = { rest: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const key = AGENT_OPTIONS[argv[i]];
+    if (argv[i] === '--agents') out.list = true;
+    else if (!key) out.rest.push(argv[i]);
+    else if (!argv[i + 1] || (argv[i + 1].startsWith('--') && key !== 'command')) throw new Error(`${argv[i]} needs a value.`);
+    else out[key] = argv[++i];
+  }
+  if (out.agent && out.command) throw new Error('Give --agent or --agent-command, not both.');
+  if (out.agent && out.agent !== 'ask' && !APPS.some((a) => a.id === out.agent)) throw new Error(`There is no agent "${out.agent}". There are: ${APPS.map((a) => a.id).join(', ')}, or "ask" to choose on the page.`);
+  if ((out.model || out.effort) && !out.agent && !out.command) throw new Error('--agent-model and --agent-effort go with --agent.');
+  return out;
+}
+
 export async function serveLive(argv) {
-  const bridge = await Bridge.start(parseArgs(argv));
+  const asked = parseServeArgs(argv);
   // Names and messages come from devices, and could otherwise steer the terminal.
-  const say = (line = '') => process.stdout.write(`${line.replace(/[^\P{Cc}\n\t]/gu, '')}\n`);
+  const say = (line = '') => process.stdout.write(`${String(line).replace(/[^\P{Cc}\n\t]/gu, '')}\n`);
+  if (asked.list) {
+    say('Agents on this computer:');
+    for (const line of await describeApps()) say(line);
+    return null;
+  }
+  const own = asked.command ? customApp(asked.command) : null;
+  const bridge = await Bridge.start(parseArgs(asked.rest));
   const invite = () => {
     const { code, seconds } = bridge.pairing.code();
     say(`\n  Open   ${bridge.addresses[0]}`);
@@ -23,6 +52,34 @@ export async function serveLive(argv) {
   bridge.on('address', () => { say('This computer has a new address.'); invite(); });
   bridge.on('problem', (p) => { if (p.kind !== 'warn') say(`${p.device}: ${p.text}`); });
   bridge.on('built', (name, r) => say(r.ok ? `${name} rebuilt in ${r.ms} ms.` : r.diagnostics));
-  createInterface({ input: process.stdin }).on('line', invite);
+
+  // Without --agent nothing can be started from a page.
+  let pending = null;
+  if (asked.agent || own) {
+    const host = bridge.host = new Host(bridge, { apps: own ? [own] : APPS, model: asked.model, effort: asked.effort });
+    let last = '';
+    host.on('state', (s) => {
+      const line = s.error ? s.error.text : s.state === 'ready' && last !== 'working' ? `${s.name} is ready. It answers when you speak or type in the world.` : null;
+      if (line) say(line);
+      last = s.state;
+    });
+    host.on('request', (r) => { pending = r.id; say(`\n${r.name} asks: ${r.title}\n${r.text}\n${r.details}\nAnswer in the page or the headset, or type yes or no here.`); });
+    host.on('resolved', (id, allowed) => { if (pending === id) pending = null; say(allowed ? 'Allowed, this once.' : 'Refused.'); });
+    host.on('trouble', (text) => say(text));
+    host.find();
+    if (own || asked.agent !== 'ask') await host.choose(own?.id ?? asked.agent);
+    const stop = async () => { await host.close(); bridge.close(); process.exit(0); };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  }
+  createInterface({ input: process.stdin }).on('line', (line) => {
+    const word = line.trim().toLowerCase();
+    if (pending && ['yes', 'y', 'no', 'n'].includes(word)) bridge.host.answer(pending, word[0] === 'y');
+    else if (!pending) invite();
+  });
   return bridge;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try { if (!(await serveLive(process.argv.slice(2)))) process.exit(); } catch (e) { console.error(e.message); process.exit(2); }
 }

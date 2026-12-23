@@ -1,0 +1,327 @@
+// Runs one agent app at a time on this computer, and makes each thing the person says in the world
+// one turn of it. Nothing else starts a turn: no timer, no retry, no other app when one hits a limit.
+import { EventEmitter } from 'node:events';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from '../mcp.mjs';
+import { HOSTED_INSTRUCTIONS, createTools, fromWorld } from '../tools.mjs';
+import { APPS, inspect } from './apps.mjs';
+import { ClaudeAgent, approveTool } from './claude.mjs';
+import { Door } from './door.mjs';
+import { AgentFault } from './process.mjs';
+
+const MAX_QUEUE = 10;
+const MAX_REQUEST = 12_000;
+const ANSWER_WITHIN = 5 * 60_000;
+const MAX_ANSWER = 4000;
+
+/**
+ * Events, for the terminal: `state`, `request`, `resolved`, `trouble` (what the app wrote as it failed).
+ *
+ * To pages it sends `agent_state`, `agent_progress`, `agent_request` and `agent_resolved`, and it
+ * takes `{ type: 'agent', do: 'choose' | 'stop' | 'new' | 'answer' }`. docs/AGENTS-IN-WORLD.md has the fields.
+ */
+export class Host extends EventEmitter {
+  #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
+  #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #text = ''; #flush = null; #closed = false;
+
+  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort } = {}) {
+    super();
+    this.#bridge = bridge;
+    this.#file = join(home, 'agents.json');
+    this.#apps = apps;
+    this.#options = { model, effort };
+    this.#tools = createTools(bridge, { ask: (request) => this.#ask(request) });
+    bridge.hosting = true;
+    bridge.on('said', (m) => this.#said(m));
+    bridge.on('agent', (m) => this.#told(m));
+    bridge.on('joined', (peer) => {
+      peer.ws.send(JSON.stringify(this.state));
+      for (const { message } of this.#requests.values()) peer.ws.send(JSON.stringify(message));
+    });
+  }
+
+  get state() {
+    return {
+      type: 'agent_state', state: this.#state, agent: this.#app?.id ?? null, name: this.#app?.name ?? null, queued: this.#queue.length,
+      choices: this.#found ?? [], ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
+    };
+  }
+
+  #set(state, error = null) {
+    this.#state = state;
+    this.#error = error;
+    this.#bridge.hearing = this.#app !== null && ['ready', 'starting', 'working', 'waiting'].includes(state);
+    this.#bridge.tell(this.state);
+    this.emit('state', this.state);
+  }
+
+  /** Looks for the apps, once. */
+  async find() {
+    const rows = await Promise.all(this.#apps.map(async (app) => ({ app, ...(await inspect(app)) })));
+    this.#found = rows.filter((r) => r.exe).map((r) => ({ id: r.app.id, name: r.app.name, version: r.version, signed_in: r.signedIn }));
+    this.#set(this.#state, this.#error);
+    return this.#found;
+  }
+
+  /** Changes to another app, because the person said so. Resolves when it is known to be usable. */
+  choose(id) {
+    // What was said to the old one ends here; what is said from now on is for the new one.
+    this.stop();
+    this.#changing++;
+    const run = this.#choosing.then(async () => {
+      const app = this.#apps.find((a) => a.id === id);
+      if (!app) throw new AgentFault('failed', `There is no agent "${String(id).slice(0, 40)}". There are: ${this.#apps.map((a) => a.id).join(', ')}.`);
+      await this.#leave();
+      if (this.#forgetting) this.#remember(app.id, null);
+      this.#forgetting = false;
+      this.#app = app;
+      this.#set('starting');
+      try {
+        const { exe, old, version, signedIn } = await inspect(app);
+        if (!exe) throw new AgentFault('missing', '');
+        if (old) throw new AgentFault('old', `It is version ${version}.`);
+        if (signedIn === false) throw new AgentFault('signed_out', '');
+        this.#exe = exe;
+        this.#set('ready');
+      } catch (e) { this.#exe = null; this.#set('failed', this.#explain(e)); }
+    });
+    this.#choosing = run.catch(() => {}).then(() => { this.#changing--; this.#begin(); });
+    return run;
+  }
+
+  /** Ends the app and forgets what was waiting. The conversation can be picked up again. */
+  async #leave() {
+    await this.#running;
+    await this.#agent?.close();
+    this.#door?.close();
+    this.#agent = this.#door = this.#exe = null;
+  }
+
+  async close() {
+    this.#closed = true;
+    this.stop();
+    await this.#leave();
+    this.#app = null;
+  }
+
+  // ── From the pages ──
+
+  #told(m) {
+    if (m.do === 'stop') this.stop();
+    else if (m.do === 'choose' && typeof m.agent === 'string') this.choose(m.agent).catch(() => {});
+    else if (m.do === 'new') this.forget().catch(() => {});
+    else if (m.do === 'answer') this.answer(m.id, m.allow === true);
+  }
+
+  /** Starts a new conversation with the same app. */
+  forget() {
+    const app = this.#app;
+    if (!app) return Promise.resolve();
+    const ready = this.choose(app.id);
+    // A turn that is ending would otherwise write its conversation down again.
+    this.#forgetting = true;
+    return ready;
+  }
+
+  stop() {
+    this.#queue.length = 0;
+    this.#stopping = true;
+    for (const id of [...this.#requests.keys()]) this.answer(id, false);
+    this.#agent?.stop();
+  }
+
+  #said(m) {
+    if (!this.#app || this.#closed) return;
+    // The word alone is the quickest stop button there is in a headset.
+    if (this.#running && /^\s*(stop|cancel|stop it|never ?mind)[\s.!]*$/i.test(m.text)) return this.stop();
+    if (this.#queue.length >= MAX_QUEUE) return this.#bridge.tell({ type: 'note', text: `${this.#app.name} is still busy, so that was not passed on.` });
+    this.#queue.push(m);
+    if (this.#running) this.#bridge.tell(this.state);
+    this.#begin();
+  }
+
+  /** Takes up what was said, unless a turn is running or the app is being changed. */
+  #begin() {
+    if (this.#running || this.#changing || !this.#queue.length) return;
+    this.#running = this.#work().finally(() => { this.#running = null; this.#begin(); });
+  }
+
+  async #work() {
+    while (this.#queue.length && !this.#closed && !this.#changing) {
+      const m = this.#queue.shift();
+      this.#stopping = false;
+      try {
+        // It may have been missing or signed out before; the person may have seen to that since.
+        if (!this.#exe) {
+          const { exe, old, signedIn } = await inspect(this.#app);
+          if (!exe || old || signedIn === false) throw new AgentFault(!exe ? 'missing' : old ? 'old' : 'signed_out', '');
+          this.#exe = exe;
+        }
+        if (!this.#agent) await this.#open();
+        await this.#one(m);
+        if (!this.#queue.length) this.#set('ready');
+      } catch (e) {
+        this.#queue.length = 0;
+        await this.#drop(e);
+        const error = this.#explain(e);
+        this.#set('failed', error);
+        if (e.errors) this.emit('trouble', e.errors);
+        await this.#speak(m, error.message);
+      }
+    }
+  }
+
+  async #one(m, again = false) {
+    if (this.#stopping) return this.#speak(m, 'Stopped.');
+    const turn = ++this.#turn;
+    this.#set('working');
+    let answer;
+    try { answer = await this.#agent.turn(prompt(m)); } catch (e) {
+      if (e.kind !== 'gone' || again) throw e;
+      // The conversation it was to go on with no longer exists, so nothing was sent to a model yet.
+      this.#remember(this.#app.id, null);
+      await this.#drop(e);
+      await this.#open();
+      return this.#one(m, true);
+    } finally { this.#send(true); }
+    if (answer.session) this.#remember(this.#app.id, answer.session);
+    this.#bridge.tell({ type: 'agent_progress', turn, done: true, stopped: answer.stopped });
+    await this.#speak(m, answer.stopped ? 'Stopped.' : answer.text || 'Done.');
+  }
+
+  async #open() {
+    this.#set('starting');
+    const app = this.#app;
+    const ask = (request) => this.#ask(request);
+    let tools = this.#tools;
+    const names = tools.definitions.map((d) => d.name);
+    if (app.agent === ClaudeAgent) {
+      const approve = approveTool(ask), own = tools;
+      tools = { definitions: [...own.definitions, approve.definition], call: (name, args, context) => (name === 'approve' ? approve.call(args ?? {}) : own.call(name, args, context)) };
+    }
+    this.#door = await Door.open((write) => createServer(this.#bridge, write, { tools, instructions: HOSTED_INSTRUCTIONS }));
+    this.#agent = new app.agent({
+      app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...this.#options, ask, progress: (p) => this.#progress(p),
+    });
+    const { session, resumed } = await this.#agent.open(this.#sessions()[app.id]?.[this.#bridge.root]);
+    if (session) this.#remember(app.id, session);
+    if (resumed) this.#bridge.tell({ type: 'note', text: `${app.name} remembers your last conversation.` });
+  }
+
+  async #drop(e) {
+    // After a limit the app is well and keeps its place; after anything else it starts afresh.
+    if (e.kind !== 'limit') {
+      const [agent, door] = [this.#agent, this.#door];
+      this.#agent = this.#door = null;
+      await agent?.close();
+      door?.close();
+    }
+    for (const id of [...this.#requests.keys()]) this.answer(id, false);
+  }
+
+  /** Answers where they spoke, or on the page they use now if that one has gone. */
+  async #speak(m, text) {
+    const peer = this.#bridge.peers.find((p) => p.name === m.device) ?? this.#bridge.peers[0];
+    if (peer) await this.#bridge.ask(peer, 'say', { text: text.length > MAX_ANSWER ? `${text.slice(0, MAX_ANSWER)}…` : text }).catch(() => {});
+  }
+
+  // ── Progress ──
+
+  #progress({ text, doing }) {
+    if (doing) { this.#send(true); this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, doing: doingWords(doing) }); return; }
+    // Words come many times a second; a page needs them only as often as it can show them.
+    this.#text += text ?? '';
+    this.#flush ??= setTimeout(() => this.#send(), 100);
+  }
+
+  #send(now) {
+    if (now) clearTimeout(this.#flush);
+    this.#flush = null;
+    if (this.#text) this.#bridge.tell({ type: 'agent_progress', turn: this.#turn, text: this.#text });
+    this.#text = '';
+  }
+
+  // ── Permission ──
+
+  /** Shows one request and resolves true only if the person allows it. */
+  async #ask({ what, title, text, more }) {
+    // Between turns there is nobody's request to act on.
+    if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping) return false;
+    const shown = visible(String(text ?? '')), details = visible(typeof more === 'string' ? more : JSON.stringify(more ?? {}, null, 2));
+    if (shown.length + details.length > MAX_REQUEST) {
+      this.#bridge.tell({ type: 'note', text: `${this.#app.name} wanted to do something too long to show here in full, so it was refused.` });
+      return false;
+    }
+    const id = randomBytes(9).toString('base64url');
+    const message = { type: 'agent_request', id, name: this.#app.name, what, title: visible(title), text: shown, details, seconds: ANSWER_WITHIN / 1000 };
+    return new Promise((done) => {
+      const timer = setTimeout(() => this.answer(id, false), ANSWER_WITHIN);
+      this.#requests.set(id, { message, done, timer });
+      this.#set('waiting');
+      this.#bridge.tell(message);
+      this.emit('request', message);
+      // In a headset the page is out of sight, so say that something is waiting.
+      for (const p of this.#bridge.peers) if (p.mode !== 'flat') this.#bridge.ask(p, 'say', { text: `${this.#app.name} asks to ${title.charAt(0).toLowerCase()}${title.slice(1)}. Allow or refuse it on the panel or the page.` }).catch(() => {});
+    });
+  }
+
+  answer(id, allow) {
+    const r = this.#requests.get(id);
+    if (!r) return false;
+    this.#requests.delete(id);
+    clearTimeout(r.timer);
+    this.#bridge.tell({ type: 'agent_resolved', id, allowed: allow });
+    this.emit('resolved', id, allow);
+    if (!this.#requests.size && this.#state === 'waiting') this.#set('working');
+    r.done(allow);
+    return true;
+  }
+
+  // ── Words ──
+
+  #explain(e) {
+    const { name, login, install, least, command } = this.#app;
+    const own = e.message ? ` It says: ${visible(e.message).slice(0, 600)}` : '';
+    const text = {
+      missing: `${name} is not installed here: there is no "${command}" on the PATH.${install ? ` See ${install}` : ''}`,
+      old: `${name} is too old for this${least ? `: it needs ${least} or newer` : ''}. Update it and try again.${own}`,
+      signed_out: `${name} is not signed in. ${login ? `On this computer, run: ${login}` : 'Sign in with its own command.'}${own}`,
+      limit: `${name} has reached a limit.${own} Nothing else was tried in its place.`,
+      trust: `${name} wants you to trust this folder first. On this computer, run ${command} once in ${this.#bridge.root} and answer its question.`,
+      tools: `${name} could not be used safely.${own}`,
+      crashed: `${name} stopped unexpectedly${typeof e.code === 'number' ? ` with exit code ${e.code}` : ''}. The terminal shows what it wrote. Say something to start it again.`,
+    }[e.kind] ?? `${name} could not do that.${own}`;
+    if (!(e instanceof AgentFault)) this.emit('trouble', String(e.stack ?? e));
+    return new AgentFault(e.kind ?? 'failed', text);
+  }
+
+  // ── Which conversation to go on with. Ids only: the apps keep the conversations. ──
+
+  #sessions() { try { return JSON.parse(readFileSync(this.#file, 'utf8')) ?? {}; } catch { return {}; } }
+
+  #remember(app, session) {
+    const all = this.#sessions();
+    if (all[app]?.[this.#bridge.root] === (session ?? undefined)) return;
+    all[app] = { ...all[app], [this.#bridge.root]: session ?? undefined };
+    mkdirSync(join(this.#file, '..'), { recursive: true, mode: 0o700 });
+    writeFileSync(this.#file, JSON.stringify(all), { mode: 0o600 });
+  }
+}
+
+/** One turn: the person's words, then what the world says about where they were, fenced off. */
+export function prompt({ text, how, device, pointing, pointing_at_start }) {
+  return `The person ${how === 'spoken' ? 'said' : 'typed'} on ${device}:\n${text}\n\nWhere they are and what they point at, from the running world:\n${fromWorld({ pointing, ...(pointing_at_start ? { pointing_at_start } : {}) }).text}`;
+}
+
+/** Shows characters that could hide or reorder part of a request. */
+const visible = (text) => String(text).replace(/[^\P{C}\n\t]|[\u2028\u2029\u115f\u1160\u3164\uffa0]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+
+const DOING = {
+  world_describe: 'Looking around', world_list: 'Looking around', world_get: 'Looking closely', world_pointing: 'Looking where you point', world_screenshot: 'Looking at the picture',
+  world_edit: 'Changing the world', world_undo: 'Undoing', experience_tools: 'Looking around', experience_call: 'Using the experience', source_read: 'Reading the code', source_write: 'Changing the code',
+  rebuild: 'Building', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
+};
+const doingWords = (name) => DOING[name] ?? 'Working';

@@ -1,0 +1,77 @@
+// What the fake agent apps share. They act on words in the request: "paint" uses our tools,
+// "shell" wants to run a command, "wait" goes on until it is stopped, "crash" and "limit" fail,
+// and "count" tells how many turns the conversation has had.
+import { spawn } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+
+const folder = process.env.FAKE_FOLDER;
+const app = process.argv[2];
+export const args = process.argv.slice(3);
+export const LIMIT = "You've hit your usage limit. It resets at 5pm.";
+export const COMMAND = 'echo hi';
+
+/** Notes something for the test to read. */
+export const note = (what) => appendFileSync(join(folder, 'log.jsonl'), `${JSON.stringify({ app, pid: process.pid, ...what })}\n`);
+/** What the test set for this app, such as `{ signedOut: true }`. */
+export const set = () => { try { return JSON.parse(readFileSync(join(folder, 'set.json'), 'utf8'))[app] ?? {}; } catch { return {}; } };
+
+note({ args, cwd: process.cwd(), env: Object.keys(process.env) });
+if (args[0] === '--version') { console.log(set().version ?? '99.0.0'); process.exit(); }
+
+export const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+export function eachMessage(take) {
+  const lines = createInterface({ input: process.stdin });
+  lines.on('line', (line) => { const m = JSON.parse(line); note({ got: m }); take(m); });
+  return lines;
+}
+
+/** A conversation kept on disk, as the apps keep theirs. */
+export const conversation = {
+  file: (id) => join(folder, 'conversations', `${app}-${id}`),
+  has(id) { return existsSync(this.file(id)); },
+  turns(id) { return this.has(id) ? Number(readFileSync(this.file(id), 'utf8')) : 0; },
+  add(id) { mkdirSync(join(folder, 'conversations'), { recursive: true }); writeFileSync(this.file(id), String(this.turns(id) + 1)); },
+  start() { const id = `c${process.pid}`; mkdirSync(join(folder, 'conversations'), { recursive: true }); writeFileSync(this.file(id), '0'); return id; },
+};
+
+/** Starts an MCP server the way an app would, and speaks to it. */
+export async function mcp({ command, args: list, env = {} }) {
+  const child = spawn(command, list, { stdio: ['pipe', 'pipe', 'inherit'], env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env } });
+  const waiting = new Map();
+  let id = 0;
+  createInterface({ input: child.stdout }).on('line', (line) => { const m = JSON.parse(line); waiting.get(m.id)?.(m); });
+  const request = (method, params) => new Promise((done, fail) => {
+    waiting.set(++id, (m) => (m.error ? fail(new Error(m.error.message)) : done(m.result)));
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    child.once('exit', () => fail(new Error('The MCP server ended.')));
+  });
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: app, version: '1' } });
+  const { tools } = await request('tools/list', {});
+  note({ tools: tools.map((t) => t.name) });
+  return { tools, call: (name, input) => request('tools/call', { name, arguments: input }), close: () => child.stdin.end() };
+}
+
+const has = (text, word) => new RegExp(`\\n${word}\\b|^${word}\\b`, 'm').test(text);
+
+/** One turn. Returns the answer, or throws. `ways` has the app's own way to do each thing. */
+export async function act(text, { tools, use, allowed, say, stopped }) {
+  if (has(text, 'crash')) { process.stderr.write('Segmentation fault, sorry\n'); process.exit(3); }
+  if (has(text, 'limit')) throw new Error(LIMIT);
+  if (has(text, 'wait')) { say('Working on it'); await stopped; return null; }
+  if (has(text, 'paint')) {
+    use('world_edit');
+    const r = await tools.call('world_edit', { operations: [{ op: 'set', entity: '1v1', color: '#ff0000' }] });
+    return r.isError ? `It failed: ${r.content[0].text}` : 'It is red now.';
+  }
+  if (has(text, 'page')) {
+    use('source_write');
+    const r = await tools.call('source_write', { path: 'index.html', find: '<title>', replace: '<title>x', rebuild: false });
+    return r.isError ? r.content[0].text : 'Changed.';
+  }
+  if (has(text, 'shell')) return (await allowed()) ? 'It ran.' : 'It was refused.';
+  say('Hello ');
+  say('there.');
+  return 'Hello there.';
+}
