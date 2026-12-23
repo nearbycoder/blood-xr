@@ -233,13 +233,13 @@ test('in a headset a stick walks round it, and a bare hand teleports without a b
   await push('left', 0, -1);
   await page.waitForTimeout(800);
   await push('left', 0, 0);
-  // Four snaps to the left look back at it.
-  for (let i = 0; i < 4; i++) {
-    await push('right', -1, 0);
-    await page.waitForTimeout(120);
-    await push('right', 0, 0);
-    await page.waitForTimeout(120);
-  }
+  // A third of a turn to the left looks back at it. The stick turns smoothly, so hold it until then.
+  await push('right', -1, 0);
+  await page.waitForFunction(([at, turn]) => {
+    const [x, y, z, w] = window.app.x.input.slice(at + 3, at + 7);
+    return Math.atan2(2 * (w * y + x * z), 1 - 2 * (x * x + y * y)) > turn;
+  }, [abi.IN_HEAD, 1.9]);
+  await push('right', 0, 0);
   await page.waitForTimeout(1500);
   await page.screenshot({ path: 'dist/shots/heart-vr-round.png' });
   const there = await eye();
