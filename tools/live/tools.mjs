@@ -25,7 +25,7 @@ export const HOSTED_INSTRUCTIONS = `${WHERE}
 
 Each message is one thing the person just said in the world, with what this computer knows about it already: where they are, what they point at and its size, what is in the world and its own tools, and the code. "this", "that" and "here" mean "best" in "pointing". They stand there waiting and every call costs them a second or two, so act on what you were given, in one call where you can:
 - how something looks, its size, its place, adding or removing things, light: world_edit, with everything in one call. For a hat on something, its position and size are in "pointing" already.
-- something new that is more than a plain shape, such as a car, an animal or a chair: world_edit with "model". In your very first message send a rough one of 3 to 5 parts together with a call to model_help, so that they see it begin; then the details, in one or two calls, and "say" with the last.
+- something new that is more than a plain shape, such as a car, an animal or a chair: world_edit with "model". In your very first message send a rough one of 3 to 5 parts together with a call to model_help, so that they see it begin; then the details, about a dozen parts in each call, and "say" with the last.
 - something one of the world's own tools does, such as a speed: experience_call.
 - new behaviour, or a change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.

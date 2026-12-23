@@ -56,7 +56,7 @@ Metres and degrees. x is right, y up, and **the front of a thing faces +z**. `po
 2. Work in layers: the big shape; then panels, windows, grooves and recesses cut into it; then small things that catch the light: trims, bolts, handles, lamps, vents, hinges, cables. The last layer is what makes it look real, and rows of small things cost one line with `copies`, `around` or `mirror`.
 3. Use at least four materials that differ in shine: paint, chrome, rubber, glass.
 4. Show what is inside: a dark recess, seats behind the glass, an engine under a grille.
-5. Someone is watching it grow. If a rough one stands already, go on under its name: a part of the same name takes the rough one's place, and `remove` takes away what is no longer needed. Send the body with its cuts first, and the small things in a call after it. Don't work out every number beforehand: send it, read the reply, and correct what is off with `change`.
+5. Someone is watching it grow. If a rough one stands already, go on under its name: a part of the same name takes the rough one's place, and `remove` takes away what is no longer needed. Send the body with its cuts first, and then the rest, about a dozen parts in each call, so that something new appears every few seconds. Don't work out every number beforehand: send it, read the reply, and correct what is off with `change`.
 6. An example shows how much detail a thing needs and how to say it. Make your own thing, with its own lines, and not the example again.
 7. Read the reply. `size` tells whether the proportions came out as meant, and `problems` which part didn't.
 
