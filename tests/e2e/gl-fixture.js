@@ -189,7 +189,7 @@ export async function showcase(renderer, options) {
     { shade: SHADE_TEXT, color: [4, 4, 4], flags: MATF_BLEND },
     { shade: SHADE_LIT, metallic: 1, roughness: 0.2, color: [0.9, 0.9, 0.92] }, // 18
     // Seen from close by, seen from far away, and mirroring the sky.
-    { shade: SHADE_LIQUID, texture: 2, roughness: 0.1, color: [0.8, 0.05, 0.03], emissive: [0.2, 0.004, 0.004], metallic: 1.5, params: [-0.9, 0.35, -2, 0.9] },
+    { shade: SHADE_LIQUID, texture: 2, roughness: 0.1, color: [0.8, 0.05, 0.03], emissive: [0.2, 0.004, 0.004], metallic: 1.5, params: [0, 0.1, 0, 0.9] },
     { shade: SHADE_LIQUID, texture: 2, roughness: 0.3, color: [0.8, 0.3, 0.1], emissive: [0.2, 0.02, 0.01], metallic: 1 },
     { shade: SHADE_LIQUID, roughness: 0.1, color: [0.8, 0.05, 0.03], emissive: [0.2, 0.004, 0.004] }, // 21
   ];

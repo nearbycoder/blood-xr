@@ -60,6 +60,7 @@ out highp vec3 v_view;
 #endif
 #if SHADE == LIQUID
 out highp vec3 v_from;
+flat out highp vec4 v_rot;
 #endif
 #ifdef NEEDS_NORMAL
 out mediump vec3 v_normal;
@@ -81,7 +82,8 @@ void main() {
   v_view = VIEW.eye.xyz - world;
 #endif
 #if SHADE == LIQUID
-  v_from = world - m_params.xyz;
+  v_from = a_pos * i_scale.xyz - m_params.xyz;
+  v_rot = i_rot;
 #endif
 #ifdef NEEDS_NORMAL
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
@@ -125,6 +127,7 @@ in highp vec3 v_view;
 #endif
 #if SHADE == LIQUID
 in highp vec3 v_from;
+flat in highp vec4 v_rot;
 #endif
 #ifdef NEEDS_NORMAL
 in mediump vec3 v_normal;
@@ -142,7 +145,8 @@ ${SKY}
 // What is seen from the surface along a direction.
 vec3 around(vec3 dir, float rough) {
 #ifdef TEXTURED
-  highp vec3 d = dir;
+  // Turned back into the mesh's own space, which is the picture's.
+  highp vec3 d = dir + 2.0 * cross(v_rot.xyz, cross(v_rot.xyz, dir) - v_rot.w * dir);
   if (m_params.w > 0.0) {
     // Where the ray meets a ball around the place the picture was taken from.
     highp vec3 p = v_from;
@@ -153,7 +157,8 @@ vec3 around(vec3 dir, float rough) {
   float turn = max(length(dFdx(d)), length(dFdy(d))) * float(textureSize(u_texture, 0).x) * 0.5;
   highp vec2 o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
   if (d.y < 0.0) o = (1.0 - abs(o.yx)) * vec2(o.x < 0.0 ? -1.0 : 1.0, o.y < 0.0 ? -1.0 : 1.0);
-  return textureLod(u_texture, o * 0.5 + 0.5, max(log2(max(turn, 1.0)), rough * 6.0 - 0.6)).rgb * m_emissive.w;
+  vec3 c = textureLod(u_texture, o * 0.5 + 0.5, max(log2(max(turn, 1.0)), rough * 6.0 - 0.6)).rgb;
+  return c * m_emissive.w / (1.0 - min(c, 0.98));
 #else
   return sky(dir.y, rough);
 #endif
@@ -188,6 +193,10 @@ vec3 lit(vec3 base, vec3 n, vec3 v) {
   vec3 nxh = cross(n, h);
   float d = a / (dot(nxh, nxh) + nh * nh * a * a);
   float spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+#if SHADE == LIQUID && defined(TEXTURED)
+  // The picture has the lamps in it.
+  spec = 0.0;
+#endif
   vec3 c = (diffuse + f0 * spec) * e_sun_color.rgb * nl;
 
   c += diffuse * mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);

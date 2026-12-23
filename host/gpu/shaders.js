@@ -70,6 +70,9 @@ struct Surface {
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) @interpolate(flat, either) color: vec4f,
+  // For liquid: the place in the mesh's own space from where its picture was taken, and the turn.
+  @location(4) from_eye: vec3f,
+  @location(5) @interpolate(flat, either) rotation: vec4f,
 }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
@@ -89,6 +92,7 @@ fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz
   out.color = material.color * tint;
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
+  if (SHADE == LIQUID) { out.from_eye = position * scale.xyz - material.params.xyz; out.rotation = rotation; }
   if (SHADE == TEXT) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
     let cell = u32(scale.w + 0.5);
@@ -121,12 +125,13 @@ fn encode(linear: real3) -> real3 {
 }
 
 // What is seen from a liquid's surface along a direction.
-fn around(at: vec3f, dir: real3, rough: real) -> real3 {
+fn around(at: vec3f, rotation: vec4f, dir: real3, rough: real) -> real3 {
   if (!TEXTURED) { return sky(dir.y, rough); }
-  var d = vec3f(dir);
+  // Turned back into the mesh's own space, which is the picture's.
+  var d = turn(vec4f(-rotation.xyz, rotation.w), vec3f(dir));
   if (material.params.w > 0.0) {
     // Where the ray meets a ball around the place the picture was taken from.
-    let p = at - material.params.xyz;
+    let p = at;
     let b = dot(p, d);
     d = normalize(p + d * (sqrt(max(b * b - dot(p, p) + material.params.w * material.params.w, 0.0)) - b));
   }
@@ -135,13 +140,14 @@ fn around(at: vec3f, dir: real3, rough: real) -> real3 {
   var o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
   if (d.y < 0.0) { o = (1.0 - abs(o.yx)) * select(vec2f(1.0), vec2f(-1.0), o < vec2f(0.0)); }
   let level = max(log2(max(turn, 1.0)), f32(rough) * 6.0 - 0.6);
-  return real3(textureSampleLevel(tex, tex_sampler, o * 0.5 + 0.5, level).rgb) * real(material.metallic);
+  let c = real3(textureSampleLevel(tex, tex_sampler, o * 0.5 + 0.5, level).rgb);
+  return c * real(material.metallic) / (1.0 - min(c, real3(0.98)));
 }
 
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything fits f16:
 // the renderer keeps roughness above 0.1, and 1 - NdotH^2 comes from a cross product because the plain subtraction
 // loses the highlight to rounding.
-fn lit(base: real3, n: real3, v: real3, at: vec3f) -> real3 {
+fn lit(base: real3, n: real3, v: real3, at: vec3f, rotation: vec4f) -> real3 {
   let rough = real(material.roughness);
   let metal = select(real(material.metallic), real(0.0), SHADE == LIQUID);
   let f0 = mix(real3(0.04), base, metal);
@@ -162,7 +168,9 @@ fn lit(base: real3, n: real3, v: real3, at: vec3f) -> real3 {
   let lh = max(dot(l, h), 0.0);
   let nxh = cross(n, h);
   let d = a / (dot(nxh, nxh) + nh * nh * a * a);
-  let spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  var spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  // The picture that a liquid mirrors has the lamps in it.
+  if (SHADE == LIQUID && TEXTURED) { spec = 0.0; }
   let sun = (diffuse + f0 * spec) * real3(view.sun_color) * nl;
 
   // Karis's fit of the environment BRDF.
@@ -170,7 +178,7 @@ fn lit(base: real3, n: real3, v: real3, at: vec3f) -> real3 {
   let r = rough * real4(-1.0, -0.0275, -0.572, 0.022) + real4(1.0, 0.0425, 1.04, -0.04);
   let k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
   var mirror: real3;
-  if (SHADE == LIQUID) { mirror = around(at, reflect(-v, n), rough); } else { mirror = mix(sky(ry, rough), ambient(ry), rough * rough); }
+  if (SHADE == LIQUID) { mirror = around(at, rotation, reflect(-v, n), rough); } else { mirror = mix(sky(ry, rough), ambient(ry), rough * rough); }
   return sun + diffuse * ambient(n.y) + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 
@@ -200,19 +208,18 @@ fn lit(base: real3, n: real3, v: real3, at: vec3f) -> real3 {
     line = mix(line, want, saturate(px * 2.0 - 1.0));
     alpha *= real(mix(line.x, 1.0, line.y) * (1.0 - smoothstep(material.params.z, material.params.w, away)));
   } else if (SHADE == LIQUID) {
-    let at = view.eye.xyz - in.to_eye;
     let left = pow(c, real3(real(in.uv.x)));
     let past = 1.0 - max(dot(n, v), 0.0);
-    c = lit(real3(material.emissive) * (1.0 - left), n, v, at);
+    c = lit(real3(material.emissive) * (1.0 - left), n, v, in.from_eye, in.rotation);
     // Light from behind bends a little on its way through.
-    c += around(at, normalize(-v - 0.3 * n), 0.0) * left * (1.0 - past * past * past * past * past);
+    c += around(in.from_eye, in.rotation, normalize(-v - 0.3 * n), 0.0) * left * (1.0 - past * past * past * past * past);
   } else if (TEXTURED) {
     let texel = real4(textureSample(tex, tex_sampler, in.uv));
     c *= texel.rgb;
     alpha *= texel.a;
   }
 
-  if (SHADE == LIT) { c = lit(c, n, v, view.eye.xyz - in.to_eye); }
+  if (SHADE == LIT) { c = lit(c, n, v, in.from_eye, in.rotation); }
   if (SHADE == GLOW) {
     c *= 0.45 + real(material.params.x) * pow(1.0 - saturate(dot(n, v)), real(material.params.y));
   } else if (SHADE != LIQUID) {
