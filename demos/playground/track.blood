@@ -33,6 +33,9 @@ pub struct Track {
     bodies: Vec<bxr.phys.BodyId> = []
     looks: Looks
     pub race: Race = Race {}
+    /// What drives the best lap again.
+    wisps: Vec<bxr.craft.Wisp> = []
+    pale: bxr.MaterialId
     pub shown: bool = false
 }
 
@@ -52,12 +55,14 @@ pub struct Race {
     now: Vec<Mark> = []
     pub ghost: Vec<Mark> = []
     pub ghost_of: str = ""
+    /// A new best lap has been driven, so the ghost needs new looks.
+    changed: bool = false
 }
 
 @derive(Copy)
 struct Mark { pos: math.Vec3, rot: math.Quat }
 
-const PIECES: u64 = 10
+const PIECES: u64 = 12
 
 struct Looks { meshes: Vec<bxr.MeshId>, entities: Vec<bxr.Entity> }
 
@@ -75,6 +80,8 @@ pub fn Track.new(mut w: bxr.World) -> Track {
         w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(3.2, 0.55, 0.30) })
         w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(2.6, 2.1, 1.4) })
         w.material(bxr.Material { color: math.Vec3.new(0.012, 0.011, 0.012), roughness: 0.5 })
+        w.material(bxr.Material { color: math.Vec3.new(0.016, 0.050, 0.036), roughness: 0.9 })
+        w.material(bxr.Material { color: math.Vec3.new(0.040, 0.105, 0.062), roughness: 0.9 })
     ]
     let meshes: Vec<bxr.MeshId> = []
     let entities: Vec<bxr.Entity> = []
@@ -86,7 +93,8 @@ pub fn Track.new(mut w: bxr.World) -> Track {
         meshes.push(mesh)
         entities.push(e)
     }
-    Track { looks: Looks { meshes, entities } }
+    let pale = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, color: math.Vec3.new(0.05, 0.04, 0.045), emissive: math.Vec3.new(0.55, 0.42, 0.38), params: math.Vec4.new(1.4, 2.2, 0.0, 0.0) })
+    Track { pale, looks: Looks { meshes, entities } }
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────────────────────────
@@ -275,7 +283,7 @@ priv fn walk_points(p: [math.Vec3]) -> Vec<Dot> {
 }
 
 /// What an order says a track is like.
-struct Wanted { dots: Vec<Dot>, half: f32, kerbs: bool, walls: bool, grass: bool, bank: f32, at: math.Vec3, yaw: f32 }
+struct Wanted { dots: Vec<Dot>, half: f32, kerbs: bool, walls: bool, grass: bool, trees: bool, hills: f32, bank: f32, at: math.Vec3, yaw: f32 }
 
 priv fn smooth(v: Vec<f32>, times: u64) -> Vec<f32> {
     let a = v.clone()
@@ -300,6 +308,11 @@ priv fn stations_of(want: Wanted) -> bxr.phys.Road {
     xs = smooth(xs, 6)
     zs = smooth(zs, 6)
     ys = smooth(ys, 14)
+    // Hills come and go twice and three times a lap, and the start is level.
+    for i in 0..n {
+        let a = i.to_f32() / n.to_f32() * std.f32.TAU
+        ys[i] += want.hills * (0.34 * (1.0 - std.f32.cos(2.0 * a)) + 0.16 * (1.0 - std.f32.cos(3.0 * a)))
+    }
     let (s, c) = std.f32.sin_cos(want.yaw)
     let pos: Vec<math.Vec3> = []
     let x0 = xs[0]
@@ -353,7 +366,8 @@ priv fn stations_of(want: Wanted) -> bxr.phys.Road {
         // The low edge stays on the ground.
         let half = want.half
         let high = sl.abs() * (half + kl[i])
-        let raised = p.y > BRIDGE
+        // Over hills it lies on a bank of earth, and otherwise it is a bridge.
+        let raised = p.y > BRIDGE && want.hills <= 0.0
         let left_out = bends[i] < 0.0
         let hard = bends[i].abs() > 0.010
         let stuff: u32 = if want.grass { bxr.phys.ON_GRASS } else { bxr.phys.ON_GROUND }
@@ -361,7 +375,7 @@ priv fn stations_of(want: Wanted) -> bxr.phys.Road {
             pos: math.Vec3.new(p.x, p.y + high, p.z), ahead, right, up: right.cross(ahead), at: gone, half
             kerbs: if raised { math.Vec2.splat(0.35) } else { math.Vec2.new(kl[i], kr[i]) }
             beside: [if want.grass && hard && left_out { bxr.phys.ON_GRAVEL } else { stuff }, if want.grass && hard && !left_out { bxr.phys.ON_GRAVEL } else { stuff }]
-            verge: if raised { 0.0 } else if want.grass { 6.0 } else { 2.0 }, bend: bends[i]
+            verge: if raised { 0.0 } else { (if want.grass { 6.0 } else { 2.0 }) + p.y * 2.2 }, bend: bends[i]
         })
         gone += p.distance(q)
     }
@@ -449,6 +463,8 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
     let lamp = bxr.geo.Mesh.new()
     let white = bxr.geo.Mesh.new()
     let black = bxr.geo.Mesh.new()
+    let fir = bxr.geo.Mesh.new()
+    let leaf = bxr.geo.Mesh.new()
     let st = r.stations.clone()
     let always = true
     strip(mut tar, r, |i| side(st[i], -st[i].half, 0.0), |i| side(st[i], 0.0, 0.0), |i| always || i == 0, 4.0)
@@ -491,11 +507,12 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
         }
     }
     // Bridges: an edge beam on both sides, a plate below, and pillars.
+    if want.trees { t.plant(mut fir, mut leaf, mut deck, mut p, r) }
     for i in 0..n {
         let s = st[i]
         let j = (i + 1) % n
         if s.pos.y < 0.25 && st[j].pos.y < 0.25 { continue }
-        let raised = s.pos.y > BRIDGE
+        let raised = s.verge == 0.0
         let long = s.pos.distance(st[j].pos)
         let d = st[j].pos.sub(s.pos).normalize_or_zero()
         let rot = bxr.craft.frame_along(d.neg(), s.up.sub(d.scale(d.dot(s.up))).normalize_or_zero())
@@ -571,7 +588,7 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
     for k in 0..5u64 {
         for face in [-1.0f32, 1.0] { block(mut lamp, s.pos.add(s.right.scale((k.to_f32() - 2.0) * 1.1)).add(math.Vec3.Y.scale(5.6)).sub(s.ahead.scale(face * 0.26)), yaw, math.Vec3.new(0.34, 0.34, 0.04)) }
     }
-    let parts = [tar, bone, red, grass, gravel, deck, wall, lamp, white, black]
+    let parts = [tar, bone, red, grass, gravel, deck, wall, lamp, white, black, fir, leaf]
     for k in 0..PIECES {
         let has = parts[k].triangle_count() > 0
         w.update_mesh(t.looks.meshes[k], parts[k].clone())
@@ -582,6 +599,40 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
     t.shown = true
 }
 
+/// Firs beside the road, wherever no other piece of it goes by.
+priv fn Track.plant(mut t: Track, mut fir: bxr.geo.Mesh, mut leaf: bxr.geo.Mesh, mut trunk: bxr.geo.Mesh, mut p: bxr.phys.Physics, r: bxr.phys.Road) {
+    let n = r.stations.len()
+    let every = std.num.max(n / 120, 2)
+    let made: u64 = 0
+    for i in 0..n {
+        if i % every != 0 { continue }
+        for way in [-1.0f32, 1.0] {
+            let k = (i * 2 + (if way > 0.0 { 1 } else { 0 })).to_i32()
+            let a = bxr.geo.unit(bxr.geo.hash2(7, k, 5))
+            let b = bxr.geo.unit(bxr.geo.hash2(19, k, 5))
+            if a < 0.18 { continue }
+            let s = r.stations[i]
+            let out = math.Vec3.new(s.right.x, 0.0, s.right.z).normalize_or_zero().scale(way * (s.half + s.verge + 2.2 + b * b * 16.0))
+            let at = math.Vec3.new(s.pos.x, 0.0, s.pos.z).add(out).add(s.ahead.scale((a - 0.5) * 3.0))
+            at.y = 0.0
+            let clear = true
+            for q in r.stations {
+                let dx = q.pos.x - at.x
+                let dz = q.pos.z - at.z
+                let need = q.half + std.f32.max(q.verge, 1.0) + 1.3
+                if dx * dx + dz * dz < need * need { clear = false; break }
+            }
+            if !clear || made >= 220 { continue }
+            made += 1
+            let h = 3.2 + a * 3.4
+            block(mut trunk, at.add(math.Vec3.Y.scale(h * 0.12)), math.Quat.IDENTITY, math.Vec3.new(0.24, h * 0.24, 0.24))
+            fir.append(bxr.geo.cone(h * 0.27, h * 0.62, 8), math.Transform.from_translation(at.add(math.Vec3.Y.scale(h * 0.46))))
+            leaf.append(bxr.geo.cone(h * 0.19, h * 0.50, 8), math.Transform.from_translation(at.add(math.Vec3.Y.scale(h * 0.78))))
+            t.bodies.push(p.add(bxr.phys.Body { shape: .Box { half: math.Vec3.new(0.2, h * 0.5, 0.2) }, kind: .Static, pos: at.add(math.Vec3.Y.scale(h * 0.5)), rot: math.Quat.IDENTITY, friction: 0.5 }))
+        }
+    }
+}
+
 fn Track.take_down(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics) {
     for b in t.bodies { p.remove(b) }
     t.bodies.clear()
@@ -589,6 +640,8 @@ fn Track.take_down(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics) {
     for e in t.looks.entities { w.set_shown(e, false) }
     t.shown = false
     t.race = Race {}
+    for q in t.wisps { w.despawn(q.entity) }
+    t.wisps.clear()
 }
 
 // ── The clock ──────────────────────────────────────────────────────────────────────────────────
@@ -614,12 +667,32 @@ fn Race.follow(mut r: Race, road: bxr.phys.Road, pos: math.Vec3, rot: math.Quat,
     if whole {
         r.last = r.time
         r.laps += 1
-        if r.best <= 0.0 || r.time < r.best { r.best = r.time; r.ghost = r.now.clone(); r.ghost_of = who.clone() }
+        if r.best <= 0.0 || r.time < r.best { r.best = r.time; r.ghost = r.now.clone(); r.ghost_of = who.clone(); r.changed = true }
     }
     r.on = true
     r.time = 0.0
     r.now.clear()
     whole
+}
+
+/// Drives the best lap again beside whoever is on a new one.
+fn Track.haunt(mut t: Track, mut w: bxr.World, y: bxr.craft.Yard, i: u64) {
+    if t.race.changed {
+        t.race.changed = false
+        for q in t.wisps { w.despawn(q.entity) }
+        t.wisps = y.wisps(mut w, i, t.pale)
+    }
+    if t.wisps.is_empty() { return }
+    let at = t.race.time * 10.0
+    let k = at.to_u64()
+    if !t.race.on || k + 1 >= t.race.ghost.len() { bxr.craft.carry_wisps(mut w, t.wisps, math.Vec3.ZERO, math.Quat.IDENTITY, false); return }
+    let a = t.race.ghost[k]
+    let b = t.race.ghost[k + 1]
+    let u = at - k.to_f32()
+    let pos = a.pos.lerp(b.pos, u)
+    // Not while it would stand in the driver's face.
+    let clear = pos.distance(y.things[i].pos) > 2.6
+    bxr.craft.carry_wisps(mut w, t.wisps, pos, a.rot.slerp(b.rot, u), clear)
 }
 
 /// Minutes, seconds and hundredths.
@@ -648,13 +721,15 @@ fn Game.lay(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
     let fresh = v.get_view("path").is_some() || v.get_view("points").is_some() || v.get_view("shape").is_some()
     if !fresh && !g.track.shown { return "There is no track to change yet. Say \"shape\", one of $KNOWN, or \"path\", like \"S180 L180/60 S180 L180/60\"." }
     if fresh { for key in ["path", "points", "shape", "size"] { order = bxr.craft.with_field(order, key, .Null) } }
+    // Another shape is another track, on the same spot.
+    if v.get_view("shape").is_some() { for key in ["width", "kerbs", "walls", "grass", "trees", "hills", "bank"] { order = bxr.craft.with_field(order, key, .Null) } }
     if v is .Object { keys, values } {
         for i in 0..keys.len() {
             let key: str = keys[i].clone()
             match key {
-                "path" | "points" | "shape" | "size" | "width" | "kerbs" | "walls" | "grass" | "bank" | "at" | "turn" => order = bxr.craft.with_field(order, key, values[i].clone())
+                "path" | "points" | "shape" | "size" | "width" | "kerbs" | "walls" | "grass" | "trees" | "hills" | "bank" | "at" | "turn" => order = bxr.craft.with_field(order, key, values[i].clone())
                 "ride" | "car" | "rivals" | "say" | "name" | "thing" | "draft" => {}
-                _ => wrongs.push("\"$key\" means nothing for a track. There are path, points, shape, size, width, kerbs, walls, grass, bank, at, turn, car, ride and rivals.")
+                _ => wrongs.push("\"$key\" means nothing for a track. There are path, points, shape, size, width, kerbs, walls, grass, trees, hills, bank, at, turn, car, ride and rivals.")
             }
         }
     }
@@ -719,6 +794,12 @@ fn Game.lay_as(mut g: Game, mut w: bxr.World, order: std.json.Value, mut wrongs:
             let name = std.text.ascii_lower_str(bxr.craft.text_field(order, "shape") ?? "oval")
             let .Some(path) = known_path(name) else { wrongs.push("There is no shape \"$name\". There are $KNOWN; or write a \"path\", like \"S180 L180/60 S180 L180/60\"."); return false }
             text = path
+            // Karts drive among hills and firs unless they are told otherwise.
+            if name == "kart" || name == "kart track" {
+                if order.get_view("hills") is .None { keep = bxr.craft.with_field(keep, "hills", parse_order("2.4")) }
+                for key in ["trees", "walls"] { if order.get_view(key) is .None { keep = bxr.craft.with_field(keep, key, .Bool { value: true }) } }
+                if order.get_view("width") is .None { keep = bxr.craft.with_field(keep, "width", parse_order("8.5")) }
+            }
         }
         let legs = read_path(text, mut wrongs)
         if legs.len() < 2 { wrongs.push("A path needs straights and bends, like \"S180 L180/60 S180 L180/60\"."); return false }
@@ -735,7 +816,7 @@ fn Game.lay_as(mut g: Game, mut w: bxr.World, order: std.json.Value, mut wrongs:
         keep = bxr.craft.with_field(keep, "shape", .Null)
         dots = walk_legs(legs)
     }
-    let half = std.f32.clamp(bxr.craft.number_field(order, "width") ?? 11.0, 4.0, 40.0) * 0.5
+    let half = std.f32.clamp(bxr.craft.number_field(keep, "width") ?? 11.0, 4.0, 40.0) * 0.5
     if bxr.craft.number_field(order, "bank") is .Some(b) { bank = std.f32.clamp(b, 0.0, 40.0) }
     // It starts a few steps ahead of them, passes from left to right, and turns away.
     let look = bxr.input.heading(g.eye)
@@ -750,7 +831,7 @@ fn Game.lay_as(mut g: Game, mut w: bxr.World, order: std.json.Value, mut wrongs:
     if order.get_view("at") is .Some(q) { if place_of(q) is .Some(p) { at = math.Vec3.new(p.0.x, 0.0, p.0.z) } }
     keep = bxr.craft.with_field(keep, "turn", parse_order("${std.f32.round(yaw * 572.9578) / 10.0}"))
     keep = bxr.craft.with_field(keep, "at", parse_order("[${metre(at.x)},${metre(at.z)}]"))
-    let want = Wanted { dots, half, kerbs: yes(order, "kerbs", true), walls: yes(order, "walls", false), grass: yes(order, "grass", true), bank, at, yaw }
+    let want = Wanted { dots, half, kerbs: yes(order, "kerbs", true), walls: yes(keep, "walls", false), grass: yes(keep, "grass", true), trees: yes(keep, "trees", false), hills: std.f32.clamp(bxr.craft.number_field(keep, "hills") ?? 0.0, 0.0, 14.0), bank, at, yaw }
     g.track.build(mut w, mut g.yard.phys, want)
     g.track.source = keep.encode()
     g.yard.stir()
