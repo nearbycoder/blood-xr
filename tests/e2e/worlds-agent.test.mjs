@@ -62,13 +62,18 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   assert.match(await things(), /Nothing yet/);
   await agent.call('experience_call', { name: 'track', args: { shape: 'oval', car: 'comet hopper' } });
   const track = await things();
-  await page.waitForTimeout(2500);
   await agent.call('worlds', { do: 'open', world: 'Harbour' });
   await agent.call('worlds', { do: 'open', world: 'racetrack' });
   await page.waitForTimeout(500);
   assert.match(track, /comet hopper/);
   assert.match(await things(), /comet hopper/);
   await page.screenshot({ path: 'dist/shots/worlds-racetrack.png' });
+  // Asked to keep it, it does so at once, though by itself it takes a second and a half.
+  await page.evaluate(() => {
+    app.x.command(JSON.stringify({ op: 'tool', name: 'track', args: { shape: 'oval' } }));
+    app.keepNow();
+  });
+  assert.match(await page.evaluate(() => Object.values(app.saves()).join()), /oval|path/);
   await agent.call('worlds', { do: 'open', world: 'Harbour' });
 
   // Whoever was listening before the first of these still is.

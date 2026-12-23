@@ -97,11 +97,7 @@ class Own {
 
   soon() {
     this.#dirty = true;
-    if (this.#worlds.hasty) {
-      this.#jot();
-      this.flush();
-      return;
-    }
+    if (this.#worlds.hasty) return this.hurry();
     this.#timer ||= setTimeout(() => this.flush(), SOON);
   }
 
@@ -112,6 +108,13 @@ class Own {
   #jot() {
     const { changes, code, saves, changed } = this.world;
     try { localStorage.setItem(late(this.id), JSON.stringify({ since: [this.#since, changed], changes, code, saves })); } catch { /* the other way may still do */ }
+  }
+
+  /** Writes what isn't written yet, both ways, since the page may be going. */
+  hurry() {
+    if (!this.#dirty) return;
+    this.#jot();
+    this.flush();
   }
 
   /** Writes what isn't written yet. Resolves to '' or why it couldn't. */
@@ -174,7 +177,7 @@ export class Worlds {
     });
     const { signal } = this.#listeners;
     // Whether this hears of it before or after host/edit has handed over the last changes is chance.
-    const going = (is) => () => { this.#going = is; if (this.hasty) app.world?.flush(); };
+    const going = (is) => () => { this.#going = is; if (this.hasty) app.world?.hurry(); };
     document.addEventListener('visibilitychange', going(false), { signal });
     addEventListener('pagehide', going(true), { signal });
     addEventListener('pageshow', going(false), { signal });
@@ -243,6 +246,7 @@ export class Worlds {
   async save({ name = '', about = '' } = {}) {
     const { app } = this;
     const edit = await app.editor();
+    app.keepNow();
     const wanted = line(name, MOST.name), purpose = line(about, MOST.about);
     const stand = edit.stands() ?? app.world?.world.stand ?? null;
     let own = app.world;

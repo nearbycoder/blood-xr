@@ -75,7 +75,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/world` | `bxr` | Entities, materials, culling, events |
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/fluid` | `bxr.fluid` | Liquid made of particles, and the skin around it |
-| `engine/model` | `bxr.model` | Detailed parts, [workshop lighting and sheet metal](WORKSHOP.md) |
+| `engine/workshop` | `bxr.workshop` | [Rooms, machines and things that break](WORKSHOP.md) |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |

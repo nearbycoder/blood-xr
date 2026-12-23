@@ -1,5 +1,62 @@
 # A workshop in a running world
 
+## From an empty world
+
+Use `world_edit`. The first call puts the subject in sight and lights it. Keep adding to the
+same named model. Each call can be undone separately. The person sees changes while the engine
+bakes the next meshes. No source change or rebuild is needed.
+
+```json
+[
+  {"op":"model","name":"cabinet","position":[0,0,-4],"parts":{
+    "case":{"box":[1.7,2,0.65],"at":[0,1,0],"look":"blue paint"},
+    "cover":{"box":[1.4,1.6,0.05],"at":[0,1,0.35],"look":"steel"}
+  },"tear":["cover"]},
+  {"op":"scene","size":[10,5,16],"ribs":5,"wet":0.75,
+    "lamps":[{"at":[2,3,-3],"color":"#ffac70","power":6,"shaft":true}]}
+]
+```
+
+`scene_plan` reads the current design. Ask for `preset` factory or chapel for an editable example.
+Send changed fields with `op` scene. An array replaces an array. Parts and looks merge by name.
+Set a part to null to remove it. Use `replace:true` for a new plan. A room appears as a model
+called architecture. Change the plan for lasting changes to its parts.
+
+- Use metres and degrees. The viewer faces −Z. The floor is at `elevation`, normally 0.
+  `size` gives width, height and depth. `center` and `entry` take [x,0,z]. A plan moves
+  the tracking origin once. Head height comes from tracking.
+- Walk the `outline` in [x,z] points. Wall 0 goes from the first to the second. Omit walls
+  with `open`, or cut `openings` of [wall, distance along it, width, height, sill].
+  Set `panels` to their width in metres, or false for a plain wall. `setbacks` varies
+  the depth of each bay. `windows` adds sills, glass and rooms behind them. For rock,
+  `relief` gives a depth in metres, with an unbroken floor by default. `ribs` counts
+  supports and `vault` gives the rise of the roof. Set `heights` per wall.
+  Give each item of `levels` and `stairs` an `at` and a `size`.
+- `wall`, `trim` and `floor` take model looks. `water` sets a depth. A `pool` takes
+  `at`, `size`, `color` and `ripples`. A `label` in `labels` takes ASCII `text`,
+  `at`, `turn`, `size` and `color`. It faces +Z.
+- A soft light aims at `focus`, normally the first model position. Move it with
+  `key:{at,color,power}` or switch it off with `key:false`. Upright models cast
+  soft contact shadows on the floor or water. The default dark room limits the
+  brightness of haze across edits. For daylight send `dark:false`.
+- Each of up to 64 lamps takes `at`, `color`, `power`, `reach`, `radius` and a `shape`
+  of ball, strip, box, candle or hidden. Set `shaft:true` for a beam. Use `fog` and
+  `far` for the haze. Each item of `effects` has a `kind` of rain, spray, sparks,
+  fire, smoke, shaft or glow, with `at`, `size`, `turn`, `count`, `speed` and `color`.
+- A model's `tear` takes up to 24 named parts. Squeeze and pull or drag with the mouse.
+  Each part bends and comes free as one rigid body. A model can also take
+  `"rig":{"links":["upper","lower","tool"],"hand":"left","base":[0,1,0],"bend":[-1,0,0],"lengths":[1,1,0],"gain":3}`.
+  Centre both links on their own origins along Y. Lengths give the two lengths and
+  extra travel. The end follows a tracked grip or the page cursor through a spring.
+- The built-in `car`, `arms`, `mill` and `storage` switches add full assemblies.
+  They are sized for the factory plan, with its floor at −0.85 m.
+
+The room picture uses the lamps and boxes around up to 24 large model materials.
+It updates after building. It cannot follow every moving piece. Vertex light uses
+local occlusion and an estimate of light returned from the floor.
+
+## A worn part
+
 Ask for a chipped yellow barrier beside the car, with black hazard stripes, bolts and a caged lamp.
 The agent can send this to `world_edit` as one undoable operation.
 
@@ -23,6 +80,8 @@ The agent can send this to `world_edit` as one undoable operation.
 ```
 
 Use `wear` on a named look. Chips, rust, grime, scratches and wet run from 0 to 1.
+Wear is slight by default. A new, clean or polished finish keeps wetness and seams
+but has no damage. Grime collects in sheltered spots and at the base of walls.
 Stripes and plates are repeat distances in metres. Use a rough dark paint with wet 1 and plates
 1.25 for a wet floor. The finish uses the model's own occlusion. Give an edge a radius to let it
 catch light. Model coordinates stay with moving parts. A repaint leaves the original bake in place.
@@ -86,6 +145,6 @@ On the page, hold the mouse button near the middle of the car and drag up. W fee
 S pulls back, A and D move across. Space also closes the claws. Hold Shift to use the right
 claw alone. R brings a fresh car. The agent can call `fresh_car` or `finish` with wet, chips or rust.
 
-The car uses a single box for physics. Dents change the rendered shell and the hood has its own
-breakable seam. After the rollers take hold the mill drives the car and compresses its visible
+The car uses a single box for physics. Dents change the rendered shell and the hood and front doors have their own
+breakable seams. After the rollers take hold the mill drives the car and compresses its visible
 parts. A rebuild keeps the roller phase and starts a fresh car.

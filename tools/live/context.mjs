@@ -92,6 +92,9 @@ export class Context {
   constructor(bridge) { this.#bridge = bridge; }
 
   /** For a conversation that starts, or one that may have forgotten. */
+  /** The tools of the world that was told about last. */
+  tools = [];
+
   forget() { this.#world = ''; this.#code.clear(); }
 
   /**
@@ -110,14 +113,16 @@ export class Context {
     let names = '';
     try {
       const [world, { tools }] = await Promise.all([ask('describe'), ask('tools')]);
+      this.tools = tools;
       const by = (list, key) => new Map((list ?? []).map((v) => [v[key], v]));
       const meshes = by(world.meshes, 'mesh'), materials = by(world.materials, 'material');
       out.pointing = measured(pointing, meshes, materials);
       out.pointing_at_start = measured(before, meshes, materials);
       // What moves or was just made isn't news. Another page, other code or another set of things is.
       const own = peer.world && { name: peer.world.name, ...(peer.world.about && { about: peer.world.about }), starts_from: peer.experience };
-      const is = JSON.stringify([peer.experience, peer.name, this.#bridge.lastBuild?.at ?? '', tools, peer.world?.id, own]);
-      if (is !== this.#world) out.world = fit({ ...(own && { their_own_world: own }), ...world, tools }, MAX_WORLD);
+      const models = this.#bridge.library?.list().map((m) => m.name) ?? [];
+      const is = JSON.stringify([models, peer.experience, peer.name, this.#bridge.lastBuild?.at ?? '', tools, peer.world?.id, own]);
+      if (is !== this.#world) out.world = fit({ ...(own && { their_own_world: own }), ...world, tools, ...(models.length ? { their_own_models: models } : {}) }, MAX_WORLD);
       this.#world = is;
       const at = [pointing, before].flatMap((p) => Object.values(p ?? {})).filter((h) => h?.id && h.id === pointing?.best);
       names = at.map((h) => [h.name, h.mesh, h.material].filter((n) => n && !/^(mesh|material):\d+$/.test(n)).join(' ')).join(' ');

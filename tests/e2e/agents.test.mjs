@@ -55,6 +55,33 @@ test('choose an app on the page, ask it for a change, allow one request and stop
   assert.deepEqual(errors, []);
 });
 
+test('a model shows while Claude Code still writes it, and one that never comes goes away', { timeout: 60_000 }, async (t) => {
+  const { terminal, page, errors, choose, say } = await visit(t, ['--agent', 'ask']);
+  await choose('claude');
+  await terminal.until(/Claude Code is ready/);
+  const parts = () => page.evaluate(async () => (await app.live.command({ op: 'get', entities: ['tower'] })).reply.model?.parts ?? null);
+  const seen = async (answer) => {
+    const all = new Set();
+    let over = false;
+    answer.finally(() => { over = true; });
+    while (!over) { const now = await parts().catch(() => null); if (now) all.add(Object.keys(now).join(' ')); }
+    return [...all];
+  };
+  let answer = say('model never');
+  assert.ok((await seen(answer)).includes('low'));
+  assert.equal(await answer, 'I thought better of it.');
+  assert.equal(await parts().catch(() => null), null);
+  answer = say('model');
+  const shown = await seen(answer);
+  assert.ok(shown.includes('low') && shown.includes('low middle'), JSON.stringify(shown));
+  assert.equal(await answer, 'It stands.');
+  assert.deepEqual(Object.keys(await parts()), ['low', 'middle', 'high']);
+  const undone = await page.evaluate(async () => (await app.live.command({ op: 'undo' })).reply);
+  assert.ok(undone.ok);
+  assert.equal(await parts().catch(() => null), null, 'one step takes all of it away');
+  assert.deepEqual(errors, []);
+});
+
 test('in a headset: allow and refuse on the panel, and closing it or going away is a refusal', { timeout: 90_000 }, async (t) => {
   const { terminal, page, errors, say, asked, told } = await visit(t, ['--agent', 'codex'], { headset: true });
   await page.waitForFunction(() => app.live.state.agent.id === 'codex');

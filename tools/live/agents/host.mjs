@@ -13,6 +13,7 @@ import { HOSTED_INSTRUCTIONS, ToolFault, createTools, fromWorld } from '../tools
 import { APPS, inspect } from './apps.mjs';
 import { ClaudeAgent, approveTool } from './claude.mjs';
 import { Door } from './door.mjs';
+import { Growing } from './growing.mjs';
 import { Journal } from './journal.mjs';
 import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
@@ -36,6 +37,8 @@ export class Host extends EventEmitter {
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
   #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false; #web = new Set(); #words = '';
   #home; #journal = null; #steps = new Map(); #remark = ''; #lost = false;
+  // What it is writing goes to the page of whoever asked for it.
+  #growing = new Growing((request) => this.#bridge.ask(this.#speaker ?? this.#bridge.choose()[0], 'command', { request: this.#bridge.library?.expand(request) ?? request }));
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
@@ -51,7 +54,8 @@ export class Host extends EventEmitter {
     this.#context = new Context(bridge);
     this.#tools = createTools(bridge, {
       ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
-      web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to) },
+      before: () => this.#growing.settle(),
+      web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to), chooser: () => this.#agent?.chooser?.() ?? null },
       watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
     });
     this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
@@ -319,6 +323,7 @@ export class Host extends EventEmitter {
     try {
       const known = this.#speaker ? await this.#context.about(m, this.#speaker) : {};
       if (this.#stopping) return await this.#speak(m, 'Stopped.');
+      this.#growing.knows(this.#context.tools);
       answer = await this.#agent.turn(prompt({ ...m, ...known }));
     } catch (e) {
       if (e.kind !== 'gone' || again) throw e;
@@ -330,6 +335,7 @@ export class Host extends EventEmitter {
       return this.#one(m, true);
     } finally {
       this.#now = null;
+      await this.#growing.end();
       this.#send(true);
       for (const key of [...this.#steps.keys()]) this.#stepped(key, { stopped: true });
     }
@@ -369,6 +375,8 @@ export class Host extends EventEmitter {
     this.#agent = new app.agent({
       app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p),
       step: (key, tool, input) => this.#step(key, tool, input), stepped: (key, result) => this.#stepped(key, result), using: (u) => this.#uses(u),
+      writing: ({ tool, id, more, ended }) => { if (tool) this.#growing.begin(tool, id); else if (more) this.#growing.more(more); else if (ended) this.#growing.ended(ended); },
+      coming: (name, json) => { if (name === 'browser_find') this.#bridge.browse?.expect?.(wordsOf(json), () => this.#agent?.chooser?.() ?? null); },
     });
     const before = this.#session(app.id);
     this.#lost ||= !before && !!this.#sessions()[app.id]?.[this.#bridge.root];
@@ -606,4 +614,10 @@ function besides(more, text) {
   if (Object.keys(rest).join() === 'input' && typeof rest.input === 'object') rest = rest.input;
   // A text of several lines stays quoted, or it could pass for the lines after it.
   return Object.entries(rest).map(([k, v]) => `${k}: ${typeof v === 'string' && !/[\n\r]/.test(v) ? v : JSON.stringify(v, null, 2)}`).join('\n');
+}
+
+/** What a call to look for something that is still being written will look for, once that much of it is there. */
+export function wordsOf(json) {
+  const m = /(?:^\s*\{|,)\s*"find"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(json);
+  try { return m ? JSON.parse(m[1]) : ''; } catch { return ''; }
 }

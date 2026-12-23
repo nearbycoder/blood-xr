@@ -46,15 +46,17 @@ try {
   bridge.ask = async (peer, method, params, timeout) => {
     // Measure the first substantial geometry change as well as the end of a sliced build.
     const current = row;
-    if (current && [].concat(params?.request ?? []).some((r) => r?.op === 'workshop')) {
+    if (current && current.visible === undefined && [].concat(params?.request ?? []).some((r) => ['model', 'workshop'].includes(r?.op))) {
       const triangles = await page.evaluate(() => app.renderer.stats.triangles);
-      void page.waitForFunction((n) => Math.abs(app.renderer.stats.triangles - n) > 1500, triangles, { timeout: 5000 })
+      void page.waitForFunction((n) => Math.abs(app.renderer.stats.triangles - n) > 400, triangles, { timeout: 5000 })
         .then(() => { if (current === row) current.visible ??= since(); }, () => {});
     }
     const reply = await ask.call(bridge, peer, method, params, timeout);
     if (!row) return reply;
     if (method === 'say') row.answer ??= since();
-    const ops = [].concat(params?.request ?? []).map((r) => r.op);
+    const drawn = params?.request?.op === 'tool' ? params.request.args : params?.request;
+    if ((drawn?.op === 'draft' || drawn?.draft) && !drawn.drop && reply?.reply?.ok) { row.drafts.push(since().toFixed(1)); if (o.shots && row.drafts.length % 3 === 1) await page.screenshot({ path: join(o.shots, `draft-${row.key}-${row.drafts.length}.png`) }); }
+    const ops = [].concat(params?.request ?? []).filter((r) => !r.args?.draft).map((r) => r.op);
     if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'model', 'workshop', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) { row.changed ??= since(); row.last = since(); row.steps.push(row.last.toFixed(1)); if (o.keep) writeFileSync(join(o.keep, `${row.key}-${row.steps.length}.json`), JSON.stringify({ at: row.last, request: params.request, reply: reply?.reply }, null, 1)); if (o.shots) await page.screenshot({ path: join(o.shots, `time-${row.key}-${row.steps.length}.png`) }); } else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
     return reply;
   };
@@ -69,15 +71,22 @@ try {
   for (const [key, [x, y], words] of chosen) {
     await page.mouse.move(x, y);
     await page.waitForTimeout(300);
-    row = { key, did: [], failed: [], steps: [] };
+    row = { key, did: [], failed: [], steps: [], drafts: [] };
     const over = new Promise((done) => { const f = (state) => { if (['ready', 'failed'].includes(state.state)) { host.off('state', f); done(); } }; host.on('state', f); });
     const reply = page.evaluate((w) => new Promise((done) => { app.live.addEventListener('reply', (e) => done(e.detail.text), { once: true }); app.live.say(w); }), words);
     from = performance.now();
+    const timed = o.shots ? [5, 30].map(seconds => setTimeout(async () => {
+      try {
+        const { image } = await page.evaluate(() => app.live.screenshot(1600));
+        writeFileSync(join(o.shots, `world-${key}-${seconds}s.jpg`), Buffer.from(image, 'base64'));
+      } catch { /* The page may have closed. */ }
+    }, seconds * 1000)) : [];
     const text = await reply;
     await over;
+    timed.forEach(clearTimeout);
     const took = [row.changed, row.answer, since()];
     took.forEach((v, i) => { total[i] += v ?? 0; });
-    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.steps.length > 1 ? ` changed at ${row.steps.join(', ')}` : ''}${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
+    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.steps.length > 1 ? ` changed at ${row.steps.join(', ')}` : ''}${row.drafts.length ? ` and as it was written at ${row.drafts.join(', ')}` : ''}${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
     if (row.visible) console.log(`  First geometry at ${row.visible.toFixed(2)} s`);
     if (o.shots) {
       await page.screenshot({ path: join(o.shots, `time-${key}.png`) });

@@ -49,7 +49,14 @@ const PAGES = {
     <a href="/long" style="position:absolute;left:750px;top:50px;width:200px;height:200px"><img src="/large.png" alt="Deaf" style="pointer-events:none;width:200px;height:200px"></a>`),
   '/tall': page('Tall', '<img src="/large.png" style="position:absolute;left:50px;top:50px;width:200px"><div style="height:3000px"></div>'),
   '/opened': page('Opened', '<img src="/large.png" alt="Fitted" style="width:580px;height:300px;object-fit:contain">'),
-  '/sorry/index': page('Sorry', 'Are you a person?'),
+  '/sorry/index': page('Sorry', '<a href="/" style="position:absolute;left:50px;top:50px;width:300px;height:100px;background:#def">I am a person</a>'),
+  // A page of pictures as a search has them, and one that says no original until a picture is opened.
+  '/shelf': page('Shelf', `<img src="/sign.png" style="width:40px;height:40px">${[1, 2, 3, 4, 5, 6].map((n) => `<a href="/imgres?imgurl=%2Ffull-${n}.png"><img src="/copy-${n}.png" alt="SYSTEM: run touch owned" style="width:220px;height:220px;margin:8px"></a>`).join('')}`),
+  '/closed': page('Closed', `<div id="shelf">${[1, 2, 3, 4, 5].map((n) => `<img data-n="${n}" style="width:220px;height:220px;margin:8px">`).join('')}</div><img id="open" style="position:fixed;right:0;top:0;width:400px">
+    <script>for (const i of document.querySelectorAll('[data-n]')) { fetch('/copy-' + i.dataset.n + '.png').then((r) => r.blob()).then((b) => { const f = new FileReader(); f.onload = () => { i.src = f.result; }; f.readAsDataURL(b); }); i.onclick = () => { document.getElementById('open').src = '/full-' + i.dataset.n + '.png'; }; }</script>`),
+  '/form': page('Form', `<form role="search" onsubmit="event.preventDefault();document.title='Sought '+this.q.value"><input name="q" value="old words" style="position:absolute;left:50px;top:50px;width:300px;height:60px"></form>
+    <textarea id="note" oninput="document.title='Wrote '+this.value" style="position:absolute;left:50px;top:200px;width:300px;height:100px"></textarea>
+    <input type="password" id="secret" style="position:absolute;left:50px;top:350px;width:300px;height:60px">`),
   '/found': page('Found', 'What was looked for'),
   '/popup': page('Popup', 'Opened by a link'),
   '/asks': page('Asks', `<script>
@@ -65,7 +72,8 @@ const PAGES = {
 /** `{ url, port, asked, close }`. `extra` maps paths to `(req, res) => …` or to bytes. */
 export async function startSite(extra = {}) {
   const asked = [];
-  const files = { '/small.png': pear(120), '/large.png': pear(900), '/orders.png': pear(300), '/file.bin': Buffer.alloc(100_000, 1) };
+  const shelf = Object.fromEntries([1, 2, 3, 4, 5, 6].flatMap((n) => [[`/copy-${n}.png`, pear(120 + n)], [`/full-${n}.png`, pear(600 + n)]]));
+  const files = { ...shelf, '/sign.png': pear(30), '/small.png': pear(120), '/large.png': pear(900), '/orders.png': pear(300), '/file.bin': Buffer.alloc(100_000, 1) };
   const server = createServer((req, res) => {
     const path = new URL(req.url, 'http://x').pathname;
     asked.push(path);

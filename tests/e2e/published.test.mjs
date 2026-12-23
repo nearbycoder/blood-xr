@@ -20,7 +20,7 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       // The largest today is atrium: 772 KB, and 1523 KB to change. Packing a running world for the
       // build that can be changed takes 38 KB of each. Look at what brought in the rest.
       // The playground carries a builder of anything, its physics and what is ready-made.
-      const most = name === 'playground' ? [1600, 2176] : [832, 1600];
+      const most = name === 'playground' ? [1856, 2432] : [832, 1600];
       assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);

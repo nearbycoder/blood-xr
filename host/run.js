@@ -15,6 +15,9 @@ const SHARPEST = 2; // canvas pixels per CSS pixel; phones report 3, which costs
 const OURS = 'bxr.'; // keys the engine saves about the person, once for every experience on the site
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
 
+/** What a world saves under to be told when to save; `World.saves_late` in engine/world. */
+const KEEP = '@keep';
+
 const pictures = () => import('./picture.js');
 
 /** The key is the one in host/edit/store.js, which most visits have no other use for. */
@@ -55,6 +58,7 @@ class App extends EventTarget {
   /** The world of the person's own that this is, or null. It has a `name` and an `id`; see host/worlds. */
   world = null;
   #worlds = null;
+  #late = false;
   #pictures = [];
   #shoot = null;
   #options;
@@ -104,7 +108,8 @@ class App extends EventTarget {
     canvas.addEventListener('pointerdown', wake, { signal });
     canvas.addEventListener('pointerup', wake, { signal });
     canvas.addEventListener('keydown', wake, { signal });
-    document.addEventListener('visibilitychange', () => this.#hear(), { signal });
+    document.addEventListener('visibilitychange', () => { this.#hear(); if (document.hidden) this.keepNow(); }, { signal });
+    addEventListener('pagehide', () => this.keepNow(), { signal });
 
     this.resized = new ResizeObserver(() => this.#resize());
     this.resized.observe(canvas);
@@ -314,6 +319,8 @@ class App extends EventTarget {
   }
 
   #close() {
+    this.keepNow();
+    this.#late = false;
     this.#edit?.closing();
     this.world?.flush();
     this.world = null;
@@ -646,10 +653,25 @@ class App extends EventTarget {
 
   // Storage throws in private windows and when full. Losing a high score is better than stopping.
   #save(key, value) {
+    if (key === KEEP) { this.#late = true; return; }
     if (this.world && !key.startsWith(OURS)) return void this.world.keep(key, value);
     try {
       localStorage.setItem((key.startsWith(OURS) ? '' : this.#prefix) + key, value);
     } catch { /* see above */ }
+  }
+
+  /**
+   * Has a world that saves some time after a change do it now, in one frame more that takes no time. Most
+   * worlds save at once, and are left alone.
+   */
+  keepNow() {
+    const { x } = this;
+    if (!this.#late || !x || this.error) return;
+    x.restore(KEEP, 'now');
+    x.input[abi.IN_DT] = 0;
+    // One that stops here stops again in its next frame, where that is seen to.
+    try { x.frame(); } catch { return; }
+    if (x.out[abi.OUT_EVENTS]) this.#events();
   }
 
   /** What the running experience has saved, by key. In a world of one's own it is part of that world. */

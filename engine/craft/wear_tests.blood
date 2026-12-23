@@ -1,0 +1,103 @@
+namespace bxr.craft
+
+/// A part of a model made by hand: an entity with a mesh below it, as `bxr.model` leaves them.
+fn piece(mut w: bxr.World, root: bxr.Entity, name: str, move mesh: bxr.geo.Mesh, pos: math.Vec3, rot: math.Quat) -> bxr.Entity {
+    let m = w.material(bxr.Material {})
+    let nothing = w.mesh(bxr.geo.Mesh.new())
+    let up = root
+    if name != "" { up = w.spawn(nothing, m, pos); w.set_parent(up, .Some(root)); w.set_name(up, name); w.set_rot(up, rot) }
+    let e = w.spawn(w.mesh(move mesh), m, if name == "" { pos } else { math.Vec3.ZERO })
+    w.set_parent(e, .Some(up))
+    up
+}
+
+/// 4 m long, its nose to +z, standing at (3, 0, -5) and turned a quarter to the left.
+fn model_car(mut w: bxr.World) -> bxr.Entity {
+    let m = w.material(bxr.Material {})
+    let root = w.spawn(w.mesh(bxr.geo.Mesh.new()), m, at(3.0, 0.0, -5.0))
+    w.set_name(root, "red one")
+    w.set_rot(root, math.Quat.from_rotation_y(0.5 * std.f32.PI))
+    let _ = piece(mut w, root, "", bxr.geo.cuboid(at(1.7, 0.6, 4.0)), at(0.0, 0.6, 0.0), math.Quat.IDENTITY)
+    let _ = piece(mut w, root, "", bxr.geo.cuboid(at(1.3, 0.5, 1.6)), at(0.0, 1.1, -0.2), math.Quat.IDENTITY)
+    let lying = math.Quat.from_rotation_z(0.5 * std.f32.PI)
+    for (name, x, z) in [("front left", -0.8f32, 1.25f32), ("front right", 0.8, 1.25), ("back left", -0.8, -1.25), ("back right", 0.8, -1.25)] {
+        let _ = piece(mut w, root, "red one/wheel $name", bxr.geo.cylinder(0.33, 0.22), at(x, 0.33, z), lying)
+    }
+    let _ = piece(mut w, root, "red one/steering wheel", bxr.geo.torus(0.17, 0.015), at(0.33, 0.85, 0.35), math.Quat.from_rotation_x(-1.1))
+    let _ = piece(mut w, root, "red one/seat", bxr.geo.Mesh.new(), at(0.33, 0.44, -0.4), math.Quat.IDENTITY)
+    root
+}
+
+fn worn(mut g: Ground, title: str, want: Wanted) -> u64 {
+    let m = measure(g.w, title, want) catch { Wrong { text } => { dbg(text); assert false; return 0 } }
+    let v = std.json.Value.parse(m.text) catch { std.json.Bad { .. } => { assert false; return 0 } }
+    let plan = read_plan(v)
+    for n in plan.wrongs { dbg(n.clone()); assert false }
+    let id = g.yard.add(mut g.w, plan, m.text, m.at, m.facing)
+    g.yard.find(id) ?? 0
+}
+
+test "a model is measured, and drives away with its wheels turning" {
+    let g = ground()
+    let root = model_car(mut g.w)
+    let i = worn(mut g, "red one", Wanted {})
+    assert g.yard.things[i].plan.drive == .Car && g.yard.things[i].rims.is_empty() && g.yard.things[i].bits.is_empty()
+    let count: u64 = 0
+    for p in g.yard.things[i].plan.parts { if p.kind == .Wheel { count += 1; assert (p.size.x - 0.66).abs() < 0.02 && (p.size.y - 0.22).abs() < 0.03 || (p.size.z - 0.66).abs() < 0.02 } }
+    assert count == 4
+    let size = g.yard.things[i].plan.high.sub(g.yard.things[i].plan.low)
+    assert (size.z - 3.9).abs() < 0.2 && (size.x - 1.82).abs() < 0.2
+    run(mut g, 2.0)
+    // Settled where the model stood, and facing the way it did.
+    assert g.w.pos(root).distance(at(3.0, 0.0, -5.0)) < 0.15
+    let before = g.w.rot(root).mul_vec3(math.Vec3.Z)
+    assert before.x > 0.98
+    let .Some(tyre) = g.w.find("red one/wheel front left") else { assert false; return }
+    let still = g.w.rot(tyre)
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 1.0) }, 3.0)
+    // Forwards is where the model looks.
+    assert g.yard.things[i].forward > 8.0 && g.w.pos(root).x > 12.0
+    assert g.w.rot(tyre).dot(still).abs() < 0.9999
+    // The axle still lies across the car.
+    assert g.w.rot(tyre).mul_vec3(math.Vec3.Y).x.abs() > 0.99
+    // The steering wheel turns with the front wheels, and the car to the right.
+    let .Some(helm) = g.w.find("red one/steering wheel") else { assert false; return }
+    let rest = g.w.rot(helm)
+    ride(mut g, i, Controls { left: math.Vec2.new(1.0, 0.4) }, 0.6)
+    assert g.w.rot(helm).dot(rest).abs() < 0.99
+    assert g.w.rot(root).mul_vec3(math.Vec3.Z).z > 0.05
+    // A driver sits left of the middle.
+    let (eyes, _) = g.yard.eyes(i, 0)
+    let side = g.w.rot(root).conjugate().mul_vec3(eyes.sub(g.w.pos(root)))
+    assert (side.x - 0.33).abs() < 0.08 && (side.y - 1.12).abs() < 0.15
+}
+
+test "a thing goes when the model it wears is taken away, and the model stays when the thing goes" {
+    let g = ground()
+    let root = model_car(mut g.w)
+    let i = worn(mut g, "red one", Wanted {})
+    run(mut g, 1.5)
+    g.yard.remove(mut g.w, i)
+    assert g.w.alive(root) && g.yard.things.is_empty()
+    let _ = worn(mut g, "red one", Wanted {})
+    run(mut g, 1.5)
+    assert g.yard.things.len() == 1
+    g.w.despawn(root)
+    run(mut g, 1.5)
+    assert g.yard.things.is_empty()
+}
+
+test "what has no wheels is a solid thing, or flies when asked to" {
+    let g = ground()
+    let m = g.w.material(bxr.Material {})
+    let root = g.w.spawn(g.w.mesh(bxr.geo.Mesh.new()), m, at(0.0, 0.0, 0.0))
+    g.w.set_name(root, "statue")
+    let _ = piece(mut g.w, root, "", bxr.geo.cuboid(at(1.0, 2.0, 1.0)), at(0.0, 1.0, 0.0), math.Quat.IDENTITY)
+    let i = worn(mut g, "statue", Wanted {})
+    assert g.yard.things[i].plan.drive == .None
+    g.yard.remove(mut g.w, i)
+    let k = worn(mut g, "statue", Wanted { drive: "fly" })
+    run(mut g, 1.5)
+    ride(mut g, k, Controls { left: math.Vec2.new(0.0, 1.0) }, 3.0)
+    assert g.w.pos(root).y > 3.0
+}

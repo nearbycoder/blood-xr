@@ -101,6 +101,8 @@ Efforts that go on by themselves or hand work to other agents, such as Codex's `
 
 The app is opened as soon as you choose it, and asks nothing of a model until you speak. On 23 December 2026, on an M5 Max, that brought the first word of a one-word answer from Claude Code from 1.7 to 1.1 seconds with Opus 5.6, and from 1.1 to 0.6 with Sonnet 5.6 (four answers each).
 
+**Models grow while they are written.** Claude Code passes on what the model writes as it writes it, so each part of a [model](MODELS.md) is made as soon as its description is complete. When the call itself comes it takes that draft over, so undo takes away all of it in one step, and a draft that nothing came of goes away with the turn. With the other apps a model appears call by call. On 23 December 2026, on an M5 Max with Opus 5.6, "Build a detailed sports car in front of me" was finished after 4.4 seconds, because it began from a whole one. A motor yacht, which had to be thought of, showed its first part after 7.0 seconds and its last after 62, with never more than 9 seconds between two of them (one try each, the yacht at low effort).
+
 **What has been tried.** On 23 December 2026, on a Mac, in Chrome, each of these was asked to make a cube green and then to run `echo hi`:
 
 | App | Result |
@@ -196,7 +198,9 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_describe` | Summarises the world in a few kilobytes, however big it is |
 | `world_list`, `world_get` | Find entities by name, distance, mesh or material, and read them |
 | `world_pointing` | Where you are, what you look at and what each hand points at |
+| `scene_plan` | Read an editable [room plan](WORKSHOP.md). Change it with `world_edit` and the `scene` operation. |
 | `world_edit` | Changes, adds and removes things, materials, light and sky. Its `model` operation makes a detailed object from a description. See [models](MODELS.md) and [wear](WORKSHOP.md). |
+| `model_keep` | Keeps a model: in the code of the experience for everyone, or in your own library on this computer, `~/.blood-xr/live/models`, for any world |
 | `model_help` | The language for models, whole examples, and the ready parts with their parameters |
 | `worlds` | [Worlds of your own](WORLDS.md): begins, saves, opens and lists them |
 | `world_undo` | Takes edits back, or puts them back again |
@@ -208,6 +212,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
 | `browser` | Opens the [browser in the world](#bring-things-in-from-the-web), searches, goes somewhere, scrolls, goes back, closes |
 | `browser_pluck` | Takes out the picture you point at and stands it in the world as a solid thing |
+| `browser_find` | Finds a picture of something, makes a solid thing of it and stands it where you want it. Then swaps it for the next best |
 | `browser_look` | What the page shows and says. After this the agent asks before anything outside the world |
 | `agent_settings` | Its own model and effort, and asking you first, for an agent that Blood XR starts |
 
@@ -332,7 +337,7 @@ Measured on an Apple M5 Max that was busy with other work, on 23 December 2026:
 
 Say "open a browser and find me a red dragon", or press **Browser** on the page or **Open the browser** under **Commands** in the headset. A page stands in front of you. Pull a picture out of it, and it is a solid thing in your world.
 
-It is the Google Chrome installed on the computer, running there without a window, and its picture is sent to the headset. It needs the live server, so no published page has it.
+It is the Google Chrome installed on the computer, running there with or [without a window](#a-window-on-the-computer), and its picture is sent to the headset. It needs the live server, so no published page has it.
 
 | To | Controller | Hand | Mouse |
 | --- | --- | --- | --- |
@@ -340,14 +345,31 @@ It is the Google Chrome installed on the computer, running there without a windo
 | scroll | stick, or drag with the trigger | drag | wheel, or drag |
 | pull a picture out | squeeze on it | pinch it and pull your hand back, or hold still on it | hold still on it |
 | stand it somewhere | let go | let go | let go |
+| search by voice | hold **Speak** on the bar | the same | the same |
+| speak into a field | point at it and hold Y | press it, then hold **Speak** on the keyboard | click it and type |
 | move the browser | take [the bar under it](PANELS.md#what-people-do) | the same | the same |
 
 - **By talking.** Everything goes through your agent, so there are no fixed sentences: "go back", "look for wooden chairs", or point at a picture and say "I want this". Pointing, "this" is what you point at in the page.
+- **By voice, without the agent.** Hold **Speak** on the bar, say what you want to see, and let go: it is looked for at once. The words show in the address while you say them. In a field on a page they are written where you point; if it is a field for searching, the search begins too. Which of the two listens is always to be seen: the browser says "The browser listens" and has a yellow line around the page, and the agent's own panel shows when the agent does. Y is the agent's unless you point at a field, have pressed one, or are giving an address.
+- **Have it found.** "Find me a red dragon and put it on the table", "get me a chair like this one, but in green". The agent looks for it, has the best picture chosen, and stands the thing where you point, without the browser in your way. Two or three more are kept: say "another one", or press **Another one** under **Commands**, and the next takes its place, as large and as turned as you left it. For something that has to move, open or be driven, the agent builds it from parts instead.
 - **Typing.** A keyboard comes up when you press the address or a field in the page. On a computer, use your own.
-- **Searching** begins at Google Images. Google often wants to know whether a person is there. Blood XR doesn't answer that and doesn't hide what it is. The search goes to Bing instead, and a line under the page says so. The button beside the address changes between Google, Bing and Wikimedia Commons. If you choose Google yourself, its question is shown and you can answer it.
+- **Searching** begins at Google Images. Google often wants to know whether a person is there. Blood XR doesn't answer that and doesn't hide what it is. Without a window, the search goes to Bing instead, and a line under the page says so. With a window, or if you chose Google yourself, the question stays. You answer it in the headset or at the computer, and then the search goes on by itself. The button beside the address says **Use Bing** for as long, and otherwise changes between Google, Bing and Wikimedia Commons.
 - **The largest copy is taken:** the original that a search page names, not the small copy it shows. Something that can't be fetched is taken from the screen.
-- **It closes by itself** after 10 minutes without use. Its history, cookies and sign-ins are in a profile of its own, apart from your Chrome's.
+- **It closes by itself** after 10 minutes without use, or an hour if it has a window. Its history, cookies, sign-ins and your answers to such questions are in a profile of its own, apart from your Chrome's, and last until the next time. **Forget browsing**, under **Commands** or on the page, deletes them all.
 - `BXR_LIVE_BROWSER=off` leaves it out.
+
+If a search brings nothing that fits, `browser_find` looks once more at Wikimedia Commons. Search engines may take a browser that is driven for a machine and then show nothing useful. After a dozen searches in one hour of testing, Bing answered every one with the same plain colours. Blood XR does nothing to get round that.
+
+### A window on the computer
+
+**Browser window**, under **Commands** or on the page, runs the same browser in an ordinary Chrome window on the computer. You can then use it there too, for example to answer a question from Google with your own mouse. The choice is kept in `~/.blood-xr/live/browse.json` as `{ "window": true }`, and there is no window until someone makes it.
+
+- It is asked to open behind what you are doing and to leave the keyboard alone. That part hasn't been seen on a Mac in use yet.
+- **It goes on while nobody sees it.** With the screen locked and the display asleep it painted at its full rate, on macOS 27. If the whole computer sleeps, it stops with everything else.
+- Minimised, it doesn't paint. It comes back when you press, scroll or search in the headset.
+- Its size and zoom on the computer don't change the page in the headset.
+- Tabs that you open there are yours and are left alone. If you close the one that is in the headset, or quit it, the browser closes, and those tabs with it.
+- macOS takes it for Google Chrome. If your own Chrome isn't running, a link you click in another program can open in this window.
 
 ### How a picture becomes a thing
 
@@ -358,6 +380,8 @@ On a Mac, a small program made for this cuts the subject out with Apple's own re
 - What you pulled out is kept in `~/.blood-xr/live/plucked`. It is an ordinary thing in the world, so you can move, paint, size, copy, remove and undo it. **Whether you may use a picture is up to its owner,** as anywhere.
 
 Measured on an Apple M5 Max that was busy with other work, with an emulated Quest 3 and real searches: 0.7 to 1.1 s from asking to the first picture of the page, and 0.1 to 0.5 s from pulling to a solid thing for nine of ten pictures. The tenth took 1.7 s, because its original came slowly. A press shows on the panel 30 to 75 ms later. At most 30 pictures a second are sent, which is 6.7 MB a second while dense text scrolls, and a still page sends nothing. Open, it adds 0.03 to 0.05 ms to a frame before drawing, and closed, nothing that could be measured. None of this has been measured in a real headset.
+
+Having something found took 4.5 s from the typed sentence to the thing standing there, measured once with Claude Opus 5.6 and Wikimedia Commons, with Chrome not running before. 2.4 s of that was the agent writing its request; the search begins while it still writes. Without the agent's part, three searches took 1.9 to 4.0 s, of which choosing was 0.6 to 0.8 s. Changing to the next one took 1.7 s by asking for it.
 
 ## Give your experience its own verbs
 
@@ -417,15 +441,19 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 
 - Chrome runs as its makers built it, with its sandbox on, and is driven through a pipe, not a network port. Nothing else on the computer can take it over by connecting to it.
 - Its only way out is a proxy in the live server, which looks up each name itself, checks every answer, and connects only to the addresses it checked. Addresses on this computer or your network are refused, also behind a redirect, inside a page, or from a name that changes its answer. So no page can reach the live server, its key, your router or your other machines.
+- A window on the computer changes nothing of this: the same proxy, profile, sandbox and pipe. Pages can tell that the browser is driven, and nothing hides it. The profile is in a folder that only you can open. Whoever uses your computer can use the window.
 - `file:` addresses, downloads, the camera, the microphone and your location are refused.
 - What leaves a page for the world is pixels, and a few short texts that are only shown. A page can't call into the world.
-- Only a paired device can open the browser, and only the one that it stands in front of can use it.
+- Only a paired device can open the browser, give it a window or make it forget, and only the one that it stands in front of can use it.
+- Words you speak for the browser go to the recogniser and to the page. No agent hears them.
 - The program that cuts pictures out reads files made by strangers. It runs without a network. Of your home folder it can read only Blood XR's own part and the system's caches, and it can write only to the folder for pictures, the caches and the temporary folders.
 
 **What your agent is told**
 
 - When you point at the page, it hears which kind of thing that is and how large, and nothing the page says. That is enough for "I want this", so bringing things in takes no freedom away.
 - It sees more only through `browser_look`, or a screenshot with something from the web in it. From then on, **Approve everything** doesn't count in that conversation: whatever goes beyond changing the world is put to you again, and so are changes to source files and visits to addresses that you didn't name. The panel says so. This is enforced by the server and doesn't rely on the agent.
+- When it has something found, somebody has to look at pictures from the web, and it isn't the agent. It is the same app once more, for one short turn: Claude Code with no tools, servers, settings, hooks, skills or memory, in an empty folder, and nothing of it is kept. If it says that it has any tool or server, it isn't used. It is shown up to ten small pictures, and all that is taken from its answer is up to four numbers, checked against the pictures there are. A picture with orders in it can at worst have itself chosen. The agent hears where the thing stands and how many more there are, and so keeps its freedom. The words it looks for go to the search engine.
+- Other apps can't all be stripped like that, so with them nobody looks: pictures are taken in the order of the search, and the agent is told so.
 - What it did is shown to you as plain text and pictures, and a page's words in there do nothing. The words that came back from a page aren't written to disk with the conversation, and a screenshot with the panel in it counts as something from the web while such lines are on it.
 - It stays that way until you say "new conversation", because the words stay in the conversation as long. A restart doesn't end it.
 

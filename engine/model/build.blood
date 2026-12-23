@@ -35,7 +35,6 @@ pub struct Job {
     /// How much coarser than that each item is made, to stay within `MOST`.
     coarse: Vec<f32>
     /// How many triangles each try came to.
-    told: Vec<u64>
     stage: u32
     at: u64
     in_at: u64
@@ -52,17 +51,23 @@ pub struct Job {
     piece_of: Vec<u32>
     shadow: Shadow
     shadow_of: u32
+    landing: Vec<Landing> = []
     shade_floor: bool
+    /// The room floor or water surface in the model's own coordinates.
+    pub ground_y: Option<f32> = .None
 }
+
+/// Finer than this can't be seen in a headset, even with the thing in your hand.
+const CLOSE: f32 = 0.00025
 
 /// `source` holds looks, define, parts and detail. `kept` are pieces of an earlier build of it.
 pub fn Job.new(source: std.json.Value, move kept: Vec<Piece>) -> Job {
     let plan = read(source)
     let far = bxr_reach(plan)
-    let tol = std.f32.clamp(far / 3600.0, 0.00005, 0.03) / plan.detail
+    let tol = std.f32.clamp(far / 3600.0, CLOSE, 0.03) / plan.detail
     let n = plan.items.len()
     Job {
-        plan, pieces: kept, tol, coarse: Vec.filled(n, 1.0), told: [], stage: 0, at: 0, in_at: 0, stand: 0, tri: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
+        plan, pieces: kept, tol, coarse: Vec.filled(n, 1.0), stage: 0, at: 0, in_at: 0, stand: 0, tri: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
         built: Built { sheets: [], stands: [], triangles: 0, draws: 0, bounds: math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.ZERO } }
         shadow: Shadow.new(math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.splat(0.01) }), shadow_of: NONE, shade_floor: false
     }
@@ -93,17 +98,6 @@ pub fn Job.finished(j: Job) -> bool { j.stage == 9 }
 pub fn Job.doing(j: Job) -> str {
     if j.stage == 0 { return if j.at < j.plan.items.len() { "making ${j.plan.items[j.at].label}" } else { "making" } }
     ["", "weighing", "finding places", "laying out", "drawing shadows", "lighting", "finishing", "", "", ""][j.stage.to_u64()].clone()
-}
-
-/// The largest shapes, for finding out where triangles go.
-pub fn Job.heaviest(j: Job) -> str {
-    let out = ""
-    for n in j.told { out.push("$n then ") }
-    for i in 0..j.plan.items.len() {
-        let n = j.pieces[j.piece_of[i].to_u64()].triangles()
-        if n * j.plan.items[i].places() > 800 { out.push("${j.plan.items[i].label} $n x ${j.plan.items[i].places()}; ") }
-    }
-    out
 }
 
 /// About how far along it is, from 0 to 1.
@@ -141,7 +135,7 @@ fn Job.fine(j: Job, i: u64) -> Fine {
     size *= inner
     let n = it.places()
     let many = 1.0 + 0.35 * std.f32.log2(n.to_f32())
-    let own = match it.spec.get_view("detail") { .Some(d) => std.f32.clamp((d.as_f64() ?? 1.0).to_f32(), 0.1, 4.0), .None => 1.0 }
+    let own = std.f32.clamp(it.detail, 0.1, 4.0)
     // A small thing far from anything large is looked at up close.
     let reach = std.f32.max(reach_of(it.spec) * size, 0.0001)
     let tol = std.f32.min(j.tol, reach * 0.03) * many * j.coarse[i] / own
@@ -210,7 +204,7 @@ priv fn Job.weigh(mut j: Job) {
     let n: u64 = 0
     let each: Vec<f32> = []
     let worth: Vec<f32> = []
-    let far = j.tol * j.plan.detail * 3600.0
+    let far = bxr_reach(j.plan)
     for i in 0..j.plan.items.len() {
         let it = j.plan.items[i]
         let places = it.places()
@@ -237,7 +231,6 @@ priv fn Job.weigh(mut j: Job) {
             let over = each[i] / std.f32.max(low * worth[i], 1.0)
             if over > 1.0 { j.coarse[i] = std.f32.min(j.coarse[i] * std.f32.clamp(over, 1.2, 4.0), 12.0) }
         }
-        j.told.push(n)
         j.tries += 1
         j.stage = 0
         j.at = 0
@@ -424,11 +417,24 @@ priv fn Job.find_places(mut j: Job) {
         j.at += 1
         if laid is .Some(_) { return }
     }
+    j.scatter()
     j.next()
 }
 
+/// The first look that comes to the same material: "trim" may be what a ready part calls "black plastic".
+priv fn Job.same_look(j: Job, look: u32) -> u32 {
+    if look == NONE { return look }
+    let m = j.plan.stuff[look.to_u64()]
+    for i in 0..look.to_u64() {
+        let o = j.plan.stuff[i]
+        if o.shade == m.shade && o.flags == m.flags && o.color == m.color && o.emissive == m.emissive && o.params == m.params && o.roughness == m.roughness && o.metallic == m.metallic && o.opacity == m.opacity { return i.to_u32() }
+    }
+    look
+}
+
 /// The sheet that a look of a moving part, or of the still rest, goes to.
-priv fn Job.sheet(mut j: Job, mover: u32, look: u32) -> u64 {
+priv fn Job.sheet(mut j: Job, mover: u32, named: u32) -> u64 {
+    let look = j.same_look(named)
     for i in 0..j.built.sheets.len() { if j.built.sheets[i].mover == mover && j.built.sheets[i].look == look { return i } }
     j.built.sheets.push(Sheet { look, mover, mesh: bxr.geo.Mesh.new(), spans: [], hollow: false })
     j.built.sheets.len() - 1
@@ -436,6 +442,7 @@ priv fn Job.sheet(mut j: Job, mover: u32, look: u32) -> u64 {
 
 /// Lays shapes into the sheets, some thousand points at a time.
 priv fn Job.lay(mut j: Job) {
+    if !j.settle() { return }
     let room: u64 = 4000
     while j.at < j.plan.items.len() {
         let i = j.at
@@ -516,7 +523,15 @@ priv fn Job.darken(mut j: Job) {
         // What starts at the height of its origin stands on something.
         let size = hi.sub(lo)
         j.shadow.floor = who == NONE && lo.y.abs() < 0.02 + size.y * 0.02
-        if who == NONE { j.shade_floor = j.shadow.floor }
+        if who == NONE {
+            j.shade_floor = j.shadow.floor
+            if j.ground_y is .Some(y) {
+                let gap = lo.y - y
+                j.shade_floor = gap < 0.6 + size.y * 0.3 && gap > -size.y * 0.75 && size.x * size.z < 110.0
+                j.shadow.floor = j.shade_floor && gap < 0.08
+                j.shadow.floor_y = y
+            }
+        }
         j.in_at = 1
         return
     }
@@ -578,15 +593,21 @@ priv fn Job.ground(mut j: Job) {
     let size = b.max.sub(b.min)
     let pad = std.f32.min(std.f32.max(size.x, size.z) * 0.15, size.y * 0.5) + 0.01
     let m = bxr.geo.Mesh.new()
+    let level = j.ground_y ?? 0.0
+    let fade = 1.0 / (1.0 + std.f32.max(0.0, b.min.y-level) * 2.5)
     let n: u64 = 28
     for z in 0..=n { for x in 0..=n {
         let u = x.to_f32() / n.to_f32()
         let v = z.to_f32() / n.to_f32()
         let p = math.Vec3.new(b.min.x - pad + (size.x + pad * 2.0) * u, 0.0, b.min.z - pad + (size.z + pad * 2.0) * v)
-        let l = j.shadow.open(math.Vec3.new(p.x, j.shadow.cell * 0.3, p.z), math.Vec3.Y)
+        let l = j.shadow.open(math.Vec3.new(p.x, level + j.shadow.cell * 0.3, p.z), math.Vec3.Y)
         let edge = std.f32.min(std.f32.min(u, 1.0 - u), std.f32.min(v, 1.0 - v)) * 7.0
-        let dark = (1.0 - l) * std.f32.clamp(edge, 0.0, 1.0)
-        let _ = m.vertex(math.Vec3.new(p.x, 0.004, p.z), math.Vec3.Y, 1.0 - dark, 0.0)
+        // The broad shadow reaches past the small cones which catch the feet.
+        let pool = if j.ground_y is .Some(_) {
+            0.53 * std.f32.max(0.0, 1.0 - 4.0 * ((u-0.5)*(u-0.5) + (v-0.5)*(v-0.5)))
+        } else { 0.0 }
+        let dark = (1.0 - l * (1.0 - pool)) * std.f32.clamp(edge, 0.0, 1.0) * fade
+        let _ = m.vertex(math.Vec3.new(p.x, level + 0.004, p.z), math.Vec3.Y, 1.0 - dark, 0.0)
     } }
     let w = (n + 1).to_u32()
     for z in 0..n.to_u32() { for x in 0..n.to_u32() {

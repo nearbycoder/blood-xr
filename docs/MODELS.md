@@ -10,6 +10,8 @@ Agents fetch the sections below one at a time with `model_help`, so each stands 
 
 Metres and degrees. x is right, y up, and **the front of a thing faces +z**. `position` is where the model's own [0, 0, 0] goes: on the floor, under its middle. `rotation` turns the whole. Later calls with the same `name` add their `parts` to it; a part of the same name takes the old one's place. `change` alters only the fields it names: `{"change": {"wheel": {"r": 0.4}}}`. `remove` takes parts away: `["spoiler"]`.
 
+**From something finished.** `"like": "sports car"` gives a new model every part and look of a whole thing: sports car, motorcycle, steam locomotive, dragon, lighthouse, grandfather clock. The name of a model in the world works too. What the same call says in `looks`, `change`, `remove` and `parts` comes on top, so `{"op": "model", "name": "blue racer", "position": [0, 0, -4], "like": "sports car", "looks": {"paint": "blue car paint"}}` is a whole request.
+
 **Shapes.** Each part has one:
 
 | | |
@@ -28,6 +30,7 @@ Metres and degrees. x is right, y up, and **the front of a thing faces +z**. `po
 | `leaf` | [length, width, droop] |
 | `use` | a ready part of the library, with its parameters: `{"use": "wheel", "r": 0.36, "spokes": 7}` |
 | `parts` | a group of parts, placed as one |
+| `spot` | [x, y, z] nothing to see, but a named place: "seat" is where a driver's hips are |
 
 **Placing.** `at` [x, y, z], `turn` [x, y, z] in degrees, `scale`, and `axis` "x" or "z" to lay along another axis what lies along y (rods, rings, lathes, wheels). `mirror` true makes a second one at -x; "z" at -z. `copies` [n, dx, dy, dz] makes a row. `around` n makes a circle around y, or [n, "z"] around z, always about the origin of the group it is in. `along` {"path": [[x, y, z], …], "n": 20, "grow": [1, 0.5]} spreads them along a curve, facing the way it goes. `scatter` [n, rx, ry, rz] spreads them over an egg, or over the ground when ry is 0. `on` "hull", `from` "front" lays a part on the surface of another at `at` [a, b, off]; its y then points away from the surface, and windows, lamps and dials face outwards.
 
@@ -36,6 +39,7 @@ Metres and degrees. x is right, y up, and **the front of a thing faces +z**. `po
 **Cuts** give a surface its detail. `cut` is one or a list, each a drawing seen `from` "side" (both sides), "right", "left", "front", "back", "top" or "bottom". Places are [z, y] from a side, [x, y] from the front or back and [x, z] from the top. A drawing is `circle` [a, b, radius], `box` [a, b, width, height, round], `path` [[a, b], …] closed or `line` [[a, b], …] open. Then:
 
 - only `wide`: a gap or groove along it, such as around a door: `{"path": […], "wide": 0.007}`
+- `part`: a panel that opens. `{"path": […], "part": "door"}` cuts it out and makes it a moving part, with its hinge at the front edge of a door and the inner edge of a lid, or at `pivot`. Give the window above it the same `part` and both move together. A part of that name, `"door": {"parts": {"handle": {…}}}`, adds what is on it. From the "side" it makes "door left" and "door right"
 - `deep`: pressed in, with `look` for its floor: grilles, wheel arches, panels
 - `look` alone: that area is made of something else: windows, stripes
 - `hole` true: right through
@@ -50,32 +54,47 @@ Metres and degrees. x is right, y up, and **the front of a thing faces +z**. `po
 
 **Limits.** At most 80,000 triangles, and best under 12 materials. More is made coarser by itself, and the reply says so. `detail` 0.5 makes the whole coarser.
 
+**Keeping one.** `model_keep` with `"in": "source"` writes the description into `models.blood` of the experience and rebuilds: from then on the code makes it, for everyone. With `"in": "library"` it goes under a name into the person's own library on their computer; `like` begins from it in any world, and `use` puts it into another model as a part. The first model in the code of a world brings the builder with it: the published `hello` with a sports car in it is 361 KB zipped instead of 57, and took 0.10 to 0.31 seconds longer to start in Node on an M5 Max.
+
 ## How to make it good
 
 1. Get the proportions right first. Think of the real thing's length, width and height in metres and of where its lines run, and put 6 to 9 points on each line of a body.
 2. Work in layers: the big shape; then panels, windows, grooves and recesses cut into it; then small things that catch the light: trims, bolts, handles, lamps, vents, hinges, cables. The last layer is what makes it look real, and rows of small things cost one line with `copies`, `around` or `mirror`.
 3. Use at least four materials that differ in shine: paint, chrome, rubber, glass.
 4. Show what is inside: a dark recess, seats behind the glass, an engine under a grille.
-5. Someone is watching it grow. If a rough one stands already, go on under its name: a part of the same name takes the rough one's place, and `remove` takes away what is no longer needed. Send the body with its cuts first, and then the rest, about a dozen parts in each call, so that something new appears every few seconds. Don't work out every number beforehand: send it, read the reply, and correct what is off with `change`.
+5. Someone is watching it grow. If a rough one stands already, go on under its name: a part of the same name takes the rough one's place, and `remove` takes away what is no longer needed. Send the body with its cuts first and alone, and then the rest, about eight parts in each call, so that something new appears every few seconds. Don't work out every number beforehand: send it, read the reply, and correct what is off with `change`.
 6. An example shows how much detail a thing needs and how to say it. Make your own thing, with its own lines, and not the example again.
 7. Read the reply. `size` tells whether the proportions came out as meant, and `problems` which part didn't.
 
 ## Car
 
-A sports car, 4.3 m long. The hull is one body with everything cut into it.
+A sports car, 4.3 m long, which `"like": "sports car"` begins from. The hull is one body with everything cut into it, and its doors and bonnet open. For another car, begin from it and change the lines of `hull`, `cabin` and `pillar` together, and where the wheels are.
 
 ```json
-{"op": "model", "name": "sports car", "looks": {"paint": "red car paint"}, "position": [0, 0, -6], "parts": {
-  "hull": {"body": {"top": [[-2.12, 0.74], [-1.9, 0.88], [-1.2, 0.93], [-0.4, 0.88], [0.6, 0.82], [1.4, 0.74], [1.9, 0.6], [2.15, 0.44]], "low": [[-2.12, 0.38], [-1.7, 0.2], [1.7, 0.16], [2.15, 0.2]], "half": [[-2.12, 0.78], [-1.5, 0.94], [-0.3, 0.88], [1.2, 0.93], [1.8, 0.82], [2.15, 0.55]], "section": [[0, 0], [0.86, 0.02], [0.97, 0.2], [1, 0.5], [0.94, 0.78], [0.74, 0.95], [0, 1]], "ends": [0.08, 0.12]}, "look": "paint", "cut": [{"circle": [1.3, 0.34, 0.4], "deep": 0.32, "look": "black plastic", "lip": 0.018}, {"circle": [-1.3, 0.34, 0.4], "deep": 0.32, "look": "black plastic", "lip": 0.018}, {"path": [[-0.62, 0.27], [0.72, 0.27], [0.8, 0.55], [0.62, 0.83], [-0.6, 0.88], [-0.72, 0.6]], "wide": 0.007}, {"from": "top", "line": [[-0.62, 0.75], [-0.5, 1.6], [0, 1.85], [0.5, 1.6], [0.62, 0.75]], "wide": 0.007}, {"from": "front", "box": [0, 0.3, 0.9, 0.16, 0.05], "deep": 0.12, "look": "grille", "trim": [0.008, "black plastic"]}, {"from": "front", "box": [0.62, 0.3, 0.22, 0.12, 0.04], "deep": 0.08, "look": "black plastic", "mirror": true}, {"from": "back", "box": [0, 0.36, 1.1, 0.18, 0.04], "deep": 0.05, "look": "black plastic"}, {"path": [[-0.95, 0.5], [-0.75, 0.52], [-0.8, 0.68], [-0.92, 0.72]], "deep": 0.06, "look": "black plastic"}], "swell": [{"at": [0.72, 0.72, 1.3], "r": [0.42, 0.4, 0.75], "by": 0.09, "mirror": true}, {"at": [0.75, 0.8, -1.3], "r": [0.42, 0.4, 0.8], "by": 0.07, "mirror": true}]},
-  "cabin": {"body": {"top": [[-1.45, 0.9], [-0.9, 1.12], [-0.3, 1.22], [0.1, 1.2], [0.95, 0.8]], "low": 0.72, "half": [[-1.45, 0.5], [-0.5, 0.68], [0.3, 0.7], [0.95, 0.6]], "section": [[0, 0], [1, 0.05], [0.98, 0.4], [0.78, 0.88], [0.55, 0.99], [0, 1]], "ends": [0.02, 0.02]}, "look": "tinted glass", "cut": [{"from": "top", "path": [[-0.52, -1.3], [0.52, -1.3], [0.55, -0.6], [0.52, 0.02], [-0.52, 0.02], [-0.55, -0.6]], "deep": -0.006, "look": "paint"}]},
+{"op": "model", "name": "sports car", "position": [0, 0, -5], "looks": {"paint": "red car paint", "trim": "black plastic", "seats": "black leather", "window": {"stuff": "glass", "color": "#1c2529", "opacity": 0.38}}, "detail": 0.75, "parts": {
+  "hull": {"body": {"top": [[-2.12, 0.74], [-1.9, 0.88], [-1.2, 0.93], [-0.4, 0.88], [0.6, 0.82], [1.4, 0.74], [1.9, 0.6], [2.15, 0.44]], "low": [[-2.12, 0.38], [-1.7, 0.2], [1.7, 0.16], [2.15, 0.2]], "half": [[-2.12, 0.78], [-1.5, 0.94], [-0.3, 0.88], [1.2, 0.93], [1.8, 0.82], [2.15, 0.55]], "section": [[0, 0], [0.86, 0.02], [0.97, 0.2], [1, 0.5], [0.94, 0.78], [0.74, 0.95], [0, 1]], "ends": [0.08, 0.12]}, "look": "paint", "swell": [{"at": [0.72, 0.72, 1.3], "r": [0.42, 0.4, 0.75], "by": 0.09, "mirror": true}, {"at": [0.75, 0.8, -1.3], "r": [0.42, 0.4, 0.8], "by": 0.07, "mirror": true}], "cut": [{"circle": [1.3, 0.34, 0.4], "deep": 0.32, "look": "trim", "lip": 0.018}, {"circle": [-1.3, 0.34, 0.4], "deep": 0.32, "look": "trim", "lip": 0.018}, {"path": [[-0.62, 0.27], [0.72, 0.27], [0.8, 0.55], [0.74, 0.95], [-0.62, 0.95], [-0.72, 0.6]], "part": "door", "look": "trim", "deep": 0.03}, {"from": "top", "path": [[-0.6, 0.98], [0.6, 0.98], [0.5, 1.6], [0.25, 1.8], [-0.25, 1.8], [-0.5, 1.6]], "part": "bonnet", "look": "trim"}, {"from": "top", "path": [[-0.56, 0.84], [0.56, 0.84], [0.64, 0.3], [0.62, -0.6], [0.48, -1.2], [-0.48, -1.2], [-0.62, -0.6], [-0.64, 0.3]], "hole": true}, {"from": "front", "box": [0, 0.3, 0.9, 0.16, 0.05], "deep": 0.12, "look": "grille", "trim": [0.008, "trim"]}, {"from": "front", "box": [0.62, 0.3, 0.22, 0.12, 0.04], "deep": 0.08, "look": "trim", "mirror": true}, {"from": "back", "box": [0, 0.36, 1.1, 0.18, 0.04], "deep": 0.05, "look": "trim"}, {"path": [[-0.98, 0.5], [-0.78, 0.52], [-0.83, 0.68], [-0.95, 0.72]], "deep": 0.06, "look": "trim"}, {"from": "top", "box": [0, -1.65, 0.9, 0.03, 0.01], "deep": 0.02, "look": "trim", "copies": [4, 0, 0.06]}]},
+  "cabin": {"body": {"top": [[-1.45, 0.9], [-0.9, 1.12], [-0.3, 1.22], [0.1, 1.2], [0.95, 0.8]], "low": 0.72, "half": [[-1.45, 0.5], [-0.5, 0.68], [0.3, 0.7], [0.95, 0.6]], "section": [[0, 0], [1, 0.05], [0.98, 0.4], [0.78, 0.88], [0.55, 0.99], [0, 1]], "ends": [0.02, 0.02]}, "look": "window", "cut": [{"from": "bottom", "box": [0, -0.25, 0.96, 2.2], "hole": true}, {"path": [[-0.6, 0.82], [0.74, 0.82], [0.55, 0.93], [0.12, 1.1], [-0.25, 1.13], [-0.6, 1.06]], "part": "door", "deep": 0.004}, {"from": "top", "path": [[-0.52, -1.3], [0.52, -1.3], [0.55, -0.6], [0.52, 0.02], [-0.52, 0.02], [-0.55, -0.6]], "deep": -0.006, "look": "paint"}]},
   "pillar": {"tube": [[0.66, 0.82, 0.75, 0.03, 0.02], [0.53, 1.16, 0.12, 0.028, 0.02], [0.5, 1.17, -0.6, 0.03, 0.02], [0.5, 0.9, -1.42, 0.05, 0.02]], "section": 0.5, "look": "paint", "mirror": true},
+  "door": {"parts": {"handle": {"box": [0.014, 0.022, 0.16], "round": 0.006, "at": [0.9, 0.72, -0.5], "look": "chrome"}, "arm": {"tube": [[0.78, 0.86, 0.62, 0.012], [0.94, 0.93, 0.6, 0.012]], "look": "trim"}, "mirror": {"body": {"top": [[0.53, 0.99], [0.6, 1.01], [0.68, 0.98]], "low": [[0.53, 0.9], [0.6, 0.89], [0.68, 0.92]], "half": [[0.53, 0.1], [0.6, 0.1], [0.68, 0.06]], "section": 0.7, "ends": [0.005, 0.04]}, "at": [1, 0, 0], "look": "paint", "cut": {"from": "back", "box": [0, 0.945, 0.17, 0.07, 0.03], "deep": 0.004, "look": "chrome"}}, "rest": {"box": [0.05, 0.03, 0.4], "round": 0.012, "at": [0.8, 0.62, -0.05], "look": "trim"}}},
   "wheel": {"use": "wheel", "axis": "x", "at": [0.8, 0.34, 1.3], "copies": [2, 0, 0, -2.6], "mirror": true, "moves": "spin", "spokes": 10},
+  "floor": {"box": [1.36, 0.03, 2.1], "at": [0, 0.24, -0.15], "look": "trim"},
+  "bulkhead": {"box": [1.3, 0.5, 0.03], "at": [0, 0.5, 0.88], "look": "trim"},
+  "tunnel": {"box": [0.2, 0.24, 1.5], "round": 0.05, "at": [0, 0.36, -0.1], "look": "seats"},
+  "shift": {"at": [0, 0.48, 0.1], "parts": {"stick": {"rod": [0.007, 0.12], "at": [0, 0.06, 0], "look": "chrome"}, "knob": {"ball": 0.045, "at": [0, 0.13, 0], "look": "trim"}}},
+  "dash": {"body": {"top": [[0.42, 0.78], [0.5, 0.82], [0.85, 0.8]], "low": [[0.42, 0.62], [0.85, 0.55]], "half": 0.62, "section": 0.4, "ends": 0.03}, "look": "seats"},
+  "gauge": {"use": "gauge", "face": "trim", "marks": "red glow", "r": 0.05, "at": [0.38, 0.74, 0.4], "turn": [0, 180, 0], "copies": [2, -0.11, 0, 0]},
+  "vent": {"box": [0.14, 0.05, 0.01], "at": [0, 0.73, 0.415], "copies": [2, -0.4, 0, 0], "look": "grille"},
+  "car seat": {"use": "car seat", "trim": "seats", "at": [0.33, 0.22, -0.42], "scale": 0.82, "look": "seats", "mirror": true, "detail": 0.6},
+  "steering wheel": {"moves": true, "at": [0.33, 0.73, 0.24], "turn": [115, 0, 0], "parts": {"wheel": {"use": "steering wheel", "turn": [-90, 0, 0], "r": 0.17, "rim": "trim", "spoke": "chrome"}}},
+  "column": {"tube": [[0.33, 0.73, 0.25, 0.025], [0.33, 0.67, 0.45]], "look": "trim"},
+  "seat": {"spot": [0.33, 0.44, -0.42]},
+  "passenger seat": {"spot": [-0.33, 0.44, -0.42]},
+  "engine": {"use": "engine", "block": "trim", "pipes": "chrome", "wires": "red glow", "at": [0, 0.2, 1.12], "scale": 0.68, "detail": 0.3},
   "headlight": {"on": "hull", "from": "front", "at": [0.6, 0.52], "ball": [0.26, 0.04, 0.1], "look": "clear glass", "mirror": true},
   "lamp": {"on": "hull", "from": "front", "at": [0.6, 0.52, 0.004], "rod": [0.035, 0.02], "look": "lamp", "mirror": true, "copies": [2, -0.09, 0, 0]},
   "tail": {"on": "hull", "from": "back", "at": [0.45, 0.62], "box": [0.5, 0.02, 0.05], "round": 0.01, "look": "red glow", "mirror": true},
-  "mirrors": {"parts": {"arm": {"tube": [[0.7, 0.86, 0.62, 0.012], [0.92, 0.93, 0.6, 0.012]], "look": "black plastic"}, "shell": {"body": {"top": [[0.53, 0.99], [0.6, 1.01], [0.68, 0.98]], "low": [[0.53, 0.9], [0.6, 0.89], [0.68, 0.92]], "half": [[0.53, 0.1], [0.6, 0.1], [0.68, 0.06]], "section": 0.7, "ends": [0.005, 0.04]}, "at": [0.98, 0, 0], "look": "paint", "cut": {"from": "back", "box": [0, 0.945, 0.17, 0.07, 0.03], "deep": 0.004, "look": "mirror"}}}, "mirror": true},
-  "spoiler": {"plate": [[-0.16, 0], [-0.1, 0.02], [0.1, 0.012], [0.14, 0]], "deep": 1.6, "view": "side", "at": [0, 1.12, -1.95], "smooth": true, "look": "carbon"},
-  "stay": {"tube": [[0.5, 0.88, -1.85, 0.012, 0.04], [0.5, 1.12, -1.95, 0.012, 0.04]], "look": "carbon", "mirror": true},
+  "spoiler": {"plate": [[-0.16, 0], [-0.1, 0.02], [0.1, 0.012], [0.14, 0]], "deep": 1.6, "view": "side", "at": [0, 1.12, -1.95], "smooth": true, "look": "trim"},
+  "stay": {"tube": [[0.5, 0.88, -1.85, 0.012, 0.04], [0.5, 1.12, -1.95, 0.012, 0.04]], "look": "trim", "mirror": true},
   "exhaust": {"lathe": [[0.05, 0], [0.055, 0.12], [0.05, 0.13], [0.045, 0.12], [0.04, 0.02]], "axis": "z", "turn": [0, 180, 0], "at": [0.25, 0.32, -2.02], "look": "chrome", "mirror": true}
 }}
 ```

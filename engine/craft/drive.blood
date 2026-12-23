@@ -124,6 +124,29 @@ fn Yard.race(mut y: Yard, i: u64, dt: f32) {
     let goal = y.phys.roads[0].at(along + look)
     // Inside through the bends, and each driver has a lane of its own.
     let lane = std.f32.clamp(goal.bend * 110.0, -1.0, 1.0) * -(goal.half - 2.2) * 0.75 + (seed - 0.5) * (goal.half - 2.0)
+    // Past whoever is slower ahead, on the side with more room. Side by side they rub, as racers do.
+    let nose = y.things[i].rot.mul_vec3(math.Vec3.NEG_Z)
+    let right = y.things[i].rot.mul_vec3(math.Vec3.X)
+    let room: f32 = 0.0
+    let calm: f32 = 100.0
+    let nearest = 7.0 + std.f32.max(v, 0.0) * 0.6
+    let width = 0.5 * (y.things[i].plan.high.x - y.things[i].plan.low.x)
+    for k in 0..y.things.len() {
+        if k == i || y.things[k].bodies.is_empty() || y.things[k].plan.fixed { continue }
+        let gap = y.things[k].pos.sub(pos)
+        let ahead = gap.dot(nose)
+        if ahead < 0.5 || ahead > nearest || gap.y.abs() > 2.0 { continue }
+        let need = width + 0.5 * (y.things[k].plan.high.x - y.things[k].plan.low.x) + 0.5
+        let aside = gap.dot(right)
+        if aside.abs() > need || y.velocity(k).dot(nose) > v + 0.5 { continue }
+        nearest = ahead
+        // Close behind somebody it lifts, or it would only push them round.
+        calm = if ahead < y.things[i].reach + y.things[k].reach + 0.8 + v * 0.12 { std.f32.max(y.velocity(k).dot(nose), 0.0) + 1.6 } else { 100.0 }
+        room = (if aside > 0.0 { -1.0 } else { 1.0 }) * (need - aside.abs() + 0.4)
+        if (lane + room).abs() > goal.half - width { room = (if room > 0.0 { -1.0 } else { 1.0 }) * (need + aside.abs() + 0.4) }
+    }
+    y.things[i].dodge += (room - y.things[i].dodge) * (1.0 - std.f32.exp(-dt * (if room == 0.0 { 1.2 } else { 5.0 })))
+    lane = std.f32.clamp(lane + y.things[i].dodge, width - goal.half, goal.half - width)
     let to = y.things[i].rot.conjugate().mul_vec3(goal.pos.add(goal.right.scale(lane)).sub(pos))
     let reach = std.f32.max(to.x * to.x + to.z * to.z, 1.0)
     let t = y.things[i]
@@ -131,14 +154,27 @@ fn Yard.race(mut y: Yard, i: u64, dt: f32) {
     let want = std.f32.atan2(2.0 * to.x * t.wheelbase(), reach)
     if to.z > 0.0 { want = if to.x > 0.0 { 1.0 } else { -1.0 } }
     let steer = std.f32.clamp(want / t.lock(v), -1.0, 1.0)
-    let pace = std.f32.min(y.phys.roads[0].at(along + v * 0.12).pace * (0.86 + 0.12 * seed), t.top_speed())
+    let pace = std.f32.min(y.phys.roads[0].at(along + v * 0.12).pace * std.f32.min((0.86 + 0.12 * seed) * t.eager, 1.02), t.top_speed())
     if found is .None { pace = 9.0 }
+    pace = std.f32.min(pace, calm)
     let go = std.f32.clamp((pace - v) * 0.6, -1.0, 1.0)
     // Turned round or against a wall it is set back on the road.
     let bad = v.abs() < 1.0 || t.rot.mul_vec3(math.Vec3.Y).y < 0.3 || goal.ahead.dot(t.rot.mul_vec3(math.Vec3.NEG_Z)) < -0.2
     y.things[i].controls.left = math.Vec2.new(steer, go)
-    y.things[i].stuck = if bad { y.things[i].stuck + dt } else { 0.0 }
-    if y.things[i].stuck > 3.5 { y.things[i].stuck = 0.0; y.set_on_road(i, along) }
+    y.things[i].stuck = if bad || (y.things[i].stuck > 0.9 && y.things[i].stuck < 2.6) { y.things[i].stuck + dt } else { 0.0 }
+    // It backs out first, which is enough when it has only run into somebody.
+    if y.things[i].stuck > 0.9 && y.things[i].stuck < 2.6 && v.abs() < 6.0 { y.things[i].controls.left = math.Vec2.new(-steer, -0.9) }
+    if y.things[i].stuck > 3.5 {
+        y.things[i].stuck = 0.0
+        // A little further on, where nobody else is.
+        for k in 0..12u64 {
+            let to = along + 3.0 * k.to_f32()
+            let spot = y.phys.roads[0].at(to).pos
+            let free = true
+            for n in 0..y.things.len() { if n != i && !y.things[n].plan.fixed && y.things[n].pos.distance(spot) < y.things[i].reach + y.things[n].reach + 0.3 { free = false; break } }
+            if free { y.set_on_road(i, to); break }
+        }
+    }
 }
 
 /// Puts a thing on the road at so many metres along it, on its wheels and facing the way round.
@@ -169,6 +205,7 @@ fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
     let normal = math.Vec3.ZERO
     let on: f32 = 0.0
     let driving: f32 = 0.0
+    let flats: f32 = 0.0
     for i in 0..t.rims.len() {
         let s = p.wheel(t.rims[i].id)
         let r = t.rims[i]
@@ -176,6 +213,7 @@ fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
         r.turned = s.turned
         r.spin = s.spin
         r.grounded = s.grounded
+        if r.flat > 0.0 { r.flat = std.f32.max(r.flat - dt, 0.0); flats += 1.0 }
         if r.role == .Wheel { r.angle = s.steer }
         t.rims[i] = r
         if s.grounded { normal = normal.add(s.normal); on += 1.0 }
@@ -203,16 +241,20 @@ fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
         }
         .Car | .Bike | .Tank | .Walk => {
             let skid = t.plan.drive == .Tank || t.plan.drive == .Walk
-            let pull = std.f32.clamp(top * 0.32, 2.5, 9.0)
+            let pull = std.f32.clamp(top * 0.32, if t.plan.drive == .Walk { 5.0 } else { 2.5 }, 9.0)
             // Asking to go the other way brakes first.
             let braking = driven && t.gas * along < 0.0 && along.abs() > 0.8 || !driven || t.gas.abs() < 0.03 && along.abs() < 1.2
             let most = t.lock(along)
+            // It limps home on the rim.
+            if flats > 0.0 { top = std.f32.min(top * 0.5, 14.0); pull *= 0.6 }
             for i in 0..t.rims.len() {
                 let r = t.rims[i]
                 if r.role == .Pad { continue }
                 let share = 1.0 / std.f32.max(driving, 1.0)
                 let force = t.mass * pull * share * r.radius
                 let pedals = bxr.phys.Pedals { top }
+                // Legs only carry it: whoever is heavy at one end would slip on the feet at the other.
+                if t.plan.drive == .Walk { if driven { p.set_wheel(r.id, pedals); continue } }
                 if skid {
                     pedals.torque = t.gas * force
                     // On the spot, one side goes back.
@@ -226,7 +268,11 @@ fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
                 }
                 if braking && !(skid && t.steer.abs() > 0.05) { pedals.torque = 0.0; pedals.brake = t.mass * 8.0 * r.radius / std.f32.max(t.rims.len().to_f32(), 1.0) }
                 if t.controls.brake > 0.5 && r.steer == 0.0 { pedals.torque = 0.0; pedals.brake = t.mass * 9.0 * r.radius * t.controls.brake }
+                if r.flat > 0.0 { pedals.torque = 0.0; pedals.brake = std.f32.max(pedals.brake, t.mass * 2.8 * r.radius) }
                 p.set_wheel(r.id, pedals)
+            }
+            if t.plan.drive == .Walk && driven && t.grounded {
+                push = flat.scale(std.f32.clamp(t.gas * top - v.dot(flat), -4.0, 4.0) * 1.8).sub(right.scale(v.dot(right) * 1.8))
             }
             let rate = t.steer * -(if t.plan.drive == .Walk { 1.2 } else { 1.0 })
             match t.plan.drive {
@@ -244,7 +290,7 @@ fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
             }
         }
         .Hover | .Boat => {
-            let afloat = t.grounded || t.plan.drive == .Hover || heart.y < t.wet(p)
+            let afloat = t.grounded || t.plan.drive == .Hover || t.pos.y + t.plan.low.y < t.wet(p) - 0.45
             if driven && (t.height < 2.5 || afloat) {
                 let ahead = v.dot(flat)
                 let aside = v.dot(right)
@@ -311,4 +357,11 @@ fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
 fn Thing.wet(t: Thing, p: bxr.phys.Physics) -> f32 {
     for w in p.waters { if (t.pos.x - w.at.x).abs() < w.half.x && (t.pos.z - w.at.z).abs() < w.half.y { return w.at.y + 0.5 } }
     -1000.0
+}
+
+/// How many things race by themselves.
+pub fn Yard.racing(y: Yard) -> u64 {
+    let n: u64 = 0
+    for t in y.things { if t.plan.pilot == .Race && !t.ridden { n += 1 } }
+    n
 }
