@@ -1,0 +1,162 @@
+namespace bxr.live
+
+/// A room as one mesh, 4 m wide, deep and high, seen from inside, with every wall in two pieces that
+/// have only part of an edge in common, and a round column in the middle.
+fn hall() -> bxr.World {
+    let m = bxr.geo.Mesh.new()
+    let sides = [
+        (math.Vec3.X, math.Vec3.Y), (math.Vec3.NEG_X, math.Vec3.Y), (math.Vec3.Z, math.Vec3.Y)
+        (math.Vec3.NEG_Z, math.Vec3.Y), (math.Vec3.X, math.Vec3.Z), (math.Vec3.X, math.Vec3.NEG_Z),
+    ]
+    for s in sides {
+        let n = s.0.cross(s.1)
+        let middle = math.Vec3.new(0.0, 2.0, 0.0).sub(n.scale(2.0))
+        patch(mut m, middle, s.0, s.1, -2.0, 0.5, -2.0, 2.0)
+        patch(mut m, middle, s.0, s.1, 0.5, 2.0, -2.0, 0.0)
+        patch(mut m, middle, s.0, s.1, 0.5, 2.0, 0.0, 2.0)
+    }
+    m.append(bxr.geo.cylinder(0.3, 4.0), math.Transform.from_translation(math.Vec3.new(0.0, 2.0, 0.0)))
+    let w = bxr.World.new()
+    let id = w.mesh(move m)
+    let white = w.material(bxr.Material { color: math.Vec3.new(0.8, 0.8, 0.8) })
+    let e = w.spawn(id, white, math.Vec3.ZERO)
+    w.set_name(e, "hall")
+    let other = w.spawn(id, white, math.Vec3.new(20.0, 0.0, 0.0))
+    w.set_name(other, "same hall")
+    w
+}
+
+fn patch(mut m: bxr.geo.Mesh, o: math.Vec3, u: math.Vec3, v: math.Vec3, x0: f32, x1: f32, y0: f32, y1: f32) {
+    let n = u.cross(v)
+    let a = m.vertex(o.add(u.scale(x0)).add(v.scale(y0)), n, x0, y0)
+    let b = m.vertex(o.add(u.scale(x1)).add(v.scale(y0)), n, x1, y0)
+    let c = m.vertex(o.add(u.scale(x1)).add(v.scale(y1)), n, x1, y1)
+    let d = m.vertex(o.add(u.scale(x0)).add(v.scale(y1)), n, x0, y1)
+    m.triangle(a, b, c)
+    m.triangle(a, c, d)
+}
+
+fn triangles(w: bxr.World, e: bxr.Entity) -> u64 {
+    let info: [u32; 4] = [0; 4]
+    w.mesh_info(w.mesh_of(e).raw, mut info)
+    (info[1] / 3).to_u64()
+}
+
+fn painted_as(v: std.json.Value, w: bxr.World) -> bxr.Entity {
+    let id = match v.get_view("surface") { .Some(s) => s.as_str() ?? "", .None => "" }
+    let .Some(e) = read_id(id) else { assert false; return entity(w, "hall") }
+    e
+}
+
+/// A tint has 256 steps to each colour.
+fn like(w: bxr.World, e: bxr.Entity, want: str) -> bool { seen_colour(w, e).distance(read_hex(want) ?? math.Vec3.ONE) < 0.005 }
+
+test "paint takes one wall out of a room and leaves the rest" {
+    let w = hall()
+    let l = Live.new("[]")
+    let all = triangles(w, entity(w, "hall"))
+    let v = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0.2,1.1,-2],\"color\":\"#2463eb\"}")
+    assert ok(v)
+    let e = painted_as(v, w)
+    assert triangles(w, e) == 6
+    assert triangles(w, entity(w, "hall")) == all - 6
+    // The other room with this mesh keeps its wall.
+    assert triangles(w, entity(w, "same hall")) == all
+    assert like(w, e, "#2463eb")
+    assert (w.material_at(w.material_of(entity(w, "hall"))).color.x - 0.8).abs() < 0.001
+    let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+    assert lo.distance(math.Vec3.new(-2.0, 0.0, -2.0)) < 0.001 && hi.distance(math.Vec3.new(2.0, 4.0, -2.0)) < 0.001
+
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert triangles(w, entity(w, "hall")) == all && w.count() == 2
+    assert ok(ask(mut l, mut w, "{\"op\":\"redo\"}"))
+    assert triangles(w, entity(w, "hall")) == all - 6 && w.count() == 3
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert !ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+}
+
+test "paint follows a gentle curve all the way round and stops at a corner" {
+    let w = hall()
+    let l = Live.new("[]")
+    let v = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0,1.5,0.3],\"color\":\"red\"}")
+    assert ok(v)
+    let (lo, hi) = w.mesh_bounds(w.mesh_of(painted_as(v, w)))
+    // The round side, without the ends.
+    assert (hi.x - 0.3).abs() < 0.01 && (lo.x + 0.3).abs() < 0.01 && (hi.z - 0.3).abs() < 0.01
+    let m = fetch(w, w.mesh_of(painted_as(v, w)))
+    for i in 0..m.vertex_count() { assert m.normal(i).y.abs() < 0.1 }
+}
+
+test "painting a wall again changes it, and each wall undoes by itself" {
+    let w = hall()
+    let l = Live.new("[]")
+    let all = triangles(w, entity(w, "hall"))
+    let first = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[1.5,3,-2],\"color\":\"blue\"}")
+    let again = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0,1,-2],\"color\":\"green\"}")
+    assert painted_as(first, w) == painted_as(again, w)
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0.9,0,0.9],\"color\":\"gold\"}"))
+    assert w.count() == 4 && triangles(w, entity(w, "hall")) == all - 12
+    // The painted surface can be named directly as well.
+    let id = id_text(painted_as(first, w))
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"$id\",\"point\":[0,1,-2],\"color\":\"white\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\",\"steps\":2}"))
+    assert w.count() == 3 && triangles(w, entity(w, "hall")) == all - 6
+    assert like(w, painted_as(first, w), "#2fa84f")
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\",\"steps\":2}"))
+    assert w.count() == 2 && triangles(w, entity(w, "hall")) == all
+    assert ok(ask(mut l, mut w, "{\"op\":\"redo\",\"steps\":4}"))
+    assert w.count() == 4 && triangles(w, entity(w, "hall")) == all - 12
+}
+
+test "a painted wall goes with its room, wherever that is and however big" {
+    let w = hall()
+    let l = Live.new("[]")
+    let e = entity(w, "same hall")
+    w.set_rot(e, math.Quat.from_rotation_y(0.7))
+    w.set_scale(e, math.Vec3.new(2.0, 1.0, -0.5))
+    let at = w.world_pos(e).add(w.world_rot(e).mul_vec3(math.Vec3.new(0.2, 1.1, -2.0).mul(w.scale(e))))
+    let v = ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"same hall\",\"point\":[${at.x},${at.y},${at.z}],\"color\":\"blue\"}")
+    assert ok(v)
+    let p = painted_as(v, w)
+    assert triangles(w, p) == 6
+    assert near(w.world_pos(p), w.world_pos(e)) && near(w.world_scale(p), w.scale(e))
+    // Taking the thing away and back takes the paint along.
+    assert ok(ask(mut l, mut w, "{\"op\":\"despawn\",\"entity\":\"same hall\",\"force\":true}"))
+    assert w.count() == 1
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert w.count() == 3
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    let whole = w.find_mesh("same hall")
+    assert whole is .None && w.count() == 2 && triangles(w, entity(w, "same hall")) == triangles(w, entity(w, "hall"))
+}
+
+test "something that is all one surface is simply recoloured" {
+    let w = room()
+    let ball = w.mesh(bxr.geo.sphere(0.2))
+    let e = w.spawn(ball, bxr.MaterialId { raw: 0 }, math.Vec3.new(0.0, 1.0, 5.0))
+    w.set_name(e, "ball")
+    let l = Live.new("[]")
+    let count = w.count()
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"ball\",\"point\":[0,1,4.8],\"color\":\"gold\"}"))
+    assert w.count() == count && looks(w, "ball", "#e6b325")
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert !looks(w, "ball", "#e6b325")
+}
+
+test "paint says when it can't, and leaves nothing behind" {
+    let w = hall()
+    let l = Live.new("[]")
+    let baked = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, texture: 2, color: math.Vec3.splat(5.0) })
+    let count = w.count()
+    let spot = "\"entity\":\"hall\",\"point\":[0,1,-2]"
+    assert problem(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"color\":\"blue\"}")).contains("needs a \"point\"")
+    assert problem(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0,1,-3],\"color\":\"blue\"}")).contains("1.0 m from the nearest surface")
+    assert problem(ask(mut l, mut w, "{\"op\":\"paint\",$spot}")).contains("needs a \"color\"")
+    assert problem(ask(mut l, mut w, "{\"op\":\"paint\",$spot,\"color\":\"blueish\"}")).contains("can't read")
+    w.set_material(entity(w, "hall"), baked)
+    assert problem(ask(mut l, mut w, "{\"op\":\"paint\",$spot,\"color\":\"blue\"}")).contains("is in a picture (texture 2")
+    assert w.count() == count && !ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    // Covering the picture is allowed when it is asked for.
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",$spot,\"material\":{\"color\":\"blue\",\"roughness\":0.5}}"))
+    assert problem(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"hall\",\"shape\":\"box\"}")).contains("were painted")
+}

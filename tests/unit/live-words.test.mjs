@@ -16,6 +16,7 @@ test('things are called by their name, or by what can be seen of them', () => {
 test('an edit is told in a few words', () => {
   const lamp = { id: '1:2', name: 'lamp' };
   assert.equal(summary({ op: 'set', entity: 'lamp', color: 'gold', grow: 2 }, { ok: true, entities: [lamp] }), 'lamp: colour, size');
+  assert.equal(summary({ op: 'paint' }, { ok: true, surface: '9:9', entities: [{ id: '9:9', color: '#2263eb' }] }), 'painted a surface blue');
   assert.equal(summary([{ op: 'spawn' }, { op: 'despawn' }, { op: 'env', exposure: 2 }], { ok: true, results: [{ entities: [lamp] }, { removed: ['4:4'] }, {}] }), 'added lamp; took away something and 1 more');
   assert.equal(summary({ op: 'env' }, { ok: true }), '');
 });
