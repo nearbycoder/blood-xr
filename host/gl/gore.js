@@ -472,11 +472,13 @@ vec3 tiled(vec3 n, vec3 v, vec2 uv, float dist) {
     edge = (0.5 - max(d1, d2)) * size;
   } else {
     // Bricks twice as wide as they are high, and a row of upright ones now and then.
-    vec2 p = uv / vec2(size * 2.0, size);
-    p.x += 0.5 * mod(floor(p.y), 2.0);
+    // Or squares, one above the other.
+    vec2 each = vec2(flat_ < -0.5 ? size : size * 2.0, size);
+    vec2 p = uv / each;
+    if (flat_ > -0.5) p.x += 0.5 * mod(floor(p.y), 2.0);
     id = floor(p);
     vec2 g = p - id - 0.5;
-    vec2 q = (0.5 - abs(g)) * vec2(size * 2.0, size);
+    vec2 q = (0.5 - abs(g)) * each;
     lean = q.x < q.y ? vec2(sign(g.x), 0.0) : vec2(0.0, sign(g.y));
     edge = min(q.x, q.y);
   }
@@ -484,7 +486,7 @@ vec3 tiled(vec3 n, vec3 v, vec2 uv, float dist) {
   float px = max(wide.x, wide.y);
   float seen = clamp(size * 0.35 / px - 0.6, 0.0, 1.0);
   float h1 = hash1(id * 7.13 + 3.1), h2 = hash1(id * 3.71 + 11.7);
-  float grout = smoothstep(0.0032 + px, 0.0016 - 0.3 * px, edge) * seen;
+  float grout = smoothstep(0.0024 + 0.7 * px, 0.0010, edge) * seen;
   float bevel = smoothstep(0.013, 0.003, edge) * seen;
 
   // The glaze: uneven in colour, pooled darker towards the edges, crazed here and there.
@@ -495,7 +497,7 @@ vec3 tiled(vec3 n, vec3 v, vec2 uv, float dist) {
   c *= 0.90 + 0.14 * soil;
   float craze = h2 > 0.72 ? smoothstep(0.05, 0.0, abs(gyr(vec3(uv * 60.0, h1 * 9.0)))) * seen : 0.0;
   c *= 1.0 - 0.45 * craze;
-  c = mix(c, vec3(0.020, 0.018, 0.015), grout);
+  c = mix(c, c * 0.22 + vec3(0.003), grout);
   float gloss = mix(1.0, 0.06, grout);
 
   vec2 tilt = lean * bevel * 0.55 + (vec2(h1, h2) - 0.5) * 0.055 * seen + 0.012 * gyr_rise(vec3(uv * 21.0, h1 * 7.0)).xy * seen;
@@ -544,7 +546,7 @@ vec3 tiled(vec3 n, vec3 v, vec2 uv, float dist) {
   float glow = m_params.w / (0.10 + reach * 1.15);
   vec3 amber = vec3(1.0, 0.46, 0.14);
   light += (c * (0.35 + 0.65 * max(dot(m, to_gas), 0.0)) + 0.5 * gloss * pow(max(dot(m, normalize(to_gas + v)), 0.0), 60.0)) * amber * glow;
-  light += c * mix(e_below.rgb, e_above.rgb, m.y * 0.5 + 0.5);
+  light += c * mix(e_below.rgb, e_above.rgb, m.y * 0.5 + 0.5) * 0.45;
   vec3 r = 2.0 * dot(m, v) * m - v;
   light += sky(r.y, 0.15) * glaze * gloss;
   // The lamp itself, mirrored: a disc of small bulbs.
@@ -568,19 +570,22 @@ vec4 splash(vec3 n, vec3 v, vec2 uv, float dist) {
   }
   float run = v_one.y;
   float grown = 1.0 - exp(-age * 16.0);
-  // The body, pushed out into arms by how it landed, with drops thrown past their ends.
+  // A body, thin rays thrown out by how it landed, a bead at the end of each, and some that flew further.
   vec2 o = p;
   o.y -= run * 0.52;
-  float a = atan(o.y, o.x), r = length(o) / mix(1.0, 0.62, run);
-  float arms = 0.5 + 0.5 * sin(a * 7.0 + seed * 5.0 + 1.3 * sin(a * 3.0 + seed));
-  float body = 0.34 + 0.10 * sin(a * 2.0 + seed * 3.0) + 0.30 * arms * arms * arms;
-  float d = (r - body * grown) * 0.8;
-  for (int i = 0; i < 5; i++) {
-    float k = float(i), u = hash1(vec2(seed, k)), w = hash1(vec2(k + 4.0, seed));
-    float at = u * 6.2832;
-    vec2 q = o / mix(1.0, 0.62, run) - vec2(cos(at), sin(at)) * (0.50 + 0.36 * w) * grown;
-    d = join(d, length(q) - 0.030 - 0.055 * hash1(vec2(u, w) * 9.0), 0.05);
-  }
+  o /= mix(1.0, 0.62, run);
+  float a = atan(o.y, o.x), r = length(o);
+  float body = 0.33 + 0.060 * sin(a * 2.0 + seed * 3.0) + 0.045 * sin(a * 3.0 + seed * 7.0) + 0.022 * sin(a * 7.0 + seed * 11.0);
+  float d = r - body * grown;
+  float s = (a / 6.2831853 + 0.5) * 13.0, k0 = floor(s);
+  float u0 = hash1(vec2(k0 + 0.5, seed)), w0 = hash1(vec2(seed + 1.7, k0 * 1.3));
+  float mid = ((k0 + 0.5 + 0.36 * (w0 - 0.5)) / 13.0 - 0.5) * 6.2831853;
+  vec2 way = vec2(cos(mid), sin(mid));
+  float reach = body + 0.04 + 0.44 * u0 * u0;
+  float t = clamp(dot(o, way), 0.0, reach * grown);
+  d = join(d, length(o - way * t) - mix(0.055, 0.007, t / reach), 0.075);
+  d = join(d, length(o - way * reach * grown) - 0.012 - 0.026 * w0, 0.022);
+  d = min(d, length(o - way * min(reach + 0.07 + 0.16 * w0, 0.95) * grown) - 0.022 * fract(u0 * 7.3 + 0.2));
   if (run > 0.0) {
     // Trails that crawl down a wall, each at its own pace, with a bead at the end.
     float lane = floor((o.x + 1.0) * 5.5);
@@ -605,17 +610,21 @@ vec4 splash(vec3 n, vec3 v, vec2 uv, float dist) {
   float size = max(length(g), 1e-9);
   float brim = smoothstep(-0.11, -0.01, d);
   float lumps = gyr(vec3(p * 9.0, seed)) * 0.5;
-  vec3 m = normalize(n + g / size * brim * 0.85 * sign(dot(cross(along, up), n)) + 0.08 * lumps * n.yzx);
+  vec3 m = normalize(n + g / size * brim * 0.85 * sign(dot(cross(along, up), n)) + 0.07 * lumps * n.yzx);
   float dry = v_one.z;
-  vec3 c = mix(mix(vec3(0.42, 0.004, 0.006), vec3(0.13, 0.001, 0.002), thick), vec3(0.085, 0.004, 0.003), dry * 0.7);
+  vec3 c = mix(mix(vec3(0.21, 0.0016, 0.0026), vec3(0.070, 0.0004, 0.0010), thick), vec3(0.046, 0.0028, 0.0020), dry * 0.75);
   vec3 l = e_sun.xyz;
   vec3 h = normalize(l + v);
   float nv = clamp(dot(m, v), 0.0, 1.0), nh = max(dot(m, h), 0.0);
   float shine = 1.0 - 0.75 * dry;
   vec3 light = c * (e_sun_color.rgb * max(dot(m, l), 0.0) + mix(e_below.rgb, e_above.rgb, m.y * 0.5 + 0.5) * 1.2);
-  light += e_sun_color.rgb * shine * (0.05 * pow(nh, 40.0) + 0.75 * pow(nh, 350.0));
+  light += e_sun_color.rgb * shine * (0.015 * pow(nh, 40.0) + 0.75 * pow(nh, 350.0));
   light += sky(2.0 * dot(m, v) * m.y - v.y, 0.15) * (0.05 + 0.7 * pow(1.0 - nv, 5.0)) * shine;
-  return vec4(light * v_two.x, cover * v_one.w);
+  // Whatever is bright on the far side of it, mirrored in patches.
+  vec3 over = normalize(vec3(-v.x, 0.55, -v.z) + n * 0.4);
+  float glint = max(dot(normalize(m + 0.10 * lumps * n.zxy), normalize(over + v)), 0.0);
+  light += vec3(1.0, 0.82, 0.60) * shine * (0.006 * pow(glint, 30.0) + 0.55 * pow(glint, 700.0)) * (0.3 + 0.7 * thick);
+  return vec4(light, cover * v_one.w);
 }
 #endif
 

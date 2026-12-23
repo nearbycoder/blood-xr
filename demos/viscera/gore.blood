@@ -26,8 +26,11 @@ priv struct Drop {
     /// The drop before it in its rope.
     link: u32 = 0xffff_ffff
     live: bool = false
-    /// It has already left a mark on something, or is too small to.
-    spent: bool = false
+    /// How thick it is drawn, as a share of its size, and whether it still holds on.
+    thick: f32 = 0.8
+    held: bool = false
+    /// Seconds until it lets go, however close it is.
+    lets_go: f32 = 9.0
 }
 
 @derive(Copy)
@@ -42,7 +45,7 @@ priv struct Splat {
 }
 
 @derive(Copy)
-priv struct Puff { pos: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, life: f32 = 0.5, size: f32 = 0.1, seed: f32 = 0.0 }
+priv struct Puff { pos: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, life: f32 = 0.5, size: f32 = 0.1, seed: f32 = 0.0, sheet: bool = false }
 
 /// An open artery in a part that is still flying.
 @derive(Copy)
@@ -107,7 +110,7 @@ pub struct Gore {
 }
 
 pub fn Gore.new(mut w: bxr.World) -> Gore {
-    let wet = bxr.Material { roughness: 0.10, color: math.Vec3.new(0.36, 0.0030, 0.0050), emissive: math.Vec3.new(0.020, 0.0002, 0.0003) }
+    let wet = bxr.Material { roughness: 0.10, color: math.Vec3.new(0.30, 0.0016, 0.0030), emissive: math.Vec3.new(0.020, 0.0001, 0.0002) }
     let bead = w.mesh(bxr.geo.sphere(1.0, 9, 6))
     let blood = w.material(wet)
     let rope = w.material(bxr.Material { flags: bxr.abi.MATF_TUBE, ..wet })
@@ -175,7 +178,8 @@ pub fn Gore.marks_left(g: Gore) -> u64 {
 priv fn Gore.add(mut g: Gore, pos: math.Vec3, vel: math.Vec3, size: f32, link: u32) -> u32 {
     let i = g.next
     g.next = (g.next + 1) % DROPS
-    g.drops[i] = Drop { pos, vel, size, link, live: true }
+    let lets_go = if g.rng.unit() < 0.30 { g.rng.range(0.10, 0.34) } else { g.rng.range(0.30, 0.62) }
+    g.drops[i] = Drop { pos, vel, size, link, live: true, lets_go }
     i.to_u32()
 }
 
@@ -183,12 +187,15 @@ priv fn Gore.add(mut g: Gore, pos: math.Vec3, vel: math.Vec3, size: f32, link: u
 /// draws itself out as it goes.
 pub fn Gore.rope(mut g: Gore, at: math.Vec3, vel: math.Vec3, slow: f32, n: u64, size: f32) {
     let last = LOOSE
-    let side = g.rng.in_sphere().scale(vel.length() * 0.07)
+    let side = g.rng.in_sphere().scale(vel.length() * 0.11)
+    let curl = g.rng.in_sphere().scale(vel.length() * 0.035)
+    let turn = g.rng.range(0.0, 6.0)
     for i in 0..n {
         let u = i.to_f32() / n.to_f32()
-        let v = vel.scale(1.0 - (1.0 - slow) * u).add(side.scale(std.f32.sin(u * 5.0))).add(g.rng.in_sphere().scale(0.05 * vel.length()))
-        let thick = size * (0.55 + 0.75 * g.rng.unit()) * (1.0 - 0.35 * (2.0 * u - 1.0).abs())
-        last = g.add(at, v, thick, last)
+        let v = vel.scale(1.0 - (1.0 - slow) * u).add(side.scale(std.f32.sin(u * 3.4 + turn))).add(curl.scale(std.f32.sin(u * 9.0 + turn)))
+        // Full at the front, thin behind, with knots that become drops.
+        let thick = size * (0.80 + 0.45 * g.rng.unit()) * (1.15 - 0.70 * u)
+        last = g.add(at.add(v.scale(0.012)), v, thick, last)
     }
 }
 
@@ -213,6 +220,13 @@ pub fn Gore.puff(mut g: Gore, at: math.Vec3, vel: math.Vec3, size: f32, life: f3
     g.puffs[i] = Puff { pos: at, vel, age: 0.0, life, size, seed: g.rng.unit() }
 }
 
+/// A splash in the air, facing whoever looks.
+priv fn Gore.sheet(mut g: Gore, at: math.Vec3, vel: math.Vec3, size: f32) {
+    let i = g.next_puff
+    g.next_puff = (g.next_puff + 1) % PUFFS
+    g.puffs[i] = Puff { pos: at, vel, age: 0.0, life: 0.24, size, seed: g.rng.unit(), sheet: true }
+}
+
 priv fn Gore.count(mut g: Gore, n: f32) -> u64 { (n * g.amount + g.rng.unit()).to_u64() }
 
 /// What a cut lets out: ropes thrown along the way the blade went, a spray over both faces and a mist.
@@ -227,10 +241,10 @@ pub fn Gore.cut(mut g: Gore, at: math.Vec3, motion: math.Vec3, along: math.Vec3,
         let from = at.add(way.scale(u * wide)).add(along.scale(g.rng.range(-0.4, 0.4) * wide))
         let lean = along.scale(g.rng.range(-0.55, 0.55)).add(n.scale(g.rng.range(-0.28, 0.28))).add(v3(0.0, g.rng.range(0.05, 0.55), 0.0))
         let v = way.add(lean).normalize_or_zero().scale(fast * g.rng.range(0.42, 0.72))
-        g.rope(from, v, g.rng.range(0.15, 0.4), 6 + g.rng.below(6).to_u64(), g.rng.range(0.0065, 0.0125))
+        g.rope(from, v, g.rng.range(0.25, 0.5), 9 + g.rng.below(8).to_u64(), g.rng.range(0.0095, 0.0185))
     }
-    let drops = g.count(20.0 * blood)
-    g.burst(at, way.scale(0.7).add(v3(0.0, 0.35, 0.0)), fast * 0.62, 0.85, drops, 0.0075)
+    let drops = g.count(24.0 * blood)
+    g.burst(at, way.scale(0.7).add(v3(0.0, 0.35, 0.0)), fast * 0.62, 0.85, drops, 0.0105)
     for s in [-1.0f32, 1.0] {
         let faces = g.count(5.0 * blood)
         g.burst(at.add(n.scale(s * 0.02)), n.scale(s).add(way.scale(0.4)), 1.5, 0.7, faces, 0.008)
@@ -239,6 +253,10 @@ pub fn Gore.cut(mut g: Gore, at: math.Vec3, motion: math.Vec3, along: math.Vec3,
     for i in 0..mist {
         let u = i.to_f32() / mist.to_f32()
         g.puff(at.add(way.scale((u - 0.3) * wide * 2.0)), way.scale(fast * (0.10 + 0.20 * u)), wide * g.rng.range(1.3, 2.4), g.rng.range(0.22, 0.42))
+    }
+    // One sheet of it that hangs in the air for an instant.
+    if g.amount > 0.5 {
+        g.sheet(at.add(way.scale(wide * 0.5)), way.scale(fast * 0.22), wide * (2.6 + 0.7 * g.rng.unit()) * smaller(0.75 + 0.3 * blood, 1.2))
     }
     g.level = smaller(g.level + 0.0052 * blood * g.amount, 0.93)
 }
@@ -253,7 +271,7 @@ pub fn Gore.open(mut g: Gore, piece: u64, life: u32, at: math.Vec3, way: math.Ve
             slot = i
         }
     }
-    g.jets[slot] = Jet { left: seconds, piece, life, at, way, power, size: 0.0085 * std.f32.sqrt(power), beat: g.rng.unit(), last: LOOSE }
+    g.jets[slot] = Jet { left: seconds, piece, life, at, way, power, size: 0.0115 * std.f32.sqrt(power), beat: g.rng.unit(), last: LOOSE }
 }
 
 /// Sends the pool up. `power` is about 1 for a small one and 2 for all there is.
@@ -295,10 +313,10 @@ priv fn Gore.land(mut g: Gore, d: Drop, wall: bool) {
         g.heard_at = d.pos
     }
     // Only some leave a mark, or a small spray would push out every big splash.
-    let chance = d.size * 95.0 - 0.30
+    let chance = d.size * 62.0 - 0.30
     if g.fresh > 5 || g.rng.unit() > chance { return }
     g.fresh += 1
-    let size = smaller(d.size * (9.0 + 4.5 * hard) * g.rng.range(1.3, 2.3), if wall { 0.62 } else { 0.70 })
+    let size = smaller(d.size * (6.5 + 3.2 * hard) * g.rng.range(1.3, 2.3), if wall { 0.62 } else { 0.70 })
     if wall { g.wall_mark(d.pos, size * 1.25) } else { g.floor_mark(d.pos, size) }
 }
 
@@ -330,6 +348,7 @@ pub fn Gore.step(mut g: Gore, mut w: bxr.World, flock: Flock, eye: math.Vec3, dt
         } else if d.age > 4.0 {
             d.live = false
         }
+        g.hold(mut d, dt)
         g.drops[i] = d
     }
     g.draw_flying(mut w)
@@ -340,6 +359,26 @@ pub fn Gore.step(mut g: Gore, mut w: bxr.World, flock: Flock, eye: math.Vec3, dt
 /// How far two drops can be from each other before the rope between them parts.
 const PARTS: f32 = 0.17
 
+/// Eases a drop towards how thick it should be: thin where its rope is drawn out, and round once it has
+/// let go.
+@inline
+priv fn Gore.hold(g: Gore, mut d: Drop, dt: f32) {
+    d.held = false
+    let want: f32 = 1.0
+    if d.link != LOOSE && d.age < d.lets_go {
+        let o = g.drops[d.link.to_u64()]
+        let limit = PARTS * (0.7 + d.size * 45.0)
+        let far = o.pos.distance_sq(d.pos)
+        // The slot may hold a newer drop by now.
+        if o.live && o.age >= d.age - 0.05 && far < limit * limit {
+            d.held = true
+            want = (0.98 - 0.70 * std.f32.sqrt(far) / limit) * (1.0 - 0.45 * d.age / d.lets_go)
+        }
+    }
+    if !d.held { d.link = LOOSE }
+    d.thick += (want - d.thick) * smaller(dt * 16.0, 1.0)
+}
+
 priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World) {
 
     let beads: u64 = 0
@@ -349,9 +388,10 @@ priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World) {
             let d = g.drops[i]
             if !d.live { continue }
             let fast = d.vel.length()
-            // Faster ones are longer and thinner.
-            let long = 1.0 + smaller(fast * 0.42, 2.3)
-            let thin = 1.0 / std.f32.sqrt(long)
+            // Faster ones are longer and thinner. In a rope they are round, and as thin as it is there.
+            let free = unit((d.thick - 0.75) * 4.0) * if d.held { 0.0 } else { 1.0 }
+            let long = d.thick * (1.0 + smaller(fast * 0.40, 2.0) * free)
+            let thin = d.thick / (1.0 + 0.45 * free)
             pos[beads] = d.pos
             rot[beads] = if fast > 0.05 { towards(d.vel.scale(1.0 / fast)) } else { math.Quat.IDENTITY }
             size[beads] = v3(d.size * thin, d.size * thin, d.size * long)
@@ -361,18 +401,14 @@ priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World) {
     w.edit_batch(g.ropes) { mut pos, mut rot, mut size =>
         for i in 0..DROPS {
             let d = g.drops[i]
-            if !d.live || d.link == LOOSE || ropes >= ROPES { continue }
+            if ropes >= ROPES { continue }
+            if !d.live || !d.held { continue }
             let o = g.drops[d.link.to_u64()]
-            // The slot may hold a newer drop by now.
-            if !o.live || o.age < d.age - 0.0001 { continue }
             let far = o.pos.distance(d.pos)
-            let limit = PARTS * (0.6 + d.size * 60.0)
-            if far > limit || far < 0.001 { continue }
-            // Drawn out, it gets thin in the middle of its life and then lets go.
-            let thin = 1.0 - 0.72 * far / limit
+            if far < 0.001 { continue }
             pos[ropes] = d.pos
             rot[ropes] = towards(o.pos.sub(d.pos).scale(1.0 / far))
-            size[ropes] = v3(d.size * thin * 0.85, o.size * thin * 0.85, far)
+            size[ropes] = v3(d.size * d.thick, o.size * o.thick, far)
             ropes += 1
         }
     }
@@ -448,7 +484,7 @@ priv fn Gore.draw_puffs(mut g: Gore, mut w: bxr.World, eye: math.Vec3, dt: f32) 
     let ages = w.params(g.clouds)
     for i in 0..PUFFS {
         if g.puffs[i].age >= g.puffs[i].life { continue }
-        ages[n] = -1.0 - g.puffs[i].seed * 6.0 - g.puffs[i].age
+        ages[n] = if g.puffs[i].sheet { 0.02 + g.puffs[i].age * 0.8 } else { -1.0 - g.puffs[i].seed * 6.0 - g.puffs[i].age }
         n += 1
     }
     n = 0
@@ -457,7 +493,7 @@ priv fn Gore.draw_puffs(mut g: Gore, mut w: bxr.World, eye: math.Vec3, dt: f32) 
         let p = g.puffs[i]
         if p.age >= p.life { continue }
         let u = p.age / p.life
-        tints[n] = bxr.rgba(p.seed, 0.0, 0.0, 0.62 * (1.0 - u) * smaller(u * 12.0, 1.0))
+        tints[n] = bxr.rgba(p.seed, 0.0, 0.0, if p.sheet { smaller((1.0 - u) * 2.2, 0.92) } else { 0.62 * (1.0 - u) * smaller(u * 12.0, 1.0) })
         n += 1
     }
 }
@@ -485,7 +521,7 @@ priv fn Gore.spurt(mut g: Gore, flock: Flock, dt: f32) {
         let body = g.ground.home.rot.mul_vec3(p.vel)
         for k in 0..n {
             let speed = (0.5 + 2.3 * push) * std.f32.sqrt(j.power) * fade
-            let v = way.scale(speed).add(body.scale(0.8)).add(g.rng.in_sphere().scale(0.07 * speed)).add(v3(0.0, 0.35 * speed, 0.0))
+            let v = way.scale(speed).add(body.scale(0.8)).add(g.rng.in_sphere().scale(0.030 * speed)).add(v3(0.0, 0.35 * speed, 0.0))
             // Spread over the frame, so that a low frame rate gives the same rope.
             let at = from.add(v.sub(body).scale(dt * k.to_f32() / n.to_f32()))
             j.last = g.add(at, v, j.size * (0.55 + 0.6 * push) * g.rng.range(0.7, 1.2), j.last)
@@ -509,9 +545,9 @@ priv fn Gore.erupt(mut g: Gore, dt: f32) {
             let (s, c) = std.f32.sin_cos(turn)
             let lean = if k == 0 { 0.03 } else { 0.17 + 0.05 * std.f32.sin(g.time * 3.0 + k.to_f32() * 2.0) }
             let up = v3(s * lean, 1.0, c * lean * 0.8)
-            let v = up.scale((3.1 + 0.8 * strong) * (0.72 + 0.28 * strong) * if k == 0 { 1.12 } else { 0.94 }).add(g.rng.in_sphere().scale(0.22))
+            let v = up.scale((3.1 + 0.8 * strong) * (0.72 + 0.28 * strong) * if k == 0 { 1.12 } else { 0.94 }).add(g.rng.in_sphere().scale(0.10))
             let at = g.ground.pool.add(v3(s * 0.05, 0.03 + r.to_f32() * 0.03, c * 0.05))
-            g.gush_last[k] = g.add(at, v, g.rng.range(0.010, 0.021) * std.f32.sqrt(strong + 0.2), g.gush_last[k])
+            g.gush_last[k] = g.add(at, v, g.rng.range(0.015, 0.030) * std.f32.sqrt(strong + 0.2), g.gush_last[k])
         }
     }
     if g.gush <= 0.0 { g.gush_last = [LOOSE; 6] }
