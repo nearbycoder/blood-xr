@@ -99,7 +99,15 @@ for (const [way, id] of Object.entries(WAYS)) {
   test(`${way}: a conversation that is gone makes way for a new one`, async (t) => {
     const fakes = install(t);
     mkdirSync(fakes.home);
-    writeFileSync(join(fakes.home, 'agents.json'), JSON.stringify({ [id]: { [repo]: 'gone' } }));
+    const file = join(fakes.home, 'agents.json');
+    // One begun under other instructions isn't gone on with either.
+    writeFileSync(file, JSON.stringify({ [id]: { [repo]: { id: 'old', ways: 'others' } } }));
+    const first = await start(t, id, { fakes });
+    assert.equal(await first.bridge.say('count'), 'Turn 1.');
+    await first.host.close();
+    const kept = JSON.parse(readFileSync(file, 'utf8'));
+    kept[id][repo].id = 'gone';
+    writeFileSync(file, JSON.stringify(kept));
     const { bridge } = await start(t, id, { fakes });
     assert.equal(await bridge.say('count'), 'Turn 1.');
   });
@@ -244,7 +252,7 @@ test('a request runs out, and is repeated to a page that joins', async (t) => {
   const again = [];
   bridge.emit('joined', { ws: { send: (text) => again.push(JSON.parse(text)) } });
   assert.deepEqual(again.map((m) => m.type), ['agent_state', 'agent_models', 'agent_lines', 'agent_request']);
-  assert.ok(again[2].seconds > 290 && again[2].seconds <= 300);
+  assert.ok(again[3].seconds > 290 && again[3].seconds <= 300);
   const resolved = bridge.until((m) => m.type === 'agent_resolved');
   t.mock.timers.tick(5 * 60_000);
   assert.deepEqual(await resolved, { type: 'agent_resolved', id, allowed: false });

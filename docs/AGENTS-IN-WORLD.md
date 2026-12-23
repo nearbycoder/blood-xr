@@ -140,7 +140,7 @@ Turning a short spoken sentence into words took 0.2 seconds more, on the same co
 - What it does on the way shows in the transcript, and its last words are read to you.
 - **Stop** ends the turn. So does saying "stop".
 - What you say during a turn waits for it, up to ten things.
-- The conversation goes on after a restart. Say "new conversation" for a fresh one. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
+- The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
 - If the app is missing, too old, not signed in, at a limit or crashed, you are told which and what to do. At a limit it stops. It never tries another account or another app.
 
 ### What it may do

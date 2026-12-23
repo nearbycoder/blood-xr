@@ -1,6 +1,6 @@
 // What was said and done, as every paired page gets it: line by line, and in detail when it is opened.
 import assert from 'node:assert/strict';
-import { readdirSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Host } from '../../tools/live/agents/host.mjs';
@@ -128,7 +128,10 @@ test('a conversation the app has lost says that it starts afresh', async (t) => 
   const first = await start(t, 'codex', { fakes });
   await first.bridge.say('paint this blue');
   await first.host.close();
-  writeFileSync(join(fakes.home, 'agents.json'), JSON.stringify({ codex: { [repo]: 'gone' } }));
+  const file = join(fakes.home, 'agents.json');
+  const all = JSON.parse(readFileSync(file, 'utf8'));
+  all.codex[repo].id = 'gone';
+  writeFileSync(file, JSON.stringify(all));
   const second = await start(t, 'codex', { fakes });
   await second.bridge.say('paint this blue');
   assert.match(shown(second.bridge).find((l) => l.who === 'news').text, /starts afresh/);
