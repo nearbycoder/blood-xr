@@ -25,6 +25,7 @@ const NEEDS_GPU = {
   flat: { tests: 'upward flick', why: 'it measures the speed of a flick, which needs even frames' },
   site: { tests: 'what is written can be read|worlds wake|opens to fill the window', why: 'they run full worlds in the page and wait on them' },
   'live-panel': { why: 'its hands and its agent act within moments of a real frame rate' },
+  'live-panel-move': { why: 'its hands act within moments of a real frame rate' },
 };
 
 // Suites named after a demo play it in real time, and a processor draws too slowly to keep up. The
