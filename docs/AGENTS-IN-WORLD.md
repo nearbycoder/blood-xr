@@ -116,7 +116,7 @@ After those runs, OpenCode and Claude Code were given fewer tools. That was chec
 
 ### While it works
 
-- What it does on the way shows in the transcript, and its last words are read to you.
+- What it does on the way shows in the transcript, and its last words are read to you. If it has none, it is silent.
 - **Stop** ends the turn. So does saying "stop".
 - What you say during a turn waits for it, up to ten things.
 - The conversation goes on after a restart. Say "new conversation" for a fresh one. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
@@ -181,6 +181,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |
 | `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world |
 | `frame_stats` | Frame times, what is drawn, and recent errors |
+| `voice` | Another [voice](#the-voices) for its answers, a faster or slower one, or none |
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
 
 Edits are instant, and a group of them is one undo step. They last until the page closes. To keep a change, the agent writes it into the source.
@@ -245,7 +246,7 @@ To choose one:
 
 - **On the page:** **Voice**, then the menu. **Hear it** plays the voice, **Pace** sets how fast it speaks, and **Read answers aloud** turns it off.
 - **In the headset:** open the panel, then **Commands**, then **Voice**. Each press is heard at once.
-- **By speaking:** "Change your voice to Marrow", "use the deep voice", "next voice", "speak faster", "don't speak", "speak again", "what voices are there?" These are answered at once and cost no turn. A sentence that could be about the world goes to the agent.
+- **By asking your agent,** in any words: "use a deeper voice", "speak faster", "just show me the answers". It has a tool for this.
 - **When starting the server:** `--voice countess`. It counts for every headset until somebody chooses another.
 
 Each paired device keeps its own choice, in `~/.blood-xr/live/voice.json`. Holding the talk button or saying "stop" silences an answer. A long one is cut after about four sentences, and code, addresses and tables aren't read out; the page has all of it.
@@ -261,7 +262,7 @@ The rest happens by itself when the server starts: about 80 MB of model and 73 M
 
 Measured on an Apple M5 Max that was busy with other work, on 23 December 2026:
 
-- **From an answer to its first sound** in Chrome on the same computer: 109 to 131 ms, the median of five for each of three lengths of answer. With macOS's `say`, as before, it was 1.1 to 1.5 seconds. Wi-Fi to a headset comes on top, and has not been measured.
+- **From an answer to its first sound** in Chrome on the same computer: 71 ms, the median of 24, with 10 ms added each way to stand for Wi-Fi. The making starts before the page asks for it; without that it was 107 ms. macOS's `say`, used before, took 1.1 to 1.5 seconds without the added delay. A real headset has not been measured.
 - **Memory:** about 600 MB while the voices are ready.
 - **Clearness:** 416 words in each voice were turned back into text by macOS. It got 0 to 2.2% of them wrong, and 0.5% with the model's own `amelia`, unchanged.
 
