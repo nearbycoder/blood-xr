@@ -38,19 +38,40 @@ priv struct Pen {
     drawn: u64
 }
 
-/// Six inward planes (normal xyz, distance) that hold everything either eye can see.
-pub fn frustum(f: bxr.input.Frame) -> [f32; 24] {
-    let out: [f32; 24] = [0.0; 24]
-    let head = f.views[0].proj.mul(f.views[0].view).transpose()
-    let rows = [head.x_axis, head.y_axis, head.z_axis]
-    for i in 0..3u64 {
-        plane(mut out, i * 2, head.w_axis, rows[i], 1.0)
-        plane(mut out, i * 2 + 1, head.w_axis, rows[i], -1.0)
+/// What can be seen this frame. On most headsets both eyes look the same way, and one frustum holds
+/// both. If the displays are turned outward or their heights differ, each eye needs its own, and an
+/// entity is drawn when either sees it.
+@derive(Copy)
+struct Sight { eye: [f32; 24], other: [f32; 24], apart: bool }
+
+fn sight(f: bxr.input.Frame) -> Sight {
+    let left = frustum(f.views[0])
+    if f.view_count < 2 { return Sight { eye: left, other: left, apart: false } }
+    let right = frustum(f.views[1])
+    let apart = false
+    for i in 2..6u64 {
+        if normal(left, i).dot(normal(right, i)) < SAME_WAY { apart = true }
     }
-    if f.view_count == 2 {
-        // The right edge belongs to the right eye.
-        let right = f.views[1].proj.mul(f.views[1].view).transpose()
-        plane(mut out, 1, right.w_axis, right.x_axis, -1.0)
+    if apart { return Sight { eye: left, other: right, apart } }
+    // Looking the same way, the left eye sees farthest left and the right eye farthest right.
+    let both = left
+    for k in 4..8u64 { both[k] = right[k] }
+    Sight { eye: both, other: both, apart: false }
+}
+
+/// Cosine of about a quarter of a degree, which headsets differ by after calibration.
+const SAME_WAY: f32 = 0.99999
+
+priv fn normal(p: [f32; 24], i: u64) -> math.Vec3 { math.Vec3.new(p[i * 4], p[i * 4 + 1], p[i * 4 + 2]) }
+
+/// Six inward planes (normal xyz, distance): left, right, bottom, top, near, far.
+pub fn frustum(v: bxr.input.View) -> [f32; 24] {
+    let out: [f32; 24] = [0.0; 24]
+    let clip = v.proj.mul(v.view).transpose()
+    let rows = [clip.x_axis, clip.y_axis, clip.z_axis]
+    for i in 0..3u64 {
+        plane(mut out, i * 2, clip.w_axis, rows[i], 1.0)
+        plane(mut out, i * 2 + 1, clip.w_axis, rows[i], -1.0)
     }
     out
 }
@@ -75,9 +96,10 @@ pub fn World.finish(
     mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32],
 ) {
     settle(mut w)
-    let planes = frustum(f)
+    let view = sight(f)
+    let planes = view.eye
     for t in mut w.scratch.tally { t = Tally {} }
-    let seen = cull(planes, w.pos, w.reach, w.group, w.used, mut w.scratch.seen, mut w.scratch.tally)
+    let seen = cull(view, w.pos, w.reach, w.group, w.used, mut w.scratch.seen, mut w.scratch.tally)
     let pen = Pen {
         n: 0, draws: 0, triangles: 0, drawn: 0
         max_inst: inst.len / bxr.abi.INSTANCE_STRIDE
@@ -116,10 +138,34 @@ priv fn depth4(p: [f32; 24], k: u64, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f
         .add(std.simd.f32x4.splat(p[k + 3]))
 }
 
+/// How far inside the nearest edge of a frustum four points are; negative is outside.
+@inline(always)
+priv fn inside4(p: [f32; 24], x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>) -> simd<f32, 4> {
+    depth4(p, NEAR, x, y, z)
+        .min(depth4(p, 0, x, y, z))
+        .min(depth4(p, 4, x, y, z))
+        .min(depth4(p, 8, x, y, z))
+        .min(depth4(p, 12, x, y, z))
+        .min(depth4(p, 20, x, y, z))
+}
+
 /// Lists the slots whose sphere touches the view and tallies them by group.
-@overflow(wrap)
 priv fn cull(
-    planes: [f32; 24], pos: [math.Vec3], reach: [f32], group: [u32], used: u64,
+    view: Sight, pos: [math.Vec3], reach: [f32], group: [u32], used: u64,
+    mut seen: [u32], mut tally: [Tally],
+) -> u64 {
+    // Two copies of the loop, so that one eye's worth of work doesn't pay for asking about two.
+    if view.apart {
+        cull_as(view.eye, view.other, true, pos, reach, group, used, mut seen, mut tally)
+    } else {
+        cull_as(view.eye, view.other, false, pos, reach, group, used, mut seen, mut tally)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn cull_as(
+    planes: [f32; 24], other: [f32; 24], apart: bool,
+    pos: [math.Vec3], reach: [f32], group: [u32], used: u64,
     mut seen: [u32], mut tally: [Tally],
 ) -> u64 {
     let n: u64 = 0
@@ -133,13 +179,8 @@ priv fn cull(
         let y = std.simd.f32x4.from_array([a.y, b.y, c.y, d.y])
         let z = std.simd.f32x4.from_array([a.z, b.z, c.z, d.z])
         let r = std.simd.f32x4.load_slice(reach, i)
-        let ahead = depth4(planes, NEAR, x, y, z)
-        let worst = ahead
-            .min(depth4(planes, 0, x, y, z))
-            .min(depth4(planes, 4, x, y, z))
-            .min(depth4(planes, 8, x, y, z))
-            .min(depth4(planes, 12, x, y, z))
-            .min(depth4(planes, 20, x, y, z))
+        let worst = inside4(planes, x, y, z)
+        if apart { worst = worst.max(inside4(other, x, y, z)) }
         let bits = (worst.add(r) >= std.simd.f32x4.splat(0.0)).bitmask()
         let at = i.to_u32()
         seen[n] = at
