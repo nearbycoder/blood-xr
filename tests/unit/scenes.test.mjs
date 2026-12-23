@@ -39,3 +39,38 @@ test('the reflection picture includes the nearer object and preserves the detail
   assert.ok(a.levels[0].some((n,i)=>b.levels[0][i]!==n));
   assert.throws(()=>roomPicture('bxr-room:1,1,1~2,5'));
 });
+
+test('a night plan stays dark after a haze edit and keeps the light on the model', () => {
+  const design = changePlan(null,{night:true,focus:[-2,0,-7],lamps:[]});
+  const [room] = compilePlan(changePlan(design,{fog:{color:'#ffeedd',far:32},exposure:6}));
+  const { lamps, fog, exposure, far } = room.plan;
+  assert.equal(far,32);
+  assert.ok(fog[0] <= 0.057 && fog[0] > fog[2]);
+  assert.equal(exposure,1);
+  assert.deepEqual(lamps[0].at,[-3.6,3.15,-5.25]);
+  const [day] = compilePlan(changePlan(design,{dark:false,fog:'white',key:false}));
+  assert.deepEqual(day.plan.fog,[1,1,1]);
+  assert.equal(day.plan.lamps.length,2);
+  const [unknown] = compilePlan({fog:{far:18}});
+  assert.deepEqual(unknown.plan.fog,[0.009,0.017,0.032]);
+});
+
+test('windows have depth, and panel runs stop at openings', () => {
+  const [,shell] = compilePlan({size:[9,6,14],windows:true,panels:1.7,openings:[[1,4.5,2,2.1]]});
+  const parts = name => Object.entries(shell.parts).filter(([n])=>n.startsWith(name+' ')).map(([,p])=>p);
+  assert.ok(parts('jamb').length >= 2);
+  assert.ok(parts('pane').length > 0);
+  assert.ok(parts('pane')[0].at[0] > parts('interior')[0].at[0]+0.24);
+  assert.ok(parts('panel').some(p=>p.copies[0]>1));
+  for (const p of parts('panel')) {
+    if (p.turn[1]!==0 || p.at[1]-p.box[1]/2>=2.1) continue;
+    for(let i=0;i<p.copies[0];i++) assert.ok(Math.abs(p.at[0]+p.copies[1]*i)-p.box[0]/2>=1);
+  }
+});
+
+test('a relief wall defaults to an unbroken floor and lights without a fitting', () => {
+  const [,shell] = compilePlan({relief:0.65,lamps:[{at:[0,2,-3],color:'amber'}]});
+  assert.equal(shell.looks.pavement.wear.plates,0);
+  assert.ok(Object.keys(shell.parts).some(n=>n.startsWith('relief ')));
+  assert.ok(!Object.keys(shell.parts).some(n=>n.startsWith('fitting ')));
+});

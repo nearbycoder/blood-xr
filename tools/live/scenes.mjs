@@ -4,14 +4,14 @@ const round = x => Math.round(x * 10000) / 10000;
 const count = (x, max) => Math.max(1, Math.min(max, Math.round(Number(x) || 1)));
 const triples = (v, fallback) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) ? v : fallback;
 const hues = { white: [1, 1, 1], blue: [0.04, 0.22, 1], cyan: [0.035, 0.73, 1], red: [1, 0.018, 0.006], orange: [1, 0.215, 0.02], amber: [1, 0.39, 0.05], yellow: [1, 0.74, 0.08], green: [0.03, 1, 0.17], purple: [0.46, 0.08, 1], pink: [1, 0.04, 0.38] };
-function rgb(c) {
+function rgb(c, fallback = hues.white) {
   if (typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c)) return c.slice(1).match(/../g).map(x => (parseInt(x, 16) / 255) ** 2.2);
-  return triples(c, Object.hasOwn(hues, c) ? hues[c] : hues.white);
+  return triples(c, Object.hasOwn(hues, c) ? hues[c] : fallback);
 }
 function hex(c) { return '#' + c.map(x => Math.round(Math.min(1, Math.max(0, x)) ** (1 / 2.2) * 255).toString(16).padStart(2, '0')).join(''); }
 
 export const beginnings = {
-  factory: { size: [13.6, 6.8, 18], center: [0, 0, -4.5], elevation: -0.85, wall: 'dark steel', floor: 'black steel', wet: 1, plates: 1.25, ribs: 6, trim: 'yellow paint', cables: 7, storage: true, exposure: 0.7,
+  factory: { size: [13.6, 6.8, 18], center: [0, 0, -4.5], elevation: -0.85, wall: 'dark steel', floor: 'black steel', wet: 1, plates: 1.25, panels: 1.8, ribs: 6, trim: 'yellow paint', cables: 7, storage: true, exposure: 0.7,
     lamps: [{ at: [-5.9, 2.4, -11], color: 'cyan', shape: 'strip', repeat: [5, 0, 0, 3.1], mirror: true }, { at: [-5.9, 0.45, -10], color: 'orange', repeat: [5, 0, 0, 3.1], mirror: true }, { at: [-2.8, 5.2, -10], color: 'white', power: 9, shaft: true, repeat: [3, 0, 0, 3.3], mirror: true }] },
   chapel: { size: [8.2, 7, 18], wall: 'grey stone', floor: 'slate', trim: 'sandstone', ribs: 7, vault: 3.2, plates: 0.84, wet: 0.33, window: true, pews: 6,
     lamps: [{ at: [0, 3.9, -13.2], color: '#799dff', power: 12, radius: 1.5, shaft: true, shape: 'hidden' }, { at: [-2.65, 1.25, -1.7], color: 'amber', power: 2, shape: 'candle', repeat: [6, 0, 0, -2.1], mirror: true }] },
@@ -22,6 +22,8 @@ export function changePlan(was, edit) {
   if (preset && !Object.hasOwn(beginnings, preset)) throw new Error('Choose factory, chapel, or omit preset and describe the plan directly.');
   const before = preset ? beginnings[preset] : replace ? {} : was ?? {};
   const next = { ...before, ...fields };
+  if (fields.night != null) next.dark = !!fields.night;
+  if (fields.dark != null) next.dark = !!fields.dark;
   for (const k of ['parts', 'looks', 'rigs']) {
     if (fields[k]) next[k] = Object.fromEntries(Object.entries({ ...before[k], ...fields[k] }).filter(([,v]) => v != null));
   }
@@ -29,7 +31,7 @@ export function changePlan(was, edit) {
 }
 
 export function compilePlan(design) {
-  const { wall = 'dark concrete', floor = 'dark stone', trim = 'steel', roof = true, open = [], wet = 0.25, plates = 1.2, vault = 0 } = design;
+  const { wall = 'dark concrete', floor = 'dark stone', trim = 'steel', roof = true, open = [], wet = design.relief ? 0.04 : 0.25, plates = design.relief ? 0 : 1.2, vault = 0 } = design;
   const size = triples(design.size, [12, 6, 18]).map(x => Math.min(120, Math.max(2, x)));
   size[1]=Math.max(size[1],3.2);
   const [w, h, d] = size;
@@ -62,8 +64,8 @@ export function compilePlan(design) {
     }
   }
   const parts = {}, lamps = [], fields = [];
-  const finish = (stuff, wear) => typeof stuff === 'object' ? stuff : { stuff, wear: { chips: 0.12, rust: 0.04, grime: 0.48, ...design.wear, ...wear } };
-  const looks = { masonry: finish(wall, {}), pavement: finish(floor, { plates, wet }), frame: finish(trim, { chips: 0.53 }), inset: finish('black steel', {}), ...design.looks };
+  const finish = (stuff, wear) => typeof stuff === 'object' ? stuff : { stuff, wear: { chips: 0.08, rust: 0, grime: 0.14, ...design.wear, ...wear } };
+  const looks = { masonry: finish(wall, {}), pavement: finish(floor, { plates, wet }), frame: finish(trim, {}), inset: finish('black steel', {}), ...design.looks };
   let seq = 0;
   function add(name, part) { parts[name + ' ' + ++seq] = part; }
   function box(name, at, dims, look, edge = 0, turn = [0,0,0], more = {}) {
@@ -79,6 +81,8 @@ export function compilePlan(design) {
   deck('ground',y,'pavement');
   const rough = Math.max(0, Math.min(Number(design.relief)||0, Math.min(w,h)*0.23));
   const setback = Math.max(0, Math.min(Number(design.setbacks)||0, w*0.22));
+  const pitchHint = design.panels ?? (!rough && !setback && !design.windows && !r && !design.ribs ? 2.7 : 0);
+  const panels = pitchHint === true ? 1.8 : Number(pitchHint);
   const random = i => { const x=Math.sin(78.233*i)*43758.55; return x-Math.floor(x); };
   if (roof && !r) deck('roof',y+h+0.16,'masonry');
   if (rough && roof) {
@@ -90,18 +94,33 @@ export function compilePlan(design) {
   if(design.windows) {
     looks.lit={stuff:'lamp',color:typeof design.windows==='string'?design.windows:'#ffb870',glow:1.65};
     looks.dim={stuff:'dark blue glass',color:'#13233a',glow:0.45};
+    looks.glass={stuff:'blue glass',opacity:0.21};
   }
   for (let i=0;i<polygon.length;i++) {
     if (open.includes(i) || open.includes(['left','back','right','front'][i]) || (i===1 && design.window)) continue;
     const [x,z]=polygon[i], [x2,z2]=polygon[(i+1)%polygon.length];
     const length=Math.hypot(x2-x,z2-z), angle=-Math.atan2(z2-z,x2-x)*180/Math.PI;
+    if (length<0.01) continue;
     const high=design.heights?.[i] ?? (i%2===0 ? h-r : h);
     const panel=(a,b,lo,hi) => {
       const t=(a+b)/(2*length);
-      box('wall',[x+(x2-x)*t,y+(lo+hi)/2,z+(z2-z)*t],[b-a,hi-lo,0.19],'masonry',0.015,[0,angle,0]);
+      box('wall',[x+(x2-x)*t,y+(lo+hi)/2,z+(z2-z)*t],[b-a,hi-lo,0.19],panels>0?'inset':'masonry',0.015,[0,angle,0]);
+      if (!(panels>0) || b-a<0.15 || hi-lo<0.15) return;
+      const width=b-a, rows=count((hi-lo)/panels,4), columns=count(width/panels,12);
+      const dx=width/columns, dy=(hi-lo)/rows;
+      const line={copies:[columns,dx*axis[0],0,dx*axis[1]]};
+      for (let j=0;j<rows;j++) {
+        const bottom=lo+dy*j;
+        box('panel',point(a+dx/2,bottom+dy/2,0.129),[dx-0.027,dy-0.027,0.092],'masonry',0.016,yaw,line);
+        if (dx>0.68 && dy>0.62) for(const side of [-1,1]) {
+          box('fastener',point(a+dx/2+side*(dx/2-0.069),bottom+0.069,0.181),[0.039,0.039,0.024],'frame',0,yaw,line);
+        }
+      }
+      box('rail',point((a+b)/2,lo+0.075,0.193),[width,0.125,0.08],'frame',0.013,yaw);
     };
     const yaw=[0,angle,0], axis=[(x2-x)/length,(z2-z)/length];
-    const point=(t,up,inset)=>[x+t*axis[0]-inset*axis[1],y+up,z+t*axis[1]+inset*axis[0]];
+    const hand=inside((x+x2)/2-axis[1]*0.03,(z+z2)/2+axis[0]*0.03)>0?1:-1;
+    const point=(t,up,inset)=>[x+t*axis[0]-hand*inset*axis[1],y+up,z+t*axis[1]+hand*inset*axis[0]];
     const bays=count(length/(rough?3.5:4.2),9);
     const span=length/bays;
     if (rough || setback || design.windows) for (let j=0;j<bays;j++) {
@@ -112,19 +131,25 @@ export function compilePlan(design) {
         for(const up of [0.24,0.78]) add('relief',{ball:[span*1.68,high*(0.76+random(k)*0.46),depth*1.9],at:point(t,high*up,0),turn:[random(k+3)*27-12,angle,random(k+2)*31-15],bumps:[rough*0.19,0.7],look:'masonry'});
       }
       if (!setback && !design.windows) continue;
-      const extent=0.1+setback*random(k+12), top=high*(0.7+0.7*random(k+3)), offset=extent+0.07;
+      const extent=(panels>0?0.21:0.11)+setback*random(k+12), top=high*(roof?1:0.77+0.58*random(k+3)), offset=extent+0.07;
       box('bay',point(t,top/2,extent/2),[span-0.04,top,extent],'masonry',0.023,yaw);
       box('coping',point(t,top-0.065,extent),[span,0.23,0.27],'frame',0.02,yaw);
       if (!design.windows) continue;
       const floors=count((top-1.75)/2.6,5);
       for(let a=0;a<floors;a++) {
-        const sill=2.64+a*2.58;
+        const sill=(roof?1.02:2.64)+a*2.58;
         if(sill+1.37>top) continue;
         const shade=random(k*7+a)<0.44?'lit':'dim';
         box('surround',point(t,sill+0.6,offset),[span*0.81,1.37,0.19],'inset',0.021,yaw);
-        box('pane',point(t,sill+0.6,offset+0.1),[span*0.72,1.17,0.055],shade,0,yaw);
-        box('mullion',point(t,sill+0.6,offset+0.17),[0.069,1.21,0.054],'frame',0,yaw);
-        box('sill',point(t,sill-0.02,offset+0.15),[span*0.85,0.13,0.29],'frame',0.02,yaw);
+        // Leave real depth between the lit back wall, blinds and glass for a moving eye.
+        box('interior',point(t,sill+0.6,offset+0.11),[span*0.74,1.17,0.034],shade,0,yaw);
+        const split=random(k*13+a+37);
+        box('blind',point(t,sill+1.14-split*0.29,offset+0.19),[span*0.71,0.12+split*0.58,0.024],'inset',0,yaw);
+        box('partition',point(t+span*(split-0.5)*0.46,sill+0.55,offset+0.21),[0.066,1.1,0.13],'inset',0,yaw);
+        for (const side of [-1,1]) box('jamb',point(t+side*span*0.37,sill+0.6,offset+0.26),[0.09,1.26,0.36],'frame',0,yaw);
+        box('pane',point(t,sill+0.6,offset+0.395),[span*0.72,1.17,0.016],'glass',0,yaw);
+        box('mullion',point(t,sill+0.6,offset+0.43),[0.069,1.21,0.054],'frame',0,yaw);
+        box('sill',point(t,sill-0.02,offset+0.31),[span*0.85,0.13,0.5],'frame',0.02,yaw);
       }
     }
     let cursor=0;
@@ -185,6 +210,7 @@ export function compilePlan(design) {
   }
   const lights=design.lamps??[{at:[cx,y+h-0.5,cz],power:8,radius:0.72,shaft:true}];
   for(const [idx,a] of lights.entries()) {
+    const shape=a.shape??(rough?'hidden':'box');
     const c=rgb(a.color??a.light),power=a.power??(a.light?1:4),radius=a.radius??0.3;
     const [n,dx,dy,dz]=a.repeat??[1,0,0,0], look='bulb'+idx;
     looks[look]={stuff:'lamp',color:hex(c),glow:Math.min(18,power*2)};
@@ -192,7 +218,7 @@ export function compilePlan(design) {
       const [u,v,b]=a.at??center, at=[cx+side*(u+j*dx-cx),v+j*dy,b+j*dz], [x,ay,z]=at;
       const light=c.map(t=>t*power);
       lamps.push({at,light,radius,reach:a.reach??6});
-      if(a.shape==='candle') {
+      if(shape==='candle') {
         add('stand',{rod:[0.035,ay-y],at:[x,(y+ay)/2,z],look:'brass'});
         add('plate',{rod:[0.22,0.07],at:[x,ay-0.25,z],look:'brass'});
         for(let i=0;i<5;i++) {
@@ -200,15 +226,25 @@ export function compilePlan(design) {
           add('wax',{rod:[0.034,height],at:[px,ay-0.23+height/2,pz],look:'ivory'});
           add('flame',{ball:[0.033,0.098,0.033],at:[px,ay-0.19+height,pz],look});
         }
-      } else if (a.shape==='ball') add('bulb',{ball:radius,at,look});
-      else if(a.shape!=='hidden') {
-        const dims=a.size??(a.shape==='strip'?[0.085,0.079,1.79]:[radius*1.54,radius*0.54,radius*0.95]);
+      } else if (shape==='ball') add('bulb',{ball:radius,at,look});
+      else if(shape!=='hidden') {
+        const dims=a.size??(shape==='strip'?[0.085,0.079,1.79]:[radius*1.54,radius*0.54,radius*0.95]);
         box('fitting',[x,ay+0.048,z],dims.map(t=>t+0.066),'inset',0.027,a.turn);
         box('light',at,dims,look,0.015,a.turn);
       }
-      if (a.glow!==false) fields.push({kind:'glow',at,size:a.glow||radius*2.7,color:c.map(t=>t*0.53)});
+      if (a.glow!==false && (shape!=='hidden' || a.glow)) fields.push({kind:'glow',at,size:a.glow||radius*2.7,color:c.map(t=>t*0.53)});
       if (a.shaft) fields.push({kind:'shaft',at,size:[radius*2.6,ay-y,radius*6],turn:a.beamTurn??[0,0,170],color:c});
     }
+  }
+  // The first model supplies a focus when the caller does not choose one.
+  const dark = design.dark ?? design.night ?? true;
+  if (design.key !== false) {
+    const [x,up,z]=triples(design.focus,[entry[0],y,entry[2]-Math.min(4,d*0.4)]);
+    const key=design.key??{};
+    const at=triples(key.at,[x-Math.min(1.6,w*0.22),Math.min(y+h-0.3,up+3.15),z+1.75]);
+    const light=rgb(key.color,[1,0.83,0.67]).map(t=>t*(key.power??(dark?5:8)));
+    lamps.splice(63);
+    lamps.push({at,light,radius:key.radius??0.86,reach:key.reach??4.6});
   }
   // Diffuse fill keeps a single low lamp from leaving the rest of the room black.
   if (lamps.length<62) {
@@ -228,7 +264,11 @@ export function compilePlan(design) {
   const total=moving.reduce((sum,f)=>sum+count(f.count,600),0);
   if (total>budget) for (const f of moving) f.count=Math.max(1,Math.floor(count(f.count,600)*budget/total));
   for (const field of fields) if (Number.isFinite(field.turn)) field.turn=[0,field.turn,0];
-  const plan=JSON.parse(JSON.stringify({design,center,size,entry,waterline:design.water?y+Number(design.water)+0.02:-500,lamps,fields,fog:rgb(design.fog?.color??design.fog??[0.009,0.017,0.032]),far:design.far??design.fog?.far??d*1.45,exposure:design.exposure??0.8},(_,v)=>typeof v==='number'?round(v):v));
+  // Preserve hue while limiting the brightness of distant air. Unknown names use the sky.
+  const sky=rgb(design.fog?.color??design.fog,[0.009,0.017,0.032]);
+  const scale=dark?0.057/Math.max(0.057,...sky):1;
+  const fog=sky.map(v=>Math.max(0,v)*scale);
+  const plan=JSON.parse(JSON.stringify({design,center,size,entry,waterline:design.water?y+Number(design.water)+0.02:-500,lamps,fields,fog,far:design.far??design.fog?.far??d*1.45,exposure:Math.min(dark?1:10,design.exposure??0.8)},(_,v)=>typeof v==='number'?round(v):v));
   const shell={op:'model',name:'architecture',replace:true,position:[0,0,0],detail:design.detail??0.56,parts,looks};
   return [{op:'workshop' ,room:'plan',plan,car:!!design.car,arms:!!design.arms,mill:!!design.mill,wet,storage:!!design.storage},JSON.parse(JSON.stringify(shell,(_,v)=>typeof v==='number'?round(v):v))];
 }

@@ -65,20 +65,27 @@ fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, p
   let axis = abs(cross(dpdx(local), dpdy(local)));
   let q = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z));
   let st = q * 0.83;
-  let grain = 0.91 + 0.78 * material.params.z + 0.39 * abs(axis.x - axis.z) / max(0.0000001, axis.x + axis.y + axis.z);
-  let broad = pattern(q * (0.51 * grain));
+  // Bend the grain over several metres. Different finishes sample different patches.
+  let drift = vec2f(q.x + q.y * 0.46, q.y - q.x * 0.46) * 0.083 + paint.rg * 0.31;
+  let cloud = pattern(drift);
+  let broad = pattern(q * 0.63 + (cloud.ba - 0.5) * 0.34 + cloud.g * 0.11);
+  let tracks = pattern(vec2f(q.x * 3.6 + cloud.a * 0.13, q.y * 0.19)).g;
   let detail = 1.0 - smoothstep(0.004, 0.032, length(fwidth(q)));
   let fine = mix(vec4f(0.5), pattern(q * 4.6), 0.18 + 0.82 * detail);
   var grit = vec3f(0.5, 0.0, 0.5);
   if (TEXTURED && textureDimensions(tex, 0).x > 1u) {
     grit = textureSampleGrad(tex, tex_sampler, vec2f(0.002, 0.0) + fract(st) * vec2f(0.496, 1.0), dpdx(st) * vec2f(0.5, 1.0), dpdy(st) * vec2f(0.5, 1.0)).rgb;
   }
-  var stain = broad.g * 0.48 + fine.g * 0.31 + grit.r * 0.21;
-  var pits = smoothstep(0.54, 0.8, stain);
-  var scar = grit.g * material.emissive.x;
-  var exposed = wear.y * (0.45 + pits);
-  var chip = smoothstep(0.64, 0.79, stain + material.params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, material.params.x * 3.0);
-  var oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + material.params.y * (0.15 + 0.28 * (1.0 - wear.x))) * min(1.0, material.params.y * 3.0);
+  let stain = broad.g * 0.33 + cloud.g * 0.23 + fine.g * 0.27 + grit.r * 0.17;
+  let age = max(max(material.params.x, material.params.y), max(material.params.z, material.emissive.x));
+  let upright = 1.0 - abs(normal.y);
+  let foot = upright * (1.0 - smoothstep(0.0, 0.39, abs(at.y - (view.rooms[0].y - view.rooms[1].y))));
+  let shelter = min(1.0, (1.0 - wear.x) * 1.6 + foot);
+  let run = smoothstep(0.51, 0.88, tracks) * upright * (0.13 + shelter);
+  let scar = grit.g * material.emissive.x;
+  let chip = smoothstep(0.69, 0.84, stain + material.params.x * (0.06 + 0.46 * wear.y) + scar * 0.49) * min(1.0, material.params.x * 2.0);
+  let oxide = smoothstep(0.69, 0.87, stain + material.params.y * (0.08 + 0.37 * shelter + 0.28 * run + 0.18 * chip)) * material.params.y;
+  let dirt = clamp(0.19 * broad.g + 0.48 * shelter + 0.46 * run + 0.19 * cloud.g, 0.0, 0.88);
   var wet = smoothstep(0.47, 0.71, broad.g * 0.70 + fine.g * 0.08 + material.params.w * 0.28) * material.params.w;
   var base = paint;
   if (param > 99.0) {
@@ -101,9 +108,9 @@ fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, p
   }
   base = mix(base, vec3f(0.25, 0.26, 0.27), chip);
   base = mix(base, vec3f(0.21, 0.047, 0.012) * (0.3 + fine.g), oxide);
-  base *= (0.63 + 0.7 * grit.r) * (1.0 - material.params.z * (0.9 * pits + 0.36 * (1.0 - wear.x)));
-  var rough = clamp(material.roughness + 0.32 * (stain - 0.5) + oxide * 0.27 - wet * 0.51 - scar * 0.3, 0.09, 0.95);
-  var bump = (fine.ba - 0.5) * (0.05 + rough * 0.16) + (grit.rb - 0.5) * (0.04 + oxide * 0.13) + (broad.ba - 0.5) * 0.035;
+  base *= (1.0 + age * 0.59 * (grit.r - 0.5)) * (1.0 - material.params.z * dirt);
+  let rough = clamp(material.roughness + age * 0.45 * (stain - 0.5) + oxide * 0.27 - wet * 0.51 - scar * 0.3, 0.06, 0.95);
+  let bump = (fine.ba - 0.5) * (age * 0.14 + rough * 0.07) + (grit.rb - 0.5) * (age * 0.05 + oxide * 0.13) + (broad.ba - 0.5) * (age + wet) * 0.035;
   var n = normalize(normal + vec3f(bump.x, bump.y, bump.x - bump.y));
   var r = reflect(-v, n);
   var mirror = look(0, at, r, rough);

@@ -27,11 +27,18 @@ called architecture. Change the plan for lasting changes to its parts.
   the tracking origin once. Head height comes from tracking.
 - Walk the `outline` in [x,z] points. Wall 0 goes from the first to the second. Omit walls
   with `open`, or cut `openings` of [wall, distance along it, width, height, sill].
-  Shape walls with `heights`, `setbacks`, `relief`, `windows`, `ribs` and `vault`.
+  Set `panels` to their width in metres, or false for a plain wall. `setbacks` varies
+  the depth of each bay. `windows` adds sills, glass and rooms behind them. For rock,
+  `relief` gives a depth in metres, with an unbroken floor by default. `ribs` counts
+  supports and `vault` gives the rise of the roof. Set `heights` per wall.
   Give each item of `levels` and `stairs` an `at` and a `size`.
 - `wall`, `trim` and `floor` take model looks. `water` sets a depth. A `pool` takes
   `at`, `size`, `color` and `ripples`. A `label` in `labels` takes ASCII `text`,
   `at`, `turn`, `size` and `color`. It faces +Z.
+- A soft light aims at `focus`, normally the first model position. Move it with
+  `key:{at,color,power}` or switch it off with `key:false`. Upright models cast
+  soft contact shadows on the floor or water. The default dark room limits the
+  brightness of haze across edits. For daylight send `dark:false`.
 - Each of up to 64 lamps takes `at`, `color`, `power`, `reach`, `radius` and a `shape`
   of ball, strip, box, candle or hidden. Set `shaft:true` for a beam. Use `fog` and
   `far` for the haze. Each item of `effects` has a `kind` of rain, spray, sparks,
@@ -73,6 +80,8 @@ The agent can send this to `world_edit` as one undoable operation.
 ```
 
 Use `wear` on a named look. Chips, rust, grime, scratches and wet run from 0 to 1.
+Wear is slight by default. A new, clean or polished finish keeps wetness and seams
+but has no damage. Grime collects in sheltered spots and at the base of walls.
 Stripes and plates are repeat distances in metres. Use a rough dark paint with wet 1 and plates
 1.25 for a wet floor. The finish uses the model's own occlusion. Give an edge a radius to let it
 catch light. Model coordinates stay with moving parts. A repaint leaves the original bake in place.
