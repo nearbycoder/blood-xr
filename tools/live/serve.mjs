@@ -6,7 +6,8 @@ import { parseArgs } from './mcp.mjs';
 
 export async function serveLive(argv) {
   const bridge = await Bridge.start(parseArgs(argv));
-  const say = (line = '') => process.stdout.write(`${line}\n`);
+  // Names and messages come from devices, and could otherwise steer the terminal.
+  const say = (line = '') => process.stdout.write(`${line.replace(/[^\P{Cc}\n\t]/gu, '')}\n`);
   const invite = () => {
     const { code, seconds } = bridge.pairing.code();
     say(`\n  Open   ${bridge.addresses[0]}`);

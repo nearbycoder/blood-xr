@@ -19,7 +19,7 @@ const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3
 
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
-- spawn: position, and shape (box, sphere, cylinder, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
+- spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
 - despawn: entity or entities. Things the experience's code made are hidden instead, because it may still use them
 - material: name (makes it if new); color, roughness 0-1, metallic 0-1, emissive, emissive_strength, opacity, shade (lit, unlit, glow, grid, text), two_sided, additive, params. Affects everything that uses it
 - env: sun_direction, sun_color, sun_strength, exposure, sky_top, sky_horizon, sky_ground, fog_start, fog_end

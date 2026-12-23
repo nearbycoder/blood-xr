@@ -8,6 +8,20 @@ import { toolEnv } from '../build.mjs';
 
 const TIMEOUT = 180_000;
 
+/** Names a build by its code alone: the debug names hold a temporary file's name, new every time. */
+export function codeId(wasm) {
+  const hash = createHash('sha256');
+  for (let at = 8; at < wasm.length;) {
+    const from = at;
+    const custom = wasm[at++] === 0;
+    let size = 0;
+    for (let shift = 0, more = true; more; shift += 7) { more = wasm[at] > 127; size += (wasm[at++] & 127) * 2 ** shift; }
+    at += size;
+    if (!custom) hash.update(wasm.subarray(from, at));
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
 export class Builder {
   #root;
   #out;
@@ -55,7 +69,7 @@ export class Builder {
     const ms = Math.round(performance.now() - started);
     if (code !== 0) return { ok: false, ms, diagnostics: stripVTControlCharacters(text).trim() || `blood exited with ${code}` };
     const bytes = readFileSync(file);
-    const id = createHash('sha256').update(bytes).digest('hex').slice(0, 12);
+    const id = codeId(bytes);
     this.good.set(name, { id, bytes });
     return { ok: true, id, ms, bytes: bytes.length };
   }

@@ -124,6 +124,7 @@ test('saving a file swaps the code under the running world', { timeout: 120_000 
     await seen;
     times.push(Math.round(performance.now() - saved));
   }
+  assert.ok(Math.min(...times) > 60, `each save was swapped in once: ${times}`);
   t.diagnostic(`from save to a drawn frame of the new code: ${times.join(', ')} ms`);
 
   assert.equal(await page.evaluate(() => window.brand), mark, 'the page never reloaded');

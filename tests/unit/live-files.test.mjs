@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { codeId } from '../../tools/live/builder.mjs';
 import { listFiles, readSource, writeSource } from '../../tools/live/files.mjs';
 import { withoutLive } from '../../tools/live/publish.mjs';
 
@@ -50,4 +51,10 @@ test('publishing drops the marked lines and nothing else', () => {
   assert.throws(() => withoutLive('//-live\na'));
   const exports = readFileSync(new URL('../../demos/hello/exports.blood', import.meta.url), 'utf8');
   assert.ok(!/bxr\.live|bxr_command|bxr_snapshot/.test(withoutLive(exports).replace(/^\/\/\/.*$/gm, '')));
+});
+
+test('a build is known by its code, not by its debug names', () => {
+  const wasm = (code, names) => Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, code.length, ...code, 0, names.length, ...names);
+  assert.equal(codeId(wasm([1, 2], [9])), codeId(wasm([1, 2], [7, 7, 7])));
+  assert.notEqual(codeId(wasm([1, 2], [9])), codeId(wasm([1, 3], [9])));
 });
