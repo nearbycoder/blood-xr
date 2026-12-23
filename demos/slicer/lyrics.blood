@@ -1,0 +1,263 @@
+/// The words of a song. Each comes up out of the flood on its own beat, far down the nave, and a line
+/// stays until there has been time to read it. Then it runs down into the flood again.
+///
+/// They hang where no shape goes, further off than any shape that matters yet and dimmer than all of
+/// them, and they stay put when the head turns.
+namespace slicer
+
+@derive(Copy)
+priv struct Word {
+    /// Bytes of the text it is.
+    from: u64
+    to: u64
+    beat: f32
+    /// From the middle of its row, in capital heights, and which row.
+    x: f32 = 0.0
+    row: u32 = 0
+}
+
+@derive(Copy)
+priv struct Verse {
+    first: u64
+    count: u64
+    begin: f32
+    end: f32
+    rows: u32 = 1
+    /// The widest row, in capital heights.
+    wide: f32 = 0.0
+    /// Sung more than once, so it is the chorus.
+    big: bool = false
+}
+
+/// A text on show, and the word in it.
+@derive(Copy)
+priv struct Shown { word: u64 = 0, verse: u64 = 0, used: bool = false, leaving: bool = false, size: f32 = 0.0 }
+
+pub struct Lyrics {
+    /// The words are left out when this is false.
+    pub on: bool
+    source: str
+    words: Vec<Word>
+    verses: Vec<Verse>
+    texts: Vec<bxr.ui.Text>
+    shown: Vec<Shown>
+    next_text: u64
+    /// The next word that hasn't come up yet.
+    next: u64
+}
+
+const TEXTS: u64 = 40
+/// Longest row, in capital heights: about 27 characters.
+const ROW: f32 = 19.0
+/// Between the middles of two rows.
+const APART_ROWS: f32 = 2.05
+/// The room between two words.
+const SPACE: f32 = 0.52
+/// A word takes this long to come up and to go, in seconds.
+const COMES: f32 = 0.22
+const GOES: f32 = 0.55
+/// How much further off the line before hangs.
+const BACK: f32 = 0.6
+
+pub fn Lyrics.new(mut w: bxr.World, ui: bxr.ui.Kit) -> Lyrics {
+    let l = Lyrics { on: true, source: "", words: [], verses: [], texts: [], shown: Vec.filled(TEXTS, Shown {}), next_text: 0, next: 0 }
+    let style = bxr.ui.TextStyle { size: 0.3, color: BONE, align: .Center, anchor: .Middle }
+    for _ in 0..TEXTS {
+        // As long as a word gets, so that nothing grows later.
+        let t = bxr.ui.Text.new(mut w, ui, "nevertheless,.....", bxr.input.Pose.IDENTITY, style)
+        t.show(mut w, false)
+        l.texts.push(t)
+    }
+    l
+}
+
+/// Reads the words of a song and works out where each will hang.
+pub fn Lyrics.load(mut l: Lyrics, mut w: bxr.World, source: str) {
+    l.clear(mut w)
+    l.source = source.clone()
+    l.words.clear()
+    l.verses.clear()
+    let bytes: [u8] = source
+    let i: u64 = 0
+    let first: u64 = 0
+    while i <= bytes.len() {
+        // A word starts with its sixteenth and a colon.
+        let step: u64 = 0
+        while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+            step = step * 10 + (bytes[i] - 48).to_u64()
+            i += 1
+        }
+        if i < bytes.len() && bytes[i] == 58 {
+            let from = i + 1
+            i = from
+            while i < bytes.len() && bytes[i] != 32 && bytes[i] != 10 { i += 1 }
+            if i > from { l.words.push(Word { from, to: i, beat: step.to_f32() * 0.25 }) }
+        } else {
+            while i < bytes.len() && bytes[i] != 32 && bytes[i] != 10 { i += 1 }
+        }
+        if i >= bytes.len() || bytes[i] == 10 {
+            if l.words.len() > first { l.end_verse(first) }
+            first = l.words.len()
+        }
+        i += 1
+    }
+    for a in 0..l.verses.len() {
+        for b in 0..l.verses.len() { if a != b && l.same(a, b) { l.verses[a].big = true } }
+    }
+}
+
+/// Lays out the words from `first` as one line of the song, on two rows if it is long.
+priv fn Lyrics.end_verse(mut l: Lyrics, first: u64) {
+    let count = l.words.len() - first
+    let all: f32 = -SPACE
+    for i in first..l.words.len() { all += l.wide(i) + SPACE }
+    let split = l.words.len()
+    if all > ROW && count > 1 {
+        // Where the two rows come out most alike.
+        let so_far: f32 = 0.0
+        let best: f32 = 1.0e9
+        for i in first..l.words.len() - 1 {
+            so_far += l.wide(i) + SPACE
+            let off = (so_far * 2.0 - all).abs()
+            if off < best {
+                best = off
+                split = i + 1
+            }
+        }
+    }
+    let widest: f32 = 0.0
+    for row in 0..2u32 {
+        let (from, to) = if row == 0 { (first, split) } else { (split, l.words.len()) }
+        let long: f32 = -SPACE
+        for i in from..to { long += l.wide(i) + SPACE }
+        widest = std.f32.max(widest, long)
+        let x = long * -0.5
+        for i in from..to {
+            let wide = l.wide(i)
+            l.words[i].x = x + wide * 0.5
+            l.words[i].row = row
+            x += wide + SPACE
+        }
+    }
+    let begin = l.words[first].beat
+    let end = l.words[l.words.len() - 1].beat
+    l.verses.push(Verse { first, count, begin, end, rows: if split < l.words.len() { 2 } else { 1 }, wide: widest })
+}
+
+fn Lyrics.wide(l: Lyrics, i: u64) -> f32 { bxr.ui.measure(l.source[l.words[i].from..l.words[i].to], 1.0) }
+
+priv fn Lyrics.same(l: Lyrics, a: u64, b: u64) -> bool {
+    let (p, q) = (l.verses[a], l.verses[b])
+    if p.count != q.count || p.count < 2 { return false }
+    for i in 0..p.count {
+        let (x, y) = (l.words[p.first + i], l.words[q.first + i])
+        if l.source[x.from..x.to] != l.source[y.from..y.to] { return false }
+    }
+    true
+}
+
+/// Takes every word away.
+pub fn Lyrics.clear(mut l: Lyrics, mut w: bxr.World) {
+    for i in 0..TEXTS {
+        if l.shown[i].used { l.texts[i].show(mut w, false) }
+        l.shown[i].used = false
+    }
+    l.next = 0
+}
+
+/// Goes on from `beat`, without the words before it.
+pub fn Lyrics.seek(mut l: Lyrics, mut w: bxr.World, beat: f32) {
+    l.clear(mut w)
+    while l.next < l.words.len() && l.words[l.next].beat < beat { l.next += 1 }
+}
+
+/// Where words hang: the middle of the lowest row, facing the player, the height of a capital there,
+/// the widest a row may be and how far it is.
+@derive(Copy)
+pub struct Place { pub pose: bxr.input.Pose, pub size: f32, pub widest: f32, pub far: f32 }
+
+priv fn Lyrics.verse_of(l: Lyrics, word: u64) -> u64 {
+    let v: u64 = 0
+    while v + 1 < l.verses.len() && l.verses[v + 1].first <= word { v += 1 }
+    v
+}
+
+/// Seconds a line stays once it has been sung.
+priv fn Verse.lasts(v: Verse) -> f32 { std.f32.clamp(1.4 + 0.2 * v.count.to_f32(), 1.8, 3.4) }
+
+pub fn Lyrics.step(mut l: Lyrics, mut w: bxr.World, mut spill: Spill, beat: f32, spb: f32, at: Place) {
+    if !l.on || l.words.len() == 0 { return }
+    while l.next < l.words.len() && l.words[l.next].beat <= beat {
+        let i = l.next
+        l.next += 1
+        let v = l.verse_of(i)
+        let slot = l.next_text
+        l.next_text = (slot + 1) % TEXTS
+        // Two rows of a chorus as large as one would reach the score.
+        let size = at.size * if !l.verses[v].big { 1.0 } else if l.verses[v].rows == 1 { 1.3 } else { 1.1 }
+        // A narrow page has room for less.
+        size = std.f32.min(size, at.widest / std.f32.max(l.verses[v].wide, 1.0))
+        l.shown[slot] = Shown { word: i, verse: v, used: true, size }
+        l.texts[slot].set_style(mut w, bxr.ui.TextStyle { size, color: BONE, align: .Center, anchor: .Middle })
+        l.texts[slot].set(mut w, l.source[l.words[i].from..l.words[i].to])
+        l.texts[slot].show(mut w, true)
+        if i == l.verses[v].first {
+            // It breaks the surface below.
+            spill.ripple(at.pose.point(math.Vec3.ZERO), 2.6, 1.5, math.Vec3.new(1.0, 0.10, 0.05), 0.5)
+        }
+    }
+    if l.next == 0 { return }
+    let now = l.verse_of(l.next - 1)
+    for i in 0..TEXTS {
+        let s = l.shown[i]
+        if !s.used { continue }
+        let word = l.words[s.word]
+        let v = l.verses[s.verse]
+        // A new line pushes the one before it up, and the one before that away.
+        // It drifts off down the nave as it goes, so it comes out smaller.
+        let lift: f32 = 0.0
+        let back: f32 = 0.0
+        let left = v.lasts() - (beat - v.end) * spb
+        if s.verse < now {
+            let n = l.verses[s.verse + 1]
+            let u = bxr.anim.ease(.InOutSine, std.f32.clamp((beat - n.begin) * spb / 0.35, 0.0, 1.0))
+            back = u * BACK
+            lift = u * (n.rows.to_f32() * APART_ROWS + 0.2) * (1.0 + BACK)
+        }
+        if s.verse + 1 < now { left = std.f32.min(left, GOES - (beat - l.verses[s.verse + 2].begin) * spb) }
+        if left <= 0.0 {
+            l.shown[i].used = false
+            l.texts[i].show(mut w, false)
+            continue
+        }
+        let age = (beat - word.beat) * spb
+        let come = bxr.anim.ease(.OutCubic, std.f32.clamp(age / COMES, 0.0, 1.0))
+        let go = 1.0 - std.f32.clamp(left / GOES, 0.0, 1.0)
+        let up = (v.rows - 1 - word.row).to_f32() * APART_ROWS + lift
+        let drop = (1.0 - come) * 1.6 + go * go * 1.6
+        let pos = at.pose.point(math.Vec3.new(word.x * s.size, (up - drop) * s.size, -back * at.far))
+        l.texts[i].place(mut w, bxr.input.Pose { pos, rot: at.pose.rot })
+        if go > 0.0 && !s.leaving {
+            l.shown[i].leaving = true
+            let half = (word.to - word.from).to_f32() * 0.32 * s.size
+            let side = at.pose.rot.mul_vec3(math.Vec3.X)
+            spill.drip(pos.sub(side.scale(half)), pos.add(side.scale(half)), s.size * 0.10, 3)
+        }
+        // Brightest as it is sung.
+        let hot = std.f32.exp(-age * 3.0)
+        // It comes and goes as blood: a darker grey would only be a smear on the lit window.
+        let dry = std.f32.max(1.0 - come, std.f32.min(go * 1.8, 1.0))
+        let base = if v.big { math.Vec3.new(1.0, 0.72, 0.56) } else { math.Vec3.new(0.86, 0.76, 0.62) }
+        let k = (if s.verse < now { 0.74f32 } else { 0.84 })
+        let lit = base.lerp(math.Vec3.new(1.0, 0.94, 0.84), hot).scale(k + 0.2 * hot)
+        l.texts[i].set_color(mut w, shade(lit.lerp(math.Vec3.new(0.52 - 0.4 * go, 0.03, 0.03), dry)))
+    }
+}
+
+/// 0xRRGGBB.
+priv fn shade(c: math.Vec3) -> u32 {
+    let r = (std.f32.clamp(c.x, 0.0, 1.0) * 255.0).to_u32()
+    let g = (std.f32.clamp(c.y, 0.0, 1.0) * 255.0).to_u32()
+    let b = (std.f32.clamp(c.z, 0.0, 1.0) * 255.0).to_u32()
+    (r << 16) | (g << 8) | b
+}

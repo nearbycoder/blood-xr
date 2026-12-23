@@ -32,6 +32,7 @@ export function options(args) {
 
 /** Resolves once the experience compiles, saying what is wrong each time it doesn't. */
 async function compiles(bridge, name, say) {
+  let told = null;
   for (;;) {
     let saved;
     const change = new Promise((done) => { saved = done; });
@@ -40,7 +41,9 @@ async function compiles(bridge, name, say) {
     try {
       const result = await bridge.builder.build(name);
       if (result.ok) return say(`${name} built in ${result.ms} ms.`);
-      say(`${name} doesn't compile yet.\n\n${result.diagnostics}\n\nSave a fix to try again.`);
+      // The system can report an earlier save late, and then nothing is new.
+      if (result.diagnostics !== told) say(`${name} doesn't compile yet.\n\n${result.diagnostics}\n\nSave a fix to try again.`);
+      told = result.diagnostics;
       await change;
     } finally {
       for (const stop of stops) stop();

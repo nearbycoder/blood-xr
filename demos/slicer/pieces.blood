@@ -1,0 +1,130 @@
+/// What is left of a shape: two halves of a shell that part, or a whole one that was missed and falls.
+namespace slicer
+
+const PIECES: u64 = 48
+
+@derive(Copy)
+priv struct Piece {
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    spin: math.Vec3 = math.Vec3.ZERO
+    size: f32 = 0.0
+    age: f32 = 0.0
+    life: f32 = 0.0
+    /// Seconds it hangs before it moves at full speed.
+    hold: f32 = 0.0
+    /// The colour the blood in it dries to.
+    deep: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct Pieces {
+    all: Vec<Piece>
+    skins: Vec<bxr.Entity>
+    hearts: Vec<bxr.Entity>
+    blood: [bxr.MaterialId; 2]
+    next: u64
+}
+
+pub fn Pieces.new(mut w: bxr.World, shapes: Shapes, k: Kit) -> Pieces {
+    let p = Pieces { all: Vec.filled(PIECES, Piece {}), skins: [], hearts: [], blood: k.blood, next: 0 }
+    let first = shapes.kinds[0].halves[0]
+    for _ in 0..PIECES {
+        p.skins.push(w.spawn(first.skin, k.glass, math.Vec3.ZERO))
+        p.hearts.push(w.spawn(first.heart, k.blood[0], math.Vec3.ZERO))
+    }
+    // The world makes room for a mesh the first time it is used, and that must not be during play.
+    for k in 0..SHAPES {
+        w.set_mesh(p.skins[0], shapes.kinds[k].whole)
+        for i in 0..shapes.kinds[k].halves.len() {
+            w.set_mesh(p.skins[0], shapes.kinds[k].halves[i].skin)
+            w.set_mesh(p.hearts[0], shapes.kinds[k].halves[i].heart)
+            for b in p.blood { w.set_material(p.hearts[0], b) }
+        }
+    }
+    for i in 0..PIECES {
+        w.set_shown(p.skins[i], false)
+        w.set_shown(p.hearts[i], false)
+    }
+    p
+}
+
+/// How a piece sets off, in the world.
+@derive(Copy)
+pub struct Launch {
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub rot: math.Quat
+    /// Axis times radians a second.
+    pub spin: math.Vec3
+    pub size: f32
+    pub life: f32 = 1.1
+    pub hold: f32 = 0.0
+    pub skin: math.Vec3
+    /// Whose blood is in the open face.
+    pub hand: u32 = 0
+}
+
+pub fn Pieces.throw(mut p: Pieces, mut w: bxr.World, skin: bxr.MeshId, heart: Option<bxr.MeshId>, l: Launch) {
+    let i = p.next
+    p.next = (i + 1) % PIECES
+    p.all[i] = Piece { pos: l.pos, vel: l.vel, rot: l.rot, spin: l.spin, size: l.size, life: l.life, hold: l.hold, deep: l.skin.scale(0.45) }
+    w.set_mesh(p.skins[i], skin)
+    w.set_color(p.skins[i], tint(l.skin))
+    w.set_shown(p.skins[i], true)
+    if heart is .Some(h) {
+        w.set_mesh(p.hearts[i], h)
+        w.set_material(p.hearts[i], p.blood[l.hand.to_u64()])
+    }
+    w.set_shown(p.hearts[i], heart.is_some())
+    p.show(mut w, i)
+}
+
+priv fn Pieces.show(p: Pieces, mut w: bxr.World, i: u64) {
+    let a = p.all[i]
+    // They shrink away at the end instead of vanishing.
+    let left = std.f32.clamp((a.life - a.age) / 0.35, 0.0, 1.0)
+    let size = math.Vec3.splat(a.size * bxr.anim.ease(.OutQuad, left))
+    put(mut w, p.skins[i], a.pos, a.rot, size)
+    put(mut w, p.hearts[i], a.pos, a.rot, size)
+    let drained = std.f32.exp(-a.age * 5.0)
+    w.set_color(p.hearts[i], tint(a.deep.scale(0.3 + 0.7 * drained)))
+    w.set_param(p.hearts[i], a.age * 1.4 + i.to_f32() * 0.37)
+    w.set_param(p.skins[i], 1.6 * drained)
+}
+
+fn put(mut w: bxr.World, e: bxr.Entity, at: math.Vec3, rot: math.Quat, size: math.Vec3) {
+    w.set_pos(e, at)
+    w.set_rot(e, rot)
+    w.set_scale(e, size)
+}
+
+/// `eye` is the player's head. Nothing gets near it.
+pub fn Pieces.step(mut p: Pieces, mut w: bxr.World, dt: f32, eye: math.Vec3) {
+    for i in 0..PIECES {
+        if p.all[i].life == 0.0 { continue }
+        let a = p.all[i]
+        a.age += dt
+        // The best cuts hang for a moment. Only the pieces wait, never the music.
+        let dt = if a.age < a.hold { dt * 0.14 } else { dt }
+        if a.pos.distance(eye) < 0.55 { a.age = std.f32.max(a.age, a.life - 0.12) }
+        if a.age >= a.life {
+            p.all[i].life = 0.0
+            w.set_shown(p.skins[i], false)
+            w.set_shown(p.hearts[i], false)
+            continue
+        }
+        a.vel.y -= 7.5 * dt
+        a.vel = a.vel.scale(1.0 / (1.0 + 0.5 * dt))
+        a.pos = a.pos.add(a.vel.scale(dt))
+        a.rot = a.rot.integrate(a.spin, dt)
+        p.all[i] = a
+        p.show(mut w, i)
+    }
+}
+
+pub fn Pieces.flying(p: Pieces) -> u64 {
+    let n: u64 = 0
+    for a in p.all { if a.life > 0.0 { n += 1 } }
+    n
+}
