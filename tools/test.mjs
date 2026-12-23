@@ -53,6 +53,15 @@ function buildAll() {
   return failed;
 }
 
+/**
+ * Slow browser test files, cut into parts that run side by side. Each entry picks tests by name, and
+ * whatever none of them picks is a part too, so a new test can't be left out.
+ */
+const PARTS = {
+  live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
+  xr: ['refresh rate measured|allocates nothing'],
+};
+
 const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];
 
 /** Every suite. Each is one process, or a few that must follow one another. */
@@ -65,11 +74,12 @@ function suites(software) {
   for (const file of globSync('tests/e2e/*.test.mjs', { cwd: root }).sort()) {
     const name = basename(file, '.test.mjs');
     const rule = software ? NEEDS_GPU[name] : null;
-    const only = rule?.tests ? [`--test-skip-pattern=${rule.tests}`] : [];
-    list.push({
-      name, browser: true, why: rule?.why, skip: rule && !rule.tests,
-      runs: [nodeTest('--test-timeout=60000', ...only, file)],
-    });
+    const parts = rule ? [] : PARTS[name] ?? [];
+    const filters = [...parts.map((p) => `--test-name-pattern=${p}`), parts.length ? `--test-skip-pattern=${parts.join('|')}` : null];
+    filters.forEach((filter, i) => list.push({
+      name: i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
+      runs: [nodeTest('--test-timeout=60000', ...(filter ? [filter] : []), file)],
+    }));
   }
   return list;
 }
@@ -142,12 +152,12 @@ async function main() {
   const began = performance.now();
 
   const all = suites(software);
-  const unknown = positionals.filter((name) => !all.some((s) => s.name === name));
+  const unknown = positionals.filter((name) => !all.some((s) => s.name === name || s.file === name));
   if (unknown.length) {
     console.error(`No suite named ${unknown.join(', ')}. There are: ${all.map((s) => s.name).join(', ')}.`);
     process.exit(2);
   }
-  const chosen = positionals.length ? all.filter((s) => positionals.includes(s.name)) : all;
+  const chosen = positionals.length ? all.filter((s) => positionals.includes(s.name) || positionals.includes(s.file)) : all;
 
   if (values.build || chosen.some((s) => s.browser)) {
     const failed = buildAll();
@@ -175,7 +185,7 @@ async function main() {
   const queue = [...chosen].sort((a, b) => (times[b.name] ?? 99) - (times[a.name] ?? 99));
   const lane = async () => {
     for (let suite; !stopping && (suite = queue.shift());) {
-      if (suite.skip) {
+      if (suite.why) {
         console.log(`– ${suite.name.padEnd(13)} skipped: ${suite.why}`);
         continue;
       }
@@ -200,7 +210,7 @@ async function main() {
       const seconds = ((performance.now() - start) / 1000).toFixed(1);
       times[suite.name] = Number(seconds);
       const counts = `${String(n.pass).padStart(4)} passed${n.fail ? `, ${n.fail} failed` : ''}${n.skipped ? `, ${n.skipped} skipped` : ''}`;
-      console.log(`${ok ? '✔' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s${suite.why ? `   left out: ${suite.why}` : ''}`);
+      console.log(`${ok ? '✔' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s`);
       if (!ok) {
         broken.push(suite.name);
         console.log(reason(text));

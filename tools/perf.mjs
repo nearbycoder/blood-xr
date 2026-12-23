@@ -1,4 +1,4 @@
-// Did a change make an experience slower? Compares two builds of it, on this computer.
+// Did a change make an experience slower? Compares two published builds of it, on this computer.
 //
 //   node tools/perf.mjs hello                  this working tree against `main`
 //   node tools/perf.mjs hello --base HEAD~3    against any commit
@@ -19,6 +19,7 @@ import { gzipSync } from 'node:zlib';
 import * as abi from '../host/abi.js';
 import { Experience } from '../host/core.js';
 import { toolEnv } from './build.mjs';
+import { withoutLive } from './live/publish.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -120,6 +121,9 @@ function buildAt(at, name) {
       { cwd: at, env: toolEnv(), stdio: ['ignore', 'ignore', 'inherit'] });
     return readFileSync(join(at, out));
   };
+  // What people download has no live editing in it.
+  const exports = join(at, 'demos', name, 'exports.blood');
+  writeFileSync(exports, withoutLive(readFileSync(exports, 'utf8')));
   const probe = join(at, 'demos', name, 'perf_probe.blood');
   rmSync(probe, { force: true });
   const plain = wasm(`demos/${name}`, 'plain.wasm');

@@ -10,14 +10,15 @@ const iwer = readFileSync(new URL('../../node_modules/iwer/build/iwer.min.js', i
 const everywhere = process.env.BXR_GPU === 'software';
 const SOFTWARE = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
 
+/** Chrome's arguments for this machine. */
+export const chromeArgs = ({ multiview = false } = {}) => [
+  '--enable-unsafe-webgpu',
+  ...(multiview || everywhere ? SOFTWARE : []),
+];
+
 export async function open(path, { headset = false, multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
   const { server, port } = await serve();
-  const args = [
-    '--enable-unsafe-webgpu',
-    ...(multiview || everywhere ? SOFTWARE : []),
-    ...(everywhere ? ['--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan'] : []),
-  ];
-  const browser = await chromium.launch({ channel: 'chrome', headless: true, args });
+  const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
   const page = await browser.newPage({ viewport });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
