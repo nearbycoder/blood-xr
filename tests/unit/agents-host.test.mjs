@@ -279,6 +279,30 @@ test('"new conversation" is an instruction to this, and not to the agent', async
   assert.equal(await bridge.say('count'), 'Turn 1.');
 });
 
+test('what it says with a change is heard as soon as the change has worked', async (t) => {
+  const { bridge } = await start(t, 'claude');
+  const ready = bridge.until((m) => m.type === 'agent_state' && m.state === 'ready');
+  assert.equal(await bridge.say('tint'), 'It is tinted.');
+  assert.equal(bridge.sent.some((m) => m.type === 'agent_progress' && m.done), false, 'before the turn is over');
+  await ready;
+  assert.deepEqual(bridge.said, ['It is tinted.'], 'and nothing is added');
+  assert.equal(await bridge.say('tint and more'), 'It is tinted.');
+  assert.equal(await new Promise((done) => { bridge.once('spoken', done); }), 'There is more to it.');
+  assert.equal(await bridge.say('tint nothing'), "That didn't work.", 'a change that failed is not said to have worked');
+});
+
+test('what the person says goes to the agent with what it needs to act on it, once', async (t) => {
+  const { bridge, fakes } = await start(t, 'claude');
+  await bridge.say('hello');
+  await bridge.say('hello again');
+  const turns = fakes.log.map((l) => l.got?.message?.content?.[0]?.text).filter(Boolean);
+  assert.equal(turns.length, 2);
+  assert.match(turns[0], /demos\/hello\/game\.blood, all of it as it is now:\n[^]*pub fn/);
+  assert.match(turns[0], /"tools":\[\{"name":"spin"/);
+  for (const turn of turns) assert.match(turn, /"size":\[0\.6,0\.3,0\.3\],"same_material":2/);
+  assert.doesNotMatch(turns[1], /game\.blood|"world"/, 'it remembers that');
+});
+
 test('a choice that fails is told on the page', async (t) => {
   const { bridge } = await start(t, 'grok', { set: { signedOut: true } });
   assert.ok(bridge.sent.some((m) => m.type === 'note' && /run: grok login/.test(m.text)));

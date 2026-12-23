@@ -63,17 +63,21 @@ export function readSource(folder, path) {
   } finally { closeSync(fd); }
 }
 
-/** Replaces the whole file with `content`, or one exact `find` with `replace`. Returns the new text. */
-export function writeSource(folder, path, { content, find, replace }) {
+/** Replaces the whole file with `content`, or makes `edits`, each an exact `find` and `replace`: all of them or none. Returns the new text. */
+export function writeSource(folder, path, { content, edits }) {
   const file = inside(folder, path);
   let next = content;
   if (next === undefined) {
-    if (typeof find !== 'string' || !find || typeof replace !== 'string') throw new FileFault('Give either "content", or both "find" and "replace".');
-    const now = readSource(folder, path);
-    const at = now.indexOf(find);
-    if (at < 0) throw new FileFault(`"find" doesn't occur in ${path}. It must match exactly, spaces included; read the file again.`);
-    if (now.indexOf(find, at + 1) >= 0) throw new FileFault(`"find" occurs more than once in ${path}; include more of the lines around it.`);
-    next = now.slice(0, at) + replace + now.slice(at + find.length);
+    if (!Array.isArray(edits) || !edits.length) throw new FileFault('Give either "content" or "edits".');
+    next = readSource(folder, path);
+    for (const [i, { find, replace } = {}] of edits.entries()) {
+      if (typeof find !== 'string' || !find || typeof replace !== 'string') throw new FileFault('Each of "edits" has a "find" and a "replace".');
+      const which = edits.length > 1 ? `"find" of edit ${i + 1}` : '"find"', none = edits.length > 1 ? ' Nothing was changed.' : '';
+      const at = next.indexOf(find);
+      if (at < 0) throw new FileFault(`${which} doesn't occur in ${path}. It must match exactly, spaces included; read the file again.${none}`);
+      if (next.indexOf(find, at + 1) >= 0) throw new FileFault(`${which} occurs more than once in ${path}; include more of the lines around it.${none}`);
+      next = next.slice(0, at) + replace + next.slice(at + find.length);
+    }
   }
   if (typeof next !== 'string') throw new FileFault('"content" is a string.');
   if (Buffer.byteLength(next) > MAX_BYTES) throw new FileFault('A file is at most 1 MB.');
