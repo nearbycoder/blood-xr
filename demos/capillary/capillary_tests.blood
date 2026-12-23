@@ -332,3 +332,97 @@ test "a big drawing is kept in parts the page can carry" {
     keep_drawing(mut w, "")
     assert kept_drawing(w) == ""
 }
+
+/// A headset's frames, with a controller in each hand.
+struct Visit { w: bxr.World, g: Game, input: Vec<f32>, time: f32 }
+
+fn visit() -> Visit {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let input: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    input[bxr.abi.IN_DT] = 1.0 / 72.0
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_HEAD + 1] = 1.6
+    input[bxr.abi.IN_HEAD + 6] = 1.0
+    for i in 0..4u64 {
+        input[bxr.abi.IN_VIEWS + i * 5] = 1.0
+        input[bxr.abi.IN_VIEWS + 16 + i * 5] = 1.0
+    }
+    for h in 0..2u64 {
+        let k = bxr.abi.IN_HANDS + h * bxr.abi.HAND_STRIDE
+        input[k + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+        input[k + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+        for pose in [bxr.abi.HAND_GRIP, bxr.abi.HAND_AIM] {
+            let words = [if h == 0 { -0.6f32 } else { 0.25 }, if h == 0 { 0.8 } else { 1.4 }, -0.3, 0.0, 0.0, 0.0, 1.0]
+            for i in 0..7u64 { input[k + pose + i] = words[i] }
+        }
+    }
+    let v = Visit { w, g, input, time: 0.0 }
+    v.run(3)
+    v
+}
+
+fn Visit.run(mut v: Visit, frames: u64) {
+    for _ in 0..frames {
+        v.time += 1.0 / 72.0
+        v.input[bxr.abi.IN_TIME] = v.time
+        let f = bxr.input.Frame.decode(v.input)
+        v.w.rig.apply(mut f)
+        v.w.begin()
+        update(mut v.g, mut v.w, f)
+    }
+}
+
+fn Visit.set(mut v: Visit, hand: u64, word: u64, to: f32) { v.input[bxr.abi.IN_HANDS + hand * bxr.abi.HAND_STRIDE + word] = to }
+
+test "a stick walks round the bowl, and never out of the room" {
+    let v = visit()
+    v.set(0, bxr.abi.HAND_STICK_Y, -1.0)
+    v.run(144)
+    // The bowl stands ahead.
+    assert v.w.rig.pos.z < -0.7 && v.w.rig.pos.z > DISH.z + 0.4
+    v.set(0, bxr.abi.HAND_STICK_X, 1.0)
+    v.set(0, bxr.abi.HAND_STICK_Y, 0.0)
+    v.run(50)
+    v.set(0, bxr.abi.HAND_STICK_X, 0.0)
+    v.set(0, bxr.abi.HAND_STICK_Y, -1.0)
+    v.run(260)
+    assert (v.w.rig.pos.z + WANDER).abs() < 0.05
+    // A page starts from the middle again.
+    v.input[bxr.abi.IN_MODE] = 0.0
+    v.set(0, bxr.abi.HAND_STICK_Y, 0.0)
+    v.run(3)
+    assert v.w.rig.pos.length() < 0.01
+}
+
+test "a line can be drawn while walking, a snap turn ends it, and a held drawing comes along" {
+    let v = visit()
+    v.set(1, bxr.abi.HAND_TRIGGER, 1.0)
+    v.run(4)
+    v.set(0, bxr.abi.HAND_STICK_X, 1.0)
+    v.run(40)
+    let long = v.g.brush[1].pen.length
+    assert v.g.brush[1].pen.on && long > 0.3
+    v.set(0, bxr.abi.HAND_STICK_X, 0.0)
+    v.run(40)
+    long = v.g.brush[1].pen.length
+    v.set(1, bxr.abi.HAND_STICK_X, 1.0)
+    v.run(3)
+    assert !v.g.brush[1].pen.on
+    assert v.g.brush[1].pen.length < long + 0.03
+    v.set(1, bxr.abi.HAND_TRIGGER, 0.0)
+    v.set(1, bxr.abi.HAND_STICK_X, 0.0)
+    v.run(4)
+    v.set(1, bxr.abi.HAND_SQUEEZE, 1.0)
+    v.run(4)
+    let from = v.g.at.pos
+    let rig = v.w.rig.pos
+    v.set(0, bxr.abi.HAND_STICK_Y, 1.0)
+    v.run(60)
+    v.set(0, bxr.abi.HAND_STICK_Y, 0.0)
+    v.run(40)
+    let went = v.w.rig.pos.sub(rig)
+    assert went.length() > 0.6
+    assert v.g.at.pos.sub(from).distance(went) < 0.02
+}
