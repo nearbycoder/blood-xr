@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Bridge } from '../../tools/live/bridge.mjs';
 import { Speaker, reader } from '../../tools/live/speaker.mjs';
+import { createTools } from '../../tools/live/tools.mjs';
 import { install, repo } from '../fakes/kit.mjs';
 
 const windows = process.platform === 'win32' && 'the stand-ins are shell scripts';
@@ -187,47 +188,70 @@ test('an answer is sent while it is made, to a paired device and from its page o
   assert.match(asked().sentences.join(' '), /^I am Marrow\./);
 });
 
-test('the voice is changed by saying so, without the agent, and stays changed', { skip: windows }, async (t) => {
+test('the agent changes the voice in one call, and it stays changed', { skip: windows }, async (t) => {
   const { bridge, page, pair } = await bridged(t);
-  const said = [];
-  bridge.on('said', (m) => said.push(m.text));
+  const { call, definitions } = createTools(bridge);
+  assert.match(definitions.find((d) => d.name === 'voice').description, /marrow \(very deep/, 'so it need not ask first');
   bridge.voice.start();
   await bridge.voice.speaker.ready(5000);
-  const one = await page(), two = await page(), other = await page(pair('Quest 2'));
+  const other = await page(pair('Quest 2')), two = await page(), one = await page();
   assert.deepEqual([one.last('welcome').voices.length, one.last('welcome').voice], [5, 'scarlet']);
   assert.deepEqual(Object.keys(one.last('welcome').voices[0]), ['id', 'name', 'about']);
-  const say = async (text) => {
-    const n = one.sent.filter((m) => m.method === 'say').length;
-    one.tell({ type: 'said', text, how: 'spoken' });
-    await until(() => one.sent.filter((m) => m.method === 'say').length > n, `an answer to "${text}"`);
-    return one.last('ask').params;
-  };
-  assert.deepEqual(await say('Use the deep voice.'), { text: 'I am Marrow. I have been down here for a very long time.', speak: true });
+  const voice = async (args) => { const r = await call('voice', args); return r.isError ? r.content[0].text : JSON.parse(r.content[0].text); };
+  const now = await voice({});
+  assert.deepEqual([now.voice, now.pace, now.aloud], ['scarlet', 1, true]);
+  assert.equal((await voice({ voice: 'Marrow', say: 'Is this deep enough?' })).voice, 'marrow');
+  await until(() => one.last('ask'), 'the words');
+  assert.deepEqual(one.last('ask').params, { text: 'Is this deep enough?', speak: true });
   assert.equal(one.last('voice').voice, 'marrow');
+  assert.ok(one.sent.findIndex((m) => m.type === 'voice') < one.sent.findIndex((m) => m.type === 'ask'), 'the voice first, then the words');
   await until(() => two.last('voice')?.voice === 'marrow', 'the other page of the same headset');
   assert.equal(other.last('voice'), undefined, 'another headset keeps its own');
-  assert.match((await say('Next voice.')).text, /Droplet/);
-  assert.match((await say('Next voice.')).text, /Scarlet/);
-  assert.match((await say('Previous voice.')).text, /Droplet/);
-  await say('Speak faster.');
-  await say('Speak faster.');
-  assert.equal(one.last('voice').speed, 1.5);
-  assert.match((await say('Speak faster.')).text, /as fast as I can/);
-  await say("Don't speak.");
-  assert.equal(one.last('voice').muted, true);
-  await say('Speak again.');
-  assert.equal(one.last('voice').muted, false);
-  assert.match((await say('What voices do you have?')).text, /Scarlet: .*Droplet: /);
-  assert.match((await say('Change your voice to Dracula.')).text, /no voice called dracula/);
-  assert.deepEqual(said, []);
-  for (const text of ['Talk to me.', 'Use the deep voice for the troll.']) {
-    one.tell({ type: 'said', text, how: 'spoken' });
-    await until(() => said.includes(text), 'the agent to hear it');
-  }
+  assert.equal((await voice({ voice: 'next' })).voice, 'droplet');
+  assert.equal((await voice({ voice: 'next' })).voice, 'scarlet');
+  assert.equal((await voice({ voice: 'previous' })).voice, 'droplet');
+  await voice({ pace: 'faster' });
+  assert.equal((await voice({ pace: 'faster' })).pace, 1.5);
+  assert.match(await voice({ pace: 'faster' }), /can't speak faster/);
+  assert.equal((await voice({ pace: 'normal' })).pace, 1);
+  assert.equal((await voice({ aloud: false })).aloud, false);
+  assert.equal((await voice({ voice: 'graves' })).aloud, true, 'a new voice is one to hear');
+  assert.match(await voice({ voice: 'dracula' }), /no voice "dracula".*scarlet, graves/);
+  // What is said is always for the agent.
+  const heard = new Promise((done) => { bridge.once('said', done); });
+  one.tell({ type: 'said', text: 'Change your voice to Scarlet.', how: 'spoken' });
+  assert.equal((await heard).text, 'Change your voice to Scarlet.');
   // From a menu instead.
-  one.tell({ type: 'voice', voice: 'graves', speed: 1 });
-  await until(() => one.last('voice').voice === 'graves', 'the choice');
-  assert.equal((await page()).last('welcome').voice, 'graves');
+  one.tell({ type: 'voice', voice: 'countess', speed: 1 });
+  await until(() => one.last('voice').voice === 'countess', 'the choice');
+  assert.equal((await page()).last('welcome').voice, 'countess');
+});
+
+test('words are made before the page asks for them, once, and only if they will be read', { skip: windows }, async (t) => {
+  const { bridge, page, post, fakes } = await bridged(t);
+  bridge.voice.start();
+  await bridge.voice.speaker.ready(5000);
+  const one = await page();
+  const [peer] = bridge.peers;
+  const made = () => fakes.log.filter((l) => l.got?.id).map((l) => l.got.sentences.join(' '));
+  await bridge.ask(peer, 'say', { text: 'Typed.' });
+  one.tell({ type: 'said', text: 'Make it red.', how: 'spoken' });
+  await until(() => peer.spoke, 'the wish');
+  bridge.speakSoon(peer, { text: 'It is `red` now.' });
+  await until(() => made().length, 'the making');
+  await bridge.ask(peer, 'say', { text: 'It is `red` now.' });
+  await bridge.ask(peer, 'say', { text: '  ' });
+  const reply = await post('/live/speak?language=en', made()[0]);
+  assert.equal((await reply.over).length, made()[0].length * 960);
+  assert.deepEqual(made(), ['It is red now.'], 'not the typed one, nor silence, nor twice');
+  // One that nobody asks for makes room for later ones.
+  for (let i = 0; i < 5; i++) bridge.speakSoon(peer, { text: `This is number ${i}, and it takes a while to say.` });
+  await until(() => fakes.log.some((l) => l.got?.stop), 'the oldest to stop');
+  bridge.prefer(peer, { muted: true });
+  const n = made().length;
+  bridge.speakSoon(peer, { text: 'Hush.' });
+  await new Promise((on) => setTimeout(on, 50));
+  assert.equal(made().length, n);
 });
 
 test('a voice is never shown off by another one', { skip: windows }, async (t) => {
@@ -247,21 +271,18 @@ test('without the model there is no choice, and it is explained once', { skip: w
   assert.match(first.last('note').text, /accept its terms/);
   assert.deepEqual(first.last('welcome').voices, []);
   const second = await page();
-  first.tell({ type: 'said', text: 'Next voice.', how: 'typed' });
-  await until(() => first.last('ask'), 'an answer');
-  assert.match(first.last('ask').params.text, /only this computer's own voice.*hf auth login/);
+  const told = await createTools(bridge).call('voice', { voice: 'next' });
+  assert.equal(told.isError, true);
+  assert.match(told.content[0].text, /only the voice of the computer.*hf auth login/);
   assert.equal(second.last('note'), undefined);
 });
 
-test('with voices turned off, what is said about them is for the agent', { skip: windows }, async (t) => {
+test('voices can be turned off', { skip: windows }, async (t) => {
   process.env.BXR_LIVE_VOICE = 'off';
   t.after(() => { delete process.env.BXR_LIVE_VOICE; });
   const { bridge, page, post, fakes } = await bridged(t);
   bridge.voice.start();
-  const one = await page();
-  const heard = new Promise((done) => { bridge.once('said', done); });
-  one.tell({ type: 'said', text: 'Next voice.', how: 'typed' });
-  assert.equal((await heard).text, 'Next voice.');
+  assert.deepEqual((await page()).last('welcome').voices, []);
   assert.equal((await post('/live/speak', 'Hi.')).status, 404);
   assert.equal(existsSync(join(fakes.folder, 'log.jsonl')), false, 'nothing was started');
 });

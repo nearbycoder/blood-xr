@@ -17,8 +17,9 @@ import { Builder } from './builder.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
 import { experiences } from './files.mjs';
 import { Pairing } from './pairing.mjs';
+import { forEar } from '../../host/live/ear.js';
 import { LONGEST, Voice } from './voice.mjs';
-import { Choices, LIST, SPEEDS, VOICES, wish } from './voices.mjs';
+import { Choices, LIST, VOICES } from './voices.mjs';
 import { accept } from './ws.mjs';
 
 export const LOOPBACK_PORT = 8091;
@@ -233,7 +234,7 @@ export class Bridge extends EventEmitter {
     try {
       const { voice, speed } = this.#choices.of(device.id);
       const sample = VOICES.find((v) => v.id === asked.get('sample'));
-      for await (const sound of this.voice.speak(sample?.hello ?? text, { voice: sample?.id ?? voice, speed, language: sample ? 'en' : asked.get('language') ?? 'en', only: !!sample })) {
+      for await (const sound of this.voice.speak(sample?.hello ?? text, { voice: sample?.id ?? voice, speed, language: sample ? 'en' : asked.get('language') ?? 'en', only: !!sample, device: device.id })) {
         if (res.closed) return;
         if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm' });
         if (!res.write(sound) && !res.closed) await new Promise((on) => { res.once('drain', on); res.once('close', on); });
@@ -271,33 +272,21 @@ export class Bridge extends EventEmitter {
     this.#excuse = '';
   }
 
-  /** Does what someone said about the voice itself, without troubling the agent. False if it's not for here. */
-  #wished(peer, text) {
-    if (!this.voice.speaks) return false;
-    const want = wish(text);
-    if (!want) return false;
-    const now = this.#choices.of(peer.device.id);
-    // Someone who hears it already means something else by "talk to me".
-    if (want.muted === false && !now.muted) return false;
-    const say = (answer, speak) => { this.ask(peer, 'say', { text: answer, ...(speak ? { speak } : {}) }).catch(() => {}); };
-    const names = `${VOICES.slice(0, -1).map((v) => v.name).join(', ')} and ${VOICES.at(-1).name}`;
-    if (want.muted !== undefined) {
-      this.#choose(peer, { muted: want.muted });
-      say(want.muted ? 'I\'ll keep quiet. Say "speak again" when you want to hear me.' : "I'll read my answers to you again.");
-    } else if (want.speed !== undefined) {
-      const at = want.speed ? SPEEDS[SPEEDS.indexOf(now.speed) + want.speed] : 1;
-      if (at) this.#choose(peer, { speed: at });
-      say(!at ? `This is as ${want.speed > 0 ? 'fast' : 'slowly'} as I can speak.` : at === 1 ? 'I speak at my own pace now.' : `I speak ${want.speed > 0 ? 'faster' : 'more slowly'} now.`);
-    } else if (!this.voice.chooses) say(`There is only this computer's own voice right now. ${this.voice.speaker.why}`);
-    else if (want.list) say(`${VOICES.map((v) => `${v.name}: ${v.about.toLowerCase()}`).join('. ')}. Say "change your voice to ${VOICES[1].name}", for example.`);
-    else if (want.unknown) say(`I have no voice called ${want.unknown}. There are ${names}.`);
-    else {
-      const at = VOICES.findIndex((v) => v.id === now.voice);
-      const next = want.voice ? VOICES.find((v) => v.id === want.voice) : VOICES.at((at + want.step) % VOICES.length);
-      this.#choose(peer, { voice: next.id, muted: false });
-      say(this.voice.speaker.state === 'ready' ? next.hello : `I will be ${next.name} as soon as the voices are ready.`, true);
-    }
-    return true;
+  /** The voice, speed and `muted` of a page's device, changed by what is given of them. */
+  prefer(peer, change = {}) {
+    if (Object.keys(change).length) this.#choose(peer, change);
+    return this.#choices.of(peer.device.id);
+  }
+
+  /**
+   * Starts on the words of a `say` that is about to come, so that the sound is there when the page asks for
+   * it. `say` does this itself; call it sooner when something else has to happen first. Harmless if none comes.
+   */
+  speakSoon(peer, { text, speak } = {}) {
+    const { voice, speed, muted } = this.#choices.of(peer.device.id);
+    const flat = peer.mode === 'flat';
+    if (!text?.trim() || muted || !(speak ?? (peer.spoke || !flat))) return;
+    this.voice.speakSoon(peer.device.id, forEar(text, flat ? 'page' : 'panel'), { voice, speed, language: peer.language });
   }
 
   async #pair(req, res) {
@@ -390,6 +379,7 @@ export class Bridge extends EventEmitter {
   #joined(peer, m) {
     peer.experience = m.experience;
     peer.mode = mode(m.mode);
+    peer.language = clip(m.language, 40) || 'en';
     peer.build = clip(m.build, 40);
     // A page that slept through its own disconnect comes back beside its old self: drop that one.
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
@@ -411,7 +401,8 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'said') {
       this.touch(peer);
       const text = clip(m.text, 2000).trim();
-      if (text && !this.#wished(peer, text)) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+      peer.spoke = m.how === 'spoken';
+      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
     } else if (m.type === 'agent') {
       this.emit('agent', m, peer);
     } else if (m.type === 'voice') {
@@ -462,6 +453,7 @@ export class Bridge extends EventEmitter {
 
   /** Asks one page to do something and resolves to its answer. */
   ask(peer, method, params = {}, timeout = 15_000) {
+    if (method === 'say') this.speakSoon(peer, params);
     const id = ++this.#serial;
     return new Promise((done, fail) => {
       const timer = setTimeout(() => { peer.waiting.delete(id); fail(new DeviceFault(`${peer.name} didn't answer in ${timeout / 1000} seconds. A page stops while the headset is off or its tab is hidden.`)); }, timeout);

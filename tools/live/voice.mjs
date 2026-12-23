@@ -23,9 +23,11 @@ const MOST = 1200;
 const LANGUAGES = ['en', 'de', 'es', 'fr', 'it', 'pt', 'ko', 'zh'];
 /** Milliseconds worth waiting for a voice that is just starting. */
 const PATIENCE = 2500;
+/** Answers made before a page has asked for them, and milliseconds until one is given up. */
+const MOST_AHEAD = 4, AHEAD = 20_000;
 
 export class Voice {
-  #home; #ready = null; #last = Promise.resolve();
+  #home; #ready = null; #last = Promise.resolve(); #ahead = new Map();
 
   constructor(home) {
     this.#home = home;
@@ -46,7 +48,10 @@ export class Voice {
   /** Gets the voices ready, so that the first answer doesn't wait for them. */
   start() { if (this.speaks) this.speaker.start(); }
 
-  close() { this.speaker.close(); }
+  close() {
+    for (const key of this.#ahead.keys()) this.#take(key)?.return();
+    this.speaker.close();
+  }
 
   /** Compiles the recogniser the first time, which takes a few seconds, and keeps it. */
   prepare() {
@@ -78,11 +83,30 @@ export class Voice {
     });
   }
 
+  /** Makes the sound of an answer that `device` will ask for in a moment, in the same words. */
+  speakSoon(device, text, how) {
+    const key = keyOf(device, text, how);
+    if (this.speaker.state !== 'ready' || this.#ahead.has(key)) return;
+    if (this.#ahead.size >= MOST_AHEAD) this.#take(this.#ahead.keys().next().value).return();
+    const sound = keep(this.speak(text, how));
+    this.#ahead.set(key, { sound, timer: setTimeout(() => this.#take(key)?.return(), AHEAD).unref() });
+  }
+
+  #take(key) {
+    const found = this.#ahead.get(key);
+    if (!found) return null;
+    this.#ahead.delete(key);
+    clearTimeout(found.timer);
+    return found.sound;
+  }
+
   /**
    * The text as sound, in pieces as they are made: 16 bits, 24,000 times a second, one channel. With
    * `only`, no other voice will do.
    */
-  async *speak(text, { voice, speed = 1, language, only = false } = {}) {
+  async *speak(text, { voice, speed = 1, language, only = false, device } = {}) {
+    const made = device && this.#take(keyOf(device, text, { voice, speed, language }));
+    if (made) return yield* made;
     const lines = pieces(text.slice(0, MOST));
     if (!lines.length) return;
     const base = String(language ?? 'en').slice(0, 2).toLowerCase();
@@ -125,6 +149,32 @@ export class Voice {
     this.#last = mine.catch(() => {});
     return mine;
   }
+}
+
+const keyOf = (device, text, { voice, speed, language }) => JSON.stringify([device, text, voice, speed, language]);
+
+/** Takes everything from `sound` as it is made, and hands it out when asked. Leaving early stops the making. */
+function keep(sound) {
+  const held = [];
+  let over = false, problem = null, wake = () => {};
+  (async () => {
+    try { for await (const piece of sound) { held.push(piece); wake(); } } catch (error) { problem = error; }
+    over = true;
+    wake();
+  })();
+  return {
+    async *[Symbol.asyncIterator]() {
+      try {
+        for (;;) {
+          if (held.length) yield held.shift();
+          else if (over) break;
+          else await new Promise((done) => { wake = done; });
+        }
+        if (problem) throw problem;
+      } finally { sound.return(); }
+    },
+    return() { sound.return(); },
+  };
 }
 
 const on = () => process.env.BXR_LIVE_VOICE !== 'off';

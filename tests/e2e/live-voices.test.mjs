@@ -98,6 +98,10 @@ test('an answer is heard while the rest is made, whole, and silenced at once', {
   const [begin, end] = await page.evaluate(() => [log.find((l) => l[0] === 'spoken')[1], log.at(-1)[1]]);
   assert.ok(end - begin > 550 && end - begin < 1200, `30 letters are 600 ms: ${end - begin}`);
   assert.equal(await page.evaluate(() => app.live.voice.gaps), 0);
+  // An agent that said it on the way has nothing to add.
+  await page.evaluate(() => { window.replies = 0; app.live.addEventListener('reply', () => { replies++; }); });
+  await agent.call('say', { text: ' ' });
+  assert.deepEqual([await page.evaluate(() => replies), made().length], [0, 1]);
 
   // A second answer waits for the first. Talking ends both.
   await agent.call('say', { text: 'This is a rather long answer, and it goes on for quite some time, so there is plenty to interrupt. '.repeat(3) });
@@ -129,9 +133,8 @@ test('an answer is heard while the rest is made, whole, and silenced at once', {
   await page.reload();
   await page.waitForFunction(() => window.app?.live?.state.voice === 'marrow', null, { timeout: 30_000 });
   assert.deepEqual(await page.evaluate(() => [app.live.state.speed, app.live.muted]), [1.25, true]);
-  // In words, and that is heard even so.
-  await box.getByPlaceholder('Ask for a change').fill('Use the tiny voice.');
-  await box.getByPlaceholder('Ask for a change').press('Enter');
+  // By the agent, and that is heard even so.
+  await agent.call('voice', { voice: 'droplet', say: 'Do you like this one better? I am very small.' });
   await pitch('droplet');
   assert.deepEqual(await page.evaluate(() => [app.live.state.voice, app.live.muted, app.live.state.phase]), ['droplet', false, 'answering']);
   assert.deepEqual(errors, []);

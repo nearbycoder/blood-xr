@@ -54,7 +54,7 @@ export class Client extends EventTarget {
     if (this.#ws) return;
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
     this.#heard = performance.now();
-    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page });
+    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page, language: navigator.language });
     ws.onmessage = (e) => { this.#heard = performance.now(); if (ws === this.#ws) this.#take(JSON.parse(e.data)); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
@@ -550,6 +550,8 @@ export class Client extends EventTarget {
   }
 
   #reply({ text, speak }) {
+    // An agent that has said it already ends its turn without a word.
+    if (!text?.trim()) { this.#pending = false; this.#set({}); return { shown: false, spoken: false }; }
     // Answer the way the person asked, and always aloud in a headset, where the page is out of sight.
     const aloud = (speak ?? (this.spoke || this.#mode !== 0)) && this.voice.canSpeak && !this.muted;
     this.#pending = false;

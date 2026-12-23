@@ -214,7 +214,7 @@ You hear a rising beep when it starts to listen and a falling one when it stops.
 
 - **Allow the microphone once on the page before you enter VR.** The browser's question can't be answered from inside.
 - **Speech may leave your device.** Many browsers send the sound to their maker to turn it into text. Where the browser can do it on the device, that is used.
-- Answers are read aloud in the headset. The page shows them too.
+- Answers are read aloud in the headset, in a [voice you choose](#the-voices). The page shows them too.
 - Speech recognition depends on the browser. Meta added it to Quest Browser in version 158. Without it, the panel says so and offers buttons instead: bigger, smaller, take it away, yes, no, and the experience's own verbs. On the page you can type.
 
 The panel has a world and an instance of its own, so it stays out of the way:
@@ -228,6 +228,42 @@ The panel has a world and an instance of its own, so it stays out of the way:
 It has been tried in an emulated headset only. Closed, it adds about 1.4 µs to a frame, and open about 14 µs, measured in Node on an Apple M5 Max without drawing. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
 
 `app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
+
+### The voices
+
+Your computer reads the answers, and the words never leave it. There are five voices:
+
+| | |
+| --- | --- |
+| **Scarlet** | Warm, clear and natural. The one to begin with |
+| **Graves** | Low, calm and natural |
+| **Countess** | Slow and stately, from abroad, in a dark hall |
+| **Marrow** | Very deep, with something lower underneath |
+| **Droplet** | Small, quick and bright |
+
+To choose one:
+
+- **On the page:** **Voice**, then the menu. **Hear it** plays the voice, **Pace** sets how fast it speaks, and **Read answers aloud** turns it off.
+- **In the headset:** open the panel, then **Commands**, then **Voice**. Each press is heard at once.
+- **By speaking:** "Change your voice to Marrow", "use the deep voice", "next voice", "speak faster", "don't speak", "speak again", "what voices are there?" These are answered at once and cost no turn. A sentence that could be about the world goes to the agent.
+- **When starting the server:** `--voice countess`. It counts for every headset until somebody chooses another.
+
+Each paired device keeps its own choice, in `~/.blood-xr/live/voice.json`. Holding the talk button or saying "stop" silences an answer. A long one is cut after about four sentences, and code, addresses and tables aren't read out; the page has all of it.
+
+**The first time, two things are needed on the computer:**
+
+1. [uv](https://docs.astral.sh/uv), which sets up the Python that the voices run in.
+2. The model, [NeuTTS Mini 1](https://huggingface.co/neuphonic/neutts-mini-1). Its makers ask you to accept their terms: open that page signed in to Hugging Face and accept, then run `hf auth login` on the computer. Blood XR never sees the sign-in; the library that downloads the model uses it.
+
+The rest happens by itself when the server starts: about 80 MB of model and 73 MB of Python. Until it is ready, or if something is missing, a Mac reads with its own voice and other computers only show the answers. You are told once why. `BXR_LIVE_VOICE=off` turns off both listening and speaking on the computer.
+
+**Whether you may use it.** The model is under the NeuTTS Open License 1.1. When read on 23 December 2026, it was free for people and companies with less than 1 million US dollars of yearly revenue; [read it yourself](https://huggingface.co/neuphonic/neutts-mini-1) before you rely on that. Nothing of the model is in this repository or in what you publish. The voices are ones that come with it, changed in pitch, pace and echo. Nobody was recorded or copied for them here. Its makers list where theirs come from: Common Voice (CC0) for Scarlet and Graves, and FLEURS (CC BY 4.0) for the others. The library can send its makers anonymous counts of use, and that is always turned off here.
+
+Measured on an Apple M5 Max that was busy with other work, on 23 December 2026:
+
+- **From an answer to its first sound** in Chrome on the same computer: 109 to 131 ms, the median of five for each of three lengths of answer. With macOS's `say`, as before, it was 1.1 to 1.5 seconds. Wi-Fi to a headset comes on top, and has not been measured.
+- **Memory:** about 600 MB while the voices are ready.
+- **Clearness:** 416 words in each voice were turned back into text by macOS. It got 0 to 2.2% of them wrong, and 0.5% with the model's own `amelia`, unchanged.
 
 ## Give your experience its own verbs
 
@@ -269,6 +305,7 @@ The live server can change source code on your computer, so it assumes that stra
 - **A paired device holds a random token** in a cookie that scripts can't read. Only its hash is kept on the computer. It lasts 60 days.
 - **`--forget` unpairs every device.** Start the server with it once if a headset is lost or lent out.
 - **Other websites can't reach it.** Requests must name an address of this computer, and sockets and pairing must come from the server's own pages.
+- **A paired device can have text read aloud,** at most 1,200 letters at a time and three at once. The program that speaks has no network port; it is spoken to through a pipe, and ends with the server.
 - **No request over the network can read or write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
 - **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests, or allow all of them. Pair only devices whose users you trust with that.
 - **An agent that Blood XR starts joins the running server through a private folder** that only your user can open. The key in it is never in a command line or an environment variable, and it is gone when the agent ends.
@@ -288,6 +325,8 @@ From the server:
 | `agent_request` | `id`, `name`, `what` (`command`, `file`, `network` or `tool`), `title`, `text`, `details`, `seconds` left to answer |
 | `agent_resolved` | `id`, `allowed` |
 | `agent_models` | `agent`, `model` and `effort` in use, `models`: `[{ id, name, about, older, efforts }]` |
+
+With or without `--agent`, `welcome` and `voice` say which voice reads answers: `voices: [{ id, name, about }]`, `voice`, `speed` and `muted`. The list is empty when there is only the computer's own voice. To change it, send `type: "voice"` with any of `voice`, `speed` (0.8, 1, 1.25 or 1.5) and `muted`; or use `app.live.setVoice(id)`, `sampleVoice(id)`, `setSpeed(speed)` and `muted`. A page gets the sound from `POST /live/speak`, as 16-bit samples, 24,000 a second, while it is being made.
 
 `signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
 

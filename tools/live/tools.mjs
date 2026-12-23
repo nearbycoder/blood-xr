@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
+import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
 import { FileFault, experiences, listFiles, readSource, writeSource } from './files.mjs';
 
 const WHERE = 'You are working with a person inside a 3D or VR world that is running right now. You can read it, change it and rewrite its code while they stand in it.';
@@ -218,6 +219,41 @@ export function createTools(bridge, { ask } = {}) {
 
     tool('say', 'Tell the person something: shown on the page, and read aloud in a headset or when they spoke. Keep it to a sentence or two.', { text: { type: 'string', maxLength: 1000 }, speak: { type: 'boolean', description: 'Force reading aloud on or off.' }, ...DEVICE }, ['text'],
       async (a) => [plain(await each(a.device, 'say', { text: a.text, speak: a.speak }))], { destructiveHint: false }),
+
+    tool('voice', `The voice that reads your answers aloud to them, when they want another one, a different pace, or silence. One call does it. Voices: ${VOICES.map((v) => `${v.id} (${v.about.toLowerCase()})`).join(', ')}. Says how it is set now when called with nothing.`, {
+      voice: { type: 'string', maxLength: 40, description: `${VOICES.map((v) => v.id).join(', ')}, or "next" or "previous".` },
+      pace: { type: 'string', maxLength: 10, description: 'faster, slower or normal.' },
+      aloud: { type: 'boolean', description: 'false only shows your answers, true reads them aloud again.' },
+      say: { type: 'string', maxLength: 300, description: 'A few words to them, said at once in the new voice. Then end your turn without repeating them.' },
+      ...DEVICE,
+    }, [], async (a) => {
+      const all = bridge.choose(a.device).map((peer) => {
+        const now = bridge.prefer(peer), change = {};
+        if (a.voice !== undefined) {
+          if (!bridge.voice.chooses) throw new ToolFault(`There is only the voice of the computer or the browser. ${bridge.voice.speaker.why}`.trim());
+          const step = { next: 1, previous: -1 }[a.voice.toLowerCase()];
+          const found = step ? VOICES.at((VOICES.findIndex((v) => v.id === now.voice) + step) % VOICES.length) : voiceCalled(a.voice);
+          if (!found) throw new ToolFault(`There is no voice "${a.voice}". Voices: ${VOICES.map((v) => v.id).join(', ')}.`);
+          Object.assign(change, { voice: found.id, muted: false });
+        }
+        if (a.pace !== undefined) {
+          const step = { faster: 1, slower: -1, normal: 0 }[a.pace.toLowerCase()];
+          if (step === undefined) throw new ToolFault('"pace" is faster, slower or normal.');
+          change.speed = step ? SPEEDS[SPEEDS.indexOf(now.speed) + step] : 1;
+          if (!change.speed) throw new ToolFault(`It can't speak ${a.pace.toLowerCase()} than it does.`);
+        }
+        if (a.aloud !== undefined) change.muted = !a.aloud;
+        return [peer, change];
+      });
+      const set = all.map(([peer, change]) => {
+        const { voice, speed, muted } = bridge.prefer(peer, change);
+        // Whoever asks for another voice wants to hear it, also when they typed.
+        if (a.say) bridge.ask(peer, 'say', { text: a.say, ...(change.voice ? { speak: true } : {}) }).catch(() => {});
+        return { device: peer.name, voice: bridge.voice.chooses ? voice : "the computer's own", pace: speed, aloud: !muted };
+      });
+      const waiting = a.voice && bridge.voice.speaker.state !== 'ready';
+      return [plain({ ...(set.length === 1 ? set[0] : { devices: set }), ...(waiting ? { note: "The voices are still being set up. Until then the computer's own voice reads." } : {}) })];
+    }, { destructiveHint: false, idempotentHint: false }),
   ];
 
   async function rebuild(name) {
