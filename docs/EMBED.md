@@ -17,6 +17,7 @@ Set the size in your own CSS, as above, so that nothing moves when the script ar
 | `poster` | A picture to show until there is something to see. |
 | `modes` | `vr ar` unless given. Which headset buttons to offer, favourite first. Only those that the device and the experience support appear. |
 | `activate` | `visible` (the default) starts it when it scrolls into view. `click` waits for a press, and downloads nothing before it. |
+| `fingers` | `two` gives a finger on each side of a touch screen a hand of its own, instead of looking around with the second. |
 | `aria-label` | What the scene is, for screen readers. |
 | `renderer`, `font` | `webgpu` to try WebGPU; another font atlas. |
 

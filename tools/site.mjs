@@ -25,7 +25,7 @@ const text = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 const quoted = (s) => text(s).replace(/"/g, '&quot;');
 const poster = (w) => (existsSync(join(root, `site/posters/${w.id}.webp`)) ? `site/posters/${w.id}.webp` : '');
 
-const view = (w, up, label, more = '') => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click" aria-label="${quoted(label)}"${more}></blood-xr>${poster(w) && `<img src="${up}${poster(w)}" alt="" loading="lazy" decoding="async">`}`;
+const view = (w, up, label, more = '') => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click"${w.fingers ? ` fingers="${w.fingers}"` : ''} aria-label="${quoted(label)}"${more}></blood-xr>${poster(w) && `<img src="${up}${poster(w)}" alt="" loading="lazy" decoding="async">`}`;
 
 /** What goes between `<!-- name -->` and `<!-- /name -->`. `up` leads from the page to the root. */
 export const parts = {
