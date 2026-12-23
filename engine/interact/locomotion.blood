@@ -7,9 +7,27 @@ namespace bxr.interact
 pub struct Turn {
     /// Radians per snap. 0 turns smoothly instead.
     pub snap: f32 = TURN_30
-    /// Radians per second when turning smoothly.
-    pub speed: f32 = 1.6
+    /// Radians per second when turning smoothly with the stick pushed all the way.
+    pub speed: f32 = 2.0
     priv ready: bool = true
+    /// Radians per second now, positive to the right.
+    priv rate: f32 = 0.0
+}
+
+/// Seconds a smooth turn takes to get most of the way to its speed, and to stop. Long enough not to
+/// jolt, too short to notice as lag.
+const TURN_EASE: f32 = 0.07
+const TURN_STOP: f32 = 0.04
+
+/// Takes `rate` toward `want`, and returns how far that turned in `dt`. The same at any frame rate.
+priv fn eased(mut rate: f32, want: f32, dt: f32) -> f32 {
+    let over = if want.abs() < rate.abs() || want * rate < 0.0 { TURN_STOP } else { TURN_EASE }
+    let left = std.f32.exp(-dt / over)
+    let far = want * dt + (rate - want) * over * (1.0 - left)
+    rate = want + (rate - want) * left
+    // A crawl nobody would see, but which would keep the view from ever being still.
+    if want == 0.0 && rate.abs() < 0.01 { rate = 0.0 }
+    far
 }
 
 pub fn Turn.new() -> Turn { Turn {} }
@@ -18,12 +36,15 @@ pub const TURN_30: f32 = 0.5235988
 pub const TURN_45: f32 = 0.7853982
 
 /// Turns about the head, given in world space, and returns how far. Pushing right turns right,
-/// which is a negative angle.
+/// which is a negative angle. A small push turns slowly, for looking a little to one side.
 pub fn Turn.step(mut t: Turn, mut rig: bxr.input.Rig, stick_x: f32, head: math.Vec3, dt: f32) -> f32 {
     let push = stick_x.abs()
     let angle: f32 = 0.0
     if t.snap <= 0.0 {
-        angle = -past_slack(stick_x) * t.speed * dt
+        let past = past_slack(stick_x)
+        if past == 0.0 { t.ready = true }
+        let want = if t.ready { past * (0.35 + 0.65 * past.abs()) * t.speed } else { 0.0 }
+        angle = -eased(mut t.rate, want, dt)
     } else if t.ready && push > 0.7 {
         t.ready = false
         angle = -std.f32.copysign(t.snap, stick_x)
@@ -118,10 +139,10 @@ pub enum Turning { Snap30, Snap45, Smooth }
 @derive(Copy, Eq)
 pub struct Settings {
     pub movement: Movement = Movement.Both
-    pub turning: Turning = Turning.Snap30
+    pub turning: Turning = Turning.Smooth
     /// Metres per second with the stick pushed all the way.
     pub walk_speed: f32 = 1.8
-    /// Darkens the edges of the view while it slides.
+    /// Darkens the edges of the view while someone walks or runs. Turning never does.
     pub darken: bool = true
     pub run_by_hand: bool = true
 }
@@ -132,7 +153,7 @@ pub struct Settings {
 pub fn Settings.from_numbers(movement: f32, turning: f32, walk_speed: f32, darken: f32, run_by_hand: f32) -> Settings {
     Settings {
         movement: if movement == 1.0 { .Walk } else if movement == 2.0 { .Teleport } else if movement == 3.0 { .Off } else { .Both }
-        turning: if turning == 1.0 { .Snap45 } else if turning == 2.0 { .Smooth } else { .Snap30 }
+        turning: if turning == 0.0 { .Snap30 } else if turning == 1.0 { .Snap45 } else { .Smooth }
         walk_speed: if walk_speed > 0.0 { std.f32.clamp(walk_speed, 0.3, 6.0) } else { 1.8 }
         darken: darken != 0.0
         run_by_hand: run_by_hand != 0.0
@@ -178,7 +199,7 @@ pub struct Locomotion {
     /// The hands that are moving the player now. Mute grabbing and pointing with these.
     pub busy: [bool; 2] = [false; 2]
     /// How much to darken the edges of the view for comfort, 0 to 1. It rises while the view
-    /// slides or turns smoothly and stays 0 for snaps and teleports.
+    /// slides and stays 0 for turns and teleports.
     pub vignette: f32 = 0.0
     priv swing: Swing = Swing {}
     priv shown: [Shown; 2] = [Shown {}; 2]
@@ -201,6 +222,8 @@ priv struct Lean {
     upright: f32 = 0.0
     over: f32 = 0.0
     until: f32 = 0.0
+    /// Radians per second now, when turning smoothly.
+    rate: f32 = 0.0
 }
 
 /// Radians a raised thumb leans before it turns the player, and when it is upright again.
@@ -405,9 +428,7 @@ priv fn Locomotion.in_headset(
     let slide: f32 = 0.0
     let out = Moved { jumped: landed.is_some(), turned: 0.0, landed }
     if !signing {
-        let (moved, slid) = l.sticks(mut w, mut rig, acts, head, dt)
-        out = moved
-        slide = slid
+        out = l.sticks(mut w, mut rig, acts, head, dt)
     }
     if !signing && !out.jumped {
         let turned = l.lean_turn(mut w, mut rig, t, head, free, dt)
@@ -415,7 +436,6 @@ priv fn Locomotion.in_headset(
             l.learned(mut w, .Turn)
             out.turned = turned
             out.jumped = l.turn.snap > 0.0
-            if !out.jumped { slide = 1.0 }
         }
     }
 
@@ -481,11 +501,11 @@ priv fn Locomotion.lean_turn(
             k.over += dt
         }
         let turned: f32 = 0.0
-        if k.over > LEAN_FOR {
-            if l.turn.snap <= 0.0 {
-                let push = std.f32.min((angle.abs() - UPRIGHT) / 0.6, 1.0)
-                turned = -std.f32.copysign(push * l.turn.speed * dt, angle)
-            } else if k.until == 0.0 {
+        if l.turn.snap <= 0.0 {
+            let push = if k.over > LEAN_FOR { std.f32.clamp((angle.abs() - UPRIGHT) / 0.6, 0.0, 1.0) } else { 0.0 }
+            turned = -eased(mut k.rate, std.f32.copysign(push * l.turn.speed, angle), dt)
+        } else if k.over > LEAN_FOR {
+            if k.until == 0.0 {
                 k.until = AGAIN
                 turned = -std.f32.copysign(l.turn.snap, angle)
                 l.teleport.cues.play(mut w, .Turn, h.to_u32(), head.pos)
@@ -503,14 +523,21 @@ priv fn Locomotion.narrow(mut l: Locomotion, slide: f32, dt: f32) {
     l.vignette = std.f32.clamp(l.vignette + (slide - l.vignette) * (1.0 - std.f32.exp(-dt / rate)), 0.0, 1.0)
 }
 
-/// What the sticks did, and how fast the view turns, as a share of the fastest.
+/// How much of a stick's push is sideways, 0 to 1, without a sudden edge between the two.
+priv fn sideways(stick: math.Vec2) -> f32 {
+    let far = stick.length()
+    if far < 0.001 { return 0.0 }
+    let t = std.f32.clamp((stick.x.abs() / far - 0.5) / 0.3, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// What the sticks did.
 fn Locomotion.sticks(
     mut l: Locomotion, mut w: bxr.World, mut rig: bxr.input.Rig, actors: [Actor; 2], head: bxr.input.Pose, dt: f32,
-) -> (Moved, f32) {
+) -> Moved {
     let out = Moved { jumped: false, turned: 0.0, landed: .None }
     let room_head = rig.to_room(head)
     let hands = [rig.point_to_room(actors[0].pinch), rig.point_to_room(actors[1].pinch)]
-    let slide: f32 = 0.0
     // With nothing else to do, the left stick aims and turns as the right one does.
     let walks = l.settings.walks()
     let teleports = l.settings.teleports() && l.teleport.ground.len() > 0
@@ -525,18 +552,19 @@ fn Locomotion.sticks(
     let x: f32 = 0.0
     for h in 0..2u64 {
         let s = actors[h].stick
-        if (walks && h == 0) || s.x.abs() < s.y.abs() { continue }
-        if s.x.abs() > x.abs() { x = s.x }
+        if walks && h == 0 { continue }
+        // A thumb wanders up and down as it pushes to the side, which must not stop a smooth turn.
+        let across = if l.turn.snap <= 0.0 { s.x * sideways(s) } else if s.x.abs() < s.y.abs() { 0.0 } else { s.x }
+        if across.abs() > x.abs() { x = across }
     }
     if busy {
         // The stick is turning the marker. It must come back before it can turn the player.
         l.turn.ready = false
+        l.turn.rate = 0.0
     } else {
         out.turned = l.turn.step(mut rig, x, head.pos, dt)
         if l.turn.snap > 0.0 && out.turned != 0.0 {
             l.teleport.cues.play(mut w, .Turn, if actors[1].stick.x.abs() >= actors[0].stick.x.abs() { 1 } else { 0 }, head.pos)
-        } else if dt > 0.0 && l.turn.speed > 0.0 {
-            slide = out.turned.abs() / (dt * l.turn.speed)
         }
     }
     out.jumped = !(out.landed is .None) || (l.turn.snap > 0.0 && out.turned != 0.0)
@@ -544,5 +572,5 @@ fn Locomotion.sticks(
     if out.landed.is_some() { l.walk.vel = math.Vec3.ZERO }
     let _ = l.walk.step(mut rig, stick, rig.to_world(room_head), dt)
     if l.grab_world && !busy { l.world_grab.step(mut rig, actors, hands, l.mute) }
-    (out, slide)
+    out
 }

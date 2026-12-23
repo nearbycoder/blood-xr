@@ -127,12 +127,13 @@ what a menu outside the module sends:
 | Number | Meaning |
 |---|---|
 | `movement` | 0 walk and teleport, 1 walk only, 2 teleport only, 3 off |
-| `turning` | 0 snaps of 30°, 1 snaps of 45°, 2 smooth |
+| `turning` | 0 snaps of 30°, 1 snaps of 45°, 2 smooth, which is the default |
 | `walk_speed` | Metres per second |
 | `darken`, `run_by_hand` | 0 off, anything else on |
 
 Nothing moves the view unless the player asks: there is no bobbing, running starts and stops gently,
-and the edges darken with the real speed, so walking into a wall darkens nothing. Someone who walks
+smooth turning eases in and out and follows how far the stick is pushed, and the edges darken with the
+real walking speed, so neither turning nor walking into a wall darkens anything. Someone who walks
 through a wall in their own room is let through, because holding the view still would be worse.
 
 An experience that walks a page's visitor says so with `World.walks()`, which sets `OUT_WALKS`. The host
