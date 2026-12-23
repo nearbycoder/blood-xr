@@ -126,6 +126,32 @@ test('a plain wish is done at once in the page, and the agent hears of it with t
   assert.deepEqual(errors, []);
 });
 
+test('"make this floor blue" paints the one surface of a large thing, and undo takes it off', { timeout: 60_000 }, async (t) => {
+  const { agent, page, errors } = await scene(t);
+  const say = (text) => page.evaluate(async (words) => {
+    const note = new Promise((done) => { app.live.addEventListener('note', (e) => done(e.detail.text), { once: true }); });
+    const from = performance.now();
+    app.live.say(words);
+    return { note: await note, ms: performance.now() - from };
+  }, text);
+  const blue = async () => (await pixels(page, (await agent.call('world_screenshot')).image.data)).blue;
+  const before = await blue();
+  await page.mouse.move(640, 700);
+  await frames(page);
+  assert.ok((await page.evaluate(() => app.live.pointing().cursor.point))[1] < 0.05, 'the cursor is on the floor');
+  const painted = await say('Make this floor blue');
+  assert.equal(painted.note, 'Now blue.');
+  assert.ok(painted.ms < 500, `it took ${painted.ms} ms`);
+  await frames(page);
+  assert.ok(await blue() > before + 5000, 'the floor is blue');
+  assert.equal((await say('Make it a dark blue')).note, 'Now dark blue.', 'and can be painted again');
+  await say('undo');
+  await say('undo');
+  await frames(page);
+  assert.ok(Math.abs(await blue() - before) < 500, 'and is as it was');
+  assert.deepEqual(errors, []);
+});
+
 test('saving a file swaps the code under the running world', { timeout: 120_000 }, async (t) => {
   const { agent, page, errors, game } = await scene(t);
   const mark = await brand(page);
