@@ -61,6 +61,10 @@ pub struct Game {
     /// Pieces whose drawing is out of date once more after they fall asleep.
     restless: Vec<bool>
     from: Vec<Home> = []
+    /// Where everything flies to.
+    to: Vec<Home> = []
+    /// Where each piece was last drawn. If it isn't there any more, someone edited the world.
+    drawn: Vec<math.Vec3> = []
     lit: [u32; 3] = [NOBODY; 3]
     /// The pieces each hand carries.
     pub held: [u32; 2] = [NOBODY; 2]
@@ -105,6 +109,8 @@ pub struct Game {
     spans: Vec<Span> = []
     stack: Vec<u32> = []
     cheer: f32 = 0.0
+    /// An agent built what is on the ring, so it is nobody's best.
+    helped: bool = false
 
     pub stage: Stage = .Ready
     clock: f32 = 0.0
@@ -124,6 +130,8 @@ pub struct Game {
     aspect: f32 = 0.0
     sun: math.Vec3 = SUN
     stale: bool = true
+    /// New code took over a running bench, which stays as it was.
+    resumed: bool = false
 }
 
 /// Where the bench stands on a page and, until someone is seen, in a headset.
@@ -365,8 +373,14 @@ pub fn setup(mut w: bxr.World) -> Game {
     g.spans.reserve(n)
     g.stack.reserve(n)
     g.from.reserve(n)
+    g.to.reserve(n)
+    g.drawn = Vec.filled(n, math.Vec3.ZERO)
     g.found.reserve(bxr.abi.MAX_PLANES)
     recolor(mut g, mut w, false)
+    // Buzzes that nobody feels make room for a busy frame's worth of sounds, so that a big crash
+    // doesn't have to find memory.
+    for _ in 0..24u64 { w.haptic(0, 0.0, 0.0) }
+    name_all(g, mut w)
     g
 }
 
@@ -416,6 +430,7 @@ priv fn paint(g: Game, mut w: bxr.World, i: u64, clear: bool, glow: f32) {
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    follow_edits(mut g, w)
     if g.mode != f.mode || g.blend != f.blend { change_place(mut g, mut w, f) }
     settle_in(mut g, mut w, f)
     g.tracker.update(f)
@@ -462,6 +477,7 @@ priv fn able(a: bxr.interact.Actor) -> bxr.interact.Actor {
 
 /// The page, a headset or passthrough began, or one ended.
 priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let stand = if g.resumed { g.stand } else { FIRST.pose() }
     let real = f.mode == bxr.abi.MODE_AR
     if g.blend != f.blend { recolor(mut g, mut w, f.blend == bxr.abi.BLEND_ADDITIVE) }
     if g.mode != 99 && g.mode != f.mode {
@@ -473,16 +489,19 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     g.mode = f.mode
     g.blend = f.blend
-    g.since = 0
-    g.shows = 0
+    if !g.resumed {
+        g.since = 0
+        g.shows = 0
+        g.touched = false
+        g.chosen = false
+        g.on_real = false
+        w.rig = bxr.input.Rig {}
+    }
+    g.resumed = false
     g.calm = 0.0
-    g.touched = false
-    g.chosen = false
-    g.on_real = false
     g.moving_stand = false
     g.glide = .None
     g.floor_y = 0.0
-    w.rig = bxr.input.Rig {}
     for e in g.room { w.set_shown(e, !real) }
     for i in 0..g.found.len() { g.p.remove(g.found[i].body) }
     g.found.clear()
@@ -491,7 +510,7 @@ priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     for e in g.grips { w.set_shown(e, !flat) }
     g.labels[7].text.show(mut w, !flat)
     g.stale = true
-    set_stand(mut g, mut w, FIRST.pose())
+    set_stand(mut g, mut w, stand)
 }
 
 /// The first few frames in a headset, once the head is where it really is.
@@ -519,7 +538,9 @@ priv fn settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
     if g.since == 4 && f.mode == bxr.abi.MODE_AR { set_stand(mut g, mut w, before(f.head).pose()) }
     // Asking for the menu brings the bench here.
-    if g.since > 4 && (g.tracker.hands[0].menu.down || g.tracker.hands[1].menu.down) && !g.moving_stand {
+    // Y on the left controller is for talking to an agent.
+    let left = g.tracker.hands[0].menu.down && f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND
+    if g.since > 4 && (left || g.tracker.hands[1].menu.down) && !g.moving_stand {
         g.glide = .Some(before(f.head))
         g.on_real = false
         g.chosen = true
@@ -812,16 +833,29 @@ priv fn is_home(g: Game, i: u64) -> bool {
 /// Sends everything home. It flies there with physics paused.
 pub fn tidy(mut g: Game, mut w: bxr.World) {
     if g.stage == .Tidying { return }
-    drop_all(mut g, w)
-    g.from.clear()
-    for i in 0..g.ids.len() {
-        let (pos, rot) = g.p.pose(g.ids[i])
-        g.from.push(Home { pos, rot })
-    }
+    note_places(mut g, w)
+    for i in 0..g.ids.len() { g.to[i] = Home { pos: g.parts[i].pos, rot: g.parts[i].rot } }
+    take_off(mut g, mut w)
+}
+
+/// Starts the flight from where everything is to `g.to`.
+fn take_off(mut g: Game, mut w: bxr.World) {
     g.stage = .Tidying
     g.clock = 0.0
     g.gate_open = [false; 2]
     w.sound(bxr.abi.SND_WHOOSH, g.stand.pos, 0.5, 1.0)
+}
+
+/// Lets go of everything, and remembers where it all is as both ends of a flight.
+fn note_places(mut g: Game, w: bxr.World) {
+    drop_all(mut g, w)
+    g.from.clear()
+    g.to.clear()
+    for i in 0..g.ids.len() {
+        let (pos, rot) = g.p.pose(g.ids[i])
+        g.from.push(Home { pos, rot })
+        g.to.push(Home { pos, rot })
+    }
 }
 
 const FLY: f32 = 0.7
@@ -831,7 +865,7 @@ const STAGGER: f32 = 0.004
 priv fn flying(g: Game, i: u64, t: f32) -> Home {
     let k = bxr.anim.ease(.InOutCubic, (t - i.to_f32() * STAGGER) / FLY)
     let a = g.from[i]
-    let b = g.parts[i]
+    let b = g.to[i]
     let pos = a.pos.lerp(b.pos, k)
     // Over the top of what is already standing, if there is any way to go.
     let far = std.f32.min(a.pos.distance(b.pos), 0.5)
@@ -859,7 +893,7 @@ priv fn direct(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.clock += f.dt
     if g.stage == .Tidying {
         if g.clock < FLY + STAGGER * g.ids.len().to_f32() { return }
-        for i in 0..g.ids.len() { g.p.teleport(g.ids[i], g.parts[i].pos, g.parts[i].rot) }
+        for i in 0..g.ids.len() { g.p.teleport(g.ids[i], g.to[i].pos, g.to[i].rot) }
         g.stage = .Ready
         g.clock = 0.0
         w.sound(bxr.abi.SND_DROP, g.stand.pos, 0.5, 1.1)
@@ -1002,6 +1036,7 @@ priv fn draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let at = g.stand.compose(bxr.input.Pose { pos, rot })
         w.set_pos(g.entities[i], at.pos)
         w.set_rot(g.entities[i], at.rot)
+        g.drawn[i] = at.pos
         let round = g.parts[i].form == .Ball
         let h = if round { g.parts[i].half().scale(0.8) } else { g.parts[i].half() }
         let turn = if round { math.Quat.IDENTITY } else { rot }
@@ -1089,7 +1124,10 @@ priv fn score(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         }
     }
     let height = tower_height(g.spans)
-    if g.record.step(height, f.dt) {
+    if height == 0.0 && g.stage != .Tidying { g.helped = false }
+    if g.helped {
+        g.record.now = height
+    } else if g.record.step(height, f.dt) {
         w.save("best", write_best(g.record.best))
         g.cheer = 1.6
         noticed(mut g)
@@ -1140,6 +1178,7 @@ fn height_of(q: Part, rot: math.Quat) -> f32 {
 
 priv fn hint(g: Game, f: bxr.input.Frame) -> str {
     if g.cheer > 0.0 { return "A new best." }
+    if g.helped { return "Built for you, so it isn't a best." }
     if g.record.now > 0.08 && g.record.now > g.record.best { return "Let it stand for a second." }
     if g.moving_stand { return "Set the bench down where you like." }
     if g.touched { return "Build a tower on the white ring." }
