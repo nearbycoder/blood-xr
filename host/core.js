@@ -51,6 +51,8 @@ export class Experience {
     this.meshRev = 0;
     this.materialRev = 0;
     this.#view();
+    // The allocator hands back memory that was used before, and nobody writes every word of a frame.
+    this.input.fill(0);
   }
 
   #alloc(words) {
