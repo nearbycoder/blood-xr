@@ -280,6 +280,11 @@ export class Experience {
     return decoder.decode(this.#live('bxr_command', encoder.encode(request)));
   }
 
+  /** Hands over what live editing asked for with `LOAD_FIGURE`. Returns the reply. */
+  fill(bytes) {
+    return JSON.parse(decoder.decode(this.#live('bxr_command', bytes)));
+  }
+
   /** One press of what changes things by hand: `{ do, arg }`. Returns how things stand; see engine/live/hand_acts.blood. */
   edit(request) {
     const head = this.input.slice(abi.IN_HEAD, abi.IN_HEAD + 7);

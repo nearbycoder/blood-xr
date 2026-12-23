@@ -558,6 +558,8 @@ fn relief(at: vec3f) -> vec4f {
   } else if (SHADE < STONE && SHADE != LIQUID && !CUT && !MADE) {
     c += real3(material.emissive);
   }
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  if (SHADE == UNLIT && TEXTURED) { c = mix(c, c / (max(1.0 - c, real3(0.015)) * real(view.exposure)), real(material.params.x)); }
 
   return finish(c, alpha, away, v);
 }
