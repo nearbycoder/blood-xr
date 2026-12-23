@@ -1,0 +1,225 @@
+/// A built model as entities of a world: a root with nothing of its own to draw, a child for each look,
+/// and for each moving part an entity of its own with the same below it.
+namespace bxr.model
+
+/// One mesh of a model in the world, and the entities that show it.
+pub struct Made {
+    pub key: str
+    pub mesh: bxr.MeshId
+    pub entities: Vec<bxr.Entity>
+    pub spans: Vec<Span>
+}
+
+/// A moving part in the world.
+pub struct Moving { pub name: str, pub part: str, pub e: bxr.Entity, pos: math.Vec3, rot: math.Quat, scale: math.Vec3 }
+
+/// A model in the world.
+pub struct Standing {
+    pub root: bxr.Entity
+    pub made: Vec<Made> = []
+    pub moving: Vec<Moving> = []
+    pub parts: Vec<str> = []
+    pub triangles: u64 = 0
+    pub draws: u64 = 0
+    pub low: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub high: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+const ROOT: str = "model root"
+const SPARE: str = "model spare"
+
+/// The root of a new model: nothing to see until its parts are there.
+pub fn root(mut w: bxr.World, name: str, at: math.Vec3) -> bxr.Entity {
+    let mesh = match w.find_mesh(ROOT) { .Some(id) => id, .None => { let id = w.mesh(bxr.geo.Mesh.new()); w.name_mesh(id, ROOT); id } }
+    let e = w.spawn(mesh, material_for(mut w, look_plain(), "grey plastic"), at)
+    w.set_name(e, name)
+    e
+}
+
+/// The material of a look. Two models with the same look share it.
+fn material_for(mut w: bxr.World, m: bxr.Material, look: str) -> bxr.MaterialId {
+    let nearest = bxr.MaterialId { raw: 0 }
+    let far = std.f32.INFINITY
+    for i in 0..w.material_count() {
+        let id = bxr.MaterialId { raw: i.to_u32() }
+        let o = w.material_at(id)
+        if o.shade != m.shade || o.flags != m.flags { continue }
+        let d = o.color.distance(m.color) + (o.roughness - m.roughness).abs() + (o.metallic - m.metallic).abs() + (o.opacity - m.opacity).abs()
+            + o.emissive.distance(m.emissive) + o.params.sub(m.params).abs().dot(math.Vec4.ONE)
+        if d < 0.0001 { return id }
+        if d < far { far = d; nearest = id }
+    }
+    // The table is fixed, and the experience may need a few more. One that no model uses now will do.
+    if w.material_count() + 6 >= bxr.abi.MAX_MATERIALS {
+        let used: Vec<bool> = Vec.filled(w.material_count(), false)
+        for i in 0..w.slots() { if w.entity_at(i) is .Some(e) { used[w.material_of(e).raw.to_u64()] = true } }
+        for i in 0..w.material_count() {
+            let id = bxr.MaterialId { raw: i.to_u32() }
+            if !used[i] && w.material_name(id).starts_with("look: ") {
+                w.update_material(id, m)
+                w.name_material(id, "look: $look")
+                return id
+            }
+        }
+        return nearest
+    }
+    let id = w.material(m)
+    w.name_material(id, "look: $look")
+    id
+}
+
+/// A mesh to draw, in the place of one that is no longer used if there is one.
+priv fn mesh_for(mut w: bxr.World, move m: bxr.geo.Mesh) -> bxr.MeshId {
+    if w.find_mesh(SPARE) is .Some(id) {
+        w.update_mesh(id, move m)
+        w.name_mesh(id, "")
+        return id
+    }
+    w.mesh(move m)
+}
+
+priv fn drop_mesh(mut w: bxr.World, id: bxr.MeshId) {
+    w.update_mesh(id, bxr.geo.Mesh.new())
+    w.name_mesh(id, SPARE)
+}
+
+fn child(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, parent: bxr.Entity) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_parent(e, .Some(parent))
+    e
+}
+
+/// Puts one mesh of a finished build into the world. Meshes that were there keep their place in the
+/// host's memory. Returns true once all is there and what is left over from before is gone.
+pub fn Standing.show(mut s: Standing, mut w: bxr.World, j: Job, i: u64) -> bool {
+    if i == 0 { s.stand(mut w, j) }
+    if i < j.built.sheets.len() {
+        let sheet = j.built.sheets[i]
+        let part = if sheet.mover == NONE { "" } else { j.plan.parts[j.plan.movers[sheet.mover.to_u64()].part.to_u64()].clone() }
+        let look = if sheet.look == NONE { "shadow" } else { j.plan.looks[sheet.look.to_u64()].clone() }
+        let stuff = if sheet.look == NONE { shadow_look() } else { j.plan.stuff[sheet.look.to_u64()] }
+        for turned in 0..2u64 {
+            let on: Vec<bxr.Entity> = []
+            if sheet.mover == NONE { if turned == 0 { on.push(s.root) } }
+            else { for k in 0..j.built.stands.len() { if j.built.stands[k].mover == sheet.mover && j.built.stands[k].mirrored == (turned == 1) { on.push(s.moving[k].e) } } }
+            if on.len() == 0 { continue }
+            let key = "$part|$look|$turned"
+            let mesh = if turned == 1 { mirrored(sheet.mesh) } else { sheet.mesh.clone() }
+            let at = s.made.len()
+            for k in 0..s.made.len() { if s.made[k].key == key { at = k } }
+            if at == s.made.len() { s.made.push(Made { key, mesh: mesh_for(mut w, move mesh), entities: [], spans: [] }) }
+            else { w.update_mesh(s.made[at].mesh, move mesh) }
+            s.made[at].spans = sheet.spans.clone()
+            let material = material_for(mut w, stuff, look)
+            for k in 0..on.len() {
+                if k < s.made[at].entities.len() && w.alive(s.made[at].entities[k]) {
+                    w.set_material(s.made[at].entities[k], material)
+                    w.set_parent(s.made[at].entities[k], .Some(on[k]))
+                } else {
+                    let e = child(mut w, s.made[at].mesh, material, on[k])
+                    if sheet.look == NONE { w.set_pickable(e, false) }
+                    if k < s.made[at].entities.len() { s.made[at].entities[k] = e } else { s.made[at].entities.push(e) }
+                }
+            }
+            for k in on.len()..s.made[at].entities.len() { if w.alive(s.made[at].entities[k]) { w.despawn(s.made[at].entities[k]) } }
+            s.made[at].entities.truncate(on.len())
+        }
+        if i + 1 < j.built.sheets.len() { return false }
+    }
+    s.tidy_up(mut w, j)
+    s.parts = j.plan.parts.clone()
+    s.triangles = j.built.triangles
+    s.draws = j.built.draws
+    s.low = j.built.bounds.min
+    s.high = j.built.bounds.max
+    true
+}
+
+/// Entities for the moving parts. One that was there before stays where the world has put it, unless
+/// the description now says another place.
+priv fn Standing.stand(mut s: Standing, mut w: bxr.World, j: Job) {
+    let title = w.name(s.root)
+    let next: Vec<Moving> = []
+    let (mesh, material) = (w.mesh_of(s.root), w.material_of(s.root))
+    for t in j.built.stands {
+        let had: Option<Moving> = .None
+        for m in s.moving { if m.name == t.name && w.alive(m.e) { had = .Some(m.clone()) } }
+        let e = match had { .Some(m) => m.e, .None => child(mut w, mesh, material, s.root) }
+        let same = had is .Some(m) && m.pos == t.pos && m.rot == t.rot && m.scale == t.scale
+        if !same { w.set_pos(e, t.pos); w.set_rot(e, t.rot); w.set_scale(e, t.scale) }
+        if !title.is_empty() { w.set_name(e, "$title/${t.name}") }
+        next.push(Moving { name: t.name.clone(), part: j.plan.parts[j.plan.movers[t.mover.to_u64()].part.to_u64()].clone(), e, pos: t.pos, rot: t.rot, scale: t.scale })
+    }
+    // Those that are gone take what hangs on them along, after the meshes have found their new place.
+    for m in s.moving {
+        let stays = false
+        for n in next { if n.e == m.e { stays = true } }
+        if !stays { for i in 0..s.made.len() { for e in s.made[i].entities { if w.alive(e) && w.parent_of(e) == .Some(m.e) { w.despawn(e) } } }; if w.alive(m.e) { w.despawn(m.e) } }
+    }
+    s.moving = move next
+}
+
+/// Takes away meshes that the last build no longer has.
+priv fn Standing.tidy_up(mut s: Standing, mut w: bxr.World, j: Job) {
+    let keep: Vec<Made> = []
+    for m in s.made {
+        let stays = false
+        for sheet in j.built.sheets {
+            let part = if sheet.mover == NONE { "" } else { j.plan.parts[j.plan.movers[sheet.mover.to_u64()].part.to_u64()].clone() }
+            let look = if sheet.look == NONE { "shadow" } else { j.plan.looks[sheet.look.to_u64()].clone() }
+            if m.key.starts_with("$part|$look|") { stays = true }
+        }
+        if stays { keep.push(m.clone()) } else {
+            for e in m.entities { if w.alive(e) { w.despawn(e) } }
+            drop_mesh(mut w, m.mesh)
+        }
+    }
+    s.made = move keep
+}
+
+/// Takes everything but the root out of the world.
+pub fn Standing.leave(mut s: Standing, mut w: bxr.World) {
+    for m in s.made {
+        for e in m.entities { if w.alive(e) { w.despawn(e) } }
+        drop_mesh(mut w, m.mesh)
+    }
+    for m in s.moving { if w.alive(m.e) { w.despawn(m.e) } }
+    s.made.clear()
+    s.moving.clear()
+}
+
+/// True if an entity is one of those this model is made of, apart from its root.
+pub fn Standing.holds(s: Standing, e: bxr.Entity) -> bool {
+    for m in s.moving { if m.e == e { return true } }
+    for m in s.made { for x in m.entities { if x == e { return true } } }
+    false
+}
+
+/// The name of the part that a triangle of one of its entities belongs to.
+pub fn Standing.part_at(s: Standing, e: bxr.Entity, triangle: u64) -> str {
+    for m in s.made {
+        for x in m.entities {
+            if x != e { continue }
+            for p in m.spans { if triangle >= p.first.to_u64() && triangle < p.end.to_u64() && p.part.to_u64() < s.parts.len() { return s.parts[p.part.to_u64()].clone() } }
+        }
+    }
+    ""
+}
+
+/// Builds a model from its description and puts it into the world, all at once: for the `setup` of an
+/// experience. The text is what `world_edit` takes, of which `name`, `looks`, `define`, `parts` and
+/// `detail` count here. Moving parts are entities named after the model and the part, "car/left wheel".
+pub fn place(mut w: bxr.World, text: str, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, scale: f32 = 1.0) -> Standing {
+    let source = std.json.Value.parse(text) catch { std.json.Bad { .. } => { w.log("A model's description is not valid JSON."); std.json.Value.Null } }
+    let name = match source.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+    let e = root(mut w, name, at)
+    w.set_rot(e, turn)
+    w.set_scale(e, math.Vec3.splat(scale))
+    let j = Job.new(source, [])
+    j.run()
+    for p in j.plan.problems { w.log("${name}: $p") }
+    let s = Standing { root: e }
+    let i: u64 = 0
+    while !s.show(mut w, j, i) { i += 1 }
+    s
+}

@@ -1,0 +1,292 @@
+/// One skin over many limbs: they melt together where they meet, as flesh does. For creatures, people,
+/// trees, cushions, and anything else without edges.
+namespace bxr.model
+
+/// A piece of a limb, from one ball to the next.
+@derive(Copy)
+struct Bone { a: math.Vec3, ab: math.Vec3, ra: f32, dr: f32, per: f32, limb: u32 }
+
+/// A place in the work, which is spread over several calls because it is the slowest of all shapes.
+struct Skin {
+    bones: Vec<Bone>
+    blend: f32
+    cell: f32
+    low: math.Vec3
+    /// Nodes along each axis, a multiple of 8 plus 1.
+    nx: u64
+    ny: u64
+    nz: u64
+    field: Vec<f32>
+    /// Blocks of 8 cells a side that the surface passes through.
+    busy: Vec<u32>
+    /// Blocks looked at so far.
+    seen: u64
+    place: Vec<u32>
+    mesh: bxr.geo.Mesh
+    /// Vertices laid exactly onto the surface so far.
+    laid: u64
+    stage: u32
+    near: Vec<u32>
+}
+
+const SIDE: u64 = 8
+
+/// `limbs` are lines of balls. Each is one smooth limb.
+fn Skin.new(limbs: [Vec<Knot>], blend: f32, f: Fine) -> Skin {
+    let bones: Vec<Bone> = []
+    let lo = math.Vec3.splat(1.0e9)
+    let hi = math.Vec3.splat(-1.0e9)
+    let area: f32 = 0.0
+    let thin_one = std.f32.INFINITY
+    for l in 0..limbs.len() {
+        let limb = limbs[l]
+        let points: Vec<math.Vec3> = []
+        for k in limb { points.push(k.p) }
+        let each: u64 = if limb.len() > 2 { 8 } else { 1 }
+        let line = if each == 1 { points.clone() } else { smooth_path(points, false, each) }
+        let sizes: Vec<math.Vec3> = []
+        for i in 0..limb.len() { sizes.push(math.Vec3.new(i.to_f32(), limb[i].w, UNSAID)) }
+        let r = Line.new(sizes)
+        let rows: Vec<f32> = []
+        for i in 0..line.len() { for v in [line[i].x, line[i].y, line[i].z, r.value(i.to_f32() / each.to_f32())] { rows.push(v) } }
+        let keep: Vec<u32> = if line.len() == 1 { Vec.filled(1, 0u32) } else { thin(rows, 4, f.tol * 3.0, 1000.0) }
+        let before: Option<Knot> = .None
+        for at in keep {
+            let i = at.to_u64() * 4
+            let k = Knot { p: math.Vec3.new(rows[i], rows[i + 1], rows[i + 2]), w: rows[i + 3], h: rows[i + 3] }
+            lo = lo.min(k.p.sub(math.Vec3.splat(k.w)))
+            hi = hi.max(k.p.add(math.Vec3.splat(k.w)))
+            thin_one = std.f32.min(thin_one, std.f32.max(k.w, 0.001))
+            let from = before ?? k
+            if before is .Some(_) || keep.len() == 1 {
+                let ab = k.p.sub(from.p)
+                bones.push(Bone { a: from.p, ab, ra: from.w, dr: k.w - from.w, per: 1.0 / std.f32.max(ab.length_sq(), 1.0e-12), limb: l.to_u32() })
+                area += std.f32.PI * (from.w + k.w) * (ab.length() + from.w)
+            }
+            before = .Some(k)
+        }
+    }
+    // Small enough for the bends of the thinner limbs, and never too many.
+    let cell = std.f32.sqrt(8.0 * std.f32.max(thin_one, f.tol * 8.0) * f.tol)
+    cell = std.f32.max(cell, std.f32.sqrt(area * 2.0 / 26000.0))
+    let pad = math.Vec3.splat(cell * 2.0 + blend * 0.3)
+    let low = lo.sub(pad)
+    let size = hi.add(pad).sub(low)
+    while size.x * size.y * size.z / (cell * cell * cell) > 1500000.0 { cell *= 1.15 }
+    Skin { bones, blend, cell, low, nx: 0, ny: 0, nz: 0, field: [], busy: [], seen: 0, place: [], mesh: bxr.geo.Mesh.new(), laid: 0, stage: 0, near: [] }
+}
+
+/// Distance to the skin, from the bones in `near`. Each limb is one shape, and then limbs melt together.
+fn melt(bones: [Bone], near: [u32], blend: f32, p: math.Vec3) -> f32 {
+    let all = std.f32.INFINITY
+    let one = std.f32.INFINITY
+    let limb: u32 = NONE
+    for k in near {
+        let b = bones[k.to_u64()]
+        if b.limb != limb {
+            if limb != NONE { all = join(all, one, blend) }
+            limb = b.limb
+            one = std.f32.INFINITY
+        }
+        let x = p.x - b.a.x
+        let y = p.y - b.a.y
+        let z = p.z - b.a.z
+        let t = (x * b.ab.x + y * b.ab.y + z * b.ab.z) * b.per
+        t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        let dx = x - b.ab.x * t
+        let dy = y - b.ab.y * t
+        let dz = z - b.ab.z * t
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz) - b.ra - b.dr * t
+        if d < one { one = d }
+    }
+    join(all, one, blend)
+}
+
+/// The smaller of two distances, rounded where they are nearly the same.
+@inline(always)
+fn join(a: f32, b: f32, k: f32) -> f32 {
+    let h = k - (a - b).abs()
+    let least = if a < b { a } else { b }
+    if h > 0.0 { least - h * h / (4.0 * k) } else { least }
+}
+
+fn Skin.node(s: Skin, x: u64, y: u64, z: u64) -> u64 { x + s.nx * (y + s.ny * z) }
+
+/// Does a share of the work. True when it is done.
+fn Skin.step(mut s: Skin) -> bool {
+    if s.stage == 0 { s.lay_out(); s.stage = 1; return false }
+    if s.stage == 1 {
+        if s.measure(24) { s.stage = 2 }
+        return false
+    }
+    if s.stage == 2 {
+        s.net()
+        s.stage = 3
+        return false
+    }
+    s.lay_on(1500)
+}
+
+priv fn Skin.lay_out(mut s: Skin) {
+    let hi = math.Vec3.splat(-1.0e9)
+    for b in s.bones {
+        let r = std.f32.max(b.ra, b.ra + b.dr) + s.cell * 2.0 + s.blend * 0.3
+        hi = hi.max(b.a.add(math.Vec3.splat(r))).max(b.a.add(b.ab).add(math.Vec3.splat(r)))
+    }
+    let size = hi.sub(s.low)
+    let block = s.cell * SIDE.to_f32()
+    s.nx = std.num.max(whole(size.x / block), 1) * SIDE + 1
+    s.ny = std.num.max(whole(size.y / block), 1) * SIDE + 1
+    s.nz = std.num.max(whole(size.z / block), 1) * SIDE + 1
+    s.field = Vec.filled(s.nx * s.ny * s.nz, 1.0)
+}
+
+/// Works out the distances in `count` blocks. True when that was the last.
+priv fn Skin.measure(mut s: Skin, count: u64) -> bool {
+    let bx = (s.nx - 1) / SIDE
+    let by = (s.ny - 1) / SIDE
+    let bz = (s.nz - 1) / SIDE
+    let block = s.cell * SIDE.to_f32()
+    let around = block * 0.8661
+    let left = count
+    while left > 0 {
+        if s.seen >= bx * by * bz { return true }
+        let i = s.seen
+        s.seen += 1
+        let x = i % bx
+        let y = i / bx % by
+        let z = i / bx / by
+        let mid = s.low.add(math.Vec3.new(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5).scale(block))
+        s.near.clear()
+        let close = std.f32.INFINITY
+        for k in 0..s.bones.len() {
+            let b = s.bones[k]
+            let w = mid.sub(b.a)
+            let t = std.f32.clamp(w.dot(b.ab) * b.per, 0.0, 1.0)
+            let d = w.sub(b.ab.scale(t)).length() - b.ra - b.dr * t
+            if d < close { close = d }
+        }
+        let reach = close + 2.0 * around + s.blend * 2.0
+        for k in 0..s.bones.len() {
+            let b = s.bones[k]
+            let w = mid.sub(b.a)
+            let t = std.f32.clamp(w.dot(b.ab) * b.per, 0.0, 1.0)
+            if w.sub(b.ab.scale(t)).length() - b.ra - b.dr * t <= reach { s.near.push(k.to_u32()) }
+        }
+        let d = melt(s.bones, s.near, s.blend, mid)
+        let far = d.abs() > around * 1.3 + s.blend
+        if !far { s.busy.push(i.to_u32()); left -= 1 }
+        // Its last nodes belong to the next block too, which finds the same for them.
+        for dz in 0..=SIDE {
+            for dy in 0..=SIDE {
+                let row = s.node(x * SIDE, y * SIDE + dy, z * SIDE + dz)
+                if far { for dx in 0..=SIDE { if s.field[row + dx] == 1.0 { s.field[row + dx] = d } }; continue }
+                let at = s.low.add(math.Vec3.new((x * SIDE).to_f32(), (y * SIDE + dy).to_f32(), (z * SIDE + dz).to_f32()).scale(s.cell))
+                for dx in 0..=SIDE {
+                    s.field[row + dx] = melt(s.bones, s.near, s.blend, at)
+                    at.x += s.cell
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Puts a point in every cell the surface passes through, and joins those of neighbouring cells.
+priv fn Skin.net(mut s: Skin) {
+    let bx = (s.nx - 1) / SIDE
+    let by = (s.ny - 1) / SIDE
+    s.place = Vec.filled(s.field.len(), NONE)
+    let (sx, sy) = (s.nx, s.nx * s.ny)
+    let step: [u64; 8] = [0u64, 1, sx, sx + 1, sy, sy + 1, sy + sx, sy + sx + 1]
+    for b in s.busy {
+        let i = b.to_u64()
+        let ox = i % bx * SIDE
+        let oy = i / bx % by * SIDE
+        let oz = i / bx / by * SIDE
+        for z in oz..oz + SIDE { for y in oy..oy + SIDE { for x in ox..ox + SIDE {
+            let at = s.node(x, y, z)
+            let v: [f32; 8] = [0.0; 8]
+            let n: u64 = 0
+            for k in 0..8u64 { v[k] = s.field[at + step[k]]; if v[k] < 0.0 { n += 1 } }
+            if n == 0 || n == 8 { continue }
+            let sum = math.Vec3.ZERO
+            let hits: f32 = 0.0
+            for k in 0..8u64 {
+                for axis in 0..3u64 {
+                    let bit = 1u64 << axis
+                    if (k & bit) != 0 { continue }
+                    let a = v[k]
+                    let c = v[k | bit]
+                    if (a < 0.0) == (c < 0.0) { continue }
+                    let t = a / (a - c)
+                    let p = math.Vec3.new((k & 1).to_f32(), (k >> 1 & 1).to_f32(), (k >> 2 & 1).to_f32())
+                    if axis == 0 { p.x = t } else if axis == 1 { p.y = t } else { p.z = t }
+                    sum = sum.add(p)
+                    hits += 1.0
+                }
+            }
+            let p = s.low.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).add(sum.scale(1.0 / hits)).scale(s.cell))
+            s.place[at] = s.mesh.vertex(p, math.Vec3.Y, 1.0, 0.0)
+        } } }
+    }
+    for b in s.busy {
+        let i = b.to_u64()
+        let ox = i % bx * SIDE
+        let oy = i / bx % by * SIDE
+        let oz = i / bx / by * SIDE
+        for z in oz..oz + SIDE { for y in oy..oy + SIDE { for x in ox..ox + SIDE {
+            let at = s.node(x, y, z)
+            let a = s.field[at] < 0.0
+            if x > 0 && y > 0 && z > 0 {
+                if a != (s.field[at + 1] < 0.0) { s.quad(at, sx, sy, a) }
+                if a != (s.field[at + sx] < 0.0) { s.quad(at, sy, 1, a) }
+                if a != (s.field[at + sy] < 0.0) { s.quad(at, 1, sx, a) }
+            }
+        } } }
+    }
+}
+
+/// The four cells around an edge of the grid.
+priv fn Skin.quad(mut s: Skin, at: u64, u: u64, v: u64, inside_first: bool) {
+    let a = s.place[at - u - v]
+    let b = s.place[at - v]
+    let c = s.place[at]
+    let d = s.place[at - u]
+    if a == NONE || b == NONE || c == NONE || d == NONE { return }
+    if inside_first { s.mesh.triangle(a, b, c); s.mesh.triangle(a, c, d) } else { s.mesh.triangle(a, c, b); s.mesh.triangle(a, d, c) }
+}
+
+/// Moves points exactly onto the surface and finds which way it faces there.
+priv fn Skin.lay_on(mut s: Skin, count: u64) -> bool {
+    let n = s.mesh.vertex_count()
+    let end = std.num.min(s.laid + count, n)
+    let h = s.cell * 0.15
+    for i in s.laid..end {
+        let p = s.mesh.position(i)
+        s.near.clear()
+        let close = std.f32.INFINITY
+        for b in s.bones { let d = bone_far(b, p); if d < close { close = d } }
+        for k in 0..s.bones.len() { if bone_far(s.bones[k], p) <= close + s.blend * 2.0 + s.cell { s.near.push(k.to_u32()) } }
+        let g = math.Vec3.ZERO
+        for _ in 0..2u64 {
+            let d = melt(s.bones, s.near, s.blend, p)
+            g = math.Vec3.new(
+                melt(s.bones, s.near, s.blend, math.Vec3.new(p.x + h, p.y, p.z)) - melt(s.bones, s.near, s.blend, math.Vec3.new(p.x - h, p.y, p.z)),
+                melt(s.bones, s.near, s.blend, math.Vec3.new(p.x, p.y + h, p.z)) - melt(s.bones, s.near, s.blend, math.Vec3.new(p.x, p.y - h, p.z)),
+                melt(s.bones, s.near, s.blend, math.Vec3.new(p.x, p.y, p.z + h)) - melt(s.bones, s.near, s.blend, math.Vec3.new(p.x, p.y, p.z - h)),
+            ).normalize_or_zero()
+            p = p.sub(g.scale(std.f32.clamp(d, -s.cell * 0.5, s.cell * 0.5)))
+        }
+        s.mesh.set_position(i, p)
+        s.mesh.set_normal(i, if g == math.Vec3.ZERO { math.Vec3.Y } else { g })
+    }
+    s.laid = end
+    end == n
+}
+
+priv fn bone_far(b: Bone, p: math.Vec3) -> f32 {
+    let w = p.sub(b.a)
+    let t = std.f32.clamp(w.dot(b.ab) * b.per, 0.0, 1.0)
+    w.sub(b.ab.scale(t)).length() - b.ra - b.dr * t
+}

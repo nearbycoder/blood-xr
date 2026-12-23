@@ -10,7 +10,10 @@ import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
 const SILENCE = 12_000;
-const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools']);
+// Of a frame, for making models. At 90 Hz a frame has 11.
+const BUILD_MS = 3;
+const building = (reply) => reply.building || reply.results?.some((r) => r.building);
+const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];
@@ -174,13 +177,27 @@ export class Client extends EventTarget {
     if (this.stopped) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
     const edits = [].concat(request).some((r) => !READS.has(r?.op));
     if (edits) this.#reloader.mark();
-    const reply = this.#run(request);
+    let reply = this.#run(request);
+    if (reply.ok && building(reply)) reply = await this.#build(request, reply);
     if (edits && reply.ok) this.#changed(request, reply);
     if (!edits || !reply.ok) return { reply };
     // Give the experience two frames to write over the edit, then see whether it did.
     if (!(await this.#frames(2))) return { reply };
     const { overwritten } = this.#run({ op: 'settled' });
     return overwritten?.length ? { reply, overwritten } : { reply };
+  }
+
+  /**
+   * Waits for a model. `#make` makes it, a little after each frame, and the world shows each mesh as
+   * it is ready. The answer is about the finished model.
+   */
+  async #build(request, reply) {
+    let built;
+    // A page that isn't drawing has nothing to keep smooth.
+    do built = this.#run({ op: 'work', steps: (await this.#frames(1)) ? 1 : 100 }); while (built.building && !this.stopped);
+    // In a batch, or after an undo, the reply says more than the last model does.
+    if (Array.isArray(request)) return { ...reply, built };
+    return reply.undone || reply.redone ? { ...reply, building: undefined } : built;
   }
 
   #run(request) {
@@ -290,10 +307,17 @@ export class Client extends EventTarget {
     }
     this.#companion.drawn(now, this.#mode);
     if (this.#shots.length) this.#shoot();
+    if (this.#app.x.out[abi.OUT_BUILDING]) this.#make();
     if (this.#afterFrames.length) {
       for (const w of this.#afterFrames) if (--w.n <= 0) w.done();
       this.#afterFrames = this.#afterFrames.filter((w) => w.n > 0);
     }
+  }
+
+  /** Goes on with a model. */
+  #make() {
+    const from = performance.now();
+    try { while (this.#run({ op: 'work' }).building && performance.now() - from < BUILD_MS); } catch { /* it is told */ }
   }
 
   // ── What the person sees ──

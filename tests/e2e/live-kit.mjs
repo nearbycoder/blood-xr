@@ -13,7 +13,7 @@ const iwer = readFileSync(join(root, 'node_modules/iwer/build/iwer.min.js'), 'ut
 
 export function copyRepo() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'bxr-live-')));
-  for (const part of ['engine', 'demos', 'host', 'tools', 'assets', 'package.json', 'package.lock', 'workspace.blood']) {
+  for (const part of ['engine', 'demos', 'host', 'tools', 'assets', 'package.json', 'package.lock', 'workspace.blood', 'docs/MODELS.md']) {
     cpSync(join(root, part), join(dir, part), { recursive: true });
   }
   mkdirSync(join(dir, 'home'));
