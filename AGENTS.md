@@ -64,6 +64,8 @@ prints a package's signatures.
 - Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
 - Move the player with `bxr.interact.Locomotion.step`, which knows hands, controllers and keys. Setting
   `w.rig` takes effect from the next frame.
+- Handles, mesh numbers and material numbers shift when code makes one more thing. To know a thing in another
+  build or on another visit, use `engine/live/same.blood`, never its slot.
 - `math.Quat.mul_vec3` normalises every time. In a hot loop, cache a `Mat3`.
 - `Vec3` maths doesn't turn into vector code by itself. Write hot loops with `simd<f32, 4>`.
 - `Vec.reserve(n)` reserves `n` beyond the current length. Reserve when things are added, so that

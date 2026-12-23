@@ -13,7 +13,8 @@ const page = (path) => readFileSync(join(SITE, path, 'index.html'), 'utf8');
 before(async () => {
   mkdirSync('dist/shots', { recursive: true });
   await assemble();
-});
+  // Twenty builds take longer than a test may on a busy computer.
+}, { timeout: 240_000 });
 
 test('every link, picture and script on the site leads somewhere', () => {
   const missing = [];

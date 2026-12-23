@@ -1,0 +1,258 @@
+/// Which thing in one start of a world is which in another.
+///
+/// Handles, mesh numbers and material numbers are given out in order, so one more thing spawned early
+/// shifts all that come after it. Going by them once hid letters on signs that nobody had touched. So
+/// each thing is known by what it was when the code had just set it up, and by how many others were just
+/// like it then. When that leaves a doubt the answer is that nobody knows, and the code's values stand.
+///
+/// A rebuild has both starts to compare, so there the order may help after all: see [`pair_up`].
+namespace bxr.live
+
+/// Every hash here goes through the page as JSON, which holds whole numbers up to 53 bits.
+const HASH_BITS: u64 = 0xffff_ffff_ffff
+
+/// What a mesh or a material is: its name, or else its contents. `nth` of `of` that are the same.
+@derive(Copy)
+struct Mark { key: u64, nth: u64, of: u64 }
+
+/// What a thing was at the start. Each level is less strict than the one before.
+@derive(Copy)
+struct Print {
+    /// Everything about it. It is the `nth` of `of` such things.
+    whole: u64
+    nth: u64
+    of: u64
+    /// Its place and its mesh, and how many share both. It may have been given other colours.
+    spot: u64
+    spots: u64
+    /// Its name; or, without one, its mesh and material. It may have been moved.
+    kind: u64
+    kinds: u64
+    /// Which of its kind it is. Only [`pair_up`] goes by that.
+    kth: u64
+}
+
+/// The things of one start, to look others up in.
+struct Known {
+    e: Vec<bxr.Entity> = []
+    prints: Vec<Print> = []
+    /// The first with each hash, as a place in the lists.
+    whole: Map<u64, u64> = Map.new()
+    spot: Map<u64, u64> = Map.new()
+    kind: Map<u64, u64> = Map.new()
+    /// The next with the same `whole`, or `NOWHERE`.
+    next: Vec<u64> = []
+    /// The next of the same kind, or `NOWHERE`.
+    kin: Vec<u64> = []
+}
+
+@overflow(wrap)
+fn stir(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 29)
+}
+
+fn stir_text(h: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let out = stir(h, bytes.len)
+    for i in 0..bytes.len { out = stir(out, bytes[i].to_u64()) }
+    out
+}
+
+/// Zero has a sign that nobody can see.
+fn stir_real(h: u64, v: f32) -> u64 { stir(h, if v == 0.0 { 0 } else { v.to_bits().to_u64() }) }
+
+fn stir3(h: u64, v: math.Vec3) -> u64 { stir_real(stir_real(stir_real(h, v.x), v.y), v.z) }
+
+// ── Meshes and materials ───────────────────────────────────────────────────────────────────────
+
+/// A mesh without a name is known by its size, which is enough to tell apart those that a world makes.
+fn mesh_key(w: bxr.World, id: bxr.MeshId) -> u64 {
+    let name = w.mesh_name(id)
+    if !name.is_empty() { return stir_text(1, name) & HASH_BITS }
+    let n: [u32; 3] = [0; 3]
+    w.mesh_info(id.raw, mut n)
+    let (lo, hi) = w.mesh_bounds(id)
+    stir3(stir3(stir(stir(2, n[0].to_u64()), n[1].to_u64()), lo), hi) & HASH_BITS
+}
+
+fn mesh_keys(w: bxr.World) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for i in 0..w.mesh_count() { keys.push(mesh_key(w, bxr.MeshId { raw: i.to_u32() })) }
+    keys
+}
+
+fn material_keys(w: bxr.World) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for i in 0..w.material_count() {
+        let id = bxr.MaterialId { raw: i.to_u32() }
+        let name = w.material_name(id)
+        if !name.is_empty() { keys.push(stir_text(3, name) & HASH_BITS); continue }
+        let m = w.material_at(id)
+        let h = stir(stir(stir(stir(4, m.shade.to_u64()), m.flags.to_u64()), m.texture.to_u64()), m.layer.to_u64())
+        h = stir_real(stir_real(stir_real(h, m.roughness), m.metallic), m.opacity)
+        h = stir3(stir3(h, m.color), m.emissive)
+        for v in [m.params.x, m.params.y, m.params.z, m.params.w] { h = stir_real(h, v) }
+        keys.push(h & HASH_BITS)
+    }
+    keys
+}
+
+fn marks(keys: [u64]) -> Vec<Mark> {
+    let seen: Map<u64, u64> = Map.new()
+    let out: Vec<Mark> = []
+    for i in 0..keys.len {
+        let nth = seen.lookup(keys[i]) ?? 0
+        seen.insert(keys[i], nth + 1)
+        out.push(Mark { key: keys[i], nth, of: 0 })
+    }
+    for m in mut out { m.of = seen.lookup(m.key) ?? 0 }
+    out
+}
+
+/// The place in `list` of what had `m` in another start.
+fn marked(list: [Mark], m: Mark) -> Option<u64> {
+    for i in 0..list.len { if list[i].key == m.key && list[i].nth == m.nth && list[i].of == m.of { return .Some(i) } }
+    .None
+}
+
+/// Where each of the `old` ones is in `new`. Those that can't be recognised keep their number if none came
+/// or went: as many as before, and every one that can be recognised has its old number.
+fn number_up(old: [u64], new: [u64]) -> Vec<Option<u64>> {
+    let was = marks(old)
+    let is_now = marks(new)
+    let to: Vec<Option<u64>> = []
+    let taken: Vec<bool> = Vec.filled(new.len, false)
+    let steady = old.len == new.len
+    for i in 0..old.len {
+        let at = marked(is_now, was[i])
+        if at is .Some(k) { taken[k] = true; if k != i { steady = false } }
+        to.push(at)
+    }
+    if steady { for i in 0..old.len { if to[i] is .None { if !taken[i] { to[i] = .Some(i) } } } }
+    to
+}
+
+// ── Things ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Where a thing stands: its position on what it hangs from, and where that stands. A name says where
+/// something is wherever that has moved to.
+fn stands(w: bxr.World, e: bxr.Entity) -> u64 {
+    let h = stir3(5, w.pos(e))
+    let up = w.parent_of(e)
+    for _ in 0..64u64 {
+        let .Some(p) = up else { break }
+        let name = w.name(p)
+        if !name.is_empty() { return stir_text(h, name) }
+        h = stir3(h, w.pos(p))
+        up = w.parent_of(p)
+    }
+    h
+}
+
+/// `meshes` and `materials` are the keys of the world's own.
+fn known(w: bxr.World, meshes: [u64], materials: [u64]) -> Known {
+    let k = Known {}
+    // How many share each hash, and the last one with the same `whole`.
+    let spots: Map<u64, u64> = Map.new()
+    let last: Map<u64, u64> = Map.new()
+    let last_kin: Map<u64, u64> = Map.new()
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let name = w.name(e)
+        let mesh = meshes[w.mesh_of(e).raw.to_u64()]
+        let material = materials[w.material_of(e).raw.to_u64()]
+        let spot = stir_text(stir(stands(w, e), mesh), name)
+        let q = w.rot(e)
+        let whole = stir3(stir(stir(spot, material), w.color(e).to_u64()), w.scale(e))
+        for v in [q.x, q.y, q.z, q.w, w.param(e)] { whole = stir_real(whole, v) }
+        whole = stir(whole, if w.shown(e) { 1 } else { 0 }) & HASH_BITS
+        let kind = (if name.is_empty() { stir(stir(6, mesh), material) } else { stir_text(7, name) }) & HASH_BITS
+        spot = spot & HASH_BITS
+
+        let at = k.e.len()
+        let nth: u64 = 0
+        match last.lookup(whole) {
+            .Some(before) => { nth = k.prints[before].nth + 1; k.next[before] = at }
+            .None => k.whole.insert(whole, at)
+        }
+        last.insert(whole, at)
+        if !k.spot.contains(spot) { k.spot.insert(spot, at) }
+        let kth: u64 = 0
+        match last_kin.lookup(kind) {
+            .Some(before) => { kth = k.prints[before].kth + 1; k.kin[before] = at }
+            .None => k.kind.insert(kind, at)
+        }
+        last_kin.insert(kind, at)
+        spots.insert(spot, (spots.lookup(spot) ?? 0) + 1)
+        k.e.push(e)
+        k.next.push(NOWHERE)
+        k.kin.push(NOWHERE)
+        k.prints.push(Print { whole, nth, of: 0, spot, spots: 0, kind, kinds: 0, kth })
+    }
+    for p in mut k.prints {
+        p.of = last.lookup(p.whole) ?? 0
+        p.kinds = last_kin.lookup(p.kind) ?? 0
+        p.spots = spots.lookup(p.spot) ?? 0
+    }
+    // These held the place of the last one, whose number says how many there are.
+    let numbers: Vec<(u64, u64)> = []
+    for p in k.prints { numbers.push((p.nth, p.kth)) }
+    for p in mut k.prints { p.of = numbers[p.of].0 + 1; p.kinds = numbers[p.kinds].1 + 1 }
+    k
+}
+
+/// The thing that `p` was in another start, if there is no doubt about it.
+fn Known.find(k: Known, p: Print) -> Option<bxr.Entity> { match k.place(p) { .Some(at) => .Some(k.e[at]), .None => .None } }
+
+/// The same, as a place in the lists.
+fn Known.place(k: Known, p: Print) -> Option<u64> {
+    if k.whole.lookup(p.whole) is .Some(first) {
+        // Among several that are the same, their order tells, as long as none came or went.
+        if k.prints[first].of == p.of {
+            let at = first
+            for _ in 0..p.nth { if at == NOWHERE { return .None }; at = k.next[at] }
+            return if at == NOWHERE { .None } else { .Some(at) }
+        }
+    }
+    if p.spots == 1 {
+        if k.spot.lookup(p.spot) is .Some(at) { if k.prints[at].spots == 1 { return .Some(at) } }
+    }
+    if p.kinds == 1 {
+        if k.kind.lookup(p.kind) is .Some(at) { if k.prints[at].kinds == 1 { return .Some(at) } }
+    }
+    .None
+}
+
+fn Known.kind_from(k: Known, first: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let at = first
+    while at != NOWHERE { all.push(at); at = k.kin[at] }
+    all
+}
+
+/// Where each thing of `old` is in `new`. Beyond what [`Known.find`] knows, the code may have moved a whole
+/// row of the same things. Then they are told by their order, if none came or went: as many as before, and
+/// every one that can be recognised is still where it was in the order.
+fn pair_up(old: Known, new: Known) -> Vec<Option<u64>> {
+    let to: Vec<Option<u64>> = []
+    let taken: Vec<bool> = Vec.filled(new.e.len(), false)
+    for p in old.prints {
+        let at = new.place(p)
+        if at is .Some(k) { taken[k] = true }
+        to.push(at)
+    }
+    for i in 0..old.prints.len() {
+        // Once for each kind, at its first.
+        if old.prints[i].kth != 0 || old.prints[i].kinds < 2 { continue }
+        let .Some(first) = new.kind.lookup(old.prints[i].kind) else { continue }
+        let was = old.kind_from(i)
+        let is_now = new.kind_from(first)
+        if was.len() != is_now.len() { continue }
+        let steady = true
+        for k in 0..was.len() { if to[was[k]] is .Some(at) { if at != is_now[k] { steady = false } } }
+        if !steady { continue }
+        for k in 0..was.len() { if to[was[k]] is .None { if !taken[is_now[k]] { to[was[k]] = .Some(is_now[k]) } } }
+    }
+    to
+}

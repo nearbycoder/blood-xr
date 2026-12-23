@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
+import { Experience } from '../../host/core.js';
 import { build } from '../../tools/build.mjs';
 import { open } from './browser.mjs';
 import { person } from './live-panel-kit.mjs';
@@ -258,7 +259,9 @@ test('nothing in storage, or missing from the server, stops a world from opening
     assert.deepEqual((await cube(page)).position, [0, 1.4, -2], text.slice(0, 60));
   }
   // Twice in a row the page went away while changes were being tried.
-  const good = { version: 1, things: [{ thing: { slot: 1, mesh: 'mesh:0', material: 'material:0', at: [0, 1.4, -2] }, set: { position: [0, 2, -2] }, was: { position: [0, 1.4, -2] } }] };
+  const other = await Experience.load(readFileSync(at('hello', 'edit.wasm')));
+  other.command(JSON.stringify({ op: 'set', entity: '1:2', position: [0, 2, -2] }));
+  const good = JSON.parse(other.command('{"op":"changes"}')).changes;
   await page.evaluate(([key, text]) => { localStorage.setItem(key, text); localStorage.setItem(`${key}#tries`, '1'); }, [key, JSON.stringify({ v: 1, code: '', changes: good })]);
   await again();
   assert.deepEqual((await cube(page)).position, [0, 2, -2]);

@@ -79,6 +79,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/ui` | `bxr.ui` | Text and panels in space |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
+| `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
@@ -90,8 +91,10 @@ other beyond that. The exception is `bxr.live`, whose panel is made with `bxr.ui
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
-every experience apart from its namespace line; `tools/live/publish.mjs` leaves out the part between
-`//+live` and `//-live`, which is most of the download. Exported symbols such as `bxr_frame` may repeat.
+every experience apart from its namespace line. Exported symbols such as `bxr_frame` may repeat. Marks in
+it make three builds of one world: a developer's has all of it; the one that can be changed by hand
+leaves out what is between `//+agent` and `//-agent`; and what visitors download first also leaves out
+what is between `//+live` and `//-live`, which is most of it.
 
 ## Getting about
 

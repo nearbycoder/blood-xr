@@ -7,7 +7,7 @@
 /// one is kept; where it did, the new code wins, because seeing that change is why it was rebuilt.
 namespace bxr.live
 
-const PACK_MAGIC: u32 = 0x4c58_4232
+const PACK_MAGIC: u32 = 0x4c58_4233
 
 /// The running world as bytes. `game` is what the experience's `@save` tool returned, or "".
 ///
@@ -60,7 +60,11 @@ fn bare(w: bxr.World, game: str) -> std.bytes.Bytes {
     b.push_bytes(world)
     for n in [w.rig.pos.x, w.rig.pos.y, w.rig.pos.z, w.rig.yaw] { b.push_u32_le(n.to_bits()) }
     b.push_u32_le(w.mesh_count().to_u32())
-    for i in 0..w.mesh_count() { push_text(mut b, w.mesh_name(bxr.MeshId { raw: i.to_u32() })) }
+    for i in 0..w.mesh_count() {
+        let id = bxr.MeshId { raw: i.to_u32() }
+        push_text(mut b, w.mesh_name(id))
+        b.push_u64_le(mesh_key(w, id))
+    }
     push_text(mut b, game)
     b
 }
@@ -92,7 +96,7 @@ fn pack_with(w: bxr.World, game: str, owned: [bxr.Entity], patches: [Patch], mad
     b.into_vec()
 }
 
-struct Unpacked { world: bxr.World, names: Vec<str>, game: str, meta: std.json.Value }
+struct Unpacked { world: bxr.World, names: Vec<str>, keys: Vec<u64>, game: str, meta: std.json.Value }
 
 fn unpack(bytes: [u8]) -> Option<Unpacked> {
     let r = std.bytes.Reader.new(bytes)
@@ -103,11 +107,15 @@ fn unpack(bytes: [u8]) -> Option<Unpacked> {
     for i in 0..4u64 { rig[i] = std.f32.from_bits(r.u32_le()?) }
     let meshes = r.u32_le()?.to_u64()
     let names: Vec<str> = []
+    let keys: Vec<u64> = []
     // Only ids matter here, so empty meshes stand in for the real ones.
     let world = bxr.World.new()
     for _ in 0..meshes {
-        names.push(take_text(mut r)?)
-        let _ = world.mesh(bxr.geo.Mesh.new())
+        let name = take_text(mut r)?
+        let id = world.mesh(bxr.geo.Mesh.new())
+        if !name.is_empty() { world.name_mesh(id, name) }
+        names.push(name)
+        keys.push(r.u64_le()?)
     }
     let game = take_text(mut r)?
     if !world.apply_snapshot(body) { return .None }
@@ -117,7 +125,7 @@ fn unpack(bytes: [u8]) -> Option<Unpacked> {
     let meta = if left == 0 { std.json.Value.Null } else {
         std.json.Value.parse_bytes(rest) catch { std.json.Bad { .. } => return .None }
     }
-    .Some(Unpacked { world, names, game, meta })
+    .Some(Unpacked { world, names, keys, game, meta })
 }
 
 fn take_text(mut r: std.bytes.Reader) -> Option<str> {
@@ -132,7 +140,20 @@ pub fn packed_game(pack: [u8]) -> str { match unpack(pack) { .Some(p) => p.game.
 /// Where the old world's meshes and materials are in the new one, by old id.
 struct Moves { meshes: Vec<Option<bxr.MeshId>>, materials: Vec<Option<bxr.MaterialId>> }
 
-struct Tally { kept: u64, code: u64, left: u64 }
+/// What the old code's start was, and where all of it is now. Changes that were written down there name
+/// things as they were there.
+struct Bridge {
+    was: Known
+    /// By the old world's slots.
+    to: Vec<Option<bxr.Entity>>
+    meshes: Vec<Mark>
+    materials: Vec<Mark>
+    moves: Moves
+}
+
+/// `lost` things of the old code are in doubt or gone. `shifted` handles of the old world now belong to
+/// something else.
+struct Tally { kept: u64, code: u64, left: u64, lost: u64, shifted: u64 }
 
 /// Brings what happened since `base` into `w`, a world the new code has just set up. Returns a
 /// report; on failure `w` is untouched.
@@ -141,12 +162,13 @@ pub fn Live.resume(mut l: Live, mut w: bxr.World, base: [u8], now: [u8]) -> Vec<
     let is_now = unpack(now)
     let .Some(b) = was else { return std.bytes.of_str(refusal("The old code's starting world can't be read.")) }
     let .Some(n) = is_now else { return std.bytes.of_str(refusal("The running world can't be read.")) }
-    let tally = l.carry(mut w, b.world, n)
+    let tally = l.carry(mut w, b, n)
     let again = Applied { done: 0, skipped: 0, newer: 0 }
     let added: Vec<Added> = []
     if n.meta.get_view("changes") is .Some(text) {
         let changes = std.json.Value.parse(text.as_str() ?? "") ?? std.json.Value.Null
         again = l.apply_all(mut w, changes, false, mut added)
+        l.bridge = .None
         // An agent may still use the ids it knew.
         for a in added {
             if item(n.meta, "owned", a.number) is .Some(id) { if read_id(id.as_str() ?? "") is .Some(old) { l.alias(old, a.e) } }
@@ -160,6 +182,11 @@ pub fn Live.resume(mut l: Live, mut w: bxr.World, base: [u8], now: [u8]) -> Vec<
     o.field_u64("live_entities_carried", added.len())
     o.field_u64("changes_kept", again.done)
     if again.newer > 0 { o.field_u64("changes_left_to_new_code", again.newer) }
+    if tally.lost > 0 { o.field_u64("not_matched", tally.lost) }
+    if tally.shifted > 0 {
+        o.field_u64("ids_shifted", tally.shifted)
+        o.field_str("ids", "Ids read before this rebuild may belong to other things now. Read them again before you use one.")
+    }
     if tally.left > 0 {
         o.field_u64("not_carried", tally.left)
         o.field_str("note", "The old code had spawned these while running, and the new code has no handle to them. Answer @save and @load in the experience's tool function to rebuild them.")
@@ -168,9 +195,23 @@ pub fn Live.resume(mut l: Live, mut w: bxr.World, base: [u8], now: [u8]) -> Vec<
     std.bytes.of_str(o.finish())
 }
 
-fn Live.carry(mut l: Live, mut w: bxr.World, base: bxr.World, n: Unpacked) -> Tally {
-    let t = Tally { kept: 0, code: 0, left: 0 }
-    let moves = map_ids(w, base, n)
+fn Live.carry(mut l: Live, mut w: bxr.World, b: Unpacked, n: Unpacked) -> Tally {
+    let t = Tally { kept: 0, code: 0, left: 0, lost: 0, shifted: 0 }
+    let base = b.world
+    let moves = map_ids(w, b, n)
+    let old_materials = material_keys(base)
+    let was = known(base, b.keys, old_materials)
+    let new_meshes = mesh_keys(w)
+    let new_materials = material_keys(w)
+    let here = known(w, new_meshes, new_materials)
+    // A material that the code gave another colour is still what these things are made of.
+    let meshes = b.keys.clone()
+    for i in 0..meshes.len() { if moves.meshes[i] is .Some(id) { meshes[i] = new_meshes[id.raw.to_u64()] } }
+    let materials = old_materials.clone()
+    for i in 0..materials.len() { if moves.materials[i] is .Some(id) { materials[i] = new_materials[id.raw.to_u64()] } }
+    let pairs = pair_up(known(base, meshes, materials), here)
+    let twins: Vec<Option<bxr.Entity>> = Vec.filled(base.slots(), Option<bxr.Entity>.None)
+    for i in 0..was.e.len() { if pairs[i] is .Some(at) { twins[was.e[i].slot.to_u64()] = .Some(here.e[at]) } }
     carry_materials(mut w, base, n.world, moves, mut t)
     carry_env(mut w, base.env, n.world.env, mut t)
     // The player stays where they had walked or teleported to.
@@ -189,9 +230,10 @@ fn Live.carry(mut l: Live, mut w: bxr.World, base: bxr.World, n: Unpacked) -> Ta
         let .Some(e) = n.world.entity_at(i) else { continue }
         if edits.contains(e) { continue }
         if !base.alive(e) { t.left += 1; continue }
-        to[i] = twin(w, base, e)
+        to[i] = twins[i]
+        if to[i] is .None { t.lost += 1 }
         // An agent may still use the id it knew.
-        if to[i] is .Some(now) { if now != e && !w.alive(e) { l.alias(e, now) } }
+        if to[i] != .Some(e) { if w.alive(e) { t.shifted += 1 } else if to[i] is .Some(now) { l.alias(e, now) } }
     }
     for i in 0..n.world.slots() {
         let .Some(e) = n.world.entity_at(i) else { continue }
@@ -199,16 +241,8 @@ fn Live.carry(mut l: Live, mut w: bxr.World, base: bxr.World, n: Unpacked) -> Ta
         let parent = moved_entity(to, n.world.parent_of(e))
         carry_entity(mut w, target, look(base, e), look(n.world, e), parent, to, moves, mut t)
     }
+    l.bridge = .Some(Bridge { was, to: twins, meshes: marks(b.keys), materials: marks(old_materials), moves })
     t
-}
-
-/// The entity in the new world that plays the part `e` played at the old code's start: the one
-/// with the same name, or else the one spawned in the same place in the order.
-fn twin(w: bxr.World, base: bxr.World, e: bxr.Entity) -> Option<bxr.Entity> {
-    let name = base.name(e)
-    if !name.is_empty() { return w.find(name) }
-    let t = w.entity_at(e.slot.to_u64())?
-    if w.name(t).is_empty() { .Some(t) } else { .None }
 }
 
 fn carry_entity(
@@ -254,14 +288,16 @@ fn moved_material(m: Moves, id: bxr.MaterialId) -> Option<bxr.MaterialId> {
     if id.raw.to_u64() < m.materials.len() { m.materials[id.raw.to_u64()] } else { .None }
 }
 
-/// Finds the code's meshes and materials by name, or by number when they have none.
-fn map_ids(w: bxr.World, base: bxr.World, n: Unpacked) -> Moves {
+/// Finds the code's meshes and materials by name, or by what they are when they have none.
+fn map_ids(w: bxr.World, b: Unpacked, n: Unpacked) -> Moves {
     let meshes: Vec<Option<bxr.MeshId>> = []
-    let from_code = w.mesh_count()
+    let old_meshes = number_up(b.keys, mesh_keys(w))
     for i in 0..n.names.len() {
         meshes.push(match w.find_mesh(n.names[i]) {
             .Some(id) => .Some(id)
-            .None => if i < from_code && i < base.mesh_count() && n.names[i].is_empty() { .Some(bxr.MeshId { raw: i.to_u32() }) } else { .None }
+            .None => if i < old_meshes.len() && n.names[i].is_empty() {
+                match old_meshes[i] { .Some(at) => .Some(bxr.MeshId { raw: at.to_u32() }), .None => .None }
+            } else { .None }
         })
     }
     let made: Vec<u64> = []
@@ -269,17 +305,18 @@ fn map_ids(w: bxr.World, base: bxr.World, n: Unpacked) -> Moves {
         for i in 0..list.len() { if list.at_view(i) is .Some(k) { if k.as_u64() is .Some(id) { made.push(id) } } }
     }
     let materials: Vec<Option<bxr.MaterialId>> = []
-    let code_materials = w.material_count()
+    let old_materials = number_up(material_keys(b.world), material_keys(w))
     for i in 0..n.world.material_count() {
-        let id = bxr.MaterialId { raw: i.to_u32() }
-        let name = n.world.material_name(id)
+        let name = n.world.material_name(bxr.MaterialId { raw: i.to_u32() })
         if made.contains(i) {
             materials.push(.None)
             continue
         }
         materials.push(match w.find_material(name) {
             .Some(same) => .Some(same)
-            .None => if i < code_materials && name.is_empty() { .Some(id) } else { .None }
+            .None => if i < old_materials.len() && name.is_empty() {
+                match old_materials[i] { .Some(at) => .Some(bxr.MaterialId { raw: at.to_u32() }), .None => .None }
+            } else { .None }
         })
     }
     Moves { meshes, materials }

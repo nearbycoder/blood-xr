@@ -9,8 +9,6 @@ const SAVED_VERSION: u64 = 1
 /// More than anybody changes by hand. The page has a limit in bytes as well.
 const MAX_SAVED: u64 = 1000
 
-const AT_START: f32 = 0.01
-
 // ── Writing ────────────────────────────────────────────────────────────────────────────────────
 
 /// Five decimals: a hundredth of a millimetre, and a turn of a thousandth of a degree.
@@ -34,8 +32,23 @@ fn put_fine4(mut o: std.json.Writer, name: str, q: math.Quat) {
     o.end_array()
 }
 
-/// How the next visit finds a thing: by name, or else by its place in the order things were made, and
-/// what it was and where. A thing that edits added is known by its number.
+/// Meshes and materials without a name are numbered in the order the code makes them, which says nothing
+/// about the next visit. So what they are goes with the number.
+fn label_with(marks: [Mark], label: str, named: bool, i: u64) -> str {
+    if named || i >= marks.len { return label.clone() }
+    "$label ${marks[i].key}.${marks[i].nth}.${marks[i].of}"
+}
+
+fn Live.mesh_ref(l: Live, w: bxr.World, id: bxr.MeshId) -> str {
+    label_with(l.mesh_marks, mesh_label(w, id), !w.mesh_name(id).is_empty(), id.raw.to_u64())
+}
+
+fn Live.material_ref(l: Live, w: bxr.World, id: bxr.MaterialId) -> str {
+    label_with(l.material_marks, material_label(w, id), !w.material_name(id).is_empty(), id.raw.to_u64())
+}
+
+/// How the next visit finds a thing: by name, or else by what it was at the start. A thing that edits
+/// added is known by its number.
 fn Live.put_ref(l: Live, mut o: std.json.Writer, w: bxr.World, e: bxr.Entity) -> bool {
     o.begin_object()
     let found = false
@@ -52,11 +65,19 @@ fn Live.put_ref(l: Live, mut o: std.json.Writer, w: bxr.World, e: bxr.Entity) ->
 
 fn Live.put_start(l: Live, mut o: std.json.Writer, w: bxr.World, i: u64) {
     let s = l.starts[i].look.clone()
-    if !s.name.is_empty() { o.field_str("name", s.name); return }
-    o.field_u64("slot", i)
+    let p = l.known.prints[i]
+    if !s.name.is_empty() {
+        o.field_str("name", s.name)
+        if p.kinds == 1 { return }
+    }
+    // The first three are for people and agents to read; `is` is what finds it.
     o.field_str("mesh", mesh_label(w, s.mesh))
     o.field_str("material", material_label(w, s.material))
     put_fine3(mut o, "at", s.pos)
+    o.key("is")
+    o.begin_array()
+    for n in [p.whole, p.nth, p.of, p.spot, p.spots, p.kind, p.kinds] { o.u64(n) }
+    o.end_array()
 }
 
 fn Live.put_look(l: Live, mut o: std.json.Writer, w: bxr.World, k: Look, mask: u32) {
@@ -66,8 +87,8 @@ fn Live.put_look(l: Live, mut o: std.json.Writer, w: bxr.World, k: Look, mask: u
     if (mask & COLOR) != 0 { o.field_u64("tint", k.color.to_u64()) }
     if (mask & PARAM) != 0 { o.key("param"); put_fine(mut o, k.param) }
     if (mask & SHOWN) != 0 { o.field_bool("shown", k.shown) }
-    if (mask & MESH) != 0 { o.field_str("mesh", mesh_label(w, k.mesh)) }
-    if (mask & MATERIAL) != 0 { o.field_str("material", material_label(w, k.material)) }
+    if (mask & MESH) != 0 { o.field_str("mesh", l.mesh_ref(w, k.mesh)) }
+    if (mask & MATERIAL) != 0 { o.field_str("material", l.material_ref(w, k.material)) }
     if (mask & NAME) != 0 { o.field_str("name", k.name) }
     if (mask & PARENT) != 0 {
         o.key("parent")
@@ -205,7 +226,7 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
     o.begin_array()
     for c in l.changed {
         o.begin_object()
-        o.field_str("material", material_label(w, c.id))
+        o.field_str("material", l.material_ref(w, c.id))
         o.key("set")
         o.begin_object()
         put_material_fields(mut o, c.want, c.mask)
@@ -275,42 +296,68 @@ fn whole_in(v: std.json.Value, what: str, most: u64) -> u32 fails { Fault } {
 
 struct Added { number: u64, e: bxr.Entity }
 
-/// Finds what a saved item is about. A thing without a name is the one in the same place in the order,
-/// if it is still what it was; else whatever looks the same and stood in the same spot.
+/// Finds what a saved item is about, or nothing if there is any doubt.
 fn Live.thing(l: Live, w: bxr.World, v: std.json.Value, added: [Added]) -> Option<bxr.Entity> {
     if v.get_view("added") is .Some(n) {
         let number = n.as_u64()?
         for a in added { if a.number == number { return .Some(a.e) } }
         return .None
     }
-    if v.get_view("name") is .Some(n) {
-        let name = n.as_str()?
-        for s in l.starts { if s.look.name == name { return .Some(s.e) } }
-        return .None
+    if v.get_view("is") is .Some(list) {
+        let n: [u64; 7] = [0; 7]
+        if list.len() != 7 { return .None }
+        for i in 0..7u64 { n[i] = list.at_view(i)?.as_u64()? }
+        // More than any world holds, and it is counted to.
+        if n[1] >= l.starts.len() { return .None }
+        let p = Print { whole: n[0], nth: n[1], of: n[2], spot: n[3], spots: n[4], kind: n[5], kinds: n[6], kth: 0 }
+        if l.bridge is .Some(b) { if b.was.find(p) is .Some(old) { return b.to[old.slot.to_u64()] } }
+        return l.known.find(p)
     }
-    let mesh = v.get_view("mesh")?.as_str()?
-    let material = v.get_view("material")?.as_str()?
-    let slot = v.get_view("slot")?.as_u64()?
-    let at = try { vec3(v.get_view("at")?, "at")? } catch { Fault { .. } => return .None }
-    let near: Option<bxr.Entity> = .None
-    let best = AT_START
-    for i in 0..l.starts.len() {
-        let away = l.starts[i].look.pos.distance(at)
-        // Its own place in the order wins a draw between things that stand in one spot.
-        if away > best || (away == best && near is .Some(_) && i != slot) { continue }
-        if !l.starts[i].look.name.is_empty() { continue }
-        if mesh_label(w, l.starts[i].look.mesh) != mesh || material_label(w, l.starts[i].look.material) != material { continue }
-        best = away
-        near = .Some(l.starts[i].e)
+    let name = v.get_view("name")?.as_str()?
+    let found: Option<bxr.Entity> = .None
+    for s in l.starts {
+        if s.look.name != name { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(s.e)
     }
-    if near is .Some(_) { return near }
-    if slot >= l.starts.len() || !l.starts[slot].look.name.is_empty() { return .None }
-    if mesh_label(w, l.starts[slot].look.mesh) != mesh || material_label(w, l.starts[slot].look.material) != material { return .None }
-    .Some(l.starts[slot].e)
+    found
+}
+
+/// Reads what [`label_with`] wrote. A number alone is no answer here, unlike in a request.
+fn from_label(marks: [Mark], label: str, prefix: str) -> Option<u64> {
+    if !label.starts_with(prefix) { return .None }
+    let gap = label.find(" ") catch { std.NotFound { .. } => return .None }
+    let parts = label[gap + 1..label.len()].clone().split(".")
+    if parts.len() != 3 { return .None }
+    let n: [u64; 3] = [0; 3]
+    for i in 0..3u64 { n[i] = numbered(parts[i], "")? }
+    marked(marks, Mark { key: n[0], nth: n[1], of: n[2] })
+}
+
+fn Live.saved_mesh(l: Live, w: bxr.World, label: str) -> bxr.MeshId fails { Fault } {
+    if w.find_mesh(label) is .Some(id) { return id }
+    if l.bridge is .Some(b) { if from_label(b.meshes, label, "mesh:") is .Some(i) { if b.moves.meshes[i] is .Some(id) { return id } } }
+    let i = from_label(l.mesh_marks, label, "mesh:") ?? fail Fault { text: "that mesh is gone" }
+    bxr.MeshId { raw: i.to_u32() }
+}
+
+fn Live.has_mesh(l: Live, w: bxr.World, label: str) -> bool { try { let _ = l.saved_mesh(w, label)?; true } catch { Fault { .. } => false } }
+fn Live.has_material(l: Live, w: bxr.World, label: str) -> bool { try { let _ = l.saved_material(w, label)?; true } catch { Fault { .. } => false } }
+
+fn Live.saved_material(l: Live, w: bxr.World, label: str) -> bxr.MaterialId fails { Fault } {
+    if w.find_material(label) is .Some(id) { return id }
+    if l.bridge is .Some(b) { if from_label(b.materials, label, "material:") is .Some(i) { if b.moves.materials[i] is .Some(id) { return id } } }
+    let i = from_label(l.material_marks, label, "material:") ?? fail Fault { text: "that material is gone" }
+    bxr.MaterialId { raw: i.to_u32() }
 }
 
 /// Reads the fields of a look over `from`. Returns which were there.
-fn Live.read_look(mut l: Live, mut w: bxr.World, v: std.json.Value, mut to: Look, added: [Added]) -> u32 fails { Fault } {
+///
+/// `past` is for what the code had. A mesh or a material without a name that isn't there any more may just
+/// have been given another size or colour, so then that field is left out.
+fn Live.read_look(
+    mut l: Live, mut w: bxr.World, v: std.json.Value, mut to: Look, added: [Added], past: bool = false,
+) -> u32 fails { Fault } {
     let mask: u32 = 0
     if v.get_view("position") is .Some(p) { to.pos = vec3(p, "position")?; mask = mask | POS }
     if v.get_view("rotation") is .Some(q) { to.rot = numbers4(q)?; mask = mask | ROT }
@@ -320,10 +367,15 @@ fn Live.read_look(mut l: Live, mut w: bxr.World, v: std.json.Value, mut to: Look
     if v.get_view("shown") is .Some(b) { to.shown = flag(b, "shown")?; mask = mask | SHOWN }
     if v.get_view("mesh") is .Some(m) {
         let label = words(m, "mesh")?
-        to.mesh = if label.starts_with("shape ") { l.shape(mut w, label[6..label.len()].clone())? } else { find_mesh(w, m)? }
-        mask = mask | MESH
+        if !past || !label.starts_with("mesh:") || l.has_mesh(w, label) {
+            to.mesh = if label.starts_with("shape ") { l.shape(mut w, label[6..label.len()].clone())? } else { l.saved_mesh(w, label)? }
+            mask = mask | MESH
+        }
     }
-    if v.get_view("material") is .Some(m) { to.material = find_material(w, m)?; mask = mask | MATERIAL }
+    if v.get_view("material") is .Some(m) {
+        let label = words(m, "material")?
+        if !past || !label.starts_with("material:") || l.has_material(w, label) { to.material = l.saved_material(w, label)?; mask = mask | MATERIAL }
+    }
     if v.get_view("name") is .Some(n) { to.name = new_name(n)?; mask = mask | NAME }
     if v.get_view("parent") is .Some(p) {
         to.parent = if p.is_null() { .None } else {
@@ -435,8 +487,7 @@ fn Live.apply_made(mut l: Live, mut w: bxr.World, v: std.json.Value) fails { Fau
 }
 
 fn Live.apply_material(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool, mut t: Applied) fails { Fault } {
-    let id = material_named(w, words(v.get_view("material") ?? fail Fault { text: "no material" }, "material")?)
-        ?? fail Fault { text: "that material is gone" }
+    let id = l.saved_material(w, words(v.get_view("material") ?? fail Fault { text: "no material" }, "material")?)?
     if id.raw.to_u64() >= l.materials.len() { fail Fault { text: "not one of the code's" } }
     let before = w.material_at(id)
     let set = v.get_view("set") ?? fail Fault { text: "nothing set" }
@@ -492,9 +543,11 @@ fn Live.apply_thing(
             // What can't be read any more, such as a mesh that is gone, has changed too.
             let opening = match l.start_of(e) { NOWHERE => before.clone(), i => l.starts[i].look.clone() }
             let was = opening.clone()
-            let known = try { l.read_look(mut w, old, mut was, added)? } catch { Fault { .. } => 0u32 }
-            let newer = moved_on(was, opening, mask & known) & ~(lifted & (POS | ROT | SCALE))
-            if known == 0 { newer = mask & ~(NAME | PARENT) }
+            let read: Option<u32> = try { .Some(l.read_look(mut w, old, mut was, added, true)?) } catch { Fault { .. } => .None }
+            let newer = match read {
+                .Some(known) => moved_on(was, opening, mask & known) & ~(lifted & (POS | ROT | SCALE))
+                .None => mask & ~(NAME | PARENT)
+            }
             if newer != 0 { t.newer += 1; mask = mask & ~newer }
         }
     }
