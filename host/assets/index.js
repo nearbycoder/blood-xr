@@ -239,6 +239,8 @@ export function createLoader({
 
   async function deliver({ kind, ids }, value) {
     for (const id of ids) {
+      // The experience may have been replaced while a placeholder was being made.
+      if (disposed) break;
       if (kind === LOAD_MESH) renderer.setMesh(id, value.vertices, value.indices);
       else if (kind === LOAD_TEXTURE) await renderer.setTexture(id, value);
       // Decoding takes the buffer away, so each id gets its own.
