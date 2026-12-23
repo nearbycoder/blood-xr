@@ -2,7 +2,7 @@
 // "shell" wants to run a command, "wait" goes on until it is stopped, "crash" and "limit" fail,
 // and "count" tells how many turns the conversation has had.
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -38,6 +38,11 @@ export const conversation = {
 
 /** Starts an MCP server the way an app would, and speaks to it. */
 export async function mcp({ command, args: list, env = {} }) {
+  const door = list.at(-1), key = readFileSync(join(door, 'key'), 'utf8').trim();
+  note({
+    door, shown: [...process.argv, command, ...list, ...Object.values(process.env)].some((v) => v.includes(key)),
+    modes: [door, join(door, 'key'), join(door, 'door')].map((f) => (statSync(f).mode & 0o777).toString(8)),
+  });
   const child = spawn(command, list, { stdio: ['pipe', 'pipe', 'inherit'], env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env } });
   const waiting = new Map();
   let id = 0;
@@ -62,8 +67,8 @@ export async function act(text, { tools, use, allowed, say, stopped }) {
   if (has(text, 'wait')) { say('Working on it'); await stopped; return null; }
   if (has(text, 'paint')) {
     use('world_edit');
-    const r = await tools.call('world_edit', { operations: [{ op: 'set', entity: '1v1', color: '#ff0000' }] });
-    return r.isError ? `It failed: ${r.content[0].text}` : 'It is red now.';
+    const r = await tools.call('world_edit', { operations: [{ op: 'set', entities: ['1:2', '2:3'], color: 'blue' }] });
+    return r.isError ? `It failed: ${r.content[0].text}` : 'It is blue now.';
   }
   if (has(text, 'page')) {
     use('source_write');

@@ -8,6 +8,9 @@ const SERVER = 'mcp__blood-xr__';
 // them may have come from a world.
 const ASK = ['Bash', 'PowerShell', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch'];
 
+// Leaves out what could start work later or elsewhere: schedules, background agents, other sessions.
+const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch', 'Skill'];
+
 export class ClaudeAgent {
   #ctx; #child = null; #session = null; #stopped = false; #args;
 
@@ -20,7 +23,7 @@ export class ClaudeAgent {
     this.#args = [
       '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--permission-mode', 'manual', '--permission-prompt-tool', `${SERVER}approve`, '--settings', JSON.stringify({ permissions: { ask: ASK } }),
-      '--allowed-tools', tools.map((t) => SERVER + t).join(','), '--strict-mcp-config', '--mcp-config', servers,
+      '--tools', TOOLS.join(','), '--allowed-tools', tools.map((t) => SERVER + t).join(','), '--strict-mcp-config', '--mcp-config', servers,
       '--append-system-prompt', instructions, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
     ];
     return { session: this.#session, resumed: !!resume };

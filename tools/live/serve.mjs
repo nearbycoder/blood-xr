@@ -38,11 +38,12 @@ export async function serveLive(argv) {
   const own = asked.command ? customApp(asked.command) : null;
   const bridge = await Bridge.start(parseArgs(asked.rest));
   const invite = () => {
+    if (!bridge.wifi) return say(`\n  Open   ${bridge.addresses[0]}/demos/${bridge.experience}/#pair=${bridge.pairing.link()}\n  on this computer. The link works once; press Enter for a new one. For a headset, add --wifi.\n`);
     const { code, seconds } = bridge.pairing.code();
     say(`\n  Open   ${bridge.addresses[0]}`);
     for (const other of bridge.addresses.slice(1)) say(`     or  ${other}`);
     say(`  Code   ${code.slice(0, 3)} ${code.slice(3)}   (works once, for ${Math.ceil(seconds / 60)} minutes; press Enter for a new one)`);
-    if (bridge.wifi) say('  The first time, the browser warns about the certificate: choose Advanced, then Proceed.');
+    say('  The first time, the browser warns about the certificate: choose Advanced, then Proceed.');
     say();
   };
   invite();
@@ -57,10 +58,11 @@ export async function serveLive(argv) {
   let pending = null;
   if (asked.agent || own) {
     const host = bridge.host = new Host(bridge, { apps: own ? [own] : APPS, model: asked.model, effort: asked.effort });
-    let last = '';
+    let last = '', shown = '';
     host.on('state', (s) => {
       const line = s.error ? s.error.text : s.state === 'ready' && last !== 'working' ? `${s.name} is ready. It answers when you speak or type in the world.` : null;
-      if (line) say(line);
+      if (line && line !== shown) say(line);
+      shown = line ?? (s.state === 'starting' ? '' : shown);
       last = s.state;
     });
     host.on('request', (r) => { pending = r.id; say(`\n${r.name} asks: ${r.title}\n${r.text}\n${r.details}\nAnswer in the page or the headset, or type yes or no here.`); });

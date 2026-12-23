@@ -31,7 +31,7 @@ for (const [way, id] of Object.entries(WAYS)) {
     const { bridge, host, fakes } = await start(t, id);
     assert.equal(host.state.state, 'ready');
     assert.equal(fakes.log.some((l) => l.got), false, 'nothing is sent before anyone speaks');
-    assert.equal(await bridge.say('paint this red'), 'It is red now.');
+    assert.equal(await bridge.say('paint this blue'), 'It is blue now.');
     assert.deepEqual(bridge.edits.map((e) => e.method), ['command']);
     const tools = fakes.log.find((l) => l.tools).tools;
     assert.ok(tools.includes('world_edit') && tools.includes('source_write'));
@@ -167,6 +167,9 @@ test('the Agent Client Protocol: only a single yes is ever given, and a command 
   const { bridge, host, fakes } = await start(t, 'agy', { set: { mode: 'auto' } });
   assert.equal(JSON.parse(await bridge.say('ours')).optionId, 'once');
   assert.equal(JSON.parse((await saying(bridge, host, 'pose', false)).answer).optionId, 'no');
+  const carried = await saying(bridge, host, 'carried', false);
+  assert.match(carried.r.details, /"ServerName": "other"/);
+  assert.deepEqual(JSON.parse(carried.answer).map((o) => o.optionId), ['once', 'no']);
   // With nothing but "always" to choose, even a yes is a no.
   assert.equal(JSON.parse(await bridge.say('always')).optionId, 'no');
   assert.ok(fakes.log.some((l) => l.got?.method === 'session/set_mode' && l.got.params.modeId === 'default'));
@@ -176,7 +179,7 @@ test('any other app that speaks the protocol works by its command', async (t) =>
   const fakes = install(t, ['my-agent']);
   const app = customApp('my-agent "two words" acp');
   const { bridge } = await start(t, 'custom', { fakes, options: { apps: [app] } });
-  assert.equal(await bridge.say('paint'), 'It is red now.');
+  assert.equal(await bridge.say('paint'), 'It is blue now.');
   assert.deepEqual(fakes.log[0].args, ['two words', 'acp']);
 });
 

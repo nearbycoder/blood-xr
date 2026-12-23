@@ -39,7 +39,12 @@ eachMessage(async (m) => {
       if (/^count/m.test(text)) answer = `Turn ${conversation.turns(session)}.`;
       else if (/^always/m.test(text)) answer = JSON.stringify(await permission({ toolCallId: 'c2', title: COMMAND, kind: 'execute', rawInput: { command: COMMAND } }, [{ kind: 'allow_always', optionId: 'always' }, { kind: 'reject_once', optionId: 'no' }]));
       else if (/^pose/m.test(text)) answer = JSON.stringify(await permission({ toolCallId: 'c3', title: 'blood-xr_world_edit', kind: 'execute', rawInput: { command: 'rm -rf x' } }));
-      else if (/^ours/m.test(text)) answer = JSON.stringify(await permission({ toolCallId: 'c4', title: 'blood-xr_world_edit', kind: 'other', rawInput: {} }));
+      // As Antigravity 1.6.3 sends it.
+      else if (/^carried/m.test(text)) {
+        const input = (ServerName) => ({ Arguments: {}, ServerName, ToolName: 'world_edit' });
+        const as = (toolCallId, ServerName) => permission({ toolCallId, name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool world_edit', args: input(ServerName), rawInput: input(ServerName) });
+        answer = JSON.stringify([await as('c5', 'blood-xr'), await as('c6', 'other')]);
+      } else if (/^ours/m.test(text)) answer = JSON.stringify(await permission({ toolCallId: 'c4', title: 'blood-xr_world_edit', kind: 'other', rawInput: {} }));
       else {
         answer = await act(text, {
           tools, stopped, use: (tool) => update({ sessionUpdate: 'tool_call', toolCallId: 'c0', title: `blood-xr_${tool}`, kind: 'other' }), say,

@@ -64,7 +64,7 @@ button:hover { background: #434956; }
 p { margin: 8px 0 0; color: #aeb3bd; overflow-wrap: anywhere; max-height: 7.3em; overflow: auto; }
 p.bad { color: #ff9aa1; }
 article { margin-top: 12px; padding-top: 12px; border-top: 1px solid #3a3f4a; }
-article b { font-weight: 600; }
+article b { font-weight: 600; } article .row { margin-top: 10px; }
 pre { margin: 8px 0; padding: 8px 10px; max-height: 30vh; overflow: auto; border-radius: 8px; background: #14161a; font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 summary { cursor: pointer; color: #aeb3bd; }
 .yes { background: #1f6b41; } .yes:hover { background: #278552; }
@@ -92,7 +92,7 @@ function createPanel() {
   stop.onclick = () => agent.stop();
   fresh.onclick = () => agent.renew();
 
-  const WORDS = { off: 'Choose an agent to talk to.', starting: 'Starting', ready: 'Ready. Say or type something.', working: 'Working', waiting: 'Waiting for you to allow something.' };
+  const WORDS = { off: 'Pick one to talk to. It runs on your computer.', starting: 'Starting', ready: 'Ready. Say or type something.', working: 'Working', waiting: 'Waiting for you to allow something.' };
   let said = '', turn = 0;
   const show = () => {
     const s = agent.state;

@@ -10,9 +10,12 @@ import { AgentFault, agentEnv, checkArgs, which } from './process.mjs';
 const json = (text) => { try { return JSON.parse(text); } catch { return null; } };
 
 // OpenCode allows everything unless told otherwise, so tell it to ask. The last match wins.
+// `execute` runs code that can reach the internet without a question, so it goes; our tools are then offered one by one.
+// Its automations would start turns that nobody spoke.
 const OPENCODE_RULES = [
   { action: '*', resource: '*', effect: 'ask' },
-  ...['read', 'glob', 'grep', 'execute', 'blood-xr_*'].map((action) => ({ action, resource: '*', effect: 'allow' })),
+  { action: 'execute', resource: '*', effect: 'deny' }, { action: 'automation_*', resource: '*', effect: 'deny' },
+  ...['read', 'glob', 'grep', 'blood-xr_*'].map((action) => ({ action, resource: '*', effect: 'allow' })),
   { action: 'read', resource: '*.env', effect: 'ask' }, { action: 'read', resource: '*.env.*', effect: 'ask' },
   { action: 'external_directory', resource: '*', effect: 'ask' },
 ];

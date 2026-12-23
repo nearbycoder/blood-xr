@@ -111,10 +111,12 @@ export class AcpAgent {
 
 /**
  * The name of our tool a call is for, or null. The protocol has no field for it, so this takes only
- * whole names in the forms seen from real apps, and never for a call that is said to run a command
- * or touch files. Anything else is put to the person.
+ * the forms seen from real apps, and never for a call that is said to run a command or touch files.
+ * Anything else is put to the person.
  */
 export function ourTool(call, tools) {
+  // Antigravity calls every MCP tool through one of its own, and says so in a field the model can't write.
+  if (call.name === 'call_mcp_tool') return call.rawInput?.ServerName === 'blood-xr' && tools.includes(call.rawInput.ToolName) ? call.rawInput.ToolName : null;
   if (['execute', 'edit', 'delete', 'move', 'fetch'].includes(call.kind)) return null;
   const names = [call.title, call.name, call.rawInput?.tool_name].filter((v) => typeof v === 'string');
   for (const n of names) {

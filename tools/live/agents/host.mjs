@@ -189,7 +189,8 @@ export class Host extends EventEmitter {
     } finally { this.#send(true); }
     if (answer.session) this.#remember(this.#app.id, answer.session);
     this.#bridge.tell({ type: 'agent_progress', turn, done: true, stopped: answer.stopped });
-    await this.#speak(m, answer.stopped ? 'Stopped.' : answer.text || 'Done.');
+    // Some apps end the turn when something is refused.
+    await this.#speak(m, answer.stopped ? (this.#stopping ? 'Stopped.' : `${this.#app.name} stopped there.`) : answer.text || `${this.#app.name} finished without saying anything.`);
   }
 
   async #open() {
