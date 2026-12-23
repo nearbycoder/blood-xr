@@ -40,12 +40,23 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
 
 ## The bridge between headsets
 
-| | Quest 3 | Galaxy XR (Android XR) |
-|---|---|---|
-| Default input | Controllers, hands optional | Hands |
-| Multiview | `OCULUS_multiview`, with MSAA | Detect at runtime |
-| Refresh rate | Chosen from `supportedFrameRates` | Detect at runtime |
-| Depth, planes, hit test | Detect at runtime | Detect at runtime |
+| | Quest 3, Quest 2 | Galaxy XR | XREAL Aura | Original Quest |
+|---|---|---|---|---|
+| System | Horizon OS | Android XR | Android XR | Horizon OS, updates ended |
+| Sees the room by | Cameras | Cameras | Clear lenses | Cameras, no WebXR AR assumed |
+| Blend in AR | `BLEND_ALPHA` | `BLEND_ALPHA` | `BLEND_ADDITIVE` | |
+| Default input | Controllers, hands optional | Hands | Detect at runtime | Controllers |
+| Multiview, refresh rate, depth, planes | Detect | Detect | Detect | Detect |
+| Support | Full | Full | Full | Best effort |
+
+Quest 2 has a much slower GPU than Quest 3 and is the floor to tune for. The original Quest no
+longer gets browser updates: experiences should start there with everything optional switched off,
+and nothing is held back for it.
+
+**Clear lenses change the design.** On an additive display black is transparent, shadows cannot
+exist, and a dark panel is an invisible panel. Read `IN_BLEND` and, when it is `BLEND_ADDITIVE`, use
+light text and outlines on empty space, light objects from their edges, and skip contact shadows.
+Its field of view is about 70 degrees, so keep what matters near the centre.
 
 Features are always detected, never inferred from the device's name. `IN_DEVICE` exists for tuning
 defaults and for showing the right controller model.

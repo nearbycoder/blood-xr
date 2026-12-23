@@ -4,6 +4,7 @@ import { Experience } from './core.js';
 import { createGLRenderer } from './gl/renderer.js';
 
 const FLAT_EYE = 1.6;
+const BLEND = { opaque: abi.BLEND_OPAQUE, 'alpha-blend': abi.BLEND_ALPHA, additive: abi.BLEND_ADDITIVE };
 
 function perspective(out, at, fovY, aspect, near, far) {
   const f = 1 / Math.tan(fovY / 2);
@@ -48,6 +49,7 @@ export async function run(canvas, wasmUrl) {
     const { input } = x;
     input[abi.IN_MODE] = abi.MODE_FLAT;
     input[abi.IN_DEVICE] = abi.DEVICE_DESKTOP;
+    input[abi.IN_BLEND] = abi.BLEND_OPAQUE;
     input.set([0, FLAT_EYE, 0, 0, 0, 0, 1], abi.IN_HEAD);
     input.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -FLAT_EYE, 0, 1], abi.IN_VIEWS);
     perspective(input, abi.IN_VIEWS + 16, 1.1, w / h, 0.05, 200);
@@ -76,6 +78,7 @@ export async function run(canvas, wasmUrl) {
       const pose = frame.getViewerPose(space);
       if (!pose) return;
       const { input } = x;
+      input[abi.IN_BLEND] = BLEND[session.environmentBlendMode] ?? abi.BLEND_OPAQUE;
       input[abi.IN_MODE] = mode === 'immersive-ar' ? abi.MODE_AR : abi.MODE_VR;
       writePose(input, abi.IN_HEAD, pose.transform);
       pose.views.forEach((view, i) => {
