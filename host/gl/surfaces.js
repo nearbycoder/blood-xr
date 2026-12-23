@@ -86,8 +86,8 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   float pits = smoothstep(0.54, 0.8, stain);
   float scar = grit.g * m_emissive.x;
   float exposed = wear.y * (0.45 + pits);
-  float chip = smoothstep(0.68, 0.75, stain + m_params.x * (0.38 * exposed + 0.29 * pits) + scar * 0.42) * min(1.0, m_params.x * 3.0);
-  float oxide = smoothstep(0.62, 0.8, stain + m_params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, m_params.y * 3.0);
+  float chip = smoothstep(0.68, 0.75, stain + m_params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, m_params.x * 3.0);
+  float oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + m_params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, m_params.y * 3.0);
   float wet = smoothstep(0.52, 0.66, broad.g * 0.62 + fine.g * 0.16 + m_params.w * 0.28) * m_params.w;
   vec3 base = paint;
   if (m_emissive.z > 0.0) {

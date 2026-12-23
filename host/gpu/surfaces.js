@@ -74,8 +74,8 @@ fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, n
   var pits = smoothstep(0.54, 0.8, stain);
   var scar = grit.g * material.emissive.x;
   var exposed = wear.y * (0.45 + pits);
-  var chip = smoothstep(0.68, 0.75, stain + material.params.x * (0.38 * exposed + 0.29 * pits) + scar * 0.42) * min(1.0, material.params.x * 3.0);
-  var oxide = smoothstep(0.62, 0.8, stain + material.params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, material.params.y * 3.0);
+  var chip = smoothstep(0.68, 0.75, stain + material.params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, material.params.x * 3.0);
+  var oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + material.params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, material.params.y * 3.0);
   var wet = smoothstep(0.52, 0.66, broad.g * 0.62 + fine.g * 0.16 + material.params.w * 0.28) * material.params.w;
   var base = paint;
   if (material.emissive.z > 0.0) {

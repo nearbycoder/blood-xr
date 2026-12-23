@@ -22,6 +22,10 @@ pub struct Game {
     tracker: bxr.input.Tracker
     arms: Vec<Arm>
     car: Group
+    wreck: Wreck
+    rollers: Vec<Group>
+    phase: f32 = 0.0
+    reset: bool = false
     shadow: bxr.Entity
     phys: bxr.phys.Physics
     body: bxr.phys.BodyId
@@ -40,7 +44,7 @@ fn center() -> math.Vec3 { v(0.0,0.792,0.0) }
 
 pub fn setup(mut w: bxr.World) -> Game {
     let s = shop(mut w)
-    hall(mut w,s)
+    let rollers=hall(mut w,s)
     seat(mut w,s)
     stores(mut w,s)
     let arms: Vec<Arm> = []
@@ -57,10 +61,15 @@ pub fn setup(mut w: bxr.World) -> Game {
             rod:w.spawn(pin,rod,O), sleeve:w.spawn(pin,sleeve,O), point:rest(side)
         })
     }
+    for a in arms {
+        for e in a.palm.parts { w.set_scale(e,v(1.21,1.17,1.0)) }
+        for e in a.fingers.parts { w.set_scale(e,v(1.23,1.17,1.15)) }
+    }
     let phys=bxr.phys.Physics.new()
     let _=phys.add(bxr.phys.Body { kind:.Static, shape:.Plane, pos:v(0.0,FLOOR,0.0) })
-    let body=phys.add(bxr.phys.Body { shape:.Box { half:v(0.985,0.792,2.23) }, pos:start().add(center()), rot:turn(), mass:950.0, angular_damping:2.5 })
-    Game { tracker:bxr.input.Tracker.new(), arms, car:car(mut w,s), shadow:shadow(mut w), phys, body }
+    let body=phys.add(bxr.phys.Body { shape:.Box { half:v(0.985,0.792,2.23) }, pos:start().add(center()), rot:turn(), layer:2, hits:1, mass:950.0, angular_damping:2.5 })
+    let (car,wreck)=car(mut w,s,mut phys)
+    Game { tracker:bxr.input.Tracker.new(), arms, car, wreck, rollers, shadow:shadow(mut w), phys, body }
 }
 
 fn Arm.draw(mut a: Arm,mut w: bxr.World,side: f32,target: math.Vec3,rot: math.Quat,close: bool,dt: f32) {
@@ -84,7 +93,13 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
     let actors=bxr.interact.actors(g.tracker,f)
     let page=f.mode==bxr.abi.MODE_FLAT
     let d=f.desktop
+    if g.reset || g.feed>2.2 || (page && (d.keys&bxr.abi.KEY_R)!=0) { g.reload(mut w) }
     let (at,rot)=g.phys.pose(g.body)
+    let origin=at.sub(rot.mul_vec3(center()))
+    g.phase+=f.dt*(if g.feed>0.0 { 2.86 } else { 0.29 })
+    for j in 0..2u64 {
+        g.rollers[j].place(mut w,v(0.0,if j==0 { 0.08 } else { 2.15 },-10.9),rx(SIDES[j]*g.phase))
+    }
     let goal=O
     let held: u32=0
     if page {
@@ -128,6 +143,7 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
         if close && !g.arms[i].latched && gap<0.235 && g.arms[i].machine.grip.value>0.39 {
             g.arms[i].latched=true
             g.arms[i].anchor=local
+            g.wreck.strike(mut w,mut g.phys,origin,rot,local.add(center()),0.284)
             w.haptic(i.to_u32(),0.67,65.0)
         }
         if g.arms[i].latched {
@@ -135,7 +151,15 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
             goal=goal.add(point.sub(rot.mul_vec3(g.arms[i].anchor)))
         }
     }
-    if held>0 {
+    if g.feed>0.0 || (at.z< -8.38 && at.x.abs()<2.8) {
+        g.feed+=f.dt
+        let t=std.f32.min(g.feed*0.68,1.0)
+        g.phys.hold(g.body,v(at.x*0.91,1.1,-8.65-t*3.3),turn().slerp(I,t),1.0)
+        if g.feed-g.wreck.last>0.126 && t<0.93 {
+            g.wreck.last=g.feed
+            g.wreck.strike(mut w,mut g.phys,origin,rot,v(std.f32.sin(g.feed*21.0)*0.61,1.12,-2.0+t*4.2),0.41)
+        }
+    } else if held>0 {
         goal=goal.scale(1.0/held.to_f32())
         goal.y=std.f32.max(goal.y,FLOOR+0.81)
         g.phys.hold(g.body,goal,rot,0.95)
@@ -145,8 +169,30 @@ pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
     }
     g.phys.step(f.dt)
     let (p,q)=g.phys.pose(g.body)
-    g.car.place(mut w,p.sub(q.mul_vec3(center())),q)
+    let crush=std.f32.clamp(g.feed*0.91,0.0,1.0)
+    let scale=v(1.0+crush*0.095,1.0-0.858*crush,1.0-0.54*crush)
+    let pos=p.sub(q.mul_vec3(center().mul(scale)))
+    g.car.place(mut w,pos,q)
+    for e in g.car.parts { w.set_scale(e,scale) }
+    g.wreck.show(mut w,g.phys,pos,q,scale,f.dt)
     w.set_pos(g.shadow,v(p.x,FLOOR,p.z))
     w.set_rot(g.shadow,q)
     w.set_color(g.shadow,bxr.rgba(1.0,1.0,1.0,1.0/(1.0+std.f32.max(0.0,p.y)*3.0)))
+}
+
+fn Game.reload(mut g: Game,mut w: bxr.World) {
+    g.phys.release(g.body,O,O)
+    g.phys.teleport(g.body,start().add(center()),turn())
+    g.depth=0.0
+    g.offset=0.0
+    g.feed=0.0
+    g.reset=false
+    g.wreck.hits=0
+    g.wreck.last=0.0
+    g.wreck.shell.restore(mut w)
+    g.wreck.lid.restore(mut w)
+    g.wreck.glass.broken=false
+    w.set_shown(g.wreck.windows,true)
+    for e in g.wreck.shards { w.set_shown(e,false) }
+    for i in 0..2u64 { g.arms[i].latched=false }
 }

@@ -1,0 +1,78 @@
+/// A sheet pressed out of shape at a contact. Its original vertices stay around for the next car.
+namespace bxr.model
+
+pub struct Panel {
+    pub entity: bxr.Entity
+    pub mesh: bxr.geo.Mesh
+    pub torn: bool = false
+    priv original: Vec<f32>
+    priv stream: bxr.MeshId
+    priv strain: f32 = 0.0
+}
+
+/// Use a subdivided mesh where it should fold. Its uv, including a workshop bake, sticks to the sheet.
+pub fn Panel.new(mut w: bxr.World,move mesh: bxr.geo.Mesh,look: bxr.MaterialId) -> Panel {
+    let stream=w.stream_mesh(mesh.vertex_count(),mesh.indices.len(),mesh.radius()+1.0)
+    let entity=w.spawn(stream,look,math.Vec3.ZERO)
+    let original=mesh.verts.clone()
+    let sheet=Panel { entity, mesh, original, stream }
+    sheet.upload(mut w)
+    sheet
+}
+
+fn Panel.upload(p: Panel,mut w: bxr.World) {
+    w.write_stream(p.stream) { mut vertices,mut indices =>
+        for i in 0..p.mesh.verts.len() { vertices[i]=p.mesh.verts[i] }
+        for i in 0..p.mesh.indices.len() { indices[i]=p.mesh.indices[i] }
+        (p.mesh.vertex_count(),p.mesh.indices.len())
+    }
+}
+
+/// Each strike leaves a depression, with smaller folds beside it. A seam gives way after enough pull.
+/// Contact, radius, displacement and seam strength are all in mesh metres. Zero strength means welded.
+pub fn Panel.press(mut p: Panel,mut w: bxr.World,at: math.Vec3,radius: f32,push: math.Vec3,seam: f32 = 0.0) -> bool {
+    if p.torn || !(radius>0.0) || !push.is_finite() || !at.is_finite() { return false }
+    let weight: f32=0.0
+    let length=push.length()
+    let depth=std.f32.min(0.42,length)
+    let dir=push.normalize_or_zero()
+    for i in 0..p.mesh.vertex_count() {
+        let pt=p.mesh.position(i)
+        let d=pt.sub(at)
+        let fall=1.0-d.length_sq()/(radius*radius)
+        if fall<=0.0 { continue }
+        weight=std.f32.max(weight,fall)
+        let ridge=std.f32.sin(d.x*21.0+d.z*26.0+d.y*17.0).abs()
+        let shift=fall*depth*(fall+0.43*(ridge-0.6))
+        let k=i*8
+        let rest=math.Vec3.new(p.original[k],p.original[k+1],p.original[k+2])
+        let delta=pt.add(dir.scale(shift)).sub(rest)
+        p.mesh.set_position(i,rest.add(delta.scale(0.85/std.f32.max(0.85,delta.length()))))
+    }
+    if weight<=0.0 { return false }
+    for i in 0..p.mesh.vertex_count() { p.mesh.set_normal(i,math.Vec3.ZERO) }
+    for t in 0..p.mesh.triangle_count() {
+        let a=p.mesh.indices[t*3].to_u64()
+        let b=p.mesh.indices[t*3+1].to_u64()
+        let c=p.mesh.indices[t*3+2].to_u64()
+        let pt=p.mesh.position(a)
+        let n=p.mesh.position(b).sub(pt).cross(p.mesh.position(c).sub(pt)).normalize_or_zero()
+        for i in [a,b,c] { p.mesh.set_normal(i,p.mesh.normal(i).add(n)) }
+    }
+    for i in 0..p.mesh.vertex_count() {
+        let n=p.mesh.normal(i).try_normalize() ?? math.Vec3.Y
+        p.mesh.set_normal(i,n)
+    }
+    p.upload(mut w)
+    p.strain+=depth*weight
+    p.torn=seam>0.0 && p.strain>=seam
+    p.torn
+}
+
+/// Put the sheet back on its seam without allocating a new mesh.
+pub fn Panel.restore(mut p: Panel,mut w: bxr.World) {
+    for i in 0..p.original.len() { p.mesh.verts[i]=p.original[i] }
+    p.torn=false
+    p.strain=0.0
+    p.upload(mut w)
+}
