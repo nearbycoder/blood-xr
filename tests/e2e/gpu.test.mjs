@@ -250,7 +250,7 @@ test('hello runs unchanged on WebGPU', async (t) => {
     body: "export { createGPURenderer as createGLRenderer } from '/host/gpu/renderer.js';",
   }));
   await page.goto(new URL('/demos/hello/', page.url()).href);
-  await page.waitForFunction(() => window.app?.frames > 30);
+  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app)?.frames > 30);
   assert.equal(await page.evaluate(() => window.app.renderer.kind), 'webgpu');
   assert.ok(await page.evaluate(() => window.app.renderer.stats.draws >= 2));
   await shot(page, 'hello');

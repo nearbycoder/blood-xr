@@ -1,0 +1,293 @@
+/// What stands on the bench and where. Everything here is in the bench's own space: +X right, +Z
+/// towards the person, and the top of the board at y = 0.
+namespace workbench
+
+/// Half the size of the board.
+pub const BOARD: math.Vec2 = math.Vec2 { x: 0.70, y: 0.35 }
+pub const BOARD_THICK: f32 = 0.03
+
+/// The painted ring that a tower has to stand on.
+pub const RING: math.Vec3 = math.Vec3 { x: 0.47, y: 0.0, z: 0.205 }
+pub const RING_RADIUS: f32 = 0.10
+
+@derive(Copy, Eq)
+pub enum Form { Domino, Cube, Brick, Plank, Peg, Ball }
+
+/// Half the size along each local axis. A peg stands on Y and a ball counts as its box.
+pub fn Form.half(f: Form, size: f32) -> math.Vec3 {
+    match f {
+        .Domino => math.Vec3.new(0.016, 0.032, 0.0055)
+        .Cube => math.Vec3.splat(size)
+        .Brick => math.Vec3.new(0.025, 0.05, 0.025)
+        .Plank => math.Vec3.new(0.075, 0.008, 0.035)
+        .Peg => math.Vec3.new(0.013, 0.05, 0.013)
+        .Ball => math.Vec3.splat(size)
+    }
+}
+
+/// One loose piece at home.
+@derive(Copy)
+pub struct Part {
+    pub form: Form
+    /// Half a cube's side or a ball's radius. The other forms come in one size.
+    pub size: f32 = 0.0
+    pub pos: math.Vec3
+    pub rot: math.Quat = math.Quat.IDENTITY
+    /// 0xRRGGBB, as paint or timber.
+    pub color: u32 = 0xc99a5b
+    pub metal: bool = false
+}
+
+pub fn Part.half(p: Part) -> math.Vec3 { p.form.half(p.size) }
+
+// ── The chain ──────────────────────────────────────────────────────────────────────────────────
+
+pub const DOMINOES: u64 = 50
+const CHAIN_START: math.Vec2 = math.Vec2 { x: -0.26, y: -0.205 }
+const TURN: f32 = 0.095
+
+/// A spot along the chain and the way it runs there, as a turn about +Y from +Z.
+@derive(Copy)
+pub struct Step { pub at: math.Vec3, pub yaw: f32 }
+
+/// How long the chain is: along the back, round, back again, round, and along the front.
+pub fn chain_length() -> f32 { 0.24 + 0.36 + 0.40 + 2.0 * std.f32.PI * TURN }
+
+pub fn chain_at(metres: f32) -> Step {
+    let bend = std.f32.PI * TURN
+    let x0 = CHAIN_START.x
+    let z0 = CHAIN_START.y
+    let s = metres
+    if s < 0.24 { return Step { at: math.Vec3.new(x0 + s, 0.0, z0), yaw: std.f32.HALF_PI } }
+    s -= 0.24
+    if s < bend {
+        let a = s / TURN
+        let at = math.Vec3.new(x0 + 0.24 + TURN * std.f32.sin(a), 0.0, z0 + TURN - TURN * std.f32.cos(a))
+        return Step { at, yaw: std.f32.HALF_PI - a }
+    }
+    s -= bend
+    if s < 0.36 { return Step { at: math.Vec3.new(x0 + 0.24 - s, 0.0, z0 + 2.0 * TURN), yaw: -std.f32.HALF_PI } }
+    s -= 0.36
+    if s < bend {
+        let a = s / TURN
+        let at = math.Vec3.new(x0 - 0.12 - TURN * std.f32.sin(a), 0.0, z0 + 3.0 * TURN - TURN * std.f32.cos(a))
+        return Step { at, yaw: -std.f32.HALF_PI + a }
+    }
+    s -= bend
+    Step { at: math.Vec3.new(x0 - 0.12 + s, 0.0, z0 + 4.0 * TURN), yaw: std.f32.HALF_PI }
+}
+
+/// Just past the last domino, where its top lands.
+pub fn bell_at() -> math.Vec3 {
+    let end = chain_at(chain_length())
+    end.at.add(math.Vec3.new(0.058, 0.036, 0.0))
+}
+pub const BELL_RADIUS: f32 = 0.022
+
+// ── The two slopes ─────────────────────────────────────────────────────────────────────────────
+
+/// A gutter that runs along X, from its high end down.
+@derive(Copy)
+pub struct Slope {
+    pub high: math.Vec3
+    pub low: math.Vec3
+    pub half_width: f32
+    /// Radius of the ball that waits at the top.
+    pub ball: f32
+}
+
+/// The steel marble that starts the chain.
+pub fn marble_slope() -> Slope {
+    Slope { high: math.Vec3.new(-0.62, 0.15, -0.205), low: math.Vec3.new(-0.33, 0.002, -0.205), half_width: 0.022, ball: 0.017 }
+}
+
+/// The heavy ball that the bell lets go, aimed at the tower of planks.
+pub fn heavy_slope() -> Slope {
+    Slope { high: math.Vec3.new(0.67, 0.30, -0.20), low: math.Vec3.new(0.335, 0.125, -0.20), half_width: 0.040, ball: 0.034 }
+}
+
+/// Along the slope, downhill.
+pub fn Slope.dir(s: Slope) -> math.Vec3 { s.low.sub(s.high).normalize_or_zero() }
+
+/// Out of the slope's surface.
+pub fn Slope.normal(s: Slope) -> math.Vec3 {
+    let d = s.dir()
+    let n = math.Vec3.new(-d.y, d.x, 0.0)
+    if n.y < 0.0 { n.neg() } else { n }
+}
+
+/// Turns +X to point downhill, or uphill for a slope that runs left. Y stays the upper side.
+pub fn Slope.rot(s: Slope) -> math.Quat { math.Quat.from_rotation_arc(math.Vec3.Y, s.normal()) }
+
+/// Where its ball waits.
+pub fn Slope.waiting(s: Slope) -> math.Vec3 {
+    s.high.add(s.dir().scale(s.ball + 0.014)).add(s.normal().scale(s.ball + 0.0003))
+}
+
+/// The middle of the gate that holds the ball.
+pub fn Slope.gate(s: Slope) -> math.Vec3 {
+    s.high.add(s.dir().scale(2.0 * s.ball + 0.018)).add(s.normal().scale(s.ball * 0.9))
+}
+
+// ── Everything ─────────────────────────────────────────────────────────────────────────────────
+
+pub const MARBLE: u64 = 0
+pub const HEAVY: u64 = 1
+pub const FIRST_DOMINO: u64 = 2
+
+const MAPLE: u32 = 0xdfb67e
+const CHERRY: u32 = 0xb8693d
+const WALNUT: u32 = 0x7a4a2c
+const CREAM: u32 = 0xf0dfba
+const OCHRE: u32 = 0xe0a02c
+const BRICK_RED: u32 = 0xb93a22
+const OXBLOOD: u32 = 0x6f1d1c
+const TEAL: u32 = 0x1d6266
+const BRASS: u32 = 0xe8b45a
+const STEEL: u32 = 0xc9ccd1
+
+/// Mixes two 0xRRGGBB colours.
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for k in 0..3u32 {
+        let shift = 16 - k * 8
+        let x = ((a >> shift) & 255).to_f32()
+        let y = ((b >> shift) & 255).to_f32()
+        out = (out << 8) | (x + (y - x) * t + 0.5).to_u32()
+    }
+    out
+}
+
+/// The chain's paint: cream at the start, through ochre and red, to oxblood at the bell.
+priv fn chain_color(t: f32) -> u32 {
+    if t < 0.35 { return blend(CREAM, OCHRE, t / 0.35) }
+    if t < 0.7 { return blend(OCHRE, BRICK_RED, (t - 0.35) / 0.35) }
+    blend(BRICK_RED, OXBLOOD, (t - 0.7) / 0.3)
+}
+
+/// Every loose piece, at home. The first ones are `MARBLE`, `HEAVY` and the chain.
+pub fn layout() -> Vec<Part> {
+    let v: Vec<Part> = []
+    let small = marble_slope()
+    let big = heavy_slope()
+    v.push(Part { form: .Ball, size: small.ball, pos: small.waiting(), color: STEEL, metal: true })
+    v.push(Part { form: .Ball, size: big.ball, pos: big.waiting(), color: STEEL, metal: true })
+    for i in 0..DOMINOES {
+        let t = i.to_f32() / (DOMINOES - 1).to_f32()
+        let s = chain_at(t * chain_length())
+        v.push(Part {
+            form: .Domino
+            pos: s.at.add(math.Vec3.new(0.0, 0.032, 0.0))
+            rot: math.Quat.from_rotation_y(s.yaw)
+            color: chain_color(t)
+        })
+    }
+    plank_tower(mut v, math.Vec3.new(0.205, 0.0, -0.20))
+    spares(mut v)
+    v
+}
+
+/// Two slim towers of arches, one behind the other as the heavy ball sees them, with something heavy
+/// on top. Along the slope they are only as deep as one pillar, so they go down like dominoes.
+priv fn plank_tower(mut v: Vec<Part>, base: math.Vec3) {
+    let storey: f32 = 0.116
+    let across = math.Quat.from_rotation_y(std.f32.HALF_PI)
+    for t in 0..2u64 {
+        let x: f32 = if t == 0 { 0.038 } else { -0.038 }
+        for k in 0..STOREYS {
+            let y = k.to_f32() * storey
+            for i in 0..2u64 {
+                let z: f32 = if i == 0 { -0.045 } else { 0.045 }
+                let color = if (i + k + t) % 2 == 0 { MAPLE } else { CHERRY }
+                v.push(Part { form: .Brick, pos: base.add(math.Vec3.new(x, y + 0.05, z)), color })
+            }
+            v.push(Part { form: .Plank, pos: base.add(math.Vec3.new(x, y + 0.108, 0.0)), rot: across, color: WALNUT })
+        }
+        let top = STOREYS.to_f32() * storey
+        v.push(Part { form: .Cube, size: 0.025, pos: base.add(math.Vec3.new(x, top + 0.025, 0.0)), color: TEAL })
+        v.push(Part { form: .Cube, size: 0.016, pos: base.add(math.Vec3.new(x, top + 0.066, 0.0)), color: BRASS, metal: true })
+    }
+}
+pub const STOREYS: u64 = 4
+/// The pile's cubes, then its planks and bricks, come right after the two towers.
+pub const FIRST_CUBE: u64 = FIRST_DOMINO + DOMINOES + 2 * (3 * STOREYS + 2)
+pub const CUBES: u64 = 8
+pub const FIRST_BRICK: u64 = FIRST_CUBE + CUBES + 4
+pub const BRICKS: u64 = 6
+
+/// The pile to build from, near the ring, and a few oddments at the front left.
+priv fn spares(mut v: Vec<Part>) {
+    let colors = [TEAL, CREAM, OCHRE, BRICK_RED]
+    for i in 0..CUBES {
+        let x = 0.19 + (i % 2).to_f32() * 0.056
+        let z = -0.02 + ((i / 2) % 2).to_f32() * 0.056
+        let y = 0.025 + (i / 4).to_f32() * 0.05
+        v.push(Part { form: .Cube, size: 0.025, pos: math.Vec3.new(x, y, z), color: colors[(i * 3 + i / 4) % 4] })
+    }
+    for i in 0..4u64 {
+        let pos = math.Vec3.new(0.225, 0.008 + i.to_f32() * 0.016, 0.255)
+        v.push(Part { form: .Plank, pos, color: if i % 2 == 0 { WALNUT } else { MAPLE } })
+    }
+    let flat = math.Quat.from_rotation_z(std.f32.HALF_PI)
+    for i in 0..BRICKS {
+        let row: f32 = if i < 3 { 0.0 } else if i < 5 { 0.5 } else { 1.0 }
+        let along: u64 = if i < 3 { i } else if i < 5 { i - 3 } else { 0 }
+        let pos = math.Vec3.new(0.42, 0.025 + row * 0.1, -0.03 + (along.to_f32() + row - 1.0) * 0.0505)
+        v.push(Part { form: .Brick, pos, rot: flat, color: if i % 2 == 0 { MAPLE } else { CHERRY } })
+    }
+    for i in 0..3u64 {
+        let color = if i == 1 { STEEL } else { BRASS }
+        v.push(Part { form: .Cube, size: 0.016, pos: math.Vec3.new(-0.02 + i.to_f32() * 0.05, 0.016, 0.275), color, metal: true })
+    }
+    for i in 0..4u64 {
+        let pos = math.Vec3.new(-0.585 + (i % 2).to_f32() * 0.05, 0.05, -0.02 + (i / 2).to_f32() * 0.05)
+        v.push(Part { form: .Peg, pos, color: if i % 3 == 0 { CHERRY } else { MAPLE } })
+    }
+    let paint = [BRICK_RED, CREAM, TEAL, OCHRE, WALNUT]
+    for i in 0..5u64 {
+        let size = 0.022 + (i % 3).to_f32() * 0.003
+        v.push(Part { form: .Ball, size, pos: math.Vec3.new(-0.62 + i.to_f32() * 0.062, size, 0.265), color: paint[i] })
+    }
+}
+
+// ── Solid furniture ────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct Block { pub pos: math.Vec3, pub rot: math.Quat = math.Quat.IDENTITY, pub half: math.Vec3 }
+
+/// The parts of a slope that things bump into: its floor, two sides, the stop and the props.
+pub fn Slope.blocks(s: Slope, mut out: Vec<Block>) {
+    let n = s.normal()
+    let rot = s.rot()
+    let mid = s.high.lerp(s.low, 0.5)
+    let long = s.high.distance(s.low) * 0.5
+    out.push(Block { pos: mid.sub(n.scale(0.005)), rot, half: math.Vec3.new(long, 0.005, s.half_width + 0.006) })
+    for k in 0..2u64 {
+        let side: f32 = if k == 0 { -1.0 } else { 1.0 }
+        let pos = mid.add(n.scale(s.ball * 0.45)).add(math.Vec3.Z.scale(side * (s.half_width + 0.003)))
+        out.push(Block { pos, rot, half: math.Vec3.new(long, s.ball * 0.45 + 0.004, 0.003) })
+    }
+    let stop = s.high.sub(s.dir().scale(0.0)).add(n.scale(s.ball * 0.7))
+    out.push(Block { pos: stop, rot, half: math.Vec3.new(0.005, s.ball * 1.1, s.half_width + 0.006) })
+    prop(s.high.add(s.dir().scale(0.035)), s.half_width, mut out)
+    if s.low.y > 0.05 { prop(s.low.sub(s.dir().scale(0.035)), s.half_width, mut out) }
+}
+
+priv fn prop(under: math.Vec3, half_width: f32, mut out: Vec<Block>) {
+    let tall = (under.y - 0.014) * 0.5
+    out.push(Block { pos: math.Vec3.new(under.x, tall, under.z), half: math.Vec3.new(0.016, tall, half_width - 0.004) })
+}
+
+/// The four edges that keep balls from rolling off the board.
+pub fn edges(mut out: Vec<Block>) {
+    for k in 0..2u64 {
+        let side: f32 = if k == 0 { -1.0 } else { 1.0 }
+        out.push(Block { pos: math.Vec3.new(0.0, -0.007, side * (BOARD.y - 0.007)), half: math.Vec3.new(BOARD.x, 0.021, 0.007) })
+        out.push(Block { pos: math.Vec3.new(side * (BOARD.x - 0.007), -0.007, 0.0), half: math.Vec3.new(0.007, 0.021, BOARD.y - 0.014) })
+    }
+}
+
+pub const RULE_HEIGHT: f32 = 0.70
+pub fn rule() -> Block {
+    Block { pos: math.Vec3.new(0.645, RULE_HEIGHT * 0.5, 0.15), half: math.Vec3.new(0.026, RULE_HEIGHT * 0.5, 0.005) }
+}

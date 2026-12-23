@@ -208,7 +208,7 @@ test('older browsers: a layer that needs depth, layers that fail, and no layers 
 test('hello runs through projection layers in an emulated headset', async (t) => {
   const { page, errors, close } = await open('/demos/hello/', { headset: true, multiview: true, viewport: { width: 800, height: 400 } });
   t.after(close);
-  await page.waitForFunction(() => window.app && !document.querySelector('button').hidden);
+  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app));
   await page.evaluate(async () => {
     const { default: LayersPolyfill } = await import('/node_modules/webxr-layers-polyfill/build/webxr-layers-polyfill.module.js');
     new LayersPolyfill();
