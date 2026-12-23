@@ -1,6 +1,6 @@
 // Speaks as `claude -p` does with stream-json: one turn a process, permission through an MCP tool.
 import { readFileSync } from 'node:fs';
-import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set, told } from './common.mjs';
 
 if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: !set().signedOut })); process.exit(); }
 const MODELS = [
@@ -16,8 +16,12 @@ let stop;
 const stopped = new Promise((done) => { stop = done; });
 process.on('SIGINT', () => stop());
 
-const lines = eachMessage(async ({ type, message }) => {
+let working = false;
+const lines = eachMessage(async ({ type, uuid, message }) => {
   if (type === 'control_request') return set().noList || send({ type: 'control_response', response: { subtype: 'success', request_id: 'models', response: { models: MODELS } } });
+  // Said while it works, so it belongs to the turn that is running.
+  if (working) { told.push(message.content[0].text); return send({ type: 'user', isReplay: true, uuid, message }); }
+  working = true;
   if (resume && !conversation.has(resume)) {
     send({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [`No conversation found with session ID: ${resume}`] });
     process.exit(1);

@@ -19,6 +19,9 @@ const APART = 33;
 const HELP = 'Point at a picture. Pull it out, or hold still on it.';
 const NAMED = { Backspace: 8, Enter: 13, Escape: 27 };
 
+/** The one question that is asked from here and not by an agent. */
+const SHAPES = 'shapes';
+
 export class Browse extends EventTarget {
   #live; #app; #beside = null; #starting = null; #x = null; #page = {}; #sent = {}; #bitmap = null; #entry = null; #quiet = false;
   // One message after another: the first has to wait until the panel is there.
@@ -34,6 +37,13 @@ export class Browse extends EventTarget {
     this.#app = app;
     this.#figures = figures;
     live.addEventListener('message', ({ detail }) => { if (detail.type === 'browse') this.#turn = this.#turn.then(() => this.#heard(detail)).catch((e) => console.error(e)); });
+    live.addEventListener('message', ({ detail }) => {
+      if (detail.type !== 'browse') return;
+      if (detail.offer) this.askShapes();
+      // Answered in another headset, or at the computer.
+      if (detail.shapes && detail.shapes.state !== 'ask' && live.state.ask?.id === SHAPES) live.ask(null);
+    });
+    live.addEventListener('decision', ({ detail }) => { if (detail.id === SHAPES) live.send({ type: 'browse', do: 'shapes', yes: detail.allow }); });
     live.addEventListener('lost', () => { if (this.open) this.#note('The connection is gone. The page comes back with it.'); });
     // The world's own keys would walk away while someone types an address.
     addEventListener('keydown', (e) => this.#key(e), true);
@@ -48,6 +58,14 @@ export class Browse extends EventTarget {
   inWindow(on) { this.#live.send({ type: 'browse', do: 'window', on }); }
   /** Its history, cookies and sign-ins, for good. */
   forget() { this.#live.send({ type: 'browse', do: 'forget' }); }
+
+  /** Whether the computer may fetch what makes whole things of pictures. It waits its turn after an agent's question. */
+  askShapes() {
+    const { shapes, ask, connected } = this.#live.state;
+    if (!connected || shapes?.state !== 'ask' || ask?.id === SHAPES) return;
+    if (ask) return void setTimeout(() => this.askShapes(), 3000);
+    this.#live.ask({ id: SHAPES, title: 'Whole things from pictures?', brief: 'There is a question about shapes. Open to read it.', text: shapes.offer, seconds: 300 });
+  }
 
   /** The world has another instance, or another renderer. */
   wrap(x) {

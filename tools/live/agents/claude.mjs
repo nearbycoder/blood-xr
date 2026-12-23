@@ -2,6 +2,7 @@
 // the answer, so nothing it left in the background can begin another turn on its own. The next one
 // resumes the same conversation by its id. It is started ahead of time and waits, so that the person
 // doesn't: until it is sent their words it asks nothing of a model.
+import { randomUUID } from 'node:crypto';
 import { Chooser } from './chooser.mjs';
 import { AgentFault, Child, agentEnv, kindOf } from './process.mjs';
 
@@ -19,9 +20,9 @@ const ALWAYS = ['opus', 'fable', 'sonnet', 'haiku'].map((id) => ({ id, name: id[
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch', 'Skill'];
 
 export class ClaudeAgent {
-  #ctx; #child = null; #session = null; #stopped = false; #args; #models = []; #next = null; #closed = false;
+  #ctx; #child = null; #session = null; #stopped = false; #args; #models = []; #next = null; #closed = false; #calm = false; #added = new Map();
 
-  constructor(ctx) { this.#ctx = ctx; }
+  constructor(ctx) { this.#ctx = ctx; this.#calm = ctx.calm === true; }
 
   async open(resume) {
     const { door, instructions, tools, model, effort, kept } = this.#ctx;
@@ -30,7 +31,7 @@ export class ClaudeAgent {
     if (kept && model && !this.#models.some((m) => m.id === model)) throw new AgentFault('failed', `It has no model "${model}".`);
     const servers = door.put('claude.json', JSON.stringify({ mcpServers: { 'blood-xr': { type: 'stdio', ...door.command } } }));
     this.#args = [
-      '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--replay-user-messages',
       '--permission-mode', 'manual', '--permission-prompt-tool', `${SERVER}approve`, '--settings', JSON.stringify({ permissions: { ask: ASK } }),
       '--tools', TOOLS.join(','), '--allowed-tools', tools.map((t) => SERVER + t).join(','), '--strict-mcp-config', '--mcp-config', servers,
       '--append-system-prompt', instructions, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
@@ -43,7 +44,7 @@ export class ClaudeAgent {
   #start() {
     const { exe, cwd } = this.#ctx;
     const args = [...this.#args, ...(this.#session ? ['--resume', this.#session] : [])];
-    return new Child(exe, args, { cwd, env: agentEnv({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }) });
+    return new Child(exe, args, { cwd, env: agentEnv({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }), calm: this.#calm });
   }
 
   #prepare() { if (!this.#closed) this.#next = this.#start(); }
@@ -70,6 +71,7 @@ export class ClaudeAgent {
     const { progress, step, stepped, writing, coming } = this.#ctx;
     let call = { name: '', json: '' };
     this.#stopped = false;
+    this.#added.clear();
     // One that gave up while it waited is replaced, and then says why.
     const child = this.#child = this.#next && !this.#next.exited ? this.#next : this.#start();
     this.#next = null;
@@ -82,9 +84,12 @@ export class ClaudeAgent {
     };
     child.on('message', (m) => {
       if (m.parent_tool_use_id) return;
+      // It says a message back when it has taken it up.
+      if (m.type === 'user' && this.#added.delete(m.uuid)) return;
       if (m.type === 'system' && m.subtype === 'init') {
         const ours = m.mcp_servers?.find((s) => s.name === 'blood-xr');
         const now = this.#models.find((x) => x.full === m.model || x.id === m.model);
+        if (m.session_id) this.#ctx.began?.(m.session_id);
         if (m.model) this.#ctx.using?.({ model: now?.id ?? m.model });
         if (!ours || ['failed', 'disabled', 'needs-auth'].includes(ours.status)) { broken = new AgentFault('tools', 'It started, but could not reach the tools for the world.'); child.interrupt(); }
       } else if (m.type === 'stream_event' && m.event?.delta?.type === 'text_delta') progress({ text: m.event.delta.text });
@@ -111,8 +116,13 @@ export class ClaudeAgent {
           stepped(block.tool_use_id, { content: contentOf(block.content), failed: block.is_error === true });
         }
       } else if (m.type === 'result' && !result) {
+        // What it was told too late to take up in this answer gets one of its own.
+        const late = [...this.#added.values()];
+        this.#added.clear();
+        if (late.includes(false) && !m.is_error && !this.#stopped) return;
         result = m;
-        child.close(4000);
+        // Unless it needn't any more: then it must not begin.
+        child.close(late.length ? 0 : 4000);
       }
     });
     child.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } });
@@ -132,6 +142,22 @@ export class ClaudeAgent {
     this.#session = result.session_id;
     this.#prepare();
     return { text: words, stopped: false, session: this.#session };
+  }
+
+  /** Adds to the turn that is running. It is taken up between two steps, or gets an answer of its own afterwards, unless it is `only` for that turn. */
+  async steer(text, only = false) {
+    const child = this.#child;
+    if (!child || child.exited || child.closing || this.#stopped) return false;
+    const uuid = randomUUID();
+    this.#added.set(uuid, only);
+    child.send({ type: 'user', uuid, message: { role: 'user', content: [{ type: 'text', text }] } });
+    return true;
+  }
+
+  calm() {
+    this.#calm = true;
+    this.#child?.calm();
+    this.#next?.calm();
   }
 
   /** Someone to choose among pictures in its place, see chooser.mjs. */

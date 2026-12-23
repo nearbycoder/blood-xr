@@ -268,7 +268,8 @@ class Document {
 }
 
 /**
- * Reads a glTF or GLB into `{ vertices, indices, radius, warnings }`. `resolve(uri)` fetches an
+ * Reads a glTF or GLB into `{ vertices, indices, radius, warnings, parts }`, where `parts` says which vertices
+ * wear which of the file's materials, as `{ material, from, to }`. `resolve(uri)` fetches an
  * external buffer and resolves to a Uint8Array.
  */
 export async function loadGltf(bytes, resolve = () => fail('it needs external buffers')) {
@@ -443,6 +444,7 @@ function buildMesh(doc) {
   let used = 0;
   let usedIndices = 0;
   let furthest = 0;
+  const parts = [];
 
   // `slot[v]` is where source vertex `v` went, if `stamp[v]` belongs to this primitive. Files often
   // share one large buffer between primitives, and only the vertices a primitive uses are kept.
@@ -454,6 +456,7 @@ function buildMesh(doc) {
   for (let j = 0; j < jobs.length; j++) {
     const { primitive, mode, count, triangles, flat, joints } = jobs[j];
     const { attributes } = primitive;
+    const from = used;
     const attribute = (name, types) => {
       if (attributes[name] === undefined) return null;
       if (doc.count(attributes[name], name) !== count) fail(`${name} and POSITION have different lengths`);
@@ -555,6 +558,7 @@ function buildMesh(doc) {
       outIndices[usedIndices++] = second;
       outIndices[usedIndices++] = third;
     }
+    parts.push({ material: primitive.material, from, to: used });
   }
   if (!usedIndices) fail('it has no triangles');
 
@@ -585,5 +589,6 @@ function buildMesh(doc) {
     indices: usedIndices === maxIndices ? outIndices : outIndices.slice(0, usedIndices),
     radius: Math.sqrt(furthest),
     warnings,
+    parts,
   };
 }

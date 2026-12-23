@@ -35,8 +35,12 @@ export const MENU = 'menu';
 /** The web browser that stands in a world. Only tools/live serves it, so no website has it. */
 export const BROWSER = 'browse';
 
+/** Makes a thing of a guess at its shape. It runs beside the live server and not in a page. */
+export const SCULPT = 'sculpt';
+const APART = [MENU, BROWSER, SCULPT];
+
 /** The folder that a name is built from. */
-export const folderOf = (name) => (name === MENU ? 'engine/menu' : name === BROWSER ? 'engine/browse' : `demos/${name}`);
+export const folderOf = (name) => (APART.includes(name) ? `engine/${name}` : `demos/${name}`);
 
 async function run(command, args) {
   let result;
@@ -224,7 +228,7 @@ async function main(args) {
   }
   if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
   const all = experiences();
-  const unknown = names.filter((n) => n !== MENU && n !== BROWSER && !all.includes(n));
+  const unknown = names.filter((n) => !APART.includes(n) && !all.includes(n));
   if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
   const wanted = [...new Set([...(names.length ? names : all), MENU])];
   const wide = Math.max(...wanted.map((n) => n.length)) + (options.publish ? ', to change by hand'.length : 0);

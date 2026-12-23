@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { BrowserFault } from './chrome.mjs';
 import { download } from './download.mjs';
 
 const run = promisify(execFile);
@@ -30,7 +31,7 @@ const DEPTH = [
  */
 export const profile = (home, folder) => `(version 1)(allow default)(deny network*)
 (deny file-write*)(allow file-write* (subpath ${q(folder)}) (subpath ${q(realpathSync(tmpdir()))}) (subpath "/private/var/folders") (subpath ${q(join(homedir(), 'Library/Caches'))}) (literal "/dev/null"))
-(deny file-read-data (subpath ${q(homedir())}))(allow file-read-data (subpath ${q(home)}) (subpath ${q(folder)}) (subpath ${q(join(homedir(), 'Library/Caches'))}))
+(deny file-read-data (subpath ${q(homedir())}) (subpath "/Volumes") (subpath "/private/tmp"))(allow file-read-data (subpath ${q(home)}) (subpath ${q(folder)}) (subpath ${q(join(homedir(), 'Library/Caches'))}))
 (deny process-exec*)(allow process-exec (regex #"/cutout-[0-9a-f]+$"))`;
 const q = (path) => JSON.stringify(path);
 
@@ -93,14 +94,22 @@ export class Cutter {
   }
 
   /** `{ subject, picture, labels, how, ms }`, with the files beside the picture. `at` is where in the picture they point. */
-  async cut(file, folder, at = null) {
+  cut(file, folder, at = null) { return this.#ask({ file: realpathSync(file), folder: realpathSync(folder), at }); }
+
+  /** Joins pictures in `folder` into one: `{ name, across, size, tiles }`, each tile a `file` or null and a `color` to put over it. */
+  async sheet(folder, sheet) {
+    if (!this.available) throw new BrowserFault('This model wears several pictures, and only a Mac can join them.');
+    return this.#ask({ file: '', folder: realpathSync(folder), sheet });
+  }
+
+  async #ask(what) {
     const child = await this.start();
     clearTimeout(this.#idle);
     const id = String(++this.#next);
     const answer = await new Promise((done) => {
       const timer = setTimeout(() => { this.#waiting.delete(id); child.kill('SIGKILL'); done({ ok: false, error: 'That picture took too long.' }); }, 40_000);
       this.#waiting.set(id, Object.assign((m) => { clearTimeout(timer); this.#waiting.delete(id); done(m); }, { child }));
-      child.stdin.write(`${JSON.stringify({ id, file: realpathSync(file), folder: realpathSync(folder), at })}\n`);
+      child.stdin.write(`${JSON.stringify({ id, ...what })}\n`);
     });
     this.#idle = setTimeout(() => this.#end(), IDLE);
     this.#idle.unref();

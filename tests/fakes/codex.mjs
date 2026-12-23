@@ -1,8 +1,10 @@
 // Speaks as `codex app-server` does: JSON-RPC without the version field.
-import { COMMAND, LIMIT, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, LIMIT, WROTE, act, alone, args, conversation, eachMessage, mcp, send, set, told } from './common.mjs';
 
 if (args[0] === 'login') { console.log(set().signedOut ? 'Not logged in' : 'Logged in using ChatGPT'); process.exit(set().signedOut ? 1 : 0); }
 if (args[0] !== 'app-server') { console.error(`error: unrecognized subcommand '${args[0]}'`); process.exit(2); }
+
+if (set().one && !alone()) { console.error('Another one is running already.'); process.exit(1); }
 
 const waiting = new Map();
 const MODELS = [['small', false], ['big', true]].map(([id, isDefault]) => ({ id, displayName: `GPT-9-${id}`, description: id, isDefault, supportedReasoningEfforts: ['low', 'high', 'persistent'].map((reasoningEffort) => ({ reasoningEffort })) }));
@@ -23,7 +25,7 @@ eachMessage(async (m) => {
     thread = old ?? conversation.start();
     reply({ thread: { id: thread }, model: m.params.model ?? 'big', reasoningEffort: 'low' });
     if (set().ownTurn) hear('turn/started', { turn: { id: 'own' } });
-  } else if (m.method === 'turn/interrupt') { reply({}); stop?.(); } else if (m.method === 'turn/start') {
+  } else if (m.method === 'turn/steer') { told.push(m.params.input[0].text); reply({ turnId: m.params.expectedTurnId }); } else if (m.method === 'turn/interrupt') { reply({}); stop?.(); } else if (m.method === 'turn/start') {
     const id = `t${++turns}`, text = m.params.input[0].text;
     reply({ turn: { id, status: 'inProgress' } });
     hear('turn/started', { turn: { id } });

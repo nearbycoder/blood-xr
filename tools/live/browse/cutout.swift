@@ -11,7 +11,9 @@ import ImageIO
 import UniformTypeIdentifiers
 import Vision
 
-struct Ask: Decodable { let id: String; let file: String; let folder: String; let at: [Double]? }
+struct Tile: Decodable { let file: String?; let color: [Double] }
+struct Sheet: Decodable { let name: String; let across: Int; let size: Int; let tiles: [Tile] }
+struct Ask: Decodable { let id: String; let file: String; let folder: String; let at: [Double]?; let sheet: Sheet? }
 struct Fault: Error { let text: String; init(_ t: String) { text = t } }
 
 /// Corners of the grid that lie inside the subject. Each makes about four triangles.
@@ -29,8 +31,8 @@ struct Picture {
     var px: [Float]
     var clear = false
 
-    init(_ file: String) throws {
-        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1400, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
+    init(_ file: String, longest: Int = 1400) throws {
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: longest, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil),
               let made = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { throw Fault("That picture can't be read.") }
         w = made.width; h = made.height
@@ -132,7 +134,28 @@ final class Cutter {
         return (w, h, v)
     }
 
+    /// The pictures of a model side by side in one, from the top left, each with its colour over it.
+    func join(_ s: Sheet, _ ask: Ask) throws -> [String: Any] {
+        guard s.across > 0, s.size >= s.across, s.size <= 4096, let c = CGContext(data: nil, width: s.size, height: s.size, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw Fault("Its pictures don't fit.") }
+        c.interpolationQuality = .high
+        let side = s.size / s.across
+        for (i, tile) in s.tiles.enumerated() {
+            let box = CGRect(x: i % s.across * side, y: s.size - (i / s.across + 1) * side, width: side, height: side)
+            c.setFillColor(CGColor(gray: 1, alpha: 1)); c.fill(box)
+            if let file = tile.file, !file.contains("/") { c.draw(try Picture(ask.folder + "/" + file, longest: side).image, in: box) }
+            guard tile.color.count == 3 else { continue }
+            c.setBlendMode(.multiply)
+            c.setFillColor(CGColor(colorSpace: sRGB, components: tile.color.map { CGFloat($0) } + [1])!); c.fill(box)
+            c.setBlendMode(.normal)
+        }
+        guard let image = c.makeImage(), let to = CGImageDestinationCreateWithURL(URL(fileURLWithPath: ask.folder + "/" + s.name) as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { throw Fault("Its pictures can't be joined.") }
+        CGImageDestinationAddImage(to, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        guard CGImageDestinationFinalize(to) else { throw Fault("Its pictures can't be joined.") }
+        return ["id": ask.id, "ok": true]
+    }
+
     func run(_ ask: Ask) throws -> [String: Any] {
+        if let sheet = ask.sheet { return try join(sheet, ask) }
         let t0 = now()
         let p = try Picture(ask.file)
         let t1 = now()

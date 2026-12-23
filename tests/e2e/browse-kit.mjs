@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { board, Plucker } from '../../tools/live/browse/pluck.mjs';
+import { Shaper } from '../../tools/live/browse/shaper.mjs';
+import { SCULPT } from '../../tools/build.mjs';
 import { Bridge } from '../../tools/live/bridge.mjs';
 import { openBrowser } from './live-kit.mjs';
 import { person } from './live-panel-kit.mjs';
@@ -30,6 +32,7 @@ export function standIn(home, more) {
     async cut(file, folder, at) {
       this.cuts.push({ file, at });
       copyFileSync(file, join(folder, 'look-1.png'));
+      copyFileSync(file, join(folder, 'cut.png'));
       writeFileSync(join(folder, '1.figure'), board('look-1.png', 1, 1));
       return { subject: [0.25, 0.25, 0.5, 0.5], picture: [900, 900], labels: ['plant', 'pear'] };
     },
@@ -37,9 +40,13 @@ export function standIn(home, more) {
   return Object.assign(new Plucker(join(home, 'plucked'), home, { cutter, ...more }), { cutter });
 }
 
-export async function startWorld({ site, headset = true, experience = 'hello', browse = {}, home: given, open = {} } = {}) {
+export async function startWorld({ site, headset = true, experience = 'hello', browse = {}, home: given, open = {}, shapes = null } = {}) {
   const home = given ?? mkdtempSync(join(tmpdir(), 'bxr-browse-'));
-  const bridge = await Bridge.start({ root, port: 0, home, watch: false, experience, browse: { plucker: standIn(home), ...(site ? { also: [`127.0.0.1:${site.port}`] } : {}), ...browse } });
+  // `shapes`: the stand-in for the model that makes whole things, and whether they have agreed to it.
+  const shaper = shapes && new Shaper(home, join(home, 'plucked'), {
+    ...shapes, possible: true, run: { exe: [process.execPath, join(root, 'tests/fakes/shape.mjs'), home] }, code: async () => (await bridge.builder.current(SCULPT)).bytes,
+  });
+  const bridge = await Bridge.start({ root, port: 0, home, watch: false, experience, browse: { plucker: standIn(home, { solid: shaper }), shaper, ...(site ? { also: [`127.0.0.1:${site.port}`] } : {}), ...browse } });
   const { tab, close } = await openBrowser({ headset, ...open });
   await tab.addInitScript(person);
   const end = async () => {
