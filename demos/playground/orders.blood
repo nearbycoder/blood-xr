@@ -1,0 +1,495 @@
+/// What can be asked for in words: by an agent through `TOOLS`, by the menu near the hand and by the
+/// bar on the page. All of it is data, and every answer says what is there now and what was left out.
+namespace playground
+
+/// Told to the agent before its first word, so it is short and made of examples.
+pub const TOOLS: str = r#"[{
+"name":"build",
+"description":"Builds a thing at once, from JSON, with real physics. Never edit source for this. READY-MADE: {\"from\":\"NAME\"} with NAME one of comet hopper, car, motorcycle, tank, helicopter, plane, hovercraft, spider, cannon, catapult, crane, tower, dummy, ramp, tree, wall, house; add any field below to change it: {\"from\":\"helicopter\",\"look\":\"gold\",\"scale\":1.5,\"set\":{\"main\":{\"rotor\":[4.2,6]}}}. FROM NOTHING: {\"name\":\"buggy\",\"drive\":\"car\",\"speed\":110,\"parts\":[{\"name\":\"body\",\"hull\":[[-1.7,1.1,0.35,0],[-0.4,1.5,0.7,0.1],[1.6,1.3,0.55,0.1]],\"at\":[0,0.6,0],\"look\":\"dark red paint\"},{\"wheel\":[0.38,0.26],\"at\":[0.8,0.38,-1.2],\"mirror\":true},{\"wheel\":[0.42,0.32],\"at\":[0.8,0.42,1.1],\"mirror\":true},{\"seat\":[0.5,0.7,0.5],\"at\":[0,0.85,0.2]},{\"lamp\":0.09,\"at\":[0.45,0.7,-1.65],\"mirror\":true}]}. Metres, degrees, true size; x right, y up, -z FORWARDS; y=0 is the ground it stands on. It appears where they look, clear of them; `at`:[x,z] or [x,y,z] in the world, `turn` and `count` (up to 40) are optional; `ride`:true sits them in it. A part has one SHAPE: box:[w,h,l] cylinder|capsule:[radius,length] (upright; along:\"x\"|\"z\") sphere:r|[w,h,l] cone:[r,h]|[r1,r2,h] wedge:[w,h,l] (rises to the front) torus:[R,r] hull:[[z,w,h,y],..] smooth body from nose to tail | turned:[[r,y],..] vase | cut:[[z,y],..]+deep side view | tube:[[x,y,z],..]+r; WORKING PARTS wheel:[r,w] track:[w,h,l] rotor|prop:[r,blades] wing:[span,chord] jet:[r,len] leg:[len,thick] seat:[w,h,l]|true gun:[r,len] (+power m/s, blast m, every s) lamp:r lever:[r,len] magnet:r rope:[r]+to+length. Fields: name at turn:[x,y,z] on:\"earlier part\" (at is then from that part's at) look:\"red paint|chrome|glass|glow|wood|bone|rubber|stone|cloth|#hex..\" mirror copies:[n,dx,dy,dz] around:n (+about axis) mass round ghost (not solid) model:\"name\". JOINTS (part moves on `on`): hinge|slide|spin:\"x|y|z\" swivel loose, pivot:[x,y,z] from its middle, limits:[a,b], spring, breaks:newtons, quick. `run`: a formula giving hinge degrees, slide metres, spin turns/s, rope metres, lamp or jet 0..1, gun >0.5, else size: \"sin(t*90)*30\" \"toggle(a)*80\" \"near<3\" (t steer gas lift speed height near touched hit ridden lx ly rx ry lt rt a x side i, other parts' names, sin(degrees) clamp mix if smooth(x,s) pulse hold toggle noise). `drive` flies or drives it with built-in balance: car bike tank hover boat plane helicopter fly walk (walk needs legs). `pilot`: follow circle wander flee (it moves by itself, a creature or a rival). fixed:true is a building. 8 to 30 parts look good: a shaped body, glass, trim, lights."
+,"params":{"type":"object"}},{
+"name":"track",
+"description":"Lays a racetrack in one call: {\"shape\":\"oval|kart|circuit|mountain|figure eight\"} or {\"path\":\"S180 L90/40 S60 R60/25^4 J1.2 ..\"}: S metres straight, L|R degrees/radius, ^ climb in metres (a bridge when high), ~ bank in degrees, J a jump of that height. It is driven from the start line round and closes by itself, by stretching straights; bends should add up to 360, or 0 for a figure of eight. Or {\"points\":[[x,z],[x,z,height],..]} to drive through. Options: size (metres round), width 11, kerbs, walls (all round), grass, trees, hills:metres high, bank, car:\"comet hopper\" (puts it on the line), ride:true (sits them in it), rivals:0-6. To change it send only what changes; for a corner send the path again (it is in the answer). {\"remove\":true}. Laps are timed.",
+"params":{"type":"object"}},{
+"name":"change",
+"description":"Changes a thing that is there, keeping it running: {\"thing\":\"car\",\"set\":{\"body\":{\"look\":\"gold\"}},\"parts\":[more parts],\"remove\":[\"part\"],\"look\":\"blue paint\",\"scale\":2,\"drive\":\"fly\",\"speed\":300,\"at\":[x,z],\"turn\":90,\"push\":[x,y,z] m/s,\"name\":\"..\"}. Without `thing` it is the one they look at, or else the newest. Send only what changes.",
+"params":{"type":"object"}},{
+"name":"things",
+"description":"Lists what is there. With {\"thing\":\"name\"}: its blueprint, for changing parts you didn't write.",
+"params":{"type":"object","properties":{"thing":{"type":"string"}}}},{
+"name":"world",
+"description":"One or more of: {\"ride\":\"car\"|false} sits them in it or lets them out, {\"remove\":\"car\"|\"all\"}, {\"undo\":1}, {\"time\":\"night\"|\"noon\"|\"dusk\"|0-24}, {\"gravity\":9.8}, {\"wind\":[x,y,z] m/s}, {\"water\":metres deep, 0 for none}, {\"go\":[x,z]} moves them, {\"boom\":[x,y,z]}, {\"view\":\"seat\"|\"behind\"}.",
+"params":{"type":"object"}}]"#
+
+const MOST_THINGS: u64 = 160
+const MOST_AT_ONCE: u64 = 40
+
+/// How something was before an order, to put it back.
+struct Was {
+    id: u32
+    /// Empty for what wasn't there.
+    source: str
+    pos: math.Vec3
+    yaw: f32
+}
+
+struct Undo { steps: Vec<Vec<Was>> = [] }
+
+priv fn parse_order(args: str) -> std.json.Value {
+    std.json.Value.parse(args) catch { std.json.Bad { .. } => .Null }
+}
+
+/// What a rebuild carries over.
+pub fn keep(g: Game) -> str { g.kept(true) }
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    match name {
+        "build" => g.build(mut w, parse_order(args))
+        "change" => g.change(mut w, parse_order(args))
+        "things" => g.list(parse_order(args))
+        "track" => g.lay(mut w, parse_order(args))
+        "world" => g.settle(mut w, parse_order(args))
+        "@load" => { g.bring_back(mut w, args); "loaded" }
+        _ => ""
+    }
+}
+
+priv fn metre(v: f32) -> str { let k = std.f32.round(v * 10.0) / 10.0; "$k" }
+priv fn spot(p: math.Vec3) -> str { "[${metre(p.x)},${metre(p.y)},${metre(p.z)}]" }
+
+/// What was left out of a blueprint, for the answer.
+priv fn wrong_list(wrongs: [str]) -> str {
+    if wrongs.is_empty() { return "" }
+    let out = " Not done: "
+    for i in 0..std.num.min(wrongs.len(), 6) { if i > 0 { out.push(" ") }; out.push(wrongs[i]) }
+    if wrongs.len() > 6 { out.push(" And ${wrongs.len() - 6} more.") }
+    out
+}
+
+/// `[x, z]` or `[x, y, z]`. Without a height it stands on the ground.
+priv fn place_of(v: std.json.Value) -> Option<(math.Vec3, bool)> {
+    let n = v.len()
+    if n != 2 && n != 3 { return .None }
+    let a: [f32; 3] = [0.0f32; 3]
+    for i in 0..n { a[i] = std.f32.clamp((v.at_view(i)?.as_f64()?).to_f32(), -1200.0, 1200.0) }
+    .Some(if n == 2 { (math.Vec3.new(a[0], 0.0, a[1]), false) } else { (math.Vec3.new(a[0], a[1], a[2]), true) })
+}
+
+// ── Building ───────────────────────────────────────────────────────────────────────────────────
+
+/// The blueprint an order means: a ready-made one, a copy of one that is there, or its own parts.
+priv fn Game.meant(g: Game, v: std.json.Value, mut wrongs: Vec<str>) -> Option<std.json.Value> {
+    let .Some(from) = v.get_view("from") else {
+        let bare = v.clone()
+        for key in ["at", "turn", "count", "ride", "draft", "say", "thing"] { bare = bxr.craft.with_field(bare, key, .Null) }
+        // A name that is a ready-made one, and no parts, can only mean that one.
+        if v.get_view("parts") is .None {
+            let name = bxr.craft.text_field(v, "name") ?? ""
+            if ready(name) is .Some(text) { return .Some(bxr.craft.changed(parse_order(text), bare, mut wrongs)) }
+            wrongs.push("There are no \"parts\". Give \"from\", one of $READY_NAMES, or \"parts\", like [{\"box\":[1,1,1],\"look\":\"red paint\"}].")
+            return .None
+        }
+        return .Some(bare)
+    }
+    let name = from.as_str() ?? ""
+    let base: std.json.Value = .Null
+    if g.find_thing(name) is .Some(i) { base = parse_order(g.yard.things[i].source) }
+    if ready(name) is .Some(text) { base = parse_order(text) }
+    if base.is_null() { wrongs.push("There is nothing called \"$name\" to start from. Ready-made: $READY_NAMES."); return .None }
+    .Some(bxr.craft.changed(base, v, mut wrongs))
+}
+
+fn Game.build(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
+    if !v.is_object() { return "Nothing was built: the arguments are an object, like {\"from\":\"car\"} or {\"name\":\"box\",\"parts\":[{\"box\":[1,1,1]}]}." }
+    let wrongs: Vec<str> = []
+    let .Some(blueprint) = g.meant(v, mut wrongs) else { return "Nothing was built.${wrong_list(wrongs)}" }
+    let plan = bxr.craft.read_plan(blueprint)
+    for m in plan.wrongs { wrongs.push(m.clone()) }
+    for m in g.unknown_models(w, plan) { wrongs.push(m.clone()) }
+    if plan.parts.is_empty() { return "Nothing was built, as no part could be read.${wrong_list(wrongs)}" }
+    if plan.name == "" { plan.name = "thing"; blueprint = bxr.craft.with_field(blueprint, "name", .Str { value: "thing" }) }
+    let count: u64 = 1
+    if bxr.craft.number_field(v, "count") is .Some(n) { count = std.f32.clamp(n, 1.0, MOST_AT_ONCE.to_f32()).to_u64() }
+    let source = blueprint.encode()
+    let at: Option<(math.Vec3, bool)> = .None
+    if v.get_view("at") is .Some(a) {
+        at = place_of(a)
+        if at is .None { wrongs.push("\"at\" is [x,z] or [x,y,z] in the world, so it was put where they look.") }
+    }
+    let turn = bxr.craft.number_field(v, "turn")
+    let undo: Vec<Was> = []
+    let first: u32 = 0
+    let made: u64 = 0
+    let bits = plan.parts.len() * 2
+    for n in 0..count {
+        let (have, shapes) = g.yard.load()
+        if g.yard.things.len() >= MOST_THINGS || have + bits > bxr.craft.MOST_BITS || shapes + plan.parts.len() > bxr.craft.MOST_SHAPES {
+            wrongs.push("The place is as full as a headset can carry, so ${count - n} were left out. Remove something first with world {\"remove\":\"name\"}.")
+            break
+        }
+        let (pos, yaw) = g.place_for(plan, at, turn, n)
+        let id = g.yard.add(mut w, plan.clone(), source, pos, yaw)
+        if first == 0 { first = id }
+        made += 1
+        undo.push(Was { id, source: "", pos, yaw })
+        w.sound(bxr.abi.SND_WHOOSH, pos, 0.35, 0.8)
+    }
+    if made == 0 { return "Nothing was built.${wrong_list(wrongs)}" }
+    g.undo.steps.push(undo)
+    if g.undo.steps.len() > 40 { let _ = g.undo.steps.remove(0) catch { _ => [] } }
+    g.newest = first
+    g.changed_at = g.clock
+    let where = math.Vec3.ZERO
+    if g.yard.find(first) is .Some(i) { where = g.yard.things[i].pos }
+    let ride = ""
+    if bxr.craft.flag_field(v, "ride") { ride = g.sit_in(first) }
+    let size = plan.high.sub(plan.low)
+    let many = if made > 1 { "$made times " } else { "" }
+    "Built \"${plan.name}\" ${many}at ${spot(where)}, ${metre(size.x)} wide, ${metre(size.y)} high and ${metre(size.z)} long.$ride${wrong_list(wrongs)}"
+}
+
+fn Game.unknown_models(g: Game, w: bxr.World, plan: bxr.craft.Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in plan.parts {
+        if p.model == "" || g.yard.kit.has_model(w, p.model) { continue }
+        let known: Vec<str> = []
+        for m in g.yard.kit.models { known.push(m.name.clone()) }
+        out.push("Part \"${p.name}\": there is no model \"${p.model}\", so it shows its own shape. There are ${std.text.join(known, ", ")}, and every mesh of the world that has a name.")
+    }
+    out
+}
+
+/// Where a new thing goes: in front of where they look, on the ground, clear of them and of the rest.
+fn Game.place_for(g: Game, plan: bxr.craft.Plan, at: Option<(math.Vec3, bool)>, turn: Option<f32>, n: u64) -> (math.Vec3, f32) {
+    let look = bxr.input.heading(g.eye)
+    let ahead = math.Quat.from_rotation_y(look).mul_vec3(math.Vec3.NEG_Z)
+    let size = plan.high.sub(plan.low)
+    let half = 0.5 * math.Vec2.new(size.x, size.z).length()
+    // What drives shows its side, and everything else its front.
+    let yaw = look + (if turn is .Some(d) { d * std.f32.PI / 180.0 } else if plan.drive != .None && plan.pilot == .Nobody { 1.0 } else { std.f32.PI })
+    let middle = math.Quat.from_rotation_y(yaw).mul_vec3(math.Vec3.new(0.5 * (plan.low.x + plan.high.x), 0.0, 0.5 * (plan.low.z + plan.high.z)))
+    let foot = -plan.low.y + 0.005
+    if at is .Some(p) {
+        let (goal, high) = p
+        if n > 0 { let a = n.to_f32() * 2.4; goal = goal.add(math.Vec3.new(std.f32.cos(a), 0.0, std.f32.sin(a)).scale((half * 2.0 + 0.4) * std.f32.sqrt(n.to_f32()))) }
+        let floor = floor_under(g.yard, math.Vec3.new(goal.x, 400.0, goal.z))
+        return (math.Vec3.new(goal.x - middle.x, (if high { std.f32.max(goal.y, 0.0) + foot } else { floor + foot }), goal.z - middle.z), yaw)
+    }
+    let from = math.Vec3.new(g.eye.pos.x, 0.0, g.eye.pos.z)
+    let near = std.f32.max(half * 1.25 + 2.4, 2.6)
+    let best = from.add(ahead.scale(near))
+    // Straight ahead first, then to either side and further out.
+    for k in 0..90u64 {
+        let ring = (k / 9).to_f32()
+        let step = (k % 9).to_u32()
+        let side = (if step % 2 == 1 { 1.0 } else { -1.0 }) * ((step + 1) / 2).to_f32() * 0.24
+        let way = math.Quat.from_rotation_y(look + side).mul_vec3(math.Vec3.NEG_Z)
+        let try_at = from.add(way.scale(near + ring * std.f32.max(half, 1.2)))
+        if !g.taken(try_at, half + 0.25) { best = try_at; break }
+        best = from.add(ahead.scale(near + ring * std.f32.max(half, 1.2)))
+    }
+    (math.Vec3.new(best.x - middle.x, floor_under(g.yard, math.Vec3.new(best.x, 400.0, best.z)) + foot, best.z - middle.z), yaw)
+}
+
+priv fn Game.taken(g: Game, at: math.Vec3, half: f32) -> bool {
+    for t in g.yard.things {
+        let mid = t.pos.add(t.rot.mul_vec3(t.middle))
+        let size = t.plan.high.sub(t.plan.low)
+        let r = 0.5 * math.Vec2.new(size.x, size.z).length()
+        let dx = mid.x - at.x
+        let dz = mid.z - at.z
+        if dx * dx + dz * dz < (r + half) * (r + half) { return true }
+    }
+    false
+}
+
+priv fn number_in(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { _ => .None } }
+
+/// A thing by its name, by part of it, or by its number.
+fn Game.find_thing(g: Game, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    if g.yard.named(name) is .Some(i) { return .Some(i) }
+    if number_in(name) is .Some(n) { return g.yard.find(n.to_u32()) }
+    let want = std.text.ascii_lower_str(name)
+    let found: Option<u64> = .None
+    for i in 0..g.yard.things.len() {
+        let has = std.text.ascii_lower_str(g.yard.things[i].name)
+        if has != "" && (std.text.contains(has, want) || std.text.contains(want, has)) { found = .Some(i) }
+    }
+    found
+}
+
+/// The thing an order is about: the one it names, the one they sit in or look at, or the newest.
+priv fn Game.about(g: Game, w: bxr.World, v: std.json.Value) -> Option<u64> {
+    if v.get_view("thing") is .Some(n) { return g.find_thing(n.as_str() ?? n.encode()) }
+    if g.ride.thing is .Some(id) { return g.yard.find(id) }
+    if g.yard.aim(w, g.eye.pos, g.eye.forward(), 80.0) is .Some(hit) { return .Some(hit.0) }
+    if g.yard.find(g.newest) is .Some(i) { return .Some(i) }
+    if g.yard.things.is_empty() { .None } else { .Some(g.yard.things.len() - 1) }
+}
+
+priv fn Game.names(g: Game) -> str {
+    let out: Vec<str> = []
+    for t in g.yard.things {
+        let had = false
+        for o in out { if o == t.name { had = true; break } }
+        if !had { out.push(t.name.clone()) }
+    }
+    if out.is_empty() { "nothing" } else { std.text.join(out, ", ") }
+}
+
+fn Game.change(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
+    let .Some(i) = g.about(w, v) else {
+        let name = bxr.craft.text_field(v, "thing") ?? ""
+        return if name == "" { "There is nothing here yet. Use build." } else { "There is no \"$name\". There is ${g.names()}." }
+    }
+    let wrongs: Vec<str> = []
+    let source = parse_order(g.yard.things[i].source)
+    let next = bxr.craft.changed(source, v, mut wrongs)
+    let id = g.yard.things[i].id
+    let yaw = bxr.input.heading_of(g.yard.things[i].rot.mul_vec3(math.Vec3.NEG_Z))
+    g.undo.steps.push([Was { id, source: g.yard.things[i].source.clone(), pos: g.yard.things[i].pos, yaw }])
+    let text = next.encode()
+    if text != g.yard.things[i].source {
+        let plan = bxr.craft.read_plan(next)
+        for m in plan.wrongs { wrongs.push(m.clone()) }
+        for m in g.unknown_models(w, plan) { wrongs.push(m.clone()) }
+        if plan.parts.is_empty() { return "Nothing was changed, as no part would be left. To take it away use world {\"remove\":\"${g.yard.things[i].name}\"}." }
+        // What grew must not start in the ground.
+        let grown = g.yard.things[i].plan.low.y - plan.low.y
+        g.yard.remake(mut w, i, plan, text)
+        if grown.abs() > 0.02 { let p = g.yard.things[i].pos; g.yard.put(i, math.Vec3.new(p.x, p.y + grown, p.z), yaw) }
+    }
+    let turn = bxr.craft.number_field(v, "turn")
+    let at: Option<(math.Vec3, bool)> = .None
+    if v.get_view("at") is .Some(a) { at = place_of(a); if at is .None { wrongs.push("\"at\" is [x,z] or [x,y,z] in the world.") } }
+    if at.is_some() || turn.is_some() {
+        let pos = g.yard.things[i].pos
+        let to = if turn is .Some(d) { yaw + d * std.f32.PI / 180.0 } else { yaw }
+        if at is .Some(p) {
+            let (goal, high) = p
+            let foot = -g.yard.things[i].plan.low.y + 0.005
+            pos = math.Vec3.new(goal.x, if high { std.f32.max(goal.y, 0.0) + foot } else { floor_under(g.yard, math.Vec3.new(goal.x, 400.0, goal.z)) + foot }, goal.z)
+        }
+        g.yard.put(i, pos, to)
+    }
+    if v.get_view("push") is .Some(p) {
+        if place_of(p) is .Some(k) { g.yard.push(i, k.0) } else { wrongs.push("\"push\" is [x,y,z] in metres a second.") }
+    }
+    let ride = ""
+    if bxr.craft.flag_field(v, "ride") { ride = g.sit_in(id) }
+    g.newest = id
+    g.changed_at = g.clock
+    w.sound(bxr.abi.SND_CLICK, g.yard.things[i].pos, 0.4, 0.8)
+    "Changed \"${g.yard.things[i].name}\".$ride${wrong_list(wrongs)}"
+}
+
+fn Game.list(g: Game, v: std.json.Value) -> str {
+    if v.get_view("thing") is .Some(n) {
+        let name = n.as_str() ?? n.encode()
+        if name == "track" && g.track.shown { return g.track.source.clone() }
+        let .Some(i) = g.find_thing(name) else { return "There is no \"$name\". There is ${g.names()}." }
+        return g.yard.things[i].source.clone()
+    }
+    if g.yard.things.is_empty() && !g.track.shown { return "Nothing yet: an empty plain. Ready-made things: $READY_NAMES." }
+    let (bits, shapes) = g.yard.load()
+    let out = ""
+    for t in g.yard.things { out.push("${t.name} (${t.id}) at ${spot(t.pos)}${if t.ridden { ", they ride it" } else { "" }}; ") }
+    if g.track.shown { out.push("a track of ${std.f32.round(g.track.road.length).to_i64()} m; ") }
+    out.push("$bits of ${bxr.craft.MOST_BITS} pieces and $shapes of ${bxr.craft.MOST_SHAPES} solid shapes used.")
+    out
+}
+
+// ── Everything else ────────────────────────────────────────────────────────────────────────────
+
+/// Sits the person in a thing by its number. Says so, or why not.
+fn Game.sit_in(mut g: Game, id: u32) -> str {
+    let .Some(i) = g.yard.find(id) else { return "" }
+    if g.yard.things[i].seats.is_empty() && g.yard.things[i].plan.drive == .None { return " It has no seat to sit in; add {\"seat\":true,\"at\":[x,y,z]}." }
+    g.ride.board(id)
+    " They sit in it now."
+}
+
+fn Game.settle(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let .Object { keys, values } = v else { return "The arguments are an object, like {\"time\":\"night\"}." }
+    for k in 0..keys.len() {
+        let key: str = keys[k].clone()
+        let to: std.json.Value = values[k].clone()
+        let said = match key {
+            "ride" => g.order_ride(mut w, to)
+            "remove" => g.order_remove(mut w, to)
+            "undo" => g.order_undo(mut w, to)
+            "time" => {
+                if hour_of(to.as_str() ?? to.encode()) is .Some(h) { g.land.goal = std.f32.clamp(h, 0.0, 24.0); "It turns to ${metre(g.land.goal)} o'clock." }
+                else { "\"time\" is an hour from 0 to 24, or night, dawn, morning, noon, afternoon, sunset or dusk." }
+            }
+            "gravity" => {
+                if to.as_f64() is .Some(n) { g.yard.phys.gravity = math.Vec3.new(0.0, -std.f32.clamp(n.to_f32(), -5.0, 40.0), 0.0); g.yard.stir(); "Gravity is ${metre(-g.yard.phys.gravity.y)}. Earth has 9.8 and the moon 1.6." }
+                else { "\"gravity\" is a number: 9.8 on earth, 1.6 on the moon, 0 for none." }
+            }
+            "wind" => {
+                if place_of(to) is .Some(p) { g.yard.wind = p.0; g.yard.stir(); "The wind blows at ${metre(p.0.length())} m/s." } else { "\"wind\" is [x,y,z] in metres a second." }
+            }
+            "water" => {
+                let n = (to.as_f64() ?? 0.0).to_f32()
+                g.land.depth = std.f32.clamp(n, 0.0, 30.0)
+                g.flood()
+                if g.land.depth > 0.0 { "Water stands ${metre(g.land.depth)} metres deep." } else { "The water is gone." }
+            }
+            "go" => {
+                if place_of(to) is .Some(p) { if g.ride.busy() { g.ride.leave(mut w, mut g.yard, g.eye) }; g.loco.go(math.Vec3.new(p.0.x, floor_under(g.yard, math.Vec3.new(p.0.x, 400.0, p.0.z)), p.0.z), bxr.input.heading(g.eye)); "They stand at ${spot(p.0)}." } else { "\"go\" is [x,z]." }
+            }
+            "boom" => { if place_of(to) is .Some(p) { g.yard.burst(p.0, 8.0); "Boom." } else { "\"boom\" is [x,y,z]." } }
+            "view" => { g.ride.look = if (to.as_str() ?? "") == "behind" { .Behind } else { .Seat }; "They see it from ${if g.ride.look == .Behind { "behind" } else { "the seat" }}." }
+            "say" | "thing" => continue
+            _ => "\"$key\" isn't one of ride, remove, undo, time, gravity, wind, water, go, boom and view."
+        }
+        out.push(said)
+    }
+    g.changed_at = g.clock
+    if out.is_empty() { "Give at least one of ride, remove, undo, time, gravity, wind, water, go, boom and view." } else { std.text.join(out, " ") }
+}
+
+priv fn Game.order_ride(mut g: Game, mut w: bxr.World, to: std.json.Value) -> str {
+    if to.as_bool() is .Some(b) {
+        if !b { if !g.ride.busy() { return "They aren't in anything." }; g.ride.leave(mut w, mut g.yard, g.eye); return "They are out." }
+    }
+    let i = if to.as_str() is .Some(s) { g.find_thing(s) } else { g.nearest_seat(60.0) }
+    let .Some(n) = i else { return "There is nothing like that to ride. There is ${g.names()}." }
+    let id = g.yard.things[n].id
+    let name = g.yard.things[n].name.clone()
+    "\"$name\":${g.sit_in(id)}"
+}
+
+fn Game.take_away(mut g: Game, mut w: bxr.World, i: u64) -> Was {
+    let t = g.yard.things[i]
+    let was = Was { id: t.id, source: t.source.clone(), pos: t.pos, yaw: bxr.input.heading_of(t.rot.mul_vec3(math.Vec3.NEG_Z)) }
+    if g.ride.thing == .Some(was.id) { g.ride.leave(mut w, mut g.yard, g.eye) }
+    g.dust.poof(g.yard.things[i].pos.add(math.Vec3.Y.scale(0.4)), g.yard.things[i].reach)
+    g.yard.remove(mut w, i)
+    was
+}
+
+priv fn Game.order_remove(mut g: Game, mut w: bxr.World, to: std.json.Value) -> str {
+    let gone: Vec<Was> = []
+    let name = to.as_str() ?? to.encode()
+    if name == "all" || name == "everything" {
+        while g.yard.things.len() > 0 { gone.push(g.take_away(mut w, g.yard.things.len() - 1)) }
+        let n = gone.len()
+        if g.track.shown { gone.push(Was { id: TRACK_ID, source: g.track.source.clone(), pos: math.Vec3.ZERO, yaw: 0.0 }); g.clear_track(mut w) }
+        g.undo.steps.push(gone)
+        return "All $n are gone. Undo brings them back."
+    }
+    let names: Vec<str> = [name]
+    if to.is_array() { names = []; for k in 0..to.len() { if to.at_view(k) is .Some(q) { names.push(q.as_str() ?? q.encode()) } } }
+    let missing = ""
+    for n in names {
+        if n == "track" && g.track.shown && g.find_thing(n) is .None { gone.push(Was { id: TRACK_ID, source: g.track.source.clone(), pos: math.Vec3.ZERO, yaw: 0.0 }); g.clear_track(mut w); continue }
+        let .Some(i) = g.find_thing(n) else { missing.push(" There is no \"$n\"; there is ${g.names()}."); continue }
+        // One name takes everything of that name.
+        let exact = g.yard.things[i].name.clone()
+        let by_number = number_in(n) is .Some(_)
+        gone.push(g.take_away(mut w, i))
+        if by_number { continue }
+        while g.yard.named(exact) is .Some(k) { gone.push(g.take_away(mut w, k)) }
+    }
+    let n = gone.len()
+    if n > 0 { g.undo.steps.push(gone) }
+    "Took away $n.$missing"
+}
+
+priv fn Game.order_undo(mut g: Game, mut w: bxr.World, to: std.json.Value) -> str {
+    let n = std.f32.clamp((to.as_f64() ?? 1.0).to_f32(), 1.0, 40.0).to_u64()
+    let done: u64 = 0
+    for _ in 0..n {
+        let step = g.undo.steps.pop() catch { std.NotFound { .. } => break }
+        done += 1
+        for was in step {
+            if was.id == TRACK_ID {
+                if was.source == "" { g.clear_track(mut w) } else { let quiet: Vec<str> = []; let _ = g.lay_as(mut w, parse_order(was.source), mut quiet) }
+                continue
+            }
+            let now = g.yard.find(was.id)
+            if was.source == "" { if now is .Some(i) { let _ = g.take_away(mut w, i) }; continue }
+            let plan = bxr.craft.read_plan(parse_order(was.source))
+            if now is .Some(i) {
+                g.yard.remake(mut w, i, plan, was.source)
+                g.yard.put(i, was.pos, was.yaw)
+            } else {
+                // It comes back under its old number, so that earlier steps still find it.
+                let id = g.yard.add(mut w, plan, was.source, was.pos, was.yaw)
+                if g.yard.find(id) is .Some(i) { g.yard.things[i].id = was.id }
+            }
+        }
+    }
+    if done == 0 { "There is nothing left to undo." } else if done == 1 { "Undone." } else { "$done undone." }
+}
+
+/// The nearest thing with a seat, within `reach` of its edge.
+fn Game.nearest_seat(g: Game, reach: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let close = reach
+    for i in 0..g.yard.things.len() {
+        if g.yard.things[i].seats.is_empty() || g.ride.thing == .Some(g.yard.things[i].id) { continue }
+        let mid = g.yard.things[i].pos.add(g.yard.things[i].rot.mul_vec3(g.yard.things[i].middle))
+        let d = mid.distance(g.eye.pos) - g.yard.things[i].reach
+        if d < close { close = d; best = .Some(i) }
+    }
+    best
+}
+
+// ── Keeping ────────────────────────────────────────────────────────────────────────────────────
+
+/// Everything that is there, as text: `[{"at":[..],"turn":..,"b":{blueprint}}, ..]`.
+fn Game.kept(g: Game, all: bool) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_f32("hour", g.land.goal)
+    o.field_f32("water", g.land.depth)
+    if g.track.shown {
+        o.key("track")
+        o.value(parse_order(g.track.source))
+        o.field_f32("best", g.track.race.best)
+    }
+    o.key("things")
+    o.begin_array()
+    for t in g.yard.things {
+        o.begin_object()
+        o.key("at")
+        o.begin_array()
+        o.f32(std.f32.round(t.pos.x * 100.0) / 100.0)
+        o.f32(std.f32.round(t.pos.y * 100.0) / 100.0)
+        o.f32(std.f32.round(t.pos.z * 100.0) / 100.0)
+        o.end_array()
+        o.field_f32("turn", std.f32.round(bxr.input.heading_of(t.rot.mul_vec3(math.Vec3.NEG_Z)) * 1000.0) / 1000.0)
+        o.key("b")
+        o.value(parse_order(t.source))
+        o.end_object()
+    }
+    o.end_array()
+    let _ = all
+    o.end_object()
+    o.finish()
+}
+
+fn Game.bring_back(mut g: Game, mut w: bxr.World, text: str) {
+    let v = parse_order(text)
+    if bxr.craft.number_field(v, "hour") is .Some(h) { g.land.goal = std.f32.clamp(h, 0.0, 24.0); g.land.hour = g.land.goal }
+    if bxr.craft.number_field(v, "water") is .Some(d) { g.land.depth = std.f32.clamp(d, 0.0, 30.0); g.flood() }
+    if v.get_view("track") is .Some(t) {
+        let quiet: Vec<str> = []
+        if g.lay_as(mut w, t.to_owned(), mut quiet) { g.track.race.best = bxr.craft.number_field(v, "best") ?? 0.0 }
+    }
+    let .Some(all) = v.get_view("things") else { return }
+    for i in 0..std.num.min(all.len(), MOST_THINGS) {
+        let .Some(one) = all.at_view(i) else { continue }
+        let .Some(b) = one.get_view("b") else { continue }
+        let plan = bxr.craft.read_plan(b)
+        if plan.parts.is_empty() { continue }
+        let at = math.Vec3.ZERO
+        if one.get_view("at") is .Some(a) { if place_of(a) is .Some(p) { at = p.0 } }
+        // One that was left on its side or in the air stands on its feet again.
+        at.y = std.f32.max(at.y, -plan.low.y + 0.005)
+        let _ = g.yard.add(mut w, plan, b.encode(), at, bxr.craft.number_field(one, "turn") ?? 0.0)
+    }
+}

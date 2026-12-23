@@ -9,6 +9,7 @@ priv const REST_TIME: f32 = 0.5
 /// Advances to `dt` seconds later. Call it once a frame, after `move_to` and `hold`.
 pub fn Physics.step(mut p: Physics, dt: f32) {
     p.touches.clear()
+    p.links.broken.clear()
     if !(dt > 0.0) { return }
     let span = std.f32.min(dt, STEP * MAX_STEPS)
     for i in 0..p.live.len() {
@@ -25,6 +26,8 @@ pub fn Physics.step(mut p: Physics, dt: f32) {
             p.goal[i].from_pos = p.goal[i].pos
             p.goal[i].from_rot = p.goal[i].rot
         }
+        p.force[i] = math.Vec3.ZERO
+        p.torque[i] = math.Vec3.ZERO
     }
 }
 
@@ -51,10 +54,12 @@ priv fn tick(mut p: Physics, along: f32, span: f32) {
     begin_movers(mut p, along)
     update_pairs(mut p)
     update_contacts(mut p)
+    blow(mut p)
     add_movers(mut p, along, span)
     solve(mut p)
     report(mut p)
     move_bodies(mut p)
+    snap(mut p)
     sleep(mut p)
 }
 
@@ -112,7 +117,7 @@ priv fn add_movers(mut p: Physics, along: f32, span: f32) {
     let subs = std.num.max(p.substeps, 1)
     let sub = STEP / subs.to_f32()
     for i in 0..p.live.len() {
-        if !p.awake[i] { p.solver.index.push(0); continue }
+        if !p.awake[i] || p.class[i] == LIMB { p.solver.index.push(0); continue }
         p.solver.index.push(p.solver.movers.len().to_u32())
         p.solver.movers.push(Mover { v: lift(p.vel[i]), w: lift(p.spin[i]) })
         if p.class[i] == HAND { p.solver.gears.push(Gear { slot: i.to_u32() }); continue }
@@ -121,7 +126,7 @@ priv fn add_movers(mut p: Physics, along: f32, span: f32) {
             loose: true
             inv_mass: p.inv_mass[i]
             inv_inertia: world_inverse_inertia(p.basis[i], p.inv_inertia[i])
-            fall: lift(p.gravity.scale(p.traits[i].gravity * sub))
+            fall: lift(p.gravity.scale(p.traits[i].gravity).add(p.force[i].add(p.gust[i]).scale(p.inv_mass[i])).scale(sub))
             keep_v: 1.0 / (1.0 + sub * p.traits[i].linear_damping)
             keep_w: 1.0 / (1.0 + sub * p.traits[i].angular_damping)
         }
@@ -133,8 +138,10 @@ priv fn add_movers(mut p: Physics, along: f32, span: f32) {
             g.pace = p.goal[i].pos.distance(p.goal[i].from_pos) / span
             g.pace_turn = turn_between(p.goal[i].from_rot, p.goal[i].rot).length() / span
         }
+        g.wring = lift(out_of(g.inv_inertia, p.torque[i].add(p.swirl[i])).scale(sub))
         p.solver.gears.push(g)
     }
+    for slot in p.limbs { p.solver.index[slot.to_u64()] = p.solver.index[p.owner[slot.to_u64()].to_u64()] }
 }
 
 /// Notes which contacts pressed for the first time.
@@ -158,9 +165,11 @@ priv fn report(mut p: Physics) {
         let a = p.pairs.contacts[c].a
         let b = p.pairs.contacts[c].b
         let ia = a.to_u64()
+        let oa = p.owner[ia]
+        let ob = p.owner[b.to_u64()]
         p.touches.push(Touch {
-            a: BodyId { slot: a, gen: p.gen[ia] }
-            b: BodyId { slot: b, gen: p.gen[b.to_u64()] }
+            a: BodyId { slot: oa, gen: p.gen[oa.to_u64()] }
+            b: BodyId { slot: ob, gen: p.gen[ob.to_u64()] }
             point: p.pos[ia].add(out_of(p.basis[ia], p.pairs.contacts[c].on_a[at]))
             normal: p.pairs.contacts[c].normal
             impulse, speed
@@ -217,6 +226,7 @@ priv fn move_bodies(mut p: Physics) {
         p.spin[g] = w
         let edge = v.length() + w.length() * p.solid[g].bound
         p.still[g] = if edge > REST_SPEED || p.goal[g].strength > 0.0 { 0.0 } else { p.still[g] + STEP }
+        if p.chain[g] != NO_SLOT { move_limbs(mut p, g) }
     }
 }
 
@@ -254,15 +264,26 @@ priv fn sleep(mut p: Physics) {
     for i in 0..p.live.len() { p.solver.calm.push(p.still[i]) }
     for c in 0..p.pairs.contacts.len() {
         if !p.pairs.contacts[c].touching { continue }
-        let a = p.pairs.contacts[c].a.to_u64()
-        let b = p.pairs.contacts[c].b.to_u64()
+        let a = p.owner[p.pairs.contacts[c].a.to_u64()].to_u64()
+        let b = p.owner[p.pairs.contacts[c].b.to_u64()].to_u64()
         if !p.awake[a] || !p.awake[b] { continue }
         // Resting on a moving hand isn't rest.
         if p.class[a] == HAND { p.solver.calm[b] = 0.0; continue }
         if p.class[b] == HAND { p.solver.calm[a] = 0.0; continue }
-        let ra = root_of(mut p.root, a.to_u32())
-        let rb = root_of(mut p.root, b.to_u32())
-        if ra < rb { p.root[rb.to_u64()] = ra } else { p.root[ra.to_u64()] = rb }
+        unite(mut p, a, b)
+    }
+    for l in 0..p.links.links.len() {
+        if !p.links.links[l].live { continue }
+        let a = p.links.links[l].a.to_u64()
+        let b = p.links.links[l].b.to_u64()
+        if p.awake[a] && p.awake[b] && p.class[a] == LOOSE && p.class[b] == LOOSE { unite(mut p, a, b) }
+    }
+    for w in 0..p.wheels.wheels.len() {
+        let under = p.wheels.wheels[w].under
+        if !p.wheels.wheels[w].live || under == NO_SLOT { continue }
+        let a = p.wheels.wheels[w].slot.to_u64()
+        let b = under.to_u64()
+        if p.awake[a] && p.awake[b] && p.class[b] == LOOSE { unite(mut p, a, b) }
     }
     for m in 1..p.solver.gears.len() {
         let i = p.solver.gears[m].slot.to_u64()
@@ -280,11 +301,26 @@ priv fn sleep(mut p: Physics) {
         p.spin[i] = math.Vec3.ZERO
         p.prev_pos[i] = p.pos[i]
         p.prev_rot[i] = p.rot[i]
+        let limb = p.chain[i]
+        while limb != NO_SLOT {
+            let k = limb.to_u64()
+            p.awake[k] = false
+            p.vel[k] = math.Vec3.ZERO
+            p.spin[k] = math.Vec3.ZERO
+            limb = p.chain[k]
+        }
         if i != r {
             p.ring[i] = p.ring[r]
             p.ring[r] = i.to_u32()
         }
     }
+}
+
+/// Puts two bodies in one island.
+priv fn unite(mut p: Physics, a: u64, b: u64) {
+    let ra = root_of(mut p.root, a.to_u32())
+    let rb = root_of(mut p.root, b.to_u32())
+    if ra < rb { p.root[rb.to_u64()] = ra } else { p.root[ra.to_u64()] = rb }
 }
 
 priv fn root_of(mut root: [u32], i: u32) -> u32 {

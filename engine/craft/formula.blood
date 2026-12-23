@@ -1,0 +1,325 @@
+/// A small sum for a value over time: `40*sin(t*3)`, `if(near<2, 90, 0)`, `hold(60*rx, -90, 90)`.
+///
+/// It is read once into steps for a stack, so working it out allocates nothing, always ends and can't
+/// fail. Functions that remember something keep it in slots that belong to one use of the formula.
+namespace bxr.craft
+
+const NAMES: [str; 28] = [
+    "t", "dt", "lx", "ly", "rx", "ry", "lt", "rt", "lg", "rg", "a", "b", "x", "y",
+    "speed", "forward", "height", "ridden", "near", "touched", "hit", "steer", "gas", "lift", "side", "i", "pi", "seed",
+]
+
+pub const VAR_T: u64 = 0
+pub const VAR_DT: u64 = 1
+pub const VAR_LX: u64 = 2
+pub const VAR_LT: u64 = 6
+pub const VAR_A: u64 = 10
+pub const VAR_SPEED: u64 = 14
+pub const VAR_FORWARD: u64 = 15
+pub const VAR_HEIGHT: u64 = 16
+pub const VAR_RIDDEN: u64 = 17
+pub const VAR_NEAR: u64 = 18
+pub const VAR_TOUCHED: u64 = 19
+pub const VAR_HIT: u64 = 20
+pub const VAR_STEER: u64 = 21
+pub const VAR_GAS: u64 = 22
+pub const VAR_LIFT: u64 = 23
+pub const VAR_SIDE: u64 = 24
+pub const VAR_I: u64 = 25
+pub const VAR_PI: u64 = 26
+pub const VAR_SEED: u64 = 27
+pub const VARS: u64 = 28
+
+/// Name, how many arguments it needs at least and at most, and how many slots it remembers.
+struct Fn { name: str, least: u64, most: u64, slots: u64 }
+
+const FNS: [Fn; 20] = [
+    Fn { name: "sin", least: 1, most: 1, slots: 0 }, Fn { name: "cos", least: 1, most: 1, slots: 0 }
+    Fn { name: "abs", least: 1, most: 1, slots: 0 }, Fn { name: "min", least: 2, most: 2, slots: 0 }
+    Fn { name: "max", least: 2, most: 2, slots: 0 }, Fn { name: "clamp", least: 3, most: 3, slots: 0 }
+    Fn { name: "if", least: 3, most: 3, slots: 0 }, Fn { name: "sqrt", least: 1, most: 1, slots: 0 }
+    Fn { name: "floor", least: 1, most: 1, slots: 0 }, Fn { name: "sign", least: 1, most: 1, slots: 0 }
+    Fn { name: "mix", least: 3, most: 3, slots: 0 }, Fn { name: "noise", least: 1, most: 1, slots: 0 }
+    Fn { name: "pulse", least: 1, most: 1, slots: 0 }, Fn { name: "hold", least: 1, most: 3, slots: 1 }
+    Fn { name: "toggle", least: 1, most: 1, slots: 2 }, Fn { name: "smooth", least: 1, most: 2, slots: 1 }
+    Fn { name: "ramp", least: 2, most: 2, slots: 1 }, Fn { name: "since", least: 1, most: 1, slots: 2 }
+    Fn { name: "count", least: 1, most: 1, slots: 2 }, Fn { name: "tri", least: 1, most: 1, slots: 0 }
+]
+
+@derive(Copy)
+enum Step {
+    Number { n: f32 }
+    Var { k: u32 }
+    /// What another part reads now, by its place in the list of names the formula was read with.
+    Other { k: u32 }
+    Neg, Not, Add, Sub, Mul, Div, Mod, Pow, Less, More, AtMost, AtLeast, Same, Differs, And, Or
+    Call { f: u32, args: u32, slot: u32 }
+}
+
+pub struct Formula {
+    steps: Vec<Step> = []
+    pub slots: u64 = 0
+}
+
+pub struct Wrong { pub text: str }
+
+const DEEPEST: u64 = 24
+
+struct Reader {
+    b: [u8]
+    at: u64 = 0
+    depth: u64 = 0
+}
+
+/// Reads `text`. `others` are names whose readings it may use, besides [`NAMES`].
+pub fn Formula.read(text: str, others: [str]) -> Formula fails { Wrong } {
+    let f = Formula {}
+    let bytes: [u8] = text
+    if bytes.len() > 400 { fail Wrong { text: "A formula is at most 400 characters." } }
+    let at: u64 = 0
+    choice(bytes, mut at, mut f, others, 0)?
+    skip(bytes, mut at)
+    if at < bytes.len() { fail Wrong { text: "In \"$text\", \"${words(bytes[at..bytes.len()])}\" wasn't expected." } }
+    // One stack serves every formula, so none may need more of it than there is.
+    let height: i64 = 0
+    for s in f.steps {
+        height += match s {
+            .Number { .. } | .Var { .. } | .Other { .. } => 1
+            .Neg | .Not => 0
+            .Call { args, .. } => 1 - args.to_i64()
+            _ => -1
+        }
+        if height > DEEPEST.to_i64() { fail Wrong { text: "\"$text\" is too deep; split it over two parts." } }
+    }
+    f
+}
+
+pub fn Formula.is_empty(f: Formula) -> bool { f.steps.len() == 0 }
+
+/// Bytes as text, whatever they hold.
+fn words(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    out.into_str_lossy()
+}
+
+/// "a, b, c".
+fn list(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() { out = if i == 0 { names[i].clone() } else { "$out, ${names[i]}" } }
+    out
+}
+
+priv fn skip(b: [u8], mut at: u64) { while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 } }
+
+/// Takes `c` if it comes next.
+priv fn take(b: [u8], mut at: u64, c: u8) -> bool {
+    skip(b, mut at)
+    if at < b.len() && b[at] == c { at += 1; return true }
+    false
+}
+
+priv fn take2(b: [u8], mut at: u64, c: u8, d: u8) -> bool {
+    skip(b, mut at)
+    if at + 1 < b.len() && b[at] == c && b[at + 1] == d { at += 2; return true }
+    false
+}
+
+/// `a ? b : c`, the loosest of all.
+priv fn choice(b: [u8], mut at: u64, mut f: Formula, others: [str], depth: u64) fails { Wrong } {
+    if depth > DEEPEST { fail Wrong { text: "Too many brackets inside each other." } }
+    level(b, mut at, mut f, others, depth, 0)?
+    if take(b, mut at, '?') {
+        choice(b, mut at, mut f, others, depth + 1)?
+        if !take(b, mut at, ':') { fail Wrong { text: "After \"?\" comes \"a : b\"; the \":\" is missing." } }
+        choice(b, mut at, mut f, others, depth + 1)?
+        f.steps.push(.Call { f: 6, args: 3, slot: 0 })
+    }
+}
+
+/// 0 or, 1 and, 2 comparisons, 3 plus and minus, 4 times and over.
+priv fn level(b: [u8], mut at: u64, mut f: Formula, others: [str], depth: u64, n: u64) fails { Wrong } {
+    if n == 5 { return power(b, mut at, mut f, others, depth)? }
+    level(b, mut at, mut f, others, depth, n + 1)?
+    while true {
+        let s: Step = match n {
+            0 => if take2(b, mut at, '|', '|') { .Or } else { return }
+            1 => if take2(b, mut at, '&', '&') { .And } else { return }
+            2 => if take2(b, mut at, '<', '=') { .AtMost } else if take2(b, mut at, '>', '=') { .AtLeast } else if take2(b, mut at, '=', '=') { .Same }
+                else if take2(b, mut at, '!', '=') { .Differs } else if take(b, mut at, '<') { .Less } else if take(b, mut at, '>') { .More } else { return }
+            3 => if take(b, mut at, '+') { .Add } else if take(b, mut at, '-') { .Sub } else { return }
+            _ => if take(b, mut at, '*') { .Mul } else if take(b, mut at, '/') { .Div } else if take(b, mut at, '%') { .Mod } else { return }
+        }
+        level(b, mut at, mut f, others, depth, n + 1)?
+        f.steps.push(s)
+    }
+}
+
+priv fn power(b: [u8], mut at: u64, mut f: Formula, others: [str], depth: u64) fails { Wrong } {
+    unary(b, mut at, mut f, others, depth)?
+    if take(b, mut at, '^') {
+        unary(b, mut at, mut f, others, depth)?
+        f.steps.push(.Pow)
+    }
+}
+
+priv fn unary(b: [u8], mut at: u64, mut f: Formula, others: [str], depth: u64) fails { Wrong } {
+    if depth > DEEPEST { fail Wrong { text: "Too many brackets inside each other." } }
+    if take(b, mut at, '-') { unary(b, mut at, mut f, others, depth + 1)?; f.steps.push(.Neg); return }
+    if take(b, mut at, '+') { return unary(b, mut at, mut f, others, depth + 1)? }
+    if take(b, mut at, '!') { unary(b, mut at, mut f, others, depth + 1)?; f.steps.push(.Not); return }
+    if take(b, mut at, '(') {
+        choice(b, mut at, mut f, others, depth + 1)?
+        if !take(b, mut at, ')') { fail Wrong { text: "A \")\" is missing." } }
+        return
+    }
+    skip(b, mut at)
+    let from = at
+    while at < b.len() && ((b[at] >= '0' && b[at] <= '9') || b[at] == '.') { at += 1 }
+    if at > from { f.steps.push(.Number { n: decimal(b[from..at]) }); return }
+    while at < b.len() && is_letter(b[at], at > from) { at += 1 }
+    if at == from {
+        if at >= b.len() { fail Wrong { text: "The formula stops too early; a number or a name is missing at its end." } }
+        fail Wrong { text: "\"${words(b[at..at + 1])}\" can't stand there; a number, a name or a bracket can." }
+    }
+    let name = words(b[from..at])
+    if take(b, mut at, '(') { return call(b, mut at, mut f, others, depth, name)? }
+    for k in 0..others.len() { if others[k] == name { f.steps.push(.Other { k: k.to_u32() }); return } }
+    for k in 0..NAMES.len() { if NAMES[k] == name { f.steps.push(.Var { k: k.to_u32() }); return } }
+    fail Wrong { text: "A formula doesn't know \"$name\". It knows ${list(NAMES)}, and the names of parts." }
+}
+
+/// Letters, then digits and underscores too.
+priv fn is_letter(c: u8, later: bool) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (later && (c == '_' || (c >= '0' && c <= '9')))
+}
+
+priv fn call(b: [u8], mut at: u64, mut f: Formula, others: [str], depth: u64, name: str) fails { Wrong } {
+    let which = FNS.len()
+    for k in 0..FNS.len() { if FNS[k].name == name { which = k; break } }
+    if which == FNS.len() {
+        let all: Vec<str> = []
+        for k in FNS { all.push(k.name.clone()) }
+        fail Wrong { text: "There is no \"$name()\". There are ${list(all)}." }
+    }
+    let args: u64 = 0
+    if !take(b, mut at, ')') {
+        while true {
+            choice(b, mut at, mut f, others, depth + 1)?
+            args += 1
+            if take(b, mut at, ',') { continue }
+            if take(b, mut at, ')') { break }
+            fail Wrong { text: "\"$name(\" isn't closed." }
+        }
+    }
+    let k = FNS[which]
+    if args < k.least || args > k.most {
+        fail Wrong { text: if k.least == k.most { "\"$name\" takes ${k.least} value(s); it got $args." } else { "\"$name\" takes ${k.least} to ${k.most} values; it got $args." } }
+    }
+    f.steps.push(.Call { f: which.to_u32(), args: args.to_u32(), slot: f.slots.to_u32() })
+    f.slots += k.slots
+}
+
+priv fn decimal(b: [u8]) -> f32 {
+    let n: f32 = 0.0
+    let small: f32 = 0.0
+    for c in b {
+        if c == '.' { small = 1.0; continue }
+        n = n * 10.0 + (c - '0').to_f32()
+        small *= 10.0
+    }
+    if small > 1.0 { n / small } else { n }
+}
+
+priv fn yes(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Works it out. `keep` holds `slots` numbers, zero at first.
+pub fn Formula.value(f: Formula, vars: [f32], others: [f32], mut keep: [f32]) -> f32 {
+    let s: [f32; 32] = [0.0f32; 32]
+    let n: u64 = 0
+    let dt = vars[VAR_DT]
+    for step in f.steps {
+        match step {
+            .Number { n: v } => { s[n] = v; n += 1 }
+            .Var { k } => { s[n] = vars[k.to_u64()]; n += 1 }
+            .Other { k } => { s[n] = others[k.to_u64()]; n += 1 }
+            .Neg => { s[n - 1] = -s[n - 1] }
+            .Not => { s[n - 1] = yes(s[n - 1] < 0.5) }
+            .Call { f: which, args, slot } => {
+                let from = n - args.to_u64()
+                let a = s[from]
+                let b = if args > 1 { s[from + 1] } else { 0.0 }
+                let c = if args > 2 { s[from + 2] } else { 0.0 }
+                let k = slot.to_u64()
+                s[from] = match which {
+                    0 => std.f32.sin(a)
+                    1 => std.f32.cos(a)
+                    2 => a.abs()
+                    3 => if a < b { a } else { b }
+                    4 => if a > b { a } else { b }
+                    5 => if a < b { b } else if a > c { c } else { a }
+                    6 => if a > 0.5 { b } else { c }
+                    7 => std.f32.sqrt(if a > 0.0 { a } else { 0.0 })
+                    8 => std.f32.floor(a)
+                    9 => if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 }
+                    10 => a + (b - a) * c
+                    11 => bxr.geo.simplex2(7, a, 3.7)
+                    12 => yes(a - std.f32.floor(a) < 0.5)
+                    13 => {
+                        let v = keep[k] + a * dt
+                        if args > 1 && v < b { v = b }
+                        if args > 2 && v > c { v = c }
+                        keep[k] = v
+                        v
+                    }
+                    14 => {
+                        if a > 0.5 && keep[k + 1] < 0.5 { keep[k] = 1.0 - keep[k] }
+                        keep[k + 1] = a
+                        keep[k]
+                    }
+                    15 => {
+                        keep[k] += (a - keep[k]) * (1.0 - std.f32.exp(-dt / (if args > 1 && b > 0.01 { b } else { 0.3 })))
+                        keep[k]
+                    }
+                    16 => {
+                        let most = b.abs() * dt
+                        let d = a - keep[k]
+                        keep[k] += if d > most { most } else if d < -most { -most } else { d }
+                        keep[k]
+                    }
+                    17 => {
+                        // Kept as time left out of a very long time, so that never is far away.
+                        if a > 0.5 && keep[k + 1] < 0.5 { keep[k] = 1.0e6 } else if keep[k] > 0.0 { keep[k] -= dt }
+                        keep[k + 1] = a
+                        1.0e6 - keep[k]
+                    }
+                    18 => {
+                        if a > 0.5 && keep[k + 1] < 0.5 { keep[k] += 1.0 }
+                        keep[k + 1] = a
+                        keep[k]
+                    }
+                    _ => (((a - std.f32.floor(a)) * 2.0) - 1.0).abs() * 2.0 - 1.0
+                }
+                n = from + 1
+            }
+            _ => {
+                let a = s[n - 2]
+                let b = s[n - 1]
+                n -= 1
+                s[n - 1] = match step {
+                    .Add => a + b, .Sub => a - b, .Mul => a * b
+                    .Div => if b.abs() < 1.0e-6 { 0.0 } else { a / b }
+                    .Mod => if b.abs() < 1.0e-6 { 0.0 } else { a - b * std.f32.floor(a / b) }
+                    .Pow => std.f32.pow(a.abs(), b)
+                    .Less => yes(a < b), .More => yes(a > b), .AtMost => yes(a <= b), .AtLeast => yes(a >= b)
+                    .Same => yes((a - b).abs() < 1.0e-4), .Differs => yes((a - b).abs() >= 1.0e-4)
+                    .And => yes(a > 0.5 && b > 0.5), .Or => yes(a > 0.5 || b > 0.5)
+                    _ => 0.0
+                }
+            }
+        }
+    }
+    let v = if n > 0 { s[0] } else { 0.0 }
+    // Whatever was asked for, what comes out is a number that nothing trips over.
+    if v == v && v.abs() < 1.0e6 { v } else { 0.0 }
+}

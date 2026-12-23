@@ -36,6 +36,8 @@ pub enum Shape {
     Capsule { radius: f32, half: f32 }
     /// Solid below, open along local +Y, endless. Static only.
     Plane
+    /// Touches nothing by itself. For a body made of pieces, see `Physics.add_pieces`.
+    Nothing
 }
 
 /// What to add to the world. Every field but `shape` has a default.
@@ -59,6 +61,8 @@ pub struct Body {
     /// Two bodies meet when each one's `layer` has a bit in the other's `hits`.
     pub layer: u32 = 1
     pub hits: u32 = 0xffff_ffff
+    /// Bodies of one family, a number from 1 to 0x7fff_ffff, never meet: the parts of one machine.
+    pub family: u32 = 0
 }
 
 /// Two bodies that started touching during the last `step`.
@@ -103,11 +107,16 @@ const PLANE: u32 = 0
 const BOX: u32 = 1
 const CAPSULE: u32 = 2
 const SPHERE: u32 = 3
+/// The body of a compound. Its limbs do the touching.
+const NOTHING: u32 = 4
 
 /// How a body takes part this step.
 const FIXED: u8 = 0
 const HAND: u8 = 1
 const LOOSE: u8 = 2
+/// A piece of another body, in a slot of its own so that finding and solving contacts needs no special
+/// case. It goes where its owner goes.
+const LIMB: u8 = 3
 
 const NO_SLOT: u32 = 0xffff_ffff
 
@@ -121,6 +130,11 @@ struct Goal {
     /// Zero when the body isn't held.
     strength: f32 = 0.0
 }
+
+/// How the caller's frame of a body sits in the solver's, which has its origin at the centre of mass and
+/// its axes along the principal axes of inertia. For a limb, how it sits in its owner's.
+@derive(Copy)
+struct Frame { pos: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY }
 
 /// The parts of a body that rarely change.
 @derive(Copy)
@@ -163,6 +177,20 @@ pub struct Physics {
     /// Links the bodies of a sleeping island in a ring, so one waking wakes them all.
     ring: Vec<u32> = []
     fat: Vec<math.Aabb> = []
+    /// The body a slot belongs to: itself, unless it is a limb. `chain` leads from a body to its limbs.
+    owner: Vec<u32> = []
+    chain: Vec<u32> = []
+    /// Equal for slots that never meet each other.
+    kin: Vec<u32> = []
+    framed: Vec<bool> = []
+    frame: Vec<Frame> = []
+    limbs: Vec<u32> = []
+    /// What pushes a body during the coming step.
+    force: Vec<math.Vec3> = []
+    torque: Vec<math.Vec3> = []
+    /// The same from air and water, found again each step.
+    gust: Vec<math.Vec3> = []
+    swirl: Vec<math.Vec3> = []
 
     /// How far the simulation is ahead of the caller, in seconds.
     ahead: f32 = 0.0
@@ -172,6 +200,15 @@ pub struct Physics {
     solver: Solver = Solver {}
     root: Vec<u32> = []
     waking: Vec<u32> = []
+    links: Links = Links {}
+    wheels: Wheels = Wheels {}
+    pub roads: Vec<Road> = []
+    /// What wheels on a road stand on.
+    road_body: Option<BodyId> = .None
+    airs: Vec<Blown> = []
+    free_airs: Vec<u32> = []
+    /// Water, as boxes open at the top.
+    pub waters: Vec<Water> = []
 }
 
 pub fn Physics.new() -> Physics { Physics {} }
@@ -191,11 +228,13 @@ fn solid_of(s: Shape) -> Solid {
             Solid { kind: CAPSULE, half: math.Vec3.new(0.0, half, 0.0), radius, bound: radius + half, core: radius }
         }
         Shape.Plane => Solid {}
+        Shape.Nothing => Solid { kind: NOTHING }
     }
 }
 
 fn volume(s: Solid) -> f32 {
     let r = s.radius
+    if s.kind == NOTHING { return 0.0 }
     if s.kind == BOX { return 8.0 * s.half.x * s.half.y * s.half.z }
     std.f32.PI * r * r * (2.0 * s.half.y + 4.0 / 3.0 * r)
 }
@@ -243,6 +282,14 @@ fn basis_of(q: math.Quat) -> math.Mat3 {
 /// Adds a body.
 pub fn Physics.add(mut p: Physics, body: Body) -> BodyId {
     let solid = solid_of(body.shape)
+    assert solid.kind != NOTHING
+    let slot = insert(mut p, body, solid)
+    reserve(mut p)
+    BodyId { slot, gen: p.gen[slot.to_u64()] }
+}
+
+/// Puts a body in a slot. One without a shape gets its mass from `add_pieces`.
+fn insert(mut p: Physics, body: Body, solid: Solid) -> u32 {
     assert body.kind == .Static || solid.kind != PLANE
     assert body.pos.is_finite() && body.linear.is_finite() && body.angular.is_finite()
     let rot = body.rot.normalize_or_identity()
@@ -250,7 +297,7 @@ pub fn Physics.add(mut p: Physics, body: Body) -> BodyId {
     let inv_mass: f32 = 0.0
     let inertia = math.Vec3.ZERO
     let inv_inertia = math.Vec3.ZERO
-    if class == LOOSE {
+    if class == LOOSE && solid.kind != NOTHING {
         let mass = if body.mass > 0.0 { body.mass } else { volume(solid) * body.density }
         assert mass > 0.0
         inv_mass = 1.0 / mass
@@ -293,6 +340,15 @@ pub fn Physics.add(mut p: Physics, body: Body) -> BodyId {
         p.ring.push(slot)
         p.fat.push(math.Aabb.EMPTY)
         p.root.push(slot)
+        p.owner.push(slot)
+        p.chain.push(NO_SLOT)
+        p.kin.push(0)
+        p.framed.push(false)
+        p.frame.push(Frame {})
+        p.force.push(math.Vec3.ZERO)
+        p.torque.push(math.Vec3.ZERO)
+        p.gust.push(math.Vec3.ZERO)
+        p.swirl.push(math.Vec3.ZERO)
     } else {
         let i = slot.to_u64()
         p.live[i] = true
@@ -314,15 +370,23 @@ pub fn Physics.add(mut p: Physics, body: Body) -> BodyId {
         p.still[i] = 0.0
         p.ring[i] = slot
         p.fat[i] = math.Aabb.EMPTY
+        p.owner[i] = slot
+        p.chain[i] = NO_SLOT
+        p.framed[i] = false
+        p.frame[i] = Frame {}
+        p.force[i] = math.Vec3.ZERO
+        p.torque[i] = math.Vec3.ZERO
+        p.gust[i] = math.Vec3.ZERO
+        p.swirl[i] = math.Vec3.ZERO
     }
+    p.kin[slot.to_u64()] = if body.family != 0 { body.family } else { slot | 0x8000_0000 }
     p.pairs.members_stale = true
     p.pairs.stale = true
-    reserve(mut p)
-    BodyId { slot, gen: p.gen[slot.to_u64()] }
+    slot
 }
 
 /// Grows every buffer a step needs now, so that a pile forming later doesn't stop to allocate.
-priv fn reserve(mut p: Physics) {
+fn reserve(mut p: Physics) {
     let n = p.live.len()
     if n <= p.pairs.room { return }
     let room = n + n / 4 + 32
@@ -334,31 +398,38 @@ priv fn reserve(mut p: Physics) {
 
 pub fn Physics.alive(p: Physics, id: BodyId) -> bool {
     let i = id.slot.to_u64()
-    i < p.gen.len() && p.live[i] && p.gen[i] == id.gen
+    i < p.gen.len() && p.live[i] && p.gen[i] == id.gen && p.class[i] != LIMB
 }
 
-/// Removes a body and wakes whatever rested on it. A stale handle does nothing.
+/// Removes a body, with what was attached to it, and wakes whatever rested on it. A stale handle does
+/// nothing.
 pub fn Physics.remove(mut p: Physics, id: BodyId) {
     if !p.alive(id) { return }
-    let i = id.slot.to_u64()
     disturb(mut p, id.slot)
+    cut_loose(mut p, id.slot)
     let c: u64 = 0
     while c < p.pairs.contacts.len() {
-        if p.pairs.contacts[c].a == id.slot || p.pairs.contacts[c].b == id.slot {
-            p.pairs.drop_contact(c)
-        } else {
-            c += 1
-        }
+        let a = p.owner[p.pairs.contacts[c].a.to_u64()]
+        let b = p.owner[p.pairs.contacts[c].b.to_u64()]
+        if a == id.slot || b == id.slot { p.pairs.drop_contact(c) } else { c += 1 }
     }
-    p.live[i] = false
-    p.awake[i] = false
-    p.gen[i] = p.gen[i] + 1
-    p.free.push(id.slot)
+    let at = id.slot
+    while at != NO_SLOT {
+        let i = at.to_u64()
+        p.live[i] = false
+        p.awake[i] = false
+        p.gen[i] = p.gen[i] + 1
+        p.free.push(at)
+        at = p.chain[i]
+    }
+    if p.chain[id.slot.to_u64()] != NO_SLOT { list_limbs(mut p) }
     p.pairs.members_stale = true
     p.pairs.stale = true
 }
 
-pub fn Physics.count(p: Physics) -> u64 { p.live.len() - p.free.len() }
+pub fn Physics.count(p: Physics) -> u64 { p.live.len() - p.free.len() - p.limbs.len() }
+/// Shapes in use: a body made of pieces has one for each, and one for itself.
+pub fn Physics.shapes(p: Physics) -> u64 { p.live.len() - p.free.len() }
 
 /// The slot of a live body. A stale handle is a bug in the experience, so it traps.
 fn slot_of(p: Physics, id: BodyId) -> u64 {
@@ -369,12 +440,35 @@ fn slot_of(p: Physics, id: BodyId) -> u64 {
 /// Where to draw a body now.
 pub fn Physics.pose(p: Physics, id: BodyId) -> (math.Vec3, math.Quat) {
     let i = slot_of(p, id)
+    let (pos, rot) = shown_at(p, i)
+    if !p.framed[i] { return (pos, rot) }
+    (pos.add(rot.mul_vec3(p.frame[i].pos)), rot.mul(p.frame[i].rot))
+}
+
+@inline
+priv fn shown_at(p: Physics, i: u64) -> (math.Vec3, math.Quat) {
     if p.ahead <= 0.0 || (p.class[i] == LOOSE && !p.awake[i]) { return (p.pos[i], p.rot[i]) }
     let t = 1.0 - p.ahead * RATE
     (p.prev_pos[i].lerp(p.pos[i], t), p.prev_rot[i].nlerp(p.rot[i], t))
 }
 
+/// The solver's pose for a body whose own frame is at a pose.
+@inline
+fn inner(p: Physics, i: u64, pos: math.Vec3, rot: math.Quat) -> (math.Vec3, math.Quat) {
+    if !p.framed[i] { return (pos, rot) }
+    let r = rot.mul(p.frame[i].rot.conjugate())
+    (pos.sub(r.mul_vec3(p.frame[i].pos)), r)
+}
+
+/// How fast the centre of mass moves.
 pub fn Physics.velocity(p: Physics, id: BodyId) -> math.Vec3 { p.vel[slot_of(p, id)] }
+/// How fast the part of a body at a world point moves.
+pub fn Physics.velocity_at(p: Physics, id: BodyId, point: math.Vec3) -> math.Vec3 {
+    let i = slot_of(p, id)
+    p.vel[i].add(p.spin[i].cross(point.sub(p.pos[i])))
+}
+/// The centre of mass, in the world.
+pub fn Physics.center(p: Physics, id: BodyId) -> math.Vec3 { let (pos, _) = shown_at(p, slot_of(p, id)); pos }
 /// Radians per second about each world axis.
 pub fn Physics.angular_velocity(p: Physics, id: BodyId) -> math.Vec3 { p.spin[slot_of(p, id)] }
 /// Kilograms, or zero for a body that nothing can push.
@@ -391,6 +485,7 @@ pub fn Physics.held(p: Physics, id: BodyId) -> bool { p.goal[slot_of(p, id)].str
 pub fn Physics.awake_count(p: Physics) -> u64 {
     let n: u64 = 0
     for a in p.awake { if a { n += 1 } }
+    for slot in p.limbs { if p.awake[slot.to_u64()] { n -= 1 } }
     n
 }
 
@@ -415,10 +510,11 @@ pub fn Physics.teleport(mut p: Physics, id: BodyId, pos: math.Vec3, rot: math.Qu
     let i = slot_of(p, id)
     if !pos.is_finite() { return }
     disturb(mut p, id.slot)
-    place(mut p, i, pos, rot.normalize_or_identity())
-    p.goal[i].from_pos = pos
+    let (at, turn) = inner(p, i, pos, rot.normalize_or_identity())
+    place(mut p, i, at, turn)
+    p.goal[i].from_pos = at
     p.goal[i].from_rot = p.rot[i]
-    p.goal[i].pos = pos
+    p.goal[i].pos = at
     p.goal[i].rot = p.rot[i]
 }
 
@@ -431,6 +527,7 @@ fn place(mut p: Physics, i: u64, pos: math.Vec3, rot: math.Quat) {
     p.vel[i] = math.Vec3.ZERO
     p.spin[i] = math.Vec3.ZERO
     p.fat[i] = math.Aabb.EMPTY
+    if p.chain[i] != NO_SLOT { move_limbs(mut p, i) }
 }
 
 /// Moves a kinematic body to where a hand is now. Call it every frame before `step`: the velocity
@@ -450,7 +547,7 @@ pub fn Physics.hold(mut p: Physics, id: BodyId, pos: math.Vec3, rot: math.Quat, 
     let i = slot_of(p, id)
     if p.class[i] != LOOSE || !pos.is_finite() { return }
     wake_slot(mut p, id.slot)
-    let q = rot.normalize_or_identity()
+    let (pos, q) = inner(p, i, pos, rot.normalize_or_identity())
     if p.goal[i].strength == 0.0 {
         p.goal[i].from_pos = pos
         p.goal[i].from_rot = q
@@ -483,6 +580,8 @@ fn wake_slot(mut p: Physics, slot: u32) {
         let i = at.to_u64()
         p.awake[i] = true
         p.still[i] = 0.0
+        let limb = p.chain[i]
+        while limb != NO_SLOT { p.awake[limb.to_u64()] = true; limb = p.chain[limb.to_u64()] }
         let next = p.ring[i]
         p.ring[i] = at
         at = next
@@ -491,12 +590,16 @@ fn wake_slot(mut p: Physics, slot: u32) {
 }
 
 /// Wakes a body and everything touching it, before it moves or goes away.
-priv fn disturb(mut p: Physics, slot: u32) {
+fn disturb(mut p: Physics, slot: u32) {
     wake_slot(mut p, slot)
     p.pairs.stale = true
+    for w in 0..p.wheels.wheels.len() {
+        let on = p.wheels.wheels[w].slot
+        if p.wheels.wheels[w].live && p.wheels.wheels[w].under == slot { wake_slot(mut p, on) }
+    }
     for c in 0..p.pairs.contacts.len() {
-        let a = p.pairs.contacts[c].a
-        let b = p.pairs.contacts[c].b
+        let a = p.owner[p.pairs.contacts[c].a.to_u64()]
+        let b = p.owner[p.pairs.contacts[c].b.to_u64()]
         if p.pairs.contacts[c].count == 0 { continue }
         if a == slot { wake_slot(mut p, b) }
         if b == slot { wake_slot(mut p, a) }
@@ -513,13 +616,32 @@ pub fn Physics.impulse_at(mut p: Physics, id: BodyId, impulse: math.Vec3, point:
     p.spin[i] = p.spin[i].add(turn.mul_vec3(point.sub(p.pos[i]).cross(impulse)))
 }
 
+/// Pushes a dynamic body with a force in newtons at a world point during the coming `step`. Several add
+/// up. Call it every frame for as long as the push lasts.
+pub fn Physics.push(mut p: Physics, id: BodyId, force: math.Vec3, point: math.Vec3) {
+    let i = slot_of(p, id)
+    if p.class[i] != LOOSE || !force.is_finite() || !point.is_finite() { return }
+    if force.length_sq() > 0.0 { wake_slot(mut p, id.slot) }
+    let (at, _) = shown_at(p, i)
+    p.force[i] = p.force[i].add(force)
+    p.torque[i] = p.torque[i].add(point.sub(at).cross(force))
+}
+
+/// Twists a dynamic body with a torque in newton metres, about the world axes, during the coming `step`.
+pub fn Physics.twist(mut p: Physics, id: BodyId, torque: math.Vec3) {
+    let i = slot_of(p, id)
+    if p.class[i] != LOOSE || !torque.is_finite() { return }
+    if torque.length_sq() > 0.0 { wake_slot(mut p, id.slot) }
+    p.torque[i] = p.torque[i].add(torque)
+}
+
 /// Pushes every dynamic body within `radius` away from `center`. `impulse` is in newton seconds at
 /// the centre and falls to nothing at the edge. Things are also lifted a little, which reads better
 /// than a flat push.
 pub fn Physics.explode(mut p: Physics, center: math.Vec3, radius: f32, impulse: f32) {
     for i in 0..p.live.len() {
         if !p.live[i] || p.class[i] != LOOSE { continue }
-        let near = closest_point(p.solid[i], p.pos[i], p.basis[i], center)
+        let near = nearest_point(p, i, center)
         let gap = near.distance(center)
         if gap >= radius { continue }
         let away = p.pos[i].sub(center).normalize_or_zero().add(math.Vec3.Y.scale(0.25)).normalize_or_zero()

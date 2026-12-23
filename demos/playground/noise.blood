@@ -1,0 +1,95 @@
+/// Engines, tyres and rotors, made of short grains laid over each other, so that their pitch follows
+/// the revs.
+namespace playground
+
+/// How many things are heard at once.
+const HEARD: u64 = 4
+
+pub struct Noise {
+    trail: f32 = 0.0
+    motor: u32 = 0
+    heavy: u32 = 0
+    squeal: u32 = 0
+    chop: u32 = 0
+    wind: u32 = 0
+    jet: u32 = 0
+    /// By place among the things that are heard: which one it is, and seconds until its next grains.
+    who: [u32; 4] = [0u32; 4]
+    next: [math.Vec4; 4] = [math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; 4]
+}
+
+pub fn Noise.new(mut w: bxr.World) -> Noise {
+    Noise { motor: w.load_sound(MOTOR), heavy: w.load_sound(HEAVY), squeal: w.load_sound(SQUEAL), chop: w.load_sound(CHOP), wind: w.load_sound(WIND), jet: w.load_sound(JET) }
+}
+
+/// Plays a grain where a thing will be halfway through it, or in the head of whoever sits in it.
+priv fn grain(mut w: bxr.World, id: u32, t: bxr.craft.Thing, v: math.Vec3, gain: f32, pitch: f32, half: f32) {
+    if t.ridden { w.sound_near(id, gain, pitch) } else { w.sound(id, t.pos.add(v.scale(half)), gain * 3.0, pitch) }
+}
+
+fn Noise.step(mut n: Noise, mut w: bxr.World, y: bxr.craft.Yard, eye: math.Vec3, dt: f32) {
+    // The one they sit in first, then the nearest that run.
+    let picked: Vec<u64> = []
+    for _ in 0..HEARD {
+        let best: Option<u64> = .None
+        let near: f32 = 130.0
+        for i in 0..y.things.len() {
+            let t = y.things[i]
+            if t.plan.drive == .None || t.plan.drive == .Walk || (t.engine < 0.05 && t.speed < 2.0) { continue }
+            let d = if t.ridden { -1.0 } else { t.pos.distance(eye) }
+            if d >= near { continue }
+            let had = false
+            for k in picked { if k == i { had = true } }
+            if !had { near = d; best = .Some(i) }
+        }
+        let .Some(i) = best else { break }
+        picked.push(i)
+    }
+    for k in 0..picked.len() {
+        let t = y.things[picked[k]]
+        let v = y.velocity(picked[k])
+        if n.who[k] != t.id { n.who[k] = t.id; n.next[k] = math.Vec4.ZERO }
+        let wait = n.next[k]
+        wait.x -= dt; wait.y -= dt; wait.z -= dt; wait.w -= dt
+        let work = std.f32.max(t.gas.abs(), std.f32.max(t.lift.abs(), t.steer.abs() * 0.4))
+        if wait.x <= 0.0 && t.engine > 0.05 {
+            // Which motor, how it climbs, and how long one grain of it is.
+            let (id, pitch, gain, long) = match t.plan.drive {
+                .Car => (n.motor, 0.50 + t.revs * 1.75, 0.30 + 0.32 * work, 0.6f32)
+                .Bike => (n.motor, 0.70 + t.revs * 2.3, 0.26 + 0.32 * work, 0.6f32)
+                .Tank => (n.heavy, 0.75 + t.revs * 1.0, 0.5 + 0.3 * work, 0.7f32)
+                .Plane => (n.heavy, 1.2 + t.revs * 1.7, 0.4 + 0.35 * work, 0.7f32)
+                .Hover => (n.heavy, 1.5 + t.revs * 1.4, 0.3 + 0.25 * work, 0.7f32)
+                .Boat => (n.heavy, 0.9 + t.revs * 1.3, 0.35 + 0.3 * work, 0.7f32)
+                .Helicopter => (n.jet, 0.8 + t.engine * 0.5, 0.20 + 0.12 * work, 0.6f32)
+                _ => (n.jet, 0.6 + work * 0.6, 0.15 + 0.5 * work, 0.6f32)
+            }
+            grain(mut w, id, t, v, gain * std.f32.min(t.engine * 1.5, 1.0), pitch, long * 0.5 / pitch)
+            wait.x = long * 0.5 / pitch
+        }
+        if wait.y <= 0.0 && t.plan.drive == .Helicopter && t.engine > 0.15 {
+            grain(mut w, n.chop, t, v, (0.35 + 0.35 * work) * t.engine, 0.8 + 0.25 * t.engine + work * 0.12, 0.05)
+            wait.y = 0.085 / std.f32.max(t.engine, 0.25)
+        }
+        let rolls = t.plan.drive == .Car || t.plan.drive == .Bike
+        if wait.z <= 0.0 && rolls && t.grounded {
+            if t.surface >= bxr.phys.ON_GRASS && t.speed > 2.0 {
+                grain(mut w, n.wind, t, v, std.f32.min(0.15 + t.speed * 0.02, 0.6), 0.7 + t.speed * 0.02, 0.2)
+                wait.z = 0.28
+            } else if t.slip > 1.8 {
+                grain(mut w, n.squeal, t, v, std.f32.min((t.slip - 1.4) * 0.09, 0.42), 0.86 + std.f32.min(t.slip * 0.03, 0.3), 0.16)
+                wait.z = 0.17
+            } else if t.surface == bxr.phys.ON_KERB && t.speed > 4.0 {
+                grain(mut w, bxr.abi.SND_DROP, t, v, 0.3, 0.45, 0.02)
+                wait.z = std.f32.max(2.4 / t.speed, 0.05)
+            }
+        }
+        // Air going by, for whoever sits in it.
+        if wait.w <= 0.0 && t.ridden && t.speed > 6.0 {
+            let k = std.f32.min(t.speed / 50.0, 1.0)
+            w.sound_near(n.wind, k * k * 0.7, 0.7 + k * 0.8)
+            wait.w = 0.35 / (0.7 + k * 0.8)
+        }
+        n.next[k] = math.Vec4.new(std.f32.max(wait.x, 0.0), std.f32.max(wait.y, 0.0), std.f32.max(wait.z, 0.0), std.f32.max(wait.w, 0.0))
+    }
+}
