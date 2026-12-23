@@ -1,62 +1,9 @@
 // The companion panel in an emulated headset: a real MCP server, a real compiler and real Chrome, a
 // person with controllers or bare hands, and a recogniser that hears what it is told.
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import test from 'node:test';
-import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
-import { person, SPOTS } from './live-panel-kit.mjs';
-
-mkdirSync('dist/shots', { recursive: true });
-
-async function visit(t, { mode = 'VR', hands = false, before } = {}) {
-  const repo = copyRepo();
-  t.after(repo.remove);
-  const agent = await startAgent(repo.dir);
-  t.after(() => agent.stop());
-  const browser = await openBrowser({ headset: true });
-  t.after(browser.close);
-  await browser.tab.addInitScript(person);
-  if (before) await browser.tab.addInitScript(before);
-  const page = await browser.tab.newPage();
-  const errors = [];
-  page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => { if (/panel/.test(m.text())) errors.push(m.text()); });
-  await page.goto((await agent.call('live_status')).data.to_connect.address);
-  await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 30_000 });
-  await page.getByRole('button', { name: `Enter ${mode}` }).click();
-  await page.waitForFunction(() => window.app.x.input[3] > 0);
-  await page.evaluate(async (bare) => {
-    if (bare) headset.primaryInputMode = 'hand';
-    me.watch();
-    window.decisions = [];
-    app.live.addEventListener('decision', (e) => decisions.push(e.detail));
-    await me.frames(5);
-    me.put('left', [-0.4, 0.9, -0.1], [0, 0, 0, 1]);
-    me.put('right', [0.25, 1.2, -0.3], [0, 0, 0, 1]);
-    await me.frames(5);
-  }, hands);
-  const shot = async (name) => {
-    const { image } = await page.evaluate(() => app.live.screenshot(1024, { panel: true }));
-    writeFileSync(`dist/shots/live-panel-${name}.jpg`, Buffer.from(image, 'base64'));
-  };
-  /** Points the right hand at a place on whatever panel is open, and presses. */
-  const press = (spot) => page.evaluate(async (s) => {
-    await me.aim('right', me.at(me.seen(), s));
-    await me.press('right');
-  }, spot);
-  const tapY = () => page.evaluate(async () => { await me.press('left', 'y-button', 60); await me.frames(20); });
-  const state = () => page.evaluate(() => app.live.state);
-  const get = async (id) => (await agent.call('world_get', { entities: [id] })).data.entities[0];
-  return { repo, agent, page, errors, shot, press, tapY, state, get };
-}
-
-/** The buttons of a list of `n`, whose note takes one line. */
-const item = (n, i, lines = 1) => {
-  const rows = Math.ceil(n / 2);
-  const high = 0.032 + 0.034 + 0.0133 * lines + rows * 0.040 + 0.009 * (rows + 1);
-  const wide = i === n - 1 && n % 2 ? 0 : 0.0845;
-  return [i % 2 ? wide : -wide, -high / 2 + 0.036 + (rows - 1 - Math.floor(i / 2)) * 0.049];
-};
+import { ASKED, item, SPOTS, visit, WRIST } from './live-panel-kit.mjs';
 
 test('asked by voice, done by an agent, and taken back on the panel', { timeout: 90_000 }, async (t) => {
   const { agent, page, errors, shot, press, tapY, state, get } = await visit(t);
@@ -160,30 +107,30 @@ test('with bare hands: a palm to the face, and a fingertip', { timeout: 90_000 }
     await me.frames(60);
   });
   const wrist = await page.evaluate(() => me.seen());
-  assert.ok(wrist && wrist.size[0] < 0.2, 'the small panel is out');
+  assert.ok(wrist && wrist.size[0] < 0.3, 'the small panel is out');
   await shot('palm');
-  const poke = (spot, deep = -0.002) => page.evaluate(async ([s, z]) => {
-    const p = me.seen();
+  const poke = (spot, width = 0) => page.evaluate(async ([s, w]) => {
+    const p = me.seen(undefined, w), z = -0.002;
     await me.touch('right', me.at(p, s, 0.04));
     await me.touch('right', me.at(p, s, z), 6);
     await me.frames(2);
-  }, [spot, deep]);
+  }, [spot, width]);
   const back = () => page.evaluate(async () => { const { x, y, z } = headset.hands.right.position; headset.hands.right.position.set(x, y, z + 0.12); await me.frames(6); });
 
   // Talking straight from the wrist.
-  await poke([-0.03, -0.018]);
+  await poke(WRIST.talk, 0.24);
   assert.equal((await state()).talking, true);
   await page.evaluate(() => speech.on.say('hello'));
   await back();
   assert.equal((await state()).talking, false);
 
-  await poke([0.0475, -0.018]);
+  await poke(WRIST.more, 0.24);
   await back();
   await page.evaluate(async () => { me.put('left', [-0.4, 0.9, -0.1], [0, 0, 0, 1]); await me.frames(20); });
   assert.ok(await page.evaluate(() => me.seen()?.size[0] > 0.3), 'the large one is open');
   await poke(SPOTS.talk);
-  assert.equal((await state()).talking, true);
   await shot('poke');
+  assert.equal((await state()).talking, true);
   await back();
   assert.equal((await state()).talking, false);
 
@@ -227,7 +174,7 @@ test('without speech recognition there are commands, and the experience\'s own t
 
 test('which agent, stopping it, and what it may do', { timeout: 90_000 }, async (t) => {
   const { page, errors, shot, press, tapY } = await visit(t);
-  const refuse = [-0.095, -0.1425], allow = [0.045, -0.1425], more = [0.128, -0.1425];
+  const { refuse, allow, more } = ASKED;
   const decisions = () => page.evaluate(() => decisions.splice(0).map((d) => [d.id, d.allow]));
   const ask = (q) => page.evaluate(async (it) => { app.live.ask(it); await me.frames(5); }, q);
   await page.evaluate(() => {
@@ -239,8 +186,7 @@ test('which agent, stopping it, and what it may do', { timeout: 90_000 }, async 
   await press(SPOTS.stop);
   await press(SPOTS.switch);
   await page.evaluate(() => me.frames(10));
-  // Without a note there is one line and one gap less.
-  await press([0.0845, -0.0375]);
+  await press(item(2, 1, 0));
   assert.deepEqual(await page.evaluate(() => heard), [['stop', { agent: 'one' }], ['choose', { id: 'two' }]]);
 
   await ask({ id: 1, title: 'Robin wants to run a command', text: 'npm test' });
@@ -266,6 +212,9 @@ test('which agent, stopping it, and what it may do', { timeout: 90_000 }, async 
 
   await ask({ id: 4, text: 'npm test' });
   await tapY();
+  assert.deepEqual(await decisions(), [], 'folding it away is no answer');
+  await tapY();
+  await press(ASKED.close);
   assert.deepEqual(await decisions(), [[4, false]], 'closing it is no');
   await ask({ id: 5, text: 'npm test', seconds: 0.3 });
   await page.waitForFunction(() => decisions.length === 1);
@@ -278,9 +227,9 @@ test('it rides with the player, and outlives a rebuild and code that keeps stopp
   await tapY();
   const from = await page.evaluate(() => me.panel());
   // The player is moved and turned in the new code. In the room, the panel stays where it was.
-  const built = await agent.call('source_write', { path: 'game.blood', rebuild: true,
+  const built = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{
     find: '    Game { ring, hand, spin: 1.0, turned: 0.0 }',
-    replace: '    w.rig.pos = math.Vec3.new(0.4, 0.2, 0.5)\n    w.rig.yaw = 0.6\n    Game { ring, hand, spin: 1.0, turned: 0.0 }' });
+    replace: '    w.rig.pos = math.Vec3.new(0.4, 0.2, 0.5)\n    w.rig.yaw = 0.6\n    Game { ring, hand, spin: 1.0, turned: 0.0 }' }] });
   assert.ok(!built.error, built.text);
   await page.evaluate(() => me.frames(10));
   const rig = { pos: [0.4, 0.2, 0.5], yaw: 0.6 };
@@ -288,14 +237,14 @@ test('it rides with the player, and outlives a rebuild and code that keeps stopp
   assert.ok(Math.hypot(...now.map((v, i) => v - from.pos[i])) < 0.02, `${now} is not ${from.pos}`);
   await shot('moved');
 
-  const broken = await agent.call('source_write', { path: 'game.blood', rebuild: true, find: 'g.turned += f.dt * g.spin', replace: 'g.turned = = 1.0' });
+  const broken = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{ find: 'g.turned += f.dt * g.spin', replace: 'g.turned = = 1.0' }] });
   assert.ok(broken.error);
   await page.evaluate(() => me.frames(10));
   await shot('build-error');
 
   // From a moment on, every frame traps, so starting again doesn't help.
   const when = await page.evaluate(() => performance.now() / 1000 + 9);
-  const bad = await agent.call('source_write', { path: 'game.blood', rebuild: true, find: 'g.turned = = 1.0', replace: `g.turned += f.dt * g.spin\n    assert f.time < ${when.toFixed(1)}` });
+  const bad = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{ find: 'g.turned = = 1.0', replace: `g.turned += f.dt * g.spin\n    assert f.time < ${when.toFixed(1)}` }] });
   assert.ok(!bad.error, bad.text);
   await page.waitForFunction(() => app.live.state.stopped, null, { timeout: 20_000 });
   await page.evaluate(async () => { headset.position.set(0.1, 1.6, 0); await new Promise((r) => setTimeout(r, 300)); });
@@ -305,7 +254,7 @@ test('it rides with the player, and outlives a rebuild and code that keeps stopp
   await page.waitForFunction(() => app.live.state.talking);
   await page.evaluate(() => { speech.on.say('it stopped, please fix it'); headset.controllers.right.updateButtonValue('trigger', 0); });
   assert.equal((await agent.call('wait_for_user', { timeout_seconds: 10 })).data.text, 'it stopped, please fix it');
-  const fixed = await agent.call('source_write', { path: 'game.blood', rebuild: true, find: `assert f.time < ${when.toFixed(1)}`, replace: '' });
+  const fixed = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{ find: `assert f.time < ${when.toFixed(1)}`, replace: '' }] });
   assert.ok(!fixed.error, fixed.text);
   assert.equal((await state()).stopped, null);
   await page.evaluate(() => me.frames(10));
