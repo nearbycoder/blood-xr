@@ -1,0 +1,298 @@
+/// Time: fixed steps, moving bodies, impacts, and sleep.
+namespace bxr.phys
+
+/// Slower than this, in metres per second at its edge, a body is resting.
+const REST_SPEED: f32 = 0.05
+/// Everything in an island must rest this long, in seconds, before it sleeps.
+priv const REST_TIME: f32 = 0.5
+
+/// Advances to `dt` seconds later. Call it once a frame, after `move_to` and `hold`.
+pub fn Physics.step(mut p: Physics, dt: f32) {
+    p.touches.clear()
+    if !(dt > 0.0) { return }
+    let span = std.f32.min(dt, STEP * MAX_STEPS)
+    for i in 0..p.live.len() {
+        if p.live[i] && follows(p, i) { skip_teleport(mut p, i, dt) }
+    }
+    p.ahead -= span
+    // The slack stops rounding from splitting one frame's step over two frames.
+    while p.ahead < -0.001 * STEP {
+        p.ahead += STEP
+        tick(mut p, 1.0 + p.ahead / span, span)
+    }
+    for i in 0..p.live.len() {
+        if p.live[i] && follows(p, i) {
+            p.goal[i].from_pos = p.goal[i].pos
+            p.goal[i].from_rot = p.goal[i].rot
+        }
+    }
+}
+
+/// What began touching during the last `step`, for sounds and haptics.
+pub fn Physics.contacts_begun(p: Physics) -> [Touch] { p.touches.view_of() }
+
+@inline
+priv fn follows(p: Physics, i: u64) -> bool { p.class[i] == HAND || p.goal[i].strength > 0.0 }
+
+/// A hand that jumped, because the player did or tracking came back, shouldn't sweep through the
+/// room. What it holds comes along.
+priv fn skip_teleport(mut p: Physics, i: u64, dt: f32) {
+    let g = p.goal[i]
+    let way = g.pos.distance(g.from_pos)
+    if way < 0.3 || way < TELEPORT_SPEED * dt { return }
+    place(mut p, i, g.pos, g.rot)
+    p.goal[i].from_pos = g.pos
+    p.goal[i].from_rot = g.rot
+}
+
+/// One fixed step. `along` is where it ends between the last frame's hands, at 0, and this frame's,
+/// at 1. Past 1 their motion is assumed to go on.
+priv fn tick(mut p: Physics, along: f32, span: f32) {
+    begin_movers(mut p, along)
+    update_pairs(mut p)
+    update_contacts(mut p)
+    add_movers(mut p, along, span)
+    solve(mut p)
+    report(mut p)
+    move_bodies(mut p)
+    sleep(mut p)
+}
+
+/// Rotation vector that turns `from` into `to` the short way.
+priv fn turn_between(from: math.Quat, to: math.Quat) -> math.Vec3 {
+    let q = to.mul(from.conjugate())
+    if q.w < 0.0 { q = q.neg() }
+    let v = math.Vec3.new(q.x, q.y, q.z)
+    let s = v.length()
+    if s < 1.0e-4 { return v.scale(2.0) }
+    v.scale(2.0 * std.f32.atan2(s, q.w) / s)
+}
+
+/// Turns by a rotation vector of up to a radian or so.
+@inline
+priv fn turned(q: math.Quat, by: math.Vec3) -> math.Quat {
+    let a2 = by.length_sq()
+    let s = 0.5 - a2 * (1.0 / 48.0) + a2 * a2 * (1.0 / 3840.0)
+    let r = math.Quat { x: by.x * s, y: by.y * s, z: by.z * s, w: 1.0 - a2 * 0.125 + a2 * a2 * (1.0 / 384.0) }.mul(q)
+    let k = 1.0 / std.f32.sqrt(r.length_sq())
+    math.Quat { x: r.x * k, y: r.y * k, z: r.z * k, w: r.w * k }
+}
+
+priv fn aim(g: Goal, along: f32) -> (math.Vec3, math.Quat) {
+    // At most two frames' worth of guessing.
+    let t = std.f32.min(along, 3.0)
+    (g.from_pos.lerp(g.pos, t), g.from_rot.nlerp(g.rot, t))
+}
+
+/// Gives hands the velocity of their motion. A resting hand counts as asleep, so it doesn't keep
+/// things awake.
+priv fn begin_movers(mut p: Physics, along: f32) {
+    for i in 0..p.live.len() {
+        if !p.live[i] || p.class[i] != HAND { continue }
+        let (pos, rot) = aim(p.goal[i], along)
+        p.vel[i] = pos.sub(p.pos[i]).scale(RATE)
+        p.spin[i] = turn_between(p.rot[i], rot).scale(RATE)
+        p.awake[i] = p.vel[i].length_sq() + p.spin[i].length_sq() > 1.0e-6
+        if !p.awake[i] {
+            p.vel[i] = math.Vec3.ZERO
+            p.spin[i] = math.Vec3.ZERO
+            p.prev_pos[i] = p.pos[i]
+            p.prev_rot[i] = p.rot[i]
+        }
+    }
+}
+
+/// Lists the bodies that move this step for the solver.
+priv fn add_movers(mut p: Physics, along: f32, span: f32) {
+    p.solver.movers.clear()
+    p.solver.gears.clear()
+    p.solver.index.clear()
+    p.solver.movers.push(Mover {})
+    p.solver.gears.push(Gear {})
+    let subs = std.num.max(p.substeps, 1)
+    let sub = STEP / subs.to_f32()
+    for i in 0..p.live.len() {
+        if !p.awake[i] { p.solver.index.push(0); continue }
+        p.solver.index.push(p.solver.movers.len().to_u32())
+        p.solver.movers.push(Mover { v: lift(p.vel[i]), w: lift(p.spin[i]) })
+        if p.class[i] == HAND { p.solver.gears.push(Gear { slot: i.to_u32() }); continue }
+        let g = Gear {
+            slot: i.to_u32()
+            loose: true
+            inv_mass: p.inv_mass[i]
+            inv_inertia: world_inverse_inertia(p.basis[i], p.inv_inertia[i])
+            fall: lift(p.gravity.scale(p.traits[i].gravity * sub))
+            keep_v: 1.0 / (1.0 + sub * p.traits[i].linear_damping)
+            keep_w: 1.0 / (1.0 + sub * p.traits[i].angular_damping)
+        }
+        if p.goal[i].strength > 0.0 {
+            let (pos, rot) = aim(p.goal[i], along)
+            g.strength = p.goal[i].strength
+            g.aim_move = lift(pos.sub(p.pos[i]))
+            g.aim_turn = lift(turn_between(p.rot[i], rot))
+            g.pace = p.goal[i].pos.distance(p.goal[i].from_pos) / span
+            g.pace_turn = turn_between(p.goal[i].from_rot, p.goal[i].rot).length() / span
+        }
+        p.solver.gears.push(g)
+    }
+}
+
+/// Notes which contacts pressed for the first time.
+priv fn report(mut p: Physics) {
+    for j in 0..p.solver.joints.len() {
+        let c = p.solver.joints[j].contact
+        let first = p.solver.joints[j].first
+        if p.pairs.contacts[c].touching { continue }
+        let impulse: f32 = 0.0
+        let speed: f32 = 0.0
+        let most: f32 = 0.0
+        let at: u64 = 0
+        for r in first..p.solver.joints[j].end {
+            let total = p.solver.rows[r].total
+            impulse += total
+            speed = std.f32.max(speed, -p.solver.rows[r].speed)
+            if total > most { most = total; at = r - first }
+        }
+        if most == 0.0 { continue }
+        p.pairs.contacts[c].touching = true
+        let a = p.pairs.contacts[c].a
+        let b = p.pairs.contacts[c].b
+        let ia = a.to_u64()
+        p.touches.push(Touch {
+            a: BodyId { slot: a, gen: p.gen[ia] }
+            b: BodyId { slot: b, gen: p.gen[b.to_u64()] }
+            point: p.pos[ia].add(out_of(p.basis[ia], p.pairs.contacts[c].on_a[at]))
+            normal: p.pairs.contacts[c].normal
+            impulse, speed
+        })
+    }
+}
+
+priv fn move_bodies(mut p: Physics) {
+    for m in 1..p.solver.movers.len() {
+        let g = p.solver.gears[m].slot.to_u64()
+        let v = lower(p.solver.movers[m].v)
+        let w = lower(p.solver.movers[m].w)
+        let go = lower(p.solver.movers[m].move_by)
+        let turn = lower(p.solver.movers[m].turn)
+        p.prev_pos[g] = p.pos[g]
+        p.prev_rot[g] = p.rot[g]
+        if !p.solver.gears[m].loose {
+            p.pos[g] = p.pos[g].add(go)
+            p.rot[g] = turned(p.rot[g], turn)
+            p.basis[g] = basis_of(p.rot[g])
+            continue
+        }
+        let v2 = v.length_sq()
+        let w2 = w.length_sq()
+        if !(v2 + w2 < std.f32.INFINITY) {
+            // Better one lost body than a world of them.
+            p.vel[g] = math.Vec3.ZERO
+            p.spin[g] = math.Vec3.ZERO
+            continue
+        }
+        if v2 > MAX_SPEED * MAX_SPEED { v = v.scale(MAX_SPEED / std.f32.sqrt(v2)) }
+        if w2 > MAX_SPIN * MAX_SPIN { w = w.scale(MAX_SPIN / std.f32.sqrt(w2)) }
+        // Contacts found before the step can't know about a deflection during it. This does.
+        let core = p.solid[g].core
+        if go.length_sq() > 0.25 * core * core { go = stop_at_walls(p, g, go, core) }
+        p.pos[g] = p.pos[g].add(go)
+        if w2 > 1.0 && p.solid[g].kind != SPHERE {
+            // Long things tumble: angular momentum stays put while the body, and so its inertia,
+            // turns. Taking the spin from halfway keeps the energy from creeping up.
+            let l = out_of(p.basis[g], into(p.basis[g], w).mul(p.inertia[g]))
+            let half = basis_of(turned(p.rot[g], turn.scale(0.5)))
+            turn = turn.add(spin_from(half, l, p.inv_inertia[g]).sub(w).scale(STEP))
+            p.rot[g] = turned(p.rot[g], turn)
+            p.basis[g] = basis_of(p.rot[g])
+            let next = spin_from(p.basis[g], l, p.inv_inertia[g])
+            let before = l.dot(w)
+            let after = l.dot(next)
+            w = if after > before { next.scale(std.f32.sqrt(before / after)) } else { next }
+        } else {
+            p.rot[g] = turned(p.rot[g], turn)
+            p.basis[g] = basis_of(p.rot[g])
+        }
+        p.vel[g] = v
+        p.spin[g] = w
+        let edge = v.length() + w.length() * p.solid[g].bound
+        p.still[g] = if edge > REST_SPEED || p.goal[g].strength > 0.0 { 0.0 } else { p.still[g] + STEP }
+    }
+}
+
+/// The spin a body with angular momentum `l` has when turned by `r`.
+@inline
+priv fn spin_from(r: math.Mat3, l: math.Vec3, inv: math.Vec3) -> math.Vec3 { out_of(r, into(r, l).mul(inv)) }
+
+/// Shortens a body's motion so that its centre never crosses a fixed surface.
+priv fn stop_at_walls(p: Physics, i: u64, go: math.Vec3, core: f32) -> math.Vec3 {
+    let from = p.pos[i]
+    let first: f32 = 1.0
+    for slot in p.pairs.fixed {
+        let k = slot.to_u64()
+        if (p.traits[k].layer & p.traits[i].hits) == 0 || (p.traits[i].layer & p.traits[k].hits) == 0 { continue }
+        if p.solid[k].kind != PLANE && !crosses(p.fat[k], from, go) { continue }
+        if ray_solid(p.solid[k], p.pos[k], p.basis[k], from, go, first) is .Some(hit) {
+            // Back off to where the body rests against the surface instead of straddling it.
+            let gap = -go.dot(hit.normal) * hit.t
+            first = if gap > 0.9 * core { hit.t * (1.0 - 0.9 * core / gap) } else { 0.0 }
+        }
+    }
+    if first < 1.0 { go.scale(first) } else { go }
+}
+
+/// Puts islands to sleep whose every body has rested long enough.
+priv fn sleep(mut p: Physics) {
+    let ready = false
+    for m in 1..p.solver.gears.len() {
+        let i = p.solver.gears[m].slot.to_u64()
+        p.root[i] = p.solver.gears[m].slot
+        if p.still[i] >= REST_TIME { ready = true }
+    }
+    if !ready { return }
+    p.solver.calm.clear()
+    for i in 0..p.live.len() { p.solver.calm.push(p.still[i]) }
+    for c in 0..p.pairs.contacts.len() {
+        if !p.pairs.contacts[c].touching { continue }
+        let a = p.pairs.contacts[c].a.to_u64()
+        let b = p.pairs.contacts[c].b.to_u64()
+        if !p.awake[a] || !p.awake[b] { continue }
+        // Resting on a moving hand isn't rest.
+        if p.class[a] == HAND { p.solver.calm[b] = 0.0; continue }
+        if p.class[b] == HAND { p.solver.calm[a] = 0.0; continue }
+        let ra = root_of(mut p.root, a.to_u32())
+        let rb = root_of(mut p.root, b.to_u32())
+        if ra < rb { p.root[rb.to_u64()] = ra } else { p.root[ra.to_u64()] = rb }
+    }
+    for m in 1..p.solver.gears.len() {
+        let i = p.solver.gears[m].slot.to_u64()
+        if !p.solver.gears[m].loose { continue }
+        let r = root_of(mut p.root, i.to_u32()).to_u64()
+        p.solver.calm[r] = std.f32.min(p.solver.calm[r], p.solver.calm[i])
+    }
+    for m in 1..p.solver.gears.len() {
+        let i = p.solver.gears[m].slot.to_u64()
+        if !p.solver.gears[m].loose { continue }
+        let r = root_of(mut p.root, i.to_u32()).to_u64()
+        if p.solver.calm[r] < REST_TIME { continue }
+        p.awake[i] = false
+        p.vel[i] = math.Vec3.ZERO
+        p.spin[i] = math.Vec3.ZERO
+        p.prev_pos[i] = p.pos[i]
+        p.prev_rot[i] = p.rot[i]
+        if i != r {
+            p.ring[i] = p.ring[r]
+            p.ring[r] = i.to_u32()
+        }
+    }
+}
+
+priv fn root_of(mut root: [u32], i: u32) -> u32 {
+    let at = i
+    while root[at.to_u64()] != at {
+        let up = root[root[at.to_u64()].to_u64()]
+        root[at.to_u64()] = up
+        at = up
+    }
+    at
+}

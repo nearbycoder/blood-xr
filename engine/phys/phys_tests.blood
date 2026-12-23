@@ -1,0 +1,555 @@
+namespace bxr.phys
+
+const FRAME: f32 = 1.0 / 90.0
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn cube(half: f32, pos: math.Vec3) -> Body { Body { shape: .Box { half: math.Vec3.splat(half) }, pos } }
+fn ball(radius: f32, pos: math.Vec3) -> Body { Body { shape: .Sphere { radius }, pos } }
+
+fn floored() -> Physics {
+    let p = Physics.new()
+    let _ = p.add(Body { shape: .Plane, kind: .Static })
+    p
+}
+
+fn run(mut p: Physics, seconds: f32) {
+    for _ in 0..(seconds * 90.0).to_u64() { p.step(FRAME) }
+}
+
+fn where_is(p: Physics, id: BodyId) -> math.Vec3 { let (pos, _) = p.pose(id); pos }
+
+fn near(a: f32, b: f32, tolerance: f32) -> bool { (a - b).abs() <= tolerance }
+
+test "a dropped body falls like one" {
+    let p = Physics.new()
+    let b = p.add(Body { shape: .Sphere { radius: 0.1 }, linear_damping: 0.0 })
+    run(mut p, 1.0)
+    assert near(where_is(p, b).y, -4.905, 0.06)
+    assert near(p.velocity(b).y, -9.81, 0.01)
+}
+
+test "a stack of ten boxes stands still and sleeps" {
+    let p = floored()
+    let ids: Vec<BodyId> = []
+    for i in 0..10u64 { ids.push(p.add(cube(0.05, at(0.0, 0.05 + 0.1 * i.to_f32(), 0.0)))) }
+    let asleep_at: f32 = 0.0
+    for k in 0..900u64 {
+        p.step(FRAME)
+        if asleep_at == 0.0 && p.awake_count() == 0 { asleep_at = k.to_f32() * FRAME }
+    }
+    assert asleep_at > 0.0 && asleep_at < 2.0
+    for i in 0..10u64 {
+        let q = where_is(p, ids[i])
+        assert near(q.x, 0.0, 0.002) && near(q.z, 0.0, 0.002)
+        assert near(q.y, 0.05 + 0.1 * i.to_f32(), 0.004)
+    }
+}
+
+test "a stack kept awake for ten seconds doesn't creep" {
+    let p = floored()
+    let ids: Vec<BodyId> = []
+    for i in 0..10u64 {
+        // Slightly crooked, as hands would leave it.
+        let lean = if i % 2 == 0 { 0.004 } else { -0.004 }
+        let b = cube(0.05, at(lean, 0.05 + 0.1 * i.to_f32(), -lean))
+        b.rot = math.Quat.from_rotation_y(0.1 * i.to_f32())
+        ids.push(p.add(b))
+    }
+    run(mut p, 1.0)
+    let top = where_is(p, ids[9])
+    for _ in 0..900u64 {
+        for i in 0..10u64 { p.wake(ids[i]) }
+        p.step(FRAME)
+    }
+    assert where_is(p, ids[9]).distance(top) < 0.003
+    assert p.velocity(ids[9]).length() < 0.01
+}
+
+test "light boxes carry one ten times their weight" {
+    let p = floored()
+    let ids: Vec<BodyId> = []
+    for i in 0..5u64 {
+        let b = cube(0.05, at(0.0, 0.05 + 0.1 * i.to_f32(), 0.0))
+        if i == 4 { b.mass = 6.0 }
+        ids.push(p.add(b))
+    }
+    for _ in 0..600u64 {
+        p.wake(ids[0])
+        p.step(FRAME)
+    }
+    assert where_is(p, ids[4]).distance(at(0.0, 0.45, 0.0)) < 0.005
+}
+
+test "a tumbling plate keeps its spin energy" {
+    let p = Physics.new()
+    p.gravity = math.Vec3.ZERO
+    let _ = p.add(Body {
+        shape: .Box { half: at(0.2, 0.02, 0.08) }, angular: at(0.1, 0.1, 12.0), linear_damping: 0.0, angular_damping: 0.0
+    })
+    let local = p.spin[0]
+    let start = local.mul(local).dot(p.inertia[0])
+    let flipped = false
+    for _ in 0..900u64 {
+        p.step(FRAME)
+        let w = into(p.basis[0], p.spin[0])
+        let energy = w.mul(w).dot(p.inertia[0])
+        assert energy < start * 1.001 && energy > start * 0.97
+        // Spin about the middle axis is unstable, so a real plate turns over again and again.
+        if w.z < -6.0 { flipped = true }
+    }
+    assert flipped
+}
+
+test "a bouncing ball never gains height" {
+    let p = floored()
+    let b = p.add(Body {
+        shape: .Sphere { radius: 0.05 }, pos: at(0.0, 1.0, 0.0), restitution: 1.0, linear_damping: 0.0
+    })
+    let most = 9.81 * where_is(p, b).y
+    // An elastic ball gives up the height it falls within one step: about 2% a bounce here.
+    for _ in 0..900u64 {
+        p.step(FRAME)
+        let v = p.velocity(b)
+        let energy = 9.81 * where_is(p, b).y + 0.5 * v.length_sq()
+        assert energy <= most + 0.02
+        most = std.f32.min(most, energy)
+    }
+    assert most > 4.0
+}
+
+test "bounces lose what restitution says" {
+    let p = floored()
+    let b = p.add(Body { shape: .Sphere { radius: 0.05 }, pos: at(0.0, 1.05, 0.0), restitution: 0.5 })
+    let peak: f32 = 0.0
+    let landed = false
+    for _ in 0..90u64 {
+        p.step(FRAME)
+        if p.contacts_begun().len() > 0 { landed = true }
+        if landed { peak = std.f32.max(peak, where_is(p, b).y - 0.05) }
+    }
+    assert near(peak, 0.25, 0.05)
+}
+
+test "a ball at 30 m/s doesn't pass a 2 cm wall" {
+    for i in 0..60u64 {
+        let p = Physics.new()
+        p.gravity = math.Vec3.ZERO
+        let _ = p.add(Body { shape: .Box { half: at(1.0, 1.0, 0.01) }, kind: .Static })
+        let turn = math.Quat.from_rotation_y(i.to_f32() * 0.017)
+        let b = p.add(Body {
+            shape: .Sphere { radius: 0.02 }
+            pos: turn.mul_vec3(at(0.0, 0.0, 2.0 + i.to_f32() * 0.013))
+            linear: turn.mul_vec3(at(0.0, 0.0, -30.0))
+        })
+        for _ in 0..30u64 {
+            p.step(FRAME)
+            assert where_is(p, b).z > 0.0
+        }
+    }
+}
+
+test "thrown boxes stay above a thin floor and inside a corner" {
+    for i in 0..40u64 {
+        let p = Physics.new()
+        let _ = p.add(Body { shape: .Box { half: at(2.0, 0.01, 2.0) }, kind: .Static, pos: at(0.0, -0.01, 0.0) })
+        let _ = p.add(Body { shape: .Box { half: at(0.01, 2.0, 2.0) }, kind: .Static, pos: at(1.0, 2.0, 0.0) })
+        let b = cube(0.03, at(0.0, 0.7, i.to_f32() * 0.01))
+        b.linear = at(20.0, -20.0 + i.to_f32() * 0.5, 0.0)
+        b.angular = at(5.0, i.to_f32(), 9.0)
+        let id = p.add(b)
+        for _ in 0..60u64 {
+            p.step(FRAME)
+            let q = where_is(p, id)
+            assert q.y > 0.0 && q.x < 1.0
+        }
+    }
+}
+
+test "thin spinning things don't slip through a wall" {
+    for i in 0..150u64 {
+        let p = floored()
+        let _ = p.add(Body { shape: .Box { half: at(1.5, 1.5, 0.01) }, kind: .Static, pos: at(0.0, 1.5, 0.0) })
+        let f = i.to_f32() * 2.0
+        let shape = match i % 3 {
+            0 => Shape.Capsule { radius: 0.01, half: 0.08 }
+            1 => Shape.Box { half: at(0.05, 0.004, 0.05) }
+            _ => Shape.Box { half: at(0.02, 0.02, 0.15) }
+        }
+        let id = p.add(Body {
+            shape
+            pos: at(0.0, 1.0, 0.8 + f * 0.003)
+            rot: math.Quat.from_euler(.Xyz, f, f * 2.0, 0.0)
+            linear: at(0.3 * std.f32.sin(f), 0.5, -8.0 - f * 0.08)
+            angular: at(20.0 * std.f32.sin(f), 20.0 * std.f32.cos(f), 15.0)
+        })
+        run(mut p, 0.7)
+        assert where_is(p, id).z > 0.0 && where_is(p, id).y > 0.0
+    }
+}
+
+test "a fast ball that misses is left alone" {
+    let p = Physics.new()
+    p.gravity = math.Vec3.ZERO
+    let _ = p.add(Body { shape: .Box { half: math.Vec3.splat(0.1) }, kind: .Static })
+    let b = p.add(Body { shape: .Sphere { radius: 0.02 }, pos: at(0.135, 0.0, 1.0), linear: at(0.0, 0.0, -30.0), linear_damping: 0.0 })
+    run(mut p, 0.2)
+    assert p.velocity(b).distance(at(0.0, 0.0, -30.0)) < 0.01
+}
+
+fn slide(degrees: f32) -> f32 {
+    let p = Physics.new()
+    let tilt = math.Quat.from_rotation_z(degrees * std.f32.PI / 180.0)
+    let _ = p.add(Body { shape: .Plane, kind: .Static, rot: tilt, friction: 0.5 })
+    let b = cube(0.1, tilt.mul_vec3(at(0.0, 0.1, 0.0)))
+    b.rot = tilt
+    b.friction = 0.5
+    let id = p.add(b)
+    run(mut p, 2.0)
+    where_is(p, id).distance(tilt.mul_vec3(at(0.0, 0.1, 0.0)))
+}
+
+test "friction holds below its angle and gives above it" {
+    // atan(0.5) is 26.57 degrees.
+    assert slide(24.0) < 0.003
+    let d = slide(30.0)
+    let a = 9.81 * (std.f32.sin(std.f32.PI / 6.0) - 0.5 * std.f32.cos(std.f32.PI / 6.0))
+    assert near(d, 0.5 * a * 4.0, 0.15)
+}
+
+test "a head-on collision keeps momentum" {
+    let p = Physics.new()
+    p.gravity = math.Vec3.ZERO
+    let a = p.add(Body { shape: .Sphere { radius: 0.1 }, mass: 1.0, pos: at(-0.5, 0.0, 0.0), linear: at(3.0, 0.0, 0.0), restitution: 1.0, linear_damping: 0.0 })
+    let b = p.add(Body { shape: .Sphere { radius: 0.1 }, mass: 2.0, pos: at(0.5, 0.0, 0.0), linear: at(-3.0, 0.0, 0.0), restitution: 1.0, linear_damping: 0.0 })
+    run(mut p, 1.0)
+    assert near(p.velocity(a).x + 2.0 * p.velocity(b).x, -3.0, 0.001)
+    // Elastic: they swap their speeds about the common centre, which moves at -1.
+    assert near(p.velocity(a).x, -5.0, 0.01)
+    assert near(p.velocity(b).x, 1.0, 0.01)
+}
+
+test "off-centre hits keep angular momentum" {
+    let p = Physics.new()
+    p.gravity = math.Vec3.ZERO
+    let a = cube(0.1, at(-0.5, 0.07, 0.0))
+    a.mass = 1.0
+    a.linear = at(4.0, 0.0, 0.0)
+    a.linear_damping = 0.0
+    a.angular_damping = 0.0
+    let b = cube(0.1, at(0.0, 0.0, 0.0))
+    b.mass = 1.0
+    b.linear_damping = 0.0
+    b.angular_damping = 0.0
+    let ia = p.add(a)
+    let ib = p.add(b)
+    let before = p.pos[0].cross(p.vel[0])
+    run(mut p, 0.5)
+    // A cube's moment of inertia is the same every way round: 2/3 m h^2.
+    let spin = p.angular_velocity(ia).add(p.angular_velocity(ib)).scale(2.0 / 3.0 * 0.01)
+    let after = p.pos[0].cross(p.vel[0]).add(p.pos[1].cross(p.vel[1])).add(spin)
+    assert p.angular_velocity(ib).length() > 1.0
+    assert after.distance(before) < 0.01
+    assert p.velocity(ia).add(p.velocity(ib)).distance(at(4.0, 0.0, 0.0)) < 0.001
+}
+
+test "sleepers wake when hit, when pushed and when their support goes" {
+    let p = floored()
+    let low = p.add(cube(0.05, at(0.0, 0.05, 0.0)))
+    let top = p.add(cube(0.05, at(0.0, 0.15, 0.0)))
+    run(mut p, 2.0)
+    assert p.asleep(low) && p.asleep(top)
+    p.impulse_at(top, at(0.0, 0.001, 0.0), at(0.0, 0.15, 0.0))
+    assert !p.asleep(low) && !p.asleep(top)
+    run(mut p, 2.0)
+    assert p.asleep(top)
+    let thrown = ball(0.03, at(-1.0, 0.15, 0.0))
+    thrown.linear = at(6.0, 1.0, 0.0)
+    let _ = p.add(thrown)
+    run(mut p, 0.3)
+    assert !p.asleep(top)
+    run(mut p, 5.0)
+    p.teleport(low, at(0.0, 0.05, 0.0), math.Quat.IDENTITY)
+    p.teleport(top, at(0.0, 0.15, 0.0), math.Quat.IDENTITY)
+    run(mut p, 2.0)
+    assert p.asleep(top)
+    p.remove(low)
+    run(mut p, 1.0)
+    assert near(where_is(p, top).y, 0.05, 0.003)
+}
+
+test "a kinematic hand pushes what it meets at its own speed" {
+    let p = floored()
+    let hand = p.add(Body { shape: .Sphere { radius: 0.05 }, kind: .Kinematic, pos: at(-0.4, 0.05, 0.0) })
+    let b = p.add(cube(0.05, at(0.0, 0.05, 0.0)))
+    run(mut p, 1.5)
+    assert p.asleep(b)
+    // At 72 Hz, so that frames and steps don't line up.
+    for i in 0..72u64 {
+        p.move_to(hand, at(-0.4 + i.to_f32() / 72.0, 0.05, 0.0), math.Quat.IDENTITY)
+        p.step(1.0 / 72.0)
+        if i > 40 { assert near(p.velocity(hand).x, 1.0, 0.02) }
+    }
+    assert near(where_is(p, hand).x, -0.4 + 71.0 / 72.0, 0.001)
+    let q = where_is(p, b)
+    assert q.x > where_is(p, hand).x + 0.09
+    assert q.x < 1.2
+}
+
+test "a hand passing through at speed knocks a ball instead of missing it" {
+    let p = floored()
+    let hand = p.add(Body { shape: .Sphere { radius: 0.04 }, kind: .Kinematic, pos: at(-1.0, 0.05, 0.0) })
+    let b = p.add(ball(0.03, at(0.0, 0.03, 0.0)))
+    for i in 0..18u64 {
+        p.move_to(hand, at(-1.0 + i.to_f32() * 0.11, 0.05, 0.0), math.Quat.IDENTITY)
+        p.step(FRAME)
+    }
+    assert p.velocity(b).x > 5.0 || where_is(p, b).x > 0.3
+}
+
+test "a held body stays in the hand, and stops at a wall" {
+    let p = floored()
+    let _ = p.add(Body { shape: .Box { half: at(0.01, 1.0, 1.0) }, kind: .Static, pos: at(1.0, 1.0, 0.0) })
+    let b = p.add(cube(0.05, at(0.0, 0.05, 0.0)))
+    run(mut p, 1.0)
+    let turn = math.Quat.from_rotation_y(0.5)
+    let target = at(0.0, 0.05, 0.0)
+    for i in 0..60u64 {
+        target = at(i.to_f32() * 0.012, 0.05 + i.to_f32() * 0.01, 0.0)
+        p.hold(b, target, turn, 1.0)
+        p.step(1.0 / 72.0)
+        if i > 20 { assert where_is(p, b).distance(target) < 0.003 }
+    }
+    for i in 0..90u64 {
+        p.hold(b, at(0.7 + i.to_f32() * 0.02, 0.6, 0.0), turn, 1.0)
+        p.step(FRAME)
+        assert where_is(p, b).x < 0.96
+    }
+    // Pressed hard, but not into it.
+    assert where_is(p, b).x > 0.90
+    p.release(b, at(-3.0, 1.0, 0.0), math.Vec3.ZERO)
+    p.step(FRAME)
+    assert near(p.velocity(b).x, -3.0, 0.2)
+    assert !p.held(b)
+}
+
+test "pressing a held box down on a stack squeezes nothing out" {
+    let p = floored()
+    let ids: Vec<BodyId> = []
+    for i in 0..3u64 { ids.push(p.add(cube(0.05, at(0.0, 0.05 + 0.1 * i.to_f32(), 0.0)))) }
+    let held = p.add(cube(0.05, at(0.0, 0.6, 0.0)))
+    for i in 0..240u64 {
+        p.hold(held, at(0.0, std.f32.max(0.2, 0.6 - i.to_f32() * 0.004), 0.0), math.Quat.IDENTITY, 1.0)
+        p.step(FRAME)
+        assert p.velocity(ids[1]).length() < 0.5
+    }
+    for i in 0..3u64 { assert where_is(p, ids[i]).distance(at(0.0, 0.05 + 0.1 * i.to_f32(), 0.0)) < 0.012 }
+}
+
+test "letting go inside a hand doesn't kick" {
+    let p = Physics.new()
+    p.gravity = math.Vec3.ZERO
+    let hand = p.add(Body { shape: .Sphere { radius: 0.05 }, kind: .Kinematic })
+    let b = p.add(cube(0.03, at(0.01, 0.0, 0.0)))
+    for _ in 0..10u64 {
+        p.move_to(hand, math.Vec3.ZERO, math.Quat.IDENTITY)
+        p.hold(b, at(0.01, 0.0, 0.0), math.Quat.IDENTITY, 1.0)
+        p.step(FRAME)
+    }
+    p.release(b, at(0.0, 0.0, -1.0), math.Vec3.ZERO)
+    run(mut p, 0.5)
+    assert p.velocity(b).distance(at(0.0, 0.0, -1.0)) < 0.03
+}
+
+test "a hand that jumps doesn't sweep the room" {
+    let p = floored()
+    let hand = p.add(Body { shape: .Sphere { radius: 0.1 }, kind: .Kinematic, pos: at(-2.0, 0.1, 0.0) })
+    let b = p.add(cube(0.05, at(0.0, 0.05, 0.0)))
+    run(mut p, 0.2)
+    p.move_to(hand, at(2.0, 0.1, 0.0), math.Quat.IDENTITY)
+    run(mut p, 0.2)
+    assert near(where_is(p, b).x, 0.0, 0.001)
+}
+
+test "impacts are reported once, with their strength" {
+    let p = floored()
+    let b = p.add(cube(0.05, at(0.0, 0.55, 0.0)))
+    let seen: u64 = 0
+    for _ in 0..180u64 {
+        p.step(FRAME)
+        for t in p.contacts_begun() {
+            seen += 1
+            assert t.b == b
+            assert near(t.speed, 3.13, 0.15)
+            assert near(t.impulse, p.mass(b) * 3.13, p.mass(b) * 0.6)
+            assert near(t.normal.y, 1.0, 0.001)
+            assert near(t.point.y, 0.0, 0.01)
+        }
+    }
+    assert seen == 1
+}
+
+test "pose moves evenly at any refresh rate" {
+    for hz in [72.0f32, 80.0, 90.0, 120.0] {
+        let p = Physics.new()
+        p.gravity = math.Vec3.ZERO
+        let b = p.add(Body { shape: .Sphere { radius: 0.1 }, linear: at(1.0, 0.0, 0.0), linear_damping: 0.0 })
+        for i in 1..100u64 {
+            p.step(1.0 / hz)
+            assert near(where_is(p, b).x, i.to_f32() / hz, 0.0005)
+        }
+    }
+}
+
+test "a long hitch slows time instead of spiralling" {
+    let p = floored()
+    let b = p.add(ball(0.1, at(0.0, 5.0, 0.0)))
+    p.step(10.0)
+    assert where_is(p, b).y > 4.9
+    p.step(0.0)
+    p.step(std.f32.NAN)
+    assert where_is(p, b).is_finite()
+}
+
+test "rays find the first shape and its normal" {
+    let p = floored()
+    let near_ball = p.add(ball(0.1, at(0.0, 1.0, -1.0)))
+    let far_box = p.add(cube(0.2, at(0.0, 1.0, -3.0)))
+    let post = p.add(Body { shape: .Capsule { radius: 0.1, half: 0.5 }, pos: at(2.0, 0.6, 0.0) })
+    let eye = at(0.0, 1.0, 0.0)
+    let .Some(hit) = p.raycast(eye, at(0.0, 0.0, -2.0), 10.0) else { assert false; return }
+    assert hit.body == near_ball && near(hit.distance, 0.9, 0.0001) && near(hit.normal.z, 1.0, 0.0001)
+    p.remove(near_ball)
+    let .Some(hit) = p.raycast(eye, at(0.0, 0.0, -1.0), 10.0) else { assert false; return }
+    assert hit.body == far_box && near(hit.distance, 2.8, 0.0001)
+    assert p.raycast(eye, at(0.0, 0.0, -1.0), 2.0) is .None
+    let .Some(hit) = p.raycast(eye, at(1.0, 0.0, 0.0), 10.0) else { assert false; return }
+    assert hit.body == post && near(hit.distance, 1.9, 0.0001) && near(hit.normal.x, -1.0, 0.0001)
+    let .Some(hit) = p.raycast(eye, at(0.0, -1.0, 0.0), 10.0) else { assert false; return }
+    assert near(hit.distance, 1.0, 0.0001) && near(hit.normal.y, 1.0, 0.0001)
+    assert p.raycast(eye, at(0.0, 1.0, 0.0), 10.0) is .None
+}
+
+test "overlap and nearest measure to surfaces" {
+    let p = floored()
+    let a = p.add(cube(0.1, at(0.0, 0.1, 0.0)))
+    let b = p.add(ball(0.1, at(0.5, 0.1, 0.0)))
+    let found: Vec<BodyId> = []
+    p.overlap(at(0.2, 0.1, 0.0), 0.11, mut found)
+    assert found.len() == 1 && found[0] == a
+    p.overlap(at(0.2, 0.1, 0.0), 0.21, mut found)
+    assert found.len() == 2
+    let .Some(n) = p.nearest(at(0.38, 0.1, 0.0), 0.2) else { assert false; return }
+    assert n == b
+    assert p.nearest(at(5.0, 0.0, 0.0), 0.5) is .None
+}
+
+test "an explosion throws things outward" {
+    let p = floored()
+    let a = p.add(cube(0.05, at(0.3, 0.05, 0.0)))
+    let b = p.add(cube(0.05, at(3.0, 0.05, 0.0)))
+    p.explode(at(0.0, 0.0, 0.0), 1.0, 2.0)
+    assert p.velocity(a).x > 1.0 && p.velocity(a).y > 0.0
+    assert p.velocity(b).length() == 0.0
+}
+
+test "a wall that was moved is solid where it stands now" {
+    let p = floored()
+    let wall = p.add(Body { shape: .Box { half: at(0.1, 1.0, 1.0) }, kind: .Static, pos: at(5.0, 1.0, 0.0) })
+    p.step(FRAME)
+    p.teleport(wall, at(1.0, 1.0, 0.0), math.Quat.IDENTITY)
+    let b = p.add(Body { shape: .Sphere { radius: 0.05 }, pos: at(0.0, 1.0, 0.0), linear: at(20.0, 0.0, 0.0) })
+    run(mut p, 0.3)
+    assert where_is(p, b).x < 0.9
+}
+
+test "layers keep bodies apart" {
+    let p = floored()
+    let ghost = ball(0.1, at(0.0, 1.0, 0.0))
+    ghost.hits = 2
+    let id = p.add(ghost)
+    run(mut p, 1.0)
+    assert where_is(p, id).y < -1.0
+}
+
+test "stale handles are refused" {
+    let p = Physics.new()
+    let a = p.add(ball(0.1, math.Vec3.ZERO))
+    p.remove(a)
+    p.remove(a)
+    let b = p.add(ball(0.1, math.Vec3.ZERO))
+    assert !p.alive(a) && p.alive(b) && a.slot == b.slot && p.count() == 1
+}
+
+test "every shape comes to rest on every other" {
+    let shapes = [
+        Shape.Sphere { radius: 0.06 }
+        Shape.Box { half: at(0.06, 0.05, 0.07) }
+        Shape.Capsule { radius: 0.05, half: 0.06 }
+    ]
+    for s in 0..3u64 {
+        for under in 0..3u64 {
+            let p = floored()
+            // A pen, so that round things can't roll away.
+            for w in 0..4u64 {
+                let turn = math.Quat.from_rotation_y(w.to_f32() * std.f32.PI * 0.5)
+                let _ = p.add(Body { shape: .Box { half: at(0.01, 0.3, 0.3) }, kind: .Static, rot: turn, pos: turn.mul_vec3(at(0.2, 0.3, 0.0)) })
+            }
+            let a = p.add(Body { shape: shapes[under], pos: at(0.0, 0.12, 0.0), rot: math.Quat.from_rotation_z(0.4) })
+            let b = p.add(Body { shape: shapes[s], pos: at(0.01, 0.35, 0.005), rot: math.Quat.from_rotation_x(1.1) })
+            run(mut p, 6.0)
+            let q = where_is(p, a)
+            let r = where_is(p, b)
+            for h in [q, r] { assert h.y > 0.045 && h.x.abs() < 0.2 && h.z.abs() < 0.2 }
+            assert q.distance(r) > 0.09
+            assert p.velocity(a).length() < 0.05 && p.velocity(b).length() < 0.05
+        }
+    }
+}
+
+fn pile(n: u64) -> Physics {
+    let p = floored()
+    let side: u64 = 5
+    for i in 0..n {
+        let x = (i % side).to_f32() * 0.13 - 0.26
+        let z = (i / side % side).to_f32() * 0.13 - 0.26
+        let b = cube(0.05, at(x + (i % 7).to_f32() * 0.004, 0.1 + (i / 25).to_f32() * 0.13, z))
+        b.rot = math.Quat.from_euler(.Xyz, i.to_f32(), i.to_f32() * 0.7, 0.0)
+        let _ = p.add(b)
+    }
+    p
+}
+
+test "a falling pile settles without exploding or sinking" {
+    // This one leaves boxes a hair apart that don't press on each other: they have to sleep too.
+    let p = pile(500)
+    for _ in 0..720u64 {
+        p.step(FRAME)
+        for v in p.vel { assert v.length() < 8.0 }
+    }
+    for i in 1..p.pos.len() { assert p.pos[i].y > 0.045 && p.pos[i].length() < 6.0 }
+    assert p.awake_count() == 0
+}
+
+test "the same inputs give the same result" {
+    let a = pile(60)
+    let b = pile(60)
+    run(mut a, 1.5)
+    run(mut b, 1.5)
+    for i in 0..a.pos.len() { assert a.pos[i] == b.pos[i] && a.rot[i] == b.rot[i] }
+}
+
+test "steps don't allocate, even as a pile forms" {
+    let p = pile(120)
+    let hand = p.add(Body { shape: .Sphere { radius: 0.05 }, kind: .Kinematic, pos: at(-1.0, 0.1, 0.0) })
+    let held = p.add(cube(0.05, at(1.0, 1.0, 0.0)))
+    let before = std.perf.heap_allocs()
+    for i in 0..400u64 {
+        p.move_to(hand, at(-1.0 + i.to_f32() * 0.005, 0.1, 0.0), math.Quat.IDENTITY)
+        p.hold(held, at(1.0 - i.to_f32() * 0.003, 0.5, 0.0), math.Quat.IDENTITY, 1.0)
+        p.step(FRAME)
+        let _ = p.raycast(at(0.0, 2.0, 0.0), at(0.0, -1.0, 0.0), 5.0)
+        if i == 200 { p.explode(at(0.0, 0.0, 0.0), 1.0, 0.5) }
+    }
+    assert std.perf.heap_allocs() == before
+}

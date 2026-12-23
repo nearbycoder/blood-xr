@@ -1,0 +1,549 @@
+/// Bodies live in parallel arrays indexed by slot. `Physics` steps them at a fixed rate and runs up
+/// to one step ahead of the caller's clock, so `pose` interpolates to exactly now without lag.
+///
+/// ```blood
+/// let p = bxr.phys.Physics.new()
+/// let _ = p.add(bxr.phys.Body { shape: .Plane, kind: .Static })
+/// let block = p.add(bxr.phys.Body { shape: .Box { half: math.Vec3.splat(0.05) }, pos })
+/// // Every frame:
+/// if grabbing { p.hold(block, hand.pos, hand.rot, 1.0) }
+/// p.step(f.dt)
+/// let (at, turn) = p.pose(block)
+/// ```
+namespace bxr.phys
+
+/// A handle that goes stale when its body is removed.
+@derive(Copy, Eq)
+pub struct BodyId { pub slot: u32, pub gen: u32 }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Never moves.
+    Static
+    /// Moved by `move_to`; pushes dynamic bodies and is never pushed. Hands are kinematic.
+    Kinematic
+    /// Moved by forces and contacts.
+    Dynamic
+}
+
+/// Shapes are centred on the body.
+@derive(Copy)
+pub enum Shape {
+    Sphere { radius: f32 }
+    /// `half` is half the size along each local axis.
+    Box { half: math.Vec3 }
+    /// Upright along local Y. `half` is half the length between the centres of its round ends.
+    Capsule { radius: f32, half: f32 }
+    /// Solid below, open along local +Y, endless. Static only.
+    Plane
+}
+
+/// What to add to the world. Every field but `shape` has a default.
+pub struct Body {
+    pub shape: Shape
+    pub kind: Kind = .Dynamic
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub linear: math.Vec3 = math.Vec3.ZERO
+    pub angular: math.Vec3 = math.Vec3.ZERO
+    /// Kilograms per cubic metre. Wood is about 600.
+    pub density: f32 = 600.0
+    /// Kilograms. Zero takes the mass from `density`.
+    pub mass: f32 = 0.0
+    pub friction: f32 = 0.6
+    /// Bounciness, from 0 to 1.
+    pub restitution: f32 = 0.05
+    pub gravity: f32 = 1.0
+    pub linear_damping: f32 = 0.02
+    pub angular_damping: f32 = 0.15
+    /// Two bodies meet when each one's `layer` has a bit in the other's `hits`.
+    pub layer: u32 = 1
+    pub hits: u32 = 0xffff_ffff
+}
+
+/// Two bodies that started touching during the last `step`.
+@derive(Copy)
+pub struct Touch {
+    pub a: BodyId
+    pub b: BodyId
+    pub point: math.Vec3
+    /// Points from `a` to `b`.
+    pub normal: math.Vec3
+    /// Newton seconds.
+    pub impulse: f32
+    /// How fast they closed, in metres per second. The best input for loudness.
+    pub speed: f32
+}
+
+/// Fixed steps per second.
+pub const RATE: f32 = 90.0
+const STEP: f32 = 1.0 / RATE
+/// A longer hitch than this many steps slows time down instead of catching up.
+const MAX_STEPS: f32 = 4.0
+/// A hand or a held body asked to go faster than this was teleported, not swung.
+const TELEPORT_SPEED: f32 = 40.0
+const MAX_SPEED: f32 = 100.0
+const MAX_SPIN: f32 = 100.0
+
+/// The shape in the form the narrow phase reads. Kinds are ordered so that a contact's first body
+/// always has the lower one.
+@derive(Copy)
+struct Solid {
+    kind: u32 = PLANE
+    /// Box half sizes. A capsule keeps its half length in `y`.
+    half: math.Vec3 = math.Vec3.ZERO
+    /// Rounding of spheres and capsules.
+    radius: f32 = 0.0
+    /// Radius of the sphere around the whole shape.
+    bound: f32 = 0.0
+    /// Radius of the largest sphere inside it.
+    core: f32 = 0.0
+}
+const PLANE: u32 = 0
+const BOX: u32 = 1
+const CAPSULE: u32 = 2
+const SPHERE: u32 = 3
+
+/// How a body takes part this step.
+const FIXED: u8 = 0
+const HAND: u8 = 1
+const LOOSE: u8 = 2
+
+const NO_SLOT: u32 = 0xffff_ffff
+
+/// Where the hand was and is, for kinematic and held bodies.
+@derive(Copy)
+struct Goal {
+    from_pos: math.Vec3 = math.Vec3.ZERO
+    from_rot: math.Quat = math.Quat.IDENTITY
+    pos: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    /// Zero when the body isn't held.
+    strength: f32 = 0.0
+}
+
+/// The parts of a body that rarely change.
+@derive(Copy)
+struct Traits {
+    friction: f32
+    restitution: f32
+    gravity: f32
+    linear_damping: f32
+    angular_damping: f32
+    layer: u32
+    hits: u32
+}
+
+pub struct Physics {
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Solver passes per fixed step. Contact stiffness grows with its square: 4 holds a stack about
+    /// ten boxes tall while something disturbs it, 8 holds twenty. Time grows with it too.
+    pub substeps: u64 = 4
+
+    live: Vec<bool> = []
+    gen: Vec<u32> = []
+    free: Vec<u32> = []
+    class: Vec<u8> = []
+    awake: Vec<bool> = []
+    solid: Vec<Solid> = []
+    traits: Vec<Traits> = []
+    pos: Vec<math.Vec3> = []
+    rot: Vec<math.Quat> = []
+    basis: Vec<math.Mat3> = []
+    vel: Vec<math.Vec3> = []
+    spin: Vec<math.Vec3> = []
+    inv_mass: Vec<f32> = []
+    /// Moments of inertia about the local axes, and their inverses.
+    inertia: Vec<math.Vec3> = []
+    inv_inertia: Vec<math.Vec3> = []
+    prev_pos: Vec<math.Vec3> = []
+    prev_rot: Vec<math.Quat> = []
+    goal: Vec<Goal> = []
+    still: Vec<f32> = []
+    /// Links the bodies of a sleeping island in a ring, so one waking wakes them all.
+    ring: Vec<u32> = []
+    fat: Vec<math.Aabb> = []
+
+    /// How far the simulation is ahead of the caller, in seconds.
+    ahead: f32 = 0.0
+    touches: Vec<Touch> = []
+
+    pairs: Pairs = Pairs {}
+    solver: Solver = Solver {}
+    root: Vec<u32> = []
+    waking: Vec<u32> = []
+}
+
+pub fn Physics.new() -> Physics { Physics {} }
+
+fn solid_of(s: Shape) -> Solid {
+    match s {
+        Shape.Sphere { radius } => {
+            assert radius > 0.0
+            Solid { kind: SPHERE, radius, bound: radius, core: radius }
+        }
+        Shape.Box { half } => {
+            assert half.x > 0.0 && half.y > 0.0 && half.z > 0.0
+            Solid { kind: BOX, half, bound: half.length(), core: std.f32.min(half.x, std.f32.min(half.y, half.z)) }
+        }
+        Shape.Capsule { radius, half } => {
+            assert radius > 0.0 && half >= 0.0
+            Solid { kind: CAPSULE, half: math.Vec3.new(0.0, half, 0.0), radius, bound: radius + half, core: radius }
+        }
+        Shape.Plane => Solid {}
+    }
+}
+
+fn volume(s: Solid) -> f32 {
+    let r = s.radius
+    if s.kind == BOX { return 8.0 * s.half.x * s.half.y * s.half.z }
+    std.f32.PI * r * r * (2.0 * s.half.y + 4.0 / 3.0 * r)
+}
+
+/// Moments of inertia about the local axes.
+fn inertia_of(s: Solid, mass: f32) -> math.Vec3 {
+    let r2 = s.radius * s.radius
+    if s.kind == BOX {
+        let h = s.half.mul(s.half)
+        return math.Vec3.new(h.y + h.z, h.x + h.z, h.x + h.y).scale(mass / 3.0)
+    }
+    if s.kind == SPHERE { return math.Vec3.splat(0.4 * mass * r2) }
+    // A cylinder and two half spheres moved out to its ends.
+    let len = 2.0 * s.half.y
+    let tube = len / (len + 4.0 / 3.0 * s.radius) * mass
+    let caps = mass - tube
+    let along = tube * r2 * 0.5 + caps * r2 * 0.4
+    let across = tube * (len * len / 12.0 + r2 * 0.25)
+        + caps * (r2 * 0.4 + len * len * 0.25 + 0.375 * len * s.radius)
+    math.Vec3.new(across, along, across)
+}
+
+/// Rotation as a matrix, for a quaternion already of unit length.
+@inline
+fn basis_of(q: math.Quat) -> math.Mat3 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let yy = q.y * y2
+    let zz = q.z * z2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yz = q.y * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    math.Mat3 {
+        x_axis: math.Vec3 { x: 1.0 - yy - zz, y: xy + wz, z: xz - wy }
+        y_axis: math.Vec3 { x: xy - wz, y: 1.0 - xx - zz, z: yz + wx }
+        z_axis: math.Vec3 { x: xz + wy, y: yz - wx, z: 1.0 - xx - yy }
+    }
+}
+
+/// Adds a body.
+pub fn Physics.add(mut p: Physics, body: Body) -> BodyId {
+    let solid = solid_of(body.shape)
+    assert body.kind == .Static || solid.kind != PLANE
+    assert body.pos.is_finite() && body.linear.is_finite() && body.angular.is_finite()
+    let rot = body.rot.normalize_or_identity()
+    let class = match body.kind { Kind.Static => FIXED, Kind.Kinematic => HAND, Kind.Dynamic => LOOSE }
+    let inv_mass: f32 = 0.0
+    let inertia = math.Vec3.ZERO
+    let inv_inertia = math.Vec3.ZERO
+    if class == LOOSE {
+        let mass = if body.mass > 0.0 { body.mass } else { volume(solid) * body.density }
+        assert mass > 0.0
+        inv_mass = 1.0 / mass
+        inertia = inertia_of(solid, mass)
+        inv_inertia = math.Vec3.ONE.div(inertia)
+    }
+    let traits = Traits {
+        friction: body.friction
+        restitution: body.restitution
+        gravity: body.gravity
+        linear_damping: body.linear_damping
+        angular_damping: body.angular_damping
+        layer: body.layer
+        hits: body.hits
+    }
+    let vel = if class == LOOSE { body.linear } else { math.Vec3.ZERO }
+    let spin = if class == LOOSE { body.angular } else { math.Vec3.ZERO }
+    let goal = Goal { from_pos: body.pos, from_rot: rot, pos: body.pos, rot }
+    let slot = p.free.pop() ?? NO_SLOT
+    if slot == NO_SLOT {
+        slot = p.live.len().to_u32()
+        p.live.push(true)
+        p.gen.push(1)
+        p.class.push(class)
+        p.awake.push(class == LOOSE)
+        p.solid.push(solid)
+        p.traits.push(traits)
+        p.pos.push(body.pos)
+        p.rot.push(rot)
+        p.basis.push(basis_of(rot))
+        p.vel.push(vel)
+        p.spin.push(spin)
+        p.inv_mass.push(inv_mass)
+        p.inertia.push(inertia)
+        p.inv_inertia.push(inv_inertia)
+        p.prev_pos.push(body.pos)
+        p.prev_rot.push(rot)
+        p.goal.push(goal)
+        p.still.push(0.0)
+        p.ring.push(slot)
+        p.fat.push(math.Aabb.EMPTY)
+        p.root.push(slot)
+    } else {
+        let i = slot.to_u64()
+        p.live[i] = true
+        p.class[i] = class
+        p.awake[i] = class == LOOSE
+        p.solid[i] = solid
+        p.traits[i] = traits
+        p.pos[i] = body.pos
+        p.rot[i] = rot
+        p.basis[i] = basis_of(rot)
+        p.vel[i] = vel
+        p.spin[i] = spin
+        p.inv_mass[i] = inv_mass
+        p.inertia[i] = inertia
+        p.inv_inertia[i] = inv_inertia
+        p.prev_pos[i] = body.pos
+        p.prev_rot[i] = rot
+        p.goal[i] = goal
+        p.still[i] = 0.0
+        p.ring[i] = slot
+        p.fat[i] = math.Aabb.EMPTY
+    }
+    p.pairs.members_stale = true
+    p.pairs.stale = true
+    reserve(mut p)
+    BodyId { slot, gen: p.gen[slot.to_u64()] }
+}
+
+/// Grows every buffer a step needs now, so that a pile forming later doesn't stop to allocate.
+priv fn reserve(mut p: Physics) {
+    let n = p.live.len()
+    if n <= p.pairs.room { return }
+    let room = n + n / 4 + 32
+    p.pairs.reserve(room)
+    p.solver.reserve(room)
+    p.touches.reserve(room)
+    p.waking.reserve(room)
+}
+
+pub fn Physics.alive(p: Physics, id: BodyId) -> bool {
+    let i = id.slot.to_u64()
+    i < p.gen.len() && p.live[i] && p.gen[i] == id.gen
+}
+
+/// Removes a body and wakes whatever rested on it. A stale handle does nothing.
+pub fn Physics.remove(mut p: Physics, id: BodyId) {
+    if !p.alive(id) { return }
+    let i = id.slot.to_u64()
+    disturb(mut p, id.slot)
+    let c: u64 = 0
+    while c < p.pairs.contacts.len() {
+        if p.pairs.contacts[c].a == id.slot || p.pairs.contacts[c].b == id.slot {
+            p.pairs.drop_contact(c)
+        } else {
+            c += 1
+        }
+    }
+    p.live[i] = false
+    p.awake[i] = false
+    p.gen[i] = p.gen[i] + 1
+    p.free.push(id.slot)
+    p.pairs.members_stale = true
+    p.pairs.stale = true
+}
+
+pub fn Physics.count(p: Physics) -> u64 { p.live.len() - p.free.len() }
+
+/// The slot of a live body. A stale handle is a bug in the experience, so it traps.
+fn slot_of(p: Physics, id: BodyId) -> u64 {
+    assert p.alive(id)
+    id.slot.to_u64()
+}
+
+/// Where to draw a body now.
+pub fn Physics.pose(p: Physics, id: BodyId) -> (math.Vec3, math.Quat) {
+    let i = slot_of(p, id)
+    if p.ahead <= 0.0 || (p.class[i] == LOOSE && !p.awake[i]) { return (p.pos[i], p.rot[i]) }
+    let t = 1.0 - p.ahead * RATE
+    (p.prev_pos[i].lerp(p.pos[i], t), p.prev_rot[i].nlerp(p.rot[i], t))
+}
+
+pub fn Physics.velocity(p: Physics, id: BodyId) -> math.Vec3 { p.vel[slot_of(p, id)] }
+/// Radians per second about each world axis.
+pub fn Physics.angular_velocity(p: Physics, id: BodyId) -> math.Vec3 { p.spin[slot_of(p, id)] }
+/// Kilograms, or zero for a body that nothing can push.
+pub fn Physics.mass(p: Physics, id: BodyId) -> f32 {
+    let m = p.inv_mass[slot_of(p, id)]
+    if m > 0.0 { 1.0 / m } else { 0.0 }
+}
+pub fn Physics.asleep(p: Physics, id: BodyId) -> bool {
+    let i = slot_of(p, id)
+    p.class[i] == LOOSE && !p.awake[i]
+}
+pub fn Physics.held(p: Physics, id: BodyId) -> bool { p.goal[slot_of(p, id)].strength > 0.0 }
+/// Dynamic bodies being simulated.
+pub fn Physics.awake_count(p: Physics) -> u64 {
+    let n: u64 = 0
+    for a in p.awake { if a { n += 1 } }
+    n
+}
+
+/// Pairs of bodies near enough to have contact points.
+pub fn Physics.contact_count(p: Physics) -> u64 {
+    let n: u64 = 0
+    for c in p.pairs.contacts { if c.count > 0 { n += 1 } }
+    n
+}
+
+/// Sets the velocity of a dynamic body.
+pub fn Physics.set_velocity(mut p: Physics, id: BodyId, linear: math.Vec3, angular: math.Vec3) {
+    let i = slot_of(p, id)
+    if p.class[i] != LOOSE || !linear.is_finite() || !angular.is_finite() { return }
+    wake_slot(mut p, id.slot)
+    p.vel[i] = linear
+    p.spin[i] = angular
+}
+
+/// Puts a body somewhere else at once, with no velocity and nothing in between.
+pub fn Physics.teleport(mut p: Physics, id: BodyId, pos: math.Vec3, rot: math.Quat) {
+    let i = slot_of(p, id)
+    if !pos.is_finite() { return }
+    disturb(mut p, id.slot)
+    place(mut p, i, pos, rot.normalize_or_identity())
+    p.goal[i].from_pos = pos
+    p.goal[i].from_rot = p.rot[i]
+    p.goal[i].pos = pos
+    p.goal[i].rot = p.rot[i]
+}
+
+fn place(mut p: Physics, i: u64, pos: math.Vec3, rot: math.Quat) {
+    p.pos[i] = pos
+    p.rot[i] = rot
+    p.basis[i] = basis_of(rot)
+    p.prev_pos[i] = pos
+    p.prev_rot[i] = rot
+    p.vel[i] = math.Vec3.ZERO
+    p.spin[i] = math.Vec3.ZERO
+    p.fat[i] = math.Aabb.EMPTY
+}
+
+/// Moves a kinematic body to where a hand is now. Call it every frame before `step`: the velocity
+/// comes from the motion, and what is in the way is pushed.
+pub fn Physics.move_to(mut p: Physics, id: BodyId, pos: math.Vec3, rot: math.Quat) {
+    let i = slot_of(p, id)
+    if p.class[i] != HAND || !pos.is_finite() { return }
+    p.goal[i].pos = pos
+    p.goal[i].rot = rot.normalize_or_identity()
+}
+
+/// Carries a dynamic body toward a hand pose, by velocity, so it still collides with the world.
+/// Call it every frame before `step` until `release`. A `strength` of 1 keeps it in the hand; lower
+/// trails behind and pushes less, like something heavy. While held it ignores gravity and
+/// kinematic bodies.
+pub fn Physics.hold(mut p: Physics, id: BodyId, pos: math.Vec3, rot: math.Quat, strength: f32) {
+    let i = slot_of(p, id)
+    if p.class[i] != LOOSE || !pos.is_finite() { return }
+    wake_slot(mut p, id.slot)
+    let q = rot.normalize_or_identity()
+    if p.goal[i].strength == 0.0 {
+        p.goal[i].from_pos = pos
+        p.goal[i].from_rot = q
+    }
+    p.goal[i].pos = pos
+    p.goal[i].rot = q
+    p.goal[i].strength = std.f32.max(0.01, std.f32.min(strength, 1.0))
+}
+
+/// Lets go of a held body, thrown with these velocities. It won't hit a hand it is still inside.
+pub fn Physics.release(mut p: Physics, id: BodyId, linear: math.Vec3, angular: math.Vec3) {
+    let i = slot_of(p, id)
+    p.goal[i].strength = 0.0
+    p.set_velocity(id, linear, angular)
+}
+
+/// Wakes a body and everything it slept with.
+pub fn Physics.wake(mut p: Physics, id: BodyId) {
+    let _ = slot_of(p, id)
+    wake_slot(mut p, id.slot)
+}
+
+fn wake_slot(mut p: Physics, slot: u32) {
+    let at = slot
+    if p.class[slot.to_u64()] != LOOSE { return }
+    p.still[slot.to_u64()] = 0.0
+    if p.awake[slot.to_u64()] { return }
+    p.pairs.stale = true
+    loop {
+        let i = at.to_u64()
+        p.awake[i] = true
+        p.still[i] = 0.0
+        let next = p.ring[i]
+        p.ring[i] = at
+        at = next
+        if at == slot { break }
+    }
+}
+
+/// Wakes a body and everything touching it, before it moves or goes away.
+priv fn disturb(mut p: Physics, slot: u32) {
+    wake_slot(mut p, slot)
+    p.pairs.stale = true
+    for c in 0..p.pairs.contacts.len() {
+        let a = p.pairs.contacts[c].a
+        let b = p.pairs.contacts[c].b
+        if p.pairs.contacts[c].count == 0 { continue }
+        if a == slot { wake_slot(mut p, b) }
+        if b == slot { wake_slot(mut p, a) }
+    }
+}
+
+/// Changes a dynamic body's velocity by an impulse in newton seconds at a world point.
+pub fn Physics.impulse_at(mut p: Physics, id: BodyId, impulse: math.Vec3, point: math.Vec3) {
+    let i = slot_of(p, id)
+    if p.class[i] != LOOSE || !impulse.is_finite() || !point.is_finite() { return }
+    wake_slot(mut p, id.slot)
+    let turn = world_inverse_inertia(p.basis[i], p.inv_inertia[i])
+    p.vel[i] = p.vel[i].add(impulse.scale(p.inv_mass[i]))
+    p.spin[i] = p.spin[i].add(turn.mul_vec3(point.sub(p.pos[i]).cross(impulse)))
+}
+
+/// Pushes every dynamic body within `radius` away from `center`. `impulse` is in newton seconds at
+/// the centre and falls to nothing at the edge. Things are also lifted a little, which reads better
+/// than a flat push.
+pub fn Physics.explode(mut p: Physics, center: math.Vec3, radius: f32, impulse: f32) {
+    for i in 0..p.live.len() {
+        if !p.live[i] || p.class[i] != LOOSE { continue }
+        let near = closest_point(p.solid[i], p.pos[i], p.basis[i], center)
+        let gap = near.distance(center)
+        if gap >= radius { continue }
+        let away = p.pos[i].sub(center).normalize_or_zero().add(math.Vec3.Y.scale(0.25)).normalize_or_zero()
+        let id = BodyId { slot: i.to_u32(), gen: p.gen[i] }
+        // Partway to the near side, so that things tumble without spinning wildly.
+        p.impulse_at(id, away.scale(impulse * (1.0 - gap / radius)), p.pos[i].lerp(near, 0.3))
+    }
+}
+
+/// `R * diag(inv) * R^T`.
+@inline
+fn world_inverse_inertia(r: math.Mat3, inv: math.Vec3) -> math.Mat3 {
+    let x = r.x_axis.scale(inv.x)
+    let y = r.y_axis.scale(inv.y)
+    let z = r.z_axis.scale(inv.z)
+    let xx = x.x * r.x_axis.x + y.x * r.y_axis.x + z.x * r.z_axis.x
+    let xy = x.x * r.x_axis.y + y.x * r.y_axis.y + z.x * r.z_axis.y
+    let xz = x.x * r.x_axis.z + y.x * r.y_axis.z + z.x * r.z_axis.z
+    let yy = x.y * r.x_axis.y + y.y * r.y_axis.y + z.y * r.z_axis.y
+    let yz = x.y * r.x_axis.z + y.y * r.y_axis.z + z.y * r.z_axis.z
+    let zz = x.z * r.x_axis.z + y.z * r.y_axis.z + z.z * r.z_axis.z
+    math.Mat3 {
+        x_axis: math.Vec3 { x: xx, y: xy, z: xz }
+        y_axis: math.Vec3 { x: xy, y: yy, z: yz }
+        z_axis: math.Vec3 { x: xz, y: yz, z: zz }
+    }
+}

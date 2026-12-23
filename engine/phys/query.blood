@@ -1,0 +1,169 @@
+/// Asking the world questions: rays for pointing, spheres for reaching.
+namespace bxr.phys
+
+@derive(Copy)
+pub struct RayHit {
+    pub body: BodyId
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub distance: f32
+}
+
+@derive(Copy)
+struct Crossing { t: f32, normal: math.Vec3 }
+
+/// The first body within `reach` metres along a ray.
+pub fn Physics.raycast(p: Physics, origin: math.Vec3, dir: math.Vec3, reach: f32) -> Option<RayHit> {
+    p.raycast_layers(origin, dir, reach, 0xffff_ffff)
+}
+
+/// As `raycast`, but only sees bodies whose `layer` has a bit in `layers`.
+pub fn Physics.raycast_layers(
+    p: Physics, origin: math.Vec3, dir: math.Vec3, reach: f32, layers: u32,
+) -> Option<RayHit> {
+    let .Some(unit) = dir.try_normalize() else { return .None }
+    if !origin.is_finite() || !(reach > 0.0) { return .None }
+    let go = unit.scale(std.f32.min(reach, 1.0e6))
+    let first: f32 = 1.0
+    let best: Option<RayHit> = .None
+    for i in 0..p.live.len() {
+        if !p.live[i] || (p.traits[i].layer & layers) == 0 { continue }
+        if p.solid[i].kind != PLANE {
+            // The sphere around it rules most bodies out.
+            let to = p.pos[i].sub(origin)
+            let r = p.solid[i].bound
+            let along = to.dot(unit)
+            if along < -r || along - r > reach * first { continue }
+            if to.length_sq() - along * along > r * r * 1.0001 + 1.0e-6 { continue }
+        }
+        if ray_solid(p.solid[i], p.pos[i], p.basis[i], origin, go, first) is .Some(hit) {
+            first = hit.t
+            best = .Some(RayHit {
+                body: BodyId { slot: i.to_u32(), gen: p.gen[i] }
+                point: origin.add(go.scale(hit.t))
+                normal: hit.normal
+                distance: go.length() * hit.t
+            })
+        }
+    }
+    best
+}
+
+/// Fills `out` with every body, planes aside, within `radius` of a point.
+pub fn Physics.overlap(p: Physics, center: math.Vec3, radius: f32, mut out: Vec<BodyId>) {
+    out.clear()
+    for i in 0..p.live.len() {
+        if p.live[i] && p.solid[i].kind != PLANE && reach_to(p, i, center, radius) <= radius {
+            out.push(BodyId { slot: i.to_u32(), gen: p.gen[i] })
+        }
+    }
+}
+
+/// The dynamic body nearest a point, within `radius`: what a hand there would grab.
+pub fn Physics.nearest(p: Physics, center: math.Vec3, radius: f32) -> Option<BodyId> {
+    let best = radius
+    let found: Option<BodyId> = .None
+    for i in 0..p.live.len() {
+        if !p.live[i] || p.class[i] != LOOSE { continue }
+        // Inside several at once, the closest centre wins.
+        let d = reach_to(p, i, center, best) + 1.0e-3 * p.pos[i].distance(center)
+        if d <= best {
+            best = d
+            found = .Some(BodyId { slot: i.to_u32(), gen: p.gen[i] })
+        }
+    }
+    found
+}
+
+/// Distance from a point to a body's surface, or infinity once it is clearly beyond `radius`.
+priv fn reach_to(p: Physics, i: u64, q: math.Vec3, radius: f32) -> f32 {
+    let far = radius + p.solid[i].bound
+    if p.pos[i].distance_sq(q) > far * far { return std.f32.INFINITY }
+    closest_point(p.solid[i], p.pos[i], p.basis[i], q).distance(q)
+}
+
+/// Whether the segment `from..from+go` meets a box.
+fn crosses(b: math.Aabb, from: math.Vec3, go: math.Vec3) -> bool {
+    let to = from.add(go)
+    let lo = from.min(to)
+    let hi = from.max(to)
+    lo.x <= b.max.x && hi.x >= b.min.x && lo.y <= b.max.y && hi.y >= b.min.y && lo.z <= b.max.z && hi.z >= b.min.z
+}
+
+/// Where `from + t*go` first enters a shape, for `t` in `0..=most`. Starting inside is no hit.
+fn ray_solid(s: Solid, pos: math.Vec3, r: math.Mat3, from: math.Vec3, go: math.Vec3, most: f32) -> Option<Crossing> {
+    let o = from.sub(pos)
+    if s.kind == PLANE {
+        let up = o.dot(r.y_axis)
+        let down = -go.dot(r.y_axis)
+        if up < 0.0 || down <= 0.0 || up > down * most { return .None }
+        return .Some(Crossing { t: up / down, normal: r.y_axis })
+    }
+    if s.kind == SPHERE { return ray_ball(o, go, s.radius, most) }
+    let a = into(r, o)
+    let b = into(r, go)
+    if s.kind == BOX {
+        let near = std.f32.NEG_INFINITY
+        let far = std.f32.INFINITY
+        let n = math.Vec3.ZERO
+        if !slab(a.x, b.x, s.half.x, mut near, mut far, mut n, math.Vec3.X) { return .None }
+        if !slab(a.y, b.y, s.half.y, mut near, mut far, mut n, math.Vec3.Y) { return .None }
+        if !slab(a.z, b.z, s.half.z, mut near, mut far, mut n, math.Vec3.Z) { return .None }
+        if near < 0.0 || near > most || near > far { return .None }
+        return .Some(Crossing { t: near, normal: out_of(r, n) })
+    }
+    // A capsule is a tube and two balls. The first of them entered from outside is the answer.
+    let nearest = most
+    let best: Option<Crossing> = .None
+    let core = math.Vec3.new(0.0, std.f32.max(-s.half.y, std.f32.min(a.y, s.half.y)), 0.0)
+    if a.distance_sq(core) <= s.radius * s.radius { return .None }
+    let qa = b.x * b.x + b.z * b.z
+    if qa > 1.0e-12 {
+        let qb = a.x * b.x + a.z * b.z
+        let qc = a.x * a.x + a.z * a.z - s.radius * s.radius
+        let disc = qb * qb - qa * qc
+        if disc >= 0.0 {
+            let t = (-qb - std.f32.sqrt(disc)) / qa
+            let y = a.y + b.y * t
+            if t >= 0.0 && t <= nearest && y.abs() <= s.half.y {
+                nearest = t
+                let n = math.Vec3.new(a.x + b.x * t, 0.0, a.z + b.z * t).scale(1.0 / s.radius)
+                best = .Some(Crossing { t, normal: out_of(r, n) })
+            }
+        }
+    }
+    for i in 0..2u64 {
+        let end = math.Vec3.new(0.0, if i == 0 { s.half.y } else { -s.half.y }, 0.0)
+        if ray_ball(a.sub(end), b, s.radius, nearest) is .Some(hit) {
+            nearest = hit.t
+            best = .Some(Crossing { t: hit.t, normal: out_of(r, hit.normal) })
+        }
+    }
+    best
+}
+
+priv fn ray_ball(o: math.Vec3, go: math.Vec3, radius: f32, most: f32) -> Option<Crossing> {
+    let c = o.length_sq() - radius * radius
+    let b = o.dot(go)
+    let a = go.length_sq()
+    if c <= 0.0 || b >= 0.0 || a == 0.0 { return .None }
+    // From the closest approach, so that a far, small ball keeps its precision.
+    let mid = o.sub(go.scale(b / a))
+    let rest = radius * radius - mid.length_sq()
+    if rest < 0.0 { return .None }
+    let t = -b / a - std.f32.sqrt(rest / a)
+    if t < 0.0 || t > most { return .None }
+    .Some(Crossing { t, normal: o.add(go.scale(t)).scale(1.0 / radius) })
+}
+
+priv fn slab(
+    o: f32, d: f32, h: f32, mut near: f32, mut far: f32, mut n: math.Vec3, axis: math.Vec3,
+) -> bool {
+    if d.abs() < 1.0e-12 { return o.abs() <= h }
+    let side: f32 = if d > 0.0 { -1.0 } else { 1.0 }
+    let t0 = (side * h - o) / d
+    let t1 = (-side * h - o) / d
+    if t0 > near { near = t0; n = axis.scale(side) }
+    if t1 < far { far = t1 }
+    near <= far
+}
