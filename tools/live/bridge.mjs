@@ -204,7 +204,9 @@ export class Bridge extends EventEmitter {
     const file = this.browse.file(path.slice('/live/plucked/'.length));
     if (!file) return void res.writeHead(404).end();
     // Whatever it really is, it can only be shown as what its name says, and never run.
-    res.writeHead(200, { 'content-type': TYPES[extname(file)], 'content-security-policy': "default-src 'none'; sandbox" }).end(readFileSync(file));
+    // A picture or model never changes. The figure is whichever stage it has come to.
+    if (extname(file) !== '.figure') res.setHeader('cache-control', 'private, max-age=31536000, immutable');
+    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'content-security-policy': "default-src 'none'; sandbox" }).end(readFileSync(file));
   }
 
   /** Speech for a paired device whose browser has none: a recording in and words out, or the reverse. */

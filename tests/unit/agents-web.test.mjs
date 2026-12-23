@@ -76,6 +76,14 @@ test('a picture of the world with something from the web in it counts as well', 
   assert.equal(await say('shell'), 'It was refused.');
 });
 
+test('after reading a page, the code of the experience is not changed without a question', async (t) => {
+  const { say, asked } = await start(t, 'claude');
+  await say('read');
+  const before = asked().length;
+  assert.match(await say('code'), /did not allow/);
+  assert.equal(asked().length, before + 1);
+});
+
 test('after reading a page, an address is no way out for what the agent knows', async (t) => {
   const { say, bridge, asked } = await start(t, 'claude');
   await say('sneak');

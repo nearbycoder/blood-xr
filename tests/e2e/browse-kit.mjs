@@ -1,8 +1,9 @@
 // A bridge of this repository, in this process, with its browser let through to a site of the test's own.
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { board, Plucker } from '../../tools/live/browse/pluck.mjs';
 import { Bridge } from '../../tools/live/bridge.mjs';
 import { openBrowser } from './live-kit.mjs';
 import { person } from './live-panel-kit.mjs';
@@ -22,9 +23,23 @@ export async function until(what, why = String(what), seconds = 20) {
 /** A place on the page, 1024 by 640, as it stands in the room in front of a level head at 1.6 m. */
 export const spot = (x, y, out = 0) => [(x / 1024 - 0.5) * 1.6, 1.54 + (0.5 - y / 640), -1.5 + out];
 
+/** In place of the computer's recogniser and models: everything is a board, and no two are alike. */
+export function standIn(home, more) {
+  const cutter = {
+    available: true, start: async () => {}, cuts: [],
+    async cut(file, folder, at) {
+      this.cuts.push({ file, at });
+      copyFileSync(file, join(folder, 'look-1.png'));
+      writeFileSync(join(folder, '1.figure'), board('look-1.png', 1, 1));
+      return { subject: [0.25, 0.25, 0.5, 0.5], picture: [900, 900], labels: ['plant', 'pear'] };
+    },
+  };
+  return Object.assign(new Plucker(join(home, 'plucked'), home, { cutter, ...more }), { cutter });
+}
+
 export async function startWorld({ site, headset = true, experience = 'hello', browse = {}, home: given } = {}) {
   const home = given ?? mkdtempSync(join(tmpdir(), 'bxr-browse-'));
-  const bridge = await Bridge.start({ root, port: 0, home, watch: false, experience, browse: { ...(site ? { also: [`127.0.0.1:${site.port}`] } : {}), ...browse } });
+  const bridge = await Bridge.start({ root, port: 0, home, watch: false, experience, browse: { plucker: standIn(home), ...(site ? { also: [`127.0.0.1:${site.port}`] } : {}), ...browse } });
   const { tab, close } = await openBrowser({ headset });
   await tab.addInitScript(person);
   const page = await tab.newPage();

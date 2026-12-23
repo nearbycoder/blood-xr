@@ -67,6 +67,7 @@ export class Client extends EventTarget {
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
     this.#companion.adopt();
+    this.figures.forget();
     this.#reloader = new Reloader(this.#app, this);
     this.#forget();
     this.#set({ stopped: null });

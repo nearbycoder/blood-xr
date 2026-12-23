@@ -53,6 +53,8 @@ export class Browse extends EventTarget {
   get instance() { return this.#beside?.instance; }
   get page() { return this.#page; }
   get under() { return this.#under; }
+  /** Nothing hangs between the page and the world. */
+  get idle() { return this.#pulls.length === 0; }
   get keysShown() { return this.#sent.keys === 'true'; }
   /** Where the keyboard stands in the room, how tall it is, and how tall its line of text. */
   get keysPose() {
@@ -271,8 +273,10 @@ export class Browse extends EventTarget {
       this.#tell({ arrived: true });
       return this.#note(m.error);
     }
+    if (m.note) this.#note(m.note, 30);
+    if (!m.name) return;
     const pull = this.#pulls.find((p) => p.id === m.id);
-    if (pull) { pull.figure = m; this.#stand(pull); } else this.#figures.better(m);
+    if (pull) { pull.figure = m; this.#stand(pull); } else this.#figures.better(m).catch((e) => this.#note(e.message));
   }
 
   /** Both the place and the thing are known. */

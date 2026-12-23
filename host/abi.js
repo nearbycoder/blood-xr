@@ -169,6 +169,7 @@ export const NO_BEAT = -1000.0;
 export const LOAD_MESH = 0;
 export const LOAD_TEXTURE = 1;
 export const LOAD_SOUND = 2;
+export const LOAD_FIGURE = 3;
 export const SND_CLICK = 1;
 export const SND_HOVER = 2;
 export const SND_GRAB = 3;

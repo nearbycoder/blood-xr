@@ -68,7 +68,7 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `ask(request)` is given for an app started here, and resolves true if the person allows it. Such
  * an app is told what they say and answers with its own words, so it gets no wait_for_user or say.
  * `web.saw()` is called before anything that came off the web is given to it, and `web.goes(address)`
- * resolves true if it may open that address.
+ * resolves true if it may open that address. `web.read` is whether it has been given any.
  */
 export function createTools(bridge, { ask, web } = {}) {
   const said = [];
@@ -177,8 +177,10 @@ export function createTools(bridge, { ask, web } = {}) {
       path: { type: 'string' }, find: { type: 'string' }, replace: { type: 'string' }, content: { type: 'string' }, rebuild: { type: 'boolean' }, ...EXPERIENCE,
     }, ['path'], async (a) => {
       const name = running(a);
-      if (ask && RUNS_IN_PAGE(a.path) && !(await ask({ what: 'file', title: 'Change a file that runs in the page', text: `demos/${name}/${a.path}`, more: { find: a.find, replace: a.replace, content: a.content } }))) {
-        throw new ToolFault('The person did not allow this file to be changed. Files that run in the page need their approval each time; .blood files do not.');
+      // The world's own code can fetch an address, so after reading the web that is asked about too.
+      const page = RUNS_IN_PAGE(a.path);
+      if (ask && (page || web?.read) && !(await ask({ what: 'file', title: page ? 'Change a file that runs in the page' : 'Change the experience\'s code', text: `demos/${name}/${a.path}`, more: { find: a.find, replace: a.replace, content: a.content } }))) {
+        throw new ToolFault(`The person did not allow this file to be changed. ${page ? 'Files that run in the page need their approval each time; .blood files do not.' : 'After reading the web, every file does.'}`);
       }
       const next = writeSource(folder(name), a.path, a);
       bridge.wrote(name, a.path, next);

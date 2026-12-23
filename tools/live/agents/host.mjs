@@ -40,7 +40,8 @@ export class Host extends EventEmitter {
     this.#options = { model, effort };
     this.#choices = new Choices(home);
     if (allowAll) this.#choices.asking = false;
-    this.#tools = createTools(bridge, { ask: (request) => this.#ask(request), web: { saw: () => this.#sawWeb(), goes: (to) => this.#goes(to) } });
+    const host = this;
+    this.#tools = createTools(bridge, { ask: (request) => this.#ask(request), web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to) } });
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
     bridge.on('agent', (m) => this.#told(m));

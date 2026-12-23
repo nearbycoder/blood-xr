@@ -1,0 +1,128 @@
+/// Things made outside the world while it runs, such as one from a picture. Each is a shape named
+/// `figure:<id>` with a material of the same name. The host has its triangles; asking for the shape makes
+/// an empty one and asks the host for them, so an undo, rebuilt code or a saved world need only the name.
+namespace bxr.live
+
+/// How a request that fills one in begins, and the file inside it. Nothing in JSON begins so.
+const FILLS: u32 = 0x3147_4946
+const FILE: u32 = 0x4652_5842
+/// What a file can hold.
+const RELIEF: u32 = 1
+const TRIANGLES: u32 = 2
+/// Far more than one thing should have, and little enough for a frame.
+const MOST: u64 = 200000
+
+struct Figure { mesh: bxr.MeshId, id: str, look: str, material: bxr.MaterialId, texture: u32 }
+
+fn figure_id(kind: str) -> Option<str> {
+    if !kind.starts_with("figure:") { return .None }
+    let id = kind[7..kind.len()]
+    if id.len() < 8 || id.len() > 64 { return .None }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        // Digits, letters and dashes: it becomes part of an address.
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 122 || c == 45) { return .None }
+    }
+    .Some(id.clone())
+}
+
+fn Live.figure(mut l: Live, mut w: bxr.World, id: str) -> bxr.MeshId fails { Fault } {
+    let name = "figure:$id"
+    let looks = match w.find_material(name) {
+        .Some(m) => m
+        .None => l.add_material(mut w, bxr.Material { roughness: 0.75 }, name)?
+    }
+    let mesh = w.load_figure("/live/plucked/$id/now.figure")
+    w.name_mesh(mesh, "shape $name")
+    l.shapes.push(MadeShape { kind: name, mesh })
+    l.figures.push(Figure { mesh, id: id.clone(), look: "", material: looks, texture: 0 })
+    mesh
+}
+
+fn is_figure(request: [u8]) -> bool {
+    let r = std.bytes.Reader.new(request)
+    r.u32_le() == .Some(FILLS)
+}
+
+/// The host has one: `FILLS`, the mesh it is for, and the file. A later one takes the earlier's place.
+fn Live.fill(mut l: Live, mut w: bxr.World, request: [u8]) -> str fails { Fault } {
+    let r = std.bytes.Reader.new(request)
+    let _ = r.u32_le()
+    let mesh = r.u32_le() ?? 0
+    let which: Option<u64> = .None
+    for i in 0..l.figures.len() { if l.figures[i].mesh.raw == mesh { which = .Some(i) } }
+    let i = which ?? fail Fault { text: "Nothing here waits for that figure." }
+    let file = read_figure(request[8..request.len]) ?? fail Fault { text: "That figure can't be read." }
+    let triangles = file.mesh.triangle_count()
+    let size = file.mesh.bounds()
+    if l.figures[i].look != file.look {
+        let url = "/live/plucked/${l.figures[i].id}/${file.look}"
+        l.figures[i].texture = w.load_texture(url)
+        l.figures[i].look = file.look.clone()
+        w.update_material(l.figures[i].material, bxr.Material { texture: l.figures[i].texture, ..w.material_at(l.figures[i].material) })
+    }
+    w.update_mesh(l.figures[i].mesh, move file.mesh)
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.field_u64("texture", l.figures[i].texture.to_u64())
+    o.field_u64("triangles", triangles)
+    o.key("size")
+    o.begin_array()
+    for n in [size.max.x - size.min.x, size.max.y - size.min.y, size.max.z - size.min.z] { o.f64(n.to_f64()) }
+    o.end_array()
+    o.end_object()
+    o.finish()
+}
+
+struct FigureFile { look: str, mesh: bxr.geo.Mesh }
+
+/// A name for the picture it wears, and then an outline with depths, or triangles.
+fn read_figure(file: [u8]) -> Option<FigureFile> {
+    let r = std.bytes.Reader.new(file)
+    if r.u32_le()? != FILE { return .None }
+    let kind = r.u32_le()?
+    let n = r.u32_le()?.to_u64()
+    if n == 0 || n > 40 { return .None }
+    let look = ""
+    for c in r.take(n)? {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 122 || c == 45 || c == 46) { return .None }
+        look.push_byte(c)
+    }
+    let _ = r.take((4 - (n & 3)) & 3)?
+    if kind == RELIEF {
+        let wide = r.u32_le()?.to_u64()
+        let high = r.u32_le()?.to_u64()
+        if wide > 256 || high > 256 { return .None }
+        let strength = number_of(mut r)?
+        let front = math.Vec4.new(number_of(mut r)?, number_of(mut r)?, number_of(mut r)?, number_of(mut r)?)
+        let back = math.Vec4.new(number_of(mut r)?, number_of(mut r)?, number_of(mut r)?, number_of(mut r)?)
+        let at = file.len - r.remaining()
+        if r.remaining() < wide * high * 2 { return .None }
+        let mid = at + wide * high
+        let mesh = bxr.geo.inflate(bxr.geo.Relief { wide, high, inside: file[at..mid], near: file[mid..mid + wide * high], strength: std.f32.clamp(strength, 0.0, 1.0), front, back })
+        if mesh.triangle_count() == 0 { return .None }
+        return .Some(FigureFile { look, mesh })
+    }
+    if kind != TRIANGLES { return .None }
+    let verts = r.u32_le()?.to_u64()
+    let indices = r.u32_le()?.to_u64()
+    if verts == 0 || verts > MOST || indices == 0 || indices > MOST * 3 || indices % 3 != 0 { return .None }
+    if r.remaining() < verts * bxr.abi.VERTEX_STRIDE * 4 + indices * 4 { return .None }
+    let m = bxr.geo.Mesh.new()
+    m.verts.reserve(verts * bxr.abi.VERTEX_STRIDE)
+    m.indices.reserve(indices)
+    for _ in 0..verts * bxr.abi.VERTEX_STRIDE { m.verts.push(number_of(mut r)?) }
+    for _ in 0..indices {
+        let i = r.u32_le()?
+        if i.to_u64() >= verts { return .None }
+        m.indices.push(i)
+    }
+    .Some(FigureFile { look, mesh: m })
+}
+
+/// A number that is one, and not so large that it could upset what is worked out from it.
+fn number_of(mut r: std.bytes.Reader) -> Option<f32> {
+    let v = std.f32.from_bits(r.u32_le()?)
+    if v.abs() < 1000.0 { .Some(v) } else { .None }
+}

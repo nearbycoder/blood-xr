@@ -27,7 +27,14 @@ export class BrowseService {
       head.writeUInt32LE(n, 1);
       this.#viewer?.ws.sendBytes(Buffer.concat([head, jpeg]));
     });
-    this.#browser.on('page', (page) => { this.#tell({ page }); });
+    let was = '';
+    this.#browser.on('page', (page) => {
+      // What was under the pointer went with the old page, even if the new one has the same in its place.
+      if (page.address !== was) this.#here = null;
+      was = page.address;
+      this.#tell({ page });
+      if (!page.loading) this.#peek();
+    });
     this.#browser.on('note', (note) => this.#tell({ note }));
     this.#browser.on('closed', (why) => { this.#here = this.#at = null; this.#tell({ closed: why }); this.#viewer = null; });
     bridge.on('left', (peer) => { if (peer === this.#viewer) this.#leave(); });
@@ -66,6 +73,7 @@ export class BrowseService {
     const was = this.open;
     this.#asked = String(to);
     if (was && this.#viewer === peer) this.#tell({ bring: !to });
+    this.#plucker.prepare?.();
     if (!was || to) await this.#browser.start(to);
     if (this.#viewer !== peer) await this.#show(peer);
   }
@@ -172,8 +180,11 @@ export class BrowseService {
   async #take(peer, id, x, y, thing) {
     const say = (m) => peer.ws.send(JSON.stringify({ type: 'browse', plucked: { id, ...m } }));
     try {
+      const t = Date.now();
       const got = await this.#browser.take(x, y, thing);
-      await this.#plucker.make(id, got, say);
+      // Where in the picture they point, for one that shows several things.
+      const at = got.rect && got.from === 'original' ? [(x - got.rect.x) / got.rect.w, (y - got.rect.y) / got.rect.h] : null;
+      await this.#plucker.make(id, { ...got, at, called: this.#asked, taken: Date.now() - t }, say);
     } catch (e) {
       say({ error: e instanceof BrowserFault ? e.message : 'That picture could not be taken out.' });
       if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: String(e.stack ?? e), device: peer.name });
@@ -182,7 +193,7 @@ export class BrowseService {
 
   /** The file behind `/live/plucked/<path>`, or null. */
   file(path) {
-    if (!/^[\w-]{1,64}\/[\w-]{1,40}\.(png|jpg|webp|glb)$/.test(path)) return null;
+    if (!/^[\w-]{1,64}\/[\w-]{1,40}\.(png|jpg|webp|gif|avif|glb|figure)$/.test(path)) return null;
     const file = join(this.#plucker.folder, path);
     return existsSync(file) ? file : null;
   }

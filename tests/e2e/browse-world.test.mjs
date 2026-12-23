@@ -98,18 +98,66 @@ test('typing in a field and an address', { skip }, async () => {
   await until(async () => (await title()) === 'Typed hi', 'it was typed');
 });
 
-test('squeezing a picture pulls it out, and letting go puts it down', { skip }, async () => {
+const things = () => page.evaluate(async () => (await app.live.command({ op: 'list', name: 'pear', limit: 20 })).reply.entities.filter((e) => e.mesh.includes('figure:')));
+const underPicture = () => until(() => page.evaluate(() => app.live.browse.under?.kind === 'picture'), 'the picture is under it');
+const extent = (e) => page.evaluate((id) => { const box = JSON.parse(app.x.command(JSON.stringify({ op: 'outline', entity: id }))); return box.half ?? box.size ?? box; }, e.id);
+
+test('squeezing a picture pulls it out, and letting go stands it in the world', { skip }, async () => {
   await go('/');
   await aim(100, 100);
-  await until(() => page.evaluate(() => app.live.browse.under?.kind === 'picture'), 'the picture is under it');
-  await page.evaluate(() => { window.took = null; app.live.figures.stand = async (figure, place) => { window.took = { figure, place }; }; headset.controllers.right.updateButtonValue('squeeze', 1); });
+  await underPicture();
+  const loads = site.asked.length;
+  await page.evaluate(() => headset.controllers.right.updateButtonValue('squeeze', 1));
   await page.evaluate(() => me.frames(20));
   await page.evaluate(() => me.aim('right', [0.8, 1.2, -0.8]));
   await page.evaluate(() => me.frames(30));
+  assert.equal((await things()).length, 0, 'it hangs in the hand until it is let go');
   await page.evaluate(() => headset.controllers.right.updateButtonValue('squeeze', 0));
-  const { place } = await until(() => page.evaluate(() => window.took), 'it stands somewhere');
-  assert.ok(place.pose[0] > 0.3 && place.pose[1] < 1.4, JSON.stringify(place));
-  assert.ok(Math.abs(place.height - 0.42) < 0.01);
+  const [pear] = await until(async () => { const all = await things(); return all.length && await page.evaluate(() => app.live.browse.idle) ? all : null; }, 'it stands in the world');
+  assert.ok(pear.position[0] > 0.3 && pear.position[1] < 1.5, JSON.stringify(pear));
+  assert.ok(Math.abs(pear.scale[0] - 0.21) < 0.01, 'the subject is half of a picture 42 cm high');
+  assert.equal(pear.name, 'pear');
+  assert.ok(site.asked.slice(loads).includes('/large.png'), 'the largest copy');
+  assert.equal(bridge.browse.plucker.cutter.cuts.length, 1);
+  assert.equal(await page.evaluate(async () => (await app.live.screenshot(256)).image.length > 0), true);
+});
+
+test('it is a thing like any other: undone, put back, painted, and there after new code', { skip }, async () => {
+  const run = (request) => page.evaluate((r) => app.live.command(r).then((x) => x.reply), request);
+  assert.ok((await run({ op: 'undo' })).ok);
+  assert.equal((await things()).length, 0);
+  assert.ok((await run({ op: 'redo' })).ok);
+  assert.ok((await run({ op: 'set', entity: 'pear', color: 'red', grow: 2 })).ok);
+  assert.ok((await run({ op: 'spawn', shape: (await things())[0].mesh.slice(6), material: (await things())[0].material, position: [0, 1, -3], name: 'pear 2' })).ok, 'a copy');
+  await page.evaluate(() => { window.old = app.x; });
+  const r = await bridge.rebuild('hello');
+  assert.ok(r.ok, r.diagnostics);
+  await until(() => page.evaluate(() => app.x !== window.old), 'the new code runs');
+  await wait(600);
+  const all = await things();
+  assert.equal(all.length, 2, 'they were carried into the new code');
+  const size = await extent(all[0]);
+  assert.ok([].concat(size.flat?.() ?? size).some((v) => v > 0.05), 'and have their triangles again');
+});
+
+test('the agent takes out what is pointed at in one call, and is told nothing the page says', { skip }, async () => {
+  await go('/');
+  await aim(400, 100);
+  await underPicture();
+  const [peer] = bridge.peers;
+  const said = await page.evaluate(() => app.live.pointing());
+  assert.equal(said.browser, true);
+  const told = bridge.browse.told(peer, { pointing: said });
+  assert.deepEqual(told.pointing.browser, { open: true, pointing_at: { kind: 'picture', size_on_page: [200, 200] } });
+  assert.equal(told.pointing.best, 'browser');
+  assert.doesNotMatch(JSON.stringify(told), /red pear|Pictures|127\.0/);
+  const n = (await things()).length;
+  assert.equal((await bridge.browse.pluck(peer)).kind, 'picture');
+  await until(async () => (await things()).length === n + 1 && page.evaluate(() => app.live.browse.idle), 'it came out by itself');
+  assert.equal((await page.evaluate(() => app.live.screenshot(256))).web, true);
+  await aim(500, 580);
+  await wait(4200);
+  await assert.rejects(bridge.browse.pluck(peer), /not pointing at a picture/);
 });
 
 test('it closes, gives the hands back, and has left no error behind', { skip }, async () => {

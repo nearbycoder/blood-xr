@@ -219,6 +219,11 @@ export class Experience {
     return decoder.decode(this.#live('bxr_command', encoder.encode(request)));
   }
 
+  /** Hands over what live editing asked for with `LOAD_FIGURE`. Returns the reply. */
+  fill(bytes) {
+    return JSON.parse(decoder.decode(this.#live('bxr_command', bytes)));
+  }
+
   /** The running world as bytes, for `resume` on a rebuilt module. */
   snapshot() {
     return this.#live('bxr_snapshot');
