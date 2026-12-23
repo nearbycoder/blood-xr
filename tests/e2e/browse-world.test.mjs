@@ -130,8 +130,10 @@ test('it is a thing like any other: undone, put back, painted, and there after n
   assert.ok((await run({ op: 'set', entity: 'pear', color: 'red', grow: 2 })).ok);
   assert.ok((await run({ op: 'spawn', shape: (await things())[0].mesh.slice(6), material: (await things())[0].material, position: [0, 1, -3], name: 'pear 2' })).ok, 'a copy');
   await page.evaluate(() => { window.old = app.x; });
-  const r = await bridge.rebuild('hello');
-  assert.ok(r.ok, r.diagnostics);
+  // The same code is new enough: the page starts a second one and carries this world into it.
+  const [peer] = bridge.peers;
+  const r = await bridge.ask(peer, 'reload', { build: 'again', url: `/dist/hello.wasm?build=${peer.build}` }, 30_000);
+  assert.ok(r.ok, JSON.stringify(r));
   await until(() => page.evaluate(() => app.x !== window.old), 'the new code runs');
   await wait(600);
   const all = await things();

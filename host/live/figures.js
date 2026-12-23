@@ -22,8 +22,13 @@ export class Figures {
     if (!id) return;
     this.#meshes.set(id, mesh);
     const done = this.#waiting.get(id);
-    try { done?.resolve(await this.#fill(id)); } catch (e) { done?.reject(e); if (!done) this.#live.tellPerson(`The ${id.slice(0, 8)} thing from the browser is missing: ${e.message}`); }
     this.#waiting.delete(id);
+    try {
+      const reply = await this.#fill(id);
+      done?.resolve(reply);
+    } catch (e) {
+      if (done) done.reject(e); else this.#live.tellPerson(`Something from the browser is missing: ${e.message}`);
+    }
   }
 
   /** Fetches it as it is now, and swaps triangles and picture in one frame. */
@@ -67,8 +72,6 @@ export class Figures {
     const filled = new Promise((resolve, reject) => { this.#waiting.set(id, { resolve, reject }); });
     const { reply } = await this.#live.command({ op: 'spawn', shape: `figure:${id}`, material: `figure:${id}`, name, position: at, rotation: turn, scale: size });
     if (!reply.ok) { this.#waiting.delete(id); throw new Error(reply.error); }
-    // A copy of one that is here already has its triangles.
-    if (this.#meshes.has(id) && !this.#waiting.has(id)) return { name };
     return { name, ...(await Promise.race([filled, new Promise((_, no) => setTimeout(no, 15_000, new Error('It took too long to come.')))])) };
   }
 
