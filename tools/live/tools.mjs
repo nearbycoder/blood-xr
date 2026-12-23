@@ -122,11 +122,11 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `before()` resolves when an edit may begin, because drafts of it may be on their way to the world, to what is called after it.
  * `at()` says where the experience's files are, for work in a copy of the project: `{ root, experience, copy, rebuild(name), wrote(name, path, text) }`.
  * `background` starts and steers work that goes on beside the conversation, see agents/jobs.mjs. `here(peer)` throws when what is
- * done in the world would be done in another one than was meant.
+ * done in the world would be done in another one than was meant. `away()` is whether this works beside the conversation now.
  * `web.saw()` is called before anything that came off the web is given to it, and `web.goes(address)`
  * resolves true if it may open that address. `web.chooser()` starts something that looks at pictures in its place. `web.read` is whether it has been given any.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {} } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {}, away = () => false } = {}) {
   const live = { root: bridge.root, rebuild: (name) => bridge.rebuild(name), wrote: (...file) => bridge.wrote(...file) };
   const place = async () => (await at()) ?? live;
   const said = [];
@@ -345,6 +345,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     }, ['do'], async ({ device, say: _, ...a }) => {
       const all = experiences(bridge.root);
       if (a.start !== undefined && !all.includes(a.start)) throw new ToolFault(`There is no "${a.start.slice(0, 60)}" to start from. There are: ${all.join(', ')}.`);
+      // They are in the middle of something, and would be taken out of it for no reason they can see.
+      if (away() && !(['list', 'copy'].includes(a.do) || (a.do === 'save' && !a.name))) throw new ToolFault('From the background nobody is taken to another world, and no world is renamed, thrown away or put back. Say at the end what they could do.');
       if (a.do === 'open' && !a.world && !a.name) throw new ToolFault('Say which "world" to open.');
       if (['copy', 'rename'].includes(a.do) && !a.name) throw new ToolFault('Say the new "name".');
       // The person has 45 seconds to say yes.
