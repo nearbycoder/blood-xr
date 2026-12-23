@@ -12,7 +12,7 @@ won't work. There are two ways to get HTTPS.
 
 The simplest way. Open this in the headset's browser and pick a demo:
 
-**https://nearbycoder.github.io/blood-xr/**
+**https://bloodxr.com**
 
 Your own experience works the same way on any web host that has HTTPS, such as GitHub Pages. Build
 it with `node tools/build.mjs my-game --publish`. Then put `demos/my-game/index.html`,
