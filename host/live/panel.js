@@ -8,13 +8,19 @@ import { Experience, ExperienceError } from '../core.js';
 
 // Mirrors engine/live/panel.blood.
 const HAND = 1, POINTER = 4, DRAWN = 16, TALKING = 32, OPEN = 64, WORN = 128;
-const ACTIONS = [null, 'undo', 'redo', 'chose', 'stop', 'allow', 'refuse', 'opened', 'closed', 'switch', 'commands'];
-const MARKER = 984, MARKER_WORDS = 11, TOGGLE = 995;
+const PINNED = 1 << 24, FOLDED = 1 << 25, SEEN = 1 << 26, CAPTION = 1 << 27;
+const ACTIONS = [null, 'undo', 'redo', 'chose', 'stop', 'allow', 'refuse', 'opened', 'closed', 'switch', 'commands', 'model', 'voice'];
+// The panel's own words come after the contract's.
+const MARKER = abi.IN_WORDS, TOGGLE = MARKER + 11, RIG = MARKER + 12, AGAIN = MARKER + 16;
+const PLACE = abi.OUT_WORDS, PLACE_WORDS = 14;
 const MATERIALS = 6;
 
-const SIZE = { input: abi.IN_WORDS, out: abi.OUT_WORDS, inst: 2048 * abi.INSTANCE_STRIDE, draws: 64 * abi.DRAW_STRIDE, events: 16 * abi.EVENT_STRIDE, env: abi.ENV_WORDS };
+const SIZE = { input: AGAIN + 1, out: PLACE + 1 + PLACE_WORDS, inst: 2048 * abi.INSTANCE_STRIDE, draws: 64 * abi.DRAW_STRIDE, events: 16 * abi.EVENT_STRIDE, env: abi.ENV_WORDS };
 /** The renderer's meshes from here are the panel's, unless an experience has that many of its own. */
 const FIRST_MESH = 256;
+/** The rig is worked out from the head, so it trembles in its last digits while nobody moves. Changes
+ * smaller than this, in metres and in halves of a turn, wait until they add up. */
+const STILL = 2e-4, STILL_TURN = 5e-5;
 
 export class Panel {
   #e; #h; #at = {}; #buffer = null; #views = {}; #meshes = []; #table; #act;
@@ -75,7 +81,7 @@ export class Panel {
     this.#buffer = b;
     const f = (name) => new Float32Array(b, this.#at[name], SIZE[name]);
     const u = (name) => new Uint32Array(b, this.#at[name], SIZE[name]);
-    this.#views = { input: f('input'), inst: f('inst'), instBits: u('inst'), out: u('out'), draws: u('draws'), events: u('events') };
+    this.#views = { input: f('input'), inst: f('inst'), instBits: u('inst'), out: u('out'), outFloats: f('out'), draws: u('draws'), events: u('events') };
   }
 
   get open() { return (this.#flags & OPEN) !== 0; }
@@ -85,23 +91,42 @@ export class Panel {
   get talking() { return (this.#flags & TALKING) !== 0; }
   /** Whether hand 0 or 1 is on the panel, and so isn't pointing at the world. */
   caught(hand) { return (this.#flags & (HAND << hand)) !== 0; }
+  /** Whether it stays at a place in the world, instead of following. */
+  get pinned() { return (this.#flags & PINNED) !== 0; }
+  /** Whether it is folded away to something small. It isn't `open` then. */
+  get folded() { return (this.#flags & FOLDED) !== 0; }
+  /** Whether what there is of it, open or folded, can be seen from where the person is and looks. */
+  get seen() { return (this.#flags & SEEN) !== 0; }
+  get captioned() { return (this.#flags & CAPTION) !== 0; }
+  /** Changes when where the panel is has changed for good, and is worth keeping with `place`. */
+  get placed() { return this.#views.out[PLACE]; }
+  /** Where the panel is, as numbers for a later `tell({ place })`. */
+  get place() { return Array.from(this.#views.outFloats.subarray(PLACE + 1, PLACE + 1 + PLACE_WORDS)); }
   /** Whether the experience has stopped for good, and only its last picture is left. */
   get halted() { return this.#halted !== null; }
 
-  /** Opens the panel, or closes it, at the next frame. */
+  /** At the next frame, opens the panel, folds it away, or brings it when it is out of sight. */
   toggle() { this.#toggle = true; }
 
   /**
    * Changes what the panel says. All fields are optional:
    *   name, status, about, change   one line each: the agent, the connection, what "this" is, the last edit
+   *   model, voice                  words for two buttons beside the name; '' hides one. The actions are 'model' and 'voice'
+   *   mark                          a few words that stand out beside the status, '' for none
+   *   ready                         what the folded panel says while nothing goes on
    *   wrist                         two lines at the wrist
    *   chat [{ who, text }]          0 the person, 1 the agent, 2 news; replaces what was there
    *   phase                         0 idle, 1 listening, 2 thinking, 3 answering
-   *   button, voice                 the talk button's words, and whether it can be used
+   *   button, speech                the talk button's words, and whether it can be used
    *   undo, redo, stop, switch      whether each button can be used
-   *   notice                        seconds to show the wrist panel for
+   *   notice                        seconds to show the wrist panel for, while the large one is closed
+   *   caption { text, note, seconds } | null   words low in view with a quiet line under them, for whoever doesn't have
+   *                                 the panel in front of them. Without `seconds` they stay as long as they take to read
    *   ask { title, text } | null    a question; the actions 'allow' and 'refuse' answer it
-   *   list { title, note, items }   a list; the action 'chose' answers it with a number. Null closes it
+   *   list { title, note, items }   a list; the action 'chose' answers it with a number. Null closes it. An item is its
+   *                                 words, or { text, about, chosen }: with a small second line, or marked as the one in use
+   *   place, travel                 someone has come into a world: what `place` gave on the last visit or null, and
+   *                                 whether they came from another world without leaving the headset
    */
   tell(change) {
     const bytes = new TextEncoder().encode(JSON.stringify(change));
@@ -164,7 +189,7 @@ export class Panel {
       this.#last = x;
       this.own.draws = x.out[abi.OUT_DRAWS];
       this.own.instances = x.out[abi.OUT_INSTANCES];
-      this.#readRig(x.input);
+      if (this.#readRig(x.input) && this.#flags & PINNED && this.#flags & (OPEN | FOLDED)) this.#again();
     }
     this.added.draws = this.added.instances = 0;
     if (this.#flags & DRAWN) this.#append(x);
@@ -176,24 +201,38 @@ export class Panel {
     input[TOGGLE] = this.#toggle ? 1 : 0;
     this.#toggle = false;
     this.#place(input);
-    const at = this.#at;
-    let flags;
-    try {
-      flags = this.#e.bxr_panel_frame(
-        this.#h, at.input, SIZE.input, at.out, SIZE.out, at.inst, SIZE.inst, at.draws, SIZE.draws, at.events, SIZE.events, at.env, SIZE.env,
-      ) >>> 0;
-    } catch (error) {
-      // The experience must not suffer for a fault in here.
-      this.#e = null;
-      this.#flags = 0;
-      this.tell = () => {};
-      console.error('The in-headset panel stopped:', error);
-      return;
-    }
-    this.#view();
+    const flags = this.#run();
     this.#flags = flags;
     const action = (flags >>> 8) & 255;
     if (action) this.#act(ACTIONS[action], (flags >>> 16) & 255);
+  }
+
+  #run() {
+    const at = this.#at, { input } = this.#views, r = this.#rig;
+    input[RIG] = r.x;
+    input[RIG + 1] = r.y;
+    input[RIG + 2] = r.z;
+    input[RIG + 3] = 2 * Math.atan2(r.half, r.w);
+    try {
+      const flags = this.#e.bxr_panel_frame(
+        this.#h, at.input, SIZE.input, at.out, SIZE.out, at.inst, SIZE.inst, at.draws, SIZE.draws, at.events, SIZE.events, at.env, SIZE.env,
+      ) >>> 0;
+      this.#view();
+      return flags;
+    } catch (error) {
+      // The experience must not suffer for a fault in here.
+      this.#e = null;
+      this.tell = () => {};
+      console.error('The in-headset panel stopped:', error);
+      return 0;
+    }
+  }
+
+  /** The experience moved the person in this frame, so what is pinned has moved in the room. */
+  #again() {
+    this.#views.input[AGAIN] = 1;
+    if (!this.#run()) this.#flags = 0;
+    this.#views.input[AGAIN] = 0;
   }
 
   /** The marker, from the world to the room by last frame's rig. */
@@ -234,7 +273,7 @@ export class Panel {
     }
   }
 
-  /** The rig, from where the experience put the head. */
+  /** The rig, from where the experience put the head. True if it has changed. */
   #readRig(world) {
     const h = abi.IN_HEAD, room = this.#room, r = this.#rig;
     // The turn is about y alone: q_world = turn * q_room.
@@ -242,13 +281,16 @@ export class Panel {
     const bx = room[3], by = room[4], bz = room[5], bw = room[6];
     let half = ay * bw - aw * by + ax * bz - az * bx, w = aw * bw + ax * bx + ay * by + az * bz;
     const n = Math.hypot(half, w) || 1;
+    // The same turn has two signs.
+    if (w < 0) { half = -half; w = -w; }
     half /= n; w /= n;
-    r.half = half; r.w = w;
-    r.sin = 2 * half * w; r.cos = 1 - 2 * half * half;
+    const sin = 2 * half * w, cos = 1 - 2 * half * half;
     const px = room[0], pz = room[2];
-    r.x = world[h] - (r.cos * px + r.sin * pz);
-    r.y = world[h + 1] - room[1];
-    r.z = world[h + 2] - (-r.sin * px + r.cos * pz);
+    const x = world[h] - (cos * px + sin * pz), y = world[h + 1] - room[1], z = world[h + 2] - (-sin * px + cos * pz);
+    if (Math.abs(x - r.x) < STILL && Math.abs(y - r.y) < STILL && Math.abs(z - r.z) < STILL && Math.abs(half - r.half) < STILL_TURN) return false;
+    r.half = half; r.w = w; r.sin = sin; r.cos = cos;
+    r.x = x; r.y = y; r.z = z;
+    return true;
   }
 
   /** Draws the last picture from where the head is now, which is the experience's work otherwise. */

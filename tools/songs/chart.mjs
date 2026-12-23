@@ -4,7 +4,7 @@
 //   node tools/songs/chart.mjs demos/slicer                 pack every song in songs/songs.json
 //   node tools/songs/chart.mjs demos/slicer --only garnet,nave   pack these again, keep the others' charts
 //   node tools/songs/chart.mjs --scan [folder]              measure every take, to choose from
-//   node tools/songs/chart.mjs demos/slicer --clicks <dir>  mixes with a click on each beat, to judge by ear
+//   node tools/songs/chart.mjs demos/slicer --clicks <dir>  mixes with a click on each Usual note, to judge by ear
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
+import { arrange, encode, decode, listen } from './score.mjs';
 import { RATE } from './analyse.mjs';
 
 const run = promisify(execFile);
@@ -51,7 +52,7 @@ function analyse(samples, options) {
 async function each(items, work) {
   const queue = [...items.entries()];
   const out = [];
-  await Promise.all(Array.from({ length: Math.min(6, cpus().length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(3, cpus().length) }, async () => {
     for (let next = queue.shift(); next; next = queue.shift()) out[next[0]] = await work(next[1]);
   }));
   return out;
@@ -198,6 +199,8 @@ pub struct Track {
     pub preview: u32
     /// For each sixteenth, how hard something hits: 0 nothing, 9 the most.
     pub hits: str
+    /// Eight printable bytes per attack, in order of time. See tools/songs/score.mjs.
+    pub score: str
     /// For each sixteenth, how high the tune is: 1 to 5, or a dot.
     pub notes: str
     /// For each bar, how much is going on: 0 to 9.
@@ -215,6 +218,7 @@ ${tracks.map((t, i) => `        ${i === tracks.length - 1 ? '_' : i} => Track {
             title: ${JSON.stringify(t.title)}, genre: ${JSON.stringify(t.genre)}, file: ${JSON.stringify(t.file)}
             bpm: ${f(t.bpm)}, offset: ${f(t.offset)}, beats: ${t.beats}, root: ${t.root}, level: ${t.level}, preview: ${t.preview}
             hits: "${t.hits}"
+            score: ${JSON.stringify(t.score)}
             notes: "${t.notes}"
             energy: "${t.energy}"
             lyrics: ${JSON.stringify(t.lyrics)}
@@ -224,17 +228,19 @@ ${tracks.map((t, i) => `        ${i === tracks.length - 1 ? '_' : i} => Track {
 `;
 }
 
-/** The song with a high click on the first beat of each bar and a low one on the others. */
+/** The round as heard by the player. A pair makes a two-tone click. */
 async function clicks(demo, tracks, folder) {
   mkdirSync(folder, { recursive: true });
   await each(tracks, async (t) => {
     const rate = 48000;
     const beat = 60 / t.bpm;
     const out = new Float32Array(Math.ceil((t.offset + t.beats * beat + 1) * rate));
-    for (let k = 0; k < t.beats; k++) {
-      const from = Math.round((t.offset + k * beat) * rate);
-      const hz = k % 4 ? 1100 : 2200;
-      for (let i = 0; i < 1400; i++) if (from + i >= 0) out[from + i] += Math.sin((2 * Math.PI * hz * i) / rate) * Math.exp(-i / 300) * (k % 4 ? 0.5 : 0.8);
+    for (const { ms, pair, hand } of decode(t.score)) {
+      const from = Math.round(ms * rate / 1000);
+      for (const h of pair ? [0, 1] : [hand]) {
+        const hz = h ? 1650 : 1100;
+        for (let i = 0; i < 1400; i++) out[from + i] += Math.sin((2 * Math.PI * hz * i) / rate) * Math.exp(-i / 300) * 0.38;
+      }
     }
     const raw = join(folder, `${t.file.split('/').pop()}.f32`);
     writeFileSync(raw, new Uint8Array(out.buffer));
@@ -255,9 +261,15 @@ else if (!args[0]) {
   const store = join(demo, 'songs/charts.json');
   const old = existsSync(store) ? JSON.parse(readFileSync(store)) : [];
   const only = option('--only');
-  const tracks = option('--clicks') !== null ? old : await each(songs, (s) => {
-    const kept = only && !only.split(',').includes(s.id) && old.find((t) => t.file === `songs/${s.id}.ogg`);
-    return kept || pack(demo, s);
+  const selected = (s) => !only || only.split(',').includes(s.id);
+  const tracks = option('--clicks') !== null ? old.filter((_,i) => selected(songs[i])) : await each(songs, async (s) => {
+    const kept = old.find((t) => t.file === `songs/${s.id}.ogg`);
+    if (!selected(s) && kept) return kept;
+    const track = args.includes('--rescore') ? kept : await pack(demo, s);
+    const words = join(masters, `${s.id}-${s.take}.words.json`);
+    const lines = track.lyrics ? JSON.parse(readFileSync(words)).lines : [];
+    const peaks = listen(await read(join(demo, track.file)));
+    return { ...track, score: encode(arrange({ ...track, mix: s.mix }, peaks, lines)) };
   });
   if (option('--clicks') !== null) await clicks(demo, tracks, option('--clicks'));
   else {

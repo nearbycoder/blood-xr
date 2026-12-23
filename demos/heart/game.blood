@@ -79,6 +79,9 @@ pub struct Game {
     kit: bxr.ui.Kit
     tracker: bxr.input.Tracker
     grabber: bxr.interact.Grabber
+    pub loco: bxr.interact.Locomotion
+    /// When each hand last moved the player.
+    strode: [f32; 2]
     /// Holds the heart's place for the hands. It is never seen.
     anchor: bxr.Entity
     pane: bxr.Entity
@@ -87,6 +90,9 @@ pub struct Game {
     /// Where it hangs, and the level way from there to the viewer.
     home: math.Vec3
     front: math.Vec3
+    /// Which way the board looks, about +Y. It comes round to whoever has walked round the heart.
+    pub desk: f32
+    coming: bool
     pub rot: math.Quat
     spin: math.Vec3
     /// A way it is turning to by itself.
@@ -148,6 +154,9 @@ fn begin(mut w: bxr.World, cell: f32) -> Game {
     let look = bxr.interact.Look.new(mut w)
     let grabber = bxr.interact.Grabber.new(mut w, look)
     grabber.pull = false
+    let loco = bxr.interact.Locomotion.new(mut w, look)
+    loco.teleport.ground.reserve(3)
+    loco.teleport.walls.reserve(3)
     let nothing = w.mesh(bxr.geo.quad(0.00001, 0.00001))
     let film = w.material(bxr.Material {
         shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_NO_DEPTH_WRITE
@@ -165,8 +174,8 @@ fn begin(mut w: bxr.World, cell: f32) -> Game {
     let lub = w.load_sound(LUB)
     let dub = w.load_sound(DUB)
     let g = Game {
-        heart, pace: Pace {}, theatre, sheet, tag, hands, kit, tracker: bxr.input.Tracker.new(), grabber, anchor, pane, glass, knob
-        home: FLAT_HOME, front: math.Vec3.Z, rot: math.Quat.from_rotation_y(-0.12), spin: math.Vec3.ZERO, goal: .None, grown: 1.0
+        heart, pace: Pace {}, theatre, sheet, tag, hands, kit, tracker: bxr.input.Tracker.new(), grabber, loco, strode: [-10.0; 2], anchor, pane, glass, knob
+        home: FLAT_HOME, front: math.Vec3.Z, desk: 0.0, coming: false, rot: math.Quat.from_rotation_y(-0.12), spin: math.Vec3.ZERO, goal: .None, grown: 1.0
         sliced: false, taken: false, depth: 0.2, want_depth: 0.0, close: 0.0, tilt: math.Quat.IDENTITY, loose: .None
         apart: bxr.anim.Spring { feel: bxr.anim.Feel { hz: 0.75, damping: 0.72 } }, mode: bxr.abi.MODE_FLAT, since: 0, aspect: 0.0
         idle: 0.0, show_time: 0.0, showing: false, taps: 0, tapped: -10.0, lub, dub, down_at: [-10.0; 2], down_pos: [math.Vec3.ZERO; 2]
@@ -197,13 +206,38 @@ priv fn frame_mesh() -> bxr.geo.Mesh {
 
 priv fn Game.place(mut g: Game, mut w: bxr.World) {
     w.set_pos(g.theatre.root, g.home.sub(math.Vec3.Y.scale(POOL)))
-    let up = math.Vec3.Y
-    let at = g.home.add(g.front.scale(0.09)).sub(up.scale(0.252))
+    let floor = w.rig.pos.y
+    g.theatre.reach(mut w, floor)
+    g.theatre.walkable(w, mut g.loco.teleport, floor)
+    g.desk = std.f32.atan2(g.front.x, g.front.z)
+    g.coming = false
+    g.set_board(mut w)
+}
+
+/// Stands the board at the edge of the basin.
+priv fn Game.set_board(mut g: Game, mut w: bxr.World) {
+    let yaw = math.Quat.from_rotation_y(g.desk)
+    let at = w.pos(g.theatre.root).add(v3(0.0, POOL - 0.252, 0.0)).add(yaw.mul_vec3(math.Vec3.Z).scale(0.09))
     // Tilted back to face someone looking down at it.
-    let yaw = math.Quat.from_rotation_arc(math.Vec3.Z, g.front)
     g.sheet.place(mut w, bxr.input.Pose { pos: at, rot: yaw.mul(math.Quat.from_rotation_x(-0.5)) })
     g.theatre.stand(mut w, g.sheet.foot(), yaw)
 }
+
+/// Swings the board round to someone who has walked past the side of it.
+priv fn Game.bring_board(mut g: Game, mut w: bxr.World, eye: math.Vec3, used: bool, dt: f32) {
+    let c = w.pos(g.theatre.root)
+    if used || std.f32.hypot(eye.x - c.x, eye.z - c.z) < 0.25 { return }
+    let off = std.f32.atan2(eye.x - c.x, eye.z - c.z) - g.desk
+    off = std.f32.atan2(std.f32.sin(off), std.f32.cos(off))
+    if off.abs() > 0.9 { g.coming = true }
+    if off.abs() < 0.03 { g.coming = false }
+    if !g.coming { return }
+    g.desk += off * bxr.anim.damp_factor(4.0, dt)
+    g.set_board(mut w)
+}
+
+/// Turns what faces +Z to face whoever it was last shown to.
+priv fn Game.to_front(g: Game) -> math.Quat { math.Quat.from_rotation_y(std.f32.atan2(g.front.x, g.front.z)) }
 
 /// The first frames of a session, once the head is where it really is.
 priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
@@ -239,7 +273,7 @@ priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if level == math.Vec3.ZERO { level = math.Vec3.NEG_Z }
         g.front = level.neg()
         g.home = f.head.pos.add(level.scale(0.72)).sub(math.Vec3.Y.scale(0.10))
-        g.rot = math.Quat.from_rotation_arc(math.Vec3.Z, g.front)
+        g.rot = g.to_front()
         g.goal = .None
         g.spin = math.Vec3.ZERO
         g.grabber.jumped()
@@ -251,7 +285,7 @@ priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 /// The turn that shows all four chambers behind the cut.
 priv fn Game.four(g: Game) -> math.Quat {
-    let yaw = math.Quat.from_rotation_arc(math.Vec3.Z, g.front)
+    let yaw = g.to_front()
     yaw.mul(math.Quat.from_rotation_arc(FOUR, math.Vec3.Z))
 }
 
@@ -260,6 +294,8 @@ priv fn Game.four_depth(g: Game) -> f32 { FOUR.dot(FOUR_AT.sub(MID)) * g.heart.s
 
 pub fn Game.view(mut g: Game, mut w: bxr.World, slice: bool, apart: bool) {
     if slice && !g.sliced {
+        // The cut faces whoever asked for it, wherever they have walked to.
+        g.front = math.Quat.from_rotation_y(g.desk).mul_vec3(math.Vec3.Z)
         g.goal = .Some(g.four())
         g.want_depth = g.four_depth()
         g.tilt = math.Quat.IDENTITY
@@ -267,7 +303,7 @@ pub fn Game.view(mut g: Game, mut w: bxr.World, slice: bool, apart: bool) {
         g.depth = 0.13
         w.sound(bxr.abi.SND_SLICE, g.home, 0.35, 0.8)
     }
-    if !slice && g.sliced { g.goal = .Some(math.Quat.from_rotation_arc(math.Vec3.Z, g.front)) }
+    if !slice && g.sliced { g.goal = .Some(g.to_front()) }
     if apart != g.taken {
         w.sound(if apart { bxr.abi.SND_WHOOSH } else { bxr.abi.SND_DROP }, g.home, 0.4, if apart { 0.7 } else { 0.8 })
         for i in 0..PARTS {
@@ -316,7 +352,7 @@ priv fn Game.tap(mut g: Game, ago: f32) {
 /// The middle of the pane, facing the viewer.
 priv fn Game.pane_pose(g: Game) -> bxr.input.Pose {
     if g.loose is .Some(p) { return p }
-    let rot = math.Quat.from_rotation_arc(math.Vec3.Z, g.front).mul(g.tilt)
+    let rot = g.to_front().mul(g.tilt)
     bxr.input.Pose { pos: g.home.add(math.Vec3.Y.scale(g.lift())).add(rot.mul_vec3(math.Vec3.Z).scale(g.depth)), rot }
 }
 
@@ -343,6 +379,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         acts[1].aim = sight(f)
     }
     let busy = g.use_sheet(mut w, acts, flat)
+    g.walk_about(mut w, f, acts, busy)
+    // Not in a frame whose head is still where the last place left it.
+    if g.since > 1 { g.bring_board(mut w, f.head.pos, busy[0] || busy[1], dt) }
     let found: Option<Found> = .None
     if flat {
         found = g.use_mouse(mut w, f, acts[1], busy[1], dt)
@@ -364,6 +403,21 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.theatre.step(mut w, dt)
     g.hands.draw(mut w, f, g.tracker)
     g.say(mut w, found, f, dt)
+}
+
+/// Round the heart and about the floor. A hand that holds, points at or touches the heart moves nobody.
+priv fn Game.walk_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, acts: [bxr.interact.Actor; 2], busy: [bool; 2]) {
+    let at = g.heart.pose.pos
+    for i in 0..2u64 {
+        let a = acts[i]
+        let to = at.sub(a.aim.pos)
+        let points = g.tracker.hands[i].shape.gesture == .Point && to.dot(a.aim.forward()) > 0.0 && to.cross(a.aim.forward()).length() < 0.22
+        g.loco.mute[i] = busy[i] || points || g.grabber.held(i.to_u32()).is_some() || a.pinch.distance(at) < 0.24
+    }
+    let moved = g.loco.step(mut w, g.tracker, f)
+    for i in 0..2u64 { if g.loco.busy[i] { g.strode[i] = g.time } }
+    if moved.jumped { g.grabber.jumped() }
+    if moved.sliding || moved.landed.is_some() { g.noticed() }
 }
 
 /// The line of sight through the cursor.
@@ -486,11 +540,13 @@ priv fn Game.use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, acts: 
     w.set_scale(g.anchor, math.Vec3.splat(g.grown))
     w.set_pos(g.knob, pane.point(KNOB_AT))
     w.set_rot(g.knob, pane.rot)
-    g.grabber.mute = busy
+    for i in 0..2u64 { g.grabber.mute[i] = busy[i] || g.loco.busy[i] }
     let _ = g.grabber.update(mut w, acts, f.head.pos, dt)
     for i in 0..2u64 {
         let a = acts[i]
         if !a.active { continue }
+        // Closing a hand to land, or opening one that turned you, is not a beat.
+        if a.kind != bxr.abi.HAND_CONTROLLER && g.time - g.strode[i] < 0.5 { g.down_at[i] = -10.0; continue }
         if (a.select.down || a.grab.down) && !busy[i] {
             g.noticed()
             g.down_at[i] = g.time
@@ -668,8 +724,12 @@ priv fn Game.say(mut g: Game, mut w: bxr.World, found: Option<Found>, f: bxr.inp
         else if g.sliced { 5 }
         else if g.taken { 6 }
         else if g.mode == bxr.abi.MODE_FLAT { 0 }
-        else if (g.time * 0.14).to_u32() % 2 == 1 { 4 }
-        else if g.tracker.hands[1].source == .Hand || g.tracker.hands[0].source == .Hand { 7 } else { 3 }
+        else {
+            let bare = g.tracker.hands[1].source == .Hand || g.tracker.hands[0].source == .Hand
+            let turn = (g.time * 0.14).to_u32() % 3
+            // Ghost hands teach bare ones to walk.
+            if turn == 1 { 4 } else if bare { 7 } else if turn == 2 && g.mode == bxr.abi.MODE_VR { 8 } else { 3 }
+        }
     g.sheet.tell(mut w, g.pace.bpm, hint)
     g.sheet.panel.update(mut w, dt, f.blend)
     g.tag.panel.update(mut w, dt, f.blend)

@@ -14,7 +14,7 @@ const BANDS = [[30, 160], [160, 1500], [1500, 5000], [5000, 11500]];
 // How long after a hit its rise in the spectrum peaks, less half a window. Measured on music drawn at known times.
 const LATE = 0.004;
 
-function fft(re, im) {
+export function fft(re, im) {
   const n = re.length;
   for (let i = 1, j = 0; i < n; i++) {
     let bit = n >> 1;

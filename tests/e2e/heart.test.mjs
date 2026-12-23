@@ -220,3 +220,55 @@ test('in VR both eyes see it in its theatre', async (t) => {
   assert.equal(await page.evaluate(() => window.app.error), null);
   assert.deepEqual(errors, []);
 });
+
+test('in a headset a stick walks round it, and a bare hand teleports without a beat', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app.session && window.app.frames > 90);
+  const push = (side, x, y) => page.evaluate(([side, x, y]) => window.headset.controllers[side].updateAxes('thumbstick', x, y), [side, x, y]);
+  const eye = () => page.evaluate((i) => [...window.app.x.input.slice(i, i + 3)], abi.IN_HEAD);
+  await push('left', 1, 0);
+  await page.waitForTimeout(700);
+  await push('left', 0, -1);
+  await page.waitForTimeout(800);
+  await push('left', 0, 0);
+  // Four snaps to the left look back at it.
+  for (let i = 0; i < 4; i++) {
+    await push('right', -1, 0);
+    await page.waitForTimeout(120);
+    await push('right', 0, 0);
+    await page.waitForTimeout(120);
+  }
+  await page.waitForTimeout(1500);
+  await page.screenshot({ path: 'dist/shots/heart-vr-round.png' });
+  const there = await eye();
+  assert.ok(there[2] < -0.7, `walked to ${there}`);
+
+  // An L, pointing at the floor, and then a closed hand.
+  const rest = await rate(page, 3);
+  await page.evaluate(() => {
+    const { headset } = window;
+    headset.primaryInputMode = 'hand';
+    headset.hands.left.position.set(-0.3, 0.8, 0);
+    headset.hands.right.position.set(0.25, 1.15, -0.25);
+    // Down, and well to the right of what stands in the middle.
+    const [down, aside] = [0.62, -0.62];
+    headset.hands.right.quaternion.set(-Math.sin(down) * Math.cos(aside), Math.sin(aside) * Math.cos(down), Math.sin(down) * Math.sin(aside), Math.cos(down) * Math.cos(aside));
+    headset.hands.right.poseId = 'default';
+  });
+  await page.waitForTimeout(500);
+  await page.evaluate(() => { window.headset.hands.right.poseId = 'finger-gun'; });
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: 'dist/shots/heart-vr-arc.png' });
+  await page.evaluate(() => { window.headset.hands.right.poseId = 'fist'; });
+  await page.waitForTimeout(300);
+  await page.evaluate(() => { window.headset.hands.right.poseId = 'default'; });
+  await page.waitForTimeout(400);
+  const landed = await eye();
+  assert.ok(Math.hypot(landed[0] - there[0], landed[2] - there[2]) > 0.25, `from ${there} to ${landed}`);
+  const after = await rate(page, 3);
+  assert.ok(Math.abs(after - rest) < 4, `landing changed the pace from ${rest} to ${after}`);
+  assert.equal(await page.evaluate(() => window.app.error), null);
+  assert.deepEqual(errors, []);
+});
