@@ -60,7 +60,7 @@ test('Blood shown on the site is copied from code that compiles', () => {
 
 test('only worlds that were built are on the site', () => {
   const ids = [...page('demos').matchAll(/<article class="world"/g)].length;
-  assert.equal(ids, readdirSync(join(SITE, 'dist')).length);
+  assert.equal(ids, readdirSync(join(SITE, 'dist')).filter((file) => file !== 'menu.wasm').length);
 });
 
 test('sound files are on the site once, and no page fetches one by itself', async (t) => {
@@ -292,4 +292,16 @@ test('the pages say where they live', () => {
     assert.match(readFileSync(join(SITE, 'sitemap.xml'), 'utf8'), new RegExp(`https://bloodxr.com/${path}<`));
   }
   assert.ok(existsSync(join(SITE, 'assets/brand/card.jpg')));
+});
+
+test('a world opened on its own leads back to the site, whatever folder the site is in', async (t) => {
+  const { page: p, close, errors } = await open('/dist/site/demos/atrium/', { headset: true });
+  t.after(close);
+  await p.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  assert.equal(await p.getByRole('link', { name: 'Blood XR' }).evaluate((a) => new URL(a.href).pathname), '/dist/site/');
+  await p.getByRole('button', { name: 'Enter VR' }).click();
+  await p.waitForFunction(() => document.querySelector('blood-xr').app.menu);
+  await p.evaluate(() => document.querySelector('blood-xr').app.menu.show());
+  await p.waitForFunction(() => document.querySelector('blood-xr').app.menu.open);
+  assert.deepEqual(errors, []);
 });

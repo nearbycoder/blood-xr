@@ -16,7 +16,7 @@ export const chromeArgs = ({ multiview = false } = {}) => [
   ...(multiview || everywhere ? SOFTWARE : []),
 ];
 
-export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
+export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, hint = false, viewport = { width: 1280, height: 720 } } = {}) {
   const { server, port } = await serve();
   const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
   const page = await browser.newPage({ viewport });
@@ -30,6 +30,8 @@ export async function open(path, { headset = false, device = 'metaQuest3', multi
         window.headset.installRuntime({ forceInstall: true });
         window.headset.position.set(0, 1.6, 0);`,
     });
+    // The menu's hint for a first visit would be in every picture.
+    if (!hint) await page.addInitScript(() => { try { localStorage.setItem('bxr.menu', 'seen'); } catch { /* about:blank */ } });
   }
   await page.goto(`http://localhost:${port}${path}`);
   return { page, errors, close: async () => { await browser.close(); server.close(); } };

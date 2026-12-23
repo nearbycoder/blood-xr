@@ -12,6 +12,12 @@ const MARK = 'bloodXR';
 let riding = null; // the app whose session is carrying the person from page to page
 let heading = null; // where to, while it loads
 let turning = false; // back was asked for, and the browser has yet to say where that is
+/** The addresses that led here, newest last. It goes with each history entry, so it outlasts a reload. */
+const trail = () => history.state?.[MARK]?.trail ?? [];
+const LONGEST_TRAIL = 30;
+// History entries from before the browser loaded this page can only be reached by loading another, which
+// would end the session. So it counts how much of the trail is older than that.
+let older = globalThis.history ? trail().length : 0;
 
 /** Where worlds are kept, on a site laid out as this repository is. */
 const WORLDS = new URL('../demos/', import.meta.url).href;
@@ -33,13 +39,14 @@ function cameFrom() {
 export function isLeaving() { return heading !== null || turning; }
 
 /** Whether there is an experience to go back to. */
-export function canGoBack() { return (history.state?.[MARK] && history.state.depth > 0) || cameFrom() !== null; }
+export function canGoBack() { return trail().length > 0 || cameFrom() !== null; }
 
 /** Goes back to the experience the person came from, without leaving the headset. */
 export function goBack(app) {
   if (isLeaving() || !canGoBack()) return;
-  if (!(history.state?.depth > 0)) {
-    follow(app, cameFrom(), { replace: true });
+  const behind = trail();
+  if (behind.length <= older) {
+    follow(app, behind.length ? new URL(behind.at(-1)) : cameFrom(), { replace: true });
     return;
   }
   // `moved` does the rest.
@@ -141,11 +148,16 @@ export async function follow(app, url, { replace = false } = {}) {
       return;
     }
     if (!found.page) return;
-    const depth = history.state?.depth ?? 0;
-    if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: true, depth }, '');
+    const behind = trail();
+    if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: { trail: behind } }, '');
     relabel(found);
-    if (replace) history.replaceState({ [MARK]: true, depth }, '', found.page);
-    else history.pushState({ [MARK]: true, depth: depth + 1 }, '', found.page);
+    if (replace) {
+      const left = behind.slice(0, -1);
+      older = left.length;
+      history.replaceState({ [MARK]: { trail: left } }, '', found.page);
+    } else {
+      history.pushState({ [MARK]: { trail: [...behind, location.href].slice(-LONGEST_TRAIL) } }, '', found.page);
+    }
     landLater(app);
     app.arrived();
   } finally {
@@ -170,9 +182,10 @@ async function moved({ state }) {
   if (found) {
     relabel(found);
     app.arrived();
+  } else if (found === null) {
+    // Its page is the right one now, even if its experience couldn't be opened.
+    await app.leave();
   }
-  // Its page is the right one now, even if its experience couldn't be opened.
-  else if (found === null) await app.leave();
 }
 
 globalThis.addEventListener?.('popstate', moved);

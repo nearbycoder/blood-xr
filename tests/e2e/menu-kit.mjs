@@ -122,11 +122,10 @@ const setUp = ({ abi, FRONT }) => {
 };
 
 /** Opens a page in the emulated headset and goes in. `hands` for bare hands. */
-export async function inside(path, { hands = false, hint = false, fov = 1.25, ...options } = {}) {
+export async function inside(path, { hands = false, fov = 1.25, ...options } = {}) {
   const it = await open(path, { headset: true, ...options });
   const { page } = it;
   await page.addInitScript(person);
-  if (!hint) await page.addInitScript(() => localStorage.setItem('bxr.menu', 'seen'));
   await page.reload();
   await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
   it.enter = async () => {

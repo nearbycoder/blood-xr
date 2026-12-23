@@ -120,8 +120,7 @@ test('goes to all the worlds, back again and out, all with the headset on', asyn
   await arrive('/demos/hello/');
   assert.ok(await page.evaluate(() => app.session === before));
 
-  // From here all three ways are open... but not Back, for the beginning is the beginning.
-  assert.equal(await page.evaluate(() => history.state?.depth), 0);
+  // This is where it began, so there is no Back again.
   await page.evaluate(() => me.openByRay());
   await page.evaluate((at) => me.ray(at), SPOTS.half(1));
   await page.waitForFunction(() => !app.session && !app.renderer.overlay);
@@ -146,6 +145,22 @@ test('a world opened from another page\'s link knows the way back', async (t) =>
   await page.evaluate(() => app.back());
   await page.waitForFunction(() => app.base.endsWith('/demos/atrium/'));
   assert.ok(await page.evaluate(() => location.pathname.endsWith('/demos/atrium/') && Boolean(app.session)));
+});
+
+test('the way back survives taking the headset off half way', async (t) => {
+  const { page, enter } = await visit(t, '/demos/hello/');
+  const arrive = (name) => page.waitForFunction((name) => app.x && app.base.endsWith(`/demos/${name}/`) && !app.menu?.open, name);
+  await page.evaluate(() => app.goHome());
+  await arrive('atrium');
+  // Off comes the headset, and the browser loads the atrium's own page.
+  await page.evaluate(() => { document.querySelector('h1, blood-xr').marked = true; app.leave(); });
+  await page.waitForFunction(() => !document.querySelector('blood-xr').marked && document.querySelector('blood-xr').app?.frames > 5);
+  await enter();
+  await page.evaluate(() => { window.before = app.session; app.back(); });
+  await arrive('hello');
+  await page.evaluate(() => me.frames(10));
+  assert.ok(await page.evaluate(() => app.session === before && location.pathname.endsWith('/demos/hello/')));
+  assert.equal(await page.evaluate(async () => (await import('/host/navigate.js')).canGoBack()), false, 'and there it ends');
 });
 
 test('choices last: after a reload, in another world and on the page', async (t) => {

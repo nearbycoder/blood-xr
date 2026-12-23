@@ -69,7 +69,8 @@ export async function openBrowser({ headset = false, args = [], ...context } = {
     await tab.addInitScript({ content: `${iwer};
       window.headset = new IWER.XRDevice(IWER.metaQuest3);
       window.headset.installRuntime({ forceInstall: true });
-      window.headset.position.set(0, 1.6, 0);` });
+      window.headset.position.set(0, 1.6, 0);
+      localStorage.setItem('bxr.menu', 'seen');` });
   }
   return { browser, tab, close: () => browser.close() };
 }
