@@ -406,7 +406,7 @@ About a second later the same thing gets sides and a back of its own, where it s
 - **What is fetched:** [TripoSR](https://huggingface.co/stabilityai/TripoSR), by Tripo AI and Stability AI under the MIT licence, 1.7 GB, and the Python packages that it needs, 0.1 GB. Together they take up 2.5 GB, in `~/.blood-xr/live`. `tools/live/browse/shape.py` is this repository's own small program around the model, and each file is known by its hash.
 - **What it needs:** a Mac with an Apple chip, macOS 14, 16 GB of memory and [uv](https://docs.astral.sh/uv). It uses about 0.6 GB of ordinary memory while it runs, besides what the graphics chip holds, and ends after 10 minutes without work.
 - **What comes out:** a closed shape of at most 15,000 triangles with one picture of 1536 by 1536 around it. The photo is on every side that it shows. The rest has the model's colours, matched to the photo. `engine/sculpt` does everything between the model's guess and the finished shape.
-- **What comes out badly:** a thing seen from above stands tilted, because the model takes every picture for one from straight ahead. A tree is one lump. If a wall shows between the bars of a chair, it may stay there. Nothing on it moves: for that, ask for it to be built.
+- **What comes out badly:** a tree is one lump, and thin bars close together, as in the back of a chair, can grow into each other or break. The model takes every picture for one from straight ahead, so a thing seen from above comes out leaning. It is then turned until it stands with its middle over a wide enough foot, by up to 56 degrees, and left as it is if there is no such turn. Nothing on it moves: for that, ask for it to be built.
 - If the shape doesn't look like the picture from the front, it isn't used.
 
 A link to a `.glb` file can be pulled out like a picture. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
@@ -416,6 +416,16 @@ Measured on an Apple M5 Max that was busy with other work: from the cut-out to t
 Measured on an Apple M5 Max that was busy with other work, with an emulated Quest 3 and real searches: 0.7 to 1.1 s from asking to the first picture of the page, and 0.1 to 0.5 s from pulling to a solid thing for nine of ten pictures. The tenth took 1.7 s, because its original came slowly. A press shows on the panel 30 to 75 ms later. At most 30 pictures a second are sent, which is 6.7 MB a second while dense text scrolls, and a still page sends nothing. Open, it adds 0.03 to 0.05 ms to a frame before drawing, and closed, nothing that could be measured. None of this has been measured in a real headset.
 
 Having something found took 4.5 s from the typed sentence to the thing standing there, measured once with Claude Opus 5.6 and Wikimedia Commons, with Chrome not running before. 2.4 s of that was the agent writing its request; the search begins while it still writes. Without the agent's part, three searches took 1.9 to 4.0 s, of which choosing was 0.6 to 0.8 s. Changing to the next one took 1.7 s by asking for it.
+
+## Things with weight
+
+In a world with physics, what an agent or a picture adds is solid too. Up to 1.6 m long it is loose: it falls, can be pushed, and can be taken by either hand, near or along its ray, and thrown. Up to 8 m it stands fast, and can be stood on. Anything larger, such as a room, is left out, and so is what is hidden or hangs on something else. `"solid": "loose"`, `"fixed"` or `"no"` in an edit says otherwise, and makes a plain shape solid as well. It is undone and kept like every other change.
+
+A thing out of the browser falls when it is let go. Whatever an edit puts somewhere stays there, even in the air, until something touches it.
+
+Its shape is a few boxes, up to 12 for a loose thing and 28 for a fixed one, on a grid of at most 8 cells along its longest side. So a table keeps the room between its legs, but a ball doesn't roll like one. At most 48 things have a body. In the Playground, twelve chairs of six parts took 3 µs more of a frame at rest, and 0.2 ms at worst while they were knocked about. That was in Node on an Apple M5 Max, not in a headset.
+
+The Playground and the Workbench do this. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
 
 ## Give your experience its own verbs
 

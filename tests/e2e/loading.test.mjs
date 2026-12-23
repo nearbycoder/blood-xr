@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
+import { open } from './browser.mjs';
 import { travelling } from './loading-kit.mjs';
 import { inside } from './menu-kit.mjs';
 
@@ -162,4 +163,90 @@ test('taking the headset off in the room opens the page they were going to', asy
   open();
   await page.waitForURL('**/demos/crusher/');
   await page.waitForFunction(() => document.querySelector('blood-xr')?.app?.frames > 10);
+});
+
+/** A page whose world is held back, with a person who goes into the headset before it has come. */
+async function early(t, answer) {
+  const it = await open('/demos/hello/', { headset: true });
+  t.after(it.close);
+  const { page } = it;
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 1);
+  const { held, open: let_go } = gate();
+  t.after(let_go);
+  it.asked = 0;
+  it.let_go = let_go;
+  await page.route('**/dist/heart.wasm', async (route) => {
+    it.asked++;
+    await held;
+    await (answer ? answer(route, it.asked) : route.continue()).catch(() => {});
+  });
+  await page.goto(new URL('/demos/heart/', page.url()).href, { waitUntil: 'commit' });
+  await page.evaluate(async () => {
+    const { Wait } = await import('/host/wait.js');
+    const { write } = Wait.prototype;
+    window.waited = 0;
+    Wait.prototype.write = function (x) {
+      window.room = this;
+      window.waited += this.waits ? 1 : 0;
+      return write.call(this, x);
+    };
+  });
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.waited > 40);
+  return it;
+}
+
+test('the headset can be entered while the page is still loading', async (t) => {
+  const it = await early(t);
+  const { page } = it;
+  assert.equal(await page.evaluate(() => document.querySelector('blood-xr').app), null);
+  assert.equal(await page.evaluate(() => room.dark), 1);
+  assert.ok(await page.getByRole('button', { name: 'Leave the headset' }).isVisible());
+  it.let_go();
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.session);
+  await page.waitForFunction(() => !room.up && document.querySelector('blood-xr').app.x.out[1] > 0);
+  assert.equal(it.asked, 1, 'what was on its way is what they get');
+  assert.equal(await page.evaluate(() => document.querySelector('blood-xr').state), 'running');
+  await page.getByRole('button', { name: 'Leave the headset' }).dispatchEvent('click');
+  const frames = await page.evaluate(() => document.querySelector('blood-xr').app.frames);
+  await page.waitForFunction((n) => document.querySelector('blood-xr').app.frames > n + 5, frames);
+  assert.deepEqual(it.errors, []);
+});
+
+test('leaving the headset before the page has loaded goes on on the page', async (t) => {
+  const it = await early(t);
+  const { page } = it;
+  await page.getByRole('button', { name: 'Leave the headset' }).dispatchEvent('click');
+  await page.getByRole('button', { name: 'Enter VR' }).waitFor();
+  it.let_go();
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  assert.equal(await page.evaluate(() => document.querySelector('blood-xr').app.session), null);
+  assert.deepEqual(it.errors, []);
+});
+
+test('a page whose world cannot be had says so in the headset, and on the page after it', async (t) => {
+  const it = await early(t, (route) => route.fulfill({ status: 404, body: '' }));
+  const { page } = it;
+  it.let_go();
+  await page.waitForFunction((failed) => room.phase === failed, abi.WAIT_FAILED);
+  assert.ok(await page.getByRole('button', { name: 'Leave the headset' }).isVisible());
+  await page.getByRole('button', { name: 'Leave the headset' }).dispatchEvent('click');
+  await page.getByRole('button', { name: 'Start again' }).waitFor();
+});
+
+test('a world that was pointed at is there at once, and asked for once', async (t) => {
+  const it = await visit(t);
+  const { page } = it;
+  let asked = 0;
+  await page.route('**/dist/crusher.wasm', async (route) => { asked++; await route.continue(); });
+  await page.evaluate(() => app.expect('../crusher/'));
+  await page.waitForTimeout(1500);
+  assert.equal(asked, 1);
+  assert.equal((await it.where()).same, true, 'the world they are in goes on');
+  await page.evaluate(() => set_off('/demos/crusher/'));
+  await page.waitForFunction(() => arrived);
+  await it.seeing();
+  assert.equal(asked, 1);
+  assert.deepEqual(await it.where(), { path: '/demos/crusher/', same: false, session: true, error: null });
+  assert.deepEqual(it.errors, []);
 });

@@ -1,5 +1,5 @@
-/// The room a person waits in while a world is on its way: dark, with a still pool of blood that drops fall
-/// into, and the name of where they are going. It goes over whatever the world before and the one after
+/// The room a person waits in while a world is on its way: dark, with the name of where they are going, and
+/// under it a pool of blood that drops fall into. It goes over whatever the world before and the one after
 /// draw, so there is something to see in every frame. `host/wait.js` says when, and how dark it is.
 namespace bxr.menu
 
@@ -9,19 +9,32 @@ const NAMED_AFTER: f32 = 0.35
 const PATIENCE: f32 = 12.0
 /// Metres ahead: the words, and the pool behind them.
 const WORDS_AT: f32 = 1.9
-const POOL_AT: f32 = 2.7
-const POOL_WIDE: f32 = 1.15
-/// How far above the eyes a drop gathers.
-const HANGS_AT: f32 = 0.42
+const POOL_AT: f32 = 3.0
+const POOL_WIDE: f32 = 1.35
+/// The picture of the name in metres, 5 degrees to a capital. host/title.js draws it, 1280 by 256.
+const NAME_WIDE: f32 = 1.5
+const NAME_TALL: f32 = 0.30
+/// 1.2 degrees.
+const LINE_SIZE: f32 = 0.04
+/// From the eyes: the middle of the name, of the line, and of how far the download is.
+const NAME_AT: f32 = 0.05
+/// The picture, which is as wide as in "Your worlds" from there.
+const PICTURE_AT: f32 = 0.41
+const PICTURE: math.Vec2 = math.Vec2 { x: 0.64, y: 0.36 }
+const LINE_AT: f32 = -0.125
+const CHANNEL_AT: f32 = -0.215
+/// How far below the eyes a drop gathers, clear of the words, which are nearer.
+const HANGS_AT: f32 = -0.52
 /// Seconds from one drop to the next, and how many of those it hangs.
-const CYCLE: f32 = 2.8
-const SWELLS: f32 = 1.7
+const CYCLE: f32 = 3.4
+const SWELLS: f32 = 2.2
 /// Slower than real falling, which would be over too soon to look at.
 const FALLS: f32 = 5.0
-const DROP_WIDE: f32 = 0.085
-const RINGS: u64 = 4
-const RING_LIVES: f32 = 2.4
-const CHANNEL: f32 = 0.62
+const DROP_WIDE: f32 = 0.075
+/// Waves that are on the pool at once, and how long each takes to die away.
+const RINGS: u64 = 6
+const RING_LIVES: f32 = 4.6
+const CHANNEL: f32 = 0.72
 
 struct Wait {
     phase: u32 = 0
@@ -44,17 +57,24 @@ struct Wait {
     turning: bool = false
     standing: bool = false
     clock: f32 = 0.0
+    /// Seconds the blood has moved for.
+    time: f32 = 0.0
     fell: bool = false
-    rings: [f32; 4] = [99.0f32; 4]
+    rings: [f32; 6] = [99.0f32; 6]
+    /// How high each is.
+    swell: [f32; 6] = [0.0f32; 6]
     next: u64 = 0
     said: u32 = 0
     megabytes: i32 = -1
     shown: bool = false
-    name: bxr.ui.Text
+    name: bxr.Entity
+    /// The picture of a world of the person's own, over its name, and whether it has one.
+    picture: bxr.Entity
+    pictured: bool = false
     line: bxr.ui.Text
-    pool: Wet
-    drop: Wet
-    mirrored: Wet
+    pool: bxr.Entity
+    drop: bxr.Entity
+    mirrored: bxr.Entity
     halo: bxr.Entity
     waves: Vec<bxr.Entity>
     trough: bxr.Entity
@@ -76,88 +96,127 @@ priv fn hanging() -> bxr.geo.Mesh {
     bxr.geo.lathe(line, 32, 3.0)
 }
 
-/// One round wave, a unit in radius, as a gentle hump.
+/// One round wave, a unit in radius. It begins and ends as level as the pool, so nothing shows where it lies on
+/// that. Its height is the same measure as its radius.
 priv fn wave() -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
-    let around: u64 = 72
-    let across: u64 = 8
+    let around: u64 = 128
+    let across: u64 = 14
+    let from: f32 = 0.70
+    let wide = 1.0 - from
     for k in 0..=across {
         let t = k.to_f32() / across.to_f32()
-        let r = 0.86 + 0.14 * t
-        let lean = std.f32.cos(t * std.f32.PI) * 0.62
+        // Two crests, the outer one higher.
+        let s = std.f32.sin_cos(t * std.f32.TAU)
+        let up = (1.0 - s.1) * 0.5 * t
+        let slope = (s.0 * std.f32.PI * t + (1.0 - s.1) * 0.5) / wide
         for i in 0..around {
             let a = std.f32.sin_cos(i.to_f32() / around.to_f32() * std.f32.TAU)
-            let n = math.Vec3.new(-a.1 * lean, 1.0, -a.0 * lean).normalize_or_zero()
-            let _ = m.vertex(math.Vec3.new(a.1 * r, std.f32.sin(t * std.f32.PI) * 0.01, a.0 * r), n, 0.0, 0.0)
+            let n = math.Vec3.new(-a.0 * slope, 1.0, -a.1 * slope).normalize_or_zero()
+            let _ = m.vertex(math.Vec3.new(a.0 * (from + wide * t), up, a.1 * (from + wide * t)), n, 0.0, 0.0)
         }
     }
-    let row = around.to_u32()
-    for k in 0..across.to_u32() {
-        for i in 0..row {
-            let a = k * row + i
-            let b = k * row + (i + 1) % row
-            m.triangle(a, a + row, b)
-            m.triangle(b, a + row, b + row)
-        }
-    }
+    rows(mut m, 0, around.to_u32(), across.to_u32())
     m
 }
 
-/// Metres from the pool's middle to its edge in a direction. It isn't quite round.
-priv fn edge(a: f32) -> f32 { POOL_WIDE * (1.0 + 0.05 * std.f32.sin(a * 3.0 + 0.6) + 0.035 * std.f32.sin(a * 5.0 + 2.0)) }
+/// Joins rows of vertices that go all round.
+priv fn rows(mut m: bxr.geo.Mesh, first: u32, around: u32, count: u32) {
+    for k in 0..count {
+        for i in 0..around {
+            let a = first + k * around + i
+            let b = first + k * around + (i + 1) % around
+            m.triangle(a, a + around, b)
+            m.triangle(b, a + around, b + around)
+        }
+    }
+}
 
-/// The pool, which lies in x and z, or the light that lies on it. That is a mesh of its own whose normals only
-/// say how bright it is there: they face somebody who stands before it where it shines, and turn away around that.
-priv fn puddle(light: bool) -> bxr.geo.Mesh {
+/// Metres from the pool's middle to its edge in a direction. It isn't quite round.
+priv fn edge(a: f32) -> f32 {
+    POOL_WIDE * (0.94 + 0.045 * std.f32.sin(a * 2.0 + 0.6) + 0.022 * std.f32.sin(a * 3.0 + 2.0) + 0.006 * std.f32.sin(a * 5.0 + 1.1))
+}
+
+/// The pool, which lies in x and z. It is rounded over at the edge as a liquid
+/// is that holds together. That is where it catches most of the light.
+priv fn puddle() -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
-    let around: u64 = 96
-    let rings: u64 = 28
-    let eye = math.Vec3.new(0.0, 1.6, POOL_AT).normalize_or_zero()
-    let middle = m.vertex(math.Vec3.ZERO, if light { math.Vec3.X } else { math.Vec3.Y }, 0.0, 0.0)
+    let around: u64 = 256
+    let rings: u64 = 30
+    let middle = m.vertex(math.Vec3.new(0.0, HIGH, 0.0), math.Vec3.Y, 0.0, 0.0)
     for k in 1..=rings {
-        let t = k.to_f32() / rings.to_f32()
-        // Rounded over at its edge, as a liquid is that holds together.
-        let rim = std.f32.clamp((t - 0.88) / 0.12, 0.0, 1.0)
+        let part = k.to_f32() / rings.to_f32()
+        // Closer together towards the edge, where it bends.
+        let t = 1.0 - (1.0 - part) * (1.0 - part)
+        let rim = std.f32.clamp((t - 0.975) / 0.025, 0.0, 1.0)
+        let up = std.f32.sqrt(std.f32.max(1.0 - rim * rim, 0.0))
         for i in 0..around {
             let a = i.to_f32() / around.to_f32() * std.f32.TAU
             let s = std.f32.sin_cos(a)
-            let pos = math.Vec3.new(s.0 * edge(a) * t, 0.012 * (1.0 - rim * rim), s.1 * edge(a) * t)
-            if !light {
-                let n = math.Vec3.new(s.0 * rim * rim * 1.2, 1.0, s.1 * rim * rim * 1.2).normalize_or_zero()
-                let _ = m.vertex(pos, n, 0.0, 0.0)
-                continue
-            }
-            // A long lamp far back, and what the near edge catches of it.
-            let lamp = math.Vec2.new((pos.x + 0.34) / 0.34, (pos.z + 0.50) / 0.07).length()
-            let caught = math.Vec2.new((t - 0.95) / 0.024, turn_between(-0.62, a) / 0.55).length()
-            let off = std.f32.min(std.f32.min(lamp, caught) * 0.56, 1.5)
-            let c = std.f32.sin_cos(off)
-            let _ = m.vertex(pos.add(math.Vec3.new(0.0, 0.003, 0.0)), eye.scale(c.1).add(math.Vec3.X.scale(c.0)), 0.0, 0.0)
+            let pos = math.Vec3.new(s.0 * edge(a) * t, HIGH * up, s.1 * edge(a) * t)
+            let n = math.Vec3.new(s.0 * rim * 1.5, std.f32.max(up, 0.25), s.1 * rim * 1.5).normalize_or_zero()
+            let _ = m.vertex(pos, n, 0.0, 0.0)
         }
     }
     let row = around.to_u32()
     for i in 0..row { m.triangle(middle, 1 + i, 1 + (i + 1) % row) }
-    for k in 0..rings.to_u32() - 1 {
-        for i in 0..row {
-            let a = 1 + k * row + i
-            let b = 1 + k * row + (i + 1) % row
-            m.triangle(a, a + row, b)
-            m.triangle(b, a + row, b + row)
-        }
-    }
+    rows(mut m, 1, row, rings.to_u32() - 1)
     m
 }
 
-fn Wait.new(mut w: bxr.World, look: Look) -> Wait {
-    // Dark enough to see what is mirrored in it, and red at the slant it is mostly seen at.
-    let still = w.material(bxr.Material {
-        shade: bxr.abi.SHADE_GLOW
+/// How high the blood stands.
+const HIGH: f32 = 0.009
+
+/// A sheet for the name, whose picture has its first row at the top.
+priv fn sheet() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for (x, y) in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        let _ = m.vertex(math.Vec3.new(x * NAME_WIDE, y * NAME_TALL, 0.0), math.Vec3.Z, x + 0.5, 0.5 - y)
+    }
+    m.triangle(0, 1, 2)
+    m.triangle(0, 2, 3)
+    m
+}
+
+/// The colour of blood that is too deep to see through.
+const DEEP: math.Vec3 = math.Vec3 { x: 0.085, y: 0.0007, z: 0.0014 }
+
+/// Blood, with a skin that never quite lies still. What lights it is in [`Wait.light`].
+priv fn liquid(layer: u32, color: math.Vec3) -> bxr.Material {
+    bxr.Material {
+        shade: bxr.abi.SHADE_WET
         flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
-        emissive: bxr.ui.light(0x4c040d, 1.0)
-        params: math.Vec4.new(3.4, 2.2, 0.0, 0.0)
-        opacity: 0.8
+        roughness: 0.07
+        color
+        params: math.Vec4.new(0.045, 5.0, 0.0, 0.7)
         // After the dark, which is all round the head and so counts as nearest.
-        layer: 1
+        layer
+    }
+}
+
+/// One low, warm lamp beyond the pool, and a red dusk around it. The host lights the room by this while no
+/// world shows.
+priv fn Wait.light(r: Wait, mut w: bxr.World) {
+    let s = std.f32.sin_cos(r.yaw - 0.13)
+    let high = std.f32.sin_cos(0.43)
+    w.env.sun_dir = math.Vec3.new(s.0 * high.1, -high.0, s.1 * high.1)
+    w.env.sun_color = math.Vec3.new(1.3, 0.40, 0.25)
+    w.env.sky_top = math.Vec3.new(0.05, 0.004, 0.005)
+    w.env.sky_horizon = math.Vec3.new(0.55, 0.03, 0.03)
+    w.env.sky_ground = math.Vec3.new(0.06, 0.001, 0.002)
+}
+
+fn Wait.new(mut w: bxr.World, look: Look) -> Wait {
+    let still = w.material(liquid(1, DEEP))
+    let moving = w.material(liquid(2, DEEP))
+    let bright = w.material(liquid(2, math.Vec3.new(0.50, 0.004, 0.008)))
+    let title = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, texture: bxr.abi.TEX_OVERLAY
+        params: math.Vec4.new(1.0, 0.0, 0.0, 0.0), layer: 2
+    })
+    let shot = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, texture: bxr.abi.TEX_AHEAD
+        color: math.Vec3.splat(bxr.abi.OVERLAY_PEAK), layer: 2
     })
     let halo = w.material(bxr.Material {
         shade: bxr.abi.SHADE_GLOW
@@ -167,25 +226,26 @@ fn Wait.new(mut w: bxr.World, look: Look) -> Wait {
         params: math.Vec4.new(0.0, 1.0, 4.5, 0.0)
         layer: 1
     })
-    let style = bxr.ui.TextStyle { size: 0.082, color: 0, align: .Center, anchor: .Middle }
-    let name = bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, style)
-    style.size = 0.03
+    let style = bxr.ui.TextStyle { size: LINE_SIZE, color: 0, align: .Center, anchor: .Middle }
     let line = bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, style)
-    name.show(mut w, false)
     line.show(mut w, false)
-    let bead = form(mut w, hanging())
-    let flat = Form { body: w.mesh(puddle(false)), shine: w.mesh(puddle(true)) }
-    let ripple = w.mesh(gloss(wave()))
+    let bead = w.mesh(hanging())
+    let ripple = w.mesh(wave())
     let waves: Vec<bxr.Entity> = []
-    for _ in 0..RINGS { waves.push(hidden(mut w, ripple, look.gloss)) }
-    let groove = w.mesh(raised(outline(CHANNEL + 0.012, 0.018, 0.009, []), 0.004, 0.0015))
-    let vein = form(mut w, raised(outline(1.0, 0.010, 0.005, []), 0.0046, 0.0045))
+    for _ in 0..RINGS { waves.push(hidden(mut w, ripple, moving)) }
+    let groove = w.mesh(raised(outline(CHANNEL + 0.012, 0.022, 0.011, []), 0.004, 0.0015))
+    let vein = form(mut w, raised(outline(1.0, 0.013, 0.0065, []), 0.0046, 0.0045))
     let glow = w.mesh(bxr.geo.icosphere(1.0, 3))
+    let sign = w.mesh(sheet())
+    let flat = w.mesh(puddle())
+    let photo = w.mesh(pane(PICTURE, 0.028))
     Wait {
-        name, line, waves
-        pool: Wet.new(mut w, look, flat, still)
-        drop: Wet.new(mut w, look, bead, look.hot)
-        mirrored: Wet { body: hidden(mut w, bead.body, look.cap), shine: hidden(mut w, bead.shine, look.gloss) }
+        line, waves
+        name: hidden(mut w, sign, title)
+        picture: hidden(mut w, photo, shot)
+        pool: hidden(mut w, flat, still)
+        drop: hidden(mut w, bead, bright)
+        mirrored: hidden(mut w, bead, bright)
         halo: hidden(mut w, glow, halo)
         trough: hidden(mut w, groove, look.trough)
         fill: Wet.new(mut w, look, vein, look.hot)
@@ -201,9 +261,9 @@ fn Wait.failed(r: Wait) -> bool { r.phase == bxr.abi.WAIT_FAILED }
 /// Takes one of its words from the host. False if it is none of those.
 fn Wait.told(mut r: Wait, key: [u8], value: [u8]) -> bool {
     let k = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => return false }
-    if k != "wait.name" && k != "wait.from" && k != "wait.why" { return false }
+    if k != "wait.name" && k != "wait.from" && k != "wait.why" && k != "wait.picture" { return false }
     let v = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return true }
-    if k == "wait.name" { r.title = v } else if k == "wait.from" { r.from = v } else { r.why = v }
+    if k == "wait.name" { r.title = v } else if k == "wait.from" { r.from = v } else if k == "wait.picture" { r.pictured = v != "" } else { r.why = v }
     true
 }
 
@@ -271,7 +331,6 @@ priv fn part_of(bits: u32, k: f32) -> u32 { ((bits & 0xff).to_f32() * k).to_u32(
 priv fn shade_of(hex: u32, k: f32) -> u32 { part_of(hex >> 16, k) << 16 | part_of(hex >> 8, k) << 8 | part_of(hex, k) }
 
 priv fn Wait.write(mut r: Wait, mut w: bxr.World) {
-    r.name.set(mut w, r.title)
     let tenths = (r.have * 10.0).to_i32()
     if r.said == r.phase && tenths == r.megabytes { return }
     r.said = r.phase
@@ -292,67 +351,83 @@ priv fn Wait.write(mut r: Wait, mut w: bxr.World) {
 priv fn Wait.show(mut r: Wait, mut w: bxr.World, on: bool) {
     if r.shown == on { return }
     r.shown = on
-    r.name.show(mut w, on)
+    w.set_shown(r.name, on)
     r.line.show(mut w, on)
-    r.drop.show(mut w, on)
-    r.pool.show(mut w, on)
+    w.set_shown(r.drop, on)
+    w.set_shown(r.pool, on)
     w.set_shown(r.halo, on)
     if on { return }
-    r.mirrored.show(mut w, false)
+    w.set_shown(r.mirrored, false)
     for e in r.waves { w.set_shown(e, false) }
+    w.set_shown(r.picture, false)
     w.set_shown(r.trough, false)
     r.fill.show(mut w, false)
     r.standing = false
     r.said = 0
     r.megabytes = -1
     r.clock = 0.0
-    r.rings = [99.0f32; 4]
+    r.rings = [99.0f32; 6]
 }
 
 /// `aside` while the menu is open in front of it: the words would show through.
 fn Wait.draw(mut r: Wait, mut w: bxr.World, f: bxr.input.Frame, dt: f32, aside: bool) {
-    let goal: f32 = if r.on() && r.age > NAMED_AFTER { 1.0 } else { 0.0 }
+    // When it is only to be drawn for the first time, there is no use in beginning now.
+    let nearly = r.seen == 0.0 && r.phase == bxr.abi.WAIT_SURFACES && r.age < NAMED_AFTER * 3.0
+    let goal: f32 = if r.on() && r.phase != bxr.abi.WAIT_OPENING && r.age > NAMED_AFTER && !nearly { 1.0 } else { 0.0 }
     r.seen = if goal > r.seen { std.f32.min(r.seen + dt * 2.8, 1.0) } else { std.f32.max(r.seen - dt * 6.0, goal) }
     r.show(mut w, r.seen > 0.0)
     if !r.shown { return }
     r.follow(f.head, dt)
-    if r.on() { r.write(mut w) }
+    r.light(mut w)
+    if r.on() && r.phase != bxr.abi.WAIT_OPENING { r.write(mut w) }
     let k = r.seen
     let see_through = f.mode == bxr.abi.MODE_AR
     let eyes = r.at.y
 
     let words = if aside { 0.0 } else { k }
-    r.name.show(mut w, !aside)
+    w.set_shown(r.name, !aside)
+    w.set_shown(r.picture, !aside && r.pictured)
     r.line.show(mut w, !aside)
     if !aside {
-        r.name.set_color(mut w, shade_of(BONE, words))
+        let sign = r.place(0.0, eyes + NAME_AT, WORDS_AT)
+        w.set_color(r.name, bxr.rgba(1.0, 1.0, 1.0, words))
+        w.set_pos(r.name, sign.pos)
+        w.set_rot(r.name, sign.rot)
+        let photo = r.place(0.0, eyes + PICTURE_AT, WORDS_AT)
+        w.set_color(r.picture, bxr.rgba(1.0, 1.0, 1.0, words))
+        w.set_pos(r.picture, photo.pos)
+        w.set_rot(r.picture, photo.rot)
         r.line.set_color(mut w, shade_of(FAINT, words))
-        r.name.place(mut w, r.place(0.0, eyes - 0.02, WORDS_AT))
-        r.line.place(mut w, r.place(0.0, eyes - 0.17, WORDS_AT))
+        r.line.place(mut w, r.place(0.0, eyes + LINE_AT, WORDS_AT))
     }
     let known = r.phase == bxr.abi.WAIT_LOADING && r.of > 0.0 && !aside
     w.set_shown(r.trough, known)
     r.fill.show(mut w, known)
     if known {
-        let at = r.place(0.0, eyes - 0.235, WORDS_AT)
+        let at = r.place(0.0, eyes + CHANNEL_AT, WORDS_AT)
         w.set_pos(r.trough, at.pos)
         w.set_rot(r.trough, at.rot)
         let long = std.f32.max(CHANNEL * std.f32.clamp(r.have / r.of, 0.0, 1.0), 0.012)
-        r.fill.place(mut w, r.place((long - CHANNEL) * 0.5, eyes - 0.235, WORDS_AT - 0.002), math.Vec3.new(long, 1.0, 1.0))
+        r.fill.place(mut w, r.place((long - CHANNEL) * 0.5, eyes + CHANNEL_AT, WORDS_AT - 0.002), math.Vec3.new(long, 1.0, 1.0))
     }
 
     // The pool, unless there is a real floor to see.
-    r.pool.show(mut w, !see_through)
-    let floor = r.place(0.0, 0.01, POOL_AT)
+    w.set_shown(r.pool, !see_through)
+    let floor = r.place(0.0, 0.0, POOL_AT)
+    let fade = bxr.rgba(1.0, 1.0, 1.0, k)
     if !see_through {
-        r.pool.place(mut w, floor, math.Vec3.ONE)
-        w.set_color(r.pool.body, bxr.rgba(k, k, k, 1.0))
-        r.pool.dim(mut w, k * 0.6)
+        w.set_pos(r.pool, floor.pos)
+        w.set_rot(r.pool, floor.rot)
+        w.set_color(r.pool, fade)
     }
     w.set_pos(r.halo, r.place(0.0, eyes * 0.62, POOL_AT + 0.9).pos)
     w.set_scale(r.halo, math.Vec3.new(2.9, 2.0, 2.9))
     w.set_color(r.halo, bxr.rgba(k, k, k, 1.0))
 
+    // The clock of the skin's own movement.
+    r.time += dt
+    for e in [r.pool, r.drop, r.mirrored] { w.set_param(e, r.time) }
+    for e in r.waves { w.set_param(e, r.time) }
     r.clock += dt
     if r.clock >= CYCLE { r.clock -= CYCLE; r.fell = false }
     let top = eyes + HANGS_AT
@@ -365,32 +440,31 @@ fn Wait.draw(mut r: Wait, mut w: bxr.World, f: bxr.input.Frame, dt: f32, aside: 
     if t > 0.0 && !falling && !r.fell {
         r.fell = true
         w.sound(bxr.abi.SND_DROP, floor.pos, 0.16 * k, 0.62)
+        // One that is quick to go, and a slow one after it.
         for i in 0..2u64 {
-            r.rings[r.next] = -0.22 * i.to_f32()
+            r.rings[r.next] = -0.30 * i.to_f32()
+            r.swell[r.next] = if i == 0 { 1.0 } else { 0.6 }
             r.next = (r.next + 1) % RINGS
         }
     }
     // It draws itself out as it falls.
     let long = if falling { 1.0 + std.f32.min(t * 0.4, 0.35) } else { 1.0 }
     let shape = math.Vec3.new(size / std.f32.sqrt(long), size * long, size / std.f32.sqrt(long))
-    r.drop.show(mut w, there)
+    w.set_shown(r.drop, there)
     if there {
-        let at = r.place(0.0, y, POOL_AT)
-        r.drop.place(mut w, at, shape)
-        w.set_color(r.drop.body, bxr.rgba(k, k, k, 1.0))
-        r.drop.dim(mut w, k)
+        w.set_pos(r.drop, r.place(0.0, y, POOL_AT).pos)
+        w.set_scale(r.drop, shape)
+        w.set_color(r.drop, fade)
     }
-    // Turned upside down under the floor, it is its own reflection: it is the same all round. Higher than
-    // this it would show beside the pool.
-    let near = std.f32.clamp(1.0 - y / 1.0, 0.0, 1.0) * k
+    // Turned upside down under the floor, it is its own reflection: it is the same all round.
+    let near = std.f32.clamp(1.0 - y / 1.1, 0.0, 1.0) * k * 0.35
     let mirrored = falling && near > 0.0 && !see_through
-    r.mirrored.show(mut w, mirrored)
+    w.set_shown(r.mirrored, mirrored)
     if mirrored {
-        let at = r.place(0.0, -y, POOL_AT)
-        at.rot = at.rot.mul(math.Quat.from_rotation_x(std.f32.PI))
-        r.mirrored.place(mut w, at, shape)
-        w.set_color(r.mirrored.body, bxr.rgba(near, near, near, 1.0))
-        r.mirrored.dim(mut w, near * 0.4)
+        w.set_pos(r.mirrored, r.place(0.0, -y, POOL_AT).pos)
+        w.set_rot(r.mirrored, math.Quat.from_rotation_x(std.f32.PI))
+        w.set_scale(r.mirrored, shape)
+        w.set_color(r.mirrored, bxr.rgba(1.0, 1.0, 1.0, near))
     }
     for i in 0..RINGS {
         r.rings[i] += dt
@@ -400,13 +474,14 @@ fn Wait.draw(mut r: Wait, mut w: bxr.World, f: bxr.input.Frame, dt: f32, aside: 
         if !live { continue }
         let part = age / RING_LIVES
         // Fast at first. It dies away before it gets to the edge.
-        let reach = 0.06 + (POOL_WIDE * 0.92 - 0.06) * (1.0 - (1.0 - part) * (1.0 - part))
+        let reach = 0.05 + (POOL_WIDE * 0.80 - 0.05) * (1.0 - (1.0 - part) * (1.0 - part))
+        // Steep where it begins, and level where it ends. Its slope is its height over its width.
+        let steep = 0.05 * r.swell[i] * (1.0 - part) * (1.0 - part) * std.f32.min(age * 6.0, 1.0)
         let e = r.waves[i]
-        w.set_pos(e, math.Vec3.new(floor.pos.x, 0.024, floor.pos.z))
+        w.set_pos(e, floor.pos.add(math.Vec3.new(0.0, HIGH + 0.0015 + 0.0006 * i.to_f32(), 0.0)))
         w.set_rot(e, floor.rot)
-        w.set_scale(e, math.Vec3.new(reach, 1.0, reach))
-        let bright = (1.0 - part) * (1.0 - part) * 0.9 * k
-        w.set_color(e, bxr.rgba(bright, bright, bright, 1.0))
+        w.set_scale(e, math.Vec3.new(reach, reach * steep, reach))
+        w.set_color(e, fade)
     }
 }
 

@@ -38,7 +38,7 @@ export async function serveLive(argv) {
     return null;
   }
   const own = asked.command ? customApp(asked.command) : null;
-  const bridge = await Bridge.start(parseArgs(asked.rest));
+  const bridge = await Bridge.start({ ...parseArgs(asked.rest), ahead: true });
   const invite = () => {
     if (!bridge.wifi) return say(`\n  Open   ${bridge.addresses[0]}/demos/${bridge.experience}/#pair=${bridge.pairing.link()}\n  on this computer. The link works once; press Enter for a new one. For a headset, add --wifi.\n`);
     const { code, seconds } = bridge.pairing.code();

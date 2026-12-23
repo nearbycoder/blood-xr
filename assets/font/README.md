@@ -19,3 +19,9 @@ edit either by hand.
   conversion.
 - Glyphs stay 8 texels clear of their cell's edge.
 - Text is usually drawn smaller than the atlas, so it needs mipmaps and trilinear filtering.
+
+## The face for names
+
+`anybody-800.woff2` is Anybody by Etcetera Type Co, at weight 800 and any width from 80 to 150 %, with
+Latin letters only, under the same licence (`anybody-OFL.txt`). It is the site's own, from `site/fonts`.
+`host/title.js` has the browser write the name of the world that is on its way with it.

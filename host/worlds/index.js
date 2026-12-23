@@ -289,6 +289,9 @@ export class Worlds {
     return own;
   }
 
+  /** The picture of one that is on its way, for the room between worlds, or null. */
+  async shot(own) { return own.world.picture ? (await import('./shots.js')).shotOf(own.world.picture) : null; }
+
   /** Before another world takes the place of this one. */
   async leaving() {
     const { world } = this.app;
@@ -585,6 +588,12 @@ export class Worlds {
     return (await this.shelf.cards()).some((w) => w.id === id && !w.gone);
   }
 
+  /** Gets one ready that somebody in a headset seems about to go to. Without an `id` it is one that is yet to be made. */
+  expect({ start, id }) { this.app.expect(new URL(id ? `${start}/#world=${id}` : `${start}/`, worldsAt), true); }
+
+  /** What the headset's menu says somebody points at. */
+  async soon(link) { (await this.#inMenu()).soon(link); }
+
   /** What the headset's menu asks for. */
   async asked(link) { return (await this.#inMenu()).asked(link); }
 
@@ -622,8 +631,8 @@ export class Worlds {
     }
   }
 
-  async #go({ id, start }) {
-    if (!(await settle(this.app, new URL(`${start}/#world=${id}`, worldsAt)))) throw new WorldFault('They turned back on the way there.');
+  async #go({ id, start, name }) {
+    if (!(await settle(this.app, new URL(`${start}/#world=${id}`, worldsAt), { name }))) throw new WorldFault('They turned back on the way there.');
   }
 
   /** The world on the page has another id or name now. */

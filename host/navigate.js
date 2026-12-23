@@ -5,7 +5,7 @@
 // be swapped safely, so when the headset comes off the browser loads the page it is now on.
 
 import { ExperienceError } from './core.js';
-import { nameOf, titleOf } from './wait.js';
+import { clip, nameOf, titleOf } from './wait.js';
 
 /** The page the browser really loaded, as opposed to the one the address bar has been moved to. */
 const loaded = globalThis.location ? withoutHash(location) : '';
@@ -83,6 +83,15 @@ export function goBack(app) {
   setTimeout(() => { turning = false; }, 3000);
 }
 
+/** Where `goBack` leads, or null. */
+export const backOf = () => (trail().length ? new URL(trail().at(-1)) : cameFrom());
+
+/** Has what is at `url` got ready, if it is a world, as `how` says. See host/ahead.js. */
+export function expect(app, url, how) {
+  if (isLeaving() || url.origin !== location.origin) return;
+  app.ahead.expect(url, () => look(url), how);
+}
+
 /**
  * The world that leads to all the others, or null if there is none or this is it. A page says which in
  * the `home` attribute of its <blood-xr>. Those kept where this repository keeps them needn't.
@@ -124,15 +133,15 @@ async function look(url) {
  * if they changed their mind. Rejects if it can't be opened and they are back in the old one. With `passing`,
  * a world of their own that is gone by now is opened as what it began from.
  */
-async function swap(app, url, anyway = false, passing = true) {
+async function swap(app, url, anyway = false, passing = true, name = null) {
   let gone = false;
   const find = async () => {
-    const found = await look(url);
+    const found = await (app.ahead.page(url) ?? look(url));
     let world = ownWorldIn(found?.page);
     gone = Boolean(world) && passing && !(await (await app.worlds()).has(world));
     if (gone) world = null;
     return found && {
-      ...found, home: found.home ?? null, world, name: found.title ? titleOf(found.title) : nameOf(url),
+      ...found, home: found.home ?? null, world, name: world && name ? name : found.title ? titleOf(found.title) : nameOf(url),
     };
   };
   const named = (found) => {
@@ -140,7 +149,7 @@ async function swap(app, url, anyway = false, passing = true) {
     return found && app.world ? { ...found, title: app.world.name } : found;
   };
   if (app.xr) {
-    const found = await app.travel(nameOf(url), find);
+    const found = await app.travel(name ? clip(name) : nameOf(url), find);
     // The headset may have come off meanwhile.
     if (found !== null || app.xr || !anyway) return named(found);
   }
@@ -229,12 +238,12 @@ function arrive(app, found, replace = false, left = trail().slice(0, -1)) {
 
 /**
  * Opens a world of this site in place of the one that runs, in a headset and on a page alike, so that
- * whoever asked is still there afterwards. Rejects, with the old world still running, if it can't be. A
- * page with more on it than one world is left like any other when there is no headset. `replace` takes the
- * place of the running one in the browser's history, for when that is gone. Resolves to whether it went there:
- * somebody in a headset may turn back on the way.
+ * whoever asked is still there afterwards. Resolves to false if the person went back, or somewhere else.
+ * Rejects, with the old world still running, if it can't be opened. A page with more on it than one world is
+ * left like any other when there is no headset. `replace` takes the place of the running one in the browser's
+ * history, for when that is gone. `name` is what to call it, if that is known already.
  */
-export async function settle(app, url, { replace = false } = {}) {
+export async function settle(app, url, { replace = false, name = null } = {}) {
   if (!app.xr && !onWorldPage()) {
     if (replace) location.replace(url);
     else location.assign(url);
@@ -242,7 +251,7 @@ export async function settle(app, url, { replace = false } = {}) {
   }
   heading = url.href;
   try {
-    const found = await swap(app, url, true, false);
+    const found = await swap(app, url, true, false, name);
     if (!found && found !== false) throw new Error('That world could not be opened. Check the connection.');
     if (!found) return false;
     staying = app;

@@ -24,7 +24,7 @@ Anyone can begin a new world, or keep any world as one of theirs, and build in i
 - a stand beside the pool in the Atrium, which opens whichever of those two fits
 - cards on the site's Worlds page, above the built-in ones once you have any
 
-The headset stays on from one world to the next, and a talk with an agent goes on. A headset has no keyboard for names. There a world is called "New world 2" or "My heart" until you name it on a page or by asking an agent.
+The headset stays on from one world to the next, and a talk with an agent goes on. If the way takes a moment, you see the world's name and picture meanwhile. Resting a hand on a picture in ☰ gets that world ready before you press. A headset has no keyboard for names. There a world is called "New world 2" or "My heart" until you name it on a page or by asking an agent.
 
 - **A new world is empty:** ground, sky and haze. It can also begin from any other world.
 - **What you change is kept by itself.** Saving also keeps where you stand, so you begin there next time, and takes a new picture.

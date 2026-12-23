@@ -7,6 +7,7 @@
 import * as abi from './abi.js';
 import { Experience } from './core.js';
 import { settings } from './settings.js';
+import { lettering } from './title.js';
 
 /** Kept once the hint has been seen. Set by engine/menu. */
 const SEEN = 'bxr.menu';
@@ -44,7 +45,7 @@ export class Menu {
   #pictures = null; #fresh = null;
   #sent = { inst: null, draws: null, instanceCount: 0, drawCount: 0 };
 
-  /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `room(on)`, `edit(how)`, `worlds(link)`, `wait(how)`, `pulse` and `play`. */
+  /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `room(on)`, `edit(how)`, `worlds(link)`, `wait(how)`, `soon(where, link)`, `pulse` and `play`. */
   static async create(does) {
     const module = await code();
     return module && new Menu(Experience.of(module), does);
@@ -131,7 +132,7 @@ export class Menu {
     if (renderer.overlayWanted || this.#exposure === 0) this.#give(renderer);
     if (this.#fresh) {
       this.#fresh = null;
-      renderer.setTexture(abi.TEX_OVERLAY, this.#pictures);
+      renderer.setTexture(abi.TEX_CARDS, this.#pictures);
     }
     const exposure = Math.max(world.env[abi.ENV_EXPOSURE], 0.001);
     // Its colours are what the eye should see, so they undo the world's exposure.
@@ -144,6 +145,24 @@ export class Menu {
     sent.drawCount = calls;
     renderer.overlay = sent;
     if (x.out[abi.OUT_EVENTS]) this.#events();
+  }
+
+  /** Gives the renderer all it needs before the first frame that shows any of it. */
+  stock(renderer) {
+    if (!renderer.overlayWanted && this.#exposure) return;
+    const x = this.#x;
+    if (!x.out[abi.OUT_MESH_COUNT]) {
+      // It only says what it has in a frame with something to draw: here one of getting dark, which nobody sees.
+      const { input } = x;
+      input[abi.IN_MODE] = abi.MODE_VR;
+      input[abi.IN_HEAD + 6] = 1;
+      input[abi.IN_WAIT + abi.WAIT_PHASE] = abi.WAIT_FINDING;
+      input[abi.IN_WAIT + abi.WAIT_DARK] = 0.01;
+      x.frame();
+      input.fill(0);
+    }
+    this.#give(renderer);
+    this.#paint(renderer, 1);
   }
 
   /** Lets go of the renderer when a session ends. */
@@ -161,6 +180,7 @@ export class Menu {
       setMesh: (id, vertices, indices) => renderer.setOverlayMesh(id, vertices, indices),
       setMaterials: (table, count) => { this.#table = table.slice(0, count * abi.MATERIAL_STRIDE); },
     });
+    lettering();
     renderer.overlayWanted = false;
     this.#fresh = this.#pictures;
     this.#exposure = 0.0001;
@@ -237,6 +257,7 @@ export class Menu {
         case abi.EVENT_EXIT: does.leave(); break;
         case abi.EVENT_EDIT: does.edit(a); break;
         case abi.EVENT_WAIT: does.wait(a); break;
+        case abi.EVENT_SOON: does.soon(x.events[at + 2], x.text(a)); break;
         case abi.EVENT_ROOM: does.room(a !== 0); break;
         case abi.EVENT_NAVIGATE: does.worlds(x.text(a)); break;
         default:

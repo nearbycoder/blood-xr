@@ -1,16 +1,19 @@
 // Puts an experience on a page: a canvas you can look around in, and a way into the headset.
 import * as abi from './abi.js';
+import { Ahead } from './ahead.js';
 import { createLoader } from './assets/index.js';
 import { createAudio } from './audio/audio.js';
 import { ExperienceError } from './core.js';
 import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
 import { Menu } from './menu.js';
-import { canGoBack, follow, goBack, homeOf, isLeaving, startOf } from './navigate.js';
+import { moduleAt } from './modules.js';
+import { backOf, canGoBack, expect, follow, goBack, homeOf, isLeaving, onWorldPage, ownWorldIn, startOf } from './navigate.js';
 import { Room } from './room.js';
-import { nameOf, Wait } from './wait.js';
+import { clip, nameOf, titleOf, Wait } from './wait.js';
 import { settings } from './settings.js';
-import { prepare, start } from './start.js';
+import { prepare, startModule } from './start.js';
+import { TITLE, title } from './title.js';
 import { createQuality } from './xr/adapt.js';
 import { createXRInput } from './xr/input.js';
 import { openSession, SessionError, supportedModes } from './xr/session.js';
@@ -20,13 +23,15 @@ const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant st
 const SHARPEST = [2, 1, 1.5, 2];
 const OURS = 'bxr.'; // keys the engine saves about the person, once for every experience on the site
 // Milliseconds of a frame that may go into handing a new world's meshes to the renderer while the room is up.
-const HANDING_OVER = 4;
+const HANDING_OVER = 6;
+// The same while there is nothing to see but the dark.
+const UNSEEN = 11;
 // Milliseconds a new world may keep its person in the dark for what it could also do without at first: files
 // that are still on their way, and surfaces that take long to compile.
 const FILES = 4000;
 const COMPILING = 12_000;
 /** Frames a new world is drawn behind the dark. What a graphics driver puts off, it does in the first. */
-const BEHIND = 3;
+const BEHIND = 2;
 const NOTICE = 1800; // milliseconds to read why the headset session is about to end
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
 
@@ -87,8 +92,14 @@ class App extends EventTarget {
   #coming = null;
   /** The world the person left, until the next one has been drawn. */
   #behind = null;
+  /** The world they may go to next. */
+  ahead = new Ahead();
   /** Lets whoever asked for the last journey know that it is off, without waiting for a download. */
   #callOff = null;
+  /** The page's own world while it loads, and the journey to it if the person went into the headset first. */
+  #first = null;
+  /** The name that the renderer has a picture of. */
+  #titled = '';
   #making = null;
   #reading = false;
   // What the menu can offer here, as `MENU_*`.
@@ -207,17 +218,30 @@ class App extends EventTarget {
    */
   async open(url, { base = document.baseURI, home = this.home, name, world = null } = {}) {
     const to = { src: new URL(url, base).href, base, home, name, world };
+    // Null when the headset came off before it was there, so that it opens on the page.
+    const through = async (journey) => {
+      const { found, error } = await journey;
+      if (found !== null && error) throw error;
+      return found === null && !this.#disposed ? null : Boolean(found);
+    };
     if (this.xr) {
-      const { found, error } = await this.#travel(name ?? nameOf(new URL(base)), async () => to);
-      if (found !== null) {
-        if (error) throw error;
-        return Boolean(found);
-      }
-      if (this.#disposed) return false;
-      // The headset came off meanwhile, so it opens on the page.
+      const found = await through(this.#travel(name ?? nameOf(new URL(base)), async () => to));
+      if (found !== null) return found;
     }
     const turn = ++this.#opening;
-    const next = await this.#fetch(to);
+    const first = this.#first = this.x ? null : { to, taken: null, said: null };
+    const coming = this.#fetch(to, first && this.wait);
+    if (first) to.coming = coming;
+    const next = await coming.catch((error) => {
+      // In the headset, the room says so.
+      if (first?.taken) return null;
+      throw error;
+    }).finally(() => { if (this.#first === first) this.#first = null; });
+    if (first?.taken) {
+      const found = await through(first.taken);
+      return found ?? this.open(url, { base, home, name, world });
+    }
+    to.coming = null;
     if (this.world) await this.#worlds.leaving();
     if (turn !== this.#opening) {
       next.x.free();
@@ -256,6 +280,8 @@ class App extends EventTarget {
     this.#return();
     wait.canReturn = Boolean(this.x);
     wait.open(name, this.#name);
+    // There is nothing to see yet that it could grow dark from.
+    if (!this.x) wait.dark = 1;
     prepare();
     // The card's picture is taken while the world is still to be seen.
     const parted = this.world && this.#worlds.leaving().catch(() => {});
@@ -273,11 +299,17 @@ class App extends EventTarget {
           return { found: null };
         }
         if (to.name) wait.called(name = to.name);
-        next = await this.#fetch(to, wait);
+        const { coming } = to;
+        // A second try asks again.
+        to.coming = null;
+        next = await (coming ?? this.#fetch(to, wait));
         if (!gone() && !next.x.supports(this.mode)) {
           throw new ExperienceError('mode', `The experience was not made for ${this.mode === 'immersive-ar' ? 'AR' : 'VR'}.`);
         }
-        if (!gone()) await wait.covered();
+        if (!gone()) {
+          wait.hurry();
+          await wait.covered();
+        }
         await parted;
         if (gone()) {
           next.x.free();
@@ -337,25 +369,55 @@ class App extends EventTarget {
     else this.stay();
   }
 
+  /**
+   * Somebody in a headset seems about to follow `link`, so what is there is got ready meanwhile. One at a time,
+   * and only for a while. `own` if it is to be a world of theirs.
+   */
+  expect(link, own = false) {
+    const url = link instanceof URL ? link : URL.canParse(link, this.base) ? new URL(link, this.base) : null;
+    if (!url || !this.xr || this.wait.waits || this.#options.onNavigate) return;
+    expect(this, url, (found) => {
+      const from = new URL(found.src);
+      if (!this.#asEdited(from, own || ownWorldIn(url))) return { key: from.href };
+      return { key: `${from.href}#edit`, load: async (on) => (await this.#changing()).ahead(from, on) };
+    });
+  }
+
+  /**
+   * Whether the world at `from` opens as the build that can hold changes. A developer's server has only one,
+   * which can.
+   */
+  #asEdited(from, own) { return Boolean(own || hasChanges(from)) && !document.querySelector('meta[name="bxr-live"]'); }
+
   /** Fetches and starts a world: `{ x, build, own }`. The room, if somebody waits there, says how it goes. */
   async #fetch({ src, world }, wait = null) {
     const from = new URL(src);
     const own = world ? await (await this.worlds()).take(world, from) : null;
-    if (own) wait?.called(own.name);
+    if (own && wait) {
+      wait.called(clip(own.name));
+      this.#worlds.shot(own).then((picture) => { if (wait.waits) wait.pictured(picture); });
+    }
     // A world that was changed on this device opens as the build that can hold the changes.
     // Whatever goes wrong with that, the world opens as it was made.
     const changing = () => this.#changing().catch(() => null);
-    const on = wait && {
-      arrived: (have, of) => wait.tell(abi.WAIT_LOADING, have, of),
-      compiled: () => wait.tell(abi.WAIT_SETTING_UP),
+    const say = (...how) => {
+      // Nobody waits in the room yet, but they may come in.
+      if (this.#first) this.#first.said = how;
+      wait.tell(...how);
     };
-    let next = own || hasChanges(from) ? await (await changing())?.fetch(from, on ?? undefined) : null;
+    const on = wait ? {
+      arrived: (have, of) => say(abi.WAIT_LOADING, have, of),
+      compiled: () => say(abi.WAIT_SETTING_UP),
+    } : {};
+    const as = this.#asEdited(from, own);
+    let next = await this.ahead.take(as ? `${from.href}#edit` : from.href, on);
+    if (as) next ??= await (await changing())?.fetch(from, on);
     if (!next) {
-      const wasm = fetch(from);
+      const asked = fetch(from);
       const answered = wait && this.live?.building(from, () => wait.tell(abi.WAIT_BUILDING));
-      if (answered) wasm.then(answered, answered);
-      const x = await start(wasm, { on: on ?? undefined });
-      next = { x, build: (await wasm).headers.get('x-bxr-build') };
+      if (answered) asked.then(answered, answered);
+      const { module, build } = await moduleAt(from, { asked, on });
+      next = { x: await startModule(module), build };
     }
     if (own || next.x.changeable) await changing();
     return { ...next, own };
@@ -447,6 +509,7 @@ class App extends EventTarget {
         if (/^#worlds\/(list|yes|no)\b/.test(link) || await this.#inWorld()) worlds.asked(link);
       },
       wait: (how) => this.#chose(how),
+      soon: async (where, link) => (link.startsWith('#worlds/') ? (await this.worlds()).soon(link) : this.#soon(where, link)),
       pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
       play: (...sound) => this.audio.play(...sound),
     });
@@ -658,13 +721,19 @@ class App extends EventTarget {
     else if (played) this.#playSong(...played.slice(1));
   }
 
-  /** Enters the headset. Call it straight from a click. Rejects with a `SessionError`. */
+  /**
+   * Enters the headset. Call it straight from a click. Rejects with a `SessionError`. While the page's own world
+   * is still loading, VR opens in the room between worlds. AR waits for it, since what to ask for is up to the world.
+   */
   async enter(mode = 'immersive-vr') {
     const { renderer, x } = this;
-    if (!x || this.error) throw new SessionError('failed', 'The experience is not running.');
+    if (this.error || (!x && !(this.#first && mode === 'immersive-vr'))) throw new SessionError('failed', 'The experience is not running.');
     this.prepareMenu();
+    // Better now than in the first frame that wants it.
+    renderer.stock();
+    this.menu?.stock(renderer);
     const opening = openSession({
-      mode, wants: x.wants, targetHz: x.targetHz, renderer, onEnd: () => this.#left(), onVisibility: () => this.#hear(),
+      mode, wants: x?.wants ?? abi.WANT_VR | abi.WANT_HANDS, targetHz: x?.targetHz, renderer, onEnd: () => this.#left(), onVisibility: () => this.#hear(),
     });
     this.#pressed = true;
     this.audio.resume();
@@ -680,11 +749,18 @@ class App extends EventTarget {
     this.xr = xr;
     this.input = input;
     this.quality = quality;
-    if (settings.quality) quality.use(settings.quality, x.targetHz);
+    if (settings.quality) quality.use(settings.quality, this.x?.targetHz);
     if (!this.#crossing) this.#untold = true;
     if (this.#sees === null) supportedModes().then(({ ar }) => { this.#sees = ar; this.arrived(); });
     this.arrived();
     this.#last = 0;
+    const first = this.x ? null : this.#first;
+    if (first) {
+      const { to, said } = first;
+      const name = to.name ?? (onWorldPage() ? titleOf(document.title) : nameOf(new URL(to.src)));
+      first.taken = this.#travel(name, async () => to);
+      if (said) this.wait.tell(...said);
+    }
     const tick = (now, frame) => {
       if (xr.ended) return;
       session.requestAnimationFrame(tick);
@@ -746,8 +822,14 @@ class App extends EventTarget {
       nowhere.input[abi.IN_TIME] = now / 1000;
       nowhere.input[abi.IN_DT] = dt;
       nowhere.input.set(settings.values, abi.IN_CHOICES);
+      const { title: name } = this.wait;
+      if (name && name !== this.#titled) renderer.setTexture(TITLE, title(this.#titled = name));
+      const picture = this.wait.takePicture();
+      if (picture) renderer.setTexture(abi.TEX_AHEAD, picture);
       if (this.menu) {
         this.#ask(this.menu, nowhere);
+        const light = this.menu?.instance.env;
+        if (light?.[abi.ENV_EXPOSURE] > 0) nowhere.env.set(light);
         this.menu?.after(nowhere, renderer);
       }
       renderer.begin(nowhere);
@@ -770,6 +852,7 @@ class App extends EventTarget {
     const { x, renderer } = this;
     const coming = this.#coming;
     coming.since ||= now;
+    const until = performance.now() + (this.wait.plain ? UNSEEN : HANDING_OVER);
     if (coming.stage === 'first') {
       this.input.write(frame, pose, x.input);
       x.input.set(settings.values, abi.IN_CHOICES);
@@ -778,14 +861,18 @@ class App extends EventTarget {
       coming.stage = 'meshes';
       // It asks for its files now, and they can come while the rest goes on.
       if (x.out[abi.OUT_EVENTS]) this.#events();
-      return;
+      if (performance.now() > until || coming !== this.#coming) return;
     }
     if (coming.stage === 'meshes') {
-      if (!x.syncSome(renderer, performance.now() + HANDING_OVER)) return;
+      if (!x.syncSome(renderer, until)) return;
       coming.stage = 'surfaces';
     }
-    const took = now - coming.since;
-    if ((renderer.prepare(x) > 0 && took < COMPILING) || (this.#loader.seeing && took < FILES)) return;
+    if (coming.stage === 'surfaces') {
+      const took = now - coming.since;
+      if ((renderer.prepare(x) > 0 && took < COMPILING) || (this.#loader.seeing && took < FILES)) return;
+      coming.stage = 'fading';
+    }
+    if (!this.wait.empty()) return;
     coming.stage = 'behind';
   }
 
@@ -904,6 +991,7 @@ class App extends EventTarget {
     this.input = null;
     this.quality = null;
     this.wait.drop();
+    this.ahead.forget();
     // The page the person was going to is loaded like any other.
     this.#coming?.fail(new Error('The headset came off.'));
     this.#return();
@@ -932,6 +1020,7 @@ class App extends EventTarget {
     this.#opening++;
     this.#listeners.abort();
     this.#edit?.dispose();
+    this.ahead.forget();
     this.resized.disconnect();
     this.seen.disconnect();
     const { renderer } = this;
@@ -1004,7 +1093,7 @@ class App extends EventTarget {
 
   /** Whether there is something to run and something to draw it with. */
   #ready(now) {
-    if (!this.x || this.error) return false;
+    if (this.error || !(this.x || this.wait.covers)) return false;
     if (!this.renderer.lost) {
       this.#lostAt = 0;
       return true;
@@ -1121,7 +1210,10 @@ class App extends EventTarget {
       | (told ? abi.MENU_ARRIVED : 0)
       | abi.MENU_EDITS | (this.editing ? abi.MENU_EDITING : 0) | (this.changes ? abi.MENU_CHANGED : 0) | this.#fetching;
     try {
+      const shut = !menu.open;
       const still = menu.before(x, state, this.quality.fps, this.wait);
+      // Most who open it from inside a world want out of there.
+      if (shut && menu.open) this.#soon(abi.SOON_HOME);
       if (!menu.open && this.#saying === abi.MENU_AGAIN) this.#saying = 0;
       return still;
     } catch (error) {
@@ -1193,6 +1285,9 @@ class App extends EventTarget {
         case abi.EVENT_NAVIGATE:
           this.#navigate(x.text(a));
           break;
+        case abi.EVENT_SOON:
+          this.#soon(x.events[at + 2], x.text(a));
+          break;
         case abi.EVENT_CHOOSE:
           settings.choose(a, f[at + 2]);
           break;
@@ -1211,6 +1306,12 @@ class App extends EventTarget {
         default:
       }
     }
+  }
+
+  /** Where somebody points: one of `SOON_*`. */
+  #soon(where, link) {
+    const url = where === abi.SOON_BACK ? backOf(this) : where === abi.SOON_HOME ? homeOf(this) : link;
+    if (url) this.expect(url);
   }
 
   #navigate(link) {
@@ -1348,7 +1449,12 @@ export async function run(canvas, wasmUrl, options = {}) {
   const app = new App(canvas, renderer, options);
   try {
     const where = { ...(options.base && { base: options.base }) };
-    try { await app.open(wasmUrl, { ...where, world: options.world }); } catch (error) {
+    try {
+      const opening = app.open(wasmUrl, { ...where, world: options.world });
+      // The headset can be entered from here on.
+      options.onOpening?.(app);
+      await opening;
+    } catch (error) {
       if (error.code !== 'world') throw error;
       await app.open(wasmUrl, where);
       app.tellWorld(error.message);

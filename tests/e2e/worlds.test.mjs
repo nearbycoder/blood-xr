@@ -175,6 +175,39 @@ test('in the headset the session goes on from world to world', { timeout: 60_000
   assert.deepEqual(errors, []);
 });
 
+test('in the headset one that is pointed at is ready before they go, and the way there has its name and picture', { timeout: 90_000 }, async (t) => {
+  const { page, errors, shot } = await visit(t, { headset: true });
+  await page.locator('blood-xr .enter[data-mode=vr]').click();
+  await page.waitForFunction(() => app.xr && app.frames > 60 && app.menu);
+  await page.evaluate(async () => { window.session = app.session; await (await app.worlds()).make({ name: 'Lighthouse' }); });
+  await build3(page);
+  await page.evaluate(async () => { const w = await app.worlds(); await w.save(); await w.make({ name: 'Other', start: 'hello' }); await w.asked('#worlds/list/0'); });
+  let asked = 0, held = null;
+  await page.route('**/dist/blank.edit.wasm', async (route) => { asked++; await held; await route.fulfill({ body: readFileSync(at('blank', 'edit.wasm')), contentType: 'application/wasm' }); });
+  // The second card; the first is the one they are in.
+  await page.evaluate(async () => { const w = await app.worlds(); await w.soon('#worlds/open/0'); await w.soon('#worlds/open/1'); });
+  await page.waitForTimeout(1200);
+  assert.equal(asked, 1);
+  assert.equal((await here(page)).name, 'Other', 'the world they are in goes on');
+  await page.evaluate(async () => { await (await app.worlds()).asked('#worlds/open/1'); });
+  await page.waitForFunction(() => app.world?.name === 'Lighthouse' && !app.wait.up && app.frames > 5);
+  assert.equal(asked, 1, 'what was got ready is what they are in');
+  assert.equal((await here(page)).changes, 3);
+
+  // On a slow line there is something to look at.
+  let let_go;
+  held = new Promise((done) => { let_go = done; });
+  await page.evaluate(async () => { const w = await app.worlds(); await w.open('Other'); window.going = w.open('Lighthouse'); });
+  await page.waitForFunction(() => app.wait.up && app.wait.dark === 1 && app.wait.title === 'Lighthouse');
+  await page.waitForTimeout(1200);
+  await shot('on-the-way');
+  let_go();
+  await page.evaluate(() => going);
+  await page.waitForFunction(() => app.world?.name === 'Lighthouse' && !app.wait.up);
+  assert.ok(await page.evaluate(() => app.session === session));
+  assert.deepEqual(errors, []);
+});
+
 test('when there is no room, it says so, goes on, and what was kept is still there', { timeout: 60_000 }, async (t) => {
   const { page, again } = await visit(t, { script: () => {
     const { put } = IDBObjectStore.prototype;

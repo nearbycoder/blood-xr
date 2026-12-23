@@ -4,10 +4,11 @@
 import * as abi from '../abi.js';
 import { NOISE_SIZE, noisePixels } from '../noise.js';
 
+/** The font, which all experiences share, and what the host draws over them. */
+export const isShared = (id) => id === abi.TEX_FONT || id >= abi.TEX_OVERLAY;
+
 const COMPRESSED = ['astc', 'etc', 's3tc', 's3tc_srgb'].map((n) => `WEBGL_compressed_texture_${n}`)
   .concat('EXT_texture_compression_bptc');
-
-const SHARED = [abi.TEX_FONT, abi.TEX_OVERLAY];
 
 export class Textures {
   constructor(gl, fontUrl) {
@@ -41,16 +42,12 @@ export class Textures {
     this.#upload(id, source);
   }
 
-  /** Frees every texture but the font, which all experiences share, and the overlay's. */
+  /** Frees every texture but those that don't belong to an experience. */
   reset() {
     for (let id = 0; id < this.handles.length; id++) {
-      if (!SHARED.includes(id) && this.handles[id]) this.gl.deleteTexture(this.handles[id]);
+      if (!isShared(id) && this.handles[id]) this.gl.deleteTexture(this.handles[id]);
     }
-    for (const list of [this.handles, this.sizes, this.sources]) {
-      const kept = SHARED.map((id) => list[id]);
-      list.length = 0;
-      SHARED.forEach((id, i) => { if (kept[i] !== undefined) list[id] = kept[i]; });
-    }
+    for (const list of [this.handles, this.sizes, this.sources]) list.forEach((_, id) => { if (!isShared(id)) delete list[id]; });
   }
 
   /** Ids that were set once but have nothing to upload from. */

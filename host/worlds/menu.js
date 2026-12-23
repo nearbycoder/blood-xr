@@ -1,8 +1,8 @@
 // "Your worlds" in the headset's menu. engine/menu/yours.blood draws the page and asks for things with
 // links such as `#worlds/open/2`. This answers: with names and news as text, and with the pictures, which
 // go into one texture. Names may be somebody else's words. Text is all they ever are here.
-import { OVERLAY_PEAK } from '../abi.js';
-import { PATIENCE } from './format.js';
+import { BLANK, PATIENCE } from './format.js';
+import { draw, sheetOf } from './shots.js';
 
 const KEY = '@worlds';
 const SHOWN = 6;
@@ -10,17 +10,6 @@ const ACROSS = 3;
 /** Pixels of one picture. In the menu it is about 12 degrees wide. */
 const WIDE = 320;
 const TALL = 180;
-
-/** What each byte of a picture has to be for the renderer's curve, x / (1 + x), to show it as it was. */
-const straight = Uint8ClampedArray.from({ length: 256 }, (_, i) => {
-  const s = i / 255;
-  const light = Math.min(s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4, OVERLAY_PEAK / (1 + OVERLAY_PEAK));
-  const v = light / (1 - light) / OVERLAY_PEAK;
-  return 255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);
-});
-
-/** A picture that is kept as a `data:` address. */
-const bytesOf = (url) => new Blob([Uint8Array.from(atob(url.slice(url.indexOf(',') + 1)), (c) => c.charCodeAt(0))]);
 
 export class MenuPage {
   #worlds; #cards = []; #first = 0; #turn = 0; #sheet = null; #answer = null;
@@ -75,6 +64,14 @@ export class MenuPage {
     }
   }
 
+  /** Somebody points at one of them, or at the button for a new one, and may go there. */
+  soon(link) {
+    const [, what, n] = /^#worlds\/(open|new)(?:\/(\d))?$/.exec(link) ?? [];
+    if (what === 'new') return this.#worlds.expect({ start: BLANK });
+    const world = what && this.#cards[this.#first + Number(n)];
+    if (world && world.id !== this.#worlds.app.world?.id) this.#worlds.expect(world);
+  }
+
   async #fill(from, news) {
     const turn = ++this.#turn;
     const cards = await this.#worlds.list();
@@ -100,20 +97,12 @@ export class MenuPage {
   /** Puts the cards' pictures side by side. Resolves to which of them have one, by bits. */
   async #draw(cards) {
     if (!cards.some((w) => w.picture)) return 0;
-    this.#sheet ??= new OffscreenCanvas(WIDE * ACROSS, TALL * SHOWN / ACROSS).getContext('2d', { willReadFrequently: true });
-    const sheet = this.#sheet;
+    this.#sheet ??= sheetOf(WIDE * ACROSS, TALL * SHOWN / ACROSS);
     let drawn = 0;
     await Promise.all(cards.map(async ({ picture }, i) => {
       if (!picture) return;
       try {
-        const image = await createImageBitmap(bytesOf(picture), { resizeWidth: WIDE, resizeHeight: TALL, resizeQuality: 'medium' });
-        const x = i % ACROSS * WIDE, y = Math.floor(i / ACROSS) * TALL;
-        sheet.drawImage(image, x, y);
-        image.close();
-        const pixels = sheet.getImageData(x, y, WIDE, TALL);
-        const { data } = pixels;
-        for (let k = 0; k < data.length; k++) if (k % 4 !== 3) data[k] = straight[data[k]];
-        sheet.putImageData(pixels, x, y);
+        await draw(this.#sheet, picture, i % ACROSS * WIDE, Math.floor(i / ACROSS) * TALL, WIDE, TALL);
         drawn |= 1 << i;
       } catch { /* A card without a picture is still a card. */ }
     }));

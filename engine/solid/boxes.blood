@@ -1,0 +1,166 @@
+/// A few boxes for the shape of something: the surface is laid into a coarse grid, and cells that are
+/// next to each other become one box. So a table keeps the room between its legs.
+namespace bxr.solid
+
+/// The finest grid, in cells along the longest side.
+const FINEST: u64 = 8
+
+struct Grid {
+    n: [u64; 3]
+    low: math.Vec3
+    cell: f32
+    full: Vec<bool>
+    /// The part of each cell that the shape reaches.
+    from: Vec<math.Vec3>
+    to: Vec<math.Vec3>
+}
+
+struct Skin { at: Vec<math.Vec3>, faces: Vec<u32>, low: math.Vec3, high: math.Vec3 }
+
+/// Boxes round `root` and all that hangs on it, in metres from its middle. `most` is how many there may be.
+/// `filled` closes what is hollow, for something that is carried; a house that stands keeps its rooms.
+pub fn boxes(w: bxr.World, root: bxr.Entity, filled: bool, most: u64) -> Vec<bxr.phys.Piece> {
+    let skin = skin_of(w, root)
+    let out: Vec<bxr.phys.Piece> = []
+    if skin.faces.is_empty() { return out }
+    let n = FINEST
+    while n > 0 {
+        let g = lay(skin, n)
+        if filled { fill(mut g) }
+        merge(mut g, mut out)
+        if out.len() <= most || n == 1 { break }
+        n -= 1
+    }
+    out
+}
+
+/// Every triangle that is drawn of it, turned and sized as it is, with the root's own place left out.
+priv fn skin_of(w: bxr.World, root: bxr.Entity) -> Skin {
+    let s = Skin { at: [], faces: [], low: math.Vec3.splat(1.0e9), high: math.Vec3.splat(-1.0e9) }
+    let info: [u32; 8] = [0u32; 8]
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let up: Vec<bxr.Entity> = []
+        if !under(w, root, e, mut up) { continue }
+        w.mesh_info(w.mesh_of(e).raw, mut info)
+        if info[1] == 0 { continue }
+        let verts: Vec<f32> = Vec.filled(info[0].to_u64() * bxr.abi.VERTEX_STRIDE, 0.0)
+        let faces: Vec<u32> = Vec.filled(info[1].to_u64(), 0)
+        w.copy_mesh(w.mesh_of(e).raw, mut verts, mut faces)
+        let first = s.at.len()
+        let high: f32 = -1.0e9
+        for v in 0..info[0].to_u64() {
+            let k = v * bxr.abi.VERTEX_STRIDE
+            let p = math.Vec3.new(verts[k], verts[k + 1], verts[k + 2])
+            for a in up { p = w.scale(a).mul(p); if a != root { p = w.pos(a).add(w.rot(a).mul_vec3(p)) } }
+            high = std.f32.max(high, p.y)
+            s.at.push(p)
+        }
+        // The soft shadow that a model brings along is no part of it.
+        if high < 0.03 && (w.material_at(w.material_of(e)).flags & bxr.abi.MATF_BLEND) != 0 { s.at.truncate(first); continue }
+        for f in faces { s.faces.push(first.to_u32() + f) }
+    }
+    for p in s.at { s.low = s.low.min(p); s.high = s.high.max(p) }
+    s
+}
+
+/// Whether `e` is the root or hangs on it and shows, and what is between them, from `e` up.
+priv fn under(w: bxr.World, root: bxr.Entity, e: bxr.Entity, mut up: Vec<bxr.Entity>) -> bool {
+    let at = e
+    for _ in 0..12u64 {
+        if !w.shown(at) { return false }
+        up.push(at)
+        if at == root { return true }
+        let .Some(p) = w.parent_of(at) else { return false }
+        at = p
+    }
+    false
+}
+
+priv fn lay(s: Skin, fine: u64) -> Grid {
+    let size = s.high.sub(s.low)
+    let cell = std.f32.max(std.f32.max(size.x, std.f32.max(size.y, size.z)) / fine.to_f32(), 0.0001)
+    let n: [u64; 3] = [cells(size.x, cell, fine), cells(size.y, cell, fine), cells(size.z, cell, fine)]
+    let all = n[0] * n[1] * n[2]
+    let g = Grid { n, low: s.low, cell, full: Vec.filled(all, false), from: Vec.filled(all, math.Vec3.splat(1.0e9)), to: Vec.filled(all, math.Vec3.splat(-1.0e9)) }
+    for f in 0..s.faces.len() / 3 {
+        let a = s.at[s.faces[f * 3].to_u64()]
+        let b = s.at[s.faces[f * 3 + 1].to_u64()]
+        let c = s.at[s.faces[f * 3 + 2].to_u64()]
+        // Points close enough together that no cell in between is missed.
+        let longest = std.f32.max(a.distance(b), std.f32.max(b.distance(c), c.distance(a)))
+        let k = std.num.clamp(std.f32.ceil(longest / (cell * 0.5)).to_u64(), 1, 64)
+        for i in 0..k + 1 {
+            for j in 0..k + 1 - i {
+                let u = i.to_f32() / k.to_f32()
+                let v = j.to_f32() / k.to_f32()
+                g.mark(a.scale(1.0 - u - v).add(b.scale(u)).add(c.scale(v)))
+            }
+        }
+    }
+    g
+}
+
+priv fn cells(size: f32, cell: f32, most: u64) -> u64 { std.num.clamp(std.f32.ceil(size / cell - 0.001).to_u64(), 1, most) }
+
+priv fn step_of(x: f32, cell: f32, n: u64) -> u64 { std.num.min(std.f32.max(x / cell, 0.0).to_u64(), n - 1) }
+
+priv fn Grid.at(g: Grid, x: u64, y: u64, z: u64) -> u64 { x + g.n[0] * (y + g.n[1] * z) }
+
+priv fn Grid.mark(mut g: Grid, p: math.Vec3) {
+    let d = p.sub(g.low)
+    let i = g.at(step_of(d.x, g.cell, g.n[0]), step_of(d.y, g.cell, g.n[1]), step_of(d.z, g.cell, g.n[2]))
+    g.full[i] = true
+    g.from[i] = g.from[i].min(p)
+    g.to[i] = g.to[i].max(p)
+}
+
+/// Fills every cell that can't be reached from outside.
+priv fn fill(mut g: Grid) {
+    let open: Vec<bool> = Vec.filled(g.full.len(), false)
+    let more = true
+    while more {
+        more = false
+        for z in 0..g.n[2] { for y in 0..g.n[1] { for x in 0..g.n[0] {
+            let i = g.at(x, y, z)
+            if g.full[i] || open[i] { continue }
+            let out = x == 0 || y == 0 || z == 0 || x + 1 == g.n[0] || y + 1 == g.n[1] || z + 1 == g.n[2]
+            if !out { out = open[g.at(x - 1, y, z)] || open[g.at(x + 1, y, z)] || open[g.at(x, y - 1, z)] || open[g.at(x, y + 1, z)] || open[g.at(x, y, z - 1)] || open[g.at(x, y, z + 1)] }
+            if out { open[i] = true; more = true }
+        } } }
+    }
+    for z in 0..g.n[2] { for y in 0..g.n[1] { for x in 0..g.n[0] {
+        let i = g.at(x, y, z)
+        if g.full[i] || open[i] { continue }
+        g.full[i] = true
+        g.from[i] = g.low.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).scale(g.cell))
+        g.to[i] = g.from[i].add(math.Vec3.splat(g.cell))
+    } } }
+}
+
+/// Takes the cells together into boxes, each as far as it goes.
+priv fn merge(mut g: Grid, mut out: Vec<bxr.phys.Piece>) {
+    out.clear()
+    for y in 0..g.n[1] { for z in 0..g.n[2] { for x in 0..g.n[0] {
+        if !g.full[g.at(x, y, z)] { continue }
+        let end: [u64; 3] = [x + 1, y + 1, z + 1]
+        while end[0] < g.n[0] && g.whole(x, end[0] + 1, y, end[1], z, end[2]) { end[0] += 1 }
+        while end[2] < g.n[2] && g.whole(x, end[0], y, end[1], z, end[2] + 1) { end[2] += 1 }
+        while end[1] < g.n[1] && g.whole(x, end[0], y, end[1] + 1, z, end[2]) { end[1] += 1 }
+        let low = math.Vec3.splat(1.0e9)
+        let high = math.Vec3.splat(-1.0e9)
+        for c in z..end[2] { for b in y..end[1] { for a in x..end[0] {
+            let i = g.at(a, b, c)
+            low = low.min(g.from[i])
+            high = high.max(g.to[i])
+            g.full[i] = false
+        } } }
+        let half = high.sub(low).scale(0.5).max(math.Vec3.splat(THIN))
+        out.push(bxr.phys.Piece { shape: .Box { half }, pos: low.add(high).scale(0.5) })
+    } } }
+}
+
+priv fn Grid.whole(g: Grid, x0: u64, x1: u64, y0: u64, y1: u64, z0: u64, z1: u64) -> bool {
+    for z in z0..z1 { for y in y0..y1 { for x in x0..x1 { if !g.full[g.at(x, y, z)] { return false } } } }
+    true
+}

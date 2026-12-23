@@ -24,8 +24,14 @@ const watch = ({ abi }) => {
     setTimeout(() => port2.postMessage(0), 1);
   };
   port2.postMessage(0);
-  window.go = async (path) => {
+  // `pointed` is how many milliseconds they point at the way there first.
+  window.go = async (path, pointed = 0) => {
     const { follow } = await import('/host/navigate.js');
+    if (pointed) {
+      app.expect(new URL(path, location.href));
+      await new Promise((done) => setTimeout(done, pointed));
+    }
+    const running = seen.frames.slice(-Math.max(1, Math.round(pointed / 12)));
     const from = performance.now();
     const was = app.x;
     seen.frames.length = seen.stalls.length = 0;
@@ -35,7 +41,9 @@ const watch = ({ abi }) => {
     const waits = until(() => app.wait?.up || app.x !== was).then(() => { feedback = seen.frames.filter((t) => t > from).length; });
     await going;
     await waits;
-    await until(() => app.x && app.x !== was && !app.wait?.up && app.x.out[abi.OUT_DRAWS] > 0);
+    await until(() => app.x && app.x !== was && !app.wait?.waits && app.x.out[abi.OUT_DRAWS] > 0);
+    const opens = performance.now();
+    await until(() => !app.wait?.up);
     const there = performance.now();
     // What a world puts off to its first moments counts too.
     await new Promise((done) => setTimeout(done, 1500));
@@ -43,14 +51,33 @@ const watch = ({ abi }) => {
     let gap = 0, at = 0;
     for (let i = 1; i < times.length; i++) if (times[i] - times[i - 1] > gap) { gap = times[i] - times[i - 1]; at = times[i - 1] - from; }
     const stall = seen.stalls.reduce((a, b) => (b[1] > a[1] ? b : a), [from, 0]);
-    return { gap: Math.round(gap), at: Math.round(at), stall: Math.round(stall[1]), took: Math.round(there - from), feedback, frames: seen.frames.length, ended: seen.ended };
+    const held = Math.max(0, ...running.slice(1).map((t, i) => t - running[i]));
+    return { ...(pointed && { before: Math.round(held) }), opens: Math.round(opens - from), gap: Math.round(gap), at: Math.round(at), stall: Math.round(stall[1]), took: Math.round(there - from), feedback, frames: seen.frames.length, ended: seen.ended };
   };
 };
 
-/** A headset in a world, ready to `go(path)`. `slow` makes the page's thread that many times slower. */
+/** Chrome slows the page's thread down but not a worker, so the worker is given this to do after its work. */
+const idle = (slow) => `
+  const until = performance.now() + (performance.now() - began) * ${slow - 1};
+  while (performance.now() < until);
+`;
+
+/**
+ * A headset in a world, ready to `go(path)`. `slow` makes the page's thread that many times slower, and the
+ * worker that sets worlds up. Downloads and compiling aren't slowed: Chrome does those elsewhere.
+ */
 export async function travelling(path, { slow = 1, renderer, ...options } = {}) {
   const it = await open(path, { headset: true, ...options });
   const { page } = it;
+  if (slow > 1) {
+    await page.route('**/host/start-worker.js', async (route) => {
+      const was = await (await route.fetch()).text();
+      const body = was.replace('  const x = Experience.of(module);', '  const began = performance.now();\n  const x = Experience.of(module);')
+        .replace('  // Set up ahead of time', `${idle(slow)}  // Set up ahead of time`);
+      if (!body.includes('while (perf')) throw new Error('The worker could not be slowed down.');
+      await route.fulfill({ body, contentType: 'text/javascript' });
+    });
+  }
   await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
   await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => document.querySelector('blood-xr').app?.session && document.querySelector('blood-xr').app.menu);
@@ -58,6 +85,6 @@ export async function travelling(path, { slow = 1, renderer, ...options } = {}) 
   const cdp = await page.context().newCDPSession(page);
   it.slow = (rate) => cdp.send('Emulation.setCPUThrottlingRate', { rate });
   await it.slow(slow);
-  it.go = (to) => page.evaluate((p) => go(p), to);
+  it.go = (to, pointed = 0) => page.evaluate(([p, ms]) => go(p, ms), [to, pointed]);
   return it;
 }

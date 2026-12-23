@@ -5,7 +5,14 @@ import * as abi from './abi.js';
 
 /** Seconds for the world to go dark, and for the next one to come out of it. */
 const DARKENS = 0.22;
-const CLEARS = 0.4;
+const CLEARS = 0.3;
+/** The same for a world that is there at once: a blink, to hide the change. */
+const BLINKS = 0.05;
+const OPENS = 0.12;
+/** Seconds of waiting after which there is more to see than the dark. The same as in engine/menu/wait.blood. */
+const NAMED_AFTER = 0.35;
+/** Seconds in which the room goes, before the dark does. */
+const GOES = 0.18;
 /** Characters to a line of what went wrong, as wide as the menu's page. */
 const LINE = 38;
 const LONGEST_NAME = 24;
@@ -31,7 +38,8 @@ export class Nowhere {
 }
 
 const capital = (words) => words.charAt(0).toUpperCase() + words.slice(1);
-const clip = (name) => (name.length > LONGEST_NAME ? `${name.slice(0, LONGEST_NAME - 1).trimEnd()}…` : name);
+/** `name`, if there is room for it. */
+export const clip = (name) => (name.length > LONGEST_NAME ? `${name.slice(0, LONGEST_NAME - 1).trimEnd()}…` : name);
 
 /** What to call the world at `url`, before its page has said. */
 export function nameOf(url) {
@@ -57,8 +65,10 @@ export class Wait {
   dark = 0;
   /** Whether there is a world to return to. */
   canReturn = true;
-  #have = 0; #of = 0; #age = 0; #rev = 0; #told = 0;
-  #words = { name: '', from: '', why: '' };
+  #have = 0; #of = 0; #age = 0; #rev = 0; #told = 0; #quick = false; #seen = false; #left = 0;
+  #words = { name: '', from: '', why: '', picture: '' };
+  /** The picture of the world on its way, if it has one: something a renderer takes as a texture. */
+  #picture = null;
   #covered = []; #answer = null;
 
   /** Somebody waits. */
@@ -68,15 +78,35 @@ export class Wait {
   /** Nothing of any world shows. */
   get covers() { return this.dark === 1; }
 
+  /** The name to show, once there is any use in making a picture of it, or an empty one. */
+  get title() { return this.waits && this.covers && this.#age > NAMED_AFTER * 0.7 ? this.#words.name : ''; }
+
+  /** Nothing shows but the dark, where a frame that comes late can't be told from the one before. */
+  get plain() { return this.covers && (this.#quick || this.#age < NAMED_AFTER); }
+
   /** Goes dark, on the way to `name` from `from`. It may be there already. */
   open(name, from) {
     if (!this.waits) this.#age = 0;
+    this.#quick = this.#seen = false;
     this.#settle(null);
-    this.#say({ name, from, why: '' });
+    this.#picture = null;
+    this.#say({ name, from, why: '', picture: '' });
     this.tell(abi.WAIT_FINDING);
   }
 
   called(name) { this.#say({ name }); }
+
+  /** Gives it a picture to show over the name. */
+  pictured(picture) { this.#picture = picture; }
+
+  /** The picture, once, when it is time to give it to the renderer. */
+  takePicture() {
+    const picture = this.title && this.#picture;
+    if (!picture) return null;
+    this.#picture = null;
+    this.#say({ picture: 'yes' });
+    return picture;
+  }
 
   /** What is going on: one of `WAIT_*`, and for a download how many bytes have come and will. */
   tell(phase, have = 0, of = 0) {
@@ -84,6 +114,21 @@ export class Wait {
     this.phase = phase;
     this.#have = have / 1e6;
     this.#of = of / 1e6;
+  }
+
+  /** The next world is there already, so it needn't get dark slowly. */
+  hurry() { this.#quick = this.#age < NAMED_AFTER; }
+
+  /**
+   * Puts out what shows in the dark, so that it isn't seen by the light of the world that comes. False while it
+   * is still going.
+   */
+  empty() {
+    if (this.#seen && this.phase !== abi.WAIT_OPENING) {
+      this.tell(abi.WAIT_OPENING);
+      this.#left = GOES;
+    }
+    return !this.#seen || this.#left <= 0;
   }
 
   /** Resolves once no world shows, or once nobody waits any more. */
@@ -129,8 +174,11 @@ export class Wait {
   step(dt) {
     if (!this.up) return;
     this.#age += dt;
+    this.#left -= dt;
+    // As engine/menu/wait.blood has it.
+    if (this.phase === abi.WAIT_SURFACES ? this.#age > NAMED_AFTER * 3 : this.#age > NAMED_AFTER) this.#seen = true;
     const { waits, dark } = this;
-    this.dark = waits ? Math.min(dark + dt / DARKENS, 1) : Math.max(dark - dt / CLEARS, 0);
+    this.dark = waits ? Math.min(dark + dt / (this.#quick ? BLINKS : DARKENS), 1) : Math.max(dark - dt / (this.#quick ? OPENS : CLEARS), 0);
     if (this.dark === 1 && this.#covered.length) this.#release();
   }
 
