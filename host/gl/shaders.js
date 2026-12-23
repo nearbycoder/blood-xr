@@ -1,6 +1,7 @@
 // GLSL for the WebGL2 renderer. A program is specialised by a small bit key, so a fragment never
 // branches on what its material is. `programSource(key)` turns a key into source.
 import * as abi from '../abi.js';
+import { BEAM_VERTEX, SURFACE_IN, SURFACE_OUT, isSurface, surfaceSource } from './surfaces.js';
 
 /** The low three bits of a key hold `SHADE_*`, or this for the sky. */
 export const SHADE_SKY = 5;
@@ -13,6 +14,11 @@ export const KEY_BLEND = 64;
 /** Fog thins a surface away instead of tinting it: for added light, and wherever the room shows. */
 export const KEY_DISSOLVE = 128;
 export const KEY_MULTIVIEW = 256;
+/** The rest of `SHADE_*`, for those past 7. */
+const KEY_SHADE_HIGH = 12288;
+const HIGH_SHIFT = 12;
+export const shadeKey = (shade) => (shade & KEY_SHADE) | ((shade >> 3) << HIGH_SHIFT);
+export const shadeOf = (key) => (key & KEY_SHADE) | (((key & KEY_SHADE_HIGH) >> HIGH_SHIFT) << 3);
 
 /** Uniform block binding points. */
 export const BLOCK_VIEWS = 0;
@@ -21,7 +27,7 @@ export const BLOCK_MATERIAL = 2;
 
 /** Floats per view: viewproj, eye, then the sky ray's origin, x and y steps in clip space. */
 export const VIEW_FLOATS = 32;
-export const ENV_FLOATS = 28;
+export const ENV_FLOATS = 100;
 
 // Both stages declare these, and block members must agree on precision to link.
 const BLOCKS = `
@@ -33,6 +39,9 @@ layout(std140) uniform Env {
   highp vec4 e_ground;
   highp vec4 e_above;      // average light from the upper half, for diffuse ambient
   highp vec4 e_below;
+  highp vec4 e_lamp;       // where, 1 / reach squared
+  highp vec4 e_lamp_color; // rgb, seconds
+  highp vec4 e_rooms[16];  // the middle of a room, then half its size
 };
 layout(std140) uniform Material {
   highp vec4 m_info;       // shade, flags, texture, roughness
@@ -64,11 +73,23 @@ out mediump vec3 v_normal;
 #ifdef NEEDS_UV
 out highp vec2 v_uv;
 #endif
+#ifdef SURFACE
+${SURFACE_OUT}
+${BEAM_VERTEX}
+#endif
 
 vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
 void main() {
   vec3 world = i_pos + turn(i_rot, a_pos * i_scale.xyz);
+#if SHADE == BEAM
+  world = beam(i_pos, turn(i_rot, vec3(0.0, 1.0, 0.0)), VIEW.eye.xyz, i_scale.xyz, a_uv);
+#endif
+#ifdef SURFACE
+  v_world = world;
+  v_local = a_pos;
+  v_param = i_scale.w;
+#endif
   gl_Position = VIEW.viewproj * vec4(world, 1.0);
   v_color = m_color * i_tint;
 #if SHADE == GLOW
@@ -84,7 +105,7 @@ void main() {
   vec3 n = a_normal.xyz * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
 #endif
-#if SHADE == TEXT
+#if SHADE == TEXT || SHADE == INLAY
   // Cells run left to right, then down; the quad's uv starts at its bottom left.
   int cell = int(i_scale.w + 0.5);
   v_uv = (vec2(cell & 15, cell >> 4) + vec2(a_uv.x, 1.0 - a_uv.y)) / 16.0;
@@ -126,8 +147,12 @@ in highp vec2 v_uv;
 #ifdef TEXTURED
 uniform mediump sampler2D u_texture;
 #endif
+#ifdef SURFACE
+${SURFACE_IN}
+#endif
 out vec4 color;
 ${SKY}
+/*SURFACE*/
 
 #if SHADE == LIT
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything stays inside
@@ -180,7 +205,25 @@ void main() {
 #endif
 #endif
 
-#if SHADE == TEXT
+#if SHADE == STONE
+#ifdef TEXTURED
+  c = stone(c, unfold_light(texture(u_texture, v_uv).rgb), n, v);
+#else
+  c = stone(c, mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) + e_sun_color.rgb * max(dot(n, e_sun.xyz), 0.0), n, v);
+#endif
+#elif SHADE == WATER
+  vec4 wet = water(v);
+  c = wet.rgb;
+  alpha *= wet.a;
+#elif SHADE == BEAM
+  c *= beam(dist);
+#elif SHADE == THIN
+  c = thin(c, n, v);
+#elif SHADE == INLAY
+  vec4 metal = inlay(c, n, v);
+  c = metal.rgb;
+  alpha *= metal.a;
+#elif SHADE == TEXT
   float edge = texture(u_texture, v_uv).r;
   float w = max(0.7 * fwidth(edge), 0.004);
   alpha *= smoothstep(0.5 - w, 0.5 + w, edge);
@@ -250,17 +293,17 @@ void main() {
 
 /** Clears bits that would compile to the same program. */
 export function normalizeKey(key) {
-  const shade = key & KEY_SHADE;
+  const shade = shadeOf(key);
   if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
-  if (shade !== abi.SHADE_LIT) key &= ~KEY_TWO_SIDED;
-  if (shade === abi.SHADE_TEXT) key |= KEY_TEXTURE | KEY_BLEND;
+  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN) key &= ~KEY_TWO_SIDED;
+  if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
   if (shade === abi.SHADE_GRID) key = (key & ~(KEY_TEXTURE | KEY_FOG)) | KEY_BLEND;
   if (!(key & KEY_FOG)) key &= ~KEY_DISSOLVE;
   return key;
 }
 
 export function programSource(key) {
-  const shade = key & KEY_SHADE;
+  const shade = shadeOf(key);
   const on = (bit) => (key & bit) !== 0;
   const multiview = on(KEY_MULTIVIEW);
   const head = ['#version 300 es'];
@@ -268,11 +311,15 @@ export function programSource(key) {
   const defines = [
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
+    `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
+    `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`,
   ];
-  const lit = shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW;
+  const surface = isSurface(abi, shade);
+  if (surface) defines.push('#define SURFACE');
+  const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_FOG)) defines.push('#define FOG');
@@ -285,6 +332,6 @@ export function programSource(key) {
   const sky = shade === SHADE_SKY;
   return {
     vertex: `${top}\nprecision highp float;\n${views}\n${VIEWS}\n${BLOCKS}\n${sky ? SKY_VERTEX : VERTEX}`,
-    fragment: `${top}\nprecision mediump float;\n${BLOCKS}\n${sky ? SKY_FRAGMENT : FRAGMENT}`,
+    fragment: `${top}\nprecision mediump float;\n${BLOCKS}\n${sky ? SKY_FRAGMENT : FRAGMENT.replace('/*SURFACE*/', surfaceSource(abi, shade))}`,
   };
 }

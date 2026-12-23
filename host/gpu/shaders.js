@@ -2,6 +2,8 @@
 // Positions are f32; colours and directions are f16 where the GPU has it, as `mediump` is in WebGL.
 // One module serves every pipeline: the overrides cut it down to one model.
 
+import { SURFACES } from './surfaces.js';
+
 const REAL = `
 alias real = f32;
 alias real3 = vec3f;
@@ -34,6 +36,11 @@ struct View {
   ray: vec4f,
   ray_x: vec4f,
   ray_y: vec4f,
+  // Where the moving lamp is, and 1 / its reach squared. Its colour, and the time in seconds.
+  lamp: vec4f,
+  lamp_color: vec4f,
+  // The middle of a room, then half its size.
+  rooms: array<vec4f, 16>,
 }
 struct Material {
   shade: f32,
@@ -69,6 +76,9 @@ struct Surface {
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) @interpolate(flat, either) color: vec4f,
+  @location(4) world: vec3f,
+  @location(5) local: vec3f,
+  @location(6) @interpolate(flat, either) param: f32,
 }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
@@ -78,7 +88,11 @@ fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz
   @location(3) at: vec3f, @location(4) tint: vec4f, @location(5) rotation: vec4f, @location(6) scale: vec4f,
 ) -> Surface {
   var out: Surface;
-  let world = at + turn(rotation, position * scale.xyz);
+  var world = at + turn(rotation, position * scale.xyz);
+  if (SHADE == BEAM) { world = beam_corner(at, turn(rotation, vec3f(0.0, 1.0, 0.0)), view.eye.xyz, scale.xyz, uv); }
+  out.world = world;
+  out.local = position;
+  out.param = scale.w;
   out.clip = view.view_proj * vec4f(world, 1.0);
   out.to_eye = view.eye.xyz - world;
   // Points the same way as normal / scale, and stays finite when an object is squashed flat.
@@ -88,7 +102,7 @@ fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz
   out.color = material.color * tint;
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
-  if (SHADE == TEXT) {
+  if (SHADE == TEXT || SHADE == INLAY) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
     let cell = u32(scale.w + 0.5);
     out.uv = (vec2f(f32(cell & 15u), f32(cell >> 4u)) + vec2f(uv.x, 1.0 - uv.y)) / 16.0;
@@ -162,7 +176,27 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
   var c = real3(in.color.rgb);
   var alpha = real(in.color.a);
 
-  if (SHADE == TEXT) {
+  if (SHADE >= STONE) {
+    let nf = vec3f(n);
+    let vf = vec3f(v);
+    if (SHADE == STONE) {
+      var light = mix(view.below.rgb, view.above.rgb, nf.y * 0.5 + 0.5) + view.sun_color * max(dot(nf, view.to_sun), 0.0);
+      if (TEXTURED) { light = unfold_light(textureSample(tex, tex_sampler, in.uv).rgb); }
+      c = real3(stone(in.color.rgb, light, in.local, in.world, in.param, nf, vf));
+    } else if (SHADE == WATER) {
+      let wet = water(in.uv, in.world, in.param, vf);
+      c = real3(wet.rgb);
+      alpha *= real(wet.a);
+    } else if (SHADE == BEAM) {
+      c *= real(beam(in.uv, in.world, in.param, away));
+    } else if (SHADE == THIN) {
+      c = real3(thin(in.color.rgb, in.local, in.world, in.param, nf, vf));
+    } else if (SHADE == INLAY) {
+      let metal = inlay(in.color.rgb, in.uv, in.world, nf, vf);
+      c = real3(metal.rgb);
+      alpha *= real(metal.a);
+    }
+  } else if (SHADE == TEXT) {
     let edge = textureSample(tex, tex_sampler, in.uv).r;
     let w = max(0.7 * fwidth(edge), 0.004);
     alpha *= real(smoothstep(0.5 - w, 0.5 + w, edge));
@@ -188,7 +222,7 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
   if (SHADE == LIT) { c = lit(c, n, v); }
   if (SHADE == GLOW) {
     c *= 0.45 + real(material.params.x) * pow(1.0 - saturate(dot(n, v)), real(material.params.y));
-  } else {
+  } else if (SHADE < STONE) {
     c += real3(material.emissive);
   }
 
@@ -218,7 +252,7 @@ struct SkyRay { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
 `;
 
 export function sceneShader(f16) {
-  return (f16 ? REAL_F16 : REAL) + BODY;
+  return (f16 ? REAL_F16 : REAL) + BODY + SURFACES;
 }
 
 /** Draws one mip level from the level above it. */
