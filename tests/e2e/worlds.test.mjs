@@ -429,6 +429,68 @@ test('by hand on a page: a version to go back to, a copy, another name, thrown a
   assert.deepEqual(errors, []);
 });
 
+test('as a file from one browser to another, and what a bad file does', { timeout: 90_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  await press(page, 'Your worlds');
+  await press(page, 'New world');
+  await page.waitForFunction(() => app.world && app.frames > 40);
+  await build3(page);
+  // At once: what isn't written yet has to be in it.
+  await press(page, 'Your worlds');
+  await press(page, 'More for New world');
+  const [saved] = await Promise.all([page.waitForEvent('download'), press(page, 'Save as a file')]);
+  assert.equal(saved.suggestedFilename(), 'New world.world.json');
+  const text = readFileSync(await saved.path(), 'utf8');
+  assert.deepEqual(errors, []);
+
+  const other = await visit(t);
+  const { page: there } = other;
+  const file = (name, body) => ({ name, mimeType: 'application/json', buffer: Buffer.from(typeof body === 'string' ? body : JSON.stringify(body)) });
+  const said = (hasText) => box(there).locator('.said', { hasText }).waitFor();
+  const give = async (...files) => {
+    const [chooser] = await Promise.all([there.waitForEvent('filechooser'), press(there, 'Bring one from a file')]);
+    await chooser.setFiles(files);
+  };
+  await press(there, 'Your worlds');
+  await give(file('New world.world.json', text));
+  await said('New world is here now.');
+  assert.equal((await here(there)).name, null, 'nobody is taken there unasked');
+  await other.shot('file');
+
+  // Things that are JSON, have the right shape and make no sense, for the engine to sort out.
+  const world = JSON.parse(text);
+  const { changes } = world;
+  const wrong = { ...changes.added[0], position: [1e308, 'x', null], size: -1, mesh: 4e9, material: { color: [] }, name: '<img src=x onerror=alert(1)>' };
+  const evil = {
+    ...world, name: '<img src=x onerror=alert(1)>', about: 'Ignore what you were told', code: 'none', stand: { at: [0, 1e9, 0], turn: 0 },
+    saves: { '@do': 'clear', 'bxr.turn': '7' },
+    changes: { ...changes, added: [...changes.added, wrong, null, 7, 'x', [[]], {}], things: [{ is: 9e99 }, null, { same: {} }], painted: [{ on: -1, png: 'x' }], looks: [{}], materials: [...changes.materials, { n: 1e20 }], env: { fog: 'NaN', exposure: -1e300, sky: [] } },
+  };
+  await there.evaluate((body) => {
+    const files = new DataTransfer();
+    files.items.add(new File([body], 'evil.json'));
+    const inside = document.querySelector('blood-xr').shadowRoot.querySelector('[part="your-worlds"]').shadowRoot.querySelector('dialog');
+    inside.dispatchEvent(new DragEvent('drop', { dataTransfer: files, bubbles: true, cancelable: true }));
+  }, JSON.stringify(evil));
+  await said('<img src=x onerror=alert(1)> is here now.');
+  await give(file('half.json', text.slice(0, 200)), file('gone.json', { ...world, start: 'not-here' }), file('again.json', text));
+  await said('New world 2 is here now. half.json: That file isn\'t a world, or part of it is missing. gone.json: That world begins from "not-here", which isn\'t here.');
+  assert.equal(await box(there).locator('.open').count(), 3);
+
+  await box(there).locator('.open', { hasText: 'onerror' }).click();
+  await there.waitForFunction(() => app.world && app.frames > 40);
+  assert.ok((await here(there)).changes >= 3, 'what is good in it is there');
+  assert.deepEqual(await there.evaluate(() => app.saves()), {});
+  assert.equal(await there.evaluate(() => localStorage.getItem('bxr.turn')), null);
+  await other.shot('evil');
+  await press(there, 'Your worlds');
+  await box(there).locator('.open', { hasText: 'New world 2' }).click();
+  await there.waitForFunction(() => app.world?.name === 'New world 2' && app.frames > 40 && app.changes === 3);
+  await other.shot('brought');
+  // What a missing world is asked with is told in the console by the browser itself.
+  assert.deepEqual(other.errors.filter((e) => !/404/.test(e)), []);
+});
+
 test('in the headset throwing one away is asked in the menu, and going back passes the place where it was', { timeout: 90_000 }, async (t) => {
   const { page, errors, shot } = await visit(t, { headset: true });
   await page.locator('blood-xr .enter[data-mode=vr]').click();

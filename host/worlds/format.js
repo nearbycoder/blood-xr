@@ -9,13 +9,17 @@ export const MOST = { name: 60, about: 300, changes: 8e6, saves: 2e6, picture: 2
 /** The world to begin from when nobody says. */
 export const BLANK = 'blank';
 
-/** Why something can't be a world, in words for the person. */
 /** Milliseconds that a question to the person waits. An agent that wanted it asked can't wait for ever. */
 export const PATIENCE = 45_000;
 
+/** Why something can't be a world, in words for the person. */
 export class WorldFault extends Error {}
 
 const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+// Under these the page itself has a word with a world, and `bxr.` is what the engine keeps about the person
+// for every world. No world has them among its own, so one that does would be giving orders.
+const NOT_ITS_OWN = ['@keep', '@do', '@worlds'];
+const itsOwn = (key) => key !== '' && key.length <= 200 && !key.startsWith('bxr.') && !NOT_ITS_OWN.includes(key);
 const LISTS = ['things', 'added', 'painted', 'materials', 'looks'];
 
 /** One line of text that shows what it says: no control characters, none that turn text around. */
@@ -46,7 +50,7 @@ export function read(value) {
   const time = (t) => (Number.isFinite(t) && t > 0 && t < 8.6e15 ? t : Date.now());
   const saves = {};
   if (plain(value.saves)) {
-    for (const [key, text] of Object.entries(value.saves)) if (key && key.length <= 200 && typeof text === 'string') saves[key] = text;
+    for (const [key, text] of Object.entries(value.saves)) if (itsOwn(key) && typeof text === 'string') saves[key] = text;
   }
   const at = value.stand?.at;
   const stand = Array.isArray(at) && at.length === 3 && [...at, value.stand.turn].every((n) => Number.isFinite(n) && Math.abs(n) < 1e5)

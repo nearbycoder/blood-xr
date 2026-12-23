@@ -177,6 +177,18 @@ test('somebody\'s own worlds: begun on the page, and there with a picture when t
   await card.click();
   await running();
   assert.equal(p.url(), made);
+  // Somebody else's, from a file, beside it.
+  const file = await p.evaluate(async () => (await document.querySelector('blood-xr').app.worlds()).toFile('<img src=x onerror=alert(1)>'));
+  await p.goto(new URL('../', made).href);
+  await settled(p);
+  await card.waitFor();
+  const [chooser] = await Promise.all([p.waitForEvent('filechooser'), p.locator('#yours').getByRole('button', { name: 'Bring one from a file' }).click()]);
+  await chooser.setFiles({ name: file.name, mimeType: 'application/json', buffer: Buffer.from(file.text) });
+  await p.locator('#yours [data-said]', { hasText: 'is here now.' }).waitFor();
+  assert.equal(await card.count(), 2);
+  await p.locator('#yours .act').evaluate((e) => e.scrollIntoView({ block: 'center' }));
+  await p.waitForTimeout(800);
+  await p.screenshot({ path: 'dist/shots/site-yours-file.png' });
   assert.deepEqual(errors, []);
 });
 

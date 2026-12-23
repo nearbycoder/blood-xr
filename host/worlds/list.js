@@ -1,6 +1,7 @@
 // "Your worlds" on a page: making one, keeping the one that is open, going to another or to how one was
 // before, and copying, naming and throwing them away. Names and
 // descriptions may be somebody else's words, so they are only ever set as text.
+import { chooser, download } from './file.js';
 import { MOST, PATIENCE, ago } from './format.js';
 
 const STYLE = `
@@ -35,6 +36,7 @@ li { position: relative; }
 .more { position: absolute; top: 8px; right: 8px; width: 44px; padding: 0; background: #1c0507d9; }
 .act { display: grid; gap: 8px; margin-top: 8px; }
 .act form { margin: 0; }
+.bring { margin-top: 16px; }
 details { margin-top: 20px; }
 summary { min-height: 44px; display: flex; align-items: center; gap: 10px; cursor: pointer; font-weight: 600; border-radius: 10px; }
 summary::before { content: '+'; width: 1em; text-align: center; color: #ff8a85; font-size: 20px; }
@@ -83,8 +85,10 @@ export class List {
     const thrown = make('details', {}, make('summary', { textContent: 'Thrown away' }), make('p', { textContent: 'These can be brought back for 30 days.' }), back);
     const close = make('button', { type: 'button', textContent: 'Close', onclick: () => this.#dialog.close() });
     const fresh = make('button', { type: 'button', className: 'main', textContent: 'New world', onclick: () => this.#act(() => worlds.make()) });
+    const bring = make('button', { type: 'button', className: 'bring', textContent: 'Bring one from a file' });
     const title = make('h2', { textContent: 'Your worlds', id: 'title' });
-    this.#dialog = make('dialog', {}, make('header', {}, title, fresh, close), form, said, list, earlier, thrown);
+    this.#dialog = make('dialog', {}, make('header', {}, title, fresh, close), form, said, list, bring, earlier, thrown);
+    chooser(bring, this.#dialog, (files) => this.#act(async () => ({ say: await worlds.fromFiles(files) }), '', true));
     this.#dialog.setAttribute('aria-labelledby', 'title');
     this.#dialog.addEventListener('close', () => {
       // Whoever came from a link on the page is back on that link, and stays there.
@@ -202,6 +206,11 @@ export class List {
     const act = make('div', { className: 'act', hidden: true },
       make('form', { onsubmit: (e) => { e.preventDefault(); this.#act(() => worlds.rename(id, name.value), 'Renamed.', true); } }, name, make('button', { textContent: 'Rename' })),
       make('button', { type: 'button', textContent: 'Make a copy', onclick: () => this.#act(async () => ({ say: `Copied to ${(await worlds.copy(id)).name}.` }), '', true) }),
+      make('button', { type: 'button', textContent: 'Save as a file', onclick: () => this.#act(async () => {
+        const file = await worlds.toFile(id);
+        download(file.name, file.text);
+        return { say: `${file.name} is where your downloads are.` };
+      }, '', true) }),
       make('button', { type: 'button', textContent: 'Throw away', onclick: () => this.#act(async () => {
         const open = worlds.app.world?.id === id;
         const gone = await worlds.remove(id, this.#canvas);

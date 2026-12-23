@@ -13,6 +13,8 @@ Anyone can begin a new world, or keep any world as one of theirs, and build in i
 | Keep a version to go back to | **Earlier versions**, a name, **Keep this version** | "I'll want this back if the storm looks bad" |
 | Go back to it | **Earlier versions**, then **Go back** | "Go back to how it was before the storm" |
 | Copy, rename or throw away | **⋯** on its picture | "Call it Race", "Throw away the old harbour" |
+| Save as a file, to move or give away | **⋯** on its picture, then **Save as a file** | By hand only |
+| Take such a file in | **Bring one from a file**, or drop it on the list | By hand only |
 | See which there are | **Your worlds** | "What worlds do I have?" |
 
 **Your worlds** is in these places:
@@ -36,6 +38,15 @@ The headset stays on from one world to the next, and a talk with an agent goes o
 - **An agent can't throw one away.** It can only have the question put to you, by the page or by the headset's menu, whatever you let it do without asking. No answer in 45 seconds means no.
 
 In a headset the menu lists, opens, begins and saves. For the rest there, ask an agent.
+
+## As a file
+
+**Save as a file** puts one world, for example `Harbour.world.json`, where your downloads go. **Bring one from a file**, in **Your worlds** and on the site's Worlds page, takes in one or several.
+
+- **It is a world of its own there**, beside what you have. A name that is taken gets a number, and nothing is replaced.
+- **In the file:** everything under [What a world is](#what-a-world-is) but the id and dates. That includes the picture and what the world saved for itself, such as scores. Earlier versions stay behind.
+- **The world it begins from isn't in it.** If the other site doesn't have that one, it says so and takes nothing in.
+- **A file from somebody else is only data.** It is checked like everything else here, nothing in it is run, and you aren't taken to it until you press its picture. It can't change your settings or your other worlds.
 
 ## Where they are kept
 
@@ -64,7 +75,7 @@ Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
 
 `changes` is a state, not a list of steps, so opening a world doesn't depend on the order or timing of what was done in it.
 
-**Nothing in it is ever run.** Text is shown as text, and an agent gets it marked as coming from the world. Whatever doesn't belong is left out when it is read, and the engine checks each change again.
+**Nothing in it is ever run.** Text is shown as text, and an agent gets it marked as coming from the world. Whatever doesn't belong is left out when it is read, also saved values under names that the page or the engine uses itself, and the engine checks each change again.
 
 ## For your own page
 
@@ -79,6 +90,8 @@ await worlds.copy('Harbour', 'Harbour in winter');
 await worlds.rename('Harbour', 'Port');
 await worlds.remove('Port');              // asks the person, null if they don't say yes
 await worlds.restore('Port');
+const { name, text } = await worlds.toFile('Harbour');   // Harbour.world.json
+await worlds.fromFiles(input.files);      // a sentence: which came in, and what was wrong with others
 await worlds.list();                      // [{ id, name, about, start, made, changed, picture }]
 app.world;                                // the open one, or null
 app.showWorlds();                         // the list: on the page, or in the headset's menu

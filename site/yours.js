@@ -2,12 +2,14 @@
 // page is the same for everybody until this has looked. Names and descriptions may be somebody else's
 // words, so they are only ever set as text.
 import { BLANK, ago, begin, isId, isStart } from '../host/worlds/format.js';
+import { bring, chooser } from '../host/worlds/file.js';
 import { Shelf } from '../host/worlds/shelf.js';
 
 const part = document.getElementById('yours');
 const list = part.querySelector('.kept');
 const said = part.querySelector('[data-said]');
 const fresh = part.querySelector('[data-new]');
+const other = part.querySelector('[data-bring]');
 const shelf = new Shelf();
 
 const make = (tag, props = {}, ...children) => {
@@ -42,21 +44,31 @@ async function show() {
   dispatchEvent(new Event('swap'));
 }
 
-fresh.addEventListener('click', async () => {
-  fresh.disabled = true;
+async function keep(world) {
+  if (!shelf.lasting) throw new Error('nothing lasts');
+  // From here on there is something to lose, and a browser that runs out of room may clear it unasked.
+  navigator.storage?.persist?.().catch(() => {});
+  await shelf.put(world);
+}
+
+/** Does what a button says. `run` may give back a sentence to say. */
+async function act(run) {
+  fresh.disabled = other.disabled = true;
   said.textContent = '';
-  try {
-    const world = begin({ name: await shelf.freeName('New world'), named: false, start: BLANK });
-    if (!shelf.lasting) throw new Error('nothing lasts');
-    // From here on there is something to lose, and a browser that runs out of room may clear it unasked.
-    navigator.storage?.persist?.().catch(() => {});
-    await shelf.put(world);
-    location.assign(at(world));
-  } catch (error) {
+  try { said.textContent = await run() ?? ''; } catch (error) {
     console.warn('[blood-xr]', error);
-    said.textContent = shelf.lasting ? 'This browser has no room left for another world.' : 'This browser isn’t letting the page keep anything, so a world can’t be started from here.';
-  } finally { fresh.disabled = false; }
-});
+    said.textContent = shelf.lasting ? 'This browser has no room left for another world.' : 'This browser isn’t letting the page keep anything, so a world can’t be kept here.';
+  } finally { fresh.disabled = other.disabled = false; }
+}
+
+fresh.addEventListener('click', () => act(async () => {
+  const world = begin({ name: await shelf.freeName('New world'), named: false, start: BLANK });
+  await keep(world);
+  location.assign(at(world));
+}));
+chooser(other, part, (files) => act(async () => {
+  try { return await bring(files, { shelf, worldsAt: new URL('../demos/', import.meta.url), keep }); } finally { look(); }
+}));
 
 const look = () => show().catch((error) => console.warn('[blood-xr]', error));
 // Coming back to this page, or to its tab, after building something.

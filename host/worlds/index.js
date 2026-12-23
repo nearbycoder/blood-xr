@@ -6,6 +6,7 @@
 import { ExperienceError } from '../core.js';
 import { homeOf, nowAt, settle, startOf, worldsAt } from '../navigate.js';
 import { BLANK, MOST, WorldFault, ago, alike, asOf, begin, card, empty, isStart, line, newId, read, versionOf } from './format.js';
+import { bring, fileName, pack } from './file.js';
 import { Shelf } from './shelf.js';
 
 /** Milliseconds after a change before it is written, so that a hundred at once are written once. */
@@ -398,6 +399,17 @@ export class Worlds {
     await this.#keep(world);
     return card(world);
   }
+
+  /** One of them as a file, to be kept or given away: `{ name, text }`. Without its versions. */
+  async toFile(which) {
+    const { id } = await this.find(which);
+    if (this.app.world?.id === id) await this.#settled(this.app.world);
+    const world = await this.shelf.get(id);
+    return { name: fileName(world.name), text: pack(world) };
+  }
+
+  /** Puts the worlds in some files on the shelf. Resolves to a sentence that says which, and what was wrong with others. */
+  fromFiles(files) { return bring(files, { shelf: this.shelf, worldsAt, keep: (world) => this.#keep(world) }); }
 
   async rename(which, name) {
     const found = await this.find(which);

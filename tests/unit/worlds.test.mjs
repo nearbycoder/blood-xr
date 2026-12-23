@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MOST, VERSION, WorldFault, asOf, begin, card, empty, isId, line, read, thinned, versionOf } from '../../host/worlds/format.js';
+import { bring, fileName, pack, unpack } from '../../host/worlds/file.js';
 import { MenuPage } from '../../host/worlds/menu.js';
 import { Shelf } from '../../host/worlds/shelf.js';
 
@@ -51,6 +52,52 @@ test('saved text named like a part of every object is only text', () => {
   assert.equal({}.x, undefined);
   assert.equal(Object.getPrototypeOf(world.saves), Object.prototype);
   assert.equal(world.saves.constructor, 'y');
+});
+
+test('as a file and back it is the same world, but a new one', () => {
+  const world = full();
+  const back = unpack(pack(world));
+  assert.notEqual(back.id, world.id);
+  for (const part of ['name', 'about', 'start', 'stand', 'changes', 'code', 'saves', 'picture']) assert.deepEqual(back[part], world[part], part);
+  assert.ok(!pack(world).includes(world.id));
+  assert.equal(fileName('Harbour'), 'Harbour.world.json');
+  assert.equal(fileName('../a\\b: "c"?\u202E'), 'a b c.world.json');
+  assert.equal(fileName('...'), 'World.world.json');
+});
+
+test('a file that is broken, too new or meant to do harm', () => {
+  const file = (more) => JSON.stringify({ ...JSON.parse(pack(full())), ...more });
+  const text = pack(full());
+  for (const bad of ['', 'x', 'null', '7', '[]', '{}', text.slice(0, -9), JSON.stringify(full()), file({ kind: 'other' }), file({ start: '../../evil' }), file({ changes: { added: 'all' } })]) {
+    assert.throws(() => unpack(bad), WorldFault, bad.slice(0, 60));
+  }
+  assert.throws(() => unpack(file({ v: VERSION + 1 })), /newer version/);
+  // Deep enough to end whatever reads it by calling itself.
+  for (const deep of [100, 200_000]) assert.throws(() => unpack(file({}).replace('0.5', '['.repeat(deep) + ']'.repeat(deep))), WorldFault);
+  // It can't choose its id and so take the place of another, nor give orders to the page or the engine.
+  const got = unpack(file({ id: 'aaaaaaaaaaaa', changed: 8e15, saves: { score: '1', '@playground': '{}', '@do': 'clear', '@keep': 'now', '@worlds': 'open', 'bxr.turn': '9' } }));
+  assert.notEqual(got.id, 'aaaaaaaaaaaa');
+  assert.ok(got.changed <= Date.now());
+  assert.deepEqual(got.saves, { score: '1', '@playground': '{}' });
+});
+
+test('several files at once: the good ones come in under free names, and the others are named', async (t) => {
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (url) => { asked.push(url.href); return { status: url.href.includes('gone') ? 404 : 200 }; });
+  const kept = [];
+  const shelf = { freeName: async (name) => (kept.some((w) => w.name === name) ? `${name} 2` : name) };
+  const to = { shelf, worldsAt: new URL('https://a.example/demos/'), keep: async (world) => { if (kept.length === 2) throw new Error('full'); kept.push(world); } };
+  const file = (name, text) => new File([text], name);
+  const good = pack(full()), gone = pack({ ...full(), start: 'gone' });
+  assert.equal(await bring([file('gone.json', gone)], to), 'That world begins from "gone", which isn\'t here.');
+  assert.equal(await bring([file('a.json', good), file('b.json', 'x'), file('c.json', good), file('d.json', good)], to),
+    'Harbour and Harbour 2 are here now. b.json: That file isn\'t a world, or part of it is missing. There was no room for Harbour.');
+  assert.deepEqual([...new Set(asked)], ['https://a.example/demos/gone/', 'https://a.example/demos/blank/']);
+  await assert.rejects(bring([file('d.json', good)], to), /full/);
+  assert.match(await bring([{ size: 1e9, name: 'big' }], to), /too big/);
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('offline'); });
+  kept.length = 0;
+  assert.equal(await bring([file('gone.json', gone)], to), 'Harbour is here now.');
 });
 
 test('small things', () => {

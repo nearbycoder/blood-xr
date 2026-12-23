@@ -75,6 +75,7 @@ const WORLDS_HELP = `Worlds of the person's own. Each starts from another world 
 - open: goes to "world", by name
 - copy, rename: "world", or the open one, to "name". Copying doesn't go there
 - delete: "world", or the open one. They are asked on their own device whatever is approved, so don't ask as well. restore: brings "world" back
+- To move one to another device or give it to somebody, they save it as a file themselves: on a page, Your worlds, then the ⋯ on its picture. The same list takes such a file in
 - list: all of them, versions of the open one, and what was thrown away
 The headset stays on and this conversation goes on in the other world; what you knew of the last one is gone.`;
 
