@@ -1,0 +1,205 @@
+/// One part of a thing, as the blueprint says it, with everything filled in.
+namespace bxr.craft
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Only a shape.
+    Plain
+    Wheel, Track, Rotor, Prop, Wing, Jet, Gun, Seat, Lamp, Rope, Magnet, Leg, Lever
+}
+
+@derive(Copy, Eq)
+pub enum Form {
+    Box, Rod, Capsule, Ball, Cone, Wedge, Torus
+    /// Cross-sections along the length, skinned smoothly.
+    Hull
+    /// A profile turned about its upright axis.
+    Turned
+    /// A side view, cut out of a slab.
+    Cut
+    /// A round pipe along a path.
+    Tube
+}
+
+@derive(Copy, Eq)
+pub enum Joint {
+    /// Part of the body it is on.
+    Welded
+    Hinge, Slide, Swivel, Spin
+    /// A body of its own, tied to nothing.
+    Loose
+}
+
+pub const NOWHERE: u64 = 0xffff_ffff
+
+pub struct Part {
+    pub name: str = ""
+    pub kind: Kind = Kind.Plain
+    pub form: Form = Form.Box
+    /// Outside size. For a rod: twice its radius, its length, twice its radius.
+    pub size: math.Vec3 = math.Vec3 { x: 0.3, y: 0.3, z: 0.3 }
+    /// Where a cone is cut off, as a share of its foot.
+    pub taper: f32 = 0.0
+    /// The numbers of a custom shape, in rows of `wide`.
+    pub rows: Vec<f32> = []
+    pub wide: u64 = 0
+    /// How round its edges are, in metres, or for a hull from 0 for a box to 1 for an ellipse.
+    pub round: f32 = -1.0
+    /// Its place in the thing's own frame.
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    /// The part it sits on, or `NOWHERE` for the thing itself.
+    pub on: u64 = 0xffff_ffff
+    pub joint: Joint = Joint.Welded
+    /// The joint's axis and pivot, in the thing's frame.
+    pub axis: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub pivot: math.Vec3 = math.Vec3.ZERO
+    /// Radians or metres. No limits when `low > high`.
+    pub low: f32 = 1.0
+    pub high: f32 = -1.0
+    pub spring: f32 = 0.0
+    pub strength: f32 = 0.0
+    /// Newton metres or newtons of its motor; 0 finds what the load needs.
+    pub force: f32 = 0.0
+    /// Fastest the motor moves it: radians or metres a second.
+    pub quick: f32 = 0.0
+    pub look: LookOf = LookOf {}
+    /// Set where the blueprint said a look, so that working parts may choose their own.
+    pub looked: bool = false
+    /// Kilograms, or 0 to find it from the size and the look.
+    pub mass: f32 = 0.0
+    pub ghost: bool = false
+    /// 1 on the right or in the middle, -1 for a mirrored twin.
+    pub side: f32 = 1.0
+    /// Which of its repeats this is, from 0.
+    pub copy: u32 = 0
+    pub run: Formula = Formula {}
+    /// What the number means depends on the kind: a gun's muzzle speed, a jet's newtons, a wheel's steering.
+    pub power: f32 = 0.0
+    pub count: u32 = 0
+    pub blast: f32 = 0.0
+    pub steer: f32 = 0.0
+    pub free: bool = false
+    /// Where a rope ends: a part, and a place in the thing's frame.
+    pub to: u64 = 0xffff_ffff
+    pub end: math.Vec3 = math.Vec3.ZERO
+    pub length: f32 = 0.0
+}
+
+/// How a thing is driven.
+@derive(Copy, Eq)
+pub enum Drive { None, Car, Bike, Tank, Hover, Boat, Plane, Helicopter, Fly, Walk }
+
+/// What a thing does when nobody drives it.
+@derive(Copy, Eq)
+pub enum Pilot { Nobody, Follow, Circle, Wander, Flee }
+
+/// A blueprint, read.
+pub struct Plan {
+    pub name: str = ""
+    pub parts: Vec<Part> = []
+    pub drive: Drive = Drive.None
+    pub pilot: Pilot = Pilot.Nobody
+    /// Metres a second at full speed; 0 for what suits the drive.
+    pub speed: f32 = 0.0
+    /// Kilograms of all of it, or 0.
+    pub mass: f32 = 0.0
+    /// Stands where it is, whatever hits it.
+    pub fixed: bool = false
+    /// Everything that was wrong and was left out.
+    pub wrongs: Vec<str> = []
+    /// Half its size and the middle of it, in its own frame.
+    pub low: math.Vec3 = math.Vec3.ZERO
+    pub high: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Half the size of the box around a part, in its own frame.
+fn Part.half(p: Part) -> math.Vec3 {
+    if p.rows.len() == 0 { return p.size.scale(0.5) }
+    let (low, high) = p.span()
+    let far = low.abs()
+    math.Vec3.new(std.f32.max(far.x, high.x.abs()), std.f32.max(far.y, high.y.abs()), std.f32.max(far.z, high.z.abs()))
+}
+
+/// The box around a part, in its own frame.
+fn Part.span(p: Part) -> (math.Vec3, math.Vec3) {
+    if p.kind == .Leg { return (math.Vec3.new(-0.05, -p.length, -0.05), math.Vec3.splat(0.05)) }
+    if p.kind == .Gun { return (math.Vec3.new(-p.size.x, -p.size.x, -p.size.z), math.Vec3.new(p.size.x, p.size.x, 0.0)) }
+    if p.rows.len() == 0 { let h = p.size.scale(0.5); return (h.neg(), h) }
+    let low = math.Vec3.splat(1.0e6)
+    let high = math.Vec3.splat(-1.0e6)
+    for i in 0..p.rows.len() / p.wide {
+        let r = p.row(i)
+        let (a, b) = match p.form {
+            .Hull => (math.Vec3.new(-0.5 * r[1], r[3] - 0.5 * r[2], r[0]), math.Vec3.new(0.5 * r[1], r[3] + 0.5 * r[2], r[0]))
+            .Turned => (math.Vec3.new(-r[0], r[1], -r[0]), math.Vec3.new(r[0], r[1], r[0]))
+            .Cut => (math.Vec3.new(-0.5 * p.size.x, r[1], r[0]), math.Vec3.new(0.5 * p.size.x, r[1], r[0]))
+            _ => {
+                let c = math.Vec3.new(r[0], r[1], r[2])
+                (c.sub(math.Vec3.splat(p.size.x)), c.add(math.Vec3.splat(p.size.x)))
+            }
+        }
+        low = low.min(a)
+        high = high.max(b)
+    }
+    (low, high)
+}
+
+/// Row `i` of a custom shape, with zeros past its end.
+fn Part.row(p: Part, i: u64) -> [f32; 5] {
+    let out: [f32; 5] = [0.0f32, 0.0, 0.0, 0.0, 1.0]
+    for k in 0..std.num.min(p.wide, 5) { out[k] = p.rows[i * p.wide + k] }
+    out
+}
+
+/// Cubic metres of its outside.
+fn Part.volume(p: Part) -> f32 {
+    let s = p.size
+    if p.kind != .Plain && p.rows.is_empty() && p.form == .Tube { return 0.0001 }
+    match p.form {
+        .Rod => 0.7854 * s.x * s.z * s.y
+        .Capsule | .Ball => 0.6 * s.x * s.y * s.z
+        .Cone => 0.7854 * s.x * s.z * s.y * (1.0 + p.taper + p.taper * p.taper) / 3.0
+        .Wedge => 0.5 * s.x * s.y * s.z
+        .Torus => 2.47 * (s.x - s.y) * s.y * s.y
+        .Hull => {
+            let v: f32 = 0.0
+            for i in 1..p.rows.len() / p.wide {
+                let a = p.row(i - 1)
+                let b = p.row(i)
+                v += 0.42 * (a[1] * a[2] + b[1] * b[2]) * (b[0] - a[0]).abs()
+            }
+            v
+        }
+        .Turned => {
+            let v: f32 = 0.0
+            for i in 1..p.rows.len() / p.wide {
+                let a = p.row(i - 1)
+                let b = p.row(i)
+                let r = 0.5 * (a[0] + b[0])
+                v += std.f32.PI * r * r * (b[1] - a[1]).abs()
+            }
+            v
+        }
+        .Cut => {
+            let a: f32 = 0.0
+            let n = p.rows.len() / p.wide
+            for i in 0..n {
+                let q = p.row(i)
+                let r = p.row((i + 1) % n)
+                a += q[0] * r[1] - r[0] * q[1]
+            }
+            0.5 * a.abs() * s.x
+        }
+        .Tube => {
+            let v: f32 = 0.0
+            for i in 1..p.rows.len() / p.wide {
+                let a = p.row(i - 1)
+                let b = p.row(i)
+                v += math.Vec3.new(a[0], a[1], a[2]).distance(math.Vec3.new(b[0], b[1], b[2])) * std.f32.PI * s.x * s.x
+            }
+            v
+        }
+        _ => s.x * s.y * s.z
+    }
+}

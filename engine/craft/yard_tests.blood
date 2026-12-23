@@ -1,0 +1,199 @@
+namespace bxr.craft
+
+const FRAME: f32 = 1.0 / 72.0
+
+struct Ground { w: bxr.World, yard: Yard }
+
+fn ground() -> Ground {
+    let w = bxr.World.new()
+    let yard = Yard.new(mut w)
+    let _ = yard.phys.add(bxr.phys.Body { shape: .Plane, kind: .Static, friction: 0.9 })
+    Ground { w, yard }
+}
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn put(mut g: Ground, text: str, pos: math.Vec3) -> u64 {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { assert false; return 0 } }
+    let plan = read_plan(v)
+    for i in 0..plan.wrongs.len() { dbg(plan.wrongs[i].clone()); assert false }
+    let id = g.yard.add(mut g.w, plan, text, pos, 0.0)
+    g.yard.find(id) ?? 0
+}
+
+fn run(mut g: Ground, seconds: f32) {
+    for _ in 0..(seconds * 72.0).to_u64() {
+        g.w.begin()
+        g.yard.step(mut g.w, FRAME, Person { head: at(0.0, 1.6, 30.0) })
+    }
+}
+
+fn ride(mut g: Ground, i: u64, c: Controls, seconds: f32) {
+    g.yard.things[i].ridden = true
+    g.yard.things[i].controls = c
+    run(mut g, seconds)
+}
+
+fn up_of(g: Ground, i: u64) -> f32 { g.yard.things[i].rot.mul_vec3(math.Vec3.Y).y }
+
+const CAR: str = "{\"name\":\"car\",\"drive\":\"car\",\"parts\":[{\"name\":\"body\",\"hull\":[[-2,1.5,0.4,0.6],[0,1.7,0.6,0.7],[2,1.6,0.5,0.7]]},{\"hull\":[[-0.8,1.2,0.1,0],[0,1.3,0.6,0],[1,1.1,0.2,0]],\"at\":[0,1.2,0],\"look\":\"smoked glass\"},{\"wheel\":[0.35,0.24],\"at\":[0.8,0.35,-1.3],\"mirror\":true},{\"wheel\":[0.35,0.24],\"at\":[0.8,0.35,1.3],\"mirror\":true},{\"seat\":[0.5,0.7,0.5],\"at\":[0,0.9,0.1]}]}"
+
+test "a car drives, steers and stops, and stands when nobody is in it" {
+    let g = ground()
+    let i = put(mut g, CAR, at(0.0, 0.0, 0.0))
+    run(mut g, 4.0)
+    assert g.yard.things[i].pos.length() < 0.06 && up_of(g, i) > 0.999
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 1.0) }, 4.0)
+    assert g.yard.things[i].forward > 15.0 && g.yard.things[i].pos.z < -25.0 && up_of(g, i) > 0.98
+    let heading = g.yard.things[i].rot
+    ride(mut g, i, Controls { left: math.Vec2.new(1.0, 0.4) }, 1.0)
+    // Right is a turn towards +X when facing -Z.
+    let nose = g.yard.things[i].rot.mul_vec3(math.Vec3.NEG_Z)
+    assert nose.x > 0.3 && up_of(g, i) > 0.9
+    let _ = heading
+    g.yard.things[i].controls = Controls {}
+    g.yard.things[i].ridden = false
+    run(mut g, 6.0)
+    assert g.yard.things[i].speed < 0.05
+}
+
+test "a motorcycle stands, leans into a bend and doesn't fall" {
+    let g = ground()
+    let i = put(mut g, "{\"name\":\"bike\",\"drive\":\"bike\",\"parts\":[{\"hull\":[[-0.6,0.2,0.3,0],[0,0.35,0.4,0],[0.7,0.2,0.2,0.1]],\"at\":[0,0.75,0]},{\"wheel\":[0.33,0.14],\"at\":[0,0.33,-0.75]},{\"wheel\":[0.33,0.18],\"at\":[0,0.33,0.7]},{\"tube\":[[-0.35,0,0],[0,0.05,-0.1],[0.35,0,0]],\"r\":0.015,\"at\":[0,1.05,-0.5],\"steer\":35}]}", at(0.0, 0.0, 0.0))
+    run(mut g, 4.0)
+    assert up_of(g, i) > 0.97 && g.yard.things[i].pos.length() < 0.2
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 0.7) }, 3.0)
+    assert g.yard.things[i].forward > 12.0 && up_of(g, i) > 0.98
+    ride(mut g, i, Controls { left: math.Vec2.new(0.7, 0.2) }, 1.2)
+    let side = g.yard.things[i].rot.mul_vec3(math.Vec3.Y)
+    let right = g.yard.things[i].rot.mul_vec3(math.Vec3.X)
+    // Its top leans to the inside.
+    assert side.dot(math.Vec3.new(right.x, 0.0, right.z).normalize_or_zero()) > 0.12
+    assert side.y > 0.5
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, -1.0) }, 2.0)
+    assert up_of(g, i) > 0.95
+}
+
+test "a tank turns on the spot, aims and fires" {
+    let g = ground()
+    let i = put(mut g, "{\"name\":\"tank\",\"drive\":\"tank\",\"mass\":20000,\"parts\":[{\"name\":\"body\",\"box\":[2.2,0.8,4.6],\"at\":[0,0.9,0],\"look\":\"dark metal\"},{\"track\":[0.55,0.9,5],\"at\":[1.35,0.45,0],\"mirror\":true},{\"name\":\"turret\",\"box\":[1.7,0.6,2],\"on\":\"body\",\"at\":[0,0.72,0.2],\"hinge\":\"y\",\"run\":\"hold(-50*rx)\"},{\"name\":\"gun\",\"gun\":[0.07,3],\"on\":\"turret\",\"at\":[0,0,-1],\"hinge\":\"x\",\"limits\":[-5,25],\"run\":\"hold(20*ry,-5,25)\"}]}", at(0.0, 0.0, 0.0))
+    run(mut g, 3.0)
+    assert g.yard.things[i].pos.length() < 0.1 && up_of(g, i) > 0.999
+    ride(mut g, i, Controls { left: math.Vec2.new(1.0, 0.0) }, 2.0)
+    let nose = g.yard.things[i].rot.mul_vec3(math.Vec3.NEG_Z)
+    assert nose.z > -0.6 && g.yard.things[i].pos.length() < 1.5
+    ride(mut g, i, Controls { right: math.Vec2.new(1.0, 0.5) }, 1.5)
+    assert (g.yard.things[i].reads[g.yard.things[i].plan.parts.len() - 2] - -75.0).abs() < 8.0
+    let shots: u64 = 0
+    g.yard.things[i].controls = Controls { triggers: math.Vec2.new(0.0, 1.0) }
+    for _ in 0..72u64 { g.w.begin(); g.yard.step(mut g.w, FRAME, Person { head: math.Vec3.ZERO }); for c in g.yard.cues { if c.kind == .Shot { shots += 1 } } }
+    assert shots == 1 && up_of(g, i) > 0.98
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 1.0) }, 3.0)
+    assert g.yard.things[i].forward > 5.0
+}
+
+const HELI: str = "{\"name\":\"helicopter\",\"drive\":\"helicopter\",\"parts\":[{\"name\":\"cabin\",\"hull\":[[-1.6,0.3,0.3,-0.1],[-0.6,1.5,1.5,0],[0.8,1.4,1.4,0.1],[1.6,0.5,0.6,0.3]],\"at\":[0,1.3,0]},{\"cylinder\":[0.15,3],\"along\":\"z\",\"at\":[0,1.6,3]},{\"rotor\":[3.6,4],\"at\":[0,2.4,0.1]},{\"tube\":[[0.8,0,-1.3],[0.8,0,1.4]],\"r\":0.04,\"at\":[0,0.04,0],\"mirror\":true},{\"seat\":true,\"at\":[0,1.2,-0.4]}]}"
+
+test "a helicopter lifts, flies, holds still when let go, and lands" {
+    let g = ground()
+    let i = put(mut g, HELI, at(0.0, 0.0, 0.0))
+    run(mut g, 3.0)
+    assert g.yard.things[i].pos.length() < 0.15
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 1.0) }, 4.0)
+    let high = g.yard.things[i].pos.y
+    assert high > 5.0 && up_of(g, i) > 0.97
+    ride(mut g, i, Controls { right: math.Vec2.new(0.0, 1.0) }, 4.0)
+    assert g.yard.things[i].forward > 14.0 && (g.yard.things[i].pos.y - high).abs() < 6.0 && up_of(g, i) > 0.6
+    ride(mut g, i, Controls { left: math.Vec2.new(-1.0, 0.0) }, 1.0)
+    assert g.yard.things[i].rot.mul_vec3(math.Vec3.NEG_Z).x < -0.4
+    ride(mut g, i, Controls {}, 6.0)
+    assert g.yard.things[i].speed < 0.5 && up_of(g, i) > 0.99 && g.yard.things[i].pos.y > 3.0
+    // Somebody leaves in the air: it comes down by itself, and gently.
+    g.yard.things[i].ridden = false
+    let worst: f32 = 0.0
+    for _ in 0..60u64 { run(mut g, 0.25); worst = std.f32.max(worst, g.yard.things[i].speed) }
+    assert worst < 3.5 && g.yard.things[i].pos.y < 0.3 && up_of(g, i) > 0.98
+}
+
+test "a plane takes off, turns and stays up" {
+    let g = ground()
+    let i = put(mut g, "{\"name\":\"plane\",\"drive\":\"plane\",\"parts\":[{\"hull\":[[-3,0.5,0.5,0],[-1,0.9,1.1,0],[3.5,0.2,0.4,0.3]],\"at\":[0,1.1,0]},{\"wing\":[9,1.4],\"at\":[0,1,-0.3]},{\"wing\":[3,0.8],\"at\":[0,1.4,3.3]},{\"prop\":[1,3],\"at\":[0,1.1,-3.1]},{\"wheel\":[0.28,0.12],\"at\":[1.1,0.28,-1],\"mirror\":true},{\"wheel\":[0.15,0.08],\"at\":[0,0.5,3.1],\"free\":true}]}", at(0.0, 0.0, 0.0))
+    run(mut g, 3.0)
+    assert g.yard.things[i].pos.length() < 0.6
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 0.9) }, 9.0)
+    assert g.yard.things[i].pos.y > 4.0 && g.yard.things[i].forward > 20.0
+    ride(mut g, i, Controls { left: math.Vec2.new(1.0, 0.1) }, 3.0)
+    let nose = g.yard.things[i].rot.mul_vec3(math.Vec3.NEG_Z)
+    assert nose.x > 0.5 && g.yard.things[i].pos.y > 4.0
+    ride(mut g, i, Controls {}, 5.0)
+    assert g.yard.things[i].pos.y > 4.0 && up_of(g, i) > 0.95
+}
+
+test "a hovercraft glides, a flying thing floats and a walker walks" {
+    let g = ground()
+    let h = put(mut g, "{\"name\":\"h\",\"drive\":\"hover\",\"parts\":[{\"box\":[2,0.4,3.4],\"at\":[0,0.4,0]}]}", at(0.0, 0.0, 0.0))
+    let f = put(mut g, "{\"name\":\"f\",\"drive\":\"fly\",\"parts\":[{\"sphere\":[3,0.8,3],\"at\":[0,0.6,0]}]}", at(20.0, 0.0, 0.0))
+    let k = put(mut g, "{\"name\":\"k\",\"drive\":\"walk\",\"parts\":[{\"sphere\":[1,0.7,1.8],\"at\":[0,1.2,0]},{\"leg\":[1.3,0.12],\"at\":[0.4,1.2,-0.6],\"copies\":[3,0,0,0.6],\"mirror\":true}]}", at(-20.0, 0.0, 0.0))
+    run(mut g, 4.0)
+    assert g.yard.things[h].pos.length() < 0.5 && up_of(g, h) > 0.99
+    assert up_of(g, k) > 0.98 && g.yard.things[k].pos.y > -0.35
+    ride(mut g, h, Controls { left: math.Vec2.new(0.0, 1.0) }, 0.1)
+    ride(mut g, f, Controls { left: math.Vec2.new(0.0, 1.0), right: math.Vec2.new(0.0, 0.5) }, 0.1)
+    ride(mut g, k, Controls { left: math.Vec2.new(0.0, 1.0) }, 4.0)
+    assert g.yard.things[h].forward > 12.0 && up_of(g, h) > 0.95
+    assert g.yard.things[f].pos.y > 3.0 && g.yard.things[f].forward > 8.0
+    assert g.yard.things[k].pos.z < -5.0 && up_of(g, k) > 0.95
+}
+
+test "a crane's rope, a drawbridge and a tower of loose blocks" {
+    let g = ground()
+    let c = put(mut g, "{\"name\":\"crane\",\"fixed\":true,\"parts\":[{\"name\":\"mast\",\"box\":[0.6,8,0.6],\"at\":[0,4,0]},{\"name\":\"arm\",\"box\":[0.4,0.4,6],\"at\":[0,8.2,-2.5],\"hinge\":\"y\",\"pivot\":[0,0,2.5],\"run\":\"30*sin(t)\"},{\"name\":\"hook\",\"magnet\":[0.4],\"at\":[0,3,-5],\"loose\":true},{\"rope\":[0.03],\"at\":[0,8,-5],\"to\":\"hook\"}]}", at(0.0, 0.0, 0.0))
+    let deck = put(mut g, "{\"name\":\"bridge\",\"fixed\":true,\"parts\":[{\"box\":[3,1,0.5],\"at\":[0,0.5,0]},{\"name\":\"deck\",\"box\":[2.6,0.2,5],\"at\":[0,1,-2.8],\"pivot\":[0,0,2.5],\"hinge\":\"x\",\"limits\":[0,80],\"run\":\"ramp(75*(t>2),30)\",\"look\":\"wood\"}]}", at(12.0, 0.0, 0.0))
+    run(mut g, 2.0)
+    assert g.yard.things[deck].reads[1].abs() < 3.0
+    run(mut g, 6.0)
+    assert (g.yard.things[deck].reads[1] - 75.0).abs() < 3.0
+    // The hook hangs under the end of the arm, on its rope, wherever the arm has swung to.
+    let (hook, _) = g.yard.things[c].part_pose(g.yard.phys, 2)
+    let (arm, turned) = g.yard.things[c].part_pose(g.yard.phys, 1)
+    let tip = arm.add(turned.mul_vec3(at(0.0, 0.0, -2.5)))
+    assert hook.y > 2.5 && hook.y < 4.0 && math.Vec2.new(hook.x - tip.x, hook.z - tip.z).length() < 4.0
+}
+
+test "loose blocks stand as a tower" {
+    let g = ground()
+    let i = put(mut g, "{\"name\":\"tower\",\"parts\":[{\"box\":[0.5,0.3,0.5],\"at\":[0,0.15,0],\"copies\":[10,0,0.3,0],\"loose\":true,\"look\":\"wood\"}]}", at(0.0, 0.0, 0.0))
+    run(mut g, 6.0)
+    let (top, _) = g.yard.things[i].part_pose(g.yard.phys, 9)
+    assert (top.y - 2.85).abs() < 0.05 && top.x.abs() < 0.05
+    for b in g.yard.things[i].bodies { assert g.yard.phys.asleep(b) }
+}
+
+test "a thing can be remade while it flies, and removed without a trace" {
+    let g = ground()
+    let meshes = g.w.mesh_count()
+    let i = put(mut g, HELI, at(0.0, 0.0, 0.0))
+    ride(mut g, i, Controls { left: math.Vec2.new(0.0, 1.0) }, 5.0)
+    let high = g.yard.things[i].pos.y
+    let v = std.json.Value.parse(HELI) catch { std.json.Bad { .. } => { assert false; return } }
+    g.yard.remake(mut g.w, i, read_plan(v), HELI)
+    run(mut g, 0.5)
+    assert g.yard.things[i].pos.y > high && g.yard.things[i].ridden
+    g.yard.clear(mut g.w)
+    assert g.yard.phys.count() == 1 && g.w.count() == 0
+    // The same shapes again need no new meshes.
+    let after = g.w.mesh_count()
+    let _ = put(mut g, HELI, at(0.0, 0.0, 0.0))
+    assert g.w.mesh_count() == after && after > meshes
+}
+
+test "a busy yard doesn't allocate once it runs" {
+    let g = ground()
+    let i = put(mut g, HELI, at(0.0, 0.0, 0.0))
+    let j = put(mut g, CAR, at(20.0, 0.0, 0.0))
+    ride(mut g, i, Controls { left: math.Vec2.new(0.2, 0.5) }, 3.0)
+    ride(mut g, j, Controls { left: math.Vec2.new(0.2, 0.5) }, 3.0)
+    let before = std.perf.heap_allocs()
+    for _ in 0..144u64 { g.w.begin(); g.yard.step(mut g.w, FRAME, Person { head: math.Vec3.ZERO }) }
+    assert std.perf.heap_allocs() == before
+}

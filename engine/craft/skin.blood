@@ -1,0 +1,494 @@
+/// What a part looks like: one piece for a box, a dozen for a wheel.
+namespace bxr.craft
+
+/// How a piece moves within its part.
+@derive(Copy, Eq)
+enum Motion {
+    Still
+    /// Turns with the wheel, rotor or propeller.
+    SpinX, SpinY, SpinZ
+    /// Shows only when its rotor is quick, as the blades then can't be seen.
+    BlurY, BlurZ
+    /// Grows with the thrust.
+    Flame
+    /// One link of a track, this share of the way round it.
+    Belt
+    Thigh, Shin, Knee, Foot
+    Cable
+    /// Kicks back when the gun fires.
+    Kick
+    /// Brightens with what the part is told.
+    Glow
+}
+
+@derive(Copy)
+struct Bit {
+    part: u32
+    motion: Motion
+    mesh: bxr.MeshId
+    material: bxr.MaterialId
+    tint: u32
+    pos: math.Vec3
+    rot: math.Quat
+    scale: math.Vec3
+    param: f32
+    /// Its share of the way, for motions that need one.
+    share: f32
+}
+
+/// The meshes most parts are made of, and what remembers the rest.
+pub struct Kit {
+    pub paints: Paints
+    book: Book = Book {}
+    box: bxr.MeshId
+    rod: bxr.MeshId
+    /// The same with few triangles, for what is small.
+    rodlet: bxr.MeshId
+    ball: bxr.MeshId
+    /// A tube to bend, for ropes.
+    cable: bxr.MeshId
+    cable_look: bxr.MaterialId
+    /// Smeared blades, and light around a lamp.
+    disc: bxr.MeshId
+    blur: bxr.MaterialId
+    halo: bxr.MaterialId
+    flame: bxr.MaterialId
+}
+
+pub fn Kit.new(mut w: bxr.World) -> Kit {
+    let bend = bxr.geo.Mesh.new()
+    for i in 0..=12u64 {
+        for j in 0..=8u64 {
+            let (s, c) = std.f32.sin_cos(j.to_f32() / 8.0 * std.f32.TAU)
+            let _ = bend.vertex(math.Vec3.new(c, s, i.to_f32() / 12.0), math.Vec3.new(c, s, 0.0), j.to_f32() / 8.0, i.to_f32() / 12.0)
+        }
+    }
+    for i in 0..12u32 { for j in 0..8u32 {
+        let a = i * 9 + j
+        bend.triangle(a, a + 1, a + 10)
+        bend.triangle(a, a + 10, a + 9)
+    } }
+    let k = Kit {
+        paints: Paints.new(mut w)
+        box: w.mesh(bxr.geo.soft_box())
+        rod: w.mesh(bxr.geo.soft_rod())
+        rodlet: w.mesh(bxr.geo.soft_rod(10, 1))
+        ball: w.mesh(bxr.geo.icosphere(0.5, 3))
+        cable: w.mesh(move bend)
+        cable_look: w.material(bxr.Material { flags: bxr.abi.MATF_TUBE, roughness: 0.6 })
+        disc: w.mesh(bxr.geo.disc(1.0, 40))
+        blur: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED, color: math.Vec3.splat(0.5) })
+        halo: w.material(bxr.Material {
+            shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE, emissive: math.Vec3.ONE, params: math.Vec4.new(0.0, 2.0, 3.0, 0.0)
+        })
+        flame: w.material(bxr.Material {
+            shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE, emissive: math.Vec3.splat(3.0), params: math.Vec4.new(0.0, 2.0, 1.6, 0.0)
+        })
+    }
+    k
+}
+
+/// Puts the pieces of one part on a list as they are drawn.
+struct Dresser {
+    part: u32
+    out: Vec<Bit> = []
+}
+
+priv fn look(stuff: Stuff, hex: u32) -> LookOf { LookOf { stuff, color: linear(hex) } }
+
+priv fn least3(s: math.Vec3) -> f32 { std.f32.min(s.x, std.f32.min(s.y, s.z)) }
+
+priv fn Dresser.add(mut d: Dresser, k: Kit, mesh: bxr.MeshId, soft: bool, l: LookOf, pos: math.Vec3, rot: math.Quat, scale: math.Vec3, round: f32, motion: Motion = Motion.Still, share: f32 = 0.0) {
+    let s = l.stuff.index()
+    d.out.push(Bit {
+        part: d.part, motion, mesh, material: if soft { k.paints.round[s] } else { k.paints.plain[s] }
+        tint: l.tint(), pos, rot, scale, param: if soft { std.f32.clamp(round, 0.0, 0.4999 * least3(scale)) } else { 0.0 }, share
+    })
+}
+
+priv fn Dresser.box(mut d: Dresser, k: Kit, l: LookOf, pos: math.Vec3, rot: math.Quat, size: math.Vec3, round: f32, motion: Motion = Motion.Still, share: f32 = 0.0) {
+    d.add(k, k.box, true, l, pos, rot, size, round, motion, share)
+}
+
+/// A rod whose length runs along `axis`: 0 x, 1 y, 2 z.
+priv fn Dresser.rod(mut d: Dresser, k: Kit, l: LookOf, pos: math.Vec3, axis: u32, r: f32, length: f32, round: f32, motion: Motion = Motion.Still, share: f32 = 0.0) {
+    let rot = if axis == 0 { math.Quat.from_rotation_z(-std.f32.HALF_PI) } else if axis == 2 { math.Quat.from_rotation_x(std.f32.HALF_PI) } else { math.Quat.IDENTITY }
+    d.add(k, if r < 0.05 { k.rodlet } else { k.rod }, true, l, pos, rot, math.Vec3.new(2.0 * r, length, 2.0 * r), round, motion, share)
+}
+
+const QUARTER: f32 = 0.785_398_2
+const DARK: u32 = 0x17181a
+const STEEL: u32 = 0x9a9ea4
+
+/// Every piece of a part.
+fn dress(mut k: Kit, mut w: bxr.World, p: Part, index: u64) -> Vec<Bit> {
+    let d = Dresser { part: index.to_u32() }
+    let l = p.look
+    let zero = math.Vec3.ZERO
+    let still = math.Quat.IDENTITY
+    let r = p.size.x * 0.5
+    match p.kind {
+        .Plain => plain(mut d, mut k, mut w, p)
+        .Wheel => {
+            let wide = p.size.y
+            let tyre = if p.looked && p.look.stuff == .Rubber { l } else { look(.Rubber, 0x121213) }
+            let rim = if p.looked && p.look.stuff != .Rubber { l } else { look(.Metal, 0x8d9096) }
+            // A fat tyre with a rim let into it, so that five spokes show in shadow.
+            d.rod(k, tyre, zero, 0, r, wide, std.f32.min(wide * 0.38, r * 0.3), .SpinX)
+            d.rod(k, look(.Matte, 0x0c0c0d), zero, 0, r * 0.68, wide * 1.02, 0.004, .SpinX)
+            d.rod(k, rim, zero, 0, r * 0.17, wide * 1.12, r * 0.05, .SpinX)
+            for i in 0..5u64 {
+                let turn = math.Quat.from_rotation_x(i.to_f32() * std.f32.TAU / 5.0)
+                d.box(k, rim, turn.mul_vec3(math.Vec3.new(0.0, r * 0.4, 0.0)), turn, math.Vec3.new(wide * 1.07, r * 0.58, r * 0.15), r * 0.03, .SpinX)
+            }
+        }
+        .Track => {
+            let s = p.size
+            let half = s.y * 0.5
+            let belt = if p.looked { l } else { look(.Metal, 0x2a2b2e) }
+            let around = 2.0 * (s.z - s.y) + std.f32.PI * s.y
+            let n = std.f32.clamp(around / std.f32.max(s.y * 0.26, 0.05), 14.0, 40.0).to_u64()
+            for i in 0..n {
+                d.box(k, belt, zero, still, math.Vec3.new(s.x, s.y * 0.11, around / n.to_f32() * 0.86), 0.012, .Belt, i.to_f32() / n.to_f32())
+            }
+            let wheels = std.f32.clamp((s.z - s.y * 0.3) / (s.y * 0.95), 2.0, 9.0).to_u64()
+            for i in 0..wheels {
+                let z = mix(-0.5 * (s.z - s.y), 0.5 * (s.z - s.y), i.to_f32() / (wheels - 1).to_f32())
+                d.rod(k, look(.Rubber, 0x1b1b1d), math.Vec3.new(0.0, 0.0, z), 0, half * 0.8, s.x * 0.9, half * 0.12, .SpinX)
+                d.rod(k, look(.Metal, 0x50545a), math.Vec3.new(0.0, 0.0, z), 0, half * 0.45, s.x * 0.98, half * 0.08, .SpinX)
+            }
+            d.box(k, look(.Matte, 0x101011), zero, still, math.Vec3.new(s.x * 0.5, s.y * 0.6, s.z - s.y), 0.02)
+        }
+        .Rotor | .Prop => {
+            let up = p.kind == .Rotor
+            let motion: Motion = if up { .SpinY } else { .SpinZ }
+            let blade = if p.looked { l } else { look(.Plastic, DARK) }
+            let deep = std.f32.clamp(r * 0.085, 0.03, 0.4)
+            d.rod(k, look(.Metal, STEEL), zero, if up { 1 } else { 2 }, std.f32.clamp(r * 0.05, 0.03, 0.25), std.f32.clamp(r * 0.09, 0.08, 0.4), 0.02, motion)
+            for i in 0..p.count {
+                let angle = i.to_f32() * std.f32.TAU / p.count.to_f32()
+                let turn = if up { math.Quat.from_rotation_y(angle) } else { math.Quat.from_rotation_z(angle) }
+                // Pitched a little, so that the light runs along them.
+                let pitch = math.Quat.from_rotation_x(if up { 0.12 } else { 0.5 })
+                let size = if up { math.Vec3.new(r * 0.95, std.f32.max(deep * 0.13, 0.012), deep) } else { math.Vec3.new(r * 0.95, deep * 1.6, std.f32.max(deep * 0.25, 0.012)) }
+                let lean = if up { turn.mul(math.Quat.from_rotation_z(0.03)).mul(pitch) } else { turn.mul(pitch) }
+                d.box(k, blade, turn.mul_vec3(math.Vec3.new(r * 0.525, 0.0, 0.0)), lean, size, 0.01, motion)
+            }
+            d.out.push(Bit {
+                part: d.part, motion: if up { .BlurY } else { .BlurZ }, mesh: k.disc, material: k.blur, tint: bxr.rgba(0.05, 0.05, 0.055, 0.2)
+                pos: zero, rot: if up { still } else { math.Quat.from_rotation_x(std.f32.HALF_PI) }, scale: math.Vec3.new(r, 1.0, r), param: 0.0, share: 0.0
+            })
+        }
+        .Wing => {
+            let ends: i32 = if p.pos.x > p.size.x * 0.3 { 1 } else if p.pos.x < -p.size.x * 0.3 { -1 } else { 0 }
+            let upright = p.rot.mul_vec3(math.Vec3.X).y.abs() > 0.7
+            let ends2: i32 = if upright { if p.rot.mul_vec3(math.Vec3.X).y > 0.0 { 1 } else { -1 } } else { ends }
+            let shape = [p.taper, ends2.to_f32()]
+            let key = hash(shape, 11)
+            let mesh = k.book.find(key) ?? k.book.keep(mut w, key, wing(p.taper, ends2))
+            d.add(k, mesh, false, l, zero, still, p.size, 0.0)
+        }
+        .Jet => {
+            let long = p.size.y
+            let shell = if p.looked { l } else { look(.Metal, 0x3a3c40) }
+            d.rod(k, shell, zero, 2, r, long, r * 0.25)
+            d.rod(k, look(.Matte, 0x050505), math.Vec3.new(0.0, 0.0, 0.5 * long), 2, r * 0.78, 0.02, 0.0)
+            for i in 0..2u64 {
+                d.out.push(Bit {
+                    part: d.part, motion: .Flame, mesh: k.ball, material: k.flame
+                    tint: if i == 0 { bxr.rgba(1.0, 0.22, 0.05, 1.0) } else { bxr.rgba(1.0, 0.75, 0.4, 1.0) }
+                    pos: math.Vec3.new(0.0, 0.0, 0.5 * long), rot: still
+                    scale: (if i == 0 { math.Vec3.new(1.7, 1.7, 9.0) } else { math.Vec3.new(0.9, 0.9, 5.0) }).scale(r), param: 0.0, share: 0.0
+                })
+            }
+        }
+        .Gun => {
+            let long = p.size.z
+            let barrel = if p.looked { l } else { look(.Metal, 0x2c2e32) }
+            d.rod(k, barrel, math.Vec3.new(0.0, 0.0, -0.5 * long), 2, r, long, 0.004, .Kick)
+            d.rod(k, barrel, math.Vec3.new(0.0, 0.0, -long + r * 1.4), 2, r * 1.45, r * 2.8, r * 0.3, .Kick)
+            d.rod(k, look(.Matte, 0x030303), math.Vec3.new(0.0, 0.0, -long - 0.001), 2, r * 0.8, 0.004, 0.0, .Kick)
+            d.rod(k, barrel, math.Vec3.new(0.0, 0.0, -0.12 * long), 2, r * 1.6, long * 0.24, r * 0.3)
+        }
+        .Seat => if !p.free {
+            let s = p.size
+            let stuff = if p.looked { l } else { look(.Plastic, 0x3a0d12) }
+            // The person's hips are at the part's place, so the cushion is under it.
+            d.box(k, stuff, math.Vec3.new(0.0, -0.07, 0.0), still, math.Vec3.new(s.x, 0.14, s.z), 0.05)
+            let lean = math.Quat.from_rotation_x(0.16)
+            d.box(k, stuff, lean.mul_vec3(math.Vec3.new(0.0, 0.5 * s.y - 0.06, 0.0)).add(math.Vec3.new(0.0, 0.0, 0.5 * s.z + 0.02)), lean, math.Vec3.new(s.x * 0.94, s.y, 0.12), 0.05)
+        }
+        .Lamp => {
+            let shine = LookOf { stuff: .Glow, color: if p.looked { l.color } else { linear(0xffd9a0) } }
+            d.add(k, k.ball, false, shine, zero, still, p.size, 0.0, .Glow)
+            let c = shine.color
+            d.out.push(Bit { part: d.part, motion: .Glow, mesh: k.ball, material: k.halo, tint: bxr.rgba(c.x, c.y, c.z, 1.0), pos: zero, rot: still, scale: p.size.scale(6.0), param: -0.6, share: 1.0 })
+        }
+        .Rope => {
+            let c = if p.looked { l } else { look(.Matte, 0x2b2724) }
+            d.out.push(Bit { part: d.part, motion: .Cable, mesh: k.cable, material: k.cable_look, tint: c.tint(), pos: zero, rot: still, scale: math.Vec3.new(p.size.x, p.size.x, 1.0), param: 0.0, share: 0.0 })
+        }
+        .Magnet => {
+            d.rod(k, if p.looked { l } else { look(.Paint, 0x8a0d14) }, zero, 1, r, p.size.y, p.size.y * 0.2)
+            d.rod(k, look(.Metal, STEEL), math.Vec3.new(0.0, -0.5 * p.size.y, 0.0), 1, r * 0.86, p.size.y * 0.2, 0.01)
+            d.rod(k, look(.Metal, DARK), math.Vec3.new(0.0, 0.5 * p.size.y, 0.0), 1, r * 0.25, p.size.y * 0.7, 0.01)
+        }
+        .Leg => {
+            let t = p.size.x
+            d.add(k, k.rod, true, l, zero, still, math.Vec3.new(t, p.length * 0.5, t), t * 0.5, .Thigh)
+            d.add(k, k.rod, true, l, zero, still, math.Vec3.new(t * 0.72, p.length * 0.5, t * 0.72), t * 0.36, .Shin)
+            d.add(k, k.ball, false, if p.looked { LookOf { stuff: .Metal, color: l.color.scale(0.5).add(math.Vec4.new(0.02, 0.02, 0.02, 0.5)) } } else { look(.Metal, STEEL) }, zero, still, math.Vec3.splat(t * 1.25), 0.0, .Knee)
+            d.add(k, k.ball, false, l, zero, still, math.Vec3.new(t * 1.3, t * 0.8, t * 1.8), 0.0, .Foot)
+        }
+        .Lever => {
+            let tall = p.size.y
+            d.rod(k, look(.Metal, STEEL), math.Vec3.new(0.0, 0.0, 0.0), 1, std.f32.max(r * 0.45, 0.006), tall, 0.004)
+            d.add(k, k.ball, false, if p.looked { l } else { look(.Paint, 0x8a0d14) }, math.Vec3.new(0.0, 0.5 * tall, 0.0), still, math.Vec3.splat(std.f32.max(p.size.x * 1.3, 0.05)), 0.0)
+        }
+    }
+    d.out
+}
+
+priv fn plain(mut d: Dresser, mut k: Kit, mut w: bxr.World, p: Part) {
+    let l = p.look
+    let zero = math.Vec3.ZERO
+    let still = math.Quat.IDENTITY
+    // Edges catch the light, unless someone asked for them sharp.
+    let least = least3(p.size)
+    let round = if p.round >= 0.0 { p.round } else { std.f32.min(least * 0.12, 0.05) }
+    match p.form {
+        .Box => { d.box(k, l, zero, still, p.size, round); return }
+        .Rod => { d.add(k, if p.size.x < 0.08 { k.rodlet } else { k.rod }, true, l, zero, still, p.size, if p.round >= 0.0 { p.round } else { std.f32.min(least * 0.08, 0.03) }); return }
+        .Capsule => { d.add(k, if p.size.x < 0.08 { k.rodlet } else { k.rod }, true, l, zero, still, p.size, 0.5 * p.size.x); return }
+        .Ball => { d.add(k, k.ball, false, l, zero, still, p.size, 0.0); return }
+        _ => {}
+    }
+    let shape = p.rows.clone()
+    let scale = math.Vec3.ONE
+    let seed: u64 = match p.form { .Cone => 21, .Wedge => 22, .Torus => 23, .Hull => 24, .Turned => 25, .Cut => 26, _ => 27 }
+    match p.form {
+        .Cone => { shape = [std.f32.round(p.taper * 20.0) / 20.0]; scale = p.size }
+        .Wedge => { shape = [1.0f32]; scale = p.size }
+        .Torus => { shape = [std.f32.round(p.size.y / p.size.x * 50.0) / 50.0]; scale = math.Vec3.splat(p.size.x) }
+        .Hull => shape.push(if p.round >= 0.0 { std.f32.min(p.round, 1.0) } else { 0.62 })
+        .Cut | .Tube => shape.push(p.size.x)
+        _ => {}
+    }
+    let key = hash(shape, seed + p.wide * 100)
+    let mesh = k.book.find(key) ?? k.book.keep(mut w, key, match p.form {
+        .Cone => frustum(shape[0])
+        .Wedge => slant()
+        .Torus => { let thick = std.f32.clamp(shape[0], 0.02, 0.48); bxr.geo.torus(0.5 - 0.5 * thick, 0.5 * thick, 36, 12) }
+        .Hull => hull(p.rows, p.wide, shape[shape.len() - 1])
+        .Turned => turned(p.rows)
+        .Cut => turned_side(p.rows, p.size.x)
+        _ => pipe(p.rows, p.size.x)
+    })
+    d.add(k, mesh, false, l, zero, still, scale, 0.0)
+}
+
+/// Gives back the meshes that were made for it.
+fn undress(mut k: Kit, bits: [Bit]) { for b in bits { k.book.drop(b.mesh) } }
+
+// ── What it bumps into things with ─────────────────────────────────────────────────────────────
+
+/// The colliders of a part, in the thing's frame. A part that is only for show has weight and no more.
+fn Part.pieces(p: Part, mut out: Vec<bxr.phys.Piece>, mass: f32) {
+    let from = out.len()
+    let s = p.size
+    let h = s.scale(0.5)
+    let solid = !p.ghost
+    match p.kind {
+        .Rotor | .Prop | .Lamp | .Leg | .Lever | .Rope => out.push(bxr.phys.Piece { shape: .Sphere { radius: 0.05 }, pos: p.pos, solid: false })
+        .Wheel => out.push(bxr.phys.Piece { shape: .Sphere { radius: h.x * 0.72 }, pos: p.pos, solid })
+        .Track => out.push(bxr.phys.Piece { shape: .Box { half: math.Vec3.new(h.x, h.y * 0.5, h.z * 0.85) }, pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, h.y * 0.35, 0.0))), rot: p.rot, solid })
+        .Gun => out.push(bxr.phys.Piece { shape: .Capsule { radius: h.x, half: std.f32.max(h.z - h.x, 0.01) }, pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, 0.0, -h.z))), rot: p.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)), solid })
+        .Jet => out.push(bxr.phys.Piece { shape: .Capsule { radius: h.x, half: std.f32.max(h.y - h.x, 0.01) }, pos: p.pos, rot: p.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)), solid })
+        .Magnet => out.push(bxr.phys.Piece { shape: .Box { half: h }, pos: p.pos, rot: p.rot, solid })
+        .Seat => out.push(bxr.phys.Piece { shape: .Box { half: math.Vec3.new(h.x, 0.07, h.z) }, pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, -0.07, 0.0))), rot: p.rot, solid })
+        _ => solids(p, mut out, solid)
+    }
+    // Shared out by size, so that a long hull weighs most where it is widest.
+    let total: f32 = 0.0
+    for i in from..out.len() { total += bulk(out[i].shape) }
+    for i in from..out.len() { out[i].mass = std.f32.max(mass * bulk(out[i].shape) / total, 0.001) }
+}
+
+priv fn bulk(s: bxr.phys.Shape) -> f32 {
+    match s {
+        .Sphere { radius } => 4.2 * radius * radius * radius
+        .Box { half } => 8.0 * half.x * half.y * half.z
+        .Capsule { radius, half } => std.f32.PI * radius * radius * (2.0 * half + 1.33 * radius)
+        _ => 1.0
+    }
+}
+
+priv fn solids(p: Part, mut out: Vec<bxr.phys.Piece>, solid: bool) {
+    let h = p.size.scale(0.5)
+    let quarter = math.Quat.from_rotation_y(QUARTER)
+    match p.form {
+        .Box => out.push(bxr.phys.Piece { shape: .Box { half: h }, pos: p.pos, rot: p.rot, solid })
+        .Ball => {
+            let most = std.f32.max(h.x, std.f32.max(h.y, h.z))
+            let few = least3(h)
+            if few > 0.8 * most { out.push(bxr.phys.Piece { shape: .Sphere { radius: (h.x + h.y + h.z) / 3.0 }, pos: p.pos, solid }); return }
+            // An egg is a capsule along its longest side, and a lens is a box.
+            let sum = h.x + h.y + h.z - most
+            if few > 0.6 * (sum - few) {
+                let turn = if most == h.x { math.Quat.from_rotation_z(std.f32.HALF_PI) } else if most == h.z { math.Quat.from_rotation_x(std.f32.HALF_PI) } else { math.Quat.IDENTITY }
+                let r = 0.5 * sum
+                out.push(bxr.phys.Piece { shape: .Capsule { radius: r, half: std.f32.max(most - r, 0.001) }, pos: p.pos, rot: p.rot.mul(turn), solid })
+                return
+            }
+            out.push(bxr.phys.Piece { shape: .Box { half: h.scale(0.8) }, pos: p.pos, rot: p.rot, solid })
+        }
+        .Capsule => out.push(bxr.phys.Piece { shape: .Capsule { radius: h.x, half: std.f32.max(h.y - h.x, 0.001) }, pos: p.pos, rot: p.rot, solid })
+        .Rod => {
+            if h.y > h.x * 1.6 {
+                out.push(bxr.phys.Piece { shape: .Capsule { radius: h.x, half: std.f32.max(h.y - h.x, 0.001) }, pos: p.pos, rot: p.rot, solid })
+                // Its flat ends.
+                out.push(bxr.phys.Piece { shape: .Box { half: math.Vec3.new(h.x * 0.7, h.y, h.z * 0.7) }, pos: p.pos, rot: p.rot, solid })
+                return
+            }
+            // Four boxes make an eight-sided disc.
+            for i in 0..4u64 {
+                let turn = p.rot.mul(math.Quat.from_rotation_y(i.to_f32() * QUARTER))
+                out.push(bxr.phys.Piece { shape: .Box { half: math.Vec3.new(h.x * 0.985, h.y, h.z * 0.4) }, pos: p.pos, rot: turn, solid })
+            }
+        }
+        .Cone => {
+            let steps: u64 = if p.size.y < 0.2 { 1 } else { 3 }
+            for i in 0..steps {
+                let u = (i.to_f32() + 0.5) / steps.to_f32()
+                let r = std.f32.max(h.x * mix(1.0, p.taper, u), 0.005)
+                let y = (u - 0.5) * p.size.y
+                out.push(bxr.phys.Piece { shape: .Box { half: math.Vec3.new(r * 0.8, h.y / steps.to_f32(), r * 0.8) }, pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, y, 0.0))), rot: if i % 2 == 1 { p.rot.mul(quarter) } else { p.rot }, solid })
+            }
+        }
+        .Wedge => {
+            // A slab under the slope, and blocks to fill what is behind it.
+            let long = std.f32.sqrt(p.size.y * p.size.y + p.size.z * p.size.z)
+            let lean = std.f32.atan2(p.size.y, p.size.z)
+            let thick = std.f32.min(0.3 * p.size.y * std.f32.cos(lean), 0.25 * long)
+            let tilt = math.Quat.from_rotation_x(lean)
+            let half = math.Vec3.new(h.x, 0.5 * thick, 0.5 * long)
+            out.push(bxr.phys.Piece { shape: .Box { half }, pos: p.pos.add(p.rot.mul_vec3(tilt.mul_vec3(math.Vec3.new(0.0, -0.5 * thick, 0.0)))), rot: p.rot.mul(tilt), solid })
+            for i in 0..2u64 {
+                let deep = p.size.z * (if i == 0 { 0.5 } else { 0.25 })
+                let tall = p.size.y - p.size.y * deep / p.size.z
+                out.push(bxr.phys.Piece {
+                    shape: .Box { half: math.Vec3.new(h.x, 0.5 * tall, 0.5 * deep) }
+                    pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, -h.y + 0.5 * tall, -h.z + 0.5 * deep))), rot: p.rot, solid
+                })
+            }
+        }
+        .Torus => {
+            let r = h.y
+            let big = h.x - r
+            let half = std.f32.max(big * 0.41, 0.001)
+            for i in 0..8u64 {
+                let turn = p.rot.mul(math.Quat.from_rotation_y(i.to_f32() * QUARTER))
+                out.push(bxr.phys.Piece { shape: .Capsule { radius: r, half }, pos: p.pos.add(turn.mul_vec3(math.Vec3.new(big * 0.96, 0.0, 0.0))), rot: turn.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)), solid })
+            }
+        }
+        .Hull => {
+            let n = p.rows.len() / p.wide
+            let steps = std.num.min((n - 1) * 2, 8)
+            let fine = smooth_rows(p.rows, p.wide, 4)
+            let rows = fine.len() / p.wide
+            for i in 0..steps {
+                let a = i * (rows - 1) / steps
+                let b = (i + 1) * (rows - 1) / steps
+                let m = (a + b) / 2
+                let wide = std.f32.max((fine[a * p.wide + 1] + fine[b * p.wide + 1] + fine[m * p.wide + 1]) / 3.0, 0.01)
+                let tall = std.f32.max((fine[a * p.wide + 2] + fine[b * p.wide + 2] + fine[m * p.wide + 2]) / 3.0, 0.01)
+                let y = if p.wide > 3 { fine[m * p.wide + 3] } else { 0.0 }
+                let long = std.f32.max((fine[b * p.wide] - fine[a * p.wide]).abs(), 0.01)
+                out.push(bxr.phys.Piece {
+                    shape: .Box { half: math.Vec3.new(0.44 * wide, 0.46 * tall, 0.5 * long) }
+                    pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, y, 0.5 * (fine[a * p.wide] + fine[b * p.wide])))), rot: p.rot, solid
+                })
+            }
+        }
+        .Turned => {
+            let n = p.rows.len() / 2
+            let steps = std.num.min(n - 1, 8)
+            for i in 0..steps {
+                let a = i * (n - 1) / steps
+                let b = (i + 1) * (n - 1) / steps
+                let r = std.f32.max(0.5 * (p.rows[a * 2] + p.rows[b * 2]), 0.01)
+                let tall = std.f32.max((p.rows[b * 2 + 1] - p.rows[a * 2 + 1]).abs(), 0.01)
+                let y = 0.5 * (p.rows[a * 2 + 1] + p.rows[b * 2 + 1])
+                for q in 0..2u64 {
+                    out.push(bxr.phys.Piece { shape: .Box { half: math.Vec3.new(r * 0.8, 0.5 * tall, r * 0.8) }, pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, y, 0.0))), rot: if q == 1 { p.rot.mul(quarter) } else { p.rot }, solid })
+                }
+            }
+        }
+        .Cut => {
+            let (low, high) = p.span()
+            let steps: u64 = 7
+            for i in 0..steps {
+                let z = mix(low.z, high.z, (i.to_f32() + 0.5) / steps.to_f32())
+                let (bottom, top) = p.crossing(z)
+                if top <= bottom { continue }
+                out.push(bxr.phys.Piece {
+                    shape: .Box { half: math.Vec3.new(h.x, std.f32.max(0.5 * (top - bottom), 0.005), std.f32.max(0.5 * (high.z - low.z) / steps.to_f32(), 0.005)) }
+                    pos: p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, 0.5 * (top + bottom), z))), rot: p.rot, solid
+                })
+            }
+        }
+        .Tube => {
+            let n = p.rows.len() / 3
+            let steps = std.num.min(n - 1, 12)
+            for i in 0..steps {
+                let a = i * (n - 1) / steps * 3
+                let b = (i + 1) * (n - 1) / steps * 3
+                let u = math.Vec3.new(p.rows[a], p.rows[a + 1], p.rows[a + 2])
+                let v = math.Vec3.new(p.rows[b], p.rows[b + 1], p.rows[b + 2])
+                let d = v.sub(u)
+                let long = std.f32.max(d.length(), 0.001)
+                out.push(bxr.phys.Piece {
+                    shape: .Capsule { radius: p.size.x, half: 0.5 * long }, pos: p.pos.add(p.rot.mul_vec3(u.add(v).scale(0.5)))
+                    rot: p.rot.mul(math.Quat.from_rotation_arc(math.Vec3.Y, d.scale(1.0 / long))), solid
+                })
+            }
+        }
+    }
+}
+
+/// Where a cut-out's outline is lowest and highest at `z`.
+priv fn Part.crossing(p: Part, z: f32) -> (f32, f32) {
+    let low: f32 = 1.0e6
+    let high: f32 = -1.0e6
+    let n = p.rows.len() / 2
+    for i in 0..n {
+        let j = (i + 1) % n
+        let az = p.rows[i * 2]
+        let bz = p.rows[j * 2]
+        if (az > z) == (bz > z) { continue }
+        let y = mix(p.rows[i * 2 + 1], p.rows[j * 2 + 1], (z - az) / (bz - az))
+        low = std.f32.min(low, y)
+        high = std.f32.max(high, y)
+    }
+    (low, high)
+}
+
+/// Kilograms of a part.
+fn Part.weight(p: Part) -> f32 {
+    if p.mass > 0.0 { return p.mass }
+    let r = p.size.x * 0.5
+    let kg = match p.kind {
+        .Wheel => 260.0 * std.f32.PI * r * r * p.size.y
+        .Track => 900.0 * p.size.x * p.size.y * p.size.z * 0.7
+        .Rotor => 4.0 * r + 2.0
+        .Prop => 3.0 * r + 1.0
+        .Wing => 14.0 * p.size.x * p.size.z
+        .Seat => 14.0
+        .Lamp | .Rope | .Lever => 0.5
+        .Leg => 60.0 * p.length * p.size.x * p.size.x * 4.0 + 0.5
+        .Gun => 1800.0 * std.f32.PI * r * r * p.size.z
+        .Magnet => 900.0 * p.size.x * p.size.y * p.size.z
+        _ => p.volume() * p.look.stuff.density()
+    }
+    std.f32.clamp(kg, 0.05, 100000.0)
+}

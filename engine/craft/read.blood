@@ -1,0 +1,554 @@
+/// Reads a blueprint. Whatever can be understood is; the rest is left out and said in `Plan.wrongs`, so
+/// that a slip costs one part and not the whole thing.
+namespace bxr.craft
+
+const MOST_PARTS: u64 = 160
+
+/// The keys that name a part's shape or what it does. The first of each row is the one errors name.
+const SHAPES: [str; 34] = [
+    "box", "cylinder", "capsule", "sphere", "cone", "wedge", "torus", "hull", "turned", "cut", "tube",
+    "wheel", "track", "rotor", "prop", "wing", "jet", "gun", "seat", "lamp", "rope", "magnet", "leg", "lever",
+    "rod", "cyl", "ball", "loft", "lathe", "outline", "propeller", "thruster", "cannon", "light",
+]
+
+/// Every other key a part may have.
+const FIELDS: [str; 43] = [
+    "name", "at", "turn", "on", "look", "color", "round", "mass", "mirror", "copies", "around", "about", "hinge", "slide", "swivel", "spin", "loose",
+    "pivot", "limits", "spring", "breaks", "force", "quick", "run", "steer", "free", "ghost", "power", "blades", "blast", "to", "end", "length", "deep",
+    "r", "every", "top", "along", "size", "taper", "bend", "axis", "solid",
+]
+
+priv fn nums(v: std.json.Value, what: str) -> Vec<f32> fails { Wrong } {
+    let out: Vec<f32> = []
+    if v.as_f64() is .Some(n) { out.push(within_reach(n, what)?); return out }
+    if !v.is_array() { fail Wrong { text: "\"$what\" is a number or a list of numbers; it got ${short(v)}." } }
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        if e.as_f64() is .Some(n) { out.push(within_reach(n, what)?); continue }
+        // Rows may be lists of their own.
+        if !e.is_array() { fail Wrong { text: "\"$what\" holds numbers; it got ${short(e)}." } }
+        for k in 0..e.len() {
+            let .Some(q) = e.at_view(k) else { continue }
+            out.push(within_reach(q.as_f64() ?? fail Wrong { text: "\"$what\" holds numbers; it got ${short(q)}." }, what)?)
+        }
+    }
+    if out.len() > 240 { fail Wrong { text: "\"$what\" has ${out.len()} numbers; 240 is the most." } }
+    out
+}
+
+priv fn within_reach(n: f64, what: str) -> f32 fails { Wrong } {
+    if !(n > -5000.0 && n < 100000.0) { fail Wrong { text: "\"$what\" has $n in it, which is too large; sizes are in metres." } }
+    n.to_f32()
+}
+
+fn short(v: std.json.Value) -> str {
+    let s = v.encode()
+    if s.len() <= 40 { return s }
+    let b: [u8] = s
+    "${words(b[0..37])}..."
+}
+
+fn number_of(v: std.json.Value, what: str) -> f32 fails { Wrong } {
+    within_reach(v.as_f64() ?? fail Wrong { text: "\"$what\" is a number; it got ${short(v)}." }, what)?
+}
+
+priv fn text_of(v: std.json.Value, what: str) -> str fails { Wrong } {
+    v.as_str() ?? fail Wrong { text: "\"$what\" is text; it got ${short(v)}." }
+}
+
+fn vector(v: std.json.Value, what: str) -> math.Vec3 fails { Wrong } {
+    let n = nums(v, what)?
+    if n.len() != 3 { fail Wrong { text: "\"$what\" is [x, y, z] in metres: x right, y up, -z forwards; it got ${short(v)}." } }
+    math.Vec3.new(n[0], n[1], n[2])
+}
+
+/// Degrees: one number turns about up, three are about x, y and z.
+fn turning(v: std.json.Value, what: str) -> math.Quat fails { Wrong } {
+    let n = nums(v, what)?
+    let k = std.f32.PI / 180.0
+    if n.len() == 1 { return math.Quat.from_rotation_y(n[0] * k) }
+    if n.len() != 3 { fail Wrong { text: "\"$what\" is degrees: one number about up, or [about x, about y, about z]; it got ${short(v)}." } }
+    math.Quat.from_euler(.Yxz, n[1] * k, n[0] * k, n[2] * k)
+}
+
+/// "x", "-z" or a direction.
+priv fn axis_of(v: std.json.Value, what: str) -> math.Vec3 fails { Wrong } {
+    if v.as_str() is .Some(s) {
+        let b: [u8] = s
+        let sign: f32 = if b.len() == 2 && b[0] == '-' { -1.0 } else { 1.0 }
+        let c = if b.len() > 0 { b[b.len() - 1] } else { ' ' }
+        if b.len() <= 2 {
+            if c == 'x' { return math.Vec3.X.scale(sign) }
+            if c == 'y' { return math.Vec3.Y.scale(sign) }
+            if c == 'z' { return math.Vec3.Z.scale(sign) }
+        }
+        fail Wrong { text: "\"$what\" is an axis, \"x\", \"y\", \"z\" or [x, y, z]; it got \"$s\"." }
+    }
+    if v.as_bool() is .Some(_) { return math.Vec3.Y }
+    let d = vector(v, what)?
+    if d.length() < 0.001 { fail Wrong { text: "\"$what\" needs a direction that isn't zero." } }
+    d.normalize_or_zero()
+}
+
+/// What `word` was most likely meant to be, if anything comes near.
+fn nearest(word: str, all: [str]) -> str {
+    let a: [u8] = word
+    let best: u64 = 3
+    let which = ""
+    for s in all {
+        let b: [u8] = s
+        let d = distance(a, b)
+        if d < best { best = d; which = s.clone() }
+    }
+    which
+}
+
+/// How many letters to add, drop or change.
+priv fn distance(a: [u8], b: [u8]) -> u64 {
+    if a.len() > 20 || b.len() > 20 { return 99 }
+    let row: [u64; 24] = [0u64; 24]
+    for j in 0..=b.len() { row[j] = j }
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            let swap = diagonal + (if a[i] == b[j] { 0 } else { 1 })
+            row[j + 1] = std.num.min(swap, std.num.min(up, row[j]) + 1)
+            diagonal = up
+        }
+    }
+    row[b.len()]
+}
+
+pub fn drive_word(s: str) -> Option<Drive> {
+    .Some(match s {
+        "none" | "" => .None, "car" | "truck" | "kart" | "buggy" => .Car, "bike" | "motorcycle" | "motorbike" | "scooter" => .Bike, "tank" => .Tank
+        "hover" | "hovercraft" => .Hover, "boat" | "ship" => .Boat, "plane" | "airplane" | "glider" => .Plane
+        "helicopter" | "heli" | "drone" | "copter" => .Helicopter, "fly" | "flying" | "ufo" | "spaceship" | "rocket" | "float" => .Fly
+        "walk" | "walker" | "legs" => .Walk, _ => return .None
+    })
+}
+
+fn pilot_word(s: str) -> Option<Pilot> {
+    .Some(match s {
+        "none" | "" => .Nobody, "follow" => .Follow, "circle" | "orbit" => .Circle, "wander" | "roam" => .Wander, "flee" | "avoid" => .Flee, _ => return .None
+    })
+}
+
+/// Reads all of it. What a thing is called and where it goes is the caller's to read.
+pub fn read_plan(v: std.json.Value) -> Plan {
+    let plan = Plan {}
+    if v.get_view("name") is .Some(n) { plan.name = n.as_str() ?? "" }
+    if v.get_view("drive") is .Some(d) {
+        let s = d.as_str() ?? "none"
+        if drive_word(s) is .Some(k) { plan.drive = k }
+        else { plan.wrongs.push("There is no drive \"$s\". There are car, bike, tank, hover, boat, plane, helicopter, fly and walk.") }
+    }
+    if v.get_view("pilot") is .Some(d) {
+        let s = d.as_str() ?? "none"
+        if pilot_word(s) is .Some(k) { plan.pilot = k }
+        else { plan.wrongs.push("There is no pilot \"$s\". There are follow, circle, wander and flee.") }
+    }
+    if v.get_view("speed") is .Some(s) { plan.speed = std.f32.clamp((s.as_f64() ?? 0.0).to_f32(), 0.0, 400.0) / 3.6 }
+    if v.get_view("mass") is .Some(s) { plan.mass = std.f32.clamp((s.as_f64() ?? 0.0).to_f32(), 0.0, 200000.0) }
+    if v.get_view("fixed") is .Some(s) { plan.fixed = s.as_bool() ?? false }
+    let .Some(parts) = v.get_view("parts") else { return plan }
+    if !parts.is_array() { plan.wrongs.push("\"parts\" is a list, like [{\"box\":[1,1,1]}]."); return plan }
+    // Names first, so that a formula may use a part that comes later.
+    let names: Vec<str> = []
+    for i in 0..parts.len() { if parts.at_view(i) is .Some(p) { names.push(given_name(p, names)) } }
+    // Where each name's first part ended up, for "on" and "to".
+    for i in 0..parts.len() {
+        let .Some(p) = parts.at_view(i) else { continue }
+        if plan.parts.len() >= MOST_PARTS { plan.wrongs.push("A thing has at most $MOST_PARTS parts; the rest was left out."); break }
+        one_part(mut plan, p, names, i) catch { Wrong { text } => { plan.wrongs.push("Part ${i + 1} \"${names[i]}\": $text") } }
+    }
+    // A rope may end on a part that came after it.
+    for i in 0..parts.len() {
+        let .Some(p) = parts.at_view(i) else { continue }
+        let .Some(t) = p.get_view("to") else { continue }
+        let .Some(to) = t.as_str() else { continue }
+        let end = find_part(plan.parts, to)
+        if end == NOWHERE { plan.wrongs.push("Part ${i + 1} \"${names[i]}\": there is no part \"$to\" to end on."); continue }
+        for k in 0..plan.parts.len() {
+            if plan.parts[k].kind != .Rope || plan.parts[k].name != names[i] { continue }
+            plan.parts[k].to = twin(plan.parts, end, plan.parts[k])
+            let e = plan.parts[plan.parts[k].to].pos
+            plan.parts[k].end = plan.parts[k].end.add(e)
+        }
+    }
+    plan.low = math.Vec3.splat(1.0e6)
+    plan.high = math.Vec3.splat(-1.0e6)
+    for p in plan.parts {
+        if p.kind == .Rope { continue }
+        let (a, b) = p.span()
+        for c in 0..8u64 {
+            let q = p.pos.add(p.rot.mul_vec3(math.Vec3.new(if c & 1 == 0 { a.x } else { b.x }, if c & 2 == 0 { a.y } else { b.y }, if c & 4 == 0 { a.z } else { b.z })))
+            plan.low = plan.low.min(q)
+            plan.high = plan.high.max(q)
+        }
+    }
+    if plan.parts.len() == 0 { plan.low = math.Vec3.ZERO; plan.high = math.Vec3.ZERO }
+    if v.get_view("look") is .Some(l) { if l.as_str() is .Some(s) {
+        let bad = ""
+        if read_look(s, mut bad) is .Some(k) { plan.repaint(k, names_stuff(s)) }
+        else { plan.wrongs.push("The look \"$bad\" isn't known. Say a colour or #rrggbb, and one of ${list(STUFF_WORDS[0..13])}.") }
+    } }
+    if v.get_view("scale") is .Some(k) { plan.enlarge(std.f32.clamp((k.as_f64() ?? 1.0).to_f32(), 0.02, 50.0)) }
+    plan
+}
+
+/// Whether a look says what a thing is made of, besides its colour.
+priv fn names_stuff(s: str) -> bool {
+    for w in STUFF_WORDS { if std.text.contains(s, w) { return true } }
+    for w in ["gold", "brass", "copper", "silver", "wooden", "glowing", "transparent"] { if std.text.contains(s, w) { return true } }
+    false
+}
+
+/// Its own name, or what it is, with a number where that is taken.
+priv fn given_name(p: std.json.Value, taken: [str]) -> str {
+    if p.get_view("name") is .Some(n) { if n.as_str() is .Some(s) { return s } }
+    let base = "part"
+    for s in SHAPES { if p.get_view(s) is .Some(_) { base = s.clone(); break } }
+    let name = base.clone()
+    let n: u64 = 1
+    while true {
+        let used = false
+        for t in taken { if t == name { used = true; break } }
+        if !used { return name }
+        n += 1
+        name = "$base$n"
+    }
+    name
+}
+
+/// The first part of that name.
+fn find_part(parts: [Part], name: str) -> u64 {
+    for i in 0..parts.len() { if parts[i].name == name { return i } }
+    NOWHERE
+}
+
+/// Of the parts with the name of `i`, the one on the same side and with the same number as `like`.
+priv fn twin(parts: [Part], i: u64, like: Part) -> u64 {
+    let best = i
+    for k in i..parts.len() {
+        if parts[k].name != parts[i].name { continue }
+        if parts[k].side == like.side && parts[k].copy == like.copy { return k }
+        if parts[k].side == like.side && parts[best].side != like.side { best = k }
+    }
+    best
+}
+
+priv fn canonical(s: str) -> str {
+    match s {
+        "rod" | "cyl" => "cylinder", "ball" => "sphere", "loft" => "hull", "lathe" => "turned", "outline" => "cut"
+        "propeller" => "prop", "thruster" => "jet", "cannon" => "gun", "light" => "lamp", _ => s.clone()
+    }
+}
+
+priv fn one_part(mut plan: Plan, v: std.json.Value, names: [str], at: u64) fails { Wrong } {
+    if !v.is_object() { fail Wrong { text: "a part is an object, like {\"box\":[1,0.5,2],\"at\":[0,1,0],\"look\":\"red paint\"}." } }
+    let p = Part { name: names[at].clone() }
+    let shape = ""
+    // Nothing misspelt goes by in silence.
+    if v is .Object { keys, .. } {
+        for each in 0..keys.len() {
+            let k: str = keys[each].clone()
+            let known = false
+            for s in SHAPES { if s == k { known = true; if shape == "" { shape = canonical(s) }; break } }
+            if !known { for s in FIELDS { if s == k { known = true; break } } }
+            if !known {
+                let near = nearest(k, SHAPES)
+                if near == "" { near = nearest(k, FIELDS) }
+                plan.wrongs.push("Part ${at + 1} \"${p.name}\": \"$k\" means nothing here and was ignored${if near == "" { "." } else { "; did you mean \"$near\"?" }}")
+            }
+        }
+    }
+    if shape == "" { fail Wrong { text: "it needs a shape: one of ${list(SHAPES[0..24])}." } }
+    let size: Vec<f32> = []
+    for s in SHAPES { if canonical(s) == shape { if v.get_view(s) is .Some(q) {
+        if q.as_bool() is .None { size = nums(q, shape)? }
+        break
+    } } }
+    shape_of(mut p, shape, size, v)?
+
+    // Its look.
+    let look = ""
+    if v.get_view("look") is .Some(l) { look = text_of(l, "look")? }
+    if v.get_view("color") is .Some(c) { look = "$look ${c.as_str() ?? ""}" }
+    if look != "" {
+        let bad = ""
+        if read_look(look, mut bad) is .Some(l) { p.look = l; p.looked = true }
+        else { plan.wrongs.push("Part ${at + 1} \"${p.name}\": the look \"$bad\" isn't known. Say a colour or #rrggbb, and one of ${list(STUFF_WORDS[0..13])}.") }
+    }
+
+    // Where it is.
+    if v.get_view("turn") is .Some(t) { p.rot = turning(t, "turn")? }
+    if v.get_view("along") is .Some(t) {
+        let d = axis_of(t, "along")?
+        p.rot = math.Quat.from_rotation_arc(math.Vec3.Y, d).mul(p.rot)
+    }
+    if v.get_view("at") is .Some(t) { p.pos = vector(t, "at")? }
+    let joint_at = p.pos
+    let pivot_said = false
+    if v.get_view("pivot") is .Some(t) { p.pivot = p.pos.add(p.rot.mul_vec3(vector(t, "pivot")?)); pivot_said = true } else { p.pivot = p.pos }
+    let _ = joint_at
+    let _ = pivot_said
+
+    // How it is held.
+    let axis_said = false
+    if v.get_view("axis") is .Some(a) { p.axis = axis_of(a, "axis")?; axis_said = true }
+    for k in 0..5u64 {
+        let word = ["hinge", "slide", "spin", "swivel", "loose"][k]
+        let .Some(j) = v.get_view(word) else { continue }
+        if j.as_bool() is .Some(b) { if !b { continue } }
+        p.joint = match k { 0 => .Hinge, 1 => .Slide, 2 => .Spin, 3 => .Swivel, _ => .Loose }
+        if k < 3 && !axis_said { p.axis = axis_of(j, word)? }
+    }
+    if v.get_view("limits") is .Some(l) {
+        let n = nums(l, "limits")?
+        if n.len() != 2 { fail Wrong { text: "\"limits\" is [lowest, highest], in degrees for a hinge and metres for a slide." } }
+        let k = if p.joint == .Slide { 1.0 } else { std.f32.PI / 180.0 }
+        p.low = std.f32.min(n[0], n[1]) * k
+        p.high = std.f32.max(n[0], n[1]) * k
+    }
+    if v.get_view("spring") is .Some(s) { p.spring = std.f32.clamp(number_of(s, "spring")?, 0.0, 20.0) }
+    if v.get_view("breaks") is .Some(s) { p.strength = std.f32.max(number_of(s, "breaks")?, 1.0) }
+    if v.get_view("force") is .Some(s) { p.force = std.f32.max(number_of(s, "force")?, 0.0) }
+    if v.get_view("quick") is .Some(s) { p.quick = number_of(s, "quick")?.abs() * (if p.joint == .Slide { 1.0 } else { std.f32.PI / 180.0 }) }
+    if v.get_view("mass") is .Some(s) { p.mass = std.f32.clamp(number_of(s, "mass")?, 0.01, 100000.0) }
+    if v.get_view("ghost") is .Some(s) { p.ghost = s.as_bool() ?? false }
+    if v.get_view("solid") is .Some(s) { p.ghost = !(s.as_bool() ?? true) }
+    if v.get_view("free") is .Some(s) { p.free = s.as_bool() ?? false }
+    if v.get_view("steer") is .Some(s) {
+        // `true` steers as far as it usually does.
+        p.steer = if s.as_bool() is .Some(b) { if b { 0.6 } else { 0.0 } } else { std.f32.clamp(number_of(s, "steer")?, -80.0, 80.0) * std.f32.PI / 180.0 }
+        p.count = 1
+    }
+    if v.get_view("run") is .Some(r) {
+        let text = if r.as_f64() is .Some(_) { r.encode() } else { text_of(r, "run")? }
+        p.run = Formula.read(text, names)?
+    }
+    if p.kind == .Rope {
+        if v.get_view("end") is .Some(e) { p.end = vector(e, "end")? }
+        if v.get_view("to") is .None { fail Wrong { text: "a rope says which part it ends on: {\"rope\":[0.02],\"at\":[0,5,0],\"on\":\"arm\",\"to\":\"hook\"}." } }
+    }
+
+    // What it sits on. Its place is then from the middle of that part.
+    let on = NOWHERE
+    if v.get_view("on") is .Some(o) {
+        let s = text_of(o, "on")?
+        on = find_part(plan.parts, s)
+        if on == NOWHERE { fail Wrong { text: "\"on\" names a part that comes earlier in the list; there is no \"$s\" before it." } }
+    }
+    let about = 0u64
+    if v.get_view("about") is .Some(a) { let d = axis_of(a, "about")?; about = if d.x.abs() > 0.5 { 1 } else if d.z.abs() > 0.5 { 2 } else { 0 } }
+    let step = math.Vec3.ZERO
+    let copies: u64 = 1
+    if v.get_view("copies") is .Some(c) {
+        let n = nums(c, "copies")?
+        if n.len() != 4 { fail Wrong { text: "\"copies\" is [how many, x, y, z]: that many in a row, each so much farther." } }
+        copies = std.f32.clamp(n[0], 1.0, 60.0).to_u64()
+        step = math.Vec3.new(n[1], n[2], n[3])
+    }
+    let around: u64 = 1
+    if v.get_view("around") is .Some(c) { around = std.f32.clamp(number_of(c, "around")?, 1.0, 60.0).to_u64() }
+    let mirror = false
+    if v.get_view("mirror") is .Some(m) { mirror = m.as_bool() ?? true }
+
+    let number: u32 = 0
+    for a in 0..around {
+        for c in 0..copies {
+            for m in 0..(if mirror { 2u64 } else { 1 }) {
+                if plan.parts.len() >= MOST_PARTS { fail Wrong { text: "it repeats past the $MOST_PARTS parts a thing may have." } }
+                let q = p.clone()
+                q.copy = number
+                q.pos = q.pos.add(step.scale(c.to_f32()))
+                q.pivot = q.pivot.add(step.scale(c.to_f32()))
+                q.end = q.end.add(if p.kind == .Rope && v.get_view("to") is .None { step.scale(c.to_f32()) } else { math.Vec3.ZERO })
+                if around > 1 {
+                    let angle = a.to_f32() * std.f32.TAU / around.to_f32()
+                    let t = if about == 1 { math.Quat.from_rotation_x(angle) } else if about == 2 { math.Quat.from_rotation_z(angle) } else { math.Quat.from_rotation_y(angle) }
+                    q.pos = t.mul_vec3(q.pos)
+                    q.pivot = t.mul_vec3(q.pivot)
+                    q.axis = t.mul_vec3(q.axis)
+                    q.rot = t.mul(q.rot)
+                }
+                if m == 1 { flip(mut q) }
+                if on != NOWHERE {
+                    // A mirrored part sits on the twin at its own side, where there is one.
+                    let to = twin(plan.parts, on, q)
+                    let mother = plan.parts[to].clone()
+                    q.on = to
+                    q.pos = mother.pos.add(mother.rot.mul_vec3(q.pos))
+                    q.pivot = mother.pos.add(mother.rot.mul_vec3(q.pivot))
+                    q.axis = mother.rot.mul_vec3(q.axis)
+                    q.rot = mother.rot.mul(q.rot)
+                    if m == 0 && around == 1 && mother.side < 0.0 { q.side = -1.0 }
+                }
+                plan.parts.push(q)
+            }
+            number += 1
+        }
+    }
+    // On a mirrored part, one part means one on each side.
+    if on != NOWHERE && !mirror && around == 1 && copies == 1 {
+        let mother = plan.parts[on].name.clone()
+        let made = plan.parts.len()
+        for k in on + 1..made - 1 {
+            if plan.parts[k].name != mother || plan.parts.len() >= MOST_PARTS { continue }
+            let q = p.clone()
+            q.copy = plan.parts[k].copy
+            if plan.parts[k].side < 0.0 { flip(mut q) }
+            let to = plan.parts[k].clone()
+            q.on = k
+            q.pos = to.pos.add(to.rot.mul_vec3(q.pos))
+            q.pivot = to.pos.add(to.rot.mul_vec3(q.pivot))
+            q.axis = to.rot.mul_vec3(q.axis)
+            q.rot = to.rot.mul(q.rot)
+            plan.parts.push(q)
+        }
+    }
+}
+
+/// Puts a part on the other side of x = 0. Turning about an axis goes the other way round in a mirror,
+/// so a pair of hinges opens like a pair of doors.
+priv fn flip(mut q: Part) {
+    q.side = -1.0
+    q.pos.x = -q.pos.x
+    q.pivot.x = -q.pivot.x
+    q.end.x = -q.end.x
+    q.rot = math.Quat.from_xyzw(q.rot.x, -q.rot.y, -q.rot.z, q.rot.w)
+    if q.joint == .Slide { q.axis.x = -q.axis.x } else { q.axis.y = -q.axis.y; q.axis.z = -q.axis.z }
+    // Custom shapes are the same on both sides, apart from pipes.
+    if q.form == .Tube { for i in 0..q.rows.len() / 3 { q.rows[i * 3] = -q.rows[i * 3] } }
+}
+
+/// What a shape's numbers mean.
+priv fn shape_of(mut p: Part, shape: str, n: [f32], v: std.json.Value) fails { Wrong } {
+    if v.get_view("round") is .Some(r) { p.round = std.f32.clamp(number_of(r, "round")?, 0.0, 10.0) }
+    let is_rows = shape == "hull" || shape == "turned" || shape == "cut" || shape == "tube"
+    if !is_rows { for x in n { if x <= 0.0 && shape != "rope" { fail Wrong { text: "\"$shape\" needs sizes above 0; it got $x." } } } }
+    let count = n.len()
+    match shape {
+        "box" | "wedge" => {
+            if count != 3 && count != 1 { fail Wrong { text: "\"$shape\" is [width, height, length]; it got $count number(s)." } }
+            p.form = if shape == "box" { .Box } else { .Wedge }
+            p.size = if count == 1 { sized(n[0], n[0], n[0]) } else { sized(n[0], n[1], n[2]) }
+        }
+        "cylinder" | "capsule" => {
+            if count != 2 { fail Wrong { text: "\"$shape\" is [radius, length]; it stands upright unless \"along\":\"x\" or \"z\" lays it down." } }
+            p.form = if shape == "capsule" { .Capsule } else { .Rod }
+            p.size = sized(2.0 * n[0], n[1], 2.0 * n[0])
+        }
+        "sphere" => {
+            if count != 1 && count != 3 { fail Wrong { text: "\"sphere\" is its radius, or [width, height, length] for an egg." } }
+            p.form = .Ball
+            p.size = if count == 1 { sized(2.0 * n[0], 2.0 * n[0], 2.0 * n[0]) } else { sized(n[0], n[1], n[2]) }
+        }
+        "cone" => {
+            if count != 2 && count != 3 { fail Wrong { text: "\"cone\" is [radius, height], or [foot radius, top radius, height] when it is cut off." } }
+            p.form = .Cone
+            p.size = sized(2.0 * n[0], n[count - 1], 2.0 * n[0])
+            if count == 3 {
+                p.taper = std.f32.clamp(n[1] / n[0], 0.0, 1.0)
+                if n[1] > n[0] { p.size = sized(2.0 * n[1], n[2], 2.0 * n[1]); p.taper = n[0] / n[1]; p.rot = math.Quat.from_rotation_x(std.f32.PI) }
+            }
+        }
+        "torus" => {
+            if count != 2 { fail Wrong { text: "\"torus\" is [radius, thickness]; it lies flat unless turned." } }
+            p.form = .Torus
+            p.size = sized(2.0 * n[0] + 2.0 * n[1], 2.0 * n[1], 2.0 * n[0] + 2.0 * n[1])
+        }
+        "hull" => rows_of(mut p, .Hull, n, v, "hull", "[z, width, height, y] rows from nose (-z) to tail", 3)?
+        "turned" => rows_of(mut p, .Turned, n, v, "turned", "[radius, y] rows from bottom to top", 2)?
+        "cut" => {
+            rows_of(mut p, .Cut, n, v, "cut", "[z, y] corners of its side view", 2)?
+            p.size.x = if v.get_view("deep") is .Some(d) { std.f32.clamp(number_of(d, "deep")?, 0.004, 100.0) } else { 0.1 }
+        }
+        "tube" => {
+            rows_of(mut p, .Tube, n, v, "tube", "[x, y, z] points along it", 3)?
+            p.size.x = if v.get_view("r") is .Some(d) { std.f32.clamp(number_of(d, "r")?, 0.002, 20.0) } else { 0.03 }
+        }
+        "wheel" => {
+            if count != 2 && count != 1 { fail Wrong { text: "\"wheel\" is [radius, width]; \"at\" is its hub." } }
+            p.kind = .Wheel
+            p.form = .Rod
+            p.size = sized(2.0 * n[0], if count == 2 { n[1] } else { n[0] * 0.6 }, 2.0 * n[0])
+        }
+        "track" => {
+            if count != 3 { fail Wrong { text: "\"track\" is [width, height, length], one belt; \"mirror\":true gives the other." } }
+            p.kind = .Track
+            p.size = sized(n[0], n[1], n[2])
+        }
+        "rotor" | "prop" => {
+            if count < 1 || count > 2 { fail Wrong { text: "\"$shape\" is [radius, blades]." } }
+            p.kind = if shape == "rotor" { .Rotor } else { .Prop }
+            p.count = if count == 2 { std.f32.clamp(n[1], 1.0, 12.0).to_u32() } else { 3 }
+            if v.get_view("blades") is .Some(b) { p.count = std.f32.clamp(number_of(b, "blades")?, 1.0, 12.0).to_u32() }
+            p.form = .Rod
+            p.size = sized(2.0 * n[0], 0.08, 2.0 * n[0])
+        }
+        "wing" => {
+            if count < 2 || count > 3 { fail Wrong { text: "\"wing\" is [span, chord], one flat surface; \"at\" is its middle." } }
+            p.kind = .Wing
+            p.size = sized(n[0], if count == 3 { n[2] } else { std.f32.max(n[1] * 0.1, 0.03) }, n[1])
+            if v.get_view("taper") is .Some(t) { p.taper = std.f32.clamp(number_of(t, "taper")?, 0.0, 1.0) } else { p.taper = 0.6 }
+            if v.get_view("bend") is .Some(t) { p.length = number_of(t, "bend")? }
+        }
+        "jet" => {
+            if count != 2 && count != 1 { fail Wrong { text: "\"jet\" is [radius, length]; its flame comes out at the back." } }
+            p.kind = .Jet
+            p.form = .Rod
+            p.size = sized(2.0 * n[0], if count == 2 { n[1] } else { n[0] * 3.0 }, 2.0 * n[0])
+        }
+        "gun" => {
+            if count != 2 { fail Wrong { text: "\"gun\" is [radius, length]; the barrel runs forwards from \"at\"." } }
+            p.kind = .Gun
+            p.form = .Rod
+            p.size = sized(2.0 * n[0], 2.0 * n[0], n[1])
+            p.power = 55.0
+            p.blast = if n[0] > 0.035 { 6.0 } else { 0.0 }
+            if v.get_view("every") is .Some(e) { p.quick = std.f32.max(number_of(e, "every")?, 0.05) } else { p.quick = if n[0] > 0.035 { 1.2 } else { 0.12 } }
+        }
+        "seat" => {
+            p.kind = .Seat
+            p.size = if count == 3 { sized(n[0], n[1], n[2]) } else { sized(0.5, 0.7, 0.5) }
+            // `true` is a bare place to sit, without a chair.
+            p.free = count == 0
+        }
+        "lamp" => { p.kind = .Lamp; p.form = .Ball; let r = if count > 0 { n[0] } else { 0.08 }; p.size = sized(2.0 * r, 2.0 * r, 2.0 * r) }
+        "rope" => { p.kind = .Rope; p.form = .Tube; p.size.x = if count > 0 && n[0] > 0.0 { std.f32.clamp(n[0], 0.003, 0.5) } else { 0.02 } }
+        "magnet" => { p.kind = .Magnet; p.form = .Rod; let r = if count > 0 { n[0] } else { 0.3 }; p.size = sized(2.0 * r, 0.5 * r, 2.0 * r); p.power = 1.0 }
+        "leg" => {
+            if count != 2 && count != 1 { fail Wrong { text: "\"leg\" is [length, thickness]; \"at\" is the hip." } }
+            p.kind = .Leg
+            p.length = std.f32.clamp(n[0], 0.1, 30.0)
+            let t = if count == 2 { n[1] } else { n[0] * 0.08 }
+            p.size = sized(t, t, t)
+        }
+        _ => { p.kind = .Lever; p.form = .Rod; p.size = if count == 2 { sized(2.0 * n[0], n[1], 2.0 * n[0]) } else { sized(0.04, 0.4, 0.04) } }
+    }
+    if v.get_view("power") is .Some(x) { p.power = std.f32.max(number_of(x, "power")?, 0.0) }
+    if v.get_view("blast") is .Some(x) { p.blast = std.f32.clamp(number_of(x, "blast")?, 0.0, 30.0) }
+    if v.get_view("length") is .Some(x) { p.length = std.f32.max(number_of(x, "length")?, 0.0) }
+}
+
+priv fn rows_of(mut p: Part, form: Form, n: [f32], v: std.json.Value, word: str, says: str, least: u64) fails { Wrong } {
+    p.form = form
+    // Rows say their own width, when they are lists.
+    let wide = least
+    if v.get_view(if v.get_view(word) is .Some(_) { word } else if word == "hull" { "loft" } else if word == "turned" { "lathe" } else { "outline" }) is .Some(q) {
+        if q.at_view(0) is .Some(r) { if r.is_array() { wide = r.len() } }
+        for i in 0..q.len() { if q.at_view(i) is .Some(r) { if r.is_array() && r.len() != wide { fail Wrong { text: "every row of \"$word\" needs as many numbers as the first; they are $says." } } } }
+    }
+    if wide < least || (wide > least && form != .Hull) || wide > 5 || n.len() % wide != 0 || n.len() / wide < 2 { fail Wrong { text: "\"$word\" is two or more $says." } }
+    if form == .Cut && n.len() / wide < 3 { fail Wrong { text: "\"cut\" needs three corners or more." } }
+    p.wide = wide
+    p.rows = n.to_vec()
+}
+
+priv fn sized(x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new(std.f32.clamp(x, 0.004, 400.0), std.f32.clamp(y, 0.004, 400.0), std.f32.clamp(z, 0.004, 400.0))
+}

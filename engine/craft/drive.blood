@@ -1,0 +1,240 @@
+/// Turns what a rider asks for into forces, so that whatever was built can be driven by a beginner: a
+/// helicopter hovers by itself, a motorcycle leans into its bends, and a plane never needs a rudder.
+namespace bxr.craft
+
+/// Metres a second at full speed, where the blueprint doesn't say.
+pub fn Drive.top(d: Drive) -> f32 {
+    match d { .Car => 28.0, .Bike => 32.0, .Tank => 11.0, .Hover => 24.0, .Boat => 15.0, .Plane => 65.0, .Helicopter => 38.0, .Fly => 26.0, .Walk => 3.5, .None => 0.0 }
+}
+
+fn Thing.top_speed(t: Thing) -> f32 { if t.plan.speed > 0.0 { t.plan.speed } else { t.plan.drive.top() } }
+
+priv fn larger(a: f32, b: f32) -> f32 { if a.abs() > b.abs() { a } else { b } }
+
+priv fn unit(v: f32) -> f32 { std.f32.clamp(v, -1.0, 1.0) }
+
+/// What the sticks mean for this drive: how much to turn, go, climb and slide.
+fn Thing.read_controls(mut t: Thing, dt: f32) {
+    let c = t.controls
+    let pedals = c.triggers.y - c.triggers.x
+    let turn: f32 = 0.0
+    let go: f32 = 0.0
+    let lift: f32 = 0.0
+    let slide: f32 = 0.0
+    match t.plan.drive {
+        .Car | .Bike | .Boat => { turn = larger(c.left.x, c.right.x); go = unit(c.left.y + pedals) }
+        .Tank | .Hover | .Walk => { turn = c.left.x; go = c.left.y }
+        .Helicopter | .Fly => { turn = c.left.x; lift = c.left.y; go = c.right.y; slide = c.right.x }
+        .Plane => { turn = larger(c.left.x, c.right.x); lift = larger(c.left.y, c.right.y); go = 1.0 - c.triggers.x }
+        .None => {}
+    }
+    // Hands aren't switches: everything comes on over a tenth of a second or so.
+    let k = 1.0 - std.f32.exp(-dt * 9.0)
+    t.steer += (unit(turn) - t.steer) * k
+    t.gas += (unit(go) - t.gas) * k
+    t.lift += (unit(lift) - t.lift) * k
+    t.whim += (unit(slide) - t.whim) * (if t.ridden { k } else { 0.0 })
+}
+
+/// A thing without a rider that knows where it wants to be.
+fn Thing.pilot_controls(mut t: Thing, target: math.Vec3, clock: f32) {
+    let c = Controls {}
+    let here = t.pos.add(t.rot.mul_vec3(t.middle))
+    let ahead = t.rot.mul_vec3(math.Vec3.NEG_Z)
+    let to = target.sub(here)
+    let seed = t.id.to_f32() * 1.7
+    let near = t.reach + 2.2
+    match t.plan.pilot {
+        .Circle => {
+            // Always a quarter turn ahead of where it is on the ring.
+            let out = math.Vec3.new(-to.x, 0.0, -to.z)
+            let ring = near + 5.0
+            let r = std.f32.max(out.length(), 0.1)
+            let spin = out.scale(1.0 / r)
+            to = to.add(math.Vec3.new(spin.x * 0.7 + spin.z * 0.7, 0.0, spin.z * 0.7 - spin.x * 0.7).scale(ring))
+            near = 0.5
+        }
+        .Wander => {
+            let a = bxr.geo.simplex2(3, clock * 0.05, seed) * 9.0
+            to = math.Vec3.new(target.x + std.f32.sin(a) * 18.0 - here.x, to.y, target.z + std.f32.cos(a) * 18.0 - here.z)
+            near = 1.5
+        }
+        .Flee => { if to.length() < 18.0 { to = to.neg() } else { near = 100.0 } }
+        _ => {}
+    }
+    let flat = math.Vec3.new(to.x, 0.0, to.z)
+    let away = flat.length()
+    let want = std.f32.atan2(flat.x, -flat.z)
+    let have = std.f32.atan2(ahead.x, -ahead.z)
+    let off = want - have
+    while off > std.f32.PI { off -= std.f32.TAU }
+    while off < -std.f32.PI { off += std.f32.TAU }
+    let turn = std.f32.clamp(off * 1.4, -1.0, 1.0)
+    let go = if away < near { 0.0 } else { std.f32.clamp((away - near) * 0.25, 0.0, 1.0) * std.f32.clamp(1.4 - off.abs(), 0.0, 1.0) }
+    let climb = std.f32.clamp((target.y + 1.2 + 0.5 * std.f32.sin(clock * 0.9 + seed) - here.y) * 0.7, -1.0, 1.0)
+    match t.plan.drive {
+        .Helicopter | .Fly => { c.left = math.Vec2.new(turn, climb); c.right = math.Vec2.new(0.0, go) }
+        .Plane => { c.left = math.Vec2.new(turn, std.f32.clamp((target.y + 14.0 - here.y) * 0.08, -0.6, 0.6)) }
+        _ => { c.left = math.Vec2.new(turn, if away < near { 0.0 } else { std.f32.max(go, 0.12) }) }
+    }
+    t.controls = c
+}
+
+/// Pushes the thing for this frame.
+fn Thing.run_drive(mut t: Thing, mut p: bxr.phys.Physics, clock: f32, dt: f32) {
+    let main = t.bodies[0]
+    let driven = t.ridden || t.plan.pilot != .Nobody
+    let up = t.rot.mul_vec3(math.Vec3.Y)
+    let nose = t.rot.mul_vec3(math.Vec3.NEG_Z)
+    let flat = math.Vec3.new(nose.x, 0.0, nose.z).normalize_or_zero()
+    let right = math.Vec3.new(-flat.z, 0.0, flat.x)
+    let v = p.velocity(main)
+    let top = t.top_speed()
+    let heart = p.center(main)
+    let g = -p.gravity.y
+    t.engine = std.f32.clamp(t.engine + dt * (if driven { 0.9 } else { -0.45 }), 0.0, 1.0)
+    let along = v.dot(nose)
+
+    // The way the ground lies, felt by the wheels.
+    let normal = math.Vec3.ZERO
+    let on: f32 = 0.0
+    let driving: f32 = 0.0
+    for i in 0..t.rims.len() {
+        let s = p.wheel(t.rims[i].id)
+        let r = t.rims[i]
+        r.lift = s.lift
+        r.turned = s.turned
+        r.spin = s.spin
+        r.grounded = s.grounded
+        if r.role == .Wheel { r.angle = s.steer }
+        t.rims[i] = r
+        if s.grounded { normal = normal.add(s.normal); on += 1.0 }
+        if r.role != .Pad && !r.free { driving += 1.0 }
+    }
+    t.grounded = on > 0.0
+    let ground = if on > 0.0 { normal.normalize_or_zero() } else { math.Vec3.Y }
+
+    let push = math.Vec3.ZERO
+    let blow = bxr.phys.Blow { input: 0.0 }
+    match t.plan.drive {
+        .None => {
+            for i in 0..t.rims.len() {
+                let r = t.rims[i]
+                if r.role != .Wheel { continue }
+                let told = t.told[r.part.to_u64()]
+                let run = !t.plan.parts[r.part.to_u64()].run.is_empty()
+                p.set_wheel(r.id, bxr.phys.Pedals { torque: if run { told * t.mass * 3.0 * r.radius / std.f32.max(driving, 1.0) } else { 0.0 }, top: 30.0, brake: if run && told != 0.0 { 0.0 } else { t.mass * 0.05 * r.radius } })
+            }
+            return
+        }
+        .Car | .Bike | .Tank | .Walk => {
+            let skid = t.plan.drive == .Tank || t.plan.drive == .Walk
+            let pull = std.f32.clamp(top * 0.32, 2.5, 9.0)
+            // Asking to go the other way brakes first.
+            let braking = driven && t.gas * along < 0.0 && along.abs() > 0.8 || !driven || t.gas.abs() < 0.03 && along.abs() < 1.2
+            let far = 0.0
+            for r in t.rims { far = std.f32.max(far, r.z.abs()) }
+            // No sharper than the tyres can hold, or it would slide or roll at speed.
+            let most = std.f32.min(0.62, std.f32.atan2(10.0 * 2.0 * std.f32.max(far, 0.4), along * along + 0.01))
+            for i in 0..t.rims.len() {
+                let r = t.rims[i]
+                if r.role == .Pad { continue }
+                let share = 1.0 / std.f32.max(driving, 1.0)
+                let force = t.mass * pull * share * r.radius
+                let pedals = bxr.phys.Pedals { top }
+                if skid {
+                    pedals.torque = t.gas * force
+                    // On the spot, one side goes back.
+                    if t.gas.abs() < 0.3 { pedals.torque += t.steer * -r.side * force * 0.6; pedals.top = std.f32.max(top * 0.4, 1.0) }
+                } else {
+                    pedals.steer = -t.steer * (if r.steer < 0.0 { -1.0 } else { 1.0 }) * std.f32.min(r.steer.abs(), most)
+                    pedals.torque = if r.free { 0.0 } else { t.gas * force * (if t.gas < 0.0 { 0.6 } else { 1.0 }) }
+                    if t.gas < 0.0 { pedals.top = top * 0.35 }
+                }
+                if braking && !(skid && t.steer.abs() > 0.05) { pedals.torque = 0.0; pedals.brake = t.mass * 8.0 * r.radius / std.f32.max(t.rims.len().to_f32(), 1.0) }
+                p.set_wheel(r.id, pedals)
+            }
+            let rate = t.steer * -(if t.plan.drive == .Walk { 1.2 } else { 1.0 })
+            match t.plan.drive {
+                .Bike => {
+                    // Leans until its weight and the bend are in balance, and stands on its own when parked.
+                    let turning = p.angular_velocity(main).y
+                    let lean = std.f32.clamp(along * turning / g, -1.0, 1.0)
+                    let side = nose.cross(ground)
+                    let tilt = if driven { ground.sub(side.scale(lean)) } else { ground.sub(side.scale(0.12)) }
+                    blow = bxr.phys.Blow { input: 1.0, up: tilt.normalize_or_zero(), free_turn: true }
+                }
+                .Car => blow = bxr.phys.Blow { input: if driven { if t.grounded { 0.3 } else { 0.5 } } else { 0.0 }, up: ground, free_turn: true }
+                .Tank => blow = bxr.phys.Blow { input: if driven && t.grounded { 0.8 } else { 0.0 }, up: ground, rate }
+                _ => blow = bxr.phys.Blow { input: 1.0, up: math.Vec3.Y.scale(0.6).add(ground.scale(0.4)).normalize_or_zero(), rate }
+            }
+        }
+        .Hover | .Boat => {
+            let afloat = t.grounded || t.plan.drive == .Hover || heart.y < t.wet(p)
+            if driven && (t.height < 2.5 || afloat) {
+                let ahead = v.dot(flat)
+                let aside = v.dot(right)
+                push = flat.scale(std.f32.clamp(t.gas * top - ahead, -top * 0.3, top * 0.4) * (if t.gas == 0.0 { 0.25 } else { 0.7 })).sub(right.scale(aside * 0.9))
+            }
+            blow = bxr.phys.Blow { input: if driven { 0.9 } else { 0.4 }, up: ground.add(right.scale(t.steer * 0.12 * std.f32.clamp(along / 8.0, -1.0, 1.0))).normalize_or_zero(), rate: -t.steer * 1.5 }
+        }
+        .Helicopter | .Fly => {
+            let heli = t.plan.drive == .Helicopter
+            let ready = std.f32.clamp((t.engine - 0.55) * 2.6, 0.0, 1.0)
+            let resting = t.height < 0.25 && t.lift < 0.1 && (heli || !driven)
+            // Where it should be going. Let go of the sticks and it stops where it is.
+            let slide = if t.ridden { t.whim } else { 0.0 }
+            let want = flat.scale(t.gas * top).add(right.scale(slide * top * 0.5))
+            let climb = t.lift * std.f32.min(top * 0.35, 8.0)
+            if !driven { climb = -2.2; want = math.Vec3.ZERO }
+            // It settles gently, however hard the stick is pushed down.
+            climb = std.f32.max(climb, -0.6 - t.height * 0.9)
+            if !heli && driven && t.height < 0.7 && t.lift > -0.3 { climb = std.f32.max(climb, (0.8 - t.height) * 2.0) }
+            let most = if heli { 7.5 } else { 14.0 }
+            let ask = want.sub(math.Vec3.new(v.x, 0.0, v.z)).scale(if heli { 0.75 } else { 1.3 })
+            let long = ask.length()
+            if long > most { ask = ask.scale(most / long) }
+            let rise = std.f32.clamp((climb - v.y) * 2.6, -8.0, 9.0)
+            if !resting && (ready > 0.0 || !driven) {
+                let hold = if driven { ready } else { 1.0 }
+                push = ask.scale(hold).add(math.Vec3.Y.scale((g + rise) * hold))
+            }
+            // It leans the way it is being pulled, as a real one has to.
+            let lean = if heli { math.Vec3.Y.scale(g).add(ask) } else { math.Vec3.Y.scale(g).add(ask.scale(0.5)).add(right.scale(t.steer * along * 0.25)) }
+            blow = bxr.phys.Blow { input: if resting { 0.0 } else { 1.0 }, up: lean.normalize_or_zero(), rate: -t.steer * 1.4 }
+            for i in 0..t.rims.len() { p.set_wheel(t.rims[i].id, bxr.phys.Pedals { brake: t.mass * 0.5 }) }
+        }
+        .Plane => {
+            let stall = top * 0.36
+            let share = std.f32.clamp(along * along / (stall * stall), 0.0, 1.0)
+            let rolling = t.grounded || t.height < 0.4
+            // On the ground it goes when the stick is pushed up, and in the air it goes until it is told not to.
+            let throttle = if !driven { 0.0 } else if rolling { std.f32.clamp(std.f32.max(t.lift, t.controls.triggers.y), 0.0, 1.0) * std.f32.min(t.engine * 1.6, 1.0) } else { std.f32.clamp(t.gas, 0.15, 1.0) }
+            push = nose.scale(std.f32.max(throttle * top * 0.22 * (1.0 - std.f32.clamp(along / top, 0.0, 1.0)) * 1.6, 0.0))
+            // Wings turn the way it moves towards the way it points, and carry it.
+            let wrong = nose.scale(along).sub(v)
+            let slip = wrong.scale(1.6 * share)
+            push = push.add(slip).add(math.Vec3.Y.scale(g * share * (if rolling && t.lift < 0.1 { 0.6 } else { 1.0 })))
+            push = push.sub(v.scale(0.012))
+            let climb = if rolling { std.f32.max(t.lift, 0.0) * 0.28 * share } else { t.lift * 0.6 - (1.0 - share) * 0.5 }
+            if !driven && !rolling { climb = -0.12 }
+            let bank = if rolling { 0.0 } else { t.steer * 0.95 }
+            let level = right.scale(std.f32.sin(bank)).add(math.Vec3.Y.scale(std.f32.cos(bank)))
+            let above = level.sub(flat.scale(std.f32.sin(climb)))
+            blow = bxr.phys.Blow { input: if rolling { 0.55 * std.f32.max(share, if driven { 0.25 } else { 0.0 }) } else { 1.0 }, up: above.normalize_or_zero(), rate: -t.steer * (if rolling { 0.8 * std.f32.clamp(along * 0.2, 0.0, 1.0) } else { 0.75 }) }
+            for i in 0..t.rims.len() {
+                let r = t.rims[i]
+                let stop = !driven || (throttle < 0.05 && rolling)
+                p.set_wheel(r.id, bxr.phys.Pedals { steer: -t.steer * r.steer * 0.6, brake: if stop { t.mass * 2.5 * r.radius / t.rims.len().to_f32() } else { 0.0 } })
+            }
+        }
+    }
+    if push != math.Vec3.ZERO { p.push(main, push.scale(t.mass), heart) }
+    if t.gyro is .Some(id) { p.blow(id, blow) }
+}
+
+/// How high the water is where the thing is, or far below it.
+fn Thing.wet(t: Thing, p: bxr.phys.Physics) -> f32 {
+    for w in p.waters { if (t.pos.x - w.at.x).abs() < w.half.x && (t.pos.z - w.at.z).abs() < w.half.y { return w.at.y + 0.5 } }
+    -1000.0
+}

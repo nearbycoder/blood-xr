@@ -1,0 +1,170 @@
+/// Changing a blueprint: the JSON it was built from stays the truth, so a change is a new blueprint.
+namespace bxr.craft
+
+pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> { .Some(v.get_view(key)?.clone()) }
+
+pub fn text_field(v: std.json.Value, key: str) -> Option<str> { v.get_view(key)?.as_str() }
+
+pub fn number_field(v: std.json.Value, key: str) -> Option<f32> {
+    let n = v.get_view(key)?.as_f64()?
+    if n > -100000.0 && n < 100000.0 { .Some(n.to_f32()) } else { .None }
+}
+
+pub fn flag_field(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) { .Some(f) => f.as_bool() ?? false, .None => false }
+}
+
+/// `v` with one field set, or without it when `to` is null.
+pub fn with_field(v: std.json.Value, key: str, to: std.json.Value) -> std.json.Value {
+    let o = std.json.ObjectBuilder.new()
+    let done = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if !done && !to.is_null() { o.push(key, to.clone()) }
+                done = true
+            } else { o.push(keys[i], values[i].clone()) }
+        }
+    }
+    if !done && !to.is_null() { o.push(key, to.clone()) }
+    o.finish()
+}
+
+/// Every field of `more` set on `v`.
+pub fn merged(v: std.json.Value, more: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    if more is .Object { keys, values } {
+        // A part has one shape. A new one takes the place of the old.
+        let shaped = false
+        for k in 0..keys.len() { for s in SHAPES { if s == keys[k] { shaped = true } } }
+        if shaped { for s in SHAPES { if out.get_view(s) is .Some(_) { out = with_field(out, s, .Null) } } }
+        for i in 0..keys.len() { out = with_field(out, keys[i], values[i]) }
+    }
+    out
+}
+
+priv fn as_list(items: [std.json.Value]) -> std.json.Value {
+    // The writer is the only way to a list from a number of values that isn't known.
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for v in items { w.value(v) }
+    w.end_array()
+    std.json.Value.parse(w.finish()) catch { std.json.Bad { .. } => .Null }
+}
+
+/// The names parts go by, in the order of the list.
+fn names_of(parts: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..parts.len() { if parts.at_view(i) is .Some(p) { names.push(given_name(p, names)) } }
+    names
+}
+
+/// Applies `{"set":{part:{..}},"remove":[part],"parts":[more],"look":..,"scale":..,"name":..}` and any
+/// other field of a blueprint. What couldn't be done is put in `wrongs`.
+pub fn changed(v: std.json.Value, by: std.json.Value, mut wrongs: Vec<str>) -> std.json.Value {
+    let out = v.clone()
+    let parts: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    if v.get_view("parts") is .Some(p) {
+        names = names_of(p)
+        for i in 0..p.len() { if p.at_view(i) is .Some(q) {
+            // Written down, as a name that was given by its place would change with the list.
+            let one = q.clone()
+            if q.get_view("name") is .None && q.is_object() { one = with_field(q, "name", .Str { value: names[i].clone() }) }
+            parts.push(one)
+        } }
+    }
+    let touched = false
+    if by.get_view("remove") is .Some(r) {
+        let gone: Vec<str> = []
+        if r.as_str() is .Some(s) { gone.push(s) }
+        for i in 0..r.len() { if r.at_view(i) is .Some(q) { if q.as_str() is .Some(s) { gone.push(s) } } }
+        for g in gone {
+            let found = false
+            let i: u64 = 0
+            while i < names.len() {
+                if names[i] != g { i += 1; continue }
+                found = true
+                touched = true
+                let _ = names.remove(i) catch { _ => break }
+                let _ = parts.remove(i) catch { _ => break }
+            }
+            if !found { wrongs.push("There is no part \"$g\" to remove. Its parts are ${list(distinct(names))}.") }
+        }
+    }
+    if by.get_view("set") is .Some(s) { if s is .Object { keys, values } {
+        for k in 0..keys.len() {
+            let name: str = keys[k].clone()
+            let found = false
+            for i in 0..names.len() {
+                if name != "*" && names[i] != name { continue }
+                found = true
+                touched = true
+                parts[i] = merged(parts[i], values[k])
+            }
+            if !found { wrongs.push("There is no part \"$name\" to change. Its parts are ${list(distinct(names))}.") }
+        }
+    } }
+    if by.get_view("parts") is .Some(more) {
+        for i in 0..more.len() { if more.at_view(i) is .Some(q) { parts.push(q.clone()); touched = true } }
+    }
+    if touched { out = with_field(out, "parts", as_list(parts)) }
+    if by is .Object { keys, values } {
+        for k in 0..keys.len() {
+            let key: str = keys[k].clone()
+            match key {
+                "set" | "remove" | "parts" | "at" | "turn" | "thing" | "from" | "ride" | "count" | "push" | "boom" | "near" => {}
+                // Half as large twice is a quarter.
+                "scale" => {
+                    let have = number_field(v, "scale") ?? 1.0
+                    let k2 = std.f32.clamp(have * (values[k].as_f64()?.to_f32() ?? 1.0), 0.02, 50.0)
+                    out = with_field(out, "scale", std.json.Value.from_f64(k2.to_f64()))
+                }
+                _ => out = with_field(out, key, values[k])
+            }
+        }
+    }
+    out
+}
+
+fn distinct(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { let had = false; for o in out { if o == n { had = true; break } }; if !had { out.push(n.clone()) } }
+    out
+}
+
+/// Makes everything `k` times as large. What is said in kilograms and newtons grows with it.
+fn Plan.enlarge(mut plan: Plan, k: f32) {
+    let k3 = k * k * k
+    for i in 0..plan.parts.len() {
+        let p = plan.parts[i].clone()
+        p.size = p.size.scale(k)
+        for j in 0..p.rows.len() { if p.form != .Hull || p.wide < 5 || j % p.wide != 4 { p.rows[j] *= k } }
+        p.pos = p.pos.scale(k)
+        p.pivot = p.pivot.scale(k)
+        p.end = p.end.scale(k)
+        if p.kind != .Wing { p.length *= k }
+        if p.round > 0.0 && p.form != .Hull { p.round *= k }
+        if p.joint == .Slide { p.low *= k; p.high *= k }
+        p.mass *= k3
+        p.force *= k3 * k
+        if p.kind == .Jet || p.kind == .Rotor || p.kind == .Prop { p.power *= k3 }
+        p.blast *= std.f32.sqrt(k)
+        plan.parts[i] = p
+    }
+    plan.mass *= k3
+    plan.low = plan.low.scale(k)
+    plan.high = plan.high.scale(k)
+}
+
+/// Paints everything that is painted. A look that names a stuff goes on all but glass, tyres and lights.
+fn Plan.repaint(mut plan: Plan, look: LookOf, whole: bool) {
+    for i in 0..plan.parts.len() {
+        let had = plan.parts[i].look.stuff
+        let kind = plan.parts[i].kind
+        if had == .Glass || had == .Glow || had == .Rubber || kind == .Wheel || kind == .Track || kind == .Lamp || kind == .Rope { continue }
+        if !whole && had != .Paint && had != .Plastic && had != .Cloth && had != .Flesh { continue }
+        plan.parts[i].look = if whole { look } else { LookOf { stuff: had, color: look.color } }
+        plan.parts[i].looked = true
+    }
+}
