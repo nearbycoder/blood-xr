@@ -1,0 +1,349 @@
+/// Whole runs of the bench, with frames made up as a page or a headset would send them.
+namespace workbench
+
+struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32> }
+
+fn start(mode: u32, blend: u32) -> Sim {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.mode = mode
+    f.blend = blend
+    f.dt = 1.0 / 90.0
+    f.head = if mode == bxr.abi.MODE_FLAT {
+        bxr.input.Pose { pos: v3(0.0, 1.5, 0.3), rot: math.Quat.from_rotation_x(-0.46) }
+    } else {
+        bxr.input.Pose { pos: v3(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
+    }
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.IDENTITY }
+    f.views[0].proj.x_axis.x = 0.9
+    f.views[0].proj.y_axis.y = 1.6
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    Sim {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn tick(mut s: Sim) {
+    s.f.time += s.f.dt
+    let f = s.f
+    s.w.rig.apply(mut f)
+    s.w.begin()
+    update(mut s.g, mut s.w, f)
+    s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+}
+
+fn run(mut s: Sim, seconds: f32) { for _ in 0..(seconds * 90.0).to_u64() { tick(mut s) } }
+
+/// A piece on the bench, and in the world.
+fn place_of(s: Sim, i: u64) -> math.Vec3 { let (pos, _) = s.g.p.pose(s.g.ids[i]); pos }
+fn world_of(s: Sim, i: u64) -> math.Vec3 { s.g.stand.point(place_of(s, i)) }
+
+/// Puts the page's cursor on a point of the world.
+fn cursor(mut s: Sim, at: math.Vec3) {
+    let l = s.f.head.rot.conjugate().mul_vec3(at.sub(s.f.head.pos))
+    s.f.desktop.cursor = math.Vec2.new(l.x / -l.z * 0.9, l.y / -l.z * 1.6)
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = 3
+}
+
+fn button(mut s: Sim, down: bool) {
+    s.f.hands[1].trigger = if down { 1.0 } else { 0.0 }
+    s.f.hands[1].buttons = if down { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+/// Holds a controller so that its mallet points down with the head's middle at `at`.
+fn mallet(mut s: Sim, hand: u64, at: math.Vec3, grip: bool) {
+    let rot = math.Quat.from_rotation_x(-std.f32.HALF_PI)
+    let pose = bxr.input.Pose { pos: at.add(v3(0.0, HEAD_AHEAD, 0.0)), rot }
+    s.f.hands[hand].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[hand].tracked = 3
+    s.f.hands[hand].linear_vel = pose.pos.sub(s.f.hands[hand].aim.pos).scale(1.0 / s.f.dt)
+    s.f.hands[hand].aim = pose
+    s.f.hands[hand].grip = pose
+    s.f.hands[hand].squeeze = if grip { 1.0 } else { 0.0 }
+    s.f.hands[hand].buttons = if grip { bxr.abi.BTN_SQUEEZE } else { 0 }
+}
+
+fn glide_mallet(mut s: Sim, hand: u64, from: math.Vec3, to: math.Vec3, seconds: f32, grip: bool) {
+    let n = (seconds * 90.0).to_u64()
+    for i in 0..n {
+        mallet(mut s, hand, from.lerp(to, (i + 1).to_f32() / n.to_f32()), grip)
+        tick(mut s)
+    }
+}
+
+fn put_joint(mut s: Sim, hand: u64, joint: u64, at: math.Vec3) {
+    let k = joint_word_of(hand, joint)
+    s.f.joint_words[k] = at.x
+    s.f.joint_words[k + 1] = at.y
+    s.f.joint_words[k + 2] = at.z
+    s.f.joint_words[k + 6] = 1.0
+    s.f.joint_words[k + 7] = 0.008
+}
+
+fn joint_word_of(hand: u64, joint: u64) -> u64 { (hand * bxr.abi.JOINT_COUNT + joint) * bxr.abi.JOINT_STRIDE }
+
+/// A flat, open hand pointing away from the person, its index fingertip at `at`. `pinch` brings the
+/// thumb to it.
+fn open_hand(mut s: Sim, hand: u64, at: math.Vec3, pinch: bool) {
+    s.f.hands[hand].kind = bxr.abi.HAND_TRACKED_HAND
+    s.f.hands[hand].tracked = 7
+    let wrist = at.add(v3(0.02, 0.0, 0.185))
+    s.f.hands[hand].grip = still(wrist)
+    s.f.hands[hand].aim = still(at)
+    put_joint(mut s, hand, 0, wrist)
+    for i in 0..4u64 {
+        let x = -0.02 + i.to_f32() * 0.02
+        let zs: [f32; 5] = [-0.03, -0.095, -0.14, -0.165, -0.185]
+        for k in 0..5u64 { put_joint(mut s, hand, 5 + i * 5 + k, wrist.add(v3(x, 0.0, zs[k]))) }
+    }
+    let base = wrist.add(v3(-0.03, -0.01, -0.02))
+    let end = at.add(if pinch { v3(0.0, -0.008, 0.0) } else { v3(-0.06, 0.0, 0.06) })
+    for k in 0..4u64 { put_joint(mut s, hand, 1 + k, base.lerp(end, k.to_f32() / 3.0)) }
+}
+
+fn put_plane(mut s: Sim, i: u64, pos: math.Vec3, half: math.Vec2, label: u32) {
+    let k = i * bxr.abi.PLANE_STRIDE
+    s.f.plane_words[k] = pos.x
+    s.f.plane_words[k + 1] = pos.y
+    s.f.plane_words[k + 2] = pos.z
+    s.f.plane_words[k + 6] = 1.0
+    s.f.plane_words[k + 7] = half.x
+    s.f.plane_words[k + 8] = half.y
+    s.f.plane_words[k + 9] = label.to_f32()
+    s.f.plane_words[k + 10] = (i + 1).to_f32()
+    if s.f.plane_count <= i { s.f.plane_count = i + 1 }
+}
+
+const LAST_DOMINO: u64 = FIRST_DOMINO + DOMINOES - 1
+const TOWER_TOP: u64 = FIRST_DOMINO + DOMINOES + 3 * STOREYS + 1
+/// The first cube of the pile, and the four that lie on top of it.
+const CUBES: u64 = FIRST_DOMINO + DOMINOES + 2 * (3 * STOREYS + 2)
+const TOP_CUBES: u64 = CUBES + 4
+
+fn all_home(s: Sim) -> bool {
+    for i in 0..s.g.parts.len() { if place_of(s, i).distance(s.g.parts[i].pos) > 0.006 { return false } }
+    true
+}
+
+test "left alone, the bench starts the chain, rings the bell and brings the tower down, then tidies up" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    let top = place_of(s, TOWER_TOP).y
+    let rang: f32 = 0.0
+    for k in 0..900u64 {
+        tick(mut s)
+        if rang == 0.0 && s.g.gate_open[1] { rang = k.to_f32() / 90.0 }
+    }
+    assert rang > 1.0 && rang < 5.0
+    assert place_of(s, TOWER_TOP).y < top * 0.4
+    run(mut s, 4.0)
+    assert s.g.shows == 2
+}
+
+test "untouched, everything keeps still where it was put" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.1)
+    s.g.touched = true
+    run(mut s, 5.0)
+    assert all_home(s)
+    assert s.g.p.awake_count() == 0
+}
+
+test "a click on the first domino topples them all, and calls the show off" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.8)
+    assert s.g.stage == .Armed
+    let at = world_of(s, FIRST_DOMINO).add(v3(-0.005, 0.02, 0.0))
+    // From the left, so that the tap goes along the chain.
+    s.f.head.pos = v3(-1.2, 1.3, -0.80)
+    s.f.head.rot = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, at.sub(s.f.head.pos).normalize_or_zero())
+    cursor(mut s, at)
+    run(mut s, 0.1)
+    button(mut s, true)
+    run(mut s, 0.05)
+    assert s.g.stage == .Ready
+    button(mut s, false)
+    run(mut s, 4.0)
+    assert !s.g.gate_open[0]
+    // The bell rang, so the chain ran all the way.
+    assert s.g.gate_open[1]
+}
+
+test "blocks dragged to the ring stack in its middle, and the best is saved" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    for i in 0..3u64 {
+        let at = world_of(s, TOP_CUBES + 2 + i).add(v3(0.0, 0.02, 0.01))
+        if i == 2 { at = world_of(s, TOP_CUBES).add(v3(0.0, 0.02, 0.01)) }
+        cursor(mut s, at)
+        run(mut s, 0.1)
+        button(mut s, true)
+        run(mut s, 0.35)
+        cursor(mut s, s.g.stand.point(RING))
+        run(mut s, 0.7)
+        button(mut s, false)
+        run(mut s, 0.4)
+    }
+    run(mut s, 1.2)
+    assert near(s.g.record.now, 0.15, 0.003)
+    assert near(s.g.record.best, 0.15, 0.003)
+    assert is_standing(s)
+}
+
+fn is_standing(s: Sim) -> bool { place_of(s, TOWER_TOP).distance(s.g.parts[TOWER_TOP].pos) < 0.006 }
+
+test "a controller lifts a block, sets it down gently, and throws it" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    run(mut s, 0.2)
+    let k = TOP_CUBES + 3
+    let above = world_of(s, k).add(v3(0.0, 0.05, 0.0))
+    glide_mallet(mut s, 1, above.add(v3(0.0, 0.3, 0.0)), above, 0.5, false)
+    glide_mallet(mut s, 1, above, above, 0.1, true)
+    assert s.g.held[1] == k.to_u32()
+    let high = above.add(v3(0.0, 0.15, 0.0))
+    glide_mallet(mut s, 1, above, high, 0.4, true)
+    let ring = s.g.stand.point(RING)
+    let over = v3(ring.x, high.y, ring.z)
+    glide_mallet(mut s, 1, high, over, 0.6, true)
+    let down = v3(ring.x, ring.y + 0.076, ring.z)
+    glide_mallet(mut s, 1, over, down, 0.5, true)
+    glide_mallet(mut s, 1, down, down, 0.2, true)
+    glide_mallet(mut s, 1, down, over, 0.4, false)
+    run(mut s, 0.5)
+    assert s.g.held[1] == NOBODY
+    assert near(s.g.record.now, 0.05, 0.003)
+    assert is_standing(s)
+
+    // Again, and off over the front of the bench.
+    let grab = world_of(s, k).add(v3(0.0, 0.05, 0.0))
+    glide_mallet(mut s, 1, over, grab, 0.4, false)
+    glide_mallet(mut s, 1, grab, grab, 0.1, true)
+    glide_mallet(mut s, 1, grab, high, 0.3, true)
+    let from = high
+    for i in 0..18u64 {
+        let to = from.add(v3(0.0, 0.01, 0.025))
+        mallet(mut s, 1, to, i < 16)
+        tick(mut s)
+        from = to
+    }
+    assert s.g.p.velocity(s.g.ids[k]).z > 1.2
+    run(mut s, 1.5)
+    assert world_of(s, k).y < 0.1
+}
+
+test "a finger pushes a domino over, and an open hand can pinch a block" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    run(mut s, 0.2)
+    s.g.touched = true
+    let k = LAST_DOMINO - 6
+    let at = world_of(s, k).add(v3(0.0, 0.02, 0.0))
+    for i in 0..60u64 {
+        open_hand(mut s, 1, at.add(v3(0.0, 0.0, 0.10 - i.to_f32() * 0.0018)), false)
+        tick(mut s)
+    }
+    run(mut s, 0.6)
+    assert place_of(s, k).distance(s.g.parts[k].pos) > 0.01
+    assert s.g.touched
+
+    let cube = TOP_CUBES + 3
+    let top = world_of(s, cube).add(v3(0.0, 0.034, 0.0))
+    for i in 0..60u64 {
+        open_hand(mut s, 1, at.lerp(top, i.to_f32() / 59.0).add(v3(0.0, 0.1 * (1.0 - i.to_f32() / 59.0), 0.0)), false)
+        tick(mut s)
+    }
+    for i in 0..60u64 {
+        open_hand(mut s, 1, top.add(v3(0.0, i.to_f32() * 0.002, 0.0)), true)
+        tick(mut s)
+    }
+    assert s.g.held[1] == cube.to_u32()
+    assert place_of(s, cube).y > 0.15
+}
+
+test "in a real room the bench lies on the table, and what falls off lands on it" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
+    put_plane(mut s, 0, v3(0.0, 0.0, 0.0), math.Vec2.new(3.0, 3.0), LABEL_FLOOR)
+    put_plane(mut s, 1, v3(0.2, 0.72, -1.1), math.Vec2.new(1.1, 0.6), LABEL_TABLE)
+    run(mut s, 3.0)
+    assert s.g.on_real
+    assert near(s.g.stand.pos.y, 0.72 + LIE, 1e-4)
+    // Beside the bench but on the table, and beyond the table.
+    s.g.p.teleport(s.g.ids[CUBES + 4], v3(0.78, 0.1, 0.0), math.Quat.IDENTITY)
+    s.g.p.teleport(s.g.ids[CUBES + 5], v3(0.0, 0.1, 1.2), math.Quat.IDENTITY)
+    run(mut s, 1.5)
+    assert near(world_of(s, CUBES + 4).y, 0.745, 0.002)
+    assert near(world_of(s, CUBES + 5).y, 0.025, 0.002)
+    // The table is measured again, a little higher.
+    put_plane(mut s, 1, v3(0.2, 0.73, -1.1), math.Vec2.new(1.1, 0.6), LABEL_TABLE)
+    run(mut s, 1.0)
+    assert world_of(s, CUBES + 4).y > 0.74
+}
+
+test "carrying the bench takes along what is on it and nothing else" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
+    run(mut s, 0.2)
+    s.g.touched = true
+    s.g.p.teleport(s.g.ids[CUBES + 4], v3(1.0, -0.5, 0.2), math.Quat.IDENTITY)
+    run(mut s, 1.5)
+    let floor = world_of(s, CUBES + 4)
+    let was = s.g.stand
+    let bar = s.w.pos(s.g.handle)
+    glide_mallet(mut s, 0, bar.add(v3(0.0, 0.2, 0.15)), bar, 0.5, false)
+    glide_mallet(mut s, 0, bar, bar, 0.1, true)
+    assert s.g.moving_stand
+    glide_mallet(mut s, 0, bar, bar.add(v3(-0.3, -0.2, -0.1)), 1.0, true)
+    glide_mallet(mut s, 0, bar.add(v3(-0.3, -0.2, -0.1)), bar.add(v3(-0.3, -0.2, -0.1)), 1.0, true)
+    glide_mallet(mut s, 0, bar.add(v3(-0.3, -0.2, -0.1)), bar.add(v3(-0.3, -0.2, -0.1)), 0.3, false)
+    assert !s.g.moving_stand
+    assert was.pos.y - s.g.stand.pos.y > 0.15
+    assert world_of(s, CUBES + 4).distance(floor) < 0.003
+    assert place_of(s, TOWER_TOP).distance(s.g.parts[TOWER_TOP].pos) < 0.003
+}
+
+test "reset sends everything home, even what is held" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 8.0)
+    assert !all_home(s)
+    cursor(mut s, world_of(s, CUBES))
+    button(mut s, true)
+    run(mut s, 0.5)
+    tidy(mut s.g, mut s.w)
+    button(mut s, false)
+    run(mut s, 2.0)
+    assert all_home(s)
+    assert s.g.stage == .Ready
+}
+
+test "no frame allocates once warm: a show and its tidying on a page" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 14.0)
+    let before = std.perf.heap_allocs()
+    run(mut s, 14.0)
+    assert std.perf.heap_allocs() == before
+}
+
+test "no frame allocates once warm: hands, throws and planes in a real room" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
+    put_plane(mut s, 0, v3(0.0, 0.0, 0.0), math.Vec2.new(3.0, 3.0), LABEL_FLOOR)
+    put_plane(mut s, 1, v3(0.2, 0.72, -1.1), math.Vec2.new(1.1, 0.6), LABEL_TABLE)
+    // Saving a new best makes a string. No other frame may.
+    s.g.record.best = 9.0
+    let before: u64 = 0
+    for round in 0..4u64 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        for i in 0..360u64 {
+            let t = i.to_f32() / 90.0
+            let at = s.g.stand.point(v3(std.f32.sin(t * 1.9) * 0.5, 0.06, std.f32.cos(t * 2.3) * 0.25))
+            open_hand(mut s, 0, at, i % 90 > 45)
+            mallet(mut s, 1, s.g.stand.point(v3(std.f32.cos(t * 2.1) * 0.5, 0.05, std.f32.sin(t * 2.9) * 0.25)), i % 60 > 30)
+            tick(mut s)
+        }
+        tidy(mut s.g, mut s.w)
+        run(mut s, 1.5)
+    }
+    assert std.perf.heap_allocs() == before
+}
