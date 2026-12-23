@@ -116,7 +116,7 @@ renderer.drawXR(x, xrFrame, viewerPose)
 renderer.unbindSession()
 renderer.adjust({ scale, foveation, samples })  // several at once, so buffers are made again only once
 renderer.setOverlayMesh(id, vertices, indices)  // what the host draws over the experience: see "The menu"
-renderer.setOverlayMaterials(table, count)      // up to 16, besides the experience's 64
+renderer.setOverlayMaterials(table, count)      // up to 16, besides the experience's own
 renderer.overlay = { inst, draws, instanceCount, drawCount }   // or null. Set it before `begin`
 renderer.overlayWanted                          // true until it has the overlay's meshes and materials
 ```

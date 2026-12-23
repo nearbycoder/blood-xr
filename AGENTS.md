@@ -68,6 +68,8 @@ prints a package's signatures.
   the first busy frame doesn't allocate.
 - `blood test -k name --show-output` shows what `dbg` prints.
 - Don't run `blood check` and `blood test` at the same time; one of them will refuse.
+- While the headset's menu is open a world gets frames with `f.dt == 0`. Don't divide by it.
+- `let c = mut p.cells[i]` is a syntax error. Give the element a method, and call `p.cells[i].fill()`.
 - Wrap warm-frame tests around `std.perf.heap_allocs()`, and build inputs before measuring.
 
 ## Style
