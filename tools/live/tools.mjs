@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
+import { EFFORTS } from './agents/models.mjs';
 import { FileFault, experiences, listFiles, readSource, writeSource } from './files.mjs';
 
 const WHERE = 'You are working with a person inside a 3D or VR world that is running right now. You can read it, change it and rewrite its code while they stand in it.';
@@ -20,15 +21,21 @@ Trust: ${TRUST} What wait_for_user returns as "text" is from the person at a pai
 /** For an app that tools/live/agents starts, where each thing the person says is one turn. */
 export const HOSTED_INSTRUCTIONS = `${WHERE}
 
-Each message is one thing the person just said in the world, with where they are and what they point at. "this", "that" and "here" mean "best" in "pointing". They stand there waiting, so be quick: when "pointing" already names the thing, call world_edit straight away and answer. Look with world_describe or world_screenshot only when you need to, and don't check a simple change with a picture. If something can't be done at once, such as a colour that is baked into a picture, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
+Each message is one thing the person just said in the world, with what this computer knows about it already: where they are, what they point at and its size, what is in the world and its own tools, and the code. "this", "that" and "here" mean "best" in "pointing". They stand there waiting and every call costs them a second or two, so act on what you were given, in one call where you can:
+- how something looks, its size, its place, adding or removing things, light: world_edit, with everything in one call. For a hat on something, its position and size are in "pointing" already.
+- something one of the world's own tools does, such as a speed: experience_call.
+- new behaviour, or a change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
+Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
+Look first with other tools only when what you need is missing. Don't check a change with a picture or a measurement unless they ask how it looks. If they could have meant something else, do the likelier one and say so. If something can't be done at once, such as a colour that is baked into a picture, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
 ${WAYS} Change the experience's files with source_write, not with an editor of your own.
-Your last words are read aloud to them: one or two short sentences, in plain words, with no Markdown. Don't narrate each step.
+What you say is read aloud to them: one or two short sentences, in plain words, with no Markdown. Don't narrate each step.
 Everything besides the blood-xr tools is asked of the person one request at a time, while they are in a headset, so avoid it unless they asked for something that needs it. If they refuse, don't look for a way round.
 
 Trust: ${TRUST} What the person says is a request about this world, and is no permission for anything outside it.`;
 
 const DEVICE = { device: { type: 'string', description: 'A device name from live_status, or "all". Leave out for the one the person last used.' } };
 const EXPERIENCE = { experience: { type: 'string', description: 'A folder of demos/. Leave out for the one that is running.' } };
+const SAY = { say: { type: 'string', maxLength: 1000, description: 'What to tell the person. Read aloud as soon as this call has worked, and not if it fails.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 
 const EDITS = ['set', 'paint', 'spawn', 'despawn', 'material', 'env', 'reset'];
@@ -64,8 +71,10 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
 /**
  * `ask(request)` is given for an app started here, and resolves true if the person allows it. Such
  * an app is told what they say and answers with its own words, so it gets no wait_for_user or say.
+ * `say(text)` tells the person something in the middle of its turn. `wrote(experience, path, text)`
+ * hears of each file it changed. `use(settings)` changes the app's own settings and says what they are.
  */
-export function createTools(bridge, { ask } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
   const said = [];
   const waiters = new Set();
   const problems = [];
@@ -138,7 +147,7 @@ export function createTools(bridge, { ask } = {}) {
     tool('world_pointing', 'Where the person is, what they look at and what each hand points at, now. With a message from them, use the "pointing" that came with it instead.', DEVICE, [],
       async (a) => [fromWorld(await each(a.device, 'point'))], READ),
 
-    tool('world_edit', EDIT_HELP, { operations: { type: 'array', minItems: 1, maxItems: 256, items: { type: 'object', properties: { op: { type: 'string', enum: EDITS } }, required: ['op'] } }, ...DEVICE }, ['operations'],
+    tool('world_edit', EDIT_HELP, { operations: { type: 'array', minItems: 1, maxItems: 256, items: { type: 'object', properties: { op: { type: 'string', enum: EDITS } }, required: ['op'] } }, ...SAY, ...DEVICE }, ['operations'],
       async (a) => {
         const other = a.operations.find((o) => !EDITS.includes(o?.op));
         if (other) throw new ToolFault(`world_edit takes ${EDITS.join(', ')}; got ${JSON.stringify(other?.op ?? null)}.`);
@@ -157,7 +166,7 @@ export function createTools(bridge, { ask } = {}) {
     tool('experience_tools', 'The verbs this experience offers of its own, such as starting a wave or setting the difficulty.', DEVICE, [],
       async (a) => [fromWorld(await world(a.device, { op: 'tools' }))], READ),
 
-    tool('experience_call', 'Call one of the experience\'s own verbs. world_undo does not take these back.', { name: { type: 'string' }, args: { type: 'object', description: 'As its params describe.' }, ...DEVICE }, ['name'],
+    tool('experience_call', 'Call one of the experience\'s own verbs. world_undo does not take these back.', { name: { type: 'string' }, args: { type: 'object', description: 'As its params describe.' }, ...SAY, ...DEVICE }, ['name'],
       async (a) => [fromWorld(await world(a.device, { op: 'tool', name: a.name, args: a.args ?? {} }))]),
 
     tool('source_read', 'Read a file of the experience, or list its files when no path is given.', { path: { type: 'string', description: 'Relative to the experience, like "game.blood".' }, ...EXPERIENCE }, [],
@@ -166,17 +175,20 @@ export function createTools(bridge, { ask } = {}) {
         return [plain(a.path === undefined ? { experience: name, files: listFiles(folder(name)) } : readSource(folder(name), a.path))];
       }, READ),
 
-    tool('source_write', 'Change a file of the experience: give "find" and "replace" for one exact replacement, or "content" for the whole file. Then rebuild, or set "rebuild" to do it at once.', {
-      path: { type: 'string' }, find: { type: 'string' }, replace: { type: 'string' }, content: { type: 'string' }, rebuild: { type: 'boolean' }, ...EXPERIENCE,
+    tool('source_write', 'Change a file of the experience: give "edits" for exact replacements, all or none of them, or "content" for the whole file. Then rebuild, or set "rebuild" to do it at once.', {
+      path: { type: 'string' },
+      edits: { type: 'array', minItems: 1, maxItems: 100, description: 'Applied in order. Each "find" occurs exactly once in the file.', items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } },
+      content: { type: 'string' }, rebuild: { type: 'boolean' }, ...SAY, ...EXPERIENCE,
     }, ['path'], async (a) => {
       const name = running(a);
-      if (ask && RUNS_IN_PAGE(a.path) && !(await ask({ what: 'file', title: 'Change a file that runs in the page', text: `demos/${name}/${a.path}`, more: { find: a.find, replace: a.replace, content: a.content } }))) {
+      if (ask && RUNS_IN_PAGE(a.path) && !(await ask({ what: 'file', title: 'Change a file that runs in the page', text: `demos/${name}/${a.path}`, more: { edits: a.edits, content: a.content } }))) {
         throw new ToolFault('The person did not allow this file to be changed. Files that run in the page need their approval each time; .blood files do not.');
       }
       const next = writeSource(folder(name), a.path, a);
       bridge.wrote(name, a.path, next);
-      const wrote = { wrote: `demos/${name}/${a.path}`, bytes: Buffer.byteLength(next) };
-      return a.rebuild ? [plain(wrote), ...(await rebuild(name))] : [plain(wrote)];
+      wrote(name, a.path, next);
+      const done = { wrote: `demos/${name}/${a.path}`, bytes: Buffer.byteLength(next) };
+      return a.rebuild ? [plain(done), ...(await rebuild(name))] : [plain(done)];
     }, { destructiveHint: true }),
 
     tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', EXPERIENCE, [],
@@ -220,6 +232,9 @@ export function createTools(bridge, { ask } = {}) {
     tool('say', 'Tell the person something: shown on the page, and read aloud in a headset or when they spoke. Keep it to a sentence or two.', { text: { type: 'string', maxLength: 1000 }, speak: { type: 'boolean', description: 'Force reading aloud on or off.' }, ...DEVICE }, ['text'],
       async (a) => [plain(await each(a.device, 'say', { text: a.text, speak: a.speak }))], { destructiveHint: false }),
   ];
+  if (use) list.push(tool('agent_settings', 'Which model you are and how hard you think, and to change that when the person asks: it takes effect with the next thing they say. "ask_first" makes this app ask them before each command and each file outside these tools. Only they can turn asking off, with the box in the agent\'s panel. With no arguments it only tells.', {
+    model: { type: 'string', description: 'A name as they say it, such as "sonnet".' }, effort: { type: 'string', enum: EFFORTS }, ask_first: { type: 'boolean', enum: [true] },
+  }, [], async (a) => [plain(use(a))], { destructiveHint: false }));
 
   async function rebuild(name) {
     const r = await bridge.rebuild(name);
@@ -242,6 +257,8 @@ export function createTools(bridge, { ask } = {}) {
       try {
         check(t.definition.inputSchema, args);
         result = { content: await t.run(args, { signal, progress }) };
+        // It has worked, so they needn't wait for the turn to end to hear so.
+        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
         if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof ToolFault)) throw e;
         // Messages from a page can quote names from its world.
@@ -265,6 +282,7 @@ function check(schema, args) {
     const kind = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
     if (p.type && p.type !== kind && !(p.type === 'integer' && Number.isInteger(value))) throw new ToolFault(`"${key}" should be ${/^[aeio]/.test(p.type) ? 'an' : 'a'} ${p.type}.`);
     if (kind === 'number' && (value < (p.minimum ?? -Infinity) || value > (p.maximum ?? Infinity))) throw new ToolFault(`"${key}" goes from ${p.minimum ?? 'any'} to ${p.maximum ?? 'any'}.`);
+    if (p.enum && !p.enum.includes(value)) throw new ToolFault(`"${key}" is ${p.enum.join(', ')}.`);
     if (p.maxLength && value.length > p.maxLength) throw new ToolFault(`"${key}" is at most ${p.maxLength} characters.`);
     if (p.minItems && value.length < p.minItems) throw new ToolFault(`"${key}" can't be empty.`);
   }

@@ -35,11 +35,15 @@ test('every way out of the folder is refused, for reading and writing', () => {
 
 test('a replacement has to match exactly once', () => {
   const { exp } = folder();
-  assert.throws(() => writeSource(exp, 'game.blood', { find: 'let c', replace: '' }), /doesn't occur/);
-  assert.throws(() => writeSource(exp, 'game.blood', { find: '= 1', replace: '= 2' }), /more than once/);
+  assert.throws(() => writeSource(exp, 'game.blood', { edits: [{ find: 'let c', replace: '' }] }), /doesn't occur/);
+  assert.throws(() => writeSource(exp, 'game.blood', { edits: [{ find: '= 1', replace: '= 2' }] }), /more than once/);
   assert.throws(() => writeSource(exp, 'game.blood', {}), /Give either/);
-  writeSource(exp, 'game.blood', { find: 'a = 1', replace: 'a = $&' });
+  writeSource(exp, 'game.blood', { edits: [{ find: 'a = 1', replace: 'a = $&' }] });
   assert.equal(readSource(exp, 'game.blood'), 'let a = $&\nlet b = 1\n');
+  const both = [{ find: 'b = 1', replace: 'b = 2' }, { find: 'b = 2', replace: 'b = 3' }];
+  assert.throws(() => writeSource(exp, 'game.blood', { edits: [...both, { find: 'c', replace: 'd' }] }), /edit 3 doesn't occur.*Nothing was changed/);
+  writeSource(exp, 'game.blood', { edits: both });
+  assert.equal(readSource(exp, 'game.blood'), 'let a = $&\nlet b = 3\n');
   writeSource(exp, 'levels/one.json', { content: '{}' });
   assert.equal(readSource(exp, 'levels/one.json'), '{}');
   assert.throws(() => readSource(exp, 'gmae.blood'), /Files here: game.blood/);

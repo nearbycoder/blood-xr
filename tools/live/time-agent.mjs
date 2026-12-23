@@ -1,0 +1,82 @@
+// How long a person waits for their agent: node tools/live/time-agent.mjs [--agent claude] [--model sonnet] [--effort low] [--only hat]
+//
+// Opens demos/hello in Chrome, says a few ordinary things to the real agent app, and prints when the
+// world changed, when the answer began, and when the turn was over. It uses the person's own plan,
+// a turn for each sentence. It works on a copy, so nothing here is changed.
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { copyRepo, openBrowser } from '../../tests/e2e/live-kit.mjs';
+
+const CUBE = [640, 435], FLOOR = [640, 700];
+const SAID = [
+  ['blue', CUBE, 'Make this cube blue.'],
+  ['floor', FLOOR, 'Make this floor dark green.'],
+  ['big', CUBE, 'Make it twice as big.'],
+  ['hat', CUBE, 'Put a little top hat on this one.'],
+  ['faster', CUBE, 'Make the ring turn faster.'],
+  ['night', CUBE, 'Make it night.'],
+  ['code', CUBE, 'Make all the cubes bob up and down.'],
+];
+
+const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' } } });
+const repo = copyRepo(), home = mkdtempSync(join(tmpdir(), 'bxr-time-'));
+const { Bridge } = await import(join(repo.dir, 'tools/live/bridge.mjs'));
+const { Host } = await import(join(repo.dir, 'tools/live/agents/host.mjs'));
+process.env.BXR_LIVE_HOME = join(repo.dir, 'home');
+process.env.BXR_LIVE_VOICE = 'off';
+const bridge = await Bridge.start({ experience: 'hello', port: 0 });
+const host = new Host(bridge, { home, model: o.model, effort: o.effort, allowAll: true });
+const browser = await openBrowser();
+const page = await browser.tab.newPage();
+try {
+  await page.goto(`${bridge.addresses[0]}/demos/hello/#pair=${bridge.pairing.link()}`);
+  await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 60_000 });
+  await host.choose(o.agent);
+  await new Promise((done) => { setTimeout(done, 3000); });
+
+  let from = 0, row = null;
+  const since = () => (performance.now() - from) / 1000;
+  const { ask } = bridge;
+  bridge.ask = async (peer, method, params, timeout) => {
+    const reply = await ask.call(bridge, peer, method, params, timeout);
+    if (!row) return reply;
+    if (method === 'say') row.answer ??= since();
+    const ops = [].concat(params?.request ?? []).map((r) => r.op);
+    if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) row.changed ??= since(); else row.failed++; }
+    return reply;
+  };
+  const { tell } = bridge;
+  bridge.tell = (m) => { if (m.type === 'agent_progress' && m.doing) row?.did.push(m.doing); return tell.call(bridge, m); };
+
+  const s = (v) => (v === undefined ? '-' : v.toFixed(1)).padStart(7);
+  console.log(`${host.state.name}, ${host.state.model}${host.state.effort ? `, ${host.state.effort} effort` : ''}. Seconds from the end of the sentence:`);
+  console.log('changed  answer    over');
+  const total = [0, 0, 0];
+  const chosen = SAID.filter(([key]) => !o.only || o.only.split(',').includes(key));
+  for (const [key, [x, y], words] of chosen) {
+    await page.mouse.move(x, y);
+    await page.waitForTimeout(300);
+    row = { did: [], failed: 0 };
+    const over = new Promise((done) => { const f = (state) => { if (['ready', 'failed'].includes(state.state)) { host.off('state', f); done(); } }; host.on('state', f); });
+    const reply = page.evaluate((w) => new Promise((done) => { app.live.addEventListener('reply', (e) => done(e.detail.text), { once: true }); app.live.say(w); }), words);
+    from = performance.now();
+    const text = await reply;
+    await over;
+    const took = [row.changed, row.answer, since()];
+    took.forEach((v, i) => { total[i] += v ?? 0; });
+    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.failed ? ` ${row.failed} failed` : ''}\n${' '.repeat(26)}${text}`);
+    if (o.shots) await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
+    row = null;
+    await page.waitForTimeout(1500);
+  }
+  console.log(`${total.map((v) => s(v / chosen.length)).join(' ')}   on average`);
+} finally {
+  await browser.close();
+  await host.close();
+  await bridge.close();
+  repo.remove();
+  rmSync(home, { recursive: true, force: true });
+}
+process.exit();

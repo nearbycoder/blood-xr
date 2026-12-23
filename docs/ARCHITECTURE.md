@@ -75,7 +75,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/world` | `bxr` | Entities, materials, culling, events |
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
-| `engine/interact` | `bxr.interact` | Grab, throw, point, poke, locomotion |
+| `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
@@ -92,6 +92,48 @@ Each experience in `demos/` has a namespace of its own, matching its folder with
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
 every experience apart from its namespace line; `tools/live/publish.mjs` leaves out the part between
 `//+live` and `//-live`, which is most of the download. Exported symbols such as `bxr_frame` may repeat.
+
+## Getting about
+
+`bxr.interact.Locomotion` moves the player in every experience. One call does it, after the tracker's:
+
+```blood
+let moved = g.loco.step(mut w, g.tracker, f)
+```
+
+It reads bare hands, controllers and a page's keys, moves `World.rig`, stops at walls and at the edge
+of the ground, draws the arc, the ghost hands that teach it and the dark edges of the view, and does
+nothing in AR. The player moves from the next frame, because this frame's poses have been read.
+
+| | |
+|---|---|
+| `teleport.ground` | Rectangles to walk and land on. With none, people walk anywhere and teleport nowhere. |
+| `teleport.walls` | Boxes that stop walking, running and the arc. |
+| `lane` | A winding or sloping path to walk along, as points with a width. The arc doesn't land on it. |
+| `mute`, `busy` | Hands whose gestures move nobody; hands that are moving the player, so mute the grabber with them. |
+| `Moved.jumped` | The view leapt. Pass it on to `Grabber.jumped` and `Poke.jumped`. |
+| `go(at, facing)` | Takes the player somewhere through a moment of darkness. |
+| `settings` | The player's choices. Assign it at any time. |
+| `run.on`, `hand_teleport`, `hand_turn`, `hint.on`, `on_page` | The experience's own choices, for when a gesture means something else there. |
+| `allow(way, on)` | Switches one gesture off for this person, and remembers it. |
+
+`Settings.from_numbers(movement, turning, walk_speed, darken, run_by_hand)` makes the settings from
+what a menu outside the module sends:
+
+| Number | Meaning |
+|---|---|
+| `movement` | 0 walk and teleport, 1 walk only, 2 teleport only, 3 off |
+| `turning` | 0 snaps of 30°, 1 snaps of 45°, 2 smooth |
+| `walk_speed` | Metres per second |
+| `darken`, `run_by_hand` | 0 off, anything else on |
+
+Nothing moves the view unless the player asks: there is no bobbing, running starts and stops gently,
+and the edges darken with the real speed, so walking into a wall darkens nothing. Someone who walks
+through a wall in their own room is let through, because holding the view still would be worse.
+
+An experience that walks a page's visitor says so with `World.walks()`, which sets `OUT_WALKS`. The host
+then leaves the head alone and only passes the keys on. Saved values whose key starts with `bxr.` are
+shared by every experience on a site, so gestures are taught once.
 
 ## Renderer interface
 

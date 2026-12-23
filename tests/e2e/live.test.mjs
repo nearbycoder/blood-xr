@@ -100,55 +100,20 @@ test('"give this one a hat" means the thing the person clicked', { timeout: 60_0
   await page.screenshot({ path: 'dist/shots/live-console.png' });
 });
 
-test('a plain wish is done at once in the page, and the agent hears of it with the next one', { timeout: 60_000 }, async (t) => {
+test('an agent paints the one surface of a large thing, and undo takes it off', { timeout: 60_000 }, async (t) => {
   const { agent, page, errors } = await scene(t);
-  const wish = (text) => page.evaluate(async (words) => {
-    const from = performance.now();
-    const note = new Promise((done) => { app.live.addEventListener('note', (e) => done(e.detail.text), { once: true }); });
-    app.live.say(words);
-    return { note: await note, ms: performance.now() - from };
-  }, text);
-  const cube = async () => (await agent.call('world_get', { entities: ['1:2'] })).data.entities[0];
-  await page.evaluate(() => { app.live.pointing = () => ({ mode: 'flat', best: '1:2', cursor: { id: '1:2', name: 'cube', point: [0, 1, -2] } }); });
-  const was = await cube();
-  const blue = await wish('Make this one blue, please.');
-  assert.equal(blue.note, 'Now blue.');
-  assert.ok(blue.ms < 500, `it took ${blue.ms} ms`);
-  assert.equal((await cube()).color, '#0000ff');
-  assert.equal((await wish('twice as big')).note, 'Bigger.');
-  assert.ok(Math.abs((await cube()).scale[0] / was.scale[0] - 2) < 0.01);
-  await wish('undo that');
-  await wish('undo');
-  assert.deepEqual((await cube()).color, was.color);
-  assert.deepEqual((await cube()).scale, was.scale);
-  await page.evaluate(() => app.live.say('what is this?'));
-  const next = await agent.call('wait_for_user', { timeout_seconds: 10 });
-  assert.equal(next.data.text, 'what is this?', 'only this one was for the agent');
-  assert.equal(next.all[1].pointing.person_did.length, 4);
-  assert.deepEqual(errors, []);
-});
-
-test('"make this floor blue" paints the one surface of a large thing, and undo takes it off', { timeout: 60_000 }, async (t) => {
-  const { agent, page, errors } = await scene(t);
-  const say = (text) => page.evaluate(async (words) => {
-    const note = new Promise((done) => { app.live.addEventListener('note', (e) => done(e.detail.text), { once: true }); });
-    const from = performance.now();
-    app.live.say(words);
-    return { note: await note, ms: performance.now() - from };
-  }, text);
   const blue = async () => (await pixels(page, (await agent.call('world_screenshot')).image.data)).blue;
   const before = await blue();
   await page.mouse.move(640, 700);
   await frames(page);
-  assert.ok((await page.evaluate(() => app.live.pointing().cursor.point))[1] < 0.05, 'the cursor is on the floor');
-  const painted = await say('Make this floor blue');
-  assert.equal(painted.note, 'Now blue.');
-  assert.ok(painted.ms < 500, `it took ${painted.ms} ms`);
+  const { id: entity, point } = await page.evaluate(() => app.live.pointing().cursor);
+  assert.ok(point[1] < 0.05, 'the cursor is on the floor');
+  await page.evaluate(() => { app.live.addEventListener('reply', (e) => { window.heard = e.detail.text; }); });
+  await agent.call('world_edit', { operations: [{ op: 'paint', entity, point, color: 'blue' }], say: 'The floor is blue now.' });
+  assert.equal(await page.evaluate(() => window.heard), 'The floor is blue now.', 'told with the change');
   await frames(page);
   assert.ok(await blue() > before + 5000, 'the floor is blue');
-  assert.equal((await say('Make it a dark blue')).note, 'Now dark blue.', 'and can be painted again');
-  await say('undo');
-  await say('undo');
+  await agent.call('world_undo', {});
   await frames(page);
   assert.ok(Math.abs(await blue() - before) < 500, 'and is as it was');
   assert.deepEqual(errors, []);
@@ -242,15 +207,15 @@ test('saving a file swaps the code under the running world', { timeout: 120_000 
   assert.notEqual(turned, '');
 
   // Code that doesn't compile changes nothing, and the message reaches the agent and the page.
-  const broken = await agent.call('source_write', { path: 'game.blood', find: 'w.set_scale(hand', replace: 'w.set_scael(hand', rebuild: true });
+  const broken = await agent.call('source_write', { path: 'game.blood', edits: [{ find: 'w.set_scale(hand', replace: 'w.set_scael(hand' }], rebuild: true });
   assert.ok(broken.error);
   assert.match(broken.text, /set_scael/);
   assert.match(broken.text, /game\.blood:\d+/);
   await frames(page);
 
   // Code that compiles and then traps is put aside.
-  await agent.call('source_write', { path: 'game.blood', find: 'w.set_scael(hand', replace: 'w.set_scale(hand' });
-  const trap = await agent.call('source_write', { path: 'game.blood', find: 'g.turned += f.dt * g.spin', replace: 'let gone: Vec<u32> = []\n    let _ = gone[g.ring.len()]\n    g.turned += f.dt * g.spin', rebuild: true });
+  await agent.call('source_write', { path: 'game.blood', edits: [{ find: 'w.set_scael(hand', replace: 'w.set_scale(hand' }] });
+  const trap = await agent.call('source_write', { path: 'game.blood', edits: [{ find: 'g.turned += f.dt * g.spin', replace: 'let gone: Vec<u32> = []\n    let _ = gone[g.ring.len()]\n    g.turned += f.dt * g.spin' }], rebuild: true });
   assert.ok(trap.error, trap.text);
   assert.match(trap.text, /index out of bounds/);
   assert.match(trap.text, /hello\.update|bxr_frame/);
@@ -258,7 +223,7 @@ test('saving a file swaps the code under the running world', { timeout: 120_000 
   assert.equal((await agent.call('world_get', { entities: ['ring'] })).data.entities.length, 1, 'the earlier code still runs, with its world');
   assert.equal(await page.evaluate(() => window.brand), mark);
 
-  const fixed = await agent.call('source_write', { path: 'game.blood', find: 'let gone: Vec<u32> = []\n    let _ = gone[g.ring.len()]\n    ', replace: '', rebuild: true });
+  const fixed = await agent.call('source_write', { path: 'game.blood', edits: [{ find: 'let gone: Vec<u32> = []\n    let _ = gone[g.ring.len()]\n    ', replace: '' }], rebuild: true });
   assert.ok(!fixed.error, fixed.text);
   t.diagnostic(`rebuild asked for by an agent: ${JSON.stringify({ compile_ms: fixed.all[1].ms, page: fixed.all[1].devices[0].ms })}`);
   assert.deepEqual(errors, []);
@@ -368,7 +333,7 @@ test('in a headset, a rebuild and a lost connection leave the session running', 
   assert.equal(heard.all[1].pointing.mode, 'vr');
   await agent.call('world_edit', { operations: [{ op: 'set', entity: heard.all[1].pointing.best, color: 'green' }] });
 
-  const built = await agent.call('source_write', { path: 'game.blood', find: '0.65, 0.03, 0.05', replace: '0.05, 0.1, 0.7', rebuild: true });
+  const built = await agent.call('source_write', { path: 'game.blood', edits: [{ find: '0.65, 0.03, 0.05', replace: '0.05, 0.1, 0.7' }], rebuild: true });
   assert.ok(!built.error, built.text);
   const shot = await agent.call('world_screenshot');
   keep('live-headset', shot.image);
@@ -432,7 +397,7 @@ test('over Wi-Fi: accept the warning, type the code, and stay paired', { timeout
   assert.ok(both.data.devices.every((d) => d.ok));
   const counts = (await agent.call('world_describe', { device: 'all' })).data.devices.map((d) => d.entities).sort();
   assert.deepEqual(counts, [14, 15]);
-  const built = await agent.call('source_write', { path: 'game.blood', find: '0.65, 0.03, 0.05', replace: '0.03, 0.5, 0.05', rebuild: true });
+  const built = await agent.call('source_write', { path: 'game.blood', edits: [{ find: '0.65, 0.03, 0.05', replace: '0.03, 0.5, 0.05' }], rebuild: true });
   assert.deepEqual(built.all[1].devices.map((d) => d.ok), [true, true]);
 
   // Restarted, the bridge knows both, with no code and no new warning.
