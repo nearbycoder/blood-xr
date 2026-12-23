@@ -261,6 +261,52 @@ test('music waits with the world, and goes on from the same beat', async (t) => 
   assert.deepEqual(errors, []);
 });
 
+test('a song in the slicer waits and goes on, and slicing never brings the menu out', { timeout: 120_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/slicer/');
+  const beat = () => page.evaluate((i) => app.x.input[i], abi.IN_BEAT);
+  const begun = () => page.waitForFunction((i) => app.x.input[i] > -20 && app.x.input[i] < 8, abi.IN_BEAT, { timeout: 4000 }).then(() => true, () => false);
+  // Bringing the blade up may cut a shape on the way, which leads to another board first.
+  for (let tries = 0; ; tries++) {
+    assert.ok(tries < 5, 'the song never began');
+    await page.waitForTimeout(1500);
+    await page.evaluate(async () => {
+      await me.aim('right', [0, 1.33, -0.8], [0.5, 1.25, -0.35]);
+      await me.frames(20);
+      await me.press('right', 'trigger', 200);
+    });
+    if (await begun()) break;
+  }
+  // Both blades, back and forth across the face, wrists turning over.
+  const seen = await page.evaluate(async () => {
+    const { left, right } = headset.controllers;
+    let shown = 0;
+    const from = performance.now();
+    while (performance.now() - from < 6000) {
+      const s = (performance.now() - from) / 1000;
+      for (const [d, side] of [[left, -1], [right, 1]]) {
+        const swing = Math.sin(s * 9 + side), turn = Math.sin(s * 2.3 + side) * 1.6;
+        d.position.set(side * 0.12 + swing * 0.3, 1.35 + 0.15 * Math.sin(s * 5), -0.4);
+        d.quaternion.set(0, Math.sin(turn / 2), 0, Math.cos(turn / 2));
+      }
+      await me.frame();
+      if (app.renderer.overlay) shown++;
+    }
+    return shown;
+  });
+  assert.equal(seen, 0);
+  await page.evaluate(async () => { app.menu.show(); await me.frames(30); });
+  const held = await beat();
+  await page.screenshot({ path: 'dist/shots/menu-slicer.png' });
+  await page.waitForTimeout(1500);
+  assert.equal(await beat(), held);
+  await page.evaluate(() => app.menu.show(false));
+  await page.waitForFunction(([i, held]) => app.x.input[i] > held, [abi.IN_BEAT, held]);
+  assert.ok((await beat()) - held < 3);
+  await page.waitForTimeout(1000);
+  assert.ok((await beat()) > held + 1, 'the song plays on');
+  assert.deepEqual(errors, []);
+});
+
 // Standing still means frames in which no time passes, and code that divides by it.
 for (const name of experiences().filter((n) => n !== 'bench-world')) {
   test(`every world waits for the menu unharmed: ${name}`, async (t) => {
