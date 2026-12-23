@@ -3,6 +3,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { open } from './browser.mjs';
 
+/**
+ * Has the browser load its set of ear measurements before anything is rendered. An offline render
+ * waits for that set, and in Chrome the wait can last for ever when the set is still loading: on a
+ * busy laptop 9 of 80 fresh pages stopped that way, and none of 240 that had loaded it first. A live
+ * context never waits, so an experience can't be caught by it. Nothing says when loading is done.
+ */
+async function warm(page) {
+  await page.evaluate(() => {
+    const ctx = new OfflineAudioContext(2, 128, 48000);
+    window.ears = new PannerNode(ctx, { panningModel: 'HRTF' });
+  });
+  await page.waitForTimeout(500);
+}
+
 async function stage(t, script = '') {
   const s = await open('/assets/icon.svg');
   t.after(s.close);
@@ -17,6 +31,7 @@ async function stage(t, script = '') {
   s.problems = () => s.errors.filter((e) => !e.includes('404'));
   // `evaluate` counts as a gesture, so what must happen before one has to finish by itself.
   if (script) await page.waitForTimeout(500);
+  await warm(page);
   await page.evaluate(async () => {
     const [{ Mixer, toBuffer }, { synthesize }, abi] = await Promise.all([
       import('/host/audio/mixer.js'), import('/host/audio/sounds.js'), import('/host/abi.js'),
@@ -34,7 +49,9 @@ async function stage(t, script = '') {
         if (when) ctx.suspend(when).then(() => { act(mixer, ctx); ctx.resume(); });
         else act(mixer, ctx);
       }
-      const out = await ctx.startRendering();
+      const out = await Promise.race([ctx.startRendering(), new Promise((_, fail) => {
+        setTimeout(() => fail(new Error(`the browser stopped rendering at ${ctx.currentTime} s of ${seconds}`)), 30000);
+      })]);
       return [out.getChannelData(0), out.getChannelData(1)];
     };
     const energy = (x, from, to) => {
