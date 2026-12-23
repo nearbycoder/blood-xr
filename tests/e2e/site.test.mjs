@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import test, { before } from 'node:test';
+import { assemble, serveSite } from '../../tools/site.mjs';
+import { open } from './browser.mjs';
+
+const SITE = 'dist/site';
+const PAGES = ['', 'demos/', 'start/', 'agents/'];
+const page = (path) => readFileSync(join(SITE, path, 'index.html'), 'utf8');
+
+before(() => {
+  mkdirSync('dist/shots', { recursive: true });
+  assemble();
+});
+
+test('every link, picture and script on the site leads somewhere', () => {
+  const missing = [];
+  for (const path of PAGES) {
+    // Code that is only shown leads nowhere, and isn't meant to.
+    for (const [, url] of page(path).replace(/<pre[^]*?<\/pre>/g, '').matchAll(/\b(?:href|src|base|data-path)="([^"#]*)/g)) {
+      if (!url || /^https:/.test(url)) continue;
+      assert.ok(!url.startsWith('/'), `${path || 'home'} uses ${url}, which breaks in a folder`);
+      const file = join(SITE, path, url);
+      if (!existsSync(url.endsWith('/') ? join(file, 'index.html') : file)) missing.push(`${path || 'home'}: ${url}`);
+    }
+  }
+  assert.deepEqual(missing, []);
+});
+
+test('no page loads anything from elsewhere', () => {
+  for (const path of PAGES) {
+    const loads = [...page(path).matchAll(/<(?:script|img|iframe|source)[^>]*src="(https?:[^"]*)|<link rel="(?:stylesheet|preload|icon)"[^>]*href="(https?:[^"]*)/g)];
+    assert.deepEqual(loads.map((m) => m[0]), []);
+  }
+  assert.doesNotMatch(readFileSync(join(SITE, 'site/site.css'), 'utf8'), /https?:/);
+});
+
+test('nothing on the site can be edited live', () => {
+  assert.ok(!existsSync(join(SITE, 'host/live')));
+  for (const file of readdirSync(SITE, { recursive: true })) {
+    if (file.endsWith('.html')) assert.doesNotMatch(readFileSync(join(SITE, file), 'utf8'), /bxr-live/, file);
+    if (!file.endsWith('.wasm') || !file.startsWith('dist')) continue;
+    const exported = WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(join(SITE, file)))).map((e) => e.name);
+    assert.deepEqual(exported.filter((name) => /command|snapshot|resume|reply/.test(name)), [], file);
+  }
+});
+
+test('Blood shown on the site is copied from code that compiles', () => {
+  const plain = (s) => s.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  let shown = 0;
+  for (const path of PAGES) {
+    for (const [, source, code] of page(path).matchAll(/data-source="([^"]+)"><code>([^]*?)<\/code>/g)) {
+      assert.ok(readFileSync(source, 'utf8').includes(plain(code)), `${source} no longer contains:\n${plain(code)}`);
+      shown++;
+    }
+  }
+  assert.ok(shown >= 2);
+});
+
+test('only worlds that were built are on the site', () => {
+  const ids = [...page('demos').matchAll(/<article class="world"/g)].length;
+  assert.equal(ids, readdirSync(join(SITE, 'dist')).length);
+});
+
+test('sound files are on the site once, and no page fetches one by itself', async (t) => {
+  const songs = readdirSync(SITE, { recursive: true }).filter((file) => /\.(ogg|opus|mp3|m4a|wav)$/.test(file)).map((file) => basename(file));
+  assert.equal(new Set(songs).size, songs.length);
+  for (const path of PAGES) assert.doesNotMatch(page(path), /<(?:audio|link)[^>]*\.(?:ogg|opus|mp3|m4a|wav)/);
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  await p.waitForTimeout(2500);
+  const fetched = await p.evaluate(() => performance.getEntriesByType('resource').map((r) => r.name).filter((name) => /\.(ogg|opus|mp3|m4a|wav)$/.test(name)));
+  assert.deepEqual(fetched, []);
+});
+
+const settled = (p) => p.waitForFunction(() => document.documentElement.classList.contains('wet') && document.documentElement.style.getPropertyValue('--beat') !== '');
+
+test('the front page runs, wet, and without an error', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/');
+  t.after(close);
+  await settled(p);
+  await p.waitForTimeout(3000);
+  await p.screenshot({ path: 'dist/shots/site.png' });
+  // All the way down and back, as someone would.
+  const tall = await p.evaluate(() => document.documentElement.scrollHeight);
+  for (let y = 0; y < tall; y += 500) {
+    await p.evaluate((to) => scrollTo(0, to), y);
+    await p.waitForTimeout(60);
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('what is written can be read, whatever is running behind it', async (t) => {
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  await settled(p);
+  const poor = [];
+  for (const path of PAGES) {
+    await p.goto(new URL(`/dist/site/${path}`, p.url()).href);
+    await settled(p);
+    await p.waitForTimeout(2500);
+    const tall = await p.evaluate(() => document.documentElement.scrollHeight);
+    for (let y = 0; y < tall - 200; y += 560) {
+      await p.evaluate((to) => scrollTo(0, to), y);
+      await p.waitForTimeout(500);
+      const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go):not([data-wet])')].flatMap((e) => {
+        // Where its letters are: a button's corners are not behind any.
+        const range = document.createRange();
+        range.selectNodeContents(e);
+        const inner = range.getBoundingClientRect(), box = e.getBoundingClientRect(), style = getComputedStyle(e);
+        const x = Math.max(inner.x, box.x), y = Math.max(inner.y, box.y);
+        const r = new DOMRect(x, y, Math.min(inner.right, box.right) - x, Math.min(inner.bottom, box.bottom) - y);
+        // The header covers the top.
+        if (r.top < 90 || r.bottom > innerHeight || r.width < 4 || style.visibility === 'hidden' || !e.checkVisibility({ opacityProperty: true })) return [];
+        return [{ x: r.x, y: r.y, w: r.width, h: r.height, color: style.color.match(/[\d.]+/g).map(Number), needs: parseFloat(style.fontSize) > 24 ? 3 : 4.5, text: e.textContent.trim().slice(0, 40) }];
+      }));
+      await p.addStyleTag({ content: 'main *, .go { color: transparent !important; text-decoration-color: transparent !important }' }).then((tag) => tag.evaluate((e) => { e.id = 'blank'; }));
+      const png = (await p.screenshot()).toString('base64');
+      await p.evaluate(() => document.getElementById('blank').remove());
+      poor.push(...await p.evaluate(async ([src, list, where]) => {
+        const picture = await createImageBitmap(await (await fetch(`data:image/png;base64,${src}`)).blob());
+        const c = new OffscreenCanvas(picture.width, picture.height).getContext('2d');
+        c.drawImage(picture, 0, 0);
+        const light = ([r, g, b]) => [r, g, b].map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+        return list.flatMap(({ x, y: top, w, h, color, needs, text }) => {
+          const { data } = c.getImageData(x, top, Math.max(1, w), Math.max(1, h));
+          const own = light(color), all = [];
+          for (let i = 0; i < data.length; i += 4 * 7) {
+            const other = light(data.slice(i, i + 3));
+            all.push((Math.max(own, other) + 0.05) / (Math.min(own, other) + 0.05));
+          }
+          // A glint may pass behind a word. It may not sit behind more than a sliver of one.
+          const worst = all.sort((a, b) => a - b)[Math.floor(all.length * 0.03)];
+          return worst < needs ? [`${where}: "${text}" ${worst.toFixed(1)}`] : [];
+        });
+      }, [png, texts, `${path || 'home'} at ${y}`]));
+    }
+  }
+  assert.deepEqual(poor, []);
+});
+
+test('one press goes from the page into the headset, and the page keeps out of its way', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/', { headset: true });
+  t.after(close);
+  await settled(p);
+  const button = p.locator('.lead [data-enter="vr"]');
+  await button.waitFor();
+  const box = await button.boundingBox();
+  assert.ok(box.height >= 60 && box.y + box.height <= 720, 'the button is large and in the first view');
+  await p.waitForTimeout(1500);
+  await button.click();
+  await p.waitForFunction(() => [...document.querySelectorAll('blood-xr')].some((v) => v.app?.session));
+  await p.waitForTimeout(200);
+  const beat = () => p.evaluate(() => document.documentElement.style.getPropertyValue('--beat'));
+  const first = await beat();
+  await p.waitForTimeout(500);
+  assert.equal(await beat(), first, 'no blood is drawn while someone is in a headset');
+  assert.deepEqual(errors, []);
+});
+
+test('worlds wake as they are reached, never more than two at once', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/demos/');
+  t.after(close);
+  await settled(p);
+  const running = () => p.evaluate(() => [...document.querySelectorAll('blood-xr')].filter((v) => v.state !== 'idle').length);
+  const many = await p.locator('.world').count();
+  for (let i = 0; i < many; i++) {
+    await p.locator('.world').nth(i).locator('.chamber').evaluate((e) => e.scrollIntoView({ block: 'center' }));
+    await p.waitForFunction((n) => document.querySelectorAll('.world')[n].dataset.live !== undefined, i);
+    assert.ok(await running() <= 2);
+  }
+  // Out of sight, they sleep.
+  await p.evaluate(() => { document.querySelector('.worlds').style.marginTop = '3000px'; scrollTo(0, 0); });
+  await p.waitForFunction(() => [...document.querySelectorAll('blood-xr')].every((v) => v.state === 'idle'));
+  assert.deepEqual(errors, []);
+});
+
+test('a world opens to fill the window, takes the keyboard, and gives everything back', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/demos/');
+  t.after(close);
+  await settled(p);
+  const button = p.locator('.world [data-open]').last();
+  const id = await p.locator('.world').last().getAttribute('id');
+  await button.scrollIntoViewIfNeeded();
+  await button.click();
+  await p.waitForFunction(() => document.documentElement.classList.contains('inside') && !document.querySelector('canvas.over.on'));
+  const box = await p.locator(`#${id} blood-xr`).boundingBox();
+  assert.deepEqual([box.x, box.y, box.width, box.height], [0, 0, 1280, 720]);
+  assert.equal(new URL(p.url()).hash, `#${id}`);
+  assert.equal(await p.evaluate(() => document.activeElement.tagName), 'BLOOD-XR');
+  assert.ok(await p.evaluate(() => document.querySelector('header').inert && document.querySelector('footer').inert));
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(() => !document.documentElement.classList.contains('inside'));
+  assert.equal(await p.evaluate(() => document.querySelector('header').inert), false);
+  assert.equal(await p.evaluate(() => document.activeElement.closest('.world')?.id), id);
+
+  // The browser's own Back does the same.
+  await p.waitForFunction(() => !document.querySelector('canvas.over.on'));
+  await button.click();
+  await p.waitForFunction(() => document.documentElement.classList.contains('inside') && !document.querySelector('canvas.over.on'));
+  await p.goBack();
+  await p.waitForFunction(() => !document.documentElement.classList.contains('inside'));
+  assert.deepEqual(errors, []);
+});
+
+test('without WebGL2 it is an ordinary page, and still a readable one', async (t) => {
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  await p.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await p.reload();
+  await p.waitForTimeout(600);
+  assert.equal(await p.evaluate(() => document.documentElement.classList.contains('wet')), false);
+  assert.notEqual(await p.evaluate(() => getComputedStyle(document.querySelector('h1')).color), 'rgba(0, 0, 0, 0)');
+  await p.screenshot({ path: 'dist/shots/site-dry.png' });
+});
+
+test('nothing sticks out sideways, at any width', async (t) => {
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  for (const path of PAGES) {
+    await p.goto(new URL(`/dist/site/${path}`, p.url()).href);
+    for (const width of [360, 390, 768, 1024, 1280, 1920]) {
+      await p.setViewportSize({ width, height: 800 });
+      const wide = await p.evaluate(() => document.documentElement.scrollWidth);
+      assert.ok(wide <= width, `${path || 'home'} is ${wide} wide in a ${width} window`);
+      // Any world can come at any place in the list, so the longest names are tried in all of them.
+      const long = await p.evaluate(() => [...document.querySelectorAll('.about h3')].flatMap((h) => ['Murmuration', 'Workbench', 'Nightwatch', 'Kerf'].map((name) => {
+        h.textContent = name;
+        h.style.setProperty('--letters', name.length);
+        const words = document.createRange();
+        words.selectNodeContents(h);
+        return words.getBoundingClientRect().width <= h.parentElement.getBoundingClientRect().width + 1 ? null : name;
+      })).filter(Boolean));
+      assert.deepEqual(long, [], `wider than their column in a ${width} window`);
+    }
+  }
+});
+
+test('with motion reduced, the page is a still picture until a world is opened', async (t) => {
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  await p.emulateMedia({ reducedMotion: 'reduce' });
+  await p.reload();
+  await settled(p);
+  await p.waitForTimeout(1500);
+  const first = await p.screenshot();
+  await p.waitForTimeout(700);
+  assert.ok(first.equals(await p.screenshot()), 'nothing moves');
+  assert.ok(await p.evaluate(() => [...document.querySelectorAll('blood-xr')].every((v) => v.state === 'idle')));
+  await p.locator('.world [data-open]').last().click();
+  await p.waitForFunction(() => document.documentElement.classList.contains('inside') && document.querySelector('[data-open] blood-xr').state === 'running');
+});
+
+test('a missing address gets the 404 page, at the root and in a folder', async (t) => {
+  const { server, port } = await serveSite();
+  t.after(() => server.close());
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  for (const root of ['/', '/blood-xr/']) {
+    const answer = await p.goto(`http://localhost:${port}${root}some/where/`);
+    assert.equal(answer.status(), 404);
+    assert.match(await p.locator('.top p').textContent(), /clotted/);
+    await settled(p);
+    await p.locator('.top a').first().click();
+    await p.waitForSelector('.dive');
+    assert.equal(new URL(p.url()).pathname, root);
+  }
+});
+
+test('keyboard and screen reader basics hold on every page', async (t) => {
+  const { page: p, close } = await open('/dist/site/');
+  t.after(close);
+  for (const path of PAGES) {
+    await p.goto(new URL(`/dist/site/${path}`, p.url()).href);
+    const found = await p.evaluate(() => ({
+      h1: document.querySelectorAll('h1').length,
+      main: document.querySelectorAll('main').length,
+      jumps: [...document.querySelectorAll('h1,h2,h3')].map((h) => +h.tagName[1]).some((n, i, all) => i && n > all[i - 1] + 1),
+      noAlt: document.querySelectorAll('img:not([alt])').length,
+      nameless: [...document.querySelectorAll('a,button')].filter((e) => !(e.ariaLabel ?? e.textContent).trim()).length,
+    }));
+    assert.deepEqual(found, { h1: 1, main: 1, jumps: false, noAlt: 0, nameless: 0 }, path);
+    await p.keyboard.press('Tab');
+    assert.match(await p.evaluate(() => document.activeElement.className), /skip/);
+  }
+});
+
+test('the pages say where they live', () => {
+  for (const path of PAGES) {
+    assert.match(page(path), new RegExp(`rel="canonical" href="https://bloodxr.com/${path}"`));
+    assert.match(readFileSync(join(SITE, 'sitemap.xml'), 'utf8'), new RegExp(`https://bloodxr.com/${path}<`));
+  }
+  assert.ok(existsSync(join(SITE, 'assets/brand/card.jpg')));
+});

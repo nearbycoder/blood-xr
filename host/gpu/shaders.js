@@ -56,6 +56,7 @@ override BLEND: bool = false;
 override ADDITIVE: bool = false;
 override TWO_SIDED: bool = false;
 override TEXTURED: bool = false;
+override TUBE: bool = false;
 
 const UNLIT = 0u;
 const LIT = 1u;
@@ -82,12 +83,24 @@ fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz
   @location(3) at: vec3f, @location(4) tint: vec4f, @location(5) rotation: vec4f, @location(6) scale: vec4f,
 ) -> Surface {
   var out: Surface;
-  let world = at + turn(rotation, position * scale.xyz);
+  let s = scale.xyz;
+  var local = position * s;
+  // Points the same way as normal / scale, and stays finite when an object is squashed flat.
+  var n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  if (TUBE) {
+    // Along the arc by position.z. The chord to there turns by half as much as the tube does.
+    let h = 0.5 * scale.w * position.z;
+    let chord = s.z * position.z * (1.0 - h * h * (1.0 - h * h * 0.05) / 6.0);
+    let along = vec2f(sin(h), cos(h)) * chord;
+    let end = vec2f(sin(2.0 * h), cos(2.0 * h));
+    let ring = position.xy * mix(s.x, s.y, position.z);
+    local = vec3f(ring.x, along.x + ring.y * end.y, along.y - ring.y * end.x);
+    n = vec3f(normal.xy, normal.z - (s.y - s.x) / max(s.z, 1e-6));
+    n = vec3f(n.x, n.y * end.y + n.z * end.x, n.z * end.y - n.y * end.x);
+  }
+  let world = at + turn(rotation, local);
   out.clip = view.view_proj * vec4f(world, 1.0);
   out.to_eye = view.eye.xyz - world;
-  // Points the same way as normal / scale, and stays finite when an object is squashed flat.
-  let s = scale.xyz;
-  let n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
   out.normal = turn(rotation, n / max(length(n), 1e-30));
   out.color = material.color * tint;
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }

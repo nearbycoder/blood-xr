@@ -39,19 +39,19 @@ export class ArrayTarget {
     const init = {
       textureType: 'texture-array',
       colorFormat: gl.RGBA8,
+      // Always the headset's own depth. Quest Browser gives a layer without any when asked, calls a
+      // framebuffer with ours complete, and then refuses every draw: a black screen on a Quest 3.
       depthFormat: gl.DEPTH_COMPONENT24,
       scaleFactor: scale,
       // We clear at the start of the pass; a second clear would be another trip to memory.
       clearOnAccess: false,
     };
-    // Without a depth texture the headset has nothing to read back, and ours never leaves the GPU's
-    // tile memory. An older browser may insist on one.
-    if (!depth) this.layer = attempt(() => this.binding.createProjectionLayer({ ...init, depthFormat: 0 }));
-    this.layer ??= this.binding.createProjectionLayer(init);
+    this.layer = this.binding.createProjectionLayer(init);
     if ((this.layer.textureArrayLength ?? 2) !== 2) {
       this.layer.destroy?.();
       throw new Error('the headset did not give one layer per eye.');
     }
+    this.wantsDepth = depth;
     this.keepDepth = false;
     this.framebuffer = null;
     this.ownDepth = null;
@@ -102,7 +102,7 @@ export class ArrayTarget {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       this.#attach(gl.DEPTH_ATTACHMENT, this.ownDepth);
     }
-    this.keepDepth = Boolean(image.depthStencilTexture) && !layer.ignoreDepthValues;
+    this.keepDepth = this.wantsDepth && Boolean(image.depthStencilTexture) && !layer.ignoreDepthValues;
     this.#attach(gl.COLOR_ATTACHMENT0, image.colorTexture);
     // Asked once: the answer costs a round trip to the GPU process.
     const status = gl.checkFramebufferStatus(gl.DRAW_FRAMEBUFFER);
@@ -142,11 +142,16 @@ export class PairTarget {
     });
     // The browser chooses the count; the attribute only says whether there is any.
     this.samples = this.layer.antialias ? 4 : 0;
-    session.updateRenderState({ baseLayer: this.layer });
+    try {
+      session.updateRenderState({ baseLayer: this.layer });
+    } catch {
+      // A session that was granted layers takes this one only as one of them.
+      session.updateRenderState({ layers: [this.layer] });
+    }
   }
 
-  isActive(session) {
-    return session.renderState.baseLayer === this.layer;
+  isActive({ renderState }) {
+    return renderState.baseLayer === this.layer || renderState.layers?.[0] === this.layer;
   }
 
   bind() {
@@ -165,11 +170,3 @@ export class PairTarget {
 }
 
 const DEPTH = [0x8d00]; // DEPTH_ATTACHMENT
-
-function attempt(make) {
-  try {
-    return make();
-  } catch {
-    return null;
-  }
-}
