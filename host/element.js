@@ -138,6 +138,9 @@ export class BloodXR extends HTMLElement {
 
   /** The running app from host/run.js, or null. */
   app = null;
+  /** The same while its experience is still loading, when the headset can be entered already. */
+  #early = null;
+  #opened = null;
   /** 'idle', 'loading', 'running' or 'failed'. */
   state = 'idle';
   #parts = {};
@@ -176,7 +179,7 @@ export class BloodXR extends HTMLElement {
     settings.onclick = () => this.#choose();
     start.onclick = () => this.#startByHand();
     for (const button of enter) button.onclick = () => this.enter(button.dataset.mode).catch(() => {});
-    leave.onclick = () => this.app?.leave();
+    leave.onclick = () => (this.app ?? this.#early)?.leave();
     fill.onclick = () => this.#toggleFill();
     change.onclick = () => {
       this.app?.edit(!this.app.editing).catch((error) => console.warn('[blood-xr]', error));
@@ -281,8 +284,8 @@ export class BloodXR extends HTMLElement {
     this.#turn++;
     this.#starting = null;
     this.#resting = true;
-    const { app } = this;
-    this.app = null;
+    const app = this.app ?? this.#early;
+    this.app = this.#early = null;
     this.#hideMessage();
     this.#setState('idle');
     await this.#discard(app);
@@ -303,8 +306,8 @@ export class BloodXR extends HTMLElement {
     const { src } = this;
     this.#hideMessage();
     // Not awaited: letting go of a failed one shouldn't hold up the next.
-    const old = this.app;
-    this.app = null;
+    const old = this.app ?? this.#early;
+    this.app = this.#early = null;
     if (old || this.#canvas) this.#discard(old);
     if (!src) return null;
     this.#setState('loading');
@@ -326,6 +329,12 @@ export class BloodXR extends HTMLElement {
         home: this.getAttribute('home'),
         menu: this.#hasMenu,
         controls: { twoHands: this.getAttribute('fingers') === 'two' },
+        onOpening: (app) => {
+          if (overtaken()) return;
+          this.#early = app;
+          this.#opened?.(app);
+          if (granted === MODES.vr) this.#takeUp();
+        },
         // With the live server, the first picture can come before `run` is done and `app` is set.
         onStart: () => { shown = true; if (!overtaken() && this.app) this.#showing(); },
         onLeave: () => !overtaken() && this.#left(),
@@ -336,6 +345,7 @@ export class BloodXR extends HTMLElement {
         return null;
       }
       this.app = app;
+      this.#early = null;
       app.addEventListener('edit', () => !overtaken() && this.#render());
       app.addEventListener('world', () => !overtaken() && this.#render());
       if (app.world) document.title = app.world.name;
@@ -346,7 +356,10 @@ export class BloodXR extends HTMLElement {
       this.#takeUp();
       return app;
     } catch (error) {
-      if (!overtaken()) this.#failed(error);
+      if (!overtaken()) {
+        this.#early = null;
+        this.#failed(error);
+      }
       return null;
     }
   }
@@ -418,22 +431,31 @@ export class BloodXR extends HTMLElement {
   async #open(mode) {
     this.#hideMessage();
     const waited = !this.app || this.state === 'failed';
-    if (waited && !(await this.start())) throw new Error('The experience did not start.');
+    const app = waited ? await this.#startFor(mode) : this.app;
+    if (!app) throw new Error('The experience did not start.');
     try {
-      await this.#request(mode);
+      await this.#request(mode, app);
     } catch (error) {
       // The press ran out while the experience loaded. It is ready now, so the button will work.
       // And if the page stopped the experience meanwhile, there is nothing to explain.
-      if (this.app && !(waited && error.code === 'gesture')) this.#report(error, false);
+      if ((this.app ?? this.#early) && !(waited && error.code === 'gesture')) this.#report(error, false);
       throw error;
     }
     this.#render();
     this.dispatchEvent(new CustomEvent('enter', { detail: { mode } }));
   }
 
-  async #request(mode) {
+  /** The app, as soon as it can go into the headset. For VR that is before its experience has loaded. */
+  #startFor(mode) {
+    const opened = new Promise((done) => { this.#opened = done; });
+    if (this.#early) this.#opened(this.#early);
+    const started = this.start();
+    return mode === MODES.vr ? Promise.race([opened, started]) : started;
+  }
+
+  async #request(mode, app) {
     try {
-      await this.app.enter(mode);
+      await app.enter(mode);
     } catch (error) {
       if (error.code !== 'renderer' || this.#webgl) throw error;
       // This headset can't show WebGPU, and a canvas can't change its mind.
@@ -493,7 +515,7 @@ export class BloodXR extends HTMLElement {
   #render() {
     const { start, enter, leave, bar, change, loading, message } = this.#parts;
     const { state } = this;
-    const inside = Boolean(this.app?.xr);
+    const inside = Boolean((this.app ?? this.#early)?.xr);
     const offered = this.#offered();
     const failed = state === 'failed';
     start.hidden = !(state === 'idle' && this.#wantsPress() && this.src) || this.#entering !== null;

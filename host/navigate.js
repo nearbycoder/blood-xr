@@ -73,6 +73,15 @@ export function goBack(app) {
   setTimeout(() => { turning = false; }, 3000);
 }
 
+/** Where `goBack` leads, or null. */
+export const backOf = () => (trail().length ? new URL(trail().at(-1)) : cameFrom());
+
+/** Has what is at `url` got ready, if it is a world that `may` be. See host/ahead.js. */
+export function expect(app, url, may) {
+  if (isLeaving() || url.origin !== location.origin || ownWorldIn(url)) return;
+  app.ahead.expect(url, () => look(url), may);
+}
+
 /**
  * The world that leads to all the others, or null if there is none or this is it. A page says which in
  * the `home` attribute of its <blood-xr>. Those kept where this repository keeps them needn't.
@@ -115,7 +124,7 @@ async function look(url) {
  */
 async function swap(app, url, anyway = false) {
   const find = async () => {
-    const found = await look(url);
+    const found = await (app.ahead.page(url) ?? look(url));
     return found && {
       ...found, home: found.home ?? null, world: ownWorldIn(found.page), name: found.title ? titleOf(found.title) : nameOf(url),
     };
@@ -212,21 +221,22 @@ function arrive(app, found, replace = false) {
 
 /**
  * Opens a world of this site in place of the one that runs, in a headset and on a page alike, so that
- * whoever asked is still there afterwards. Rejects, with the old world still running, if it can't be. A
- * page with more on it than one world is left like any other when there is no headset.
+ * whoever asked is still there afterwards. Resolves to false if the person went back, or somewhere else.
+ * Rejects, with the old world still running, if it can't be opened. A page with more on it than one world is left like any other when there is no headset.
  */
 export async function settle(app, url) {
   if (!app.xr && !onWorldPage()) {
     location.assign(url);
-    return;
+    return true;
   }
   heading = url.href;
   try {
     const found = await swap(app, url, true);
     if (!found && found !== false) throw new Error('That world could not be opened. Check the connection.');
-    if (!found) return;
+    if (!found) return false;
     staying = app;
     arrive(app, found);
+    return true;
   } finally {
     if (heading === url.href) heading = null;
   }

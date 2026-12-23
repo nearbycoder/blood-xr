@@ -223,7 +223,9 @@ export class Worlds {
     const wanted = line(name, MOST.name);
     const world = begin({ name: await this.freeName(wanted || 'New world'), named: Boolean(wanted), about: line(about, MOST.about), start });
     await this.#keep(world);
-    try { await this.#go(world); } catch (error) {
+    try {
+      if (!(await this.#go(world))) throw new WorldFault('They changed their mind and stayed where they were.');
+    } catch (error) {
       await this.shelf.remove(world.id);
       throw error;
     }
@@ -235,7 +237,7 @@ export class Worlds {
     const found = await this.find(which);
     // Reading it again while it is being written would make two of it.
     if (found.id === this.app.world?.id) return this.app.world.card;
-    await this.#go(found);
+    if (!(await this.#go(found))) throw new WorldFault('They changed their mind and stayed where they were.');
     return this.app.world?.card ?? found;
   }
 

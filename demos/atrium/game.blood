@@ -117,6 +117,9 @@ pub struct Game {
     /// The arch the visitor went through, and seconds since.
     leaving: Option<u64>
     left_for: f32
+    /// The arch they seem about to go through, and for how long it has seemed so.
+    soon: Option<u64>
+    soon_for: f32
     pub frames: u64
 }
 
@@ -303,7 +306,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         uses: [Use {}; 2], beams: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)]
         look, marker, roofs, pool, light, tree, minis, map, plan, parts, counter, lamps, pot, board, rail, posts, grabber, captions
         bar_rooms, menu_rooms, menu_walk, skip_rooms, stones, play, guide_title, guide_body, hint
-        playing: false, hint_for: 0, mode: 99, placed: 0, leaving: .None, left_for: 0.0, frames: 0
+        playing: false, hint_for: 0, mode: 99, placed: 0, leaving: .None, left_for: 0.0, soon: .None, soon_for: 0.0, frames: 0
     }
     g.counter.learn(w)
     g
@@ -454,6 +457,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         if arch_at(g.travel.at) is .Some(i) { if PLACES[i].folder != "" { g.leave(mut w, i) } }
     }
     g.go_through(mut w, f)
+    g.look_ahead(mut w, f.dt)
 
     // ── What moves ─────────────────────────────────────────────────────────────────────────────
     if zones[COURT] || real {
@@ -889,8 +893,40 @@ priv fn Game.panel_event(mut g: Game, mut w: bxr.World, i: u64, e: bxr.ui.Event,
 
 // ── Going through an arch ──────────────────────────────────────────────────────────────────────
 
-/// Seconds in the dark before giving up on the other side.
+/// Seconds in the dark before giving up on the other side. In a headset the engine has its own dark, and no
+/// time passes here until it comes back.
 const PATIENCE: f32 = 6.0
+const PATIENCE_INSIDE: f32 = 0.6
+/// Seconds it takes a page to get dark.
+const DARKENS: f32 = 0.25
+/// Seconds that somebody points at a world, or stands before its arch, before it is got ready.
+const DWELL: f32 = 0.3
+/// Metres before an arch.
+const BEFORE: f32 = 1.5
+
+/// The arch they seem about to go through: one they point at, aim a jump into, or stand before.
+priv fn Game.likely(g: Game, real: bool) -> Option<u64> {
+    if !(g.leaving is .None) { return .None }
+    for h in 0..2u64 { if g.uses[h].spot is .World(i) { return .Some(i) } }
+    if real { return .None }
+    if g.travel.loco.teleport.aiming() is .Some(l) { if arch_at(l.point) is .Some(i) { return .Some(i) } }
+    let best: Option<u64> = .None
+    let near = BEFORE
+    for i in 0..ARCHES {
+        let d = arch_pose(i).pos.distance(g.travel.at)
+        if d < near { near = d; best = .Some(i) }
+    }
+    best
+}
+
+priv fn Game.look_ahead(mut g: Game, mut w: bxr.World, dt: f32) {
+    let likely = g.likely(g.mode == bxr.abi.MODE_AR)
+    let before = if likely == g.soon { g.soon_for } else { 0.0 }
+    g.soon = likely
+    g.soon_for = before + dt
+    if before >= DWELL || g.soon_for < DWELL { return }
+    if likely is .Some(i) { if PLACES[i].folder != "" { w.expect("../${PLACES[i].folder}/") } }
+}
 
 priv fn Game.leave(mut g: Game, mut w: bxr.World, i: u64) {
     if !(g.leaving is .None) { return }
@@ -907,11 +943,13 @@ priv fn Game.leave(mut g: Game, mut w: bxr.World, i: u64) {
 
 priv fn Game.go_through(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let .Some(i) = g.leaving else { return }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let after: f32 = if flat { DARKENS } else { 0.0 }
     let before = g.left_for
     g.left_for += f.dt
-    if before < 0.25 && g.left_for >= 0.25 { w.navigate("../${PLACES[i].folder}/") }
+    if before <= after && g.left_for > after { w.navigate("../${PLACES[i].folder}/") }
     // Still here: the page kept us, or the other experience didn't load.
-    if g.left_for > PATIENCE {
+    if g.left_for > (if flat { PATIENCE } else { PATIENCE_INSIDE }) {
         g.leaving = .None
         g.travel.darken = false
         if f.mode != bxr.abi.MODE_AR { g.travel.appear(COURT) }

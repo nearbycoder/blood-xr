@@ -6,7 +6,7 @@
 // enough because an experience imports nothing and keeps nothing outside its memory: the stack pointer, the
 // one global it changes, is back where it began whenever no call is running, and its function table never
 // changes. `tests/unit/start.test.mjs` holds every world to that.
-import { compile, Experience, ExperienceError, told } from './core.js';
+import { Experience, ExperienceError, told } from './core.js';
 
 const PAGE = 65536;
 
@@ -37,12 +37,16 @@ export function prepare() {
   }
 }
 
-/** Runs one job in a worker of its own, which ends with it: that is what gives its memory back at once. */
-function away(job, heard) {
+/**
+ * Runs one job in a worker of its own, which ends with it: that is what gives its memory back at once.
+ * Resolves to its last word, or to false if the worker is no use here. Returns null if there is none to be had.
+ */
+function away(job, heard, hired = null) {
   prepare();
   const worker = waiting;
   waiting = null;
   if (!worker) return null;
+  hired?.(worker);
   return new Promise((done, fail) => {
     const end = (settle, value) => { worker.terminate(); settle(value); };
     worker.onerror = worker.onmessageerror = (event) => {
@@ -76,8 +80,44 @@ function away(job, heard) {
  * as it was then, before the first frame, or null for a build without snapshots.
  */
 export async function startModule(module, { saved = [], snapshot = false } = {}) {
+  const x = await startAway(module, { saved, snapshot });
+  if (x) return x;
+  try {
+    const x = Experience.of(module);
+    for (const [key, value] of saved) x.restore(key, value);
+    x.first = snapshot && typeof x.e.bxr_snapshot === 'function' ? x.snapshot() : null;
+    return x;
+  } catch (error) {
+    throw told(error);
+  }
+}
+
+/**
+ * Sets a compiled experience up in a worker and leaves it there: `{ start, drop }`. `start()` brings it here and
+ * resolves to it, or to null if that can't be done in a worker. It rejects as `startModule` does. `drop()` lets
+ * go of one that isn't wanted.
+ */
+export function startLater(module) {
+  let worker = null, ready = false, wanted = false;
+  const x = startAway(module, { later: true }, {
+    hired: (it) => { worker = it; },
+    ready: () => { ready = true; if (wanted) worker.postMessage({ wanted }); },
+  });
+  x.catch(() => {}); // Whoever calls `start` hears it.
+  return {
+    start() {
+      wanted = true;
+      if (ready) worker.postMessage({ wanted });
+      return x;
+    },
+    drop: () => worker?.terminate(),
+  };
+}
+
+async function startAway(module, job, on = {}) {
   let e = null, booted = null, had = 0;
   const heard = (data, worker) => {
+    if (data.ready) return on.ready();
     if (data.booted) {
       ({ booted } = data);
       e = new WebAssembly.Instance(module, {}).exports;
@@ -92,21 +132,12 @@ export async function startModule(module, { saved = [], snapshot = false } = {})
       worker.postMessage({ piece }, [piece.buffer]);
     } else if (at < had) to.fill(0); // What it was made with. Memory it grew by is empty already.
   };
-  const done = await away({ module, saved, snapshot }, heard);
-  if (done) {
-    const x = new Experience(e, booted);
-    x.module = module;
-    x.first = done.first;
-    return x;
-  }
-  try {
-    const x = Experience.of(module);
-    for (const [key, value] of saved) x.restore(key, value);
-    x.first = snapshot && typeof x.e.bxr_snapshot === 'function' ? x.snapshot() : null;
-    return x;
-  } catch (error) {
-    throw told(error);
-  }
+  const done = await away({ module, saved: [], ...job }, heard, on.hired);
+  if (!done) return null;
+  const x = new Experience(e, booted);
+  x.module = module;
+  x.first = done.first;
+  return x;
 }
 
 /** The world of a module as it is before its first frame, or null for a build without snapshots. */
@@ -116,15 +147,4 @@ export async function firstSnapshot(module, saved = []) {
   const x = Experience.of(module);
   for (const [key, value] of saved) x.restore(key, value);
   return typeof x.e.bxr_snapshot === 'function' ? x.snapshot() : null;
-}
-
-/**
- * Compiles and starts an experience from a `Response`, a promise of one, or its bytes. `on` hears how it is
- * going: `on.arrived(have, of)` in bytes, then `on.compiled()`.
- */
-export async function start(source, { on = {}, ...options } = {}) {
-  prepare();
-  const module = await compile(source, on.arrived);
-  on.compiled?.();
-  return startModule(module, options);
 }

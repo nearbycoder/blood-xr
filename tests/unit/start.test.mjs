@@ -5,7 +5,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as abi from '../../host/abi.js';
 import { Experience } from '../../host/core.js';
-import { firstSnapshot, start, startModule } from '../../host/start.js';
+import { moduleAt } from '../../host/modules.js';
+import { firstSnapshot, startLater, startModule } from '../../host/start.js';
 import { FakeWorker, openUp } from './start-kit.mjs';
 
 globalThis.Worker = FakeWorker;
@@ -74,13 +75,49 @@ test('the bytes that arrive are counted, and so is what they are for', async () 
   const wasm = readFileSync(built('hello'));
   const heard = [];
   const on = { arrived: (have, of) => heard.push([have, of]), compiled: () => heard.push('compiled') };
-  const x = await start(Promise.resolve(new Response(wasm, { headers: { 'content-type': 'application/wasm', 'content-length': wasm.length } })), { on });
-  assert.ok(x.supports('immersive-vr'));
+  const url = 'https://here/hello.wasm';
+  const { module, build } = await moduleAt(url, { asked: Promise.resolve(new Response(wasm, { headers: { 'content-type': 'application/wasm', 'content-length': wasm.length } })), on });
+  assert.ok((await startModule(module)).supports('immersive-vr'));
+  assert.equal(build, null);
   assert.deepEqual(heard[0], [0, wasm.length]);
   assert.deepEqual(heard.slice(-2), [[wasm.length, wasm.length], 'compiled']);
   heard.length = 0;
-  await start(new Response(wasm, { headers: { 'content-encoding': 'gzip', 'content-length': 99 } }), { on });
+  await moduleAt(url, { asked: new Response(wasm, { headers: { 'content-encoding': 'gzip', 'content-length': 99 } }), on });
   assert.deepEqual(heard[0], [0, 0], 'the packed length is no measure');
+});
+
+test('code that is still the same is not compiled again', async () => {
+  const wasm = readFileSync(built('hello'));
+  const answer = (headers) => new Response(wasm, { headers });
+  const get = async (url, headers) => (await moduleAt(url, { asked: answer(headers) })).module;
+  const first = await get('https://here/a.wasm', { etag: '"1"' });
+  assert.equal(await get('https://here/a.wasm', { etag: '"1"' }), first);
+  assert.notEqual(await get('https://here/a.wasm', { etag: '"2"' }), first);
+  assert.notEqual(await get('https://here/b.wasm', { etag: '"1"' }), first, 'each address has its own');
+  assert.notEqual(await get('https://here/a.wasm', {}), await get('https://here/a.wasm', {}), 'nothing says that it is the same');
+  // A developer's server names the code, whatever else is in the file.
+  const live = await get('https://here/c.wasm', { etag: '"1"', 'x-bxr-build': 'abc' });
+  assert.equal(await get('https://here/c.wasm', { etag: '"2"', 'x-bxr-build': 'abc' }), live);
+  await assert.rejects(moduleAt('https://here/c.wasm', { asked: Promise.reject(new TypeError('no')) }), { code: 'network' });
+  await assert.rejects(moduleAt('https://here/c.wasm', { asked: new Response('', { status: 404 }) }), { code: 'missing' });
+});
+
+test('one that is set up ahead waits in its worker, and is the same once it is wanted', async () => {
+  const module = await WebAssembly.compile(readFileSync(built('hello')));
+  const plain = Experience.of(module);
+  for (const early of [true, false]) {
+    const later = startLater(module);
+    if (!early) await new Promise((done) => setTimeout(done, 300));
+    const x = await later.start();
+    assert.ok(same(x, plain));
+    for (let n = 0; n < 3; n++) { look(x, n); x.frame(); }
+    x.free();
+  }
+  const unwanted = startLater(module);
+  const { running } = FakeWorker;
+  unwanted.drop();
+  for (let i = 0; i < 100 && FakeWorker.running >= running; i++) await new Promise((done) => setTimeout(done, 20));
+  assert.ok(FakeWorker.running < running, 'its memory is given back');
 });
 
 test('one that cannot start says so, and is not tried twice', async () => {
@@ -101,6 +138,7 @@ test('without workers it starts all the same, and says what its world was', asyn
     const x = await startModule(module, { saved: [['best', '3']], snapshot: true });
     assert.deepEqual(x.first, away);
     assert.deepEqual(await firstSnapshot(module, [['best', '3']]), away);
+    assert.equal(await startLater(module).start(), null, 'never on the page while a world runs there');
   } finally {
     globalThis.Worker = FakeWorker;
   }
