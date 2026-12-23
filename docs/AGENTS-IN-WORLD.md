@@ -38,7 +38,9 @@ It prints an address such as `https://192.168.1.20:8443` and a six-digit code. `
 
 **4. Type the code** and pick an experience. The headset stays paired, so you don't need a code next time.
 
-**5. Enter VR and talk.** Hold **Y** on the left controller while you speak. "Make this one bigger" works, because the agent gets what you point at along with your words.
+**5. Enter VR and talk.** Hold **Y** on the left controller while you speak. "Put a hat on this one" works, because the agent gets what you point at along with your words.
+
+**Plain wishes are done at once**, in the page and without the agent: "make this wall blue", "a bit bigger", "move that up", "delete this", "undo". They are about what you point at, and take effect in the next frame. Only a sentence that is understood to its last word counts, so "make this glow when I touch it" still goes to the agent, which also hears what you did yourself.
 
 Your computer's firewall may ask whether Node may accept connections. It has to.
 
@@ -72,7 +74,7 @@ There is no public tunnel. This server can rewrite source code, so it should not
 
 | `--agent` | App | How it is driven | Whose plan or key it uses |
 | --- | --- | --- | --- |
-| `claude` | Claude Code | `claude -p` with JSON messages, one process a turn | The one you signed in to Claude Code with |
+| `claude` | Claude Code | `claude -p` with JSON messages, one process a turn, started ahead of time | The one you signed in to Claude Code with |
 | `codex` | Codex | `codex app-server` | The ChatGPT plan or key you signed in to Codex with |
 | `agy` | Antigravity | `agy acp` | Your Google account, or a Gemini key |
 | `opencode` | OpenCode | `opencode acp` | The provider you connected in OpenCode |
@@ -86,7 +88,20 @@ There is no public tunnel. This server can rewrite source code, so it should not
 node tools/live/serve.mjs --wifi --agent-command "my-agent acp"
 ```
 
-`--agent-model` and `--agent-effort` pick a model and how hard it thinks, by the app's own names.
+### The model
+
+The page and the panel show which model answers. The names come from the app itself, so a new model appears when your app has it. Until you choose, the app uses its own default.
+
+- **On the page:** the two menus under the agent's name.
+- **In the headset:** open the panel, then **Commands**, then **Model...**
+- **By speaking:** "What model are you using?", "Switch to Sonnet", "Set effort to low". These are answered at once and cost no turn. A name that could be about the world, such as "use neon", goes to the agent unless you say "model".
+- **When starting the server:** `--agent-model` and `--agent-effort`, by the app's own names, for the app you name there.
+
+The conversation goes on with the new model, and a turn that is running ends with the old one. The choice is kept by app in `~/.blood-xr/live/models.json`, and the app's own settings are left alone. With Claude Code, `opus`, `sonnet`, `haiku` and `fable` mean the newest of each. A lower effort answers sooner.
+
+Efforts that go on by themselves or hand work to other agents, such as Codex's `ultra` and `persistent`, are left out: here only you start a turn.
+
+The app is opened as soon as you choose it, and asks nothing of a model until you speak. On 23 December 2026, on an M5 Max, that brought the first word of a one-word answer from Claude Code from 1.7 to 1.1 seconds with Opus 5.6, and from 1.1 to 0.6 with Sonnet 5.6 (four answers each).
 
 **What has been tried.** On 23 December 2026, on a Mac, in Chrome, each of these was asked to make a cube green and then to run `echo hi`:
 
@@ -113,6 +128,7 @@ It runs in the project folder, with its own permission questions on. Blood XR ne
 
 - **Allowed:** the tools in the next section, which includes editing the experience's own `.blood` files.
 - **Asked each time:** what the app asks about, such as commands, other files and the internet, and changes to files that run in the page, such as `index.html`. You see the real text. A yes is for that one request.
+- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, say "approve everything", or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. It is off until you turn it on, and is remembered on this computer. "Ask me first" turns it off again. The app itself still runs with its questions on; Blood XR answers them.
 - **Refusing** is also what happens when you close the panel, don't answer for 5 minutes, or lose the connection on the page you spoke from. The app is told no.
 
 What an app does without asking is up to its makers, and differs. Codex can read files anywhere on the computer without a question, in a sandbox that can't write or use the internet. The others read at least the project freely. Your own settings for an app count too: rules there that allow something can mean it doesn't ask. For Claude Code and OpenCode, Blood XR adds rules for the session that ask again.
@@ -254,7 +270,7 @@ The live server can change source code on your computer, so it assumes that stra
 - **`--forget` unpairs every device.** Start the server with it once if a headset is lost or lent out.
 - **Other websites can't reach it.** Requests must name an address of this computer, and sockets and pairing must come from the server's own pages.
 - **No request over the network can read or write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
-- **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests. Pair only devices whose users you trust with that.
+- **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests, or allow all of them. Pair only devices whose users you trust with that.
 - **An agent that Blood XR starts joins the running server through a private folder** that only your user can open. The key in it is never in a command line or an environment variable, and it is gone when the agent ends.
 - **It opens no sign-in or settings file of an agent,** and gives its true name, `blood-xr`, where an app asks.
 - **Text from a world is marked as untrusted** in what the agent reads, because names and logs may come from someone else. The mark helps, but no mark can stop every trick. Keep your agent's own permission prompts on.
@@ -271,10 +287,11 @@ From the server:
 | `agent_progress` | `turn`, and one of `text` (a piece of what it is saying), `doing` (a few words) or `done` with `stopped` |
 | `agent_request` | `id`, `name`, `what` (`command`, `file`, `network` or `tool`), `title`, `text`, `details`, `seconds` left to answer |
 | `agent_resolved` | `id`, `allowed` |
+| `agent_models` | `agent`, `model` and `effort` in use, `models`: `[{ id, name, about, older, efforts }]` |
 
 `signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
 
-To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
+To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
 
 ## Over USB
 
