@@ -1,0 +1,642 @@
+/// The rules: what comes and when, what an arrow does, and how the night ends.
+namespace nightwatch
+
+/// Seconds from midnight to dawn.
+pub const NIGHT: f32 = 182.0
+/// With every lantern out, this long to light one before the night has won.
+pub const LAST_CHANCE: f32 = 7.0
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Nothing at stake. Lighting the middle lantern begins the night.
+    Waiting
+    Night
+    Dawn
+    Dark
+}
+
+@derive(Copy, Eq)
+priv enum Call { Swarm, Diver, Count, Words }
+
+/// Something the night does at a set time. `n` is how many bats, or which words.
+@derive(Copy)
+priv struct Cue { at: f32, call: Call, door: u64, n: u64 }
+
+priv fn cue(at: f32, call: Call, door: u64, n: u64) -> Cue { Cue { at, call, door, n } }
+
+priv const CUES: u64 = 36
+priv const SCRIPT: [Cue; 36] = [
+    cue(1.5, .Words, 0, 0)
+    cue(2.0, .Swarm, 1, 9)
+    cue(16.0, .Swarm, 0, 11)
+    cue(29.0, .Words, 0, 1)
+    cue(31.0, .Diver, 2, 0)
+    cue(38.0, .Diver, 0, 0)
+    cue(42.0, .Swarm, 1, 12)
+    cue(48.0, .Diver, 2, 0)
+    cue(52.0, .Diver, 0, 0)
+    cue(60.0, .Swarm, 2, 14)
+    cue(66.0, .Diver, 1, 0)
+    cue(74.0, .Words, 0, 2)
+    cue(75.0, .Count, 1, 18)
+    cue(88.0, .Diver, 0, 0)
+    cue(94.0, .Swarm, 2, 12)
+    cue(101.0, .Diver, 2, 0)
+    cue(103.0, .Diver, 0, 0)
+    cue(110.0, .Words, 0, 3)
+    cue(111.0, .Swarm, 0, 16)
+    cue(114.0, .Swarm, 2, 14)
+    cue(122.0, .Diver, 1, 0)
+    cue(125.0, .Diver, 0, 0)
+    cue(128.0, .Diver, 2, 0)
+    cue(134.0, .Count, 2, 20)
+    cue(142.0, .Diver, 0, 0)
+    cue(146.0, .Words, 0, 4)
+    cue(147.0, .Swarm, 0, 18)
+    cue(152.0, .Diver, 1, 0)
+    cue(154.0, .Diver, 2, 0)
+    cue(158.0, .Swarm, 1, 20)
+    cue(160.0, .Diver, 0, 0)
+    cue(163.0, .Diver, 1, 0)
+    cue(166.0, .Diver, 2, 0)
+    cue(170.0, .Diver, 0, 0)
+    cue(172.0, .Diver, 2, 0)
+    cue(500.0, .Words, 0, 0),
+]
+
+priv const WORDS: [str; 5] = [
+    "Midnight. The bats wake first."
+    "Some of them fall like stones."
+    "Some of them remember being men. Break the red stones."
+    "They have seen your lights."
+    "One hour to dawn. Hold on.",
+]
+
+/// Points, before the streak multiplies them.
+pub const BAT: i64 = 10
+pub const DIVER: i64 = 40
+pub const SEAL: i64 = 30
+pub const COUNT: i64 = 150
+pub const LIGHT: i64 = 15
+pub const KEPT: i64 = 300
+/// Hits in a row, without an arrow wasted, that light the next arrow.
+pub const EMBER_AT: u32 = 6
+/// How far an ember arrow's burst reaches.
+pub const BLAST: f32 = 4.2
+
+pub struct Night {
+    pub phase: Phase = Phase.Waiting
+    /// Seconds in this phase.
+    pub time: f32 = 0.0
+    pub score: i64 = 0
+    pub best: i64 = 0
+    pub new_best: bool = false
+    pub streak: u32 = 0
+    /// The next arrow burns.
+    pub ember: bool = false
+    /// Seconds with every lantern out.
+    pub dark_for: f32 = 0.0
+    /// How far up the sun is, and how far the night has won, 0 to 1.
+    pub day: f32 = 0.0
+    pub dim: f32 = 0.0
+    /// Speed of the night, for an agent or a test. 1 is as written.
+    pub rate: f32 = 1.0
+    next: u64 = 0
+    /// Lanterns still to light at the start, one after another.
+    lighting: f32 = 0.0
+    side: f32 = 1.0
+    told_ember: bool = false
+    /// Share of a heartbeat.
+    heart: f32 = 0.0
+    rng: bxr.anim.Rng
+}
+
+pub fn Night.new() -> Night { Night { rng: bxr.anim.Rng.new(9) } }
+
+pub fn Night.multiplier(n: Night) -> i64 { (1 + std.num.min(n.streak / 5, 3)).to_i64() }
+
+/// How far the night has got, 0 at midnight and 1 at dawn.
+pub fn Night.share(n: Night) -> f32 {
+    match n.phase {
+        .Waiting => 0.0
+        .Night => std.f32.min(n.time / NIGHT, 1.0)
+        .Dawn => 1.0
+        .Dark => 0.8
+    }
+}
+
+/// Moves the clock without what would have come in between.
+pub fn Night.skip_to(mut n: Night, time: f32) {
+    n.time = time
+    n.next = 0
+    while n.next < CUES && SCRIPT[n.next].at < time { n.next += 1 }
+}
+
+fn Game.begin(mut g: Game, mut w: bxr.World) {
+    let best = g.night.best
+    // The moment you begin decides which lanterns they go for, so no two nights are the same.
+    let rng = bxr.anim.Rng.new((g.time * 1000.0).to_u64() + 9)
+    let rate = g.night.rate
+    let (day, dim) = (g.night.day, g.night.dim)
+    g.night = Night { rng, best, rate, day, dim, phase: .Night, lighting: 2.6 }
+    g.clear_sky()
+    g.say(mut w, "")
+}
+
+/// Sends every creature away at once.
+fn Game.clear_sky(mut g: Game) {
+    for i in 0..SWARMS { g.creatures.swarms[i].dismiss() }
+    for i in 0..DIVERS { g.creatures.divers[i].doing = .Away }
+    g.creatures.count.doing = .Away
+    g.arrows.drop_from(.Cloak)
+}
+
+fn Game.finish(mut g: Game, mut w: bxr.World, won: bool) {
+    g.night.phase = if won { .Dawn } else { .Dark }
+    g.night.time = 0.0
+    g.night.ember = false
+    if won {
+        g.night.score += KEPT * g.lanterns.lit().to_i64()
+        w.sound(bxr.abi.SND_CHIME, g.eye.add(g.town.moonward), 0.9, 0.75)
+    } else {
+        w.sound(bxr.abi.SND_FAIL, g.eye.add(math.Vec3.NEG_Z), 0.8, 0.7)
+    }
+    g.night.new_best = g.night.score > g.night.best
+    if g.night.new_best {
+        g.night.best = g.night.score
+        w.save("best", "${g.night.best}")
+    }
+    let lit = g.lanterns.lit()
+    if won {
+        g.say(mut w, if lit == LANTERNS { "Dawn. Every lantern still burns." } else { "Dawn. The castle is yours." })
+    } else {
+        g.say(mut w, "The last light is out. The night keeps the castle.")
+    }
+}
+
+/// Runs the clock, and everything that isn't an arrow.
+fn Game.run_night(mut g: Game, mut w: bxr.World, dt: f32) {
+    let n = g.night.phase
+    g.night.time += dt * (if n == .Night { g.night.rate } else { 1.0 })
+    let sun = if n == .Dawn { 1.0 } else if n == .Night { std.f32.smoothstep(NIGHT - 9.0, NIGHT + 14.0, g.night.time) } else { 0.0 }
+    g.night.day = bxr.anim.damp(g.night.day, sun, if n == .Dawn { 0.42 } else { 1.1 }, dt)
+    g.night.dim = bxr.anim.damp(g.night.dim, if n == .Dark { 1.0 } else { 0.0 }, 0.9, dt)
+    match n {
+        .Waiting => {
+            // Bats wheel in front of the moon until somebody lights a lantern.
+            if g.creatures.swarms[0].doing != .Wheeling { g.creatures.swarms[0].send(16, 1, g.stage.entry(1), .Wheeling) }
+            g.revive(0, 16)
+        }
+        .Night => {
+            if g.night.lighting > 0.0 { g.light_up(mut w, dt) }
+            while g.night.next < CUES && g.night.time >= SCRIPT[g.night.next].at && g.obey(mut w, SCRIPT[g.night.next]) { g.night.next += 1 }
+            let lit = g.lanterns.lit()
+            if lit == 0 && g.night.lighting <= 0.0 {
+                if g.night.dark_for == 0.0 { g.say(mut w, "Quick. Light one.") }
+                g.night.dark_for += dt
+                if g.night.dark_for > LAST_CHANCE { g.finish(mut w, false) }
+            } else if g.night.dark_for > 0.0 {
+                g.night.dark_for = 0.0
+                g.say(mut w, "")
+            }
+            if g.night.phase == .Night && g.night.time >= NIGHT { g.finish(mut w, true) }
+        }
+        .Dawn => {
+            g.burn_one(mut w)
+            if g.night.time > 9.0 { g.wait_again(mut w) }
+        }
+        .Dark => {
+            if g.creatures.swarms[0].doing == .Away { g.creatures.swarms[0].send(20, 1, g.stage.entry(1), .Wheeling) }
+            g.revive(0, 20)
+            if g.night.time > 6.0 { g.wait_again(mut w) }
+        }
+    }
+    if g.night.phase == .Night { g.beat_heart(mut w, dt) }
+    g.move_creatures(mut w, dt)
+}
+
+/// The only music is a heart. It hurries as the lanterns go out and the dawn gets near.
+priv fn Game.beat_heart(mut g: Game, mut w: bxr.World, dt: f32) {
+    let out = 1.0 - g.lanterns.lit().to_f32() / LANTERNS.to_f32()
+    let hurry = std.f32.clamp(0.6 * out + 0.4 * g.night.share(), 0.0, 1.0)
+    let before = g.night.heart
+    g.night.heart += dt * (0.75 + 0.95 * hurry)
+    let at = g.eye.add(math.Vec3.new(0.0, -0.5, 0.0))
+    if before < 0.28 && g.night.heart >= 0.28 { w.sound(bxr.abi.SND_BEAT, at, 0.16 + 0.20 * hurry, 0.52) }
+    if g.night.heart >= 1.0 {
+        g.night.heart -= 1.0
+        w.sound(bxr.abi.SND_BEAT, at, 0.26 + 0.30 * hurry, 0.58)
+    }
+}
+
+/// Lets the middle lantern begin another night, with the sky as it is.
+priv fn Game.wait_again(mut g: Game, mut w: bxr.World) {
+    if g.creatures.count.doing != .Away {
+        g.gore.burst(g.creatures.count.heart(g.stage), math.Vec3.Y, 1.4, 6, 20)
+        g.creatures.count.doing = .Away
+    }
+    for i in 0..DIVERS { g.creatures.divers[i].doing = .Away }
+    g.creatures.swarms[1].dismiss()
+    for i in 0..LANTERNS { g.lanterns.all[i].douse() }
+    g.night.phase = .Waiting
+    g.night.time = 0.0
+    g.say(mut w, "")
+}
+
+/// Puts bats back that arrows took while nothing was at stake.
+priv fn Game.revive(mut g: Game, k: u64, most: u64) {
+    if g.creatures.swarms[k].left >= most || g.creatures.swarms[k].time < 1.6 { return }
+    g.creatures.swarms[k].time = 0.0
+    for i in 0..most {
+        if g.creatures.swarms[k].alive[i] { continue }
+        g.creatures.swarms[k].alive[i] = true
+        g.creatures.swarms[k].grown[i] = 0.0
+        g.creatures.swarms[k].left += 1
+        return
+    }
+}
+
+/// The lanterns catch from the middle outwards.
+priv fn Game.light_up(mut g: Game, mut w: bxr.World, dt: f32) {
+    let before = g.night.lighting
+    g.night.lighting -= dt
+    let order: [u64; 5] = [1, 3, 0, 4, 2]
+    for k in 0..4u64 {
+        let due = 2.1 - k.to_f32() * 0.45
+        if before > due && g.night.lighting <= due { g.kindle(mut w, order[k], 1.0 + k.to_f32() * 0.12) }
+    }
+}
+
+fn Game.kindle(mut g: Game, mut w: bxr.World, i: u64, pitch: f32) {
+    g.lanterns.all[i].kindle()
+    let at = g.lanterns.all[i].at
+    g.gore.glow(at, 14, 0.8 * g.stage.size, math.Vec3.new(0.55, 0.22, 0.05))
+    g.gore.ring(at, 0.9 * g.stage.size, math.Vec3.new(0.6, 0.24, 0.06))
+    w.sound(bxr.abi.SND_CHIME, at, 0.55, pitch * 0.75)
+}
+
+/// Does what a cue says. False if it has to wait its turn.
+priv fn Game.obey(mut g: Game, mut w: bxr.World, c: Cue) -> bool {
+    match c.call {
+        .Words => {
+            if g.night.dark_for == 0.0 { g.say(mut w, WORDS[c.n]) }
+            // The clock strikes.
+            w.sound(bxr.abi.SND_CHIME, g.eye.add(math.Vec3.new(-5.0, 4.0, -18.0)), 1.0, 0.36)
+            true
+        }
+        .Swarm => g.send_swarm(c.n, c.door, false)
+        .Count => g.creatures.count.doing == .Away && g.send_swarm(c.n, c.door, true)
+        .Diver => g.send_diver(c.door)
+    }
+}
+
+fn Game.send_swarm(mut g: Game, n: u64, door: u64, turns: bool) -> bool {
+    for i in 0..SWARMS {
+        if g.creatures.swarms[i].doing != .Away && g.creatures.swarms[i].doing != .Wheeling { continue }
+        g.creatures.swarms[i].send(std.num.min(n, BATS), door, g.stage.entry(door), .Coming)
+        g.creatures.swarms[i].will_turn = turns
+        g.creatures.swarms[i].goal = g.pick_lantern(DOORS[door])
+        return true
+    }
+    false
+}
+
+fn Game.send_diver(mut g: Game, k: u64) -> bool {
+    for i in 0..DIVERS {
+        if g.creatures.divers[i].doing != .Away { continue }
+        let goal = g.pick_lantern(DOORS[k])
+        g.night.side = -g.night.side
+        let across = std.f32.clamp(DOORS[k] * 0.75 + g.night.rng.range(-0.18, 0.18), -0.82, 0.82)
+        let perch = g.stage.at(across, g.night.rng.range(12.5, 16.0), g.night.rng.range(6.6, 8.4))
+        // It was one of the bats, if any are out.
+        let from = g.stage.entry(k)
+        for s in 0..SWARMS {
+            if g.creatures.swarms[s].left > 3 && g.creatures.swarms[s].doing == .Coming { from = g.creatures.swarms[s].center }
+        }
+        g.creatures.divers[i].send(from, k, goal, perch, g.night.rng.range(1.5, 2.6), g.night.side)
+        return true
+    }
+    false
+}
+
+/// A lit lantern near `across`, or any at all.
+fn Game.pick_lantern(mut g: Game, across: f32) -> u64 {
+    let best = g.night.rng.below(LANTERNS.to_u32()).to_u64()
+    let cost = std.f32.INFINITY
+    for i in 0..LANTERNS {
+        if !g.lanterns.all[i].lit { continue }
+        let c = (PLACES[i].x - across).abs() + g.night.rng.range(0.0, 0.9)
+        if c < cost { cost = c; best = i }
+    }
+    best
+}
+
+priv fn on_floor(s: Stage, across: f32, far: f32, y: f32) -> math.Vec3 {
+    let p = s.at(across, far, y)
+    if s.room { p.y = s.center.y }
+    p
+}
+
+// ── Creatures ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn Game.move_creatures(mut g: Game, mut w: bxr.World, dt: f32) {
+    let stage = g.stage
+    for k in 0..SWARMS {
+        let doing = g.creatures.swarms[k].doing
+        let goal = g.creatures.swarms[k].center
+        let speed = 7.5 * stage.pace
+        if doing == .Away { goal = stage.entry(k * 2); speed = 14.0 }
+        if doing == .Wheeling {
+            let t = g.time * 0.42
+            goal = if stage.room {
+                stage.at(0.1 + 0.5 * std.f32.sin(t), 9.0, 4.5 + std.f32.sin(t * 1.7))
+            } else {
+                g.eye.add(g.town.moonward.scale(15.0)).add(math.Vec3.new(std.f32.sin(t) * 3.4, std.f32.sin(t * 2.0) * 0.8, 0.0))
+            }
+            speed = 9.0 * stage.pace
+        }
+        if doing == .Coming || doing == .Feeding {
+            let i = g.creatures.swarms[k].goal
+            if !g.lanterns.all[i].lit && g.lanterns.lit() > 0 {
+                g.creatures.swarms[k].goal = g.pick_lantern(PLACES[i].x)
+                if doing == .Feeding { g.creatures.swarms[k].doing = .Coming }
+            }
+            let at = g.lanterns.all[g.creatures.swarms[k].goal].at
+            let out = at.sub(stage.center).mul(math.Vec3.new(1.0, 0.0, 1.0)).normalize_or_zero()
+            goal = at.add(out.scale(1.9 * stage.size)).add(math.Vec3.Y.scale(0.9 * stage.size))
+            if g.creatures.swarms[k].will_turn {
+                goal = stage.at(DOORS[g.creatures.swarms[k].door] * 0.5, 17.0, 4.6)
+                if g.creatures.swarms[k].center.distance(goal) < 1.5 * stage.size {
+                    g.creatures.swarms[k].doing = .Turning
+                    g.creatures.swarms[k].time = 0.0
+                    w.sound(g.snd.flutter, goal, 1.0, 0.8)
+                }
+            } else if doing == .Coming && g.creatures.swarms[k].center.distance(goal) < 1.2 * stage.size {
+                g.creatures.swarms[k].doing = .Feeding
+                g.creatures.swarms[k].time = 0.0
+                w.sound(g.snd.flutter, at, 0.9, 1.1)
+            }
+            if doing == .Feeding && g.lanterns.all[g.creatures.swarms[k].goal].lit {
+                let j = g.creatures.swarms[k].goal
+                // Early on they sip, so there is time to learn the bow.
+                let thirst = 0.55 + 0.55 * std.f32.smoothstep(20.0, 90.0, g.night.time)
+                g.lanterns.all[j].light -= dt * thirst * (0.02 + 0.0062 * g.creatures.swarms[k].left.to_f32())
+                if g.lanterns.all[j].light <= 0.0 { g.put_out(mut w, j, math.Vec3.ZERO) }
+            }
+        }
+        if doing == .Turning && g.creatures.swarms[k].time > 2.3 { g.become_count(mut w, k) }
+        g.creatures.swarms[k].step(stage, g.eye, goal, speed, dt)
+    }
+    for i in 0..DIVERS {
+        let d = g.creatures.divers[i]
+        if d.doing == .Away { continue }
+        if d.doing == .Hovering && !g.lanterns.all[d.goal].lit { d.goal = g.pick_lantern(0.0) }
+        d.step(stage, g.eye, g.lanterns.all[d.goal].at.add(math.Vec3.Y.scale(0.25 * stage.size)), dt)
+        if d.doing == .Hovering && !d.cried && d.time > d.wait - 0.75 {
+            d.cried = true
+            w.sound(g.snd.cry, d.pos, 1.0, 1.0)
+        }
+        if d.struck {
+            d.struck = false
+            if g.lanterns.all[d.goal].lit { g.put_out(mut w, d.goal, d.vel) }
+            g.lanterns.all[d.goal].knock(d.vel, stage)
+        }
+        g.creatures.divers[i] = d
+    }
+    let c = g.creatures.count
+    if c.doing != .Away {
+        c.step(stage, g.eye, dt)
+        if c.doing == .Standing && c.reach <= 0.0 {
+            c.reach = REACH
+            if g.lanterns.lit() > 0 {
+                let i = g.pick_lantern(0.0)
+                g.put_out(mut w, i, g.lanterns.all[i].at.sub(c.heart(stage)).normalize_or_zero().scale(6.0))
+            }
+        }
+        g.creatures.count = c
+    }
+}
+
+priv fn Game.become_count(mut g: Game, mut w: bxr.World, k: u64) {
+    let at = g.creatures.swarms[k].center
+    let door = g.creatures.swarms[k].door
+    g.creatures.swarms[k].dismiss()
+    let from = if g.stage.room { math.Vec3.new(at.x, g.stage.center.y, at.z) } else { at.sub(math.Vec3.Y.scale(3.2)) }
+    // He stops where a gap between two lanterns shows all of him.
+    let to = on_floor(g.stage, if door == 0 { -0.22 } else { 0.265 }, 9.6, -1.5)
+    g.creatures.count.send(from, to, door)
+    g.gore.ring(at, 3.0 * g.stage.size, math.Vec3.new(0.5, 0.03, 0.025))
+    g.gore.burst(at, math.Vec3.Y, 1.5 * g.stage.size, 9, 10)
+    w.sound(g.snd.cry, at, 1.3, 0.55)
+}
+
+/// Once it is dawn, nothing can.
+fn Game.put_out(mut g: Game, mut w: bxr.World, i: u64, push: math.Vec3) {
+    if g.night.phase != .Night { return }
+    let at = g.lanterns.all[i].at
+    g.lanterns.all[i].douse()
+    g.gore.glow(at, 10, 0.5 * g.stage.size, math.Vec3.new(0.22, 0.05, 0.03))
+    if push != math.Vec3.ZERO { g.lanterns.all[i].knock(push, g.stage) }
+    w.sound(bxr.abi.SND_DROP, at, 0.8, 0.8)
+    w.haptic(0, 0.25, 60.0)
+    w.haptic(1, 0.25, 60.0)
+}
+
+/// At dawn everything left burns away, one after another.
+priv fn Game.burn_one(mut g: Game, mut w: bxr.World) {
+    let ash = math.Vec3.new(0.75, 0.32, 0.08)
+    let beat = (g.night.time * 9.0).to_u64()
+    if beat == g.burnt { return }
+    g.burnt = beat
+    for k in 0..SWARMS {
+        for i in 0..BATS {
+            if !g.creatures.swarms[k].alive[i] { continue }
+            let at = g.creatures.swarms[k].now[i]
+            g.creatures.swarms[k].kill(i)
+            g.gore.glow(at, 7, 0.8 * g.stage.size, ash)
+            return
+        }
+    }
+    for i in 0..DIVERS {
+        if g.creatures.divers[i].doing == .Away { continue }
+        g.creatures.divers[i].doing = .Away
+        g.gore.glow(g.creatures.divers[i].pos, 22, 1.4 * g.stage.size, ash)
+        w.sound(g.snd.splash, g.creatures.divers[i].pos, 0.7, 0.9)
+        return
+    }
+    if g.creatures.count.doing != .Away {
+        let at = g.creatures.count.heart(g.stage)
+        g.creatures.count.doing = .Away
+        g.arrows.drop_from(.Cloak)
+        g.gore.glow(at, 60, 2.2 * g.stage.size, ash)
+        g.gore.ring(at, 4.0 * g.stage.size, ash)
+        w.sound(g.snd.splash, at, 1.2, 0.6)
+    }
+}
+
+// ── What arrows do ─────────────────────────────────────────────────────────────────────────────
+
+/// Tests every flying arrow's last step against everything, without missing what it passed through.
+fn Game.strike(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    for i in 0..ARROWS {
+        let a = g.arrows.all[i]
+        if !a.on { if a.flying { g.arrows.all[i].flying = false; g.missed(a) }; continue }
+        if !a.flying { continue }
+        let step = a.pos.sub(a.was)
+        let long = step.length()
+        if long < 0.0001 { continue }
+        let stop: f32 = 2.0
+        if g.stage.room {
+            stop = g.stage.wall_between(f, a.was, a.pos)
+        } else if g.town.solid.raycast(math.Ray.new(a.was, step.scale(1.0 / long)), long) is .Some(hit) {
+            stop = hit.t / long
+        }
+        let into: Option<Foe> = .None
+        if !a.spent {
+            for foe in g.creatures.foes {
+                if foe.kind != .Cloak && !(foe.kind == .Lantern && !g.lanterns.all[foe.group].lit) { continue }
+                if sweep(a.was, a.pos, foe.was, foe.pos, foe.radius) is .Some(t) { if t < stop { stop = t; into = .Some(foe) } }
+            }
+            for k in 0..g.creatures.foes.len() {
+                let foe = g.creatures.foes[k]
+                if foe.kind == .Cloak || (foe.kind == .Lantern && !g.lanterns.all[foe.group].lit) || !g.standing(foe) { continue }
+                if sweep(a.was, a.pos, foe.was, foe.pos, foe.radius) is .Some(t) {
+                    if t > stop { continue }
+                    if g.hit(mut w, foe, a) { a.hits += 1 }
+                    if a.ember { stop = std.f32.min(t, 1.0) }
+                }
+            }
+        }
+        if stop <= 1.0 {
+            let at = a.was.add(step.scale(stop))
+            if a.ember && !a.spent {
+                g.blast(mut w, at, a)
+                a.on = false
+                a.flying = false
+            } else if into is .Some(foe) {
+                if foe.kind == .Lantern {
+                    a.stick(at, .Lantern, foe.group, g.lanterns.all[foe.group].at, math.Quat.IDENTITY)
+                    g.light_with(mut w, foe.group, a)
+                    a.hits += 1
+                } else {
+                    a.stick(at, .Cloak, 0, g.creatures.count.pos, g.creatures.count.rot)
+                    w.sound(bxr.abi.SND_IMPACT, at, 0.5, 0.7)
+                }
+            } else {
+                a.stick(at, .World, 0, math.Vec3.ZERO, math.Quat.IDENTITY)
+                w.sound(bxr.abi.SND_IMPACT, at, std.f32.clamp(9.0 / (at.distance(g.eye) + 4.0), 0.2, 1.0), 1.0)
+            }
+            if a.hits == 0 && !a.spent { g.missed(a) }
+        }
+        g.arrows.all[i] = a
+    }
+}
+
+priv fn Game.missed(mut g: Game, a: Arrow) {
+    if a.hits == 0 && !a.ghost && !a.spent { g.night.streak = 0 }
+}
+
+/// Whether a foe listed at the start of the frame is still there. Two arrows can meet one bat.
+priv fn Game.standing(g: Game, foe: Foe) -> bool {
+    match foe.kind {
+        .Bat => g.creatures.swarms[foe.group].alive[foe.index]
+        .Diver => g.creatures.divers[foe.group].doing != .Away
+        .Seal => g.creatures.count.doing != .Away && g.creatures.count.seals[foe.index]
+        .Cloak | .Lantern => true
+    }
+}
+
+priv fn Game.light_with(mut g: Game, mut w: bxr.World, i: u64, a: Arrow) {
+    g.lanterns.all[i].knock(a.vel.scale(0.35), g.stage)
+    if g.night.phase != .Night {
+        if a.ghost || g.night.phase != .Waiting { return }
+        g.kindle(mut w, i, 1.0)
+        g.begin(mut w)
+        if i != MIDDLE { g.kindle(mut w, MIDDLE, 1.0) }
+        return
+    }
+    if g.lanterns.all[i].lit { return }
+    g.kindle(mut w, i, 1.2)
+    g.award(mut w, LIGHT, g.lanterns.all[i].at, a.ghost)
+}
+
+/// Something is hit. True if that counts as a hit for the arrow.
+priv fn Game.hit(mut g: Game, mut w: bxr.World, foe: Foe, a: Arrow) -> bool {
+    let k = g.stage.size
+    match foe.kind {
+        .Lantern => { g.lanterns.all[foe.group].knock(a.vel.scale(0.05), g.stage); return false }
+        .Cloak => return false
+        .Bat => {
+            g.creatures.swarms[foe.group].kill(foe.index)
+            g.gore.burst(foe.pos, a.vel, 0.95 * k, 3, 14)
+            w.sound(g.snd.splash, foe.pos, 0.75, 1.25)
+            g.award(mut w, BAT, foe.pos, a.ghost)
+        }
+        .Diver => {
+            let diving = g.creatures.divers[foe.group].doing == .Diving
+            g.creatures.divers[foe.group].doing = .Away
+            g.gore.burst(foe.pos, a.vel, 1.7 * k, 9, 40)
+            g.gore.ring(foe.pos, 1.8 * k, math.Vec3.new(0.5, 0.03, 0.025))
+            w.sound(g.snd.splash, foe.pos, 1.2, 0.85)
+            g.award(mut w, if diving { DIVER + 20 } else { DIVER }, foe.pos, a.ghost)
+        }
+        .Seal => {
+            g.creatures.count.break_seal(foe.index)
+            g.gore.burst(foe.pos, a.vel.neg(), 1.2 * k, 5, 22)
+            g.gore.ring(foe.pos, 1.3 * k, math.Vec3.new(0.7, 0.04, 0.03))
+            w.sound(bxr.abi.SND_CHIME, foe.pos, 0.8, 0.5)
+            w.sound(g.snd.splash, foe.pos, 0.8, 1.0)
+            g.award(mut w, SEAL, foe.pos, a.ghost)
+            if g.creatures.count.left() == 0 { g.fell_count(mut w, a.ghost) }
+        }
+    }
+    true
+}
+
+priv fn Game.fell_count(mut g: Game, mut w: bxr.World, ghost: bool) {
+    let at = g.creatures.count.heart(g.stage)
+    let k = g.stage.size
+    g.creatures.count.doing = .Away
+    g.arrows.drop_from(.Cloak)
+    g.gore.burst(at, math.Vec3.Y, 2.4 * k, 14, 70)
+    g.gore.burst(at.sub(math.Vec3.Y.scale(k)), math.Vec3.Y, 1.7 * k, 7, 30)
+    g.gore.ring(at, 4.6 * k, math.Vec3.new(0.7, 0.04, 0.03))
+    w.sound(g.snd.splash, at, 1.6, 0.55)
+    w.sound(g.snd.cry, at, 1.2, 0.5)
+    g.award(mut w, COUNT, at.add(math.Vec3.Y.scale(0.8 * k)), ghost)
+}
+
+/// An ember arrow goes off.
+priv fn Game.blast(mut g: Game, mut w: bxr.World, at: math.Vec3, a: Arrow) {
+    let reach = BLAST * (if g.stage.room { 0.4 } else { 1.0 })
+    g.gore.ring(at, reach, math.Vec3.new(0.85, 0.36, 0.09))
+    g.gore.glow(at, 46, 1.7 * g.stage.size, math.Vec3.new(0.85, 0.36, 0.09))
+    w.sound(bxr.abi.SND_BURST, at, 1.3, 0.8)
+    for k in 0..g.creatures.foes.len() {
+        let foe = g.creatures.foes[k]
+        if foe.kind == .Cloak || !g.standing(foe) || foe.pos.distance(at) > reach + foe.radius { continue }
+        if foe.kind == .Lantern {
+            if !g.lanterns.all[foe.group].lit { g.light_with(mut w, foe.group, a) }
+            continue
+        }
+        let _ = g.hit(mut w, foe, a)
+    }
+}
+
+/// Points for a hit, a longer streak, and now and then an arrow that burns.
+fn Game.award(mut g: Game, mut w: bxr.World, points: i64, at: math.Vec3, ghost: bool) {
+    if ghost || g.night.phase != .Night { return }
+    g.night.streak += 1
+    let won = points * g.night.multiplier()
+    g.night.score += won
+    g.pop(mut w, at, won)
+    if g.night.streak % EMBER_AT == 0 && !g.night.ember {
+        g.night.ember = true
+        w.sound(bxr.abi.SND_CHIME, g.bow.pos, 0.6, 1.5)
+        w.haptic(g.bow.hand.to_u32(), 0.6, 90.0)
+        if !g.night.told_ember {
+            g.night.told_ember = true
+            g.say(mut w, "Your next arrow burns. Put it where they are thickest.")
+        }
+    }
+}
