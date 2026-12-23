@@ -1,0 +1,577 @@
+/// Bats in swarms, and the vampires they turn into.
+namespace nightwatch
+
+pub const SWARMS: u64 = 2
+/// Bats in one swarm at most.
+pub const BATS: u64 = 26
+pub const DIVERS: u64 = 5
+pub const COUNTS: u64 = 1
+pub const SEALS: u64 = 3
+/// Nothing that flies comes nearer to the player's eyes than this.
+pub const PRIVATE: f32 = 1.35
+
+/// Something an arrow can hit this frame, with where it was the frame before.
+@derive(Copy)
+pub struct Foe {
+    pub kind: FoeKind
+    /// Which swarm, diver or lantern, and which bat or seal of it.
+    pub group: u64 = 0
+    pub index: u64 = 0
+    pub was: math.Vec3
+    pub pos: math.Vec3
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32
+}
+
+@derive(Copy, Eq)
+pub enum FoeKind { Bat, Diver, Seal, Cloak, Lantern }
+
+/// The three pieces every bat is drawn with, and what a frame needs to place them.
+@derive(Copy)
+pub struct Wings { skin: bxr.MeshId, bones: bxr.MeshId, eyes: bxr.MeshId }
+
+@derive(Copy)
+priv struct Puppet { skin: bxr.Entity, bones: bxr.Entity, eyes: bxr.Entity, shown: bool = true }
+
+priv fn Puppet.new(mut w: bxr.World, looks: Looks, m: Wings) -> Puppet {
+    let p = Puppet {
+        skin: w.spawn(m.skin, looks.membrane, math.Vec3.ZERO)
+        bones: w.spawn(m.bones, looks.shadow, math.Vec3.ZERO)
+        eyes: w.spawn(m.eyes, looks.ink, math.Vec3.ZERO)
+    }
+    p.show(mut w, false)
+    p
+}
+
+priv fn Puppet.show(mut p: Puppet, mut w: bxr.World, on: bool) {
+    if p.shown == on { return }
+    p.shown = on
+    w.set_shown(p.skin, on)
+    w.set_shown(p.bones, on)
+    w.set_shown(p.eyes, on)
+}
+
+/// `beat` lifts the wings, -1 to 1, and `spread` opens them. `through` is how much moon shines
+/// through the skin.
+priv fn Puppet.pose(p: Puppet, mut w: bxr.World, at: math.Vec3, rot: math.Quat, size: f32, beat: f32, spread: f32, through: f32, glare: f32) {
+    let wings = math.Vec3.new(size * spread, size * beat, size)
+    w.set_pos(p.skin, at)
+    w.set_rot(p.skin, rot)
+    w.set_scale(p.skin, wings)
+    w.set_param(p.skin, through)
+    w.set_pos(p.bones, at)
+    w.set_rot(p.bones, rot)
+    w.set_scale(p.bones, wings)
+    w.set_pos(p.eyes, at)
+    w.set_rot(p.eyes, rot)
+    w.set_scale(p.eyes, math.Vec3.splat(size))
+    w.set_color(p.eyes, bxr.rgba(1.0, 0.30 * glare + 0.10, 0.05 * glare, 1.0))
+}
+
+/// How bright a wing at `p` is with the moon behind it. In front of the moon it is a black shape,
+/// and beside the moon the light comes through. -1 is black.
+priv fn backlight(eye: math.Vec3, p: math.Vec3, moonward: math.Vec3) -> f32 {
+    let near = std.f32.max(p.sub(eye).normalize_or_zero().dot(moonward), 0.0)
+    let k = near * near * near * near
+    (-0.40 + 1.5 * k * k) * (1.0 - std.f32.smoothstep(0.978, 0.990, near)) - 0.93 * std.f32.smoothstep(0.978, 0.990, near)
+}
+
+// ── Swarms ─────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum SwarmDoing {
+    /// Out of sight, ready to be sent.
+    Away
+    /// Wheeling where everyone can see them, with nothing at stake.
+    Wheeling
+    Coming
+    /// Round a lantern, drinking its light.
+    Feeding
+    /// Pulling together into a vampire.
+    Turning
+}
+
+pub struct Swarm {
+    pub doing: SwarmDoing = SwarmDoing.Away
+    pub left: u64 = 0
+    pub door: u64 = 0
+    /// Lantern they are after.
+    pub goal: u64 = 0
+    pub center: math.Vec3
+    /// They stop short of the lanterns and become a vampire.
+    pub will_turn: bool = false
+    /// Seconds doing it.
+    pub time: f32 = 0.0
+    pub flock: bxr.anim.Flock
+    pub alive: Vec<bool> = []
+    was: Vec<math.Vec3> = []
+    now: Vec<math.Vec3> = []
+    /// 0 to 1 as a bat appears.
+    grown: Vec<f32> = []
+    beat: Vec<f32> = []
+    seen: Vec<bool> = []
+    priv puppets: Vec<Puppet> = []
+}
+
+priv fn swarm_spec(s: Stage) -> bxr.anim.FlockSpec {
+    let k = if s.room { 0.34 } else { 1.0 }
+    let spec = bxr.anim.FlockSpec {
+        half: math.Vec3.new(2.7, 1.5, 1.7), sight: 1.6, personal: 1.0, separation: 9.0, alignment: 1.5, cohesion: 2.6
+        wander: 3.0, homing: 26.0, cruise: 4.4, vary: 0.25, agility: 26.0, gravity: 9.81, looks: 12
+    }
+    spec.scaled(k)
+}
+
+pub fn Swarm.new(mut w: bxr.World, looks: Looks, wings: Wings, seed: u64) -> Swarm {
+    let spec = swarm_spec(Stage {})
+    spec.center = math.Vec3.new(0.0, 7.0, -40.0)
+    let s = Swarm { center: spec.center, flock: bxr.anim.Flock.new(BATS, spec, seed) }
+    s.flock.lures.push(bxr.anim.Lure {})
+    s.flock.lures.push(bxr.anim.Lure {})
+    let r = bxr.anim.Rng.new(seed + 5)
+    for i in 0..BATS {
+        s.alive.push(false)
+        s.was.push(s.flock.positions()[i])
+        s.now.push(s.flock.positions()[i])
+        s.grown.push(0.0)
+        s.seen.push(false)
+        s.beat.push(r.range(0.0, 1.0))
+        s.puppets.push(Puppet.new(mut w, looks, wings))
+    }
+    s
+}
+
+/// Sends the first `n` bats out through door `k`.
+pub fn Swarm.send(mut s: Swarm, n: u64, k: u64, doing: SwarmDoing) {
+    s.doing = doing
+    s.door = k
+    s.time = 0.0
+    s.will_turn = false
+    s.left = 0
+    for i in 0..BATS {
+        s.alive[i] = i < n
+        s.grown[i] = 0.0
+        if s.alive[i] { s.left += 1 }
+    }
+}
+
+pub fn Swarm.kill(mut s: Swarm, i: u64) {
+    if !s.alive[i] { return }
+    s.alive[i] = false
+    s.left -= 1
+}
+
+pub fn Swarm.dismiss(mut s: Swarm) {
+    for i in 0..BATS { s.alive[i] = false }
+    s.left = 0
+    s.doing = .Away
+    s.time = 0.0
+}
+
+/// Moves the bats. `goal` is where the middle of the swarm should be, and it goes there at `speed`.
+pub fn Swarm.step(mut s: Swarm, stage: Stage, eye: math.Vec3, goal: math.Vec3, speed: f32, dt: f32) {
+    s.time += dt
+    let to = goal.sub(s.center)
+    let far = to.length()
+    let pace = speed * std.f32.min(far / (2.0 * stage.size) + 0.15, 1.0)
+    if far > 0.001 { s.center = s.center.add(to.scale(std.f32.min(pace * dt / far, 1.0))) }
+    let spec = swarm_spec(stage)
+    spec.center = s.center
+    let turning = s.doing == .Turning
+    if turning {
+        let tight = std.f32.max(1.0 - s.time * 0.45, 0.25)
+        spec.half = spec.half.scale(tight)
+        spec.homing = spec.homing * 2.0
+    }
+    s.flock.spec = spec
+    s.flock.lures[0] = bxr.anim.Lure { at: eye, radius: 3.0, pull: -90.0 }
+    s.flock.lures[1] = bxr.anim.Lure { at: s.center, radius: 4.0 * stage.size, pull: if turning { 14.0 } else { 0.0 }, swirl: if turning { 22.0 * stage.pace } else { 5.0 * stage.pace } }
+    s.flock.step(dt)
+    for i in 0..BATS {
+        s.was[i] = s.now[i]
+        s.now[i] = keep_off(s.flock.positions()[i], eye)
+        if s.alive[i] { s.grown[i] = std.f32.min(s.grown[i] + dt * 1.6, 1.0) }
+    }
+    if s.left == 0 && s.doing != .Away && s.doing != .Wheeling { s.dismiss() }
+}
+
+/// Pushes a point out of the space round the player's head.
+pub fn keep_off(p: math.Vec3, eye: math.Vec3) -> math.Vec3 {
+    let d = p.sub(eye)
+    let far = d.length()
+    if far >= PRIVATE { return p }
+    let out = d.try_normalize() ?? math.Vec3.NEG_Z
+    eye.add(out.scale(PRIVATE))
+}
+
+pub fn Swarm.draw(mut s: Swarm, mut w: bxr.World, stage: Stage, eye: math.Vec3, moonward: math.Vec3, dt: f32) {
+    for i in 0..BATS {
+        let p = s.now[i]
+        let on = s.alive[i] && stage.sees(eye, p, s.door)
+        s.seen[i] = on
+        s.puppets[i].show(mut w, on)
+        if !on { continue }
+        let v = s.flock.velocity(i)
+        // Bats climb with quick beats and glide down with slow ones.
+        s.beat[i] += dt * (5.2 + std.f32.clamp(v.y * 0.8, -2.6, 3.0) + (i % 5).to_f32() * 0.35)
+        if s.beat[i] > 1000.0 { s.beat[i] -= 1000.0 }
+        let beat = 0.22 + 0.95 * std.f32.sin(s.beat[i] * std.f32.TAU)
+        let shrink = if s.doing == .Turning { std.f32.clamp(2.1 - s.time * 0.8, 0.35, 1.0) } else { 1.0 }
+        let size = 0.62 * stage.size * bxr.anim.ease(.OutBack, s.grown[i]) * shrink * (0.85 + (i % 7).to_f32() * 0.05)
+        // Reared up, so that the wings are seen and not their edges.
+        let rot = s.flock.facings()[i].mul(math.Quat.from_rotation_x(0.75))
+        s.puppets[i].pose(mut w, p, rot, size, beat, 1.0, backlight(eye, p, moonward), if s.doing == .Feeding { 0.9 } else { 0.3 })
+    }
+}
+
+pub fn Swarm.foes(s: Swarm, group: u64, stage: Stage, dt: f32, mut out: Vec<Foe>) {
+    let per = 1.0 / std.f32.max(dt, 0.002)
+    for i in 0..BATS {
+        if !s.alive[i] || !s.seen[i] || s.grown[i] < 0.4 { continue }
+        let vel = s.now[i].sub(s.was[i]).scale(per)
+        out.push(Foe { kind: .Bat, group, index: i, was: s.was[i], pos: s.now[i], vel, radius: 0.46 * stage.size })
+    }
+}
+
+// ── Divers ─────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum DiverDoing { Away, Rising, Hovering, Diving, Climbing }
+
+@derive(Copy)
+pub struct Diver {
+    pub doing: DiverDoing = DiverDoing.Away
+    pub time: f32 = 0.0
+    pub door: u64 = 0
+    /// Lantern it is after.
+    pub goal: u64 = 0
+    /// Where it hangs before a dive.
+    pub perch: math.Vec3 = math.Vec3.ZERO
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub wait: f32 = 1.6
+    pub side: f32 = 1.0
+    from: math.Vec3 = math.Vec3.ZERO
+    aim: math.Vec3 = math.Vec3.ZERO
+    /// It has warned of this dive.
+    pub cried: bool = false
+    /// It has reached the lantern. The night reads and clears this.
+    pub struck: bool = false
+    seen: bool = false
+    beat: f32 = 0.0
+    spread: f32 = 1.0
+    grown: f32 = 0.0
+}
+
+pub const DIVE: f32 = 1.45
+priv const CLIMB: f32 = 1.7
+
+pub fn Diver.send(mut d: Diver, from: math.Vec3, door: u64, goal: u64, perch: math.Vec3, wait: f32, side: f32) {
+    d = Diver { doing: .Rising, door, goal, perch, was: from, pos: from, from, wait, side, beat: d.beat }
+}
+
+/// A curve from `a` to `c` that leaves towards `b`.
+priv fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, t: f32) -> math.Vec3 { a.lerp(b, t).lerp(b.lerp(c, t), t) }
+
+/// `target` is the lantern it is after, and `out` a point beyond it to climb towards.
+pub fn Diver.step(mut d: Diver, stage: Stage, eye: math.Vec3, target: math.Vec3, dt: f32) {
+    if d.doing == .Away { return }
+    d.time += dt
+    d.was = d.pos
+    d.grown = std.f32.min(d.grown + dt * 1.4, 1.0)
+    let up = math.Vec3.Y.scale(stage.size)
+    let next = d.pos
+    match d.doing {
+        .Rising => {
+            let long = std.f32.max(d.from.distance(d.perch) / (11.0 * stage.pace), 0.8)
+            let t = std.f32.min(d.time / long, 1.0)
+            next = curve(d.from, d.from.lerp(d.perch, 0.55).add(up.scale(4.0)), d.perch, bxr.anim.ease(.InOutSine, t))
+            if t >= 1.0 { d.turn(.Hovering) }
+        }
+        .Hovering => {
+            let t = d.time
+            next = d.perch.add(math.Vec3.new(std.f32.sin(t * 1.9) * d.side * 0.5, std.f32.sin(t * 3.1) * 0.22, 0.0).scale(stage.size))
+            if t > d.wait { d.from = next; d.aim = target; d.turn(.Diving) }
+        }
+        .Diving => {
+            let t = std.f32.min(d.time / DIVE, 1.0)
+            // It drops first and levels out, so there is time to follow it.
+            let low = d.aim.add(d.from.sub(d.aim).mul(math.Vec3.new(0.62, 0.10, 0.62)))
+            next = curve(d.from, low, d.aim, t * t * 0.45 + t * 0.55)
+            if t >= 1.0 { d.struck = true; d.from = next; d.turn(.Climbing) }
+        }
+        .Climbing => {
+            let t = std.f32.min(d.time / CLIMB, 1.0)
+            let away = d.aim.sub(eye).mul(math.Vec3.new(1.0, 0.0, 1.0)).normalize_or_zero()
+            let turn = away.cross(math.Vec3.Y).scale(d.side)
+            let bend = d.aim.add(turn.scale(2.6 * stage.size)).add(away.scale(1.2 * stage.size)).add(up.scale(1.2))
+            next = curve(d.from, bend, d.perch, bxr.anim.ease(.OutSine, t))
+            if t >= 1.0 { d.turn(.Hovering) }
+        }
+        .Away => {}
+    }
+    d.pos = keep_off(next, eye)
+    d.vel = d.pos.sub(d.was).scale(1.0 / std.f32.max(dt, 0.002))
+    let look = if d.doing == .Hovering { eye.sub(d.pos) } else { d.vel }
+    let rear = if d.doing == .Diving { 0.0 } else { 1.05 }
+    let want = bxr.anim.look_rotation(look, math.Vec3.Y).mul(math.Quat.from_rotation_x(rear))
+    d.rot = bxr.anim.damp_quat(d.rot, want, 9.0, dt)
+}
+
+priv fn Diver.turn(mut d: Diver, to: DiverDoing) {
+    d.doing = to
+    d.time = 0.0
+    d.cried = false
+}
+
+@derive(Copy)
+priv struct DiverLook { puppet: Puppet, face: bxr.Entity }
+
+pub fn Diver.foe(d: Diver, group: u64, stage: Stage, mut out: Vec<Foe>) {
+    if d.doing == .Away || !d.seen || d.grown < 0.4 { return }
+    out.push(Foe { kind: .Diver, group, was: d.was, pos: d.pos, vel: d.vel, radius: 0.72 * stage.size })
+}
+
+// ── The Count ──────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum CountDoing { Away, Forming, Gliding, Standing }
+
+/// Tall and slow. Arrows only stick in the cloak; the three red stones are what hold him together.
+@derive(Copy)
+pub struct Count {
+    pub doing: CountDoing = CountDoing.Away
+    pub time: f32 = 0.0
+    pub door: u64 = 0
+    /// His feet.
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub to: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub seals: [bool; 3] = [true; 3]
+    pub seal_at: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    seal_was: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    /// Seconds until he puts out the next lantern.
+    pub reach: f32 = 6.0
+    /// 0 to 1 as he raises the cape to do it.
+    pub raise: f32 = 0.0
+    wheel: f32 = 0.0
+    grown: f32 = 0.0
+    seen: bool = false
+    flinch: f32 = 0.0
+}
+
+/// Seconds he takes to cross the roofs, and between lanterns once he is there.
+pub const GLIDE: f32 = 13.0
+pub const REACH: f32 = 6.5
+
+pub fn Count.send(mut c: Count, from: math.Vec3, to: math.Vec3, door: u64) {
+    c = Count { doing: .Forming, door, was: from, pos: from, from, to, reach: REACH }
+}
+
+pub fn Count.left(c: Count) -> u64 {
+    let n: u64 = 0
+    for s in c.seals { if s { n += 1 } }
+    n
+}
+
+pub fn Count.break_seal(mut c: Count, i: u64) {
+    c.seals[i] = false
+    c.flinch = 1.0
+}
+
+pub fn Count.step(mut c: Count, stage: Stage, eye: math.Vec3, dt: f32) {
+    if c.doing == .Away { return }
+    c.time += dt
+    c.was = c.pos
+    c.grown = std.f32.min(c.grown + dt * 1.1, 1.0)
+    c.flinch = bxr.anim.damp(c.flinch, 0.0, 3.5, dt)
+    // Hits set him back.
+    let push = c.pos.sub(eye).mul(math.Vec3.new(1.0, 0.0, 1.0)).normalize_or_zero().scale(c.flinch * 0.8 * stage.size)
+    match c.doing {
+        .Forming => { if c.time > 1.1 { c.doing = .Gliding; c.time = 0.0 } }
+        .Gliding => {
+            let t = std.f32.min(c.time / GLIDE, 1.0)
+            c.pos = c.from.lerp(c.to, bxr.anim.ease(.InOutSine, t)).add(math.Vec3.Y.scale(std.f32.sin(t * std.f32.PI * 3.0).abs() * 0.7 * stage.size)).add(push)
+            if t >= 1.0 { c.doing = .Standing; c.time = 0.0 }
+        }
+        .Standing => {
+            let sway = math.Vec3.new(std.f32.sin(c.time * 0.7) * 0.35, std.f32.sin(c.time * 1.1) * 0.12, 0.0).scale(stage.size)
+            c.pos = c.to.add(sway.scale(std.f32.min(c.time, 1.0))).add(push)
+            c.reach -= dt
+        }
+        .Away => {}
+    }
+    let lift = if c.doing == .Standing { std.f32.clamp(1.0 - (c.reach / 1.6), 0.0, 1.0) } else { 0.0 }
+    c.raise = bxr.anim.damp(c.raise, lift, 6.0, dt)
+    let level = eye.sub(c.pos).mul(math.Vec3.new(1.0, 0.0, 1.0))
+    c.rot = bxr.anim.look_rotation(level, math.Vec3.Y)
+    // The stones wheel slowly in front of him.
+    c.wheel += dt * (0.55 + 0.25 * (SEALS - c.left()).to_f32())
+    let tall = COUNT_SIZE * stage.size
+    for i in 0..SEALS {
+        let (sn, cs) = std.f32.sin_cos(c.wheel + i.to_f32() * std.f32.TAU / 3.0)
+        c.seal_was[i] = c.seal_at[i]
+        c.seal_at[i] = c.pos.add(c.rot.mul_vec3(math.Vec3.new(cs * 0.66, 1.34 + sn * 0.66, -0.62).scale(tall)))
+        if c.time == dt && c.doing == .Forming { c.seal_was[i] = c.seal_at[i] }
+    }
+}
+
+pub const COUNT_SIZE: f32 = 1.5
+
+pub fn Count.heart(c: Count, stage: Stage) -> math.Vec3 { c.pos.add(math.Vec3.Y.scale(1.4 * COUNT_SIZE * stage.size)) }
+
+pub fn Count.foes(c: Count, stage: Stage, dt: f32, mut out: Vec<Foe>) {
+    if c.doing == .Away || c.doing == .Forming || !c.seen { return }
+    let per = 1.0 / std.f32.max(dt, 0.002)
+    let k = COUNT_SIZE * stage.size
+    for i in 0..SEALS {
+        if !c.seals[i] { continue }
+        out.push(Foe { kind: .Seal, index: i, was: c.seal_was[i], pos: c.seal_at[i], vel: c.seal_at[i].sub(c.seal_was[i]).scale(per), radius: 0.27 * k })
+    }
+    let step = c.pos.sub(c.was)
+    for y in [0.55f32, 1.15, 1.75, 2.4] {
+        let p = c.pos.add(math.Vec3.Y.scale(y * k))
+        out.push(Foe { kind: .Cloak, was: p.sub(step), pos: p, vel: step.scale(per), radius: 0.36 * k })
+    }
+}
+
+// ── All of them ────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct CountLook { robe: bxr.Entity, cape: bxr.Entity, ribs: bxr.Entity, face: bxr.Entity, eyes: bxr.Entity, seals: [bxr.Entity; 3], halos: [bxr.Entity; 3], shown: bool = true }
+
+pub struct Creatures {
+    pub swarms: Vec<Swarm> = []
+    pub divers: Vec<Diver> = []
+    pub count: Count = Count {}
+    priv diver_looks: Vec<DiverLook> = []
+    priv count_look: CountLook
+    pub foes: Vec<Foe>
+}
+
+pub fn Creatures.new(mut w: bxr.World, looks: Looks) -> Creatures {
+    let wings = Wings { skin: w.mesh(bat_skin()), bones: w.mesh(bat_bones()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.03, -0.405), 0.05, 0.075)) }
+    let big = Wings { skin: wings.skin, bones: w.mesh(diver_body()), eyes: w.mesh(eyes(math.Vec3.new(0.0, 0.075, -0.80), 0.06, 0.075)) }
+    let pale = w.mesh(face())
+    let robe = w.mesh(count_robe())
+    let cape = w.mesh(count_cape())
+    let ribs = w.mesh(count_ribs())
+    let stare = w.mesh(eyes(math.Vec3.new(0.0, 2.45, -0.13), 0.055, 0.062))
+    let stone = w.mesh(gem())
+    let halo = w.mesh(soft_disc(0.0, 2.2))
+    let none = math.Vec3.ZERO
+    let c = Creatures {
+        foes: Vec.with_capacity(SWARMS * BATS + 40)
+        count_look: CountLook {
+            robe: w.spawn(robe, looks.shadow, none), cape: w.spawn(cape, looks.membrane, none), ribs: w.spawn(ribs, looks.shadow, none)
+            face: w.spawn(pale, looks.bone, none), eyes: w.spawn(stare, looks.ink, none)
+            seals: [w.spawn(stone, looks.ruby, none), w.spawn(stone, looks.ruby, none), w.spawn(stone, looks.ruby, none)]
+            halos: [w.spawn(halo, looks.soft, none), w.spawn(halo, looks.soft, none), w.spawn(halo, looks.soft, none)]
+        }
+    }
+    for i in 0..SWARMS { c.swarms.push(Swarm.new(mut w, looks, wings, 31 + i * 7)) }
+    for i in 0..DIVERS {
+        c.divers.push(Diver { beat: i.to_f32() * 0.37 })
+        let puppet = Puppet.new(mut w, looks, big)
+        let e = w.spawn(pale, looks.bone, none)
+        w.set_shown(e, false)
+        c.diver_looks.push(DiverLook { puppet, face: e })
+    }
+    w.set_name(c.count_look.robe, "the Count")
+    c.count_look.show(mut w, false)
+    c
+}
+
+priv fn CountLook.show(mut l: CountLook, mut w: bxr.World, on: bool) {
+    if l.shown == on { return }
+    l.shown = on
+    for e in [l.robe, l.cape, l.ribs, l.face, l.eyes] { w.set_shown(e, on) }
+    for i in 0..SEALS {
+        w.set_shown(l.seals[i], on)
+        w.set_shown(l.halos[i], on)
+    }
+}
+
+/// Lists everything an arrow can hit. `lanterns` are added by the night.
+pub fn Creatures.list(mut c: Creatures, stage: Stage, dt: f32) {
+    c.foes.clear()
+    for i in 0..SWARMS { c.swarms[i].foes(i, stage, dt, mut c.foes) }
+    for i in 0..DIVERS { c.divers[i].foe(i, stage, mut c.foes) }
+    c.count.foes(stage, dt, mut c.foes)
+}
+
+pub fn Creatures.draw(mut c: Creatures, mut w: bxr.World, stage: Stage, eye: math.Vec3, moonward: math.Vec3, time: f32, dt: f32) {
+    for i in 0..SWARMS { c.swarms[i].draw(mut w, stage, eye, moonward, dt) }
+    for i in 0..DIVERS {
+        let d = c.divers[i]
+        let on = d.doing != .Away && stage.sees(eye, d.pos, d.door)
+        if on != c.diver_looks[i].puppet.shown { w.set_shown(c.diver_looks[i].face, on) }
+        c.diver_looks[i].puppet.show(mut w, on)
+        d.seen = on
+        if on {
+            let folded = d.doing == .Diving
+            d.spread = bxr.anim.damp(d.spread, if folded { 0.34 } else { 1.0 }, 8.0, dt)
+            d.beat += dt * (if folded { 0.4 } else { 2.3 })
+            let size = 1.12 * stage.size * bxr.anim.ease(.OutBack, d.grown)
+            let beat = if folded { 0.9 } else { 0.35 + 0.7 * std.f32.sin(d.beat * std.f32.TAU) }
+            let warn = if d.doing == .Hovering { std.f32.smoothstep(d.wait - 0.8, d.wait, d.time) } else if folded { 1.0 } else { 0.2 }
+            let look = c.diver_looks[i]
+            look.puppet.pose(mut w, d.pos, d.rot, size, beat, d.spread, backlight(eye, d.pos, moonward) + 0.25, 0.35 + warn)
+            // The body keeps its thickness while the wings beat.
+            w.set_scale(look.puppet.bones, math.Vec3.new(size * (0.45 + 0.55 * d.spread), size * std.f32.copysign(std.f32.max(beat.abs(), 0.55), beat), size))
+            w.set_pos(look.face, d.pos.add(d.rot.mul_vec3(math.Vec3.new(0.0, 0.03, -0.70).scale(size))))
+            w.set_rot(look.face, d.rot)
+            w.set_scale(look.face, math.Vec3.splat(0.105 * size))
+        }
+        c.divers[i] = d
+    }
+    c.draw_count(mut w, stage, eye, moonward, time)
+}
+
+priv fn Creatures.draw_count(mut c: Creatures, mut w: bxr.World, stage: Stage, eye: math.Vec3, moonward: math.Vec3, time: f32) {
+    let n = c.count
+    let on = n.doing != .Away && stage.sees(eye, n.heart(stage), n.door)
+    c.count.seen = on
+    c.count_look.show(mut w, on)
+    if !on { return }
+    let l = c.count_look
+    let grow = bxr.anim.ease(.OutBack, n.grown)
+    let k = COUNT_SIZE * stage.size * std.f32.max(grow, 0.02)
+    let breath = 0.03 * std.f32.sin(time * 1.6)
+    for e in [l.robe, l.face, l.eyes] {
+        w.set_pos(e, n.pos)
+        w.set_rot(e, n.rot)
+        w.set_scale(e, math.Vec3.splat(k))
+    }
+    w.set_pos(l.face, n.pos.add(n.rot.mul_vec3(math.Vec3.new(0.0, 2.42, -0.03).scale(k))))
+    w.set_scale(l.face, math.Vec3.splat(0.135 * k))
+    w.set_color(l.eyes, bxr.rgba(1.0, 0.12 + 0.4 * n.raise, 0.05, 1.0))
+    // The cape rises when he reaches for a lantern.
+    let wide = 0.62 + 0.42 * n.raise + breath
+    for e in [l.cape, l.ribs] {
+        w.set_pos(e, n.pos.add(n.rot.mul_vec3(math.Vec3.new(0.0, (0.03 + 0.16 * n.raise) * 1.0, 0.05).scale(k))))
+        w.set_rot(e, n.rot)
+        w.set_scale(e, math.Vec3.new(k * wide, k * (0.96 + 0.10 * n.raise), k))
+    }
+    w.set_param(l.cape, backlight(eye, n.heart(stage), moonward) + 0.5 + 0.5 * n.raise)
+    for i in 0..SEALS {
+        let alive = n.seals[i]
+        w.set_shown(l.seals[i], alive)
+        w.set_shown(l.halos[i], alive)
+        if !alive { continue }
+        let p = n.seal_at[i]
+        let beat = std.f32.pow(std.f32.max(std.f32.sin(time * 4.0 + i.to_f32()), 0.0), 4.0)
+        w.set_pos(l.seals[i], p)
+        w.set_rot(l.seals[i], n.rot.mul(math.Quat.from_rotation_z(time * 0.6)))
+        w.set_scale(l.seals[i], math.Vec3.splat(0.30 * k * (1.0 + 0.10 * beat)))
+        w.set_param(l.seals[i], 0.2 + beat)
+        w.set_pos(l.halos[i], p.add(eye.sub(p).normalize_or_zero().scale(0.2 * k)))
+        w.set_rot(l.halos[i], bxr.ui.facing(p, eye))
+        w.set_scale(l.halos[i], math.Vec3.splat(0.62 * k))
+        w.set_color(l.halos[i], bxr.rgba(0.28 + 0.22 * beat, 0.012, 0.012, 1.0))
+    }
+}

@@ -1,0 +1,187 @@
+/// What creatures are made of: droplets, sparks, and ribbons that unfurl where they were.
+namespace nightwatch
+
+const STRANDS: u64 = 34
+const LINKS: u64 = 9
+
+/// Ribbons are ropes. The head flies off curling, and each link is dragged after the one before.
+pub struct Gore {
+    priv drops: bxr.anim.Particles
+    priv sparks: bxr.anim.Particles
+    priv rings: Vec<Ring> = []
+    priv next_ring: u64 = 0
+    priv rng: bxr.anim.Rng
+    priv strands: Vec<Strand> = []
+    priv next: u64 = 0
+    /// `LINKS` points for each strand.
+    priv points: Vec<math.Vec3> = []
+    priv pieces: Vec<bxr.Entity> = []
+}
+
+@derive(Copy)
+priv struct Strand {
+    vel: math.Vec3 = math.Vec3.ZERO
+    axis: math.Vec3 = math.Vec3.Y
+    curl: f32 = 0.0
+    /// At `life` or more it is gone.
+    age: f32 = 1.0
+    life: f32 = 1.0
+    long: f32 = 0.0
+    wide: f32 = 0.0
+    shown: bool = true
+}
+
+@derive(Copy)
+priv struct Ring { hoop: bxr.Entity, flash: bxr.Entity, at: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, size: f32 = 1.0, color: math.Vec3 = math.Vec3.ONE, shown: bool = true }
+
+pub fn Gore.new(mut w: bxr.World, looks: Looks) -> Gore {
+    let drop = w.mesh(bxr.geo.icosphere(1.0, 1))
+    let spark = w.mesh(soft_disc(0.1, 2.0))
+    let hoop = w.mesh(soft_ring(0.16))
+    let piece = w.mesh(strip())
+    let g = Gore {
+        drops: bxr.anim.Particles.new(mut w, drop, looks.blood, 230, 3)
+        sparks: bxr.anim.Particles.new(mut w, spark, looks.soft, 180, 4)
+        rng: bxr.anim.Rng.new(77)
+    }
+    for _ in 0..5u64 {
+        g.rings.push(Ring { hoop: w.spawn(hoop, looks.soft, math.Vec3.ZERO), flash: w.spawn(spark, looks.soft, math.Vec3.ZERO) })
+    }
+    for _ in 0..STRANDS {
+        g.strands.push(Strand {})
+        for _ in 0..LINKS { g.points.push(math.Vec3.ZERO) }
+        for _ in 0..LINKS - 1 { g.pieces.push(w.spawn(piece, looks.blood, math.Vec3.ZERO)) }
+    }
+    g
+}
+
+/// A flattened tube one metre long along Z, with smooth normals so that it shines like something wet.
+priv fn strip() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..=6u64 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() / 6.0 * std.f32.TAU)
+        let n = math.Vec3.new(cs * 0.3, sn, 0.0).normalize_or_zero()
+        let _ = m.vertex(math.Vec3.new(cs * 0.5, sn * 0.11, 0.5), n, 0.5, 0.5)
+        let _ = m.vertex(math.Vec3.new(cs * 0.5, sn * 0.11, -0.5), n, 0.5, 0.5)
+    }
+    for i in 0..6u32 {
+        m.triangle(i * 2, i * 2 + 1, i * 2 + 3)
+        m.triangle(i * 2, i * 2 + 3, i * 2 + 2)
+    }
+    m
+}
+
+/// Something bursts at `at`. `push` is the way the arrow was going, and `size` 1 is a bat.
+pub fn Gore.burst(mut g: Gore, at: math.Vec3, push: math.Vec3, size: f32, strands: u64, drops: u64) {
+    let away = push.normalize_or_zero()
+    g.drops.burst(at, away.add(math.Vec3.Y.scale(0.5)), drops, bxr.anim.Burst {
+        speed: 4.6 * size, speed_vary: 0.7, spread: 0.72, radius: 0.12 * size, life: 1.15, life_vary: 0.35
+        size: 0.055 * size, size_end: 0.006, gravity: 7.5, drag: 1.1
+    })
+    g.drops.burst(at, away, drops / 4, bxr.anim.Burst {
+        speed: 2.4 * size, speed_vary: 0.6, spread: 0.9, radius: 0.1 * size, life: 0.9, size: 0.105 * size, size_end: 0.01, gravity: 6.0, drag: 1.6
+    })
+    for _ in 0..strands { g.strand(at, away, size) }
+}
+
+priv fn Gore.strand(mut g: Gore, at: math.Vec3, away: math.Vec3, size: f32) {
+    let i = g.next
+    g.next = (i + 1) % STRANDS
+    let out = g.rng.unit_vec3()
+    let axis = g.rng.unit_vec3()
+    let curl = g.rng.range(-7.0, 7.0)
+    let speed = g.rng.range(3.0, 6.0) * size
+    g.strands[i] = Strand {
+        vel: away.scale(0.7).add(out).add(math.Vec3.Y.scale(0.35)).normalize_or_zero().scale(speed), axis, curl
+        age: 0.0, life: g.rng.range(0.85, 1.5), long: g.rng.range(0.10, 0.19) * size, wide: g.rng.range(0.06, 0.13) * size
+        shown: g.strands[i].shown
+    }
+    for k in 0..LINKS { g.points[i * LINKS + k] = at }
+}
+
+/// Warm light thrown from a point: embers, a lantern catching, a creature burning at dawn.
+pub fn Gore.glow(mut g: Gore, at: math.Vec3, count: u64, size: f32, color: math.Vec3) {
+    g.sparks.burst(at, math.Vec3.Y, count, bxr.anim.Burst {
+        speed: 3.2 * size, speed_vary: 0.8, spread: 0.85, radius: 0.1 * size, life: 0.9, life_vary: 0.5
+        size: 0.075 * size, size_end: 0.0, gravity: -0.6, drag: 2.2
+        color: math.Vec4.new(color.x, color.y, color.z, 1.0), color_end: math.Vec4.new(color.x * 0.4, color.y * 0.12, color.z * 0.1, 1.0)
+    })
+}
+
+/// A hoop of light that opens to `size` metres.
+pub fn Gore.ring(mut g: Gore, at: math.Vec3, size: f32, color: math.Vec3) {
+    let i = g.next_ring
+    g.next_ring = (i + 1) % g.rings.len()
+    let r = g.rings[i]
+    r.at = at
+    r.age = 0.0
+    r.size = size
+    r.color = color
+    g.rings[i] = r
+}
+
+const RING_LIFE: f32 = 0.55
+
+pub fn Gore.step(mut g: Gore, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+    g.drops.step(mut w, dt)
+    g.sparks.step(mut w, dt)
+    for i in 0..g.rings.len() {
+        let r = g.rings[i]
+        r.age += dt
+        let on = r.age < RING_LIFE
+        if on != r.shown {
+            w.set_shown(r.hoop, on)
+            w.set_shown(r.flash, on)
+            r.shown = on
+        }
+        g.rings[i] = r
+        if !on { continue }
+        let t = r.age / RING_LIFE
+        let q = bxr.ui.facing(r.at, eye)
+        let grown = bxr.anim.ease(.OutCubic, t)
+        w.set_pos(r.hoop, r.at)
+        w.set_rot(r.hoop, q)
+        w.set_scale(r.hoop, math.Vec3.splat(r.size * (0.15 + 0.85 * grown)))
+        w.set_color(r.hoop, tint(r.color.scale((1.0 - t) * 0.7)))
+        w.set_pos(r.flash, r.at)
+        w.set_rot(r.flash, q)
+        w.set_scale(r.flash, math.Vec3.splat(r.size * 0.8))
+        w.set_color(r.flash, tint(r.color.scale((1.0 - t) * (1.0 - t) * 0.5)))
+    }
+    for i in 0..STRANDS { g.step_strand(mut w, i, dt) }
+}
+
+priv fn Gore.step_strand(mut g: Gore, mut w: bxr.World, i: u64, dt: f32) {
+    let s = g.strands[i]
+    s.age += dt
+    let on = s.age < s.life
+    let first = i * (LINKS - 1)
+    if on != s.shown {
+        for k in first..first + LINKS - 1 { w.set_shown(g.pieces[k], on) }
+        s.shown = on
+    }
+    if !on { g.strands[i] = s; return }
+    let t = s.age / s.life
+    s.vel = math.Quat.from_axis_angle(s.axis, s.curl * dt).mul_vec3(s.vel).scale(1.0 / (1.0 + 1.9 * dt))
+    s.vel.y -= 2.4 * dt
+    g.strands[i] = s
+    let base = i * LINKS
+    g.points[base] = g.points[base].add(s.vel.scale(dt))
+    let link = s.long * std.f32.min(t * 6.0, 1.0)
+    let fade = std.f32.min(1.0, (1.0 - t) * 2.2)
+    for k in 1..LINKS {
+        let lead = g.points[base + k - 1]
+        let p = g.points[base + k]
+        p.y -= 0.35 * dt
+        let gap = p.sub(lead)
+        let d = gap.length()
+        if d > link { p = lead.add(gap.scale(link / d)) }
+        g.points[base + k] = p
+        let e = g.pieces[first + k - 1]
+        let along = k.to_f32() / LINKS.to_f32()
+        let wide = s.wide * std.f32.sin((along * 0.86 + 0.10) * std.f32.PI) * fade
+        w.set_pos(e, lead.lerp(p, 0.5))
+        w.set_rot(e, bxr.anim.look_rotation(lead.sub(p), s.axis))
+        w.set_scale(e, math.Vec3.new(wide, wide, p.distance(lead) * 1.12 + 0.001))
+    }
+}

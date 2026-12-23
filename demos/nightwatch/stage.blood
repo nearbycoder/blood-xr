@@ -1,0 +1,215 @@
+/// Where things happen. The night is written once, in story terms: how far across the view, how many
+/// metres away, how high. A [`Stage`] turns that into places over the rooftops, or inside a real room.
+namespace nightwatch
+
+pub const ENTRIES: u64 = 3
+
+/// A round opening in a wall of the room, with the night behind it.
+@derive(Copy)
+pub struct Portal {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    /// Out of the wall, into the room.
+    pub normal: math.Vec3 = math.Vec3.Z
+    pub radius: f32 = 0.62
+    /// It sits on a wall the headset found, not on a guess.
+    pub on_wall: bool = false
+}
+
+@derive(Copy)
+pub struct Stage {
+    /// The floor under the player, and the way they face, as a turn about +Y.
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    /// The night uses this many radians to each side of straight ahead.
+    pub half: f32 = HALF
+    /// True inside a real room.
+    pub room: bool = false
+    pub blend: u32 = 0
+    /// Size of creatures and lanterns, and how fast creatures fly.
+    pub size: f32 = 1.0
+    pub pace: f32 = 1.0
+    pub portals: [Portal; 3] = [Portal {}; 3]
+}
+
+/// 70 degrees to each side, so nobody has to turn round, and a cable stays where it is.
+pub const HALF: f32 = 1.18
+/// Clear lenses show about 70 degrees in all.
+priv const HALF_CLEAR: f32 = 0.58
+/// Where creatures come from, as a share of `half`.
+const DOORS: [f32; 3] = [-0.68, 0.04, 0.70]
+
+/// `across` is -1 at the left edge of the night and 1 at the right.
+pub fn Stage.at(s: Stage, across: f32, far: f32, y: f32) -> math.Vec3 {
+    let p = if s.room {
+        around(across * s.half, 1.2 + far * 0.15, std.f32.clamp(1.45 + (y - 1.6) * 0.15, 0.9, 2.25))
+    } else {
+        around(across * s.half, far, y)
+    }
+    s.center.add(math.Quat.from_rotation_y(s.yaw).mul_vec3(p))
+}
+
+/// Where creatures of door `k` start: far over the roofs, or behind the wall.
+pub fn Stage.entry(s: Stage, k: u64) -> math.Vec3 {
+    if !s.room { return s.at(DOORS[k], 38.0, 7.0) }
+    let p = s.portals[k]
+    p.pos.sub(p.normal.scale(1.4))
+}
+
+/// Whether something at `p` that came through door `k` can be seen. Behind a real wall it can only
+/// be seen through the opening.
+pub fn Stage.sees(s: Stage, eye: math.Vec3, p: math.Vec3, k: u64) -> bool {
+    if !s.room { return true }
+    let door = s.portals[k]
+    let behind = p.sub(door.pos).dot(door.normal)
+    if behind >= 0.0 { return true }
+    let ahead = eye.sub(door.pos).dot(door.normal)
+    if ahead <= 0.0 { return false }
+    let cross = eye.lerp(p, ahead / (ahead - behind))
+    cross.distance(door.pos) < door.radius * 0.94
+}
+
+/// Sets the stage in the world of the player's headset or page.
+pub fn Stage.fit(mut s: Stage, f: bxr.input.Frame) {
+    s.blend = f.blend
+    let room = f.mode == bxr.abi.MODE_AR
+    if room != s.room {
+        s.room = room
+        s.center = if room { math.Vec3.new(f.head.pos.x, 0.0, f.head.pos.z) } else { math.Vec3.ZERO }
+        s.yaw = if room { bxr.input.heading(f.head) } else { 0.0 }
+        s.size = if room { 0.46 } else { 1.0 }
+        s.pace = if room { 0.4 } else { 1.0 }
+    }
+    if f.mode == bxr.abi.MODE_FLAT {
+        // Whatever the page's shape, the night stays on it.
+        let wide = std.f32.atan(1.0 / std.f32.max(f.views[0].proj.x_axis.x, 0.1))
+        s.half = std.f32.clamp(wide * 0.86, 0.3, HALF)
+    } else {
+        s.half = if f.blend == bxr.abi.BLEND_ADDITIVE { HALF_CLEAR } else { HALF }
+    }
+    if room { s.find_walls(f) }
+}
+
+/// Hangs each portal on the nearest wall in its direction. Without one it stands in the air, 2.9 m away.
+priv fn Stage.find_walls(mut s: Stage, f: bxr.input.Frame) {
+    let from = s.center.add(math.Vec3.Y.scale(1.75))
+    for k in 0..ENTRIES {
+        let way = math.Quat.from_rotation_y(s.yaw).mul_vec3(around(DOORS[k] * s.half, 1.0, 0.0))
+        let best = Portal { pos: from.add(way.scale(2.9)), normal: way.neg() }
+        let reach: f32 = 6.0
+        for i in 0..f.plane_count {
+            let wall = f.plane(i)
+            let n = wall.pose.rot.mul_vec3(math.Vec3.Y)
+            if n.y.abs() > 0.3 { continue }
+            let down = way.dot(n)
+            if down.abs() < 0.25 { continue }
+            let t = wall.pose.pos.sub(from).dot(n) / down
+            if t < 1.6 || t > reach { continue }
+            let p = from.add(way.scale(t))
+            let local = wall.pose.rot.conjugate().mul_vec3(p.sub(wall.pose.pos))
+            if local.x.abs() > wall.half.x || local.z.abs() > wall.half.y { continue }
+            reach = t
+            let face = if down < 0.0 { n } else { n.neg() }
+            best = Portal { pos: p.add(face.scale(0.02)), normal: face, on_wall: true }
+        }
+        s.portals[k] = best
+    }
+}
+
+/// The nearest real surface an arrow meets between `a` and `b`, as a share of the way, or 2.
+pub fn Stage.wall_between(s: Stage, f: bxr.input.Frame, a: math.Vec3, b: math.Vec3) -> f32 {
+    if !s.room { return 2.0 }
+    let best: f32 = 2.0
+    for i in 0..f.plane_count {
+        let wall = f.plane(i)
+        let back = wall.pose.rot.conjugate()
+        let from = back.mul_vec3(a.sub(wall.pose.pos))
+        let to = back.mul_vec3(b.sub(wall.pose.pos))
+        if (from.y > 0.0) == (to.y > 0.0) { continue }
+        let t = from.y / (from.y - to.y)
+        let p = from.lerp(to, t)
+        if p.x.abs() > wall.half.x || p.z.abs() > wall.half.y || t >= best { continue }
+        // An arrow through a portal flies on into the night.
+        let there = a.lerp(b, t)
+        let open = false
+        for door in s.portals { if door.on_wall && door.pos.distance(there) < door.radius { open = true } }
+        if !open { best = t }
+    }
+    best
+}
+
+// ── The portals themselves ─────────────────────────────────────────────────────────────────────
+
+/// What a portal looks like: a bright rim, and a page of the picture book behind it.
+pub struct Doors {
+    priv rims: Vec<bxr.Entity> = []
+    priv skies: Vec<bxr.Entity> = []
+    priv moons: Vec<bxr.Entity> = []
+    priv roofs: Vec<bxr.Entity> = []
+    priv open: [f32; 3] = [0.0; 3]
+    priv shown: bool = true
+}
+
+pub fn Doors.new(mut w: bxr.World, looks: Looks) -> Doors {
+    let rim = w.mesh(soft_ring(0.13))
+    let sky = w.mesh(soft_disc(0.7, 0.8))
+    let moon = w.mesh(soft_disc(0.92, 1.0))
+    let roof = w.mesh(vignette())
+    let d = Doors {}
+    for k in 0..ENTRIES {
+        d.rims.push(w.spawn(rim, looks.soft, math.Vec3.ZERO))
+        d.skies.push(w.spawn(sky, looks.soft, math.Vec3.ZERO))
+        d.moons.push(w.spawn(moon, looks.soft, math.Vec3.ZERO))
+        d.roofs.push(w.spawn(roof, looks.ink, math.Vec3.ZERO))
+        w.set_color(d.rims[k], bxr.rgba(0.60, 0.045, 0.030, 1.0))
+        w.set_color(d.skies[k], bxr.rgba(0.075, 0.007, 0.008, 1.0))
+        w.set_color(d.moons[k], bxr.rgba(0.42, 0.035, 0.020, 1.0))
+        w.set_color(d.roofs[k], bxr.rgba(0.012, 0.003, 0.004, 1.0))
+    }
+    d
+}
+
+/// Rooftops cut to the lower part of a circle of radius 1.
+priv fn vignette() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let tops: [f32; 13] = [-0.35, -0.30, 0.02, -0.30, -0.22, -0.22, 0.30, -0.18, -0.34, -0.05, -0.05, -0.36, -0.30]
+    for i in 0..13u64 {
+        let x = (i.to_f32() / 6.0 - 1.0) * 0.93
+        let rim = std.f32.sqrt(std.f32.max(0.0, 0.94 * 0.94 - x * x))
+        let _ = m.vertex(math.Vec3.new(x, -rim, 0.0), math.Vec3.Z, 0.5, 0.5)
+        let _ = m.vertex(math.Vec3.new(x, std.f32.clamp(tops[i], -rim, rim), 0.0), math.Vec3.Z, 0.5, 0.5)
+        if i > 0 {
+            let k = m.vertex_count().to_u32() - 4
+            m.triangle(k, k + 2, k + 3)
+            m.triangle(k, k + 3, k + 1)
+        }
+    }
+    m
+}
+
+/// `wanted` says how far each door should be open, 0 to 1.
+pub fn Doors.step(mut d: Doors, mut w: bxr.World, s: Stage, wanted: [f32; 3], time: f32, dt: f32) {
+    if s.room != d.shown {
+        d.shown = s.room
+        for k in 0..ENTRIES {
+            for e in [d.rims[k], d.skies[k], d.moons[k], d.roofs[k]] { w.set_shown(e, s.room) }
+        }
+    }
+    if !s.room { return }
+    for k in 0..ENTRIES {
+        d.open[k] = bxr.anim.damp(d.open[k], wanted[k], 2.5, dt)
+        let p = s.portals[k]
+        let q = bxr.anim.look_rotation(p.normal.neg(), math.Vec3.Y)
+        let size = p.radius * std.f32.max(d.open[k], 0.001)
+        let breath = 1.0 + 0.02 * std.f32.sin(time * 1.7 + k.to_f32() * 2.0)
+        for e in [d.rims[k], d.skies[k], d.roofs[k]] {
+            w.set_pos(e, p.pos)
+            w.set_rot(e, q)
+            w.set_scale(e, math.Vec3.splat(size * breath))
+        }
+        // Set back, so the picture has depth when you move your head.
+        w.set_pos(d.skies[k], p.pos.sub(p.normal.scale(0.02)))
+        w.set_pos(d.moons[k], p.pos.sub(p.normal.scale(0.012)).add(q.mul_vec3(math.Vec3.new(0.22, 0.30, 0.0)).scale(size)))
+        w.set_rot(d.moons[k], q)
+        w.set_scale(d.moons[k], math.Vec3.splat(size * 0.30))
+    }
+}
