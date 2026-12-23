@@ -128,3 +128,87 @@ test "a tabletop flock flies like a big one" {
         assert small.facings()[i].dot(big.facings()[i]).abs() > 0.99
     }
 }
+
+/// How far the flock agrees on a direction: 1 when every bird flies the same way.
+fn agreement(f: Flock) -> f32 {
+    let sum = math.Vec3.ZERO
+    for i in 0..f.count() { sum = sum.add(f.velocity(i).normalize_or_zero()) }
+    sum.length() / f.count().to_f32()
+}
+
+test "a staggered flock flies like one that looks every step" (seed: u64) {
+    let close: [f32; 2] = [0.0; 2]
+    let agreed: [f32; 2] = [0.0; 2]
+    for which in 0..2u64 {
+        let f = Flock.new(2000, FlockSpec { stagger: if which == 0 { 1 } else { 4 } }, seed)
+        for tick in 0..1200u64 {
+            f.step(1.0 / 72.0)
+            if tick < 400 { continue }
+            for c in f.crowding() { close[which] += c / 1600000.0 }
+            agreed[which] += agreement(f) / 800.0
+        }
+    }
+    assert (close[1] / close[0] - 1.0).abs() < 0.35
+    assert (agreed[1] - agreed[0]).abs() < 0.25
+}
+
+test "every bird of a staggered flock moves every step and looks in every round" {
+    let f = settled(1003, FlockSpec { stagger: 4 })
+    let looked: Vec<bool> = Vec.filled(f.count(), false)
+    while f.tick % 4 != 0 { f.step(1.0 / 72.0) }
+    for _ in 0..4u64 {
+        let want = f.wx.clone()
+        let before = f.positions().to_vec()
+        f.step(1.0 / 72.0)
+        for i in 0..f.count() {
+            if f.wx[i] != want[i] { looked[i] = true }
+            let moved = f.positions()[i].distance(before[i])
+            assert (moved * 72.0 - f.velocity(i).length()).abs() < 0.01
+        }
+    }
+    // A bird on its own wants nothing, before or after.
+    for i in 0..f.count() { assert looked[i] || f.crowding()[i] == 0.0 }
+}
+
+test "a ring pushes birds at its rim and leaves the rest alone" {
+    let still = FlockSpec { wander: 0.0, homing: 0.0, vary: 0.0, separation: 0.0, alignment: 0.0, cohesion: 0.0 }
+    let calm = Flock.new(400, still, 3)
+    let hit = calm.clone()
+    hit.lures.push(Lure { at: still.center, ring: 6.0, radius: 1.0, pull: -40.0 })
+    calm.step(1.0 / 72.0)
+    hit.step(1.0 / 72.0)
+    let pushed: u64 = 0
+    for i in 0..400u64 {
+        let out = calm.positions()[i].sub(still.center)
+        let change = hit.velocity(i).sub(calm.velocity(i))
+        if (out.length() - 6.0).abs() > 1.2 { assert change.length() < 0.0001 }
+        if (out.length() - 6.0).abs() < 0.6 {
+            pushed += 1
+            assert change.dot(out) > 0.0
+        }
+    }
+    assert pushed > 5
+}
+
+test "birds join beside others, leave quietly and never allocate" {
+    let f = settled(1000, FlockSpec { stagger: 4 })
+    let near: Vec<u32> = []
+    f.near(FlockSpec {}.center, 100.0, mut near)
+    assert near.len() == 1000
+    let before = std.perf.heap_allocs()
+    f.set_count(300)
+    f.near(FlockSpec {}.center, 100.0, mut near)
+    assert near.len() == 300
+    for _ in 0..30u64 { f.step(1.0 / 72.0) }
+    f.set_count(5000)
+    assert f.count() == 1000 && f.capacity() == 1000
+    for i in 300..1000u64 {
+        let closest = std.f32.INFINITY
+        for j in 0..300u64 { closest = std.f32.min(closest, f.positions()[i].distance(f.positions()[j])) }
+        assert closest < 0.7
+    }
+    for _ in 0..30u64 { f.step(1.0 / 72.0) }
+    assert std.perf.heap_allocs() == before
+    f.set_count(0)
+    f.step(1.0 / 72.0)
+}
