@@ -186,8 +186,9 @@ vec3 thin(vec3 tint, vec3 n, vec3 v) {
   }
   // Sunlight on the far side comes through, on the near side it bounces off.
   float sun = dot(n, e_sun.xyz);
-  behind += e_sun_color.rgb * max(-sun, 0.0);
-  front += e_sun_color.rgb * max(sun, 0.0);
+  vec3 sunlight = e_sun_color.rgb * (1.0 - m_emissive.w);
+  behind += sunlight * max(-sun, 0.0);
+  front += sunlight * max(sun, 0.0);
   vec2 near = lamp(n, v, 24.0);
   front += e_lamp_color.rgb * near.y;
   // A waxy skin that catches the light at a slant.

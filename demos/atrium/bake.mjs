@@ -654,6 +654,7 @@ async function bake() {
       for (let c = 0; c < 3; c++) left[at * 4 + c] = code(light[from * 3 + c]);
     }
     spread(left, filled);
+    keepCorner(left);
     for (let y = 0; y < SIDE; y++) {
       pixels.set(left.subarray(y * W * 4, (y + 1) * W * 4), y * W * 8);
       for (let x = 0; x < W; x++) {
@@ -697,6 +698,17 @@ function spread(pixels, filled) {
     }
   }
   for (let at = 3; at < pixels.length; at += 4) pixels[at] = 255;
+}
+
+/** The light on loose things, which have no place of their own on the map, from facing down to facing up: see `loose` in casts.blood. */
+const LOOSE = [2.6, 1.5, 0.95];
+function keepCorner(pixels) {
+  for (let y = SIDE - 8; y < SIDE; y++) {
+    for (let x = 0; x < 64; x++) {
+      const up = Math.min(Math.max((x - 1.5) / 60, 0), 1);
+      for (let c = 0; c < 3; c++) pixels[(y * W + x) * 4 + c] = code(LOOSE[c] * (0.03 + 0.97 * up ** 2.4));
+    }
+  }
 }
 
 /** Chrome is already needed for the tests, and writes WebP. */

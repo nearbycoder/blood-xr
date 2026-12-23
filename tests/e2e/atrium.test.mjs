@@ -50,17 +50,20 @@ const shot = (page, name) => page.screenshot({ path: `dist/shots/atrium-${name}.
 test('the bar walks to each room, and the floor takes a click', async (t) => {
   const { page, errors } = await visit(t);
   await shot(page, 'court');
-  // A place on the floor to the left of the map.
+  // A place on the floor to the left of the pool.
   await press(page, [330, 560]);
   await page.waitForFunction(() => app.x.input[8] < -0.8);
   assert.ok((await head(page))[2] < 4);
-  for (const [room, x, z] of [['engine', -7.9, -3.1], ['frame', -7.4, 3.1], ['workshop', 7.9, -3.1], ['headsets', 7.9, 3.1], ['court', 0, 4.6]]) {
+  // Each room, where one stands in it, and which way one looks.
+  for (const [room, x, z, east, south] of [
+    ['engine', -4.55, -16, 0, -1], ['frame', -7.4, 3.1, -1, 0], ['workshop', 4.55, -16, 0, -1], ['headsets', 7.9, 3.1, 1, 0], ['court', 0, 4.8, 0, -1],
+  ]) {
     await press(page, BAR[room]);
     await arrive(page, x, z);
     await page.waitForTimeout(900);
     await shot(page, room);
     const [, , , fx, fz] = await head(page);
-    assert.ok(Math.abs(room === 'court' ? fz + 1 : fx - Math.sign(x)) < 0.05, `${room} is looked at squarely`);
+    assert.ok(Math.hypot(fx - east, fz - south) < 0.05, `${room} is looked at squarely`);
   }
   assert.deepEqual(errors, []);
 });
@@ -78,14 +81,14 @@ test('W walks, a drag turns, and walls hold', async (t) => {
   await page.waitForTimeout(4000);
   await page.keyboard.up('KeyS');
   const [x, , z] = await head(page);
-  assert.ok(Math.abs(x) < 6.5 && z < 6, `still inside, at ${x} ${z}`);
+  assert.ok(Math.abs(x) < 6.5 && z < 6.4, `still inside, at ${x} ${z}`);
   assert.deepEqual(errors, []);
 });
 
 test('a slider and a colour change the vase, and the browser keeps it', async (t) => {
   const { page, errors } = await visit(t);
   await press(page, BAR.workshop);
-  await arrive(page, 7.9, -3.1);
+  await arrive(page, 4.55, -16);
   await page.waitForTimeout(1200);
   await shot(page, 'vase-before');
   const saved = () => page.evaluate(() => Object.entries(localStorage).find(([k]) => k.endsWith('vase'))?.[1]);
@@ -106,7 +109,7 @@ test('a slider and a colour change the vase, and the browser keeps it', async (t
   await page.reload();
   await ready(page);
   await press(page, BAR.workshop);
-  await arrive(page, 7.9, -3.1);
+  await arrive(page, 4.55, -16);
   await page.waitForTimeout(600);
   await shot(page, 'vase-again');
   assert.equal((await saved()).split(' ')[0], '100');
@@ -134,7 +137,7 @@ test('the frame room switches skipping of rooms off and on', async (t) => {
 test('pressing a small world opens it', async (t) => {
   const { page } = await visit(t);
   const left = page.waitForURL('**/demos/hello/', { waitUntil: 'commit' });
-  await press(page, [410, 366]);
+  await press(page, [28, 372]);
   await left;
 });
 
@@ -149,7 +152,7 @@ test('a phone held upright gets the panel as a sheet, and a finger works it', as
     await page.waitForTimeout(90);
   };
   await tap(268, 763);
-  await arrive(page, 7.9, -3.1);
+  await arrive(page, 4.55, -16);
   await page.waitForTimeout(1500);
   await touch('touchStart', 270, 450);
   for (let x = 270; x >= 120; x -= 15) await touch('touchMove', x, 450);
@@ -196,7 +199,7 @@ const button = async (page, side, id) => {
 test('controllers teleport, open the list of rooms and choose one', async (t) => {
   const { page, errors } = await wear(t, 'immersive-vr');
   await shot(page, 'vr');
-  assert.ok(Math.abs((await head(page))[2] - 4.6) < 0.05);
+  assert.ok(Math.abs((await head(page))[2] - 4.8) < 0.05);
   // Over the hint, which must not get in the way of the arc.
   await aim(page, 'controllers.right', [0.2, 1.3, -0.3], [0.9, 1.2, -1.3]);
   await page.evaluate(() => headset.controllers.right.updateAxes('thumbstick', 0, -1));
@@ -218,7 +221,7 @@ test('controllers teleport, open the list of rooms and choose one', async (t) =>
   await page.waitForTimeout(200);
   await shot(page, 'vr-rooms-aim');
   await button(page, 'right', 'trigger');
-  await arrive(page, 7.9, -3.1);
+  await arrive(page, 4.55, -16);
   await page.waitForTimeout(700);
   await shot(page, 'vr-workshop');
   assert.deepEqual(errors, []);
@@ -230,8 +233,8 @@ test('a bare hand points at the map and pinches to go there', async (t) => {
     headset.primaryInputMode = 'hand';
     headset.hands.left.position.set(-0.3, 0.9, 0);
   });
-  // The headsets' room on the map, over the top of the hint.
-  await aim(page, 'hands.right', [0.3, 1.5, -0.3], [0.46, 0.93, -2.37]);
+  // The headsets' room on the map, which stands beside the pool.
+  await aim(page, 'hands.right', [0.3, 1.5, -0.3], [4.62, 0.9, -4.9]);
   await page.waitForTimeout(500);
   await shot(page, 'hand');
   await page.evaluate(() => headset.hands.right.updatePinchValue(1));
@@ -246,12 +249,13 @@ test('a bare hand points at the map and pinches to go there', async (t) => {
 test('a small world opens in the headset, and the session goes on', async (t) => {
   const { page, errors } = await wear(t, 'immersive-vr');
   // The first arch holds hello.
-  await aim(page, 'controllers.right', [0.2, 1.5, -0.3], [-4.65, 1.4, -11.95]);
+  await aim(page, 'controllers.right', [0.2, 1.5, -0.3], [-7.08, 1.58, -6.2]);
   await page.waitForTimeout(300);
   await button(page, 'right', 'trigger');
   await page.waitForFunction(() => location.pathname.endsWith('/demos/hello/') && document.title.startsWith('Hello'));
   await page.waitForTimeout(500);
-  assert.ok(await page.evaluate(() => Boolean(document.querySelector('blood-xr').app.session)), 'still in the headset');
+  // Still in the headset, once the new page's own code has loaded.
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.session, null, { timeout: 8000 });
   assert.deepEqual(errors, []);
 });
 

@@ -16,6 +16,9 @@ pub struct Tree {
     /// How each sprig hangs when the air is still, and when it stirs.
     rest: Vec<math.Quat>
     phase: Vec<f32>
+    priv sprig: bxr.MeshId
+    priv plain: bxr.MeshId
+    priv near: bool = true
 }
 
 /// A number from 0 to 1 that depends only on `i` and `k`.
@@ -129,15 +132,30 @@ priv fn leaf(mut m: bxr.geo.Mesh, at: math.Transform) {
     }
 }
 
+/// The same leaf in three points, for one seen from far off or in the water.
+priv fn plain_leaf(mut m: bxr.geo.Mesh, at: math.Transform) {
+    let n = at.transform_vector3(math.Vec3.Z).normalize_or_zero()
+    let rim: [math.Vec2; 6] = [
+        math.Vec2 { x: 0.02, y: -0.02 }, math.Vec2 { x: 0.60, y: 0.40 }, math.Vec2 { x: 0.16, y: 0.50 }
+        math.Vec2 { x: 0.0, y: 1.0 }, math.Vec2 { x: -0.16, y: 0.50 }, math.Vec2 { x: -0.60, y: 0.40 },
+    ]
+    let first = m.vertex_count().to_u32()
+    for p in rim { let _ = m.vertex(at.transform_point3(cupped(p)), n, p.x + 0.5, p.y) }
+    m.triangle(first, first + 1, first + 2)
+    m.triangle(first + 2, first + 3, first + 4)
+    m.triangle(first, first + 4, first + 5)
+}
+
 /// A flat spray of leaves around the end of a twig, about 1 across.
-pub fn sprig_mesh() -> bxr.geo.Mesh {
+pub fn sprig_mesh(plain: bool = false) -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
     for i in 0..LEAVES {
         let a = i.to_f32() * 2.39996
         let out = 0.10 + 0.34 * std.f32.sqrt(i.to_f32() / LEAVES.to_f32())
         let turn = math.Quat.from_euler(.Yxz, -a + 1.5708, -1.25 - 0.45 * chance(i, 92), (chance(i, 93) - 0.5) * 0.9)
         let at = math.Vec3.new(std.f32.cos(a) * out, 0.05 - 0.16 * out + 0.08 * chance(i, 94), -std.f32.sin(a) * out)
-        leaf(mut m, math.Transform.from_scale_rotation_translation(math.Vec3.splat(0.34 + 0.12 * chance(i, 95)), turn, at))
+        let place = math.Transform.from_scale_rotation_translation(math.Vec3.splat(0.34 + 0.12 * chance(i, 95)), turn, at)
+        if plain { plain_leaf(mut m, place) } else { leaf(mut m, place) }
     }
     m
 }
@@ -167,15 +185,17 @@ priv fn perch(i: u64) -> math.Vec3 {
 
 /// `red` is the leaves' material and `under` the same for those seen in the water.
 pub fn Tree.new(
-    mut w: bxr.World, mut s: Stage, trunk: bxr.MeshId, sprig: bxr.MeshId, bark: bxr.MaterialId, bark_under: bxr.MaterialId,
+    mut w: bxr.World, mut s: Stage, trunk: bxr.MeshId, bark: bxr.MaterialId, bark_under: bxr.MaterialId,
     red: bxr.MaterialId, under: bxr.MaterialId,
 ) -> Tree {
     s.add(COURT, w.spawn(trunk, bark, TREE_AT))
     let below = w.spawn(trunk, bark_under, in_water(TREE_AT))
     w.set_scale(below, math.Vec3.new(1.0, -1.0, 1.0))
     s.add(COURT, below)
+    let sprig = w.mesh(sprig_mesh())
+    let plain = w.mesh(sprig_mesh(true))
     let leaves = w.spawn_batch(sprig, red, SPRIGS)
-    let mirrored = w.spawn_batch(sprig, under, SPRIGS)
+    let mirrored = w.spawn_batch(plain, under, SPRIGS)
     let rest: Vec<math.Quat> = []
     let phase: Vec<f32> = []
     for i in 0..SPRIGS {
@@ -197,7 +217,22 @@ pub fn Tree.new(
     }
     let falling = w.spawn_batch(w.mesh(leaf_mesh()), red, FALLING)
     for b in [leaves, mirrored, falling] { let _ = s.crowd(COURT, b) }
-    Tree { leaves, mirrored, falling, rest, phase }
+    let t = Tree { leaves, mirrored, falling, rest, phase, sprig, plain }
+    t.look_from(mut w, math.Vec3.new(0.0, 0.0, 99.0))
+    t
+}
+
+/// Metres from the tree at which its leaves lose their finer points.
+const FAR_OFF: f32 = 7.5
+
+/// Gives the leaves the shape that can be seen from where the visitor is.
+pub fn Tree.look_from(mut t: Tree, mut w: bxr.World, eye: math.Vec3) {
+    let d = std.f32.hypot(eye.x - TREE_AT.x, eye.z - TREE_AT.z)
+    // Not back and forth at the line between them.
+    let near = d < (if t.near { FAR_OFF + 0.5 } else { FAR_OFF })
+    if near == t.near { return }
+    t.near = near
+    for i in 0..SPRIGS { if w.batch_entity(t.leaves, i) is .Some(e) { w.set_mesh(e, if near { t.sprig } else { t.plain }) } }
 }
 
 /// Where a place is seen in the pool.

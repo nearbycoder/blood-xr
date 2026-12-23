@@ -170,8 +170,9 @@ fn thin(tint: vec3f, local: vec3f, world: vec3f, param: f32, n: vec3f, v: vec3f)
   }
   // Sunlight on the far side comes through, on the near side it bounces off.
   let sun = dot(n, view.to_sun);
-  behind += view.sun_color * max(-sun, 0.0);
-  front += view.sun_color * max(sun, 0.0);
+  let sunlight = view.sun_color * (1.0 - material.metallic);
+  behind += sunlight * max(-sun, 0.0);
+  front += sunlight * max(sun, 0.0);
   let near = lamp(world, n, v, 24.0);
   front += view.lamp_color.rgb * near.y;
   // A waxy skin that catches the light at a slant.
