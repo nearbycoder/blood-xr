@@ -32,7 +32,7 @@ export const parts = {
   /** The world behind the front page: the first that is fit to be seen that way. */
   stage(worlds, up) {
     const w = worlds.find((w) => w.path) ?? worlds.find((w) => w.behind);
-    if (!w) return '';
+    if (!w) return '<div class="stage"></div>';
     return `<div class="stage" data-stage${w.path ? ` data-path="${up}demos/${w.id}/${w.path}"` : ''}>${view(w, up, `${w.name}, behind the page. ${w.line}`)}</div>`;
   },
   worlds(worlds, up) {
@@ -118,7 +118,7 @@ export function assemble({ keep = false } = {}) {
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.json': 'application/json',
-  '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.woff2': 'font/woff2', '.xml': 'application/xml', '.txt': 'text/plain',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.xml': 'application/xml', '.txt': 'text/plain',
 };
 
 /** Serves dist/site at / and under /blood-xr/, compressed and with its 404 page. */
@@ -158,16 +158,17 @@ async function pictures(worlds) {
   };
   for (const w of worlds) {
     await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
-    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr) { display: none !important }' });
+    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(bar) { display: none !important }' });
     await page.waitForTimeout(w.pictureAfter ?? 4000);
     await save(`site/posters/${w.id}.webp`, 'image/webp', 0.8);
   }
   worlds = assemble({ keep: true });
   await page.setViewportSize({ width: 1200, height: 630 });
-  await page.goto(`http://localhost:${port}/blood-xr/`);
-  await page.setContent(fill(readFileSync(join(root, 'site/card.html'), 'utf8'), worlds, ''), { waitUntil: 'networkidle' });
-  await page.evaluate(() => document.fonts.ready);
-  await save('assets/brand/card.png', 'image/png');
+  await page.goto(`http://localhost:${port}/`);
+  // The card is the front page itself, once the blood has had time to run.
+  await page.addStyleTag({ content: '.bar *, .lead .act, .lead .no-headset { display: none !important } .pin h1 { font-size: 21vw; top: 84px } .lead { width: 54vw; bottom: 44px } .lead > p:first-child { font-size: 31px }' });
+  await page.waitForTimeout(6500);
+  await save('assets/brand/card.jpg', 'image/jpeg', 0.88);
   await browser.close();
   server.close();
 }

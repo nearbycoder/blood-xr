@@ -1,6 +1,7 @@
 // One heart for the whole page. Everything that swells, drips or glows asks it what time it is.
 
-const CALM = 54, RACING = 128;
+// A beat brightens the page twice. Even racing, that stays under three times a second.
+const CALM = 54, RACING = 88;
 /** The second sound comes this far into a beat. */
 const SECOND = 0.3;
 

@@ -18,8 +18,10 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /** What each step down gives up: pixels per CSS pixel, film steps a frame, cells. */
 const TIERS = [[1.75, 2, 110], [1.35, 2, 90], [1, 2, 70], [0.8, 1, 46], [0.6, 1, 24]];
-/** Frames longer than this, on average, cost a step down. Shorter than that and one step comes back. */
+/** Frames longer than this, on average, cost a step down. */
 const SLOW = 19.5;
+/** And if they are still longer than this at the last step, the page goes without. */
+const HOPELESS = 34;
 
 class Skin {
   heart = new Heart();
@@ -109,6 +111,8 @@ class Skin {
     this.#rocks = this.#rims.concat(all('.dark .about, .dark h2, .dark p').filter(seen).map((e) => box(e)));
     this.#edges = [];
     this.#bands = [];
+    // With no world to swim through, the page has cells of its own.
+    if (this.#dive && !this.stage) this.#bands.push({ top: this.#dive.offsetTop, bottom: this.#dive.offsetTop + this.#dive.offsetHeight });
     for (const e of all('.dark')) {
       const b = box(e);
       const joins = all('.dark').some((o) => o !== e && Math.abs(o.getBoundingClientRect().bottom + y0 - b.y) < 2);
@@ -183,7 +187,7 @@ class Skin {
 
   /** Blood that falls from something pressed. */
   spill(x, y, wide, many) {
-    if (still.matches) return;
+    if (still.matches || this.off) return;
     const scroll = this.#scroll;
     for (let i = 0; i < many; i++) {
       const dx = (Math.random() - 0.5) * wide;
@@ -235,7 +239,7 @@ class Skin {
    * then it runs off the bottom.
    */
   async cover(x, y, change) {
-    if (still.matches || this.#sheet) return change();
+    if (still.matches || this.#sheet || this.off) return change();
     this.#over.canvas.classList.add('on');
     const sheet = this.#sheet = { x, y, grow: 0, fall: 0, seed: Math.random() * 40, state: 'grow' };
     this.#stir();
@@ -264,6 +268,7 @@ class Skin {
   #stir() { this.#due = true; }
 
   #frame = (now) => {
+    if (this.off) return;
     requestAnimationFrame(this.#frame);
     const inside = root.classList.contains('inside') && !this.#sheet;
     this.#blood.canvas.hidden = root.classList.contains('inside');
@@ -276,6 +281,7 @@ class Skin {
     const dt = still.matches ? 0 : Math.min(0.05, gap / 1000);
     this.#scroll = scroll;
     this.#judge(gap);
+    if (this.off) return;
     // Pictures and typefaces arrive when they like, and not every shift changes the page's size.
     if (now > this.#checked + 700) { this.#checked = now; this.#measure(); }
     this.#wet();
@@ -290,17 +296,35 @@ class Skin {
     if (!root.classList.contains('inside')) this.#draw(dt, slid, beat);
   };
 
-  /** Steps down when frames take too long, and back up, once, when there is plenty of room. */
+  /** Steps down when frames take too long. It doesn't step back up, or it would swing between two. */
   #judge(gap) {
-    if (still.matches || gap > 250) return;
+    // Longer than that isn't slowness: the tab was away.
+    if (still.matches || gap > 3000) return;
     this.#times.push(gap);
-    if (this.#times.length < 50) return;
-    const mean = this.#times.sort((a, b) => a - b).slice(5, 45).reduce((a, b) => a + b) / 40;
+    const { length } = this.#times;
+    if (length < 50 && (length < 4 || this.#times.reduce((a, b) => a + b) < 1500)) return;
+    // A few hitches while something loads don't count.
+    const usual = this.#times.sort((a, b) => a - b).slice(0, Math.ceil(length * 0.9));
+    const mean = usual.reduce((a, b) => a + b) / usual.length;
     this.#times = [];
     this.pace = mean;
-    if (mean > SLOW && this.#tier < TIERS.length - 1) this.#tier++;
-    else return;
+    if (mean < SLOW) return;
+    if (this.#tier < TIERS.length - 1) this.#tier = Math.min(TIERS.length - 1, this.#tier + (mean > HOPELESS ? 2 : 1));
+    else if (mean > HOPELESS) return this.#dryUp();
     this.#fit();
+  }
+
+  /** This machine can't. An ordinary page that scrolls well beats a wet one that doesn't. */
+  #dryUp() {
+    this.off = true;
+    root.classList.remove('wet', 'deep');
+    root.classList.add('dry');
+    this.#blood.canvas.remove();
+    for (const e of all('.go.full')) e.classList.remove('full');
+    // Worlds then wait for a press, and leave their pictures up until they get one.
+    root.classList.add('tired');
+    this.stage?.stop();
+    gallery.look();
   }
 
   /** The dive: 0 while the page is whole, 1 once you are through the letter. */
@@ -438,7 +462,10 @@ const canvas = Object.assign(document.createElement('canvas'), { className: 'blo
 document.body.prepend(canvas);
 const blood = Blood.create(canvas);
 const skin = blood ? new Skin(blood, stage) : null;
-if (!skin) canvas.remove();
+if (!skin) {
+  canvas.remove();
+  root.classList.add('dry');
+}
 const gallery = new Gallery(all('.world'), { stage, cover: (x, y, change) => (skin ? skin.cover(x, y, change) : change()) });
 if (new URLSearchParams(location.search).has('watch')) Object.assign(window, { skin, gallery, stage });
 
@@ -447,7 +474,7 @@ if (stage) {
   const watch = () => {
     // The artery runs while you are in it. Once the page below has covered it, it can stop.
     const here = scrollY < dive.offsetTop + dive.offsetHeight - 40;
-    if (here && !stage.running && !gallery.open && !still.matches) stage.start();
+    if (here && !stage.running && !gallery.open && !still.matches && !root.classList.contains('tired')) stage.start();
     else if (!here && stage.running) stage.stop();
   };
   addEventListener('scroll', watch, { passive: true });

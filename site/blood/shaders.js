@@ -316,7 +316,7 @@ void main() {
 // ── What it looks like ──
 
 export const LOOK = `${HEAD}${NOISE}${CUBIC}
-uniform sampler2D film, field;
+uniform sampler2D film, field, solid;
 uniform vec2 screen;      // CSS pixels
 uniform float cell, density, time, beat, sheet;
 uniform vec2 offset;      // the part of a cell the page has scrolled
@@ -396,7 +396,9 @@ void main() {
   float facing = clamp(n.z, 0.0, 1.0);
   float gloss = 0.05 + 0.60 * pow(1.0 - facing, 3.0);
   vec3 seen = room(reflect(vec3(0, 0, -1), n));
-  vec3 c = body + seen * (gloss + 0.16);
+  // Nothing shines where there are words to read.
+  float words = texture(solid, at / cell / vec2(textureSize(solid, 0))).r;
+  vec3 c = body + seen * (gloss + 0.16) * (1.0 - 0.88 * words);
   float bright = max(c.r, max(c.g, c.b));
   c *= bright > 0.7 ? (0.7 + 0.3 * (1.0 - exp(-(bright - 0.7) / 0.3))) / bright : 1.0;
 

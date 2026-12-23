@@ -112,7 +112,7 @@ export class Gallery {
       if (off < least) [best, least] = [world, off];
       if (world.away) world.stop();
     }
-    const want = this.#over ?? (still.matches || navigator.connection?.saveData ? null : best);
+    const want = this.#over ?? (still.matches || navigator.connection?.saveData || document.documentElement.classList.contains('tired') ? null : best);
     if (want === this.#due) return;
     this.#due = want;
     clearTimeout(this.#timer);

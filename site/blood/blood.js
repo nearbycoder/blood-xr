@@ -120,24 +120,18 @@ export class Blood {
     this.time += dt;
     gl.bindVertexArray(this.#vao);
     gl.disable(gl.BLEND);
-    if (run) this.#flow(solids, dt);
+    this.#mark(solids);
+    if (run) this.#flow(dt);
     else this.#dropped = 0;
     this.#shapes(words, shapes, drips);
     this.#light(cells, edges);
   }
 
-  /** Runs the film on its own, for a picture of something already under way. */
-  settle(solids, steps) {
-    this.#gl.bindVertexArray(this.#vao);
-    this.#gl.disable(this.#gl.BLEND);
-    for (let i = 0; i < steps; i++) this.#flow(solids, 1 / 60);
-  }
-
-  #flow(solids, dt) {
+  /** Marks where the words are. */
+  #mark(solids) {
     const gl = this.#gl;
     const [w, h] = this.#grid;
     gl.viewport(0, 0, w, h);
-
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.#solid.frame);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -152,6 +146,12 @@ export class Blood {
       gl.uniform1f(s.corner, Math.min(r.r, r.h / 2));
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
+  }
+
+  #flow(dt) {
+    const gl = this.#gl;
+    const [w, h] = this.#grid;
+    gl.viewport(0, 0, w, h);
 
     const shift = Math.trunc(this.#slip / this.cell);
     this.#slip -= shift * this.cell;
@@ -278,6 +278,7 @@ export class Blood {
     this.#pass('look', null, (u) => {
       bind(gl, u.film, 0, this.#film[0]);
       bind(gl, u.field, 1, this.#field);
+      bind(gl, u.solid, 2, this.#solid);
       gl.uniform2fv(u.screen, this.#size);
       gl.uniform1f(u.cell, this.cell);
       gl.uniform1f(u.density, this.density);
