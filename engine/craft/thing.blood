@@ -1,0 +1,471 @@
+/// A thing that stands in the world: its bodies, joints, engines and pieces to draw.
+namespace bxr.craft
+
+/// What a rider's hands, sticks or keys ask for, or a pilot of its own. Every number is -1 to 1.
+@derive(Copy)
+pub struct Controls {
+    pub left: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub right: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub triggers: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub grips: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    /// The buttons A, B, X and Y.
+    pub a: f32 = 0.0
+    pub b: f32 = 0.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The hand brake, which locks the back wheels.
+    pub brake: f32 = 0.0
+}
+
+/// A wheel in the physics world, and the part it is drawn as.
+@derive(Copy)
+struct Rim {
+    part: u32
+    id: bxr.phys.WheelId
+    body: u32
+    /// Where it is along the thing, seen from the middle of its weight: forwards is negative.
+    z: f32
+    side: f32
+    radius: f32
+    /// Radians it turns when the wheel is turned all the way.
+    steer: f32
+    free: bool
+    role: Role
+    lift: f32
+    turned: f32
+    spin: f32
+    angle: f32
+    grounded: bool
+}
+
+@derive(Copy, Eq)
+enum Role { Wheel, Track, Foot, Pad }
+
+@derive(Copy)
+struct Tied { part: u32, id: bxr.phys.LinkId, a: u32, b: u32, load: f32 }
+
+@derive(Copy)
+struct Puffer { part: u32, id: bxr.phys.AirId, most: f32 }
+
+/// A foot that is planted until the body has gone too far past it.
+@derive(Copy)
+struct Stride {
+    part: u32
+    rim: u32
+    at: math.Vec3 = math.Vec3.ZERO
+    from: math.Vec3 = math.Vec3.ZERO
+    to: math.Vec3 = math.Vec3.ZERO
+    /// 1 while it stands, less while it swings.
+    done: f32 = 1.0
+    set: bool = false
+}
+
+@derive(Copy, Eq)
+enum Stage { Growing, Live }
+
+pub struct Thing {
+    pub id: u32
+    pub name: str
+    /// The blueprint it was built from, as text, so that it can be changed, copied and kept.
+    pub source: str
+    pub plan: Plan
+    /// Where its frame is. It follows the first body.
+    pub pos: math.Vec3
+    pub rot: math.Quat
+    pub age: f32 = 0.0
+    stage: Stage = Stage.Growing
+    /// More parts are on their way, so it stays as it is until they are here.
+    pub waiting: bool = false
+    /// When each part starts to grow.
+    born: Vec<f32> = []
+    bits: Vec<Bit> = []
+    looks: Vec<bxr.Entity> = []
+    cards: Vec<Card> = []
+    bodies: Vec<bxr.phys.BodyId> = []
+    body_of: Vec<u32> = []
+    ties: Vec<Tied> = []
+    rims: Vec<Rim> = []
+    puffs: Vec<Puffer> = []
+    steps: Vec<Stride> = []
+    gyro: Option<bxr.phys.AirId> = .None
+    /// What each part's formula says, what it reads, how far it has turned, and since when it was hit.
+    told: Vec<f32> = []
+    reads: Vec<f32> = []
+    turns: Vec<f32> = []
+    waits: Vec<f32> = []
+    keep: Vec<f32> = []
+    keep_at: Vec<u32> = []
+    /// 1 where a hand or a pointer is on the part.
+    pub touched: Vec<f32> = []
+    pub seats: Vec<u32> = []
+    pub mass: f32 = 1.0
+    /// Its middle, in its own frame, and how far it reaches from there.
+    pub middle: math.Vec3 = math.Vec3.ZERO
+    pub reach: f32 = 1.0
+    /// Where the weight of its first body is, in its own frame.
+    heart: math.Vec3 = math.Vec3.ZERO
+    pub ridden: bool = false
+    pub controls: Controls = Controls {}
+    /// What the drive makes of them.
+    pub steer: f32 = 0.0
+    pub gas: f32 = 0.0
+    pub lift: f32 = 0.0
+    /// How far an engine has started up, 0 to 1.
+    pub engine: f32 = 0.0
+    pub speed: f32 = 0.0
+    pub forward: f32 = 0.0
+    /// 1 to 5, or 0 backwards, and how fast the engine turns from 0 to 1. For the ear and the dials.
+    pub gear: u32 = 1
+    pub revs: f32 = 0.0
+    /// Seconds left of a change of gear, when nothing pulls.
+    shift: f32 = 0.0
+    /// Metres a second its tyres slide, at most.
+    pub slip: f32 = 0.0
+    /// Metres of air under it.
+    pub height: f32 = 0.0
+    pub grounded: bool = false
+    /// Where on the road it was last, for one that races, and how long it has been stuck.
+    pub station: u32 = 0xffff_ffff
+    pub stuck: f32 = 0.0
+    /// What most of its wheels stand on, as the physics numbers surfaces.
+    pub surface: u32 = 0
+    pub hit: f32 = 0.0
+    /// Speed and turning to start with, for a thing that is made over while it moves.
+    start: math.Vec3 = math.Vec3.ZERO
+    start_spin: math.Vec3 = math.Vec3.ZERO
+    idle: bool = false
+    held: Option<bxr.phys.LinkId> = .None
+    /// How a pilot of its own wanders.
+    whim: f32 = 0.0
+    pub gone: bool = false
+}
+
+/// Seconds a part takes to grow, and the longest a whole thing takes to begin.
+const GROW: f32 = 0.38
+const SPREAD: f32 = 0.7
+
+/// Overshoots a little and settles.
+fn springy(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let u = t - 1.0
+    1.0 + 2.4 * u * u * u + 1.4 * u * u
+}
+
+pub fn Thing.root(t: Thing) -> Option<bxr.phys.BodyId> { if t.bodies.len() > 0 { .Some(t.bodies[0]) } else { .None } }
+
+/// The frame a part moves with.
+fn Thing.frame_of(t: Thing, p: bxr.phys.Physics, part: u64) -> (math.Vec3, math.Quat) {
+    if t.stage == .Growing || t.body_of.len() == 0 { return (t.pos, t.rot) }
+    p.pose(t.bodies[t.body_of[part].to_u64()])
+}
+
+/// Where a part is in the world.
+pub fn Thing.part_pose(t: Thing, p: bxr.phys.Physics, part: u64) -> (math.Vec3, math.Quat) {
+    let (pos, rot) = t.frame_of(p, part)
+    let q = t.plan.parts[part]
+    (pos.add(rot.mul_vec3(q.pos)), rot.mul(q.rot))
+}
+
+/// Makes the bodies, joints, wheels and engines.
+fn Thing.wake_up(mut t: Thing, mut p: bxr.phys.Physics) {
+    t.stage = .Live
+    let n = t.plan.parts.len()
+    // Which body each part belongs to. Joined and loose parts start one.
+    let count: u32 = 0
+    let base = NOWHERE
+    let of: Vec<u32> = []
+    let heads: Vec<u64> = []
+    let group: Vec<u32> = []
+    for i in 0..n {
+        let q = t.plan.parts[i]
+        if q.joint == .Welded && q.on == NOWHERE {
+            if base == NOWHERE { base = count.to_u64(); count += 1; heads.push(NOWHERE); group.push(0) }
+            of.push(base.to_u32())
+        } else if q.joint == .Welded {
+            of.push(of[q.on])
+        } else {
+            of.push(count)
+            group.push(if q.joint == .Loose { i.to_u32() + 1 } else if q.on == NOWHERE { 0 } else { group[of[q.on].to_u64()] })
+            heads.push(i)
+            count += 1
+        }
+    }
+    // A joint on nothing turns about a point that stands still.
+    let anchored = false
+    if base == NOWHERE {
+        for i in 0..n { let q = t.plan.parts[i]; if q.on == NOWHERE && q.joint != .Loose && q.joint != .Welded { anchored = true } }
+        if anchored { base = count.to_u64(); count += 1; heads.push(NOWHERE); group.push(0) }
+    }
+    // The first body is the one a thing is steered by, so its own comes first.
+    let order: Vec<u32> = []
+    if base != NOWHERE { order.push(base.to_u32()) }
+    for b in 0..count { if b.to_u64() != base { order.push(b) } }
+    let place: Vec<u32> = []
+    for _ in 0..count { place.push(0) }
+    for k in 0..order.len() { place[order[k].to_u64()] = k.to_u32() }
+    t.body_of.clear()
+    for i in 0..n { t.body_of.push(place[of[i].to_u64()]) }
+
+    let weights: Vec<f32> = []
+    let total: f32 = 0.0
+    let size: f32 = 0.0
+    for q in t.plan.parts { let m = q.weight(); weights.push(m); total += m; size += q.volume() }
+    let scale = if t.plan.mass > 0.0 { t.plan.mass / total } else { 1.0 }
+    // A vehicle of a hundred parts doesn't need its bolts to be solid.
+    let busy = n > 14 && t.plan.drive != .None
+    t.mass = total * scale
+    t.bodies.clear()
+    let pieces: Vec<bxr.phys.Piece> = []
+    let hearts: Vec<math.Vec3> = []
+    let masses: Vec<f32> = []
+    for k in 0..order.len() {
+        pieces.clear()
+        let kg: f32 = 0.0
+        let heart = math.Vec3.ZERO
+        for i in 0..n {
+            if t.body_of[i].to_u64() != k { continue }
+            let q = t.plan.parts[i].clone()
+            let small = q.kind == .Plain && q.volume() < size * 0.004 && q.size.length() < t.reach * 0.35
+            if busy && small && q.joint == .Welded { q.ghost = true }
+            let m = weights[i] * scale
+            let from = pieces.len()
+            q.pieces(mut pieces, m)
+            for j in from..pieces.len() { heart = heart.add(pieces[j].pos.scale(pieces[j].mass)) }
+            kg += m
+        }
+        let still = pieces.is_empty() || (k == 0 && t.plan.fixed)
+        if pieces.is_empty() { pieces.push(bxr.phys.Piece { shape: .Sphere { radius: 0.05 }, mass: 1.0, solid: false }); kg = 1.0 }
+        // More than this many colliders on one body only costs time.
+        let solid: u64 = 0
+        for j in 0..pieces.len() { if pieces[j].solid { solid += 1; if solid > 48 { pieces[j].solid = false } } }
+        let head = heads[order[k].to_u64()]
+        let look = if head != NOWHERE { t.plan.parts[head].look.stuff } else if n > 0 { t.plan.parts[0].look.stuff } else { Stuff.Paint }
+        let family = t.id * 200 + group[order[k].to_u64()] + 1
+        t.bodies.push(p.add_pieces(bxr.phys.Body {
+            shape: .Nothing, kind: if still { .Static } else { .Dynamic }, pos: t.pos, rot: t.rot
+            linear: t.start, angular: t.start_spin, family
+            friction: match look { .Rubber => 0.95, .Metal => 0.45, .Chrome => 0.3, .Glass => 0.3, .Wood => 0.6, .Stone => 0.75, _ => 0.5 }
+            restitution: if look == .Rubber { 0.45 } else { 0.08 }
+        }, pieces))
+        hearts.push(heart.scale(1.0 / std.f32.max(kg, 0.001)))
+        masses.push(kg)
+    }
+    t.heart = hearts[0]
+
+    // Joints.
+    for i in 0..n {
+        let q = t.plan.parts[i]
+        if q.joint == .Welded || q.joint == .Loose { continue }
+        let a = if q.on == NOWHERE { 0u32 } else { t.body_of[q.on] }
+        let b = t.body_of[i]
+        if a == b { continue }
+        // What hangs on it, and how far out: what a motor must be able to hold.
+        let kg: f32 = 0.0
+        let out: f32 = 0.0
+        for k in 0..masses.len() {
+            if !t.hangs_on(k, b.to_u64()) { continue }
+            kg += masses[k]
+            out = std.f32.max(out, hearts[k].distance(q.pivot))
+        }
+        let kind: bxr.phys.LinkKind = match q.joint { .Hinge | .Spin => .Hinge, .Slide => .Slider, _ => .Ball }
+        let limits = q.low <= q.high
+        let reach = std.f32.max(q.half().length() * 0.4, out)
+        let load = if q.force > 0.0 { q.force } else if q.joint == .Slide { kg * 9.81 * 4.0 } else { kg * (9.81 * 3.0 * (out + 0.02) + 6.0 * reach * reach) }
+        let id = p.link(bxr.phys.Link {
+            a: t.bodies[a.to_u64()], b: t.bodies[b.to_u64()], kind, at: t.pos.add(t.rot.mul_vec3(q.pivot)), axis: t.rot.mul_vec3(q.axis)
+            low: if limits { q.low } else { std.f32.NEG_INFINITY }, high: if limits { q.high } else { std.f32.INFINITY }
+            spring: q.spring, damping: 0.35, strength: q.strength
+            friction: if q.joint == .Slide { kg * 0.5 } else { kg * reach * 0.05 }
+        })
+        t.ties.push(Tied { part: i.to_u32(), id, a, b, load })
+    }
+    // Ropes.
+    for i in 0..n {
+        let q = t.plan.parts[i]
+        if q.kind != .Rope || q.to == NOWHERE { continue }
+        let a = t.body_of[i]
+        let b = t.body_of[q.to]
+        if a == b { continue }
+        let long = if q.length > 0.0 { q.length } else { q.pos.distance(q.end) * 1.01 }
+        let id = p.link(bxr.phys.Link {
+            a: t.bodies[a.to_u64()], b: t.bodies[b.to_u64()], kind: .Rope, at: t.pos.add(t.rot.mul_vec3(q.pos)), to: t.pos.add(t.rot.mul_vec3(q.end))
+            low: 0.0, high: long, strength: q.strength
+        })
+        t.ties.push(Tied { part: i.to_u32(), id, a, b, load: long })
+    }
+    t.put_wheels(mut p, hearts, masses)
+    t.put_engines(mut p)
+}
+
+/// Whether body `k` is `b`, or hangs on it through joints.
+priv fn Thing.hangs_on(t: Thing, k: u64, b: u64) -> bool {
+    let at = k
+    for _ in 0..40u64 {
+        if at == b { return true }
+        // The part that starts this body, and the body that part is on.
+        let up = NOWHERE
+        for i in 0..t.plan.parts.len() {
+            let q = t.plan.parts[i]
+            if t.body_of[i].to_u64() == at && q.joint != .Welded && q.joint != .Loose { up = if q.on == NOWHERE { 0 } else { t.body_of[q.on].to_u64() }; break }
+        }
+        if up == NOWHERE || up == at { return false }
+        at = up
+    }
+    false
+}
+
+/// Wheels carry the weight of the body they are on by where they stand under it.
+priv fn Thing.put_wheels(mut t: Thing, mut p: bxr.phys.Physics, hearts: [math.Vec3], masses: [f32]) {
+    list_wheels(mut t, hearts)
+    let drive = t.plan.drive
+    for k in 0..t.bodies.len() {
+        let front: f32 = 0.0
+        let back: f32 = 0.0
+        let zf: f32 = 0.0
+        let zb: f32 = 0.0
+        for r in t.rims {
+            if r.body.to_u64() != k { continue }
+            if r.z < 0.0 { front += 1.0; zf += r.z } else { back += 1.0; zb += r.z }
+        }
+        if front + back == 0.0 { continue }
+        // Trailers and turrets on this body press on its wheels too.
+        let kg: f32 = 0.0
+        for j in 0..masses.len() { if t.hangs_on(j, k) { kg += masses[j] } }
+        let share: f32 = 0.5
+        if front > 0.0 && back > 0.0 { zf /= front; zb /= back; share = std.f32.clamp(zb / (zb - zf), 0.15, 0.85) } else { share = if front > 0.0 { 1.0 } else { 0.0 } }
+        for i in 0..t.rims.len() {
+            let r = t.rims[i]
+            if r.body.to_u64() != k { continue }
+            let load = std.f32.max(kg * (if r.z < 0.0 { share / front } else { (1.0 - share) / back }), 0.2)
+            let q = t.plan.parts[if r.part == NO_PART { 0 } else { r.part.to_u64() }]
+            let at = t.rim_place(i)
+            let bike = drive == .Bike
+            t.rims[i].id = p.add_wheel(bxr.phys.Wheel {
+                body: t.bodies[k], at, radius: r.radius, load
+                axle: if r.role == .Wheel { q.rot.mul_vec3(math.Vec3.X) } else { math.Vec3.X }
+                travel: match r.role { .Wheel => std.f32.clamp(r.radius * 0.6, 0.03, 0.4), .Track => r.radius * 0.7, .Foot => std.f32.clamp(q.length * 0.5, 0.08, 1.5), .Pad => 0.35 }
+                spring: match r.role { .Wheel => if bike { 2.6 } else { 2.0 }, .Track => 2.2, .Foot => 1.6, .Pad => 1.1 }
+                damping: match r.role { .Foot => 0.9, .Pad => 0.5, _ => 0.6 }
+                grip: match r.role { .Pad => 0.0, .Track => 1.4, .Foot => 1.2, .Wheel => if q.power > 0.0 { q.power } else { 1.25 } }
+                side: match r.role { .Track => 0.3, .Foot => 0.8, _ => if r.free { 0.05 } else { 1.0 } }
+                mass: std.f32.max(q.weight() * 0.6, load * 0.01)
+            })
+        }
+    }
+}
+
+const NO_PART: u32 = 0xffff_ffff
+
+/// The hub in the thing's frame.
+priv fn Thing.rim_place(t: Thing, i: u64) -> math.Vec3 {
+    let r = t.rims[i]
+    match r.role {
+        .Wheel => t.plan.parts[r.part.to_u64()].pos
+        .Track => { let q = t.plan.parts[r.part.to_u64()]; q.pos.add(q.rot.mul_vec3(math.Vec3.new(0.0, r.radius - 0.5 * q.size.y, r.angle))) }
+        .Foot => { let q = t.plan.parts[r.part.to_u64()]; math.Vec3.new(q.pos.x + r.side * 0.35 * q.length, q.pos.y - 0.86 * q.length + r.radius, q.pos.z) }
+        .Pad => math.Vec3.new(r.side, r.lift, r.angle)
+    }
+}
+
+/// Lists the wheels there will be, seen and unseen.
+priv fn list_wheels(mut t: Thing, hearts: [math.Vec3]) {
+    t.rims.clear()
+    let blank = Rim { part: NO_PART, id: bxr.phys.WheelId { slot: 0, gen: 0 }, body: 0, z: 0.0, side: 1.0, radius: 0.3, steer: 0.0, free: false, role: .Wheel, lift: 0.0, turned: 0.0, spin: 0.0, angle: 0.0, grounded: false }
+    for i in 0..t.plan.parts.len() {
+        let q = t.plan.parts[i]
+        let body = t.body_of[i]
+        let heart = hearts[body.to_u64()]
+        let r = blank
+        r.part = i.to_u32()
+        r.body = body
+        r.side = if q.pos.x < heart.x - 0.02 { -1.0 } else if q.pos.x > heart.x + 0.02 { 1.0 } else { 0.0 }
+        r.z = q.pos.z - heart.z
+        match q.kind {
+            .Wheel => {
+                r.radius = q.size.x * 0.5
+                r.free = q.free
+                // Front wheels steer, unless some wheel says that it does.
+                r.steer = if q.count > 0 { q.steer } else { NO_STEER }
+                t.rims.push(r)
+            }
+            .Track => {
+                r.role = .Track
+                r.radius = q.size.y * 0.5
+                let n = std.f32.clamp(q.size.z / std.f32.max(q.size.y * 1.5, 0.4), 3.0, 5.0).to_u64()
+                for k in 0..n {
+                    // Its place along the belt, until the angle is needed for turning.
+                    r.angle = mix(-0.5, 0.5, k.to_f32() / (n - 1).to_f32()) * (q.size.z - q.size.y)
+                    r.z = q.pos.z + r.angle - heart.z
+                    t.rims.push(r)
+                }
+            }
+            .Leg => { r.role = .Foot; r.radius = std.f32.clamp(q.length * 0.12, 0.04, 0.3); r.side = if q.pos.x < heart.x { -1.0 } else { 1.0 }; t.rims.push(r) }
+            _ => {}
+        }
+    }
+    let said = false
+    for r in t.rims { if r.role == .Wheel && r.steer != NO_STEER { said = true } }
+    for i in 0..t.rims.len() {
+        if t.rims[i].role == .Wheel && t.rims[i].steer == NO_STEER {
+            let front = !said && t.rims[i].body == 0 && t.rims[i].z < 0.0 && (t.plan.drive == .Car || t.plan.drive == .Bike || t.plan.drive == .Plane)
+            t.rims[i].steer = if front { 0.6 } else { 0.0 }
+        }
+    }
+    if t.plan.drive == .Hover || (t.plan.drive == .Boat && t.rims.is_empty()) {
+        // Four soft springs of air under its corners.
+        for i in 0..4u64 {
+            let r = blank
+            r.role = .Pad
+            let half = t.plan.high.sub(t.plan.low).scale(0.5)
+            let middle = t.plan.low.add(t.plan.high).scale(0.5)
+            r.radius = 0.35
+            r.side = middle.x + half.x * (if i % 2 == 0 { -0.75 } else { 0.75 })
+            r.angle = middle.z + half.z * (if i < 2 { -0.75 } else { 0.75 })
+            r.lift = t.plan.low.y + 0.18
+            r.z = r.angle - hearts[0].z
+            t.rims.push(r)
+        }
+    }
+}
+
+const NO_STEER: f32 = 99.0
+
+priv fn Thing.put_engines(mut t: Thing, mut p: bxr.phys.Physics) {
+    t.puffs.clear()
+    t.steps.clear()
+    let main = t.bodies[0]
+    if t.plan.drive != .None {
+        t.gyro = .Some(p.add_air(bxr.phys.Air { body: main, kind: .Gyro, hz: match t.plan.drive { .Helicopter => 0.55, .Plane => 0.7, .Car => 1.3, .Tank => 0.6, .Bike => 2.0, _ => 0.8 }, damping: 1.0 }))
+    }
+    let flown = t.plan.drive == .Helicopter || t.plan.drive == .Plane || t.plan.drive == .Hover || t.plan.drive == .Fly
+    let pushers: f32 = 0.0
+    for q in t.plan.parts { if q.kind == .Jet || q.kind == .Prop || q.kind == .Rotor { pushers += 1.0 } }
+    for i in 0..t.plan.parts.len() {
+        let q = t.plan.parts[i]
+        let body = t.bodies[t.body_of[i].to_u64()]
+        // A drive does the flying itself, so that whatever was drawn can fly.
+        if flown && (q.run.is_empty() || q.kind == .Wing) { continue }
+        let weight = t.mass * 9.81
+        let most = if q.power > 0.0 { q.power } else { weight * (if q.kind == .Rotor { 2.0 } else { 1.0 }) / std.f32.max(pushers, 1.0) }
+        let kind: bxr.phys.AirKind = match q.kind { .Jet => .Jet, .Prop => .Propeller, .Rotor => .Rotor, .Wing => .Wing, _ => continue }
+        let along = if q.kind == .Rotor || q.kind == .Wing { math.Vec3.Y } else { math.Vec3.NEG_Z }
+        let id = p.add_air(bxr.phys.Air {
+            body, kind, at: q.pos, along: q.rot.mul_vec3(along), ahead: q.rot.mul_vec3(math.Vec3.NEG_Z), force: most
+            area: q.size.x * q.size.z, top: if t.plan.speed > 0.0 { t.plan.speed * 1.4 } else { 70.0 }
+        })
+        t.puffs.push(Puffer { part: i.to_u32(), id, most })
+    }
+    for i in 0..t.rims.len() { if t.rims[i].role == .Foot { t.steps.push(Stride { part: t.rims[i].part, rim: i.to_u32() }) } }
+}
+
+/// Takes everything it had out of the physics world.
+fn Thing.take_down(mut t: Thing, mut p: bxr.phys.Physics) {
+    for b in t.bodies { p.remove(b) }
+    t.bodies.clear()
+    t.ties.clear()
+    t.rims.clear()
+    t.puffs.clear()
+    t.gyro = .None
+    t.held = .None
+}
