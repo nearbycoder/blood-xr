@@ -23,9 +23,9 @@ const SUN_WIDE = 0.026;
 
 // By the numbers in shell.blood. Linear.
 const PAINTS = [
-  [0.80, 0.735, 0.645], // plaster
-  [0.60, 0.50, 0.40], // floor
-  [0.70, 0.62, 0.52], // stone
+  [0.78, 0.69, 0.57], // plaster
+  [0.21, 0.145, 0.105], // floor
+  [0.50, 0.40, 0.31], // stone
   [0.78, 0.72, 0.64], // ceiling
   [0.50, 0.085, 0.045], // engine: oxblood
   [0.80, 0.42, 0.07], // frame: ochre
@@ -34,13 +34,14 @@ const PAINTS = [
   [0.80, 0.70, 0.60], // hello
   [0.66, 0.40, 0.12], // workbench
   [0.045, 0.14, 0.11], // slicer
-  [0.85, 0.42, 0.27], // murmuration
+  [0.035, 0.055, 0.15], // murmuration
   [0.10, 0.06, 0.04], // earth
   [0.17, 0.25, 0.07], // anything that isn't a wall
+  [0.40, 0.022, 0.014], // the wall of arches
 ];
 const LEAFY = 13;
 /** Rooms are painted brighter than they would be, the way eyes adjust on walking in. */
-const INDOORS = 2.1;
+const INDOORS = 2.5;
 /** Where the court ends, across. */
 const COURT_X = 6.7;
 
@@ -380,9 +381,9 @@ function grain(tone, x, y, z) {
   const shift = (row & 1) * 0.6;
   const gx = Math.abs(fract((x + shift) / 1.2) - 0.5) * 1.2;
   const gz = Math.abs(fract(z / 0.9) - 0.5) * 0.9;
-  const joint = Math.max(gx - 0.6, gz - 0.45) > -0.012 ? 0.80 : 1;
+  const joint = Math.max(gx - 0.6, gz - 0.45) > -0.012 ? 0.62 : 1;
   const flag = hash(Math.floor((x + shift) / 1.2), row, 7) - 0.5;
-  return joint * (1 + flag * 0.10 + soft * 0.06);
+  return joint * (1 + flag * 0.34 + soft * 0.06);
 }
 
 /** Averages light with neighbours on the same surface, which hides the last of the noise. */

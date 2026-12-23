@@ -10,13 +10,19 @@ mkdirSync('dist/shots', { recursive: true });
 
 const FLAT = { width: 1280, height: 720 };
 /** Middles of the buttons along the bottom of a 1280 by 720 page. */
-const BAR = { court: [465, 682], engine: [552, 682], frame: [640, 682], workshop: [727, 682], headsets: [814, 682] };
+const BAR = { court: [465, 696], engine: [552, 696], frame: [640, 696], workshop: [727, 696], headsets: [814, 696] };
+
+/** Waits for a picture, and puts the page's app where the checks below can read it. */
+const ready = (page) => page.waitForFunction(() => {
+  window.app = document.querySelector('blood-xr').app;
+  return window.app?.frames > 30 && !app.renderer.stats.compiling;
+});
 
 /** Opens the page, and closes it however the test ends. */
 async function visit(t, options = {}) {
   const it = await open('/demos/atrium/', { viewport: FLAT, ...options });
   t.after(it.close);
-  await it.page.waitForFunction(() => window.app?.frames > 30 && !app.renderer.stats.compiling);
+  await ready(it.page);
   return it;
 }
 
@@ -85,20 +91,20 @@ test('a slider and a colour change the vase, and the browser keeps it', async (t
   const saved = () => page.evaluate(() => Object.entries(localStorage).find(([k]) => k.endsWith('vase'))?.[1]);
   assert.equal(await saved(), undefined);
   // The end of the Height slider, dragged to the far right, then the blue button.
-  await page.mouse.move(448, 401);
+  await page.mouse.move(448, 376);
   await page.waitForTimeout(60);
   await page.mouse.down();
-  await page.mouse.move(600, 401, { steps: 8 });
+  await page.mouse.move(600, 376, { steps: 8 });
   await page.waitForTimeout(80);
   await page.mouse.up();
   await page.waitForFunction(() => Object.keys(localStorage).some((k) => k.endsWith('vase')));
   assert.equal((await saved()).split(' ')[0], '100');
-  await press(page, [444, 609]);
+  await press(page, [443, 584]);
   await page.waitForTimeout(300);
   await shot(page, 'vase-after');
   assert.equal((await saved()).split(' ')[6], '3');
   await page.reload();
-  await page.waitForFunction(() => window.app?.frames > 30);
+  await ready(page);
   await press(page, BAR.workshop);
   await arrive(page, 7.9, -3.1);
   await page.waitForTimeout(600);
@@ -115,11 +121,11 @@ test('the frame room switches skipping of rooms off and on', async (t) => {
   // Things that were considered and found to be out of view. Those in skipped rooms aren't even that.
   const culled = () => page.evaluate(() => app.x.out[9]);
   const few = await culled();
-  await press(page, [1099, 524]);
+  await press(page, [1106, 525]);
   await page.waitForTimeout(300);
   await shot(page, 'no-skipping');
   assert.ok((await culled()) > few + 1000, 'the other rooms are considered too');
-  await press(page, [1099, 524]);
+  await press(page, [1106, 525]);
   await page.waitForTimeout(300);
   assert.ok((await culled()) < few + 200);
   assert.deepEqual(errors, []);
@@ -127,7 +133,7 @@ test('the frame room switches skipping of rooms off and on', async (t) => {
 
 test('pressing a small world opens it', async (t) => {
   const { page } = await visit(t);
-  const left = page.waitForRequest((r) => r.isNavigationRequest() && r.url().includes('/demos/hello/'));
+  const left = page.waitForURL('**/demos/hello/', { waitUntil: 'commit' });
   await press(page, [410, 366]);
   await left;
 });
@@ -142,7 +148,7 @@ test('a phone held upright gets the panel as a sheet, and a finger works it', as
     await touch('touchEnd');
     await page.waitForTimeout(90);
   };
-  await tap(268, 752);
+  await tap(268, 763);
   await arrive(page, 7.9, -3.1);
   await page.waitForTimeout(1500);
   await touch('touchStart', 270, 450);
@@ -234,6 +240,18 @@ test('a bare hand points at the map and pinches to go there', async (t) => {
   await arrive(page, 7.9, 3.1);
   await page.waitForTimeout(600);
   await shot(page, 'hand-there');
+  assert.deepEqual(errors, []);
+});
+
+test('a small world opens in the headset, and the session goes on', async (t) => {
+  const { page, errors } = await wear(t, 'immersive-vr');
+  // The first arch holds hello.
+  await aim(page, 'controllers.right', [0.2, 1.5, -0.3], [-4.65, 1.4, -11.95]);
+  await page.waitForTimeout(300);
+  await button(page, 'right', 'trigger');
+  await page.waitForFunction(() => location.pathname.endsWith('/demos/hello/') && document.title.startsWith('Hello'));
+  await page.waitForTimeout(500);
+  assert.ok(await page.evaluate(() => Boolean(document.querySelector('blood-xr').app.session)), 'still in the headset');
   assert.deepEqual(errors, []);
 });
 
