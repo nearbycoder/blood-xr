@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Library, namespaceOf, onceMore, withModel } from '../../tools/live/keep.mjs';
+import { createTools } from '../../tools/live/tools.mjs';
 
 const CART = { looks: { wood: { stuff: 'oak' } }, parts: { bed: { box: [1, 0.3, 2], look: 'wood', cut: { box: [0, 0, 1, 1], trim: [0.02, 'wood'] } }, wheel: { use: 'wheel', rim: 'wood', on: 'wood' } } };
 const demo = (path) => readFileSync(new URL(`../../demos/hello/${path}`, import.meta.url), 'utf8');
@@ -49,4 +50,33 @@ test('what is in the library can be begun from, and used as a part with looks of
   assert.equal(library.expand(other), other);
   for (const name of ['../x', '', 'a/b', '.x', 'x'.repeat(41)]) { assert.throws(() => library.keep(name, '', CART)); assert.equal(library.get(name), null); }
   assert.throws(() => library.keep('sports car', '', CART), /already/);
+});
+
+test('a scene is edited like the rest: after the drafts, and with the models of their library', async () => {
+  const order = [], sent = [];
+  let fails = false;
+  const bridge = {
+    on() {}, peers: [], choose: () => [{ name: 'page' }],
+    library: { expand: (o) => (o.like === 'my cart' ? { ...o, like: CART } : o) },
+    async ask(_peer, method, { request }) {
+      if (method !== 'command') throw new Error('no picture');
+      order.push(request.op ?? 'edit');
+      if (fails) return { reply: { ok: false, error: 'The world is full.' } };
+      sent.push(request);
+      return { reply: { ok: true } };
+    },
+  };
+  const { call } = createTools(bridge, { before: async () => { order.push('settled'); return () => order.push('after'); } });
+  const cart = { op: 'model', name: 'cart', position: [0, 0, -3], like: 'my cart' };
+  for (const operations of [[cart], [{ op: 'scene', preset: 'factory' }, cart]]) {
+    order.length = sent.length = 0;
+    const r = await call('world_edit', { operations });
+    assert.ok(!r.isError, r.content[0].text);
+    assert.deepEqual(order, ['settled', 'edit', 'after']);
+    assert.deepEqual(sent[0].at(-1).like, CART);
+  }
+  fails = true;
+  order.length = 0;
+  assert.ok((await call('world_edit', { operations: [{ op: 'scene', preset: 'factory' }] })).isError);
+  assert.deepEqual(order, ['settled', 'edit', 'after'], 'also when it goes wrong');
 });
