@@ -15,14 +15,14 @@ const SILENCE = 12_000;
 // Of a frame, for making models. At 90 Hz a frame has 11.
 const BUILD_MS = 3;
 const building = (reply) => reply.building || reply.results?.some((r) => r.building);
-const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'draft']);
+const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'draft', 'scene_plan']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];
 
 export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
-  #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false;
+  #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false; #talksTo = this;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
   #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
 
@@ -134,7 +134,7 @@ export class Client extends EventTarget {
   #take(m) {
     if (m.type === 'welcome') {
       this.#retry = 0;
-      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser });
+      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser, browserWindow: !!m.browser_window });
       this.#voices({ ...m, ...this.#unsaved });
       if (Object.keys(this.#unsaved).length && this.send({ type: 'voice', ...this.#unsaved })) this.#unsaved = {};
       for (const held of this.#outbox.splice(0)) this.send(held);
@@ -153,6 +153,8 @@ export class Client extends EventTarget {
       );
     }
     // For whoever else on the page talks to the server, as host/live/agent.js does.
+    else if (m.type === 'browse' && 'window' in m) this.#set({ browserWindow: m.window });
+    else if (m.type === 'browse' && 'more' in m) this.#set({ more: m.more });
     else this.#emit('message', m);
   }
 
@@ -161,6 +163,7 @@ export class Client extends EventTarget {
     if (method === 'point') return this.pointing();
     if (method === 'screenshot') return this.screenshot(params.size);
     if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app, this.#companion.panel) };
+    if (method === 'stand') return this.figures.place(params.figure, params);
     if (method === 'say') return this.#reply(params);
     if (method === 'reload') {
       const result = await this.#reloader.load(params.url);
@@ -311,12 +314,13 @@ export class Client extends EventTarget {
       this.send({ type: 'mode', mode: MODES[this.#mode] });
     }
     if (this.#mode !== 0) {
-      // On the left controller, holding Y talks and tapping it opens the panel.
+      // On the left controller, holding Y talks and tapping it opens the panel. While they point at a place for
+      // words in the browser it types there, and otherwise it is the agent who hears.
       const held = (input[abi.IN_HANDS + abi.HAND_BUTTONS] & abi.BTN_SECONDARY) !== 0;
       if (held && !this.#talkSince) this.#talkSince = now;
-      if (held && !this.#talkKey && now - this.#talkSince > HOLD) { this.#talkKey = true; this.talk(true); }
+      if (held && !this.#talkKey && now - this.#talkSince > HOLD) { this.#talkKey = true; this.#talksTo = this.browse.takesWords ? this.browse : this; this.#talksTo.talk(true); }
       if (!held && this.#talkSince) {
-        if (this.#talkKey) this.talk(false); else this.#companion.toggle();
+        if (this.#talkKey) this.#talksTo.talk(false); else this.#companion.toggle();
         this.#talkSince = 0;
         this.#talkKey = false;
       }

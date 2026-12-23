@@ -404,7 +404,7 @@ export class Bridge extends EventEmitter {
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
     peer.page = clip(m.page, 64);
     this.peers.unshift(peer);
-    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available, ...this.#voices(peer) }));
+    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available, browser_window: this.browse.window, ...this.#voices(peer) }));
     this.#apologise();
     this.emit('joined', peer);
     // It may have missed a rebuild while it was away.

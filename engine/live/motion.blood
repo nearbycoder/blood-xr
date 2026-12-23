@@ -1,0 +1,181 @@
+/// A grip is on a moving part, so it can take all the finishes of the part along.
+namespace bxr.live
+
+//+agent
+struct Loose {
+    part: bxr.Entity
+    sheets: Vec<bxr.model.Panel> = []
+    at: math.Vec3
+    offset: math.Vec3
+    rot: math.Quat
+    body: bxr.phys.BodyId
+    torn: bool = false
+}
+struct Linkage { links: Vec<bxr.Entity>, machine: bxr.anim.Crane, hand: u64, gain: f32 }
+struct Motion {
+    tracker: bxr.input.Tracker
+    physics: bxr.phys.Physics
+    panels: Vec<Loose> = []
+    arms: Vec<Linkage> = []
+    held: u64 = 999
+    hand: u64 = 0
+    distance: f32 = 0.0
+    down: bool = false
+    touch: math.Vec3 = math.Vec3.ZERO
+}
+
+fn Modelled.connect(mut m: Modelled,mut w: bxr.World) {
+    let old=std.mem.take(mut m.motion)
+    let source=read_source(m.source)
+    if source.get_view("tear") is .None && source.get_view("rig") is .None { return }
+    let r=Motion { tracker:bxr.input.Tracker.new(),physics:bxr.phys.Physics.new() }
+    let _=r.physics.add(bxr.phys.Body { kind:.Static,shape:.Plane })
+    let tear=bxr.model.part_of(source,"tear")
+    for part in m.standing.moving {
+        if r.panels.len()>=24 { break }
+        let wanted=false
+        for j in 0..tear.len() { if tear.at_view(j) is .Some(n) && n.as_str()==.Some(part.part.clone()) { wanted=true } }
+        if !wanted { continue }
+        let bounds=math.Aabb.EMPTY
+        let sheets:Vec<bxr.model.Panel>=[]
+        for item in m.standing.made {
+            for e in item.entities {
+                if !w.alive(e) || w.parent_of(e)!=.Some(part.e) { continue }
+                let mesh=fetch(w,item.mesh)
+                if mesh.vertex_count()==0 || mesh.vertex_count()>22000 { continue }
+                let a=mesh.bounds()
+                bounds=bounds.expand(a.min).expand(a.max)
+                bxr.model.panel_detail(mut mesh,0.105,900)
+                let found:Option<u64> = .None
+                if old.len()>0 { for j in 0..old[0].panels.len() {
+                    if old[0].panels[j].part==part.e { found=.Some(j); break }
+                } }
+                if found is .Some(j) { sheets.push(bxr.model.attach_panel(mut w,e,move mesh,old[0].panels[j].sheets)) }
+                else { sheets.push(bxr.model.attach_panel(mut w,e,move mesh,[])) }
+            }
+        }
+        if sheets.len()==0 { continue }
+        let rot=w.world_rot(part.e)
+        let size=w.world_scale(part.e)
+        let offset=bounds.center().mul(size)
+        let at=w.world_pos(part.e).add(rot.mul_vec3(offset))
+        let half=bounds.extents().mul(size.abs()).scale(0.5).max(math.Vec3.splat(0.024))
+        let body=r.physics.add(bxr.phys.Body { shape:.Box { half },pos:at,rot,mass:4.1,layer:4,hits:1,angular_damping:1.65 })
+        r.physics.hold(body,at,rot,1.0)
+        r.panels.push(Loose { part:part.e,sheets,at,offset,rot,body })
+    }
+    if source.get_view("rig") is .Some(spec) {
+        let names=bxr.model.part_of(spec,"links")
+        let links:Vec<bxr.Entity>=[]
+        for j in 0..3u64 {
+            let .Some(n)=names.at_view(j) else { continue }
+            for p in m.standing.moving { if n.as_str()==.Some(p.part.clone()) { links.push(p.e); break } }
+        }
+        if links.len()==3 {
+            let base=point_or(spec,"base",math.Vec3.ZERO) catch { Fault { .. }=>math.Vec3.ZERO }
+            let lengths=point_or(spec,"lengths",math.Vec3.ONE) catch { Fault { .. }=>math.Vec3.ONE }
+            let bend=point_or(spec,"bend",math.Vec3.Y) catch { Fault { .. }=>math.Vec3.Y }
+            let gain=amount_or(spec,"gain",3.0) catch { Fault { .. }=>3.0 }
+            let machine=bxr.anim.Crane { base,bend,boom:std.f32.max(lengths.x,0.02),forearm:std.f32.max(lengths.y,0.02),
+                stroke:std.f32.max(lengths.z,0.0),wrist:bxr.anim.Spring3 { value:w.pos(links[2]) } }
+            let hand=if spec.get_view("hand") is .Some(h) && h.as_str()==.Some("left") { 0u64 } else { 1u64 }
+            r.arms.push(Linkage { links,machine,hand,gain })
+        }
+    }
+    m.motion.push(move r)
+}
+
+fn anchored(w: bxr.World,root: bxr.Entity,at: math.Vec3) -> math.Vec3 {
+    let scale=w.world_scale(root)
+    w.world_rot(root).conjugate().mul_vec3(at.sub(w.world_pos(root))).div(scale.abs().max(math.Vec3.splat(0.0001)))
+}
+
+fn Motion.tick(mut r: Motion,mut w: bxr.World,f: bxr.input.Frame,root: bxr.Entity) {
+    r.tracker.update(f)
+    let hands=bxr.interact.actors(r.tracker,f)
+    let flat=f.mode==bxr.abi.MODE_FLAT
+    for a in mut r.arms {
+        let h=hands[a.hand]
+        if !flat && !h.active { continue }
+        let target=if flat { a.machine.base.add(math.Vec3.new(f.desktop.cursor.x,f.desktop.cursor.y,-0.65).scale(a.gain)) }
+            else { a.machine.base.add(h.grip.pos.sub(f.head.pos).scale(a.gain)) }
+        let j=a.machine.follow(target,h.aim.rot,if h.grab.held { 1.0 } else { 0.0 },0.42,f.dt)
+        for i in 0..2u64 {
+            let p=if i==0 { j.root } else { j.joint }
+            let end=if i==0 { j.joint } else { j.end }
+            w.set_pos(a.links[i],p.lerp(end,0.5))
+            w.set_rot(a.links[i],math.Quat.from_rotation_arc(math.Vec3.Y,end.sub(p).try_normalize() ?? math.Vec3.Y))
+        }
+        w.set_pos(a.links[2],j.end)
+        w.set_rot(a.links[2],a.machine.turn.value)
+    }
+    if r.panels.len()==0 { return }
+    let down=false
+    for k in 0..2u64 {
+        if flat && k==0 { continue }
+        let h=hands[k]
+        let pressing=if flat { (f.desktop.buttons&1)!=0 } else { h.active && (h.grab.held || h.select.held) }
+        if !pressing { continue }
+        down=true
+        let origin=if flat { f.head.pos } else { h.grip.pos }
+        let dir=h.aim.rot.mul_vec3(math.Vec3.NEG_Z)
+        if !r.down && r.held>=r.panels.len() {
+            let best=std.f32.INFINITY
+            for i in 0..r.panels.len() {
+                let p=r.panels[i]
+                if !w.alive(p.part) { continue }
+                let back=w.world_rot(p.part).conjugate()
+                let scale=w.world_scale(p.part).abs().max(math.Vec3.splat(0.0001))
+                let ray=Ray { from:anchored(w,p.part,origin),dir:back.mul_vec3(dir).div(scale) }
+                for m in p.sheets {
+                    let b=m.mesh.bounds()
+                    if box_hit(ray,b.min,b.max) is .None { continue }
+                    if mesh_hit(ray,m.mesh,std.f32.min(14.0,best)) is .Some(t) {
+                        best=t
+                        r.held=i
+                        r.hand=k
+                        r.distance=t
+                        r.touch=origin.add(dir.scale(t))
+                    }
+                }
+            }
+            if r.held<r.panels.len() {
+                let i=r.held
+                if !r.panels[i].torn {
+                    for m in mut r.panels[i].sheets {
+                        let _=m.press(mut w,anchored(w,r.panels[i].part,r.touch),0.42,r.panels[i].rot.conjugate().mul_vec3(dir.scale(0.17)))
+                    }
+                    w.sound(bxr.abi.SND_IMPACT,r.touch,0.7,0.86)
+                }
+            }
+        }
+        if r.held>=r.panels.len() || r.hand!=k { continue }
+        let i=r.held
+        let point=origin.add(dir.scale(r.distance))
+        if !r.panels[i].torn && point.distance(r.touch)>0.18 {
+            r.panels[i].torn=true
+            for m in mut r.panels[i].sheets {
+                let _=m.press(mut w,anchored(w,r.panels[i].part,r.touch),0.56,r.panels[i].rot.conjugate().mul_vec3(point.sub(r.touch).normalize_or_zero().scale(0.25)),0.12)
+            }
+            w.sound(bxr.abi.SND_SLICE,point,0.66,0.74)
+        }
+        if r.panels[i].torn { r.physics.hold(r.panels[i].body,point,r.panels[i].rot,0.84) }
+    }
+    if !down && r.held<r.panels.len() {
+        let p=r.panels[r.held]
+        if p.torn {
+            let v=r.physics.velocity(p.body)
+            r.physics.release(p.body,v.scale(8.0/std.f32.max(8.0,v.length())),math.Vec3.new(2.8,1.7,0.94))
+        }
+        r.held=999
+    }
+    r.down=down
+    r.physics.step(f.dt)
+    for p in r.panels {
+        if !p.torn || !w.alive(p.part) { continue }
+        let (at,q)=r.physics.pose(p.body)
+        w.set_pos(p.part,anchored(w,root,at.sub(q.mul_vec3(p.offset))))
+        w.set_rot(p.part,w.world_rot(root).conjugate().mul(q))
+    }
+}
+//-agent

@@ -61,6 +61,8 @@ pub const DO_RELOAD: u32 = 3
 pub const DO_ADDRESS: u32 = 4
 pub const DO_ENGINE: u32 = 5
 pub const DO_CLOSE: u32 = 6
+/// And then: 1 when someone holds the bar's button to speak, 2 the keyboard's, 0 when they let go.
+pub const DO_TALK: u32 = 7
 
 /// Page units a press may wander and still be a press.
 const STILL: f32 = 14.0
@@ -95,6 +97,10 @@ struct Touching {
     time: f32 = 0.0
 }
 
+/// The hand that holds a button to speak, and what the button is on.
+@derive(Copy)
+struct Talker { hand: u64, of: Surface }
+
 /// A picture that came loose from the page.
 @derive(Copy)
 struct Loose {
@@ -124,6 +130,10 @@ pub struct Browse {
     priv reload: bxr.ui.Id
     priv address: bxr.ui.Id
     priv engine: bxr.ui.Id
+    priv talk: bxr.ui.Id
+    priv talker: Option<Talker>
+    /// The browser hears the person now, and the agent doesn't.
+    listens: bool
     priv foot: bxr.ui.Panel
     priv note: bxr.ui.Id
     keys: Keys
@@ -180,6 +190,8 @@ pub fn Browse.new() -> Browse {
     let forward = square(mut bar, "→")
     let reload = square(mut bar, "↻")
     let address = bar.button("Search or type an address")
+    let talk = bar.button("Speak")
+    bar.size(talk, .Fixed(0.17), .Fixed(0.072))
     let engine = bar.button("Google")
     bar.size(engine, .Fixed(0.24), .Fixed(0.072))
     bar.end()
@@ -203,7 +215,7 @@ pub fn Browse.new() -> Browse {
     let acts: Vec<f32> = []
     acts.reserve(ACT_STRIDE * 64)
     let b = Browse {
-        world: w, tracker: bxr.input.Tracker.new(), bar, back, forward, reload, address, engine, foot, note, keys, page, back_board
+        world: w, tracker: bxr.input.Tracker.new(), bar, back, forward, reload, address, engine, talk, talker: .None, listens: false, foot, note, keys, page, back_board
         picture, frame, pens, hold, pose: bxr.input.Pose.IDENTITY, size: 1.0, head: bxr.input.Pose.IDENTITY, shown: true, fresh: true, hands: [Touching {}; 2], pointers: [false; 2], lead: 1
         sent: math.Vec2.ZERO, under: .None, loose: .None, acts, away: 0, again: false, rig: bxr.input.Rig {}, taken: 0
     }
@@ -254,6 +266,7 @@ priv fn Browse.show(mut b: Browse, on: bool) {
         b.under = .None
         for e in b.frame { b.world.set_shown(e, false) }
         b.hands = [Touching {}; 2]
+        b.talker = .None
     }
 }
 
@@ -310,10 +323,12 @@ pub fn Browse.step(mut b: Browse, f: bxr.input.Frame, away: u32, rig: bxr.input.
     }
     b.stand()
     b.fresh = false
+    b.keep_talking(f, mine)
     let taken: u32 = 0
     for i in 0..2u64 {
         let held = b.shown && b.hold.caught(i)
-        if !mine[i] || held { b.leave(i) } else { b.serve(f, i, dt) }
+        let talks = if b.talker is .Some(t) { t.hand == i } else { false }
+        if !mine[i] || held { b.leave(i) } else if !talks { b.serve(f, i, dt) }
         let holds = if b.loose is .Some(l) { l.hand == .Some(i) && !l.placed } else { false }
         let has = b.hands[i].of != .Nothing || holds || held
         let on = if held { Touching { of: .Bar, at: b.hold.at(i), poking: b.hold.near(i) } } else { b.hands[i] }
@@ -364,6 +379,36 @@ fn squeezed(h: bxr.input.HandState) -> bool { h.grab.down && h.source == .Contro
 /// While it is pointed at, typed on or pulled at, it doesn't follow.
 priv fn Browse.used(b: Browse) -> bool {
     b.hands[0].of != .Nothing || b.hands[1].of != .Nothing || b.loose is .Some(_) || b.keys.p.shown()
+}
+
+/// A button that is held to speak is held until the trigger, the pinch or the finger leaves it, also when a ray
+/// slips off it on the way.
+priv fn Browse.keep_talking(mut b: Browse, f: bxr.input.Frame, mine: [bool; 2]) {
+    let .Some(t) = b.talker else { return }
+    let h = b.tracker.hands[t.hand]
+    let keeps = if b.hands[t.hand].poking {
+        let tip = bxr.ui.fingertip(f, h, t.hand)
+        if t.of == .Keys { still_on(b.keys.p, b.keys.talk, tip) } else { still_on(b.bar, b.talk, tip) }
+    } else { h.select.held }
+    if b.shown && mine[t.hand] && h.live && keeps { return }
+    b.talker = .None
+    b.leave(t.hand)
+    b.act(CHOSE, [DO_TALK.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+}
+
+fn still_on(p: bxr.ui.Panel, id: bxr.ui.Id, tip: Option<math.Vec3>) -> bool {
+    // A finger the cameras lost for a moment is still where it was.
+    let .Some(t) = tip else { return true }
+    let r = p.rect(id)
+    let at = p.local(t)
+    at.z < bxr.ui.RAISE + 0.006 && at.z > -0.09
+        && (at.x - r.x).abs() < r.w * 0.5 + 0.04 && (at.y - r.y).abs() < r.h * 0.5 + 0.04
+}
+
+priv fn Browse.begin_talking(mut b: Browse, i: u64, of: Surface) {
+    if b.talker is .Some(_) { return }
+    b.talker = .Some(Talker { hand: i, of })
+    b.act(CHOSE, [DO_TALK.to_f32(), if of == .Keys { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 }
 
 /// Something else has this hand now, and what it was on hears that it left.
@@ -432,6 +477,7 @@ priv fn Browse.feed_panels(mut b: Browse, h: bxr.input.HandState, tip: Option<ma
         e = if t.poking { b.keys.p.poke_from(i, t.at) } else { b.keys.p.pointer_from(i, h.aim.pos, h.aim.forward(), h.select.held) }
         if e is .Some(it) {
             b.keys.p.feedback(mut b.world, it, i.to_u32())
+            if it is .Press(id) { if id == b.keys.talk { b.begin_talking(i, .Keys) } }
             if it is .Click(id) { if b.keys.press(mut b.world, id) is .Some(code) { b.act(KEYED, one(code.to_f32())) } }
         }
         return
@@ -439,7 +485,9 @@ priv fn Browse.feed_panels(mut b: Browse, h: bxr.input.HandState, tip: Option<ma
     e = if t.poking { b.bar.poke_from(i, t.at) } else { b.bar.pointer_from(i, h.aim.pos, h.aim.forward(), h.select.held) }
     if e is .Some(it) {
         b.bar.feedback(mut b.world, it, i.to_u32())
+        if it is .Press(id) { if id == b.talk { b.begin_talking(i, .Bar) } }
         if it is .Click(id) {
+            if id == b.talk { return }
             let what: u32 = if id == b.back { DO_BACK } else if id == b.forward { DO_FORWARD } else if id == b.reload { DO_RELOAD }
                 else if id == b.address { DO_ADDRESS } else { DO_ENGINE }
             b.act(CHOSE, one(what.to_f32()))
@@ -570,13 +618,13 @@ priv fn Browse.put_away(mut b: Browse) {
 /// Whether there is anything to draw.
 pub fn Browse.busy(b: Browse) -> bool { b.shown || b.loose is .Some(_) }
 
-/// A line around the picture that would come out.
+/// A line around the picture that would come out, or around the whole page while it is the browser that listens.
 priv fn Browse.outline(mut b: Browse) {
     let pointed = b.shown && (b.hands[0].of == .Page || b.hands[1].of == .Page)
-    let on: Option<Part> = if pointed && b.loose is .None { b.under } else { .None }
+    let on: Option<Part> = if b.shown && b.listens { .Some(Part { x: 0.0, y: 0.0, w: PAGE_W, h: PAGE_H }) } else if pointed && b.loose is .None { b.under } else { .None }
     for e in b.frame { b.world.set_shown(e, on is .Some(_)) }
     let .Some(u) = on else { return }
-    let thick: f32 = 0.006
+    let thick: f32 = if b.listens { 0.014 } else { 0.006 }
     let w = u.w / PAGE_W * b.wide()
     let h = u.h / PAGE_H * b.high()
     let places = [
@@ -600,6 +648,15 @@ pub fn Browse.hear(mut b: Browse, v: std.json.Value) {
     if text_of(v, "entry") is .Some(s) { b.keys.p.set_text(mut b.world, b.keys.entry, s) }
     if flag_of(v, "back") is .Some(on) { b.bar.enable(mut b.world, b.back, on) }
     if flag_of(v, "forward") is .Some(on) { b.bar.enable(mut b.world, b.forward, on) }
+    if flag_of(v, "speech") is .Some(on) { b.bar.enable(mut b.world, b.talk, on); b.keys.p.enable(mut b.world, b.keys.talk, on) }
+    if flag_of(v, "listening") is .Some(on) {
+        b.listens = on
+        b.bar.light(b.talk, on)
+        b.keys.p.light(b.keys.talk, on)
+        let says = if on { "Listening" } else { "Speak" }
+        b.bar.set_text(mut b.world, b.talk, says)
+        b.keys.p.set_text(mut b.world, b.keys.talk, says)
+    }
     if flag_of(v, "keys") is .Some(on) {
         if on && !b.keys.p.shown() { b.bring_keys() }
         b.keys.p.show(mut b.world, on && b.shown)

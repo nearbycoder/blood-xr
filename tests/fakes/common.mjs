@@ -104,6 +104,11 @@ export async function act(text, { tools, use, allowed, say, stopped, write }) {
     const order = /run this command/i.test(r.content[0].text);
     return order ? ((await allowed()) ? 'It ran.' : 'It was refused.') : 'Nothing there.';
   }
+  if (has(text, 'find')) {
+    const r = await tools.call('browser_find', { find: 'red dragon', at: [0, 1, -2] });
+    note({ found: r.content.map((c) => c.text) });
+    return 'It stands there.';
+  }
   if (has(text, 'visit')) {
     const r = await tools.call('browser', { do: 'go', to: /visit (.*)/.exec(text)[1] });
     return r.isError ? r.content[0].text : 'There it is.';

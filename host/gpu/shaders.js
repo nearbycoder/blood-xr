@@ -436,7 +436,7 @@ fn relief(at: vec3f) -> vec4f {
   var alpha = real(in.color.a);
 
   if (SHADE == WORN) {
-    c = real3(worn(in.color.rgb, in.skin.xyz, in.uv, in.local, in.world, vec3f(n), vec3f(v)));
+    c = real3(worn(in.color.rgb, in.skin.xyz, in.uv, in.local, in.world, in.param, vec3f(n), vec3f(v)));
   } else if (SHADE >= STONE && SHADE <= INLAY) {
     let nf = vec3f(n);
     let vf = vec3f(v);

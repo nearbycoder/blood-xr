@@ -11,6 +11,9 @@ struct Modelled {
     /// The description has changed and the meshes don't match it yet.
     due: bool
     pieces: Vec<bxr.model.Piece>
+    //+agent
+    motion: Vec<Motion> = []
+    //-agent
 }
 
 /// The build that is going on. `sheet` counts meshes already in the world.
@@ -43,8 +46,8 @@ fn read_source(text: str) -> std.json.Value {
 // ── The operation ──────────────────────────────────────────────────────────────────────────────
 
 fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step, drafting: bool = false) -> str fails { Fault } {
-    only(v, "model", ["name", "position", "rotation", "scale", "parts", "looks", "define", "change", "remove", "detail", "replace", "like"])?
-    l.finish_models(mut w)
+    only(v, "model", ["name", "position", "rotation", "scale", "parts", "looks", "define", "change", "remove", "detail", "replace", "like", "tear", "rig"])?
+    if l.building.len() > 0 { l.finish_models(mut w) }
     let name = match v.get_view("name") { .Some(n) => new_name(n)?, .None => "" }
     if name.is_empty() { fail Fault { text: "model needs a \"name\", such as \"red roadster\". The same name again adds to that model." } }
     let has = v.get_view("parts") is .Some(_) || v.get_view("change") is .Some(_) || v.get_view("remove") is .Some(_) || v.get_view("looks") is .Some(_)
@@ -185,6 +188,25 @@ fn changed(was: std.json.Value, v: std.json.Value) -> std.json.Value fails { Fau
         o.key(key)
         o.value(bxr.model.merged(a, b))
     }
+    //+agent
+    for key in ["tear","rig"] {
+        let config=bxr.model.part_of(v,key)
+        if config.is_null() { config=bxr.model.part_of(was,key) }
+        if config.is_null() || config.as_bool() is .Some(false) { continue }
+        let names=if key=="tear" { config.clone() } else { bxr.model.part_of(config,"links") }
+        if !names.is_array() || names.len()>24 || (key=="rig" && names.len()!=3) {
+            fail Fault { text:"tear takes a list of part names, rig takes links [upper, lower, end]." }
+        }
+        for i in 0..names.len() {
+            let .Some(name)=names.at_view(i) else { continue }
+            let title=words(name,key)?
+            if parts.get_view(title) is .None { continue }
+            parts=edit_part(parts,title,read_source("{\"moves\":true}"),false)?
+        }
+        o.key(key)
+        o.value(config)
+    }
+    //-agent
     o.key("parts")
     o.value(parts)
     let d = bxr.model.part_of(v, "detail")
@@ -313,7 +335,15 @@ fn Live.build_on(mut l: Live, mut w: bxr.World) -> bool {
             if !w.alive(m.standing.root) { m.due = false; continue }
             m.due = false
             let kept = std.mem.take(mut m.pieces)
-            l.building.push(Building { root: m.standing.root, job: bxr.model.Job.new(read_source(m.source), move kept), sheet: 0 })
+            let root = m.standing.root
+            let job = bxr.model.Job.new(read_source(m.source), move kept)
+            //+agent
+            if !l.effects.source.is_empty() && w.name(root) != "architecture" && w.world_rot(root).mul_vec3(math.Vec3.Y).y > 0.999 {
+                let y = std.f32.max(l.effects.entry.y, l.effects.water)
+                job.ground_y = .Some((y - w.world_pos(root).y) / std.f32.max(0.0001, w.world_scale(root).y))
+            }
+            //-agent
+            l.building.push(Building { root, job: move job, sheet: 0 })
             return false
         }
         return true
@@ -322,8 +352,31 @@ fn Live.build_on(mut l: Live, mut w: bxr.World) -> bool {
     let root = l.building[0].root
     let i = l.modelled(root) ?? { l.building.clear(); return !l.busy() }
     if !w.alive(root) { l.building.clear(); return !l.busy() }
+    //+agent
+    if l.building[0].sheet==0 && !l.effects.source.is_empty() && w.name(root)!="architecture" {
+        let b=l.building[0].job.built.bounds
+        let local=anchored(w,root,l.effects.eye)
+        let gap=local.sub(local.clamp(b.min,b.max)).length()
+        if gap<0.46 && b.extents().length()<12.0 {
+            let back=w.rot(root).mul_vec3(math.Vec3.Z.scale((local.z-b.max.z-0.82)*w.scale(root).z))
+            w.set_pos(root,w.pos(root).add(back))
+        }
+    }
+    //-agent
     let done = l.models[i].standing.show(mut w, l.building[0].job, l.building[0].sheet)
     l.building[0].sheet += 1
+    //+agent
+    if done {
+        if !l.effects.source.is_empty() {
+            for item in l.models[i].standing.made {
+                for e in item.entities {
+                    if w.material_at(w.material_of(e)).shade==bxr.abi.SHADE_WORN { w.set_param(e,if l.effects.water> -100.0 { 200.0+l.effects.water } else { 0.0 }) }
+                }
+            }
+        }
+        l.models[i].connect(mut w)
+    }
+    //-agent
     if done {
         for p in l.building[0].job.plan.problems { if !listed(l.told, p) && l.told.len() < 12 { l.told.push(p.clone()) } }
         // Only the one being worked on keeps its pieces; they are as large as the model.
@@ -331,6 +384,9 @@ fn Live.build_on(mut l: Live, mut w: bxr.World) -> bool {
         l.models[i].pieces = l.building[0].job.take_pieces()
         l.last_built = root
         l.building.clear()
+        //+agent
+        if !l.busy() && !l.effects.source.is_empty() { l.mirror(mut w) }
+        //-agent
     }
     !l.busy()
 }
