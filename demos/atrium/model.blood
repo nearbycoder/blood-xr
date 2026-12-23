@@ -1,0 +1,114 @@
+/// The building again, small: a map to press in the court, the live plan in the frame room, and the
+/// whole site on a table when the room around you is real. It draws the same meshes, so it costs
+/// instances and no memory.
+namespace atrium
+
+/// Heights are squashed, or the near walls would hide the rooms.
+const SQUASH: f32 = 0.62
+/// The middle of the building, arches included.
+const MIDDLE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.25 }
+
+pub struct Model {
+    pub pose: bxr.input.Pose
+    pub scale: f32
+    /// The room being pointed at, or `NOWHERE`.
+    pub hover: u64 = NOWHERE
+    /// The room that stays raised, or `NOWHERE`.
+    pub chosen: u64 = NOWHERE
+    pub shown: bool = true
+    priv parts: [bxr.Entity; 5]
+    priv lift: [f32; 5] = [0.0; 5]
+    priv names: Vec<bxr.ui.Text> = []
+    priv pin: bxr.Entity
+}
+
+/// A label's capital height, as a share of the model's scale.
+const NAME: f32 = 0.6
+
+pub fn Model.new(
+    mut w: bxr.World, kit: bxr.ui.Kit, shells: [bxr.MeshId; 5], light: bxr.MaterialId, pin: bxr.MeshId,
+    red: bxr.MaterialId, pose: bxr.input.Pose, scale: f32, named: bool,
+) -> Model {
+    let first = w.spawn(shells[0], light, pose.pos)
+    let parts = [first; 5]
+    for z in 1..ZONES { parts[z] = w.spawn(shells[z], light, pose.pos) }
+    let m = Model { pose, scale, parts, pin: w.spawn(pin, red, pose.pos) }
+    if named {
+        for z in 0..ZONES {
+            m.names.push(bxr.ui.Text.new(mut w, kit, zone_name(z), pose, bxr.ui.TextStyle {
+                size: NAME * scale, color: 0x3a160e, align: .Center, anchor: .Middle
+            }))
+        }
+    }
+    m
+}
+
+/// A point of the building, on the model.
+pub fn Model.at(m: Model, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(MIDDLE).scale(m.scale)
+    m.pose.point(math.Vec3.new(d.x, d.y * SQUASH, d.z))
+}
+
+pub fn Model.show(mut m: Model, mut w: bxr.World, shown: bool) {
+    if m.shown == shown { return }
+    m.shown = shown
+    for e in m.parts { w.set_shown(e, shown) }
+    for i in 0..m.names.len() { m.names[i].show(mut w, shown) }
+    w.set_shown(m.pin, shown)
+}
+
+/// The room along a ray and how far away it is.
+pub fn Model.pick(m: Model, from: math.Vec3, dir: math.Vec3) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    let near = std.f32.INFINITY
+    for z in 0..ZONES {
+        let (at, half) = m.room_box(z)
+        let shape: bxr.interact.Shape = .Box { half }
+        let d = shape.raycast(at, math.Vec3.ONE, from, dir) ?? std.f32.INFINITY
+        if d < near { near = d; best = .Some((z, d)) }
+    }
+    best
+}
+
+/// The room a fingertip is in.
+pub fn Model.touched(m: Model, tip: math.Vec3) -> Option<u64> {
+    for z in 0..ZONES {
+        let (at, half) = m.room_box(z)
+        let shape: bxr.interact.Shape = .Box { half }
+        if shape.distance(at, math.Vec3.ONE, tip) <= 0.0 { return .Some(z) }
+    }
+    .None
+}
+
+priv fn Model.room_box(m: Model, zone: u64) -> (bxr.input.Pose, math.Vec3) {
+    let b = zone_box(zone)
+    let half = b.extents().scale(m.scale * 0.5)
+    (bxr.input.Pose { pos: m.at(b.center()), rot: m.pose.rot }, math.Vec3.new(half.x, half.y * SQUASH, half.z))
+}
+
+/// Moves everything to the model's pose. `you` is where the visitor stands, for the pin; `lit` says how
+/// bright each room is, for the plan.
+pub fn Model.update(mut m: Model, mut w: bxr.World, eye: math.Vec3, you: math.Vec3, lit: [f32; 5], dt: f32) {
+    if !m.shown { return }
+    let size = math.Vec3.new(m.scale, m.scale * SQUASH, m.scale)
+    let quick = 1.0 - std.f32.exp(-dt * 14.0)
+    for z in 0..ZONES {
+        let up = z == m.hover || z == m.chosen
+        m.lift[z] = m.lift[z] + ((if up { 1.0 } else { 0.0 }) - m.lift[z]) * quick
+        let k = std.f32.clamp(lit[z] * (0.72 + 0.28 * m.lift[z]), 0.0, 1.0)
+        let raise = m.pose.rot.mul_vec3(math.Vec3.new(0.0, m.lift[z] * m.scale * 0.5, 0.0))
+        w.set_pos(m.parts[z], m.at(math.Vec3.ZERO).add(raise))
+        w.set_rot(m.parts[z], m.pose.rot)
+        w.set_scale(m.parts[z], size)
+        w.set_color(m.parts[z], bxr.rgba(k, k, k, 1.0))
+    }
+    for z in 0..m.names.len() {
+        let mid = zone_box(z).center()
+        let over = m.at(math.Vec3.new(mid.x, ROOM_H, mid.z)).add(math.Vec3.new(0.0, (0.9 + m.lift[z] * 0.7) * m.scale, 0.0))
+        m.names[z].place(mut w, bxr.input.Pose { pos: over, rot: bxr.ui.facing(over, eye) })
+        m.names[z].set_color(mut w, if m.lift[z] > 0.5 { 0xa3190f } else { 0x3a160e })
+    }
+    w.set_pos(m.pin, m.at(you))
+    w.set_rot(m.pin, m.pose.rot)
+    w.set_scale(m.pin, math.Vec3.splat(m.scale))
+}

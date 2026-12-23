@@ -1,0 +1,452 @@
+/// Builds what never moves: walls, floors, ceilings and stone furniture, one mesh for each room.
+///
+/// Every surface has its own rectangle of a light map, which `bake.mjs` paints with the light that
+/// reaches it. The meshes are then drawn unlit with that picture, so soft shadows and light bouncing
+/// off a coloured wall cost a headset nothing. After changing anything here, bake again.
+///
+/// The whole part of a vertex's `u` names the stone or paint of the surface. The map repeats, so the
+/// GPU doesn't notice, and the baker needs no second description of the building.
+namespace atrium
+
+pub const MAP_W: u32 = 1024
+pub const MAP_H: u32 = 1024
+
+/// Surfaces the baker knows. Their colours are in `bake.mjs`.
+pub const PLASTER: u32 = 0
+pub const FLOOR: u32 = 1
+pub const STONE: u32 = 2
+pub const CEILING: u32 = 3
+/// The feature wall of each room, `PAINT + zone`.
+pub const PAINT: u32 = 3
+/// The inside of each arch.
+pub const ARCH_PAINT: u32 = 8
+pub const EARTH: u32 = 12
+
+/// Texels per metre, where someone looks closely and where nobody does.
+const FINE: f32 = 31.0
+const PLAIN: f32 = 23.0
+const COARSE: f32 = 12.0
+
+/// Sides of an arch, and of round furniture.
+const BEND: u64 = 16
+const ROUND: u64 = 32
+
+/// Hands out rectangles of the light map. Surfaces ask for theirs while they are built, and `pack`
+/// places them all at the end, tallest first, which wastes the least.
+pub struct Atlas {
+    priv charts: Vec<Chart> = []
+    /// Texel lines in use, after packing.
+    pub top: u32 = 0
+}
+
+/// Clear texels between rectangles, so a small mip doesn't mix them.
+const GAP: u32 = 4
+
+/// One surface's rectangle: `w` by `h` metres, and where it went.
+@derive(Copy)
+priv struct Chart { w: f32, h: f32, wide: u32, high: u32, tone: u32, x: u32 = 0, y: u32 = 0 }
+
+/// Asks for a rectangle and returns its number.
+priv fn Atlas.chart(mut a: Atlas, w: f32, h: f32, fine: f32, tone: u32) -> u32 {
+    let wide = std.num.max((w * fine + 0.5).to_u32() + 1, 3)
+    let high = std.num.max((h * fine + 0.5).to_u32() + 1, 3)
+    a.charts.push(Chart { w, h, wide, high, tone })
+    a.charts.len().to_u32() - 1
+}
+
+/// Places every rectangle, in rows as tall as their first.
+pub fn Atlas.pack(mut a: Atlas) {
+    let left: u32 = 0
+    let row: u32 = 0
+    a.top = 0
+    let done: Vec<bool> = []
+    for _ in 0..a.charts.len() { done.push(false) }
+    for _ in 0..a.charts.len() {
+        // The tallest that still fits this row, or the tallest of all for a new one.
+        let best = pick_chart(a.charts, done, MAP_W - std.num.min(left, MAP_W))
+        if best is .None {
+            left = 0
+            a.top += row + GAP
+            row = 0
+            best = pick_chart(a.charts, done, MAP_W)
+        }
+        let .Some(i) = best else { assert false; return }
+        a.charts[i].x = left
+        a.charts[i].y = a.top
+        left += a.charts[i].wide + GAP
+        row = std.num.max(row, a.charts[i].high)
+        done[i] = true
+    }
+    a.top += row
+    assert a.top <= MAP_H
+}
+
+priv fn pick_chart(charts: [Chart], done: [bool], room: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..charts.len() {
+        if done[i] || charts[i].wide > room { continue }
+        if best is .Some(b) {
+            if charts[b].high >= charts[i].high { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// A point of a surface, in metres from its corner, on the map. The surface's edges run through the
+/// middle of its outer texels, so nothing bleeds in.
+priv fn Chart.uv(c: Chart, m: math.Vec2) -> math.Vec2 {
+    let s = c.x.to_f32() + 0.5 + m.x / c.w * (c.wide - 1).to_f32()
+    let t = c.y.to_f32() + 0.5 + m.y / c.h * (c.high - 1).to_f32()
+    math.Vec2.new(s / MAP_W.to_f32() + c.tone.to_f32(), t / MAP_H.to_f32())
+}
+
+/// An opening in a wall, measured from its lower left corner. An arch rises half its width above `y1`.
+@derive(Copy)
+struct Hole { x0: f32, x1: f32, y0: f32, y1: f32, arch: bool = false }
+
+priv fn Hole.top(h: Hole) -> f32 { if h.arch { h.y1 + (h.x1 - h.x0) * 0.5 } else { h.y1 } }
+
+/// The height of an arch at `x`.
+priv fn Hole.rise(h: Hole, x: f32) -> f32 {
+    let r = (h.x1 - h.x0) * 0.5
+    let d = x - (h.x0 + h.x1) * 0.5
+    h.y1 + std.f32.sqrt(std.f32.max(r * r - d * d, 0.0))
+}
+
+/// A mesh being built in a room's own space.
+pub struct Shell {
+    mesh: bxr.geo.Mesh
+    /// The rectangle each vertex belongs to. Until `finish`, its uv is in metres.
+    charts: Vec<u32>
+    at: bxr.input.Pose
+}
+
+priv fn Shell.new(at: bxr.input.Pose) -> Shell { Shell { mesh: bxr.geo.Mesh.new(), charts: [], at } }
+
+priv fn Shell.vertex(mut s: Shell, p: math.Vec3, n: math.Vec3, chart: u32, u: f32, v: f32) -> u32 {
+    s.charts.push(chart)
+    s.mesh.vertex(s.at.point(p), s.at.rot.mul_vec3(n), u, v)
+}
+
+/// The mesh, once its surfaces have their places on the map.
+pub fn Shell.finish(move s: Shell, a: Atlas) -> bxr.geo.Mesh {
+    for i in 0..s.charts.len() {
+        s.mesh.set_uv(i, a.charts[s.charts[i].to_u64()].uv(s.mesh.uv(i)))
+    }
+    s.mesh
+}
+
+/// A flat rectangle from corner `o` along `u` and `v`, facing `u` cross `v`, with holes in it.
+priv fn Shell.face(
+    mut s: Shell, mut a: Atlas, o: math.Vec3, u: math.Vec3, v: math.Vec3, w: f32, h: f32,
+    tone: u32, fine: f32, holes: [Hole],
+) {
+    let c = a.chart(w, h, fine, tone)
+    let n = u.cross(v)
+    let xs: Vec<f32> = [0.0, w]
+    let ys: Vec<f32> = [0.0, h]
+    for k in holes {
+        cut(mut ys, k.y0)
+        cut(mut ys, k.y1)
+        cut(mut ys, k.top())
+        for i in 0..=(if k.arch { BEND } else { 1u64 }) { cut(mut xs, bend(k, i)) }
+    }
+    for i in 0..xs.len() - 1 {
+        for j in 0..ys.len() - 1 {
+            let x0 = xs[i]
+            let x1 = xs[i + 1]
+            let lo0 = ys[j]
+            let lo1 = ys[j]
+            let mx = (x0 + x1) * 0.5
+            let my = (ys[j] + ys[j + 1]) * 0.5
+            let open = false
+            for k in holes {
+                if mx < k.x0 || mx > k.x1 || my < k.y0 || my > k.top() { continue }
+                if my < k.y1 { open = true; continue }
+                lo0 = k.rise(x0)
+                lo1 = k.rise(x1)
+            }
+            if open { continue }
+            let y1 = ys[j + 1]
+            let p = [
+                math.Vec2.new(x0, lo0), math.Vec2.new(x1, lo1), math.Vec2.new(x1, y1), math.Vec2.new(x0, y1),
+            ]
+            let id: [u32; 4] = [0; 4]
+            for q in 0..4u64 {
+                id[q] = s.vertex(o.add(u.scale(p[q].x)).add(v.scale(p[q].y)), n, c, p[q].x, p[q].y)
+            }
+            if lo1 < y1 { s.mesh.triangle(id[0], id[1], id[2]) }
+            if lo0 < y1 { s.mesh.triangle(id[0], id[2], id[3]) }
+        }
+    }
+}
+
+/// Where an arch's outline has its corners, evenly by angle.
+priv fn bend(k: Hole, i: u64) -> f32 {
+    if !k.arch { return if i == 0 { k.x0 } else { k.x1 } }
+    let r = (k.x1 - k.x0) * 0.5
+    (k.x0 + k.x1) * 0.5 - r * std.f32.cos(i.to_f32() * std.f32.PI / BEND.to_f32())
+}
+
+/// Adds a number to a sorted list, once.
+priv fn cut(mut list: Vec<f32>, x: f32) {
+    let at = list.len()
+    for i in 0..list.len() {
+        if (list[i] - x).abs() < 0.0005 { return }
+        if list[i] > x { at = i; break }
+    }
+    list.push(x)
+    let i = list.len() - 1
+    while i > at {
+        list[i] = list[i - 1]
+        i -= 1
+    }
+    list[at] = x
+}
+
+/// A curved strip along +Z from `z0` to `z1`, over the points of `line`, facing left of its travel.
+/// Its shading is smooth.
+priv fn Shell.vault(mut s: Shell, mut a: Atlas, line: [math.Vec2], z0: f32, z1: f32, tone: u32, fine: f32) {
+    let long: f32 = 0.0
+    for i in 1..line.len() { long += line[i].distance(line[i - 1]) }
+    let c = a.chart(long, z1 - z0, fine, tone)
+    let along: f32 = 0.0
+    for i in 0..line.len() {
+        if i > 0 { along += line[i].distance(line[i - 1]) }
+        let before = line[if i == 0 { 0 } else { i - 1 }]
+        let after = line[std.num.min(i + 1, line.len() - 1)]
+        let d = after.sub(before)
+        let n = math.Vec3.new(-d.y, d.x, 0.0).normalize_or_zero()
+        let p = s.vertex(line[i].extend(z0), n, c, along, 0.0)
+        let q = s.vertex(line[i].extend(z1), n, c, along, z1 - z0)
+        if i == 0 { continue }
+        s.mesh.triangle(p - 2, q, p)
+        s.mesh.triangle(p - 2, q - 2, q)
+    }
+}
+
+/// The wall at the back of an arch, in its outline. `foot` is the middle of its lower edge.
+priv fn Shell.arch_end(mut s: Shell, mut a: Atlas, foot: math.Vec3, tone: u32) {
+    let c = a.chart(ARCH_HALF * 2.0, ARCH_SPRING + ARCH_HALF, PLAIN, tone)
+    let n = math.Vec3.Z
+    let mid = s.vertex(foot.add(math.Vec3.new(0.0, ARCH_SPRING, 0.0)), n, c, ARCH_HALF, ARCH_SPRING)
+    let was = mid
+    for i in 0..=BEND + 2 {
+        let p = math.Vec2.new(ARCH_HALF, 0.0)
+        if i == BEND + 2 {
+            p.x = -ARCH_HALF
+        } else if i > 0 {
+            let (sin, cos) = std.f32.sin_cos((i - 1).to_f32() * std.f32.PI / BEND.to_f32())
+            p = math.Vec2.new(ARCH_HALF * cos, ARCH_SPRING + ARCH_HALF * sin)
+        }
+        let v = s.vertex(foot.add(p.extend(0.0)), n, c, p.x + ARCH_HALF, p.y)
+        if i > 0 { s.mesh.triangle(mid, was, v) }
+        was = v
+    }
+    s.mesh.triangle(mid, was, mid + 1)
+}
+
+/// The top and sides of a block. Its underside is never seen.
+priv fn Shell.block(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3, tone: u32, fine: f32) {
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let d = hi.sub(lo)
+    s.face(mut a, math.Vec3.new(lo.x, hi.y, hi.z), x, z.neg(), d.x, d.z, tone, fine, [])
+    s.sides(mut a, lo, hi, tone, fine)
+}
+
+priv fn Shell.sides(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3, tone: u32, fine: f32) {
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let d = hi.sub(lo)
+    s.face(mut a, math.Vec3.new(lo.x, lo.y, hi.z), x, y, d.x, d.y, tone, fine, [])
+    s.face(mut a, math.Vec3.new(hi.x, lo.y, lo.z), x.neg(), y, d.x, d.y, tone, fine, [])
+    s.face(mut a, math.Vec3.new(hi.x, lo.y, hi.z), z.neg(), y, d.z, d.y, tone, fine, [])
+    s.face(mut a, math.Vec3.new(lo.x, lo.y, lo.z), z, y, d.z, d.y, tone, fine, [])
+}
+
+/// A round block.
+priv fn Shell.drum(mut s: Shell, mut a: Atlas, foot: math.Vec3, r: f32, h: f32, tone: u32) {
+    let side = a.chart(std.f32.TAU * r, h, PLAIN, tone)
+    let top = a.chart(r * 2.0, r * 2.0, PLAIN, tone)
+    let mid = s.vertex(foot.add(math.Vec3.new(0.0, h, 0.0)), math.Vec3.Y, top, r, r)
+    for i in 0..=ROUND {
+        let turn = i.to_f32() * std.f32.TAU / ROUND.to_f32()
+        let (sin, cos) = std.f32.sin_cos(turn)
+        let n = math.Vec3.new(sin, 0.0, cos)
+        let low = foot.add(n.scale(r))
+        let high = low.add(math.Vec3.new(0.0, h, 0.0))
+        let p = s.vertex(low, n, side, turn * r, 0.0)
+        let _ = s.vertex(high, n, side, turn * r, h)
+        let _ = s.vertex(high, math.Vec3.Y, top, r + sin * r, r - cos * r)
+        if i == 0 { continue }
+        s.mesh.triangle(p - 3, p, p + 1)
+        s.mesh.triangle(p - 3, p + 1, p - 2)
+        s.mesh.triangle(mid, p - 1, p + 2)
+    }
+}
+
+/// The hole in the court's ceiling, seen from above: west, north, east and south edges.
+pub const SKY_X0: f32 = -3.6
+pub const SKY_X1: f32 = 5.0
+pub const SKY_Z0: f32 = -4.3
+pub const SKY_Z1: f32 = 3.9
+const SKY_DEEP: f32 = 0.5
+const BEAMS: u64 = 5
+/// The slot in a room's ceiling, over its far wall.
+const SLOT_HALF: f32 = 2.5
+priv fn slot_wide(zone: u64) -> f32 {
+    // The sun reaches the far walls of the western rooms. It must stay above what is written there.
+    if zone == ENGINE || zone == FRAME { 0.72 } else { 1.15 }
+}
+
+/// The court, with the doorways and the arches.
+pub fn court_shell(mut a: Atlas) -> Shell {
+    let s = Shell.new(bxr.input.Pose.IDENTITY)
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let wide = COURT_X * 2.0
+    let deep = COURT_Z * 2.0
+    s.face(mut a, math.Vec3.new(-COURT_X, 0.0, COURT_Z), x, z.neg(), wide, deep, FLOOR, FINE, [])
+    let arches: Vec<Hole> = []
+    for i in 0..ARCHES {
+        let m = arch_x(i) + COURT_X
+        arches.push(Hole { x0: m - ARCH_HALF, x1: m + ARCH_HALF, y0: 0.0, y1: ARCH_SPRING, arch: true })
+    }
+    s.face(mut a, math.Vec3.new(-COURT_X, 0.0, -COURT_Z), x, y, wide, COURT_H, PLASTER, FINE, arches)
+    s.face(mut a, math.Vec3.new(COURT_X, 0.0, COURT_Z), x.neg(), y, wide, COURT_H, PLASTER, PLAIN, [])
+    let doors = [door_hole(COURT_Z - ROOM_Z), door_hole(COURT_Z + ROOM_Z)]
+    s.face(mut a, math.Vec3.new(-COURT_X, 0.0, COURT_Z), z.neg(), y, deep, COURT_H, PLASTER, PLAIN, doors)
+    s.face(mut a, math.Vec3.new(COURT_X, 0.0, -COURT_Z), z, y, deep, COURT_H, PLASTER, PLAIN, doors)
+
+    for i in 0..ARCHES {
+        let m = arch_x(i)
+        let tone = ARCH_PAINT + i.to_u32()
+        let back = -COURT_Z - ARCH_DEEP
+        s.face(mut a, math.Vec3.new(m - ARCH_HALF, 0.0, -COURT_Z), x, z.neg(), ARCH_HALF * 2.0, ARCH_DEEP, STONE, PLAIN, [])
+        s.arch_end(mut a, math.Vec3.new(m, 0.0, back), tone)
+        let line: Vec<math.Vec2> = []
+        // Up the right side, over, and down the left, so that it faces in.
+        line.push(math.Vec2.new(m + ARCH_HALF, 0.0))
+        for k in 0..=BEND {
+            let (sin, cos) = std.f32.sin_cos(k.to_f32() * std.f32.PI / BEND.to_f32())
+            line.push(math.Vec2.new(m + ARCH_HALF * cos, ARCH_SPRING + ARCH_HALF * sin))
+        }
+        line.push(math.Vec2.new(m - ARCH_HALF, 0.0))
+        s.vault(mut a, line, back, -COURT_Z, tone, PLAIN)
+        s.drum(mut a, math.Vec3.new(m, 0.0, -COURT_Z - STAGE_BACK), 0.42, STAGE_H, STONE)
+    }
+
+    for zone in 1..ZONES {
+        s.at = room_pose(zone)
+        // From the room's face of the wall, at 0, out to the court's.
+        let near = math.Vec3.new(-DOOR_HALF, 0.0, WALL)
+        s.face(mut a, near, x, z.neg(), DOOR_HALF * 2.0, WALL, STONE, PLAIN, [])
+        s.face(mut a, near, z.neg(), y, WALL, DOOR_H, PLASTER, PLAIN, [])
+        s.face(mut a, math.Vec3.new(DOOR_HALF, 0.0, 0.0), z, y, WALL, DOOR_H, PLASTER, PLAIN, [])
+        s.face(mut a, math.Vec3.new(-DOOR_HALF, DOOR_H, 0.0), x, z, DOOR_HALF * 2.0, WALL, PLASTER, PLAIN, [])
+    }
+    s.at = bxr.input.Pose.IDENTITY
+    let f = furniture(COURT)
+    for i in 0..f.len() / 2 {
+        if i == 1 {
+            s.bed(mut a, f[2], f[3])
+        } else {
+            s.block(mut a, f[i * 2], f[i * 2 + 1], STONE, PLAIN)
+        }
+    }
+    s
+}
+
+priv fn door_hole(m: f32) -> Hole { Hole { x0: m - DOOR_HALF, x1: m + DOOR_HALF, y0: 0.0, y1: DOOR_H } }
+
+/// Where a small world stands in its arch.
+pub const STAGE_BACK: f32 = 1.35
+pub const STAGE_H: f32 = 0.78
+
+/// The bed for the tree: a rim, and earth inside it.
+priv fn Shell.bed(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3) {
+    let rim: f32 = 0.12
+    let w = hi.x - lo.x
+    let hole = Hole { x0: rim, x1: w - rim, y0: rim, y1: w - rim }
+    s.face(mut a, math.Vec3.new(lo.x, hi.y, hi.z), math.Vec3.X, math.Vec3.NEG_Z, w, w, STONE, PLAIN, [hole])
+    s.sides(mut a, lo, hi, STONE, PLAIN)
+    let at = math.Vec3.new(lo.x + rim, hi.y - 0.06, hi.z - rim)
+    s.face(mut a, at, math.Vec3.X, math.Vec3.NEG_Z, w - rim * 2.0, w - rim * 2.0, EARTH, COARSE, [])
+}
+
+/// One of the four rooms, without its ceiling.
+pub fn room_shell(mut a: Atlas, zone: u64) -> Shell {
+    let s = Shell.new(room_pose(zone))
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let wide = ROOM_HALF * 2.0
+    let paint = PAINT + zone.to_u32()
+    s.face(mut a, math.Vec3.new(-ROOM_HALF, 0.0, 0.0), x, z.neg(), wide, ROOM_DEEP, FLOOR, PLAIN, [])
+    s.face(mut a, math.Vec3.new(-ROOM_HALF, 0.0, -ROOM_DEEP), x, y, wide, ROOM_H, paint, PLAIN, [])
+    s.face(mut a, math.Vec3.new(ROOM_HALF, 0.0, 0.0), x.neg(), y, wide, ROOM_H, PLASTER, PLAIN, [door_hole(ROOM_HALF)])
+    s.face(mut a, math.Vec3.new(-ROOM_HALF, 0.0, 0.0), z.neg(), y, ROOM_DEEP, ROOM_H, PLASTER, PLAIN, [])
+    s.face(mut a, math.Vec3.new(ROOM_HALF, 0.0, -ROOM_DEEP), z, y, ROOM_DEEP, ROOM_H, PLASTER, PLAIN, [])
+    let f = furniture(zone)
+    for i in 0..f.len() / 2 {
+        if zone == WORKSHOP {
+            let mid = f[0].lerp(f[1], 0.5)
+            s.drum(mut a, math.Vec3.new(mid.x, 0.0, mid.z), (f[1].x - f[0].x) * 0.5, f[1].y, STONE)
+        } else {
+            s.block(mut a, f[i * 2], f[i * 2 + 1], STONE, PLAIN)
+        }
+    }
+    s
+}
+
+/// Every ceiling, on its own so that the model of the building can leave it off.
+pub fn roof_shell(mut a: Atlas) -> Shell {
+    let s = Shell.new(bxr.input.Pose.IDENTITY)
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let corner = math.Vec3.new(-COURT_X, COURT_H, -COURT_Z)
+    let sky = Hole { x0: SKY_X0 + COURT_X, x1: SKY_X1 + COURT_X, y0: SKY_Z0 + COURT_Z, y1: SKY_Z1 + COURT_Z }
+    s.face(mut a, corner, x, z, COURT_X * 2.0, COURT_Z * 2.0, CEILING, COARSE, [sky])
+    s.shaft(mut a, math.Vec3.new(SKY_X0, COURT_H, SKY_Z0), math.Vec3.new(SKY_X1, COURT_H + SKY_DEEP, SKY_Z1))
+    for i in 0..BEAMS {
+        let m = SKY_X0 + (SKY_X1 - SKY_X0) * (i + 1).to_f32() / (BEAMS + 1).to_f32()
+        let lo = math.Vec3.new(m - 0.07, COURT_H + 0.02, SKY_Z0)
+        let hi = math.Vec3.new(m + 0.07, COURT_H + 0.4, SKY_Z1)
+        let long = SKY_Z1 - SKY_Z0
+        s.face(mut a, lo, x, z, 0.14, long, CEILING, COARSE, [])
+        s.face(mut a, math.Vec3.new(hi.x, lo.y, hi.z), z.neg(), y, long, 0.38, CEILING, COARSE, [])
+        s.face(mut a, lo, z, y, long, 0.38, CEILING, COARSE, [])
+        // The top is never seen, but it keeps the sun out.
+        s.face(mut a, math.Vec3.new(lo.x, hi.y, hi.z), x, z.neg(), 0.14, long, CEILING, 3.0, [])
+    }
+    for zone in 1..ZONES {
+        s.at = room_pose(zone)
+        let wide = slot_wide(zone)
+        let slot = Hole { x0: ROOM_HALF - SLOT_HALF, x1: ROOM_HALF + SLOT_HALF, y0: 0.0, y1: wide }
+        let at = math.Vec3.new(-ROOM_HALF, ROOM_H, -ROOM_DEEP)
+        s.face(mut a, at, x, z, ROOM_HALF * 2.0, ROOM_DEEP, CEILING, COARSE, [slot])
+        s.shaft(
+            mut a, math.Vec3.new(-SLOT_HALF, ROOM_H, -ROOM_DEEP),
+            math.Vec3.new(SLOT_HALF, ROOM_H + 0.4, -ROOM_DEEP + wide),
+        )
+    }
+    s
+}
+
+/// The four inner sides of an opening in a ceiling.
+priv fn Shell.shaft(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3) {
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let d = hi.sub(lo)
+    s.face(mut a, lo, x, y, d.x, d.y, CEILING, COARSE, [])
+    s.face(mut a, math.Vec3.new(hi.x, lo.y, hi.z), x.neg(), y, d.x, d.y, CEILING, COARSE, [])
+    s.face(mut a, math.Vec3.new(hi.x, lo.y, lo.z), z, y, d.z, d.y, CEILING, COARSE, [])
+    s.face(mut a, math.Vec3.new(lo.x, lo.y, hi.z), z.neg(), y, d.z, d.y, CEILING, COARSE, [])
+}
