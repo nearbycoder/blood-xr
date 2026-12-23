@@ -385,6 +385,8 @@ About a second later the same thing gets sides and a back of its own, where it s
 - **What comes out badly:** a thing seen from above stands tilted, because the model takes every picture for one from straight ahead. A tree is one lump. If a wall shows between the bars of a chair, it may stay there. Nothing on it moves: for that, ask for it to be built.
 - If the shape doesn't look like the picture from the front, it isn't used.
 
+A link to a `.glb` file can be pulled out like a picture. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
+
 Measured on an Apple M5 Max that was busy with other work: from the cut-out to the whole shape took 0.6 to 1.1 s for eight pictures, once the model was running. The first after a start took 3 and 7 s. It is started as soon as the browser opens.
 
 Measured on an Apple M5 Max that was busy with other work, with an emulated Quest 3 and real searches: 0.7 to 1.1 s from asking to the first picture of the page, and 0.1 to 0.5 s from pulling to a solid thing for nine of ten pictures. The tenth took 1.7 s, because its original came slowly. A press shows on the panel 30 to 75 ms later. At most 30 pictures a second are sent, which is 6.7 MB a second while dense text scrolls, and a still page sends nothing. Open, it adds 0.03 to 0.05 ms to a frame before drawing, and closed, nothing that could be measured. None of this has been measured in a real headset.

@@ -201,7 +201,7 @@ test('the talk button writes in a field they point at, and is the agent\'s every
   assert.deepEqual(await page.evaluate(() => window.agentHeard), ['make it blue']);
 });
 
-const things = () => page.evaluate(async () => (await app.live.command({ op: 'list', name: 'pear', limit: 20 })).reply.entities.filter((e) => e.mesh.includes('figure:')));
+const things = (name = 'pear') => page.evaluate(async (n) => (await app.live.command({ op: 'list', name: n, limit: 20 })).reply.entities.filter((e) => e.mesh.includes('figure:')), name);
 const underPicture = () => until(() => page.evaluate(() => app.live.browse.under?.kind === 'picture'), 'the picture is under it');
 const extent = (e) => page.evaluate((id) => { const box = JSON.parse(app.x.command(JSON.stringify({ op: 'outline', entity: id }))); return box.half ?? box.size ?? box; }, e.id);
 
@@ -223,6 +223,26 @@ test('squeezing a picture pulls it out, and letting go stands it in the world', 
   assert.ok(site.asked.slice(loads).includes('/large.png'), 'the largest copy');
   assert.equal(bridge.browse.plucker.cutter.cuts.length, 1);
   assert.equal(await page.evaluate(async () => (await app.live.screenshot(256)).image.length > 0), true);
+});
+
+test('a model that a page links to comes as it is, in its own colours', { skip }, async () => {
+  const run = (request) => page.evaluate((r) => app.live.command(r).then((x) => x.reply), request);
+  await go('/');
+  await aim(150, 430);
+  await until(() => page.evaluate(() => app.live.browse.under?.kind === 'model'), 'the model is under it');
+  await page.evaluate(async () => {
+    headset.controllers.right.updateButtonValue('squeeze', 1);
+    await me.frames(20);
+    await me.aim('right', [0.8, 1.2, -0.8]);
+    await me.frames(30);
+    headset.controllers.right.updateButtonValue('squeeze', 0);
+  });
+  const [toy] = await until(async () => { const now = await things('model'); return now.length && await page.evaluate(() => app.live.browse.idle) ? now : null; }, 'it stands in the world');
+  assert.ok(Math.abs(toy.scale[0] - 0.8) < 0.01, `twice as wide as its 40 cm of height: ${toy.scale}`);
+  await w.shot(join(import.meta.dirname, '../../dist/shots/browser-model.png'));
+  assert.ok((await run({ op: 'undo' })).ok);
+  assert.equal((await things('model')).length, 0);
+  await aim(100, 100);
 });
 
 test('it is a thing like any other: undone, put back, painted, and there after new code', { skip }, async () => {
