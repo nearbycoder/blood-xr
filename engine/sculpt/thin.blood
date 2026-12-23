@@ -1,0 +1,242 @@
+/// Fewer triangles for nearly the same shape.
+namespace bxr.sculpt
+
+/// The sum of squared distances to a set of planes, as the ten numbers of a symmetric matrix.
+priv struct Planes { xx: f64, xy: f64, xz: f64, xw: f64, yy: f64, yz: f64, yw: f64, zz: f64, zw: f64, ww: f64 }
+
+priv fn no_planes() -> Planes { Planes { xx: 0.0, xy: 0.0, xz: 0.0, xw: 0.0, yy: 0.0, yz: 0.0, yw: 0.0, zz: 0.0, zw: 0.0, ww: 0.0 } }
+
+priv fn Planes.add(a: Planes, b: Planes) -> Planes {
+    Planes { xx: a.xx + b.xx, xy: a.xy + b.xy, xz: a.xz + b.xz, xw: a.xw + b.xw, yy: a.yy + b.yy, yz: a.yz + b.yz, yw: a.yw + b.yw, zz: a.zz + b.zz, zw: a.zw + b.zw, ww: a.ww + b.ww }
+}
+
+priv fn Planes.of(n: math.Vec3, on: math.Vec3) -> Planes {
+    let x = n.x.to_f64()
+    let y = n.y.to_f64()
+    let z = n.z.to_f64()
+    let w = -(x * on.x.to_f64() + y * on.y.to_f64() + z * on.z.to_f64())
+    Planes { xx: x * x, xy: x * y, xz: x * z, xw: x * w, yy: y * y, yz: y * z, yw: y * w, zz: z * z, zw: z * w, ww: w * w }
+}
+
+priv fn Planes.far(q: Planes, p: math.Vec3) -> f32 {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    let z = p.z.to_f64()
+    let sum = x * (q.xx * x + 2.0 * (q.xy * y + q.xz * z + q.xw)) + y * (q.yy * y + 2.0 * (q.yz * z + q.yw)) + z * (q.zz * z + 2.0 * q.zw) + q.ww
+    if sum > 0.0 { sum.to_f32() } else { 0.0 }
+}
+
+/// Where the sum is least, if there is one such place.
+priv fn Planes.least(q: Planes) -> Option<math.Vec3> {
+    let a = q.yy * q.zz - q.yz * q.yz
+    let b = q.xz * q.yz - q.xy * q.zz
+    let c = q.xy * q.yz - q.xz * q.yy
+    let det = q.xx * a + q.xy * b + q.xz * c
+    if det.abs() < 0.001 { return .None }
+    let d = q.xx * q.zz - q.xz * q.xz
+    let e = q.xy * q.xz - q.xx * q.yz
+    let f = q.xx * q.yy - q.xy * q.xy
+    let k = -1.0 / det
+    .Some(math.Vec3.new((k * (a * q.xw + b * q.yw + c * q.zw)).to_f32(), (k * (b * q.xw + d * q.yw + e * q.zw)).to_f32(), (k * (c * q.xw + e * q.yw + f * q.zw)).to_f32()))
+}
+
+priv struct Work {
+    at: Vec<math.Vec3>
+    planes: Vec<Planes>
+    tris: Vec<u32>
+    /// Which way each triangle faces.
+    face: Vec<math.Vec3>
+    /// The cost of losing each edge, three for a triangle.
+    cost: Vec<f32>
+    gone: Vec<bool>
+    /// Already changed in this round.
+    fresh: Vec<bool>
+    /// The triangles round point i are `count[i]` in `users` from `start[i]`.
+    start: Vec<u32>
+    count: Vec<u32>
+    users: Vec<u32>
+    mark: Vec<u32>
+    stamp: u32
+    left: u64
+}
+
+/// Takes edges away, the least noticed first, until at most `most` triangles are left. What is connected stays
+/// connected and what is closed stays closed, so something full of holes may keep a few more.
+pub fn Surface.thin(mut s: Surface, most: u64) {
+    if s.triangles() <= most { return }
+    let points = s.at.len()
+    let w = Work {
+        at: std.mem.take(mut s.at), planes: Vec.from_fn(points, { _ => no_planes() }), tris: std.mem.take(mut s.indices), face: [], cost: [], gone: [], fresh: [],
+        start: Vec.filled(points, 0), count: Vec.filled(points, 0), users: [], mark: Vec.filled(points, 0), stamp: 0, left: 0,
+    }
+    w.left = w.tris.len() / 3
+    for t in 0..w.left {
+        let p = w.at[w.tris[t * 3].to_u64()]
+        let n = w.at[w.tris[t * 3 + 1].to_u64()].sub(p).cross(w.at[w.tris[t * 3 + 2].to_u64()].sub(p)).normalize_or_zero()
+        w.face.push(n)
+        w.gone.push(false)
+        w.fresh.push(false)
+        let q = Planes.of(n, p)
+        for k in 0..3u64 { let i = w.tris[t * 3 + k].to_u64(); w.planes[i] = w.planes[i].add(q) }
+    }
+    w.cost = Vec.filled(w.left * 3, 0.0f32)
+    for t in 0..w.left { w.price(t) }
+    // Rounds with a rising limit do nearly as well as always finding the very cheapest edge, and need no queue.
+    let limit: f32 = 0.0005
+    for round in 0..60u64 {
+        if w.left <= most { break }
+        if round % 3 == 0 { w.gather() }
+        for t in 0..w.fresh.len() { w.fresh[t] = false }
+        w.round(limit, most)
+        limit = limit * 1.45
+    }
+    w.gather()
+    let new: Vec<u32> = Vec.filled(points, NONE)
+    let at: Vec<math.Vec3> = []
+    for i in 0..w.tris.len() {
+        let v = w.tris[i].to_u64()
+        if new[v] == NONE { new[v] = at.len().to_u32(); at.push(w.at[v]) }
+        w.tris[i] = new[v]
+    }
+    s.at = move at
+    s.indices = std.mem.take(mut w.tris)
+}
+
+/// Drops the triangles that are gone, and finds again who uses each point.
+priv fn Work.gather(mut w: Work) {
+    let to: u64 = 0
+    for t in 0..w.gone.len() {
+        if w.gone[t] { continue }
+        if to != t {
+            for k in 0..3u64 { w.tris[to * 3 + k] = w.tris[t * 3 + k]; w.cost[to * 3 + k] = w.cost[t * 3 + k] }
+            w.face[to] = w.face[t]
+        }
+        to += 1
+    }
+    w.tris.truncate(to * 3)
+    w.cost.truncate(to * 3)
+    w.face.truncate(to)
+    w.gone.truncate(to)
+    w.fresh.truncate(to)
+    for t in 0..to { w.gone[t] = false }
+    w.left = to
+    for i in 0..w.count.len() { w.count[i] = 0 }
+    for i in w.tris { w.count[i.to_u64()] += 1 }
+    let sum: u32 = 0
+    for i in 0..w.count.len() { w.start[i] = sum; sum += w.count[i]; w.count[i] = 0 }
+    w.users.truncate(0)
+    for _ in 0..w.tris.len() { w.users.push(0) }
+    for i in 0..w.tris.len() {
+        let v = w.tris[i].to_u64()
+        w.users[(w.start[v] + w.count[v]).to_u64()] = (i / 3).to_u32()
+        w.count[v] += 1
+    }
+}
+
+priv fn Work.price(mut w: Work, t: u64) {
+    for k in 0..3u64 {
+        let (cost, _) = w.meet(w.tris[t * 3 + k].to_u64(), w.tris[t * 3 + (k + 1) % 3].to_u64())
+        w.cost[t * 3 + k] = cost
+    }
+}
+
+/// What it costs to make one point of two, and where that point is best.
+priv fn Work.meet(w: Work, a: u64, b: u64) -> (f32, math.Vec3) {
+    let q = w.planes[a].add(w.planes[b])
+    let p = w.at[a]
+    let r = w.at[b]
+    let mid = p.add(r).scale(0.5)
+    if q.least() is .Some(best) {
+        // On something nearly flat the best place can be far off, and is no better than these two.
+        if best.sub(mid).length_sq() <= p.sub(r).length_sq() { return (q.far(best), best) }
+    }
+    let fp = q.far(p)
+    let fr = q.far(r)
+    let fm = q.far(mid)
+    if fm <= fp && fm <= fr { return (fm, mid) }
+    if fp <= fr { (fp, p) } else { (fr, r) }
+}
+
+priv fn Work.round(mut w: Work, limit: f32, most: u64) {
+    for t in 0..w.gone.len() {
+        if w.gone[t] || w.fresh[t] { continue }
+        for k in 0..3u64 {
+            if w.cost[t * 3 + k] > limit { continue }
+            let a = w.tris[t * 3 + k].to_u64()
+            let b = w.tris[t * 3 + (k + 1) % 3].to_u64()
+            let (cost, to) = w.meet(a, b)
+            if cost > limit || !w.apart(a, b) || w.folds(a, b, to) || w.folds(b, a, to) { continue }
+            w.join(a, b, to)
+            break
+        }
+        if w.left <= most { return }
+    }
+}
+
+/// Whether the two points share just the two neighbours across their edge. With more, joining them would pinch
+/// the surface together somewhere else.
+priv fn Work.apart(mut w: Work, a: u64, b: u64) -> bool {
+    w.stamp += 2
+    let one = w.stamp
+    for i in 0..w.count[a].to_u64() {
+        let t = w.users[w.start[a].to_u64() + i].to_u64()
+        if w.gone[t] { continue }
+        for k in 0..3u64 { w.mark[w.tris[t * 3 + k].to_u64()] = one }
+    }
+    w.mark[a] = 0
+    w.mark[b] = 0
+    let shared = 0u32
+    for i in 0..w.count[b].to_u64() {
+        let t = w.users[w.start[b].to_u64() + i].to_u64()
+        if w.gone[t] { continue }
+        for k in 0..3u64 {
+            let v = w.tris[t * 3 + k].to_u64()
+            if w.mark[v] == one { shared += 1; w.mark[v] = one + 1 }
+        }
+    }
+    shared == 2
+}
+
+/// Whether a triangle round `a` that doesn't go away would turn over, or become a sliver, with `a` at `to`.
+priv fn Work.folds(w: Work, a: u64, b: u64, to: math.Vec3) -> bool {
+    for i in 0..w.count[a].to_u64() {
+        let t = w.users[w.start[a].to_u64() + i].to_u64()
+        if w.gone[t] { continue }
+        let k: u64 = 0
+        while w.tris[t * 3 + k].to_u64() != a { k += 1 }
+        let p = w.tris[t * 3 + (k + 1) % 3].to_u64()
+        let q = w.tris[t * 3 + (k + 2) % 3].to_u64()
+        if p == b || q == b { continue }
+        let u = w.at[p].sub(to).normalize_or_zero()
+        let v = w.at[q].sub(to).normalize_or_zero()
+        if u.dot(v).abs() > 0.996 { return true }
+        if u.cross(v).normalize_or_zero().dot(w.face[t]) < 0.3 { return true }
+    }
+    false
+}
+
+/// Makes `a` of both, at `to`.
+priv fn Work.join(mut w: Work, a: u64, b: u64, to: math.Vec3) {
+    w.at[a] = to
+    w.planes[a] = w.planes[a].add(w.planes[b])
+    let from = w.users.len().to_u32()
+    for which in 0..2u64 {
+        let v = if which == 0 { a } else { b }
+        for i in 0..w.count[v].to_u64() {
+            let t = w.users[w.start[v].to_u64() + i].to_u64()
+            if w.gone[t] { continue }
+            let both = 0u32
+            for k in 0..3u64 { let c = w.tris[t * 3 + k].to_u64(); if c == a || c == b { both += 1 } }
+            if both == 2 { w.gone[t] = true; w.left -= 1; continue }
+            for k in 0..3u64 { if w.tris[t * 3 + k].to_u64() == b { w.tris[t * 3 + k] = a.to_u32() } }
+            let p = w.at[w.tris[t * 3].to_u64()]
+            w.face[t] = w.at[w.tris[t * 3 + 1].to_u64()].sub(p).cross(w.at[w.tris[t * 3 + 2].to_u64()].sub(p)).normalize_or_zero()
+            w.fresh[t] = true
+            w.users.push(t.to_u32())
+        }
+    }
+    w.start[a] = from
+    w.count[a] = w.users.len().to_u32() - from
+    w.count[b] = 0
+    for i in from.to_u64()..w.users.len() { w.price(w.users[i].to_u64()) }
+}

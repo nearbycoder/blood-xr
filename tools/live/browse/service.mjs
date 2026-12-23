@@ -6,26 +6,37 @@
 // take the agent's freedom away first: see agents/host.mjs.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { SCULPT } from '../../build.mjs';
 import { Browser, BrowserFault, ENGINES } from './browser.mjs';
 import { findChrome, profileIn } from './chrome.mjs';
 import { Finder } from './find.mjs';
 import { Plucker } from './pluck.mjs';
+import { OFFER, Shaper } from './shaper.mjs';
 
 /** A thing pointed at for this long before someone finished speaking of it is still "this". */
 const JUST_NOW = 4000;
 
 export class BrowseService {
-  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false; #home; #window; #questioned = false; #field = false; #finder; #wondered = null; #early = 0;
+  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false; #home; #window; #questioned = false; #field = false; #finder; #wondered = null; #early = 0; #shaper; #offered = false; #borrowed = null; #aside = '';
 
   /** `window` is for this run alone. Without it, what the person chose last counts, and at first there is none. */
-  constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker, window } = {}) {
+  constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker, shaper, window } = {}) {
     this.#bridge = bridge;
     this.#home = home;
     this.#window = window ?? this.#kept().window === true;
     this.available = exe !== null;
     this.#browser = new Browser({ home, exe, also, idle, find, window: () => this.#window });
-    this.#plucker = plucker ?? new Plucker(join(home, 'plucked'), home);
-    this.#finder = new Finder(this.#browser, this.#plucker, (peer, figure, how) => bridge.ask(peer, 'stand', { figure, ...how }, 20_000));
+    this.#shaper = shaper ?? (plucker || !this.available ? null : new Shaper(home, join(home, 'plucked'), {
+      allowed: this.#kept().shapes === true, code: async () => (await bridge.builder.current(SCULPT))?.bytes,
+    }));
+    this.#plucker = plucker ?? new Plucker(join(home, 'plucked'), home, { solid: this.#shaper });
+    this.#shaper?.on('state', () => { bridge.tell({ type: 'browse', shapes: this.shapes }); bridge.emit('shapes', this.shapes); });
+    this.#shaper?.on('trouble', (text) => bridge.emit('problem', { kind: 'browser', text, device: 'The browser' }));
+    this.#finder = new Finder(this.#browser, this.#plucker, async (peer, figure, how) => {
+      const stands = await bridge.ask(peer, 'stand', { figure, ...how }, 20_000);
+      this.#offer();
+      return stands;
+    });
     this.#browser.on('frame', (jpeg, n) => {
       const head = Buffer.alloc(5);
       head[0] = 1;
@@ -56,14 +67,40 @@ export class BrowseService {
 
   #kept() { try { return JSON.parse(readFileSync(join(this.#home, 'browse.json'), 'utf8')) ?? {}; } catch { return {}; } }
 
+  #keep(what) {
+    mkdirSync(this.#home, { recursive: true, mode: 0o700 });
+    const file = join(this.#home, 'browse.json'), next = `${file}.${process.pid}`;
+    writeFileSync(next, JSON.stringify({ ...this.#kept(), ...what }), { mode: 0o600 });
+    renameSync(next, file);
+  }
+
+  /** How far it is with making whole things of pictures, and what there is to agree to. */
+  get shapes() {
+    const s = this.#shaper;
+    return s && { state: s.state, part: s.part, why: s.why, ...(s.state === 'ask' ? { offer: OFFER } : {}) };
+  }
+
+  /** The person has said yes or no to the download. A yes is kept, and a no is for as long as the bridge runs. */
+  allowShapes(yes) {
+    if (!this.#shaper) return;
+    if (!yes) return this.#shaper.refuse();
+    this.#keep({ shapes: true });
+    this.#shaper.allow();
+  }
+
+  /** Once, when there is a first thing that it would be better for. */
+  #offer() {
+    if (this.#offered || this.#shaper?.state !== 'ask') return;
+    this.#offered = true;
+    this.#bridge.tell({ type: 'browse', offer: true });
+    this.#bridge.emit('shapes', { ...this.shapes, asks: true });
+  }
+
   /** With a window on the computer or without. An open one closes and comes back at the same page. */
   async choose(window) {
     if (window === this.#window) return;
     this.#window = window;
-    mkdirSync(this.#home, { recursive: true, mode: 0o700 });
-    const file = join(this.#home, 'browse.json'), next = `${file}.${process.pid}`;
-    writeFileSync(next, JSON.stringify({ ...this.#kept(), window }), { mode: 0o600 });
-    renameSync(next, file);
+    this.#keep({ window });
     this.#bridge.tell?.({ type: 'browse', window });
     if (!this.open) return;
     const { address } = this.#browser.page, peer = this.#viewer, asked = this.#asked;
@@ -205,7 +242,11 @@ export class BrowseService {
     // It may have asked already, if this was begun early.
     const wonders = new Promise((ok) => { this.#wondered = () => ok(null); if (this.#questioned) ok(null); });
     clearTimeout(this.#early);
-    const job = this.#finder.find(peer, what, this.#ways(chooser)).then((r) => { this.#left(peer); return r; });
+    const job = this.#finder.find(peer, what, this.#ways(chooser)).then((r) => { this.#left(peer); return r; }).finally(() => {
+      this.#back();
+      if (this.#aside && this.#viewer !== peer) peer.ws.send(JSON.stringify({ type: 'note', text: this.#aside }));
+      this.#aside = '';
+    });
     const done = await Promise.race([job, wonders]);
     this.#wondered = null;
     if (done) return done;
@@ -229,17 +270,31 @@ export class BrowseService {
     this.#finder.look(find, this.#ways(chooser));
     // It may never come to that.
     clearTimeout(this.#early);
-    this.#early = setTimeout(() => this.#finder.forget(), 20_000).unref();
+    this.#early = setTimeout(() => { this.#finder.forget(); this.#back(); }, 20_000).unref();
+  }
+
+  /** Back to the search engine that the last search left for a moment. */
+  #back() {
+    if (!this.#borrowed) return;
+    this.#browser.engine = this.#borrowed;
+    this.#borrowed = null;
+    this.#tell(this.#asking);
   }
 
   #ways(chooser) {
+    const first = this.#browser.engine;
     return {
       chooser, asks: () => this.#questioned,
-      other: () => {
+      // One search is one page at one search engine, and at most one more at another.
+      other: (real) => {
         const b = this.#browser, was = ENGINES[b.engine].name;
-        if (b.engine === 'wikimedia') return false;
+        if (b.engine !== first || b.engine === 'wikimedia') return false;
+        // Not finding something says nothing about the next search. Being shown nothing real does.
+        this.#borrowed = real ? b.engine : null;
         b.engine = 'wikimedia';
-        this.#tell({ ...this.#asking, note: `${was} showed nothing that fits, so this looks at ${ENGINES.wikimedia.name}.` });
+        const { name } = ENGINES[b.engine];
+        this.#aside = real ? `${was} showed nothing that fits, so this looks at ${name}.` : `${was} gives this computer no real pictures any more, so searches go to ${name} for now.`;
+        this.#tell({ ...this.#asking, note: this.#aside });
         return true;
       },
       arrived: (address) => { const { find, refuses } = ENGINES[this.#browser.engine]; return same(address, find) && !refuses?.test(address) && /[?&](q|search)=/.test(address); },
@@ -288,6 +343,9 @@ export class BrowseService {
     if (m.do === 'open') return void this.show(peer, typeof m.to === 'string' ? m.to : '').catch(oops);
     if (m.do === 'another') return void this.another(peer).catch(oops);
     if (m.do === 'window') return void this.choose(m.on === true).catch(oops);
+    if (m.do === 'shapes') return this.allowShapes(m.yes === true);
+    // They ask for it themselves. After a yes that led to nothing there is no need to ask them once more.
+    if (m.do === 'offer') return this.#shaper?.state === 'failed' ? this.allowShapes(true) : void peer.ws.send(JSON.stringify({ type: 'browse', offer: true }));
     if (m.do === 'forget') return void this.forget(peer).catch(oops);
     if (peer !== this.#viewer) return;
     if (m.do === 'shown') return void this.#browser.shown(Number(m.n));
@@ -341,7 +399,7 @@ export class BrowseService {
       const got = await this.#browser.take(x, y, thing);
       // Where in the picture they point, for one that shows several things.
       const at = got.rect && got.from === 'original' ? [(x - got.rect.x) / got.rect.w, (y - got.rect.y) / got.rect.h] : null;
-      await this.#plucker.make(id, { ...got, at, called: this.#asked, taken: Date.now() - t }, say);
+      await this.#plucker.make(id, { ...got, at, called: this.#asked, taken: Date.now() - t }, (m) => { say(m); if (m.stage === 'solid') this.#offer(); });
     } catch (e) {
       say({ error: e instanceof BrowserFault ? e.message : 'That picture could not be taken out.' });
       if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: String(e.stack ?? e), device: peer.name });

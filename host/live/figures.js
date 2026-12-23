@@ -58,6 +58,7 @@ export class Figures {
    */
   async stand(m, { pose, height }) {
     const { subject: [x, y, w, h], shape } = m;
+    height = Math.max(height, m.least ?? 0);
     const turn = pose.slice(3), size = Math.max(w * shape, h) * height;
     const [dx, dy, dz] = rotate(turn, [(x + w / 2 - 0.5) * shape * height, (0.5 - y - h / 2) * height, 0]);
     const at = [pose[0] + dx, pose[1] + dy, pose[2] + dz];
