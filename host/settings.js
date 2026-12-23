@@ -6,7 +6,7 @@ import * as abi from './abi.js';
 const KEY = 'bxr.choices';
 
 /** In the order of `CHOICE_*`. The first is whether anything about moving was chosen. */
-export const USUAL = [0, 0, 0, 1.8, 1, 1, abi.QUALITY_AUTO, 1, 1];
+export const USUAL = [0, 0, 2, 1.8, 1, 1, abi.QUALITY_AUTO, 1, 1];
 const NAMES = ['moved', 'movement', 'turning', 'walkSpeed', 'darken', 'runByHand', 'quality', 'volume', 'menuSize'];
 const LIMITS = [[0, 1], [0, 2], [0, 2], [0.3, 6], [0, 1], [0, 1], [0, 3], [0, 1], [0.6, 2]];
 const WHOLE = [true, true, true, false, true, true, true, false, false];

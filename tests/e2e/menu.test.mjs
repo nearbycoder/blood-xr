@@ -227,19 +227,19 @@ test('choices last: after a reload, in another world and on the page', async (t)
   await shot(page, 'moving');
   await page.evaluate((at) => me.ray(at), SPOTS.row(-0.078, 1));
   const kept = await choices();
-  assert.deepEqual([kept.moved, kept.movement, kept.turning, kept.darken, kept.runByHand], [1, 1, 2, 0, 1]);
+  assert.deepEqual([kept.moved, kept.movement, kept.turning, kept.darken, kept.runByHand], [1, 1, 1, 0, 1]);
   await page.goto(page.url().replace('hello', 'atrium'));
   await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
   await enter();
   const got = await page.evaluate((at) => Array.from(app.x.input.slice(at, at + 5)), abi.IN_CHOICES);
-  assert.deepEqual(got.slice(0, 3), [1, 1, 2]);
+  assert.deepEqual(got.slice(0, 3), [1, 1, 1]);
   assert.equal(got[4], 0);
   await page.evaluate(() => app.leave());
   await page.waitForFunction(() => !app.session);
   await page.getByRole('button', { name: 'Settings' }).click();
   const dialog = page.getByRole('dialog');
   assert.ok(await dialog.getByRole('group', { name: 'Moving' }).getByRole('radio', { name: 'Walk' }).isChecked());
-  assert.ok(await dialog.getByRole('group', { name: 'Turning' }).getByRole('radio', { name: 'Smooth' }).isChecked());
+  assert.ok(await dialog.getByRole('group', { name: 'Turning' }).getByRole('radio', { name: '45°' }).isChecked());
   assert.ok(!(await dialog.getByRole('checkbox', { name: 'Darken' }).isChecked()));
 });
 

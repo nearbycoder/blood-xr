@@ -42,7 +42,8 @@ p { margin: 8px 0 0; color: #dfb9ad; font-size: 15px; text-wrap: pretty; }
 @media (prefers-reduced-motion: reduce) { dialog[open] { animation: none; } }
 `;
 
-const set = (choice, name, options) => `<fieldset><legend>${name}</legend><div class="set">${options.map((label, i) => `<label><input type="radio" name="c${choice}" data-choice="${choice}" value="${i}"><span>${label}</span></label>`).join('')}</div></fieldset>`;
+/** `options` in the order of their values, or as pairs of a label and its value. */
+const set = (choice, name, options) => `<fieldset><legend>${name}</legend><div class="set">${options.map((o, i) => (Array.isArray(o) ? o : [o, i])).map(([label, value]) => `<label><input type="radio" name="c${choice}" data-choice="${choice}" value="${value}"><span>${label}</span></label>`).join('')}</div></fieldset>`;
 const tick = (choice, name) => `<label class="row"><span>${name}</span><input type="checkbox" data-choice="${choice}"></label>`;
 // An <output> inside the <label> would take the label for itself.
 const slide = (choice, name, low, high, step) => `<div class="row"><label for="c${choice}">${name}</label><output for="c${choice}" data-of="${choice}"></output><input type="range" id="c${choice}" data-choice="${choice}" min="${low}" max="${high}" step="${step}"></div>`;
@@ -53,9 +54,9 @@ const MARKUP = `
   ${set(abi.CHOICE_QUALITY, 'Picture', ['Auto', 'Smooth', 'Balanced', 'Sharp'])}
   ${slide(abi.CHOICE_VOLUME, 'Volume', 0, 1, 0.05)}
   ${set(abi.CHOICE_MOVEMENT, 'Moving in a headset', ['Both', 'Walk', 'Teleport'])}
-  ${set(abi.CHOICE_TURNING, 'Turning', ['30°', '45°', 'Smooth'])}
+  ${set(abi.CHOICE_TURNING, 'Turning', [['Smooth', 2], ['30° steps', 0], ['45° steps', 1]])}
   ${slide(abi.CHOICE_WALK_SPEED, 'Walking speed', 0.8, 4, 0.2)}
-  ${tick(abi.CHOICE_DARKEN, 'Darken the edges while moving')}
+  ${tick(abi.CHOICE_DARKEN, 'Darken the edges while walking')}
   ${tick(abi.CHOICE_RUN_BY_HAND, 'Swing your arms to run')}
   <p>These are kept on this device, for every world here. In a headset, turn your left wrist to your face to find them again.</p>
   <div class="end"><button type="button" class="reset">Start afresh</button><button class="main">Done</button></div>

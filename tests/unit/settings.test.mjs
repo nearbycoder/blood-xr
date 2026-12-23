@@ -21,14 +21,18 @@ test('choices are kept, and read again by the next page', async () => {
   settings.choose(abi.CHOICE_QUALITY, abi.QUALITY_SMOOTH);
   assert.equal(settings.values[abi.CHOICE_MOVED], 0, 'the picture has nothing to do with moving');
   settings.choose(abi.CHOICE_VOLUME, 0.35);
-  settings.choose(abi.CHOICE_TURNING, 0);
+  settings.choose(abi.CHOICE_TURNING, 2);
   assert.equal(settings.values[abi.CHOICE_MOVED], 1, 'asking for what is usual counts');
-  settings.choose(abi.CHOICE_TURNING, 0);
+  settings.choose(abi.CHOICE_TURNING, 2);
   assert.equal(told, 3);
   const next = await visit(Object.fromEntries(store));
   assert.deepEqual(next.settings.values, settings.values);
   next.settings.reset();
   assert.deepEqual([...next.settings.values], [...new Float32Array(next.USUAL)]);
+});
+
+test('turning is smooth until someone chooses otherwise', async () => {
+  assert.equal((await visit()).settings.values[abi.CHOICE_TURNING], 2);
 });
 
 test('nonsense in a choice or in storage is left out', async () => {
