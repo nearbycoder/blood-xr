@@ -130,6 +130,10 @@ export class Context {
     const total = files.reduce((n, f) => n + f.text.length, 0);
     const whole = total <= WHOLE;
     const parts = [];
+    if (/\b(factory|industrial|salvage|scrap|machin\w*|metal|worn|rust\w*|puddle\w*|hazard|crusher|hydraulic\w*)\b/i.test(text)) {
+      parts.push('Use world_edit op model for detailed parts. A look like {"stuff":"yellow paint","wear":{"chips":0.6,"grime":0.5,"rust":0.25,"scratches":0.5}} bakes edge wear in the room. Add stripes in metres, or wet and plates for floors. To build a new room use bxr.model.Factory { room: bounds }.install(mut w) with a bxr.Room for a wet floor, lamps and reflections. See docs/WORKSHOP.md for bxr.model.Panel, bxr.anim.Crane and bxr.phys.Fragments.');
+      if (name === 'crusher') parts.push('Breaker 09 has a floor at y=-0.85 and a clear lane down -Z. Keep new props to the sides.');
+    }
     const tell = (key, body, title) => {
       if (this.#code.get(key) === body) return;
       this.#code.set(key, body);

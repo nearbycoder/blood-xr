@@ -93,6 +93,9 @@ out mediump vec3 v_normal;
 #endif
 #ifdef NEEDS_UV
 out highp vec2 v_uv;
+#if SHADE == WORN
+out mediump vec3 v_light;
+#endif
 #endif
 #ifdef SURFACE
 ${SURFACE_OUT}
@@ -191,6 +194,11 @@ void main() {
   v_uv = (vec2(cell & 15, cell >> 4) + vec2(a_uv.x, 1.0 - a_uv.y)) / 16.0;
 #elif SHADE == GRID
   v_uv = world.xz / m_params.x;
+#elif SHADE == WORN
+  highp uint rgb = uint(a_uv.x);
+  vec3 light = vec3(uvec3(rgb, rgb >> 8, rgb >> 16) & 255u) / 127.5;
+  v_light = light * light;
+  v_uv = vec2(floor(a_uv.y / 256.0), mod(a_uv.y, 256.0)) / 255.0;
 #elif defined(NEEDS_UV)
   v_uv = a_uv;
 #endif
@@ -230,6 +238,9 @@ in mediump vec3 v_normal;
 #endif
 #ifdef NEEDS_UV
 in highp vec2 v_uv;
+#if SHADE == WORN
+in mediump vec3 v_light;
+#endif
 #endif
 #if SHADE == WET
 in highp vec3 v_skin;
@@ -537,7 +548,9 @@ void main() {
 #endif
 #endif
 
-#if SHADE == STONE
+#if SHADE == WORN
+  c = worn(c, v_light, v_uv, v_local, v_world, n, v);
+#elif SHADE == STONE
 #ifdef TEXTURED
   c = stone(c, unfold_light(texture(u_texture, v_uv).rgb), n, v);
 #else
@@ -709,7 +722,7 @@ void main() {
 export function normalizeKey(key) {
   const shade = shadeOf(key);
   if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
-  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN) key &= ~KEY_TWO_SIDED;
+  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN && shade !== abi.SHADE_WORN) key &= ~KEY_TWO_SIDED;
   if (shade !== abi.SHADE_LIT) key &= ~KEY_CUT;
   if (key & KEY_CUT) key &= ~KEY_TWO_SIDED;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
@@ -720,13 +733,14 @@ export function normalizeKey(key) {
 
 export function programSource(key) {
   const shade = shadeOf(key);
-  const gore = shade >= abi.SHADE_FLESH;
+  const gore = shade >= abi.SHADE_FLESH && shade <= abi.SHADE_BLOOD;
   const on = (bit) => (key & bit) !== 0;
   const multiview = on(KEY_MULTIVIEW);
   const head = ['#version 300 es'];
   if (multiview) head.push('#extension GL_OVR_multiview2 : require');
   const made = on(KEY_MADE);
   const defines = [
+    `#define WORN ${abi.SHADE_WORN}`,
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
@@ -740,7 +754,7 @@ export function programSource(key) {
   const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || shade === abi.SHADE_LIQUID || gore;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_WORN || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_TUBE)) defines.push('#define TUBE');

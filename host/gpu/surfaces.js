@@ -4,6 +4,7 @@
 export const SURFACES = /* wgsl */ `
 @group(1) @binding(3) var noise: texture_2d<f32>;
 
+const WORN = 80u;
 const STONE = 8u;
 const WATER = 9u;
 const BEAM = 10u;
@@ -26,7 +27,7 @@ fn pattern(p: vec2f) -> vec4f { return textureSample(noise, tex_sampler, p); }
 // the middle, so the ray is followed to the wall first and that place is looked up. The mip level comes
 // from how fast the direction turns, because the folds of the picture would throw off the texture unit.
 fn look(room: i32, at: vec3f, dir: vec3f, rough: f32) -> vec3f {
-  if (!TEXTURED) { return vec3f(sky(real(dir.y), real(rough))); }
+  if (!TEXTURED || textureDimensions(tex, 0).x < 2u) { return vec3f(sky(real(dir.y), real(rough))); }
   let half_size = view.rooms[room * 2 + 1].xyz;
   let p = at - view.rooms[room * 2].xyz;
   let inv = 1.0 / (dir + select(vec3f(0.0), vec3f(2e-5), abs(dir) < vec3f(1e-5)));
@@ -59,6 +60,53 @@ fn lamp(at: vec3f, n: vec3f, v: vec3f, shine: f32) -> vec2f {
 // Flattens a point of a mesh so that stripes run on unbroken from floor to wall and round a column: no
 // flat surface that people build is edge-on to it, and one read does for every side.
 fn flatten_out(p: vec3f) -> vec2f { return vec2f(p.x + 0.5 * p.y - 0.5 * p.z, 0.866 * (p.y + p.z)); }
+
+fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, normal: vec3f, v: vec3f) -> vec3f {
+  var q = flatten_out(local);
+  var broad = pattern(q * 0.54);
+  var fine = pattern(q * 4.6);
+  let axis = abs(cross(dpdx(local), dpdy(local)));
+  let st = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z)) * 0.83;
+  var grit = vec3f(0.5, 0.0, 0.5);
+  if (TEXTURED && textureDimensions(tex, 0).x > 1u) {
+    grit = textureSampleGrad(tex, tex_sampler, vec2f(0.002, 0.0) + fract(st) * vec2f(0.496, 1.0), dpdx(st) * vec2f(0.5, 1.0), dpdy(st) * vec2f(0.5, 1.0)).rgb;
+  }
+  var stain = broad.g * 0.48 + fine.g * 0.31 + grit.r * 0.21;
+  var pits = smoothstep(0.54, 0.8, stain);
+  var scar = grit.g * material.emissive.x;
+  var exposed = wear.y * (0.45 + pits);
+  var chip = smoothstep(0.68, 0.75, stain + material.params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, material.params.x * 3.0);
+  var oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + material.params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, material.params.y * 3.0);
+  var wet = smoothstep(0.52, 0.66, broad.g * 0.62 + fine.g * 0.16 + material.params.w * 0.28) * material.params.w;
+  var base = paint;
+  if (material.emissive.z > 0.0) {
+    var line = (local.x + local.y + local.z) / material.emissive.z;
+    var w = min(fwidth(line), 0.25);
+    base *= 0.045 + 0.955 * smoothstep(0.25 - w, 0.251 + w, abs(fract(line) - 0.5));
+  }
+  var joint = 0.0;
+  if (material.emissive.y > 0.0) {
+    var cell = local.xz / material.emissive.y;
+    var gap = (0.5 - abs(fract(cell) - 0.5)) * material.emissive.y;
+    var cut = 1.0 - smoothstep(vec2f(0.004), vec2f(0.009) + fwidth(local.xz), gap);
+    joint = max(cut.x, cut.y);
+  }
+  base = mix(base, vec3f(0.25, 0.26, 0.27), chip);
+  base = mix(base, vec3f(0.21, 0.047, 0.012) * (0.3 + fine.g), oxide);
+  base *= (0.63 + 0.7 * grit.r) * (1.0 - material.params.z * (0.9 * pits + 0.36 * (1.0 - wear.x)));
+  var rough = clamp(material.roughness + 0.32 * (stain - 0.5) + oxide * 0.27 - wet * 0.51 - scar * 0.3, 0.09, 0.95);
+  var bump = (fine.ba - 0.5) * (0.05 + rough * 0.16) + (grit.rb - 0.5) * (0.04 + oxide * 0.13) + (broad.ba - 0.5) * 0.035;
+  var n = normalize(normal + vec3f(bump.x, bump.y, bump.x - bump.y));
+  var r = reflect(-v, n);
+  var mirror = look(0, at, r, rough);
+  var rim = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+  var metal = max(chip, material.metallic) * (1.0 - oxide);
+  var shine = (0.034 + 0.32 * wet + metal * 0.27 + rim * rim * rim * 0.47) * (1.0 - rough * 0.86);
+  var spot = lamp(at, n, v, 48.0);
+  var diffuse = base * (irradiance + view.lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
+  var spec = (mirror + view.lamp_color.rgb * spot.x) * shine;
+  return (diffuse + spec) * (0.14 + 0.86 * wear.x * wear.x) * (1.0 - 0.91 * joint);
+}
 
 fn stone(tint: vec3f, light: vec3f, at: vec3f, world: vec3f, param: f32, n: vec3f, v: vec3f) -> vec3f {
   let rough = material.roughness;
