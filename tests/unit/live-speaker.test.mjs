@@ -202,8 +202,8 @@ test('the agent changes the voice in one call, and it stays changed', { skip: wi
   assert.deepEqual([now.voice, now.pace, now.aloud], ['scarlet', 1, true]);
   assert.equal((await voice({ voice: 'Marrow', say: 'Is this deep enough?' })).voice, 'marrow');
   await until(() => one.last('ask'), 'the words');
-  assert.deepEqual(one.last('ask').params, { text: 'Is this deep enough?', speak: true });
-  assert.equal(one.last('voice').voice, 'marrow');
+  assert.deepEqual(one.last('ask').params, { text: 'Is this deep enough?' });
+  assert.deepEqual([one.last('voice').voice, one.last('voice').hear], ['marrow', true]);
   assert.ok(one.sent.findIndex((m) => m.type === 'voice') < one.sent.findIndex((m) => m.type === 'ask'), 'the voice first, then the words');
   await until(() => two.last('voice')?.voice === 'marrow', 'the other page of the same headset');
   assert.equal(other.last('voice'), undefined, 'another headset keeps its own');
@@ -247,6 +247,8 @@ test('words are made before the page asks for them, once, and only if they will 
   // One that nobody asks for makes room for later ones.
   for (let i = 0; i < 5; i++) bridge.speakSoon(peer, { text: `This is number ${i}, and it takes a while to say.` });
   await until(() => fakes.log.some((l) => l.got?.stop), 'the oldest to stop');
+  await createTools(bridge).call('world_edit', { operations: [{ op: 'set', entity: 'cube', grow: 2 }], say: 'It is bigger now.' });
+  assert.equal(made().filter((m) => m === 'It is bigger now.').length, 1, 'with the edit, and once');
   bridge.prefer(peer, { muted: true });
   const n = made().length;
   bridge.speakSoon(peer, { text: 'Hush.' });

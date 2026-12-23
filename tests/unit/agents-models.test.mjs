@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Host } from '../../tools/live/agents/host.mjs';
-import { askingWish, findModel, modelWish } from '../../tools/live/agents/models.mjs';
+import { findModel } from '../../tools/live/agents/models.mjs';
 import { fakeBridge, install } from '../fakes/kit.mjs';
 
 const WAYS = {
@@ -97,22 +97,21 @@ test('a chosen model that is gone gives way to the app\'s own choice', async (t)
   }
 });
 
-test('asked and changed by speaking, without a turn', async (t) => {
-  const { bridge, fakes } = await start(t, 'claude');
-  assert.equal(await bridge.say('What model are you using?'), 'Claude Code is using Opus 9.');
-  assert.equal(await bridge.say('Switch to Haiku.'), 'This is Haiku 9 now.');
-  assert.equal(await bridge.say('Use opus eight, please'), 'This is Opus 8 now.');
-  assert.equal(await bridge.say('Set effort to high'), 'Opus 8 now thinks with high effort.');
-  assert.equal(fakes.log.some((l) => JSON.stringify(l.got ?? '').includes('The person')), false);
+test('the agent changes its model when it is asked to, and answers for what it is', async (t) => {
+  const { bridge, host } = await start(t, 'claude');
+  const now = JSON.parse(await bridge.say('Which model are you?'));
+  assert.equal(now.model, 'Opus 9');
+  assert.equal(now.asks_first, true);
+  assert.equal(JSON.parse(await bridge.say('Please switch to Haiku.')).model, 'Haiku 9');
+  assert.equal(host.state.model, 'Haiku 9');
+  assert.match(await bridge.say('Switch to neon'), /There is no model "neon"\. There are: .*Haiku 9/);
+  assert.equal(await bridge.say('hello'), 'Hello there.', 'the next turn is with the new one');
 });
 
-test('only what is plainly about the model is taken for that', () => {
+test('a model is found by the name people say', () => {
   const list = [['a', 'Gemini Neon'], ['b', 'Claude Sonnet 5.6'], ['c', 'GPT-6.3 Astra'], ['d', 'Big Pickle'], ['e', 'GPT-6.2 Astra']].map(([id, name]) => ({ id, name, efforts: ['low', 'high'] }));
-  const wish = (text) => modelWish(text, { models: list, model: 'a' });
-  for (const [text, model] of [['switch to Gemini Neon', 'a'], ['use the neon model', 'a'], ['change the model to sonnet', 'b'], ['Use GPT six point three Astra.', 'c'], ['use the big pickle model', 'd'], ['please switch to Claude Sonnet 5.6', 'b']]) assert.deepEqual(wish(text), { model }, text);
-  assert.deepEqual(wish('use high effort'), { effort: 'high' });
-  for (const text of ['use neon', 'use gold', 'make it neon', 'change the world to a sonnet', 'set the light to high', 'switch to night', 'use a bigger model of the heart', 'go to the big pickle', 'what model is that car', 'set it to 5', '']) assert.equal(wish(text), null, text);
-  assert.equal(findModel(list, 'gpt astra').id, 'c', 'the first of its kind');
+  for (const [words, id] of [['Gemini Neon', 'a'], ['neon', 'a'], ['sonnet', 'b'], ['GPT six point three Astra', 'c'], ['big pickle', 'd'], ['Claude Sonnet 5.6', 'b'], ['gpt astra', 'c']]) assert.equal(findModel(list, words)?.id, id, words);
+  for (const words of ['gold', 'a bigger one', '']) assert.equal(findModel(list, words), null, words);
 });
 
 test('everything is approved only once the person says so, and that is remembered', async (t) => {
@@ -136,17 +135,12 @@ test('everything is approved only once the person says so, and that is remembere
 
   const again = await start(t, 'codex', { fakes });
   assert.equal(await again.bridge.say('shell'), 'It ran.');
-  assert.match(await again.bridge.say('Ask me first.'), /ask you first/);
+  // The agent can only turn this on. A world that talked it into turning it off would have everything.
+  assert.equal(JSON.parse(await again.bridge.say('Ask me first.')).asks_first, true);
   const asked = again.bridge.until((m) => m.type === 'agent_request');
   const refused = again.bridge.say('shell');
   again.host.answer((await asked).id, false);
   assert.equal(await refused, 'It was refused.');
   // No app is ever started with its own questions off.
   assert.equal(fakes.log.some((l) => l.args?.some((a) => /^--.*(bypass|skip|yolo)/i.test(a)) || l.got?.params?.approvalPolicy === 'never'), false);
-});
-
-test('which words turn questions off and on', () => {
-  for (const text of ['Approve everything.', 'auto approve', 'auto-approve everything', 'stop asking', "Don't ask again", 'please stop asking me for permission']) assert.equal(askingWish(text), false, text);
-  for (const text of ['Ask me first', 'ask for permission', 'start asking me first']) assert.equal(askingWish(text), true, text);
-  for (const text of ['approve', 'yes', 'stop', 'ask the statue first', 'approve everything on the list']) assert.equal(askingWish(text), null, text);
 });

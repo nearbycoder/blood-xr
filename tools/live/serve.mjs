@@ -62,7 +62,7 @@ export async function serveLive(argv) {
   let pending = null;
   if (asked.agent || own) {
     const host = bridge.host = new Host(bridge, { apps: own ? [own] : APPS, model: asked.model, effort: asked.effort, allowAll: asked.allowAll });
-    const warn = () => say(host.state.asks ? 'It asks before it runs a command or changes a file outside the tools for the world.' : 'It does NOT ask first: whoever is paired can have it run commands and change files on this computer. Say "ask me first" in the world to change that.');
+    const warn = () => say(host.state.asks ? 'It asks before it runs a command or changes a file outside the tools for the world.' : 'It does NOT ask first: whoever is paired can have it run commands and change files on this computer. The agent\'s panel in the world can change that.');
     if (!host.state.asks) warn();
     host.on('asking', warn);
     host.on('allowed', (r) => say(`${r.name}, without asking: ${r.title}${r.text ? `\n${r.text}` : ''}`));

@@ -252,9 +252,9 @@ export class Bridge extends EventEmitter {
   /** What a page needs to know: the voices there are, and what its device chose. */
   #voices(peer) { return { voices: this.voice.chooses ? LIST : [], ...this.#choices.of(peer.device.id) }; }
 
-  #choose(peer, change) {
+  #choose(peer, change, hear = false) {
     this.#choices.set(peer.device.id, change);
-    for (const p of this.peers) if (p.device.id === peer.device.id) p.ws.send(JSON.stringify({ type: 'voice', ...this.#voices(p) }));
+    for (const p of this.peers) if (p.device.id === peer.device.id) p.ws.send(JSON.stringify({ type: 'voice', ...this.#voices(p), ...(hear && p === peer ? { hear } : {}) }));
   }
 
   #voicesChanged() {
@@ -274,7 +274,9 @@ export class Bridge extends EventEmitter {
 
   /** The voice, speed and `muted` of a page's device, changed by what is given of them. */
   prefer(peer, change = {}) {
-    if (Object.keys(change).length) this.#choose(peer, change);
+    // Whoever asks for another voice wants to hear it, also when they typed.
+    if (change.voice) peer.spoke = true;
+    if (Object.keys(change).length) this.#choose(peer, change, !!change.voice);
     return this.#choices.of(peer.device.id);
   }
 
@@ -285,7 +287,7 @@ export class Bridge extends EventEmitter {
   speakSoon(peer, { text, speak } = {}) {
     const { voice, speed, muted } = this.#choices.of(peer.device.id);
     const flat = peer.mode === 'flat';
-    if (!text?.trim() || muted || !(speak ?? (peer.spoke || !flat))) return;
+    if (!/[^\s.]/.test(text ?? '') || muted || !(speak ?? (peer.spoke || !flat))) return;
     this.voice.speakSoon(peer.device.id, forEar(text, flat ? 'page' : 'panel'), { voice, speed, language: peer.language });
   }
 
@@ -499,13 +501,16 @@ export class Bridge extends EventEmitter {
   }
 
   async #push(peer, id) {
-    if (peer.build === id) return { ok: true, note: 'Already running this code.' };
     const before = this.#pushes.get(peer) ?? Promise.resolve();
-    const run = before.catch(() => {}).then(() => this.ask(peer, 'reload', { build: id, url: `/dist/${peer.experience}.wasm?build=${id}` }, 30_000));
+    const run = before.catch(() => {}).then(async () => {
+      // Asked only now: a save the system reports twice makes the same code twice, close together.
+      if (peer.build === id) return { ok: true, note: 'Already running this code.' };
+      const result = await this.ask(peer, 'reload', { build: id, url: `/dist/${peer.experience}.wasm?build=${id}` }, 30_000);
+      if (result?.ok) peer.build = id;
+      return result;
+    });
     this.#pushes.set(peer, run);
-    const result = await run;
-    if (result?.ok) peer.build = id;
-    return result;
+    return run;
   }
 }
 

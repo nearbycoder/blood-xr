@@ -40,8 +40,6 @@ It prints an address such as `https://192.168.1.20:8443` and a six-digit code. `
 
 **5. Enter VR and talk.** Hold **Y** on the left controller while you speak. "Put a hat on this one" works, because the agent gets what you point at along with your words.
 
-**Plain wishes are done at once**, in the page and without the agent: "make this wall blue", "a bit bigger", "move that up", "delete this", "undo". They are about what you point at, and take effect in the next frame. Only a sentence that is understood to its last word counts, so "make this glow when I touch it" still goes to the agent, which also hears what you did yourself.
-
 Your computer's firewall may ask whether Node may accept connections. It has to.
 
 Without `--agent`, the same command is a plain server for a headset: every file you save appears in it. Without `--wifi`, it prints a link that works on this computer only.
@@ -94,7 +92,7 @@ The page and the panel show which model answers. The names come from the app its
 
 - **On the page:** the two menus under the agent's name.
 - **In the headset:** open the panel, then **Commands**, then **Model...**
-- **By speaking:** "What model are you using?", "Switch to Sonnet", "Set effort to low". These are answered at once and cost no turn. A name that could be about the world, such as "use neon", goes to the agent unless you say "model".
+- **By asking the agent:** "What model are you?", "Switch to Sonnet", "Think less". The next thing you say goes to the new one.
 - **When starting the server:** `--agent-model` and `--agent-effort`, by the app's own names, for the app you name there.
 
 The conversation goes on with the new model, and a turn that is running ends with the old one. The choice is kept by app in `~/.blood-xr/live/models.json`, and the app's own settings are left alone. With Claude Code, `opus`, `sonnet`, `haiku` and `fable` mean the newest of each. A lower effort answers sooner.
@@ -114,9 +112,32 @@ The app is opened as soon as you choose it, and asks nothing of a model until yo
 
 After those runs, OpenCode and Claude Code were given fewer tools. That was checked with the real apps and a stand-in for the model. Windows has not been tried.
 
+### How it is kept quick
+
+Everything you say goes to the agent, and there are no fixed sentences besides "stop" and "new conversation". What takes time is each question the agent has to ask before it can act, so it gets the answers along with your words:
+
+- **What you point at,** with its size, its material and how many others share it.
+- **What is in the world,** and the experience's own tools. Told once, and again after a new build.
+- **The code.** A small world's code is sent whole. Of a bigger one it gets a map of every file, and the few functions whose words are most like yours. Sent again only when it has changed.
+
+It is asked to do what it can in one call, and to give its answer with that call, so you hear the answer the moment the change has worked. `tools/live/context.mjs` gathers all this, in a few milliseconds.
+
+`node tools/live/time-agent.mjs` measures it with your own app and plan. In `demos/hello`, on an M5 Max that was busy with other work, on 23 December 2026, one run each, in seconds from the end of the sentence until the change was there and the answer began:
+
+| | Opus 5.6 before | Opus 5.6 | Sonnet 5.6, low effort |
+| --- | --- | --- | --- |
+| "Make this cube blue" | 1.8, answer 3.3 | 2.1 | 1.7 |
+| "Make this floor dark green" | 1.7, answer 3.3 | 1.9 | 1.1 |
+| "Put a little top hat on this one" | 6.9, answer 9.0 | 6.5 | 5.9 |
+| "Make the ring turn faster" | 3.6, answer 5.7 | 1.9 | 1.2 |
+| "Make it night" | 2.3, answer 4.1 | 2.9 | 1.7 |
+| "Make all the cubes bob up and down" (new code) | answer 19.5 | 14.5 | 15.9 |
+
+Turning a short spoken sentence into words took 0.2 seconds more, on the same computer.
+
 ### While it works
 
-- What it does on the way shows in the transcript, and its last words are read to you. If it has none, it is silent.
+- What it does on the way shows in the transcript, and its last words are read to you.
 - **Stop** ends the turn. So does saying "stop".
 - What you say during a turn waits for it, up to ten things.
 - The conversation goes on after a restart. Say "new conversation" for a fresh one. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
@@ -128,7 +149,7 @@ It runs in the project folder, with its own permission questions on. Blood XR ne
 
 - **Allowed:** the tools in the next section, which includes editing the experience's own `.blood` files.
 - **Asked each time:** what the app asks about, such as commands, other files and the internet, and changes to files that run in the page, such as `index.html`. You see the real text. A yes is for that one request.
-- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, say "approve everything", or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. It is off until you turn it on, and is remembered on this computer. "Ask me first" turns it off again. The app itself still runs with its questions on; Blood XR answers them.
+- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. It is off until you turn it on, and is remembered on this computer. Asking the agent to ask you first turns it off again. The agent can't turn it on, because words in a world could have talked it into that. The app itself still runs with its questions on; Blood XR answers them.
 - **Refusing** is also what happens when you close the panel, don't answer for 5 minutes, or lose the connection on the page you spoke from. The app is told no.
 
 What an app does without asking is up to its makers, and differs. Codex can read files anywhere on the computer without a question, in a sandbox that can't write or use the internet. The others read at least the project freely. Your own settings for an app count too: rules there that allow something can mean it doesn't ask. For Claude Code and OpenCode, Blood XR adds rules for the session that ask again.
@@ -183,6 +204,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `frame_stats` | Frame times, what is drawn, and recent errors |
 | `voice` | Another [voice](#the-voices) for its answers, a faster or slower one, or none |
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
+| `agent_settings` | Its own model and effort, and asking you first, for an agent that Blood XR starts |
 
 Edits are instant, and a group of them is one undo step. They last until the page closes. To keep a change, the agent writes it into the source.
 

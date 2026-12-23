@@ -278,9 +278,9 @@ test('it rides with the player, and outlives a rebuild and code that keeps stopp
   await tapY();
   const from = await page.evaluate(() => me.panel());
   // The player is moved and turned in the new code. In the room, the panel stays where it was.
-  const built = await agent.call('source_write', { path: 'game.blood', rebuild: true,
+  const built = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{
     find: '    Game { ring, hand, spin: 1.0, turned: 0.0 }',
-    replace: '    w.rig.pos = math.Vec3.new(0.4, 0.2, 0.5)\n    w.rig.yaw = 0.6\n    Game { ring, hand, spin: 1.0, turned: 0.0 }' });
+    replace: '    w.rig.pos = math.Vec3.new(0.4, 0.2, 0.5)\n    w.rig.yaw = 0.6\n    Game { ring, hand, spin: 1.0, turned: 0.0 }' }] });
   assert.ok(!built.error, built.text);
   await page.evaluate(() => me.frames(10));
   const rig = { pos: [0.4, 0.2, 0.5], yaw: 0.6 };
@@ -288,14 +288,14 @@ test('it rides with the player, and outlives a rebuild and code that keeps stopp
   assert.ok(Math.hypot(...now.map((v, i) => v - from.pos[i])) < 0.02, `${now} is not ${from.pos}`);
   await shot('moved');
 
-  const broken = await agent.call('source_write', { path: 'game.blood', rebuild: true, find: 'g.turned += f.dt * g.spin', replace: 'g.turned = = 1.0' });
+  const broken = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{ find: 'g.turned += f.dt * g.spin', replace: 'g.turned = = 1.0' }] });
   assert.ok(broken.error);
   await page.evaluate(() => me.frames(10));
   await shot('build-error');
 
   // From a moment on, every frame traps, so starting again doesn't help.
   const when = await page.evaluate(() => performance.now() / 1000 + 9);
-  const bad = await agent.call('source_write', { path: 'game.blood', rebuild: true, find: 'g.turned = = 1.0', replace: `g.turned += f.dt * g.spin\n    assert f.time < ${when.toFixed(1)}` });
+  const bad = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{ find: 'g.turned = = 1.0', replace: `g.turned += f.dt * g.spin\n    assert f.time < ${when.toFixed(1)}` }] });
   assert.ok(!bad.error, bad.text);
   await page.waitForFunction(() => app.live.state.stopped, null, { timeout: 20_000 });
   await page.evaluate(async () => { headset.position.set(0.1, 1.6, 0); await new Promise((r) => setTimeout(r, 300)); });
@@ -305,7 +305,7 @@ test('it rides with the player, and outlives a rebuild and code that keeps stopp
   await page.waitForFunction(() => app.live.state.talking);
   await page.evaluate(() => { speech.on.say('it stopped, please fix it'); headset.controllers.right.updateButtonValue('trigger', 0); });
   assert.equal((await agent.call('wait_for_user', { timeout_seconds: 10 })).data.text, 'it stopped, please fix it');
-  const fixed = await agent.call('source_write', { path: 'game.blood', rebuild: true, find: `assert f.time < ${when.toFixed(1)}`, replace: '' });
+  const fixed = await agent.call('source_write', { path: 'game.blood', rebuild: true, edits: [{ find: `assert f.time < ${when.toFixed(1)}`, replace: '' }] });
   assert.ok(!fixed.error, fixed.text);
   assert.equal((await state()).stopped, null);
   await page.evaluate(() => me.frames(10));

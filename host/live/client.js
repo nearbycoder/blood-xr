@@ -4,7 +4,6 @@ import * as abi from '../abi.js';
 import { summary } from './changes.js';
 import { Companion } from './companion.js';
 import { forEar } from './ear.js';
-import { done, edits, parse } from './quick.js';
 import { Reloader } from './reload.js';
 import { Stats } from './stats.js';
 
@@ -130,7 +129,7 @@ export class Client extends EventTarget {
       if (m.on) this.#pending = false;
       this.#set({ agentListening: m.on });
     }
-    else if (m.type === 'voice') this.#voices(m);
+    else if (m.type === 'voice') { this.spoke ||= m.hear === true; this.#voices(m); }
     else if (m.type === 'note') this.#note(m.text);
     else if (m.type === 'build_failed') this.#note(`The code didn't compile, so nothing changed.\n${m.text}`);
     else if (m.type === 'ask') {
@@ -394,7 +393,7 @@ export class Client extends EventTarget {
 
   // ── Talking ──
 
-  /** Does what the person says at once if it is a plain wish about what they point at, and otherwise tells the agent. */
+  /** Sends the agent a message. Kept and sent later if the connection is down. */
   say(text, how = 'typed') {
     text = text.trim();
     if (!text) return;
@@ -402,39 +401,6 @@ export class Client extends EventTarget {
     // Turning speech into words can take a second, and by then they look elsewhere.
     const pointing = (how === 'spoken' && this.#atEnd) || this.pointing();
     this.#atEnd = null;
-    const wish = this.#reloader.editable && !this.stopped && parse(text);
-    if (!wish) return this.#tell(text, how, pointing);
-    this.#quickly(wish, pointing).then((said) => {
-      if (said === null) return this.#tell(text, how, pointing);
-      this.#atStart = null;
-      this.#emit('said', { text, how });
-      if (said) this.#note(said);
-      this.#set({});
-    });
-  }
-
-  /** What was done, or null when it takes more than this. */
-  async #quickly(wish, pointing) {
-    // The last change may have been to the code, which the agent has to take back.
-    if (wish.undo && !this.state.canUndo) return null;
-    const at = pointing.best ? pointing : this.#atStart ?? pointing;
-    const target = [at.clicked, at.right_hand, at.left_hand, at.cursor, at.pointed_at_just_before, at.looking_at].find((h) => h?.id && h.id === at.best);
-    try {
-      const box = target && this.#run({ op: 'outline', entity: target.id });
-      const list = edits(wish, target, box?.half);
-      if (!Array.isArray(list)) return list;
-      const { reply, overwritten } = await this.command(list.length > 1 ? list : list[0]);
-      if (!reply.ok) return wish.undo || wish.redo ? reply.error : null;
-      // The experience's own code sets that, so it takes a change to the code.
-      if (overwritten?.length) { await this.command({ op: 'undo' }); return null; }
-      this.#did.push(this.state.change);
-      if (this.#did.length > 10) this.#did.shift();
-      return done(wish, target) || this.state.change;
-    } catch { return null; }
-  }
-
-  /** Sends the agent a message. Kept and sent later if the connection is down. */
-  #tell(text, how, pointing) {
     const message = { type: 'said', text, how, pointing };
     // People point while they say "this", and may have moved on by the end of the sentence.
     if (this.#atStart && this.#atStart.best !== pointing.best) message.pointing_at_start = this.#atStart;
@@ -550,8 +516,8 @@ export class Client extends EventTarget {
   }
 
   #reply({ text, speak }) {
-    // An agent that has said it already ends its turn without a word.
-    if (!text?.trim()) { this.#pending = false; this.#set({}); return { shown: false, spoken: false }; }
+    // An agent that has said it already ends its turn without a word, or with a full stop.
+    if (!/[^\s.]/.test(text ?? '')) { this.#pending = false; this.#set({}); return { shown: false, spoken: false }; }
     // Answer the way the person asked, and always aloud in a headset, where the page is out of sight.
     const aloud = (speak ?? (this.spoke || this.#mode !== 0)) && this.voice.canSpeak && !this.muted;
     this.#pending = false;
