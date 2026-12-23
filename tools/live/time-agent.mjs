@@ -47,7 +47,16 @@ try {
   let from = 0, row = null;
   const since = () => (performance.now() - from) / 1000;
   const { ask } = bridge;
+  // What comes from the background: each new code in the world, and each sentence about it.
+  const arrivals = [], began = Date.now();
   bridge.ask = async (peer, method, params, timeout) => {
+    if (o.beside.length && (method === 'reload' || (method === 'say' && !row))) {
+      const reply = await ask.call(bridge, peer, method, params, timeout), at = ((Date.now() - began) / 1000).toFixed(0);
+      arrivals.push(`${at} s: ${method === 'say' ? `"${params.text}"` : `new code${reply?.ok === false ? ', which failed' : ''}`}`);
+      if (o.shots && method === 'reload') await page.screenshot({ path: join(o.shots, `arrived-${at}.png`) });
+      if (row && method === 'reload') { row.changed ??= since(); row.last = since(); row.steps.push(row.last.toFixed(1)); }
+      return reply;
+    }
     // Measure the first substantial geometry change as well as the end of a sliced build.
     const current = row;
     if (current && current.visible === undefined && [].concat(params?.request ?? []).some((r) => ['model', 'workshop'].includes(r?.op))) {
@@ -119,7 +128,7 @@ try {
     const end = Date.now() + Number(o.wait) * 60_000;
     while (host.jobs.list.some((j) => j.live) && Date.now() < end) await wait(1000);
     await wait(8000);
-    console.log(`At the end:\n  ${jobs()}`);
+    console.log(`At the end:\n  ${jobs()}\nWhat came from there, in seconds from the start:\n  ${arrivals.join('\n  ')}`);
     if (o.shots) {
       const { image } = await page.evaluate(() => app.live.screenshot(1600));
       writeFileSync(join(o.shots, 'beside-after.jpg'), Buffer.from(image, 'base64'));
