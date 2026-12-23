@@ -237,6 +237,11 @@ test('a trap stops the experience, tells the page and leaves the headset', async
     return { more: app.frames - at, errors: seen.errors.length, left: seen.left, kind: app.error.constructor.name };
   });
   assert.deepEqual(stopped, { more: 0, errors: 1, left: 1, kind: 'RuntimeError' });
+  // The page isn't lost: it can open an experience again, and that one runs.
+  await page.evaluate(() => app.open('../fixtures/asks.wasm'));
+  await frames(page, 10);
+  assert.equal(await page.evaluate(() => app.error), null);
+  await enter(page);
   assert.deepEqual(errors, []);
 });
 
