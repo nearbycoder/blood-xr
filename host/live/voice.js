@@ -12,6 +12,7 @@ export function createVoice(live) {
 
   let now = null;
   let beeper = null;
+  let saying = null;
 
   /** Two notes up when listening starts, down when it ends: in a headset there is no page to look at. */
   function beep(from, to) {
@@ -72,6 +73,10 @@ export function createVoice(live) {
       speech.cancel();
       const u = new SpeechSynthesisUtterance(text.slice(0, 1000));
       u.lang = lang;
+      u.onstart = () => { if (saying === u) live.speaking(true); };
+      u.onend = u.onerror = () => { if (saying === u) { saying = null; live.speaking(false); } };
+      // Chrome drops an utterance's events if nothing else holds on to it.
+      saying = u;
       speech.speak(u);
     },
 
