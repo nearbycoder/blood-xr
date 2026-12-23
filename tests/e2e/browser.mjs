@@ -16,7 +16,7 @@ export const chromeArgs = ({ multiview = false } = {}) => [
   ...(multiview || everywhere ? SOFTWARE : []),
 ];
 
-export async function open(path, { headset = false, multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
+export async function open(path, { headset = false, device = 'metaQuest3', multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
   const { server, port } = await serve();
   const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
   const page = await browser.newPage({ viewport });
@@ -26,7 +26,7 @@ export async function open(path, { headset = false, multiview = false, viewport 
   if (headset) {
     await page.addInitScript({
       content: `${iwer};
-        window.headset = new IWER.XRDevice(IWER.metaQuest3);
+        window.headset = new IWER.XRDevice(IWER.${device});
         window.headset.installRuntime({ forceInstall: true });
         window.headset.position.set(0, 1.6, 0);`,
     });

@@ -5,6 +5,7 @@
 // the session with `renderer.sessionFeatures` required: a session is WebGPU or WebGL for life, and a
 // browser that has XRGPUBinding may still refuse a WebGPU one. Then use WebGL2 on a new canvas.
 import * as abi from '../abi.js';
+import { OVERLAY_DEPTH, OVERLAY_MATERIALS, SLOTS } from '../overlay.js';
 import { Pool } from './pool.js';
 import { sceneShader } from './shaders.js';
 import { COMPRESSION, TextureMaker } from './textures.js';
@@ -112,9 +113,12 @@ class GPURenderer {
     this.session = null;
     // Views and materials are staged here, then uploaded with one write each.
     this.viewData = new Float32Array(VIEWS * VIEW_FLOATS);
-    this.materialData = new Float32Array((abi.MAX_MATERIALS * MATERIAL_BYTES) / 4);
+    this.materialData = new Float32Array((SLOTS * MATERIAL_BYTES) / 4);
     this.materials = [];
     this.timers = [];
+    /** What the host draws over the experience, and whether it must give its meshes and materials again. As in WebGL2. */
+    this.overlay = null;
+    this.overlayWanted = true;
   }
 
   // ── Device ───────────────────────────────────────────────────────────────────────────────────
@@ -172,6 +176,11 @@ class GPURenderer {
     this.lastDraws = null;
     this.drawCount = 0;
     this.meshes = [];
+    this.overlayMeshes = [];
+    this.overlayWanted = true;
+    this.overlayVertices = new Pool(device, 'overlay vertices', VERTEX, 1 << 16);
+    this.overlayIndices = new Pool(device, 'overlay indices', INDEX, 1 << 14);
+    this.overlayInstances = null;
     this.textures = [];
     this.materials = [];
     this.instances = null;
@@ -279,13 +288,16 @@ class GPURenderer {
 
   // ── Resources ────────────────────────────────────────────────────────────────────────────────
 
-  /** Frees every mesh, material and texture, for the next experience. Pipelines and the font stay. */
+  /** Frees every mesh, material and texture, for the next experience. Pipelines, the font and the overlay stay. */
   reset() {
     this.vertexPool.reset();
     this.indexPool.reset();
     this.meshes = [];
-    this.materials = [];
-    for (const set of this.pipelineSets) set.byMaterial.length = 0;
+    // The overlay's come after the experience's, so these leave a gap.
+    for (let i = 0; i < abi.MAX_MATERIALS; i++) {
+      this.materials[i] = undefined;
+      for (const set of this.pipelineSets) set.byMaterial[i] = null;
+    }
     this.textures.forEach((texture, id) => id !== abi.TEX_FONT && texture.destroy());
     for (const list of [this.textures, this.#sources]) {
       const font = list[abi.TEX_FONT];
@@ -297,8 +309,16 @@ class GPURenderer {
   }
 
   setMesh(id, vertices, indices) {
+    this.#putMesh(this.meshes, this.vertexPool, this.indexPool, id, vertices, indices);
+  }
+
+  setOverlayMesh(id, vertices, indices) {
+    this.#putMesh(this.overlayMeshes, this.overlayVertices, this.overlayIndices, id, vertices, indices);
+  }
+
+  #putMesh(meshes, vertexPool, indexPool, id, vertices, indices) {
     const { queue } = this.device;
-    let mesh = this.meshes[id];
+    let mesh = meshes[id];
     if (!mesh || mesh.vertexRoom < vertices.byteLength || mesh.indexRoom < indices.byteLength) {
       // A mesh that has outgrown its place will probably grow again. Its old place is not reused.
       const room = (bytes, stride) => (mesh ? Math.ceil((bytes * 1.5) / stride) * stride : bytes);
@@ -307,20 +327,20 @@ class GPURenderer {
       mesh = {
         vertexRoom,
         indexRoom,
-        baseVertex: this.vertexPool.reserve(vertexRoom) / VERTEX_BYTES,
-        firstIndex: this.indexPool.reserve(indexRoom) / 4,
+        baseVertex: vertexPool.reserve(vertexRoom) / VERTEX_BYTES,
+        firstIndex: indexPool.reserve(indexRoom) / 4,
         count: -1,
         half: 0,
       };
-      this.meshes[id] = mesh;
+      meshes[id] = mesh;
     }
     const half = vertices.byteLength / 2;
     if (mesh.half !== half) {
       mesh.half = half;
       this.epoch++;
     }
-    queue.writeBuffer(this.vertexPool.buffer, mesh.baseVertex * VERTEX_BYTES, vertices);
-    queue.writeBuffer(this.indexPool.buffer, mesh.firstIndex * 4, indices);
+    queue.writeBuffer(vertexPool.buffer, mesh.baseVertex * VERTEX_BYTES, vertices);
+    queue.writeBuffer(indexPool.buffer, mesh.firstIndex * 4, indices);
     if (mesh.count !== indices.length) {
       mesh.count = indices.length;
       this.epoch++;
@@ -328,10 +348,17 @@ class GPURenderer {
   }
 
   setMaterials(table, total) {
+    this.#putMaterials(table, Math.min(total, abi.MAX_MATERIALS), 0);
+  }
+
+  setOverlayMaterials(table, total) {
+    this.#putMaterials(table, Math.min(total, OVERLAY_MATERIALS), abi.MAX_MATERIALS);
+  }
+
+  #putMaterials(table, count, base) {
     const { materialData: data } = this;
-    const count = Math.min(total, abi.MAX_MATERIALS);
-    for (let i = 0; i < count; i++) {
-      const from = i * abi.MATERIAL_STRIDE;
+    for (let i = base; i < base + count; i++) {
+      const from = (i - base) * abi.MATERIAL_STRIDE;
       const to = (i * MATERIAL_BYTES) / 4;
       for (let k = 0; k < abi.MATERIAL_STRIDE; k++) data[to + k] = table[from + k];
       const shade = table[from + abi.MAT_SHADE];
@@ -354,7 +381,8 @@ class GPURenderer {
       }
       if (texture === abi.TEX_FONT) this.#loadFont();
     }
-    this.device.queue.writeBuffer(this.materialBuffer, 0, data, 0, (count * MATERIAL_BYTES) / 4);
+    const at = base * MATERIAL_BYTES;
+    this.device.queue.writeBuffer(this.materialBuffer, at, data, at / 4, (count * MATERIAL_BYTES) / 4);
   }
 
   /** The numbers a material may leave at zero, the same as in WebGL2. */
@@ -408,7 +436,7 @@ class GPURenderer {
     }
     if (texture === old) return;
     this.textures[id] = texture;
-    for (let i = 0; i < this.materials.length; i++) if (this.materials[i].texture === id) this.#bindMaterial(i);
+    for (let i = 0; i < this.materials.length; i++) if (this.materials[i]?.texture === id) this.#bindMaterial(i);
     old?.destroy();
   }
 
@@ -450,7 +478,7 @@ class GPURenderer {
       set.skyPipeline = pipeline;
       this.epoch++;
     });
-    for (const { key } of this.materials) this.#pipeline(set, key);
+    for (const material of this.materials) if (material) this.#pipeline(set, material.key);
     this.#usePipelines(set);
     return set;
   }
@@ -510,7 +538,7 @@ class GPURenderer {
   /** Keeps one array of pipelines by material, so drawing never looks one up by key. */
   #usePipelines(set) {
     for (let i = 0; i < this.materials.length; i++) {
-      set.byMaterial[i] = set.ready.get(this.materials[i].key) ?? null;
+      set.byMaterial[i] = set.ready.get(this.materials[i]?.key) ?? null;
     }
     this.epoch++;
   }
@@ -538,6 +566,12 @@ class GPURenderer {
     const used = Math.min(x.out[abi.OUT_INSTANCES] * abi.INSTANCE_STRIDE, x.inst.length);
     if (used) queue.writeBuffer(this.instances, 0, x.inst, 0, used);
     this.#compareDraws(x);
+    const { overlay } = this;
+    if (!overlay) return;
+    this.overlayInstances ??= this.device.createBuffer({
+      label: 'overlay instances', size: overlay.inst.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    if (overlay.instanceCount) queue.writeBuffer(this.overlayInstances, 0, overlay.inst, 0, overlay.instanceCount * abi.INSTANCE_STRIDE);
   }
 
   #compareDraws(x) {
@@ -650,6 +684,15 @@ class GPURenderer {
   set scale(value) {
     if (value === this.scale) return;
     this.#sessionOptions.scale = value;
+    this.#remakeLayer();
+  }
+
+  /** Several of `foveation`, `scale` and `samples` at once, so that new textures are made only once. */
+  adjust({ foveation = this.foveation, scale = this.scale, samples = this.samples }) {
+    this.foveation = foveation;
+    if (scale === this.scale && samples === this.samples) return;
+    this.#sessionOptions.scale = scale;
+    this.#sessionOptions.samples = samples;
     this.#remakeLayer();
   }
 
@@ -766,7 +809,23 @@ class GPURenderer {
     } else {
       this.#encode(pass, target, view);
     }
+    if (this.overlay?.drawCount) this.#encodeOverlay(pass, target, view, viewport);
     pass.end();
+  }
+
+  /** Nearer than anything of the experience's, so that no wall of the world can hide it. */
+  #encodeOverlay(pass, target, view, viewport) {
+    const { draws, drawCount } = this.overlay;
+    const near = 1 - OVERLAY_DEPTH;
+    if (viewport) pass.setViewport(viewport.x, viewport.y, viewport.width, viewport.height, near, 1);
+    else pass.setViewport(0, 0, target.width, target.height, near, 1);
+    pass.setBindGroup(0, this.viewGroups[view]);
+    pass.setVertexBuffer(0, this.overlayVertices.buffer);
+    pass.setVertexBuffer(1, this.overlayInstances);
+    pass.setIndexBuffer(this.overlayIndices.buffer, 'uint32');
+    if (this.#encodeDraws(pass, target, false, draws, drawCount, abi.MAX_MATERIALS)) {
+      this.#encodeDraws(pass, target, true, draws, drawCount, abi.MAX_MATERIALS);
+    }
   }
 
   /** An array, because that is what executeBundles takes. */
@@ -797,8 +856,9 @@ class GPURenderer {
   }
 
   /** The solid or the see-through half of the draw list. True if it left some for the other half. */
-  #encodeDraws(pass, target, transparent) {
-    const { materials, meshes, lastDraws: draws, drawCount } = this;
+  #encodeDraws(pass, target, transparent, draws = this.lastDraws, drawCount = this.drawCount, base = 0) {
+    const { materials } = this;
+    const meshes = base ? this.overlayMeshes : this.meshes;
     const { byMaterial } = target.pipelines;
     let pipeline = null;
     let bound = -1;
@@ -806,7 +866,7 @@ class GPURenderer {
     for (let i = 0; i < drawCount; i++) {
       const d = i * DRAW_WORDS;
       const mesh = meshes[draws[d + abi.DRAW_MESH]];
-      const m = draws[d + abi.DRAW_MATERIAL];
+      const m = draws[d + abi.DRAW_MATERIAL] + base;
       const next = byMaterial[m];
       if (!mesh || !next) continue;
       if (materials[m].transparent !== transparent) {

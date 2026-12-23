@@ -13,6 +13,7 @@ import { createServer as createNet } from 'node:net';
 import { homedir } from 'node:os';
 import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MENU } from '../build.mjs';
 import { Builder } from './builder.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
 import { experiences } from './files.mjs';
@@ -240,7 +241,7 @@ export class Bridge extends EventEmitter {
     if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
     const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
     let body;
-    if (wasm && experiences(this.root).includes(wasm)) {
+    if (wasm === MENU || (wasm && experiences(this.root).includes(wasm))) {
       const build = await this.builder.current(wasm);
       if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
       res.setHeader('x-bxr-build', build.id);

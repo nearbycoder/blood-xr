@@ -1,0 +1,142 @@
+// A person who uses the headset's menu: turns a wrist to look at it, and presses with a finger or a ray.
+import * as abi from '../../host/abi.js';
+import { person } from './live-panel-kit.mjs';
+import { open } from './browser.mjs';
+
+/** Where things are on the pool, in metres from its middle. Mirrors engine/menu/pages.blood. */
+export const SPOTS = {
+  carryOn: [0.1, 0.104], third: (n) => [-0.13665 + 0.13665 * n, 0.031], half: (n) => [-0.1025 + 0.205 * n, 0.031],
+  moving: [-0.1025, -0.042], picture: [0.1025, -0.042], head: [-0.173, 0.158],
+  auto: [-0.1025, 0.078], smooth: [0.1025, 0.078], balanced: [-0.1025, -0.018], sharp: [0.1025, -0.018],
+  row: (y, n) => [-0.0465 + 0.0995 * n, y],
+};
+/** The front of a button, before the pool's middle. */
+const FRONT = 0.02;
+
+const setUp = ({ abi, FRONT }) => {
+  window.app = document.querySelector('blood-xr').app;
+  me.watch();
+  const { rotate, mul } = me;
+  const length = (v) => Math.hypot(...v);
+  const less = (a, b) => a.map((v, i) => v - b[i]);
+  const device = (side) => headset[headset.primaryInputMode === 'hand' ? 'hands' : 'controllers'][side];
+  const arc = (a, b) => { // the shortest turn from one direction to another
+    const q = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0], 1 + a[0] * b[0] + a[1] * b[1] + a[2] * b[2]];
+    const n = length(q) || 1;
+    return q.map((v) => v / n);
+  };
+  /** Where the wrist's skin faces, and where it is, as the headset reports it. */
+  me.wrist = (side) => {
+    const h = abi.IN_HANDS + (side === 'left' ? 0 : abi.HAND_STRIDE), way = side === 'left' ? -1 : 1;
+    const bare = me.raw[h] === abi.HAND_TRACKED_HAND;
+    const o = me.raw.slice(h + (bare ? abi.HAND_JOINTS : abi.HAND_GRIP));
+    return { pos: o.slice(0, 3), out: rotate(o.slice(3, 7), bare ? [0, -1, 0] : [way, 0, 0]) };
+  };
+  /** Holds a wrist up to the eyes. */
+  me.look = async (side = 'left', at = [-0.05, 1.45, -0.34]) => {
+    const d = device(side);
+    d.position.set(...at);
+    if (headset.primaryInputMode !== 'hand') { // the arm across the chest, as one looks at a watch
+      const s = Math.SQRT1_2, w = side === 'left' ? 1 : -1;
+      d.quaternion.set(0, -w * s, 0, s);
+    }
+    for (let k = 0; k < 4; k++) {
+      await me.frame();
+      const { pos, out } = me.wrist(side);
+      const to = less([headset.position.x, headset.position.y, headset.position.z], pos);
+      const { x, y, z, w } = d.quaternion;
+      d.quaternion.set(...mul(arc(out, to.map((v) => v / length(to))), [x, y, z, w]));
+      await me.frame();
+      const now = me.drop(side).at;
+      d.position.set(...at.map((v, i) => v - now[i] + [d.position.x, d.position.y, d.position.z][i]));
+    }
+    await me.frames(40);
+  };
+  me.away = async (side = 'left') => {
+    device(side).position.set(side === 'left' ? -0.3 : 0.3, 1.1, -0.3);
+    device(side).quaternion.set(0, 0, 0, 1);
+    await me.frames(20);
+  };
+  me.holds = () => app.menu.instance.out[abi.OUT_HOLDS];
+  me.isOpen = () => app.menu.open;
+  /** A place on the pool, in the room. `me.ahead` says where the pool came up. */
+  me.spot = ([x, y], z = FRONT) => {
+    const { pos, rot } = me.base;
+    const v = rotate(rot, [x, y, z]);
+    return pos.map((p, i) => p + v[i]);
+  };
+  me.ahead = () => {
+    const h = me.raw.slice(abi.IN_HEAD, abi.IN_HEAD + 7);
+    const f = rotate(h.slice(3), [0, 0, -1]);
+    const yaw = Math.atan2(-f[0], -f[2]);
+    const pos = [h[0] - Math.sin(yaw) * 0.56, h[1] - 0.13, h[2] - Math.cos(yaw) * 0.56];
+    const up = Math.atan2(0.13, 0.56);
+    me.base = { pos, rot: mul([0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)], [-Math.sin(up / 2), 0, 0, Math.cos(up / 2)]) };
+  };
+  /** Presses a place on the open pool with a ray. */
+  me.ray = async (at, side = 'right') => {
+    await me.aim(side, me.spot(at), side === 'right' ? [0.25, 1.25, -0.15] : [-0.25, 1.25, -0.15]);
+    await me.frames(4);
+    await me.press(side, 'trigger', 60);
+    await me.frames(4);
+  };
+  /** Pokes a place on the open pool with a bare finger, and comes away. */
+  me.poke = async (at, side = 'right') => {
+    await me.touch(side, me.spot(at, 0.05));
+    await me.frames(3);
+    await me.touch(side, me.spot(at, 0.012), 5);
+    await me.touch(side, me.spot(at, 0.09), 6);
+  };
+  /** Where the drop at the wrist is, in the room. */
+  me.drop = (side = 'left') => {
+    const i = abi.IN_HANDS + (side === 'left' ? 0 : abi.HAND_STRIDE), way = side === 'left' ? -1 : 1;
+    const bare = me.raw[i] === abi.HAND_TRACKED_HAND;
+    const o = me.raw.slice(i + (bare ? abi.HAND_JOINTS : abi.HAND_GRIP));
+    const v = rotate(o.slice(3, 7), bare ? [0, -0.034, 0.045] : [way * 0.055, 0, 0.06]);
+    const at = [o[0] + v[0], o[1] + v[1], o[2] + v[2]];
+    const to = less(me.raw.slice(abi.IN_HEAD, abi.IN_HEAD + 3), at);
+    const n = length(to);
+    return { at: at.map((p, k) => p + to[k] / n * 0.012), to: to.map((p) => p / n) };
+  };
+  me.openByRay = async () => {
+    await me.look('left');
+    await me.aim('right', me.drop().at, [0.25, 1.3, -0.1]);
+    await me.frames(6);
+    await me.press('right', 'trigger', 60);
+    await me.frames(4);
+    me.ahead();
+    await me.away('left');
+    await me.frames(20);
+  };
+  me.openByFinger = async () => {
+    await me.look('left');
+    const off = (n) => me.drop().at.map((v, k) => v + me.drop().to[k] * n);
+    await me.touch('right', off(0.06));
+    await me.frames(3);
+    await me.touch('right', off(0.0), 6);
+    await me.touch('right', off(0.1), 6);
+    me.ahead();
+    await me.away('left');
+    await me.frames(20);
+  };
+};
+
+/** Opens a page in the emulated headset and goes in. `hands` for bare hands. */
+export async function inside(path, { hands = false, hint = false, fov = 1.25, ...options } = {}) {
+  const it = await open(path, { headset: true, ...options });
+  const { page } = it;
+  await page.addInitScript(person);
+  if (!hint) await page.addInitScript(() => localStorage.setItem('bxr.menu', 'seen'));
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  it.enter = async () => {
+    await page.evaluate(([hands, fov]) => { if (hands) headset.primaryInputMode = 'hand'; headset.fovy = fov; }, [hands, fov]);
+    await page.getByRole('button', { name: 'Enter VR' }).click();
+    await page.waitForFunction(() => document.querySelector('blood-xr').app?.session && document.querySelector('blood-xr').app.menu);
+    await page.evaluate(setUp, { abi: { ...abi }, FRONT });
+    await page.evaluate(async () => { await me.frames(10); await me.away('left'); await me.away('right'); });
+  };
+  it.choices = () => page.evaluate(() => JSON.parse(localStorage.getItem('bxr.choices') ?? 'null'));
+  await it.enter();
+  return it;
+}

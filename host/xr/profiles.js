@@ -7,6 +7,8 @@
 //   minScale   as far as adapt.js may shrink the viewport
 //   samples    MSAA samples
 //   maxHz      caps the refresh rate picked for an experience that names none
+//   levels     what a person may choose in the menu in place of adapt.js: fixed numbers of the same kinds,
+//              and the refresh rate. A level the device is not expected to carry is null, and isn't offered.
 //
 // Every number is a starting guess to be tuned on the device unless its comment gives a source.
 import * as abi from '../abi.js';
@@ -26,6 +28,12 @@ export const PROFILES = {
     // Meta lists 72, 80, 90 and 120. Newer system software offers more, drawing fewer pixels above
     // 207 Hz, which nobody should get without asking for it.
     maxHz: 120,
+    levels: {
+      // Not 120: whoever asks for this has seen it stutter, and every frame would have a quarter less time.
+      smooth: { scale: 0.8, foveation: 2 / 3, samples: 2, hz: 90 },
+      balanced: { scale: 1, foveation: 1 / 3, samples: 4, hz: 90 },
+      sharp: { scale: 1.25, foveation: 0, samples: 4, hz: 72 },
+    },
   },
   // Also Quest Pro, which has the same generation of chip.
   quest2: {
@@ -37,6 +45,11 @@ export const PROFILES = {
     samples: 4,
     // Meta lists 120 here too, but this is the slowest headset that gets full support.
     maxHz: 90,
+    levels: {
+      smooth: { scale: 0.8, foveation: 1, samples: 2, hz: 90 },
+      balanced: { scale: 1, foveation: 2 / 3, samples: 4, hz: 72 },
+      sharp: null,
+    },
   },
   // Snapdragon 835; system updates stopped in 2023 (uploadvr.com/quest-1-can-no-longer-get-new-app-updates).
   quest1: {
@@ -47,6 +60,11 @@ export const PROFILES = {
     minScale: 0.6,
     samples: 2,
     maxHz: 72,
+    levels: {
+      smooth: { scale: 0.7, foveation: 1, samples: 0, hz: 72 },
+      balanced: null,
+      sharp: null,
+    },
   },
   // Any Android XR headset with camera passthrough.
   galaxyxr: {
@@ -62,6 +80,11 @@ export const PROFILES = {
     minScale: 0.7,
     samples: 4,
     maxHz: 90, // Samsung lists 60, 72 (default) and 90
+    levels: {
+      smooth: { scale: 0.8, foveation: 1, samples: 2, hz: 90 },
+      balanced: { scale: 1, foveation: 2 / 3, samples: 4, hz: 72 },
+      sharp: { scale: 1, foveation: 0, samples: 4, hz: 72 },
+    },
   },
   // Any Android XR glasses with clear lenses. 1920x1200 per eye over 70 degrees (xreal.com/aura).
   aura: {
@@ -75,13 +98,30 @@ export const PROFILES = {
     // Reviews give 72 Hz when the compute puck runs Android XR; 120 is for use as a plain display
     // (howtogeek.com/xreal-aura-review). What Chrome reports is unverified.
     maxHz: 72,
+    levels: {
+      smooth: { scale: 0.8, foveation: 1 / 3, samples: 2, hz: 72 },
+      balanced: { scale: 1, foveation: 0, samples: 4, hz: 72 },
+      sharp: null,
+    },
   },
   // No lenses, so no edge to foveate.
   phone: {
-    device: abi.DEVICE_PHONE, name: 'Phone', scale: 1, foveation: 0, minScale: 0.6, samples: 4, maxHz: 60,
+    device: abi.DEVICE_PHONE, name: 'Phone', scale: 1, foveation: 0, minScale: 0.6, samples: 4,
+    maxHz: 60,
+    levels: {
+      smooth: { scale: 0.7, foveation: 0, samples: 2, hz: 60 },
+      balanced: { scale: 1, foveation: 0, samples: 4, hz: 60 },
+      sharp: null,
+    },
   },
   unknown: {
-    device: abi.DEVICE_UNKNOWN, name: 'Headset', scale: 1, foveation: 1 / 3, minScale: 0.7, samples: 4, maxHz: 120,
+    device: abi.DEVICE_UNKNOWN, name: 'Headset', scale: 1, foveation: 1 / 3, minScale: 0.7, samples: 4,
+    maxHz: 120,
+    levels: {
+      smooth: { scale: 0.8, foveation: 2 / 3, samples: 2, hz: 90 },
+      balanced: { scale: 1, foveation: 1 / 3, samples: 4, hz: 90 },
+      sharp: { scale: 1.25, foveation: 0, samples: 4, hz: 72 },
+    },
   },
 };
 

@@ -1,0 +1,274 @@
+// The menu that is there in every headset session, and the same choices on the page.
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import test from 'node:test';
+import * as abi from '../../host/abi.js';
+import { PROFILES } from '../../host/xr/profiles.js';
+import { open } from './browser.mjs';
+import { experiences } from '../../tools/build.mjs';
+import { inside, SPOTS } from './menu-kit.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
+
+async function visit(t, path, options) {
+  const it = await inside(path, options);
+  t.after(it.close);
+  return it;
+}
+
+const shot = (page, name) => page.screenshot({ path: `dist/shots/menu-${name}.png` });
+
+for (const hands of [false, true]) {
+  const how = hands ? 'hands' : 'controllers';
+  test(`opens and closes with ${how}, and the world stands still meanwhile`, async (t) => {
+    const { page, errors } = await visit(t, '/demos/hello/', { hands });
+    const world = () => page.evaluate(({ T, DT, HANDS, STRIDE }) => {
+      const { input } = app.x;
+      return { time: input[T], dt: input[DT], hands: [input[HANDS], input[HANDS + STRIDE]], overlay: Boolean(app.renderer.overlay) };
+    }, { T: abi.IN_TIME, DT: abi.IN_DT, HANDS: abi.IN_HANDS, STRIDE: abi.HAND_STRIDE });
+    assert.equal((await world()).overlay, false, 'nothing is drawn until a wrist is turned');
+    await page.evaluate(() => me.look());
+    assert.equal((await world()).overlay, true);
+    await shot(page, `closed-${how}`);
+    // Which hands the world saw is gone from its input afterwards, so watch as it runs.
+    await page.evaluate(({ HANDS, STRIDE }) => {
+      const { frame } = app.x;
+      window.saw = [];
+      app.x.frame = function () { saw.push([this.input[HANDS], this.input[HANDS + STRIDE], this.input[1]]); return frame.call(this); };
+    }, { HANDS: abi.IN_HANDS, STRIDE: abi.HAND_STRIDE });
+    await page.evaluate((hands) => (hands ? me.openByFinger() : me.openByRay()), hands);
+    assert.equal(await page.evaluate(() => me.isOpen()), true);
+    await shot(page, `open-${how}`);
+    const one = await world();
+    await page.evaluate(() => me.frames(20));
+    const two = await world();
+    assert.equal(one.time, two.time);
+    assert.equal(two.dt, 0);
+    assert.deepEqual(await page.evaluate(() => saw.at(-1).slice(0, 2)), [0, 0], 'both hands are the menu\'s');
+    assert.ok(two.hands.every((kind) => kind > 0), 'and only while the world runs');
+
+    await page.evaluate(([at, hands]) => (hands ? me.poke(at) : me.ray(at)), [SPOTS.carryOn, hands]);
+    await page.evaluate(() => me.frames(6));
+    const after = await world();
+    assert.equal(await page.evaluate(() => me.isOpen()), false);
+    assert.ok(after.time > two.time && after.time - two.time < 1.5, 'time goes on from where it stopped');
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('each level of picture takes effect at once and says so to the world', async (t) => {
+  const { page, errors, choices } = await visit(t, '/demos/hello/');
+  await page.evaluate(() => me.openByRay());
+  await page.evaluate((at) => me.ray(at), SPOTS.picture);
+  await shot(page, 'quality');
+  const session = await page.evaluate(() => { window.before = app.session; return Boolean(before); });
+  assert.ok(session);
+  const { quest3 } = PROFILES;
+  for (const [name, level, wanted] of [
+    ['smooth', abi.QUALITY_SMOOTH, quest3.levels.smooth], ['balanced', abi.QUALITY_BALANCED, quest3.levels.balanced],
+    ['sharp', abi.QUALITY_SHARP, quest3.levels.sharp], ['auto', abi.QUALITY_AUTO, quest3],
+  ]) {
+    await page.evaluate((at) => me.ray(at), SPOTS[name]);
+    const seen = await page.evaluate(async (Q) => {
+      await me.frames(10);
+      const { renderer } = app;
+      const gl = renderer.gl;
+      return {
+        level: app.x.input[Q], chosen: app.quality.chosen, scale: renderer.scale, samples: renderer.samples, foveation: renderer.foveation,
+        hz: app.session.frameRate, same: app.session === before, open: me.isOpen(), error: gl.getError(), fps: app.quality.fps,
+      };
+    }, abi.IN_CHOICES + abi.CHOICE_QUALITY);
+    assert.deepEqual([seen.level, seen.chosen, seen.scale, seen.samples], [level, level, wanted.scale, wanted.samples], name);
+    if (level) assert.deepEqual([seen.foveation, seen.hz], [wanted.foveation, wanted.hz], name);
+    assert.deepEqual([seen.same, seen.open, seen.error], [true, true, 0], name);
+    assert.ok(seen.fps > 5, `${seen.fps} frames a second`);
+    assert.equal((await choices()).quality, level);
+    if (name === 'sharp') await shot(page, 'quality-sharp');
+  }
+  assert.deepEqual(errors, []);
+});
+
+test('a headset that can\'t carry a level says so and doesn\'t take it', async (t) => {
+  const { page, choices } = await visit(t, '/demos/hello/', { device: 'metaQuest2' });
+  assert.equal(await page.evaluate(() => app.xr.profile.name), PROFILES.quest2.name);
+  await page.evaluate(() => me.openByRay());
+  await page.evaluate((at) => me.ray(at), SPOTS.picture);
+  await page.evaluate((at) => me.ray(at), SPOTS.sharp);
+  assert.equal(await choices(), null);
+  await shot(page, 'quality-quest2');
+  await page.evaluate((at) => me.ray(at), SPOTS.balanced);
+  assert.equal((await choices()).quality, abi.QUALITY_BALANCED);
+});
+
+test('goes to all the worlds, back again and out, all with the headset on', async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  const arrive = async (path) => {
+    await page.waitForURL(`**${path}`);
+    await page.waitForFunction((name) => app.x && !app.menu.open && app.base.endsWith(name), path);
+    await page.evaluate(() => me.frames(20));
+  };
+  await page.evaluate(() => { window.before = app.session; return me.openByRay(); });
+  await shot(page, 'root');
+  // Nothing to go back to yet, so the row is All worlds and Leave VR.
+  await page.evaluate((at) => me.ray(at), SPOTS.half(0));
+  await arrive('/demos/atrium/');
+  assert.ok(await page.evaluate(() => app.session === before));
+  await page.evaluate(() => me.openByRay());
+  await shot(page, 'atrium');
+  // Here it is Back and Leave VR: this is all the worlds.
+  await page.evaluate((at) => me.ray(at), SPOTS.half(0));
+  await arrive('/demos/hello/');
+  assert.ok(await page.evaluate(() => app.session === before));
+
+  // From here all three ways are open... but not Back, for the beginning is the beginning.
+  assert.equal(await page.evaluate(() => history.state?.depth), 0);
+  await page.evaluate(() => me.openByRay());
+  await page.evaluate((at) => me.ray(at), SPOTS.half(1));
+  await page.waitForFunction(() => !app.session && !app.renderer.overlay);
+  assert.equal(await page.evaluate(() => app.x.input[1] > 0 && document.querySelector('blood-xr').state), 'running');
+  assert.deepEqual(errors, []);
+});
+
+test('a world opened from another page\'s link knows the way back', async (t) => {
+  const it = await open('/demos/atrium/', { headset: true });
+  t.after(it.close);
+  const { page } = it;
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  await page.evaluate(() => { location.href = '../hello/'; });
+  await page.waitForURL('**/demos/hello/');
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  await page.evaluate(async () => {
+    window.app = document.querySelector('blood-xr').app;
+    await app.enter('vr').catch(() => {});
+  });
+  await page.getByRole('button', { name: 'Enter VR' }).click().catch(() => {});
+  await page.waitForFunction(() => app.session && app.menu);
+  await page.evaluate(() => app.back());
+  await page.waitForFunction(() => app.base.endsWith('/demos/atrium/'));
+  assert.ok(await page.evaluate(() => location.pathname.endsWith('/demos/atrium/') && Boolean(app.session)));
+});
+
+test('choices last: after a reload, in another world and on the page', async (t) => {
+  const { page, choices, enter } = await visit(t, '/demos/hello/');
+  await page.evaluate(() => me.openByRay());
+  await page.evaluate((at) => me.ray(at), SPOTS.moving);
+  await page.evaluate((at) => me.ray(at), SPOTS.row(0.096, 1));
+  await page.evaluate((at) => me.ray(at), SPOTS.row(0.038, 2));
+  await shot(page, 'moving');
+  await page.evaluate((at) => me.ray(at), SPOTS.row(-0.078, 1));
+  const kept = await choices();
+  assert.deepEqual([kept.moved, kept.movement, kept.turning, kept.darken, kept.runByHand], [1, 1, 2, 0, 1]);
+  await page.goto(page.url().replace('hello', 'atrium'));
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  await enter();
+  const got = await page.evaluate((at) => Array.from(app.x.input.slice(at, at + 5)), abi.IN_CHOICES);
+  assert.deepEqual(got.slice(0, 3), [1, 1, 2]);
+  assert.equal(got[4], 0);
+  await page.evaluate(() => app.leave());
+  await page.waitForFunction(() => !app.session);
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const dialog = page.getByRole('dialog');
+  assert.ok(await dialog.getByRole('group', { name: 'Moving' }).getByRole('radio', { name: 'Walk' }).isChecked());
+  assert.ok(await dialog.getByRole('group', { name: 'Turning' }).getByRole('radio', { name: 'Smooth' }).isChecked());
+  assert.ok(!(await dialog.getByRole('checkbox', { name: 'Darken' }).isChecked()));
+});
+
+test('the page has the same choices, and a way back to the site', async (t) => {
+  const it = await open('/demos/hello/');
+  t.after(it.close);
+  const { page, errors } = it;
+  await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
+  assert.equal(await page.getByRole('link', { name: 'Blood XR' }).evaluate((a) => a.href), new URL('/', page.url()).href);
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const dialog = page.getByRole('dialog');
+  await page.waitForTimeout(350);
+  await shot(page, 'flat');
+  await dialog.getByRole('group', { name: 'Picture' }).getByRole('radio', { name: 'Smooth' }).check();
+  await dialog.getByRole('slider', { name: 'Volume' }).fill('0.5');
+  const seen = await page.evaluate(() => ({ kept: JSON.parse(localStorage.getItem('bxr.choices')) }));
+  assert.equal(seen.kept.quality, abi.QUALITY_SMOOTH);
+  assert.equal(seen.kept.volume, 0.5);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  // A page with settings of its own can leave ours out.
+  await page.evaluate(() => { document.querySelector('blood-xr').setAttribute('menu', 'off'); });
+  assert.equal(await page.getByRole('button', { name: 'Settings' }).count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test('a world can do without the menu, or have it on the right', async (t) => {
+  const { page } = await visit(t, '/demos/hello/');
+  await page.evaluate((none) => { app.x.wants |= none; app.arrived(); }, abi.WANT_NO_MENU);
+  await page.evaluate(() => me.look());
+  assert.equal(await page.evaluate(() => app.renderer.overlay), null);
+  await page.evaluate(([none, right]) => { app.x.wants = (app.x.wants & ~none) | right; app.arrived(); }, [abi.WANT_NO_MENU, abi.WANT_MENU_RIGHT]);
+  await page.evaluate(() => me.frames(40));
+  assert.equal(await page.evaluate(() => app.renderer.overlay), null, 'the left wrist is the world\'s');
+  await page.evaluate(async () => { await me.away('left'); await me.look('right', [0.05, 1.45, -0.34]); });
+  assert.notEqual(await page.evaluate(() => app.renderer.overlay), null);
+});
+
+test('the first visit shows how to open it, once', async (t) => {
+  const { page } = await visit(t, '/demos/hello/', { hint: true });
+  await page.waitForFunction(() => app.renderer.overlay, null, { timeout: 10000 });
+  await page.waitForTimeout(500);
+  await shot(page, 'hint');
+  await page.evaluate(() => me.openByRay());
+  assert.equal(await page.evaluate(() => localStorage.getItem('bxr.menu')), 'seen');
+});
+
+test('music waits with the world, and goes on from the same beat', async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  const beat = () => page.evaluate((i) => app.x.input[i], abi.IN_BEAT);
+  // A world that asks for music, without building one.
+  await page.evaluate(({ EVENT_MUSIC, EVENT_STRIDE, OUT_EVENTS }) => {
+    const { x } = app;
+    const { frame } = x;
+    x.frame = function () {
+      frame.call(this);
+      const at = this.out[OUT_EVENTS]++ * EVENT_STRIDE;
+      this.events[at] = EVENT_MUSIC;
+      this.eventFloats[at + 1] = 120;
+      this.events[at + 2] = 7;
+      this.eventFloats[at + 3] = 0.5;
+      x.frame = frame;
+    };
+  }, abi);
+  await page.waitForFunction((i) => app.x.input[i] > 2, abi.IN_BEAT);
+  await page.evaluate(() => me.openByRay());
+  const held = await beat();
+  await page.waitForTimeout(700);
+  assert.equal(await beat(), held);
+  await page.evaluate((at) => me.ray(at), SPOTS.carryOn);
+  await page.waitForFunction(([i, held]) => app.x.input[i] > held, [abi.IN_BEAT, held]);
+  const now = await beat();
+  assert.ok(now - held < 3, `${held}, then ${now}`);
+  assert.deepEqual(errors, []);
+});
+
+// Standing still means frames in which no time passes, and code that divides by it.
+for (const name of experiences().filter((n) => n !== 'bench-world')) {
+  test(`every world waits for the menu unharmed: ${name}`, async (t) => {
+    const { page, errors } = await visit(t, `/demos/${name}/`);
+    const wrong = await page.evaluate(async ({ OUT_DRAWS, OUT_INSTANCES, INSTANCE_STRIDE }) => {
+      const broken = () => {
+        const { inst, out, input } = app.x;
+        for (let i = 0; i < out[OUT_INSTANCES] * INSTANCE_STRIDE; i++) if (i % INSTANCE_STRIDE < 11 && i % INSTANCE_STRIDE !== 3 && !Number.isFinite(inst[i])) return `instance word ${i}`;
+        return input.slice(8, 80).every(Number.isFinite) ? '' : 'the head';
+      };
+      await me.frames(30);
+      const before = app.x.out[OUT_DRAWS];
+      headset.controllers.left.updateAxes('thumbstick', 0.3, -0.9);
+      await me.frames(5);
+      app.menu.show();
+      await me.frames(60);
+      if (!me.isOpen()) return 'it didn\'t open';
+      if (broken()) return `while it waited: ${broken()}`;
+      app.menu.show(false);
+      await me.frames(40);
+      return broken() || (before && !app.x.out[OUT_DRAWS] ? 'nothing is drawn' : '');
+    }, abi);
+    assert.equal(wrong, '');
+    assert.deepEqual(errors, []);
+  });
+}

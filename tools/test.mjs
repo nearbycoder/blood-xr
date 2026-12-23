@@ -23,11 +23,11 @@ const NEEDS_GPU = {
 };
 
 /**
- * Every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
+ * The menu and every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
  * own because `blood build` leaves out whatever is under one called `tests`.
  */
 function packages() {
-  const list = [];
+  const list = [['engine/menu', 'dist/menu.wasm']];
   for (const [from, to] of [['demos', 'dist'], ['fixtures', 'dist/fixtures']]) {
     if (!existsSync(join(root, from))) continue;
     for (const name of readdirSync(join(root, from))) {
@@ -59,6 +59,7 @@ function buildAll() {
  */
 const PARTS = {
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
+  menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'waits for the menu'],
   xr: ['refresh rate measured|allocates nothing'],
 };
 

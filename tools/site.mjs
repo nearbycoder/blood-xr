@@ -70,8 +70,9 @@ export function fill(html, worlds, up) {
 export const allWorlds = () => JSON.parse(readFileSync(join(root, 'site/worlds.json'), 'utf8'));
 
 /** Builds a world into the site, without the exports that let an agent change it. */
-function published({ id }, keep) {
-  if (!existsSync(join(root, `demos/${id}/index.html`))) return false;
+const published = ({ id }, keep) => existsSync(join(root, `demos/${id}/index.html`)) && publishedAs(id, keep);
+
+function publishedAs(id, keep) {
   const built = join(root, `dist/published/${id}.wasm`);
   try {
     if (!keep || !existsSync(built)) publish(id, built);
@@ -90,6 +91,7 @@ export function assemble({ keep = false } = {}) {
   mkdirSync(join(out, 'dist'), { recursive: true });
   mkdirSync(join(root, 'dist/published'), { recursive: true });
   const worlds = allWorlds().filter((w) => published(w, keep));
+  if (!publishedAs('menu', keep)) throw new Error('The menu could not be built, and every world needs it.');
   if (!worlds.length) throw new Error('No world could be built, so there is no site.');
   const copy = (path, keep = () => true) => cpSync(join(root, path), join(out, path), { recursive: true, filter: (from) => keep(relative(root, from)) });
   const page = (from, to, change = (html) => html) => {

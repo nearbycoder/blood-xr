@@ -1,6 +1,6 @@
 // Builds experiences to dist/<name>.wasm.
 //
-//   node tools/build.mjs [name ...]     every experience in demos/, or the ones named
+//   node tools/build.mjs [name ...]     every experience in demos/, or the ones named, and the menu
 //     --publish         build for a website: smaller, and without live editing
 //     --jobs <n>        how many to build at once
 //     --no-wasm-opt     publish without Binaryen's wasm-opt, which is used when it is installed
@@ -27,6 +27,12 @@ export function toolEnv() {
 export function experiences() {
   return readdirSync(join(root, 'demos')).filter((d) => existsSync(join(root, 'demos', d, 'package.blood'))).sort();
 }
+
+/** The headset's menu, which every page needs beside its own experience. */
+export const MENU = 'menu';
+
+/** The folder that a name is built from. */
+export const folderOf = (name) => (name === MENU ? 'engine/menu' : `demos/${name}`);
 
 async function run(command, args) {
   let result;
@@ -121,7 +127,7 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
   // publish.mjs compiles a copy of the source and waits for it, so it gets a process of its own.
   const { ok, text } = publish
     ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...names])
-    : await blood(['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
+    : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
   const ms = () => Math.round(performance.now() - started);
   // Under a compiler error, publish.mjs adds where in itself it stopped.
   if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text.split(/\n(?:file|node):/)[0]) };
@@ -206,9 +212,9 @@ async function main(args) {
   }
   if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
   const all = experiences();
-  const unknown = names.filter((n) => !all.includes(n));
+  const unknown = names.filter((n) => n !== MENU && !all.includes(n));
   if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
-  const wanted = names.length ? [...new Set(names)] : all;
+  const wanted = [...new Set([...(names.length ? names : all), MENU])];
   const wide = Math.max(...wanted.map((n) => n.length));
   const results = await buildAll(wanted, {
     ...options,
