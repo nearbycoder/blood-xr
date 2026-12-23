@@ -15,9 +15,18 @@ export function buildPortal() {
   mkdirSync(`${root}dist`, { recursive: true });
   // Test files run at the same time, and one must not read what another is writing.
   const mine = `${out}.${process.pid}.tmp`;
-  execFileSync('blood', ['build', 'fixtures/portal', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', mine], {
-    cwd: root, env: toolEnv(), stdio: ['ignore', 'ignore', 'inherit'],
-  });
+  for (;;) {
+    try {
+      execFileSync('blood', ['build', 'fixtures/portal', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', mine], {
+        cwd: root, env: toolEnv(), stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      break;
+    } catch (error) {
+      // Blood stops a build when another process starts the same one. That one may be done by now.
+      if (!String(error.stderr).includes('superseded')) throw error;
+      if (existsSync(out) && statSync(out).mtimeMs > newest) return;
+    }
+  }
   renameSync(mine, out);
 }
 

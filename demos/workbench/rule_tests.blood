@@ -1,0 +1,132 @@
+namespace workbench
+
+fn near(a: f32, b: f32, within: f32) -> bool { (a - b).abs() <= within }
+
+test "a tower counts only what rests on something, down to the board" {
+    let none: Vec<Span> = []
+    assert tower_height(none) == 0.0
+    // Out of order, with a side piece lower than the top.
+    let v = [Span { low: 0.05, high: 0.10 }, Span { low: 0.0, high: 0.03 }, Span { low: 0.0, high: 0.05 }]
+    assert near(tower_height(v), 0.10, 1e-6)
+    // One in the air above it, and one that stands on nothing.
+    assert near(tower_height([Span { low: 0.0, high: 0.05 }, Span { low: 0.08, high: 0.13 }]), 0.05, 1e-6)
+    assert tower_height([Span { low: 0.02, high: 0.07 }]) == 0.0
+}
+
+test "a best has to stand for a second and beat the last one" {
+    let r = Record {}
+    let dt: f32 = 0.1
+    let news: u32 = 0
+    for _ in 0..8u64 { if r.step(0.10, dt) { news += 1 } }
+    assert news == 0
+    // It wobbles off and starts again.
+    assert !r.step(0.0, dt)
+    for _ in 0..8u64 { if r.step(0.10, dt) { news += 1 } }
+    assert news == 0
+    for _ in 0..30u64 { if r.step(0.10, dt) { news += 1 } }
+    assert news == 1 && near(r.best, 0.10, 1e-6)
+    for _ in 0..30u64 { if r.step(0.101, dt) { news += 1 } }
+    for _ in 0..30u64 { if r.step(0.05, dt) { news += 1 } }
+    assert news == 1
+    for _ in 0..30u64 { if r.step(0.15, dt) { news += 1 } }
+    assert news == 2 && r.now == 0.15
+}
+
+test "a single block is not a tower" {
+    let r = Record {}
+    for _ in 0..50u64 { assert !r.step(0.05, 0.1) }
+}
+
+test "a saved best survives the round trip, and nonsense is no best" {
+    assert write_best(0.2004) == "200"
+    assert near(read_best("200"), 0.2, 1e-6)
+    assert read_best("") == 0.0 && read_best("-5") == 0.0 && read_best("12a") == 0.0 && read_best("123456") == 0.0
+    assert cm(0.196) == 20
+}
+
+test "squared stands a tilted piece on its nearest side and keeps its heading" {
+    let yaw = math.Quat.from_rotation_y(0.4)
+    let q = squared(math.Quat.from_rotation_x(0.3).mul(yaw))
+    assert q.mul_vec3(math.Vec3.Y).y > 0.9999
+    // Lying on its side, it stays on its side.
+    let side = squared(math.Quat.from_rotation_z(1.4))
+    assert side.mul_vec3(math.Vec3.X).y.abs() > 0.9999
+}
+
+priv fn plane(pos: math.Vec3, yaw: f32, half: math.Vec2, label: u32) -> bxr.input.Plane {
+    bxr.input.Plane { pose: bxr.input.Pose { pos, rot: math.Quat.from_rotation_y(yaw) }, half, label, id: 1 }
+}
+
+test "the bench lies within a table, at the edge where the person is, whichever way the table is turned" (seed: u64) {
+    let turn = seed.to_f32() * 0.8
+    let p = plane(v3(0.3, 0.74, -1.0), turn, math.Vec2.new(0.9, 0.5), LABEL_TABLE)
+    // On the far long side, a little to the right.
+    let head = p.pose.point(v3(0.4, 0.8, 0.9))
+    let s = on_table(p, head)
+    let l = p.pose.relative(s.pose())
+    assert near(l.pos.y, LIE, 1e-4)
+    assert near(l.pos.z, 0.5 - BOARD.y - 0.09, 1e-3)
+    assert near(l.pos.x, 0.9 - BOARD.x, 1e-3)
+    let front = s.pose().rot.mul_vec3(math.Vec3.Z)
+    assert front.dot(p.pose.rot.mul_vec3(math.Vec3.Z)) > 0.999
+    // From the short end it turns with the person, and hangs over evenly.
+    let e = p.pose.relative(on_table(p, p.pose.point(v3(-1.6, 0.8, 0.2))).pose())
+    assert near(e.pos.z, 0.0, 1e-3)
+    assert e.rot.mul_vec3(math.Vec3.Z).x < -0.999
+}
+
+test "a table is level, wide enough and at a table's height" {
+    let wide = math.Vec2.new(0.6, 0.4)
+    assert is_table(plane(v3(0.0, 0.7, 0.0), 0.0, wide, LABEL_TABLE))
+    assert is_table(plane(v3(0.0, 0.7, 0.0), 0.0, wide, 0))
+    assert !is_table(plane(v3(0.0, 0.0, 0.0), 0.0, wide, 0))
+    assert !is_table(plane(v3(0.0, 0.7, 0.0), 0.0, wide, LABEL_FLOOR))
+    assert !is_table(plane(v3(0.0, 0.7, 0.0), 0.0, math.Vec2.new(0.6, 0.1), LABEL_TABLE))
+    let wall = plane(v3(0.0, 0.7, 0.0), 0.0, wide, 0)
+    wall.pose.rot = math.Quat.from_rotation_x(1.57)
+    assert !is_table(wall)
+}
+
+test "without a table the bench stands within reach, facing the person, sitting or standing" {
+    let head = bxr.input.Pose { pos: v3(1.0, 1.65, 2.0), rot: math.Quat.from_rotation_y(1.0).mul(math.Quat.from_rotation_x(-0.5)) }
+    let s = before(head)
+    let away = math.Vec2.new(s.pos.x - 1.0, s.pos.z - 2.0).length()
+    // Its near edge is at least half a metre from the eyes, counting the drop.
+    assert away > 0.7 && away < 0.8 && s.pos.y > 0.9 && s.pos.y < 1.05
+    let l = s.pose().relative(head)
+    assert near(l.pos.x, 0.0, 1e-3) && l.pos.z > 0.7
+    head.pos.y = 1.15
+    assert before(head).pos.y < 0.55
+}
+
+test "a shadow lies on the ground, away from the sun, and stops at the board's edge" {
+    let sun = v3(0.4, -1.0, 0.0).normalize_or_zero()
+    let c = cast(v3(0.0, 0.10, 0.0), v3(0.02, 0.0, 0.0), v3(0.0, 0.02, 0.0), v3(0.0, 0.0, 0.02), sun, 0.0)
+    assert near(c.at.x, 0.04, 1e-4) && c.at.y == 0.0 && near(c.gap, 0.08, 1e-5)
+    let low = cast(v3(0.0, 0.02, 0.0), v3(0.02, 0.0, 0.0), v3(0.0, 0.02, 0.0), v3(0.0, 0.0, 0.02), sun, 0.0)
+    assert low.depth() > c.depth()
+    let edge = c
+    edge.at.x = BOARD.x
+    assert edge.trim(BOARD)
+    assert edge.at.x + edge.half.x <= BOARD.x + 1e-4
+    edge.at.x = BOARD.x + 0.5
+    assert !edge.trim(BOARD)
+}
+
+test "nothing at home overlaps anything else" {
+    let v = layout()
+    assert v.len() > 80 && v.len() < 150
+    for i in FIRST_DOMINO..v.len() {
+        let a = v[i]
+        assert a.pos.x.abs() < BOARD.x && a.pos.z.abs() < BOARD.y
+        for k in i + 1..v.len() {
+            let b = v[k]
+            // Boxes that line up with the board are compared exactly; dominoes only by their middles.
+            if a.form == .Domino && b.form == .Domino { assert a.pos.distance(b.pos) > 0.012; continue }
+            let ha = a.rot.mul_vec3(a.half()).abs()
+            let hb = b.rot.mul_vec3(b.half()).abs()
+            let d = a.pos.sub(b.pos).abs()
+            assert d.x > ha.x + hb.x - 1e-4 || d.y > ha.y + hb.y - 1e-4 || d.z > ha.z + hb.z - 1e-4
+        }
+    }
+}

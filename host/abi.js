@@ -162,6 +162,7 @@ export const EVENT_LOG = 5;
 export const EVENT_LOAD = 6;
 export const EVENT_SAVE = 7;
 export const EVENT_MUSIC = 8;
+export const EVENT_SONG = 9;
 export const NO_BEAT = -1000.0;
 export const LOAD_MESH = 0;
 export const LOAD_TEXTURE = 1;
