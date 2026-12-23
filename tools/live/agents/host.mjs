@@ -2,7 +2,7 @@
 // one turn of it. Nothing else starts a turn: no timer, no retry, no other app when one hits a limit.
 // An app is opened as soon as it is chosen, so that the first answer doesn't wait for it to start.
 import { EventEmitter } from 'node:events';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +29,7 @@ const MAX_ANSWER = 4000;
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
-  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #now = null; #answered = false;
+  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false;
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
@@ -44,6 +44,7 @@ export class Host extends EventEmitter {
     this.#tools = createTools(bridge, {
       ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
     });
+    this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
     bridge.on('agent', (m) => this.#told(m));
@@ -336,7 +337,7 @@ export class Host extends EventEmitter {
       app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p), using: (u) => this.#uses(u),
     });
     let opened;
-    try { opened = await this.#agent.open(this.#sessions()[app.id]?.[this.#bridge.root]); } catch (e) {
+    try { opened = await this.#agent.open(this.#session(app.id)); } catch (e) {
       // A model chosen a while ago may be gone. That is no reason to fail for ever.
       if (!kept || !['failed', 'crashed'].includes(e.kind)) throw e;
       this.#choices.keep(app.id, {});
@@ -445,10 +446,16 @@ export class Host extends EventEmitter {
 
   #sessions() { try { return JSON.parse(readFileSync(this.#file, 'utf8')) ?? {}; } catch { return {}; } }
 
+  /** None from before the instructions or tools changed: an agent goes on as it did then, whatever it is told now. */
+  #session(app) {
+    const kept = this.#sessions()[app]?.[this.#bridge.root];
+    return kept?.ways === this.#ways ? kept.id : undefined;
+  }
+
   #remember(app, session) {
+    if ((this.#session(app) ?? null) === (session ?? null)) return;
     const all = this.#sessions();
-    if (all[app]?.[this.#bridge.root] === (session ?? undefined)) return;
-    all[app] = { ...all[app], [this.#bridge.root]: session ?? undefined };
+    all[app] = { ...all[app], [this.#bridge.root]: session ? { id: session, ways: this.#ways } : undefined };
     mkdirSync(join(this.#file, '..'), { recursive: true, mode: 0o700 });
     writeFileSync(this.#file, JSON.stringify(all), { mode: 0o600 });
   }

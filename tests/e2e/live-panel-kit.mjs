@@ -1,13 +1,104 @@
 // A person in an emulated headset, for the companion panel's tests: hands that point and touch, and a
 // recogniser that hears what it is told.
 
-/** Where things are on the open panel, in metres from its middle. Mirrors `Talk.new` in engine/live/panel_screens.blood. */
-const H = 0.016 * 2 + 0.034 + 0.0133 + 0.006 + 0.11305 + 0.0133 * 2 + 0.034 + 0.05 + 0.009 * 7;
-export const SPOTS = {
-  close: [0.146, H / 2 - 0.033], switch: [0.084, H / 2 - 0.033],
-  undo: [-0.1185, -H / 2 + 0.092], redo: [-0.0195, -H / 2 + 0.092], commands: [0.099, -H / 2 + 0.092],
-  talk: [-0.044, -H / 2 + 0.041], stop: [0.124, -H / 2 + 0.041],
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
+
+/** Heights of the three large screens, and what is on the bar under them: metres from the middle. */
+const TALK = 0.46096, ASK = 0.37972;
+const under = (high) => {
+  const y = -high / 2 - 0.036;
+  return { pin: [-0.196, y], grip: [-0.03, y], fold: [0.151, y], close: [0.212, y], corner: [0.252, -high / 2 - 0.075] };
 };
+/** Where things are on the open panel, from its middle. Mirrors `Talk.new` in engine/live/panel_screens.blood. */
+export const SPOTS = {
+  ...under(TALK), voice: [-0.037, 0.184], model: [0.0755, 0.184], switch: [0.181, 0.184], earlier: [0.195, 0.0651], later: [0.195, 0.0071],
+  undo: [-0.1565, -0.119], redo: [-0.0215, -0.119], commands: [0.135, -0.119], talk: [-0.054, -0.1805], stop: [0.17, -0.1805],
+};
+/** On a question. */
+export const ASKED = { ...under(ASK), refuse: [-0.139, -0.1399], allow: [0.031, -0.1399], more: [0.17, -0.1399] };
+export const WRIST = { talk: [-0.0565, -0.0215], more: [0.0555, -0.0215] };
+
+/** Entry `i` of a list of `n`, whose note takes `lines`. `tall` has the rows with a second line of small text. */
+export const item = (n, i, lines = 1, tall = []) => {
+  const rows = Math.ceil(n / 2), row = Math.floor(i / 2);
+  const heights = Array.from({ length: rows }, (_, r) => (tall.includes(r) ? 0.056 : 0.048));
+  const parts = [0.046, ...(lines ? [0.0088 * 1.9 * lines] : []), ...heights];
+  const high = 0.04 + parts.reduce((a, b) => a + b) + 0.0085 * (parts.length - 1);
+  const below = heights.slice(row + 1).reduce((a, b) => a + b + 0.0085, 0);
+  const wide = i === n - 1 && n % 2 ? 0 : 0.112;
+  return [i % 2 ? wide : -wide, -high / 2 + 0.02 + below + heights[row] / 2];
+};
+
+/** Hello, with a way to move the person about: at once, or on and on at a speed. */
+export function withTravel(dir) {
+  const path = join(dir, 'demos/hello/game.blood');
+  const change = (s, a, b) => { if (!s.includes(a)) throw new Error(`hello has no ${a}`); return s.replace(a, b); };
+  let s = readFileSync(path, 'utf8');
+  s = change(s, '    turned: f32\n}', '    turned: f32\n    drift: f32\n}');
+  s = change(s, 'turned: 0.0 }', 'turned: 0.0, drift: 0.0 }');
+  s = change(s, 'pub const TOOLS: str = r#"[{', `pub const TOOLS: str = r#"[{"name": "go", "description": "Moves the person."}, {`);
+  s = change(s, '    // The two that carry', `    if name == "go" {
+        w.rig.pos = math.Vec3.new(bxr.live.number_arg(args, "x") ?? 0.0, 0.0, bxr.live.number_arg(args, "z") ?? 0.0)
+        w.rig.yaw = bxr.live.number_arg(args, "yaw") ?? 0.0
+        g.drift = bxr.live.number_arg(args, "drift") ?? 0.0
+        return "gone"
+    }
+    // The two that carry`);
+  s = change(s, '    g.turned += f.dt * g.spin', '    g.turned += f.dt * g.spin\n    w.rig.pos.x += f.dt * g.drift\n    w.rig.yaw += f.dt * g.drift');
+  writeFileSync(path, s);
+}
+
+/** An agent, a page and a person in the headset. `prepare` may change the copy of the repository first. */
+export async function visit(t, { mode = 'VR', hands = false, before, prepare } = {}) {
+  const repo = copyRepo();
+  t.after(repo.remove);
+  prepare?.(repo.dir);
+  const agent = await startAgent(repo.dir);
+  t.after(() => agent.stop());
+  const browser = await openBrowser({ headset: true });
+  t.after(browser.close);
+  await browser.tab.addInitScript(person);
+  if (before) await browser.tab.addInitScript(before);
+  const page = await browser.tab.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (/panel/.test(m.text())) errors.push(m.text()); });
+  const { address } = (await agent.call('live_status')).data.to_connect;
+  const enter = async () => {
+    await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 30_000 });
+    await page.getByRole('button', { name: `Enter ${mode}` }).click();
+    await page.waitForFunction(() => window.app.x.input[3] > 0);
+    await page.evaluate(async (bare) => {
+      if (bare) headset.primaryInputMode = 'hand';
+      me.watch();
+      window.decisions = [];
+      app.live.addEventListener('decision', (e) => decisions.push(e.detail));
+      await me.frames(5);
+      me.put('left', [-0.4, 0.9, -0.1], [0, 0, 0, 1]);
+      me.put('right', [0.25, 1.2, -0.3], [0, 0, 0, 1]);
+      await me.frames(5);
+    }, hands);
+  };
+  await page.goto(address);
+  await enter();
+  const shot = async (name) => {
+    const { image } = await page.evaluate(() => app.live.screenshot(1024, { panel: true }));
+    writeFileSync(`dist/shots/live-panel-${name}.jpg`, Buffer.from(image, 'base64'));
+  };
+  /** Points the right hand at a place on whatever panel is open, and presses. */
+  const press = (spot) => page.evaluate(async (s) => {
+    await me.aim('right', me.at(me.seen(), s));
+    await me.press('right');
+  }, spot);
+  const tapY = () => page.evaluate(async () => { await me.press('left', 'y-button', 60); await me.frames(20); });
+  const state = () => page.evaluate(() => app.live.state);
+  const get = async (id) => (await agent.call('world_get', { entities: [id] })).data.entities[0];
+  return { repo, agent, page, errors, shot, press, tapY, state, get, enter, address };
+}
 
 /** Runs in the page before anything else. */
 export const person = () => {
@@ -45,19 +136,19 @@ export const person = () => {
     /** The panel as it opens in front of a level head. */
     panel(head = [0, 1.6, 0], yaw = 0) {
       const a = yaw + 0.25;
-      const pos = [head[0] - Math.sin(a) * 0.6, head[1] - 0.17, head[2] - Math.cos(a) * 0.6];
+      const pos = [head[0] - Math.sin(a) * 0.8, head[1] - 0.16, head[2] - Math.cos(a) * 0.8];
       return { pos, rot: level([pos[0] - head[0], pos[1] - head[1], pos[2] - head[2]]) };
     },
     /** Whichever panel is drawn, from its back plate: the largest flat thing among the panel's meshes. In
-     * the room, for a player whose `rig` in the world is known. */
-    seen({ pos: [ox, oy, oz], yaw } = { pos: [0, 0, 0], yaw: 0 }) {
+     * the room, for a player whose `rig` in the world is known. `width` picks one that is so wide. */
+    seen({ pos: [ox, oy, oz], yaw } = { pos: [0, 0, 0], yaw: 0 }, width = 0) {
       const { out, draws, inst } = window.app.x;
       let best = null, area = 0;
       for (let d = 0; d < out[0] * 4; d += 4) {
         if (draws[d] < 256) continue;
         for (let i = draws[d + 2]; i < draws[d + 2] + draws[d + 3]; i++) {
           const v = Array.from(inst.subarray(i * 12, i * 12 + 12));
-          if (v[8] * v[9] > area) { area = v[8] * v[9]; best = { pos: v.slice(0, 3), rot: v.slice(4, 8), size: v.slice(8, 11) }; }
+          if (v[8] * v[9] > area && (!width || Math.abs(v[8] - width) < 0.002)) { area = v[8] * v[9]; best = { pos: v.slice(0, 3), rot: v.slice(4, 8), size: v.slice(8, 11) }; }
         }
       }
       if (!best) return null;
@@ -96,6 +187,22 @@ export const person = () => {
         d.position.set(x + (to[0] - tip[0]) / k, y + (to[1] - tip[1]) / k, z + (to[2] - tip[2]) / k);
       }
       await frame();
+    },
+    /** Closes thumb and finger at a place. The emulator's hand jumps as it closes, so it starts from beside it. */
+    async pinch(side, to) {
+      const hand = headset.hands[side], at = () => { const i = 80 + (side === 'left' ? 0 : 232) + 32 + 9 * 8; return window.me.raw.slice(i, i + 3); };
+      const { x, y, z } = hand.position;
+      hand.position.set(x, y - 0.5, z + 0.3);
+      await window.me.frames(3);
+      const open = at();
+      hand.updatePinchValue(1);
+      await window.me.frames(3);
+      const jump = at().map((v, k) => v - open[k]);
+      hand.updatePinchValue(0);
+      await window.me.frames(10);
+      await window.me.touch(side, to.map((v, k) => v - jump[k]));
+      hand.updatePinchValue(1);
+      await window.me.frames(6);
     },
     async press(side, button = 'trigger', ms = 120) {
       const d = device(side);
