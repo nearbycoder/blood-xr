@@ -202,6 +202,32 @@ test('a world opens to fill the window, takes the keyboard, and gives everything
   assert.deepEqual(errors, []);
 });
 
+test('the pencil is there once a world is opened, and Escape leaves it before it leaves the world', async (t) => {
+  const { page: p, errors, close } = await open('/dist/site/demos/');
+  t.after(close);
+  await settled(p);
+  const world = p.locator('.world').last();
+  const pencil = world.locator('blood-xr .change');
+  await world.scrollIntoViewIfNeeded();
+  await p.waitForFunction(() => [...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').state === 'running');
+  assert.equal(await pencil.isVisible(), false, 'not on a picture of a world');
+  await world.locator('[data-open]').click();
+  await p.waitForFunction(() => document.documentElement.classList.contains('inside') && !document.querySelector('canvas.over.on'));
+  await pencil.click();
+  await p.waitForFunction(() => [...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').app.editing);
+  assert.equal(await world.locator('.about').isVisible(), false);
+  await p.waitForTimeout(700);
+  await p.screenshot({ path: 'dist/shots/edit-site.png' });
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(() => ![...document.querySelectorAll('.world')].at(-1).querySelector('blood-xr').app.editing);
+  assert.ok(await p.evaluate(() => document.documentElement.classList.contains('inside')), 'still in the world');
+  assert.ok(await world.locator('.about').isVisible());
+  await p.screenshot({ path: 'dist/shots/edit-site-off.png' });
+  await p.keyboard.press('Escape');
+  await p.waitForFunction(() => !document.documentElement.classList.contains('inside'));
+  assert.deepEqual(errors, []);
+});
+
 test('without WebGL2 it is an ordinary page, and still a readable one', async (t) => {
   const { page: p, close } = await open('/dist/site/');
   t.after(close);

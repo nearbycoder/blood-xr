@@ -81,7 +81,24 @@ A visitor who changes nothing downloads nothing for this. `node tools/build.mjs 
 
 Put both on the site. Without the second, the pencil says that this world can't be changed right now.
 
-SIZES
+Sizes in KB, as they are and compressed with gzip. "Before" is the same world without any of this:
+
+| | Before | Now, for everybody | When changing things |
+|---|---|---|---|
+| atrium | 582 / 227 | 623 / 245 | 1383 / 536 |
+| bench-world | 215 / 87 | 235 / 94 | 1009 / 398 |
+| bloodstream | 440 / 171 | 479 / 189 | 1248 / 487 |
+| capillary | 488 / 193 | 530 / 211 | 1340 / 518 |
+| heart | 588 / 232 | 629 / 250 | 1336 / 525 |
+| hello | 96 / 38 | 132 / 55 | 980 / 387 |
+| murmuration | 438 / 168 | 464 / 183 | 1210 / 469 |
+| nightwatch | 718 / 265 | 752 / 281 | 1488 / 574 |
+| slicer | 646 / 267 | 684 / 284 | 1448 / 584 |
+| workbench | 607 / 240 | 642 / 256 | 1428 / 558 |
+
+The 15 to 18 KB that everybody downloads are for handing the world over. What a world's `keep` function returns goes with it, and so does all the code that makes it, so keep that small.
+
+Measured in Node on an Apple M5 Max, without drawing, in the Atrium with its 7,134 things: a frame takes 0.09 ms in either build, with 40 changes or with none, and 0.15 ms while the mode is on. Handing the world over takes about 12 ms, once, and saving 40 changes 0.1 ms. In `hello` the second build adds 0.5 µs to a frame. None of this has been measured in a headset.
 
 A page from `tools/dev.mjs` has one build that can do all this already.
 
