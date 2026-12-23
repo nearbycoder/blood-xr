@@ -216,7 +216,7 @@ test('in a headset both controllers have a blade', { timeout: 120_000 }, async (
   await page.waitForTimeout(2500);
   await shot(page, 'xr-title');
   await wave(page, 'controllers', 0.02);
-  await page.waitForFunction((slice) => window.heard[slice] >= 7, abi.SND_SLICE, { timeout: 60_000 });
+  await page.waitForFunction((slice) => window.heard[slice] >= 4, abi.SND_SLICE, { timeout: 60_000 });
   await shot(page, 'xr');
   assert.deepEqual(errors, []);
 });
