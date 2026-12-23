@@ -53,6 +53,7 @@ export function noisePixels() {
   const main = lattice(4, 23);
   const cross = lattice(8, 37);
   const bend = lattice(8, 41);
+  const mid = lattice(16, 47);
   const fine = lattice(32, 53);
   const cloud = [lattice(4, 61), lattice(8, 67), lattice(16, 71), lattice(64, 73)];
   const swell = [lattice(4, 83), lattice(8, 89), lattice(16, 97)];
@@ -62,12 +63,16 @@ export function noisePixels() {
     for (let i = 0; i < size; i++, at++) {
       const x = i / size;
       const y = j / size;
-      // Bent, because straight noise makes round loops and stone cracks along wandering lines.
+      // Stripes bent by noise: they wander across and meet, as cracks do, where noise alone closes
+      // into rings. Whole numbers of stripes, so that the edges fit.
       const bx = big(x, y) * 0.20 + bend(x, y) * 0.05 + fine(x, y) * 0.008;
       const by = big(y, x) * 0.20 + bend(y, x) * 0.05 + fine(y, x) * 0.008;
-      const vein = Math.min(Math.abs(main(x + bx, y + by)), Math.abs(cross(x + by * 0.7, y - bx * 0.7)) * 1.15 + 0.03);
+      const rough = bend(x + by, y + bx) * 0.12 + cross(x, y) * 0.09 + mid(x, y) * 0.06 + fine(x, y) * 0.022;
+      const long = Math.abs(Math.sin(Math.PI * (x * 2 + y + main(x, y) * 0.46 + rough))) * 0.55;
+      const short = Math.abs(Math.sin(Math.PI * (x - y * 3 + main(y, x) * 0.52 - rough * 1.2))) * 0.42 + 0.02 + Math.max(big(x, y), 0) * 0.5;
+      const vein = Math.min(long, short);
       const clouds = cloud[0](x + bx, y + by) + cloud[1](x + by, y) * 0.6 + cloud[2](x, y) * 0.35 + cloud[3](x, y) * 0.22;
-      out[at * 4] = byte(vein * 2.4);
+      out[at * 4] = byte(vein * 1.9);
       out[at * 4 + 1] = byte(0.5 + clouds * 0.75);
       height[at] = swell[0](x, y) + swell[1](x, y) * 0.5 + swell[2](x, y) * 0.22;
     }

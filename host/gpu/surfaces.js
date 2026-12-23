@@ -65,10 +65,13 @@ fn stone(tint: vec3f, light: vec3f, at: vec3f, world: vec3f, param: f32, n: vec3
   let metal = material.metallic;
   var shift = vec2f(0.37, 0.71) * param;
   var joint = 0.0;
+  var q = flatten_out(at);
   if (material.params.y > 0.0) {
     // The side of the slab this is, from the mesh's own shape.
     let f = abs(cross(dpdx(at), dpdy(at)) * 4096.0);
     let p = select(select(at.xy, at.zy, f.x > f.z), at.xz, f.y > max(f.x, f.z));
+    // Cut flat, so the pattern lies square on each side.
+    q = p;
     let size = material.params.yz;
     let cell = p / size;
     let id = floor(cell);
@@ -79,13 +82,16 @@ fn stone(tint: vec3f, light: vec3f, at: vec3f, world: vec3f, param: f32, n: vec3
     joint = max(line.x, line.y);
     shift += fract(id * vec2f(0.618, 0.325) + id.yx * vec2f(0.137, 0.719));
   }
-  let q = flatten_out(at) / material.params.x + shift;
+  q = q / material.params.x + shift;
   let wide = pattern(q);
   let fine = pattern(q.yx * 2.63 + 0.31);
   let cloud = wide.g * 0.7 + fine.g * 0.3;
   let crack = 1.0 - smoothstep(0.0, 0.055 + 0.7 * fwidth(wide.r), wide.r * (0.55 + 0.9 * fine.g));
   let hair = 1.0 - smoothstep(0.0, 0.05 + 0.7 * fwidth(fine.r), fine.r);
-  let vein = clamp(crack + hair * 0.38 * smoothstep(0.42, 0.75, wide.g), 0.0, 1.0);
+  // A vein fades in and out along its way, with a stain either side of it.
+  let stain = 1.0 - smoothstep(0.0, 0.42, wide.r);
+  let vein = clamp(crack * (0.12 + 0.88 * smoothstep(0.38, 0.66, fine.g)) + stain * stain * 0.22
+    + hair * 0.30 * smoothstep(0.50, 0.75, wide.g), 0.0, 1.0);
   var c = tint * mix(1.35, 0.42, smoothstep(0.25, 0.78, cloud));
   c = mix(c, material.emissive, vein) * (1.0 - 0.8 * joint);
 
@@ -108,7 +114,7 @@ fn water(uv: vec2f, world: vec3f, param: f32, v: vec3f) -> vec4f {
   var slope = (pattern(p / material.params.y + vec2f(0.011, 0.007) * t).ba
     + pattern(p.yx / (material.params.y * 0.43) - vec2f(0.013, 0.009) * t).ab - 1.0) * material.params.x;
   var cover = 1.0;
-  if (BLEND) {
+  if (BLEND && param >= 0.0) {
     // Three crests behind one front, dying out as it widens.
     let to = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
     let r = length(to);

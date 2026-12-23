@@ -1,42 +1,51 @@
-/// Builds what never moves: walls, floors, ceilings and stone furniture, one mesh for each room.
+/// Builds what never moves: walls, floors, vaults, mouldings and stone furniture.
 ///
 /// Every surface has its own rectangle of a light map, which `bake.mjs` paints with the light that
-/// reaches it. The meshes are then drawn unlit with that picture, so soft shadows and light bouncing
-/// off a coloured wall cost a headset nothing. After changing anything here, bake again.
+/// reaches it, bounces and soft shadows included. A surface is made of one of a few stones, and every
+/// stone of a room is a mesh of its own, because each is a material of its own. After changing anything
+/// here, bake again.
 ///
-/// The whole part of a vertex's `u` names the stone or paint of the surface. The map repeats, so the
-/// GPU doesn't notice, and the baker needs no second description of the building.
+/// Two tools make nearly all of it. `face` is a flat wall with openings. `sweep` runs a drawn line along
+/// a path, which is a cornice, the moulding round an arch, a column, a vault or a round table, depending
+/// on the path.
 namespace atrium
 
+/// The light map is the left half of a picture. The right half is the room as its middle sees it.
 pub const MAP_W: u32 = 1024
 pub const MAP_H: u32 = 1024
+const PICTURE_W: f32 = 2048.0
 
-/// Surfaces the baker knows. Their colours are in `bake.mjs`.
-pub const PLASTER: u32 = 0
-pub const FLOOR: u32 = 1
-pub const STONE: u32 = 2
-pub const CEILING: u32 = 3
-/// The feature wall of each room, `PAINT + zone`.
-pub const PAINT: u32 = 3
-/// The inside of each arch.
-pub const ARCH_PAINT: u32 = 8
-pub const EARTH: u32 = 12
-/// The wall that the arches are in.
-pub const BLOOD: u32 = 14
+/// What things are made of. `bake.mjs` knows them by number too.
+pub const RED: u64 = 0
+pub const BLACK: u64 = 1
+pub const BONE: u64 = 2
+pub const PLASTER: u64 = 3
+pub const BRASS: u64 = 4
+pub const NICHE: u64 = 5
+/// Mouldings and columns: `BONE` again, on its own so that a small model can do without it.
+pub const TRIM: u64 = 6
+pub const TONES: u64 = 7
 
 /// Texels per metre, where someone looks closely and where nobody does.
-const FINE: f32 = 31.0
-const PLAIN: f32 = 23.0
-const COARSE: f32 = 12.0
+const FINE: f32 = 34.0
+const PLAIN: f32 = 24.0
+const COARSE: f32 = 11.0
 
-/// Sides of an arch, and of round furniture.
+/// How much finer than that each map can be and still hold everything.
+pub const HALL_GRAIN: f32 = 0.83
+pub const ROOM_GRAIN: f32 = 1.4
+
+/// Sides of an arch, of a round thing, and of the vault.
 const BEND: u64 = 16
 const ROUND: u64 = 32
+const VAULT: u64 = 30
 
 /// Hands out rectangles of the light map. Surfaces ask for theirs while they are built, and `pack`
 /// places them all at the end, tallest first, which wastes the least.
 pub struct Atlas {
     priv charts: Vec<Chart> = []
+    /// Times as many texels to a metre as the numbers above say.
+    pub grain: f32 = 1.0
     /// Texel lines in use, after packing.
     pub top: u32 = 0
 }
@@ -46,51 +55,53 @@ const GAP: u32 = 4
 
 /// One surface's rectangle: `w` by `h` metres, and where it went.
 @derive(Copy)
-priv struct Chart { w: f32, h: f32, wide: u32, high: u32, tone: u32, x: u32 = 0, y: u32 = 0 }
+priv struct Chart { w: f32, h: f32, wide: u32, high: u32, x: u32 = 0, y: u32 = 0 }
 
 /// Asks for a rectangle and returns its number.
-priv fn Atlas.chart(mut a: Atlas, w: f32, h: f32, fine: f32, tone: u32) -> u32 {
-    let wide = std.num.max((w * fine + 0.5).to_u32() + 1, 3)
-    let high = std.num.max((h * fine + 0.5).to_u32() + 1, 3)
-    a.charts.push(Chart { w, h, wide, high, tone })
+priv fn Atlas.chart(mut a: Atlas, w: f32, h: f32, fine: f32) -> u32 {
+    let wide = std.num.max((w * fine * a.grain + 0.5).to_u32() + 1, 3)
+    let high = std.num.max((h * fine * a.grain + 0.5).to_u32() + 1, 3)
+    a.charts.push(Chart { w, h, wide: std.num.min(wide, MAP_W), high: std.num.min(high, MAP_W) })
     a.charts.len().to_u32() - 1
 }
 
-/// Places every rectangle, in rows as tall as their first.
+/// The map's width in steps that rectangles are placed by.
+const STEPS: u64 = 256
+const STEP: u32 = 4
+
+/// Places every rectangle, tallest first, each where it can sit lowest on those already there.
 pub fn Atlas.pack(mut a: Atlas) {
-    let left: u32 = 0
-    let row: u32 = 0
-    a.top = 0
+    let floor: [u32; 256] = [0; 256]
     let done: Vec<bool> = []
     for _ in 0..a.charts.len() { done.push(false) }
+    a.top = 0
     for _ in 0..a.charts.len() {
-        // The tallest that still fits this row, or the tallest of all for a new one.
-        let best = pick_chart(a.charts, done, MAP_W - std.num.min(left, MAP_W))
-        if best is .None {
-            left = 0
-            a.top += row + GAP
-            row = 0
-            best = pick_chart(a.charts, done, MAP_W)
-        }
-        let .Some(i) = best else { assert false; return }
-        a.charts[i].x = left
-        a.charts[i].y = a.top
-        left += a.charts[i].wide + GAP
-        row = std.num.max(row, a.charts[i].high)
+        let i = tallest(a.charts, done)
         done[i] = true
+        let wide = std.num.min(((a.charts[i].wide + GAP + STEP - 1) / STEP).to_u64(), STEPS)
+        let best: u32 = 0xffff_ffff
+        let at: u64 = 0
+        for x in 0..=STEPS - wide {
+            let y: u32 = 0
+            for k in x..x + wide {
+                if floor[k] > y { y = floor[k] }
+                if y >= best { break }
+            }
+            if y < best { best = y; at = x }
+        }
+        for k in at..at + wide { floor[k] = best + a.charts[i].high + GAP }
+        a.charts[i].x = at.to_u32() * STEP
+        a.charts[i].y = best
+        a.top = std.num.max(a.top, best + a.charts[i].high)
     }
-    a.top += row
     assert a.top <= MAP_H
 }
 
-priv fn pick_chart(charts: [Chart], done: [bool], room: u32) -> Option<u64> {
-    let best: Option<u64> = .None
+priv fn tallest(charts: [Chart], done: [bool]) -> u64 {
+    let best: u64 = 0
+    let high: u32 = 0
     for i in 0..charts.len() {
-        if done[i] || charts[i].wide > room { continue }
-        if best is .Some(b) {
-            if charts[b].high >= charts[i].high { continue }
-        }
-        best = .Some(i)
+        if !done[i] && charts[i].high > high { high = charts[i].high; best = i }
     }
     best
 }
@@ -100,7 +111,7 @@ priv fn pick_chart(charts: [Chart], done: [bool], room: u32) -> Option<u64> {
 priv fn Chart.uv(c: Chart, m: math.Vec2) -> math.Vec2 {
     let s = c.x.to_f32() + 0.5 + m.x / c.w * (c.wide - 1).to_f32()
     let t = c.y.to_f32() + 0.5 + m.y / c.h * (c.high - 1).to_f32()
-    math.Vec2.new(s / MAP_W.to_f32() + c.tone.to_f32(), t / MAP_H.to_f32())
+    math.Vec2.new(s / PICTURE_W, t / MAP_H.to_f32())
 }
 
 /// An opening in a wall, measured from its lower left corner. An arch rises half its width above `y1`.
@@ -116,38 +127,74 @@ priv fn Hole.rise(h: Hole, x: f32) -> f32 {
     h.y1 + std.f32.sqrt(std.f32.max(r * r - d * d, 0.0))
 }
 
-/// A mesh being built in a room's own space.
+/// A flat wall to build on: a corner, along, and up. It faces `u` cross `v`.
+@derive(Copy)
+priv struct Plane { o: math.Vec3, u: math.Vec3, v: math.Vec3 }
+
+priv fn Plane.at(p: Plane, x: f32, y: f32) -> math.Vec3 { p.o.add(p.u.scale(x)).add(p.v.scale(y)) }
+priv fn Plane.n(p: Plane) -> math.Vec3 { p.u.cross(p.v) }
+
+/// A place on a path that a line is swept along. A point (x, y) of the line goes to
+/// `at + side * x + out * y`, and `norm` is the way `side` faces when that is a mitre.
+@derive(Copy)
+priv struct Step { at: math.Vec3, side: math.Vec3, out: math.Vec3, norm: math.Vec3 }
+
+priv fn Step.put(k: Step, p: math.Vec2) -> math.Vec3 { k.at.add(k.side.scale(p.x)).add(k.out.scale(p.y)) }
+priv fn step(at: math.Vec3, side: math.Vec3, out: math.Vec3) -> Step { Step { at, side, out, norm: side } }
+
+/// One room's meshes, one for each stone, in the room's own space while they are built.
 pub struct Shell {
-    mesh: bxr.geo.Mesh
+    meshes: Vec<bxr.geo.Mesh>
     /// The rectangle each vertex belongs to. Until `finish`, its uv is in metres.
-    charts: Vec<u32>
+    charts: Vec<Vec<u32>>
     at: bxr.input.Pose
 }
 
-priv fn Shell.new(at: bxr.input.Pose) -> Shell { Shell { mesh: bxr.geo.Mesh.new(), charts: [], at } }
-
-priv fn Shell.vertex(mut s: Shell, p: math.Vec3, n: math.Vec3, chart: u32, u: f32, v: f32) -> u32 {
-    s.charts.push(chart)
-    s.mesh.vertex(s.at.point(p), s.at.rot.mul_vec3(n), u, v)
-}
-
-/// The mesh, once its surfaces have their places on the map.
-pub fn Shell.finish(move s: Shell, a: Atlas) -> bxr.geo.Mesh {
-    for i in 0..s.charts.len() {
-        s.mesh.set_uv(i, a.charts[s.charts[i].to_u64()].uv(s.mesh.uv(i)))
+priv fn Shell.new(at: bxr.input.Pose) -> Shell {
+    let s = Shell { meshes: [], charts: [], at }
+    for _ in 0..TONES {
+        s.meshes.push(bxr.geo.Mesh.new())
+        s.charts.push([])
     }
-    s.mesh
+    s
 }
 
-/// A flat rectangle from corner `o` along `u` and `v`, facing `u` cross `v`, with holes in it.
+priv fn Shell.vertex(mut s: Shell, tone: u64, p: math.Vec3, n: math.Vec3, chart: u32, u: f32, v: f32) -> u32 {
+    s.charts[tone].push(chart)
+    let at = s.at.point(p)
+    let to = s.at.rot.mul_vec3(n)
+    s.meshes[tone].vertex(at, to, u, v)
+}
+
+/// Puts the meshes in the world, once their surfaces have places on the map. Stones a room doesn't use
+/// get an empty mesh, so that a mesh's number says where it belongs.
+pub fn Shell.finish(move s: Shell, mut w: bxr.World, a: Atlas) -> Vec<bxr.MeshId> {
+    let out: Vec<bxr.MeshId> = []
+    let tone: u64 = 0
+    for m in move s.meshes {
+        for i in 0..s.charts[tone].len() {
+            let uv = a.charts[s.charts[tone][i].to_u64()].uv(m.uv(i))
+            m.set_uv(i, uv)
+        }
+        out.push(w.mesh(m))
+        tone += 1
+    }
+    out
+}
+
+/// A flat rectangle with holes in it. With a `crown`, its upper edge is half an ellipse that rises so
+/// far above `h`.
 priv fn Shell.face(
-    mut s: Shell, mut a: Atlas, o: math.Vec3, u: math.Vec3, v: math.Vec3, w: f32, h: f32,
-    tone: u32, fine: f32, holes: [Hole],
+    mut s: Shell, mut a: Atlas, p: Plane, w: f32, h: f32, tone: u64, fine: f32, holes: [Hole], crown: f32 = 0.0,
 ) {
-    let c = a.chart(w, h, fine, tone)
-    let n = u.cross(v)
+    let c = a.chart(w, h + crown, fine)
+    let n = p.n()
     let xs: Vec<f32> = [0.0, w]
     let ys: Vec<f32> = [0.0, h]
+    if crown > 0.0 {
+        ys.push(h + crown)
+        for i in 1..VAULT { cut(mut xs, w * 0.5 * (1.0 - std.f32.cos(i.to_f32() * std.f32.PI / VAULT.to_f32()))) }
+    }
     for k in holes {
         cut(mut ys, k.y0)
         cut(mut ys, k.y1)
@@ -160,29 +207,38 @@ priv fn Shell.face(
             let x1 = xs[i + 1]
             let lo0 = ys[j]
             let lo1 = ys[j]
+            let hi0 = ys[j + 1]
+            let hi1 = ys[j + 1]
             let mx = (x0 + x1) * 0.5
             let my = (ys[j] + ys[j + 1]) * 0.5
             let open = false
             for k in holes {
                 if mx < k.x0 || mx > k.x1 || my < k.y0 || my > k.top() { continue }
                 if my < k.y1 { open = true; continue }
-                lo0 = k.rise(x0)
-                lo1 = k.rise(x1)
+                lo0 = std.f32.max(lo0, k.rise(x0))
+                lo1 = std.f32.max(lo1, k.rise(x1))
             }
             if open { continue }
-            let y1 = ys[j + 1]
-            let p = [
-                math.Vec2.new(x0, lo0), math.Vec2.new(x1, lo1), math.Vec2.new(x1, y1), math.Vec2.new(x0, y1),
+            if my > h {
+                hi0 = std.f32.min(hi0, h + crown * lift(x0 / w))
+                hi1 = std.f32.min(hi1, h + crown * lift(x1 / w))
+            }
+            let left = hi0 - lo0 > 0.0002
+            let right = hi1 - lo1 > 0.0002
+            if !left && !right { continue }
+            let q = [
+                math.Vec2.new(x0, lo0), math.Vec2.new(x1, lo1), math.Vec2.new(x1, hi1), math.Vec2.new(x0, hi0),
             ]
             let id: [u32; 4] = [0; 4]
-            for q in 0..4u64 {
-                id[q] = s.vertex(o.add(u.scale(p[q].x)).add(v.scale(p[q].y)), n, c, p[q].x, p[q].y)
-            }
-            if lo1 < y1 { s.mesh.triangle(id[0], id[1], id[2]) }
-            if lo0 < y1 { s.mesh.triangle(id[0], id[2], id[3]) }
+            for k in 0..4u64 { id[k] = s.vertex(tone, p.at(q[k].x, q[k].y), n, c, q[k].x, q[k].y) }
+            if right { s.meshes[tone].triangle(id[0], id[1], id[2]) }
+            if left { s.meshes[tone].triangle(id[0], id[2], id[3]) }
         }
     }
 }
+
+/// The height of half an ellipse one wide, at `x` from 0 to 1.
+priv fn lift(x: f32) -> f32 { std.f32.sqrt(std.f32.max(1.0 - (x * 2.0 - 1.0) * (x * 2.0 - 1.0), 0.0)) }
 
 /// Where an arch's outline has its corners, evenly by angle.
 priv fn bend(k: Hole, i: u64) -> f32 {
@@ -207,179 +263,560 @@ priv fn cut(mut list: Vec<f32>, x: f32) {
     list[at] = x
 }
 
-/// A curved strip along +Z from `z0` to `z1`, over the points of `line`, facing left of its travel.
-/// Its shading is smooth.
-priv fn Shell.vault(mut s: Shell, mut a: Atlas, line: [math.Vec2], z0: f32, z1: f32, tone: u32, fine: f32) {
-    let long: f32 = 0.0
-    for i in 1..line.len() { long += line[i].distance(line[i - 1]) }
-    let c = a.chart(long, z1 - z0, fine, tone)
-    let along: f32 = 0.0
+/// A point of a swept line with one of its two sides' normals.
+@derive(Copy)
+priv struct Row { p: math.Vec2, n: math.Vec2, v: f32, last: bool = false }
+
+/// Runs a line along a path. What faces outside is on the right as you follow the line, as in
+/// `bxr.geo.lathe`. Bends of more than about 35 degrees in the line stay sharp.
+priv fn Shell.sweep(mut s: Shell, mut a: Atlas, path: [Step], line: [math.Vec2], tone: u64, fine: f32) {
+    let rows: Vec<Row> = []
+    let tall: f32 = 0.0
+    let widest = line[0]
     for i in 0..line.len() {
-        if i > 0 { along += line[i].distance(line[i - 1]) }
-        let before = line[if i == 0 { 0 } else { i - 1 }]
-        let after = line[std.num.min(i + 1, line.len() - 1)]
-        let d = after.sub(before)
-        let n = math.Vec3.new(-d.y, d.x, 0.0).normalize_or_zero()
-        let p = s.vertex(line[i].extend(z0), n, c, along, 0.0)
-        let q = s.vertex(line[i].extend(z1), n, c, along, z1 - z0)
+        if line[i].x > widest.x { widest = line[i] }
+        let before = if i > 0 { right_of(line, i - 1) } else { math.Vec2.ZERO }
+        let after = if i + 1 < line.len() { right_of(line, i) } else { math.Vec2.ZERO }
+        if i > 0 { tall += line[i].distance(line[i - 1]) }
+        if i > 0 && i + 1 < line.len() && before.dot(after) < 0.82 {
+            rows.push(Row { p: line[i], n: before, v: tall, last: true })
+            rows.push(Row { p: line[i], n: after, v: tall })
+        } else {
+            rows.push(Row { p: line[i], n: before.add(after).normalize_or_zero(), v: tall, last: i + 1 == line.len() })
+        }
+    }
+    let long: f32 = 0.0
+    for i in 1..path.len() { long += path[i].put(widest).distance(path[i - 1].put(widest)) }
+    let c = a.chart(long, tall, fine)
+    let along: f32 = 0.0
+    let many = rows.len().to_u32()
+    for i in 0..path.len() {
+        let k = path[i]
+        if i > 0 { along += k.put(widest).distance(path[i - 1].put(widest)) }
+        let first: u32 = 0
+        for j in 0..rows.len() {
+            let r = rows[j]
+            let p = k.put(r.p)
+            let n = k.norm.scale(r.n.x).add(k.out.scale(r.n.y)).normalize_or_zero()
+            let id = s.vertex(tone, p, n, c, along, r.v)
+            if j == 0 { first = id }
+        }
         if i == 0 { continue }
-        s.mesh.triangle(p - 2, q, p)
-        s.mesh.triangle(p - 2, q - 2, q)
+        for j in 0..rows.len() {
+            if rows[j].last { continue }
+            let b0 = first + j.to_u32()
+            s.quad(tone, b0 - many, b0, b0 + 1, b0 + 1 - many)
+        }
     }
 }
 
-/// The wall at the back of an arch, in its outline. `foot` is the middle of its lower edge.
-priv fn Shell.arch_end(mut s: Shell, mut a: Atlas, foot: math.Vec3, tone: u32) {
-    let c = a.chart(ARCH_HALF * 2.0, ARCH_SPRING + ARCH_HALF, PLAIN, tone)
-    let n = math.Vec3.Z
-    let mid = s.vertex(foot.add(math.Vec3.new(0.0, ARCH_SPRING, 0.0)), n, c, ARCH_HALF, ARCH_SPRING)
-    let was = mid
-    for i in 0..=BEND + 2 {
-        let p = math.Vec2.new(ARCH_HALF, 0.0)
-        if i == BEND + 2 {
-            p.x = -ARCH_HALF
-        } else if i > 0 {
-            let (sin, cos) = std.f32.sin_cos((i - 1).to_f32() * std.f32.PI / BEND.to_f32())
-            p = math.Vec2.new(ARCH_HALF * cos, ARCH_SPRING + ARCH_HALF * sin)
-        }
-        let v = s.vertex(foot.add(p.extend(0.0)), n, c, p.x + ARCH_HALF, p.y)
-        if i > 0 { s.mesh.triangle(mid, was, v) }
+priv fn right_of(line: [math.Vec2], i: u64) -> math.Vec2 {
+    let d = line[i + 1].sub(line[i])
+    math.Vec2.new(d.y, -d.x).normalize_or_zero()
+}
+
+/// Two triangles that face the way their corners' normals do, without those that have no area.
+priv fn Shell.quad(mut s: Shell, tone: u64, a: u32, b: u32, c: u32, d: u32) {
+    s.corner(tone, a, b, c)
+    s.corner(tone, a, c, d)
+}
+
+priv fn Shell.corner(mut s: Shell, tone: u64, a: u32, b: u32, c: u32) {
+    let p = s.meshes[tone].position(a.to_u64())
+    let q = s.meshes[tone].position(b.to_u64())
+    let r = s.meshes[tone].position(c.to_u64())
+    let n = q.sub(p).cross(r.sub(p))
+    if n.length() < 0.0000001 { return }
+    let to = s.meshes[tone].normal(a.to_u64()).add(s.meshes[tone].normal(b.to_u64())).add(s.meshes[tone].normal(c.to_u64()))
+    if n.dot(to) > 0.0 { s.meshes[tone].triangle(a, b, c) } else { s.meshes[tone].triangle(a, c, b) }
+}
+
+/// The outline of an arch on a wall: up one side, over, and down the other. `mid` is its middle along
+/// the wall, `foot` its lower edge and `spring` where it starts to bend.
+priv fn arch_path(p: Plane, mid: f32, half: f32, foot: f32, spring: f32) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let n = p.n()
+    out.push(step(p.at(mid - half, foot), p.u.neg(), n))
+    for i in 0..=BEND {
+        let (sin, cos) = std.f32.sin_cos(std.f32.PI - i.to_f32() * std.f32.PI / BEND.to_f32())
+        out.push(step(p.at(mid + half * cos, spring + half * sin), p.u.scale(cos).add(p.v.scale(sin)), n))
+    }
+    out.push(step(p.at(mid + half, foot), p.u, n))
+    out
+}
+
+/// Straight along a wall from `x0` to `x1`, for a moulding whose line has up for x and out for y.
+priv fn level_path(p: Plane, x0: f32, x1: f32, y: f32) -> [Step; 2] {
+    [step(p.at(x0, y), p.v, p.n()), step(p.at(x1, y), p.v, p.n())]
+}
+
+/// Round an upright axis, from one angle to another. An angle of 0 looks along +Z.
+priv fn turn_path(at: math.Vec3, from: f32, to: f32, sides: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in 0..=sides {
+        let (sin, cos) = std.f32.sin_cos(from + (to - from) * i.to_f32() / sides.to_f32())
+        out.push(step(at, math.Vec3.new(sin, 0.0, cos), math.Vec3.Y))
+    }
+    out
+}
+
+/// The wall at the back of an arch, in its outline.
+priv fn Shell.arch_end(mut s: Shell, mut a: Atlas, p: Plane, mid: f32, half: f32, foot: f32, spring: f32, tone: u64, fine: f32) {
+    let c = a.chart(half * 2.0, spring + half - foot, fine)
+    let n = p.n()
+    let hub = s.vertex(tone, p.at(mid, spring), n, c, half, spring - foot)
+    let path = arch_path(p, mid, half, foot, spring)
+    let was = hub
+    let first = hub
+    for i in 0..path.len() {
+        let d = path[i].at.sub(p.o)
+        let v = s.vertex(tone, path[i].at, n, c, d.dot(p.u) - mid + half, d.dot(p.v) - foot)
+        if i > 0 { s.corner(tone, hub, was, v) } else { first = v }
         was = v
     }
-    s.mesh.triangle(mid, was, mid + 1)
+    s.corner(tone, hub, was, first)
+}
+
+/// A flat rectangle that nothing is cut out of.
+priv fn Shell.slab(mut s: Shell, mut a: Atlas, o: math.Vec3, u: math.Vec3, v: math.Vec3, w: f32, h: f32, tone: u64, fine: f32) {
+    s.face(mut a, Plane { o, u, v }, w, h, tone, fine, [])
 }
 
 /// The top and sides of a block. Its underside is never seen.
-priv fn Shell.block(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3, tone: u32, fine: f32) {
+priv fn Shell.block(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3, tone: u64, fine: f32) {
     let x = math.Vec3.X
     let y = math.Vec3.Y
     let z = math.Vec3.Z
     let d = hi.sub(lo)
-    s.face(mut a, math.Vec3.new(lo.x, hi.y, hi.z), x, z.neg(), d.x, d.z, tone, fine, [])
-    s.sides(mut a, lo, hi, tone, fine)
+    s.slab(mut a, math.Vec3.new(lo.x, hi.y, hi.z), x, z.neg(), d.x, d.z, tone, fine)
+    s.slab(mut a, math.Vec3.new(lo.x, lo.y, hi.z), x, y, d.x, d.y, tone, fine)
+    s.slab(mut a, math.Vec3.new(hi.x, lo.y, lo.z), x.neg(), y, d.x, d.y, tone, fine)
+    s.slab(mut a, math.Vec3.new(hi.x, lo.y, hi.z), z.neg(), y, d.z, d.y, tone, fine)
+    s.slab(mut a, math.Vec3.new(lo.x, lo.y, lo.z), z, y, d.z, d.y, tone, fine)
 }
 
-priv fn Shell.sides(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3, tone: u32, fine: f32) {
-    let x = math.Vec3.X
-    let y = math.Vec3.Y
-    let z = math.Vec3.Z
-    let d = hi.sub(lo)
-    s.face(mut a, math.Vec3.new(lo.x, lo.y, hi.z), x, y, d.x, d.y, tone, fine, [])
-    s.face(mut a, math.Vec3.new(hi.x, lo.y, lo.z), x.neg(), y, d.x, d.y, tone, fine, [])
-    s.face(mut a, math.Vec3.new(hi.x, lo.y, hi.z), z.neg(), y, d.z, d.y, tone, fine, [])
-    s.face(mut a, math.Vec3.new(lo.x, lo.y, lo.z), z, y, d.z, d.y, tone, fine, [])
-}
+// ── Lines to sweep ─────────────────────────────────────────────────────────────────────────────
+// Read them from where the moulding leaves the wall above, down its face, to where it meets it below.
 
-/// A round block.
-priv fn Shell.drum(mut s: Shell, mut a: Atlas, foot: math.Vec3, r: f32, h: f32, tone: u32) {
-    let side = a.chart(std.f32.TAU * r, h, PLAIN, tone)
-    let top = a.chart(r * 2.0, r * 2.0, PLAIN, tone)
-    let mid = s.vertex(foot.add(math.Vec3.new(0.0, h, 0.0)), math.Vec3.Y, top, r, r)
-    for i in 0..=ROUND {
-        let turn = i.to_f32() * std.f32.TAU / ROUND.to_f32()
-        let (sin, cos) = std.f32.sin_cos(turn)
-        let n = math.Vec3.new(sin, 0.0, cos)
-        let low = foot.add(n.scale(r))
-        let high = low.add(math.Vec3.new(0.0, h, 0.0))
-        let p = s.vertex(low, n, side, turn * r, 0.0)
-        let _ = s.vertex(high, n, side, turn * r, h)
-        let _ = s.vertex(high, math.Vec3.Y, top, r + sin * r, r - cos * r)
-        if i == 0 { continue }
-        s.mesh.triangle(p - 3, p, p + 1)
-        s.mesh.triangle(p - 3, p + 1, p - 2)
-        s.mesh.triangle(mid, p - 1, p + 2)
+/// A part of a circle from one angle to another, for the round and hollow parts of a moulding.
+priv fn arc(mut out: Vec<math.Vec2>, x: f32, y: f32, r: f32, from: f32, to: f32, sides: u64) {
+    for i in 0..=sides {
+        let (sin, cos) = std.f32.sin_cos(from + (to - from) * i.to_f32() / sides.to_f32())
+        out.push(math.Vec2.new(x + r * cos, y + r * sin))
     }
 }
 
-/// The hole in the court's ceiling, seen from above: west, north, east and south edges.
-pub const SKY_X0: f32 = -3.6
-pub const SKY_X1: f32 = 5.0
-pub const SKY_Z0: f32 = -4.3
-pub const SKY_Z1: f32 = 3.9
-const SKY_DEEP: f32 = 0.5
-const BEAMS: u64 = 5
-/// The slot in a room's ceiling, over its far wall.
-const SLOT_HALF: f32 = 2.5
-priv fn slot_wide(zone: u64) -> f32 {
-    // The sun reaches the far walls of the western rooms. It must stay above what is written there.
-    if zone == ENGINE || zone == FRAME { 0.72 } else { 1.15 }
+/// The great cornice that the vault stands on.
+priv fn cornice(deep: f32, tall: f32) -> Vec<math.Vec2> {
+    let q = std.f32.HALF_PI
+    let l: Vec<math.Vec2> = [math.Vec2.new(0.0, 0.0), math.Vec2.new(0.0, deep), math.Vec2.new(-tall * 0.22, deep)]
+    // Hollow, a step, then a round, and a flat band under it.
+    arc(mut l, -tall * 0.62, deep, tall * 0.36, 0.0 , -q, 4)
+    l.push(math.Vec2.new(-tall * 0.68, deep - tall * 0.36))
+    arc(mut l, -tall * 0.76, deep - tall * 0.40, tall * 0.08, q * 0.8, q * 2.2, 3)
+    l.push(math.Vec2.new(-tall * 0.86, deep * 0.12))
+    l.push(math.Vec2.new(-tall, deep * 0.12))
+    l.push(math.Vec2.new(-tall, 0.0))
+    l
 }
+
+/// A band with a round edge above and below.
+priv fn string_course(deep: f32, tall: f32) -> Vec<math.Vec2> {
+    let l: Vec<math.Vec2> = [math.Vec2.new(tall, 0.0), math.Vec2.new(tall, deep * 0.55), math.Vec2.new(tall * 0.72, deep * 0.55)]
+    arc(mut l, tall * 0.42, deep * 0.55, deep * 0.45, 0.6, 2.54, 4)
+    l.push(math.Vec2.new(tall * 0.1, deep * 0.4))
+    l.push(math.Vec2.new(0.0, deep * 0.4))
+    l.push(math.Vec2.new(0.0, 0.0))
+    l
+}
+
+/// The moulding round an opening, from its outer edge to the opening.
+priv fn archivolt(wide: f32, deep: f32) -> Vec<math.Vec2> {
+    let l: Vec<math.Vec2> = [math.Vec2.new(wide, 0.0), math.Vec2.new(wide, deep), math.Vec2.new(wide * 0.80, deep)]
+    l.push(math.Vec2.new(wide * 0.66, deep * 0.55))
+    l.push(math.Vec2.new(wide * 0.36, deep * 0.55))
+    arc(mut l, wide * 0.18, deep * 0.45, wide * 0.17, 0.0, std.f32.PI, 4)
+    l.push(math.Vec2.new(0.0, 0.0))
+    l
+}
+
+/// What a wall stands on.
+priv fn skirting(tall: f32) -> [math.Vec2; 6] {
+    [
+        math.Vec2.new(tall, 0.0), math.Vec2.new(tall, 0.018), math.Vec2.new(tall - 0.05, 0.045), math.Vec2.new(tall - 0.07, 0.045)
+        math.Vec2.new(tall - 0.07, 0.06), math.Vec2.new(0.0, 0.06),
+    ]
+}
+
+/// A column with its foot and head, as a line to turn about its axis, from the floor to `h`.
+priv fn column(r: f32, h: f32) -> Vec<math.Vec2> {
+    let q = std.f32.HALF_PI
+    let l: Vec<math.Vec2> = [math.Vec2.new(r * 1.55, 0.0), math.Vec2.new(r * 1.55, 0.20)]
+    l.push(math.Vec2.new(r * 1.42, 0.20))
+    arc(mut l, r * 1.30, 0.26, 0.055, -q, q, 4)
+    l.push(math.Vec2.new(r * 1.16, 0.33))
+    arc(mut l, r * 1.10, 0.375, 0.035, -q, q, 2)
+    l.push(math.Vec2.new(r * 1.02, 0.45))
+    // A little thinner towards the top, as they always were.
+    l.push(math.Vec2.new(r, h * 0.4))
+    l.push(math.Vec2.new(r * 0.88, h - 0.52))
+    arc(mut l, r * 0.92, h - 0.49, 0.03, -q, q, 2)
+    l.push(math.Vec2.new(r * 0.90, h - 0.44))
+    // The bell of its head.
+    l.push(math.Vec2.new(r * 0.95, h - 0.30))
+    l.push(math.Vec2.new(r * 1.12, h - 0.19))
+    l.push(math.Vec2.new(r * 1.42, h - 0.11))
+    l.push(math.Vec2.new(r * 1.62, h - 0.09))
+    l.push(math.Vec2.new(r * 1.62, h))
+    l
+}
+
+/// A round pedestal for something to stand on, closed at the top.
+priv fn pedestal(r: f32, h: f32) -> Vec<math.Vec2> {
+    let q = std.f32.HALF_PI
+    let l: Vec<math.Vec2> = [math.Vec2.new(r, 0.0), math.Vec2.new(r, 0.09), math.Vec2.new(r * 0.94, 0.09)]
+    arc(mut l, r * 0.86, 0.125, 0.032, -q, q, 4)
+    l.push(math.Vec2.new(r * 0.78, 0.18))
+    l.push(math.Vec2.new(r * 0.72, 0.26))
+    l.push(math.Vec2.new(r * 0.70, h - 0.24))
+    l.push(math.Vec2.new(r * 0.78, h - 0.15))
+    l.push(math.Vec2.new(r * 0.95, h - 0.09))
+    l.push(math.Vec2.new(r, h - 0.075))
+    l.push(math.Vec2.new(r, h - 0.012))
+    l.push(math.Vec2.new(r - 0.012, h))
+    l.push(math.Vec2.new(0.0, h))
+    l
+}
+
+// ── The court ──────────────────────────────────────────────────────────────────────────────────
+
+/// Where a small world stands in its arch, and how high.
+pub const STAGE_BACK: f32 = 0.58
+pub const STAGE_H: f32 = 0.86
+pub const PLINTH: f32 = 0.33
+
+/// Where the wall changes from marble to plaster.
+const DADO: f32 = 3.62
+const COLUMN: f32 = 0.20
+/// Where the ribs of the vault and the columns under them are.
+const RIBS: [f32; 8] = [0.0, -2.8, -5.6, -8.4, -11.2, -14.0, 1.62, 6.02]
+
+/// The great window.
+pub const GLASS_HALF: f32 = 2.15
+pub const GLASS_FOOT: f32 = 1.02
+
+/// A small window up in a side wall: half its width, its foot and where it bends.
+const HIGH_HALF: f32 = 0.60
+const HIGH_FOOT: f32 = 3.98
+const HIGH_SPRING: f32 = 4.62
+
+/// A side wall seen from the court: -1 the western one, 1 the eastern. Along it runs `along_side`.
+priv fn side_plane(side: f32) -> Plane {
+    if side < 0.0 {
+        return Plane { o: math.Vec3.new(-COURT_X, 0.0, COURT_S), u: math.Vec3.NEG_Z, v: math.Vec3.Y }
+    }
+    Plane { o: math.Vec3.new(COURT_X, 0.0, COURT_N), u: math.Vec3.Z, v: math.Vec3.Y }
+}
+
+/// How far along a side wall a place in the court is.
+priv fn along_side(side: f32, z: f32) -> f32 { if side < 0.0 { COURT_S - z } else { z - COURT_N } }
 
 /// The court, with the doorways and the arches.
 pub fn court_shell(mut a: Atlas) -> Shell {
     let s = Shell.new(bxr.input.Pose.IDENTITY)
-    let x = math.Vec3.X
-    let y = math.Vec3.Y
-    let z = math.Vec3.Z
-    let wide = COURT_X * 2.0
-    let deep = COURT_Z * 2.0
-    s.face(mut a, math.Vec3.new(-COURT_X, 0.0, COURT_Z), x, z.neg(), wide, deep, FLOOR, FINE, [])
-    let arches: Vec<Hole> = []
-    for i in 0..ARCHES {
-        let m = arch_x(i) + COURT_X
-        arches.push(Hole { x0: m - ARCH_HALF, x1: m + ARCH_HALF, y0: 0.0, y1: ARCH_SPRING, arch: true })
-    }
-    s.face(mut a, math.Vec3.new(-COURT_X, 0.0, -COURT_Z), x, y, wide, COURT_H, BLOOD, FINE, arches)
-    s.face(mut a, math.Vec3.new(COURT_X, 0.0, COURT_Z), x.neg(), y, wide, COURT_H, PLASTER, PLAIN, [])
-    let doors = [door_hole(COURT_Z - ROOM_Z), door_hole(COURT_Z + ROOM_Z)]
-    s.face(mut a, math.Vec3.new(-COURT_X, 0.0, COURT_Z), z.neg(), y, deep, COURT_H, PLASTER, PLAIN, doors)
-    s.face(mut a, math.Vec3.new(COURT_X, 0.0, -COURT_Z), z, y, deep, COURT_H, PLASTER, PLAIN, doors)
-
-    for i in 0..ARCHES {
-        let m = arch_x(i)
-        let tone = ARCH_PAINT + i.to_u32()
-        let back = -COURT_Z - ARCH_DEEP
-        s.face(mut a, math.Vec3.new(m - ARCH_HALF, 0.0, -COURT_Z), x, z.neg(), ARCH_HALF * 2.0, ARCH_DEEP, STONE, PLAIN, [])
-        s.arch_end(mut a, math.Vec3.new(m, 0.0, back), tone)
-        let line: Vec<math.Vec2> = []
-        // Up the right side, over, and down the left, so that it faces in.
-        line.push(math.Vec2.new(m + ARCH_HALF, 0.0))
-        for k in 0..=BEND {
-            let (sin, cos) = std.f32.sin_cos(k.to_f32() * std.f32.PI / BEND.to_f32())
-            line.push(math.Vec2.new(m + ARCH_HALF * cos, ARCH_SPRING + ARCH_HALF * sin))
-        }
-        line.push(math.Vec2.new(m - ARCH_HALF, 0.0))
-        s.vault(mut a, line, back, -COURT_Z, tone, PLAIN)
-        s.drum(mut a, math.Vec3.new(m, 0.0, -COURT_Z - STAGE_BACK), 0.42, STAGE_H, STONE)
-    }
-
-    for zone in 1..ZONES {
-        s.at = room_pose(zone)
-        // From the room's face of the wall, at 0, out to the court's.
-        let near = math.Vec3.new(-DOOR_HALF, 0.0, WALL)
-        s.face(mut a, near, x, z.neg(), DOOR_HALF * 2.0, WALL, STONE, PLAIN, [])
-        s.face(mut a, near, z.neg(), y, WALL, DOOR_H, PLASTER, PLAIN, [])
-        s.face(mut a, math.Vec3.new(DOOR_HALF, 0.0, 0.0), z, y, WALL, DOOR_H, PLASTER, PLAIN, [])
-        s.face(mut a, math.Vec3.new(-DOOR_HALF, DOOR_H, 0.0), x, z, DOOR_HALF * 2.0, WALL, PLASTER, PLAIN, [])
-    }
-    s.at = bxr.input.Pose.IDENTITY
-    let f = furniture(COURT)
-    for i in 0..f.len() / 2 {
-        if i == 1 {
-            s.bed(mut a, f[2], f[3])
-        } else {
-            s.block(mut a, f[i * 2], f[i * 2 + 1], STONE, PLAIN)
-        }
-    }
+    s.court_floor(mut a)
+    for side in [-1.0f32, 1.0] { s.court_side(mut a, side) }
+    s.court_north(mut a)
+    s.court_south(mut a)
+    for i in 0..ARCHES { s.niche(mut a, i) }
+    s.doorways(mut a)
     s
+}
+
+priv fn Shell.court_floor(mut s: Shell, mut a: Atlas) {
+    let x = math.Vec3.X
+    let z = math.Vec3.Z
+    let edge = POOL_HALF + RIM * 0.5
+    let round = Hole { x0: COURT_X - edge, x1: COURT_X + edge, y0: 0.0, y1: 0.0, arch: true }
+    s.face(
+        mut a, Plane { o: math.Vec3.new(COURT_X, 0.0, POOL_END), u: x.neg(), v: z }, COURT_X * 2.0, COURT_S - POOL_END,
+        BLACK, FINE, [round],
+    )
+    let long = POOL_END - COURT_N
+    s.slab(mut a, math.Vec3.new(-COURT_X, 0.0, POOL_END), x, z.neg(), COURT_X - edge, long, BLACK, FINE)
+    s.slab(mut a, math.Vec3.new(edge, 0.0, POOL_END), x, z.neg(), COURT_X - edge, long, BLACK, FINE)
+
+    // The rim of the pool: up from the floor, over a rounded edge, and down into the water.
+    let path: Vec<Step> = [step(math.Vec3.new(-POOL_HALF, 0.0, COURT_N), x.neg(), math.Vec3.Y)]
+    for i in 0..=BEND + 4 {
+        let (sin, cos) = std.f32.sin_cos(std.f32.PI - i.to_f32() * std.f32.PI / (BEND + 4).to_f32())
+        let d = math.Vec3.new(cos, 0.0, sin)
+        path.push(step(math.Vec3.new(0.0, 0.0, POOL_END).add(d.scale(POOL_HALF)), d, math.Vec3.Y))
+    }
+    path.push(step(math.Vec3.new(POOL_HALF, 0.0, COURT_N), x, math.Vec3.Y))
+    let q = std.f32.HALF_PI
+    let l: Vec<math.Vec2> = [math.Vec2.new(RIM, 0.0), math.Vec2.new(RIM, RIM_H * 0.45), math.Vec2.new(RIM - 0.025, RIM_H * 0.45)]
+    arc(mut l, RIM - 0.06, RIM_H - 0.04, 0.04, 0.0, q, 4)
+    arc(mut l, 0.04, RIM_H - 0.04, 0.04, q, q * 2.0, 4)
+    l.push(math.Vec2.new(0.0, 0.0))
+    s.sweep(mut a, path, l, BONE, FINE)
+    // A line of brass in the floor round it, and one down each walkway.
+    let line = [math.Vec2.new(RIM + 0.30, 0.0015), math.Vec2.new(RIM + 0.265, 0.0015)]
+    s.sweep(mut a, path, line, BRASS, COARSE)
+    for side in [-1.0f32, 1.0] {
+        let at = side * (COURT_X - 0.58)
+        s.slab(mut a, math.Vec3.new(at - 0.0175, 0.0015, COURT_S - 0.4), x, z.neg(), 0.035, COURT_S - COURT_N - 0.8, BRASS, COARSE)
+    }
+    // What the tree stands on.
+    s.sweep(mut a, turn_path(math.Vec3.new(TREE_AT.x, 0.0, TREE_AT.z), 0.0, std.f32.TAU, ROUND), [
+        math.Vec2.new(ISLAND, 0.0), math.Vec2.new(ISLAND, 0.17), math.Vec2.new(ISLAND - 0.03, 0.20)
+        math.Vec2.new(ISLAND - 0.16, 0.20), math.Vec2.new(ISLAND - 0.19, 0.17), math.Vec2.new(ISLAND - 0.19, 0.12),
+    ], BONE, PLAIN)
+    s.sweep(mut a, turn_path(math.Vec3.new(TREE_AT.x, 0.0, TREE_AT.z), 0.0, std.f32.TAU, 20), [
+        math.Vec2.new(ISLAND - 0.17, 0.13), math.Vec2.new(0.4, 0.24), math.Vec2.new(0.0, TREE_AT.y),
+    ], NICHE, PLAIN)
+}
+
+priv fn Shell.court_side(mut s: Shell, mut a: Atlas, side: f32) {
+    let p = side_plane(side)
+    let long = COURT_S - COURT_N
+    let low: Vec<Hole> = [door_hole(along_side(side, SIDE_DOOR))]
+    let high: Vec<Hole> = []
+    let first = if side < 0.0 { 0u64 } else { ARCHES / 2 }
+    for i in first..first + ARCHES / 2 {
+        let m = along_side(side, arch_z(i))
+        low.push(Hole { x0: m - ARCH_HALF, x1: m + ARCH_HALF, y0: 0.0, y1: ARCH_SPRING, arch: true })
+        high.push(Hole { x0: m - HIGH_HALF, x1: m + HIGH_HALF, y0: HIGH_FOOT - DADO, y1: HIGH_SPRING - DADO, arch: true })
+        s.sweep(mut a, arch_path(p, m, ARCH_HALF, 0.0, ARCH_SPRING), archivolt(0.19, 0.075), TRIM, PLAIN)
+        s.sweep(mut a, arch_path(p, m, HIGH_HALF, HIGH_FOOT, HIGH_SPRING), archivolt(0.12, 0.05), TRIM, PLAIN)
+        // Its reveal and its sill.
+        s.sweep(mut a, arch_path(p, m, HIGH_HALF, HIGH_FOOT, HIGH_SPRING), [math.Vec2.ZERO, math.Vec2.new(0.0, -WALL)], PLASTER, PLAIN)
+        s.sweep(mut a, level_path(p, m - HIGH_HALF - 0.16, m + HIGH_HALF + 0.16, HIGH_FOOT), [
+            math.Vec2.new(0.0, -WALL), math.Vec2.new(0.0, 0.09), math.Vec2.new(-0.06, 0.09), math.Vec2.new(-0.09, 0.0),
+        ], TRIM, PLAIN)
+    }
+    s.face(mut a, p, long, DADO, RED, FINE, low)
+    s.face(mut a, Plane { o: p.at(0.0, DADO), u: p.u, v: p.v }, long, SPRING - DADO, PLASTER, PLAIN, high)
+    s.sweep(mut a, level_path(p, 0.0, long, DADO), string_course(0.10, 0.13), TRIM, PLAIN)
+    s.sweep(mut a, level_path(p, 0.0, long, SPRING), cornice(0.34, 0.34), TRIM, PLAIN)
+    // Between the openings, what the wall stands on.
+    let x: f32 = 0.0
+    let gaps: Vec<Hole> = low
+    for _ in 0..=gaps.len() {
+        let next: Option<Hole> = .None
+        for g in gaps { if g.x0 >= x { if next is .Some(b) { if g.x0 < b.x0 { next = .Some(g) } } else { next = .Some(g) } } }
+        let to = if next is .Some(g) { g.x0 - 0.19 } else { long }
+        if to - x > 0.05 { s.sweep(mut a, level_path(p, x, to, 0.0), skirting(0.30), BLACK, PLAIN) }
+        if next is .Some(g) { x = g.x1 + 0.19 }
+    }
+    for z in RIBS {
+        let at = math.Vec3.new(side * COURT_X, 0.0, z)
+        let from = if side < 0.0 { 0.0 } else { std.f32.PI }
+        s.sweep(mut a, turn_path(at, from, from + std.f32.PI, 10), column(COLUMN, SPRING - 0.30), TRIM, PLAIN)
+    }
+    s.door_case(mut a, p, along_side(side, SIDE_DOOR))
+}
+
+/// The moulding round a door, with a small cornice over it. `m` is the door's middle along the wall.
+priv fn Shell.door_case(mut s: Shell, mut a: Atlas, p: Plane, m: f32) {
+    let line = archivolt(0.20, 0.09)
+    let n = p.n()
+    let left = p.at(m - DOOR_HALF, DOOR_H)
+    let right = p.at(m + DOOR_HALF, DOOR_H)
+    let mitre_left = p.v.sub(p.u)
+    let mitre_right = p.v.add(p.u)
+    s.sweep(mut a, [
+        step(p.at(m - DOOR_HALF, 0.0), p.u.neg(), n), Step { at: left, side: mitre_left, out: n, norm: p.u.neg() },
+    ], line, TRIM, PLAIN)
+    s.sweep(mut a, [
+        Step { at: left, side: mitre_left, out: n, norm: p.v }, Step { at: right, side: mitre_right, out: n, norm: p.v },
+    ], line, TRIM, PLAIN)
+    s.sweep(mut a, [
+        Step { at: right, side: mitre_right, out: n, norm: p.u }, step(p.at(m + DOOR_HALF, 0.0), p.u, n),
+    ], line, TRIM, PLAIN)
+    // Its cornice, with ends that turn back to the wall.
+    let half = DOOR_HALF + 0.30
+    let y = DOOR_H + 0.58
+    let head = cornice(0.17, 0.17)
+    s.sweep(mut a, level_path(p, m - half, m + half, y), head, TRIM, PLAIN)
+    for k in [-1.0f32, 1.0] {
+        let at = p.at(m + half * k, y)
+        let c = a.chart(0.17, 0.17, PLAIN)
+        let hub = s.vertex(TRIM, at, p.u.scale(k), c, 0.0, 0.0)
+        for i in 0..head.len() {
+            let v = s.vertex(TRIM, at.add(p.v.scale(head[i].x)).add(n.scale(head[i].y)), p.u.scale(k), c, head[i].y, -head[i].x)
+            if i > 0 { s.corner(TRIM, hub, v - 1, v) }
+        }
+    }
 }
 
 priv fn door_hole(m: f32) -> Hole { Hole { x0: m - DOOR_HALF, x1: m + DOOR_HALF, y0: 0.0, y1: DOOR_H } }
 
-/// Where a small world stands in its arch.
-pub const STAGE_BACK: f32 = 1.35
-pub const STAGE_H: f32 = 0.78
-
-/// The bed for the tree: a rim, and earth inside it.
-priv fn Shell.bed(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3) {
-    let rim: f32 = 0.12
-    let w = hi.x - lo.x
-    let hole = Hole { x0: rim, x1: w - rim, y0: rim, y1: w - rim }
-    s.face(mut a, math.Vec3.new(lo.x, hi.y, hi.z), math.Vec3.X, math.Vec3.NEG_Z, w, w, STONE, PLAIN, [hole])
-    s.sides(mut a, lo, hi, STONE, PLAIN)
-    let at = math.Vec3.new(lo.x + rim, hi.y - 0.06, hi.z - rim)
-    s.face(mut a, at, math.Vec3.X, math.Vec3.NEG_Z, w - rim * 2.0, w - rim * 2.0, EARTH, COARSE, [])
+/// The northern wall, with the great window and two doors.
+priv fn Shell.court_north(mut s: Shell, mut a: Atlas) {
+    let p = Plane { o: math.Vec3.new(-COURT_X, 0.0, COURT_N), u: math.Vec3.X, v: math.Vec3.Y }
+    let glass = Hole { x0: COURT_X - GLASS_HALF, x1: COURT_X + GLASS_HALF, y0: GLASS_FOOT, y1: SPRING, arch: true }
+    let west = COURT_X - NORTH_DOOR
+    let east = COURT_X + NORTH_DOOR
+    s.face(mut a, p, COURT_X * 2.0, SPRING, RED, PLAIN, [glass, door_hole(west), door_hole(east)], COURT_H - SPRING)
+    let around = arch_path(p, COURT_X, GLASS_HALF, GLASS_FOOT, SPRING)
+    s.sweep(mut a, around, archivolt(0.34, 0.16), TRIM, PLAIN)
+    s.sweep(mut a, around, [math.Vec2.ZERO, math.Vec2.new(0.0, -WALL)], TRIM, PLAIN)
+    s.sweep(mut a, level_path(p, COURT_X - GLASS_HALF - 0.42, COURT_X + GLASS_HALF + 0.42, GLASS_FOOT), [
+        math.Vec2.new(0.0, -WALL), math.Vec2.new(0.0, 0.22), math.Vec2.new(-0.08, 0.22), math.Vec2.new(-0.16, 0.10)
+        math.Vec2.new(-0.24, 0.08), math.Vec2.new(-0.24, 0.0),
+    ], TRIM, PLAIN)
+    for (x0, x1) in [(0.0f32, COURT_X - GLASS_HALF - 0.34), (COURT_X + GLASS_HALF + 0.34, COURT_X * 2.0)] {
+        s.sweep(mut a, level_path(p, x0, x1, SPRING), cornice(0.34, 0.34), TRIM, PLAIN)
+        s.sweep(mut a, level_path(p, x0, x1, DADO), string_course(0.10, 0.13), TRIM, PLAIN)
+    }
+    for (x0, x1) in [(0.0f32, west - DOOR_HALF - 0.2), (west + DOOR_HALF + 0.2, east - DOOR_HALF - 0.2), (east + DOOR_HALF + 0.2, COURT_X * 2.0)] {
+        s.sweep(mut a, level_path(p, x0, x1, 0.0), skirting(0.30), BLACK, PLAIN)
+    }
+    s.door_case(mut a, p, west)
+    s.door_case(mut a, p, east)
+    // The bronze that holds the panes.
+    let z = COURT_N - PANE_BACK + 0.03
+    for i in 0..=PANES_X {
+        let x = (i.to_f32() - PANES_X.to_f32() * 0.5) * PANE_W
+        let big = i == 2 || i == PANES_X - 2
+        s.bar(mut a, math.Vec3.new(x, GLASS_FOOT, z), math.Vec3.new(x, SPRING + GLASS_HALF, z), if big { 0.055 } else { 0.022 })
+    }
+    for i in 1..PANES_Y {
+        let y = GLASS_FOOT + i.to_f32() * PANE_H
+        s.bar(mut a, math.Vec3.new(-GLASS_HALF, y, z), math.Vec3.new(GLASS_HALF, y, z), if i == PANE_SPRING { 0.055 } else { 0.022 })
+    }
 }
+
+/// The panes of the great window: how many, how big, and how deep in the wall.
+pub const PANES_X: u64 = 8
+pub const PANES_Y: u64 = 9
+pub const PANE_SPRING: u64 = 6
+pub const PANE_W: f32 = GLASS_HALF * 2.0 / 8.0
+pub const PANE_H: f32 = (SPRING - GLASS_FOOT) / 6.0
+pub const PANE_BACK: f32 = 0.26
+
+/// A bronze bar with a ridge towards the south.
+priv fn Shell.bar(mut s: Shell, mut a: Atlas, from: math.Vec3, to: math.Vec3, half: f32) {
+    let side = math.Vec3.Z.cross(to.sub(from).normalize_or_zero())
+    let line = [
+        math.Vec2.new(half, -0.03), math.Vec2.new(half, half * 0.4), math.Vec2.new(half * 0.35, half * 1.2)
+        math.Vec2.new(-half * 0.35, half * 1.2), math.Vec2.new(-half, half * 0.4), math.Vec2.new(-half, -0.03),
+    ]
+    s.sweep(mut a, [step(from, side, math.Vec3.Z), step(to, side, math.Vec3.Z)], line, BRASS, COARSE)
+}
+
+/// The southern wall, behind someone who has just come in: a tall blind arch with a bench in it.
+priv fn Shell.court_south(mut s: Shell, mut a: Atlas) {
+    let p = Plane { o: math.Vec3.new(COURT_X, 0.0, COURT_S), u: math.Vec3.NEG_X, v: math.Vec3.Y }
+    let half: f32 = 2.4
+    let big = Hole { x0: COURT_X - half, x1: COURT_X + half, y0: 0.0, y1: DADO, arch: true }
+    s.face(mut a, p, COURT_X * 2.0, SPRING, RED, PLAIN, [big], COURT_H - SPRING)
+    let around = arch_path(p, COURT_X, half, 0.0, DADO)
+    s.sweep(mut a, around, archivolt(0.30, 0.12), TRIM, PLAIN)
+    s.sweep(mut a, around, [math.Vec2.ZERO, math.Vec2.new(0.0, -0.3)], RED, PLAIN)
+    let back = Plane { o: p.o.add(math.Vec3.new(0.0, 0.0, 0.3)), u: p.u, v: p.v }
+    s.arch_end(mut a, back, COURT_X, half, 0.0, DADO, NICHE, PLAIN)
+    for (x0, x1) in [(0.0f32, COURT_X - half - 0.3), (COURT_X + half + 0.3, COURT_X * 2.0)] {
+        s.sweep(mut a, level_path(p, x0, x1, SPRING), cornice(0.34, 0.34), TRIM, PLAIN)
+        s.sweep(mut a, level_path(p, x0, x1, DADO), string_course(0.10, 0.13), TRIM, PLAIN)
+        s.sweep(mut a, level_path(p, x0, x1, 0.0), skirting(0.30), BLACK, PLAIN)
+    }
+    let f = furniture(COURT)
+    // The table the map lies on: a slab with a brass edge, on one thick leg.
+    let leg = math.Vec3.new(MAP_AT.x - 0.17, 0.0, MAP_AT.z - 0.17)
+    s.block(mut a, leg, leg.add(math.Vec3.new(0.34, MAP_AT.y - 0.07, 0.34)), BLACK, PLAIN)
+    s.block(mut a, leg.sub(math.Vec3.new(0.06, 0.0, 0.06)), leg.add(math.Vec3.new(0.40, 0.08, 0.40)), BLACK, PLAIN)
+    s.block(mut a, math.Vec3.new(f[0].x + 0.006, MAP_AT.y - 0.075, f[0].z + 0.006), math.Vec3.new(f[1].x - 0.006, MAP_AT.y - 0.03, f[1].z - 0.006), BRASS, COARSE)
+    s.block(mut a, math.Vec3.new(f[0].x, MAP_AT.y - 0.03, f[0].z), f[1], BLACK, PLAIN)
+    s.slab(mut a, math.Vec3.new(-half, 0.0, COURT_S + 0.3), math.Vec3.X, math.Vec3.NEG_Z, half * 2.0, 0.3, BLACK, PLAIN)
+    s.block(mut a, f[2], f[3], BONE, PLAIN)
+}
+
+/// The inside of an arch, with what its small world stands on.
+priv fn Shell.niche(mut s: Shell, mut a: Atlas, i: u64) {
+    let was = s.at
+    s.at = arch_pose(i)
+    let p = Plane { o: math.Vec3.ZERO, u: math.Vec3.X, v: math.Vec3.Y }
+    let around = arch_path(p, 0.0, ARCH_HALF, 0.0, ARCH_SPRING)
+    s.sweep(mut a, around, [math.Vec2.ZERO, math.Vec2.new(0.0, -ARCH_DEEP)], NICHE, PLAIN)
+    let back = Plane { o: math.Vec3.new(0.0, 0.0, -ARCH_DEEP), u: p.u, v: p.v }
+    s.arch_end(mut a, back, 0.0, ARCH_HALF, 0.0, ARCH_SPRING, NICHE, PLAIN)
+    // A band of bone at the back edge, so that the arch is drawn twice.
+    s.sweep(mut a, arch_path(back, 0.0, ARCH_HALF - 0.10, 0.0, ARCH_SPRING), [
+        math.Vec2.new(0.10, 0.05), math.Vec2.new(0.02, 0.05), math.Vec2.new(0.0, 0.03), math.Vec2.new(0.0, 0.0),
+    ], TRIM, COARSE)
+    s.slab(mut a, math.Vec3.new(-ARCH_HALF, 0.0, 0.0), math.Vec3.X, math.Vec3.NEG_Z, ARCH_HALF * 2.0, ARCH_DEEP, BLACK, PLAIN)
+    s.slab(mut a, math.Vec3.new(-ARCH_HALF, 0.0015, 0.0), math.Vec3.X, math.Vec3.NEG_Z, ARCH_HALF * 2.0, 0.035, BRASS, COARSE)
+    s.sweep(mut a, turn_path(math.Vec3.new(0.0, 0.0, -STAGE_BACK), 0.0, std.f32.TAU, 24), pedestal(PLINTH, STAGE_H), BLACK, PLAIN)
+    s.sweep(mut a, turn_path(math.Vec3.new(0.0, 0.0, -STAGE_BACK), 0.0, std.f32.TAU, 24), [
+        math.Vec2.new(PLINTH + 0.004, STAGE_H - 0.062), math.Vec2.new(PLINTH + 0.004, STAGE_H - 0.024),
+    ], BRASS, COARSE)
+    s.at = was
+}
+
+/// The way through the wall at each room's door.
+priv fn Shell.doorways(mut s: Shell, mut a: Atlas) {
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    for zone in 1..ZONES {
+        s.at = room_pose(zone)
+        // From the room's face of the wall, at 0, out to the court's.
+        let near = math.Vec3.new(-DOOR_HALF, 0.0, WALL)
+        s.slab(mut a, near, x, z.neg(), DOOR_HALF * 2.0, WALL, BLACK, PLAIN)
+        s.slab(mut a, near.add(math.Vec3.new(0.0, 0.0015, -WALL * 0.5 + 0.02)), x, z.neg(), DOOR_HALF * 2.0, 0.04, BRASS, COARSE)
+        s.slab(mut a, near, z.neg(), y, WALL, DOOR_H, BONE, PLAIN)
+        s.slab(mut a, math.Vec3.new(DOOR_HALF, 0.0, 0.0), z, y, WALL, DOOR_H, BONE, PLAIN)
+        s.slab(mut a, math.Vec3.new(-DOOR_HALF, DOOR_H, 0.0), x, z, DOOR_HALF * 2.0, WALL, BONE, PLAIN)
+    }
+    s.at = bxr.input.Pose.IDENTITY
+}
+
+/// Across the court under its vault, from the eastern wall to the western one.
+priv fn over_court(z: f32) -> Vec<Step> {
+    let rise = COURT_H - SPRING
+    let out: Vec<Step> = []
+    for i in 0..=VAULT {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.PI / VAULT.to_f32())
+        let n = math.Vec3.new(-cos / COURT_X, -sin / rise, 0.0).normalize_or_zero()
+        out.push(step(math.Vec3.new(COURT_X * cos, SPRING + rise * sin, z), math.Vec3.Z, n))
+    }
+    out
+}
+
+/// The court's vault, on its own so that the model of the building can leave it off.
+pub fn vault_shell(mut a: Atlas) -> Shell {
+    let s = Shell.new(bxr.input.Pose.IDENTITY)
+    let rise = COURT_H - SPRING
+    let long = COURT_S - COURT_N
+    s.sweep(mut a, over_court(COURT_N), [math.Vec2.new(long, 0.0), math.Vec2.new(0.0, 0.0)], PLASTER, COARSE)
+    for z in RIBS {
+        s.sweep(mut a, over_court(z), [
+            math.Vec2.new(0.17, 0.0), math.Vec2.new(0.17, 0.09), math.Vec2.new(0.12, 0.10), math.Vec2.new(0.10, 0.17)
+            math.Vec2.new(0.05, 0.20), math.Vec2.new(-0.05, 0.20), math.Vec2.new(-0.10, 0.17), math.Vec2.new(-0.12, 0.10)
+            math.Vec2.new(-0.17, 0.09), math.Vec2.new(-0.17, 0.0),
+        ], TRIM, COARSE)
+    }
+    // A rib along the top, and two more between it and the walls.
+    for k in [0.5f32, 0.29, 0.71] {
+        let (sin, cos) = std.f32.sin_cos(k * std.f32.PI)
+        let n = math.Vec3.new(-cos / COURT_X, -sin / rise, 0.0).normalize_or_zero()
+        let at = math.Vec3.new(COURT_X * cos, SPRING + rise * sin, COURT_N)
+        let side = n.cross(math.Vec3.Z)
+        s.sweep(mut a, [step(at, side, n), step(at.add(math.Vec3.new(0.0, 0.0, long)), side, n)], [
+            math.Vec2.new(0.10, 0.0), math.Vec2.new(0.09, 0.07), math.Vec2.new(0.04, 0.11), math.Vec2.new(-0.04, 0.11)
+            math.Vec2.new(-0.09, 0.07), math.Vec2.new(-0.10, 0.0),
+        ], TRIM, COARSE)
+    }
+    s
+}
+
+// ── The rooms ──────────────────────────────────────────────────────────────────────────────────
+
+/// The slot in a room's ceiling, over its far wall.
+const SLOT_HALF: f32 = 2.5
+const SLOT_WIDE: f32 = 0.9
 
 /// One of the four rooms, without its ceiling.
 pub fn room_shell(mut a: Atlas, zone: u64) -> Shell {
@@ -388,67 +825,89 @@ pub fn room_shell(mut a: Atlas, zone: u64) -> Shell {
     let y = math.Vec3.Y
     let z = math.Vec3.Z
     let wide = ROOM_HALF * 2.0
-    let paint = PAINT + zone.to_u32()
-    s.face(mut a, math.Vec3.new(-ROOM_HALF, 0.0, 0.0), x, z.neg(), wide, ROOM_DEEP, FLOOR, PLAIN, [])
-    s.face(mut a, math.Vec3.new(-ROOM_HALF, 0.0, -ROOM_DEEP), x, y, wide, ROOM_H, paint, PLAIN, [])
-    s.face(mut a, math.Vec3.new(ROOM_HALF, 0.0, 0.0), x.neg(), y, wide, ROOM_H, PLASTER, PLAIN, [door_hole(ROOM_HALF)])
-    s.face(mut a, math.Vec3.new(-ROOM_HALF, 0.0, 0.0), z.neg(), y, ROOM_DEEP, ROOM_H, PLASTER, PLAIN, [])
-    s.face(mut a, math.Vec3.new(ROOM_HALF, 0.0, -ROOM_DEEP), z, y, ROOM_DEEP, ROOM_H, PLASTER, PLAIN, [])
+    s.slab(mut a, math.Vec3.new(-ROOM_HALF, 0.0, 0.0), x, z.neg(), wide, ROOM_DEEP, BLACK, PLAIN)
+    let far = Plane { o: math.Vec3.new(-ROOM_HALF, 0.0, -ROOM_DEEP), u: x, v: y }
+    let near = Plane { o: math.Vec3.new(ROOM_HALF, 0.0, 0.0), u: x.neg(), v: y }
+    let left = Plane { o: math.Vec3.new(-ROOM_HALF, 0.0, 0.0), u: z.neg(), v: y }
+    let right = Plane { o: math.Vec3.new(ROOM_HALF, 0.0, -ROOM_DEEP), u: z, v: y }
+    s.face(mut a, far, wide, ROOM_H, RED, PLAIN, [])
+    s.face(mut a, near, wide, ROOM_H, PLASTER, PLAIN, [door_hole(ROOM_HALF)])
+    s.door_case(mut a, near, ROOM_HALF)
+    for p in [left, right] { s.face(mut a, p, ROOM_DEEP, ROOM_H, PLASTER, PLAIN, []) }
+    for (p, long) in [(far, wide), (near, wide), (left, ROOM_DEEP), (right, ROOM_DEEP)] {
+        s.sweep(mut a, level_path(p, 0.0, long, ROOM_H), cornice(0.16, 0.18), TRIM, PLAIN)
+    }
+    s.sweep(mut a, level_path(far, 0.0, wide, 0.0), skirting(0.22), BLACK, PLAIN)
+    for p in [left, right] { s.sweep(mut a, level_path(p, 0.0, ROOM_DEEP, 0.0), skirting(0.22), BLACK, PLAIN) }
+    for (x0, x1) in [(0.0f32, ROOM_HALF - DOOR_HALF - 0.2), (ROOM_HALF + DOOR_HALF + 0.2, wide)] {
+        s.sweep(mut a, level_path(near, x0, x1, 0.0), skirting(0.22), BLACK, PLAIN)
+    }
+    // A line of brass in the floor, a hand's width in from the walls.
+    let inset: f32 = 0.34
+    for (at, u, w, h) in [
+        (math.Vec3.new(-ROOM_HALF + inset, 0.0015, -inset), x, wide - inset * 2.0, 0.03f32),
+        (math.Vec3.new(-ROOM_HALF + inset, 0.0015, -ROOM_DEEP + inset + 0.03), x, wide - inset * 2.0, 0.03),
+        (math.Vec3.new(-ROOM_HALF + inset, 0.0015, -inset), x, 0.03, ROOM_DEEP - inset * 2.0),
+        (math.Vec3.new(ROOM_HALF - inset - 0.03, 0.0015, -inset), x, 0.03, ROOM_DEEP - inset * 2.0),
+    ] { s.slab(mut a, at, u, z.neg(), w, h, BRASS, COARSE) }
     let f = furniture(zone)
     for i in 0..f.len() / 2 {
         if zone == WORKSHOP {
             let mid = f[0].lerp(f[1], 0.5)
-            s.drum(mut a, math.Vec3.new(mid.x, 0.0, mid.z), (f[1].x - f[0].x) * 0.5, f[1].y, STONE)
+            s.sweep(mut a, turn_path(math.Vec3.new(mid.x, 0.0, mid.z), 0.0, std.f32.TAU, ROUND), pedestal((f[1].x - f[0].x) * 0.5, f[1].y), BONE, PLAIN)
         } else {
-            s.block(mut a, f[i * 2], f[i * 2 + 1], STONE, PLAIN)
+            s.block(mut a, f[i * 2], f[i * 2 + 1], BONE, PLAIN)
         }
     }
     s
 }
 
-/// Every ceiling, on its own so that the model of the building can leave it off.
-pub fn roof_shell(mut a: Atlas) -> Shell {
-    let s = Shell.new(bxr.input.Pose.IDENTITY)
+/// A room's ceiling.
+pub fn ceiling_shell(mut a: Atlas, zone: u64) -> Shell {
+    let s = Shell.new(room_pose(zone))
     let x = math.Vec3.X
     let y = math.Vec3.Y
     let z = math.Vec3.Z
-    let corner = math.Vec3.new(-COURT_X, COURT_H, -COURT_Z)
-    let sky = Hole { x0: SKY_X0 + COURT_X, x1: SKY_X1 + COURT_X, y0: SKY_Z0 + COURT_Z, y1: SKY_Z1 + COURT_Z }
-    s.face(mut a, corner, x, z, COURT_X * 2.0, COURT_Z * 2.0, CEILING, COARSE, [sky])
-    s.shaft(mut a, math.Vec3.new(SKY_X0, COURT_H, SKY_Z0), math.Vec3.new(SKY_X1, COURT_H + SKY_DEEP, SKY_Z1))
-    for i in 0..BEAMS {
-        let m = SKY_X0 + (SKY_X1 - SKY_X0) * (i + 1).to_f32() / (BEAMS + 1).to_f32()
-        let lo = math.Vec3.new(m - 0.07, COURT_H + 0.02, SKY_Z0)
-        let hi = math.Vec3.new(m + 0.07, COURT_H + 0.4, SKY_Z1)
-        let long = SKY_Z1 - SKY_Z0
-        s.face(mut a, lo, x, z, 0.14, long, CEILING, COARSE, [])
-        s.face(mut a, math.Vec3.new(hi.x, lo.y, hi.z), z.neg(), y, long, 0.38, CEILING, COARSE, [])
-        s.face(mut a, lo, z, y, long, 0.38, CEILING, COARSE, [])
-        // The top is never seen, but it keeps the sun out.
-        s.face(mut a, math.Vec3.new(lo.x, hi.y, hi.z), x, z.neg(), 0.14, long, CEILING, 3.0, [])
-    }
-    for zone in 1..ZONES {
-        s.at = room_pose(zone)
-        let wide = slot_wide(zone)
-        let slot = Hole { x0: ROOM_HALF - SLOT_HALF, x1: ROOM_HALF + SLOT_HALF, y0: 0.0, y1: wide }
-        let at = math.Vec3.new(-ROOM_HALF, ROOM_H, -ROOM_DEEP)
-        s.face(mut a, at, x, z, ROOM_HALF * 2.0, ROOM_DEEP, CEILING, COARSE, [slot])
-        s.shaft(
-            mut a, math.Vec3.new(-SLOT_HALF, ROOM_H, -ROOM_DEEP),
-            math.Vec3.new(SLOT_HALF, ROOM_H + 0.4, -ROOM_DEEP + wide),
-        )
-    }
+    let slot = Hole { x0: ROOM_HALF - SLOT_HALF, x1: ROOM_HALF + SLOT_HALF, y0: 0.0, y1: SLOT_WIDE }
+    let p = Plane { o: math.Vec3.new(-ROOM_HALF, ROOM_H, -ROOM_DEEP), u: x, v: z }
+    s.face(mut a, p, ROOM_HALF * 2.0, ROOM_DEEP, PLASTER, COARSE, [slot])
+    // The four sides of the slot.
+    let lo = math.Vec3.new(-SLOT_HALF, ROOM_H, -ROOM_DEEP)
+    let hi = math.Vec3.new(SLOT_HALF, ROOM_H + 0.4, -ROOM_DEEP + SLOT_WIDE)
+    let d = hi.sub(lo)
+    s.slab(mut a, lo, x, y, d.x, d.y, PLASTER, COARSE)
+    s.slab(mut a, math.Vec3.new(hi.x, lo.y, hi.z), x.neg(), y, d.x, d.y, PLASTER, COARSE)
+    s.slab(mut a, math.Vec3.new(hi.x, lo.y, lo.z), z, y, d.z, d.y, PLASTER, COARSE)
+    s.slab(mut a, math.Vec3.new(lo.x, lo.y, hi.z), z.neg(), y, d.z, d.y, PLASTER, COARSE)
     s
 }
 
-/// The four inner sides of an opening in a ceiling.
-priv fn Shell.shaft(mut s: Shell, mut a: Atlas, lo: math.Vec3, hi: math.Vec3) {
-    let x = math.Vec3.X
-    let y = math.Vec3.Y
-    let z = math.Vec3.Z
-    let d = hi.sub(lo)
-    s.face(mut a, lo, x, y, d.x, d.y, CEILING, COARSE, [])
-    s.face(mut a, math.Vec3.new(hi.x, lo.y, hi.z), x.neg(), y, d.x, d.y, CEILING, COARSE, [])
-    s.face(mut a, math.Vec3.new(hi.x, lo.y, lo.z), z, y, d.z, d.y, CEILING, COARSE, [])
-    s.face(mut a, math.Vec3.new(lo.x, lo.y, hi.z), z.neg(), y, d.z, d.y, CEILING, COARSE, [])
+/// The parapet along the bottom of a page, that the names of the rooms are set in: a unit is as wide as
+/// they are together, and its front faces +Z. Returns the stone and its line of brass.
+pub fn ledge() -> (bxr.geo.Mesh, bxr.geo.Mesh) {
+    let stone = bxr.geo.Mesh.new()
+    let brass = bxr.geo.Mesh.new()
+    let l: Vec<math.Vec2> = [math.Vec2.new(0.115, -0.30)]
+    arc(mut l, 0.080, 0.012, 0.034, std.f32.HALF_PI * 0.9, -0.5, 6)
+    l.push(math.Vec2.new(0.070, -0.012))
+    l.push(math.Vec2.new(0.052, -0.012))
+    l.push(math.Vec2.new(0.052, 0.0))
+    l.push(math.Vec2.new(-0.2, 0.0))
+    run_out(mut stone, l)
+    run_out(mut brass, [math.Vec2.new(0.0635, -0.010), math.Vec2.new(0.0635, 0.0045), math.Vec2.new(0.0555, 0.0045), math.Vec2.new(0.0555, -0.010)])
+    (stone, brass)
+}
+
+/// Draws a line out along X, 12 units long. In the line, x is up and y towards +Z.
+priv fn run_out(mut m: bxr.geo.Mesh, line: [math.Vec2]) {
+    for i in 1..line.len() {
+        let d = line[i].sub(line[i - 1]).normalize_or_zero()
+        let n = math.Vec3.new(0.0, d.y, -d.x)
+        let a = m.vertex(math.Vec3.new(-6.0, line[i - 1].x, line[i - 1].y), n, 0.0, 0.0)
+        let b = m.vertex(math.Vec3.new(6.0, line[i - 1].x, line[i - 1].y), n, 0.0, 0.0)
+        let c = m.vertex(math.Vec3.new(6.0, line[i].x, line[i].y), n, 0.0, 0.0)
+        let e = m.vertex(math.Vec3.new(-6.0, line[i].x, line[i].y), n, 0.0, 0.0)
+        m.triangle(a, c, b)
+        m.triangle(a, e, c)
+    }
 }

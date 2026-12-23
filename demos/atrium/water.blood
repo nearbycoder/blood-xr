@@ -1,0 +1,113 @@
+/// The pool: dark red water that rings when something touches it.
+namespace atrium
+
+const RINGS: u64 = 14
+/// Seconds a ring takes to spread and die.
+const SPREAD: f32 = 4.2
+
+pub struct Pool {
+    water: bxr.Entity
+    rings: bxr.Batch
+    age: [f32; 14] = [9.0; 14]
+    size: [f32; 14] = [0.0; 14]
+    at: [math.Vec3; 14] = [math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 14]
+    next: u64 = 0
+    /// Until the next drop from the vault.
+    drip: f32 = 2.0
+    /// Rings begun, for a sound to go with each.
+    pub begun: u64 = 0
+}
+
+/// The surface, in one piece: a rectangle with a round end.
+pub fn water_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let up = math.Vec3.Y
+    let edge = POOL_HALF + 0.02
+    let hub = m.vertex(math.Vec3.new(0.0, WATER_Y, POOL_END), up, 0.0, 0.0)
+    let a = m.vertex(math.Vec3.new(-edge, WATER_Y, COURT_N), up, 0.0, 0.0)
+    let b = m.vertex(math.Vec3.new(edge, WATER_Y, COURT_N), up, 0.0, 0.0)
+    let was = b
+    for i in 0..=24u64 {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.PI / 24.0)
+        let v = m.vertex(math.Vec3.new(edge * cos, WATER_Y, POOL_END + edge * sin), up, 0.0, 0.0)
+        m.triangle(hub, v, was)
+        was = v
+    }
+    m.triangle(hub, a, was)
+    m.triangle(hub, b, a)
+    m
+}
+
+/// A flat square, 1 across, with uv from corner to corner.
+priv fn sheet_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let up = math.Vec3.Y
+    let a = m.vertex(math.Vec3.new(-0.5, 0.0, 0.5), up, 0.0, 0.0)
+    let b = m.vertex(math.Vec3.new(0.5, 0.0, 0.5), up, 1.0, 0.0)
+    let c = m.vertex(math.Vec3.new(0.5, 0.0, -0.5), up, 1.0, 1.0)
+    let d = m.vertex(math.Vec3.new(-0.5, 0.0, -0.5), up, 0.0, 1.0)
+    m.triangle(a, b, c)
+    m.triangle(a, c, d)
+    m
+}
+
+/// `picture` is the court's.
+pub fn Pool.new(mut w: bxr.World, mut s: Stage, picture: u32) -> Pool {
+    let blood = bxr.Material {
+        shade: bxr.abi.SHADE_WATER, texture: picture, color: math.Vec3.new(0.030, 0.0015, 0.002)
+        emissive: math.Vec3.new(0.105, 0.004, 0.004), params: math.Vec4.new(0.018, 3.4, 0.95, 1.0)
+        flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1
+    }
+    let water = w.spawn(w.mesh(water_mesh()), w.material(blood), math.Vec3.ZERO)
+    // Below 0, still water. See `bxr.abi.SHADE_WATER`.
+    w.set_param(water, -1.0)
+    w.set_name(water, "pool")
+    s.add(COURT, water)
+    blood.layer = 3
+    let rings = w.spawn_batch(w.mesh(sheet_mesh()), w.material(blood), RINGS)
+    let _ = s.crowd(COURT, rings)
+    let size = w.scales(rings)
+    for i in 0..RINGS { size[i] = math.Vec3.ZERO }
+    Pool { water, rings }
+}
+
+/// Whether a place is over the water, and not over its rim.
+pub fn over_water(p: math.Vec3) -> bool {
+    if p.z < COURT_N { return false }
+    if p.z < POOL_END { return p.x.abs() < POOL_HALF }
+    std.f32.hypot(p.x, p.z - POOL_END) < POOL_HALF
+}
+
+/// Starts a ring that spreads `reach` metres.
+pub fn Pool.ring(mut p: Pool, at: math.Vec3, reach: f32) {
+    if !over_water(at) { return }
+    // Not past the rim.
+    let side = POOL_HALF - (if at.z < POOL_END { at.x.abs() } else { std.f32.hypot(at.x, at.z - POOL_END) })
+    let island = std.f32.hypot(at.x - TREE_AT.x, at.z - TREE_AT.z)
+    if island < ISLAND { return }
+    p.at[p.next] = math.Vec3.new(at.x, WATER_Y + 0.003 + p.next.to_f32() * 0.0002, at.z)
+    p.age[p.next] = 0.0
+    p.size[p.next] = std.f32.max(std.f32.min(reach, side), 0.12)
+    p.next = (p.next + 1) % RINGS
+    p.begun += 1
+}
+
+pub fn Pool.update(mut p: Pool, mut w: bxr.World, time: f32, dt: f32) {
+    p.drip -= dt
+    if p.drip < 0.0 {
+        let i = (time * 10.0).to_u64()
+        p.drip = 2.4 + 3.2 * chance(i, 100)
+        let at = math.Vec3.new((chance(i, 101) - 0.5) * 2.4, WATER_Y, -8.4 + 7.8 * chance(i, 102))
+        p.ring(at, 1.5)
+        w.sound(bxr.abi.SND_HOVER, at, 0.16, 0.42 + 0.2 * chance(i, 103))
+    }
+    let pos = w.positions(p.rings)
+    for i in 0..RINGS { pos[i] = p.at[i] }
+    let size = w.scales(p.rings)
+    for i in 0..RINGS {
+        p.age[i] += dt
+        size[i] = if p.age[i] < SPREAD { math.Vec3.splat(p.size[i] * 2.0) } else { math.Vec3.ZERO }
+    }
+    let age = w.params(p.rings)
+    for i in 0..RINGS { age[i] = std.f32.min(p.age[i] / SPREAD, 1.0) }
+}

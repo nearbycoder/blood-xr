@@ -76,10 +76,13 @@ vec3 stone(vec3 tint, vec3 light, vec3 n, vec3 v) {
   highp vec3 at = v_local;
   highp vec2 shift = vec2(0.37, 0.71) * v_param;
   float joint = 0.0;
+  highp vec2 q = flatten_out(at);
   if (m_params.y > 0.0) {
     // The side of the slab this is, from the mesh's own shape.
     vec3 f = abs(cross(dFdx(at), dFdy(at)) * 4096.0);
     highp vec2 p = f.y > max(f.x, f.z) ? at.xz : f.x > f.z ? at.zy : at.xy;
+    // Cut flat, so the pattern lies square on each side.
+    q = p;
     highp vec2 size = m_params.yz;
     highp vec2 cell = p / size;
     highp vec2 id = floor(cell);
@@ -90,13 +93,16 @@ vec3 stone(vec3 tint, vec3 light, vec3 n, vec3 v) {
     joint = max(line.x, line.y);
     shift += fract(id * vec2(0.618, 0.325) + id.yx * vec2(0.137, 0.719));
   }
-  highp vec2 q = flatten_out(at) / m_params.x + shift;
+  q = q / m_params.x + shift;
   vec4 wide = texture(u_noise, q);
   vec4 fine = texture(u_noise, q.yx * 2.63 + 0.31);
   float cloud = wide.g * 0.7 + fine.g * 0.3;
   float crack = 1.0 - smoothstep(0.0, 0.055 + 0.7 * fwidth(wide.r), wide.r * (0.55 + 0.9 * fine.g));
   float hair = 1.0 - smoothstep(0.0, 0.05 + 0.7 * fwidth(fine.r), fine.r);
-  float vein = clamp(crack + hair * 0.38 * smoothstep(0.42, 0.75, wide.g), 0.0, 1.0);
+  // A vein fades in and out along its way, with a stain either side of it.
+  float stain = 1.0 - smoothstep(0.0, 0.42, wide.r);
+  float vein = clamp(crack * (0.12 + 0.88 * smoothstep(0.38, 0.66, fine.g)) + stain * stain * 0.22
+    + hair * 0.30 * smoothstep(0.50, 0.75, wide.g), 0.0, 1.0);
   vec3 c = tint * mix(1.35, 0.42, smoothstep(0.25, 0.78, cloud));
   c = mix(c, m_emissive.rgb, vein) * (1.0 - 0.8 * joint);
 
@@ -128,8 +134,8 @@ vec4 water(vec3 v) {
   highp float behind = (v_param - r) * 9.0;
   float ring = smoothstep(-0.9, 0.0, behind) * (1.0 - smoothstep(1.0, 3.4, behind)) * (1.0 - v_param);
   cover = ring * (1.0 - smoothstep(0.85, 1.0, r)) * min(v_param * 12.0, 1.0);
-  slope += vec2(to / max(r, 1e-3)) * cos(behind * 3.7) * 0.20 * cover;
-  cover = min(cover * 2.5, 1.0);
+  if (v_param >= 0.0) slope += vec2(to / max(r, 1e-3)) * cos(behind * 3.7) * 0.20 * cover;
+  cover = v_param < 0.0 ? 1.0 : min(cover * 2.5, 1.0);
 #endif
   vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
   float past = 1.0 - clamp(dot(n, v), 0.0, 1.0);
