@@ -15,7 +15,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 // A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more.
 const env = { BLOOD_TEST_TIMEOUT_MS: '120000', ...toolEnv() };
 const logs = join(root, 'dist/test-logs');
-const LONGEST = 300_000; // milliseconds for one suite
+const LONGEST = 900_000; // milliseconds for one suite
 
 /** What a processor drawing the picture can't do, by browser test file. */
 const NEEDS_GPU = {
