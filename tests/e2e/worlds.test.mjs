@@ -460,7 +460,17 @@ test('in the headset throwing one away is asked in the menu, and going back pass
   assert.equal((await answer()).thrown_away, 'Harbour');
   assert.deepEqual(await page.evaluate(async () => (await (await app.worlds()).do({ do: 'list' })).thrown_away), ['Harbour']);
   await page.evaluate(() => { app.menu.show(false); app.back(); });
-  await page.waitForFunction(() => location.pathname === '/demos/blank/' && app.x && !app.world && app.frames > 5);
+  await page.waitForFunction(() => location.pathname === '/demos/blank/' && app.x && !app.world && !app.wait.up);
   assert.ok(await page.evaluate(() => app.session === session && Boolean(app.xr)));
+  // Whoever turns back on the way to a new world is where they were, and no empty world is left behind.
+  await page.evaluate(() => {
+    window.answer = undefined;
+    app.worlds().then((w) => w.do({ do: 'new', name: 'Nowhere' })).then((a) => { window.answer = a; }, (e) => { window.answer = e.message; });
+    const turn = () => { if (app.wait.waits) app.stay(); else if (window.answer === undefined) setTimeout(turn, 1); };
+    turn();
+  });
+  assert.match(await answer(), /turned back/);
+  assert.deepEqual(await page.evaluate(async () => { const w = await app.worlds(); return [(await w.list()).map((c) => c.name), (await w.thrown()).map((c) => c.name), location.pathname, Boolean(app.xr)]; }),
+    [['Race'], ['Harbour'], '/demos/blank/', true]);
   assert.deepEqual(errors, []);
 });

@@ -273,7 +273,7 @@ export class Worlds {
     const world = begin({ name: await this.shelf.freeName(wanted || 'New world'), named: Boolean(wanted), about: line(about, MOST.about), start });
     await this.#keep(world);
     try { await this.#go(world); } catch (error) {
-      await this.shelf.remove(world.id);
+      await this.shelf.forget(world.id);
       throw error;
     }
     return this.app.world?.card ?? card(world);
@@ -377,7 +377,7 @@ export class Worlds {
     try {
       const since = own.world.changed;
       if (!(await this.shelf.put({ ...next, changed: Math.max(Date.now(), since + 1) }, since))) throw new WorldFault(NOTES.twice);
-      if (!(await this.app.open(this.app.url, { base: this.app.base, world: own.id }))) throw new WorldFault('Another world was opened in the meantime.');
+      if (!(await this.app.open(this.app.url, { base: this.app.base, name: own.name, world: own.id }))) throw new WorldFault('Another world was opened in the meantime.');
     } catch (error) {
       if (this.app.world === own) own.reopen();
       throw error;
@@ -491,6 +491,9 @@ export class Worlds {
     throw new WorldFault('There is nothing like that to do with worlds.');
   }
 
+  /** Whether one of that id is kept here. */
+  async has(id) { return (await this.shelf.list()).some((w) => w.id === id); }
+
   /** What the headset's menu asks for. */
   async asked(link) { return (await this.#inMenu()).asked(link); }
 
@@ -528,7 +531,9 @@ export class Worlds {
     }
   }
 
-  #go({ id, start }) { return settle(this.app, new URL(`${start}/#world=${id}`, worldsAt)); }
+  async #go({ id, start }) {
+    if (!(await settle(this.app, new URL(`${start}/#world=${id}`, worldsAt)))) throw new WorldFault('They turned back on the way there.');
+  }
 
   /** The world on the page has another id or name now. */
   moved(own, note = '') {

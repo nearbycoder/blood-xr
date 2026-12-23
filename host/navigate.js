@@ -4,6 +4,9 @@
 // experience into the running one. The address and title change at once. The rest of the page can't
 // be swapped safely, so when the headset comes off the browser loads the page it is now on.
 
+import { ExperienceError } from './core.js';
+import { nameOf, titleOf } from './wait.js';
+
 /** The page the browser really loaded, as opposed to the one the address bar has been moved to. */
 const loaded = globalThis.location ? withoutHash(location) : '';
 /** Marks history entries made here, so that a site's own are left alone. */
@@ -17,12 +20,15 @@ let riding = null; // the app whose session is carrying the person from page to 
 let staying = null; // the app that opens worlds in place on this page, headset or not
 let heading = null; // where to, while it loads
 let turning = false; // back was asked for, and the browser has yet to say where that is
+let returning = false; // the address is on its way back to that of the world still running
 /** The addresses that led here, newest last. It goes with each history entry, so it outlasts a reload. */
 const trail = () => history.state?.[MARK]?.trail ?? [];
 const LONGEST_TRAIL = 30;
 // History entries from before the browser loaded this page can only be reached by loading another, which
 // would end the session. So it counts how much of the trail is older than that.
 let older = globalThis.history ? trail().length : 0;
+/** How many addresses lead to the world that is running. The browser moves on before the world does. */
+let reached = older;
 
 function withoutHash(url) {
   return url.href.slice(0, url.href.length - url.hash.length);
@@ -104,27 +110,46 @@ export function findExperience(html, url) {
 async function look(url) {
   if (url.pathname.endsWith('.wasm')) return { src: url.href, base: document.baseURI, page: null };
   const response = await fetch(url, { headers: { accept: 'text/html' } });
-  if (!response.ok || !response.headers.get('content-type')?.includes('html')) return null;
+  if (!response.ok) throw new ExperienceError('fetch', `There is nothing to open there (${response.status}).`);
+  if (!response.headers.get('content-type')?.includes('html')) return null;
   const page = new URL(response.url || url);
   page.hash ||= url.hash;
   const found = findExperience(await response.text(), page.href);
   return found && { ...found, page };
 }
 
-/** Swaps in what is at `url`. Resolves to null if there is nothing to swap in, or false if overtaken. */
+/**
+ * Swaps in what is at `url`. In a headset the person waits for it in the room between worlds; without one,
+ * `anyway` has it open on the page. Resolves to null if there is nothing to swap in, or false if overtaken or
+ * if they changed their mind. Rejects if it can't be opened and they are back in the old one. With `passing`,
+ * a world of their own that is gone by now is opened as what it began from.
+ */
 async function swap(app, url, anyway = false, passing = true) {
-  const found = await look(url);
+  let gone = false;
+  const find = async () => {
+    const found = await look(url);
+    let world = ownWorldIn(found?.page);
+    gone = Boolean(world) && passing && !(await (await app.worlds()).has(world));
+    if (gone) world = null;
+    return found && {
+      ...found, home: found.home ?? null, world, name: found.title ? titleOf(found.title) : nameOf(url),
+    };
+  };
+  const named = (found) => {
+    if (found && gone) app.tellWorld('That world isn\'t kept here any more.');
+    return found && app.world ? { ...found, title: app.world.name } : found;
+  };
+  if (app.xr) {
+    const found = await app.travel(nameOf(url), find);
+    // The headset may have come off meanwhile.
+    if (found !== null || app.xr || !anyway) return named(found);
+  }
+  if (!anyway) return null;
+  const found = await find();
   // Another link was followed, or back was pressed, while this one was looked at.
   if (heading !== url.href) return false;
-  if (!found || !(app.xr || anyway)) return null;
-  const open = (world) => app.open(found.src, { base: found.base, home: found.home, world });
-  const there = await open(ownWorldIn(found.page)).catch((error) => {
-    // Going back leads past worlds that were thrown away since. What they began from is still there.
-    if (error.code !== 'world' || !passing) throw error;
-    return open(null).then((there) => { if (there) app.tellWorld(error.message); return there; });
-  });
-  if (!there) return false;
-  return app.world ? { ...found, title: app.world.name } : found;
+  if (!found) return null;
+  return (await app.open(found.src, found)) && named(found);
 }
 
 /** Gives the tab the new page's name and icon. Call it before the address changes: links are relative to that. */
@@ -169,10 +194,11 @@ export async function follow(app, url, { replace = false } = {}) {
   heading = url.href;
   try {
     let found = null;
-    if (url.origin === location.origin) found = await swap(app, url).catch(() => null);
+    // Whoever is back from a world that couldn't be opened has been told why.
+    if (url.origin === location.origin) found = await swap(app, url).catch(() => false);
     if (heading !== url.href || found === false) return;
     if (!found) {
-      // It isn't a world, or not one for this session, or it couldn't be had.
+      // It isn't a world.
       await app.parting();
       if (heading !== url.href) return;
       await leaveTo(app, url);
@@ -196,6 +222,7 @@ function arrive(app, found, replace = false, left = trail().slice(0, -1)) {
   } else {
     history.pushState({ [MARK]: { trail: [...behind, location.href].slice(-LONGEST_TRAIL) } }, '', found.page);
   }
+  reached = trail().length;
   if (app.xr) landLater(app);
   app.arrived();
 }
@@ -204,21 +231,23 @@ function arrive(app, found, replace = false, left = trail().slice(0, -1)) {
  * Opens a world of this site in place of the one that runs, in a headset and on a page alike, so that
  * whoever asked is still there afterwards. Rejects, with the old world still running, if it can't be. A
  * page with more on it than one world is left like any other when there is no headset. `replace` takes the
- * place of the running one in the browser's history, for when that is gone.
+ * place of the running one in the browser's history, for when that is gone. Resolves to whether it went there:
+ * somebody in a headset may turn back on the way.
  */
 export async function settle(app, url, { replace = false } = {}) {
   if (!app.xr && !onWorldPage()) {
     if (replace) location.replace(url);
     else location.assign(url);
-    return;
+    return true;
   }
   heading = url.href;
   try {
     const found = await swap(app, url, true, false);
     if (!found && found !== false) throw new Error('That world could not be opened. Check the connection.');
-    if (!found) return;
+    if (!found) return false;
     staying = app;
     arrive(app, found, replace, trail());
+    return true;
   } finally {
     if (heading === url.href) heading = null;
   }
@@ -234,6 +263,10 @@ export function nowAt(url, title) {
 /** Back and forward between pages reached in a headset. */
 async function moved({ state }) {
   turning = false;
+  if (returning) {
+    returning = false;
+    return;
+  }
   if (!state?.[MARK]) {
     // An address of the same page with another world behind it, typed or from a bookmark.
     if (onWorldPage() && ownWorldIn(location)) location.reload();
@@ -246,12 +279,20 @@ async function moved({ state }) {
   }
   const url = new URL(location.href);
   heading = url.href;
-  const found = await swap(app, url, app === staying).catch(() => null);
+  // Without a headset nobody is asked, and the page itself says what is wrong with it.
+  const found = await swap(app, url, app === staying).catch(() => (app.xr ? false : null));
   if (heading !== url.href) return;
   heading = null;
   if (found) {
+    reached = trail().length;
     relabel(found);
     app.arrived();
+  } else if (found === false) {
+    // They stayed where they were, so the address goes back there too.
+    const away = reached - trail().length;
+    if (away === 0) return;
+    returning = true;
+    history.go(away);
   } else if (found === null) {
     // Its page is the right one now, even if its experience couldn't be opened.
     if (app.xr) {

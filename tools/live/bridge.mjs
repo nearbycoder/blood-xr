@@ -204,6 +204,11 @@ export class Bridge extends EventEmitter {
     if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res, device);
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
+    // Compiling holds a world's file back for as long as it takes. The page that waits says so meanwhile.
+    if (path.startsWith('/live/building/')) {
+      const name = path.slice('/live/building/'.length);
+      return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ building: experiences(this.root).includes(name) && !this.builder.good.has(name) }));
+    }
     if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
     if (path.startsWith('/live/plucked/')) return this.#plucked(path, res);
     return this.#file(path, req, res);

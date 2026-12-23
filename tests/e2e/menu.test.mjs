@@ -324,8 +324,9 @@ test('a world opened from another page\'s link knows the way back', async (t) =>
   await page.getByRole('button', { name: 'Enter VR' }).click().catch(() => {});
   await page.waitForFunction(() => app.session && app.menu);
   await page.evaluate(() => app.back());
-  await page.waitForFunction(() => app.base.endsWith('/demos/atrium/'));
-  assert.ok(await page.evaluate(() => location.pathname.endsWith('/demos/atrium/') && Boolean(app.session)));
+  // The address follows once the world is there to see.
+  await page.waitForFunction(() => app.base.endsWith('/demos/atrium/') && location.pathname.endsWith('/demos/atrium/'));
+  assert.ok(await page.evaluate(() => Boolean(app.session)));
 });
 
 test('the way back survives taking the headset off half way', async (t) => {

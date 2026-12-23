@@ -115,6 +115,9 @@ export class Shelf {
     });
   }
 
+  /** Deletes a world at once and for good. */
+  forget(id) { return this.#use('readwrite', (...stores) => { for (const store of stores) store.delete(id); }); }
+
   /** Throws a world away, or takes one back out. A tab that still has it open goes on in a copy of its own. */
   remove(id, gone = true) {
     return this.#use('readwrite', async (cards) => {
