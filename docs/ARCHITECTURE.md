@@ -77,6 +77,8 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, locomotion |
 | `engine/ui` | `bxr.ui` | Text and panels in space |
+| `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
+| `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
@@ -88,7 +90,8 @@ other beyond that.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
-every experience apart from its namespace line; exported symbols such as `bxr_frame` may repeat.
+every experience apart from its namespace line; `tools/live/publish.mjs` leaves out the part between
+`//+live` and `//-live`, which is most of the download. Exported symbols such as `bxr_frame` may repeat.
 
 ## Renderer interface
 
