@@ -191,7 +191,7 @@ export function createVoice(live) {
       if (reply.ok && playing === mine) {
         heard = true;
         await speaker.play(reply.body, (at) => live.speaking(true, at));
-      }
+      } else if (sample && playing === mine) live.voiceProblem((await reply.json()).error);
     } catch { /* silenced, or the connection went; the answer is on the panel too */ }
     if (playing !== mine) return;
     playing = null;

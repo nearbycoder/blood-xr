@@ -230,6 +230,14 @@ test('the voice is changed by saying so, without the agent, and stays changed', 
   assert.equal((await page()).last('welcome').voice, 'graves');
 });
 
+test('a voice is never shown off by another one', { skip: windows }, async (t) => {
+  const { post } = await bridged(t, { speak: 'access' });
+  const sample = await post('/live/speak?sample=marrow', '');
+  await sample.over;
+  assert.equal(sample.status, 422);
+  assert.match(Buffer.concat(sample.parts).toString(), /accept its terms|still being set up/);
+});
+
 test('without the model there is no choice, and it is explained once', { skip: windows }, async (t) => {
   const { bridge, page } = await bridged(t, { speak: 'access' });
   bridge.voice.start();

@@ -233,7 +233,7 @@ export class Bridge extends EventEmitter {
     try {
       const { voice, speed } = this.#choices.of(device.id);
       const sample = VOICES.find((v) => v.id === asked.get('sample'));
-      for await (const sound of this.voice.speak(sample?.hello ?? text, { voice: sample?.id ?? voice, speed, language: sample ? 'en' : asked.get('language') ?? 'en' })) {
+      for await (const sound of this.voice.speak(sample?.hello ?? text, { voice: sample?.id ?? voice, speed, language: sample ? 'en' : asked.get('language') ?? 'en', only: !!sample })) {
         if (res.closed) return;
         if (!res.headersSent) res.writeHead(200, { 'content-type': 'audio/pcm' });
         if (!res.write(sound) && !res.closed) await new Promise((on) => { res.once('drain', on); res.once('close', on); });
@@ -295,7 +295,7 @@ export class Bridge extends EventEmitter {
       const at = VOICES.findIndex((v) => v.id === now.voice);
       const next = want.voice ? VOICES.find((v) => v.id === want.voice) : VOICES.at((at + want.step) % VOICES.length);
       this.#choose(peer, { voice: next.id, muted: false });
-      say(next.hello, true);
+      say(this.voice.speaker.state === 'ready' ? next.hello : `I will be ${next.name} as soon as the voices are ready.`, true);
     }
     return true;
   }

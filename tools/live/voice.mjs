@@ -78,8 +78,11 @@ export class Voice {
     });
   }
 
-  /** The text as sound, in pieces as they are made: 16 bits, 24,000 times a second, one channel. */
-  async *speak(text, { voice, speed = 1, language } = {}) {
+  /**
+   * The text as sound, in pieces as they are made: 16 bits, 24,000 times a second, one channel. With
+   * `only`, no other voice will do.
+   */
+  async *speak(text, { voice, speed = 1, language, only = false } = {}) {
     const lines = pieces(text.slice(0, MOST));
     if (!lines.length) return;
     const base = String(language ?? 'en').slice(0, 2).toLowerCase();
@@ -95,6 +98,7 @@ export class Voice {
         return;
       } catch (error) { if (any) throw error; }
     }
+    if (only) throw new Error(this.speaker.why || 'The voices are still being set up. Try again in a moment.');
     if (process.platform !== 'darwin') throw new Error('This computer has no voice yet.');
     yield await this.#system(lines.join(' '), speed);
   }
