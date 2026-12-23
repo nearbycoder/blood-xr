@@ -331,7 +331,7 @@ Measured on an Apple M5 Max that was busy with other work, on 23 December 2026:
 
 Say "open a browser and find me a red dragon", or press **Browser** on the page or **Open the browser** under **Commands** in the headset. A page stands in front of you. Pull a picture out of it, and it is a solid thing in your world.
 
-It is the Google Chrome installed on the computer, running there without a window, and its picture is sent to the headset. It needs the live server, so no published page has it.
+It is the Google Chrome installed on the computer, running there with or [without a window](#a-window-on-the-computer), and its picture is sent to the headset. It needs the live server, so no published page has it.
 
 | To | Controller | Hand | Mouse |
 | --- | --- | --- | --- |
@@ -339,14 +339,28 @@ It is the Google Chrome installed on the computer, running there without a windo
 | scroll | stick, or drag with the trigger | drag | wheel, or drag |
 | pull a picture out | squeeze on it | pinch it and pull your hand back, or hold still on it | hold still on it |
 | stand it somewhere | let go | let go | let go |
+| search by voice | hold **Speak** on the bar | the same | the same |
+| speak into a field | point at it and hold Y | press it, then hold **Speak** on the keyboard | click it and type |
 | move the browser | take [the bar under it](PANELS.md#what-people-do) | the same | the same |
 
 - **By talking.** Everything goes through your agent, so there are no fixed sentences: "go back", "look for wooden chairs", or point at a picture and say "I want this". Pointing, "this" is what you point at in the page.
+- **By voice, without the agent.** Hold **Speak** on the bar, say what you want to see, and let go: it is looked for at once. The words show in the address while you say them. In a field on a page they are written where you point; if it is a field for searching, the search begins too. Which of the two listens is always to be seen: the browser says "The browser listens" and has a yellow line around the page, and the agent's own panel shows when the agent does. Y is the agent's unless you point at a field, have pressed one, or are giving an address.
 - **Typing.** A keyboard comes up when you press the address or a field in the page. On a computer, use your own.
-- **Searching** begins at Google Images. Google often wants to know whether a person is there. Blood XR doesn't answer that and doesn't hide what it is. The search goes to Bing instead, and a line under the page says so. The button beside the address changes between Google, Bing and Wikimedia Commons. If you choose Google yourself, its question is shown and you can answer it.
+- **Searching** begins at Google Images. Google often wants to know whether a person is there. Blood XR doesn't answer that and doesn't hide what it is. Without a window, the search goes to Bing instead, and a line under the page says so. With a window, or if you chose Google yourself, the question stays. You answer it in the headset or at the computer, and then the search goes on by itself. The button beside the address says **Use Bing** for as long, and otherwise changes between Google, Bing and Wikimedia Commons.
 - **The largest copy is taken:** the original that a search page names, not the small copy it shows. Something that can't be fetched is taken from the screen.
-- **It closes by itself** after 10 minutes without use. Its history, cookies and sign-ins are in a profile of its own, apart from your Chrome's.
+- **It closes by itself** after 10 minutes without use, or an hour if it has a window. Its history, cookies, sign-ins and your answers to such questions are in a profile of its own, apart from your Chrome's, and last until the next time. **Forget browsing**, under **Commands** or on the page, deletes them all.
 - `BXR_LIVE_BROWSER=off` leaves it out.
+
+### A window on the computer
+
+**Browser window**, under **Commands** or on the page, runs the same browser in an ordinary Chrome window on the computer. You can then use it there too, for example to answer a question from Google with your own mouse. The choice is kept in `~/.blood-xr/live/browse.json` as `{ "window": true }`, and there is no window until someone makes it.
+
+- It is asked to open behind what you are doing and to leave the keyboard alone. That part hasn't been seen on a Mac in use yet.
+- **It goes on while nobody sees it.** With the screen locked and the display asleep it painted at its full rate, on macOS 27. If the whole computer sleeps, it stops with everything else.
+- Minimised, it doesn't paint. It comes back when you press, scroll or search in the headset.
+- Its size and zoom on the computer don't change the page in the headset.
+- Tabs that you open there are yours and are left alone. If you close the one that is in the headset, or quit it, the browser closes, and those tabs with it.
+- macOS takes it for Google Chrome. If your own Chrome isn't running, a link you click in another program can open in this window.
 
 ### How a picture becomes a thing
 
@@ -416,9 +430,11 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 
 - Chrome runs as its makers built it, with its sandbox on, and is driven through a pipe, not a network port. Nothing else on the computer can take it over by connecting to it.
 - Its only way out is a proxy in the live server, which looks up each name itself, checks every answer, and connects only to the addresses it checked. Addresses on this computer or your network are refused, also behind a redirect, inside a page, or from a name that changes its answer. So no page can reach the live server, its key, your router or your other machines.
+- A window on the computer changes nothing of this: the same proxy, profile, sandbox and pipe. Pages can tell that the browser is driven, and nothing hides it. The profile is in a folder that only you can open. Whoever uses your computer can use the window.
 - `file:` addresses, downloads, the camera, the microphone and your location are refused.
 - What leaves a page for the world is pixels, and a few short texts that are only shown. A page can't call into the world.
-- Only a paired device can open the browser, and only the one that it stands in front of can use it.
+- Only a paired device can open the browser, give it a window or make it forget, and only the one that it stands in front of can use it.
+- Words you speak for the browser go to the recogniser and to the page. No agent hears them.
 - The program that cuts pictures out reads files made by strangers. It runs without a network. Of your home folder it can read only Blood XR's own part and the system's caches, and it can write only to the folder for pictures, the caches and the temporary folders.
 
 **What your agent is told**

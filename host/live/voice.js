@@ -65,13 +65,18 @@ export function createVoice(live) {
       } catch { return false; }
     },
 
-    start() {
+    /**
+     * Listens until `stop`. `to` is who hears it: whoever talks with the agent, or something of its own with
+     * `hearing(on)`, `heardSoFar(text)`, `say(text)` and `voiceProblem(text)`. With `soon` it is given the words
+     * while they are still being said, also where that means asking the computer again and again.
+     */
+    start(to = live) {
       if (now) return;
       // Hearing its own answer would confuse it.
       this.quiet();
       // This press is what lets a page make a sound later.
       speaker?.wake();
-      if (computer) return record();
+      if (computer) return record(to);
       const r = new Recognition();
       now = { r, text: '' };
       const mine = now;
@@ -85,19 +90,19 @@ export function createVoice(live) {
           if (e.results[i].isFinal) done += e.results[i][0].transcript; else maybe += e.results[i][0].transcript;
         }
         mine.text = done + maybe;
-        live.heardSoFar(mine.text, !maybe);
+        to.heardSoFar(mine.text, !maybe);
       };
       r.onerror = (e) => { mine.problem = PROBLEMS[e.error] ?? (e.error === 'aborted' ? '' : `Speech recognition failed: ${e.error}.`); };
       r.onend = () => {
         if (now === mine) now = null;
-        live.hearing(false);
+        to.hearing(false);
         beep(660, 440);
-        if (mine.text.trim()) live.say(mine.text, 'spoken');
-        else if (mine.problem !== '') live.voiceProblem(mine.problem ?? "I didn't hear anything.");
+        if (mine.text.trim()) to.say(mine.text, 'spoken');
+        else if (mine.problem !== '') to.voiceProblem(mine.problem ?? "I didn't hear anything.");
       };
-      live.hearing(true);
+      to.hearing(true);
       beep(440, 660);
-      try { r.start(); } catch (e) { now = null; live.hearing(false); live.voiceProblem(`Speech recognition failed: ${e.message}`); }
+      try { r.start(); } catch (e) { now = null; to.hearing(false); to.voiceProblem(`Speech recognition failed: ${e.message}`); }
     },
 
     /** Ends listening; what was heard is sent once the browser has finished with it. */
@@ -141,12 +146,12 @@ export function createVoice(live) {
   }
 
   /** Records until `now.done()`, and says what the computer makes of it. */
-  async function record() {
+  async function record(to) {
     let finish;
     const over = new Promise((done) => { finish = done; });
     const mine = now = { done: finish };
-    let problem = '', text = '', stream = null;
-    live.hearing(true);
+    let problem = '', text = '', stream = null, early = 0;
+    to.hearing(true);
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
         .catch((error) => { throw new Error(MICROPHONE[error.name] ?? `The microphone could not be opened: ${error.message}`); });
@@ -154,30 +159,46 @@ export function createVoice(live) {
       const parts = [];
       recorder.ondataavailable = (e) => parts.push(e.data);
       const stopped = new Promise((done) => { recorder.onstop = done; });
-      recorder.start();
+      recorder.start(to.soon ? SLICE : undefined);
+      if (to.soon) early = setInterval(async () => {
+        // One at a time, or the last would have to wait behind all of them.
+        if (mine.asking || !parts.length) return;
+        mine.asking = true;
+        const so = await words(parts, recorder.mimeType).catch(() => '');
+        mine.asking = false;
+        if (so && early) to.heardSoFar(so, false);
+      }, SOON);
       // Heard only now: what is said before this would be lost.
       beep(440, 660);
       const longest = setTimeout(finish, LONGEST);
       await over;
       clearTimeout(longest);
+      clearInterval(early);
+      early = 0;
       recorder.stop();
       await stopped;
       beep(660, 440);
-      live.heardSoFar('…', false);
-      const sound = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await new Blob(parts, { type: recorder.mimeType }).arrayBuffer());
-      const reply = await fetch(`/live/hear?language=${encodeURIComponent(lang)}`, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: wav(sound.getChannelData(0)) });
-      const answer = await reply.json().catch(() => ({}));
-      if (!reply.ok) throw new Error(answer.error ?? 'Your computer could not be reached.');
-      text = answer.text.trim();
+      if (!to.soon) to.heardSoFar('…', false);
+      text = await words(parts, recorder.mimeType);
       if (!text) problem = "I didn't hear anything.";
     } catch (error) {
       problem = error.message;
     }
+    clearInterval(early);
     for (const track of stream?.getTracks() ?? []) track.stop();
     if (now === mine) now = null;
-    live.hearing(false);
-    if (text) live.say(text, 'spoken');
-    else live.voiceProblem(problem);
+    to.hearing(false);
+    if (text) to.say(text, 'spoken');
+    else to.voiceProblem(problem);
+  }
+
+  /** What the computer hears in a recording, or in as much of it as there is. */
+  async function words(parts, type) {
+    const sound = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await new Blob(parts, { type }).arrayBuffer());
+    const reply = await fetch(`/live/hear?language=${encodeURIComponent(lang)}`, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: wav(sound.getChannelData(0)) });
+    const answer = await reply.json().catch(() => ({}));
+    if (!reply.ok) throw new Error(answer.error ?? 'Your computer could not be reached.');
+    return answer.text.trim();
   }
 
   /** Has the computer say it, and plays that as it comes. */
@@ -215,6 +236,8 @@ const MICROPHONE = {
 };
 /** What the recogniser works at, in samples a second, and the longest recording in milliseconds. */
 const RATE = 16_000, LONGEST = 55_000;
+/** Milliseconds of sound in a piece of a recording that is heard as it grows, and between two times of asking what is in it. */
+const SLICE = 200, SOON = 400;
 
 /** Samples from -1 to 1 as a WAV file with one channel of 16 bits. */
 export function wav(samples, rate = RATE) {

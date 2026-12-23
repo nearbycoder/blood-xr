@@ -108,6 +108,26 @@ export function look(x, y) {
   return { kind: 'page', rect: null, label: '', sources: [] };
 }
 
+/**
+ * What has the keyboard, for words that were spoken: null if it takes none, or whether it is `secret`, whether
+ * one `search`es with it, and whether a `space` belongs between the words and what is there. What is in a
+ * search field is chosen, so that the words take its place.
+ */
+export function writing(end) {
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  try { while (el?.localName === 'iframe' && el.contentDocument?.activeElement) el = el.contentDocument.activeElement; } catch { /* another site's frame */ }
+  if (!el || el.disabled || el.readOnly) return null;
+  if (el.isContentEditable) return { secret: false, search: false, space: false };
+  if (el.localName !== 'textarea' && (el.localName !== 'input' || /^(button|submit|checkbox|radio|range|color|file|image|reset)$/.test(el.type))) return null;
+  const search = el.type === 'search' || el.name === 'q' || el.enterKeyHint === 'search' || el.getAttribute('role') === 'searchbox' || !!el.closest('search,[role=search]');
+  if (search) el.select();
+  // Some kinds of field don't say where in them one is.
+  else if (end) try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* such as an address of e-mail */ }
+  const before = el.value.slice(0, el.selectionStart ?? el.value.length);
+  return { secret: el.type === 'password', search, space: !search && /\S$/.test(before) };
+}
+
 /** What it is called, and whether what has the keyboard takes text, so that one can be shown. */
 export function state() {
   let el = document.activeElement;
