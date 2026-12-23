@@ -3,8 +3,10 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { accessSync, constants, statSync } from 'node:fs';
+import { setPriority } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { toolEnv } from '../../build.mjs';
 
 /** `kind`: missing, old, signed_out, limit, trust, crashed, tools, failed. */
 export class AgentFault extends Error {
@@ -48,9 +50,14 @@ export function which(name, path = process.env.PATH ?? '') {
 // would make the new app say it was started by that other app, or join that app's session.
 const INHERITED = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_AGENT_SDK_VERSION|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|SESSION_\w+|CHILD_\w+|MESSAGING_\w+|TASK_LIST_ID|STARTER_\w+)|AI_AGENT|CODEX_(THREAD_ID|INTERNAL_\w+)|OPENCODE_SESSION_ID)$/;
 
-export function agentEnv(extra = {}, env = process.env) {
+/** What an app runs finds the compiler where our own builds find it. */
+export function agentEnv(extra = {}, env = toolEnv()) {
   return { ...Object.fromEntries(Object.entries(env).filter(([k]) => !INHERITED.test(k))), ...extra };
 }
+
+/** How far work in the background stands back, as `nice` counts. */
+const BEHIND = 15;
+export function lower(pid) { try { if (pid) setPriority(pid, BEHIND); } catch { /* it has ended, or this system won't */ } }
 
 const alive = new Set();
 process.on('exit', () => { for (const c of alive) c.kill('SIGKILL'); });
@@ -59,7 +66,8 @@ process.on('exit', () => { for (const c of alive) c.kill('SIGKILL'); });
 export class Child extends EventEmitter {
   #child; #closing = false;
 
-  constructor(exe, args, { cwd, env }) {
+  /** With `calm` it, and whatever it starts, gives way to everything else on the computer. */
+  constructor(exe, args, { cwd, env, calm = false }) {
     super();
     checkArgs(exe, args);
     /** The end of what it wrote on standard error, for the terminal only. */
@@ -67,6 +75,7 @@ export class Child extends EventEmitter {
     this.exited = false;
     const child = this.#child = spawn(exe, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
     alive.add(child);
+    if (calm) this.calm();
     this.done = new Promise((done) => {
       const end = (code, error) => {
         if (this.exited) return;
@@ -96,6 +105,9 @@ export class Child extends EventEmitter {
       }
     });
   }
+
+  /** What it has started already keeps its pace, and what it starts from now on doesn't. */
+  calm() { lower(this.#child.pid); }
 
   get closing() { return this.#closing; }
   send(message) { if (!this.exited && this.#child.stdin.writable) this.#child.stdin.write(`${JSON.stringify(message)}\n`); }

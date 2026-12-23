@@ -1,5 +1,5 @@
 // Speaks as `pi --mode rpc` does, and loads the extension it is given as Pi would.
-import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set, told } from './common.mjs';
 
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const resume = option('--session');
@@ -25,6 +25,7 @@ eachMessage(async (m) => {
   if (m.type === 'get_state') reply({ sessionId: id, model: set().signedOut ? null : MODELS.find((x) => x.id === (option('--model') ?? 'x/small').split('/')[1]), thinkingLevel: option('--thinking') ?? 'off' });
   else if (m.type === 'get_available_models') reply({ models: MODELS });
   else if (m.type === 'get_commands') reply({ commands });
+  else if (m.type === 'steer') { told.push(m.message); reply({}); }
   else if (m.type === 'abort') { stop?.(); reply({}); } else if (m.type === 'prompt') {
     reply({});
     const stopped = new Promise((done) => { stop = done; });
