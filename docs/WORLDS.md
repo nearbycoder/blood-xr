@@ -50,14 +50,24 @@ In a headset the menu lists, opens, begins and saves. For the rest there, ask an
 
 ## Where they are kept
 
-In your own browser, in IndexedDB, and nowhere else. Another browser or device doesn't have them.
+On the published site: in your own browser, in IndexedDB, and nowhere else. Another browser or device doesn't have them. [Your own server](#on-your-own-server) keeps them too.
 
 - The browser is asked to keep them when it runs low on room (`navigator.storage.persist`). It may refuse, and clearing the site's data removes them.
 - If there is no room, or the browser keeps nothing, as in some private windows, the world says so and goes on. What was kept before stays.
-- If one world is changed in two tabs, the second goes on as a copy, so neither loses anything.
+- If one world is changed in two tabs, or on two devices, the second goes on as a copy, so neither loses anything.
 - What changes in a page's very last moment goes into `localStorage`, because a closing page can't wait for IndexedDB. The next opening takes it over.
 
-Each has the address of the world it began from, with `#world=` and an id behind it. That works for the back button, a reload and a bookmark, but only in the browser that has the world. Anywhere else the world it began from opens, with a sentence saying why.
+Each has the address of the world it began from, with `#world=` and an id behind it. That works for the back button, a reload and a bookmark, but only where the world is kept. Anywhere else the world it began from opens, with a sentence saying why.
+
+## On your own server
+
+A page from [your own server](AGENTS-IN-WORLD.md) keeps worlds on that computer as well, in `~/.blood-xr/worlds`, so every device you have paired has the same ones. If a browser clears its storage, or the folder is lost, the other fills it again.
+
+- **It takes a few seconds.** What you change goes to the computer about 3 seconds later, and at once when you take the headset off or leave the page. A device asks for what is new when it lists or opens worlds, and when you come back to its page.
+- **Without the server you go on as usual.** The browser has its own copy, and the two are brought in step when the server is back.
+- **A world that is open while another device changes it** opens again by itself on a page. In a headset you are told instead, and see it once you open the world again. If you change it before that, yours goes on as a copy.
+- **Throwing away** counts for all devices, unless one of them had changed the world in the meantime. Versions are shared too.
+- **Any paired device can read and change them.** They aren't in the project's folder, so publishing doesn't include them. Each is a folder with a `world.json`, readable only by you, and up to 1,000 fit.
 
 ## What a world is
 

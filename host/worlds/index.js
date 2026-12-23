@@ -22,7 +22,8 @@ const APART = 10 * 60_000;
 const NOTES = {
   full: 'This browser has no room left, so the last changes to this world aren\'t kept. Make some room and change something again.',
   passing: 'This browser isn\'t letting the page keep anything, so your worlds will be gone when you close it.',
-  twice: 'This world was changed in another window too. So that nothing is lost, this one goes on as a copy.',
+  twice: 'This world was changed in another window or on another device too. So that nothing is lost, this one goes on as a copy.',
+  stale: 'Another of your devices has changed this world. Open it again from your worlds to see that. If you change it here instead, this one goes on as a copy.',
 };
 
 const late = (id) => `bxr-late:${id}`;
@@ -45,7 +46,9 @@ function lastOf(world) {
 class Own {
   /** What a reload would find. Changed in place. */
   world;
-  #worlds; #timer = 0; #writing = Promise.resolve(); #since; #dirty = false; #pictured = 0; #shut = false; #versioned = performance.now();
+  #worlds; #timer = 0; #writing = Promise.resolve(); #since; #dirty = false; #slight = false; #pictured = 0; #built = false; #shut = false; #anyway = false; #versioned = performance.now();
+  /** Set once another device has changed it, and this one still shows how it was. */
+  stale = false;
 
   constructor(worlds, world) {
     this.#worlds = worlds;
@@ -79,10 +82,11 @@ class Own {
       if (text.length > MOST.changes) return 'large';
       if (text === JSON.stringify(this.world.changes) && code === this.world.code) return '';
       Object.assign(this.world, { changes: next, code });
+      this.#built = true;
       this.soon();
       return '';
     },
-    clear: () => { this.world.changes = {}; this.#count(null); this.soon(); },
+    clear: () => { this.world.changes = {}; this.#built = true; this.#count(null); this.soon(); },
     attempt: () => this.#count(1) < TRIES || (this.#count(-1), false),
     proved: () => { this.#count(null); },
   };
@@ -93,6 +97,7 @@ class Own {
     const saves = { ...this.world.saves, [key]: value };
     if (JSON.stringify(saves).length > MOST.saves) return;
     this.world.saves = saves;
+    this.#built = true;
     this.soon();
   }
 
@@ -101,15 +106,21 @@ class Own {
   /** From now on nothing that happens here is written: it has been thrown away, or is about to be another version. */
   shut() { this.#shut = true; }
 
-  /** That didn't happen, so it goes on, and what is here counts again. */
-  reopen() {
+  /** That didn't happen, so it goes on. What is here counts again, whatever was written meanwhile, unless `anyway` is false. */
+  reopen(anyway = true) {
     this.#shut = false;
-    this.#since = Math.max(Date.now(), this.#since) + 1;
+    if (!anyway) return;
+    this.#anyway = true;
     this.soon();
   }
 
-  soon() {
+  /** Whether something here isn't written yet. */
+  get dirty() { return this.#dirty; }
+
+  /** `slight` if only its picture is new, which is no reason to keep both when another device changed it too. */
+  soon(slight = false) {
     if (this.#shut) return;
+    this.#slight = slight && (this.#slight || !this.#dirty);
     this.#dirty = true;
     if (this.#worlds.hasty) return this.hurry();
     this.#timer ||= setTimeout(() => this.flush(), SOON);
@@ -139,31 +150,49 @@ class Own {
     this.#dirty = false;
     this.world.changed = Math.max(Date.now(), this.#since + 1);
     const now = structuredClone(this.world);
-    this.#writing = this.#writing.then(() => this.#write(now));
+    const slight = this.#slight;
+    this.#slight = false;
+    this.#writing = this.#writing.then(() => this.#write(now, slight));
     return this.#writing;
   }
 
-  async #write(world) {
+  async #write(world, slight) {
     const { shelf } = this.#worlds;
     try {
-      if (await shelf.put(world, this.#since)) {
+      if (await shelf.put(world, this.#anyway ? Infinity : this.#since, slight)) {
+        this.#anyway = false;
         this.#since = world.changed;
         if (!this.#dirty) forget(late(this.id));
         if (performance.now() - this.#versioned > APART) this.version();
         return '';
       }
-      const { id, made } = begin({ name: '' });
-      Object.assign(this.world, { id, made, name: await shelf.freeName(world.name) });
-      Object.assign(world, { id, made, name: this.world.name });
-      await shelf.put(world);
-      this.#since = world.changed;
-      this.#worlds.moved(this, NOTES.twice);
-      return '';
-    } catch (error) {
-      console.warn('[blood-xr]', error);
-      this.#worlds.say(NOTES.full);
-      return 'full';
-    }
+      return await this.#copy(world);
+    } catch (error) { return this.#full(error); }
+  }
+
+  #full(error) {
+    console.warn('[blood-xr]', error);
+    this.#worlds.say(NOTES.full);
+    return 'full';
+  }
+
+  /** From here on this is another world, which begins as `world`. */
+  async #copy(world) {
+    const { shelf } = this.#worlds;
+    const { id, made } = begin({ name: '' });
+    Object.assign(this.world, { id, made, name: await shelf.freeName(world.name) });
+    Object.assign(world, { id, made, name: this.world.name });
+    await shelf.put(world);
+    this.#since = world.changed;
+    this.stale = false;
+    this.#worlds.moved(this, NOTES.twice);
+    return '';
+  }
+
+  /** Goes on as a copy, because another device's is about to take this one's place. Resolves like `flush`. */
+  branch() {
+    this.#writing = this.#writing.then(() => this.#copy(structuredClone(this.world))).catch((error) => this.#full(error));
+    return this.#writing;
   }
 
   /**
@@ -188,11 +217,14 @@ class Own {
   async picture(anyway = false) {
     const now = performance.now();
     if (!anyway && this.#pictured && now - this.#pictured < FRESH) return;
+    // Whoever only looks around changes nothing. It would come between what other devices do to it.
+    if (!anyway && !this.#built) return;
     this.#pictured = now;
+    this.#built = false;
     const picture = await this.#worlds.app.picture(CARD).catch(() => '');
     if (!picture || picture.length > MOST.picture) return;
     this.world.picture = picture;
-    this.soon();
+    this.soon(true);
   }
 }
 
@@ -218,6 +250,7 @@ export class Worlds {
   constructor(app, shelf = new Shelf()) {
     this.app = app;
     this.shelf = shelf;
+    shelf.watch?.(this);
     app.addEventListener('edit', () => {
       // Drawing the view again costs a headset a frame, so there it waits until somebody saves or leaves.
       // Nor are the marks around what is chosen part of the world.
@@ -234,11 +267,15 @@ export class Worlds {
   /** Whether there may be no later in which to write. */
   get hasty() { return this.#going || document.hidden; }
 
-  dispose() { this.#listeners.abort(); }
+  dispose() {
+    this.#listeners.abort();
+    this.shelf.dispose?.();
+  }
 
   /** For `App.open`: the world of that id, about to be run by the experience at `from`. */
   async take(id, from) {
     let world;
+    await this.shelf.sync();
     try { world = await this.shelf.get(id); } catch (error) { throw new ExperienceError('world', error.message, error); }
     if (!world || !from.pathname.endsWith(`/${world.start}.wasm`)) throw new ExperienceError('world', 'That world isn\'t kept in this browser.');
     const own = new Own(this, world);
@@ -256,7 +293,7 @@ export class Worlds {
   async leaving() {
     const { world } = this.app;
     if (!world) return;
-    await Promise.race([world.picture(), new Promise((done) => setTimeout(done, 400))]);
+    await Promise.race([world.picture(!world.world.picture), new Promise((done) => setTimeout(done, 400))]);
   }
 
   // ── What can be done ─────────────────────────────────────────────────────────────────────────
@@ -284,7 +321,11 @@ export class Worlds {
   async open(which) {
     const found = await this.find(which);
     // Reading it again while it is being written would make two of it.
-    if (found.id === this.app.world?.id) return this.app.world.card;
+    const own = this.app.world;
+    if (found.id === own?.id) {
+      if (own.stale) await this.#again(own, false);
+      return this.app.world?.card ?? found;
+    }
     await this.#go(found);
     return this.app.world?.card ?? found;
   }
@@ -378,12 +419,47 @@ export class Worlds {
     try {
       const since = own.world.changed;
       if (!(await this.shelf.put({ ...next, changed: Math.max(Date.now(), since + 1) }, since))) throw new WorldFault(NOTES.twice);
-      if (!(await this.app.open(this.app.url, { base: this.app.base, name: own.name, world: own.id }))) throw new WorldFault('Another world was opened in the meantime.');
     } catch (error) {
-      if (this.app.world === own) own.reopen();
+      own.reopen(false);
+      own.soon();
       throw error;
     }
+    await this.#again(own, true);
     return label(found);
+  }
+
+  /** Opens the open world once more, as it is on the shelf. If that fails, what is here counts if it is `ours`. */
+  async #again(own, ours) {
+    const { app } = this;
+    own.shut();
+    try {
+      const { name } = (await this.shelf.cards()).find((w) => w.id === own.id) ?? own;
+      if (!(await app.open(app.url, { base: app.base, name, world: own.id }))) throw new WorldFault('Another world was opened in the meantime.');
+    } catch (error) {
+      if (app.world === own) own.reopen(ours);
+      throw error;
+    }
+    if (app.world?.name !== own.name) this.moved(app.world);
+  }
+
+  // ── What other devices do, told by host/live/home.js ─────────────────────────────────────────
+
+  /** Another device's is about to take the place of this one, which was changed here too. Resolves to whether it is safe as a copy. */
+  async part(id) {
+    const own = this.app.world;
+    return own?.id === id && (await own.branch()) === '';
+  }
+
+  /** What is kept of one is what another device made of it now. */
+  async renewed(id) {
+    const { app } = this;
+    const own = app.world;
+    if (own?.id !== id || !(await this.has(id, false))) return;
+    own.stale = true;
+    // On a page it is simply there. In a headset everything around them would go away for a moment, and
+    // somebody who is building would lose their place.
+    if (app.xr || app.editing || own.dirty) return this.say(NOTES.stale);
+    await this.#again(own, false).catch((error) => console.warn('[blood-xr]', error));
   }
 
   // ── All of them ──────────────────────────────────────────────────────────────────────────────
@@ -504,7 +580,10 @@ export class Worlds {
   }
 
   /** Whether one of that id is kept here. */
-  async has(id) { return (await this.shelf.list()).some((w) => w.id === id); }
+  async has(id, ask = true) {
+    if (ask) await this.shelf.sync();
+    return (await this.shelf.cards()).some((w) => w.id === id && !w.gone);
+  }
 
   /** What the headset's menu asks for. */
   async asked(link) { return (await this.#inMenu()).asked(link); }

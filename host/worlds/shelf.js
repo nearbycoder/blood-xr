@@ -1,12 +1,10 @@
 // Where somebody's own worlds are kept: this browser's IndexedDB. A list of cards is kept beside the
 // worlds, so that showing it doesn't mean reading them all. Versions to go back to are in a third place.
-import { MOST, card, read, thinned } from './format.js';
+import { MOST, REMEMBERED, card, read, thinned } from './format.js';
 
 const NAME = 'blood-xr';
 const EDITION = 2;
 const STORES = ['cards', 'worlds', 'versions'];
-/** Milliseconds that a world somebody threw away can still be brought back. */
-const REMEMBERED = 30 * 24 * 3600_000;
 
 const done = (request) => new Promise((ok, no) => {
   request.onsuccess = () => ok(request.result);
@@ -73,13 +71,20 @@ export class Shelf {
     }
   }
 
+  /**
+   * Whatever else keeps them has been asked. In a browser alone there is nothing else; on a person's own
+   * server there is that computer, see `shelfHere`.
+   */
+  async sync() {}
+
   /** A card for each world, the last changed first. */
-  async list() { return (await this.#cards()).filter((w) => !w.gone); }
+  async list() { return (await this.cards()).filter((w) => !w.gone); }
 
   /** Those that were thrown away and can still be brought back, the last one first. */
-  async thrown() { return (await this.#cards()).filter((w) => w.gone).sort((a, b) => b.gone - a.gone); }
+  async thrown() { return (await this.cards()).filter((w) => w.gone).sort((a, b) => b.gone - a.gone); }
 
-  async #cards() {
+  /** Both. `step` is when one was last changed as of the last time it was the same elsewhere. */
+  async cards() {
     const cards = await this.#use('readonly', (cards) => done(cards.getAll()));
     const over = cards.filter((w) => w.gone && w.gone < Date.now() - REMEMBERED);
     if (over.length) this.#use('readwrite', (...stores) => { for (const { id } of over) for (const store of stores) store.delete(id); }).catch(() => {});
@@ -88,7 +93,7 @@ export class Shelf {
 
   /** `name`, or the first of `name 2`, `name 3` that nobody has. */
   async freeName(name) {
-    const taken = new Set((await this.list()).map((w) => w.name.toLowerCase()));
+    const taken = new Set((await this.cards()).filter((w) => !w.gone).map((w) => w.name.toLowerCase()));
     if (!taken.has(name.toLowerCase())) return name;
     const short = name.replace(/ \d+$/, '').slice(0, MOST.name - 5);
     for (let n = 2; ; n++) if (!taken.has(`${short} ${n}`.toLowerCase())) return `${short} ${n}`;
@@ -102,15 +107,17 @@ export class Shelf {
 
   /**
    * Keeps a world. `since` is when it was last changed as far as the caller knows: if somebody else has
-   * changed it after that, in another tab, nothing is written and this resolves to false.
+   * changed it in the meantime, in another tab, nothing is written and this resolves to false. Not if
+   * `since` is Infinity. `slight` says that what is new isn't worth keeping beside somebody else's change.
    */
-  put(world, since = 0) {
+  put(world, since = 0, slight = false) {
     const { picture, ...rest } = world;
     return this.#use('readwrite', async (cards, worlds) => {
       const there = await done(cards.get(world.id));
-      if (there && there.changed > since) return false;
+      // Clocks of two devices differ, so "later" says nothing.
+      if (there && there.changed !== since && since !== Infinity) return false;
       worlds.put(rest);
-      cards.put(card({ ...rest, picture }));
+      cards.put({ ...card({ ...rest, picture }), ...(there?.step && { step: there.step }), ...(slight && (there?.slight || there?.changed === there?.step) && { slight }) });
       return true;
     });
   }
@@ -124,21 +131,70 @@ export class Shelf {
       const there = await done(cards.get(id));
       if (!there) return;
       delete there.gone;
-      cards.put(gone ? { ...there, gone: Date.now(), changed: Math.max(Date.now(), there.changed + 1) } : there);
+      delete there.slight;
+      const now = Math.max(Date.now(), there.changed + 1);
+      cards.put({ ...there, changed: now, ...(gone && { gone: now }) });
     });
   }
 
   // ── Versions of one world ────────────────────────────────────────────────────────────────────
 
   /** Those of a world, the newest first, see `versionOf`. */
-  async versions(id) { return (await this.#use('readonly', (_, __, versions) => done(versions.get(id))))?.list ?? []; }
+  async versions(id) { return (await this.allVersions(id)).filter((v) => !v.gone); }
+
+  /** With those that were removed, which are `{ id, at, gone }` and nothing more. */
+  async allVersions(id) { return (await this.#use('readonly', (_, __, versions) => done(versions.get(id))))?.list ?? []; }
 
   /** Changes the list of them with `change(list)`, in one go, and makes room. */
   changeVersions(id, change) {
     return this.#use('readwrite', async (_, __, versions) => {
-      const list = (await done(versions.get(id)))?.list ?? [];
+      const all = (await done(versions.get(id)))?.list ?? [];
+      const list = all.filter((v) => !v.gone);
       const next = change(list);
-      if (next !== list) versions.put({ id, list: thinned(next) });
+      if (next === list) return;
+      // One that only disappeared would come back from the next device that still has it.
+      const removed = list.filter((v) => !next.includes(v)).map(({ id, at }) => ({ id, at, gone: true }));
+      versions.put({ id, list: [...thinned(next), ...[...removed, ...all.filter((v) => v.gone)].slice(0, MOST.removed)] });
+    });
+  }
+
+  // ── For what keeps this in step with another place ───────────────────────────────────────────
+
+  /** A world as it is kept, thrown away or not, or null. */
+  async whole(id) {
+    const [kept, seen] = await this.#use('readonly', (cards, worlds) => Promise.all([done(worlds.get(id)), done(cards.get(id))]));
+    return kept && seen ? { ...read({ ...kept, changed: seen.changed, picture: seen.picture }), ...(seen.gone && { gone: seen.gone }) } : null;
+  }
+
+  /** Puts what is elsewhere in the place of one that was last changed at `was`, unless it has been changed since. */
+  replace(world, was) {
+    const { picture, gone, ...rest } = world;
+    return this.#use('readwrite', async (cards, worlds) => {
+      const there = await done(cards.get(world.id));
+      if (there?.changed !== was) return false;
+      worlds.put(rest);
+      cards.put({ ...card({ ...rest, picture }), step: world.changed, ...(gone && { gone }) });
+      return true;
+    });
+  }
+
+  /** It is the same elsewhere as it was here at `step`. */
+  mark(id, step) {
+    return this.#use('readwrite', async (cards) => {
+      const there = await done(cards.get(id));
+      if (!there) return;
+      if (there.changed === step) delete there.slight;
+      cards.put({ ...there, step });
+    });
+  }
+
+  /** Takes in versions from elsewhere: whole ones, and those that say they were removed. */
+  addVersions(id, more) {
+    return this.#use('readwrite', async (_, __, versions) => {
+      const all = new Map(((await done(versions.get(id)))?.list ?? []).map((v) => [v.id, v]));
+      for (const v of more) if (v.gone || !all.has(v.id)) all.set(v.id, v);
+      const list = [...all.values()];
+      versions.put({ id, list: [...thinned(list.filter((v) => !v.gone)), ...list.filter((v) => v.gone).slice(-MOST.removed)] });
     });
   }
 }
@@ -151,4 +207,9 @@ class Passing {
   get(id) { return this.#answer(structuredClone(this.#all.get(id))); }
   put(value) { this.#all.set(value.id, structuredClone(value)); }
   delete(id) { this.#all.delete(id); }
+}
+
+/** The shelf of this page. The person's own server marks the pages it hands out, and keeps worlds too. */
+export async function shelfHere() {
+  return document.querySelector('meta[name="bxr-live"]') ? new (await import('../live/home.js')).HomeShelf() : new Shelf();
 }

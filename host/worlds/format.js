@@ -5,10 +5,12 @@
 
 export const VERSION = 1;
 /** Letters of each part. A thousand things take about 200,000. */
-export const MOST = { name: 60, about: 300, changes: 8e6, saves: 2e6, picture: 200_000, versions: 40, passing: 10, ofVersions: 20e6 };
+export const MOST = { name: 60, about: 300, changes: 8e6, saves: 2e6, picture: 200_000, versions: 40, passing: 10, removed: 100, ofVersions: 20e6 };
 /** The world to begin from when nobody says. */
 export const BLANK = 'blank';
 
+/** Milliseconds that a world somebody threw away can still be brought back. */
+export const REMEMBERED = 30 * 24 * 3600_000;
 /** Milliseconds that a question to the person waits. An agent that wanted it asked can't wait for ever. */
 export const PATIENCE = 45_000;
 

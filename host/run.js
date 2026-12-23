@@ -499,8 +499,9 @@ class App extends EventTarget {
   /** What makes, saves, opens and lists them. */
   async worlds() {
     if (!this.#worlds) {
-      const { Worlds } = await import('./worlds/index.js');
-      this.#worlds ??= new Worlds(this);
+      const [{ Worlds }, { shelfHere }] = await Promise.all([import('./worlds/index.js'), import('./worlds/shelf.js')]);
+      const shelf = await shelfHere();
+      this.#worlds ??= new Worlds(this, shelf);
     }
     return this.#worlds;
   }

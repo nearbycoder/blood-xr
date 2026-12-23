@@ -5,12 +5,7 @@ import { MOST, VERSION, WorldFault, asOf, begin, card, empty, isId, line, read, 
 import { bring, fileName, pack, unpack } from '../../host/worlds/file.js';
 import { MenuPage } from '../../host/worlds/menu.js';
 import { Shelf } from '../../host/worlds/shelf.js';
-
-const PICTURE = 'data:image/webp;base64,UklGRg==';
-const full = () => ({
-  ...begin({ name: 'Harbour', about: 'A foggy harbour at night' }), stand: { at: [1, 0, -2], turn: 90 }, code: 'c0de', saves: { score: '12' }, picture: PICTURE,
-  changes: { version: 1, added: [{ is: 'lamp', position: [0, 1, 0] }], env: { fog: 0.5 } },
-});
+import { PICTURE, database, full } from './worlds-kit.mjs';
 
 test('a world comes back as it was', () => {
   const world = full();
@@ -105,35 +100,6 @@ test('small things', () => {
   assert.ok(empty({}) && empty(undefined) && empty({ version: 1, added: [], env: {} }));
   assert.ok(!empty({ env: { fog: 1 } }) && !empty({ painted: [1] }));
 });
-
-/** An IndexedDB with as much in it as the shelf uses. `fault` may refuse a write. */
-function database() {
-  const kept = { cards: new Map(), worlds: new Map(), versions: new Map() };
-  const state = { fault: null, kept };
-  const answer = (result) => { const r = { result }; setTimeout(() => r.onsuccess?.()); return r; };
-  const db = {
-    createObjectStore() {}, objectStoreNames: { contains: () => false },
-    transaction(names, mode) {
-      const copy = Object.fromEntries(names.map((n) => [n, new Map(kept[n])]));
-      const all = {
-        objectStore: (n) => ({
-          getAll: () => answer([...copy[n].values()]), get: (id) => answer(structuredClone(copy[n].get(id))),
-          put: (v) => { copy[n].set(v.id, structuredClone(v)); }, delete: (id) => { copy[n].delete(id); },
-        }),
-        abort() { this.over = true; },
-      };
-      setTimeout(() => {
-        if (all.over) return;
-        if (mode === 'readwrite' && state.fault) { all.error = state.fault; all.onabort?.(); return; }
-        Object.assign(kept, copy);
-        all.oncomplete?.();
-      }, 15);
-      return all;
-    },
-  };
-  state.open = () => { const r = { result: db }; setTimeout(() => { r.onupgradeneeded?.(); r.onsuccess?.(); }); return r; };
-  return state;
-}
 
 test('the shelf gives back what was put there, the last changed first', async () => {
   const shelf = new Shelf(database);

@@ -23,6 +23,7 @@ import { Pairing } from './pairing.mjs';
 import { forEar } from '../../host/live/ear.js';
 import { LONGEST, Voice } from './voice.mjs';
 import { Choices, LIST, VOICES } from './voices.mjs';
+import { HomeWorlds, answer as worldsAnswer } from './worlds.mjs';
 import { accept } from './ws.mjs';
 
 export const LOOPBACK_PORT = 8091;
@@ -61,6 +62,8 @@ export class Bridge extends EventEmitter {
     this.builder = new Builder(this.root);
     this.voice = new Voice(home);
     this.library = new Library(home);
+    // Worlds are the person's, not live editing's, so they are where somebody would look for them.
+    this.worlds = new HomeWorlds(home === join(homedir(), '.blood-xr', 'live') ? join(home, '..', 'worlds') : join(home, 'worlds'));
     this.browse = new BrowseService(this, home, browse);
     this.voice.speaker.on('news', (text) => this.emit('voice', text));
     this.voice.speaker.on('state', () => this.#voicesChanged());
@@ -202,6 +205,10 @@ export class Bridge extends EventEmitter {
       return void res.writeHead(401, { 'content-type': TYPES['.html'], 'content-security-policy': PAIR_POLICY }).end(PAIR_PAGE);
     }
     if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res, device);
+    if (path === '/live/worlds' || path.startsWith('/live/worlds/')) {
+      const [status, text] = await worldsAnswer(this.worlds, req, path, this.#origin(req));
+      return void res.writeHead(status, { 'content-type': TYPES['.json'], ...(status === 413 && { connection: 'close' }) }).end(text);
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
     // Compiling holds a world's file back for as long as it takes. The page that waits says so meanwhile.

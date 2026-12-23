@@ -3,14 +3,14 @@
 // words, so they are only ever set as text.
 import { BLANK, ago, begin, isId, isStart } from '../host/worlds/format.js';
 import { bring, chooser } from '../host/worlds/file.js';
-import { Shelf } from '../host/worlds/shelf.js';
+import { shelfHere } from '../host/worlds/shelf.js';
 
 const part = document.getElementById('yours');
 const list = part.querySelector('.kept');
 const said = part.querySelector('[data-said]');
 const fresh = part.querySelector('[data-new]');
 const other = part.querySelector('[data-bring]');
-const shelf = new Shelf();
+const shelf = await shelfHere();
 
 const make = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
