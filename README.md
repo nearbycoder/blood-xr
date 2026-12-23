@@ -59,7 +59,7 @@ For a headset on the same Wi-Fi, add `--wifi` to the last command.
 Early. The interfaces will change.
 
 - Tested in Chrome on a Mac, on flat pages and with an emulated headset.
-- **Not yet run on a real headset.** [HEADSETS.md](docs/HEADSETS.md) lists what is known about each.
+- **Only just run on a real headset,** a Quest 3. [HEADSETS.md](docs/HEADSETS.md) lists what is known about each.
 - The tools were tested on macOS with Node 26. They have not been tried on Linux.
 - An app version, without a browser, is planned.
 

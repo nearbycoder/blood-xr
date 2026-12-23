@@ -1,0 +1,119 @@
+namespace heart
+
+test "the atria go first, and the valves take turns" {
+    for bpm in [42.0f32, 66.0, 75.0, 120.0, 178.0] {
+        let t = Timing.at(bpm)
+        assert 0.0 < t.lub && t.lub < t.out && t.out < t.dub && t.dub < t.fill && t.fill < t.length
+        let atria_at: f32 = 0.0
+        let most: f32 = 0.0
+        let peak_at: f32 = 0.0
+        let peak: f32 = 0.0
+        for i in 0..1000u64 {
+            let at = t.length * i.to_f32() / 1000.0
+            let p = t.pulse(at)
+            // Blood can't run straight through: one pair is always shut.
+            assert p.inlet < 0.01 || p.outlet < 0.01
+            if at > t.lub + 0.001 && at < t.out { assert p.inlet == 0.0 && p.outlet == 0.0 }
+            if p.atria > most { most = p.atria; atria_at = at }
+            if p.squeeze > peak { peak = p.squeeze; peak_at = at }
+        }
+        assert most > 0.95 && peak > 0.98
+        assert atria_at < peak_at
+    }
+}
+
+test "a beat has no jumps in it" {
+    for bpm in [50.0f32, 75.0, 170.0] {
+        let t = Timing.at(bpm)
+        let was = t.pulse(t.length - 0.0005)
+        for i in 0..2000u64 {
+            let p = t.pulse(t.length * i.to_f32() / 2000.0)
+            assert (p.squeeze - was.squeeze).abs() < 0.03
+            assert (p.atria - was.atria).abs() < 0.04
+            was = p
+        }
+    }
+}
+
+test "a fast heart saves time on its rest, not on its squeeze" {
+    let slow = Timing.at(60.0)
+    let fast = Timing.at(150.0)
+    let squeeze = (fast.dub - fast.lub) / (slow.dub - slow.lub)
+    let rest = (fast.length - fast.dub) / (slow.length - slow.dub)
+    assert squeeze > 0.6 && rest < 0.35
+}
+
+priv fn follow(mut p: Pace, bpm: f32, seconds: f32) -> u32 {
+    let next: f32 = 0.0
+    let time: f32 = 0.0
+    let first = p.beats
+    while time < seconds {
+        if time >= next { p.press(0.0); next += 60.0 / bpm }
+        p.step(1.0 / 72.0)
+        time += 1.0 / 72.0
+    }
+    p.beats - first
+}
+
+test "it takes up the rhythm of a hand" {
+    for bpm in [55.0f32, 90.0, 140.0, 170.0] {
+        let p = Pace {}
+        let _ = follow(mut p, bpm, 6.0)
+        assert p.led
+        assert (p.bpm - bpm).abs() < 4.0
+        // And keeps step with it: a minute has as many beats as squeezes.
+        let beats = follow(mut p, bpm, 60.0).to_f32()
+        assert (beats - bpm).abs() <= 2.0
+    }
+}
+
+test "the first sound lands under the squeeze" {
+    let p = Pace {}
+    let _ = follow(mut p, 100.0, 9.0)
+    let next: f32 = 60.0 / 100.0
+    let time: f32 = 0.0
+    let since: f32 = 0.0
+    let worst: f32 = 0.0
+    while time < 5.0 {
+        time += 1.0 / 72.0
+        since += 1.0 / 72.0
+        if since >= next { since -= next; p.press(0.0) }
+        p.step(1.0 / 72.0)
+        if p.lub { worst = larger(worst, smaller(since, next - since)) }
+    }
+    assert worst < 0.08
+}
+
+test "one squeeze doesn't set a pace, and a chatter of them is ignored" {
+    let p = Pace {}
+    p.press(0.0)
+    assert !p.led
+    for _ in 0..10u64 { p.step(0.01); p.press(0.0) }
+    assert !p.led && p.goal < 67.0
+}
+
+test "left alone it settles back to rest" {
+    let p = Pace {}
+    let _ = follow(mut p, 160.0, 5.0)
+    assert p.bpm > 150.0
+    for _ in 0..(72u64 * 60) { p.step(1.0 / 72.0) }
+    assert !p.led && (p.bpm - REST).abs() < 1.0
+}
+
+test "every beat makes both sounds, in order" {
+    let p = Pace {}
+    p.set(175.0)
+    let last: u32 = 2
+    let n: u32 = 0
+    for _ in 0..2000u64 {
+        p.step(1.0 / 60.0)
+        if p.lub { assert last == 2; last = 1; n += 1 }
+        if p.dub { assert last == 1; last = 2 }
+    }
+    assert n > 90
+}
+
+test "the litres match the book" {
+    assert (litres(75.0) - 5.25).abs() < 0.01
+    assert (litres(150.0) - 19.5).abs() < 0.01
+}
