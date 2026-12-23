@@ -5,15 +5,50 @@ import * as abi from './abi.js';
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-export class ExperienceError extends Error {}
+/** Why an experience didn't start. `message` is fit to show; `code` is for branching. */
+export class ExperienceError extends Error {
+  /** @param {'network'|'missing'|'broken'|'version'|'memory'|'mode'|'graphics'} code */
+  constructor(code, message, cause) {
+    super(message, { cause });
+    this.name = 'ExperienceError';
+    this.code = code;
+  }
+}
+
+/** The module from a `Response`, a promise of one, or its bytes. */
+async function instantiate(source) {
+  if (!(source instanceof Response || source instanceof Promise)) return WebAssembly.instantiate(source, {});
+  let response;
+  try {
+    response = await source;
+  } catch (error) {
+    throw new ExperienceError('network', 'The experience could not be downloaded. Check the connection.', error);
+  }
+  if (!response.ok) {
+    throw new ExperienceError('missing', `The experience is not on the server (it answered ${response.status}).`);
+  }
+  // Compiling while it downloads only works when the server names the type, and many don't.
+  if (response.headers.get('content-type')?.startsWith('application/wasm')) {
+    return WebAssembly.instantiateStreaming(response, {});
+  }
+  return WebAssembly.instantiate(await response.arrayBuffer(), {});
+}
 
 export class Experience {
+  /** Rejects with an `ExperienceError`. */
   static async load(source) {
-    const bytes = source instanceof Response || source instanceof Promise ? null : source;
-    const { instance } = bytes
-      ? await WebAssembly.instantiate(bytes, {})
-      : await WebAssembly.instantiateStreaming(source, {});
-    return new Experience(instance.exports);
+    try {
+      const { instance } = await instantiate(source);
+      return new Experience(instance.exports);
+    } catch (error) {
+      if (error instanceof ExperienceError) throw error;
+      // A download that breaks off half way fails as a TypeError or an AbortError.
+      if (error instanceof WebAssembly.CompileError || error instanceof WebAssembly.LinkError
+        || error instanceof WebAssembly.RuntimeError) {
+        throw new ExperienceError('broken', 'The experience is damaged, or could not start.', error);
+      }
+      throw new ExperienceError('network', 'The experience could not be downloaded. Check the connection.', error);
+    }
   }
 
   constructor(exports) {
@@ -24,7 +59,7 @@ export class Experience {
     const words = new Uint32Array(exports.memory.buffer, cfg, abi.CFG_WORDS).slice();
     if (words[abi.CFG_VERSION] !== abi.VERSION) {
       throw new ExperienceError(
-        `This experience uses host contract ${words[abi.CFG_VERSION]}; this host speaks ${abi.VERSION}.`,
+        'version', `This experience uses host contract ${words[abi.CFG_VERSION]}; this host speaks ${abi.VERSION}.`,
       );
     }
     this.wants = words[abi.CFG_WANTS];
@@ -51,7 +86,7 @@ export class Experience {
 
   #alloc(words) {
     const at = this.e.blood_alloc(words * 4, 16) >>> 0;
-    if (!at) throw new ExperienceError(`Out of memory allocating ${words * 4} bytes.`);
+    if (!at) throw new ExperienceError('memory', `Out of memory allocating ${words * 4} bytes.`);
     return at;
   }
 
@@ -142,7 +177,16 @@ export class Experience {
     return true;
   }
 
+  /** Whether it was made for a kind of session. One that doesn't say is taken to work in any. */
+  supports(mode) {
+    const wanted = this.wants & (abi.WANT_VR | abi.WANT_AR);
+    return wanted === 0 || (wanted & (mode === 'immersive-ar' ? abi.WANT_AR : abi.WANT_VR)) !== 0;
+  }
+
+  /** Lets go of its state. One that has trapped can't be freed; its memory goes with this object. */
   free() {
-    this.e.bxr_free(this.h);
+    try {
+      this.e.bxr_free(this.h);
+    } catch { /* see above */ }
   }
 }
