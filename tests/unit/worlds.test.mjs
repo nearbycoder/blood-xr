@@ -244,7 +244,10 @@ test('what is thrown away is out of sight, comes back whole, and goes after a mo
   // A tab that still has it open doesn't bring it back by writing.
   assert.equal(await shelf.put({ ...world, changed: Date.now() + 5 }, 1000), false);
   await shelf.remove(world.id, false);
-  assert.deepEqual(await shelf.get(world.id), world);
+  const again = await shelf.get(world.id);
+  assert.deepEqual({ ...again, changed: 1000 }, world);
+  // Whoever opens it now goes on in it, not in a copy.
+  assert.equal(await shelf.put({ ...again, changed: Date.now() + 9 }, again.changed), true);
   assert.equal((await shelf.list()).length, 1);
   await shelf.remove(world.id);
   db.kept.cards.get(world.id).gone -= 31 * 24 * 3600_000;

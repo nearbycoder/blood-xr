@@ -97,7 +97,7 @@ export class Shelf {
   /** A whole world, or null. Throws a `WorldFault` if what is kept there can't be read. */
   async get(id) {
     const [kept, seen] = await this.#use('readonly', (cards, worlds) => Promise.all([done(worlds.get(id)), done(cards.get(id))]));
-    return kept && !seen?.gone ? read({ ...kept, picture: seen?.picture }) : null;
+    return kept && !seen?.gone ? read({ ...kept, changed: seen?.changed ?? kept.changed, picture: seen?.picture }) : null;
   }
 
   /**
