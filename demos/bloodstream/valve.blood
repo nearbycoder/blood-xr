@@ -1,0 +1,188 @@
+/// The two valves. A leaflet is a sheet between its hinge on the wall and its free edge, and a valve's
+/// movement is baked into a few meshes that are shown one after the other.
+namespace bloodstream
+
+/// Meshes from shut to open.
+const POSES: u64 = 14
+
+/// One valve, in its own space: the ring lies around the origin in XY, and blood leaves along +Z.
+@derive(Copy)
+struct Cusps {
+    count: u64
+    ring: f32
+    /// How far the corners of a leaflet stand above the middle of its hinge.
+    crown: f32
+    /// Height at which the edges meet when shut.
+    meet: f32
+    /// Where a free edge hangs when open: distance from the middle, and height.
+    clear: f32
+    high: f32
+    /// How deep a shut leaflet bellies out against the flow.
+    belly: f32
+    /// Turn of the first leaflet.
+    turn: f32
+}
+
+/// The valve at the heart's way out: three pockets that meet in a star.
+const OUTLET: Cusps = Cusps { count: 3, ring: 2.0, crown: 1.0, meet: 0.50, clear: 1.66, high: 1.5, belly: 0.85, turn: 1.5707964 }
+/// The one at its way in: two sails held by cords.
+const INLET: Cusps = Cusps { count: 2, ring: 1.9, crown: 0.25, meet: 0.95, clear: 0.95, high: 1.95, belly: 0.35, turn: 1.45 }
+
+/// A point of leaflet `k`: `a` from -1 to 1 around the ring, `b` from 0 at the hinge to 1 at the edge.
+fn Cusps.at(c: Cusps, k: u64, a: f32, b: f32, open: f32) -> math.Vec3 {
+    let half = std.f32.PI / c.count.to_f32()
+    let mid = c.turn + k.to_f32() * 2.0 * half
+    let round = mid + a * half
+    let hinge = math.Vec3.new(std.f32.cos(round) * c.ring, std.f32.sin(round) * c.ring, c.crown * a * a)
+    // Shut, the edge runs from one corner to the middle and out to the other, a hair on its own side.
+    let corner = mid + std.f32.copysign(half, a)
+    let out = std.f32.pow(a.abs(), 0.85) * c.ring
+    let shut = math.Vec3.new(
+        std.f32.cos(corner) * out + std.f32.cos(mid) * 0.014,
+        std.f32.sin(corner) * out + std.f32.sin(mid) * 0.014,
+        std.f32.lerp(c.meet, c.crown, a.abs() * a.abs()) + 0.05,
+    )
+    let near = std.f32.lerp(c.clear, c.ring, a * a * a * a)
+    let wide = mid + a * half * 0.94
+    let flutter = 0.05 * std.f32.sin(a * 9.0 + k.to_f32() * 2.0)
+    let away = math.Vec3.new(
+        std.f32.cos(wide) * (near + flutter), std.f32.sin(wide) * (near + flutter), std.f32.lerp(c.high, c.crown, a * a * a.abs()),
+    )
+    let p = hinge.lerp(shut.lerp(away, open), b)
+    let sag = 4.0 * b * (1.0 - b) * (1.0 - 0.55 * a * a)
+    let out_dir = math.Vec3.new(std.f32.cos(round), std.f32.sin(round), 0.0)
+    p.add(math.Vec3.new(0.0, 0.0, -c.belly * sag * (1.0 - open))).add(out_dir.scale(0.16 * sag * open))
+}
+
+fn Cusps.mesh(c: Cusps, open: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let wide: u32 = 18
+    let deep: u32 = 8
+    for k in 0..c.count {
+        let first = m.vertex_count().to_u32()
+        for j in 0..=deep {
+            for i in 0..=wide {
+                let a = i.to_f32() / wide.to_f32() * 2.0 - 1.0
+                let b = j.to_f32() / deep.to_f32()
+                let p = c.at(k, a, b, open)
+                let e: f32 = 0.04
+                let da = c.at(k, std.f32.min(a + e, 1.0), b, open).sub(c.at(k, std.f32.max(a - e, -1.0), b, open))
+                let db = c.at(k, a, std.f32.min(b + e, 1.0), open).sub(c.at(k, a, std.f32.max(b - e, 0.0), open))
+                // Thin in the middle, with a firm edge and thread-like fibres.
+                let thin = 0.97 - 0.30 * (1.0 - std.f32.smoothstep(0.0, 0.22, b)) - 0.13 * std.f32.smoothstep(0.86, 1.0, b)
+                    - 0.09 * bxr.geo.simplex2(7, a * 7.0 + k.to_f32() * 9.0, b * 1.6)
+                let n = da.cross(db).normalize_or_zero()
+                let _ = m.vertex(p, if n.length_sq() < 0.5 { math.Vec3.Z } else { n }, std.f32.clamp(thin, 0.02, 0.98), 0.10)
+            }
+        }
+        for j in 0..deep {
+            for i in 0..wide {
+                let p = first + j * (wide + 1) + i
+                m.triangle(p, p + 1, p + wide + 2)
+                m.triangle(p, p + wide + 2, p + wide + 1)
+            }
+        }
+    }
+    m
+}
+
+/// A valve in the world.
+pub struct Valve {
+    shape: Cusps
+    poses: Vec<bxr.MeshId>
+    pub at: bxr.Entity
+    pub open: f32 = 0.0
+    shown: u64 = 0
+}
+
+fn Valve.new(mut w: bxr.World, shape: Cusps, skin: bxr.MaterialId, at: math.Vec3) -> Valve {
+    let poses: Vec<bxr.MeshId> = []
+    for i in 0..POSES { poses.push(w.mesh(shape.mesh(i.to_f32() / (POSES - 1).to_f32()))) }
+    let e = w.spawn(poses[0], skin, at)
+    // The first use of a mesh allocates, so use them all now.
+    for id in poses { w.set_mesh(e, id) }
+    w.set_mesh(e, poses[0])
+    Valve { shape, poses, at: e }
+}
+
+fn Valve.set(mut v: Valve, mut w: bxr.World, open: f32) {
+    v.open = open
+    let i = (std.f32.clamp(open, 0.0, 1.0) * (POSES - 1).to_f32() + 0.5).to_u64()
+    if i == v.shown { return }
+    v.shown = i
+    w.set_mesh(v.at, v.poses[i])
+}
+
+/// The ring of gristle a valve hangs from. It also hides where the heart's wall slides on the artery's.
+fn collar(r: f32, thick: f32) -> bxr.geo.Mesh {
+    // The torus lies flat; this one stands around Z.
+    let m = bxr.geo.torus(r, thick, 56, 12).transformed(math.Transform.from_rotation_x(std.f32.HALF_PI))
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let q = p.add(n.scale(0.05 * bxr.geo.simplex3(14, p.scale(1.7))))
+        m.set_position(i, q)
+        m.set_uv(i, math.Vec2.new(0.62 + 0.14 * bxr.geo.simplex3(15, p.scale(1.1)), 0.10))
+    }
+    m.recompute_normals(3.0)
+    m
+}
+
+// ── The cords ──────────────────────────────────────────────────────────────────────────────────
+
+/// A cord of unit length along +Z from the origin, thicker where it is tied.
+fn cord() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let sides: u32 = 6
+    let at = [0.0f32, 0.05, 0.16, 0.5, 0.84, 0.95, 1.0]
+    let r = [2.6f32, 1.7, 1.05, 0.85, 1.05, 1.6, 2.4]
+    for k in 0..7u64 {
+        for i in 0..sides {
+            let (sin, cos) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / sides.to_f32())
+            let _ = m.vertex(math.Vec3.new(cos * r[k], sin * r[k], at[k]), math.Vec3.new(cos, sin, 0.0), 0.9, 0.10)
+        }
+    }
+    for k in 0..6u32 {
+        for i in 0..sides {
+            let a = k * sides + i
+            let b = k * sides + (i + 1) % sides
+            m.triangle(a, b, b + sides)
+            m.triangle(a, b + sides, a + sides)
+        }
+    }
+    m
+}
+
+/// A muscle that stands on the heart's wall and holds cords at its tip.
+fn pillar(from: math.Vec3, to: math.Vec3) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let along: u32 = 20
+    let sides: u32 = 24
+    let dir = to.sub(from)
+    let ahead = dir.normalize_or_zero()
+    let side = ahead.cross(math.Vec3.Z).normalize_or_zero()
+    let over = side.cross(ahead)
+    for k in 0..=along {
+        let left = 1.0 - k.to_f32() / along.to_f32()
+        let t = 1.0 - left * std.f32.sqrt(left)
+        // Broad foot, thick waist, round head.
+        let r = (0.55 + 0.75 * (1.0 - t) * (1.0 - t) * (1.0 - t)) * std.f32.sqrt(std.f32.max(1.0 - std.f32.pow(t, 6.0), 0.0))
+        for i in 0..=sides {
+            let (sin, cos) = std.f32.sin_cos((i % sides).to_f32() * std.f32.TAU / sides.to_f32())
+            let u = side.scale(cos).add(over.scale(sin))
+            let p = from.add(dir.scale(t)).add(u.scale(r))
+            let strands = bxr.geo.simplex3(51, math.Vec3.new(u.x * 1.5, u.y * 1.5, u.z * 1.5 + t * 0.9))
+            let q = p.add(u.scale(strands * 0.13 * (1.0 - t * 0.6)))
+            let _ = m.vertex(q, u, std.f32.clamp(0.50 + strands * 0.18 + t * 0.12, 0.02, 0.98), 0.38 + 0.3 * bxr.geo.simplex3(52, p.scale(0.9)))
+        }
+    }
+    for k in 0..along {
+        for i in 0..sides {
+            let a = k * (sides + 1) + i
+            m.triangle(a, a + sides + 2, a + 1)
+            m.triangle(a, a + sides + 1, a + sides + 2)
+        }
+    }
+    m.recompute_normals(3.0)
+    m
+}
