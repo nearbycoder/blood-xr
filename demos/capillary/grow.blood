@@ -1,0 +1,527 @@
+/// How the drawing grows by itself: the hand's stroke, the tips that sprout from it, and trees that
+/// fill a crown.
+namespace capillary
+
+// ── Strokes ────────────────────────────────────────────────────────────────────────────────────
+
+/// One stroke being drawn, with all its symmetric copies.
+@derive(Copy)
+pub struct Pen {
+    pub on: bool = false
+    pub act: u32 = 0
+    kind: u32 = 0
+    line: u32 = 0
+    n: u64 = 0
+    sym: Symmetry = Symmetry {}
+    /// The loose end of each copy.
+    end: [u32; 6] = [NONE; 6]
+    /// The last node that stays.
+    fixed: math.Vec3 = math.Vec3.ZERO
+    at: math.Vec3 = math.Vec3.ZERO
+    r: f32 = 0.006
+    pub length: f32 = 0.0
+    since: f32 = 0.0
+    side: f32 = 1.0
+    /// Smaller for thin strokes, so that they can turn tighter.
+    step: f32 = 0.018
+    pub full: bool = false
+    /// How freely it sprouts, 1 as the material likes.
+    lush: f32 = 1.0
+    /// How far its branches reach. A hand draws nearer than a page does, so there everything is smaller.
+    reach: f32 = 1.0
+}
+
+pub fn Pen.start(mut p: Plant, at: math.Vec3, r: f32, kind: u32, sym: Symmetry, act: u32, lush: f32 = 1.0) -> Pen {
+    let pen = Pen {
+        on: true, act, kind, line: p.new_line(), n: sym.count(), sym, fixed: at, at, r, lush
+        step: std.f32.clamp(r * 2.4, 0.012, 0.024)
+    }
+    for k in 0..pen.n {
+        let s = Strain { act, kind, line: pen.line }
+        let root = p.add(NONE, sym.twin(k, at), r * 0.8, s) ?? NONE
+        if root == NONE { pen.on = false; pen.full = true; return pen }
+        p.settle(root)
+        let end = p.add(root, sym.twin(k, at), r, s) ?? NONE
+        if end == NONE { pen.on = false; pen.full = true; return pen }
+        pen.end[k] = end
+    }
+    pen
+}
+
+/// Draws on to `at`. `r` is how thick the vessel should be here.
+pub fn Pen.draw(mut n: Pen, mut p: Plant, at: math.Vec3, r: f32) {
+    if !n.on { return }
+    n.r = r
+    n.at = at
+    let steps: u32 = 0
+    while n.fixed.distance(at) >= n.step && steps < 12 {
+        steps += 1
+        let dir = at.sub(n.fixed).normalize_or_zero()
+        let to = n.fixed.add(dir.scale(n.step))
+        let s = Strain { act: n.act, kind: n.kind, line: n.line }
+        for k in 0..n.n {
+            let end = n.end[k]
+            if !p.healthy(end) { n.on = false; return }
+            p.goal[end.to_u64()] = r
+            p.place(end, n.sym.twin(k, to))
+            p.settle(end)
+            let more = p.add(end, n.sym.twin(k, to), r, s) ?? NONE
+            if more == NONE { n.on = false; n.full = true; return }
+            n.end[k] = more
+        }
+        n.length += n.step
+        n.since += n.step
+        n.fixed = to
+        n.sprout(mut p, dir)
+    }
+    for k in 0..n.n {
+        if !p.healthy(n.end[k]) { n.on = false; return }
+        p.place(n.end[k], n.sym.twin(k, at))
+        p.goal[n.end[k].to_u64()] = r * 0.9
+    }
+}
+
+/// Starts a side branch where the stroke has gone long enough without one.
+priv fn Pen.sprout(mut n: Pen, mut p: Plant, dir: math.Vec3) {
+    let h = habit(n.kind)
+    // A crowded drawing branches less and less, and copies share what there is.
+    let room = std.f32.clamp(1.0 - p.fullness() * 1.35, 0.0, 1.0) * n.lush
+    let each = 1.0 / std.f32.max(h.sprouts * room, 0.01)
+    if n.since < each * p.rng.range(0.75, 1.5) { return }
+    n.since = 0.0
+    n.side = -n.side
+    let out = dir.cross(p.facing).normalize_or_zero().scale(n.side)
+    let way = dir.scale(p.rng.range(0.2, 0.9)).add(out).add(p.rng.unit_vec3().scale(0.3)).normalize_or_zero()
+    let size = std.f32.clamp(n.r / 0.007, 0.6, 1.5)
+    let from: [u32; 6] = [NONE; 6]
+    for k in 0..n.n { from[k] = p.up[n.end[k].to_u64()] }
+    p.sprout(Sprout {
+        n: n.n, from, at: n.fixed, dir: way, r: n.r * h.thin, act: n.act, kind: n.kind, home: n.line, sym: n.sym
+        reach: p.rng.range(h.shortest, h.longest) * size * n.reach * (0.5 + 0.5 * room), wait: p.rng.range(0.25, 1.6), depth: 0
+        curl: -n.side
+    })
+}
+
+/// Lifts the pen. A tap leaves a bud.
+pub fn Pen.lift(mut n: Pen, mut p: Plant) {
+    if !n.on { return }
+    n.on = false
+    let h = habit(n.kind)
+    for k in 0..n.n {
+        let end = n.end[k]
+        if !p.healthy(end) { continue }
+        let up = p.up[end.to_u64()]
+        let dir = p.pos[end.to_u64()].sub(p.pos[up.to_u64()]).normalize_or_zero()
+        if p.pos[end.to_u64()].distance(p.pos[up.to_u64()]) < 0.002 {
+            p.place(end, p.pos[up.to_u64()].add(math.Vec3.Y.scale(0.004)))
+        }
+        p.settle(end)
+        if n.length < 0.05 || p.rng.unit() < h.bloom { p.bloom(end, dir, h.petal * 1.25, 0.5) }
+    }
+}
+
+/// Takes a stroke back at once, for one that turned out to be something else.
+pub fn Pen.cancel(mut n: Pen, mut p: Plant) {
+    if !n.on { return }
+    n.on = false
+    let _ = p.wither_act(n.act)
+}
+
+// ── Tips ───────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct Sprout {
+    pub n: u64
+    pub from: [u32; 6]
+    pub at: math.Vec3
+    pub dir: math.Vec3
+    pub r: f32
+    pub act: u32
+    pub kind: u32
+    pub home: u32
+    pub sym: Symmetry
+    pub reach: f32
+    pub wait: f32
+    pub depth: u32
+    pub curl: f32
+}
+
+pub fn Plant.sprout(mut p: Plant, s: Sprout) {
+    if p.tips.len() >= MOST_TIPS || s.from[0] == NONE || s.dir == math.Vec3.ZERO { return }
+    let h = habit(s.kind)
+    let axis = p.facing.add(p.rng.unit_vec3().scale(0.45)).normalize_or_zero()
+    let r = std.f32.max(s.r, 0.0014)
+    p.tips.push(Tip {
+        n: s.n, node: s.from, gen: p.gen[s.from[0].to_u64()], from: s.at, to: s.at, ext: 1.0, dir: s.dir, axis
+        left: s.reach, whole: s.reach, step: std.f32.clamp(r * 3.4, 0.0105, 0.019), r, act: s.act, kind: s.kind
+        line: p.new_line(), home: s.home, age: 0, depth: s.depth, wait: s.wait, seeks: p.rng.unit() < h.seek
+        meets: NONE, phase: p.rng.range(0.0, std.f32.TAU), curl: h.curl * s.curl * p.rng.range(0.6, 1.5), begun: false
+        sym: s.sym
+    })
+}
+
+fn Plant.grow_tips(mut p: Plant, dt: f32) {
+    let k = p.tips.len()
+    while k > 0 {
+        k -= 1
+        let t = p.tips[k]
+        if !p.advance(mut t, dt) {
+            let _ = p.tips.swap_remove(k) ?? t
+        } else {
+            p.tips[k] = t
+        }
+    }
+}
+
+/// Moves one tip on. False once it has finished.
+priv fn Plant.advance(mut p: Plant, mut t: Tip, dt: f32) -> bool {
+    if p.gen[t.node[0].to_u64()] != t.gen || !p.healthy(t.node[0]) { return false }
+    if t.wait > 0.0 { t.wait -= dt; return true }
+    let h = habit(t.kind)
+    // Slows down as it runs out.
+    let pace = h.speed * (0.35 + 0.65 * std.f32.clamp(t.left / (t.whole * 0.5), 0.0, 1.0))
+    t.ext += pace * dt / t.step
+    if t.begun {
+        let at = t.from.lerp(t.to, std.f32.min(t.ext, 1.0))
+        for k in 0..t.n { if p.healthy(t.node[k]) { p.place(t.node[k], t.sym.twin(k, at)) } }
+    }
+    if t.ext < 1.0 { return true }
+    if t.begun {
+        for k in 0..t.n { if p.healthy(t.node[k]) { p.settle(t.node[k]) } }
+        t.left -= t.step
+        t.age += 1
+        p.say(.Tick, t.to, t.r)
+        if t.meets != NONE { p.join(t); return false }
+    }
+    let crowded = p.steer(mut t, h)
+    if crowded && t.age > 1 || t.left <= 0.0 { p.flower(t, h); return false }
+    t.from = t.to
+    t.to = t.from.add(t.dir.scale(t.step))
+    if t.meets != NONE { t.to = p.pos[t.meets.to_u64()] }
+    t.ext = 0.0
+    let done = 1.0 - t.left / t.whole
+    let r = std.f32.max(t.r * (1.0 - 0.72 * done), 0.0011)
+    let s = Strain { act: t.act, kind: t.kind, line: t.line }
+    for k in 0..t.n {
+        let was = t.node[k]
+        if !p.healthy(was) { continue }
+        let n = p.add(was, t.sym.twin(k, t.from), r, s) ?? NONE
+        if n == NONE { return false }
+        if !t.begun { p.feed(was, 0.0009) }
+        t.node[k] = n
+    }
+    t.gen = p.gen[t.node[0].to_u64()]
+    t.begun = true
+    if t.depth < 2 && t.age > 2 && t.left > 0.05 && p.rng.unit() < h.fork * (1.0 - p.fullness()) {
+        let from = t.node
+        for k in 0..t.n { from[k] = p.up[t.node[k].to_u64()] }
+        let side = if p.rng.unit() < 0.5 { -1.0f32 } else { 1.0f32 }
+        let way = t.dir.add(t.dir.cross(p.facing).normalize_or_zero().scale(side * 0.9)).normalize_or_zero()
+        p.sprout(Sprout {
+            n: t.n, from, at: t.from, dir: way, r: r * 0.8, act: t.act, kind: t.kind, home: t.line, sym: t.sym
+            reach: t.left * p.rng.range(0.6, 0.95), wait: 0.0, depth: t.depth + 1, curl: -side
+        })
+    }
+    true
+}
+
+/// Chooses the next direction. True if there is no room to go on.
+priv fn Plant.steer(mut p: Plant, mut t: Tip, h: Habit) -> bool {
+    let at = t.to
+    let see: f32 = if t.seeks && t.age > 2 { 0.16 } else { 0.06 }
+    p.look(at, see)
+    let push = math.Vec3.ZERO
+    let crowd: u32 = 0
+    let best = see
+    let goal = NONE
+    for k in 0..p.found.len() {
+        let i = p.found[k]
+        let n = i.to_u64()
+        let line = p.line[n]
+        if line == t.line || (line == t.home && t.age < 9) || p.dies[n] != std.f32.INFINITY { continue }
+        let way = p.pos[n].sub(at)
+        let d = way.length()
+        if d < 0.045 {
+            crowd += 1
+            push = push.sub(way.scale((0.045 - d) / std.f32.max(d, 0.004)))
+        }
+        if t.seeks && t.age > 2 && d < best && way.dot(t.dir) > d * 0.3 { best = d; goal = i }
+    }
+    if goal != NONE {
+        let way = p.pos[goal.to_u64()].sub(at)
+        if best <= t.step * 1.6 { t.meets = goal; t.dir = way.normalize_or_zero(); return false }
+        t.dir = t.dir.add(way.normalize_or_zero().scale(0.55)).normalize_or_zero()
+        return crowd > 9
+    }
+    let done = 1.0 - t.left / t.whole
+    let side = t.dir.cross(p.facing).normalize_or_zero()
+    let up = side.cross(t.dir)
+    t.phase += p.rng.range(0.3, 0.9)
+    let (s, c) = std.f32.sin_cos(t.phase)
+    let dir = t.dir.add(side.scale(s * h.wander)).add(up.scale(c * h.wander * 0.5))
+    dir = dir.add(math.Vec3.Y.scale(h.lift)).add(push.scale(5.0))
+    // The end winds up, tighter and tighter.
+    let turn = t.curl * (0.4 + 5.0 * done * done * done)
+    t.dir = math.Quat.from_axis_angle(t.axis, turn).mul_vec3(dir).normalize_or_zero()
+    crowd > 6
+}
+
+priv fn Plant.join(mut p: Plant, t: Tip) {
+    p.joined[t.node[0].to_u64()] = t.meets
+    p.joins += 1
+    p.say(.Join, t.to, t.r)
+}
+
+priv fn Plant.flower(mut p: Plant, t: Tip, h: Habit) {
+    let first = p.pos[t.node[0].to_u64()]
+    if !t.begun || p.rng.unit() > h.bloom * (1.15 - p.fullness()) { return }
+    let size = h.petal * p.rng.range(0.65, 1.2) * std.f32.clamp(t.whole / 0.2, 0.6, 1.3)
+    for k in 0..t.n {
+        if p.healthy(t.node[k]) { p.bloom(t.node[k], t.sym.twin(k, t.dir), size, 0.0) }
+    }
+    p.say(.Bloom, first, size)
+}
+
+// ── Trees ──────────────────────────────────────────────────────────────────────────────────────
+
+pub const TREES: u64 = 4
+const MOST_PULLS: u64 = 560
+const MOST_OWN: u64 = 2600
+
+@derive(Copy, Eq)
+pub enum Crown { Round, Heart, Fan, Creeper }
+
+/// A point of the crown that wants a branch, and the nearest node so far.
+@derive(Copy)
+priv struct Pull { at: math.Vec3, node: u32, d: f32 }
+
+/// A tree that fills a crown with branches: every point of the crown pulls its nearest branch, and a
+/// point that has been reached stops pulling.
+pub struct Tree {
+    pub on: bool
+    act: u32
+    kind: u32
+    line: u32
+    up: math.Vec3
+    middle: math.Vec3
+    step: f32
+    size: f32
+    pulls: Vec<Pull>
+    own: Vec<u32>
+    /// Summed directions, by place in `own`.
+    sway: Vec<math.Vec3>
+    /// `own` from here on is being pushed out now, from its parents to these places.
+    fresh: u64
+    to: Vec<math.Vec3>
+    ext: f32
+    root_gen: u32
+}
+
+fn Tree.new() -> Tree {
+    Tree {
+        on: false, act: 0, kind: 0, line: 0, up: math.Vec3.Y, middle: math.Vec3.ZERO, step: 0.02, size: 1.0
+        pulls: Vec.with_capacity(MOST_PULLS), own: Vec.with_capacity(MOST_OWN), sway: Vec.with_capacity(MOST_OWN)
+        fresh: 0, to: Vec.with_capacity(MOST_OWN), ext: 0.0, root_gen: 0
+    }
+}
+
+/// Plants a seed. `size` is the height of the whole tree. False when every bed is taken.
+pub fn Plant.seed(
+    mut p: Plant, at: math.Vec3, up: math.Vec3, kind: u32, crown: Crown, size: f32, act: u32,
+) -> bool {
+    let bed = p.trees.find_index { t => !t.on } ?? return false
+    let line = p.new_line()
+    let root = p.add(NONE, at, 0.003, Strain { act, kind, line }) ?? return false
+    p.settle(root)
+    let t = std.mem.replace(mut p.trees[bed], Tree.empty())
+    t.on = true
+    t.act = act
+    t.kind = kind
+    t.line = line
+    t.up = up
+    t.size = size
+    t.step = std.f32.clamp(size * 0.017, 0.010, 0.022)
+    t.pulls.clear()
+    t.own.clear()
+    t.sway.clear()
+    t.to.clear()
+    t.own.push(root)
+    t.sway.push(math.Vec3.ZERO)
+    t.to.push(at)
+    t.fresh = 1
+    t.ext = 1.0
+    t.root_gen = p.gen[root.to_u64()]
+    // Crowns face the viewer, except on a wall, where they lie against it.
+    let side = up.cross(p.facing).normalize_or_zero()
+    if side == math.Vec3.ZERO { side = any_side(up) }
+    let front = side.cross(up)
+    let many = (std.f32.clamp(size / 1.0, 0.45, 1.15) * 480.0).to_u64()
+    let sum = math.Vec3.ZERO
+    let tries: u64 = 0
+    while t.pulls.len() < many && tries < 9000 {
+        tries += 1
+        let q = crown.place(mut p.rng) ?? continue
+        let w = at.add(side.scale(q.x * size)).add(up.scale(q.y * size)).add(front.scale(q.z * size))
+        sum = sum.add(w)
+        t.pulls.push(Pull { at: w, node: 0, d: std.f32.INFINITY })
+    }
+    t.middle = sum.scale(1.0 / std.f32.max(t.pulls.len().to_f32(), 1.0))
+    t.near(p, 0)
+    p.trees[bed] = move t
+    true
+}
+
+priv fn any_side(up: math.Vec3) -> math.Vec3 {
+    let helper = if up.x.abs() < 0.9 { math.Vec3.X } else { math.Vec3.Z }
+    helper.sub(up.scale(helper.dot(up))).normalize_or_zero()
+}
+
+/// A random point of a crown one metre tall, standing on the origin, or nothing if this try missed.
+priv fn Crown.place(c: Crown, mut rng: bxr.anim.Rng) -> Option<math.Vec3> {
+    if c == .Heart {
+        let x = rng.range(-1.18, 1.18)
+        let y = rng.range(-1.05, 1.25)
+        let k = x * x + y * y - 1.0
+        let edge = k * k * k - x * x * y * y * y
+        if edge > 0.0 { return .None }
+        // Fuller towards the outline, so that the shape reads.
+        if edge < -0.12 && rng.unit() < 0.35 { return .None }
+        return .Some(math.Vec3.new(x * 0.33, 0.64 + y * 0.32, rng.range(-0.075, 0.075) * (1.3 - x.abs())))
+    }
+    if c == .Fan {
+        let a = rng.range(-1.05, 1.05)
+        let r = std.f32.sqrt(rng.unit())
+        if r < 0.3 { return .None }
+        return .Some(math.Vec3.new(std.f32.sin(a) * r * 0.95, 0.06 + std.f32.cos(a) * r * 0.94, rng.range(-0.05, 0.05)))
+    }
+    if c == .Creeper {
+        let q = rng.in_sphere()
+        return .Some(math.Vec3.new(q.x * 0.5, 0.52 + q.y * 0.48, rng.range(0.0, 0.03)))
+    }
+    let q = rng.in_sphere()
+    .Some(math.Vec3.new(q.x * 0.46, 0.66 + q.y * 0.34, q.z * 0.42))
+}
+
+/// Shows new nodes, from place `from` in `own`, to every pull.
+priv fn Tree.near(mut t: Tree, p: Plant, from: u64) {
+    for a in 0..t.pulls.len() {
+        let pull = t.pulls[a]
+        for k in from..t.own.len() {
+            let d = t.to[k].distance_sq(pull.at)
+            if d < pull.d { pull.d = d; pull.node = k.to_u32() }
+        }
+        t.pulls[a] = pull
+    }
+}
+
+fn Plant.grow_trees(mut p: Plant, dt: f32) {
+    for b in 0..TREES {
+        if !p.trees[b].on { continue }
+        let t = std.mem.replace(mut p.trees[b], Tree.empty())
+        t.grow(mut p, dt)
+        p.trees[b] = move t
+    }
+}
+
+/// Holds a tree's place while the tree is out of its bed. Owns nothing, so it costs nothing.
+priv fn Tree.empty() -> Tree {
+    Tree {
+        on: false, act: 0, kind: 0, line: 0, up: math.Vec3.Y, middle: math.Vec3.ZERO, step: 0.02, size: 1.0
+        pulls: [], own: [], sway: [], fresh: 0, to: [], ext: 0.0, root_gen: 0
+    }
+}
+
+priv fn Tree.grow(mut t: Tree, mut p: Plant, dt: f32) {
+    let root = t.own[0]
+    if p.gen[root.to_u64()] != t.root_gen || !p.healthy(root) { t.on = false; return }
+    // The trunk hurries, and the last twigs take their time.
+    let hurry = if t.own.len() < 24 { 1.9f32 } else { 1.0f32 }
+    t.ext += dt * hurry * t.size * 0.42 / t.step
+    let e = std.f32.min(t.ext, 1.0)
+    for k in t.fresh..t.own.len() {
+        let i = t.own[k]
+        if !p.healthy(i) { continue }
+        let from = p.pos[p.up[i.to_u64()].to_u64()]
+        p.place(i, from.lerp(t.to[k], e))
+    }
+    if t.ext < 1.0 { return }
+    for k in t.fresh..t.own.len() { if p.healthy(t.own[k]) { p.settle(t.own[k]) } }
+    t.ext = 0.0
+    t.near(p, t.fresh)
+    let old = t.own.len()
+    t.fresh = old
+    t.reach(mut p)
+    if t.own.len() == old || p.fullness() > 0.9 { t.finish(mut p) }
+}
+
+/// Grows every pulled branch by a step.
+priv fn Tree.reach(mut t: Tree, mut p: Plant) {
+    let kill = t.step * 1.6
+    let far = std.f32.max(t.size * 0.17, t.step * 6.0)
+    let any = false
+    let a = t.pulls.len()
+    while a > 0 {
+        a -= 1
+        let pull = t.pulls[a]
+        if pull.d < kill * kill { let _ = t.pulls.swap_remove(a) ?? pull; continue }
+        if pull.d > far * far { continue }
+        any = true
+        let k = pull.node.to_u64()
+        t.sway[k] = t.sway[k].add(pull.at.sub(t.to[k]).normalize_or_zero())
+    }
+    let n = t.own.len()
+    if !any && t.pulls.len() != 0 {
+        // Nothing in reach yet: the trunk heads for the middle of the crown.
+        let k = n - 1
+        let way = t.middle.sub(t.to[k]).normalize_or_zero().add(t.up.scale(0.8))
+        let (s, c) = std.f32.sin_cos(n.to_f32() * 0.35)
+        t.sway[k] = way.add(math.Vec3.new(s * 0.22, 0.0, c * 0.15))
+    }
+    for k in 0..n {
+        let sway = t.sway[k]
+        if sway == math.Vec3.ZERO { continue }
+        t.sway[k] = math.Vec3.ZERO
+        let i = t.own[k]
+        if !p.healthy(i) || t.own.len() >= MOST_OWN { continue }
+        t.push(mut p, i, k, sway)
+    }
+}
+
+priv fn Tree.push(mut t: Tree, mut p: Plant, i: u32, k: u64, sway: math.Vec3) {
+    let here = t.to[k]
+    let up = p.up[i.to_u64()]
+    let before = if up == NONE { t.up } else { here.sub(p.pos[up.to_u64()]).normalize_or_zero() }
+    // Remembering the way it was going keeps a branch from zigzagging between its pulls.
+    let dir = sway.normalize_or_zero().add(before.scale(0.7)).add(t.up.scale(0.12)).normalize_or_zero()
+    let to = here.add(dir.scale(t.step))
+    let c = p.kid[i.to_u64()]
+    let kids: u32 = 0
+    while c != NONE {
+        // Two pulls in balance would grow the same twig for ever.
+        if p.pos[c.to_u64()].sub(here).normalize_or_zero().dot(dir) > 0.93 { return }
+        kids += 1
+        c = p.next[c.to_u64()]
+    }
+    if kids > 2 { return }
+    let n = p.add(i, here, 0.0016 * std.f32.clamp(t.size, 0.6, 1.2), Strain { act: t.act, kind: t.kind, line: t.line }) ?? return
+    if kids != 0 { p.feed(i, 0.0016 * std.f32.clamp(t.size, 0.6, 1.2)) } else { p.load[n.to_u64()] = 1 }
+    t.own.push(n)
+    t.to.push(to)
+    t.sway.push(math.Vec3.ZERO)
+    if t.own.len() % 3 == 0 { p.say(.Tick, to, 0.002) }
+}
+
+/// Opens flowers on the ends, from the trunk outwards.
+priv fn Tree.finish(mut t: Tree, mut p: Plant) {
+    t.on = false
+    let h = habit(t.kind)
+    let small = std.f32.clamp(t.size, 0.5, 1.1)
+    for k in 1..t.own.len() {
+        let i = t.own[k]
+        let n = i.to_u64()
+        if !p.healthy(i) || p.kid[n] != NONE { continue }
+        let dir = p.pos[n].sub(p.pos[p.up[n].to_u64()]).normalize_or_zero()
+        if p.rng.unit() < h.bloom * 0.9 { p.bloom(i, dir, h.petal * 0.85 * small * p.rng.range(0.55, 1.05), p.rng.range(0.0, 2.6)) }
+    }
+    p.say(.Bloom, t.middle, t.size)
+}
