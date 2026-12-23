@@ -263,7 +263,7 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   in `IN_CHOICES`: `f.choices` in Blood. `f.choices.plenty()` says how many birds to draw.
   `Locomotion.step` takes over the choices about moving by itself, through `Locomotion.choose` in
   `engine/interact/choices.blood`, once the person has made one. A world with a switch of its own for the
-  same thing sets it with `World.choose`, as the Atrium does. Worlds can change choices with `World.choose`, and call `World.go_back` and
+  same thing sets it with `World.choose`, as the Atrium does. Worlds can also call `World.go_back` and
   `World.go_home`.
 - **Things.** "Change things" turns on [changing by hand](CHANGING.md), and the menu goes away once that is
   ready. "Put everything back" takes two presses.
