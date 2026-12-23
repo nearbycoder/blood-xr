@@ -45,7 +45,7 @@ export class Panel {
 
   #alloc(words) {
     const at = this.#e.blood_alloc(words * 4, 16) >>> 0;
-    if (!at) throw new ExperienceError(`Out of memory allocating ${words * 4} bytes.`);
+    if (!at) throw new ExperienceError('memory', `Out of memory allocating ${words * 4} bytes.`);
     return at;
   }
 
@@ -125,9 +125,14 @@ export class Panel {
     x.sync = (renderer) => this.#sync(x, renderer);
   }
 
-  /** Keeps drawing the last picture of an experience that can't go on. `resume` when there is another. */
+  /** Keeps drawing the last picture of an experience that can't go on. */
   halt(x) { this.#halted = x; }
-  resume() { this.#halted = null; }
+
+  /** Another instance runs from now on. The renderer may have been emptied for it. */
+  resume() {
+    this.#halted = null;
+    this.#renderer = null;
+  }
 
   #frame(x) {
     for (let i = 0; i < 7; i++) this.#room[i] = x.input[abi.IN_HEAD + i];

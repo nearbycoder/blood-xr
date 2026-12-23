@@ -48,6 +48,19 @@ export const person = () => {
       const pos = [head[0] - Math.sin(a) * 0.6, head[1] - 0.17, head[2] - Math.cos(a) * 0.6];
       return { pos, rot: level([pos[0] - head[0], pos[1] - head[1], pos[2] - head[2]]) };
     },
+    /** Whichever panel is drawn, from its back plate: the largest flat thing among the panel's meshes. In the world's space. */
+    seen() {
+      const { out, draws, inst } = window.app.x;
+      let best = null, area = 0;
+      for (let d = 0; d < out[0] * 4; d += 4) {
+        if (draws[d] < 256) continue;
+        for (let i = draws[d + 2]; i < draws[d + 2] + draws[d + 3]; i++) {
+          const v = Array.from(inst.subarray(i * 12, i * 12 + 12));
+          if (v[8] * v[9] > area) { area = v[8] * v[9]; best = { pos: v.slice(0, 3), rot: v.slice(4, 8), size: v.slice(8, 11) }; }
+        }
+      }
+      return best;
+    },
     at(p, [x, y], z = 0.008) { const v = rotate(p.rot, [x, y, z]); return [p.pos[0] + v[0], p.pos[1] + v[1], p.pos[2] + v[2]]; },
     put(side, position, q) { const d = device(side); d.position.set(...position); if (q) d.quaternion.set(...q); },
     /** Points a hand or controller from where it is, or from `from`, at a place. */

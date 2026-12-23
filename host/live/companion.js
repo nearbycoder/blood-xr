@@ -77,6 +77,10 @@ export class Companion {
       }
     }
     if (!mode) return;
+    if (this.#hints > 0 && now > this.#hints) {
+      this.#hints = -1;
+      this.#show();
+    }
     if (panel.talking !== this.#held) {
       this.#held = panel.talking;
       this.#live.talk(this.#held);
@@ -159,7 +163,7 @@ export class Companion {
     if (state.talking) return this.#heard ? tail(this.#heard, 52) : this.#target ? about : 'Listening';
     const last = this.#log.at(-1);
     if (last && last.who !== YOU && state.phase !== 'thinking') return last.text;
-    if (!last && state.connected && performance.now() < this.#hints) {
+    if (!last && state.connected && this.#hints > 0) {
       return this.#app.x.input[abi.IN_HANDS] === abi.HAND_CONTROLLER ? 'Hold Y to talk. Tap it to open.' : 'Turn a palm to your face to talk.';
     }
     return status;
