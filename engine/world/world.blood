@@ -40,6 +40,10 @@ struct MeshSlot {
     hi: math.Vec3
     /// The host holds the vertices, so only the radius is known.
     remote: bool
+    /// Rewritten often, in place: `mesh` is as long as it may get, and only this much is in use.
+    stream: bool = false
+    vertices: u32 = 0
+    indices: u32 = 0
 }
 
 @derive(Copy)
@@ -76,6 +80,7 @@ pub struct World {
 
     priv meshes: Vec<MeshSlot> = []
     priv mesh_rev: u32 = 0
+    priv stream_rev: u32 = 0
     priv materials: Vec<Material> = []
     priv material_rev: u32 = 0
     priv groups: Vec<Group> = []
@@ -140,6 +145,49 @@ pub fn World.update_mesh(mut w: World, id: MeshId, move m: bxr.geo.Mesh) {
     w.mesh_rev += 1
     w.meshes[id.raw.to_u64()] = measured(move m, w.mesh_rev)
     remeasure(mut w, id.raw)
+}
+
+/// Reserves a mesh that is rewritten every frame or so, such as the skin of a liquid. It never has
+/// more than `vertices` vertices and `indices` indices, and always lies within `radius` metres of its
+/// own origin. Rewriting it allocates nothing, in Blood or in the host. Fill it with
+/// [`World.write_stream`]. [`World.pick`] sees only the box around that ball.
+pub fn World.stream_mesh(mut w: World, vertices: u64, indices: u64, radius: f32) -> MeshId {
+    let id = w.mesh(bxr.geo.Mesh.new())
+    let slot = id.raw.to_u64()
+    let mesh = bxr.geo.Mesh {
+        verts: Vec.with_capacity<f32>(vertices * bxr.abi.VERTEX_STRIDE)
+        indices: Vec.with_capacity<u32>(indices)
+    }
+    for _ in 0..vertices * bxr.abi.VERTEX_STRIDE { mesh.verts.push(0.0) }
+    for _ in 0..indices { mesh.indices.push(0) }
+    w.meshes[slot].mesh = move mesh
+    w.meshes[slot].stream = true
+    w.meshes[slot].radius = radius
+    w.meshes[slot].lo = math.Vec3.splat(-radius)
+    w.meshes[slot].hi = math.Vec3.splat(radius)
+    id
+}
+
+/// Lends a streamed mesh's memory, `w.write_stream(id) { mut verts, mut indices => ... }`. The
+/// closure returns how many vertices and indices it wrote. Everything after them is ignored.
+pub fn World.write_stream(mut w: World, id: MeshId, f: |mut [f32], mut [u32]| -> (u64, u64) from { f }) {
+    let i = id.raw.to_u64()
+    assert w.meshes[i].stream
+    let verts = w.meshes[i].mesh.verts.len()
+    let most = w.meshes[i].mesh.indices.len()
+    let (vertices, indices) = f(
+        mut w.meshes[i].mesh.verts.slice_mut(0, verts), mut w.meshes[i].mesh.indices.slice_mut(0, most),
+    )
+    assert vertices * bxr.abi.VERTEX_STRIDE <= verts && indices <= most
+    w.stream_rev += 1
+    w.meshes[i].rev = w.stream_rev
+    w.meshes[i].vertices = vertices.to_u32()
+    w.meshes[i].indices = indices.to_u32()
+    let triangles = (indices / 3).to_u32()
+    let was = w.meshes[i].triangles
+    w.meshes[i].triangles = triangles
+    if (was == 0) != (triangles == 0) { remeasure(mut w, id.raw); return }
+    for g in 0..w.groups.len() { if w.groups[g].mesh == id.raw { w.groups[g].triangles = triangles } }
 }
 
 pub fn World.mesh_count(w: World) -> u64 { w.meshes.len() }
@@ -452,18 +500,26 @@ pub fn World.set_material(mut w: World, e: Entity, material: MaterialId) {
 
 // ── Reads the host makes when a revision moves ─────────────────────────────────────────────────
 
-/// Vertex count, index count and revision of a mesh.
+/// Vertex count, index count and revision of a mesh, and how large a streamed one may get.
 pub fn World.mesh_info(w: World, id: u32, mut out: [u32]) {
     let slot = w.meshes[id.to_u64()]
-    out[0] = slot.mesh.vertex_count().to_u32()
-    out[1] = slot.mesh.indices.len().to_u32()
+    let vertices = slot.mesh.vertex_count().to_u32()
+    let indices = slot.mesh.indices.len().to_u32()
+    out[0] = if slot.stream { slot.vertices } else { vertices }
+    out[1] = if slot.stream { slot.indices } else { indices }
     out[2] = slot.rev
+    if out.len <= bxr.abi.MESH_INDEX_ROOM { return }
+    out[bxr.abi.MESH_VERTEX_ROOM] = if slot.stream { vertices } else { 0 }
+    out[bxr.abi.MESH_INDEX_ROOM] = if slot.stream { indices } else { 0 }
 }
 
 pub fn World.copy_mesh(w: World, id: u32, mut verts: [f32], mut indices: [u32]) {
     let slot = w.meshes[id.to_u64()]
-    let _ = std.slice.copy_from(mut verts, slot.mesh.verts)
-    let _ = std.slice.copy_from(mut indices, slot.mesh.indices)
+    // A streamed mesh keeps more than it has in use, and the host asks for what is in use.
+    let v = std.num.min(verts.len, slot.mesh.verts.len())
+    let i = std.num.min(indices.len, slot.mesh.indices.len())
+    let _ = std.slice.copy_from(mut verts, slot.mesh.verts.view_of()[0..v])
+    let _ = std.slice.copy_from(mut indices, slot.mesh.indices.view_of()[0..i])
 }
 
 pub fn World.copy_materials(w: World, mut out: [f32]) {

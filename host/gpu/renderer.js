@@ -293,6 +293,31 @@ class GPURenderer {
     }
   }
 
+  /**
+   * Sets a mesh that changes all the time: the first `words` floats of `vertices` and the first
+   * `count` of `indices`. The arrays keep their size from call to call, so its place is made once.
+   */
+  streamMesh(id, vertices, words, indices, count) {
+    const { queue } = this.device;
+    let mesh = this.meshes[id];
+    if (!mesh || mesh.vertexRoom < vertices.byteLength || mesh.indexRoom < indices.byteLength) {
+      mesh = this.meshes[id] = {
+        vertexRoom: vertices.byteLength,
+        indexRoom: indices.byteLength,
+        baseVertex: this.vertexPool.reserve(vertices.byteLength) / VERTEX_BYTES,
+        firstIndex: this.indexPool.reserve(indices.byteLength) / 4,
+        count: -1,
+      };
+      this.epoch++;
+    }
+    if (words) queue.writeBuffer(this.vertexPool.buffer, mesh.baseVertex * VERTEX_BYTES, vertices, 0, words);
+    if (count) queue.writeBuffer(this.indexPool.buffer, mesh.firstIndex * 4, indices, 0, count);
+    if (mesh.count !== count) {
+      mesh.count = count;
+      this.epoch++;
+    }
+  }
+
   setMaterials(table, total) {
     const { materialData: data } = this;
     const count = Math.min(total, abi.MAX_MATERIALS);
