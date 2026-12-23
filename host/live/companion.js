@@ -6,8 +6,9 @@ import { Panel } from './panel.js';
 
 const PHASES = { idle: 0, waiting: 0, listening: 1, thinking: 2, answering: 3 };
 const YOU = 0, AGENT = 1, NEWS = 2;
-/** Milliseconds between looks at what is pointed at. Each look tests every entity. */
-const LOOK = 120;
+/** Milliseconds between looks at what is pointed at. Each look tests every entity, so in a big world
+ * the wait grows to this many times what the last look took. */
+const LOOK = 120, REST = 50;
 /** Pointed at for this long, a thing was meant and not passed over; and it stays "this" for so long. */
 const MEANT = 300, REMEMBERED = 8000;
 /** Things with a side longer than this are places: the marker goes where the ray lands on them. */
@@ -17,7 +18,7 @@ const ROOM = 12;
 const HINT = 12_000;
 
 export class Companion {
-  #live; #app; #sent = {}; #log = []; #heard = ''; #hints = 0; #mode = 0; #looked = 0; #passing = null; #meant = null;
+  #live; #app; #sent = {}; #log = []; #heard = ''; #hints = 0; #kind = 0; #mode = 0; #next = 0; #passing = null; #meant = null;
   #target = null; #choices = []; #tries = new Map(); #page = 0;
   panel = null;
 
@@ -51,10 +52,7 @@ export class Companion {
   wrap(x) { this.panel?.wrap(x); }
 
   /** The experience has stopped for good. False if nothing can be drawn over it. */
-  halt() {
-    this.panel?.halt(this.#app.x);
-    return this.panel !== null;
-  }
+  halt() { return this.panel?.halt(this.#app.x) ?? false; }
 
   toggle() { this.panel?.toggle(); }
 
@@ -80,15 +78,20 @@ export class Companion {
     if (this.#hints > 0 && now > this.#hints) {
       this.#hints = -1;
       this.#show();
+    } else if (this.#hints > 0 && this.#kind !== this.#app.x.input[abi.IN_HANDS]) {
+      // The advice is different for a hand and a controller.
+      this.#kind = this.#app.x.input[abi.IN_HANDS];
+      this.#show();
     }
     if (panel.talking !== this.#held) {
       this.#held = panel.talking;
       this.#live.talk(this.#held);
     }
     const mark = panel.open || this.#live.state.talking;
-    if ((mark || panel.worn) && now - this.#looked > LOOK) {
-      this.#looked = now;
+    if ((mark || panel.worn) && now > this.#next) {
+      const from = performance.now();
       this.#look(now, mark);
+      this.#next = now + Math.max(LOOK, (performance.now() - from) * REST);
     } else if (!mark && this.#target) this.#mark(null);
   }
 
@@ -164,7 +167,7 @@ export class Companion {
     const last = this.#log.at(-1);
     if (last && last.who !== YOU && state.phase !== 'thinking') return last.text;
     if (!last && state.connected && this.#hints > 0) {
-      return this.#app.x.input[abi.IN_HANDS] === abi.HAND_CONTROLLER ? 'Hold Y to talk. Tap it to open.' : 'Turn a palm to your face to talk.';
+      return this.#kind === abi.HAND_CONTROLLER ? 'Hold Y to talk. Tap it to open.' : 'Turn a palm to your face to talk.';
     }
     return status;
   }

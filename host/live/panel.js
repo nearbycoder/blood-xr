@@ -18,7 +18,7 @@ const FIRST_MESH = 256;
 
 export class Panel {
   #e; #h; #at = {}; #buffer = null; #views = {}; #meshes = []; #table; #act;
-  #renderer = null; #meshBase = 0; #exposure = 0; #crowded = false; #halted = null;
+  #renderer = null; #meshBase = 0; #exposure = 0; #crowded = false; #halted = null; #last = null;
   #flags = 0; #toggle = false; #marker = null; #rig = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
   #mask = new Float32Array(4); #room = new Float32Array(7); #bitsOf = null; #bits = null;
   /** What the experience itself drew in the last frame, and what the panel added. */
@@ -125,12 +125,26 @@ export class Panel {
     x.sync = (renderer) => this.#sync(x, renderer);
   }
 
-  /** Keeps drawing the last picture of an experience that can't go on. */
-  halt(x) { this.#halted = x; }
+  /** Keeps drawing the last picture of an experience that can't go on. False if there never was one. */
+  halt(x) {
+    const last = this.#last;
+    if (!last) return false;
+    // One that was started again and fell at once has drawn nothing, and can't be asked for its
+    // meshes. The renderer still has those of the one before, which ran the same code.
+    if (last !== x) {
+      for (const part of ['out', 'inst', 'draws', 'env']) x[part].set(last[part]);
+      x.meshRev = x.out[abi.OUT_MESH_REV];
+      x.materialRev = x.out[abi.OUT_MATERIAL_REV];
+      x.materials.set(last.materials);
+      this.#last = x;
+    }
+    this.#halted = x;
+    return true;
+  }
 
   /** Another instance runs from now on. The renderer may have been emptied for it. */
   resume() {
-    this.#halted = null;
+    this.#halted = this.#last = null;
     this.#renderer = null;
   }
 
@@ -147,6 +161,7 @@ export class Panel {
       } finally {
         if (this.#flags & 15) this.#unhide(x.input);
       }
+      this.#last = x;
       this.own.draws = x.out[abi.OUT_DRAWS];
       this.own.instances = x.out[abi.OUT_INSTANCES];
       this.#readRig(x.input);

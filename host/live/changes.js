@@ -23,7 +23,7 @@ export function colour(hex) {
   // Dark orange is what people call brown.
   if (turn > 0.3 && turn < 1 && high < 160) return 'brown';
   return ['red', 'orange', 'yellow', 'green', 'turquoise', 'blue', 'purple', 'pink', 'red'][
-    [0.3, 0.75, 1.15, 2.6, 3.2, 4.2, 4.9, 5.6, 6].findIndex((end) => turn <= end)];
+    [0.3, 0.7, 1.15, 2.6, 3.2, 4.2, 4.9, 5.6, 6].findIndex((end) => turn <= end)];
 }
 
 const things = (all = []) => (all.length > 1 ? `${all.length} things` : all.map((e) => (typeof e === 'string' ? 'something' : calls(e))).join(''));
