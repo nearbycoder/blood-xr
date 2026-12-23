@@ -14,7 +14,7 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
     const wasm = readFileSync(out);
     t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
     assert.deepEqual(checkWasm(wasm), []);
-    // The largest today, workbench with its physics, is 505 KB. Look at what brought in the rest.
+    // The largest today, workbench and atrium, are about 510 KB. Look at what brought in the rest.
     assert.ok(bytes < 768 * 1024, `${bytes} bytes`);
     const page = `demos/${name}/index.html`;
     if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);

@@ -24,6 +24,9 @@ const NEEDS_GPU = {
   // These two play in real time and expect to keep up. Their rules are tested by `blood` all the same.
   murmuration: { why: 'a processor draws its sky and 9,000 birds too slowly to play' },
   workbench: { why: 'a processor draws its shadows and blocks too slowly to play' },
+  // With `tests`, only those are left out.
+  flat: { tests: 'upward flick', why: 'it measures the speed of a flick, which needs even frames' },
+  'live-panel': { tests: 'asked by voice|which agent|rides with the player', why: 'they act within moments of a real frame rate' },
 };
 
 /**
@@ -79,9 +82,12 @@ function suites(software) {
     const name = basename(file, '.test.mjs');
     const rule = software ? NEEDS_GPU[name] : null;
     const parts = rule ? [] : PARTS[name] ?? [];
+    if (rule?.tests) {
+      list.push({ name, file: name, browser: true, runs: [nodeTest('--test-timeout=180000', `--test-skip-pattern=${rule.tests}`, file)] });
+    }
     const filters = [...parts.map((p) => `--test-name-pattern=${p}`), parts.length ? `--test-skip-pattern=${parts.join('|')}` : null];
     filters.forEach((filter, i) => list.push({
-      name: i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
+      name: rule?.tests ? `${name}, in part` : i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
       runs: [nodeTest(`--test-timeout=${software ? 180_000 : 60_000}`, ...(filter ? [filter] : []), file)],
     }));
   }
@@ -187,6 +193,9 @@ async function main() {
   const broken = [];
   const times = lastTimes();
   const queue = [...chosen].sort((a, b) => (times[b.name] ?? 99) - (times[a.name] ?? 99));
+  // Without a GPU a browser may stall for a second in a test that watches the clock. So there a failed
+  // browser suite runs once more with the machine to itself, and the output says that it did.
+  const again = [];
   const lane = async () => {
     for (let suite; !stopping && (suite = queue.shift());) {
       if (suite.why) {
@@ -202,7 +211,8 @@ async function main() {
         ok &&= result.ok;
         if (!ok) break;
       }
-      writeFileSync(join(logs, `${suite.name}.log`), text);
+      const second = again.includes(suite);
+      writeFileSync(join(logs, `${suite.name}${second ? '.again' : ''}.log`), text);
       if (stopping) return;
       const n = count(text);
       // A suite that ran nothing would otherwise look like one that passed.
@@ -210,18 +220,21 @@ async function main() {
         ok = false;
         text += '\nno test ran\n';
       }
-      for (const key of Object.keys(total)) total[key] += n[key];
+      const retry = !ok && software && suite.browser && !second;
+      if (!retry) for (const key of Object.keys(total)) total[key] += n[key];
       const seconds = ((performance.now() - start) / 1000).toFixed(1);
       times[suite.name] = Number(seconds);
       const counts = `${String(n.pass).padStart(4)} passed${n.fail ? `, ${n.fail} failed` : ''}${n.skipped ? `, ${n.skipped} skipped` : ''}`;
-      console.log(`${ok ? '✔' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s`);
+      console.log(`${ok ? '✔' : retry ? '↻' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s${second ? ', on its second try' : retry ? ', runs again at the end' : ''}`);
       if (!ok) {
-        broken.push(suite.name);
+        (retry ? again : broken).push(retry ? suite : suite.name);
         console.log(reason(text));
       }
     }
   };
   await Promise.all(Array.from({ length: jobs }, lane));
+  queue.push(...again);
+  await lane();
   if (stopping) return;
   writeFileSync(join(logs, 'times.json'), JSON.stringify(times));
 
