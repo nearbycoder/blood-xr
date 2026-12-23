@@ -368,7 +368,7 @@ class GPURenderer {
       this.#fillDefaults(shade, to);
       const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
-      if (shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
+      if (shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
       const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0);
       if (material.key !== key) {
@@ -501,7 +501,7 @@ class GPURenderer {
     const known = set.compiling.get(key);
     if (known) return known;
     const shade = (key & 7) | (((key >> HIGH_SHIFT) & 15) << 3);
-    const more = shade >= abi.SHADE_FLESH;
+    const more = shade >= abi.SHADE_FLESH && shade <= abi.SHADE_BLOOD;
     const flags = (key >> 3) & FLAGS;
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];

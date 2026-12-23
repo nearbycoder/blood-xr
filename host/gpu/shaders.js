@@ -146,6 +146,12 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
   out.skin = vec4f(position * scale.xyz * material.params.y, scale.w);
+  if (SHADE == WORN) {
+    let rgb = u32(uv.x);
+    let light = vec3f(vec3u(rgb, rgb >> 8u, rgb >> 16u) & vec3u(255u)) / 127.5;
+    out.skin = vec4f(light * light, 0.0);
+    out.uv = vec2f(floor(uv.y / 256.0), uv.y % 256.0) / 255.0;
+  }
   if (SHADE == LIQUID) { out.skin = vec4f(position * scale.xyz - material.params.xyz, 0.0); out.rotation = rotation; }
   if (SHADE == TEXT || SHADE == INLAY) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
@@ -252,7 +258,9 @@ fn relief(at: vec3f) -> vec4f {
   var c = real3(in.color.rgb);
   var alpha = real(in.color.a);
 
-  if (SHADE >= STONE && SHADE <= INLAY) {
+  if (SHADE == WORN) {
+    c = real3(worn(in.color.rgb, in.skin.xyz, in.uv, in.local, in.world, vec3f(n), vec3f(v)));
+  } else if (SHADE >= STONE && SHADE <= INLAY) {
     let nf = vec3f(n);
     let vf = vec3f(v);
     if (SHADE == STONE) {

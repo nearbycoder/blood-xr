@@ -152,6 +152,7 @@ export const SHADE_SPLASH = 62;
 export const SHADE_STEEL = 63;
 export const SHADE_BLOOD = 64;
 export const SHADE_MADE = 70;
+export const SHADE_WORN = 80;
 export const TEX_FONT = 1;
 export const TEX_USER = 2;
 export const MATF_BLEND = 1;

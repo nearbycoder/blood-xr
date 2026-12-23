@@ -1,5 +1,6 @@
 // Fetches a file and turns it into data for the GPU. Runs in the worker, or on the page when there
 // is no worker.
+import { roomPicture } from './room.js';
 import { AssetError, fetchBytes } from './fetch.js';
 import { loadGltf } from './gltf.js';
 import { decodeKtx2, isKtx2 } from './ktx2.js';
@@ -10,7 +11,7 @@ export async function decode(kind, url, support) {
     const value = await loadGltf(await fetchBytes(url), (uri) => fetchBytes(new URL(uri, url).href));
     return { value, transfer: [value.vertices.buffer, value.indices.buffer] };
   }
-  const value = await decodeTexture(await fetchBytes(url), support);
+  const value = url.startsWith('bxr-room:') ? roomPicture(url) : await decodeTexture(await fetchBytes(url), support);
   const transfer = value.levels ? [...new Set(value.levels.map((level) => level.buffer))] : [value];
   return { value, transfer };
 }
