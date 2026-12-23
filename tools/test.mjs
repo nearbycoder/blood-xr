@@ -12,8 +12,9 @@ import { parseArgs } from 'node:util';
 import { toolEnv } from './build.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-// A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more.
-const env = { BLOOD_TEST_TIMEOUT_MS: '120000', ...toolEnv() };
+// A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more,
+// and the crowd in engine/anim takes a minute and a half on a fast one that is busy.
+const env = { BLOOD_TEST_TIMEOUT_MS: '300000', ...toolEnv() };
 const logs = join(root, 'dist/test-logs');
 const LONGEST = 900_000; // milliseconds for one suite
 
