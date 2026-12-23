@@ -207,6 +207,8 @@ export async function openSession({
       /** What the browser reports, else what was measured, else 0. */
       get refreshHz() { return hz || xr.measuredHz; },
       get ended() { return ended; },
+      /** Resolves once the session is over, however it ends. */
+      over,
       /** Resolves once the session is over. Safe to call twice. */
       async end() {
         if (!ended) await session.end().catch(() => {});

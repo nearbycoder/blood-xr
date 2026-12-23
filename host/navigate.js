@@ -111,7 +111,8 @@ function relabel({ title, icon }) {
 function landLater(app) {
   if (riding === app) return;
   riding = app;
-  app.session.addEventListener('end', () => {
+  // Not when the session ends: another may take its place, to show the person their room.
+  app.addEventListener('leave', () => {
     if (riding !== app) return;
     riding = null;
     if (withoutHash(location) !== loaded) location.reload();
@@ -144,6 +145,9 @@ export async function follow(app, url, { replace = false } = {}) {
     if (url.origin === location.origin) found = await swap(app, url).catch(() => null);
     if (heading !== url.href || found === false) return;
     if (!found) {
+      // It isn't a world, or not one for this session, or it couldn't be had.
+      await app.parting();
+      if (heading !== url.href) return;
       await leaveTo(app, url);
       return;
     }
@@ -184,6 +188,7 @@ async function moved({ state }) {
     app.arrived();
   } else if (found === null) {
     // Its page is the right one now, even if its experience couldn't be opened.
+    await app.parting();
     await app.leave();
   }
 }

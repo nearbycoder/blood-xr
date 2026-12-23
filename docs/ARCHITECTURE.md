@@ -214,6 +214,7 @@ the next frame. What it bounces onto its neighbours, and its reflection, change 
 const app = await run(canvas, wasmUrl, { renderer, font, controls, home, menu, onError, onLeave, onNavigate });
 app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; rejects with a SessionError
 app.leave()
+await app.see(true)                             // the person's own room, with the menu; false brings the world back
 app.open(wasmUrl)                               // swap the experience, keeping any headset session
 app.back(), app.goHome()                        // to the last experience, or the one that leads to them all
 app.dispose()
@@ -255,7 +256,9 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   are two more ways. Turn the inside of the left wrist, or the back of the hand that holds the left
   controller, to your face. A drop of blood comes out. Touch it, or point at it and press. It stays
   away from a hand that moves fast or while anything is pressed. Holding the left stick in for 0.6 s
-  opens it too. B and Y go back a page, then close it.
+  opens it too. B and Y go back a page, then close it. Where ☰ is reported, each session says so once in a
+  line over the left controller, for five seconds in sight, or until the menu is opened
+  or the hand starts to swing.
 - **Standing still.** While it is open the world gets `IN_DT` 0, the same `IN_TIME` and `IN_BEAT`, and
   no hands, and its music waits. A frame of no time must therefore do no harm: guard what divides by it.
   A world that others share, or that is only scenery, can ask for `WANT_RUN_ON`. `f.menu_open` says the
@@ -263,7 +266,16 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   closes: see Kerf and Organ Ninja.
 - **Going back.** `host/navigate.js` keeps how many worlds deep the person is in the browser's history,
   and Back is `history.back()`. "All worlds" goes to the page's `home`, or, for a page in `demos/`, to
-  `demos/atrium/`. A button that leads nowhere isn't shown.
+  `demos/atrium/`. A button that leads nowhere isn't shown. What can't open in the running session, such as
+  a page without a world, ends it. The menu says "Opens in the browser…" for 1.8 s first.
+- **The real world.** "Real world" is `app.see(true)`: the person's own room through the cameras, with only
+  the menu in it, while the world waits undrawn and unrun (`host/room.js`). "Back into the world" is
+  `app.see(false)`. The cameras need an `immersive-ar` session and a page can have only one session, so
+  this one ends and the next is asked for at once. Neither the page's `leave` event nor `onLeave` comes in
+  between. The browser wants a trigger or a pinch for it. After the touch of a finger the menu asks for one.
+  If the browser refuses, the headset session is over. Where there is no `immersive-ar` at all, there is
+  only "Leave VR", which says that it leads to the real world. In an AR world no session has to change.
+  Worlds can call `World.see_room`.
 - **The picture.** Auto adapts, as it always has. The other levels are fixed numbers in
   `host/xr/profiles.js`. One that a profile has as `null` is shown as not for that headset.
 - **What was chosen** is kept in `host/settings.js`, in one place for the whole site, and reaches worlds
