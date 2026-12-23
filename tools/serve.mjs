@@ -1,4 +1,5 @@
 // A static dev server for the repository. `node tools/serve.mjs [port]`
+// `node tools/serve.mjs --wifi` serves headsets on the local network, with pairing and hot reload.
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -29,6 +30,9 @@ export function serve(port = 0) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { port } = await serve(Number(process.argv[2] ?? 8080));
-  console.log(`http://localhost:${port}/demos/hello/`);
+  if (process.argv.includes('--wifi')) await (await import('./live/serve.mjs')).serveLive(process.argv.slice(2));
+  else {
+    const { port } = await serve(Number(process.argv[2] ?? 8080));
+    console.log(`http://localhost:${port}/demos/hello/`);
+  }
 }
