@@ -1,0 +1,82 @@
+// Uses demos/playground as people do: orders like an agent's, keys on a page, and the seat of a car
+// in an emulated headset.
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import test from 'node:test';
+import { open as openPage } from './browser.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
+
+async function visit(options) {
+  const it = await openPage('/demos/playground/', options);
+  await it.page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app)?.frames > 20, null, { timeout: 60000 });
+  return it;
+}
+
+/** What an agent would send, and what it is told. */
+const ask = (page, name, args) => page.evaluate(([name, args]) => JSON.parse(window.app.x.command(JSON.stringify({ op: 'tool', name, args }))).result, [name, args]);
+const shot = (page, name) => page.screenshot({ path: `dist/shots/playground-${name}.png` });
+
+test('a track and a car are asked for, and the car is driven with keys', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  assert.match(await ask(page, 'things', {}), /Nothing yet/);
+  const laid = await ask(page, 'track', { shape: 'oval', car: 'comet hopper', ride: true });
+  assert.match(laid, /Laid a track of \d+ m.*They sit in it now/);
+  await page.waitForTimeout(1500);
+  const before = await ask(page, 'things', {});
+  await page.keyboard.down('w');
+  await page.waitForTimeout(3500);
+  await page.keyboard.up('w');
+  await shot(page, 'track');
+  const place = (s) => s.match(/comet hopper \(\d+\) at \[([-\d.]+),([-\d.]+),([-\d.]+)\]/).slice(1).map(Number);
+  const [a, b] = [place(before), place(await ask(page, 'things', {}))];
+  assert.ok(Math.hypot(b[0] - a[0], b[2] - a[2]) > 25, `it went from ${a} to ${b}`);
+  assert.match(await ask(page, 'world', { remove: 'all' }), /are gone/);
+  assert.match(await ask(page, 'things', {}), /Nothing yet/);
+  assert.deepEqual(errors, []);
+});
+
+test('in a headset the car is driven with triggers, and with both hands on the wheel', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.evaluate(async () => {
+    headset.stereoEnabled = false;
+    headset.controllers.left.position.set(-0.3, 1.0, -0.3);
+    headset.controllers.right.position.set(0.3, 1.0, -0.3);
+    await app.enter('immersive-vr');
+  });
+  await page.waitForTimeout(500);
+  await ask(page, 'track', { shape: 'oval', car: 'comet hopper', ride: true });
+  await page.waitForTimeout(1500);
+  const speed = async () => {
+    const place = async () => (await ask(page, 'things', {})).match(/comet hopper \(\d+\) at \[([-\d.]+),([-\d.]+),([-\d.]+)\]/).slice(1).map(Number);
+    const a = await place();
+    const from = Date.now();
+    await page.waitForTimeout(400);
+    const b = await place();
+    return [Math.hypot(b[0] - a[0], b[2] - a[2]) / ((Date.now() - from) / 1000), b];
+  };
+  await page.evaluate(() => headset.controllers.right.updateButtonValue('trigger', 1));
+  await page.waitForTimeout(2500);
+  const [fast, before] = await speed();
+  assert.ok(fast > 8, `the trigger makes it go: ${fast} m/s`);
+  await shot(page, 'seat');
+  // Both hands take the wheel and turn it to the left.
+  await page.evaluate(() => { for (const side of ['left', 'right']) headset.controllers[side].updateButtonValue('squeeze', 1); });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => { headset.controllers.left.position.y -= 0.1; headset.controllers.right.position.y += 0.1; });
+  await page.waitForTimeout(350);
+  await shot(page, 'wheel');
+  const [, left] = await speed();
+  assert.ok(Math.abs(left[2] - before[2]) > 0.3, `the wheel leads it off its line: ${before} to ${left}`);
+  await page.evaluate(() => { for (const side of ['left', 'right']) { headset.controllers[side].updateButtonValue('squeeze', 0); headset.controllers[side].position.y = 1; } });
+  await page.evaluate(() => { headset.controllers.right.updateButtonValue('trigger', 0); headset.controllers.left.updateButtonValue('trigger', 1); });
+  await page.waitForTimeout(3000);
+  const [slow] = await speed();
+  assert.ok(slow < fast * 0.6, `the left trigger brakes: ${slow} m/s after ${fast}`);
+  assert.match(await ask(page, 'world', { ride: false }), /out/);
+  await page.waitForTimeout(500);
+  await shot(page, 'out');
+  assert.deepEqual(errors, []);
+});
