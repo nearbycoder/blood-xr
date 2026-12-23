@@ -49,6 +49,17 @@ const VERTEX_BUFFERS = [
     ],
   },
 ];
+/** With `MATF_MORPH` the vertices are bound a second time, further on, for the mesh's other shape. */
+const MORPH_BUFFERS = [
+  ...VERTEX_BUFFERS,
+  {
+    arrayStride: VERTEX_BYTES,
+    attributes: [
+      { shaderLocation: 7, offset: 0, format: 'float32x3' },
+      { shaderLocation: 8, offset: 12, format: 'float32x3' },
+    ],
+  },
+];
 
 // The shader premultiplies. Added light leaves alpha alone, so in AR it brightens the room instead of
 // hiding it.
@@ -302,8 +313,14 @@ class GPURenderer {
         baseVertex: this.vertexPool.reserve(vertexRoom) / VERTEX_BYTES,
         firstIndex: this.indexPool.reserve(indexRoom) / 4,
         count: -1,
+        half: 0,
       };
       this.meshes[id] = mesh;
+    }
+    const half = vertices.byteLength / 2;
+    if (mesh.half !== half) {
+      mesh.half = half;
+      this.epoch++;
     }
     queue.writeBuffer(this.vertexPool.buffer, mesh.baseVertex * VERTEX_BYTES, vertices);
     queue.writeBuffer(this.indexPool.buffer, mesh.firstIndex * 4, indices);
@@ -325,10 +342,11 @@ class GPURenderer {
       const letters = shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY;
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
       if (shade >= abi.SHADE_STONE) this.#needNoise();
-      const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, group: null });
+      const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
       const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0);
       if (material.key !== key) {
         material.key = key;
+        material.morph = ((key >> 3) & abi.MATF_MORPH) !== 0;
         material.transparent = ((key >> 3) & (abi.MATF_BLEND | abi.MATF_ADDITIVE)) !== 0;
         for (const set of this.pipelineSets) {
           this.#pipeline(set, key);
@@ -456,24 +474,32 @@ class GPURenderer {
     const known = set.compiling.get(key);
     if (known) return known;
     const shade = (key & 7) | (((key >> HIGH_SHIFT) & 3) << 3);
-    const flags = (key >> 3) & 15;
+    const flags = (key >> 3) & FLAGS;
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];
     const twoSided = (flags & abi.MATF_TWO_SIDED) !== 0;
+    const cut = (flags & abi.MATF_CUT) !== 0;
+    const morph = (flags & abi.MATF_MORPH) !== 0;
     const { module } = this;
     const promise = this.#compile(set, {
       label: `shade ${shade}, flags ${flags}`,
       layout: this.layout,
-      vertex: { module, entryPoint: 'vertex', buffers: VERTEX_BUFFERS, constants: { SHADE: shade, TUBE: (key >> 8) & 1 } },
+      vertex: {
+        module,
+        entryPoint: morph ? 'vertex_morph' : 'vertex',
+        buffers: morph ? MORPH_BUFFERS : VERTEX_BUFFERS,
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
+      },
       fragment: {
         module,
         entryPoint: 'fragment',
         constants: {
-          SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +twoSided, TEXTURED: (key >> 7) & 1,
+          SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
+          TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,
         },
         targets: [{ format: set.format, blend }],
       },
-      primitive: { cullMode: twoSided ? 'none' : 'back' },
+      primitive: { cullMode: twoSided || cut ? 'none' : 'back' },
       depthStencil: {
         format: DEPTH_FORMAT, depthCompare: 'greater-equal', depthWriteEnabled: (flags & abi.MATF_NO_DEPTH_WRITE) === 0,
       },
@@ -806,6 +832,9 @@ class GPURenderer {
         bound = m;
         pass.setBindGroup(1, materials[m].group);
       }
+      if (materials[m].morph) {
+        pass.setVertexBuffer(2, this.vertexPool.buffer, mesh.half);
+      }
       pass.drawIndexed(mesh.count, draws[d + abi.DRAW_COUNT], mesh.firstIndex, mesh.baseVertex, draws[d + abi.DRAW_FIRST]);
     }
     return skipped;
@@ -907,14 +936,17 @@ class Timer {
   }
 }
 
-/** Where the rest of a shade past 7 sits in a pipeline's key. */
+// Where a pipeline's key keeps the material's flags, whether it has a texture, and the rest of a shade past 7.
+const FLAGS = 127;
+const TEXTURED = 1 << 10;
 const HIGH_SHIFT = 12;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
 function pipelineKey(shade, flags, textured) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID || shade === abi.SHADE_INLAY) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
-  return (shade & 7) | ((shade >> 3) << HIGH_SHIFT) | ((flags & 15) << 3) | (textured ? 128 : 0) | (flags & abi.MATF_TUBE ? 256 : 0);
+  if (shade !== abi.SHADE_LIT) flags &= ~abi.MATF_CUT;
+  return (shade & 7) | ((shade >> 3) << HIGH_SHIFT) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
 }
 
 /** WebGPU multisamples by 4 or not at all. */

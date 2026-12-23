@@ -1,0 +1,186 @@
+/// Dresses the bare surfaces: which tissue each point is, how it lies when the heart is squeezed, and
+/// which half of a part shows only once the heart is open.
+namespace heart
+
+/// Where each tissue sits along the `tissue` texture. Fibres run across it.
+const VENOUS: f32 = 0.05
+const ATRIUM: f32 = 0.20
+const MUSCLE: f32 = 0.41
+const FAT: f32 = 0.64
+const ARTERIAL: f32 = 0.88
+
+/// The point each part turns about, near its middle.
+pub fn pivot(part: u64) -> math.Vec3 {
+    if part == LV { v3(2.6, -2.0, -0.4) }
+    else if part == RV { v3(0.4, -1.4, 2.2) }
+    else if part == RA { v3(-3.1, 2.0, -0.9) }
+    else if part == LA { v3(0.8, 2.4, -3.3) }
+    else if part == AORTA { v3(0.2, 6.2, -1.2) }
+    else { v3(1.5, 5.2, -0.4) }
+}
+
+/// A part ready to draw. Both meshes hold their second shape, for `MATF_MORPH`.
+///
+/// `shell` is what shows from outside and `lining` the insides that only show once it is open. `seam`
+/// is where it touches its neighbours. A cut through the whole heart leaves the seams out, so that
+/// parts that touch are cut as one.
+pub struct Piece { pub shell: bxr.geo.Mesh, pub lining: bxr.geo.Mesh, pub seam: bxr.geo.Mesh }
+
+const SEEN: u32 = 0
+const INSIDE: u32 = 1
+const TOUCHING: u32 = 2
+
+priv fn tissue(b: Body, part: u64, p: math.Vec3, s: Sample) -> math.Vec2 {
+    let grain = p.x * 0.10 + p.y * 0.16 + p.z * 0.07 + bxr.geo.simplex3(5, p.scale(0.35)) * 0.05
+    let mottle = bxr.geo.fbm3(3, p.scale(0.55), 3)
+    let open = s.blood.abs() < 0.12
+    let u: f32 = 0.0
+    if part == LV || part == RV {
+        u = MUSCLE + mottle * 0.10 - (if open { 0.04 } else { 0.0 })
+        if !open && s.skin > -0.35 {
+            // Fat lies in the grooves, thickest where the four chambers meet.
+            let other = nearest_other(s, part)
+            let gap = other - s.out[part]
+            let between = if part == LV { s.out[RV] } else { s.out[LV] }
+            let along_groove = between == other
+            let wide: f32 = if along_groove { 0.42 } else { 0.85 }
+            let fat = 1.0 - ease(wide * 0.2, wide, gap + mottle * 0.45)
+            u = u + (FAT - u) * fat
+        }
+    } else if part == RA || part == LA {
+        u = ATRIUM + mottle * 0.05
+        if part == RA {
+            // The great veins carry dark blood, and show it.
+            let vein = larger(ease(3.9, 5.6, p.y), ease(-0.2, -1.9, p.y))
+            u = u + (VENOUS + mottle * 0.03 - u) * vein
+        }
+    } else if part == AORTA {
+        u = ARTERIAL + mottle * 0.04
+    } else {
+        u = VENOUS + mottle * 0.03
+    }
+    math.Vec2.new(std.f32.clamp(u, 0.03, 0.97), grain)
+}
+
+priv fn nearest_other(s: Sample, part: u64) -> f32 {
+    let d: f32 = 1000.0
+    for i in 0..PARTS { if i != part { d = smaller(d, s.out[i]) } }
+    d
+}
+
+/// Near enough to a vessel's open end to be seen through it.
+fn Body.mouth(b: Body, p: math.Vec3) -> bool {
+    for e in b.ends { if e.distance_sq(p) < 8.0 { return true } }
+    false
+}
+
+/// A point of the squeezed heart.
+fn squeezed(b: Body, p: math.Vec3) -> math.Vec3 { p.add(squeeze(p, b.sample(p))) }
+
+/// The normal after squeezing, from where two steps along the surface end up.
+fn squeezed_normal(b: Body, p: math.Vec3, n: math.Vec3, at: math.Vec3) -> math.Vec3 {
+    let side = if n.y.abs() < 0.8 { math.Vec3.Y } else { math.Vec3.X }
+    let u = side.cross(n).normalize_or_zero()
+    let v = n.cross(u)
+    let du = squeezed(b, p.add(u.scale(0.08))).sub(at)
+    let dv = squeezed(b, p.add(v.scale(0.08))).sub(at)
+    du.cross(dv).normalize_or_zero()
+}
+
+/// Small lumps and creases, felt in the shading and barely in the outline.
+priv fn relief(p: math.Vec3, fat: f32) -> f32 {
+    let fibres = bxr.geo.simplex3(11, v3(p.x * 0.9 + p.y * 0.5, p.y * 0.35 - p.x * 0.2, p.z * 0.9)) * 0.030
+    let lobes = bxr.geo.simplex3(12, p.scale(1.6)) * 0.055 * fat
+    fibres + lobes
+}
+
+pub fn piece(b: Body, part: u64, skin: Skin) -> Piece {
+    let n = skin.points.len()
+    let home = pivot(part)
+    let points: Vec<math.Vec3> = Vec.with_capacity(n)
+    let normals: Vec<math.Vec3> = Vec.with_capacity(n)
+    let looks: Vec<math.Vec2> = Vec.with_capacity(n)
+    let kinds: Vec<u32> = Vec.with_capacity(n)
+    let moved: Vec<math.Vec3> = Vec.with_capacity(n)
+    let faces: Vec<math.Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = skin.points[i]
+        let normal = skin.normals[i]
+        let s = b.sample(p)
+        let look = tissue(b, part, p, s)
+        let lumen = s.blood.abs() < s.skin.abs()
+        let outside = !lumen && s.skin > -0.3
+        let mouth = lumen && b.mouth(p)
+        if outside && part != AORTA && part != PULMONARY {
+            let fat = 1.0 - unit((look.x - FAT).abs() * 6.0)
+            let e: f32 = 0.12
+            let r = relief(p, fat)
+            let g = v3(
+                relief(p.add(v3(e, 0.0, 0.0)), fat) - r, relief(p.add(v3(0.0, e, 0.0)), fat) - r,
+                relief(p.add(v3(0.0, 0.0, e)), fat) - r,
+            ).scale(1.0 / e)
+            normal = normal.sub(g.sub(normal.scale(g.dot(normal)))).normalize_or_zero()
+            p = p.add(normal.scale(r))
+        }
+        let after = p.add(squeeze(p, s))
+        points.push(p.sub(home))
+        normals.push(normal)
+        looks.push(look)
+        kinds.push(if !lumen && s.skin < -0.06 { TOUCHING } else if outside || mouth { SEEN } else { INSIDE })
+        moved.push(after.sub(home))
+        faces.push(squeezed_normal(b, p, normal, squeezed(b, p)))
+    }
+    let shell: Vec<u32> = []
+    let lining: Vec<u32> = []
+    let seam: Vec<u32> = []
+    for t in 0..skin.indices.len() / 3 {
+        let i = skin.indices[t * 3]
+        let j = skin.indices[t * 3 + 1]
+        let k = skin.indices[t * 3 + 2]
+        let a = kinds[i.to_u64()]
+        let b = kinds[j.to_u64()]
+        let c = kinds[k.to_u64()]
+        for v in [i, j, k] {
+            if a == TOUCHING && b == TOUCHING && c == TOUCHING { seam.push(v) }
+            else if a == SEEN || b == SEEN || c == SEEN { shell.push(v) }
+            else { lining.push(v) }
+        }
+    }
+    let all = Dressed { points, normals, looks, moved, faces }
+    Piece { shell: all.pick(shell), lining: all.pick(lining), seam: all.pick(seam) }
+}
+
+struct Dressed {
+    points: Vec<math.Vec3>
+    normals: Vec<math.Vec3>
+    looks: Vec<math.Vec2>
+    moved: Vec<math.Vec3>
+    faces: Vec<math.Vec3>
+}
+
+/// A mesh of some of the triangles: its vertices at rest, then the same ones squeezed.
+fn Dressed.pick(d: Dressed, indices: [u32]) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let place: Vec<u32> = Vec.with_capacity(d.points.len())
+    for _ in 0..d.points.len() { place.push(NONE) }
+    let order: Vec<u32> = []
+    m.indices.reserve(indices.len())
+    for v in indices {
+        let at = v.to_u64()
+        if place[at] == NONE {
+            place[at] = order.len().to_u32()
+            order.push(v)
+        }
+        m.indices.push(place[at])
+    }
+    m.verts.reserve(order.len() * 2 * bxr.abi.VERTEX_STRIDE)
+    for v in order {
+        let i = v.to_u64()
+        let _ = m.vertex(d.points[i], d.normals[i], d.looks[i].x, d.looks[i].y)
+    }
+    for v in order {
+        let i = v.to_u64()
+        let _ = m.vertex(d.moved[i], d.faces[i], d.looks[i].x, d.looks[i].y)
+    }
+    m
+}

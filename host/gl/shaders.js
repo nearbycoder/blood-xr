@@ -21,6 +21,10 @@ export const shadeKey = (shade) => (shade & KEY_SHADE) | ((shade >> 3) << HIGH_S
 export const shadeOf = (key) => (key & KEY_SHADE) | (((key & KEY_SHADE_HIGH) >> HIGH_SHIFT) << 3);
 /** Bends a unit tube into a tapering arc, see `MATF_TUBE`. */
 export const KEY_TUBE = 512;
+/** Blends each vertex towards the mesh's second shape, see `MATF_MORPH`. */
+export const KEY_MORPH = 1024;
+/** Leaves out what is past a plane, see `MATF_CUT`. */
+export const KEY_CUT = 2048;
 
 /** Uniform block binding points. */
 export const BLOCK_VIEWS = 0;
@@ -64,6 +68,10 @@ layout(location=3) in vec3 i_pos;
 layout(location=4) in vec4 i_tint;
 layout(location=5) in vec4 i_rot;
 layout(location=6) in vec4 i_scale;  // xyz, param
+#ifdef MORPH
+layout(location=7) in vec3 b_pos;
+layout(location=8) in vec4 b_normal;
+#endif
 
 flat out mediump vec4 v_color;
 #ifdef NEEDS_VIEW
@@ -79,10 +87,20 @@ out highp vec2 v_uv;
 ${SURFACE_OUT}
 ${BEAM_VERTEX}
 #endif
+#ifdef CUT
+out highp float v_past;
+#endif
 
 vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
 void main() {
+#ifdef MORPH
+  vec3 local = mix(a_pos, b_pos, i_scale.w);
+  vec3 facing = mix(a_normal.xyz, b_normal.xyz, i_scale.w);
+#else
+  vec3 local = a_pos;
+  vec3 facing = a_normal.xyz;
+#endif
 #ifdef TUBE
   // Along the arc by a_pos.z. The chord to there turns by half as much as the tube does.
   highp float h = 0.5 * i_scale.w * a_pos.z;
@@ -92,7 +110,7 @@ void main() {
   highp vec2 ring = a_pos.xy * mix(i_scale.x, i_scale.y, a_pos.z);
   vec3 world = i_pos + turn(i_rot, vec3(ring.x, at.x + ring.y * end.y, at.y - ring.y * end.x));
 #else
-  vec3 world = i_pos + turn(i_rot, a_pos * i_scale.xyz);
+  vec3 world = i_pos + turn(i_rot, local * i_scale.xyz);
 #endif
 #if SHADE == BEAM
   world = beam(i_pos, turn(i_rot, vec3(0.0, 1.0, 0.0)), VIEW.eye.xyz, i_scale.xyz, a_uv);
@@ -110,6 +128,9 @@ void main() {
 #ifdef NEEDS_VIEW
   v_view = VIEW.eye.xyz - world;
 #endif
+#ifdef CUT
+  v_past = dot(world, m_params.xyz) - m_params.w;
+#endif
 #ifdef NEEDS_NORMAL
 #ifdef TUBE
   vec3 n = vec3(a_normal.xy, a_normal.z - (i_scale.y - i_scale.x) / max(i_scale.z, 1e-6));
@@ -118,7 +139,7 @@ void main() {
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
   // when an object is squashed flat. Normalised here because a tiny object's would underflow mediump.
   vec3 s = i_scale.xyz;
-  vec3 n = a_normal.xyz * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  vec3 n = facing * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
 #endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
 #endif
@@ -160,6 +181,9 @@ in mediump vec3 v_normal;
 #endif
 #ifdef NEEDS_UV
 in highp vec2 v_uv;
+#endif
+#ifdef CUT
+in highp float v_past;
 #endif
 #ifdef TEXTURED
 uniform mediump sampler2D u_texture;
@@ -263,7 +287,16 @@ void main() {
   c *= texel.rgb;
   alpha *= texel.a;
 #endif
-#if SHADE == LIT
+#ifdef CUT
+  // Looking past the plane into a closed mesh, the first thing seen is its back, wherever the plane
+  // went through it. Shaded as the plane itself, that is exactly the face of the cut.
+  if (v_past > 0.0) discard;
+  if (!gl_FrontFacing) {
+    n = m_params.xyz;
+    c = m_emissive.rgb;
+  }
+  c = lit(c, n, v);
+#elif SHADE == LIT
   c = lit(c, n, v) + m_emissive.rgb;
 #elif SHADE == GLOW
   c *= 0.45 + m_params.x * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), m_params.y);
@@ -313,6 +346,8 @@ export function normalizeKey(key) {
   const shade = shadeOf(key);
   if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
   if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN) key &= ~KEY_TWO_SIDED;
+  if (shade !== abi.SHADE_LIT) key &= ~KEY_CUT;
+  if (key & KEY_CUT) key &= ~KEY_TWO_SIDED;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
   if (shade === abi.SHADE_GRID) key = (key & ~(KEY_TEXTURE | KEY_FOG)) | KEY_BLEND;
   if (!(key & KEY_FOG)) key &= ~KEY_DISSOLVE;
@@ -343,6 +378,8 @@ export function programSource(key) {
   if (on(KEY_FOG)) defines.push('#define FOG');
   if (on(KEY_BLEND)) defines.push('#define BLEND');
   if (on(KEY_DISSOLVE)) defines.push('#define DISSOLVE');
+  if (on(KEY_MORPH)) defines.push('#define MORPH');
+  if (on(KEY_CUT)) defines.push('#define CUT');
   const top = [...head, ...defines].join('\n');
   const views = multiview
     ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'

@@ -7,7 +7,7 @@ import * as abi from '../abi.js';
 import { Mesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
-  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_DISSOLVE, KEY_FOG, KEY_MULTIVIEW,
+  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MORPH, KEY_MULTIVIEW,
   KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
 } from './shaders.js';
 import { createTarget, multiviewSupport } from './targets.js';
@@ -58,6 +58,8 @@ export class GLRenderer {
   #session = null;
   #target = null;
   #next = null;
+  /** True until the first pass into a new target has been seen to work. */
+  #unproven = false;
   #options = { ...DEFAULTS };
 
   constructor(gl, options) {
@@ -188,7 +190,9 @@ export class GLRenderer {
       | (flags & abi.MATF_TWO_SIDED ? KEY_TWO_SIDED : 0)
       | (this.blends[i] !== SOLID ? KEY_BLEND : 0)
       | (flags & abi.MATF_TUBE ? KEY_TUBE : 0)
-      | (additive ? KEY_DISSOLVE : 0);
+      | (additive ? KEY_DISSOLVE : 0)
+      | (flags & abi.MATF_MORPH ? KEY_MORPH : 0)
+      | (shade === abi.SHADE_LIT && flags & abi.MATF_CUT ? KEY_CUT : 0);
     if (letters) this.textures.loadFont();
     if (shade >= abi.SHADE_STONE) this.textures.needNoise();
   }
@@ -297,6 +301,21 @@ export class GLRenderer {
     }
     target.end();
     this.#finish();
+    if (this.#unproven) this.#prove(target);
+  }
+
+  /**
+   * A browser can call a framebuffer complete and still refuse to draw to it, which nobody sees but
+   * the person in the dark. Asking costs a round trip to the GPU, so it happens once per target.
+   */
+  #prove(target) {
+    const { gl } = this;
+    this.#unproven = false;
+    if (!target.multiview || gl.getError() !== gl.INVALID_FRAMEBUFFER_OPERATION) return;
+    console.warn('Drawing each eye separately: the headset refused to draw both at once.');
+    this.#options.multiview = false;
+    this.#stale = true;
+    this.#makeTarget();
   }
 
   /** Writes the cameras and environment, and binds them. */
@@ -373,6 +392,11 @@ export class GLRenderer {
       const n = draws[d + abi.DRAW_COUNT];
       if (mesh === undefined || mesh.count === 0 || n === 0) continue;
       if (material !== this.#material && !this.#useMaterial(material, multiview)) continue;
+      if (this.keys[material] & KEY_MORPH && !mesh.morphing) {
+        mesh.morph(gl);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.instances[slot]);
+        this.#vao = null;
+      }
       const vao = mesh.vaos[slot];
       if (vao !== this.#vao) {
         gl.bindVertexArray(vao);
@@ -413,7 +437,8 @@ export class GLRenderer {
       }
     }
     const flags = this.flags[i];
-    this.#setState(this.blends[i], (flags & abi.MATF_TWO_SIDED) === 0, (flags & abi.MATF_NO_DEPTH_WRITE) === 0);
+    const cull = (flags & abi.MATF_TWO_SIDED) === 0 && !(this.keys[i] & KEY_CUT);
+    this.#setState(this.blends[i], cull, (flags & abi.MATF_NO_DEPTH_WRITE) === 0);
     return true;
   }
 
@@ -505,6 +530,8 @@ export class GLRenderer {
 
   #adopt(target) {
     this.#target = target;
+    this.#unproven = true;
+    this.#stale = true;
     this.#next = null;
     this.capabilities.multiview = target.multiview;
     this.capabilities.msaa = target.samples;

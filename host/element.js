@@ -200,6 +200,9 @@ export class BloodXR extends HTMLElement {
   get src() { return this.getAttribute('src'); }
   set src(value) { this.setAttribute('src', value); }
 
+  /** What the experience's own files and links are relative to. */
+  get #base() { return new URL(this.getAttribute('base') ?? '', document.baseURI).href; }
+
   // ── Starting and stopping ────────────────────────────────────────────────────────────────────
 
   /** Starts the experience, if it isn't running. Resolves to the app, or null if it failed or was stopped. */
@@ -260,6 +263,7 @@ export class BloodXR extends HTMLElement {
       const app = await run(canvas, new URL(src, document.baseURI).href, {
         renderer: this.#webgl ? 'webgl2' : this.getAttribute('renderer') ?? 'webgl2',
         font: this.getAttribute('font') ?? undefined,
+        base: this.#base,
         onStart: () => !overtaken() && this.#showing(),
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),
@@ -301,7 +305,7 @@ export class BloodXR extends HTMLElement {
       else this.#watch();
       return;
     }
-    if (this.src) this.app.open(this.src).catch((error) => this.#report(error, false));
+    if (this.src) this.app.open(new URL(this.src, document.baseURI).href, { base: this.#base }).catch((error) => this.#report(error, false));
     else this.stop();
   }
 

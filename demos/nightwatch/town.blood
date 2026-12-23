@@ -1,0 +1,544 @@
+/// The rooftops: three layers of crooked houses with mist between them, and the balcony you stand on.
+/// Everything is one mesh per layer, so the whole town costs a handful of draws.
+namespace nightwatch
+
+/// A layer of paper-cut roofs, and what the dawn does to its colour.
+@derive(Copy)
+priv struct Sheet { entity: bxr.Entity, night: math.Vec3, dawn: math.Vec3 }
+
+pub struct Town {
+    /// Hiding this hides all of it, for a real room.
+    pub root: bxr.Entity
+    priv sheets: Vec<Sheet> = []
+    priv mists: Vec<Sheet> = []
+    priv windows: Vec<bxr.Entity> = []
+    priv moon: bxr.Entity
+    priv halo: bxr.Entity
+    priv blush: bxr.Entity
+    priv sun: bxr.Entity
+    priv glare: bxr.Entity
+    priv clouds: Vec<Cloud> = []
+    priv stars: bxr.Entity
+    priv hour: bxr.Entity
+    priv minute: bxr.Entity
+    priv clock: math.Vec3
+    priv clock_turn: math.Quat
+    /// What arrows can stick in.
+    pub solid: bxr.geo.Bvh
+    /// Where the moon is, as a direction.
+    pub moonward: math.Vec3 = math.Vec3.NEG_Z
+    priv shown: bool = true
+}
+
+@derive(Copy)
+priv struct Cloud { entity: bxr.Entity, azimuth: f32, height: f32, far: f32, size: math.Vec3, drift: f32, front: bool }
+
+pub const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+/// Where the wall of the balcony stands, and how tall it is.
+pub const WALL: f32 = 1.42
+pub const WALL_TOP: f32 = 0.78
+
+/// A point on the ground plan: `a` radians to the right of straight ahead.
+pub fn around(a: f32, far: f32, y: f32) -> math.Vec3 {
+    let (sn, cs) = std.f32.sin_cos(a)
+    math.Vec3.new(sn * far, y, -cs * far)
+}
+
+/// Turns something that faces +Z to look at the middle from bearing `a`.
+priv fn inward(a: f32) -> math.Quat { math.Quat.from_rotation_y(-a) }
+
+// ── Buildings ──────────────────────────────────────────────────────────────────────────────────
+
+/// Walls and windows are separate meshes, because windows are lit.
+priv struct Blocks { walls: bxr.geo.Mesh, panes: bxr.geo.Mesh }
+
+/// Leans everything added since vertex `from`, more towards the top: nothing in this town is straight.
+priv fn lean(mut m: bxr.geo.Mesh, from: u64, base: math.Vec3, top: f32, by: math.Vec3) {
+    for i in from..m.vertex_count() {
+        let p = m.position(i)
+        let t = std.f32.clamp((p.y - base.y) / top, 0.0, 1.6)
+        m.set_position(i, p.add(by.scale(t * t)))
+    }
+}
+
+priv fn pane(mut m: bxr.geo.Mesh, place: math.Transform, x: f32, y: f32, z: f32, wide: f32, high: f32) {
+    let points: [math.Vec2; 6] = [
+        math.Vec2.new(-wide, 0.0), math.Vec2.new(wide, 0.0), math.Vec2.new(wide, high * 0.66)
+        math.Vec2.new(wide * 0.55, high * 0.92), math.Vec2.new(0.0, high), math.Vec2.new(-wide * 0.9, high * 0.7)
+    ]
+    let first = m.vertex_count().to_u32()
+    for p in points {
+        let _ = m.vertex(place.transform_point3(math.Vec3.new(x + p.x, y + p.y, z)), math.Vec3.Z, 0.5, 0.5)
+    }
+    for i in 1..5u32 { m.triangle(first, first + i, first + i + 1) }
+}
+
+priv fn house(mut b: Blocks, mut r: bxr.anim.Rng, place: math.Transform, wide: f32, deep: f32, high: f32, roof: f32, lit: f32) {
+    let from = b.walls.vertex_count()
+    let glass = b.panes.vertex_count()
+    let base = place.transform_point3(math.Vec3.ZERO)
+    b.walls.append(bxr.geo.cuboid(math.Vec3.new(wide, high, deep)), place.mul(at(math.Vec3.new(0.0, high * 0.5, 0.0))))
+    let eave = wide * 0.62
+    let kick = roof * 0.12
+    // The eaves flick outwards, like the brim of a hat.
+    let gable: [math.Vec2; 7] = [
+        math.Vec2.new(-eave, -kick), math.Vec2.new(eave, -kick), math.Vec2.new(eave * 0.62, roof * 0.30)
+        math.Vec2.new(wide * 0.05, roof), math.Vec2.new(-wide * 0.05, roof), math.Vec2.new(-eave * 0.62, roof * 0.30)
+        math.Vec2.new(-eave, -kick)
+    ]
+    let across = r.unit() < 0.45
+    let turn = if across { math.Quat.from_rotation_y(std.f32.PI * 0.5) } else { math.Quat.IDENTITY }
+    let long = if across { wide * 1.12 } else { deep * 1.12 }
+    let squash = if across { deep / wide } else { 1.0 }
+    b.walls.append(bxr.geo.extrude(gable, long, 0.2), place.mul(sized(math.Vec3.new(squash, 1.0, 1.0), turn, math.Vec3.new(0.0, high, 0.0))))
+    let stacks = 1 + r.below(2)
+    for _ in 0..stacks {
+        let tall = roof * r.range(0.45, 0.8)
+        let x = wide * r.range(-0.32, 0.32)
+        let y = high + roof * 0.45
+        let p = math.Vec3.new(x, y + tall * 0.5, deep * r.range(-0.2, 0.2))
+        b.walls.append(bxr.geo.cuboid(math.Vec3.new(wide * 0.11, tall, wide * 0.11)), place.mul(at(p)))
+        b.walls.append(bxr.geo.cuboid(math.Vec3.new(wide * 0.16, tall * 0.08, wide * 0.16)), place.mul(at(p.add(math.Vec3.Y.scale(tall * 0.42)))))
+    }
+    let rows = std.f32.floor(high / (wide * 0.5)).to_u64()
+    for row in 0..std.num.min(rows, 5) {
+        for col in 0..3u64 {
+            if r.unit() > lit { continue }
+            let size = wide * r.range(0.045, 0.06)
+            pane(mut b.panes, place, (col.to_f32() - 1.0) * wide * 0.28, high - (row.to_f32() + 0.72) * wide * 0.44, deep * 0.5 + 0.03, size, size * 3.1)
+        }
+    }
+    if !across && r.unit() < lit { pane(mut b.panes, place, 0.0, high + roof * 0.16, long * 0.5 + 0.03, wide * 0.05, wide * 0.17) }
+    let by = math.Vec3.new(r.range(-1.0, 1.0) * wide * 0.10, 0.0, 0.0)
+    let twist = place.transform_vector3(by)
+    lean(mut b.walls, from, base, high + roof, twist)
+    lean(mut b.panes, glass, base, high + roof, twist)
+}
+
+/// A round tower with a witch's hat.
+priv fn tower(mut b: Blocks, mut r: bxr.anim.Rng, place: math.Transform, radius: f32, high: f32, spire: f32, lit: f32) {
+    let from = b.walls.vertex_count()
+    let glass = b.panes.vertex_count()
+    let base = place.transform_point3(math.Vec3.ZERO)
+    let line: [math.Vec2; 11] = [
+        math.Vec2.new(radius, 0.0), math.Vec2.new(radius * 0.92, high * 0.86), math.Vec2.new(radius * 1.22, high * 0.93)
+        math.Vec2.new(radius * 1.22, high), math.Vec2.new(radius * 1.45, high - radius * 0.12), math.Vec2.new(radius * 0.86, high + spire * 0.22)
+        math.Vec2.new(radius * 0.42, high + spire * 0.58), math.Vec2.new(radius * 0.10, high + spire * 0.93)
+        math.Vec2.new(radius * 0.14, high + spire * 0.95), math.Vec2.new(radius * 0.02, high + spire), math.Vec2.new(0.0, high + spire * 1.18)
+    ]
+    b.walls.append(bxr.geo.lathe(line, 9, 0.5), place)
+    for k in 0..3u64 {
+        if r.unit() > lit { continue }
+        pane(mut b.panes, place, radius * r.range(-0.25, 0.25), high * (0.80 - k.to_f32() * 0.17), radius * 1.02, radius * 0.10, radius * 0.42)
+    }
+    let twist = place.transform_vector3(math.Vec3.new(r.range(-1.0, 1.0) * radius * 0.6, 0.0, 0.0))
+    lean(mut b.walls, from, base, high + spire, twist)
+    lean(mut b.panes, glass, base, high + spire, twist)
+}
+
+/// A bare tree, for the skyline.
+priv fn tree(mut m: bxr.geo.Mesh, mut r: bxr.anim.Rng, from: math.Vec3, dir: math.Vec3, long: f32, thick: f32, depth: u64) {
+    let to = from.add(dir.scale(long))
+    spike(mut m, from, to, thick, thick * 0.62)
+    if depth == 0 { return }
+    let kids = 2 + r.below(2)
+    for _ in 0..kids {
+        let bend = dir.add(r.unit_vec3().mul(math.Vec3.new(0.85, 0.5, 0.85))).add(math.Vec3.Y.scale(0.14)).normalize_or_zero()
+        let next = long * r.range(0.58, 0.8)
+        tree(mut m, mut r, to, bend, next, thick * 0.6, depth - 1)
+    }
+}
+
+// ── The balcony ────────────────────────────────────────────────────────────────────────────────
+
+/// A stone block on the balcony's wall, bent round it.
+priv fn curb(mut m: bxr.geo.Mesh, from: f32, to: f32, inner: f32, outer: f32, low: f32, high: f32) {
+    let steps = std.num.max((std.f32.ceil((to - from) / 0.16)).to_u64(), 1)
+    for i in 0..steps {
+        let a = from + (to - from) * i.to_f32() / steps.to_f32()
+        let b = from + (to - from) * (i + 1).to_f32() / steps.to_f32()
+        let first = m.vertex_count().to_u32()
+        for bearing in [a, b] {
+            for far in [inner, outer] {
+                for y in [low, high] { let _ = m.vertex(around(bearing, far, y), math.Vec3.Y, 0.5, 0.5) }
+            }
+        }
+        // Corners are numbered bearing, then depth, then height. Faces wind outwards.
+        quad(mut m, first, 0, 4, 5, 1)
+        quad(mut m, first, 6, 2, 3, 7)
+        quad(mut m, first, 1, 5, 7, 3)
+        if i == 0 { quad(mut m, first, 2, 0, 1, 3) }
+        if i == steps - 1 { quad(mut m, first, 4, 6, 7, 5) }
+    }
+}
+
+priv fn quad(mut m: bxr.geo.Mesh, first: u32, a: u32, b: u32, c: u32, d: u32) {
+    m.triangle(first + a, first + b, first + c)
+    m.triangle(first + a, first + c, first + d)
+}
+
+priv fn balcony() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let end: f32 = 1.75
+    curb(mut m, -end, end, WALL, WALL + 0.24, -0.6, WALL_TOP)
+    curb(mut m, -end, end, WALL - 0.04, WALL + 0.29, WALL_TOP, WALL_TOP + 0.06)
+    // Merlons, with the middle left open.
+    for i in 0..5u64 {
+        for side in [-1.0f32, 1.0] {
+            let mid = side * (0.36 + i.to_f32() * 0.33)
+            curb(mut m, mid - 0.085, mid + 0.085, WALL - 0.01, WALL + 0.25, WALL_TOP + 0.05, WALL_TOP + 0.24)
+            curb(mut m, mid - 0.10, mid + 0.10, WALL - 0.03, WALL + 0.27, WALL_TOP + 0.24, WALL_TOP + 0.28)
+        }
+    }
+    let flat = m.flat_shaded()
+    flat.append(bxr.geo.cylinder(WALL + 0.1, 0.5, 28), at(math.Vec3.new(0.0, -0.25, 0.0)))
+    // The castle at your back.
+    let back = 1.9
+    flat.append(bxr.geo.cuboid(math.Vec3.new(9.0, 14.0, 1.0)), at(math.Vec3.new(0.0, 5.0, back + 0.5)))
+    for x in [-3.4f32, 3.4] {
+        flat.append(bxr.geo.cylinder(1.1, 22.0, 12), at(math.Vec3.new(x, 5.0, back + 0.4)))
+        flat.append(bxr.geo.cone(1.5, 5.0, 12), at(math.Vec3.new(x, 18.5, back + 0.4)))
+    }
+    flat.append(bxr.geo.cuboid(math.Vec3.new(3.2, 1.6, 4.0)), at(math.Vec3.new(0.0, -1.0, 0.9)))
+    for i in 0..9u64 {
+        let a = i.to_f32() / 8.0 * std.f32.PI
+        let (sn, cs) = std.f32.sin_cos(a)
+        flat.append(bxr.geo.cuboid(math.Vec3.new(0.26, 0.2, 0.16)), sized(math.Vec3.ONE, math.Quat.from_rotation_z(a - std.f32.PI * 0.5), math.Vec3.new(cs * 0.75, 1.55 + sn * 0.75, back - 0.04)))
+    }
+    flat
+}
+
+/// The way in, lit from inside.
+priv fn doorway() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let line: Vec<math.Vec2> = [math.Vec2.new(-0.62, 0.0)]
+    for i in 0..=10u64 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() / 10.0 * std.f32.PI)
+        line.push(math.Vec2.new(cs * 0.62, 1.55 + sn * 0.62))
+    }
+    line.push(math.Vec2.new(-0.62, 0.0))
+    line[0] = math.Vec2.new(0.62, 0.0)
+    for p in line { let _ = m.vertex(math.Vec3.new(p.x, p.y, 1.88), painted(math.Vec3.NEG_Z, math.Vec3.Y, 0.25 + 0.6 * (1.0 - p.y / 2.2)), 0.5, 0.5) }
+    for i in 1..line.len().to_u32() - 1 { m.triangle(0, i + 1, i) }
+    m
+}
+
+// ── Making it ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn blank() -> Blocks { Blocks { walls: bxr.geo.Mesh.new(), panes: bxr.geo.Mesh.new() } }
+
+/// A row of houses at one distance.
+priv fn row(mut b: Blocks, mut r: bxr.anim.Rng, far: f32, reach: f32, low: f32, tops: f32, wide: f32, lit: f32) {
+    let a = -reach
+    while a < reach {
+        let size = wide * r.range(0.8, 1.3)
+        let d = far * r.range(0.94, 1.08)
+        let top = tops + wide * r.range(-0.35, 0.45)
+        let roof = size * r.range(0.9, 1.5)
+        let place = math.Transform.from_rotation_translation(inward(a + r.range(-0.25, 0.25)), around(a, d, low))
+        if r.unit() < 0.16 {
+            tower(mut b, mut r, place, size * 0.3, top - low + wide * 0.45, roof * 1.6, lit)
+        } else {
+            let deep = size * r.range(0.8, 1.3)
+            house(mut b, mut r, place, size, deep, std.f32.max(top - roof - low, 1.0), roof, lit)
+        }
+        a += size * r.range(0.95, 1.35) / d
+    }
+}
+
+pub fn Town.new(mut w: bxr.World, looks: Looks) -> Town {
+    let r = bxr.anim.Rng.new(41)
+    let nothing = w.mesh(bxr.geo.Mesh.new())
+    let root = w.spawn(nothing, looks.ink, math.Vec3.ZERO)
+    w.set_name(root, "the town")
+
+    // Near enough to have a surface, and to hold arrows.
+    let near = blank()
+    row(mut near, mut r, 17.0, 1.75, -16.0, -1.9, 3.6, 0.5)
+    row(mut near, mut r, 27.0, 1.6, -16.0, 0.0, 4.6, 0.42)
+    tower(mut near, mut r, math.Transform.from_rotation_translation(inward(-0.52), around(-0.52, 22.0, -16.0)), 1.5, 21.0, 6.5, 0.9)
+    tower(mut near, mut r, math.Transform.from_rotation_translation(inward(0.86), around(0.86, 20.0, -16.0)), 1.7, 19.5, 7.5, 0.9)
+    tree(mut near.walls, mut r, around(0.30, 15.5, -7.0), math.Vec3.new(-0.08, 1.0, 0.0), 2.3, 0.16, 5)
+    tree(mut near.walls, mut r, around(-0.95, 14.0, -6.0), math.Vec3.new(0.1, 1.0, 0.0), 2.2, 0.16, 5)
+
+    // The clock tower. Its hands say how long until dawn.
+    let bearing: f32 = -0.235
+    let clock_at = around(bearing, 30.0, 6.4)
+    let clock_turn = inward(bearing)
+    let square = math.Transform.from_rotation_translation(clock_turn, around(bearing, 31.6, 0.0))
+    near.walls.append(bxr.geo.cuboid(math.Vec3.new(3.1, 26.0, 3.1)), square.mul(at(math.Vec3.new(0.0, -4.4, 0.0))))
+    near.walls.append(bxr.geo.cuboid(math.Vec3.new(3.7, 0.4, 3.7)), square.mul(at(math.Vec3.new(0.0, 8.5, 0.0))))
+    near.walls.append(bxr.geo.cuboid(math.Vec3.new(3.5, 0.3, 3.5)), square.mul(at(math.Vec3.new(0.0, 4.2, 0.0))))
+    near.walls.append(bxr.geo.cone(2.35, 6.6, 4), square.mul(at(math.Vec3.new(0.0, 12.0, 0.0))).mul(math.Transform.from_rotation_y(std.f32.PI * 0.25)))
+    for x in [-1.7f32, 1.7] {
+        near.walls.append(bxr.geo.cone(0.36, 2.2, 6), square.mul(at(math.Vec3.new(x, 9.8, 1.7))))
+    }
+    spike(mut near.walls, around(bearing, 31.6, 15.0), around(bearing, 31.6, 17.4), 0.06, 0.02)
+
+    let solid_mesh = near.walls.flat_shaded()
+    let stand = balcony()
+    let everything = bxr.geo.Mesh.new()
+    everything.append(solid_mesh)
+    everything.append(stand)
+    let solid = bxr.geo.Bvh.build(everything)
+
+    let sheets: Vec<Sheet> = []
+    let windows: Vec<bxr.Entity> = []
+    let near_mesh = w.mesh(move solid_mesh)
+    let _ = put(mut w, root, near_mesh, looks.stone)
+    let stand_mesh = w.mesh(move stand)
+    let _ = put(mut w, root, stand_mesh, looks.stone)
+    let door = w.mesh(doorway())
+    let glow = put(mut w, root, door, looks.soft)
+    w.set_color(glow, bxr.rgba(0.32, 0.10, 0.03, 1.0))
+    let near_glass = w.mesh(move near.panes)
+    windows.push(put(mut w, root, near_glass, looks.ink))
+
+    // Farther ones are paper.
+    let middle = blank()
+    row(mut middle, mut r, 46.0, 1.45, -16.0, 3.4, 7.2, 0.35)
+    tower(mut middle, mut r, math.Transform.from_rotation_translation(inward(0.52), around(0.52, 44.0, -16.0)), 2.4, 27.0, 11.0, 0.9)
+    let far = blank()
+    row(mut far, mut r, 78.0, 1.4, -16.0, 7.5, 10.0, 0.16)
+    cathedral(mut far, math.Transform.from_rotation_translation(inward(0.30), around(0.30, 74.0, -8.0)))
+    let hills = bxr.geo.Mesh.new()
+    ridge(mut hills, 105.0, 7.0, 5.0, 8)
+    let m1 = w.mesh(move middle.walls)
+    sheets.push(Sheet { entity: put(mut w, root, m1, looks.ink), night: math.Vec3.new(0.030, 0.0045, 0.0075), dawn: math.Vec3.new(0.17, 0.085, 0.115) })
+    let m2 = w.mesh(move far.walls)
+    sheets.push(Sheet { entity: put(mut w, root, m2, looks.ink), night: math.Vec3.new(0.075, 0.0085, 0.0125), dawn: math.Vec3.new(0.34, 0.17, 0.18) })
+    let m3 = w.mesh(move hills)
+    sheets.push(Sheet { entity: put(mut w, root, m3, looks.ink), night: math.Vec3.new(0.115, 0.0125, 0.0165), dawn: math.Vec3.new(0.52, 0.27, 0.24) })
+    let g1 = w.mesh(move middle.panes)
+    windows.push(put(mut w, root, g1, looks.ink))
+    let g2 = w.mesh(move far.panes)
+    windows.push(put(mut w, root, g2, looks.ink))
+
+    let mists: Vec<Sheet> = []
+    let bands: [(f32, f32, f32, f32, f32); 4] = [
+        (12.5, -14.0, -7.5, -1.6, 0.010), (22.0, -14.0, -6.5, 0.2, 0.012), (38.0, -14.0, -5.0, 5.0, 0.015), (62.0, -14.0, -4.0, 13.0, 0.021),
+    ]
+    for b in bands {
+        let mesh = w.mesh(mist_band(b.0, b.1, b.2, b.3, 1.9))
+        let night = math.Vec3.new(b.4, b.4 * 0.07, b.4 * 0.075)
+        mists.push(Sheet { entity: put(mut w, root, mesh, looks.soft), night, dawn: math.Vec3.new(0.13, 0.070, 0.045).scale(b.4 * 60.0) })
+    }
+
+    let disc = w.mesh(moon_face())
+    let fade = w.mesh(soft_disc(0.0, 5.0))
+    let face = w.mesh(soft_disc(0.94, 1.0))
+    let puff = w.mesh(cloud(3))
+    let puff2 = w.mesh(cloud(8))
+    let halo = put(mut w, root, fade, looks.soft)
+    let blush = put(mut w, root, fade, looks.soft)
+    let moon = put(mut w, root, disc, looks.moon)
+    w.set_name(moon, "the moon")
+    let glare = put(mut w, root, w.mesh(soft_disc(0.0, 3.0)), looks.soft)
+    let sun = put(mut w, root, face, looks.soft)
+    let star_mesh = w.mesh(sky_of_stars(mut r))
+    let stars = put(mut w, root, star_mesh, looks.ink)
+
+    let clouds: Vec<Cloud> = []
+    for i in 0..9u64 {
+        let size = r.range(9.0, 20.0)
+        let e = put(mut w, root, if i % 2 == 0 { puff } else { puff2 }, looks.ink)
+        let front = i < 5
+        clouds.push(Cloud {
+            entity: e, azimuth: -1.25 + i.to_f32() * 0.31 + r.range(-0.1, 0.1), height: r.range(0.12, 0.46)
+            far: if front { 100.0 + i.to_f32() } else { 122.0 + i.to_f32() }
+            size: math.Vec3.new(size * 1.5, size * 0.42, 1.0), drift: r.range(0.0016, 0.0042), front
+        })
+    }
+
+    let dial = put(mut w, root, face, looks.soft)
+    w.set_pos(dial, clock_at)
+    w.set_rot(dial, clock_turn)
+    w.set_scale(dial, math.Vec3.splat(1.22))
+    w.set_color(dial, bxr.rgba(0.30, 0.15, 0.05, 1.0))
+    let hand = w.mesh(clock_hand())
+    let hour = put(mut w, root, hand, looks.ink)
+    let minute = put(mut w, root, hand, looks.ink)
+    w.set_scale(hour, math.Vec3.new(1.5, 0.62, 1.0))
+    w.set_scale(minute, math.Vec3.new(1.0, 1.0, 1.0))
+    for e in [hour, minute] { w.set_color(e, bxr.rgba(0.02, 0.005, 0.005, 1.0)) }
+
+    Town { root, sheets, mists, windows, moon, halo, blush, sun, glare, clouds, stars, hour, minute, clock: clock_at, clock_turn, solid }
+}
+
+priv fn put(mut w: bxr.World, root: bxr.Entity, mesh: bxr.MeshId, material: bxr.MaterialId) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_parent(e, .Some(root))
+    e
+}
+
+priv fn cathedral(mut b: Blocks, place: math.Transform) {
+    b.walls.append(bxr.geo.cuboid(math.Vec3.new(10.0, 26.0, 8.0)), place.mul(at(math.Vec3.new(0.0, 6.0, 0.0))))
+    let gable: [math.Vec2; 3] = [math.Vec2.new(-5.6, 0.0), math.Vec2.new(5.6, 0.0), math.Vec2.new(0.0, 9.0)]
+    b.walls.append(bxr.geo.extrude(gable, 8.4), place.mul(at(math.Vec3.new(0.0, 19.0, 0.0))))
+    for x in [-7.0f32, 7.0] {
+        b.walls.append(bxr.geo.cuboid(math.Vec3.new(4.4, 34.0, 4.4)), place.mul(at(math.Vec3.new(x, 8.0, 1.0))))
+        b.walls.append(bxr.geo.cone(2.9, 13.0, 6), place.mul(at(math.Vec3.new(x, 31.5, 1.0))))
+        for k in [-1.9f32, 1.9] { b.walls.append(bxr.geo.cone(0.6, 5.0, 5), place.mul(at(math.Vec3.new(x + k, 27.0, 3.0)))) }
+        pane(mut b.panes, place, x, 15.0, 3.3, 0.55, 4.0)
+    }
+    // The rose window.
+    let first = b.panes.vertex_count().to_u32()
+    for i in 0..14u64 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() / 14.0 * std.f32.TAU)
+        let _ = b.panes.vertex(place.transform_point3(math.Vec3.new(cs * 1.9, 16.5 + sn * 1.9, 4.3)), math.Vec3.Z, 0.5, 0.5)
+    }
+    for i in 1..13u32 { b.panes.triangle(first, first + i, first + i + 1) }
+}
+
+/// Hills at the end of the world, as a strip.
+priv fn ridge(mut m: bxr.geo.Mesh, far: f32, tall: f32, base: f32, seed: u32) {
+    let n: u64 = 90
+    for i in 0..=n {
+        let a = (i.to_f32() / n.to_f32() * 2.0 - 1.0) * 1.7
+        let peak = base + tall * bxr.geo.ridged2(seed, a * 1.7, 0.5, 4) * 1.5
+        let _ = m.vertex(around(a, far, -20.0), math.Vec3.Z, 0.5, 0.5)
+        let _ = m.vertex(around(a, far, peak), math.Vec3.Z, 0.5, 0.5)
+        if i > 0 {
+            let k = m.vertex_count().to_u32() - 4
+            m.triangle(k, k + 2, k + 3)
+            m.triangle(k, k + 3, k + 1)
+        }
+    }
+}
+
+/// A long cloud with a flat underside and curls on top, one unit across, facing +Z.
+priv fn cloud(seed: u32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n: u64 = 60
+    for i in 0..=n {
+        let x = i.to_f32() / n.to_f32() * 2.0 - 1.0
+        let ends = std.f32.pow(std.f32.max(1.0 - x * x, 0.0), 0.7)
+        let bumps = 0.35 + 0.65 * std.f32.sin((x + seed.to_f32()) * 7.0 + bxr.geo.simplex2(seed, x * 2.0, 0.0) * 2.5).abs()
+        let top = ends * bumps * 0.8 * (0.6 + 0.4 * bxr.geo.simplex2(seed, x * 1.3, 4.0))
+        let under = -0.12 * ends * (1.0 + 0.5 * bxr.geo.simplex2(seed, x * 5.0, 9.0))
+        let _ = m.vertex(math.Vec3.new(x, under, 0.0), math.Vec3.Z, 0.5, 0.5)
+        let _ = m.vertex(math.Vec3.new(x, top, 0.0), math.Vec3.Z, 0.5, 0.5)
+        if i > 0 {
+            let k = m.vertex_count().to_u32() - 4
+            m.triangle(k, k + 2, k + 3)
+            m.triangle(k, k + 3, k + 1)
+        }
+    }
+    m
+}
+
+priv fn sky_of_stars(mut r: bxr.anim.Rng) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for _ in 0..240u64 {
+        let up = r.range(0.22, 1.35)
+        let dir = math.Quat.from_rotation_y(r.range(-2.2, 2.2)).mul_vec3(math.Vec3.new(0.0, std.f32.sin(up), -std.f32.cos(up)))
+        let p = dir.scale(140.0)
+        let q = bxr.anim.look_rotation(dir, math.Vec3.Y)
+        let size = 0.10 + 0.24 * std.f32.pow(r.unit(), 4.0)
+        let first = m.vertex_count().to_u32()
+        for c in [math.Vec3.X, math.Vec3.Y, math.Vec3.NEG_X, math.Vec3.NEG_Y] {
+            let _ = m.vertex(p.add(q.mul_vec3(c.scale(size))), math.Vec3.Z, 0.5, 0.5)
+        }
+        m.triangle(first, first + 1, first + 2)
+        m.triangle(first, first + 2, first + 3)
+    }
+    m
+}
+
+priv fn clock_hand() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for p in [math.Vec2.new(0.0, -0.18), math.Vec2.new(0.07, 0.0), math.Vec2.new(0.045, 0.62), math.Vec2.new(0.10, 0.74), math.Vec2.new(0.0, 1.02), math.Vec2.new(-0.10, 0.74), math.Vec2.new(-0.045, 0.62), math.Vec2.new(-0.07, 0.0)] {
+        let _ = m.vertex(math.Vec3.new(p.x, p.y, 0.0), math.Vec3.Z, 0.5, 0.5)
+    }
+    for i in 1..7u32 { m.triangle(0, i, i + 1) }
+    m
+}
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+pub fn tint(c: math.Vec3) -> u32 { bxr.rgba(c.x, c.y, c.z, 1.0) }
+
+/// Puts the town away while the player's own room is the stage.
+pub fn Town.show(mut t: Town, mut w: bxr.World, shown: bool) {
+    if t.shown == shown { return }
+    t.shown = shown
+    w.set_shown(t.root, shown)
+}
+
+/// `night` runs from 0 at midnight to 1 at dawn. `day` is how far the sun is up, and `dim` how far the
+/// night has won.
+pub fn Town.step(mut t: Town, mut w: bxr.World, time: f32, night: f32, day: f32, dim: f32, dt: f32) {
+    let gone = std.f32.smoothstep(0.0, 0.6, day)
+    let light = (1.0 - gone) * (1.0 - 0.7 * dim)
+    let azimuth = std.f32.lerp(0.13, -0.05, night)
+    let rise = std.f32.lerp(0.300, 0.21, night) - gone * 0.24
+    let (up, level) = std.f32.sin_cos(rise)
+    t.moonward = math.Vec3.new(std.f32.sin(azimuth) * level, up, -std.f32.cos(azimuth) * level)
+    hang(mut w, t.moon, t.moonward, 116.0, 19.5)
+    let red = math.Vec3.new(1.0, 0.050, 0.030).scale(0.35 + 0.65 * light)
+    w.set_color(t.moon, tint(red))
+    hang(mut w, t.halo, t.moonward, 119.0, 92.0 + 2.0 * std.f32.sin(time * 0.4))
+    w.set_color(t.halo, tint(math.Vec3.new(0.105, 0.0095, 0.0075).scale(light)))
+    hang(mut w, t.blush, t.moonward, 118.0, 44.0)
+    w.set_color(t.blush, tint(math.Vec3.new(0.16, 0.017, 0.010).scale(light)))
+    w.set_shown(t.stars, day < 0.3)
+    w.set_color(t.stars, tint(math.Vec3.new(0.75, 0.50, 0.45).scale((1.0 - day * 3.0) * (1.0 - 0.6 * dim))))
+
+    let sunward = math.Vec3.new(0.30, std.f32.lerp(-0.05, 0.17, std.f32.smoothstep(0.1, 1.0, day)), -0.95).normalize_or_zero()
+    w.set_shown(t.sun, day > 0.0)
+    w.set_shown(t.glare, day > 0.0)
+    if day > 0.0 {
+        hang(mut w, t.glare, sunward, 112.0, 70.0)
+        w.set_color(t.glare, tint(math.Vec3.new(0.46, 0.15, 0.04).scale(std.f32.smoothstep(0.0, 0.8, day))))
+        hang(mut w, t.sun, sunward, 111.0, 8.5)
+        w.set_color(t.sun, tint(math.Vec3.new(1.0, 0.72, 0.36).scale(std.f32.smoothstep(0.15, 0.6, day))))
+    }
+
+    for s in t.sheets { w.set_color(s.entity, tint(s.night.scale(1.0 - 0.5 * dim).lerp(s.dawn, day))) }
+    for s in t.mists { w.set_color(s.entity, tint(s.night.scale(1.0 - 0.5 * dim).lerp(s.dawn, day * 0.6))) }
+    let glass = math.Vec3.new(1.0, 0.36, 0.07).scale((1.0 - 0.75 * day) * (1.0 - 0.85 * dim))
+    for i in 0..t.windows.len() {
+        let farther = 1.0 - i.to_f32() * 0.28
+        w.set_color(t.windows[i], tint(glass.scale(farther * (0.94 + 0.06 * std.f32.sin(time * 3.1 + i.to_f32() * 2.0)))))
+    }
+    for i in 0..t.clouds.len() {
+        let c = t.clouds[i]
+        c.azimuth += c.drift * dt
+        if c.azimuth > 1.6 { c.azimuth -= 3.2 }
+        t.clouds[i] = c
+        let (sn, cs) = std.f32.sin_cos(c.height)
+        let dir = math.Vec3.new(std.f32.sin(c.azimuth) * cs, sn, -std.f32.cos(c.azimuth) * cs)
+        w.set_pos(c.entity, EYE.add(dir.scale(c.far)))
+        w.set_rot(c.entity, bxr.anim.look_rotation(dir, math.Vec3.Y))
+        w.set_scale(c.entity, c.size)
+        let close = std.f32.clamp(1.0 - std.f32.acos(std.f32.clamp(dir.dot(t.moonward), -1.0, 1.0)) * 1.6, 0.0, 1.0)
+        let dark = if c.front { math.Vec3.new(0.034, 0.004, 0.0065) } else { math.Vec3.new(0.09, 0.010, 0.014) }
+        let lit = dark.add(math.Vec3.new(0.055, 0.005, 0.004).scale(close * light))
+        w.set_color(c.entity, tint(lit.lerp(math.Vec3.new(0.85, 0.40, 0.27), day * 0.8)))
+    }
+
+    let turned = night * std.f32.PI
+    for e in [t.hour, t.minute] {
+        let angle = if e == t.hour { turned } else { turned * 12.0 }
+        w.set_pos(e, t.clock.add(t.clock_turn.mul_vec3(math.Vec3.new(0.0, 0.0, 0.05))))
+        w.set_rot(e, t.clock_turn.mul(math.Quat.from_rotation_z(-angle)))
+    }
+
+    let e = w.env
+    e.fog_start = 0.0
+    e.fog_end = 0.0
+    e.sky_top = math.Vec3.new(0.0065, 0.0032, 0.0085).lerp(math.Vec3.new(0.10, 0.115, 0.24), day)
+    e.sky_horizon = math.Vec3.new(0.135, 0.0125, 0.0135).scale(1.0 - 0.45 * dim).lerp(math.Vec3.new(0.92, 0.42, 0.25), day)
+    e.sky_ground = math.Vec3.new(0.05, 0.0055, 0.0085).scale(1.0 - 0.45 * dim).lerp(math.Vec3.new(0.30, 0.15, 0.15), day)
+    // The moon lights the roofs from behind; at dawn the sun takes over from the same side.
+    e.sun_dir = t.moonward.lerp(sunward, gone).neg()
+    e.sun_color = math.Vec3.new(3.4, 0.26, 0.18).scale(light).lerp(math.Vec3.new(5.0, 2.6, 1.4), gone)
+    e.exposure = 1.0
+    w.env = e
+}
+
+priv fn hang(mut w: bxr.World, e: bxr.Entity, dir: math.Vec3, far: f32, size: f32) {
+    w.set_pos(e, EYE.add(dir.scale(far)))
+    w.set_rot(e, bxr.anim.look_rotation(dir, math.Vec3.Y))
+    w.set_scale(e, math.Vec3.splat(size))
+}

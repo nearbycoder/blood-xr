@@ -1,0 +1,490 @@
+/// Whole nights, played with frames made up as a page or a headset would send them.
+namespace nightwatch
+
+struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32>, rng: bxr.anim.Rng, most_draws: u32 = 0, most_triangles: u32 = 0 }
+
+priv const X: f32 = 0.9
+priv const Y: f32 = 1.6
+priv const HZ: f32 = 72.0
+
+fn start(mode: u32, blend: u32, seed: u64 = 1) -> Sim {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.mode = mode
+    f.blend = blend
+    f.dt = 1.0 / HZ
+    f.head = bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.IDENTITY }
+    f.views[0].proj.x_axis.x = X
+    f.views[0].proj.y_axis.y = Y
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    Sim {
+        w, g, f, rng: bxr.anim.Rng.new(seed)
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn tick(mut s: Sim) {
+    s.f.time += s.f.dt
+    let f = s.f
+    s.w.rig.apply(mut f)
+    s.w.begin()
+    update(mut s.g, mut s.w, f)
+    s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+    if s.out[bxr.abi.OUT_DRAWS] > s.most_draws { s.most_draws = s.out[bxr.abi.OUT_DRAWS] }
+    if s.out[bxr.abi.OUT_TRIANGLES] > s.most_triangles { s.most_triangles = s.out[bxr.abi.OUT_TRIANGLES] }
+}
+
+fn run(mut s: Sim, seconds: f32) { for _ in 0..(seconds * HZ).to_u64() { tick(mut s) } }
+
+// ── A player with a mouse ──────────────────────────────────────────────────────────────────────
+
+/// What a player would go for: a lantern that is out, then whatever is worth most, then a bat.
+fn choice(g: Game) -> Option<Foe> {
+    let best: Option<Foe> = .None
+    let least = std.f32.INFINITY
+    for foe in g.creatures.foes {
+        let far = foe.pos.distance(g.eye)
+        let cost = match foe.kind {
+            .Lantern => if g.lanterns.all[foe.group].lit { continue } else { 5.0 }
+            .Diver => 2.0 + far
+            .Seal => 6.0 + far
+            .Bat => 8.0 + far
+            .Cloak => continue
+        }
+        // Off the page, or behind something.
+        let l = foe.pos.sub(g.eye)
+        if l.z > -1.0 || (l.x / l.z).abs() * X > 0.95 || (l.y / l.z).abs() * Y > 0.9 { continue }
+        if cost < least { least = cost; best = .Some(foe) }
+    }
+    best
+}
+
+fn cursor(mut s: Sim, x: f32, y: f32, down: bool) {
+    s.f.desktop.cursor = math.Vec2.new(x, y)
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = 3
+    s.f.hands[1].trigger = if down { 1.0 } else { 0.0 }
+    s.f.hands[1].buttons = if down { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+/// One shot with a mouse: press on it, pull down for `pull` seconds while following it, let go, and
+/// rest. `shake` is how far off the pointer is, in half heights of the page.
+fn shoot(mut s: Sim, pull: f32, rest: f32, shake: f32) {
+    let off = math.Vec2.new(s.rng.range(-shake, shake), s.rng.range(-shake, shake))
+    let n = (pull * HZ).to_u64()
+    let at = math.Vec2.ZERO
+    for i in 0..n {
+        if choice(s.g) is .Some(foe) {
+            let l = foe.pos.sub(s.g.eye)
+            at = math.Vec2.new(l.x / -l.z * X, l.y / -l.z * Y)
+        }
+        let down = 0.42 * std.f32.min(i.to_f32() / n.to_f32() * 1.25, 1.0)
+        cursor(mut s, at.x + off.x, std.f32.max(at.y + off.y - down, -1.0), true)
+        tick(mut s)
+    }
+    cursor(mut s, at.x + off.x, at.y + off.y - 0.42, false)
+    run(mut s, rest)
+}
+
+/// Plays until the night is over. Returns the seconds it took.
+fn play(mut s: Sim, pull: f32, rest: f32, shake: f32) -> f32 {
+    let t0 = s.f.time
+    while s.g.night.phase == .Night && s.f.time - t0 < 240.0 { shoot(mut s, pull, rest, shake) }
+    s.f.time - t0
+}
+
+fn light_first(mut s: Sim) {
+    run(mut s, 1.5)
+    shoot(mut s, 0.5, 0.8, 0.0)
+}
+
+// ── A player in a headset ──────────────────────────────────────────────────────────────────────
+
+fn put_joint(mut s: Sim, hand: u64, joint: u64, at: math.Vec3) {
+    let k = (hand * bxr.abi.JOINT_COUNT + joint) * bxr.abi.JOINT_STRIDE
+    s.f.joint_words[k] = at.x
+    s.f.joint_words[k + 1] = at.y
+    s.f.joint_words[k + 2] = at.z
+    s.f.joint_words[k + 6] = 1.0
+    s.f.joint_words[k + 7] = 0.008
+}
+
+/// A bare hand whose thumb and index tip are at `at`, touching if `pinch`.
+fn bare_hand(mut s: Sim, hand: u64, at: math.Vec3, pinch: bool) {
+    s.f.hands[hand].kind = bxr.abi.HAND_TRACKED_HAND
+    s.f.hands[hand].tracked = 7
+    let wrist = at.add(math.Vec3.new(0.02, 0.0, 0.185))
+    s.f.hands[hand].grip = bxr.input.Pose { pos: wrist, rot: math.Quat.IDENTITY }
+    s.f.hands[hand].aim = bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY }
+    put_joint(mut s, hand, 0, wrist)
+    for i in 0..4u64 {
+        let zs: [f32; 5] = [-0.03, -0.095, -0.14, -0.165, -0.185]
+        for k in 0..5u64 { put_joint(mut s, hand, 5 + i * 5 + k, wrist.add(math.Vec3.new(-0.02 + i.to_f32() * 0.02, 0.0, zs[k]))) }
+    }
+    let base = wrist.add(math.Vec3.new(-0.03, -0.01, -0.02))
+    let end = at.add(if pinch { math.Vec3.new(0.0, -0.008, 0.0) } else { math.Vec3.new(-0.06, 0.0, 0.06) })
+    for k in 0..4u64 { put_joint(mut s, hand, 1 + k, base.lerp(end, k.to_f32() / 3.0)) }
+}
+
+fn controller(mut s: Sim, hand: u64, at: math.Vec3, rot: math.Quat, trigger: bool) {
+    s.f.hands[hand].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[hand].tracked = 3
+    s.f.hands[hand].aim = bxr.input.Pose { pos: at, rot }
+    s.f.hands[hand].grip = s.f.hands[hand].aim
+    s.f.hands[hand].trigger = if trigger { 1.0 } else { 0.0 }
+    s.f.hands[hand].buttons = if trigger { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+/// The way from the bow that an arrow at full draw needs to meet what the player would go for.
+fn wanted(s: Sim, bow: math.Vec3) -> math.Vec3 {
+    if choice(s.g) is .Some(foe) { return solve(bow, foe.pos, foe.vel, speed_at(1.0, s.g.stage)).normalize_or_zero() }
+    math.Vec3.new(0.0, 0.1, -1.0).normalize_or_zero()
+}
+
+/// One shot with two hands: reach for the string, pull it back over half a second, let go.
+fn draw_and_loose(mut s: Sim, bare: bool) {
+    let bow = s.f.head.pos.add(math.Vec3.new(-0.06, -0.12, -0.52))
+    let world = s.w.rig.point_to_world(bow)
+    let palm = if bare { bow.add(math.Vec3.new(0.02, 0.0, 0.185)) } else { bow }
+    for i in 0..64u64 {
+        let way = wanted(s, world)
+        let far = 0.21 + 0.42 * std.f32.clamp((i.to_f32() - 14.0) / 34.0, 0.0, 1.0)
+        let hand = s.g.bow.pos.sub(way.scale(far))
+        let hold = i > 4 && i < 58
+        let level = s.w.rig.point_to_room(hand)
+        if bare {
+            bare_hand(mut s, 0, palm, false)
+            bare_hand(mut s, 1, level, hold)
+        } else {
+            controller(mut s, 0, bow, math.Quat.IDENTITY, false)
+            controller(mut s, 1, level, math.Quat.IDENTITY, hold)
+        }
+        tick(mut s)
+    }
+}
+
+/// A plane standing upright and facing the player.
+fn put_wall(mut s: Sim, i: u64, pos: math.Vec3, turn: f32, half: math.Vec2) {
+    let q = math.Quat.from_rotation_y(turn).mul(math.Quat.from_rotation_x(std.f32.HALF_PI))
+    let k = i * bxr.abi.PLANE_STRIDE
+    let words: [f32; 11] = [pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w, half.x, half.y, 0.0, (i + 1).to_f32()]
+    for n in 0..11u64 { s.f.plane_words[k + n] = words[n] }
+    if s.f.plane_count <= i { s.f.plane_count = i + 1 }
+}
+
+// ── The night ──────────────────────────────────────────────────────────────────────────────────
+
+test "a shot at the middle lantern begins the night and lights them all" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 1.5)
+    assert s.g.night.phase == .Waiting
+    assert s.g.lanterns.lit() == 0
+    shoot(mut s, 0.5, 3.0, 0.0)
+    assert s.g.night.phase == .Night
+    assert s.g.lanterns.lit() == LANTERNS
+}
+
+test "a careful player with a mouse holds the castle, and the best score is kept" (seed: u64) {
+    let s = start(bxr.abi.MODE_FLAT, 0, seed)
+    light_first(mut s)
+    let took = play(mut s, 0.5, 0.7, 0.06)
+    assert s.g.night.phase == .Dawn
+    assert took > 170.0 && took < 190.0
+    assert s.g.lanterns.lit() >= 3
+    assert s.g.night.score > 2000
+    assert s.g.night.best == s.g.night.score
+    // A night fits the budget.
+    assert s.most_draws < 150
+    assert s.most_triangles < 200000
+    // The castle waits for another night, and the best stays.
+    run(mut s, 10.0)
+    assert s.g.night.phase == .Waiting
+    let best = s.g.night.best
+    shoot(mut s, 0.5, 1.0, 0.0)
+    assert s.g.night.phase == .Night
+    assert s.g.night.score < 100
+    assert s.g.night.best == best
+}
+
+test "a player who does nothing loses, but not at once" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    let t: f32 = 0.0
+    while s.g.night.phase == .Night && t < 200.0 { run(mut s, 0.5); t += 0.5 }
+    assert s.g.night.phase == .Dark
+    assert t > 35.0 && t < 110.0
+    assert s.g.lanterns.lit() == 0
+}
+
+test "a slow and shaky hand still gets a good part of the night" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    let took = play(mut s, 1.0, 4.5, 0.25)
+    assert took > 50.0
+    assert s.g.night.score > 0
+}
+
+test "relighting one lantern in time saves the night" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    run(mut s, 3.0)
+    for i in 0..LANTERNS { s.g.put_out(mut s.w, i, math.Vec3.ZERO) }
+    run(mut s, 2.0)
+    assert s.g.night.dark_for > 1.5
+    shoot(mut s, 0.5, 1.0, 0.0)
+    assert s.g.lanterns.lit() == 1
+    assert s.g.night.dark_for == 0.0
+    assert s.g.night.phase == .Night
+}
+
+test "nothing comes near the face, and everything comes from the front" (seed: u64) {
+    let s = start(bxr.abi.MODE_VR, 0, seed)
+    controller(mut s, 0, math.Vec3.new(-0.2, 1.3, -0.4), math.Quat.IDENTITY, false)
+    for _ in 0..seed + 1 { tick(mut s) }
+    s.g.kindle(mut s.w, MIDDLE, 1.0)
+    s.g.begin(mut s.w)
+    let closest: f32 = 100.0
+    let widest: f32 = 0.0
+    for n in 0..(NIGHT * HZ).to_u64() {
+        // The lanterns never go out for long, so everything in the script gets its turn.
+        if n % 200 == 0 { for i in 0..LANTERNS { s.g.lanterns.all[i].kindle() } }
+        // Lean and step about.
+        s.f.head.pos = math.Vec3.new(0.35 * std.f32.sin(s.f.time * 0.4), 1.6, 0.3 * std.f32.cos(s.f.time * 0.3))
+        tick(mut s)
+        for foe in s.g.creatures.foes {
+            if foe.kind == .Lantern { continue }
+            let to = foe.pos.sub(s.g.eye)
+            if to.length() < closest { closest = to.length() }
+            let turn = std.f32.atan2(to.x.abs(), -to.z)
+            if turn > widest { widest = turn }
+        }
+    }
+    assert closest > 1.0
+    assert widest < 1.33
+    for k in 0..ENTRIES {
+        let p = s.g.stage.entry(k)
+        assert std.f32.atan2(p.x.abs(), -p.z) < 1.222
+    }
+}
+
+test "the Count only falls when his three stones are broken" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    s.g.night.skip_to(74.5)
+    run(mut s, 13.0)
+    assert s.g.creatures.count.doing == .Gliding
+    let c = s.g.creatures.count
+    // Arrows in his cloak stay there and do nothing.
+    s.g.arrows.loose(c.heart(s.g.stage).add(math.Vec3.new(0.0, 0.0, 4.0)), math.Vec3.new(0.0, 0.5, -30.0), false, false)
+    run(mut s, 0.4)
+    assert s.g.creatures.count.left() == 3
+    let stuck = false
+    for a in s.g.arrows.all { if a.on && !a.flying && a.host == .Cloak { stuck = true } }
+    assert stuck
+    for i in 0..SEALS {
+        assert s.g.creatures.count.doing != .Away
+        let at = s.g.creatures.count.seal_at[i]
+        s.g.arrows.loose(at.add(math.Vec3.new(0.0, 0.0, 1.2)), math.Vec3.new(0.0, 0.0, -60.0), false, false)
+        run(mut s, 0.1)
+        assert s.g.creatures.count.left() == 2 - i
+    }
+    assert s.g.creatures.count.doing == .Away
+    assert s.g.night.score >= COUNT
+}
+
+test "six hits in a row light an arrow, and it bursts among them" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    for _ in 0..EMBER_AT { s.g.award(mut s.w, BAT, math.Vec3.new(0.0, 2.0, -8.0), false) }
+    assert s.g.night.ember
+    assert s.g.night.multiplier() == 2
+    let k: u64 = 0
+    let t: f32 = 0.0
+    while s.g.creatures.swarms[k].doing != .Coming && t < 6.0 { run(mut s, 0.2); t += 0.2; k = (k + 1) % SWARMS }
+    run(mut s, 2.0)
+    let before = s.g.creatures.swarms[k].left
+    assert before > 5
+    let at = s.g.creatures.swarms[k].center
+    s.g.arrows.loose(at.add(math.Vec3.new(0.0, 0.0, 6.0)), math.Vec3.new(0.0, 0.0, -44.0), true, false)
+    run(mut s, 0.5)
+    assert s.g.creatures.swarms[k].left + 2 < before
+}
+
+test "an arrow that hits nothing ends the streak" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    light_first(mut s)
+    s.g.night.streak = 9
+    s.g.arrows.loose(math.Vec3.new(0.0, 1.6, -1.0), math.Vec3.new(0.0, -4.0, -30.0), false, false)
+    run(mut s, 3.0)
+    assert s.g.night.streak == 0
+}
+
+test "an agent can begin, send, set the hour, and carry a night over" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.5)
+    assert tool(mut s.g, mut s.w, "send", "{\"what\":\"diver\"}").contains("begin")
+    let _ = tool(mut s.g, mut s.w, "begin", "{}")
+    assert s.g.night.phase == .Night
+    assert tool(mut s.g, mut s.w, "send", "{\"what\":\"diver\",\"from\":\"left\"}") == "On its way."
+    assert tool(mut s.g, mut s.w, "send", "{\"what\":\"ghost\"}").contains("swarm")
+    let _ = tool(mut s.g, mut s.w, "hour", "{\"share\":0.5}")
+    assert (s.g.night.time - NIGHT * 0.5).abs() < 0.1
+    run(mut s, 3.0)
+    s.g.night.score = 340
+    s.g.lanterns.all[0].douse()
+    let kept = tool(mut s.g, mut s.w, "@save", "{}")
+    let time = s.g.night.time
+    let b = start(bxr.abi.MODE_FLAT, 0)
+    let _ = tool(mut b.g, mut b.w, "@load", kept)
+    run(mut b, 0.1)
+    assert b.g.night.phase == .Night
+    assert b.g.night.score == 340
+    assert (b.g.night.time - time).abs() < 0.3
+    assert b.g.lanterns.lit() == s.g.lanterns.lit()
+    assert !b.g.lanterns.all[0].lit
+}
+
+// ── The bow ────────────────────────────────────────────────────────────────────────────────────
+
+test "an arrow meets something that moves, however far" (seed: u64) {
+    let r = bxr.anim.Rng.new(seed)
+    for _ in 0..200u64 {
+        let from = math.Vec3.new(0.0, 1.5, 0.0)
+        let to = math.Vec3.new(r.range(-9.0, 9.0), r.range(-2.0, 9.0), r.range(-26.0, -3.0))
+        let moving = math.Vec3.new(r.range(-7.0, 7.0), r.range(-4.0, 4.0), r.range(-5.0, 5.0))
+        let vel = solve(from, to, moving, r.range(30.0, 44.0))
+        let best: f32 = 100.0
+        for i in 0..900u64 {
+            let t = i.to_f32() / 600.0
+            let d = arc(from, vel, t).distance(to.add(moving.scale(t)))
+            if d < best { best = d }
+        }
+        assert best < 0.12
+    }
+}
+
+test "a sweep never misses what lay in the arrow's way" (seed: u64) {
+    let r = bxr.anim.Rng.new(seed)
+    let some: u64 = 0
+    for _ in 0..400u64 {
+        let a = math.Vec3.new(r.range(-1.0, 1.0), r.range(-1.0, 1.0), r.range(0.5, 1.5))
+        let b = math.Vec3.new(r.range(-1.0, 1.0), r.range(-1.0, 1.0), r.range(-1.5, -0.5))
+        let was = math.Vec3.new(r.range(-0.6, 0.6), r.range(-0.6, 0.6), r.range(-0.4, 0.4))
+        let pos = was.add(math.Vec3.new(r.range(-0.3, 0.3), r.range(-0.3, 0.3), r.range(-0.3, 0.3)))
+        let least: f32 = 10.0
+        for i in 0..=500u64 {
+            let t = i.to_f32() / 500.0
+            least = std.f32.min(least, a.lerp(b, t).distance(was.lerp(pos, t)))
+        }
+        if sweep(a, b, was, pos, 0.3) is .Some(t) {
+            some += 1
+            let gap = a.lerp(b, t).distance(was.lerp(pos, t))
+            assert gap < 0.31
+            // It is the first touch, unless they began in touch.
+            assert t == 0.0 || gap > 0.29
+        } else { assert least > 0.299 }
+    }
+    assert some > 20
+}
+
+test "both hands draw the bow, with controllers" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    controller(mut s, 0, math.Vec3.new(-0.06, 1.48, -0.52), math.Quat.IDENTITY, false)
+    controller(mut s, 1, math.Vec3.new(0.2, 1.2, -0.2), math.Quat.IDENTITY, false)
+    run(mut s, 1.5)
+    assert s.g.bow.hold == .Two
+    for _ in 0..3u64 { if s.g.night.phase == .Waiting { draw_and_loose(mut s, false) }; run(mut s, 0.5) }
+    assert s.g.night.phase == .Night
+    for _ in 0..40u64 { draw_and_loose(mut s, false) }
+    assert s.g.night.score > 200
+}
+
+test "both hands draw the bow, bare" {
+    let s = start(bxr.abi.MODE_VR, 0)
+    bare_hand(mut s, 0, math.Vec3.new(-0.06, 1.48, -0.52), false)
+    bare_hand(mut s, 1, math.Vec3.new(0.2, 1.2, -0.2), false)
+    run(mut s, 1.5)
+    assert s.g.bow.hold == .Two
+    for _ in 0..4u64 { if s.g.night.phase == .Waiting { draw_and_loose(mut s, true) }; run(mut s, 0.5) }
+    assert s.g.night.phase == .Night
+    for _ in 0..40u64 { draw_and_loose(mut s, true) }
+    assert s.g.night.score > 200
+}
+
+test "a small pull puts the arrow back" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 1.0)
+    cursor(mut s, 0.0, 0.2, true)
+    run(mut s, 0.05)
+    cursor(mut s, 0.0, 0.2, false)
+    run(mut s, 0.3)
+    for a in s.g.arrows.all { assert !a.on }
+}
+
+// ── A real room ────────────────────────────────────────────────────────────────────────────────
+
+test "in a room the bats come through the walls that are there" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
+    put_wall(mut s, 0, math.Vec3.new(0.0, 1.3, -2.4), 0.0, math.Vec2.new(2.4, 1.3))
+    put_wall(mut s, 1, math.Vec3.new(-2.2, 1.3, 0.0), std.f32.HALF_PI, math.Vec2.new(2.4, 1.3))
+    put_wall(mut s, 2, math.Vec3.new(2.2, 1.3, 0.0), -std.f32.HALF_PI, math.Vec2.new(2.4, 1.3))
+    controller(mut s, 0, math.Vec3.new(-0.06, 1.48, -0.52), math.Quat.IDENTITY, false)
+    controller(mut s, 1, math.Vec3.new(0.2, 1.2, -0.2), math.Quat.IDENTITY, false)
+    run(mut s, 1.5)
+    for p in s.g.stage.portals { assert p.on_wall }
+    // An arrow at the bare wall stops there; one into a portal goes on.
+    let from = math.Vec3.new(1.2, 0.6, -1.0)
+    assert s.g.stage.wall_between(s.f, from, from.add(math.Vec3.new(0.0, 0.0, -3.0))) < 1.0
+    let door = s.g.stage.portals[1]
+    assert s.g.stage.wall_between(s.f, door.pos.add(door.normal), door.pos.sub(door.normal)) > 1.0
+    // Behind the wall, a bat is only seen through the opening.
+    let behind = door.pos.sub(door.normal.scale(0.5))
+    assert s.g.stage.sees(s.g.eye, behind, 1)
+    assert !s.g.stage.sees(s.g.eye, behind.add(math.Vec3.X.scale(1.4)), 1)
+    for _ in 0..3u64 { if s.g.night.phase == .Waiting { draw_and_loose(mut s, false) }; run(mut s, 0.5) }
+    assert s.g.night.phase == .Night
+    for _ in 0..40u64 { draw_and_loose(mut s, false) }
+    assert s.g.night.score > 100
+}
+
+test "on clear lenses the night stays in the middle of the view" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ADDITIVE)
+    controller(mut s, 0, math.Vec3.new(-0.06, 1.48, -0.52), math.Quat.IDENTITY, false)
+    run(mut s, 0.5)
+    for l in s.g.lanterns.all { assert std.f32.atan2(l.at.x.abs(), -l.at.z) < 0.611 }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────────────────────────────
+
+test "no warm frame allocates, on a page" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    // Saving a new best makes a string. No other frame may.
+    s.g.night.best = 999999
+    light_first(mut s)
+    let _ = play(mut s, 0.5, 0.7, 0.06)
+    run(mut s, 10.0)
+    let before = std.perf.heap_allocs()
+    light_first(mut s)
+    let _ = play(mut s, 0.5, 0.7, 0.06)
+    run(mut s, 10.0)
+    assert std.perf.heap_allocs() == before
+}
+
+test "no warm frame allocates, in a room with bare hands" {
+    let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
+    s.g.night.best = 999999
+    put_wall(mut s, 0, math.Vec3.new(0.0, 1.3, -2.4), 0.0, math.Vec2.new(2.4, 1.3))
+    let before: u64 = 0
+    for round in 0..3u64 {
+        if round == 1 { before = std.perf.heap_allocs() }
+        if round != 1 { s.g.kindle(mut s.w, MIDDLE, 1.0); s.g.begin(mut s.w); s.g.night.skip_to(70.0) }
+        for _ in 0..30u64 { draw_and_loose(mut s, true) }
+    }
+    assert std.perf.heap_allocs() == before
+}
