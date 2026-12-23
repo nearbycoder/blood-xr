@@ -66,10 +66,10 @@ override TWO_SIDED: bool = false;
 override TEXTURED: bool = false;
 override TUBE: bool = false;
 override CUT: bool = false;
+override ROUND: bool = false;
 // SHADE_MADE is LIT with more to it, and draws one of these patterns.
 override MADE: bool = false;
 override PATTERN: u32 = 0;
-override ROUND: bool = false;
 
 const UNLIT = 0u;
 const LIT = 1u;

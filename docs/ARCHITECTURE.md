@@ -79,6 +79,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
+| `engine/model` | `bxr.model` | Detailed objects from a description in JSON, made a little each frame: [MODELS.md](MODELS.md) |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |

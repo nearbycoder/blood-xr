@@ -26,12 +26,12 @@ export const KEY_TUBE = 512;
 export const KEY_MORPH = 1024;
 /** Leaves out what is past a plane, see `MATF_CUT`. */
 export const KEY_CUT = 2048;
+/** Rounds edges by a radius in metres, see `MATF_ROUND`. */
+export const KEY_ROUND = 65536;
 /** `SHADE_MADE`, which is `SHADE_LIT` with more to it, and above this bit the pattern it draws. */
 export const KEY_MADE = 1 << 19;
 export const PATTERN_SHIFT = 20;
 export const PATTERNS = 31;
-/** Rounds edges by a radius in metres, see `MATF_ROUND`. */
-export const KEY_ROUND = 65536;
 
 /** Uniform block binding points. */
 export const BLOCK_VIEWS = 0;
@@ -759,8 +759,8 @@ export function programSource(key) {
   if (on(KEY_DISSOLVE)) defines.push('#define DISSOLVE');
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
-  if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
   if (on(KEY_ROUND)) defines.push('#define ROUND');
+  if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
   const top = [...head, ...defines].join('\n');
   const views = multiview
     ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'

@@ -519,7 +519,7 @@ class GPURenderer {
         module,
         entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
         buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { MADE: +made, ROUND: +((key & ROUND) !== 0) }) },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { ROUND: +((key & ROUND) !== 0), MADE: +made }) },
       },
       fragment: {
         module,
@@ -972,12 +972,12 @@ class Timer {
 const FLAGS = 127;
 const TEXTURED = 1 << 10;
 const HIGH_SHIFT = 12;
+/** Edges rounded in metres. The bits below hold the rest of a shade. */
+const ROUND = 1 << 16;
 // SHADE_MADE, and above it the pattern it draws.
 const MADE = 1 << 19;
 const PATTERN_SHIFT = 20;
 const PATTERNS = 31;
-/** Edges rounded in metres. The bits below hold the rest of a shade. */
-const ROUND = 1 << 16;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
 function pipelineKey(shade, flags, textured, pattern = 0) {

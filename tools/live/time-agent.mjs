@@ -1,6 +1,7 @@
 // How long a person waits for their agent: node tools/live/time-agent.mjs [--agent claude] [--model sonnet] [--effort low] [--only hat]
 //
 // Or in another world, with your own words: --experience atrium --say "Make this wall blue." [--at 640,300]
+// With --shots folder there is a picture after each change, and with --keep folder what was asked of the world.
 //
 // Opens demos/hello in Chrome, says a few ordinary things to the real agent app, and prints when the
 // world changed, when the answer began, and when the turn was over. It uses the person's own plan,
@@ -22,7 +23,7 @@ const SAID = [
   ['code', CUBE, 'Make all the cubes bob up and down.'],
 ];
 
-const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' }, experience: { type: 'string', default: 'hello' }, say: { type: 'string', multiple: true }, at: { type: 'string', default: '640,360' } } });
+const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' }, keep: { type: 'string' }, experience: { type: 'string', default: 'hello' }, say: { type: 'string', multiple: true }, at: { type: 'string', default: '640,360' } } });
 const said = o.say ? o.say.map((words, i) => [`said-${i + 1}`, o.at.split(',').map(Number), words]) : SAID;
 const repo = copyRepo(), home = mkdtempSync(join(tmpdir(), 'bxr-time-'));
 const { Bridge } = await import(join(repo.dir, 'tools/live/bridge.mjs'));
@@ -47,7 +48,7 @@ try {
     if (!row) return reply;
     if (method === 'say') row.answer ??= since();
     const ops = [].concat(params?.request ?? []).map((r) => r.op);
-    if (method === 'reload' || ops.some((op) => ['model', 'set', 'spawn', 'despawn', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) row.changed ??= since(); else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
+    if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'model', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) { row.changed ??= since(); row.last = since(); row.steps.push(row.last.toFixed(1)); if (o.keep) writeFileSync(join(o.keep, `${row.key}-${row.steps.length}.json`), JSON.stringify({ at: row.last, request: params.request, reply: reply?.reply }, null, 1)); if (o.shots) await page.screenshot({ path: join(o.shots, `time-${row.key}-${row.steps.length}.png`) }); } else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
     return reply;
   };
   const { tell } = bridge;
@@ -61,7 +62,7 @@ try {
   for (const [key, [x, y], words] of chosen) {
     await page.mouse.move(x, y);
     await page.waitForTimeout(300);
-    row = { did: [], failed: [] };
+    row = { key, did: [], failed: [], steps: [] };
     const over = new Promise((done) => { const f = (state) => { if (['ready', 'failed'].includes(state.state)) { host.off('state', f); done(); } }; host.on('state', f); });
     const reply = page.evaluate((w) => new Promise((done) => { app.live.addEventListener('reply', (e) => done(e.detail.text), { once: true }); app.live.say(w); }), words);
     from = performance.now();
@@ -69,7 +70,7 @@ try {
     await over;
     const took = [row.changed, row.answer, since()];
     took.forEach((v, i) => { total[i] += v ?? 0; });
-    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
+    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.steps.length > 1 ? ` changed at ${row.steps.join(', ')}` : ''}${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
     if (o.shots) {
       await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
       const { image } = await page.evaluate(() => app.live.screenshot(1600));
