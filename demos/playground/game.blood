@@ -29,6 +29,10 @@ pub struct Game {
     pub loco: bxr.interact.Locomotion
     pub dust: Dust
     pub track: Track
+    pub contest: Contest
+    pub blaster: Blaster
+    chute: Chute
+    figure: Figure
     hands: Hands
     menu: Menu
     hud: Hud
@@ -37,6 +41,7 @@ pub struct Game {
     undo: Undo = Undo {}
     newest: u32 = 0
     changed_at: f32 = 0.0
+    draft: Draft = Draft {}
     /// When what is there was last kept on the device.
     kept_at: f32 = 0.0
     clock: f32 = 0.0
@@ -52,12 +57,14 @@ pub struct Game {
 }
 
 pub fn setup(mut w: bxr.World) -> Game {
-    let land = Land.new(mut w)
+    let puff = w.load_texture(PUFF)
+    let grit = w.load_texture(GRIT)
+    let land = Land.new(mut w, puff, grit)
     let yard = bxr.craft.Yard.new(mut w)
     let _ = yard.phys.add(bxr.phys.Body { shape: .Plane, kind: .Static, friction: 0.9 })
     add_hopper(mut w, mut yard.kit)
-    let track = Track.new(mut w)
-    let dust = Dust.new(mut w, w.load_texture(PUFF))
+    let track = Track.new(mut w, yard.kit.melt, grit)
+    let dust = Dust.new(mut w, puff)
     let look = bxr.interact.Look.new(mut w)
     let skin = w.material(bxr.Material { color: math.Vec3.new(0.60, 0.52, 0.42), roughness: 0.55 })
     let hands = Hands.new(mut w, look, skin)
@@ -68,7 +75,11 @@ pub fn setup(mut w: bxr.World) -> Game {
     let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let menu = Menu.new(mut w, kit)
     let hud = Hud.new(mut w, kit)
-    Game { yard, land, loco, dust, track, hands, menu, hud, noise, eye: bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY } }
+    let contest = Contest.new(mut w, kit)
+    let blaster = Blaster.new(mut w)
+    let chute = Chute.new(mut w)
+    let figure = Figure.new(mut w)
+    Game { contest, blaster, chute, figure, yard, land, loco, dust, track, hands, menu, hud, noise, eye: bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY } }
 }
 
 /// Water stands over the whole plain, or nowhere.
@@ -98,6 +109,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); let _ = g.obey(mut w, order) } }
 
     // Everything is drawn from the last step, because that is what the room is standing on.
+    g.settle_draft(dt)
     g.yard.show(mut w, dt)
     g.hands.draw(mut w, g.tracker, f)
 
@@ -122,7 +134,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         for h in 0..2u64 { g.carries[h] = .None }
         if g.yard.find(id) is .Some(i) {
             let c = g.ride.read(g.tracker, f, g.yard.things[i].plan.drive)
-            if g.hands.busy[1] { c.triggers.y = 0.0; c.a = 0.0 }
+            if g.hands.busy[1] || (flat && g.armed()) { c.triggers.y = 0.0; c.a = 0.0 }
             if g.hands.busy[0] { c.triggers.x = 0.0 }
             g.yard.things[i].controls = c
             g.watch_turtle(mut w, i, dt)
@@ -140,6 +152,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.stand_on(mut w, f, dt)
     }
 
+    g.use_blaster(mut w, actors, f, dt)
+    g.chute.hang(mut w, g.ride, f.head.pos)
+    g.run_race(mut w, f, dt)
     g.yard.step(mut w, dt, bxr.craft.Person { head: f.head.pos, hands: [actors[0].tip, actors[1].tip] })
     g.show_cues(mut w, dt)
     g.time_lap(mut w, dt)
@@ -147,12 +162,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if !sliding || g.ride.wants_dark() { g.loco.shade.step(mut w, f.head, if flat { 0.0 } else { g.ride.narrow }, g.ride.wants_dark(), f.dt) }
     if g.ride.sit(mut g.yard, f, g.loco.shade.dark()) { w.sound(bxr.abi.SND_GRAB, f.head.pos, 0.5, 0.7); if g.menu.open { g.menu.toggle(mut w, f.head, false, false) } }
     g.ride.carry(mut w, mut g.yard, f)
+    g.figure.sit(mut w, g.ride, g.yard)
 
     g.land.step(mut w, f)
+    if g.land.hour == g.land.goal { g.track.throw_shade(mut w, w.env.sun_dir) }
     let light = w.env.sun_color.scale(0.22).add(w.env.sky_horizon.scale(0.8)).add(math.Vec3.splat(0.06))
     g.dust.step(mut w, f.head.pos, light, g.yard.wind, dt)
     g.noise.step(mut w, g.yard, f.head.pos, dt)
-    g.hud.step(mut w, g.yard, g.ride, g.track, f)
+    g.hud.step(mut w, g.yard, g.ride, g.track, g.contest, f)
 
     // Kept a little after the last change, once.
     if g.changed_at > g.kept_at && g.clock > g.changed_at + 1.5 { g.kept_at = g.clock; w.save(SHELF, g.kept(false)) }
@@ -196,7 +213,10 @@ fn Game.use_menu(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2],
     if !g.menu.open { g.hands.busy = [false; 2]; g.hands.rest(mut w); return }
     if g.hands.use_panel(mut w, mut g.menu.panel, actors, f.head.pos) is .Some(e) {
         let said = match g.menu.wish(e) {
-            .Build(which) => if WARES[which.to_u64()] == "Track" { g.obey(mut w, "track {\"shape\":\"oval\",\"car\":\"comet hopper\"}") } else { g.obey(mut w, "build {\"from\":\"${WARES[which.to_u64()]}\"}") }
+            .Race => g.obey(mut w, "track {\"race\":true}")
+            .Blaster => g.obey(mut w, "world {\"blaster\":${!g.blaster.on}}")
+            .Oval => g.obey(mut w, "track {\"shape\":\"oval\",\"car\":\"comet hopper\"}")
+            .Build(which) => g.obey(mut w, "build {\"from\":\"${WARES[which.to_u64()]}\"}")
             .Undo => g.obey(mut w, "world {\"undo\":1}")
             .Clear => g.obey(mut w, "world {\"remove\":\"all\"}")
             .Out => { g.ride.leave(mut w, mut g.yard, f.head); "" }
@@ -251,6 +271,8 @@ priv fn Game.carry_things(mut g: Game, mut w: bxr.World, actors: [bxr.interact.A
         let a = actors[h]
         if g.carries[h] is .Some(c) { g.keep_carrying(mut w, h, c, a, f); continue }
         if !a.active || g.hands.busy[h] || g.loco.busy[h] { continue }
+        // With a blaster in that hand the trigger is for firing.
+        if h == 1 && g.blaster.on { a.select = bxr.interact.Button {} }
         if a.select.held { if g.yard.aim(w, a.aim.pos, a.aim.forward(), 60.0) is .Some(hit) { g.yard.things[hit.0].touched[hit.1] = 1.0 } }
         if !a.select.down && !a.grab.down { continue }
         let .Some(hit) = g.yard.aim(w, a.aim.pos, a.aim.forward(), 60.0) else { continue }

@@ -584,7 +584,12 @@ class GPURenderer {
   /** Keeps one array of pipelines by material, so drawing never looks one up by key. */
   #usePipelines(set) {
     for (let i = 0; i < this.materials.length; i++) {
-      set.byMaterial[i] = set.ready.get(this.materials[i]?.key) ?? null;
+      const key = this.materials[i]?.key;
+      if (key === undefined) { set.byMaterial[i] = null; continue; }
+      // Until its own is there, one without the pattern shows a surface that is being made plain,
+      // which is better than a car with no body.
+      const plain = key & ~(abi.MATF_TWO_SIDED << 3 | PATTERNS << PATTERN_SHIFT);
+      set.byMaterial[i] = set.ready.get(key) ?? (key & (MADE | abi.MATF_TWO_SIDED << 3) ? set.ready.get(plain) ?? set.ready.get(plain & ~MADE) : null) ?? null;
     }
     this.epoch++;
   }

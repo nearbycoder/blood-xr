@@ -11,6 +11,7 @@ import { createServer as createHttp } from 'node:http';
 import { createServer as createHttps } from 'node:https';
 import { createServer as createNet } from 'node:net';
 import { homedir } from 'node:os';
+import { Library } from './keep.mjs';
 import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BROWSER, MENU } from '../build.mjs';
@@ -59,6 +60,7 @@ export class Bridge extends EventEmitter {
     this.pairing = new Pairing(home, { forget });
     this.builder = new Builder(this.root);
     this.voice = new Voice(home);
+    this.library = new Library(home);
     this.browse = new BrowseService(this, home, browse);
     this.voice.speaker.on('news', (text) => this.emit('voice', text));
     this.voice.speaker.on('state', () => this.#voicesChanged());

@@ -36,14 +36,14 @@ const urls = await page.evaluate(() => {
     const a = soft(Math.max(0, Math.min(1, (1 - r) * 1.5))) * lump;
     return [255, 255, 255, 255 * Math.max(0, Math.min(1, a))];
   });
-  // Stones in tar, near white, to be tinted.
+  // Stones in tar, near white, to be tinted. Nothing in it is large, or the tiles would show from the air.
   const grit = paint(128, 0.55, (u, v) => {
-    const l = 0.72 + 0.34 * (noise(u, v, 64, 1) - 0.5) + 0.22 * (noise(u, v, 32, 2) - 0.5) + 0.3 * (noise(u, v, 4, 5) - 0.5);
+    const l = 0.72 + 0.34 * (noise(u, v, 64, 1) - 0.5) + 0.22 * (noise(u, v, 32, 2) - 0.5) + 0.12 * (noise(u, v, 13, 5) - 0.5);
     return [255 * l, 255 * l, 255 * l, 255];
   });
   // Blades and tufts.
   const turf = paint(128, 0.5, (u, v) => {
-    const l = 0.62 + 0.5 * (noise(u, v, 48, 7) - 0.5) + 0.5 * (noise(u, v, 12, 8) - 0.5) + 0.3 * (noise(u, v, 3, 9) - 0.5);
+    const l = 0.62 + 0.5 * (noise(u, v, 48, 7) - 0.5) + 0.5 * (noise(u, v, 12, 8) - 0.5);
     return [255 * l, 255 * Math.min(1, l * 1.03), 255 * l * 0.92, 255];
   });
   return { puff, grit, turf };
