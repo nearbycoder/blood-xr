@@ -1,0 +1,149 @@
+/// Easing, tweens and timelines. An experience stores these as plain values and steps them.
+namespace bxr.anim
+
+@derive(Copy, Eq)
+pub enum Ease {
+    Linear
+    InQuad, OutQuad, InOutQuad
+    InCubic, OutCubic, InOutCubic
+    InSine, OutSine, InOutSine
+    InExpo, OutExpo
+    /// Pulls back before it leaves, or overshoots as it arrives.
+    InBack, OutBack
+    OutElastic
+    OutBounce
+}
+
+/// Shapes progress `t`, clamped to 0..1. Every curve starts at 0 and ends at 1.
+pub fn ease(kind: Ease, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let u = 1.0 - t
+    match kind {
+        .Linear => t
+        .InQuad => t * t
+        .OutQuad => 1.0 - u * u
+        .InOutQuad => if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * u * u }
+        .InCubic => t * t * t
+        .OutCubic => 1.0 - u * u * u
+        .InOutCubic => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * u * u * u }
+        .InSine => 1.0 - std.f32.cos(t * std.f32.HALF_PI)
+        .OutSine => std.f32.sin(t * std.f32.HALF_PI)
+        .InOutSine => 0.5 - 0.5 * std.f32.cos(t * std.f32.PI)
+        // Shifted and scaled so that both ends are exact.
+        .InExpo => (std.f32.exp2(10.0 * t) - 1.0) / 1023.0
+        .OutExpo => 1.0 - (std.f32.exp2(10.0 * u) - 1.0) / 1023.0
+        .InBack => t * t * (2.70158 * t - 1.70158)
+        .OutBack => 1.0 - u * u * (2.70158 * u - 1.70158)
+        .OutElastic => 1.0 - std.f32.exp2(-10.0 * t) * std.f32.cos(t * std.f32.TAU / 0.3) * (1.0 - t * t)
+        .OutBounce => bounce(t)
+    }
+}
+
+/// Four parabolas, each lower than the last.
+priv fn bounce(t: f32) -> f32 {
+    if t < 1.0 / 2.75 { return arc(t, 0.0) }
+    if t < 2.0 / 2.75 { return arc(t - 1.5 / 2.75, 0.75) }
+    if t < 2.5 / 2.75 { return arc(t - 2.25 / 2.75, 0.9375) }
+    arc(t - 2.625 / 2.75, 0.984375)
+}
+
+priv fn arc(t: f32, floor: f32) -> f32 { 7.5625 * t * t + floor }
+
+// ── Tween ──────────────────────────────────────────────────────────────────────────────────────
+
+/// One value going from `from` to `to`. For anything else, tween 0 to 1 and use it to `lerp`.
+@derive(Copy)
+pub struct Tween {
+    pub from: f32 = 0.0
+    pub to: f32 = 1.0
+    pub seconds: f32 = 0.3
+    pub delay: f32 = 0.0
+    pub ease: Ease = .OutCubic
+    /// Seconds since it was started, including the delay.
+    pub time: f32 = 0.0
+}
+
+/// Advances and returns the new value.
+pub fn Tween.step(mut t: Tween, dt: f32) -> f32 {
+    t.time = std.f32.min(t.time + dt, t.delay + t.seconds)
+    t.value()
+}
+
+pub fn Tween.value(t: Tween) -> f32 {
+    if t.done() { return t.to }
+    std.f32.lerp(t.from, t.to, ease(t.ease, (t.time - t.delay) / t.seconds))
+}
+
+pub fn Tween.done(t: Tween) -> bool { t.time >= t.delay + t.seconds }
+
+/// Heads for a new target at once, from wherever the value is now.
+pub fn Tween.retarget(mut t: Tween, to: f32) {
+    t.from = t.value()
+    t.to = to
+    t.delay = 0.0
+    t.time = 0.0
+}
+
+// ── Timeline ───────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Clip { start: f32, seconds: f32, ease: Ease }
+
+/// Overlapping clips on one clock. Read each clip's progress and apply it to whatever it moves.
+pub struct Timeline {
+    pub looped: bool = false
+    priv clips: Vec<Clip> = []
+    priv length: f32 = 0.0
+    priv time: f32 = 0.0
+    /// Where the clock was before the last step, or below zero on the first one.
+    priv before: f32 = -1.0
+    priv running: bool = false
+    priv wrapped: bool = false
+}
+
+pub fn Timeline.new() -> Timeline { Timeline {} }
+
+/// Adds a clip after everything so far and returns its number.
+pub fn Timeline.then(mut t: Timeline, seconds: f32, ease: Ease) -> u64 {
+    let start = t.length
+    t.at(start, seconds, ease)
+}
+
+/// Adds a clip that starts at `start` seconds and returns its number.
+pub fn Timeline.at(mut t: Timeline, start: f32, seconds: f32, ease: Ease) -> u64 {
+    t.clips.push(Clip { start, seconds, ease })
+    t.length = std.f32.max(t.length, start + seconds)
+    t.clips.len() - 1
+}
+
+pub fn Timeline.step(mut t: Timeline, dt: f32) {
+    t.before = if t.running { t.time } else { -1.0 }
+    t.running = true
+    let next = t.time + dt
+    t.wrapped = t.looped && t.length > 0.0 && next >= t.length
+    t.time = if t.wrapped { std.f32.rem_euclid(next, t.length) } else { std.f32.min(next, t.length) }
+}
+
+/// Eased progress of a clip: 0 before it starts and 1 after it ends.
+pub fn Timeline.progress(t: Timeline, clip: u64) -> f32 {
+    let c = t.clips[clip]
+    if t.time >= c.start + c.seconds { return 1.0 }
+    ease(c.ease, (t.time - c.start) / c.seconds)
+}
+
+/// Whether the last step reached this clip's start. Use it to play a sound once.
+pub fn Timeline.started(t: Timeline, clip: u64) -> bool {
+    let at = t.clips[clip].start
+    if t.wrapped { return at > t.before || at <= t.time }
+    at > t.before && at <= t.time
+}
+
+pub fn Timeline.done(t: Timeline) -> bool { !t.looped && t.time >= t.length }
+
+pub fn Timeline.restart(mut t: Timeline) {
+    t.time = 0.0
+    t.before = -1.0
+    t.running = false
+    t.wrapped = false
+}

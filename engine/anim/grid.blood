@@ -1,0 +1,124 @@
+/// Points sorted into equal cells, so that finding neighbours reads only the cells around a
+/// point. Cells run along x first, which makes any stretch of one row a single range of `order`.
+namespace bxr.anim
+
+/// Most cells a grid makes. Cells grow rather than pass it, which keeps clearing them cheap.
+const MAX_CELLS: f32 = 32768.0
+
+pub struct Grid {
+    /// Point numbers, cell by cell.
+    pub order: Vec<u32> = []
+    /// Where each cell begins in `order`, with one extra entry for the end.
+    priv start: Vec<u32> = []
+    priv cell: Vec<u32> = []
+    priv origin: math.Vec3 = math.Vec3.ZERO
+    priv size: f32 = 1.0
+    priv nx: u64 = 0
+    priv ny: u64 = 0
+    priv nz: u64 = 0
+}
+
+pub fn Grid.new() -> Grid { Grid {} }
+
+/// Sorts `n` points into cells at least `size` metres wide. Points outside `lo`..`hi` go in the
+/// nearest edge cell and are still found. The arrays must hold `n` rounded up to 4.
+pub fn Grid.build(
+    mut g: Grid, lo: math.Vec3, hi: math.Vec3, size: f32, n: u64, x: [f32], y: [f32], z: [f32],
+) {
+    let span = hi.sub(lo).max(math.Vec3.splat(0.001))
+    let s = std.f32.max(size, 0.001)
+    while cells(span.x, s) * cells(span.y, s) * cells(span.z, s) > MAX_CELLS { s *= 1.1 }
+    g.origin = lo
+    g.size = s
+    g.nx = cells(span.x, s).to_u64()
+    g.ny = cells(span.y, s).to_u64()
+    g.nz = cells(span.z, s).to_u64()
+    let total = g.nx * g.ny * g.nz
+    fit(mut g.start, total + 1)
+    fit(mut g.cell, (n + 3) / 4 * 4)
+    fit(mut g.order, n)
+    g.assign(n, x, y, z)
+    g.sort(n, total)
+}
+
+priv fn cells(span: f32, size: f32) -> f32 { std.f32.clamp(std.f32.ceil(span / size), 1.0, 100000.0) }
+
+priv fn fit(mut v: Vec<u32>, n: u64) {
+    if v.len() > n { v.truncate(n) }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0) }
+}
+
+@overflow(wrap)
+priv fn Grid.assign(mut g: Grid, n: u64, x: [f32], y: [f32], z: [f32]) {
+    let inv = std.simd.f32x4.splat(1.0 / g.size)
+    let zero = std.simd.f32x4.splat(0.0)
+    let ox = std.simd.f32x4.splat(g.origin.x)
+    let oy = std.simd.f32x4.splat(g.origin.y)
+    let oz = std.simd.f32x4.splat(g.origin.z)
+    let nx = std.simd.f32x4.splat(g.nx.to_f32())
+    let ny = std.simd.f32x4.splat(g.ny.to_f32())
+    let ex = std.simd.f32x4.splat((g.nx - 1).to_f32())
+    let ey = std.simd.f32x4.splat((g.ny - 1).to_f32())
+    let ez = std.simd.f32x4.splat((g.nz - 1).to_f32())
+    let i: u64 = 0
+    while i < n {
+        let cx = lesser(greater((std.simd.f32x4.load_slice(x, i) - ox) * inv, zero), ex).to_i32().to_f32()
+        let cy = lesser(greater((std.simd.f32x4.load_slice(y, i) - oy) * inv, zero), ey).to_i32().to_f32()
+        let cz = lesser(greater((std.simd.f32x4.load_slice(z, i) - oz) * inv, zero), ez).to_i32().to_f32()
+        ((cz * ny + cy) * nx + cx).to_u32().store_slice(mut g.cell, i)
+        i += 4
+    }
+}
+
+@overflow(wrap)
+priv fn Grid.sort(mut g: Grid, n: u64, total: u64) {
+    std.slice.fill(mut g.start, 0)
+    for i in 0..n {
+        let c = g.cell[i].to_u64()
+        g.start[c] = g.start[c] + 1
+    }
+    let sum: u32 = 0
+    for c in 0..total + 1 {
+        sum += g.start[c]
+        g.start[c] = sum
+    }
+    // Filling each cell from its end leaves `start` at the beginnings and keeps point order.
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = g.cell[i].to_u64()
+        let at = g.start[c] - 1
+        g.start[c] = at
+        g.order[at.to_u64()] = i.to_u32()
+    }
+}
+
+/// Collects the points within `radius` of `p` into `out`. Pass the arrays the grid was built from.
+pub fn Grid.near(g: Grid, x: [f32], y: [f32], z: [f32], p: math.Vec3, radius: f32, mut out: Vec<u32>) {
+    out.clear()
+    if g.nx == 0 || !p.is_finite() || !(radius >= 0.0) { return }
+    let lo = p.sub(math.Vec3.splat(radius)).sub(g.origin).scale(1.0 / g.size)
+    let hi = p.add(math.Vec3.splat(radius)).sub(g.origin).scale(1.0 / g.size)
+    let x0 = clamp_cell(lo.x, g.nx)
+    let x1 = clamp_cell(hi.x, g.nx)
+    for cz in clamp_cell(lo.z, g.nz)..=clamp_cell(hi.z, g.nz) {
+        for cy in clamp_cell(lo.y, g.ny)..=clamp_cell(hi.y, g.ny) {
+            let row = (cz * g.ny + cy) * g.nx
+            for k in g.start[row + x0].to_u64()..g.start[row + x1 + 1].to_u64() {
+                let i = g.order[k]
+                let q = math.Vec3.new(x[i.to_u64()], y[i.to_u64()], z[i.to_u64()])
+                if q.distance_sq(p) <= radius * radius { out.push(i) }
+            }
+        }
+    }
+}
+
+priv fn clamp_cell(v: f32, n: u64) -> u64 { std.f32.clamp(v, 0.0, (n - 1).to_f32()).to_u64() }
+
+/// Skips the NaN rules of `std.simd.f32x4.min` and `max`, which made a flock step about 5% slower.
+@inline(always)
+priv fn lesser(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+
+@inline(always)
+priv fn greater(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }

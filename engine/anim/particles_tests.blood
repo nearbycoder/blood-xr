@@ -1,0 +1,77 @@
+namespace bxr.anim
+
+struct Stage { world: bxr.World, pool: Particles }
+
+fn stage(capacity: u64) -> Stage {
+    let world = bxr.World.new()
+    let mesh = world.mesh(bxr.geo.cuboid(math.Vec3.splat(0.02)))
+    let material = world.material(bxr.Material {})
+    let pool = Particles.new(mut world, mesh, material, capacity, 1)
+    Stage { world, pool }
+}
+
+const STILL: Burst = Burst { speed: 0.0, life_vary: 0.0, gravity: 0.0, life: 1.0 }
+
+test "a full pool replaces its oldest particles and never allocates" {
+    let s = stage(10)
+    let before = std.perf.heap_allocs()
+    for k in 0..13u64 {
+        s.pool.burst(math.Vec3.X.scale(k.to_f32()), math.Vec3.Y, 1, STILL)
+        s.pool.step(mut s.world, 0.01)
+    }
+    for _ in 0..50u64 {
+        s.pool.burst(math.Vec3.splat(100.0), math.Vec3.Y, 3, STILL)
+        s.pool.step(mut s.world, 0.05)
+    }
+    assert std.perf.heap_allocs() == before
+    assert s.pool.count() == 10
+
+    let t = stage(10)
+    for k in 0..13u64 { t.pool.burst(math.Vec3.X.scale(k.to_f32()), math.Vec3.Y, 1, STILL) }
+    t.pool.step(mut t.world, 0.01)
+    let sum: f32 = 0.0
+    for e in t.pool.entities {
+        assert t.world.pos(e).x > 2.5
+        sum += t.world.pos(e).x
+    }
+    // 3 to 12, each once.
+    assert sum == 75.0
+}
+
+test "a new particle takes a spare place before a living one" {
+    let s = stage(8)
+    s.pool.burst(math.Vec3.X, math.Vec3.Y, 1, Burst { life: 100.0, ..STILL })
+    for _ in 0..40u64 {
+        s.pool.burst(math.Vec3.ZERO, math.Vec3.Y, 2, Burst { life: 0.02, ..STILL })
+        s.pool.step(mut s.world, 0.01)
+        s.pool.step(mut s.world, 0.05)
+        assert s.pool.count() == 1
+    }
+    let kept: u32 = 0
+    for e in s.pool.entities { if s.world.pos(e) == math.Vec3.X { kept += 1 } }
+    assert kept == 1
+}
+
+test "particles fall, fade and shrink on their way out" {
+    let s = stage(4)
+    let spec = Burst {
+        speed: 0.0, life: 1.0, life_vary: 0.0, drag: 0.0, size: 2.0, size_end: 1.0
+        color: math.Vec4.ONE, color_end: math.Vec4.ZERO
+    }
+    s.pool.burst(math.Vec3.ZERO, math.Vec3.Y, 1, spec)
+    for _ in 0..50u64 { s.pool.step(mut s.world, 0.01) }
+    let e = s.pool.entities[0]
+    assert (s.world.pos(e).y + 9.81 * 0.125).abs() < 0.03
+    assert (s.world.scale(e).x - 1.5).abs() < 0.001
+    for _ in 0..60u64 { s.pool.step(mut s.world, 0.01) }
+    assert s.pool.count() == 0
+}
+
+test "a stream gives the same number at any frame rate" {
+    for hz in [30.0f32, 72.0, 90.0] {
+        let s = stage(400)
+        let flow = Stream { per_second: 200.0 }
+        for _ in 0..hz.to_u64() { flow.step(mut s.pool, math.Vec3.ZERO, math.Vec3.Y, Burst { life: 9.0 }, 1.0 / hz) }
+        assert s.pool.count() >= 199 && s.pool.count() <= 200
+    }
+}
