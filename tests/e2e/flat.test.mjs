@@ -126,7 +126,10 @@ test('flat: told how far along its ray the hand found something, the ray settles
 test('flat: head, projection and resting hands are well formed', async (t) => {
   const { page, input } = await stage(t, FULL);
   await page.mouse.move(640, 360);
+  // As an AR session would leave it.
+  await page.evaluate((at) => { window.stage.input[at] = 1; }, abi.IN_BLEND);
   const now = await input();
+  assert.equal(now[abi.IN_BLEND], abi.BLEND_OPAQUE);
   assert.deepEqual(pos(now, abi.IN_HEAD).map((v) => +v.toFixed(5)), [0, 1.6, 0]);
   assert.equal(now[abi.IN_MODE], abi.MODE_FLAT);
   assert.equal(now[abi.IN_DEVICE], abi.DEVICE_DESKTOP);

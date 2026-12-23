@@ -47,6 +47,8 @@ export class Experience {
     this.meshRev = 0;
     this.materialRev = 0;
     this.#view();
+    // Setup leaves its scraps in memory it has freed, and a host need not write every word.
+    for (const name in this.size) this[name].fill(0);
   }
 
   #alloc(words) {
