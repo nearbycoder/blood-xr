@@ -13,6 +13,8 @@ export const KEY_BLEND = 64;
 /** Fog thins a surface away instead of tinting it: for added light, and wherever the room shows. */
 export const KEY_DISSOLVE = 128;
 export const KEY_MULTIVIEW = 256;
+/** Bends a unit tube into a tapering arc, see `MATF_TUBE`. */
+export const KEY_TUBE = 512;
 /** Blends each vertex towards the mesh's second shape, see `MATF_MORPH`. */
 export const KEY_MORPH = 1024;
 /** Leaves out what is past a plane, see `MATF_CUT`. */
@@ -86,7 +88,17 @@ void main() {
   vec3 local = a_pos;
   vec3 facing = a_normal.xyz;
 #endif
+#ifdef TUBE
+  // Along the arc by a_pos.z. The chord to there turns by half as much as the tube does.
+  highp float h = 0.5 * i_scale.w * a_pos.z;
+  highp float chord = i_scale.z * a_pos.z * (1.0 - h * h * (1.0 - h * h * 0.05) / 6.0);
+  highp vec2 at = vec2(sin(h), cos(h)) * chord;
+  highp vec2 end = vec2(sin(2.0 * h), cos(2.0 * h));
+  highp vec2 ring = a_pos.xy * mix(i_scale.x, i_scale.y, a_pos.z);
+  vec3 world = i_pos + turn(i_rot, vec3(ring.x, at.x + ring.y * end.y, at.y - ring.y * end.x));
+#else
   vec3 world = i_pos + turn(i_rot, local * i_scale.xyz);
+#endif
   gl_Position = VIEW.viewproj * vec4(world, 1.0);
   v_color = m_color * i_tint;
 #if SHADE == GLOW
@@ -99,10 +111,15 @@ void main() {
   v_past = dot(world, m_params.xyz) - m_params.w;
 #endif
 #ifdef NEEDS_NORMAL
+#ifdef TUBE
+  vec3 n = vec3(a_normal.xy, a_normal.z - (i_scale.y - i_scale.x) / max(i_scale.z, 1e-6));
+  n = vec3(n.x, n.y * end.y + n.z * end.x, n.z * end.y - n.y * end.x);
+#else
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
   // when an object is squashed flat. Normalised here because a tiny object's would underflow mediump.
   vec3 s = i_scale.xyz;
   vec3 n = facing * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+#endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
 #endif
 #if SHADE == TEXT
@@ -309,6 +326,7 @@ export function programSource(key) {
   if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
+  if (on(KEY_TUBE)) defines.push('#define TUBE');
   if (on(KEY_FOG)) defines.push('#define FOG');
   if (on(KEY_BLEND)) defines.push('#define BLEND');
   if (on(KEY_DISSOLVE)) defines.push('#define DISSOLVE');

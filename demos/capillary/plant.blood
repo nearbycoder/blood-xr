@@ -1,0 +1,590 @@
+/// The living drawing. Every vessel is a chain of nodes a fixed step apart, and every node knows the
+/// one it grew from, so a whole drawing is a forest. Strokes, side branches and planted trees all end
+/// up here, and the rest of the demo only reads it.
+///
+/// Everything has room from the start: growing, withering and drawing never allocate.
+namespace capillary
+
+pub const NODES: u64 = 12288
+/// Copies that symmetry can make of a stroke.
+pub const COPIES: u64 = 6
+pub const NONE: u32 = 0xffff_ffff
+
+const ALIVE: u8 = 1
+/// Still being pushed along by a hand or a growing tip, so nothing may join it yet.
+const LOOSE: u8 = 2
+/// Leaves its parent sideways, so it starts as thin as itself and not as thick as the parent.
+const SIDE: u8 = 4
+const BLOOMED: u8 = 8
+/// Its arc has to be worked out again.
+const STALE: u8 = 16
+
+pub const ARTERY: u32 = 0
+pub const VEIN: u32 = 1
+pub const CORAL: u32 = 2
+pub const BONE: u32 = 3
+pub const KINDS: u64 = 4
+
+/// How a material grows. Lengths are metres, rates are per node.
+@derive(Copy)
+pub struct Habit {
+    /// Side branches for each metre of stroke.
+    pub sprouts: f32
+    pub shortest: f32
+    pub longest: f32
+    pub speed: f32
+    /// Restlessness, and how tightly the end winds up.
+    pub wander: f32
+    pub curl: f32
+    /// Pull towards the sky.
+    pub lift: f32
+    /// The share of branches that look for another vessel to join.
+    pub seek: f32
+    /// Chance of forking.
+    pub fork: f32
+    /// Branch radius compared with where it leaves.
+    pub thin: f32
+    pub bloom: f32
+    pub petal: f32
+    /// How much a heartbeat widens it.
+    pub pulse: f32
+}
+
+pub fn habit(kind: u32) -> Habit {
+    if kind == VEIN {
+        return Habit {
+            sprouts: 17.0, shortest: 0.10, longest: 0.32, speed: 0.20, wander: 0.34, curl: 0.05, lift: 0.0
+            seek: 0.75, fork: 0.08, thin: 0.58, bloom: 0.7, petal: 0.022, pulse: 0.10
+        }
+    }
+    if kind == CORAL {
+        return Habit {
+            sprouts: 26.0, shortest: 0.07, longest: 0.21, speed: 0.13, wander: 0.20, curl: 0.0, lift: 0.22
+            seek: 0.1, fork: 0.16, thin: 0.8, bloom: 1.0, petal: 0.021, pulse: 0.05
+        }
+    }
+    if kind == BONE {
+        return Habit {
+            sprouts: 9.0, shortest: 0.08, longest: 0.20, speed: 0.16, wander: 0.0, curl: 0.03, lift: 0.0
+            seek: 0.9, fork: 0.03, thin: 0.66, bloom: 0.0, petal: 0.0, pulse: 0.0
+        }
+    }
+    Habit {
+        sprouts: 16.0, shortest: 0.12, longest: 0.42, speed: 0.28, wander: 0.12, curl: 0.09, lift: 0.03
+        seek: 0.4, fork: 0.11, thin: 0.6, bloom: 1.0, petal: 0.032, pulse: 0.17
+    }
+}
+
+/// Which copies a stroke gets. The mirror is the drawing's YZ plane and the wheel turns about its Z.
+@derive(Copy, Eq)
+pub struct Symmetry { pub mirror: bool = false, pub wheel: bool = false }
+
+pub fn Symmetry.count(s: Symmetry) -> u64 { if s.wheel { 6 } else if s.mirror { 2 } else { 1 } }
+
+/// Where copy `k` of a point goes. Copy 0 is the point itself.
+pub fn Symmetry.twin(s: Symmetry, k: u64, p: math.Vec3) -> math.Vec3 {
+    if k == 0 { return p }
+    let flip = s.mirror && k % 2 == 1
+    let q = if flip { math.Vec3.new(-p.x, p.y, p.z) } else { p }
+    if !s.wheel { return q }
+    let turn = if s.mirror { (k / 2).to_f32() * std.f32.TAU / 3.0 } else { k.to_f32() * std.f32.TAU / 6.0 }
+    let (sin, cos) = std.f32.sin_cos(turn)
+    math.Vec3.new(q.x * cos - q.y * sin, q.x * sin + q.y * cos, q.z)
+}
+
+/// The smooth piece of tube that rounds the corner at a node's parent: from halfway along the step
+/// before to halfway along the step to the node. Neighbouring pieces meet with the same direction.
+@derive(Copy)
+pub struct Arc {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    /// Starts along +Z and bends towards +Y.
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub length: f32 = 0.0
+    pub bend: f32 = 0.0
+}
+
+/// A point `s` of the way along, 0 to 1. The same sum as the vertex shader's.
+pub fn Arc.point(a: Arc, s: f32) -> math.Vec3 {
+    let h = 0.5 * a.bend * s
+    let chord = a.length * s * (1.0 - h * h / 6.0)
+    let (sin, cos) = std.f32.sin_cos(h)
+    a.at.add(a.rot.mul_vec3(math.Vec3.new(0.0, sin * chord, cos * chord)))
+}
+
+@derive(Copy)
+pub struct Tip {
+    n: u64
+    node: [u32; 6]
+    gen: u32
+    from: math.Vec3
+    to: math.Vec3
+    ext: f32
+    dir: math.Vec3
+    /// Winds up about this.
+    axis: math.Vec3
+    left: f32
+    whole: f32
+    step: f32
+    r: f32
+    act: u32
+    kind: u32
+    line: u32
+    /// The line it grew from, which it may not join at once.
+    home: u32
+    age: u32
+    depth: u32
+    wait: f32
+    seeks: bool
+    /// The node it will meet at the end of this step.
+    meets: u32
+    phase: f32
+    curl: f32
+    begun: bool
+    sym: Symmetry
+}
+
+@derive(Copy)
+pub struct Flower {
+    pub node: u32
+    pub gen: u32
+    pub born: f32
+    pub size: f32
+    pub spin: f32
+    pub dir: math.Vec3
+}
+
+@derive(Copy, Eq)
+pub enum What { Tick, Join, Bloom, Wither }
+
+/// Something worth hearing.
+@derive(Copy)
+pub struct News { pub what: What, pub at: math.Vec3, pub size: f32 }
+
+pub struct Plant {
+    /// Seconds this drawing has lived.
+    pub clock: f32 = 0.0
+    pub pos: Vec<math.Vec3> = []
+    pub up: Vec<u32> = []
+    pub kid: Vec<u32> = []
+    pub next: Vec<u32> = []
+    /// The radius it is growing towards, and the one it has.
+    pub goal: Vec<f32> = []
+    pub thick: Vec<f32> = []
+    /// Branch ends it feeds.
+    pub load: Vec<u32> = []
+    /// Metres from its root, which delays the pulse.
+    pub dist: Vec<f32> = []
+    pub born: Vec<f32> = []
+    pub dies: Vec<f32> = []
+    pub act: Vec<u32> = []
+    pub line: Vec<u32> = []
+    pub kind: Vec<u8> = []
+    pub state: Vec<u8> = []
+    pub gen: Vec<u32> = []
+    /// A vessel in another line that this end grew into.
+    pub joined: Vec<u32> = []
+    pub arc: Vec<Arc> = []
+    pub flowers: Vec<Flower> = []
+    pub tips: Vec<Tip> = []
+    pub trees: Vec<Tree> = []
+    pub news: Vec<News> = []
+    pub used: u64 = 0
+    /// One more than the highest node ever used.
+    pub high: u64 = 0
+    /// Towards the viewer, so that branches spread across the view and not along it.
+    pub facing: math.Vec3 = math.Vec3.Z
+    pub joins: u32 = 0
+    pub rng: bxr.anim.Rng
+    free: Vec<u32> = []
+    heads: Vec<u32> = []
+    chain: Vec<u32> = []
+    found: Vec<u32> = []
+    acts: u32 = 0
+    lines: u32 = 0
+}
+
+const CELL: f32 = 0.1
+const CELLS: u64 = 4096
+const MOST_TIPS: u64 = 640
+pub const MOST_FLOWERS: u64 = 360
+/// Seconds from the first grey to nothing.
+pub const WITHERING: f32 = 1.3
+pub const THICKEST: f32 = 0.024
+
+pub fn Plant.new(seed: u64) -> Plant {
+    let p = Plant { rng: bxr.anim.Rng.new(seed) }
+    for i in 0..NODES {
+        p.pos.push(math.Vec3.ZERO)
+        p.up.push(NONE)
+        p.kid.push(NONE)
+        p.next.push(NONE)
+        p.goal.push(0.0)
+        p.thick.push(0.0)
+        p.load.push(0)
+        p.dist.push(0.0)
+        p.born.push(0.0)
+        p.dies.push(std.f32.INFINITY)
+        p.act.push(0)
+        p.line.push(0)
+        p.kind.push(0)
+        p.state.push(0)
+        p.gen.push(1)
+        p.joined.push(NONE)
+        p.arc.push(Arc {})
+        p.free.push((NODES - 1 - i).to_u32())
+        p.chain.push(NONE)
+    }
+    for _ in 0..CELLS { p.heads.push(NONE) }
+    p.found.reserve(NODES)
+    p.flowers.reserve(MOST_FLOWERS)
+    p.tips.reserve(MOST_TIPS)
+    p.news.reserve(64)
+    for _ in 0..TREES { p.trees.push(Tree.new()) }
+    p
+}
+
+/// How full the drawing is, 0 to 1. Growth calms down long before it reaches 1.
+pub fn Plant.fullness(p: Plant) -> f32 { p.used.to_f32() / NODES.to_f32() }
+
+pub fn Plant.alive(p: Plant, i: u32) -> bool { i != NONE && (p.state[i.to_u64()] & ALIVE) != 0 }
+
+/// Alive, and not on its way out.
+pub fn Plant.healthy(p: Plant, i: u32) -> bool { p.alive(i) && p.dies[i.to_u64()] == std.f32.INFINITY }
+
+/// Still growing anywhere.
+pub fn Plant.busy(p: Plant) -> bool {
+    if p.tips.len() != 0 { return true }
+    for t in p.trees { if t.on { return true } }
+    false
+}
+
+pub fn Plant.new_act(mut p: Plant) -> u32 { p.acts += 1; p.acts }
+
+pub fn Plant.new_line(mut p: Plant) -> u32 { p.lines += 1; p.lines }
+
+pub fn Plant.last_act(p: Plant) -> u32 { p.acts }
+
+fn Plant.say(mut p: Plant, what: What, at: math.Vec3, size: f32) {
+    if p.news.len() < 64 { p.news.push(News { what, at, size }) }
+}
+
+// ── Nodes ──────────────────────────────────────────────────────────────────────────────────────
+
+/// What a new node shares with the rest of its vessel.
+@derive(Copy)
+pub struct Strain { pub act: u32, pub kind: u32, pub line: u32 }
+
+/// Grows a node from `parent`, or a root from `NONE`. `.None` when the drawing is full. It is loose
+/// until [`Plant.settle`].
+pub fn Plant.add(mut p: Plant, parent: u32, at: math.Vec3, r: f32, s: Strain) -> Option<u32> {
+    let i = p.free.pop() ?? return .None
+    let n = i.to_u64()
+    p.used += 1
+    p.high = std.num.max(p.high, n + 1)
+    p.pos[n] = at
+    p.up[n] = parent
+    p.kid[n] = NONE
+    p.next[n] = NONE
+    p.goal[n] = r
+    p.thick[n] = 0.0
+    p.load[n] = 1
+    p.born[n] = p.clock
+    p.dies[n] = std.f32.INFINITY
+    p.act[n] = s.act
+    p.line[n] = s.line
+    p.kind[n] = s.kind.to_u8()
+    p.joined[n] = NONE
+    p.dist[n] = 0.0
+    p.state[n] = ALIVE | LOOSE | STALE
+    if parent != NONE {
+        let u = parent.to_u64()
+        p.dist[n] = p.dist[u] + p.pos[u].distance(at)
+        if p.kid[u] != NONE { p.state[n] = p.state[n] | SIDE }
+        p.next[n] = p.kid[u]
+        p.kid[u] = i
+    }
+    .Some(i)
+}
+
+/// Moves a loose node.
+pub fn Plant.place(mut p: Plant, i: u32, at: math.Vec3) {
+    let n = i.to_u64()
+    p.pos[n] = at
+    p.state[n] = p.state[n] | STALE
+    if p.up[n] != NONE { p.dist[n] = p.dist[p.up[n].to_u64()] + p.pos[p.up[n].to_u64()].distance(at) }
+}
+
+/// Fixes a loose node where it is. From now on others can find it.
+pub fn Plant.settle(mut p: Plant, i: u32) {
+    let n = i.to_u64()
+    if (p.state[n] & LOOSE) == 0 { return }
+    p.state[n] = (p.state[n] & ~LOOSE) | STALE
+    let h = cell_at(p.pos[n]).hash()
+    p.chain[n] = p.heads[h]
+    p.heads[h] = i
+}
+
+/// Gives a node back. Only a node without children can go, or theirs would hang in the air.
+pub fn Plant.drop(mut p: Plant, i: u32) {
+    let n = i.to_u64()
+    assert p.kid[n] == NONE
+    if (p.state[n] & LOOSE) == 0 { p.unhash(i) }
+    let up = p.up[n]
+    if up != NONE {
+        let u = up.to_u64()
+        if p.kid[u] == i {
+            p.kid[u] = p.next[n]
+        } else {
+            let k = p.kid[u]
+            while k != NONE && p.next[k.to_u64()] != i { k = p.next[k.to_u64()] }
+            if k != NONE { p.next[k.to_u64()] = p.next[n] }
+        }
+    }
+    p.state[n] = 0
+    p.gen[n] = if p.gen[n] == NONE { 1 } else { p.gen[n] + 1 }
+    p.free.push(i)
+    p.used -= 1
+}
+
+/// Tells every ancestor that it feeds one more end. Vessels thicken by the rule real ones follow:
+/// the cube of the radius grows with the flow.
+fn Plant.feed(mut p: Plant, i: u32, least: f32) {
+    let at = i
+    while at != NONE {
+        let n = at.to_u64()
+        p.load[n] += 1
+        p.goal[n] = std.f32.min(std.f32.max(p.goal[n], least * std.f32.pow(p.load[n].to_f32(), 0.42)), THICKEST)
+        at = p.up[n]
+    }
+}
+
+/// Works out the arc round a node's parent.
+pub fn Plant.shape(mut p: Plant, i: u64) {
+    p.state[i] = p.state[i] & ~STALE
+    let up = p.up[i]
+    if up == NONE { return }
+    let u = up.to_u64()
+    let corner = p.pos[u]
+    let end = corner.lerp(p.pos[i], 0.5)
+    let grand = p.up[u]
+    let start = if grand == NONE { corner } else { corner.lerp(p.pos[grand.to_u64()], 0.5) }
+    let across = end.sub(start)
+    let chord = across.length()
+    if chord < 0.000001 { p.arc[i] = Arc { at: start }; return }
+    let ahead = p.pos[i].sub(corner).normalize_or_zero()
+    let before = if grand == NONE { ahead } else { corner.sub(p.pos[grand.to_u64()]).normalize_or_zero() }
+    let hinge = before.cross(ahead)
+    let sin = hinge.length()
+    let bend = std.f32.atan2(sin, before.dot(ahead))
+    let z = across.scale(1.0 / chord)
+    if bend < 0.002 || sin < 0.000001 {
+        p.arc[i] = Arc { at: start, rot: basis(z, any_square(z)), length: chord, bend: 0.0 }
+        return
+    }
+    // The chord points halfway through the bend.
+    let h = std.f32.min(bend, 2.6) * 0.5
+    let back = math.Quat.from_axis_angle(hinge.scale(1.0 / sin), -h)
+    let first = back.mul_vec3(z)
+    p.arc[i] = Arc {
+        at: start
+        rot: basis(first, ahead.sub(first.scale(ahead.dot(first))).normalize_or_zero())
+        length: chord * h / std.f32.sin(h)
+        bend: h * 2.0
+    }
+}
+
+priv fn any_square(z: math.Vec3) -> math.Vec3 {
+    let helper = if z.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    helper.sub(z.scale(helper.dot(z))).normalize_or_zero()
+}
+
+/// The turn that takes +Z to `z` and +Y to `y`, which are square to each other.
+fn basis(z: math.Vec3, y: math.Vec3) -> math.Quat {
+    let x = y.cross(z)
+    let t = x.x + y.y + z.z
+    let q = if t > 0.0 {
+        math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + t)
+    } else if x.x > y.y && x.x > z.z {
+        math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y)
+    } else if y.y > z.z {
+        math.Quat.from_xyzw(x.y + y.x, 1.0 + y.y - x.x - z.z, y.z + z.y, z.x - x.z)
+    } else {
+        math.Quat.from_xyzw(z.x + x.z, y.z + z.y, 1.0 + z.z - x.x - y.y, x.y - y.x)
+    }
+    q.normalize_or_identity()
+}
+
+// ── Finding neighbours ─────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Cell { x: u32, y: u32, z: u32 }
+
+priv fn cell_at(p: math.Vec3) -> Cell { Cell { x: along(p.x), y: along(p.y), z: along(p.z) } }
+
+priv fn along(v: f32) -> u32 { std.f32.clamp(std.f32.floor(v / CELL) + 512.0, 0.0, 1023.0).to_u32() }
+
+@overflow(wrap)
+priv fn Cell.hash(c: Cell) -> u64 {
+    ((c.x * 73856093 ^ c.y * 19349663 ^ c.z * 83492791) % 4093).to_u64()
+}
+
+priv fn Plant.unhash(mut p: Plant, i: u32) {
+    let h = cell_at(p.pos[i.to_u64()]).hash()
+    if p.heads[h] == i { p.heads[h] = p.chain[i.to_u64()]; return }
+    let k = p.heads[h]
+    while k != NONE {
+        let after = p.chain[k.to_u64()]
+        if after == i { p.chain[k.to_u64()] = p.chain[i.to_u64()]; return }
+        k = after
+    }
+}
+
+/// Lists the settled nodes within `r` of a point in `found`.
+pub fn Plant.look(mut p: Plant, at: math.Vec3, r: f32) {
+    p.found.clear()
+    let lo = cell_at(at.sub(math.Vec3.splat(r)))
+    let hi = cell_at(at.add(math.Vec3.splat(r)))
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                let k = p.heads[Cell { x, y, z }.hash()]
+                while k != NONE {
+                    let n = k.to_u64()
+                    // Two cells can share a chain, so check the cell or a node would be listed twice.
+                    let c = cell_at(p.pos[n])
+                    if c.x == x && c.y == y && c.z == z && p.pos[n].distance_sq(at) <= r * r { p.found.push(k) }
+                    k = p.chain[n]
+                }
+            }
+        }
+    }
+}
+
+pub fn Plant.nearest(mut p: Plant, at: math.Vec3, r: f32) -> Option<u32> {
+    p.look(at, r)
+    let best = r * r + 1.0
+    let hit: Option<u32> = .None
+    for k in 0..p.found.len() {
+        let i = p.found[k]
+        let d = p.pos[i.to_u64()].distance_sq(at)
+        if d < best && p.healthy(i) { best = d; hit = .Some(i) }
+    }
+    hit
+}
+
+// ── Withering ──────────────────────────────────────────────────────────────────────────────────
+
+/// Starts a node and everything that grows from it withering, spreading outwards.
+pub fn Plant.wither(mut p: Plant, i: u32) {
+    if !p.healthy(i) { return }
+    let from = p.dist[i.to_u64()]
+    // `found` serves as the stack.
+    p.found.clear()
+    p.found.push(i)
+    while p.found.len() != 0 {
+        let k = (p.found.pop() ?? i).to_u64()
+        if p.dies[k] == std.f32.INFINITY { p.dies[k] = p.clock + (p.dist[k] - from) * 1.1 }
+        let c = p.kid[k]
+        while c != NONE {
+            p.found.push(c)
+            c = p.next[c.to_u64()]
+        }
+    }
+    p.say(.Wither, p.pos[i.to_u64()], 1.0)
+}
+
+/// Draws one act of drawing back into where it began.
+pub fn Plant.wither_act(mut p: Plant, act: u32) -> u64 {
+    let far: f32 = 0.0
+    let n: u64 = 0
+    for i in 0..p.high {
+        if (p.state[i] & ALIVE) != 0 && p.act[i] == act { far = std.f32.max(far, p.dist[i]) }
+    }
+    for i in 0..p.high {
+        if (p.state[i] & ALIVE) == 0 || p.act[i] != act || p.dies[i] != std.f32.INFINITY { continue }
+        p.dies[i] = p.clock + std.f32.min((far - p.dist[i]) * 0.5, 1.2)
+        n += 1
+    }
+    n
+}
+
+pub fn Plant.wither_all(mut p: Plant) {
+    for i in 0..p.high {
+        if p.healthy(i.to_u32()) { p.dies[i] = p.clock + std.f32.min(p.dist[i] * 0.4, 0.8) }
+    }
+}
+
+/// Withers what lies within `r` of a point. Returns how many nodes it touched.
+pub fn Plant.erase(mut p: Plant, at: math.Vec3, r: f32) -> u64 {
+    let n: u64 = 0
+    while p.nearest(at, r) is .Some(i) {
+        // The nearest is rarely the first along its vessel, so start from where the vessel comes in.
+        let top = i
+        while p.up[top.to_u64()] != NONE && p.pos[p.up[top.to_u64()].to_u64()].distance(at) <= r { top = p.up[top.to_u64()] }
+        p.wither(top)
+        n += 1
+        if n > 64 { break }
+    }
+    n
+}
+
+/// Changes what an act is made of. It keeps its shape.
+pub fn Plant.remake(mut p: Plant, act: u32, kind: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.high {
+        if (p.state[i] & ALIVE) != 0 && p.act[i] == act { p.kind[i] = kind.to_u8(); n += 1 }
+    }
+    for t in mut p.tips { if t.act == act { t.kind = kind } }
+    for t in mut p.trees { if t.act == act { t.kind = kind } }
+    n
+}
+
+/// The newest act with something healthy left in it.
+pub fn Plant.newest(p: Plant) -> Option<u32> {
+    let best: u32 = 0
+    for i in 0..p.high { if p.healthy(i.to_u32()) && p.act[i] > best { best = p.act[i] } }
+    if best == 0 { .None } else { .Some(best) }
+}
+
+/// Frees what has finished withering. Children go before their parents.
+fn Plant.bury(mut p: Plant) {
+    let i = p.high
+    while i > 0 {
+        i -= 1
+        if (p.state[i] & ALIVE) == 0 || p.clock < p.dies[i] + WITHERING || p.kid[i] != NONE { continue }
+        p.drop(i.to_u32())
+    }
+    while p.high > 0 && p.state[p.high - 1] == 0 { p.high -= 1 }
+}
+
+// ── Flowers ────────────────────────────────────────────────────────────────────────────────────
+
+/// Opens a flower on the end of a vessel, `after` seconds from now.
+pub fn Plant.bloom(mut p: Plant, i: u32, dir: math.Vec3, size: f32, after: f32) {
+    let n = i.to_u64()
+    if (p.state[n] & BLOOMED) != 0 || p.flowers.len() >= MOST_FLOWERS || size <= 0.0 { return }
+    p.state[n] = p.state[n] | BLOOMED
+    p.flowers.push(Flower {
+        node: i, gen: p.gen[n], born: p.clock + after, size, spin: p.rng.range(0.0, std.f32.TAU)
+        dir: if dir == math.Vec3.ZERO { math.Vec3.Y } else { dir }
+    })
+}
+
+priv fn Plant.weed(mut p: Plant) {
+    let k = p.flowers.len()
+    while k > 0 {
+        k -= 1
+        let f = p.flowers[k]
+        if p.gen[f.node.to_u64()] == f.gen { continue }
+        let _ = p.flowers.swap_remove(k) ?? f
+    }
+}
+
+pub fn Plant.step(mut p: Plant, dt: f32) {
+    p.clock += dt
+    p.news.clear()
+    p.bury()
+    p.weed()
+    p.grow_tips(dt)
+    p.grow_trees(dt)
+}

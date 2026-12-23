@@ -1,0 +1,333 @@
+/// The inside of a living artery. Blood comes from the heart in pulses and parts around you, your hands
+/// and whatever you point at. A page moves the visitor by placing the head on the centre line, see
+/// `path.js`; in a headset they stand on discs of bone and choose the next one.
+namespace bloodstream
+
+pub const WANTS: u32 = 7
+
+pub const TOOLS: str = r#"[{
+    "name": "heart_rate",
+    "description": "Set how fast the heart beats, from 20 to 160 beats a minute. 58 is the usual, calm one.",
+    "params": {"type": "object", "properties": {"bpm": {"type": "number"}}, "required": ["bpm"]}
+}, {
+    "name": "go",
+    "description": "Take the visitor somewhere along the artery. Only do it when they ask to go. Metres from the start: 0 is the start, 9 the fork, 30 the wide chamber, 43 the valve, 53 the heart.",
+    "params": {"type": "object", "properties": {"metres": {"type": "number"}}, "required": ["metres"]}
+}, {
+    "name": "cells",
+    "description": "Set how many red cells flow, from 0 to 8192.",
+    "params": {"type": "object", "properties": {"count": {"type": "number"}}, "required": ["count"]}
+}]"#
+
+const CALM: f32 = 58.0
+/// In a room, this much of the artery floats in front of you: the valve and the heart.
+const CUT: math.Vec2 = math.Vec2 { x: 36.0, y: 64.5 }
+const SMALL_SCALE: f32 = 0.052
+
+pub struct Game {
+    pub cells: Cells
+    pub vessel: Vessel
+    pub places: Places
+    pub stage: Stage
+    tracker: bxr.input.Tracker
+    pointer: bxr.interact.Pointer
+    teleport: bxr.interact.Teleport
+    /// The stick has turned them and hasn't come back yet.
+    turned: bool
+    hint: bxr.ui.Text
+    hinted: f32
+    dress: Dress
+    skin: u32
+    mode: u32
+    blend: u32
+    pub bpm: f32
+    /// Beats since the start. The whole part counts them.
+    pub beat: f32
+    /// Seconds since the start.
+    age: f32
+    /// How awake each hand's ray is. One that lies still stops parting the cells.
+    awake: [f32; 2]
+    aimed: [math.Vec3; 2]
+    /// Cells flung by presses so far.
+    pub flung: u64
+    /// Where the head was on the page, so that a headset starts near there.
+    page_z: f32
+}
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "heart_rate" {
+        g.bpm = std.f32.clamp(bxr.live.number_arg(args, "bpm") ?? return "\"bpm\" is a number; the heart beats at ${g.bpm}.", 20.0, 160.0)
+        return "The heart beats ${g.bpm} times a minute."
+    }
+    if name == "go" {
+        let s = bxr.live.number_arg(args, "metres") ?? return "\"metres\" is a number from 0 to ${FARTHEST}."
+        if g.mode == bxr.abi.MODE_AR { return "They see the heart from outside, in their own room, so there is nowhere to go." }
+        if g.mode == bxr.abi.MODE_FLAT {
+            let at = centre(std.f32.clamp(s, 0.0, FARTHEST))
+            w.rig.pos = at.sub(centre(0.0))
+            return "They are ${-at.z} metres in, if the page has them at its start."
+        }
+        let i = nearest_stop(-s)
+        g.places.stand(mut w, i)
+        w.rig.pos = stop(i)
+        return "They stand on the disc ${STOPS[i]} metres in, the nearest to there."
+    }
+    if name == "cells" {
+        let n = bxr.live.number_arg(args, "count") ?? return "\"count\" is a number; ${g.cells.count} flow."
+        g.cells.count = std.f32.clamp(n, 0.0, RED.to_f32()).to_u64() / 4 * 4
+        return "${g.cells.count} red cells flow."
+    }
+    if name == "@save" { return "{\"bpm\":${g.bpm},\"beat\":${g.beat},\"count\":${g.cells.count},\"stop\":${g.places.at}}" }
+    if name == "@load" {
+        g.bpm = bxr.live.number_arg(args, "bpm") ?? g.bpm
+        g.beat = bxr.live.number_arg(args, "beat") ?? g.beat
+        g.age = 10.0
+        if bxr.live.number_arg(args, "count") is .Some(n) { g.cells.count = std.f32.clamp(n, 0.0, RED.to_f32()).to_u64() / 4 * 4 }
+        if bxr.live.number_arg(args, "stop") is .Some(i) {
+            g.places.at = std.f32.clamp(i, 0.0, 6.0).to_u64()
+            // The first frame after this enters the headset, and stands you on the disc nearest here.
+            g.page_z = -STOPS[g.places.at]
+        }
+        return "loaded"
+    }
+    ""
+}
+
+/// Light that has come through flesh: strongest from ahead and above, red in every shadow.
+priv fn light() -> bxr.Env {
+    bxr.Env {
+        sun_dir: math.Vec3.new(0.62, -0.72, 0.16), sun_color: math.Vec3.new(1.45, 0.50, 0.36)
+        sky_top: math.Vec3.new(0.90, 0.19, 0.125), sky_horizon: math.Vec3.new(0.040, 0.0015, 0.002)
+        sky_ground: math.Vec3.new(0.09, 0.006, 0.008), fog_start: 5.0, fog_end: 46.0, exposure: 1.0
+    }
+}
+
+priv fn red_cells(skin: u32, clear: bool) -> bxr.Material {
+    bxr.Material {
+        texture: skin, roughness: 0.30
+        color: if clear { math.Vec3.new(2.2, 1.9, 1.9) } else { math.Vec3.new(1.55, 1.35, 1.35) }
+        emissive: if clear { math.Vec3.new(0.12, 0.01, 0.008) } else { math.Vec3.new(0.035, 0.002, 0.002) }
+    }
+}
+
+pub fn setup(mut w: bxr.World) -> Game {
+    w.env = light()
+    let skin = w.load_texture(FLESH)
+    let vessel = Vessel.new(mut w, skin)
+    let dress = Dress {
+        red: w.material(red_cells(skin, false))
+        pale: w.material(bxr.Material {
+            color: math.Vec3.new(0.80, 0.62, 0.56), roughness: 0.34, opacity: 0.62, flags: bxr.abi.MATF_BLEND
+            emissive: math.Vec3.new(0.05, 0.025, 0.02)
+        })
+        core: w.material(bxr.Material { color: math.Vec3.new(0.30, 0.07, 0.16), roughness: 0.5, emissive: math.Vec3.new(0.03, 0.005, 0.012) })
+        small: w.material(bxr.Material { color: math.Vec3.new(0.85, 0.60, 0.38), roughness: 0.35, emissive: math.Vec3.new(0.05, 0.02, 0.01) })
+    }
+    let cells = Cells.new(mut w, dress)
+    let look = bxr.interact.Look.new(mut w)
+    look.idle = 0xffb0_d0ff
+    look.active = 0xffff_ffff
+    let places = Places.new(mut w, look)
+    let pointer = bxr.interact.Pointer.new(mut w, look)
+    pointer.far = 26.0
+    for i in 0..STOPS.len() {
+        pointer.set(bxr.interact.PointTarget {
+            id: i.to_u32(), shape: .Box { half: math.Vec3.new(WIDE, 0.12, WIDE) }
+            at: bxr.input.Pose { pos: stop(i), rot: math.Quat.IDENTITY }
+        })
+    }
+    let teleport = bxr.interact.Teleport.new(mut w, look)
+    // The discs are far apart, so the arc is long. A held pinch parts the cells, so it doesn't aim.
+    teleport.speed = 10.5
+    teleport.hold = 0.0
+    for i in 0..STOPS.len() {
+        teleport.ground.push(bxr.interact.Ground { center: stop(i), half: math.Vec2.new(1.0, 1.0) })
+    }
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let hint = bxr.ui.Text.new(mut w, kit, HINT, bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.027, align: .Center, color: 0xffe2d0 })
+    hint.show(mut w, false)
+    Game {
+        cells, vessel, places, stage: Stage {}, tracker: bxr.input.Tracker.new(), pointer, teleport
+        turned: false, hint, hinted: 0.0, dress, skin
+        mode: bxr.abi.MODE_FLAT, blend: 0, bpm: CALM, beat: 0.55, age: 0.0
+        awake: [0.0; 2], aimed: [math.Vec3.ZERO; 2], flung: 0, page_z: 0.0
+    }
+}
+
+const HINT: str = "Point to part the cells. Press to scatter them.\nPress on a ringed disc to go there."
+
+/// Changes between the page, a headset and a real room.
+priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.mode == f.mode && g.blend == f.blend { return }
+    let from_page = g.mode == bxr.abi.MODE_FLAT
+    g.mode = f.mode
+    g.blend = f.blend
+    let room = f.mode == bxr.abi.MODE_AR
+    let clear = f.blend == bxr.abi.BLEND_ADDITIVE
+    w.rig = bxr.input.Rig {}
+    w.env = light()
+    w.update_material(g.vessel.flesh, flesh(g.skin, clear))
+    w.update_material(g.dress.red, red_cells(g.skin, clear))
+    g.stage = Stage {}
+    g.cells.span = WINDOW
+    if room {
+        w.env.fog_start = 0.0
+        w.env.sky_horizon = math.Vec3.new(0.5, 0.2, 0.17)
+        g.cells.from = CUT_AT
+        g.cells.span = LAST - CUT_AT - 0.6
+        // A quarter turn, so that blood runs from one hand to the other, and a little towards you.
+        let q = math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul(math.Quat.from_rotation_y(std.f32.HALF_PI * 0.86))
+        let ahead = math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul_vec3(math.Vec3.new(0.0, -0.28, -1.15))
+        g.stage = Stage { scale: SMALL_SCALE, turn: q, here: math.Vec3.new(0.0, 1.6, -51.0), room: f.head.pos.add(ahead), cell: 1.9 }
+    }
+    if f.mode == bxr.abi.MODE_VR {
+        if from_page { g.places.at = nearest_stop(g.page_z) }
+        w.rig.pos = stop(g.places.at)
+        g.hinted = 0.0
+    }
+    g.places.set_on(mut w, f.mode == bxr.abi.MODE_VR)
+    g.hint.show(mut w, f.mode == bxr.abi.MODE_VR)
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = f.dt
+    g.settle(mut w, f)
+    g.tracker.update(f)
+    let hands = bxr.interact.actors(g.tracker, f)
+    let page = f.mode == bxr.abi.MODE_FLAT
+    if page { g.page_z = f.head.pos.z }
+    let was = g.beat
+    g.beat += dt * g.bpm / 60.0
+    if g.beat > 4096.0 { g.beat -= 4096.0; was -= 4096.0 }
+    g.age += dt
+    let beat = std.f32.fract(g.beat)
+    let eye = g.stage.to_blood(f.head.pos)
+
+    // It comes out of the dark, which also hides the moment before the colours have loaded.
+    let wake = std.f32.smoothstep(0.25, 1.6, g.age)
+    // The push of blood lets a little more light through.
+    let warm = push_at(std.f32.fract(g.beat + 1.0 - std.f32.max(VALVE + eye.z, 0.0) / 48.0 + 2.0))
+    w.env.exposure = if f.mode == bxr.abi.MODE_AR { 1.0 } else { (0.94 + 0.12 * warm) * wake }
+    thump(mut w, was, g.beat, g.stage, eye)
+
+    if f.mode == bxr.abi.MODE_VR { g.travel(mut w, f, hands) }
+    let pushes = g.reach(mut w, f, hands)
+    let outlet = outlet_at(beat)
+    // At arm's length a leaflet is held open, so that none passes through your face.
+    let beside = std.f32.smoothstep(1.2, 3.2, (eye.z + VALVE).abs())
+    outlet = std.f32.max(outlet, if g.stage.scale == 1.0 { 1.0 - beside } else { 0.0 })
+    if f.mode != bxr.abi.MODE_AR {
+        g.cells.from = std.f32.clamp(-eye.z - BEHIND, FIRST + 1.0, LAST - 0.6 - WINDOW)
+    }
+    let pace: f32 = if page { 0.85 } else if f.mode == bxr.abi.MODE_VR { 0.38 } else { 0.8 }
+    let now = Now { dt, eye, sight: planes(f, g.stage), beat, pace, open: outlet }
+    g.cells.step(now, pushes)
+    g.cells.draw(mut w, g.stage)
+    let shown = if f.mode == bxr.abi.MODE_AR { CUT } else { math.Vec2.new(-eye.z - 42.0, -eye.z + 42.0) }
+    g.vessel.step(mut w, g.stage, eye, beat, outlet, shown)
+    if page { w.point_at(6.0) }
+}
+
+/// Two soft knocks a beat: the way in shuts, then the way out.
+priv fn thump(mut w: bxr.World, was: f32, now: f32, stage: Stage, eye: math.Vec3) {
+    for (part, gain, pitch) in [(0.02f32, 0.42f32, 0.46f32), (0.40, 0.26, 0.60)] {
+        if std.f32.floor(was - part) == std.f32.floor(now - part) { continue }
+        let far = std.f32.max(VALVE + eye.z, 0.0)
+        w.sound(bxr.abi.SND_BEAT, stage.to_room(eye.add(math.Vec3.new(0.0, -0.3, -2.0))), gain * (0.55 + 0.45 / (1.0 + far * 0.08)), pitch)
+    }
+}
+
+/// Standing, turning and moving between the discs.
+priv fn Game.travel(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    let rig = w.rig
+    let push = hands[1].stick.x
+    if push.abs() < 0.4 { g.turned = false }
+    if push.abs() > 0.7 && !g.turned && g.teleport.aiming() is .None {
+        g.turned = true
+        rig.turn_about(f.head.pos, std.f32.copysign(std.f32.PI / 6.0, -push))
+    }
+    let gone: Option<u64> = .None
+    if g.teleport.update(mut w, mut rig, hands, [false; 2], f.head, f.dt) is .Some(p) { gone = .Some(nearest_stop(p.z)) }
+    w.rig = rig
+    for r in g.pointer.update(mut w, hands, f.head.pos) {
+        if r.clicked is .Some(id) && id.to_u64() != g.places.at {
+            gone = .Some(id.to_u64())
+            w.rig.stand(f.head, stop(id.to_u64()), bxr.input.heading(f.head))
+            w.sound(bxr.abi.SND_WHOOSH, r.point, 0.3, 0.8)
+        }
+    }
+    if gone is .Some(i) {
+        g.places.stand(mut w, i)
+        g.hinted = 100.0
+    }
+    // The hint stands at the edge of the disc, nearer than cells come, until it has been read or used.
+    g.hinted += f.dt
+    if g.hinted > 14.0 { g.hint.show(mut w, false); return }
+    let at = stop(g.places.at)
+    g.hint.place(mut w, bxr.input.Pose { pos: at.add(math.Vec3.new(0.0, 1.16, -0.84)), rot: math.Quat.from_rotation_x(-0.46) })
+}
+
+/// What hands and rays do to the cells this frame.
+priv fn Game.reach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) -> [Push; 5] {
+    let out: [Push; 5] = [Push {}; 5]
+    let page = f.mode == bxr.abi.MODE_FLAT
+    let back = g.stage.turn.conjugate()
+    let k = 1.0 / g.stage.scale
+    for h in 0..2u64 {
+        let a = hands[h]
+        // On a page only the right hand is the visitor's.
+        if !a.active || (page && h == 0) { g.awake[h] = 0.0; continue }
+        let from = g.stage.to_blood(a.aim.pos)
+        let dir = back.mul_vec3(a.aim.forward())
+        let turned = dir.sub(g.aimed[h]).length()
+        if turned > 0.0015 || a.select.held { g.awake[h] = 2.5 } else { g.awake[h] = std.f32.max(g.awake[h] - f.dt, 0.0) }
+        g.aimed[h] = dir
+        let will = std.f32.min(g.awake[h], 1.0)
+        let held: f32 = if a.select.held { 1.0 } else { 0.0 }
+        let long: f32 = if page { 16.0 } else { 12.0 }
+        out[h] = Push { at: from, dir, long: long, wide: 0.42 + 0.35 * held, spread: 0.035, force: will * (15.0 + 13.0 * held) }
+        if f.mode == bxr.abi.MODE_AR { out[h].long = 40.0; out[h].wide = 1.1 + held }
+        if !page {
+            let palm = g.stage.to_blood(a.grip.pos)
+            let speed = back.mul_vec3(a.linear_vel).scale(k)
+            out[h + 2] = Push { at: palm, wide: if k == 1.0 { 0.42 } else { 2.4 }, force: 34.0, drag: speed.scale(5.0) }
+        }
+        let on_disc = f.mode == bxr.abi.MODE_VR && g.pointer.busy(h.to_u32())
+        if a.select.down && !on_disc {
+            let near: f32 = if f.mode == bxr.abi.MODE_AR { 0.0 } else { 1.2 }
+            let n = g.cells.burst(from, dir, near, long + near, if k == 1.0 { 1.7 } else { 3.0 }, if page { 9.0 } else { 5.0 })
+            g.flung += n
+            let at = a.aim.pos.add(a.aim.forward().scale(1.5))
+            w.sound(bxr.abi.SND_WHOOSH, at, 0.35, 0.62)
+            w.haptic(a.hand, std.f32.min(0.2 + n.to_f32() * 0.002, 0.8), 40.0)
+        }
+    }
+    if page {
+        // A page puts its title at the left of the first view, so few cells pass there.
+        let start = 1.0 - std.f32.smoothstep(0.5, 5.0, -f.head.pos.z)
+        out[4] = Push {
+            at: f.head.pos.add(math.Vec3.new(-0.25, 0.05, 0.0)), dir: math.Vec3.new(-0.40, 0.0, -0.9165)
+            long: 6.5, wide: 0.3, spread: 0.26, force: 7.0 * start
+        }
+    }
+    out
+}
+
+/// The four side planes of each eye's view, in the artery's space.
+priv fn planes(f: bxr.input.Frame, stage: Stage) -> [f32; 32] {
+    let out: [f32; 32] = [0.0; 32]
+    for eye in 0..2u64 {
+        let p = bxr.frustum(f.views[if f.view_count > 1 { eye } else { 0 }])
+        for i in 0..4u64 {
+            let n = math.Vec3.new(p[i * 4], p[i * 4 + 1], p[i * 4 + 2])
+            let m = stage.turn.conjugate().mul_vec3(n)
+            let d = (n.dot(stage.room) + p[i * 4 + 3]) / stage.scale - m.dot(stage.here)
+            let at = eye * 16 + i * 4
+            out[at] = m.x
+            out[at + 1] = m.y
+            out[at + 2] = m.z
+            out[at + 3] = d
+        }
+    }
+    out
+}

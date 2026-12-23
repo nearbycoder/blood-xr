@@ -474,7 +474,7 @@ class GPURenderer {
         module,
         entryPoint: morph ? 'vertex_morph' : 'vertex',
         buffers: morph ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
       },
       fragment: {
         module,
