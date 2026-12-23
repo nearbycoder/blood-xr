@@ -386,8 +386,10 @@ function grain(tone, x, y, z) {
 }
 
 /** Averages light with neighbours on the same surface, which hides the last of the noise. */
-function smooth({ glow, normals, spots, counts }, reach) {
-  const out = new Float32Array(glow.length);
+/** Averages neighbours on the same wall. `values` holds `n` numbers a texel. */
+function smooth({ glow, normals, spots, counts }, wide, values = glow, n = 3) {
+  const reach = Math.ceil(wide);
+  const out = new Float32Array(values.length);
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const at = y * W + x;
@@ -398,17 +400,17 @@ function smooth({ glow, normals, spots, counts }, reach) {
           const o = j * W + i;
           if (!counts[o]) continue;
           const d = Math.hypot(spots[at * 12] - spots[o * 12], spots[at * 12 + 1] - spots[o * 12 + 1], spots[at * 12 + 2] - spots[o * 12 + 2]);
-          const n = normals[at * 3] * normals[o * 3] + normals[at * 3 + 1] * normals[o * 3 + 1] + normals[at * 3 + 2] * normals[o * 3 + 2];
-          if (d > 0.4 || n < 0.9) continue;
-          const k = Math.exp(-((i - x) ** 2 + (j - y) ** 2) / (reach * reach * 0.6));
+          const turn = normals[at * 3] * normals[o * 3] + normals[at * 3 + 1] * normals[o * 3 + 1] + normals[at * 3 + 2] * normals[o * 3 + 2];
+          if (d > 0.4 || turn < 0.9) continue;
+          const k = Math.exp(-((i - x) ** 2 + (j - y) ** 2) / (wide * wide * 0.6));
           sum += k;
-          for (let c = 0; c < 3; c++) out[at * 3 + c] += glow[o * 3 + c] * k;
+          for (let c = 0; c < n; c++) out[at * n + c] += values[o * n + c] * k;
         }
       }
-      for (let c = 0; c < 3; c++) out[at * 3 + c] /= sum;
+      for (let c = 0; c < n; c++) out[at * n + c] /= sum;
     }
   }
-  glow.set(out);
+  values.set(out);
 }
 
 async function bake() {
@@ -449,6 +451,8 @@ async function bake() {
     }
   };
   await all('sun');
+  // A shadow's edge narrower than two texels would show as steps.
+  smooth(s, 1.5, sun, 1);
   say('sun');
   reflect();
   for (let bounce = 0; bounce < 4; bounce++) {
