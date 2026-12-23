@@ -15,7 +15,7 @@ export function install(t, names = Object.keys(SPEAKS)) {
   mkdirSync(bin);
   for (const name of names) {
     const file = join(bin, name);
-    writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${join(repo, 'tests/fakes', `${SPEAKS[name]}.mjs`)}' '${name}' "$@"\n`);
+    writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${join(repo, 'tests/fakes', `${SPEAKS[name] ?? name}.mjs`)}' '${name}' "$@"\n`);
     chmodSync(file, 0o755);
   }
   const before = { PATH: process.env.PATH, FAKE_FOLDER: process.env.FAKE_FOLDER };
@@ -40,7 +40,7 @@ export function fakeBridge({ mode = 'flat', root = repo } = {}) {
   const bridge = Object.assign(new EventEmitter(), {
     root, peers: [peer], speaker: peer, experience: 'hello', hearing: false, wifi: false, addresses: ['http://localhost:1'],
     pairing: { code: () => ({ code: '123456', seconds: 300 }), link: () => 'link', paired: [] },
-    choose: () => [peer], tell: keep, sent, said, edits,
+    choose: () => [peer], speakSoon() {}, tell: keep, sent, said, edits,
     async ask(_, method, params) {
       if (method === 'say') { said.push(params.text); bridge.emit('spoken', params.text); return { reply: { ok: true } }; }
       const op = params?.request?.op;

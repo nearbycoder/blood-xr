@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DeviceFault } from './bridge.mjs';
+import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
 import { EFFORTS } from './agents/models.mjs';
 import { FileFault, experiences, listFiles, readSource, writeSource } from './files.mjs';
 
@@ -231,6 +232,38 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
 
     tool('say', 'Tell the person something: shown on the page, and read aloud in a headset or when they spoke. Keep it to a sentence or two.', { text: { type: 'string', maxLength: 1000 }, speak: { type: 'boolean', description: 'Force reading aloud on or off.' }, ...DEVICE }, ['text'],
       async (a) => [plain(await each(a.device, 'say', { text: a.text, speak: a.speak }))], { destructiveHint: false }),
+
+    tool('voice', `The voice that reads your answers aloud to them, when they want another one, a different pace, or silence. One call does it, and "say" is heard in the new voice. Voices: ${VOICES.map((v) => `${v.id} (${v.about.toLowerCase()})`).join(', ')}. Says how it is set now when called with nothing.`, {
+      voice: { type: 'string', maxLength: 40, description: `${VOICES.map((v) => v.id).join(', ')}, or "next" or "previous".` },
+      pace: { type: 'string', maxLength: 10, description: 'faster, slower or normal.' },
+      aloud: { type: 'boolean', description: 'false only shows your answers, true reads them aloud again.' },
+      ...SAY, ...DEVICE,
+    }, [], async (a) => {
+      const all = bridge.choose(a.device).map((peer) => {
+        const now = bridge.prefer(peer), change = {};
+        if (a.voice !== undefined) {
+          if (!bridge.voice.chooses) throw new ToolFault(`There is only the voice of the computer or the browser. ${bridge.voice.speaker.why}`.trim());
+          const step = { next: 1, previous: -1 }[a.voice.toLowerCase()];
+          const found = step ? VOICES.at((VOICES.findIndex((v) => v.id === now.voice) + step) % VOICES.length) : voiceCalled(a.voice);
+          if (!found) throw new ToolFault(`There is no voice "${a.voice}". Voices: ${VOICES.map((v) => v.id).join(', ')}.`);
+          Object.assign(change, { voice: found.id, muted: false });
+        }
+        if (a.pace !== undefined) {
+          const step = { faster: 1, slower: -1, normal: 0 }[a.pace.toLowerCase()];
+          if (step === undefined) throw new ToolFault('"pace" is faster, slower or normal.');
+          change.speed = step ? SPEEDS[SPEEDS.indexOf(now.speed) + step] : 1;
+          if (!change.speed) throw new ToolFault(`It can't speak ${a.pace.toLowerCase()} than it does.`);
+        }
+        if (a.aloud !== undefined) change.muted = !a.aloud;
+        return [peer, change];
+      });
+      const set = all.map(([peer, change]) => {
+        const { voice, speed, muted } = bridge.prefer(peer, change);
+        return { device: peer.name, voice: bridge.voice.chooses ? voice : "the computer's own", pace: speed, aloud: !muted };
+      });
+      const waiting = a.voice && bridge.voice.speaker.state !== 'ready';
+      return [plain({ ...(set.length === 1 ? set[0] : { devices: set }), ...(waiting ? { note: "The voices are still being set up. Until then the computer's own voice reads." } : {}) })];
+    }, { destructiveHint: false, idempotentHint: false }),
   ];
   if (use) list.push(tool('agent_settings', 'Which model you are and how hard you think, and to change that when the person asks: it takes effect with the next thing they say. "ask_first" makes this app ask them before each command and each file outside these tools. Only they can turn asking off, with the box in the agent\'s panel. With no arguments it only tells.', {
     model: { type: 'string', description: 'A name as they say it, such as "sonnet".' }, effort: { type: 'string', enum: EFFORTS }, ask_first: { type: 'boolean', enum: [true] },
@@ -256,6 +289,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
       let result;
       try {
         check(t.definition.inputSchema, args);
+        // The sound is made while the call does its work. Not in a voice that is about to change.
+        if (args.say && name !== 'voice') for (const peer of bridge.peers.length ? bridge.choose(args.device) : []) bridge.speakSoon(peer, { text: args.say });
         result = { content: await t.run(args, { signal, progress }) };
         // It has worked, so they needn't wait for the turn to end to hear so.
         if (name !== 'say' && args.say?.trim()) await (say ? say(args.say) : each(args.device, 'say', { text: args.say }));
