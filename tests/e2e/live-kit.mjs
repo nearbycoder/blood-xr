@@ -17,7 +17,8 @@ export function copyRepo() {
     cpSync(join(root, part), join(dir, part), { recursive: true });
   }
   mkdirSync(join(dir, 'home'));
-  return { dir, remove: () => rmSync(dir, { recursive: true, force: true }) };
+  // A build that was stopped may still be writing its last file.
+  return { dir, remove: () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) };
 }
 
 /** Starts tools/live/mcp.mjs and speaks MCP to it. `era` picks the handshake, and `env` adds to its environment. */
