@@ -675,6 +675,10 @@ void main() {
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
 #else
   c += m_emissive.rgb;
+#if SHADE == UNLIT && defined(TEXTURED)
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  c = mix(c, c / (max(1.0 - c, 0.015) * e_sun.w), m_params.x);
+#endif
 #endif
 #endif
 

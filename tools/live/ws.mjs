@@ -1,4 +1,4 @@
-// The server half of the WebSocket protocol (RFC 6455): text messages only, bounded in size.
+// The server half of the WebSocket protocol (RFC 6455): text messages, bounded in size, and bytes to the page only.
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
@@ -51,6 +51,13 @@ class Peer extends EventEmitter {
     if (!this.#open) return false;
     if (this.#socket.writableLength > MAX_BACKLOG) { this.#socket.destroy(); return false; }
     this.#frame(TEXT, Buffer.from(text));
+    return true;
+  }
+
+  /** Bytes, for a picture. Whoever sends many waits for an answer to each, so they never pile up here. */
+  sendBytes(bytes) {
+    if (!this.#open || this.#socket.writableLength > MAX_BACKLOG) return false;
+    this.#frame(BINARY, bytes);
     return true;
   }
 

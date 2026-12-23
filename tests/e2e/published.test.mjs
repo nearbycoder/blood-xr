@@ -33,6 +33,7 @@ test('the check notices what must not be published', () => {
   const [hello, changed] = [false, true].map((edit) => readFileSync(publish('hello', `dist/published/check${edit ? '.edit' : ''}.wasm`, { edit }).out));
   assert.match(checkWasm(readFileSync('dist/hello.wasm')).join(), /bxr_panel_boot.*bxr_command/);
   assert.match(checkWasm(readFileSync('dist/hello.wasm'), { edit: true }).join(), /bxr_panel_boot, which only an agent uses/);
+  assert.match(checkWasm(readFileSync('dist/hello.wasm'), { edit: true }).join(), /things out of the browser/);
   assert.match(checkWasm(changed).join(), /bxr_edit/);
   assert.match(checkWasm(hello, { edit: true }).join(), /has no bxr_command/);
   assert.equal(checkPage('<!doctype html><meta name="bxr-live">').length, 1);

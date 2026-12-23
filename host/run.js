@@ -237,6 +237,7 @@ class App extends EventTarget {
   #load(url, kind, id) {
     const key = `${kind} ${id}`;
     this.x.loads.set(key, url);
+    if (kind === abi.LOAD_FIGURE) return void this.live?.figures.wanted(url, id);
     if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
     const kept = this.#kept.get(key);
     if (kept?.url === url) {
