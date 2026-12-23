@@ -410,7 +410,7 @@ class App {
     const pointed = x.outFloats[abi.OUT_POINTED];
     // Nothing under the cursor keeps the last distance; jumping back would move the ray, which
     // could find the thing again and flicker.
-    if (pointed > 0) this.controls.distance = pointed;
+    if (pointed > 0) this.controls.pointed(pointed);
     if (++this.frames === 1 && this.#options.onStart) renderer.ready().then(this.#options.onStart);
     if (x.out[abi.OUT_EVENTS]) this.#events();
     return this.x === x;

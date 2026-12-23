@@ -1,0 +1,245 @@
+/// Getting around the building. In a headset, `bxr.interact.Locomotion` does it: teleport, snap turns,
+/// or walking with the stick. On a page the host moves the head with the keys, so here that is kept out
+/// of the walls, and a press on the floor or a room's name becomes a walk there.
+namespace atrium
+
+/// Metres a second on a walk between rooms, and the least and most time one may take.
+const STRIDE: f32 = 6.0
+const SHORTEST: f32 = 0.5
+const LONGEST: f32 = 2.6
+
+pub struct Travel {
+    pub loco: bxr.interact.Locomotion
+    pub solids: Vec<math.Aabb>
+    pub floors: Vec<bxr.interact.Ground>
+    /// Where the visitor's feet are, and the way they face.
+    pub at: math.Vec3
+    pub yaw: f32
+    /// They have gone somewhere by themselves.
+    pub moved: bool = false
+    priv mode: u32 = NO_MODE
+    priv path: [math.Vec3; 6] = [math.Vec3.ZERO; 6]
+    /// Corners of the walk under way, or 0.
+    priv corners: u64 = 0
+    priv done: f32 = 0.0
+    priv took: f32 = 1.0
+    priv long: f32 = 0.0
+    /// The way to face at the end of the walk, if it matters.
+    priv end_yaw: Option<f32> = .None
+    /// A room to appear in once the view is dark.
+    priv next: u64 = NOWHERE
+    /// How dark the view is, and should be.
+    pub dark: f32 = 0.0
+    /// Half the width of a page's view, one metre away.
+    pub across: f32 = 1.0
+    /// How far the eyes are, and should be, below where they would be. A page held upright looks up at
+    /// what stands above its sheet.
+    pub low_want: f32 = 0.0
+    priv low: f32 = 0.0
+    pub darken: bool = false
+    priv veil: bxr.Entity
+    priv tunnel: bxr.Entity
+}
+
+const NO_MODE: u32 = 99
+
+pub fn Travel.new(mut w: bxr.World, look: bxr.interact.Look) -> Travel {
+    let loco = bxr.interact.Locomotion.new(mut w, look)
+    for g in floors() { loco.teleport.ground.push(g) }
+    for b in solids() { loco.teleport.walls.push(b) }
+    let shade = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.ZERO, layer: 15
+        flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_NO_DEPTH_WRITE
+    })
+    let veil = w.spawn(w.mesh(bxr.geo.sphere(0.4, 16, 10)), shade, math.Vec3.ZERO)
+    let black = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.ZERO, flags: bxr.abi.MATF_TWO_SIDED
+    })
+    let tunnel = w.spawn(w.mesh(bxr.geo.ring(1.0, 6.0, 40)), black, math.Vec3.ZERO)
+    for e in [veil, tunnel] {
+        w.set_shown(e, false)
+        w.set_pickable(e, false)
+    }
+    let (at, yaw) = stand(COURT)
+    Travel { loco, solids: solids(), floors: floors(), at, yaw, veil, tunnel }
+}
+
+/// Sets off for a room. Returns false if one is already on the way there.
+pub fn Travel.go(mut t: Travel, zone: u64) {
+    t.moved = true
+    if t.mode != bxr.abi.MODE_FLAT {
+        t.next = zone
+        t.darken = true
+        return
+    }
+    let (_, yaw) = stand(zone)
+    let path = t.path
+    t.corners = route(t.at, zone, mut path)
+    // Far enough back for the writing on the wall to fit across the page.
+    if zone != COURT && zone != WORKSHOP {
+        let back = std.f32.clamp(2.75 / t.across - ROOM_DEEP, room_stand(zone), 0.3)
+        path[t.corners - 1] = room_pose(zone).point(math.Vec3.new(0.0, 0.0, back))
+    }
+    t.path = path
+    t.end_yaw = .Some(yaw)
+    t.set_off()
+}
+
+/// Walks straight to a point on the floor, without turning.
+pub fn Travel.walk_to(mut t: Travel, p: math.Vec3) {
+    t.moved = true
+    t.path[0] = t.at
+    t.path[1] = math.Vec3.new(p.x, 0.0, p.z)
+    t.corners = 2
+    t.end_yaw = .None
+    t.set_off()
+}
+
+priv fn Travel.set_off(mut t: Travel) {
+    t.long = 0.0
+    for i in 1..t.corners { t.long += t.path[i].distance(t.path[i - 1]) }
+    t.done = 0.0
+    let turn = if t.end_yaw is .Some(y) { bxr.input.wrap_angle(y - t.yaw).abs() } else { 0.0 }
+    t.took = std.f32.clamp(std.f32.max(t.long / STRIDE + 0.4, turn * 0.5), SHORTEST, LONGEST)
+}
+
+pub fn Travel.walking(t: Travel) -> bool { t.corners != 0 }
+
+/// A point some metres along the walk.
+priv fn Travel.along(t: Travel, metres: f32) -> math.Vec3 {
+    let left = metres
+    for i in 1..t.corners {
+        let d = t.path[i].distance(t.path[i - 1])
+        if left <= d && d > 0.0001 { return t.path[i - 1].lerp(t.path[i], left / d) }
+        left -= d
+    }
+    t.path[t.corners - 1]
+}
+
+/// Moves the visitor on a page. `turn` is how far they have dragged the view round, in radians.
+pub fn Travel.flat(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, turn: f32) {
+    let rig = w.rig
+    if t.mode != bxr.abi.MODE_FLAT {
+        t.mode = bxr.abi.MODE_FLAT
+        rig.stand(f.head, t.at, t.yaw)
+        w.rig = rig
+        t.shade(mut w, f, 0.0)
+        return
+    }
+    // A page may feed the keys to the left stick instead of the head.
+    let stick = math.Vec2.new(f.hands[0].stick.x, -f.hands[0].stick.y)
+    let _ = t.loco.walk.step(mut rig, stick, f.head, f.dt)
+    let head = rig.to_world(f.rig.to_room(f.head))
+    t.yaw = bxr.input.wrap_angle(bxr.input.heading(head) + turn)
+    let step = math.Vec3.new(head.pos.x - t.at.x, 0.0, head.pos.z - t.at.z)
+    if step.length() > 0.004 {
+        t.moved = true
+        t.corners = 0
+    }
+    // In short steps, so that a wall is never jumped.
+    let parts = (step.length() / 0.15).to_u64() + 1
+    let feet = t.at
+    for _ in 0..std.num.min(parts, 40) { feet = clear_of(t.solids, feet.add(step.scale(1.0 / parts.to_f32()))) }
+    if t.corners != 0 {
+        t.done = std.f32.min(t.done + f.dt / t.took, 1.0)
+        let k = std.f32.smoothstep(0.0, 1.0, t.done)
+        feet = clear_of(t.solids, t.along(k * t.long))
+        if t.end_yaw is .Some(end) {
+            // Look down the path, then at what is at the end of it.
+            let ahead = t.along(k * t.long + 1.2).sub(feet)
+            let want = if t.done < 0.62 && ahead.length() > 0.3 { bxr.input.heading_of(ahead) } else { end }
+            let rate: f32 = if t.done < 0.62 { 4.5 } else { 7.0 }
+            t.yaw = bxr.input.wrap_angle(t.yaw + bxr.input.wrap_angle(want - t.yaw) * (1.0 - std.f32.exp(-f.dt * rate)))
+            if t.done >= 1.0 && bxr.input.wrap_angle(end - t.yaw).abs() < 0.01 { t.corners = 0 }
+        } else if t.done >= 1.0 {
+            t.corners = 0
+        }
+    }
+    t.at = math.Vec3.new(feet.x, 0.0, feet.z)
+    t.low += (t.low_want - t.low) * (1.0 - std.f32.exp(-f.dt * 6.0))
+    rig.stand(head, t.at.sub(math.Vec3.new(0.0, t.low, 0.0)), t.yaw)
+    w.rig = rig
+    t.shade(mut w, f, 0.0)
+}
+
+/// Moves the visitor in a headset. A hand that is on something can't steer. Returns true if the view
+/// leapt.
+pub fn Travel.headset(
+    mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], busy: [bool; 2],
+) -> bool {
+    let rig = w.rig
+    if t.mode != f.mode {
+        t.mode = f.mode
+        t.corners = 0
+        rig.stand(f.head, t.at, t.yaw)
+        w.rig = rig
+        t.shade(mut w, f, 0.0)
+        return true
+    }
+    t.loco.mute = busy
+    let was = f.head.pos
+    let out = t.loco.update(mut w, mut rig, actors, f.head, f.dt)
+    let head = rig.to_world(f.rig.to_room(f.head))
+    if out.jumped || head.pos.distance(was) > 0.0005 {
+        t.moved = true
+        if t.loco.travel == .Walk && out.landed is .None {
+            // Only the stick is stopped by a wall. Pushing the view back when someone leans into one
+            // would move the world without their asking.
+            let clear = clear_of(t.solids, head.pos)
+            rig.pos = rig.pos.add(math.Vec3.new(clear.x - head.pos.x, 0.0, clear.z - head.pos.z))
+        }
+    }
+    let leapt = out.jumped
+    if t.next != NOWHERE && t.dark > 0.97 {
+        let (at, yaw) = stand(t.next)
+        rig.stand(head, at, yaw)
+        t.next = NOWHERE
+        t.darken = false
+        leapt = true
+    }
+    head = rig.to_world(f.rig.to_room(f.head))
+    t.at = math.Vec3.new(head.pos.x, 0.0, head.pos.z)
+    t.yaw = bxr.input.heading(head)
+    w.rig = rig
+    t.shade(mut w, f, t.loco.vignette)
+    leapt
+}
+
+/// Forgets the building while the room around the visitor is real.
+pub fn Travel.real_room(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame) {
+    t.mode = f.mode
+    t.corners = 0
+    t.next = NOWHERE
+    w.rig = bxr.input.Rig {}
+    w.set_shown(t.tunnel, false)
+    w.set_shown(t.veil, false)
+}
+
+/// Appears in a room at once.
+pub fn Travel.appear(mut t: Travel, zone: u64) {
+    let (at, yaw) = stand(zone)
+    t.put(at, yaw)
+}
+
+/// Puts the visitor somewhere from the next frame on.
+pub fn Travel.put(mut t: Travel, at: math.Vec3, yaw: f32) {
+    t.at = at
+    t.yaw = yaw
+    t.corners = 0
+    t.mode = NO_MODE
+}
+
+/// The dark between two places, and the narrower view while walking with a stick.
+priv fn Travel.shade(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, narrow: f32) {
+    let step = f.dt / 0.16
+    t.dark = std.f32.clamp(t.dark + (if t.darken { step } else { -step }), 0.0, 1.0)
+    w.set_shown(t.veil, t.dark > 0.0)
+    w.set_pos(t.veil, f.head.pos)
+    w.set_color(t.veil, bxr.rgba(1.0, 1.0, 1.0, t.dark))
+    w.set_shown(t.tunnel, narrow > 0.02)
+    // From past the edge of the view down to a circle about 70 degrees across.
+    let wide = 0.62 - 0.41 * narrow
+    w.set_pos(t.tunnel, f.head.point(math.Vec3.new(0.0, 0.0, -0.3)))
+    w.set_rot(t.tunnel, f.head.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+    w.set_scale(t.tunnel, math.Vec3.new(wide, 1.0, wide))
+}

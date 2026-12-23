@@ -69,7 +69,7 @@ async function scan(folder) {
     return { file, wanted, seconds, ...await analyse(samples, { bpm: wanted, spread: +(option('--spread') ?? 0.3) }) };
   });
   for (const r of rows) {
-    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
+    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)} ${r.starts}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
   }
 }
 
@@ -130,11 +130,21 @@ async function pack(demo, song) {
   const cut = [...(song.start ? ['-ss', `${song.start}`] : []), ...(song.end ? ['-to', `${song.end}`] : [])];
   const level = ['-af', `volume=${gain.toFixed(2)}dB`, '-ar', '48000', '-ac', '2'];
   const { stdout } = await ffmpeg([...cut, '-i', source, ...level, '-f', 'f32le', '-']);
-  const pcm = new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + (stdout.length & ~7)));
-  const loose = await analyse(Float32Array.from({ length: pcm.length >> 2 }, (_, i) => (pcm[4 * i] + pcm[4 * i + 1] + pcm[4 * i + 2] + pcm[4 * i + 3]) / 4), { bpm: song.bpm, spread: song.spread ?? 0.02 });
-  const wander = worst(loose.drift) > 0.003 ? loose.wander : [{ time: 0, off: 0 }];
+  let pcm = new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + (stdout.length & ~7)));
+  // Once is enough for most. Where the beat was hard to follow, a straighter song shows the rest.
+  const passes = [];
+  let loose;
+  let first;
+  for (let turn = 0; turn < 3; turn++) {
+    const mono = Float32Array.from({ length: pcm.length >> 2 }, (_, i) => (pcm[4 * i] + pcm[4 * i + 1] + pcm[4 * i + 2] + pcm[4 * i + 3]) / 4);
+    loose = await analyse(mono, { bpm: loose?.bpm ?? song.bpm, spread: loose ? 0.004 : song.spread ?? 0.02 });
+    first ??= worst(loose.drift);
+    if (worst(loose.drift) <= 0.003) break;
+    passes.push(loose.wander);
+    pcm = straighten(pcm, 48000, loose.wander);
+  }
   const raw = `${out}.f32`;
-  writeFileSync(raw, new Uint8Array((wander.length > 1 ? straighten(pcm, 48000, wander) : pcm).buffer));
+  writeFileSync(raw, new Uint8Array(pcm.buffer));
   await ffmpeg(['-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', raw, '-c:a', 'libopus', '-b:a', '96k', out]);
   rmSync(raw);
   const found = await analyse(await read(out), { bpm: loose.bpm, spread: 0.002, shift: song.shift ?? 0 });
@@ -149,7 +159,7 @@ async function pack(demo, song) {
     const sum = energy.slice(b, b + 8).reduce((s, v) => s + v, 0);
     if (sum > best) [best, preview] = [sum, b * 4];
   }
-  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(worst(loose.drift) * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)}`);
+  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(first * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)} ${found.starts}`);
   return {
     title: song.title, genre: song.genre, file: `songs/${file}`, bpm: found.bpm, offset: found.offset,
     beats: bars * 4, root: found.root, level: song.level ?? 3,
@@ -159,8 +169,8 @@ async function pack(demo, song) {
     notes: found.notes.slice(0, bars * 16).map((n) => n || '.').join(''),
     energy: energy.join(''),
     lyrics: lyrics(song, (at) => {
-      const time = at - (song.start ?? 0);
-      return ((time - strayed(wander, time) - found.offset) * found.bpm) / 60;
+      const time = passes.reduce((t, wander) => t - strayed(wander, t), at - (song.start ?? 0));
+      return ((time - found.offset) * found.bpm) / 60;
     }),
   };
 }

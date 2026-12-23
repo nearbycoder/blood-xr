@@ -51,7 +51,7 @@ export class Client extends EventTarget {
     if (this.#ws) return;
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
     this.#heard = performance.now();
-    ws.onopen = () => this.#send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page });
+    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page });
     ws.onmessage = (e) => { this.#heard = performance.now(); if (ws === this.#ws) this.#take(JSON.parse(e.data)); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
@@ -69,6 +69,9 @@ export class Client extends EventTarget {
     const ws = this.#ws;
     this.#ws = null;
     if (ws) { ws.onclose = ws.onmessage = null; ws.close(); }
+    // The server takes the old connection's end as a refusal.
+    this.decide(false);
+    this.#emit('lost');
     this.connect();
   }
 
@@ -79,6 +82,7 @@ export class Client extends EventTarget {
     this.#set({ connected: false, agentListening: false });
     // Whoever asked can't hear an answer now, and silence means no.
     this.decide(false);
+    this.#emit('lost');
     const wait = Math.min(500 * 2 ** this.#retry++, 8000) * (0.7 + Math.random() * 0.6);
     this.#timer = setTimeout(async () => {
       // A refused socket gives no reason, so ask: a revoked device should stop trying.
@@ -88,7 +92,8 @@ export class Client extends EventTarget {
     }, wait);
   }
 
-  #send(message) {
+  /** Sends the server a message of its own `type`. False if it can't be sent now. */
+  send(message) {
     if (this.#ws?.readyState !== 1) return false;
     this.#ws.send(JSON.stringify(message));
     return true;
@@ -107,14 +112,14 @@ export class Client extends EventTarget {
 
   #problem(kind, text) {
     if (kind !== 'warn') this.#note(text);
-    this.#send({ type: 'problem', kind, text });
+    this.send({ type: 'problem', kind, text });
   }
 
   #take(m) {
     if (m.type === 'welcome') {
       this.#retry = 0;
       this.#set({ connected: true, agentListening: !!m.listening, device: m.name });
-      for (const held of this.#outbox.splice(0)) this.#send(held);
+      for (const held of this.#outbox.splice(0)) this.send(held);
     } else if (m.type === 'listening') {
       // An agent that waits for the next thing has finished with the last.
       if (m.on) this.#pending = false;
@@ -124,10 +129,12 @@ export class Client extends EventTarget {
     else if (m.type === 'build_failed') this.#note(`The code didn't compile, so nothing changed.\n${m.text}`);
     else if (m.type === 'ask') {
       this.#answer(m.method, m.params ?? {}).then(
-        (value) => this.#send({ type: 'result', id: m.id, value }),
-        (e) => this.#send({ type: 'result', id: m.id, error: e?.message ?? String(e) }),
+        (value) => this.send({ type: 'result', id: m.id, value }),
+        (e) => this.send({ type: 'result', id: m.id, error: e?.message ?? String(e) }),
       );
     }
+    // For whoever else on the page talks to the server, as host/live/agent.js does.
+    else this.#emit('message', m);
   }
 
   async #answer(method, params) {
@@ -246,7 +253,7 @@ export class Client extends EventTarget {
     const { input } = this.#app.x;
     if (input[abi.IN_MODE] !== this.#mode) {
       this.#mode = input[abi.IN_MODE];
-      this.#send({ type: 'mode', mode: MODES[this.#mode] });
+      this.send({ type: 'mode', mode: MODES[this.#mode] });
     }
     if (this.#mode !== 0) {
       // On the left controller, holding Y talks and tapping it opens the panel.
@@ -394,7 +401,7 @@ export class Client extends EventTarget {
     this.#pending = true;
     this.#waiting = !this.state.agentListening && !this.state.agent.working;
     this.spoke = how === 'spoken';
-    if (!this.#send(message)) {
+    if (!this.send(message)) {
       this.#outbox.push(message);
       if (this.#outbox.length > 20) this.#outbox.shift();
       this.#note('Not connected right now. This will be sent when the connection is back.');
