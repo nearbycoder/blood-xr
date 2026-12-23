@@ -35,6 +35,8 @@ pub struct Job {
     stage: u32
     at: u64
     in_at: u64
+    stand: u64
+    tri: u64
     tries: u32
     /// The skin being made just now, if one is.
     skin: Vec<Skin>
@@ -50,13 +52,13 @@ pub struct Job {
 }
 
 /// `source` holds looks, define, parts and detail. `kept` are pieces of an earlier build of it.
-pub fn Job.new(source: std.json.Value, stock: std.json.Value, move kept: Vec<Piece>) -> Job {
-    let plan = read(source, stock)
+pub fn Job.new(source: std.json.Value, move kept: Vec<Piece>) -> Job {
+    let plan = read(source)
     let far = bxr_reach(plan)
-    let tol = std.f32.clamp(far / 3600.0, 0.0002, 0.03) / plan.detail
+    let tol = std.f32.clamp(far / 3600.0, 0.00005, 0.03) / plan.detail
     let n = plan.items.len()
     Job {
-        plan, pieces: kept, tol, stage: 0, at: 0, in_at: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
+        plan, pieces: kept, tol, stage: 0, at: 0, in_at: 0, stand: 0, tri: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
         built: Built { sheets: [], stands: [], triangles: 0, draws: 0, bounds: math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.ZERO } }
         shadow: Shadow.new(math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.splat(0.01) }), shadow_of: NONE, shade_floor: false
     }
@@ -221,7 +223,10 @@ priv fn Job.weigh(mut j: Job) {
 priv fn Job.surface(j: Job, l: Laid, outer: Frame) -> Option<Frame> {
     let part: u32 = NONE
     for k in 0..j.plan.parts.len() { if j.plan.parts[k] == l.part { part = k.to_u32() } }
-    if part == NONE { return .None }
+    let inside = "${l.near}/"
+    let close = false
+    for it in j.plan.items { if it.label == l.near || it.label.starts_with(inside) { close = true; break } }
+    if part == NONE && !close { return .None }
     let best = std.f32.INFINITY
     let hit = math.Vec3.ZERO
     let normal = math.Vec3.Y
@@ -239,7 +244,8 @@ priv fn Job.surface(j: Job, l: Laid, outer: Frame) -> Option<Frame> {
     let way = outer.m.mul_vec3(dir).normalize_or_zero()
     for i in 0..j.plan.items.len() {
         let it = j.plan.items[i]
-        if it.part != part || it.laid is .Some(_) { continue }
+        if it.laid is .Some(_) { continue }
+        if close { if it.label != l.near && !it.label.starts_with(inside) { continue } } else if it.part != part { continue }
         let bases: Vec<Frame> = [HERE]
         if it.mover != NONE { bases = j.plan.movers[it.mover.to_u64()].before.clone() }
         for o in bases { for a in it.before { for b in it.after {
@@ -445,18 +451,22 @@ priv fn Job.darken(mut j: Job) {
         j.in_at = 1
         return
     }
-    // in_at counts sheets here, each drawn whole: even the largest takes about a millisecond.
+    // in_at counts sheets here, and a sheet of a moving part is drawn at each of its stands.
     let i = j.in_at - 1
     if i < j.built.sheets.len() {
         let mover = j.built.sheets[i].mover
-        if mover == who { j.shadow.draw(j.built.sheets[i].mesh, 0, j.built.sheets[i].mesh.triangle_count()) }
-        else if who == NONE {
-            for f in j.stands[mover.to_u64()] {
+        let stands: u64 = if mover == who { 1 } else if who == NONE { j.stands[mover.to_u64()].len() } else { 0 }
+        if j.stand < stands {
+            if mover == who { j.tri = j.shadow.draw(j.built.sheets[i].mesh, j.tri) }
+            else {
                 let there = bxr.geo.Mesh.new()
-                put_in(mut there, j.built.sheets[i].mesh, f)
-                j.shadow.draw(there, 0, there.triangle_count())
+                put_in(mut there, j.built.sheets[i].mesh, j.stands[mover.to_u64()][j.stand])
+                j.tri = j.shadow.draw(there, j.tri)
             }
+            if j.tri >= j.built.sheets[i].mesh.triangle_count() { j.tri = 0; j.stand += 1 }
+            return
         }
+        j.stand = 0
         j.in_at += 1
         return
     }

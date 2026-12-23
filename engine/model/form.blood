@@ -392,6 +392,117 @@ fn turned(profile: [math.Vec2], thick: f32, f: Fine) -> bxr.geo.Mesh {
 }
 
 /// Sets what the shade reads from texture coordinates: in full light, and the first of its colours.
+/// A thin surface that runs through curves, one after the other: a sail, a wing's skin, a flag, a cape.
+/// Curves are matched along their length, however many points each has.
+fn cloth(curves: [Vec<math.Vec3>], thick: f32, straight: bool, f: Fine) -> bxr.geo.Mesh {
+    let long: f32 = 0.0
+    for c in curves { let n: f32 = 0.0; for i in 1..c.len() { n += c[i].distance(c[i - 1]) }; long = std.f32.max(long, n) }
+    let deep: f32 = 0.0
+    for i in 1..curves.len() { deep += curves[i][0].distance(curves[i - 1][0]) + curves[i][curves[i].len() - 1].distance(curves[i - 1][curves[i - 1].len() - 1]) }
+    // Bends are at most a good part of the whole, which sets how many flat pieces they take.
+    let wide = std.num.clamp(whole(std.f32.sqrt(long / (f.tol * 24.0))), 4, 40) + 1
+    let each = if straight { 1 } else { std.num.clamp(whole(std.f32.sqrt(deep * 0.5 / (curves.len() - 1).to_f32() / (f.tol * 24.0))), 2, 16) }
+    let across: Vec<math.Vec3> = []
+    for c in curves { evenly(mut across, c, wide, straight) }
+    let count = (curves.len() - 1) * each + 1
+    let p: Vec<math.Vec3> = []
+    for i in 0..count {
+        let k = std.num.min(i / each, curves.len() - 2)
+        let t = (i - k * each).to_f32() / each.to_f32()
+        for j in 0..wide {
+            let b = across[k * wide + j]
+            let c = across[(k + 1) * wide + j]
+            if straight { p.push(b.lerp(c, t)); continue }
+            let a = if k > 0 { across[(k - 1) * wide + j] } else { b.scale(2.0).sub(c) }
+            let d = if k + 2 < curves.len() { across[(k + 2) * wide + j] } else { c.scale(2.0).sub(b) }
+            // Where curves start at one point there is nothing to run between.
+            p.push(if b.distance_sq(c) < 1.0e-10 { b } else { between(a, b, c, d, t) })
+        }
+    }
+    let m = bxr.geo.Mesh.new()
+    let n: Vec<math.Vec3> = []
+    for i in 0..count { for j in 0..wide {
+        let u = p[i * wide + std.num.min(j + 1, wide - 1)].sub(p[i * wide + (if j > 0 { j - 1 } else { 0 })])
+        let v = p[std.num.min(i + 1, count - 1) * wide + j].sub(p[(if i > 0 { i - 1 } else { 0 }) * wide + j])
+        n.push(u.cross(v).normalize_or_zero())
+    } }
+    // Where the surface runs together in a point it has the direction of what is next to it.
+    for i in 0..count { for j in 0..wide { if n[i * wide + j].length_sq() < 0.5 { n[i * wide + j] = n[i * wide + (if j + 1 < wide { j + 1 } else { j - 1 })] } } }
+    let half = thick * 0.5
+    for side in 0..2u64 { for i in 0..p.len() {
+        let out = if side == 0 { n[i] } else { n[i].neg() }
+        let _ = m.vertex(p[i].add(out.scale(half)), out, 1.0, 0.0)
+    } }
+    let back = p.len().to_u32()
+    let w = wide.to_u32()
+    for i in 0..(count - 1).to_u32() { for j in 0..w - 1 {
+        let (a, b, c, d) = (i * w + j, i * w + j + 1, i * w + w + j + 1, i * w + w + j)
+        m.triangle(a, b, c)
+        m.triangle(a, c, d)
+        m.triangle(back + a, back + c, back + b)
+        m.triangle(back + a, back + d, back + c)
+    } }
+    // The rim, walked round so that the surface is on its left.
+    let rim: Vec<u32> = []
+    for j in 0..w - 1 { rim.push(j) }
+    for i in 0..count.to_u32() - 1 { rim.push(i * w + w - 1) }
+    for j in 0..w - 1 { rim.push(count.to_u32() * w - 1 - j) }
+    for i in 0..count.to_u32() - 1 { rim.push((count.to_u32() - 1 - i) * w) }
+    for k in 0..rim.len() {
+        let a = rim[k].to_u64()
+        let b = rim[(k + 1) % rim.len()].to_u64()
+        let out = p[b].sub(p[a]).cross(n[a]).normalize_or_zero()
+        let q = [a, b]
+        let first = m.vertex_count().to_u32()
+        for side in 0..2u64 { for x in q { let _ = m.vertex(p[x].add(n[x].scale(if side == 0 { half } else { -half })), out, 1.0, 0.0) } }
+        m.triangle(first, first + 2, first + 1)
+        m.triangle(first + 1, first + 2, first + 3)
+    }
+    m
+}
+
+/// Adds `count` points to a list, evenly spaced along a curve.
+priv fn evenly(mut to: Vec<math.Vec3>, points: [math.Vec3], count: u64, straight: bool) {
+    let line = if straight { points.to_vec() } else { smooth_path(points, false, 12) }
+    let run: Vec<f32> = [0.0f32]
+    for i in 1..line.len() { run.push(run[i - 1] + line[i].distance(line[i - 1])) }
+    let long = run[run.len() - 1]
+    let i: u64 = 0
+    for k in 0..count {
+        let at = long * k.to_f32() / (count - 1).to_f32()
+        while i + 2 < line.len() && run[i + 1] < at { i += 1 }
+        let t = std.f32.clamp((at - run[i]) / std.f32.max(run[i + 1] - run[i], 0.0000001), 0.0, 1.0)
+        to.push(line[i].lerp(line[i + 1], t))
+    }
+}
+
+/// A leaf, petal, feather or blade: it grows up from the origin, faces +z and bends back by `droop` of
+/// its length. Two thin sides of a few triangles each, because there are always many of them.
+fn leaf(long: f32, wide: f32, droop: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let back = -droop * long
+    let half = wide * 0.5
+    let p = [
+        math.Vec3.ZERO, math.Vec3.new(-half, long * 0.4, back * 0.12), math.Vec3.new(0.0, long * 0.4, back * 0.12 - half * 0.35)
+        math.Vec3.new(half, long * 0.4, back * 0.12), math.Vec3.new(0.0, long, back)
+    ]
+    let tris: [u64; 12] = [0, 2, 1, 0, 3, 2, 1, 2, 4, 2, 3, 4]
+    for side in 0..2u64 {
+        let first = m.vertex_count()
+        for q in p {
+            // Turned a little to the edge it is near, so that it isn't lit like a flat card.
+            let n = math.Vec3.new(q.x / half * 0.45, 0.25, 1.0).normalize_or_zero()
+            let _ = m.vertex(q, if side == 0 { n } else { n.neg() }, 1.0, 0.0)
+        }
+        for t in 0..4u64 {
+            let (a, b, c) = (tris[t * 3], tris[t * 3 + 1], tris[t * 3 + 2])
+            if side == 0 { m.triangle((first + a).to_u32(), (first + b).to_u32(), (first + c).to_u32()) }
+            else { m.triangle((first + a).to_u32(), (first + c).to_u32(), (first + b).to_u32()) }
+        }
+    }
+    m
+}
+
 fn bare(mut m: bxr.geo.Mesh) { for i in 0..m.vertex_count() { m.set_uv(i, math.Vec2.new(1.0, 0.0)) } }
 
 /// A flat outline with thickness, about the middle of Z, whose edges are rounded by `bevel`.

@@ -129,7 +129,7 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   out.uv = uv;
   out.skin = vec4f(position * scale.xyz * material.params.y, scale.w);
   if (MADE) {
-    out.skin = vec4f(position * scale.xyz, uv.x);
+    out.skin = vec4f(position, uv.x);
     out.facing = vec4f(normal, uv.y);
   }
   if (SHADE == TEXT) {
@@ -435,7 +435,9 @@ fn relief(at: vec3f) -> vec4f {
       let r1 = cross(sy, vec3f(n));
       let r2 = cross(vec3f(n), sx);
       let det = dot(sx, r1);
-      let rise = f32(o.y) * material.params.z * f32(strength);
+      // A model that was made smaller keeps its pattern, whose relief shrinks with it.
+      let shrunk = (length(sx) + length(sy)) / max(length(dpdx(p)) + length(dpdy(p)), 1e-9);
+      let rise = f32(o.y) * material.params.z * f32(strength) * shrunk;
       let slope = (dpdx(rise) * r1 + dpdy(rise) * r2) * sign(det);
       bumped = normalize(n + real3(clamp(slope / max(abs(det), 1e-12), vec3f(-1.2), vec3f(1.2))));
     }

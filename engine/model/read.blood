@@ -23,7 +23,8 @@ fn turned_by(d: math.Vec3) -> math.Mat3 {
 }
 
 /// Laid on the surface of another part: from one side, at a place seen from there, and that far off it.
-struct Laid { part: str, view: View, at: math.Vec2, off: f32 }
+/// A part in the same group, `near`, is meant before one of the whole model.
+struct Laid { part: str, near: str, view: View, at: math.Vec2, off: f32 }
 
 struct Item {
     /// Which of the named parts it belongs to, and which moving part, or `NONE`.
@@ -76,19 +77,22 @@ struct Within {
     depth: u32
 }
 
-struct Reader { plan: Plan, looks: std.json.Value, define: std.json.Value, stock: std.json.Value }
+struct Reader { plan: Plan, looks: std.json.Value, define: std.json.Value, ready: Vec<Fetched> }
 
-const SHAPES: [str; 12] = ["body", "tube", "lathe", "plate", "box", "ball", "rod", "ring", "skin", "coil", "parts", "use"]
-const ALSO: [str; 22] = ["cylinder", "rod", "cone", "rod", "sphere", "ball", "ellipsoid", "ball", "torus", "ring", "pipe", "tube", "sweep", "tube", "extrude", "plate", "revolve", "lathe", "group", "parts", "blob", "skin"]
-const PLACING: [str; 19] = ["name", "at", "turn", "scale", "axis", "look", "mirror", "around", "copies", "along", "on", "from", "moves", "pivot", "cut", "swell", "round", "taper", "detail"]
+/// A ready part of the library that this model has asked for, read once.
+struct Fetched { name: str, what: std.json.Value }
+
+const SHAPES: [str; 14] = ["body", "tube", "lathe", "plate", "box", "ball", "rod", "ring", "skin", "coil", "leaf", "sheet", "parts", "use"]
+const ALSO: [str; 28] = ["cylinder", "rod", "cone", "rod", "sphere", "ball", "ellipsoid", "ball", "torus", "ring", "pipe", "tube", "sweep", "tube", "extrude", "plate", "revolve", "lathe", "group", "parts", "blob", "skin", "surface", "sheet", "cloth", "sheet", "loft", "body"]
+const PLACING: [str; 21] = ["name", "at", "turn", "scale", "axis", "look", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot", "cut", "swell", "round", "taper", "bumps", "detail"]
 
 /// Everything a description says, with whatever could not be used left out and told in `problems`.
-fn read(source: std.json.Value, stock: std.json.Value) -> Plan {
+fn read(source: std.json.Value) -> Plan {
     let r = Reader {
         plan: Plan { items: [], movers: [], parts: [], looks: [], stuff: [], detail: 1.0, problems: [] }
         looks: part_of(source, "looks")
         define: part_of(source, "define")
-        stock: stock.clone()
+        ready: []
     }
     if source.get_view("detail") is .Some(d) { r.plan.detail = std.f32.clamp((d.as_f64() ?? 1.0).to_f32(), 0.2, 3.0) }
     let .Some(parts) = source.get_view("parts") else { return move r.plan }
@@ -98,7 +102,7 @@ fn read(source: std.json.Value, stock: std.json.Value) -> Plan {
 }
 
 /// Reads a description without making anything.
-pub fn look_over(source: std.json.Value) -> Plan { read(source, stock()) }
+pub fn look_over(source: std.json.Value) -> Plan { read(source) }
 
 pub fn Plan.item_count(p: Plan) -> u64 { p.items.len() }
 
@@ -116,7 +120,7 @@ pub fn Plan.empty_parts(p: Plan) -> Vec<str> {
 pub fn shape_names() -> Vec<str> { SHAPES.to_vec() }
 
 fn Reader.wrong(mut r: Reader, where: str, text: str) {
-    if r.plan.problems.len() < 12 { r.plan.problems.push(if where.is_empty() { text.clone() } else { "\"$where\": $text." }) }
+    if r.plan.problems.len() < 12 { r.plan.problems.push(if where.is_empty() { text.clone() } else { "\"$where\": $text${if text.ends_with(".") || text.ends_with("?") { "" } else { "." }}" }) }
 }
 
 /// Parts by name, or a list of them.
@@ -150,6 +154,8 @@ fn Reader.one(mut r: Reader, p: std.json.Value, name: str, w: Within) {
 /// The shape a part has, by the name used here.
 fn shape_of(p: std.json.Value) -> str fails { Wrong } {
     let .Object { keys, .. } = p else { fail Wrong { text: "a part is an object such as {\"box\": [1, 0.5, 1], \"at\": [0, 0.25, 0]}, not ${short(p)}" } }
+    // What a ready part takes may be called like a shape.
+    if p.get_view("use") is .Some(_) { return "use" }
     let found = ""
     for i in 0..keys.len() {
         for s in SHAPES { if s == keys[i] {
@@ -170,15 +176,15 @@ fn fields_of(shape: str) -> Vec<str> {
     if shape == "tube" { return ["tube", "loop", "straight", "flat", "section", "twist"] }
     if shape == "lathe" { return ["lathe", "smooth", "thick"] }
     if shape == "plate" { return ["plate", "deep", "view", "smooth", "holes", "bevel"] }
-    if shape == "skin" { return ["skin", "blend"] }
-    if shape == "coil" { return ["coil"] }
+    if shape == "skin" { return ["skin", "both", "blend"] }
+    if shape == "sheet" { return ["sheet", "thick", "straight"] }
     [shape.clone()]
 }
 
 fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: Within) fails { Wrong } {
     if w.depth > 8 { fail Wrong { text: "is too deep: groups go eight deep, and a part can't use itself" } }
     let shape = shape_of(given)?
-    let look = match given.get_view("look") { .Some(l) => l.as_str() ?? fail Wrong { text: "\"look\" is a name from \"looks\" or words such as \"red car paint\"" }, .None => w.look.clone() }
+    let look = match given.get_view("look") { .Some(l) => look_name(l), .None => w.look.clone() }
 
     let fresh: Vec<Frame> = r.copies(given)?
     let before = w.before.clone()
@@ -186,11 +192,14 @@ fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: 
     let laid = w.laid.clone()
     if given.get_view("on") is .Some(on) {
         if laid is .Some(_) { fail Wrong { text: "lies on a part and is inside a group that does too; only one of them can" } }
-        laid = .Some(Laid { part: on.as_str() ?? fail Wrong { text: "\"on\" is the name of another part" }, ..read_laid(given)? })
+        let other = on.as_str() ?? fail Wrong { text: "\"on\" is the name of another part" }
+        laid = .Some(Laid { part: other, near: if w.label.is_empty() { other.clone() } else { "${w.label}/$other" }, ..read_laid(given)? })
         // Mirrored and repeated as a whole; the place on the surface is found for each.
         let own = r.copies(without(given, ["at", "turn", "scale", "axis"]))?
         before = combine(before, own)?
         after = combine(after, [local_frame(given, false)?])?
+        // What has a front, such as a window or a dial, turns that away from the surface.
+        if shape == "use" { if r.definition(given)?.get_view("front") is .Some(_) { after = combine(after, [Frame { m: turned_by(math.Vec3.new(-90.0, 0.0, 0.0)), t: math.Vec3.ZERO }])? } }
     } else if laid is .Some(_) { after = combine(after, fresh)? } else { before = combine(before, fresh)? }
 
     let mover = w.mover
@@ -214,7 +223,7 @@ fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: 
         return
     }
     known(given, joined(PLACING, fields_of(shape)), "a \"$shape\"")?
-    let spec = without(given, ["name", "at", "turn", "scale", "axis", "mirror", "around", "copies", "along", "on", "from", "moves", "pivot"])
+    let spec = without(given, ["name", "at", "turn", "scale", "axis", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot"])
     let text = spec.encode()
     // Each look named in it, and the shape's own, get a number.
     let id = r.look(inner.look, label)
@@ -326,6 +335,7 @@ fn Reader.copies(r: Reader, p: std.json.Value) -> Vec<Frame> fails { Wrong } {
         out = combine(row, out)?
     }
     if p.get_view("along") is .Some(a) { out = combine(along(a)?, out)? }
+    if p.get_view("scatter") is .Some(s) { out = combine(scattered(nums(s, "scatter", 4, 6)?), out)? }
     if p.get_view("mirror") is .Some(m) {
         let axis = if m.as_str_view() is .Some(s) { axis_named(s)? } else { math.Vec3.X }
         if m.as_bool() ?? true {
@@ -334,6 +344,53 @@ fn Reader.copies(r: Reader, p: std.json.Value) -> Vec<Frame> fails { Wrong } {
         }
     }
     out
+}
+
+/// Places spread over an egg with these half axes, their y pointing outwards, or over flat ground when
+/// it has no height. [count, rx, ry, rz, how much they vary, seed]
+priv fn scattered(n: [f32]) -> Vec<Frame> {
+    let count = std.num.clamp(whole(n[0] - 0.5), 1, 3000)
+    let half = math.Vec3.new(n[1].abs(), n[2].abs(), n[3].abs())
+    let vary = std.f32.clamp(if n.len() > 4 { n[4] } else { 0.3 }, 0.0, 1.0)
+    let dice = Dice { at: (if n.len() > 5 { n[5] } else { 1.0 }).to_bits().to_u64() ^ 0x9e37_79b9_7f4a_7c15 }
+    let flat = half.y < 0.00001
+    let out: Vec<Frame> = []
+    for i in 0..count {
+        // Steps of the golden angle leave no gaps and no rows. The dice take away what order is left.
+        let t = (i.to_f32() + 0.5 + (dice.roll() - 0.5) * vary * 2.0) / count.to_f32()
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.399_963 + (dice.roll() - 0.5) * vary * 2.0)
+        let up = math.Vec3.Y
+        let at = math.Vec3.ZERO
+        if flat {
+            let r = std.f32.sqrt(std.f32.max(t, 0.0))
+            at = math.Vec3.new(c * r * half.x, 0.0, s * r * half.z)
+        } else {
+            let y = std.f32.clamp(1.0 - 2.0 * t, -1.0, 1.0)
+            let r = std.f32.sqrt(1.0 - y * y)
+            let d = math.Vec3.new(c * r, y, s * r)
+            at = d.mul(half).scale(1.0 - dice.roll() * vary * 0.35)
+            up = d.div(half.max(math.Vec3.splat(0.0001))).normalize_or_zero()
+        }
+        let side = (if up.z.abs() < 0.9 { math.Vec3.Z } else { math.Vec3.X }).cross(up).normalize_or_zero()
+        let (a, b) = std.f32.sin_cos(dice.roll() * std.f32.TAU)
+        let ahead = side.cross(up)
+        let x = side.scale(b).add(ahead.scale(a))
+        let k = 1.0 + (dice.roll() - 0.5) * vary * 1.4
+        out.push(Frame { m: math.Mat3.from_cols(x.scale(k), up.scale(k), x.cross(up).scale(k)), t: at })
+    }
+    out
+}
+
+/// Random numbers that come out the same each time a model is made.
+struct Dice { at: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> f32 {
+    d.at += 0x9e37_79b9_7f4a_7c15
+    let z = d.at
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    ((z ^ (z >> 31)) >> 40).to_f32() / 16777216.0
 }
 
 /// Places along a smooth path, evenly spaced, looking the way it goes with their z.
@@ -384,24 +441,38 @@ priv fn read_laid(p: std.json.Value) -> Laid fails { Wrong } {
     let view = view_named(match p.get_view("from") { .Some(v) => v.as_str() ?? "", .None => "top" })?
     let at = nums_or(p, "at", 2, 3, [0.0f32, 0.0])?
     if view == .Side { view = .Right }
-    Laid { part: "", view, at: math.Vec2.new(at[0], at[1]), off: if at.len() > 2 { at[2] } else { 0.0 } }
+    Laid { part: "", near: "", view, at: math.Vec2.new(at[0], at[1]), off: if at.len() > 2 { at[2] } else { 0.0 } }
 }
 
-/// A part that stands for a definition: of this model, or of the library.
-fn Reader.used(mut r: Reader, given: std.json.Value, w: Within) fails { Wrong } {
+/// A definition of the library, read when it is first asked for.
+fn Reader.ready_part(mut r: Reader, name: str) -> Option<std.json.Value> {
+    for d in r.ready { if d.name == name { return .Some(d.what.clone()) } }
+    let what = ready(name)?
+    r.ready.push(Fetched { name: name.clone(), what: what.clone() })
+    .Some(what)
+}
+
+/// What a "use" stands for: a definition of this model, or of the library.
+fn Reader.definition(mut r: Reader, given: std.json.Value) -> std.json.Value fails { Wrong } {
     let name = match given.get_view("use") { .Some(n) => n.as_str() ?? "", .None => "" }
-    let made = match r.define.get_view(name) {
+    match r.define.get_view(name) {
         .Some(d) => d.to_owned()
-        .None => match r.stock.get_view(name) {
-            .Some(d) => d.to_owned()
+        .None => match r.ready_part(name) {
+            .Some(d) => d
             .None => {
                 let all: Vec<str> = []
                 if r.define is .Object { keys, .. } { for i in 0..keys.len() { all.push(keys[i].clone()) } }
-                if r.stock is .Object { keys, .. } { for i in 0..keys.len() { all.push(keys[i].clone()) } }
+                for x in READY { all.push(x.name.clone()) }
                 fail Wrong { text: "there is no ready part \"$name\". ${nearest(all, name)}" }
             }
         }
     }
+}
+
+/// A part that stands for a definition.
+fn Reader.used(mut r: Reader, given: std.json.Value, w: Within) fails { Wrong } {
+    let name = match given.get_view("use") { .Some(n) => n.as_str() ?? "", .None => "" }
+    let made = r.definition(given)?
     let params = part_of(made, "params")
     // Whatever isn't about placing it must be one of its parameters.
     let own: Vec<str> = ["use"]
@@ -417,16 +488,19 @@ fn Reader.used(mut r: Reader, given: std.json.Value, w: Within) fails { Wrong } 
     let env = merged(params, given_values)
     // A parameter may be worked out from others, which come before it.
     env = worked_out(env, env)?
-    let body = worked_out(without(made, ["params", "about"]), env)?
+    let body = worked_out(without(made, ["params", "about", "front"]), env)?
     let shape = shape_of(body)?
     let look = body.get_view("look")
-    let inner = Within { look: if w.look.is_empty() { if look is .Some(l) { l.as_str() ?? "" } else { "" } } else { w.look.clone() }, ..w.clone() }
+    let inner = Within { look: if w.look.is_empty() { if look is .Some(l) { look_name(l) } else { "" } } else { w.look.clone() }, ..w.clone() }
     if shape == "parts" {
         if body.get_view("parts") is .Some(parts) { r.many(parts, inner) }
         return
     }
     r.place(body, w.label, w.part, inner)?
 }
+
+/// What a look is known by: its name or words, or all of an object written in place.
+fn look_name(v: std.json.Value) -> str { v.as_str() ?? (if v.is_object() { v.encode() } else { "" }) }
 
 /// The number of a look, which is made when it is first used.
 fn Reader.look(mut r: Reader, name: str, label: str) -> u32 {
@@ -435,7 +509,7 @@ fn Reader.look(mut r: Reader, name: str, label: str) -> u32 {
     let made = try {
         match r.looks.get_view(want) {
             .Some(v) => look_from(v)?
-            .None => look_in_words(want)?
+            .None => if want.starts_with("{") { look_from(std.json.Value.parse(want) catch { std.json.Bad { .. } => std.json.Value.Null })? } else { look_in_words(want)? }
         }
     } catch { Wrong { text } => { r.wrong(label, "look \"$want\": $text"); look_plain() } }
     r.plan.looks.push(want)
@@ -446,8 +520,8 @@ fn Reader.look(mut r: Reader, name: str, label: str) -> u32 {
 /// Looks named inside cuts are numbered before anything is made.
 fn Reader.cut_looks(mut r: Reader, c: std.json.Value, label: str) {
     if c.is_array() { for i in 0..c.len() { if c.at_view(i) is .Some(x) { r.cut_looks(x, label) } }; return }
-    if c.get_view("look") is .Some(l) { let _ = r.look(l.as_str() ?? "", label) }
-    if c.get_view("trim") is .Some(t) { if t.at_view(1) is .Some(l) { let _ = r.look(l.as_str() ?? "", label) } }
+    if c.get_view("look") is .Some(l) { let _ = r.look(look_name(l), label) }
+    if c.get_view("trim") is .Some(t) { if t.at_view(1) is .Some(l) { let _ = r.look(look_name(l), label) } }
 }
 
 fn Plan.look_named(p: Plan, name: str) -> u32 {

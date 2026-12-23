@@ -120,7 +120,7 @@ void main() {
   v_clock = i_scale.w;
 #endif
 #ifdef MADE
-  v_made = vec4(a_pos * i_scale.xyz, a_uv.x);
+  v_made = vec4(a_pos, a_uv.x);
   v_facing = vec4(a_normal.xyz, a_uv.y);
 #endif
 #if SHADE == GLOW
@@ -479,7 +479,9 @@ void main() {
   highp vec3 sx = dFdx(v_view), sy = dFdy(v_view);
   highp vec3 r1 = cross(sy, n), r2 = cross(n, sx);
   highp float det = dot(sx, r1);
-  highp float rise = o.y * m_params.z * m_params.w;
+  // A model that was made smaller keeps its pattern, whose relief shrinks with it.
+  highp float shrunk = (length(sx) + length(sy)) / max(length(dFdx(p)) + length(dFdy(p)), 1e-9);
+  highp float rise = o.y * m_params.z * m_params.w * shrunk;
   highp vec3 slope = (dFdx(rise) * r1 + dFdy(rise) * r2) * sign(det);
   highp float size = abs(det);
   bumped = normalize(n + vec3(clamp(slope / max(size, 1e-12), -1.2, 1.2)));
