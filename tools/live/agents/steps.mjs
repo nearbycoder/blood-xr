@@ -11,7 +11,7 @@ const TITLES = {
   world_describe: ['Looking around', 'Looked around'], world_list: ['Looking for things', 'Looked for things'], world_get: ['Looking closely', 'Looked closely'],
   world_pointing: ['Looking where you point', 'Looked where you point'], world_screenshot: ['Looking at the picture', 'Looked at a picture'],
   scene_plan: ['Reading the room plan', 'Read the room plan'],
-  world_edit: ['Changing the world', 'Changed the world'], model_help: ['Reading how to make models', 'Read how to make models'], world_undo: ['Undoing', 'Took changes back'],
+  world_edit: ['Changing the world', 'Changed the world'], model_help: ['Reading how to make models', 'Read how to make models'], model_keep: ['Keeping a model', 'Kept a model'], world_undo: ['Undoing', 'Took changes back'],
   experience_tools: ['Looking around', 'Looked at what the experience can do'], experience_call: ['Using the experience', 'Used the experience'],
   browser_find: ['Looking for a picture of it', 'Found a picture and made it'], browser: ['Using the browser', 'Used the browser'], browser_pluck: ['Taking it out of the page', 'Took it out of the page'], browser_look: ['Looking at the page', 'Looked at the page'],
   source_read: ['Reading the code', 'Read the code'], source_write: ['Changing the code', 'Changed the code'], rebuild: ['Building', 'Built it'],
@@ -50,6 +50,7 @@ function about(tool, input, reply) {
     case 'browser': return [input.do, input.to].filter(Boolean).join(' ');
     case 'browser_find': return input.next ? 'another one' : String(input.find ?? '');
     case 'browser_pluck': return reply?.taking ? `a ${readable(reply.taking)}` : '';
+    case 'model_keep': return `${input.model ?? ''}, ${input.in === 'source' ? 'in the code' : 'in your library'}`;
     case 'rebuild': return reply?.ms ? `in ${(reply.ms / 1000).toFixed(1)} s` : '';
     case 'agent_settings': return readable(input);
     case 'command': return input.command ?? '';

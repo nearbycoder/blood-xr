@@ -2,7 +2,7 @@
 // paid for with every turn.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MODEL_EXAMPLE, MODEL_HELP, TOPICS, guide, readyParts } from '../../tools/live/models.mjs';
+import { MODEL_EXAMPLE, MODEL_HELP, TOPICS, guide, readyParts, wholeThings } from '../../tools/live/models.mjs';
 
 const json = (text) => JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
 
@@ -20,9 +20,12 @@ test('the short text names every ready part, and its example uses only those', (
   const names = readyParts();
   assert.ok(names.length > 70 && names.includes('wheel'));
   assert.ok(names.every((n) => MODEL_HELP.includes(n)));
-  for (const part of Object.values(json(MODEL_EXAMPLE).parts)) if (part.use) assert.ok(names.includes(part.use), part.use);
+  assert.ok(wholeThings().includes('sports car') && wholeThings().every((n) => MODEL_HELP.includes(n) && guide('format').includes(n)));
+  const [whole, rough] = MODEL_EXAMPLE.split('\n').map(json);
+  assert.ok(wholeThings().includes(whole.like));
+  for (const part of Object.values(rough.parts)) if (part.use) assert.ok(names.includes(part.use), part.use);
 });
 
 test('what is sent with every turn stays short', () => {
-  assert.ok(MODEL_HELP.length + MODEL_EXAMPLE.length < 4000, `${MODEL_HELP.length} and ${MODEL_EXAMPLE.length}`);
+  assert.ok(MODEL_HELP.length + MODEL_EXAMPLE.length < 6000, `${MODEL_HELP.length} and ${MODEL_EXAMPLE.length}`);
 });

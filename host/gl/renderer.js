@@ -445,7 +445,7 @@ export class GLRenderer {
     if (this.textureIds[i] === abi.TEX_FONT && this.textures.font === null) return false;
     // While fog's programs compile, the ones without it are better than nothing, and the reverse.
     const key = this.keys[i] | this.#dissolve | multiview;
-    if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG)))) {
+    if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG))) && !this.#useSimpler(key | this.#fog)) {
       return false;
     }
     this.#material = i;
@@ -461,6 +461,15 @@ export class GLRenderer {
     const cull = (flags & abi.MATF_TWO_SIDED) === 0 && !(this.keys[i] & KEY_CUT);
     this.#setState(this.blends[i], cull, (flags & abi.MATF_NO_DEPTH_WRITE) === 0);
     return true;
+  }
+
+  // A model that somebody watches being made gets materials all the time. Until its own program is
+  // there, one without the pattern shows the surface plain, which is better than a car with no body.
+  #useSimpler(key) {
+    if (!(key & (KEY_MADE | KEY_TWO_SIDED))) return false;
+    const plain = key & ~(KEY_TWO_SIDED | PATTERNS << PATTERN_SHIFT);
+    return this.programs.has(normalizeKey(plain)) ? this.#useProgram(normalizeKey(plain))
+      : this.programs.has(normalizeKey(plain & ~KEY_MADE)) && this.#useProgram(normalizeKey(plain & ~KEY_MADE));
   }
 
   #useProgram(key) {

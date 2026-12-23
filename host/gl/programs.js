@@ -20,6 +20,9 @@ export class Programs {
     return null;
   }
 
+  /** True if it can be used now. Asks for nothing. */
+  has(key) { return this.byKey.get(key)?.ready != null; }
+
   #start(key) {
     const { gl } = this;
     const source = programSource(key);
