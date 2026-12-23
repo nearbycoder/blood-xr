@@ -7,15 +7,17 @@ import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
 import { Menu } from './menu.js';
 import { canGoBack, follow, goBack, homeOf, isLeaving, startOf } from './navigate.js';
+import { Room } from './room.js';
 import { settings } from './settings.js';
 import { createQuality } from './xr/adapt.js';
 import { createXRInput } from './xr/input.js';
-import { openSession, SessionError } from './xr/session.js';
+import { openSession, SessionError, supportedModes } from './xr/session.js';
 
 const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant step
 // Canvas pixels per CSS pixel, by `QUALITY_*`. Phones report 3, which costs twice the pixels for little.
 const SHARPEST = [2, 1, 1.5, 2];
 const OURS = 'bxr.'; // keys the engine saves about the person, once for every experience on the site
+const NOTICE = 1800; // milliseconds to read why the headset session is about to end
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
 
 /** What a world saves under to be told when to save; `World.saves_late` in engine/world. */
@@ -40,9 +42,10 @@ async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
 /**
  * `edit` events say how changing things by hand stands: `detail` is `{ on, loading, count, note, … }`,
  * where `count` is how many changes this device remembers for the world and `note` is for the person.
+ * `leave` says that the person has left the headset, which a session may end without: see `see`.
  */
 class App extends EventTarget {
-  /** Frames stepped. */
+  /** Frames shown, of the world or of the menu in the person's own room. */
   frames = 0;
   /** What `openSession` returned, while in a headset. */
   xr = null;
@@ -101,6 +104,17 @@ class App extends EventTarget {
   #presses = new Uint32Array(4);
   /** How "Change things" is coming along, for the menu: `MENU_FETCHING`, `MENU_NO_EDITS` or 0. */
   #fetching = 0;
+  /** The person's own room, while they are in that and not in the world. */
+  #room = null;
+  /** Whether this browser can show it, once it is known. */
+  #sees = null;
+  /** One session is ending so that another can begin. When the last one drew its last frame, for the clock. */
+  #crossing = false;
+  #parted = 0;
+  /** What the menu says meanwhile: `MENU_AGAIN`, `MENU_OUTSIDE` or 0. */
+  #saying = 0;
+  /** The menu has yet to say in this session what ☰ does. */
+  #untold = false;
   #listeners = new AbortController();
 
   constructor(canvas, renderer, options) {
@@ -242,16 +256,17 @@ class App extends EventTarget {
       | (levels.smooth ? abi.MENU_SMOOTH : 0) | (levels.balanced ? abi.MENU_BALANCED : 0) | (levels.sharp ? abi.MENU_SHARP : 0)
       | (wants & abi.WANT_NO_MENU || this.#options.menu === false ? abi.MENU_AWAY : 0)
       | (wants & abi.WANT_MENU_RIGHT ? abi.MENU_RIGHT : 0)
-      | (wants & abi.WANT_RUN_ON ? abi.MENU_RUNS : 0);
+      | (wants & abi.WANT_RUN_ON ? abi.MENU_RUNS : 0)
+      | (this.#sees ? abi.MENU_SEES : 0);
   }
 
   /** Goes back to the experience the person came from, if there is one. */
-  back() { goBack(this); }
+  async back() { if (await this.#inWorld()) goBack(this); }
 
   /** Goes to the world that leads to all the others, if there is one. */
-  goHome() {
+  async goHome() {
     const url = homeOf(this);
-    if (url) this.#follow(url);
+    if (url && await this.#inWorld()) this.#follow(url);
   }
 
   /** Loads the menu, if there is to be one. */
@@ -261,8 +276,13 @@ class App extends EventTarget {
       back: () => this.back(),
       home: () => this.goHome(),
       leave: () => this.leave(),
+      room: (on) => this.see(on),
       edit: (how) => this.#change(how),
-      worlds: (link) => this.worlds().then((worlds) => worlds.asked(link)),
+      worlds: async (link) => {
+        const worlds = await this.worlds();
+        // Anything but looking happens in the world, so whoever is in their own room goes there first.
+        if (link.startsWith('#worlds/list/') || await this.#inWorld()) worlds.asked(link);
+      },
       pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
       play: (...sound) => this.audio.play(...sound),
     });
@@ -440,6 +460,8 @@ class App extends EventTarget {
     this.input = input;
     this.quality = quality;
     if (settings.quality) quality.use(settings.quality, x.targetHz);
+    if (!this.#crossing) this.#untold = true;
+    if (this.#sees === null) supportedModes().then(({ ar }) => { this.#sees = ar; this.arrived(); });
     this.arrived();
     this.#last = 0;
     const tick = (now, frame) => {
@@ -450,10 +472,11 @@ class App extends EventTarget {
       const started = performance.now();
       try {
         input.write(frame, pose, this.x.input);
-        if (!this.#step(now)) return;
+        const room = this.#there();
+        if (!(room ? this.#rest(now) : this.#step(now))) return;
         quality.reading = this.reading;
         quality.update(now, pose);
-        renderer.drawXR(this.x, frame, pose);
+        renderer.drawXR(room ?? this.x, frame, pose);
       } catch (error) {
         this.#fail(error);
         return;
@@ -471,17 +494,127 @@ class App extends EventTarget {
     await this.xr?.end();
   }
 
+  // ── The person's own room ────────────────────────────────────────────────────────────────────
+
+  /**
+   * Puts the world away and shows the person their own room, with the menu still there, or brings the world
+   * back as it was. Between VR and the room that takes a new session, which a browser may refuse. Then the
+   * headset session is over, as after `leave`.
+   */
+  async see(room = true) {
+    if (!this.xr || this.#crossing || this.#saying === abi.MENU_OUTSIDE) return;
+    if (!room) {
+      if (await this.#inWorld()) this.menu?.show(false);
+    } else if (!this.#there()) {
+      const next = new Room(this);
+      if (!this.menu || !(this.#sees || this.mode === 'immersive-ar')) await this.leave();
+      else if (await this.#cross('immersive-ar')) this.#room = next;
+    }
+  }
+
+  /** Whether the person sees the room and not the world. */
+  get inRoom() { return this.#there() !== null; }
+
+  /** The room, unless another world has been opened since. */
+  #there() {
+    if (this.#room && this.#room.url !== this.url) this.#room = null;
+    return this.#room;
+  }
+
+  /** Brings the world back, if it was put away. False if that ended the session. */
+  async #inWorld() {
+    const room = this.#there();
+    if (!room) return true;
+    if (!(await this.#cross(room.mode))) return false;
+    this.#room = null;
+    return true;
+  }
+
+  /** Goes on in a session of another kind. False if it stayed in this one, or the browser refused. */
+  async #cross(mode) {
+    if (this.mode === mode) return true;
+    if (this.#crossing || this.#saying === abi.MENU_OUTSIDE) return false;
+    // Only one session can be open, so this one has to end before anything is known about the next. A
+    // browser wants a trigger or a pinch for that, and a finger that touches a button is neither. So the
+    // menu asks for one, but not twice.
+    if (navigator.userActivation?.isActive === false && !this.#saying) {
+      this.#saying = abi.MENU_AGAIN;
+      return false;
+    }
+    this.#saying = 0;
+    this.#crossing = true;
+    this.#parted = this.#last;
+    try {
+      await this.xr.end();
+      await this.enter(mode);
+      this.#crossing = false;
+      this.menu.show(true);
+      return true;
+    } catch (error) {
+      console.warn('[blood-xr] The headset could not go on to the next session:', error);
+      if (mode === 'immersive-ar') this.#sees = false;
+      this.#crossing = false;
+      this.#left();
+      return false;
+    }
+  }
+
+  /** A frame in the room: the menu's, and no time for the world. */
+  #rest(now) {
+    const { x, renderer } = this;
+    const { input } = x;
+    const dt = this.#pass(now);
+    input[abi.IN_DT] = dt;
+    input[abi.IN_TIME] = now / 1000 - this.#held[0];
+    input.set(settings.values, abi.IN_CHOICES);
+    this.#stand(true);
+    this.#held[0] += dt;
+    this.#ask(this.menu, x);
+    if (!this.menu) {
+      this.leave(); // Nobody could get out of it.
+      return false;
+    }
+    this.menu.after(this.#room, renderer);
+    renderer.begin(this.#room);
+    this.frames++;
+    this.audio.listen(input);
+    return true;
+  }
+
+  /** Seconds since the last frame. The world's clock doesn't run between two sessions. */
+  #pass(now) {
+    if (this.#parted) this.#held[0] += Math.max(now - this.#parted, 0) / 1000;
+    this.#parted = 0;
+    const dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
+    this.#last = now;
+    return dt;
+  }
+
+  /** Says on the menu that the headset session is about to end, for long enough to read it. For navigate.js. */
+  async parting() {
+    if (!this.xr || !this.menu || this.#offers & abi.MENU_AWAY) return;
+    this.#saying = abi.MENU_OUTSIDE;
+    this.menu.show(true);
+    await Promise.race([new Promise((resolve) => { setTimeout(resolve, NOTICE); }), this.xr.over]);
+    this.#saying = 0;
+  }
+
   #left() {
     this.xr = null;
     this.input = null;
     this.quality = null;
     this.menu?.put(this.renderer);
+    if (this.#crossing) return;
+    this.#room = null;
+    this.#saying = 0;
+    this.#parted = 0;
     this.#stand(false);
     this.#last = 0;
     // Blending and the like would stay as the headset had them.
     this.x?.input.fill(0);
     this.#hear();
     this.#start();
+    this.dispatchEvent(new Event('leave'));
     this.#options.onLeave?.();
   }
 
@@ -611,8 +744,7 @@ class App extends EventTarget {
   #step(now) {
     const { x, renderer } = this;
     const { input } = x;
-    let dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
-    this.#last = now;
+    let dt = this.#pass(now);
     input[abi.IN_DT] = dt;
     input.set(settings.values, abi.IN_CHOICES);
     const menu = this.xr ? this.menu : null;
@@ -657,10 +789,16 @@ class App extends EventTarget {
 
   /** Runs the menu for a frame. The experience must not suffer for a fault in it. */
   #ask(menu, x) {
+    const told = this.#untold && this.input.menuButton && !(this.#offers & abi.MENU_AWAY);
+    if (told) this.#untold = false;
     const state = this.#offers | (isLeaving() ? abi.MENU_LEAVING : 0)
+      | (this.#room ? abi.MENU_ROOM : 0) | (this.input.menuButton ? abi.MENU_BUTTON : 0) | this.#saying
+      | (told ? abi.MENU_ARRIVED : 0)
       | abi.MENU_EDITS | (this.editing ? abi.MENU_EDITING : 0) | (this.changes ? abi.MENU_CHANGED : 0) | this.#fetching;
     try {
-      return menu.before(x, state, this.quality.fps);
+      const still = menu.before(x, state, this.quality.fps);
+      if (!menu.open && this.#saying === abi.MENU_AGAIN) this.#saying = 0;
+      return still;
     } catch (error) {
       console.error('The menu stopped:', error);
       menu.put(this.renderer);
@@ -741,6 +879,9 @@ class App extends EventTarget {
           break;
         case abi.EVENT_EDIT:
           this.#change(a);
+          break;
+        case abi.EVENT_ROOM:
+          this.see(a !== 0);
           break;
         default:
       }

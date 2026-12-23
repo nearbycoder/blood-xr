@@ -154,6 +154,8 @@ class XRInput {
 
     /** Called with a line about each controller, for whoever has to find out what a headset reports. */
     this.tell = null;
+    /** Whether a controller has been seen that reports ☰. */
+    this.menuButton = false;
 
     this.probe = null;
     this.lightIn = 0;
@@ -363,7 +365,10 @@ class XRInput {
         if (b.pressed) buttons |= abi.BTN_SECONDARY;
         if (b.touched) touches |= abi.BTN_SECONDARY;
       }
-      if (layout.menu >= 0 && layout.menu < n && list[layout.menu].pressed) buttons |= abi.BTN_MENU;
+      if (layout.menu >= 0 && layout.menu < n) {
+        this.menuButton = true;
+        if (list[layout.menu].pressed) buttons |= abi.BTN_MENU;
+      }
       if (layout.axis >= 0) {
         const { axes } = pad;
         if (axes.length > layout.axis + 1) {

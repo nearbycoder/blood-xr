@@ -279,9 +279,9 @@ test('in the headset\'s menu: begun, kept, seen with pictures, opened, and back 
     await page.evaluate(async () => { await me.press('left', 'menu', 60); await me.frames(40); me.ahead(); window.told = null; });
     assert.ok(await page.evaluate(() => app.menu.open));
   };
-  const yours = async (ways) => {
+  const yours = async () => {
     await menu();
-    await at(ways === 4 ? SPOTS.row(0.031, 0.99) : SPOTS.third(1));
+    await at(SPOTS.yours);
     await page.waitForFunction(() => window.told);
     await page.evaluate(() => me.frames(10));
   };
@@ -291,7 +291,7 @@ test('in the headset\'s menu: begun, kept, seen with pictures, opened, and back 
     assert.ok(await page.evaluate(() => app.session === session), 'the headset stayed on');
   };
 
-  await yours(3);
+  await yours();
   assert.match(await page.evaluate(() => told[1]), /^None yet/);
   await shot('menu-none');
   await at(SPOTS.fresh);
@@ -299,10 +299,8 @@ test('in the headset\'s menu: begun, kept, seen with pictures, opened, and back 
   await build3(page);
 
   // Kept from the menu, with a picture that hasn't got the menu in it.
-  await yours(4);
+  await yours();
   assert.deepEqual(await page.evaluate(() => told[0]), '0 1 1 0 1');
-  const pressed = await page.evaluate(() => { window.hands = []; const { frame } = app.x; app.x.frame = function () { hands.push(this.input[152]); return frame.call(this); }; return true; });
-  assert.ok(pressed);
   await page.evaluate(() => { window.told = null; });
   await at(SPOTS.save);
   await page.waitForFunction(() => /^Kept as/.test(window.told?.[1]));
@@ -316,16 +314,16 @@ test('in the headset\'s menu: begun, kept, seen with pictures, opened, and back 
   const count = await page.evaluate(() => app.changes);
   assert.equal(count, 0);
   await menu();
-  await at(SPOTS.row(0.031, -0.99));
+  await at(SPOTS.back);
   await arrive('New world');
   assert.equal((await here(page)).changes, 3);
   // And from there to the world where all this began.
   await menu();
-  await at(SPOTS.row(0.031, -0.99));
+  await at(SPOTS.back);
   await arrive(null);
   assert.equal((await here(page)).path, '/demos/hello/');
 
-  await yours(3);
+  await yours();
   assert.equal(await page.evaluate(() => told[0].split(' ')[1]), '2');
   const which = await page.evaluate(() => told.slice(2).indexOf('New world'));
   await shot('menu-two');

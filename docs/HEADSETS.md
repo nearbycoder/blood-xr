@@ -45,6 +45,10 @@ if the browser doesn't report that button, turn the inside of your left wrist to
 hand with the left controller, and press the drop that comes out with your other hand. Holding the left stick
 in works too. **All worlds** takes you to the hall without leaving VR.
 
+**Real world** shows you your own room, with the menu still there, and the world waits for you. The headset may
+show the browser for a moment on the way, and may ask to use its cameras the first time. **Leave VR** ends it and
+goes back to the browser.
+
 ## Each headset
 
 | | Browser | VR | AR | Input to expect |
