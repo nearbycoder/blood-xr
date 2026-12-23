@@ -1,0 +1,152 @@
+// Swapping the code under a running world: hot reload, and getting back up after a trap.
+//
+// Everything slow (download, compile) happens beside the frame loop. The swap itself is one
+// synchronous step between two frames, so the session never sees a missing one. The old instance
+// stays until the new one has drawn for a while; if the new one traps first, the old one resumes
+// exactly where it stopped.
+import { Experience } from '../core.js';
+
+/** Frames the new code has to survive before the old instance is let go. */
+const PROBATION = 120;
+
+const TRAPS = {
+  1: 'integer overflow', 2: 'division by zero', 3: 'shift out of bounds', 4: 'index out of bounds', 5: 'a requires contract was broken',
+  6: 'an ensures contract was broken', 7: 'an arena ran out of memory', 8: 'the step budget ran out', 9: 'an assertion failed (often a despawned entity still in use)',
+  10: 'text was cut inside a character', 11: 'the heap budget ran out', 17: 'an empty value was read', 18: 'use after free', 19: 'double free', 20: 'changed while being viewed',
+};
+
+/** A trap in words: what went wrong and in which Blood functions. */
+export function explain(x, error) {
+  if (!(error instanceof WebAssembly.RuntimeError)) return error?.message ?? String(error);
+  let why = '';
+  try {
+    const at = x.e.__blood_last_trap_ptr?.();
+    if (at) why = TRAPS[new Uint32Array(x.e.memory.buffer, at, 1)[0] & 0x7f] ?? '';
+  } catch { /* the reason is a bonus */ }
+  const stack = [];
+  for (const line of String(error.stack).split('\n')) {
+    const name = /\.tmp\.(\S+)/.exec(line)?.[1] ?? /\bat (\S+) \(wasm:/.exec(line)?.[1];
+    if (!name || /^_*blood_trap|^__/.test(name)) continue;
+    // `blood$hello_hello.update$<hash>` is `hello.update`.
+    stack.push(name.replace(/^blood\$[^_$]*_/, '').replace(/^blood\$/, '').replace(/\$[0-9a-f]{8,}$/, ''));
+  }
+  return `The experience stopped: ${why || error.message}${stack.length ? `, in ${stack.slice(0, 5).join(', called by ')}` : ''}.`;
+}
+
+export class Reloader {
+  #app;
+  /** How the running module's world looks before its first frame. */
+  #base = null;
+  /** A world known to be good, for getting back up after a trap. */
+  #safe = null;
+  /** Frames until the last edit has proved harmless. */
+  #trial = 0;
+  #previous = null;
+  #left = 0;
+  #settle = null;
+  #falls = [];
+
+  constructor(app) { this.#app = app; }
+
+  get editable() { return editable(this.#app.x); }
+
+  #start() { return (this.#base ??= this.#boot(this.#app.x.module).snapshot()); }
+
+  /** A fresh instance: `setup` has run, nothing has been drawn. */
+  #boot(module) {
+    const x = new Experience(new WebAssembly.Instance(module, {}).exports);
+    x.module = module;
+    this.#app.restoreSaved(x);
+    return x;
+  }
+
+  /** Remember the world as it is. Called before each edit. */
+  mark() {
+    if (this.#left > 0) return;
+    if (this.#trial === 0) this.#safe = this.#app.x.snapshot();
+    this.#trial = PROBATION;
+  }
+
+  /** Loads rebuilt code and carries the world over. Resolves once it has drawn, or has failed. */
+  async load(url) {
+    const started = performance.now();
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`The rebuilt code could not be fetched (${response.status}).`);
+    const module = await WebAssembly.compileStreaming(response);
+    const ready = performance.now();
+    // From here to the end of the swap nothing awaits, so no frame can run in between.
+    const old = this.#app.x;
+    const stopped = this.#app.error;
+    const next = this.#boot(module);
+    const both = editable(old) && editable(next);
+    const base = both ? this.#start() : null;
+    // Code that has stopped can't be asked for its world; the last good one will have to do.
+    const now = both ? (stopped ? this.#safe : old.snapshot()) : null;
+    const fresh = both ? next.snapshot() : null;
+    const carried = now ? next.resume(base, now) : { ok: false, error: both ? 'There was no running world to carry over.' : 'This experience has no live-editing exports, so its world started afresh.' };
+    this.#settle?.({ ok: false, error: 'A newer build replaced this one before it was drawn.' });
+    this.#drop();
+    this.#app.swap(next);
+    this.#previous = stopped ? null : { x: old, base };
+    this.#base = fresh;
+    this.#safe = null;
+    this.#trial = 0;
+    this.#left = PROBATION;
+    const swapped = performance.now();
+    const drawn = await new Promise((done) => {
+      this.#settle = done;
+      // Nothing draws while the tab is hidden or the headset is off; the swap still stands.
+      setTimeout(done, 3000, { ok: true, note: 'Swapped, but no frame has been drawn since: the page is hidden or the headset is off.' });
+    });
+    this.#settle = null;
+    return { ...drawn, carried, ms: { fetch_and_compile: round(ready - started), swap: round(swapped - ready), until_drawn: round(performance.now() - started) } };
+  }
+
+  #drop() {
+    try { this.#previous?.x.free(); } catch { /* it had trapped; its memory goes with it */ }
+    this.#previous = null;
+  }
+
+  /** After each drawn frame. */
+  drawn() {
+    if (this.#trial > 0 && --this.#trial === 0) this.#safe = this.#app.x.snapshot();
+    if (this.#left === 0) return;
+    if (this.#left === PROBATION - 1) this.#settle?.({ ok: true });
+    if (--this.#left === 0) this.#drop();
+  }
+
+  /** The experience trapped. Returns what was done about it, or null when nothing could be. */
+  trapped(error) {
+    const { x } = this.#app;
+    const text = explain(x, error);
+    if (this.#previous) {
+      const { x: old, base } = this.#previous;
+      this.#previous = null;
+      this.#left = 0;
+      this.#app.swap(old);
+      this.#base = base;
+      this.#settle?.({ ok: false, error: `${text} The rebuilt code was put aside and the earlier code is running again.` });
+      return `${text} The rebuilt code was put aside and the earlier code is running again.`;
+    }
+    // The same code trapped. Start it again from before the last edit, but not for ever.
+    const now = performance.now();
+    this.#falls = this.#falls.filter((t) => t > now - 10_000);
+    if (this.#falls.push(now) > 3) return null;
+    try {
+      const safe = this.#safe;
+      const base = safe && this.#start();
+      const next = this.#boot(x.module);
+      if (safe) next.resume(base, safe);
+      this.#app.swap(next);
+      this.#left = 0;
+      const when = !safe ? 'from the beginning' : this.#trial > 0 ? 'as it was before the last edits' : 'as it was soon after the last edit';
+      this.#trial = 0;
+      return `${text} It was started again ${when}. Undo history starts afresh.`;
+    } catch {
+      return null;
+    }
+  }
+}
+
+const editable = (x) => typeof x.e.bxr_command === 'function';
+const round = (ms) => Math.round(ms * 10) / 10;

@@ -1,0 +1,284 @@
+/// Undo and redo. A step records only what an edit changed, and undoing it writes back only that:
+/// the rest of the world has moved on, and its handles must stay valid for the code that holds them.
+namespace bxr.live
+
+/// Everything an edit can change about an entity.
+struct Look {
+    pos: math.Vec3
+    rot: math.Quat
+    scale: math.Vec3
+    color: u32
+    param: f32
+    shown: bool
+    mesh: bxr.MeshId
+    material: bxr.MaterialId
+    parent: Option<bxr.Entity>
+    name: str
+}
+
+enum Change {
+    Edited { e: bxr.Entity, before: Look, after: Look },
+    Spawned { e: bxr.Entity, look: Look },
+    Removed { e: bxr.Entity, look: Look },
+    Material { id: bxr.MaterialId, before: bxr.Material, after: bxr.Material },
+    Env { before: bxr.Env, after: bxr.Env },
+}
+
+struct Step { label: str, changes: Vec<Change> }
+
+fn look(w: bxr.World, e: bxr.Entity) -> Look {
+    Look {
+        pos: w.pos(e)
+        rot: w.rot(e)
+        scale: w.scale(e)
+        color: w.color(e)
+        param: w.param(e)
+        shown: w.shown(e)
+        mesh: w.mesh_of(e)
+        material: w.material_of(e)
+        parent: w.parent_of(e)
+        name: w.name(e)
+    }
+}
+
+/// Writes the fields of `to` that differ from `from`.
+fn dress(mut w: bxr.World, e: bxr.Entity, from: Look, to: Look) {
+    if from.parent != to.parent {
+        match to.parent {
+            .Some(p) => { if w.alive(p) { w.set_parent(e, .Some(p)) } }
+            .None => w.set_parent(e, .None)
+        }
+    }
+    if from.pos != to.pos { w.set_pos(e, to.pos) }
+    if from.rot != to.rot { w.set_rot(e, to.rot) }
+    if from.scale != to.scale { w.set_scale(e, to.scale) }
+    if from.color != to.color { w.set_color(e, to.color) }
+    if from.param != to.param { w.set_param(e, to.param) }
+    if from.shown != to.shown { w.set_shown(e, to.shown) }
+    if from.mesh != to.mesh { w.set_mesh(e, to.mesh) }
+    if from.material != to.material { w.set_material(e, to.material) }
+    if from.name != to.name { w.set_name(e, to.name) }
+}
+
+fn Live.remember(mut l: Live, move step: Step) {
+    if step.changes.len() == 0 { return }
+    l.redo.clear()
+    l.undo.push(step)
+    if l.undo.len() > MAX_UNDO { let _ = l.undo.remove(0) ?? step_done() }
+}
+
+/// Spawns an entity again and points everything that knew the old handle at the new one.
+fn Live.respawn(mut l: Live, mut w: bxr.World, old: bxr.Entity, as_was: Look) -> bxr.Entity {
+    let e = w.spawn(as_was.mesh, as_was.material, as_was.pos)
+    let fresh = look(w, e)
+    dress(mut w, e, fresh, as_was)
+    for a in mut l.aliases { if a.now == old { a.now = e } }
+    l.alias(old, e)
+    for o in mut l.owned { if o == old { o = e } }
+    e
+}
+
+fn Live.alias(mut l: Live, old: bxr.Entity, now: bxr.Entity) {
+    if l.aliases.len() >= MAX_ALIASES { let _ = l.aliases.remove(0) ?? Alias { old, now: old } }
+    l.aliases.push(Alias { old, now })
+}
+
+fn rebind(mut step: Step, old: bxr.Entity, now: bxr.Entity) {
+    for i in 0..step.changes.len() {
+        let c = match step.changes[i] {
+            .Edited { e, before, after } => Change.Edited {
+                e: swapped(e, old, now), before: regraft(before, old, now), after: regraft(after, old, now)
+            }
+            .Spawned { e, look } => Change.Spawned { e: swapped(e, old, now), look: regraft(look, old, now) }
+            .Removed { e, look } => Change.Removed { e: swapped(e, old, now), look: regraft(look, old, now) }
+            .Material { .. } | .Env { .. } => continue
+        }
+        step.changes[i] = move c
+    }
+}
+
+fn swapped(e: bxr.Entity, old: bxr.Entity, now: bxr.Entity) -> bxr.Entity { if e == old { now } else { e } }
+
+fn regraft(look: Look, old: bxr.Entity, now: bxr.Entity) -> Look {
+    let out = look.clone()
+    if out.parent == .Some(old) { out.parent = .Some(now) }
+    out
+}
+
+fn step_done() -> Step { Step { label: "", changes: [] } }
+
+struct Rebound { old: bxr.Entity, now: bxr.Entity }
+
+/// Applies a step backwards. Returns how many of its changes no longer had anything to act on,
+/// and the handles that changed.
+fn Live.revert(mut l: Live, mut w: bxr.World, step: Step) -> (u64, Vec<Rebound>) {
+    let lost: u64 = 0
+    let moved: Vec<Rebound> = []
+    let i = step.changes.len()
+    while i > 0 {
+        i -= 1
+        match step.changes[i] {
+            .Edited { e, before, after } => {
+                let now = current(moved, e)
+                if w.alive(now) { dress(mut w, now, after, before) } else { lost += 1 }
+            }
+            .Spawned { e, .. } => {
+                let now = current(moved, e)
+                if w.alive(now) { w.despawn(now) } else { lost += 1 }
+            }
+            .Removed { e, look } => { let now = l.respawn(mut w, e, look); moved.push(Rebound { old: e, now }) }
+            .Material { id, before, .. } => w.update_material(id, before)
+            .Env { before, .. } => { w.env = before }
+        }
+    }
+    (lost, moved)
+}
+
+fn Live.replay(mut l: Live, mut w: bxr.World, step: Step) -> (u64, Vec<Rebound>) {
+    let lost: u64 = 0
+    let moved: Vec<Rebound> = []
+    for c in step.changes {
+        match c {
+            .Edited { e, before, after } => {
+                let now = current(moved, e)
+                if w.alive(now) { dress(mut w, now, before, after) } else { lost += 1 }
+            }
+            .Spawned { e, look } => { let now = l.respawn(mut w, e, look); moved.push(Rebound { old: e, now }) }
+            .Removed { e, .. } => {
+                let now = current(moved, e)
+                if w.alive(now) { w.despawn(now) } else { lost += 1 }
+            }
+            .Material { id, after, .. } => w.update_material(id, after)
+            .Env { after, .. } => { w.env = after }
+        }
+    }
+    (lost, moved)
+}
+
+fn current(moved: [Rebound], e: bxr.Entity) -> bxr.Entity {
+    let now = e
+    for m in moved { if m.old == now { now = m.now } }
+    now
+}
+
+fn Live.rebind_all(mut l: Live, moved: [Rebound]) {
+    for m in moved {
+        for s in mut l.undo { rebind(mut s, m.old, m.now) }
+        for s in mut l.redo { rebind(mut s, m.old, m.now) }
+    }
+}
+
+fn steps_wanted(v: std.json.Value, op: str) -> u64 fails { Fault } {
+    only(v, op, ["steps"])?
+    match v.get_view("steps") {
+        .Some(n) => {
+            let k = n.as_u64() ?? fail Fault { text: "\"steps\" is a whole number, 1 or more." }
+            if k == 0 { fail Fault { text: "\"steps\" is a whole number, 1 or more." } }
+            k
+        }
+        .None => 1
+    }
+}
+
+fn Live.step_back(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    let n = steps_wanted(v, "undo")?
+    if l.undo.len() == 0 { fail Fault { text: "There is nothing to undo. History starts when the experience loads or is rebuilt." } }
+    l.travel(mut w, n, true)
+}
+
+fn Live.step_forward(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    let n = steps_wanted(v, "redo")?
+    if l.redo.len() == 0 { fail Fault { text: "There is nothing to redo." } }
+    l.travel(mut w, n, false)
+}
+
+fn Live.travel(mut l: Live, mut w: bxr.World, n: u64, back: bool) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.key(if back { "undone" } else { "redone" })
+    o.begin_array()
+    let lost: u64 = 0
+    for _ in 0..std.num.min(n, MAX_UNDO) {
+        let step = try { if back { l.undo.pop()? } else { l.redo.pop()? } } catch { std.NotFound { .. } => break }
+        o.str(step.label)
+        let done = if back { l.revert(mut w, step) } else { l.replay(mut w, step) }
+        lost += done.0
+        for m in done.1 { rebind(mut step, m.old, m.now) }
+        l.rebind_all(done.1)
+        if back { l.redo.push(step) } else { l.undo.push(step) }
+    }
+    o.end_array()
+    if lost > 0 { o.field_str("note", "$lost of the changes no longer had an entity to act on.") }
+    o.field_u64("undo_left", l.undo.len())
+    o.field_u64("redo_left", l.redo.len())
+    o.end_object()
+    o.finish()
+}
+
+fn Live.history(l: Live) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.key("undo")
+    o.begin_array()
+    let i = l.undo.len()
+    while i > 0 { i -= 1; o.str(l.undo[i].label) }
+    o.end_array()
+    o.field_u64("redo_left", l.redo.len())
+    o.end_object()
+    o.finish()
+}
+
+/// Compares the last edit with the world a few frames later. Code that writes a value every frame
+/// wins over an edit, and the caller should learn that instead of wondering.
+fn Live.settled(l: Live, w: bxr.World) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.key("overwritten")
+    o.begin_array()
+    if l.undo.len() > 0 {
+        for c in l.undo[l.undo.len() - 1].changes {
+            match c {
+                .Edited { e, before, after } => { if w.alive(e) { overwritten(mut o, w, e, before, after) } }
+                .Spawned { e, look } => { if w.alive(e) { overwritten(mut o, w, e, blank(look), look) } }
+                .Removed { .. } | .Material { .. } | .Env { .. } => {}
+            }
+        }
+    }
+    o.end_array()
+    o.end_object()
+    o.finish()
+}
+
+/// Differs from `look` in the fields code is likely to animate, so `overwritten` checks them all.
+fn blank(look: Look) -> Look {
+    let b = look.clone()
+    b.pos = look.pos.add(math.Vec3.ONE)
+    b.rot = look.rot.neg()
+    b.scale = look.scale.add(math.Vec3.ONE)
+    b.shown = !look.shown
+    b
+}
+
+fn overwritten(mut o: std.json.Writer, w: bxr.World, e: bxr.Entity, before: Look, after: Look) {
+    let now = look(w, e)
+    let fields: Vec<str> = []
+    if before.pos != after.pos && now.pos.distance(after.pos) > 0.0005 { fields.push("position") }
+    if before.rot != after.rot && now.rot.dot(after.rot).abs() < 0.99999 { fields.push("rotation") }
+    if before.scale != after.scale && now.scale.distance(after.scale) > 0.0005 { fields.push("scale") }
+    if before.color != after.color && now.color != after.color { fields.push("color") }
+    if before.shown != after.shown && now.shown != after.shown { fields.push("shown") }
+    if before.material != after.material && now.material != after.material { fields.push("material") }
+    if before.mesh != after.mesh && now.mesh != after.mesh { fields.push("mesh") }
+    if fields.len() == 0 { return }
+    o.begin_object()
+    o.field_str("id", id_text(e))
+    if !now.name.is_empty() { o.field_str("name", now.name) }
+    o.key("fields")
+    o.begin_array()
+    for f in fields { o.str(f) }
+    o.end_array()
+    o.end_object()
+}
