@@ -13,11 +13,15 @@ ol:empty { padding: 0; }
 li { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 li.you { color: #aeb3bd; }
 li.you::before { content: 'You  '; font-weight: 600; }
-li.agent::before { content: 'Agent  '; font-weight: 600; color: #ff8a92; }
+li.agent::before { content: attr(data-name) '  '; font-weight: 600; color: #ff8a92; }
 li.note { color: #9ba1ac; font-size: 13px; max-height: 180px; overflow: auto; }
 .this { display: flex; align-items: center; gap: 8px; margin: 0 14px 8px; padding: 6px 6px 6px 10px; border-radius: 8px; background: #2a2e37; font-size: 13px; }
 .this b { font-weight: 600; } .this span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .live { margin: 0 14px 8px; padding: 8px 10px; border-radius: 8px; background: #7d1119; }
+.ask { margin: 0 14px 8px; padding: 10px; border-radius: 8px; background: #2a2e37; }
+.ask pre { margin: 6px 0 10px; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 ui-monospace, monospace; }
+.ask button + button { margin-left: 8px; }
+select { height: 26px; border: 0; border-radius: 6px; background: #353a45; }
 form { display: flex; gap: 8px; padding: 0 10px 10px; }
 input { flex: 1; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid #3a3f4a; border-radius: 8px; background: #14161a; }
 input::placeholder { color: #9ba1ac; }
@@ -40,7 +44,12 @@ export function createConsole(live) {
   const root = host.attachShadow({ mode: 'closed' });
   const dot = make('i'), title = make('span', { textContent: 'Connecting' });
   const mute = make('button', { type: 'button', className: 'x', textContent: 'Sound on', title: 'Read answers aloud' });
-  const head = make('header', {}, dot, title, mute);
+  const who = make('select', { hidden: true, ariaLabel: 'Which agent' });
+  const halt = make('button', { type: 'button', className: 'x', textContent: 'Stop', hidden: true });
+  const head = make('header', {}, dot, title, who, halt, mute);
+  const wish = make('pre'), asks = make('b');
+  const refuse = make('button', { type: 'button', textContent: 'Refuse' }), allow = make('button', { type: 'button', textContent: 'Allow once' });
+  const asking = make('div', { className: 'ask', hidden: true, role: 'alertdialog' }, asks, wish, refuse, allow);
   const log = make('ol', { ariaLive: 'polite' });
   const what = make('span'), drop = make('button', { type: 'button', className: 'x', textContent: 'Clear' });
   const chosen = make('div', { className: 'this', hidden: true }, make('b', { textContent: 'This:' }), what, drop);
@@ -50,11 +59,14 @@ export function createConsole(live) {
   const send = make('button', { textContent: 'Send', hidden: live.voice.supported });
   talk.hidden = !live.voice.supported;
   const form = make('form', {}, box, talk, send);
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, log, chosen, hearing, form));
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, log, asking, chosen, hearing, form));
   document.body.append(host);
 
+  let called = '';
   const add = (kind, text) => {
-    log.append(make('li', { className: kind, textContent: text }));
+    const line = make('li', { className: kind, textContent: text });
+    if (kind === 'agent') line.dataset.name = called || 'Agent';
+    log.append(line);
     while (log.children.length > 100) log.firstChild.remove();
     log.scrollTop = log.scrollHeight;
   };
@@ -81,9 +93,26 @@ export function createConsole(live) {
   };
   drop.onclick = () => live.clearPicked();
 
+  refuse.onclick = () => live.decide(false);
+  allow.onclick = () => live.decide(true);
+  halt.onclick = () => live.stop();
+  who.onchange = () => live.choose(who.value);
+  let listed = '';
+
   live.addEventListener('state', ({ detail: s }) => {
+    const name = s.agent.name || 'Your agent';
+    halt.hidden = !s.agent.working;
+    who.hidden = s.agents.length < 2;
+    const list = JSON.stringify([s.agents, s.agent.id]);
+    if (list !== listed) {
+      listed = list;
+      who.replaceChildren(...s.agents.map((a) => make('option', { value: a.id, textContent: a.name, selected: a.id === s.agent.id })));
+    }
+    asking.hidden = !s.ask;
+    if (s.ask) { asks.textContent = s.ask.title ?? `${name} asks for permission`; wish.textContent = s.ask.text; }
+    called = s.agent.name;
     dot.className = s.connected ? 'on' : '';
-    title.textContent = !s.connected ? 'Reconnecting' : s.agentListening ? 'Agent is listening' : 'Connected';
+    title.textContent = !s.connected ? 'Reconnecting' : s.phase === 'thinking' ? `${name} is working` : s.agentListening ? `${name} is listening` : 'Connected';
     title.title = s.connected && !s.agentListening ? 'Messages are kept until the agent looks. Ask it to wait for you.' : '';
     talk.ariaPressed = String(s.talking);
     hearing.hidden = !s.talking;

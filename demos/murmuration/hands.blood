@@ -1,0 +1,217 @@
+/// What hands ask of the flock. An open hand or a pointing controller leads it, a fist or a trigger
+/// scatters it, and a quick sweep sends a wave through it. All of it happens in the flock's own sky.
+namespace murmuration
+
+/// How far out in the sky a hand reaches, in metres. Nearer, a flock this size is all round you and
+/// mostly out of sight.
+pub const REACH: f32 = 30.0
+/// With the grip squeezed, birds are called this close.
+const CALL: f32 = 9.0
+/// A hand that hasn't moved for this long is resting, not leading.
+const RESTS: f32 = 5.0
+/// How far a hand must get ahead of where it was, in radians, to make a wave. Going by distance and not
+/// by speed, a jittery mouse doesn't keep frightening the birds it leads.
+const SWEEP: f32 = 0.34
+/// How fast where it was catches up. A steady 1.7 radians a second is just quick enough.
+const CATCH_UP: f32 = 5.0
+/// Among small birds in a room, this much of their sky counts as a radian: about a metre of arm.
+const ARM: f32 = 17.0
+const WAVE_GAP: f32 = 0.5
+const WAVES: u64 = 4
+const WAVE_SPEED: f32 = 21.0
+const WAVE_LIFE: f32 = 1.9
+
+/// What one hand is doing this frame.
+@derive(Copy)
+pub struct Ask {
+    /// The hand is there, and raised enough to mean the sky.
+    pub live: bool = false
+    /// From the eye or controller out to the sky, unit length.
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    pub from: math.Vec3 = math.Vec3.ZERO
+    /// The hand itself, for when birds fly around it.
+    pub hand: math.Vec3 = math.Vec3.ZERO
+    pub eye: math.Vec3 = math.Vec3.ZERO
+    /// Asks for birds without having to keep moving.
+    pub open: bool = false
+    pub call: bool = false
+    pub scatter: bool = false
+    /// The first frame of `scatter`.
+    pub strike: bool = false
+}
+
+@derive(Copy)
+struct Lead {
+    at: math.Vec3 = math.Vec3.ZERO
+    /// Where it pointed when it last moved for certain.
+    rest: math.Vec3 = math.Vec3.ZERO
+    still: f32 = 1000.0
+    pull: f32 = 0.0
+    fear: f32 = 0.0
+    /// Trails behind the hand, so the gap between them says how far it has swept.
+    trail: math.Vec3 = math.Vec3.ZERO
+    was_live: bool = false
+}
+
+@derive(Copy)
+struct Wave { at: math.Vec3 = math.Vec3.ZERO, age: f32 = 1000.0, power: f32 = 0.0 }
+
+pub struct Conductor {
+    leads: [Lead; 2] = [Lead {}; 2]
+    waves: [Wave; 4] = [Wave {}; 4]
+    next_wave: u64 = 0
+    since_wave: f32 = 1000.0
+    /// Seconds since anyone asked for anything.
+    pub idle: f32 = 1000.0
+    /// Seconds of leading so far, and scatters, so that the hint knows when it isn't needed.
+    pub led: f32 = 0.0
+    pub scatters: u32 = 0
+    /// Waves sent by hand.
+    pub sweeps: u32 = 0
+    /// Where a strike landed this frame.
+    pub struck: Option<math.Vec3> = .None
+}
+
+pub fn Conductor.wave(mut c: Conductor, at: math.Vec3, power: f32) {
+    c.waves[c.next_wave] = Wave { at, age: 0.0, power }
+    c.next_wave = (c.next_wave + 1) % WAVES
+}
+
+/// Where the flock is being led and how strongly, from 0 to 1, or nothing when nobody is leading.
+pub fn Conductor.goal(c: Conductor) -> Option<(math.Vec3, f32)> {
+    let sum = math.Vec3.ZERO
+    let weight: f32 = 0.0
+    for l in c.leads {
+        sum = sum.add(l.at.scale(l.pull))
+        weight += l.pull
+    }
+    if weight < 0.02 { return .None }
+    .Some((sum.scale(1.0 / weight), std.f32.min(weight, 1.0)))
+}
+
+/// `inside` is for a room full of birds, where a hand is among them and not under them.
+pub fn Conductor.step(mut c: Conductor, asks: [Ask; 2], stage: Stage, inside: bool, dt: f32) {
+    c.struck = .None
+    c.since_wave += dt
+    c.idle += dt
+    for i in 0..WAVES { c.waves[i].age += dt }
+    for i in 0..2u64 {
+        let a = asks[i]
+        let l = c.leads[i]
+        if !a.live {
+            l.pull = bxr.anim.damp(l.pull, 0.0, 2.0, dt)
+            l.fear = bxr.anim.damp(l.fear, 0.0, 4.0, dt)
+            l.was_live = false
+            c.leads[i] = l
+            continue
+        }
+        let far = if a.call { CALL } else { REACH }
+        let to = if inside { stage.to_sky(beyond(a)) } else { stage.to_sky(a.from).add(a.dir.scale(far)) }
+        if !inside { to.y = std.f32.max(to.y, WATER + 3.5) }
+        // A hand among the birds sweeps an arm's length; one under them, an angle.
+        let hand = if inside { to.scale(1.0 / ARM) } else { a.dir }
+        if !l.was_live {
+            l.rest = to
+            l.trail = hand
+        }
+        l.trail = bxr.anim.damp_vec3(l.trail, hand, CATCH_UP, dt)
+        let swept = hand.distance(l.trail)
+        l.was_live = true
+        l.at = to
+        if to.distance(l.rest) > 0.9 {
+            l.rest = to
+            l.still = 0.0
+        } else {
+            l.still += dt
+        }
+        let leading = !a.scatter && (a.open || a.call || l.still < RESTS)
+        l.pull = bxr.anim.damp(l.pull, if leading { 1.0 } else { 0.0 }, if leading { 3.0 } else { 1.4 }, dt)
+        l.fear = bxr.anim.damp(l.fear, if a.scatter { 1.0 } else { 0.0 }, if a.scatter { 30.0 } else { 2.2 }, dt)
+        if leading { c.led += dt }
+        if leading || a.scatter { c.idle = 0.0 }
+        if a.strike {
+            c.scatters += 1
+            c.struck = .Some(to)
+            c.wave(to, 1.0)
+            l.fear = 1.0
+        } else if swept > SWEEP && c.since_wave > WAVE_GAP {
+            c.since_wave = 0.0
+            c.sweeps += 1
+            c.wave(to, 0.7)
+        }
+        c.leads[i] = l
+    }
+}
+
+/// In a room birds gather just past the hand, where they don't crowd the face.
+priv fn beyond(a: Ask) -> math.Vec3 {
+    let out = a.hand.sub(a.eye)
+    let far = out.length()
+    a.eye.add(out.scale(std.f32.max(far + 0.3, 0.9) / std.f32.max(far, 0.05)))
+}
+
+/// Turns all of it into things birds react to. `eye` keeps them off your face.
+pub fn Conductor.lures(c: Conductor, eye: math.Vec3, clear: f32, falcon: Falcon, mut out: Vec<bxr.anim.Lure>) {
+    out.clear()
+    out.push(bxr.anim.Lure { at: eye, radius: clear, pull: -110.0 })
+    let menace = falcon.menace()
+    if menace > 0.02 { out.push(bxr.anim.Lure { at: falcon.pos, radius: 9.0, pull: -170.0 * menace }) }
+    for l in c.leads {
+        if l.pull > 0.02 { out.push(bxr.anim.Lure { at: l.at, radius: 30.0, pull: 22.0 * l.pull, swirl: 3.0 * l.pull }) }
+        if l.fear > 0.02 { out.push(bxr.anim.Lure { at: l.at, radius: 12.0, pull: -190.0 * l.fear }) }
+    }
+    for v in c.waves {
+        if v.age > WAVE_LIFE { continue }
+        let left = 1.0 - v.age / WAVE_LIFE
+        out.push(bxr.anim.Lure {
+            at: v.at, ring: v.age * WAVE_SPEED, radius: 3.2, pull: -120.0 * v.power * left
+        })
+    }
+}
+
+/// Both hands, except that on a page the ray runs from the eye through the cursor. The hand a page
+/// makes up is half a metre out, so its own ray would miss things as near as the switch.
+pub fn players(t: bxr.input.Tracker, f: bxr.input.Frame) -> [bxr.interact.Actor; 2] {
+    let acts = bxr.interact.actors(t, f)
+    if f.mode != bxr.abi.MODE_FLAT { return acts }
+    acts[0].active = false
+    let p = f.views[0].proj
+    let c = f.desktop.cursor
+    let dir = math.Vec3.new(c.x / std.f32.max(p.x_axis.x, 0.01), c.y / std.f32.max(p.y_axis.y, 0.01), -1.0)
+    acts[1].aim = bxr.input.Pose { pos: f.head.pos, rot: bxr.input.look_along(f.head.rot.mul_vec3(dir.normalize_or_zero())) }
+    // Nothing on a page can poke.
+    acts[1].tip = f.head.pos
+    acts
+}
+
+/// Reads both hands. `busy` hands are using the panel.
+pub fn asks(t: bxr.input.Tracker, acts: [bxr.interact.Actor; 2], head: bxr.input.Pose, busy: [bool; 2]) -> [Ask; 2] {
+    let out: [Ask; 2] = [Ask {}; 2]
+    for i in 0..2u64 {
+        let h = t.hands[i]
+        let a = acts[i]
+        if !a.active || busy[i] { continue }
+        let bare = h.source == .Hand
+        // A bare hand is held up against the sky, so the eye decides what it covers. Anything else
+        // points for itself.
+        let from = if bare { head.pos } else { a.aim.pos }
+        let palm = if bare { h.shape.palm } else { a.grip.pos }
+        let dir = if bare { palm.sub(head.pos).normalize_or_zero() } else { a.aim.forward() }
+        let fist = bare && (h.gesture == .Fist || a.grab.held)
+        // Towards the floor means a hand at rest.
+        if dir.y < -0.32 && !a.select.held && !fist { continue }
+        let open = bare && h.gesture == .OpenPalm && !h.palm_to_face
+        // Nobody holds a controller up at the sky by accident, but a mouse is left wherever it was.
+        let raised = h.source == .Controller && dir.y > 0.1
+        out[i] = Ask {
+            live: !bare || open || fist || a.select.held
+            dir, from, eye: head.pos
+            hand: if bare { palm } else { a.aim.point(math.Vec3.new(0.0, 0.0, -0.3)) }
+            open: open || raised
+            call: h.source == .Controller && a.grab.held
+            scatter: a.select.held || fist
+            strike: a.select.down || (bare && a.grab.down)
+        }
+    }
+    out
+}

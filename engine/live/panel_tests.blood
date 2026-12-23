@@ -1,0 +1,240 @@
+namespace bxr.live.panel
+
+/// A person with two controllers, as the host's buffers.
+struct Stage {
+    h: u64
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+const L: u64 = bxr.abi.IN_HANDS
+const R: u64 = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 1.6, z: 0.0 }
+
+fn floats(n: u64) -> Vec<f32> { Vec<f32>.filled(n, 0.0) }
+fn words(n: u64) -> Vec<u32> { Vec<u32>.filled(n, 0) }
+
+fn stage() -> Stage {
+    let materials = floats(MATERIALS * bxr.abi.MATERIAL_STRIDE)
+    let s = Stage {
+        h: boot(mut materials), input: floats(bxr.abi.IN_WORDS), out: words(bxr.abi.OUT_WORDS)
+        inst: floats(2048 * bxr.abi.INSTANCE_STRIDE), draws: words(64 * bxr.abi.DRAW_STRIDE)
+        events: words(16 * bxr.abi.EVENT_STRIDE), env: floats(bxr.abi.ENV_WORDS)
+    }
+    s.input[bxr.abi.IN_DT] = 1.0 / 72.0
+    s.input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    s.put(bxr.abi.IN_HEAD, EYE, math.Quat.IDENTITY)
+    for at in [L, R] {
+        s.input[at + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+        s.input[at + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    }
+    // Down and away, pointing at the floor.
+    s.aim(L, math.Vec3.new(-0.3, 0.9, 0.0), math.Vec3.new(-0.3, 0.0, -0.2))
+    s.aim(R, math.Vec3.new(0.3, 0.9, 0.0), math.Vec3.new(0.3, 0.0, -0.2))
+    s
+}
+
+fn Stage.put(mut s: Stage, at: u64, p: math.Vec3, q: math.Quat) {
+    let all: [f32; 7] = [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+    for i in 0..7u64 { s.input[at + i] = all[i] }
+}
+
+fn Stage.aim(mut s: Stage, hand: u64, from: math.Vec3, to: math.Vec3) {
+    let q = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero())
+    s.put(hand + bxr.abi.HAND_GRIP, from, q)
+    s.put(hand + bxr.abi.HAND_AIM, from, q)
+}
+
+fn Stage.trigger(mut s: Stage, hand: u64, on: bool) {
+    s.input[hand + bxr.abi.HAND_BUTTONS] = if on { bxr.abi.BTN_TRIGGER.to_f32() } else { 0.0 }
+    s.input[hand + bxr.abi.HAND_TRIGGER] = if on { 1.0 } else { 0.0 }
+}
+
+/// Runs `n` frames. Returns the last one's flags, with any action on the way.
+fn Stage.run(mut s: Stage, n: u64) -> u32 {
+    let flags: u32 = 0
+    let action: u32 = 0
+    for _ in 0..n {
+        flags = frame(s.h, s.input, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+        if flags >> ACTION_SHIFT != 0 { action = flags >> ACTION_SHIFT }
+        s.input[TOGGLE] = 0.0
+    }
+    (flags & 255) | action << ACTION_SHIFT
+}
+
+fn Stage.open(mut s: Stage) {
+    s.input[TOGGLE] = 1.0
+    assert s.run(2) & OPEN != 0
+}
+
+fn Stage.say(s: Stage, message: str) { tell(s.h, message) }
+
+/// Where the middle of a control of the open panel is, asked of the panel itself.
+fn Stage.find(s: Stage, which: fn(Companion) -> math.Vec3) -> math.Vec3 {
+    let (lease, c) = open(s.h)
+    let at = which(c)
+    std.hot.box_restore<Companion>(move lease, move c)
+    at
+}
+
+fn spot_of(p: bxr.ui.Panel, id: bxr.ui.Id) -> math.Vec3 {
+    let r = p.rect(id)
+    p.pose().point(math.Vec3.new(r.x, r.y, bxr.ui.RAISE))
+}
+fn talk_button(c: Companion) -> math.Vec3 { spot_of(c.talk.p, c.talk.talk) }
+fn undo_button(c: Companion) -> math.Vec3 { spot_of(c.talk.p, c.talk.undo) }
+fn allow_button(c: Companion) -> math.Vec3 { spot_of(c.ask.p, c.ask.allow) }
+fn more_button(c: Companion) -> math.Vec3 { spot_of(c.ask.p, c.ask.more) }
+
+const FROM: math.Vec3 = math.Vec3 { x: 0.3, y: 1.2, z: -0.1 }
+
+/// Points at a place and presses. Returns the flags with what came of it.
+fn Stage.press(mut s: Stage, at: math.Vec3) -> u32 {
+    s.trigger(R, false)
+    s.aim(R, FROM, at)
+    let _ = s.run(3)
+    s.trigger(R, true)
+    let first = s.run(4)
+    s.trigger(R, false)
+    first | s.run(4)
+}
+
+test "closed, it draws nothing, takes nothing and allocates nothing" {
+    let s = stage()
+    let _ = s.run(10)
+    let before = std.perf.heap_allocs()
+    for i in 0..120u64 {
+        s.trigger(R, i % 20 < 10)
+        s.aim(R, FROM, math.Vec3.new((i % 7).to_f32() - 3.0, 1.4, -2.0))
+        assert s.run(1) == 0
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "open, a warm frame allocates nothing" {
+    let s = stage()
+    s.open()
+    s.say("{\"chat\":[{\"who\":0,\"text\":\"You: make this one gold\"},{\"who\":1,\"text\":\"Done.\"}],\"phase\":2,\"undo\":true}")
+    let at = s.find(undo_button)
+    let away = at.add(math.Vec3.new(1.5, 0.0, 0.0))
+    for i in 0..60u64 { s.aim(R, FROM, if i % 20 < 10 { at } else { away }); let _ = s.run(1) }
+    let before = std.perf.heap_allocs()
+    for i in 0..120u64 {
+        s.input[MARKER] = if i % 40 < 20 { 1.0 } else { 0.0 }
+        s.input[MARKER + 3] = -2.0
+        s.input[MARKER + 4] = 0.2
+        s.input[MARKER + 10] = 1.0
+        s.aim(R, FROM, if i % 20 < 10 { at } else { away })
+        let _ = s.run(1)
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a ray takes the hand, and only that hand" {
+    let s = stage()
+    s.open()
+    assert s.run(1) & 15 == 0
+    s.aim(R, FROM, s.find(undo_button))
+    assert s.run(2) & 15 == HAND << 1
+    s.aim(R, FROM, math.Vec3.new(1.5, 1.4, -1.0))
+    assert s.run(2) & 15 == 0
+}
+
+test "a hand that holds something of the experience's isn't taken until it lets go" {
+    let s = stage()
+    s.open()
+    s.trigger(R, true)
+    let _ = s.run(5)
+    s.aim(R, FROM, s.find(undo_button))
+    assert s.run(5) & 15 == 0
+    s.trigger(R, false)
+    let after = s.run(5)
+    assert after & 15 == HAND << 1
+    assert after >> ACTION_SHIFT == 0
+}
+
+test "talking lasts while the trigger is held, wherever the ray goes" {
+    let s = stage()
+    s.open()
+    s.aim(R, FROM, s.find(talk_button))
+    let _ = s.run(3)
+    s.trigger(R, true)
+    assert s.run(3) & TALKING != 0
+    s.aim(R, FROM, math.Vec3.new(1.5, 1.4, -1.0))
+    let on = s.run(20)
+    assert on & TALKING != 0
+    assert on & HAND << 1 != 0
+    s.trigger(R, false)
+    assert s.run(3) & TALKING == 0
+    // Losing the controller ends it too.
+    s.aim(R, FROM, s.find(talk_button))
+    let _ = s.run(3)
+    s.trigger(R, true)
+    assert s.run(3) & TALKING != 0
+    s.input[R + bxr.abi.HAND_KIND] = 0.0
+    assert s.run(60) & TALKING == 0
+}
+
+test "undo can be pressed once there is something to undo" {
+    let s = stage()
+    s.open()
+    let at = s.find(undo_button)
+    assert s.press(at) >> ACTION_SHIFT == 0
+    s.say("{\"undo\":true}")
+    assert s.press(at) >> ACTION_SHIFT == UNDO
+}
+
+test "permission needs the whole text on show, and a moment to read it" {
+    let s = stage()
+    s.open()
+    let long = ""
+    for i in 0..20u64 { long.push("step $i: something it wants to do\\n") }
+    s.say("{\"ask\":{\"title\":\"May I?\",\"text\":\"$long\"}}")
+    let _ = s.run(2)
+    let allow = s.find(allow_button)
+    let more = s.find(more_button)
+    let _ = s.run(80)
+    assert s.press(allow) >> ACTION_SHIFT == 0
+    assert s.press(more) >> ACTION_SHIFT == 0
+    assert s.press(allow) >> ACTION_SHIFT == 0
+    let _ = s.run(80)
+    assert s.press(allow) >> ACTION_SHIFT == ALLOW
+    // Another question starts from the beginning.
+    s.say("{\"ask\":{\"text\":\"short\"}}")
+    assert s.press(allow) >> ACTION_SHIFT == 0
+    let _ = s.run(80)
+    assert s.press(allow) >> ACTION_SHIFT == ALLOW
+}
+
+test "news it can't read changes nothing" {
+    let s = stage()
+    s.open()
+    for bad in ["", "{", "[]", "{\"chat\":3,\"ask\":\"x\",\"list\":[1],\"phase\":\"loud\"}", "{\"list\":{\"items\":[1,2]}}"] {
+        s.say(bad)
+        assert s.run(3) & OPEN != 0
+    }
+}
+
+test "text is cut between words and never inside a character" {
+    let long = "Größe über alles: ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé 日本語日本語日本語日本語日本語日本語"
+    for tenth in 1..30u64 {
+        let wrap = tenth.to_f32() * 0.01
+        let cut = trimmed(long, BODY, wrap, 1)
+        // Cutting inside a character would have trapped.
+        assert cut.len() <= long.len() + 3
+        let from: u64 = 0
+        let turns: u64 = 0
+        while from < long.len() {
+            let next = fit(long, from, BODY, wrap, 2)
+            assert next > from
+            from = next
+            turns += 1
+            assert turns < 200
+        }
+    }
+    assert trimmed("short", BODY, INNER, 1) == "short"
+}
