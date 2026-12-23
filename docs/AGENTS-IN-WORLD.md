@@ -206,7 +206,7 @@ The panel has a world and an instance of its own, so it stays out of the way:
 - The agent doesn't find it, and it is left out of snapshots, undo and the agent's screenshots. `frame_stats` counts it apart, as `panel`.
 - A hand on the panel is hidden from the experience until it leaves. A hand that already holds something isn't taken.
 - It outlives new code. When an experience keeps stopping, its last picture stays and you can still ask for a fix.
-- It uses the last 6 of the 64 materials. An experience with more than 58 has no panel.
+- It uses the last 6 of the 128 materials. An experience with more than 122 has no panel.
 - A thing nearer than the panel hides it, as it would anything else.
 
 It has been tried in an emulated headset only. Closed, it adds about 1.4 µs to a frame, and open about 14 µs, measured in Node on an Apple M5 Max without drawing. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
