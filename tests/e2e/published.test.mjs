@@ -26,6 +26,9 @@ test('the check notices what must not be published', () => {
   assert.equal(checkPage('<!doctype html><meta name="bxr-live">').length, 1);
   assert.equal(checkPage('<script src="/host/run.js"></script>').length, 1);
   assert.equal(checkPage('<script src="https://cdn.example/x.js"></script>').length, 1);
-  assert.deepEqual(checkPage('<a href="https://github.com">x</a><link rel="canonical" href="https://x.y/"><img src="a.png">'), []);
+  assert.equal(checkPage('<link rel="canonical" href="https://nearbycoder.github.io/blood-xr/">').length, 1);
+  assert.equal(checkPage('<meta property="og:image" content="site/card.png">').length, 1);
+  assert.deepEqual(checkPage(`<a href="https://github.com">x</a><link rel="canonical" href="https://bloodxr.com/">
+    <meta property="og:image" content="https://bloodxr.com/site/card.png"><img src="a.png">`), []);
   assert.ok(checkSite('docs').problems.length >= 2, 'an empty site is a mistake too');
 });

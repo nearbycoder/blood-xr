@@ -10,7 +10,7 @@
 // The number only compares two builds; it says nothing about a headset. Exits with 1 when the second
 // build is worse.
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -147,7 +147,10 @@ function checkout(ref) {
     // Everything but the compiler's own cache, which makes the next run quick.
     for (const part of ['engine', 'demos', 'fixtures', 'workspace.blood', 'package.lock']) {
       rmSync(join(at, part), { recursive: true, force: true });
-      if (existsSync(join(root, part))) cpSync(join(root, part), join(at, part), { recursive: true, preserveTimestamps: true });
+      if (existsSync(join(root, part))) cpSync(join(root, part), join(at, part), {
+        // Only what the compiler reads: songs and pictures would be copied for nothing.
+        recursive: true, preserveTimestamps: true, filter: (from) => statSync(from).isDirectory() || /\.(blood|lock)$/.test(from),
+      });
     }
     return { at, label: 'here' };
   }
