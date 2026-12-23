@@ -1,0 +1,323 @@
+/// The board the songs hang on, as hymns do in a church: two shelves of them, a page at a time, and what
+/// can be set. It is pointed at, with a mouse, a finger, a hand or a controller.
+namespace slicer
+
+@derive(Copy, Eq)
+pub enum Act { Nothing, Pick, Shelf, Back, On, Pace, Words, Calm, Done }
+
+/// A place on the board that answers, by its middle and half its size, in metres.
+@derive(Copy)
+priv struct Spot { x: f32, y: f32, w: f32, h: f32, act: Act, arg: u64 = 0 }
+
+/// Where the board hangs in the player's space, and what fits on it.
+@derive(Copy)
+pub struct Look { pub at: bxr.input.Pose, pub wide: f32, pub cap: f32, pub columns: u64, pub rows: u64 }
+
+/// What it says that can change.
+@derive(Copy)
+pub struct Settings { pub picked: u64, pub level: Level, pub words: bool, pub calm: bool }
+
+pub struct Board {
+    pub open: bool
+    shelf: u64
+    page: u64
+    /// The spot that is pointed at, or none, and for how many seconds.
+    over: u64
+    rested: f32
+    dirty: bool
+    /// The tracks on each shelf: with words, and without.
+    shelves: [Vec<u64>; 2]
+    spots: Vec<Spot>
+    heads: Vec<bxr.ui.Text>
+    names: Vec<bxr.ui.Text>
+    kinds: Vec<bxr.ui.Text>
+    bests: Vec<bxr.ui.Text>
+    foot: Vec<bxr.ui.Text>
+    slab: bxr.Entity
+    rods: [bxr.Entity; 2]
+    ends: [bxr.Entity; 4]
+    look: Look
+    /// The same in the world.
+    placed: bxr.input.Pose
+    tall: f32
+}
+
+const SLOTS: u64 = 10
+const NO_SPOT: u64 = 999
+const FEET: u64 = 7
+
+pub fn Board.new(mut w: bxr.World, ui: bxr.ui.Kit, k: Kit) -> Board {
+    let shelves: [Vec<u64>; 2] = [[], []]
+    for i in 0..count() { shelves[if track(i).sung() { 0u64 } else { 1 }].push(i) }
+    let here = bxr.input.Pose.IDENTITY
+    let style = bxr.ui.TextStyle { size: 0.03, color: BONE, anchor: .Middle }
+    let heads: Vec<bxr.ui.Text> = [bxr.ui.Text.new(mut w, ui, "Songs with words", here, style), bxr.ui.Text.new(mut w, ui, "Instrumentals", here, style)]
+    let names: Vec<bxr.ui.Text> = []
+    let kinds: Vec<bxr.ui.Text> = []
+    let bests: Vec<bxr.ui.Text> = []
+    for _ in 0..SLOTS {
+        names.push(bxr.ui.Text.new(mut w, ui, "A title of some length", here, style))
+        kinds.push(bxr.ui.Text.new(mut w, ui, "Orchestral drum and bass  178", here, style))
+        bests.push(bxr.ui.Text.new(mut w, ui, "000000", here, style))
+    }
+    let foot: Vec<bxr.ui.Text> = []
+    for s in ["◀", "0 of 0", "▶", "Pace: gentle", "Words: off", "Calm light: off", "Done"] { foot.push(bxr.ui.Text.new(mut w, ui, s, here, style)) }
+    let slab = w.spawn(w.mesh(bxr.geo.cuboid(math.Vec3.ONE)), k.black, math.Vec3.ZERO)
+    w.set_name(slab, "song board")
+    let rod = w.mesh(bxr.geo.cylinder(1.0, 1.0, 12))
+    let knob = w.mesh(bxr.geo.sphere(1.0, 12, 8))
+    let b = Board {
+        open: false, shelf: 1, page: 0, over: NO_SPOT, rested: 0.0, dirty: false, shelves, spots: []
+        heads, names, kinds, bests, foot, slab
+        rods: [w.spawn(rod, k.gilt, math.Vec3.ZERO), w.spawn(rod, k.gilt, math.Vec3.ZERO)]
+        ends: [w.spawn(knob, k.gilt, math.Vec3.ZERO), w.spawn(knob, k.gilt, math.Vec3.ZERO), w.spawn(knob, k.gilt, math.Vec3.ZERO), w.spawn(knob, k.gilt, math.Vec3.ZERO)]
+        look: Look { at: here, wide: 1.0, cap: 0.03, columns: 2, rows: 5 }, placed: here, tall: 1.0
+    }
+    b.hide(mut w)
+    b
+}
+
+priv fn Board.hide(mut b: Board, mut w: bxr.World) {
+    for i in 0..2u64 { b.heads[i].show(mut w, false) }
+    for i in 0..SLOTS {
+        b.names[i].show(mut w, false)
+        b.kinds[i].show(mut w, false)
+        b.bests[i].show(mut w, false)
+    }
+    for i in 0..FEET { b.foot[i].show(mut w, false) }
+    w.set_shown(b.slab, false)
+    for e in b.rods { w.set_shown(e, false) }
+    for e in b.ends { w.set_shown(e, false) }
+}
+
+/// Takes it down.
+pub fn Board.close(mut b: Board, mut w: bxr.World) {
+    if b.open { b.hide(mut w) }
+    b.open = false
+}
+
+/// Hangs it up, open at the page `picked` is on.
+pub fn Board.show(mut b: Board, look: Look, picked: u64) {
+    b.open = true
+    b.dirty = true
+    b.over = NO_SPOT
+    b.rested = 0.0
+    b.look = look
+    let n = std.num.min(look.columns * look.rows, SLOTS)
+    for s in 0..2u64 {
+        for i in 0..b.shelves[s].len() {
+            if b.shelves[s][i] == picked {
+                b.shelf = s
+                b.page = i / n
+            }
+        }
+    }
+}
+
+/// The size of the page or the headset changed.
+pub fn Board.fit(mut b: Board, look: Look) {
+    if b.look.wide != look.wide || b.look.cap != look.cap || b.look.at.pos != look.at.pos || b.look.at.rot != look.at.rot { b.dirty = true }
+    b.look = look
+}
+
+pub fn Board.each(b: Board) -> u64 { std.num.min(b.look.columns * b.look.rows, SLOTS) }
+
+pub fn Board.pages(b: Board) -> u64 { std.num.max((b.shelves[b.shelf].len() + b.each() - 1) / b.each(), 1) }
+
+/// Turns a page, going round at the ends.
+pub fn Board.turn(mut b: Board, on: bool) {
+    let n = b.pages()
+    b.page = (b.page + if on { 1 } else { n - 1 }) % n
+    b.dirty = true
+    b.over = NO_SPOT
+}
+
+/// Something on it reads differently now.
+pub fn Board.changed(mut b: Board) { b.dirty = true }
+
+pub fn Board.open_shelf(mut b: Board, s: u64) {
+    b.shelf = s % 2
+    b.page = 0
+    b.dirty = true
+    b.over = NO_SPOT
+}
+
+/// Where a line of sight meets the board, in the board's own space.
+pub fn Board.aimed(b: Board, from: math.Vec3, dir: math.Vec3) -> Option<math.Vec3> {
+    let back = b.look.at.rot.conjugate()
+    let p = back.mul_vec3(from.sub(b.look.at.pos))
+    let d = back.mul_vec3(dir)
+    if d.z > -0.05 || p.z <= 0.0 { return .None }
+    let hit = p.add(d.scale(-p.z / d.z))
+    if hit.x.abs() > b.look.wide * 0.56 || hit.y.abs() > b.tall * 0.56 { return .None }
+    .Some(hit)
+}
+
+/// Points at a place on the board, or at nothing, for `dt` seconds. Returns what is there.
+pub fn Board.point(mut b: Board, at: Option<math.Vec3>, dt: f32) -> (Act, u64) {
+    let found = NO_SPOT
+    if at is .Some(p) {
+        for i in 0..b.spots.len() {
+            let s = b.spots[i]
+            if (p.x - s.x).abs() <= s.w && (p.y - s.y).abs() <= s.h { found = i }
+        }
+    }
+    if found == b.over { b.rested += dt } else {
+        b.over = found
+        b.rested = 0.0
+    }
+    if found == NO_SPOT { return (.Nothing, 0) }
+    (b.spots[found].act, b.spots[found].arg)
+}
+
+/// Seconds that what is pointed at has been.
+pub fn Board.held(b: Board) -> f32 { b.rested }
+
+priv fn Board.pin(b: Board, x: f32, y: f32) -> bxr.input.Pose {
+    bxr.input.Pose { pos: b.placed.point(math.Vec3.new(x, y, 0.004)), rot: b.placed.rot }
+}
+
+/// Writes everything on it. Only when something changed. `home` takes the player's space to the world.
+pub fn Board.write(mut b: Board, mut w: bxr.World, home: bxr.input.Pose, s: Settings, best: Vec<u32>) {
+    if !b.open || !b.dirty { return }
+    b.dirty = false
+    b.spots.clear()
+    let l = b.look
+    b.placed = home.compose(l.at)
+    let c = l.cap
+    let small = c * 0.85
+    let pitch = c * 4.7
+    let column = l.wide / l.columns.to_f32()
+    let slim = l.columns == 1
+    let feet: f32 = if slim { 2.0 } else { 1.0 }
+    b.tall = pitch * l.rows.to_f32() + c * 4.6 + c * 3.2 * feet
+    let top = b.tall * 0.5
+    let left = l.wide * -0.5 + c * 1.2
+    let style = bxr.ui.TextStyle { size: c, color: BONE, align: .Left, anchor: .Middle }
+
+    // The two shelves. One with nothing on it isn't offered.
+    let head_y = top - c * 2.0
+    let x = left
+    for i in 0..2u64 {
+        let any = b.shelves[i].len() > 0
+        b.heads[i].show(mut w, any)
+        if !any { continue }
+        b.heads[i].set_style(mut w, bxr.ui.TextStyle { color: if i == b.shelf { BONE } else { DIM }, ..style })
+        b.heads[i].place(mut w, b.pin(x, head_y))
+        let wide = b.heads[i].block.width
+        b.spots.push(Spot { x: x + wide * 0.5, y: head_y, w: wide * 0.5 + c, h: c * 1.7, act: .Shelf, arg: i })
+        x += wide + c * 3.2
+    }
+
+    let first = b.page * b.each()
+    for i in 0..SLOTS {
+        let on = i < b.each() && first + i < b.shelves[b.shelf].len()
+        b.names[i].show(mut w, on)
+        b.kinds[i].show(mut w, on)
+        b.bests[i].show(mut w, on)
+        if !on { continue }
+        let id = b.shelves[b.shelf][first + i]
+        let t = track(id)
+        // Down the first column, then the second.
+        let col = (i / l.rows).to_f32()
+        let row = (i % l.rows).to_f32()
+        let x0 = left + col * column
+        let x1 = l.wide * -0.5 + (col + 1.0) * column - c * 1.2
+        let y = top - c * 4.2 - pitch * (row + 0.5)
+        let mine = id == s.picked
+        b.names[i].set_style(mut w, bxr.ui.TextStyle { color: if mine { 0xffb48c } else { BONE }, ..style })
+        b.names[i].set(mut w, t.title)
+        b.names[i].place(mut w, b.pin(x0, y + c * 0.95))
+        b.kinds[i].set_style(mut w, bxr.ui.TextStyle { size: small, color: DIM, ..style })
+        b.kinds[i].set(mut w, "${t.genre}  ${std.f32.round(t.bpm).to_u32()}")
+        b.kinds[i].place(mut w, b.pin(x0, y - c * 0.95))
+        b.bests[i].set_style(mut w, bxr.ui.TextStyle { size: small, color: DIM, align: .Right, ..style })
+        let score = best[id * 3 + s.level.index()]
+        if score > 0 { b.bests[i].set_int(mut w, "", score.to_i64()) } else { b.bests[i].set(mut w, "") }
+        b.bests[i].place(mut w, b.pin(x1, y + c * 0.95))
+        b.spots.push(Spot { x: (x0 + x1) * 0.5, y, w: (x1 - x0) * 0.5 + c * 0.5, h: pitch * 0.5, act: .Pick, arg: id })
+    }
+
+    let many = b.pages()
+    let pace = match s.level { .Gentle => "gentle", .Usual => "usual", .Busy => "busy" }
+    b.foot[1].set(mut w, "${b.page + 1} of $many")
+    b.foot[3].set(mut w, "Pace: $pace")
+    b.foot[4].set(mut w, if s.words { "Words: on" } else { "Words: off" })
+    b.foot[5].set(mut w, if s.calm { "Calm light: on" } else { "Calm light: off" })
+    let acts = [Act.Back, .Nothing, .On, .Pace, .Words, .Calm, .Done]
+    let lines = if slim { [[0u64, 1, 2, 6], [3, 4, 5, 9]] } else { [[0u64, 1, 2, 3], [4, 5, 6, 9]] }
+    for i in 0..FEET {
+        b.foot[i].show(mut w, many > 1 || i > 2)
+        b.foot[i].set_style(mut w, bxr.ui.TextStyle { size: small, color: if i == 1 { DIM } else { BONE }, ..style })
+    }
+    // Spread evenly, in one line where there is room and in two where there isn't.
+    for line in 0..feet.to_u64() {
+        let from: u64 = 0
+        let to: u64 = if slim { 4 } else { 8 }
+        let all: f32 = 0.0
+        let shown: f32 = 0.0
+        for j in from..to {
+            let i = if slim { lines[line][j] } else { lines[j / 4][j % 4] }
+            if i >= FEET || (many < 2 && i < 3) { continue }
+            all += b.foot[i].block.width
+            shown += 1.0
+        }
+        let gap = (l.wide - c * 2.4 - all) / std.f32.max(shown - 1.0, 1.0)
+        let y = -top + c * 2.0 + (feet - 1.0 - line.to_f32()) * c * 3.2
+        let x = left
+        for j in from..to {
+            let i = if slim { lines[line][j] } else { lines[j / 4][j % 4] }
+            if i >= FEET || (many < 2 && i < 3) { continue }
+            let wide = b.foot[i].block.width
+            b.foot[i].place(mut w, b.pin(x, y))
+            if acts[i] != .Nothing { b.spots.push(Spot { x: x + wide * 0.5, y, w: wide * 0.5 + std.f32.min(gap * 0.5, c * 1.2), h: c * 1.6, act: acts[i] }) }
+            x += wide + gap
+        }
+    }
+
+    let rot = b.placed.rot
+    w.set_shown(b.slab, true)
+    put(mut w, b.slab, b.placed.point(math.Vec3.new(0.0, 0.0, -0.022)), rot, math.Vec3.new(l.wide, b.tall, 0.04))
+    let level = rot.mul(math.Quat.from_rotation_z(std.f32.HALF_PI))
+    for i in 0..2u64 {
+        let y = if i == 0 { top } else { -top }
+        w.set_shown(b.rods[i], true)
+        put(mut w, b.rods[i], b.placed.point(math.Vec3.new(0.0, y, -0.02)), level, math.Vec3.new(c * 0.42, l.wide + c * 2.4, c * 0.42))
+        for j in 0..2u64 {
+            let e = b.ends[i * 2 + j]
+            w.set_shown(e, true)
+            let side: f32 = if j == 0 { -0.5 } else { 0.5 }
+            put(mut w, e, b.placed.point(math.Vec3.new(side * (l.wide + c * 2.4), y, -0.02)), rot, math.Vec3.splat(c * 0.8))
+        }
+    }
+}
+
+/// Lights: what is pointed at, what is chosen, and how hard each song is.
+pub fn Board.light(b: Board, mut k: Kit, mut w: bxr.World, picked: u64, beat: f32) {
+    if !b.open { return }
+    let l = b.look
+    let c = l.cap
+    for i in 0..b.spots.len() {
+        let s = b.spots[i]
+        let mine = (s.act == .Pick && s.arg == picked) || (s.act == .Shelf && s.arg == b.shelf)
+        let near = i == b.over
+        if mine || near {
+            // A pool of light behind the words, as wide as they are.
+            let bright = (if near { 0.05f32 } else { 0.0 }) + if mine { 0.030 + 0.02 * beat } else { 0.0 }
+            let y = if s.act == .Pick { s.y } else { s.y - c * 1.1 }
+            let thick = if s.act == .Pick { c * 1.9 } else { c * 0.5 }
+            let n = std.f32.ceil(s.w * 5.0 / thick).to_u64()
+            for j in 0..=n {
+                let u = j.to_f32() / n.to_f32() * 2.0 - 1.0
+                k.glow(mut w, b.placed.point(math.Vec3.new(s.x + (s.w - thick * 0.8) * u, y, 0.0)), thick * 1.5, math.Vec3.new(1.0, 0.03, 0.02), 0.42 * bright * (1.0 - 0.6 * u * u))
+            }
+        }
+        if s.act == .Pick {
+            let hard = track(s.arg).level
+            for j in 0..5u32 {
+                let at = b.placed.point(math.Vec3.new(s.x + s.w - c * (0.8 + 0.95 * (4 - j).to_f32()), s.y - c * 0.95, 0.006))
+                k.drops.show(mut w, at, math.Quat.IDENTITY, math.Vec3.new(c * 0.24, c * 0.30, c * 0.2), math.Vec3.new(1.0, 0.04, 0.03), if j < hard { 0.8 } else { 0.06 })
+            }
+        }
+    }
+}

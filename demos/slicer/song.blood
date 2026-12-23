@@ -1,0 +1,120 @@
+/// The song being played: what is in it, sixteenth by sixteenth, and how far along it is.
+///
+/// `songs.blood` is written by a tool from the recordings, so shapes can land on what is heard.
+namespace slicer
+
+/// Sixteenths in a bar.
+const BAR: u64 = 16
+
+pub fn Track.spb(t: Track) -> f32 { 60.0 / t.bpm }
+
+/// Sixteenths in the song.
+pub fn Track.steps(t: Track) -> u64 { t.hits.len() }
+
+/// How hard something hits on a sixteenth, 0 to 9.
+pub fn Track.hit(t: Track, i: u64) -> u32 {
+    if i >= t.hits.len() { 0 } else { (t.hits.byte(i) - 48).to_u32() }
+}
+
+/// How high the tune is there, 1 to 5, or 0 where it rests.
+pub fn Track.note(t: Track, i: u64) -> u32 {
+    if i >= t.notes.len() { return 0 }
+    let c = t.notes.byte(i)
+    if c < 49 { 0 } else { (c - 48).to_u32() }
+}
+
+/// How much is going on in a bar, 0 to 1.
+pub fn Track.force(t: Track, bar: u64) -> f32 {
+    if bar >= t.energy.len() { 0.0 } else { (t.energy.byte(bar) - 48).to_f32() / 9.0 }
+}
+
+/// Everything comes in at once here, after a quiet bar.
+pub fn Track.drops(t: Track, bar: u64) -> bool {
+    bar > 0 && t.force(bar) > 0.72 && t.force(bar) - t.force(bar - 1) > 0.3
+}
+
+pub fn Track.sung(t: Track) -> bool { t.lyrics.len() > 0 }
+
+/// Beats before the first one that a song starts, in whole bars: time to get ready.
+pub fn Track.run_up(t: Track) -> f32 { std.f32.ceil(RUN_UP / t.spb() * 0.25) * 4.0 }
+
+const RUN_UP: f32 = 3.2
+
+/// The beat a song breaks off at in the middle of a sentence. The rest of them have an end.
+pub fn Track.stops(t: Track) -> f32 {
+    if t.file == "songs/out-of-tokens.ogg" { t.last_word() + 0.75 } else { NEVER }
+}
+
+const NEVER: f32 = 1.0e6
+
+/// The beat the last word is sung on.
+priv fn Track.last_word(t: Track) -> f32 {
+    let bytes: [u8] = t.lyrics
+    let step: u64 = 0
+    let last: u64 = 0
+    for b in bytes {
+        if b >= 48 && b <= 57 { step = step * 10 + (b - 48).to_u64() } else {
+            if b == 58 { last = step }
+            step = 0
+        }
+    }
+    last.to_f32() * 0.25
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Beats of the song. It runs by itself, and leans towards the music whenever there is any, so nothing
+/// ever waits for sound once a round is on its way.
+@derive(Copy)
+pub struct Clock {
+    pub beat: f32 = 0.0
+    /// Seconds a beat takes.
+    pub spb: f32 = 0.5
+    /// The music is the generated one, which knows beats but not where in the song it is.
+    pub loose: bool = false
+    /// Following the music right now.
+    pub locked: bool = false
+    /// Music has been heard at least once, so sound works here.
+    pub heard_any: bool = false
+    priv heard: f32 = bxr.abi.NO_BEAT
+    /// Seconds since the music last moved. A suspended page reports the same beat for ever.
+    priv still: f32 = 1.0
+}
+
+/// Music that hasn't moved for this long isn't playing.
+const STILL: f32 = 0.2
+/// How much faster or slower than the tempo the round may run to catch up. Shapes in the air change
+/// speed by this much, which is too little to notice.
+const LEAN: f32 = 0.12
+/// Further apart than this, in seconds, leaning would take too long, so the clock jumps.
+const APART: f32 = 0.6
+
+/// Moves on by `dt`. `music` is `Frame.beat`. True if the clock had to jump, so that whatever is in the
+/// air belongs somewhere else now.
+pub fn Clock.step(mut c: Clock, dt: f32, music: f32) -> bool {
+    c.listen(dt, music)
+    let ahead = dt / c.spb
+    c.beat += ahead
+    if !c.locked { return false }
+    let off = music - c.beat
+    if c.loose { off -= std.f32.round(off * 0.25) * 4.0 } else if off.abs() * c.spb > APART {
+        c.beat = music
+        return true
+    }
+    c.beat += std.f32.clamp(off * std.f32.min(dt * 8.0, 1.0), -LEAN * ahead, LEAN * ahead)
+    false
+}
+
+/// Only finds out whether there is music.
+pub fn Clock.listen(mut c: Clock, dt: f32, music: f32) {
+    if music <= bxr.abi.NO_BEAT + 1.0 {
+        c.still = 1.0
+    } else if music == c.heard {
+        c.still += dt
+    } else {
+        c.still = 0.0
+        c.heard_any = true
+    }
+    c.heard = music
+    c.locked = c.still < STILL
+}
