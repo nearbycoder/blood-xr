@@ -64,7 +64,7 @@ test('wrong arguments come back as a tool error that says what is right', async 
   const text = async (name, args) => { const r = await call(name, args); assert.ok(r.isError); return r.content[0].text; };
   assert.match(await text('world_edit', {}), /"operations" is required/);
   assert.match(await text('world_edit', { operations: 'x' }), /should be an array/);
-  assert.match(await text('world_edit', { operations: [{ op: 'undo' }] }), /takes set, spawn/);
+  assert.match(await text('world_edit', { operations: [{ op: 'undo' }] }), /takes set, paint, spawn/);
   assert.match(await text('world_list', { nmae: 'x' }), /no argument "nmae"\. Arguments: name/);
   assert.match(await text('source_read', { path: '../../package.json' }), /not allowed/);
   assert.match(await text('source_read', { experience: '../..' }), /no experience/);
