@@ -62,6 +62,8 @@ prints a package's signatures.
   `bxr.ui.light(hex, exposure)` for an exact screen colour.
 - `World.finish` is what empties the event queue, so a test loop without it grows.
 - Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
+- Put a floating panel on a `bxr.ui.Holder`, and people can move, pin and resize it: `docs/PANELS.md`.
+- `World.finish` can run twice after one `begin`; the same sounds are written again.
 - Move the player with `bxr.interact.Locomotion.step`, which knows hands, controllers and keys. Setting
   `w.rig` takes effect from the next frame.
 - Handles, mesh numbers and material numbers shift when code makes one more thing. To know a thing in another

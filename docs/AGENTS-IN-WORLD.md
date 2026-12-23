@@ -91,7 +91,7 @@ node tools/live/serve.mjs --wifi --agent-command "my-agent acp"
 The page and the panel show which model answers. The names come from the app itself, so a new model appears when your app has it. Until you choose, the app uses its own default.
 
 - **On the page:** the two menus under the agent's name.
-- **In the headset:** open the panel, then **Commands**, then **Model...**
+- **In the headset:** open the panel and press the button with the model's name.
 - **By asking the agent:** "What model are you?", "Switch to Sonnet", "Think less". The next thing you say goes to the new one.
 - **When starting the server:** `--agent-model` and `--agent-effort`, by the app's own names, for the app you name there.
 
@@ -140,7 +140,7 @@ Turning a short spoken sentence into words took 0.2 seconds more, on the same co
 - What it does on the way shows in the transcript, and its last words are read to you.
 - **Stop** ends the turn. So does saying "stop".
 - What you say during a turn waits for it, up to ten things.
-- The conversation goes on after a restart. Say "new conversation" for a fresh one. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
+- The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
 - If the app is missing, too old, not signed in, at a limit or crashed, you are told which and what to do. At a limit it stops. It never tries another account or another app.
 
 ### What it may do
@@ -149,7 +149,7 @@ It runs in the project folder, with its own permission questions on. Blood XR ne
 
 - **Allowed:** the tools in the next section, which includes editing the experience's own `.blood` files.
 - **Asked each time:** what the app asks about, such as commands, other files and the internet, and changes to files that run in the page, such as `index.html`. You see the real text. A yes is for that one request.
-- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. It is off until you turn it on, and is remembered on this computer. Asking the agent to ask you first turns it off again. The agent can't turn it on, because words in a world could have talked it into that. The app itself still runs with its questions on; Blood XR answers them.
+- **Or approve everything.** Tick **Approve everything** on the page, choose it under **Commands** in the headset, where the panel says so for as long as it is on, or start the server with `--allow-all`. Then the agent runs commands and changes files on your computer without a question, for anyone whose device is paired, and also when words in a world mislead it. The terminal lists what it did. It is off until you turn it on, and is remembered on this computer. Asking the agent to ask you first turns it off again. The agent can't turn it on, because words in a world could have talked it into that. The app itself still runs with its questions on; Blood XR answers them.
 - **Refusing** is also what happens when you close the panel, don't answer for 5 minutes, or lose the connection on the page you spoke from. The app is told no.
 
 What an app does without asking is up to its makers, and differs. Codex can read files anywhere on the computer without a question, in a sandbox that can't write or use the internet. The others read at least the project freely. Your own settings for an app count too: rules there that allow something can mean it doesn't ask. For Claude Code and OpenCode, Blood XR adds rules for the session that ask again.
@@ -230,8 +230,23 @@ Every experience has a panel for this in the headset, and a small console on its
 | --- | --- | --- |
 | Talk | Hold **Y** | Turn a palm to your face, and hold **Hold to talk** on the small panel beside it |
 | Open the panel | Tap **Y** | Press **Open** on the small panel |
+| Fold it away | Tap **Y** again, or **Fold** | **Fold** |
+| Bring it from where you left it | Tap **Y** | **Bring it here** on the small panel |
 
-Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Yellow corners mark what "this" means. It stands to the left of what you look at and follows when you turn away.
+**You don't need the panel to talk.** Without it, a caption low in view shows what was heard, what the agent is doing as soon as it starts, and then its answer. A long answer turns its pages by itself, or with **More**. It goes when you have had time to read it, and it never opens the panel.
+
+Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Turn back through the conversation with the arrows, or with the stick while you point at it. Yellow corners mark what "this" means.
+
+### Where the panel stands
+
+- **It follows you**, to the left of what you look at. You can look around without it moving; it comes along once you have turned or walked away.
+- **Pinned, it stays in the world**, however you walk, turn or teleport. Take it by the bar under it, put it anywhere and let go. **Unpin** has it follow again. [All the ways to move it](PANELS.md#what-people-do).
+- **Folded**, it is one small button with the agent's name and what it is doing: working, answered, or in need of you. A question stays open while it is folded.
+- **✗ closes it.** That is also a no to a question that is open.
+
+A question you can't see, because the panel is closed or pinned somewhere else, is told on the small panel at your hand until you answer.
+
+Each world remembers where its panel was, in the browser. One that was pinned is there when you come back, at the height of your eyes now. One that followed you comes back folded, and so does one that you would find yourself standing against.
 
 You hear a rising beep when it starts to listen and a falling one when it stops. It never listens at any other time. Typing on the page always works.
 
@@ -248,7 +263,7 @@ The panel has a world and an instance of its own, so it stays out of the way:
 - It uses the last 6 of the 128 materials. An experience with more than 122 has no panel.
 - A thing nearer than the panel hides it, as it would anything else.
 
-It has been tried in an emulated headset only. Closed, it adds about 1.4 µs to a frame, and open about 14 µs, measured in Node on an Apple M5 Max without drawing. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
+Closed, it adds about 1.4 µs to a frame. The caption adds 5 µs, the folded panel 5, and the open one 10, or 29 while it is pinned and the floor moves under you, because it is then placed twice. That was measured in Node on an Apple M5 Max without drawing. Open, it is about 510 instances in 9 draws. Moving it about has been tried in an emulated headset only. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
 
 `app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
 

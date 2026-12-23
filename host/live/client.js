@@ -312,8 +312,8 @@ export class Client extends EventTarget {
       const { input } = x;
       const p = abi.IN_VIEWS + 16;
       const aspect = Math.abs(input[p + 5] / input[p]) || 1;
-      canvas.width = 1024;
-      canvas.height = Math.round(1024 / aspect);
+      canvas.width = Math.max(1024, ...this.#shots.map((s) => s.size));
+      canvas.height = Math.round(canvas.width / aspect);
       // The agent wants to see the world, not its own words in front of it.
       const { panel } = this.#companion;
       const { out } = x;

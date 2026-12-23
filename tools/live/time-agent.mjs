@@ -1,5 +1,7 @@
 // How long a person waits for their agent: node tools/live/time-agent.mjs [--agent claude] [--model sonnet] [--effort low] [--only hat]
 //
+// Or in another world, with your own words: --experience atrium --say "Make this wall blue." [--at 640,300]
+//
 // Opens demos/hello in Chrome, says a few ordinary things to the real agent app, and prints when the
 // world changed, when the answer began, and when the turn was over. It uses the person's own plan,
 // a turn for each sentence. It works on a copy, so nothing here is changed.
@@ -20,18 +22,19 @@ const SAID = [
   ['code', CUBE, 'Make all the cubes bob up and down.'],
 ];
 
-const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' } } });
+const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' }, experience: { type: 'string', default: 'hello' }, say: { type: 'string', multiple: true }, at: { type: 'string', default: '640,360' } } });
+const said = o.say ? o.say.map((words, i) => [`said-${i + 1}`, o.at.split(',').map(Number), words]) : SAID;
 const repo = copyRepo(), home = mkdtempSync(join(tmpdir(), 'bxr-time-'));
 const { Bridge } = await import(join(repo.dir, 'tools/live/bridge.mjs'));
 const { Host } = await import(join(repo.dir, 'tools/live/agents/host.mjs'));
 process.env.BXR_LIVE_HOME = join(repo.dir, 'home');
 process.env.BXR_LIVE_VOICE = 'off';
-const bridge = await Bridge.start({ experience: 'hello', port: 0 });
+const bridge = await Bridge.start({ experience: o.experience, port: 0 });
 const host = new Host(bridge, { home, model: o.model, effort: o.effort, allowAll: true });
 const browser = await openBrowser();
 const page = await browser.tab.newPage();
 try {
-  await page.goto(`${bridge.addresses[0]}/demos/hello/#pair=${bridge.pairing.link()}`);
+  await page.goto(`${bridge.addresses[0]}/demos/${o.experience}/#pair=${bridge.pairing.link()}`);
   await page.waitForFunction(() => window.app?.live?.state.connected, null, { timeout: 60_000 });
   await host.choose(o.agent);
   await new Promise((done) => { setTimeout(done, 3000); });
@@ -44,7 +47,7 @@ try {
     if (!row) return reply;
     if (method === 'say') row.answer ??= since();
     const ops = [].concat(params?.request ?? []).map((r) => r.op);
-    if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) row.changed ??= since(); else row.failed++; }
+    if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) row.changed ??= since(); else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
     return reply;
   };
   const { tell } = bridge;
@@ -54,11 +57,11 @@ try {
   console.log(`${host.state.name}, ${host.state.model}${host.state.effort ? `, ${host.state.effort} effort` : ''}. Seconds from the end of the sentence:`);
   console.log('changed  answer    over');
   const total = [0, 0, 0];
-  const chosen = SAID.filter(([key]) => !o.only || o.only.split(',').includes(key));
+  const chosen = said.filter(([key]) => !o.only || o.only.split(',').includes(key));
   for (const [key, [x, y], words] of chosen) {
     await page.mouse.move(x, y);
     await page.waitForTimeout(300);
-    row = { did: [], failed: 0 };
+    row = { did: [], failed: [] };
     const over = new Promise((done) => { const f = (state) => { if (['ready', 'failed'].includes(state.state)) { host.off('state', f); done(); } }; host.on('state', f); });
     const reply = page.evaluate((w) => new Promise((done) => { app.live.addEventListener('reply', (e) => done(e.detail.text), { once: true }); app.live.say(w); }), words);
     from = performance.now();
@@ -66,7 +69,7 @@ try {
     await over;
     const took = [row.changed, row.answer, since()];
     took.forEach((v, i) => { total[i] += v ?? 0; });
-    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.failed ? ` ${row.failed} failed` : ''}\n${' '.repeat(26)}${text}`);
+    console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
     if (o.shots) await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
     row = null;
     await page.waitForTimeout(1500);
