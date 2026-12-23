@@ -86,7 +86,7 @@ struct Reader { plan: Plan, looks: std.json.Value, define: std.json.Value, ready
 /// A ready part of the library that this model has asked for, read once.
 struct Fetched { name: str, what: std.json.Value }
 
-const SHAPES: [str; 14] = ["body", "tube", "lathe", "plate", "box", "ball", "rod", "ring", "skin", "coil", "leaf", "sheet", "parts", "use"]
+const SHAPES: [str; 15] = ["spot", "body", "tube", "lathe", "plate", "box", "ball", "rod", "ring", "skin", "coil", "leaf", "sheet", "parts", "use"]
 const ALSO: [str; 28] = ["cylinder", "rod", "cone", "rod", "sphere", "ball", "ellipsoid", "ball", "torus", "ring", "pipe", "tube", "sweep", "tube", "extrude", "plate", "revolve", "lathe", "group", "parts", "blob", "skin", "surface", "sheet", "cloth", "sheet", "loft", "body"]
 const PLACING: [str; 21] = ["name", "at", "turn", "scale", "axis", "look", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot", "cut", "swell", "round", "taper", "bumps", "detail"]
 
@@ -101,7 +101,8 @@ fn read(source: std.json.Value) -> Plan {
     if source.get_view("detail") is .Some(d) { r.plan.detail = std.f32.clamp((d.as_f64() ?? 1.0).to_f32(), 0.2, 3.0) }
     let .Some(parts) = source.get_view("parts") else { return move r.plan }
     let top = Within { part: NONE, mover: NONE, label: "", look: "", before: [HERE], laid: .None, after: [HERE], detail: 1.0, depth: 0 }
-    r.many(parts, top)
+    let whole = r.panels(parts)
+    r.many(whole, top)
     move r.plan
 }
 
@@ -116,6 +117,7 @@ pub fn Plan.empty_parts(p: Plan) -> Vec<str> {
     for k in 0..p.parts.len() {
         let any = false
         for i in p.items { if i.part.to_u64() == k { any = true; break } }
+        for m in p.movers { if m.part.to_u64() == k { any = true } }
         if !any { out.push(p.parts[k].clone()) }
     }
     out
@@ -140,6 +142,144 @@ fn Reader.many(mut r: Reader, parts: std.json.Value, w: Within) {
         }
         _ => r.wrong(w.label, "\"parts\" holds parts by name, {\"hull\": {...}, \"mast\": {...}}")
     }
+}
+
+/// A cut with "part" makes a part of its own from what it takes out of a surface: a door, a bonnet, a
+/// hatch. It is written once, on the hull, and becomes a hole there and a panel that fits it. What the
+/// description says about a part of that name comes on top: its look, and "parts" that move with it.
+priv fn Reader.panels(r: Reader, parts: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = parts else { return parts.clone() }
+    let names: Vec<str> = []
+    let made: Vec<std.json.Value> = []
+    let all = parts.clone()
+    for i in 0..keys.len() {
+        let cuts = part_of(values[i], "cut")
+        if cuts.is_object() { cuts = json("[${cuts.encode()}]") }
+        if !cuts.is_array() { continue }
+        let plain = ""
+        let holes = ""
+        let panels: Vec<std.json.Value> = []
+        for q in 0..cuts.len() { if cuts.at_view(q) is .Some(c) {
+            if c.get_view("part") is .None { plain.push(",${c.encode()}"); continue }
+            panels.push(c.to_owned())
+            holes.push(",${merged(without(c, ["part", "pivot", "look", "wide"]), json("{\"hole\":true,\"deep\":0.02}")).encode()}")
+        } }
+        if panels.len() == 0 { continue }
+        let bare = without(values[i], ["cut", "look"])
+        let look = part_of(values[i], "look")
+        for c in panels {
+            let name = match c.get_view("part") { .Some(n) => n.as_str() ?? "panel", .None => "panel" }
+            let from = match c.get_view("from") { .Some(s) => s.as_str() ?? "", .None => "side" }
+            // A door in both sides is drawn on the right one, and mirrored.
+            let kept = merged(without(c, ["part", "pivot", "wide", "hole"]), json(if from == "side" { "{\"keep\":true,\"from\":\"right\"}" } else { "{\"keep\":true}" }))
+            let skin = merged(bare, json("{\"cut\":[${kept.encode()}$plain]}"))
+            let at = names.len()
+            for k in 0..names.len() { if names[k] == name { at = k } }
+            if at == names.len() {
+                names.push(name.clone())
+                let pivot = part_of(c, "pivot")
+                if pivot.is_null() { pivot = json(hinge(c, from, part_of(values[i], "body"))) }
+                let g = one_of("pivot", pivot)
+                if !look.is_null() { g = merged(g, one_of("look", look)) }
+                made.push(merged(g, json(if from == "side" { "{\"moves\":true,\"mirror\":true}" } else { "{\"moves\":true}" })))
+            } else if !look.is_null() { skin = merged(skin, one_of("look", look)) }
+            made[at] = merged(made[at], one_of("parts", merged(part_of(made[at], "parts"), one_of("${keys[i]} panel", skin))))
+        }
+        all = merged(all, one_of(keys[i], merged(values[i], json("{\"cut\":[${"$holes$plain"[1.."$holes$plain".len()]}]}"))))
+    }
+    for k in 0..names.len() {
+        let more = part_of(all, names[k])
+        let g = made[k].clone()
+        // Its own pieces join the panel's.
+        if more.is_object() { g = merged(merged(g, without(more, ["parts"])), one_of("parts", merged(part_of(g, "parts"), part_of(more, "parts")))) }
+        all = merged(all, one_of(names[k], g))
+    }
+    all
+}
+
+/// The panels that cuts make in these parts, by name.
+pub fn panel_names(parts: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Object { values, .. } = parts else { return out }
+    for i in 0..values.len() {
+        let cuts = part_of(values[i], "cut")
+        if cuts.get_view("part") is .Some(n) { if n.as_str() is .Some(s) { if !out.contains(s) { out.push(s) } } }
+        if cuts.is_array() { for q in 0..cuts.len() { if cuts.at_view(q) is .Some(c) { if c.get_view("part") is .Some(n) { if n.as_str() is .Some(s) { if !out.contains(s) { out.push(s) } } } } } }
+    }
+    out
+}
+
+/// What a panel looks like while nothing else is said: the surface it is cut from.
+pub fn panel_look(parts: std.json.Value, name: str) -> std.json.Value {
+    let .Object { values, .. } = parts else { return std.json.Value.Null }
+    for i in 0..values.len() { if panel_names(one_of("one", values[i])).contains(name) { return part_of(values[i], "look") } }
+    std.json.Value.Null
+}
+
+/// The same parts with a panel taken off: where it was is an opening.
+pub fn without_panel(parts: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = parts else { return parts.clone() }
+    let all = without(parts, [name.clone()])
+    for i in 0..keys.len() {
+        if keys[i] == name { continue }
+        let cuts = part_of(values[i], "cut")
+        if cuts.is_object() { cuts = json("[${cuts.encode()}]") }
+        if !cuts.is_array() { continue }
+        let text = ""
+        let had = false
+        for q in 0..cuts.len() { if cuts.at_view(q) is .Some(c) {
+            let its = match c.get_view("part") { .Some(n) => (n.as_str() ?? "") == name, .None => false }
+            if its { had = true; text.push(",${merged(without(c, ["part", "pivot", "look"]), json("{\"hole\":true}")).encode()}") } else { text.push(",${c.encode()}") }
+        } }
+        if had { all = merged(all, one_of(keys[i], merged(values[i], json("{\"cut\":[${text[1..text.len()]}]}")))) }
+    }
+    all
+}
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+fn one_of(key: str, v: std.json.Value) -> std.json.Value {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.key(key)
+    o.value(v)
+    o.end_object()
+    json(o.finish())
+}
+
+/// Where a panel turns, unless it says: a door at its front edge, a lid at the edge nearest the middle
+/// of the thing, a hatch at its upper edge. The place across comes from the lines of the body.
+priv fn hinge(c: std.json.Value, from: str, body: std.json.Value) -> str {
+    let lo = math.Vec2.splat(1.0e9)
+    let hi = math.Vec2.splat(-1.0e9)
+    let path = try { if c.get_view("path") is .Some(v) { points(v, "path", 3)? } else { [] } } catch { Wrong { .. } => [] }
+    for p in path { lo = lo.min(math.Vec2.new(p.x, p.y)); hi = hi.max(math.Vec2.new(p.x, p.y)) }
+    for key in ["box", "circle"] { if c.get_view(key) is .Some(v) {
+        let n = nums(v, key, 3, 5) catch { Wrong { .. } => continue }
+        let h = if key == "box" && n.len() > 3 { math.Vec2.new(n[2], n[3]).scale(0.5) } else { math.Vec2.splat(n[2]) }
+        lo = math.Vec2.new(n[0], n[1]).sub(h)
+        hi = math.Vec2.new(n[0], n[1]).add(h)
+    } }
+    if lo.x > hi.x { return "[0,0,0]" }
+    let mid = lo.add(hi).scale(0.5)
+    if from == "front" || from == "back" { return "[${mid.x},${hi.y},0]" }
+    if from == "top" || from == "bottom" {
+        let z = if lo.y.abs() < hi.y.abs() { lo.y } else { hi.y }
+        return "[${mid.x},${line_at(body, if from == "top" { "top" } else { "low" }, z)},$z]"
+    }
+    "[${line_at(body, "half", hi.x) * 0.97},${mid.y},${hi.x}]"
+}
+
+/// The height of one of a body's lines at `z`, straight from point to point.
+priv fn line_at(body: std.json.Value, key: str, z: f32) -> f32 {
+    let v = part_of(body, key)
+    if v.as_f64() is .Some(n) { return n.to_f32() }
+    let all = points(v, key, 2) catch { Wrong { .. } => return 0.0 }
+    for i in 1..all.len() { if z <= all[i].x || i + 1 == all.len() {
+        let t = std.f32.clamp((z - all[i - 1].x) / std.f32.max(all[i].x - all[i - 1].x, 0.0001), 0.0, 1.0)
+        return all[i - 1].y + (all[i].y - all[i - 1].y) * t
+    } }
+    0.0
 }
 
 fn Reader.one(mut r: Reader, p: std.json.Value, name: str, w: Within) {
@@ -182,6 +322,7 @@ fn fields_of(shape: str) -> Vec<str> {
     if shape == "plate" { return ["plate", "deep", "view", "smooth", "holes", "bevel"] }
     if shape == "skin" { return ["skin", "both", "blend"] }
     if shape == "sheet" { return ["sheet", "thick", "straight"] }
+    if shape == "spot" { return ["spot"] }
     [shape.clone()]
 }
 
@@ -230,13 +371,23 @@ fn Reader.place(mut r: Reader, given: std.json.Value, label: str, part: u32, w: 
         return
     }
     known(given, joined(PLACING, fields_of(shape)), "a \"$shape\"")?
+    if shape == "spot" {
+        // Nothing to see: a place with a name, such as where a driver sits.
+        if w.mover != NONE { fail Wrong { text: "is a spot inside something that moves; put it beside that" } }
+        let there = [Frame { m: math.Mat3.IDENTITY, t: if given.get_view("spot") is .Some(p) { xyz(p, "spot")? } else { math.Vec3.ZERO } }]
+        let before = inner.before.clone()
+        let after = inner.after.clone()
+        if inner.laid is .Some(_) { after = combine(after, there)? } else { before = combine(before, there)? }
+        if mover == NONE { r.plan.movers.push(Mover { part, spin: false, before, laid: inner.laid.clone(), after }) }
+        return
+    }
     let spec = without(given, ["name", "at", "turn", "scale", "axis", "mirror", "around", "copies", "along", "scatter", "on", "from", "moves", "pivot"])
     let put = if given.get_view("cut") is .Some(_) { local_frame(given, false)?.t } else { math.Vec3.ZERO }
     // The place matters to a piece only when its cuts may be drawn there.
     let text = if put == math.Vec3.ZERO { spec.encode() } else { "${spec.encode()}${put.x} ${put.y} ${put.z}" }
     // Each look named in it, and the shape's own, get a number.
     let id = r.look(inner.look, label)
-    if given.get_view("cut") is .Some(c) { r.cut_looks(c, label) }
+    if given.get_view("cut") is .Some(c) { r.cut_looks(c, label); if holed(c) { r.plan.stuff[id.to_u64()].flags |= bxr.abi.MATF_TWO_SIDED } }
     if inner.before.len() * inner.after.len() > 3000 { fail Wrong { text: "has more than 3000 copies" } }
     if r.plan.items.len() >= 4000 { fail Wrong { text: "is one too many: a model has at most 4000 separate shapes" } }
     r.plan.items.push(Item {
@@ -520,6 +671,12 @@ fn Reader.look(mut r: Reader, name: str, label: str) -> u32 {
     r.plan.looks.push(want)
     r.plan.stuff.push(made)
     (r.plan.looks.len() - 1).to_u32()
+}
+
+/// True if a cut goes right through, so that the inside of the surface can be seen.
+priv fn holed(c: std.json.Value) -> bool {
+    if c.is_array() { for i in 0..c.len() { if c.at_view(i) is .Some(x) { if yes(x, "hole") { return true } } }; return false }
+    yes(c, "hole")
 }
 
 /// Looks named inside cuts are numbered before anything is made.

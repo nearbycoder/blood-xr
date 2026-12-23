@@ -39,7 +39,7 @@ fn read_source(text: str) -> std.json.Value {
 // ── The operation ──────────────────────────────────────────────────────────────────────────────
 
 fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
-    only(v, "model", ["name", "position", "rotation", "scale", "parts", "looks", "define", "change", "remove", "detail", "replace"])?
+    only(v, "model", ["name", "position", "rotation", "scale", "parts", "looks", "define", "change", "remove", "detail", "replace", "like"])?
     l.finish_models(mut w)
     let name = match v.get_view("name") { .Some(n) => new_name(n)?, .None => "" }
     if name.is_empty() { fail Fault { text: "model needs a \"name\", such as \"red roadster\". The same name again adds to that model." } }
@@ -49,7 +49,15 @@ fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
     if old is .Some(e) { if l.modelled(e) is .None {
         fail Fault { text: "\"$name\" is already the name of something that is not a model. Try \"${free_name(w, name)}\"." }
     } }
-    if is_new && v.get_view("parts") is .None { fail Fault { text: "There is no model \"$name\" yet, so it needs \"parts\", such as {\"hull\": {\"box\": [1, 0.4, 2], \"at\": [0, 0.2, 0]}}.${l.model_names(w)}" } }
+    let like = null()
+    if v.get_view("like") is .Some(n) {
+        let s = words(n, "like")?
+        like = bxr.model.whole_thing(s) ?? null()
+        // Another model that stands here will do as well.
+        if like.is_null() { for m in l.models { if w.alive(m.standing.root) && w.name(m.standing.root) == s { like = read_source(m.source) } } }
+        if like.is_null() { fail Fault { text: "There is nothing to begin from called \"$s\". There are: ${std.text.join(bxr.model.whole_names(), ", ")}, and any model that is in the world by its name." } }
+    }
+    if is_new && v.get_view("parts") is .None && like.is_null() { fail Fault { text: "There is no model \"$name\" yet, so it needs \"parts\", such as {\"hull\": {\"box\": [1, 0.4, 2], \"at\": [0, 0.2, 0]}}.${l.model_names(w)}" } }
     let at = match v.get_view("position") {
         .Some(p) => vec3(p, "position")?
         .None => if is_new { fail Fault { text: "A new model needs a \"position\", [x, y, z] in metres: where its own [0, 0, 0] goes, which is on the floor under its middle." } } else { math.Vec3.ZERO }
@@ -58,6 +66,7 @@ fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
 
     let before = if old is .Some(e) { l.models[l.modelled(e) ?? 0].source.clone() } else { "" }
     let was = if v.get_view("replace") is .Some(b) && flag(b, "replace")? { null() } else { read_source(before) }
+    if !like.is_null() { was = like }
     let next = changed(was, v)?
     // A look at what it says, before anything in the world is touched.
     let plan = bxr.model.look_over(next)
@@ -106,7 +115,17 @@ fn changed(was: std.json.Value, v: std.json.Value) -> std.json.Value fails { Fau
         if r.as_str() is .Some(s) { names.push(s) } else { for i in 0..r.len() { if r.at_view(i) is .Some(s) { names.push(s.as_str() ?? "") } } }
         for n in names { parts = edit_part(parts, n, null(), true)? }
     }
-    if v.get_view("parts") is .Some(p) { parts = bxr.model.merged(parts, by_name(p)) }
+    if v.get_view("parts") is .Some(p) {
+        let given = by_name(p)
+        let .Object { keys, values } = given else { fail Fault { text: "\"parts\" is parts by name, such as {\"hull\": {\"box\": [1, 0.4, 2]}}." } }
+        for i in 0..keys.len() {
+            let shaped = false
+            for s in bxr.model.shape_names() { if values[i].get_view(s) is .Some(_) { shaped = true; break } }
+            // Only a look or a place for a part that is there: a change, whatever it was called.
+            let there = parts.get_view(keys[i]) is .Some(_) || bxr.model.panel_names(parts).contains(keys[i])
+            if values[i].is_object() && !shaped && there { parts = edit_part(parts, keys[i], values[i], false)? } else { parts = bxr.model.merged(parts, one_key(keys[i], values[i])) }
+        }
+    }
     if v.get_view("change") is .Some(c) {
         let .Object { keys, values } = c else { fail Fault { text: "\"change\" is parts by name with what is different about them, such as {\"spoiler\": {\"look\": \"black carbon\", \"at\": [0, 1.1, -2]}}." } }
         for i in 0..keys.len() { parts = edit_part(parts, keys[i], values[i], false)? }
@@ -145,6 +164,12 @@ fn by_name(v: std.json.Value) -> std.json.Value {
 
 /// Changes or removes one part. "wheels/left/tyre" goes into groups.
 fn edit_part(parts: std.json.Value, name: str, with_: std.json.Value, remove: bool) -> std.json.Value fails { Fault } {
+    if !parts.is_object() { fail Fault { text: "This model has no parts to change." } }
+    // A door that is only a cut in the hull is changed like any other part.
+    for p in bxr.model.panel_names(parts) { if name == p || name.starts_with("$p/") || name.starts_with("$p ") {
+        if remove && !name.starts_with("$p/") { return bxr.model.without_panel(parts, p) }
+        if parts.get_view(p) is .None && parts.get_view(name) is .None { return edit_part(bxr.model.merged(parts, read_source("{\"$p\":{\"parts\":{}}}")), name, with_, remove)? }
+    } }
     let .Object { keys, .. } = parts else { fail Fault { text: "This model has no parts to change." } }
     let key = ""
     let rest = ""
@@ -171,6 +196,9 @@ fn edit_part(parts: std.json.Value, name: str, with_: std.json.Value, remove: bo
         let base = had.clone()
         for s in bxr.model.shape_names() { if with_.get_view(s) is .Some(_) { for t in bxr.model.shape_names() { if t != s { base = bxr.model.merged(base, one_key(t, null())) } } } }
         now = bxr.model.merged(base, with_)
+        // Pieces given for a group join those it has.
+        let inner = bxr.model.part_of(base, "parts")
+        if inner.is_object() && with_.get_view("parts") is .Some(more) { now = bxr.model.merged(now, one_key("parts", bxr.model.merged(inner, by_name(more)))) }
     }
     bxr.model.merged(parts, one_key(key, now))
 }
@@ -378,6 +406,9 @@ fn Live.set_part(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Ste
     let new_look = null()
     if looks {
         let now = match had.get_view("look") { .Some(s) => s.as_str() ?? "", .None => "" }
+        if now.is_empty() { for p in bxr.model.panel_names(bxr.model.part_of(source, "parts")) { if part == p || part.starts_with("$p ") {
+            now = bxr.model.panel_look(bxr.model.part_of(source, "parts"), p).as_str() ?? ""
+        } } }
         let name = "${part} look"
         let stated = bxr.model.part_of(bxr.model.part_of(source, "looks"), now)
         let base = if stated.is_object() { stated } else { one_key("stuff", read_source(std.json.encode<str>(if stated.is_str() { stated.as_str() ?? "" } else if now.is_empty() { "plastic" } else { now }))) }
