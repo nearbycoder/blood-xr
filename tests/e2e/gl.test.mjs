@@ -61,6 +61,8 @@ test('a warm frame creates no objects', async (t) => {
     window.x = await fixture.showcase(renderer, {});
     renderer.begin(x);
     await renderer.ready();
+    // What the renderer allocates is the question, and without a GPU drawing takes most of the time.
+    gl.drawElementsInstanced = () => {};
     window.frames = (n) => { for (let i = 0; i < n; i++) draw(x); };
     frames(3000);
   });

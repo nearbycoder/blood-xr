@@ -251,8 +251,8 @@ test('a request runs out, and is repeated to a page that joins', async (t) => {
   const { id } = await request;
   const again = [];
   bridge.emit('joined', { ws: { send: (text) => again.push(JSON.parse(text)) } });
-  assert.deepEqual(again.map((m) => m.type), ['agent_state', 'agent_models', 'agent_request']);
-  assert.ok(again[2].seconds > 290 && again[2].seconds <= 300);
+  assert.deepEqual(again.map((m) => m.type), ['agent_state', 'agent_models', 'agent_lines', 'agent_request']);
+  assert.ok(again[3].seconds > 290 && again[3].seconds <= 300);
   const resolved = bridge.until((m) => m.type === 'agent_resolved');
   t.mock.timers.tick(5 * 60_000);
   assert.deepEqual(await resolved, { type: 'agent_resolved', id, allowed: false });

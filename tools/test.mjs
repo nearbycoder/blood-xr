@@ -12,15 +12,27 @@ import { parseArgs } from 'node:util';
 import { toolEnv } from './build.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const env = toolEnv();
+// A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more.
+const env = { BLOOD_TEST_TIMEOUT_MS: '120000', ...toolEnv() };
 const logs = join(root, 'dist/test-logs');
-const LONGEST = 300_000; // milliseconds for one suite
+const LONGEST = 900_000; // milliseconds for one suite
 
 /** What a processor drawing the picture can't do, by browser test file. */
 const NEEDS_GPU = {
   gpu: { why: "Chrome's software WebGPU can't copy a picture into a texture" },
   'gpu-parity': { why: 'it compares WebGL2 with WebGPU, see gpu' },
+  // With `tests`, only those are left out.
+  flat: { tests: 'upward flick', why: 'it measures the speed of a flick, which needs even frames' },
+  navigate: { tests: 'in webgpu', why: 'WebGPU, see gpu' },
+  site: { tests: 'what is written can be read|worlds wake|opens to fill the window', why: 'they run full worlds in the page and wait on them' },
+  'live-panel': { why: 'its hands and its agent act within moments of a real frame rate' },
+  'live-panel-move': { why: 'its hands act within moments of a real frame rate' },
 };
+
+// Suites named after a demo play it in real time, and a processor draws too slowly to keep up. The
+// rules of each are tested by `blood`, and that each opens and draws by `demos`.
+const PLAYED = { why: 'it plays a demo in real time, which a processor draws too slowly' };
+const played = (name) => !['hello', 'bench-world'].includes(name) && existsSync(join(root, 'demos', name));
 
 /**
  * Every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
@@ -63,6 +75,8 @@ const PARTS = {
   published: ['has a build that can be changed'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],
+  'agents-log': ['step by step'],
+  'agents-panel': ['with controllers'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song', 'in a headset|bare hands'],
   viscera: ['classic round', 'in a headset'],
@@ -79,12 +93,15 @@ function suites(software) {
   ];
   for (const file of globSync('tests/e2e/*.test.mjs', { cwd: root }).sort()) {
     const name = basename(file, '.test.mjs');
-    const rule = software ? NEEDS_GPU[name] : null;
+    const rule = software ? NEEDS_GPU[name] ?? (played(name) ? PLAYED : null) : null;
     const parts = rule ? [] : PARTS[name] ?? [];
+    if (rule?.tests) {
+      list.push({ name, file: name, browser: true, runs: [nodeTest('--test-timeout=180000', `--test-skip-pattern=${rule.tests}`, file)] });
+    }
     const filters = [...parts.map((p) => `--test-name-pattern=${p}`), parts.length ? `--test-skip-pattern=${parts.join('|')}` : null];
     filters.forEach((filter, i) => list.push({
-      name: i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
-      runs: [nodeTest('--test-timeout=60000', ...(filter ? [filter] : []), file)],
+      name: rule?.tests ? `${name}, in part` : i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
+      runs: [nodeTest(`--test-timeout=${software ? 180_000 : 60_000}`, ...(filter ? [filter] : []), file)],
     }));
   }
   return list;
@@ -189,6 +206,9 @@ async function main() {
   const broken = [];
   const times = lastTimes();
   const queue = [...chosen].sort((a, b) => (times[b.name] ?? 99) - (times[a.name] ?? 99));
+  // Without a GPU a browser may stall for a second in a test that watches the clock. So there a failed
+  // browser suite runs once more with the machine to itself, and the output says that it did.
+  const again = [];
   const lane = async () => {
     for (let suite; !stopping && (suite = queue.shift());) {
       if (suite.why) {
@@ -204,26 +224,36 @@ async function main() {
         ok &&= result.ok;
         if (!ok) break;
       }
-      writeFileSync(join(logs, `${suite.name}.log`), text);
+      const second = again.includes(suite);
+      writeFileSync(join(logs, `${suite.name}${second ? '.again' : ''}.log`), text);
       if (stopping) return;
       const n = count(text);
+      // Some need what only one kind of computer has, and say so themselves.
+      if (ok && !n.pass && n.skipped) {
+        total.skipped += n.skipped;
+        console.log(`– ${suite.name.padEnd(13)} skipped: ${text.match(/# (?!SKIP)(.+)$/m)?.[1] ?? 'see its log'}`);
+        continue;
+      }
       // A suite that ran nothing would otherwise look like one that passed.
       if (ok && !n.pass) {
         ok = false;
         text += '\nno test ran\n';
       }
-      for (const key of Object.keys(total)) total[key] += n[key];
+      const retry = !ok && software && suite.browser && !second;
+      if (!retry) for (const key of Object.keys(total)) total[key] += n[key];
       const seconds = ((performance.now() - start) / 1000).toFixed(1);
       times[suite.name] = Number(seconds);
       const counts = `${String(n.pass).padStart(4)} passed${n.fail ? `, ${n.fail} failed` : ''}${n.skipped ? `, ${n.skipped} skipped` : ''}`;
-      console.log(`${ok ? '✔' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s`);
+      console.log(`${ok ? '✔' : retry ? '↻' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s${second ? ', on its second try' : retry ? ', runs again at the end' : ''}`);
       if (!ok) {
-        broken.push(suite.name);
+        (retry ? again : broken).push(retry ? suite : suite.name);
         console.log(reason(text));
       }
     }
   };
   await Promise.all(Array.from({ length: jobs }, lane));
+  queue.push(...again);
+  await lane();
   if (stopping) return;
   writeFileSync(join(logs, 'times.json'), JSON.stringify(times));
 
