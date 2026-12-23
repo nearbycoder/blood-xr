@@ -95,7 +95,10 @@ test('Codex and Claude Code are asked to ask', async (t) => {
   }
   const { params } = fakes.log.find((l) => l.got?.method === 'thread/start').got;
   assert.deepEqual([params.approvalPolicy, params.approvalsReviewer, params.sandbox, params.cwd], ['untrusted', 'user', 'read-only', repo]);
-  const { args } = fakes.log.find((l) => l.args?.[0] === '-p');
+  const runs = fakes.log.filter((l) => l.args?.[0] === '-p').map((l) => l.args);
+  // The one that only lists the models has no tools at all.
+  const list = runs.find((a) => !a.includes('--permission-mode')), args = runs.find((a) => a.includes('--permission-mode'));
+  assert.equal(list[list.indexOf('--tools') + 1], '');
   assert.equal(args[args.indexOf('--permission-mode') + 1], 'manual');
   assert.ok(args.includes('--strict-mcp-config'));
   assert.ok(JSON.parse(args[args.indexOf('--settings') + 1]).permissions.ask.includes('Bash'));

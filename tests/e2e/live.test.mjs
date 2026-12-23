@@ -73,7 +73,7 @@ test('an agent describes, edits, sees and undoes', { timeout: 60_000 }, async (t
   assert.deepEqual(errors, []);
 });
 
-test('"make this one bigger" means the thing the person clicked', { timeout: 60_000 }, async (t) => {
+test('"give this one a hat" means the thing the person clicked', { timeout: 60_000 }, async (t) => {
   const { agent, page } = await scene(t);
   const wait = agent.call('wait_for_user', { timeout_seconds: 20 });
   await page.waitForFunction(() => window.app.live.state.agentListening);
@@ -81,11 +81,11 @@ test('"make this one bigger" means the thing the person clicked', { timeout: 60_
   await page.mouse.click(985, 435);
   await page.locator('bxr-live-console').waitFor();
   await page.mouse.click(120, 675);
-  await page.keyboard.type('make this one bigger');
+  await page.keyboard.type('give this one a hat');
   await page.screenshot({ path: 'dist/shots/live-console-typing.png' });
   await page.keyboard.press('Enter');
   const heard = await wait;
-  assert.equal(heard.data.text, 'make this one bigger');
+  assert.equal(heard.data.text, 'give this one a hat');
   assert.equal(heard.data.how, 'typed');
   const { pointing } = heard.all[1];
   assert.deepEqual(pointing.person.facing, [0, 0, -1]);
@@ -96,6 +96,34 @@ test('"make this one bigger" means the thing the person clicked', { timeout: 60_
   await agent.call('say', { text: 'Done. It is twice the size.' });
   await frames(page);
   await page.screenshot({ path: 'dist/shots/live-console.png' });
+});
+
+test('a plain wish is done at once in the page, and the agent hears of it with the next one', { timeout: 60_000 }, async (t) => {
+  const { agent, page, errors } = await scene(t);
+  const wish = (text) => page.evaluate(async (words) => {
+    const from = performance.now();
+    const note = new Promise((done) => { app.live.addEventListener('note', (e) => done(e.detail.text), { once: true }); });
+    app.live.say(words);
+    return { note: await note, ms: performance.now() - from };
+  }, text);
+  const cube = async () => (await agent.call('world_get', { entities: ['1:2'] })).data.entities[0];
+  await page.evaluate(() => { app.live.pointing = () => ({ mode: 'flat', best: '1:2', cursor: { id: '1:2', name: 'cube', point: [0, 1, -2] } }); });
+  const was = await cube();
+  const blue = await wish('Make this one blue, please.');
+  assert.equal(blue.note, 'Now blue.');
+  assert.ok(blue.ms < 500, `it took ${blue.ms} ms`);
+  assert.equal((await cube()).color, '#0000ff');
+  assert.equal((await wish('twice as big')).note, 'Bigger.');
+  assert.ok(Math.abs((await cube()).scale[0] / was.scale[0] - 2) < 0.01);
+  await wish('undo that');
+  await wish('undo');
+  assert.deepEqual((await cube()).color, was.color);
+  assert.deepEqual((await cube()).scale, was.scale);
+  await page.evaluate(() => app.live.say('what is this?'));
+  const next = await agent.call('wait_for_user', { timeout_seconds: 10 });
+  assert.equal(next.data.text, 'what is this?', 'only this one was for the agent');
+  assert.equal(next.all[1].pointing.person_did.length, 4);
+  assert.deepEqual(errors, []);
 });
 
 test('saving a file swaps the code under the running world', { timeout: 120_000 }, async (t) => {
@@ -199,7 +227,7 @@ test('holding the talk button in a headset sends what was said, and what it was 
     window.webkitSpeechRecognition = window.SpeechRecognition = class {
       start() { window.recogniser = this; }
       stop() {
-        this.onresult({ results: [Object.assign([{ transcript: 'make that one gold' }], { isFinal: true })] });
+        this.onresult({ results: [Object.assign([{ transcript: 'give that one a gold hat' }], { isFinal: true })] });
         this.onend();
       }
     };
@@ -223,7 +251,7 @@ test('holding the talk button in a headset sends what was said, and what it was 
   const wait = agent.call('wait_for_user', { timeout_seconds: 20 });
   await page.evaluate(() => window.headset.controllers.left.updateButtonValue('y-button', 0));
   const heard = await wait;
-  assert.equal(heard.data.text, 'make that one gold');
+  assert.equal(heard.data.text, 'give that one a gold hat');
   assert.equal(heard.data.how, 'spoken');
   assert.equal(await page.evaluate(() => window.app.live.state.talking), false);
   // They pointed at the cube in front as they began, and had turned away by the end.
@@ -259,7 +287,7 @@ test('in a headset, a rebuild and a lost connection leave the session running', 
   await page.evaluate(() => { const c = window.headset.controllers.right; c.position.set(0.3, 1.4, -0.4); c.quaternion.set(0, 0.0924, 0, 0.9957); });
   await agent.call('world_edit', { operations: [{ op: 'set', entity: '1:2', name: 'middle', color: 'blue' }] });
   await frames(page, 10);
-  await page.evaluate(() => window.app.live.say('make this one green', 'spoken'));
+  await page.evaluate(() => window.app.live.say('give this one a scarf', 'spoken'));
   const heard = await agent.call('wait_for_user');
   assert.equal(heard.data.how, 'spoken');
   assert.equal(heard.all[1].pointing.right_hand.name, 'middle');

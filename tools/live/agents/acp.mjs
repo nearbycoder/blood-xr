@@ -32,13 +32,12 @@ export class AcpAgent {
       }
       made ??= await this.#rpc.request('session/new', setup, 60);
       this.#session = made.sessionId;
-      await this.#settle(made);
-      return { session: this.#session, resumed };
+      return { session: this.#session, resumed, ...(await this.#settle(made)) };
     } catch (e) { throw this.#fault(e); }
   }
 
-  /** The mode that asks, and the model and effort that were asked for. */
-  async #settle({ modes, configOptions = [] }) {
+  /** Sets the mode that asks, and the model and effort that were asked for. Returns what there is to choose. */
+  async #settle({ modes, models, configOptions = [] }) {
     const { model, effort } = this.#ctx;
     if (modes && modes.currentModeId !== 'default' && modes.availableModes?.some((m) => m.id === 'default')) await this.#rpc.request('session/set_mode', { sessionId: this.#session, modeId: 'default' }, 30);
     for (const [category, value] of [['model', model], ['thought_level', effort]]) {
@@ -47,8 +46,18 @@ export class AcpAgent {
       const values = option?.options?.flatMap((o) => o.options ?? [o]).map((o) => o.value) ?? [];
       if (!values.includes(value)) throw new AgentFault('failed', `It has no ${category === 'model' ? 'model' : 'effort'} "${value}".${values.length ? ` It has: ${values.slice(0, 30).join(', ')}.` : ''}`);
       const next = await this.#rpc.request('session/set_config_option', { sessionId: this.#session, configId: option.id, value }, 30);
-      configOptions = next.configOptions ?? configOptions;
+      configOptions = next.configOptions ?? configOptions.map((o) => (o === option ? { ...o, currentValue: value } : o));
     }
+    const pick = (category) => configOptions.find((o) => o.category === category || o.id === category);
+    const values = (o) => o?.options?.flatMap((g) => (g.options ? g.options.map((v) => ({ group: g.name, ...v })) : [g])) ?? [];
+    const efforts = values(pick('thought_level')).map((o) => o.value);
+    const list = values(pick('model')).map((o) => {
+      // Some put where a model comes from in front of its name.
+      const [name, ...from] = String(o.name ?? o.value).split(' / ').reverse();
+      return { id: o.value, name, about: String(o.description ?? o.group ?? from.reverse().join(', ')), older: false, efforts };
+    });
+    const now = pick('model')?.currentValue ?? models?.currentModelId ?? '';
+    return { models: [...list.filter((m) => m.id === now), ...list.filter((m) => m.id !== now)], model: now, effort: pick('thought_level')?.currentValue ?? '' };
   }
 
   #fault(e) {

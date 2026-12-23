@@ -4,16 +4,18 @@
 //
 // It is an EventTarget too, for anything that wants more than `app.live` shows:
 //   'state'     { state, agent, name, queued, choices, error }   state: off, starting, ready, working, waiting, failed
+//   'models'    { agent, model, effort, models }   what it can use and uses now
 //   'progress'  { turn, text } or { turn, doing } or { turn, done, stopped }
 //   'request'   { id, name, what, title, text, details, seconds }
 //   'resolved'  { id, allowed }
-//   agent.choose(id), agent.stop(), agent.renew(), agent.answer(id, allow)
+//   agent.choose(id), agent.stop(), agent.use(model, effort), agent.asking(on), agent.renew(), agent.answer(id, allow)
 
 const BUSY = ['starting', 'working', 'waiting'];
 
 class Agent extends EventTarget {
   #live = null; #asked = null; #remark = ''; #last = '';
   state = { state: 'off', agent: null, name: null, queued: 0, choices: [] };
+  models = null;
   /** Open requests by id, oldest first. The person sees one at a time. */
   requests = new Map();
 
@@ -21,7 +23,7 @@ class Agent extends EventTarget {
   join(live) {
     this.#live = live;
     live.addEventListener('message', ({ detail: { type, ...detail } }) => {
-      const kind = /^agent_(state|progress|request|resolved)$/.exec(type)?.[1];
+      const kind = /^agent_(state|models|progress|request|resolved)$/.exec(type)?.[1];
       if (!kind) return;
       this.#take(kind, detail);
       this.dispatchEvent(new CustomEvent(kind, { detail }));
@@ -29,6 +31,8 @@ class Agent extends EventTarget {
     // The server takes the loss of the page the person spoke on as a refusal. This page forgets.
     live.addEventListener('lost', () => this.#drop());
     live.addEventListener('choose', (e) => { if (e.detail.id) this.choose(e.detail.id); });
+    live.addEventListener('model', ({ detail }) => this.use(detail.model, detail.effort));
+    live.addEventListener('asking', ({ detail }) => this.asking(detail.on));
     live.addEventListener('stop', () => this.stop());
     live.addEventListener('decision', ({ detail }) => {
       if (detail.id !== this.#asked) return;
@@ -43,7 +47,7 @@ class Agent extends EventTarget {
   }
 
   #take(kind, m) {
-    if (kind === 'state') { this.state = m; this.#show(); } else if (kind === 'request') {
+    if (kind === 'state') { this.state = m; this.#show(); } else if (kind === 'models') { this.models = m; this.#show(); } else if (kind === 'request') {
       this.requests.set(m.id, { ...m, until: performance.now() + m.seconds * 1000 });
       this.#ask();
     } else if (kind === 'resolved') {
@@ -59,7 +63,11 @@ class Agent extends EventTarget {
     if (agent && !agents.some((a) => a.id === agent)) agents.unshift({ id: agent, name });
     // A list needs something to be on before one is chosen.
     if (!agent && agents.length) agents.unshift({ id: '', name: 'Choose an agent' });
-    this.#live?.setAgent({ id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents });
+    const m = this.models?.agent === agent ? this.models : null;
+    this.#live?.setAgent({
+      id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents, model: this.state.model ?? '', asks: this.state.asks !== false,
+      models: { list: m?.models ?? [], model: m?.model ?? '', effort: m?.effort ?? '' },
+    });
   }
 
   /** Puts the oldest open request to the person. A second would refuse the first, so it waits. */
@@ -94,6 +102,9 @@ class Agent extends EventTarget {
 
   #send(message) { this.#live?.send({ type: 'agent', ...message }); }
   choose(agent) { this.#send({ do: 'choose', agent }); }
+  use(model, effort) { this.#send({ do: 'model', model, effort }); }
+  /** Off, whatever the agent wants to do on the computer is allowed without a question. */
+  asking(on) { this.#send({ do: 'asking', on: on !== false }); }
   stop() { this.#send({ do: 'stop' }); }
   /** A new conversation with the same agent. */
   renew() { this.#send({ do: 'new' }); }

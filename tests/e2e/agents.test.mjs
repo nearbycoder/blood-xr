@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { install } from '../fakes/kit.mjs';
 import { copyRepo, openBrowser, pixels } from './live-kit.mjs';
-import { person } from './live-panel-kit.mjs';
+import { person, SPOTS } from './live-panel-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -157,6 +157,49 @@ test('in a headset: allow and refuse on the panel, and closing it or going away 
   assert.deepEqual(errors, []);
   assert.deepEqual(told(), ['accept', 'decline', 'decline']);
   await terminal.until(/Refused/);
+});
+
+test('the model: shown and changed on the page, and in a headset on the panel', { timeout: 90_000 }, async (t) => {
+  const { page, errors, say, fakes, terminal } = await visit(t, ['--agent', 'claude'], { headset: true });
+  await page.waitForFunction(() => app.live.state.agent.model === 'Opus 9' && app.live.state.models.list.length === 3);
+  await terminal.until(/Claude Code uses Opus 9/);
+  await page.setViewportSize({ width: 900, height: 700 });
+  await page.screenshot({ path: 'dist/shots/agent-model.png' });
+  await page.evaluate(() => app.live.useModel('haiku'));
+  await page.waitForFunction(() => app.live.state.agent.model === 'Haiku 9' && app.live.state.models.model === 'haiku');
+  assert.equal(await say('hello'), 'Hello there.');
+  assert.equal(fakes.log.filter((l) => l.args?.includes('--model')).at(-1).args.join(' ').match(/--model (\S+)/)[1], 'haiku');
+
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app.x.input[3] > 0);
+  // Every list the panel is given is kept, and pressed by its words.
+  await page.evaluate(async () => {
+    me.watch();
+    await me.frames(5);
+    const { Panel } = await import('/host/live/panel.js'), { tell } = Panel.prototype;
+    Panel.prototype.tell = function (m) { if ('list' in m) window.shown = m.list; return tell.call(this, m); };
+    await me.press('left', 'y-button', 60);
+    await me.frames(20);
+  });
+  const item = (n, i) => {
+    const rows = Math.ceil(n / 2), high = 0.032 + 0.034 + 0.0133 + rows * 0.040 + 0.009 * (rows + 1), wide = i === n - 1 && n % 2 ? 0 : 0.0845;
+    return [i % 2 ? wide : -wide, -high / 2 + 0.036 + (rows - 1 - Math.floor(i / 2)) * 0.049];
+  };
+  const pick = async (words) => {
+    const { items } = await page.evaluate(() => window.shown);
+    const at = items.indexOf(words);
+    assert.ok(at >= 0, `${words} is not in ${items.join(', ')}`);
+    await page.evaluate(async (s) => { await me.frames(10); await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, item(items.length, at));
+  };
+  const shot = async (name) => writeFileSync(`dist/shots/${name}.jpg`, Buffer.from((await page.evaluate(() => app.live.screenshot(1024, { panel: true }))).image, 'base64'));
+  await shot('agent-model-panel');
+  await page.evaluate(async (s) => { await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, SPOTS.commands);
+  await pick('Model...');
+  await shot('agent-model-list');
+  assert.deepEqual(await page.evaluate(() => window.shown.items), ['Opus 9', '✓ Haiku 9', 'Older models']);
+  await pick('Opus 9');
+  await page.waitForFunction(() => app.live.state.agent.model === 'Opus 9');
+  assert.deepEqual(errors, []);
 });
 
 test('a page that goes away while it is asked has refused', { timeout: 60_000 }, async (t) => {
