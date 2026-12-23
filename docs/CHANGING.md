@@ -74,7 +74,7 @@ Bare hands can't walk while the mode is on, because pinching belongs to the edit
 
 ## Two builds
 
-A visitor who changes nothing downloads nothing for this. `node tools/build.mjs hello --publish` makes two files:
+A visitor who changes nothing downloads only what hands the world over, 7 to 18 KB. `node tools/build.mjs hello --publish` makes two files:
 
 - `hello.wasm` can be played, and nothing in it can be changed.
 - `hello.edit.wasm` can do both. It is fetched when somebody turns the mode on, or has changed this world before. It takes over between two frames, with the world as it stands.
@@ -96,7 +96,7 @@ Sizes in KB, as they are and compressed with gzip. "Before" is the same world wi
 | slicer | 646 / 267 | 684 / 284 | 1448 / 584 |
 | workbench | 607 / 240 | 642 / 256 | 1428 / 558 |
 
-The 15 to 18 KB that everybody downloads are for handing the world over. What a world's `keep` function returns goes with it, and so does all the code that makes it, so keep that small.
+What a world's `keep` function returns goes with it, and so does all the code that makes it, so keep that small.
 
 Measured in Node on an Apple M5 Max, without drawing, in the Atrium with its 7,134 things: a frame takes 0.09 ms in either build, with 40 changes or with none, and 0.15 ms while the mode is on. Handing the world over takes about 12 ms, once, and saving 40 changes 0.1 ms. In `hello` the second build adds 0.5 µs to a frame. None of this has been measured in a headset.
 
