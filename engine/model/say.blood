@@ -1,0 +1,219 @@
+/// Reading the values of a description. Whatever is wrong is said in a sentence that names the part
+/// and what would have worked, because the one who reads it is usually an agent about to try again.
+namespace bxr.model
+
+/// Why part of a description could not be used.
+pub struct Wrong { pub text: str }
+
+/// Anything larger than this is a slip of the pen.
+const FAR: f32 = 10000.0
+
+fn num(v: std.json.Value, what: str) -> f32 fails { Wrong } {
+    let n = (v.as_f64() ?? fail Wrong { text: "\"$what\" needs a number, not ${short(v)}" }).to_f32()
+    if !(n >= -FAR && n <= FAR) { fail Wrong { text: "\"$what\" is out of range" } }
+    n
+}
+
+/// The start of a value, for a message.
+fn short(v: std.json.Value) -> str {
+    let s = v.encode()
+    if s.len() <= 60 { return s }
+    let end: u64 = 57
+    let b: [u8] = s
+    while end > 0 && (b[end] & 0xc0) == 0x80 { end -= 1 }
+    "${s[0..end]}..."
+}
+
+/// A row of numbers. One number alone counts as a row of one.
+fn nums(v: std.json.Value, what: str, least: u64, most: u64) -> Vec<f32> fails { Wrong } {
+    let out: Vec<f32> = []
+    if v.is_number() { out.push(num(v, what)?) }
+    else if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(n) { out.push(num(n, what)?) } } }
+    if out.len() < least || out.len() > most {
+        let many = if least == most { "$least" } else { "$least to $most" }
+        fail Wrong { text: "\"$what\" takes $many numbers, not ${short(v)}" }
+    }
+    out
+}
+
+fn nums_or(v: std.json.Value, key: str, least: u64, most: u64, other: [f32]) -> Vec<f32> fails { Wrong } {
+    match v.get_view(key) { .Some(n) => nums(n, key, least, most)?, .None => other.to_vec() }
+}
+
+/// What an object holds under a key, or null.
+pub fn part_of(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    std.json.Value.Null
+}
+
+/// Rows of numbers, `[[1, 2], [3, 4]]`.
+fn table(v: std.json.Value, what: str, least: u64, most: u64, rows: u64) -> Vec<Vec<f32>> fails { Wrong } {
+    let out: Vec<Vec<f32>> = []
+    if !v.is_array() || v.len() < rows {
+        fail Wrong { text: "\"$what\" is a list of at least $rows points of $least to $most numbers, not ${short(v)}" }
+    }
+    for i in 0..v.len() { if v.at_view(i) is .Some(r) { out.push(nums(r, what, least, most)?) } }
+    out
+}
+
+/// Points of two coordinates and, if said, how round the corner is.
+fn points(v: std.json.Value, what: str, rows: u64) -> Vec<math.Vec3> fails { Wrong } {
+    let out: Vec<math.Vec3> = []
+    for r in table(v, what, 2, 3, rows)? { out.push(math.Vec3.new(r[0], r[1], if r.len() > 2 { std.f32.max(r[2], 0.0) } else { UNSAID })) }
+    out
+}
+
+fn xyz(v: std.json.Value, what: str) -> math.Vec3 fails { Wrong } {
+    let n = nums(v, what, 3, 3)?
+    math.Vec3.new(n[0], n[1], n[2])
+}
+
+fn xyz_or_one(v: std.json.Value, what: str) -> math.Vec3 fails { Wrong } {
+    if v.is_number() { return math.Vec3.splat(num(v, what)?) }
+    xyz(v, what)?
+}
+
+fn yes(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(b) => b.as_bool() ?? !b.is_null(), .None => false } }
+
+fn num_or(v: std.json.Value, key: str, other: f32) -> f32 fails { Wrong } {
+    match v.get_view(key) { .Some(n) => num(n, key)?, .None => other }
+}
+
+/// How alike two words are: true if one holds the other or they differ by two letters.
+fn alike(a: str, b: str) -> bool {
+    if a.len() < 2 || b.len() < 2 { return false }
+    if a.contains(b) || b.contains(a) { return true }
+    a.len() > 3 && std.text.damerau_levenshtein(a, b, 2) is .Some(_)
+}
+
+/// Those of `all` that look like `word`, or all of them.
+fn nearest(all: [str], word: str) -> str {
+    let near: Vec<str> = []
+    for s in all { if alike(s, word) && near.len() < 6 { near.push(s.clone()) } }
+    if near.len() > 0 { "Did you mean ${std.text.join(near, " or ")}?" } else { "There are: ${std.text.join(all.to_vec(), ", ")}." }
+}
+
+/// Refuses a key that nothing reads, so that a slip is not silently lost.
+fn known(v: std.json.Value, fields: [str], what: str) fails { Wrong } {
+    let .Object { keys, .. } = v else { fail Wrong { text: "$what is an object, not ${short(v)}" } }
+    for i in 0..keys.len() {
+        let found = false
+        for f in fields { if f == keys[i] { found = true } }
+        if !found { fail Wrong { text: "$what has no \"${keys[i]}\". ${nearest(fields, keys[i])}" } }
+    }
+}
+
+// ── Values worked out from parameters ──────────────────────────────────────────────────────────
+
+/// Parameters and what they stand for, as an object. Copies `v`, with every string that begins with
+/// `=` replaced by what it comes to.
+fn worked_out(v: std.json.Value, env: std.json.Value) -> std.json.Value fails { Wrong } {
+    let o = std.json.Writer.new()
+    put(mut o, v, env)?
+    std.json.Value.parse(o.finish()) catch { std.json.Bad { .. } => fail Wrong { text: "a value could not be worked out" } }
+}
+
+priv fn put(mut o: std.json.Writer, v: std.json.Value, env: std.json.Value) fails { Wrong } {
+    match v {
+        .Str { value } => {
+            if !value.starts_with("=") { o.str(value); return }
+            let word = std.text.trim(value[1..value.len()])
+            if env.get_view(word) is .Some(known) { o.value(known); return }
+            let e = Sum { text: word.clone(), at: 0 }
+            let n = e.sum(env)?
+            e.skip()
+            if e.at < e.text.len() { fail Wrong { text: "\"$value\" can't be worked out: numbers, + - * / ( ), sin cos sqrt min max, and the names ${names_in(env)}" } }
+            o.f64(n.to_f64())
+        }
+        .List { .. } => {
+            o.begin_array()
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { put(mut o, x, env)? } }
+            o.end_array()
+        }
+        .Object { keys, values } => {
+            o.begin_object()
+            for i in 0..keys.len() { o.key(keys[i]); put(mut o, values[i], env)? }
+            o.end_object()
+        }
+        _ => o.value(v)
+    }
+}
+
+fn names_in(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    if out.len() == 0 { "(none here)" } else { std.text.join(out, ", ") }
+}
+
+struct Sum { text: str, at: u64 }
+
+fn Sum.skip(mut s: Sum) { let b: [u8] = s.text; while s.at < b.len() && b[s.at] == ' ' { s.at += 1 } }
+
+fn Sum.next(mut s: Sum) -> u8 { s.skip(); let b: [u8] = s.text; if s.at < b.len() { b[s.at] } else { 0 } }
+
+fn Sum.sum(mut s: Sum, env: std.json.Value) -> f32 fails { Wrong } {
+    let a = s.times(env)?
+    while true {
+        let c = s.next()
+        if c == '+' { s.at += 1; a += s.times(env)? } else if c == '-' { s.at += 1; a -= s.times(env)? } else { break }
+    }
+    a
+}
+
+fn Sum.times(mut s: Sum, env: std.json.Value) -> f32 fails { Wrong } {
+    let a = s.one(env)?
+    while true {
+        let c = s.next()
+        if c == '*' { s.at += 1; a *= s.one(env)? }
+        else if c == '/' {
+            s.at += 1
+            let b = s.one(env)?
+            a = if b.abs() < 0.0000001 { 0.0 } else { a / b }
+        } else { break }
+    }
+    a
+}
+
+fn Sum.one(mut s: Sum, env: std.json.Value) -> f32 fails { Wrong } {
+    let c = s.next()
+    if c == '-' { s.at += 1; return -s.one(env)? }
+    if c == '(' {
+        s.at += 1
+        let a = s.sum(env)?
+        if s.next() == ')' { s.at += 1 }
+        return a
+    }
+    let from = s.at
+    let b: [u8] = s.text
+    if (c >= '0' && c <= '9') || c == '.' {
+        let whole: f32 = 0.0
+        let part: f32 = 0.0
+        while s.at < b.len() && ((b[s.at] >= '0' && b[s.at] <= '9') || (b[s.at] == '.' && part == 0.0)) {
+            if b[s.at] == '.' { part = 1.0 } else {
+                let d = (b[s.at] - '0').to_f32()
+                if part > 0.0 { part *= 0.1; whole += d * part } else { whole = whole * 10.0 + d }
+            }
+            s.at += 1
+        }
+        return whole
+    }
+    while s.at < b.len() && ((b[s.at] >= 'a' && b[s.at] <= 'z') || (b[s.at] >= 'A' && b[s.at] <= 'Z') || b[s.at] == '_' || (s.at > from && b[s.at] >= '0' && b[s.at] <= '9')) { s.at += 1 }
+    let word = s.text[from..s.at]
+    if word.is_empty() { fail Wrong { text: "\"=${s.text}\" can't be worked out" } }
+    if s.next() == '(' {
+        s.at += 1
+        let x = s.sum(env)?
+        let y = if s.next() == ',' { s.at += 1; s.sum(env)? } else { 0.0 }
+        if s.next() == ')' { s.at += 1 }
+        if word == "sin" { return std.f32.sin(x * std.f32.PI / 180.0) }
+        if word == "cos" { return std.f32.cos(x * std.f32.PI / 180.0) }
+        if word == "sqrt" { return std.f32.sqrt(std.f32.max(x, 0.0)) }
+        if word == "min" { return std.f32.min(x, y) }
+        if word == "max" { return std.f32.max(x, y) }
+        fail Wrong { text: "\"$word\" is not something that can be worked out; there are sin, cos, sqrt, min and max" }
+    }
+    match env.get_view(word) {
+        .Some(v) => num(v, word)?
+        .None => fail Wrong { text: "\"=${s.text}\" uses \"$word\", which is not a parameter here. There are: ${names_in(env)}" }
+    }
+}

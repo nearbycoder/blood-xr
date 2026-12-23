@@ -1,0 +1,246 @@
+namespace bxr.browse
+
+const EYE: math.Vec3 = math.Vec3.new(0.0, 1.6, 0.0)
+const FROM: math.Vec3 = math.Vec3.new(0.25, 1.2, -0.3)
+const L: u64 = bxr.abi.IN_HANDS
+const R: u64 = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+
+struct Stage {
+    b: Browse
+    input: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+    rig: bxr.input.Rig
+    taken: u32
+}
+
+fn floats(n: u64) -> Vec<f32> { let v: Vec<f32> = []; for _ in 0..n { v.push(0.0) }; v }
+fn words(n: u64) -> Vec<u32> { let v: Vec<u32> = []; for _ in 0..n { v.push(0) }; v }
+
+fn stage() -> Stage {
+    let s = Stage {
+        b: Browse.new(), input: floats(bxr.abi.IN_WORDS), out: words(bxr.abi.OUT_WORDS), inst: floats(2048 * bxr.abi.INSTANCE_STRIDE)
+        draws: words(64 * bxr.abi.DRAW_STRIDE), events: words(16 * bxr.abi.EVENT_STRIDE), env: floats(bxr.abi.ENV_WORDS), rig: bxr.input.Rig {}, taken: 0
+    }
+    s.input[bxr.abi.IN_DT] = 1.0 / 72.0
+    s.input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    s.put(bxr.abi.IN_HEAD, EYE, math.Quat.IDENTITY)
+    for at in [L, R] {
+        s.input[at + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+        s.input[at + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    }
+    s.away()
+    s.run(5)
+    s
+}
+
+fn Stage.put(mut s: Stage, at: u64, p: math.Vec3, q: math.Quat) {
+    let all: [f32; 7] = [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+    for i in 0..7u64 { s.input[at + i] = all[i] }
+}
+
+fn Stage.aim(mut s: Stage, hand: u64, from: math.Vec3, to: math.Vec3) {
+    let q = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero())
+    s.put(hand + bxr.abi.HAND_GRIP, from, q)
+    s.put(hand + bxr.abi.HAND_AIM, from, q)
+}
+
+/// Both hands down, pointing at the floor.
+fn Stage.away(mut s: Stage) {
+    s.aim(L, math.Vec3.new(-0.3, 0.9, 0.0), math.Vec3.new(-0.3, 0.0, -0.2))
+    s.aim(R, math.Vec3.new(0.3, 0.9, 0.0), math.Vec3.new(0.3, 0.0, -0.2))
+}
+
+fn Stage.trigger(mut s: Stage, hand: u64, on: bool) {
+    s.input[hand + bxr.abi.HAND_BUTTONS] = if on { bxr.abi.BTN_TRIGGER.to_f32() } else { 0.0 }
+    s.input[hand + bxr.abi.HAND_TRIGGER] = if on { 1.0 } else { 0.0 }
+}
+
+fn Stage.squeeze(mut s: Stage, hand: u64, on: bool) {
+    s.input[hand + bxr.abi.HAND_BUTTONS] = if on { bxr.abi.BTN_SQUEEZE.to_f32() } else { 0.0 }
+    s.input[hand + bxr.abi.HAND_SQUEEZE] = if on { 1.0 } else { 0.0 }
+}
+
+fn Stage.run(mut s: Stage, n: u64) {
+    for _ in 0..n {
+        let f = bxr.input.Frame.decode(s.input)
+        s.b.world.begin()
+        let rig = s.rig
+        s.taken = s.b.step(f, 0, rig)
+        s.b.world.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+    }
+}
+
+/// A place on the bar under the page, `x` metres right of its middle at size 1.
+fn Stage.bar(s: Stage, x: f32) -> math.Vec3 {
+    let p = s.b.hold.pose()
+    // Its handle is under the line of words under the page.
+    let y = -0.5 - APART * 2.0 - 0.078
+    p.point(math.Vec3.new(x, y, 0.0).scale(s.b.hold.size()))
+}
+
+/// Takes the bar with a ray and leaves it somewhere.
+fn Stage.drag(mut s: Stage, to: math.Vec3) {
+    let from = s.bar(0.0)
+    s.aim(R, FROM, from)
+    s.run(3)
+    s.trigger(R, true)
+    s.run(2)
+    assert s.b.hold.dragging()
+    assert s.taken & HAND << 1 != 0
+    for i in 1..20u64 { s.aim(R, FROM, from.lerp(to, i.to_f32() / 19.0)); s.run(1) }
+    s.run(40)
+    s.trigger(R, false)
+    s.run(3)
+    s.away()
+    s.run(3)
+}
+
+fn world_place(s: Stage) -> math.Vec3 { s.rig.to_world(s.b.pose).pos }
+
+test "taken by its bar and let go, it is pinned, and all of it goes along" {
+    let s = stage()
+    let was = s.b.pose.pos
+    assert (was.distance(EYE) - 1.5).abs() < 0.01
+    s.drag(math.Vec3.new(0.9, 1.0, -1.3))
+    assert s.b.pinned()
+    assert s.b.pose.pos.distance(was) > 0.4
+    let page = s.b.world.pos(s.b.page)
+    assert page == s.b.pose.pos
+    // The person moves in the world, and it stays there.
+    let at = world_place(s)
+    for i in 0..8u64 {
+        let k = i.to_f32()
+        s.rig = bxr.input.Rig { pos: math.Vec3.new(k * 1.1, k * 0.2, 2.0 - k), yaw: k * 0.6 }
+        s.run(3)
+        assert world_place(s).distance(at) < 0.002
+    }
+    assert s.b.acts.len() == 0 || s.b.acts[0] != CHOSE.to_f32()
+}
+
+test "a room that moved after its turn is caught up with" {
+    let s = stage()
+    s.drag(math.Vec3.new(0.5, 1.0, -1.3))
+    let at = world_place(s)
+    s.rig = bxr.input.Rig { pos: math.Vec3.new(0.4, 0.0, -0.3), yaw: 0.5 }
+    let f = bxr.input.Frame.decode(s.input)
+    let rig = s.rig
+    s.b.catch_up(f, rig)
+    s.b.world.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+    assert world_place(s).distance(at) < 0.001
+    assert s.out[bxr.abi.OUT_INSTANCES] > 20
+}
+
+test "a squeeze moves the panel, but on a picture it pulls the picture out" {
+    let s = stage()
+    s.aim(R, FROM, s.b.on_page(200.0, 200.0, 0.0))
+    s.run(3)
+    s.squeeze(R, true)
+    s.run(3)
+    assert s.b.hold.dragging()
+    assert s.b.loose is .None
+    s.squeeze(R, false)
+    s.run(5)
+    assert !s.b.hold.dragging()
+    s.b.under = .Some(Part { x: 150.0, y: 150.0, w: 100.0, h: 100.0 })
+    s.aim(R, FROM, s.b.on_page(200.0, 200.0, 0.0))
+    s.run(3)
+    s.squeeze(R, true)
+    s.run(3)
+    assert !s.b.hold.dragging()
+    assert s.b.loose is .Some(_)
+}
+
+test "at another size a place on the page is still under the ray" {
+    let s = stage()
+    s.b.hold.pin_at(s.b.hold.pose(), 1.5)
+    s.run(2)
+    assert (s.b.wide() - WIDE * 1.5).abs() < 0.001
+    s.aim(R, FROM, s.b.on_page(700.0, 100.0, 0.0))
+    s.run(3)
+    assert (s.b.hands[1].x - 700.0).abs() < 3.0
+    assert (s.b.hands[1].y - 100.0).abs() < 3.0
+}
+
+test "it stays while it is used, and comes along when the person has turned away" {
+    let s = stage()
+    let was = s.b.pose.pos
+    s.aim(R, FROM, s.b.on_page(500.0, 300.0, 0.0))
+    s.put(bxr.abi.IN_HEAD, EYE, math.Quat.from_rotation_y(2.0))
+    s.run(200)
+    assert s.b.pose.pos.distance(was) < 0.001
+    s.away()
+    s.run(400)
+    assert s.b.pose.pos.distance(was) > 1.0
+}
+
+test "its cross asks to close it" {
+    let s = stage()
+    s.aim(R, FROM, s.bar(0.32))
+    s.run(3)
+    s.b.acts.truncate(0)
+    s.trigger(R, true)
+    s.run(3)
+    s.trigger(R, false)
+    s.run(3)
+    let closed = false
+    for i in 0..s.b.acts.len() / ACT_STRIDE {
+        if s.b.acts[i * ACT_STRIDE] == CHOSE.to_f32() && s.b.acts[i * ACT_STRIDE + 1] == DO_CLOSE.to_f32() { closed = true }
+    }
+    assert closed
+}
+
+test "a warm frame allocates nothing, still, pointed at, or pinned in a room that moves" {
+    let s = stage()
+    s.run(20)
+    let before = std.perf.heap_allocs()
+    s.run(20)
+    assert std.perf.heap_allocs() == before
+    s.aim(R, FROM, s.b.on_page(500.0, 300.0, 0.0))
+    s.run(20)
+    s.b.acts.truncate(0)
+    let pointed = std.perf.heap_allocs()
+    for i in 0..60u64 { s.aim(R, FROM, s.b.on_page(500.0 + i.to_f32() * 3.0, 300.0, 0.0)); s.run(1) }
+    assert std.perf.heap_allocs() == pointed
+    s.b.acts.truncate(0)
+    s.drag(math.Vec3.new(0.5, 1.0, -1.3))
+    s.run(10)
+    let pinned = std.perf.heap_allocs()
+    for i in 0..60u64 { s.rig = bxr.input.Rig { pos: math.Vec3.new(i.to_f32() * 0.02, 0.0, 0.0), yaw: i.to_f32() * 0.01 }; s.run(1) }
+    assert std.perf.heap_allocs() == pinned
+}
+
+fn Stage.said(s: Stage) -> f32 {
+    let last: f32 = -1.0
+    let i: u64 = 0
+    while i < s.b.acts.len() {
+        if s.b.acts[i] == CHOSE.to_f32() && s.b.acts[i + 1] == DO_TALK.to_f32() { last = s.b.acts[i + 2] }
+        i += ACT_STRIDE
+    }
+    last
+}
+
+test "its button to speak is held until the trigger lets go, wherever the ray wanders" {
+    let s = stage()
+    let r = s.b.bar.rect(s.b.talk)
+    let on = s.b.bar.pose().point(math.Vec3.new(r.x, r.y, 0.0))
+    s.aim(R, FROM, on)
+    s.run(3)
+    assert s.said() == -1.0
+    s.trigger(R, true)
+    s.run(3)
+    assert s.said() == 1.0
+    s.aim(R, FROM, s.b.on_page(300.0, 300.0, 0.0))
+    s.run(10)
+    assert s.said() == 1.0
+    assert s.taken & (HAND << 1) != 0
+    s.trigger(R, false)
+    s.run(3)
+    assert s.said() == 0.0
+    // Nothing on the page was pressed by it.
+    let i: u64 = 0
+    while i < s.b.acts.len() { assert s.b.acts[i] != PRESSED.to_f32(); i += ACT_STRIDE }
+}

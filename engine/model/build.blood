@@ -1,0 +1,695 @@
+/// Turns a plan into meshes a little at a time, so that a headset keeps its frame rate meanwhile.
+///
+/// First every shape is made once. Then all of them are laid out in their places, a mesh for each look
+/// of the still part and of each moving part. Last comes the light that reaches every point.
+namespace bxr.model
+
+/// How large a model may get, in triangles as they are drawn.
+pub const MOST: u64 = 80000
+
+/// Which triangles of a mesh belong to which part.
+@derive(Copy)
+pub struct Span { pub part: u32, pub first: u32, pub end: u32 }
+
+/// One mesh of the result.
+pub struct Sheet { pub look: u32, pub mover: u32, pub mesh: bxr.geo.Mesh, pub spans: Vec<Span>, hollow: bool }
+
+/// Where a moving part stands.
+pub struct Stand { pub mover: u32, pub name: str, pub pos: math.Vec3, pub rot: math.Quat, pub scale: math.Vec3, pub mirrored: bool }
+
+/// What a finished build comes to.
+pub struct Built {
+    pub sheets: Vec<Sheet>
+    pub stands: Vec<Stand>
+    pub triangles: u64
+    pub draws: u64
+    pub bounds: math.Aabb
+}
+
+pub struct Job {
+    pub plan: Plan
+    pub built: Built
+    /// Shapes made for this model before, which a change can use again.
+    pub pieces: Vec<Piece>
+    tol: f32
+    /// How much coarser than that each item is made, to stay within `MOST`.
+    coarse: Vec<f32>
+    /// How many triangles each try came to.
+    told: Vec<u64>
+    stage: u32
+    at: u64
+    in_at: u64
+    stand: u64
+    tri: u64
+    tries: u32
+    /// The skin being made just now, if one is.
+    skin: Vec<Skin>
+    /// The shape whose cuts are being made, likewise.
+    rough: Vec<Rough>
+    /// Where every item goes, after those that lie on others have found their place.
+    places: Vec<Vec<Frame>>
+    stands: Vec<Vec<Frame>>
+    piece_of: Vec<u32>
+    shadow: Shadow
+    shadow_of: u32
+    shade_floor: bool
+    /// The room floor or water surface in the model's own coordinates.
+    pub ground_y: Option<f32> = .None
+}
+
+/// `source` holds looks, define, parts and detail. `kept` are pieces of an earlier build of it.
+pub fn Job.new(source: std.json.Value, move kept: Vec<Piece>) -> Job {
+    let plan = read(source)
+    let far = bxr_reach(plan)
+    let tol = std.f32.clamp(far / 3600.0, 0.00005, 0.03) / plan.detail
+    let n = plan.items.len()
+    Job {
+        plan, pieces: kept, tol, coarse: Vec.filled(n, 1.0), told: [], stage: 0, at: 0, in_at: 0, stand: 0, tri: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
+        built: Built { sheets: [], stands: [], triangles: 0, draws: 0, bounds: math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.ZERO } }
+        shadow: Shadow.new(math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.splat(0.01) }), shadow_of: NONE, shade_floor: false
+    }
+}
+
+/// How far the parts of a plan are spread, roughly.
+priv fn bxr_reach(p: Plan) -> f32 {
+    let lo = math.Vec3.splat(1.0e9)
+    let hi = math.Vec3.splat(-1.0e9)
+    for i in p.items {
+        let r = reach_of(i.spec)
+        for a in i.before { for b in i.after {
+            let f = a.then(b)
+            if i.mover != NONE { f = p.movers[i.mover.to_u64()].before[0].then(f) }
+            let s = math.Vec3.splat(r * f.size())
+            // A shape drawn far from its own origin counts from that origin, which is close enough.
+            lo = lo.min(f.t.sub(s.scale(0.7)))
+            hi = hi.max(f.t.add(s.scale(0.7)))
+        } }
+    }
+    if lo.x > hi.x { return 1.0 }
+    std.f32.max(hi.sub(lo).length() * 0.7, 0.01)
+}
+
+pub fn Job.finished(j: Job) -> bool { j.stage == 9 }
+
+/// What it is busy with, for whoever waits or measures.
+pub fn Job.doing(j: Job) -> str {
+    if j.stage == 0 { return if j.at < j.plan.items.len() { "making ${j.plan.items[j.at].label}" } else { "making" } }
+    ["", "weighing", "finding places", "laying out", "drawing shadows", "lighting", "finishing", "", "", ""][j.stage.to_u64()].clone()
+}
+
+/// The largest shapes, for finding out where triangles go.
+pub fn Job.heaviest(j: Job) -> str {
+    let out = ""
+    for n in j.told { out.push("$n then ") }
+    for i in 0..j.plan.items.len() {
+        let n = j.pieces[j.piece_of[i].to_u64()].triangles()
+        if n * j.plan.items[i].places() > 800 { out.push("${j.plan.items[i].label} $n x ${j.plan.items[i].places()}; ") }
+    }
+    out
+}
+
+/// About how far along it is, from 0 to 1.
+pub fn Job.done(j: Job) -> f32 { std.f32.min(j.stage.to_f32() / 9.0, 1.0) }
+
+/// Does the next share of the work, about a millisecond of it unless a single shape takes longer.
+/// Returns true when all is done.
+pub fn Job.step(mut j: Job) -> bool {
+    if j.stage == 0 { j.make_one() }
+    else if j.stage == 1 { j.weigh() }
+    else if j.stage == 2 { j.find_places() }
+    else if j.stage == 3 { j.lay() }
+    else if j.stage == 4 { j.darken() }
+    else if j.stage == 5 { j.lighten() }
+    else if j.stage == 6 { j.finish() }
+    j.stage == 9
+}
+
+/// The shapes it made, for the next build of the same model.
+pub fn Job.take_pieces(mut j: Job) -> Vec<Piece> { std.mem.take(mut j.pieces) }
+
+/// Everything at once.
+pub fn Job.run(mut j: Job) { while !j.step() {} }
+
+fn Job.next(mut j: Job) { j.stage += 1; j.at = 0; j.in_at = 0 }
+
+/// How finely one item is made. What is there many times over, or large in the plan and small in the
+/// world, needs less.
+fn Job.fine(j: Job, i: u64) -> Fine {
+    let it = j.plan.items[i]
+    let size: f32 = 0.0
+    for a in it.before { size = std.f32.max(size, a.size()) }
+    let inner: f32 = 0.0
+    for a in it.after { inner = std.f32.max(inner, a.size()) }
+    size *= inner
+    let n = it.places()
+    let many = 1.0 + 0.35 * std.f32.log2(n.to_f32())
+    let own = match it.spec.get_view("detail") { .Some(d) => std.f32.clamp((d.as_f64() ?? 1.0).to_f32(), 0.1, 4.0), .None => 1.0 }
+    // A small thing far from anything large is looked at up close.
+    let reach = std.f32.max(reach_of(it.spec) * size, 0.0001)
+    let tol = std.f32.min(j.tol, reach * 0.03) * many * j.coarse[i] / own
+    // In steps, so that a slightly larger model finds the pieces it had.
+    tol = std.f32.exp2(std.f32.round(std.f32.log2(tol) * 2.0) * 0.5)
+    Fine { tol: std.f32.max(tol / std.f32.max(size, 0.0001), 0.00002) }
+}
+
+priv fn Job.make_one(mut j: Job) {
+    // Those that are there already take no time.
+    while j.skin.len() == 0 && j.rough.len() == 0 && j.at < j.plan.items.len() {
+        let f = j.fine(j.at)
+        let key = mixed(j.plan.items[j.at].key, f.tol)
+        let had = false
+        for k in 0..j.pieces.len() { if j.pieces[k].key == key { j.piece_of[j.at] = k.to_u32(); had = true; break } }
+        if !had { break }
+        j.at += 1
+    }
+    if j.at >= j.plan.items.len() { j.next(); return }
+    let i = j.at
+    let f = j.fine(i)
+    let key = mixed(j.plan.items[i].key, f.tol)
+    let made = try {
+        if j.rough.len() > 0 {
+            if !j.rough[0].step(f) { return }
+            let out = j.rough[0].piece(j.plan)
+            j.rough.clear()
+            return j.keep(key, move out)
+        }
+        let item = j.plan.items[i].clone()
+        let mesh = if item.spec.get_view("skin") is .Some(_) {
+            if j.skin.len() == 0 { j.skin.push(skin_of(item.spec, f)?); return }
+            if !j.skin[0].step() { return }
+            let out = j.skin[0].mesh.clone()
+            j.skin.clear()
+            move out
+        } else { solid(item.spec, f)? }
+        let r = rough(mesh, item, j.plan, f)?
+        if !r.told.is_empty() && j.plan.problems.len() < 12 { j.plan.problems.push("\"${item.label}\": ${r.told}.") }
+        if r.cuts.len() > 0 { j.rough.push(move r); return }
+        r.piece(j.plan)
+    } catch { Wrong { text } => {
+        j.skin.clear()
+        j.rough.clear()
+        let label = j.plan.items[i].label.clone()
+        let said = false
+        for p in j.plan.problems { if p.starts_with("\"$label\"") { said = true } }
+        if !said && j.plan.problems.len() < 12 { j.plan.problems.push("\"$label\": $text.") }
+        Piece { key: 0, looks: [], meshes: [] }
+    } }
+    j.keep(key, move made)
+}
+
+priv fn Job.keep(mut j: Job, key: u64, move p: Piece) {
+    p.key = key
+    j.piece_of[j.at] = j.pieces.len().to_u32()
+    j.pieces.push(p)
+    j.at += 1
+}
+
+@overflow(wrap)
+priv fn mixed(key: u64, tol: f32) -> u64 { (key ^ tol.to_bits().to_u64()) * 0x9e37_79b9_7f4a_7c15 }
+
+/// Counts what it comes to, and starts again more coarsely if that is too much.
+priv fn Job.weigh(mut j: Job) {
+    let n: u64 = 0
+    let each: Vec<f32> = []
+    let worth: Vec<f32> = []
+    let far = j.tol * j.plan.detail * 3600.0
+    for i in 0..j.plan.items.len() {
+        let it = j.plan.items[i]
+        let places = it.places()
+        if it.mover != NONE { let m = j.plan.movers[it.mover.to_u64()]; places *= m.before.len() * m.after.len() }
+        let own = j.pieces[j.piece_of[i].to_u64()].triangles() * places
+        each.push(own.to_f32())
+        // The hull of a car is worth more triangles than all of its rivets.
+        let size: f32 = 0.0
+        for a in it.before { size = std.f32.max(size, a.size()) }
+        worth.push(std.f32.clamp(std.f32.sqrt(reach_of(it.spec) * size * 2.0 / far), 0.12, 1.0))
+        n += own
+    }
+    if n > MOST && j.tries < 4 {
+        // What takes the most gives the most: small parts keep their detail while there is a share for
+        // them. The share is found by halving.
+        let (low, high) = (0.0f32, MOST.to_f32() * 4.0)
+        for _ in 0..20u64 {
+            let share = (low + high) * 0.5
+            let sum: f32 = 0.0
+            for i in 0..each.len() { sum += std.f32.min(each[i], share * worth[i]) }
+            if sum > MOST.to_f32() * 0.9 { high = share } else { low = share }
+        }
+        for i in 0..each.len() {
+            let over = each[i] / std.f32.max(low * worth[i], 1.0)
+            if over > 1.0 { j.coarse[i] = std.f32.min(j.coarse[i] * std.f32.clamp(over, 1.2, 4.0), 12.0) }
+        }
+        j.told.push(n)
+        j.tries += 1
+        j.stage = 0
+        j.at = 0
+        return
+    }
+    if n > MOST { j.plan.problems.push("It has $n triangles, more than the $MOST that run well: use fewer copies, or \"detail\" below 1.") }
+    j.next()
+}
+
+/// Where a part lies on another: its y points out of the surface there.
+priv fn Job.surface(j: Job, l: Laid, outer: Frame) -> Option<Frame> {
+    let part: u32 = NONE
+    for k in 0..j.plan.parts.len() { if j.plan.parts[k] == l.part { part = k.to_u32() } }
+    let inside = "${l.near}/"
+    let close = false
+    for it in j.plan.items { if it.label == l.near || it.label.starts_with(inside) { close = true; break } }
+    if part == NONE && !close { return .None }
+    let best = std.f32.INFINITY
+    let hit = math.Vec3.ZERO
+    let normal = math.Vec3.Y
+    let far: f32 = 1000.0
+    let (from, dir) = match l.view {
+        .Side | .Right => (math.Vec3.new(far, l.at.y, l.at.x), math.Vec3.NEG_X)
+        .Left => (math.Vec3.new(-far, l.at.y, l.at.x), math.Vec3.X)
+        .Front => (math.Vec3.new(l.at.x, l.at.y, far), math.Vec3.NEG_Z)
+        .Back => (math.Vec3.new(l.at.x, l.at.y, -far), math.Vec3.Z)
+        .Top => (math.Vec3.new(l.at.x, far, l.at.y), math.Vec3.NEG_Y)
+        .Bottom => (math.Vec3.new(l.at.x, -far, l.at.y), math.Vec3.Y)
+    }
+    // The other part is in the model's own space, and so is the ray, once mirrors and copies are applied.
+    let start = outer.point(from)
+    let way = outer.m.mul_vec3(dir).normalize_or_zero()
+    for i in 0..j.plan.items.len() {
+        let it = j.plan.items[i]
+        if it.laid is .Some(_) { continue }
+        if close { if it.label != l.near && !it.label.starts_with(inside) { continue } } else if it.part != part { continue }
+        let bases: Vec<Frame> = [HERE]
+        if it.mover != NONE { bases = j.plan.movers[it.mover.to_u64()].before.clone() }
+        for o in bases { for a in it.before { for b in it.after {
+            let f = o.then(a.then(b))
+            let .Some(inv) = f.m.try_inverse() else { continue }
+            let s = inv.mul_vec3(start.sub(f.t))
+            let d = inv.mul_vec3(way)
+            for m in j.pieces[j.piece_of[i].to_u64()].meshes {
+                if ray(m, s, d, best) is .Some(h) {
+                    best = h.0
+                    hit = start.add(way.scale(best))
+                    normal = inv.transpose().mul_vec3(h.1).normalize_or_zero()
+                }
+            }
+        } } }
+    }
+    if best == std.f32.INFINITY { return .None }
+    if normal.dot(way) > 0.0 { normal = normal.neg() }
+    let x = (if normal.y.abs() < 0.98 { math.Vec3.Y.cross(normal) } else { math.Vec3.X.sub(normal.scale(normal.x)) }).normalize_or_zero()
+    // Mirrored places stay mirrored, so that a pair is a pair.
+    if outer.flips() { x = x.neg() }
+    .Some(Frame { m: math.Mat3.from_cols(x, normal, x.cross(normal).scale(if outer.flips() { -1.0 } else { 1.0 })), t: hit.add(normal.scale(l.off)) })
+}
+
+/// Which triangle a ray meets first, from either side.
+pub fn triangle_hit(m: bxr.geo.Mesh, from: math.Vec3, dir: math.Vec3) -> Option<u64> {
+    let near = std.f32.INFINITY
+    let which: Option<u64> = .None
+    for t in 0..m.triangle_count() {
+        let a = m.position(m.indices[t * 3].to_u64())
+        let ab = m.position(m.indices[t * 3 + 1].to_u64()).sub(a)
+        let ac = m.position(m.indices[t * 3 + 2].to_u64()).sub(a)
+        let p = dir.cross(ac)
+        let det = ab.dot(p)
+        if det == 0.0 { continue }
+        let o = from.sub(a)
+        let u = o.dot(p) / det
+        if !(u >= 0.0 && u <= 1.0) { continue }
+        let q = o.cross(ab)
+        let v = dir.dot(q) / det
+        if !(v >= 0.0 && u + v <= 1.0) { continue }
+        let d = ac.dot(q) / det
+        if d > 0.0 && d < near { near = d; which = .Some(t) }
+    }
+    which
+}
+
+/// The nearest hit of a ray on a mesh closer than `limit`, and the smooth normal there.
+fn ray(m: bxr.geo.Mesh, from: math.Vec3, dir: math.Vec3, limit: f32) -> Option<(f32, math.Vec3)> {
+    let near = limit
+    let n = math.Vec3.Y
+    for t in 0..m.triangle_count() {
+        let i = m.indices[t * 3].to_u64()
+        let j = m.indices[t * 3 + 1].to_u64()
+        let k = m.indices[t * 3 + 2].to_u64()
+        let a = m.position(i)
+        let ab = m.position(j).sub(a)
+        let ac = m.position(k).sub(a)
+        let p = dir.cross(ac)
+        let det = ab.dot(p)
+        if det == 0.0 { continue }
+        let o = from.sub(a)
+        let u = o.dot(p) / det
+        if !(u >= 0.0 && u <= 1.0) { continue }
+        let q = o.cross(ab)
+        let v = dir.dot(q) / det
+        if !(v >= 0.0 && u + v <= 1.0) { continue }
+        let d = ac.dot(q) / det
+        if d > 0.0 && d < near {
+            near = d
+            n = m.normal(i).scale(1.0 - u - v).add(m.normal(j).scale(u)).add(m.normal(k).scale(v))
+        }
+    }
+    if near < limit { .Some((near, n)) } else { .None }
+}
+
+/// Why nothing was found to lie on.
+priv fn Job.missed(j: Job, l: Laid) -> str {
+    let lo = math.Vec2.splat(1.0e9)
+    let hi = math.Vec2.splat(-1.0e9)
+    let inside = "${l.near}/"
+    let own = "${l.part}/"
+    for i in 0..j.plan.items.len() {
+        let it = j.plan.items[i]
+        if it.laid is .Some(_) { continue }
+        if it.label != l.near && it.label != l.part && !it.label.starts_with(inside) && !it.label.starts_with(own) { continue }
+        for m in j.pieces[j.piece_of[i].to_u64()].meshes {
+            let b = m.bounds()
+            for a in it.before { for x in it.after { for c in 0..8u64 {
+                let p = flatten(l.view, a.then(x).point(math.Vec3.new(if (c & 1) == 0 { b.min.x } else { b.max.x }, if (c & 2) == 0 { b.min.y } else { b.max.y }, if (c & 4) == 0 { b.min.z } else { b.max.z })))
+                lo = lo.min(p)
+                hi = hi.max(p)
+            } } }
+        }
+    }
+    if lo.x > hi.x { return "there is no part \"${l.part}\" to lie on. ${nearest(j.plan.parts, l.part)}" }
+    "\"${l.part}\" isn't there at [${short_number(l.at.x)}, ${short_number(l.at.y)}]. Seen from that side it reaches from [${short_number(lo.x)}, ${short_number(lo.y)}] to [${short_number(hi.x)}, ${short_number(hi.y)}]."
+}
+
+priv fn short_number(v: f32) -> str {
+    let n = whole(v.abs() * 100.0 - 0.5)
+    let part = n % 100
+    "${if v < 0.0 && n > 0 { "-" } else { "" }}${n / 100}.${if part < 10 { "0" } else { "" }}$part"
+}
+
+priv fn Job.placed(mut j: Job, before: [Frame], laid: Option<Laid>, after: [Frame], label: str) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for a in before {
+        let base = a
+        if laid is .Some(l) {
+            match j.surface(l, a) {
+                .Some(f) => { base = f }
+                .None => {
+                    let text = "\"$label\": ${j.missed(l)}"
+                    if !j.plan.problems.contains(text) && j.plan.problems.len() < 12 { j.plan.problems.push(text) }
+                    continue
+                }
+            }
+        }
+        for b in after { out.push(base.then(b)) }
+    }
+    out
+}
+
+priv fn Job.find_places(mut j: Job) {
+    // Looking for a place on another part means trying all of its triangles, so those take turns.
+    let n = j.plan.items.len()
+    while j.at < n + j.plan.movers.len() {
+        let moving = j.at >= n
+        let k = if moving { j.at - n } else { j.at }
+        let (before, laid, after, label) = if moving {
+            let m = j.plan.movers[k].clone()
+            (m.before, m.laid, m.after, j.plan.parts[m.part.to_u64()].clone())
+        } else {
+            let it = j.plan.items[k].clone()
+            (it.before, it.laid, it.after, it.label)
+        }
+        if j.in_at == 0 { if moving { j.stands.push([]) } else { j.places.push([]) } }
+        let all = if laid is .Some(_) { j.placed([before[j.in_at]], laid, after, label) } else { j.placed(before, laid, after, label) }
+        // A wheel looks the same from behind when it is turned about, so both sides share a mesh.
+        if moving { if j.plan.movers[k].spin { for f in mut all { if f.flips() { f = Frame { m: f.m.mul(math.Mat3.from_diagonal(math.Vec3.new(1.0, 1.0, -1.0))), t: f.t } } } } }
+        for f in all { if moving { j.stands[k].push(f) } else { j.places[k].push(f) } }
+        if laid is .Some(_) {
+            j.in_at += 1
+            if j.in_at < before.len() { return }
+        }
+        j.in_at = 0
+        j.at += 1
+        if laid is .Some(_) { return }
+    }
+    j.next()
+}
+
+/// The sheet that a look of a moving part, or of the still rest, goes to.
+priv fn Job.sheet(mut j: Job, mover: u32, look: u32) -> u64 {
+    for i in 0..j.built.sheets.len() { if j.built.sheets[i].mover == mover && j.built.sheets[i].look == look { return i } }
+    j.built.sheets.push(Sheet { look, mover, mesh: bxr.geo.Mesh.new(), spans: [], hollow: false })
+    j.built.sheets.len() - 1
+}
+
+/// Lays shapes into the sheets, some thousand points at a time.
+priv fn Job.lay(mut j: Job) {
+    let room: u64 = 4000
+    while j.at < j.plan.items.len() {
+        let i = j.at
+        let k = j.piece_of[i].to_u64()
+        let n = j.places[i].len()
+        while j.in_at < n {
+            let f = j.places[i][j.in_at]
+            for q in 0..j.pieces[k].meshes.len() {
+                let part = j.plan.items[i].part
+                let mover = j.plan.items[i].mover
+                let look = if j.pieces[k].looks[q].is_empty() { j.plan.items[i].look } else { j.plan.look_named(j.pieces[k].looks[q]) }
+                let s = j.sheet(mover, look)
+                let first = j.built.sheets[s].mesh.triangle_count().to_u32()
+                put_in(mut j.built.sheets[s].mesh, j.pieces[k].meshes[q], f)
+                let end = j.built.sheets[s].mesh.triangle_count().to_u32()
+                let last = j.built.sheets[s].spans.len()
+                if last > 0 && j.built.sheets[s].spans[last - 1].part == part && j.built.sheets[s].spans[last - 1].end == first { j.built.sheets[s].spans[last - 1].end = end }
+                else { j.built.sheets[s].spans.push(Span { part, first, end }) }
+                room = room - std.num.min(room, j.pieces[k].meshes[q].vertex_count() + 20)
+            }
+            j.in_at += 1
+            if room == 0 { return }
+        }
+        j.in_at = 0
+        j.at += 1
+    }
+    j.next()
+}
+
+/// Adds a mesh to another in its place, with the axis its pattern follows.
+fn put_in(mut to: bxr.geo.Mesh, m: bxr.geo.Mesh, f: Frame) {
+    let b = m.bounds()
+    let size = b.max.sub(b.min).mul(math.Vec3.new(f.m.mul_vec3(math.Vec3.X).length(), f.m.mul_vec3(math.Vec3.Y).length(), f.m.mul_vec3(math.Vec3.Z).length()))
+    let longest = if size.x > size.y * 1.05 && size.x > size.z { math.Vec3.X } else if size.z > size.y * 1.05 { math.Vec3.Z } else { math.Vec3.Y }
+    let d = f.m.mul_vec3(longest).abs()
+    let grain: f32 = if d.x > d.y && d.x > d.z { 1.0 } else if d.z > d.y { 2.0 } else { 0.0 }
+    let inv = (f.m.try_inverse() ?? math.Mat3.IDENTITY).transpose()
+    let base = to.vertex_count().to_u32()
+    for i in 0..m.vertex_count() {
+        let _ = to.vertex(f.point(m.position(i)), inv.mul_vec3(m.normal(i)).normalize_or_zero(), m.uv(i).x, grain)
+    }
+    let flips = f.flips()
+    for t in 0..m.triangle_count() {
+        let a = m.indices[t * 3] + base
+        let b2 = m.indices[t * 3 + 1] + base
+        let c = m.indices[t * 3 + 2] + base
+        if flips { to.triangle(a, c, b2) } else { to.triangle(a, b2, c) }
+    }
+}
+
+/// Draws what stands around into a grid: for the still sheets everything, for a moving part itself.
+/// `at` counts the moving parts, after the rest.
+priv fn Job.darken(mut j: Job) {
+    let who = if j.at == 0 { NONE } else { (j.at - 1).to_u32() }
+    if j.in_at == 0 {
+        let lo = math.Vec3.splat(1.0e9)
+        let hi = math.Vec3.splat(-1.0e9)
+        for s in j.built.sheets {
+            if s.mesh.vertex_count() == 0 { continue }
+            let b = s.mesh.bounds()
+            if s.mover == who { lo = lo.min(b.min); hi = hi.max(b.max) }
+            else if who == NONE {
+                for f in j.stands[s.mover.to_u64()] { for c in 0..8u64 {
+                    let p = f.point(math.Vec3.new(if (c & 1) == 0 { b.min.x } else { b.max.x }, if (c & 2) == 0 { b.min.y } else { b.max.y }, if (c & 4) == 0 { b.min.z } else { b.max.z }))
+                    lo = lo.min(p)
+                    hi = hi.max(p)
+                } }
+            }
+        }
+        if lo.x > hi.x {
+            // Nothing of its own, such as a model that is all moving parts.
+            if j.at >= j.plan.movers.len() { j.stage = 6; j.at = 0 } else { j.at += 1 }
+            return
+        }
+        let box = math.Aabb { min: lo, max: hi }
+        if who == NONE { j.built.bounds = box }
+        j.shadow = Shadow.new(box)
+        // What starts at the height of its origin stands on something.
+        let size = hi.sub(lo)
+        j.shadow.floor = who == NONE && lo.y.abs() < 0.02 + size.y * 0.02
+        if who == NONE {
+            j.shade_floor = j.shadow.floor
+            if j.ground_y is .Some(y) {
+                let gap = lo.y - y
+                j.shade_floor = gap < 0.6 + size.y * 0.3 && gap > -size.y * 0.75 && size.x * size.z < 110.0
+                j.shadow.floor = j.shade_floor && gap < 0.08
+                j.shadow.floor_y = y
+            }
+        }
+        j.in_at = 1
+        return
+    }
+    // in_at counts sheets here, and a sheet of a moving part is drawn at each of its stands.
+    let i = j.in_at - 1
+    if i < j.built.sheets.len() {
+        let mover = j.built.sheets[i].mover
+        let stands: u64 = if mover == who { 1 } else if who == NONE { j.stands[mover.to_u64()].len() } else { 0 }
+        if j.stand < stands {
+            if mover == who { j.tri = j.shadow.draw(j.built.sheets[i].mesh, j.tri) }
+            else {
+                let there = bxr.geo.Mesh.new()
+                put_in(mut there, j.built.sheets[i].mesh, j.stands[mover.to_u64()][j.stand])
+                j.tri = j.shadow.draw(there, j.tri)
+            }
+            if j.tri >= j.built.sheets[i].mesh.triangle_count() { j.tri = 0; j.stand += 1 }
+            return
+        }
+        j.stand = 0
+        j.in_at += 1
+        return
+    }
+    j.shadow.shrink()
+    j.shadow_of = who
+    j.stage = 5
+    j.in_at = 0
+}
+
+/// The light at some points. When all of this grid's are done it goes back for the next one.
+priv fn Job.lighten(mut j: Job) {
+    let left: u64 = 1500
+    let base: u64 = 0
+    for s in mut j.built.sheets {
+        let n = s.mesh.vertex_count()
+        if s.mover != j.shadow_of { continue }
+        if j.in_at < base + n {
+            let from = j.in_at - base
+            let end = std.num.min(from + left, n)
+            for i in from..end {
+                let uv = s.mesh.uv(i)
+                let l = j.shadow.open(s.mesh.position(i), s.mesh.normal(i))
+                // Never quite black: light also comes off the things around.
+                s.mesh.set_uv(i, math.Vec2.new(uv.x * std.f32.min(0.12 + 0.98 * l, 1.0), uv.y))
+            }
+            left -= end - from
+            j.in_at = base + end
+            if left == 0 { return }
+        }
+        base += n
+    }
+    if j.shadow_of == NONE && j.shade_floor { j.ground() }
+    if j.at >= j.plan.movers.len() { j.stage = 6; j.at = 0 } else { j.stage = 4; j.at += 1 }
+    j.in_at = 0
+}
+
+/// A soft shadow on the floor under it, which is what makes it stand there.
+priv fn Job.ground(mut j: Job) {
+    let b = j.built.bounds
+    let size = b.max.sub(b.min)
+    let pad = std.f32.min(std.f32.max(size.x, size.z) * 0.15, size.y * 0.5) + 0.01
+    let m = bxr.geo.Mesh.new()
+    let level = j.ground_y ?? 0.0
+    let fade = 1.0 / (1.0 + std.f32.max(0.0, b.min.y-level) * 2.5)
+    let n: u64 = 28
+    for z in 0..=n { for x in 0..=n {
+        let u = x.to_f32() / n.to_f32()
+        let v = z.to_f32() / n.to_f32()
+        let p = math.Vec3.new(b.min.x - pad + (size.x + pad * 2.0) * u, 0.0, b.min.z - pad + (size.z + pad * 2.0) * v)
+        let l = j.shadow.open(math.Vec3.new(p.x, level + j.shadow.cell * 0.3, p.z), math.Vec3.Y)
+        let edge = std.f32.min(std.f32.min(u, 1.0 - u), std.f32.min(v, 1.0 - v)) * 7.0
+        // The broad shadow reaches past the small cones which catch the feet.
+        let pool = if j.ground_y is .Some(_) {
+            0.53 * std.f32.max(0.0, 1.0 - 4.0 * ((u-0.5)*(u-0.5) + (v-0.5)*(v-0.5)))
+        } else { 0.0 }
+        let dark = (1.0 - l * (1.0 - pool)) * std.f32.clamp(edge, 0.0, 1.0) * fade
+        let _ = m.vertex(math.Vec3.new(p.x, level + 0.004, p.z), math.Vec3.Y, 1.0 - dark, 0.0)
+    } }
+    let w = (n + 1).to_u32()
+    for z in 0..n.to_u32() { for x in 0..n.to_u32() {
+        let a = z * w + x
+        m.triangle(a, a + w, a + 1)
+        m.triangle(a + 1, a + w, a + w + 1)
+    } }
+    j.built.sheets.push(Sheet { look: NONE, mover: NONE, mesh: move m, spans: [], hollow: false })
+}
+
+/// The material of the shadow on the floor.
+pub fn shadow_look() -> bxr.Material {
+    bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_BLEND, color: math.Vec3.ZERO, roughness: 1.0, params: math.Vec4.new(0.0, 16.0, 1.0, 1.0), opacity: 0.8 }
+}
+
+priv fn Job.finish(mut j: Job) {
+    for k in 0..j.stands.len() {
+        let m = j.plan.movers[k].clone()
+        let part = j.plan.parts[m.part.to_u64()].clone()
+        // More than one moving part of the same name are told apart by where they are.
+        let total: u64 = 0
+        let ahead: f32 = 0.0
+        for q in 0..j.stands.len() { if j.plan.movers[q].part == m.part {
+            total += j.stands[q].len()
+            for f in j.stands[q] { ahead += f.t.z }
+        } }
+        ahead = ahead / total.to_f32()
+        for i in 0..j.stands[k].len() {
+            let f = j.stands[k][i]
+            let flipped = f.flips()
+            let c = f.m
+            if flipped { c = c.mul(math.Mat3.from_diagonal(math.Vec3.new(-1.0, 1.0, 1.0))) }
+            let x = c.mul_vec3(math.Vec3.X)
+            let y = c.mul_vec3(math.Vec3.Y)
+            let z = c.mul_vec3(math.Vec3.Z)
+            let s = math.Vec3.new(x.length(), y.length(), z.length())
+            let turn = turn_of(x.scale(1.0 / s.x), y.scale(1.0 / s.y), z.scale(1.0 / s.z))
+            let name = part.clone()
+            if total > 1 {
+                if m.before.len() == 2 && m.after.len() == 1 && total == 2 { name = if f.t.x < 0.0 { "$part left" } else { "$part right" } }
+                else if total == 4 && j.stands[k].len() == 4 && corners(j.stands[k], ahead) { name = "$part ${if f.t.z < ahead { "back" } else { "front" }} ${if f.t.x < 0.0 { "left" } else { "right" }}" }
+                else { let n: u64 = 1; name = "$part $n"; while j.stood(name) { n += 1; name = "$part $n" } }
+            }
+            j.built.stands.push(Stand { mover: k.to_u32(), name, pos: f.t, rot: turn, scale: s, mirrored: flipped })
+        }
+    }
+    for s in j.built.sheets {
+        let n: u64 = 0
+        let plain = false
+        let mirrored = false
+        if s.mover == NONE { n = 1; plain = true } else {
+            for t in j.built.stands { if t.mover == s.mover { n += 1; if t.mirrored { mirrored = true } else { plain = true } } }
+        }
+        j.built.triangles += s.mesh.triangle_count() * n
+        j.built.draws += (if plain { 1u64 } else { 0 }) + (if mirrored { 1 } else { 0 })
+    }
+    j.stage = 9
+}
+
+/// True if there is one at each corner, as the wheels of a car are.
+priv fn corners(all: [Frame], ahead: f32) -> bool {
+    let seen: u32 = 0
+    for f in all { seen = seen | (1u32 << ((if f.t.x < 0.0 { 1u32 } else { 0 }) + (if f.t.z < ahead { 2u32 } else { 0 }))) }
+    seen == 15
+}
+
+/// The rotation that takes the axes to these three.
+priv fn turn_of(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let t = x.x + y.y + z.z
+    let q = if t > 0.0 { math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, 1.0 + t) }
+        else if x.x > y.y && x.x > z.z { math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y) }
+        else if y.y > z.z { math.Quat.from_xyzw(x.y + y.x, 1.0 - x.x + y.y - z.z, y.z + z.y, z.x - x.z) }
+        else { math.Quat.from_xyzw(z.x + x.z, y.z + z.y, 1.0 - x.x - y.y + z.z, x.y - y.x) }
+    q.normalize_or_identity()
+}
+
+priv fn Job.stood(j: Job, name: str) -> bool { for s in j.built.stands { if s.name == name { return true } }; false }
+
+/// The same mesh seen in a mirror, for a door on the other side.
+pub fn mirrored(m: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    let out = bxr.geo.Mesh.new()
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let uv = m.uv(i)
+        let _ = out.vertex(math.Vec3.new(-p.x, p.y, p.z), math.Vec3.new(-n.x, n.y, n.z), uv.x, uv.y)
+    }
+    for t in 0..m.triangle_count() { out.triangle(m.indices[t * 3], m.indices[t * 3 + 2], m.indices[t * 3 + 1]) }
+    out
+}

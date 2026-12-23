@@ -311,6 +311,7 @@ export class BloodXR extends HTMLElement {
     try {
       const { run } = await player();
       if (overtaken()) return null;
+      let shown = false;
       const app = await run(canvas, new URL(src, document.baseURI).href, {
         renderer: this.#webgl ? 'webgl2' : this.getAttribute('renderer') ?? 'webgl2',
         font: this.getAttribute('font') ?? undefined,
@@ -318,7 +319,8 @@ export class BloodXR extends HTMLElement {
         home: this.getAttribute('home'),
         menu: this.#hasMenu,
         controls: { twoHands: this.getAttribute('fingers') === 'two' },
-        onStart: () => !overtaken() && this.#showing(),
+        // With the live server, the first picture can come before `run` is done and `app` is set.
+        onStart: () => { shown = true; if (!overtaken() && this.app) this.#showing(); },
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),
       });
@@ -329,6 +331,7 @@ export class BloodXR extends HTMLElement {
       this.app = app;
       app.addEventListener('edit', () => !overtaken() && this.#render());
       this.#setState('running');
+      if (shown) this.#showing();
       // The source may have changed while the first one loaded.
       if (src !== this.src) this.#changeSource();
       this.#takeUp();

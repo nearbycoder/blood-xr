@@ -1,0 +1,111 @@
+/// The wasm boundary, for an instance of its own that `host/live/browse.js` runs beside an experience.
+namespace bxr.browse
+
+const KEY: std.hot.BoxKey<Browse> = std.hot.box_key<Browse>()
+
+priv fn open(h: u64) -> (std.hot.BoxLease<Browse>, Browse) {
+    match std.hot.try_box_ticket<Browse>(h, KEY) {
+        .Claimed(ticket) => std.hot.box_open<Browse>(move ticket)
+        .Invalid | .Busy => {
+            assert false
+            open(h)
+        }
+    }
+}
+
+priv fn close(move lease: std.hot.BoxLease<Browse>, move b: Browse) { std.hot.box_restore<Browse>(move lease, move b) }
+
+@export("bxr_boot")
+pub fn bxr_boot(mut cfg: [u32]) -> u64 {
+    cfg[bxr.abi.CFG_VERSION] = bxr.abi.VERSION
+    cfg[bxr.abi.CFG_MAX_INSTANCES] = 2048
+    cfg[bxr.abi.CFG_MAX_DRAWS] = 64
+    cfg[bxr.abi.CFG_MAX_EVENTS] = 16
+    cfg[bxr.abi.CFG_WANTS] = 0
+    std.hot.box_new<Browse>(Browse.new())
+}
+
+/// Before each frame: the hands that something else has already, a bit for each, and where the room stands
+/// in the world. With `again` the next frame isn't a new one: only the room has moved since the last.
+@export("bxr_browse_where")
+pub fn bxr_browse_where(h: u64, away: u32, again: u32, x: f32, y: f32, z: f32, yaw: f32) {
+    let (lease, b) = open(h)
+    b.away = away
+    b.again = again != 0
+    b.rig = bxr.input.Rig { pos: math.Vec3.new(x, y, z), yaw }
+    close(move lease, move b)
+}
+
+/// The input is the room's: this never moves the person. Word [`TAKEN`] of `out` says which hands it
+/// has taken from the experience.
+@export("bxr_frame")
+pub fn bxr_frame(
+    h: u64, input: [f32],
+    mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32],
+) {
+    let (lease, b) = open(h)
+    let f = bxr.input.Frame.decode(input)
+    if b.again {
+        let rig = b.rig
+        b.catch_up(f, rig)
+    } else {
+        b.world.begin()
+        let rig = b.rig
+        let away = b.away
+        b.taken = b.step(f, away, rig)
+    }
+    b.world.finish(f, mut out, mut inst, mut draws, mut events, mut env)
+    out[TAKEN] = b.taken | (if b.pinned() { PINNED } else { 0 }) | (if b.seen() { SEEN } else { 0 })
+    close(move lease, move b)
+}
+
+@export("bxr_mesh_info")
+pub fn bxr_mesh_info(h: u64, id: u32, mut out: [u32]) {
+    let (lease, b) = open(h)
+    b.world.mesh_info(id, mut out)
+    close(move lease, move b)
+}
+
+@export("bxr_copy_mesh")
+pub fn bxr_copy_mesh(h: u64, id: u32, mut verts: [f32], mut indices: [u32]) {
+    let (lease, b) = open(h)
+    b.world.copy_mesh(id, mut verts, mut indices)
+    close(move lease, move b)
+}
+
+@export("bxr_copy_materials")
+pub fn bxr_copy_materials(h: u64, mut out: [f32]) {
+    let (lease, b) = open(h)
+    b.world.copy_materials(mut out)
+    close(move lease, move b)
+}
+
+/// What the person did since the last call: records of [`ACT_STRIDE`] words. Returns how many.
+@export("bxr_browse_acts")
+pub fn bxr_browse_acts(h: u64, mut out: [f32]) -> u32 {
+    let (lease, b) = open(h)
+    let n = std.num.min(b.acts.len(), out.len() / ACT_STRIDE * ACT_STRIDE)
+    for i in 0..n { out[i] = b.acts[i] }
+    b.acts.truncate(0)
+    close(move lease, move b)
+    (n / ACT_STRIDE).to_u32()
+}
+
+/// News for the panel, a JSON object. `host/live/browse.js` lists the fields.
+@export("bxr_browse_tell")
+pub fn bxr_browse_tell(h: u64, message: [u8]) {
+    let (lease, b) = open(h)
+    let v = std.json.Value.parse_bytes(message) catch { std.json.Bad { .. } => std.json.Value.Null }
+    b.hear(v)
+    close(move lease, move b)
+}
+
+/// Where the keyboard is: its pose, its height, and the height of the line of text on it.
+@export("bxr_browse_keys")
+pub fn bxr_browse_keys(h: u64, mut out: [f32]) {
+    let (lease, b) = open(h)
+    let p = b.keys.p.pose()
+    let v = [p.pos.x, p.pos.y, p.pos.z, p.rot.x, p.rot.y, p.rot.z, p.rot.w, b.keys.p.extent().y, b.keys.p.rect(b.keys.talk).h]
+    for i in 0..9u64 { out[i] = v[i] }
+    close(move lease, move b)
+}

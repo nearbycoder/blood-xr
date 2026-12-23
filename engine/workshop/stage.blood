@@ -1,0 +1,216 @@
+/// A room or machine added to a running world. Each assembly can be switched on and off independently.
+/// A return to an earlier design reuses its meshes, bodies, materials and texture.
+namespace bxr.workshop
+
+const BAY: u64 = 0
+const STORES: u64 = 1
+const CAR: u64 = 2
+const LEFT: u64 = 3
+const RIGHT: u64 = 4
+const SEAT: u64 = 5
+const MILL: u64 = 6
+const STONE: u64 = 7
+const CANDLES: u64 = 8
+const RAIN: u64 = 9
+const FLOOR_ONLY: u64 = 10
+const COUNT: u64 = 11
+
+struct Layer {
+    keys: Vec<bxr.Entity> = []
+    hidden: Vec<bool> = []
+    ready: bool = false
+    on: bool = false
+}
+
+fn Layer.switch_to(mut layer: Layer, mut w: bxr.World, on: bool) {
+    if layer.on == on || !layer.ready { return }
+    layer.on = on
+    for i in 0..layer.keys.len() {
+        let e = layer.keys[i]
+        if !w.alive(e) { continue }
+        if !on { layer.hidden[i] = !w.shown(e) }
+        w.set_shown(e, on && !layer.hidden[i])
+    }
+}
+
+fn wants(d: Options, k: u64) -> bool {
+    match k {
+        BAY => d.room == 1
+        STORES => d.storage || d.room==1
+        CAR => d.car
+        LEFT | RIGHT | SEAT => d.arms
+        MILL => d.mill
+        STONE => d.room == 2
+        CANDLES => d.candles
+        RAIN => d.rain
+        FLOOR_ONLY => d.room == 3
+        _ => false
+    }
+}
+
+/// A world has at most one workshop. Keep it between edits.
+pub struct Stage {
+    pub design: Options
+    priv game: Game
+    priv kit: Shop
+    priv layers: Vec<Layer>
+    priv outside: bxr.Env
+    priv inside: bxr.Env
+    priv ground: Option<bxr.Entity>
+    priv old_floor: bool
+    priv grid: Option<bxr.Entity>
+    priv old_grid: bool
+    priv old_lamps: Vec<bxr.Fixture>
+    priv old_picture: u32
+    priv picture: u32
+    priv jobs: Vec<bxr.model.Job> = []
+    priv job_for: u64 = COUNT
+    priv clock: f32 = 0.0
+    priv drops: Vec<bxr.Entity> = []
+    priv lights: Vec<bxr.Entity> = []
+    priv on: bool = false
+}
+
+/// A plain room can have only lights and a wet floor. No car or machine is needed.
+pub fn Stage.new(mut w: bxr.World, d: Options) -> Stage {
+    let outside = w.env
+    let old_lamps = w.fixtures.clone()
+    let old_picture = w.reflection
+    let ground = w.find("ground")
+    let old_floor = if ground is .Some(e) { w.shown(e) } else { false }
+    let grid = w.find("ground grid")
+    let old_grid = if grid is .Some(e) { w.shown(e) } else { false }
+    let kit = shop(mut w,d)
+    kit.sliced = true
+    let game = machine(kit)
+    let layers: Vec<Layer> = []
+    for _ in 0..COUNT { layers.push(Layer {}) }
+    let s = Stage { design:d, game, kit, layers, outside, inside:w.env, ground, old_floor, grid, old_grid, old_lamps, old_picture, picture:if d.room==4 { 0u32 } else { w.reflection } }
+    s.change(mut w,d)
+    s
+}
+
+/// Light for a floor plan. Keep the same texture handle when the person changes the light.
+pub fn Stage.light(mut s: Stage,mut w: bxr.World,room: bxr.Room,lamps: [bxr.Fixture],fog: math.Vec3,far: f32,exposure: f32) {
+    s.picture=bxr.model.workshop(mut w,room,lamps,s.picture)
+    s.kit.lamps=w.fixtures.clone()
+    s.inside=bxr.Env { sky_horizon:fog,sky_top:fog.scale(0.55),sky_ground:fog.scale(0.18),fog_start:far*0.17,fog_end:far,exposure }
+    s.inside.rooms[0]=room
+    w.env=s.inside
+    for id in s.kit.looks {
+        let m=w.material_at(id)
+        if m.shade!=bxr.abi.SHADE_WORN { continue }
+        m.texture=s.picture
+        w.update_material(id,m)
+    }
+}
+
+/// Set the parts that should be visible and keep the rest for undo.
+pub fn Stage.change(mut s: Stage, mut w: bxr.World, d: Options) {
+    let on = d.room != 0 || d.arms || d.car || d.mill || d.candles || d.rain
+    if on != s.on {
+        w.env = if on { s.inside } else { s.outside }
+        w.reflection = if on { s.picture } else { s.old_picture }
+        w.fixtures = if on { s.kit.lamps.clone() } else { s.old_lamps.clone() }
+        s.on = on
+    }
+    if !on {
+        if s.ground is .Some(e) { if w.alive(e) { w.set_shown(e,s.old_floor) } }
+        if s.grid is .Some(e) { if w.alive(e) { w.set_shown(e,s.old_grid) } }
+    }
+    if s.game.wreck.len() > 0 && s.design.car && !d.car { s.game.reload(mut w) }
+    for k in 0..COUNT { s.layers[k].switch_to(mut w, wants(d,k)) }
+    s.design = d
+    s.game.active = d
+    s.game.finish(mut w,.Some(d.wet),.Some(d.chips),.Some(d.rust))
+}
+
+/// Enough work for one turn between frames. Library parts go through the same job as a live model.
+pub fn Stage.step(mut s: Stage, mut w: bxr.World) -> bool {
+    if s.kit.queue.len() > 0 {
+        let i = s.kit.queue.len()-1
+        if s.kit.queue[i].step(mut w,s.kit.lamps) { s.kit.queue.truncate(i) }
+        return false
+    }
+    for k in [BAY, STONE, FLOOR_ONLY, CAR, LEFT, RIGHT, SEAT, MILL, CANDLES, RAIN, STORES] {
+        if !wants(s.design,k) || s.layers[k].ready { continue }
+        let parts: Vec<bxr.model.Fixed> = []
+        if k == CAR || k == STORES {
+            if s.job_for != k {
+                s.jobs.clear()
+                let spec = if k == CAR { r#"{"detail":0.29,"parts":{"shoe":{"use":"wheel","r":0.375,"w":0.25}}}"# }
+                    else { r#"{"detail":0.2,"parts":{"salvage":{"use":"engine","cover":"red paint","block":"black paint"}}}"# }
+                let source = std.json.Value.parse(spec) catch { std.json.Bad { .. } => std.json.Value.Null }
+                s.jobs.push(bxr.model.Job.new(source, []))
+                s.job_for = k
+                return false
+            }
+            if !s.jobs[0].finished() { let _ = s.jobs[0].step(); return false }
+            let job = s.jobs.pop() ?? { assert false; return true }
+            for sheet in mut job.built.sheets {
+                if sheet.look.to_u64() >= job.plan.looks.len() { continue }
+                let mesh = bxr.geo.Mesh { verts:std.mem.take(mut sheet.mesh.verts), indices:std.mem.take(mut sheet.mesh.indices) }
+                parts.push(bxr.model.Fixed { mesh, look:job.plan.looks[sheet.look.to_u64()].clone() })
+            }
+            s.job_for = COUNT
+        }
+        let used: Vec<bool> = []
+        for i in 0..w.slots() { used.push(w.entity_at(i) is .Some(_)) }
+        match k {
+            BAY => hall(mut w,mut s.kit)
+            STORES => stores(mut w,mut s.kit,parts)
+            MILL => { s.game.rollers = press(mut w,mut s.kit) }
+            CAR => s.game.vehicle(mut w,mut s.kit,parts)
+            LEFT | RIGHT => s.game.arm(mut w,mut s.kit)
+            SEAT => seat(mut w,mut s.kit)
+            STONE => chapel(mut w,mut s.kit)
+            CANDLES => candles(mut w,mut s.kit,mut s.lights)
+            RAIN => rain(mut w,mut s.drops)
+            _ => {
+                let b = batch()
+                b.add(WET,bxr.geo.plane(13.6,18.0,36),v(0.0,FLOOR,-4.5))
+                let _ = b.build(mut w,mut s.kit)
+            }
+        }
+        for i in 0..w.slots() {
+            if i < used.len() && used[i] { continue }
+            if w.entity_at(i) is .Some(e) {
+                s.layers[k].keys.push(e)
+                s.layers[k].hidden.push(!w.shown(e))
+            }
+        }
+        s.layers[k].on = true
+        s.layers[k].ready = true
+        return false
+    }
+    true
+}
+
+/// While the player operates the machine the page keys and hand poses belong to it.
+pub fn Stage.driving(s: Stage) -> bool { s.design.arms && s.layers[LEFT].ready }
+
+/// Animate the pieces already in place, even while there is more to build.
+pub fn Stage.tick(mut s: Stage, mut w: bxr.World, f: bxr.input.Frame) {
+    if !s.on { return }
+    // An outdoor world may put its plain back each frame.
+    if s.ground is .Some(e) { if w.alive(e) { w.set_shown(e,false) } }
+    if s.grid is .Some(e) { if w.alive(e) { w.set_shown(e,false) } }
+    let lamp = w.env.lamp
+    w.env = s.inside
+    w.env.lamp = lamp
+    if s.design.car || s.design.arms || s.design.mill { update(mut s.game,mut w,f) }
+    s.clock += f.dt
+    if s.design.candles {
+        for i in 0..s.lights.len() {
+            let ripple = std.f32.sin(s.clock*9.0 + i.to_f32()*3.7) * std.f32.cos(s.clock*16.1 + i.to_f32())
+            w.set_scale(s.lights[i],v(0.014,0.037+0.012*ripple,0.014))
+        }
+    }
+    if s.design.rain {
+        for i in 0..s.drops.len() {
+            let a = i.to_f32()
+            let y = std.f32.fract(a*0.137 + s.clock*(0.06+0.004*(i%15).to_f32()))
+            w.set_pos(s.drops[i],v(std.f32.fract(a*0.618)*4.46-2.23,4.72-y*3.93,-12.74))
+        }
+    }
+}

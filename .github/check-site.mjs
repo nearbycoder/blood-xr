@@ -64,6 +64,7 @@ export function checkWasm(bytes, { edit = false, menu = false } = {}) {
   const problems = names.filter((name) => name.startsWith('bxr_panel')).map((name) => `exports ${name}, which only an agent uses`);
   if (edit) problems.push(...EDITS.filter((name) => !has(name)).map((name) => `has no ${name}, so nothing in it can be changed`));
   else problems.push(...EDITS.filter(has).map((name) => `exports ${name}, so it was not built for publishing`));
+  if (Buffer.from(bytes).includes('/live/plucked/')) problems.push('asks for things out of the browser that only an agent has');
   problems.push(...['bxr_frame', ...(menu ? [] : HANDS_OVER)].filter((name) => !has(name)).map((name) => `has no ${name}`));
   return problems;
 }

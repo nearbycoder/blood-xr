@@ -1,0 +1,257 @@
+/// The wasm boundary. This file is the same in every experience apart from its namespace.
+///
+/// It is built three ways, by `tools/live/publish.mjs`. What visitors download first leaves out the lines
+/// between `//+live` and `//-live`, which let the running world be changed. The build that takes over when
+/// somebody changes things by hand leaves out only those between `//+agent` and `//-agent`, which let an
+/// agent do it. A developer's own computer has everything.
+namespace crusher
+
+struct State {
+    world: bxr.World
+    game: Game
+    /// What the host reads next with `bxr_reply`.
+    reply: Vec<u8>
+    //+live
+    live: bxr.live.Live
+    hand: bxr.live.hand.Editor
+    //-live
+}
+
+/// Names the type inside the handle. As a constant, it saves every call a hash.
+const KEY: std.hot.BoxKey<State> = std.hot.box_key<State>()
+
+/// Takes the state out for one call; `close` puts it back. A handle that is made up, freed or
+/// already in use traps.
+priv fn open(h: u64) -> (std.hot.BoxLease<State>, State) {
+    match std.hot.try_box_ticket<State>(h, KEY) {
+        .Claimed(ticket) => std.hot.box_open<State>(move ticket)
+        .Invalid | .Busy => {
+            assert false
+            open(h)
+        }
+    }
+}
+
+priv fn close(move lease: std.hot.BoxLease<State>, move s: State) {
+    std.hot.box_restore<State>(move lease, move s)
+}
+
+@export("bxr_boot")
+pub fn bxr_boot(mut cfg: [u32]) -> u64 {
+    cfg[bxr.abi.CFG_VERSION] = bxr.abi.VERSION
+    cfg[bxr.abi.CFG_MAX_INSTANCES] = bxr.MAX_INSTANCES.to_u32()
+    cfg[bxr.abi.CFG_MAX_DRAWS] = bxr.MAX_DRAWS.to_u32()
+    cfg[bxr.abi.CFG_MAX_EVENTS] = bxr.MAX_EVENTS.to_u32()
+    cfg[bxr.abi.CFG_WANTS] = WANTS
+    let world = bxr.World.new()
+    let game = setup(mut world)
+    //+live
+    let live = bxr.live.Live.new(TOOLS)
+    live.begin(world)
+    //-live
+    std.hot.box_new<State>(State {
+        world
+        game
+        reply: []
+        //+live
+        live
+        hand: bxr.live.hand.Editor.new()
+        //-live
+    })
+}
+
+@export("bxr_frame")
+pub fn bxr_frame(
+    h: u64, mut input: [f32],
+    mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32],
+) {
+    let (lease, s) = open(h)
+    let f = bxr.input.Frame.decode(input)
+    // The host draws and listens from the poses this puts back.
+    s.world.rig.apply(mut f)
+    bxr.input.write_views(f, mut input)
+    s.world.begin()
+    //+live
+    if s.hand.lends() {
+        let g = s.hand.lend(f)
+        if s.hand.on() {
+            if s.hand.settling() {
+                s.live.before(mut s.world)
+                update(mut s.game, mut s.world, g)
+                s.live.after(mut s.world)
+            }
+            s.hand.step(mut s.live, mut s.world, f)
+            let (i, d) = bxr.live.hand.room(inst.len(), draws.len())
+            s.world.finish(f, mut out, mut inst[0..i], mut draws[0..d], mut events, mut env)
+            if s.hand.on() { s.hand.draw(s.world, f, mut out, mut inst, mut draws, mut events) }
+            s.live.report(mut out)
+            s.hand.report(mut out)
+            close(move lease, move s)
+            return
+        }
+        f = g
+    }
+    s.live.before(mut s.world)
+    //-live
+    let driving = false
+    //+agent
+    driving = s.live.operate(mut s.world, f)
+    //-agent
+    if !driving { update(mut s.game, mut s.world, f) }
+    //+live
+    //+agent
+    s.live.illuminate(mut s.world, f)
+    //-agent
+    s.live.after(mut s.world)
+    //-live
+    s.world.finish(f, mut out, mut inst, mut draws, mut events, mut env)
+    //+live
+    s.live.report(mut out)
+    s.hand.report(mut out)
+    //-live
+    close(move lease, move s)
+}
+
+@export("bxr_mesh_info")
+pub fn bxr_mesh_info(h: u64, id: u32, mut out: [u32]) {
+    let (lease, s) = open(h)
+    //+live
+    if s.hand.mesh_info(s.world, id, mut out) { close(move lease, move s); return }
+    //-live
+    s.world.mesh_info(id, mut out)
+    close(move lease, move s)
+}
+
+@export("bxr_copy_mesh")
+pub fn bxr_copy_mesh(h: u64, id: u32, mut verts: [f32], mut indices: [u32]) {
+    let (lease, s) = open(h)
+    //+live
+    if s.hand.copy_mesh(s.world, id, mut verts, mut indices) { close(move lease, move s); return }
+    //-live
+    s.world.copy_mesh(id, mut verts, mut indices)
+    close(move lease, move s)
+}
+
+@export("bxr_copy_materials")
+pub fn bxr_copy_materials(h: u64, mut out: [f32]) {
+    let (lease, s) = open(h)
+    s.world.copy_materials(mut out)
+    //+live
+    s.hand.copy_materials(s.world, mut out)
+    //-live
+    close(move lease, move s)
+}
+
+@export("bxr_copy_text")
+pub fn bxr_copy_text(h: u64, id: u32, mut out: [u8]) -> u32 {
+    let (lease, s) = open(h)
+    let n = s.world.copy_text(id, mut out)
+    close(move lease, move s)
+    n
+}
+
+@export("bxr_loaded")
+pub fn bxr_loaded(h: u64, kind: u32, id: u32, radius: f32, triangles: u32) {
+    let (lease, s) = open(h)
+    s.world.loaded(kind, id, radius, triangles)
+    close(move lease, move s)
+}
+
+@export("bxr_restore")
+pub fn bxr_restore(h: u64, key: [u8], value: [u8]) {
+    let (lease, s) = open(h)
+    s.world.restore(key, value)
+    close(move lease, move s)
+}
+
+@export("bxr_free")
+pub fn bxr_free(h: u64) { let _ = std.hot.box_take<State>(h) }
+
+/// Packs the running world for `bxr_resume` in another build of it, and returns the length. This only
+/// reads, so every build has it: it is how one that can be edited takes over from one that can't.
+@export("bxr_snapshot")
+pub fn bxr_snapshot(h: u64) -> u32 {
+    let (lease, s) = open(h)
+    let game = keep(s.game)
+    let world = Vec<u8>.new()
+    //+live
+    world = s.live.pack(mut s.world, game)
+    //-live
+    s.reply = if world.is_empty() { bxr.live.pack_world(s.world, game) } else { world }
+    let n = s.reply.len().to_u32()
+    close(move lease, move s)
+    n
+}
+
+/// Copies the reply of the last call that made one.
+@export("bxr_reply")
+pub fn bxr_reply(h: u64, mut out: [u8]) {
+    let (lease, s) = open(h)
+    for i in 0..std.num.min(s.reply.len(), out.len()) { out[i] = s.reply[i] }
+    close(move lease, move s)
+}
+
+//+live
+/// Answers one live-editing request and returns the reply's length. See `bxr.live`.
+@export("bxr_command")
+pub fn bxr_command(h: u64, request: [u8]) -> u32 {
+    let (lease, s) = open(h)
+    let done = false
+    //+agent
+    if s.live.tool_call(request) is .Some(call) {
+        s.reply = bxr.live.tool_reply(call.name, tool(mut s.game, mut s.world, call.name, call.args))
+        done = true
+    }
+    //-agent
+    if !done { s.reply = s.live.handle(mut s.world, request) }
+    let n = s.reply.len().to_u32()
+    close(move lease, move s)
+    n
+}
+
+/// One press of the bar that changes things by hand, and how things stand. See `bxr.live.hand`.
+/// `head` is where the person is, in the world.
+@export("bxr_edit")
+pub fn bxr_edit(h: u64, request: [u8], head: [f32]) -> u32 {
+    let (lease, s) = open(h)
+    s.reply = s.hand.answer(mut s.live, mut s.world, bxr.input.pose_at(head, 0), request)
+    let n = s.reply.len().to_u32()
+    close(move lease, move s)
+    n
+}
+
+/// Carries a running world into this one. `base` is how the old module starts, `now` is how it
+/// was when it stopped. The reply is a report; returns its length.
+@export("bxr_resume")
+pub fn bxr_resume(h: u64, base: [u8], now: [u8]) -> u32 {
+    let (lease, s) = open(h)
+    s.reply = s.live.resume(mut s.world, base, now)
+    let saved = bxr.live.packed_game(now)
+    if !saved.is_empty() { let _ = tool(mut s.game, mut s.world, "@load", saved) }
+    let n = s.reply.len().to_u32()
+    close(move lease, move s)
+    n
+}
+//-live
+
+//+agent
+/// The companion panel, which the host runs in an instance of its own. See `bxr.live.panel`.
+@export("bxr_panel_boot")
+pub fn bxr_panel_boot(mut materials: [f32]) -> u64 { bxr.live.panel.boot(mut materials) }
+
+@export("bxr_panel_mesh")
+pub fn bxr_panel_mesh(h: u64, id: u32, mut info: [u32], mut verts: [f32], mut indices: [u32]) {
+    bxr.live.panel.mesh(h, id, mut info, mut verts, mut indices)
+}
+
+@export("bxr_panel_tell")
+pub fn bxr_panel_tell(h: u64, message: [u8]) { bxr.live.panel.tell(h, message) }
+
+@export("bxr_panel_frame")
+pub fn bxr_panel_frame(
+    h: u64, input: [f32],
+    mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32],
+) -> u32 {
+    bxr.live.panel.frame(h, input, mut out, mut inst, mut draws, mut events, mut env)
+}
+//-agent

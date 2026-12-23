@@ -30,6 +30,7 @@ vec3 unfold_light(vec3 t) { return t / (1.0 - 0.98 * t); }
 // the middle, so the ray is followed to the wall first and that place is looked up. The mip level comes
 // from how fast the direction turns, because the folds of the picture would throw off the texture unit.
 vec3 look(int room, highp vec3 from, highp vec3 dir, float rough) {
+  if (textureSize(u_texture, 0).x < 2) return sky(dir.y, rough);
   highp vec3 half_size = e_rooms[room * 2 + 1].xyz;
   highp vec3 p = from - e_rooms[room * 2].xyz;
   highp vec3 inv = 1.0 / (dir + vec3(lessThan(abs(dir), vec3(1e-5))) * 2e-5);
@@ -68,6 +69,74 @@ vec2 lamp(vec3 n, vec3 v, float shine) {
 // flat surface that people build is edge-on to it, and one read does for every side.
 const FLATTEN = `
 highp vec2 flatten_out(highp vec3 p) { return vec2(p.x + 0.5 * p.y - 0.5 * p.z, 0.866 * (p.y + p.z)); }`;
+
+const WORN = `
+vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 at, vec3 normal, vec3 v) {
+  // Use the face with the largest projected area so grain keeps its scale on sloping panels.
+  highp vec3 axis = abs(cross(dFdx(local), dFdy(local)));
+  highp vec2 q = axis.y > max(axis.x, axis.z) ? local.xz : axis.x > axis.z ? local.zy : local.xy;
+  highp vec2 st = q * 0.83;
+  // Bend the grain over several metres. Different finishes sample different patches.
+  highp vec2 drift = vec2(q.x + q.y * 0.46, q.y - q.x * 0.46) * 0.083 + paint.rg * 0.31;
+  vec4 cloud = texture(u_noise, drift);
+  vec4 broad = texture(u_noise, q * 0.63 + (cloud.ba - 0.5) * 0.34 + cloud.g * 0.11);
+  float tracks = texture(u_noise, vec2(q.x * 3.6 + cloud.a * 0.13, q.y * 0.19)).g;
+  vec4 fine = texture(u_noise, q * 4.6);
+  float detail = 1.0 - smoothstep(0.004, 0.032, length(fwidth(q)));
+  fine = mix(vec4(0.5), fine, 0.18 + 0.82 * detail);
+  vec3 grit = vec3(0.5, 0.0, 0.5);
+#ifdef TEXTURED
+  if (textureSize(u_texture, 0).x > 1) {
+    grit = textureGrad(u_texture, vec2(0.002, 0.0) + fract(st) * vec2(0.496, 1.0), dFdx(st) * vec2(0.5, 1.0), dFdy(st) * vec2(0.5, 1.0)).rgb;
+  }
+#endif
+  float stain = broad.g * 0.33 + cloud.g * 0.23 + fine.g * 0.27 + grit.r * 0.17;
+  float age = max(max(m_params.x, m_params.y), max(m_params.z, m_emissive.x));
+  float upright = 1.0 - abs(normal.y);
+  float foot = upright * (1.0 - smoothstep(0.0, 0.39, abs(at.y - (e_rooms[0].y - e_rooms[1].y))));
+  float shelter = min(1.0, (1.0 - wear.x) * 1.6 + foot);
+  float run = smoothstep(0.51, 0.88, tracks) * upright * (0.13 + shelter);
+  float scar = grit.g * m_emissive.x;
+  float chip = smoothstep(0.69, 0.84, stain + m_params.x * (0.06 + 0.46 * wear.y) + scar * 0.49) * min(1.0, m_params.x * 2.0);
+  float oxide = smoothstep(0.69, 0.87, stain + m_params.y * (0.08 + 0.37 * shelter + 0.28 * run + 0.18 * chip)) * m_params.y;
+  float dirt = clamp(0.19 * broad.g + 0.48 * shelter + 0.46 * run + 0.19 * cloud.g, 0.0, 0.88);
+  float wet = smoothstep(0.47, 0.71, broad.g * 0.70 + fine.g * 0.08 + m_params.w * 0.28) * m_params.w;
+  vec3 base = paint;
+  if (v_param > 99.0) {
+    float line = at.y - (v_param - 200.0) + (broad.g - 0.5) * 0.042;
+    float damp = 1.0 - smoothstep(0.025, 0.12, line);
+    wet = max(wet, damp);
+    base *= 1.0 - 0.47 * damp;
+  }
+  if (m_emissive.z > 0.0) {
+    highp float line = (local.x + local.y + local.z) / m_emissive.z;
+    float w = min(fwidth(line), 0.25);
+    base *= 0.045 + 0.955 * smoothstep(0.25 - w, 0.251 + w, abs(fract(line) - 0.5));
+  }
+  float joint = 0.0;
+  if (m_emissive.y > 0.0) {
+    highp vec2 cell = local.xz / m_emissive.y;
+    vec2 gap = (0.5 - abs(fract(cell) - 0.5)) * m_emissive.y;
+    vec2 cut = 1.0 - smoothstep(vec2(0.004), vec2(0.009) + fwidth(local.xz), gap);
+    joint = max(cut.x, cut.y);
+  }
+  base = mix(base, vec3(0.25, 0.26, 0.27), chip);
+  base = mix(base, vec3(0.21, 0.047, 0.012) * (0.3 + fine.g), oxide);
+  base *= (1.0 + age * 0.59 * (grit.r - 0.5)) * (1.0 - m_params.z * dirt);
+  float rough = clamp(m_info.w + age * 0.45 * (stain - 0.5) + oxide * 0.27 - wet * 0.51 - scar * 0.3, 0.06, 0.95);
+  vec2 bump = (fine.ba - 0.5) * (age * 0.14 + rough * 0.07) + (grit.rb - 0.5) * (age * 0.05 + oxide * 0.13) + (broad.ba - 0.5) * (age + wet) * 0.035;
+  vec3 n = normalize(normal + vec3(bump.x, bump.y, bump.x - bump.y));
+  vec3 r = reflect(-v, n);
+  vec3 mirror = look(0, at, r, rough);
+  float rim = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+  float metal = max(chip, m_emissive.w) * (1.0 - oxide);
+  float shine = (0.034 + 0.32 * wet + metal * 0.27 + rim * rim * rim * 0.47) * (1.0 - rough * 0.86);
+  vec2 spot = lamp(n, v, 48.0);
+  vec3 diffuse = base * (irradiance + e_lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
+  vec3 spec = (mirror + e_lamp_color.rgb * spot.x) * shine;
+  return (diffuse + spec) * (0.25 + 0.75 * wear.x * wear.x) * (1.0 - 0.91 * joint);
+}
+`;
 
 const STONE = `
 vec3 stone(vec3 tint, vec3 light, vec3 n, vec3 v) {
@@ -217,7 +286,7 @@ vec4 inlay(vec3 tint, vec3 n, vec3 v) {
 
 /** The functions one shade needs, for the top of its fragment stage. */
 export function surfaceSource(abi, shade) {
-  const parts = { [abi.SHADE_STONE]: STONE, [abi.SHADE_WATER]: WATER, [abi.SHADE_BEAM]: BEAM, [abi.SHADE_THIN]: THIN, [abi.SHADE_INLAY]: INLAY };
+  const parts = { [abi.SHADE_WORN]: WORN, [abi.SHADE_STONE]: STONE, [abi.SHADE_WATER]: WATER, [abi.SHADE_BEAM]: BEAM, [abi.SHADE_THIN]: THIN, [abi.SHADE_INLAY]: INLAY };
   const body = parts[shade];
   if (!body) return '';
   const looks = shade !== abi.SHADE_BEAM && shade !== abi.SHADE_INLAY;
@@ -225,4 +294,4 @@ export function surfaceSource(abi, shade) {
 }
 
 /** Shades from here on have their functions in this file. */
-export const isSurface = (abi, shade) => shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;
+export const isSurface = (abi, shade) => shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;

@@ -385,16 +385,30 @@ export class Companion {
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
       ['Yes', say('Yes.')], ['No', say('No.')],
+      ...(live.state.browser ? [[live.browse.open ? 'Close the browser' : 'Open the browser', () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); this.panel.tell({ list: null }); }]] : []),
+      ...(live.state.more ? [['Another one', () => { live.send({ type: 'browse', do: 'another' }); this.panel.tell({ list: null }); }, { about: `For the last thing found. ${live.state.more} more` }]] : []),
       ...(live.state.agent.id ? [['Approve everything', () => {
         this.#asked = performance.now();
         live.setAsking(!live.state.agent.asks);
-      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: 'On. It never asks', chosen: true }],
+      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: live.state.agent.web ? 'On, but it asks after reading the web' : 'On. It never asks', chosen: true }],
       ['Show', () => this.#levels(), { about: LEVELS.find(([level]) => level === live.log.level)[1] }],
       ['New conversation', () => { live.renew(); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
+      // Wanted rarely, so after all else.
+      ...(live.state.browser ? [
+        ['Browser window', () => { live.browse.inWindow(!live.state.browserWindow); setTimeout(() => this.#commands(), 300); }, live.state.browserWindow ? { about: 'On the computer as well', chosen: true } : { about: 'Only in here' }],
+        ['Forget browsing', () => this.#forget()],
+      ] : []),
     ];
     this.#pages('Commands', note ?? (live.mute
       ? "This browser can't turn speech into text, so choose instead. Point at something, then press."
       : 'Point at something, then press.'), all, () => this.#commands());
+  }
+
+  /** It can't be taken back, so it is asked. */
+  #forget() {
+    this.#list('Forget browsing?', 'Its history, cookies, sign-ins and answers. What you took out of pages stays.', [
+      ['Forget it all', () => { this.#live.browse.forget(); this.panel.tell({ list: null }); }], ['Keep it', () => this.#commands()],
+    ]);
   }
 
   #tools() {

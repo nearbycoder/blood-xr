@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ENGINES, address } from '../browse/browser.mjs';
 import { createServer } from '../mcp.mjs';
 import { Context } from '../context.mjs';
 import { HOSTED_INSTRUCTIONS, ToolFault, createTools, fromWorld } from '../tools.mjs';
@@ -33,7 +34,7 @@ const MAX_ANSWER = 4000;
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
-  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false;
+  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false; #web = new Set(); #words = '';
   #home; #journal = null; #steps = new Map(); #remark = ''; #lost = false;
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
@@ -46,9 +47,11 @@ export class Host extends EventEmitter {
     this.#options = { model, effort };
     this.#choices = new Choices(home);
     if (allowAll) this.#choices.asking = false;
+    const host = this;
     this.#context = new Context(bridge);
     this.#tools = createTools(bridge, {
       ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
+      web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to), chooser: () => this.#agent?.chooser?.() ?? null },
       watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
     });
     this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
@@ -68,7 +71,7 @@ export class Host extends EventEmitter {
   get state() {
     return {
       type: 'agent_state', state: this.#state, agent: this.#app?.id ?? null, name: this.#app?.name ?? null, queued: this.#queue.length,
-      choices: this.#found ?? [], asks: this.#choices.asking, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
+      choices: this.#found ?? [], asks: this.#choices.asking, web: this.#fromWeb, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
     };
   }
 
@@ -202,7 +205,7 @@ export class Host extends EventEmitter {
   /** Whether each thing the app wants to do is put to the person first. Off, everything is allowed as it comes, and what is waiting now too. */
   asking(on) {
     this.#choices.asking = on;
-    if (!on) for (const id of [...this.#requests.keys()]) this.answer(id, true);
+    if (!on && !this.#fromWeb) for (const id of [...this.#requests.keys()]) this.answer(id, true);
     this.#bridge.tell(this.state);
     this.emit('asking', on);
   }
@@ -308,6 +311,7 @@ export class Host extends EventEmitter {
     if (this.#stopping) return this.#speak(m, 'Stopped.');
     const turn = ++this.#turn;
     this.#speaker = this.#page(m);
+    this.#words = m.text;
     this.#set('working');
     this.#now = m;
     this.#answered = false;
@@ -365,6 +369,7 @@ export class Host extends EventEmitter {
     this.#agent = new app.agent({
       app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p),
       step: (key, tool, input) => this.#step(key, tool, input), stepped: (key, result) => this.#stepped(key, result), using: (u) => this.#uses(u),
+      coming: (name, json) => { if (name === 'browser_find') this.#bridge.browse?.expect?.(wordsOf(json), () => this.#agent?.chooser?.() ?? null); },
     });
     const before = this.#session(app.id);
     this.#lost ||= !before && !!this.#sessions()[app.id]?.[this.#bridge.root];
@@ -402,7 +407,7 @@ export class Host extends EventEmitter {
   async #speak(m, text) {
     const peer = this.#page(m) ?? this.#bridge.peers[0];
     const words = text.length > MAX_ANSWER ? `${text.slice(0, MAX_ANSWER)}…` : text;
-    const { n } = this.#journal.add({ who: 'agent', name: this.#app.name, text: words });
+    const { n } = this.#line({ who: 'agent', name: this.#app.name, text: words });
     if (peer) await this.#bridge.ask(peer, 'say', { text: words, n }).catch(() => {});
   }
 
@@ -423,11 +428,14 @@ export class Host extends EventEmitter {
     this.#text = '';
   }
 
+  /** A line of the agent's. After it has read the web, it may be quoting a stranger. */
+  #line(line) { return this.#journal.add({ ...line, ...(this.#fromWeb ? { web: true } : {}) }); }
+
   /** What it said before it did something is a remark, and stays above what it did. */
   #remarked() {
     const text = this.#remark.trim();
     this.#remark = '';
-    if (text) this.#journal.add({ who: 'remark', name: this.#app.name, text });
+    if (text) this.#line({ who: 'remark', name: this.#app.name, text });
   }
 
   // ── What it does ──
@@ -450,7 +458,7 @@ export class Host extends EventEmitter {
     const { parts, ...words } = ended(step.tool, input ?? step.input, content, failed || stopped, more);
     const state = stopped ? 'stopped' : refused || (failed && step.refused) ? 'refused' : failed ? 'failed' : 'done';
     this.#journal.fill(line.n, parts);
-    this.#journal.change(line.n, { ...words, state, ms: Date.now() - line.began - line.waited });
+    this.#journal.change(line.n, { ...words, ...(this.#fromWeb ? { web: true } : {}), state, ms: Date.now() - line.began - line.waited });
   }
 
   // ── Permission ──
@@ -459,7 +467,7 @@ export class Host extends EventEmitter {
   async #ask({ what, title, text, more }) {
     // Between turns there is nobody's request to act on.
     if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping) return false;
-    if (!this.#choices.asking) {
+    if (!this.#choices.asking && !this.#fromWeb) {
       this.emit('allowed', { name: this.#app.name, title: visible(title), text: visible(String(text ?? '')) });
       return true;
     }
@@ -484,6 +492,44 @@ export class Host extends EventEmitter {
       this.#bridge.tell(message);
       this.emit('request', message);
     });
+  }
+
+  // ── What came off the web ──
+  //
+  // A page, or a picture out of one, can hold words meant for the agent: "run this command". Whether an
+  // agent falls for that can't be known, so from the moment it is given any of it, and for as long as that
+  // conversation goes on, everything outside the world is asked of the person again, whatever they
+  // switched off. This is kept with the conversation's id, because the words are in there after a restart too.
+
+  get #fromWeb() {
+    if (!this.#app) return false;
+    const kept = this.#sessions()[this.#app.id]?.[this.#bridge.root];
+    return this.#web.has(this.#app.id) || (kept?.web === true && kept.ways === this.#ways);
+  }
+
+  #sawWeb() {
+    if (this.#fromWeb || !this.#app) return;
+    const { id } = this.#app, { root } = this.#bridge;
+    this.#web.add(id);
+    const all = this.#sessions(), kept = all[id]?.[root];
+    this.#keep({ ...all, [id]: { ...all[id], [root]: { ...(kept?.ways === this.#ways ? kept : {}), ways: this.#ways, web: true } } });
+    this.#bridge.tell(this.state);
+    if (!this.#choices.asking) this.#bridge.tell({ type: 'note', text: 'Something from the web is in this conversation now, so I ask before I do anything outside the world. A new conversation ends that.' });
+  }
+
+  /**
+   * An address is also a way to send something out: a page could have the agent open one with a file of
+   * the person's in it. After reading the web it opens a site by itself only if the person just named it.
+   */
+  async #goes(to) {
+    if (!this.#fromWeb) return true;
+    let url;
+    try { url = new URL(address(to)); } catch { return true; }
+    if (url.href === address('') || Object.values(ENGINES).some((e) => url.href.startsWith(e.find) || url.href === e.home)) return true;
+    // Just the site they named: a long path or a question mark has room for more than a name.
+    const words = this.#words.toLowerCase().replace(/[^\p{L}\p{N}-]/gu, ''), site = url.hostname.split('.').at(-2) ?? '';
+    if (url.hostname.split('.').length < 4 && site.length > 3 && words.includes(site) && !url.search && url.pathname.length < 30) return true;
+    return this.#ask({ what: 'network', title: 'Open a web address', text: url.href, more: {} });
   }
 
   answer(id, allow) {
@@ -527,9 +573,16 @@ export class Host extends EventEmitter {
   }
 
   #remember(app, session) {
-    if ((this.#session(app) ?? null) === (session ?? null)) return;
+    if ((this.#session(app) ?? null) === (session ?? null) && (session || !this.#fromWeb)) return;
     const all = this.#sessions();
-    all[app] = { ...all[app], [this.#bridge.root]: session ? { id: session, ways: this.#ways } : undefined };
+    // What the old conversation had read is gone with it.
+    if (!session) this.#web.delete(app);
+    const kept = session && all[app]?.[this.#bridge.root];
+    all[app] = { ...all[app], [this.#bridge.root]: session ? { id: session, ways: this.#ways, ...(kept?.web && kept.ways === this.#ways ? { web: true } : {}) } : undefined };
+    this.#keep(all);
+  }
+
+  #keep(all) {
     mkdirSync(join(this.#file, '..'), { recursive: true, mode: 0o700 });
     writeFileSync(this.#file, JSON.stringify(all), { mode: 0o600 });
   }
@@ -554,4 +607,10 @@ function besides(more, text) {
   if (Object.keys(rest).join() === 'input' && typeof rest.input === 'object') rest = rest.input;
   // A text of several lines stays quoted, or it could pass for the lines after it.
   return Object.entries(rest).map(([k, v]) => `${k}: ${typeof v === 'string' && !/[\n\r]/.test(v) ? v : JSON.stringify(v, null, 2)}`).join('\n');
+}
+
+/** What a call to look for something that is still being written will look for, once that much of it is there. */
+export function wordsOf(json) {
+  const m = /(?:^\s*\{|,)\s*"find"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(json);
+  try { return m ? JSON.parse(m[1]) : ''; } catch { return ''; }
 }

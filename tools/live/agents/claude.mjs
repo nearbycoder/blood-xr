@@ -2,6 +2,7 @@
 // the answer, so nothing it left in the background can begin another turn on its own. The next one
 // resumes the same conversation by its id. It is started ahead of time and waits, so that the person
 // doesn't: until it is sent their words it asks nothing of a model.
+import { Chooser } from './chooser.mjs';
 import { AgentFault, Child, agentEnv, kindOf } from './process.mjs';
 
 const SERVER = 'mcp__blood-xr__';
@@ -66,7 +67,8 @@ export class ClaudeAgent {
   }
 
   async turn(text) {
-    const { progress, step, stepped } = this.#ctx;
+    const { progress, step, stepped, coming } = this.#ctx;
+    let writing = { name: '', json: '' };
     this.#stopped = false;
     // One that gave up while it waited is replaced, and then says why.
     const child = this.#child = this.#next && !this.#next.exited ? this.#next : this.#start();
@@ -86,8 +88,13 @@ export class ClaudeAgent {
         if (m.model) this.#ctx.using?.({ model: now?.id ?? m.model });
         if (!ours || ['failed', 'disabled', 'needs-auth'].includes(ours.status)) { broken = new AgentFault('tools', 'It started, but could not reach the tools for the world.'); child.interrupt(); }
       } else if (m.type === 'stream_event' && m.event?.delta?.type === 'text_delta') progress({ text: m.event.delta.text });
+      else if (m.type === 'stream_event' && m.event?.delta?.type === 'input_json_delta') coming?.(writing.name, writing.json += m.event.delta.partial_json);
       // It can take a while to write down all that a tool is to do, so what it is for is said before.
-      else if (m.type === 'stream_event' && m.event?.type === 'content_block_start') doing(m.event.content_block);
+      else if (m.type === 'stream_event' && m.event?.type === 'content_block_start') {
+        doing(m.event.content_block);
+        writing = { name: String(m.event.content_block?.name ?? '').replace(SERVER, ''), json: '' };
+        if (writing.name) coming?.(writing.name, '');
+      }
       else if (m.type === 'assistant') {
         for (const block of m.message?.content ?? []) {
           doing(block);
@@ -118,6 +125,9 @@ export class ClaudeAgent {
     this.#prepare();
     return { text: words, stopped: false, session: this.#session };
   }
+
+  /** Someone to choose among pictures in its place, see chooser.mjs. */
+  chooser() { return new Chooser(this.#ctx.exe, this.#models.some((m) => m.id === 'sonnet') ? 'sonnet' : null); }
 
   stop() {
     const child = this.#child;

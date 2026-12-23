@@ -8,8 +8,8 @@ import { OVERLAY_DEPTH, OVERLAY_MATERIALS, SLOTS } from '../overlay.js';
 import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
-  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MORPH, KEY_MULTIVIEW, KEY_ROUND,
-  KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
+  BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MADE, KEY_MORPH, KEY_MULTIVIEW,
+  KEY_ROUND, KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
 } from './shaders.js';
 import { isSurface } from './surfaces.js';
 import { createTarget, multiviewSupport } from './targets.js';
@@ -234,7 +234,8 @@ export class GLRenderer {
     this.blends[i] = additive ? ADDITIVE : flags & abi.MATF_BLEND || coverage ? BLEND : SOLID;
     this.flags[i] = coverage ? flags | abi.MATF_NO_DEPTH_WRITE : flags;
     this.textureIds[i] = letters ? abi.TEX_FONT : texture;
-    this.keys[i] = shadeKey(shade)
+    const made = shade === abi.SHADE_MADE;
+    this.keys[i] = (made ? abi.SHADE_LIT | KEY_MADE | (from[src + abi.MAT_PARAMS + 1] & PATTERNS) << PATTERN_SHIFT : shadeKey(shade))
       | (texture ? KEY_TEXTURE : 0)
       | (flags & abi.MATF_TWO_SIDED ? KEY_TWO_SIDED : 0)
       | (this.blends[i] !== SOLID ? KEY_BLEND : 0)

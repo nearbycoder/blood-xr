@@ -66,6 +66,8 @@ prints a package's signatures.
 - `World.finish` can run twice after one `begin`; the same sounds are written again.
 - Move the player with `bxr.interact.Locomotion.step`, which knows hands, controllers and keys. Setting
   `w.rig` takes effect from the next frame.
+- A detailed object is quickest as a model, described in JSON: `bxr.model.place` and `docs/MODELS.md`. Its
+  meshes' uv holds the light that reaches a point and the grain's axis, not a place on the surface.
 - Handles, mesh numbers and material numbers shift when code makes one more thing. To know a thing in another
   build or on another visit, use `engine/live/same.blood`, never its slot.
 - `math.Quat.mul_vec3` normalises every time. In a hot loop, cache a `Mat3`.

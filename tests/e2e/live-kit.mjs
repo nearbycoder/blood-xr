@@ -13,7 +13,7 @@ const iwer = readFileSync(join(root, 'node_modules/iwer/build/iwer.min.js'), 'ut
 
 export function copyRepo() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'bxr-live-')));
-  for (const part of ['engine', 'demos', 'host', 'tools', 'assets', 'package.json', 'package.lock', 'workspace.blood']) {
+  for (const part of ['engine', 'demos', 'host', 'tools', 'assets', 'package.json', 'package.lock', 'workspace.blood', 'docs/MODELS.md']) {
     cpSync(join(root, part), join(dir, part), { recursive: true });
   }
   mkdirSync(join(dir, 'home'));
@@ -24,7 +24,7 @@ export function copyRepo() {
 /** Starts tools/live/mcp.mjs and speaks MCP to it. `era` picks the handshake, and `env` adds to its environment. */
 export async function startAgent(dir, args = [], { era = '2026-07-28', port = 0, voice = false, env = {} } = {}) {
   const child = spawn(process.execPath, [join(dir, 'tools/live/mcp.mjs'), '--port', String(port), ...args], {
-    env: { ...process.env, BXR_LIVE_HOME: join(dir, 'home'), BXR_LIVE_VOICE: voice ? '' : 'off', ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, BXR_LIVE_HOME: join(dir, 'home'), BXR_LIVE_VOICE: voice ? '' : 'off', BXR_LIVE_BROWSER: 'off', ...env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   let errors = '';
   child.stderr.on('data', (d) => { errors += d; });
