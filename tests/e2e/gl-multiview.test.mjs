@@ -159,6 +159,8 @@ test('scale and samples change mid-session, once the browser switches layers', a
     const out = { early, late: before.destroyed, changed: before !== after, scale: headset.calls.init.scaleFactor, foveation: after.fixedFoveation };
     renderer.unbindSession();
     out.freed = after.destroyed;
+    // A page needs programs of its own. Where they can't compile aside, each frame finishes one.
+    await renderer.ready();
     flat(x, 0);
     return { ...out, draws: renderer.stats.draws, gl: fixture.glErrors(gl) };
   }, SIZE);
