@@ -80,3 +80,26 @@ test('in a headset the car is driven with triggers, and with both hands on the w
   await shot(page, 'out');
   assert.deepEqual(errors, []);
 });
+
+test('on a phone the page has pedals, and one press puts someone in a car on a track', async (t) => {
+  const { page, errors, close } = await visit({ viewport: { width: 844, height: 390 } });
+  t.after(close);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 2, mobile: true });
+  await page.reload();
+  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr')?.app)?.frames > 20, null, { timeout: 60000 });
+  await page.getByRole('button', { name: 'Drive' }).click();
+  await page.waitForTimeout(1500);
+  const place = async () => (await ask(page, 'things', {})).match(/comet hopper \(\d+\) at \[([-\d.]+),([-\d.]+),([-\d.]+)\], they ride it/).slice(1).map(Number);
+  const a = await place();
+  const go = await page.getByRole('button', { name: 'Go', exact: true }).boundingBox();
+  const at = { x: go.x + go.width / 2, y: go.y + go.height / 2 };
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
+  await page.waitForTimeout(2500);
+  await shot(page, 'phone');
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  const b = await place();
+  assert.ok(Math.hypot(b[0] - a[0], b[2] - a[2]) > 12, `the pedal moved it from ${a} to ${b}`);
+  assert.deepEqual(errors, []);
+});
