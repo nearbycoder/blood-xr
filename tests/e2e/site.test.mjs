@@ -224,6 +224,15 @@ test('nothing sticks out sideways, at any width', async (t) => {
       await p.setViewportSize({ width, height: 800 });
       const wide = await p.evaluate(() => document.documentElement.scrollWidth);
       assert.ok(wide <= width, `${path || 'home'} is ${wide} wide in a ${width} window`);
+      // Any world can come at any place in the list, so the longest names are tried in all of them.
+      const long = await p.evaluate(() => [...document.querySelectorAll('.about h3')].flatMap((h) => ['Murmuration', 'Workbench', 'Nightwatch', 'Kerf'].map((name) => {
+        h.textContent = name;
+        h.style.setProperty('--letters', name.length);
+        const words = document.createRange();
+        words.selectNodeContents(h);
+        return words.getBoundingClientRect().width <= h.parentElement.getBoundingClientRect().width + 1 ? null : name;
+      })).filter(Boolean));
+      assert.deepEqual(long, [], `wider than their column in a ${width} window`);
     }
   }
 });

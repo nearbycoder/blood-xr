@@ -47,7 +47,7 @@ export const parts = {
             <button aria-label="Open ${quoted(w.name)}" tabindex="-1"></button>
           </div>
           <div class="about">
-            <h3>${text(w.name)}</h3>
+            <h3 style="--letters: ${w.name.length}">${text(w.name)}</h3>
             <p>${text(w.line)}</p>
             <p class="play">${text(w.play)}</p>
             <div class="act">
