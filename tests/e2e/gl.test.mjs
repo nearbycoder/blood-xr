@@ -47,9 +47,9 @@ test('every shading model draws without a GL error', async (t) => {
     await page.screenshot({ path: `dist/shots/gl-${name}.png` });
     assert.deepEqual(result.gl, []);
     assert.equal(result.waiting, 0);
-    assert.equal(result.stats.draws, 19);
+    assert.equal(result.stats.draws, 22);
     assert.ok(result.stats.triangles > 30000);
-    assert.ok(result.stats.programSwitches <= 11);
+    assert.ok(result.stats.programSwitches <= 13);
   }
   assert.deepEqual(errors, []);
 });
@@ -206,7 +206,7 @@ test('a lost context comes back with everything in it', async (t) => {
     return { apart: fixture.difference(before, fixture.readCanvas(gl)), draws: renderer.stats.draws, missing, gl: fixture.glErrors(gl) };
   });
   assert.deepEqual(seen.gl, []);
-  assert.equal(seen.draws, 19);
+  assert.equal(seen.draws, 22);
   assert.ok(seen.apart < 0.1, `${seen.apart}`);
   assert.deepEqual(seen.missing, [9]);
   assert.deepEqual(errors, []);

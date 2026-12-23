@@ -74,6 +74,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/input` | `bxr.input` | Typed input, intent, and the rig that moves the player |
 | `engine/world` | `bxr` | Entities, materials, culling, events |
 | `engine/phys` | `bxr.phys` | Rigid bodies |
+| `engine/fluid` | `bxr.fluid` | Liquid made of particles, and the skin around it |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, locomotion |
 | `engine/ui` | `bxr.ui` | Text and panels in space |
@@ -105,6 +106,7 @@ await renderer.ready()                          // shaders compiled
 renderer.lost, renderer.stats                   // context gone; draws and triangles last frame
 renderer.scale, .foveation, .samples, .viewportScale   // may be set during a session
 renderer.setMesh(id, vertices, indices)         // copies; views die when wasm memory grows
+renderer.streamMesh(id, vertices, words, indices, count)  // the same, for a mesh that changes every frame
 renderer.setMaterials(table, count)             // Float32Array, MATERIAL_STRIDE per material
 renderer.setTexture(id, source)                 // ImageBitmap, or { format, width, height, levels }
 renderer.begin(x)                               // once per frame: upload instances

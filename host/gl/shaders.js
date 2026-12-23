@@ -2,7 +2,7 @@
 // branches on what its material is. `programSource(key)` turns a key into source.
 import * as abi from '../abi.js';
 
-/** The low three bits of a key hold `SHADE_*`, or this for the sky. */
+/** The low three bits of a key hold `SHADE_*`, or this for the sky, which no material may use. */
 export const SHADE_SKY = 5;
 export const KEY_SHADE = 7;
 export const KEY_TEXTURE = 8;
@@ -58,6 +58,9 @@ flat out mediump vec4 v_color;
 #ifdef NEEDS_VIEW
 out highp vec3 v_view;
 #endif
+#if SHADE == LIQUID
+out highp vec3 v_from;
+#endif
 #ifdef NEEDS_NORMAL
 out mediump vec3 v_normal;
 #endif
@@ -76,6 +79,9 @@ void main() {
 #endif
 #ifdef NEEDS_VIEW
   v_view = VIEW.eye.xyz - world;
+#endif
+#if SHADE == LIQUID
+  v_from = world - m_params.xyz;
 #endif
 #ifdef NEEDS_NORMAL
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
@@ -117,6 +123,9 @@ flat in mediump vec4 v_color;
 #ifdef NEEDS_VIEW
 in highp vec3 v_view;
 #endif
+#if SHADE == LIQUID
+in highp vec3 v_from;
+#endif
 #ifdef NEEDS_NORMAL
 in mediump vec3 v_normal;
 #endif
@@ -129,13 +138,39 @@ uniform mediump sampler2D u_texture;
 out vec4 color;
 ${SKY}
 
-#if SHADE == LIT
+#if SHADE == LIQUID
+// What is seen from the surface along a direction.
+vec3 around(vec3 dir, float rough) {
+#ifdef TEXTURED
+  highp vec3 d = dir;
+  if (m_params.w > 0.0) {
+    // Where the ray meets a ball around the place the picture was taken from.
+    highp vec3 p = v_from;
+    highp float b = dot(p, d);
+    d = normalize(p + d * (sqrt(max(b * b - dot(p, p) + m_params.w * m_params.w, 0.0)) - b));
+  }
+  // The turn of the direction picks the mip level: the folds would throw off the texture unit's own.
+  float turn = max(length(dFdx(d)), length(dFdy(d))) * float(textureSize(u_texture, 0).x) * 0.5;
+  highp vec2 o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
+  if (d.y < 0.0) o = (1.0 - abs(o.yx)) * vec2(o.x < 0.0 ? -1.0 : 1.0, o.y < 0.0 ? -1.0 : 1.0);
+  return textureLod(u_texture, o * 0.5 + 0.5, max(log2(max(turn, 1.0)), rough * 6.0 - 0.6)).rgb * m_emissive.w;
+#else
+  return sky(dir.y, rough);
+#endif
+}
+#endif
+
+#if SHADE == LIT || SHADE == LIQUID
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything stays inside
 // mediump: roughness is at least 0.1, and 1 - NdotH^2 comes from a cross product because the plain
 // subtraction loses the highlight to rounding.
 vec3 lit(vec3 base, vec3 n, vec3 v) {
   float rough = m_info.w;
+#if SHADE == LIQUID
+  float metal = 0.0;
+#else
   float metal = m_emissive.w;
+#endif
   vec3 f0 = mix(vec3(0.04), base, metal);
   vec3 diffuse = base * (1.0 - metal);
   float nv = clamp(dot(n, v), 0.0, 1.0);
@@ -161,7 +196,11 @@ vec3 lit(vec3 base, vec3 n, vec3 v) {
   float ry = 2.0 * dot(n, v) * n.y - v.y;
   vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
   float k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+#if SHADE == LIQUID
+  vec3 mirror = around(reflect(-v, n), rough);
+#else
   vec3 mirror = mix(sky(ry, rough), mix(e_below.rgb, e_above.rgb, ry * 0.5 + 0.5), rough * rough);
+#endif
   return c + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 #endif
@@ -197,6 +236,12 @@ void main() {
   line = mix(line, want, clamp(px * 2.0 - 1.0, 0.0, 1.0));
   alpha *= mix(line.x, 1.0, line.y) * (1.0 - smoothstep(m_params.z, m_params.w, dist));
   c += m_emissive.rgb;
+#elif SHADE == LIQUID
+  vec3 left = pow(c, vec3(v_uv.x));
+  float past = 1.0 - max(dot(n, v), 0.0);
+  c = lit(m_emissive.rgb * (1.0 - left), n, v);
+  // Light from behind bends a little on its way through.
+  c += around(normalize(-v - 0.3 * n), 0.0) * left * (1.0 - past * past * past * past * past);
 #else
 #ifdef TEXTURED
   vec4 texel = texture(u_texture, v_uv);
@@ -267,12 +312,13 @@ export function programSource(key) {
   if (multiview) head.push('#extension GL_OVR_multiview2 : require');
   const defines = [
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
-    `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
+    `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define LIQUID ${abi.SHADE_LIQUID}`,
+    `#define SHADE ${shade}`,
   ];
-  const lit = shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW;
+  const lit = shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_LIQUID;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_LIQUID) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_FOG)) defines.push('#define FOG');
