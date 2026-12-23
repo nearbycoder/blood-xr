@@ -1,0 +1,180 @@
+/// The artery, the heart and its valves in the world, breathing and beating.
+namespace bloodstream
+
+/// Lengths of wall nearer than this are drawn at full detail.
+const CLOSE: f32 = 4.0
+const HEART_CLOSE: f32 = 9.0
+/// Cords from each of the two muscles.
+const CORDS: u64 = 9
+/// The heart's way in, on the wall at its far end.
+const INLET_AT: math.Vec3 = math.Vec3 { x: 0.0, y: 1.6, z: -63.1 }
+
+/// Where a length of wall begins, some way below the valve: the end of what a room shows.
+const CUT_AT: f32 = 37.2
+
+struct Length {
+    e: bxr.Entity
+    fine: bxr.MeshId
+    coarse: bxr.MeshId
+    from: f32
+    to: f32
+    near: bool
+}
+
+pub struct Vessel {
+    lengths: Vec<Length>
+    outlet: Valve
+    inlet: Valve
+    rings: Vec<bxr.Entity>
+    pillars: Vec<bxr.Entity>
+    tips: [math.Vec3; 2]
+    cords: bxr.Batch
+    /// Finishes the cut end in a room.
+    cuff: bxr.Entity
+    pub flesh: bxr.MaterialId
+    pub lining: bxr.MaterialId
+    /// Triangles of wall at full detail, for the numbers.
+    pub walls: u64 = 0
+}
+
+fn flesh(skin: u32, clear: bool) -> bxr.Material {
+    bxr.Material {
+        texture: skin, roughness: 0.25
+        color: if clear { math.Vec3.new(1.9, 1.7, 1.7) } else { math.Vec3.new(1.45, 1.3, 1.25) }
+    }
+}
+
+/// Valves, cords and rings: pale, with light in them.
+fn lining(skin: u32) -> bxr.Material {
+    bxr.Material {
+        texture: skin, roughness: 0.26, flags: bxr.abi.MATF_TWO_SIDED
+        color: math.Vec3.new(0.86, 1.15, 1.45), emissive: math.Vec3.new(0.05, 0.012, 0.008)
+    }
+}
+
+pub fn Vessel.new(mut w: bxr.World, skin: u32) -> Vessel {
+    let all = branches()
+    let red = w.material(flesh(skin, false))
+    let pale = w.material(lining(skin))
+    let v = Vessel {
+        lengths: [], outlet: Valve.new(mut w, OUTLET, pale, centre(VALVE))
+        inlet: Valve.new(mut w, INLET, pale, INLET_AT)
+        rings: [], pillars: []
+        tips: [math.Vec3.new(-1.75, 0.55, -57.6), math.Vec3.new(1.85, 0.35, -57.9)]
+        cords: w.spawn_batch(w.mesh(cord()), pale, CORDS * 2), cuff: w.spawn(w.mesh(collar(1.0, 0.055)), pale, math.Vec3.ZERO), flesh: red, lining: pale
+    }
+    for p in artery(all) { v.add(mut w, p) }
+    for i in 0..all.len() {
+        v.add(mut w, branch(all, i))
+        let id = w.mesh(junction(all, i))
+        v.lengths.push(Length {
+            e: w.spawn(id, red, math.Vec3.ZERO), fine: id, coarse: id, from: all[i].from, to: all[i].to, near: false
+        })
+    }
+    let hoop = w.mesh(collar(OUTLET.ring, 0.2))
+    v.rings.push(w.spawn(hoop, pale, centre(VALVE)))
+    let far = w.mesh(collar(INLET.ring, 0.26))
+    v.rings.push(w.spawn(far, pale, INLET_AT))
+    let feet = [math.Vec3.new(-3.9, -1.9, -54.8), math.Vec3.new(3.7, -2.3, -55.2)]
+    for i in 0..2u64 {
+        let m = w.mesh(pillar(feet[i], v.tips[i].sub(feet[i].sub(v.tips[i]).normalize_or_zero().scale(0.1))))
+        v.pillars.push(w.spawn(m, red, math.Vec3.ZERO))
+    }
+    w.set_name(v.outlet.at, "valve out of the heart")
+    w.set_name(v.inlet.at, "valve into the heart")
+    v
+}
+
+priv fn Vessel.add(mut v: Vessel, mut w: bxr.World, p: Piece) {
+    let fine = w.mesh(bxr.geo.Mesh { verts: p.fine.verts.clone(), indices: p.fine.indices.clone() })
+    let coarse = w.mesh(bxr.geo.Mesh { verts: p.coarse.verts.clone(), indices: p.coarse.indices.clone() })
+    let e = w.spawn(fine, v.flesh, math.Vec3.ZERO)
+    w.set_mesh(e, coarse)
+    v.walls += p.fine.triangle_count()
+    v.lengths.push(Length { e, fine, coarse, from: p.from, to: p.to, near: false })
+}
+
+/// How far the heart has drawn in, 0 to 1.
+pub fn squeeze_at(beat: f32) -> f32 {
+    std.f32.smoothstep(0.0, 0.20, beat) * (1.0 - std.f32.smoothstep(0.34, 0.78, beat))
+}
+/// How open the valve out of the heart is.
+pub fn outlet_at(beat: f32) -> f32 {
+    std.f32.smoothstep(0.05, 0.15, beat) * (1.0 - std.f32.smoothstep(0.38, 0.47, beat))
+}
+/// The way in shuts as the heart squeezes, and opens as it lets go.
+pub fn inlet_at(beat: f32) -> f32 {
+    1.0 - std.f32.smoothstep(0.0, 0.08, beat) * (1.0 - std.f32.smoothstep(0.50, 0.64, beat))
+}
+
+/// Moves the walls and valves. `eye` is in the artery's space.
+pub fn Vessel.step(mut v: Vessel, mut w: bxr.World, stage: Stage, eye: math.Vec3, beat: f32, outlet: f32, shown: math.Vec2) {
+    // The artery widens a little as the push passes. The heart does much more.
+    let breath = 1.0 + 0.012 * push_at(std.f32.fract(beat + 0.95))
+    let heart = 1.0 - 0.085 * squeeze_at(beat)
+    for i in 0..v.lengths.len() {
+        let l = v.lengths[i]
+        let away = std.f32.max(std.f32.max(l.from + eye.z, -eye.z - l.to), 0.0)
+        let near = stage.scale == 1.0 && away < (if l.from >= VALVE - 0.01 { HEART_CLOSE } else { CLOSE }) + (if l.near { 0.6 } else { 0.0 })
+        if near != l.near {
+            v.lengths[i].near = near
+            w.set_mesh(l.e, if near { l.fine } else { l.coarse })
+        }
+        let there = l.from > shown.x && l.to < shown.y
+        if there != w.shown(l.e) { w.set_shown(l.e, there) }
+        lay(mut w, l.e, stage, if l.from >= VALVE - 0.01 { heart } else { breath })
+    }
+    for e in v.pillars { lay(mut w, e, stage, heart) }
+    v.outlet.set(mut w, outlet)
+    v.inlet.set(mut w, inlet_at(beat))
+    let parts = [(v.outlet.at, centre(VALVE)), (v.rings[0], centre(VALVE)), (v.inlet.at, INLET_AT), (v.rings[1], INLET_AT)]
+    for i in 0..4u64 {
+        let (e, at) = parts[i]
+        w.set_pos(e, stage.to_room(at))
+        w.set_rot(e, stage.turn)
+        w.set_scale(e, math.Vec3.splat(stage.scale))
+    }
+    let cut = stage.scale != 1.0
+    if w.shown(v.cuff) != cut { w.set_shown(v.cuff, cut) }
+    if cut {
+        w.set_pos(v.cuff, stage.to_room(centre(CUT_AT)))
+        w.set_rot(v.cuff, stage.turn)
+        w.set_scale(v.cuff, math.Vec3.splat(radius(CUT_AT) * breath * stage.scale))
+    }
+    v.tie(mut w, stage, heart)
+}
+
+/// Puts a mesh whose points are places in the artery on the stage, drawn in to `k` about the middle.
+fn lay(mut w: bxr.World, e: bxr.Entity, stage: Stage, k: f32) {
+    w.set_pos(e, stage.to_room(math.Vec3.new(0.0, 1.6 * (1.0 - k), 0.0)))
+    w.set_rot(e, stage.turn)
+    w.set_scale(e, math.Vec3.new(k * stage.scale, k * stage.scale, stage.scale))
+}
+
+/// Stretches the cords from the muscles to the edges of the sails.
+priv fn Vessel.tie(mut v: Vessel, mut w: bxr.World, stage: Stage, heart: f32) {
+    let ends: [math.Vec3; 18] = [math.Vec3.ZERO; 18]
+    let from: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    for m in 0..2u64 {
+        let tip = v.tips[m]
+        from[m] = math.Vec3.new(tip.x * heart, 1.6 + (tip.y - 1.6) * heart, tip.z)
+        for i in 0..CORDS {
+            // Each muscle holds the near half of both sails.
+            let t = i.to_f32() / (CORDS - 1).to_f32()
+            let sail = i % 2
+            let near = (m == 0) == (sail == 0)
+            let a = (if near { 1.0 } else { -1.0 }) * (0.12 + 0.78 * t)
+            ends[m * CORDS + i] = INLET_AT.add(INLET.at(sail, a, 0.97, v.inlet.open))
+        }
+    }
+    w.edit_batch(v.cords) { mut pos, mut rot, mut scale =>
+        for k in 0..CORDS * 2 {
+            let o = from[k / CORDS]
+            let d = ends[k].sub(o)
+            pos[k] = stage.to_room(o)
+            rot[k] = stage.turn.mul(math.Quat.from_rotation_arc(math.Vec3.Z, d.normalize_or_zero()))
+            let thick = (0.017 + 0.009 * (k % 3).to_f32()) * stage.scale
+            scale[k] = math.Vec3.new(thick, thick, d.length() * stage.scale)
+        }
+    }
+}

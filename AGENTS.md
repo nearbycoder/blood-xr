@@ -10,7 +10,10 @@ export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.19, pinned in workspace.blood
 blood pkg lock                         # after adding a package or a dependency
 blood check engine/phys                # typecheck and ownership
 blood test engine/phys                 # tests in one package
-node tools/build.mjs hello             # demos/hello -> dist/hello.wasm (needs wasm-ld)
+node tools/new.mjs my-game             # a new experience in demos/, from a template
+node tools/dev.mjs my-game             # open it, and update it as files are saved
+node tools/build.mjs hello             # demos/hello -> dist/hello.wasm (needs clang and wasm-ld)
+node tools/build.mjs hello --publish   # as visitors get it: small, without live editing
 npm test                               # JavaScript unit tests
 npm run e2e                            # Chrome with an emulated headset
 node tools/serve.mjs                   # http://localhost:8080
@@ -49,6 +52,8 @@ prints a package's signatures.
   reloads them each time round, which cost culling 10%.
 - `std.f32.max` and `min` branch for NaN. In a hot loop write `if a > b { a } else { b }`.
 - `sort_unstable` on `u64` adds about 30 KB of wasm.
+- A package that doesn't compile can fail the build of others in the workspace. `--publish` builds apart.
+- `World.song` plays a file and `Frame.beat` follows it. `tools/songs/chart.mjs` finds the beat of one.
 - `Vec.pop` and `swap_remove` can fail; `truncate` can't.
 - You can't write through a call's result: `let p = w.positions(b)`, then `p[i] = v`.
 - `///` inside a function body is a syntax error. Use `//`.

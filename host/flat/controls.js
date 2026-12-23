@@ -128,6 +128,9 @@ class FlatControls {
   #clock = 0;
   #focus = 3;
   #reachNow = 0;
+  // Where the right hand's ray starts, along the cursor's line of sight and squared from the eye.
+  #along = 0;
+  #apart = 0;
   #vx = 0;
   #vz = 0;
   #walk = 0;
@@ -505,6 +508,13 @@ class FlatControls {
 
   // ── Every frame ───────────────────────────────────────────────────────────────────────────────
 
+  /** The right hand's ray found something this many metres along: keep the ray on it. */
+  pointed(metres) {
+    // The hand is beside the eye, so the point is further along the line of sight than along the ray.
+    const across = metres * metres - this.#apart + this.#along * this.#along;
+    if (across > 0) this.distance = this.#along + Math.sqrt(across);
+  }
+
   /**
    * Fills everything in `input` but the time. `width` and `height` are the canvas's, in any unit.
    * A `dt` of 0 means time jumped, as after a headset session, and drops anything stale.
@@ -689,6 +699,10 @@ class FlatControls {
     const x = dx * reach + HAND_X * hand.side * aside * slim * inside;
     const y = dy * reach + HAND_Y * aside * (1 - 0.8 * Math.max(-hand.y, 0));
     const z = dz * reach + HAND_Z * aside * inside;
+    if (index === 1) {
+      this.#along = x * dx + y * dy + z * dz;
+      this.#apart = x * x + y * y + z * z;
+    }
     // Never converge behind the hand.
     const focus = Math.max(this.#focus, reach + 0.15);
     let fx = dx * focus - x;

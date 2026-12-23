@@ -1,0 +1,127 @@
+/// The blood orange tree in the court. Its leaves stir, and now and then one falls.
+namespace atrium
+
+const LEAVES: u64 = 1150
+const FRUIT: u64 = 26
+const FALLING: u64 = 5
+const FORK: f32 = 1.75
+
+pub struct Tree {
+    leaves: bxr.Batch
+    falling: bxr.Batch
+    /// How each leaf hangs when the air is still, and when it stirs.
+    rest: Vec<math.Quat>
+    phase: Vec<f32>
+}
+
+/// A number from 0 to 1 that depends only on `i` and `k`.
+pub fn chance(i: u64, k: i32) -> f32 { bxr.geo.unit(bxr.geo.hash2(77, i.to_i64().to_i32(), k)) }
+
+priv fn limb(i: u64) -> math.Vec3 {
+    let turn = i.to_f32() * 2.4 + 0.5
+    let out = 0.55 + 0.3 * chance(i, 40)
+    math.Vec3.new(std.f32.cos(turn) * out, 0.75 + 0.5 * chance(i, 41), std.f32.sin(turn) * out)
+}
+const LIMBS: u64 = 7
+
+/// Trunk and limbs, standing on the origin.
+pub fn trunk_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.tube([
+        math.Vec3.new(0.02, 0.3, 0.0), math.Vec3.new(-0.03, 0.8, 0.03), math.Vec3.new(0.04, 1.3, -0.02),
+        math.Vec3.new(0.0, FORK, 0.0),
+    ], 0.055, 8)
+    let fork = math.Vec3.new(0.0, FORK - 0.06, 0.0)
+    for i in 0..LIMBS {
+        let end = fork.add(limb(i))
+        let mid = fork.lerp(end, 0.45).add(math.Vec3.new(0.0, -0.1, 0.0))
+        m.append(bxr.geo.tube([fork, mid, end], 0.022, 5))
+    }
+    m
+}
+
+/// Folded along its rib, so that it always has a lit side and a shaded one.
+pub fn leaf_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in [-1.0f32, 1.0] {
+        let edge = math.Vec3.new(side * 0.36, 0.5, 0.16)
+        let n = edge.cross(math.Vec3.Y).scale(-side).normalize_or_zero()
+        let a = m.vertex(math.Vec3.ZERO, n, 0.0, 0.0)
+        let b = m.vertex(edge, n, 0.0, 0.0)
+        let c = m.vertex(math.Vec3.Y, n, 0.0, 0.0)
+        if side > 0.0 { m.triangle(a, b, c) } else { m.triangle(a, c, b) }
+    }
+    m
+}
+
+/// Somewhere in the crown, thickest around the ends of the limbs.
+priv fn perch(i: u64) -> math.Vec3 {
+    let d = math.Vec3.new(chance(i, 1) - 0.5, chance(i, 2) - 0.5, chance(i, 3) - 0.5).normalize_or_zero()
+    let r = 0.62 * std.f32.sqrt(chance(i, 4))
+    TREE_AT.add(math.Vec3.new(0.0, FORK - 0.06, 0.0)).add(limb(i % LIMBS)).add(d.mul(math.Vec3.new(r, r * 0.75, r)))
+}
+
+pub fn Tree.new(mut w: bxr.World, mut s: Stage, trunk: bxr.MeshId, leaf: bxr.MeshId, fruit: bxr.MeshId) -> Tree {
+    let bark = w.material(bxr.Material { color: math.Vec3.new(0.20, 0.13, 0.09), roughness: 0.9 })
+    let green = w.material(bxr.Material {
+        color: math.Vec3.new(0.17, 0.27, 0.07), roughness: 0.55, flags: bxr.abi.MATF_TWO_SIDED
+    })
+    let orange = w.material(bxr.Material { color: math.Vec3.new(0.85, 0.16, 0.03), roughness: 0.45 })
+    s.add(COURT, w.spawn(trunk, bark, TREE_AT))
+    let leaves = w.spawn_batch(leaf, green, LEAVES)
+    let rest: Vec<math.Quat> = []
+    let phase: Vec<f32> = []
+    for i in 0..LEAVES {
+        rest.push(math.Quat.from_euler(.Yxz, chance(i, 5) * 6.28, 1.2 + chance(i, 6) * 1.5, chance(i, 7) - 0.5))
+        phase.push(chance(i, 8) * 6.28)
+        put(mut w, leaves, i, perch(i), rest[i], 0.11 + 0.08 * chance(i, 9))
+        let k = 0.55 + 0.45 * chance(i, 10)
+        let colors = w.colors(leaves)
+        colors[i] = bxr.rgba(k, 0.55 + 0.45 * k, k * 0.8, 1.0)
+    }
+    let fruits = w.spawn_batch(fruit, orange, FRUIT)
+    for i in 0..FRUIT {
+        let at = perch(i + 2000).sub(math.Vec3.new(0.0, 0.12, 0.0))
+        put(mut w, fruits, i, at, math.Quat.IDENTITY, 0.055 + 0.015 * chance(i, 11))
+    }
+    let falling = w.spawn_batch(leaf, green, FALLING)
+    for b in [leaves, fruits, falling] { let _ = s.crowd(COURT, b) }
+    Tree { leaves, falling, rest, phase }
+}
+
+pub fn Tree.update(t: Tree, mut w: bxr.World, time: f32) {
+    // A breath of wind that comes and goes.
+    let gust = 0.10 + 0.08 * std.f32.sin(time * 0.31) + 0.05 * std.f32.sin(time * 0.83)
+    let rot = w.rotations(t.leaves)
+    for i in 0..LEAVES {
+        let a = gust * std.f32.sin(time * 1.7 + t.phase[i])
+        rot[i] = math.Quat.from_xyzw(a * 0.7, 0.0, a * 0.5, 1.0).normalize_or_identity().mul(t.rest[i])
+    }
+    for i in 0..FALLING {
+        let long = 7.0 + i.to_f32() * 1.3
+        let life = time / long + i.to_f32() * 0.37
+        let fall = std.f32.fract(life)
+        let from = perch(i * 13 + 5)
+        // Down to the floor, where it lies a while.
+        let y = std.f32.max(from.y * (1.0 - fall * 1.3), 0.02)
+        let air: f32 = if y > 0.02 { 1.0 } else { 0.0 }
+        let sway = std.f32.min(fall, 0.77) * 9.0 + i.to_f32()
+        let at = math.Vec3.new(
+            from.x - fall_drift(fall) + 0.22 * std.f32.sin(sway), y, from.z - fall_drift(fall) * 0.5 + 0.16 * std.f32.cos(sway),
+        )
+        let rot = math.Quat.from_euler(.Yxz, sway * 0.6, std.f32.HALF_PI + air * 0.6 * std.f32.sin(sway * 1.7), 0.0)
+        // Fades away by shrinking.
+        put(mut w, t.falling, i, at, rot, 0.15 * std.f32.min(1.0, (1.0 - fall) * 12.0))
+    }
+}
+
+priv fn fall_drift(fall: f32) -> f32 { std.f32.min(fall, 0.77) * 1.6 }
+
+/// Places one entity of a batch.
+pub fn put(mut w: bxr.World, b: bxr.Batch, i: u64, at: math.Vec3, turn: math.Quat, size: f32) {
+    let pos = w.positions(b)
+    pos[i] = at
+    let rot = w.rotations(b)
+    rot[i] = turn
+    let scale = w.scales(b)
+    scale[i] = math.Vec3.splat(size)
+}

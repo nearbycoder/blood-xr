@@ -351,7 +351,7 @@ test('song: a file plays from any beat, and the beat follows what is heard', asy
     assert.ok(beats.length > 1, `${beats.length} clicks`);
     for (const beat of beats) assert.ok(Math.abs(beat - Math.round(beat)) < 0.01, `a click at beat ${beat}`);
   }
-  assert.equal(Math.round(runs[0].beats[0]), 0);
+  assert.equal(Math.abs(Math.round(runs[0].beats[0])), 0);
   assert.equal(runs[1].ended, 0);
   assert.deepEqual(problems(), []);
 });
