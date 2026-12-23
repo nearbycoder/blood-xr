@@ -6,7 +6,7 @@
 // browser that has XRGPUBinding may still refuse a WebGPU one. Then use WebGL2 on a new canvas.
 import * as abi from '../abi.js';
 import { Pool } from './pool.js';
-import { sceneShader } from './shaders.js';
+import { goreShader, sceneShader } from './shaders.js';
 import { COMPRESSION, TextureMaker } from './textures.js';
 import { NOISE_SIZE, noisePixels } from '../noise.js';
 import { isZeroToOne, VIEW_BYTES, VIEW_FLOATS, writeLight, writeView } from './view.js';
@@ -217,6 +217,8 @@ class GPURenderer {
     this.blank = this.maker.solid('no font', 0, 0, 0, 0);
     this.noise = null;
     this.module = device.createShaderModule({ label: 'scene', code: sceneShader(f16) });
+    this.goreModule = null;
+    this.f16 = f16;
 
     this.timers = [];
     if (timing) {
@@ -473,26 +475,28 @@ class GPURenderer {
   #pipeline(set, key) {
     const known = set.compiling.get(key);
     if (known) return known;
-    const shade = (key & 7) | (((key >> HIGH_SHIFT) & 3) << 3);
+    const shade = (key & 7) | (((key >> HIGH_SHIFT) & 15) << 3);
+    const more = shade >= abi.SHADE_FLESH;
     const flags = (key >> 3) & FLAGS;
     const additive = (flags & abi.MATF_ADDITIVE) !== 0;
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];
     const twoSided = (flags & abi.MATF_TWO_SIDED) !== 0;
     const cut = (flags & abi.MATF_CUT) !== 0;
     const morph = (flags & abi.MATF_MORPH) !== 0;
-    const { module } = this;
+    if (more) this.goreModule ??= this.device.createShaderModule({ label: 'gore', code: goreShader(this.f16) });
+    const module = more ? this.goreModule : this.module;
     const promise = this.#compile(set, {
       label: `shade ${shade}, flags ${flags}`,
       layout: this.layout,
       vertex: {
         module,
-        entryPoint: morph ? 'vertex_morph' : 'vertex',
-        buffers: morph ? MORPH_BUFFERS : VERTEX_BUFFERS,
+        entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
+        buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
         constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
       },
       fragment: {
         module,
-        entryPoint: 'fragment',
+        entryPoint: more ? 'fragment_gore' : 'fragment',
         constants: {
           SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
           TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,

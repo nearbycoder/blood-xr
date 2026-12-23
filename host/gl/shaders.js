@@ -2,6 +2,7 @@
 // branches on what its material is. `programSource(key)` turns a key into source.
 import * as abi from '../abi.js';
 import { BEAM_VERTEX, SURFACE_IN, SURFACE_OUT, isSurface, surfaceSource } from './surfaces.js';
+import { GORE_FRAGMENT, GORE_VERTEX_MAIN, GORE_VERTEX_OUT } from './gore.js';
 
 /** The low three bits of a key hold `SHADE_*`, or this for the sky. */
 export const SHADE_SKY = 5;
@@ -15,7 +16,7 @@ export const KEY_BLEND = 64;
 export const KEY_DISSOLVE = 128;
 export const KEY_MULTIVIEW = 256;
 /** The rest of `SHADE_*`, for those past 7. */
-const KEY_SHADE_HIGH = 12288;
+const KEY_SHADE_HIGH = 0xf000;
 const HIGH_SHIFT = 12;
 export const shadeKey = (shade) => (shade & KEY_SHADE) | ((shade >> 3) << HIGH_SHIFT);
 export const shadeOf = (key) => (key & KEY_SHADE) | (((key & KEY_SHADE_HIGH) >> HIGH_SHIFT) << 3);
@@ -94,6 +95,9 @@ flat out highp float v_clock;
 #ifdef CUT
 out highp float v_past;
 #endif
+#ifdef GORE
+${GORE_VERTEX_OUT}
+#endif
 
 vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
@@ -159,6 +163,9 @@ void main() {
   v_uv = world.xz / m_params.x;
 #elif defined(NEEDS_UV)
   v_uv = a_uv;
+#endif
+#ifdef GORE
+${GORE_VERTEX_MAIN}
 #endif
 }`;
 
@@ -253,6 +260,10 @@ highp vec4 relief(highp vec3 p) {
 }
 #endif
 
+#ifdef GORE
+${GORE_FRAGMENT}
+#endif
+
 void main() {
   vec3 c = v_color.rgb;
   float alpha = v_color.a;
@@ -336,6 +347,18 @@ void main() {
     float swell = smoothstep(0.0, 0.15, since) * (1.0 - since) * (1.0 - since);
     c += m_emissive.rgb * vein * vein * (m_params.z / wide) * (0.35 + 1.5 * swell);
   }
+#elif SHADE == FLESH
+  c = flesh(n, v, v_uv, gl_FrontFacing);
+#elif SHADE == TILE
+  c = tiled(n, v, v_uv, dist);
+#elif SHADE == SPLASH
+  vec4 drop = splash(n, v, v_uv, dist);
+  c = drop.rgb;
+  alpha = drop.a;
+#elif SHADE == STEEL
+  c = steel(gl_FrontFacing ? n : -n, v, v_uv);
+#elif SHADE == BLOOD
+  c = blood(n, v);
 #elif SHADE == GLOW
   float facing = clamp(dot(n, v), 0.001, 1.0);
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
@@ -395,6 +418,7 @@ export function normalizeKey(key) {
 
 export function programSource(key) {
   const shade = shadeOf(key);
+  const gore = shade >= abi.SHADE_FLESH;
   const on = (bit) => (key & bit) !== 0;
   const multiview = on(KEY_MULTIVIEW);
   const head = ['#version 300 es'];
@@ -404,13 +428,16 @@ export function programSource(key) {
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
     `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`, `#define WET ${abi.SHADE_WET}`,
+    `#define FLESH ${abi.SHADE_FLESH}`, `#define TILE ${abi.SHADE_TILE}`, `#define SPLASH ${abi.SHADE_SPLASH}`,
+    `#define STEEL ${abi.SHADE_STEEL}`, `#define BLOOD ${abi.SHADE_BLOOD}`,
   ];
+  if (gore) defines.push('#define GORE');
   const surface = isSurface(abi, shade);
   if (surface) defines.push('#define SURFACE');
-  const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET;
+  const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || gore;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || gore) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_TUBE)) defines.push('#define TUBE');

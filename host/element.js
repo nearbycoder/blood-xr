@@ -264,6 +264,7 @@ export class BloodXR extends HTMLElement {
         renderer: this.#webgl ? 'webgl2' : this.getAttribute('renderer') ?? 'webgl2',
         font: this.getAttribute('font') ?? undefined,
         base: this.#base,
+        controls: { twoHands: this.getAttribute('fingers') === 'two' },
         onStart: () => !overtaken() && this.#showing(),
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),

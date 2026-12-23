@@ -63,6 +63,7 @@ const PARTS = {
   'live-panel-move': ['by a ray|by hand|a list'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song', 'in a headset|bare hands'],
+  viscera: ['classic round', 'in a headset'],
 };
 
 const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];
