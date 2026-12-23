@@ -32,6 +32,13 @@ const lines = eachMessage(async ({ type, message }) => {
     const answer = /^count/m.test(text) ? `Turn ${conversation.turns(id)}.` : await act(text, {
       tools: server, stopped, use: (name) => use(`mcp__blood-xr__${name}`),
       say: (t) => send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } }),
+      async write(name, text, half) {
+        send({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'w1', name: `mcp__blood-xr__${name}`, input: {} } } });
+        for (let i = 0; i < text.length * (half ? 0.7 : 1); i += 12) {
+          send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: text.slice(i, i + 12) } } });
+          await new Promise((done) => { setTimeout(done, 40); });
+        }
+      },
       async allowed() {
         send({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 't1', name: 'Bash', input: {} } } });
         use('Bash', { command: COMMAND }, 't1');

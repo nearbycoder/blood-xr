@@ -16,6 +16,10 @@ struct Modelled {
 /// The build that is going on. `sheet` counts meshes already in the world.
 struct Building { root: bxr.Entity, job: bxr.model.Job, sheet: u64 }
 
+/// A model shown while somebody is still writing its description. It is in no step of undo and in
+/// nothing that is saved. The request it was the beginning of takes it over, as if it had not been there.
+struct Draft { root: bxr.Entity, is_new: bool, before: str, look: Look }
+
 const MODEL_FIELDS: str = "name, position, rotation, scale, parts, looks, define, change, remove, detail, replace"
 
 fn Live.modelled(l: Live, e: bxr.Entity) -> Option<u64> {
@@ -38,26 +42,37 @@ fn read_source(text: str) -> std.json.Value {
 
 // ── The operation ──────────────────────────────────────────────────────────────────────────────
 
-fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
-    only(v, "model", ["name", "position", "rotation", "scale", "parts", "looks", "define", "change", "remove", "detail", "replace"])?
+fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step, drafting: bool = false) -> str fails { Fault } {
+    only(v, "model", ["name", "position", "rotation", "scale", "parts", "looks", "define", "change", "remove", "detail", "replace", "like"])?
     l.finish_models(mut w)
     let name = match v.get_view("name") { .Some(n) => new_name(n)?, .None => "" }
     if name.is_empty() { fail Fault { text: "model needs a \"name\", such as \"red roadster\". The same name again adds to that model." } }
     let has = v.get_view("parts") is .Some(_) || v.get_view("change") is .Some(_) || v.get_view("remove") is .Some(_) || v.get_view("looks") is .Some(_)
     let old = w.find(name)
-    let is_new = old is .None
+    let draft: Option<u64> = if old is .Some(e) { l.draft_of(e) } else { .None }
+    let is_new = match draft { .Some(d) => l.drafts[d].is_new, .None => old is .None }
     if old is .Some(e) { if l.modelled(e) is .None {
-        fail Fault { text: "\"$name\" is already the name of something that is not a model. Try \"${free_name(w, name)}\"." }
+        fail Fault { text: "\"$name\" is already the name of something that no model operation made here. If it was kept in the source, its description is in models.blood: change it there with source_write. For another thing try \"${free_name(w, name)}\"." }
     } }
-    if is_new && v.get_view("parts") is .None { fail Fault { text: "There is no model \"$name\" yet, so it needs \"parts\", such as {\"hull\": {\"box\": [1, 0.4, 2], \"at\": [0, 0.2, 0]}}.${l.model_names(w)}" } }
+    let like = null()
+    if v.get_view("like") is .Some(n) {
+        // One from a library outside the engine comes as its description.
+        let s = if n.is_object() { "" } else { words(n, "like")? }
+        like = if n.is_object() { n.to_owned() } else { bxr.model.whole_thing(s) ?? null() }
+        // Another model that stands here will do as well.
+        if like.is_null() { for m in l.models { if w.alive(m.standing.root) && w.name(m.standing.root) == s { like = read_source(m.source) } } }
+        if like.is_null() { fail Fault { text: "There is nothing to begin from called \"$s\". There are: ${std.text.join(bxr.model.whole_names(), ", ")}, and any model that is in the world by its name." } }
+    }
+    if is_new && v.get_view("parts") is .None && like.is_null() { fail Fault { text: "There is no model \"$name\" yet, so it needs \"parts\", such as {\"hull\": {\"box\": [1, 0.4, 2], \"at\": [0, 0.2, 0]}}.${l.model_names(w)}" } }
     let at = match v.get_view("position") {
         .Some(p) => vec3(p, "position")?
         .None => if is_new { fail Fault { text: "A new model needs a \"position\", [x, y, z] in metres: where its own [0, 0, 0] goes, which is on the floor under its middle." } } else { math.Vec3.ZERO }
     }
     if is_new && w.count() + 200 >= bxr.MAX_INSTANCES { fail Fault { text: "The world is full: ${w.count()} entities, and it draws at most ${bxr.MAX_INSTANCES}." } }
 
-    let before = if old is .Some(e) { l.models[l.modelled(e) ?? 0].source.clone() } else { "" }
+    let before = if draft is .Some(d) { l.drafts[d].before.clone() } else if old is .Some(e) { l.models[l.modelled(e) ?? 0].source.clone() } else { "" }
     let was = if v.get_view("replace") is .Some(b) && flag(b, "replace")? { null() } else { read_source(before) }
+    if !like.is_null() { was = like }
     let next = changed(was, v)?
     // A look at what it says, before anything in the world is touched.
     let plan = bxr.model.look_over(next)
@@ -74,7 +89,7 @@ fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
         l.models.push(Modelled { standing: bxr.model.Standing { root: e }, source: "", due: false, pieces: [] })
         e
     } }
-    let looked = look(w, root)
+    let looked = match draft { .Some(d) => l.drafts[d].look.clone(), .None => look(w, root) }
     let placed = try {
         if v.get_view("position") is .Some(_) { w.set_pos(root, at) }
         if v.get_view("rotation") is .Some(r) { w.set_rot(root, rotation(r, "rotation")?) }
@@ -82,14 +97,20 @@ fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
         ""
     } catch { Fault { text } => text }
     if !placed.is_empty() {
-        if is_new { l.forget_model(mut w, root); w.despawn(root) } else { let half = look(w, root); dress(mut w, root, half, looked) }
+        if is_new && draft is .None { l.forget_model(mut w, root); w.despawn(root) } else { let half = look(w, root); dress(mut w, root, half, looked) }
         fail Fault { text: placed }
     }
+    let after = next.encode()
+    if drafting {
+        if draft is .None { l.drafts.push(Draft { root, is_new, before, look: looked }) }
+        if l.models[l.modelled(root) ?? 0].source != after { l.describe_as(root, after) }
+        return l.building_reply(w, root)
+    }
+    if draft is .Some(d) { let _ = l.drafts.swap_remove(d) catch { std.NotFound { .. } => fail Fault { text: "" } } }
     if is_new { step.changes.push(Change.Spawned { e: root, look: look(w, root) }) }
     else if look_differs(looked, look(w, root)) { step.changes.push(Change.Edited { e: root, before: looked, after: look(w, root) }) }
-    let after = next.encode()
-    if after != before {
-        step.changes.push(Change.Model { e: root, before, after: after.clone() })
+    if after != before || draft is .Some(_) {
+        if after != before { step.changes.push(Change.Model { e: root, before, after: after.clone() }) }
         l.describe_as(root, after)
         l.told = plan.problems.clone()
     } else { l.told.clear() }
@@ -97,6 +118,40 @@ fn Live.model(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
 }
 
 fn look_differs(a: Look, b: Look) -> bool { a.pos != b.pos || a.rot != b.rot || a.scale != b.scale }
+
+fn Live.draft_of(l: Live, e: bxr.Entity) -> Option<u64> {
+    for i in 0..l.drafts.len() { if l.drafts[i].root == e { return .Some(i) } }
+    .None
+}
+
+/// `draft` is `model` for a description that is still being written, sent again with more of it as that
+/// comes. With "drop" it is taken away, because nothing came of it.
+fn Live.draft(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    if v.get_view("drop") is .Some(_) {
+        only(v, "draft", ["name", "drop"])?
+        if v.get_view("name") is .Some(n) { if w.find(words(n, "name")?) is .Some(e) { if l.draft_of(e) is .Some(d) { l.drop_draft(mut w, d) } } }
+        return "{\"ok\":true${if l.busy() { ",\"building\":true" } else { "" }}}"
+    }
+    let none = Step { label: "", changes: [] }
+    l.model(mut w, v, mut none, true)?
+}
+
+fn Live.drop_draft(mut l: Live, mut w: bxr.World, i: u64) {
+    let d = l.drafts.swap_remove(i) catch { std.NotFound { .. } => return }
+    if !w.alive(d.root) { return }
+    if d.is_new {
+        l.forget_model(mut w, d.root)
+        w.despawn(d.root)
+        for k in 0..l.owned.len() { if l.owned[k] == d.root { let _ = l.owned.remove(k) catch { std.NotFound { .. } => return }; return } }
+        return
+    }
+    let now = look(w, d.root)
+    dress(mut w, d.root, now, d.look)
+    l.describe_as(d.root, d.before)
+}
+
+/// Before anything goes back or forward in time.
+fn Live.drop_drafts(mut l: Live, mut w: bxr.World) { while l.drafts.len() > 0 { l.drop_draft(mut w, l.drafts.len() - 1) } }
 
 /// A description after an edit: parts and looks by name laid over what was there.
 fn changed(was: std.json.Value, v: std.json.Value) -> std.json.Value fails { Fault } {
@@ -106,7 +161,17 @@ fn changed(was: std.json.Value, v: std.json.Value) -> std.json.Value fails { Fau
         if r.as_str() is .Some(s) { names.push(s) } else { for i in 0..r.len() { if r.at_view(i) is .Some(s) { names.push(s.as_str() ?? "") } } }
         for n in names { parts = edit_part(parts, n, null(), true)? }
     }
-    if v.get_view("parts") is .Some(p) { parts = bxr.model.merged(parts, by_name(p)) }
+    if v.get_view("parts") is .Some(p) {
+        let given = by_name(p)
+        let .Object { keys, values } = given else { fail Fault { text: "\"parts\" is parts by name, such as {\"hull\": {\"box\": [1, 0.4, 2]}}." } }
+        for i in 0..keys.len() {
+            let shaped = false
+            for s in bxr.model.shape_names() { if values[i].get_view(s) is .Some(_) { shaped = true; break } }
+            // Only a look or a place for a part that is there: a change, whatever it was called.
+            let there = parts.get_view(keys[i]) is .Some(_) || bxr.model.panel_names(parts).contains(keys[i])
+            if values[i].is_object() && !shaped && there { parts = edit_part(parts, keys[i], values[i], false)? } else { parts = bxr.model.merged(parts, one_key(keys[i], values[i])) }
+        }
+    }
     if v.get_view("change") is .Some(c) {
         let .Object { keys, values } = c else { fail Fault { text: "\"change\" is parts by name with what is different about them, such as {\"spoiler\": {\"look\": \"black carbon\", \"at\": [0, 1.1, -2]}}." } }
         for i in 0..keys.len() { parts = edit_part(parts, keys[i], values[i], false)? }
@@ -145,6 +210,12 @@ fn by_name(v: std.json.Value) -> std.json.Value {
 
 /// Changes or removes one part. "wheels/left/tyre" goes into groups.
 fn edit_part(parts: std.json.Value, name: str, with_: std.json.Value, remove: bool) -> std.json.Value fails { Fault } {
+    if !parts.is_object() { fail Fault { text: "This model has no parts to change." } }
+    // A door that is only a cut in the hull is changed like any other part.
+    for p in bxr.model.panel_names(parts) { if name == p || name.starts_with("$p/") || name.starts_with("$p ") {
+        if remove && !name.starts_with("$p/") { return bxr.model.without_panel(parts, p) }
+        if parts.get_view(p) is .None && parts.get_view(name) is .None { return edit_part(bxr.model.merged(parts, read_source("{\"$p\":{\"parts\":{}}}")), name, with_, remove)? }
+    } }
     let .Object { keys, .. } = parts else { fail Fault { text: "This model has no parts to change." } }
     let key = ""
     let rest = ""
@@ -171,6 +242,9 @@ fn edit_part(parts: std.json.Value, name: str, with_: std.json.Value, remove: bo
         let base = had.clone()
         for s in bxr.model.shape_names() { if with_.get_view(s) is .Some(_) { for t in bxr.model.shape_names() { if t != s { base = bxr.model.merged(base, one_key(t, null())) } } } }
         now = bxr.model.merged(base, with_)
+        // Pieces given for a group join those it has.
+        let inner = bxr.model.part_of(base, "parts")
+        if inner.is_object() && with_.get_view("parts") is .Some(more) { now = bxr.model.merged(now, one_key("parts", bxr.model.merged(inner, by_name(more)))) }
     }
     bxr.model.merged(parts, one_key(key, now))
 }
@@ -315,6 +389,8 @@ fn Live.built_reply(l: Live, w: bxr.World, root: bxr.Entity) -> str {
 fn put_model(mut o: std.json.Writer, w: bxr.World, s: bxr.model.Standing) {
     put_vec3(mut o, "position", w.pos(s.root))
     let k = w.scale(s.root)
+    if w.rot(s.root).dot(math.Quat.IDENTITY).abs() < 0.9999999 { put_vec3(mut o, "rotation", degrees(w.rot(s.root))) }
+    if k != math.Vec3.ONE { put_vec3(mut o, "scale", k) }
     put_vec3(mut o, "size", s.high.sub(s.low).mul(k))
     if s.low.y * k.y > 0.03 || s.low.y * k.y < -0.03 { put_field(mut o, "lowest_point", s.low.y * k.y) }
     o.field<Vec<str>>("parts", s.parts.clone())
@@ -396,6 +472,9 @@ fn Live.set_part(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Ste
     let new_look = null()
     if looks {
         let now = match had.get_view("look") { .Some(s) => s.as_str() ?? "", .None => "" }
+        if now.is_empty() { for p in bxr.model.panel_names(bxr.model.part_of(source, "parts")) { if part == p || part.starts_with("$p ") {
+            now = bxr.model.panel_look(bxr.model.part_of(source, "parts"), p).as_str() ?? ""
+        } } }
         let name = "${part} look"
         let stated = bxr.model.part_of(bxr.model.part_of(source, "looks"), now)
         let base = if stated.is_object() { stated } else { one_key("stuff", read_source(std.json.encode<str>(if stated.is_str() { stated.as_str() ?? "" } else if now.is_empty() { "plastic" } else { now }))) }

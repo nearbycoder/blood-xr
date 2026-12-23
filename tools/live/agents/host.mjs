@@ -13,6 +13,7 @@ import { HOSTED_INSTRUCTIONS, ToolFault, createTools, fromWorld } from '../tools
 import { APPS, inspect } from './apps.mjs';
 import { ClaudeAgent, approveTool } from './claude.mjs';
 import { Door } from './door.mjs';
+import { Growing } from './growing.mjs';
 import { Journal } from './journal.mjs';
 import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
@@ -36,6 +37,8 @@ export class Host extends EventEmitter {
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
   #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false; #web = new Set(); #words = '';
   #home; #journal = null; #steps = new Map(); #remark = ''; #lost = false;
+  // What it is writing goes to the page of whoever asked for it.
+  #growing = new Growing((request) => this.#bridge.ask(this.#speaker ?? this.#bridge.choose()[0], 'command', { request: this.#bridge.library?.expand(request) ?? request }));
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
@@ -51,6 +54,7 @@ export class Host extends EventEmitter {
     this.#context = new Context(bridge);
     this.#tools = createTools(bridge, {
       ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
+      before: () => this.#growing.settle(),
       web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to) },
       watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
     });
@@ -330,6 +334,7 @@ export class Host extends EventEmitter {
       return this.#one(m, true);
     } finally {
       this.#now = null;
+      await this.#growing.end();
       this.#send(true);
       for (const key of [...this.#steps.keys()]) this.#stepped(key, { stopped: true });
     }
@@ -369,6 +374,7 @@ export class Host extends EventEmitter {
     this.#agent = new app.agent({
       app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p),
       step: (key, tool, input) => this.#step(key, tool, input), stepped: (key, result) => this.#stepped(key, result), using: (u) => this.#uses(u),
+      writing: ({ tool, id, more, ended }) => { if (tool) this.#growing.begin(tool, id); else if (more) this.#growing.more(more); else if (ended) this.#growing.ended(ended); },
     });
     const before = this.#session(app.id);
     this.#lost ||= !before && !!this.#sessions()[app.id]?.[this.#bridge.root];
