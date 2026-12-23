@@ -1,0 +1,180 @@
+/// Getting around: turning, walking, pulling the world past, and teleporting. Everything here
+/// changes the [`Rig`] and nothing else.
+namespace bxr.interact
+
+/// Turns the player with a stick pushed sideways.
+@derive(Copy)
+pub struct Turn {
+    /// Radians per snap. 0 turns smoothly instead.
+    pub snap: f32 = 0.5235988
+    /// Radians per second when turning smoothly.
+    pub speed: f32 = 1.6
+    priv ready: bool = true
+}
+
+pub const TURN_45: f32 = 0.7853982
+
+/// Turns about the head, given in world space, and returns how far. Pushing right turns right,
+/// which is a negative angle.
+pub fn Turn.step(mut t: Turn, mut rig: Rig, stick_x: f32, head: math.Vec3, dt: f32) -> f32 {
+    let push = stick_x.abs()
+    let angle: f32 = 0.0
+    if t.snap <= 0.0 {
+        angle = -past_slack(stick_x) * t.speed * dt
+    } else if t.ready && push > 0.7 {
+        t.ready = false
+        angle = -std.f32.copysign(t.snap, stick_x)
+    } else if push < 0.4 {
+        t.ready = true
+    }
+    if angle != 0.0 { rig.turn_about(head, angle) }
+    angle
+}
+
+/// Walks the player relative to where they look.
+@derive(Copy)
+pub struct Walk {
+    /// Metres per second at full push. Slow is comfortable.
+    pub speed: f32 = 1.8
+    priv vel: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Moves along the floor. `head` is in world space. Returns the speed as a share of full speed.
+pub fn Walk.step(mut k: Walk, mut rig: Rig, stick: math.Vec2, head: bxr.input.Pose, dt: f32) -> f32 {
+    let push = stick.length()
+    let amount = if push > 0.0 { std.f32.min(past_slack(push), 1.0) / push } else { 0.0 }
+    let want = math.Quat.from_rotation_y(heading(head))
+        .mul_vec3(math.Vec3.new(stick.x, 0.0, -stick.y)).scale(amount * k.speed)
+    // Long ramps make people sick, so this one is only long enough to hide a step.
+    k.vel = k.vel.lerp(want, 1.0 - std.f32.exp(-dt / 0.05))
+    if want == math.Vec3.ZERO && k.vel.length_sq() < 0.0001 { k.vel = math.Vec3.ZERO }
+    rig.pos = rig.pos.add(k.vel.scale(dt))
+    if k.speed > 0.0 { k.vel.length() / k.speed } else { 0.0 }
+}
+
+/// Removes the stick's dead zone and rescales the rest to start from 0.
+priv fn past_slack(v: f32) -> f32 { std.f32.copysign(std.f32.max(v.abs() - 0.15, 0.0) / 0.85, v) }
+
+/// Moves the player by gripping the world: what a hand takes hold of stays under it. Two hands
+/// also turn the world.
+@derive(Copy)
+pub struct WorldGrab {
+    /// Lets the player pull themselves up and down as well.
+    pub lift: bool = false
+    pub turn: bool = true
+    priv anchor: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    priv holding: [bool; 2] = [false; 2]
+}
+
+pub fn WorldGrab.active(g: WorldGrab) -> bool { g.holding[0] || g.holding[1] }
+
+/// `hands` are where each hand is in the room, before the rig. A muted hand can't take hold.
+pub fn WorldGrab.step(mut g: WorldGrab, mut rig: Rig, actors: [Actor; 2], hands: [math.Vec3; 2], mute: [bool; 2]) {
+    let changed = false
+    for h in 0..2u64 {
+        let a = actors[h]
+        let hold = a.active && (if g.holding[h] { a.grab.held } else { a.grab.down && !mute[h] })
+        if hold != g.holding[h] { changed = true }
+        g.holding[h] = hold
+    }
+    if !g.active() { return }
+    if changed {
+        for h in 0..2u64 { g.anchor[h] = rig.point_to_world(hands[h]) }
+        return
+    }
+    let height = rig.pos.y
+    let one: u64 = if g.holding[0] { 0 } else { 1 }
+    let at = g.anchor[one]
+    let from = hands[one]
+    if g.holding[0] && g.holding[1] {
+        at = g.anchor[0].lerp(g.anchor[1], 0.5)
+        from = hands[0].lerp(hands[1], 0.5)
+        let there = level(g.anchor[1].sub(g.anchor[0]))
+        let here = level(hands[1].sub(hands[0]))
+        // Hands almost touching, or one above the other, give no steady direction.
+        if g.turn && there.length() > 0.1 && here.length() > 0.1 {
+            rig.yaw = wrap_angle(heading_of(there) - heading_of(here))
+        }
+    }
+    rig.pos = at.sub(rig.rot().mul_vec3(from))
+    if !g.lift { rig.pos = math.Vec3.new(rig.pos.x, height, rig.pos.z) }
+}
+
+priv fn level(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x, 0.0, v.z) }
+
+/// How the left stick moves the player.
+@derive(Copy, Eq)
+pub enum Travel { Teleport, Walk, Stay }
+
+/// All of it together, with the usual layout. Teleporting: either stick, forward to aim and
+/// sideways to turn. Walking: left stick to walk, right stick to turn.
+pub struct Locomotion {
+    pub travel: Travel = .Teleport
+    pub teleport: Teleport
+    pub turn: Turn = Turn {}
+    pub walk: Walk = Walk {}
+    pub world_grab: WorldGrab = WorldGrab {}
+    /// Off by default: it needs a grab button that nothing else wants.
+    pub grab_world: bool = false
+    /// A muted hand's stick and buttons are ignored.
+    pub mute: [bool; 2] = [false; 2]
+    /// How much to darken the edges of the view for comfort, 0 to 1. It rises while the view
+    /// slides or turns smoothly and stays 0 for snaps and teleports.
+    pub vignette: f32 = 0.0
+}
+
+/// What moving did this frame.
+@derive(Copy)
+pub struct Moved {
+    /// The view leapt. Tell `Grabber.jumped` and `Poke.jumped`.
+    pub jumped: bool
+    pub turned: f32
+    pub landed: Option<math.Vec3>
+}
+
+pub fn Locomotion.new(mut w: bxr.World, look: Look) -> Locomotion {
+    Locomotion { teleport: Teleport.new(mut w, look) }
+}
+
+/// Moves the rig. `actors` and `head` are in world space, as `rig` stood when they were read.
+pub fn Locomotion.update(
+    mut l: Locomotion, mut w: bxr.World, mut rig: Rig, actors: [Actor; 2], head: bxr.input.Pose, dt: f32,
+) -> Moved {
+    let out = Moved { jumped: false, turned: 0.0, landed: .None }
+    let room_head = rig.to_room(head)
+    let hands = [rig.point_to_room(actors[0].pinch), rig.point_to_room(actors[1].pinch)]
+    let slide: f32 = 0.0
+    let busy = false
+    if l.travel == .Teleport {
+        out.landed = l.teleport.update(mut w, mut rig, actors, l.mute, head, dt)
+        busy = !(l.teleport.aiming() is .None) || !(out.landed is .None)
+    }
+    let x: f32 = 0.0
+    for h in 0..2u64 {
+        let s = actors[h].stick
+        let walks = l.travel == .Walk && h == 0
+        if l.mute[h] || walks || s.x.abs() < s.y.abs() { continue }
+        if s.x.abs() > x.abs() { x = s.x }
+    }
+    if busy {
+        // The stick is turning the marker. It must come back before it can turn the player.
+        l.turn.ready = false
+    } else {
+        out.turned = l.turn.step(mut rig, x, head.pos, dt)
+        if l.turn.snap > 0.0 && out.turned != 0.0 {
+            l.teleport.cues.play(mut w, .Turn, if actors[1].stick.x.abs() >= actors[0].stick.x.abs() { 1 } else { 0 }, head.pos)
+        } else if dt > 0.0 && l.turn.speed > 0.0 {
+            slide = out.turned.abs() / (dt * l.turn.speed)
+        }
+    }
+    if l.travel == .Walk {
+        let stick = if l.mute[0] { math.Vec2.ZERO } else { actors[0].stick }
+        slide = std.f32.max(slide, l.walk.step(mut rig, stick, rig.to_world(room_head), dt))
+    }
+    if l.grab_world && !busy { l.world_grab.step(mut rig, actors, hands, l.mute) }
+    // Closes quickly and opens slowly.
+    let rate: f32 = if slide > l.vignette { 0.08 } else { 0.3 }
+    l.vignette = std.f32.clamp(l.vignette + (slide - l.vignette) * (1.0 - std.f32.exp(-dt / rate)), 0.0, 1.0)
+    out.jumped = !(out.landed is .None) || (l.turn.snap > 0.0 && out.turned != 0.0)
+    out
+}
