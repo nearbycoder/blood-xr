@@ -60,7 +60,7 @@ function buildAll() {
 const PARTS = {
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
   xr: ['refresh rate measured|allocates nothing'],
-  slicer: ['whole song'],
+  slicer: ['whole song', 'in a headset|bare hands'],
 };
 
 const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];
