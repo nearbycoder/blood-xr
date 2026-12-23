@@ -12,39 +12,28 @@
 const BUSY = ['starting', 'working', 'waiting'];
 
 class Agent extends EventTarget {
-  #socket = null; #live = null; #asked = null; #remark = ''; #last = '';
+  #live = null; #asked = null; #remark = ''; #last = '';
   state = { state: 'off', agent: null, name: null, queued: 0, choices: [] };
   /** Open requests by id, oldest first. The person sees one at a time. */
   requests = new Map();
 
-  /** Listens on the page's one socket to the live server. */
-  attach(socket) {
-    this.#drop();
-    this.#socket = socket;
-    socket.addEventListener('message', (e) => {
-      if (socket !== this.#socket) return;
-      const m = JSON.parse(e.data);
-      const kind = /^agent_(state|progress|request|resolved)$/.exec(m.type)?.[1];
+  /** Joins `app.live`, and listens to what the server tells it that it doesn't know itself. */
+  join(live) {
+    this.#live = live;
+    live.addEventListener('message', ({ detail: { type, ...detail } }) => {
+      const kind = /^agent_(state|progress|request|resolved)$/.exec(type)?.[1];
       if (!kind) return;
-      const { type, ...detail } = m;
       this.#take(kind, detail);
       this.dispatchEvent(new CustomEvent(kind, { detail }));
     });
     // The server takes the loss of the page the person spoke on as a refusal. This page forgets.
-    socket.addEventListener('close', () => { if (socket === this.#socket) this.#drop(); });
-  }
-
-  /** Joins the client of the running experience: `app.live`. */
-  join(live) {
-    if (live === this.#live) return;
-    this.#live = live;
+    live.addEventListener('lost', () => this.#drop());
     live.addEventListener('choose', (e) => { if (e.detail.id) this.choose(e.detail.id); });
     live.addEventListener('stop', () => this.stop());
     live.addEventListener('decision', ({ detail }) => {
       if (detail.id !== this.#asked) return;
       this.#asked = null;
       this.requests.delete(detail.id);
-      if (this.#socket?.readyState !== 1) return this.#drop();
       this.answer(detail.id, detail.allow);
       // Not from within the event: the client is still putting this question away.
       queueMicrotask(() => this.#ask());
@@ -103,7 +92,7 @@ class Agent extends EventTarget {
     if (this.#asked !== null) { this.#asked = null; this.#live?.ask(null); }
   }
 
-  #send(message) { if (this.#socket?.readyState === 1) this.#socket.send(JSON.stringify({ type: 'agent', ...message })); }
+  #send(message) { this.#live?.send({ type: 'agent', ...message }); }
   choose(agent) { this.#send({ do: 'choose', agent }); }
   stop() { this.#send({ do: 'stop' }); }
   /** A new conversation with the same agent. */
@@ -113,17 +102,5 @@ class Agent extends EventTarget {
 
 export const agent = new Agent();
 
-// client.js opens the socket and keeps it to itself. This file is loaded first, so it can watch for
-// that one address being opened. When client.js hands on what it doesn't know, this can go.
-const Real = globalThis.WebSocket;
-globalThis.WebSocket = class extends Real {
-  constructor(url, protocols) {
-    super(url, protocols);
-    if (!String(url).endsWith('/live/socket')) return;
-    agent.attach(this);
-    // The client that opened it is only now being given to its app.
-    const find = () => [...document.querySelectorAll('blood-xr')].map((e) => e.app).concat(globalThis.app).find((a) => a?.live)?.live;
-    const look = () => { const live = find(); if (live) agent.join(live); else if (this.readyState < 2) setTimeout(look, 100); };
-    look();
-  }
-};
+// The server puts this file in the page ahead of the experience, so it is here to be told.
+addEventListener('bxr-live', (e) => agent.join(e.detail));

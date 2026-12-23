@@ -142,11 +142,9 @@ test('in a headset: allow and refuse on the panel, and closing it or going away 
     const { agent } = await import('/host/live/agent.js');
     const sent = [];
     agent.answer = (id, allow) => sent.push([id, allow]);
-    const m = (id) => new MessageEvent('message', { data: JSON.stringify({ type: 'agent_request', id, name: 'Codex', what: 'command', title: 'Run a command', text: id, details: '', seconds: 9 }) });
-    const socket = Object.assign(new EventTarget(), { readyState: 1 });
-    agent.attach(socket);
-    socket.dispatchEvent(m('a'));
-    socket.dispatchEvent(m('b'));
+    const m = (id) => new CustomEvent('message', { detail: { type: 'agent_request', id, name: 'Codex', what: 'command', title: 'Run a command', text: id, details: '', seconds: 9 } });
+    app.live.dispatchEvent(m('a'));
+    app.live.dispatchEvent(m('b'));
     const first = app.live.state.ask.text;
     app.live.decide(false);
     await new Promise((r) => { setTimeout(r, 10); });
