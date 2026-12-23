@@ -251,7 +251,9 @@ has to do anything for it. `engine/menu` is an experience of its own that `host/
 world's, with the room's poses, so the world's buffers, materials and limits are untouched. The renderers
 draw it last, as an overlay in the nearest 2% of the depth range, so that no wall hides it.
 
-- **Opening it.** Turn the inside of the left wrist, or the back of the hand that holds the left
+- **Opening it.** Press ☰ on the left controller, and again to close it. It is `BTN_MENU`, which the menu
+  takes before a world sees it. Not every browser reports that button, and bare hands have none, so there
+  are two more ways. Turn the inside of the left wrist, or the back of the hand that holds the left
   controller, to your face. A drop of blood comes out. Touch it, or point at it and press. It stays
   away from a hand that moves fast or while anything is pressed. Holding the left stick in for 0.6 s
   opens it too. B and Y go back a page, then close it.
