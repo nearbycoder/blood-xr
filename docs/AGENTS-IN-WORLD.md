@@ -90,15 +90,33 @@ On an Apple M5 Max with headless Chrome on the same machine, `demos/hello` went 
 
 ## Talking
 
-Hold **Y** in the headset, or hold the button on the page. You hear a rising beep when it starts to listen and a falling one when it stops. It never listens at any other time. Typing on the page always works.
+Every experience has a panel for this in the headset, and a small console on its page.
+
+| | Controllers | Hands |
+| --- | --- | --- |
+| Talk | Hold **Y** | Turn a palm to your face, and hold **Hold to talk** on the small panel beside it |
+| Open the panel | Tap **Y** | Press **Open** on the small panel |
+
+Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Yellow corners mark what "this" means. It stands to the left of what you look at and follows when you turn away.
+
+You hear a rising beep when it starts to listen and a falling one when it stops. It never listens at any other time. Typing on the page always works.
 
 - **Allow the microphone once on the page before you enter VR.** The browser's question can't be answered from inside.
 - **Speech may leave your device.** Many browsers send the sound to their maker to turn it into text. Where the browser can do it on the device, that is used.
 - Answers are read aloud in the headset. The page shows them too.
-- Speech recognition depends on the browser. Meta added it to Quest Browser in version 158. Without it, the page says so and you can type.
-- Hands have no Y button. An experience can put a button in the world and call `app.live.talk(true)` and `app.live.talk(false)`.
+- Speech recognition depends on the browser. Meta added it to Quest Browser in version 158. Without it, the panel says so and offers buttons instead: bigger, smaller, take it away, yes, no, and the experience's own verbs. On the page you can type.
 
-`app.live` is an `EventTarget` with everything an in-world panel needs. See `host/live/index.js`.
+The panel has a world and an instance of its own, so it stays out of the way:
+
+- The agent doesn't find it, and it is left out of snapshots, undo and the agent's screenshots. `frame_stats` counts it apart, as `panel`.
+- A hand on the panel is hidden from the experience until it leaves. A hand that already holds something isn't taken.
+- It outlives new code. When an experience keeps stopping, its last picture stays and you can still ask for a fix.
+- It uses the last 6 of the 64 materials. An experience with more than 58 has no panel.
+- A thing nearer than the panel hides it, as it would anything else.
+
+It has been tried in an emulated headset only. Closed, it adds about 1.4 µs to a frame, and open about 14 µs, measured in Node on an Apple M5 Max without drawing. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
+
+`app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
 
 ## Give your experience its own verbs
 
@@ -129,7 +147,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 ## Publishing
 
-`node tools/live/publish.mjs hello` builds without the live-editing exports: 89 KB instead of 566 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that.
+`node tools/live/publish.mjs hello` builds without the live-editing exports: 89 KB instead of 742 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that.
 
 ## Security
 

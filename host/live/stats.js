@@ -22,10 +22,11 @@ export class Stats {
     if (this.#count < FRAMES) this.#count++;
   }
 
-  read(app) {
+  /** `panel` is the companion panel, if there is one; what it draws is counted apart. */
+  read(app, panel) {
     const { out } = app.x;
     const drawn = {
-      draws: out[abi.OUT_DRAWS], instances: out[abi.OUT_INSTANCES], triangles: out[abi.OUT_TRIANGLES],
+      ...(panel?.shown ? { ...panel.own, panel: { ...panel.added } } : { draws: out[abi.OUT_DRAWS], instances: out[abi.OUT_INSTANCES] }), triangles: out[abi.OUT_TRIANGLES],
       entities: out[abi.OUT_ENTITIES], culled: out[abi.OUT_CULLED],
     };
     if (!this.#count) return { frames: 0, ...drawn };
