@@ -69,7 +69,7 @@ On an Apple M5 Max in Chrome, with an emulated headset, from asking to the first
 
 | | |
 |---|---|
-| A new, empty world | about 50 ms |
-| One with 1,000 added things (180,000 letters) | about 75 ms |
+| A new, empty world | 45 to 100 ms |
+| One with 1,000 added things (180,000 letters) | 65 to 75 ms |
 
 Neither has been measured in a real headset.
