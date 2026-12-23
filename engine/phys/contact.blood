@@ -1,0 +1,176 @@
+/// Turns pairs into contact points each step, reusing last step's points where bodies haven't moved
+/// against each other and looking ahead for fast ones.
+namespace bxr.phys
+
+/// Contacts exist from this far apart, in metres, so a body meets a surface instead of sinking in.
+const SKIN: f32 = 0.01
+/// Closer than this counts as touching.
+const TOUCH: f32 = 0.001
+
+/// Refreshes every contact that has a moving body, and wakes sleepers that are about to be hit.
+fn update_contacts(mut p: Physics) {
+    p.waking.clear()
+    for c in 0..p.pairs.contacts.len() {
+        let a = p.pairs.contacts[c].a
+        let b = p.pairs.contacts[c].b
+        let ia = a.to_u64()
+        let ib = b.to_u64()
+        if !p.awake[ia] && !p.awake[ib] { continue }
+        let was = p.pairs.contacts[c].touching
+        refresh(mut p, c)
+        let near: f32 = std.f32.INFINITY
+        for k in 0..p.pairs.contacts[c].count { near = std.f32.min(near, p.pairs.contacts[c].sep[k]) }
+        if was && near > 3.0 * TOUCH { p.pairs.contacts[c].touching = false }
+        let sleeper = if p.class[ia] == LOOSE && !p.awake[ia] { a }
+            else if p.class[ib] == LOOSE && !p.awake[ib] { b }
+            else { continue }
+        // A hand leaving matters as much as one arriving: what it held up has to fall.
+        // Lying close by without pressing doesn't count, or two neighbours would take turns.
+        let speed = closing(p, c)
+        if was || (speed > REST_SPEED && near - speed * STEP < TOUCH) { p.waking.push(sleeper) }
+    }
+    for i in 0..p.waking.len() {
+        let slot = p.waking[i]
+        wake_slot(mut p, slot)
+    }
+}
+
+/// How fast the bodies of a contact approach at its first point.
+priv fn closing(p: Physics, c: u64) -> f32 {
+    let k = p.pairs.contacts[c]
+    if k.count == 0 { return 0.0 }
+    let a = k.a.to_u64()
+    let b = k.b.to_u64()
+    let ra = out_of(p.basis[a], k.on_a[0])
+    let rb = out_of(p.basis[b], k.on_b[0])
+    let va = p.vel[a].add(p.spin[a].cross(ra))
+    let vb = p.vel[b].add(p.spin[b].cross(rb))
+    va.sub(vb).dot(k.normal)
+}
+
+priv fn refresh(mut p: Physics, c: u64) {
+    let a = p.pairs.contacts[c].a.to_u64()
+    let b = p.pairs.contacts[c].b.to_u64()
+    let ra = p.basis[a]
+    let rb = p.basis[b]
+    let d = p.pos[b].sub(p.pos[a])
+
+    let in_hand = (p.class[a] == HAND && p.goal[b].strength > 0.0) || (p.class[b] == HAND && p.goal[a].strength > 0.0)
+    if in_hand || p.pairs.contacts[c].muted {
+        let m = Manifold {}
+        if !in_hand { collide(p.solid[a], ra, p.solid[b], rb, d, SKIN, mut m) }
+        if in_hand || m.gap < TOUCH {
+            p.pairs.contacts[c].muted = true
+            p.pairs.contacts[c].count = 0
+            p.pairs.contacts[c].settled = false
+            return
+        }
+        p.pairs.contacts[c].muted = false
+    }
+
+    let flow = p.vel[b].sub(p.vel[a])
+    let go = flow.length() * STEP
+    let rel_pos = into(ra, d)
+    let rel_rot = p.rot[a].conjugate().mul(p.rot[b])
+    if p.pairs.contacts[c].settled
+        && rel_pos.distance_sq(p.pairs.contacts[c].rel_pos) < 2.5e-7
+        && rel_rot.dot(p.pairs.contacts[c].rel_rot).abs() > 1.0 - 2.0e-6 {
+        if p.pairs.contacts[c].count > 0 {
+            measure(mut p.pairs.contacts[c], ra, rb, d)
+            return
+        }
+        if p.pairs.contacts[c].sep[0] > SKIN + go + 0.002 { return }
+    }
+
+    let m = Manifold {}
+    // A plane has no size of its own.
+    let small = if p.solid[a].kind == PLANE { p.solid[b].core } else { std.f32.min(p.solid[a].core, p.solid[b].core) }
+    let shift = math.Vec3.ZERO
+    let fast = go > SKIN && go > 0.25 * small
+    if fast {
+        let t = time_of_impact(p.solid[a], ra, p.solid[b], rb, d, flow, mut m)
+        if t < 0.0 { collide(p.solid[a], ra, p.solid[b], rb, d, SKIN, mut m) } else { shift = flow.scale(t) }
+    } else {
+        collide(p.solid[a], ra, p.solid[b], rb, d, SKIN + go, mut m)
+    }
+    adopt(mut p.pairs.contacts[c], m, ra, rb, d.add(shift), small)
+    p.pairs.contacts[c].settled = !fast
+    p.pairs.contacts[c].rel_pos = rel_pos
+    p.pairs.contacts[c].rel_rot = rel_rot
+    if fast { measure(mut p.pairs.contacts[c], ra, rb, d) }
+}
+
+/// Recomputes separations from the surface points for the bodies' present poses.
+priv fn measure(mut k: Contact, ra: math.Mat3, rb: math.Mat3, d: math.Vec3) {
+    let n = out_of(ra, k.normal_in_a)
+    k.normal = n
+    for i in 0..k.count {
+        k.sep[i] = d.add(out_of(rb, k.on_b[i])).sub(out_of(ra, k.on_a[i])).dot(n)
+    }
+}
+
+/// Stores new points, handing each the impulse of the old point it replaces.
+priv fn adopt(mut k: Contact, m: Manifold, ra: math.Mat3, rb: math.Mat3, d: math.Vec3, small: f32) {
+    let old = k.on_a
+    let push = k.push
+    let had = k.count
+    let reach = std.f32.max(0.01, 0.25 * small)
+    let taken: u64 = 0
+    k.normal = m.normal
+    k.normal_in_a = into(ra, m.normal)
+    k.count = m.count
+    if m.count == 0 {
+        k.sep[0] = m.gap
+        k.drag = math.Vec3.ZERO
+        k.twist = 0.0
+        return
+    }
+    for i in 0..m.count {
+        let half = m.normal.scale(m.sep[i] * 0.5)
+        let on = into(ra, m.at[i].sub(half))
+        k.on_a[i] = on
+        k.on_b[i] = into(rb, m.at[i].add(half).sub(d))
+        k.sep[i] = m.sep[i]
+        k.push[i] = 0.0
+        let best = reach * reach
+        let from: u64 = 4
+        for j in 0..had {
+            if (taken >> j) & 1 == 1 { continue }
+            let l = old[j].distance_sq(on)
+            if l < best { best = l; from = j }
+        }
+        if from < 4 {
+            taken = taken | (1u64 << from)
+            k.push[i] = push[from]
+        }
+    }
+    if taken == 0 {
+        k.drag = math.Vec3.ZERO
+        k.twist = 0.0
+    }
+}
+
+/// When, within this step, B moving by `flow` first meets A, or -1. Leaves the contact points of that
+/// moment in `m`. Turning is ignored: it is small over one step.
+///
+/// While a gap along some direction exists the shapes can't meet before motion closes it, so
+/// stepping by that time never passes through anything.
+priv fn time_of_impact(
+    a: Solid, ra: math.Mat3, b: Solid, rb: math.Mat3, d: math.Vec3, flow: math.Vec3, mut m: Manifold,
+) -> f32 {
+    let t: f32 = 0.0
+    for _ in 0..12u64 {
+        collide(a, ra, b, rb, d.add(flow.scale(t)), SKIN, mut m)
+        if m.gap < TOUCH {
+            if m.count > 0 { return t }
+            // Corners passing each other: the axis tested says nothing, so creep forward.
+            t += STEP * 0.1
+        } else {
+            let speed = -flow.dot(m.normal)
+            if speed < 1.0e-4 { return -1.0 }
+            t += (m.gap - 0.5 * TOUCH) / speed
+        }
+        if t > STEP { return -1.0 }
+    }
+    -1.0
+}

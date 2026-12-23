@@ -1,0 +1,574 @@
+/// Contact manifolds between two shapes. Everything is relative to the first body's centre: `d` is
+/// the second body's centre and points are midway between the two surfaces.
+namespace bxr.phys
+
+struct Manifold {
+    /// Points from the first body to the second.
+    normal: math.Vec3 = math.Vec3.Y
+    /// Distance between the shapes along `normal`, negative when they overlap. Set even when they are
+    /// too far apart to have points.
+    gap: f32 = 0.0
+    count: u64 = 0
+    at: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    sep: [f32; 4] = [0.0; 4]
+}
+
+@inline
+priv fn Manifold.push(mut m: Manifold, at: math.Vec3, sep: f32) {
+    if m.count == 4 { return }
+    m.at[m.count] = at
+    m.sep[m.count] = sep
+    m.count += 1
+}
+
+@inline
+priv fn Manifold.one(mut m: Manifold, normal: math.Vec3, at: math.Vec3, sep: f32, margin: f32) {
+    m.normal = normal
+    m.gap = sep
+    if sep < margin { m.push(at, sep) }
+}
+
+/// `R^T * v`: a world vector seen from a body.
+@inline
+fn into(r: math.Mat3, v: math.Vec3) -> math.Vec3 {
+    math.Vec3 { x: r.x_axis.dot(v), y: r.y_axis.dot(v), z: r.z_axis.dot(v) }
+}
+
+@inline
+fn out_of(r: math.Mat3, v: math.Vec3) -> math.Vec3 {
+    math.Vec3 {
+        x: r.x_axis.x * v.x + r.y_axis.x * v.y + r.z_axis.x * v.z
+        y: r.x_axis.y * v.x + r.y_axis.y * v.y + r.z_axis.y * v.z
+        z: r.x_axis.z * v.x + r.y_axis.z * v.y + r.z_axis.z * v.z
+    }
+}
+
+@inline
+priv fn low(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+priv fn high(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+priv fn bound(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline
+priv fn sign_of(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+/// Fills `m` with up to four points closer than `margin`. `a.kind <= b.kind`.
+fn collide(
+    a: Solid, ra: math.Mat3, b: Solid, rb: math.Mat3, d: math.Vec3, margin: f32, mut m: Manifold,
+) {
+    m.count = 0
+    if a.kind == BOX {
+        if b.kind == BOX { return box_box(a.half, ra, b.half, rb, d, margin, mut m) }
+        if b.kind == SPHERE { return box_sphere(a.half, ra, b.radius, d, margin, mut m) }
+        return box_capsule(a.half, ra, b, rb, d, margin, mut m)
+    }
+    if a.kind == PLANE {
+        if b.kind == BOX { return plane_box(ra.y_axis, b.half, rb, d, margin, mut m) }
+        if b.kind == SPHERE {
+            let n = ra.y_axis
+            let sep = d.dot(n) - b.radius
+            return m.one(n, d.sub(n.scale(b.radius + sep * 0.5)), sep, margin)
+        }
+        return plane_capsule(ra.y_axis, b, rb, d, margin, mut m)
+    }
+    if a.kind == SPHERE || (a.kind == CAPSULE && b.kind == SPHERE) {
+        // A capsule meets a sphere at the nearest point of its core line.
+        let core = ra.y_axis.scale(bound(d.dot(ra.y_axis), -a.half.y, a.half.y))
+        return balls(core, a.radius, d, b.radius, margin, mut m)
+    }
+    capsule_capsule(a, ra, b, rb, d, margin, mut m)
+}
+
+@inline
+priv fn balls(ca: math.Vec3, ra: f32, cb: math.Vec3, rb: f32, margin: f32, mut m: Manifold) {
+    let v = cb.sub(ca)
+    let dist = v.length()
+    let n = if dist > 1.0e-6 { v.scale(1.0 / dist) } else { math.Vec3.Y }
+    let sep = dist - ra - rb
+    m.one(n, ca.add(n.scale(ra + sep * 0.5)), sep, margin)
+}
+
+// ── Planes ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn plane_box(n: math.Vec3, h: math.Vec3, r: math.Mat3, d: math.Vec3, margin: f32, mut m: Manifold) {
+    m.normal = n
+    let along = into(r, n)
+    let ext = math.Vec3.new(along.x.abs() * h.x, along.y.abs() * h.y, along.z.abs() * h.z)
+    let center = d.dot(n)
+    m.gap = center - ext.x - ext.y - ext.z
+    if m.gap >= margin { return }
+    // The four corners of the face turned most toward the plane.
+    let face = r.x_axis.scale(-sign_of(along.x) * h.x)
+    let u = r.y_axis.scale(h.y)
+    let v = r.z_axis.scale(h.z)
+    if along.y.abs() > along.x.abs() && along.y.abs() >= along.z.abs() {
+        face = r.y_axis.scale(-sign_of(along.y) * h.y)
+        u = r.x_axis.scale(h.x)
+    } else if along.z.abs() > along.x.abs() {
+        face = r.z_axis.scale(-sign_of(along.z) * h.z)
+        v = r.x_axis.scale(h.x)
+    }
+    let c = d.add(face)
+    for i in 0..4u64 {
+        let su: f32 = if (i & 1) == 0 { -1.0 } else { 1.0 }
+        let sv: f32 = if i < 2 { -1.0 } else { 1.0 }
+        let q = c.add(u.scale(su)).add(v.scale(sv))
+        let sep = q.dot(n)
+        if sep < margin { m.push(q.sub(n.scale(sep * 0.5)), sep) }
+    }
+}
+
+priv fn plane_capsule(n: math.Vec3, b: Solid, r: math.Mat3, d: math.Vec3, margin: f32, mut m: Manifold) {
+    m.normal = n
+    m.gap = std.f32.INFINITY
+    for i in 0..2u64 {
+        let q = d.add(r.y_axis.scale(if i == 0 { b.half.y } else { -b.half.y }))
+        let sep = q.dot(n) - b.radius
+        m.gap = low(m.gap, sep)
+        if sep < margin { m.push(q.sub(n.scale(b.radius + sep * 0.5)), sep) }
+    }
+}
+
+// ── Round shapes ───────────────────────────────────────────────────────────────────────────────
+
+priv fn box_sphere(h: math.Vec3, r: math.Mat3, radius: f32, d: math.Vec3, margin: f32, mut m: Manifold) {
+    let c = into(r, d)
+    let q = math.Vec3.new(bound(c.x, -h.x, h.x), bound(c.y, -h.y, h.y), bound(c.z, -h.z, h.z))
+    let v = c.sub(q)
+    let l2 = v.length_sq()
+    if l2 > 1.0e-12 {
+        let dist = std.f32.sqrt(l2)
+        let n = out_of(r, v.scale(1.0 / dist))
+        let sep = dist - radius
+        return m.one(n, out_of(r, q).add(n.scale(sep * 0.5)), sep, margin)
+    }
+    // The centre is inside: leave by the nearest face.
+    let (n, depth) = nearest_face(h, c)
+    let sep = -depth - radius
+    let w = out_of(r, n)
+    m.one(w, d.add(w.scale(depth + sep * 0.5)), sep, margin)
+}
+
+/// Outward normal of the face nearest a point inside a box, and how deep the point is.
+priv fn nearest_face(h: math.Vec3, c: math.Vec3) -> (math.Vec3, f32) {
+    let x = h.x - c.x.abs()
+    let y = h.y - c.y.abs()
+    let z = h.z - c.z.abs()
+    if y <= x && y <= z { return (math.Vec3.new(0.0, sign_of(c.y), 0.0), y) }
+    if x <= z { return (math.Vec3.new(sign_of(c.x), 0.0, 0.0), x) }
+    (math.Vec3.new(0.0, 0.0, sign_of(c.z)), z)
+}
+
+/// Closest points of the lines `a + s*u` and `b + t*v`, with `s` and `t` in -1..1.
+priv fn closest_on_segments(a: math.Vec3, u: math.Vec3, b: math.Vec3, v: math.Vec3) -> (f32, f32) {
+    let r = a.sub(b)
+    let uu = u.length_sq()
+    let vv = v.length_sq()
+    let ur = u.dot(r)
+    let vr = v.dot(r)
+    if uu < 1.0e-12 { return (0.0, if vv < 1.0e-12 { 0.0 } else { bound(vr / vv, -1.0, 1.0) }) }
+    if vv < 1.0e-12 { return (bound(-ur / uu, -1.0, 1.0), 0.0) }
+    let uv = u.dot(v)
+    let den = uu * vv - uv * uv
+    let s: f32 = 0.0
+    if den > 1.0e-6 * uu * vv { s = bound((uv * vr - ur * vv) / den, -1.0, 1.0) }
+    let t = (uv * s + vr) / vv
+    if t < -1.0 || t > 1.0 {
+        t = bound(t, -1.0, 1.0)
+        s = bound((uv * t - ur) / uu, -1.0, 1.0)
+    }
+    (s, t)
+}
+
+priv fn capsule_capsule(
+    a: Solid, ra: math.Mat3, b: Solid, rb: math.Mat3, d: math.Vec3, margin: f32, mut m: Manifold,
+) {
+    let u = ra.y_axis.scale(a.half.y)
+    let v = rb.y_axis.scale(b.half.y)
+    let lean = ra.y_axis.dot(rb.y_axis)
+    if a.half.y > 0.0 && b.half.y > 0.0 && lean.abs() > 0.999 {
+        // Side by side: hold at both ends of the overlap, or one would roll off the other.
+        let mid = d.dot(ra.y_axis)
+        let lo = high(-a.half.y, mid - b.half.y)
+        let hi = low(a.half.y, mid + b.half.y)
+        if hi - lo > 0.1 * a.radius {
+            for i in 0..2u64 {
+                let s = if i == 0 { lo } else { hi }
+                let pa = ra.y_axis.scale(s)
+                let pb = d.add(rb.y_axis.scale(bound((s - mid) * sign_of(lean), -b.half.y, b.half.y)))
+                let n = pb.sub(pa)
+                let dist = n.length()
+                if i == 0 {
+                    m.normal = if dist > 1.0e-6 { n.scale(1.0 / dist) } else { ra.x_axis }
+                    m.gap = std.f32.INFINITY
+                }
+                let sep = pb.sub(pa).dot(m.normal) - a.radius - b.radius
+                m.gap = low(m.gap, sep)
+                if sep < margin { m.push(pa.add(m.normal.scale(a.radius + sep * 0.5)), sep) }
+            }
+            return
+        }
+    }
+    let (s, t) = closest_on_segments(math.Vec3.ZERO, u, d, v)
+    balls(u.scale(s), a.radius, d.add(v.scale(t)), b.radius, margin, mut m)
+}
+
+/// Half the derivative of the squared distance from `c + t*u` to a box, by `t`. It only grows.
+priv fn slope_at(h: math.Vec3, c: math.Vec3, u: math.Vec3, t: f32) -> f32 {
+    let p = c.add(u.scale(t))
+    let e = p.sub(math.Vec3.new(bound(p.x, -h.x, h.x), bound(p.y, -h.y, h.y), bound(p.z, -h.z, h.z)))
+    e.dot(u)
+}
+
+/// Halves the search for where the slope crosses zero at the places where line and box face meet.
+priv fn narrow(h: math.Vec3, c: math.Vec3, u: math.Vec3, at: f32, along: f32, mut lo: f32, mut hi: f32) {
+    if along.abs() < 1.0e-9 { return }
+    let t = at / along
+    if t > lo && t < hi {
+        if slope_at(h, c, u, t) > 0.0 { hi = t } else { lo = t }
+    }
+}
+
+priv fn box_capsule(
+    h: math.Vec3, ra: math.Mat3, b: Solid, rb: math.Mat3, d: math.Vec3, margin: f32, mut m: Manifold,
+) {
+    let c = into(ra, d)
+    let u = into(ra, rb.y_axis.scale(b.half.y))
+    // Squared distance along the core line is convex and quadratic between box faces, so the
+    // nearest point is exact once its interval is known.
+    let lo: f32 = -1.0
+    let hi: f32 = 1.0
+    narrow(h, c, u, -h.x - c.x, u.x, mut lo, mut hi)
+    narrow(h, c, u, h.x - c.x, u.x, mut lo, mut hi)
+    narrow(h, c, u, -h.y - c.y, u.y, mut lo, mut hi)
+    narrow(h, c, u, h.y - c.y, u.y, mut lo, mut hi)
+    narrow(h, c, u, -h.z - c.z, u.z, mut lo, mut hi)
+    narrow(h, c, u, h.z - c.z, u.z, mut lo, mut hi)
+    let flo = slope_at(h, c, u, lo)
+    let fhi = slope_at(h, c, u, hi)
+    let t = if fhi <= 0.0 { hi } else if flo >= 0.0 { lo } else { lo - flo * (hi - lo) / (fhi - flo) }
+    let p = c.add(u.scale(t))
+    let q = math.Vec3.new(bound(p.x, -h.x, h.x), bound(p.y, -h.y, h.y), bound(p.z, -h.z, h.z))
+    let v = p.sub(q)
+    let l2 = v.length_sq()
+    let n = math.Vec3.Y
+    if l2 > 1.0e-12 {
+        let dist = std.f32.sqrt(l2)
+        n = v.scale(1.0 / dist)
+        // Only a line lying along a face needs a second point.
+        let up = high(n.x.abs(), high(n.y.abs(), n.z.abs()))
+        if up < 0.99 {
+            let w = out_of(ra, n)
+            let sep = dist - b.radius
+            return m.one(w, out_of(ra, q).add(w.scale(sep * 0.5)), sep, margin)
+        }
+        n = if n.x.abs() == up { math.Vec3.new(sign_of(n.x), 0.0, 0.0) }
+            else if n.y.abs() == up { math.Vec3.new(0.0, sign_of(n.y), 0.0) }
+            else { math.Vec3.new(0.0, 0.0, sign_of(n.z)) }
+    } else {
+        // The core line is inside. Leave along the axis with the least overlap.
+        let best = std.f32.NEG_INFINITY
+        let axes = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+        for i in 0..6u64 {
+            let x = axes[i % 3]
+            if i >= 3 {
+                x = x.cross(u)
+                let len = x.length()
+                if len < 0.05 * b.half.y { continue }
+                x = x.scale(1.0 / len)
+            }
+            let far = c.dot(x)
+            let sep = far.abs() - x.abs().dot(h) - u.dot(x).abs()
+            if sep > best + 1.0e-4 {
+                best = sep
+                n = x.scale(sign_of(far))
+            }
+        }
+        let up = high(n.x.abs(), high(n.y.abs(), n.z.abs()))
+        if up < 0.9999 {
+            let w = out_of(ra, n)
+            let sep = best - b.radius
+            return m.one(w, out_of(ra, p).sub(w.scale(b.radius + sep * 0.5)), sep, margin)
+        }
+    }
+    // Clip the core line to the sides of face `n` and keep both ends.
+    let from: f32 = -1.0
+    let to: f32 = 1.0
+    clip_line(c.x, u.x, h.x, n.x == 0.0, mut from, mut to)
+    clip_line(c.y, u.y, h.y, n.y == 0.0, mut from, mut to)
+    clip_line(c.z, u.z, h.z, n.z == 0.0, mut from, mut to)
+    if from > to {
+        from = t
+        to = t
+    }
+    let w = out_of(ra, n)
+    let face = n.abs().dot(h)
+    m.normal = w
+    m.gap = std.f32.INFINITY
+    let ends: u64 = if (to - from) * b.half.y < 0.1 * b.radius { 1 } else { 2 }
+    for i in 0..ends {
+        let e = c.add(u.scale(if i == 0 { from } else { to }))
+        let sep = e.dot(n) - face - b.radius
+        m.gap = low(m.gap, sep)
+        if sep < margin { m.push(out_of(ra, e).sub(w.scale(b.radius + sep * 0.5)), sep) }
+    }
+}
+
+priv fn clip_line(c: f32, u: f32, h: f32, side: bool, mut from: f32, mut to: f32) {
+    if !side || u.abs() < 1.0e-9 { return }
+    let t0 = (-h - c) / u
+    let t1 = (h - c) / u
+    from = high(from, low(t0, t1))
+    to = low(to, high(t0, t1))
+}
+
+// ── Boxes ──────────────────────────────────────────────────────────────────────────────────────
+
+/// How much better, in metres, a less useful axis must be before it is chosen. Faces of the first box
+/// win ties, then faces of the second, then edges: the choice then stays put from step to step.
+priv const PREFER: f32 = 0.0005
+
+priv fn box_box(
+    ha: math.Vec3, ra: math.Mat3, hb: math.Vec3, rb: math.Mat3, d: math.Vec3, margin: f32, mut m: Manifold,
+) {
+    // Everything in the first box's frame. Row i, column j is axis i of A against axis j of B.
+    let t = into(ra, d)
+    let bx = into(ra, rb.x_axis)
+    let by = into(ra, rb.y_axis)
+    let bz = into(ra, rb.z_axis)
+    let ax = bx.abs()
+    let ay = by.abs()
+    let az = bz.abs()
+
+    let sx = t.x.abs() - ha.x - (ax.x * hb.x + ay.x * hb.y + az.x * hb.z)
+    let sy = t.y.abs() - ha.y - (ax.y * hb.x + ay.y * hb.y + az.y * hb.z)
+    let sz = t.z.abs() - ha.z - (ax.z * hb.x + ay.z * hb.y + az.z * hb.z)
+    let axis: u64 = 0
+    let best = sx
+    if sy > best { best = sy; axis = 1 }
+    if sz > best { best = sz; axis = 2 }
+    if best < margin {
+        let tx = t.dot(bx)
+        let ty = t.dot(by)
+        let tz = t.dot(bz)
+        let ux = tx.abs() - hb.x - ax.dot(ha)
+        let uy = ty.abs() - hb.y - ay.dot(ha)
+        let uz = tz.abs() - hb.z - az.dot(ha)
+        if ux > best + PREFER { best = ux; axis = 3 }
+        if uy > best + PREFER { best = uy; axis = 4 }
+        if uz > best + PREFER { best = uz; axis = 5 }
+    }
+    m.gap = best
+    if best >= margin {
+        m.normal = face_normal(axis, ra, rb, d)
+        return
+    }
+
+    // Edge against edge.
+    let edge: u64 = 9
+    let en = math.Vec3.ZERO
+    let eb = best + PREFER
+    if edge_axis(math.Vec3 { x: 0.0, y: -bx.z, z: bx.y }, t, ha, hb.y, hb.z, by, bz, mut eb, mut en) { edge = 0 }
+    if edge_axis(math.Vec3 { x: 0.0, y: -by.z, z: by.y }, t, ha, hb.x, hb.z, bx, bz, mut eb, mut en) { edge = 1 }
+    if edge_axis(math.Vec3 { x: 0.0, y: -bz.z, z: bz.y }, t, ha, hb.x, hb.y, bx, by, mut eb, mut en) { edge = 2 }
+    if edge_axis(math.Vec3 { x: bx.z, y: 0.0, z: -bx.x }, t, ha, hb.y, hb.z, by, bz, mut eb, mut en) { edge = 3 }
+    if edge_axis(math.Vec3 { x: by.z, y: 0.0, z: -by.x }, t, ha, hb.x, hb.z, bx, bz, mut eb, mut en) { edge = 4 }
+    if edge_axis(math.Vec3 { x: bz.z, y: 0.0, z: -bz.x }, t, ha, hb.x, hb.y, bx, by, mut eb, mut en) { edge = 5 }
+    if edge_axis(math.Vec3 { x: -bx.y, y: bx.x, z: 0.0 }, t, ha, hb.y, hb.z, by, bz, mut eb, mut en) { edge = 6 }
+    if edge_axis(math.Vec3 { x: -by.y, y: by.x, z: 0.0 }, t, ha, hb.x, hb.z, bx, bz, mut eb, mut en) { edge = 7 }
+    if edge_axis(math.Vec3 { x: -bz.y, y: bz.x, z: 0.0 }, t, ha, hb.x, hb.y, bx, by, mut eb, mut en) { edge = 8 }
+    if edge < 9 {
+        m.gap = eb
+        m.normal = out_of(ra, en)
+        if eb >= margin { return }
+        // The edge of each box that reaches furthest toward the other.
+        let pa = math.Vec3.new(sign_of(en.x) * ha.x, sign_of(en.y) * ha.y, sign_of(en.z) * ha.z)
+        let ua = math.Vec3.X.scale(ha.x)
+        if edge / 3 == 0 { pa.x = 0.0 }
+        else if edge / 3 == 1 { pa.y = 0.0; ua = math.Vec3.Y.scale(ha.y) }
+        else { pa.z = 0.0; ua = math.Vec3.Z.scale(ha.z) }
+        let kx = bx.scale(-sign_of(en.dot(bx)) * hb.x)
+        let ky = by.scale(-sign_of(en.dot(by)) * hb.y)
+        let kz = bz.scale(-sign_of(en.dot(bz)) * hb.z)
+        let ub = bx.scale(hb.x)
+        let pb = t
+        if edge % 3 == 0 { pb = pb.add(ky).add(kz) }
+        else if edge % 3 == 1 { pb = pb.add(kx).add(kz); ub = by.scale(hb.y) }
+        else { pb = pb.add(kx).add(ky); ub = bz.scale(hb.z) }
+        let (s, q) = closest_on_segments(pa, ua, pb, ub)
+        let mid = pa.add(ua.scale(s)).lerp(pb.add(ub.scale(q)), 0.5)
+        m.push(out_of(ra, mid), eb)
+        return
+    }
+
+    let n = face_normal(axis, ra, rb, d)
+    m.normal = n
+    if axis < 3 {
+        clip_faces(axis, ha, ra, math.Vec3.ZERO, hb, rb, d, n, margin, mut m)
+    } else {
+        clip_faces(axis - 3, hb, rb, d, ha, ra, math.Vec3.ZERO, n.neg(), margin, mut m)
+    }
+}
+
+priv fn face_normal(axis: u64, ra: math.Mat3, rb: math.Mat3, d: math.Vec3) -> math.Vec3 {
+    let n = match axis {
+        0 => ra.x_axis
+        1 => ra.y_axis
+        2 => ra.z_axis
+        3 => rb.x_axis
+        4 => rb.y_axis
+        _ => rb.z_axis
+    }
+    n.scale(sign_of(n.dot(d)))
+}
+
+/// Tests the axis `l`, the cross product of an edge of each box. `h1`, `h2`, `b1` and `b2` are the
+/// second box's other two half sizes and axes. Keeps the axis if it separates more than `best`.
+@inline
+priv fn edge_axis(
+    l: math.Vec3, t: math.Vec3, ha: math.Vec3, h1: f32, h2: f32, b1: math.Vec3, b2: math.Vec3,
+    mut best: f32, mut n: math.Vec3,
+) -> bool {
+    let l2 = l.length_sq()
+    // Nearly parallel edges say nothing that the faces haven't.
+    if l2 < 0.001 { return false }
+    let far = t.dot(l)
+    let reach = l.x.abs() * ha.x + l.y.abs() * ha.y + l.z.abs() * ha.z
+        + b1.dot(l).abs() * h1 + b2.dot(l).abs() * h2
+    let sep = (far.abs() - reach) / std.f32.sqrt(l2)
+    if sep <= best { return false }
+    best = sep
+    n = l.scale(sign_of(far) / std.f32.sqrt(l2))
+    true
+}
+
+/// Clips the facing side of box Y to face `axis` of box X, whose outward normal is `n`.
+priv fn clip_faces(
+    axis: u64, hx: math.Vec3, rx: math.Mat3, cx: math.Vec3,
+    hy: math.Vec3, ry: math.Mat3, cy: math.Vec3, n: math.Vec3, margin: f32, mut m: Manifold,
+) {
+    let u = rx.y_axis
+    let v = rx.z_axis
+    let hu = hx.y
+    let hv = hx.z
+    let hn = hx.x
+    if axis == 1 { u = rx.z_axis; v = rx.x_axis; hu = hx.z; hv = hx.x; hn = hx.y }
+    if axis == 2 { u = rx.x_axis; v = rx.y_axis; hu = hx.x; hv = hx.y; hn = hx.z }
+
+    let k = into(ry, n)
+    let face = ry.x_axis.scale(-sign_of(k.x) * hy.x)
+    let e1 = ry.y_axis.scale(hy.y)
+    let e2 = ry.z_axis.scale(hy.z)
+    let kx = k.x.abs()
+    let ky = k.y.abs()
+    let kz = k.z.abs()
+    if ky > kx && ky >= kz {
+        face = ry.y_axis.scale(-sign_of(k.y) * hy.y)
+        e1 = ry.x_axis.scale(hy.x)
+    } else if kz > kx {
+        face = ry.z_axis.scale(-sign_of(k.z) * hy.z)
+        e2 = ry.x_axis.scale(hy.x)
+    }
+    // Corners as (along u, along v, height above the face).
+    let c = cy.sub(cx).add(face)
+    let q0 = math.Vec3 { x: c.dot(u), y: c.dot(v), z: c.dot(n) - hn }
+    let q1 = math.Vec3 { x: e1.dot(u), y: e1.dot(v), z: e1.dot(n) }
+    let q2 = math.Vec3 { x: e2.dot(u), y: e2.dot(v), z: e2.dot(n) }
+    let poly: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    poly[0] = q0.add(q1).add(q2)
+    poly[1] = q0.sub(q1).add(q2)
+    poly[2] = q0.sub(q1).sub(q2)
+    poly[3] = q0.add(q1).sub(q2)
+    let count: u64 = 4
+    if q0.x.abs() + q1.x.abs() + q2.x.abs() > hu {
+        count = clip(mut poly, count, 1.0, 0.0, hu)
+        count = clip(mut poly, count, -1.0, 0.0, hu)
+    }
+    if q0.y.abs() + q1.y.abs() + q2.y.abs() > hv {
+        count = clip(mut poly, count, 0.0, 1.0, hv)
+        count = clip(mut poly, count, 0.0, -1.0, hv)
+    }
+    let kept: u64 = 0
+    for i in 0..count {
+        if poly[i].z < margin { poly[kept] = poly[i]; kept += 1 }
+    }
+    if kept > 4 { kept = pick_four(mut poly, kept) }
+    // Heights are measured from X, so the midpoint is half a height back from Y's surface.
+    let base = cx.add(n.scale(hn))
+    for i in 0..kept {
+        let q = poly[i]
+        m.push(base.add(u.scale(q.x)).add(v.scale(q.y)).add(n.scale(q.z * 0.5)), q.z)
+    }
+}
+
+/// Cuts a polygon by `x*a + y*b <= limit`, in place.
+priv fn clip(mut poly: [math.Vec3; 8], count: u64, a: f32, b: f32, limit: f32) -> u64 {
+    if count == 0 { return 0 }
+    let from = poly
+    let n: u64 = 0
+    let last = from[count - 1]
+    let ld = last.x * a + last.y * b - limit
+    for i in 0..count {
+        let q = from[i]
+        let qd = q.x * a + q.y * b - limit
+        if (ld < 0.0 && qd > 0.0) || (ld > 0.0 && qd < 0.0) {
+            if n < 8 { poly[n] = last.lerp(q, ld / (ld - qd)); n += 1 }
+        }
+        if qd <= 0.0 && n < 8 { poly[n] = q; n += 1 }
+        last = q
+        ld = qd
+    }
+    n
+}
+
+/// Keeps the deepest point and the three that spread furthest around it.
+priv fn pick_four(mut poly: [math.Vec3; 8], count: u64) -> u64 {
+    let i0: u64 = 0
+    // The small slack keeps the choice steady when several are equally deep.
+    for i in 1..count { if poly[i].z < poly[i0].z - 0.0002 { i0 = i } }
+    let p0 = poly[i0]
+    let i1 = i0
+    let far: f32 = -1.0
+    for i in 0..count {
+        let x = poly[i].x - p0.x
+        let y = poly[i].y - p0.y
+        let l = x * x + y * y
+        if l > far { far = l; i1 = i }
+    }
+    let p1 = poly[i1]
+    let i2 = i0
+    let i3 = i0
+    let most: f32 = 1.0e-9
+    let least: f32 = -1.0e-9
+    for i in 0..count {
+        let area = (p1.x - p0.x) * (poly[i].y - p0.y) - (p1.y - p0.y) * (poly[i].x - p0.x)
+        if area > most { most = area; i2 = i }
+        if area < least { least = area; i3 = i }
+    }
+    let p2 = poly[i2]
+    let p3 = poly[i3]
+    poly[0] = p0
+    let n: u64 = 1
+    if i1 != i0 { poly[n] = p1; n += 1 }
+    if i2 != i0 { poly[n] = p2; n += 1 }
+    if i3 != i0 { poly[n] = p3; n += 1 }
+    n
+}
+
+/// The point of a shape nearest `q`, or `q` itself when it is inside.
+fn closest_point(s: Solid, pos: math.Vec3, r: math.Mat3, q: math.Vec3) -> math.Vec3 {
+    let v = q.sub(pos)
+    if s.kind == PLANE {
+        let up = v.dot(r.y_axis)
+        return if up <= 0.0 { q } else { q.sub(r.y_axis.scale(up)) }
+    }
+    if s.kind == BOX {
+        let c = into(r, v)
+        let h = s.half
+        return pos.add(out_of(r, math.Vec3.new(bound(c.x, -h.x, h.x), bound(c.y, -h.y, h.y), bound(c.z, -h.z, h.z))))
+    }
+    let core = pos.add(r.y_axis.scale(bound(v.dot(r.y_axis), -s.half.y, s.half.y)))
+    let away = q.sub(core)
+    let dist = away.length()
+    if dist <= s.radius { q } else { core.add(away.scale(s.radius / dist)) }
+}
