@@ -1,4 +1,8 @@
 /// One frame of input, decoded from the host buffer.
+///
+/// `Frame` owns everything it holds, so it can outlive the host's buffer. Joints and planes are
+/// kept as the raw floats of the hands and planes that are really there, and turned into poses
+/// only when `joint` or `plane` asks for one.
 namespace bxr.input
 
 @derive(Copy)
@@ -48,6 +52,34 @@ pub struct Desktop {
     pub look: math.Vec2
 }
 
+/// A transient pointer: a gaze-and-pinch, or a finger on a screen. It exists only while pressed.
+@derive(Copy)
+pub struct Pointer {
+    pub active: bool = false
+    pub pose: Pose = Pose.IDENTITY
+}
+
+/// The room's estimated light. Meaningless unless `valid`.
+@derive(Copy)
+pub struct Light {
+    pub valid: bool = false
+    pub dir: math.Vec3 = math.Vec3.ZERO
+    pub color: math.Vec3 = math.Vec3.ZERO
+    pub ambient: math.Vec3 = math.Vec3.ZERO
+}
+
+/// A flat surface found in the room. Its normal is the pose's +Y axis.
+@derive(Copy)
+pub struct Plane {
+    pub pose: Pose
+    /// Half its size along local X and Z.
+    pub half: math.Vec2
+    pub label: u32
+    pub id: u32
+}
+
+const HAND_JOINT_WORDS: u64 = bxr.abi.JOINT_COUNT * bxr.abi.JOINT_STRIDE
+
 @derive(Copy)
 pub struct Frame {
     pub time: f32
@@ -60,6 +92,13 @@ pub struct Frame {
     pub views: [View; 2]
     pub hands: [Hand; 2]
     pub desktop: Desktop
+    pub pointers: [Pointer; 2] = [Pointer {}; 2]
+    pub light: Light = Light {}
+    pub plane_count: u64 = 0
+    /// Use [`Frame.joint`]. Left hand, then right, in the host's layout.
+    pub joint_words: [f32; 400] = [0.0; 400]
+    /// Use [`Frame.plane`].
+    pub plane_words: [f32; 384] = [0.0; 384]
 }
 
 pub fn vec3_at(b: [f32], at: u64) -> math.Vec3 { math.Vec3.new(b[at], b[at + 1], b[at + 2]) }
@@ -96,10 +135,53 @@ priv fn hand_at(b: [f32], i: u64) -> Hand {
     }
 }
 
+priv fn pointer_at(b: [f32], i: u64) -> Pointer {
+    let at = bxr.abi.IN_POINTERS + i * bxr.abi.POINTER_STRIDE
+    if b[at] == 0.0 { Pointer {} } else { Pointer { active: true, pose: pose_at(b, at + 1) } }
+}
+
+priv fn light_at(b: [f32]) -> Light {
+    let at = bxr.abi.IN_LIGHT
+    if b[at] == 0.0 { return Light {} }
+    Light { valid: true, dir: vec3_at(b, at + 1), color: vec3_at(b, at + 4), ambient: vec3_at(b, at + 7) }
+}
+
+/// Whether hand `hand` reported its 25 joints this frame.
+pub fn Frame.has_joints(f: Frame, hand: u64) -> bool {
+    f.hands[hand].kind == bxr.abi.HAND_TRACKED_HAND && (f.hands[hand].tracked & bxr.abi.TRACKED_JOINTS) != 0
+}
+
+/// Joint `joint` (one of `JOINT_*`) of hand `hand`. Check [`Frame.has_joints`] first.
+pub fn Frame.joint(f: Frame, hand: u64, joint: u64) -> Pose { pose_at(f.joint_words, joint_word(hand, joint)) }
+
+pub fn Frame.joint_pos(f: Frame, hand: u64, joint: u64) -> math.Vec3 {
+    vec3_at(f.joint_words, joint_word(hand, joint))
+}
+
+/// Distance from the joint to the skin.
+pub fn Frame.joint_radius(f: Frame, hand: u64, joint: u64) -> f32 { f.joint_words[joint_word(hand, joint) + 7] }
+
+priv fn joint_word(hand: u64, joint: u64) -> u64 {
+    assert joint < bxr.abi.JOINT_COUNT
+    hand * HAND_JOINT_WORDS + joint * bxr.abi.JOINT_STRIDE
+}
+
+/// Detected plane `i`, below `plane_count`.
+pub fn Frame.plane(f: Frame, i: u64) -> Plane {
+    assert i < f.plane_count
+    let at = i * bxr.abi.PLANE_STRIDE
+    Plane {
+        pose: pose_at(f.plane_words, at)
+        half: math.Vec2.new(f.plane_words[at + 7], f.plane_words[at + 8])
+        label: f.plane_words[at + 9].to_u32()
+        id: f.plane_words[at + 10].to_u32()
+    }
+}
+
 /// Decodes a host buffer of `bxr.abi.IN_WORDS` floats.
 pub fn Frame.decode(b: [f32]) -> Frame {
     let d = bxr.abi.IN_DESKTOP
-    Frame {
+    let f = Frame {
         time: b[bxr.abi.IN_TIME]
         dt: b[bxr.abi.IN_DT]
         mode: b[bxr.abi.IN_MODE].to_u32()
@@ -118,5 +200,16 @@ pub fn Frame.decode(b: [f32]) -> Frame {
             keys: b[d + bxr.abi.DESK_KEYS].to_u32()
             look: math.Vec2.new(b[d + bxr.abi.DESK_LOOK_X], b[d + bxr.abi.DESK_LOOK_Y])
         }
+        pointers: [pointer_at(b, 0), pointer_at(b, 1)]
+        light: light_at(b)
+        plane_count: std.num.min(b[bxr.abi.IN_PLANE_COUNT].to_u64(), bxr.abi.MAX_PLANES)
     }
+    for hand in 0..2u64 {
+        if !f.has_joints(hand) { continue }
+        let from = bxr.abi.IN_HANDS + hand * bxr.abi.HAND_STRIDE + bxr.abi.HAND_JOINTS
+        let to = hand * HAND_JOINT_WORDS
+        for k in 0..HAND_JOINT_WORDS { f.joint_words[to + k] = b[from + k] }
+    }
+    for k in 0..f.plane_count * bxr.abi.PLANE_STRIDE { f.plane_words[k] = b[bxr.abi.IN_PLANES + k] }
+    f
 }
