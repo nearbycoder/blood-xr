@@ -99,7 +99,15 @@ for (const [way, id] of Object.entries(WAYS)) {
   test(`${way}: a conversation that is gone makes way for a new one`, async (t) => {
     const fakes = install(t);
     mkdirSync(fakes.home);
-    writeFileSync(join(fakes.home, 'agents.json'), JSON.stringify({ [id]: { [repo]: 'gone' } }));
+    const file = join(fakes.home, 'agents.json');
+    // One begun under other instructions isn't gone on with either.
+    writeFileSync(file, JSON.stringify({ [id]: { [repo]: { id: 'old', ways: 'others' } } }));
+    const first = await start(t, id, { fakes });
+    assert.equal(await first.bridge.say('count'), 'Turn 1.');
+    await first.host.close();
+    const kept = JSON.parse(readFileSync(file, 'utf8'));
+    kept[id][repo].id = 'gone';
+    writeFileSync(file, JSON.stringify(kept));
     const { bridge } = await start(t, id, { fakes });
     assert.equal(await bridge.say('count'), 'Turn 1.');
   });
