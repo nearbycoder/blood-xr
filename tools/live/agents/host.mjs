@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { ENGINES, address } from '../browse/browser.mjs';
 import { HOSTED_INSTRUCTIONS, JOB_INSTRUCTIONS, ToolFault, fromWorld } from '../tools.mjs';
 import { APPS, inspect } from './apps.mjs';
-import { Jobs } from './jobs.mjs';
+import { FIRST, Jobs } from './jobs.mjs';
 import { Journal } from './journal.mjs';
 import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
@@ -49,7 +49,7 @@ export class Host extends EventEmitter {
   #main = null; #waking = null; #single = false; #leaving = null; #left = null; #going = null;
   #jobs; #telling = false;
 
-  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
+  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll, asks = FIRST } = {}) {
     super();
     this.#bridge = bridge;
     this.#home = home;
@@ -63,7 +63,7 @@ export class Host extends EventEmitter {
     this.#ways = hash(HOSTED_INSTRUCTIONS, look.definitions);
     look.close();
     this.#jobs = new Jobs(bridge, home, {
-      get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
+      asks, get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
       session: ({ app, ...rest }) => this.#session({ ...rest, app: this.#apps.find((a) => a.id === app), exe: this.#exes.get(app) }),
       settings: (id) => this.#choices.of(id), refuse: (session) => this.#refuse(session), news: () => { this.#tellNews(); if (this.#queue.length && this.#main?.busy) this.#makeRoom(); },
       explain: (e, id) => this.#explain(e, this.#apps.find((a) => a.id === id)).message,

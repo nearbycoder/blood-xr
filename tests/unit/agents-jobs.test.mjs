@@ -11,7 +11,7 @@ const WAYS = { claude: 'claude', codex: 'codex', opencode: 'opencode', pi: 'pi' 
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 async function until(what, is) { for (let i = 0; i < 400; i++) { const v = await is(); if (v) return v; await sleep(25); } throw new Error(`It never came to this: ${what}.`); }
 
-async function start(t, id, { fakes, set, allowAll = true, browse } = {}) {
+async function start(t, id, { fakes, set, allowAll = true, browse, asks } = {}) {
   fakes ??= install(t, ['claude', 'codex', 'opencode', 'pi', 'blood']);
   if (set) fakes.set({ [id]: set });
   const root = join(fakes.folder, 'root'), file = (name) => join(root, 'demos/hello', name);
@@ -29,7 +29,7 @@ async function start(t, id, { fakes, set, allowAll = true, browse } = {}) {
       return { ok: true, ms: 1, id: 'x', bytes: 1, devices: [this.fails-- > 0 ? { device: 'Quest 3', ok: false, error: 'It trapped.' } : { device: 'Quest 3', ok: true }] };
     },
   });
-  const host = new Host(bridge, { home: fakes.home, allowAll });
+  const host = new Host(bridge, { home: fakes.home, allowAll, ...(asks && { asks }) });
   fakes.ends.push(() => host.close());
   await host.choose(id);
   const jobs = () => bridge.sent.filter((m) => m.type === 'agent_jobs').at(-1)?.jobs ?? [];
@@ -454,4 +454,16 @@ test('nothing is shown in the middle of a round, and nothing is said of it', asy
   w.go();
   await w.job(1, 'done');
   assert.match(w.code(), /body: real/);
+});
+
+test('a job that shows nothing for long is asked for a first version, and one that has is left alone', async (t) => {
+  const w = await start(t, 'claude', { asks: [1500] });
+  await w.bridge.say('hand One: grow car.blood body: plain => body: better => body: real');
+  await w.bridge.say('hand Two: long car.blood doors: 2 => doors: 4');
+  await until('the second is asked', () => w.fakes.log.some((l) => l.heard?.some((h) => /sees nothing of this/.test(h))));
+  assert.equal(w.host.jobs.list[0].journal.page().lines.some((l) => /sees nothing/.test(l.text ?? '')), false);
+  assert.equal(w.fakes.log.filter((l) => JSON.stringify(l).includes('sees nothing of this') && l.got).length, 1, 'only that one');
+  w.go();
+  await w.job(1, 'done');
+  await w.job(2, 'done');
 });

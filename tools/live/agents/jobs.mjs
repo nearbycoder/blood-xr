@@ -24,6 +24,8 @@ const LIVE = ['waiting', 'working', 'joining', 'ready'];
 const WORDS = { waiting: 'Waiting for its turn', joining: 'Putting it into the world', ready: 'Ready. It goes in when you are done with what you play' };
 /** Milliseconds between looks at whether a round is over. */
 const LOOK = 2000;
+/** Milliseconds after which a job that has shown nothing yet is asked for what it has. An app can lose itself in making all of it new. */
+export const FIRST = [120_000, 240_000];
 /** What `#join` returns when now is a bad moment. */
 const LATER = Symbol('later');
 /** And when the job is to stop. */
@@ -96,7 +98,7 @@ export class Jobs {
 
   /**
    * `host` has: `app`, `nameOf(app)`, `ready(app)`, `session(options)` for a new one, `settings(app)` to open it with, `refuse(session)`, `explain(e, app)`,
-   * `news()` when there is something to say to the person, and `ways`, which changes with what jobs are told.
+   * `news()` when there is something to say to the person, `asks` for when to ask for a first version, and `ways`, which changes with what jobs are told.
    */
   constructor(bridge, home, host) {
     this.#bridge = bridge;
@@ -184,6 +186,7 @@ export class Jobs {
 
   /** Puts in what there is so far, and the job goes on. */
   async #show(job) {
+    job.shown = true;
     const started = Date.now(), why = await this.#alone(() => this.#join(job, 'Then show it again.'));
     this.changed(true);
     if (why === LATER) return { ok: true, ms: Date.now() - started, note: `They are in the middle of ${job.busy}, so it isn't in yet and they haven't heard of it. Go on. It goes in with your next step, or when you are done.` };
@@ -236,6 +239,7 @@ export class Jobs {
     job.stopping = false;
     job.ended = null;
     job.set('working');
+    const asks = this.#host.asks.map((ms) => setTimeout(() => this.#ask(job, ms), ms));
     try {
       let answer = await first();
       for (let round = 0; ; round++) {
@@ -261,11 +265,19 @@ export class Jobs {
       if (this.#closed) return;
       this.#end(job, job.stopping ? 'stopped' : 'failed', job.stopping ? '' : e instanceof JobFault || e instanceof CopyFault ? e.message : this.#host.explain(e, job.app));
     } finally {
+      asks.forEach(clearTimeout);
       const { session } = job;
       job.session = null;
       if (session) { this.#host.refuse(session); await session.close(); }
       if (!this.#closed) this.#fill();
     }
+  }
+
+  /** For something to see, when there has been nothing. */
+  #ask(job, ms) {
+    if (job.shown || job.built || job.stopping || job.state !== 'working') return;
+    const minutes = Math.round(ms / 60_000);
+    job.session?.tell(`${minutes} minutes have gone by and the person still sees nothing of this. Don't begin anything new. Take the smallest part of it that already makes a difference, make that compile, and put it in with rebuild and "show": true. Leave out or put back what isn't ready. After that you go on with the rest.`, { only: true });
   }
 
   /**
@@ -529,6 +541,8 @@ export class Jobs {
 /** The first turn of a job: the task, then all that the agent it comes from was given. */
 function jobPrompt(job, { pointing, world, code }) {
   const said = job.message.text === job.task ? '' : `What they said themselves:\n${job.message.text}\n\n`;
-  return `The person wants this done in the background, "${job.title}":\n${job.task}\n\n${said}${job.before ? `The end of the conversation it comes from:\n${job.before}\n\n` : ''}${code ? `${code}\n\n` : ''}Where they were and what they pointed at, from the running world:\n${fromWorld({ experience: `demos/${job.experience}`, ...(world ? { world } : {}), pointing: pointing ?? job.message.pointing }).text}`;
+  return `The person wants this done in the background, "${job.title}":\n${job.task}\n\n${said}${job.before ? `The end of the conversation it comes from:\n${job.before}\n\n` : ''}${code ? `${code}\n\n` : ''}Where they were and what they pointed at, from the running world:\n${fromWorld({ experience: `demos/${job.experience}`, ...(world ? { world } : {}), pointing: pointing ?? job.message.pointing }).text}
+
+Unless all of it is done by then, begin with a first version that they see in about three minutes. Read only what that needs. Change numbers, shapes and materials in the code that is there, some 60 lines at most, and write no whole file again before it is in: rebuild with "show" and "say". The large parts come after that, one at a time, each shown when it works.`;
 }
 
