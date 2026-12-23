@@ -116,6 +116,8 @@ class FlatControls {
   limits = null;
   /** 'head' walks. 'stick' feeds the left thumbstick instead, for experiences that move by it. */
   move = 'head';
+  /** The experience walks the player itself, from the same keys. */
+  carried = false;
   /** Two fingers become two hands instead of look and move. */
   twoHands = false;
 
@@ -594,7 +596,7 @@ class FlatControls {
   }
 
   #step(moveX, moveZ, dt) {
-    const walking = this.move === 'head' && (moveX !== 0 || moveZ !== 0);
+    const walking = this.move === 'head' && !this.carried && (moveX !== 0 || moveZ !== 0);
     const speed = walking ? this.speed / Math.sqrt(moveX * moveX + moveZ * moveZ) : 0;
     const sin = Math.sin(this.#yaw);
     const cos = Math.cos(this.#yaw);

@@ -109,6 +109,7 @@ export const OUT_CULLED = 9;
 export const OUT_TRIANGLES = 10;
 export const OUT_BODIES = 11;
 export const OUT_POINTED = 12;
+export const OUT_WALKS = 13;
 export const INSTANCE_STRIDE = 12;
 export const INST_POS = 0;
 export const INST_COLOR = 3;
