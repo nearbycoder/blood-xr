@@ -61,6 +61,7 @@ const PARTS = {
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
   menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'waits for the menu'],
   xr: ['refresh rate measured|allocates nothing'],
+  slicer: ['whole song'],
 };
 
 const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];
