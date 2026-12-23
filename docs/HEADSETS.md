@@ -2,7 +2,7 @@
 
 You don't need a cable, developer mode or an app. You open a web page in the headset's browser.
 
-**Nobody has run Blood XR on a real headset yet.** What follows comes from the makers' documentation
+**Blood XR has only just met its first real headset, a Quest 3.** Most of what follows comes from the makers' documentation
 and from tests in Chrome with an emulated headset. The table below says which is which.
 
 A browser gives a page access to the headset only over HTTPS. `http://` and a computer's address
@@ -77,7 +77,8 @@ a shadow. The view is also narrower. Keep what matters in the middle, and bright
 | Entering VR and AR with controllers and with hands | Tested with an emulated Quest 3 |
 | A display that adds light, as in XREAL Aura | Input and blend mode tested with an emulator; not how it looks |
 | The Wi-Fi server, pairing and live changes | Tested with a browser on the same computer |
-| Accepting the certificate in a headset's browser, then entering VR | Not tried |
+| Accepting the certificate in a headset's browser, then entering VR | Works on a Quest 3 |
+| Drawing in VR on a Quest 3 | Was black at first. [tests/headset](../tests/headset/check.js) found why, and it is fixed |
 | Frame rate, comfort, tracking and sound in any headset | Not tried |
 | Original Quest | Not tried, not even with an emulator |
 

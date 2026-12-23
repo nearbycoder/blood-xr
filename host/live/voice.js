@@ -1,10 +1,15 @@
 // Speech in and out, with what the browser has. Recognition starts only while the person holds the
 // talk button: many browsers send the sound to their maker's servers to turn it into text, so the
 // page must never listen on its own and always shows when it does.
+//
+// The Quest's browser has neither. There the page records while the button is held, and the computer
+// that serves it turns that into text and answers into sound: tools/live/voice.mjs. That is used
+// wherever it is offered, because nothing leaves the local network.
 
 export function createVoice(live) {
   const Recognition = globalThis.SpeechRecognition ?? globalThis.webkitSpeechRecognition;
   const speech = globalThis.speechSynthesis;
+  const computer = document.querySelector('meta[name="bxr-live"]')?.content === 'voice' && Boolean(navigator.mediaDevices?.getUserMedia && globalThis.MediaRecorder);
   const lang = navigator.language || 'en-US';
   /** True once the browser says it can recognise this language without sending sound away. */
   let local = false;
@@ -13,6 +18,7 @@ export function createVoice(live) {
   let now = null;
   let beeper = null;
   let saying = null;
+  let playing = null;
 
   /** Two notes up when listening starts, down when it ends: in a headset there is no page to look at. */
   function beep(from, to) {
@@ -30,14 +36,34 @@ export function createVoice(live) {
   }
 
   return {
-    supported: !!Recognition,
-    canSpeak: !!speech,
-    get local() { return local; },
+    supported: computer || !!Recognition,
+    canSpeak: computer || !!speech,
+    /** Where the sound goes, as a sentence. */
+    get where() {
+      return computer ? 'Your voice goes to your own computer, not the internet.'
+        : local ? 'On this device.' : "Your browser may send the sound to its maker's servers to turn it into text.";
+    },
+    /**
+     * 'granted', 'prompt' or 'denied'. A headset may be unable to show the browser's question over a
+     * world, so it has to be asked on the page.
+     */
+    async microphone() {
+      if (!computer) return 'granted';
+      return (await navigator.permissions?.query({ name: 'microphone' }).catch(() => null))?.state ?? 'granted';
+    },
+    /** Asks for the microphone and lets go of it. Resolves to whether it may be used. */
+    async allow() {
+      try {
+        for (const track of (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks()) track.stop();
+        return true;
+      } catch { return false; }
+    },
 
     start() {
       if (now) return;
       // Hearing its own answer would confuse it.
-      speech?.cancel();
+      this.quiet();
+      if (computer) return record();
       const r = new Recognition();
       now = { r, text: '' };
       const mine = now;
@@ -67,9 +93,11 @@ export function createVoice(live) {
     },
 
     /** Ends listening; what was heard is sent once the browser has finished with it. */
-    stop() { now?.r.stop(); },
+    stop() { if (now?.r) now.r.stop(); else now?.done(); },
 
     speak(text) {
+      // Some browsers have the function and not one voice to use it with.
+      if (computer && !(speech && speech.getVoices?.().length !== 0)) return play(text);
       speech.cancel();
       const u = new SpeechSynthesisUtterance(text.slice(0, 1000));
       u.lang = lang;
@@ -80,8 +108,70 @@ export function createVoice(live) {
       speech.speak(u);
     },
 
-    quiet() { speech?.cancel(); },
+    quiet() {
+      speech?.cancel();
+      playing?.stop();
+      playing = null;
+    },
   };
+
+  /** Records until `now.done()`, and says what the computer makes of it. */
+  async function record() {
+    let finish;
+    const over = new Promise((done) => { finish = done; });
+    const mine = now = { done: finish };
+    let problem = '', text = '', stream = null;
+    live.hearing(true);
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+        .catch((error) => { throw new Error(MICROPHONE[error.name] ?? `The microphone could not be opened: ${error.message}`); });
+      const recorder = new MediaRecorder(stream);
+      const parts = [];
+      recorder.ondataavailable = (e) => parts.push(e.data);
+      const stopped = new Promise((done) => { recorder.onstop = done; });
+      recorder.start();
+      // Heard only now: what is said before this would be lost.
+      beep(440, 660);
+      const longest = setTimeout(finish, LONGEST);
+      await over;
+      clearTimeout(longest);
+      recorder.stop();
+      await stopped;
+      beep(660, 440);
+      live.heardSoFar('…', false);
+      const sound = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await new Blob(parts, { type: recorder.mimeType }).arrayBuffer());
+      const reply = await fetch(`/live/hear?language=${encodeURIComponent(lang)}`, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: wav(sound.getChannelData(0)) });
+      const answer = await reply.json().catch(() => ({}));
+      if (!reply.ok) throw new Error(answer.error ?? 'Your computer could not be reached.');
+      text = answer.text.trim();
+      if (!text) problem = "I didn't hear anything.";
+    } catch (error) {
+      problem = error.message;
+    }
+    for (const track of stream?.getTracks() ?? []) track.stop();
+    if (now === mine) now = null;
+    live.hearing(false);
+    if (text) live.say(text, 'spoken');
+    else live.voiceProblem(problem);
+  }
+
+  /** Has the computer say it, and plays that. */
+  async function play(text) {
+    const mine = playing = { stop() { this.source?.stop(); live.speaking(false); } };
+    try {
+      const reply = await fetch('/live/speak', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: text.slice(0, 1000) });
+      if (!reply.ok) return;
+      beeper ??= new AudioContext();
+      const sound = await beeper.decodeAudioData(await reply.arrayBuffer());
+      if (playing !== mine) return;
+      const source = mine.source = beeper.createBufferSource();
+      source.buffer = sound;
+      source.connect(beeper.destination);
+      source.onended = () => { if (playing === mine) { playing = null; live.speaking(false); } };
+      live.speaking(true);
+      source.start();
+    } catch { /* the answer is on the panel too */ }
+  }
 }
 
 const PROBLEMS = {
@@ -92,3 +182,31 @@ const PROBLEMS = {
   'no-speech': "I didn't hear anything.",
   'language-not-supported': 'This browser cannot recognise your language.',
 };
+
+const MICROPHONE = {
+  NotAllowedError: 'The microphone is not allowed yet. Take off VR, press "Allow microphone" on the page once, and come back.',
+  NotFoundError: 'No microphone was found.',
+};
+/** What the recogniser works at, in samples a second, and the longest recording in milliseconds. */
+const RATE = 16_000, LONGEST = 55_000;
+
+/** Samples from -1 to 1 as a WAV file with one channel of 16 bits. */
+export function wav(samples, rate = RATE) {
+  const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const word = (at, text) => { for (let i = 0; i < 4; i++) view.setUint8(at + i, text.charCodeAt(i)); };
+  word(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  word(8, 'WAVE');
+  word(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  word(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 32767, true);
+  return view.buffer;
+}

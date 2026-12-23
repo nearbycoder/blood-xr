@@ -272,6 +272,10 @@ export class Blood {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const s = this.#programs.cell;
+    gl.useProgram(s.program);
+    bind(gl, s.solid, 2, this.#solid);
+    gl.uniform1f(s.cell, this.cell);
     this.#draw('cell', cells, (c) => [c.x, c.y, c.r, c.lit, c.ax, c.ay, c.az, 0]);
     this.#melt.fill(0);
     edges.slice(0, EDGES).forEach((e, i) => this.#melt.set([e.y, e.way, e.long], i * 3));

@@ -215,6 +215,14 @@ test('in a headset both controllers have a blade', { timeout: 120_000 }, async (
   assert.equal(await page.evaluate((i) => window.app.x.input[i], abi.IN_VIEW_COUNT), 2);
   await page.waitForTimeout(2500);
   await shot(page, 'xr-title');
+  // The trigger starts it, because blades waved about here might cut "All songs" first.
+  await aim(page, 'controllers.right', [0.5, 1.25, -0.35], [0, 1.33, -0.8]);
+  await page.waitForTimeout(500);
+  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('trigger', 1));
+  await page.waitForTimeout(250);
+  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('trigger', 0));
+  await page.waitForFunction(() => window.look().beat < 8 && window.look().beat > -20);
+  await aim(page, 'controllers.right', [0.2, 1.2, -0.35], [0.3, 1.3, -1.5]);
   await wave(page, 'controllers', 0.02);
   await page.waitForFunction((slice) => window.heard[slice] >= 4, abi.SND_SLICE, { timeout: 60_000 });
   await shot(page, 'xr');

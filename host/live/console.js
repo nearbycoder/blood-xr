@@ -59,7 +59,6 @@ export function createConsole(live) {
   const send = make('button', { textContent: 'Send', hidden: live.voice.supported });
   talk.hidden = !live.voice.supported;
   const form = make('form', {}, box, talk, send);
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, log, asking, chosen, hearing, form));
   document.body.append(host);
 
   let called = '';
@@ -70,7 +69,14 @@ export function createConsole(live) {
     while (log.children.length > 100) log.firstChild.remove();
     log.scrollTop = log.scrollHeight;
   };
-  const where = () => (live.voice.local ? 'On this device.' : "Your browser may send the sound to its maker's servers to turn it into text.");
+  const where = () => live.voice.where;
+  const permit = make('button', { type: 'button', textContent: 'Allow microphone', hidden: true });
+  permit.onclick = async () => {
+    permit.hidden = await live.voice.allow();
+    add('note', permit.hidden ? 'The microphone is ready, in VR too.' : 'The browser refused the microphone. Allow it for this page next to the address.');
+  };
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, log, asking, chosen, hearing, permit, form));
+  if (live.voice.supported) live.voice.microphone().then((state) => { permit.hidden = state !== 'prompt'; });
 
   // One button at a time: talk while the box is empty, send once it isn't.
   const swap = () => { if (live.voice.supported) { talk.hidden = box.value !== ''; send.hidden = !talk.hidden; } };

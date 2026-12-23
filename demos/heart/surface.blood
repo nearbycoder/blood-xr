@@ -1,0 +1,196 @@
+/// Turns the distances in `anatomy.blood` into meshes, by surface nets: one vertex in every cell of a
+/// grid that a surface passes through, and a square across every grid edge it crosses.
+///
+/// All parts come out of one sweep, two layers of samples at a time, and most of the grid is skipped
+/// because one sample in the middle of a block says that nothing is near.
+namespace heart
+
+const LOW: math.Vec3 = math.Vec3 { x: -5.6, y: -6.9, z: -6.2 }
+const HIGH: math.Vec3 = math.Vec3 { x: 6.2, y: 11.2, z: 5.0 }
+/// Cells along each side of a block.
+const BLOCK: u64 = 4
+const NONE: u32 = 0xffff_ffff
+
+/// A part's surface before anything is known about how it looks or moves.
+pub struct Skin {
+    pub points: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    pub indices: Vec<u32>
+}
+
+priv struct Sweep {
+    cell: f32
+    nx: u64
+    ny: u64
+    /// Distance to each part, two layers of samples, `PARTS` numbers for each.
+    d: [Vec<f32>; 2]
+    /// The vertex in each cell for each part, for two layers of cells.
+    at: [Vec<u32>; 2]
+    /// Whether a surface may pass through each block of the current layer of blocks.
+    near: Vec<bool>
+    skins: Vec<Skin>
+}
+
+priv fn cells(from: f32, to: f32, cell: f32) -> u64 { std.f32.ceil((to - from) / cell).to_u64() }
+
+/// Meshes every part with cells of `cell` centimetres.
+pub fn skins(b: Body, cell: f32) -> Vec<Skin> {
+    let nx = cells(LOW.x, HIGH.x, cell)
+    let ny = cells(LOW.y, HIGH.y, cell)
+    let nz = cells(LOW.z, HIGH.z, cell)
+    let count = (nx + 1) * (ny + 1) * PARTS
+    let s = Sweep {
+        cell, nx: nx + 1, ny: ny + 1, d: [[], []], at: [[], []], near: [], skins: []
+    }
+    for i in 0..2u64 {
+        s.d[i].reserve(count)
+        s.at[i].reserve(count)
+        for _ in 0..count { s.d[i].push(1.0); s.at[i].push(NONE) }
+    }
+    for _ in 0..PARTS { s.skins.push(Skin { points: [], normals: [], indices: [] }) }
+    for k in 0..=nz {
+        s.fill(b, k)
+        if k > 0 { s.layer(b, k - 1) }
+    }
+    std.mem.take(mut s.skins)
+}
+
+priv fn Sweep.point(s: Sweep, i: u64, j: u64, k: u64) -> math.Vec3 {
+    LOW.add(v3(i.to_f32(), j.to_f32(), k.to_f32()).scale(s.cell))
+}
+
+/// Takes the samples of layer `k`.
+priv fn Sweep.fill(mut s: Sweep, b: Body, k: u64) {
+    let across = (s.nx + BLOCK - 1) / BLOCK
+    let up = (s.ny + BLOCK - 1) / BLOCK
+    let layer = k % 2
+    let half = BLOCK.to_f32() * 0.5
+    // A block's far corner, with room for distances that grow a little faster than they should.
+    let reach = half * s.cell * 1.7321 * 1.35 + s.cell
+    for bj in 0..up {
+        for bi in 0..across {
+            let mid = LOW.add(v3(
+                (bi * BLOCK).to_f32() + half, (bj * BLOCK).to_f32() + half, (k / BLOCK * BLOCK).to_f32() + half,
+            ).scale(s.cell))
+            let c = b.sample(mid)
+            let d: [f32; 6] = [0.0; 6]
+            let near = false
+            for q in 0..PARTS {
+                d[q] = c.solid(q)
+                if d[q].abs() < reach { near = true }
+            }
+            let slot = bj * across + bi
+            if slot == s.near.len() { s.near.push(near) } else { s.near[slot] = near }
+            for j in bj * BLOCK..std.num.min((bj + 1) * BLOCK, s.ny) {
+                for i in bi * BLOCK..std.num.min((bi + 1) * BLOCK, s.nx) {
+                    let o = (j * s.nx + i) * PARTS
+                    if near {
+                        let e = b.sample(s.point(i, j, k))
+                        for q in 0..PARTS { d[q] = e.solid(q) }
+                    }
+                    for q in 0..PARTS { s.d[layer][o + q] = d[q] }
+                }
+            }
+        }
+    }
+}
+
+/// Distance at one corner of a cell: bit 0 of `c` steps along x, bit 1 along y, bit 2 along z.
+@inline
+priv fn Sweep.corner(s: Sweep, i: u64, j: u64, k: u64, c: u64, part: u64) -> f32 {
+    let o = ((j + ((c >> 1) & 1)) * s.nx + i + (c & 1)) * PARTS + part
+    s.d[(k + (c >> 2)) % 2][o]
+}
+
+/// Makes the vertices of the cells in layer `k`, and the squares that end there.
+priv fn Sweep.layer(mut s: Sweep, b: Body, k: u64) {
+    let across = (s.nx + BLOCK - 1) / BLOCK
+    let row = k % 2
+    for j in 0..s.ny - 1 {
+        for i in 0..s.nx - 1 {
+            let o = (j * s.nx + i) * PARTS
+            for q in 0..PARTS { s.at[row][o + q] = NONE }
+            if !s.near[j / BLOCK * across + i / BLOCK] { continue }
+            for q in 0..PARTS {
+                let solid: u32 = 0
+                for c in 0..8u64 { if s.corner(i, j, k, c, q) < 0.0 { solid += 1 } }
+                if solid == 0 || solid == 8 { continue }
+                s.at[row][o + q] = s.vertex(b, i, j, k, q)
+                s.squares(i, j, k, q)
+            }
+        }
+    }
+}
+
+/// Puts a vertex in the middle of where the surface crosses the cell's edges, then moves it onto the
+/// surface along the slope there, which is also its normal.
+priv fn Sweep.vertex(mut s: Sweep, b: Body, i: u64, j: u64, k: u64, q: u64) -> u32 {
+    let sum = math.Vec3.ZERO
+    let n: f32 = 0.0
+    for e in 0..3u64 {
+        let step = 1u64 << e
+        for c in 0..8u64 {
+            if (c & step) != 0 { continue }
+            let a = s.corner(i, j, k, c, q)
+            let z = s.corner(i, j, k, c | step, q)
+            if (a < 0.0) == (z < 0.0) { continue }
+            let t = a / (a - z)
+            let from = v3((c & 1).to_f32(), ((c >> 1) & 1).to_f32(), (c >> 2).to_f32())
+            sum = sum.add(from).add(if e == 0 { v3(t, 0.0, 0.0) } else if e == 1 { v3(0.0, t, 0.0) } else { v3(0.0, 0.0, t) })
+            n += 1.0
+        }
+    }
+    let p = s.point(i, j, k).add(sum.scale(s.cell / n))
+    let (d, slope) = b.slope(p, q, s.cell * 0.35)
+    let steep = slope.length()
+    let normal = slope.normalize_or_zero()
+    let move_by = std.f32.clamp(d / larger(steep, 0.3), s.cell * -0.4, s.cell * 0.4)
+    let id = s.skins[q].points.len().to_u32()
+    s.skins[q].points.push(p.sub(normal.scale(move_by)))
+    s.skins[q].normals.push(normal)
+    id
+}
+
+/// Distance to a part and how it changes, from the corners of a small tetrahedron.
+pub fn Body.slope(b: Body, p: math.Vec3, part: u64, h: f32) -> (f32, math.Vec3) {
+    let x = v3(1.0, -1.0, -1.0)
+    let y = v3(-1.0, 1.0, -1.0)
+    let z = v3(-1.0, -1.0, 1.0)
+    let o = math.Vec3.ONE
+    let dx = b.sample(p.add(x.scale(h))).solid(part)
+    let dy = b.sample(p.add(y.scale(h))).solid(part)
+    let dz = b.sample(p.add(z.scale(h))).solid(part)
+    let all = b.sample(p.add(o.scale(h))).solid(part)
+    ((dx + dy + dz + all) * 0.25, x.scale(dx).add(y.scale(dy)).add(z.scale(dz)).add(o.scale(all)).scale(0.25 / h))
+}
+
+/// The squares round the three grid edges that leave this cell's first corner. Every cell round them
+/// has been visited by now.
+priv fn Sweep.squares(mut s: Sweep, i: u64, j: u64, k: u64, q: u64) {
+    let inside = s.corner(i, j, k, 0, q) < 0.0
+    let row = k % 2
+    let here = (j * s.nx + i) * PARTS + q
+    let left = if i > 0 { here - PARTS } else { here }
+    let down = if j > 0 { here - s.nx * PARTS } else { here }
+    let corner = if i > 0 && j > 0 { down - PARTS } else { here }
+    if j > 0 && k > 0 && (s.corner(i, j, k, 1, q) < 0.0) != inside {
+        s.square(q, s.at[row][here], s.at[row][down], s.at[1 - row][down], s.at[1 - row][here], inside)
+    }
+    if i > 0 && k > 0 && (s.corner(i, j, k, 2, q) < 0.0) != inside {
+        s.square(q, s.at[row][here], s.at[1 - row][here], s.at[1 - row][left], s.at[row][left], inside)
+    }
+    if i > 0 && j > 0 && (s.corner(i, j, k, 4, q) < 0.0) != inside {
+        s.square(q, s.at[row][here], s.at[row][left], s.at[row][corner], s.at[row][down], inside)
+    }
+}
+
+/// `a` to `d` go round an edge clockwise seen from its far end.
+priv fn Sweep.square(mut s: Sweep, q: u64, a: u32, b: u32, c: u32, d: u32, inside: bool) {
+    if a == NONE || b == NONE || c == NONE || d == NONE { return }
+    let (p, r) = if inside { (b, d) } else { (d, b) }
+    // The shorter diagonal folds less.
+    let one = s.skins[q].points[a.to_u64()].distance_sq(s.skins[q].points[c.to_u64()])
+    let two = s.skins[q].points[b.to_u64()].distance_sq(s.skins[q].points[d.to_u64()])
+    let list = if one <= two { [a, p, c, a, c, r] } else { [a, p, r, p, c, r] }
+    for v in list { s.skins[q].indices.push(v) }
+}
