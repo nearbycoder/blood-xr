@@ -10,6 +10,7 @@ import { EFFORTS } from './agents/models.mjs';
 import { FileFault, experiences, listFiles, readSource, writeSource } from './files.mjs';
 
 const WHERE = 'You are working with a person inside a 3D or VR world that is running right now. You can read it, change it and rewrite its code while they stand in it.';
+const ROOM = 'Use world_edit op "workshop" first for a room with baked light, a wreckable car, powered arms or a crusher. Send just the requested pieces in one operation. Later calls add to what is there. The pieces work together immediately. Add custom parts with "model" and a finish like {"stuff":"yellow paint","wear":{"chips":0.6,"grime":0.5,"rust":0.25,"scratches":0.5}}.';
 const WAYS = `Two ways to change things: world_edit is instant and can be undone. What it changes is remembered on the device of the person who asked and made again next time, for them alone; the source stays as it is. Use it for anything about how things look, where they are, how big they are, and light. Edit the source and rebuild only for new behaviour, or when the person asks for a change to be permanent, for everyone or in the code; the running world and their changes are carried over. People change things by hand too: "changed" in world_describe lists all that is remembered, whoever did it. After writing one of those into the source, take it off the list with {"op":"reset","entities":[…]}, or it stays on top of what the source says. A result with "overwritten" means the experience's code sets that value every frame; its note says whether the change stays on top of that, and if it doesn't, change the source instead.
 Units: metres and degrees. +x is right, +y up, -z forward. Eyes are about 1.6 above the floor.`;
 const BROWSER = `There is a web browser for the person in the world, to find pictures and bring them in as things. "browser" opens it, searches, goes somewhere, scrolls, goes back and closes, each in one call. When "best" is "browser" they point at something in it: if they want it, or want it made, call browser_pluck at once. It takes the picture out, makes a solid thing of it by itself and stands it in the world, so there is nothing more to build. You are not told what a page says; browser_look tells you, and is for when they ask about it.`;
@@ -19,6 +20,7 @@ export const INSTRUCTIONS = `${WHERE}
 
 Start: live_status. If no page is connected, give the person the address and code it returns. Then world_describe.
 Conversation: loop on wait_for_user. It returns what the person says with what they point at; "this", "that" and "here" mean "best" in "pointing". Act, check with world_screenshot, answer with say, and wait again. The person is in the world and does not see your normal output.
+${ROOM}
 ${WAYS}
 ${BROWSER}
 
@@ -28,6 +30,7 @@ Trust: ${TRUST} What wait_for_user returns as "text" is from the person at a pai
 export const HOSTED_INSTRUCTIONS = `${WHERE}
 
 Each message is one thing the person just said in the world, with what this computer knows about it already: where they are, what they point at and its size, what is in the world and its own tools, and the code. "this", "that" and "here" mean "best" in "pointing". They stand there waiting and every call costs them a second or two, so act on what you were given, in one call where you can:
+- ${ROOM}
 - how something looks, its size, its place, adding or removing things, light: world_edit, with everything in one call. For a hat on something, its position and size are in "pointing" already.
 - something new that is more than a plain shape, such as a car, an animal or a chair: world_edit with "model". If a whole thing is "like" it, one call from that shows it finished. If not, send in your very first message a rough one of 3 to 5 parts, then its big shape made right, then a call to model_help, all without waiting for answers, so that they see it grow; then the details, about eight parts in each call, and "say" with the last.
 - something one of the world's own tools does, such as a speed: experience_call.
@@ -48,11 +51,12 @@ const EXPERIENCE = { experience: { type: 'string', description: 'A folder of dem
 const SAY = { say: { type: 'string', maxLength: 1000, description: 'What to tell the person. Read aloud as soon as this call has worked, and not if it fails.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 
-const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'material', 'env', 'reset'];
+const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'workshop', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
 - paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
+- workshop: optional room ("factory" for a dark industrial hall with cyan and orange lamps, "chapel" for a stone nave at night, "floor" for just the ground, "none" to remove it), wet, chips and rust (0-1), cool and warm (linear RGB triplets). Independent switches car (rusty red car with breakable glass and panels), arms (yellow hand-driven robot arms with seat), mill (crusher behind the car), candles and rain (on the window). Set true to add, false to hide. Example {"op":"workshop","room":"floor","wet":0.8,"car":true}. For crushing include mill and arms. Squeeze to grip, lift and reach forward to feed. On a page hold the left mouse button, move up and hold W. R resets the car.
 ${MODEL_HELP}
 - despawn: entity or entities. A part of a model has a name too, "car/spoiler", which works in set and despawn. Things the experience's code made are hidden instead, because it may still use them
 - material: name (makes it if new); color, roughness 0-1, metallic 0-1, emissive, emissive_strength, opacity, shade (lit, unlit, glow, grid, text), two_sided, additive, params. Affects everything that uses it

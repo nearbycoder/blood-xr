@@ -1,0 +1,89 @@
+namespace bxr.live
+
+//+agent
+fn empty_bay() -> bxr.workshop.Options {
+    bxr.workshop.Options { room:0, car:false, arms:false, mill:false, rain:false, candles:false }
+}
+
+fn design(d: bxr.workshop.Options) -> str {
+    if d.room == 0 && !d.car && !d.arms && !d.mill && !d.rain && !d.candles { return "" }
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_str("room", ["none","factory","chapel","floor"][d.room.to_u64()])
+    o.field_bool("car",d.car)
+    o.field_bool("arms",d.arms)
+    o.field_bool("mill",d.mill)
+    o.field_bool("rain",d.rain)
+    o.field_bool("candles",d.candles)
+    put_field(mut o,"wet",d.wet)
+    put_field(mut o,"chips",d.chips)
+    put_field(mut o,"rust",d.rust)
+    put_vec3(mut o,"cool",d.cool)
+    put_vec3(mut o,"warm",d.warm)
+    o.end_object()
+    o.finish()
+}
+
+fn options(v: std.json.Value, old: bxr.workshop.Options) -> bxr.workshop.Options fails { Fault } {
+    only(v, "workshop", ["room","car","arms","mill","rain","candles","wet","chips","rust","cool","warm"])?
+    let d = old
+    if v.get_view("room") is .Some(a) {
+        d.room = match words(a,"room")? {
+            "none" => 0u32
+            "factory" => 1u32
+            "chapel" => 2u32
+            "floor" => 3u32
+            _ => fail Fault { text: "room takes factory, chapel, floor or none" }
+        }
+    }
+    if v.get_view("car") is .Some(a) { d.car = flag(a,"car")? }
+    if v.get_view("arms") is .Some(a) { d.arms = flag(a,"arms")? }
+    if v.get_view("mill") is .Some(a) { d.mill = flag(a,"mill")? }
+    if v.get_view("rain") is .Some(a) { d.rain = flag(a,"rain")? }
+    if v.get_view("candles") is .Some(a) { d.candles = flag(a,"candles")? }
+    if v.get_view("wet") is .Some(a) { d.wet = std.f32.clamp(number(a,"wet")?,0.0,1.0) }
+    if v.get_view("chips") is .Some(a) { d.chips = std.f32.clamp(number(a,"chips")?,0.0,1.0) }
+    if v.get_view("rust") is .Some(a) { d.rust = std.f32.clamp(number(a,"rust")?,0.0,1.0) }
+    if v.get_view("cool") is .Some(a) { d.cool = colour(a,"cool")? }
+    if v.get_view("warm") is .Some(a) { d.warm = colour(a,"warm")? }
+    d
+}
+
+fn Live.install(mut l: Live, mut w: bxr.World, d: bxr.workshop.Options) {
+    l.workshop_text = design(d)
+    if l.workshops.len() == 0 {
+        if l.workshop_text.is_empty() { return }
+        l.workshops.push(bxr.workshop.Stage.new(mut w,d))
+    } else { l.workshops[0].change(mut w,d) }
+    l.build_room = !l.workshop_text.is_empty()
+}
+
+fn Live.restore_room(mut l: Live, mut w: bxr.World, text: str) {
+    if text.is_empty() { l.install(mut w,empty_bay()); return }
+    let d = options(read_source(text),empty_bay()) catch { Fault { .. } => { return } }
+    l.install(mut w,d)
+}
+
+fn Live.workshop(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    if w.count()+1200 >= bxr.MAX_INSTANCES { fail Fault { text: "There is too little space for the workshop" } }
+    let was = if l.workshops.len() == 0 { empty_bay() } else { l.workshops[0].design }
+    let d = options(v,was)?
+    let before = l.workshop_text.clone()
+    l.install(mut w,d)
+    step.changes.push(Change.Workshop { before, after:l.workshop_text.clone() })
+    if l.build_room { return "{\"ok\":true,\"building\":true}" }
+    "{\"ok\":true}"
+}
+
+/// The held machine takes the grips and keys. A room alone leaves the world's controls alone.
+pub fn Live.operate(mut l: Live, mut w: bxr.World, f: bxr.input.Frame) -> bool {
+    if l.workshops.len() == 0 || !l.workshops[0].driving() { return false }
+    l.workshops[0].tick(mut w,f)
+    true
+}
+
+/// Put the light back after a world with its own sky has updated.
+pub fn Live.illuminate(mut l: Live, mut w: bxr.World, f: bxr.input.Frame) {
+    if l.workshops.len() > 0 && !l.workshops[0].driving() { l.workshops[0].tick(mut w,f) }
+}
+//-agent

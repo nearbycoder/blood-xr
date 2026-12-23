@@ -38,7 +38,11 @@ pub fn bxr_parts(which: u32, mut out: [u8]) -> u32 {
   for (const [i, name] of Object.keys(models).entries()) {
     const size = e.bxr_parts(i, at, capacity);
     const text = new TextDecoder().decode(new Uint8Array(e.memory.buffer, at, size));
-    const rows = JSON.parse(text);
+    // Ten micrometres are well below the finest bevel in these two models.
+    const rows = JSON.parse(text, (_, v) => typeof v === 'number' ? +v.toFixed(5) : v);
+    for (const [, , spec] of rows) {
+      for (const k of ['look', 'at', 'turn', 'axis', 'mirror', 'copies', 'around', 'scale']) delete spec[k];
+    }
     output += '\nconst ' + name + ': str = r##"[\n' + rows.map(row => JSON.stringify(row)).join(',\n') + '\n]"##\n';
   }
   writeFileSync(join(root, 'demos/crusher/parts.blood'), output);
