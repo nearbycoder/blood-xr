@@ -12,6 +12,7 @@ import { chooseFrameRate, openSession, SessionError } from './xr/session.js';
 
 const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant step
 const SHARPEST = 2; // canvas pixels per CSS pixel; phones report 3, which costs twice the pixels for little
+const OURS = 'bxr.'; // keys the engine saves about the person, once for every experience on the site
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
 
 async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
@@ -412,6 +413,7 @@ class App {
     // Nothing under the cursor keeps the last distance; jumping back would move the ray, which
     // could find the thing again and flicker.
     if (pointed > 0) this.controls.pointed(pointed);
+    this.controls.carried = x.out[abi.OUT_WALKS] !== 0;
     if (++this.frames === 1 && this.#options.onStart) renderer.ready().then(this.#options.onStart);
     if (x.out[abi.OUT_EVENTS]) this.#events();
     return this.x === x;
@@ -511,7 +513,7 @@ class App {
   // Storage throws in private windows and when full. Losing a high score is better than stopping.
   #save(key, value) {
     try {
-      localStorage.setItem(this.#prefix + key, value);
+      localStorage.setItem((key.startsWith(OURS) ? '' : this.#prefix) + key, value);
     } catch { /* see above */ }
   }
 
@@ -521,6 +523,7 @@ class App {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
         if (key.startsWith(this.#prefix)) x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
+        else if (key.startsWith(OURS)) x.restore(key, localStorage.getItem(key));
       }
     } catch { /* see above */ }
   }

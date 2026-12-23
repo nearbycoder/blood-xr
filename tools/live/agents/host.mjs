@@ -2,16 +2,17 @@
 // one turn of it. Nothing else starts a turn: no timer, no retry, no other app when one hits a limit.
 // An app is opened as soon as it is chosen, so that the first answer doesn't wait for it to start.
 import { EventEmitter } from 'node:events';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from '../mcp.mjs';
-import { HOSTED_INSTRUCTIONS, createTools, fromWorld } from '../tools.mjs';
+import { Context } from '../context.mjs';
+import { HOSTED_INSTRUCTIONS, ToolFault, createTools, fromWorld } from '../tools.mjs';
 import { APPS, inspect } from './apps.mjs';
 import { ClaudeAgent, approveTool } from './claude.mjs';
 import { Door } from './door.mjs';
-import { Choices, EFFORTS, NOTHING, askingWish, effortName, modelWish } from './models.mjs';
+import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
 
 const MAX_QUEUE = 10;
@@ -28,7 +29,7 @@ const MAX_ANSWER = 4000;
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
-  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false;
+  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false; #context; #ways; #now = null; #answered = false;
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
@@ -39,7 +40,11 @@ export class Host extends EventEmitter {
     this.#options = { model, effort };
     this.#choices = new Choices(home);
     if (allowAll) this.#choices.asking = false;
-    this.#tools = createTools(bridge, { ask: (request) => this.#ask(request) });
+    this.#context = new Context(bridge);
+    this.#tools = createTools(bridge, {
+      ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
+    });
+    this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
     bridge.on('agent', (m) => this.#told(m));
@@ -211,13 +216,6 @@ export class Host extends EventEmitter {
     // The word alone is the quickest stop button there is in a headset.
     if (/^\s*new conversation[\s.!]*$/i.test(m.text)) return void this.forget().then(() => this.#speak(m, 'This is a new conversation.')).catch(() => {});
     if (this.#running && /^\s*(stop|cancel|stop it|never ?mind)[\s.!]*$/i.test(m.text)) return this.stop();
-    const asking = askingWish(m.text);
-    if (asking !== null) {
-      this.asking(asking);
-      return void this.#speak(m, asking ? 'I will ask you first from now on.' : 'I will stop asking, and just do it. Say "ask me first" to change that.');
-    }
-    const wish = modelWish(m.text, this.#using);
-    if (wish) return void this.#speak(m, this.#grant(wish));
     if (this.#queue.length >= MAX_QUEUE) return this.#bridge.tell({ type: 'note', text: `${this.#app.name} is still busy, so that was not passed on.` });
     this.#queue.push(m);
     if (this.#warming) this.#set('starting');
@@ -225,13 +223,14 @@ export class Host extends EventEmitter {
     this.#begin();
   }
 
-  /** Answers a wish about the model here, without spending a turn on it. */
-  #grant(wish) {
-    const before = this.#shown();
-    if (!wish.ask && !this.use(wish)) return `${this.#app.name} can't do that with ${before.model}.`;
-    const { model, effort } = this.#shown();
-    if (wish.ask) return `${this.#app.name} is using ${model || 'the model it chose itself'}${effort ? `, with ${effort} effort` : ''}.`;
-    return wish.effort ? `${model} now thinks with ${effort} effort.` : `This is ${model} now.`;
+  /** For the agent, when the person asks it for another model. It can't stop itself from asking: a world could have talked it into that. */
+  #settings({ model, effort, ask_first: asks }) {
+    if (asks) this.asking(true);
+    const found = model === undefined ? undefined : findModel(this.#using.models, model);
+    const has = () => this.#using.models.filter((m) => !m.older).map((m) => m.name).join(', ');
+    if (found === null) throw new ToolFault(`There is no model "${model.slice(0, 60)}". There are: ${has()}.`);
+    if ((found || effort) && !this.use({ model: found?.id, effort })) throw new ToolFault(`${found?.name ?? this.#shown().model} takes ${(found ?? this.#using.models.find((m) => m.id === this.#using.model))?.efforts.join(', ') || 'no effort setting'}.`);
+    return { app: this.#app.name, ...this.#shown(), models: has(), asks_first: this.#choices.asking };
   }
 
   /** Takes up what was said, unless a turn is running or the app is being changed. */
@@ -289,24 +288,40 @@ export class Host extends EventEmitter {
     const turn = ++this.#turn;
     this.#speaker = this.#page(m);
     this.#set('working');
+    this.#now = m;
+    this.#answered = false;
     let answer;
-    try { answer = await this.#agent.turn(prompt(m)); } catch (e) {
+    try {
+      const known = this.#speaker ? await this.#context.about(m, this.#speaker) : {};
+      if (this.#stopping) return await this.#speak(m, 'Stopped.');
+      answer = await this.#agent.turn(prompt({ ...m, ...known }));
+    } catch (e) {
       if (e.kind !== 'gone' || again) throw e;
       // The conversation it was to go on with no longer exists, so nothing was sent to a model yet.
       this.#remember(this.#app.id, null);
       await this.#drop(e);
       await this.#open();
       return this.#one(m, true);
-    } finally { this.#send(true); }
+    } finally { this.#now = null; this.#send(true); }
     if (answer.session) this.#remember(this.#app.id, answer.session);
     this.#bridge.tell({ type: 'agent_progress', turn, done: true, stopped: answer.stopped });
+    // What it said with a change that worked was the answer, and a full stop is how it adds nothing.
+    if (!answer.stopped && this.#answered && !/[\p{L}\p{N}]/u.test(answer.text)) return;
     // Some apps end the turn when something is refused.
     await this.#speak(m, answer.stopped ? (this.#stopping ? 'Stopped.' : `${this.#app.name} stopped there.`) : answer.text || `${this.#app.name} finished without saying anything.`);
+  }
+
+  /** Something the agent says while its turn goes on. */
+  async #aside(text) {
+    if (!this.#now || this.#stopping) return;
+    this.#answered = true;
+    await this.#speak(this.#now, text);
   }
 
   async #open(early = false) {
     if (!early) this.#set('starting');
     this.#cold = false;
+    this.#context.forget();
     const app = this.#app;
     const ask = (request) => this.#ask(request);
     const wanted = this.#wanted();
@@ -322,7 +337,7 @@ export class Host extends EventEmitter {
       app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p), using: (u) => this.#uses(u),
     });
     let opened;
-    try { opened = await this.#agent.open(this.#sessions()[app.id]?.[this.#bridge.root]); } catch (e) {
+    try { opened = await this.#agent.open(this.#session(app.id)); } catch (e) {
       // A model chosen a while ago may be gone. That is no reason to fail for ever.
       if (!kept || !['failed', 'crashed'].includes(e.kind)) throw e;
       this.#choices.keep(app.id, {});
@@ -431,18 +446,25 @@ export class Host extends EventEmitter {
 
   #sessions() { try { return JSON.parse(readFileSync(this.#file, 'utf8')) ?? {}; } catch { return {}; } }
 
+  /** None from before the instructions or tools changed: an agent goes on as it did then, whatever it is told now. */
+  #session(app) {
+    const kept = this.#sessions()[app]?.[this.#bridge.root];
+    return kept?.ways === this.#ways ? kept.id : undefined;
+  }
+
   #remember(app, session) {
+    if ((this.#session(app) ?? null) === (session ?? null)) return;
     const all = this.#sessions();
-    if (all[app]?.[this.#bridge.root] === (session ?? undefined)) return;
-    all[app] = { ...all[app], [this.#bridge.root]: session ?? undefined };
+    all[app] = { ...all[app], [this.#bridge.root]: session ? { id: session, ways: this.#ways } : undefined };
     mkdirSync(join(this.#file, '..'), { recursive: true, mode: 0o700 });
     writeFileSync(this.#file, JSON.stringify(all), { mode: 0o600 });
   }
 }
 
-/** One turn: the person's words, then what the world says about where they were, fenced off. */
-export function prompt({ text, how, device, pointing, pointing_at_start }) {
-  return `The person ${how === 'spoken' ? 'said' : 'typed'} on ${device}:\n${text}\n\nWhere they are and what they point at, from the running world:\n${fromWorld({ pointing, ...(pointing_at_start ? { pointing_at_start } : {}) }).text}`;
+/** One turn: the person's words, then the code, then what the world says about itself and where they were, fenced off. */
+export function prompt({ text, how, device, pointing, pointing_at_start, world, code }) {
+  const told = { ...(world ? { world } : {}), pointing, ...(pointing_at_start ? { pointing_at_start } : {}) };
+  return `The person ${how === 'spoken' ? 'said' : 'typed'} on ${device}:\n${text}\n${code ? `\n${code}\n` : ''}\nWhere they are and what they point at, from the running world:\n${fromWorld(told).text}`;
 }
 
 /** Shows characters that could hide or reorder part of a request. */
@@ -466,6 +488,6 @@ function besides(more, text) {
 const DOING = {
   world_describe: 'Looking around', world_list: 'Looking around', world_get: 'Looking closely', world_pointing: 'Looking where you point', world_screenshot: 'Looking at the picture',
   world_edit: 'Changing the world', world_undo: 'Undoing', experience_tools: 'Looking around', experience_call: 'Using the experience', source_read: 'Reading the code', source_write: 'Changing the code',
-  rebuild: 'Building', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
+  rebuild: 'Building', agent_settings: 'Changing its settings', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
 };
 const doingWords = (name) => DOING[name] ?? 'Working';

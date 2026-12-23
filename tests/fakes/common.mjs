@@ -58,7 +58,8 @@ export async function mcp({ command, args: list, env = {} }) {
   return { tools, call: (name, input) => request('tools/call', { name, arguments: input }), close: () => child.stdin.end() };
 }
 
-const has = (text, word) => new RegExp(`\\n${word}\\b|^${word}\\b`, 'm').test(text);
+/** What the person said, without what came along with it. */
+const has = (all, word, text = /^The person [^\n]*:\n([^]*?)\n\n/.exec(all)?.[1] ?? all) => new RegExp(`\\n${word}\\b|^${word}\\b`, 'm').test(text);
 
 /** One turn. Returns the answer, or throws. `ways` has the app's own way to do each thing. */
 export async function act(text, { tools, use, allowed, say, stopped }) {
@@ -70,9 +71,21 @@ export async function act(text, { tools, use, allowed, say, stopped }) {
     const r = await tools.call('world_edit', { operations: [{ op: 'set', entities: ['1:2', '2:3'], color: 'blue' }] });
     return r.isError ? `It failed: ${r.content[0].text}` : 'It is blue now.';
   }
+  if (has(text, 'tint')) {
+    use('world_edit');
+    const bad = has(text, 'tint nothing');
+    const r = await tools.call('world_edit', { operations: [{ op: bad ? 'tint' : 'set', entity: '1:2', color: 'blue' }], say: 'It is tinted.' });
+    return r.isError ? "That didn't work." : has(text, 'tint and more') ? 'There is more to it.' : '.';
+  }
+  const settings = /switch to (\w+)|(ask me first)|(which model)/i.exec(text);
+  if (settings) {
+    use('agent_settings');
+    const r = await tools.call('agent_settings', { ...(settings[1] ? { model: settings[1] } : {}), ...(settings[2] ? { ask_first: true } : {}) });
+    return r.content[0].text;
+  }
   if (has(text, 'page')) {
     use('source_write');
-    const r = await tools.call('source_write', { path: 'index.html', find: '<title>', replace: '<title>x', rebuild: false });
+    const r = await tools.call('source_write', { path: 'index.html', edits: [{ find: '<title>', replace: '<title>x' }], rebuild: false });
     return r.isError ? r.content[0].text : 'Changed.';
   }
   if (has(text, 'shell')) return (await allowed()) ? 'It ran.' : 'It was refused.';

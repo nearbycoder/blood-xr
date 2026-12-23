@@ -1,4 +1,5 @@
-// Builds fixtures/portal, an experience whose right trigger follows a link and whose menu button traps.
+// Builds the experiences in fixtures/. `portal`'s right trigger follows a link and its menu button traps;
+// `moves` is a hall to get about in.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -7,17 +8,21 @@ import { publish } from '../../tools/live/publish.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 
-export function buildPortal() {
-  const out = `${root}dist/portal.wasm`;
-  const folder = `${root}fixtures/portal/`;
-  const newest = Math.max(...readdirSync(folder).map((file) => statSync(folder + file).mtimeMs));
+export const buildPortal = () => buildFixture('portal');
+
+/** Builds fixtures/<name> to dist/<name>.wasm when its own files or the engine's are newer. */
+export function buildFixture(name) {
+  const out = `${root}dist/${name}.wasm`;
+  const folder = `${root}fixtures/${name}/`;
+  const sources = [folder, `${root}engine/`].flatMap((at) => readdirSync(at, { recursive: true }).map((file) => at + file));
+  const newest = Math.max(...sources.map((file) => statSync(file).mtimeMs));
   if (existsSync(out) && statSync(out).mtimeMs > newest) return;
   mkdirSync(`${root}dist`, { recursive: true });
   // Test files run at the same time, and one must not read what another is writing.
   const mine = `${out}.${process.pid}.tmp`;
   for (;;) {
     try {
-      execFileSync('blood', ['build', 'fixtures/portal', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', mine], {
+      execFileSync('blood', ['build', `fixtures/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', mine], {
         cwd: root, env: toolEnv(), stdio: ['ignore', 'ignore', 'pipe'],
       });
       break;
