@@ -45,7 +45,7 @@ function lens(input, at, x, yaw) {
 }
 
 /** The input for frame `n`: looking around, with both controllers waving and pressing. */
-function moment(n, desk) {
+export function moment(n, desk) {
   const input = new Float32Array(abi.IN_WORDS);
   const t = n / 90;
   input[abi.IN_TIME] = t;
