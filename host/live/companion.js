@@ -24,7 +24,7 @@ const DOING = 25;
 export class Companion {
   #live; #app; #sent = {}; #log = []; #heard = ''; #hints = 0; #kind = 0; #mode = 0; #next = 0; #passing = null; #meant = null;
   #target = null; #choices = []; #tries = new Map(); #page = 0;
-  #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = true; #busy = false; #doing = false; #talked = false;
+  #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = true; #busy = false; #doing = false; #talked = false; #coming = '';
   panel = null;
 
   constructor(live, app) {
@@ -47,9 +47,15 @@ export class Companion {
     });
     live.addEventListener('heard', ({ detail }) => { this.#heard = detail.text; this.#show(); });
     live.addEventListener('said', ({ detail }) => {
-      this.#heard = '';
+      this.#heard = this.#coming = '';
       add(YOU, `You: ${detail.text}`);
       this.#caption(detail.text, live.state.agent.id || live.state.agentListening ? `${this.#name} is on it` : 'Sent', DOING);
+    });
+    // The agent's words as they come, long before it is done. See `agent.js` for what these are.
+    live.addEventListener('message', ({ detail: m }) => {
+      if (m.type !== 'agent_progress') return;
+      this.#coming = m.text ? this.#coming + m.text : '';
+      if (this.#coming.trim()) this.#caption(this.#coming.trim(), `${this.#name} is working on it`, DOING);
     });
     live.addEventListener('reply', ({ detail }) => { add(AGENT, `${this.#name}: ${detail.text}`); this.#caption(detail.text, this.#name); });
     live.addEventListener('note', ({ detail }) => {

@@ -8,15 +8,15 @@ import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
 mkdirSync('dist/shots', { recursive: true });
 
 /** Heights of the three large screens, and what is on the bar under them: metres from the middle. */
-const TALK = 0.45396, ASK = 0.37972;
+const TALK = 0.46096, ASK = 0.37972;
 const under = (high) => {
   const y = -high / 2 - 0.036;
   return { pin: [-0.196, y], grip: [-0.03, y], fold: [0.151, y], close: [0.212, y], corner: [0.252, -high / 2 - 0.075] };
 };
 /** Where things are on the open panel, from its middle. Mirrors `Talk.new` in engine/live/panel_screens.blood. */
 export const SPOTS = {
-  ...under(TALK), voice: [-0.037, 0.184], model: [0.0755, 0.184], switch: [0.181, 0.184], earlier: [0.195, 0.0686], later: [0.195, 0.0106],
-  undo: [-0.1565, -0.1155], redo: [-0.0215, -0.1155], commands: [0.135, -0.1155], talk: [-0.054, -0.177], stop: [0.17, -0.177],
+  ...under(TALK), voice: [-0.037, 0.184], model: [0.0755, 0.184], switch: [0.181, 0.184], earlier: [0.195, 0.0651], later: [0.195, 0.0071],
+  undo: [-0.1565, -0.119], redo: [-0.0215, -0.119], commands: [0.135, -0.119], talk: [-0.054, -0.1805], stop: [0.17, -0.1805],
 };
 /** On a question. */
 export const ASKED = { ...under(ASK), refuse: [-0.139, -0.1399], allow: [0.031, -0.1399], more: [0.17, -0.1399] };

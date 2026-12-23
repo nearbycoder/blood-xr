@@ -5,8 +5,7 @@ import { writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { ASKED, item, SPOTS, visit, withTravel, WRIST } from './live-panel-kit.mjs';
 
-/** Widths of the plates as they are drawn. The caption's is a rounder mesh, stretched. */
-const MAIN = 0.48, PILL = 0.17, SMALL = 0.24, CAPTION = 0.4468;
+const MAIN = 0.48, PILL = 0.17, SMALL = 0.24;
 const far = (a, b) => Math.hypot(...a.pos.map((v, i) => v - b.pos[i]));
 
 async function moving(t, options = {}) {
@@ -200,8 +199,16 @@ test('folded it still tells, and it is there again after a reload', { timeout: 9
 });
 
 test('talking with Y shows a caption and never the panel', { timeout: 90_000 }, async (t) => {
-  const { page, errors, flags, png, seen } = await moving(t);
+  const { page, errors, flags, png, seen, press } = await moving(t);
   await page.evaluate(() => app.live.setAgent({ id: 'claude', name: 'Claude Code', working: false, agents: [] }));
+  await page.evaluate(() => {
+    /** Collects the captions the panel is told, until the function it returns is called. */
+    window.panelTold = () => {
+      const { panel } = companion, { tell } = panel, all = [];
+      panel.tell = function (m) { if (m.caption) all.push(m.caption.text); return tell.call(this, m); };
+      return () => { panel.tell = tell; return all; };
+    };
+  });
   await page.evaluate(() => { headset.controllers.left.updateButtonValue('y-button', 1); });
   await page.waitForFunction(() => app.live.state.talking);
   await page.evaluate(async () => { speech.on.say('put a small lantern by the door'); await me.frames(20); });
@@ -209,12 +216,21 @@ test('talking with Y shows a caption and never the panel', { timeout: 90_000 }, 
   await png('caption', [0.2, 0.4, 0.6, 0.55]);
   await page.evaluate(async () => { headset.controllers.left.updateButtonValue('y-button', 0); await me.frames(20); });
   assert.equal((await flags()).captioned, true, 'what was said stays while it is worked on');
+  // Its first words are shown as they come.
+  await page.evaluate(async () => {
+    const tell = panelTold();
+    for (const text of ['There is ', 'a lantern']) app.live.dispatchEvent(new CustomEvent('message', { detail: { type: 'agent_progress', turn: 1, text } }));
+    window.first = tell();
+    await me.frames(10);
+  });
+  assert.deepEqual(await page.evaluate(() => first), ['There is', 'There is a lantern']);
+  await png('working', [0.2, 0.4, 0.6, 0.55]);
   const long = 'There is a lantern by the door now. It flickers slowly, and its light is warm. I put it on the left, because the right side is where the door opens. If you want it brighter, say so, and if it is in the way I can hang it from the ceiling instead. I also made the wood around it a little darker so that it stands out at night.';
   await page.evaluate(async (text) => { app.live.dispatchEvent(new CustomEvent('reply', { detail: { text } })); await me.frames(20); }, long);
   await png('answer', [0.2, 0.4, 0.6, 0.55]);
-  const card = await seen(CAPTION);
-  assert.ok(card, 'the answer is there');
-  await page.evaluate(async (w) => { await me.aim('right', me.at(me.seen(undefined, w), [0.184, 0])); await me.press('right'); await me.frames(10); }, CAPTION);
+  assert.ok((await seen()).size[0] > 0.4, 'the answer is there');
+  await press([0.184, 0]);
+  await page.evaluate(() => me.frames(10));
   await png('answer-more', [0.2, 0.4, 0.6, 0.55]);
   await page.evaluate(async () => { app.live.dispatchEvent(new CustomEvent('reply', { detail: { text: 'Done.' } })); await me.frames(10); await me.aim('right', [1.5, 0.3, -1]); });
   assert.deepEqual(await flags().then(({ open, folded }) => ({ open, folded })), { open: false, folded: false });
