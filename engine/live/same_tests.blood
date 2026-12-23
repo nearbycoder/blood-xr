@@ -1,0 +1,204 @@
+/// A rebuild, or a later visit, where the code makes a few more or fewer things early on.
+namespace bxr.live
+
+/// A court with signs: rows of letters that share a few meshes, things under a hook, twins that nothing
+/// tells apart, and hardly a name. `tags` says what each is meant to be, whatever its handle.
+struct Court { w: bxr.World, l: Live, e: Vec<bxr.Entity> = [], tags: Vec<u64> = [] }
+
+/// `more` extra things come first, each with a mesh and a material of its own, and every `skip`th letter
+/// is left out. `late` letters are left out too, and as many like them made at the end. The gilt is
+/// `shine` rough, and the first row of letters hangs `drop` lower.
+fn court(more: u64, skip: u64, late: u64 = 0, shine: f32 = 0.5, drop: f32 = 0.0) -> Court {
+    let w = bxr.World.new()
+    let e: Vec<bxr.Entity> = []
+    let tags: Vec<u64> = []
+    for i in 0..more {
+        let mesh = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.01 * (i.to_f32() + 1.0))))
+        let skin = w.material(bxr.Material { roughness: 0.01 * (i.to_f32() + 1.0) })
+        e.push(w.spawn(mesh, skin, math.Vec3.new(i.to_f32(), 9.0, 0.0)))
+        tags.push(100_000 + i)
+    }
+    let glyphs: Vec<bxr.MeshId> = []
+    for i in 0..5u64 { glyphs.push(w.mesh(bxr.geo.cuboid(math.Vec3.new(0.1, 0.1 + 0.02 * i.to_f32(), 0.01)))) }
+    let ink = w.material(bxr.Material { color: math.Vec3.new(0.1, 0.1, 0.1) })
+    let gilt = w.material(bxr.Material { color: math.Vec3.new(0.8, 0.6, 0.2), metallic: 1.0, roughness: shine })
+    let hook = w.spawn(glyphs[0], gilt, math.Vec3.new(0.0, 3.0, 0.0))
+    e.push(hook)
+    tags.push(1)
+    for i in 0..120u64 {
+        if (skip > 0 && i % skip == 0) || i / 5 < late && i % 5 == 1 { continue }
+        let at = math.Vec3.new((i % 12).to_f32() * 0.12, 1.0 - (if i < 12 { drop } else { 0.0 }) + 0.3 * (i / 12).to_f32(), -3.0)
+        let it = w.spawn(glyphs[i * 7 % 5], if i % 24 < 12 { ink } else { gilt }, at)
+        if i % 10 == 3 { w.set_parent(it, .Some(hook)) }
+        e.push(it)
+        tags.push(1000 + i)
+    }
+    for i in 0..late {
+        let k = i * 5 + 1
+        e.push(w.spawn(glyphs[k * 7 % 5], if k % 24 < 12 { ink } else { gilt }, math.Vec3.new(i.to_f32(), 7.0, 0.0)))
+        tags.push(9000 + i)
+    }
+    // Sparks wait in one spot until they are wanted.
+    for i in 0..if skip > 0 { 6u64 } else { 8u64 } {
+        e.push(w.spawn(glyphs[1], gilt, math.Vec3.ZERO))
+        tags.push(5000 + i)
+    }
+    let l = Live.new("[]")
+    l.begin(w)
+    Court { w, l, e, tags }
+}
+
+fn Court.tagged(c: Court, tag: u64) -> Option<bxr.Entity> {
+    for i in 0..c.tags.len() { if c.tags[i] == tag { return .Some(c.e[i]) } }
+    .None
+}
+
+/// Each thing in `now` is as its code made it, or as the same thing was in `then`. Returns how many
+/// are the latter.
+fn nothing_swapped(now: Court, fresh: Court, then: Court) -> u64 {
+    let carried: u64 = 0
+    for i in 0..now.e.len() {
+        let is_now = look(now.w, now.e[i])
+        let made = look(fresh.w, fresh.e[i])
+        if differs(is_now, made) == 0 { continue }
+        let old = then.tagged(now.tags[i]) ?? { assert false; return 0 }
+        // Saved text has five decimals.
+        let was = look(then.w, old)
+        let m = differs(is_now, was) & ~same(is_now, was, 1023)
+        // Handles and numbers differ between the two by right.
+        assert (m & ~(MESH | MATERIAL | PARENT)) == 0
+        assert now.w.mesh_name(is_now.mesh) == then.w.mesh_name(then.w.mesh_of(old))
+        carried += 1
+    }
+    carried
+}
+
+fn stir_up(mut c: Court, mut r: std.rand.Rng) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.e.len() {
+        if r.below(3) != 0 { continue }
+        n += 1
+        match r.below(4) {
+            0 => c.w.set_shown(c.e[i], false)
+            1 => c.w.set_pos(c.e[i], c.w.pos(c.e[i]).add(math.Vec3.new(0.5, 0.0, 0.1)))
+            2 => c.w.set_color(c.e[i], 0xff00_00ff)
+            _ => c.w.set_scale(c.e[i], math.Vec3.splat(2.0))
+        }
+    }
+    n
+}
+
+test "a rebuild that makes more or fewer things early on moves nothing onto another" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let old = court(r.below(4), 0)
+    let base = old.l.pack(mut old.w, "")
+    let _ = stir_up(mut old, mut r)
+    let now = old.l.pack(mut old.w, "")
+    let more = r.below(6)
+    let skip = if r.below(3) == 0 { 0 } else { 2 + r.below(7) }
+    let late = r.below(4)
+    let n = court(more, skip, late)
+    let fresh = court(more, skip, late)
+    assert ok(std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now))?)
+    let carried = nothing_swapped(n, fresh, old)
+    // And it is still worth something: a letter that is there in both is the same letter.
+    assert carried > 5
+}
+
+test "the same code carries everything over" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let old = court(3, 0)
+    let base = old.l.pack(mut old.w, "")
+    let changed = stir_up(mut old, mut r)
+    let now = old.l.pack(mut old.w, "")
+    let n = court(3, 0)
+    let fresh = court(3, 0)
+    let report = std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now))?
+    assert report.get_view("not_matched") is .None
+    assert nothing_swapped(n, fresh, old) == changed
+}
+
+test "what a person changed stays on what they changed when things come before it" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let old = court(r.below(4), 0)
+    for i in 0..old.e.len() {
+        if r.below(4) != 0 { continue }
+        let id = id_text(old.e[i])
+        let edit = match r.below(4) {
+            0 => "\"shown\":false"
+            1 => "\"move\":[0,0.7,0]"
+            2 => "\"material\":\"material:${old.w.material_count() - 1}\""
+            _ => "\"scale\":2"
+        }
+        assert ok(ask(mut old.l, mut old.w, "{\"op\":\"set\",\"entity\":\"$id\",$edit}"))
+    }
+    let text = old.l.saved(old.w)
+    let more = r.below(6)
+    let skip = if r.below(3) == 0 { 0 } else { 2 + r.below(7) }
+    let late = r.below(4)
+    let n = court(more, skip, late)
+    let fresh = court(more, skip, late)
+    let _ = n.l.apply(mut n.w, std.json.Value.parse(text)?, r.below(2) == 0)
+    assert nothing_swapped(n, fresh, old) > 5
+    for i in 0..n.e.len() {
+        // The gilt has another number here.
+        let is_now = n.w.material_of(n.e[i])
+        if is_now != fresh.w.material_of(fresh.e[i]) { assert n.w.material_at(is_now).metallic == 1.0 }
+    }
+    // What had no place this time is remembered for the next.
+    let back = court(2, 0)
+    let _ = back.l.apply(mut back.w, std.json.Value.parse(n.l.saved(n.w))?, true)
+    assert back.l.count(back.w) == old.l.count(old.w)
+}
+
+test "a row that the code moves, or gives another finish, is still the same row" {
+    same_row(2, 0.5)
+    same_row(0, 0.9)
+}
+
+fn same_row(more: u64, shine: f32) {
+    let old = court(0, 0)
+    let base = old.l.pack(mut old.w, "")
+    let low = old.tagged(1003) ?? { assert false; return }
+    let high = old.tagged(1020) ?? { assert false; return }
+    assert ok(ask(mut old.l, mut old.w, "{\"op\":\"set\",\"entities\":[\"${id_text(low)}\",\"${id_text(high)}\"],\"color\":\"blue\"}"))
+    let hidden = old.tagged(1007) ?? { assert false; return }
+    old.w.set_shown(hidden, false)
+    let now = old.l.pack(mut old.w, "")
+    let n = court(more, 0, 0, shine, 0.4)
+    let fresh = court(more, 0, 0, shine, 0.4)
+    let report = std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now)) ?? std.json.Value.Null
+    assert ok(report) && report.get_view("not_matched") is .None
+    for i in 0..n.e.len() {
+        assert n.w.shown(n.e[i]) == (n.tags[i] != 1007)
+        assert n.w.pos(n.e[i]) == fresh.w.pos(fresh.e[i])
+        let c = seen_colour(n.w, n.e[i])
+        let blue = c.z > 0.5 && c.x < 0.2
+        assert blue == (n.tags[i] == 1003 || n.tags[i] == 1020)
+    }
+    // It is written down as this code has it, so the next visit finds it too.
+    let again = court(0, 0, 0, shine, 0.4)
+    let t = again.l.apply(mut again.w, std.json.Value.parse(n.l.saved(n.w)) ?? std.json.Value.Null, false)
+    assert t.done >= 2 && t.skipped == 0
+}
+
+test "a letter hidden on a sign is that letter after a rebuild, and only that" {
+    let old = court(0, 0)
+    let base = old.l.pack(mut old.w, "")
+    let hidden = old.tagged(1040) ?? { assert false; return }
+    old.w.set_shown(hidden, false)
+    let now = old.l.pack(mut old.w, "")
+    let n = court(5, 0)
+    let report = std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now))?
+    assert report.get_view("ids_shifted") is .Some(_)
+    for i in 0..n.e.len() { assert n.w.shown(n.e[i]) == (n.tags[i] != 1040) }
+}
+
+test "knowing everything in a big court is quick enough for a swap" {
+    let c = court(0, 0)
+    let mesh = c.w.mesh_of(c.e[0])
+    let ink = c.w.material_of(c.e[1])
+    for i in 0..5000u64 { let _ = c.w.spawn(mesh, ink, math.Vec3.new(i.to_f32(), 0.0, 0.0)) }
+    let k = known(c.w, mesh_keys(c.w), material_keys(c.w))
+    for i in 0..k.e.len() { assert k.find(k.prints[i]) == .Some(k.e[i]) }
+}

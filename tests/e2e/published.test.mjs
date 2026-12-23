@@ -5,26 +5,33 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { checkPage, checkSite, checkWasm } from '../../.github/check-site.mjs';
+import { checkPage, checkScript, checkSite, checkWasm } from '../../.github/check-site.mjs';
 import { publish } from '../../tools/live/publish.mjs';
 
 mkdirSync('dist/published', { recursive: true });
 
 for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/package.blood`))) {
-  test(`${name} is published without live editing`, (t) => {
-    const { out, bytes } = publish(name, `dist/published/${name}.wasm`);
-    const wasm = readFileSync(out);
-    t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
-    assert.deepEqual(checkWasm(wasm), []);
-    // The largest today, workbench with its physics, is 505 KB. Look at what brought in the rest.
-    assert.ok(bytes < 768 * 1024, `${bytes} bytes`);
-    const page = `demos/${name}/index.html`;
-    if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
-  });
+  for (const edit of [false, true]) {
+    test(edit ? `${name} has a build that can be changed by hand` : `${name} is published so that nothing can change it`, (t) => {
+      const { out, bytes } = publish(name, `dist/published/${name}${edit ? '.edit' : ''}.wasm`, { edit });
+      const wasm = readFileSync(out);
+      t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
+      assert.deepEqual(checkWasm(wasm, { edit }), []);
+      // The largest today are slicer, 728 KB, and nightwatch, 1370 KB to change. Look at what brought in the rest.
+      assert.ok(bytes < (edit ? 1536 : 768) * 1024, `${bytes} bytes`);
+      const page = `demos/${name}/index.html`;
+      if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
+    });
+  }
 }
 
 test('the check notices what must not be published', () => {
-  assert.match(checkWasm(readFileSync('dist/hello.wasm'))[0], /bxr_command/);
+  // Suites of this file run side by side, so it doesn't count on what the others have built.
+  const [hello, changed] = [false, true].map((edit) => readFileSync(publish('hello', `dist/published/check${edit ? '.edit' : ''}.wasm`, { edit }).out));
+  assert.match(checkWasm(readFileSync('dist/hello.wasm')).join(), /bxr_panel_boot.*bxr_command/);
+  assert.match(checkWasm(readFileSync('dist/hello.wasm'), { edit: true }).join(), /bxr_panel_boot, which only an agent uses/);
+  assert.match(checkWasm(changed).join(), /bxr_edit/);
+  assert.match(checkWasm(hello, { edit: true }).join(), /has no bxr_command/);
   assert.equal(checkPage('<!doctype html><meta name="bxr-live">').length, 1);
   assert.equal(checkPage('<script src="/host/run.js"></script>').length, 1);
   assert.equal(checkPage('<script src="https://cdn.example/x.js"></script>').length, 1);
@@ -39,4 +46,18 @@ test('the check notices what must not be published', () => {
     for (const file of ['a.gguf', 'a.gguf.neutts-sme', 'amelia.mtv', 'x.mlmodelc/w.bin', 'speak.py']) writeFileSync(join(site, file), '');
     assert.equal(checkSite(site).problems.filter((p) => p.includes('belongs to the voices')).length, 5);
   } finally { rmSync(site, { recursive: true, force: true }); }
+});
+
+test('the check notices a script that would let somebody else change a world', () => {
+  const edit = (code) => checkScript('host/edit/index.js', code).length;
+  for (const code of [
+    "new WebSocket('wss://x')", "addEventListener('message', f)", 'port.onmessage = f', 'new BroadcastChannel("x")', 'new EventSource(u)',
+    'const q = location.hash', 'new URL(document.referrer)', 'window.opener.x()', 'eval(text)', 'new Function(text)', 'setTimeout("x()")',
+    'box.innerHTML = name', 'import(where)', 'import(`./${name}.js`)',
+  ]) assert.ok(edit(code) > 0, code);
+  assert.equal(edit("import('./bar.js'); // no WebSocket here\n/* eval */ box.textContent = name; fetch('https://x');"), 0);
+  assert.equal(checkScript('host/live/client.js', '').length, 1);
+  assert.equal(checkScript('host/menu.js', "x.command('{}')").length, 1);
+  assert.equal(checkScript('host/menu.js', "import('./edit/index.js')").length, 1);
+  assert.equal(checkScript('host/menu.js', 'app.edit(true)').length, 0);
 });

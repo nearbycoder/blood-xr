@@ -64,7 +64,7 @@ The world lives in the headset, so it carries on without the computer. The page 
 ### Away from home
 
 - **Tailscale**, or another private network, puts the headset and the computer on one network wherever they are. Open the computer's address on that network, on the same port. These addresses (100.64.0.0/10) count as local here.
-- **The published site** works anywhere, with a real certificate and no warning, but nothing can be edited there.
+- **The published site** works anywhere, with a real certificate and no warning. There are no agents there, but anyone can [change things by hand](CHANGING.md) for themselves.
 
 There is no public tunnel. This server can rewrite source code, so it should not be on the internet.
 
@@ -206,7 +206,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
 | `agent_settings` | Its own model and effort, and asking you first, for an agent that Blood XR starts |
 
-Edits are instant, and a group of them is one undo step. They last until the page closes. To keep a change, the agent writes it into the source.
+Edits are instant, and a group of them is one undo step. Your own browser remembers them for the next visit, for you alone, together with what you [change by hand](CHANGING.md). To make a change permanent for everyone, the agent writes it into the source when you ask.
 
 A page can't see through the headset's cameras. In AR, a screenshot shows the virtual things without the room.
 
@@ -216,6 +216,7 @@ When a `.blood` file is saved, by you or the agent, the experience is rebuilt an
 
 - What happened since the start is kept: things that moved, live edits, where you walked to, loaded files and music.
 - A value that the new code itself changed takes the new code's value. That is the change you wanted to see.
+- When it isn't certain which new thing an old one is, the new code's value stands too. [Names help](CHANGING.md#when-the-worlds-code-changes).
 - Code that doesn't compile changes nothing. The agent gets the compiler's message, and the page shows it.
 - Code that stops with an error in its first 120 frames is put aside, and the old code carries on where it was.
 - Undo history starts afresh.
@@ -314,25 +315,26 @@ pub const TOOLS: str = r#"[{
     "params": {"type": "object", "properties": {"speed": {"type": "number"}}, "required": ["speed"]}
 }]"#
 
+pub fn keep(g: Game) -> str { "{\"spin\":${g.spin}}" }
+
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     if name == "spin" {
         g.spin = bxr.live.number_arg(args, "speed") ?? return "\"speed\" is a number."
         return "The ring turns at ${g.spin}."
     }
-    if name == "@save" { return "{\"spin\":${g.spin}}" }
     if name == "@load" { g.spin = bxr.live.number_arg(args, "spin") ?? g.spin; return "loaded" }
     ""
 }
 ```
 
-- With nothing to offer, use `TOOLS = "[]"` and return `""`.
-- The world survives new code by itself, but your `Game` struct starts afresh. Return what matters from `@save`, and read it back in `@load`.
-- Name the things people will talk about with `w.set_name(e, "lamp")`. Names also match things up between old and new code, where the order they are spawned in can change.
+- With nothing to offer, use `TOOLS = "[]"` and return `""` from both.
+- The world survives new code by itself, but your `Game` struct starts afresh. Return what matters from `keep`, as text, and read it back in `tool` under the name `@load`.
+- Name the things people will talk about with `w.set_name(e, "lamp")`. A name is also the surest way to find a thing again after a rebuild or on the next visit. [How things are found](CHANGING.md#when-the-worlds-code-changes) says what happens to those without one.
 - The package needs `bxr.live` among its `deps`. Copy `exports.blood` from `demos/hello` and change its namespace.
 
 ## Publishing
 
-`node tools/live/publish.mjs hello` builds without the live-editing exports: 89 KB instead of 742 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that. Starting agents is part of that server, so a published page can't do it or offer it.
+`node tools/build.mjs hello --publish` builds without what an agent uses, in two files: a small one that every visitor downloads, and one that is fetched when somebody [changes things by hand](CHANGING.md). The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that. Starting agents is part of that server, so a published page can't do it or offer it.
 
 ## Security
 

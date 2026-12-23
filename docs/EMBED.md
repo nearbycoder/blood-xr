@@ -33,6 +33,9 @@ Someone who asks their system for less motion always gets a Start button.
 | `app` | The running app from `host/run.js`, or `null`. |
 | `state` | `idle`, `loading`, `running` or `failed`. |
 
+`app.edit(true)` and `app.resetChanges()` let the person [change things](CHANGING.md) in the world for
+themselves. For that, put the `.edit.wasm` file beside the `.wasm`.
+
 Events don't bubble: `ready` (something is on screen), `enter` (`detail.mode`), `leave`, and `error`
 (`detail.code`, `detail.message`, and `detail.fatal` when it has stopped). The element already tells
 the person what went wrong and how to go on. `enter` can come before `ready` when someone goes
@@ -40,7 +43,7 @@ straight in from a poster.
 
 **Style** it with `--bxr-accent`, `--bxr-on-accent`, `--bxr-background`, `--bxr-radius`, `--bxr-gap`
 and `--bxr-font`, or `::part()`: `button`, `start`, `enter`, `enter-vr`, `enter-ar`, `leave`, `fill`,
-`bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
+`change`, `edit`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
 
 **Links.** `World.navigate(url)` in a headset opens another page of your site without leaving it, if
 that page has a `<blood-xr>`. Its experience runs on the host already loaded, and the page itself

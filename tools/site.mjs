@@ -10,10 +10,11 @@
 // Here, each marked part is written out again for every world in site/worlds.json that was built.
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { availableParallelism } from 'node:os';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { publish } from './live/publish.mjs';
+import { build } from './build.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'dist/site');
@@ -69,27 +70,33 @@ export function fill(html, worlds, up) {
 
 export const allWorlds = () => JSON.parse(readFileSync(join(root, 'site/worlds.json'), 'utf8'));
 
-/** Builds a world into the site, without the exports that let an agent change it. */
-function published({ id }, keep) {
-  if (!existsSync(join(root, `demos/${id}/index.html`))) return false;
-  const built = join(root, `dist/published/${id}.wasm`);
-  try {
-    if (!keep || !existsSync(built)) publish(id, built);
-    cpSync(built, join(out, `dist/${id}.wasm`));
-    return true;
-  } catch {
-    // `blood` has said why. One world that doesn't compile shouldn't take the site down with it.
-    console.error(`${id}: build failed, so the site leaves it out`);
-    return false;
-  }
+/** The files of a world: what every visitor gets, and what a page fetches when somebody changes things by hand. */
+const files = ({ id }) => [`${id}.wasm`, `${id}.edit.wasm`];
+
+/** Builds what isn't there yet, a few at a time, and returns the worlds that have both their files. */
+async function published(worlds, keep) {
+  const queue = worlds.flatMap((w) => files(w).map((file, i) => ({ w, edit: i === 1, built: join(root, 'dist/published', file) })))
+    .filter(({ built }) => !keep || !existsSync(built));
+  const failed = new Set();
+  await Promise.all(Array.from({ length: Math.min(4, Math.ceil(availableParallelism() / 2)) }, async () => {
+    while (queue.length) {
+      const { w, edit, built } = queue.shift();
+      const { ok, diagnostics } = await build(w.id, { publish: true, edit, out: built, optimize: false });
+      if (ok || failed.has(w)) continue;
+      failed.add(w);
+      // One world that doesn't compile shouldn't take the site down with it.
+      console.error(`${diagnostics}\n${w.id}: build failed, so the site leaves it out`);
+    }
+  }));
+  return worlds.filter((w) => !failed.has(w));
 }
 
 /** Writes dist/site and returns the worlds that are in it. `keep` uses worlds that are already built. */
-export function assemble({ keep = false } = {}) {
+export async function assemble({ keep = false } = {}) {
+  const worlds = await published(allWorlds().filter(({ id }) => existsSync(join(root, `demos/${id}/index.html`))), keep);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, 'dist'), { recursive: true });
-  mkdirSync(join(root, 'dist/published'), { recursive: true });
-  const worlds = allWorlds().filter((w) => published(w, keep));
+  for (const w of worlds) for (const file of files(w)) cpSync(join(root, 'dist/published', file), join(out, 'dist', file));
   if (!worlds.length) throw new Error('No world could be built, so there is no site.');
   const copy = (path, keep = () => true) => cpSync(join(root, path), join(out, path), { recursive: true, filter: (from) => keep(relative(root, from)) });
   const page = (from, to, change = (html) => html) => {
@@ -163,11 +170,11 @@ async function pictures(worlds) {
   };
   for (const w of worlds) {
     await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
-    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(bar) { display: none !important }' });
+    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(bar) { display: none !important }' });
     await page.waitForTimeout(w.pictureAfter ?? 4000);
     await save(`site/posters/${w.id}.webp`, 'image/webp', 0.8);
   }
-  worlds = assemble({ keep: true });
+  worlds = await assemble({ keep: true });
   await page.setViewportSize({ width: 1200, height: 630 });
   await page.goto(`http://localhost:${port}/`);
   // The card is the front page itself, once the blood has had time to run.
@@ -180,10 +187,10 @@ async function pictures(worlds) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const wants = (flag) => process.argv.includes(flag);
-  let worlds = assemble({ keep: wants('--keep') });
+  let worlds = await assemble({ keep: wants('--keep') });
   if (wants('--pictures')) {
     await pictures(worlds);
-    worlds = assemble({ keep: true });
+    worlds = await assemble({ keep: true });
   }
   console.log(`dist/site: ${worlds.map((w) => w.id).join(', ')}`);
   if (wants('--serve')) {
