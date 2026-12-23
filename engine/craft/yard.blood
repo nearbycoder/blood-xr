@@ -106,7 +106,7 @@ pub fn Yard.remake(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan, sourc
     let live = y.things[i].stage == .Live && !y.things[i].bodies.is_empty()
     let t = Thing {
         id: y.things[i].id, name: plan.name.clone(), source: source.clone(), plan: move plan, pos: y.things[i].pos, rot: y.things[i].rot
-        ridden: y.things[i].ridden, controls: y.things[i].controls, engine: y.things[i].engine, age: y.things[i].age
+        ridden: y.things[i].ridden, controls: y.things[i].controls, engine: y.things[i].engine, age: y.things[i].age, hold: y.things[i].hold, eager: y.things[i].eager
     }
     if live {
         t.start = y.phys.velocity(y.things[i].bodies[0])
@@ -132,7 +132,7 @@ fn Thing.fit(mut t: Thing, mut k: Kit, mut w: bxr.World, from: u64) {
     let gap = if n > 1 { std.f32.min(SPREAD / n.to_f32(), 0.06) } else { 0.0 }
     for i in from..n {
         t.born.push(t.age + (i - from).to_f32() * gap)
-        for b in dress(mut k, mut w, t.plan.parts[i], i) {
+        if !t.plan.parts[i].unseen { for b in dress(mut k, mut w, t.plan.parts[i], i) {
             let e = w.spawn(b.mesh, b.material, t.pos)
             w.set_color(e, b.tint)
             w.set_param(e, b.param)
@@ -141,7 +141,7 @@ fn Thing.fit(mut t: Thing, mut k: Kit, mut w: bxr.World, from: u64) {
             if b.motion == .BlurY || b.motion == .BlurZ || b.motion == .Flame || (b.motion == .Glow && b.share > 0.0) { w.set_pickable(e, false) }
             t.bits.push(b)
             t.looks.push(e)
-        }
+        } }
         t.told.push(if t.plan.parts[i].kind == .Lamp { 1.0 } else { 0.0 })
         t.reads.push(0.0)
         t.turns.push(0.0)
@@ -167,6 +167,7 @@ pub fn Yard.extend(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan) {
 /// Takes its bodies and its pieces away, and leaves the thing on the list.
 fn Yard.clear_away(mut y: Yard, mut w: bxr.World, i: u64) {
     y.things[i].take_down(mut y.phys)
+    y.things[i].take_off(mut w)
     for e in y.things[i].looks { w.despawn(e) }
     undress(mut y.kit, y.things[i].bits)
     y.pick_up_cards(i, mut w)
@@ -247,14 +248,93 @@ const EYES: math.Vec3 = math.Vec3 { x: 0.0, y: 0.68, z: -0.06 }
 /// The part a ray meets first, with its thing and how far away it is.
 pub fn Yard.aim(y: Yard, w: bxr.World, from: math.Vec3, dir: math.Vec3, reach: f32) -> Option<(u64, u64, f32)> {
     let hit = w.pick(from, dir, reach)?
-    y.owner(hit.entity)?
-    let (i, part) = y.owner(hit.entity)?
+    y.owner(w, hit.entity)?
+    let (i, part) = y.owner(w, hit.entity)?
     .Some((i, part, hit.distance))
 }
 
-/// Whose piece an entity is.
-pub fn Yard.owner(y: Yard, e: bxr.Entity) -> Option<(u64, u64)> {
+/// What something thrown or fired meets.
+@derive(Copy)
+pub struct Strike {
+    pub at: math.Vec3
+    pub distance: f32
+    pub body: Option<bxr.phys.BodyId> = .None
+    /// Where in `things` it is.
+    pub thing: Option<u64> = .None
+    pub wheel: bool = false
+}
+
+/// The first thing along a line, wheels too, which have no bodies for a ray to meet. It goes through `own`.
+pub fn Yard.strike(y: Yard, from: math.Vec3, dir: math.Vec3, reach: f32, own: Option<u32> = .None) -> Option<Strike> {
+    let at = from
+    let gone: f32 = 0.0
+    let best: Option<Strike> = .None
+    for _ in 0..8u64 {
+        let .Some(hit) = y.phys.raycast(at, dir, reach - gone) else { break }
+        let whose = y.of_body(hit.body)
+        gone += hit.distance
+        let mine = false
+        if whose is .Some(i) { mine = own == .Some(y.things[i].id) }
+        if !mine { best = .Some(Strike { at: hit.point, distance: gone, body: .Some(hit.body), thing: whose }); break }
+        gone += 0.02
+        at = hit.point.add(dir.scale(0.02))
+    }
+    let far = if best is .Some(b) { b.distance } else { reach }
     for i in 0..y.things.len() {
+        if y.things[i].rims.is_empty() || own == .Some(y.things[i].id) { continue }
+        let to = y.things[i].pos.sub(from)
+        let along = to.dot(dir)
+        let room = y.things[i].reach + y.things[i].middle.length() + 0.5
+        if along < -room || along > far + room || to.length_sq() - along * along > room * room { continue }
+        for k in 0..y.things[i].rims.len() {
+            let r = y.things[i].rims[k]
+            if r.role != .Wheel { continue }
+            let hub = y.hub(i, k).sub(from)
+            let near = hub.dot(dir)
+            let off = hub.length_sq() - near * near
+            if off > r.radius * r.radius { continue }
+            let d = std.f32.max(near - std.f32.sqrt(r.radius * r.radius - off), 0.0)
+            if near > 0.0 && d < far { far = d; best = .Some(Strike { at: from.add(dir.scale(d)), distance: d, body: .Some(y.things[i].bodies[r.body.to_u64()]), thing: .Some(i), wheel: true }) }
+        }
+    }
+    best
+}
+
+priv fn Yard.hub(y: Yard, i: u64, k: u64) -> math.Vec3 {
+    let (pos, rot) = y.phys.pose(y.things[i].bodies[y.things[i].rims[k].body.to_u64()])
+    pos.add(rot.mul_vec3(y.things[i].rim_place(k)))
+}
+
+/// Lets the air out of the tyre nearest to a point, for so many seconds. False if it has none near.
+pub fn Yard.flatten(mut y: Yard, i: u64, at: math.Vec3, seconds: f32) -> bool {
+    let best: Option<u64> = .None
+    let least: f32 = 1.5
+    for k in 0..y.things[i].rims.len() {
+        if y.things[i].rims[k].role != .Wheel || y.things[i].rims[k].flat > 0.0 { continue }
+        let d = y.hub(i, k).distance(at)
+        if d < least { least = d; best = .Some(k) }
+    }
+    let .Some(k) = best else { return false }
+    y.things[i].rims[k].flat = seconds
+    // It lurches to the side that gave way.
+    let hub = y.hub(i, k)
+    y.phys.impulse_at(y.things[i].bodies[0], y.things[i].rot.mul_vec3(math.Vec3.new(-y.things[i].rims[k].side * 0.5, 0.35, 0.0)).scale(y.things[i].mass), hub)
+    true
+}
+
+/// How many of its tyres are flat.
+pub fn Yard.flats(y: Yard, i: u64) -> u64 {
+    let n: u64 = 0
+    for r in y.things[i].rims { if r.flat > 0.0 { n += 1 } }
+    n
+}
+
+/// Whose piece an entity is.
+pub fn Yard.owner(y: Yard, w: bxr.World, e: bxr.Entity) -> Option<(u64, u64)> {
+    let top = e
+    for _ in 0..12u64 { let .Some(up) = w.parent_of(top) else { break }; top = up }
+    for i in 0..y.things.len() {
+        if y.things[i].wear.root == .Some(top) { return .Some((i, 0)) }
         for k in 0..y.things[i].looks.len() { if y.things[i].looks[k] == e { return .Some((i, y.things[i].bits[k].part.to_u64())) } }
     }
     .None
@@ -284,7 +364,8 @@ pub fn Yard.step(mut y: Yard, mut w: bxr.World, dt: f32, who: Person) {
         // It drives whoever sits in it too, until they take the wheel.
         let c = y.things[i].controls
         let idle = c.left.length() + c.right.length() + c.triggers.length() + c.brake < 0.1
-        if y.things[i].plan.pilot == .Race && (!y.things[i].ridden || idle) { y.race(i, dt) }
+        if y.things[i].hold { y.things[i].controls = Controls { brake: 1.0 } }
+        else if y.things[i].plan.pilot == .Race && (!y.things[i].ridden || idle) { y.race(i, dt) }
         else if !y.things[i].ridden && y.things[i].plan.pilot != .Nobody { y.things[i].pilot_controls(who.head, y.clock) }
         y.sense(i, who)
         y.things[i].read_controls(dt)
@@ -301,6 +382,11 @@ pub fn Yard.step(mut y: Yard, mut w: bxr.World, dt: f32, who: Person) {
 /// the last one left them, so draw before `step`, not after it.
 pub fn Yard.show(mut y: Yard, mut w: bxr.World, dt: f32) {
     for i in 0..y.things.len() { y.draw(mut w, i, dt) }
+    let i: u64 = 0
+    while i < y.things.len() {
+        // What wears a model that was taken away goes with it.
+        if y.things[i].plan.wear != "" && !y.things[i].carry_model(mut w, dt) { y.remove(mut w, i) } else { i += 1 }
+    }
     for s in y.shells { let (pos, _) = y.phys.pose(s.body); w.set_pos(s.look, pos) }
 }
 
@@ -315,7 +401,7 @@ priv fn Yard.sense(mut y: Yard, i: u64, who: Person) {
         let low = y.things[i].plan.low.y
         let from = y.phys.center(main)
         let under = from.y - (y.things[i].pos.y + low)
-        y.things[i].height = std.f32.max(y.below(i, from, 60.0) - std.f32.max(under, 0.0), 0.0)
+        y.things[i].height = std.f32.max(y.below(i, from, 2000.0) - std.f32.max(under, 0.0), 0.0)
     }
     for k in 0..y.things[i].ties.len() {
         let tie = y.things[i].ties[k]
@@ -373,14 +459,13 @@ priv fn Yard.run_parts(mut y: Yard, mut w: bxr.World, i: u64, who: Person, dt: f
     y.things[i].hit = 0.0
     let shots: [u32; 8] = [0u32; 8]
     let fired: u64 = 0
+    let pedal = y.things[i].plan.drive == .Car || y.things[i].plan.drive == .Bike || y.things[i].plan.drive == .Plane
+    let trigger = if pedal { c.a } else { c.triggers.y }
     for k in 0..y.things[i].plan.parts.len() {
         let kind = y.things[i].plan.parts[k].kind
         if y.things[i].plan.parts[k].run.is_empty() {
             // A gun nobody wired fires with the trigger, or with A where the trigger is a pedal.
-            if kind == .Gun {
-                let pedal = y.things[i].plan.drive == .Car || y.things[i].plan.drive == .Bike || y.things[i].plan.drive == .Plane
-                y.things[i].told[k] = if pedal { c.a } else { c.triggers.y }
-            }
+            if kind == .Gun { y.things[i].told[k] = trigger }
         } else {
             let (pos, _) = y.things[i].part_pose(y.phys, k)
             vars[VAR_NEAR] = pos.distance(who.head)
@@ -396,7 +481,7 @@ priv fn Yard.run_parts(mut y: Yard, mut w: bxr.World, i: u64, who: Person, dt: f
             for s in 0..std.num.min(slots, 32) { y.things[i].keep[from + s] = mind[s] }
         }
         if y.things[i].waits[k] > 0.0 { y.things[i].waits[k] -= dt }
-        if kind == .Gun && y.things[i].told[k] > 0.5 && y.things[i].waits[k] <= 0.0 && fired < 8 { shots[fired] = k.to_u32(); fired += 1 }
+        if kind == .Gun && (if y.things[i].plan.parts[k].joint == .Welded { y.things[i].told[k] } else { trigger }) > 0.5 && y.things[i].waits[k] <= 0.0 && fired < 8 { shots[fired] = k.to_u32(); fired += 1 }
         if kind == .Magnet { y.pull(i, k, y.things[i].told[k]) }
         if y.things[i].plan.parts[k].joint == .Welded { y.things[i].reads[k] = y.things[i].told[k] }
     }

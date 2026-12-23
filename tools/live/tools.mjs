@@ -133,6 +133,35 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     return flat(r);
   }
 
+  /** What `world_edit` does. A scene is worked out here into the edits it is made of. */
+  async function edited(a) {
+    const expand = (o) => bridge.library?.expand(o) ?? o;
+    if (!a.operations.some((o) => o.op === 'scene')) return [fromWorld(await world(a.device, a.operations.map(expand)))];
+    const build = async (device) => {
+      let plan;
+      const ops = [];
+      for (const edit of a.operations) {
+        if (edit.op !== 'scene') { ops.push(expand(edit)); continue; }
+        if (!plan && !edit.preset && !edit.replace) plan = (await world(device, { op: 'scene_plan' })).design?.plan?.design;
+        try {
+          plan = changePlan(plan, edit);
+          const subject = a.operations.find((o) => o.op === 'model' && Array.isArray(o.position));
+          if (!plan.focus && subject) plan.focus = subject.position;
+          ops.push(...compilePlan(plan));
+        } catch (e) { throw new ToolFault('Check the scene fields. ' + e.message); }
+      }
+      return world(device, ops);
+    };
+    if (a.device === 'all') return [fromWorld(await Promise.all(bridge.choose('all').map((peer) => build(peer.name))))];
+    const change = await build(a.device);
+    // A small view lets the next layer respond to what actually stands in front of the person.
+    try {
+      const shot = await each(a.device, 'screenshot', { size: 384 }, 2200);
+      if (shot.image) return [fromWorld(change), { type: 'image', data: shot.image, mimeType: shot.type }];
+    } catch { /* A page can be hidden. The edit already worked. */ }
+    return [fromWorld(change)];
+  }
+
   const list = [
     tool('live_status', 'Which headsets and pages are connected, and how to connect another: the address to open and a one-use pairing code to type there. Call this first.', {}, [], async () => {
       const { code, seconds } = bridge.pairing.code();
@@ -183,33 +212,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         const other = a.operations.find((o) => !EDITS.includes(o?.op));
         if (other) throw new ToolFault(`world_edit takes ${EDITS.join(', ')}; got ${JSON.stringify(other?.op ?? null)}.`);
         const after = await before();
-        try {
-          const operations = a.operations.map((o) => bridge.library?.expand(o) ?? o);
-          if (!operations.some(o => o.op === 'scene')) return [fromWorld(await world(a.device, operations))];
-          const build = async device => {
-            let plan;
-            const ops = [];
-            for (const edit of operations) {
-              if (edit.op !== 'scene') { ops.push(edit); continue; }
-              if (!plan && !edit.preset && !edit.replace) plan = (await world(device, { op: 'scene_plan' })).design?.plan?.design;
-              try {
-                plan = changePlan(plan, edit);
-                const subject = operations.find(o => o.op === 'model' && Array.isArray(o.position));
-                if (!plan.focus && subject) plan.focus = subject.position;
-                ops.push(...compilePlan(plan));
-              } catch (e) { throw new ToolFault('Check the scene fields. ' + e.message); }
-            }
-            return world(device, ops);
-          };
-          if (a.device === 'all') return [fromWorld(await Promise.all(bridge.choose('all').map(peer => build(peer.name))))];
-          const change = await build(a.device);
-          // A small view lets the next layer respond to what actually stands in front of the person.
-          try {
-            const shot = await each(a.device, 'screenshot', { size: 384 }, 2200);
-            if (shot.image) return [fromWorld(change), { type: 'image', data: shot.image, mimeType: shot.type }];
-          } catch { /* A page can be hidden. The edit already worked. */ }
-          return [fromWorld(change)];
-        } finally { after(); }
+        try { return await edited(a); } finally { after(); }
       }, { destructiveHint: false }),
 
     tool('model_help', 'How to describe a model for world_edit: the whole language, how to make one look good, or an example to work from. Or the ready parts with their parameters. Ask for all you need in one call, in the same message as a rough first model.', {
@@ -267,7 +270,10 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       async (a) => [fromWorld(await world(a.device, { op: 'tools' }))], READ),
 
     tool('experience_call', 'Call one of the experience\'s own verbs. world_undo does not take these back.', { name: { type: 'string' }, args: { type: 'object', description: 'As its params describe.' }, ...SAY, ...DEVICE }, ['name'],
-      async (a) => [fromWorld(await world(a.device, { op: 'tool', name: a.name, args: a.args ?? {} }))]),
+      async (a) => {
+        const after = await before();
+        try { return [fromWorld(await world(a.device, { op: 'tool', name: a.name, args: a.args ?? {} }))]; } finally { after(); }
+      }),
 
     tool('source_read', 'Read a file of the experience, or list its files when no path is given.', { path: { type: 'string', description: 'Relative to the experience, like "game.blood".' }, ...EXPERIENCE }, [],
       async (a) => {

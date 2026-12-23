@@ -2,8 +2,8 @@
 // Every button sends the same words an agent would.
 
 const THINGS = [
-  ['Comet Hopper', 'comet hopper'], ['Car', 'car'], ['Motorcycle', 'motorcycle'], ['Tank', 'tank'], ['Helicopter', 'helicopter'], ['Plane', 'plane'],
-  ['Hovercraft', 'hovercraft'], ['Spider', 'spider'], ['Cannon', 'cannon'], ['Catapult', 'catapult'], ['Crane', 'crane'], ['Tower', 'tower'],
+  ['Comet Hopper', 'comet hopper'], ['Kart', 'kart'], ['Car', 'car'], ['Motorcycle', 'motorcycle'], ['Tank', 'tank'], ['Helicopter', 'helicopter'], ['Plane', 'plane'],
+  ['Hovercraft', 'hovercraft'], ['Boat', 'boat'], ['Spider', 'spider'], ['Cannon', 'cannon'], ['Catapult', 'catapult'], ['Crane', 'crane'], ['Tower', 'tower'],
   ['Dummy', 'dummy'], ['Ramp', 'ramp'], ['Tree', 'tree'], ['Wall', 'wall'], ['House', 'house'],
 ];
 const TRACKS = [['Oval', 'oval'], ['Kart track', 'kart'], ['Circuit', 'circuit'], ['Mountain road', 'mountain'], ['Figure of eight', 'figure eight']];
@@ -47,9 +47,12 @@ shelf.append(
   make('div', { className: 'grid' }, ...THINGS.map(([label, from]) => button(label, shut(() => ask('build', { from }))))),
   make('div', { className: 'grid two' }, button('Undo', () => ask('world', { undo: 1 })), button('Clear everything', shut(() => ask('world', { remove: 'all' })))),
 );
+/** Five rivals on the track that is there, or on a new one for karts. */
+function race() { document.body.classList.add('fires'); ask('track', { race: true }); }
 let behind = false;
 const bar = make('nav', { id: 'bar', ariaLabel: 'Playground' },
-  button('Drive', () => ask('track', { shape: 'oval', car: 'comet hopper', ride: true }), 'first'), more,
+  button('Race', race, 'first'),
+  button('Drive', () => ask('track', { shape: 'oval', car: 'comet hopper', ride: true })), more,
   button('Get in or out', () => tap('KeyE')),
   button('View', () => { behind = !behind; ask('world', { view: behind ? 'behind' : 'seat' }); }));
 document.body.append(shelf, bar);
@@ -68,5 +71,5 @@ if (matchMedia('(pointer: coarse)').matches) {
   };
   document.body.append(
     make('div', { className: 'pedals left' }, pedal('◀', 'KeyA', 'Left'), pedal('▶', 'KeyD', 'Right')),
-    make('div', { className: 'pedals right' }, pedal('Brake', 'KeyS', 'Brake'), pedal('Go', 'KeyW', 'Go')));
+    make('div', { className: 'pedals right' }, pedal('Fire', 'ShiftLeft', 'Fire'), pedal('Brake', 'KeyS', 'Brake'), pedal('Go', 'KeyW', 'Go')));
 }

@@ -11,6 +11,18 @@ export function modelsSoFar(text) {
   return Array.isArray(value?.operations) ? value.operations.filter((o) => o?.op === 'model' && typeof o.name === 'string' && (o.like || INNER.some((k) => size(o[k])))) : null;
 }
 
+/**
+ * What is complete in the beginning of a call of a world's own tool: its name, and its arguments with
+ * those things of the list `list` that are finished. `lists` says which list of which tool grows.
+ */
+export function toolSoFar(text, lists) {
+  const { value: head } = read(text, ['args'], 0);
+  const list = lists?.[head?.name];
+  if (!list) return null;
+  const args = read(text, ['args', list, '*'], 0).value?.args;
+  return Array.isArray(args?.[list]) && args[list].length ? { op: 'tool', name: head.name, args } : null;
+}
+
 const INNER = ['parts', 'change', 'looks', 'define'];
 const size = (v) => (v && typeof v === 'object' ? Object.keys(v).length : 0);
 const NOT_YET = { value: undefined, done: false };
@@ -51,23 +63,30 @@ function read(text, open, at) {
   try { return { value: JSON.parse(found), done: true, at: at + found.length }; } catch { return NOT_YET; }
 }
 
+// Drafts of a world's own tool are told from models by a name that no model has.
+const TOOL = 'tool\0';
+const nameOf = (m) => (m.op === 'tool' ? TOOL + m.name : m.name);
+
 /**
  * Sends what is complete, one draft at a time and never the same twice. `send(request)` resolves when
  * the world has made it. An app may run one call while it writes the next, so drafts of that one wait
  * until the first has been: they build on what it leaves.
  */
 export class Growing {
-  #send; #text = ''; #sent = new Map(); #busy = null; #writing = false; #calls = []; #held = false;
+  #lists = {}; #send; #text = ''; #sent = new Map(); #busy = null; #writing = false; #calls = []; #held = false;
 
   constructor(send) { this.#send = send; }
 
   /** Call `id` of `tool` begins to be written. */
   begin(tool, id) {
-    this.#writing = tool === 'world_edit';
+    this.#writing = tool === 'world_edit' || tool === 'experience_call' ? tool : false;
     if (!this.#writing) return;
     this.#text = '';
     this.#calls.push(id);
   }
+
+  /** Tools of the world that can show a call that isn't finished say `"grows"` and the name of the list that grows. */
+  knows(tools) { this.#lists = Object.fromEntries((tools ?? []).filter((t) => typeof t?.grows === 'string').map((t) => [t.name, t.grows])); }
 
   /** More of it. */
   more(piece) {
@@ -89,13 +108,16 @@ export class Growing {
 
   async #go() {
     for (let next; !this.#held && this.#calls.length === 1 && (next = this.#next());) {
-      this.#sent.set(next.name, JSON.stringify(next));
+      this.#sent.set(nameOf(next), JSON.stringify(next));
       // One that can't be shown yet may be with more of it, and the call itself says what is wrong.
-      try { await this.#send({ ...next, op: 'draft' }); } catch { /* it is only a draft */ }
+      try { await this.#send(next.op === 'tool' ? { ...next, args: { ...next.args, draft: true } } : { ...next, op: 'draft' }); } catch { /* it is only a draft */ }
     }
   }
 
-  #next() { return modelsSoFar(this.#text)?.find((m) => this.#sent.get(m.name) !== JSON.stringify(m)); }
+  #next() {
+    const all = this.#writing === 'experience_call' ? [toolSoFar(this.#text, this.#lists)] : modelsSoFar(this.#text);
+    return all?.find((m) => m && this.#sent.get(nameOf(m)) !== JSON.stringify(m));
+  }
 
   /** A call is about to be run: resolves when no draft is under way that it could run into, to what is called when it has been. */
   async settle() {
@@ -114,6 +136,6 @@ export class Growing {
     this.#held = false;
     const names = [...this.#sent.keys()];
     this.#sent.clear();
-    for (const name of names) try { await this.#send({ op: 'draft', name, drop: true }); } catch { /* the page has gone, and it with it */ }
+    for (const name of names) try { await this.#send(name.startsWith(TOOL) ? { op: 'tool', name: name.slice(TOOL.length), args: { draft: true, drop: true } } : { op: 'draft', name, drop: true }); } catch { /* the page has gone, and it with it */ }
   }
 }

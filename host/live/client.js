@@ -186,7 +186,7 @@ export class Client extends EventTarget {
   async command(request) {
     if (!this.#reloader.editable) throw new Error('This build has no live editing: it was built for publishing.');
     if (this.stopped) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
-    const edits = [].concat(request).some((r) => !READS.has(r?.op));
+    const edits = [].concat(request).some((r) => !READS.has(r?.op) && !(r?.op === 'tool' && r.args?.draft));
     if (edits) this.#reloader.mark();
     let reply = this.#run(request);
     // A seated machine needs both hands in view. Never move a headset camera.
