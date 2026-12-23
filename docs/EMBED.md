@@ -13,6 +13,7 @@ Set the size in your own CSS, as above, so that nothing moves when the script ar
 | Attribute | |
 |---|---|
 | `src` | The experience. Changing it swaps the running one in place. |
+| `base` | The folder that holds the experience's own files and links, if it isn't this page's. |
 | `poster` | A picture to show until there is something to see. |
 | `modes` | `vr ar` unless given. Which headset buttons to offer, favourite first. Only those that the device and the experience support appear. |
 | `activate` | `visible` (the default) starts it when it scrolls into view. `click` waits for a press, and downloads nothing before it. |

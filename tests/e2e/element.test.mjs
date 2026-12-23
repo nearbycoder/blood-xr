@@ -164,6 +164,18 @@ test('it takes whatever shape the page gives it, and has one of its own', async 
   assert.deepEqual(await size('width: 200px; height: 90px'), [200, 90]);
 });
 
+test('its files can live in a folder of their own, and still do after a change of source', async (t) => {
+  const { page, ready, errors } = await show(t, `<blood-xr src="${HELLO}" base="../demos/hello/"></blood-xr>`);
+  await ready();
+  const base = () => page.evaluate(async () => (await el.start()).base);
+  const wanted = new URL('/demos/hello/', page.url()).href;
+  assert.equal(await base(), wanted);
+  await page.evaluate((src) => { el.src = src; }, PORTAL);
+  await page.waitForFunction(() => el.app.url.pathname.endsWith('portal.wasm'));
+  assert.equal(await base(), wanted);
+  assert.deepEqual(errors, []);
+});
+
 test('leaving the page stops it, moving within the page does not', async (t) => {
   const { page, ready } = await show(t, `<blood-xr src="${HELLO}"></blood-xr><section></section>`);
   await ready();
