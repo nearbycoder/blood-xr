@@ -112,8 +112,8 @@ async function shrink(file) {
  * `{ out, bytes, gzip, shrunk }`. A failed build leaves the last good file in place.
  *
  * Options: `out`, `publish` (leave out live editing), `edit` (with `publish`: leave out only what an agent
- * uses), `symbols` (keep function names, so a trap says
- * where it happened) and `optimize` (use wasm-opt if it is there).
+ * uses), `symbols` (keep function names, so a trap says where it happened) and `optimize` (use wasm-opt if
+ * it is there).
  */
 export async function build(name, { out = join(root, 'dist', `${name}.wasm`), publish = false, edit = false, symbols = false, optimize = publish && !symbols } = {}) {
   const started = performance.now();
@@ -130,6 +130,8 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
   const shrunk = optimize && (await shrink(fresh));
   const data = readFileSync(fresh);
   renameSync(fresh, out);
+  // One from an earlier `--publish` would be of another version, and a page would take it for this one's.
+  if (!publish) rmSync(out.replace(/\.wasm$/, '.edit.wasm'), { force: true });
   return { ok, name, ms: ms(), diagnostics: '', out, bytes: data.length, gzip: gzipSync(data, { level: 9 }).length, shrunk };
 }
 

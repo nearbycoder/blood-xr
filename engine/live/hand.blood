@@ -12,6 +12,13 @@ namespace bxr.live.hand
 /// Seconds the world runs on without hands before it holds still. By then it has let go of what was
 /// held and put away the hands it draws.
 const SETTLE: f32 = 0.45
+/// The first frames of that. Hands are empty, then somewhere else for a moment, then back, then gone. What
+/// went along is drawn at the hand by the world, as a glove or a blade is: not a thing to point at.
+const EMPTY: u64 = 5
+const AWAY: u64 = 7
+const BACK: u64 = 9
+/// Metres that hands go down, the left one and the right one.
+const DOWN: [f32; 2] = [30.0f32, 40.0]
 /// How far a hand has to go before a press becomes a drag, in metres and radians.
 const DEAD: f32 = 0.03
 const DEAD_TURN: f32 = 0.045
@@ -39,6 +46,11 @@ pub struct Editor {
     /// Hands that still press what closed the editor. The world mustn't see that.
     busy: bool = false
     tracker: bxr.input.Tracker
+    /// Frames since it was opened.
+    age: u64 = 0
+    /// Where each of the world's things was before the hands went away, by its slot.
+    stood: Vec<math.Vec3> = []
+    worn: Vec<Worn> = []
     eye: Eye
     ui: bxr.World
     palette: Palette
@@ -91,14 +103,19 @@ struct Drag {
     level: f32 = 0.0
 }
 
+/// Something the world draws at a hand, and where on it.
+@derive(Copy)
+struct Worn { e: bxr.Entity, hand: u64, at: bxr.input.Pose }
+
 @derive(Copy)
 struct Pose3 { pos: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, scale: math.Vec3 = math.Vec3.ONE }
 
 pub fn Editor.new() -> Editor {
     let ui = bxr.World.new()
     ui.env.exposure = 1.0
-    let palette = Palette.new(mut ui)
     let pens = bxr.live.panel.Pens.new(mut ui)
+    let palette = Palette.new(mut ui, pens.ink(ui))
+    assert ui.material_count() <= MATERIALS
     let hover = pens.twin(mut ui)
     pens.dye(mut ui, 0xff5a4d)
     hover.dye(mut ui, 0xe8dcc4)
@@ -124,7 +141,17 @@ pub fn Editor.lend(mut e: Editor, f: bxr.input.Frame) -> bxr.input.Frame {
         if (f.desktop.buttons & 1) != 0 || f.pointers[0].active || f.pointers[1].active { down = true }
         e.busy = down
     }
-    if e.on || e.busy {
+    if e.on && e.age <= BACK {
+        for i in 0..2u64 {
+            g.hands[i].buttons = 0
+            g.hands[i].trigger = 0.0
+            g.hands[i].squeeze = 0.0
+            if e.age > EMPTY && e.age <= AWAY { lower(mut g, i) }
+        }
+        g.desktop.buttons = 0
+        g.desktop.keys = 0
+        g.pointers = [bxr.input.Pointer {}; 2]
+    } else if e.on || e.busy {
         for i in 0..2u64 {
             g.hands[i].kind = bxr.abi.HAND_NONE
             g.hands[i].tracked = 0
@@ -139,6 +166,44 @@ pub fn Editor.lend(mut e: Editor, f: bxr.input.Frame) -> bxr.input.Frame {
     if e.on && e.wake <= 0.0 { e.held += f.dt }
     g.time = f.time - e.held
     g
+}
+
+fn lower(mut g: bxr.input.Frame, i: u64) {
+    g.hands[i].grip.pos.y -= DOWN[i]
+    g.hands[i].aim.pos.y -= DOWN[i]
+    for j in 0..bxr.abi.JOINT_COUNT { g.joint_words[(i * bxr.abi.JOINT_COUNT + j) * bxr.abi.JOINT_STRIDE + 1] -= DOWN[i] }
+}
+
+/// Finds out what the world draws at the hands, by whether it follows them.
+fn Editor.watch(mut e: Editor, w: bxr.World, f: bxr.input.Frame) {
+    if e.age == EMPTY {
+        e.stood.clear()
+        for i in 0..w.slots() { e.stood.push(if w.entity_at(i) is .Some(o) { w.world_pos(o) } else { math.Vec3.ZERO }) }
+    }
+    if e.age != AWAY { return }
+    for i in 0..std.num.min(w.slots(), e.stood.len()) {
+        let .Some(o) = w.entity_at(i) else { continue }
+        let went = e.stood[i].y - w.world_pos(o).y
+        for h in 0..2u64 {
+            if (went - DOWN[h]).abs() > 1.5 || f.hands[h].kind == bxr.abi.HAND_NONE { continue }
+            // One that hangs on another that follows comes along anyway.
+            if w.parent_of(o) is .Some(up) { if wears(e.worn, w, up) { continue } }
+            let from = f.hands[h].grip
+            from.pos.y -= DOWN[h]
+            e.worn.push(Worn { e: o, hand: h, at: from.relative(bxr.input.Pose { pos: w.world_pos(o), rot: w.world_rot(o) }) })
+        }
+    }
+}
+
+/// Whether something, or what it hangs on, is drawn at a hand.
+fn wears(worn: [Worn], w: bxr.World, o: bxr.Entity) -> bool {
+    if worn.len == 0 { return false }
+    let at = o
+    for _ in 0..64u64 {
+        for k in worn { if k.e == at { return true } }
+        at = w.parent_of(at) ?? return false
+    }
+    false
 }
 
 /// Whether [`Editor.lend`] has anything to do.
@@ -162,6 +227,8 @@ fn Editor.open(mut e: Editor, w: bxr.World) {
     }
     e.on = true
     e.wake = SETTLE
+    e.age = 0
+    e.worn.clear()
     e.epoch += 1
     e.exposure = 0.0
     e.reach = [bxr.live.panel.Reach {}; 2]
@@ -188,7 +255,15 @@ fn Editor.close(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World) {
 /// One frame of the editor, instead of the world's own.
 pub fn Editor.step(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, f: bxr.input.Frame) {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
-    e.wake = std.f32.max(e.wake - dt, 0.0)
+    // However slowly it runs, all of that has to happen before the world holds still.
+    e.wake = std.f32.max(e.wake - dt, if e.age <= BACK { 0.01 } else { 0.0 })
+    if e.age <= BACK { e.watch(w, f) }
+    e.age += 1
+    if e.age > BACK {
+        for k in e.worn {
+            if w.alive(k.e) && f.hands[k.hand].kind != bxr.abi.HAND_NONE { place(mut w, k.e, f.hands[k.hand].grip.compose(k.at)) }
+        }
+    }
     e.ui.begin()
     e.tracker.update(f)
     if e.chosen is .Some(c) { if !w.alive(c) || !bxr.live.visible(w, c) { e.unchoose() } }
@@ -223,8 +298,9 @@ fn Editor.hands(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, f: bxr.in
             continue
         }
         if !h.live { e.show_hand(f, h, i, h.aim.pos); continue }
-        let s = e.eye.look(w, h.aim.pos, h.aim.forward(), .Some(h.pinch_point))
-        e.show_hand(f, h, i, h.aim.pos.add(h.aim.forward().scale(std.f32.min(s.away, 30.0))))
+        let s = e.eye.look(w, e.worn, h.aim.pos, h.aim.forward(), .Some(h.pinch_point))
+        // A ray into the sky would be a beam across the view.
+        e.show_hand(f, h, i, h.aim.pos.add(h.aim.forward().scale(if s.found { std.f32.min(s.away, 60.0) } else { 0.8 })))
         if s.found { seen = .Some(s) }
         let down = h.select.down || h.grab.down
         if !down { continue }
@@ -276,7 +352,7 @@ fn Editor.mouse(mut e: Editor, mut l: bxr.live.Live, mut w: bxr.World, f: bxr.in
         e.slide(mut w, f, dir)
         return
     }
-    let s = e.eye.look(w, f.head.pos, dir, .None)
+    let s = e.eye.look(w, e.worn, f.head.pos, dir, .None)
     if b.down {
         e.press(w, s, bxr.input.Pose { pos: f.head.pos, rot: bxr.input.look_along(dir) }, 1, f.head.pos)
         return

@@ -64,9 +64,11 @@ test('an agent describes, edits, sees and undoes', { timeout: 60_000 }, async (t
   const wrong = await agent.call('world_edit', { operations: [{ op: 'set', entity: 'bal', scale: 2 }] });
   assert.ok(wrong.error);
   assert.match(wrong.text, /Nothing is named/);
-  // The code turns the ring every frame, and the agent is told so instead of being ignored.
+  // The code turns the ring every frame. The agent is told so, and that its turn is added to that.
   const fought = await agent.call('world_edit', { operations: [{ op: 'set', entity: '1:2', rotation: [0, 0, 0] }] });
-  assert.deepEqual(fought.data.overwritten, [{ id: '1:2', fields: ['rotation'] }]);
+  const [{ note, ...said }] = fought.data.overwritten;
+  assert.deepEqual(said, { id: '1:2', fields: ['rotation'] });
+  assert.match(note, /stays on top/);
   assert.deepEqual((await agent.call('experience_tools')).data.tools.map((x) => x.name), ['spin']);
   assert.match((await agent.call('experience_call', { name: 'spin', args: { speed: 0 } })).data.result, /turns at 0/);
   assert.ok((await agent.call('frame_stats')).data.frame_ms.typical > 0);
@@ -149,6 +151,52 @@ test('"make this floor blue" paints the one surface of a large thing, and undo t
   await say('undo');
   await frames(page);
   assert.ok(Math.abs(await blue() - before) < 500, 'and is as it was');
+  assert.deepEqual(errors, []);
+});
+
+test('what an agent or a hand changes is on this device next time, through a rebuild too', { timeout: 120_000 }, async (t) => {
+  const { agent, page, errors, game } = await scene(t);
+  const look = async (id) => (await agent.call('world_get', { entities: [id] })).data.entities[0];
+  const settled = () => page.waitForTimeout(900);
+  assert.equal((await agent.call('world_describe')).data.changed, undefined);
+  const edit = await agent.call('world_edit', { operations: [
+    { op: 'spawn', shape: 'cone', position: [0, 1.6, -1.2], size: 0.3, color: 'gold', name: 'hat' }, { op: 'set', entity: '2:3', color: 'blue' },
+  ] });
+  assert.ok(!edit.error, edit.text);
+  const { color } = await look('2:3');
+  // By hand, in the same page: the same history, and the same place to be kept.
+  await page.locator('blood-xr .change').click();
+  await page.waitForFunction(() => app.editing);
+  await page.evaluate(() => { const { x } = app; x.edit({ do: 'sky' }); x.edit({ do: 'color', arg: '#7a4fd0' }); });
+  await settled();
+  assert.deepEqual(await page.evaluate(() => [app.changes, app.live.state.canUndo, app.live.state.change]), [3, true, 'Last change: by hand']);
+  const { changed } = (await agent.call('world_describe')).data;
+  assert.equal(changed.count, 3);
+  assert.deepEqual(changed.things.map((x) => x.how).sort(), ['added', 'changed']);
+  assert.equal(changed.env, true);
+
+  // New code takes over: the changes and the mode go on.
+  writeFileSync(game, readFileSync(game, 'utf8').replace('math.Vec3.new(0.0, 1.4, -2.0)', 'math.Vec3.new(0.0, 1.5, -2.0)'));
+  await page.waitForFunction(() => app.x.command('{"op":"get","entity":"3:4"}').includes('1.5,'), null, { timeout: 60_000 });
+  assert.deepEqual([(await look('2:3')).color, (await look('hat')).position], [color, [0, 1.6, -1.2]]);
+  await page.waitForFunction(() => app.editing);
+  await page.evaluate(() => app.edit(false));
+  await settled();
+  await page.waitForTimeout(1500);
+
+  await page.reload();
+  await connected(page);
+  await frames(page, 10);
+  assert.deepEqual([(await look('2:3')).color, (await look('hat')).position], [color, [0, 1.6, -1.2]]);
+  assert.equal((await look('2:3')).position[1], 1.5, 'what nobody changed is as the new code has it');
+  assert.equal(await page.evaluate(() => app.changes), 3);
+
+  const back = await agent.call('world_edit', { operations: [{ op: 'reset', entity: '2:3' }] });
+  assert.ok(!back.error, back.text);
+  assert.notEqual((await look('2:3')).color, color);
+  await page.evaluate(() => app.resetChanges());
+  assert.equal((await agent.call('world_describe')).data.changed, undefined);
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('bxr-changes')).length), 0);
   assert.deepEqual(errors, []);
 });
 

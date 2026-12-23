@@ -14,6 +14,11 @@ const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant st
 const SHARPEST = 2; // canvas pixels per CSS pixel; phones report 3, which costs twice the pixels for little
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
 
+/** The key is the one in host/edit/store.js, which most visits have no other use for. */
+function hasChanges(url) {
+  try { return localStorage.getItem(`bxr-changes:${url.pathname}`) !== null; } catch { return false; }
+}
+
 async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
   if (renderer === 'webgpu') {
     const { createGPURenderer } = await import('./gpu/renderer.js');
@@ -23,7 +28,11 @@ async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
   return createGLRenderer(canvas, { font });
 }
 
-class App {
+/**
+ * `edit` events say how changing things by hand stands: `detail` is `{ on, loading, count, note, … }`,
+ * where `count` is how many changes this device remembers for the world and `note` is for the person.
+ */
+class App extends EventTarget {
   /** Frames stepped. */
   frames = 0;
   /** What `openSession` returned, while in a headset. */
@@ -58,11 +67,14 @@ class App {
   #drawn = false;
   #lostAt = 0;
   #hushed = false;
+  /** What host/edit/index.js makes, once something has been changed or somebody wants to. */
+  #edit = null;
   // What each hand held when the experience was opened: buttons, then whether its pointer was in use.
   #presses = new Uint32Array(4);
   #listeners = new AbortController();
 
   constructor(canvas, renderer, options) {
+    super();
     this.#canvas = canvas;
     this.#options = options;
     this.renderer = renderer;
@@ -114,9 +126,14 @@ class App {
   async open(url, { base = document.baseURI } = {}) {
     const turn = ++this.#opening;
     const from = new URL(url, base);
-    const wasm = fetch(from);
-    const next = await Experience.load(wasm);
-    const build = (await wasm).headers.get('x-bxr-build');
+    // A world that was changed on this device opens as the build that can hold the changes.
+    // Whatever goes wrong with that, the world opens as it was made.
+    const changing = () => this.#changing().catch(() => null);
+    const changed = hasChanges(from) && await (await changing())?.fetch(from);
+    const wasm = changed ? null : fetch(from);
+    const next = changed ? changed.x : await Experience.load(wasm);
+    const build = changed ? changed.build : (await wasm).headers.get('x-bxr-build');
+    if (next.changeable) await changing();
     if (turn !== this.#opening) {
       next.free();
       return false;
@@ -134,7 +151,7 @@ class App {
     this.#hushed = true;
     this.#prefix = `bxr:${from.pathname}:`;
     this.restoreSaved(next);
-    this.#adopt(next);
+    this.#adopt(this.#edit ? this.#edit.opened(next) : next);
     if (this.xr) this.#setFrameRate();
     this.live?.opened();
     return true;
@@ -154,6 +171,36 @@ class App {
     this.#loader = createLoader({ renderer: this.renderer, experience, audio: this.audio, base: this.base });
     this.#start();
   }
+
+  // ── Changing things by hand ──────────────────────────────────────────────────────────────────
+
+  async #changing() {
+    if (!this.#edit) {
+      const { Edit } = await import('./edit/index.js');
+      this.#edit ??= new Edit(this, this.#canvas);
+    }
+    return this.#edit;
+  }
+
+  /**
+   * Turns "Change things" on or off. The first time, this downloads the build that allows it, and the
+   * world goes on in that one. Rejects if it can't be had.
+   */
+  async edit(on = true) {
+    if (on || this.#edit) await (await this.#changing()).turn(on);
+  }
+
+  /** Puts everything back as the world was made, and forgets what this device remembered. */
+  async resetChanges() { (await this.#changing()).reset(); }
+
+  /** Whether "Change things" is on. */
+  get editing() { return this.#edit?.state.on ?? false; }
+
+  /** How many changes this world has. */
+  get changes() { return this.#edit?.state.count ?? 0; }
+
+  /** For a world that starts again under `host/live`: gives it what this device remembers. */
+  remembered(x, falls = 1) { this.#edit?.again(x, falls); }
 
   // `openSession` does this for the experience that opened the session.
   #setFrameRate() {
@@ -196,6 +243,7 @@ class App {
   }
 
   #close() {
+    this.#edit?.closing();
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
@@ -248,6 +296,7 @@ class App {
         return;
       }
       this.live?.drawn(now, performance.now() - started);
+      this.#edit?.drawn();
     };
     session.requestAnimationFrame(tick);
     return xr;
@@ -278,6 +327,7 @@ class App {
     this.#disposed = true;
     this.#opening++;
     this.#listeners.abort();
+    this.#edit?.dispose();
     this.resized.disconnect();
     this.seen.disconnect();
     const { renderer } = this;
@@ -339,6 +389,7 @@ class App {
       return;
     }
     this.live?.drawn(now, performance.now() - started);
+    this.#edit?.drawn();
   };
 
   /** Whether there is something to run and something to draw it with. */
@@ -401,8 +452,9 @@ class App {
     } catch (error) {
       // A trap leaves the experience's state locked, so there is no next frame. Live editing can
       // start it again, or wait in the headset for code that works.
-      if (!this.live) throw error;
-      if (!this.live.trapped(error)) this.error = error;
+      if (!this.live) {
+        if (!this.#edit?.trapped(error)) throw error;
+      } else if (!this.live.trapped(error)) this.error = error;
       return false;
     }
     x.sync(renderer);

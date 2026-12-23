@@ -44,6 +44,7 @@ button.fill {
   position: absolute; top: 12px; right: 12px; min-height: 44px; width: 44px; padding: 0;
   display: grid; place-items: center; opacity: 0.8;
 }
+button.change { right: 64px; }
 button.fill:is(:hover, :focus-visible) { opacity: 1; }
 svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .loading, .message {
@@ -56,6 +57,8 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   content: ''; width: 16px; height: 16px; border-radius: 50%; border: 2px solid rgb(255 255 255 / 0.3);
   border-top-color: #fff; box-sizing: border-box; animation: turn 0.9s linear infinite;
 }
+/* On a small screen the tools for changing things take the bottom of it. */
+@media (max-width: 640px) { :host([data-editing]) .bar { display: none; } }
 .message { width: max-content; max-width: min(calc(100% - 32px), 420px); padding: 20px; text-align: center; text-wrap: pretty; }
 .message p { margin: 0 0 16px; }
 @keyframes appear { from { opacity: 0; } }
@@ -79,6 +82,9 @@ const MARKUP = `
 </div>
 <button part="fill" class="fill quiet" aria-pressed="false">
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+</button>
+<button part="change" class="fill change quiet" aria-pressed="false" aria-label="Change things" title="Change things" hidden>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM13.5 7.5l3 3"/></svg>
 </button>
 <div class="loading" part="loading" role="status" hidden>Loading…</div>
 <div class="message" part="message" role="alert" hidden><p></p><button part="button dismiss"></button></div>
@@ -130,14 +136,18 @@ export class BloodXR extends HTMLElement {
     const one = (selector) => root.querySelector(selector);
     this.#parts = {
       stage: one('.stage'), poster: one('.poster'), start: one('.start'), enter: [...root.querySelectorAll('.enter')], leave: one('.leave'),
-      bar: one('.bar'), fill: one('.fill'), loading: one('.loading'), message: one('.message'),
+      bar: one('.bar'), fill: one('.fill:not(.change)'), change: one('.change'), loading: one('.loading'), message: one('.message'),
       text: one('.message p'), dismiss: one('.message button'),
     };
-    const { start, enter, leave, fill, dismiss } = this.#parts;
+    const { start, enter, leave, fill, change, dismiss } = this.#parts;
     start.onclick = () => this.#startByHand();
     for (const button of enter) button.onclick = () => this.enter(button.dataset.mode).catch(() => {});
     leave.onclick = () => this.app?.leave();
     fill.onclick = () => this.#toggleFill();
+    change.onclick = () => {
+      this.app?.edit(!this.app.editing).catch((error) => console.warn('[blood-xr]', error));
+      this.#canvas?.focus({ preventScroll: true });
+    };
     dismiss.onclick = () => this.#retry();
     // Fetch the player when someone is about to press, so that the press feels quick.
     this.addEventListener('pointerenter', () => this.#wantsPress() && player(), { once: true });
@@ -273,6 +283,7 @@ export class BloodXR extends HTMLElement {
         return null;
       }
       this.app = app;
+      app.addEventListener('edit', () => !overtaken() && this.#render());
       this.#setState('running');
       // The source may have changed while the first one loaded.
       if (src !== this.src) this.#changeSource();
@@ -424,7 +435,7 @@ export class BloodXR extends HTMLElement {
   }
 
   #render() {
-    const { start, enter, leave, bar, loading, message } = this.#parts;
+    const { start, enter, leave, bar, change, loading, message } = this.#parts;
     const { state } = this;
     const inside = Boolean(this.app?.xr);
     const offered = this.#offered();
@@ -445,6 +456,10 @@ export class BloodXR extends HTMLElement {
     bar.hidden = failed;
     this.#showFill();
     loading.hidden = state !== 'loading' || !message.hidden;
+    const editing = Boolean(this.app?.editing);
+    change.hidden = state !== 'running' || inside;
+    change.setAttribute('aria-pressed', editing);
+    this.toggleAttribute('data-editing', editing && !inside);
     this.toggleAttribute('data-running', state === 'running');
     this.#label();
   }

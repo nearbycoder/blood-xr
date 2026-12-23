@@ -58,7 +58,9 @@ function buildAll() {
  * whatever none of them picks is a part too, so a new test can't be left out.
  */
 const PARTS = {
+  edit: ['things in it can be changed', 'with controllers|bare hands|a world that stops'],
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
+  published: ['has a build that can be changed'],
   xr: ['refresh rate measured|allocates nothing'],
 };
 

@@ -4,7 +4,7 @@ import * as abi from '../abi.js';
 import { summary } from './changes.js';
 import { Companion } from './companion.js';
 import { done, edits, parse } from './quick.js';
-import { Reloader } from './reload.js';
+import { Reloader } from '../edit/reload.js';
 import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
@@ -29,6 +29,7 @@ export class Client extends EventTarget {
       agent: { id: null, name: '', working: false, asks: true }, agents: [], models: { list: [], model: '', effort: '' }, ask: null, change: '', canUndo: false, canRedo: false,
     };
     this.#companion = new Companion(this, app);
+    app.addEventListener('edit', (e) => this.#byHand(e.detail));
     this.#reloader = new Reloader(app, this);
     addEventListener('error', (e) => this.#problem('error', e.message || String(e.error)));
     addEventListener('unhandledrejection', (e) => this.#problem('error', String(e.reason?.message ?? e.reason)));
@@ -214,6 +215,17 @@ export class Client extends EventTarget {
     this.#set({ change, canUndo: this.#done.length > 0, canRedo: this.#undone.length > 0 });
   }
 
+  /** What the person changed by hand is in the same history, so undo here takes that back too. */
+  #byHand({ undo, redo }) {
+    if (undo === this.#done.length && redo === this.#undone.length) return;
+    const more = undo > this.#done.length;
+    while (this.#done.length < undo) this.#done.push('something by hand');
+    while (this.#undone.length < redo) this.#undone.push('something by hand');
+    this.#done.length = undo;
+    this.#undone.length = redo;
+    this.#set({ canUndo: undo > 0, canRedo: redo > 0, ...(more && { change: 'Last change: by hand' }) });
+  }
+
   /** New code and a restart both begin with an empty history. */
   #forget() {
     this.#done = [];
@@ -236,6 +248,9 @@ export class Client extends EventTarget {
 
   /** Every instance that is going to run passes through here. */
   wrap(x) { this.#companion.wrap(x); }
+
+  /** One that starts from the beginning gets what this device remembers. */
+  again(x, falls) { this.#app.remembered(x, falls); }
 
   /** `host/run.js` calls this when the experience traps. True if there is still something to draw. */
   trapped(error) {

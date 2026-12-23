@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
+import { checkSite } from '../../.github/check-site.mjs';
 import { assemble, serveSite } from '../../tools/site.mjs';
 import { open } from './browser.mjs';
 
@@ -9,9 +10,9 @@ const SITE = 'dist/site';
 const PAGES = ['', 'demos/', 'start/', 'agents/'];
 const page = (path) => readFileSync(join(SITE, path, 'index.html'), 'utf8');
 
-before(() => {
+before(async () => {
   mkdirSync('dist/shots', { recursive: true });
-  assemble();
+  await assemble();
 });
 
 test('every link, picture and script on the site leads somewhere', () => {
@@ -36,14 +37,10 @@ test('no page loads anything from elsewhere', () => {
   assert.doesNotMatch(readFileSync(join(SITE, 'site/site.css'), 'utf8'), /https?:/);
 });
 
-test('nothing on the site can be edited live', () => {
+test('on the site a world is changed only by hand, in a build fetched for it', () => {
+  assert.deepEqual(checkSite(SITE).problems, []);
   assert.ok(!existsSync(join(SITE, 'host/live')));
-  for (const file of readdirSync(SITE, { recursive: true })) {
-    if (file.endsWith('.html')) assert.doesNotMatch(readFileSync(join(SITE, file), 'utf8'), /bxr-live/, file);
-    if (!file.endsWith('.wasm') || !file.startsWith('dist')) continue;
-    const exported = WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(join(SITE, file)))).map((e) => e.name);
-    assert.deepEqual(exported.filter((name) => /command|snapshot|resume|reply/.test(name)), [], file);
-  }
+  assert.ok(existsSync(join(SITE, 'host/edit/index.js')));
 });
 
 test('Blood shown on the site is copied from code that compiles', () => {
@@ -60,7 +57,7 @@ test('Blood shown on the site is copied from code that compiles', () => {
 
 test('only worlds that were built are on the site', () => {
   const ids = [...page('demos').matchAll(/<article class="world"/g)].length;
-  assert.equal(ids, readdirSync(join(SITE, 'dist')).length);
+  assert.equal(ids, readdirSync(join(SITE, 'dist')).filter((file) => !file.endsWith('.edit.wasm')).length);
 });
 
 test('sound files are on the site once, and no page fetches one by itself', async (t) => {
