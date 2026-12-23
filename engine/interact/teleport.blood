@@ -1,5 +1,6 @@
-/// Teleporting along a thrown arc. The player aims with the stick pushed forward (or a pinch held
-/// still), turns the marker with the stick, and lands when they let go.
+/// Teleporting along a thrown arc. The player aims with the stick pushed forward, turns the marker with
+/// the stick, and lands when they let go. A bare hand makes an L instead: the arc leaves the index
+/// finger, turning the wrist turns the marker, closing the hand lands and opening it calls it off.
 namespace bxr.interact
 
 const ARC_PARTS: u64 = 24
@@ -10,6 +11,21 @@ const LET_GO: f32 = 0.35
 const TWIST_SLACK: f32 = 0.25
 /// Longest flight, in seconds.
 const MAX_FLIGHT: f32 = 3.0
+
+/// Seconds an L is held before the arc shows. Long enough not to flash up on the way to another shape.
+const SIGN_HOLD: f32 = 0.2
+/// Seconds a closing hand has to stay closed. A hand that relaxes closes a little before it opens.
+const SHUT_FOR: f32 = 0.05
+/// The other fingers must still be folded this much, or the hand is opening.
+const STILL_FOLDED: f32 = 0.66
+/// Seconds a hand may be neither before it is taken to have given up.
+const UNSURE: f32 = 0.3
+/// Turning the wrist less than this keeps the way the player faces. Beyond it the marker turns twice as
+/// far as the wrist, because a wrist only goes a quarter turn.
+const WRIST_SLACK: f32 = 0.26
+const WRIST_GAIN: f32 = 2.0
+/// Closing a hand moves it, so the player lands where it pointed this long before.
+const REWIND: f32 = 0.08
 
 /// A level rectangle of ground. The arc stops at closed ground but the player can't land on it.
 @derive(Copy)
@@ -29,6 +45,8 @@ pub struct Landing {
     /// It reached open ground.
     pub valid: bool
 }
+
+const NOWHERE: Landing = Landing { point: math.Vec3.ZERO, time: 0.0, valid: false }
 
 /// The point on a thrown arc after `t` seconds.
 pub fn arc_at(from: math.Vec3, vel: math.Vec3, gravity: f32, t: f32) -> math.Vec3 {
@@ -73,11 +91,16 @@ pub fn cast_arc(ground: [Ground], walls: [math.Aabb], from: math.Vec3, vel: math
     end
 }
 
+/// Where an arc led, and the way the marker faced.
+@derive(Copy)
+priv struct Past { landing: Landing = NOWHERE, facing: f32 = 0.0 }
+
 pub struct Teleport {
     /// How hard the arc is thrown, in metres per second, and how fast it falls.
     pub speed: f32 = 7.0
     pub gravity: f32 = 9.8
     /// Seconds a pinch is held before a hand without a stick starts aiming. 0 turns that off.
+    /// `Locomotion.step` only uses this for hands whose fingers the headset doesn't report.
     pub hold: f32 = 0.3
     pub ground: Vec<Ground> = []
     /// Boxes that stop the arc.
@@ -87,9 +110,22 @@ pub struct Teleport {
     pub look: Look
     priv hand: u32 = NONE
     priv by_stick: bool = false
+    priv by_sign: bool = false
+    /// A pinch held by this hand may aim.
+    priv pinches: [bool; 2] = [true; 2]
+    /// The wrist when the arc appeared, and the ray, steadied.
+    priv wrist: f32 = 0.0
+    priv ray: bxr.input.PoseFilter
+    priv shut_for: f32 = 0.0
+    priv unsure: f32 = 0.0
+    /// Where the arc led a moment ago, and a moment before that.
+    priv past: [Past; 2] = [Past {}; 2]
+    priv since: f32 = 0.0
+    /// The hand has shown something else since it last aimed.
+    priv fresh: [bool; 2] = [true; 2]
     priv held: [f32; 2] = [-1.0; 2]
     priv facing: f32 = 0.0
-    priv landing: Landing = Landing { point: math.Vec3.ZERO, time: 0.0, valid: false }
+    priv landing: Landing = NOWHERE
     priv parts: Vec<bxr.Entity> = []
     priv ring: bxr.Entity
     priv arrow: bxr.Entity
@@ -101,7 +137,7 @@ pub fn Teleport.new(mut w: bxr.World, look: Look) -> Teleport {
     for _ in 0..ARC_PARTS { parts.push(spawn_hidden(mut w, look.stroke, look.material)) }
     let ring = spawn_hidden(mut w, look.ring, look.material)
     let arrow = spawn_hidden(mut w, look.arrow, look.material)
-    Teleport { look, parts, ring, arrow }
+    Teleport { look, parts, ring, arrow, ray: bxr.input.PoseFilter.new() }
 }
 
 /// Where the arc ends now, while a hand is aiming.
@@ -116,20 +152,14 @@ pub fn Teleport.update(
     mut t: Teleport, mut w: bxr.World, mut rig: bxr.input.Rig, actors: [Actor; 2], mute: [bool; 2],
     head: bxr.input.Pose, dt: f32,
 ) -> Option<math.Vec3> {
+    if t.by_sign { return .None }
     if t.hand == NONE { t.begin(actors, mute, dt) }
     if t.hand == NONE { return .None }
     let a = actors[t.hand.to_u64()]
     let done = if t.by_stick { a.stick.length() < LET_GO } else { !a.select.held }
     // Squeezing, or losing the hand, calls it off.
     if !a.active || (t.by_stick && a.grab.down) { t.stop(mut w); return .None }
-    if done {
-        let landing = t.landing
-        t.stop(mut w)
-        if !landing.valid { t.cues.play(mut w, .Refuse, a.hand, landing.point); return .None }
-        rig.stand(head, landing.point, t.facing)
-        t.cues.play(mut w, .Land, a.hand, landing.point)
-        return .Some(landing.point)
-    }
+    if done { return t.land(mut w, mut rig, head, a.hand) }
     let from = a.aim.pos
     let vel = a.aim.forward().scale(t.speed)
     t.landing = cast_arc(t.ground, t.walls, from, vel, t.gravity)
@@ -146,11 +176,84 @@ pub fn Teleport.update(
     .None
 }
 
+priv fn Teleport.land(mut t: Teleport, mut w: bxr.World, mut rig: bxr.input.Rig, head: bxr.input.Pose, hand: u32) -> Option<math.Vec3> {
+    let landing = t.landing
+    t.stop(mut w)
+    if !landing.valid { t.cues.play(mut w, .Refuse, hand, landing.point); return .None }
+    rig.stand(head, landing.point, t.facing)
+    t.cues.play(mut w, .Land, hand, landing.point)
+    .Some(landing.point)
+}
+
+/// As `update`, for bare hands that make an L. A hand that isn't `free` can't aim. `tips` are the index
+/// fingertips.
+fn Teleport.sign(
+    mut t: Teleport, mut w: bxr.World, mut rig: bxr.input.Rig, shown: [Shown; 2], tips: [math.Vec3; 2], free: [bool; 2],
+    head: bxr.input.Pose, dt: f32,
+) -> Option<math.Vec3> {
+    for h in 0..2u64 {
+        let s = shown[h]
+        if s.sign == .None { t.fresh[h] = true }
+        if t.hand == NONE && free[h] && t.fresh[h] && s.sign == .Ell && s.time >= SIGN_HOLD && s.finger.y < 0.6 {
+            t.hand = h.to_u32()
+            t.by_stick = false
+            t.by_sign = true
+            t.wrist = s.roll()
+            t.ray.reset()
+            t.shut_for = 0.0
+            t.unsure = 0.0
+            t.since = 0.0
+            t.past = [Past { landing: NOWHERE, facing: bxr.input.heading(head) }; 2]
+            t.cues.play(mut w, .Hover, t.hand, tips[h])
+        }
+    }
+    if t.hand == NONE { return .None }
+    let h = t.hand.to_u64()
+    let s = shown[h]
+    // A folding finger points back at its owner, which isn't turning away.
+    let away = !s.bending && (s.finger.y > 0.87 || s.finger.dot(ahead(bxr.input.heading(head))) < -0.35)
+    let opening = s.fold < FOLD_OUT
+    if !free[h] || away || opening || t.unsure > UNSURE { t.fresh[h] = false; t.stop(mut w); return .None }
+    if s.shut && s.fold > STILL_FOLDED { t.shut_for += dt } else { t.shut_for = 0.0 }
+    if s.shut || s.sign != .Ell {
+        // The arc waits where it was until it is clear what the hand means to do.
+        t.unsure += dt
+        if t.shut_for < SHUT_FOR { return .None }
+        t.fresh[h] = false
+        t.landing = t.past[1].landing
+        t.facing = t.past[1].facing
+        return t.land(mut w, mut rig, head, t.hand)
+    }
+    t.unsure = 0.0
+    if s.bending { return .None }
+    let ray = t.ray.step(bxr.input.Pose { pos: tips[h], rot: bxr.input.look_along(s.finger) }, dt, AIMING)
+    let vel = ray.forward().scale(t.speed)
+    t.landing = cast_arc(t.ground, t.walls, ray.pos, vel, t.gravity)
+    let turned = bxr.input.wrap_angle(s.roll() - t.wrist)
+    let past = std.f32.max(turned.abs() - WRIST_SLACK, 0.0) * WRIST_GAIN
+    // Pointing at one's own feet leaves the wrist no direction to turn about.
+    if s.finger.y > -0.94 {
+        t.facing = bxr.input.wrap_angle(bxr.input.heading(head) - std.f32.copysign(std.f32.min(past, std.f32.PI), turned))
+    }
+    let now = Past { landing: t.landing, facing: t.facing }
+    if t.since == 0.0 { t.past = [now; 2] }
+    t.since += dt
+    if t.since > REWIND { t.since = dt; t.past[1] = t.past[0]; t.past[0] = now }
+    t.draw(mut w, head.pos, ray.pos, vel)
+    .None
+}
+
+/// A pointing hand held still shakes by a degree or so, which is a hand's width at the end of the arc.
+const AIMING: bxr.input.Smoothing = bxr.input.Smoothing { cutoff: 2.0, gain_pos: 25.0, gain_rot: 6.0 }
+
+/// Lets go of the arc without landing.
+pub fn Teleport.cancel(mut t: Teleport, mut w: bxr.World) { if t.hand != NONE { t.stop(mut w) } }
+
 priv fn Teleport.begin(mut t: Teleport, actors: [Actor; 2], mute: [bool; 2], dt: f32) {
     for h in 0..2u64 {
         let a = actors[h]
         let free = a.active && !mute[h]
-        let pinching = free && a.kind == bxr.abi.HAND_TRACKED_HAND && a.select.held
+        let pinching = free && t.pinches[h] && a.kind == bxr.abi.HAND_TRACKED_HAND && a.select.held
         // A hold counts from the pinch itself, not from when a busy hand comes free.
         if !pinching { t.held[h] = -1.0 }
         if pinching && a.select.down { t.held[h] = 0.0 }
@@ -166,6 +269,7 @@ priv fn Teleport.begin(mut t: Teleport, actors: [Actor; 2], mute: [bool; 2], dt:
 
 priv fn Teleport.stop(mut t: Teleport, mut w: bxr.World) {
     t.hand = NONE
+    t.by_sign = false
     for e in t.parts { w.set_shown(e, false) }
     w.set_shown(t.ring, false)
     w.set_shown(t.arrow, false)
