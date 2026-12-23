@@ -1,0 +1,458 @@
+/// Wheels for vehicles. A wheel is not a body: it feels for the ground under its body with rays, carries
+/// its share of the weight on a sprung strut, spins with an inertia of its own, and pushes along the
+/// ground as far as its grip and its load allow. That stays stable at any weight and speed, and costs
+/// far less than round bodies on hinges.
+///
+/// ```blood
+/// let w = p.add_wheel(bxr.phys.Wheel { body: car, at: v3(0.8, 0.0, -1.3), radius: 0.34, load: 300.0 })
+/// p.set_wheel(w, bxr.phys.Pedals { steer: 0.3, torque: 400.0 })
+/// ```
+namespace bxr.phys
+
+@derive(Copy, Eq)
+pub struct WheelId { pub slot: u32, pub gen: u32 }
+
+/// A wheel to add. Places and directions are in the body's own frame.
+pub struct Wheel {
+    pub body: BodyId
+    /// The hub, where it is when the vehicle stands still under `load`.
+    pub at: math.Vec3
+    pub axle: math.Vec3 = math.Vec3.X
+    pub down: math.Vec3 = math.Vec3.NEG_Y
+    pub radius: f32 = 0.33
+    /// How far the hub can move, half of it up and half down.
+    pub travel: f32 = 0.25
+    /// Kilograms it carries when standing still.
+    pub load: f32
+    /// How many times a second the vehicle would bob on it.
+    pub spring: f32 = 1.8
+    pub damping: f32 = 0.55
+    /// Tyre on tarmac is about 1. Zero slides freely: a skid, or a hover pad.
+    pub grip: f32 = 1.0
+    /// Share of the grip that is left sideways. Tracks need little, to turn on the spot.
+    pub side: f32 = 1.0
+    /// Kilograms of the wheel itself, for how fast it spins up.
+    pub mass: f32 = 15.0
+}
+
+@derive(Copy, Eq)
+pub struct Pedals {
+    /// Radians about `down`, positive to the left.
+    pub steer: f32 = 0.0
+    /// Newton metres, positive forwards: the way `axle` turned a quarter about `down` points.
+    pub torque: f32 = 0.0
+    /// Metres a second at the rim beyond which `torque` stops pushing.
+    pub top: f32 = 200.0
+    /// Newton metres against turning either way.
+    pub brake: f32 = 0.0
+}
+
+/// How a wheel is now, for drawing, sound and dust.
+@derive(Copy)
+pub struct WheelState {
+    /// Metres the hub is above where it stands still.
+    pub lift: f32 = 0.0
+    /// Radians it has turned, and radians a second.
+    pub turned: f32 = 0.0
+    pub spin: f32 = 0.0
+    pub steer: f32 = 0.0
+    pub grounded: bool = false
+    /// Where it touches, in the world, and which way that surface faces.
+    pub point: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.Y
+    /// Metres a second the tyre slides over the ground.
+    pub slip: f32 = 0.0
+    /// Newtons it presses with.
+    pub push: f32 = 0.0
+    /// What it stands on.
+    pub on: Option<BodyId> = .None
+    /// `ON_TARMAC` and so on, where there is a road.
+    pub surface: u32 = 0
+}
+
+@derive(Copy)
+struct Rim {
+    live: bool
+    gen: u32
+    slot: u32
+    /// In the body's solver frame.
+    at: math.Vec3
+    up: math.Vec3
+    axle: math.Vec3
+    radius: f32
+    travel: f32
+    load: f32
+    spring: f32
+    damping: f32
+    grip: f32
+    side: f32
+    inertia: f32
+    pedals: Pedals
+    /// Slot of the body it stands on.
+    under: u32
+    /// The road it was last on, and the station there.
+    road: u32 = 0
+    station: u32 = 0xffff_ffff
+    state: WheelState
+    /// Impulses of the last substep.
+    press: f32
+    along: f32
+    aside: f32
+    hold: f32
+}
+
+/// A wheel on the ground during one step.
+@derive(Copy)
+struct Roll {
+    rim: u64
+    a: u64
+    b: u64
+    inv_a: f32
+    inv_b: f32
+    ra: math.Vec3
+    rb: math.Vec3
+    n: math.Vec3
+    f: math.Vec3
+    s: math.Vec3
+    kn: f32
+    kf: f32
+    ks: f32
+    /// Metres the strut is pressed in beyond its place at rest.
+    bump: f32
+    travel: f32
+    /// Newtons a metre and newton seconds a metre.
+    stiff: f32
+    damp: f32
+    base: f32
+    radius: f32
+    inv_wheel: f32
+    spin: f32
+    grip: f32
+    side: f32
+    torque: f32
+    top: f32
+    brake: f32
+    press: f32
+    along: f32
+    aside: f32
+    hold: f32
+    slip: f32
+    total: f32
+}
+
+struct Wheels {
+    wheels: Vec<Rim> = []
+    free: Vec<u32> = []
+    rolls: Vec<Roll> = []
+    /// Slots near the wheel being felt for.
+    near: Vec<u32> = []
+    /// Counts steps.
+    turn: u32 = 0
+}
+
+pub fn Physics.add_wheel(mut p: Physics, w: Wheel) -> WheelId {
+    let i = slot_of(p, w.body)
+    assert w.radius > 0.0 && w.load > 0.0 && w.travel >= 0.0
+    let f = p.frame[i]
+    let up = w.down.neg().normalize_or_zero()
+    let rim = Rim {
+        live: true, gen: 1, slot: w.body.slot
+        at: f.pos.add(f.rot.mul_vec3(w.at)), up: f.rot.mul_vec3(up), axle: f.rot.mul_vec3(w.axle.normalize_or_zero())
+        radius: w.radius, travel: w.travel, load: w.load, spring: w.spring, damping: w.damping, grip: w.grip, side: w.side
+        inertia: 0.6 * w.mass * w.radius * w.radius, pedals: Pedals {}, under: NO_SLOT
+        state: WheelState {}, press: 0.0, along: 0.0, aside: 0.0, hold: 0.0
+    }
+    wake_slot(mut p, w.body.slot)
+    let slot = p.wheels.free.pop() ?? NO_SLOT
+    if slot == NO_SLOT {
+        slot = p.wheels.wheels.len().to_u32()
+        p.wheels.wheels.push(rim)
+        let n = p.wheels.wheels.len()
+        if p.wheels.rolls.cap() < n { p.wheels.rolls.reserve(n + 16) }
+        p.wheels.free.reserve(n)
+        p.wheels.near.reserve(NEAR_MOST)
+    } else {
+        rim.gen = p.wheels.wheels[slot.to_u64()].gen
+        p.wheels.wheels[slot.to_u64()] = rim
+    }
+    WheelId { slot, gen: rim.gen }
+}
+
+pub fn Physics.wheel_alive(p: Physics, id: WheelId) -> bool {
+    let i = id.slot.to_u64()
+    i < p.wheels.wheels.len() && p.wheels.wheels[i].live && p.wheels.wheels[i].gen == id.gen
+}
+
+pub fn Physics.remove_wheel(mut p: Physics, id: WheelId) {
+    if !p.wheel_alive(id) { return }
+    let i = id.slot.to_u64()
+    p.wheels.wheels[i].live = false
+    p.wheels.wheels[i].gen += 1
+    p.wheels.free.push(id.slot)
+}
+
+/// Steers, drives and brakes a wheel until this is called again.
+pub fn Physics.set_wheel(mut p: Physics, id: WheelId, to: Pedals) {
+    if !p.wheel_alive(id) { return }
+    let i = id.slot.to_u64()
+    let was = p.wheels.wheels[i].pedals
+    if was == to { return }
+    p.wheels.wheels[i].pedals = to
+    let slot = p.wheels.wheels[i].slot
+    if to.torque != 0.0 || was.torque != 0.0 || was.brake > to.brake { wake_slot(mut p, slot) }
+}
+
+pub fn Physics.wheel(p: Physics, id: WheelId) -> WheelState {
+    if p.wheel_alive(id) { p.wheels.wheels[id.slot.to_u64()].state } else { WheelState {} }
+}
+
+const NEAR_MOST: u64 = 24
+const FEELERS: u64 = 5
+
+/// Where along the wheel each ray goes down, as a share of its radius.
+priv fn feeler(i: u64) -> f32 {
+    match i { 0 => 0.0, 1 => 0.55, 2 => -0.55, 3 => 0.88, _ => -0.88 }
+}
+
+/// Feels for the ground under every wheel and sets up what the solver needs.
+fn prepare_wheels(mut p: Physics, sub: f32) {
+    p.wheels.rolls.clear()
+    p.wheels.turn = (p.wheels.turn + 1) & 0xffff
+    for i in 0..p.wheels.wheels.len() {
+        let w = p.wheels.wheels[i]
+        let slot = w.slot.to_u64()
+        if !w.live { continue }
+        if !p.awake[slot] {
+            p.wheels.wheels[i].state.spin = 0.0
+            p.wheels.wheels[i].state.slip = 0.0
+            continue
+        }
+        let basis = p.basis[slot]
+        let up = out_of(basis, w.up)
+        let hub = p.pos[slot].add(out_of(basis, w.at))
+        let axle = swing(math.Quat.from_axis_angle(up, w.pedals.steer), out_of(basis, w.axle))
+        let ahead = up.cross(axle).normalize_or_zero()
+        // From above the wheel at the top of its travel to its lowest point at the bottom of it.
+        let half = w.travel * 0.5
+        let from = hub.add(up.scale(half + w.radius))
+        let reach = w.travel + w.radius * 2.0
+        near_wheel(mut p, slot, hub, half + w.radius * 1.5)
+        let deepest: f32 = -1.0
+        let on: u32 = NO_SLOT
+        let normal = up
+        for k in 0..FEELERS {
+            let x = feeler(k) * w.radius
+            let low = w.radius - std.f32.sqrt(w.radius * w.radius - x * x)
+            let start = from.add(ahead.scale(x))
+            let go = up.scale(-reach)
+            let first: f32 = 1.0
+            let hit: Option<Crossing> = .None
+            let what: u32 = NO_SLOT
+            for s in p.wheels.near {
+                let q = s.to_u64()
+                if ray_solid(p.solid[q], p.pos[q], p.basis[q], start, go, first) is .Some(h) { first = h.t; hit = .Some(h); what = s }
+            }
+            let .Some(h) = hit else { continue }
+            // Something that stands beside the wheel isn't ground.
+            if h.normal.dot(up) < 0.25 { continue }
+            let deep = reach * (1.0 - h.t) - low
+            if deep > deepest {
+                deepest = deep
+                on = what
+                normal = if k == 0 { h.normal } else { h.normal.add(up).normalize_or_zero() }
+            }
+        }
+
+        let surface = ON_GROUND
+        if road_under(mut p, i, hub) is .Some(s) {
+            let lean = up.dot(s.normal)
+            if lean > 0.25 {
+                let deep = reach - from.sub(s.point).dot(s.normal) / lean
+                // Ground that lies under a verge is still the verge.
+                if deep > deepest - 0.02 {
+                    if deep > deepest { deepest = deep; normal = s.normal }
+                    surface = s.surface
+                    if p.road_body is .Some(b) { on = b.slot }
+                }
+            }
+        }
+
+        let grounded = deepest > 0.0 && on != NO_SLOT
+        let bump = if grounded { std.f32.min(deepest, w.travel + w.radius * 0.6) - half } else { -half }
+        p.wheels.wheels[i].state.lift = std.f32.min(bump, half)
+        p.wheels.wheels[i].state.steer = w.pedals.steer
+        p.wheels.wheels[i].state.grounded = grounded
+        p.wheels.wheels[i].state.surface = if grounded { surface } else { ON_GROUND }
+        if !grounded {
+            p.wheels.wheels[i].under = NO_SLOT
+            p.wheels.wheels[i].state.on = .None
+            p.wheels.wheels[i].state.push = 0.0
+            p.wheels.wheels[i].state.slip = 0.0
+            p.wheels.wheels[i].press = 0.0
+            p.wheels.wheels[i].along = 0.0
+            p.wheels.wheels[i].aside = 0.0
+            let spin = w.state.spin
+            if (spin * w.radius).abs() < w.pedals.top || spin * w.pedals.torque < 0.0 { spin += w.pedals.torque / w.inertia * STEP }
+            let stop = (w.pedals.brake + 0.4 * w.inertia) / w.inertia * STEP
+            spin = if spin > stop { spin - stop } else if spin < -stop { spin + stop } else { 0.0 }
+            p.wheels.wheels[i].state.spin = spin
+            p.wheels.wheels[i].state.turned = std.f32.rem_euclid(w.state.turned + spin * STEP, std.f32.TAU)
+            continue
+        }
+
+        let under = p.owner[on.to_u64()].to_u64()
+        let point = hub.add(up.scale(bump - w.radius))
+        let a = p.solver.index[slot].to_u64()
+        let b = p.solver.index[under].to_u64()
+        let n = normal
+        let f = axle.cross(n).neg().normalize_or_zero()
+        let s = n.cross(f)
+        let ra = point.sub(p.pos[slot])
+        let rb = point.sub(p.pos[under])
+        let ia = p.solver.gears[a].inv_inertia
+        let ib = p.solver.gears[b].inv_inertia
+        let inv_a = p.solver.gears[a].inv_mass
+        let inv_b = p.solver.gears[b].inv_mass
+        let inv_wheel = 1.0 / w.inertia
+        let omega = std.f32.TAU * w.spring
+        let fresh = w.under == NO_SLOT
+        p.wheels.wheels[i].under = under.to_u32()
+        p.wheels.wheels[i].state.point = point
+        p.wheels.wheels[i].state.normal = n
+        p.wheels.wheels[i].state.on = .Some(owner_id(p, on.to_u64()))
+        p.wheels.rolls.push(Roll {
+            rim: i, a, b, inv_a, inv_b, ra, rb, n, f, s
+            kn: inv_a + inv_b + give(ia, ra, n) + give(ib, rb, n)
+            kf: 1.0 / (inv_a + inv_b + give(ia, ra, f) + give(ib, rb, f) + w.radius * w.radius * inv_wheel)
+            ks: 1.0 / (inv_a + inv_b + give(ia, ra, s) + give(ib, rb, s))
+            bump, travel: half
+            stiff: w.load * omega * omega, damp: 2.0 * w.damping * w.load * omega
+            base: w.load * p.gravity.length()
+            radius: w.radius, inv_wheel, spin: w.state.spin, grip: w.grip * surface_grip(surface), side: w.side
+            torque: w.pedals.torque, top: w.pedals.top, brake: w.pedals.brake + surface_drag(surface) * w.load * 9.81 * w.radius
+            press: if fresh { 0.0 } else { w.press }, along: if fresh { 0.0 } else { w.along }
+            aside: if fresh { 0.0 } else { w.aside }, hold: 0.0, slip: 0.0, total: 0.0
+        })
+    }
+}
+
+@inline
+priv fn give(i: math.Mat3, r: math.Vec3, n: math.Vec3) -> f32 {
+    let x = r.cross(n)
+    x.dot(out_of(i, x))
+}
+
+/// Lists what a wheel might stand on.
+priv fn near_wheel(mut p: Physics, slot: u64, hub: math.Vec3, reach: f32) {
+    p.wheels.near.clear()
+    let kin = p.kin[slot]
+    let layer = p.traits[slot].layer
+    let hits = p.traits[slot].hits
+    for q in 0..p.live.len() {
+        if !p.live[q] || p.kin[q] == kin { continue }
+        if (p.traits[q].layer & hits) == 0 || (p.traits[q].hits & layer) == 0 { continue }
+        let kind = p.solid[q].kind
+        if kind == NOTHING || p.class[q] == HAND { continue }
+        if kind != PLANE {
+            let far = reach + p.solid[q].bound
+            if p.pos[q].distance_sq(hub) > far * far { continue }
+        }
+        if p.wheels.near.len() == NEAR_MOST { return }
+        p.wheels.near.push(q.to_u32())
+    }
+}
+
+@inline
+priv fn shove(mut m: [Mover], g: [Gear], r: Roll, j: math.Vec3) {
+    if r.a != 0 {
+        m[r.a].v = m[r.a].v + lift(j.scale(r.inv_a))
+        m[r.a].w = m[r.a].w + lift(out_of(g[r.a].inv_inertia, r.ra.cross(j)))
+    }
+    if r.b != 0 {
+        m[r.b].v = m[r.b].v - lift(j.scale(r.inv_b))
+        m[r.b].w = m[r.b].w - lift(out_of(g[r.b].inv_inertia, r.rb.cross(j)))
+    }
+}
+
+@inline
+priv fn over_ground(m: [Mover], r: Roll) -> math.Vec3 {
+    let a = lower(m[r.a].v).add(lower(m[r.a].w).cross(r.ra))
+    let b = lower(m[r.b].v).add(lower(m[r.b].w).cross(r.rb))
+    a.sub(b)
+}
+
+fn warm_wheels(mut rolls: [Roll], mut movers: [Mover], gears: [Gear], sub: f32) {
+    for r in mut rolls {
+        let rim = (r.spin * r.radius).abs()
+        if rim < r.top || r.spin * r.torque < 0.0 { r.spin += r.torque * r.inv_wheel * sub }
+        r.spin -= r.along * r.radius * r.inv_wheel
+        r.hold = 0.0
+        shove(mut movers, gears, r, r.n.scale(r.press).add(r.f.scale(r.along)).add(r.s.scale(r.aside)))
+    }
+}
+
+fn relax_wheels(mut rolls: [Roll], mut movers: [Mover], gears: [Gear], sub: f32, spring: bool) {
+    for r in mut rolls {
+        // The strut: a spring and a damper that can't be made to explode, and a stop at its end.
+        let away = lower(movers[r.a].move_by - movers[r.b].move_by)
+            .add(lower(movers[r.a].turn).cross(r.ra)).sub(lower(movers[r.b].turn).cross(r.rb)).dot(r.n)
+        let bump = r.bump - away
+        let over = bump - r.travel
+        let stiff = if over > 0.0 { r.stiff * 12.0 } else { r.stiff }
+        let damp = if over > 0.0 { r.damp * 4.0 } else { r.damp }
+        let want = r.base + r.stiff * bump + (if over > 0.0 { r.stiff * 11.0 * over } else { 0.0 })
+        let soft = sub * (damp + sub * stiff)
+        let speed = over_ground(movers, r).dot(r.n)
+        // Solves press = sub * (want - (damp + sub * stiff) * speed after it).
+        let free = speed - r.press * r.kn
+        let next = std.f32.max((sub * want - soft * free) / (1.0 + soft * r.kn), 0.0)
+        shove(mut movers, gears, r, r.n.scale(next - r.press))
+        r.press = next
+
+        if r.brake > 0.0 {
+            let most = r.brake * sub
+            let next = std.f32.max(-most, std.f32.min(r.hold - r.spin / r.inv_wheel, most))
+            r.spin += (next - r.hold) * r.inv_wheel
+            r.hold = next
+        }
+        let flow = over_ground(movers, r)
+        let along = r.along - r.kf * (flow.dot(r.f) - r.spin * r.radius)
+        let aside = r.aside - r.ks * flow.dot(r.s)
+        let most = r.grip * r.press
+        let across = most * r.side
+        if r.side < 1.0 { aside = std.f32.max(-across, std.f32.min(aside, across)) }
+        let size = std.f32.sqrt(along * along + aside * aside)
+        if size > most {
+            let k = if size > 0.0 { most / size } else { 0.0 }
+            along *= k
+            aside *= k
+        }
+        let d = along - r.along
+        r.spin -= d * r.radius * r.inv_wheel
+        shove(mut movers, gears, r, r.f.scale(d).add(r.s.scale(aside - r.aside)))
+        r.along = along
+        r.aside = aside
+        if !spring {
+            r.total += r.press
+            let rub = over_ground(movers, r)
+            let slide = rub.dot(r.f) - r.spin * r.radius
+            r.slip = std.f32.sqrt(slide * slide + rub.dot(r.s) * rub.dot(r.s))
+        }
+    }
+}
+
+fn save_wheels(mut p: Physics) {
+    for i in 0..p.wheels.rolls.len() {
+        let r = p.wheels.rolls[i]
+        p.wheels.wheels[r.rim].press = r.press
+        p.wheels.wheels[r.rim].along = r.along
+        p.wheels.wheels[r.rim].aside = r.aside
+        // A little drag, so that it rolls to a stop.
+        let spin = r.spin * (1.0 - 0.02 * STEP)
+        if r.torque == 0.0 && spin.abs() * r.radius < 0.02 { spin = 0.0 }
+        p.wheels.wheels[r.rim].state.spin = spin
+        p.wheels.wheels[r.rim].state.turned = std.f32.rem_euclid(p.wheels.wheels[r.rim].state.turned + spin * STEP, std.f32.TAU)
+        p.wheels.wheels[r.rim].state.slip = r.slip
+        p.wheels.wheels[r.rim].state.push = r.total * RATE
+    }
+}

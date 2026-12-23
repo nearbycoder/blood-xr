@@ -1,0 +1,194 @@
+/// Bodies made of several shapes: a table, a car, a hand. The pieces move as one, with the mass and the
+/// inertia of all of them together.
+///
+/// ```blood
+/// let table = p.add_pieces(bxr.phys.Body { shape: .Nothing, pos }, [
+///     bxr.phys.Piece { shape: .Box { half: v3(0.6, 0.02, 0.4) }, pos: v3(0.0, 0.7, 0.0) },
+///     bxr.phys.Piece { shape: .Capsule { radius: 0.03, half: 0.32 }, pos: v3(0.5, 0.35, 0.3) },
+/// ])
+/// ```
+namespace bxr.phys
+
+/// One shape of a body, placed in the body's own frame.
+@derive(Copy)
+pub struct Piece {
+    pub shape: Shape
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub density: f32 = 600.0
+    /// Kilograms. Zero takes the mass from `density`.
+    pub mass: f32 = 0.0
+    /// False for a piece that only adds weight.
+    pub solid: bool = true
+}
+
+/// Adds a body made of pieces. `pose`, `teleport` and `hold` use the frame the pieces were placed in,
+/// wherever the centre of mass turns out to be. If `body.mass` is set, the pieces share it by their own
+/// masses.
+pub fn Physics.add_pieces(mut p: Physics, body: Body, pieces: [Piece]) -> BodyId {
+    // One moved from outside would need its pieces' speeds worked out from it.
+    assert pieces.len() > 0 && body.kind != .Kinematic
+    let hub = insert(mut p, body, solid_of(.Nothing))
+    let i = hub.to_u64()
+    let total: f32 = 0.0
+    let middle = math.Vec3.ZERO
+    for q in pieces {
+        let m = piece_mass(q)
+        total += m
+        middle = middle.add(q.pos.scale(m))
+    }
+    assert total > 0.0
+    middle = middle.scale(1.0 / total)
+    let scale = if body.mass > 0.0 { body.mass / total } else { 1.0 }
+
+    // Each piece's inertia turned into the body's frame, and moved out to where it sits.
+    let xx: f32 = 0.0
+    let yy: f32 = 0.0
+    let zz: f32 = 0.0
+    let xy: f32 = 0.0
+    let xz: f32 = 0.0
+    let yz: f32 = 0.0
+    for q in pieces {
+        let m = piece_mass(q) * scale
+        let own = turned_diagonal(basis_of(q.rot.normalize_or_identity()), inertia_of(solid_of(q.shape), m))
+        let d = q.pos.sub(middle)
+        xx += own.x_axis.x + m * (d.y * d.y + d.z * d.z)
+        yy += own.y_axis.y + m * (d.x * d.x + d.z * d.z)
+        zz += own.z_axis.z + m * (d.x * d.x + d.y * d.y)
+        xy += own.x_axis.y - m * d.x * d.y
+        xz += own.x_axis.z - m * d.x * d.z
+        yz += own.y_axis.z - m * d.y * d.z
+    }
+    let (axes, inertia) = principal(math.Mat3 {
+        x_axis: math.Vec3.new(xx, xy, xz)
+        y_axis: math.Vec3.new(xy, yy, yz)
+        z_axis: math.Vec3.new(xz, yz, zz)
+    })
+
+    // The caller's frame, seen from the centre of mass and the principal axes.
+    let back = axes.conjugate()
+    p.framed[i] = true
+    p.frame[i] = Frame { pos: back.mul_vec3(middle.neg()), rot: back }
+    if p.class[i] == LOOSE {
+        p.inv_mass[i] = 1.0 / (total * scale)
+        p.inertia[i] = inertia
+        p.inv_inertia[i] = math.Vec3.ONE.div(inertia)
+    }
+    let (at, turn) = inner(p, i, body.pos, body.rot.normalize_or_identity())
+    let vel = p.vel[i]
+    let spin = p.spin[i]
+    place(mut p, i, at, turn)
+    p.vel[i] = vel
+    p.spin[i] = spin
+    p.goal[i] = Goal { from_pos: at, from_rot: turn, pos: at, rot: turn }
+
+    let last = i
+    let bound: f32 = 0.0
+    let core = std.f32.INFINITY
+    for q in pieces {
+        if !q.solid { continue }
+        let shape = solid_of(q.shape)
+        assert shape.kind != PLANE && shape.kind != NOTHING
+        let slot = insert(mut p, Body {
+            shape: q.shape, kind: .Static, friction: body.friction, restitution: body.restitution
+            layer: body.layer, hits: body.hits
+        }, shape)
+        let k = slot.to_u64()
+        p.class[k] = if p.class[i] == LOOSE { LIMB } else { p.class[i] }
+        p.awake[k] = p.class[i] == LOOSE
+        p.owner[k] = hub
+        p.kin[k] = p.kin[i]
+        let seat = back.mul_vec3(q.pos.sub(middle))
+        p.frame[k] = Frame { pos: seat, rot: back.mul(q.rot.normalize_or_identity()) }
+        p.chain[last] = slot
+        last = k
+        bound = std.f32.max(bound, seat.length() + shape.bound)
+        core = std.f32.min(core, shape.core)
+    }
+    p.solid[i].bound = bound
+    p.solid[i].core = if core == std.f32.INFINITY { 0.0 } else { core }
+    list_limbs(mut p)
+    move_limbs(mut p, i)
+    reserve(mut p)
+    p.limbs.reserve(p.live.len())
+    BodyId { slot: hub, gen: p.gen[i] }
+}
+
+priv fn piece_mass(q: Piece) -> f32 {
+    if q.mass > 0.0 { q.mass } else { volume(solid_of(q.shape)) * q.density }
+}
+
+/// Finds every limb again, after pieces came or went.
+fn list_limbs(mut p: Physics) {
+    p.limbs.clear()
+    for i in 0..p.live.len() { if p.live[i] && p.owner[i] != i.to_u32() { p.limbs.push(i.to_u32()) } }
+}
+
+/// Puts a body's limbs where it is.
+fn move_limbs(mut p: Physics, i: u64) {
+    let pos = p.pos[i]
+    let rot = p.rot[i]
+    let basis = p.basis[i]
+    let vel = p.vel[i]
+    let spin = p.spin[i]
+    let limb = p.chain[i]
+    while limb != NO_SLOT {
+        let k = limb.to_u64()
+        let arm = out_of(basis, p.frame[k].pos)
+        p.pos[k] = pos.add(arm)
+        p.rot[k] = rot.mul(p.frame[k].rot)
+        p.basis[k] = basis_of(p.rot[k])
+        p.vel[k] = vel.add(spin.cross(arm))
+        p.spin[k] = spin
+        // A fixed body that is put elsewhere has to be found again.
+        if p.class[k] != LIMB { p.fat[k] = math.Aabb.EMPTY }
+        limb = p.chain[k]
+    }
+}
+
+/// `R * diag(v) * R^T`.
+priv fn turned_diagonal(r: math.Mat3, v: math.Vec3) -> math.Mat3 { world_inverse_inertia(r, v) }
+
+/// The axes and moments of a symmetric inertia, by turning away its largest off-diagonal entry until
+/// none is left.
+priv fn principal(m: math.Mat3) -> (math.Quat, math.Vec3) {
+    let a: [f32; 9] = [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.y_axis.x, m.y_axis.y, m.y_axis.z, m.z_axis.x, m.z_axis.y, m.z_axis.z
+    ]
+    let q = math.Quat.IDENTITY
+    let small = 1.0e-6 * (a[0] + a[4] + a[8])
+    for _ in 0..24u64 {
+        let i: u64 = 0
+        let j: u64 = 1
+        if a[2].abs() > a[i * 3 + j].abs() { j = 2 }
+        if a[5].abs() > a[i * 3 + j].abs() { i = 1; j = 2 }
+        let off = a[i * 3 + j]
+        if off.abs() < small { break }
+        let half = (a[j * 3 + j] - a[i * 3 + i]) / (2.0 * off)
+        let t = (if half < 0.0 { -1.0 } else { 1.0 }) / (half.abs() + std.f32.sqrt(half * half + 1.0))
+        let c = 1.0 / std.f32.sqrt(t * t + 1.0)
+        let s = t * c
+        for k in 0..3u64 {
+            let x = a[k * 3 + i]
+            let y = a[k * 3 + j]
+            a[k * 3 + i] = c * x - s * y
+            a[k * 3 + j] = s * x + c * y
+        }
+        for k in 0..3u64 {
+            let x = a[i * 3 + k]
+            let y = a[j * 3 + k]
+            a[i * 3 + k] = c * x - s * y
+            a[j * 3 + k] = s * x + c * y
+        }
+        let angle = std.f32.atan2(s, c)
+        // The axes turn with the entries: x towards y, x towards z backwards about y, and y towards z.
+        let by = if i == 0 && j == 1 { math.Quat.from_rotation_z(-angle) }
+            else if i == 0 { math.Quat.from_rotation_y(angle) }
+            else { math.Quat.from_rotation_x(-angle) }
+        q = q.mul(by).normalize_or_identity()
+    }
+    // A thread or a sheet has almost no inertia one way round, and would spin up without end.
+    let most = std.f32.max(a[0], std.f32.max(a[4], a[8]))
+    let least = most * 0.02
+    (q, math.Vec3.new(std.f32.max(a[0], least), std.f32.max(a[4], least), std.f32.max(a[8], least)))
+}

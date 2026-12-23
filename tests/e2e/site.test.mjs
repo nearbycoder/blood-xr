@@ -4,7 +4,7 @@ import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
 import { checkSite } from '../../.github/check-site.mjs';
 import { assemble, serveSite } from '../../tools/site.mjs';
-import { open } from './browser.mjs';
+import { drawn, open } from './browser.mjs';
 
 const SITE = 'dist/site';
 const PAGES = ['', 'demos/', 'start/', 'agents/'];
@@ -305,6 +305,7 @@ test('keyboard and screen reader basics hold on every page', async (t) => {
       nameless: [...document.querySelectorAll('a,button')].filter((e) => !(e.ariaLabel ?? e.textContent).trim()).length,
     }));
     assert.deepEqual(found, { h1: 1, main: 1, jumps: false, noAlt: 0, nameless: 0 }, path);
+    await drawn(p);
     await p.keyboard.press('Tab');
     assert.match(await p.evaluate(() => document.activeElement.className), /skip/);
   }

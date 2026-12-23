@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { makeInstallable } from '../../host/pwa/build.mjs';
+import { chromeArgs } from './browser.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const TYPES = {
@@ -41,7 +42,7 @@ async function publish(t) {
   const origin = `http://blood-xr.test:${port}`;
   const browser = await chromium.launch({
     channel: 'chrome', headless: true,
-    args: ['--host-resolver-rules=MAP blood-xr.test 127.0.0.1', `--unsafely-treat-insecure-origin-as-secure=${origin}`],
+    args: [...chromeArgs(), '--host-resolver-rules=MAP blood-xr.test 127.0.0.1', `--unsafely-treat-insecure-origin-as-secure=${origin}`],
   });
   const context = await browser.newContext();
   t.after(async () => {
@@ -139,6 +140,8 @@ test('an update waits for the old pages to go, and is taken whole or not at all'
   await running(other);
   assert.deepEqual(await state(other), ['One', 1]);
   await other.close();
+  // A tab left behind another may not draw until it is brought forward.
+  await page.bringToFront();
 
   // One page, reloaded: there is nothing left to mix.
   await page.waitForTimeout(200);

@@ -11,6 +11,7 @@ const app = process.argv[2];
 export const args = process.argv.slice(3);
 export const LIMIT = "You've hit your usage limit. It resets at 5pm.";
 export const COMMAND = 'echo hi';
+export const WROTE = '\u001b[32mhi\u001b[0m <b>there</b>';
 
 /** Notes something for the test to read. */
 export const note = (what) => appendFileSync(join(folder, 'log.jsonl'), `${JSON.stringify({ app, pid: process.pid, ...what })}\n`);
@@ -87,6 +88,20 @@ export async function act(text, { tools, use, allowed, say, stopped }) {
     use('source_write');
     const r = await tools.call('source_write', { path: 'index.html', edits: [{ find: '<title>', replace: '<title>x' }], rebuild: false });
     return r.isError ? r.content[0].text : 'Changed.';
+  }
+  // Something of everything: a remark, a picture, a new file and a change to it.
+  if (has(text, 'tour')) {
+    say('I will have a look first.');
+    use('world_screenshot');
+    await tools.call('world_screenshot', { size: 256 });
+    const lines = Array.from({ length: 400 }, (_, i) => `Line ${i} of what the agent wrote down.`);
+    use('source_write');
+    await tools.call('source_write', { path: 'notes.md', content: lines.join('\n') });
+    use('source_write');
+    await tools.call('source_write', { path: 'notes.md', edits: [{ find: 'Line 7 of what', replace: 'Line seven of <b>what</b>' }] });
+    use('source_read');
+    await tools.call('source_read', { path: 'nothing.md' });
+    return 'That was the tour.';
   }
   if (has(text, 'shell')) return (await allowed()) ? 'It ran.' : 'It was refused.';
   say('Hello ');

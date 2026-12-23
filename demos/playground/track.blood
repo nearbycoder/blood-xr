@@ -1,0 +1,874 @@
+/// A racetrack from one short line: "S180 L180/60 S180 L180/60". It becomes a road that wheels stand on
+/// exactly, with kerbs, verges, walls and bridges, a start line and a clock.
+namespace playground
+
+/// Metres between the stations of a road, and the most of them.
+const STEP_M: f32 = 2.5
+const MOST_STATIONS: u64 = 1200
+/// Beyond this height a road is a bridge: it stands on pillars, between walls.
+const BRIDGE: f32 = 1.3
+
+/// Paths that are known by a name, with what they need to look right.
+priv fn known_path(name: str) -> Option<str> {
+    .Some(match name {
+        "oval" | "fast oval" => "S130 L180/70~12 S260 L180/70~12 S130"
+        "kart" | "kart track" => "S45 L90/14 S30 L90/10 S16 R90/10 S14 R90/12 S30 L180/12 S60 L90/16 S20 L90/14 S20"
+        "circuit" | "grand prix" | "race track" | "racetrack" => "S190 L100/42 S70 R60/60 S60 L110/26 S50 R70/45 S90 L180/28 S130 L100/55 S60"
+        "mountain" | "mountain road" | "twisty mountain road" | "twisty" => "S60 L120/30 S80^6 R160/18^3 S70^6 L170/18^4 S60^4 L90/35 S80^-5 R60/50 S60^-8 L140/22^-3 S90^-7 L40/60 S40"
+        "figure eight" | "figure of eight" | "figure 8" | "eight" => "S25 L270/55 S55^6.2 S55 R270/55^-6.2 S30"
+        _ => return .None
+    })
+}
+const KNOWN: str = "oval, kart, circuit, mountain and figure eight"
+
+/// One piece of a path: a straight, or a bend of so many radians to the left.
+@derive(Copy)
+struct Leg { turn: f32, length: f32, climb: f32, bank: f32, jump: f32 }
+
+/// A track that stands, with its clock.
+pub struct Track {
+    /// The order that made it, with its place.
+    pub source: str = ""
+    pub road: bxr.phys.Road = bxr.phys.Road {}
+    bodies: Vec<bxr.phys.BodyId> = []
+    looks: Looks
+    pub race: Race = Race {}
+    /// What drives the best lap again.
+    wisps: Vec<bxr.craft.Wisp> = []
+    pale: bxr.MaterialId
+    pub shown: bool = false
+}
+
+/// How far round someone is, and how long they took.
+pub struct Race {
+    /// Counting began when the line was first crossed.
+    pub on: bool = false
+    along: f32 = -1.0
+    station: u32 = 0xffff_ffff
+    /// Thirds of the lap that have been driven through in turn.
+    passed: u32 = 0
+    pub time: f32 = 0.0
+    pub last: f32 = 0.0
+    pub best: f32 = 0.0
+    pub laps: u32 = 0
+    /// Where the car was, ten times a second, on this lap and on the best one.
+    now: Vec<Mark> = []
+    pub ghost: Vec<Mark> = []
+    pub ghost_of: str = ""
+    /// A new best lap has been driven, so the ghost needs new looks.
+    changed: bool = false
+}
+
+@derive(Copy)
+struct Mark { pos: math.Vec3, rot: math.Quat }
+
+const PIECES: u64 = 12
+
+struct Looks { meshes: Vec<bxr.MeshId>, entities: Vec<bxr.Entity> }
+
+pub fn Track.new(mut w: bxr.World) -> Track {
+    let grit = w.load_texture(GRIT)
+    let turf = w.load_texture(TURF)
+    let looks = [
+        w.material(bxr.Material { color: math.Vec3.new(0.050, 0.043, 0.046), roughness: 0.42, texture: grit })
+        w.material(bxr.Material { color: math.Vec3.new(0.74, 0.64, 0.50), roughness: 0.5 })
+        w.material(bxr.Material { color: math.Vec3.new(0.50, 0.012, 0.014), roughness: 0.35 })
+        w.material(bxr.Material { color: math.Vec3.new(0.036, 0.050, 0.022), roughness: 0.95, texture: turf })
+        w.material(bxr.Material { color: math.Vec3.new(0.34, 0.24, 0.18), roughness: 0.95, texture: grit })
+        w.material(bxr.Material { color: math.Vec3.new(0.030, 0.024, 0.028), roughness: 0.55, metallic: 0.4 })
+        w.material(bxr.Material { color: math.Vec3.new(0.60, 0.52, 0.42), roughness: 0.4, metallic: 0.3 })
+        w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(3.2, 0.55, 0.30) })
+        w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(2.6, 2.1, 1.4) })
+        w.material(bxr.Material { color: math.Vec3.new(0.012, 0.011, 0.012), roughness: 0.5 })
+        w.material(bxr.Material { color: math.Vec3.new(0.016, 0.050, 0.036), roughness: 0.9 })
+        w.material(bxr.Material { color: math.Vec3.new(0.040, 0.105, 0.062), roughness: 0.9 })
+    ]
+    let meshes: Vec<bxr.MeshId> = []
+    let entities: Vec<bxr.Entity> = []
+    for m in looks {
+        let mesh = w.mesh(bxr.geo.Mesh.new())
+        let e = w.spawn(mesh, m, math.Vec3.ZERO)
+        w.set_shown(e, false)
+        w.set_pickable(e, false)
+        meshes.push(mesh)
+        entities.push(e)
+    }
+    let pale = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, color: math.Vec3.new(0.05, 0.04, 0.045), emissive: math.Vec3.new(0.55, 0.42, 0.38), params: math.Vec4.new(1.4, 2.2, 0.0, 0.0) })
+    Track { pale, looks: Looks { meshes, entities } }
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────────────────────────
+
+/// Reads "S180 L90/40^3~8 J1.2": straights, bends as degrees and radius, `^` climb, `~` bank, and jumps.
+priv fn read_path(s: str, mut wrongs: Vec<str>) -> Vec<Leg> {
+    let out: Vec<Leg> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == ',' || c == ';' { i += 1; continue }
+        let from = i
+        i += 1
+        let n = number_at(b, mut i) ?? -1.0e9
+        let radius: f32 = 0.0
+        let climb: f32 = 0.0
+        let bank: f32 = -1.0
+        while i < b.len() && (b[i] == '/' || b[i] == '^' || b[i] == '~') {
+            let what = b[i]
+            i += 1
+            let q = number_at(b, mut i) ?? 0.0
+            if what == '/' { radius = q } else if what == '^' { climb = q } else { bank = q }
+        }
+        while i < b.len() && b[i] != ' ' && b[i] != ',' && b[i] != ';' { i += 1; n = -1.0e9 }
+        let word = std.text.from_utf8_slice(b[from..i]) catch { std.Malformed { .. } => "" }
+        let k: u8 = if c >= 'a' { c - 32 } else { c }
+        climb = std.f32.clamp(climb, -40.0, 40.0)
+        if n > -1.0e8 && k == 'S' && n > 0.0 { out.push(Leg { turn: 0.0, length: std.f32.min(n, 2000.0), climb, bank, jump: 0.0 }) }
+        else if n > -1.0e8 && (k == 'L' || k == 'R') && n > 0.0 {
+            let a = std.f32.min(n, 400.0) * std.f32.PI / 180.0
+            let r = std.f32.clamp(if radius > 0.0 { radius } else { 40.0 }, 7.0, 1000.0)
+            out.push(Leg { turn: if k == 'L' { a } else { -a }, length: a * r, climb, bank, jump: 0.0 })
+        }
+        else if k == 'J' { let high = std.f32.clamp(if n > 0.0 { n } else { 1.2 }, 0.2, 4.0); out.push(Leg { turn: 0.0, length: 40.0 + high * 8.0, climb: 0.0, bank, jump: high }) }
+        else { wrongs.push("\"$word\" isn't a piece of a path: S100 is a straight of 100 m, L90/30 a left bend of 90 degrees with radius 30, R a right one, J1.2 a jump; add ^4 to climb and ~10 to bank.") }
+        if out.len() > 200 { break }
+    }
+    out
+}
+
+priv fn number_at(b: [u8], mut i: u64) -> Option<f32> {
+    let from = i
+    let v: f32 = 0.0
+    let sign: f32 = 1.0
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { if b[i] == '-' { sign = -1.0 }; i += 1 }
+    let first = i
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { v = v * 10.0 + (b[i] - 48).to_f32(); i += 1 }
+    if i + 1 < b.len() && b[i] == '.' {
+        i += 1
+        let k: f32 = 0.1
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { v += (b[i] - 48).to_f32() * k; k *= 0.1; i += 1 }
+    }
+    if i == first { i = from; return .None }
+    .Some(v * sign)
+}
+
+/// Makes the ends of a path meet: first by turning a little more or less, then by stretching straights.
+priv fn close_up(mut legs: Vec<Leg>, mut wrongs: Vec<str>) {
+    let turn: f32 = 0.0
+    let bends: f32 = 0.0
+    for l in legs { turn += l.turn; bends += l.turn.abs() }
+    let whole = std.f32.round(turn / std.f32.TAU) * std.f32.TAU
+    let off = whole - turn
+    if off.abs() > 0.02 {
+        if off.abs() > 1.3 || bends < 0.1 {
+            wrongs.push("Its bends add up to ${std.f32.round(turn * 57.29578).to_i64()} degrees to the left; a loop needs 360 or -360, and a figure of eight 0. They were changed to fit.")
+        }
+        for l in mut legs { let more = off * l.turn.abs() / std.f32.max(bends, 0.1); let r = if l.turn != 0.0 { l.length / l.turn.abs() } else { 0.0 }; l.turn += more; if l.turn != 0.0 { l.length = r * l.turn.abs() } }
+    }
+    let was: Vec<f32> = []
+    for l in legs { was.push(l.length) }
+    for _ in 0..8u64 {
+        let end = math.Vec3.ZERO
+        let yaw: f32 = 0.0
+        // How the end moves as each straight is stretched, weighed by how long it is.
+        let xx: f32 = 0.0
+        let xz: f32 = 0.0
+        let zz: f32 = 0.0
+        for i in 0..legs.len() {
+            let l = legs[i]
+            end = end.add(leg_way(l, yaw, l.length))
+            if l.turn == 0.0 {
+                let (s, c) = std.f32.sin_cos(yaw)
+                let k = l.length * was[i]
+                xx += k * s * s
+                xz += k * s * c
+                zz += k * c * c
+            }
+            yaw += l.turn
+        }
+        if end.length() < 0.05 { break }
+        let det = xx * zz - xz * xz
+        if det < 1.0e-3 * (xx + zz) * (xx + zz) { break }
+        // Straights point along (-sin, -cos).
+        let a = (end.x * zz - end.z * xz) / det
+        let b = (end.z * xx - end.x * xz) / det
+        yaw = 0.0
+        for i in 0..legs.len() {
+            let l = legs[i]
+            if l.turn == 0.0 {
+                let (s, c) = std.f32.sin_cos(yaw)
+                l.length = std.f32.max(l.length + l.length * was[i] * (s * a + c * b), if l.jump > 0.0 { was[i] } else { 4.0 })
+                legs[i] = l
+            }
+            yaw += l.turn
+        }
+    }
+}
+
+/// How far a leg leads after `d` metres, when it starts out facing `yaw`.
+priv fn leg_way(l: Leg, yaw: f32, d: f32) -> math.Vec3 {
+    if l.turn == 0.0 { let (s, c) = std.f32.sin_cos(yaw); return math.Vec3.new(-s * d, 0.0, -c * d) }
+    let r = l.length / l.turn
+    let a = yaw + d / r
+    math.Vec3.new(r * (std.f32.cos(a) - std.f32.cos(yaw)), 0.0, -r * (std.f32.sin(a) - std.f32.sin(yaw)))
+}
+
+/// A point of the middle line while it is being worked out.
+@derive(Copy)
+struct Dot { pos: math.Vec3, bank: f32, jump: f32 }
+
+/// Walks the legs in even steps. The ends meet, whatever is left of the gap being shared out.
+priv fn walk_legs(legs: [Leg]) -> Vec<Dot> {
+    let whole: f32 = 0.0
+    let climb: f32 = 0.0
+    for l in legs { whole += l.length; climb += l.climb }
+    let n = std.num.min(std.num.max((whole / STEP_M).to_u64(), 24), MOST_STATIONS)
+    let step = whole / n.to_f32()
+    let out: Vec<Dot> = []
+    let at = math.Vec3.ZERO
+    let yaw: f32 = 0.0
+    let k: u64 = 0
+    let into: f32 = 0.0
+    for _ in 0..n {
+        while k + 1 < legs.len() && into >= legs[k].length { let l = legs[k]; at = at.add(leg_way(l, yaw, l.length)); at.y += l.climb; yaw += l.turn; into -= l.length; k += 1 }
+        let l = legs[k]
+        let d = std.f32.min(into, l.length)
+        let p = at.add(leg_way(l, yaw, d))
+        let u = d / std.f32.max(l.length, 0.01)
+        p.y = at.y + l.climb * u * u * (3.0 - 2.0 * u)
+        // A run up, a lip, and a slope to land on.
+        let lip = 24.0 / std.f32.max(l.length, 1.0)
+        let jump = if l.jump <= 0.0 { 0.0 } else if u < lip { let q = u / lip; l.jump * q * q } else { l.jump * std.f32.max(1.0 - (u - lip) / (1.0 - lip) * 2.2, 0.0) }
+        out.push(Dot { pos: p, bank: if l.turn != 0.0 { l.bank } else { 0.0 }, jump })
+        into += step
+    }
+    let l = legs[legs.len() - 1]
+    let end = at.add(leg_way(l, yaw, l.length))
+    end.y = climb
+    for i in 0..n { let u = i.to_f32() / n.to_f32(); let q = out[i]; q.pos = q.pos.sub(end.scale(u)); out[i] = q }
+    out
+}
+
+/// A smooth loop through a few points.
+priv fn walk_points(p: [math.Vec3]) -> Vec<Dot> {
+    let n = p.len()
+    let fine: Vec<math.Vec3> = []
+    for i in 0..n {
+        let a = p[(i + n - 1) % n]
+        let b = p[i]
+        let c = p[(i + 1) % n]
+        let d = p[(i + 2) % n]
+        let many = std.num.max((b.distance(c) / 1.0).to_u64(), 4)
+        for k in 0..many {
+            let t = k.to_f32() / many.to_f32()
+            let t2 = t * t
+            let t3 = t2 * t
+            fine.push(b.scale(2.0).add(c.sub(a).scale(t)).add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t2)).add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t3)).scale(0.5))
+        }
+    }
+    let whole: f32 = 0.0
+    for i in 0..fine.len() { whole += fine[i].distance(fine[(i + 1) % fine.len()]) }
+    let many = std.num.min(std.num.max((whole / STEP_M).to_u64(), 24), MOST_STATIONS)
+    let step = whole / many.to_f32()
+    let out: Vec<Dot> = []
+    let k: u64 = 0
+    let gone: f32 = 0.0
+    for i in 0..many {
+        let d = i.to_f32() * step
+        while k + 1 < fine.len() && gone + fine[k].distance(fine[k + 1]) < d { gone += fine[k].distance(fine[k + 1]); k += 1 }
+        let q = fine[(k + 1) % fine.len()]
+        out.push(Dot { pos: fine[k].lerp(q, std.f32.clamp((d - gone) / std.f32.max(fine[k].distance(q), 0.01), 0.0, 1.0)), bank: -1.0, jump: 0.0 })
+    }
+    out
+}
+
+/// What an order says a track is like.
+struct Wanted { dots: Vec<Dot>, half: f32, kerbs: bool, walls: bool, grass: bool, trees: bool, hills: f32, bank: f32, at: math.Vec3, yaw: f32 }
+
+priv fn smooth(v: Vec<f32>, times: u64) -> Vec<f32> {
+    let a = v.clone()
+    let n = a.len()
+    for _ in 0..times {
+        let b = a.clone()
+        for i in 0..n { b[i] = 0.25 * a[(i + n - 1) % n] + 0.5 * a[i] + 0.25 * a[(i + 1) % n] }
+        a = move b
+    }
+    a
+}
+
+/// Turns the middle line into stations: smooth, banked into its bends, and level where it can be.
+priv fn stations_of(want: Wanted) -> bxr.phys.Road {
+    let n = want.dots.len()
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    let zs: Vec<f32> = []
+    let least: f32 = 1.0e9
+    for d in want.dots { xs.push(d.pos.x); ys.push(d.pos.y); zs.push(d.pos.z); least = std.f32.min(least, d.pos.y) }
+    // Where a bend begins, the wheel can't be turned in no time, so the line eases into it.
+    xs = smooth(xs, 6)
+    zs = smooth(zs, 6)
+    ys = smooth(ys, 14)
+    // Hills come and go twice and three times a lap, and the start is level.
+    for i in 0..n {
+        let a = i.to_f32() / n.to_f32() * std.f32.TAU
+        ys[i] += want.hills * (0.34 * (1.0 - std.f32.cos(2.0 * a)) + 0.16 * (1.0 - std.f32.cos(3.0 * a)))
+    }
+    let (s, c) = std.f32.sin_cos(want.yaw)
+    let pos: Vec<math.Vec3> = []
+    let x0 = xs[0]
+    let z0 = zs[0]
+    for i in 0..n {
+        let x = xs[i] - x0
+        let z = zs[i] - z0
+        pos.push(math.Vec3.new(want.at.x + x * c + z * s, 0.03 + std.f32.max(ys[i] - std.f32.min(least, 0.0), 0.0), want.at.z - x * s + z * c))
+    }
+    let bends: Vec<f32> = []
+    for i in 0..n {
+        let a = pos[(i + n - 1) % n]
+        let b = pos[i]
+        let d = pos[(i + 1) % n]
+        let one = b.sub(a)
+        let two = d.sub(b)
+        let turn = std.f32.atan2(one.z * two.x - one.x * two.z, one.x * two.x + one.z * two.z)
+        bends.push(turn / std.f32.max(0.5 * (one.length() + two.length()), 0.01))
+    }
+    bends = smooth(bends, 3)
+    let lean: Vec<f32> = []
+    for i in 0..n {
+        let most = if want.dots[i].bank >= 0.0 { std.f32.min(want.dots[i].bank, 40.0) } else { want.bank }
+        let k = std.f32.min(bends[i].abs() * 45.0, 1.0)
+        lean.push(most * std.f32.PI / 180.0 * k * (if bends[i] < 0.0 { 1.0 } else { -1.0 }))
+    }
+    lean = smooth(lean, 40)
+    let kl: Vec<f32> = []
+    let kr: Vec<f32> = []
+    for i in 0..n {
+        // Kerbs on the way in and out of bends as well as inside them.
+        let sharp = 0.0
+        for k in 0..13u64 { let b = bends[(i + n + k - 6) % n]; if b.abs() > sharp.abs() { sharp = b } }
+        let wide: f32 = if want.kerbs && sharp.abs() > 0.0065 { 0.9 } else { 0.0 }
+        kl.push(wide)
+        kr.push(wide)
+    }
+    kl = smooth(kl, 3)
+    kr = smooth(kr, 3)
+    let r = bxr.phys.Road {}
+    let gone: f32 = 0.0
+    for i in 0..n {
+        let p = pos[i].add(math.Vec3.Y.scale(want.dots[i].jump))
+        let q = pos[(i + 1) % n].add(math.Vec3.Y.scale(want.dots[(i + 1) % n].jump))
+        let o = pos[(i + n - 1) % n].add(math.Vec3.Y.scale(want.dots[(i + n - 1) % n].jump))
+        let ahead = q.sub(o).normalize_or_zero()
+        let flat = math.Vec3.new(-ahead.z, 0.0, ahead.x).normalize_or_zero()
+        let up = flat.cross(ahead)
+        let (sl, cl) = std.f32.sin_cos(lean[i])
+        let right = flat.scale(cl).add(up.scale(-sl))
+        // The low edge stays on the ground.
+        let half = want.half
+        let high = sl.abs() * (half + kl[i])
+        // Over hills it lies on a bank of earth, and otherwise it is a bridge.
+        let raised = p.y > BRIDGE && want.hills <= 0.0
+        let left_out = bends[i] < 0.0
+        let hard = bends[i].abs() > 0.010
+        let stuff: u32 = if want.grass { bxr.phys.ON_GRASS } else { bxr.phys.ON_GROUND }
+        r.stations.push(bxr.phys.Station {
+            pos: math.Vec3.new(p.x, p.y + high, p.z), ahead, right, up: right.cross(ahead), at: gone, half
+            kerbs: if raised { math.Vec2.splat(0.35) } else { math.Vec2.new(kl[i], kr[i]) }
+            beside: [if want.grass && hard && left_out { bxr.phys.ON_GRAVEL } else { stuff }, if want.grass && hard && !left_out { bxr.phys.ON_GRAVEL } else { stuff }]
+            verge: if raised { 0.0 } else { (if want.grass { 6.0 } else { 2.0 }) + p.y * 2.2 }, bend: bends[i]
+        })
+        gone += p.distance(q)
+    }
+    r.length = gone
+    r.set_pace(10.5, 8.0, 75.0)
+    r
+}
+
+// ── Building it ────────────────────────────────────────────────────────────────────────────────
+
+/// Joins a strip across every station `on` accepts, from `a` to `b` metres to the right of the middle.
+priv fn strip(mut m: bxr.geo.Mesh, r: bxr.phys.Road, a: |u64| -> math.Vec3, b: |u64| -> math.Vec3, on: |u64| -> bool, tile: f32) {
+    let n = r.stations.len()
+    for i in 0..n {
+        if !on(i) { continue }
+        let k = (i + 1) % n
+        let (a0, b0, a1, b1) = (a(i), b(i), a(k), b(k))
+        let normal = b0.sub(a0).cross(a1.sub(a0)).normalize_or_zero()
+        let next = b1.sub(a1).cross(a1.sub(a0)).normalize_or_zero()
+        let wide = a0.distance(b0)
+        let v0 = r.stations[i].at / tile
+        let v1 = v0 + a0.distance(a1) / tile
+        let p = m.vertex(a0, normal, 0.0, v0)
+        let q = m.vertex(b0, normal, wide / tile, v0)
+        let s = m.vertex(a1, next, 0.0, v1)
+        let t = m.vertex(b1, next, wide / tile, v1)
+        m.triangle(p, q, t)
+        m.triangle(p, t, s)
+    }
+}
+
+priv fn side(s: bxr.phys.Station, aside: f32, lift: f32) -> math.Vec3 { s.pos.add(s.right.scale(aside)).add(s.up.scale(lift)) }
+
+/// The outer edge of the verge, down on the ground.
+priv fn hem(s: bxr.phys.Station, way: f32) -> math.Vec3 {
+    let kerb = if way > 0.0 { s.kerbs.y } else { s.kerbs.x }
+    let e = side(s, way * (s.half + kerb), 0.0)
+    let flat = math.Vec3.new(s.right.x, 0.0, s.right.z).normalize_or_zero()
+    let p = e.add(flat.scale(way * s.verge))
+    if s.verge > 0.0 { math.Vec3.new(p.x, 0.012, p.z) } else { p }
+}
+
+/// The ground beside a road, wherever it is of one kind.
+priv fn verge(mut m: bxr.geo.Mesh, r: bxr.phys.Road, way: f32, kind: u32, tile: f32) {
+    let st = r.stations.clone()
+    let n = st.len()
+    if way > 0.0 { strip(mut m, r, |i| side(st[i], st[i].half + st[i].kerbs.y, 0.0), |i| hem(st[i], 1.0), |i| st[i].verge > 0.0 && st[(i + 1) % n].verge > 0.0 && st[i].beside[1] == kind, tile) }
+    else { strip(mut m, r, |i| hem(st[i], -1.0), |i| side(st[i], -st[i].half - st[i].kerbs.x, 0.0), |i| st[i].verge > 0.0 && st[(i + 1) % n].verge > 0.0 && st[i].beside[0] == kind, tile) }
+}
+
+/// Whether a wall stands on the left or the right of a station.
+priv fn walled(r: bxr.phys.Road, i: u64, way: f32, all: bool) -> bool {
+    let s = r.stations[i]
+    if s.verge == 0.0 || all { return true }
+    // On the outside of bends that are taken fast.
+    (if way > 0.0 { s.bend > 0.004 } else { s.bend < -0.004 }) && s.pace > 14.0
+}
+
+const WALL_HIGH: f32 = 0.85
+
+/// Walls stand at the end of the verge, or right on the edge where a road is banked high above it.
+priv fn wall_foot(s: bxr.phys.Station, way: f32) -> math.Vec3 {
+    let edge = side(s, way * (s.half + (if way > 0.0 { s.kerbs.y } else { s.kerbs.x }) + 0.12), 0.0)
+    if edge.y > 0.6 { edge } else { hem(s, way) }
+}
+
+priv fn block(mut m: bxr.geo.Mesh, at: math.Vec3, rot: math.Quat, size: math.Vec3) {
+    m.append(bxr.geo.cuboid(size), math.Transform.from_rotation_translation(rot, at))
+}
+
+priv fn turned_to(s: bxr.phys.Station) -> math.Quat { bxr.craft.frame_along(s.ahead.neg(), s.up) }
+
+fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wanted) {
+    t.take_down(mut w, mut p)
+    let r = stations_of(want)
+    let n = r.stations.len()
+    let all = want.walls
+    let tar = bxr.geo.Mesh.new()
+    let bone = bxr.geo.Mesh.new()
+    let red = bxr.geo.Mesh.new()
+    let grass = bxr.geo.Mesh.new()
+    let gravel = bxr.geo.Mesh.new()
+    let deck = bxr.geo.Mesh.new()
+    let wall = bxr.geo.Mesh.new()
+    let lamp = bxr.geo.Mesh.new()
+    let white = bxr.geo.Mesh.new()
+    let black = bxr.geo.Mesh.new()
+    let fir = bxr.geo.Mesh.new()
+    let leaf = bxr.geo.Mesh.new()
+    let st = r.stations.clone()
+    let always = true
+    strip(mut tar, r, |i| side(st[i], -st[i].half, 0.0), |i| side(st[i], 0.0, 0.0), |i| always || i == 0, 4.0)
+    strip(mut tar, r, |i| side(st[i], 0.0, 0.0), |i| side(st[i], st[i].half, 0.0), |i| always || i == 0, 4.0)
+    // Dashes down the middle, which show how fast it goes by.
+    strip(mut bone, r, |i| side(st[i], -0.06, 0.006), |i| side(st[i], 0.06, 0.006), |i| i % 4 == 2, 4.0)
+    for way in [-1.0f32, 1.0] {
+        let h = way
+        // A line along the edge.
+        if h > 0.0 { strip(mut bone, r, |i| side(st[i], st[i].half - 0.34, 0.006), |i| side(st[i], st[i].half - 0.20, 0.006), |i| always || i == 0, 4.0) }
+        else { strip(mut bone, r, |i| side(st[i], 0.20 - st[i].half, 0.006), |i| side(st[i], 0.34 - st[i].half, 0.006), |i| always || i == 0, 4.0) }
+        // Kerbs, in stripes that are as long as a stride.
+        for stripe in 0..2u64 {
+            let which = stripe
+            if h > 0.0 {
+                if which == 0 { strip(mut red, r, |i| side(st[i], st[i].half, 0.004), |i| side(st[i], st[i].half + st[i].kerbs.y, 0.03), |i| i % 2 == 0 && st[i].kerbs.y > 0.05, 4.0) }
+                else { strip(mut bone, r, |i| side(st[i], st[i].half, 0.004), |i| side(st[i], st[i].half + st[i].kerbs.y, 0.03), |i| i % 2 == 1 && st[i].kerbs.y > 0.05, 4.0) }
+            } else {
+                if which == 0 { strip(mut red, r, |i| side(st[i], -st[i].half - st[i].kerbs.x, 0.03), |i| side(st[i], -st[i].half, 0.004), |i| i % 2 == 0 && st[i].kerbs.x > 0.05, 4.0) }
+                else { strip(mut bone, r, |i| side(st[i], -st[i].half - st[i].kerbs.x, 0.03), |i| side(st[i], -st[i].half, 0.004), |i| i % 2 == 1 && st[i].kerbs.x > 0.05, 4.0) }
+            }
+        }
+        // Grass, and gravel outside the bends.
+        for kind in [bxr.phys.ON_GRASS, bxr.phys.ON_GRAVEL] {
+            if kind == bxr.phys.ON_GRASS { verge(mut grass, r, h, kind, 3.0) } else { verge(mut gravel, r, h, kind, 2.0) }
+        }
+        // Walls: bone, with a red top.
+        for i in 0..n {
+            let j = (i + 1) % n
+            if !walled(r, i, h, all) { continue }
+            let a = wall_foot(st[i], h)
+            let b = wall_foot(st[j], h)
+            let long = a.distance(b)
+            if long < 0.05 || long > 12.0 { continue }
+            let d = b.sub(a).normalize_or_zero()
+            let rot = bxr.craft.frame_along(d.neg(), math.Vec3.Y.sub(d.scale(d.y)).normalize_or_zero())
+            let mid = a.lerp(b, 0.5)
+            block(mut wall, mid.add(math.Vec3.Y.scale(WALL_HIGH * 0.36)), rot, math.Vec3.new(0.16, WALL_HIGH * 0.74, long + 0.05))
+            block(mut red, mid.add(math.Vec3.Y.scale(WALL_HIGH * 0.86)), rot, math.Vec3.new(0.20, WALL_HIGH * 0.26, long + 0.05))
+        }
+    }
+    // Bridges: an edge beam on both sides, a plate below, and pillars.
+    if want.trees { t.plant(mut fir, mut leaf, mut deck, mut p, r) }
+    for i in 0..n {
+        let s = st[i]
+        let j = (i + 1) % n
+        if s.pos.y < 0.25 && st[j].pos.y < 0.25 { continue }
+        let raised = s.verge == 0.0
+        let long = s.pos.distance(st[j].pos)
+        let d = st[j].pos.sub(s.pos).normalize_or_zero()
+        let rot = bxr.craft.frame_along(d.neg(), s.up.sub(d.scale(d.dot(s.up))).normalize_or_zero())
+        let mid = s.pos.lerp(st[j].pos, 0.5)
+        if raised {
+            block(mut deck, mid.sub(s.up.scale(0.33)), rot, math.Vec3.new(2.0 * s.half + 1.0, 0.56, long + 0.06))
+            if i % 9 == 0 {
+                let foot = mid.y - 0.6
+                block(mut deck, math.Vec3.new(mid.x, foot * 0.5, mid.z), math.Quat.from_rotation_y(std.f32.atan2(-s.ahead.x, -s.ahead.z)), math.Vec3.new(1.5, foot, 0.9))
+                block(mut deck, mid.sub(s.up.scale(0.85)), rot, math.Vec3.new(2.0 * s.half * 0.86, 0.6, 1.2))
+            }
+        }
+        if i % 2 == 0 {
+            t.bodies.push(p.add(bxr.phys.Body { shape: .Box { half: math.Vec3.new(s.half + 0.45, 0.25, long + 0.05) }, kind: .Static, pos: st[j].pos.sub(st[j].up.scale(0.28)), rot, friction: 0.9 }))
+        }
+    }
+    // Walls that things bounce off, a few stations at a time.
+    for way in [-1.0f32, 1.0] {
+        let i: u64 = 0
+        while i < n {
+            if !walled(r, i, way, all) { i += 1; continue }
+            let far = i + 1
+            while far < i + 3 && far < n && walled(r, far, way, all) { far += 1 }
+            let a = wall_foot(st[i], way)
+            let b = wall_foot(st[far % n], way)
+            let long = a.distance(b)
+            if long > 0.05 && long < 20.0 {
+                let d = b.sub(a).normalize_or_zero()
+                let rot = bxr.craft.frame_along(d.neg(), math.Vec3.Y.sub(d.scale(d.y)).normalize_or_zero())
+                // It leans on nothing and is thick, so that nobody goes through it.
+                t.bodies.push(p.add(bxr.phys.Body { shape: .Box { half: math.Vec3.new(0.4, 0.75, long * 0.5 + 0.2) }, kind: .Static, pos: a.lerp(b, 0.5).add(math.Vec3.Y.scale(0.5)).add(st[i].right.scale(way * 0.3)), rot, friction: 0.15, restitution: 0.1 }))
+            }
+            i = far
+        }
+    }
+    // Small lights along both sides, for the dusk.
+    let every = std.num.max(n / 90, 6)
+    for i in 0..n {
+        if i % every != 0 { continue }
+        for way in [-1.0f32, 1.0] {
+            let on_wall = walled(r, i, way, all)
+            let f = if on_wall { wall_foot(st[i], way) } else { hem(st[i], way) }
+            let y: f32 = if on_wall { WALL_HIGH + 0.06 } else { 0.5 }
+            block(mut lamp, f.add(math.Vec3.Y.scale(y)), turned_to(st[i]), math.Vec3.new(0.07, 0.07, 0.2))
+            if y < 0.6 { block(mut deck, f.add(math.Vec3.Y.scale(0.23)), math.Quat.IDENTITY, math.Vec3.new(0.05, 0.46, 0.05)) }
+        }
+    }
+    // The line, in chequers, and a gate over it.
+    let s = st[0]
+    let rot = turned_to(s)
+    let many = (s.half / 0.5).to_u64() * 2
+    for row in 0..3u64 { for k in 0..many {
+        let x = (k.to_f32() + 0.5) * (2.0 * s.half - 0.8) / many.to_f32() - s.half + 0.4
+        let at = side(s, x, 0.008).add(s.ahead.scale((row.to_f32() - 1.0) * 0.5))
+        let size = math.Vec3.new((2.0 * s.half - 0.8) / many.to_f32(), 0.004, 0.5)
+        if (row + k) % 2 == 0 { block(mut white, at, rot, size) } else { block(mut black, at, rot, size) }
+    } }
+    // Places to wait in, two by two.
+    for k in 0..8u64 {
+        let q = r.at(r.length - 5.6 - 7.0 * k.to_f32())
+        let x: f32 = if k % 2 == 0 { -1.8 } else { 1.8 }
+        let turn = turned_to(q)
+        block(mut bone, side(q, x, 0.006), turn, math.Vec3.new(2.3, 0.004, 0.12))
+        for way in [-1.0f32, 1.0] { block(mut bone, side(q, x + way * 1.09, 0.006).sub(q.ahead.scale(0.45)), turn, math.Vec3.new(0.12, 0.004, 0.9)) }
+    }
+    let yaw = math.Quat.from_rotation_y(std.f32.atan2(-s.ahead.x, -s.ahead.z))
+    let wide = s.half + 1.4
+    for way in [-1.0f32, 1.0] {
+        block(mut deck, math.Vec3.new(s.pos.x, 0.0, s.pos.z).add(s.right.scale(way * wide)).add(math.Vec3.Y.scale(3.0)), yaw, math.Vec3.new(0.34, 6.0, 0.34))
+    }
+    block(mut deck, s.pos.add(math.Vec3.Y.scale(5.6)), yaw, math.Vec3.new(2.0 * wide + 0.34, 0.9, 0.5))
+    block(mut red, s.pos.add(math.Vec3.Y.scale(6.13)), yaw, math.Vec3.new(2.0 * wide + 0.5, 0.12, 0.62))
+    for k in 0..5u64 {
+        for face in [-1.0f32, 1.0] { block(mut lamp, s.pos.add(s.right.scale((k.to_f32() - 2.0) * 1.1)).add(math.Vec3.Y.scale(5.6)).sub(s.ahead.scale(face * 0.26)), yaw, math.Vec3.new(0.34, 0.34, 0.04)) }
+    }
+    let parts = [tar, bone, red, grass, gravel, deck, wall, lamp, white, black, fir, leaf]
+    for k in 0..PIECES {
+        let has = parts[k].triangle_count() > 0
+        w.update_mesh(t.looks.meshes[k], parts[k].clone())
+        w.set_shown(t.looks.entities[k], has)
+    }
+    t.road = r.clone()
+    let _ = p.lay_road(move r)
+    t.shown = true
+}
+
+/// Firs beside the road, wherever no other piece of it goes by.
+priv fn Track.plant(mut t: Track, mut fir: bxr.geo.Mesh, mut leaf: bxr.geo.Mesh, mut trunk: bxr.geo.Mesh, mut p: bxr.phys.Physics, r: bxr.phys.Road) {
+    let n = r.stations.len()
+    let every = std.num.max(n / 120, 2)
+    let made: u64 = 0
+    for i in 0..n {
+        if i % every != 0 { continue }
+        for way in [-1.0f32, 1.0] {
+            let k = (i * 2 + (if way > 0.0 { 1 } else { 0 })).to_i32()
+            let a = bxr.geo.unit(bxr.geo.hash2(7, k, 5))
+            let b = bxr.geo.unit(bxr.geo.hash2(19, k, 5))
+            if a < 0.18 { continue }
+            let s = r.stations[i]
+            let out = math.Vec3.new(s.right.x, 0.0, s.right.z).normalize_or_zero().scale(way * (s.half + s.verge + 2.2 + b * b * 16.0))
+            let at = math.Vec3.new(s.pos.x, 0.0, s.pos.z).add(out).add(s.ahead.scale((a - 0.5) * 3.0))
+            at.y = 0.0
+            let clear = true
+            for q in r.stations {
+                let dx = q.pos.x - at.x
+                let dz = q.pos.z - at.z
+                let need = q.half + std.f32.max(q.verge, 1.0) + 1.3
+                if dx * dx + dz * dz < need * need { clear = false; break }
+            }
+            if !clear || made >= 220 { continue }
+            made += 1
+            let h = 3.2 + a * 3.4
+            block(mut trunk, at.add(math.Vec3.Y.scale(h * 0.12)), math.Quat.IDENTITY, math.Vec3.new(0.24, h * 0.24, 0.24))
+            fir.append(bxr.geo.cone(h * 0.27, h * 0.62, 8), math.Transform.from_translation(at.add(math.Vec3.Y.scale(h * 0.46))))
+            leaf.append(bxr.geo.cone(h * 0.19, h * 0.50, 8), math.Transform.from_translation(at.add(math.Vec3.Y.scale(h * 0.78))))
+            t.bodies.push(p.add(bxr.phys.Body { shape: .Box { half: math.Vec3.new(0.2, h * 0.5, 0.2) }, kind: .Static, pos: at.add(math.Vec3.Y.scale(h * 0.5)), rot: math.Quat.IDENTITY, friction: 0.5 }))
+        }
+    }
+}
+
+fn Track.take_down(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics) {
+    for b in t.bodies { p.remove(b) }
+    t.bodies.clear()
+    p.lift_roads()
+    for e in t.looks.entities { w.set_shown(e, false) }
+    t.shown = false
+    t.race = Race {}
+    for q in t.wisps { w.despawn(q.entity) }
+    t.wisps.clear()
+}
+
+// ── The clock ──────────────────────────────────────────────────────────────────────────────────
+
+/// Follows a car round. True on the frame a lap ends.
+fn Race.follow(mut r: Race, road: bxr.phys.Road, pos: math.Vec3, rot: math.Quat, who: str, dt: f32) -> bool {
+    r.time += dt
+    let found = road.find(pos, r.station)
+    if found is .None { found = road.find(pos) }
+    let .Some(s) = found else { r.station = 0xffff_ffff; return false }
+    r.station = s.station
+    let was = r.along
+    r.along = s.along
+    let share = s.along / std.f32.max(road.length, 1.0)
+    // Each quarter has to be driven through after the one before, so nobody turns round at the line.
+    let quarter = (share * 4.0).to_u32()
+    if quarter == r.passed + 1 { r.passed = quarter }
+    if r.on && r.now.len() < 6000 && r.time * 10.0 > r.now.len().to_f32() { r.now.push(Mark { pos, rot }) }
+    let crossed = was > road.length * 0.8 && share < 0.2
+    if !crossed { return false }
+    let whole = r.on && r.passed == 3
+    r.passed = 0
+    if whole {
+        r.last = r.time
+        r.laps += 1
+        if r.best <= 0.0 || r.time < r.best { r.best = r.time; r.ghost = r.now.clone(); r.ghost_of = who.clone(); r.changed = true }
+    }
+    r.on = true
+    r.time = 0.0
+    r.now.clear()
+    whole
+}
+
+/// Drives the best lap again beside whoever is on a new one.
+fn Track.haunt(mut t: Track, mut w: bxr.World, y: bxr.craft.Yard, i: u64) {
+    if t.race.changed {
+        t.race.changed = false
+        for q in t.wisps { w.despawn(q.entity) }
+        t.wisps = y.wisps(mut w, i, t.pale)
+    }
+    if t.wisps.is_empty() { return }
+    let at = t.race.time * 10.0
+    let k = at.to_u64()
+    if !t.race.on || k + 1 >= t.race.ghost.len() { bxr.craft.carry_wisps(mut w, t.wisps, math.Vec3.ZERO, math.Quat.IDENTITY, false); return }
+    let a = t.race.ghost[k]
+    let b = t.race.ghost[k + 1]
+    let u = at - k.to_f32()
+    let pos = a.pos.lerp(b.pos, u)
+    // Not while it would stand in the driver's face.
+    let clear = pos.distance(y.things[i].pos) > 2.6
+    bxr.craft.carry_wisps(mut w, t.wisps, pos, a.rot.slerp(b.rot, u), clear)
+}
+
+/// Minutes, seconds and hundredths.
+fn lap_time(t: f32) -> str {
+    let c = std.f32.round(t * 100.0).to_u64()
+    let s = (c / 100) % 60
+    let h = c % 100
+    "${c / 6000}:${if s < 10 { "0" } else { "" }}$s.${if h < 10 { "0" } else { "" }}$h"
+}
+
+// ── Asking for one ─────────────────────────────────────────────────────────────────────────────
+
+/// `{"shape":"oval"}`, `{"path":"S180 L180/60 S180 L180/60"}` or `{"points":[[0,0],..]}`, with what is to be
+/// different. Without any of those it changes the track that is there.
+fn Game.lay(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
+    if !v.is_object() { return "Nothing was laid: the arguments are an object, like {\"shape\":\"oval\"} or {\"path\":\"S180 L180/60 S180 L180/60\"}." }
+    let wrongs: Vec<str> = []
+    if bxr.craft.flag_field(v, "remove") {
+        if !g.track.shown { return "There is no track." }
+        g.undo.steps.push([Was { id: TRACK_ID, source: g.track.source.clone(), pos: math.Vec3.ZERO, yaw: 0.0 }])
+        g.clear_track(mut w)
+        return "The track is gone. Undo brings it back."
+    }
+    // What isn't said stays as it was.
+    let order = parse_order(if g.track.source == "" { "{}" } else { g.track.source })
+    let fresh = v.get_view("path").is_some() || v.get_view("points").is_some() || v.get_view("shape").is_some()
+    if !fresh && !g.track.shown { return "There is no track to change yet. Say \"shape\", one of $KNOWN, or \"path\", like \"S180 L180/60 S180 L180/60\"." }
+    if fresh { for key in ["path", "points", "shape", "size"] { order = bxr.craft.with_field(order, key, .Null) } }
+    // Another shape is another track, on the same spot.
+    if v.get_view("shape").is_some() { for key in ["width", "kerbs", "walls", "grass", "trees", "hills", "bank"] { order = bxr.craft.with_field(order, key, .Null) } }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key: str = keys[i].clone()
+            match key {
+                "path" | "points" | "shape" | "size" | "width" | "kerbs" | "walls" | "grass" | "trees" | "hills" | "bank" | "at" | "turn" => order = bxr.craft.with_field(order, key, values[i].clone())
+                "ride" | "car" | "rivals" | "say" | "name" | "thing" | "draft" => {}
+                _ => wrongs.push("\"$key\" means nothing for a track. There are path, points, shape, size, width, kerbs, walls, grass, trees, hills, bank, at, turn, car, ride and rivals.")
+            }
+        }
+    }
+    let before = if g.track.shown { g.track.source.clone() } else { "" }
+    let done = g.lay_as(mut w, order, mut wrongs)
+    if !done { return "Nothing was laid.${wrong_list(wrongs)}" }
+    g.undo.steps.push([Was { id: TRACK_ID, source: before, pos: math.Vec3.ZERO, yaw: 0.0 }])
+    g.changed_at = g.clock
+
+    let said = ""
+    if v.get_view("car") is .Some(c) {
+        let name = c.as_str() ?? "comet hopper"
+        if g.find_thing(name) is .None { said.push(" ${g.build(mut w, parse_order("{\"from\":\"$name\"}"))}") }
+        if g.find_thing(name) is .Some(i) { g.newest = g.yard.things[i].id }
+    }
+    // A car they sit in, or that was asked for, waits behind the line.
+    let first = g.ride.thing
+    if first is .None && (v.get_view("car").is_some() || bxr.craft.flag_field(v, "ride")) { first = .Some(g.newest) }
+    if first is .Some(id) { if g.yard.find(id) is .Some(i) {
+        g.yard.set_on_road(i, -8.0, -1.8)
+        if bxr.craft.flag_field(v, "ride") { said.push(g.sit_in(id)) }
+    } }
+    if bxr.craft.number_field(v, "rivals") is .Some(k) { said.push(g.add_rivals(mut w, std.f32.clamp(k, 0.0, 6.0).to_u64())) }
+    let bends: u64 = 0
+    let r = g.track.road.stations.clone()
+    for i in 0..r.len() { if r[i].bend.abs() > 0.008 && r[(i + r.len() - 1) % r.len()].bend.abs() <= 0.008 { bends += 1 } }
+    let high: f32 = 0.0
+    for s in r { high = std.f32.max(high, s.pos.y) }
+    let path = bxr.craft.text_field(parse_order(g.track.source), "path") ?? ""
+    let shape = if path == "" { "" } else { " Its path is \"$path\"." }
+    let top = if high > BRIDGE { ", up to ${metre(high)} m high" } else { "" }
+    "Laid a track of ${std.f32.round(g.track.road.length).to_i64()} m with $bends bends$top. The start line is at ${spot(r[0].pos)}.$shape$said${wrong_list(wrongs)}"
+}
+
+const TRACK_ID: u32 = 0xffff_fffe
+
+fn Game.clear_track(mut g: Game, mut w: bxr.World) {
+    g.track.take_down(mut w, mut g.yard.phys)
+    g.track.source = ""
+    g.changed_at = g.clock
+}
+
+/// Lays what a whole order says. The order it keeps has the path written out and the place it went to.
+fn Game.lay_as(mut g: Game, mut w: bxr.World, order: std.json.Value, mut wrongs: Vec<str>) -> bool {
+    let keep = order.clone()
+    let size = bxr.craft.number_field(order, "size") ?? 0.0
+    let dots: Vec<Dot> = []
+    let bank: f32 = 4.0
+    if order.get_view("points") is .Some(list) {
+        let pts: Vec<math.Vec3> = []
+        for i in 0..std.num.min(list.len(), 200) {
+            let .Some(q) = list.at_view(i) else { continue }
+            let a: [f32; 3] = [0.0f32; 3]
+            for k in 0..std.num.min(q.len(), 3) { if q.at_view(k) is .Some(n) { a[k] = std.f32.clamp((n.as_f64() ?? 0.0).to_f32(), -1100.0, 1100.0) } }
+            pts.push(math.Vec3.new(a[0], std.f32.clamp(a[2], 0.0, 80.0), a[1]))
+        }
+        if pts.len() < 3 { wrongs.push("\"points\" is three or more of [x, z] or [x, z, height], in metres, in the order they are driven."); return false }
+        dots = walk_points(pts)
+    } else {
+        let text = bxr.craft.text_field(order, "path") ?? ""
+        if text == "" {
+            let name = std.text.ascii_lower_str(bxr.craft.text_field(order, "shape") ?? "oval")
+            let .Some(path) = known_path(name) else { wrongs.push("There is no shape \"$name\". There are $KNOWN; or write a \"path\", like \"S180 L180/60 S180 L180/60\"."); return false }
+            text = path
+            // Karts drive among hills and firs unless they are told otherwise.
+            if name == "kart" || name == "kart track" {
+                if order.get_view("hills") is .None { keep = bxr.craft.with_field(keep, "hills", parse_order("2.4")) }
+                for key in ["trees", "walls"] { if order.get_view(key) is .None { keep = bxr.craft.with_field(keep, key, .Bool { value: true }) } }
+                if order.get_view("width") is .None { keep = bxr.craft.with_field(keep, "width", parse_order("8.5")) }
+            }
+        }
+        let legs = read_path(text, mut wrongs)
+        if legs.len() < 2 { wrongs.push("A path needs straights and bends, like \"S180 L180/60 S180 L180/60\"."); return false }
+        close_up(mut legs, mut wrongs)
+        if size > 0.0 {
+            let whole: f32 = 0.0
+            for l in legs { whole += l.length }
+            let k = std.f32.clamp(size / whole, 0.2, 8.0)
+            for l in mut legs { l.length *= k }
+            text = path_text(legs)
+            keep = bxr.craft.with_field(keep, "size", .Null)
+        }
+        keep = bxr.craft.with_field(keep, "path", .Str { value: text })
+        keep = bxr.craft.with_field(keep, "shape", .Null)
+        dots = walk_legs(legs)
+    }
+    let half = std.f32.clamp(bxr.craft.number_field(keep, "width") ?? 11.0, 4.0, 40.0) * 0.5
+    if bxr.craft.number_field(order, "bank") is .Some(b) { bank = std.f32.clamp(b, 0.0, 40.0) }
+    // It starts a few steps ahead of them, passes from left to right, and turns away.
+    let look = bxr.input.heading(g.eye)
+    let turns: f32 = 0.0
+    for i in 0..dots.len() { let a = dots[i].pos; let b = dots[(i + 1) % dots.len()].pos; turns += a.z * b.x - a.x * b.z }
+    let yaw = look + (if turns < 0.0 { std.f32.HALF_PI } else { -std.f32.HALF_PI })
+    let ahead = math.Quat.from_rotation_y(look).mul_vec3(math.Vec3.NEG_Z)
+    // The line lies a little further along, so that what waits behind it is right before them.
+    let along = math.Quat.from_rotation_y(yaw).mul_vec3(math.Vec3.NEG_Z)
+    let at = math.Vec3.new(g.eye.pos.x, 0.0, g.eye.pos.z).add(ahead.scale(half + 5.5)).add(along.scale(8.0))
+    if order.get_view("turn") is .Some(q) { yaw = (q.as_f64() ?? 0.0).to_f32() * std.f32.PI / 180.0 }
+    if order.get_view("at") is .Some(q) { if place_of(q) is .Some(p) { at = math.Vec3.new(p.0.x, 0.0, p.0.z) } }
+    keep = bxr.craft.with_field(keep, "turn", parse_order("${std.f32.round(yaw * 572.9578) / 10.0}"))
+    keep = bxr.craft.with_field(keep, "at", parse_order("[${metre(at.x)},${metre(at.z)}]"))
+    let want = Wanted { dots, half, kerbs: yes(order, "kerbs", true), walls: yes(keep, "walls", false), grass: yes(keep, "grass", true), trees: yes(keep, "trees", false), hills: std.f32.clamp(bxr.craft.number_field(keep, "hills") ?? 0.0, 0.0, 14.0), bank, at, yaw }
+    g.track.build(mut w, mut g.yard.phys, want)
+    g.track.source = keep.encode()
+    g.yard.stir()
+    true
+}
+
+priv fn yes(v: std.json.Value, key: str, otherwise: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? otherwise } else { otherwise }
+}
+
+priv fn short_number(v: f32) -> str { let k = std.f32.round(v * 10.0) / 10.0; "$k" }
+
+/// Writes legs as they would be read.
+priv fn path_text(legs: [Leg]) -> str {
+    let out = ""
+    for l in legs {
+        if out != "" { out.push(" ") }
+        if l.jump > 0.0 { out.push("J${short_number(l.jump)}"); continue }
+        if l.turn == 0.0 { out.push("S${short_number(l.length)}") }
+        else { out.push("${if l.turn > 0.0 { "L" } else { "R" }}${short_number(l.turn.abs() * 57.29578)}/${short_number(l.length / l.turn.abs())}") }
+        if l.climb != 0.0 { out.push("^${short_number(l.climb)}") }
+        if l.bank >= 0.0 { out.push("~${short_number(l.bank)}") }
+    }
+    out
+}
+
+/// Cars that drive the line by themselves, lined up behind the start.
+priv fn Game.add_rivals(mut g: Game, mut w: bxr.World, k: u64) -> str {
+    let i: u64 = 0
+    while i < g.yard.things.len() { if g.yard.things[i].plan.pilot == .Race { let _ = g.take_away(mut w, i) } else { i += 1 } }
+    let paints = ["bone paint", "charcoal paint", "gold paint", "navy paint", "olive paint", "silver paint"]
+    for n in 0..k {
+        let coat = ""
+        for part in ["body", "roof", "pillar", "quarter", "fender", "haunch"] { coat.push("${if coat == "" { "" } else { "," }}\"$part\":{\"look\":\"${paints[n]}\"}") }
+        let said = g.build(mut w, parse_order("{\"from\":\"car\",\"name\":\"rival ${n + 1}\",\"pilot\":\"race\",\"speed\":${150 + n * 6},\"set\":{$coat}}"))
+        let _ = said
+        if g.yard.named("rival ${n + 1}") is .Some(j) { g.yard.set_on_road(j, -15.0 - 7.0 * n.to_f32(), if n % 2 == 0 { 2.0 } else { -2.0 }) }
+    }
+    if k == 0 { "" } else { " $k rivals wait behind the line and set off at once." }
+}

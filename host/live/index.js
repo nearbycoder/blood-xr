@@ -15,10 +15,12 @@ import { createVoice } from './voice.js';
  *                       who is on the other end, whether it is busy, and who else could be; any part of it
  *   ask({ id, text, title, seconds } | null)
  *                       ask the person to allow one thing
+ *   renew()             an empty conversation with the same agent
  *   setVoice(id)        read answers in one of `state.voices`; sampleVoice(id) reads a line in one, to choose by
  *   setSpeed(n)         0.8, 1, 1.25 or 1.5 times the voice's own pace
  *   muted               true to only show answers
  *   state               everything below, now
+ *   log                 the conversation, with what each tool call did; see log.js
  *
  *   'state'    { connected, agentListening, talking, device,
  *                phase: 'idle' | 'listening' | 'waiting' | 'thinking' | 'answering',
@@ -31,6 +33,7 @@ import { createVoice } from './voice.js';
  *   'spoken'   { at }               an answer begins to be heard, as performance.now() counts
  *   'note'     { text }             builds, traps and other news
  *   'choose'   { id }               the person picked another agent
+ *   'renew'                         the person wants a new conversation
  *   'stop'     { agent }            the person wants the agent to stop working
  *   'decision' { id, allow }        the answer to `ask`; false unless they pressed "Allow once"
  */
