@@ -1,0 +1,121 @@
+/// How much light reaches each point of a model past the rest of it. It is worked out once, kept with
+/// the vertices, and is what makes a wheel sit in its arch and a drawer in its chest.
+///
+/// The model is drawn into a coarse grid. From each point a few cones look outwards through that grid,
+/// near and then far, and what they meet takes light away.
+namespace bxr.model
+
+struct Shadow {
+    n: [u64; 3]
+    low: math.Vec3
+    cell: f32
+    /// How full each cell is, then the same at half and at a quarter of the size.
+    full: Vec<f32>
+    half: Vec<f32>
+    quarter: Vec<f32>
+}
+
+/// Cells along the longest side.
+const ACROSS: f32 = 72.0
+
+fn Shadow.new(box: math.Aabb) -> Shadow {
+    let size = box.extents()
+    let cell = std.f32.max(std.f32.max(size.x, std.f32.max(size.y, size.z)) / ACROSS, 0.0001)
+    let n: [u64; 3] = [even(size.x / cell), even(size.y / cell), even(size.z / cell)]
+    let count = n[0] * n[1] * n[2]
+    Shadow {
+        n, low: box.center().sub(math.Vec3.new(n[0].to_f32(), n[1].to_f32(), n[2].to_f32()).scale(cell * 0.5)), cell
+        full: Vec.filled(count, 0.0), half: Vec.filled(count / 8, 0.0), quarter: Vec.filled(count / 64, 0.0)
+    }
+}
+
+/// Cells for a length, with a margin, as a multiple of 4.
+priv fn even(cells: f32) -> u64 { (whole(cells) + 4 + 3) / 4 * 4 }
+
+/// Marks the cells that triangles `from` to `to` pass through.
+fn Shadow.draw(mut s: Shadow, m: bxr.geo.Mesh, from: u64, to: u64) {
+    let per = 1.0 / s.cell
+    for t in from..to {
+        let a = m.position(m.indices[t * 3].to_u64()).sub(s.low).scale(per)
+        let b = m.position(m.indices[t * 3 + 1].to_u64()).sub(s.low).scale(per)
+        let c = m.position(m.indices[t * 3 + 2].to_u64()).sub(s.low).scale(per)
+        let long = std.f32.sqrt(std.f32.max(a.distance_sq(b), std.f32.max(b.distance_sq(c), c.distance_sq(a))))
+        let steps = std.num.clamp(whole(long * 1.3), 1, 200)
+        let u = b.sub(a).scale(1.0 / steps.to_f32())
+        let v = c.sub(a).scale(1.0 / steps.to_f32())
+        for i in 0..=steps {
+            for j in 0..=steps - i {
+                let p = a.add(u.scale(i.to_f32())).add(v.scale(j.to_f32()))
+                let at = p.x.to_u64() + s.n[0] * (p.y.to_u64() + s.n[1] * p.z.to_u64())
+                s.full[at] = 1.0
+            }
+        }
+    }
+}
+
+fn Shadow.shrink(mut s: Shadow) {
+    halve(s.full, mut s.half, s.n[0], s.n[1], s.n[2])
+    halve(s.half, mut s.quarter, s.n[0] / 2, s.n[1] / 2, s.n[2] / 2)
+}
+
+priv fn halve(from: [f32], mut to: Vec<f32>, nx: u64, ny: u64, nz: u64) {
+    for z in 0..nz / 2 { for y in 0..ny / 2 { for x in 0..nx / 2 {
+        let at = x * 2 + nx * (y * 2 + ny * z * 2)
+        let sum = from[at] + from[at + 1] + from[at + nx] + from[at + nx + 1]
+        let up = at + nx * ny
+        sum += from[up] + from[up + 1] + from[up + nx] + from[up + nx + 1]
+        // A wall one cell thick stops light though it fills only half of a larger cell.
+        to[x + nx / 2 * (y + ny / 2 * z)] = std.f32.min(sum * 0.25, 1.0)
+    } } }
+}
+
+/// How full the grid is at a point, given in its cells and smoothed between them.
+priv fn thick(grid: [f32], nx: u64, ny: u64, nz: u64, x: f32, y: f32, z: f32) -> f32 {
+    let px = x - 0.5
+    let py = y - 0.5
+    let pz = z - 0.5
+    if px < 0.0 || py < 0.0 || pz < 0.0 { return 0.0 }
+    let ix = px.to_u64()
+    let iy = py.to_u64()
+    let iz = pz.to_u64()
+    if ix + 1 >= nx || iy + 1 >= ny || iz + 1 >= nz { return 0.0 }
+    let fx = px - ix.to_f32()
+    let fy = py - iy.to_f32()
+    let fz = pz - iz.to_f32()
+    let at = ix + nx * (iy + ny * iz)
+    let up = at + nx * ny
+    let a = grid[at] + (grid[at + 1] - grid[at]) * fx
+    let b = grid[at + nx] + (grid[at + nx + 1] - grid[at + nx]) * fx
+    let c = grid[up] + (grid[up + 1] - grid[up]) * fx
+    let d = grid[up + nx] + (grid[up + nx + 1] - grid[up + nx]) * fx
+    let e = a + (b - a) * fy
+    e + (c + (d - c) * fy - e) * fz
+}
+
+/// The share of light that reaches `p` from the half of space that `n` looks at.
+fn Shadow.open(s: Shadow, p: math.Vec3, n: math.Vec3) -> f32 {
+    let at = p.sub(s.low).scale(1.0 / s.cell)
+    let help = if n.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let u = help.cross(n).normalize_or_zero()
+    let v = n.cross(u)
+    let light: f32 = 0.0
+    let (nx, ny, nz) = (s.n[0], s.n[1], s.n[2])
+    for k in 0..5u64 {
+        let d = if k == 0 { n } else {
+            let (sn, cs) = std.f32.sin_cos(k.to_f32() * std.f32.HALF_PI + 0.6)
+            n.scale(0.55).add(u.scale(cs * 0.835)).add(v.scale(sn * 0.835))
+        }
+        let weight: f32 = if k == 0 { 0.32 } else { 0.17 }
+        // Start clear of the surface's own cells.
+        let o = at.add(n.scale(1.45)).add(d.scale(0.6))
+        let shut = thick(s.full, nx, ny, nz, o.x, o.y, o.z) * 0.55
+        let q = o.add(d.scale(1.7))
+        shut += (1.0 - shut) * thick(s.full, nx, ny, nz, q.x, q.y, q.z) * 0.75
+        q = o.add(d.scale(4.2)).scale(0.5)
+        shut += (1.0 - shut) * thick(s.half, nx / 2, ny / 2, nz / 2, q.x, q.y, q.z) * 0.75
+        q = o.add(d.scale(9.0)).scale(0.25)
+        shut += (1.0 - shut) * thick(s.quarter, nx / 4, ny / 4, nz / 4, q.x, q.y, q.z) * 0.7
+        light += weight * (1.0 - shut)
+    }
+    light
+}

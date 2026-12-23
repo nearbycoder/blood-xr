@@ -1,0 +1,547 @@
+/// Changes to a surface that is already there: holes, recesses, panel lines, windows of another
+/// material, trims along their edges, and swellings.
+///
+/// None of it needs solid geometry. A cut is a drawing seen from one side. The triangles under its edge
+/// are divided exactly along it, those inside are taken away, pressed in or given another material, and
+/// a wall joins them to the rest.
+namespace bxr.model
+
+const NONE: u32 = 0xffff_ffff
+const EMPTY: u64 = 0xffff_ffff_ffff_ffff
+
+/// A small table from an edge to a number.
+struct Edges { keys: Vec<u64>, vals: Vec<u32>, used: u64 }
+
+fn Edges.new(room: u64) -> Edges {
+    let size: u64 = 64
+    while size < room * 2 { size *= 2 }
+    Edges { keys: Vec.filled(size, EMPTY), vals: Vec.filled(size, NONE), used: 0 }
+}
+
+@overflow(wrap)
+priv fn Edges.slot(e: Edges, key: u64) -> u64 {
+    let mask = e.keys.len() - 1
+    let at = ((key ^ (key >> 29)) * 0x9e37_79b9_7f4a_7c15 >> 20) & mask
+    while e.keys[at] != EMPTY && e.keys[at] != key { at = (at + 1) & mask }
+    at
+}
+
+fn Edges.get(e: Edges, key: u64) -> Option<u32> {
+    let at = e.slot(key)
+    if e.keys[at] == EMPTY { .None } else { .Some(e.vals[at]) }
+}
+
+fn Edges.put(mut e: Edges, key: u64, val: u32) {
+    if (e.used + 1) * 2 > e.keys.len() {
+        let bigger = Edges.new(e.keys.len() * 2)
+        for i in 0..e.keys.len() { if e.keys[i] != EMPTY { bigger.put(e.keys[i], e.vals[i]) } }
+        e = move bigger
+    }
+    let at = e.slot(key)
+    if e.keys[at] == EMPTY { e.keys[at] = key; e.used += 1 }
+    e.vals[at] = val
+}
+
+fn undirected(a: u32, b: u32) -> u64 { if a < b { a.to_u64() << 32 | b.to_u64() } else { b.to_u64() << 32 | a.to_u64() } }
+fn directed(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+/// Adds a vertex part of the way between two others.
+fn midway(mut m: bxr.geo.Mesh, a: u32, b: u32, t: f32) -> u32 {
+    let i = a.to_u64()
+    let j = b.to_u64()
+    let uv = m.uv(i).lerp(m.uv(j), t)
+    m.vertex(m.position(i).lerp(m.position(j), t), m.normal(i).lerp(m.normal(j), t).normalize_or_zero(), uv.x, uv.y)
+}
+
+/// Halves every edge that `wants` it, up to `passes` times. Neighbours always agree about an edge, so
+/// no cracks open.
+fn refine(mut m: bxr.geo.Mesh, passes: u64, most: u64, wants: |math.Vec3, math.Vec3| -> bool) {
+    for _ in 0..passes {
+        if m.triangle_count() > most { return }
+        let table = Edges.new(1024)
+        let out: Vec<u32> = []
+        out.reserve(m.indices.len() + 1024)
+        let any = false
+        for t in 0..m.triangle_count() {
+            let v: [u32; 3] = [m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2]]
+            let mid: [u32; 3] = [NONE; 3]
+            let n: u64 = 0
+            for k in 0..3u64 {
+                let a = v[k]
+                let b = v[(k + 1) % 3]
+                let key = undirected(a, b)
+                mid[k] = match table.get(key) {
+                    .Some(i) => i
+                    .None => {
+                        // Asked in one order whichever triangle asks, so that rounding can't differ.
+                        let (p, q) = if a < b { (m.position(a.to_u64()), m.position(b.to_u64())) } else { (m.position(b.to_u64()), m.position(a.to_u64())) }
+                        let i = if wants(p, q) { midway(mut m, a, b, 0.5) } else { NONE }
+                        if i != NONE { table.put(key, i) }
+                        i
+                    }
+                }
+                if mid[k] != NONE { n += 1 }
+            }
+            if n == 0 { for k in 0..3u64 { out.push(v[k]) }; continue }
+            any = true
+            divide(mut out, m, v, mid, n)
+        }
+        m.indices = move out
+        if !any { return }
+    }
+}
+
+/// The triangles of one that has new points on some of its sides.
+priv fn divide(mut out: Vec<u32>, m: bxr.geo.Mesh, v: [u32; 3], mid: [u32; 3], n: u64) {
+    if n == 3 {
+        for i in [v[0], mid[0], mid[2], mid[0], v[1], mid[1], mid[2], mid[1], v[2], mid[0], mid[1], mid[2]] { out.push(i) }
+        return
+    }
+    // Turned so that the odd one out comes first.
+    let k: u64 = 0
+    while (mid[k] != NONE) != (n == 1) { k += 1 }
+    let a = v[k]
+    let b = v[(k + 1) % 3]
+    let c = v[(k + 2) % 3]
+    if n == 1 {
+        for i in [a, mid[k], c, mid[k], b, c] { out.push(i) }
+        return
+    }
+    let p = mid[(k + 1) % 3]
+    let q = mid[(k + 2) % 3]
+    for i in [p, c, q] { out.push(i) }
+    // The shorter way across makes fatter triangles.
+    if m.position(a.to_u64()).distance_sq(m.position(p.to_u64())) < m.position(b.to_u64()).distance_sq(m.position(q.to_u64())) {
+        for i in [a, b, p, a, p, q] { out.push(i) }
+    } else {
+        for i in [a, b, q, b, p, q] { out.push(i) }
+    }
+}
+
+// ── Drawings ───────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+enum View { Side, Left, Right, Front, Back, Top, Bottom }
+
+@derive(Copy, Eq)
+enum Drawn { Circle, Box, Path, Line }
+
+struct Cut {
+    view: View = View.Side
+    drawn: Drawn = Drawn.Circle
+    /// Its middle, half its size, and the roundness of a box's corners. A circle has its radius in both.
+    at: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    half: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    round: f32 = 0.0
+    path: Vec<math.Vec2> = []
+    /// Only the edge, this wide. 0 for all of the inside.
+    wide: f32 = 0.0
+    /// How far it is pressed in; negative stands out.
+    deep: f32 = 0.0
+    /// How far the edge around it swells out.
+    lip: f32 = 0.0
+    /// The material inside, or `NONE` for the part's own.
+    look: u32 = 0xffff_ffff
+    /// Nothing is left inside.
+    hole: bool = false
+    trim: f32 = 0.0
+    trim_look: u32 = 0xffff_ffff
+    lo: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    hi: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    /// The middle of the part, which tells its front from its back.
+    middle: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn flatten(v: View, p: math.Vec3) -> math.Vec2 {
+    match v {
+        .Side | .Left | .Right => math.Vec2.new(p.z, p.y)
+        .Front | .Back => math.Vec2.new(p.x, p.y)
+        .Top | .Bottom => math.Vec2.new(p.x, p.z)
+    }
+}
+
+/// Which way a view looks at a point: from outside to in.
+fn looking(v: View, p: math.Vec3, middle: math.Vec3) -> math.Vec3 {
+    match v {
+        .Side => if p.x > middle.x { math.Vec3.NEG_X } else { math.Vec3.X }
+        .Left => math.Vec3.X, .Right => math.Vec3.NEG_X, .Front => math.Vec3.Z, .Back => math.Vec3.NEG_Z
+        .Top => math.Vec3.NEG_Y, .Bottom => math.Vec3.Y
+    }
+}
+
+/// Metres past the middle, on the side a view can't see.
+priv fn hidden(v: View, p: math.Vec3, m: math.Vec3) -> f32 {
+    match v {
+        .Side => -1.0e6, .Left => p.x - m.x, .Right => m.x - p.x, .Front => p.z - m.z, .Back => m.z - p.z, .Top => m.y - p.y, .Bottom => p.y - m.y
+    }
+}
+
+fn Cut.measure(mut c: Cut) {
+    if c.drawn == .Circle || c.drawn == .Box {
+        c.lo = c.at.sub(c.half)
+        c.hi = c.at.add(c.half)
+        return
+    }
+    if c.path.len() == 0 { return }
+    c.lo = c.path[0]
+    c.hi = c.path[0]
+    for p in c.path { c.lo = c.lo.min(p); c.hi = c.hi.max(p) }
+}
+
+/// How far a point is outside the drawing, negative inside, and how far it is past where the drawing
+/// counts: behind the part, or beyond the ends of an open line.
+fn Cut.reach(c: Cut, p: math.Vec3) -> (f32, f32) {
+    let q = flatten(c.view, p)
+    let back = hidden(c.view, p, c.middle)
+    let d = q.sub(c.lo.add(c.hi).scale(0.5)).abs().sub(c.hi.sub(c.lo).scale(0.5))
+    let out = std.f32.max(d.x, d.y)
+    match c.drawn {
+        .Circle => return (q.distance(c.at) - c.half.x, back)
+        .Box => {
+            let r = c.round
+            let e = q.sub(c.at).abs().sub(c.half).add(math.Vec2.splat(r))
+            return (e.max(math.Vec2.ZERO).length() + std.f32.min(std.f32.max(e.x, e.y), 0.0) - r, back)
+        }
+        .Path | .Line => {
+            // Far off, the box around it says enough.
+            let margin = 0.1 * c.hi.distance(c.lo) + c.wide * 2.0
+            if out > margin { return (out, if c.drawn == .Line { std.f32.max(back, out) } else { back }) }
+        }
+    }
+    let n = c.path.len()
+    let best = std.f32.INFINITY
+    let sign: f32 = 1.0
+    let past: f32 = -1.0e6
+    if c.drawn == .Path {
+        for i in 0..n {
+            let a = c.path[i]
+            let b = c.path[(i + 1) % n]
+            let e = b.sub(a)
+            let w = q.sub(a)
+            let t = std.f32.clamp(w.dot(e) / std.f32.max(e.length_sq(), 1.0e-12), 0.0, 1.0)
+            best = std.f32.min(best, w.sub(e.scale(t)).length_sq())
+            let above = q.y >= a.y
+            let below = q.y < b.y
+            let left = e.x * w.y > e.y * w.x
+            if (above && below && left) || (!above && !below && !left) { sign = -sign }
+        }
+        return (std.f32.sqrt(best) * sign, back)
+    }
+    for i in 0..n - 1 {
+        let a = c.path[i]
+        let b = c.path[i + 1]
+        let e = b.sub(a)
+        let w = q.sub(a)
+        let raw = w.dot(e) / std.f32.max(e.length_sq(), 1.0e-12)
+        let t = std.f32.clamp(raw, 0.0, 1.0)
+        let d2 = w.sub(e.scale(t)).length_sq()
+        if d2 < best {
+            best = d2
+            sign = if e.x * w.y > e.y * w.x { 1.0 } else { -1.0 }
+            past = -1.0e6
+            let long = e.length()
+            if i == 0 && raw < 0.5 { past = -raw * long }
+            if i + 2 == n && raw > 0.5 { past = std.f32.max(past, (raw - 1.0) * long) }
+        }
+    }
+    (std.f32.sqrt(best) * sign, std.f32.max(back, past))
+}
+
+/// What a cut leaves: the part itself, changed; and what now has another material.
+struct Carved { floor: bxr.geo.Mesh, trim: bxr.geo.Mesh }
+
+/// Makes one cut in `m`.
+fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
+    let floor = bxr.geo.Mesh.new()
+    let trim = bxr.geo.Mesh.new()
+    let line = c.drawn == .Line || c.wide > 0.0
+    let half = if line { std.f32.max(c.wide, 0.0005) * 0.5 } else { 0.0 }
+    let low = if line { -half } else { -1.0e9 }
+    let swell = c.lip * 4.0
+    let least = f.tol * 4.0
+    let miss = f.tol * 0.7
+    // Fine enough along the edge that straight pieces follow it.
+    refine(mut m, 9, 60000, { a, b =>
+        let long = a.distance(b)
+        if long < least { return false }
+        let (sa, ea) = c.reach(a)
+        let (sb, eb) = c.reach(b)
+        if std.f32.min(ea, eb) > long || std.f32.min(sa, sb) > half + swell + long { return false }
+        if std.f32.max(sa, sb) < low - long { return false }
+        if !line && std.f32.max(sa, sb) < -long { return false }
+        if swell > 0.0 && std.f32.max(sa, sb) > 0.0 && long > swell * 0.6 { return true }
+        let (sm, em) = c.reach(a.lerp(b, 0.5))
+        if (sm - (sa + sb) * 0.5).abs() > miss { return true }
+        // Only the ends of a line bend this one.
+        em > -long && ea.abs() < long && (em - (ea + eb) * 0.5).abs() > miss && em.abs() < long
+    })
+    let count = m.vertex_count()
+    let s: Vec<f32> = Vec.with_capacity(count + 1024)
+    let e: Vec<f32> = Vec.with_capacity(count + 1024)
+    for i in 0..count {
+        let (a, b) = c.reach(m.position(i))
+        s.push(a)
+        e.push(b)
+    }
+    divide_at(mut m, c, mut s, mut e, false, half)
+    if line { divide_at(mut m, c, mut s, mut e, false, -half) }
+    divide_at(mut m, c, mut s, mut e, true, 0.0)
+
+    if c.lip > 0.0 { flare(mut m, c, s, e, swell) }
+
+    // Sort the triangles into inside and outside.
+    let stay: Vec<u32> = []
+    stay.reserve(m.indices.len())
+    let inside: Vec<u32> = []
+    for t in 0..m.triangle_count() {
+        let i = m.indices[t * 3].to_u64()
+        let j = m.indices[t * 3 + 1].to_u64()
+        let k = m.indices[t * 3 + 2].to_u64()
+        let sm = (s[i] + s[j] + s[k]) / 3.0
+        let em = (e[i] + e[j] + e[k]) / 3.0
+        let is_in = em < 0.0 && sm < half && sm > low
+        for q in 0..3u64 { if is_in { inside.push(m.indices[t * 3 + q]) } else { stay.push(m.indices[t * 3 + q]) } }
+    }
+    if inside.len() == 0 { return Carved { floor, trim } }
+
+    // The edge, in the direction its inner triangles go round.
+    let outer = Edges.new(1024)
+    for t in 0..stay.len() / 3 {
+        for q in 0..3u64 {
+            let a = stay[t * 3 + q]
+            let b = stay[t * 3 + (q + 1) % 3]
+            if on_edge(s, e, a, half, line) && on_edge(s, e, b, half, line) { outer.put(directed(a, b), 1) }
+        }
+    }
+    let rim: Vec<u32> = []
+    for t in 0..inside.len() / 3 {
+        for q in 0..3u64 {
+            let a = inside[t * 3 + q]
+            let b = inside[t * 3 + (q + 1) % 3]
+            if outer.get(directed(b, a)) is .Some(_) { rim.push(a); rim.push(b) }
+        }
+    }
+    m.indices = move stay
+
+    if c.trim > 0.0 { follow(mut trim, m, rim, c.trim, f) }
+
+    let moves = c.deep != 0.0
+    // A line without a depth of its own is as deep as it is wide.
+    let deep = if c.deep != 0.0 { c.deep } else if line { std.f32.max(c.wide, 0.0005) } else { 0.0 }
+    let into: Vec<math.Vec3> = Vec.filled(m.vertex_count(), math.Vec3.ZERO)
+    for k in 0..rim.len() / 2 {
+        let a = rim[k * 2].to_u64()
+        let b = rim[k * 2 + 1].to_u64()
+        let d = m.normal(a).add(m.normal(b)).cross(m.position(b).sub(m.position(a))).normalize_or_zero()
+        into[a] = into[a].add(d)
+        into[b] = into[b].add(d)
+    }
+    let own_walls = c.look == NONE || deep.abs() < 0.05
+    let dark: f32 = if line && c.deep >= 0.0 { 0.12 } else { 0.55 }
+    if deep != 0.0 || c.hole {
+        let d = if c.hole && !moves { std.f32.max(f.tol * 14.0, 0.004) } else { deep }
+        let wall = bxr.geo.Mesh.new()
+        for k in 0..rim.len() / 2 {
+            let a = rim[k * 2].to_u64()
+            let b = rim[k * 2 + 1].to_u64()
+            let out: f32 = if d > 0.0 { 1.0 } else { -1.0 }
+            let na = into[a].normalize_or_zero().scale(out)
+            let nb = into[b].normalize_or_zero().scale(out)
+            let pa = m.position(a)
+            let pb = m.position(b)
+            let qa = pressed(m, a, c, d)
+            let qb = pressed(m, b, c, d)
+            let second = m.uv(a).y
+            let i = wall.vertex(pa, na, m.uv(a).x * (if d > 0.0 { 0.75 } else { 0.8 }), second)
+            let _ = wall.vertex(pb, nb, m.uv(b).x * (if d > 0.0 { 0.75 } else { 0.8 }), second)
+            let _ = wall.vertex(qb, nb, m.uv(b).x * (if d > 0.0 { dark } else { 1.0 }), second)
+            let _ = wall.vertex(qa, na, m.uv(a).x * (if d > 0.0 { dark } else { 1.0 }), second)
+            if d > 0.0 { wall.triangle(i, i + 1, i + 2); wall.triangle(i, i + 2, i + 3) }
+            else { wall.triangle(i, i + 2, i + 1); wall.triangle(i, i + 3, i + 2) }
+        }
+        if own_walls { m.append(wall) } else { floor.append(wall) }
+    }
+    if c.hole { tidy(mut m); return Carved { floor, trim } }
+
+    let place = Vec.filled(m.vertex_count(), NONE)
+    let bed = bxr.geo.Mesh.new()
+    for v in inside {
+        let i = v.to_u64()
+        if place[i] == NONE {
+            let p = if deep != 0.0 { pressed(m, i, c, deep) } else { m.position(i) }
+            let uv = m.uv(i)
+            let light = if line && deep > 0.0 { dark } else if deep > 0.0 { 0.9 } else { 1.0 }
+            place[i] = bed.vertex(p, m.normal(i), uv.x * light, uv.y)
+        }
+        bed.indices.push(place[i])
+    }
+    if c.look == NONE { m.append(bed) } else { floor.append(bed) }
+    tidy(mut m)
+    Carved { floor, trim }
+}
+
+fn on_edge(s: [f32], e: [f32], v: u32, half: f32, line: bool) -> bool {
+    let i = v.to_u64()
+    s[i] == half || e[i] == 0.0 || (line && s[i] == -half)
+}
+
+/// Where a point goes when what is around it is pressed in by `d`. A shallow recess follows the
+/// surface, and a deep one goes straight in, so that its floor is as flat as the surface.
+fn pressed(m: bxr.geo.Mesh, i: u64, c: Cut, d: f32) -> math.Vec3 {
+    let p = m.position(i)
+    if d.abs() < 0.05 { return p.sub(m.normal(i).scale(d)) }
+    p.add(looking(c.view, p, c.middle).scale(d))
+}
+
+/// Divides triangles where one of the two distances is exactly `level`.
+priv fn divide_at(mut m: bxr.geo.Mesh, c: Cut, mut s: Vec<f32>, mut e: Vec<f32>, ends: bool, level: f32) {
+    // A corner nearly on the line goes onto it, which saves a sliver.
+    for i in 0..s.len() {
+        let v = if ends { e[i] } else { s[i] }
+        if (v - level).abs() < 0.00002 { if ends { e[i] = level } else { s[i] = level } }
+    }
+    let table = Edges.new(1024)
+    let out: Vec<u32> = []
+    out.reserve(m.indices.len() + 1024)
+    for t in 0..m.triangle_count() {
+        let v: [u32; 3] = [m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2]]
+        let d: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { d[k] = (if ends { e[v[k].to_u64()] } else { s[v[k].to_u64()] }) - level }
+        let mid: [u32; 3] = [NONE; 3]
+        let n: u64 = 0
+        for k in 0..3u64 {
+            let a = d[k]
+            let b = d[(k + 1) % 3]
+            if a * b >= 0.0 { continue }
+            let i = v[k]
+            let j = v[(k + 1) % 3]
+            n += 1
+            let key = undirected(i, j)
+            mid[k] = match table.get(key) {
+                .Some(at) => at
+                .None => {
+                    let at = midway(mut m, i, j, a / (a - b))
+                    let (sn, en) = c.reach(m.position(at.to_u64()))
+                    // Along a line that was already found, it stays exactly on that.
+                    let si = s[i.to_u64()]
+                    let ei = e[i.to_u64()]
+                    s.push(if !ends { level } else if si == s[j.to_u64()] { si } else { sn })
+                    e.push(if ends { level } else if ei == e[j.to_u64()] { ei } else { en })
+                    table.put(key, at)
+                    at
+                }
+            }
+        }
+        if n == 0 { for k in 0..3u64 { out.push(v[k]) }; continue }
+        divide(mut out, m, v, mid, n)
+    }
+    m.indices = move out
+}
+
+/// Swells the surface up towards the edge of a cut, like the edge of a wheel arch.
+priv fn flare(mut m: bxr.geo.Mesh, c: Cut, s: [f32], e: [f32], wide: f32) {
+    for i in 0..s.len() {
+        if s[i] >= wide || e[i] > 0.0 { continue }
+        let p = m.position(i)
+        let n = m.normal(i)
+        let t = 1.0 - std.f32.clamp(s[i], 0.0, wide) / wide
+        let h: f32 = 0.0005
+        let grad = math.Vec3.new(
+            c.reach(p.add(math.Vec3.X.scale(h))).0 - c.reach(p.sub(math.Vec3.X.scale(h))).0,
+            c.reach(p.add(math.Vec3.Y.scale(h))).0 - c.reach(p.sub(math.Vec3.Y.scale(h))).0,
+            c.reach(p.add(math.Vec3.Z.scale(h))).0 - c.reach(p.sub(math.Vec3.Z.scale(h))).0,
+        ).scale(0.5 / h)
+        let up = c.lip * t * t
+        let slope = -2.0 * c.lip * t / wide
+        let g = grad.scale(if s[i] > 0.0 { slope } else { 0.0 })
+        m.set_position(i, p.add(n.scale(up)))
+        m.set_normal(i, n.sub(g.sub(n.scale(g.dot(n)))).normalize_or_zero())
+    }
+}
+
+/// A tube along an edge, given as pairs of points that follow each other in any order.
+priv fn follow(mut out: bxr.geo.Mesh, m: bxr.geo.Mesh, rim: [u32], r: f32, f: Fine) {
+    let n = rim.len() / 2
+    let used: Vec<bool> = Vec.filled(n, false)
+    let shape = oval(1.0, round_steps(r, f.tol, 6, 16))
+    for first in 0..n {
+        if used[first] { continue }
+        used[first] = true
+        let from = m.position(rim[first * 2].to_u64())
+        let line: Vec<math.Vec3> = [from, m.position(rim[first * 2 + 1].to_u64())]
+        // Forwards to the end, then backwards from the start.
+        for back in 0..2u64 {
+            let going = true
+            while going {
+                going = false
+                let end = line[line.len() - 1]
+                for k in 0..n {
+                    if used[k] { continue }
+                    let a = m.position(rim[k * 2 + back].to_u64())
+                    if a.distance_sq(end) < 1.0e-10 {
+                        used[k] = true
+                        line.push(m.position(rim[k * 2 + 1 - back].to_u64()))
+                        going = true
+                        break
+                    }
+                }
+            }
+            if line[0].distance_sq(line[line.len() - 1]) < 1.0e-10 { break }
+            line.reverse()
+        }
+        if line.len() < 3 { continue }
+        let loops = line[0].distance_sq(line[line.len() - 1]) < 1.0e-10
+        let flat: Vec<f32> = []
+        for p in line { flat.push(p.x); flat.push(p.y); flat.push(p.z) }
+        let keep = thin(flat, 3, std.f32.max(f.tol, r * 0.12), 1000.0)
+        let path: Vec<Knot> = []
+        for k in 0..keep.len() - (if loops { 1u64 } else { 0 }) { path.push(Knot { p: line[keep[k].to_u64()], w: r, h: r }) }
+        out.append(tube(Tube { path, straight: true, loops, flat: false, shape: shape.clone(), twist: 0.0 }, f))
+    }
+}
+
+/// Drops vertices that no triangle uses.
+fn tidy(mut m: bxr.geo.Mesh) {
+    let place: Vec<u32> = Vec.filled(m.vertex_count(), NONE)
+    let verts: Vec<f32> = Vec.with_capacity(m.verts.len())
+    let used: u32 = 0
+    for i in 0..m.indices.len() {
+        let old = m.indices[i].to_u64()
+        if place[old] == NONE {
+            place[old] = used
+            used += 1
+            for k in 0..bxr.abi.VERTEX_STRIDE { verts.push(m.verts[old * bxr.abi.VERTEX_STRIDE + k]) }
+        }
+        m.indices[i] = place[old]
+    }
+    m.verts = move verts
+}
+
+// ── Swellings ──────────────────────────────────────────────────────────────────────────────────
+
+/// A place where a surface rises by `by` metres, or sinks if that is negative, fading out over `r`.
+@derive(Copy)
+struct Swell { at: math.Vec3, r: math.Vec3, by: f32 }
+
+fn swell(mut m: bxr.geo.Mesh, b: Swell) {
+    let one = math.Vec3.ONE.div(b.r)
+    let fine = std.f32.min(b.r.x, std.f32.min(b.r.y, b.r.z)) * 0.3
+    refine(mut m, 5, 60000, { p, q =>
+        let long = p.distance(q)
+        if long < fine { return false }
+        let mid = p.lerp(q, 0.5).sub(b.at).mul(one)
+        mid.length() < 1.0 + long * one.x
+    })
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let q = p.sub(b.at).mul(one)
+        let d2 = q.length_sq()
+        if d2 >= 1.0 { continue }
+        let n = m.normal(i)
+        let k = 1.0 - d2
+        // The slope of by * k^2.
+        let g = q.mul(one).scale(-4.0 * b.by * k)
+        m.set_position(i, p.add(n.scale(b.by * k * k)))
+        m.set_normal(i, n.sub(g.sub(n.scale(g.dot(n)))).normalize_or_zero())
+    }
+}

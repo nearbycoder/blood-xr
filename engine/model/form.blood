@@ -1,0 +1,510 @@
+/// The solid shapes that a part can be. Each is made about its own origin, closed, with smooth normals
+/// and rounded edges: an edge in the real world is never quite sharp, and it is the light along the
+/// edges that makes a thing look made and not drawn.
+namespace bxr.model
+
+/// How finely to work: the farthest a flat facet may be from the curve it stands for, in metres.
+@derive(Copy)
+struct Fine { tol: f32 }
+
+/// Joins rows of points into a surface. Each row goes round, `wide` points of it, and the last joins
+/// the first. Seen from where the rows are heading, they go counter-clockwise. Normals come from the neighbours on all four sides.
+fn sheet(rows: [math.Vec3], wide: u64, loops: bool) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let count = rows.len() / wide
+    if count < 2 || wide < 3 { return move m }
+    m.verts.reserve((count + 1) * (wide + 1) * bxr.abi.VERTEX_STRIDE)
+    m.indices.reserve(count * wide * 6)
+    for i in 0..count {
+        let up = if i + 1 < count { i + 1 } else if loops { 0 } else { i }
+        let down = if i > 0 { i - 1 } else if loops { count - 1 } else { i }
+        for j in 0..=wide {
+            let k = j % wide
+            let p = rows[i * wide + k]
+            let along = rows[up * wide + k].sub(rows[down * wide + k])
+            let round = rows[i * wide + (k + 1) % wide].sub(rows[i * wide + (k + wide - 1) % wide])
+            let n = round.cross(along).normalize_or_zero()
+            let _ = m.vertex(p, n, 1.0, 0.0)
+        }
+    }
+    let w = (wide + 1).to_u32()
+    let spans = if loops { count } else { count - 1 }
+    for i in 0..spans {
+        let a0 = i.to_u32() * w
+        let b0 = (((i + 1) % count).to_u32()) * w
+        let low = pinched(rows, i * wide, wide)
+        let high = pinched(rows, ((i + 1) % count) * wide, wide)
+        for j in 0..wide.to_u32() {
+            // The cheaper of the two ways across would cost a comparison and shows nowhere.
+            if !low { m.triangle(a0 + j, a0 + j + 1, b0 + j + 1) }
+            if !high { m.triangle(a0 + j, b0 + j + 1, b0 + j) }
+        }
+    }
+    m
+}
+
+/// True if a row has shrunk to a point.
+fn pinched(rows: [math.Vec3], from: u64, wide: u64) -> bool {
+    for k in 1..wide { if rows[from + k] != rows[from] { return false } }
+    true
+}
+
+/// Gives row `i` of a sheet one normal, for where a surface ends in a point or meets a flat end.
+fn set_row(mut m: bxr.geo.Mesh, i: u64, wide: u64, n: math.Vec3) {
+    for j in 0..=wide { m.set_normal(i * (wide + 1) + j, n) }
+}
+
+/// Closes a sheet at one of its rows with a flat face.
+fn cap(mut m: bxr.geo.Mesh, rows: [math.Vec3], from: u64, wide: u64, n: math.Vec3) {
+    if pinched(rows, from, wide) { return }
+    let middle = math.Vec3.ZERO
+    for k in 0..wide { middle = middle.add(rows[from + k]) }
+    middle = middle.scale(1.0 / wide.to_f32())
+    let c = m.vertex(middle, n, 1.0, 0.0)
+    for k in 0..wide { let _ = m.vertex(rows[from + k], n, 1.0, 0.0) }
+    // Whichever way round faces along `n`.
+    let turn: f32 = 0.0
+    for k in 0..wide { turn += rows[from + k].sub(middle).cross(rows[from + (k + 1) % wide].sub(middle)).dot(n) }
+    for k in 0..wide.to_u32() {
+        let a = c + 1 + k
+        let b = c + 1 + (k + 1) % wide.to_u32()
+        if turn > 0.0 { m.triangle(c, a, b) } else { m.triangle(c, b, a) }
+    }
+}
+
+/// Turns a closed mesh the right way out.
+fn outward(mut m: bxr.geo.Mesh) {
+    if m.volume() < 0.0 {
+        for t in 0..m.triangle_count() {
+            let b = m.indices[t * 3 + 1]
+            m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+            m.indices[t * 3 + 2] = b
+        }
+    }
+    // Normals follow the triangles, whichever way the rows ran.
+    let agree: f32 = 0.0
+    for t in 0..m.triangle_count() {
+        let a = m.indices[t * 3].to_u64()
+        let p = m.position(a)
+        let f = m.position(m.indices[t * 3 + 1].to_u64()).sub(p).cross(m.position(m.indices[t * 3 + 2].to_u64()).sub(p))
+        agree += f.dot(m.normal(a))
+    }
+    if agree < 0.0 { for i in 0..m.vertex_count() { m.set_normal(i, m.normal(i).neg()) } }
+}
+
+/// How far in a rounded end has come, `d` metres from the end of a rounding of radius `e`.
+fn inset(d: f32, e: f32) -> f32 {
+    if d >= e || e <= 0.0 { return 0.0 }
+    let q = e - d
+    e - std.f32.sqrt(std.f32.max(e * e - q * q, 0.0))
+}
+
+// ── Cross-sections ─────────────────────────────────────────────────────────────────────────────
+
+/// A cross-section from -1 to 1 both ways: a box with corners that are `round`, from 0 to 1 for an ellipse.
+fn oval(round: f32, count: u64) -> Vec<math.Vec2> {
+    let p = 2.0 / std.f32.clamp(round, 0.08, 1.0)
+    let fine: Vec<math.Vec2> = []
+    for i in 0..256u64 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / 256.0 * std.f32.TAU)
+        // Along a ray, so that a boxy one still has points in its corners.
+        let k = std.f32.pow(std.f32.pow(c.abs(), p) + std.f32.pow(s.abs(), p), -1.0 / p)
+        fine.push(math.Vec2.new(c * k, s * k))
+    }
+    spread(fine, count)
+}
+
+/// The same from half an outline, drawn from the middle of the underside round to the middle of the
+/// top: how far out from 0 to 1, and how high from 0 to 1.
+fn drawn_section(half: [math.Vec3], count: u64) -> Vec<math.Vec2> {
+    let round: Vec<math.Vec3> = []
+    for p in half { round.push(math.Vec3.new(p.x, p.y * 2.0 - 1.0, p.z)) }
+    let i = half.len()
+    while i > 0 {
+        i -= 1
+        // The middle ones have no twin.
+        if half[i].x > 0.0001 { round.push(math.Vec3.new(-half[i].x, half[i].y * 2.0 - 1.0, half[i].z)) }
+    }
+    for p in mut round { if p.z == 0.0 { p.z = 0.03 } }
+    let line = outline(round, true, true, 0.0, 0.002)
+    if bxr.geo.area(line) < 0.0 { line.reverse() }
+    spread(line, count)
+}
+
+/// What a body is like at one place along it.
+struct Slice { at: f32, shape: Vec<math.Vec2> }
+
+fn shape_at(slices: [Slice], z: f32, j: u64) -> math.Vec2 {
+    let n = slices.len()
+    if n == 1 || z <= slices[0].at { return slices[0].shape[j] }
+    if z >= slices[n - 1].at { return slices[n - 1].shape[j] }
+    let i: u64 = 0
+    while i + 2 < n && z > slices[i + 1].at { i += 1 }
+    let t = (z - slices[i].at) / (slices[i + 1].at - slices[i].at)
+    slices[i].shape[j].lerp(slices[i + 1].shape[j], t * t * (3.0 - 2.0 * t))
+}
+
+// ── Bodies ─────────────────────────────────────────────────────────────────────────────────────
+
+struct Body {
+    top: Line
+    low: Line
+    half: Line
+    slices: Vec<Slice>
+    /// Radius of the rounding at the front and at the back. Below 0 chooses one.
+    ends: math.Vec2
+}
+
+/// A long shape along Z, from three lines: its top and its underside seen from the side, and half its
+/// width seen from above.
+fn body(b: Body, f: Fine) -> bxr.geo.Mesh {
+    let z0 = std.f32.max(b.top.first(), b.low.first())
+    let z1 = std.f32.min(b.top.last(), b.low.last())
+    let long = z1 - z0
+    if long <= 0.0001 { return bxr.geo.Mesh.new() }
+    let wide = b.slices[0].shape.len()
+    let end: [f32; 2] = [b.ends.x, b.ends.y]
+    for k in 0..2u64 {
+        let z = if k == 0 { z0 } else { z1 }
+        let h = std.f32.max((b.top.value(z) - b.low.value(z)) * 0.5, 0.0)
+        let w = std.f32.max(b.half.value(z), 0.0)
+        if end[k] < 0.0 { end[k] = std.f32.min(h, w) * 0.5 }
+        end[k] = std.f32.clamp(end[k], 0.0, std.f32.min(std.f32.max(h, w), long * 0.45))
+    }
+    // Look closely first, then keep the rows that matter.
+    let fine: Vec<f32> = []
+    let places: Vec<f32> = []
+    for k in 0..12u64 { if end[0] > 0.0 { places.push(z0 + end[0] * (1.0 - std.f32.cos(k.to_f32() / 12.0 * std.f32.HALF_PI))) } }
+    let steps: u64 = 200
+    for k in 0..=steps {
+        let z = z0 + end[0] + (long - end[0] - end[1]) * k.to_f32() / steps.to_f32()
+        places.push(z)
+    }
+    for k in 1..=12u64 { if end[1] > 0.0 { places.push(z1 - end[1] * (1.0 - std.f32.cos((12 - k).to_f32() / 12.0 * std.f32.HALF_PI))) } }
+    for z in places {
+        let (w, t, l) = b.ring(z, z0, z1, end)
+        fine.push(z)
+        fine.push(t)
+        fine.push(l)
+        fine.push(w)
+    }
+    let keep = thin(fine, 4, f.tol, std.f32.max(long / 14.0, f.tol * 30.0))
+    let rows: Vec<math.Vec3> = []
+    rows.reserve(keep.len() * wide)
+    for r in keep {
+        let i = r.to_u64() * 4
+        let z = fine[i]
+        let y = (fine[i + 1] + fine[i + 2]) * 0.5
+        let h = std.f32.max((fine[i + 1] - fine[i + 2]) * 0.5, 0.0)
+        let w = std.f32.max(fine[i + 3], 0.0)
+        for j in 0..wide {
+            let s = shape_at(b.slices, z, j)
+            rows.push(math.Vec3.new(s.x * w, y + s.y * h, z))
+        }
+    }
+    let m = sheet(rows, wide, false)
+    let last = keep.len() - 1
+    for k in 0..2u64 {
+        let i = if k == 0 { 0 } else { last }
+        let n = if k == 0 { math.Vec3.NEG_Z } else { math.Vec3.Z }
+        if end[k] > 0.0 || pinched(rows, i * wide, wide) { set_row(mut m, i, wide, n) }
+    }
+    cap(mut m, rows, 0, wide, math.Vec3.NEG_Z)
+    cap(mut m, rows, last * wide, wide, math.Vec3.Z)
+    m
+}
+
+/// Half the width, the top and the underside at `z`, with the ends rounded off.
+fn Body.ring(b: Body, z: f32, z0: f32, z1: f32, end: [f32; 2]) -> (f32, f32, f32) {
+    let in_by = std.f32.max(inset(z - z0, end[0]), inset(z1 - z, end[1]))
+    let t = b.top.value(z)
+    let l = b.low.value(z)
+    let w = b.half.value(z)
+    let h = (t - l) * 0.5
+    let y = (t + l) * 0.5
+    let h2 = std.f32.max(h - in_by, 0.0)
+    (std.f32.max(w - in_by, 0.0), y + h2, y - h2)
+}
+
+// ── Tubes ──────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+struct Knot { p: math.Vec3, w: f32, h: f32 }
+
+struct Tube {
+    path: Vec<Knot>
+    /// Straight from point to point.
+    straight: bool
+    loops: bool
+    flat: bool
+    shape: Vec<math.Vec2>
+    /// Degrees it turns about itself from end to end.
+    twist: f32
+}
+
+/// Something round or flat along a path, whose size changes on the way: a pipe, a limb, a horn, a tail.
+fn tube(t: Tube, f: Fine) -> bxr.geo.Mesh {
+    let n = t.path.len()
+    let wide = t.shape.len()
+    if n < 2 { return bxr.geo.Mesh.new() }
+    let loops = t.loops && n > 2
+    let points: Vec<math.Vec3> = []
+    for k in t.path { points.push(k.p) }
+    let each: u64 = if t.straight || n == 2 { 1 } else { 20 }
+    let line = if each == 1 { points.clone() } else { smooth_path(points, loops, each) }
+    // Sizes run along the same path, and mustn't overshoot.
+    let ws: Vec<math.Vec3> = []
+    let hs: Vec<math.Vec3> = []
+    for i in 0..n { ws.push(math.Vec3.new(i.to_f32(), t.path[i].w, UNSAID)); hs.push(math.Vec3.new(i.to_f32(), t.path[i].h, UNSAID)) }
+    if loops { ws.push(math.Vec3.new(n.to_f32(), t.path[0].w, UNSAID)); hs.push(math.Vec3.new(n.to_f32(), t.path[0].h, UNSAID)) }
+    let wl = Line.new(ws)
+    let hl = Line.new(hs)
+    let fine: Vec<f32> = []
+    let size: f32 = 0.0
+    for i in 0..line.len() {
+        let at = i.to_f32() / each.to_f32()
+        let w = wl.value(at)
+        let h = hl.value(at)
+        size = std.f32.max(size, std.f32.max(w, h))
+        for v in [line[i].x, line[i].y, line[i].z, w, h] { fine.push(v) }
+    }
+    let kept = if each == 1 { Vec.from_fn(line.len(), { i => i.to_u32() }) } else { thin(fine, 5, f.tol, std.f32.max(size * 12.0, f.tol * 60.0)) }
+    // A bend that is sharp for how thick it is needs steps of its own.
+    let knots: Vec<Knot> = []
+    for r in kept {
+        let i = r.to_u64() * 5
+        knots.push(Knot { p: math.Vec3.new(fine[i], fine[i + 1], fine[i + 2]), w: fine[i + 3], h: fine[i + 4] })
+    }
+    let count = knots.len()
+    let ahead: Vec<math.Vec3> = []
+    for i in 0..count {
+        let a = if i > 0 { knots[i].p.sub(knots[i - 1].p).normalize_or_zero() } else if loops { knots[0].p.sub(knots[count - 1].p).normalize_or_zero() } else { math.Vec3.ZERO }
+        let b = if i + 1 < count { knots[i + 1].p.sub(knots[i].p).normalize_or_zero() } else if loops { knots[0].p.sub(knots[count - 1].p).normalize_or_zero() } else { math.Vec3.ZERO }
+        ahead.push(a.add(b).normalize_or_zero())
+    }
+    // Height starts out as near to up as the path allows, and then only turns as much as it must.
+    let ups: Vec<math.Vec3> = []
+    let up = if ahead[0].y.abs() < 0.95 { math.Vec3.Y } else { math.Vec3.NEG_Z }
+    for i in 0..count {
+        up = up.sub(ahead[i].scale(up.dot(ahead[i])))
+        up = if up.length_sq() < 0.000001 { ahead[i].cross(math.Vec3.X).normalize_or_zero() } else { up.normalize_or_zero() }
+        ups.push(up)
+    }
+    let turn = t.twist * std.f32.PI / 180.0
+    if loops {
+        // It comes back turned by a little. Spread that over its length.
+        let back = up.sub(ahead[0].scale(up.dot(ahead[0]))).normalize_or_zero()
+        turn += std.f32.atan2(back.cross(ups[0]).dot(ahead[0]), back.dot(ups[0]))
+    }
+    let rows: Vec<math.Vec3> = []
+    let around = turn / (if loops { count } else { count - 1 }).to_f32()
+    let last = count - 1
+    if !loops {
+        // The end closes with half a ball, or with a flat face whose edge is a little rounded.
+        let e = if t.flat { std.f32.min(std.f32.min(knots[0].w, knots[0].h) * 0.25, f.tol * 12.0) } else { std.f32.max(knots[0].w, knots[0].h) }
+        let steps = std.num.max(arc_steps(e, std.f32.HALF_PI, f.tol), 2)
+        for k in 0..steps {
+            let a = k.to_f32() / steps.to_f32() * std.f32.HALF_PI
+            let back = if t.flat { e * (1.0 - std.f32.cos(a)) } else { -e * std.f32.cos(a) }
+            // Flat ends stay where they were said to be.
+            ring(mut rows, t.shape, knots[0].p.add(ahead[0].scale(back)), ahead[0], ups[0], 0.0, end_size(knots[0].w, e, a, t.flat), end_size(knots[0].h, e, a, t.flat))
+        }
+    }
+    let skip = if !loops && t.flat { 1u64 } else { 0 }
+    for i in 0..count {
+        let k = knots[i]
+        let at = k.p
+        if skip == 1 && (i == 0 || i == last) {
+            let e = std.f32.min(std.f32.min(k.w, k.h) * 0.25, f.tol * 12.0)
+            at = at.add(ahead[i].scale(if i == 0 { e } else { -e }))
+        }
+        ring(mut rows, t.shape, at, ahead[i], ups[i], around * i.to_f32(), k.w, k.h)
+    }
+    if !loops {
+        let k = knots[last]
+        let e = if t.flat { std.f32.min(std.f32.min(k.w, k.h) * 0.25, f.tol * 12.0) } else { std.f32.max(k.w, k.h) }
+        let steps = std.num.max(arc_steps(e, std.f32.HALF_PI, f.tol), 2)
+        for i in 1..=steps {
+            let a = (steps - i).to_f32() / steps.to_f32() * std.f32.HALF_PI
+            let on = if t.flat { -e * (1.0 - std.f32.cos(a)) } else { e * std.f32.cos(a) }
+            ring(mut rows, t.shape, k.p.add(ahead[last].scale(on)), ahead[last], ups[last], around * last.to_f32(), end_size(k.w, e, a, t.flat), end_size(k.h, e, a, t.flat))
+        }
+    }
+    let m = sheet(rows, wide, loops)
+    if !loops {
+        let end = rows.len() / wide - 1
+        set_row(mut m, 0, wide, ahead[0].neg())
+        set_row(mut m, end, wide, ahead[last])
+        cap(mut m, rows, 0, wide, ahead[0].neg())
+        cap(mut m, rows, end * wide, wide, ahead[last])
+    }
+    m
+}
+
+/// Half a width at angle `a` of the rounding at an end.
+priv fn end_size(w: f32, e: f32, a: f32, flat: bool) -> f32 {
+    if flat { std.f32.max(w - e * (1.0 - std.f32.sin(a)), 0.0) } else { w * std.f32.sin(a) }
+}
+
+/// A cross-section in space, square to `ahead`.
+priv fn ring(mut rows: Vec<math.Vec3>, shape: [math.Vec2], at: math.Vec3, ahead: math.Vec3, up: math.Vec3, angle: f32, w: f32, h: f32) {
+    let (s, c) = std.f32.sin_cos(angle)
+    let side = up.cross(ahead)
+    let u = up.scale(c).sub(side.scale(s)).scale(h)
+    let r = side.scale(c).add(up.scale(s)).scale(w)
+    for q in shape { rows.push(at.add(r.scale(q.x)).add(u.scale(q.y))) }
+}
+
+// ── Turned, cut out and plain shapes ───────────────────────────────────────────────────────────
+
+/// A profile of (radius, height) turned about Y. With `thick` it is a line and not a solid, and gets
+/// that much thickness inwards: a bowl, a shade, a pipe.
+fn turned(profile: [math.Vec2], thick: f32, f: Fine) -> bxr.geo.Mesh {
+    let line = profile.to_vec()
+    let n = line.len()
+    if n < 2 { return bxr.geo.Mesh.new() }
+    let big: f32 = 0.0
+    for p in mut line { p.x = std.f32.max(p.x, 0.0); big = std.f32.max(big, p.x) }
+    if thick > 0.0 {
+        let inner: Vec<math.Vec2> = []
+        for i in 0..n {
+            let a = if i > 0 { line[i].sub(line[i - 1]).normalize_or_zero() } else { math.Vec2.ZERO }
+            let b = if i + 1 < n { line[i + 1].sub(line[i]).normalize_or_zero() } else { math.Vec2.ZERO }
+            let d = a.add(b).normalize_or_zero()
+            let k = thick / std.f32.max(if i > 0 && i + 1 < n { d.dot(a) } else { 1.0 }, 0.4)
+            inner.push(math.Vec2.new(std.f32.max(line[i].x - d.y * k, 0.0), line[i].y + d.x * k))
+        }
+        let i = n
+        while i > 0 { i -= 1; line.push(inner[i]) }
+        line.push(line[0])
+    } else {
+        // A solid reaches the axis at both ends, unless it was drawn as a ring.
+        let ring = line[0].distance(line[n - 1]) < 0.00001
+        if !ring {
+            if line[0].x > 0.000001 { line.reverse(); line.push(math.Vec2.new(0.0, line[n - 1].y)); line.reverse() }
+            if line[line.len() - 1].x > 0.000001 { line.push(math.Vec2.new(0.0, line[line.len() - 1].y)) }
+        } else { line[n - 1] = line[0] }
+    }
+    let m = bxr.geo.lathe(line, round_steps(big, f.tol, 8, 128), 0.8)
+    outward(mut m)
+    bare(mut m)
+    m
+}
+
+/// Sets what the shade reads from texture coordinates: in full light, and the first of its colours.
+fn bare(mut m: bxr.geo.Mesh) { for i in 0..m.vertex_count() { m.set_uv(i, math.Vec2.new(1.0, 0.0)) } }
+
+/// A flat outline with thickness, about the middle of Z, whose edges are rounded by `bevel`.
+fn plate(outer: [math.Vec2], holes: [Vec<math.Vec2>], deep: f32, bevel: f32, f: Fine) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    if outer.len() < 3 { return move m }
+    let b = std.f32.min(bevel, deep * 0.45)
+    let loops: Vec<Vec<math.Vec2>> = []
+    let first = outer.to_vec()
+    if bxr.geo.area(first) < 0.0 { first.reverse() }
+    loops.push(move first)
+    for h in holes {
+        let line = h.clone()
+        // The other way round, so that outside is on the same side.
+        if bxr.geo.area(line) > 0.0 { line.reverse() }
+        if line.len() >= 3 { loops.push(move line) }
+    }
+    let steps = if b > 0.0 { std.num.clamp(arc_steps(b, std.f32.HALF_PI, f.tol), 2, 6) } else { 0 }
+    let flat: Vec<Vec<math.Vec2>> = []
+    for line in loops {
+        let n = line.len()
+        let rows: Vec<math.Vec3> = []
+        let sharp: Vec<math.Vec2> = []
+        for i in 0..n {
+            let u = line[i].sub(line[(i + n - 1) % n]).normalize_or_zero()
+            let v = line[(i + 1) % n].sub(line[i]).normalize_or_zero()
+            let d = u.add(v).normalize_or_zero()
+            // Out from the corner, farther where it is sharper, so that the edge keeps its width.
+            sharp.push(math.Vec2.new(d.y, -d.x).scale(1.0 / std.f32.max(d.dot(u), 0.35)))
+        }
+        for end in 0..2u64 {
+            for k in 0..=steps {
+                let a = (if end == 0 { k } else { steps - k }).to_f32() / std.num.max(steps, 1).to_f32() * std.f32.HALF_PI
+                let in_by = if steps == 0 { 0.0 } else { b * (1.0 - std.f32.sin(a)) }
+                let z = deep * 0.5 - (if steps == 0 { 0.0 } else { b * (1.0 - std.f32.cos(a)) })
+                for i in 0..n { rows.push(line[i].sub(sharp[i].scale(in_by)).extend(if end == 0 { -z } else { z })) }
+            }
+        }
+        let side = sheet(rows, n, false)
+        if steps == 0 { side = side.flat_shaded() } else {
+            // Along the edge, light turns with the rounding; round the outline, with the outline.
+            let wide = n + 1
+            let count = rows.len() / n
+            for r in 0..count {
+                let k = r % (steps + 1)
+                let a = (if r <= steps { k } else { steps - k }).to_f32() / steps.to_f32() * std.f32.HALF_PI
+                let up = if r <= steps { -std.f32.cos(a) } else { std.f32.cos(a) }
+                for i in 0..wide { side.set_normal(r * wide + i, sharp[i % n].normalize_or_zero().scale(std.f32.sin(a)).extend(up)) }
+            }
+        }
+        m.append(side)
+        let ring: Vec<math.Vec2> = []
+        for i in 0..n { ring.push(line[i].sub(sharp[i].scale(if steps == 0 { 0.0 } else { b }))) }
+        flat.push(move ring)
+    }
+    let face = bridged(flat)
+    let tris = bxr.geo.triangulate(face)
+    let at = m.vertex_count().to_u32()
+    for p in face { let _ = m.vertex(p.extend(deep * 0.5), math.Vec3.Z, 1.0, 0.0) }
+    let back = m.vertex_count().to_u32()
+    for p in face { let _ = m.vertex(p.extend(-deep * 0.5), math.Vec3.NEG_Z, 1.0, 0.0) }
+    for t in 0..tris.len() / 3 {
+        let (i, j, k) = (tris[t * 3], tris[t * 3 + 1], tris[t * 3 + 2])
+        if i == j || j == k || k == i { continue }
+        m.triangle(at + i, at + j, at + k)
+        m.triangle(back + i, back + k, back + j)
+    }
+    bare(mut m)
+    m
+}
+
+/// One outline out of an outline and its holes: a cut runs in to each hole and out again.
+fn bridged(loops: [Vec<math.Vec2>]) -> Vec<math.Vec2> {
+    let out = loops[0].clone()
+    let left: Vec<u64> = []
+    for i in 1..loops.len() { left.push(i) }
+    while left.len() > 0 {
+        // The hole that reaches farthest right can always see the outline.
+        let best: u64 = 0
+        let far = std.f32.NEG_INFINITY
+        let start: u64 = 0
+        for k in 0..left.len() {
+            for i in 0..loops[left[k]].len() { if loops[left[k]][i].x > far { far = loops[left[k]][i].x; best = k; start = i } }
+        }
+        let hole = loops[left[best]].clone()
+        left[best] = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        let from = hole[start]
+        let to: u64 = 0
+        let near = std.f32.INFINITY
+        for i in 0..out.len() {
+            let d = out[i].distance_sq(from)
+            if d < near && sees(out, hole, from, out[i]) { near = d; to = i }
+        }
+        let next: Vec<math.Vec2> = []
+        for i in 0..=to { next.push(out[i]) }
+        for i in 0..=hole.len() { next.push(hole[(start + i) % hole.len()]) }
+        for i in to..out.len() { next.push(out[i]) }
+        out = move next
+    }
+    out
+}
+
+/// True if no side of either outline crosses the way from `a` to `b`.
+priv fn sees(outline: [math.Vec2], hole: [math.Vec2], a: math.Vec2, b: math.Vec2) -> bool {
+    for i in 0..outline.len() { if crosses(a, b, outline[i], outline[(i + 1) % outline.len()]) { return false } }
+    for i in 0..hole.len() { if crosses(a, b, hole[i], hole[(i + 1) % hole.len()]) { return false } }
+    true
+}
+
+priv fn crosses(a: math.Vec2, b: math.Vec2, c: math.Vec2, d: math.Vec2) -> bool {
+    if a == c || a == d || b == c || b == d { return false }
+    (side_of(a, b, c) > 0.0) != (side_of(a, b, d) > 0.0) && (side_of(c, d, a) > 0.0) != (side_of(c, d, b) > 0.0)
+}
+
+priv fn side_of(p: math.Vec2, q: math.Vec2, r: math.Vec2) -> f32 { (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) }
