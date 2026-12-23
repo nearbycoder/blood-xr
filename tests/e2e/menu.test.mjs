@@ -250,6 +250,13 @@ test('the page has the same choices, and a way back to the site', async (t) => {
   const { page, errors } = it;
   await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 5);
   assert.equal(await page.getByRole('link', { name: 'Blood XR' }).evaluate((a) => a.href), new URL('/', page.url()).href);
+  // Games keep their pause in the other corner, on a phone too.
+  const { width, height } = page.viewportSize();
+  for (const wide of [390, width]) {
+    await page.setViewportSize({ width: wide, height });
+    const { x } = await page.getByRole('link', { name: 'Blood XR' }).boundingBox();
+    assert.ok(x > wide * 0.4, `the way back is ${x} px from the left of ${wide}`);
+  }
   await page.getByRole('button', { name: 'Settings' }).click();
   const dialog = page.getByRole('dialog');
   await page.waitForTimeout(350);

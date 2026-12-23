@@ -60,7 +60,8 @@ function buildAll() {
 const PARTS = {
   edit: ['things in it can be changed', 'with controllers|bare hands|a world that stops'],
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
-  menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'carried by its bar', 'waits for the menu', 'song in the slicer|choices last|music waits'],
+  menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'carried by its bar', 'unharmed: [a-h]', 'unharmed: [i-z]',
+    'song in Kerf|music waits|Organ Ninja', 'how to turn|things are changed|choices last|counts as reading'],
   published: ['has a build that can be changed'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],

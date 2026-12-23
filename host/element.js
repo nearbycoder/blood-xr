@@ -40,16 +40,18 @@ button {
 button:disabled { cursor: default; opacity: 0.7; }
 button.second, button.quiet { background: rgb(20 22 26 / 0.72); color: #fff; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.25); }
 button:is(:focus-visible, .quiet:focus-visible) { outline: 3px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 2px #000; }
+/* Everything of the page's own is in this corner. The others are the experience's: games put a pause there. */
 .corner { position: absolute; top: 12px; right: 12px; display: flex; gap: 8px; }
 .corner button { min-height: 44px; width: 44px; padding: 0; display: grid; place-items: center; opacity: 0.8; }
 .corner button:is(:hover, :focus-visible) { opacity: 1; }
 .site {
-  position: absolute; top: 12px; left: 12px; min-height: 44px; padding: 0 18px 0 12px; box-sizing: border-box; display: flex; align-items: center; gap: 8px;
+  min-height: 44px; padding: 0 18px 0 12px; box-sizing: border-box; display: flex; align-items: center; gap: 8px;
   border-radius: var(--bxr-radius, 8px); background: rgb(20 22 26 / 0.72); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.25);
   color: #fff; font-weight: 600; text-decoration: none;
 }
-/* What there is to change things with takes the corner this is in. */
-:host([data-editing]) .site { visibility: hidden; }
+/* What there is to change things with takes most of the top. */
+:host([data-editing]) .site { display: none; }
+@media (max-width: 640px) { .site { padding: 0 12px; } .site span { display: none; } }
 .site:hover { background: rgb(20 22 26 / 0.9); }
 .site:focus-visible { outline: 3px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 2px #000; }
 svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -86,8 +88,8 @@ const MARKUP = `
   <button part="button enter enter-ar" class="enter" data-mode="ar" hidden></button>
   <button part="button leave" class="leave quiet" hidden>Leave the headset</button>
 </div>
-<a class="site" part="site" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 5l-7 7 7 7"/></svg>Blood XR</a>
 <div class="corner">
+  <a class="site" part="site" aria-label="Blood XR" title="Back to all of Blood XR" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 5l-7 7 7 7"/></svg><span>Blood XR</span></a>
   <button part="change" class="change quiet" aria-pressed="false" aria-label="Change things" title="Change things" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM13.5 7.5l3 3"/></svg>
   </button>
