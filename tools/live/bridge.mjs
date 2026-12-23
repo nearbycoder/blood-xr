@@ -1,0 +1,408 @@
+// One server for the page, its wasm and the live socket. Everything comes from a single origin,
+// so accepting its certificate once covers all three, and a page only ever talks to the server it
+// came from.
+//
+// Assume strangers share the network. Until a device has paired it gets the pairing page and
+// nothing else. No request over the network can read source, write source or start a build: only
+// the agent, on this process's standard input, can.
+import { EventEmitter } from 'node:events';
+import { existsSync, realpathSync, readFileSync, statSync } from 'node:fs';
+import { createServer as createHttp } from 'node:http';
+import { createServer as createHttps } from 'node:https';
+import { createServer as createNet } from 'node:net';
+import { homedir } from 'node:os';
+import { extname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Builder } from './builder.mjs';
+import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
+import { experiences } from './files.mjs';
+import { Pairing } from './pairing.mjs';
+import { accept } from './ws.mjs';
+
+export const LOOPBACK_PORT = 8091;
+export const WIFI_PORT = 8443;
+const COOKIE = 'bxr_live';
+const BEAT = 5000;
+const MAX_PEERS = 16;
+const TYPES = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm',
+  '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ktx2': 'image/ktx2',
+  '.glb': 'model/gltf-binary', '.gltf': 'model/gltf+json', '.bin': 'application/octet-stream', '.jpeg': 'image/jpeg', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json',
+};
+const PAIR_PAGE = readFileSync(new URL('./pair.html', import.meta.url), 'utf8');
+const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+export class DeviceFault extends Error {}
+
+/** Events: `joined`, `left`, `said`, `problem`, `paired`, `address`, `built`. */
+export class Bridge extends EventEmitter {
+  static async start(options = {}) {
+    const bridge = new Bridge(options);
+    await bridge.#listen(options.port);
+    return bridge;
+  }
+
+  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map();
+
+  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true } = {}) {
+    super();
+    this.root = realpathSync(root);
+    this.wifi = wifi;
+    this.#home = home;
+    this.pairing = new Pairing(home, { forget });
+    this.builder = new Builder(this.root);
+    /** Connected pages, most recently active first. */
+    this.peers = [];
+    this.lastBuild = null;
+    const known = experiences(this.root);
+    if (experience && !known.includes(experience)) throw new Error(`There is no experience "${experience}". Found: ${known.join(', ')}.`);
+    this.experience = experience ?? (known.includes('hello') ? 'hello' : known[0]);
+    if (watch) for (const folder of ['demos', 'engine']) this.#stops.push(this.builder.watch(folder, (f, p) => this.#saved(f, p)));
+  }
+
+  // ── Listening ──
+
+  async #listen(wanted) {
+    const first = wanted ?? (this.wifi ? WIFI_PORT : LOOPBACK_PORT);
+    const handler = (req, res) => this.#request(req, res).catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); });
+    if (this.wifi) {
+      this.#secret = this.#certificate();
+      this.#server = createHttps(this.#secret, handler);
+      // Someone typing a bare address may arrive over http: send them to https on the same port.
+      const plain = this.#plain = createHttp((req, res) => {
+        const host = this.#hosts.has(req.headers.host) ? req.headers.host : null;
+        res.writeHead(host ? 308 : 421, host ? { location: `https://${host}/` } : {}).end();
+      });
+      this.#front = createNet((socket) => {
+        if (!this.#mayReach(socket)) return socket.destroy();
+        socket.on('error', () => socket.destroy());
+        socket.setTimeout(15_000, () => socket.destroy());
+        socket.once('data', (first) => {
+          socket.setTimeout(0);
+          socket.pause();
+          socket.unshift(first);
+          (first[0] === 0x16 ? this.#server : plain).emit('connection', socket);
+          process.nextTick(() => socket.resume());
+        });
+      });
+    } else {
+      this.#server = createHttp(handler);
+      this.#front = this.#server;
+    }
+    this.#server.on('upgrade', (req, socket, head) => this.#upgrade(req, socket, head));
+    this.#server.on('tlsClientError', () => {});
+    this.#server.headersTimeout = 15_000;
+    this.port = await this.#bind(first, wanted === undefined);
+    this.busyPort = wanted === undefined && this.port !== first ? first : null;
+    this.#address();
+    this.#timers.push(setInterval(() => this.#beat(), BEAT));
+    if (this.wifi) this.#timers.push(setInterval(() => this.#moved(), 5000));
+    for (const t of this.#timers) t.unref();
+  }
+
+  async #bind(port, mayMove) {
+    for (let n = 0; ; n++) {
+      try {
+        await new Promise((ok, no) => {
+          this.#front.once('error', no);
+          this.#front.listen(port === 0 ? 0 : port + n, this.wifi ? '0.0.0.0' : '127.0.0.1', () => { this.#front.off('error', no); ok(); });
+        });
+        return this.#front.address().port;
+      } catch (e) {
+        if (e.code !== 'EADDRINUSE' || !mayMove || n >= 10) throw e;
+      }
+    }
+  }
+
+  #mayReach(socket) {
+    const from = (socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+    return from === '127.0.0.1' || isLocalNetwork(from);
+  }
+
+  #certificate() {
+    this.#names = [...lanAddresses(), ...(localName() ? [localName()] : [])];
+    const { cert, key, fresh } = certificate(this.#home, [...this.#names, 'localhost', '127.0.0.1']);
+    this.freshCertificate = fresh;
+    return { cert, key };
+  }
+
+  #address() {
+    const names = this.wifi ? [...this.#names, 'localhost', '127.0.0.1'] : ['localhost', '127.0.0.1'];
+    this.#hosts = new Set(names.map((n) => `${n}:${this.port}`));
+    this.addresses = (this.wifi ? this.#names : ['localhost']).map((n) => `${this.scheme}://${n}:${this.port}`);
+  }
+
+  get scheme() { return this.wifi ? 'https' : 'http'; }
+
+  /** The computer joined another network: answer at the new address too. */
+  #moved() {
+    const now = [...lanAddresses(), ...(localName() ? [localName()] : [])];
+    if (now.join() === this.#names.join()) return;
+    this.#server.setSecureContext(this.#certificate());
+    this.#address();
+    this.emit('address');
+  }
+
+  close() {
+    for (const t of this.#timers) clearInterval(t);
+    for (const stop of this.#stops) stop();
+    for (const ws of this.#sockets) ws.close(1001);
+    this.#front.close();
+    this.#plain?.closeAllConnections();
+    this.#server.closeAllConnections?.();
+  }
+
+  // ── Requests ──
+
+  #origin(req) {
+    const origin = req.headers.origin;
+    return typeof origin === 'string' && origin.startsWith(`${this.scheme}://`) && this.#hosts.has(origin.slice(this.scheme.length + 3));
+  }
+
+  #device(req) {
+    for (const part of (req.headers.cookie ?? '').split(';')) {
+      const at = part.indexOf('=');
+      if (part.slice(0, at).trim() === COOKIE) { const d = this.pairing.device(part.slice(at + 1).trim()); if (d) return d; }
+    }
+    return null;
+  }
+
+  async #request(req, res) {
+    // A name that isn't ours means a site has pointed its own name at this address.
+    if (!this.#hosts.has(req.headers.host)) return void res.writeHead(421).end();
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('cross-origin-resource-policy', 'same-origin');
+    res.setHeader('x-frame-options', 'DENY');
+    res.setHeader('cache-control', 'no-store');
+    let path;
+    try { path = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch { return void res.writeHead(400).end(); }
+    if (path === '/live/pair' && req.method === 'POST') return this.#pair(req, res);
+    const device = this.#device(req);
+    if (!device) {
+      if (req.method !== 'GET' || (req.headers['sec-fetch-dest'] ?? 'document') !== 'document') return void res.writeHead(401).end();
+      return void res.writeHead(401, { 'content-type': TYPES['.html'], 'content-security-policy': PAIR_POLICY }).end(PAIR_PAGE);
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
+    if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
+    if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
+    return this.#file(path, req, res);
+  }
+
+  async #pair(req, res) {
+    const reply = (status, body, headers = {}) => res.writeHead(status, { 'content-type': TYPES['.json'], ...headers }).end(JSON.stringify(body));
+    if (!this.#origin(req) || !/^application\/json\b/.test(req.headers['content-type'] ?? '')) return void res.writeHead(403).end();
+    let text = '';
+    for await (const chunk of req) { text += chunk; if (text.length > 1024) return void res.writeHead(413, { connection: 'close' }).end(); }
+    let asked;
+    try { asked = JSON.parse(text); } catch { return reply(400, { error: 'Not JSON.' }); }
+    const got = this.pairing.redeem(asked?.code, asked?.name);
+    if (got.error) return reply(got.status, { error: got.error });
+    this.emit('paired', got.device.name);
+    // HttpOnly: no script on the page, the experience's own included, can read or leak it.
+    reply(200, { name: got.device.name }, { 'set-cookie': `${COOKIE}=${got.token}; Path=/; Max-Age=${60 * 86_400}; HttpOnly; SameSite=Strict${this.wifi ? '; Secure' : ''}` });
+  }
+
+  #index() {
+    const links = experiences(this.root).filter((n) => existsSync(join(this.root, 'demos', n, 'index.html'))).map((n) => `<a href="/demos/${n}/">${n}</a>`).join('');
+    return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Blood XR</title><style>body{margin:0;padding:48px;background:#14161a;color:#e8e9ec;font:600 28px system-ui}a{display:block;max-width:560px;margin:0 0 16px;padding:28px 32px;border-radius:12px;background:#23262d;color:#fff;text-decoration:none}a:hover{background:#b3121d}</style>${links}`;
+  }
+
+  async #file(path, req, res) {
+    const missing = () => void res.writeHead(404).end('Not found');
+    if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
+    const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
+    let body;
+    if (wasm && experiences(this.root).includes(wasm)) {
+      const build = await this.builder.current(wasm);
+      if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
+      res.setHeader('x-bxr-build', build.id);
+      body = build.bytes;
+    } else {
+      try {
+        let file = realpathSync(join(this.root, path));
+        if (statSync(file).isDirectory()) {
+          if (!path.endsWith('/')) return void res.writeHead(308, { location: `${path}/` }).end();
+          file = realpathSync(join(file, 'index.html'));
+        }
+        // Only what a page is made of: no Blood source, no keys, nothing without a known type.
+        if (!file.startsWith(this.root + sep) || !TYPES[extname(file)]) return missing();
+        body = readFileSync(file);
+        path = file;
+      } catch { return missing(); }
+      if (extname(path) === '.html') body = withLive(body.toString('utf8'));
+    }
+    res.writeHead(200, { 'content-type': TYPES[extname(path)] }).end(req.method === 'HEAD' ? undefined : body);
+  }
+
+  // ── Pages ──
+
+  #upgrade(req, socket, head) {
+    socket.on('error', () => socket.destroy());
+    const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+    if (!this.#hosts.has(req.headers.host)) return refuse('421 Misdirected Request');
+    if (req.url !== '/live/socket') return refuse('404 Not Found');
+    if (!this.#origin(req)) return refuse('403 Forbidden');
+    const device = this.#device(req);
+    if (!device) return refuse('401 Unauthorized');
+    if (this.#sockets.size >= MAX_PEERS) return refuse('503 Service Unavailable');
+    const ws = accept(req, socket, head);
+    if (!ws) return;
+    this.#sockets.add(ws);
+    const peer = { ws, device, name: this.#peerName(device.name), experience: null, mode: 'flat', build: null, waiting: new Map(), problems: [], connected: Date.now() };
+    const late = setTimeout(() => ws.close(1008), 10_000);
+    ws.on('message', (text) => {
+      let m;
+      try { m = JSON.parse(text); } catch { return ws.close(1007); }
+      if (!m || typeof m !== 'object') return ws.close(1007);
+      if (!peer.experience) {
+        if (m.type !== 'hello' || !experiences(this.root).includes(m.experience)) return ws.close(1008);
+        clearTimeout(late);
+        this.#joined(peer, m);
+      } else this.#heard(peer, m);
+    });
+    ws.on('close', () => {
+      clearTimeout(late);
+      this.#sockets.delete(ws);
+      for (const w of peer.waiting.values()) w.fail(new DeviceFault(`${peer.name} disconnected before it answered. It reconnects by itself; try again.`));
+      const at = this.peers.indexOf(peer);
+      if (at >= 0) { this.peers.splice(at, 1); this.emit('left', peer); }
+    });
+  }
+
+  #peerName(base) {
+    let name = base;
+    for (let n = 2; this.peers.some((p) => p.name === name); n++) name = `${base} (page ${n})`;
+    return name;
+  }
+
+  #joined(peer, m) {
+    peer.experience = m.experience;
+    peer.mode = mode(m.mode);
+    peer.build = clip(m.build, 40);
+    // A page that slept through its own disconnect comes back beside its old self: drop that one.
+    for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
+    peer.page = clip(m.page, 64);
+    this.peers.unshift(peer);
+    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening }));
+    this.emit('joined', peer);
+    // It may have missed a rebuild while it was away.
+    const good = this.builder.good.get(peer.experience);
+    if (good && peer.build && peer.build !== good.id) this.#push(peer, good.id).catch(() => {});
+  }
+
+  #heard(peer, m) {
+    if (m.type === 'result') {
+      const w = peer.waiting.get(m.id);
+      if (!w) return;
+      if (m.error !== undefined) w.fail(new DeviceFault(clip(m.error, 4000))); else w.done(m.value);
+    } else if (m.type === 'said') {
+      this.touch(peer);
+      const text = clip(m.text, 2000).trim();
+      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+    } else if (m.type === 'mode') {
+      peer.mode = mode(m.mode);
+      if (peer.mode !== 'flat') this.touch(peer);
+    } else if (m.type === 'problem') {
+      const problem = { kind: clip(m.kind, 20), text: clip(m.text, 4000), device: peer.name };
+      if (peer.problems.push(problem) > 50) peer.problems.shift();
+      this.emit('problem', problem);
+    }
+  }
+
+  touch(peer) {
+    const at = this.peers.indexOf(peer);
+    if (at > 0) { this.peers.splice(at, 1); this.peers.unshift(peer); }
+  }
+
+  #beat() {
+    for (const p of this.peers) { p.ws.beat(); p.ws.send('{"type":"beat"}'); }
+  }
+
+  /** Tells pages whether an agent is waiting to hear from the person. */
+  set hearing(on) {
+    if (this.listening === on) return;
+    this.listening = on;
+    for (const p of this.peers) p.ws.send(JSON.stringify({ type: 'listening', on }));
+  }
+  listening = false;
+
+  /** The pages `device` means: a name, "all", or nothing for the most recently active one. */
+  choose(device) {
+    if (this.peers.length === 0) throw new DeviceFault('No page is connected. Call live_status for the address and code to give the person.');
+    if (device === undefined || device === null || device === '') return [this.peers[0]];
+    if (device === 'all') return [...this.peers];
+    const wanted = String(device).toLowerCase();
+    const found = this.peers.find((p) => p.name.toLowerCase() === wanted);
+    if (!found) throw new DeviceFault(`No device called "${clip(device, 60)}" is connected. Connected: ${this.peers.map((p) => p.name).join(', ')}. "all" means every one.`);
+    return [found];
+  }
+
+  /** Asks one page to do something and resolves to its answer. */
+  ask(peer, method, params = {}, timeout = 15_000) {
+    const id = ++this.#serial;
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => { peer.waiting.delete(id); fail(new DeviceFault(`${peer.name} didn't answer in ${timeout / 1000} seconds. A page stops while the headset is off or its tab is hidden.`)); }, timeout);
+      const end = (then) => (v) => { clearTimeout(timer); peer.waiting.delete(id); then(v); };
+      peer.waiting.set(id, { done: end(done), fail: end(fail) });
+      if (!peer.ws.send(JSON.stringify({ type: 'ask', id, method, params }))) peer.waiting.get(id)?.fail(new DeviceFault(`${peer.name} is not connected.`));
+    });
+  }
+
+  // ── Building ──
+
+  /** Source the agent just wrote: its save should not also set off a build. */
+  wrote(name, path, text) { this.#written.set(`demos/${name}/${path}`, text); }
+
+  #saved(folder, path) {
+    const file = `${folder}/${path}`.split(sep).join('/');
+    if (this.#written.has(file)) {
+      try { if (readFileSync(join(this.root, file), 'utf8') === this.#written.get(file)) return; } catch { return; }
+      this.#written.delete(file);
+    }
+    const name = folder === 'demos' ? path.split(sep)[0] : null;
+    const running = new Set(this.peers.map((p) => p.experience).filter((e) => !name || e === name));
+    if (!file.endsWith('.blood')) {
+      for (const p of this.peers) if (running.has(p.experience) && name) p.ws.send(JSON.stringify({ type: 'note', text: `${path.split(sep).slice(1).join('/')} changed. Reload the page to see it.` }));
+      return;
+    }
+    for (const e of running) this.rebuild(e).then((r) => this.emit('built', e, r), () => {});
+  }
+
+  /** Compiles and sends the result to every page running it: `{ ok, ms, diagnostics?, devices }`. */
+  async rebuild(name) {
+    const built = await this.builder.build(name);
+    this.lastBuild = { experience: name, ok: built.ok, at: new Date().toISOString(), ...(built.ok ? {} : { diagnostics: built.diagnostics }) };
+    const pages = this.peers.filter((p) => p.experience === name);
+    if (!built.ok) {
+      for (const p of pages) p.ws.send(JSON.stringify({ type: 'build_failed', text: clip(built.diagnostics, 4000) }));
+      return { ...built, devices: [] };
+    }
+    const devices = await Promise.all(pages.map(async (p) => {
+      try { return { device: p.name, ...(await this.#push(p, built.id)) }; } catch (e) { return { device: p.name, ok: false, error: e.message }; }
+    }));
+    return { ...built, devices };
+  }
+
+  async #push(peer, id) {
+    if (peer.build === id) return { ok: true, note: 'Already running this code.' };
+    const before = this.#pushes.get(peer) ?? Promise.resolve();
+    const run = before.catch(() => {}).then(() => this.ask(peer, 'reload', { build: id, url: `/dist/${peer.experience}.wasm?build=${id}` }, 30_000));
+    this.#pushes.set(peer, run);
+    const result = await run;
+    if (result?.ok) peer.build = id;
+    return result;
+  }
+}
+
+const mode = (m) => (m === 'vr' || m === 'ar' ? m : 'flat');
+const clip = (v, n) => String(v ?? '').slice(0, n);
+
+/** Marks a page as served by the bridge. Published copies lack the mark, so they never look for one. */
+export function withLive(html) {
+  const tag = '<meta name="bxr-live">';
+  const at = /<meta charset[^>]*>|<head[^>]*>|<html[^>]*>|<!doctype[^>]*>/gi;
+  let end = 0;
+  for (const m of html.matchAll(at)) end = m.index + m[0].length;
+  return html.slice(0, end) + tag + html.slice(end);
+}

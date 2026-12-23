@@ -29,13 +29,23 @@ class App {
   /** What stopped the experience, if something did. */
   error = null;
   x = null;
+  /** The live-editing client, on a page the bridge in tools/live serves. */
+  live = null;
+  /** Where the running experience came from, and which build it is if its server says. */
+  url = null;
+  build = null;
   #options;
   #canvas;
   #loader = null;
   #textures = new Map();
+  /** Files the renderer and the sound hold, by kind and id, and those kept from before a swap. */
+  #held = new Map();
+  #kept = new Map();
   #prefix = '';
   #last = 0;
   #music = null;
+  #tune = '';
+  #tuneKept = false;
   #shown = true;
   #ticking = false;
   #opening = 0;
@@ -80,19 +90,67 @@ class App {
    */
   async open(url) {
     const turn = ++this.#opening;
-    const next = await Experience.load(fetch(url));
+    const wasm = fetch(url);
+    const next = await Experience.load(wasm);
+    const build = (await wasm).headers.get('x-bxr-build');
     if (turn !== this.#opening) {
       next.free();
       return;
     }
     this.#close();
+    this.#last = 0;
+    this.url = new URL(url, document.baseURI);
+    this.build = build;
+    this.#prefix = `bxr:${this.url.pathname}:`;
+    this.restoreSaved(next);
+    this.#adopt(next);
+    this.live?.opened();
+  }
+
+  #adopt(next) {
+    this.#loader?.dispose();
+    this.#textures.clear();
     this.x = next;
     this.error = null;
-    this.#last = 0;
-    this.#prefix = `bxr:${new URL(url, document.baseURI).pathname}:`;
-    this.#restoreSaved();
-    this.#loader = createLoader({ renderer: this.renderer, experience: next, audio: this.audio });
+    const experience = {
+      loaded: (kind, id, radius, triangles) => {
+        this.#held.set(`${kind} ${id}`, { url: next.loads.get(`${kind} ${id}`), radius, triangles });
+        next.loaded(kind, id, radius, triangles);
+      },
+    };
+    this.#loader = createLoader({ renderer: this.renderer, experience, audio: this.audio });
     this.#start();
+  }
+
+  /**
+   * Runs `next`, another build of the same experience, from the next frame on. Returns the one it
+   * replaces, still alive, so that it can be swapped back. Files that `next` asks for again and the
+   * same music carry on without a gap.
+   */
+  swap(next) {
+    const old = this.x;
+    next.input.set(old.input);
+    // The renderer holds the other one's meshes and materials, so send this one's.
+    next.meshRevs.length = 0;
+    next.meshRev = next.materialRev = -1;
+    // One that ran before won't ask for its files again, and its ids may have been reused since.
+    this.#kept = next.loads.size ? new Map() : this.#held;
+    this.#held = new Map();
+    this.#tuneKept = true;
+    this.#adopt(next);
+    for (const [key, url] of next.loads) this.#load(url, ...key.split(' ').map(Number));
+    return old;
+  }
+
+  #load(url, kind, id) {
+    const key = `${kind} ${id}`;
+    this.x.loads.set(key, url);
+    if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
+    const kept = this.#kept.get(key);
+    if (kept?.url === url) {
+      this.#held.set(key, kept);
+      this.x.loaded(kind, id, kept.radius, kept.triangles);
+    } else this.#loader.handle(url, kind, id);
   }
 
   #close() {
@@ -101,6 +159,9 @@ class App {
     this.#textures.clear();
     this.#music?.stop();
     this.#music = null;
+    this.#tune = '';
+    this.#held = new Map();
+    this.#kept = new Map();
     this.x?.free();
     this.x = null;
   }
@@ -122,10 +183,12 @@ class App {
       session.requestAnimationFrame(tick);
       const pose = frame.getViewerPose(xr.space);
       if (!pose || !this.x) return;
+      const started = performance.now();
       input.write(frame, pose, this.x.input);
       if (!this.#step(now)) return;
       quality.update(now, pose);
       renderer.drawXR(this.x, frame, pose);
+      this.live?.drawn(now, performance.now() - started);
     };
     session.requestAnimationFrame(tick);
     return xr;
@@ -180,8 +243,11 @@ class App {
     requestAnimationFrame(this.#flat);
     const { width, height } = this.#canvas;
     const dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
+    const started = performance.now();
     this.controls.write(this.x.input, width, height, dt);
-    if (this.#step(now)) this.renderer.drawFlat(this.x);
+    if (!this.#step(now)) return;
+    this.renderer.drawFlat(this.x);
+    this.live?.drawn(now, performance.now() - started);
   };
 
   /** Runs the experience for one frame and does what it asked for. False once it has failed. */
@@ -196,7 +262,12 @@ class App {
     try {
       x.frame();
     } catch (error) {
-      // A trap leaves the experience's state locked, so there is no next frame.
+      // A trap leaves the experience's state locked, so there is no next frame. Live editing can
+      // start it again, or wait in the headset for code that works.
+      if (this.live) {
+        if (!this.live.trapped(error)) this.error = error;
+        return false;
+      }
       this.error = error;
       this.xr?.end();
       if (this.#options.onError) this.#options.onError(error);
@@ -233,10 +304,7 @@ class App {
           break;
         case abi.EVENT_LOAD: {
           const url = x.text(a);
-          const kind = x.events[at + 2];
-          const id = x.events[at + 3];
-          if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
-          this.#loader.handle(url, kind, id);
+          this.#load(url, x.events[at + 2], x.events[at + 3]);
           break;
         }
         case abi.EVENT_SAVE:
@@ -267,6 +335,11 @@ class App {
   }
 
   async #playMusic(bpm, seed, volume) {
+    const tune = `${bpm} ${seed} ${volume}`;
+    const kept = this.#tuneKept && tune === this.#tune;
+    this.#tuneKept = false;
+    this.#tune = tune;
+    if (kept) return;
     this.#music?.stop();
     this.#music = null;
     if (!(bpm > 0)) return;
@@ -285,11 +358,12 @@ class App {
     } catch { /* see above */ }
   }
 
-  #restoreSaved() {
+  /** Hands an experience what it saved on earlier visits. */
+  restoreSaved(x) {
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key.startsWith(this.#prefix)) this.x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
+        if (key.startsWith(this.#prefix)) x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
       }
     } catch { /* see above */ }
   }
@@ -311,5 +385,7 @@ export async function run(canvas, wasmUrl, options = {}) {
     app.dispose();
     throw error;
   }
+  // The bridge in tools/live marks the pages it serves. A published page has no mark.
+  if (document.querySelector('meta[name="bxr-live"]')) (await import('./live/index.js')).start(app, canvas);
   return app;
 }

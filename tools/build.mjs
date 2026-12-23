@@ -1,11 +1,11 @@
 // Builds experiences to dist/<name>.wasm.
 //
 //   node tools/build.mjs [name ...]     every experience in demos/, or the ones named
+//     --publish         build for a website: smaller, and without live editing
 //     --jobs <n>        how many to build at once
-//     --no-wasm-opt     skip Binaryen's wasm-opt, which is used when it is installed
+//     --no-wasm-opt     publish without Binaryen's wasm-opt, which is used when it is installed
 //     --sizes           also show which packages the bytes come from
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { availableParallelism, homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -98,24 +98,27 @@ async function shrink(file) {
 
 /**
  * Builds one experience. Resolves to `{ ok, name, ms, diagnostics }`, and when it worked also
- * `{ out, id, bytes, gzip, shrunk }`. A failed build leaves the last good file in place.
+ * `{ out, bytes, gzip, shrunk }`. A failed build leaves the last good file in place.
  *
- * Options: `out`, `symbols` (keep function names, so a trap says where it happened) and `optimize`
- * (use wasm-opt if it is there).
+ * Options: `out`, `publish` (leave out live editing), `symbols` (keep function names, so a trap says
+ * where it happened) and `optimize` (use wasm-opt if it is there).
  */
-export async function build(name, { out = join(root, 'dist', `${name}.wasm`), symbols = false, optimize = !symbols } = {}) {
+export async function build(name, { out = join(root, 'dist', `${name}.wasm`), publish = false, symbols = false, optimize = publish && !symbols } = {}) {
   const started = performance.now();
   mkdirSync(join(out, '..'), { recursive: true });
   const fresh = `${out}.fresh`;
-  const args = ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', fresh];
-  const { ok, text } = await blood(args);
+  const names = symbols ? ['--symbols'] : [];
+  // publish.mjs compiles a copy of the source and waits for it, so it gets a process of its own.
+  const { ok, text } = publish
+    ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...names])
+    : await blood(['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
   const ms = () => Math.round(performance.now() - started);
-  if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text) };
+  // Under a compiler error, publish.mjs adds where in itself it stopped.
+  if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text.split(/\n(?:file|node):/)[0]) };
   const shrunk = optimize && (await shrink(fresh));
   const data = readFileSync(fresh);
   renameSync(fresh, out);
-  const id = createHash('sha256').update(data).digest('hex').slice(0, 12);
-  return { ok, name, ms: ms(), diagnostics: '', out, id, bytes: data.length, gzip: gzipSync(data, { level: 9 }).length, shrunk };
+  return { ok, name, ms: ms(), diagnostics: '', out, bytes: data.length, gzip: gzipSync(data, { level: 9 }).length, shrunk };
 }
 
 /** Builds several at once and calls `done` with each result as it arrives. */
@@ -186,8 +189,9 @@ async function main(args) {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--jobs') options.jobs = Number(args[++i]);
     else if (args[i] === '--no-wasm-opt') options.optimize = false;
+    else if (args[i] === '--publish') options.publish = true;
     else if (args[i] === '--sizes') detail = true;
-    else if (args[i].startsWith('-')) return `Unknown option ${args[i]}. Options: --jobs <n>, --no-wasm-opt, --sizes.`;
+    else if (args[i].startsWith('-')) return `Unknown option ${args[i]}. Options: --publish, --jobs <n>, --no-wasm-opt, --sizes.`;
     else names.push(args[i]);
   }
   if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
@@ -206,8 +210,8 @@ async function main(args) {
   if (detail) {
     for (const { name } of results.filter((r) => r.ok)) {
       const out = join(root, 'dist', `${name}.symbols.wasm`);
-      if (!(await build(name, { out, symbols: true })).ok) continue;
-      console.log(`\n${name}, code by package, before wasm-opt`);
+      if (!(await build(name, { ...options, out, symbols: true, optimize: false })).ok) continue;
+      console.log(`\n${name}, code by package${options.publish ? ', before wasm-opt' : ''}`);
       for (const [from, size] of sizes(readFileSync(out))) console.log(`  ${from.padEnd(14)}${kb(size).padStart(9)}`);
       rmSync(out);
     }

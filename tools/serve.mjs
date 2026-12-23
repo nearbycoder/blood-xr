@@ -1,7 +1,7 @@
 // Serves the repository to this computer: node tools/serve.mjs [port]
 // With --wifi, tools/live serves it to headsets on the same network over HTTPS.
-import { createReadStream, existsSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,19 +15,12 @@ const TYPES = {
   '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json',
 };
 
-/**
- * Starts a server that only this computer can reach. Resolves to `{ server, port }`; port 0 picks a
- * free one.
- *
- * `handle(req, res, path)` sees each request first and returns true once it has answered.
- * `page(html, path)` may change a page on its way out.
- */
-export function serve(port = 0, { handle, page } = {}) {
+/** Starts a server that only this computer can reach: `{ server, port }`. Port 0 picks a free one. */
+export function serve(port = 0) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     try {
       let path = normalize(decodeURIComponent(url.pathname));
-      if (handle?.(req, res, path)) return;
       // Hidden files, such as .git, are nobody's business.
       if (path.split(/[\\/]/).some((part) => part.startsWith('.'))) throw new Error('hidden');
       if ((await stat(join(root, path))).isDirectory()) {
@@ -41,12 +34,7 @@ export function serve(port = 0, { handle, page } = {}) {
       const file = join(root, path);
       const { size } = await stat(file);
       const type = TYPES[extname(path)] ?? 'application/octet-stream';
-      const head = { 'content-type': type, 'cache-control': 'no-store' };
-      if (page && extname(path) === '.html') {
-        res.writeHead(200, head).end(page(await readFile(file, 'utf8'), path));
-        return;
-      }
-      res.writeHead(200, { ...head, 'content-length': size });
+      res.writeHead(200, { 'content-type': type, 'content-length': size, 'cache-control': 'no-store' });
       if (req.method === 'HEAD') res.end();
       else createReadStream(file).on('error', () => res.destroy()).pipe(res);
     } catch {
@@ -60,22 +48,10 @@ export function serve(port = 0, { handle, page } = {}) {
   });
 }
 
-/** Hands over to the live tool, which can reach a headset. False if it isn't there. */
-export async function wifi(args) {
-  const live = new URL('./live/serve.mjs', import.meta.url);
-  if (!existsSync(live)) return false;
-  await (await import(live)).serveLive(args);
-  return true;
-}
-
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  if (args.includes('--wifi')) {
-    if (!(await wifi(args))) {
-      console.error('--wifi needs tools/live, which this copy of the repository does not have.');
-      process.exitCode = 1;
-    }
-  } else {
+  if (args.includes('--wifi')) await (await import('./live/serve.mjs')).serveLive(args);
+  else {
     try {
       const { port } = await serve(Number(args[0] ?? 8080));
       console.log(`http://localhost:${port}/demos/hello/`);

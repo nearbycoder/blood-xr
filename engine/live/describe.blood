@@ -1,0 +1,278 @@
+/// Reading a world, sized for a language model: groups and counts, never thousands of rows.
+namespace bxr.live
+
+const MAX_NAMED: u64 = 40
+const MAX_GROUPS: u64 = 24
+const MAX_LIST: u64 = 100
+
+fn mesh_label(w: bxr.World, id: bxr.MeshId) -> str {
+    let name = w.mesh_name(id)
+    if name.is_empty() { "mesh:${id.raw}" } else { name }
+}
+
+fn material_label(w: bxr.World, id: bxr.MaterialId) -> str {
+    let name = w.material_name(id)
+    if name.is_empty() { "material:${id.raw}" } else { name }
+}
+
+/// The colour a person sees: the material's own colour times the entity's tint.
+fn seen_colour(w: bxr.World, e: bxr.Entity) -> math.Vec3 {
+    let t = tint_of(w.color(e))
+    w.material_at(w.material_of(e)).color.mul(math.Vec3.new(t.x, t.y, t.z))
+}
+
+/// One entity in full.
+fn put_row(mut o: std.json.Writer, w: bxr.World, e: bxr.Entity) {
+    o.begin_object()
+    put_row_fields(mut o, w, e)
+    o.end_object()
+}
+
+fn put_row_fields(mut o: std.json.Writer, w: bxr.World, e: bxr.Entity) {
+    o.field_str("id", id_text(e))
+    let name = w.name(e)
+    if !name.is_empty() { o.field_str("name", name) }
+    put_vec3(mut o, "position", w.pos(e))
+    put_vec3(mut o, "rotation", degrees(w.rot(e)))
+    put_vec3(mut o, "scale", w.scale(e))
+    o.field_str("color", hex(seen_colour(w, e)))
+    let alpha = tint_of(w.color(e)).w
+    if alpha < 1.0 { put_field(mut o, "opacity", alpha) }
+    if w.param(e) != 0.0 { put_field(mut o, "param", w.param(e)) }
+    o.field_str("mesh", mesh_label(w, w.mesh_of(e)))
+    o.field_str("material", material_label(w, w.material_of(e)))
+    o.field_bool("shown", w.shown(e))
+    if w.parent_of(e) is .Some(p) {
+        o.field_str("parent", id_text(p))
+        put_vec3(mut o, "world_position", w.world_pos(e))
+    }
+}
+
+// ── describe ───────────────────────────────────────────────────────────────────────────────────
+
+struct Group { mesh: bxr.MeshId, material: bxr.MaterialId, count: u64, example: bxr.Entity, lo: math.Vec3, hi: math.Vec3 }
+
+fn Live.describe(l: Live, w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    only(v, "describe", [])?
+    let named: Vec<bxr.Entity> = []
+    let names: u64 = 0
+    let groups: Vec<Group> = []
+    let ungrouped: u64 = 0
+    let hidden: u64 = 0
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let used: Vec<u64> = Vec.filled(w.mesh_count(), 0)
+    let worn: Vec<u64> = Vec.filled(w.material_count(), 0)
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let at = w.world_pos(e)
+        let mesh = w.mesh_of(e)
+        let material = w.material_of(e)
+        used[mesh.raw.to_u64()] = used[mesh.raw.to_u64()] + 1
+        worn[material.raw.to_u64()] = worn[material.raw.to_u64()] + 1
+        if w.shown(e) { lo = lo.min(at); hi = hi.max(at) } else { hidden += 1 }
+        if !w.name(e).is_empty() {
+            names += 1
+            if named.len() < MAX_NAMED { named.push(e) }
+            continue
+        }
+        let found = false
+        for g in mut groups {
+            if g.mesh == mesh && g.material == material {
+                g.count += 1
+                g.lo = g.lo.min(at)
+                g.hi = g.hi.max(at)
+                found = true
+                break
+            }
+        }
+        if found { continue }
+        if groups.len() < MAX_GROUPS { groups.push(Group { mesh, material, count: 1, example: e, lo: at, hi: at }) } else { ungrouped += 1 }
+    }
+
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.field_str("units", "metres and degrees; +x right, +y up, -z forward")
+    o.field_u64("entities", w.count())
+    if hidden > 0 { o.field_u64("hidden", hidden) }
+    if lo.x <= hi.x { put_vec3(mut o, "from", lo); put_vec3(mut o, "to", hi) }
+    o.key("named")
+    o.begin_array()
+    for e in named {
+        o.begin_object()
+        o.field_str("id", id_text(e))
+        o.field_str("name", w.name(e))
+        put_vec3(mut o, "position", w.world_pos(e))
+        o.field_str("mesh", mesh_label(w, w.mesh_of(e)))
+        o.field_str("material", material_label(w, w.material_of(e)))
+        if !w.shown(e) { o.field_bool("shown", false) }
+        o.end_object()
+    }
+    o.end_array()
+    if names > named.len() { o.field_u64("more_named", names - named.len()) }
+    o.key("unnamed")
+    o.begin_array()
+    for g in groups {
+        o.begin_object()
+        o.field_u64("count", g.count)
+        o.field_str("mesh", mesh_label(w, g.mesh))
+        o.field_str("material", material_label(w, g.material))
+        o.field_str("first", id_text(g.example))
+        if g.count == 1 { put_vec3(mut o, "position", g.lo) } else { put_vec3(mut o, "from", g.lo); put_vec3(mut o, "to", g.hi) }
+        o.end_object()
+    }
+    o.end_array()
+    if ungrouped > 0 { o.field_u64("more_unnamed", ungrouped) }
+    o.key("meshes")
+    o.begin_array()
+    for i in 0..std.num.min(w.mesh_count(), 64) {
+        let id = bxr.MeshId { raw: i.to_u32() }
+        o.begin_object()
+        o.field_str("mesh", mesh_label(w, id))
+        let (lo, hi) = w.mesh_bounds(id)
+        if lo == hi { o.field_str("note", "empty, or still loading") } else { put_vec3(mut o, "size", hi.sub(lo)) }
+        o.field_u64("used_by", used[i])
+        o.end_object()
+    }
+    o.end_array()
+    if w.mesh_count() > 64 { o.field_u64("more_meshes", w.mesh_count() - 64) }
+    o.key("materials")
+    o.begin_array()
+    for i in 0..w.material_count() {
+        o.begin_object()
+        put_material(mut o, w, bxr.MaterialId { raw: i.to_u32() })
+        o.field_u64("used_by", worn[i])
+        o.end_object()
+    }
+    o.end_array()
+    o.key("env")
+    put_env(mut o, w.env)
+    o.key("tools")
+    put_tool_names(mut o, l.tools)
+    o.field_u64("undo_left", l.undo.len())
+    o.end_object()
+    o.finish()
+}
+
+fn put_material(mut o: std.json.Writer, w: bxr.World, id: bxr.MaterialId) {
+    let m = w.material_at(id)
+    o.field_str("material", material_label(w, id))
+    o.field_str("shade", shade_name(m.shade))
+    o.field_str("color", hex(m.color))
+    put_field(mut o, "roughness", m.roughness)
+    if m.metallic != 0.0 { put_field(mut o, "metallic", m.metallic) }
+    if m.opacity != 1.0 { put_field(mut o, "opacity", m.opacity) }
+    if m.emissive != math.Vec3.ZERO { put_vec3(mut o, "emissive", m.emissive) }
+    if m.texture != 0 { o.field_u64("texture", m.texture.to_u64()) }
+}
+
+fn shade_name(s: u32) -> str {
+    if s == bxr.abi.SHADE_UNLIT { return "unlit" }
+    if s == bxr.abi.SHADE_LIT { return "lit" }
+    if s == bxr.abi.SHADE_GLOW { return "glow" }
+    if s == bxr.abi.SHADE_TEXT { return "text" }
+    if s == bxr.abi.SHADE_GRID { return "grid" }
+    "shade:$s"
+}
+
+fn put_env(mut o: std.json.Writer, e: bxr.Env) {
+    o.begin_object()
+    put_vec3(mut o, "sun_direction", e.sun_dir)
+    put_vec3(mut o, "sun_color", e.sun_color)
+    put_field(mut o, "exposure", e.exposure)
+    put_field(mut o, "fog_start", e.fog_start)
+    put_field(mut o, "fog_end", e.fog_end)
+    put_vec3(mut o, "sky_top", e.sky_top)
+    put_vec3(mut o, "sky_horizon", e.sky_horizon)
+    put_vec3(mut o, "sky_ground", e.sky_ground)
+    o.end_object()
+}
+
+// ── list and get ───────────────────────────────────────────────────────────────────────────────
+
+struct Row { e: bxr.Entity, away: f32 }
+
+fn Live.list(l: Live, w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    only(v, "list", ["name", "near", "within", "mesh", "material", "shown", "limit", "offset"])?
+    let part = match v.get_view("name") { .Some(n) => std.text.ascii_lower_str(words(n, "name")?), .None => "" }
+    let near: Option<math.Vec3> = .None
+    if v.get_view("near") is .Some(n) {
+        near = if n.is_str() { .Some(w.world_pos(l.resolve(w, n)?)) } else { .Some(vec3(n, "near")?) }
+    }
+    let within = match v.get_view("within") {
+        .Some(n) => {
+            if near is .None { fail Fault { text: "\"within\" is a distance from \"near\"; give both." } }
+            number_in(n, "within", 0.0, 100000.0)?
+        }
+        .None => std.f32.INFINITY
+    }
+    let mesh: Option<bxr.MeshId> = .None
+    if v.get_view("mesh") is .Some(m) { mesh = .Some(find_mesh(w, m)?) }
+    let material: Option<bxr.MaterialId> = .None
+    if v.get_view("material") is .Some(m) { material = .Some(find_material(w, m)?) }
+    let shown: Option<bool> = .None
+    if v.get_view("shown") is .Some(s) { shown = .Some(flag(s, "shown")?) }
+    let limit = whole(v, "limit", 20)?
+    if limit == 0 || limit > MAX_LIST { fail Fault { text: "\"limit\" goes from 1 to $MAX_LIST." } }
+    let offset = whole(v, "offset", 0)?
+
+    let rows: Vec<Row> = []
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        if !part.is_empty() && !std.text.ascii_lower_str(w.name(e)).contains(part) { continue }
+        if mesh is .Some(m) { if w.mesh_of(e) != m { continue } }
+        if material is .Some(m) { if w.material_of(e) != m { continue } }
+        if shown is .Some(s) { if w.shown(e) != s { continue } }
+        let away: f32 = match near { .Some(p) => w.world_pos(e).distance(p), .None => 0.0 }
+        if away > within { continue }
+        rows.push(Row { e, away })
+    }
+    if near is .Some(_) { rows.sort_by { a, b => if a.away < b.away { .Less } else if a.away > b.away { .Greater } else { .Equal } } }
+
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.field_u64("matching", rows.len())
+    o.key("entities")
+    o.begin_array()
+    let end = if offset >= rows.len() { offset } else { std.num.min(offset + limit, rows.len()) }
+    for i in offset..end {
+        o.begin_object()
+        put_row_fields(mut o, w, rows[i].e)
+        if near is .Some(_) { put_field(mut o, "distance", rows[i].away) }
+        o.end_object()
+    }
+    o.end_array()
+    if end < rows.len() { o.field_u64("next_offset", end) }
+    o.end_object()
+    o.finish()
+}
+
+fn whole(v: std.json.Value, key: str, default: u64) -> u64 fails { Fault } {
+    match v.get_view(key) {
+        .Some(n) => n.as_u64() ?? fail Fault { text: "\"$key\" is a whole number, 0 or more." }
+        .None => default
+    }
+}
+
+fn Live.get(l: Live, w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    only(v, "get", ["entity", "entities"])?
+    rows_reply(w, l.targets(w, v)?, "")
+}
+
+/// `ok` and the entities as they are now. Past twenty, only their ids.
+fn rows_reply(w: bxr.World, targets: [bxr.Entity], note: str) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.key("entities")
+    o.begin_array()
+    for i in 0..targets.len() {
+        if i < 20 { put_row(mut o, w, targets[i]) } else { o.str(id_text(targets[i])) }
+    }
+    o.end_array()
+    if !note.is_empty() { o.field_str("note", note) }
+    o.end_object()
+    o.finish()
+}
