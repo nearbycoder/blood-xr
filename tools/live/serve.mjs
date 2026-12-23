@@ -51,6 +51,7 @@ export async function serveLive(argv) {
   invite();
   bridge.on('paired', (name) => say(`${name} is paired. It won't need a code again.`));
   bridge.on('joined', (p) => say(`${p.name} opened ${p.experience}.`));
+  bridge.on('opened', (p) => say(`${p.name} went on to ${p.world ? `"${p.world.name}", a world of their own` : p.experience}.`));
   bridge.on('left', (p) => say(`${p.name} disconnected.`));
   bridge.on('address', () => { say('This computer has a new address.'); invite(); });
   bridge.on('problem', (p) => { if (p.kind !== 'warn') say(`${p.device}: ${p.text}`); });

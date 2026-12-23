@@ -8,8 +8,9 @@
 //   - what a visitor downloads first can't be changed at all. It can say how it stands (`bxr_snapshot`),
 //     which only reads, so that the build that can be changed takes over without a jump
 //   - that second build is beside each world and answers to nothing an agent uses
-//   - the scripts that send it anything (host/edit) have no ear for the network, another window, another
-//     site or the page's address, never run text as code, and no other script calls it
+//   - the scripts that send it anything (host/edit), and those that keep somebody's own worlds
+//     (host/worlds), have no ear for the network, another window, another site or the page's address, and
+//     never run text as code. No other script calls the first
 //
 // docs/CHANGING.md says why this is enough. The site has to work both at the top of its own domain and in
 // a folder of github.io, so whatever it loads is named by a relative path. The few places that need a
@@ -83,8 +84,9 @@ const OUTSIDE = [
 export function checkScript(path, source) {
   const code = source.replace(/\/\*[^]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
   if (path.startsWith('host/live/')) return ['belongs to live editing, which stays on a developer\'s computer'];
-  if (path.startsWith('host/edit/')) return OUTSIDE.filter(([pattern]) => pattern.test(code)).map(([, what]) => `${what}, and what it hears could change the world`);
-  const problems = [];
+  const hears = /^host\/(?:edit|worlds)\//.test(path) ? OUTSIDE.filter(([pattern]) => pattern.test(code)).map(([, what]) => `${what}, and what it hears could change the world`) : [];
+  if (path.startsWith('host/edit/')) return hears;
+  const problems = [...hears];
   if (path !== 'host/core.js' && /\bbxr_(?:command|edit|resume)\b|\.command\s*\(/.test(code)) problems.push('sends changes to a world, which only host/edit may');
   if (path !== 'host/run.js' && /['"`][^'"`]*\bedit\/(?:index|reload)\.js['"`]/.test(code)) problems.push('imports host/edit, which only host/run.js may');
   return problems;

@@ -48,6 +48,8 @@ test('the check notices a script that would let somebody else change a world', (
     'box.innerHTML = name', 'import(where)', 'import(`./${name}.js`)',
   ]) assert.ok(edit(code) > 0, code);
   assert.equal(edit("import('./bar.js'); // no WebSocket here\n/* eval */ box.textContent = name; fetch('https://x');"), 0);
+  assert.equal(checkScript('host/worlds/index.js', 'const q = location.hash').length, 1);
+  assert.equal(checkScript('host/worlds/index.js', "x.command('{}')").length, 1);
   assert.equal(checkScript('host/live/client.js', '').length, 1);
   assert.equal(checkScript('host/menu.js', "x.command('{}')").length, 1);
   assert.equal(checkScript('host/menu.js', "import('./edit/index.js')").length, 1);

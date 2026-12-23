@@ -488,6 +488,6 @@ function besides(more, text) {
 const DOING = {
   world_describe: 'Looking around', world_list: 'Looking around', world_get: 'Looking closely', world_pointing: 'Looking where you point', world_screenshot: 'Looking at the picture',
   world_edit: 'Changing the world', world_undo: 'Undoing', experience_tools: 'Looking around', experience_call: 'Using the experience', source_read: 'Reading the code', source_write: 'Changing the code',
-  rebuild: 'Building', agent_settings: 'Changing its settings', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
+  rebuild: 'Building', worlds: 'Seeing to the worlds', agent_settings: 'Changing its settings', frame_stats: 'Measuring', live_status: 'Checking the connection', command: 'Running a command', execute: 'Running a command', Bash: 'Running a command', bash: 'Running a command', file: 'Changing a file', edit: 'Changing a file', read: 'Reading', Read: 'Reading', search: 'Searching',
 };
 const doingWords = (name) => DOING[name] ?? 'Working';

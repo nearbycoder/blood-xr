@@ -107,7 +107,7 @@ A page from `tools/dev.mjs` has one build that can do all this already.
 Only the person's own hands, and what their own browser stored.
 
 - **The first build has no way in.** It exports `bxr_snapshot`, which only reads. `bxr_command`, `bxr_edit` and `bxr_resume` are not in the file.
-- **The second build is code too, but only `host/edit` sends it anything.** Those scripts listen to presses on their own buttons and keys, and read one entry of `localStorage`. They have no ear for the network, messages from other windows, or the page's address, so a link can't carry a change.
+- **The second build is code too, but only `host/edit` sends it anything.** Those scripts listen to presses on their own buttons and keys, and read one entry of `localStorage`. They have no ear for the network, messages from other windows, or the page's address, so a link can't carry a change. `host/worlds` keeps [worlds of people's own](WORLDS.md) under the same rule. A link can name one of those, and it opens only if this browser already has it.
 - **Another site can't get in.** One that shows a world in a frame has a different origin, so it can't touch the page or its storage. At most it could trick somebody into pressing a button, and that changes only their own copy.
 - **Scripts on the same page can,** through `app.edit` or through storage. They could already do anything the page can, so this gives them nothing.
 - **Stored text is data.** The worst it can do is move and colour things in one person's own copy.

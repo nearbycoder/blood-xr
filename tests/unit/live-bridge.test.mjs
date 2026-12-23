@@ -141,7 +141,9 @@ test('a socket that breaks the rules is closed with the reason', async (t) => {
     [1007, [frame('not json')]],
     [1007, [frame(Buffer.from([0xff, 0xfe]))]],
     [1008, [frame('{"type":"said","text":"hi"}')]],
+    [1008, [frame('{"type":"opened","experience":"hello"}')]],
     [1008, [frame('{"type":"hello","experience":"../engine"}')]],
+    [1008, [frame(hello), frame('{"type":"opened","experience":"../engine"}')]],
     // Claims 9 MB; refused before any of it arrives.
     [1009, [Buffer.from([0x81, 0xff, 0, 0, 0, 0, 0, 0x90, 0, 0, 1, 2, 3, 4])]],
   ];
@@ -159,6 +161,24 @@ test('a socket that breaks the rules is closed with the reason', async (t) => {
   socket.write(frame(hello.slice(9), { op: 0 }));
   assert.equal((await joined).experience, 'hello');
   socket.destroy();
+});
+
+test('a page that goes on to a world of the person\'s own stays the same page', async (t) => {
+  const { bridge, cookie, host } = await start(t);
+  const { socket } = await ask(bridge, '/live/socket', upgrade(`http://${host}`, { cookie }));
+  t.after(() => socket.destroy());
+  const once = (what) => new Promise((done) => bridge.once(what, done));
+  let left = 0;
+  bridge.on('left', () => { left++; });
+  const joined = once('joined');
+  socket.write(frame(hello));
+  const peer = await joined;
+  assert.equal(peer.world, null);
+  const opened = once('opened');
+  socket.write(frame(JSON.stringify({ type: 'opened', experience: 'hello', build: '', world: { id: 'a'.repeat(90), name: 'n'.repeat(90), about: 7, more: 'x' } })));
+  assert.equal(await opened, peer);
+  assert.deepEqual([peer.world.id.length, peer.world.name.length, Object.keys(peer.world)], [40, 60, ['id', 'name', 'about']]);
+  assert.deepEqual([bridge.peers.length, left], [1, 0]);
 });
 
 test('devices are chosen by name, all at once, or the last one used', async (t) => {

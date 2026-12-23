@@ -35,7 +35,7 @@ const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src '
 
 export class DeviceFault extends Error {}
 
-/** Events: `joined`, `left`, `said`, `agent`, `problem`, `paired`, `address`, `built`. */
+/** Events: `joined`, `left`, `opened` (a page has gone on to another world), `said`, `agent`, `problem`, `paired`, `address`, `built`. */
 export class Bridge extends EventEmitter {
   static async start(options = {}) {
     const bridge = new Bridge(options);
@@ -276,7 +276,7 @@ export class Bridge extends EventEmitter {
     const ws = accept(req, socket, head);
     if (!ws) return;
     this.#sockets.add(ws);
-    const peer = { ws, device, name: this.#peerName(device.name), experience: null, mode: 'flat', build: null, waiting: new Map(), problems: [], connected: Date.now() };
+    const peer = { ws, device, name: this.#peerName(device.name), experience: null, world: null, mode: 'flat', build: null, waiting: new Map(), problems: [], connected: Date.now() };
     const late = setTimeout(() => ws.close(1008), 10_000);
     ws.on('message', (text) => {
       let m;
@@ -304,16 +304,26 @@ export class Bridge extends EventEmitter {
   }
 
   #joined(peer, m) {
-    peer.experience = m.experience;
+    this.#runs(peer, m);
     peer.mode = mode(m.mode);
-    peer.build = clip(m.build, 40);
     // A page that slept through its own disconnect comes back beside its old self: drop that one.
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
     peer.page = clip(m.page, 64);
     this.peers.unshift(peer);
     peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening }));
     this.emit('joined', peer);
-    // It may have missed a rebuild while it was away.
+    this.#catchUp(peer);
+  }
+
+  /** What a page says it runs. `world` is the person's own world, if it is one of those. */
+  #runs(peer, { experience, build, world }) {
+    peer.experience = experience;
+    peer.build = clip(build, 40);
+    peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300) } : null;
+  }
+
+  /** It may have missed a rebuild while it was away, or elsewhere. */
+  #catchUp(peer) {
     const good = this.builder.good.get(peer.experience);
     if (good && peer.build && peer.build !== good.id) this.#push(peer, good.id).catch(() => {});
   }
@@ -327,6 +337,12 @@ export class Bridge extends EventEmitter {
       this.touch(peer);
       const text = clip(m.text, 2000).trim();
       if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+    } else if (m.type === 'opened') {
+      if (!experiences(this.root).includes(m.experience)) return peer.ws.close(1008);
+      const before = `${peer.experience} ${peer.world?.id}`;
+      this.#runs(peer, m);
+      if (before !== `${peer.experience} ${peer.world?.id}`) this.emit('opened', peer);
+      this.#catchUp(peer);
     } else if (m.type === 'agent') {
       this.emit('agent', m, peer);
     } else if (m.type === 'mode') {

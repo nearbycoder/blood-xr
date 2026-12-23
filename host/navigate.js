@@ -9,12 +9,28 @@ const loaded = globalThis.location ? withoutHash(location) : '';
 /** Marks history entries made here, so that a site's own are left alone. */
 const MARK = 'bloodXR';
 
+/** Where worlds are kept, on a site laid out as this repository is. */
+const WORLDS = new URL('../demos/', import.meta.url).href;
+export const worldsAt = WORLDS;
+
 let riding = null; // the app whose session is carrying the person from page to page
+let staying = null; // the app that opens worlds in place on this page, headset or not
 let heading = null; // where to, while it loads
 
 function withoutHash(url) {
   return url.href.slice(0, url.href.length - url.hash.length);
 }
+
+const isWorld = (href) => href.startsWith(WORLDS) && href.indexOf('/', WORLDS.length) > 0;
+
+/** Whether this page is one of the site's own worlds and nothing else, so that another may take its place. */
+export const onWorldPage = () => globalThis.self === globalThis.top && isWorld(location.href);
+
+/** The folder of the world an app runs, or null when it isn't one of the site's own. */
+export const startOf = (app) => (app.base && isWorld(app.base) ? app.base.slice(WORLDS.length).split('/')[0] : null);
+
+/** The id of the person's own world that an address asks for, or null. It means nothing in another browser. */
+export const ownWorldIn = (url) => /^#world=([a-z0-9]{12})$/.exec(url?.hash ?? '')?.[1] ?? null;
 
 /** The experience on a page: `{ src, base, title, icon }`, or null if it has none. */
 export function findExperience(html, url) {
@@ -38,13 +54,13 @@ async function look(url) {
 }
 
 /** Swaps in what is at `url`. Resolves to null if there is nothing to swap in, or false if overtaken. */
-async function swap(app, url) {
+async function swap(app, url, anyway = false) {
   const found = await look(url);
   // Another link was followed, or back was pressed, while this one was looked at.
   if (heading !== url.href) return false;
-  if (!found || !app.xr) return null;
-  if (!(await app.open(found.src, { base: found.base }))) return false;
-  return found;
+  if (!found || !(app.xr || anyway)) return null;
+  if (!(await app.open(found.src, { base: found.base, world: ownWorldIn(found.page) }))) return false;
+  return app.world ? { ...found, title: app.world.name } : found;
 }
 
 /** Gives the tab the new page's name and icon. Call it before the address changes: links are relative to that. */
@@ -94,31 +110,68 @@ export async function follow(app, url) {
       return;
     }
     if (!found.page) return;
-    if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: true }, '');
-    relabel(found);
-    history.pushState({ [MARK]: true }, '', found.page);
+    arrive(found);
     landLater(app);
   } finally {
     if (heading === url.href) heading = null;
   }
 }
 
+function arrive(found) {
+  if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: true }, '');
+  relabel(found);
+  history.pushState({ [MARK]: true }, '', found.page);
+}
+
+/**
+ * Opens a world of this site in place of the one that runs, in a headset and on a page alike, so that
+ * whoever asked is still there afterwards. Rejects, with the old world still running, if it can't be. A
+ * page with more on it than one world is left like any other when there is no headset.
+ */
+export async function settle(app, url) {
+  if (!app.xr && !onWorldPage()) {
+    location.assign(url);
+    return;
+  }
+  heading = url.href;
+  try {
+    const found = await swap(app, url, true);
+    if (!found && found !== false) throw new Error('That world could not be opened. Check the connection.');
+    if (!found) return;
+    arrive(found);
+    staying = app;
+    if (app.xr) landLater(app);
+  } finally {
+    if (heading === url.href) heading = null;
+  }
+}
+
+/** What runs here has another address or name from now on. */
+export function nowAt(url, title) {
+  if (new URL('.', location.href).href !== new URL('.', url).href) return;
+  document.title = title;
+  history.replaceState(history.state, '', url.hash);
+}
+
 /** Back and forward between pages reached in a headset. */
 async function moved({ state }) {
   if (!state?.[MARK]) return;
-  const app = riding;
-  if (!app?.xr) {
+  const app = riding ?? staying;
+  if (!app?.xr && !staying) {
     if (withoutHash(location) !== loaded) location.reload();
     return;
   }
   const url = new URL(location.href);
   heading = url.href;
-  const found = await swap(app, url).catch(() => null);
+  const found = await swap(app, url, app === staying).catch(() => null);
   if (heading !== url.href) return;
   heading = null;
   if (found) relabel(found);
-  // Its page is the right one now, even if its experience couldn't be opened.
-  else if (found === null) await app.leave();
+  else if (found === null) {
+    // Its page is the right one now, even if its experience couldn't be opened.
+    if (app.xr) await app.leave();
+    else location.reload();
+  }
 }
 
 globalThis.addEventListener?.('popstate', moved);

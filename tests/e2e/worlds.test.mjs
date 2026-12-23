@@ -1,0 +1,266 @@
+// Worlds of somebody's own: begun, built, saved, left, found again and gone back to.
+import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import test, { after, before } from 'node:test';
+import { build } from '../../tools/build.mjs';
+import { open } from './browser.mjs';
+import { person } from './live-panel-kit.mjs';
+
+const KINDS = ['wasm', 'edit.wasm'];
+const WORLDS = ['hello', 'blank'];
+const mine = `dist/worlds-${process.pid}`;
+const at = (name, kind) => `${mine}/${name}.${kind}`;
+after(() => rmSync(mine, { recursive: true, force: true }));
+
+before(async () => {
+  mkdirSync('dist/shots', { recursive: true });
+  const all = await Promise.all(WORLDS.flatMap((name) => KINDS.map((kind) => build(name, { publish: true, edit: kind === 'edit.wasm', out: at(name, kind), optimize: false }))));
+  for (const { ok, diagnostics } of all) assert.ok(ok, diagnostics);
+});
+
+const running = (page) => page.waitForFunction(() => {
+  const app = document.querySelector('blood-xr')?.app;
+  if (!(app?.frames > 20) || app.renderer.stats.compiling) return false;
+  window.app = app;
+  return true;
+});
+
+/** Opens hello as visitors get it, in a browser that keeps nothing yet. */
+async function visit(t, { headset = false, script, at: path = '/demos/hello/' } = {}) {
+  const { page, errors, close } = await open('/assets/icon.svg', { headset });
+  t.after(close);
+  page.setDefaultTimeout(15_000);
+  for (const name of WORLDS) for (const kind of KINDS) {
+    await page.route(`**/dist/${name}.${kind}`, (route) => route.fulfill({ body: readFileSync(at(name, kind)), contentType: 'application/wasm' }));
+  }
+  if (headset) await page.addInitScript(person);
+  if (script) await page.addInitScript(script);
+  errors.length = 0;
+  await page.goto(new URL(path, page.url()).href);
+  await running(page);
+  const again = async () => { await page.reload(); await running(page); };
+  const go = async (to) => { await page.goto(new URL(to, page.url()).href); await running(page); };
+  return { page, errors, again, go, shot: (name) => page.screenshot({ path: `dist/shots/worlds-${name}.png` }) };
+}
+
+const box = (page) => page.locator('blood-xr dialog');
+const press = (page, name) => page.locator('blood-xr').getByRole('button', { name, exact: true }).click();
+const here = (page) => page.evaluate(() => ({ name: app.world?.name ?? null, path: location.pathname, title: document.title, changes: app.changes, wasm: app.url.pathname }));
+const build3 = (page) => page.evaluate(async () => {
+  await app.edit(true);
+  for (const [what, arg] of [['add', 'sphere'], ['color', '#b3121d'], ['add', 'box'], ['sky', ''], ['fog', '0.67']]) { app.x.edit({ do: what, arg }); await new Promise(requestAnimationFrame); }
+  await app.edit(false);
+});
+const settle = (page) => page.waitForTimeout(1300);
+
+test('by hand on a page: a new world, built, saved, left and opened again', { timeout: 60_000 }, async (t) => {
+  const { page, errors, again, go, shot } = await visit(t);
+  assert.equal((await here(page)).name, null);
+  await press(page, 'Your worlds');
+  await box(page).locator('.said', { hasText: 'None yet' }).waitFor();
+  await shot('none');
+  const session = await page.evaluate(() => { window.first = app; return performance.timeOrigin; });
+  await press(page, 'New world');
+  await page.waitForFunction(() => first.world && first.frames > 40 && location.pathname === '/demos/blank/');
+  assert.deepEqual(await here(page), { name: 'New world', path: '/demos/blank/', title: 'New world', changes: 0, wasm: '/dist/blank.wasm' });
+  assert.equal(await page.evaluate(() => performance.timeOrigin), session, 'the page was not loaded again');
+  await shot('blank');
+  await build3(page);
+  await settle(page);
+  const count = (await here(page)).changes;
+  assert.equal(count, 3);
+
+  await press(page, 'Your worlds');
+  await box(page).locator('input').fill('Harbour');
+  await press(page, 'Save');
+  await box(page).locator('li b', { hasText: 'Harbour' }).waitFor();
+  assert.equal(await box(page).locator('li').count(), 1, 'it only had no name yet');
+  assert.match(await box(page).locator('li .picture').getAttribute('style'), /data:image\/webp/);
+  await shot('list');
+  await press(page, 'Close');
+
+  // It is where its address says, and one browser button away.
+  await again();
+  assert.deepEqual([(await here(page)).name, (await here(page)).changes], ['Harbour', count]);
+  await shot('harbour');
+  await page.goBack();
+  await page.waitForFunction(() => location.pathname === '/demos/hello/' && document.querySelector('blood-xr')?.app?.frames > 20);
+  await running(page);
+  assert.equal((await here(page)).changes, 0, 'hello itself is as it was');
+  await press(page, 'Your worlds');
+  await box(page).locator('li button').first().click();
+  await page.waitForFunction(() => app.world?.name === 'Harbour' && app.changes === 3);
+  // The blank world itself is still blank.
+  await go('/demos/blank/');
+  assert.deepEqual([(await here(page)).name, (await here(page)).changes], [null, 0]);
+  assert.deepEqual(errors, []);
+});
+
+test('any world can be kept as one of theirs, with what it saves for itself, and another name makes a copy', { timeout: 60_000 }, async (t) => {
+  const { page, errors, again } = await visit(t);
+  await build3(page);
+  await settle(page);
+  const stood = await page.evaluate(async () => {
+    localStorage.setItem('bxr:/dist/hello.wasm:score', '12');
+    app.x.command(JSON.stringify({ op: 'stand', head: Array.from(app.x.input.subarray(0, 0)).concat([0, 1.6, 0, 0, 0, 0, 1]), at: [3, 0, 2], turn: 90 }));
+    await new Promise((r) => setTimeout(r, 100));
+    await (await app.worlds()).save({ name: 'Mine', about: 'A ring' });
+    app.world.keep('score', '13');
+    return app.world.world.stand;
+  });
+  assert.deepEqual([stood.at.map(Math.round), stood.turn], [[3, 0, 2], 90]);
+  assert.equal(await page.evaluate(() => localStorage.getItem('bxr:/dist/hello.wasm:score')), '12', 'hello keeps its own');
+  await settle(page);
+  await again();
+  const now = await page.evaluate(() => ({ saves: app.saves(), head: Array.from(app.x.input.slice(8, 15)), changes: app.changes, stand: app.world.world.stand }));
+  assert.deepEqual([now.saves, now.changes], [{ score: '13' }, 3]);
+  const stands = await page.evaluate(async () => (await app.editor()).stands());
+  assert.deepEqual([stands.at.map(Math.round), stands.turn], [[3, 0, 2], 90]);
+
+  await page.evaluate(async () => { await (await app.worlds()).save({ name: 'Mine, again' }); });
+  await build3(page);
+  await settle(page);
+  assert.equal((await here(page)).changes, 5);
+  await page.evaluate(async () => (await app.worlds()).open('mine'));
+  await page.waitForFunction(() => app.world.name === 'Mine' && app.changes === 3);
+  assert.deepEqual(errors, []);
+});
+
+test('a world nobody has here says so, and the page still opens', { timeout: 60_000 }, async (t) => {
+  const { page } = await visit(t, { at: '/demos/blank/#world=abcdefabcdef' });
+  assert.deepEqual([(await here(page)).name, (await here(page)).wasm], [null, '/dist/blank.wasm']);
+  await page.locator('blood-xr [part=edit]').getByText('isn\'t kept in this browser').waitFor();
+});
+
+test('in the headset the session goes on from world to world', { timeout: 60_000 }, async (t) => {
+  const { page, errors, shot } = await visit(t, { headset: true });
+  await page.locator('blood-xr .enter[data-mode=vr]').click();
+  await page.waitForFunction(() => app.xr && app.frames > 60);
+  const took = await page.evaluate(async () => {
+    window.session = app.session;
+    const worlds = await app.worlds();
+    const from = performance.now();
+    await worlds.make({ name: 'Lighthouse' });
+    const frames = app.frames;
+    while (app.frames === frames) await new Promise((r) => setTimeout(r, 1));
+    return performance.now() - from;
+  });
+  t.diagnostic(`a new world is there after ${Math.round(took)} ms`);
+  assert.ok(await page.evaluate(() => app.session === session && app.world.name === 'Lighthouse'));
+  await build3(page);
+  await page.evaluate(async () => {
+    headset.position.set(0.4, 1.7, -0.3);
+    await new Promise((r) => setTimeout(r, 300));
+    await (await app.worlds()).save();
+    await (await app.worlds()).make({ start: 'hello' });
+  });
+  assert.equal((await here(page)).wasm, '/dist/hello.wasm');
+  await page.evaluate(async () => {
+    headset.position.set(-0.2, 1.5, 0.1);
+    await (await app.worlds()).open('Lighthouse');
+    await new Promise((r) => setTimeout(r, 300));
+  });
+  const { at: feet } = await page.evaluate(async () => (await app.editor()).stands());
+  assert.ok(Math.abs(feet[0] - 0.4) < 0.05 && Math.abs(feet[2] + 0.3) < 0.05, `they stand at ${feet}, wherever they are in their room`);
+  assert.ok(await page.evaluate(() => app.session === session));
+  assert.equal((await here(page)).changes, 3);
+  assert.match(await page.evaluate(() => app.world.world.picture), /^data:image\/webp/);
+  await shot('headset');
+  // Off comes the headset, and the page is the one of this world.
+  await page.evaluate(() => { app.leave(); });
+  await page.waitForFunction(() => document.querySelector('blood-xr')?.app?.world?.name === 'Lighthouse' && !document.querySelector('blood-xr').app.xr);
+  await running(page);
+  assert.equal((await here(page)).changes, 3);
+  assert.deepEqual(errors, []);
+});
+
+test('when there is no room, it says so, goes on, and what was kept is still there', { timeout: 60_000 }, async (t) => {
+  const { page, again } = await visit(t, { script: () => {
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (...args) {
+      if (window.full) throw new DOMException('No room.', 'QuotaExceededError');
+      return put.apply(this, args);
+    };
+  } });
+  await page.evaluate(async () => { await (await app.worlds()).make({ name: 'Harbour' }); });
+  await build3(page);
+  await settle(page);
+  await page.evaluate(() => { window.full = true; });
+  await build3(page);
+  await page.locator('blood-xr [part=edit]').getByText('no room left').waitFor();
+  assert.match(await page.evaluate(async () => (await app.worlds()).make({ name: 'More' }).then(() => '', (e) => e.message)), /no room left for another world/);
+  assert.match(await page.evaluate(async () => (await app.worlds()).save({ name: 'Harbour' }).then(() => '', (e) => e.message)), /no room left/);
+  assert.equal((await here(page)).name, 'Harbour');
+  await page.evaluate(() => { window.full = false; });
+  await build3(page);
+  await settle(page);
+  const { changes } = await here(page);
+  await again();
+  assert.deepEqual([(await here(page)).name, (await here(page)).changes], ['Harbour', changes], 'once there is room, all of it is kept');
+});
+
+test('the same world in two tabs: neither loses anything', { timeout: 60_000 }, async (t) => {
+  const { page, again } = await visit(t);
+  await page.evaluate(async () => { await (await app.worlds()).make({ name: 'Harbour' }); });
+  // The other tab, as far as this one can tell.
+  await page.evaluate(async () => {
+    const { Shelf } = await import('/host/worlds/shelf.js');
+    const other = new Shelf();
+    const world = await other.get(app.world.id);
+    await other.put({ ...world, about: 'From the other tab', changed: world.changed + 5000 }, world.changed);
+  });
+  await build3(page);
+  await page.locator('blood-xr [part=edit]').getByText('goes on as a copy').waitFor();
+  await settle(page);
+  await again();
+  assert.deepEqual([(await here(page)).name, (await here(page)).changes], ['Harbour 2', 3]);
+  const all = await page.evaluate(async () => (await (await app.worlds()).list()).map((w) => `${w.name}: ${w.about}`).sort());
+  assert.deepEqual(all, ['Harbour 2: ', 'Harbour: From the other tab']);
+});
+
+test('what was changed a moment before leaving is kept too, also when nothing is being drawn', { timeout: 60_000 }, async (t) => {
+  const { page, again } = await visit(t);
+  await page.evaluate(async () => {
+    const worlds = await app.worlds();
+    await worlds.make({ name: 'Harbour' });
+    app.x.command('{"op":"spawn","shape":"box","position":[0,1,-2]}');
+    await worlds.make({ name: 'Elsewhere' });
+    await worlds.open('Harbour');
+  });
+  await page.waitForFunction(() => app.changes === 1);
+  // The same when the page itself goes, and no copy is made of a world that is opened again.
+  await page.evaluate(async () => {
+    await (await app.worlds()).open('Harbour');
+    app.x.command('{"op":"spawn","shape":"box","position":[1,1,-2]}');
+  });
+  await again();
+  assert.deepEqual([(await here(page)).name, (await here(page)).changes], ['Harbour', 2]);
+  assert.equal(await page.evaluate(async () => (await (await app.worlds()).list()).length), 2);
+});
+
+test('a thousand things come back, all of them', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await page.locator('blood-xr .enter[data-mode=vr]').click();
+  await page.waitForFunction(() => app.xr && app.frames > 60);
+  const took = await page.evaluate(async () => {
+    const worlds = await app.worlds();
+    await worlds.make({ name: 'Crowd' });
+    const operations = Array.from({ length: 1000 }, (_, i) => ({ op: 'spawn', shape: ['box', 'sphere', 'cylinder'][i % 3], position: [i % 40 - 20, 0.5, -5 - Math.floor(i / 40)], size: 0.4, color: `#${(i * 4099 & 0xffffff).toString(16).padStart(6, '0')}` }));
+    for (let i = 0; i < 1000; i += 100) {
+      const reply = JSON.parse(app.x.command(JSON.stringify(operations.slice(i, i + 100))));
+      if (!reply.ok) throw new Error(reply.error);
+    }
+    await worlds.save();
+    const size = JSON.stringify(app.world.world.changes).length;
+    const before = app.world.world.changes.added.length;
+    await worlds.make({ name: 'Elsewhere' });
+    const from = performance.now();
+    await worlds.open('Crowd');
+    const { frames } = app;
+    while (app.frames === frames) await new Promise((r) => setTimeout(r, 1));
+    return { ms: performance.now() - from, size, before, after: JSON.parse(app.x.command('{"op":"changes"}')).changes.added.length };
+  });
+  t.diagnostic(`a world with ${took.after} things, ${took.size} letters, is there after ${Math.round(took.ms)} ms`);
+  assert.deepEqual([took.before, took.after], [1000, 1000]);
+  assert.deepEqual(errors, []);
+});

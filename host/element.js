@@ -1,7 +1,7 @@
 // <blood-xr src="game.wasm">: an experience on a page. See docs/EMBED.md.
 //
 // The player itself is imported when an experience first starts, so a page of posters stays light.
-import './navigate.js';
+import { onWorldPage, ownWorldIn } from './navigate.js';
 import { supportedModes } from './xr/session.js';
 
 const MODES = { vr: 'immersive-vr', ar: 'immersive-ar' };
@@ -45,6 +45,7 @@ button.fill {
   display: grid; place-items: center; opacity: 0.8;
 }
 button.change { right: 64px; }
+button.worlds { right: 116px; }
 button.fill:is(:hover, :focus-visible) { opacity: 1; }
 svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .loading, .message {
@@ -85,6 +86,9 @@ const MARKUP = `
 </button>
 <button part="change" class="fill change quiet" aria-pressed="false" aria-label="Change things" title="Change things" hidden>
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM13.5 7.5l3 3"/></svg>
+</button>
+<button part="worlds" class="fill worlds quiet" aria-haspopup="dialog" aria-label="Your worlds" title="Your worlds" hidden>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4zM16.5 13v6M13.5 16h6"/></svg>
 </button>
 <div class="loading" part="loading" role="status" hidden>Loading…</div>
 <div class="message" part="message" role="alert" hidden><p></p><button part="button dismiss"></button></div>
@@ -136,10 +140,10 @@ export class BloodXR extends HTMLElement {
     const one = (selector) => root.querySelector(selector);
     this.#parts = {
       stage: one('.stage'), poster: one('.poster'), start: one('.start'), enter: [...root.querySelectorAll('.enter')], leave: one('.leave'),
-      bar: one('.bar'), fill: one('.fill:not(.change)'), change: one('.change'), loading: one('.loading'), message: one('.message'),
+      bar: one('.bar'), fill: one('.fill:not(.change, .worlds)'), change: one('.change'), worlds: one('.worlds'), loading: one('.loading'), message: one('.message'),
       text: one('.message p'), dismiss: one('.message button'),
     };
-    const { start, enter, leave, fill, change, dismiss } = this.#parts;
+    const { start, enter, leave, fill, change, worlds, dismiss } = this.#parts;
     start.onclick = () => this.#startByHand();
     for (const button of enter) button.onclick = () => this.enter(button.dataset.mode).catch(() => {});
     leave.onclick = () => this.app?.leave();
@@ -148,6 +152,7 @@ export class BloodXR extends HTMLElement {
       this.app?.edit(!this.app.editing).catch((error) => console.warn('[blood-xr]', error));
       this.#canvas?.focus({ preventScroll: true });
     };
+    worlds.onclick = async () => (await this.app?.worlds())?.show(this.#canvas);
     dismiss.onclick = () => this.#retry();
     // Fetch the player when someone is about to press, so that the press feels quick.
     this.addEventListener('pointerenter', () => this.#wantsPress() && player(), { once: true });
@@ -274,6 +279,7 @@ export class BloodXR extends HTMLElement {
         renderer: this.#webgl ? 'webgl2' : this.getAttribute('renderer') ?? 'webgl2',
         font: this.getAttribute('font') ?? undefined,
         base: this.#base,
+        world: onWorldPage() ? ownWorldIn(location) : null,
         onStart: () => !overtaken() && this.#showing(),
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),
@@ -284,6 +290,8 @@ export class BloodXR extends HTMLElement {
       }
       this.app = app;
       app.addEventListener('edit', () => !overtaken() && this.#render());
+      app.addEventListener('world', () => !overtaken() && this.#render());
+      if (app.world) document.title = app.world.name;
       this.#setState('running');
       // The source may have changed while the first one loaded.
       if (src !== this.src) this.#changeSource();
@@ -459,13 +467,16 @@ export class BloodXR extends HTMLElement {
     const editing = Boolean(this.app?.editing);
     change.hidden = state !== 'running' || inside;
     change.setAttribute('aria-pressed', editing);
+    // Elsewhere there is no page to go to for one, and a page of several has a place for them of its own.
+    this.#parts.worlds.hidden = change.hidden || !onWorldPage();
     this.toggleAttribute('data-editing', editing && !inside);
     this.toggleAttribute('data-running', state === 'running');
     this.#label();
   }
 
   #label() {
-    const name = this.getAttribute('aria-label') ?? 'Interactive 3D scene';
+    const { world } = this.app ?? {};
+    const name = world ? [world.name, world.card.about].filter(Boolean).join('. ') : this.getAttribute('aria-label') ?? 'Interactive 3D scene';
     this.#canvas?.setAttribute('aria-label', name);
     this.#parts.start.setAttribute('aria-label', `Start: ${name}`);
   }
