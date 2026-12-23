@@ -190,6 +190,11 @@ export class Client extends EventTarget {
     const edits = [].concat(request).some((r) => !READS.has(r?.op));
     if (edits) this.#reloader.mark();
     let reply = this.#run(request);
+    // A seated machine needs both hands in view. Never move a headset camera.
+    if (reply.ok && this.#mode === 0 && [].concat(request).some((r) => r?.op === 'workshop' && (r.arms || r.car))) {
+      this.#app.controls.fov = 1.45;
+      this.#app.controls.lookAt(0, 0.15, -5);
+    }
     if (reply.ok && building(reply)) reply = await this.#build(request, reply);
     if (edits && reply.ok) this.#changed(request, reply);
     if (!edits || !reply.ok) return { reply };
