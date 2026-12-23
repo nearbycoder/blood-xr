@@ -1,36 +1,62 @@
-// Turns a heading into a distance field, so the shader can give its letters a round, wet surface.
+// Turns a heading into a surface: the bulge its letters would have if they were made of liquid.
 
-const FAR = 1e10;
-
-/** Squared distances along one line (Felzenszwalb and Huttenlocher), in place. */
-function line(grid, offset, stride, n, f, v, z) {
-  v[0] = 0;
-  z[0] = -FAR;
-  z[1] = FAR;
-  f[0] = grid[offset];
-  for (let q = 1, k = 0, s = 0; q < n; q++) {
-    f[q] = grid[offset + q * stride];
-    do {
-      const r = v[k];
-      s = (f[q] - f[r] + q * q - r * r) / (q - r) / 2;
-    } while (s <= z[k] && --k > -1);
-    k++;
-    v[k] = q;
-    z[k] = s;
-    z[k + 1] = FAR;
+/**
+ * The surface a liquid would have if it were held to the letters' outlines: a membrane, pushed up
+ * from below. For a straight stroke this comes out exactly round. Solved coarse to fine.
+ */
+function membrane(ink, w, h) {
+  const levels = [{ ink, w, h }];
+  while (Math.min(levels[0].w, levels[0].h) > 12) {
+    const from = levels[0], cw = from.w >> 1, ch = from.h >> 1, half = new Float32Array(cw * ch);
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const i = y * 2 * from.w + x * 2;
+        half[y * cw + x] = (from.ink[i] + from.ink[i + 1] + from.ink[i + from.w] + from.ink[i + from.w + 1]) / 4;
+      }
+    }
+    levels.unshift({ ink: half, w: cw, h: ch });
   }
-  for (let q = 0, k = 0; q < n; q++) {
-    while (z[k + 1] < q) k++;
-    const r = v[k];
-    grid[offset + q * stride] = f[r] + (q - r) * (q - r);
+  let u = null, was = null;
+  for (const level of levels) {
+    const next = new Float32Array(level.w * level.h);
+    if (u) {
+      for (let y = 0; y < level.h; y++) {
+        const sy = Math.min(was.h - 1.001, Math.max(0, y / 2 - 0.25)), y0 = sy | 0, fy = sy - y0;
+        for (let x = 0; x < level.w; x++) {
+          const sx = Math.min(was.w - 1.001, Math.max(0, x / 2 - 0.25)), x0 = sx | 0, fx = sx - x0, i = y0 * was.w + x0;
+          const v = (u[i] * (1 - fx) + u[i + 1] * fx) * (1 - fy) + (u[i + was.w] * (1 - fx) + u[i + was.w + 1] * fx) * fy;
+          next[y * level.w + x] = v * 4 * level.ink[y * level.w + x];
+        }
+      }
+    }
+    const { w: lw, h: lh, ink: mask } = level;
+    const turns = level === levels.at(-1) ? 14 : 40;
+    for (let turn = 0; turn < turns * 2; turn++) {
+      // The last few go without overshoot, which leaves the surface smooth.
+      const over = turn < turns * 1.4 ? 1.6 : 1;
+      for (let y = 1; y < lh - 1; y++) {
+        for (let i = y * lw + 1 + ((y + turn) & 1), end = (y + 1) * lw - 1; i < end; i += 2) {
+          const m = mask[i];
+          if (m === 0) continue;
+          const v = (next[i - 1] + next[i + 1] + next[i - lw] + next[i + lw] + 2) * 0.25;
+          next[i] += (v * m - next[i]) * over;
+        }
+      }
+    }
+    u = next;
+    was = level;
   }
+  return u;
 }
 
-function distances(grid, w, h) {
-  const n = Math.max(w, h);
-  const f = new Float64Array(n), z = new Float64Array(n + 1), v = new Uint16Array(n);
-  for (let x = 0; x < w; x++) line(grid, x, w, h, f, v, z);
-  for (let y = 0; y < h; y++) line(grid, y * w, 1, w, f, v, z);
+function blur(from, w, h) {
+  const to = new Float32Array(from);
+  for (let y = 1; y < h - 1; y++) {
+    for (let i = y * w + 1; i < (y + 1) * w - 1; i++) {
+      to[i] = (from[i] * 4 + (from[i - 1] + from[i + 1] + from[i - w] + from[i + w]) * 2 + from[i - w - 1] + from[i - w + 1] + from[i + w - 1] + from[i + w + 1]) / 16;
+    }
+  }
+  return to;
 }
 
 const STRETCHES = { 'semi-condensed': 87.5, normal: 100, 'semi-expanded': 112.5, expanded: 125, 'extra-expanded': 150 };
@@ -58,8 +84,9 @@ function eyes(alpha, w, h) {
 
 /**
  * Draws an element's text where the browser laid it out. Returns `{ data, w, h, pad, scale, feet,
- * holes }`: distances in CSS pixels and an eye mask, interleaved; the padding around the element;
- * texels per pixel; the lowest points of strokes, where drips start; and the middles of the eyes.
+ * holes }`: thickness squared and an eye mask, interleaved; the padding around the element;
+ * texels per pixel; the lowest points of strokes, where drips start; and the eyes, with the letter
+ * each belongs to.
  */
 export function measureType(element, { eyesOpen = false } = {}) {
   const box = element.getBoundingClientRect();
@@ -67,7 +94,7 @@ export function measureType(element, { eyesOpen = false } = {}) {
   const size = parseFloat(style.fontSize);
   const pad = Math.ceil(size * 0.18 + 24);
   const wide = box.width + pad * 2, tall = box.height + pad * 2;
-  const scale = Math.min(2, 1000 / wide, Math.max(0.5, 90 / size));
+  const scale = Math.min(2, (eyesOpen ? 1700 : 1000) / wide, Math.max(0.5, 90 / size));
   const w = Math.ceil(wide * scale), h = Math.ceil(tall * scale);
   const canvas = new OffscreenCanvas(w, h);
   const c = canvas.getContext('2d', { willReadFrequently: true });
@@ -77,6 +104,7 @@ export function measureType(element, { eyesOpen = false } = {}) {
   c.textBaseline = 'alphabetic';
 
   // Letters are placed one by one, so that they land where the page has them.
+  const letters = [];
   const range = document.createRange();
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
   const caps = c.measureText('H');
@@ -90,6 +118,7 @@ export function measureType(element, { eyesOpen = false } = {}) {
       const natural = c.measureText(letter).width;
       if (!r.width || !natural) continue;
       const base = r.top - box.top + pad + (r.height + caps.fontBoundingBoxAscent - caps.fontBoundingBoxDescent) / 2;
+      letters.push({ letter, x: r.left - box.left, w: r.width, y: r.top - box.top, h: r.height });
       c.save();
       c.translate(r.left - box.left + pad, base);
       c.scale(r.width / natural, 1);
@@ -100,21 +129,19 @@ export function measureType(element, { eyesOpen = false } = {}) {
 
   const { data: rgba } = c.getImageData(0, 0, w, h);
   const alpha = new Uint8Array(w * h);
-  const outside = new Float64Array(w * h), inside = new Float64Array(w * h);
+  const ink = new Float32Array(w * h);
   for (let i = 0; i < alpha.length; i++) {
-    const a = rgba[i * 4 + 3];
-    alpha[i] = a;
-    const d = 0.5 - a / 255;
-    outside[i] = a === 255 ? 0 : a === 0 ? FAR : Math.max(0, d) ** 2;
-    inside[i] = a === 255 ? FAR : a === 0 ? 0 : Math.max(0, -d) ** 2;
+    alpha[i] = rgba[i * 4 + 3];
+    ink[i] = alpha[i] / 255;
   }
-  distances(outside, w, h);
-  distances(inside, w, h);
+  const u = membrane(ink, w, h);
+  // Smoothed by a texel, or a letter seen from very near would have steps for edges.
+  const soft = blur(eyesOpen ? blur(u, w, h) : u, w, h);
   const reached = eyesOpen ? eyes(alpha, w, h) : null;
   const data = new Float32Array(w * h * 2);
   for (let i = 0; i < alpha.length; i++) {
-    data[i * 2] = (Math.sqrt(inside[i]) - Math.sqrt(outside[i])) / scale;
-    if (reached) data[i * 2 + 1] = alpha[i] < 128 && !reached[i] ? 1 : alpha[i] >= 128 ? 0.5 : 0;
+    data[i * 2] = soft[i] / (scale * scale);
+    if (reached) data[i * 2 + 1] = reached[i] ? ink[i] : 1;
   }
 
   // Feet: ink with none below it, at the lowest point of its stroke.
@@ -123,12 +150,15 @@ export function measureType(element, { eyesOpen = false } = {}) {
   for (let x = step; x < w - step; x += step) {
     for (let y = h - 2; y > 1; y--) {
       if (alpha[y * w + x] < 128) continue;
+      // A drip needs something to hang from on both sides.
+      if (alpha[(y - 2) * w + x - step] < 128 || alpha[(y - 2) * w + x + step] < 128) break;
       feet.push([x / scale - pad, y / scale - pad]);
       break;
     }
   }
 
   const holes = reached ? findHoles(alpha, reached, w, h, scale, pad) : [];
+  for (const hole of holes) hole.letter = letters.find((l) => hole.x > l.x && hole.x < l.x + l.w && hole.y > l.y && hole.y < l.y + l.h)?.letter;
   return { data, w, h, pad, scale, feet, holes, size };
 }
 
