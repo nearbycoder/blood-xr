@@ -897,7 +897,8 @@ class Timer {
 function pipelineKey(shade, flags, textured) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
-  return shade | ((flags & 15) << 3) | (textured ? 128 : 0);
+  // Three bits hold the shade, and SHADE_WET's own number is larger.
+  return (shade === abi.SHADE_WET ? 7 : shade) | ((flags & 15) << 3) | (textured ? 128 : 0);
 }
 
 /** WebGPU multisamples by 4 or not at all. */

@@ -8,7 +8,7 @@ import { Mesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
   BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_DISSOLVE, KEY_FOG, KEY_MULTIVIEW, KEY_SHADE,
-  KEY_TEXTURE, KEY_TWO_SIDED, SHADE_SKY, VIEW_FLOATS, normalizeKey,
+  KEY_TEXTURE, KEY_TWO_SIDED, KEY_WET, SHADE_SKY, VIEW_FLOATS, normalizeKey,
 } from './shaders.js';
 import { createTarget, multiviewSupport } from './targets.js';
 import { Textures } from './textures.js';
@@ -182,7 +182,7 @@ export class GLRenderer {
     this.blends[i] = additive ? ADDITIVE : flags & abi.MATF_BLEND || coverage ? BLEND : SOLID;
     this.flags[i] = coverage ? flags | abi.MATF_NO_DEPTH_WRITE : flags;
     this.textureIds[i] = shade === abi.SHADE_TEXT ? abi.TEX_FONT : texture;
-    this.keys[i] = shade
+    this.keys[i] = (shade === abi.SHADE_WET ? KEY_WET : shade)
       | (texture ? KEY_TEXTURE : 0)
       | (flags & abi.MATF_TWO_SIDED ? KEY_TWO_SIDED : 0)
       | (this.blends[i] !== SOLID ? KEY_BLEND : 0)

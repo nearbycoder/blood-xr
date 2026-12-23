@@ -5,6 +5,8 @@ import * as abi from '../abi.js';
 /** The low three bits of a key hold `SHADE_*`, or this for the sky. */
 export const SHADE_SKY = 5;
 export const KEY_SHADE = 7;
+/** `SHADE_WET` in those bits, which its own number doesn't fit. */
+export const KEY_WET = 7;
 export const KEY_TEXTURE = 8;
 export const KEY_TWO_SIDED = 16;
 export const KEY_FOG = 32;
@@ -64,6 +66,10 @@ out mediump vec3 v_normal;
 #ifdef NEEDS_UV
 out highp vec2 v_uv;
 #endif
+#if SHADE == WET
+out highp vec3 v_skin;
+flat out highp float v_clock;
+#endif
 
 vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
@@ -71,6 +77,10 @@ void main() {
   vec3 world = i_pos + turn(i_rot, a_pos * i_scale.xyz);
   gl_Position = VIEW.viewproj * vec4(world, 1.0);
   v_color = m_color * i_tint;
+#if SHADE == WET
+  v_skin = a_pos * i_scale.xyz * m_params.y;
+  v_clock = i_scale.w;
+#endif
 #if SHADE == GLOW
   v_color.rgb *= m_emissive.rgb * (1.0 + i_scale.w);
 #endif
@@ -123,13 +133,17 @@ in mediump vec3 v_normal;
 #ifdef NEEDS_UV
 in highp vec2 v_uv;
 #endif
+#if SHADE == WET
+in highp vec3 v_skin;
+flat in highp float v_clock;
+#endif
 #ifdef TEXTURED
 uniform mediump sampler2D u_texture;
 #endif
 out vec4 color;
 ${SKY}
 
-#if SHADE == LIT
+#if SHADE == LIT || SHADE == WET
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything stays inside
 // mediump: roughness is at least 0.1, and 1 - NdotH^2 comes from a cross product because the plain
 // subtraction loses the highlight to rounding.
@@ -163,6 +177,15 @@ vec3 lit(vec3 base, vec3 n, vec3 v) {
   float k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
   vec3 mirror = mix(sky(ry, rough), mix(e_below.rgb, e_above.rgb, ry * 0.5 + 0.5), rough * rough);
   return c + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
+}
+#endif
+
+#if SHADE == WET
+// A smooth, endless relief: which way it rises, and in w how high it is, from about -1.5 to 1.5.
+highp vec4 relief(highp vec3 p) {
+  p += 0.7 * sin(p.yzx * 0.77 + 1.3);
+  highp vec3 s = sin(p), c = cos(p);
+  return vec4(c * c.yzx - s * s.zxy, dot(s, c.yzx));
 }
 #endif
 
@@ -205,6 +228,23 @@ void main() {
 #endif
 #if SHADE == LIT
   c = lit(c, n, v) + m_emissive.rgb;
+#elif SHADE == WET
+  highp vec3 across = fwidth(v_skin);
+  // Bumps smaller than a pixel would only sparkle, so they flatten out first.
+  float px = max(across.x, max(across.y, across.z));
+  highp float flow = v_clock * m_params.w;
+  highp vec4 big = relief(v_skin + vec3(0.0, flow, 0.3 * flow));
+  highp vec4 small = relief(v_skin * 2.7 - vec3(0.4 * flow, 1.7 * flow, 0.0));
+  vec3 rise = big.xyz / (1.0 + px * px) + small.xyz * 0.5 / (1.0 + 8.0 * px * px);
+  n = normalize(n - m_params.x * (rise - n * dot(rise, n)));
+  c = lit(c, n, v);
+  if (m_params.z > 0.0) {
+    float wide = m_params.z + 1.5 * px;
+    float vein = 1.0 - smoothstep(0.0, wide, abs(big.w + 0.3 * small.w));
+    float since = fract(v_clock - dist * 0.04);
+    float swell = smoothstep(0.0, 0.15, since) * (1.0 - since) * (1.0 - since);
+    c += m_emissive.rgb * vein * vein * (m_params.z / wide) * (0.35 + 1.5 * swell);
+  }
 #elif SHADE == GLOW
   float facing = clamp(dot(n, v), 0.001, 1.0);
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
@@ -268,9 +308,9 @@ export function programSource(key) {
   if (multiview) head.push('#extension GL_OVR_multiview2 : require');
   const defines = [
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
-    `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
+    `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define WET ${KEY_WET}`, `#define SHADE ${shade}`,
   ];
-  const lit = shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW;
+  const lit = shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === KEY_WET;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
   if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID) defines.push('#define NEEDS_UV');
