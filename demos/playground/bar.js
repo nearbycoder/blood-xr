@@ -3,7 +3,7 @@
 
 const THINGS = [
   ['Comet Hopper', 'comet hopper'], ['Kart', 'kart'], ['Car', 'car'], ['Motorcycle', 'motorcycle'], ['Tank', 'tank'], ['Helicopter', 'helicopter'], ['Plane', 'plane'],
-  ['Hovercraft', 'hovercraft'], ['Spider', 'spider'], ['Cannon', 'cannon'], ['Catapult', 'catapult'], ['Crane', 'crane'], ['Tower', 'tower'],
+  ['Hovercraft', 'hovercraft'], ['Boat', 'boat'], ['Spider', 'spider'], ['Cannon', 'cannon'], ['Catapult', 'catapult'], ['Crane', 'crane'], ['Tower', 'tower'],
   ['Dummy', 'dummy'], ['Ramp', 'ramp'], ['Tree', 'tree'], ['Wall', 'wall'], ['House', 'house'],
 ];
 const TRACKS = [['Oval', 'oval'], ['Kart track', 'kart'], ['Circuit', 'circuit'], ['Mountain road', 'mountain'], ['Figure of eight', 'figure eight']];

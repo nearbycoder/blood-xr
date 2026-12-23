@@ -29,7 +29,11 @@ Choose **Race**, or ask for one. On a bare plain it lays a kart track and gives 
 
 Rivals look for a way past, bump, back out of a jam, and ease off a little when they are far ahead. Hit one with the blaster and its tyre is flat for a few seconds. `world {"blaster": true}` gives you the blaster outside of a race too; then it fires with the trigger.
 
-A helicopter takes the left stick for up, down and turning, and the right one for where to go. Let go and it hovers.
+### Flying and sailing
+
+A helicopter takes the left stick for up, down and turning, and the right one for where to go. Let go and it hovers. Get out in the air and a parachute opens; the left stick steers it down.
+
+A boat brings its own water where the plain is dry and has no track. `world {"water": 0}` drains it.
 
 ## What an agent sends
 
@@ -79,4 +83,4 @@ yard.step(mut w, dt, bxr.craft.Person { head: f.head.pos })
 
 ## Limits
 
-At most 160 things. The yard counts pieces and solid shapes too, and says so when a headset could carry no more. What is there is kept in the browser and comes back on the next visit.
+At most 160 things, 3000 pieces and 900 solid shapes. Whatever goes past that is left out, and the answer says so. A race of six karts takes 386 pieces, 489 shapes and 47 to 49 draws of about 120,000 triangles. Its world code took 0.46 ms a frame on average on a busy M5 Max; it hasn't been measured on a headset. What is there is kept in the browser and comes back on the next visit.
