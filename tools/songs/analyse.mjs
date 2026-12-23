@@ -1,6 +1,8 @@
 // Finds the beat of a song and what happens on each sixteenth of it. Plain arithmetic on samples, so
 // it can be tested on music whose beat is known.
 
+import { parentPort, workerData } from 'node:worker_threads';
+
 /** What `analyse` expects: mono, at this rate. */
 export const RATE = 24000;
 const HOP = 120;
@@ -105,10 +107,18 @@ function flatten(x, radius) {
 function pulse(x, hz, from = 0, to = x.length) {
   let re = 0;
   let im = 0;
+  // Turning a pointer by a fixed step costs a tenth of asking for a sine each time.
+  const turn = 2 * Math.PI * hz * STEP;
+  const c = Math.cos(turn);
+  const d = Math.sin(turn);
+  let x0 = Math.cos(turn * from);
+  let y0 = Math.sin(turn * from);
   for (let i = from; i < to; i++) {
-    const a = 2 * Math.PI * hz * i * STEP;
-    re += x[i] * Math.cos(a);
-    im += x[i] * Math.sin(a);
+    re += x[i] * x0;
+    im += x[i] * y0;
+    const next = x0 * c - y0 * d;
+    y0 = x0 * d + y0 * c;
+    x0 = next;
   }
   return { size: Math.hypot(re, im) / (to - from), turn: Math.atan2(im, re) / (2 * Math.PI) };
 }
@@ -128,7 +138,7 @@ const most = (x, time, reach) => {
 /**
  * Finds the tempo near `bpm`, beat and bars of a song, and what lands on each sixteenth.
  * `offset` is where beat 0, the first beat of a bar, falls in seconds. `drift` is how far, in
- * seconds, the music strays from a steady beat, for each group of 16 beats. `shift`, 0 to 3,
+ * seconds, the music strays from a steady beat, for each group of 8 beats; `wander` says when. `shift`, 0 to 3,
  * moves the bar line by that many beats when the guess was wrong.
  */
 export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
@@ -167,35 +177,56 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     if (size > top) [top, zero] = [size, phase];
   }
 
-  // Straighten the grid against the hits themselves: each group of 16 beats says how far off it is.
-  const strays = () => {
-    const list = [];
-    for (let k = 0; zero + (k + 16) * beat < frames * STEP; k += 16) {
-      const from = Math.round((zero + (k - 0.5) * beat) / STEP);
-      const slice = all.subarray(Math.max(from, 0), Math.round((zero + (k + 15.5) * beat) / STEP));
-      let bestAt = 0;
-      let bestSum = -1;
-      for (let d = -0.03; d <= 0.03; d += 0.001) {
-        let sum = 0;
-        for (let i = 0; i < 64; i++) sum += at(all, zero + (k + i / 4) * beat + d) * (i % 4 ? 0.5 : 1);
-        if (sum > bestSum) [bestSum, bestAt] = [sum, d];
+  // Music that was made rather than programmed wanders. Every 8 beats has a curve of how well the hits
+  // fit for each shift; the path through all of them that never jumps is where the beat really went.
+  const REACH = 90;
+  const path = () => {
+    const groups = [];
+    for (let k = 0; zero + (k + 8) * beat < frames * STEP; k += 8) {
+      const fits = new Float64Array(2 * REACH + 1);
+      let mean = 0;
+      for (let d = -REACH; d <= REACH; d++) {
+        for (let i = 0; i < 32; i++) {
+          const time = zero + (k + i / 4) * beat + d * 0.002;
+          fits[d + REACH] += (i % 4 ? 0.35 : 1) * at(all, time) + (i % 4 ? 0 : 0.8 * at(bands[0], time) + 0.5 * at(bands[2], time));
+        }
+        mean += fits[d + REACH] / fits.length;
       }
-      // A passage with hardly any hits has no say.
-      const loud = slice.reduce((s, v) => s + v, 0) / slice.length;
-      list.push({ beat: k + 8, off: bestAt, sure: bestSum / (loud * 40 + 1e-9) > 1.5 && loud > 0.15 });
+      groups.push(fits.map((v) => v - mean));
     }
-    return list;
+    // Moving by 2 ms from one group to the next costs a little, so silence keeps the course it had.
+    const cost = groups.map((g) => g.reduce((m, v) => Math.max(m, v), 0)).sort((a, b) => a - b)[groups.length >> 1] * 0.06;
+    const from = [];
+    let sums = groups[0].slice();
+    for (const fits of groups.slice(1)) {
+      const next = new Float64Array(fits.length);
+      const back = new Int16Array(fits.length);
+      for (let d = 0; d < fits.length; d++) {
+        let top = -Infinity;
+        for (let e = Math.max(0, d - 8); e <= Math.min(fits.length - 1, d + 8); e++) {
+          const v = sums[e] - cost * Math.abs(d - e);
+          if (v > top) [top, back[d]] = [v, e];
+        }
+        next[d] = top + fits[d];
+      }
+      from.push(back);
+      sums = next;
+    }
+    let d = sums.indexOf(Math.max(...sums));
+    const list = [d];
+    for (let g = from.length - 1; g >= 0; g--) list.unshift((d = from[g][d]));
+    return list.map((v, g) => ({ beat: g * 8 + 4, off: (v - REACH) * 0.002 }));
   };
-  for (let turn = 0; turn < 3; turn++) {
-    const list = strays().filter((s) => s.sure);
-    if (list.length < 3) break;
+  // The steady beat that fits the whole path best.
+  for (let turn = 0; turn < 4; turn++) {
+    const list = path();
     const slopes = [];
     for (const a of list) for (const b of list) if (b.beat - a.beat >= 32) slopes.push((b.off - a.off) / (b.beat - a.beat));
     const slope = median(slopes);
-    const base = median(list.map((s) => s.off - slope * s.beat));
-    zero += base;
+    zero += median(list.map((s) => s.off - slope * s.beat));
     beat += slope;
   }
+  const wander = path().map((s) => ({ time: zero + s.beat * beat + s.off, off: s.off }));
   zero += LATE;
 
   // Which beat starts the bar: where chords change, the bass lands and sections begin.
@@ -282,7 +313,7 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
 
   return {
     bpm: 60 / beat, offset, beats: whole, hits, notes, energy, root: key(tones),
-    drift: strays().filter((s) => s.sure).map((s) => s.off + LATE),
+    drift: wander.map((s) => s.off), wander,
     /** How clearly the bar line won, 0 for a tie. Under about 0.4 somebody should listen. */
     sure: ordered[0] - ordered[1],
   };
@@ -310,4 +341,9 @@ function key(tones) {
     }
   }
   return 43 + ((best[1] - 43 + 120) % 12);
+}
+
+// This file is also the worker that `chart.mjs` measures several songs at once with.
+if (parentPort && workerData === 'bxr-songs') {
+  parentPort.on('message', ({ samples, options }) => parentPort.postMessage(analyse(samples, options)));
 }

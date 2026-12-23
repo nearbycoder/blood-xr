@@ -21,6 +21,11 @@ async function stage(t, script = '') {
     const [{ Mixer, toBuffer }, { synthesize }, abi] = await Promise.all([
       import('/host/audio/mixer.js'), import('/host/audio/sounds.js'), import('/host/abi.js'),
     ]);
+    // Chrome loads its head measurements when the first panner asks. An offline render that starts
+    // meanwhile stays at 0 for ever, about one time in thirty. A live context isn't affected.
+    window.warm = new OfflineAudioContext(2, 128, 48000);
+    window.warmPanner = new PannerNode(window.warm, { panningModel: 'HRTF' });
+    await new Promise((done) => setTimeout(done, 400));
     // Renders `seconds` of a mixer. `script` is a list of [when, (mixer, ctx) => …].
     const render = async (seconds, script) => {
       const ctx = new OfflineAudioContext(2, seconds * 48000, 48000);
