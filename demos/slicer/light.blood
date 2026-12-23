@@ -1,0 +1,209 @@
+/// Materials, colours, and the pools that draw everything that glows, drips or spreads.
+///
+/// A pool is filled afresh every frame: whoever has a light to show asks for one, and what nobody asked
+/// for is hidden. One mesh and one material each, so a thousand lights are one draw.
+namespace slicer
+
+/// Height of the flood when nobody has a streak. The floor the player stands on is 0.
+pub const WATER: f32 = -0.42
+/// How far a long streak raises it.
+pub const TIDE: f32 = 0.20
+
+/// Colours of the two hands, left then right, and what depends on the display.
+@derive(Copy)
+pub struct Paint {
+    /// The body of the liquid.
+    pub gem: [math.Vec3; 2]
+    /// The light inside it, which runs out when it is cut.
+    pub fire: [math.Vec3; 2]
+    /// The hottest part: seams and cutting edges.
+    pub hot: [math.Vec3; 2]
+    /// The edges of the glass.
+    pub shell: [math.Vec3; 2]
+}
+
+pub fn Paint.of(blend: u32) -> Paint {
+    let fire = [math.Vec3.new(1.0, 0.018, 0.014), math.Vec3.new(1.0, 0.32, 0.022)]
+    let shell = [math.Vec3.new(1.0, 0.13, 0.08), math.Vec3.new(1.0, 0.50, 0.15)]
+    let hot = [math.Vec3.new(1.0, 0.30, 0.17), math.Vec3.new(1.0, 0.86, 0.62)]
+    if blend == bxr.abi.BLEND_ADDITIVE {
+        // Clear lenses can't show the dark of a garnet, only its light.
+        return Paint { gem: [math.Vec3.new(1.0, 0.06, 0.05), math.Vec3.new(1.0, 0.62, 0.22)], fire, hot, shell }
+    }
+    Paint { gem: [math.Vec3.new(0.60, 0.004, 0.006), math.Vec3.new(0.66, 0.27, 0.030)], fire, hot, shell }
+}
+
+pub fn tint(c: math.Vec3) -> u32 { bxr.rgba(c.x, c.y, c.z, 1.0) }
+
+pub struct Pool {
+    all: Vec<bxr.Entity>
+    used: u64
+    /// How many were showing last frame.
+    was: u64
+}
+
+pub fn Pool.new(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, size: u64) -> Pool {
+    let p = Pool { all: [], used: 0, was: 0 }
+    for _ in 0..size {
+        let e = w.spawn(mesh, material, math.Vec3.ZERO)
+        w.set_shown(e, false)
+        p.all.push(e)
+    }
+    p
+}
+
+pub fn Pool.begin(mut p: Pool) { p.used = 0 }
+
+/// Shows one. `bright` multiplies the colour. Asking for more than the pool holds shows nothing.
+pub fn Pool.show(mut p: Pool, mut w: bxr.World, at: math.Vec3, rot: math.Quat, size: math.Vec3, color: math.Vec3, bright: f32) {
+    if p.used >= p.all.len() || bright <= 0.002 { return }
+    let e = p.all[p.used]
+    p.used += 1
+    w.set_shown(e, true)
+    put(mut w, e, at, rot, size)
+    w.set_color(e, tint(color))
+    w.set_param(e, bright - 1.0)
+}
+
+pub fn Pool.finish(mut p: Pool, mut w: bxr.World) {
+    for i in p.used..p.was { w.set_shown(p.all[i], false) }
+    p.was = p.used
+}
+
+/// Everything the scene is drawn with.
+pub struct Kit {
+    /// Lit from inside: brightest where it faces the eye.
+    pub core: bxr.MaterialId
+    /// A clear shell: only its edges show.
+    pub glass: bxr.MaterialId
+    /// The flood. What is mirrored under it shows through.
+    pub flood: bxr.MaterialId
+    /// Adds only highlights and reflections, for a wet surface over anything.
+    pub coat: bxr.MaterialId
+    /// Thick liquid with clots of light turning in it, for the left hand and the right.
+    pub blood: [bxr.MaterialId; 2]
+    /// The same in a blade, drawn out and darker.
+    pub vein: [bxr.MaterialId; 2]
+    /// Plain bright light.
+    pub hot: bxr.MaterialId
+    pub steel: bxr.MaterialId
+    pub gilt: bxr.MaterialId
+    pub stone: bxr.MaterialId
+    pub black: bxr.MaterialId
+    /// Soft lights in the air, and below the flood or behind everything.
+    pub air: Pool
+    pub deep: Pool
+    /// Rings on the flood.
+    pub rings: Pool
+    pub waves: Pool
+    /// Drops, and the shine on them.
+    pub drops: Pool
+    pub shine: Pool
+    /// Height of the flood now.
+    pub level: f32
+}
+
+const ADDS: u32 = 10
+
+pub fn Kit.new(mut w: bxr.World) -> Kit {
+    let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: math.Vec3.ONE }
+    let core = w.material(bxr.Material { params: math.Vec4.new(-0.1, 1.0, 1.4, 0.0), emissive: math.Vec3.splat(2.4), ..glow })
+    let glass = w.material(bxr.Material { flags: ADDS, layer: 3, params: math.Vec4.new(60.0, 5.5, 0.0, 0.0), emissive: math.Vec3.splat(0.022), ..glow })
+    let flood = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_WET, params: math.Vec4.new(0.11, 1.7, 0.0, 0.8)
+        flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1, roughness: 0.06, metallic: 0.9, opacity: 0.66, color: math.Vec3.new(0.020, 0.0004, 0.0008)
+    })
+    let coat = w.material(bxr.Material { flags: ADDS, layer: 3, roughness: 0.16, color: math.Vec3.ZERO })
+    // The rim term at power 0 is the same everywhere, which makes the whole surface even.
+    let hot = w.material(bxr.Material { params: math.Vec4.new(0.0001, 1.0, 0.0, 0.0), emissive: math.Vec3.splat(2.2), ..glow })
+    let steel = w.material(bxr.Material { roughness: 0.3, metallic: 0.85, color: math.Vec3.new(0.16, 0.13, 0.14) })
+    let gilt = w.material(bxr.Material { roughness: 0.30, metallic: 0.9, color: math.Vec3.new(0.60, 0.33, 0.14), emissive: math.Vec3.new(0.010, 0.004, 0.0015) })
+    // Old stone, wet, with blood running in its cracks.
+    let stone = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_WET, params: math.Vec4.new(0.10, 1.05, 0.030, 0.0), roughness: 0.5
+        color: math.Vec3.new(0.085, 0.068, 0.072), emissive: math.Vec3.new(0.34, 0.010, 0.007)
+    })
+    let liquid = bxr.Material { shade: bxr.abi.SHADE_WET, roughness: 0.14 }
+    let blood = [
+        w.material(bxr.Material { params: math.Vec4.new(0.42, 17.0, 1.15, 1.6), emissive: math.Vec3.new(1.5, 0.012, 0.012), ..liquid })
+        w.material(bxr.Material { params: math.Vec4.new(0.42, 17.0, 1.15, 1.6), emissive: math.Vec3.new(1.5, 0.52, 0.045), ..liquid })
+    ]
+    let vein = [
+        w.material(bxr.Material { params: math.Vec4.new(0.22, 8.0, 1.9, 1.2), emissive: math.Vec3.new(0.42, 0.004, 0.005), ..liquid })
+        w.material(bxr.Material { params: math.Vec4.new(0.22, 8.0, 1.9, 1.2), emissive: math.Vec3.new(0.52, 0.125, 0.006), ..liquid })
+    ]
+    // Less than no light, so that the haze in front of it can't lift it off black.
+    let black = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.ZERO, emissive: math.Vec3.splat(-0.2) })
+    let soft = bxr.Material { flags: ADDS, params: math.Vec4.new(0.0001, 1.0, 6.0, 0.0), emissive: math.Vec3.splat(2.2), ..glow }
+    let air = w.material(bxr.Material { layer: 2, ..soft })
+    let deep = w.material(soft)
+    let wave = w.material(bxr.Material { layer: 2, params: math.Vec4.new(0.0001, 1.0, 2.0, 0.0), ..soft })
+    let ball = w.mesh(bxr.geo.sphere(1.0, 10, 5))
+    let thin = w.mesh(bxr.geo.torus(1.0, 0.011, 128, 4))
+    let bead = w.mesh(bxr.geo.sphere(1.0, 8, 5))
+    let ring = w.mesh(bxr.geo.torus(1.0, 0.045, 32, 5))
+    Kit {
+        core, glass, flood, coat, vein, blood, hot, steel, gilt, stone, black
+        air: Pool.new(mut w, ball, air, 1100)
+        deep: Pool.new(mut w, ball, deep, 260)
+        rings: Pool.new(mut w, ring, wave, 96)
+        waves: Pool.new(mut w, thin, wave, 24)
+        drops: Pool.new(mut w, bead, core, DROPS)
+        shine: Pool.new(mut w, bead, coat, DROPS)
+        level: WATER
+    }
+}
+
+pub fn Kit.begin(mut k: Kit) {
+    k.air.begin()
+    k.deep.begin()
+    k.rings.begin()
+    k.waves.begin()
+    k.drops.begin()
+    k.shine.begin()
+}
+
+pub fn Kit.finish(mut k: Kit, mut w: bxr.World) {
+    k.air.finish(mut w)
+    k.deep.finish(mut w)
+    k.rings.finish(mut w)
+    k.waves.finish(mut w)
+    k.drops.finish(mut w)
+    k.shine.finish(mut w)
+}
+
+/// A round soft light.
+pub fn Kit.glow(mut k: Kit, mut w: bxr.World, at: math.Vec3, size: f32, color: math.Vec3, bright: f32) {
+    k.air.show(mut w, at, math.Quat.IDENTITY, math.Vec3.splat(size), color, bright)
+}
+
+/// A soft streak from `a` to `b`, `wide` metres to each side.
+pub fn Kit.streak(mut k: Kit, mut w: bxr.World, a: math.Vec3, b: math.Vec3, wide: f32, color: math.Vec3, bright: f32) {
+    let d = b.sub(a)
+    let long = d.length()
+    let rot = if long > 0.00001 { math.Quat.from_rotation_arc(math.Vec3.X, d.scale(1.0 / long)) } else { math.Quat.IDENTITY }
+    k.air.show(mut w, a.lerp(b, 0.5), rot, math.Vec3.new(std.f32.max(long * 0.5, wide), wide, wide), color, bright)
+}
+
+/// The same place seen in the flood.
+pub fn Kit.mirror(k: Kit, p: math.Vec3) -> math.Vec3 { math.Vec3.new(p.x, 2.0 * k.level - p.y, p.z) }
+
+/// The turn a mirrored thing has, if it looks the same upside down in its own space.
+pub fn mirror_rot(q: math.Quat) -> math.Quat { math.Quat.from_xyzw(-q.x, q.y, -q.z, q.w) }
+
+/// A light seen in the flood.
+pub fn Kit.below(mut k: Kit, mut w: bxr.World, at: math.Vec3, size: math.Vec3, color: math.Vec3, bright: f32) {
+    let there = k.mirror(at)
+    k.deep.show(mut w, there, math.Quat.IDENTITY, size, color, bright)
+}
+
+/// A round light behind everything, and a streak there. The disc of the eclipse covers them.
+pub fn Kit.back(mut k: Kit, mut w: bxr.World, at: math.Vec3, size: f32, color: math.Vec3, bright: f32) {
+    k.deep.show(mut w, at, math.Quat.IDENTITY, math.Vec3.splat(size), color, bright)
+}
+
+pub fn Kit.back_streak(mut k: Kit, mut w: bxr.World, a: math.Vec3, b: math.Vec3, wide: f32, color: math.Vec3, bright: f32) {
+    let d = b.sub(a)
+    let rot = math.Quat.from_rotation_arc(math.Vec3.X, d.normalize_or_zero())
+    k.deep.show(mut w, a.lerp(b, 0.5), rot, math.Vec3.new(d.length() * 0.5, wide, wide), color, bright)
+}
