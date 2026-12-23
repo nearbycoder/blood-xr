@@ -6,7 +6,7 @@ import { Experience, ExperienceError } from './core.js';
 import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
 import { Menu } from './menu.js';
-import { canGoBack, follow, goBack, homeOf, isLeaving } from './navigate.js';
+import { canGoBack, follow, goBack, homeOf, isLeaving, startOf } from './navigate.js';
 import { settings } from './settings.js';
 import { createQuality } from './xr/adapt.js';
 import { createXRInput } from './xr/input.js';
@@ -238,6 +238,7 @@ class App extends EventTarget {
     const levels = this.xr?.profile.levels ?? {};
     this.#offers = (canGoBack() ? abi.MENU_BACK : 0)
       | (homeOf(this) ? abi.MENU_HOME : 0)
+      | (startOf(this) ? abi.MENU_WORLDS : 0)
       | (levels.smooth ? abi.MENU_SMOOTH : 0) | (levels.balanced ? abi.MENU_BALANCED : 0) | (levels.sharp ? abi.MENU_SHARP : 0)
       | (wants & abi.WANT_NO_MENU || this.#options.menu === false ? abi.MENU_AWAY : 0)
       | (wants & abi.WANT_MENU_RIGHT ? abi.MENU_RIGHT : 0)
@@ -261,6 +262,7 @@ class App extends EventTarget {
       home: () => this.goHome(),
       leave: () => this.leave(),
       edit: (how) => this.#change(how),
+      worlds: (link) => this.worlds().then((worlds) => worlds.asked(link)),
       pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
       play: (...sound) => this.audio.play(...sound),
     });
@@ -813,8 +815,11 @@ class App extends EventTarget {
     if (!this.#late || !x || this.error) return;
     x.restore(KEEP, 'now');
     x.input[abi.IN_DT] = 0;
+    // What pressed "Save" in the menu isn't for the world.
+    const menu = this.xr ? this.menu : null;
+    menu?.hide(x.input);
     // One that stops here stops again in its next frame, where that is seen to.
-    try { x.frame(); } catch { return; }
+    try { x.frame(); } catch { return; } finally { menu?.unhide(x.input); }
     if (x.out[abi.OUT_EVENTS]) this.#events();
   }
 

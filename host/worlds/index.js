@@ -166,7 +166,7 @@ class Own {
 export class Worlds {
   shelf;
   app;
-  #list = null; #asked = false; #warned = false; #going = false; #listeners = new AbortController();
+  #list = null; #page = null; #asked = false; #warned = false; #going = false; #listeners = new AbortController();
 
   constructor(app, shelf = new Shelf()) {
     this.app = app;
@@ -305,8 +305,17 @@ export class Worlds {
     throw new WorldFault('There is nothing like that to do with worlds.');
   }
 
-  /** The list on a page, for somebody without an agent. */
+  /** What the headset's menu asks for. */
+  async asked(link) { return (await this.#inMenu()).asked(link); }
+
+  async #inMenu() {
+    this.#page ??= new (await import('./menu.js')).MenuPage(this);
+    return this.#page;
+  }
+
+  /** The list for somebody without an agent: on the page, or in the menu while they are in a headset. */
   async show(canvas) {
+    if (this.app.xr) return (await this.#inMenu()).show();
     this.#list ??= import('./list.js').then(({ List }) => new List(this, canvas));
     (await this.#list).show();
   }

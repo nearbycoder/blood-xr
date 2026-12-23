@@ -7,6 +7,8 @@ import { NOISE_SIZE, noisePixels } from '../noise.js';
 const COMPRESSED = ['astc', 'etc', 's3tc', 's3tc_srgb'].map((n) => `WEBGL_compressed_texture_${n}`)
   .concat('EXT_texture_compression_bptc');
 
+const SHARED = [abi.TEX_FONT, abi.TEX_OVERLAY];
+
 export class Textures {
   constructor(gl, fontUrl) {
     this.fontUrl = fontUrl;
@@ -39,15 +41,15 @@ export class Textures {
     this.#upload(id, source);
   }
 
-  /** Frees every texture but the font, which all experiences share. */
+  /** Frees every texture but the font, which all experiences share, and the overlay's. */
   reset() {
     for (let id = 0; id < this.handles.length; id++) {
-      if (id !== abi.TEX_FONT && this.handles[id]) this.gl.deleteTexture(this.handles[id]);
+      if (!SHARED.includes(id) && this.handles[id]) this.gl.deleteTexture(this.handles[id]);
     }
     for (const list of [this.handles, this.sizes, this.sources]) {
-      const font = list[abi.TEX_FONT];
+      const kept = SHARED.map((id) => list[id]);
       list.length = 0;
-      if (font !== undefined) list[abi.TEX_FONT] = font;
+      SHARED.forEach((id, i) => { if (kept[i] !== undefined) list[id] = kept[i]; });
     }
   }
 

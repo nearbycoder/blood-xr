@@ -21,6 +21,8 @@ const BUNDLE_AFTER = 3;
 // Reading the GPU's clock costs a buffer map, so only some frames do it.
 const TIME_EVERY = 8;
 const MAX_RECOVERIES = 3;
+/** Textures that stay from one experience to the next. */
+const SHARED = [abi.TEX_FONT, abi.TEX_OVERLAY];
 const SESSION_DEFAULTS = { scale: 1, foveation: 0.5, samples: 4 };
 
 const TRANSPARENT = { r: 0, g: 0, b: 0, a: 0 };
@@ -303,11 +305,11 @@ class GPURenderer {
       this.materials[i] = undefined;
       for (const set of this.pipelineSets) set.byMaterial[i] = null;
     }
-    this.textures.forEach((texture, id) => id !== abi.TEX_FONT && texture.destroy());
+    this.textures.forEach((texture, id) => !SHARED.includes(id) && texture.destroy());
     for (const list of [this.textures, this.#sources]) {
-      const font = list[abi.TEX_FONT];
+      const kept = SHARED.map((id) => list[id]);
       list.length = 0;
-      if (font) list[abi.TEX_FONT] = font;
+      SHARED.forEach((id, i) => { if (kept[i]) list[id] = kept[i]; });
     }
     this.drawCount = 0;
     this.epoch++;

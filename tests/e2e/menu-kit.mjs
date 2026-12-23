@@ -4,10 +4,13 @@ import { person } from './live-panel-kit.mjs';
 import { open } from './browser.mjs';
 
 /** Where things are on the pool, in metres from its middle. Mirrors engine/menu/pages.blood. */
+const TOP = 0.2;
 export const SPOTS = {
   carryOn: [0.1, 0.104], third: (n) => [-0.13665 + 0.13665 * n, 0.031], half: (n) => [-0.1025 + 0.205 * n, 0.031],
   moving: [-0.13665, -0.042], picture: [0, -0.042], things: [0.13665, -0.042], change: [0, 0.09], restore: [0, 0.015], head: [-0.173, 0.158],
   auto: [-0.1025, 0.078], smooth: [0.1025, 0.078], balanced: [-0.1025, -0.018], sharp: [0.1025, -0.018],
+  // On the page of the person's own worlds, from the top of the pool.
+  card: (n) => [(n % 3 - 1) * 0.13665, TOP - 0.119 - Math.floor(n / 3) * 0.106], save: [-0.1025, TOP - 0.314], fresh: [0.1025, TOP - 0.314], turn: (n) => [0.114 + 0.059 * n, TOP - 0.042],
   grip: [0.05, -0.28], pin: [-0.19, -0.28],
   row: (y, n) => [-0.0465 + 0.0995 * n, y],
 };

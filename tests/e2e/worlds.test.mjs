@@ -5,6 +5,7 @@ import test, { after, before } from 'node:test';
 import { build } from '../../tools/build.mjs';
 import { open } from './browser.mjs';
 import { person } from './live-panel-kit.mjs';
+import { prepare, SPOTS } from './menu-kit.mjs';
 
 const KINDS = ['wasm', 'edit.wasm'];
 const WORLDS = ['hello', 'blank'];
@@ -262,5 +263,79 @@ test('a thousand things come back, all of them', { timeout: 60_000 }, async (t) 
   });
   t.diagnostic(`a world with ${took.after} things, ${took.size} letters, is there after ${Math.round(took.ms)} ms`);
   assert.deepEqual([took.before, took.after], [1000, 1000]);
+  assert.deepEqual(errors, []);
+});
+
+test('in the headset\'s menu: begun, kept, seen with pictures, opened, and back again', { timeout: 90_000 }, async (t) => {
+  const { page, errors, shot } = await visit(t, { headset: true });
+  await page.locator('blood-xr .enter[data-mode=vr]').click();
+  await page.waitForFunction(() => app.xr && app.menu && app.frames > 60);
+  await prepare(page);
+  await page.evaluate(async () => { window.session = app.session; await me.away('left'); await me.away('right'); });
+  /** What the page in the menu was told last. */
+  await page.evaluate(() => { const tell = app.menu.tell.bind(app.menu); app.menu.tell = (key, text) => { window.told = text.split('\n'); tell(key, text); }; });
+  const at = async (spot) => { await page.evaluate((spot) => me.ray(spot), spot); };
+  const menu = async () => {
+    await page.evaluate(async () => { await me.press('left', 'menu', 60); await me.frames(40); me.ahead(); window.told = null; });
+    assert.ok(await page.evaluate(() => app.menu.open));
+  };
+  const yours = async (ways) => {
+    await menu();
+    await at(ways === 4 ? SPOTS.row(0.031, 0.99) : SPOTS.third(1));
+    await page.waitForFunction(() => window.told);
+    await page.evaluate(() => me.frames(10));
+  };
+  const arrive = async (name) => {
+    await page.waitForFunction((name) => app.x && !app.menu.open && (app.world?.name ?? null) === name, name);
+    await page.evaluate(() => me.frames(20));
+    assert.ok(await page.evaluate(() => app.session === session), 'the headset stayed on');
+  };
+
+  await yours(3);
+  assert.match(await page.evaluate(() => told[1]), /^None yet/);
+  await shot('menu-none');
+  await at(SPOTS.fresh);
+  await arrive('New world');
+  await build3(page);
+
+  // Kept from the menu, with a picture that hasn't got the menu in it.
+  await yours(4);
+  assert.deepEqual(await page.evaluate(() => told[0]), '0 1 1 0 1');
+  const pressed = await page.evaluate(() => { window.hands = []; const { frame } = app.x; app.x.frame = function () { hands.push(this.input[152]); return frame.call(this); }; return true; });
+  assert.ok(pressed);
+  await page.evaluate(() => { window.told = null; });
+  await at(SPOTS.save);
+  await page.waitForFunction(() => /^Kept as/.test(window.told?.[1]));
+  assert.deepEqual(await page.evaluate(() => told), ['0 1 1 1 1', 'Kept as New world. You start here next time.', 'New world']);
+  await page.evaluate(() => me.frames(10));
+  await shot('menu-kept');
+  await at(SPOTS.fresh);
+  await arrive('New world 2');
+
+  // "Back" goes to the world of one's own that was left, with what is in it.
+  const count = await page.evaluate(() => app.changes);
+  assert.equal(count, 0);
+  await menu();
+  await at(SPOTS.row(0.031, -0.99));
+  await arrive('New world');
+  assert.equal((await here(page)).changes, 3);
+  // And from there to the world where all this began.
+  await menu();
+  await at(SPOTS.row(0.031, -0.99));
+  await arrive(null);
+  assert.equal((await here(page)).path, '/demos/hello/');
+
+  await yours(3);
+  assert.equal(await page.evaluate(() => told[0].split(' ')[1]), '2');
+  const which = await page.evaluate(() => told.slice(2).indexOf('New world'));
+  await shot('menu-two');
+  await at(SPOTS.card(which));
+  await arrive('New world');
+  assert.equal((await here(page)).changes, 3);
+
+  // Whoever asks for the list in a headset gets it there.
+  await page.evaluate(async () => { window.told = null; (await app.worlds()).show(); await me.frames(40); });
+  await page.waitForFunction(() => window.told?.length > 2);
+  assert.ok(await page.evaluate(() => app.menu.open));
   assert.deepEqual(errors, []);
 });
