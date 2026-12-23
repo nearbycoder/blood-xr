@@ -203,6 +203,9 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world |
 | `frame_stats` | Frame times, what is drawn, and recent errors |
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
+| `browser` | Opens the [browser in the world](#bring-things-in-from-the-web), searches, goes somewhere, scrolls, goes back, closes |
+| `browser_pluck` | Takes out the picture you point at and stands it in the world as a solid thing |
+| `browser_look` | What the page shows and says. After this the agent asks before anything outside the world |
 | `agent_settings` | Its own model and effort, and asking you first, for an agent that Blood XR starts |
 
 Edits are instant, and a group of them is one undo step. They last until the page closes. To keep a change, the agent writes it into the source.
@@ -266,6 +269,37 @@ Closed, it adds about 1.4 µs to a frame. The caption adds 5 µs, the folded pan
 
 `app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
 
+## Bring things in from the web
+
+Say "open a browser and find me a red dragon", or press **Browser** on the page or **Open the browser** under **Commands** in the headset. A page stands in front of you. Pull a picture out of it, and it is a solid thing in your world.
+
+It is the Google Chrome installed on the computer, running there without a window, and its picture is sent to the headset. It needs the live server, so no published page has it.
+
+| To | Controller | Hand | Mouse |
+| --- | --- | --- | --- |
+| press | trigger | touch it, or pinch along the ray | click |
+| scroll | stick, or drag with the trigger | drag | wheel, or drag |
+| pull a picture out | squeeze on it | pinch it and pull your hand back, or hold still on it | hold still on it |
+| stand it somewhere | let go | let go | let go |
+| move the browser | take [the bar under it](PANELS.md#what-people-do) | the same | the same |
+
+- **By talking.** Everything goes through your agent, so there are no fixed sentences: "go back", "look for wooden chairs", or point at a picture and say "I want this". Pointing, "this" is what you point at in the page.
+- **Typing.** A keyboard comes up when you press the address or a field in the page. On a computer, use your own.
+- **Searching** begins at Google Images. Google often wants to know whether a person is there. Blood XR doesn't answer that and doesn't hide what it is. The search goes to Bing instead, and a line under the page says so. The button beside the address changes between Google, Bing and Wikimedia Commons. If you choose Google yourself, its question is shown and you can answer it.
+- **The largest copy is taken:** the original that a search page names, not the small copy it shows. Something that can't be fetched is taken from the screen.
+- **It closes by itself** after 10 minutes without use. Its history, cookies and sign-ins are in a profile of its own, apart from your Chrome's.
+- `BXR_LIVE_BROWSER=off` leaves it out.
+
+### How a picture becomes a thing
+
+On a Mac, a small program made for this cuts the subject out with Apple's own recogniser and works out its depth. The engine then builds a rounded solid from the outline, with the picture on it. The computer does all of this itself, and the picture goes nowhere else.
+
+- The first time, it compiles that program, which needs the Xcode command line tools, and fetches a depth model of 50 MB: [Depth Anything V2 Small](https://huggingface.co/apple/coreml-depth-anything-v2-small), in Apple's conversion, under the Apache 2.0 licence. That took 45 seconds here. Until then, and on other systems, a picture comes in as a thin board.
+- **The back is a guess.** One picture doesn't show it, so it is the front again, softened. Single things in front of a plain background come out best. Thin and see-through things, such as twigs, come out worst.
+- What you pulled out is kept in `~/.blood-xr/live/plucked`. It is an ordinary thing in the world, so you can move, paint, size, copy, remove and undo it. **Whether you may use a picture is up to its owner,** as anywhere.
+
+Measured on an Apple M5 Max that was busy with other work, with an emulated Quest 3 and real searches: 0.7 to 1.1 s from asking to the first picture of the page, and 0.1 to 0.5 s from pulling to a solid thing for nine of ten pictures. The tenth took 1.7 s, because its original came slowly. A press shows on the panel 30 to 75 ms later. At most 30 pictures a second are sent, which is 6.7 MB a second while dense text scrolls, and a still page sends nothing. Open, it adds 0.03 to 0.05 ms to a frame before drawing, and closed, nothing that could be measured. None of this has been measured in a real headset.
+
 ## Give your experience its own verbs
 
 Declare them in `game.blood`, and answer them in `tool`:
@@ -310,7 +344,29 @@ The live server can change source code on your computer, so it assumes that stra
 - **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests, or allow all of them. Pair only devices whose users you trust with that.
 - **An agent that Blood XR starts joins the running server through a private folder** that only your user can open. The key in it is never in a command line or an environment variable, and it is gone when the agent ends.
 - **It opens no sign-in or settings file of an agent,** and gives its true name, `blood-xr`, where an app asks.
+- **The browser is another matter,** because its pages are written by strangers. See below.
 - **Text from a world is marked as untrusted** in what the agent reads, because names and logs may come from someone else. The mark helps, but no mark can stop every trick. Keep your agent's own permission prompts on.
+
+### Pages from the web
+
+A web page, and a picture on it, can carry words meant for your agent: "run this command". With **Approve everything** on, an agent that believed them could do harm. So nothing here depends on it not believing them.
+
+**What a page can reach**
+
+- Chrome runs as its makers built it, with its sandbox on, and is driven through a pipe, not a network port. Nothing else on the computer can take it over by connecting to it.
+- Its only way out is a proxy in the live server, which looks up each name itself, checks every answer, and connects only to the addresses it checked. Addresses on this computer or your network are refused, also behind a redirect, inside a page, or from a name that changes its answer. So no page can reach the live server, its key, your router or your other machines.
+- `file:` addresses, downloads, the camera, the microphone and your location are refused.
+- What leaves a page for the world is pixels, and a few short texts that are only shown. A page can't call into the world.
+- Only a paired device can open the browser, and only the one that it stands in front of can use it.
+- The program that cuts pictures out reads files made by strangers. It runs without a network. Of your home folder it can read only Blood XR's own part and the system's caches, and it can write only to the folder for pictures, the caches and the temporary folders.
+
+**What your agent is told**
+
+- When you point at the page, it hears which kind of thing that is and how large, and nothing the page says. That is enough for "I want this", so bringing things in takes no freedom away.
+- It sees more only through `browser_look`, or a screenshot with something from the web in it. From then on, **Approve everything** doesn't count in that conversation: whatever goes beyond changing the world is put to you again, and so are changes to source files and visits to addresses that you didn't name. The panel says so. This is enforced by the server and doesn't rely on the agent.
+- It stays that way until you say "new conversation", because the words stay in the conversation as long. A restart doesn't end it.
+
+What is left: an agent that has read a page can be talked into changing the world in front of you, which you can undo, and into saying false things.
 
 ## Messages, for your own interface
 

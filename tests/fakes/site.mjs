@@ -47,6 +47,7 @@ const PAGES = {
   // How search pages show pictures: in a frame, fitted into a wider box, and under a link that takes the pointer.
   '/results': page('Results', `<iframe src="/opened" style="position:absolute;left:100px;top:40px;width:600px;height:320px;border:10px solid #ccc"></iframe>
     <a href="/long" style="position:absolute;left:750px;top:50px;width:200px;height:200px"><img src="/large.png" alt="Deaf" style="pointer-events:none;width:200px;height:200px"></a>`),
+  '/tall': page('Tall', '<img src="/large.png" style="position:absolute;left:50px;top:50px;width:200px"><div style="height:3000px"></div>'),
   '/opened': page('Opened', '<img src="/large.png" alt="Fitted" style="width:580px;height:300px;object-fit:contain">'),
   '/sorry/index': page('Sorry', 'Are you a person?'),
   '/found': page('Found', 'What was looked for'),

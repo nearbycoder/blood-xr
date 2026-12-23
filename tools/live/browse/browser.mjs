@@ -63,7 +63,7 @@ export function sniff(b) {
 }
 
 /**
- * Events: `frame` (a JPEG, then a number to give to `shown`), `page` ({ address, title, loading, back,
+ * Events: `frame` (a JPEG, then a number to give to `shown`), `scrolled`, `page` ({ address, title, loading, back,
  * forward, typing }), `note` (something to tell the person) and `closed` (why).
  */
 export class Browser extends EventEmitter {
@@ -118,7 +118,13 @@ export class Browser extends EventEmitter {
 
   #listen(chrome) {
     const mine = (name, run) => chrome.on(name, (p, session) => { if (session === this.#session) run(p); });
-    mine('Page.screencastFrame', (p) => this.emit('frame', Buffer.from(p.data, 'base64'), p.sessionId));
+    let scrolled = '';
+    mine('Page.screencastFrame', (p) => {
+      this.emit('frame', Buffer.from(p.data, 'base64'), p.sessionId);
+      const now = `${p.metadata.scrollOffsetX} ${p.metadata.scrollOffsetY}`;
+      if (now !== scrolled) this.emit('scrolled');
+      scrolled = now;
+    });
     mine('Page.frameNavigated', ({ frame }) => { if (!frame.parentId) { this.#frame = frame.id; this.#world = null; this.#moved(); this.#say({ address: frame.url, typing: false }); } });
     mine('Page.navigatedWithinDocument', ({ frameId, url }) => { if (frameId === this.#frame) { this.#say({ address: url }); this.#read(); } });
     mine('Page.frameStartedLoading', ({ frameId }) => { if (frameId === this.#frame) this.#say({ loading: true }); });

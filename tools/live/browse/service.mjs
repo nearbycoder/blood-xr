@@ -36,6 +36,7 @@ export class BrowseService {
       this.#tell({ page });
       if (!page.loading) this.#peek();
     });
+    this.#browser.on('scrolled', () => this.#shifted());
     this.#browser.on('note', (note) => this.#tell({ note }));
     this.#browser.on('closed', (why) => { this.#here = this.#at = null; this.#tell({ closed: why }); this.#viewer = null; });
     bridge.on('left', (peer) => { if (peer === this.#viewer) this.#leave(); });
@@ -84,6 +85,7 @@ export class BrowseService {
     if (what === 'back') return this.#browser.back();
     if (what === 'forward') return this.#browser.forward();
     if (what === 'reload') return this.#browser.reload();
+    if (what === 'scroll') this.#shifted();
     if (what === 'scroll') return this.#browser.scroll(Math.min(Math.max(Number(screens) || 1, -20), 20));
     if (what === 'close') return this.#browser.close();
     if (what === 'engine') return this.#engine();
@@ -171,10 +173,14 @@ export class BrowseService {
   #input(m) {
     this.#browser.input(m);
     if (m.do === 'move' || m.do === 'scroll') this.#at = { x: Number(m.x) || 0, y: Number(m.y) || 0 };
+    if (m.do === 'move') { clearTimeout(this.#later); this.#peek(); } else if (m.do !== 'text' && m.do !== 'key') this.#shifted();
+  }
+
+  /** What is under a pointer after scrolling, or a press, is known once the page has moved, and it glides for a while. */
+  #shifted() {
+    if (this.#here?.now) { this.#here = { ...this.#here, now: false, at: Date.now() }; this.#tell({ under: null }); }
     clearTimeout(this.#later);
-    if (m.do === 'move') this.#peek();
-    // What is under a pointer after scrolling, or a press, is known once the page has moved.
-    else if (m.do !== 'text' && m.do !== 'key') { if (this.#here) this.#here.now = false; this.#later = setTimeout(() => this.#peek(), 150); }
+    this.#later = setTimeout(() => { this.#peek(); this.#later = setTimeout(() => this.#peek(), 350); }, 150);
   }
 
   /** What is under the pointer now, one look at a time. */

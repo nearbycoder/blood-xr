@@ -185,6 +185,17 @@ test('the agent takes out what is pointed at in one call, and is told nothing th
   await assert.rejects(bridge.browse.pluck(peer), /not pointing at a picture/);
 });
 
+test('when the page moves under the pointer, what was there is no longer marked', { skip }, async () => {
+  await page.evaluate((to) => app.live.browse.show(to), `${site.url}/tall`);
+  await until(async () => (await title()) === 'Tall', 'the page');
+  await aim(100, 100);
+  await underPicture();
+  await bridge.browse.act('scroll', { screens: 1 });
+  await until(() => page.evaluate(() => app.live.browse.under === null), 'nothing is marked');
+  await wait(700);
+  assert.equal(await page.evaluate(() => app.live.browse.under), null);
+});
+
 test('of two pictures on their way, the older never ends on top', { skip }, async () => {
   await go('/');
   await wait(300);

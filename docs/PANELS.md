@@ -67,6 +67,7 @@ It faces them while they move it, until they turn it on purpose. It never goes b
   let moved = g.loco.step(mut w, g.tracker, f)
   ```
 - **`step` returns news:** `.Taken`, `.Pinned`, `.Loosed`, and `.Fold` or `.Close` when `HolderStyle` asks for those buttons. It never hides the panel itself.
+- **Something that isn't a `Panel`** can stand on a holder too. Tell it the size with `holder.carry(wide, tall)`, and place the thing yourself from `holder.pose()` and `holder.size()`. For one that stands further away than an arm's length, a larger `control` in the style makes the bar and the corner larger. The browser in `engine/browse` does both.
 - **Several panels can share a holder.** They stand on the bar, so changing from a low one to a tall one doesn't move the bar. Give `stand` the one that is shown.
 - **`place()` and `restore()`** keep where it is for another visit.
 - **`follow`** is how it behaves until it is pinned. It waits until they have turned or walked away from it, and then comes along gently.

@@ -262,7 +262,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use, web } = {
       return [plain({ done: a.do, note: 'They see the page now. What it says is not told to you.' })];
     }, { destructiveHint: false }),
 
-    tool('browser_pluck', 'Take the picture or model the person points at in the browser out of the page and make it a solid thing in their world. It starts at once, comes out by itself and gets better over the next seconds; don\'t wait for it or build it yourself.', { ...SAY, ...DEVICE }, [],
+    tool('browser_pluck', 'Take the picture or model the person points at in the browser out of the page and make it a solid thing in their world. It starts at once and comes out by itself; don\'t wait for it or build it yourself.', { ...SAY, ...DEVICE }, [],
       async (a) => [plain({ taking: (await bridge.browse.pluck(bridge.choose(a.device)[0])).kind })], { destructiveHint: false }),
 
     tool('browser_look', 'What the person points at in the browser, as words and a picture, or the whole page if they point at nothing. Only for questions about it: from then on the person is asked before you do anything outside the world.', DEVICE, [],

@@ -78,6 +78,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
+| `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/gl`, `host/gpu` | | Renderers |
@@ -86,7 +87,8 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/run.js`, `host/element.js` | | Putting it on a page |
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
-other beyond that. The exception is `bxr.live`, whose panel is made with `bxr.ui`.
+other beyond that. The exceptions are `bxr.live`, whose panel is made with `bxr.ui`, and `bxr.browse`, which no
+experience contains.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
