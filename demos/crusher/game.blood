@@ -1,4 +1,3 @@
-/// Breaker 09. The two controllers are the ends of powered arms.
 namespace crusher
 
 pub const WANTS: u32 = 7
@@ -7,221 +6,21 @@ pub const TOOLS: str = r#"[
     {"name":"fresh_car","description":"Return a fresh intact car and retract the machine.","params":{"type":"object","properties":{}}}
 ]"#
 
-struct Arm {
-    machine: bxr.anim.Crane
-    boom: Group
-    ram: Group
-    palm: Group
-    fingers: Group
-    glove: Group
-    digits: Group
-    rod: bxr.Entity
-    sleeve: bxr.Entity
-    point: math.Vec3
-    latched: bool = false
-    anchor: math.Vec3 = math.Vec3.ZERO
-}
-
-pub struct Game {
-    looks: Vec<bxr.MaterialId>
-    tracker: bxr.input.Tracker
-    arms: Vec<Arm>
-    car: Group
-    wreck: Wreck
-    rollers: Vec<Group>
-    phase: f32 = 0.0
-    reset: bool = false
-    was_reset: bool = false
-    shadow: bxr.Entity
-    phys: bxr.phys.Physics
-    body: bxr.phys.BodyId
-    depth: f32 = 0.0
-    offset: f32 = 0.0
-    feed: f32 = 0.0
-}
-
-pub fn keep(g: Game) -> str { "{\"phase\":${g.phase}}" }
-pub fn tool(mut g: Game,mut w: bxr.World,name: str,args: str) -> str {
-    if name=="@load" { g.phase=bxr.live.number_arg(args,"phase") ?? 0.0; return "loaded" }
-    if name=="fresh_car" { g.reset=true; return "A fresh car is coming." }
-    if name!="finish" { return "" }
-    let wet=bxr.live.number_arg(args,"wet")
-    let chips=bxr.live.number_arg(args,"chips")
-    let rust=bxr.live.number_arg(args,"rust")
-    for id in [g.looks[WET],g.looks[GOLD],g.looks[RED],w.material_of(g.wreck.lid.entity)] {
-        let m=w.material_at(id)
-        if id==g.looks[WET] { m.params.w=std.f32.clamp(wet ?? m.params.w,0.0,1.0) }
-        else if id==g.looks[GOLD] { m.params.x=std.f32.clamp(chips ?? m.params.x,0.0,1.0) }
-        else { m.params.y=std.f32.clamp(rust ?? m.params.y,0.0,1.0) }
-        w.update_material(id,m)
-    }
-    "Updated the finishes."
-}
-
-fn height(side: f32) -> f32 { if side<0.0 { 0.83 } else { -0.21 } }
-fn rest(side: f32) -> math.Vec3 { v(side*1.92,1.31+height(side),-4.12) }
-fn facing(side: f32) -> math.Quat { ry(side*0.99).mul(rx(-0.35)) }
-fn center() -> math.Vec3 { v(0.0,0.792,0.0) }
+pub struct Game { bay: bxr.workshop.Game }
 
 pub fn setup(mut w: bxr.World) -> Game {
-    let s = shop(mut w)
-    let rollers=hall(mut w,s)
-    seat(mut w,s)
-    stores(mut w,s)
-    let arms: Vec<Arm> = []
-    let pin=w.mesh(bxr.geo.cylinder(1.0,1.0,20))
-    let rod=w.material(bxr.Material { color:v(0.31,0.32,0.34), roughness:0.2, metallic:0.85 })
-    let sleeve=w.material(bxr.Material { color:v(0.036,0.043,0.052), roughness:0.48, metallic:0.48 })
-    for side in SIDES {
-        let machine=bxr.anim.Crane {
-            base:v(side*1.56,0.84,-1.18), bend:v(side,0.27+height(side)*0.47,0.0), boom:2.14, forearm:2.1, stroke:4.9
-            wrist:bxr.anim.Spring3 { value:rest(side) }, turn:bxr.anim.SpringQuat { value:facing(side) }
-        }
-        let (glove,digits) = glove(mut w,s,side)
-        arms.push(Arm {
-            machine, boom:boom(mut w,s,side), ram:ram(mut w,s,side), palm:palm(mut w,s,side), fingers:fingers(mut w,s,side), glove, digits
-            rod:w.spawn(pin,rod,O), sleeve:w.spawn(pin,sleeve,O), point:rest(side)
-        })
-    }
-    for a in arms {
-        for e in a.palm.parts { w.set_scale(e,v(1.21,1.17,1.0)) }
-        for e in a.fingers.parts { w.set_scale(e,v(1.23,1.17,1.15)) }
-    }
-    let phys=bxr.phys.Physics.new()
-    let _=phys.add(bxr.phys.Body { kind:.Static, shape:.Plane, pos:v(0.0,FLOOR,0.0) })
-    let body=phys.add(bxr.phys.Body { shape:.Box { half:v(0.985,0.792,2.23) }, pos:start().add(center()), rot:turn(), layer:2, hits:1, mass:950.0, angular_damping:2.5 })
-    let (car,wreck)=car(mut w,s,mut phys)
-    Game { looks:s.looks,tracker:bxr.input.Tracker.new(), arms, car, wreck, rollers, shadow:shadow(mut w), phys, body }
+    Game { bay: bxr.workshop.setup(mut w, bxr.model.fixed(WHEEL), bxr.model.fixed(MOTOR)) }
 }
 
-fn Arm.draw(mut a: Arm,mut w: bxr.World,side: f32,target: math.Vec3,rot: math.Quat,close: bool,dt: f32) {
-    let bones=a.machine.follow(target,rot,if close { 1.0 } else { 0.0 },if a.latched { 1.0 } else { 0.0 },dt)
-    let upper=bxr.anim.look_rotation(bones.joint.sub(bones.root),math.Vec3.Y)
-    let lower=bxr.anim.look_rotation(bones.end.sub(bones.joint),math.Vec3.Y)
-    a.boom.place(mut w,bones.root,upper)
-    a.ram.place(mut w,bones.joint,lower)
-    let base=bones.root.add(upper.mul_vec3(v(0.0,0.0,-1.48)))
-    bxr.anim.piston(mut w,a.rod,base,bones.joint,0.254)
-    bxr.anim.piston(mut w,a.sleeve,base,base.lerp(bones.joint,0.45),0.315)
-    let q=a.machine.turn.value
-    a.palm.place(mut w,bones.end,q)
-    a.fingers.place(mut w,bones.end.add(q.mul_vec3(v(0.0,0.0,-0.535))),q.mul(ry(side*(0.55+a.machine.grip.value*1.07))))
-    a.point=bones.end.add(q.mul_vec3(v(-side*0.27,0.0,-0.567)))
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    bxr.workshop.update(mut g.bay, mut w, f)
 }
 
-pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
-    w.walks()
-    g.tracker.update(f)
-    w.env.lamp.color=w.env.lamp.color.scale(std.f32.exp(-f.dt*19.0))
-    let actors=bxr.interact.actors(g.tracker,f)
-    let page=f.mode==bxr.abi.MODE_FLAT
-    let d=f.desktop
-    let r=page && (d.keys&bxr.abi.KEY_R)!=0
-    if g.reset || g.feed>2.2 || (r && !g.was_reset) { g.reload(mut w) }
-    g.was_reset=r
-    let (at,rot)=g.phys.pose(g.body)
-    let origin=at.sub(rot.mul_vec3(center()))
-    g.phase+=f.dt*(if g.feed>0.0 { 2.86 } else { 0.29 })
-    for j in 0..2u64 {
-        g.rollers[j].place(mut w,v(0.0,if j==0 { 0.08 } else { 2.15 },-10.9),rx(SIDES[j]*g.phase))
-    }
-    let goal=O
-    let held: u32=0
-    if page {
-        g.depth=std.f32.clamp(g.depth+d.move_z*4.5*f.dt-d.wheel*0.22,-5.8,2.45)
-        g.offset=std.f32.clamp(g.offset+d.move_x*3.0*f.dt,-2.4,2.4)
-    }
-    for i in 0..2u64 {
-        let side=SIDES[i]
-        let hand=actors[i]
-        let high=height(side)
-        let target=rest(side)
-        let q=facing(side)
-        let close=hand.active && (hand.grab.held || hand.select.held)
-        let glove=v(side*0.249,1.151+high*0.025,-0.473)
-        let angle=ry(side*0.53).mul(rx(0.66+high*0.39)).mul(rz(-side*0.48))
-        if page {
-            close=(d.buttons&1)!=0 || (d.keys&bxr.abi.KEY_SPACE)!=0
-            let together=(d.keys&bxr.abi.KEY_SHIFT)==0
-            if !together && i==0 { close=false }
-            if close || g.depth.abs()>0.002 || g.offset.abs()>0.002 {
-                let x=std.f32.clamp(d.cursor.x*3.35+g.offset,-2.5,2.5)
-                target=v(x+side*1.34,std.f32.clamp(0.686+d.cursor.y*3.2,-0.14,3.65),-4.86+g.depth+side*(-0.59))
-                q=ry(side*1.04).mul(rx(-0.51))
-                glove=glove.add(v(x*0.043,d.cursor.y*0.14,-0.03))
-                angle=angle.mul(rx(-0.42))
-            }
-        } else if hand.active {
-            let p=hand.grip.pos.sub(f.head.pos)
-            glove=hand.grip.pos
-            angle=hand.grip.rot
-            target=v(std.f32.clamp(p.x*6.7,-3.6,3.6),std.f32.clamp(1.9+p.y*4.6,-0.24,4.0),std.f32.clamp(p.z*13.2,-9.9,-1.92))
-            q=facing(side).slerp(hand.aim.rot,0.51)
-        }
-
-        g.arms[i].glove.place(mut w,glove,angle)
-        g.arms[i].draw(mut w,side,target,q,close,f.dt)
-        let knuckles = v(0.0,0.0,-0.059)
-        let curl = angle.mul(rx(-0.94*g.arms[i].machine.grip.value))
-        let pivot = glove.add(angle.mul_vec3(knuckles)).sub(curl.mul_vec3(knuckles))
-        g.arms[i].digits.place(mut w,pivot,curl)
-        let point=g.arms[i].point
-        let local=rot.conjugate().mul_vec3(point.sub(at))
-        let gap=local.abs().sub(v(0.98,0.79,2.23)).max(O).length()
-        if !close { g.arms[i].latched=false }
-        if close && !g.arms[i].latched && gap<0.235 && g.arms[i].machine.grip.value>0.39 {
-            g.arms[i].latched=true
-            g.arms[i].anchor=local
-            g.wreck.strike(mut w,mut g.phys,origin,rot,local.add(center()),0.284)
-            w.haptic(i.to_u32(),0.67,65.0)
-        }
-        if g.arms[i].latched {
-            held+=1
-            goal=goal.add(point.sub(rot.mul_vec3(g.arms[i].anchor)))
-        }
-    }
-    if g.feed>0.0 || (at.z< -8.38 && at.x.abs()<2.8) {
-        g.feed+=f.dt
-        let t=std.f32.min(g.feed*0.68,1.0)
-        g.phys.hold(g.body,v(at.x*0.91,1.1,-8.65-t*3.3),turn().slerp(I,t),1.0)
-        if g.feed-g.wreck.last>0.126 && t<0.93 {
-            g.wreck.last=g.feed
-            g.wreck.strike(mut w,mut g.phys,origin,rot,v(std.f32.sin(g.feed*21.0)*0.61,1.12,-2.0+t*4.2),0.41)
-        }
-    } else if held>0 {
-        goal=goal.scale(1.0/held.to_f32())
-        goal.y=std.f32.max(goal.y,FLOOR+0.81)
-        g.phys.hold(g.body,goal,rot,0.95)
-    } else if g.phys.held(g.body) {
-        let speed=g.phys.velocity(g.body)
-        g.phys.release(g.body,speed.scale(8.0/std.f32.max(speed.length(),8.0)),O)
-    }
-    g.phys.step(f.dt)
-    let (p,q)=g.phys.pose(g.body)
-    let crush=std.f32.clamp(g.feed*0.91,0.0,1.0)
-    let scale=v(1.0+crush*0.095,1.0-0.858*crush,1.0-0.54*crush)
-    let pos=p.sub(q.mul_vec3(center().mul(scale)))
-    g.car.place(mut w,pos,q)
-    for e in g.car.parts { w.set_scale(e,scale) }
-    g.wreck.show(mut w,g.phys,pos,q,scale,f.dt)
-    w.set_pos(g.shadow,v(p.x,FLOOR+0.003,p.z))
-    w.set_rot(g.shadow,ry(std.f32.atan2(q.mul_vec3(math.Vec3.Z).x,q.mul_vec3(math.Vec3.Z).z)))
-    w.set_color(g.shadow,bxr.rgba(1.0,1.0,1.0,1.0/(1.0+std.f32.max(0.0,p.y)*3.0)))
-}
-
-fn Game.reload(mut g: Game,mut w: bxr.World) {
-    g.phys.release(g.body,O,O)
-    g.phys.teleport(g.body,start().add(center()),turn())
-    g.depth=0.0
-    g.offset=0.0
-    g.feed=0.0
-    g.reset=false
-    g.wreck.hits=0
-    g.wreck.last=0.0
-    g.wreck.shell.restore(mut w)
-    g.wreck.lid.restore(mut w)
-    g.wreck.glass.broken=false
-    w.set_shown(g.wreck.windows,true)
-    for e in g.wreck.shards { w.set_shown(e,false) }
-    for i in 0..2u64 { g.arms[i].latched=false }
+pub fn keep(g: Game) -> str { "{\"phase\":${g.bay.phase}}" }
+pub fn tool(mut g: Game,mut w: bxr.World,name: str,args: str) -> str {
+    if name=="@load" { g.bay.phase=bxr.live.number_arg(args,"phase") ?? 0.0; return "loaded" }
+    if name=="fresh_car" { g.bay.reset=true; return "A fresh car is coming." }
+    if name!="finish" { return "" }
+    g.bay.finish(mut w, bxr.live.number_arg(args,"wet"), bxr.live.number_arg(args,"chips"), bxr.live.number_arg(args,"rust"))
+    "Updated the finishes."
 }
