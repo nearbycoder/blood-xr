@@ -1,0 +1,208 @@
+/// Recolours one surface of something big, such as a wall of a building that is a single mesh.
+///
+/// A vertex has no colour of its own, so the surface becomes a thing by itself: its triangles leave the
+/// mesh for a new entity that hangs on the old one and has another colour. They keep their texture
+/// coordinates, so light that was baked for them stays. It costs one more draw for each painted surface
+/// and no more triangles or pixels.
+namespace bxr.live
+
+/// A surface that was painted. It lasts through undo, when `e` is gone, and redo, when it is back.
+struct Patch {
+    /// What it was cut from.
+    on: bxr.Entity
+    e: bxr.Entity
+    /// Where it was pointed at, in the space of `on`.
+    point: math.Vec3
+    triangles: Vec<u32>
+}
+
+/// An entity with surfaces cut out. It has a mesh to itself, as others may use the whole one.
+struct Cut {
+    on: bxr.Entity
+    whole: bxr.MeshId
+    own: bxr.MeshId
+    /// Which patches are out of `own`.
+    out: u64
+}
+
+/// A point that is farther than this from the thing isn't on it.
+const OFF: f32 = 0.3
+
+fn Live.patch_of(l: Live, e: bxr.Entity) -> bool {
+    for p in l.patches { if p.e == e { return true } }
+    false
+}
+
+fn Live.painted(l: Live, w: bxr.World, e: bxr.Entity) -> bool {
+    for p in l.patches { if p.on == e && w.alive(p.e) { return true } }
+    false
+}
+
+/// {"op":"paint","entity":"3:1","point":[x,y,z],"color":"blue"}
+fn Live.paint(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    only(v, "paint", ["entity", "point", "color", "material"])?
+    let given = v.get_view("entity") ?? fail Fault { text: "paint needs an \"entity\" and a \"point\" on it, which pick gives." }
+    let e = l.resolve(w, given)?
+    let point = vec3(v.get_view("point") ?? fail Fault { text: "paint needs a \"point\" [x, y, z] on the surface, in the world, such as the \"point\" that pick gives." }, "point")?
+    if v.get_view("color") is .None && v.get_view("material") is .None { fail Fault { text: "paint needs a \"color\", or a \"material\"." } }
+    // It was painted before, or it is all one surface.
+    let done: Option<CutOut> = if l.patch_of(e) { .None } else { l.cut_out(mut w, e, point, v.get_view("material") is .None)? }
+    let target = match done { .Some(c) => c.e, .None => e }
+    let fresh = match done { .Some(c) => c.fresh, .None => false }
+    let before = look(w, target)
+    let note = try { l.coat(mut w, target, v)? } catch {
+        Fault { text } => {
+            if fresh { w.despawn(target) } else { dress(mut w, target, look(w, target), before) }
+            fail Fault { text }
+        }
+    }
+    step.changes.push(if fresh {
+        Change.Spawned { e: target, look: look(w, target) }
+    } else {
+        Change.Edited { e: target, before, after: look(w, target) }
+    })
+    l.mend(mut w)
+
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.field_str("surface", id_text(target))
+    match done {
+        .Some(c) => {
+            put_field(mut o, "square_metres", c.area)
+            o.field_u64("triangles", c.triangles)
+        }
+        .None => {}
+    }
+    o.key("entities")
+    o.begin_array()
+    put_row(mut o, w, target)
+    o.end_array()
+    if !note.is_empty() { o.field_str("note", note) }
+    o.end_object()
+    o.finish()
+}
+
+/// The looks of a request, as `set` has them.
+priv fn Live.coat(mut l: Live, mut w: bxr.World, e: bxr.Entity, v: std.json.Value) -> str fails { Fault } {
+    if v.get_view("material") is .Some(m) {
+        let id = l.pick_material(mut w, m)?
+        w.set_material(e, id)
+        w.set_color(e, 0x00ff_ffff | (w.color(e) & 0xff00_0000))
+    }
+    if v.get_view("color") is .Some(c) { return l.recolour(mut w, e, colour(c, "color")?)? }
+    ""
+}
+
+@derive(Copy)
+struct CutOut { e: bxr.Entity, area: f32, triangles: u64, fresh: bool }
+
+/// Makes the surface at `point` an entity. None if that is all there is to the thing.
+fn Live.cut_out(
+    mut l: Live, mut w: bxr.World, e: bxr.Entity, point: math.Vec3, keeps_material: bool,
+) -> Option<CutOut> fails { Fault } {
+    let m = w.material_at(w.material_of(e))
+    if keeps_material && in_picture(m) {
+        fail Fault { text: "The colour of this surface is in a picture (texture ${m.texture} of ${material_label(w, w.material_of(e))}), not in the material, so paint can't change it alone. To cover the picture, and any light baked into it, give a \"material\" such as {\"color\": \"blue\", \"roughness\": 0.6}. To keep the picture's light, its file has to change in the source." }
+    }
+    // These bend the mesh as it is drawn, so a point in the world says nothing about its triangles.
+    if (m.flags & (bxr.abi.MATF_TUBE | bxr.abi.MATF_MORPH)) != 0 { return .None }
+    let whole = w.mesh_of(e)
+    for c in l.cuts { if c.on == e && c.own == whole { whole = c.whole } }
+    if !has_triangles(w, whole) { fail Fault { text: "This was loaded from a file and its triangles aren't kept here, so only all of it can change colour: use set with \"color\"." } }
+    let size = w.world_scale(e)
+    if size.x.abs() < 0.000001 || size.y.abs() < 0.000001 || size.z.abs() < 0.000001 { return .None }
+    let local = w.world_rot(e).conjugate().mul_vec3(point.sub(w.world_pos(e))).div(size)
+    let mesh = fetch(w, whole)
+    let .Some(s) = surface_at(mesh, local, size) else { return .None }
+    if s.away > OFF {
+        fail Fault { text: "That point is ${tenths(s.away)} m from the nearest surface of ${id_text(e)}. Use the \"point\" that pick gives, with the same \"id\"." }
+    }
+    // Pointing between a painted surface and its neighbour may find the painted one again.
+    for p in l.patches {
+        if p.on == e && w.alive(p.e) && p.triangles.contains(s.triangles[0]) {
+            return .Some(CutOut { e: p.e, area: s.area, triangles: s.triangles.len(), fresh: false })
+        }
+    }
+    if s.triangles.len() * 3 == mesh.indices.len() { return .None }
+    if w.count() >= bxr.MAX_INSTANCES { fail Fault { text: "The world is full: it draws at most ${bxr.MAX_INSTANCES} things." } }
+
+    let id = w.mesh(piece(mesh, s.triangles))
+    w.name_mesh(id, "painted surface")
+    let fresh = w.spawn(id, w.material_of(e), math.Vec3.ZERO)
+    w.set_color(fresh, w.color(e))
+    w.set_param(fresh, w.param(e))
+    w.set_pickable(fresh, w.pickable(e))
+    w.set_parent(fresh, .Some(e))
+    let count = s.triangles.len()
+    l.patches.push(Patch { on: e, e: fresh, point: local, triangles: s.triangles })
+    let known = false
+    for c in l.cuts { if c.on == e { known = true } }
+    if !known { l.cuts.push(Cut { on: e, whole, own: whole, out: 0 }) }
+    .Some(CutOut { e: fresh, area: s.area, triangles: count, fresh: true })
+}
+
+/// A white material shows its picture's colours and has none of its own to change. Shades after the
+/// grid have theirs in the material, and their picture is the light and the room around them.
+fn in_picture(m: bxr.Material) -> bool {
+    if m.texture == 0 || m.shade > bxr.abi.SHADE_GRID { return false }
+    let most = std.f32.max(m.color.x, std.f32.max(m.color.y, m.color.z))
+    let least = std.f32.min(m.color.x, std.f32.min(m.color.y, m.color.z))
+    most - least <= most * 0.1
+}
+
+priv fn tenths(v: f32) -> str { let n = (v * 10.0 + 0.5).to_u64(); "${n / 10}.${n % 10}" }
+
+/// A mesh of only these triangles.
+priv fn piece(m: bxr.geo.Mesh, triangles: [u32]) -> bxr.geo.Mesh {
+    let to: Vec<u32> = Vec.filled(m.vertex_count(), 0xffff_ffff)
+    let out = bxr.geo.Mesh.new()
+    for t in triangles {
+        for k in 0..3u64 {
+            let i = m.indices[t.to_u64() * 3 + k].to_u64()
+            if to[i] == 0xffff_ffff {
+                to[i] = out.vertex_count().to_u32()
+                for w in 0..bxr.abi.VERTEX_STRIDE { out.verts.push(m.verts[i * bxr.abi.VERTEX_STRIDE + w]) }
+            }
+            out.indices.push(to[i])
+        }
+    }
+    out
+}
+
+/// Makes every mesh that was cut agree with the patches there are now. Undo, redo and removing a patch
+/// all come down to this, and a surface that has lost its paint goes back where it was.
+fn Live.mend(mut l: Live, mut w: bxr.World) {
+    for i in 0..l.cuts.len() {
+        let c = l.cuts[i]
+        if !w.alive(c.on) { continue }
+        let out: u64 = 0
+        for k in 0..l.patches.len() {
+            if l.patches[k].on == c.on && w.alive(l.patches[k].e) { out = mix(out, k + 1) }
+        }
+        if out == c.out && w.mesh_of(c.on) == (if out == 0 { c.whole } else { c.own }) { continue }
+        l.cuts[i].out = out
+        if out == 0 { w.set_mesh(c.on, c.whole); continue }
+        let mesh = fetch(w, c.whole)
+        let gone: Vec<bool> = Vec.filled(mesh.indices.len() / 3, false)
+        for p in l.patches {
+            if p.on == c.on && w.alive(p.e) { for t in p.triangles { gone[t.to_u64()] = true } }
+        }
+        let left: Vec<u32> = []
+        left.reserve(mesh.indices.len())
+        for t in 0..gone.len() { if !gone[t] { for k in 0..3u64 { left.push(mesh.indices[t * 3 + k]) } } }
+        mesh.indices = left
+        if c.own == c.whole {
+            let own = w.mesh(move mesh)
+            w.name_mesh(own, "what is left of ${mesh_label(w, c.whole)}")
+            l.cuts[i].own = own
+            w.set_mesh(c.on, own)
+        } else {
+            w.update_mesh(c.own, move mesh)
+            w.set_mesh(c.on, c.own)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 { (a ^ b) * 0x9e37_79b9_7f4a_7c15 + b }
