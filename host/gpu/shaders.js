@@ -1,0 +1,234 @@
+// WGSL for every shading model, with the same formulas as host/gl/shaders.js: change them together.
+// Positions are f32; colours and directions are f16 where the GPU has it, as `mediump` is in WebGL.
+// One module serves every pipeline: the overrides cut it down to one model.
+
+const REAL = `
+alias real = f32;
+alias real3 = vec3f;
+alias real4 = vec4f;`;
+
+const REAL_F16 = `enable f16;
+alias real = f16;
+alias real3 = vec3h;
+alias real4 = vec4h;`;
+
+const BODY = /* wgsl */ `
+struct View {
+  view_proj: mat4x4f,
+  eye: vec4f,
+  to_sun: vec3f,
+  exposure: f32,
+  sun_color: vec3f,
+  fog_start: f32,
+  sky_top: vec3f,
+  // 1 / the distance over which fog thickens, or 0 for none.
+  fog_rate: f32,
+  sky_horizon: vec3f,
+  // 1 if fog fades things out, 0 if it gives them the sky's colour.
+  dissolve: f32,
+  sky_ground: vec4f,
+  // The average light from the upper and lower half of the sky.
+  above: vec4f,
+  below: vec4f,
+  // A sky ray is ray + x * ray_x + y * ray_y, for x and y in clip space.
+  ray: vec4f,
+  ray_x: vec4f,
+  ray_y: vec4f,
+}
+struct Material {
+  shade: f32,
+  flags: f32,
+  image: f32,
+  roughness: f32,
+  color: vec4f,
+  emissive: vec3f,
+  metallic: f32,
+  params: vec4f,
+}
+@group(0) @binding(0) var<uniform> view: View;
+@group(1) @binding(0) var<uniform> material: Material;
+@group(1) @binding(1) var tex_sampler: sampler;
+@group(1) @binding(2) var tex: texture_2d<f32>;
+
+override SHADE: u32 = 1;
+// False writes solid alpha, so a surface hides the room in AR.
+override BLEND: bool = false;
+override ADDITIVE: bool = false;
+override TWO_SIDED: bool = false;
+override TEXTURED: bool = false;
+
+const UNLIT = 0u;
+const LIT = 1u;
+const GLOW = 2u;
+const TEXT = 3u;
+const GRID = 4u;
+
+struct Surface {
+  @builtin(position) clip: vec4f,
+  @location(0) to_eye: vec3f,
+  @location(1) normal: vec3f,
+  @location(2) uv: vec2f,
+  @location(3) @interpolate(flat, either) color: vec4f,
+}
+
+fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+
+@vertex fn vertex(
+  @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
+  @location(3) at: vec3f, @location(4) tint: vec4f, @location(5) rotation: vec4f, @location(6) scale: vec4f,
+) -> Surface {
+  var out: Surface;
+  let world = at + turn(rotation, position * scale.xyz);
+  out.clip = view.view_proj * vec4f(world, 1.0);
+  out.to_eye = view.eye.xyz - world;
+  // Points the same way as normal / scale, and stays finite when an object is squashed flat.
+  let s = scale.xyz;
+  let n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  out.normal = turn(rotation, n / max(length(n), 1e-30));
+  out.color = material.color * tint;
+  if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
+  out.uv = uv;
+  if (SHADE == TEXT) {
+    // Cells run left to right, then down; the quad's uv starts at its bottom left.
+    let cell = u32(scale.w + 0.5);
+    out.uv = (vec2f(f32(cell & 15u), f32(cell >> 4u)) + vec2f(uv.x, 1.0 - uv.y)) / 16.0;
+  } else if (SHADE == GRID) {
+    out.uv = world.xz / material.params.x;
+  }
+  return out;
+}
+
+// The sky's colour towards height y. Rougher reflections see a softer horizon. The background, fog
+// and reflections all use it, so a distant object melts into what is behind it. The ground colour
+// starts a little below level, so the far edge of a finite floor meets haze rather than a dark band.
+fn sky(y: real, rough: real) -> real3 {
+  let soft = mix(real(0.06), real(0.8), rough);
+  let up = 1.0 - max(y, 0.0);
+  let above = mix(real3(view.sky_top), real3(view.sky_horizon), mix(up * up * up, real(0.4), rough));
+  return mix(real3(view.sky_ground.rgb), above, smoothstep(-soft, soft, y + 0.12 * (1.0 - rough)));
+}
+
+fn ambient(y: real) -> real3 {
+  return mix(real3(view.below.rgb), real3(view.above.rgb), y * 0.5 + 0.5);
+}
+
+fn encode(linear: real3) -> real3 {
+  // The cap keeps a very bright f16 colour from becoming infinity over infinity.
+  let x = min(linear * real(view.exposure), real3(30000.0));
+  let c = x / (1.0 + x);
+  return select(1.055 * pow(c, real3(1.0 / 2.4)) - 0.055, c * 12.92, c < real3(0.0031308));
+}
+
+// One sun with GGX, sky light by direction, and the sky's own reflection. Everything fits f16:
+// the renderer keeps roughness above 0.1, and 1 - NdotH^2 comes from a cross product because the plain subtraction
+// loses the highlight to rounding.
+fn lit(base: real3, n: real3, v: real3) -> real3 {
+  let rough = real(material.roughness);
+  let metal = real(material.metallic);
+  let f0 = mix(real3(0.04), base, metal);
+  let diffuse = base * (1.0 - metal);
+  let nv = saturate(dot(n, v));
+
+  // Widen the highlight where the normal turns quickly inside a pixel, or it shimmers in a headset.
+  let dx = dpdx(vec3f(n));
+  let dy = dpdy(vec3f(n));
+  let turning = real(min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18));
+  let r2 = rough * rough;
+  let a = sqrt(min(r2 * r2 + turning, 1.0));
+
+  let l = real3(view.to_sun);
+  let h = normalize(l + v);
+  let nl = max(dot(n, l), 0.0);
+  let nh = max(dot(n, h), 0.0);
+  let lh = max(dot(l, h), 0.0);
+  let nxh = cross(n, h);
+  let d = a / (dot(nxh, nxh) + nh * nh * a * a);
+  let spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  let sun = (diffuse + f0 * spec) * real3(view.sun_color) * nl;
+
+  // Karis's fit of the environment BRDF.
+  let ry = 2.0 * dot(n, v) * n.y - v.y;
+  let r = rough * real4(-1.0, -0.0275, -0.572, 0.022) + real4(1.0, 0.0425, 1.04, -0.04);
+  let k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  let mirror = mix(sky(ry, rough), ambient(ry), rough * rough);
+  return sun + diffuse * ambient(n.y) + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
+}
+
+@fragment fn fragment(in: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let away = length(in.to_eye);
+  let v = real3(in.to_eye / away);
+  var n = real3(normalize(in.normal));
+  if (TWO_SIDED && !front) { n = -n; }
+  var c = real3(in.color.rgb);
+  var alpha = real(in.color.a);
+
+  if (SHADE == TEXT) {
+    let edge = textureSample(tex, tex_sampler, in.uv).r;
+    let w = max(0.7 * fwidth(edge), 0.004);
+    alpha *= real(smoothstep(0.5 - w, 0.5 + w, edge));
+  } else if (SHADE == GRID) {
+    // Thin lines are drawn one pixel wide and dimmed instead, and once cells shrink below a pixel the
+    // grid settles to its average, so nothing crawls in the distance.
+    let across = dpdx(in.uv);
+    let down = dpdy(in.uv);
+    let px = vec2f(length(vec2f(across.x, down.x)), length(vec2f(across.y, down.y)));
+    let want = vec2f(material.params.y / material.params.x);
+    let wide = clamp(want, px, vec2f(0.5));
+    let at = 1.0 - abs(fract(in.uv) * 2.0 - 1.0);
+    var line = 1.0 - smoothstep(wide - 1.5 * px, wide + 1.5 * px, at);
+    line *= saturate(want / wide);
+    line = mix(line, want, saturate(px * 2.0 - 1.0));
+    alpha *= real(mix(line.x, 1.0, line.y) * (1.0 - smoothstep(material.params.z, material.params.w, away)));
+  } else if (TEXTURED) {
+    let texel = real4(textureSample(tex, tex_sampler, in.uv));
+    c *= texel.rgb;
+    alpha *= texel.a;
+  }
+
+  if (SHADE == LIT) { c = lit(c, n, v); }
+  if (SHADE == GLOW) {
+    c *= 0.45 + real(material.params.x) * pow(1.0 - saturate(dot(n, v)), real(material.params.y));
+  } else {
+    c += real3(material.emissive);
+  }
+
+  if (!BLEND) { alpha = 1.0; }
+  // A branch on a uniform, so turning fog on never compiles a pipeline.
+  if (view.fog_rate > 0.0 && SHADE != GRID) {
+    let fog = real(smoothstep(0.0, 1.0, (away - view.fog_start) * view.fog_rate));
+    if (ADDITIVE || view.dissolve > 0.0) { alpha *= 1.0 - fog; } else { c = mix(c, sky(max(-v.y, 0.0), 0.0), fog); }
+  }
+  // Premultiplied, so a display that ignores alpha and only adds light still dims what is faint.
+  return vec4f(vec4<real>(encode(c) * alpha, alpha));
+}
+
+struct SkyRay { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
+
+// One triangle over the whole view, at the far end of a reversed depth buffer.
+@vertex fn sky_vertex(@builtin(vertex_index) i: u32) -> SkyRay {
+  let p = vec2f(select(-1.0, 3.0, i == 1u), select(-1.0, 3.0, i == 2u));
+  return SkyRay(vec4f(p, 0.0, 1.0), view.ray.xyz + view.ray_x.xyz * p.x + view.ray_y.xyz * p.y);
+}
+
+@fragment fn sky_fragment(in: SkyRay) -> @location(0) vec4f {
+  // Half a step of noise hides the bands an 8-bit gradient would show.
+  let noise = fract(52.9829189 * fract(dot(in.clip.xy, vec2f(0.06711056, 0.00583715))));
+  return vec4f(vec3f(encode(sky(real(normalize(in.ray).y), 0.0))) + (noise - 0.5) / 255.0, 1.0);
+}
+`;
+
+export function sceneShader(f16) {
+  return (f16 ? REAL_F16 : REAL) + BODY;
+}
+
+/** Draws one mip level from the level above it. */
+export const MIP_SHADER = /* wgsl */ `
+@group(0) @binding(0) var source_sampler: sampler;
+@group(0) @binding(1) var source: texture_2d<f32>;
+struct Corner { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Corner {
+  let p = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+  return Corner(vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0), p);
+}
+@fragment fn fragment(in: Corner) -> @location(0) vec4f { return textureSample(source, source_sampler, in.uv); }
+`;
