@@ -1,0 +1,386 @@
+namespace bxr.live
+
+/// A floor, a named lamp and three unnamed cubes in a row.
+fn room() -> bxr.World {
+    let w = bxr.World.new()
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.3)))
+    let slab = w.mesh(bxr.geo.cuboid(math.Vec3.new(12.0, 0.05, 12.0)))
+    let red = w.material(bxr.Material { color: math.Vec3.new(0.65, 0.03, 0.05) })
+    w.name_material(red, "red")
+    w.name_mesh(cube, "cube")
+    let floor = w.spawn(slab, red, math.Vec3.ZERO)
+    w.set_name(floor, "floor")
+    let lamp = w.spawn(cube, red, math.Vec3.new(0.0, 1.5, -2.0))
+    w.set_name(lamp, "lamp")
+    for i in 0..3u64 { let _ = w.spawn(cube, red, math.Vec3.new(i.to_f32() + 1.0, 1.5, -2.0)) }
+    w
+}
+
+fn ask(mut l: Live, mut w: bxr.World, request: str) -> std.json.Value {
+    let bytes: [u8] = request
+    let reply = l.handle(mut w, bytes)
+    std.json.Value.parse_bytes(reply) ?? std.json.Value.Null
+}
+
+fn ok(v: std.json.Value) -> bool { match v.get_view("ok") { .Some(b) => b.as_bool() ?? false, .None => false } }
+fn problem(v: std.json.Value) -> str { match v.get_view("error") { .Some(b) => b.as_str() ?? "", .None => "" } }
+fn entity(w: bxr.World, name: str) -> bxr.Entity { w.find(name) ?? bxr.Entity { slot: 999, gen: 0 } }
+fn near(a: math.Vec3, b: math.Vec3) -> bool { a.distance(b) < 0.001 }
+
+/// A tint has 8 bits of linear light, so a dark colour can land a step or two off.
+fn looks(w: bxr.World, name: str, want: str) -> bool {
+    let c = read_hex(want) ?? math.Vec3.ZERO
+    seen_colour(w, entity(w, name)).distance(c) < 0.004
+}
+
+test "describe summarises instead of listing" {
+    let w = room()
+    let l = Live.new("[]")
+    let v = ask(mut l, mut w, "{\"op\":\"describe\"}")
+    assert ok(v)
+    assert v.get("entities")? == std.json.Value.from_u64(5)
+    assert v.get("named")?.len() == 2
+    assert v.get("unnamed")?.len() == 1
+    assert v.get("unnamed")?.at(0)?.get("count")? == std.json.Value.from_u64(3)
+}
+
+test "a big world still describes in a few kilobytes" {
+    let w = room()
+    let cube = w.find_mesh("cube") ?? bxr.MeshId { raw: 0 }
+    let red = w.find_material("red") ?? bxr.MaterialId { raw: 0 }
+    for i in 0..5000u64 {
+        let e = w.spawn(cube, red, math.Vec3.new(i.to_f32(), 0.0, 0.0))
+        if i % 2 == 0 { w.set_name(e, "thing $i") }
+    }
+    let l = Live.new("[]")
+    let request: [u8] = "{\"op\":\"describe\"}"
+    assert l.handle(mut w, request).len() < 8000
+}
+
+test "every edit can be undone and redone exactly" {
+    let w = room()
+    let l = Live.new("[]")
+    let edits = [
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[1,2,3],\"rotation\":[10,20,30],\"scale\":2,\"shown\":false,\"param\":0.5}"
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"color\":\"blue\",\"name\":\"night lamp\"}"
+        "{\"op\":\"set\",\"entity\":\"2:3\",\"parent\":\"floor\",\"shape\":\"sphere\"}"
+        "{\"op\":\"spawn\",\"shape\":\"sphere\",\"position\":[0,1,-1],\"size\":0.5,\"color\":\"#00ff00\",\"name\":\"ball\"}"
+        "{\"op\":\"despawn\",\"entity\":\"3:4\"}"
+        "{\"op\":\"despawn\",\"entity\":\"4:5\",\"force\":true}"
+        "{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1,\"emissive\":[1,0,0]}"
+        "{\"op\":\"env\",\"sky_top\":\"black\",\"fog_start\":2,\"fog_end\":9}"
+        "[{\"op\":\"set\",\"entity\":\"floor\",\"move\":[0,1,0]},{\"op\":\"env\",\"exposure\":2}]"
+    ]
+    for edit in edits {
+        let before = l.describe(w, std.json.Value.parse("{\"op\":\"describe\"}")?)?
+        assert ok(ask(mut l, mut w, edit))
+        let after = l.describe(w, std.json.Value.parse("{\"op\":\"describe\"}")?)?
+        assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+        let undone = l.describe(w, std.json.Value.parse("{\"op\":\"describe\"}")?)?
+        assert ok(ask(mut l, mut w, "{\"op\":\"redo\"}"))
+        assert before != after
+        assert count_of(before) == count_of(undone)
+    }
+    // All the way back: the lamp is where it started, under its own name.
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\",\"steps\":9}"))
+    let lamp = entity(w, "lamp")
+    assert near(w.pos(lamp), math.Vec3.new(0.0, 1.5, -2.0))
+    assert w.rot(lamp) == math.Quat.IDENTITY
+    assert w.scale(lamp) == math.Vec3.ONE
+    assert w.shown(lamp)
+    assert hex(seen_colour(w, lamp)) == hex(math.Vec3.new(0.65, 0.03, 0.05))
+    assert w.count() == 5
+    assert w.env.exposure == 1.0
+    assert w.env.fog_start == 0.0
+    assert !(w.find("ball") is .Some(_))
+    // And all the way forward again.
+    assert ok(ask(mut l, mut w, "{\"op\":\"redo\",\"steps\":9}"))
+    assert w.count() == 5
+    assert w.env.exposure == 2.0
+    assert near(w.pos(entity(w, "night lamp")), math.Vec3.new(1.0, 2.0, 3.0))
+    assert ok(ask(mut l, mut w, "{\"op\":\"get\",\"entity\":\"ball\"}"))
+}
+
+fn count_of(described: str) -> std.json.Value {
+    let v = std.json.Value.parse(described) ?? std.json.Value.Null
+    v.get("entities") ?? std.json.Value.Null
+}
+
+test "undo leaves alone what the experience moved in the meantime" {
+    let w = room()
+    let l = Live.new("[]")
+    let lamp = entity(w, "lamp")
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"scale\":3}"))
+    w.set_pos(lamp, math.Vec3.new(7.0, 7.0, 7.0))
+    let late = w.spawn(w.mesh_of(lamp), w.material_of(lamp), math.Vec3.ZERO)
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert w.scale(lamp) == math.Vec3.ONE
+    assert w.pos(lamp) == math.Vec3.new(7.0, 7.0, 7.0)
+    assert w.alive(late)
+}
+
+test "an old id still finds an entity that undo brought back" {
+    let w = room()
+    let l = Live.new("[]")
+    let made = ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0]}")
+    let id = made.get("entities")?.at(0)?.get("id")?.as_str() ?? ""
+    assert ok(ask(mut l, mut w, "{\"op\":\"despawn\",\"entity\":\"$id\"}"))
+    assert !ok(ask(mut l, mut w, "{\"op\":\"get\",\"entity\":\"$id\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"$id\",\"scale\":2}"))
+}
+
+test "a batch is all or nothing" {
+    let w = room()
+    let l = Live.new("[]")
+    let v = ask(mut l, mut w, "[{\"op\":\"set\",\"entity\":\"lamp\",\"scale\":9},{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,0,0]},{\"op\":\"set\",\"entity\":\"lmap\",\"scale\":2}]")
+    assert !ok(v)
+    assert problem(v).contains("Operation 2 failed, so nothing was changed.")
+    assert problem(v).contains("Did you mean \"lamp\"?")
+    assert w.scale(entity(w, "lamp")) == math.Vec3.ONE
+    assert w.count() == 5
+    assert !ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+}
+
+test "a set that fails halfway changes nothing" {
+    let w = room()
+    let l = Live.new("[]")
+    assert !ok(ask(mut l, mut w, "{\"op\":\"set\",\"entities\":[\"lamp\",\"floor\"],\"scale\":2,\"color\":\"no such colour\"}"))
+    assert w.scale(entity(w, "lamp")) == math.Vec3.ONE
+    assert w.scale(entity(w, "floor")) == math.Vec3.ONE
+}
+
+test "errors say what would have worked" {
+    let w = room()
+    let l = Live.new("[]")
+    assert problem(ask(mut l, mut w, "{\"op\":\"paint\"}")).contains("Operations: describe, list")
+    assert problem(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"pos\":[0,0,0]}")).contains("Did you mean \"position\"?")
+    assert problem(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"material\":\"gold\"}")).contains("Materials here: \"red\"")
+    assert problem(ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"dodecahedron\",\"position\":[0,0,0]}")).contains("Shapes: box, rounded box")
+    assert problem(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"name\":\"floor\"}")).contains("Try \"floor 2\"")
+    assert problem(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\"}")).contains("something to change")
+    assert problem(ask(mut l, mut w, "{\"op\":\"get\",\"entity\":\"77:1\"}")).contains("Nothing is named")
+    assert problem(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"parent\":\"lamp\"}")).contains("inside itself")
+}
+
+test "hostile requests are refused, never a trap" {
+    let w = room()
+    let l = Live.new("not json")
+    let deep = std.text.repeat("[", 4000)
+    let requests = [
+        "", " ", "{", "null", "7", "\"set\"", "[]", "[[]]", "[1]", "{}", "{\"op\":5}", "{\"op\":\"set\",\"entity\":{}}"
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[1e999,0,0]}", "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[1,2]}"
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"scale\":-1e300}", "{\"op\":\"set\",\"entity\":\"lamp\",\"grow\":100000,\"scale\":100000}"
+        "{\"op\":\"set\",\"entity\":\"99999999999999999999:1\",\"scale\":1}", "{\"op\":\"get\",\"entity\":\"4294967295:4294967295\"}"
+        "{\"op\":\"get\",\"entity\":\":\"}", "{\"op\":\"get\",\"entity\":\"\"}", "{\"op\":\"set\",\"entity\":\"lamp\",\"mesh\":\"mesh:99999999999\"}"
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"material\":\"material:64\"}", "{\"op\":\"set\",\"entity\":\"lamp\",\"rotation\":[0,0,0,0]}"
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"color\":\"#é\"}", "{\"op\":\"set\",\"entity\":\"lamp\",\"color\":[-1,0,0]}"
+        "{\"op\":\"list\",\"limit\":0}", "{\"op\":\"list\",\"limit\":1e30}", "{\"op\":\"undo\",\"steps\":-1}", "{\"op\":\"undo\"}", "{\"op\":\"redo\"}"
+        "{\"op\":\"pick\",\"head\":[0,0,0,0,0,0,0]}", "{\"op\":\"pick\"}", "{\"op\":\"env\",\"sun_direction\":[0,0,0]}"
+        "{\"op\":\"material\",\"name\":\"\"}", "{\"op\":\"material\",\"name\":\"red\",\"texture\":-1}", "{\"op\":\"set\",\"entity\":\"lamp\",\"name\":\"3:4\"}"
+        "{\"op\":\"list\",\"offset\":18446744073709551615,\"limit\":100}"
+    ]
+    for r in requests {
+        if r == "[]" || r.contains("offset") { let _ = ask(mut l, mut w, r); continue }
+        assert !ok(ask(mut l, mut w, r))
+    }
+    assert !ok(ask(mut l, mut w, deep))
+    let bytes: Vec<u8> = [0xff, 0xfe, 0x00]
+    let _ = l.handle(mut w, bytes)
+    assert w.count() == 5
+}
+
+test "filling the material table is refused with advice" {
+    let w = room()
+    let l = Live.new("[]")
+    let refused = false
+    for i in 0..80u64 {
+        let v = ask(mut l, mut w, "{\"op\":\"material\",\"name\":\"m$i\",\"roughness\":0.5}")
+        if !ok(v) { refused = true; assert problem(v).contains("material table is full") }
+    }
+    assert refused
+    assert w.material_count() < bxr.abi.MAX_MATERIALS
+}
+
+test "a colour is what a person sees, whatever the material" {
+    let w = room()
+    let l = Live.new("[]")
+    // Blue can't be reached by tinting red, so the lamp gets a material that can.
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"color\":\"#2463eb\"}"))
+    assert looks(w, "lamp", "#2463eb")
+    assert hex(seen_colour(w, entity(w, "floor"))) == hex(math.Vec3.new(0.65, 0.03, 0.05))
+    let count = w.material_count()
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"2:3\",\"color\":\"#00ff00\"}"))
+    assert w.material_count() == count
+}
+
+test "degrees survive the trip through a quaternion" {
+    for d in [math.Vec3.new(10.0, 20.0, 30.0), math.Vec3.new(-80.0, 170.0, -5.0), math.Vec3.new(90.0, 40.0, 0.0), math.Vec3.ZERO] {
+        let r = d.scale(std.f32.PI / 180.0)
+        let q = math.Quat.from_euler(.Yxz, r.y, r.x, r.z)
+        let back = degrees(q).scale(std.f32.PI / 180.0)
+        assert math.Quat.from_euler(.Yxz, back.y, back.x, back.z).dot(q).abs() > 0.99999
+    }
+}
+
+test "a new parent leaves a thing where it was" {
+    let w = room()
+    let l = Live.new("[]")
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"floor\",\"rotation\":[0,90,0],\"scale\":2,\"position\":[1,0,1]}"))
+    let lamp = entity(w, "lamp")
+    let at = w.world_pos(lamp)
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"parent\":\"floor\"}"))
+    assert near(w.world_pos(lamp), at)
+    assert !near(w.pos(lamp), at)
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"parent\":null}"))
+    assert near(w.pos(lamp), at)
+    // Through the parent's subtree too.
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"parent\":\"floor\"}"))
+    assert !ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"floor\",\"parent\":\"lamp\"}"))
+}
+
+test "pick finds the triangle in front, not the box around it" {
+    let w = room()
+    let l = Live.new("[]")
+    // From eye height straight ahead at the lamp.
+    let v = ask(mut l, mut w, "{\"op\":\"pick\",\"head\":[0,1.5,0,0,0,0,1]}")
+    assert ok(v)
+    assert v.get("head")?.get("name")? == std.json.Value.Str { value: "lamp" }
+    let away = v.get("head")?.get("distance")?.as_f64() ?? 0.0
+    assert away > 1.84 && away < 1.86
+    // Down at the floor.
+    let down = ask(mut l, mut w, "{\"op\":\"pick\",\"right\":{\"from\":[0,1.5,1],\"direction\":[0,-1,0.1]}}")
+    assert down.get("right")?.get("name")? == std.json.Value.Str { value: "floor" }
+    // A little to the side of the lamp still means the lamp.
+    let beside = ask(mut l, mut w, "{\"op\":\"pick\",\"right\":{\"from\":[0,1.5,0],\"direction\":[0.09,0,-1]}}")
+    assert beside.get("best")? == std.json.Value.Str { value: "1:2" }
+}
+
+test "something in the hand is held, not pointed at" {
+    let w = room()
+    let l = Live.new("[]")
+    assert ok(ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"box\",\"size\":0.1,\"position\":[0,1.5,0],\"name\":\"torch\"}"))
+    let v = ask(mut l, mut w, "{\"op\":\"pick\",\"right\":[0,1.5,0,0,0,0,1]}")
+    assert v.get("right")?.get("name")? == std.json.Value.Str { value: "lamp" }
+    assert v.get("right")?.get("holding_name")? == std.json.Value.Str { value: "torch" }
+}
+
+test "pointing works after the player has moved, and passes through a pointer's own beam" {
+    let w = room()
+    let l = Live.new("[]")
+    // Standing 10 m to the left and turned to face +x, along the row of cubes.
+    w.rig = bxr.input.Rig { pos: math.Vec3.new(-10.0, 0.0, -2.0), yaw: -std.f32.PI / 2.0 }
+    let beam = w.spawn(w.find_mesh("cube") ?? bxr.MeshId { raw: 0 }, bxr.MaterialId { raw: 0 }, math.Vec3.new(-6.0, 1.5, -2.0))
+    let request = "{\"op\":\"pick\",\"right\":[0,1.5,0,0,0,0,1]}"
+    assert ask(mut l, mut w, request).get("best")? == std.json.Value.Str { value: id_text(beam) }
+    w.set_pickable(beam, false)
+    assert ask(mut l, mut w, request).get("right")?.get("name")? == std.json.Value.Str { value: "lamp" }
+    // Hiding a parent hides what it holds.
+    w.attach(entity(w, "lamp"), .Some(entity(w, "floor")))
+    w.set_shown(entity(w, "floor"), false)
+    assert ask(mut l, mut w, request).get("best")? == std.json.Value.Str { value: "2:3" }
+}
+
+test "settled reports what the experience's code wrote over" {
+    let w = room()
+    let l = Live.new("[]")
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"rotation\":[0,45,0],\"scale\":2}"))
+    w.set_rot(entity(w, "lamp"), math.Quat.from_rotation_x(1.0))
+    let v = ask(mut l, mut w, "{\"op\":\"settled\"}")
+    let fields = v.get("overwritten")?.at(0)?.get("fields")?
+    assert fields.len() == 1
+    assert fields.at(0)? == std.json.Value.Str { value: "rotation" }
+}
+
+test "shapes face outward and are a metre across" {
+    for kind in ["box", "rounded box", "sphere", "cylinder", "capsule", "cone", "torus"] {
+        let .Some(m) = shape_mesh(kind) else { assert false; return }
+        let volume: f32 = 0.0
+        let widest: f32 = 0.0
+        for t in 0..m.indices.len() / 3 {
+            let a = corner(m, m.indices[t * 3].to_u64())
+            let b = corner(m, m.indices[t * 3 + 1].to_u64())
+            let c = corner(m, m.indices[t * 3 + 2].to_u64())
+            volume += a.dot(b.cross(c)) / 6.0
+            for p in [a, b, c] { widest = std.f32.max(widest, std.f32.max(p.x, p.y)) }
+            let n = corner_normal(m, m.indices[t * 3].to_u64())
+            let face = b.sub(a).cross(c.sub(a))
+            if face.length() > 0.00001 { assert face.dot(n) > 0.0 }
+        }
+        assert volume > 0.0
+        assert (widest - 0.5).abs() < 0.001
+    }
+}
+
+fn corner_normal(m: bxr.geo.Mesh, i: u64) -> math.Vec3 {
+    let at = i * bxr.abi.VERTEX_STRIDE + 3
+    math.Vec3.new(m.verts[at], m.verts[at + 1], m.verts[at + 2])
+}
+
+// ── Hot reload ─────────────────────────────────────────────────────────────────────────────────
+
+test "rebuilt code keeps what happened and wins where it changed" {
+    let old = room()
+    let l = Live.new("[]")
+    let base = l.pack(old, "")
+    assert ok(ask(mut l, mut old, "[{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[3,1,-3],\"color\":\"blue\"},{\"op\":\"spawn\",\"shape\":\"sphere\",\"position\":[0,2,-2],\"name\":\"moon\",\"material\":{\"color\":\"gold\"}},{\"op\":\"env\",\"exposure\":2}]"))
+    old.rig.pos = math.Vec3.new(4.0, 0.0, -1.0)
+    let now = l.pack(old, "score 7")
+    assert packed_game(now) == "score 7"
+
+    // The new code moves an unnamed cube, repaints nothing, and adds a mesh and a material.
+    let w = bxr.World.new()
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.3)))
+    let slab = w.mesh(bxr.geo.cuboid(math.Vec3.new(12.0, 0.05, 12.0)))
+    let _ = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let red = w.material(bxr.Material { color: math.Vec3.new(0.65, 0.03, 0.05) })
+    let _ = w.material(bxr.Material { roughness: 0.123 })
+    w.name_material(red, "red")
+    w.name_mesh(cube, "cube")
+    let floor = w.spawn(slab, red, math.Vec3.ZERO)
+    w.set_name(floor, "floor")
+    let lamp = w.spawn(cube, red, math.Vec3.new(0.0, 1.5, -2.0))
+    w.set_name(lamp, "lamp")
+    let first = w.spawn(cube, red, math.Vec3.new(9.0, 9.0, 9.0))
+    let _ = w.spawn(cube, red, math.Vec3.new(2.0, 1.5, -2.0))
+    let _ = w.spawn(cube, red, math.Vec3.new(3.0, 1.5, -2.0))
+
+    let fresh = Live.new("[]")
+    let report = std.json.Value.parse_bytes(fresh.resume(mut w, base, now))?
+    assert ok(report)
+    assert near(w.pos(lamp), math.Vec3.new(3.0, 1.0, -3.0))
+    assert looks(w, "lamp", "#2463eb")
+    assert w.pos(first) == math.Vec3.new(9.0, 9.0, 9.0)
+    assert w.env.exposure == 2.0
+    assert w.rig.pos == math.Vec3.new(4.0, 0.0, -1.0)
+    let moon = entity(w, "moon")
+    assert w.mesh_name(w.mesh_of(moon)) == "shape sphere"
+    assert looks(w, "moon", "#e6b325")
+    assert w.count() == 6
+    assert w.material_at(bxr.MaterialId { raw: 1 }).roughness == 0.123
+    // It is still a live entity, so it can still be removed, and it survives another rebuild.
+    let gone = ask(mut fresh, mut w, "{\"op\":\"despawn\",\"entity\":\"moon\"}")
+    assert gone.get("removed")?.len() == 1
+}
+
+test "resume refuses bytes it can't read and leaves the world alone" {
+    let w = room()
+    let l = Live.new("[]")
+    let good = l.pack(w, "")
+    let junk: [u8] = "nonsense"
+    assert !ok(std.json.Value.parse_bytes(l.resume(mut w, junk, good))?)
+    assert !ok(std.json.Value.parse_bytes(l.resume(mut w, good, good[0..60]))?)
+    assert w.count() == 5
+}
+
+test "an experience's tools are listed and checked by name" {
+    let l = Live.new("[{\"name\":\"start wave\",\"description\":\"Begin.\",\"params\":{}}]")
+    let w = room()
+    let yes: [u8] = "{\"op\":\"tool\",\"name\":\"start wave\",\"args\":{\"size\":3}}"
+    let no: [u8] = "{\"op\":\"tool\",\"name\":\"@load\",\"args\":{}}"
+    let .Some(c) = l.tool_call(yes) else { assert false; return }
+    assert number_arg(c.args, "size") == .Some(3.0)
+    assert l.tool_call(no) is .None
+    let v = std.json.Value.parse_bytes(l.handle(mut w, no))?
+    assert problem(v).contains("start wave")
+}
