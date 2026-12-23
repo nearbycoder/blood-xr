@@ -27,7 +27,7 @@ test('a GLB is parsed in a worker and delivered', async (t) => {
     await new Promise((done) => {
       const loader = createLoader({
         renderer: { setMesh: (id, vertices, indices) => calls.push(id, vertices.length / 8, indices.length / 3) },
-        experience: { h: 1n, e: { bxr_loaded: (h, ...rest) => calls.push(...rest) } },
+        experience: { loaded: (...rest) => calls.push(...rest) },
         onProgress: done,
       });
       loader.handle('ball.glb', 0, 5); // Relative to the page.
@@ -112,7 +112,7 @@ test('missing files are replaced and named once', async (t) => {
           setMesh: (id, vertices) => seen.push(['mesh', id, vertices.length]),
           setTexture: (id, source) => seen.push(['texture', id, source.width]),
         },
-        experience: { h: 1n, e: { bxr_loaded: () => {} } },
+        experience: { loaded: () => {} },
         onProgress: (p) => p.done === 2 && done(),
       });
       loader.handle('gone.glb', 0, 1);
