@@ -1,0 +1,328 @@
+/// Ten thousand starlings at dusk. They gather over a ruined pier, follow an open hand, break before a
+/// fist or a falcon, and carry a wave when a hand sweeps past.
+namespace murmuration
+
+pub const WANTS: u32 = 7
+
+/// The same flight for every device. Metres and seconds.
+priv fn flight() -> bxr.anim.FlockSpec {
+    bxr.anim.FlockSpec {
+        center: HOME, half: WIDE
+        sight: 1.55, personal: 0.72, separation: 5.0, alignment: 4.4, cohesion: 8.5
+        wander: 4.2, homing: 15.0, cruise: 8.5, agility: 30.0, stagger: 4
+    }
+}
+
+/// Half the size of the roost, drifting and led.
+const WIDE: math.Vec3 = math.Vec3 { x: 17.0, y: 7.5, z: 13.0 }
+const GATHERED: math.Vec3 = math.Vec3 { x: 10.0, y: 6.0, z: 9.0 }
+const HOME: math.Vec3 = math.Vec3 { x: -4.0, y: 13.0, z: -34.0 }
+/// Where the middle of the flock's sky sits in a real room, and how small it is there.
+const ROOM: math.Vec3 = math.Vec3 { x: 0.0, y: 1.55, z: -1.7 }
+const SMALL: f32 = 0.062
+/// Clear lenses show about 70 degrees, so everything draws closer to the middle of it.
+const SMALLER: f32 = 0.045
+
+pub const TOOLS: str = r#"[{
+    "name": "falcon",
+    "description": "Send the falcon through the middle of the flock now. It takes about two seconds."
+}, {
+    "name": "gather",
+    "description": "Call the flock to a place for a while, in metres in the room or on the jetty. x is right, y is up, -z is ahead. Outdoors the birds look best 25 to 40 metres away and above the water. A hand that leads them comes first.",
+    "params": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "seconds": {"type": "number", "description": "20 if left out"}}, "required": ["x", "y", "z"]}
+}, {
+    "name": "birds",
+    "description": "Set the most birds that may fly, from 1200 to 10000. Fewer still fly if the device can't keep up.",
+    "params": {"type": "object", "properties": {"most": {"type": "number"}}, "required": ["most"]}
+}]"#
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "falcon" {
+        g.falcon.stoop(g.middle)
+        g.hunt = 7.0
+        return "The falcon is on its way."
+    }
+    if name == "gather" {
+        let x = bxr.live.number_arg(args, "x") ?? return "\"x\", \"y\" and \"z\" are numbers, in metres."
+        let y = bxr.live.number_arg(args, "y") ?? return "\"y\" is a number, in metres."
+        let z = bxr.live.number_arg(args, "z") ?? return "\"z\" is a number, in metres."
+        g.called = g.stage.to_sky(math.Vec3.new(x, y, z))
+        g.called_for = std.f32.clamp(bxr.live.number_arg(args, "seconds") ?? 20.0, 0.0, 600.0)
+        return "The flock is coming, and stays for ${g.called_for} seconds."
+    }
+    if name == "birds" {
+        let most = bxr.live.number_arg(args, "most") ?? return "\"most\" is a number; up to ${g.pace.most} fly."
+        return "Up to ${g.pace.limit(most)} birds fly."
+    }
+    if name == "@save" {
+        let numbers: u32 = if g.figures.on { 1 } else { 0 }
+        return "{\"most\":${g.pace.most},\"birds\":${g.pace.count},\"time\":${g.time},\"numbers\":${numbers}}"
+    }
+    if name == "@load" {
+        if bxr.live.number_arg(args, "most") is .Some(most) { let _ = g.pace.limit(most) }
+        if bxr.live.number_arg(args, "birds") is .Some(birds) {
+            // What the device carried a moment ago, it still can.
+            let n = std.f32.clamp(birds, 0.0, g.pace.most.to_f32()).to_u64() / 4 * 4
+            g.pace.count = n
+            g.pace.want = n
+        }
+        g.time = bxr.live.number_arg(args, "time") ?? g.time
+        if (bxr.live.number_arg(args, "numbers") ?? 0.0) > 0.5 { g.figures.set(mut w, true) }
+        return "loaded"
+    }
+    ""
+}
+
+pub struct Game {
+    pub flock: bxr.anim.Flock
+    pub pace: Pace
+    pub birds: Birds
+    pub shore: Shore
+    pub conductor: Conductor
+    pub falcon: Falcon
+    look: FalconLook
+    pub figures: Figures
+    hint: bxr.ui.Text
+    hint_glow: f32
+    hint_for: u32
+    tracker: bxr.input.Tracker
+    pub stage: Stage
+    mode: u32
+    /// Where the roost has drifted to.
+    home: math.Vec3
+    /// How far it drifts: all the way round outdoors, less in a room.
+    roam: f32
+    /// How gathered the roost is, from 0 to 1.
+    held: f32
+    /// Where an agent has called the flock, and for how many seconds more.
+    called: math.Vec3
+    called_for: f32
+    /// Middle of the flock, smoothed.
+    pub middle: math.Vec3
+    time: f32
+    hunt: f32
+    hush: f32
+    lap: f32
+    rng: bxr.anim.Rng
+}
+
+const HINT_MOUSE: str = "Move to lead them.  Press to scatter them."
+const HINT_HAND: str = "An open hand leads them.  A fist scatters them."
+const HINT_CONTROLLER: str = "Point to lead them.  The trigger scatters them."
+
+pub fn setup(mut w: bxr.World) -> Game {
+    w.env = dusk()
+    let shore = Shore.new(mut w)
+    let birds = Birds.new(mut w)
+    let look = FalconLook.new(mut w)
+    let k = kit(mut w)
+    let figures = Figures.new(mut w, k)
+    let hint = bxr.ui.Text.new(mut w, k, HINT_CONTROLLER, bxr.input.Pose { pos: HINT_AT, rot: math.Quat.IDENTITY },
+        bxr.ui.TextStyle { size: HINT_SIZE, align: .Center, color: 0xffe9d2 })
+    hint.set(mut w, HINT_HAND)
+    hint.set(mut w, HINT_MOUSE)
+    let flock = bxr.anim.Flock.new(FULL, flight(), 7)
+    let pace = Pace {}
+    flock.set_count(pace.count)
+    // They are already up when you arrive.
+    for _ in 0..240u64 { flock.step(1.0 / 60.0) }
+    flock.lures.reserve(12)
+    Game {
+        flock, pace, birds, shore, conductor: Conductor {}, falcon: Falcon {}, look, figures
+        hint, hint_glow: 1.0, hint_for: 0, tracker: bxr.input.Tracker.new(), stage: Stage {}
+        mode: bxr.abi.MODE_FLAT, home: HOME, roam: 1.0, held: 0.0, called: HOME, called_for: 0.0, middle: HOME, time: 0.0, hunt: 5.0, hush: 0.0, lap: 1.0
+        rng: bxr.anim.Rng.new(5)
+    }
+}
+
+const HINT_AT: math.Vec3 = math.Vec3 { x: 0.0, y: 0.80, z: -3.1 }
+const HINT_SIZE: f32 = 0.066
+
+/// Moves the show between the shore and a real room.
+priv fn Game.settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.mode == f.mode { return }
+    g.mode = f.mode
+    g.pace.restart()
+    let room = f.mode == bxr.abi.MODE_AR
+    let clear = f.blend == bxr.abi.BLEND_ADDITIVE
+    g.roam = if clear { 0.3 } else if room { 0.55 } else { 1.0 }
+    g.birds.dress(mut w, clear)
+    g.stage = if room {
+        Stage { scale: if clear { SMALLER } else { SMALL }, sky: HOME, room: ROOM, bird: 0.8 }
+    } else {
+        Stage {}
+    }
+    g.shore.show(mut w, !room)
+    w.env = dusk()
+    if room {
+        w.env.fog_start = 0.0
+        w.env.sun_dir = math.Vec3.new(0.3, -0.8, -0.5)
+        w.env.sun_color = math.Vec3.new(1.6, 1.4, 1.2)
+    }
+    let near: f32 = if room { 0.55 } else { 1.0 }
+    g.hint.set_style(mut w, bxr.ui.TextStyle { size: HINT_SIZE * near, align: .Center, color: 0xffe9d2 })
+    g.hint.place(mut w, bxr.input.Pose {
+        pos: math.Vec3.new(0.0, 1.6 - (1.6 - HINT_AT.y) * near, HINT_AT.z * near), rot: math.Quat.IDENTITY
+    })
+}
+
+priv fn plumage(blend: u32, room: bool) -> Plumage {
+    if blend == bxr.abi.BLEND_ADDITIVE {
+        // Dark birds would be invisible on clear lenses, so these are made of evening light.
+        Plumage {
+            dark: math.Vec3.new(0.42, 0.34, 0.30), warm: math.Vec3.new(0.6, 0.34, 0.12)
+            haze: math.Vec3.new(0.3, 0.25, 0.25), fade: 160.0
+        }
+    } else if room {
+        Plumage {
+            dark: math.Vec3.new(0.022, 0.019, 0.026), warm: math.Vec3.new(0.55, 0.30, 0.13)
+            haze: math.Vec3.new(0.06, 0.05, 0.06), fade: 160.0
+        }
+    } else {
+        Plumage {
+            dark: math.Vec3.new(0.016, 0.012, 0.020), warm: math.Vec3.new(0.30, 0.115, 0.05)
+            haze: math.Vec3.new(0.40, 0.21, 0.19), fade: 240.0
+        }
+    }
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = f.dt
+    g.time += dt
+    g.settle(mut w, f)
+    let room = g.mode == bxr.abi.MODE_AR
+    g.tracker.update(f)
+    let acts = players(g.tracker, f)
+    let busy = g.figures.touch(mut w, g.tracker, acts)
+    let wants = asks(g.tracker, acts, f.head, busy)
+    g.conductor.step(wants, g.stage, room, dt)
+
+    g.pace.step(dt, if f.mode == bxr.abi.MODE_FLAT { 0.0 } else { f.refresh_hz })
+    g.flock.set_count(g.pace.count)
+
+    let eye = g.stage.to_sky(f.head.pos)
+    g.find_middle(dt)
+    g.steer(dt)
+    g.stalk(mut w, dt)
+    // In a room the birds are small, and a face is as big as ever.
+    let clear: f32 = if room { 0.8 / g.stage.scale } else { 4.5 }
+    g.conductor.lures(eye, clear, g.falcon, mut g.flock.lures)
+    g.flock.step(dt)
+
+    let sun = if room { math.Vec3.new(-0.3, 0.8, 0.5) } else { SUN }
+    g.birds.draw(mut w, g.flock, g.stage, plumage(f.blend, room), sun, eye, dt)
+    g.look.draw(mut w, g.falcon, g.stage, f.blend == bxr.abi.BLEND_ADDITIVE, dt)
+    if !room { g.shore.step(mut w, g.time) }
+    g.listen(mut w, f.head.pos, room, dt)
+    g.guide(mut w, acts, dt)
+    if g.figures.wants(dt) {
+        let c = count(w, f, g.birds, g.flock, g.stage, g.shore, !room, g.look.triangles)
+        g.figures.write(mut w, g.flock.count(), c)
+    }
+    g.figures.update(mut w, dt, f.blend)
+}
+
+/// A few hundred birds say well enough where the flock is.
+priv fn Game.find_middle(mut g: Game, dt: f32) {
+    let all = g.flock.positions()
+    let sum = math.Vec3.ZERO
+    let n: f32 = 0.0
+    let i: u64 = 0
+    while i < all.len() {
+        sum = sum.add(all[i])
+        n += 1.0
+        i += 37
+    }
+    if n > 0.0 { g.middle = bxr.anim.damp_vec3(g.middle, sum.scale(1.0 / n), 6.0, dt) }
+}
+
+/// Drifts the roost round the pier and over the jetty, or towards whoever is leading.
+priv fn Game.steer(mut g: Game, dt: f32) {
+    let t = g.time
+    let goal = HOME.add(math.Vec3.new(
+        std.f32.sin(t * 0.13) * 15.0,
+        std.f32.sin(t * 0.21) * 2.5,
+        std.f32.sin(t * 0.083) * 15.0,
+    ).scale(g.roam))
+    let rate: f32 = 0.5
+    let hold: f32 = 0.0
+    if g.conductor.goal() is .Some(led) {
+        goal = goal.lerp(led.0, led.1 * 0.9)
+        rate = 1.4
+        hold = led.1
+    } else if g.called_for > 0.0 {
+        g.called_for -= dt
+        goal = g.called
+        rate = 1.4
+        hold = 1.0
+    }
+    g.held = bxr.anim.damp(g.held, hold, 1.2, dt)
+    // Left to themselves they fill the sky. Led, they draw in, or most would be out of sight.
+    g.flock.spec.half = WIDE.lerp(GATHERED, g.held)
+    g.flock.spec.homing = 15.0 + 11.0 * g.held
+    g.home = bxr.anim.damp_vec3(g.home, goal, rate, dt)
+    g.flock.spec.center = g.home
+}
+
+/// Sends the falcon: where someone struck, or by itself once nobody has asked for anything.
+priv fn Game.stalk(mut g: Game, mut w: bxr.World, dt: f32) {
+    if g.conductor.struck is .Some(at) {
+        g.falcon.stoop(at)
+        g.hunt = 7.0
+        w.sound(bxr.abi.SND_WHOOSH, g.stage.to_room(at), 0.9, 0.62)
+    } else if g.conductor.idle > 3.0 {
+        g.hunt -= dt
+        if g.hunt < 0.0 && g.falcon.state == .Waiting {
+            g.hunt = g.rng.range(6.0, 10.0)
+            g.falcon.stoop(g.middle)
+            g.conductor.wave(g.middle, 0.8)
+            w.sound(bxr.abi.SND_WHOOSH, g.stage.to_room(g.middle), 0.7, 0.55)
+        }
+    }
+    g.falcon.step(g.middle, dt)
+}
+
+/// Wings when birds are near, and water under the boards. Both are quiet.
+priv fn Game.listen(mut g: Game, mut w: bxr.World, ear: math.Vec3, room: bool, dt: f32) {
+    g.hush -= dt
+    if g.hush < 0.0 {
+        g.hush = g.rng.range(0.22, 0.4)
+        let all = g.flock.positions()
+        if all.len() > 0 {
+            // The nearest of a few, picked afresh each time, so it moves about.
+            let best = g.stage.to_room(all[g.rng.below(all.len().to_u32()).to_u64()])
+            for _ in 0..12u64 {
+                let p = g.stage.to_room(all[g.rng.below(all.len().to_u32()).to_u64()])
+                if p.distance(ear) < best.distance(ear) { best = p }
+            }
+            let away = best.distance(ear) / g.stage.scale
+            let gain = std.f32.clamp(1.0 - away / 40.0, 0.0, 1.0)
+            if gain > 0.05 { w.sound(bxr.abi.SND_WHOOSH, best, gain * 0.20, g.rng.range(1.7, 2.4)) }
+        }
+    }
+    if room { return }
+    g.lap -= dt
+    if g.lap < 0.0 {
+        g.lap = g.rng.range(1.8, 3.6)
+        let at = math.Vec3.new(g.rng.range(-3.0, 3.0), WATER, g.rng.range(-4.0, 2.0))
+        w.sound(bxr.abi.SND_WHOOSH, at, 0.10, g.rng.range(0.34, 0.5))
+    }
+}
+
+/// Says what to do until it has been done, and again after a long quiet.
+priv fn Game.guide(mut g: Game, mut w: bxr.World, acts: [bxr.interact.Actor; 2], dt: f32) {
+    let kind: u32 = 0
+    for i in 0..2u64 {
+        let s = g.tracker.hands[i].source
+        if s == .Controller { kind = 2 }
+        if s == .Hand { kind = 1 }
+    }
+    if kind != g.hint_for {
+        g.hint_for = kind
+        g.hint.set(mut w, if kind == 0 { HINT_MOUSE } else if kind == 1 { HINT_HAND } else { HINT_CONTROLLER })
+    }
+    let known = g.conductor.led > 2.5 && g.conductor.scatters > 0
+    let want: f32 = if g.figures.on || (known && g.conductor.idle < 25.0) { 0.0 } else { 1.0 }
+    g.hint_glow = bxr.anim.damp(g.hint_glow, want, 3.0, dt)
+    g.hint.show(mut w, g.hint_glow > 0.5)
+}
