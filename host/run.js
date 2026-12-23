@@ -360,6 +360,8 @@ class App {
   #fail(error) {
     this.error = error;
     this.#music?.stop();
+    this.#music = null;
+    this.#tune = '';
     this.#hear();
     this.xr?.end();
     if (this.#options.onError) this.#options.onError(error);
@@ -442,6 +444,9 @@ class App {
         case abi.EVENT_MUSIC:
           this.#playMusic(f[at + 1], x.events[at + 2], f[at + 3]);
           break;
+        case abi.EVENT_SONG:
+          this.#playSong(x.text(a), f[at + 2], f[at + 3], f[at + 4], f[at + 5]);
+          break;
         case abi.EVENT_LOG:
           console.log(x.text(a));
           break;
@@ -465,20 +470,41 @@ class App {
   }
 
   async #playMusic(bpm, seed, volume) {
-    const tune = `${bpm} ${seed} ${volume}`;
+    if (!this.#changeTune(`${bpm} ${seed} ${volume}`) || !(bpm > 0)) return;
+    const tune = this.#tune;
+    const { createTrack } = await import('./audio/music.js');
+    if (this.#tune === tune) await this.#startMusic(createTrack({ audio: this.audio, bpm, seed, volume }));
+  }
+
+  async #playSong(url, bpm, offset, volume, from) {
+    const tune = `${url} ${bpm} ${offset} ${volume} ${from}`;
+    if (!this.#changeTune(tune)) return;
+    try {
+      const { createSong } = await import('./audio/song.js');
+      if (this.#tune !== tune) return;
+      await this.#startMusic(createSong({ audio: this.audio, url: new URL(url, this.base), bpm, offset, volume, from }));
+    } catch (error) {
+      // The experience goes on without it.
+      console.error(error);
+    }
+  }
+
+  /** Stops what is playing. False if it is the same tune, which a rebuilt experience asked for again. */
+  #changeTune(tune) {
     const kept = this.#tuneKept && tune === this.#tune;
     this.#tuneKept = false;
+    if (kept) return false;
     this.#tune = tune;
-    if (kept) return;
     this.#music?.stop();
     this.#music = null;
-    if (!(bpm > 0)) return;
-    const { createTrack } = await import('./audio/music.js');
-    const track = createTrack({ audio: this.audio, bpm, seed, volume });
-    this.#music = track;
-    await track.ready;
+    return true;
+  }
+
+  async #startMusic(music) {
+    this.#music = music;
+    await music.ready;
     // Sound may still be waiting for a press.
-    while (this.#music === track && !track.start()) await new Promise((done) => setTimeout(done, 100));
+    while (this.#music === music && !music.start()) await new Promise((done) => setTimeout(done, 100));
   }
 
   // Storage throws in private windows and when full. Losing a high score is better than stopping.
