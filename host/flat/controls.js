@@ -526,7 +526,8 @@ class FlatControls {
     input[abi.IN_VIEW_COUNT] = 1;
     // Left over from a headset session, these would be ghosts.
     input[abi.IN_POINTERS] = input[abi.IN_POINTERS + abi.POINTER_STRIDE] = 0;
-    input[abi.IN_PLANE_COUNT] = input[abi.IN_LIGHT] = 0;
+    input[abi.IN_PLANE_COUNT] = input[abi.IN_LIGHT] = input[abi.IN_REFRESH_HZ] = 0;
+    input[abi.IN_BLEND] = abi.BLEND_OPAQUE;
     this.#writeHead(input);
 
     let extra = 0;
