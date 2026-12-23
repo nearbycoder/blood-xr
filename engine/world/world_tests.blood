@@ -1,0 +1,99 @@
+namespace bxr
+
+fn looking_ahead() -> bxr.input.Frame {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.view_count = 1
+    f.views[0] = bxr.input.View {
+        view: math.Mat4.IDENTITY
+        proj: math.Mat4.perspective_rh_no(1.2, 1.0, 0.1, 100.0)
+    }
+    f
+}
+
+struct Buffers {
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn buffers() -> Buffers {
+    Buffers {
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 64, 0.0)
+        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 16, 0)
+        events: Vec.filled(bxr.abi.EVENT_STRIDE * 16, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn run(mut w: World, f: bxr.input.Frame, mut b: Buffers) {
+    w.finish(f, mut b.out, mut b.inst, mut b.draws, mut b.events, mut b.env)
+}
+
+test "objects behind the viewer are culled and the rest share one draw" {
+    let w = World.new()
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let plain = w.material(Material {})
+    let _ = w.spawn(cube, plain, math.Vec3.new(0.0, 0.0, -5.0))
+    let _ = w.spawn(cube, plain, math.Vec3.new(1.0, 0.0, -5.0))
+    let _ = w.spawn(cube, plain, math.Vec3.new(0.0, 0.0, 5.0))
+    let f = looking_ahead()
+    let b = buffers()
+    run(mut w, f, mut b)
+    assert b.out[bxr.abi.OUT_DRAWS] == 1
+    assert b.out[bxr.abi.OUT_INSTANCES] == 2
+    assert b.out[bxr.abi.OUT_CULLED] == 1
+    assert b.out[bxr.abi.OUT_TRIANGLES] == 24
+}
+
+test "a despawned handle goes stale and its slot is reused" {
+    let w = World.new()
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let plain = w.material(Material {})
+    let a = w.spawn(cube, plain, math.Vec3.ZERO)
+    w.despawn(a)
+    let b = w.spawn(cube, plain, math.Vec3.ZERO)
+    assert !w.alive(a)
+    assert w.alive(b)
+    assert a.slot == b.slot
+    assert w.count() == 1
+}
+
+test "a warm frame does not allocate" {
+    let w = World.new()
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let plain = w.material(Material {})
+    for i in 0..50u64 { let _ = w.spawn(cube, plain, math.Vec3.new(0.0, 0.0, -2.0 - i.to_f32() * 0.1)) }
+    let f = looking_ahead()
+    let b = buffers()
+    run(mut w, f, mut b)
+    let before = std.perf.heap_allocs()
+    w.begin()
+    run(mut w, f, mut b)
+    assert std.perf.heap_allocs() == before
+}
+
+test "a load queued during setup survives until the host reads it" {
+    let w = World.new()
+    let _ = w.load_texture("brick.ktx2")
+    w.begin()
+    let f = looking_ahead()
+    let b = buffers()
+    run(mut w, f, mut b)
+    assert b.out[bxr.abi.OUT_EVENTS] == 1
+    assert b.events[bxr.abi.EV_KIND] == bxr.abi.EVENT_LOAD
+    w.begin()
+    run(mut w, f, mut b)
+    assert b.out[bxr.abi.OUT_EVENTS] == 0
+}
+
+test "saved values come back" {
+    let w = World.new()
+    let key: [u8] = "best"
+    let value: [u8] = "120"
+    w.restore(key, value)
+    assert (w.saved("best") ?? "") == "120"
+}

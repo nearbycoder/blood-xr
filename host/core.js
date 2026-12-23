@@ -1,0 +1,126 @@
+// Runs a Blood experience: loads the wasm, owns the shared buffers and steps it once per frame.
+// Nothing here touches the DOM, WebXR or a GPU, so it runs in Node, a worker or a page.
+import * as abi from './abi.js';
+
+const decoder = new TextDecoder();
+
+export class ExperienceError extends Error {}
+
+export class Experience {
+  static async load(source) {
+    const bytes = source instanceof Response || source instanceof Promise ? null : source;
+    const { instance } = bytes
+      ? await WebAssembly.instantiate(bytes, {})
+      : await WebAssembly.instantiateStreaming(source, {});
+    return new Experience(instance.exports);
+  }
+
+  constructor(exports) {
+    this.e = exports;
+    exports.__wasm_call_ctors?.();
+    const cfg = this.#alloc(abi.CFG_WORDS);
+    this.h = exports.bxr_boot(cfg, abi.CFG_WORDS);
+    const words = new Uint32Array(exports.memory.buffer, cfg, abi.CFG_WORDS).slice();
+    if (words[abi.CFG_VERSION] !== abi.VERSION) {
+      throw new ExperienceError(
+        `This experience uses host contract ${words[abi.CFG_VERSION]}; this host speaks ${abi.VERSION}.`,
+      );
+    }
+    this.wants = words[abi.CFG_WANTS];
+    this.targetHz = words[abi.CFG_TARGET_HZ];
+    this.maxInstances = words[abi.CFG_MAX_INSTANCES];
+
+    // One allocation per buffer, for the life of the experience.
+    this.size = {
+      input: abi.IN_WORDS,
+      out: abi.OUT_WORDS,
+      inst: words[abi.CFG_MAX_INSTANCES] * abi.INSTANCE_STRIDE,
+      draws: words[abi.CFG_MAX_DRAWS] * abi.DRAW_STRIDE,
+      events: words[abi.CFG_MAX_EVENTS] * abi.EVENT_STRIDE,
+      env: abi.ENV_WORDS,
+      materials: abi.MAX_MATERIALS * abi.MATERIAL_STRIDE,
+      scratch: 1024,
+    };
+    this.at = Object.fromEntries(Object.entries(this.size).map(([name, n]) => [name, this.#alloc(n)]));
+    this.meshRevs = [];
+    this.meshRev = 0;
+    this.materialRev = 0;
+    this.#view();
+  }
+
+  #alloc(words) {
+    const at = this.e.blood_alloc(words * 4, 16) >>> 0;
+    if (!at) throw new ExperienceError(`Out of memory allocating ${words * 4} bytes.`);
+    return at;
+  }
+
+  // Growing wasm memory detaches every view, so rebuild them only when that happens.
+  #view() {
+    const b = this.e.memory.buffer;
+    if (b === this.buffer) return;
+    this.buffer = b;
+    const f32 = (name) => new Float32Array(b, this.at[name], this.size[name]);
+    const u32 = (name) => new Uint32Array(b, this.at[name], this.size[name]);
+    this.input = f32('input');
+    this.inst = f32('inst');
+    this.env = f32('env');
+    this.materials = f32('materials');
+    this.out = u32('out');
+    this.draws = u32('draws');
+    this.events = u32('events');
+    this.eventFloats = f32('events');
+    this.scratch = u32('scratch');
+  }
+
+  /** Steps the experience. Fill `this.input` first; read `out`, `inst`, `draws`, `env` after. */
+  frame() {
+    const { at, size } = this;
+    this.e.bxr_frame(
+      this.h, at.input, size.input, at.out, size.out, at.inst, size.inst,
+      at.draws, size.draws, at.events, size.events, at.env, size.env,
+    );
+    this.#view();
+  }
+
+  /** Hands new meshes and materials to a renderer. Costs two comparisons when nothing changed. */
+  sync(renderer) {
+    if (this.out[abi.OUT_MESH_REV] !== this.meshRev) this.#syncMeshes(renderer);
+    if (this.out[abi.OUT_MATERIAL_REV] !== this.materialRev) {
+      this.materialRev = this.out[abi.OUT_MATERIAL_REV];
+      this.e.bxr_copy_materials(this.h, this.at.materials, this.size.materials);
+      this.#view();
+      renderer.setMaterials(this.materials, this.out[abi.OUT_MATERIAL_COUNT]);
+    }
+  }
+
+  #syncMeshes(renderer) {
+    this.meshRev = this.out[abi.OUT_MESH_REV];
+    const count = this.out[abi.OUT_MESH_COUNT];
+    for (let id = 0; id < count; id++) {
+      this.e.bxr_mesh_info(this.h, id, this.at.scratch, abi.MESH_INFO_WORDS);
+      this.#view();
+      const [vertices, indices, rev] = this.scratch;
+      if (this.meshRevs[id] === rev) continue;
+      this.meshRevs[id] = rev;
+      const words = vertices * abi.VERTEX_STRIDE;
+      const v = this.#alloc(words);
+      const i = this.#alloc(indices);
+      this.e.bxr_copy_mesh(this.h, id, v, words, i, indices);
+      this.#view();
+      renderer.setMesh(id, new Float32Array(this.buffer, v, words), new Uint32Array(this.buffer, i, indices));
+      this.e.blood_free(v, words * 4);
+      this.e.blood_free(i, indices * 4);
+    }
+  }
+
+  text(id) {
+    const bytes = this.size.scratch * 4;
+    const n = this.e.bxr_copy_text(this.h, id, this.at.scratch, bytes) >>> 0;
+    this.#view();
+    return decoder.decode(new Uint8Array(this.buffer, this.at.scratch, Math.min(n, bytes)));
+  }
+
+  free() {
+    this.e.bxr_free(this.h);
+  }
+}

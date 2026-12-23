@@ -1,0 +1,120 @@
+# Architecture
+
+Blood XR runs one experience, unchanged, on Meta Quest 3 and Android XR. The experience and the
+engine are written in [Blood](https://blood-lang.org) and compile to a single WebAssembly module. A
+small host connects that module to the device.
+
+```
+ your experience (Blood)
+ engine packages (Blood)          one .wasm, no imports
+ ─────────── host contract: engine/abi/abi.blood ───────────
+ web host (JavaScript)            WebXR, WebGL2/WebGPU, Web Audio
+ native host (planned)            OpenXR, Vulkan, AAudio
+```
+
+## The contract
+
+The host owns a few flat buffers inside the module's memory. Each frame it fills `input`, calls
+`bxr_frame`, then reads `out`, `inst`, `draws`, `events` and `env`. Blood writes instance data in
+the exact layout the GPU reads, so nothing is converted or copied between them. Every offset is
+named and documented in [`engine/abi/abi.blood`](../engine/abi/abi.blood), and `host/abi.js` is
+generated from it.
+
+The contract never mentions a browser. That is what makes a downloadable app possible later: an
+OpenXR host fills the same buffers, and Blood already targets `android-arm64`, which both headsets
+run. Keep it that way. A feature that only a browser could provide belongs in the host.
+
+## Rules for speed
+
+A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The browser needs part of it.
+
+1. **Nothing allocates in a warm frame**, in Blood or JavaScript. Blood tests assert it with
+   `std.perf.heap_allocs()`. In JavaScript: no closures, spreads, array literals, destructured
+   iterables or `for...of` on hot paths.
+2. **One draw per mesh and material**, instanced. Entities stay sorted, so a frame is one pass.
+3. **Both eyes in one pass** where multiview exists. Cull once against both eyes.
+4. **Render straight to the headset's buffer.** An intermediate target loses MSAA and foveation.
+5. **Shade forward, with few lights.** No screen-space effects.
+6. **Measure on the device.** Numbers from a laptop only compare one build with another, and are
+   never published as headset numbers.
+
+## The bridge between headsets
+
+| | Quest 3 | Galaxy XR (Android XR) |
+|---|---|---|
+| Default input | Controllers, hands optional | Hands |
+| Multiview | `OCULUS_multiview`, with MSAA | Detect at runtime |
+| Refresh rate | Chosen from `supportedFrameRates` | Detect at runtime |
+| Depth, planes, hit test | Detect at runtime | Detect at runtime |
+
+Features are always detected, never inferred from the device's name. `IN_DEVICE` exists for tuning
+defaults and for showing the right controller model.
+
+Experiences read intent, such as `grab` or `select`, from `bxr.input`, which maps a trigger, a
+pinch, a gaze-and-pinch and a mouse click to the same action. On a flat page the host drives the
+right-hand record from the mouse, so an experience works without a headset and without extra code.
+
+## Packages
+
+| Folder | Namespace | Purpose |
+|---|---|---|
+| `engine/abi` | `bxr.abi` | The host contract |
+| `engine/geo` | `bxr.geo` | Procedural meshes, bounds, mesh queries |
+| `engine/input` | `bxr.input` | Typed input and intent |
+| `engine/world` | `bxr` | Entities, materials, culling, events |
+| `engine/phys` | `bxr.phys` | Rigid bodies |
+| `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
+| `engine/interact` | `bxr.interact` | Grab, throw, point, poke, locomotion |
+| `engine/ui` | `bxr.ui` | Text and panels in space |
+| `host/core.js` | | Runs the module; no DOM, no GPU |
+| `host/gl`, `host/gpu` | | Renderers |
+| `host/xr` | | Sessions, device profiles, input |
+| `host/flat`, `host/audio`, `host/assets` | | Page controls, sound, loading |
+| `host/run.js`, `host/element.js` | | Putting it on a page |
+
+Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
+other beyond that.
+
+## Renderer interface
+
+Both renderers export `create…Renderer(canvas, options)`, which resolves to `null` if unsupported.
+
+```js
+renderer.kind                                   // 'webgl2' | 'webgpu'
+renderer.capabilities                           // { multiview, msaa, foveation }
+renderer.setMesh(id, vertices, indices)         // copies; views die when wasm memory grows
+renderer.setMaterials(table, count)             // Float32Array, MATERIAL_STRIDE per material
+renderer.setTexture(id, source)                 // ImageBitmap, or { format, width, height, levels }
+renderer.begin(x)                               // once per frame: upload instances
+renderer.drawFlat(x)                            // view 0 to the canvas
+await renderer.bindSession(session, options)    // { scale, foveation, samples }
+renderer.drawXR(x, xrFrame, viewerPose)
+renderer.unbindSession()
+```
+
+`x` is an `Experience` from `host/core.js`. Colours are linear until the last line of the fragment
+shader, where both renderers apply exposure, `c / (1 + c)` and an sRGB curve.
+
+## Host modules
+
+```js
+// host/xr/session.js
+await openSession({ mode, wants, renderer })    // { session, space, features, end() }
+await supportedModes()                          // { vr, ar }
+// host/xr/input.js
+createXRInput(session, space)                   // { write(frame, pose, input), pulse(hand, strength, ms) }
+// host/flat/controls.js
+createFlatControls(canvas)                      // { write(input, width, height, dt), dispose() }
+// host/audio/audio.js
+createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, url) }
+// host/assets/index.js
+await loadMesh(url)                             // { vertices, indices, radius }
+await loadTexture(url, gl)                      // a renderer.setTexture source
+```
+
+## Roadmap
+
+1. **Web engine.** This repository today.
+2. **Installable.** A web manifest and offline cache, so an experience installs from the headset's
+   browser and opens without a network.
+3. **Native.** An OpenXR host for `android-arm64`, producing one APK for both headsets.

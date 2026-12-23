@@ -1,0 +1,389 @@
+/// Entities live in parallel arrays indexed by slot. `order` lists live slots sorted by material
+/// and mesh and is rebuilt only when that set changes, so a frame is one linear pass that culls,
+/// writes instances and starts a new draw whenever the key changes.
+namespace bxr
+
+/// A handle that goes stale when its entity is despawned.
+@derive(Copy, Eq)
+pub struct Entity { pub slot: u32, pub gen: u32 }
+
+@derive(Copy, Eq)
+pub struct MeshId { pub raw: u32 }
+
+/// Buffer sizes an experience asks its host for.
+pub const MAX_INSTANCES: u64 = 16384
+pub const MAX_DRAWS: u64 = 512
+pub const MAX_EVENTS: u64 = 128
+
+const WHITE: u32 = 0xffff_ffff
+
+priv struct MeshSlot {
+    mesh: bxr.geo.Mesh
+    radius: f32
+    triangles: u32
+    rev: u32
+}
+
+pub struct World {
+    pub env: Env = Env {}
+    priv pos: Vec<math.Vec3> = []
+    priv rot: Vec<math.Quat> = []
+    priv scale: Vec<math.Vec3> = []
+    priv color: Vec<u32> = []
+    priv param: Vec<f32> = []
+    priv radius: Vec<f32> = []
+    /// Material in the high half, mesh in the low half.
+    priv key: Vec<u32> = []
+    priv gen: Vec<u32> = []
+    priv live: Vec<bool> = []
+    priv shown: Vec<bool> = []
+    priv free: Vec<u32> = []
+    priv order: Vec<u32> = []
+    priv order_stale: bool = false
+    priv meshes: Vec<MeshSlot> = []
+    priv mesh_rev: u32 = 0
+    priv materials: Vec<Material> = []
+    priv material_rev: u32 = 0
+    priv events: Vec<u32> = []
+    priv texts: Vec<str> = []
+    priv delivered: bool = false
+    priv next_texture: u32 = 2
+    priv next_sound: u32 = 64
+    priv saved: Map<str, str> = Map.new()
+}
+
+pub fn World.new() -> World { World {} }
+
+// ── Meshes and materials ───────────────────────────────────────────────────────────────────────
+
+pub fn World.mesh(mut w: World, move m: bxr.geo.Mesh) -> MeshId {
+    let id = w.meshes.len().to_u32()
+    let radius = m.radius()
+    let triangles = (m.indices.len() / 3).to_u32()
+    w.mesh_rev += 1
+    w.meshes.push(MeshSlot { mesh: m, radius, triangles, rev: w.mesh_rev })
+    MeshId { raw: id }
+}
+
+pub fn World.material(mut w: World, m: Material) -> MaterialId {
+    let id = w.materials.len().to_u32()
+    assert id.to_u64() < bxr.abi.MAX_MATERIALS
+    w.materials.push(m)
+    w.material_rev += 1
+    MaterialId { raw: id }
+}
+
+/// Reserves a mesh the host loads from `url`. It draws nothing until it arrives.
+pub fn World.load_mesh(mut w: World, url: str) -> MeshId {
+    let id = w.mesh(bxr.geo.Mesh.new())
+    w.load(url, bxr.abi.LOAD_MESH, id.raw)
+    id
+}
+
+/// Reserves a texture for `Material.texture`.
+pub fn World.load_texture(mut w: World, url: str) -> u32 {
+    let id = w.next_texture
+    w.next_texture += 1
+    w.load(url, bxr.abi.LOAD_TEXTURE, id)
+    id
+}
+
+/// Reserves a sound for [`World.sound`].
+pub fn World.load_sound(mut w: World, url: str) -> u32 {
+    let id = w.next_sound
+    w.next_sound += 1
+    w.load(url, bxr.abi.LOAD_SOUND, id)
+    id
+}
+
+priv fn World.load(mut w: World, url: str, kind: u32, id: u32) {
+    let t = text(mut w, url)
+    event(mut w, bxr.abi.EVENT_LOAD, t, kind, id, math.Vec3.ZERO)
+}
+
+/// The host finished a load. Meshes report the bounding radius and triangle count that culling
+/// and statistics need, because their vertices stay on the host's side.
+pub fn World.loaded(mut w: World, kind: u32, id: u32, radius: f32, triangles: u32) {
+    if kind != bxr.abi.LOAD_MESH { return }
+    w.meshes[id.to_u64()].radius = radius
+    w.meshes[id.to_u64()].triangles = triangles
+    for i in 0..w.key.len() {
+        if (w.key[i] & 0xffff) == id { w.radius[i] = radius }
+    }
+}
+
+// ── Saved values ───────────────────────────────────────────────────────────────────────────────
+
+/// Keeps a value on this device for the next visit.
+pub fn World.save(mut w: World, key: str, value: str) {
+    w.saved.insert(key.clone(), value.clone())
+    let k = text(mut w, key)
+    let v = text(mut w, value)
+    event(mut w, bxr.abi.EVENT_SAVE, k, v, 0, math.Vec3.ZERO)
+}
+
+pub fn World.saved(w: World, key: str) -> Option<str> { w.saved.lookup(key) }
+
+/// The host hands back one pair saved on an earlier visit.
+pub fn World.restore(mut w: World, key: [u8], value: [u8]) {
+    let k = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => return }
+    let v = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return }
+    w.saved.insert(k, v)
+}
+
+// ── Entities ───────────────────────────────────────────────────────────────────────────────────
+
+pub fn World.spawn(mut w: World, mesh: MeshId, material: MaterialId, at: math.Vec3) -> Entity {
+    let key = (material.raw << 16) | mesh.raw
+    let radius = w.meshes[mesh.raw.to_u64()].radius
+    w.order_stale = true
+    if w.free.len() == 0 {
+        w.pos.push(at)
+        w.rot.push(math.Quat.IDENTITY)
+        w.scale.push(math.Vec3.ONE)
+        w.color.push(WHITE)
+        w.param.push(0.0)
+        w.radius.push(radius)
+        w.key.push(key)
+        w.gen.push(1)
+        w.live.push(true)
+        w.shown.push(true)
+        return Entity { slot: w.pos.len().to_u32() - 1, gen: 1 }
+    }
+    let slot = w.free.pop() ?? 0
+    let i = slot.to_u64()
+    w.pos[i] = at
+    w.rot[i] = math.Quat.IDENTITY
+    w.scale[i] = math.Vec3.ONE
+    w.color[i] = WHITE
+    w.param[i] = 0.0
+    w.radius[i] = radius
+    w.key[i] = key
+    w.live[i] = true
+    w.shown[i] = true
+    Entity { slot, gen: w.gen[i] }
+}
+
+pub fn World.alive(w: World, e: Entity) -> bool {
+    let i = e.slot.to_u64()
+    i < w.gen.len() && w.live[i] && w.gen[i] == e.gen
+}
+
+/// Removes an entity. A stale handle does nothing.
+pub fn World.despawn(mut w: World, e: Entity) {
+    if !w.alive(e) { return }
+    let i = e.slot.to_u64()
+    w.live[i] = false
+    w.gen[i] = w.gen[i] + 1
+    w.free.push(e.slot)
+    w.order_stale = true
+}
+
+pub fn World.count(w: World) -> u64 { w.pos.len() - w.free.len() }
+
+/// The slot of a live entity. A stale handle is a bug in the experience, so it traps.
+priv fn slot(w: World, e: Entity) -> u64 {
+    assert w.alive(e)
+    e.slot.to_u64()
+}
+
+pub fn World.pos(w: World, e: Entity) -> math.Vec3 { w.pos[slot(w, e)] }
+pub fn World.rot(w: World, e: Entity) -> math.Quat { w.rot[slot(w, e)] }
+pub fn World.scale(w: World, e: Entity) -> math.Vec3 { w.scale[slot(w, e)] }
+
+pub fn World.set_pos(mut w: World, e: Entity, v: math.Vec3) { let i = slot(w, e); w.pos[i] = v }
+pub fn World.set_rot(mut w: World, e: Entity, v: math.Quat) { let i = slot(w, e); w.rot[i] = v }
+pub fn World.set_scale(mut w: World, e: Entity, v: math.Vec3) { let i = slot(w, e); w.scale[i] = v }
+/// Tint from [`rgba`]; it multiplies the material colour.
+pub fn World.set_color(mut w: World, e: Entity, v: u32) { let i = slot(w, e); w.color[i] = v }
+pub fn World.set_param(mut w: World, e: Entity, v: f32) { let i = slot(w, e); w.param[i] = v }
+pub fn World.set_shown(mut w: World, e: Entity, v: bool) { let i = slot(w, e); w.shown[i] = v }
+
+// ── Events ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn event(mut w: World, kind: u32, a: u32, b: u32, c: u32, d: math.Vec3) {
+    w.events.push(kind)
+    w.events.push(a)
+    w.events.push(b)
+    w.events.push(c)
+    w.events.push(d.x.to_bits())
+    w.events.push(d.y.to_bits())
+    w.events.push(d.z.to_bits())
+    w.events.push(0)
+}
+
+/// Plays a `bxr.abi.SND_*` sound at a point in the world.
+pub fn World.sound(mut w: World, id: u32, at: math.Vec3, gain: f32, pitch: f32) {
+    event(mut w, bxr.abi.EVENT_SOUND, id, gain.to_bits(), pitch.to_bits(), at)
+}
+
+/// Buzzes a hand (0 left, 1 right). Hands without a controller ignore it.
+pub fn World.haptic(mut w: World, hand: u32, strength: f32, ms: f32) {
+    event(mut w, bxr.abi.EVENT_HAPTIC, hand, strength.to_bits(), ms.to_bits(), math.Vec3.ZERO)
+}
+
+priv fn text(mut w: World, s: str) -> u32 {
+    w.texts.push(s.clone())
+    w.texts.len().to_u32() - 1
+}
+
+/// Opens the experience at `url`.
+pub fn World.navigate(mut w: World, url: str) {
+    let id = text(mut w, url)
+    event(mut w, bxr.abi.EVENT_NAVIGATE, id, 0, 0, math.Vec3.ZERO)
+}
+
+pub fn World.log(mut w: World, message: str) {
+    let id = text(mut w, message)
+    event(mut w, bxr.abi.EVENT_LOG, id, 0, 0, math.Vec3.ZERO)
+}
+
+// ── Frame ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Drops the events the host has read. Call before the experience updates. Events queued during
+/// setup wait for the first frame.
+pub fn World.begin(mut w: World) {
+    if w.delivered {
+        w.events.clear()
+        w.texts.clear()
+    }
+    w.delivered = true
+}
+
+priv fn World.reorder(mut w: World) {
+    w.order.clear()
+    for i in 0..w.live.len() {
+        if w.live[i] { w.order.push(i.to_u32()) }
+    }
+    let keys = w.key.view_of()
+    w.order.sort_by { a, b => std.Ord.cmp(keys[a.to_u64()], keys[b.to_u64()]) }
+    w.order_stale = false
+}
+
+/// Six inward planes (normal xyz, distance) that hold everything either eye can see.
+pub fn frustum(f: bxr.input.Frame) -> [f32; 24] {
+    let out: [f32; 24] = [0.0; 24]
+    let head = f.views[0].proj.mul(f.views[0].view).transpose()
+    let rows = [head.x_axis, head.y_axis, head.z_axis]
+    for i in 0..3u64 {
+        plane(mut out, i * 2, head.w_axis, rows[i], 1.0)
+        plane(mut out, i * 2 + 1, head.w_axis, rows[i], -1.0)
+    }
+    if f.view_count == 2 {
+        // The right edge belongs to the right eye.
+        let right = f.views[1].proj.mul(f.views[1].view).transpose()
+        plane(mut out, 1, right.w_axis, right.x_axis, -1.0)
+    }
+    out
+}
+
+priv fn plane(mut out: [f32; 24], i: u64, w: math.Vec4, row: math.Vec4, sign: f32) {
+    let n = math.Vec3.new(w.x + row.x * sign, w.y + row.y * sign, w.z + row.z * sign)
+    let inv = 1.0 / std.f32.max(n.length(), 0.000001)
+    out[i * 4] = n.x * inv
+    out[i * 4 + 1] = n.y * inv
+    out[i * 4 + 2] = n.z * inv
+    out[i * 4 + 3] = (w.w + row.w * sign) * inv
+}
+
+/// Writes everything the host needs to draw this frame. Call after the experience updates.
+pub fn World.finish(
+    mut w: World, f: bxr.input.Frame,
+    mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32],
+) {
+    if w.order_stale { w.reorder() }
+    let planes = frustum(f)
+    let max_inst = inst.len() / bxr.abi.INSTANCE_STRIDE
+    let max_draws = draws.len() / bxr.abi.DRAW_STRIDE
+    let n: u64 = 0
+    let nd: u64 = 0
+    let culled: u32 = 0
+    let tris: u32 = 0
+    let open_key: u32 = std.u32.MAX
+    for slot in w.order {
+        let i = slot.to_u64()
+        if !w.shown[i] { continue }
+        let p = w.pos[i]
+        let s = w.scale[i]
+        let r = -w.radius[i] * std.f32.max(s.x.abs(), std.f32.max(s.y.abs(), s.z.abs()))
+        let seen = true
+        let k: u64 = 0
+        while k < 24 {
+            if planes[k] * p.x + planes[k + 1] * p.y + planes[k + 2] * p.z + planes[k + 3] < r { seen = false; break }
+            k += 4
+        }
+        if !seen { culled += 1; continue }
+        if n == max_inst { break }
+        let key = w.key[i]
+        if key != open_key {
+            if nd == max_draws { break }
+            let d = nd * bxr.abi.DRAW_STRIDE
+            draws[d + bxr.abi.DRAW_MESH] = key & 0xffff
+            draws[d + bxr.abi.DRAW_MATERIAL] = key >> 16
+            draws[d + bxr.abi.DRAW_FIRST] = n.to_u32()
+            draws[d + bxr.abi.DRAW_COUNT] = 0
+            open_key = key
+            nd += 1
+        }
+        let d = (nd - 1) * bxr.abi.DRAW_STRIDE + bxr.abi.DRAW_COUNT
+        draws[d] = draws[d] + 1
+        tris += w.meshes[(key & 0xffff).to_u64()].triangles
+        let q = w.rot[i]
+        let at = n * bxr.abi.INSTANCE_STRIDE
+        inst[at] = p.x
+        inst[at + 1] = p.y
+        inst[at + 2] = p.z
+        inst[at + 3] = std.f32.from_bits(w.color[i])
+        inst[at + 4] = q.x
+        inst[at + 5] = q.y
+        inst[at + 6] = q.z
+        inst[at + 7] = q.w
+        inst[at + 8] = s.x
+        inst[at + 9] = s.y
+        inst[at + 10] = s.z
+        inst[at + 11] = w.param[i]
+        n += 1
+    }
+    let ne = std.num.min(w.events.len(), events.len())
+    for i in 0..ne { events[i] = w.events[i] }
+    w.env.write(mut env)
+    out[bxr.abi.OUT_DRAWS] = nd.to_u32()
+    out[bxr.abi.OUT_INSTANCES] = n.to_u32()
+    out[bxr.abi.OUT_EVENTS] = (ne / bxr.abi.EVENT_STRIDE).to_u32()
+    out[bxr.abi.OUT_MESH_REV] = w.mesh_rev
+    out[bxr.abi.OUT_MESH_COUNT] = w.meshes.len().to_u32()
+    out[bxr.abi.OUT_MATERIAL_REV] = w.material_rev
+    out[bxr.abi.OUT_MATERIAL_COUNT] = w.materials.len().to_u32()
+    out[bxr.abi.OUT_ENTITIES] = w.count().to_u32()
+    out[bxr.abi.OUT_CULLED] = culled
+    out[bxr.abi.OUT_TRIANGLES] = tris
+}
+
+// ── Reads the host makes when a revision moves ─────────────────────────────────────────────────
+
+/// Vertex count, index count and revision of a mesh.
+pub fn World.mesh_info(w: World, id: u32, mut out: [u32]) {
+    let slot = w.meshes[id.to_u64()]
+    out[0] = slot.mesh.vertex_count().to_u32()
+    out[1] = slot.mesh.indices.len().to_u32()
+    out[2] = slot.rev
+}
+
+pub fn World.copy_mesh(w: World, id: u32, mut verts: [f32], mut indices: [u32]) {
+    let slot = w.meshes[id.to_u64()]
+    for i in 0..slot.mesh.verts.len() { verts[i] = slot.mesh.verts[i] }
+    for i in 0..slot.mesh.indices.len() { indices[i] = slot.mesh.indices[i] }
+}
+
+pub fn World.copy_materials(w: World, mut out: [f32]) {
+    for i in 0..w.materials.len() { w.materials[i].write(mut out, i * bxr.abi.MATERIAL_STRIDE) }
+}
+
+/// Copies event text `id` as UTF-8 and returns its full byte length.
+pub fn World.copy_text(w: World, id: u32, mut out: [u8]) -> u32 {
+    let i = id.to_u64()
+    if i >= w.texts.len() { return 0 }
+    let bytes: [u8] = w.texts[i]
+    for k in 0..std.num.min(bytes.len(), out.len()) { out[k] = bytes[k] }
+    bytes.len().to_u32()
+}

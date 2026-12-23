@@ -1,0 +1,27 @@
+// Chrome with an emulated headset. `flat` runs on the real GPU; `multiview` uses a software GPU that
+// supports OVR_multiview2, so that path can be tested off-headset.
+import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright-core';
+import { serve } from '../../tools/serve.mjs';
+
+const iwer = readFileSync(new URL('../../node_modules/iwer/build/iwer.min.js', import.meta.url), 'utf8');
+
+export async function open(path, { headset = false, multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
+  const { server, port } = await serve();
+  const args = ['--enable-unsafe-webgpu', ...(multiview ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : [])];
+  const browser = await chromium.launch({ channel: 'chrome', headless: true, args });
+  const page = await browser.newPage({ viewport });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  if (headset) {
+    await page.addInitScript({
+      content: `${iwer};
+        window.headset = new IWER.XRDevice(IWER.metaQuest3);
+        window.headset.installRuntime({ forceInstall: true });
+        window.headset.position.set(0, 1.6, 0);`,
+    });
+  }
+  await page.goto(`http://localhost:${port}${path}`);
+  return { page, errors, close: async () => { await browser.close(); server.close(); } };
+}
