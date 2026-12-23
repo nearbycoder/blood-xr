@@ -71,7 +71,7 @@ test('the bar walks to each room, and the floor takes a click', async (t) => {
 test('beside the pool the page shows somebody their own worlds', async (t) => {
   const { page, errors } = await visit(t);
   await press(page, [207, 500]);
-  const list = page.locator('blood-xr dialog');
+  const list = page.locator('blood-xr dialog[aria-labelledby="title"]');
   await list.locator('.said', { hasText: 'None yet' }).waitFor();
   assert.ok((await head(page))[2] > 4.7, 'and nobody went anywhere');
   await shot(page, 'yours');

@@ -44,7 +44,7 @@ async function visit(t, { headset = false, script, at: path = '/demos/hello/' } 
   return { page, errors, again, go, shot: (name) => page.screenshot({ path: `dist/shots/worlds-${name}.png` }) };
 }
 
-const box = (page) => page.locator('blood-xr dialog');
+const box = (page) => page.locator('blood-xr dialog[aria-labelledby="title"]');
 const press = (page, name) => page.locator('blood-xr').getByRole('button', { name, exact: true }).click();
 const here = (page) => page.evaluate(() => ({ name: app.world?.name ?? null, path: location.pathname, title: document.title, changes: app.changes, wasm: app.url.pathname }));
 const build3 = (page) => page.evaluate(async () => {
@@ -72,7 +72,7 @@ test('by hand on a page: a new world, built, saved, left and opened again', { ti
   assert.equal(count, 3);
 
   await press(page, 'Your worlds');
-  await box(page).locator('input').fill('Harbour');
+  await box(page).getByLabel('What to call it').fill('Harbour');
   await press(page, 'Save');
   await box(page).locator('li b', { hasText: 'Harbour' }).waitFor();
   assert.equal(await box(page).locator('li').count(), 1, 'it only had no name yet');
