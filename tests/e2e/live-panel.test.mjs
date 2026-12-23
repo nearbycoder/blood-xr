@@ -24,14 +24,14 @@ test('asked by voice, done by an agent, and taken back on the panel', { timeout:
     headset.controllers.right.updateButtonValue('trigger', 1);
   }, SPOTS.talk);
   await page.waitForFunction(() => app.live.state.talking);
-  await page.evaluate(async () => { speech.on.say('make this one'); await me.frames(10); });
+  await page.evaluate(async () => { speech.on.say('give this one'); await me.frames(10); });
   await shot('listening');
   // The ray may leave the panel while they talk.
   await page.evaluate(async () => { await me.aim('right', [1, 1, -2]); await me.frames(10); });
   assert.equal((await state()).talking, true);
-  await page.evaluate(() => { speech.on.say('make this one gold'); headset.controllers.right.updateButtonValue('trigger', 0); });
+  await page.evaluate(() => { speech.on.say('give this one a gold hat'); headset.controllers.right.updateButtonValue('trigger', 0); });
   const heard = await agent.call('wait_for_user', { timeout_seconds: 10 });
-  assert.equal(heard.data.text, 'make this one gold');
+  assert.equal(heard.data.text, 'give this one a gold hat');
   assert.equal(heard.data.how, 'spoken');
   const { pointing, pointing_at_start: start } = heard.all[1];
   assert.equal((start ?? pointing).best, '1:2');
