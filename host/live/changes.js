@@ -36,6 +36,7 @@ function one(request, reply) {
     }
     case 'paint': return `painted a surface${colour(reply.entities?.[0]?.color) && ` ${colour(reply.entities[0].color)}`}`;
     case 'spawn': return `added ${calls(reply.entities?.[0])}`;
+    case 'model': return `made ${reply.name ?? request.name}`;
     case 'despawn': return `took away ${things([...(reply.removed ?? []), ...(reply.hidden ?? [])])}`;
     case 'material': return `material ${reply.material}`;
     case 'env': return Object.keys(request).length > 1 ? 'light and sky' : '';

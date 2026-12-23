@@ -97,6 +97,21 @@ test('a poster waits for a press, nothing on the page moves, and focus follows',
   assert.deepEqual(errors, []);
 });
 
+test('`ready` has the app, even where the live module comes after the first picture', async (t) => {
+  const { page, errors, ready, events } = await show(t, `<meta name="bxr-live" content="x">
+    <blood-xr src="${HELLO}" activate="click"></blood-xr>
+    <script>document.querySelector('blood-xr').addEventListener('ready', (e) => { window.had = Boolean(e.target.app); });</script>`);
+  await page.route('**/host/live/index.js', async (route) => {
+    await new Promise((done) => setTimeout(done, 700));
+    await route.fulfill({ contentType: 'text/javascript', body: 'export const start = () => {};' });
+  });
+  await page.getByRole('button', { name: /^Start/ }).click();
+  await ready();
+  assert.equal(await page.evaluate(() => window.had), true);
+  assert.deepEqual(await events(), ['ready']);
+  assert.deepEqual(errors, []);
+});
+
 test('starting with a click leaves no focus frame', async (t) => {
   const { page, ready } = await show(t, `<blood-xr src="${HELLO}" poster='${POSTER}' activate="click"></blood-xr>`);
   await page.getByRole('button', { name: /Start/ }).click();

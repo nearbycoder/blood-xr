@@ -36,7 +36,7 @@ export class Journal {
 
   get length() { return this.#lines.length; }
 
-  /** Adds a line and shows it everywhere: `who` is you, agent, remark, news or step. */
+  /** Adds a line and shows it everywhere: `who` is you, agent, remark, news or step. `web` marks what may quote a web page. */
   add(line) {
     const made = { n: this.#next++, at: Date.now(), ...line, text: clean(line.text, 8000) };
     this.#lines.push(made);
@@ -119,10 +119,12 @@ export class Journal {
     this.#timer = null;
     let left = SAVED;
     const lines = [], inside = {};
-    for (const l of this.#lines.toReversed()) {
+    for (const line of this.#lines.toReversed()) {
+      // What a web page said isn't written down: another conversation might read this file and believe it.
+      const l = line.web ? { ...line, peek: undefined } : line;
       if ((left -= JSON.stringify(l).length) < 0) break;
       lines.unshift(l);
-      const parts = this.#inside.get(l.n)?.filter((p) => p.kind !== 'picture');
+      const parts = l.web ? null : this.#inside.get(l.n)?.filter((p) => p.kind !== 'picture');
       if (parts?.length && size(parts) < left / 2) { inside[l.n] = parts; left -= size(parts) * 1.1; }
     }
     // Written beside it and moved into place, so that a stop in the middle leaves the old one whole.

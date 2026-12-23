@@ -73,7 +73,8 @@ test('W walks, a drag turns, and walls hold', async (t) => {
   const [, , , fx] = await head(page);
   await page.mouse.move(300, 250);
   await page.mouse.down();
-  await page.mouse.move(700, 250, { steps: 12 });
+  // Aim past both southern gates, at the wall beside them.
+  await page.mouse.move(1050, 250, { steps: 12 });
   await page.mouse.up();
   await page.waitForTimeout(80);
   assert.ok(Math.abs((await head(page))[3] - fx) > 0.3, 'the view followed the drag');
@@ -83,6 +84,18 @@ test('W walks, a drag turns, and walls hold', async (t) => {
   const [x, , z] = await head(page);
   assert.ok(Math.abs(x) < 6.5 && z < 6.4, `still inside, at ${x} ${z}`);
   assert.deepEqual(errors, []);
+});
+
+test('walking through the second southern gate opens Breaker 09', async (t) => {
+  const { page } = await visit(t);
+  await page.mouse.move(700, 250);
+  await page.mouse.down();
+  await page.mouse.move(300, 250, { steps: 12 });
+  await page.mouse.up();
+  await page.keyboard.down('KeyS');
+  await page.waitForURL('**/demos/crusher/', { timeout: 10000 });
+  await page.keyboard.up('KeyS');
+  await ready(page);
 });
 
 test('a slider and a colour change the vase, and the browser keeps it', async (t) => {

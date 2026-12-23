@@ -67,6 +67,9 @@ override TEXTURED: bool = false;
 override TUBE: bool = false;
 override CUT: bool = false;
 override ROUND: bool = false;
+// SHADE_MADE is LIT with more to it, and draws one of these patterns.
+override MADE: bool = false;
+override PATTERN: u32 = 0;
 
 const UNLIT = 0u;
 const LIT = 1u;
@@ -88,10 +91,12 @@ struct Surface {
   // Metres past the plane of a cut.
   @location(7) past: f32,
   // A place on a wet skin, and its clock. For liquid, the place in the mesh's own space from where its
-  // picture was taken.
+  // picture was taken. For a model, a place on it in metres, and how much light gets there.
   @location(8) skin: vec4f,
   // How the mesh is turned, for liquid.
   @location(9) @interpolate(flat, either) rotation: vec4f,
+  // Where a model faces before it is turned, and the axis of its grain.
+  @location(10) facing: vec4f,
 }
 
 // How far a pixel reaches in the distances of the letters' picture, from how its place there changes.
@@ -151,6 +156,16 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
   out.skin = vec4f(position * scale.xyz * material.params.y, scale.w);
+  if (SHADE == WORN) {
+    let rgb = u32(uv.x);
+    let light = vec3f(vec3u(rgb, rgb >> 8u, rgb >> 16u) & vec3u(255u)) / 127.5;
+    out.skin = vec4f(light * light, 0.0);
+    out.uv = vec2f(floor(uv.y / 256.0), uv.y % 256.0) / 255.0;
+  }
+  if (MADE) {
+    out.skin = vec4f(position, uv.x);
+    out.facing = vec4f(normal, uv.y);
+  }
   if (SHADE == LIQUID) { out.skin = vec4f(position * scale.xyz - material.params.xyz, 0.0); out.rotation = rotation; }
   if (SHADE == TEXT || SHADE == INLAY) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
@@ -241,6 +256,169 @@ fn lit(base: real3, n: real3, v: real3, at: vec3f, rotation: vec4f) -> real3 {
   return sun + diffuse * ambient(n.y) + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 
+fn hash(p: vec3f) -> real {
+  var q = fract(p * 0.1031);
+  q += dot(q, q.zyx + 31.32);
+  return real(fract((q.x + q.y) * q.z));
+}
+// Smooth noise from 0 to 1, one bump to a unit.
+fn swirl(p: vec3f) -> real {
+  let i = floor(p);
+  let t = real3(p - i);
+  let f = t * t * (3.0 - 2.0 * t);
+  return mix(
+    mix(mix(hash(i), hash(i + vec3f(1, 0, 0)), f.x), mix(hash(i + vec3f(0, 1, 0)), hash(i + vec3f(1, 1, 0)), f.x), f.y),
+    mix(mix(hash(i + vec3f(0, 0, 1)), hash(i + vec3f(1, 0, 1)), f.x), mix(hash(i + vec3f(0, 1, 1)), hash(i + vec3f(1, 1, 1)), f.x), f.y), f.z);
+}
+// How much of the second colour there is, how high the surface stands, how much rougher it is, and how
+// bright this brick, board or tile is among the others. p is in units of the pattern, along its grain.
+fn made_pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
+  var o = real4(0.0, 0.0, 0.0, 1.0);
+  // What is smaller than a pixel would only sparkle.
+  let near = real(1.0 - smoothstep(0.25, 0.7, px));
+  if (PATTERN == 1u) {
+    let a = swirl(vec3f((p.x + p.z) * 60.0, p.y * 0.6, (p.x - p.z) * 60.0));
+    o = real4(a * 0.6 * real(1.0 - smoothstep(0.01, 0.04, px)), 0.0, (a - 0.5) * 0.25, 1.0);
+  } else if (PATTERN == 2u) {
+    let q = vec3f(p.x, p.y * 0.12, p.z);
+    let d = length(q.xz + vec2f(0.31, 0.17)) * 5.0 + f32(swirl(q * 2.3)) * 2.6;
+    let ring = real(fract(d));
+    let fibre = swirl(vec3f(p.x * 34.0, p.y * 1.3, p.z * 34.0));
+    let fine = real(1.0 - smoothstep(0.02, 0.05, px));
+    o = real4(ring * ring * (1.0 - smoothstep(0.86, 1.0, ring)) * 0.85 + (fibre - 0.4) * 0.5 * fine, -fibre * 0.02 * fine, 0.08 * ring, 1.0);
+  } else if (PATTERN == 3u) {
+    let a = swirl(p * 2.1);
+    let b = swirl(p * 6.3 + 3.7);
+    let c = swirl(p * 19.0);
+    let far = real(1.0 - smoothstep(0.03, 0.08, px));
+    o = real4(clamp(a * 0.7 + b * 0.5 + (c - 0.5) * 0.4 * far - 0.25, 0.0, 1.0), (b * 0.05 + c * 0.025 * far) * near, 0.0, 1.0);
+  } else if (PATTERN == 4u) {
+    let warp = f32(swirl(p * 1.7)) * 2.2;
+    let a = 1.0 - abs(2.0 * swirl(p * 1.3 + warp) - 1.0);
+    let b = 1.0 - abs(2.0 * swirl(p * 3.9 - warp) - 1.0);
+    o = real4(clamp(pow(a, 9.0) + pow(b, 12.0) * 0.45 + 0.12 * a, 0.0, 1.0), 0.0, 0.0, 1.0);
+  } else if (PATTERN == 5u) {
+    var q = vec2f(uv.x, uv.y * 2.9);
+    let row = floor(q.y);
+    q.x += 0.5 * fract(row * 0.5) * 2.0;
+    let e = 0.5 - abs(fract(q) - 0.5);
+    let joint = real(1.0 - smoothstep(0.018, 0.04 + px, min(e.x, e.y * 0.36)));
+    let one = hash(vec3f(floor(q.x), row, 3.0));
+    let grit = swirl(p * 26.0) * near;
+    o = real4(joint * (1.0 - smoothstep(0.3, 0.9, real(px))), (1.0 - joint) * 0.05 + grit * 0.012, 0.0, 0.7 + 0.5 * one + 0.12 * grit);
+  } else if (PATTERN == 6u) {
+    var q = vec2f(uv.x, uv.y * 1.35);
+    let row = floor(q.y);
+    q.x += 0.5 * fract(row * 0.5) * 2.0;
+    let f = fract(q);
+    // Each hangs over the one below, with a round lower edge.
+    let low = 0.24 * (1.0 - sqrt(max(1.0 - 4.0 * (f.x - 0.5) * (f.x - 0.5), 0.0)));
+    let edge = real(smoothstep(low, low + 0.1 + px, f.y));
+    let gap = real(smoothstep(0.0, 0.05 + px, 0.5 - abs(f.x - 0.5)));
+    let one = hash(vec3f(floor(q.x), row, 7.0));
+    o = real4((1.0 - edge * gap) * near, (edge * gap * (1.0 - real(f.y) * 0.6)) * 0.09 * near, 0.0, 0.72 + 0.45 * one - 0.18 * real(f.y) * near);
+  } else if (PATTERN == 7u) {
+    let board = floor(uv.x);
+    let f = fract(uv.x);
+    let one = hash(vec3f(board, 5.0, 2.0));
+    let long = uv.y * 0.14 + f32(one) * 7.0;
+    let joint = real(1.0 - smoothstep(0.012, 0.03 + px, min(0.5 - abs(f - 0.5), (0.5 - abs(fract(long) - 0.5)) * 7.0)));
+    let fibre = swirl(vec3f(uv.x * 16.0, uv.y * 0.9 + f32(one) * 40.0, 1.0)) * near;
+    o = real4(clamp(joint + (fibre - 0.45) * 0.6, 0.0, 1.0), (1.0 - joint) * 0.04 - fibre * 0.008, 0.0, 0.75 + 0.4 * hash(vec3f(board, floor(long), 9.0)));
+  } else if (PATTERN == 8u) {
+    let a = smoothstep(0.0, 0.32, abs(2.0 * swirl(p) - 1.0)) * smoothstep(0.0, 0.3, abs(2.0 * swirl(p * 1.3 + 7.1) - 1.0));
+    let big = swirl(p * 0.06);
+    o = real4((1.0 - a) * 0.8 * near + 0.35 * big, a * 0.16 * near, (1.0 - a) * 0.2 * near, 1.0);
+  } else if (PATTERN == 9u) {
+    let q = uv * 3.14159;
+    let a = real(abs(sin(q.x)) * abs(cos(q.y * 0.5)) + abs(sin(q.y)) * abs(cos(q.x * 0.5))) * 0.7;
+    let big = swirl(p * 0.05);
+    o = real4(((1.0 - a) * near + big * 0.5) * 0.8, a * 0.25 * near, 0.0, 1.0);
+  } else if (PATTERN == 10u) {
+    var q = vec2f(uv.x, uv.y * 1.6);
+    let row = floor(q.y);
+    q.x += 0.5 * fract(row * 0.5) * 2.0;
+    let f = fract(q) - vec2f(0.5, 0.0);
+    let d = real(length(f * vec2f(1.0, 0.62)));
+    let rim = smoothstep(0.34, 0.52, d) * near;
+    let one = hash(vec3f(floor(q.x), row, 4.0));
+    o = real4(rim, (1.0 - d * 1.5) * 0.22 * near, rim * 0.3, 0.8 + 0.35 * one);
+  } else if (PATTERN == 11u) {
+    let a = swirl(vec3f(p.x * 2.2, p.y * 0.28, p.z * 2.2));
+    let b = swirl(vec3f(p.x * 0.5, p.y * 0.12, p.z * 0.5));
+    o = real4(clamp(1.35 - a * 1.6 * near - b * 0.5, 0.0, 1.0), a * 0.3 * near, 0.0, 0.8 + 0.4 * b);
+  } else if (PATTERN == 12u) {
+    let a = swirl(p * 1.1) * 0.6 + swirl(p * 4.3 + 2.0) * 0.3 + swirl(p * 17.0) * 0.18;
+    let bare = smoothstep(0.5, 0.64, a);
+    o = real4(bare, bare * -0.01, bare * 0.4, 0.85 + 0.3 * a);
+  } else if (PATTERN == 13u) {
+    let q = uv * 2.0;
+    let over = floor(fract((floor(q.x) + floor(q.y)) * 0.25) * 2.0);
+    let f = fract(q);
+    let a = real(mix(sin(f.x * 3.14159), sin(f.y * 3.14159), over));
+    o = real4(a * near * real(0.3 + 0.7 * over), 0.0, 0.0, 1.0);
+  } else if (PATTERN == 14u) {
+    let e = 0.5 - abs(fract(uv) - 0.5);
+    let joint = real(1.0 - smoothstep(0.012, 0.03 + px, min(e.x, e.y)));
+    let one = hash(vec3f(floor(uv), 1.0));
+    o = real4(joint * near, (1.0 - joint) * 0.03 * near, joint * 0.5, 0.88 + 0.2 * one);
+  } else if (PATTERN == 15u) {
+    let q = abs(fract(vec2f(uv.x + uv.y, uv.x - uv.y)) - 0.5);
+    let wire = real(smoothstep(0.32 - px, 0.4 + px, max(q.x, q.y)));
+    o = real4(mix(0.35, wire, near), wire * 0.2 * near, 0.0, mix(0.3, 1.0, mix(0.5, wire, near)));
+  }
+  return o;
+}
+// What a smooth surface mirrors: the sky, a darker world under it, and one long soft light overhead,
+// which draws the highlights that show how a surface bends.
+fn made_around(r: real3, rough: real) -> real3 {
+  let soft = 0.12 + rough;
+  let up = sky(r.y, rough);
+  let dusk = 1.0 - 0.45 * (1.0 - rough) * smoothstep(0.05, -0.12, r.y) * smoothstep(-0.9, -0.1, r.y);
+  let y = max(r.y, 0.04);
+  let strip = smoothstep(0.42 + soft, 0.42 - soft, abs(r.x + 0.35 * y) / y) * smoothstep(1.5 + soft, 1.5 - soft, abs(r.z) / y) * smoothstep(0.1, 0.4, r.y);
+  return up * dusk + real3(view.above.rgb) * strip * 2.2 / (1.0 + 5.0 * rough);
+}
+fn glint(n: real3, h: real3, lh: real, a: real) -> real {
+  let nxh = cross(n, h);
+  let nh = max(dot(n, h), 0.0);
+  let d = a / (dot(nxh, nxh) + nh * nh * a * a);
+  return min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+}
+fn made_lit(base: real3, n: real3, flat_n: real3, v: real3, rough: real, metal: real, coat: real, open: real) -> real3 {
+  let f0 = mix(real3(0.04), base, metal);
+  let diffuse = base * (1.0 - metal);
+  let nv = clamp(dot(n, v), 0.0, 1.0);
+  let dx = dpdx(vec3f(n));
+  let dy = dpdy(vec3f(n));
+  let turning = real(min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18));
+  let a = sqrt(min(rough * rough * rough * rough + turning, 1.0));
+  let l = real3(view.to_sun);
+  let h = normalize(l + v);
+  let lh = max(dot(l, h), 0.0);
+  // Deep inside, the sun has no way in either.
+  let sun = smoothstep(0.08, 0.5, open);
+  var c = (diffuse + f0 * glint(n, h, lh, a)) * real3(view.sun_color) * max(dot(n, l), 0.0) * sun;
+  // Light goes round between bright surfaces, so they darken less.
+  let reach = open / (1.0 - (1.0 - open) * diffuse * 0.8);
+  c += diffuse * ambient(n.y) * reach;
+  let shine = clamp(pow(nv + open, exp2(-14.0 * rough - 1.0)) - 1.0 + open, 0.0, 1.0);
+  let m = 2.0 * dot(n, v) * n - v;
+  let r = rough * real4(-1.0, -0.0275, -0.572, 0.022) + real4(1.0, 0.0425, 1.04, -0.04);
+  let k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  let mirror = mix(made_around(m, rough), ambient(m.y), rough * rough);
+  c += mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k)) * shine;
+  if (coat > 0.0) {
+    let cv = clamp(dot(flat_n, v), 0.0, 1.0);
+    let e = 1.0 - cv;
+    let f = coat * (0.04 + 0.96 * e * e * e * e * e);
+    let q = 2.0 * dot(flat_n, v) * flat_n - v;
+    c = c * (1.0 - f) + made_around(q, 0.06) * f * clamp(cv + open * 2.0 - 1.0, 0.0, 1.0)
+      + real3(view.sun_color) * glint(flat_n, h, lh, sqrt(0.0004 + turning)) * 0.04 * coat * max(dot(flat_n, l), 0.0) * sun;
+  }
+  return c;
+}
+
 // A smooth, endless relief: which way it rises, and in w how high it is, from about -1.5 to 1.5.
 fn relief(at: vec3f) -> vec4f {
   let p = at + 0.7 * sin(at.yzx * 0.77 + 1.3);
@@ -257,7 +435,9 @@ fn relief(at: vec3f) -> vec4f {
   var c = real3(in.color.rgb);
   var alpha = real(in.color.a);
 
-  if (SHADE >= STONE && SHADE <= INLAY) {
+  if (SHADE == WORN) {
+    c = real3(worn(in.color.rgb, in.skin.xyz, in.uv, in.local, in.world, vec3f(n), vec3f(v)));
+  } else if (SHADE >= STONE && SHADE <= INLAY) {
     let nf = vec3f(n);
     let vf = vec3f(v);
     if (SHADE == STONE) {
@@ -322,7 +502,45 @@ fn relief(at: vec3f) -> vec4f {
       c = real3(material.emissive);
     }
   }
-  if (SHADE == LIT) { c = lit(c, n, v, in.skin.xyz, in.rotation); }
+  if (MADE && PATTERN == 16u) {
+    // The shadow under a model: nothing but how much light is missing.
+    alpha *= 1.0 - real(in.skin.w);
+  } else if (MADE) {
+    var rough = real(material.roughness);
+    var bumped = n;
+    if (PATTERN > 0u) {
+      // Along the grain is y from here on. Bricks and tiles lie level whichever way a part is longest.
+      var p = in.skin.xyz;
+      var f = abs(in.facing.xyz);
+      if (PATTERN != 5u && PATTERN != 6u && PATTERN != 14u && PATTERN != 15u) {
+        if (in.facing.w > 1.5) { p = p.xzy; f = f.xzy; } else if (in.facing.w > 0.5) { p = p.yxz; f = f.yxz; }
+      }
+      let uv = select(select(p.xy, p.zy, f.x > f.z), select(p.xz, p.zx, f.x > f.z), f.y > max(f.x, f.z));
+      let across = fwidth(p) / material.params.z;
+      let strength = real(material.params.w);
+      let o = made_pattern(p / material.params.z, uv / material.params.z, max(across.x, max(across.y, across.z)));
+      let tint = c / max(real3(material.color.rgb), real3(0.001));
+      c = mix(c, real3(material.emissive) * tint, saturate(o.x) * strength) * mix(real(1.0), o.w, strength);
+      rough = clamp(rough + o.z * strength, 0.1, 1.0);
+      // The slope of the relief, from how it changes between this pixel and the next.
+      let sx = dpdx(in.to_eye);
+      let sy = dpdy(in.to_eye);
+      let r1 = cross(sy, vec3f(n));
+      let r2 = cross(vec3f(n), sx);
+      let det = dot(sx, r1);
+      // A model that was made smaller keeps its pattern, whose relief shrinks with it.
+      let shrunk = (length(sx) + length(sy)) / max(length(dpdx(p)) + length(dpdy(p)), 1e-9);
+      let rise = f32(o.y) * material.params.z * f32(strength) * shrunk;
+      let slope = (dpdx(rise) * r1 + dpdy(rise) * r2) * sign(det);
+      bumped = normalize(n + real3(clamp(slope / max(abs(det), 1e-12), vec3f(-1.2), vec3f(1.2))));
+    }
+    c = made_lit(c, bumped, n, v, rough, real(material.metallic), real(material.params.x), real(in.skin.w));
+    if (BLEND) {
+      // Glass shows more of what it mirrors, and less of what is behind, towards its edges.
+      let rim = 1.0 - saturate(dot(n, v));
+      alpha = mix(alpha, 1.0, rim * rim * rim * 0.85);
+    }
+  } else if (SHADE == LIT) { c = lit(c, n, v, in.skin.xyz, in.rotation); }
   if (SHADE == WET) {
     let across = fwidth(in.skin.xyz);
     // Bumps smaller than a pixel would only sparkle, so they flatten out first.
@@ -345,9 +563,11 @@ fn relief(at: vec3f) -> vec4f {
   if (SHADE == GLOW) {
     let facing = clamp(dot(n, v), 0.001, 1.0);
     c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
-  } else if (SHADE < STONE && SHADE != LIQUID && !CUT) {
+  } else if (SHADE < STONE && SHADE != LIQUID && !CUT && !MADE) {
     c += real3(material.emissive);
   }
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  if (SHADE == UNLIT && TEXTURED) { c = mix(c, c / (max(1.0 - c, real3(0.015)) * real(view.exposure)), real(material.params.x)); }
 
   return finish(c, alpha, away, v);
 }
