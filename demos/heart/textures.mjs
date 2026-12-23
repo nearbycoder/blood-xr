@@ -23,13 +23,13 @@ const url = await page.evaluate(() => {
     const y = v * n, i = Math.floor(y), f = soft(y - i);
     return hash(0, i % n, s) * (1 - f) + hash(0, (i + 1) % n, s) * f;
   };
-  // Tissues along u, dark to pale, in the order they meet. See shape.blood.
+  // Tissues along u, so that tissues that meet are neighbours. See shape.blood.
   const stops = [
-    [0.00, [52, 6, 8]], [0.10, [104, 13, 15]], [0.18, [142, 22, 22]], [0.27, [172, 40, 36]],
-    [0.36, [168, 62, 58]], [0.44, [182, 92, 86]], [0.50, [194, 116, 96]],
-    [0.57, [208, 146, 104]], [0.64, [222, 172, 122]],
-    [0.72, [214, 126, 108]], [0.80, [226, 150, 130]], [0.86, [190, 120, 124]],
-    [0.92, [116, 92, 128]], [1.00, [88, 78, 120]],
+    [0.00, [70, 64, 112]], [0.07, [104, 80, 124]], [0.13, [148, 78, 96]],
+    [0.20, [176, 72, 68]], [0.27, [150, 44, 42]], [0.32, [84, 9, 12]],
+    [0.40, [140, 20, 20]], [0.49, [174, 40, 34]], [0.56, [204, 128, 88]],
+    [0.63, [214, 160, 110]], [0.71, [226, 180, 134]],
+    [0.80, [216, 130, 112]], [0.90, [226, 148, 128]], [1.00, [232, 166, 146]],
   ];
   const at = (u) => {
     let i = 1;
@@ -42,7 +42,7 @@ const url = await page.evaluate(() => {
     for (let x = 0; x < W; x++) {
       const u = x / (W - 1), v = y / H;
       // Strong in muscle, faint in fat and vessels.
-      const depth = 0.30 * (1 - soft(Math.min(1, Math.max(0, (u - 0.25) / 0.3)))) + 0.07;
+      const depth = 0.30 * (1 - soft(Math.min(1, Math.abs(u - 0.38) / 0.24))) + 0.07;
       const streak = noise(v, 16, 1) * 0.35 + noise(v, 37, 2) * 0.4 + noise(v, 64, 3) * 0.25 - 0.5;
       const c = at(u).map((k) => Math.max(0, Math.min(255, k * (1 + streak * depth * 2))));
       image.data.set([...c, 255], (y * W + x) * 4);

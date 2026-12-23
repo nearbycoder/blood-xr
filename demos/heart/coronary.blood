@@ -63,7 +63,7 @@ pub fn spline(guide: [math.Vec3], steps: u64) -> Vec<math.Vec3> {
 }
 
 /// Lays one vessel on the surface and adds it to `m`, narrowing from `from` to `to`.
-priv fn Body.lay(b: Body, mut m: bxr.geo.Mesh, guide: [math.Vec3], from: f32, to: f32, bed: Bed) {
+priv fn Body.lay(b: Body, mut m: bxr.geo.Mesh, guide: [math.Vec3], from: f32, to: f32, bed: Bed, twigs: u64 = 0) {
     let line = spline(guide, 9)
     let n = line.len()
     for _ in 0..14u64 { for i in 0..n { line[i] = b.settle(line[i], bed) } }
@@ -72,7 +72,42 @@ priv fn Body.lay(b: Body, mut m: bxr.geo.Mesh, guide: [math.Vec3], from: f32, to
         for i in 1..n - 1 { line[i] = was[i - 1].add(was[i + 1]).scale(0.25).add(was[i].scale(0.5)) }
         for i in 0..n { line[i] = b.settle(line[i], .Free) }
     }
-    let sides: u64 = 8
+    b.tube(mut m, line, from, to, 8)
+    if twigs > 0 { b.twigs(mut m, line, twigs, larger(to * 0.7, 0.05), n + twigs) }
+}
+
+/// Small branches off a line on the surface, taking turns on either side.
+priv fn Body.twigs(b: Body, mut m: bxr.geo.Mesh, line: [math.Vec3], every: u64, radius: f32, seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    let k = every
+    let side: f32 = 1.0
+    while k + 2 < line.len() {
+        let p = line[k]
+        let (_, n) = b.slope_out(p)
+        let ahead = line[k + 1].sub(line[k - 1]).normalize_or_zero()
+        let way = math.Quat.from_axis_angle(n, side * rng.range(0.6, 1.0)).mul_vec3(ahead)
+        let twig: Vec<math.Vec3> = [p]
+        let steps = 4 + rng.below(4).to_u64()
+        for _ in 0..steps {
+            let (_, up) = b.slope_out(p)
+            way = math.Quat.from_axis_angle(up, rng.range(-0.35, 0.3) * side).mul_vec3(way)
+            way = way.sub(up.scale(way.dot(up))).normalize_or_zero()
+            p = p.add(way.scale(0.34))
+            for _ in 0..3u64 { p = b.settle(p, .Free) }
+            twig.push(p)
+        }
+        // One that would run on to another part of the heart is left out.
+        let s = b.sample(twig[steps])
+        let on = s.part()
+        if on == LV || on == RV { b.tube(mut m, twig, radius, radius * 0.12, 5) }
+        side = -side
+        k += every
+    }
+}
+
+/// A tapering tube lying on the surface, half sunk in it.
+priv fn Body.tube(b: Body, mut m: bxr.geo.Mesh, line: [math.Vec3], from: f32, to: f32, sides: u64) {
+    let n = line.len()
     let first = m.vertex_count().to_u32()
     for i in 0..n {
         let ahead = line[std.num.min(i + 1, n - 1)].sub(line[if i > 0 { i - 1 } else { 0 }]).normalize_or_zero()
@@ -82,7 +117,7 @@ priv fn Body.lay(b: Body, mut m: bxr.geo.Mesh, guide: [math.Vec3], from: f32, to
         let t = i.to_f32() / (n - 1).to_f32()
         // Vessels wander and swell a little.
         let r = (from + (to - from) * t) * (1.0 + 0.07 * std.f32.sin(t * 31.0 + from * 50.0))
-        let lift = line[i].add(up.scale(r * 0.45))
+        let lift = line[i].add(up.scale(r * 0.55 + 0.03))
         for k in 0..=sides {
             let (s, c) = std.f32.sin_cos(k.to_f32() / sides.to_f32() * std.f32.TAU)
             let out = side.scale(c).add(up.scale(s))
@@ -121,18 +156,19 @@ pub fn arteries(b: Body, part: u64) -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
     if part == LV {
         // Left anterior descending, and two diagonals.
-        b.lay(mut m, [v3(2.3, 2.7, 1.2), v3(2.7, 1.4, 2.2), v3(3.0, -0.6, 2.9), v3(3.8, -3.0, 3.2), v3(4.6, -5.0, 2.9), v3(5.0, -6.1, 1.7)], 0.21, 0.09, .Between)
-        b.lay(mut m, [v3(2.9, 0.7, 2.5), v3(4.0, -0.4, 1.7), v3(4.9, -2.0, 0.9), v3(5.3, -3.6, 0.5)], 0.14, 0.05, .Free)
-        b.lay(mut m, [v3(3.3, -1.4, 3.0), v3(4.3, -2.7, 2.2), v3(5.1, -4.2, 1.5)], 0.11, 0.05, .Free)
+        b.lay(mut m, [v3(2.3, 2.7, 1.2), v3(2.7, 1.4, 2.2), v3(3.0, -0.6, 2.9), v3(3.8, -3.0, 3.2), v3(4.6, -5.0, 2.9), v3(5.0, -6.1, 1.7)], 0.26, 0.12, .Between, 5)
+        b.lay(mut m, [v3(2.9, 0.7, 2.5), v3(4.0, -0.4, 1.7), v3(4.9, -2.0, 0.9), v3(5.3, -3.6, 0.5)], 0.18, 0.07, .Free, 5)
+        b.lay(mut m, [v3(3.3, -1.4, 3.0), v3(4.3, -2.7, 2.2), v3(5.1, -4.2, 1.5)], 0.14, 0.07, .Free, 7)
         // Circumflex, round the left side to the back, and a marginal.
-        b.lay(mut m, [v3(2.6, 2.4, 1.0), v3(3.9, 2.0, -0.3), v3(4.4, 1.4, -2.0), v3(3.5, 0.5, -3.7), v3(2.0, 0.0, -4.5)], 0.18, 0.1, .Crown)
-        b.lay(mut m, [v3(4.2, 1.6, -1.2), v3(4.9, -0.4, -1.2), v3(5.3, -2.6, -0.9), v3(5.2, -4.2, -0.4)], 0.13, 0.05, .Free)
+        b.lay(mut m, [v3(2.6, 2.4, 1.0), v3(3.9, 2.0, -0.3), v3(4.4, 1.4, -2.0), v3(3.5, 0.5, -3.7), v3(2.0, 0.0, -4.5)], 0.22, 0.14, .Crown, 5)
+        b.lay(mut m, [v3(4.2, 1.6, -1.2), v3(4.9, -0.4, -1.2), v3(5.3, -2.6, -0.9), v3(5.2, -4.2, -0.4)], 0.16, 0.07, .Free, 5)
+        // Posterior descending, in the groove behind.
+        b.lay(mut m, [v3(-1.3, -1.6, -2.3), v3(0.3, -3.0, -1.9), v3(2.2, -4.7, -0.9), v3(3.9, -6.0, 0.4)], 0.18, 0.08, .Between, 5)
     } else {
-        // Right coronary, a marginal along the lower edge, and the posterior interventricular.
-        b.lay(mut m, [v3(-0.5, 2.7, 1.5), v3(-1.6, 1.7, 2.2), v3(-2.7, 0.3, 1.9), v3(-3.3, -1.0, 0.7), v3(-2.7, -1.6, -1.0), v3(-1.3, -1.5, -2.4)], 0.2, 0.13, .Crown)
-        b.lay(mut m, [v3(-3.0, -0.6, 1.3), v3(-1.9, -2.2, 1.9), v3(0.0, -3.9, 2.6), v3(1.8, -5.1, 3.0)], 0.13, 0.05, .Free)
-        b.lay(mut m, [v3(-1.8, 1.6, 2.5), v3(-0.6, 0.6, 3.6), v3(0.8, -0.6, 4.0)], 0.1, 0.05, .Free)
-        b.lay(mut m, [v3(-1.3, -1.6, -2.3), v3(0.3, -3.0, -1.9), v3(2.2, -4.7, -0.9), v3(3.9, -6.0, 0.4)], 0.14, 0.06, .Between)
+        // Right coronary, and a marginal along the lower edge.
+        b.lay(mut m, [v3(-0.5, 2.7, 1.5), v3(-1.6, 1.7, 2.2), v3(-2.7, 0.3, 1.9), v3(-3.3, -1.0, 0.7), v3(-2.7, -1.6, -1.0), v3(-1.3, -1.5, -2.4)], 0.25, 0.18, .Crown, 5)
+        b.lay(mut m, [v3(-3.0, -0.6, 1.3), v3(-1.9, -2.2, 1.9), v3(0.0, -3.9, 2.6), v3(1.8, -5.1, 3.0)], 0.16, 0.07, .Free, 5)
+        b.lay(mut m, [v3(-1.8, 1.6, 2.5), v3(-0.6, 0.6, 3.6), v3(0.8, -0.6, 4.0)], 0.12, 0.07, .Free, 7)
     }
     m
 }
@@ -142,13 +178,13 @@ pub fn veins(b: Body, part: u64) -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
     if part == LV {
         // Great cardiac vein, up beside the descending artery and round into the coronary sinus.
-        b.lay(mut m, [v3(4.8, -4.6, 2.9), v3(4.2, -2.6, 3.0), v3(3.45, -0.5, 2.8), v3(3.2, 1.2, 2.1)], 0.09, 0.17, .Free)
-        b.lay(mut m, [v3(3.2, 1.25, 2.1), v3(4.1, 1.6, 0.3), v3(4.5, 1.0, -1.8), v3(3.6, 0.2, -3.7), v3(1.9, -0.3, -4.5), v3(0.0, -0.4, -4.2)], 0.17, 0.4, .Free)
-        b.lay(mut m, [v3(3.4, 0.2, -3.8), v3(4.2, -1.8, -2.8), v3(4.7, -3.8, -1.6)], 0.15, 0.06, .Free)
-    } else {
+        b.lay(mut m, [v3(4.8, -4.6, 2.9), v3(4.2, -2.6, 3.0), v3(3.45, -0.5, 2.8), v3(3.2, 1.2, 2.1)], 0.11, 0.23, .Free, 7)
+        b.lay(mut m, [v3(3.2, 1.25, 2.1), v3(4.1, 1.6, 0.3), v3(4.5, 1.0, -1.8), v3(3.6, 0.2, -3.7), v3(1.9, -0.3, -4.5), v3(0.0, -0.4, -4.2)], 0.21, 0.54, .Free, 5)
+        b.lay(mut m, [v3(3.4, 0.2, -3.8), v3(4.2, -1.8, -2.8), v3(4.7, -3.8, -1.6)], 0.19, 0.08, .Free, 5)
         // Middle cardiac vein, beside the posterior artery.
-        b.lay(mut m, [v3(-1.0, -1.6, -2.7), v3(0.6, -2.7, -2.2), v3(2.5, -4.4, -1.2), v3(4.0, -5.8, 0.1)], 0.19, 0.07, .Free)
-        b.lay(mut m, [v3(-2.6, -1.0, 1.9), v3(-1.3, -2.0, 2.6), v3(0.6, -3.4, 3.1)], 0.09, 0.04, .Free)
+        b.lay(mut m, [v3(-1.0, -1.6, -2.7), v3(0.6, -2.7, -2.2), v3(2.5, -4.4, -1.2), v3(4.0, -5.8, 0.1)], 0.24, 0.09, .Free, 5)
+    } else {
+        b.lay(mut m, [v3(-2.6, -1.0, 1.9), v3(-1.3, -2.0, 2.6), v3(0.6, -3.4, 3.1)], 0.11, 0.05, .Free, 7)
     }
     m
 }

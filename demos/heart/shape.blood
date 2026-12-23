@@ -3,11 +3,11 @@
 namespace heart
 
 /// Where each tissue sits along the `tissue` texture. Fibres run across it.
-const MUSCLE: f32 = 0.16
-const ATRIUM: f32 = 0.40
-const FAT: f32 = 0.60
-const VESSEL_RED: f32 = 0.78
-const VESSEL_BLUE: f32 = 0.93
+const VENOUS: f32 = 0.05
+const ATRIUM: f32 = 0.20
+const MUSCLE: f32 = 0.41
+const FAT: f32 = 0.64
+const ARTERIAL: f32 = 0.88
 
 /// The point each part turns about, near its middle.
 pub fn pivot(part: u64) -> math.Vec3 {
@@ -20,7 +20,15 @@ pub fn pivot(part: u64) -> math.Vec3 {
 }
 
 /// A part ready to draw. Both meshes hold their second shape, for `MATF_MORPH`.
-pub struct Piece { pub shell: bxr.geo.Mesh, pub lining: bxr.geo.Mesh }
+///
+/// `shell` is what shows from outside and `lining` the insides that only show once it is open. `seam`
+/// is where it touches its neighbours. A cut through the whole heart leaves the seams out, so that
+/// parts that touch are cut as one.
+pub struct Piece { pub shell: bxr.geo.Mesh, pub lining: bxr.geo.Mesh, pub seam: bxr.geo.Mesh }
+
+const SEEN: u32 = 0
+const INSIDE: u32 = 1
+const TOUCHING: u32 = 2
 
 priv fn tissue(b: Body, part: u64, p: math.Vec3, s: Sample) -> math.Vec2 {
     let grain = p.x * 0.10 + p.y * 0.16 + p.z * 0.07 + bxr.geo.simplex3(5, p.scale(0.35)) * 0.05
@@ -28,8 +36,8 @@ priv fn tissue(b: Body, part: u64, p: math.Vec3, s: Sample) -> math.Vec2 {
     let open = s.blood.abs() < 0.12
     let u: f32 = 0.0
     if part == LV || part == RV {
-        u = MUSCLE + mottle * 0.09 - (if open { 0.03 } else { 0.0 })
-        if !open {
+        u = MUSCLE + mottle * 0.10 - (if open { 0.04 } else { 0.0 })
+        if !open && s.skin > -0.35 {
             // Fat lies in the grooves, thickest where the four chambers meet.
             let other = nearest_other(s, part)
             let gap = other - s.out[part]
@@ -40,16 +48,16 @@ priv fn tissue(b: Body, part: u64, p: math.Vec3, s: Sample) -> math.Vec2 {
             u = u + (FAT - u) * fat
         }
     } else if part == RA || part == LA {
-        u = ATRIUM + mottle * 0.07
+        u = ATRIUM + mottle * 0.05
         if part == RA {
-            // The great veins are paler and bluer than the atrium they open into.
-            let vein = larger(ease(3.9, 5.2, p.y), ease(0.3, -1.4, p.y))
-            u = u + (0.47 - u) * vein
+            // The great veins carry dark blood, and show it.
+            let vein = larger(ease(3.9, 5.6, p.y), ease(-0.2, -1.9, p.y))
+            u = u + (VENOUS + mottle * 0.03 - u) * vein
         }
     } else if part == AORTA {
-        u = VESSEL_RED + mottle * 0.04
+        u = ARTERIAL + mottle * 0.04
     } else {
-        u = VESSEL_BLUE + mottle * 0.03
+        u = VENOUS + mottle * 0.03
     }
     math.Vec2.new(std.f32.clamp(u, 0.03, 0.97), grain)
 }
@@ -61,7 +69,7 @@ priv fn nearest_other(s: Sample, part: u64) -> f32 {
 }
 
 /// Near enough to a vessel's open end to be seen through it.
-priv fn Body.mouth(b: Body, p: math.Vec3) -> bool {
+fn Body.mouth(b: Body, p: math.Vec3) -> bool {
     for e in b.ends { if e.distance_sq(p) < 8.0 { return true } }
     false
 }
@@ -92,7 +100,7 @@ pub fn piece(b: Body, part: u64, skin: Skin) -> Piece {
     let points: Vec<math.Vec3> = Vec.with_capacity(n)
     let normals: Vec<math.Vec3> = Vec.with_capacity(n)
     let looks: Vec<math.Vec2> = Vec.with_capacity(n)
-    let bare: Vec<bool> = Vec.with_capacity(n)
+    let kinds: Vec<u32> = Vec.with_capacity(n)
     let moved: Vec<math.Vec3> = Vec.with_capacity(n)
     let faces: Vec<math.Vec3> = Vec.with_capacity(n)
     for i in 0..n {
@@ -118,22 +126,28 @@ pub fn piece(b: Body, part: u64, skin: Skin) -> Piece {
         points.push(p.sub(home))
         normals.push(normal)
         looks.push(look)
-        bare.push(outside || mouth)
+        kinds.push(if !lumen && s.skin < -0.06 { TOUCHING } else if outside || mouth { SEEN } else { INSIDE })
         moved.push(after.sub(home))
         faces.push(squeezed_normal(b, p, normal, squeezed(b, p)))
     }
     let shell: Vec<u32> = []
     let lining: Vec<u32> = []
+    let seam: Vec<u32> = []
     for t in 0..skin.indices.len() / 3 {
         let i = skin.indices[t * 3]
         let j = skin.indices[t * 3 + 1]
         let k = skin.indices[t * 3 + 2]
-        let seen = bare[i.to_u64()] || bare[j.to_u64()] || bare[k.to_u64()]
-        let list = [i, j, k]
-        for v in list { if seen { shell.push(v) } else { lining.push(v) } }
+        let a = kinds[i.to_u64()]
+        let b = kinds[j.to_u64()]
+        let c = kinds[k.to_u64()]
+        for v in [i, j, k] {
+            if a == TOUCHING && b == TOUCHING && c == TOUCHING { seam.push(v) }
+            else if a == SEEN || b == SEEN || c == SEEN { shell.push(v) }
+            else { lining.push(v) }
+        }
     }
     let all = Dressed { points, normals, looks, moved, faces }
-    Piece { shell: all.pick(shell), lining: all.pick(lining) }
+    Piece { shell: all.pick(shell), lining: all.pick(lining), seam: all.pick(seam) }
 }
 
 struct Dressed {

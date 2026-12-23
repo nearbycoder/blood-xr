@@ -1,0 +1,214 @@
+/// Blood, as cells along six ways through the heart: three on each side, from a vein to an artery.
+/// A cell waits behind a valve that is shut and runs when it opens. Dark cells are on their way to the
+/// lungs and bright ones have been there; the two never meet.
+namespace heart
+
+pub const CELLS: u64 = 560
+const WAYS: u64 = 6
+const KNOTS: u64 = 80
+
+@derive(Copy)
+struct Knot {
+    /// At rest, and how far a full squeeze moves it.
+    at: math.Vec3
+    shift: math.Vec3
+    side: math.Vec3
+    up: math.Vec3
+    /// Room for cells round the line, at rest and squeezed.
+    room: f32
+    tight: f32
+}
+
+@derive(Copy)
+pub struct Way {
+    first: u64
+    pub length: f32
+    /// How far along the two valves are.
+    pub inlet: f32
+    pub outlet: f32
+    pub dark: bool
+}
+
+pub struct Flow {
+    knots: Vec<Knot>
+    pub ways: Vec<Way>
+    pub way: Vec<u8>
+    /// How far along its way each cell is.
+    pub at: Vec<f32>
+    /// Where it waits, short of a shut valve.
+    priv wait: Vec<f32>
+    priv lane: Vec<math.Vec2>
+    priv spin: Vec<math.Quat>
+    /// Room for a list of those that are drawn.
+    shown: Vec<u32>
+    priv rng: bxr.anim.Rng
+    /// Eight slow turns, shared out, so that no two neighbours tumble alike.
+    priv rolls: [math.Quat; 8]
+    priv time: f32
+}
+
+priv fn way_points(i: u64) -> Vec<math.Vec3> {
+    let right = i < 3
+    let p: Vec<math.Vec3> = []
+    if right {
+        if i == 1 {
+            for q in [v3(-2.8, -3.2, -2.4), v3(-3.0, -1.2, -2.2), v3(-3.2, 0.5, -1.6), v3(-3.0, 1.3, -0.6)] { p.push(q) }
+        } else {
+            for q in [v3(-2.86, 8.4, -0.9), v3(-2.98, 5.4, -1.0), v3(-3.1, 3.2, -0.95), v3(-3.1, 1.6, -0.6)] { p.push(q) }
+        }
+        p.push(TRICUSPID.at)
+        p.push(TRICUSPID.at.add(TRICUSPID.way.scale(1.3)))
+        let deep = [0.0f32, 0.5, 1.0][i]
+        p.push(v3(0.3, -2.0, 1.75).lerp(v3(1.3, -3.0, 2.2), deep))
+        p.push(v3(1.1, -1.8, 2.6).lerp(v3(2.2, -3.3, 2.65), deep))
+        p.push(v3(0.85, -0.6, 2.6))
+        p.push(v3(0.85, 1.4, 2.3))
+        p.push(PULMONIC.at)
+        for q in [v3(1.5, 4.2, 1.5), v3(1.75, 5.3, 0.4), v3(1.8, 6.0, -1.0)] { p.push(q) }
+        if i == 0 {
+            for q in [v3(2.9, 6.25, -1.9), v3(4.8, 6.0, -2.66)] { p.push(q) }
+        } else {
+            for q in [v3(0.6, 5.7, -2.35), v3(-1.4, 5.4, -2.8), v3(-4.6, 5.2, -3.0)] { p.push(q) }
+        }
+    } else {
+        let from = [v3(5.2, 3.68, -4.3), v3(-4.5, 3.53, -4.3), v3(-4.4, 1.07, -4.7)][i - 3]
+        let mouth = [v3(2.2, 2.95, -4.0), v3(-1.2, 2.95, -3.9), v3(-1.2, 1.75, -4.1)][i - 3]
+        p.push(from)
+        p.push(mouth)
+        p.push(v3(0.8, 2.1, -3.2))
+        p.push(MITRAL.at)
+        p.push(MITRAL.at.add(MITRAL.way.scale(1.4)))
+        let deep = [0.0f32, 0.55, 1.0][i - 3]
+        let back = AORTIC.at.sub(along(1.0)).normalize_or_zero()
+        p.push(along(4.0 + 1.4 * deep).sub(back.scale(0.45)))
+        p.push(along(4.7 + 1.4 * deep).add(back.scale(0.25)))
+        p.push(along(3.0).add(back.scale(0.9)))
+        p.push(AORTIC.at.sub(AORTIC.way.scale(1.5)))
+        p.push(AORTIC.at)
+        for q in [v3(-0.2, 3.0, -0.2), v3(-0.65, 4.6, 0.15), v3(-0.75, 6.2, -0.05)] { p.push(q) }
+        if i == 4 {
+            for q in [v3(-0.45, 7.4, -0.65), v3(-0.85, 9.3, -0.6), v3(-1.22, 10.4, -0.5)] { p.push(q) }
+        } else {
+            for q in [v3(-0.4, 7.45, -0.65), v3(0.45, 8.1, -1.5), v3(1.4, 7.95, -2.5), v3(2.0, 7.05, -3.6), v3(2.15, 5.9, -4.2), v3(2.15, 5.1, -4.75)] { p.push(q) }
+        }
+    }
+    p
+}
+
+pub fn Flow.new(b: Body) -> Flow {
+    let f = Flow {
+        knots: [], ways: [], way: [], at: [], wait: [], lane: [], spin: [], shown: [], rng: bxr.anim.Rng.new(9), rolls: [math.Quat.IDENTITY; 8], time: 0.0
+    }
+    for i in 0..WAYS {
+        let line = spline(way_points(i), 24)
+        let far: Vec<f32> = [0.0]
+        for k in 1..line.len() { far.push(far[k - 1] + line[k].distance(line[k - 1])) }
+        let length = far[far.len() - 1]
+        let w = Way { first: f.knots.len(), length, inlet: 0.0, outlet: 0.0, dark: i < 3 }
+        let enter = if w.dark { TRICUSPID } else { MITRAL }
+        let leave = if w.dark { PULMONIC } else { AORTIC }
+        for k in 0..line.len() {
+            if line[k].distance(enter.at) < 0.001 { w.inlet = far[k] }
+            if line[k].distance(leave.at) < 0.001 { w.outlet = far[k] }
+        }
+        f.ways.push(w)
+        let j: u64 = 0
+        let side = math.Vec3.X
+        for k in 0..KNOTS {
+            let want = length * k.to_f32() / (KNOTS - 1).to_f32()
+            while j + 2 < line.len() && far[j + 1] < want { j += 1 }
+            let step = larger(far[j + 1] - far[j], 0.0001)
+            let at = line[j].lerp(line[j + 1], unit((want - far[j]) / step))
+            let ahead = line[j + 1].sub(line[j]).normalize_or_zero()
+            // Carried along, so that a cell keeps its lane without swinging round the line.
+            side = side.sub(ahead.scale(side.dot(ahead))).normalize_or_zero()
+            let up = ahead.cross(side)
+            let s = b.sample(at)
+            let room = std.f32.clamp(-s.blood - 0.16, 0.08, 1.15)
+            let mid = squeeze(at, s)
+            let a = at.add(side.scale(room))
+            let c = at.add(up.scale(room))
+            let wide = squeezed(b, a).sub(at.add(mid)).length() * squeezed(b, c).sub(at.add(mid)).length()
+            f.knots.push(Knot { at, shift: mid, side, up, room, tight: larger(std.f32.sqrt(wide) * 0.9, 0.05) })
+        }
+    }
+    for i in 0..CELLS {
+        let k = i % WAYS
+        f.way.push(k.to_u8())
+        f.shown.push(0)
+        f.at.push(f.rng.range(0.0, f.ways[k].length))
+        f.wait.push(f.rng.range(0.0, 1.0))
+        let (s, c) = std.f32.sin_cos(f.rng.range(0.0, std.f32.TAU))
+        let r = std.f32.sqrt(f.rng.range(0.0, 1.0))
+        f.lane.push(math.Vec2.new(c * r, s * r))
+        f.spin.push(math.Quat.from_euler(.Yxz, f.rng.range(0.0, 6.28), f.rng.range(0.0, 6.28), 0.0))
+    }
+    f
+}
+
+/// Moves every cell. Speeds are centimetres of heart a second, chosen to be followed by eye.
+pub fn Flow.step(mut f: Flow, p: Pulse, hurry: f32, dt: f32) {
+    f.time += dt
+    for k in 0..8u64 {
+        let a = k.to_f32()
+        f.rolls[k] = math.Quat.from_euler(.Yxz, f.time * (0.7 + 0.13 * a) + a, f.time * (1.1 - 0.12 * a), 0.0)
+    }
+    let vein = 6.0 * hurry
+    let artery = 7.0 * hurry + 52.0 * p.leaving
+    for i in 0..f.at.len() {
+        let w = f.ways[f.way[i].to_u64()]
+        let at = f.at[i]
+        let hold = f.wait[i]
+        if at < w.inlet {
+            let speed = if w.inlet - at < 4.0 { vein + 24.0 * p.filling } else { vein }
+            let next = at + speed * dt
+            // Those that wait spread through the atrium instead of queueing at the door.
+            let stop = w.inlet - 0.35 - 2.6 * hold
+            if p.inlet < 0.1 && next > stop { next = larger(at, stop) }
+            f.at[i] = next
+        } else if at < w.outlet {
+            let room = w.outlet - w.inlet
+            let next = at + (3.0 * p.inlet + 24.0 * p.filling * (1.0 - 0.6 * (at - w.inlet) / room) + 66.0 * p.leaving) * dt
+            if p.outlet < 0.1 && next > w.outlet - 0.5 - room * 0.7 * hold {
+                next = larger(at, w.outlet - 0.5 - room * 0.7 * hold)
+                if next > w.outlet - 0.3 { next = at }
+            }
+            f.at[i] = next
+        } else {
+            let next = at + artery * dt
+            f.at[i] = if next >= w.length { next - w.length } else { next }
+        }
+    }
+}
+
+/// Where a cell is in the squeezed heart.
+@inline(always)
+pub fn Flow.place(f: Flow, i: u64, squeezed: f32) -> math.Vec3 {
+    let w = f.ways[f.way[i].to_u64()]
+    let t = f.at[i] / w.length * (KNOTS - 1).to_f32()
+    let k = std.num.min(t.to_u64(), KNOTS - 2)
+    let a = f.knots[w.first + k]
+    let b = f.knots[w.first + k + 1]
+    let u = t - k.to_f32()
+    let ra = a.room + (a.tight - a.room) * squeezed
+    let rb = b.room + (b.tight - b.room) * squeezed
+    let r = ra + (rb - ra) * u
+    let l = f.lane[i]
+    a.at.lerp(b.at, u)
+        .add(a.shift.lerp(b.shift, u).scale(squeezed))
+        .add(a.side.lerp(b.side, u).scale(l.x * r))
+        .add(a.up.lerp(b.up, u).scale(l.y * r))
+}
+
+pub fn Flow.is_dark(f: Flow, i: u64) -> bool { f.ways[f.way[i].to_u64()].dark }
+
+/// How it has tumbled.
+@inline(always)
+fn Flow.turned(f: Flow, i: u64) -> math.Quat { f.rolls[i % 8].mul(f.spin[i]) }
+
+/// A blood cell: a disc, dished on both sides, one unit across the radius.
+pub fn cell_mesh() -> bxr.geo.Mesh {
+    bxr.geo.lathe([
+        math.Vec2.new(0.0, -0.10), math.Vec2.new(0.62, -0.26), math.Vec2.new(1.0, 0.0), math.Vec2.new(0.62, 0.26), math.Vec2.new(0.0, 0.10)
+    ], 8, 1.6)
+}
