@@ -21,6 +21,8 @@ export const KEY_TUBE = 512;
 export const KEY_MORPH = 1024;
 /** Leaves out what is past a plane, see `MATF_CUT`. */
 export const KEY_CUT = 2048;
+/** Rounds edges by a radius in metres, see `MATF_ROUND`. */
+export const KEY_ROUND = 65536;
 
 /** Uniform block binding points. */
 export const BLOCK_VIEWS = 0;
@@ -103,7 +105,11 @@ void main() {
   highp vec2 ring = a_pos.xy * mix(i_scale.x, i_scale.y, a_pos.z);
   vec3 world = i_pos + turn(i_rot, vec3(ring.x, at.x + ring.y * end.y, at.y - ring.y * end.x));
 #else
+#ifdef ROUND
+  vec3 world = i_pos + turn(i_rot, local * (i_scale.xyz - 2.0 * i_scale.w) + facing * i_scale.w);
+#else
   vec3 world = i_pos + turn(i_rot, local * i_scale.xyz);
+#endif
 #endif
   gl_Position = VIEW.viewproj * vec4(world, 1.0);
   v_color = m_color * i_tint;
@@ -127,7 +133,11 @@ void main() {
 #else
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
   // when an object is squashed flat. Normalised here because a tiny object's would underflow mediump.
+#ifdef ROUND
+  vec3 s = vec3(1.0);
+#else
   vec3 s = i_scale.xyz;
+#endif
   vec3 n = facing * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
 #endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
@@ -373,6 +383,7 @@ export function programSource(key) {
   if (on(KEY_DISSOLVE)) defines.push('#define DISSOLVE');
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
+  if (on(KEY_ROUND)) defines.push('#define ROUND');
   const top = [...head, ...defines].join('\n');
   const views = multiview
     ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'

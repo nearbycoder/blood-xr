@@ -338,7 +338,8 @@ class GPURenderer {
       this.#fillDefaults(shade, to);
       const texture = shade === abi.SHADE_TEXT ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
-      const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0);
+      const flags = table[from + abi.MAT_FLAGS];
+      const key = pipelineKey(shade, flags, texture > 0) | (flags & abi.MATF_ROUND ? ROUND : 0);
       if (material.key !== key) {
         material.key = key;
         material.morph = ((key >> 3) & abi.MATF_MORPH) !== 0;
@@ -474,7 +475,7 @@ class GPURenderer {
         module,
         entryPoint: morph ? 'vertex_morph' : 'vertex',
         buffers: morph ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ROUND: +((key & ROUND) !== 0) },
       },
       fragment: {
         module,
@@ -925,6 +926,7 @@ class Timer {
 // Where a pipeline's key keeps the material's flags and whether it has a texture.
 const FLAGS = 127;
 const TEXTURED = 1 << 10;
+const ROUND = 1 << 16;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
 function pipelineKey(shade, flags, textured) {
