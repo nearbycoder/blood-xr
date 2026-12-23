@@ -524,7 +524,10 @@ class FlatControls {
     input[abi.IN_MODE] = abi.MODE_FLAT;
     input[abi.IN_DEVICE] = this.#touch ? abi.DEVICE_PHONE : abi.DEVICE_DESKTOP;
     input[abi.IN_VIEW_COUNT] = 1;
-    // Left over from a headset session, these would be ghosts.
+    // Left over from a headset session, these would be ghosts, and a see-through blend would take the
+    // sky away.
+    input[abi.IN_BLEND] = abi.BLEND_OPAQUE;
+    input[abi.IN_REFRESH_HZ] = 0;
     input[abi.IN_POINTERS] = input[abi.IN_POINTERS + abi.POINTER_STRIDE] = 0;
     input[abi.IN_PLANE_COUNT] = input[abi.IN_LIGHT] = 0;
     this.#writeHead(input);

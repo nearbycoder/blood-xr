@@ -51,6 +51,8 @@ export class Experience {
     this.meshRev = 0;
     this.materialRev = 0;
     this.#view();
+    // Fresh wasm memory holds whatever was there before. A word no one writes should read as zero.
+    this.input.fill(0);
   }
 
   #alloc(words) {
