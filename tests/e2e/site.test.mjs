@@ -5,6 +5,7 @@ import test, { before } from 'node:test';
 import { checkSite } from '../../.github/check-site.mjs';
 import { assemble, serveSite } from '../../tools/site.mjs';
 import { drawn, open } from './browser.mjs';
+import { inside, travel } from './menu-kit.mjs';
 
 const SITE = 'dist/site';
 const PAGES = ['', 'demos/', 'start/', 'agents/'];
@@ -328,5 +329,12 @@ test('a world opened on its own leads back to the site, whatever folder the site
   await p.waitForFunction(() => document.querySelector('blood-xr').app.menu);
   await p.evaluate(() => document.querySelector('blood-xr').app.menu.show());
   await p.waitForFunction(() => document.querySelector('blood-xr').app.menu.open);
+  assert.deepEqual(errors, []);
+});
+
+test('the published site: from any world to the hall and on into others, by ☰ alone', { timeout: 120_000 }, async (t) => {
+  const { page: p, close, errors } = await inside('/dist/site/demos/viscera/');
+  t.after(close);
+  await travel(p, '/dist/site');
   assert.deepEqual(errors, []);
 });

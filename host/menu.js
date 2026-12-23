@@ -71,6 +71,7 @@ export class Menu {
     const h = abi.IN_HEAD;
     for (let i = 0; i < 7; i++) this.#room[i] = input[h + i];
     x.input.set(input);
+    for (let i = 0; i < 2; i++) input[abi.IN_HANDS + i * abi.HAND_STRIDE + abi.HAND_BUTTONS] &= ~abi.BTN_MENU;
     const once = this.#once;
     this.#once = 0;
     x.input[abi.IN_MENU + abi.MENU_STATE] = state | once | (this.#new ? abi.MENU_NEW : 0);

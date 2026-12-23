@@ -93,8 +93,7 @@ test('controls land in the right words for both headsets', () => {
     assert.equal(input[RIGHT + abi.HAND_TOUCHES], abi.BTN_TRIGGER | abi.BTN_SQUEEZE | abi.BTN_STICK | abi.BTN_PRIMARY);
     assert.equal(input[RIGHT + abi.HAND_STICK_X], 0.5);
     assert.equal(input[RIGHT + abi.HAND_STICK_Y], -1);
-    // Button 7 is the menu, which the contract has no bit for.
-    assert.equal(input[LEFT + abi.HAND_BUTTONS], abi.BTN_TRIGGER | abi.BTN_SECONDARY);
+    assert.equal(input[LEFT + abi.HAND_BUTTONS], abi.BTN_TRIGGER | abi.BTN_SECONDARY | abi.BTN_MENU);
     assert.equal(input[LEFT + abi.HAND_STICK_X], -0.25);
   }
 });
@@ -194,6 +193,31 @@ test('velocity is the browser\'s, or exactly zero', () => {
   step();
   const at = RIGHT + abi.HAND_LINEAR_VEL;
   assert.deepEqual([...input.subarray(at, at + 7)], [1, 2, 3, 0, 4, 5, 6]);
+});
+
+test('☰ is button 7 on the left, on the controllers that are known to have it there', () => {
+  const down = (...at) => Array.from({ length: Math.max(8, ...at.map((i) => i + 1)) }, (_, i) => Number(at.includes(i)));
+  const pressed = (source, hand = LEFT) => { const { input, step } = setup([source]); step(); return input[hand + abi.HAND_BUTTONS]; };
+  const quest3 = ['meta-quest-touch-plus-v2', 'meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick'];
+  assert.equal(pressed(controller('left', pad(down(7)), quest3)), abi.BTN_MENU);
+  assert.equal(pressed(controller('left', pad(down(7, 5)), ['oculus-touch-v3'])), abi.BTN_MENU | abi.BTN_SECONDARY);
+  assert.equal(pressed(controller('right', pad(down(7)), quest3), RIGHT), 0);
+  assert.equal(pressed(controller('left', pad(down(7)), ['generic-trigger-squeeze-thumbstick'])), 0);
+  assert.equal(pressed(controller('left', pad(down(7)), ['meta-quest-touch-pro', 'oculus-touch-v3'])), abi.BTN_MENU);
+  assert.equal(pressed(controller('left', pad([...down(7), 0, 0, 0, 0]), ['meta-quest-touch-pro', 'oculus-touch-v3'])), 0, 'one that lists twelve');
+  assert.equal(pressed(bareHand('left', pad(down(4, 7), []))), 0, 'gestures of a bare hand');
+});
+
+test('a controller is told of once, and a button without a name once', () => {
+  const left = controller('left', pad([0, 0, 0, 0, 0, 0, 0, 0]), ['meta-quest-touch-plus-v2', 'oculus-touch-v3']);
+  const { io, step } = setup([left, bareHand('right')]);
+  const lines = [];
+  io.tell = (line) => lines.push(line);
+  step(); step();
+  assert.deepEqual(lines, ['left controller: meta-quest-touch-plus-v2, oculus-touch-v3. 8 buttons, 4 axes, mapping "xr-standard".']);
+  left.gamepad = pad([1, 1, 0, 1, 1, 1, 1, 1]);
+  step(); step();
+  assert.deepEqual(lines.slice(1), ['left controller: button 6 was pressed. Nothing uses it.', 'left controller: button 7 was pressed. It opens the menu.']);
 });
 
 test('a hand without a gamepad presses through events', () => {

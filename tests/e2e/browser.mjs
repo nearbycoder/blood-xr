@@ -34,6 +34,9 @@ export async function open(path, { headset = false, device = 'metaQuest3', multi
   if (headset) {
     await page.addInitScript({
       content: `${iwer};
+        // The emulator doesn't know ☰, which newer browsers report last.
+        const { buttons } = IWER.${device}.controllerConfig.layout.left.gamepad;
+        if (buttons.length === 7) buttons.push({ id: 'menu', type: 'binary' });
         window.headset = new IWER.XRDevice(IWER.${device});
         window.headset.installRuntime({ forceInstall: true });
         window.headset.position.set(0, 1.6, 0);`,

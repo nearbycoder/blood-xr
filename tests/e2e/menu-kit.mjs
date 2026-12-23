@@ -140,6 +140,52 @@ const setUp = ({ abi, FRONT }) => {
   };
 };
 
+/** Gives a page that is in the headset already what `inside` does. */
+export const prepare = (page) => page.evaluate(setUp, { abi: { ...abi }, FRONT });
+
+/**
+ * From a world to the hall, through a gate into the next, and back, by ☰ and the menu alone. Two worlds are
+ * visited that way. The session must be the same one all along. `site` is where the site begins.
+ */
+export async function travel(page, site = '') {
+  const seen = () => page.evaluate(() => [location.pathname, app.session === window.ridden, window.ended ?? false]);
+  const arrive = async (name) => {
+    await page.waitForFunction((path) => location.pathname === path && app.x && app.base.endsWith(path) && !app.menu.open, `${site}/demos/${name}/`, { timeout: 60_000 });
+    await page.evaluate(() => me.frames(20));
+    const [path, same, ended] = await seen();
+    if (path !== `${site}/demos/${name}/` || !same || ended) throw new Error(`${name}: ${path}, the session is ${same ? 'the same' : 'another'}${ended ? ' and it ended' : ''}`);
+  };
+  const button = () => page.evaluate(() => me.press('left', 'menu', 60));
+  const home = async (at) => {
+    await button();
+    if (!(await page.evaluate(() => me.isOpen()))) throw new Error('☰ opened nothing');
+    await page.evaluate(async (at) => { await me.frames(40); me.ahead(); await me.ray(at); }, at);
+    await arrive('atrium');
+  };
+  await page.evaluate(() => { window.ridden = app.session; ridden.addEventListener('end', () => { window.ended = true; }); });
+  // It was opened by itself, so there is no way back but the hall.
+  await home(SPOTS.half(0));
+  for (const [world, x] of [['crusher', -1.21], ['playground', 1.21]]) {
+    await page.evaluate(async ({ x, HEAD }) => {
+      headset.controllers.left.updateAxes('thumbstick', 0, -1);
+      const from = app.x;
+      for (let i = 0; i < 1500 && app.x === from; i++) {
+        // First level with the gate, then into it. The world may have turned the person already.
+        const [px, , pz] = app.x.input.slice(HEAD, HEAD + 3);
+        const to = [x, Math.abs(px - x) > 0.25 ? 4.5 : 12];
+        const f = (b) => { const d = me.rotate(b.slice(HEAD + 3, HEAD + 7), [0, 0, -1]); return Math.atan2(-d[0], -d[2]); };
+        const yaw = Math.atan2(px - to[0], pz - to[1]) - f(Array.from(app.x.input)) + f(me.raw);
+        headset.quaternion.set(0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2));
+        await me.frame();
+      }
+      headset.controllers.left.updateAxes('thumbstick', 0, 0);
+      headset.quaternion.set(0, 0, 0, 1);
+    }, { x, HEAD: abi.IN_HEAD });
+    await arrive(world);
+    await home(SPOTS.third(1));
+  }
+}
+
 /** Opens a page in the emulated headset and goes in. `hands` for bare hands. */
 export async function inside(path, { hands = false, fov = 1.25, ...options } = {}) {
   const it = await open(path, { headset: true, ...options });

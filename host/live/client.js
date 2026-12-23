@@ -487,6 +487,9 @@ export class Client extends EventTarget {
     this.#set({});
   }
 
+  /** What a controller reports, for the server's log. A real headset is the only place to find that out. */
+  controller(text) { if (!this.send({ type: 'controller', text })) this.#outbox.push({ type: 'controller', text }); }
+
   /** Push-to-talk. Call with true on press and false on release. */
   talk(on) {
     if (on) {

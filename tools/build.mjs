@@ -43,7 +43,9 @@ async function run(command, args) {
   // Of several compilers that start together, one is sometimes told that another has taken over.
   for (let tries = 0; tries < 4; tries++) {
     result = await once(command, args);
-    if (!/superseded by a newer owner/.test(result.text)) break;
+    // The packages that all projects on a computer share are away for a moment while another one fetches them.
+    if (/cannot read safe package tree/.test(result.text)) await once('blood', ['pkg', 'fetch']);
+    else if (!/superseded by a newer owner/.test(result.text)) break;
   }
   return result;
 }

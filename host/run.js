@@ -357,6 +357,7 @@ class App extends EventTarget {
     }
     const { session } = xr;
     const input = createXRInput(session, xr.space, xr);
+    if (this.live) input.tell = (line) => this.live.controller(line);
     const quality = createQuality(xr, renderer);
     this.xr = xr;
     this.input = input;
