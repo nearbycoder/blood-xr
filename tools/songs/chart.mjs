@@ -69,7 +69,7 @@ async function scan(folder) {
     return { file, wanted, seconds, ...await analyse(samples, { bpm: wanted, spread: +(option('--spread') ?? 0.3) }) };
   });
   for (const r of rows) {
-    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
+    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)} ${r.starts}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
   }
 }
 
@@ -149,7 +149,7 @@ async function pack(demo, song) {
     const sum = energy.slice(b, b + 8).reduce((s, v) => s + v, 0);
     if (sum > best) [best, preview] = [sum, b * 4];
   }
-  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(worst(loose.drift) * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)}`);
+  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(worst(loose.drift) * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)} ${found.starts}`);
   return {
     title: song.title, genre: song.genre, file: `songs/${file}`, bpm: found.bpm, offset: found.offset,
     beats: bars * 4, root: found.root, level: song.level ?? 3,
