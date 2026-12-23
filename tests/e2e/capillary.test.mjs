@@ -278,12 +278,10 @@ test('in a headset a stick walks round the drawing, and a bare hand teleports wi
   await stick('left', 0, -1);
   await page.waitForTimeout(1700);
   await stick('left', 0, 0);
-  for (let i = 0; i < 4; i++) {
-    await stick('right', -1, 0);
-    await page.waitForTimeout(120);
-    await stick('right', 0, 0);
-    await page.waitForTimeout(120);
-  }
+  // A third of the way round, at 2 radians a second.
+  await stick('right', -1, 0);
+  await page.waitForTimeout(1050);
+  await stick('right', 0, 0);
   await page.waitForTimeout(6000);
   await page.screenshot({ path: 'dist/shots/capillary-vr-round.png' });
   const there = await eye();
