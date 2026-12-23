@@ -6,6 +6,7 @@
 import { copyFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cutter } from './cutout.mjs';
+import { unpack } from './glb.mjs';
 
 const FILE = 0x46525842, RELIEF = 1;
 
@@ -43,6 +44,7 @@ export class Plucker {
 
   /** The browser is open, so a picture may come soon. */
   prepare() {
+    this.#solid?.prepare?.();
     if (!this.#cutter.available) return;
     this.#cutter.start().catch(() => {});
     this.#cutter.depth?.();
@@ -57,7 +59,14 @@ export class Plucker {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const original = join(folder, `original.${got.type}`);
     writeFileSync(original, got.bytes, { mode: 0o600 });
-    if (got.kind === 'model') return say({ stage: 'model', name: nameOf(got.called), file: `original.${got.type}` });
+    if (got.kind === 'model') {
+      const { shape, triangles, sheet } = await unpack(original, folder);
+      if (sheet) await this.#cutter.sheet(folder, sheet);
+      renameSync(join(folder, 'next.figure'), join(folder, 'now.figure'));
+      // Its file's name is the page's text, which the agent would read in a list of things, so it isn't used.
+      // It hangs in the hand as large as its link was, and that says nothing about it: hence `least`.
+      return say({ stage: 'solid', name: nameOf(got.called, ['model']), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
+    }
     let cut = null;
     if (this.#cutter.available) cut = await this.#cutter.cut(original, folder, got.at).catch(() => null);
     if (cut) copyFileSync(join(folder, '1.figure'), join(folder, 'next.figure'));
@@ -66,7 +75,7 @@ export class Plucker {
     const name = nameOf(got.called, cut?.labels);
     const thing = { name, subject: cut?.subject ?? [0, 0, 1, 1], shape: cut ? cut.picture[0] / cut.picture[1] : got.rect.w / got.rect.h };
     say({ stage: 'solid', ...thing, ms: { taken: got.taken, made: Date.now() - began } });
-    if (cut && this.#solid) await this.#solid.make({ id, folder, cut, name }, (m) => say({ ...thing, ...m }));
+    if (cut && this.#solid) this.#solid.make({ id, folder, cut, name }, (m) => say({ ...thing, ...m }));
   }
 
   close() { this.#cutter.close?.(); this.#solid?.close?.(); }

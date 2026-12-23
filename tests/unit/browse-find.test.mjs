@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Chooser, chooserArgs, numbers } from '../../tools/live/agents/chooser.mjs';
 import { wordsOf } from '../../tools/live/agents/host.mjs';
-import { Finder, guess } from '../../tools/live/browse/find.mjs';
+import { Finder, blank, guess } from '../../tools/live/browse/find.mjs';
 
 const folder = (t) => { const f = mkdtempSync(join(tmpdir(), 'bxr-find-')); t.after(() => rmSync(f, { recursive: true, force: true, maxRetries: 5 })); return f; };
-const picture = (n, w = 200, h = 200) => ({ kind: 'picture', type: 'png', bytes: Buffer.from([n]), rect: { x: 0, y: 0, w, h }, sources: [`https://x.test/${n}.png`], label: '' });
+const picture = (n, w = 200, h = 200) => ({ kind: 'picture', type: 'png', bytes: Buffer.alloc(4000, n), rect: { x: 0, y: 0, w, h }, sources: [`https://x.test/${n}.png`], label: '' });
 
 test('nothing but numbers of pictures that were shown is taken from an answer', () => {
   assert.deepEqual(numbers('3, 1,2', 5), [2, 0, 1]);
@@ -68,12 +68,13 @@ test('one that has tools after all, says more than numbers, or is not there, cho
 });
 
 /** A browser with these pictures on its page, a plucker that makes them at once, and a world that stands them. */
-function shop(t, pictures, { missing = [] } = {}) {
+function shop(t, pictures, { missing = [], same = false } = {}) {
   const dir = folder(t), sent = [], puts = [];
   const browser = Object.assign(new EventEmitter(), {
     open: true, page: { address: '' }, asked: [],
     async start(find) { this.asked.push(find); this.page.address = `https://search.test/?q=${find}`; },
-    pictures: async () => pictures.map(({ bytes, type, ...p }) => p), copy: async (p) => pictures.find((x) => x.sources[0] === p.sources[0]),
+    pictures: async () => pictures.map(({ bytes, type, ...p }) => p), // Each search has pictures of its own, unless `same`.
+    async copy(p) { const x = pictures.find((x) => x.sources[0] === p.sources[0]); return { ...x, bytes: Buffer.concat([x.bytes, Buffer.from(same ? '' : this.asked.at(-1))]) }; },
     async take(x, y, p) { if (missing.includes(p.bytes[0])) throw new Error('gone'); return p; },
   });
   const plucker = { folder: dir, async make(id, got, say) { mkdirSync(join(dir, id)); say({ stage: 'solid', name: got.called, shape: 1, subject: [0, 0, 1, 1], n: got.bytes[0] }); } };
@@ -120,6 +121,22 @@ test('a search that brings nothing that fits is tried once more elsewhere', asyn
   const got = await s.finder.find(s.peer, { find: 'red dragon' }, { chooser: () => answers.shift(), asks: () => false, arrived: () => true, other: () => left-- > 0 });
   assert.deepEqual([got.looked, s.puts[0].n, s.browser.asked.length], [true, 5, 2]);
   await assert.rejects(s.finder.find(s.peer, { find: 'odd' }, { chooser: () => says(), asks: () => false, arrived: () => true, other: () => left-- > 0 }), /None of the first/);
+});
+
+test('a search engine that shows nothing real is noticed, and left after one search', async (t) => {
+  const plain = [1, 2, 3, 4, 5].map((n) => ({ ...picture(n), bytes: Buffer.alloc(800, n) }));
+  assert.equal(blank(plain), true);
+  assert.equal(blank([1, 2, 3, 4, 5].map((n) => picture(n))), false);
+  const told = [], how = (chooser) => ({ chooser: () => chooser, asks: () => false, arrived: () => true, other: (real) => { told.push(real); return false; } });
+  const s = shop(t, plain), never = says(1);
+  await assert.rejects(s.finder.find(s.peer, { find: 'red dragon' }, how(never)), /no real pictures/);
+  assert.deepEqual([told.splice(0), never.asked, s.browser.asked.length], [[false], [], 1], 'and nobody is asked to choose among them');
+  // Or the same ones for everything.
+  const again = shop(t, [1, 2, 3, 4, 5].map((n) => picture(n)), { same: true });
+  await again.finder.find(again.peer, { find: 'red dragon' }, how(says(1)));
+  await again.finder.find(again.peer, { find: 'red dragon statue' }, how(says(1)));
+  await assert.rejects(again.finder.find(again.peer, { find: 'office chair' }, how(says(1))), /no real pictures/);
+  assert.deepEqual(told, [false]);
 });
 
 test('begun before it is asked for, it is not begun again, and forgotten if nobody asks', async (t) => {

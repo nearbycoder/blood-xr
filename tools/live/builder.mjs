@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, utimesSync, watch } from
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { folderOf, readable, toolEnv } from '../build.mjs';
+import { lower } from './agents/process.mjs';
 import { newest } from './early.mjs';
 
 const TIMEOUT = 180_000;
@@ -30,6 +31,7 @@ export function codeId(wasm) {
 
 export class Builder {
   #root;
+  #calm;
   #out;
   #queue = Promise.resolve();
   #waiting = new Map();
@@ -42,8 +44,10 @@ export class Builder {
   /** The last good build of each experience: { id, bytes }. */
   good = new Map();
 
-  constructor(root) {
+  /** With `calm`, builds give way to everything else on the computer. */
+  constructor(root, { calm = false } = {}) {
     this.#root = root;
+    this.#calm = calm;
     this.#out = join(root, 'dist', 'live');
     mkdirSync(this.#out, { recursive: true });
   }
@@ -150,12 +154,12 @@ export class Builder {
     return new Promise((done) => {
       let text = '';
       const quiet = stopping && process.platform !== 'win32';
-      const [command, ...rest] = quiet ? ['nice', '-n', '15', 'blood', ...args] : ['blood', ...args];
       // The quiet one is a group of its own, so that the linker it started stops with it.
-      const child = spawn(command, rest, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT, detached: Boolean(quiet) });
+      const child = spawn('blood', args, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT, detached: Boolean(quiet) });
       const stop = () => { try { if (quiet) process.kill(-child.pid, 'SIGTERM'); else child.kill(); } catch { /* It has ended. */ } };
       if (stopping?.aborted) stop();
       stopping?.addEventListener('abort', stop, { once: true });
+      if (this.#calm || stopping) lower(child.pid);
       const add = (d) => { if (text.length < 64_000) text += d; };
       child.stdout.on('data', add);
       child.stderr.on('data', add);

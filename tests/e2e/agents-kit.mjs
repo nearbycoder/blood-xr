@@ -15,13 +15,13 @@ export async function serve(t, fakes, args) {
   child.stdout.on('data', (d) => { terminal.text += d; });
   terminal.until = async (what) => { for (let i = 0; i < 200; i++) { const m = what.exec(terminal.text); if (m) return m; await new Promise((r) => { setTimeout(r, 50); }); } throw new Error(`The terminal never said ${what}:\n${terminal.text}`); };
   const [, address] = await terminal.until(/Open +(\S+)/);
-  return { terminal, address };
+  return { terminal, address, dir: repo.dir };
 }
 
 /** Opens a page of the server, with everything the page hears kept in `heard`. */
 export async function visit(t, args, { headset = false } = {}) {
   const fakes = install(t);
-  const { terminal, address } = await serve(t, fakes, args);
+  const { terminal, address, dir } = await serve(t, fakes, args);
   const browser = await openBrowser({ headset });
   t.after(browser.close);
   if (headset) await browser.tab.addInitScript(person);
@@ -48,5 +48,5 @@ export async function visit(t, args, { headset = false } = {}) {
   const asked = () => page.waitForFunction(() => app.live.state.ask).then((h) => h.jsonValue());
   /** What the app was told, each time it asked. */
   const told = () => fakes.log.filter((l) => l.got?.result?.decision).map((l) => l.got.result.decision);
-  return { address, fakes, terminal, page, errors, choose, say, asked, told, tab: browser.tab };
+  return { address, dir, fakes, terminal, page, errors, choose, say, asked, told, tab: browser.tab };
 }

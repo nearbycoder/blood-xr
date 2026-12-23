@@ -125,3 +125,19 @@ test('a long text is cut at the ends of its lines, and never inside a character'
   assert.deepEqual(cut(text.slice(0, 3000)).slice(0, 2), pieces.slice(0, 2));
   assert.deepEqual(cut(''), ['']);
 });
+
+test('what goes on in the background stays out of the conversation, and has a log of its own', () => {
+  const { live, hear, step, texts } = setup();
+  const job = new Log(live, 'job1');
+  hear({ type: 'agent_lines', talk: 1, start: 1, lines: lines(1, 3), last: true });
+  hear({ type: 'agent_lines', talk: 7, start: 1, lines: [did(1)], job: 'job1' });
+  hear({ type: 'agent_lines', talk: 8, start: 1, lines: [did(1)], job: 'job2' });
+  live.dispatchEvent(new CustomEvent('note', { detail: { text: 'Something new.' } }));
+  step();
+  assert.deepEqual(texts(), ['Codex: line 1', 'Codex: line 2', 'Codex: line 3', 'Something new.']);
+  assert.deepEqual(job.lines.map((l) => l.title), ['Ran a command']);
+  job.open(job.lines[0]);
+  assert.deepEqual(live.sent.at(-1), { type: 'agent', do: 'open', n: 1, job: 'job1' });
+  hear({ type: 'agent_step', talk: 7, n: 1, parts: [{ title: '', kind: 'text', text: 'ls', size: 2 }], job: 'job1' });
+  assert.equal(job.lines[0].parts.length, 1);
+});

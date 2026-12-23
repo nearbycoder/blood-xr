@@ -60,6 +60,16 @@ export async function serveLive(argv) {
   bridge.on('controller', (text, p) => say(`${p.name}: ${text}`));
   bridge.on('built', (name, r) => say(r.ok ? `${name} rebuilt in ${r.ms} ms.` : r.diagnostics));
 
+  let offered = false, part = 0;
+  bridge.on('shapes', (s) => {
+    offered = s.state === 'ask' && (s.asks || offered);
+    if (s.asks) say(`\n${s.offer}\nAnswer in the headset or the page, or type yes or no here.`);
+    if (s.state === 'getting' && !s.part) { part = 0; say('Getting what makes whole things of pictures. Everything else goes on.'); }
+    if (s.state === 'getting' && s.part >= part + 0.1) { part = s.part; say(`${Math.round(part * 100)}% of the model has come.`); }
+    if (s.state === 'ready') say('What is taken from the web becomes a whole thing now.');
+    if (s.state === 'failed') say(s.why);
+  });
+
   // Without --agent nothing can be started from a page.
   let pending = null;
   if (asked.agent || own) {
@@ -88,6 +98,7 @@ export async function serveLive(argv) {
   createInterface({ input: process.stdin }).on('line', (line) => {
     const word = line.trim().toLowerCase();
     if (pending && ['yes', 'y', 'no', 'n'].includes(word)) bridge.host.answer(pending, word[0] === 'y');
+    else if (offered && ['yes', 'y', 'no', 'n'].includes(word)) { offered = false; bridge.browse.allowShapes(word[0] === 'y'); }
     else if (!pending) invite();
   });
   return bridge;

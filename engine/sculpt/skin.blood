@@ -1,0 +1,174 @@
+/// The surface of a block of numbers, where they pass zero.
+namespace bxr.sculpt
+
+/// How solid it is at `n` x `n` x `n` places, above 0 inside. Going through `at`, z changes first, then x, then
+/// y, in the engine's directions. The places around the edge count as outside.
+pub struct Field { pub at: [f32], pub n: u64 }
+
+/// Points and triangles, in steps of the block.
+pub struct Surface { pub at: Vec<math.Vec3>, pub indices: Vec<u32> }
+
+const NONE: u32 = 0xffff_ffff
+
+pub fn Surface.triangles(s: Surface) -> u64 { s.indices.len() / 3 }
+
+/// How solid it is between the places, and 0 beyond the block.
+priv fn between(v: [f32], n: u64, p: math.Vec3) -> f32 {
+    let end = (n - 1).to_f32() - 0.001
+    if p.x < 0.0 || p.y < 0.0 || p.z < 0.0 || p.x > end || p.y > end || p.z > end { return 0.0 }
+    let x = p.x.to_u64()
+    let y = p.y.to_u64()
+    let z = p.z.to_u64()
+    let fx = p.x - x.to_f32()
+    let fy = p.y - y.to_f32()
+    let fz = p.z - z.to_f32()
+    let i = (y * n + x) * n + z
+    let a = v[i] + (v[i + 1] - v[i]) * fz
+    let b = v[i + n] + (v[i + n + 1] - v[i + n]) * fz
+    let j = i + n * n
+    let c = v[j] + (v[j + 1] - v[j]) * fz
+    let d = v[j + n] + (v[j + n + 1] - v[j + n]) * fz
+    let low = a + (b - a) * fx
+    low + (c + (d - c) * fx - low) * fy
+}
+
+/// The way out of the thing at a place on its surface.
+priv fn outward(v: [f32], n: u64, p: math.Vec3) -> math.Vec3 {
+    let dx = math.Vec3.X
+    let dy = math.Vec3.Y
+    let dz = math.Vec3.Z
+    math.Vec3.new(between(v, n, p.sub(dx)) - between(v, n, p.add(dx)), between(v, n, p.sub(dy)) - between(v, n, p.add(dy)), between(v, n, p.sub(dz)) - between(v, n, p.add(dz))).normalize_or_zero()
+}
+
+/// One point for each cell that the surface goes through, in the middle of where it crosses the cell's edges,
+/// and two triangles for each edge that it crosses. Compared with marching cubes there are half as many
+/// triangles, and none of them are slivers.
+pub fn surface(f: Field) -> Surface {
+    let n = f.n
+    let at: Vec<math.Vec3> = []
+    let indices: Vec<u32> = []
+    if n < 4 || f.at.len < n * n * n { return Surface { at, indices } }
+    let v = f.at
+    // The point of each cell, for this layer of cells and the one below.
+    let below: Vec<u32> = Vec.filled(n * n, NONE)
+    let here: Vec<u32> = Vec.filled(n * n, NONE)
+    for y in 0..n - 1 {
+        for i in 0..n * n { here[i] = NONE }
+        for x in 0..n - 1 {
+            let row = (y * n + x) * n
+            for z in 0..n - 1 {
+                let i = row + z
+                let c = [v[i], v[i + 1], v[i + n], v[i + n + 1], v[i + n * n], v[i + n * n + 1], v[i + n * n + n], v[i + n * n + n + 1]]
+                // A border of nothing closes whatever reaches the end of the block.
+                if y == 0 || y + 2 == n || x == 0 || x + 2 == n || z == 0 || z + 2 == n {
+                    for k in 0..8u64 {
+                        let edge = (z == 0 && (k & 1) == 0) || (z + 2 == n && (k & 1) == 1) || (x == 0 && (k & 2) == 0) || (x + 2 == n && (k & 2) == 2) || (y == 0 && (k & 4) == 0) || (y + 2 == n && (k & 4) == 4)
+                        if edge && c[k] > -0.5 { c[k] = -0.5 }
+                    }
+                }
+                let some = c[0] > 0.0 || c[1] > 0.0 || c[2] > 0.0 || c[3] > 0.0 || c[4] > 0.0 || c[5] > 0.0 || c[6] > 0.0 || c[7] > 0.0
+                if !some { continue }
+                let all = c[0] > 0.0 && c[1] > 0.0 && c[2] > 0.0 && c[3] > 0.0 && c[4] > 0.0 && c[5] > 0.0 && c[6] > 0.0 && c[7] > 0.0
+                if all { continue }
+                let sum = math.Vec3.ZERO
+                let count: f32 = 0.0
+                for k in 0..8u64 { for step in 0..3u64 {
+                    let bit = 1u64 << step
+                    if (k & bit) != 0 { continue }
+                    let a = c[k]
+                    let b = c[k + bit]
+                    if (a > 0.0) == (b > 0.0) { continue }
+                    let t = a / (a - b)
+                    let p = math.Vec3.new(((k >> 1) & 1).to_f32(), ((k >> 2) & 1).to_f32(), (k & 1).to_f32())
+                    sum = sum.add(p.add(if step == 0 { math.Vec3.new(0.0, 0.0, t) } else if step == 1 { math.Vec3.new(t, 0.0, 0.0) } else { math.Vec3.new(0.0, t, 0.0) }))
+                    count += 1.0
+                } }
+                let me = at.len().to_u32()
+                here[x * n + z] = me
+                at.push(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).add(sum.scale(1.0 / count)))
+                // The three edges from this cell's lowest corner have all their four cells by now.
+                let inside = c[0] > 0.0
+                if x > 0 && y > 0 && inside != (c[1] > 0.0) { quad(mut indices, at, below[(x - 1) * n + z], below[x * n + z], me, here[(x - 1) * n + z], !inside) }
+                if y > 0 && z > 0 && inside != (c[2] > 0.0) { quad(mut indices, at, below[x * n + z - 1], below[x * n + z], me, here[x * n + z - 1], inside) }
+                if x > 0 && z > 0 && inside != (c[4] > 0.0) { quad(mut indices, at, here[(x - 1) * n + z - 1], here[x * n + z - 1], me, here[(x - 1) * n + z], inside) }
+            }
+        }
+        std.mem.swap(mut below, mut here)
+    }
+    Surface { at, indices }
+}
+
+/// Four points round an edge, cut in two along the shorter way.
+priv fn quad(mut out: Vec<u32>, at: Vec<math.Vec3>, a: u32, b: u32, c: u32, d: u32, turned: bool) {
+    if a == NONE || b == NONE || c == NONE || d == NONE { return }
+    let (p, q) = if turned { (d, b) } else { (b, d) }
+    let ac = at[a.to_u64()].sub(at[c.to_u64()]).length_sq()
+    let pq = at[p.to_u64()].sub(at[q.to_u64()]).length_sq()
+    let list = if ac <= pq { [a, p, c, a, c, q] } else { [a, p, q, p, c, q] }
+    for i in 0..6u64 { out.push(list[i]) }
+}
+
+/// Takes away what floats beside the thing, smaller than `least` of the largest part, and hollows that nobody
+/// can see into.
+pub fn Surface.tidy(mut s: Surface, least: f32) {
+    let n = s.at.len()
+    let up: Vec<u32> = Vec.from_fn(n, { i => i.to_u32() })
+    let count = s.triangles()
+    for t in 0..count {
+        let a = root(mut up, s.indices[t * 3])
+        let b = root(mut up, s.indices[t * 3 + 1])
+        if a != b { up[b.to_u64()] = a }
+        let c = root(mut up, s.indices[t * 3 + 2])
+        if a != c { up[c.to_u64()] = a }
+    }
+    // Six times the volume of each part. A hollow is inside out, so it has less than none.
+    let volume: Vec<f32> = Vec.filled(n, 0.0f32)
+    for t in 0..count {
+        let a = s.at[s.indices[t * 3].to_u64()]
+        let b = s.at[s.indices[t * 3 + 1].to_u64()]
+        let c = s.at[s.indices[t * 3 + 2].to_u64()]
+        volume[root(mut up, s.indices[t * 3]).to_u64()] += a.dot(b.cross(c))
+    }
+    let most: f32 = 0.0
+    for v in volume { if v > most { most = v } }
+    let new: Vec<u32> = Vec.filled(n, NONE)
+    let at: Vec<math.Vec3> = []
+    for i in 0..n {
+        let v = volume[root(mut up, i.to_u32()).to_u64()]
+        if v <= 0.0 || v < most * least { continue }
+        new[i] = at.len().to_u32()
+        at.push(s.at[i])
+    }
+    let indices: Vec<u32> = []
+    for i in s.indices { if new[i.to_u64()] != NONE { indices.push(new[i.to_u64()]) } }
+    s.at = move at
+    s.indices = move indices
+}
+
+priv fn root(mut up: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while up[at.to_u64()] != at {
+        up[at.to_u64()] = up[up[at.to_u64()].to_u64()]
+        at = up[at.to_u64()]
+    }
+    at
+}
+
+/// Irons out ripples a few steps wide. Every second round pushes back out, so that the thing doesn't shrink.
+pub fn Surface.smooth(mut s: Surface, rounds: u64) {
+    let n = s.at.len()
+    let sum: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    let count: Vec<f32> = Vec.filled(n, 0.0f32)
+    for round in 0..rounds * 2 {
+        for i in 0..n { sum[i] = math.Vec3.ZERO; count[i] = 0.0 }
+        for t in 0..s.triangles() { for k in 0..3u64 {
+            // Each edge is met once from both of its sides, and each time tells the point it comes from.
+            let a = s.indices[t * 3 + k].to_u64()
+            let b = s.indices[t * 3 + (k + 1) % 3].to_u64()
+            sum[a] = sum[a].add(s.at[b])
+            count[a] += 1.0
+        } }
+        let by: f32 = if round % 2 == 0 { 0.5 } else { -0.53 }
+        for i in 0..n { if count[i] > 0.0 { s.at[i] = s.at[i].add(sum[i].scale(1.0 / count[i]).sub(s.at[i]).scale(by)) } }
+    }
+}

@@ -1,0 +1,269 @@
+/// One flat picture for the whole outside of a thing: its surface is cut into pieces that each face one way,
+/// and the pieces are laid side by side.
+namespace bxr.sculpt
+
+/// A thing that is ready to be coloured.
+pub struct Wrapped {
+    /// One metre along the longer side of its front, and centred. Its uv are places in the picture.
+    pub mesh: bxr.geo.Mesh
+    /// Which place of the thing each dot of the picture shows, three numbers in steps of the block, and
+    /// [`NOWHERE`] for one that shows nothing.
+    pub places: Vec<f32>
+    pub pieces: u64
+}
+
+pub const NOWHERE: f32 = -1000.0
+/// Dots kept free round each piece, so that a smaller copy of the picture doesn't mix two of them.
+const GAP: f32 = 3.0
+/// The front is what people look at and all that the photo shows, so it gets more dots.
+const FRONT: f32 = 1.5
+/// Columns of the picture are filled this many at a time.
+const COLUMN: u64 = 4
+/// Dots along the grid that finds pieces lying over themselves.
+const SHADOW: u64 = 768
+const FREE: u32 = 0xffff_ffff
+
+/// The six ways that a piece can face. The front, +z, is the fifth.
+priv fn way(k: u64) -> math.Vec3 {
+    let s: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+    if k < 2 { math.Vec3.new(s, 0.0, 0.0) } else if k < 4 { math.Vec3.new(0.0, s, 0.0) } else { math.Vec3.new(0.0, 0.0, s) }
+}
+
+/// A place as it is seen from one of them.
+priv fn seen(p: math.Vec3, k: u64) -> math.Vec2 {
+    if k < 2 { math.Vec2.new(p.z, -p.y) } else if k < 4 { math.Vec2.new(p.x, p.z) } else { math.Vec2.new(p.x, -p.y) }
+}
+
+/// Twice the area between two arrows, and less than none if the second is to the left.
+priv fn turn(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+priv struct Piece { way: u64, lo: math.Vec2, hi: math.Vec2, x: f32, y: f32, scale: f32 }
+
+/// `size` is the width and height of the picture.
+pub fn wrap(s: Surface, f: Field, size: u64) -> Wrapped {
+    let out = Wrapped { mesh: bxr.geo.Mesh.new(), places: Vec.filled(size * size * 3, NOWHERE), pieces: 0 }
+    let count = s.triangles()
+    if count == 0 { return move out }
+    let face: Vec<math.Vec3> = Vec.with_capacity(count)
+    let round: Vec<math.Vec3> = Vec.filled(s.at.len(), math.Vec3.ZERO)
+    let lo = s.at[0]
+    let hi = s.at[0]
+    for p in s.at { lo = lo.min(p); hi = hi.max(p) }
+    for t in 0..count {
+        let p = s.at[s.indices[t * 3].to_u64()]
+        let big = s.at[s.indices[t * 3 + 1].to_u64()].sub(p).cross(s.at[s.indices[t * 3 + 2].to_u64()].sub(p))
+        face.push(big.normalize_or_zero())
+        for k in 0..3u64 { let i = s.indices[t * 3 + k].to_u64(); round[i] = round[i].add(big) }
+    }
+    let beside = neighbours(s)
+    let facing = faced(face, beside)
+    let of: Vec<u32> = Vec.filled(count, FREE)
+    let pieces = cut(s, facing, beside, f.n, mut of)
+    lay(mut pieces, size)
+    out.pieces = pieces.len()
+
+    // A point on the rim of a piece is there once for each piece.
+    let mid = lo.add(hi).scale(0.5)
+    let unit = 1.0 / std.f32.max(std.f32.max(hi.x - lo.x, hi.y - lo.y), 0.001)
+    let order: Vec<Vec<u32>> = Vec.from_fn(pieces.len(), { _ => Vec.new<u32>() })
+    for t in 0..count { order[of[t].to_u64()].push(t.to_u32()) }
+    let mine: Vec<u32> = Vec.filled(s.at.len(), FREE)
+    let new: Vec<u32> = Vec.filled(s.at.len(), 0)
+    let wide = size.to_f32()
+    out.mesh.verts.reserve(s.at.len() * 11)
+    out.mesh.indices.reserve(count * 3)
+    for c in 0..pieces.len() {
+        let e = pieces[c]
+        for t in order[c] {
+            for k in 0..3u64 {
+                let i = s.indices[t.to_u64() * 3 + k].to_u64()
+                if mine[i] != c.to_u32() {
+                    mine[i] = c.to_u32()
+                    let p = s.at[i]
+                    let rough = round[i].normalize_or_zero()
+                    let n = outward(f.at, f.n, p)
+                    let q = e.dot(p)
+                    new[i] = out.mesh.vertex(p.sub(mid).scale(unit), if n.dot(rough) > 0.3 { n } else { rough }, q.x / wide, q.y / wide)
+                }
+                out.mesh.indices.push(new[i])
+            }
+            let i = t.to_u64() * 3
+            paint(mut out.places, size, e, s.at[s.indices[i].to_u64()], s.at[s.indices[i + 1].to_u64()], s.at[s.indices[i + 2].to_u64()])
+        }
+    }
+    out.mesh.optimize()
+    out
+}
+
+/// Where in the picture a place of the thing is.
+priv fn Piece.dot(e: Piece, p: math.Vec3) -> math.Vec2 {
+    let q = seen(p, e.way).sub(e.lo).scale(e.scale)
+    math.Vec2.new(e.x + q.x, e.y + q.y)
+}
+
+/// The triangle across each edge, three for a triangle.
+priv fn neighbours(s: Surface) -> Vec<u32> {
+    let count = s.triangles()
+    let n = s.at.len()
+    let start: Vec<u32> = Vec.filled(n + 1, 0)
+    for i in s.indices { start[i.to_u64() + 1] += 1 }
+    for i in 0..n { start[i + 1] += start[i] }
+    let fill = start.clone()
+    let users: Vec<u32> = Vec.filled(count * 3, 0)
+    for i in 0..count * 3 { let v = s.indices[i].to_u64(); users[fill[v].to_u64()] = (i / 3).to_u32(); fill[v] += 1 }
+    let out: Vec<u32> = Vec.filled(count * 3, FREE)
+    for t in 0..count { for k in 0..3u64 {
+        let a = s.indices[t * 3 + k].to_u64()
+        let b = s.indices[t * 3 + (k + 1) % 3]
+        for at in start[a].to_u64()..start[a + 1].to_u64() {
+            let o = users[at].to_u64()
+            if o != t && (s.indices[o * 3] == b || s.indices[o * 3 + 1] == b || s.indices[o * 3 + 2] == b) { out[t * 3 + k] = o.to_u32(); break }
+        }
+    } }
+    out
+}
+
+/// Which way each triangle is looked at from. Going with its neighbours makes fewer and rounder pieces, as long
+/// as it isn't seen from too far aside.
+priv fn faced(face: Vec<math.Vec3>, beside: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(face.len(), 0)
+    for rounds in 0..6u64 { for t in 0..face.len() {
+        let best: f32 = -9.0
+        for k in 0..6u64 {
+            let straight = face[t].dot(way(k))
+            if straight < 0.35 && rounds > 0 { continue }
+            let score = straight
+            if rounds > 0 { for e in 0..3u64 {
+                let o = beside[t * 3 + e]
+                if o != FREE { if out[o.to_u64()].to_u64() == k { score += 0.3 } }
+            } }
+            if score > best { best = score; out[t] = k.to_u8() }
+        }
+    } }
+    out
+}
+
+/// Gathers triangles that face one way and are joined into pieces, and starts another where one would lie over
+/// itself, like the inside of an arm over the body.
+priv fn cut(s: Surface, facing: Vec<u8>, beside: Vec<u32>, n: u64, mut of: Vec<u32>) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let shadow: Vec<u32> = Vec.filled(SHADOW * SHADOW, FREE)
+    let next: Vec<u32> = []
+    let fine = (SHADOW - 2).to_f32() / n.to_f32()
+    for first in 0..s.triangles() {
+        if of[first] != FREE { continue }
+        let c = pieces.len().to_u32()
+        let k = facing[first].to_u64()
+        let lo = math.Vec2.new(99999.0, 99999.0)
+        let hi = math.Vec2.new(-99999.0, -99999.0)
+        next.clear()
+        next.push(first.to_u32())
+        let at: u64 = 0
+        while at < next.len() {
+            let t = next[at].to_u64()
+            at += 1
+            if of[t] != FREE { continue }
+            let a = seen(s.at[s.indices[t * 3].to_u64()], k)
+            let b = seen(s.at[s.indices[t * 3 + 1].to_u64()], k)
+            let d = seen(s.at[s.indices[t * 3 + 2].to_u64()], k)
+            // Seen from above y goes the other way, and is negative.
+            let push = math.Vec2.new(1.0, if k == 2 || k == 3 { 1.0 } else { (SHADOW - 1).to_f32() })
+            if !cast(mut shadow, c, a.scale(fine).add(push), b.scale(fine).add(push), d.scale(fine).add(push)) { continue }
+            of[t] = c
+            lo = lo.min(a).min(b).min(d)
+            hi = hi.max(a).max(b).max(d)
+            for e in 0..3u64 {
+                let o = beside[t * 3 + e]
+                if o != FREE { if of[o.to_u64()] == FREE && facing[o.to_u64()].to_u64() == k { next.push(o) } }
+            }
+        }
+        pieces.push(Piece { way: k, lo, hi, x: 0.0, y: 0.0, scale: 0.0 })
+    }
+    pieces
+}
+
+/// Marks the dots under a triangle as `c`'s, unless one already is.
+priv fn cast(mut shadow: Vec<u32>, c: u32, a: math.Vec2, b: math.Vec2, d: math.Vec2) -> bool {
+    let area = turn(b.sub(a), d.sub(a))
+    if area.abs() < 0.0001 { return true }
+    let lo = a.min(b).min(d)
+    let hi = a.max(b).max(d)
+    let end = (SHADOW - 1).to_f32()
+    for mark in 0..2u64 {
+        for y in std.f32.max(lo.y, 0.0).to_u64()..std.f32.min(hi.y + 1.0, end).to_u64() { for x in std.f32.max(lo.x, 0.0).to_u64()..std.f32.min(hi.x + 1.0, end).to_u64() {
+            let p = math.Vec2.new(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let u = turn(b.sub(p), d.sub(p)) / area
+            let v = turn(d.sub(p), a.sub(p)) / area
+            // Dots on the edge between two neighbours belong to neither.
+            if u <= 0.001 || v <= 0.001 || u + v >= 0.999 { continue }
+            if mark == 1 { shadow[y * SHADOW + x] = c } else if shadow[y * SHADOW + x] == c { return false }
+        } }
+    }
+    true
+}
+
+/// Finds a place for each piece, all to one scale and as large as they fit.
+priv fn lay(mut pieces: Vec<Piece>, size: u64) {
+    let area: f32 = 0.0
+    for e in pieces {
+        let k: f32 = if e.way == 4 { FRONT } else { 1.0 }
+        area += (e.hi.x - e.lo.x) * (e.hi.y - e.lo.y) * k * k
+    }
+    let order: Vec<u32> = Vec.from_fn(pieces.len(), { i => i.to_u32() })
+    order.sort_by({ a, b =>
+        let p = pieces[a.to_u64()]
+        let q = pieces[b.to_u64()]
+        let high = (p.hi.y - p.lo.y) * (if p.way == 4 { FRONT } else { 1.0 })
+        let other = (q.hi.y - q.lo.y) * (if q.way == 4 { FRONT } else { 1.0 })
+        if high > other { std.Ordering.Less } else if high < other { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let scale = size.to_f32() * std.f32.sqrt(0.9 / std.f32.max(area, 0.001))
+    let columns = size / COLUMN
+    let high: Vec<f32> = Vec.filled(columns, 0.0f32)
+    for _ in 0..200u64 {
+        for i in 0..columns { high[i] = 0.0 }
+        let fits = true
+        for i in order {
+            let e = pieces[i.to_u64()]
+            let k = if e.way == 4 { scale * FRONT } else { scale }
+            let w = std.f32.ceil(((e.hi.x - e.lo.x) * k + GAP * 2.0) / COLUMN.to_f32()).to_u64()
+            let h = std.f32.ceil((e.hi.y - e.lo.y) * k + GAP * 2.0)
+            if w > columns { fits = false; break }
+            let best: f32 = 99999.0
+            let at: u64 = 0
+            for x in 0..columns - w + 1 {
+                let top: f32 = 0.0
+                for j in x..x + w { if high[j] > top { top = high[j]; if top >= best { break } } }
+                if top < best { best = top; at = x }
+            }
+            if best + h > size.to_f32() { fits = false; break }
+            for j in at..at + w { high[j] = best + h }
+            pieces[i.to_u64()] = Piece { x: (at * COLUMN).to_f32() + GAP, y: best + GAP, scale: k, ..e }
+        }
+        if fits { return }
+        scale = scale * 0.96
+    }
+}
+
+/// Writes down which place each dot in a triangle shows.
+priv fn paint(mut places: Vec<f32>, size: u64, e: Piece, pa: math.Vec3, pb: math.Vec3, pd: math.Vec3) {
+    let a = e.dot(pa)
+    let b = e.dot(pb)
+    let d = e.dot(pd)
+    let area = turn(b.sub(a), d.sub(a))
+    if area.abs() < 0.000001 { return }
+    let lo = a.min(b).min(d)
+    let hi = a.max(b).max(d)
+    let end = size.to_f32()
+    for y in std.f32.max(lo.y - 0.5, 0.0).to_u64()..std.f32.min(hi.y + 1.0, end).to_u64() { for x in std.f32.max(lo.x - 0.5, 0.0).to_u64()..std.f32.min(hi.x + 1.0, end).to_u64() {
+        let p = math.Vec2.new(x.to_f32() + 0.5, y.to_f32() + 0.5)
+        let u = turn(b.sub(p), d.sub(p)) / area
+        let v = turn(d.sub(p), a.sub(p)) / area
+        if u < -0.0001 || v < -0.0001 || u + v > 1.0001 { continue }
+        let q = pa.scale(u).add(pb.scale(v)).add(pd.scale(1.0 - u - v))
+        let i = (y * size + x) * 3
+        places[i] = q.x
+        places[i + 1] = q.y
+        places[i + 2] = q.z
+    } }
+}

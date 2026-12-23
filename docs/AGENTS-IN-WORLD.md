@@ -141,9 +141,28 @@ Turning a short spoken sentence into words took 0.2 seconds more, on the same co
 
 - Each thing it does is a line of its own in the conversation, with a clock while it works, and its last words are read to you. [More on that](#the-conversation).
 - **Stop** ends the turn. So does saying "stop".
-- What you say during a turn waits for it, up to ten things.
+- You can always say something else. See [Long work](#long-work).
 - The conversation goes on after a restart. Say "new conversation" for a fresh one. A fresh one also begins when an update has changed what the agent is told, or it would go on in its old ways. The app keeps the conversation for itself, and Blood XR keeps its id, in `~/.blood-xr/live/agents.json`, and what you see of it.
 - If the app is missing, too old, not signed in, at a limit or crashed, you are told which and what to do. At a limit it stops. It never tries another account or another app.
+
+### Long work
+
+You never wait for something that takes long.
+
+- What takes more than about 15 seconds, the agent hands over: a second session of the same app does it in the background, and the conversation goes straight on. It decides that itself.
+- If it didn't, and you say something while it works, what it was doing moves to the background as it is, and you are answered by a session that stood ready. It was told the last things that were said.
+- The agent you talk to always knows what goes on there. So "make it red as well", "stop that" and "how far are you?" reach the right work. A finished job can be gone on with, or taken out of the code again.
+- Two jobs can be handed over at once, and one more can move there. Others wait for their turn. An app that can't run twice says so, and then what you say waits, as many as ten things.
+
+A job changes files in a copy of the project, in `~/.blood-xr/live/jobs`, with everything that is on the disk, whether git knows of it or not. The world you are in stays as it is until the job is finished. Then:
+
+1. What changed in the project meanwhile, by you or another job, is merged into the copy, line by line. Where both changed the same lines, the job sees both and puts it right.
+2. The copy is compiled. If that fails, the job goes on.
+3. Only then are the changed files written into the project, all in one go, and the running world takes the new code with its state. If the new code fails there, the files go back to how they were, and the job goes on.
+
+Builds and commands of a job run at a low priority. A job asks for what it may do like any other turn, and if the conversation it comes from had read the web, it asks about everything outside the world too. After a restart of the server it goes on where it was, as far as its app can.
+
+On this project the copy takes half a second and next to no room on a Mac, whose disk shares files between copies. Elsewhere it is about 100 MB for each job, until it has ended.
 
 ### What it may do
 
@@ -207,6 +226,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_screenshot` | A picture of what you see |
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |
 | `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world |
+| `background_start`, `background_job` | Hand over [long work](#long-work), and tell it something, stop it, look at it or take it back, for an agent that Blood XR starts |
 | `frame_stats` | Frame times, what is drawn, and recent errors |
 | `voice` | Another [voice](#the-voices) for its answers, a faster or slower one, or none |
 | `wait_for_user`, `say` | The conversation, for an agent that you start |
@@ -358,7 +378,7 @@ It is the Google Chrome installed on the computer, running there with or [withou
 - **It closes by itself** after 10 minutes without use, or an hour if it has a window. Its history, cookies, sign-ins and your answers to such questions are in a profile of its own, apart from your Chrome's, and last until the next time. **Forget browsing**, under **Commands** or on the page, deletes them all.
 - `BXR_LIVE_BROWSER=off` leaves it out.
 
-If a search brings nothing that fits, `browser_find` looks once more at Wikimedia Commons. Search engines may take a browser that is driven for a machine and then show nothing useful. After a dozen searches in one hour of testing, Bing answered every one with the same plain colours. Blood XR does nothing to get round that.
+If a search brings nothing that fits, `browser_find` looks once more at Wikimedia Commons, and never further. Search engines may take a browser that is driven for a machine and then show nothing useful. After a dozen searches in one hour of testing, Bing answered every one with the same plain colours. Blood XR does nothing to get round that: it notices, says so, and looks at Wikimedia Commons until you choose another or start it again.
 
 ### A window on the computer
 
@@ -376,8 +396,22 @@ If a search brings nothing that fits, `browser_find` looks once more at Wikimedi
 On a Mac, a small program made for this cuts the subject out with Apple's own recogniser and works out its depth. The engine then builds a rounded solid from the outline, with the picture on it. The computer does all of this itself, and the picture goes nowhere else.
 
 - The first time, it compiles that program, which needs the Xcode command line tools, and fetches a depth model of 50 MB: [Depth Anything V2 Small](https://huggingface.co/apple/coreml-depth-anything-v2-small), in Apple's conversion, under the Apache 2.0 licence. That took 45 seconds here. Until then, and on other systems, a picture comes in as a thin board.
-- **The back is a guess.** One picture doesn't show it, so it is the front again, softened. Single things in front of a plain background come out best. Thin and see-through things, such as twigs, come out worst.
+- **The back is a guess.** One picture doesn't show it, so at first it is the front again, softened. Single things in front of a plain background come out best. See-through things come out worst.
 - What you pulled out is kept in `~/.blood-xr/live/plucked`. It is an ordinary thing in the world, so you can move, paint, size, copy, remove and undo it. **Whether you may use a picture is up to its owner,** as anywhere.
+
+#### Whole things
+
+About a second later the same thing gets sides and a back of its own, where it stands. For that the computer needs a model, so you are asked once: in the headset, on the page and at the terminal, wherever you answer first. Until you say yes nothing is fetched, and things keep their first shape. **Whole things**, under **Commands**, brings the question back.
+
+- **What is fetched:** [TripoSR](https://huggingface.co/stabilityai/TripoSR), by Tripo AI and Stability AI under the MIT licence, 1.7 GB, and the Python packages that it needs, 0.1 GB. Together they take up 2.5 GB, in `~/.blood-xr/live`. `tools/live/browse/shape.py` is this repository's own small program around the model, and each file is known by its hash.
+- **What it needs:** a Mac with an Apple chip, macOS 14, 16 GB of memory and [uv](https://docs.astral.sh/uv). It uses about 0.6 GB of ordinary memory while it runs, besides what the graphics chip holds, and ends after 10 minutes without work.
+- **What comes out:** a closed shape of at most 15,000 triangles with one picture of 1536 by 1536 around it. The photo is on every side that it shows. The rest has the model's colours, matched to the photo. `engine/sculpt` does everything between the model's guess and the finished shape.
+- **What comes out badly:** a thing seen from above stands tilted, because the model takes every picture for one from straight ahead. A tree is one lump. If a wall shows between the bars of a chair, it may stay there. Nothing on it moves: for that, ask for it to be built.
+- If the shape doesn't look like the picture from the front, it isn't used.
+
+A link to a `.glb` file can be pulled out like a picture. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
+
+Measured on an Apple M5 Max that was busy with other work: from the cut-out to the whole shape took 0.6 to 1.1 s for eight pictures, once the model was running. The first after a start took 3 and 7 s. It is started as soon as the browser opens.
 
 Measured on an Apple M5 Max that was busy with other work, with an emulated Quest 3 and real searches: 0.7 to 1.1 s from asking to the first picture of the page, and 0.1 to 0.5 s from pulling to a solid thing for nine of ten pictures. The tenth took 1.7 s, because its original came slowly. A press shows on the panel 30 to 75 ms later. At most 30 pictures a second are sent, which is 6.7 MB a second while dense text scrolls, and a still page sends nothing. Open, it adds 0.03 to 0.05 ms to a frame before drawing, and closed, nothing that could be measured. None of this has been measured in a real headset.
 
@@ -447,6 +481,7 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 - Only a paired device can open the browser, give it a window or make it forget, and only the one that it stands in front of can use it.
 - Words you speak for the browser go to the recogniser and to the page. No agent hears them.
 - The program that cuts pictures out reads files made by strangers. It runs without a network. Of your home folder it can read only Blood XR's own part and the system's caches, and it can write only to the folder for pictures, the caches and the temporary folders.
+- The program that makes [whole things](#whole-things) reads the cut-out picture and is held the same way: no network, nothing of your home folder but its own model and packages and the folder for pictures, and no other program to start. The model is read as numbers only, so its file can't bring code with it.
 
 **What your agent is told**
 
@@ -473,13 +508,14 @@ From the server:
 | `agent_resolved` | `id`, `allowed` |
 | `agent_lines` | `talk` (a number for the conversation), `start` (its first line), `last` when the newest is among them, and `lines`: `[{ n, who, text, name, ref, title, state, ms, peek }]`. `who` is `you`, `agent`, `remark`, `news` or `step`, and a line that comes again has changed |
 | `agent_step` | `talk`, `n` and `parts` of what is inside a step: `[{ part, title, kind, from, text, size }]`, or a picture with `data` and `type`. `gone` when it is no longer kept |
+| `agent_jobs` | `jobs`: `[{ id, title, state, ms, doing, ahead, result, files, undo, web }]`. `state` is `waiting` (with how many are `ahead`), `working`, `joining` (going into the project), `done`, `failed`, `stopped` or `undone` |
 | `agent_models` | `agent`, `model` and `effort` in use, `models`: `[{ id, name, about, older, efforts }]` |
 
 With or without `--agent`, `welcome` and `voice` say which voice reads answers: `voices: [{ id, name, about }]`, `voice`, `speed` and `muted`. The list is empty when there is only the computer's own voice. To change it, send `type: "voice"` with any of `voice`, `speed` (0.8, 1, 1.25 or 1.5) and `muted`; or use `app.live.setVoice(id)`, `sampleVoice(id)`, `setSpeed(speed)` and `muted`. A page gets the sound from `POST /live/speak`, as 16-bit samples, 24,000 a second, while it is being made.
 
 `signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
 
-To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "lines", before }` for older lines, `{ do: "open", n }` for what is inside a step, or `{ do: "open", n, part, from }` for more of one part, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
+To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "lines", before }` for older lines, `{ do: "open", n }` for what is inside a step, or `{ do: "open", n, part, from }` for more of one part, both also with `job` for those of a job, `{ do: "job", job, what }` with `stop` or `undo`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
 
 ## Over USB
 
