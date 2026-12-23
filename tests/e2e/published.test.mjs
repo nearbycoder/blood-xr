@@ -17,8 +17,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       const wasm = readFileSync(out);
       t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
       assert.deepEqual(checkWasm(wasm, { edit }), []);
-      // The largest today are slicer, 728 KB, and nightwatch, 1370 KB to change. Look at what brought in the rest.
-      assert.ok(bytes < (edit ? 1536 : 768) * 1024, `${bytes} bytes`);
+      // The largest today is atrium: 772 KB, and 1523 KB to change. Packing a running world for the
+      // build that can be changed takes 38 KB of each. Look at what brought in the rest.
+      assert.ok(bytes < (edit ? 1600 : 832) * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
     });
