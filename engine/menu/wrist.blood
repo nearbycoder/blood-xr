@@ -1,0 +1,108 @@
+/// The drop at the wrist that opens the menu: when it is there, and where.
+///
+/// It is on the inside of the left wrist of a bare hand, and on the back of the hand that holds the left
+/// controller, where a watch would be. Turned to the face for a moment, it comes out.
+namespace bxr.menu
+
+struct Wrist {
+    /// 0 away, 1 out.
+    up: f32 = 0.0
+    at: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    priv dwell: f32 = 0.0
+    priv last: math.Vec3 = math.Vec3.ZERO
+    priv seen: bool = false
+    /// Metres per second, smoothed.
+    priv speed: f32 = 0.0
+    /// Seconds the stick has been held in, and whether that has been answered.
+    priv stick: f32 = 0.0
+    priv answered: bool = false
+}
+
+/// Cosines between where the wrist faces and the way to the eyes: 34 degrees to come out, 57 to go.
+const FACES: f32 = 0.83
+const LEAVES: f32 = 0.55
+/// Cosine from the middle of the view, 40 degrees.
+const IN_VIEW: f32 = 0.77
+/// Seconds it must be so: more than any swing passes through.
+const DWELL: f32 = 0.22
+/// Metres per second. A hand that is busy with a game is faster.
+const CALM: f32 = 0.45
+/// Seconds to hold the left stick pressed in, which opens the menu from any pose.
+const HOLD: f32 = 0.6
+
+/// Where the drop sits, and where that skin faces. `.None` when the hand isn't seen. It reads the host's
+/// buffer directly, because it runs in every frame of every world.
+priv fn seat(b: [f32], hand: u64) -> Option<(math.Vec3, math.Vec3)> {
+    let h = bxr.abi.IN_HANDS + hand * bxr.abi.HAND_STRIDE
+    let kind = b[h].to_u32()
+    let tracked = b[h + bxr.abi.HAND_TRACKED].to_u32()
+    if kind == bxr.abi.HAND_TRACKED_HAND && (tracked & bxr.abi.TRACKED_JOINTS) != 0 {
+        // A wrist joint has the fingers along its -Z and the back of the hand on its +Y.
+        let p = bxr.input.pose_at(b, h + bxr.abi.HAND_JOINTS)
+        let out = p.rot.mul_vec3(math.Vec3.NEG_Y)
+        return .Some((p.pos.add(p.rot.mul_vec3(math.Vec3.new(0.0, -0.034, 0.045))), out))
+    }
+    if kind == bxr.abi.HAND_CONTROLLER && (tracked & bxr.abi.TRACKED_GRIP) != 0 {
+        // The left palm faces the grip's +X.
+        let p = bxr.input.pose_at(b, h + bxr.abi.HAND_GRIP)
+        let out = math.Vec3.new(bxr.input.side(hand), 0.0, 0.0)
+        return .Some((p.pos.add(p.rot.mul_vec3(math.Vec3.new(bxr.input.side(hand) * 0.055, 0.0, 0.06))), p.rot.mul_vec3(out)))
+    }
+    .None
+}
+
+/// Neither hand presses anything.
+priv fn idle(b: [f32]) -> bool {
+    let one = bxr.abi.IN_HANDS + bxr.abi.HAND_BUTTONS
+    b[one] == 0.0 && b[one + bxr.abi.HAND_STRIDE] == 0.0
+        && b[bxr.abi.IN_POINTERS] == 0.0 && b[bxr.abi.IN_POINTERS + bxr.abi.POINTER_STRIDE] == 0.0
+}
+
+/// Looks at one frame. True when the stick has been held long enough. `keep` holds the drop out while
+/// the other hand is at it.
+fn Wrist.watch(mut o: Wrist, b: [f32], hand: u64, keep: bool, dt: f32) -> bool {
+    let h = bxr.abi.IN_HANDS + hand * bxr.abi.HAND_STRIDE
+    let pressed = (b[h + bxr.abi.HAND_BUTTONS].to_u32() & bxr.abi.BTN_STICK) != 0
+    let still = b[h + bxr.abi.HAND_STICK_X].abs() + b[h + bxr.abi.HAND_STICK_Y].abs() < 0.5
+    o.stick = if pressed && still { o.stick + dt } else { 0.0 }
+    if !pressed { o.answered = false }
+    let asked = o.stick >= HOLD && !o.answered
+    if asked { o.answered = true }
+
+    let head = bxr.input.pose_at(b, bxr.abi.IN_HEAD)
+    let want = false
+    if seat(b, hand) is .Some(s) {
+        let (at, out) = s
+        let moved = if o.seen && dt > 0.0 { at.distance(o.last) / dt } else { 9.0 }
+        o.speed += (moved - o.speed) * (1.0 - std.f32.exp(-dt * 14.0))
+        o.last = at
+        o.seen = true
+        let to = head.pos.sub(at)
+        let away = to.length()
+        if away > 0.12 && away < 0.75 {
+            let turned = out.dot(to) / away
+            let seen = -head.forward().dot(to) / away
+            if o.up > 0.0 {
+                want = keep || turned > LEAVES && seen > IN_VIEW - 0.15 && o.speed < CALM * 2.0
+            } else {
+                want = turned > FACES && seen > IN_VIEW && o.speed < CALM && idle(b)
+            }
+        }
+        // The held stick fills the drop, so that people see what they are doing.
+        if o.stick > 0.12 && !o.answered { want = true; o.dwell = DWELL }
+        if o.up > 0.0 || want {
+            let to_eye = to.normalize_or_zero()
+            o.at = bxr.input.Pose { pos: at.add(to_eye.scale(0.012)), rot: bxr.ui.facing(at, head.pos) }
+        }
+    } else {
+        o.seen = false
+        o.speed = 9.0
+    }
+    o.dwell = if want { o.dwell + dt } else { 0.0 }
+    let goal: f32 = if want && (o.up > 0.0 || o.dwell >= DWELL) { 1.0 } else { 0.0 }
+    o.up = if goal > o.up { std.f32.min(o.up + dt * 7.0, 1.0) } else { std.f32.max(o.up - dt * 6.0, goal) }
+    asked
+}
+
+/// How full the held stick has made it, 0 to 1.
+fn Wrist.filling(o: Wrist) -> f32 { if o.answered { 0.0 } else { std.f32.min(o.stick / HOLD, 1.0) } }

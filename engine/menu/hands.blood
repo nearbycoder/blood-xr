@@ -1,0 +1,123 @@
+/// The person's hands while the menu has them. The world doesn't see such a hand, so the menu draws it.
+namespace bxr.menu
+
+/// How one hand is getting on with the menu.
+@derive(Copy)
+struct Reach {
+    /// The menu has it.
+    caught: bool = false
+    /// It holds something of the world's, or did when the menu woke up. It can't press anything until it lets go.
+    busy: bool = true
+    /// Touching, so there is no ray.
+    poking: bool = false
+    /// How far in front the fingertip was in the last frame.
+    before: f32 = 0.0
+    /// It has been in front of the buttons since it last went through one.
+    clear: bool = false
+    /// What is under it, and what it pressed: a cell's number, or `NOTHING`.
+    over: u64 = NOTHING
+    armed: u64 = NOTHING
+    /// Where the ray or the fingertip is.
+    at: math.Vec3 = math.Vec3.ZERO
+}
+
+const NOTHING: u64 = 999
+/// The drop at the wrist.
+const DROP: u64 = 998
+
+/// What touches: the index finger, or the front of a controller.
+fn fingertip(f: bxr.input.Frame, h: bxr.input.HandState, i: u64) -> Option<math.Vec3> {
+    if !h.tracked { return .None }
+    if h.source == .Controller { return .Some(h.aim.pos) }
+    if h.source == .Hand && f.has_joints(i) { return .Some(f.joint_pos(i, bxr.input.JOINT_INDEX_TIP)) }
+    .None
+}
+
+/// Whether the hand is doing something. A pointing finger leaves the others curled, which reads as a grab,
+/// and it is how people poke.
+fn holding(h: bxr.input.HandState) -> bool {
+    h.select.held || h.grab.held && !(h.source == .Hand && h.shape.gesture == .Point)
+}
+
+const BONES: u64 = 24
+
+struct Hands {
+    rays: [bxr.Entity; 2]
+    dots: [bxr.Entity; 2]
+    grips: [bxr.Entity; 2]
+    knuckles: Vec<bxr.Entity>
+    bones: Vec<bxr.Entity>
+    boned: [bool; 2]
+}
+
+fn Hands.new(mut w: bxr.World, look: Look) -> Hands {
+    let stroke = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let ball = w.mesh(bxr.geo.sphere(1.0, 16, 10))
+    let bone = w.mesh(bxr.geo.cylinder(1.0, 1.0, 12))
+    let grip = w.mesh(bxr.geo.capsule(0.017, 0.11, 14))
+    let knuckles: Vec<bxr.Entity> = []
+    let bones: Vec<bxr.Entity> = []
+    for _ in 0..bxr.abi.JOINT_COUNT * 2 { knuckles.push(hidden(mut w, ball, look.skin)) }
+    for _ in 0..BONES * 2 { bones.push(hidden(mut w, bone, look.skin)) }
+    Hands {
+        rays: [hidden(mut w, stroke, look.light), hidden(mut w, stroke, look.light)]
+        dots: [hidden(mut w, ball, look.light), hidden(mut w, ball, look.light)]
+        grips: [hidden(mut w, grip, look.skin), hidden(mut w, grip, look.skin)]
+        knuckles, bones, boned: [false; 2]
+    }
+}
+
+/// The joint a joint hangs from. Each finger starts at the wrist.
+priv fn before(joint: u64) -> u64 {
+    if joint == 1 || joint == 5 || joint == 10 || joint == 15 || joint == 20 { 0 } else { joint - 1 }
+}
+
+fn Hands.draw(mut s: Hands, mut w: bxr.World, f: bxr.input.Frame, h: bxr.input.HandState, r: Reach, i: u64) {
+    // Where the room shows, people see their own hands.
+    let seen = r.caught && h.live && f.mode == bxr.abi.MODE_VR
+    let bones = seen && f.has_joints(i)
+    if bones != s.boned[i] {
+        s.boned[i] = bones
+        for k in 0..bxr.abi.JOINT_COUNT { w.set_shown(s.knuckles[i * bxr.abi.JOINT_COUNT + k], bones) }
+        for k in 0..BONES { w.set_shown(s.bones[i * BONES + k], bones) }
+    }
+    if bones {
+        for k in 0..bxr.abi.JOINT_COUNT {
+            let at = f.joint_pos(i, k)
+            let thick = std.f32.clamp(f.joint_radius(i, k), 0.005, 0.02) * 0.92
+            let e = s.knuckles[i * bxr.abi.JOINT_COUNT + k]
+            w.set_pos(e, at)
+            w.set_scale(e, math.Vec3.splat(thick))
+            if k == 0 { continue }
+            let from = f.joint_pos(i, before(k))
+            let b = s.bones[i * BONES + k - 1]
+            let along = at.sub(from)
+            w.set_pos(b, from.lerp(at, 0.5))
+            w.set_rot(b, math.Quat.from_rotation_arc(math.Vec3.Y, along))
+            w.set_scale(b, math.Vec3.new(thick * 0.94, std.f32.max(along.length(), 0.001), thick * 0.94))
+        }
+    }
+    let grip = seen && h.source == .Controller
+    w.set_shown(s.grips[i], grip)
+    if grip {
+        w.set_pos(s.grips[i], h.grip.pos)
+        w.set_rot(s.grips[i], h.grip.rot.mul(math.Quat.from_rotation_x(TURN)))
+    }
+    let points = r.caught && h.live && r.over != NOTHING
+    w.set_shown(s.dots[i], points)
+    // A ray from the eyes would only be a dot.
+    let ray = r.caught && h.live && !r.poking && h.source != .Pointer
+    w.set_shown(s.rays[i], ray)
+    let away = r.at.distance(f.head.pos)
+    if points {
+        w.set_pos(s.dots[i], r.at)
+        w.set_scale(s.dots[i], math.Vec3.splat(away * 0.006))
+    }
+    if !ray { return }
+    // One that meets nothing is short: enough to see where the hand points.
+    let end = if points { r.at } else { h.aim.pos.add(h.aim.forward().scale(0.35)) }
+    let thick = std.f32.max(away, 0.2) * 0.0024
+    w.set_pos(s.rays[i], h.aim.pos.lerp(end, 0.5))
+    w.set_rot(s.rays[i], math.Quat.from_rotation_arc(math.Vec3.NEG_Z, end.sub(h.aim.pos)))
+    w.set_scale(s.rays[i], math.Vec3.new(thick, thick, std.f32.max(h.aim.pos.distance(end), 0.001)))
+}

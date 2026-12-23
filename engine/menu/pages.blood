@@ -1,0 +1,406 @@
+/// The menu's pages: which buttons there are, where, and what each does.
+namespace bxr.menu
+
+@derive(Copy, Eq)
+enum Page { Root, Moving, Picture, Things }
+
+@derive(Copy, Eq)
+enum Act {
+    Nothing
+    Shut
+    Back
+    Home
+    Leave
+    Open(Page)
+    /// One of `bxr.abi.CHOICE_*`, and its value.
+    Choose(u64, u32)
+    Edit
+    Restore
+    /// Follows the hand while it is held.
+    Slide
+}
+
+/// The pool everything floats on, in metres.
+const WIDE: f32 = 0.46
+const TALL: f32 = 0.40
+const LEFT: f32 = -0.2
+/// How far a button stands out, and how far it can be pushed in.
+const RISE: f32 = 0.011
+const GIVE: f32 = 0.007
+
+const WHOLE: math.Vec2 = math.Vec2 { x: 0.4, y: 0.064 }
+const HALF: math.Vec2 = math.Vec2 { x: 0.195, y: 0.064 }
+const THIRD: math.Vec2 = math.Vec2 { x: 0.1267, y: 0.064 }
+const PART: math.Vec2 = math.Vec2 { x: 0.0955, y: 0.05 }
+const TALLER: math.Vec2 = math.Vec2 { x: 0.195, y: 0.086 }
+const SMALL: math.Vec2 = math.Vec2 { x: 0.054, y: 0.05 }
+
+/// How a button looks. One that can't be pressed still says what it would do.
+@derive(Copy, Eq)
+enum Mood { Plain, Hot, Cant }
+
+priv fn hot(on: bool) -> Mood { if on { .Hot } else { .Plain } }
+priv fn able(on: bool) -> Mood { if on { .Plain } else { .Cant } }
+
+/// A button. The same ones are used for every page.
+struct Cell {
+    wet: Wet
+    label: bxr.ui.Text
+    note: bxr.ui.Text
+    act: Act = Act.Nothing
+    at: math.Vec2 = math.Vec2.ZERO
+    size: math.Vec2 = math.Vec2.ZERO
+    noted: bool = false
+    able: bool = true
+    /// Metres it is pushed in, and how brightly it answers a hand.
+    sunk: f32 = 0.0
+    lit: f32 = 0.0
+}
+
+/// The one slider a page can have.
+struct Slide {
+    trough: bxr.Entity
+    fill: Wet
+    knob: Wet
+    on: bool = false
+    y: f32 = 0.0
+    left: f32 = 0.0
+    long: f32 = 0.0
+    choice: u64 = 0
+    low: f32 = 0.0
+    high: f32 = 1.0
+    step: f32 = 0.05
+    value: f32 = 0.0
+    /// Seconds in which what comes back from the host is still older than the hand.
+    fresh: f32 = 0.0
+}
+
+struct Pages {
+    page: Page = Page.Root
+    cells: Vec<Cell>
+    used: u64 = 0
+    /// Words that aren't on a button. The first is the title.
+    words: Vec<bxr.ui.Text>
+    places: Vec<math.Vec2>
+    said: u64 = 0
+    slide: Slide
+    forms: [Form; 6]
+    look: Look
+}
+
+fn plain(look: Look, mut w: bxr.World, size: f32, align: bxr.ui.Align, color: u32) -> bxr.ui.Text {
+    let t = bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size, color, align, anchor: .Middle })
+    t.show(mut w, false)
+    t
+}
+
+priv fn cap(mut w: bxr.World, size: math.Vec2) -> Form {
+    form(mut w, raised(outline(size.x, size.y, size.y * 0.42, []), size.y * 0.34, RISE))
+}
+
+const CELLS: u64 = 13
+const WORDS: u64 = 7
+
+fn Pages.new(mut w: bxr.World, look: Look) -> Pages {
+    let forms = [cap(mut w, WHOLE), cap(mut w, HALF), cap(mut w, THIRD), cap(mut w, PART), cap(mut w, TALLER), cap(mut w, SMALL)]
+    let cells: Vec<Cell> = []
+    for _ in 0..CELLS {
+        cells.push(Cell {
+            wet: Wet.new(mut w, look, forms[0], look.cap)
+            label: plain(look, mut w, 0.0165, .Center, BONE)
+            note: plain(look, mut w, 0.0108, .Center, FAINT)
+        })
+    }
+    let words: Vec<bxr.ui.Text> = []
+    let places: Vec<math.Vec2> = []
+    for i in 0..WORDS {
+        words.push(plain(look, mut w, if i == 0 { 0.024 } else { 0.0135 }, .Left, if i == 0 { BONE } else { FAINT }))
+        places.push(math.Vec2.ZERO)
+    }
+    let groove = form(mut w, raised(outline(1.0, 0.016, 0.008, []), 0.004, 0.0015))
+    let vein = form(mut w, raised(outline(1.0, 0.012, 0.006, []), 0.0055, 0.0045))
+    let bead = form(mut w, raised(outline(0.044, 0.044, 0.0219, []), 0.0215, 0.014))
+    let slide = Slide {
+        trough: hidden(mut w, groove.body, look.trough)
+        fill: Wet.new(mut w, look, vein, look.hot)
+        knob: Wet.new(mut w, look, bead, look.hot)
+    }
+    Pages { cells, words, places, slide, forms, look }
+}
+
+/// Everything the pages say depends on this.
+@derive(Copy, Eq)
+struct Known { state: u32 = 0, choices: bxr.input.Choices = bxr.input.Choices {}, ar: bool = false }
+
+fn Known.has(k: Known, bit: u32) -> bool { (k.state & bit) != 0 }
+
+priv fn Pages.form_of(p: Pages, size: math.Vec2) -> Form {
+    let sizes = [WHOLE, HALF, THIRD, PART, TALLER, SMALL]
+    for i in 0..6u64 { if sizes[i] == size { return p.forms[i] } }
+    p.forms[0]
+}
+
+priv fn Pages.button(mut p: Pages, mut w: bxr.World, act: Act, at: math.Vec2, size: math.Vec2, mood: Mood, label: str, note: str = "") {
+    let hot = mood == .Hot
+    let able = mood != .Cant
+    let f = p.form_of(size)
+    let material = if hot { p.look.hot } else if able { p.look.cap } else { p.look.pool }
+    if p.used >= CELLS { return }
+    p.used += 1
+    p.cells[p.used - 1].become(mut w, f, material, if able { act } else { .Nothing }, at, size, label, note, hot, able)
+}
+
+priv fn Cell.become(
+    mut c: Cell, mut w: bxr.World, f: Form, material: bxr.MaterialId, act: Act, at: math.Vec2, size: math.Vec2,
+    label: str, note: str, hot: bool, able: bool,
+) {
+    c.act = act
+    c.able = able
+    c.at = at
+    c.size = size
+    c.noted = !note.is_empty()
+    w.set_mesh(c.wet.body, f.body)
+    w.set_mesh(c.wet.shine, f.shine)
+    w.set_material(c.wet.body, material)
+    c.wet.show(mut w, true)
+    c.label.set(mut w, label)
+    // The narrowest buttons hold the longest words.
+    c.label.set_style(mut w, bxr.ui.TextStyle {
+        size: if size == PART { 0.0142 } else { 0.0165 }, color: if able { BONE } else { OFF }, align: .Center, anchor: .Middle
+    })
+    c.note.set(mut w, note)
+    c.note.set_color(mut w, if hot { BONE } else if able { FAINT } else { OFF })
+    c.label.show(mut w, true)
+    c.note.show(mut w, c.noted)
+}
+
+priv fn Pages.say(mut p: Pages, mut w: bxr.World, at: math.Vec2, s: str) {
+    let i = p.said
+    if i >= WORDS { return }
+    p.said += 1
+    p.places[i] = at
+    p.words[i].set(mut w, s)
+    p.words[i].show(mut w, true)
+}
+
+priv fn Pages.slider(mut p: Pages, mut w: bxr.World, y: f32, left: f32, choice: u64, low: f32, high: f32, step: f32, value: f32) {
+    if p.slide.fresh <= 0.0 || p.slide.choice != choice { p.slide.value = value; p.slide.fresh = 0.0 }
+    p.slide.on = true
+    p.slide.y = y
+    p.slide.left = left
+    p.slide.long = 0.2 - left - 0.022
+    p.slide.choice = choice
+    p.slide.low = low
+    p.slide.high = high
+    p.slide.step = step
+    p.slide.show(mut w, true)
+}
+
+priv fn Slide.show(s: Slide, mut w: bxr.World, on: bool) {
+    w.set_shown(s.trough, on)
+    s.fill.show(mut w, on)
+    s.knob.show(mut w, on)
+}
+
+priv fn Cell.hide(mut c: Cell, mut w: bxr.World) {
+    c.act = .Nothing
+    c.size = math.Vec2.ZERO
+    c.wet.show(mut w, false)
+    c.label.show(mut w, false)
+    c.note.show(mut w, false)
+}
+
+fn at(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+
+/// Lays the page out again. Only when something it says has changed: new words can allocate.
+fn Pages.fill(mut p: Pages, mut w: bxr.World, k: Known) {
+    p.used = 0
+    p.said = 0
+    let had = p.slide.on
+    p.slide.on = false
+    match p.page {
+        .Root => p.root(mut w, k)
+        .Moving => p.moving(mut w, k)
+        .Picture => p.picture(mut w, k)
+        .Things => p.things(mut w, k)
+    }
+    for i in p.used..CELLS { p.cells[i].hide(mut w) }
+    for i in p.said..WORDS { p.words[i].show(mut w, false) }
+    if had && !p.slide.on { p.slide.show(mut w, false) }
+}
+
+fn Pages.hide(mut p: Pages, mut w: bxr.World) {
+    for c in mut p.cells { c.hide(mut w) }
+    for t in mut p.words { t.show(mut w, false) }
+    p.slide.show(mut w, false)
+}
+
+priv fn Pages.root(mut p: Pages, mut w: bxr.World, k: Known) {
+    let leaving = k.has(bxr.abi.MENU_LEAVING)
+    p.say(mut w, at(LEFT, 0.163), if leaving { "Opening…" } else if k.has(bxr.abi.MENU_RUNS) { "Menu" } else { "Paused" })
+    p.button(mut w, .Shut, at(0.0, 0.104), WHOLE, .Hot, "Carry on")
+    let ways: u64 = 1 + (if k.has(bxr.abi.MENU_BACK) { 1u64 } else { 0 }) + (if k.has(bxr.abi.MENU_HOME) { 1u64 } else { 0 })
+    let size = if ways == 3 { THIRD } else if ways == 2 { HALF } else { WHOLE }
+    let step = 0.4 - size.x
+    let x = -step * 0.5
+    let next = if ways > 1 { step / (ways - 1).to_f32() } else { 0.0 }
+    let y: f32 = 0.031
+    if k.has(bxr.abi.MENU_BACK) {
+        p.button(mut w, .Back, at(x, y), size, able(!leaving), "Back")
+        x += next
+    }
+    if k.has(bxr.abi.MENU_HOME) {
+        p.button(mut w, .Home, at(x, y), size, able(!leaving), "All worlds")
+        x += next
+    }
+    p.button(mut w, .Leave, at(if ways == 1 { 0.0 } else { x }, y), size, .Plain, if k.ar { "Leave AR" } else { "Leave VR" })
+    if k.has(bxr.abi.MENU_EDITS) {
+        p.button(mut w, .Open(.Moving), at(-0.13665, -0.042), THIRD, .Plain, "Moving")
+        p.button(mut w, .Open(.Picture), at(0.0, -0.042), THIRD, .Plain, "Picture")
+        p.button(mut w, .Open(.Things), at(0.13665, -0.042), THIRD, .Plain, "Things")
+    } else {
+        p.button(mut w, .Open(.Moving), at(-0.1025, -0.042), HALF, .Plain, "Moving")
+        p.button(mut w, .Open(.Picture), at(0.1025, -0.042), HALF, .Plain, "Picture")
+    }
+    p.say(mut w, at(LEFT, -0.128), "Volume")
+    p.slider(mut w, -0.128, -0.1, bxr.abi.CHOICE_VOLUME, 0.0, 1.0, 0.05, k.choices.volume)
+}
+
+/// The way back to the first page, and the title.
+priv fn Pages.head(mut p: Pages, mut w: bxr.World, title: str) {
+    p.say(mut w, at(-0.13, 0.158), title)
+    p.button(mut w, .Open(.Root), at(-0.173, 0.158), SMALL, .Plain, "←")
+}
+
+/// One of three.
+priv fn Pages.three(mut p: Pages, mut w: bxr.World, y: f32, name: str, choice: u64, now: u32, a: str, b: str, c: str) {
+    p.say(mut w, at(LEFT, y), name)
+    p.button(mut w, .Choose(choice, 0), at(-0.0465, y), PART, hot(now == 0), a)
+    p.button(mut w, .Choose(choice, 1), at(0.053, y), PART, hot(now == 1), b)
+    p.button(mut w, .Choose(choice, 2), at(0.1525, y), PART, hot(now == 2), c)
+}
+
+priv fn Pages.two(mut p: Pages, mut w: bxr.World, y: f32, name: str, choice: u64, now: bool) {
+    p.say(mut w, at(LEFT, y), name)
+    p.button(mut w, .Choose(choice, 0), at(0.053, y), PART, hot(!now), "Off")
+    p.button(mut w, .Choose(choice, 1), at(0.1525, y), PART, hot(now), "On")
+}
+
+priv fn Pages.moving(mut p: Pages, mut w: bxr.World, k: Known) {
+    let c = k.choices
+    p.head(mut w, "Moving")
+    p.three(mut w, 0.096, "Get about", bxr.abi.CHOICE_MOVEMENT, c.movement, "Both", "Walk", "Teleport")
+    p.three(mut w, 0.038, "Turn", bxr.abi.CHOICE_TURNING, c.turning, "30°", "45°", "Smooth")
+    p.say(mut w, at(LEFT, -0.02), "Speed")
+    p.slider(mut w, -0.02, -0.1, bxr.abi.CHOICE_WALK_SPEED, 0.8, 4.0, 0.2, c.walk_speed)
+    p.two(mut w, -0.078, "Darken the edges", bxr.abi.CHOICE_DARKEN, c.darken)
+    p.two(mut w, -0.136, "Swing arms to run", bxr.abi.CHOICE_RUN_BY_HAND, c.run_by_hand)
+}
+
+priv fn level(can: bool, chosen: bool) -> Mood { if !can { .Cant } else { hot(chosen) } }
+
+priv fn Pages.picture(mut p: Pages, mut w: bxr.World, k: Known) {
+    let q = k.choices.quality
+    let cant = "Too much for this headset"
+    p.head(mut w, "Picture")
+    let smooth = k.has(bxr.abi.MENU_SMOOTH)
+    let even = k.has(bxr.abi.MENU_BALANCED)
+    let sharp = k.has(bxr.abi.MENU_SHARP)
+    let set = bxr.abi.CHOICE_QUALITY
+    // A level carried over from another headset that this one can't do is Auto here.
+    let auto = q == bxr.abi.QUALITY_AUTO || q == bxr.abi.QUALITY_SMOOTH && !smooth
+        || q == bxr.abi.QUALITY_BALANCED && !even || q == bxr.abi.QUALITY_SHARP && !sharp
+    p.button(mut w, .Choose(set, bxr.abi.QUALITY_AUTO), at(-0.1025, 0.078), TALLER, hot(auto), "Auto", "Changes to stay smooth")
+    p.button(mut w, .Choose(set, bxr.abi.QUALITY_SMOOTH), at(0.1025, 0.078), TALLER, level(smooth, q == bxr.abi.QUALITY_SMOOTH), "Smooth",
+        if smooth { "Softer, and fastest" } else { cant })
+    p.button(mut w, .Choose(set, bxr.abi.QUALITY_BALANCED), at(-0.1025, -0.018), TALLER, level(even, q == bxr.abi.QUALITY_BALANCED), "Balanced",
+        if even { "Stays as it is" } else { cant })
+    p.button(mut w, .Choose(set, bxr.abi.QUALITY_SHARP), at(0.1025, -0.018), TALLER, level(sharp, q == bxr.abi.QUALITY_SHARP), "Sharp",
+        if sharp { "Clearest, and slower" } else { cant })
+    p.say(mut w, at(LEFT, -0.098), "")
+    p.say(mut w, at(LEFT, -0.13), "")
+}
+
+/// The rate, on the picture page. `against` is what the headset runs at.
+fn Pages.rate(mut p: Pages, mut w: bxr.World, fps: f32, against: f32) {
+    if p.page != .Picture || p.said < 3 { return }
+    if fps < 1.0 { p.words[1].set(mut w, "Measuring…"); return }
+    p.words[1].set_int(mut w, "Frames a second: ", (fps + 0.5).to_i64())
+    let slow = against > 0.0 && fps < against * 0.9
+    p.words[2].set(mut w, if slow { "Less than your headset can show. Try Smooth." } else { "As many as your headset asks for." })
+}
+
+priv fn Pages.things(mut p: Pages, mut w: bxr.World, k: Known) {
+    let on = k.has(bxr.abi.MENU_EDITING)
+    p.head(mut w, "Things")
+    p.button(mut w, .Edit, at(0.0, 0.09), WHOLE, hot(on), if on { "Stop changing things" } else { "Change things" })
+    p.button(mut w, .Restore, at(0.0, 0.015), WHOLE, .Plain, "Put everything back")
+    p.say(mut w, at(LEFT, -0.05), "Your changes stay on this headset.")
+}
+
+// ── Touching ───────────────────────────────────────────────────────────────────────────────────
+
+/// Which button is under a place on the page, or `NOTHING`. The slider is [`CELLS`].
+fn Pages.under(p: Pages, x: f32, y: f32) -> u64 {
+    for i in 0..p.used {
+        let c = p.cells[i]
+        if c.able && (x - c.at.x).abs() < c.size.x * 0.5 && (y - c.at.y).abs() < c.size.y * 0.5 + 0.002 { return i }
+    }
+    let s = p.slide
+    if s.on && (y - s.y).abs() < 0.026 && x > s.left - 0.03 && x < s.left + s.long + 0.03 { return CELLS }
+    NOTHING
+}
+
+fn Pages.act_of(p: Pages, i: u64) -> Act {
+    if i < p.used { p.cells[i].act } else if i == CELLS && p.slide.on { .Slide } else { .Nothing }
+}
+
+/// Moves the slider to a hand. True when its value changed.
+fn Slide.drag(mut s: Slide, x: f32) -> bool {
+    let raw = s.low + std.f32.clamp((x - s.left) / s.long, 0.0, 1.0) * (s.high - s.low)
+    let v = std.f32.clamp((raw / s.step).round() * s.step, s.low, s.high)
+    if (v - s.value).abs() < s.step * 0.5 { return false }
+    s.value = v
+    s.fresh = 0.5
+    true
+}
+
+/// Puts everything where it belongs on a pool at `base`, `scale` of its size, while it opens. Words come
+/// at the end of that.
+fn Pages.place(p: Pages, mut w: bxr.World, base: bxr.input.Pose, scale: f32) {
+    let s = math.Vec3.splat(scale)
+    for i in 0..p.used {
+        let c = p.cells[i]
+        c.wet.place(mut w, put(base, scale, c.at.x, c.at.y, FACE - c.sunk), s)
+        w.set_param(c.wet.body, c.lit)
+    }
+    if p.slide.on {
+        let k = p.slide
+        let part = std.f32.clamp((k.value - k.low) / (k.high - k.low), 0.0, 1.0)
+        let end = k.left + k.long * part
+        w.set_pos(k.trough, put(base, scale, k.left + k.long * 0.5, k.y, FACE).pos)
+        w.set_rot(k.trough, base.rot)
+        w.set_scale(k.trough, math.Vec3.new(k.long + 0.016, 1.0, 1.0).scale(scale))
+        k.fill.place(mut w, put(base, scale, (k.left + end) * 0.5, k.y, FACE + 0.001), math.Vec3.new(std.f32.max(k.long * part, 0.01), 1.0, 1.0).scale(scale))
+        k.knob.place(mut w, put(base, scale, end, k.y, FACE), s)
+    }
+}
+
+priv fn put(base: bxr.input.Pose, scale: f32, x: f32, y: f32, z: f32) -> bxr.input.Pose {
+    bxr.input.Pose { pos: base.point(math.Vec3.new(x, y, z).scale(scale)), rot: base.rot }
+}
+
+/// The words don't grow, so they only need placing once the pool stands still.
+fn Pages.write(mut p: Pages, mut w: bxr.World, base: bxr.input.Pose) {
+    for i in 0..p.used {
+        let at = p.cells[i].at
+        let noted = p.cells[i].noted
+        let z = FACE + RISE + 0.0008 - p.cells[i].sunk
+        p.cells[i].label.place(mut w, put(base, 1.0, at.x, at.y + (if noted { 0.013 } else { 0.0 }), z))
+        if noted { p.cells[i].note.place(mut w, put(base, 1.0, at.x, at.y - 0.016, z)) }
+    }
+    for i in 0..p.said { p.words[i].place(mut w, put(base, 1.0, p.places[i].x, p.places[i].y, FACE + 0.0008)) }
+}
+
+/// The front of the pool, in front of its middle.
+const FACE: f32 = 0.009

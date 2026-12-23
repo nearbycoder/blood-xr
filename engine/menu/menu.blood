@@ -1,0 +1,538 @@
+/// The menu: a pool of blood that comes up in front of the person, with everything on it that belongs to
+/// no single world. The host runs it beside every world, in an instance of its own, and gives it the
+/// room's own poses, so a world never learns of it. `host/menu.js` is the other half.
+namespace bxr.menu
+
+/// How the pool stands when it opens: metres ahead and below the eyes, near enough to touch.
+const AHEAD: f32 = 0.56
+const BELOW: f32 = 0.13
+/// Farther than this it has been left behind, and comes along.
+const LEFT_BEHIND: f32 = 1.4
+/// How near a finger has to come to be touching, rather than pointing.
+const NEAR: f32 = 0.055
+const BEHIND: f32 = 0.06
+/// Metres past the edge that still count for a hand that is already here.
+const EDGE: f32 = 0.03
+/// The drop's own size, and how far round it counts.
+const DROP_SIZE: f32 = 0.026
+const DROP_REACH: f32 = 0.034
+
+/// Seconds in a session before the hint, and how long it stays.
+const HINT_AFTER: f32 = 2.5
+const HINT_FOR: f32 = 10.0
+/// Kept on the device once the hint has been seen, for every world on the site.
+const SEEN: str = "bxr.menu"
+
+struct Hint {
+    slab: Wet
+    drop: Wet
+    words: bxr.ui.Text
+    /// Seconds into it, and whether it is over for this visit.
+    time: f32 = 0.0
+    over: bool = false
+    shown: bool = false
+    bare: bool = false
+    at: bxr.input.Pose = bxr.input.Pose.IDENTITY
+}
+
+pub struct Menu {
+    world: bxr.World
+    tracker: bxr.input.Tracker
+    pages: Pages
+    hands: Hands
+    reach: [Reach; 2] = [Reach {}; 2]
+    wrist: Wrist = Wrist {}
+    drop: Wet
+    drop_name: bxr.ui.Text
+    drop_shown: bool = false
+    drop_lit: f32 = 0.0
+    pool: Wet
+    veil: bxr.Entity
+    veiled: f32 = 0.0
+    hint: Hint
+    open: bool = false
+    /// 0 to 1 while it opens.
+    grown: f32 = 0.0
+    /// Where the pool is, in the room. Only [`Menu.stand_at`] writes it.
+    base: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    known: Known = Known {}
+    /// Something has to be placed again, and the words with it.
+    stirred: bool = false
+    written: bool = false
+    awake: bool = false
+    /// B or Y was down in the last frame.
+    second: bool = false
+    rated: f32 = 0.0
+}
+
+pub fn Menu.new() -> Menu {
+    let w = bxr.World.new()
+    // The host divides the materials by the exposure of the world they are drawn in.
+    w.env.exposure = 1.0
+    let look = Look.new(mut w)
+    let drips = [
+        Drip { x: -0.128, half: 0.0095, long: 0.046 }, Drip { x: -0.086, half: 0.0075, long: 0.024 }
+        Drip { x: 0.071, half: 0.008, long: 0.030 }, Drip { x: 0.117, half: 0.0105, long: 0.068 }, Drip { x: 0.162, half: 0.007, long: 0.020 }
+    ]
+    let pool = form(mut w, raised(outline(WIDE, TALL, 0.045, drips), 0.0062, FACE))
+    let slab = form(mut w, raised(outline(0.40, 0.094, 0.044, []), 0.010, FACE))
+    let bead = form(mut w, drop_shape(1.0, 0.7))
+    let ball = w.mesh(bxr.geo.icosphere(1.0, 2))
+    let hint = Hint {
+        slab: Wet.new(mut w, look, slab, look.pool)
+        drop: Wet.new(mut w, look, bead, look.hot)
+        words: bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0165, color: BONE, anchor: .Middle })
+    }
+    let drop = Wet.new(mut w, look, bead, look.hot)
+    let drop_name = plain(look, mut w, 0.012, .Center, BONE)
+    let pool_wet = Wet.new(mut w, look, pool, look.pool)
+    let veil = hidden(mut w, ball, look.veil)
+    let pages = Pages.new(mut w, look)
+    let hands = Hands.new(mut w, look)
+    drop_name.set(mut w, "Menu")
+    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, hands, drop, drop_name, pool: pool_wet, veil, hint }
+}
+
+pub fn Menu.is_open(m: Menu) -> bool { m.open }
+
+/// One frame of the host's input, before the world moves the head. Returns `bxr.abi.HOLDS_*`, and whether
+/// there is anything to draw.
+pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
+    let dt = std.f32.clamp(input[bxr.abi.IN_DT], 0.0, 0.1)
+    let state = input[bxr.abi.IN_MENU + bxr.abi.MENU_STATE].to_u32()
+    let mode = input[bxr.abi.IN_MODE].to_u32()
+    if mode == bxr.abi.MODE_FLAT || (state & bxr.abi.MENU_AWAY) != 0 {
+        if m.awake { m.sleep() }
+        return (0, false)
+    }
+    let hand: u64 = if (state & bxr.abi.MENU_RIGHT) != 0 { 1 } else { 0 }
+    let other = 1 - hand
+    let asked = m.wrist.watch(input, hand, m.reach[other].caught && m.reach[other].over == DROP, dt)
+    let sudden = (state & (bxr.abi.MENU_CLOSE | bxr.abi.MENU_OPEN)) != 0
+    let new = (state & bxr.abi.MENU_NEW) != 0 && !m.hint.over
+    // Nothing to see or do, which is nearly always.
+    if !m.open && m.wrist.up == 0.0 && !new && !sudden && !asked && m.veiled == 0.0 && !m.reach[0].caught && !m.reach[1].caught {
+        if m.awake { m.sleep() }
+        return (0, false)
+    }
+    if !m.awake {
+        m.awake = true
+        m.tracker = bxr.input.Tracker.new()
+        m.reach = [Reach {}; 2]
+    }
+    let f = bxr.input.Frame.decode(input)
+    m.tracker.update(f)
+    m.know(f, state)
+    if asked || (state & bxr.abi.MENU_OPEN) != 0 && !m.open { m.turn(f, !m.open) }
+    if (state & bxr.abi.MENU_CLOSE) != 0 && m.open { m.turn(f, false) }
+    m.second_button(f)
+    if m.open {
+        let gap = m.base.pos.distance(f.head.pos)
+        if gap > LEFT_BEHIND { m.stand_at(m.ahead(f.head)) }
+        m.pages.slide.fresh = std.f32.max(m.pages.slide.fresh - dt, 0.0)
+        for i in 0..2u64 { m.serve(f, i, hand) }
+    } else {
+        for i in 0..2u64 { m.wait_at_wrist(f, i, hand) }
+    }
+    m.draw(f, input, dt, hand)
+    if new { m.teach(f, dt, hand) } else if m.hint.shown { m.hint_off() }
+
+    let holds: u32 = if m.open { bxr.abi.HOLDS_OPEN } else { 0 }
+    for i in 0..2u64 {
+        if m.reach[i].caught { holds = holds | (bxr.abi.HOLDS_HAND | bxr.abi.HOLDS_POINTER) << i.to_u32() }
+    }
+    (holds, true)
+}
+
+/// Puts everything away at once.
+priv fn Menu.sleep(mut m: Menu) {
+    m.awake = false
+    if m.open { m.open = false; m.pages.hide(mut m.world); m.pool.show(mut m.world, false) }
+    m.reach = [Reach {}; 2]
+    m.veiled = 0.0
+    m.world.set_shown(m.veil, false)
+    m.wrist.up = 0.0
+    m.show_drop(false)
+    m.hint_off()
+}
+
+priv fn Menu.know(mut m: Menu, f: bxr.input.Frame, state: u32) {
+    let k = Known { state: state & (bxr.abi.MENU_CLOSE - 1 | bxr.abi.MENU_EDITS | bxr.abi.MENU_EDITING | bxr.abi.MENU_RUNS), choices: f.choices, ar: f.mode == bxr.abi.MODE_AR }
+    if k == m.known { return }
+    m.known = k
+    if m.open { m.lay_out() }
+}
+
+priv fn Menu.lay_out(mut m: Menu) {
+    m.pages.fill(mut m.world, m.known)
+    m.rated = 0.0
+    m.stirred = true
+    m.written = false
+}
+
+// ── Opening and closing ────────────────────────────────────────────────────────────────────────
+
+priv fn Menu.ahead(m: Menu, head: bxr.input.Pose) -> bxr.input.Pose {
+    let turn = std.f32.sin_cos(bxr.input.heading(head))
+    let pos = head.pos.add(math.Vec3.new(-turn.0 * AHEAD, -BELOW, -turn.1 * AHEAD))
+    bxr.input.Pose { pos, rot: bxr.ui.facing(pos, head.pos) }
+}
+
+/// The one place that says where the pool is. A bar that lets people carry it and pin it calls this.
+pub fn Menu.stand_at(mut m: Menu, pose: bxr.input.Pose) {
+    m.base = pose
+    m.stirred = true
+    m.written = false
+}
+
+priv fn Menu.turn(mut m: Menu, f: bxr.input.Frame, open: bool) {
+    if open == m.open { return }
+    m.open = open
+    m.grown = 0.0
+    let at = if open { m.ahead(f.head).pos } else { m.base.pos }
+    m.world.sound(if open { bxr.abi.SND_WHOOSH } else { bxr.abi.SND_DROP }, at, 0.5, 1.4)
+    for i in 0..2u64 { m.reach[i].over = NOTHING; m.reach[i].armed = NOTHING }
+    if open {
+        m.pages.page = .Root
+        m.stand_at(m.ahead(f.head))
+        m.pool.show(mut m.world, true)
+        m.lay_out()
+        if (m.known.state & bxr.abi.MENU_NEW) != 0 { m.learned() }
+    } else {
+        m.pages.hide(mut m.world)
+        m.pool.show(mut m.world, false)
+    }
+}
+
+/// B and Y go back a page, and close the first one.
+priv fn Menu.second_button(mut m: Menu, f: bxr.input.Frame) {
+    let down = ((f.hands[0].buttons | f.hands[1].buttons) & bxr.abi.BTN_SECONDARY) != 0
+    let pressed = down && !m.second
+    m.second = down
+    if !m.open || !pressed { return }
+    if m.pages.page == .Root { m.turn(f, false) } else { m.go(.Root) }
+}
+
+priv fn Menu.go(mut m: Menu, page: Page) {
+    m.pages.page = page
+    m.lay_out()
+}
+
+// ── Hands ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn into(pose: bxr.input.Pose, at: math.Vec3) -> math.Vec3 { pose.rot.conjugate().mul_vec3(at.sub(pose.pos)) }
+
+/// Where a ray meets the plane `front` metres before a pose, in its own space. `.None` from behind.
+priv fn meets(pose: bxr.input.Pose, ray: bxr.input.Pose, front: f32) -> Option<math.Vec2> {
+    let from = into(pose, ray.pos)
+    let dir = pose.rot.conjugate().mul_vec3(ray.forward())
+    if from.z <= front || dir.z > -0.05 { return .None }
+    let t = (front - from.z) / dir.z
+    if t > 3.0 { return .None }
+    .Some(math.Vec2.new(from.x + dir.x * t, from.y + dir.y * t))
+}
+
+/// While the drop is all there is: a free hand that comes to it is taken from the world.
+priv fn Menu.wait_at_wrist(mut m: Menu, f: bxr.input.Frame, i: u64, wearer: u64) {
+    let h = m.tracker.hands[i]
+    let r = m.reach[i]
+    let down = holding(h)
+    if !down { r.busy = false }
+    if i == wearer || !h.live || m.wrist.up < 0.5 {
+        // What it still holds down was meant for the menu.
+        if r.caught && down && h.live { m.reach[i] = r; return }
+        m.reach[i] = Reach { busy: down }
+        return
+    }
+    let tip = fingertip(f, h, i)
+    let near = false
+    let z: f32 = 1.0
+    if tip is .Some(t) {
+        let q = into(m.wrist.at, t)
+        z = q.z
+        near = q.x.abs() < 0.055 && q.y.abs() < 0.055 && z < 0.07 && z > -0.05
+        if near { r.at = t }
+        let on = std.f32.hypot(q.x, q.y) < DROP_REACH
+        if near && !r.busy {
+            r.caught = true
+            r.poking = true
+            let over = if on { DROP } else { NOTHING }
+            m.hover(i, r.over, over)
+            r.over = over
+            let through = on && r.before >= 0.012 && z < 0.012
+            r.before = z
+            m.reach[i] = r
+            if through { m.press_drop(f, i) }
+            return
+        }
+    }
+    r.before = z
+    r.poking = false
+    let over = NOTHING
+    if meets(m.wrist.at, h.aim, 0.012) is .Some(q) {
+        if std.f32.hypot(q.x, q.y) < DROP_REACH {
+            over = DROP
+            r.at = m.wrist.at.point(math.Vec3.new(q.x, q.y, 0.012))
+        }
+    }
+    if over == DROP && !r.busy { r.caught = true }
+    if over != DROP && !down { r.caught = false }
+    if !r.caught { r.busy = down }
+    if r.caught {
+        m.hover(i, r.over, over)
+        if h.select.down && over == DROP { r.armed = DROP }
+    }
+    r.over = if r.caught { over } else { NOTHING }
+    let click = r.caught && h.select.up && !h.select.cancelled && r.armed == DROP && over == DROP
+    if !h.select.held { r.armed = NOTHING }
+    m.reach[i] = r
+    if click { m.press_drop(f, i) }
+}
+
+priv fn Menu.press_drop(mut m: Menu, f: bxr.input.Frame, i: u64) {
+    m.world.haptic(i.to_u32(), 0.6, 25.0)
+    m.turn(f, !m.open)
+}
+
+priv fn Menu.hover(mut m: Menu, i: u64, was: u64, now: u64) {
+    if now == was || now == NOTHING { return }
+    m.world.haptic(i.to_u32(), 0.15, 8.0)
+    m.world.sound(bxr.abi.SND_HOVER, m.reach[i].at, 0.25, 1.0)
+}
+
+/// While it is open, both hands are the menu's.
+priv fn Menu.serve(mut m: Menu, f: bxr.input.Frame, i: u64, wearer: u64) {
+    let h = m.tracker.hands[i]
+    let r = m.reach[i]
+    if !h.live { m.reach[i] = Reach { caught: true }; return }
+    let down = holding(h)
+    if !down { r.busy = false }
+    r.caught = true
+    let over = NOTHING
+    let x: f32 = 0.0
+    let front = FACE + RISE
+    let z: f32 = 1.0
+    let near = false
+    if fingertip(f, h, i) is .Some(t) {
+        let q = into(m.base, t)
+        let slack = if r.poking { EDGE } else { 0.0 }
+        z = q.z
+        near = q.x.abs() < WIDE * 0.5 + slack && q.y.abs() < TALL * 0.5 + slack && z < NEAR + slack && z > -BEHIND
+        if near {
+            over = m.pages.under(q.x, q.y)
+            x = q.x
+            r.at = t
+        }
+    }
+    let press = false
+    if near {
+        let through = z < front - 0.002
+        press = over != NOTHING && r.clear && through && m.grown >= 1.0
+        if z >= front { r.clear = true } else if through { r.clear = false }
+        if press { r.armed = over }
+        if z > front + 0.004 { r.armed = NOTHING }
+        r.before = z
+        r.poking = true
+    } else {
+        if r.poking { r.armed = NOTHING }
+        r.poking = false
+        r.before = z
+        r.clear = z >= front
+        if meets(m.base, h.aim, front) is .Some(q) {
+            if q.x.abs() < WIDE * 0.5 && q.y.abs() < TALL * 0.5 || r.armed == CELLS {
+                over = m.pages.under(q.x, q.y)
+                x = q.x
+                r.at = m.base.point(math.Vec3.new(q.x, q.y, front))
+            }
+        }
+        if !r.busy && m.grown >= 1.0 {
+            if h.select.down { r.armed = over }
+            press = h.select.up && !h.select.cancelled && r.armed == over && over != NOTHING && over != CELLS
+        }
+        if !h.select.held { r.armed = NOTHING }
+    }
+    // A button on a page that has just gone isn't there to be let go of.
+    let page = m.pages.page
+    m.hover(i, r.over, over)
+    r.over = over
+    m.reach[i] = r
+    if r.armed == CELLS {
+        if m.pages.slide.drag(x) {
+            m.world.choose(m.pages.slide.choice, m.pages.slide.value)
+            m.world.haptic(i.to_u32(), 0.12, 6.0)
+            m.stirred = true
+        }
+    } else if press {
+        m.world.haptic(i.to_u32(), 0.5, 18.0)
+        m.world.sound(bxr.abi.SND_CLICK, r.at, 0.7, 0.9)
+        m.act(f, m.pages.act_of(over))
+    }
+    if m.pages.page != page { m.reach[i].armed = NOTHING }
+}
+
+priv fn Menu.act(mut m: Menu, f: bxr.input.Frame, a: Act) {
+    match a {
+        .Nothing | .Slide => {}
+        .Shut => m.turn(f, false)
+        .Back => m.world.go_back()
+        .Home => m.world.go_home()
+        .Leave => m.world.exit()
+        .Open(page) => m.go(page)
+        .Choose(choice, value) => m.world.choose(choice, value.to_f32())
+        .Edit => {
+            let on = m.known.has(bxr.abi.MENU_EDITING)
+            m.world.edit_things(if on { 0 } else { 1 })
+            // There is nothing to change while the menu is in the way.
+            if !on { m.turn(f, false) }
+        }
+        .Restore => m.world.edit_things(2)
+    }
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn ease(from: f32, to: f32, k: f32) -> f32 {
+    let v = from + (to - from) * k
+    if (v - to).abs() < 0.0005 { to } else { v }
+}
+
+priv fn Menu.draw(mut m: Menu, f: bxr.input.Frame, input: [f32], dt: f32, wearer: u64) {
+    let k = 1.0 - std.f32.exp(-dt * 16.0)
+    // Added light can't darken a room.
+    let dark: f32 = if m.open && f.blend != bxr.abi.BLEND_ADDITIVE { 0.62 } else { 0.0 }
+    m.veiled = ease(m.veiled, dark, 1.0 - std.f32.exp(-dt * 9.0))
+    m.world.set_shown(m.veil, m.veiled > 0.0)
+    if m.veiled > 0.0 {
+        m.world.set_pos(m.veil, f.head.pos)
+        m.world.set_scale(m.veil, math.Vec3.splat(4.0))
+        m.world.set_color(m.veil, bxr.rgba(1.0, 1.0, 1.0, m.veiled))
+    }
+    m.draw_drop(f, k)
+    for i in 0..2u64 { m.hands.draw(mut m.world, f, m.tracker.hands[i], m.reach[i], i) }
+    if !m.open { return }
+
+    if m.grown < 1.0 {
+        m.grown = std.f32.min(m.grown + dt * 4.5, 1.0)
+        m.stirred = true
+    }
+    for c in 0..m.pages.used {
+        let lit: f32 = 0.0
+        let sunk: f32 = 0.0
+        for i in 0..2u64 {
+            let r = m.reach[i]
+            if r.over != c { continue }
+            lit = if r.armed == c { 1.1 } else { 0.6 }
+            if r.poking { sunk = std.f32.clamp(FACE + RISE - r.before, 0.0, GIVE) } else if r.armed == c { sunk = GIVE * 0.6 }
+        }
+        let a = ease(m.pages.cells[c].lit, lit, k)
+        let b = ease(m.pages.cells[c].sunk, sunk, if sunk > m.pages.cells[c].sunk { 1.0 } else { k })
+        if a == m.pages.cells[c].lit && b == m.pages.cells[c].sunk { continue }
+        if b != m.pages.cells[c].sunk { m.written = false }
+        m.pages.cells[c].lit = a
+        m.pages.cells[c].sunk = b
+        m.stirred = true
+    }
+    m.rated -= dt
+    if m.rated <= 0.0 {
+        m.rated = 0.5
+        m.pages.rate(mut m.world, input[bxr.abi.IN_MENU + bxr.abi.MENU_FPS], input[bxr.abi.IN_REFRESH_HZ])
+        if m.pages.page == .Picture { m.written = false; m.stirred = true }
+    }
+    if !m.stirred { return }
+    m.stirred = false
+    // It swells a little past its size and settles, as a drop does.
+    let g = 1.0 - m.grown
+    let scale = if m.grown >= 1.0 { 1.0 } else { 1.0 - g * g * g * 0.6 + std.f32.sin(m.grown * std.f32.PI) * 0.05 }
+    m.pool.place(mut m.world, m.base, math.Vec3.splat(scale))
+    m.pages.place(mut m.world, m.base, scale)
+    if m.written { return }
+    m.written = m.grown >= 1.0
+    m.pages.write(mut m.world, if m.written { m.base } else { away(f.head) })
+}
+
+/// Where words wait until the pool has grown: behind the person.
+priv fn away(head: bxr.input.Pose) -> bxr.input.Pose {
+    bxr.input.Pose { pos: head.pos.sub(head.forward().scale(3.0)), rot: head.rot }
+}
+
+priv fn Menu.show_drop(mut m: Menu, on: bool) {
+    if on == m.drop_shown { return }
+    m.drop_shown = on
+    m.drop.show(mut m.world, on)
+    if !on { m.drop_name.show(mut m.world, false) }
+}
+
+priv fn Menu.draw_drop(mut m: Menu, f: bxr.input.Frame, k: f32) {
+    let up = m.wrist.up
+    m.show_drop(up > 0.0)
+    if up == 0.0 { return }
+    let over = m.reach[0].over == DROP || m.reach[1].over == DROP
+    m.drop_lit = ease(m.drop_lit, if over { 0.9 } else { 0.0 }, k)
+    let swell = 1.0 + 0.1 * std.f32.sin(up * std.f32.PI) + 0.12 * m.drop_lit + 0.25 * m.wrist.filling()
+    let s = DROP_SIZE * up * swell
+    m.drop.place(mut m.world, m.wrist.at, math.Vec3.splat(s))
+    m.world.set_param(m.drop.body, m.drop_lit + m.wrist.filling())
+    let named = up >= 1.0
+    m.drop_name.show(mut m.world, named)
+    if named {
+        let at = m.wrist.at
+        m.drop_name.place(mut m.world, bxr.input.Pose { pos: at.point(math.Vec3.new(0.0, -DROP_SIZE - 0.016, 0.008)), rot: at.rot })
+    }
+}
+
+// ── The hint ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn Menu.hint_off(mut m: Menu) {
+    if !m.hint.shown { return }
+    m.hint.shown = false
+    m.hint.slab.show(mut m.world, false)
+    m.hint.drop.show(mut m.world, false)
+    m.hint.words.show(mut m.world, false)
+}
+
+priv fn Menu.learned(mut m: Menu) {
+    if m.hint.over { return }
+    m.hint.over = true
+    m.world.save(SEEN, "seen")
+    m.hint_off()
+}
+
+/// Says once, low in the view, how to get here.
+priv fn Menu.teach(mut m: Menu, f: bxr.input.Frame, dt: f32, hand: u64) {
+    if m.open { return }
+    let known = m.tracker.hands[0].live || m.tracker.hands[1].live
+    // The clock waits until there is a hand to talk about.
+    if m.hint.time == 0.0 && !known { return }
+    m.hint.time += dt
+    if m.hint.time < HINT_AFTER { return }
+    if m.hint.time > HINT_AFTER + HINT_FOR { m.learned(); return }
+    let bare = m.tracker.hands[hand].source == .Hand
+    let yaw = bxr.input.heading(f.head)
+    let turn = std.f32.sin_cos(yaw)
+    let pos = f.head.pos.add(math.Vec3.new(-turn.0 * 0.78, -0.27, -turn.1 * 0.78))
+    if !m.hint.shown || bare != m.hint.bare {
+        m.hint.words.set(mut m.world, if hand == 1 {
+            if bare { "Menu: turn the inside of your\nright wrist to your face" } else { "Menu: look at the back of\nyour right hand" }
+        } else if bare { "Menu: turn the inside of your\nleft wrist to your face" } else { "Menu: look at the back of\nyour left hand" })
+        m.hint.bare = bare
+        if !m.hint.shown {
+            m.hint.shown = true
+            m.hint.at = bxr.input.Pose { pos, rot: bxr.ui.facing(pos, f.head.pos) }
+            m.hint.slab.show(mut m.world, true)
+            m.hint.drop.show(mut m.world, true)
+            m.hint.words.show(mut m.world, true)
+            m.world.sound(bxr.abi.SND_CHIME, pos, 0.2, 0.8)
+        }
+    }
+    // It trails the head, so that it can be read, and never feels glued to the face.
+    m.hint.at.pos = m.hint.at.pos.lerp(pos, 1.0 - std.f32.exp(-dt * 4.0))
+    m.hint.at.rot = bxr.ui.facing(m.hint.at.pos, f.head.pos)
+    let at = m.hint.at
+    let part = m.hint.time - HINT_AFTER
+    let s = std.f32.clamp(std.f32.min(part * 5.0, (HINT_FOR - part) * 5.0), 0.01, 1.0)
+    m.hint.slab.place(mut m.world, at, math.Vec3.splat(s))
+    let beat = 1.0 + 0.08 * std.f32.sin(m.hint.time * 4.0)
+    m.hint.drop.place(mut m.world, bxr.input.Pose { pos: at.point(math.Vec3.new(-0.15, -0.002, FACE).scale(s)), rot: at.rot }, math.Vec3.splat(0.024 * s * beat))
+    m.hint.words.show(mut m.world, s >= 1.0)
+    m.hint.words.place(mut m.world, bxr.input.Pose { pos: at.point(math.Vec3.new(-0.108, 0.0, FACE + 0.001)), rot: at.rot })
+}

@@ -1,0 +1,337 @@
+namespace bxr.menu
+
+const DT: f32 = 0.0111
+
+/// A person in a headset, and the menu beside them.
+struct Person {
+    m: Menu
+    b: Vec<f32>
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+    holds: u32 = 0
+    drawn: bool = false
+}
+
+const FORWARD: math.Vec3 = math.Vec3 { x: 0.0, y: 1.6, z: -0.4 }
+
+priv fn person(state: u32) -> Person {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    b[bxr.abi.IN_DT] = DT
+    b[bxr.abi.IN_VIEW_COUNT] = 2.0
+    b[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    b[bxr.abi.IN_REFRESH_HZ] = 90.0
+    b[bxr.abi.IN_MENU] = state.to_f32()
+    b[bxr.abi.IN_CHOICES + bxr.abi.CHOICE_WALK_SPEED] = 1.8
+    b[bxr.abi.IN_CHOICES + bxr.abi.CHOICE_VOLUME] = 1.0
+    let p = Person {
+        m: Menu.new(), b, out: Vec.filled(64, 0), inst: Vec.filled(640 * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(64 * bxr.abi.DRAW_STRIDE, 0), events: Vec.filled(32 * bxr.abi.EVENT_STRIDE, 0), env: Vec.filled(64, 0.0)
+    }
+    p.pose(bxr.abi.IN_HEAD, math.Vec3.new(0.0, 1.6, 0.0), math.Quat.IDENTITY)
+    p.hold(0, math.Vec3.new(-0.3, 1.0, -0.2), math.Quat.IDENTITY)
+    p.hold(1, math.Vec3.new(0.3, 1.0, -0.2), math.Quat.IDENTITY)
+    p
+}
+
+priv fn Person.pose(mut p: Person, at: u64, pos: math.Vec3, rot: math.Quat) {
+    p.b[at] = pos.x
+    p.b[at + 1] = pos.y
+    p.b[at + 2] = pos.z
+    p.b[at + 3] = rot.x
+    p.b[at + 4] = rot.y
+    p.b[at + 5] = rot.z
+    p.b[at + 6] = rot.w
+}
+
+priv fn word(hand: u64) -> u64 { bxr.abi.IN_HANDS + hand * bxr.abi.HAND_STRIDE }
+
+/// A controller, pointing where it is turned.
+priv fn Person.hold(mut p: Person, hand: u64, pos: math.Vec3, rot: math.Quat) {
+    p.b[word(hand)] = bxr.abi.HAND_CONTROLLER.to_f32()
+    p.b[word(hand) + bxr.abi.HAND_TRACKED] = 3.0
+    p.pose(word(hand) + bxr.abi.HAND_GRIP, pos, rot)
+    p.pose(word(hand) + bxr.abi.HAND_AIM, pos, rot)
+}
+
+priv fn Person.press(mut p: Person, hand: u64, buttons: u32) {
+    p.b[word(hand) + bxr.abi.HAND_BUTTONS] = buttons.to_f32()
+    p.b[word(hand) + bxr.abi.HAND_TRIGGER] = if (buttons & bxr.abi.BTN_TRIGGER) != 0 { 1.0 } else { 0.0 }
+}
+
+priv fn Person.frame(mut p: Person) {
+    p.m.world.begin()
+    let (holds, drawn) = p.m.step(p.b)
+    p.holds = holds
+    p.drawn = drawn
+    p.out[bxr.abi.OUT_EVENTS] = 0
+    if !drawn { return }
+    let f = bxr.input.Frame.decode(p.b)
+    p.m.world.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+
+priv fn Person.wait(mut p: Person, seconds: f32) {
+    let left = seconds
+    while left > 0.0 { p.frame(); left -= DT }
+}
+
+/// Whether the last frame asked the host for something, and what with.
+priv fn Person.asked(p: Person, kind: u32) -> Option<(u32, f32)> {
+    for i in 0..p.out[bxr.abi.OUT_EVENTS].to_u64() {
+        let at = i * bxr.abi.EVENT_STRIDE
+        if p.events[at] == kind { return .Some((p.events[at + 1], std.f32.from_bits(p.events[at + 2]))) }
+    }
+    .None
+}
+
+/// The back of the left hand, held up to the eyes.
+priv fn Person.look_at_wrist(mut p: Person) {
+    p.hold(0, FORWARD, math.Quat.from_rotation_y(std.f32.HALF_PI))
+}
+
+priv fn Person.open(mut p: Person) {
+    p.b[bxr.abi.IN_MENU] = p.b[bxr.abi.IN_MENU] + bxr.abi.MENU_OPEN.to_f32()
+    p.frame()
+    p.b[bxr.abi.IN_MENU] = p.b[bxr.abi.IN_MENU] - bxr.abi.MENU_OPEN.to_f32()
+    p.wait(0.6)
+}
+
+/// Points the right controller at a place on the pool and pulls the trigger. Leaves the frame in which
+/// it let go as the last one.
+priv fn Person.click(mut p: Person, x: f32, y: f32) {
+    let to = p.m.base.point(math.Vec3.new(x, y, FACE + RISE))
+    let from = to.add(p.m.base.rot.mul_vec3(math.Vec3.new(0.0, 0.0, 0.4)))
+    p.hold(1, from, p.m.base.rot)
+    p.press(1, 0)
+    p.wait(0.05)
+    p.press(1, bxr.abi.BTN_TRIGGER)
+    p.wait(0.05)
+    p.press(1, 0)
+    p.frame()
+}
+
+test "a wrist turned to the face brings the drop out, and turned away puts it back" {
+    let p = person(0)
+    p.wait(0.5)
+    assert !p.drawn && p.holds == 0
+    p.look_at_wrist()
+    p.wait(0.6)
+    assert p.m.wrist.up == 1.0 && p.drawn
+    assert !p.m.is_open()
+    p.hold(0, FORWARD, math.Quat.from_rotation_y(-std.f32.HALF_PI))
+    p.wait(0.6)
+    assert p.m.wrist.up == 0.0 && !p.drawn
+}
+
+test "the drop stays away from a busy hand, a pressed button and a glance" {
+    let busy = person(0)
+    // A slicing hand passes the face again and again.
+    for i in 0..200u64 {
+        let x = std.f32.sin(i.to_f32() * 0.1) * 0.35
+        busy.hold(0, FORWARD.add(math.Vec3.new(x, 0.0, 0.0)), math.Quat.from_rotation_y(std.f32.HALF_PI))
+        busy.frame()
+        assert busy.m.wrist.up == 0.0
+    }
+    let pressing = person(0)
+    pressing.press(1, bxr.abi.BTN_SQUEEZE)
+    pressing.look_at_wrist()
+    pressing.wait(1.0)
+    assert pressing.m.wrist.up == 0.0
+    let glance = person(0)
+    glance.look_at_wrist()
+    glance.wait(0.15)
+    glance.hold(0, FORWARD, math.Quat.IDENTITY)
+    glance.wait(0.3)
+    assert glance.m.wrist.up == 0.0
+}
+
+test "a ray on the drop opens it when the trigger is let go, and the world never sees that hand" {
+    let p = person(0)
+    p.look_at_wrist()
+    p.wait(0.6)
+    let drop = p.m.wrist.at
+    p.hold(1, drop.point(math.Vec3.new(0.0, 0.0, 0.3)), drop.rot)
+    p.wait(0.1)
+    assert (p.holds & bxr.abi.HOLDS_HAND << 1) != 0
+    assert (p.holds & bxr.abi.HOLDS_HAND) == 0
+    p.press(1, bxr.abi.BTN_TRIGGER)
+    p.wait(0.1)
+    assert !p.m.is_open()
+    p.press(1, 0)
+    p.frame()
+    assert p.m.is_open() && (p.holds & bxr.abi.HOLDS_OPEN) != 0
+    // Whichever way the person was turned, it is in front of them.
+    assert p.m.base.pos.z < -0.5 && p.m.base.pos.x.abs() < 0.001
+}
+
+test "a trigger that was already down when it reached the drop is the world's" {
+    let p = person(0)
+    p.look_at_wrist()
+    p.wait(0.6)
+    let drop = p.m.wrist.at
+    p.press(1, bxr.abi.BTN_TRIGGER)
+    p.wait(0.05)
+    p.hold(1, drop.point(math.Vec3.new(0.0, 0.0, 0.3)), drop.rot)
+    p.wait(0.05)
+    assert (p.holds & bxr.abi.HOLDS_HAND << 1) == 0
+    p.press(1, 0)
+    p.wait(0.1)
+    assert !p.m.is_open()
+}
+
+test "the left stick held in opens and closes it once each" {
+    let p = person(0)
+    p.press(0, bxr.abi.BTN_STICK)
+    p.wait(0.4)
+    assert !p.m.is_open()
+    p.wait(2.0)
+    assert p.m.is_open()
+    p.press(0, 0)
+    p.wait(0.2)
+    p.press(0, bxr.abi.BTN_STICK)
+    p.wait(0.8)
+    assert !p.m.is_open()
+}
+
+test "back and all worlds are there only when there is somewhere to go" {
+    let p = person(0)
+    p.open()
+    assert p.m.pages.used == 4
+    p.click(0.0, 0.031)
+    assert p.asked(bxr.abi.EVENT_EXIT).is_some()
+    p.b[bxr.abi.IN_MENU] = (bxr.abi.MENU_BACK | bxr.abi.MENU_HOME).to_f32()
+    p.wait(0.1)
+    assert p.m.pages.used == 6
+    p.click(-0.13665, 0.031)
+    assert p.asked(bxr.abi.EVENT_BACK).is_some()
+    p.click(0.0, 0.031)
+    assert p.asked(bxr.abi.EVENT_HOME).is_some()
+    p.click(0.13665, 0.031)
+    assert p.asked(bxr.abi.EVENT_EXIT).is_some()
+    // Once it is on its way there is nothing left to press but these.
+    p.b[bxr.abi.IN_MENU] = (bxr.abi.MENU_BACK | bxr.abi.MENU_HOME | bxr.abi.MENU_LEAVING).to_f32()
+    p.wait(0.1)
+    p.click(-0.13665, 0.031)
+    assert p.asked(bxr.abi.EVENT_BACK).is_none()
+}
+
+test "a level that the headset can't carry can't be chosen" {
+    let p = person(bxr.abi.MENU_SMOOTH | bxr.abi.MENU_BALANCED)
+    p.open()
+    p.click(0.1025, -0.042)
+    assert p.m.pages.page == .Picture
+    p.click(0.1025, -0.018)
+    assert p.asked(bxr.abi.EVENT_CHOOSE).is_none()
+    p.click(0.1025, 0.078)
+    assert p.asked(bxr.abi.EVENT_CHOOSE) == .Some((bxr.abi.CHOICE_QUALITY.to_u32(), bxr.abi.QUALITY_SMOOTH.to_f32()))
+}
+
+test "the moving page asks for each way to move" {
+    let p = person(0)
+    p.open()
+    p.click(-0.1025, -0.042)
+    assert p.m.pages.page == .Moving
+    p.click(0.1525, 0.096)
+    assert p.asked(bxr.abi.EVENT_CHOOSE) == .Some((bxr.abi.CHOICE_MOVEMENT.to_u32(), 2.0))
+    p.click(0.053, 0.038)
+    assert p.asked(bxr.abi.EVENT_CHOOSE) == .Some((bxr.abi.CHOICE_TURNING.to_u32(), 1.0))
+    p.click(0.053, -0.078)
+    assert p.asked(bxr.abi.EVENT_CHOOSE) == .Some((bxr.abi.CHOICE_DARKEN.to_u32(), 0.0))
+    p.click(0.053, -0.136)
+    assert p.asked(bxr.abi.EVENT_CHOOSE) == .Some((bxr.abi.CHOICE_RUN_BY_HAND.to_u32(), 0.0))
+    // B goes back a page, and then away.
+    p.press(1, bxr.abi.BTN_SECONDARY)
+    p.wait(0.1)
+    assert p.m.pages.page == .Root && p.m.is_open()
+    p.press(1, 0)
+    p.wait(0.1)
+    p.press(1, bxr.abi.BTN_SECONDARY)
+    p.wait(0.1)
+    assert !p.m.is_open()
+}
+
+test "the volume follows the hand that holds it, past the end and back" {
+    let p = person(0)
+    p.open()
+    let to = p.m.base.point(math.Vec3.new(-0.1, -0.128, FACE + RISE + 0.4))
+    p.hold(1, to, p.m.base.rot)
+    p.press(1, bxr.abi.BTN_TRIGGER)
+    p.wait(0.05)
+    assert p.m.pages.slide.value == 0.0
+    p.hold(1, p.m.base.point(math.Vec3.new(0.19, -0.128, FACE + RISE + 0.4)), p.m.base.rot)
+    p.frame()
+    let .Some(asked) = p.asked(bxr.abi.EVENT_CHOOSE) else { assert false; return }
+    assert asked.0 == bxr.abi.CHOICE_VOLUME.to_u32() && asked.1 > 0.5
+    p.wait(0.1)
+    assert p.m.pages.slide.value == 1.0
+}
+
+test "a finger presses by going through a button, however slowly, and only from the front" (seed: u64) {
+    let p = person(0)
+    p.open()
+    let steps = 3 + seed * 9
+    let button = math.Vec3.new(-0.1025, -0.042, 0.0)
+    // The front of a controller counts as a finger.
+    p.hold(1, p.m.base.point(button.add(math.Vec3.new(0.0, 0.0, 0.05))), p.m.base.rot)
+    p.wait(0.05)
+    for i in 0..steps {
+        p.hold(1, p.m.base.point(button.add(math.Vec3.new(0.0, 0.0, 0.05 - 0.04 * (i + 1).to_f32() / steps.to_f32()))), p.m.base.rot)
+        p.frame()
+    }
+    assert p.m.pages.page == .Moving
+    // Drawing back out through what is there now presses nothing.
+    for i in 0..10u64 {
+        p.hold(1, p.m.base.point(button.add(math.Vec3.new(0.0, 0.0, 0.01 + 0.01 * i.to_f32()))), p.m.base.rot)
+        p.frame()
+        assert p.asked(bxr.abi.EVENT_CHOOSE).is_none()
+    }
+    assert p.m.pages.page == .Moving
+}
+
+test "the hint shows once, says which hand, and is over when the menu has been opened" {
+    let p = person(bxr.abi.MENU_NEW)
+    p.wait(2.0)
+    assert !p.m.hint.shown
+    p.wait(1.0)
+    assert p.m.hint.shown && !p.m.hint.bare
+    p.open()
+    assert !p.m.hint.shown && p.m.hint.over
+    let q = person(bxr.abi.MENU_NEW)
+    q.wait(14.0)
+    assert !q.m.hint.shown && q.m.hint.over
+}
+
+test "it comes along when the person walks off, and leaves when a world wants none" {
+    let p = person(0)
+    p.open()
+    p.pose(bxr.abi.IN_HEAD, math.Vec3.new(3.0, 1.6, 0.0), math.Quat.from_rotation_y(std.f32.HALF_PI))
+    p.wait(0.05)
+    assert p.m.base.pos.distance(math.Vec3.new(3.0 - AHEAD, 1.6 - BELOW, 0.0)) < 0.001
+    p.b[bxr.abi.IN_MENU] = bxr.abi.MENU_AWAY.to_f32()
+    p.frame()
+    assert !p.drawn && p.holds == 0 && !p.m.is_open()
+}
+
+test "nothing is allocated while it is closed, at the wrist or open" {
+    let p = person(bxr.abi.MENU_BACK | bxr.abi.MENU_HOME)
+    p.wait(0.2)
+    let before = std.perf.heap_allocs()
+    for _ in 0..100u64 { p.frame() }
+    assert std.perf.heap_allocs() == before
+    p.look_at_wrist()
+    p.wait(0.6)
+    let wrist = std.perf.heap_allocs()
+    for _ in 0..100u64 { p.frame() }
+    assert p.drawn && std.perf.heap_allocs() == wrist
+    p.open()
+    p.click(0.1025, -0.042)
+    p.wait(1.2)
+    let open = std.perf.heap_allocs()
+    for i in 0..200u64 {
+        p.hold(1, p.m.base.point(math.Vec3.new(-0.15 + 0.0015 * i.to_f32(), 0.03, 0.4)), p.m.base.rot)
+        p.frame()
+    }
+    assert std.perf.heap_allocs() == open
+}
