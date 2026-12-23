@@ -45,6 +45,18 @@ prints a package's signatures.
   a range, mask the extra lanes.
 - A package can only depend on members of its own workspace, so an experiment outside this repository
   needs a `workspace.blood` and a copy of `engine/`.
+- Pass arrays read in a hot loop as parameters of their own. Reached through a struct, the compiler
+  reloads them each time round, which cost culling 10%.
+- `std.f32.max` and `min` branch for NaN. In a hot loop write `if a > b { a } else { b }`.
+- `sort_unstable` on `u64` adds about 30 KB of wasm.
+- `Vec.pop` and `swap_remove` can fail; `truncate` can't.
+- You can't write through a call's result: `let p = w.positions(b)`, then `p[i] = v`.
+- `///` inside a function body is a syntax error. Use `//`.
+- There is no `panic`. Diverge with `assert false`.
+- Material colours are linear light before tone mapping, so 1.0 shows as mid-grey. Use
+  `bxr.ui.light(hex, exposure)` for an exact screen colour.
+- `World.finish` is what empties the event queue, so a test loop without it grows.
+- Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
 - Wrap warm-frame tests around `std.perf.heap_allocs()`, and build inputs before measuring.
 
 ## Style

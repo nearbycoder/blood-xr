@@ -3,6 +3,7 @@
 import * as abi from './abi.js';
 
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 export class ExperienceError extends Error {}
 
@@ -118,6 +119,26 @@ export class Experience {
     const n = this.e.bxr_copy_text(this.h, id, this.at.scratch, bytes) >>> 0;
     this.#view();
     return decoder.decode(new Uint8Array(this.buffer, this.at.scratch, Math.min(n, bytes)));
+  }
+
+  /** Tells the experience that something it asked for has arrived. */
+  loaded(kind, id, radius = 0, triangles = 0) {
+    this.e.bxr_loaded(this.h, kind, id, radius, triangles);
+    this.#view();
+  }
+
+  /** Gives back a value the experience saved on an earlier visit. */
+  restore(key, value) {
+    const k = encoder.encode(key);
+    const v = encoder.encode(value);
+    if (k.length + v.length > this.size.scratch * 4) return false;
+    const at = this.at.scratch;
+    const bytes = new Uint8Array(this.buffer, at, k.length + v.length);
+    bytes.set(k);
+    bytes.set(v, k.length);
+    this.e.bxr_restore(this.h, at, k.length, at + k.length, v.length);
+    this.#view();
+    return true;
   }
 
   free() {
