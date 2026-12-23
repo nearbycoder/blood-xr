@@ -28,7 +28,17 @@ export function experiences() {
   return readdirSync(join(root, 'demos')).filter((d) => existsSync(join(root, 'demos', d, 'package.blood'))).sort();
 }
 
-function run(command, args) {
+async function run(command, args) {
+  let result;
+  // Of several compilers that start together, one is sometimes told that another has taken over.
+  for (let tries = 0; tries < 4; tries++) {
+    result = await once(command, args);
+    if (!/superseded by a newer owner/.test(result.text)) break;
+  }
+  return result;
+}
+
+function once(command, args) {
   return new Promise((done) => {
     let text = '';
     const child = spawn(command, args, { cwd: root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
