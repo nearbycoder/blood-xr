@@ -135,12 +135,12 @@ Now use it. In `game.blood`, add a line to the `Game` struct, under `lamp: bxr.E
 Change the last line of `setup`:
 
 ```blood old
-    Game { tracker: bxr.input.Tracker.new(), hands: Hands.new(mut w, look, skin), floor, lamp, wander: 0.3 }
+    Game { tracker: bxr.input.Tracker.new(), loco, hands: Hands.new(mut w, look, skin), floor, lamp, wander: 0.3 }
 ```
 
 ```blood new
     let ball = Ball.new(mut w, look)
-    Game { tracker: bxr.input.Tracker.new(), hands: Hands.new(mut w, look, skin), floor, lamp, ball, wander: 0.3 }
+    Game { tracker: bxr.input.Tracker.new(), loco, hands: Hands.new(mut w, look, skin), floor, lamp, ball, wander: 0.3 }
 ```
 
 And replace the whole `update` function. This one also hangs the lamp up, out of the way:
@@ -150,6 +150,7 @@ And replace the whole `update` function. This one also hangs the lamp up, out of
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
+    let _ = g.loco.step(mut w, g.tracker, f)
     g.hands.draw(mut w, g.tracker, f)
     // In AR the person's own floor is there already.
     w.set_shown(g.floor, f.mode != bxr.abi.MODE_AR)
@@ -210,13 +211,13 @@ Connect it in `game.blood` the same way. In the `Game` struct:
 At the end of `setup`:
 
 ```blood old
-    Game { tracker: bxr.input.Tracker.new(), hands: Hands.new(mut w, look, skin), floor, lamp, ball, wander: 0.3 }
+    Game { tracker: bxr.input.Tracker.new(), loco, hands: Hands.new(mut w, look, skin), floor, lamp, ball, wander: 0.3 }
 ```
 
 ```blood new
     // Text last: it blends over what is already drawn.
     let basket = Basket.new(mut w)
-    Game { tracker: bxr.input.Tracker.new(), hands: Hands.new(mut w, look, skin), floor, lamp, ball, basket, wander: 0.3 }
+    Game { tracker: bxr.input.Tracker.new(), loco, hands: Hands.new(mut w, look, skin), floor, lamp, ball, basket, wander: 0.3 }
 ```
 
 At the end of `update`:
@@ -234,7 +235,51 @@ Save, pick up the ball, point at the ring and let go.
 
 ![A ball on a stand, a red ring behind it and the words "Score: 1"](images/guide.jpg)
 
-## 5. Step inside
+## 5. Walk about
+
+You can already move. The line with `g.loco.step` does it, for whatever the player has:
+
+| | Walk | Turn | Jump to a place |
+|---|---|---|---|
+| **Bare hands** | Swing both arms, as if jogging | Thumb up, then lean it to a side | Point with the thumb up, then close the hand |
+| **Controllers** | Left stick | Right stick to a side | Right stick forward, then let go |
+| **On a page** | WASD or arrow keys | Drag with the right button | |
+
+While the arc shows, turning your wrist chooses which way you will face, and opening the hand calls it
+off. The first time someone stands still with bare hands, a pair of ghost hands shows them how.
+
+Two things are left to do. People should walk round the stand, and a hand that holds the ball
+shouldn't also teleport. In `setup`, under the line that adds the ground:
+
+```blood below="    loco.teleport.ground.push(bxr.interact.Ground { center: math.Vec3.ZERO, half: math.Vec2.new(5.5, 5.5) })"
+    let stand = math.Vec3.new(0.09, HOME.y * 0.5, 0.09)
+    let middle = math.Vec3.new(HOME.x, stand.y, HOME.z)
+    loco.teleport.walls.push(math.Aabb.new(middle.sub(stand), middle.add(stand)))
+```
+
+And in `update`:
+
+```blood old
+    let _ = g.loco.step(mut w, g.tracker, f)
+```
+
+```blood new
+    for i in 0..2u64 { g.loco.mute[i] = g.ball.grabber.held(i.to_u32()).is_some() }
+    let moved = g.loco.step(mut w, g.tracker, f)
+    if moved.jumped { g.ball.grabber.jumped() }
+    g.ball.grabber.mute = g.loco.busy
+```
+
+`mute` keeps a hand's gestures from moving anyone. Its stick still walks. `busy` is the other way
+round: the hands that are moving the player, which shouldn't grab. `jumped` tells the grabber that the
+hand leapt along with the player, so it isn't taken for a throw.
+
+`loco.settings` holds what players like to choose, and can change at any time: walking, teleporting or
+both, how turning works, the walking speed, and whether the edges of the view darken on the move. A
+game where swinging arms means something else can set `loco.run.on = false`, and `hand_teleport` and
+`hand_turn` do the same for the other two.
+
+## 6. Step inside
 
 Stop `dev.mjs` with Ctrl+C and start it for a headset on the same Wi-Fi:
 
@@ -246,7 +291,7 @@ It prints an address and a code. Open the address in the headset's browser, acce
 warning, type the code, choose **basket** and press **Enter VR**. Saves on your computer now appear
 around you. [HEADSETS.md](HEADSETS.md) explains the warning and what differs between headsets.
 
-## 6. Keep it working
+## 7. Keep it working
 
 Replace `demos/basket/game_tests.blood`, which was about the old lamp:
 

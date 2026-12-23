@@ -49,6 +49,7 @@ pub struct Game {
     grabber: bxr.interact.Grabber
     pointer: bxr.interact.Pointer
     poke: bxr.interact.Poke
+    pub loco: bxr.interact.Locomotion
     hands: Hands
     mouse: Mouse = Mouse {}
 
@@ -365,8 +366,17 @@ pub fn setup(mut w: bxr.World) -> Game {
     grabber.add(w, handle_item(handle))
     let under = shadow_entity(mut w, look)
 
+    let loco = bxr.interact.Locomotion.new(mut w, ui_look)
+    loco.teleport.ground.push(bxr.interact.Ground {
+        center: math.Vec3.ZERO, half: math.Vec2.new(ROOM.x - ELBOW_ROOM, ROOM.z - ELBOW_ROOM)
+    })
+    loco.teleport.walls.push(around_bench(FIRST.pose()))
+    // Whoever is at the bench came to play with what is on it, and the lesson would hang in the way.
+    loco.hint.on = false
+    loco.on_page = false
+
     let g = Game {
-        look, room, p, grabber, pointer, poke, hands, parts, ids, entities, shadows, piece_at, restless
+        look, room, p, grabber, pointer, poke, loco, hands, parts, ids, entities, shadows, piece_at, restless
         floor, walls, gates, gate_entities, bell, bell_entity, stand: FIRST.pose(), root, legs, apron, slate, under
         handle, grips, caps, ring, slider, marker, fixed, labels
     }
@@ -436,6 +446,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.tracker.update(f)
     let hands = bxr.interact.actors(g.tracker, f)
     for i in 0..2u64 { hands[i] = able(hands[i]) }
+    walk_about(mut g, mut w, f, hands)
     if f.mode == bxr.abi.MODE_FLAT { hands[1].aim = sight(f) }
 
     if f.mode == bxr.abi.MODE_AR { find_surfaces(mut g, f) }
@@ -459,6 +470,36 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     draw(mut g, mut w, f)
     score(mut g, mut w, f)
     g.stale = false
+}
+
+/// How far people keep from the walls of the workshop, and from the edges of the bench.
+const ELBOW_ROOM: f32 = 0.3
+const BENCH_ROOM: f32 = 0.02
+
+/// What nobody walks through: the bench, from the floor up.
+priv fn around_bench(at: bxr.input.Pose) -> math.Aabb {
+    let x = at.rot.mul_vec3(math.Vec3.X)
+    let half = v3(
+        x.x.abs() * BOARD.x + x.z.abs() * BOARD.y + BENCH_ROOM, 1.0
+        x.z.abs() * BOARD.x + x.x.abs() * BOARD.y + BENCH_ROOM,
+    )
+    let middle = v3(at.pos.x, at.pos.y - 0.95, at.pos.z)
+    math.Aabb.new(middle.sub(half), middle.add(half))
+}
+
+/// Round the bench and about the workshop. A hand at work on something moves nobody by its shape.
+priv fn walk_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    g.loco.teleport.walls[0] = around_bench(g.stand)
+    for i in 0..2u64 {
+        g.loco.mute[i] = g.held[i] != NOBODY || g.moving_stand || g.pointer.busy(i.to_u32())
+            || reaching(g.stand.relative(still(hands[i].pinch)).pos)
+    }
+    // Whoever carries the bench would walk into it.
+    if g.moving_stand { return }
+    if g.loco.step(mut w, g.tracker, f).jumped {
+        g.grabber.jumped()
+        g.poke.jumped()
+    }
 }
 
 /// A trigger grabs as well as the grip does: people try either. A controller works through the
@@ -674,7 +715,7 @@ priv fn press_buttons(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: 
         let over = g.stand.relative(still(hands[i].pinch)).pos
         let busy = g.held[i] != NOBODY || g.moving_stand || (flat && (i == 0 || g.mouse.piece != NOBODY))
         // Over the bench a hand works by touch, and a ray would only be in the way.
-        g.pointer.mute[i] = busy || (!flat && reaching(over))
+        g.pointer.mute[i] = busy || g.loco.busy[i] || (!flat && reaching(over))
         g.poke.mute[i] = busy || flat
     }
     let pointed = g.pointer.update(mut w, hands, f.head.pos)
@@ -710,7 +751,7 @@ priv fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr
     let near = false
     for i in 0..2u64 {
         if hands[i].active && reaching(g.stand.relative(still(hands[i].pinch)).pos) { near = true }
-        g.grabber.mute[i] = g.pointer.busy(i.to_u32()) || g.poke.busy(i.to_u32()) || g.stage == .Tidying
+        g.grabber.mute[i] = g.pointer.busy(i.to_u32()) || g.poke.busy(i.to_u32()) || g.loco.busy[i] || g.stage == .Tidying
     }
     let bare = hands[0].kind == bxr.abi.HAND_TRACKED_HAND || hands[1].kind == bxr.abi.HAND_TRACKED_HAND
     g.grabber.near = if bare { 0.022 } else { 0.03 }
