@@ -26,6 +26,8 @@ export const KEY_TUBE = 512;
 export const KEY_MORPH = 1024;
 /** Leaves out what is past a plane, see `MATF_CUT`. */
 export const KEY_CUT = 2048;
+/** Rounds edges by a radius in metres, see `MATF_ROUND`. */
+export const KEY_ROUND = 65536;
 /** `SHADE_MADE`, which is `SHADE_LIT` with more to it, and above this bit the pattern it draws. */
 export const KEY_MADE = 1 << 19;
 export const PATTERN_SHIFT = 20;
@@ -130,7 +132,11 @@ void main() {
   highp vec2 ring = a_pos.xy * mix(i_scale.x, i_scale.y, a_pos.z);
   vec3 world = i_pos + turn(i_rot, vec3(ring.x, at.x + ring.y * end.y, at.y - ring.y * end.x));
 #else
+#ifdef ROUND
+  vec3 world = i_pos + turn(i_rot, local * (i_scale.xyz - 2.0 * i_scale.w) + facing * i_scale.w);
+#else
   vec3 world = i_pos + turn(i_rot, local * i_scale.xyz);
+#endif
 #endif
 #if SHADE == BEAM
   world = beam(i_pos, turn(i_rot, vec3(0.0, 1.0, 0.0)), VIEW.eye.xyz, i_scale.xyz, a_uv);
@@ -170,7 +176,11 @@ void main() {
 #else
   // Products of the other two scales point the same way as dividing by the scale, and stay finite
   // when an object is squashed flat. Normalised here because a tiny object's would underflow mediump.
+#ifdef ROUND
+  vec3 s = vec3(1.0);
+#else
   vec3 s = i_scale.xyz;
+#endif
   vec3 n = facing * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
 #endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
@@ -652,6 +662,10 @@ void main() {
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
 #else
   c += m_emissive.rgb;
+#if SHADE == UNLIT && defined(TEXTURED)
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  c = mix(c, c / (max(1.0 - c, 0.015) * e_sun.w), m_params.x);
+#endif
 #endif
 #endif
 
@@ -735,6 +749,7 @@ export function programSource(key) {
   if (on(KEY_DISSOLVE)) defines.push('#define DISSOLVE');
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
+  if (on(KEY_ROUND)) defines.push('#define ROUND');
   if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
   const top = [...head, ...defines].join('\n');
   const views = multiview

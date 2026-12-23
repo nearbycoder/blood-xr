@@ -1,0 +1,706 @@
+/// Links hold two bodies together: welds, hinges, balls, sliders and ropes, with limits, motors, springs
+/// and a force at which they break. Linked bodies don't collide with each other.
+///
+/// ```blood
+/// let door = p.link(bxr.phys.Link { a: frame, b: leaf, kind: .Hinge, at: v3(0.4, 1.0, 0.0), axis: math.Vec3.Y, low: 0.0, high: 1.9 })
+/// p.drive(door, .Goal { at: 1.5, speed: 2.0, force: 40.0 })
+/// ```
+///
+/// They are solved with the contacts: each substep corrects what has drifted through a stiff damped
+/// spring, then a second pass takes back the speed that added. Arms and axes follow the bodies within
+/// the step, so fast things on a hinge keep their energy.
+namespace bxr.phys
+
+/// A handle that goes stale when its link breaks or is removed.
+@derive(Copy, Eq)
+pub struct LinkId { pub slot: u32, pub gen: u32 }
+
+@derive(Copy, Eq)
+pub enum LinkKind {
+    /// Holds the two as if they were one.
+    Fixed
+    /// Turns about `axis`.
+    Hinge
+    /// Turns every way about `at`. `high` is how far `axis` may lean, in radians.
+    Ball
+    /// Slides along `axis` without turning.
+    Slider
+    /// Keeps `at` and `to` no further apart than `high` metres, and no nearer than `low`.
+    Rope
+}
+
+/// What to link, where the bodies stand now. Places and directions are in the world.
+pub struct Link {
+    pub a: BodyId
+    pub b: BodyId
+    pub kind: LinkKind = .Fixed
+    pub at: math.Vec3
+    /// The rope's other end, on `b`. Other kinds don't use it.
+    pub to: math.Vec3 = math.Vec3.ZERO
+    pub axis: math.Vec3 = math.Vec3.X
+    /// How far `b` may go from where it is now, seen from `a`: radians, or metres for a slider.
+    pub low: f32 = std.f32.NEG_INFINITY
+    pub high: f32 = std.f32.INFINITY
+    /// A spring back to `rest`, by how many times a second it swings. Zero is none.
+    pub spring: f32 = 0.0
+    /// 1 stops it swinging as fast as can be. Less bounces.
+    pub damping: f32 = 0.7
+    pub rest: f32 = 0.0
+    /// Resists turning or sliding, in newton metres or newtons.
+    pub friction: f32 = 0.0
+    /// Newtons at which it breaks. Zero never does.
+    pub strength: f32 = 0.0
+}
+
+/// What a link's motor does. Force is in newtons, or newton metres for what turns.
+@derive(Copy, Eq)
+pub enum Drive {
+    Off
+    /// Keeps a speed, in radians or metres a second, as far as `force` can.
+    Speed { speed: f32, force: f32 }
+    /// Goes to a place between the limits and holds it there.
+    Goal { at: f32, speed: f32, force: f32 }
+}
+
+@derive(Copy)
+struct Bond {
+    live: bool
+    gen: u32
+    /// Slots.
+    a: u32
+    b: u32
+    kind: LinkKind
+    /// Anchors and the frame of the axis, in each body's solver frame. The axis is the frame's X.
+    on_a: math.Vec3
+    on_b: math.Vec3
+    turn_a: math.Quat
+    turn_b: math.Quat
+    low: f32
+    high: f32
+    spring: f32
+    damping: f32
+    rest: f32
+    friction: f32
+    strength: f32
+    drive: Drive
+    /// Where it is now: an angle that counts whole turns, or metres.
+    now: f32
+    speed: f32
+    /// Impulses of the last substep, to start the next step from.
+    hold: math.Vec3
+    wring: math.Vec3
+    sprung: f32
+    driven: f32
+    least: f32
+    most: f32
+    /// Newtons it carried in the last step.
+    load: f32
+}
+
+/// A link as the solver sees it during one step.
+struct Tie {
+    a: u64
+    b: u64
+    bond: u64
+    kind: LinkKind
+    inv_a: f32
+    inv_b: f32
+    /// At the start of the step: arms from the centres, the frames, and the gap between the anchors.
+    arm_a: math.Vec3
+    arm_b: math.Vec3
+    turn_a: math.Quat
+    turn_b: math.Quat
+    gap: math.Vec3
+    angle: f32
+
+    /// Now.
+    ra: math.Vec3 = math.Vec3.ZERO
+    rb: math.Vec3 = math.Vec3.ZERO
+    sep: math.Vec3 = math.Vec3.ZERO
+    x: math.Vec3 = math.Vec3.X
+    y: math.Vec3 = math.Vec3.Y
+    z: math.Vec3 = math.Vec3.Z
+    lean: math.Vec3 = math.Vec3.ZERO
+    at: f32 = 0.0
+    /// Inverses of what an impulse along or about all three axes does.
+    point: math.Mat3 = math.Mat3.ZERO
+    spin: math.Mat3 = math.Mat3.ZERO
+    along: f32 = 0.0
+
+    low: f32
+    high: f32
+    spring: f32
+    damping: f32
+    rest: f32
+    want: f32
+    most_force: f32
+    goal: bool
+    goal_at: f32
+    goal_speed: f32
+
+    hold: math.Vec3
+    wring: math.Vec3
+    sprung: f32
+    driven: f32
+    least: f32
+    most: f32
+    total: f32 = 0.0
+}
+
+struct Links {
+    links: Vec<Bond> = []
+    free: Vec<u32> = []
+    ties: Vec<Tie> = []
+    /// Live links by slot of a body, counted, to keep the common question cheap.
+    bonds: Vec<u32> = []
+    broken: Vec<LinkId> = []
+    snapped: Vec<LinkId> = []
+}
+
+const NO_LINK: LinkId = LinkId { slot: 0xffff_ffff, gen: 0 }
+
+/// Two unit vectors square to a third and to each other.
+priv fn frame_of(x: math.Vec3) -> math.Quat {
+    math.Quat.from_rotation_arc(math.Vec3.X, x)
+}
+
+/// Links two bodies as they stand.
+pub fn Physics.link(mut p: Physics, l: Link) -> LinkId {
+    let a = slot_of(p, l.a)
+    let b = slot_of(p, l.b)
+    assert a != b && l.at.is_finite() && l.to.is_finite()
+    let axis = l.axis.normalize_or_zero()
+    if axis == math.Vec3.ZERO { axis = math.Vec3.X }
+    let f = frame_of(axis)
+    let end = if l.kind == .Rope { l.to } else { l.at }
+    let bond = Bond {
+        live: true, gen: 1, a: l.a.slot, b: l.b.slot, kind: l.kind
+        on_a: into(p.basis[a], l.at.sub(p.pos[a])), on_b: into(p.basis[b], end.sub(p.pos[b]))
+        turn_a: p.rot[a].conjugate().mul(f), turn_b: p.rot[b].conjugate().mul(f)
+        low: l.low, high: l.high, spring: l.spring, damping: l.damping, rest: l.rest, friction: l.friction
+        strength: l.strength, drive: .Off, now: if l.kind == .Rope { l.at.distance(l.to) } else { 0.0 }, speed: 0.0
+        hold: math.Vec3.ZERO, wring: math.Vec3.ZERO, sprung: 0.0, driven: 0.0, least: 0.0, most: 0.0, load: 0.0
+    }
+    wake_slot(mut p, l.a.slot)
+    wake_slot(mut p, l.b.slot)
+    let slot = p.links.free.pop() ?? NO_SLOT
+    if slot == NO_SLOT {
+        slot = p.links.links.len().to_u32()
+        p.links.links.push(bond)
+        let n = p.links.links.len()
+        if p.links.ties.cap() < n { p.links.ties.reserve(n + n / 2 + 16) }
+        p.links.broken.reserve(n)
+        p.links.snapped.reserve(n)
+        p.links.free.reserve(n)
+    } else {
+        bond.gen = p.links.links[slot.to_u64()].gen
+        p.links.links[slot.to_u64()] = bond
+    }
+    while p.links.bonds.len() < p.live.len() { p.links.bonds.push(0) }
+    p.links.bonds[a] += 1
+    p.links.bonds[b] += 1
+    LinkId { slot, gen: bond.gen }
+}
+
+pub fn Physics.link_alive(p: Physics, id: LinkId) -> bool {
+    let i = id.slot.to_u64()
+    i < p.links.links.len() && p.links.links[i].live && p.links.links[i].gen == id.gen
+}
+
+/// Takes a link away. A stale handle does nothing.
+pub fn Physics.unlink(mut p: Physics, id: LinkId) {
+    if !p.link_alive(id) { return }
+    let i = id.slot.to_u64()
+    let a = p.links.links[i].a
+    let b = p.links.links[i].b
+    wake_slot(mut p, a)
+    wake_slot(mut p, b)
+    p.links.bonds[a.to_u64()] -= 1
+    p.links.bonds[b.to_u64()] -= 1
+    p.links.links[i].live = false
+    p.links.links[i].gen += 1
+    p.links.free.push(id.slot)
+}
+
+/// Sets a link's motor. It stays set until it is changed.
+pub fn Physics.drive(mut p: Physics, id: LinkId, d: Drive) {
+    if !p.link_alive(id) { return }
+    let i = id.slot.to_u64()
+    if p.links.links[i].drive == d { return }
+    p.links.links[i].drive = d
+    let a = p.links.links[i].a
+    let b = p.links.links[i].b
+    wake_slot(mut p, a)
+    wake_slot(mut p, b)
+}
+
+/// Changes a rope's length, or how far another link may go.
+pub fn Physics.set_limits(mut p: Physics, id: LinkId, low: f32, high: f32) {
+    if !p.link_alive(id) { return }
+    let i = id.slot.to_u64()
+    if p.links.links[i].low == low && p.links.links[i].high == high { return }
+    p.links.links[i].low = low
+    p.links.links[i].high = high
+    let a = p.links.links[i].a
+    let b = p.links.links[i].b
+    wake_slot(mut p, a)
+    wake_slot(mut p, b)
+}
+
+/// How far a link is from where it began: radians, counting whole turns, or metres.
+pub fn Physics.link_at(p: Physics, id: LinkId) -> f32 { if p.link_alive(id) { p.links.links[id.slot.to_u64()].now } else { 0.0 } }
+/// How fast it turns or slides.
+pub fn Physics.link_speed(p: Physics, id: LinkId) -> f32 { if p.link_alive(id) { p.links.links[id.slot.to_u64()].speed } else { 0.0 } }
+/// Newtons it carries.
+pub fn Physics.link_load(p: Physics, id: LinkId) -> f32 { if p.link_alive(id) { p.links.links[id.slot.to_u64()].load } else { 0.0 } }
+/// Links that gave way during the last `step`.
+pub fn Physics.links_broken(p: Physics) -> [LinkId] { p.links.broken.view_of() }
+pub fn Physics.link_count(p: Physics) -> u64 { p.links.links.len() - p.links.free.len() }
+
+/// The two ends of a link in the world, for drawing a rope.
+pub fn Physics.link_ends(p: Physics, id: LinkId) -> (math.Vec3, math.Vec3) {
+    if !p.link_alive(id) { return (math.Vec3.ZERO, math.Vec3.ZERO) }
+    let l = p.links.links[id.slot.to_u64()]
+    let (pa, ra) = solver_pose(p, l.a.to_u64())
+    let (pb, rb) = solver_pose(p, l.b.to_u64())
+    (pa.add(ra.mul_vec3(l.on_a)), pb.add(rb.mul_vec3(l.on_b)))
+}
+
+priv fn solver_pose(p: Physics, i: u64) -> (math.Vec3, math.Quat) {
+    if p.ahead <= 0.0 || !p.awake[i] { return (p.pos[i], p.rot[i]) }
+    let t = 1.0 - p.ahead * RATE
+    (p.prev_pos[i].lerp(p.pos[i], t), p.prev_rot[i].nlerp(p.rot[i], t))
+}
+
+/// Whether two bodies hang together.
+fn linked(p: Physics, a: u64, b: u64) -> bool {
+    if a >= p.links.bonds.len() || b >= p.links.bonds.len() || p.links.bonds[a] == 0 || p.links.bonds[b] == 0 { return false }
+    let x = a.to_u32()
+    let y = b.to_u32()
+    for l in p.links.links { if l.live && ((l.a == x && l.b == y) || (l.a == y && l.b == x)) { return true } }
+    false
+}
+
+/// Takes away everything attached to a body that is going.
+fn cut_loose(mut p: Physics, slot: u32) {
+    for i in 0..p.links.links.len() {
+        let l = p.links.links[i]
+        if l.live && (l.a == slot || l.b == slot) { p.unlink(LinkId { slot: i.to_u32(), gen: l.gen }) }
+    }
+    for i in 0..p.wheels.wheels.len() {
+        if !p.wheels.wheels[i].live { continue }
+        if p.wheels.wheels[i].under == slot { p.wheels.wheels[i].under = NO_SLOT }
+        if p.wheels.wheels[i].slot == slot { p.remove_wheel(WheelId { slot: i.to_u32(), gen: p.wheels.wheels[i].gen }) }
+    }
+    for i in 0..p.airs.len() {
+        if p.airs[i].live && p.airs[i].slot == slot { p.remove_air(AirId { slot: i.to_u32(), gen: p.airs[i].gen }) }
+    }
+}
+
+// ── Solving ────────────────────────────────────────────────────────────────────────────────────
+
+/// The rotation of a rotation vector of up to a radian or so.
+@inline
+fn small_turn(by: math.Vec3) -> math.Quat {
+    let a2 = by.length_sq()
+    let s = 0.5 - a2 * (1.0 / 48.0) + a2 * a2 * (1.0 / 3840.0)
+    math.Quat { x: by.x * s, y: by.y * s, z: by.z * s, w: 1.0 - a2 * 0.125 + a2 * a2 * (1.0 / 384.0) }
+}
+
+/// Turns a vector by a quaternion of unit length.
+@inline
+fn swing(q: math.Quat, v: math.Vec3) -> math.Vec3 {
+    let u = math.Vec3 { x: q.x, y: q.y, z: q.z }
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+
+@inline
+priv fn columns(m: math.Mat3, v: math.Vec3) -> math.Vec3 { out_of(m, v) }
+
+/// What an impulse at the end of an arm does to the speed there: `[r]x^T * I * [r]x`.
+priv fn arm_give(i: math.Mat3, r: math.Vec3) -> math.Mat3 {
+    // Columns are -r x I (r x e), one for each axis e.
+    let x = columns(i, math.Vec3 { x: 0.0, y: r.z, z: -r.y }).cross(r)
+    let y = columns(i, math.Vec3 { x: -r.z, y: 0.0, z: r.x }).cross(r)
+    let z = columns(i, math.Vec3 { x: r.y, y: -r.x, z: 0.0 }).cross(r)
+    math.Mat3 { x_axis: x, y_axis: y, z_axis: z }
+}
+
+@inline
+priv fn both(a: math.Mat3, b: math.Mat3) -> math.Mat3 {
+    math.Mat3 { x_axis: a.x_axis.add(b.x_axis), y_axis: a.y_axis.add(b.y_axis), z_axis: a.z_axis.add(b.z_axis) }
+}
+
+/// The inverse of a symmetric matrix. Zero if there is none.
+priv fn inverse(m: math.Mat3) -> math.Mat3 {
+    let a = m.y_axis.cross(m.z_axis)
+    let b = m.z_axis.cross(m.x_axis)
+    let c = m.x_axis.cross(m.y_axis)
+    let det = m.x_axis.dot(a)
+    if det.abs() < 1.0e-30 { return math.Mat3.ZERO }
+    let k = 1.0 / det
+    // Rows of the inverse, which for a symmetric matrix are its columns too.
+    math.Mat3 { x_axis: a.scale(k), y_axis: b.scale(k), z_axis: c.scale(k) }
+}
+
+/// The inverse seen by an impulse kept square to `n`: `v` with no part along `n` comes back the same way.
+priv fn inverse_across(m: math.Mat3, y: math.Vec3, z: math.Vec3) -> math.Mat3 {
+    let my = columns(m, y)
+    let mz = columns(m, z)
+    let a = y.dot(my)
+    let b = y.dot(mz)
+    let d = z.dot(mz)
+    let det = a * d - b * b
+    if det.abs() < 1.0e-30 { return math.Mat3.ZERO }
+    let k = 1.0 / det
+    let yy = d * k
+    let yz = -b * k
+    let zz = a * k
+    let u = y.scale(yy).add(z.scale(yz))
+    let v = y.scale(yz).add(z.scale(zz))
+    math.Mat3 {
+        x_axis: u.scale(y.x).add(v.scale(z.x))
+        y_axis: u.scale(y.y).add(v.scale(z.y))
+        z_axis: u.scale(y.z).add(v.scale(z.z))
+    }
+}
+
+/// Lists the links that have a moving body.
+fn prepare_links(mut p: Physics, sub: f32) {
+    p.links.ties.clear()
+    for i in 0..p.links.links.len() {
+        let l = p.links.links[i]
+        if !l.live { continue }
+        let sa = l.a.to_u64()
+        let sb = l.b.to_u64()
+        let a = p.solver.index[sa].to_u64()
+        let b = p.solver.index[sb].to_u64()
+        let inv_a = p.solver.gears[a].inv_mass
+        let inv_b = p.solver.gears[b].inv_mass
+        if inv_a + inv_b == 0.0 { continue }
+        let arm_a = out_of(p.basis[sa], l.on_a)
+        let arm_b = out_of(p.basis[sb], l.on_b)
+        let want: f32 = 0.0
+        let most_force = l.friction
+        let goal = false
+        let goal_at: f32 = 0.0
+        let goal_speed: f32 = 0.0
+        match l.drive {
+            .Off => {}
+            .Speed { speed, force } => { want = speed; most_force = std.f32.max(force, l.friction) }
+            .Goal { at, speed, force } => {
+                goal = true
+                goal_at = std.f32.max(l.low, std.f32.min(at, l.high))
+                goal_speed = speed
+                most_force = std.f32.max(force, l.friction)
+            }
+        }
+        p.links.ties.push(Tie {
+            a, b, bond: i, kind: l.kind, inv_a, inv_b, arm_a, arm_b
+            turn_a: p.rot[sa].mul(l.turn_a), turn_b: p.rot[sb].mul(l.turn_b)
+            gap: p.pos[sb].sub(p.pos[sa]).add(arm_b).sub(arm_a), angle: l.now
+            low: l.low, high: l.high, spring: l.spring, damping: l.damping, rest: l.rest, want, most_force
+            goal, goal_at, goal_speed
+            hold: l.hold, wring: l.wring, sprung: l.sprung, driven: l.driven, least: l.least, most: l.most
+        })
+    }
+}
+
+/// Where the ends and the axes are now, and how hard they are to move.
+priv fn follow(mut t: Tie, ma: Mover, mb: Mover, ga: Gear, gb: Gear) {
+    let qa = small_turn(lower(ma.turn))
+    let qb = small_turn(lower(mb.turn))
+    let ra = swing(qa, t.arm_a)
+    let rb = swing(qb, t.arm_b)
+    let sep = t.gap.add(lower(mb.move_by - ma.move_by)).add(rb.sub(t.arm_b)).sub(ra.sub(t.arm_a))
+    let fa = qa.mul(t.turn_a)
+    let fb = qb.mul(t.turn_b)
+    t.x = swing(fa, math.Vec3.X)
+    t.sep = sep
+    if t.kind == .Rope {
+        let len = sep.length()
+        t.x = if len > 1.0e-5 { sep.scale(1.0 / len) } else { math.Vec3.Y }
+        t.at = len
+        t.ra = ra
+        t.rb = rb
+        t.along = push_give(t, ga, gb)
+        return
+    }
+    t.y = swing(fa, math.Vec3.Y)
+    t.z = swing(fa, math.Vec3.Z)
+    let spin = both(ga.inv_inertia, gb.inv_inertia)
+    if t.kind == .Slider {
+        // The place on A that B slides over moves with A.
+        t.ra = ra.add(sep)
+        t.rb = rb
+        t.at = sep.dot(t.x)
+        t.along = push_give(t, ga, gb)
+    } else {
+        t.ra = ra
+        t.rb = rb
+    }
+    let k = both(arm_give(ga.inv_inertia, t.ra), arm_give(gb.inv_inertia, t.rb))
+    let m = t.inv_a + t.inv_b
+    k.x_axis.x += m
+    k.y_axis.y += m
+    k.z_axis.z += m
+    t.point = if t.kind == .Slider { inverse_across(k, t.y, t.z) } else { inverse(k) }
+
+    // From A's frame to B's, the short way.
+    let q = fb.mul(fa.conjugate())
+    if q.w < 0.0 { q = q.neg() }
+    if t.kind == .Hinge {
+        t.lean = t.x.cross(swing(fb, math.Vec3.X))
+        t.spin = inverse_across(spin, t.y, t.z)
+        let r = fa.conjugate().mul(fb)
+        let angle = 2.0 * std.f32.atan2(r.x, r.w)
+        // Counts on through whole turns.
+        let turns = (t.angle - angle) / std.f32.TAU
+        t.at = angle + (turns + (if turns < 0.0 { -0.5 } else { 0.5 })).trunc() * std.f32.TAU
+        t.angle = t.at
+        let g = t.x.dot(columns(spin, t.x))
+        t.along = if g > 0.0 { 1.0 / g } else { 0.0 }
+    } else {
+        t.lean = math.Vec3 { x: q.x, y: q.y, z: q.z }.scale(2.0)
+        t.spin = inverse(spin)
+        if t.kind == .Ball {
+            // How far the axis leans, and about what.
+            let to = swing(fb, math.Vec3.X)
+            let about = t.x.cross(to)
+            let s = about.length()
+            t.at = std.f32.atan2(s, t.x.dot(to))
+            t.y = if s > 1.0e-4 { about.scale(1.0 / s) } else { t.y }
+            let g = t.y.dot(columns(spin, t.y))
+            t.along = if g > 0.0 { 1.0 / g } else { 0.0 }
+        }
+    }
+}
+
+/// The inverse of what an impulse along `x` between the two ends does.
+priv fn push_give(t: Tie, ga: Gear, gb: Gear) -> f32 {
+    let xa = t.ra.cross(t.x)
+    let xb = t.rb.cross(t.x)
+    let g = t.inv_a + t.inv_b + xa.dot(columns(ga.inv_inertia, xa)) + xb.dot(columns(gb.inv_inertia, xb))
+    if g > 0.0 { 1.0 / g } else { 0.0 }
+}
+
+/// Speeds of two bodies while a link works on them.
+@derive(Copy)
+priv struct Pair { va: math.Vec3, wa: math.Vec3, vb: math.Vec3, wb: math.Vec3 }
+
+@inline
+priv fn push(mut s: Pair, t: Tie, ga: Gear, gb: Gear, j: math.Vec3) {
+    s.va = s.va.sub(j.scale(t.inv_a))
+    s.vb = s.vb.add(j.scale(t.inv_b))
+    s.wa = s.wa.sub(columns(ga.inv_inertia, t.ra.cross(j)))
+    s.wb = s.wb.add(columns(gb.inv_inertia, t.rb.cross(j)))
+}
+
+@inline
+priv fn wring(mut s: Pair, ga: Gear, gb: Gear, j: math.Vec3) {
+    s.wa = s.wa.sub(columns(ga.inv_inertia, j))
+    s.wb = s.wb.add(columns(gb.inv_inertia, j))
+}
+
+@inline
+priv fn speeds(m: [Mover], t: Tie) -> Pair {
+    Pair { va: lower(m[t.a].v), wa: lower(m[t.a].w), vb: lower(m[t.b].v), wb: lower(m[t.b].w) }
+}
+@inline
+priv fn put_speeds(mut m: [Mover], t: Tie, s: Pair) {
+    if t.a != 0 { m[t.a].v = lift(s.va); m[t.a].w = lift(s.wa) }
+    if t.b != 0 { m[t.b].v = lift(s.vb); m[t.b].w = lift(s.wb) }
+}
+
+/// Finds where every link is, and applies the impulses of the last substep again.
+fn warm_links(mut ties: [Tie], mut movers: [Mover], gears: [Gear]) {
+    for t in mut ties {
+        follow(mut t, movers[t.a], movers[t.b], gears[t.a], gears[t.b])
+        let s = speeds(movers, t)
+        let axial = t.sprung + t.driven + t.least - t.most
+        if t.kind == .Rope {
+            push(mut s, t, gears[t.a], gears[t.b], t.x.scale(axial))
+        } else if t.kind == .Slider {
+            push(mut s, t, gears[t.a], gears[t.b], t.hold.add(t.x.scale(axial)))
+            wring(mut s, gears[t.a], gears[t.b], t.wring)
+        } else {
+            push(mut s, t, gears[t.a], gears[t.b], t.hold)
+            let about = if t.kind == .Ball { t.y.scale(-t.most) } else { t.x.scale(axial) }
+            wring(mut s, gears[t.a], gears[t.b], t.wring.add(about))
+        }
+        put_speeds(mut movers, t, s)
+    }
+}
+
+/// Stiffness of a joint: a heavily damped spring at a quarter of the substep rate.
+priv fn firm(sub: f32) -> Soft { softness(0.25 / sub, 4.0, sub) }
+
+fn softness(hz: f32, zeta: f32, sub: f32) -> Soft {
+    let omega = 2.0 * std.f32.PI * hz
+    let a1 = 2.0 * zeta + sub * omega
+    let a2 = sub * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { rate: omega / a1, firm: a2 * a3, slack: a3 }
+}
+
+const RIGID: Soft = Soft { rate: 0.0, firm: 1.0, slack: 0.0 }
+
+/// One pass over the links. `spring` also corrects drift, and goes the other way along a chain.
+fn relax_links(mut ties: [Tie], mut movers: [Mover], gears: [Gear], sub: f32, spring: bool) {
+    let n = ties.len()
+    let stiff = firm(sub)
+    for i in 0..n {
+        let k = if spring { i } else { n - 1 - i }
+        if !spring { follow(mut ties[k], movers[ties[k].a], movers[ties[k].b], gears[ties[k].a], gears[ties[k].b]) }
+        relax_one(mut ties[k], mut movers, gears, sub, spring, if spring { stiff } else { RIGID })
+    }
+}
+
+/// How fast the link opens along its free way.
+@inline
+priv fn pace(t: Tie, s: Pair) -> f32 {
+    if t.kind == .Hinge { return s.wb.sub(s.wa).dot(t.x) }
+    s.vb.add(s.wb.cross(t.rb)).sub(s.va).sub(s.wa.cross(t.ra)).dot(t.x)
+}
+
+@inline
+priv fn axial(mut s: Pair, t: Tie, ga: Gear, gb: Gear, j: f32) {
+    if t.kind == .Hinge { wring(mut s, ga, gb, t.x.scale(j)) } else { push(mut s, t, ga, gb, t.x.scale(j)) }
+}
+
+priv fn relax_one(mut t: Tie, mut movers: [Mover], gears: [Gear], sub: f32, spring: bool, k: Soft) {
+    let ga = gears[t.a]
+    let gb = gears[t.b]
+    let s = speeds(movers, t)
+
+    // What moves it comes first, what holds it together has the last word.
+    if t.kind == .Ball {
+        relax_ball(mut t, mut s, ga, gb, sub, spring, k)
+    } else if t.kind != .Fixed {
+        if t.spring > 0.0 {
+            let f = softness(t.spring, t.damping, sub)
+            let next = t.sprung - t.along * f.firm * (pace(t, s) + f.rate * (t.at - t.rest)) - f.slack * t.sprung
+            axial(mut s, t, ga, gb, next - t.sprung)
+            t.sprung = next
+        }
+        if t.most_force > 0.0 {
+            let want = t.want
+            if t.goal {
+                let way = t.goal_at - t.at
+                want = std.f32.max(-t.goal_speed, std.f32.min(way * 12.0, t.goal_speed))
+            }
+            let most = t.most_force * sub
+            let next = std.f32.max(-most, std.f32.min(t.driven + t.along * (want - pace(t, s)), most))
+            axial(mut s, t, ga, gb, next - t.driven)
+            t.driven = next
+        }
+        if t.low > std.f32.NEG_INFINITY {
+            let c = t.at - t.low
+            let (bias, f) = stop_at(c, sub, spring, k)
+            let next = std.f32.max(t.least - t.along * f.firm * (pace(t, s) + bias) - f.slack * t.least, 0.0)
+            axial(mut s, t, ga, gb, next - t.least)
+            t.least = next
+        }
+        if t.high < std.f32.INFINITY {
+            let c = t.high - t.at
+            let (bias, f) = stop_at(c, sub, spring, k)
+            let next = std.f32.max(t.most - t.along * f.firm * (bias - pace(t, s)) - f.slack * t.most, 0.0)
+            axial(mut s, t, ga, gb, t.most - next)
+            t.most = next
+        }
+    }
+    if t.kind != .Rope {
+        if t.kind != .Ball {
+            let spin = s.wb.sub(s.wa)
+            let bad = spin.add(t.lean.scale(k.rate))
+            if t.kind == .Hinge {
+                bad = bad.sub(t.x.scale(bad.dot(t.x)))
+                t.wring = t.wring.sub(t.x.scale(t.wring.dot(t.x)))
+            }
+            let d = columns(t.spin, bad).scale(-k.firm).sub(t.wring.scale(k.slack))
+            t.wring = t.wring.add(d)
+            wring(mut s, ga, gb, d)
+        }
+        let flow = s.vb.add(s.wb.cross(t.rb)).sub(s.va).sub(s.wa.cross(t.ra))
+        let bad = flow.add(t.sep.scale(k.rate))
+        if t.kind == .Slider {
+            bad = bad.sub(t.x.scale(bad.dot(t.x)))
+            t.hold = t.hold.sub(t.x.scale(t.hold.dot(t.x)))
+        }
+        let d = columns(t.point, bad).scale(-k.firm).sub(t.hold.scale(k.slack))
+        t.hold = t.hold.add(d)
+        push(mut s, t, ga, gb, d)
+    }
+    if !spring {
+        let pull = if t.kind == .Slider || t.kind == .Rope { (t.least - t.most + t.sprung).abs() } else { 0.0 }
+        t.total += t.hold.length() + pull
+    }
+    put_speeds(mut movers, t, s)
+}
+
+/// Speed to allow, or to correct with, at a limit `c` away.
+@inline
+priv fn stop_at(c: f32, sub: f32, spring: bool, k: Soft) -> (f32, Soft) {
+    if c > 0.0 { return (c / sub, RIGID) }
+    if spring { return (std.f32.max(k.rate * c, -PUSH_OUT), k) }
+    (0.0, RIGID)
+}
+
+/// A ball turns freely, but a spring may pull it back to its pose, friction slow it, and a limit stop
+/// its axis leaning too far.
+priv fn relax_ball(mut t: Tie, mut s: Pair, ga: Gear, gb: Gear, sub: f32, spring: bool, k: Soft) {
+    let most = t.most_force * sub
+    if t.spring > 0.0 || most > 0.0 {
+        let f = if t.spring > 0.0 { softness(t.spring, t.damping, sub) } else { RIGID }
+        let bad = s.wb.sub(s.wa).add(t.lean.scale(f.rate))
+        let next = t.wring.add(columns(t.spin, bad).scale(-f.firm)).sub(t.wring.scale(f.slack))
+        // A spring with a most is a muscle: it gives when it is overcome.
+        if most > 0.0 {
+            let l = next.length()
+            if l > most { next = next.scale(most / l) }
+        }
+        wring(mut s, ga, gb, next.sub(t.wring))
+        t.wring = next
+    }
+    if t.high < std.f32.INFINITY {
+        let (bias, f) = stop_at(t.high - t.at, sub, spring, k)
+        let speed = s.wb.sub(s.wa).dot(t.y)
+        let next = std.f32.max(t.most - t.along * f.firm * (bias - speed) - f.slack * t.most, 0.0)
+        wring(mut s, ga, gb, t.y.scale(t.most - next))
+        t.most = next
+    }
+}
+
+/// Keeps the impulses for the next step, and finds which links were pulled too hard.
+fn save_links(mut p: Physics) {
+    let subs = std.num.max(p.substeps, 1)
+    let share = RATE
+    for i in 0..p.links.ties.len() {
+        let b = p.links.ties[i].bond
+        let s = speeds(p.solver.movers, p.links.ties[i])
+        p.links.links[b].hold = p.links.ties[i].hold
+        p.links.links[b].wring = p.links.ties[i].wring
+        p.links.links[b].sprung = p.links.ties[i].sprung
+        p.links.links[b].driven = p.links.ties[i].driven
+        p.links.links[b].least = p.links.ties[i].least
+        p.links.links[b].most = p.links.ties[i].most
+        p.links.links[b].now = p.links.ties[i].at
+        p.links.links[b].speed = pace(p.links.ties[i], s)
+        p.links.links[b].load = p.links.ties[i].total * share
+        let strength = p.links.links[b].strength
+        if strength > 0.0 && p.links.links[b].load > strength {
+            p.links.snapped.push(LinkId { slot: b.to_u32(), gen: p.links.links[b].gen })
+        }
+    }
+}
+
+/// Lets go of the links that gave way.
+fn snap(mut p: Physics) {
+    for i in 0..p.links.snapped.len() {
+        let id = p.links.snapped[i]
+        p.unlink(id)
+        p.links.broken.push(id)
+    }
+    p.links.snapped.clear()
+}

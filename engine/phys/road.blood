@@ -1,0 +1,230 @@
+/// Roads. A road is a line of stations with a cross-section between them, and wheels stand on that exact
+/// surface: no seams to trip over, a kerb that rattles, and grass and gravel that hold less than tarmac.
+/// Bodies don't feel it. Give a raised road boxes under its surface, for whatever lands on its side.
+namespace bxr.phys
+
+pub const ON_GROUND: u32 = 0
+pub const ON_TARMAC: u32 = 1
+pub const ON_KERB: u32 = 2
+pub const ON_GRASS: u32 = 3
+pub const ON_GRAVEL: u32 = 4
+
+/// The road at one place along it.
+@derive(Copy)
+pub struct Station {
+    pub pos: math.Vec3
+    pub ahead: math.Vec3
+    /// Across the surface to the right, and out of it.
+    pub right: math.Vec3
+    pub up: math.Vec3
+    /// Metres from the start, half the width of the tarmac, and how far each kerb reaches beyond it.
+    pub at: f32
+    pub half: f32
+    pub kerbs: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    /// What lies beside it on the left and right, and how wide that is. No width is an edge to fall off.
+    pub beside: [u32; 2] = [ON_GRASS, ON_GRASS]
+    pub verge: f32 = 0.0
+    /// One over the radius of the bend, positive to the left.
+    pub bend: f32 = 0.0
+    /// Metres a second a good driver does here.
+    pub pace: f32 = 60.0
+}
+
+pub struct Road {
+    pub stations: Vec<Station> = []
+    /// Its end leads to its start.
+    pub closed: bool = true
+    pub length: f32 = 0.0
+}
+
+/// A place on a road.
+@derive(Copy)
+pub struct Spot {
+    /// The station before it, and the share of the way to the next.
+    pub station: u32
+    pub share: f32
+    /// Metres along the road, and to the right of its middle.
+    pub along: f32
+    pub aside: f32
+    /// Metres the point is above the surface there.
+    pub above: f32
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    pub surface: u32
+}
+
+/// Share of a tyre's grip that a surface leaves.
+pub fn surface_grip(s: u32) -> f32 { match s { 2 => 0.92, 3 => 0.52, 4 => 0.42, _ => 1.0 } }
+/// What it takes to roll through it, as a share of the weight.
+pub fn surface_drag(s: u32) -> f32 { match s { 3 => 0.06, 4 => 0.26, _ => 0.0 } }
+
+const NOWHERE_ON_IT: u32 = 0xffff_ffff
+/// Metres from one tooth of a kerb to the next, and how high they are.
+const TOOTH: f32 = 0.55
+const TOOTH_HIGH: f32 = 0.028
+
+priv fn Road.next(r: Road, i: u64) -> u64 { if i + 1 < r.stations.len() { i + 1 } else if r.closed { 0 } else { i } }
+
+/// Whether a point lies between station `i` and the next, and where.
+priv fn Road.between(r: Road, i: u64, p: math.Vec3) -> Option<Spot> {
+    let a = r.stations[i]
+    let k = r.next(i)
+    if k == i { return .None }
+    let b = r.stations[k]
+    let da = p.sub(a.pos).dot(a.ahead)
+    let db = p.sub(b.pos).dot(b.ahead)
+    if da < 0.0 || db >= 0.0 { return .None }
+    let t = da / (da - db)
+    let mid = a.pos.lerp(b.pos, t)
+    let up = a.up.lerp(b.up, t).normalize_or_zero()
+    let right = a.right.lerp(b.right, t).normalize_or_zero()
+    let off = p.sub(mid)
+    let s = off.dot(right)
+    let half = a.half + (b.half - a.half) * t
+    let out = s.abs() - half
+    let kerb = if s > 0.0 { a.kerbs.y + (b.kerbs.y - a.kerbs.y) * t } else { a.kerbs.x + (b.kerbs.x - a.kerbs.x) * t }
+    if out > kerb + a.verge { return .None }
+    let to = if k == 0 { r.length } else { b.at }
+    let along = a.at + (to - a.at) * t
+    let surface = ON_TARMAC
+    let rise: f32 = 0.0
+    if out > kerb {
+        surface = if s > 0.0 { a.beside[1] } else { a.beside[0] }
+        if surface == ON_GRAVEL { rise = 0.012 * std.f32.sin(along * 7.0 + s * 5.0) * std.f32.sin(along * 3.1) }
+    } else if out > 0.0 {
+        surface = ON_KERB
+        let tooth = along / TOOTH
+        rise = TOOTH_HIGH * (0.5 + 0.5 * std.f32.sin(tooth * std.f32.TAU))
+    }
+    let point = mid.add(right.scale(s)).add(math.Vec3.Y.scale(rise))
+    if out > kerb {
+        // The verge comes down to the ground beside a road that stands above it or leans.
+        let way = right.scale(if s > 0.0 { 1.0 } else { -1.0 })
+        let edge = mid.add(way.scale(half + kerb))
+        let flat = math.Vec3.new(way.x, 0.0, way.z).normalize_or_zero()
+        let u = (out - kerb) / a.verge
+        point = edge.add(flat.scale(out - kerb))
+        point.y = edge.y * (1.0 - u) + 0.015 * u + rise
+        up = flat.scale(edge.y).add(math.Vec3.Y.scale(a.verge)).normalize_or_zero()
+    }
+    .Some(Spot { station: i.to_u32(), share: t, along, aside: s, above: p.sub(point).dot(up), point, normal: up, surface })
+}
+
+/// Where on the road a point is, or none when it is off to the side, far above or below it. `near` is the
+/// station it was at last, which makes finding it again quick; without one every station is looked at.
+pub fn Road.find(r: Road, p: math.Vec3, near: u32 = 0xffff_ffff) -> Option<Spot> {
+    let n = r.stations.len()
+    if n < 2 { return .None }
+    if near.to_u64() < n {
+        let i = near.to_u64()
+        for _ in 0..6u64 {
+            if r.between(i, p) is .Some(s) { return if s.above > -1.6 && s.above < 4.0 { .Some(s) } else { .None } }
+            let a = r.stations[i]
+            if p.sub(a.pos).dot(a.ahead) < 0.0 { i = if i == 0 { n - 1 } else { i - 1 } } else { i = r.next(i) }
+        }
+        return .None
+    }
+    let best = NOWHERE_ON_IT
+    let least: f32 = 1.0e9
+    let found: Option<Spot> = .None
+    for i in 0..n {
+        let q = r.stations[i].pos
+        let dx = q.x - p.x
+        let dy = (q.y - p.y) * 2.0
+        let dz = q.z - p.z
+        let d = dx * dx + dy * dy + dz * dz
+        if d < least { least = d; best = i.to_u32() }
+    }
+    // The nearest station is at one end or the other of the stretch it is on.
+    for k in 0..3u64 {
+        let i = (best.to_u64() + n + k - 1) % n
+        if r.between(i, p) is .Some(s) { if s.above > -1.6 && s.above < 4.0 { found = .Some(s); break } }
+    }
+    found
+}
+
+/// The station nearest to a point that may be far from the road.
+pub fn Road.nearest(r: Road, p: math.Vec3) -> u32 {
+    let best: u32 = 0
+    let least: f32 = 1.0e12
+    for i in 0..r.stations.len() { let d = r.stations[i].pos.distance_sq(p); if d < least { least = d; best = i.to_u32() } }
+    best
+}
+
+/// The middle of the road so many metres along it, with its frame.
+pub fn Road.at(r: Road, along: f32) -> Station {
+    let n = r.stations.len()
+    let d = if r.closed { std.f32.rem_euclid(along, std.f32.max(r.length, 0.1)) } else { std.f32.clamp(along, 0.0, r.length) }
+    // Stations lie evenly enough to guess, and then to step.
+    let i = std.num.min((d / std.f32.max(r.length, 0.1) * n.to_f32()).to_u64(), n - 1)
+    while i > 0 && r.stations[i].at > d { i -= 1 }
+    while i + 1 < n && r.stations[i + 1].at <= d { i += 1 }
+    let a = r.stations[i]
+    let k = r.next(i)
+    let b = r.stations[k]
+    let to = if k == 0 { r.length } else { b.at }
+    let t = std.f32.clamp((d - a.at) / std.f32.max(to - a.at, 0.001), 0.0, 1.0)
+    let out = a
+    out.pos = a.pos.lerp(b.pos, t)
+    out.ahead = a.ahead.lerp(b.ahead, t).normalize_or_zero()
+    out.right = a.right.lerp(b.right, t).normalize_or_zero()
+    out.up = a.up.lerp(b.up, t).normalize_or_zero()
+    out.bend = a.bend + (b.bend - a.bend) * t
+    out.pace = a.pace + (b.pace - a.pace) * t
+    out.at = d
+    out
+}
+
+/// Works out the pace: as fast through each bend as `hold` metres a second squared of grip allow, and slow
+/// enough before it to brake at `stop`.
+pub fn Road.set_pace(mut r: Road, hold: f32, stop: f32, top: f32) {
+    let n = r.stations.len()
+    for i in 0..n {
+        let k = r.stations[i].bend.abs()
+        // Banking carries part of it.
+        let lean = std.f32.clamp(-r.stations[i].right.y * (if r.stations[i].bend > 0.0 { -1.0 } else { 1.0 }), -0.5, 0.5)
+        r.stations[i].pace = std.f32.min(std.f32.sqrt((hold + 9.81 * lean) / std.f32.max(k, 0.0002)), top)
+    }
+    // Twice round backwards, so that the last bend is felt across the line.
+    for turn in 0..n * 2 {
+        let i = n - 1 - turn % n
+        let k = r.next(i)
+        if k == i { continue }
+        let d = std.f32.max((if k == 0 { r.length } else { r.stations[k].at }) - r.stations[i].at, 0.01)
+        let v = r.stations[k].pace
+        r.stations[i].pace = std.f32.min(r.stations[i].pace, std.f32.sqrt(v * v + 2.0 * stop * d))
+    }
+}
+
+/// Lays a road for wheels to stand on, and returns its number.
+pub fn Physics.lay_road(mut p: Physics, move r: Road) -> u64 {
+    if p.road_body is .None { p.road_body = .Some(p.add(Body { shape: .Sphere { radius: 0.1 }, kind: .Static, pos: math.Vec3.new(0.0, -900.0, 0.0) })) }
+    p.roads.push(move r)
+    for i in 0..p.wheels.wheels.len() { p.wheels.wheels[i].station = NOWHERE_ON_IT }
+    p.roads.len() - 1
+}
+
+pub fn Physics.lift_roads(mut p: Physics) {
+    p.roads.clear()
+    for i in 0..p.wheels.wheels.len() { p.wheels.wheels[i].station = NOWHERE_ON_IT; p.wheels.wheels[i].state.surface = ON_GROUND }
+}
+
+/// The road under a hub, looked for near where that wheel was last.
+fn road_under(mut p: Physics, wheel: u64, hub: math.Vec3) -> Option<Spot> {
+    if p.roads.is_empty() { return .None }
+    let last = p.wheels.wheels[wheel].station
+    let which = p.wheels.wheels[wheel].road.to_u64()
+    if last != NOWHERE_ON_IT && which < p.roads.len() {
+        if p.roads[which].find(hub, last) is .Some(s) { p.wheels.wheels[wheel].station = s.station; return .Some(s) }
+        p.wheels.wheels[wheel].station = NOWHERE_ON_IT
+    } else if (p.wheels.turn + wheel.to_u32()) % 5 != 0 { return .None }
+    // Out in the open it is enough to look now and then.
+    for k in 0..p.roads.len() {
+        if p.roads[k].find(hub) is .Some(s) {
+            p.wheels.wheels[wheel].station = s.station
+            p.wheels.wheels[wheel].road = k.to_u32()
+            return .Some(s)
+        }
+    }
+    .None
+}

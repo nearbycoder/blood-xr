@@ -1,0 +1,254 @@
+/// Sitting in what was built. The person's room is carried along with the seat, level and facing the
+/// way it faces, and their head stays free in it.
+namespace playground
+
+/// From where a rider sees it.
+@derive(Copy, Eq)
+pub enum Look { Seat, Behind }
+
+pub struct Ride {
+    /// The thing that is ridden, and which of its seats.
+    pub thing: Option<u32> = .None
+    pub seat: u64 = 0
+    pub look: Look = Look.Seat
+    /// Waiting for the dark, to sit down in this one.
+    next: Option<u32> = .None
+    /// Where the head was in its room when they sat down, and which way it faced.
+    home: math.Vec3 = math.Vec3.ZERO
+    turned: f32 = 0.0
+    yaw: f32 = 0.0
+    /// The camera behind it.
+    eye: math.Vec3 = math.Vec3.ZERO
+    fresh: bool = false
+    /// Where a closed hand took hold, in the room, for each hand that has.
+    holds: [Option<bxr.input.Pose>; 2] = [.None, .None]
+    /// How far the edges of the view close in, from 0 to 1, and the setting that scales it.
+    pub narrow: f32 = 0.0
+    pub calm: f32 = 1.0
+    /// Metres above the ground, falling with a parachute.
+    pub falling: bool = false
+    fall: f32 = 0.0
+    fell: f32 = 0.0
+    /// Seconds since they sat down.
+    pub since: f32 = 0.0
+}
+
+/// Reads sticks, triggers, closed hands or keys as the controls of a thing.
+fn Ride.read(mut r: Ride, t: bxr.input.Tracker, f: bxr.input.Frame, drive: bxr.craft.Drive) -> bxr.craft.Controls {
+    let c = bxr.craft.Controls {}
+    let ground = drive == .Car || drive == .Bike || drive == .Tank || drive == .Hover || drive == .Boat || drive == .Walk
+    let flies = drive == .Helicopter || drive == .Fly
+    if f.mode == bxr.abi.MODE_FLAT {
+        let s = t.hands[bxr.input.LEFT].stick
+        let up = (if (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 { 1.0 } else { 0.0 }) - (if (f.desktop.keys & bxr.abi.KEY_SHIFT) != 0 { 1.0 } else { 0.0 })
+        if flies { c.left = math.Vec2.new(s.x, up); c.right = math.Vec2.new(0.0, -s.y) }
+        else { c.left = math.Vec2.new(s.x, -s.y) }
+        if ground { c.brake = std.f32.max(up, 0.0) } else if !flies { c.triggers.x = std.f32.max(-up, 0.0) }
+        let press = if t.hands[bxr.input.RIGHT].select.held { 1.0 } else { 0.0 }
+        if ground && drive != .Tank && drive != .Hover && drive != .Walk || drive == .Plane { c.a = press } else { c.triggers.y = press }
+        return c
+    }
+    let hands = [false, false]
+    for h in 0..2u64 {
+        let s = t.hands[h]
+        if !s.live { r.holds[h] = .None; continue }
+        let stick = math.Vec2.new(s.stick.x, -s.stick.y)
+        let trigger = s.select.value
+        if s.source == .Hand {
+            hands[h] = true
+            // Three fingers round the stick and the index on its trigger.
+            trigger = if s.shape.grasp > 0.5 { std.f32.clamp((s.shape.curl[1] - 0.45) * 3.0, 0.0, 1.0) } else { 0.0 }
+        }
+        let grips = if s.source == .Hand { s.shape.grasp > 0.55 } else { s.grab.held }
+        let here = f.rig.to_room(s.grip)
+        if grips {
+            if r.holds[h] is .None { r.holds[h] = .Some(here) }
+        } else { r.holds[h] = .None }
+        if h == 0 { c.left = stick; c.triggers.x = trigger; c.grips.x = s.grab.value } else { c.right = stick; c.triggers.y = trigger; c.grips.y = s.grab.value }
+        let b = f.hands[h].buttons
+        if h == 1 { c.a = if (b & bxr.abi.BTN_PRIMARY) != 0 { 1.0 } else { 0.0 } } else { c.x = if (b & bxr.abi.BTN_PRIMARY) != 0 { 1.0 } else { 0.0 } }
+    }
+    if ground { c.brake = c.a }
+    r.held_controls(mut c, t, f, drive, hands)
+    c
+}
+
+/// Closed hands steer. One is a stick that stands where it closed. Two on a wheel turn it between them.
+priv fn Ride.held_controls(r: Ride, mut c: bxr.craft.Controls, t: bxr.input.Tracker, f: bxr.input.Frame, drive: bxr.craft.Drive, bare: [bool; 2]) {
+    let back = math.Quat.from_rotation_y(-r.turned)
+    let moved: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    let on: [bool; 2] = [false; 2]
+    for h in 0..2u64 {
+        let .Some(from) = r.holds[h] else { continue }
+        on[h] = true
+        moved[h] = back.mul_vec3(f.rig.to_room(t.hands[h].grip).pos.sub(from.pos))
+    }
+    if on[0] && on[1] && (drive == .Car || drive == .Bike || drive == .Boat) {
+        let .Some(a) = r.holds[0] else { return }
+        let .Some(b) = r.holds[1] else { return }
+        let was = back.mul_vec3(b.pos.sub(a.pos))
+        let now = was.add(moved[1]).sub(moved[0])
+        // A wheel turns like a clock's hand, handlebars like a door.
+        let turned = if drive == .Bike { std.f32.atan2(now.z, now.x) - std.f32.atan2(was.z, was.x) } else { std.f32.atan2(was.y, was.x) - std.f32.atan2(now.y, now.x) }
+        c.left.x = std.f32.clamp(bxr.input.wrap_angle(turned) / 0.9, -1.0, 1.0)
+        // Controllers have triggers for pedals. Bare hands push the wheel away to go, and pull it to brake.
+        if bare[0] || bare[1] {
+            let push = -(moved[0].z + moved[1].z) * 0.5
+            c.left.y = std.f32.clamp((push - (if push > 0.0 { 0.015 } else { -0.015 })) / 0.11, -1.0, 1.0)
+            if push.abs() < 0.015 { c.left.y = 0.0 }
+        }
+        return
+    }
+    for h in 0..2u64 {
+        // Someone with a controller has a real stick, and squeezes for other reasons.
+        if !on[h] || !bare[h] { continue }
+        let s = math.Vec2.new(lean(moved[h].x), lean(-moved[h].z))
+        // On a wheel or handlebars either hand will do alone.
+        if h == 0 || drive == .Car || drive == .Bike || drive == .Boat {
+            // A helicopter's left lever goes up and down.
+            if drive == .Helicopter || drive == .Fly { s.y = lean(moved[h].y) }
+            c.left = s
+        } else { c.right = s }
+    }
+}
+
+/// Centimetres that a hand moved, as a stick.
+priv fn lean(d: f32) -> f32 {
+    let k = std.f32.max(d.abs() - 0.012, 0.0) / 0.10
+    std.f32.min(k, 1.0) * (if d < 0.0 { -1.0 } else { 1.0 })
+}
+
+
+/// Asks to sit down in a thing. It happens in the dark, a moment later.
+pub fn Ride.board(mut r: Ride, thing: u32) { if r.thing != .Some(thing) { r.next = .Some(thing); r.falling = false } }
+
+pub fn Ride.riding(r: Ride) -> bool { r.thing.is_some() }
+
+/// Whether the ride has the person, so that nothing else may move them.
+pub fn Ride.busy(r: Ride) -> bool { r.thing.is_some() || r.next.is_some() || r.falling }
+
+/// Whether it asks for the view to go dark.
+fn Ride.wants_dark(r: Ride) -> bool { r.next.is_some() }
+
+/// Which way a thing faces over the ground. Pointing straight up or down it stays as it was.
+priv fn level_yaw(rot: math.Quat, before: f32) -> f32 {
+    let nose = rot.mul_vec3(math.Vec3.NEG_Z)
+    if nose.x * nose.x + nose.z * nose.z < 0.05 { return before }
+    let up = rot.mul_vec3(math.Vec3.Y)
+    // Upside down in a loop, forwards is still where the wheels roll.
+    let yaw = bxr.input.heading_of(nose)
+    if up.y < -0.2 && nose.y.abs() > 0.5 { before } else { yaw }
+}
+
+/// Sits down once the view is dark. True on the frame it happens.
+fn Ride.sit(mut r: Ride, mut y: bxr.craft.Yard, f: bxr.input.Frame, dark: f32) -> bool {
+    let .Some(id) = r.next else { return false }
+    let .Some(i) = y.find(id) else { r.next = .None; return false }
+    if dark < 0.99 { return false }
+    r.leave_seat(mut y)
+    r.next = .None
+    r.thing = .Some(id)
+    y.things[i].ridden = true
+    let head = f.rig.to_room(f.head)
+    r.home = head.pos
+    r.turned = bxr.input.heading(head)
+    // On a page the eyes look ahead whatever they looked down at; a head can't be moved for anyone.
+    r.fresh = true
+    r.since = 0.0
+    r.holds = [.None, .None]
+    r.yaw = level_yaw(y.things[i].rot, 0.0)
+    true
+}
+
+priv fn Ride.leave_seat(mut r: Ride, mut y: bxr.craft.Yard) {
+    if r.thing is .Some(id) { if y.find(id) is .Some(i) {
+        y.things[i].ridden = false
+        y.things[i].controls = bxr.craft.Controls {}
+    } }
+    r.thing = .None
+}
+
+/// Carries the person's room to where the seat is after this frame's step.
+fn Ride.carry(mut r: Ride, mut w: bxr.World, mut y: bxr.craft.Yard, f: bxr.input.Frame) {
+    let .Some(id) = r.thing else { return }
+    let .Some(i) = y.find(id) else { r.thing = .None; r.falling = true; r.fall = 0.0; r.fell = 0.0; return }
+    r.since += f.dt
+    let (at, rot) = y.eyes(i, r.seat)
+    let before = r.yaw
+    let yaw = level_yaw(rot, r.yaw)
+    // A spin is only felt as fast as a stomach takes it.
+    let turn = bxr.input.wrap_angle(yaw - r.yaw)
+    r.yaw = bxr.input.wrap_angle(r.yaw + (if r.fresh { turn } else { std.f32.clamp(turn, -4.0 * f.dt, 4.0 * f.dt) }))
+    let eye = at
+    if r.look == .Behind {
+        let t = y.things[i]
+        let mid = t.pos.add(t.rot.mul_vec3(t.middle))
+        let away = math.Quat.from_rotation_y(r.yaw).mul_vec3(math.Vec3.Z)
+        let want = mid.add(away.scale(t.reach * 1.7 + 2.0)).add(math.Vec3.Y.scale(t.reach * 0.38 + 0.6))
+        if want.y < 0.6 { want.y = 0.6 }
+        // It keeps up with the ride, and lags in the bends.
+        r.eye = if r.fresh || r.eye.distance(want) > 40.0 { want } else { r.eye.add(y.velocity(i).scale(f.dt)).lerp(want, 1.0 - std.f32.exp(-f.dt * 5.0)) }
+        eye = r.eye
+    }
+    let rig = bxr.input.Rig { yaw: bxr.input.wrap_angle(r.yaw - r.turned) }
+    rig.pos = eye.sub(rig.rot().mul_vec3(r.home))
+    w.rig = rig
+    let rate = bxr.input.wrap_angle(r.yaw - before).abs() / std.f32.max(f.dt, 0.001)
+    let rush = std.f32.clamp(rate * 0.55 + y.things[i].speed * 0.008 + y.things[i].slip * 0.03, 0.0, 0.85)
+    if y.things[i].speed < 0.6 && rate < 0.2 { rush = 0.0 }
+    r.narrow += (rush * r.calm - r.narrow) * (1.0 - std.f32.exp(-f.dt * 4.0))
+    r.fresh = false
+}
+
+/// Gets out: onto the feet beside it, or, high up, into the air under a parachute.
+pub fn Ride.leave(mut r: Ride, mut w: bxr.World, mut y: bxr.craft.Yard, head: bxr.input.Pose) {
+    r.next = .None
+    let .Some(id) = r.thing else { return }
+    let feet = head.pos
+    if y.find(id) is .Some(i) {
+        let t = y.things[i]
+        let side = math.Quat.from_rotation_y(r.yaw).mul_vec3(math.Vec3.NEG_X)
+        let half = 0.5 * (t.plan.high.x - t.plan.low.x)
+        let (at, _) = y.eyes(i, r.seat)
+        feet = math.Vec3.new(at.x, at.y - 1.2, at.z).add(side.scale(half + 0.7))
+    }
+    r.leave_seat(mut y)
+    r.look = .Seat
+    let floor = floor_under(y, feet.add(math.Vec3.Y))
+    r.falling = feet.y - floor > 3.0
+    r.fall = 0.0
+    r.fell = 0.0
+    if !r.falling { feet.y = floor }
+    let rig = w.rig
+    rig.stand(head, feet, r.yaw)
+    w.rig = rig
+    r.narrow = 0.0
+}
+
+/// One frame under the parachute. Sticks and keys steer it.
+fn Ride.glide(mut r: Ride, mut w: bxr.World, y: bxr.craft.Yard, t: bxr.input.Tracker, f: bxr.input.Frame) {
+    if !r.falling { return }
+    r.fell += f.dt
+    let open = std.f32.clamp((r.fell - 0.7) * 1.4, 0.0, 1.0)
+    let want = 9.5 * (1.0 - open) + 4.2 * open
+    r.fall += (want - r.fall) * (1.0 - std.f32.exp(-f.dt * 2.5))
+    let s = t.hands[bxr.input.LEFT].stick
+    let way = math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul_vec3(math.Vec3.new(s.x, 0.0, s.y))
+    let rig = w.rig
+    rig.pos = rig.pos.add(way.scale(5.0 * open * f.dt)).add(math.Vec3.NEG_Y.scale(r.fall * f.dt))
+    let floor = floor_under(y, f.head.pos)
+    if rig.pos.y <= floor { rig.pos.y = floor; r.falling = false; w.sound(bxr.abi.SND_IMPACT, rig.pos, 0.4, 0.7) }
+    w.rig = rig
+}
+
+/// How high the ground is under a point: the plain, or what stands still on it.
+fn floor_under(y: bxr.craft.Yard, from: math.Vec3) -> f32 {
+    let at = from
+    for _ in 0..6u64 {
+        let .Some(hit) = y.phys.raycast(at, math.Vec3.NEG_Y, 3000.0) else { return 0.0 }
+        // Nobody stands on something that rolls away.
+        if y.phys.mass(hit.body) <= 0.0 && hit.normal.y > 0.5 { return hit.point.y }
+        at = hit.point.add(math.Vec3.NEG_Y.scale(0.02))
+    }
+    0.0
+}

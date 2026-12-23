@@ -19,7 +19,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       assert.deepEqual(checkWasm(wasm, { edit }), []);
       // The largest today is atrium: 772 KB, and 1523 KB to change. Packing a running world for the
       // build that can be changed takes 38 KB of each. Look at what brought in the rest.
-      assert.ok(bytes < (edit ? 1600 : 832) * 1024, `${bytes} bytes`);
+      // The playground carries a builder of anything, its physics and what is ready-made.
+      const most = name === 'playground' ? [1600, 2176] : [832, 1600];
+      assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
     });
@@ -31,6 +33,7 @@ test('the check notices what must not be published', () => {
   const [hello, changed] = [false, true].map((edit) => readFileSync(publish('hello', `dist/published/check${edit ? '.edit' : ''}.wasm`, { edit }).out));
   assert.match(checkWasm(readFileSync('dist/hello.wasm')).join(), /bxr_panel_boot.*bxr_command/);
   assert.match(checkWasm(readFileSync('dist/hello.wasm'), { edit: true }).join(), /bxr_panel_boot, which only an agent uses/);
+  assert.match(checkWasm(readFileSync('dist/hello.wasm'), { edit: true }).join(), /things out of the browser/);
   assert.match(checkWasm(changed).join(), /bxr_edit/);
   assert.match(checkWasm(hello, { edit: true }).join(), /has no bxr_command/);
   assert.equal(checkPage('<!doctype html><meta name="bxr-live">').length, 1);

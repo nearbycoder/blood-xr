@@ -211,7 +211,14 @@ export class Experience {
     const bytes = this.size.scratch * 4;
     const n = this.e.bxr_copy_text(this.h, id, this.at.scratch, bytes) >>> 0;
     this.#view();
-    return decoder.decode(new Uint8Array(this.buffer, this.at.scratch, Math.min(n, bytes)));
+    if (n <= bytes) return decoder.decode(new Uint8Array(this.buffer, this.at.scratch, n));
+    // Longer than what is kept ready for it, such as a saved world or a sound.
+    const at = this.#alloc(Math.ceil(n / 4));
+    this.e.bxr_copy_text(this.h, id, at, n);
+    this.#view();
+    const long = decoder.decode(new Uint8Array(this.buffer, at, n));
+    this.e.blood_free(at, Math.ceil(n / 4) * 4);
+    return long;
   }
 
   /** Tells the experience that something it asked for has arrived. */
@@ -224,12 +231,14 @@ export class Experience {
   restore(key, value) {
     const k = encoder.encode(key);
     const v = encoder.encode(value);
-    if (k.length + v.length > this.size.scratch * 4) return false;
-    const at = this.at.scratch;
-    const bytes = new Uint8Array(this.buffer, at, k.length + v.length);
+    const words = Math.ceil((k.length + v.length) / 4);
+    const long = words > this.size.scratch;
+    const at = long ? this.#alloc(words) : this.at.scratch;
+    const bytes = new Uint8Array(this.e.memory.buffer, at, k.length + v.length);
     bytes.set(k);
     bytes.set(v, k.length);
     this.e.bxr_restore(this.h, at, k.length, at + k.length, v.length);
+    if (long) this.e.blood_free(at, words * 4);
     this.#view();
     return true;
   }
@@ -269,6 +278,11 @@ export class Experience {
   /** One live-editing request, JSON in and JSON out. Call between frames. */
   command(request) {
     return decoder.decode(this.#live('bxr_command', encoder.encode(request)));
+  }
+
+  /** Hands over what live editing asked for with `LOAD_FIGURE`. Returns the reply. */
+  fill(bytes) {
+    return JSON.parse(decoder.decode(this.#live('bxr_command', bytes)));
   }
 
   /** One press of what changes things by hand: `{ do, arg }`. Returns how things stand; see engine/live/hand_acts.blood. */

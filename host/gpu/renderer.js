@@ -370,7 +370,8 @@ class GPURenderer {
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
       if (shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
-      const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0, table[from + abi.MAT_PARAMS + 1]);
+      const flags = table[from + abi.MAT_FLAGS];
+      const key = pipelineKey(shade, flags, texture > 0, table[from + abi.MAT_PARAMS + 1]) | (flags & abi.MATF_ROUND ? ROUND : 0);
       if (material.key !== key) {
         material.key = key;
         material.morph = ((key >> 3) & abi.MATF_MORPH) !== 0;
@@ -518,7 +519,7 @@ class GPURenderer {
         module,
         entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
         buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { MADE: +made }) },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { ROUND: +((key & ROUND) !== 0), MADE: +made }) },
       },
       fragment: {
         module,
@@ -971,6 +972,8 @@ class Timer {
 const FLAGS = 127;
 const TEXTURED = 1 << 10;
 const HIGH_SHIFT = 12;
+/** Edges rounded in metres. The bits below hold the rest of a shade. */
+const ROUND = 1 << 16;
 // SHADE_MADE, and above it the pattern it draws.
 const MADE = 1 << 19;
 const PATTERN_SHIFT = 20;

@@ -1,0 +1,107 @@
+/// Things filled in from outside: named, undone, carried into new code, and refused when they are wrong.
+namespace bxr.live
+
+const ID: str = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+fn push_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(std.f32.to_bits(v)) }
+
+/// A request that fills `mesh` with a 12 by 12 square.
+fn filling(mesh: u32, look: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(FILLS)
+    b.push_u32_le(mesh)
+    b.push_u32_le(FILE)
+    b.push_u32_le(RELIEF)
+    b.push_u32_le(look.len().to_u32())
+    b.push_str(look)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+    b.push_u32_le(14)
+    b.push_u32_le(14)
+    for v in [0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0] { push_f32(mut b, v) }
+    for y in 0..14u64 { for x in 0..14u64 { b.push_byte(if x == 0 || y == 0 || x == 13 || y == 13 { 0 } else { 255 }) } }
+    for _ in 0..196u64 { b.push_byte(128) }
+    b.into_vec()
+}
+
+fn fills(mut l: Live, mut w: bxr.World, bytes: [u8]) -> std.json.Value {
+    std.json.Value.parse_bytes(l.handle(mut w, bytes)) ?? std.json.Value.Null
+}
+
+fn texture_in(v: std.json.Value) -> u64 { match v.get_view("texture") { .Some(n) => n.as_u64() ?? 0, .None => 0 } }
+
+const SPAWN: str = "{\"op\":\"spawn\",\"shape\":\"figure:0f8fad5b-d9cb-469f-a165-70867728950e\",\"material\":\"figure:0f8fad5b-d9cb-469f-a165-70867728950e\",\"position\":[0,1,-2],\"scale\":0.5,\"name\":\"pear\"}"
+
+test "a figure is asked for, filled in and replaced" {
+    let w = room()
+    let l = Live.new("[]")
+    // The material comes with the shape, and is read after it.
+    assert ok(ask(mut l, mut w, SPAWN))
+    let e = entity(w, "pear")
+    let mesh = w.mesh_of(e)
+    assert w.mesh_name(mesh) == "shape figure:$ID"
+    let r = fills(mut l, mut w, filling(mesh.raw, "look-1.jpg"))
+    assert ok(r)
+    assert w.material_at(w.material_of(e)).texture.to_u64() == texture_in(r)
+    let (lo, hi) = w.mesh_bounds(mesh)
+    assert (hi.x - lo.x - 1.0).abs() < 0.001 && hi.z > 0.05
+    // The same picture is not loaded twice, and another one is.
+    let again = fills(mut l, mut w, filling(mesh.raw, "look-1.jpg"))
+    assert texture_in(again) == texture_in(r)
+    let better = fills(mut l, mut w, filling(mesh.raw, "look-2.jpg"))
+    assert texture_in(better) != texture_in(r)
+    // It is one change, the later stages are none.
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert w.find("pear") is .None
+    assert ok(ask(mut l, mut w, "{\"op\":\"redo\"}"))
+    assert w.mesh_of(entity(w, "pear")) == mesh
+}
+
+test "a figure can be painted, copied and carried into new code" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = l.pack(mut w, "")
+    assert ok(ask(mut l, mut w, SPAWN))
+    let mesh = w.mesh_of(entity(w, "pear"))
+    assert ok(fills(mut l, mut w, filling(mesh.raw, "look-1.jpg")))
+    assert ok(ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"figure:$ID\",\"material\":\"figure:$ID\",\"position\":[1,1,-2],\"name\":\"other\"}"))
+    assert w.mesh_of(entity(w, "other")) == mesh
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"other\",\"color\":\"blue\"}"))
+    let fresh = room()
+    let next = Live.new("[]")
+    let _ = next.resume(mut fresh, base, l.pack(mut w, ""))
+    assert fresh.mesh_name(fresh.mesh_of(entity(fresh, "pear"))) == "shape figure:$ID"
+    assert fresh.material_name(fresh.material_of(entity(fresh, "pear"))) == "figure:$ID"
+    assert ok(fills(mut next, mut fresh, filling(fresh.mesh_of(entity(fresh, "pear")).raw, "look-1.jpg")))
+    assert fresh.material_at(fresh.material_of(entity(fresh, "pear"))).texture != 0
+}
+
+test "wrong figures are refused" {
+    let w = room()
+    let l = Live.new("[]")
+    assert !ok(ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"figure:../../secret\",\"position\":[0,1,-2]}"))
+    assert ok(ask(mut l, mut w, SPAWN))
+    let mesh = w.mesh_of(entity(w, "pear")).raw
+    assert !ok(fills(mut l, mut w, filling(999, "look-1.jpg")))
+    assert !ok(fills(mut l, mut w, filling(mesh, "../x")))
+    let good = filling(mesh, "look-1.jpg")
+    for n in 0..good.len() { assert !ok(fills(mut l, mut w, good[0..n])) }
+}
+
+test "any bytes are refused or make something sound" (seed: u64) {
+    let w = room()
+    let l = Live.new("[]")
+    assert ok(ask(mut l, mut w, SPAWN))
+    let bytes = filling(w.mesh_of(entity(w, "pear")).raw, "look-1.jpg")
+    let n = seed
+    for _ in 0..40u64 {
+        n = (n ^ n << 13) ^ 0x9e3779b97f4a7c15
+        n = n ^ n >> 7
+        let at = 8 + n % (bytes.len() - 8)
+        bytes[at] = (n >> 40 & 255).to_u8()
+        let _ = fills(mut l, mut w, bytes)
+    }
+    for i in 0..w.mesh_count() {
+        let (lo, hi) = w.mesh_bounds(bxr.MeshId { raw: i.to_u32() })
+        assert lo.is_finite() && hi.is_finite()
+    }
+}

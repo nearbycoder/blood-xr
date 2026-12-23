@@ -8,7 +8,7 @@ import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
   BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MADE, KEY_MORPH, KEY_MULTIVIEW,
-  KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
+  KEY_ROUND, KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
 } from './shaders.js';
 import { isSurface } from './surfaces.js';
 import { createTarget, multiviewSupport } from './targets.js';
@@ -212,6 +212,7 @@ export class GLRenderer {
       | (flags & abi.MATF_TUBE ? KEY_TUBE : 0)
       | (additive ? KEY_DISSOLVE : 0)
       | (flags & abi.MATF_MORPH ? KEY_MORPH : 0)
+      | (flags & abi.MATF_ROUND ? KEY_ROUND : 0)
       | (shade === abi.SHADE_LIT && flags & abi.MATF_CUT ? KEY_CUT : 0);
     if (letters) this.textures.loadFont();
     if (isSurface(abi, shade)) this.textures.needNoise();

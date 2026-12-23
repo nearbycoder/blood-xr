@@ -66,6 +66,7 @@ override TWO_SIDED: bool = false;
 override TEXTURED: bool = false;
 override TUBE: bool = false;
 override CUT: bool = false;
+override ROUND: bool = false;
 // SHADE_MADE is LIT with more to it, and draws one of these patterns.
 override MADE: bool = false;
 override PATTERN: u32 = 0;
@@ -127,6 +128,10 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   var local = position * s;
   // Points the same way as normal / scale, and stays finite when an object is squashed flat.
   var n = normal * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  if (ROUND) {
+    local = position * (s - 2.0 * scale.w) + normal * scale.w;
+    n = normal;
+  }
   if (TUBE) {
     // Along the arc by position.z. The chord to there turns by half as much as the tube does.
     let h = 0.5 * scale.w * position.z;
@@ -553,6 +558,8 @@ fn relief(at: vec3f) -> vec4f {
   } else if (SHADE < STONE && SHADE != LIQUID && !CUT && !MADE) {
     c += real3(material.emissive);
   }
+  // Undoes ahead what encode does, so that a picture of a screen keeps its own colours.
+  if (SHADE == UNLIT && TEXTURED) { c = mix(c, c / (max(1.0 - c, real3(0.015)) * real(view.exposure)), real(material.params.x)); }
 
   return finish(c, alpha, away, v);
 }
