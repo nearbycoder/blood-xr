@@ -43,6 +43,7 @@ export class Plucker {
 
   /** The browser is open, so a picture may come soon. */
   prepare() {
+    this.#solid?.prepare?.();
     if (!this.#cutter.available) return;
     this.#cutter.start().catch(() => {});
     this.#cutter.depth?.();
@@ -66,7 +67,7 @@ export class Plucker {
     const name = nameOf(got.called, cut?.labels);
     const thing = { name, subject: cut?.subject ?? [0, 0, 1, 1], shape: cut ? cut.picture[0] / cut.picture[1] : got.rect.w / got.rect.h };
     say({ stage: 'solid', ...thing, ms: { taken: got.taken, made: Date.now() - began } });
-    if (cut && this.#solid) await this.#solid.make({ id, folder, cut, name }, (m) => say({ ...thing, ...m }));
+    if (cut && this.#solid) this.#solid.make({ id, folder, cut, name }, (m) => say({ ...thing, ...m }));
   }
 
   close() { this.#cutter.close?.(); this.#solid?.close?.(); }

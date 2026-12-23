@@ -134,7 +134,7 @@ export class Client extends EventTarget {
   #take(m) {
     if (m.type === 'welcome') {
       this.#retry = 0;
-      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser, browserWindow: !!m.browser_window });
+      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser, browserWindow: !!m.browser_window, shapes: m.shapes ?? null });
       this.#voices({ ...m, ...this.#unsaved });
       if (Object.keys(this.#unsaved).length && this.send({ type: 'voice', ...this.#unsaved })) this.#unsaved = {};
       for (const held of this.#outbox.splice(0)) this.send(held);
@@ -155,6 +155,7 @@ export class Client extends EventTarget {
     // For whoever else on the page talks to the server, as host/live/agent.js does.
     else if (m.type === 'browse' && 'window' in m) this.#set({ browserWindow: m.window });
     else if (m.type === 'browse' && 'more' in m) this.#set({ more: m.more });
+    else if (m.type === 'browse' && 'shapes' in m) this.#set({ shapes: m.shapes });
     else this.#emit('message', m);
   }
 

@@ -246,7 +246,7 @@ export class Companion {
   get #last() { return this.#live.log.lines.findLast((l) => l.who !== 'step' && l.who !== 'remark'); }
 
   #wrist(state, name, about, status) {
-    if (state.ask) return `${name} asks for permission. Open to read it.`;
+    if (state.ask) return state.ask.brief ?? `${name} asks for permission. Open to read it.`;
     if (state.talking) return this.#heard ? tail(this.#heard, 52) : this.#target ? about : 'Listening';
     const last = this.#last;
     const hint = state.connected && this.#hints > 0 && last === this.#before;
@@ -397,6 +397,7 @@ export class Companion {
       ...(live.state.browser ? [
         ['Browser window', () => { live.browse.inWindow(!live.state.browserWindow); setTimeout(() => this.#commands(), 300); }, live.state.browserWindow ? { about: 'On the computer as well', chosen: true } : { about: 'Only in here' }],
         ['Forget browsing', () => this.#forget()],
+        ...(SHAPES[live.state.shapes?.state] ? [['Whole things', () => { live.send({ type: 'browse', do: 'offer' }); this.panel.tell({ list: null }); }, { about: SHAPES[live.state.shapes.state](live.state.shapes) }]] : []),
       ] : []),
     ];
     this.#pages('Commands', note ?? (live.mute
@@ -432,6 +433,13 @@ export class Companion {
     });
   }
 }
+
+/** What is said of making whole things of pictures, while that isn't simply there. */
+const SHAPES = {
+  ask: () => 'With a back and sides. A download first',
+  getting: ({ part }) => (part ? `${Math.round(part * 100)}% has come` : 'Getting ready'),
+  failed: () => 'The download failed. Try again',
+};
 
 const wordsFor = (effort) => ({ '': 'its own', xhigh: 'extra high' }[effort] ?? effort);
 

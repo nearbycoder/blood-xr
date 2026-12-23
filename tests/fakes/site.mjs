@@ -72,7 +72,8 @@ const PAGES = {
 /** `{ url, port, asked, close }`. `extra` maps paths to `(req, res) => …` or to bytes. */
 export async function startSite(extra = {}) {
   const asked = [];
-  const shelf = Object.fromEntries([1, 2, 3, 4, 5, 6].flatMap((n) => [[`/copy-${n}.png`, pear(120 + n)], [`/full-${n}.png`, pear(600 + n)]]));
+  // As heavy as a photo: small files are taken for empty tiles.
+  const shelf = Object.fromEntries([1, 2, 3, 4, 5, 6].flatMap((n) => [[`/copy-${n}.png`, Buffer.concat([pear(120 + n), Buffer.alloc(4000)])], [`/full-${n}.png`, pear(600 + n)]]));
   const files = { ...shelf, '/sign.png': pear(30), '/small.png': pear(120), '/large.png': pear(900), '/orders.png': pear(300), '/file.bin': Buffer.alloc(100_000, 1) };
   const server = createServer((req, res) => {
     const path = new URL(req.url, 'http://x').pathname;
