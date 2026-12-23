@@ -202,7 +202,7 @@ test('saving a file swaps the code under the running world', { timeout: 120_000 
   keep('live-hot-swap', shot.image);
   const p = await pixels(page, shot.image.data);
   assert.ok(p.green > 3000 && p.red < 1500, JSON.stringify(p));
-  // @save and @load carried the game's own numbers.
+  // `keep` and @load carried the game's own numbers.
   assert.match(await page.evaluate(() => window.app.x.command('{"op":"tool","name":"spin","args":{}}')), /0\.25/);
   assert.notEqual(turned, '');
 

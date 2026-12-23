@@ -278,19 +278,20 @@ pub const TOOLS: str = r#"[{
     "params": {"type": "object", "properties": {"speed": {"type": "number"}}, "required": ["speed"]}
 }]"#
 
+pub fn keep(g: Game) -> str { "{\"spin\":${g.spin}}" }
+
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     if name == "spin" {
         g.spin = bxr.live.number_arg(args, "speed") ?? return "\"speed\" is a number."
         return "The ring turns at ${g.spin}."
     }
-    if name == "@save" { return "{\"spin\":${g.spin}}" }
     if name == "@load" { g.spin = bxr.live.number_arg(args, "spin") ?? g.spin; return "loaded" }
     ""
 }
 ```
 
-- With nothing to offer, use `TOOLS = "[]"` and return `""`.
-- The world survives new code by itself, but your `Game` struct starts afresh. Return what matters from `@save`, and read it back in `@load`.
+- With nothing to offer, use `TOOLS = "[]"` and return `""` from both.
+- The world survives new code by itself, but your `Game` struct starts afresh. Return what matters from `keep`, as text, and read it back in `tool` under the name `@load`.
 - Name the things people will talk about with `w.set_name(e, "lamp")`. A name is also the surest way to find a thing again after a rebuild or on the next visit. [How things are found](CHANGING.md#when-the-worlds-code-changes) says what happens to those without one.
 - The package needs `bxr.live` among its `deps`. Copy `exports.blood` from `demos/hello` and change its namespace.
 
