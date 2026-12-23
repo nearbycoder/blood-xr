@@ -139,6 +139,19 @@ test('stop gives the context back, so a page can hold more than a browser allows
   assert.deepEqual(errors, []);
 });
 
+test('it takes whatever shape the page gives it, and has one of its own', async (t) => {
+  const { page } = await show(t, `<blood-xr src="${HELLO}"></blood-xr>`, { viewport: { width: 320, height: 420 } });
+  const size = (style) => page.evaluate((text) => {
+    el.style.cssText = `max-width: none; margin: 0; aspect-ratio: auto; ${text}`;
+    const { width, height } = el.getBoundingClientRect();
+    return [width, height];
+  }, style);
+  assert.deepEqual(await size(''), [240, 135]);
+  assert.deepEqual(await size('height: 300px'), [240, 300]);
+  assert.deepEqual(await size('aspect-ratio: 2'), [240, 120]);
+  assert.deepEqual(await size('width: 200px; height: 90px'), [200, 90]);
+});
+
 test('leaving the page stops it, moving within the page does not', async (t) => {
   const { page, ready } = await show(t, `<blood-xr src="${HELLO}"></blood-xr><section></section>`);
   await ready();

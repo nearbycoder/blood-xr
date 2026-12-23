@@ -9,7 +9,7 @@ const NAMES = { vr: 'VR', ar: 'AR' };
 
 const STYLE = `
 :host {
-  display: block; position: relative; aspect-ratio: 16 / 9; overflow: hidden; isolation: isolate;
+  display: block; position: relative; overflow: hidden; isolation: isolate;
   background: var(--bxr-background, #14161a); color: #fff; color-scheme: dark;
   font: 500 16px/1.4 var(--bxr-font, system-ui, sans-serif); -webkit-tap-highlight-color: transparent;
 }
@@ -20,6 +20,8 @@ const STYLE = `
   aspect-ratio: auto !important; z-index: 2147483647 !important;
 }
 [hidden] { display: none !important; }
+/* The usual shape, for a page that gives none. On the host itself, a height would then decide the width. */
+.stage { aspect-ratio: 16 / 9; }
 canvas, .poster { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border-radius: inherit; }
 canvas:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
 .poster { object-fit: cover; transition: opacity 0.4s; pointer-events: none; }
