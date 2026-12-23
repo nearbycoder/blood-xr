@@ -38,6 +38,8 @@ pub struct Job {
     tries: u32
     /// The skin being made just now, if one is.
     skin: Vec<Skin>
+    /// The shape whose cuts are being made, likewise.
+    rough: Vec<Rough>
     /// Where every item goes, after those that lie on others have found their place.
     places: Vec<Vec<Frame>>
     stands: Vec<Vec<Frame>>
@@ -54,7 +56,7 @@ pub fn Job.new(source: std.json.Value, stock: std.json.Value, move kept: Vec<Pie
     let tol = std.f32.clamp(far / 3600.0, 0.0002, 0.03) / plan.detail
     let n = plan.items.len()
     Job {
-        plan, pieces: kept, tol, stage: 0, at: 0, in_at: 0, tries: 0, skin: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
+        plan, pieces: kept, tol, stage: 0, at: 0, in_at: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
         built: Built { sheets: [], stands: [], triangles: 0, draws: 0, bounds: math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.ZERO } }
         shadow: Shadow.new(math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.splat(0.01) }), shadow_of: NONE, shade_floor: false
     }
@@ -80,6 +82,22 @@ priv fn bxr_reach(p: Plan) -> f32 {
 }
 
 pub fn Job.finished(j: Job) -> bool { j.stage == 9 }
+
+/// What it is busy with, for whoever waits or measures.
+pub fn Job.doing(j: Job) -> str {
+    if j.stage == 0 { return if j.at < j.plan.items.len() { "making ${j.plan.items[j.at].label}" } else { "making" } }
+    ["", "weighing", "finding places", "laying out", "drawing shadows", "lighting", "finishing", "", "", ""][j.stage.to_u64()].clone()
+}
+
+/// The largest shapes, for finding out where triangles go.
+pub fn Job.heaviest(j: Job) -> str {
+    let out = ""
+    for i in 0..j.plan.items.len() {
+        let n = j.pieces[j.piece_of[i].to_u64()].triangles()
+        if n * j.plan.items[i].places() > 800 { out.push("${j.plan.items[i].label} $n x ${j.plan.items[i].places()}; ") }
+    }
+    out
+}
 
 /// About how far along it is, from 0 to 1.
 pub fn Job.done(j: Job) -> f32 { std.f32.min(j.stage.to_f32() / 9.0, 1.0) }
@@ -127,7 +145,7 @@ priv fn Job.fine(j: Job, i: u64) -> Fine {
 
 priv fn Job.make_one(mut j: Job) {
     // Those that are there already take no time.
-    while j.skin.len() == 0 && j.at < j.plan.items.len() {
+    while j.skin.len() == 0 && j.rough.len() == 0 && j.at < j.plan.items.len() {
         let f = j.fine(j.at)
         let key = mixed(j.plan.items[j.at].key, f.tol)
         let had = false
@@ -140,6 +158,12 @@ priv fn Job.make_one(mut j: Job) {
     let f = j.fine(i)
     let key = mixed(j.plan.items[i].key, f.tol)
     let made = try {
+        if j.rough.len() > 0 {
+            if !j.rough[0].step(f) { return }
+            let out = j.rough[0].piece(j.plan)
+            j.rough.clear()
+            return j.keep(key, move out)
+        }
         let item = j.plan.items[i].clone()
         let mesh = if item.spec.get_view("skin") is .Some(_) {
             if j.skin.len() == 0 { j.skin.push(skin_of(item.spec, f)?); return }
@@ -148,18 +172,25 @@ priv fn Job.make_one(mut j: Job) {
             j.skin.clear()
             move out
         } else { solid(item.spec, f)? }
-        finished(mesh, item, j.plan, f)?
+        let r = rough(mesh, item, j.plan, f)?
+        if r.cuts.len() > 0 { j.rough.push(move r); return }
+        r.piece(j.plan)
     } catch { Wrong { text } => {
         j.skin.clear()
+        j.rough.clear()
         let label = j.plan.items[i].label.clone()
         let said = false
         for p in j.plan.problems { if p.starts_with("\"$label\"") { said = true } }
         if !said && j.plan.problems.len() < 12 { j.plan.problems.push("\"$label\": $text.") }
         Piece { key: 0, looks: [], meshes: [] }
     } }
-    made.key = key
-    j.piece_of[i] = j.pieces.len().to_u32()
-    j.pieces.push(made)
+    j.keep(key, move made)
+}
+
+priv fn Job.keep(mut j: Job, key: u64, move p: Piece) {
+    p.key = key
+    j.piece_of[j.at] = j.pieces.len().to_u32()
+    j.pieces.push(p)
     j.at += 1
 }
 

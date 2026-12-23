@@ -150,6 +150,32 @@ struct Cut {
     hi: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
     /// The middle of the part, which tells its front from its back.
     middle: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Where the floor of a deep recess is, along the way the view looks. What lies deeper stays.
+    bottom: f32 = 1.0e9
+}
+
+/// From this depth on a recess has a level floor. A shallower one follows the surface.
+const DEEP: f32 = 0.05
+
+/// How far along the way the view looks a point is.
+priv fn Cut.inwards(c: Cut, p: math.Vec3) -> f32 { p.dot(looking(c.view, p, c.middle)) }
+
+/// Finds the outermost point under the drawing, from which the depth counts.
+fn Cut.level(mut c: Cut, m: bxr.geo.Mesh) {
+    if c.deep < DEEP { return }
+    let near = 0.25 * c.hi.distance(c.lo)
+    let top: f32 = 1.0e9
+    let close: f32 = 1.0e9
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let (s, e) = c.reach(p)
+        if e > 0.0 || s > near { continue }
+        let d = c.inwards(p)
+        if s <= 0.0 { top = std.f32.min(top, d) } else { close = std.f32.min(close, d) }
+    }
+    // A drawing smaller than the triangles under it has none of their corners.
+    if top > 1.0e8 { top = close }
+    if top < 1.0e8 { c.bottom = top + c.deep }
 }
 
 fn flatten(v: View, p: math.Vec3) -> math.Vec2 {
@@ -193,6 +219,7 @@ fn Cut.measure(mut c: Cut) {
 fn Cut.reach(c: Cut, p: math.Vec3) -> (f32, f32) {
     let q = flatten(c.view, p)
     let back = hidden(c.view, p, c.middle)
+    if c.bottom < 1.0e8 { back = std.f32.max(back, c.inwards(p) - c.bottom) }
     let d = q.sub(c.lo.add(c.hi).scale(0.5)).abs().sub(c.hi.sub(c.lo).scale(0.5))
     let out = std.f32.max(d.x, d.y)
     match c.drawn {
@@ -247,6 +274,67 @@ fn Cut.reach(c: Cut, p: math.Vec3) -> (f32, f32) {
     (std.f32.sqrt(best) * sign, std.f32.max(back, past))
 }
 
+@derive(Copy)
+struct Band { half: f32, line: bool, swell: f32, least: f32, miss: f32, feature: f32 }
+
+/// Halves the sides near the edge of a cut that are too long to follow it, and leaves all others.
+/// `s` and `e` are the distances of every vertex. Returns false once nothing was too long.
+priv fn finer(mut m: bxr.geo.Mesh, c: Cut, b: Band, mut s: Vec<f32>, mut e: Vec<f32>) -> bool {
+    let table = Edges.new(1024)
+    let out: Vec<u32> = []
+    out.reserve(m.indices.len() + 4096)
+    let any = false
+    for t in 0..m.triangle_count() {
+        let v: [u32; 3] = [m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2]]
+        let mid: [u32; 3] = [NONE; 3]
+        let n: u64 = 0
+        for k in 0..3u64 {
+            let i = v[k]
+            let j = v[(k + 1) % 3]
+            let (sa, ea) = (s[i.to_u64()], e[i.to_u64()])
+            let (sb, eb) = (s[j.to_u64()], e[j.to_u64()])
+            let near = if sa < sb { sa } else { sb }
+            let front = if ea < eb { ea } else { eb }
+            // Most of the surface is far away from the edge, and is done with here.
+            if near > b.half + b.swell + 1.0 || front > 1.0 { continue }
+            // Asked in one order whichever triangle asks, so that rounding can't differ.
+            let (lo, hi) = if i < j { (i, j) } else { (j, i) }
+            let p = m.position(lo.to_u64())
+            let q = m.position(hi.to_u64())
+            let long = p.distance(q)
+            if long < b.least || front > long || near > b.half + b.swell + long { continue }
+            let key = undirected(i, j)
+            if table.get(key) is .Some(at) { mid[k] = at; if at != NONE { n += 1 }; continue }
+            let middle = p.lerp(q, 0.5)
+            let (sm, em) = c.reach(middle)
+            let split = b.swell > 0.0 && (sa > 0.0 || sb > 0.0) && near < b.swell && front < 0.0 && long > b.swell
+            if !split { split = passes(sa, sm, sb, b.half, b.miss, long, b.feature) || (b.line && passes(sa, sm, sb, -b.half, b.miss, long, b.feature)) }
+            if !split {
+                // The ends of a line, and the bottom of a recess, only bend what they cross.
+                let off = (em - (ea + eb) * 0.5).abs()
+                split = off > b.miss && off < long && near < b.half && (ea * eb < 0.0 || em.abs() < off)
+            }
+            if split { mid[k] = midway(mut m, i, j, 0.5); s.push(sm); e.push(em); n += 1 }
+            table.put(key, mid[k])
+        }
+        if n == 0 { for k in 0..3u64 { out.push(v[k]) }; continue }
+        any = true
+        divide(mut out, m, v, mid, n)
+    }
+    m.indices = move out
+    any
+}
+
+/// True if the line where the distance is `level` crosses this side of a triangle, and is bent enough
+/// there that a straight piece would miss it.
+@inline(always)
+priv fn passes(a: f32, mid: f32, b: f32, level: f32, miss: f32, long: f32, feature: f32) -> bool {
+    let off = (mid - (a + b) * 0.5).abs()
+    let least = std.f32.min((a - level).abs(), (b - level).abs())
+    if least < long * 0.5 && long > feature { return true }
+    off > miss && ((a - level) * (b - level) <= 0.0 || (mid - level) * (a - level) <= 0.0 || (mid - level).abs() < off)
+}
+
 /// What a cut leaves: the part itself, changed; and what now has another material.
 struct Carved { floor: bxr.geo.Mesh, trim: bxr.geo.Mesh }
 
@@ -259,29 +347,18 @@ fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
     let low = if line { -half } else { -1.0e9 }
     let swell = c.lip * 4.0
     let least = f.tol * 4.0
-    let miss = f.tol * 0.7
-    // Fine enough along the edge that straight pieces follow it.
-    refine(mut m, 9, 60000, { a, b =>
-        let long = a.distance(b)
-        if long < least { return false }
-        let (sa, ea) = c.reach(a)
-        let (sb, eb) = c.reach(b)
-        if std.f32.min(ea, eb) > long || std.f32.min(sa, sb) > half + swell + long { return false }
-        if std.f32.max(sa, sb) < low - long { return false }
-        if !line && std.f32.max(sa, sb) < -long { return false }
-        if swell > 0.0 && std.f32.max(sa, sb) > 0.0 && long > swell * 0.6 { return true }
-        let (sm, em) = c.reach(a.lerp(b, 0.5))
-        if (sm - (sa + sb) * 0.5).abs() > miss { return true }
-        // Only the ends of a line bend this one.
-        em > -long && ea.abs() < long && (em - (ea + eb) * 0.5).abs() > miss && em.abs() < long
-    })
-    let count = m.vertex_count()
-    let s: Vec<f32> = Vec.with_capacity(count + 1024)
-    let e: Vec<f32> = Vec.with_capacity(count + 1024)
-    for i in 0..count {
+    let miss = f.tol * 0.8
+    let feature = std.f32.max(std.f32.min(c.hi.x - c.lo.x, c.hi.y - c.lo.y) * (if c.drawn == .Line { 1.0 } else { 0.45 }), least * 4.0)
+    let s: Vec<f32> = Vec.with_capacity(m.vertex_count() + 2048)
+    let e: Vec<f32> = Vec.with_capacity(m.vertex_count() + 2048)
+    for i in 0..m.vertex_count() {
         let (a, b) = c.reach(m.position(i))
         s.push(a)
         e.push(b)
+    }
+    let band = Band { half, line, swell, least, miss, feature }
+    for _ in 0..9u64 {
+        if m.triangle_count() > 60000 || !finer(mut m, c, band, mut s, mut e) { break }
     }
     divide_at(mut m, c, mut s, mut e, false, half)
     if line { divide_at(mut m, c, mut s, mut e, false, -half) }
@@ -331,7 +408,7 @@ fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
         into[a] = into[a].add(d)
         into[b] = into[b].add(d)
     }
-    let own_walls = c.look == NONE || deep.abs() < 0.05
+    let own_walls = c.look == NONE || deep.abs() < DEEP
     let dark: f32 = if line && c.deep >= 0.0 { 0.12 } else { 0.55 }
     if deep != 0.0 || c.hole {
         let d = if c.hole && !moves { std.f32.max(f.tol * 14.0, 0.004) } else { deep }
@@ -376,11 +453,11 @@ fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
 }
 
 /// Where a point goes when what is around it is pressed in by `d`. A shallow recess follows the
-/// surface, and a deep one goes straight in, so that its floor is as flat as the surface.
+/// surface, and a deep one goes straight in to a level floor.
 fn pressed(m: bxr.geo.Mesh, i: u64, c: Cut, d: f32) -> math.Vec3 {
     let p = m.position(i)
-    if d.abs() < 0.05 { return p.sub(m.normal(i).scale(d)) }
-    p.add(looking(c.view, p, c.middle).scale(d))
+    if c.bottom > 1.0e8 { return p.sub(m.normal(i).scale(d)) }
+    p.add(looking(c.view, p, c.middle).scale(std.f32.max(c.bottom - c.inwards(p), 0.0)))
 }
 
 /// Divides triangles where one of the two distances is exactly `level`.
@@ -513,9 +590,11 @@ fn tidy(mut m: bxr.geo.Mesh) {
 @derive(Copy)
 struct Swell { at: math.Vec3, r: math.Vec3, by: f32 }
 
-fn swell(mut m: bxr.geo.Mesh, b: Swell) {
+fn swell(mut m: bxr.geo.Mesh, b: Swell, f: Fine) {
     let one = math.Vec3.ONE.div(b.r)
-    let fine = std.f32.min(b.r.x, std.f32.min(b.r.y, b.r.z)) * 0.3
+    let small = std.f32.min(b.r.x, std.f32.min(b.r.y, b.r.z))
+    // The height of a chord over the bump, which bends as by / r^2.
+    let fine = std.f32.clamp(small * std.f32.sqrt(f.tol / std.f32.max(b.by.abs(), 0.0001)) * 1.2, small * 0.12, small * 0.6)
     refine(mut m, 5, 60000, { p, q =>
         let long = p.distance(q)
         if long < fine { return false }

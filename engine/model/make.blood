@@ -128,7 +128,7 @@ priv fn body_of(v: std.json.Value, f: Fine) -> bxr.geo.Mesh fails { Wrong } {
     let big: f32 = 0.0
     for x in half.v { big = std.f32.max(big, x) }
     for z in top.at { big = std.f32.max(big, (top.value(z) - low.value(z)) * 0.5) }
-    let count = std.num.max(round_steps(big, f.tol, 16, 64), 16)
+    let count = std.num.max(round_steps(big, f.tol * 2.0, 16, 48), 16)
     let slices: Vec<Slice> = []
     match v.get_view("section") {
         .None => slices.push(Slice { at: 0.0, shape: oval(0.6, count) })
@@ -287,8 +287,11 @@ priv fn Piece.add(mut p: Piece, look: str, move m: bxr.geo.Mesh) {
     p.meshes.push(m)
 }
 
-/// Cuts and swellings, and the numbers that shading reads.
-fn finished(move m: bxr.geo.Mesh, item: Item, p: Plan, f: Fine) -> Piece fails { Wrong } {
+/// A shape that is being worked on: solid already, with cuts still to make.
+struct Rough { mesh: bxr.geo.Mesh, cuts: Vec<Cut>, next: u64, extra: Vec<bxr.geo.Mesh>, extra_look: Vec<u32> }
+
+/// Swellings and the list of cuts.
+fn rough(move m: bxr.geo.Mesh, item: Item, p: Plan, f: Fine) -> Rough fails { Wrong } {
     let spec = item.spec
     if spec.get_view("taper") is .Some(t) { let k = nums(t, "taper", 1, 2)?; taper(mut m, math.Vec2.new(k[0], k[k.len() - 1])) }
     if spec.get_view("swell") is .Some(s) {
@@ -298,16 +301,14 @@ fn finished(move m: bxr.geo.Mesh, item: Item, p: Plan, f: Fine) -> Piece fails {
             known(one, ["at", "r", "by", "mirror"], "a swelling")?
             let .Some(at) = one.get_view("at") else { fail Wrong { text: "a swelling needs \"at\" [x, y, z], \"r\" and \"by\"" } }
             let b = Swell { at: xyz(at, "at")?, r: (match one.get_view("r") { .Some(r) => xyz_or_one(r, "r")?, .None => math.Vec3.splat(0.1) }).abs().max(math.Vec3.splat(0.002)), by: num_or(one, "by", 0.02)? }
-            swell(mut m, b)
-            if yes(one, "mirror") { b.at.x = -b.at.x; swell(mut m, b) }
+            swell(mut m, b, f)
+            if yes(one, "mirror") { b.at.x = -b.at.x; swell(mut m, b, f) }
         }
     }
-    let out = Piece { key: item.key, looks: [], meshes: [] }
-    let extra: Vec<bxr.geo.Mesh> = []
-    let extra_look: Vec<u32> = []
+    let out = Rough { mesh: move m, cuts: [], next: 0, extra: [], extra_look: [] }
     if spec.get_view("cut") is .Some(cs) {
         let list = cs.is_array()
-        let middle = m.bounds().center()
+        let middle = out.mesh.bounds().center()
         for i in 0..(if list { cs.len() } else { 1 }) {
             let one = if list { match cs.at_view(i) { .Some(x) => x.to_owned(), .None => break } } else { cs.to_owned() }
             let first = cut_of(one, p, f)?
@@ -321,15 +322,30 @@ fn finished(move m: bxr.geo.Mesh, item: Item, p: Plan, f: Fine) -> Piece fails {
                     for q in mut c.path { q = q.add(by) }
                     if side == 1 { c.at.x = -c.at.x; for q in mut c.path { q.x = -q.x } }
                     c.measure()
-                    let made = cut(mut m, c, f)
-                    if made.floor.triangle_count() > 0 { extra.push(made.floor.clone()); extra_look.push(c.look) }
-                    if made.trim.triangle_count() > 0 { extra.push(made.trim.clone()); extra_look.push(c.trim_look) }
+                    out.cuts.push(c)
                 }
             }
         }
     }
+    out
+}
+
+/// Makes the next cut. True when none is left.
+fn Rough.step(mut r: Rough, f: Fine) -> bool {
+    if r.next >= r.cuts.len() { return true }
+    let c = r.cuts[r.next].clone()
+    c.level(r.mesh)
+    let made = cut(mut r.mesh, c, f)
+    if made.floor.triangle_count() > 0 { r.extra.push(made.floor.clone()); r.extra_look.push(c.look) }
+    if made.trim.triangle_count() > 0 { r.extra.push(made.trim.clone()); r.extra_look.push(c.trim_look) }
+    r.next += 1
+    r.next >= r.cuts.len()
+}
+
+fn Rough.piece(r: Rough, p: Plan) -> Piece {
+    let out = Piece { key: 0, looks: [], meshes: [] }
     out.looks.push("")
-    out.meshes.push(m)
-    for i in 0..extra.len() { out.add(if extra_look[i] == NONE { "" } else { p.looks[extra_look[i].to_u64()].clone() }, extra[i].clone()) }
+    out.meshes.push(r.mesh.clone())
+    for i in 0..r.extra.len() { out.add(if r.extra_look[i] == NONE { "" } else { p.looks[r.extra_look[i].to_u64()].clone() }, r.extra[i].clone()) }
     out
 }
