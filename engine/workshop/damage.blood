@@ -1,26 +1,39 @@
+/// What a blow does. Sheets fold round the place that was hit, and what is bolted on comes off.
 namespace bxr.workshop
 
-struct Door {
+/// A sheet with a seam of its own: a door, the bonnet, the boot or a bumper.
+struct Flap {
     panel: bxr.model.Panel
     body: bxr.phys.BodyId
     mount: math.Vec3
-    side: f32
+    half: math.Vec3
+    /// How much bending its hinges or bolts take, in metres.
+    seam: f32
+    /// Which side a door hangs on, or 0 for what doesn't swing.
+    side: f32 = 0.0
     angle: f32 = 0.0
 }
 
-fn Door.pose(d: Door,at: math.Vec3,q: math.Quat,scale: math.Vec3) -> (math.Vec3, math.Quat) {
-    let hinge = v(0.0,0.0,0.448)
+const HINGE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.695 }
+
+fn Flap.pose(d: Flap,at: math.Vec3,q: math.Quat,scale: math.Vec3) -> (math.Vec3, math.Quat) {
     let swing = ry(-d.side*d.angle)
-    let offset = d.mount.add(hinge).sub(swing.mul_vec3(hinge))
+    let offset = d.mount.add(HINGE).sub(swing.mul_vec3(HINGE))
     (at.add(q.mul_vec3(offset.mul(scale))),q.mul(swing))
 }
 
+const BONNET: u64 = 2
+/// From this force on it is the mill, which spares nothing.
+const CRUSH: f32 = 0.4
+
 struct Wreck {
-    doors: Vec<Door>
+    /// The doors, then the bonnet, the boot and the bumpers.
+    flaps: Vec<Flap>
     shell: bxr.model.Panel
-    lid: bxr.model.Panel
-    bonnet: bxr.phys.BodyId
-    windows: bxr.Entity
+    /// Lamps, grille and brightwork, which fold with the shell.
+    trim: Vec<bxr.model.Panel>
+    panes: Vec<bxr.Entity>
+    whole: [bool; 4] = [true; 4]
     glass: bxr.phys.Fragments
     shards: Vec<bxr.Entity>
     sparks: bxr.anim.Particles
@@ -28,12 +41,15 @@ struct Wreck {
     last: f32 = 0.0
 }
 
-fn take(mut b: Batch,k: u64) -> bxr.geo.Mesh {
-    bxr.geo.Mesh { verts:std.mem.take(mut b.pieces[k].verts),indices:std.mem.take(mut b.pieces[k].indices) }
-}
+/// Middles of the panes, in their order.
+const PANES: [math.Vec3; 4] = [
+    math.Vec3 { x: 0.0, y: 1.19, z: 0.58 }
+    math.Vec3 { x: 0.0, y: 1.19, z: -1.05 }
+    math.Vec3 { x: -0.67, y: 1.17, z: -0.12 }
+    math.Vec3 { x: 0.67, y: 1.17, z: -0.12 }
+]
 
-fn bonnet() -> math.Vec3 { v(0.0,0.984,1.661) }
-
+/// A sheet with its light, which arrives a little later in a world that is already running.
 fn painted_sheet(mut w: bxr.World,mut s: Shop,move mesh: bxr.geo.Mesh,pose: math.Transform,look: bxr.MaterialId) -> bxr.model.Panel {
     let bake=bxr.model.Bake.new(mesh.bounds(),pose)
     let panel=bake.panel(mut w,move mesh,look)
@@ -41,33 +57,64 @@ fn painted_sheet(mut w: bxr.World,mut s: Shop,move mesh: bxr.geo.Mesh,pose: math
     panel
 }
 
-fn wreck(mut b: Batch,mut w: bxr.World,mut s: Shop,mut phys: bxr.phys.Physics) -> Wreck {
-    let body=take(mut b,RED)
-    bxr.model.panel_detail(mut body,0.225,4400)
-    let panes=take(mut b,GLASS)
+fn wreck(gear: Batch,mut w: bxr.World,mut s: Shop,mut phys: bxr.phys.Physics) -> Wreck {
+    let body=shell()
+    let bright=trim()
     let pose=math.Transform.from_rotation_translation(turn(),start())
-    let bake=bxr.model.Bake.new(math.Aabb { min:v(-1.42,-0.1,-2.6),max:v(1.42,1.98,2.6) },pose)
-    let shell=bake.panel(mut w,move body,s.looks[RED])
-    let glass_mesh=bake.add(mut w,move panes)
-    if s.sliced { s.queue.push(move bake) } else { while !bake.step(mut w,s.lamps) {} }
-    let clear=w.material_at(s.looks[GLASS])
-    clear.opacity=0.52
-    clear.flags=bxr.abi.MATF_BLEND|bxr.abi.MATF_NO_DEPTH_WRITE
-    let windows=w.spawn(glass_mesh,w.material(clear),O)
-    let sheet=bxr.geo.plane(1.66,0.97,26)
-    for i in 0..sheet.vertex_count() {
-        let p=sheet.position(i)
-        let ridge=0.022*std.f32.exp(-260.0*(p.x.abs()-0.64)*(p.x.abs()-0.64))
-        sheet.set_position(i,v(p.x,0.034*(1.0-p.x*p.x)-p.z*0.03+ridge,p.z))
-    }
-    sheet.recompute_normals()
+    let bake=bxr.model.Bake.new(math.Aabb { min:v(-1.1,-0.05,-2.45),max:v(1.1,1.55,2.45) },pose)
+    for m in gear.pieces { if m.vertex_count()>0 { bake.block(m) } }
+    // Seen from both sides once it is torn open.
     let painted=w.material_at(s.looks[RED])
     painted.flags=bxr.abi.MATF_TWO_SIDED
-    let paint=w.material(painted)
-    let lid=painted_sheet(mut w,mut s,move sheet,math.Transform.from_rotation_translation(turn(),pose.transform_point3(bonnet())),paint)
+    let red=w.material(painted)
+    let skin=bake.panel(mut w,move body,red)
+    let plated=w.material_at(s.looks[CHROME])
+    plated.flags=bxr.abi.MATF_TWO_SIDED
+    let chrome=w.material(plated)
+    let trims: Vec<bxr.model.Panel> = []
+    let lens=w.material(bxr.Material { shade:0,color:v(2.6,0.07,0.02) })
+    for k in 0..bright.pieces.len() {
+        if bright.pieces[k].vertex_count()==0 { continue }
+        let m=bxr.geo.Mesh { verts:std.mem.take(mut bright.pieces[k].verts),indices:std.mem.take(mut bright.pieces[k].indices) }
+        let look=if k==HOT { lens } else { s.looks[k] }
+        trims.push(if k<HOT { bake.panel(mut w,move m,look) } else { bxr.model.Panel.new(mut w,move m,look) })
+    }
+    let clear=w.material_at(s.looks[GLASS])
+    clear.opacity=0.45
+    clear.flags=bxr.abi.MATF_BLEND|bxr.abi.MATF_NO_DEPTH_WRITE|bxr.abi.MATF_TWO_SIDED
+    let tint=w.material(clear)
+    let panes: Vec<bxr.Entity> = []
+    for k in 0..4u64 {
+        let id=bake.add(mut w,pane(k))
+        panes.push(w.spawn(id,tint,O))
+    }
+    if s.sliced { s.queue.push(move bake) } else { while !bake.step(mut w,s.lamps) {} }
+
     let park=v(35.0,FLOOR+0.06,0.0)
-    let loose=phys.add(bxr.phys.Body { shape:.Box { half:v(0.83,0.052,0.49) },mass:12.0,pos:park,layer:4,hits:1,angular_damping:1.7 })
-    let glass=bxr.phys.Fragments.new(mut phys,46,v(0.054,0.041,0.009),park)
+    let flaps: Vec<Flap> = []
+    for i in 0..6u64 {
+        let side=if i<2 { SIDES[i] } else { 0.0 }
+        let (mount,half,seam,mass): (math.Vec3,math.Vec3,f32,f32)=match i {
+            0 | 1 => (door_mount(side),v(0.07,0.33,0.695),0.78,24.0)
+            2 => (v(0.0,0.93,1.51),v(DECK,0.05,0.545),0.55,16.0)
+            3 => (v(0.0,0.95,-1.74),v(DECK,0.05,0.315),0.85,12.0)
+            4 => (v(0.0,0.462,2.155),v(0.95,0.08,0.13),0.62,11.0)
+            _ => (v(0.0,0.462,-2.155),v(0.95,0.08,0.11),0.62,11.0)
+        }
+        let m=match i {
+            0 | 1 => door(side)
+            2 => lid(0.96,2.054,mount)
+            3 => lid(-1.421,-2.054,mount)
+            4 => bumper(1.0)
+            _ => bumper(-1.0)
+        }
+        let place=math.Transform.from_rotation_translation(turn(),pose.transform_point3(mount))
+        let look=if i<4 { red } else { chrome }
+        let sheet=painted_sheet(mut w,mut s,move m,place,look)
+        let body=phys.add(bxr.phys.Body { shape:.Box { half },mass,pos:park.add(v(0.0,0.0,3.0*i.to_f32())),layer:4,hits:1,angular_damping:1.8 })
+        flaps.push(Flap { panel:sheet,body,mount,half,seam,side })
+    }
+    let glass=bxr.phys.Fragments.new(mut phys,46,v(0.054,0.041,0.009),park.add(v(0.0,0.0,24.0)))
     let shards: Vec<bxr.Entity> = []
     let shard=w.mesh(bxr.geo.extrude([math.Vec2.new(-0.047,-0.049),math.Vec2.new(0.038,-0.034),math.Vec2.new(0.021,0.074)],0.009))
     let silver=w.material(bxr.Material { color:v(0.16,0.34,0.46),roughness:0.13, metallic:0.8,emissive:v(0.18,0.3,0.4) })
@@ -79,77 +126,94 @@ fn wreck(mut b: Batch,mut w: bxr.World,mut s: Shop,mut phys: bxr.phys.Physics) -
     let spark=w.mesh(bxr.geo.icosphere(0.022,0))
     let flare=w.material(bxr.Material { shade:0,color:v(15.0,2.4,0.14) })
     let sparks=bxr.anim.Particles.new(mut w,spark,flare,168,79)
-    let doors: Vec<Door> = []
-    for side in SIDES {
-        let mount = v(side*0.916,0.618,0.405)
-        let panel = bxr.geo.rounded_box(v(0.117,0.644,0.907),0.042,1)
-        bxr.model.panel_detail(mut panel,0.115,880)
-        for j in 0..3u64 {
-            panel.append(bxr.geo.rounded_box(v(0.034,0.021,0.87),0.006,1),
-                math.Transform.from_translation(v(side*0.057,-0.229+j.to_f32()*0.027,0.0)))
-        }
-        panel.append(bxr.geo.rounded_box(v(0.042,0.04,0.19),0.014,1),math.Transform.from_translation(v(side*0.075,0.23,-0.264)))
-        let red=s.looks[RED]
-        let skin=painted_sheet(mut w,mut s,move panel,math.Transform.from_rotation_translation(turn(),pose.transform_point3(mount)),red)
-        let body = phys.add(bxr.phys.Body { shape:.Box { half:v(0.062,0.322,0.453) }, mass:18.0,pos:park,layer:4,hits:1,angular_damping:1.8 })
-        doors.push(Door { mount,side,body,panel:skin })
-    }
-    Wreck { shell,lid,bonnet:loose,windows,glass,shards,sparks,doors }
+    Wreck { flaps,shell:skin,trim:trims,panes,glass,shards,sparks }
 }
 
-fn Wreck.strike(mut d: Wreck,mut w: bxr.World,mut phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,local: math.Vec3,force: f32) {
+/// Which way a blow at `local` goes when only the place is known: in, and down on what is high.
+fn inward(local: math.Vec3) -> math.Vec3 {
+    v(-local.x*0.9,if local.y>0.9 { -0.8 } else { -0.15 },-local.z*0.3).normalize_or_zero()
+}
+
+/// `local` is the contact and `dir` where it pushes, both in the car's space. `force` is how deep, in metres.
+fn Wreck.strike(mut d: Wreck,mut w: bxr.World,mut phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,local: math.Vec3,dir: math.Vec3,force: f32) {
     let point=at.add(q.mul_vec3(local))
-    let dir=v(-local.x,-0.8,-local.z*0.25).normalize_or_zero()
-    let hit = local.max(v(-0.89,0.62,-1.84)).min(v(0.89,1.55,1.84))
-    let _=d.shell.press(mut w,hit,1.37,dir.scale(force*1.58))
-    // A pillar buckles through the roof even when the jaw catches the glazing.
-    let shoulder = v(hit.x*0.81,1.54,std.f32.clamp(hit.z,-0.93,0.56))
-    let _=d.shell.press(mut w,shoulder,0.91,v(-hit.x*0.12,-force,0.11))
-    for door in mut d.doors {
-        if door.panel.torn || (hit.x*door.side < -0.1 && force < 0.36) { continue }
-        let contact = hit.sub(door.mount).max(v(-0.05,-0.28,-0.37)).min(v(0.05,0.28,0.37))
-        door.angle = std.f32.min(1.45,door.angle+force*3.8)
-        if door.panel.press(mut w,contact,0.81,v(-door.side*force,-force*0.35,0.12),0.51) {
-            let (p,r) = door.pose(at,q,math.Vec3.ONE)
-            phys.teleport(door.body,p,r)
-            phys.set_velocity(door.body,q.mul_vec3(v(door.side*3.95,3.2,1.87)),v(2.7,5.8*door.side,4.15))
-            w.sound(bxr.abi.SND_SLICE,p,0.77,0.64)
-        }
+    let hit=local.max(v(-0.95,0.3,-2.2)).min(v(0.95,1.44,2.2))
+    let wide=0.38+force*1.25
+    let push=dir.scale(force*0.8)
+    let _=d.shell.press(mut w,hit,wide,push)
+    for part in mut d.trim { let _=part.press(mut w,hit,wide,push) }
+    // The pillars give way together, so the roof comes down as one.
+    if hit.y>1.05 || force>CRUSH {
+        let _=d.shell.press(mut w,v(hit.x*0.5,1.43,std.f32.clamp(hit.z,-0.65,0.15)),0.85,v(-hit.x*0.1,-force*0.8,0.0))
     }
     d.hits+=1
+    for i in 0..d.flaps.len() {
+        if d.flaps[i].panel.torn { continue }
+        let mount=d.flaps[i].mount
+        let half=d.flaps[i].half
+        let away=hit.sub(mount).abs().sub(half).max(O).length()
+        if away>0.30 && force<CRUSH { continue }
+        let contact=hit.sub(mount).max(half.neg()).min(half)
+        let side=d.flaps[i].side
+        // A blow beside a lid pushes its edge up. One on top dents it, but there is an engine underneath.
+        let bend=if (i==BONNET || i==BONNET+1) && dir.y> -0.5 { v(dir.x*0.3,0.9,dir.z*0.3).scale(force) } else if i==BONNET && force<CRUSH { push.scale(0.6) } else { push }
+        let share=std.f32.max(1.0-away*2.0,0.35)
+        if side!=0.0 { d.flaps[i].angle=std.f32.min(1.35,d.flaps[i].angle+force*share*0.7) }
+        let seam=d.flaps[i].seam
+        if !d.flaps[i].panel.press(mut w,contact,wide,bend.scale(share),seam) { continue }
+        let (p,r)=d.flaps[i].pose(at,q,math.Vec3.ONE)
+        phys.teleport(d.flaps[i].body,p,r)
+        let out=v(mount.x*3.6,3.1,mount.z*1.15)
+        phys.set_velocity(d.flaps[i].body,q.mul_vec3(out),q.mul_vec3(v(-mount.z*1.6,2.2,-mount.x*4.5)))
+        w.sound(bxr.abi.SND_SLICE,p,0.77,if side!=0.0 { 0.64 } else { 0.48 })
+    }
     w.env.lamp=bxr.Lamp { pos:point.add(v(0.0,0.22,0.17)), reach:2.35, color:v(3.5,0.69,0.08) }
-    d.sparks.burst(point,math.Vec3.Y,52,bxr.anim.Burst { spread:0.94,speed:5.25,life:0.54,size:1.13 })
-    w.sound(bxr.abi.SND_IMPACT,point,0.83,0.56)
-    if !d.glass.broken && (d.hits>=2 || force>0.32) {
-        w.set_shown(d.windows,false)
-        d.glass.shatter(mut phys,at.add(q.mul_vec3(v(0.0,1.29,0.83))),v(0.0,0.38,0.46),0.44)
+    d.sparks.burst(point,math.Vec3.Y,(18.0+force*110.0).to_u64(),bxr.anim.Burst { spread:0.94,speed:3.0+force*7.0,life:0.54,size:1.13 })
+    w.sound(bxr.abi.SND_IMPACT,point,std.f32.min(0.45+force*1.3,1.0),0.74-force*0.5)
+    // The nearest pane goes, if it was close or the blow was hard. One at a time.
+    let near: f32=if force>CRUSH { 9.0 } else if force>0.32 { 1.05 } else if d.hits>=2 { 0.9 } else { 0.35 }
+    let which: u64=4
+    for k in 0..4u64 {
+        let far=hit.distance(PANES[k])
+        if d.whole[k] && far<near { near=far; which=k }
+    }
+    if which<4 {
+        d.whole[which]=false
+        w.set_shown(d.panes[which],false)
+        d.glass.broken=false
+        d.glass.shatter(mut phys,at.add(q.mul_vec3(PANES[which])),q.mul_vec3(PANES[which].sub(v(0.0,1.0,-0.2))),0.34)
         for e in d.shards { w.set_shown(e,true) }
         w.sound(bxr.abi.SND_BURST,point,0.56,1.7)
     }
-    let grip=local.sub(bonnet()).max(v(-0.76,0.0,-0.45)).min(v(0.76,0.0,0.45))
-    // Draw up a ridge beside the crease, leaving daylight through the seam.
-    if d.lid.press(mut w,grip,1.04,v(0.1,force*1.35,0.09),0.83) {
-        phys.teleport(d.bonnet,at.add(q.mul_vec3(bonnet())),q)
-        phys.set_velocity(d.bonnet,v(-2.8,3.9,1.27),v(3.5,0.36,2.9))
-        w.sound(bxr.abi.SND_SLICE,point,0.78,0.45)
+}
+
+/// Whether a flap has come off.
+fn Wreck.off(d: Wreck,i: u64) -> bool { d.flaps[i].panel.torn }
+
+/// A new car, from the old one's sheets.
+fn Wreck.renew(mut d: Wreck,mut w: bxr.World) {
+    d.hits=0
+    d.last=0.0
+    d.shell.restore(mut w)
+    for part in mut d.trim { part.restore(mut w) }
+    for flap in mut d.flaps {
+        flap.panel.restore(mut w)
+        flap.angle=0.0
     }
+    d.glass.broken=false
+    d.whole=[true; 4]
+    for e in d.panes { w.set_shown(e,true) }
+    for e in d.shards { w.set_shown(e,false) }
 }
 
 fn Wreck.show(mut d: Wreck,mut w: bxr.World,phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,scale: math.Vec3,dt: f32) {
-    for e in [d.shell.entity,d.windows] {
-        w.set_pos(e,at)
-        w.set_rot(e,q)
-        w.set_scale(e,scale)
+    place_at(mut w,d.shell.entity,at,q,scale)
+    for part in d.trim { place_at(mut w,part.entity,at,q,scale) }
+    for e in d.panes { place_at(mut w,e,at,q,scale) }
+    for flap in d.flaps {
+        let (pos,rot)=if flap.panel.torn { phys.pose(flap.body) } else { flap.pose(at,q,scale) }
+        place_at(mut w,flap.panel.entity,pos,rot,if flap.panel.torn { math.Vec3.ONE } else { scale })
     }
-    for door in d.doors {
-        let (pos,rot) = if door.panel.torn { phys.pose(door.body) } else { door.pose(at,q,scale) }
-        w.set_pos(door.panel.entity,pos)
-        w.set_rot(door.panel.entity,rot)
-        w.set_scale(door.panel.entity,if door.panel.torn { math.Vec3.ONE } else { scale })
-    }
-    let (p,r)=if d.lid.torn { phys.pose(d.bonnet) } else { (at.add(q.mul_vec3(bonnet().mul(scale))),q) }
-    w.set_pos(d.lid.entity,p)
-    w.set_rot(d.lid.entity,r)
     if d.glass.broken {
         for i in 0..d.shards.len() {
             let (pos,rot)=phys.pose(d.glass.pieces[i])
@@ -158,4 +222,10 @@ fn Wreck.show(mut d: Wreck,mut w: bxr.World,phys: bxr.phys.Physics,at: math.Vec3
         }
     }
     d.sparks.step(mut w,dt)
+}
+
+priv fn place_at(mut w: bxr.World,e: bxr.Entity,at: math.Vec3,q: math.Quat,scale: math.Vec3) {
+    w.set_pos(e,at)
+    w.set_rot(e,q)
+    w.set_scale(e,scale)
 }

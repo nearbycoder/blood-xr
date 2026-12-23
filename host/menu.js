@@ -17,6 +17,7 @@ const WASM = new URL('../dist/menu.wasm', import.meta.url);
 /** The rig is worked out from the head, so it trembles in its last digits while nobody moves. Changes
  * smaller than this, in metres and radians, wait until they add up. */
 const STILL = 2e-4;
+const HOME = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
 
 let compiled = null;
 /** The menu's code, fetched once for a page. Null when it isn't there: a session then has no menu. */
@@ -36,12 +37,12 @@ function code() {
 }
 
 export class Menu {
-  #x; #does; #rig = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
+  #x; #does; #rig = { ...HOME };
   #room = new Float32Array(7); #mask = new Float32Array(4);
   #stood = new Float32Array(4); #exposure = 0; #table = null; #once = 0; #new = true; #holds = 0;
   #sent = { inst: null, draws: null, instanceCount: 0, drawCount: 0 };
 
-  /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `edit(how)`, `pulse` and `play`. */
+  /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `room(on)`, `edit(how)`, `pulse` and `play`. */
   static async create(does) {
     const module = await code();
     return module && new Menu(new Experience(new WebAssembly.Instance(module, {}).exports), does);
@@ -56,7 +57,7 @@ export class Menu {
   }
 
   get open() { return (this.#holds & abi.HOLDS_OPEN) !== 0; }
-  /** Opens or closes at the next frame. */
+  /** Opens or closes at the next frame. One that is open already comes to where the person looks. */
   show(on = true) { this.#once = on ? abi.MENU_OPEN : abi.MENU_CLOSE; }
   /** Its own instance, for tests. */
   get instance() { return this.#x; }
@@ -107,8 +108,10 @@ export class Menu {
   after(world, renderer) {
     const x = this.#x;
     const calls = x.out[abi.OUT_DRAWS];
-    // Read while it is closed too: where it was pinned is a place in the world.
-    this.#readRig(world.input);
+    // Read while it is closed too: where it was pinned is a place in the world. In the person's own room
+    // nothing has moved the head, and the world is remembered as it stood.
+    if (world.bare) Object.assign(this.#rig, HOME);
+    else this.#readRig(world.input);
     if (!calls) {
       renderer.overlay = null;
       return;
@@ -216,6 +219,7 @@ export class Menu {
         case abi.EVENT_HOME: does.home(); break;
         case abi.EVENT_EXIT: does.leave(); break;
         case abi.EVENT_EDIT: does.edit(a); break;
+        case abi.EVENT_ROOM: does.room(a !== 0); break;
         default:
       }
     }

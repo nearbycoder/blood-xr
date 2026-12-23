@@ -309,6 +309,32 @@ vec4 inside(int kind, inout vec3 q, inout vec3 n, vec3 way) {
     c = mix(c, vec3(1.0, 0.86, 0.50), smoothstep(0.2, 0.0, r));
     return vec4(c, 1.0);
   }
+  if (kind >= 14) {
+    // A limb: skin, a little fat, bundles of muscle, and the bones along the middle.
+    float limb, bone;
+    if (kind == 14) {
+      limb = join(rod(q, vec3(-0.82, 0.02, 0.0), vec3(-0.12, -0.10, 0.0), 0.19, 0.135), rod(q, vec3(-0.12, -0.10, 0.0), vec3(0.46, 0.06, 0.0), 0.145, 0.085), 0.08);
+      limb = join(limb, egg(q, vec3(0.60, 0.10, 0.0), vec3(0.18, 0.14, 0.075)), 0.08);
+      bone = rod(q, vec3(-0.92, 0.02, 0.0), vec3(-0.14, -0.10, 0.0), 0.060, 0.056);
+      bone = min(bone, min(rod(q, vec3(-0.10, -0.09, 0.050), vec3(0.46, 0.06, 0.036), 0.036, 0.030), rod(q, vec3(-0.10, -0.09, -0.050), vec3(0.46, 0.06, -0.036), 0.036, 0.030)));
+    } else {
+      limb = join(rod(q, vec3(-0.80, -0.06, 0.0), vec3(-0.02, 0.05, 0.0), 0.25, 0.150), rod(q, vec3(-0.02, 0.05, 0.0), vec3(0.68, -0.03, 0.0), 0.150, 0.085), 0.08);
+      limb = join(limb, egg(q, vec3(0.22, -0.06, 0.0), vec3(0.28, 0.14, 0.14)), 0.10);
+      limb = join(limb, rod(q, vec3(0.75, -0.07, 0.0), vec3(0.80, 0.32, 0.0), 0.095, 0.080), 0.08);
+      bone = rod(q, vec3(-0.88, -0.05, 0.0), vec3(-0.04, 0.05, 0.0), 0.075, 0.075);
+      bone = min(bone, min(rod(q, vec3(0.02, 0.06, 0.020), vec3(0.68, -0.02, 0.012), 0.058, 0.044), rod(q, vec3(0.04, 0.0, -0.075), vec3(0.68, -0.04, -0.045), 0.024, 0.022)));
+      bone = min(bone, rod(q, vec3(0.75, -0.05, 0.0), vec3(0.80, 0.28, 0.0), 0.045, 0.035));
+    }
+    vec2 k = cells(q * vec3(3.0, 13.0, 13.0));
+    vec3 c = mix(vec3(0.36, 0.018, 0.020), vec3(0.58, 0.070, 0.050), 0.5 + 0.3 * fine);
+    c = mix(c, vec3(0.80, 0.40, 0.30), smoothstep(0.10, 0.02, k.y - k.x) * 0.6);
+    c = mix(c, vec3(0.90, 0.62, 0.26), smoothstep(-0.040, -0.028, limb + 0.005 * fine));
+    c = mix(c, m_color.rgb, smoothstep(-0.014, -0.008, limb));
+    c = mix(c, vec3(0.30, 0.012, 0.016), smoothstep(0.022, 0.008, bone));
+    c = mix(c, vec3(0.93, 0.84, 0.66), smoothstep(0.006, -0.002, bone));
+    c = mix(c, mix(vec3(0.44, 0.010, 0.014), vec3(0.72, 0.17, 0.10), 0.5 + 0.4 * grain), smoothstep(-0.022, -0.030, bone));
+    return vec4(c, 0.8);
+  }
   // A bag: nothing but blood in it.
   return vec4(mix(vec3(0.24, 0.002, 0.004), vec3(0.46, 0.006, 0.010), 0.5 + 0.3 * fine), 1.0);
 }
