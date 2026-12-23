@@ -72,7 +72,11 @@ try {
     const took = [row.changed, row.answer, since()];
     took.forEach((v, i) => { total[i] += v ?? 0; });
     console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.steps.length > 1 ? ` changed at ${row.steps.join(', ')}` : ''}${row.drafts.length ? ` and as it was written at ${row.drafts.join(', ')}` : ''}${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
-    if (o.shots) await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
+    if (o.shots) {
+      await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
+      const { image } = await page.evaluate(() => app.live.screenshot(1600));
+      writeFileSync(join(o.shots, `world-${key}.jpg`), Buffer.from(image, 'base64'));
+    }
     row = null;
     await page.waitForTimeout(1500);
   }
