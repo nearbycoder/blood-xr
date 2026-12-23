@@ -931,7 +931,8 @@ function pipelineKey(shade, flags, textured) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
   if (shade !== abi.SHADE_LIT) flags &= ~abi.MATF_CUT;
-  return shade | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
+  // Three bits hold the shade, and SHADE_WET's own number is larger.
+  return (shade === abi.SHADE_WET ? 7 : shade) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
 }
 
 /** WebGPU multisamples by 4 or not at all. */
