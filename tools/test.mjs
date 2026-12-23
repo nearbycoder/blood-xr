@@ -1,0 +1,222 @@
+// Runs every check at once and prints a line for each: node tools/test.mjs [name ...]
+//   --jobs N        how many run at a time
+//   --software-gpu  for machines without a GPU: Chrome draws on the processor, and the tests that
+//                   can't run that way are listed as skipped
+//   --build         only build what the browser tests need
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { toolEnv } from './build.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const env = toolEnv();
+const logs = join(root, 'dist/test-logs');
+const LONGEST = 300_000; // milliseconds for one suite
+
+/** What a processor drawing the picture can't do, by browser test file. */
+const NEEDS_GPU = {
+  gpu: { why: "Chrome's software WebGPU can't copy a picture into a texture" },
+  'gpu-parity': { why: 'it compares WebGL2 with WebGPU, see gpu' },
+};
+
+/**
+ * Every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
+ * own because `blood build` leaves out whatever is under one called `tests`.
+ */
+function packages() {
+  const list = [];
+  for (const [from, to] of [['demos', 'dist'], ['fixtures', 'dist/fixtures']]) {
+    if (!existsSync(join(root, from))) continue;
+    for (const name of readdirSync(join(root, from))) {
+      if (existsSync(join(root, from, name, 'package.blood'))) list.push([`${from}/${name}`, `${to}/${name}.wasm`]);
+    }
+  }
+  return list;
+}
+
+/** Builds them all. Costs a tenth of a second when nothing changed. */
+function buildAll() {
+  mkdirSync(join(root, 'dist/fixtures'), { recursive: true });
+  const failed = [];
+  for (const [folder, out] of packages()) {
+    try {
+      execFileSync('blood', ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', out], {
+        cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      failed.push(`${folder}\n${error.stdout ?? ''}${error.stderr ?? error.message}`);
+    }
+  }
+  return failed;
+}
+
+const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];
+
+/** Every suite. Each is one process, or a few that must follow one another. */
+function suites(software) {
+  const list = [
+    // `blood` refuses to test while it is checking, so these two take turns.
+    { name: 'blood', runs: [['blood', 'check'], ['blood', 'test']] },
+    { name: 'unit', runs: [nodeTest(...globSync(['host/**/*.test.mjs', 'tests/unit/*.test.mjs'], { cwd: root }))] },
+  ];
+  for (const file of globSync('tests/e2e/*.test.mjs', { cwd: root }).sort()) {
+    const name = basename(file, '.test.mjs');
+    const rule = software ? NEEDS_GPU[name] : null;
+    const only = rule?.tests ? [`--test-skip-pattern=${rule.tests}`] : [];
+    list.push({
+      name, browser: true, why: rule?.why, skip: rule && !rule.tests,
+      runs: [nodeTest('--test-timeout=60000', ...only, file)],
+    });
+  }
+  return list;
+}
+
+/** Seconds each suite took last time, so that the slow ones can start first. */
+function lastTimes() {
+  try {
+    return JSON.parse(readFileSync(join(logs, 'times.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+let stopping = false;
+const running = new Set();
+
+function run([command, ...args], extra) {
+  return new Promise((done) => {
+    // A group of its own, so that stopping it also stops what it started.
+    const child = spawn(command, args, { cwd: root, env: { ...env, ...extra }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    running.add(child);
+    let text = '';
+    const keep = (chunk) => { text += chunk; };
+    child.stdout.setEncoding('utf8').on('data', keep);
+    child.stderr.setEncoding('utf8').on('data', keep);
+    const timer = setTimeout(() => {
+      text += `\nstopped after ${LONGEST / 1000} s\n`;
+      stop(child);
+    }, LONGEST);
+    child.on('error', (error) => { text += `${error.message}\n`; });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      running.delete(child);
+      done({ ok: code === 0, text });
+    });
+  });
+}
+
+function stop(child) {
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch { /* it has just ended by itself */ }
+}
+
+/** Passed, failed and skipped, from what node or blood printed last. */
+function count(text) {
+  const node = (word) => Number(text.match(new RegExp(`^ℹ ${word} (\\d+)`, 'm'))?.[1] ?? 0);
+  const blood = text.match(/^ok listed=.* passed=(\d+) failed=(\d+) skipped=(\d+)/m)
+    ?? text.match(/passed=(\d+) failed=(\d+) skipped=(\d+)/);
+  if (blood) return { pass: +blood[1], fail: +blood[2], skipped: +blood[3] };
+  return { pass: node('pass'), fail: node('fail') + node('cancelled'), skipped: node('skipped') };
+}
+
+/** The part of a failed suite's output that says why. */
+function reason(text) {
+  const at = text.lastIndexOf('✖ failing tests:');
+  const part = at >= 0 ? text.slice(at) : text;
+  const lines = part.trimEnd().split('\n');
+  return (at >= 0 ? lines.slice(0, 80) : lines.slice(-60)).map((line) => `    ${line}`).join('\n');
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { jobs: { type: 'string' }, 'software-gpu': { type: 'boolean' }, build: { type: 'boolean' } },
+  });
+  const software = values['software-gpu'] ?? process.env.BXR_GPU === 'software';
+  // Each browser keeps two or three cores busy, and some tests watch the clock.
+  const jobs = Number(values.jobs ?? Math.max(2, Math.floor(availableParallelism() / 2)));
+  const began = performance.now();
+
+  const all = suites(software);
+  const unknown = positionals.filter((name) => !all.some((s) => s.name === name));
+  if (unknown.length) {
+    console.error(`No suite named ${unknown.join(', ')}. There are: ${all.map((s) => s.name).join(', ')}.`);
+    process.exit(2);
+  }
+  const chosen = positionals.length ? all.filter((s) => positionals.includes(s.name)) : all;
+
+  if (values.build || chosen.some((s) => s.browser)) {
+    const failed = buildAll();
+    const seconds = ((performance.now() - began) / 1000).toFixed(1);
+    console.log(`${failed.length ? '✖' : '✔'} build         ${String(packages().length).padStart(4)} built${' '.repeat(15)}${seconds.padStart(6)} s`);
+    if (failed.length) {
+      console.error(failed.join('\n'));
+      process.exit(1);
+    }
+    if (values.build) return;
+  }
+
+  mkdirSync(logs, { recursive: true });
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => {
+      stopping = true;
+      running.forEach(stop);
+      process.exitCode = 1;
+    });
+  }
+
+  const total = { pass: 0, fail: 0, skipped: 0 };
+  const broken = [];
+  const times = lastTimes();
+  const queue = [...chosen].sort((a, b) => (times[b.name] ?? 99) - (times[a.name] ?? 99));
+  const lane = async () => {
+    for (let suite; !stopping && (suite = queue.shift());) {
+      if (suite.skip) {
+        console.log(`– ${suite.name.padEnd(13)} skipped: ${suite.why}`);
+        continue;
+      }
+      const start = performance.now();
+      let text = '';
+      let ok = true;
+      for (const command of suite.runs) {
+        const result = await run(command, software ? { BXR_GPU: 'software' } : {});
+        text += result.text;
+        ok &&= result.ok;
+        if (!ok) break;
+      }
+      writeFileSync(join(logs, `${suite.name}.log`), text);
+      if (stopping) return;
+      const n = count(text);
+      // A suite that ran nothing would otherwise look like one that passed.
+      if (ok && !n.pass) {
+        ok = false;
+        text += '\nno test ran\n';
+      }
+      for (const key of Object.keys(total)) total[key] += n[key];
+      const seconds = ((performance.now() - start) / 1000).toFixed(1);
+      times[suite.name] = Number(seconds);
+      const counts = `${String(n.pass).padStart(4)} passed${n.fail ? `, ${n.fail} failed` : ''}${n.skipped ? `, ${n.skipped} skipped` : ''}`;
+      console.log(`${ok ? '✔' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s${suite.why ? `   left out: ${suite.why}` : ''}`);
+      if (!ok) {
+        broken.push(suite.name);
+        console.log(reason(text));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: jobs }, lane));
+  if (stopping) return;
+  writeFileSync(join(logs, 'times.json'), JSON.stringify(times));
+
+  const seconds = ((performance.now() - began) / 1000).toFixed(1);
+  console.log(`\n${total.pass} passed, ${total.fail} failed, ${total.skipped} skipped in ${seconds} s. Logs: dist/test-logs`);
+  if (broken.length) {
+    console.log(`Failed: ${broken.join(', ')}`);
+    process.exitCode = 1;
+  }
+}
+
+await main();
