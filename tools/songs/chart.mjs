@@ -171,7 +171,6 @@ function blood(tracks) {
 /// that and run it again.
 namespace slicer
 
-@derive(Copy)
 pub struct Track {
     pub title: str
     pub genre: str
