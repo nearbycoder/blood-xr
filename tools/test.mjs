@@ -23,7 +23,7 @@ const NEEDS_GPU = {
   'gpu-parity': { why: 'it compares WebGL2 with WebGPU, see gpu' },
   // With `tests`, only those are left out.
   flat: { tests: 'upward flick', why: 'it measures the speed of a flick, which needs even frames' },
-  site: { tests: 'what is written can be read', why: 'it looks at pages with a world running behind them' },
+  site: { tests: 'what is written can be read|worlds wake|opens to fill the window', why: 'they run full worlds in the page and wait on them' },
   'live-panel': { why: 'its hands and its agent act within moments of a real frame rate' },
 };
 
