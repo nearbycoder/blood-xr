@@ -20,6 +20,9 @@ export const chromeArgs = ({ multiview = false } = {}) => [
 // so what is clicked and where doesn't change.
 const COARSE = everywhere ? { deviceScaleFactor: 0.25 } : {};
 
+/** Waits until a new page has been drawn. Chrome drops keys that arrive before that. */
+export const drawn = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+
 export async function open(path, { headset = false, multiview = false, viewport = { width: 1280, height: 720 } } = {}) {
   const { server, port } = await serve();
   const browser = await chromium.launch({ channel: 'chrome', headless: true, args: chromeArgs({ multiview }) });
