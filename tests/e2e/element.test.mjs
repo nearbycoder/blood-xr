@@ -76,6 +76,12 @@ test('a poster waits for a press, nothing on the page moves, and focus follows',
   assert.equal(await page.evaluate(() => el.shadowRoot.activeElement?.localName), 'canvas');
   assert.equal(await page.getByRole('application', { name: 'Red cubes' }).count(), 1);
 
+  // A frame shows where the focus is for somebody on the keys, and not after a click.
+  const frame = () => page.evaluate(() => getComputedStyle(el.shadowRoot.querySelector('canvas')).outlineStyle);
+  assert.equal(await frame(), 'solid');
+  await page.locator('blood-xr').click();
+  assert.equal(await frame(), 'none');
+
   // Keys reach the experience through the shadow root, and walk.
   const headZ = () => page.evaluate(async () => el.app.x.input[(await import('/host/abi.js')).IN_HEAD + 2]);
   const from = await headZ();
@@ -89,6 +95,16 @@ test('a poster waits for a press, nothing on the page moves, and focus follows',
   assert.equal(await page.evaluate(() => window.shift), 0);
   assert.deepEqual(await events(), ['ready']);
   assert.deepEqual(errors, []);
+});
+
+test('starting with a click leaves no focus frame', async (t) => {
+  const { page, ready } = await show(t, `<blood-xr src="${HELLO}" poster='${POSTER}' activate="click"></blood-xr>`);
+  await page.getByRole('button', { name: /Start/ }).click();
+  await ready();
+  assert.deepEqual(await page.evaluate(() => {
+    const canvas = el.shadowRoot.activeElement;
+    return [canvas?.localName, getComputedStyle(canvas).outlineStyle];
+  }), ['canvas', 'none']);
 });
 
 test('a published build runs as well as one with live editing in it', async (t) => {

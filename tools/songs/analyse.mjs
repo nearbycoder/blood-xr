@@ -1,11 +1,14 @@
 // Finds the beat of a song and what happens on each sixteenth of it. Plain arithmetic on samples, so
 // it can be tested on music whose beat is known.
 
+import { parentPort, workerData } from 'node:worker_threads';
+
 /** What `analyse` expects: mono, at this rate. */
 export const RATE = 24000;
 const HOP = 120;
 const SIZE = 1024;
 const STEP = HOP / RATE;
+const COLOURS = 24;
 // Edges of the bands onsets are looked for in: kick and bass, voice and leads, snare, hats.
 const BANDS = [[30, 160], [160, 1500], [1500, 5000], [5000, 11500]];
 // How long after a hit its rise in the spectrum peaks, less half a window. Measured on music drawn at known times.
@@ -48,6 +51,15 @@ function listen(samples) {
   const power = new Float64Array(frames);
   const chroma = Array.from({ length: frames }, () => null);
   const height = new Float64Array(frames);
+  // The colour of the sound, in 24 steps from 40 Hz up: what changes when a new section begins.
+  const colour = new Float64Array(frames * COLOURS);
+  const step = new Int8Array(SIZE / 2);
+  const width = new Float64Array(COLOURS);
+  for (let k = 0; k < SIZE / 2; k++) {
+    step[k] = Math.floor((COLOURS * Math.log((k * RATE) / SIZE / 40)) / Math.log(11000 / 40));
+    if (step[k] >= 0 && step[k] < COLOURS) width[step[k]]++;
+    else step[k] = -1;
+  }
   const re = new Float64Array(SIZE);
   const im = new Float64Array(SIZE);
   // Compared with 15 ms earlier, so a rise that takes a few frames counts whole.
@@ -73,6 +85,7 @@ function listen(samples) {
         sum += Math.max(0, level - before[k]);
         before[k] = level;
         total += p;
+        if (step[k] >= 0) colour[f * COLOURS + step[k]] += level / width[step[k]];
         const hz = k * bin;
         if (notes && hz > 90 && hz < 1500) notes[(((Math.round(12 * Math.log2(hz / 440)) + 69) % 12) + 12) % 12] += Math.sqrt(p);
         // The strongest partial where tunes are, leaning upwards because basses are louder.
@@ -86,7 +99,7 @@ function listen(samples) {
     power[f] = total;
     chroma[f] = notes;
   }
-  return { frames, rise, power, chroma, height };
+  return { frames, rise, power, chroma, height, colour };
 }
 
 /** Takes away the local average, so a loud passage doesn't outvote a quiet one. */
@@ -105,10 +118,18 @@ function flatten(x, radius) {
 function pulse(x, hz, from = 0, to = x.length) {
   let re = 0;
   let im = 0;
+  // Turning a pointer by a fixed step costs a tenth of asking for a sine each time.
+  const turn = 2 * Math.PI * hz * STEP;
+  const c = Math.cos(turn);
+  const d = Math.sin(turn);
+  let x0 = Math.cos(turn * from);
+  let y0 = Math.sin(turn * from);
   for (let i = from; i < to; i++) {
-    const a = 2 * Math.PI * hz * i * STEP;
-    re += x[i] * Math.cos(a);
-    im += x[i] * Math.sin(a);
+    re += x[i] * x0;
+    im += x[i] * y0;
+    const next = x0 * c - y0 * d;
+    y0 = x0 * d + y0 * c;
+    x0 = next;
   }
   return { size: Math.hypot(re, im) / (to - from), turn: Math.atan2(im, re) / (2 * Math.PI) };
 }
@@ -128,11 +149,11 @@ const most = (x, time, reach) => {
 /**
  * Finds the tempo near `bpm`, beat and bars of a song, and what lands on each sixteenth.
  * `offset` is where beat 0, the first beat of a bar, falls in seconds. `drift` is how far, in
- * seconds, the music strays from a steady beat, for each group of 16 beats. `shift`, 0 to 3,
+ * seconds, the music strays from a steady beat, for each group of 8 beats; `wander` says when. `shift`, 0 to 3,
  * moves the bar line by that many beats when the guess was wrong.
  */
 export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
-  const { frames, rise, power, chroma, height } = listen(samples);
+  const { frames, rise, power, chroma, height, colour } = listen(samples);
   const bands = rise.map((x) => flatten(x, 60));
   const all = new Float64Array(frames);
   for (let i = 0; i < frames; i++) all[i] = bands[0][i] * 1.2 + bands[1][i] * 0.7 + bands[2][i] + bands[3][i] * 0.6;
@@ -167,35 +188,56 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     if (size > top) [top, zero] = [size, phase];
   }
 
-  // Straighten the grid against the hits themselves: each group of 16 beats says how far off it is.
-  const strays = () => {
-    const list = [];
-    for (let k = 0; zero + (k + 16) * beat < frames * STEP; k += 16) {
-      const from = Math.round((zero + (k - 0.5) * beat) / STEP);
-      const slice = all.subarray(Math.max(from, 0), Math.round((zero + (k + 15.5) * beat) / STEP));
-      let bestAt = 0;
-      let bestSum = -1;
-      for (let d = -0.03; d <= 0.03; d += 0.001) {
-        let sum = 0;
-        for (let i = 0; i < 64; i++) sum += at(all, zero + (k + i / 4) * beat + d) * (i % 4 ? 0.5 : 1);
-        if (sum > bestSum) [bestSum, bestAt] = [sum, d];
+  // Music that was made rather than programmed wanders. Every 8 beats has a curve of how well the hits
+  // fit for each shift; the path through all of them that never jumps is where the beat really went.
+  const REACH = 90;
+  const path = () => {
+    const groups = [];
+    for (let k = 0; zero + (k + 8) * beat < frames * STEP; k += 8) {
+      const fits = new Float64Array(2 * REACH + 1);
+      let mean = 0;
+      for (let d = -REACH; d <= REACH; d++) {
+        for (let i = 0; i < 32; i++) {
+          const time = zero + (k + i / 4) * beat + d * 0.002;
+          fits[d + REACH] += (i % 4 ? 0.35 : 1) * at(all, time) + (i % 4 ? 0 : 0.8 * at(bands[0], time) + 0.5 * at(bands[2], time));
+        }
+        mean += fits[d + REACH] / fits.length;
       }
-      // A passage with hardly any hits has no say.
-      const loud = slice.reduce((s, v) => s + v, 0) / slice.length;
-      list.push({ beat: k + 8, off: bestAt, sure: bestSum / (loud * 40 + 1e-9) > 1.5 && loud > 0.15 });
+      groups.push(fits.map((v) => v - mean));
     }
-    return list;
+    // Moving by 2 ms from one group to the next costs a little, so silence keeps the course it had.
+    const cost = groups.map((g) => g.reduce((m, v) => Math.max(m, v), 0)).sort((a, b) => a - b)[groups.length >> 1] * 0.06;
+    const from = [];
+    let sums = groups[0].slice();
+    for (const fits of groups.slice(1)) {
+      const next = new Float64Array(fits.length);
+      const back = new Int16Array(fits.length);
+      for (let d = 0; d < fits.length; d++) {
+        let top = -Infinity;
+        for (let e = Math.max(0, d - 8); e <= Math.min(fits.length - 1, d + 8); e++) {
+          const v = sums[e] - cost * Math.abs(d - e);
+          if (v > top) [top, back[d]] = [v, e];
+        }
+        next[d] = top + fits[d];
+      }
+      from.push(back);
+      sums = next;
+    }
+    let d = sums.indexOf(Math.max(...sums));
+    const list = [d];
+    for (let g = from.length - 1; g >= 0; g--) list.unshift((d = from[g][d]));
+    return list.map((v, g) => ({ beat: g * 8 + 4, off: (v - REACH) * 0.002 }));
   };
-  for (let turn = 0; turn < 3; turn++) {
-    const list = strays().filter((s) => s.sure);
-    if (list.length < 3) break;
+  // The steady beat that fits the whole path best.
+  for (let turn = 0; turn < 4; turn++) {
+    const list = path();
     const slopes = [];
     for (const a of list) for (const b of list) if (b.beat - a.beat >= 32) slopes.push((b.off - a.off) / (b.beat - a.beat));
     const slope = median(slopes);
-    const base = median(list.map((s) => s.off - slope * s.beat));
-    zero += base;
+    zero += median(list.map((s) => s.off - slope * s.beat));
     beat += slope;
   }
+  const wander = path().map((s) => ({ time: zero + s.beat * beat + s.off, off: s.off }));
   zero += LATE;
 
   // Which beat starts the bar: where chords change, the bass lands and sections begin.
@@ -216,21 +258,44 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     for (let f = from; f < to; f++) sum += power[f];
     return 10 * Math.log10(sum / Math.max(1, to - from) + 1e-6);
   });
+  // Sections begin on the first beat of a bar. A beat begins one if the two bars after it sound more
+  // unlike the two before it than at any beat nearby.
+  const hues = Array.from({ length: beats }, (_, k) => {
+    const sum = new Float64Array(COLOURS);
+    const from = Math.max(0, Math.round((zero + k * beat) / STEP));
+    const to = Math.min(frames, Math.round((zero + (k + 1) * beat) / STEP));
+    for (let f = from; f < to; f++) for (let c = 0; c < COLOURS; c++) sum[c] += colour[f * COLOURS + c] / (to - from);
+    return sum;
+  });
+  const fresh = hues.map((_, k) => {
+    if (k < 8 || k > beats - 8) return 0;
+    let size = 0;
+    for (let c = 0; c < COLOURS; c++) {
+      let turn = 0;
+      for (let i = 0; i < 8; i++) turn += hues[k + i][c] - hues[k - 1 - i][c];
+      size += turn * turn;
+    }
+    return Math.sqrt(size);
+  });
+  const usual = fresh.reduce((s, v) => s + v, 0) / beats;
+  const swing = Math.sqrt(fresh.reduce((s, v) => s + (v - usual) ** 2, 0) / beats);
+  const starts = [0, 0, 0, 0];
+  fresh.forEach((v, k) => {
+    if (v > usual + 0.5 * swing && v >= Math.max(...fresh.slice(Math.max(0, k - 6), k + 7))) starts[k % 4]++;
+  });
   const bars = [0, 1, 2, 3].map((first) => {
     let change = 0;
     let low = 0;
     let snare = 0;
-    let turn = 0;
     let n = 0;
     for (let k = first; k < beats; k += 4) {
       const time = zero + k * beat;
       if (k > 0) change += 1 - tones[k].reduce((s, v, i) => s + v * tones[k - 1][i], 0);
       low += most(bands[0], time, 0.02);
       snare += most(bands[2], time + beat, 0.02) + most(bands[2], time + 3 * beat, 0.02) - most(bands[2], time, 0.02) - most(bands[2], time + 2 * beat, 0.02);
-      if (k > 0) turn += Math.max(0, Math.abs(loud[k] - loud[k - 1]) - 3);
       n++;
     }
-    return { first, change: change / n, low: low / n, snare: snare / n, turn: turn / n };
+    return { first, change: change / n, low: low / n, snare: snare / n, starts: starts[first] };
   });
   const share = (key) => {
     const list = bars.map((b) => b[key]);
@@ -238,8 +303,13 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
     const size = Math.max(...list) - lo || 1;
     return (b) => (b[key] - lo) / size;
   };
-  const [change, low, snare, turn] = ['change', 'low', 'snare', 'turn'].map(share);
-  const votes = bars.map((b) => change(b) * 1.3 + low(b) * 0.7 + snare(b) * 0.5 + turn(b));
+  const [change, low, snare] = ['change', 'low', 'snare'].map(share);
+  // A song that opens right on a beat most likely opens with a bar. One that fades in says nothing.
+  const peak = power.reduce((m, v) => Math.max(m, v), 0);
+  const opens = (power.findIndex((v) => v > peak * 0.003) * STEP - zero) / beat;
+  const opening = Math.abs(opens - Math.round(opens)) < 0.12 ? ((Math.round(opens) % 4) + 4) % 4 : -1;
+  const sections = Math.max(1, starts.reduce((s, v) => s + v, 0));
+  const votes = bars.map((b) => change(b) + low(b) * 0.5 + snare(b) * 0.6 + (3 * b.starts) / sections + (b.first === opening ? 0.8 : 0));
   const first = (votes.indexOf(Math.max(...votes)) + shift) % 4;
   const ordered = [...votes].sort((a, b) => b - a);
 
@@ -282,9 +352,11 @@ export function analyse(samples, { bpm: wanted, spread = 0.06, shift = 0 }) {
 
   return {
     bpm: 60 / beat, offset, beats: whole, hits, notes, energy, root: key(tones),
-    drift: strays().filter((s) => s.sure).map((s) => s.off + LATE),
+    drift: wander.map((s) => s.off), wander,
     /** How clearly the bar line won, 0 for a tie. Under about 0.4 somebody should listen. */
     sure: ordered[0] - ordered[1],
+    /** How many sections begin on each beat of the bar. Nearly all should be on the first. */
+    starts: starts.map((_, i) => starts[(i + first) % 4]),
   };
 }
 
@@ -310,4 +382,9 @@ function key(tones) {
     }
   }
   return 43 + ((best[1] - 43 + 120) % 12);
+}
+
+// This file is also the worker that `chart.mjs` measures several songs at once with.
+if (parentPort && workerData === 'bxr-songs') {
+  parentPort.on('message', ({ samples, options }) => parentPort.postMessage(analyse(samples, options)));
 }

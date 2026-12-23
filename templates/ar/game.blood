@@ -1,0 +1,400 @@
+/// Flowers for your own table: point at a flat surface and press to plant one.
+namespace template
+
+/// What to ask the headset for.
+pub const WANTS: u32 = bxr.abi.WANT_AR | bxr.abi.WANT_VR | bxr.abi.WANT_HANDS | bxr.abi.WANT_PLANES
+
+/// What an agent may ask for here, beyond moving things about. See docs/AGENTS-IN-WORLD.md.
+pub const TOOLS: str = r#"[{
+    "name": "plant",
+    "description": "Plant flowers here and there on the table.",
+    "params": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 24}}, "required": ["count"]}
+}]"#
+
+/// Planting one more moves the oldest.
+const FLOWERS: u64 = 24
+/// How many come up by themselves.
+const FIRST: u64 = 7
+const TALL: f32 = 0.24
+/// The round table for when the headset reports no surfaces, and where it stands on a page.
+const TABLE: f32 = 0.42
+const STAND: math.Vec3 = math.Vec3 { x: 0.0, y: 1.2, z: -0.95 }
+/// The label the browser gives tables and desks.
+const LABEL_TABLE: u32 = 4
+/// Behind the flowers and above them, seen from the person.
+const PANEL_BACK: f32 = 0.30
+const PANEL_UP: f32 = 0.52
+/// Nowhere anyone will look.
+const AWAY: math.Vec3 = math.Vec3 { x: 0.0, y: -50.0, z: 0.0 }
+
+@derive(Copy)
+struct Flower {
+    /// The middle of the stem. The petals are its child, and the eye is theirs.
+    entity: bxr.Entity
+    planted: bool
+    /// Where the stem meets the surface.
+    root: math.Vec3
+    place: bxr.anim.Spring3
+    grown: bxr.anim.Spring
+    size: f32
+    turn: f32
+}
+
+pub struct Game {
+    tracker: bxr.input.Tracker
+    hands: Hands
+    grabber: bxr.interact.Grabber
+    flowers: Vec<Flower>
+    /// The one to plant next.
+    next: u64
+    /// Where the flowers and the panel are gathered.
+    table: math.Vec3
+    /// The table is a real one that the headset found.
+    found: bool
+    mode: u32
+    furniture: Vec<bxr.Entity>
+    /// Marks the pretend table's edge in the person's room.
+    edge: bxr.Entity
+    /// Shows where the next flower would go, for each hand.
+    marks: Vec<bxr.Entity>
+    butterfly: bxr.Entity
+    wings: [bxr.Entity; 2]
+    panel: bxr.ui.Panel
+    count: bxr.ui.Id
+    clear: bxr.ui.Id
+    /// Seconds since the first flower was due.
+    age: f32
+}
+
+pub fn setup(mut w: bxr.World) -> Game {
+    w.env.sky_top = math.Vec3.new(0.12, 0.42, 1.1)
+    w.env.sky_horizon = math.Vec3.new(1.5, 1.6, 1.5)
+    w.env.sky_ground = math.Vec3.new(0.20, 0.30, 0.10)
+    w.env.sun_dir = math.Vec3.new(-0.5, -0.8, -0.5)
+    w.env.sun_color = math.Vec3.new(3.0, 2.8, 2.4)
+
+    let grass = w.material(bxr.Material { color: math.Vec3.new(0.07, 0.17, 0.025), roughness: 1.0 })
+    let wood = w.material(bxr.Material { color: math.Vec3.new(0.42, 0.20, 0.085), roughness: 0.7 })
+    let green = w.material(bxr.Material { color: math.Vec3.new(0.03, 0.17, 0.02), roughness: 0.8 })
+    let petal = w.material(bxr.Material { roughness: 0.6 })
+    let light = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT })
+    let skin = w.material(bxr.Material { color: math.Vec3.new(0.80, 0.78, 0.74), roughness: 0.6 })
+
+    let field = w.mesh(bxr.geo.cylinder(8.0, 0.1, 64))
+    let top = w.mesh(bxr.geo.cylinder(TABLE, 0.035, 64))
+    let leg = w.mesh(bxr.geo.cylinder(0.035, STAND.y, 20))
+    let furniture: Vec<bxr.Entity> = [
+        w.spawn(field, grass, math.Vec3.new(0.0, -0.05, 0.0))
+        w.spawn(top, wood, STAND.sub(math.Vec3.new(0.0, 0.0175, 0.0)))
+        w.spawn(leg, wood, STAND.sub(math.Vec3.new(0.0, STAND.y * 0.5 + 0.02, 0.0)))
+    ]
+    let edge = w.spawn(w.mesh(bxr.geo.torus(TABLE, 0.003, 64, 6)), light, STAND)
+    w.set_color(edge, bxr.rgba(0.9, 0.8, 0.5, 1.0))
+    w.set_shown(edge, false)
+    let ring = w.mesh(bxr.geo.torus(0.035, 0.003, 32, 6))
+    let marks: Vec<bxr.Entity> = [w.spawn(ring, light, AWAY), w.spawn(ring, light, AWAY)]
+
+    let look = bxr.interact.Look.new(mut w)
+    let hands = Hands.new(mut w, look, skin)
+    let grabber = bxr.interact.Grabber.new(mut w, look)
+    let stem = w.mesh(stalk())
+    let blooms = [w.mesh(bloom(9, 0.044, 0.15)), w.mesh(bloom(5, 0.046, 0.75))]
+    let eye = w.mesh(bxr.geo.icosphere(0.014, 2))
+    let paints = [
+        bxr.rgba(0.85, 0.05, 0.03, 1.0), bxr.rgba(0.95, 0.90, 0.82, 1.0), bxr.rgba(0.95, 0.30, 0.01, 1.0)
+        bxr.rgba(0.22, 0.05, 0.72, 1.0), bxr.rgba(0.90, 0.09, 0.30, 1.0)
+    ]
+    let flowers: Vec<Flower> = []
+    for i in 0..FLOWERS {
+        let entity = w.spawn(stem, green, AWAY)
+        let head = w.spawn(blooms[i % 2], petal, math.Vec3.new(0.0, TALL * 0.5, 0.0))
+        w.set_rot(head, math.Quat.from_rotation_x(0.95))
+        w.set_color(head, paints[i % 5])
+        w.set_parent(head, .Some(entity))
+        let middle = w.spawn(eye, petal, math.Vec3.new(0.0, 0.004, 0.0))
+        w.set_color(middle, bxr.rgba(0.95, 0.42, 0.01, 1.0))
+        w.set_parent(middle, .Some(head))
+        let shape = bxr.interact.Shape.Box { half: math.Vec3.new(0.045, TALL * 0.6, 0.045) }
+        grabber.add(w, bxr.interact.Grabbable { entity, shape, moves: false, two_handed: false })
+        let chance = bxr.geo.hash2(7, i.to_i32(), 0)
+        flowers.push(Flower {
+            entity, planted: false, root: AWAY
+            place: bxr.anim.Spring3 { value: AWAY }
+            grown: bxr.anim.Spring { feel: bxr.anim.Feel { hz: 1.6, damping: 0.45 } }
+            size: 0.75 + bxr.geo.unit(chance) * 0.45, turn: bxr.geo.unit(chance % 1009) * 2.4 - 1.2
+        })
+    }
+
+    let body = w.mesh(bxr.geo.capsule(0.0035, 0.022, 8))
+    let wing = w.mesh(bxr.geo.icosphere(0.017, 2).transformed(math.Transform.from_scale_rotation_translation(
+        math.Vec3.new(1.0, 0.06, 1.3), math.Quat.IDENTITY, math.Vec3.new(0.017, 0.0, 0.0))))
+    let butterfly = w.spawn(body, petal, AWAY)
+    w.set_color(butterfly, bxr.rgba(0.35, 0.18, 0.10, 1.0))
+    let wings = [w.spawn(wing, petal, math.Vec3.ZERO), w.spawn(wing, petal, math.Vec3.ZERO)]
+    for e in wings {
+        w.set_color(e, bxr.rgba(0.03, 0.22, 0.90, 1.0))
+        w.set_parent(e, .Some(butterfly))
+    }
+
+    // Text after the other materials, because it blends over what is already drawn.
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {
+        surface: 0xf4f3ea, rim: 0xb9c4a4, ink: 0x333333, muted: 0x5c6a50, raised: 0xdde3cf, hover: 0xc8d2b4
+        primary: 0x2f7d3b, primary_hover: 0x3a9649, primary_edge: 0x1f5a29
+    })
+    let panel = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.30, gap: 0.009 })
+    let count = panel.title("Flowers: 0")
+    let _ = panel.label("Point at the table and press.")
+    let clear = panel.primary("Clear the table")
+    panel.build(mut w, bxr.input.Pose { pos: STAND.add(math.Vec3.new(0.0, PANEL_UP, -PANEL_BACK)), rot: math.Quat.IDENTITY })
+
+    Game {
+        tracker: bxr.input.Tracker.new(), hands, grabber, flowers, next: 0, table: STAND, found: false
+        mode: bxr.abi.MODE_FLAT, furniture, edge, marks, butterfly, wings, panel, count, clear, age: 0.0
+    }
+}
+
+/// Answers a request from `TOOLS`. The two with an `@` carry the flowers through a hot reload.
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "plant" {
+        let count = bxr.live.number_arg(args, "count") ?? return "\"count\" is a number."
+        for i in 0..std.f32.clamp(count, 0.0, FLOWERS.to_f32()).to_u64() {
+            let chance = bxr.geo.hash2(g.next.to_u32(), i.to_i32(), (g.age * 60.0).to_i32())
+            let turn = bxr.geo.unit(chance) * std.f32.PI * 2.0
+            let out = 0.06 + bxr.geo.unit(chance % 1009) * 0.28
+            g.plant(mut w, g.table.add(math.Vec3.new(std.f32.cos(turn) * out, 0.0, std.f32.sin(turn) * out)))
+        }
+        return "There are ${g.planted()} flowers."
+    }
+    if name == "@save" {
+        // From the middle of the table, because a table is found anew each time.
+        let out = "{\"next\":${g.next}"
+        for i in 0..FLOWERS {
+            let at = g.flowers[i].root.sub(g.table)
+            if g.flowers[i].planted { out = "${out},\"x${i}\":${at.x},\"y${i}\":${at.y},\"z${i}\":${at.z}" }
+        }
+        return "${out}}"
+    }
+    if name == "@load" {
+        for i in 0..FLOWERS {
+            let x = bxr.live.number_arg(args, "x${i}") ?? continue
+            let at = math.Vec3.new(x, bxr.live.number_arg(args, "y${i}") ?? 0.0, bxr.live.number_arg(args, "z${i}") ?? 0.0)
+            g.next = i
+            g.plant(mut w, g.table.add(at))
+        }
+        g.next = (bxr.live.number_arg(args, "next") ?? 0.0).to_u64() % FLOWERS
+        // The first few have come up already.
+        g.age = 100.0
+    }
+    ""
+}
+
+/// A bent stem with two leaves, its middle at the origin.
+priv fn stalk() -> bxr.geo.Mesh {
+    let path: Vec<math.Vec3> = []
+    for i in 0..9u64 {
+        let t = i.to_f32() / 8.0
+        path.push(math.Vec3.new(0.012 * std.f32.sin(t * std.f32.PI), (t - 0.5) * TALL, 0.0))
+    }
+    let mesh = bxr.geo.tube(path, 0.0035, 8)
+    for side in [-1.0f32, 1.0] {
+        let leaf = bxr.geo.icosphere(0.03, 2)
+        let turn = math.Quat.from_rotation_z(side * 0.75)
+        let at = math.Vec3.new(side * 0.026 + 0.008, side * 0.012 - 0.045, 0.0)
+        mesh.append(leaf, math.Transform.from_scale_rotation_translation(math.Vec3.new(1.0, 0.10, 0.42), turn, at))
+    }
+    mesh
+}
+
+/// Petals around the origin. `cup` is how far they stand up, in radians.
+priv fn bloom(petals: u64, length: f32, cup: f32) -> bxr.geo.Mesh {
+    let mesh = bxr.geo.Mesh.new()
+    let one = bxr.geo.icosphere(length * 0.5, 2)
+    let width = std.f32.min(3.6 / petals.to_f32(), 0.9)
+    for i in 0..petals {
+        let around = math.Quat.from_rotation_y(i.to_f32() / petals.to_f32() * std.f32.PI * 2.0)
+        let turn = around.mul(math.Quat.from_rotation_z(cup))
+        let at = turn.mul_vec3(math.Vec3.new(length * 0.62, 0.0, 0.0))
+        mesh.append(one, math.Transform.from_scale_rotation_translation(math.Vec3.new(1.0, 0.16, width), turn, at))
+    }
+    mesh
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.tracker.update(f)
+    let actors = bxr.interact.actors(g.tracker, f)
+    g.hands.draw(mut w, g.tracker, f)
+    g.settle_in(mut w, f)
+
+    if g.hands.use_panel(mut w, mut g.panel, actors, f.head.pos) is .Some(.Click(id)) && id == g.clear { g.clear_all(mut w) }
+    g.grabber.mute = g.hands.busy
+    let _ = g.grabber.update(mut w, actors, f.head.pos, f.dt)
+    for h in 0..2u64 {
+        let a = actors[h]
+        let spot: Option<math.Vec3> = .None
+        // A hand that is on a flower or the panel isn't choosing a place.
+        if a.active && !g.hands.busy[h] && g.grabber.hovered(a.hand) == .None && g.grabber.held(a.hand) == .None {
+            spot = g.surface(f, a.aim.pos, a.aim.forward())
+        }
+        if spot is .Some(at) {
+            w.set_pos(g.marks[h], at.add(math.Vec3.new(0.0, 0.004, 0.0)))
+            if a.select.down { g.plant(mut w, at); w.haptic(a.hand, 0.4, 20.0) }
+        } else {
+            w.set_pos(g.marks[h], AWAY)
+        }
+    }
+
+    // The first few come up one after another.
+    let before = g.age
+    g.age += f.dt
+    for i in 0..FIRST {
+        let due = 0.4 + i.to_f32() * 0.35
+        if before >= due || g.age < due { continue }
+        let angle = 1.0 + i.to_f32() * 2.4
+        let out = 0.07 + i.to_f32() * 0.055
+        g.plant(mut w, g.table.add(math.Vec3.new(std.f32.cos(angle) * out, 0.0, std.f32.sin(angle) * out * 0.6 - 0.09)))
+    }
+    for i in 0..FLOWERS { g.sway(mut w, i, f) }
+    g.flutter(mut w, f)
+    g.panel.update(mut w, f.dt, f.blend)
+}
+
+/// Chooses the table: a real one if the headset has found any, or else a pretend one within reach.
+priv fn Game.settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let ar = f.mode == bxr.abi.MODE_AR
+    if g.mode != f.mode {
+        g.mode = f.mode
+        g.found = false
+        for e in g.furniture { w.set_shown(e, !ar) }
+        w.set_shown(g.edge, ar)
+        let at = STAND
+        if ar {
+            let ahead = f.head.forward()
+            let flat = math.Vec3.new(ahead.x, 0.0, ahead.z).normalize_or_zero()
+            at = f.head.pos.add(flat.scale(0.9))
+            at.y = std.f32.max(f.head.pos.y - 0.6, 0.4)
+        }
+        g.move_table(at, f.head.pos)
+    }
+    if !ar || g.found { return }
+    let best = std.f32.INFINITY
+    let place = g.table
+    for i in 0..f.plane_count {
+        let p = f.plane(i)
+        if !level(p) { continue }
+        // Any table comes before anything else, such as the floor.
+        let away = p.pose.pos.distance(f.head.pos) + if p.label == LABEL_TABLE { 0.0 } else { 100.0 }
+        if away < best { best = away; place = p.pose.pos }
+    }
+    if best == std.f32.INFINITY { return }
+    g.found = true
+    w.set_shown(g.edge, false)
+    g.move_table(place, f.head.pos)
+}
+
+/// Takes the flowers along, and turns the panel to the person.
+priv fn Game.move_table(mut g: Game, to: math.Vec3, eye: math.Vec3) {
+    let by = to.sub(g.table)
+    g.table = to
+    for i in 0..FLOWERS {
+        if !g.flowers[i].planted { continue }
+        g.flowers[i].root = g.flowers[i].root.add(by)
+        g.flowers[i].place.value = g.flowers[i].place.value.add(by)
+    }
+    let toward = math.Vec3.new(eye.x - to.x, 0.0, eye.z - to.z).normalize_or_zero()
+    let at = to.sub(toward.scale(PANEL_BACK)).add(math.Vec3.new(0.0, PANEL_UP, 0.0))
+    g.panel.place(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) })
+}
+
+/// A surface that things can stand on.
+priv fn level(p: bxr.input.Plane) -> bool { p.pose.rot.mul_vec3(math.Vec3.Y).y > 0.95 }
+
+/// The nearest place along a ray where a flower could stand.
+priv fn Game.surface(g: Game, f: bxr.input.Frame, from: math.Vec3, dir: math.Vec3) -> Option<math.Vec3> {
+    if dir.y > -0.02 { return .None }
+    if !g.found {
+        let at = from.add(dir.scale((g.table.y - from.y) / dir.y))
+        return if from.y > g.table.y && at.distance(g.table) < TABLE - 0.02 { .Some(at) } else { .None }
+    }
+    let nearest = std.f32.INFINITY
+    for i in 0..f.plane_count {
+        let p = f.plane(i)
+        let away = (p.pose.pos.y - from.y) / dir.y
+        if away <= 0.0 || away >= nearest || !level(p) { continue }
+        let local = p.pose.rot.conjugate().mul_vec3(from.add(dir.scale(away)).sub(p.pose.pos))
+        if local.x.abs() < p.half.x && local.z.abs() < p.half.y { nearest = away }
+    }
+    if nearest == std.f32.INFINITY { .None } else { .Some(from.add(dir.scale(nearest))) }
+}
+
+pub fn Game.plant(mut g: Game, mut w: bxr.World, at: math.Vec3) {
+    let i = g.next
+    g.next = (i + 1) % FLOWERS
+    let was = g.flowers[i].planted
+    g.flowers[i].planted = true
+    g.flowers[i].root = at
+    g.flowers[i].grown.value = 0.0
+    g.flowers[i].grown.velocity = 0.0
+    g.flowers[i].place.value = at
+    g.flowers[i].place.velocity = math.Vec3.ZERO
+    if !was { g.panel.set_int(mut w, g.count, "Flowers: ", g.planted().to_i64()) }
+    // Up a five-note scale, so that any order sounds right.
+    w.sound(bxr.abi.SND_CHIME, at, 0.3, [1.0f32, 1.125, 1.25, 1.5, 1.6875][i % 5])
+}
+
+pub fn Game.planted(g: Game) -> u64 {
+    let n: u64 = 0
+    for flower in g.flowers { if flower.planted { n += 1 } }
+    n
+}
+
+pub fn Game.clear_all(mut g: Game, mut w: bxr.World) {
+    for i in 0..FLOWERS { g.flowers[i].planted = false }
+    g.panel.set_int(mut w, g.count, "Flowers: ", 0)
+    w.sound(bxr.abi.SND_WHOOSH, g.table, 0.4, 1.0)
+}
+
+/// Grows, sways and carries one flower.
+priv fn Game.sway(mut g: Game, mut w: bxr.World, i: u64, f: bxr.input.Frame) {
+    let flower = g.flowers[i]
+    let size = std.f32.max(flower.grown.step(if flower.planted { flower.size } else { 0.0 }, f.dt), 0.0)
+    if !flower.planted && size < 0.02 {
+        flower.place.value = AWAY
+    } else if g.grabber.target(flower.entity) is .Some(t) {
+        flower.place.feel = bxr.anim.Feel { hz: 12.0, damping: 1.0 }
+        flower.place.step(t.pose.pos.sub(math.Vec3.new(0.0, TALL * 0.5 * size, 0.0)), f.dt)
+        // Let go, it goes to whatever is under it, or back to where it was.
+        if g.surface(f, t.pose.pos, math.Vec3.NEG_Y) is .Some(below) { flower.root = below }
+    } else {
+        flower.place.feel = bxr.anim.Feel { hz: 2.5, damping: 0.8 }
+        flower.place.step(flower.root, f.dt)
+    }
+    // It leans the way it is pulled, as well as in the wind.
+    let wind = std.f32.sin(f.time * 1.3 + i.to_f32() * 1.7) * 0.06
+    let pull = flower.place.velocity.scale(-0.25)
+    let lean = math.Quat.from_rotation_z(std.f32.clamp(wind - pull.x, -0.6, 0.6))
+        .mul(math.Quat.from_rotation_x(std.f32.clamp(wind * 0.6 + pull.z, -0.6, 0.6)))
+    w.set_rot(flower.entity, lean.mul(math.Quat.from_rotation_y(flower.turn)))
+    w.set_scale(flower.entity, math.Vec3.splat(size))
+    w.set_pos(flower.entity, flower.place.value.add(lean.mul_vec3(math.Vec3.new(0.0, TALL * 0.5 * size, 0.0))))
+    g.flowers[i] = flower
+}
+
+/// A butterfly goes from flower to flower.
+priv fn Game.flutter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let at = w.pos(g.butterfly)
+    if at.distance(g.table) > 3.0 { at = g.table.add(math.Vec3.new(0.5, 0.5, 0.0)) }
+    let flower = g.flowers[(f.time / 3.5).to_u64() * 7 % FIRST]
+    let rest = g.table.add(math.Vec3.new(0.0, 0.42, -0.1))
+    if flower.planted { rest = flower.place.value.add(math.Vec3.new(0.0, TALL * flower.size + 0.03, 0.0)) }
+    let drift = math.Vec3.new(std.f32.sin(f.time * 2.1) * 0.03, std.f32.sin(f.time * 3.3) * 0.02 + 0.015, std.f32.cos(f.time * 1.7) * 0.03)
+    let to = bxr.anim.damp_vec3(at, rest.add(drift), 1.8, f.dt)
+    let way = to.sub(at)
+    if way.length() > 0.0002 {
+        let heading = math.Quat.from_rotation_y(std.f32.atan2(-way.x, -way.z))
+        w.set_rot(g.butterfly, bxr.anim.damp_quat(w.rot(g.butterfly), heading, 5.0, f.dt))
+    }
+    w.set_pos(g.butterfly, to)
+    let beat = 0.5 + std.f32.sin(f.time * 19.0) * 0.75
+    w.set_rot(g.wings[0], math.Quat.from_rotation_z(beat))
+    w.set_rot(g.wings[1], math.Quat.from_rotation_y(std.f32.PI).mul(math.Quat.from_rotation_z(beat)))
+}

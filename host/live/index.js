@@ -5,17 +5,29 @@ import { createConsole } from './console.js';
 import { createVoice } from './voice.js';
 
 /**
- * Connects a running app. Returns an EventTarget:
+ * Connects a running app. Returns an EventTarget, also at `app.live`, that both the console on the page
+ * and the panel in the headset are made from:
  *
  *   say(text, how)      send the agent a message, with where the person looks and points
  *   talk(on)            push-to-talk; true while the button is held
- *   'state'  { connected, agentListening, talking, device }
- *   'heard'  { text, final }      what speech recognition makes of it so far
- *   'said'   { text, how }        a message that was sent
- *   'reply'  { text, spoken }     what the agent answered
- *   'note'   { text }             builds, traps and other news
+ *   undo(redo)          take back the last edit, or put it back
+ *   setAgent({ id, name, working, agents: [{ id, name }] })
+ *                       who is on the other end, whether it is busy, and who else could be; any part of it
+ *   ask({ id, text, title, seconds } | null)
+ *                       ask the person to allow one thing
+ *   state               everything below, now
  *
- * An in-headset panel needs nothing else.
+ *   'state'    { connected, agentListening, talking, device,
+ *                phase: 'idle' | 'listening' | 'waiting' | 'thinking' | 'answering',
+ *                agent: { id, name, working }, agents, ask,
+ *                stopped, change, canUndo, canRedo }
+ *   'heard'    { text, final }      what speech recognition makes of it so far
+ *   'said'     { text, how }        a message that was sent
+ *   'reply'    { text, spoken }     what the agent answered
+ *   'note'     { text }             builds, traps and other news
+ *   'choose'   { id }               the person picked another agent
+ *   'stop'     { agent }            the person wants the agent to stop working
+ *   'decision' { id, allow }        the answer to `ask`; false unless they pressed "Allow once"
  */
 export function start(app, canvas, { console: showConsole = true } = {}) {
   // One conversation a page: the first experience on it.
@@ -25,6 +37,8 @@ export function start(app, canvas, { console: showConsole = true } = {}) {
   live.voice = createVoice(live);
   app.live = live;
   if (showConsole) createConsole(live);
+  // Before the first message can arrive.
+  dispatchEvent(new CustomEvent('bxr-live', { detail: live }));
   live.connect();
   return live;
 }

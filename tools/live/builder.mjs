@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { toolEnv } from '../build.mjs';
+import { readable, toolEnv } from '../build.mjs';
 
 const TIMEOUT = 180_000;
 
@@ -67,7 +67,7 @@ export class Builder {
       child.on('close', (code) => done({ code, text }));
     });
     const ms = Math.round(performance.now() - started);
-    if (code !== 0) return { ok: false, ms, diagnostics: stripVTControlCharacters(text).trim() || `blood exited with ${code}` };
+    if (code !== 0) return { ok: false, ms, diagnostics: readable(stripVTControlCharacters(text)) || `blood exited with ${code}` };
     const bytes = readFileSync(file);
     const id = codeId(bytes);
     this.good.set(name, { id, bytes });

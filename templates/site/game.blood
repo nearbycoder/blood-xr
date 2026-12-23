@@ -1,0 +1,230 @@
+/// A page you can stand in: three things to look at, words about each, and a link.
+namespace template
+
+/// What to ask the headset for.
+pub const WANTS: u32 = bxr.abi.WANT_VR | bxr.abi.WANT_AR | bxr.abi.WANT_HANDS
+
+/// What an agent may ask for here, beyond moving things about. See docs/AGENTS-IN-WORLD.md.
+pub const TOOLS: str = r#"[{
+    "name": "show",
+    "description": "Bring a pot to the front and say what it is.",
+    "params": {"type": "object", "properties": {"pot": {"type": "string", "enum": ["Tide", "Ember", "Chalk"]}}, "required": ["pot"]}
+}]"#
+
+/// Where "Read more" goes.
+const LINK: str = "https://github.com/nearbycoder/blood-xr"
+const COUNT: u64 = 3
+const HEIGHT: f32 = 0.34
+const INK: u32 = 0x463333
+
+/// The places a pot can stand: in front, on the right, on the left.
+const STANDS: [math.Vec3; 3] = [
+    math.Vec3 { x: 0.0, y: 1.43, z: -1.35 }, math.Vec3 { x: 0.52, y: 1.52, z: -1.85 }, math.Vec3 { x: -0.52, y: 1.52, z: -1.85 },
+]
+
+const TITLES: [str; 3] = ["Tide", "Ember", "Chalk"]
+const WORDS: [str; 3] = [
+    "Stoneware with a sea-green glaze, dipped twice and left to run.",
+    "Red clay and iron. The kiln decides how dark the shoulder goes.",
+    "White slip over grey clay, rubbed back by hand where it is held.",
+]
+
+@derive(Copy)
+struct Pot { entity: bxr.Entity, place: bxr.anim.Spring3, turn: bxr.anim.SpringQuat, lift: f32 }
+
+pub struct Game {
+    tracker: bxr.input.Tracker
+    hands: Hands
+    grabber: bxr.interact.Grabber
+    pots: Vec<Pot>
+    room: Vec<bxr.Entity>
+    headline: bxr.ui.Text
+    panel: bxr.ui.Panel
+    title: bxr.ui.Id
+    body: bxr.ui.Id
+    back: bxr.ui.Id
+    next: bxr.ui.Id
+    more: bxr.ui.Id
+    pub chosen: u64
+    /// Seconds since someone last did something.
+    idle: f32
+}
+
+pub fn setup(mut w: bxr.World) -> Game {
+    w.env.sky_top = math.Vec3.new(0.95, 0.80, 0.64)
+    w.env.sky_horizon = math.Vec3.new(1.9, 1.55, 1.22)
+    w.env.sky_ground = math.Vec3.new(0.95, 0.72, 0.54)
+    w.env.sun_dir = math.Vec3.new(-0.7, -0.75, -0.55)
+    w.env.sun_color = math.Vec3.new(3.0, 2.6, 2.1)
+
+    let plaster = w.material(bxr.Material { color: math.Vec3.new(0.86, 0.72, 0.58), roughness: 1.0 })
+    let glaze = w.material(bxr.Material { roughness: 0.22, flags: bxr.abi.MATF_TWO_SIDED })
+    let clay = w.material(bxr.Material { roughness: 0.95, flags: bxr.abi.MATF_TWO_SIDED })
+    let skin = w.material(bxr.Material { color: math.Vec3.new(0.35, 0.22, 0.16), roughness: 0.7 })
+    let floor = w.mesh(bxr.geo.cylinder(6.0, 0.1, 64))
+    let column = w.mesh(bxr.geo.cylinder(0.17, 1.0, 48))
+
+    let room: Vec<bxr.Entity> = [w.spawn(floor, plaster, math.Vec3.new(0.0, -0.05, 0.0))]
+    for at in STANDS {
+        let stand = w.spawn(column, plaster, math.Vec3.new(at.x, at.y * 0.5, at.z))
+        w.set_scale(stand, math.Vec3.new(1.0, at.y, 1.0))
+        room.push(stand)
+    }
+
+    let look = bxr.interact.Look.new(mut w)
+    let hands = Hands.new(mut w, look, skin)
+    let grabber = bxr.interact.Grabber.new(mut w, look)
+    // The radius at even steps from the foot to the lip.
+    let shapes = [
+        [0.075f32, 0.115, 0.135, 0.130, 0.100, 0.062, 0.046, 0.062]
+        [0.060, 0.085, 0.125, 0.150, 0.148, 0.110, 0.070, 0.078]
+        [0.085, 0.100, 0.108, 0.112, 0.114, 0.112, 0.104, 0.092]
+    ]
+    let glazes = [bxr.rgba(0.10, 0.34, 0.30, 1.0), bxr.rgba(0.46, 0.075, 0.025, 1.0), bxr.rgba(0.86, 0.80, 0.70, 1.0)]
+    let clays = [bxr.rgba(0.50, 0.36, 0.25, 1.0), bxr.rgba(0.20, 0.07, 0.04, 1.0), bxr.rgba(0.30, 0.27, 0.25, 1.0)]
+    let pots: Vec<Pot> = []
+    for i in 0..COUNT {
+        // The glazed part carries the bare foot along as its child.
+        let top = w.mesh(turned(shapes[i], 0.24, 1.0))
+        let foot = w.mesh(turned(shapes[i], 0.0, 0.24))
+        let entity = w.spawn(top, glaze, STANDS[i])
+        w.set_color(entity, glazes[i])
+        w.set_name(entity, TITLES[i])
+        let below = w.spawn(foot, clay, math.Vec3.ZERO)
+        w.set_color(below, clays[i])
+        w.set_parent(below, .Some(entity))
+        let shape = bxr.interact.Shape.Box { half: math.Vec3.new(0.13, HEIGHT * 0.5, 0.13) }
+        grabber.add(w, bxr.interact.Grabbable { entity, shape, moves: false, two_handed: false })
+        pots.push(Pot {
+            entity, lift: 0.0
+            place: bxr.anim.Spring3 { value: STANDS[i].add(math.Vec3.new(0.0, HEIGHT * 0.5, 0.0)), feel: bxr.anim.Feel { hz: 1.4, damping: 0.8 } }
+            turn: bxr.anim.SpringQuat { feel: bxr.anim.Feel { hz: 1.2, damping: 0.9 } }
+        })
+    }
+
+    // Text after the other materials, because it blends over what is already drawn.
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {
+        surface: 0xf6ece0, rim: 0xc9ad92, ink: INK, muted: 0x7a6353, raised: 0xe6d3bf, hover: 0xd9bfa6
+        edge: 0xc9ad92, edge_hover: 0x8a6a52, primary: 0x8f3a1f, primary_hover: 0xa84a2b, primary_edge: 0x5e2411
+    })
+    let headline = bxr.ui.Text.new(mut w, kit, "Three pots, one kiln", bxr.input.Pose {
+        pos: math.Vec3.new(0.0, 2.26, -2.4), rot: math.Quat.IDENTITY
+    }, bxr.ui.TextStyle { size: 0.09, color: INK, align: .Center })
+    let panel = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.32, gap: 0.009 })
+    let title = panel.title(TITLES[0])
+    let body = panel.label(WORDS[0])
+    // Room for two lines, whatever is chosen.
+    panel.size(body, .Grow, .Fixed(0.034))
+    panel.row(bxr.ui.Flow {})
+    let back = panel.button("Back")
+    let next = panel.button("Next")
+    let more = panel.primary("Read more")
+    panel.end()
+    let at = math.Vec3.new(0.0, 1.27, -0.8)
+    // Tipped back a little, like a label in a museum.
+    panel.build(mut w, bxr.input.Pose { pos: at, rot: math.Quat.from_rotation_x(-0.3) })
+
+    Game {
+        tracker: bxr.input.Tracker.new(), hands, grabber, pots, room, headline, panel, title, body, back, next, more
+        chosen: 0, idle: 0.0
+    }
+}
+
+/// Answers a request from `TOOLS`. The two with an `@` carry the page through a hot reload.
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "show" {
+        let wanted = bxr.live.text_arg(args, "pot") ?? ""
+        for i in 0..COUNT { if TITLES[i] == wanted { g.choose(mut w, i); return "${wanted} is in front." } }
+        return "There is no pot called \"${wanted}\"."
+    }
+    if name == "@save" { return "{\"chosen\":${g.chosen}}" }
+    if name == "@load" && bxr.live.number_arg(args, "chosen") is .Some(i) { g.choose(mut w, std.num.min(i.to_u64(), COUNT - 1)) }
+    ""
+}
+
+/// Part of a pot, turned on a wheel: from the share `low` of its height to `high`.
+priv fn turned(radii: [f32], low: f32, high: f32) -> bxr.geo.Mesh {
+    let line = bxr.anim.Curve.new(.Cubic)
+    for i in 0..radii.len() { line.key(i.to_f32() / (radii.len() - 1).to_f32(), radii[i]) }
+    let profile: Vec<math.Vec2> = []
+    if low == 0.0 { profile.push(math.Vec2.new(0.0, -HEIGHT * 0.5)) }
+    let steps: u64 = 28
+    for i in 0..=steps {
+        let t = low + (high - low) * i.to_f32() / steps.to_f32()
+        profile.push(math.Vec2.new(line.at(t), (t - 0.5) * HEIGHT))
+    }
+    if high == 1.0 {
+        // Over the lip and down the inside.
+        for i in 0..=steps {
+            let t = 1.0 - 0.9 * i.to_f32() / steps.to_f32()
+            profile.push(math.Vec2.new(line.at(t) - 0.009, (t - 0.5) * HEIGHT))
+        }
+    }
+    bxr.geo.lathe(profile, 48)
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.tracker.update(f)
+    let actors = bxr.interact.actors(g.tracker, f)
+    g.hands.draw(mut w, g.tracker, f)
+
+    // In AR the person's own room replaces this one.
+    let ar = f.mode == bxr.abi.MODE_AR
+    for e in g.room { w.set_shown(e, !ar) }
+    g.headline.show(mut w, !ar)
+
+    g.idle += f.dt
+    if g.hands.use_panel(mut w, mut g.panel, actors, f.head.pos) is .Some(e) {
+        g.idle = 0.0
+        if e is .Click(id) {
+            if id == g.next { g.choose(mut w, (g.chosen + 1) % COUNT) }
+            if id == g.back { g.choose(mut w, (g.chosen + COUNT - 1) % COUNT) }
+            if id == g.more { w.navigate(LINK) }
+        }
+    }
+    g.grabber.mute = g.hands.busy
+    let grabs = g.grabber.update(mut w, actors, f.head.pos, f.dt)
+    for i in 0..COUNT {
+        if grabs.grabbed[0] == .Some(g.pots[i].entity) || grabs.grabbed[1] == .Some(g.pots[i].entity) {
+            g.choose(mut w, i)
+        }
+        g.settle(mut w, i, f)
+    }
+    // Left alone, the page turns itself.
+    if g.idle > 9.0 { g.choose(mut w, (g.chosen + 1) % COUNT) }
+    g.panel.update(mut w, f.dt, f.blend)
+}
+
+/// Brings a pot to the front and says what it is.
+pub fn Game.choose(mut g: Game, mut w: bxr.World, i: u64) {
+    g.idle = 0.0
+    if i == g.chosen { return }
+    g.chosen = i
+    g.panel.set_text(mut w, g.title, TITLES[i])
+    g.panel.set_text(mut w, g.body, WORDS[i])
+    w.sound(bxr.abi.SND_WHOOSH, STANDS[0], 0.2, 1.1)
+}
+
+/// Moves a pot towards the hand that holds it, or to its stand.
+priv fn Game.settle(mut g: Game, mut w: bxr.World, i: u64, f: bxr.input.Frame) {
+    let pot = g.pots[i]
+    if g.grabber.target(pot.entity) is .Some(t) {
+        g.idle = 0.0
+        // Quick enough to feel held, and it keeps its speed when it is let go.
+        pot.place.feel.hz = 12.0
+        pot.turn.feel.hz = 12.0
+        pot.place.step(t.pose.pos, f.dt)
+        pot.turn.step(t.pose.rot, f.dt)
+    } else {
+        let stand = (i + COUNT - g.chosen) % COUNT
+        let near = g.grabber.hovered(0) == .Some(pot.entity) || g.grabber.hovered(1) == .Some(pot.entity)
+        pot.lift = bxr.anim.damp(pot.lift, if near { 0.03 } else { 0.0 }, 12.0, f.dt)
+        pot.place.feel.hz = 1.4
+        pot.turn.feel.hz = 1.2
+        pot.place.step(STANDS[stand].add(math.Vec3.new(0.0, HEIGHT * 0.5 + pot.lift, 0.0)), f.dt)
+        pot.turn.step(math.Quat.from_rotation_y(f.time * 0.4), f.dt)
+    }
+    w.set_pos(pot.entity, pot.place.value)
+    w.set_rot(pot.entity, pot.turn.value)
+    g.pots[i] = pot
+}

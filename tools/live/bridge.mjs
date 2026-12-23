@@ -34,7 +34,7 @@ const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src '
 
 export class DeviceFault extends Error {}
 
-/** Events: `joined`, `left`, `said`, `problem`, `paired`, `address`, `built`. */
+/** Events: `joined`, `left`, `said`, `agent`, `problem`, `paired`, `address`, `built`. */
 export class Bridge extends EventEmitter {
   static async start(options = {}) {
     const bridge = new Bridge(options);
@@ -54,6 +54,8 @@ export class Bridge extends EventEmitter {
     /** Connected pages, most recently active first. */
     this.peers = [];
     this.lastBuild = null;
+    /** Set when apps can be started here: pages then get host/live/agent.js. */
+    this.hosting = false;
     const known = experiences(this.root);
     if (experience && !known.includes(experience)) throw new Error(`There is no experience "${experience}". Found: ${known.join(', ')}.`);
     this.experience = experience ?? (known.includes('hello') ? 'hello' : known[0]);
@@ -230,7 +232,7 @@ export class Bridge extends EventEmitter {
         body = readFileSync(file);
         path = file;
       } catch { return missing(); }
-      if (extname(path) === '.html') body = withLive(body.toString('utf8'));
+      if (extname(path) === '.html') body = withLive(body.toString('utf8'), this.hosting);
     }
     res.writeHead(200, { 'content-type': TYPES[extname(path)] }).end(req.method === 'HEAD' ? undefined : body);
   }
@@ -300,6 +302,8 @@ export class Bridge extends EventEmitter {
       this.touch(peer);
       const text = clip(m.text, 2000).trim();
       if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+    } else if (m.type === 'agent') {
+      this.emit('agent', m, peer);
     } else if (m.type === 'mode') {
       peer.mode = mode(m.mode);
       if (peer.mode !== 'flat') this.touch(peer);
@@ -319,11 +323,17 @@ export class Bridge extends EventEmitter {
     for (const p of this.peers) { p.ws.beat(); p.ws.send('{"type":"beat"}'); }
   }
 
+  /** Sends every page a message. */
+  tell(message) {
+    const text = JSON.stringify(message);
+    for (const p of this.peers) p.ws.send(text);
+  }
+
   /** Tells pages whether an agent is waiting to hear from the person. */
   set hearing(on) {
     if (this.listening === on) return;
     this.listening = on;
-    for (const p of this.peers) p.ws.send(JSON.stringify({ type: 'listening', on }));
+    this.tell({ type: 'listening', on });
   }
   listening = false;
 
@@ -399,8 +409,8 @@ const mode = (m) => (m === 'vr' || m === 'ar' ? m : 'flat');
 const clip = (v, n) => String(v ?? '').slice(0, n);
 
 /** Marks a page as served by the bridge. Published copies lack the mark, so they never look for one. */
-export function withLive(html) {
-  const tag = '<meta name="bxr-live">';
+export function withLive(html, hosting = false) {
+  const tag = `<meta name="bxr-live">${hosting ? '<script type="module" src="/host/live/agent.js"></script>' : ''}`;
   const at = /<meta charset[^>]*>|<head[^>]*>|<html[^>]*>|<!doctype[^>]*>/gi;
   let end = 0;
   for (const m of html.matchAll(at)) end = m.index + m[0].length;
