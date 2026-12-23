@@ -1,0 +1,97 @@
+/// The light a blade leaves behind it: strands along the way the edge went, brightest at the tip.
+///
+/// Every strand is a run of long soft lights that overlap six deep, so there is no edge to see
+/// between one and the next, however fast the swing or low the frame rate.
+namespace slicer
+
+const MARKS: u64 = 16
+/// Seconds it stays.
+const FADE: f32 = 0.17
+const SAMPLES: u64 = 22
+const STRANDS: u64 = 10
+
+@derive(Copy)
+priv struct Mark {
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+    age: f32 = 9.0
+    fast: f32 = 0.0
+}
+
+pub struct Trail { marks: Vec<Mark>, used: u64 }
+
+pub fn Trail.new() -> Trail { Trail { marks: Vec.filled(MARKS, Mark {}), used: 0 } }
+
+pub fn Trail.clear(mut t: Trail) { t.used = 0 }
+
+/// Adds the edge's place this frame, from `a` nearer the hilt to `b` at the tip, in the world. `fast`
+/// is how strongly it should show, from 0 to 1.
+pub fn Trail.step(mut t: Trail, a: math.Vec3, b: math.Vec3, fast: f32, dt: f32) {
+    let i = MARKS - 1
+    while i > 0 {
+        t.marks[i] = t.marks[i - 1]
+        t.marks[i].age += dt
+        i -= 1
+    }
+    t.marks[0] = Mark { a, b, age: 0.0, fast }
+    t.used = std.num.min(t.used + 1, MARKS)
+}
+
+/// Where the edge was `age` seconds ago, on a smooth curve through the frames.
+fn Trail.at(t: Trail, age: f32) -> Mark {
+    let i: u64 = 0
+    while i + 2 < t.used && t.marks[i + 1].age < age { i += 1 }
+    if t.used < 2 { return t.marks[0] }
+    let p = t.marks[i]
+    let q = t.marks[i + 1]
+    let before = if i > 0 { t.marks[i - 1] } else { p }
+    let after = if i + 2 < t.used { t.marks[i + 2] } else { q }
+    let u = std.f32.clamp((age - p.age) / std.f32.max(q.age - p.age, 0.0001), 0.0, 1.0)
+    Mark {
+        a: curve(before.a, p.a, q.a, after.a, u), b: curve(before.b, p.b, q.b, after.b, u)
+        age, fast: p.fast + (q.fast - p.fast) * u
+    }
+}
+
+/// Catmull and Rom's curve from `b` to `c`.
+priv fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, u: f32) -> math.Vec3 {
+    let one = c.sub(a).scale(0.5)
+    let two = d.sub(b).scale(0.5)
+    let u2 = u * u
+    let u3 = u2 * u
+    b.scale(2.0 * u3 - 3.0 * u2 + 1.0).add(one.scale(u3 - 2.0 * u2 + u)).add(c.scale(3.0 * u2 - 2.0 * u3)).add(two.scale(u3 - u2))
+}
+
+pub fn Trail.draw(t: Trail, mut k: Kit, mut w: bxr.World, fire: math.Vec3, hot: math.Vec3) {
+    if t.used < 3 { return }
+    let end = std.f32.min(FADE, t.marks[t.used - 1].age)
+    let step = end / SAMPLES.to_f32()
+    let last = t.at(0.0)
+    for i in 1..=SAMPLES {
+        let next = t.at(step * i.to_f32())
+        let left = 1.0 - (i.to_f32() - 0.5) / SAMPLES.to_f32()
+        let shown = next.fast * left * left
+        if shown > 0.01 {
+            for s in 0..STRANDS {
+                // From the tip inwards, wider and fainter.
+                let in = s.to_f32() / (STRANDS - 1).to_f32()
+                let from = last.b.lerp(last.a, in)
+                let to = next.b.lerp(next.a, in)
+                let middle = from.lerp(to, 0.5)
+                let reach = to.sub(from).scale(3.0)
+                let wide = (if s == 0 { 0.012f32 } else { 0.085 + 0.045 * in }) * (0.35 + 0.65 * left)
+                let bright = if s == 0 { 1.1f32 } else { 0.016 * (1.0 - 0.75 * in) }
+                k.streak(mut w, middle.sub(reach), middle.add(reach), wide, if s == 0 { hot } else { fire }, bright * shown)
+            }
+        }
+        last = next
+    }
+}
+
+/// The turn that takes +X to `x` and +Y to `y`, which must be square to each other.
+pub fn axes(x: math.Vec3, y: math.Vec3) -> math.Quat {
+    let first = math.Quat.from_rotation_arc(math.Vec3.Y, y)
+    let side = first.mul_vec3(math.Vec3.X)
+    let angle = std.f32.atan2(side.cross(x).dot(y), side.dot(x))
+    math.Quat.from_axis_angle(y, angle).mul(first).normalize_or_identity()
+}
