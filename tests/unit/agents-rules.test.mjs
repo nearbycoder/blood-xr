@@ -61,7 +61,8 @@ test('no credential or settings of an app is touched, and its arguments and name
   const touched = (await trace(fakes)).map((f) => f.replace(/^file:\/\//, '').replace(`${repo}/`, ''));
   assert.ok(touched.some((f) => f.endsWith('/key')), 'the trace sees what is touched');
   const person = join(fakes.folder, 'person');
-  assert.deepEqual(touched.filter((f) => f.startsWith(person)), []);
+  // Whether the Blood compiler is there is all that's looked up in their home.
+  assert.deepEqual(touched.filter((f) => f.startsWith(person) && f !== join(person, '.blood/bin')), []);
   assert.deepEqual(touched.filter((f) => /auth\.json|credential|oauth|keychain|\.(claude|codex|cursor|grok|gemini|pi)\//i.test(f)), []);
 
   const log = fakes.log;

@@ -11,7 +11,7 @@ export class AcpAgent {
 
   async open(resume) {
     const { app, exe, cwd, door, instructions } = this.#ctx;
-    const child = this.#child = new Child(exe, app.args, { cwd, env: agentEnv(app.env?.()) });
+    const child = this.#child = new Child(exe, app.args, { cwd, env: agentEnv(app.env?.()), calm: this.#ctx.calm });
     this.#rpc = new Rpc(child, { on: (m, p) => this.#hear(m, p), serve: (m, p) => this.#serve(m, p) });
     try {
       const hello = await this.#rpc.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: CLIENT }, 30);
@@ -113,6 +113,8 @@ export class AcpAgent {
     if (this.#turn?.stopping || (!yes && !no)) return { outcome: { outcome: 'cancelled' } };
     return { outcome: { outcome: 'selected', optionId: (yes ? once : no).optionId } };
   }
+
+  calm() { this.#child?.calm(); }
 
   stop() {
     if (!this.#turn) return;

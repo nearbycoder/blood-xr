@@ -89,6 +89,8 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
 | `host/worlds` | | Worlds that somebody made for themselves, and the browser storage they are in, see [Worlds of your own](WORLDS.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
+| `host/start.js`, `host/start-worker.js` | | Sets a world up in a worker, away from the page's thread |
+| `host/wait.js` | `engine/menu/wait.blood` | The room between worlds |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
 | `host/flat`, `host/audio`, `host/assets` | | Page controls, sound, loading |
@@ -220,6 +222,7 @@ app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; reject
 app.leave()
 await app.see(true)                             // the person's own room, with the menu; false brings the world back
 app.open(wasmUrl)                               // swap the experience, keeping any headset session
+app.travel(name, look)                          // the same by way of the room between worlds; `look` finds out what to open
 app.back(), app.goHome()                        // to the last experience, or the one that leads to them all
 app.dispose()
 app.x, app.xr, app.session, app.renderer, app.audio, app.controls, app.menu, app.frames, app.error
@@ -247,6 +250,28 @@ createLoader({ renderer, experience, audio })   // { handle(url, kind, id), disp
 
 A frame without a viewer pose must skip `bxr_frame` too. It moves `IN_HEAD` and `IN_VIEWS` from the
 room into the world in place, and running it twice on the same poses would move them twice.
+
+## Going from world to world
+
+A headset replaces a page that sends no frames with its own waiting place, and setting a world up can take
+longer than that. So in a session there is always a frame, and the page's thread never sets a world up.
+
+- **Starting.** `start(response)` in `host/start.js` compiles the module, and a worker makes an instance of
+  it, runs `bxr_boot` and sends its memory over in 1 MB pieces. The page makes a second instance and writes
+  them in; nothing runs twice. This works because a world keeps nothing outside its memory: it imports
+  nothing, its stack pointer is back where it began between calls, and its function table never changes.
+  `tests/unit/start.test.mjs` holds every world to it. Where workers fail, it starts on the page. For a
+  moment there are two copies of the new world's memory, and the old world's.
+- **The room.** `host/wait.js` says how dark it is and what is going on, in `IN_WAIT`, and the menu's instance
+  draws it over whatever else there is. The old world goes dark in 0.22 s. After 0.35 s the room shows the
+  new one's name and what is happening, with sizes only where the server gave them. Meanwhile the renderers
+  are given a stand-in without a world in it (`x.blank`). In AR the person's own room stays in sight.
+- **Arriving.** Behind the dark the new world runs one frame of no time, hands over its meshes for 4 ms of
+  each frame (`x.syncSome`), waits for its shaders (`renderer.prepare(x)` says how many are left) and for
+  what it can show of its files, and is drawn three times. Then the dark clears, and the address changes.
+- **Going back.** The old world is kept as it stands until then. If the new one can't be had, or stops
+  before it has been seen, the room says why, with "Return" and "Try again". ☰ offers to return at any
+  time, and after 12 s the menu comes up by itself. No time has passed in the old world.
 
 ## The menu
 

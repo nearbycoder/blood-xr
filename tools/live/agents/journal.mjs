@@ -81,6 +81,13 @@ export class Journal {
     return { type: 'agent_lines', talk: this.id, start: this.#lines[0]?.n ?? this.#next, lines: out, ...(before === Infinity ? { last: true } : {}) };
   }
 
+  /** The last `most` things that were said, by either, without what was done in between. */
+  spoken(most) {
+    const out = [];
+    for (let i = this.#lines.length - 1; i >= 0 && out.length < most; i--) if (['you', 'agent'].includes(this.#lines[i].who)) out.unshift(this.#lines[i]);
+    return out;
+  }
+
   /** What is inside step `n`: all of its parts, each cut to a first piece, or a further piece of one. */
   open(n, part, from = 0) {
     const parts = this.#inside.get(n), all = Array.isArray(parts);

@@ -17,23 +17,26 @@ export const LEVELS = [['answers', 'Only answers'], ['steps', 'Steps'], ['all', 
  * what is inside it begins) and, once opened, `parts`. A line stays the same object while it changes, and
  * `rev` changes with it.
  *
+ * With `job` it is what that work in the background did, and nothing of the page's own is in it.
+ *
  * Events: 'change' (lines came, went or changed), 'coming' (`coming`, what it is saying now), 'opened' { line }.
  */
 export class Log extends EventTarget {
-  #live; #talk = null; #start = Infinity; #asked = false; #opening = new Map(); #level = 'steps'; #rev = 0;
+  #live; #job; #talk = null; #start = Infinity; #asked = false; #opening = new Map(); #level = 'steps'; #rev = 0;
   lines = [];
   /** The agent's words as they come, before they are a line. */
   coming = '';
 
-  constructor(live) {
+  constructor(live, job) {
     super();
     this.#live = live;
+    this.#job = job;
     try { const kept = localStorage.getItem(KEY); if (LEVELS.some(([l]) => l === kept)) this.#level = kept; } catch { /* a private window */ }
     live.addEventListener('message', ({ detail }) => this.#hear(detail));
-    live.addEventListener('said', ({ detail }) => this.#own({ who: 'you', text: detail.text, ref: detail.ref }));
+    if (!job) live.addEventListener('said', ({ detail }) => this.#own({ who: 'you', text: detail.text, ref: detail.ref }));
     // With a number, it is a line of the server's, which comes by itself.
-    live.addEventListener('reply', ({ detail }) => { if (detail.n === undefined) this.#own({ who: 'agent', name: live.state.agent.name || 'Agent', text: detail.text }); });
-    live.addEventListener('note', ({ detail }) => this.#own({ who: 'news', text: detail.text }));
+    if (!job) live.addEventListener('reply', ({ detail }) => { if (detail.n === undefined) this.#own({ who: 'agent', name: live.state.agent.name || 'Agent', text: detail.text }); });
+    if (!job) live.addEventListener('note', ({ detail }) => this.#own({ who: 'news', text: detail.text }));
     live.addEventListener('lost', () => {
       this.#asked = false;
       for (const { fail } of this.#opening.values()) fail(new Error('The connection is gone. Try again when it is back.'));
@@ -59,8 +62,12 @@ export class Log extends EventTarget {
   /** Fetches some older lines. A 'change' follows. */
   older() {
     if (!this.more || this.#asked) return;
-    this.#asked = this.#live.send({ type: 'agent', do: 'lines', before: this.#first });
+    this.#asked = this.#send({ do: 'lines', before: this.#first });
   }
+
+  /** Asks for the newest lines, which come by themselves only for the conversation. */
+  fetch() { return this.#send({ do: 'lines' }); }
+  #send(what) { return this.#live.send({ type: 'agent', ...what, ...(this.#job ? { job: this.#job } : {}) }); }
 
   /** Resolves once `line.parts` holds what is inside a step: what it was given and what came back. Long texts are only begun. */
   open(line) { return line.parts ? Promise.resolve(line) : this.#fetch(line, {}, 'all'); }
@@ -75,7 +82,7 @@ export class Log extends EventTarget {
     const asked = {};
     asked.promise = new Promise((done, fail) => { Object.assign(asked, { line, done, fail }); });
     this.#opening.set(key, asked);
-    if (!this.#live.send({ type: 'agent', do: 'open', n: line.n, ...what })) {
+    if (!this.#send({ do: 'open', n: line.n, ...what })) {
       this.#opening.delete(key);
       asked.fail(new Error('Not connected right now.'));
     }
@@ -98,6 +105,8 @@ export class Log extends EventTarget {
   }
 
   #hear(m) {
+    // What goes on in the background is not part of the conversation, nor the other way round.
+    if (m.job !== this.#job) return;
     if (m.type === 'agent_progress') return this.#say(m.text ? this.coming + m.text : '');
     if (m.type === 'agent_step') return this.#opened(m);
     if (m.type !== 'agent_lines') return;

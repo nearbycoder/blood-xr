@@ -15,7 +15,7 @@ export class PiAgent {
     const { exe, cwd, door, instructions, model, effort } = this.#ctx;
     const make = (session) => {
       const args = ['--mode', 'rpc', '--no-approve', '--extension', EXTENSION, '--append-system-prompt', instructions, ...(model ? ['--model', model] : []), ...(effort ? ['--thinking', effort] : []), ...(session ? ['--session', session] : [])];
-      const child = this.#child = new Child(exe, args, { cwd, env: agentEnv({ BXR_LIVE_JOIN: door.folder, BXR_LIVE_NODE: process.execPath }) });
+      const child = this.#child = new Child(exe, args, { cwd, env: agentEnv({ BXR_LIVE_JOIN: door.folder, BXR_LIVE_NODE: process.execPath }), calm: this.#ctx.calm });
       child.on('message', (m) => this.#hear(m, child));
       child.on('exit', () => {
         for (const w of this.#waiting.values()) w.fail(crashed(child));
@@ -93,6 +93,15 @@ export class PiAgent {
       else turn.done({ text: turn.text, stopped: false, session: this.#session });
     }
   }
+
+  /** Adds to the turn that is running. */
+  async steer(text) {
+    if (!this.#turn || this.#turn.stopping) return false;
+    await this.#request('steer', { message: text }, 20);
+    return true;
+  }
+
+  calm() { this.#child?.calm(); }
 
   stop() {
     if (!this.#turn) return;

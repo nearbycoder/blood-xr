@@ -64,6 +64,7 @@ pub struct Menu {
     veil: bxr.Entity
     veiled: f32 = 0.0
     hint: Hint
+    wait: Wait
     told: Told
     open: bool = false
     /// 0 to 1 while it opens.
@@ -116,9 +117,10 @@ pub fn Menu.new() -> Menu {
     let veil = hidden(mut w, ball, look.veil)
     let pages = Pages.new(mut w, look)
     let hands = Hands.new(mut w, look)
+    let wait = Wait.new(mut w, look)
     drop_name.set(mut w, "Menu")
     let holder = bxr.ui.Holder.new(mut w, look.kit, bxr.ui.HolderStyle { width: WIDE, rise: HANGS, control: 0.044, space: .Room, follow: FOLLOW })
-    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, hands, drop, drop_name, pool: pool_wet, veil, hint, told, holder }
+    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, hands, drop, drop_name, pool: pool_wet, veil, hint, wait, told, holder }
 }
 
 pub fn Menu.is_open(m: Menu) -> bool { m.open }
@@ -129,7 +131,8 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     let dt = std.f32.clamp(input[bxr.abi.IN_DT], 0.0, 0.1)
     let state = input[bxr.abi.IN_MENU + bxr.abi.MENU_STATE].to_u32()
     let mode = input[bxr.abi.IN_MODE].to_u32()
-    if mode == bxr.abi.MODE_FLAT || (state & bxr.abi.MENU_AWAY) != 0 {
+    let news = m.wait.hear(input)
+    if mode == bxr.abi.MODE_FLAT || (state & bxr.abi.MENU_AWAY) != 0 && !m.wait.up() {
         if m.awake { m.sleep() }
         return (0, false)
     }
@@ -137,10 +140,10 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     let other = 1 - hand
     let asked = m.wrist.watch(input, hand, m.reach[other].caught && m.reach[other].over == DROP, dt)
     let sudden = (state & (bxr.abi.MENU_CLOSE | bxr.abi.MENU_OPEN)) != 0
-    let new = (state & bxr.abi.MENU_NEW) != 0 && !m.hint.over
+    let new = (state & bxr.abi.MENU_NEW) != 0 && !m.hint.over && !m.wait.on()
     if (state & bxr.abi.MENU_ARRIVED) != 0 { m.told.left = TOLD_FOR; m.told.by = TOLD_BY }
     // Nothing to see or do, which is nearly always.
-    if !m.open && m.wrist.up == 0.0 && !new && !sudden && !asked && m.veiled == 0.0 && m.told.left <= 0.0 && !m.reach[0].caught && !m.reach[1].caught {
+    if !m.open && m.wrist.up == 0.0 && !new && !sudden && !asked && m.veiled == 0.0 && m.told.left <= 0.0 && !m.reach[0].caught && !m.reach[1].caught && !m.wait.up() {
         if m.awake { m.sleep() }
         return (0, false)
     }
@@ -152,6 +155,8 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     let f = bxr.input.Frame.decode(input)
     m.tracker.update(f)
     m.know(f, state)
+    if m.wait.offers() && !m.open { m.turn(f, input, true) }
+    if m.open && m.pages.page == .Waiting { if !m.wait.on() { m.turn(f, input, false) } else if news { m.lay_out() } }
     if asked { m.turn(f, input, !m.open) }
     if (state & bxr.abi.MENU_OPEN) != 0 {
         // The room may have begun somewhere else since it was opened.
@@ -168,6 +173,7 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     } else {
         for i in 0..2u64 { m.wait_at_wrist(f, input, i, hand) }
     }
+    m.wait.draw(mut m.world, f, dt, m.open)
     m.draw(f, input, dt, hand)
     if new { m.teach(f, dt, hand) } else if m.hint.shown { m.hint_off() }
     m.tell(f, dt)
@@ -202,7 +208,7 @@ priv fn Menu.know(mut m: Menu, f: bxr.input.Frame, state: u32) {
 }
 
 priv fn Menu.lay_out(mut m: Menu) {
-    m.pages.fill(mut m.world, m.known)
+    if m.pages.page == .Waiting { m.pages.waiting(mut m.world, m.wait, m.known.ar) } else { m.pages.fill(mut m.world, m.known) }
     m.rated = 0.0
     m.stirred = true
     m.written = false
@@ -270,7 +276,7 @@ priv fn Menu.turn(mut m: Menu, f: bxr.input.Frame, input: [f32], open: bool) {
     m.world.sound(if open { bxr.abi.SND_WHOOSH } else { bxr.abi.SND_DROP }, m.base.pos, 0.5, 1.4)
     for i in 0..2u64 { m.reach[i].over = NOTHING; m.reach[i].armed = NOTHING }
     if open {
-        m.pages.page = .Root
+        m.pages.page = if m.wait.on() { .Waiting } else { .Root }
         m.pages.forget()
         m.pool.show(mut m.world, true)
         m.lay_out()
@@ -284,7 +290,9 @@ priv fn Menu.second_button(mut m: Menu, f: bxr.input.Frame, input: [f32]) {
     let pressed = down && !m.second
     m.second = down
     if !m.open || !pressed { return }
-    if m.pages.page == .Root { m.turn(f, input, false) } else { m.go(.Root) }
+    // What went wrong stays until something is done about it.
+    if m.pages.page == .Waiting && m.wait.failed() { return }
+    if m.pages.page == .Root || m.pages.page == .Waiting { m.turn(f, input, false) } else { m.go(.Root) }
 }
 
 priv fn Menu.go(mut m: Menu, page: Page) {
@@ -468,6 +476,7 @@ priv fn Menu.act(mut m: Menu, f: bxr.input.Frame, input: [f32], a: Act) {
             m.world.edit_things(if on { 0 } else { 1 })
             m.pages.eager = !on
         }
+        .Wait(how) => m.world.wait_or_not(how)
         .Restore => {
             let again = m.pages.sure
             if again { m.world.edit_things(2) }
@@ -487,17 +496,24 @@ priv fn ease(from: f32, to: f32, k: f32) -> f32 {
 priv fn Menu.draw(mut m: Menu, f: bxr.input.Frame, input: [f32], dt: f32, wearer: u64) {
     let k = 1.0 - std.f32.exp(-dt * 16.0)
     // Added light can't darken a room.
-    let dark: f32 = if m.open && !m.known.has(bxr.abi.MENU_ROOM) && f.blend != bxr.abi.BLEND_ADDITIVE { 0.62 } else { 0.0 }
+    let dark: f32 = if m.open && !m.wait.on() && !m.known.has(bxr.abi.MENU_ROOM) && f.blend != bxr.abi.BLEND_ADDITIVE { 0.62 } else { 0.0 }
     m.veiled = ease(m.veiled, dark, 1.0 - std.f32.exp(-dt * 9.0))
-    m.world.set_shown(m.veil, m.veiled > 0.0)
-    if m.veiled > 0.0 {
+    // The waiting room is as dark as the host says, at once. Where the real room shows it leaves that be.
+    let veiled = if f.mode == bxr.abi.MODE_AR { m.veiled } else { std.f32.max(m.veiled, m.wait.dark) }
+    m.world.set_shown(m.veil, veiled > 0.0)
+    if veiled > 0.0 {
         m.world.set_pos(m.veil, f.head.pos)
         // Farther than it can be left, or it would darken the pool too.
         m.world.set_scale(m.veil, math.Vec3.splat(12.0))
-        m.world.set_color(m.veil, bxr.rgba(1.0, 1.0, 1.0, m.veiled))
+        m.world.set_color(m.veil, bxr.rgba(1.0, 1.0, 1.0, veiled))
     }
     m.draw_drop(f, k)
-    for i in 0..2u64 { m.hands.draw(mut m.world, f, m.tracker.hands[i], m.reach[i], i) }
+    for i in 0..2u64 {
+        let r = m.reach[i]
+        // In the dark there is nothing to point at, but people still want to see their hands.
+        if m.wait.dark >= 1.0 && !m.open { r.caught = true; r.poking = true }
+        m.hands.draw(mut m.world, f, m.tracker.hands[i], r, i)
+    }
     if !m.open { return }
 
     if m.grown < 1.0 {
@@ -640,6 +656,8 @@ priv fn Menu.told_off(mut m: Menu) {
 priv fn Menu.tell(mut m: Menu, f: bxr.input.Frame, dt: f32) {
     if m.told.left <= 0.0 { return }
     if m.open { m.told.left = 0.0; m.told_off(); return }
+    // It isn't about the room between worlds, and can wait until that is over.
+    if m.wait.on() { m.told_off(); return }
     m.told.by -= dt
     if m.told.by <= 0.0 { m.told.left = 0.0; m.told_off(); return }
     let h = m.tracker.hands[0]

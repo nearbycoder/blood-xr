@@ -261,7 +261,7 @@ export class GLRenderer {
       this.programs.get(normalizeKey(this.keys[i] | this.#fog | this.#dissolve | multiview));
     }
     for (let i = abi.MAX_MATERIALS; i < abi.MAX_MATERIALS + this.#overlayCount; i++) {
-      this.programs.get(normalizeKey(this.keys[i] | this.#fog | this.#dissolve | multiview));
+      this.programs.get(normalizeKey(this.keys[i] | this.#dissolve | multiview));
     }
     this.programs.get(SHADE_SKY | multiview);
   }
@@ -281,6 +281,27 @@ export class GLRenderer {
     }
   }
 
+  /** Notes what decides which programs `x` needs. */
+  #follow(x) {
+    const { env } = x;
+    const fog = env[abi.ENV_FOG_START] > 0 && env[abi.ENV_FOG_END] > env[abi.ENV_FOG_START] ? KEY_FOG : 0;
+    // Where the room shows, distance fades things into it: there is no sky for them to take on.
+    this.#seeThrough = x.input[abi.IN_BLEND] !== abi.BLEND_OPAQUE;
+    const dissolve = this.#seeThrough ? KEY_DISSOLVE : 0;
+    if (fog !== this.#fog || dissolve !== this.#dissolve) {
+      this.#fog = fog;
+      this.#dissolve = dissolve;
+      this.#stale = true;
+    }
+  }
+
+  /** Gets ready to draw `x`, whose materials it has been given. Returns how many programs are still compiling. */
+  prepare(x) {
+    this.#follow(x);
+    this.#warm();
+    return this.programs.waiting.length;
+  }
+
   /** Resolves once everything the current materials need has compiled. */
   async ready() {
     this.#compile(this.#target?.multiview ? KEY_MULTIVIEW : 0);
@@ -294,16 +315,8 @@ export class GLRenderer {
   begin(x) {
     if (this.lost) return;
     const { gl } = this;
-    const { env } = x;
-    const fog = env[abi.ENV_FOG_START] > 0 && env[abi.ENV_FOG_END] > env[abi.ENV_FOG_START] ? KEY_FOG : 0;
-    // Where the room shows, distance fades things into it: there is no sky for them to take on.
-    this.#seeThrough = x.input[abi.IN_BLEND] !== abi.BLEND_OPAQUE;
-    const dissolve = this.#seeThrough ? KEY_DISSOLVE : 0;
-    if (fog !== this.#fog || dissolve !== this.#dissolve) {
-      this.#fog = fog;
-      this.#dissolve = dissolve;
-      this.#stale = true;
-    }
+    // Between two worlds there is no fog to follow: that would compile everything again without it.
+    if (!x.blank) this.#follow(x);
     this.#warm();
 
     const slot = (this.#slot = (this.#slot + 1) % RING);
@@ -434,7 +447,7 @@ export class GLRenderer {
     const { draws } = x;
     const count = x.out[abi.OUT_DRAWS];
     const blended = this.#draws(draws, count, 0, false, multiview);
-    if (!this.#seeThrough) this.#sky(multiview);
+    if (!this.#seeThrough && !x.blank) this.#sky(multiview);
     if (blended) this.#draws(draws, count, 0, true, multiview);
     const { overlay } = this;
     if (!overlay || overlay.drawCount === 0) return;
@@ -498,9 +511,12 @@ export class GLRenderer {
   #useMaterial(i, multiview) {
     const { gl } = this;
     if (this.textureIds[i] === abi.TEX_FONT && this.textures.font === null) return false;
-    // While fog's programs compile, the ones without it are better than nothing, and the reverse.
     const key = this.keys[i] | this.#dissolve | multiview;
-    if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG))) && !this.#useSimpler(key | this.#fog)) {
+    // The overlay isn't in the world, and so not in its fog.
+    if (i >= abi.MAX_MATERIALS) {
+      if (!this.#useProgram(normalizeKey(key))) return false;
+    // While fog's programs compile, the ones without it are better than nothing, and the reverse.
+    } else if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG))) && !this.#useSimpler(key | this.#fog)) {
       return false;
     }
     this.#material = i;

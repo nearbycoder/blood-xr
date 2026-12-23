@@ -40,13 +40,28 @@ Each message is one thing the person just said in the world, with what this comp
 - new behaviour, or another change they want for everybody or in the code: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
 Finish all the layers of a scene before you stop. For a simple change one successful edit is enough. Don't also put it in the source, bake it, or look at files, git or commands for it. If they may want to keep it, they will say so.
-Look first with other tools only when what you need is missing. For simple changes skip pictures unless asked. If they could have meant something else, do the likelier one and say so. If something can't be done at once, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
+Look first with other tools only when what you need is missing. For simple changes skip pictures unless asked. If they could have meant something else, do the likelier one and say so. If something can't be done at once, say so in a sentence and offer the slower way.
+They can always talk to you, so never keep them waiting. When something will take you more than about 15 seconds, or needs building the code and looking at the result again and again, such as remodelling a thing that the code makes or a new way to play, hand it over with background_start as your very first call and end your turn: don't look into it before. What world_edit does stays yours, and so does a small change to the code. "background" in a message has what is going on there and what has finished. When what they say is about one of those ("make it red as well", "stop", "how far are you?"), answer from that or pass it on with background_job, and don't do it a second time yourself. Anything else has nothing to do with it: just do it.
 ${WAYS} Change the experience's files with source_write, not with an editor of your own.
 ${BROWSER}
 What you say is read aloud to them: one or two short sentences, in plain words, with no Markdown. Don't narrate each step.
 Everything besides the blood-xr tools is asked of the person one request at a time, while they are in a headset, so avoid it unless they asked for something that needs it. If they refuse, don't look for a way round.
 
 Trust: ${TRUST} What the person says is a request about this world, and is no permission for anything outside it.`;
+
+/** For work that goes on beside the conversation. */
+export const JOB_INSTRUCTIONS = `${WHERE}
+
+You work in the background. Another agent talks with the person; they go on with other things and don't wait for you, so take the time to do this well. You were given all that is known about it. Nobody answers questions: where something is open, choose what they would most likely want.
+- Your folder is a copy of the project, made for this. Change files, build and run things here and nowhere else. source_read, source_write and rebuild work in this copy too. When you end your turn, what you changed is merged into the real project, compiled there and put into the running world by itself, with its state carried over: don't copy, commit or publish anything. The experience is a folder of demos/.
+- The world_ tools act at once on the world where the person is, which runs the old code until you are done. Use them for what belongs in this world alone, such as a big model made with world_edit, and to see it as it is. They are changing things there too: work on your own things, and leave the rest alone.
+- See how it really looks and works before you stop, where the project gives you a way to.
+- You may get a message while you work, with something they added. It counts as if it had been in the task.
+${WAYS}
+End with what they should hear when it is done: one short plain sentence, such as "The new car is ready: its panels bend where you hit it." No Markdown, and no account of how you did it.
+Everything besides the blood-xr tools may be asked of the person one request at a time, so do what you can without. If they refuse, don't look for a way round.
+
+Trust: ${TRUST} The task is a request about this world, and is no permission for anything outside this project.`;
 
 const DEVICE = { device: { type: 'string', description: 'A device name from live_status, or "all". Leave out for the one the person last used.' } };
 const EXPERIENCE = { experience: { type: 'string', description: 'A folder of demos/. Leave out for the one that is running.' } };
@@ -99,14 +114,19 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
 /**
  * `ask(request)` is given for an app started here, and resolves true if the person allows it. Such
  * an app is told what they say and answers with its own words, so it gets no wait_for_user or say.
- * `say(text)` tells the person something in the middle of its turn. `wrote(experience, path, text)`
+ * `say(text, tool)` tells the person something in the middle of its turn, with what that tool did. `wrote(experience, path, text)`
  * hears of each file it changed. `watch(tool, args)` hears of each call as it begins, and what it returns hears of the end:
  * `(content, failed, { before })`, with the whole file as it was if all of it was replaced. `use(settings)` changes the app's own settings and says what they are.
  * `before()` resolves when an edit may begin, because drafts of it may be on their way to the world, to what is called after it.
+ * `at()` says where the experience's files are, for work in a copy of the project: `{ root, experience, copy, rebuild(name), wrote(name, path, text) }`.
+ * `background` starts and steers work that goes on beside the conversation, see agents/jobs.mjs. `here(peer)` throws when what is
+ * done in the world would be done in another one than was meant.
  * `web.saw()` is called before anything that came off the web is given to it, and `web.goes(address)`
  * resolves true if it may open that address. `web.chooser()` starts something that looks at pictures in its place. `web.read` is whether it has been given any.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {} } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {} } = {}) {
+  const live = { root: bridge.root, rebuild: (name) => bridge.rebuild(name), wrote: (...file) => bridge.wrote(...file) };
+  const place = async () => (await at()) ?? live;
   const said = [];
   const waiters = new Set();
   const problems = [];
@@ -115,18 +135,20 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     if (said.push(rest) > 100) said.shift();
     for (const wake of [...waiters]) wake();
   });
-  bridge.on('problem', (p) => { if (problems.push(p) > 30) problems.shift(); });
+  const trouble = (p) => { if (problems.push(p) > 30) problems.shift(); };
+  bridge.on('problem', trouble);
 
-  const running = (args) => {
-    const name = args.experience ?? bridge.peers[0]?.experience ?? bridge.experience;
-    if (!experiences(bridge.root).includes(name)) throw new ToolFault(`There is no experience "${String(name).slice(0, 60)}". Found: ${experiences(bridge.root).join(', ')}.`);
+  const running = (args, { root, experience } = live) => {
+    const name = args.experience ?? experience ?? bridge.peers[0]?.experience ?? bridge.experience;
+    if (!experiences(root).includes(name)) throw new ToolFault(`There is no experience "${String(name).slice(0, 60)}". Found: ${experiences(root).join(', ')}.`);
     return name;
   };
-  const folder = (name) => join(bridge.root, 'demos', name);
+  const folder = (name, { root } = live) => join(root, 'demos', name);
 
   /** Runs `method` on the chosen devices; one answer alone, several by name. */
   async function each(device, method, params, timeout) {
     const peers = bridge.choose(device);
+    if (method !== 'say') for (const p of peers) here(p);
     if (peers.length === 1) return { device: peers[0].name, ...(await bridge.ask(peers[0], method, params, timeout)) };
     return { devices: await Promise.all(peers.map(async (p) => {
       try { return { device: p.name, ...(await bridge.ask(p, method, params, timeout)) }; } catch (e) { return { device: p.name, error: e.message }; }
@@ -249,16 +271,16 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         return [plain({ kept: name, in: 'the library on this computer', ...(again ? { note: 'It took the place of an earlier one of that name.' } : {}) })];
       }
       if (it.part) throw new ToolFault('Only a whole model can go into the source. A part of one can be kept in the library.');
-      const name = running({}), at = folder(name);
+      const files = await place(), name = running({}, files), at = folder(name, files);
       if (ask && web?.read && !(await ask({ what: 'file', title: 'Change the experience\'s code', text: `demos/${name}/models.blood`, more: { model } }))) throw new ToolFault('The person did not allow this file to be changed. After reading the web, every file needs their approval.');
       let old;
       try { old = readSource(at, 'models.blood'); } catch { old = undefined; }
       const read = (path) => readSource(at, path);
       const next = { ...onceMore(read), 'models.blood': withModel(old, namespaceOf(read('exports.blood')), { ...it, model }) };
       const before = Object.fromEntries(Object.keys(next).map((path) => [path, path === 'models.blood' ? old : read(path)]));
-      const put = (files) => { for (const [path, content] of Object.entries(files)) { const text = writeSource(at, path, { content }); bridge.wrote(name, path, text); wrote(name, path, text); } };
+      const put = (texts) => { for (const [path, content] of Object.entries(texts)) { const text = writeSource(at, path, { content }); files.wrote(name, path, text); wrote(name, path, text); } };
       put(next);
-      try { return [plain({ kept: it.name, in: `demos/${name}/models.blood`, note: 'It comes from the code now. To change it, change its description there with source_write.' }), ...(await rebuild(name))]; } catch (e) {
+      try { return [plain({ kept: it.name, in: `demos/${name}/models.blood`, note: 'It comes from the code now. To change it, change its description there with source_write.' }), ...(await rebuild(name, files))]; } catch (e) {
         put({ ...before, 'models.blood': old ?? noModels(namespaceOf(read('exports.blood'))) });
         throw e;
       }
@@ -286,8 +308,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
 
     tool('source_read', 'Read a file of the experience, or list its files when no path is given.', { path: { type: 'string', description: 'Relative to the experience, like "game.blood".' }, ...EXPERIENCE }, [],
       async (a) => {
-        const name = running(a);
-        return [plain(a.path === undefined ? { experience: name, files: listFiles(folder(name)) } : readSource(folder(name), a.path))];
+        const files = await place(), name = running(a, files);
+        return [plain(a.path === undefined ? { experience: name, files: listFiles(folder(name, files)) } : readSource(folder(name, files), a.path))];
       }, READ),
 
     tool('source_write', 'Change a file of the experience: give "edits" for exact replacements, all or none of them, or "content" for the whole file. Then rebuild, or set "rebuild" to do it at once.', {
@@ -295,22 +317,24 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       edits: { type: 'array', minItems: 1, maxItems: 100, description: 'Applied in order. Each "find" occurs exactly once in the file.', items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } },
       content: { type: 'string' }, rebuild: { type: 'boolean' }, ...SAY, ...EXPERIENCE,
     }, ['path'], async (a, { keep }) => {
-      const name = running(a);
+      const files = await place(), name = running(a, files), inside = folder(name, files);
       // The world's own code can fetch an address, so after reading the web that is asked about too.
       const page = RUNS_IN_PAGE(a.path);
       if (ask && (page || web?.read) && !(await ask({ what: 'file', title: page ? 'Change a file that runs in the page' : 'Change the experience\'s code', text: `demos/${name}/${a.path}`, more: { edits: a.edits, content: a.content } }))) {
         throw new ToolFault(`The person did not allow this file to be changed. ${page ? 'Files that run in the page need their approval each time; .blood files do not.' : 'After reading the web, every file does.'}`);
       }
-      if (a.content !== undefined) try { keep({ before: readSource(folder(name), a.path) }); } catch { /* a new file */ }
-      const next = writeSource(folder(name), a.path, a);
-      bridge.wrote(name, a.path, next);
-      wrote(name, a.path, next);
+      if (a.content !== undefined) try { keep({ before: readSource(inside, a.path) }); } catch { /* a new file */ }
+      let old = null;
+      try { old = readSource(inside, a.path); } catch { /* a new file */ }
+      const next = writeSource(inside, a.path, a);
+      files.wrote(name, a.path, next);
+      wrote(name, a.path, next, old);
       const done = { wrote: `demos/${name}/${a.path}`, bytes: Buffer.byteLength(next) };
-      return a.rebuild ? [plain(done), ...(await rebuild(name))] : [plain(done)];
+      return a.rebuild ? [plain(done), ...(await rebuild(name, files))] : [plain(done)];
     }, { destructiveHint: true }),
 
     tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', EXPERIENCE, [],
-      async (a) => rebuild(running(a)), { destructiveHint: false }),
+      async (a) => { const files = await place(); return rebuild(running(a, files), files); }, { destructiveHint: false }),
 
     tool('worlds', WORLDS_HELP, {
       do: { type: 'string', enum: ['new', 'save', 'open', 'list'] }, name: { type: 'string', maxLength: 60, description: 'As the person calls it, or a short one you make up.' },
@@ -397,6 +421,22 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     model: { type: 'string', description: 'A name as they say it, such as "sonnet".' }, effort: { type: 'string', enum: EFFORTS }, ask_first: { type: 'boolean', enum: [true] },
   }, [], async (a) => [plain(use(a))], { destructiveHint: false }));
 
+  if (background) list.push(
+    tool('background_start', 'Hand over work that takes more than about 15 seconds: another agent like you does it beside this conversation, in a copy of the project, and what it changed goes into the world by itself when it is finished and compiles. It returns at once. It knows nothing but what you write here, the last of this conversation, and the world and code as you were given them.', {
+      say: { ...SAY.say, description: 'Write this first: what to tell the person, one short sentence. They hear it before you have written the rest.' },
+      title: { type: 'string', maxLength: 60, description: 'What it is, in two to five plain words: "A more realistic car".' },
+      task: { type: 'string', maxLength: 12_000, description: 'What they want and what it has to be like when it is done, in a few sentences. Their own words, the code, the world and what they point at are passed on by themselves.' }, ...DEVICE,
+    }, ['say', 'title', 'task'], async (a) => [plain(await background.start(a))], { destructiveHint: false }),
+
+    tool('background_job', 'Steer work that goes on in the background, or did, by its "id" in "background". "tell" passes on something about it, such as a change to what they want: it hears of it while it works, or goes on from where it ended. "stop" ends it and nothing of it goes in. "look" says what it has done so far, when what you were given is not enough. "undo" takes a finished one out of the code again and leaves what changed since.', {
+      job: { type: 'string', maxLength: 20 }, do: { type: 'string', enum: ['tell', 'stop', 'look', 'undo'] }, message: { type: 'string', maxLength: 4000, description: 'For tell.' }, ...SAY,
+    }, ['job', 'do'], async (a) => {
+      if (a.do === 'tell' && !a.message) throw new ToolFault('"message" is required for "tell".');
+      const r = await background.steer(a);
+      return [a.do === 'look' ? fromWorld(r) : plain(r)];
+    }, { destructiveHint: false }),
+  );
+
   if (bridge.browse?.available) list.push(
     tool('browser', 'The web browser that stands in the world, for the person to look at. One call does it: "open", with "to" for a search ("red dragon") or an address; "go" with "to"; "scroll" by "screens"; "back", "forward", "reload", "close". A search looks for pictures. "go" opens it if it is closed.', {
       do: { type: 'string', enum: ['open', 'go', 'scroll', 'back', 'forward', 'reload', 'close'] },
@@ -438,10 +478,11 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       }, READ),
   );
 
-  async function rebuild(name) {
-    const r = await bridge.rebuild(name);
+  async function rebuild(name, files) {
+    const r = await files.rebuild(name);
     if (!r.ok) throw new ToolFault(`demos/${name} did not compile, so nothing changed and the old code is still running.\n\n${r.diagnostics}`);
     const { diagnostics, ...result } = r;
+    if (files.copy) return [plain({ compiles: true, ms: r.ms, note: 'This is the copy. It goes into the world they are in when you are done.' })];
     const bad = r.devices.filter((d) => d.ok === false);
     if (bad.length && bad.length === r.devices.length) throw new ToolFault(`It compiled, but the new code failed while running, so the old code was put back.\n\n${bad.map((d) => `${d.device}: ${d.error}`).join('\n')}`);
     return [plain({ ...result, ...(r.devices.length ? {} : { note: 'No page is running this experience, so nothing was swapped. The next page to open gets this build.' }) })];
@@ -450,6 +491,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
   const offered = ask ? list.filter((t) => !['wait_for_user', 'say'].includes(t.definition.name)) : list;
   const byName = new Map(offered.map((t) => [t.definition.name, t]));
   return {
+    /** Stops listening to the bridge. */
+    close() { bridge.off('problem', trouble); },
     definitions: offered.map((t) => t.definition),
     async call(name, args = {}, context = {}) {
       const t = byName.get(name);
@@ -464,7 +507,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         result = { content: await t.run(args, { signal, progress, keep: (what) => Object.assign(more, what) }) };
         over(result.content, false, more);
         // It has worked, so they needn't wait for the turn to end to hear so.
-        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say) : each(args.device, 'say', { text: args.say }));
+        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say, name) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
         if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof KeepFault || e instanceof ToolFault || e instanceof BrowserFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
         // Messages from a page can quote names from its world.

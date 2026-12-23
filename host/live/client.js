@@ -80,6 +80,22 @@ export class Client extends EventTarget {
 
   get experience() { return /([^/]+)\.wasm$/.exec(this.#app.url.pathname)?.[1] ?? ''; }
 
+  /**
+   * Calls `told` if the server still has to compile the world at `url`. Asked only after a moment,
+   * when it isn't there yet. Returns what calls that off.
+   */
+  building(url, told) {
+    const name = /\/dist\/([^/]+)\.wasm$/.exec(url.pathname)?.[1];
+    const ask = async () => {
+      try {
+        const { building } = await (await fetch(`/live/building/${encodeURIComponent(name)}`)).json();
+        if (timer && building) told();
+      } catch { /* It was only to be able to say so. */ }
+    };
+    let timer = name ? setTimeout(ask, 250) : 0;
+    return () => { clearTimeout(timer); timer = 0; };
+  }
+
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
     this.#companion.adopt();

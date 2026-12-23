@@ -28,7 +28,8 @@ enum Change {
     Model { e: bxr.Entity, before: str, after: str },
 }
 
-struct Step { label: str, changes: Vec<Change> }
+/// `by` is the work in the background that made it, and empty for whoever is there.
+struct Step { label: str, changes: Vec<Change>, by: str = "" }
 
 fn look(w: bxr.World, e: bxr.Entity) -> Look {
     Look {
@@ -69,9 +70,55 @@ fn dress(mut w: bxr.World, e: bxr.Entity, from: Look, to: Look) {
 fn Live.remember(mut l: Live, mut w: bxr.World, move step: Step) {
     if step.changes.len() == 0 { return }
     l.note_step(mut w, step, false)
-    l.redo.clear()
+    // What somebody else took back can still be done again.
+    let i = l.redo.len()
+    while i > 0 { i -= 1; if l.redo[i].by == step.by { let _ = l.redo.remove(i) ?? step_done() } }
+    let by = step.by.clone()
     l.undo.push(step)
-    if l.undo.len() > MAX_UNDO { let _ = l.undo.remove(0) ?? step_done() }
+    if l.undo.len() > MAX_UNDO { l.make_room(by) }
+}
+
+/// Forgets the oldest step, of whoever has more than half of them: long work doesn't push out what the person did.
+fn Live.make_room(mut l: Live, by: str) {
+    let own: u64 = 0
+    for s in l.undo { if s.by == by { own += 1 } }
+    let at: u64 = 0
+    if own > MAX_UNDO / 2 { while l.undo[at].by != by { at += 1 } }
+    let _ = l.undo.remove(at) ?? step_done()
+}
+
+/// Whose steps to travel. With `by` only those of that work, and otherwise all but those of `but`.
+struct Whose { by: Option<str>, but: Vec<str> }
+
+fn whose(v: std.json.Value) -> Whose {
+    let but: Vec<str> = []
+    if v.get_view("but") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(one) { if one.as_str() is .Some(s) { but.push(s) } } }
+    }
+    let by: Option<str> = .None
+    if v.get_view("by") is .Some(one) { by = one.as_str() }
+    Whose { by, but }
+}
+
+fn Whose.has(o: Whose, s: Step) -> bool {
+    if o.by is .Some(by) { return s.by == by }
+    for b in o.but { if s.by == b { return false } }
+    true
+}
+
+/// The person's own steps, or everybody's when there are none.
+fn Live.persons(l: Live, back: bool) -> Whose {
+    let own = Whose { by: .Some(""), but: [] }
+    let steps = if back { l.undo } else { l.redo }
+    if newest(steps, own) == steps.len() { own.by = .None }
+    own
+}
+
+/// The newest step of theirs, or the number of steps when there is none.
+fn newest(steps: [Step], o: Whose) -> u64 {
+    let i = steps.len()
+    while i > 0 { i -= 1; if o.has(steps[i]) { return i } }
+    steps.len()
 }
 
 /// Spawns an entity again and points everything that knew the old handle at the new one.
@@ -213,7 +260,7 @@ fn Live.rebind_all(mut l: Live, moved: [Rebound]) {
 }
 
 fn steps_wanted(v: std.json.Value, op: str) -> u64 fails { Fault } {
-    only(v, op, ["steps"])?
+    only(v, op, ["steps", "by", "but"])?
     match v.get_view("steps") {
         .Some(n) => {
             let k = n.as_u64() ?? fail Fault { text: "\"steps\" is a whole number, 1 or more." }
@@ -226,17 +273,91 @@ fn steps_wanted(v: std.json.Value, op: str) -> u64 fails { Fault } {
 
 fn Live.step_back(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
     let n = steps_wanted(v, "undo")?
-    if l.undo.len() == 0 { fail Fault { text: "There is nothing to undo. History starts when the experience loads or is rebuilt." } }
-    l.travel(mut w, n, true)
+    let o = whose(v)
+    let at = newest(l.undo, o)
+    if at == l.undo.len() { fail Fault { text: if at == 0 { "There is nothing to undo. History starts when the experience loads or is rebuilt." } else { "There is nothing of that to undo." } } }
+    if l.in_the_way(at) { fail Fault { text: "\"${l.undo[at].label}\" can't be taken back: later changes by others stand on it." } }
+    l.travel(mut w, n, true, o)
 }
 
 fn Live.step_forward(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
     let n = steps_wanted(v, "redo")?
-    if l.redo.len() == 0 { fail Fault { text: "There is nothing to redo." } }
-    l.travel(mut w, n, false)
+    let o = whose(v)
+    if newest(l.redo, o) == l.redo.len() { fail Fault { text: "There is nothing to redo." } }
+    l.travel(mut w, n, false, o)
 }
 
-fn Live.travel(mut l: Live, mut w: bxr.World, n: u64, back: bool) -> str {
+/// Whether a later step stands on what step `at` made, in a way that can't be told apart from it.
+fn Live.in_the_way(l: Live, at: u64) -> bool {
+    for c in l.undo[at].changes {
+        for i in at + 1..l.undo.len() {
+            for later in l.undo[i].changes { if stands_on(later, c) { return true } }
+        }
+    }
+    false
+}
+
+fn stands_on(later: Change, c: Change) -> bool {
+    match c {
+        .Spawned { e: made, .. } => match later {
+            .Edited { e, .. } => e == made
+            .Model { e, .. } => e == made
+            .Removed { e, .. } => e == made
+            .Spawned { look, .. } => look.parent == .Some(made)
+            .Material { .. } | .Env { .. } | .Workshop { .. } => false
+        }
+        .Edited { e: one, .. } => { if later is .Removed { e, .. } { e == one } else { false } }
+        .Model { e: one, .. } => match later {
+            .Model { e, .. } => e == one
+            .Removed { e, .. } => e == one
+            .Edited { .. } | .Spawned { .. } | .Material { .. } | .Env { .. } | .Workshop { .. } => false
+        }
+        .Material { id: one, .. } => { if later is .Material { id, .. } { id == one } else { false } }
+        .Env { .. } => later is .Env { .. }
+        .Workshop { .. } => later is .Workshop { .. }
+        .Removed { .. } => false
+    }
+}
+
+/// Step `at` is about to be taken out from under later ones. What one of those changed again stays as
+/// that left it, and taking that back later leads to how it was before both.
+fn Live.let_go(mut l: Live, at: u64) {
+    if at + 1 == l.undo.len() { return }
+    for k in 0..l.undo[at].changes.len() {
+        let .Edited { e, before, after } = l.undo[at].changes[k] else { continue }
+        let one = e
+        let was = before.clone()
+        let left = after.clone()
+        for i in at + 1..l.undo.len() {
+            for n in 0..l.undo[i].changes.len() {
+                let .Edited { e, before, after } = l.undo[i].changes[n] else { continue }
+                if e != one { continue }
+                let from = before.clone()
+                let to = after.clone()
+                pass_on(mut was, mut left, mut from, to)
+                l.undo[i].changes[n] = Change.Edited { e: one, before: move from, after: move to }
+            }
+        }
+        l.undo[at].changes[k] = Change.Edited { e: one, before: move was, after: move left }
+    }
+}
+
+/// For each thing that was changed first from `was` to `left`, and later from `from` to `to`.
+fn pass_on(mut was: Look, mut left: Look, mut from: Look, to: Look) {
+    if was.pos != left.pos && from.pos != to.pos { from.pos = was.pos; left.pos = was.pos }
+    if was.rot != left.rot && from.rot != to.rot { from.rot = was.rot; left.rot = was.rot }
+    if was.scale != left.scale && from.scale != to.scale { from.scale = was.scale; left.scale = was.scale }
+    if was.color != left.color && from.color != to.color { from.color = was.color; left.color = was.color }
+    if was.param != left.param && from.param != to.param { from.param = was.param; left.param = was.param }
+    if was.shown != left.shown && from.shown != to.shown { from.shown = was.shown; left.shown = was.shown }
+    if was.mesh != left.mesh && from.mesh != to.mesh { from.mesh = was.mesh; left.mesh = was.mesh }
+    if was.material != left.material && from.material != to.material { from.material = was.material; left.material = was.material }
+    if was.parent != left.parent && from.parent != to.parent { from.parent = was.parent; left.parent = was.parent }
+    if was.name != left.name && from.name != to.name { from.name = was.name.clone(); left.name = was.name.clone() }
+}
+
+fn Live.travel(mut l: Live, mut w: bxr.World, n: u64, back: bool, o: Whose) -> str {
+    let who = o
     let o = std.json.Writer.new()
     o.begin_object()
     o.field_bool("ok", true)
@@ -244,7 +365,13 @@ fn Live.travel(mut l: Live, mut w: bxr.World, n: u64, back: bool) -> str {
     o.begin_array()
     let lost: u64 = 0
     for _ in 0..std.num.min(n, MAX_UNDO) {
-        let step = try { if back { l.undo.pop()? } else { l.redo.pop()? } } catch { std.NotFound { .. } => break }
+        let at = newest(if back { l.undo } else { l.redo }, who)
+        if at == (if back { l.undo.len() } else { l.redo.len() }) { break }
+        if back {
+            if l.in_the_way(at) { break }
+            l.let_go(at)
+        }
+        let step = if back { l.undo.remove(at) ?? step_done() } else { l.redo.remove(at) ?? step_done() }
         o.str(step.label)
         let done = if back { l.revert(mut w, step) } else { l.replay(mut w, step) }
         lost += done.0

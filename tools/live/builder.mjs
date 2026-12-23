@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { folderOf, readable, toolEnv } from '../build.mjs';
+import { lower } from './agents/process.mjs';
 
 const TIMEOUT = 180_000;
 
@@ -24,14 +25,17 @@ export function codeId(wasm) {
 
 export class Builder {
   #root;
+  #calm;
   #out;
   #queue = Promise.resolve();
   #waiting = new Map();
   /** The last good build of each experience: { id, bytes }. */
   good = new Map();
 
-  constructor(root) {
+  /** With `calm`, builds give way to everything else on the computer. */
+  constructor(root, { calm = false } = {}) {
     this.#root = root;
+    this.#calm = calm;
     this.#out = join(root, 'dist', 'live');
     mkdirSync(this.#out, { recursive: true });
   }
@@ -60,6 +64,7 @@ export class Builder {
     const { code, text } = await new Promise((done) => {
       let text = '';
       const child = spawn('blood', args, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT });
+      if (this.#calm) lower(child.pid);
       const add = (d) => { if (text.length < 64_000) text += d; };
       child.stdout.on('data', add);
       child.stderr.on('data', add);

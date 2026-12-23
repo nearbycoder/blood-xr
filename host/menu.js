@@ -17,6 +17,7 @@ const WASM = new URL('../dist/menu.wasm', import.meta.url);
 /** The rig is worked out from the head, so it trembles in its last digits while nobody moves. Changes
  * smaller than this, in metres and radians, wait until they add up. */
 const STILL = 2e-4;
+const BOTH = (abi.HOLDS_HAND | abi.HOLDS_POINTER) * 3;
 const HOME = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
 
 let compiled = null;
@@ -42,10 +43,10 @@ export class Menu {
   #stood = new Float32Array(4); #exposure = 0; #table = null; #once = 0; #new = true; #holds = 0;
   #sent = { inst: null, draws: null, instanceCount: 0, drawCount: 0 };
 
-  /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `room(on)`, `edit(how)`, `pulse` and `play`. */
+  /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `room(on)`, `edit(how)`, `wait(how)`, `pulse` and `play`. */
   static async create(does) {
     const module = await code();
-    return module && new Menu(new Experience(new WebAssembly.Instance(module, {}).exports), does);
+    return module && new Menu(Experience.of(module), does);
   }
 
   constructor(x, does) {
@@ -64,9 +65,10 @@ export class Menu {
 
   /**
    * Runs the menu for this frame, before the experience moves `input` from the room to the world. `state`
-   * is a bitset of `MENU_*`. Returns whether the experience should stand still.
+   * is a bitset of `MENU_*`, and `wait` where somebody may be waiting. Returns whether the experience should
+   * stand still.
    */
-  before(world, state, fps) {
+  before(world, state, fps, wait) {
     const x = this.#x;
     const { input } = world;
     const h = abi.IN_HEAD;
@@ -78,13 +80,18 @@ export class Menu {
     x.input[abi.IN_MENU + abi.MENU_STATE] = state | once | (this.#new ? abi.MENU_NEW : 0);
     x.input[abi.IN_MENU + abi.MENU_FPS] = fps;
     x.input.set(this.#stood, abi.IN_MENU + abi.MENU_RIG);
+    wait.write(x);
     x.frame();
     this.#holds = x.out[abi.OUT_HOLDS];
     return this.open && !(state & abi.MENU_RUNS);
   }
 
-  /** To the experience, a hand the menu has is a hand put away: it lets go, and presses nothing. */
-  hide(input) {
+  /**
+   * To the experience, a hand the menu has is a hand put away: it lets go, and presses nothing. With `both`,
+   * it has them both, whatever it says.
+   */
+  hide(input, both = false) {
+    if (both) this.#holds |= BOTH;
     const holds = this.#holds;
     if (!holds) return;
     for (let i = 0; i < 2; i++) {
@@ -219,6 +226,7 @@ export class Menu {
         case abi.EVENT_HOME: does.home(); break;
         case abi.EVENT_EXIT: does.leave(); break;
         case abi.EVENT_EDIT: does.edit(a); break;
+        case abi.EVENT_WAIT: does.wait(a); break;
         case abi.EVENT_ROOM: does.room(a !== 0); break;
         default:
       }
