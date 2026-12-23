@@ -380,6 +380,8 @@ test('in a headset, a rebuild and a lost connection leave the session running', 
   assert.equal((await agent.call('live_status')).data.connected[0].mode, 'vr');
 
   // Point the right controller at the middle cube of the ring.
+  // The left one is out of sight, or the line over it that says what ☰ does would be in the picture.
+  await page.evaluate(() => window.headset.controllers.left.position.set(-0.3, 0.6, 0.4));
   await page.evaluate(() => { const c = window.headset.controllers.right; c.position.set(0.3, 1.4, -0.4); c.quaternion.set(0, 0.0924, 0, 0.9957); });
   await agent.call('world_edit', { operations: [{ op: 'set', entity: '1:2', name: 'middle', color: 'blue' }] });
   await frames(page, 10);

@@ -255,6 +255,11 @@ export function createLoader({
   return {
     progress,
     handle,
+    /** Whether anything that can be seen is still on its way. */
+    get seeing() {
+      for (const { kind } of active.values()) if (kind !== LOAD_SOUND) return true;
+      return false;
+    },
     /** Drops everything still on its way. Call before freeing the experience. */
     dispose() {
       disposed = true;

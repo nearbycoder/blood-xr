@@ -95,6 +95,22 @@ export class Client extends EventTarget {
 
   get experience() { return /([^/]+)\.wasm$/.exec(this.#app.url.pathname)?.[1] ?? ''; }
 
+  /**
+   * Calls `told` if the server still has to compile the world at `url`. Asked only after a moment,
+   * when it isn't there yet. Returns what calls that off.
+   */
+  building(url, told) {
+    const name = /\/dist\/([^/]+)\.wasm$/.exec(url.pathname)?.[1];
+    const ask = async () => {
+      try {
+        const { building } = await (await fetch(`/live/building/${encodeURIComponent(name)}`)).json();
+        if (timer && building) told();
+      } catch { /* It was only to be able to say so. */ }
+    };
+    let timer = name ? setTimeout(ask, 250) : 0;
+    return () => { clearTimeout(timer); timer = 0; };
+  }
+
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
     this.#companion.adopt();
@@ -155,7 +171,7 @@ export class Client extends EventTarget {
   #take(m) {
     if (m.type === 'welcome') {
       this.#retry = 0;
-      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser, browserWindow: !!m.browser_window });
+      this.#set({ connected: true, agentListening: !!m.listening, device: m.name, browser: !!m.browser, browserWindow: !!m.browser_window, shapes: m.shapes ?? null });
       this.#voices({ ...m, ...this.#unsaved });
       if (Object.keys(this.#unsaved).length && this.send({ type: 'voice', ...this.#unsaved })) this.#unsaved = {};
       for (const held of this.#outbox.splice(0)) this.send(held);
@@ -176,6 +192,7 @@ export class Client extends EventTarget {
     // For whoever else on the page talks to the server, as host/live/agent.js does.
     else if (m.type === 'browse' && 'window' in m) this.#set({ browserWindow: m.window });
     else if (m.type === 'browse' && 'more' in m) this.#set({ more: m.more });
+    else if (m.type === 'browse' && 'shapes' in m) this.#set({ shapes: m.shapes });
     else this.#emit('message', m);
   }
 

@@ -386,7 +386,7 @@ It is the Google Chrome installed on the computer, running there with or [withou
 - **It closes by itself** after 10 minutes without use, or an hour if it has a window. Its history, cookies, sign-ins and your answers to such questions are in a profile of its own, apart from your Chrome's, and last until the next time. **Forget browsing**, under **Commands** or on the page, deletes them all.
 - `BXR_LIVE_BROWSER=off` leaves it out.
 
-If a search brings nothing that fits, `browser_find` looks once more at Wikimedia Commons. Search engines may take a browser that is driven for a machine and then show nothing useful. After a dozen searches in one hour of testing, Bing answered every one with the same plain colours. Blood XR does nothing to get round that.
+If a search brings nothing that fits, `browser_find` looks once more at Wikimedia Commons, and never further. Search engines may take a browser that is driven for a machine and then show nothing useful. After a dozen searches in one hour of testing, Bing answered every one with the same plain colours. Blood XR does nothing to get round that: it notices, says so, and looks at Wikimedia Commons until you choose another or start it again.
 
 ### A window on the computer
 
@@ -404,8 +404,22 @@ If a search brings nothing that fits, `browser_find` looks once more at Wikimedi
 On a Mac, a small program made for this cuts the subject out with Apple's own recogniser and works out its depth. The engine then builds a rounded solid from the outline, with the picture on it. The computer does all of this itself, and the picture goes nowhere else.
 
 - The first time, it compiles that program, which needs the Xcode command line tools, and fetches a depth model of 50 MB: [Depth Anything V2 Small](https://huggingface.co/apple/coreml-depth-anything-v2-small), in Apple's conversion, under the Apache 2.0 licence. That took 45 seconds here. Until then, and on other systems, a picture comes in as a thin board.
-- **The back is a guess.** One picture doesn't show it, so it is the front again, softened. Single things in front of a plain background come out best. Thin and see-through things, such as twigs, come out worst.
+- **The back is a guess.** One picture doesn't show it, so at first it is the front again, softened. Single things in front of a plain background come out best. See-through things come out worst.
 - What you pulled out is kept in `~/.blood-xr/live/plucked`. It is an ordinary thing in the world, so you can move, paint, size, copy, remove and undo it. **Whether you may use a picture is up to its owner,** as anywhere.
+
+#### Whole things
+
+About a second later the same thing gets sides and a back of its own, where it stands. For that the computer needs a model, so you are asked once: in the headset, on the page and at the terminal, wherever you answer first. Until you say yes nothing is fetched, and things keep their first shape. **Whole things**, under **Commands**, brings the question back.
+
+- **What is fetched:** [TripoSR](https://huggingface.co/stabilityai/TripoSR), by Tripo AI and Stability AI under the MIT licence, 1.7 GB, and the Python packages that it needs, 0.1 GB. Together they take up 2.5 GB, in `~/.blood-xr/live`. `tools/live/browse/shape.py` is this repository's own small program around the model, and each file is known by its hash.
+- **What it needs:** a Mac with an Apple chip, macOS 14, 16 GB of memory and [uv](https://docs.astral.sh/uv). It uses about 0.6 GB of ordinary memory while it runs, besides what the graphics chip holds, and ends after 10 minutes without work.
+- **What comes out:** a closed shape of at most 15,000 triangles with one picture of 1536 by 1536 around it. The photo is on every side that it shows. The rest has the model's colours, matched to the photo. `engine/sculpt` does everything between the model's guess and the finished shape.
+- **What comes out badly:** a thing seen from above stands tilted, because the model takes every picture for one from straight ahead. A tree is one lump. If a wall shows between the bars of a chair, it may stay there. Nothing on it moves: for that, ask for it to be built.
+- If the shape doesn't look like the picture from the front, it isn't used.
+
+A link to a `.glb` file can be pulled out like a picture. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
+
+Measured on an Apple M5 Max that was busy with other work: from the cut-out to the whole shape took 0.6 to 1.1 s for eight pictures, once the model was running. The first after a start took 3 and 7 s. It is started as soon as the browser opens.
 
 Measured on an Apple M5 Max that was busy with other work, with an emulated Quest 3 and real searches: 0.7 to 1.1 s from asking to the first picture of the page, and 0.1 to 0.5 s from pulling to a solid thing for nine of ten pictures. The tenth took 1.7 s, because its original came slowly. A press shows on the panel 30 to 75 ms later. At most 30 pictures a second are sent, which is 6.7 MB a second while dense text scrolls, and a still page sends nothing. Open, it adds 0.03 to 0.05 ms to a frame before drawing, and closed, nothing that could be measured. None of this has been measured in a real headset.
 
@@ -476,6 +490,7 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 - Only a paired device can open the browser, give it a window or make it forget, and only the one that it stands in front of can use it.
 - Words you speak for the browser go to the recogniser and to the page. No agent hears them.
 - The program that cuts pictures out reads files made by strangers. It runs without a network. Of your home folder it can read only Blood XR's own part and the system's caches, and it can write only to the folder for pictures, the caches and the temporary folders.
+- The program that makes [whole things](#whole-things) reads the cut-out picture and is held the same way: no network, nothing of your home folder but its own model and packages and the folder for pictures, and no other program to start. The model is read as numbers only, so its file can't bring code with it.
 
 **What your agent is told**
 

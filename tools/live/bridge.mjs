@@ -204,6 +204,11 @@ export class Bridge extends EventEmitter {
     if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res, device);
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
+    // Compiling holds a world's file back for as long as it takes. The page that waits says so meanwhile.
+    if (path.startsWith('/live/building/')) {
+      const name = path.slice('/live/building/'.length);
+      return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ building: experiences(this.root).includes(name) && !this.builder.good.has(name) }));
+    }
     if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
     if (path.startsWith('/live/plucked/')) return this.#plucked(path, res);
     return this.#file(path, req, res);
@@ -403,7 +408,7 @@ export class Bridge extends EventEmitter {
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
     peer.page = clip(m.page, 64);
     this.peers.unshift(peer);
-    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available, browser_window: this.browse.window, ...this.#voices(peer) }));
+    peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available, browser_window: this.browse.window, shapes: this.browse.shapes, ...this.#voices(peer) }));
     this.#apologise();
     this.emit('joined', peer);
     this.#catchUp(peer);

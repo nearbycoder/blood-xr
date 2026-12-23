@@ -1,7 +1,7 @@
 // Finds a picture of something for the agent, without the agent seeing any: searches, has one chosen among what
 // comes, and makes it a thing in the world, with a few more to swap to. The search is the same one a person
 // makes, in the same browser, one page of it and no more.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BrowserFault } from './browser.mjs';
@@ -20,8 +20,13 @@ export function guess(pictures) {
   return pictures.map((p, i) => i).sort((a, b) => odd(pictures[a]) - odd(pictures[b]) || a - b).slice(0, KEPT);
 }
 
+/** Whether these are tiles with nothing on them, which some search engines give to whoever they take for a machine. */
+export const blank = (pictures) => pictures.length >= FEW && pictures.filter(({ bytes, rect: { w, h } }) => bytes.length < w * h * 0.03).length > pictures.length * 0.8;
+
+const words = (text) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+
 export class Finder {
-  #browser; #plucker; #put; #found = null; #busy = false; #ahead = null;
+  #browser; #plucker; #put; #found = null; #busy = false; #ahead = null; #last = null;
 
   /** `put(peer, figure, how)` has the page stand it in the world, and says where it is. */
   constructor(browser, plucker, put) {
@@ -39,8 +44,8 @@ export class Finder {
    * from there, or `forget` ends it.
    *
    * `asks()` is true while the search engine wants to know whether a person is there, and `arrived(address)`
-   * whether an address is one of its pages with pictures. `other()` changes to another search engine, if there is
-   * one left to try. `chooser()` starts an agents/chooser.mjs, or gives null.
+   * whether an address is one of its pages with pictures. `other(real)` changes to another search engine, if there
+   * is one left to try, and `real` is false if this one gave no real pictures. `chooser()` starts an agents/chooser.mjs, or gives null.
    */
   look(find, how) {
     if (this.#busy || this.#ahead?.called === find) return;
@@ -66,6 +71,7 @@ export class Finder {
         mark('opened');
         const pictures = await this.#pictures(asks, arrived);
         mark('pictures');
+        if (this.#unreal(found.called, pictures)) throw Object.assign(new BrowserFault('The search engine gave no real pictures. Build it instead.'), { unreal: true });
         const chosen = await found.chooser?.pick(found.called, pictures).catch(() => null);
         mark('chosen');
         if (chosen?.length === 0) throw new BrowserFault('None of the first pictures shows just that. Try other words once, or build it.');
@@ -75,7 +81,7 @@ export class Finder {
         return;
       } catch (e) {
         // A search engine that takes this for a machine may show nothing, or something else. That is its right.
-        if (found.dropped || !(e instanceof BrowserFault) || !this.#browser.open || !other?.()) throw e;
+        if (found.dropped || !(e instanceof BrowserFault) || !this.#browser.open || !other?.(!e.unreal)) throw e;
       } finally { found.chooser?.close(); }
     }
   }
@@ -111,6 +117,14 @@ export class Finder {
       found.list.push(found.list.shift());
       return { ...(await this.#stand(found)), more: this.more };
     } finally { this.#busy = false; }
+  }
+
+  /** Blank tiles, or the same as for the last search, though that was for something else altogether. */
+  #unreal(called, pictures) {
+    const last = this.#last, now = this.#last = { words: words(called), seen: new Set(pictures.map((p) => createHash('sha1').update(p.bytes).digest('hex'))) };
+    if (blank(pictures)) return true;
+    if (!last || now.seen.size < FEW || [...now.words].some((w) => last.words.has(w))) return false;
+    return [...now.seen].filter((s) => last.seen.has(s)).length > now.seen.size * 0.8;
   }
 
   async #pictures(asks, arrived) {

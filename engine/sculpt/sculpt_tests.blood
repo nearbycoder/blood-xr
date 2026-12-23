@@ -1,0 +1,146 @@
+namespace bxr.sculpt
+
+/// A block with the signed distance to a shape in it, in steps.
+priv fn block(n: u64, far: fn(math.Vec3) -> f32) -> Vec<f32> {
+    let at: Vec<f32> = Vec.with_capacity(n * n * n)
+    let mid = (n - 1).to_f32() * 0.5
+    for y in 0..n { for x in 0..n { for z in 0..n { at.push(far(math.Vec3.new(x.to_f32() - mid, y.to_f32() - mid, z.to_f32() - mid))) } } }
+    at
+}
+
+priv fn ball(p: math.Vec3) -> f32 { 12.0 - p.length() }
+priv fn ring(p: math.Vec3) -> f32 {
+    let out = std.f32.sqrt(p.x * p.x + p.z * p.z) - 14.0
+    5.0 - std.f32.sqrt(out * out + p.y * p.y)
+}
+priv fn made(n: u64, far: fn(math.Vec3) -> f32) -> Surface {
+    let at = block(n, far)
+    surface(Field { at, n })
+}
+
+/// A ball with a crumb beside it and a bubble inside.
+priv fn crumbs(p: math.Vec3) -> f32 {
+    std.f32.max(std.f32.min(ball(p), p.length() - 5.0), 2.5 - p.sub(math.Vec3.new(16.0, 0.0, 3.0)).length())
+}
+/// Reaches out of the block.
+priv fn rod(p: math.Vec3) -> f32 { 6.0 - std.f32.sqrt(p.x * p.x + p.y * p.y) }
+
+priv fn mesh(s: Surface) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for p in s.at { let _ = m.vertex(p, math.Vec3.Y, 0.0, 0.0) }
+    for i in s.indices { m.indices.push(i) }
+    m
+}
+
+/// Every edge has a triangle on both of its sides.
+priv fn closed(s: Surface) -> bool {
+    let edges: Vec<u64> = []
+    for t in 0..s.triangles() { for k in 0..3u64 {
+        edges.push(s.indices[t * 3 + k].to_u64() * 0x1_0000_0000 + s.indices[t * 3 + (k + 1) % 3].to_u64())
+    } }
+    let sorted = edges.clone()
+    sorted.sort()
+    for e in edges {
+        let back = (e % 0x1_0000_0000) * 0x1_0000_0000 + e / 0x1_0000_0000
+        let lo: u64 = 0
+        let hi = sorted.len()
+        while lo < hi { let mid = (lo + hi) / 2; if sorted[mid] < back { lo = mid + 1 } else { hi = mid } }
+        if lo == sorted.len() || sorted[lo] != back { return false }
+    }
+    true
+}
+
+test "a ball comes out as a ball, facing out" {
+    let s = made(32, ball)
+    assert closed(s)
+    for p in s.at { assert (p.sub(math.Vec3.splat(15.5)).length() - 12.0).abs() < 0.12 }
+    assert (mesh(s).volume() - 7238.2).abs() < 80.0
+}
+
+test "what leaves the block is closed at its end" {
+    let s = made(32, rod)
+    assert closed(s)
+    assert mesh(s).volume() > 3.14159 * 36.0 * 28.0
+}
+
+test "crumbs and bubbles go" {
+    let s = made(40, crumbs)
+    let before = s.triangles()
+    s.tidy(0.02)
+    assert s.triangles() < before
+    assert closed(s)
+    for p in s.at { assert (p.sub(math.Vec3.splat(19.5)).length() - 12.0).abs() < 0.12 }
+}
+
+test "smoothing keeps the size" {
+    let s = made(32, ball)
+    let v = mesh(s).volume()
+    s.smooth(4)
+    assert (mesh(s).volume() / v - 1.0).abs() < 0.02
+}
+
+test "a thinned ring is still a ring" {
+    let s = made(48, ring)
+    let v = mesh(s).volume()
+    assert s.triangles() > 5000
+    s.thin(600)
+    assert s.triangles() <= 600
+    assert closed(s)
+    // Points less edges less triangles is none for a ring.
+    assert s.at.len() + s.triangles() == s.triangles() * 3 / 2
+    assert (mesh(s).volume() / v - 1.0).abs() < 0.03
+    for p in s.at { assert ring(p.sub(math.Vec3.splat(23.5))).abs() < 0.6 }
+}
+
+test "every part of a thing has dots of its own" {
+    let at = block(48, ring)
+    let f = Field { at, n: 48 }
+    let s = surface(f)
+    s.thin(1200)
+    let w = wrap(s, f, 256)
+    assert w.mesh.triangle_count() == s.triangles()
+    // Seen from the front, it is a metre wide.
+    let b = w.mesh.bounds()
+    assert (std.f32.max(b.max.x - b.min.x, b.max.y - b.min.y) - 1.0).abs() < 0.0001
+    assert b.max.add(b.min).length() < 0.0001
+    // A ring can't be seen whole from any side, but it doesn't take many.
+    assert w.pieces >= 6 && w.pieces < 60
+    let wide = 38.0f32
+    for i in 0..w.mesh.vertex_count() {
+        let uv = w.mesh.uv(i)
+        assert uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0
+        // Out of the ring's tube.
+        let p = w.mesh.position(i)
+        let c = math.Vec3.new(p.x, 0.0, p.z).normalize_or_zero().scale(14.0 / wide)
+        assert w.mesh.normal(i).dot(p.sub(c).normalize_or_zero()) > 0.8
+    }
+    // The dot in the middle of each triangle shows the middle of that triangle, so no two lie over each other.
+    let right: u64 = 0
+    let shown: u64 = 0
+    for t in 0..w.mesh.triangle_count() {
+        let uv = math.Vec2.ZERO
+        let p = math.Vec3.ZERO
+        for k in 0..3u64 {
+            let i = w.mesh.indices[t * 3 + k].to_u64()
+            uv = uv.add(w.mesh.uv(i).scale(1.0 / 3.0))
+            p = p.add(w.mesh.position(i).scale(1.0 / 3.0))
+        }
+        let i = ((uv.y * 256.0).to_u64() * 256 + (uv.x * 256.0).to_u64()) * 3
+        if w.places[i] == NOWHERE { continue }
+        shown += 1
+        let q = math.Vec3.new(w.places[i], w.places[i + 1], w.places[i + 2]).sub(math.Vec3.splat(23.5)).scale(1.0 / wide)
+        if q.sub(p).length() < 0.02 { right += 1 }
+    }
+    assert shown > w.mesh.triangle_count() / 2
+    assert right == shown
+}
+
+test "nothing in, nothing out" {
+    let none: Vec<f32> = Vec.filled(64, -1.0f32)
+    let s = surface(Field { at: none, n: 4 })
+    s.tidy(0.02)
+    s.smooth(2)
+    s.thin(10)
+    assert s.triangles() == 0
+    assert surface(Field { at: none, n: 9 }).triangles() == 0
+}

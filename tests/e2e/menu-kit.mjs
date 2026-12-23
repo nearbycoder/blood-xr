@@ -5,10 +5,10 @@ import { open } from './browser.mjs';
 
 /** Where things are on the pool, in metres from its middle. Mirrors engine/menu/pages.blood. */
 export const SPOTS = {
-  carryOn: [0.1, 0.104], third: (n) => [-0.13665 + 0.13665 * n, 0.031], half: (n) => [-0.1025 + 0.205 * n, 0.031],
-  moving: [-0.13665, -0.042], picture: [0, -0.042], things: [0.13665, -0.042], change: [0, 0.09], restore: [0, 0.015], head: [-0.173, 0.158],
-  auto: [-0.1025, 0.078], smooth: [0.1025, 0.078], balanced: [-0.1025, -0.018], sharp: [0.1025, -0.018],
-  grip: [0.05, -0.28], pin: [-0.19, -0.28],
+  carryOn: [0.1, 0.118], back: [-0.1025, 0.063], home: [0.1025, 0.063], room: [-0.1025, -0.021], leave: [0.1025, -0.021],
+  moving: [-0.13665, -0.105], picture: [0, -0.105], things: [0.13665, -0.105], change: [0, 0.112], restore: [0, 0.037], head: [-0.173, 0.19],
+  auto: [-0.1025, 0.1], smooth: [0.1025, 0.1], balanced: [-0.1025, 0.004], sharp: [0.1025, 0.004],
+  grip: [0.05, -0.315], pin: [-0.19, -0.315],
   row: (y, n) => [-0.0465 + 0.0995 * n, y],
 };
 /** The front of a button, before the pool's middle. */
@@ -164,7 +164,7 @@ export async function travel(page, site = '') {
   };
   await page.evaluate(() => { window.ridden = app.session; ridden.addEventListener('end', () => { window.ended = true; }); });
   // It was opened by itself, so there is no way back but the hall.
-  await home(SPOTS.half(0));
+  await home(SPOTS.home);
   for (const [world, x] of [['crusher', -1.21], ['playground', 1.21]]) {
     await page.evaluate(async ({ x, HEAD }) => {
       headset.controllers.left.updateAxes('thumbstick', 0, -1);
@@ -182,7 +182,7 @@ export async function travel(page, site = '') {
       headset.quaternion.set(0, 0, 0, 1);
     }, { x, HEAD: abi.IN_HEAD });
     await arrive(world);
-    await home(SPOTS.third(1));
+    await home(SPOTS.home);
   }
 }
 
