@@ -1,0 +1,304 @@
+/// Changes that last: what the next visit finds, whatever the code does with the things meanwhile.
+namespace bxr.live
+
+/// One visit: the world as the code makes it, with what was saved on top.
+struct Visit { w: bxr.World, l: Live, t: f32 = 0.0 }
+
+fn visit(saved: str, same_code: bool) -> Visit {
+    let w = room()
+    let l = Live.new("[]")
+    l.begin(w)
+    if !saved.is_empty() { let _ = l.apply(mut w, std.json.Value.parse(saved) ?? std.json.Value.Null, same_code) }
+    Visit { w, l }
+}
+
+/// Code that swings the lamp and lets the first cube drift, one frame at a time.
+fn Visit.play(mut v: Visit, frames: u64) {
+    for _ in 0..frames {
+        v.l.before(mut v.w)
+        v.t += 0.02
+        let lamp = v.w.entity_at(1) ?? bxr.Entity { slot: 1, gen: 0 }
+        if v.w.alive(lamp) {
+            v.w.set_pos(lamp, math.Vec3.new(std.f32.sin(v.t), 1.5, -2.0))
+            v.w.set_color(lamp, 0xffff_ffff)
+        }
+        let cube = cube_of(v.w)
+        v.w.set_pos(cube, v.w.pos(cube).add(math.Vec3.new(0.0, 0.0, 0.01)))
+        v.l.after(mut v.w)
+    }
+}
+
+fn red_of(w: bxr.World) -> bxr.Material { w.material_at(w.find_material("red") ?? bxr.MaterialId { raw: 0 }) }
+fn cube_of(w: bxr.World) -> bxr.Entity { w.entity_at(2) ?? bxr.Entity { slot: 2, gen: 0 } }
+fn Visit.does(mut v: Visit, request: str) -> std.json.Value { ask(mut v.l, mut v.w, request) }
+fn at_of(v: Visit, name: str) -> math.Vec3 { v.w.pos(entity(v.w, name)) }
+
+test "what a person changed is there on the next visit" {
+    let v = visit("", true)
+    assert ok(v.does("{\"op\":\"set\",\"entity\":\"floor\",\"position\":[0,-1,0],\"rotation\":[0,30,0],\"scale\":[2,1,2],\"color\":\"blue\"}"))
+    assert ok(v.does("{\"op\":\"spawn\",\"shape\":\"sphere\",\"position\":[0,1,-1],\"size\":0.5,\"color\":\"#00ff00\",\"name\":\"ball\"}"))
+    assert ok(v.does("{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0],\"material\":{\"color\":\"gold\",\"metallic\":1},\"name\":\"hat\",\"parent\":\"ball\"}"))
+    assert ok(v.does("{\"op\":\"despawn\",\"entity\":\"4:5\",\"force\":true}"))
+    assert ok(v.does("{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1,\"emissive\":[1,0,0]}"))
+    assert ok(v.does("{\"op\":\"env\",\"sky_top\":\"black\",\"exposure\":2}"))
+    assert v.l.count(v.w) == 6
+    let kept = v.l.saved(v.w)
+
+    let n = visit(kept, true)
+    let floor = entity(n.w, "floor")
+    assert near(n.w.pos(floor), math.Vec3.new(0.0, -1.0, 0.0))
+    assert n.w.rot(floor).dot(v.w.rot(entity(v.w, "floor"))).abs() > 0.99999
+    assert n.w.scale(floor) == math.Vec3.new(2.0, 1.0, 2.0)
+    assert n.w.color(floor) == v.w.color(entity(v.w, "floor"))
+    assert looks(n.w, "ball", "#00ff00")
+    assert n.w.parent_of(entity(n.w, "hat")) == .Some(entity(n.w, "ball"))
+    assert near(n.w.world_pos(entity(n.w, "hat")), v.w.world_pos(entity(v.w, "hat")))
+    assert n.w.material_at(n.w.material_of(entity(n.w, "hat"))).metallic == 1.0
+    let .Some(gone) = n.w.entity_at(4) else { assert false; return }
+    assert !n.w.shown(gone)
+    assert red_of(n.w).roughness == 0.1
+    assert n.w.env.exposure == 2.0
+    assert n.w.env.sky_top == math.Vec3.ZERO
+    // And the visit after that, with nothing touched in between.
+    assert n.l.saved(n.w) == kept
+}
+
+test "a thing the code moves goes on moving, by as much to the side as it was put" {
+    let v = visit("", true)
+    v.play(10)
+    let free = visit("", true)
+    free.play(10)
+    assert ok(v.does("{\"op\":\"set\",\"entity\":\"lamp\",\"move\":[0,2,0],\"color\":\"blue\"}"))
+    v.play(50)
+    free.play(50)
+    assert near(at_of(v, "lamp"), at_of(free, "lamp").add(math.Vec3.new(0.0, 2.0, 0.0)))
+    assert looks(v.w, "lamp", "#2463eb")
+    let told = v.does("{\"op\":\"settled\"}")
+    assert told.get("overwritten")?.len() == 1
+
+    let n = visit(v.l.saved(v.w), true)
+    n.play(60)
+    assert near(at_of(n, "lamp"), at_of(v, "lamp"))
+    assert looks(n.w, "lamp", "#2463eb")
+
+    // Undone while it swings, it is back on its own path.
+    assert ok(v.does("{\"op\":\"undo\"}"))
+    v.play(5)
+    free.play(5)
+    assert near(at_of(v, "lamp"), at_of(free, "lamp"))
+    assert v.w.color(entity(v.w, "lamp")) == 0xffff_ffff
+    assert v.l.count(v.w) == 0
+    assert ok(v.does("{\"op\":\"redo\"}"))
+    v.play(5)
+    free.play(5)
+    assert near(at_of(v, "lamp"), at_of(free, "lamp").add(math.Vec3.new(0.0, 2.0, 0.0)))
+}
+
+test "code that carries on from where a thing was put is let go" {
+    let v = visit("", true)
+    v.play(3)
+    let cube = cube_of(v.w)
+    assert ok(v.does("{\"op\":\"set\",\"entity\":\"2:3\",\"position\":[5,5,5]}"))
+    v.play(100)
+    assert near(v.w.pos(cube), math.Vec3.new(5.0, 5.0, 6.0))
+    // The next visit starts it from where it was put.
+    let n = visit(v.l.saved(v.w), true)
+    n.play(100)
+    assert near(n.w.pos(cube_of(n.w)), math.Vec3.new(5.0, 5.0, 6.0))
+}
+
+test "upkeep allocates nothing, and costs nothing without changes" {
+    let v = visit("", true)
+    v.play(2)
+    let before = std.perf.heap_allocs()
+    v.play(10)
+    assert std.perf.heap_allocs() == before
+    assert ok(v.does("[{\"op\":\"set\",\"entity\":\"lamp\",\"move\":[0,2,0],\"color\":\"blue\"},{\"op\":\"set\",\"entity\":\"2:3\",\"scale\":2},{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1},{\"op\":\"env\",\"exposure\":2}]"))
+    v.play(2)
+    let busy = std.perf.heap_allocs()
+    v.play(100)
+    assert std.perf.heap_allocs() == busy
+}
+
+test "everything can be put back, and that can be undone" {
+    let v = visit("", true)
+    v.play(4)
+    assert ok(v.does("{\"op\":\"set\",\"entity\":\"lamp\",\"move\":[0,2,0],\"color\":\"blue\"}"))
+    v.play(4)
+    assert ok(v.does("[{\"op\":\"set\",\"entity\":\"floor\",\"name\":\"ground\",\"scale\":2},{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0],\"name\":\"ball\"},{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0],\"name\":\"hat\",\"parent\":\"ball\"},{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1},{\"op\":\"env\",\"exposure\":2}]"))
+    let kept = v.l.saved(v.w)
+    let count = v.l.count(v.w)
+    assert ok(v.does("{\"op\":\"reset\"}"))
+    assert v.l.count(v.w) == 0
+    assert v.w.count() == 5
+    assert v.w.env.exposure == 1.0
+    assert red_of(v.w).roughness != 0.1
+    assert v.w.scale(entity(v.w, "floor")) == math.Vec3.ONE
+    v.play(4)
+    assert ok(v.does("{\"op\":\"undo\"}"))
+    v.play(1)
+    assert v.l.count(v.w) == count
+    assert v.w.parent_of(entity(v.w, "hat")) == .Some(entity(v.w, "ball"))
+    assert v.l.saved(v.w).len() == kept.len()
+    // One thing alone.
+    assert ok(v.does("{\"op\":\"reset\",\"entity\":\"ground\"}"))
+    assert v.w.scale(entity(v.w, "floor")) == math.Vec3.ONE
+    assert v.w.env.exposure == 2.0
+    // Nothing to put back is fine too.
+    let calm = visit("", true)
+    assert ok(calm.does("{\"op\":\"reset\"}"))
+}
+
+test "undoing every edit leaves nothing to save" {
+    let v = visit("", true)
+    let edits = [
+        "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[1,2,3],\"name\":\"night lamp\",\"color\":\"blue\"}"
+        "{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0]}"
+        "{\"op\":\"despawn\",\"entity\":\"3:4\",\"force\":true}"
+        "{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1}"
+        "{\"op\":\"env\",\"exposure\":2,\"sky_top\":\"black\"}"
+    ]
+    for e in edits { assert ok(v.does(e)) }
+    assert v.l.count(v.w) == 5
+    assert ok(v.does("{\"op\":\"undo\",\"steps\":5}"))
+    assert v.l.count(v.w) == 0
+    assert v.l.saved(v.w) == visit("", true).l.saved(room())
+}
+
+test "newer code wins where it changed, and what is gone sleeps until it is back" {
+    let v = visit("", true)
+    assert ok(v.does("[{\"op\":\"set\",\"entity\":\"floor\",\"position\":[0,-1,0],\"color\":\"blue\"},{\"op\":\"set\",\"entity\":\"lamp\",\"scale\":3},{\"op\":\"set\",\"entity\":\"3:4\",\"scale\":4},{\"op\":\"env\",\"exposure\":2,\"sky_top\":\"black\"}]"))
+    let kept = std.json.Value.parse(v.l.saved(v.w))?
+
+    // The floor starts lower, the lamp is gone, a cube comes in before the others, the sun is brighter.
+    let w = bxr.World.new()
+    let red = w.material(bxr.Material { color: math.Vec3.new(0.65, 0.03, 0.05) })
+    w.name_material(red, "red")
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.3)))
+    w.name_mesh(cube, "cube")
+    let floor = w.spawn(cube, red, math.Vec3.new(0.0, -7.0, 0.0))
+    w.set_name(floor, "floor")
+    for i in [8.0f32, 1.0, 2.0, 3.0] { let _ = w.spawn(cube, red, math.Vec3.new(i, 1.5, -2.0)) }
+    w.env.exposure = 5.0
+    let l = Live.new("[]")
+    l.begin(w)
+    let t = l.apply(mut w, kept, false)
+    assert w.pos(floor) == math.Vec3.new(0.0, -7.0, 0.0)
+    assert looks(w, "floor", "#2463eb")
+    assert w.env.exposure == 5.0
+    assert w.env.sky_top == math.Vec3.ZERO
+    let .Some(second) = w.entity_at(3) else { assert false; return }
+    assert w.scale(second) == math.Vec3.splat(4.0)
+    assert t.skipped == 1
+
+    // The lamp is still remembered, and there it is again.
+    let back = visit(l.saved(w), false)
+    assert back.w.scale(entity(back.w, "lamp")) == math.Vec3.splat(3.0)
+}
+
+test "a painted wall is found again by where it is" {
+    let w = hall()
+    let l = Live.new("[]")
+    l.begin(w)
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0.2,1.1,-2],\"color\":\"blue\"}"))
+    assert l.count(w) == 1
+    let kept = l.saved(w)
+    let again = hall()
+    let m = Live.new("[]")
+    m.begin(again)
+    let t = m.apply(mut again, std.json.Value.parse(kept)?, true)
+    assert t.done == 1
+    assert again.count() == w.count()
+    let .Some(a) = w.entity_at(2) else { assert false; return }
+    let .Some(b) = again.entity_at(2) else { assert false; return }
+    assert again.color(b) == w.color(a)
+    assert m.saved(again) == kept
+    assert ok(ask(mut m, mut again, "{\"op\":\"reset\"}"))
+    assert again.count() == 2
+    assert m.count(again) == 0
+}
+
+test "saved text that is damaged or hostile is skipped, never a trap" {
+    let bad = [
+        "null", "[]", "{}", "7", "{\"version\":1}", "{\"version\":99,\"things\":[{\"thing\":{\"name\":\"lamp\"},\"set\":{\"scale\":[9,9,9]}}]}"
+        "{\"version\":1,\"things\":7,\"added\":{},\"materials\":\"x\",\"looks\":[1,2],\"env\":[],\"painted\":[{}]}"
+        "{\"version\":1,\"things\":[null,{},{\"thing\":{}},{\"thing\":{\"name\":\"lamp\"},\"set\":{\"scale\":\"big\"}},{\"thing\":{\"name\":\"lamp\"},\"set\":{\"position\":[1e39,0,0]}}]}"
+        "{\"version\":1,\"things\":[{\"thing\":{\"slot\":99999999999,\"mesh\":\"cube\",\"material\":\"red\",\"at\":[0,0,0]},\"set\":{\"scale\":[2,2,2]}}]}"
+        "{\"version\":1,\"things\":[{\"thing\":{\"name\":\"lamp\"},\"set\":{\"parent\":{\"name\":\"lamp\"}}}]}"
+        "{\"version\":1,\"things\":[{\"thing\":{\"name\":\"lamp\"},\"set\":{},\"lifted\":7}]}"
+        "{\"version\":1,\"added\":[{\"number\":0,\"position\":[0,0,0],\"mesh\":\"shape dragon\",\"material\":\"red\"},{\"number\":1,\"position\":[0,0,0],\"mesh\":\"nope\",\"material\":\"red\"}]}"
+        "{\"version\":1,\"materials\":[{\"name\":\"\"},{\"name\":\"x\",\"shade\":4000000000},{\"name\":\"y\",\"params\":[1]}]}"
+        "{\"version\":1,\"env\":{\"exposure\":[1],\"fog_end\":[-5,0,0,0,0,0],\"sun_direction\":[0,0,0,0,0,0]}}"
+        "{\"version\":1,\"painted\":[{\"thing\":{\"name\":\"lamp\"},\"point\":[900,0,0],\"tint\":1,\"material\":\"red\"}]}"
+    ]
+    for text in bad {
+        let v = visit(text, false)
+        v.play(3)
+        assert v.w.count() == 5
+        assert v.w.scale(entity(v.w, "lamp")) == math.Vec3.ONE
+        assert v.w.env.exposure == 1.0
+        assert (std.json.Value.parse(v.l.saved(v.w)) ?? std.json.Value.Null).is_object()
+    }
+}
+
+test "any part of saved text cut out leaves a world that opens" (seed: u64) {
+    let v = visit("", true)
+    assert ok(v.does("[{\"op\":\"set\",\"entity\":\"lamp\",\"move\":[0,2,0],\"color\":\"blue\",\"parent\":\"floor\"},{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0],\"name\":\"ball\"},{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1},{\"op\":\"env\",\"exposure\":2}]"))
+    let text = v.l.saved(v.w)
+    let r = std.rand.seeded(seed)
+    for _ in 0..40u64 {
+        let bytes: [u8] = text
+        let hurt = bytes.to_vec()
+        for _ in 0..3u64 {
+            let i = r.below(hurt.len())
+            let junk: [u8] = "0123456789[]{},:\"ae-"
+            hurt[i] = junk[r.below(20)]
+        }
+        let parsed = std.json.Value.parse_bytes(hurt) catch { std.json.Bad { .. } => continue }
+        let w = room()
+        let l = Live.new("[]")
+        l.begin(w)
+        let _ = l.apply(mut w, parsed, r.below(2) == 0)
+        l.before(mut w)
+        l.after(mut w)
+        assert w.count() <= 6
+    }
+}
+
+test "a rebuild makes the changes again on what the code has become" {
+    let old = visit("", true)
+    let base = old.l.pack(mut old.w, "")
+    old.play(10)
+    assert ok(old.does("[{\"op\":\"set\",\"entity\":\"lamp\",\"move\":[0,2,0]},{\"op\":\"set\",\"entity\":\"2:3\",\"position\":[5,5,5]},{\"op\":\"spawn\",\"shape\":\"box\",\"position\":[0,1,0],\"name\":\"ball\"}]"))
+    old.play(10)
+    let count = old.l.count(old.w)
+    let lamp = at_of(old, "lamp")
+    let now = old.l.pack(mut old.w, "")
+    // Packing changes nothing that shows.
+    assert at_of(old, "lamp") == lamp && old.l.count(old.w) == count
+
+    let n = visit("", true)
+    n.t = old.t
+    assert ok(std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now))?)
+    assert near(at_of(n, "lamp"), lamp)
+    assert near(n.w.pos(cube_of(n.w)), old.w.pos(cube_of(old.w)))
+    assert n.l.count(n.w) == count
+    old.play(20)
+    n.play(20)
+    assert near(at_of(n, "lamp"), at_of(old, "lamp"))
+    assert near(n.w.pos(cube_of(n.w)), old.w.pos(cube_of(old.w)))
+    assert ok(n.does("{\"op\":\"reset\"}"))
+    assert n.w.count() == 5
+}
+
+test "a build that can be edited takes over from one that can't" {
+    let small = visit("", true)
+    let base = pack_world(small.w, "")
+    small.w.set_pos(entity(small.w, "lamp"), math.Vec3.new(1.0, 1.0, 1.0))
+    let now = pack_world(small.w, "level 2")
+    assert packed_game(now) == "level 2"
+    let n = visit("", true)
+    assert ok(std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now))?)
+    assert at_of(n, "lamp") == math.Vec3.new(1.0, 1.0, 1.0)
+    assert n.l.count(n.w) == 0
+}
