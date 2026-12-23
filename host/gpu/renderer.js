@@ -370,7 +370,7 @@ class GPURenderer {
       const texture = letters ? abi.TEX_FONT : table[from + abi.MAT_TEXTURE];
       if (shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY) this.#needNoise();
       const material = (this.materials[i] ??= { key: -1, texture: -1, transparent: false, morph: false, group: null });
-      const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0);
+      const key = pipelineKey(shade, table[from + abi.MAT_FLAGS], texture > 0, table[from + abi.MAT_PARAMS + 1]);
       if (material.key !== key) {
         material.key = key;
         material.morph = ((key >> 3) & abi.MATF_MORPH) !== 0;
@@ -507,6 +507,7 @@ class GPURenderer {
     const blend = BLENDS[additive ? abi.MATF_ADDITIVE : flags & abi.MATF_BLEND];
     const twoSided = (flags & abi.MATF_TWO_SIDED) !== 0;
     const cut = (flags & abi.MATF_CUT) !== 0;
+    const made = (key & MADE) !== 0;
     const morph = (flags & abi.MATF_MORPH) !== 0;
     if (more) this.goreModule ??= this.device.createShaderModule({ label: 'gore', code: goreShader(this.f16) });
     const module = more ? this.goreModule : this.module;
@@ -517,7 +518,7 @@ class GPURenderer {
         module,
         entryPoint: more ? 'vertex_gore' : morph ? 'vertex_morph' : 'vertex',
         buffers: morph && !more ? MORPH_BUFFERS : VERTEX_BUFFERS,
-        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0) },
+        constants: { SHADE: shade, CUT: +cut, TUBE: +((flags & abi.MATF_TUBE) !== 0), ...(more ? {} : { MADE: +made }) },
       },
       fragment: {
         module,
@@ -525,6 +526,7 @@ class GPURenderer {
         constants: {
           SHADE: shade, BLEND: +(blend !== undefined), ADDITIVE: +additive, TWO_SIDED: +(twoSided && !cut),
           TEXTURED: +((key & TEXTURED) !== 0), CUT: +cut,
+          MADE: +made, PATTERN: made ? (key >> PATTERN_SHIFT) & PATTERNS : 0,
         },
         targets: [{ format: set.format, blend }],
       },
@@ -969,12 +971,18 @@ class Timer {
 const FLAGS = 127;
 const TEXTURED = 1 << 10;
 const HIGH_SHIFT = 12;
+// SHADE_MADE, and above it the pattern it draws.
+const MADE = 1 << 19;
+const PATTERN_SHIFT = 20;
+const PATTERNS = 31;
 
 /** Everything a pipeline depends on besides its target, in one small integer. */
-function pipelineKey(shade, flags, textured) {
+function pipelineKey(shade, flags, textured, pattern = 0) {
   // Glyphs and grid lines are mostly holes.
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_GRID || shade === abi.SHADE_INLAY) flags |= abi.MATF_BLEND | abi.MATF_NO_DEPTH_WRITE;
   if (shade !== abi.SHADE_LIT) flags &= ~abi.MATF_CUT;
+  // It is lit as SHADE_LIT is, with more to it.
+  if (shade === abi.SHADE_MADE) return abi.SHADE_LIT | ((flags & FLAGS) << 3) | MADE | (pattern & PATTERNS) << PATTERN_SHIFT;
   return (shade & 7) | ((shade >> 3) << HIGH_SHIFT) | ((flags & FLAGS) << 3) | (textured ? TEXTURED : 0);
 }
 

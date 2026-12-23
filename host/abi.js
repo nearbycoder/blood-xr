@@ -113,6 +113,7 @@ export const OUT_WALKS = 13;
 export const OUT_CHANGES = 14;
 export const OUT_EDITING = 15;
 export const OUT_STREAM_REV = 16;
+export const OUT_BUILDING = 17;
 export const INSTANCE_STRIDE = 12;
 export const INST_POS = 0;
 export const INST_COLOR = 3;

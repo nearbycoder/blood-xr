@@ -1,0 +1,129 @@
+/// Models in a running world: made in steps, changed by name, undone, pointed at, kept and carried.
+namespace bxr.live
+
+const CART: str = "{\"op\":\"model\",\"name\":\"cart\",\"position\":[0,0,-3],\"looks\":{\"wood\":{\"stuff\":\"wood\",\"color\":\"#7a4a2a\"},\"iron\":\"iron\"},\"parts\":{\"bed\":{\"box\":[1,0.3,2],\"at\":[0,0.6,0],\"look\":\"wood\"},\"wheel\":{\"ring\":[0.4,0.04],\"at\":[0.6,0.4,0.6],\"axis\":\"x\",\"look\":\"iron\",\"mirror\":\"x\",\"moves\":true}}}"
+
+/// Asks, and makes whatever that left to be made.
+fn made(mut l: Live, mut w: bxr.World, request: str) -> std.json.Value {
+    let v = ask(mut l, mut w, request)
+    if !ok(v) { return v }
+    for _ in 0..100_000u64 {
+        let more = ask(mut l, mut w, "{\"op\":\"work\"}")
+        if more.get_view("building") is .None { return more }
+    }
+    v
+}
+
+fn amount(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(n) => n.as_u64() ?? 0, .None => 0 } }
+fn has(v: std.json.Value, key: str, word: str) -> bool { bxr.model.part_of(v, key).encode().contains(word) }
+fn cart_source(mut l: Live, mut w: bxr.World) -> std.json.Value { bxr.model.part_of(ask(mut l, mut w, "{\"op\":\"get\",\"entity\":\"cart\"}"), "model") }
+
+test "a model is made a little at a time and says what it is" {
+    let w = room()
+    let l = Live.new("[]")
+    let before = w.count()
+    let first = ask(mut l, mut w, CART)
+    assert ok(first)
+    assert first.get_view("building") is .Some(_)
+    let v = made(mut l, mut w, "{\"op\":\"work\"}")
+    assert has(v, "parts", "bed")
+    assert has(v, "moving", "cart/wheel left")
+    assert amount(v, "triangles") > 100 && amount(v, "triangles") < 20_000
+    assert amount(v, "draws") <= 4
+    assert w.count() > before
+    assert w.find("cart/wheel left") is .Some(_) || w.find("wheel left") is .Some(_)
+}
+
+test "a model, a change and a removal are each one step of undo" {
+    let w = room()
+    let l = Live.new("[]")
+    let empty = w.count()
+    let _ = made(mut l, mut w, CART)
+    let whole = cart_source(mut l, mut w)
+    let n = w.count()
+    assert ok(made(mut l, mut w, "{\"op\":\"model\",\"name\":\"cart\",\"parts\":{\"seat\":{\"box\":[0.8,0.1,0.4],\"at\":[0,1,0.5],\"look\":\"wood\"}},\"change\":{\"bed\":{\"scale\":1.2}}}"))
+    assert has(cart_source(mut l, mut w), "parts", "seat")
+    assert ok(made(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert cart_source(mut l, mut w) == whole
+    assert w.count() == n
+    assert ok(made(mut l, mut w, "{\"op\":\"redo\"}"))
+    assert has(cart_source(mut l, mut w), "parts", "seat")
+    assert ok(made(mut l, mut w, "{\"op\":\"undo\",\"steps\":2}"))
+    assert w.count() == empty
+    assert w.find("cart") is .None
+    assert ok(made(mut l, mut w, "{\"op\":\"redo\",\"steps\":2}"))
+    assert has(cart_source(mut l, mut w), "parts", "seat")
+    // Taking the whole thing away and back.
+    assert ok(ask(mut l, mut w, "{\"op\":\"despawn\",\"entity\":\"cart\"}"))
+    assert w.count() == empty
+    assert ok(made(mut l, mut w, "{\"op\":\"undo\"}"))
+    assert has(cart_source(mut l, mut w), "parts", "seat")
+    assert w.count() >= n
+}
+
+test "a part of a model is changed and removed by its name" {
+    let w = room()
+    let l = Live.new("[]")
+    let _ = made(mut l, mut w, CART)
+    let v = made(mut l, mut w, "{\"op\":\"set\",\"entity\":\"cart/bed\",\"color\":\"#0000ff\",\"grow\":[1,2,1]}")
+    assert ok(v)
+    assert has(cart_source(mut l, mut w), "looks", "#0000ff")
+    assert has(cart_source(mut l, mut w), "parts", "2.0")
+    // A moving part can be turned as code would do it, without making anything again.
+    let turned = ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"cart/wheel left\",\"rotation\":[45,0,0]}")
+    assert ok(turned)
+    assert turned.get_view("building") is .None
+    assert ok(made(mut l, mut w, "{\"op\":\"despawn\",\"entity\":\"cart/wheel\"}"))
+    assert !has(cart_source(mut l, mut w), "parts", "wheel")
+    let wrong = ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"cart/bad\",\"color\":\"red\"}")
+    assert problem(wrong).contains("bed")
+    let nothing = ask(mut l, mut w, "{\"op\":\"model\",\"name\":\"cat\",\"parts\":{\"a\":{\"box\":[1,1,1]}}}")
+    assert problem(nothing).contains("position")
+    let unread = ask(mut l, mut w, "{\"op\":\"model\",\"name\":\"cat\",\"position\":[0,0,0],\"parts\":{\"a\":{\"bax\":[1,1,1]}}}")
+    assert problem(unread).contains("bax") || problem(unread).contains("\"a\"")
+    assert w.find("cat") is .None
+}
+
+test "pointing at a model tells which part is meant" {
+    let w = room()
+    let l = Live.new("[]")
+    let _ = made(mut l, mut w, CART)
+    let v = ask(mut l, mut w, "{\"op\":\"pick\",\"head\":{\"from\":[0,3,-3],\"direction\":[0,-1,0]}}")
+    assert v.encode().contains("cart/bed")
+}
+
+test "a model is made again on the next visit and after a rebuild" {
+    let v = visit("", true)
+    let _ = made(mut v.l, mut v.w, CART)
+    assert ok(v.does("{\"op\":\"set\",\"entity\":\"cart\",\"position\":[1,0,-2]}"))
+    let kept = v.l.saved(v.w)
+    let source = cart_source(mut v.l, mut v.w)
+    let n = visit(kept, false)
+    let _ = made(mut n.l, mut n.w, "{\"op\":\"work\"}")
+    assert near(at_of(n, "cart"), math.Vec3.new(1.0, 0.0, -2.0))
+    assert cart_source(mut n.l, mut n.w) == source
+    assert n.w.count() == v.w.count()
+
+    let base = pack_world(room(), "")
+    let now = v.l.pack(mut v.w, "")
+    let r = visit("", true)
+    let told = r.l.resume(mut r.w, base, now)
+    let words: str = std.text.from_utf8(told) ?? ""
+    assert words.contains("building")
+    assert !words.contains("not_carried")
+    let _ = made(mut r.l, mut r.w, "{\"op\":\"work\"}")
+    assert near(at_of(r, "cart"), math.Vec3.new(1.0, 0.0, -2.0))
+    assert cart_source(mut r.l, mut r.w) == source
+    assert r.w.count() == v.w.count()
+}
+
+test "putting everything back takes models away, and undo returns them" {
+    let v = visit("", true)
+    let n = v.w.count()
+    let _ = made(mut v.l, mut v.w, CART)
+    let all = v.w.count()
+    assert ok(v.does("{\"op\":\"reset\"}"))
+    assert v.w.count() == n
+    assert ok(made(mut v.l, mut v.w, "{\"op\":\"undo\"}"))
+    assert v.w.count() == all
+}

@@ -229,16 +229,17 @@ fn Cut.reach(c: Cut, p: math.Vec3) -> (f32, f32) {
             let e = q.sub(c.at).abs().sub(c.half).add(math.Vec2.splat(r))
             return (e.max(math.Vec2.ZERO).length() + std.f32.min(std.f32.max(e.x, e.y), 0.0) - r, back)
         }
-        .Path | .Line => {
+        .Path => {
             // Far off, the box around it says enough.
-            let margin = 0.1 * c.hi.distance(c.lo) + c.wide * 2.0
-            if out > margin { return (out, if c.drawn == .Line { std.f32.max(back, out) } else { back }) }
+            if out > 0.1 * c.hi.distance(c.lo) + c.wide * 2.0 { return (out, back) }
         }
+        .Line => {}
     }
     let n = c.path.len()
     let best = std.f32.INFINITY
     let sign: f32 = 1.0
     let past: f32 = -1.0e6
+    let wide: f32 = 0.0
     if c.drawn == .Path {
         for i in 0..n {
             let a = c.path[i]
@@ -254,24 +255,30 @@ fn Cut.reach(c: Cut, p: math.Vec3) -> (f32, f32) {
         }
         return (std.f32.sqrt(best) * sign, back)
     }
+    let run: f32 = 0.0
+    let at: f32 = 0.0
     for i in 0..n - 1 {
         let a = c.path[i]
         let b = c.path[i + 1]
         let e = b.sub(a)
         let w = q.sub(a)
-        let raw = w.dot(e) / std.f32.max(e.length_sq(), 1.0e-12)
+        let long = std.f32.max(e.length(), 0.000001)
+        let raw = w.dot(e) / (long * long)
         let t = std.f32.clamp(raw, 0.0, 1.0)
         let d2 = w.sub(e.scale(t)).length_sq()
         if d2 < best {
             best = d2
-            sign = if e.x * w.y > e.y * w.x { 1.0 } else { -1.0 }
-            past = -1.0e6
-            let long = e.length()
-            if i == 0 && raw < 0.5 { past = -raw * long }
-            if i + 2 == n && raw > 0.5 { past = std.f32.max(past, (raw - 1.0) * long) }
+            let across = e.x * w.y - e.y * w.x
+            sign = if across > 0.0 { 1.0 } else { -1.0 }
+            // Beyond its ends a line goes on straight, so that nothing bends there.
+            let beyond = (i == 0 && raw < 0.0) || (i + 2 == n && raw > 1.0)
+            wide = if beyond { across.abs() / long } else { std.f32.sqrt(d2) }
+            at = run + (if beyond { raw } else { t }) * long
         }
+        run += long
     }
-    (std.f32.sqrt(best) * sign, std.f32.max(back, past))
+    past = std.f32.max(-at, at - run)
+    (wide * sign, std.f32.max(back, past))
 }
 
 @derive(Copy)
@@ -293,7 +300,8 @@ priv fn finer(mut m: bxr.geo.Mesh, c: Cut, b: Band, mut s: Vec<f32>, mut e: Vec<
             let j = v[(k + 1) % 3]
             let (sa, ea) = (s[i.to_u64()], e[i.to_u64()])
             let (sb, eb) = (s[j.to_u64()], e[j.to_u64()])
-            let near = if sa < sb { sa } else { sb }
+            // Both sides of a line are outside of it, and only what is close to it counts.
+            let near = if b.line { if sa * sb <= 0.0 { 0.0 } else { std.f32.min(sa.abs(), sb.abs()) } } else if sa < sb { sa } else { sb }
             let front = if ea < eb { ea } else { eb }
             // Most of the surface is far away from the edge, and is done with here.
             if near > b.half + b.swell + 1.0 || front > 1.0 { continue }
@@ -348,7 +356,12 @@ fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
     let swell = c.lip * 4.0
     let least = f.tol * 4.0
     let miss = f.tol * 0.8
-    let feature = std.f32.max(std.f32.min(c.hi.x - c.lo.x, c.hi.y - c.lo.y) * (if c.drawn == .Line { 1.0 } else { 0.45 }), least * 4.0)
+    // Something smaller than a triangle could lie inside it unseen. A line tells its two sides apart, so
+    // it is only its length that counts, however thin it is.
+    let long: f32 = 0.0
+    if c.drawn == .Line { for i in 1..c.path.len() { long += c.path[i].distance(c.path[i - 1]) } }
+    let small = if c.drawn == .Line { long * 0.4 } else { std.f32.min(c.hi.x - c.lo.x, c.hi.y - c.lo.y) * 0.45 }
+    let feature = std.f32.max(small, least * 4.0)
     let s: Vec<f32> = Vec.with_capacity(m.vertex_count() + 2048)
     let e: Vec<f32> = Vec.with_capacity(m.vertex_count() + 2048)
     for i in 0..m.vertex_count() {
@@ -360,9 +373,9 @@ fn cut(mut m: bxr.geo.Mesh, c: Cut, f: Fine) -> Carved {
     for _ in 0..9u64 {
         if m.triangle_count() > 60000 || !finer(mut m, c, band, mut s, mut e) { break }
     }
-    divide_at(mut m, c, mut s, mut e, false, half)
-    if line { divide_at(mut m, c, mut s, mut e, false, -half) }
-    divide_at(mut m, c, mut s, mut e, true, 0.0)
+    divide_at(mut m, c, mut s, mut e, false, half, half, line)
+    if line { divide_at(mut m, c, mut s, mut e, false, -half, half, line) }
+    divide_at(mut m, c, mut s, mut e, true, 0.0, half, line)
 
     if c.lip > 0.0 { flare(mut m, c, s, e, swell) }
 
@@ -461,43 +474,53 @@ fn pressed(m: bxr.geo.Mesh, i: u64, c: Cut, d: f32) -> math.Vec3 {
 }
 
 /// Divides triangles where one of the two distances is exactly `level`.
-priv fn divide_at(mut m: bxr.geo.Mesh, c: Cut, mut s: Vec<f32>, mut e: Vec<f32>, ends: bool, level: f32) {
+priv fn divide_at(mut m: bxr.geo.Mesh, c: Cut, mut s: Vec<f32>, mut e: Vec<f32>, ends: bool, level: f32, half: f32, line: bool) {
     // A corner nearly on the line goes onto it, which saves a sliver.
     for i in 0..s.len() {
         let v = if ends { e[i] } else { s[i] }
         if (v - level).abs() < 0.00002 { if ends { e[i] = level } else { s[i] = level } }
     }
+    // Only triangles that the cut touches are divided along it. The line it follows goes on right round
+    // the part, and would leave a trail of slivers there.
     let table = Edges.new(1024)
+    let touched: Vec<bool> = Vec.filled(s.len(), false)
+    for t in 0..m.triangle_count() {
+        let v: [u32; 3] = [m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2]]
+        let (x, y, z) = (v[0].to_u64(), v[1].to_u64(), v[2].to_u64())
+        if e[x] > 0.0 && e[y] > 0.0 && e[z] > 0.0 { continue }
+        if s[x] > half && s[y] > half && s[z] > half { continue }
+        if line && s[x] < -half && s[y] < -half && s[z] < -half { continue }
+        for k in 0..3u64 {
+            let i = v[k]
+            let j = v[(k + 1) % 3]
+            let a = (if ends { e[i.to_u64()] } else { s[i.to_u64()] }) - level
+            let b = (if ends { e[j.to_u64()] } else { s[j.to_u64()] }) - level
+            if a * b >= 0.0 { continue }
+            let key = undirected(i, j)
+            if table.get(key) is .Some(_) { continue }
+            let at = midway(mut m, i, j, a / (a - b))
+            let (sn, en) = c.reach(m.position(at.to_u64()))
+            // Along a line that was already found, it stays exactly on that.
+            let si = s[i.to_u64()]
+            let ei = e[i.to_u64()]
+            s.push(if !ends { level } else if si == s[j.to_u64()] { si } else { sn })
+            e.push(if ends { level } else if ei == e[j.to_u64()] { ei } else { en })
+            touched[i.to_u64()] = true
+            touched[j.to_u64()] = true
+            table.put(key, at)
+        }
+    }
     let out: Vec<u32> = []
     out.reserve(m.indices.len() + 1024)
     for t in 0..m.triangle_count() {
         let v: [u32; 3] = [m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2]]
-        let d: [f32; 3] = [0.0; 3]
-        for k in 0..3u64 { d[k] = (if ends { e[v[k].to_u64()] } else { s[v[k].to_u64()] }) - level }
         let mid: [u32; 3] = [NONE; 3]
         let n: u64 = 0
         for k in 0..3u64 {
-            let a = d[k]
-            let b = d[(k + 1) % 3]
-            if a * b >= 0.0 { continue }
             let i = v[k]
             let j = v[(k + 1) % 3]
-            n += 1
-            let key = undirected(i, j)
-            mid[k] = match table.get(key) {
-                .Some(at) => at
-                .None => {
-                    let at = midway(mut m, i, j, a / (a - b))
-                    let (sn, en) = c.reach(m.position(at.to_u64()))
-                    // Along a line that was already found, it stays exactly on that.
-                    let si = s[i.to_u64()]
-                    let ei = e[i.to_u64()]
-                    s.push(if !ends { level } else if si == s[j.to_u64()] { si } else { sn })
-                    e.push(if ends { level } else if ei == e[j.to_u64()] { ei } else { en })
-                    table.put(key, at)
-                    at
-                }
-            }
+            if !touched[i.to_u64()] || !touched[j.to_u64()] { continue }
+            if table.get(undirected(i, j)) is .Some(at) { mid[k] = at; n += 1 }
         }
         if n == 0 { for k in 0..3u64 { out.push(v[k]) }; continue }
         divide(mut out, m, v, mid, n)
