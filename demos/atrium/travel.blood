@@ -1,5 +1,5 @@
-/// Getting around the building. In a headset, `bxr.interact.Locomotion` does it: teleport, snap turns,
-/// or walking with the stick. On a page the host moves the head with the keys, so here that is kept out
+/// Getting around the building. In a headset, `bxr.interact.Locomotion` does it: walking, running by hand,
+/// turning and teleporting. On a page the host moves the head with the keys, so here that is kept out
 /// of the walls, and a press on the floor or a room's name becomes a walk there.
 namespace atrium
 
@@ -38,7 +38,6 @@ pub struct Travel {
     priv low: f32 = 0.0
     pub darken: bool = false
     priv veil: bxr.Entity
-    priv tunnel: bxr.Entity
 }
 
 const NO_MODE: u32 = 99
@@ -52,16 +51,10 @@ pub fn Travel.new(mut w: bxr.World, look: bxr.interact.Look) -> Travel {
         flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_NO_DEPTH_WRITE
     })
     let veil = w.spawn(w.mesh(bxr.geo.sphere(0.4, 16, 10)), shade, math.Vec3.ZERO)
-    let black = w.material(bxr.Material {
-        shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.ZERO, flags: bxr.abi.MATF_TWO_SIDED
-    })
-    let tunnel = w.spawn(w.mesh(bxr.geo.ring(1.0, 6.0, 40)), black, math.Vec3.ZERO)
-    for e in [veil, tunnel] {
-        w.set_shown(e, false)
-        w.set_pickable(e, false)
-    }
+    w.set_shown(veil, false)
+    w.set_pickable(veil, false)
     let (at, yaw) = stand(COURT)
-    Travel { loco, solids: solids(), floors: floors(), at, yaw, veil, tunnel }
+    Travel { loco, solids: solids(), floors: floors(), at, yaw, veil }
 }
 
 /// Sets off for a room. Returns false if one is already on the way there.
@@ -123,7 +116,7 @@ pub fn Travel.flat(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, turn: f3
         t.mode = bxr.abi.MODE_FLAT
         rig.stand(f.head, t.at, t.yaw)
         w.rig = rig
-        t.shade(mut w, f, 0.0)
+        t.shade(mut w, f)
         return
     }
     // A page may feed the keys to the left stick instead of the head.
@@ -159,13 +152,13 @@ pub fn Travel.flat(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, turn: f3
     t.low += (t.low_want - t.low) * (1.0 - std.f32.exp(-f.dt * 6.0))
     rig.stand(head, t.at.sub(math.Vec3.new(0.0, t.low, 0.0)), t.yaw)
     w.rig = rig
-    t.shade(mut w, f, 0.0)
+    t.shade(mut w, f)
 }
 
 /// Moves the visitor in a headset. A hand that is on something can't steer. Returns true if the view
 /// leapt.
 pub fn Travel.headset(
-    mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], busy: [bool; 2],
+    mut t: Travel, mut w: bxr.World, tracker: bxr.input.Tracker, f: bxr.input.Frame, busy: [bool; 2],
 ) -> bool {
     let rig = w.rig
     if t.mode != f.mode {
@@ -173,22 +166,15 @@ pub fn Travel.headset(
         t.corners = 0
         rig.stand(f.head, t.at, t.yaw)
         w.rig = rig
-        t.shade(mut w, f, 0.0)
+        t.shade(mut w, f)
         return true
     }
     t.loco.mute = busy
     let was = f.head.pos
-    let out = t.loco.update(mut w, mut rig, actors, f.head, f.dt)
+    let out = t.loco.step(mut w, tracker, f)
+    rig = w.rig
     let head = rig.to_world(f.rig.to_room(f.head))
-    if out.jumped || head.pos.distance(was) > 0.0005 {
-        t.moved = true
-        if t.loco.travel == .Walk && out.landed is .None {
-            // Only the stick is stopped by a wall. Pushing the view back when someone leans into one
-            // would move the world without their asking.
-            let clear = clear_of(t.solids, head.pos)
-            rig.pos = rig.pos.add(math.Vec3.new(clear.x - head.pos.x, 0.0, clear.z - head.pos.z))
-        }
-    }
+    if out.jumped || head.pos.distance(was) > 0.0005 { t.moved = true }
     let leapt = out.jumped
     if t.next != NOWHERE && t.dark > 0.97 {
         let (at, yaw) = stand(t.next)
@@ -201,17 +187,18 @@ pub fn Travel.headset(
     t.at = math.Vec3.new(head.pos.x, 0.0, head.pos.z)
     t.yaw = bxr.input.heading(head)
     w.rig = rig
-    t.shade(mut w, f, t.loco.vignette)
+    t.shade(mut w, f)
     leapt
 }
 
 /// Forgets the building while the room around the visitor is real.
-pub fn Travel.real_room(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame) {
+pub fn Travel.real_room(mut t: Travel, mut w: bxr.World, tracker: bxr.input.Tracker, f: bxr.input.Frame) {
+    // It moves nobody in AR, and puts its own things away.
+    let _ = t.loco.step(mut w, tracker, f)
     t.mode = f.mode
     t.corners = 0
     t.next = NOWHERE
     w.rig = bxr.input.Rig {}
-    w.set_shown(t.tunnel, false)
     w.set_shown(t.veil, false)
 }
 
@@ -229,17 +216,11 @@ pub fn Travel.put(mut t: Travel, at: math.Vec3, yaw: f32) {
     t.mode = NO_MODE
 }
 
-/// The dark between two places, and the narrower view while walking with a stick.
-priv fn Travel.shade(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame, narrow: f32) {
+/// The dark between two places.
+priv fn Travel.shade(mut t: Travel, mut w: bxr.World, f: bxr.input.Frame) {
     let step = f.dt / 0.16
     t.dark = std.f32.clamp(t.dark + (if t.darken { step } else { -step }), 0.0, 1.0)
     w.set_shown(t.veil, t.dark > 0.0)
     w.set_pos(t.veil, f.head.pos)
     w.set_color(t.veil, bxr.rgba(1.0, 1.0, 1.0, t.dark))
-    w.set_shown(t.tunnel, narrow > 0.02)
-    // From past the edge of the view down to a circle about 70 degrees across.
-    let wide = 0.62 - 0.41 * narrow
-    w.set_pos(t.tunnel, f.head.point(math.Vec3.new(0.0, 0.0, -0.3)))
-    w.set_rot(t.tunnel, f.head.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
-    w.set_scale(t.tunnel, math.Vec3.new(wide, 1.0, wide))
 }
