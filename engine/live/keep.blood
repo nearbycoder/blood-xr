@@ -1,0 +1,512 @@
+/// Changes that outlast the page. A person, or an agent working for them, may change anything here,
+/// and finds it changed on the next visit. The host keeps what [`Live.saved`] returns on their own
+/// device and hands it to [`Live.apply`] the next time the same world starts.
+///
+/// What is kept is not the list of edits but where they ended up: for each thing, the values the
+/// person chose and those the code had. So undo shrinks it, and it never grows past the world.
+///
+/// Many things are moved by the world's own code, and a chosen position can't just win over that. So
+/// after an edit the code's next writes are compared with it. A value the code
+/// - leaves alone, or carries on from, was set once and is left be;
+/// - takes back to its own is *lifted*: the code goes on working with its own value, and what is drawn
+///   is that value moved, turned or grown by as much as the person did. A lantern on a swinging hook
+///   that someone moved a metre to the left goes on swinging, a metre to the left. A colour, a
+///   material or being hidden has no "by as much", so there the person's value simply stays.
+namespace bxr.live
+
+const POS: u32 = 1
+const ROT: u32 = 2
+const SCALE: u32 = 4
+const COLOR: u32 = 8
+const PARAM: u32 = 16
+const SHOWN: u32 = 32
+const MESH: u32 = 64
+const MATERIAL: u32 = 128
+const PARENT: u32 = 256
+const NAME: u32 = 512
+
+/// Something the world's code had made by the time it was set up, as it was then.
+struct Start { e: bxr.Entity, look: Look }
+
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// One changed thing.
+struct Kept {
+    e: bxr.Entity
+    /// Its place in `Live.starts`, or `NOWHERE` if the code made it later. Then nothing says which
+    /// one it is on the next visit, so it isn't saved.
+    start: u64
+    /// Which fields differ, which of those are lifted, and which the code has carried on from.
+    mask: u32
+    lifted: u32
+    freed: u32
+    /// What the code has or had. Kept up to date for lifted fields.
+    base: Look
+    want: Look
+    by: Lift
+}
+
+/// How far a person moved, turned and grew something, on top of what the code does with it.
+@derive(Copy)
+struct Lift { pos: math.Vec3, turn: math.Quat, grow: math.Vec3 }
+
+const NO_LIFT: Lift = Lift {
+    pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, turn: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    grow: math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+struct KeptMaterial { id: bxr.MaterialId, mask: u32, want: bxr.Material }
+
+/// The environment's fields, as bits: sun direction, sun colour, exposure, fog start, fog end, then the
+/// three sky colours.
+const ENV_FIELDS: u64 = 8
+
+struct KeptEnv { mask: u32 = 0, base: bxr.Env = bxr.Env {}, want: bxr.Env = bxr.Env {} }
+
+/// Remembers the world as the code set it up. Call once, before anything changes it.
+pub fn Live.begin(mut l: Live, w: bxr.World) {
+    l.starts.clear()
+    for i in 0..w.slots() {
+        if w.entity_at(i) is .Some(e) { l.starts.push(Start { e, look: look(w, e) }) }
+    }
+    l.materials.clear()
+    for i in 0..w.material_count() { l.materials.push(w.material_at(bxr.MaterialId { raw: i.to_u32() })) }
+    l.sky = w.env
+    let meshes = mesh_keys(w)
+    let materials = material_keys(w)
+    l.known = known(w, meshes, materials)
+    l.mesh_marks = marks(meshes)
+    l.material_marks = marks(materials)
+}
+
+fn Live.start_of(l: Live, e: bxr.Entity) -> u64 {
+    // Until something is despawned a thing's slot is its place in the list.
+    let at = e.slot.to_u64()
+    if at < l.starts.len() { if l.starts[at].e == e { return at } }
+    for i in 0..l.starts.len() { if l.starts[i].e == e { return i } }
+    NOWHERE
+}
+
+fn Live.kept_at(l: Live, e: bxr.Entity) -> u64 {
+    for i in 0..l.kept.len() { if l.kept[i].e == e { return i } }
+    NOWHERE
+}
+
+/// Which fields of a thing the code writes every frame, with a change on top.
+fn Live.lifted(l: Live, e: bxr.Entity) -> u32 {
+    let i = l.kept_at(e)
+    if i == NOWHERE { 0 } else { l.kept[i].lifted }
+}
+
+// ── Fields ─────────────────────────────────────────────────────────────────────────────────────
+
+fn turned(a: math.Quat, b: math.Quat) -> bool { a.dot(b).abs() < 0.9999995 }
+
+fn differs(a: Look, b: Look) -> u32 {
+    let m: u32 = 0
+    if a.pos != b.pos { m = m | POS }
+    if a.rot != b.rot { m = m | ROT }
+    if a.scale != b.scale { m = m | SCALE }
+    if a.color != b.color { m = m | COLOR }
+    if a.param != b.param { m = m | PARAM }
+    if a.shown != b.shown { m = m | SHOWN }
+    if a.mesh != b.mesh { m = m | MESH }
+    if a.material != b.material { m = m | MATERIAL }
+    if a.parent != b.parent { m = m | PARENT }
+    if a.name != b.name { m = m | NAME }
+    m
+}
+
+/// Copies the fields in `mask`.
+fn put(mut to: Look, from: Look, mask: u32) {
+    if (mask & POS) != 0 { to.pos = from.pos }
+    if (mask & ROT) != 0 { to.rot = from.rot }
+    if (mask & SCALE) != 0 { to.scale = from.scale }
+    if (mask & COLOR) != 0 { to.color = from.color }
+    if (mask & PARAM) != 0 { to.param = from.param }
+    if (mask & SHOWN) != 0 { to.shown = from.shown }
+    if (mask & MESH) != 0 { to.mesh = from.mesh }
+    if (mask & MATERIAL) != 0 { to.material = from.material }
+    if (mask & PARENT) != 0 { to.parent = from.parent }
+    if (mask & NAME) != 0 { to.name = from.name.clone() }
+}
+
+/// Fields that ended up back where the code has them.
+fn same(a: Look, b: Look, mask: u32) -> u32 {
+    let m: u32 = 0
+    if a.pos.distance(b.pos) < 0.0001 { m = m | POS }
+    if !turned(a.rot, b.rot) { m = m | ROT }
+    if a.scale.distance(b.scale) < 0.0001 { m = m | SCALE }
+    if a.color == b.color { m = m | COLOR }
+    if a.param == b.param { m = m | PARAM }
+    if a.shown == b.shown { m = m | SHOWN }
+    if a.mesh == b.mesh { m = m | MESH }
+    if a.material == b.material { m = m | MATERIAL }
+    if a.parent == b.parent { m = m | PARENT }
+    if a.name == b.name { m = m | NAME }
+    m & mask
+}
+
+fn ratio(a: f32, b: f32) -> f32 { if b.abs() < 0.000001 { 1.0 } else { a / b } }
+
+fn ratios(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3.new(ratio(a.x, b.x), ratio(a.y, b.y), ratio(a.z, b.z)) }
+
+// ── Keeping up with edits ──────────────────────────────────────────────────────────────────────
+
+/// Takes one edit, or its undoing, into account.
+fn Live.note(mut l: Live, mut w: bxr.World, e: bxr.Entity, from: Look, to: Look) {
+    // What edits added has no code behind it: it is saved as it stands.
+    if l.owned.contains(e) || l.patch_of(e) { return }
+    let mask = differs(from, to)
+    if mask == 0 { return }
+    let i = l.kept_at(e)
+    if i == NOWHERE {
+        i = l.kept.len()
+        l.kept.push(Kept { e, start: l.start_of(e), mask: 0, lifted: 0, freed: 0, base: from.clone(), want: to.clone(), by: NO_LIFT })
+    }
+    let k = std.Vec.replace(mut l.kept, i, nobody()) ?? nobody()
+    // A lifted value is worked out from where the code has it now, which may have moved on since the
+    // edit that is being undone. So only the difference counts.
+    let up = mask & k.lifted
+    if (up & POS) != 0 { k.by.pos = k.by.pos.add(to.pos.sub(from.pos)) }
+    if (up & ROT) != 0 { k.by.turn = to.rot.mul(from.rot.conjugate()).mul(k.by.turn).normalize_or_identity() }
+    if (up & SCALE) != 0 { k.by.grow = k.by.grow.mul(ratios(to.scale, from.scale)) }
+    put(mut k.base, from, mask & ~k.mask)
+    put(mut k.want, to, mask)
+    k.mask = k.mask | mask
+    k.freed = k.freed & ~mask
+    // The rest is known too, in case the code turns out to write it. By then it may have moved on.
+    measure(mut k, mask & ~up)
+    if up != 0 && w.alive(e) { raise(mut w, k, up) }
+
+    let back = same(k.base, k.want, mask & ~(up & (POS | ROT | SCALE)))
+    if (up & POS) != 0 && k.by.pos.length() < 0.0001 { back = back | POS }
+    if (up & ROT) != 0 && !turned(k.by.turn, math.Quat.IDENTITY) { back = back | ROT }
+    if (up & SCALE) != 0 && k.by.grow.distance(math.Vec3.ONE) < 0.0001 { back = back | SCALE }
+    k.mask = k.mask & ~back
+    k.lifted = k.lifted & ~back
+    if k.mask == 0 { let _ = l.kept.swap_remove(i) ?? nobody() } else { l.kept[i] = move k }
+}
+
+fn measure(mut k: Kept, mask: u32) {
+    if (mask & POS) != 0 { k.by.pos = k.want.pos.sub(k.base.pos) }
+    if (mask & ROT) != 0 { k.by.turn = k.want.rot.mul(k.base.rot.conjugate()).normalize_or_identity() }
+    if (mask & SCALE) != 0 { k.by.grow = ratios(k.want.scale, k.base.scale) }
+}
+
+fn nobody() -> Kept {
+    let e = bxr.Entity { slot: 0, gen: 0 }
+    let none = Look {
+        pos: math.Vec3.ZERO, rot: math.Quat.IDENTITY, scale: math.Vec3.ONE, color: 0, param: 0.0, shown: true
+        mesh: bxr.MeshId { raw: 0 }, material: bxr.MaterialId { raw: 0 }, parent: .None, name: ""
+    }
+    Kept { e, start: NOWHERE, mask: 0, lifted: 0, freed: 0, base: none.clone(), want: none, by: NO_LIFT }
+}
+
+@overflow(wrap)
+fn Live.moved(mut l: Live) { l.rev += 1 }
+
+/// Tells the host whether there is something new to save. `out` is the frame's header.
+pub fn Live.report(l: Live, mut out: [u32]) { out[bxr.abi.OUT_CHANGES] = l.rev }
+
+/// Takes a whole step into account, forwards or back.
+fn Live.note_step(mut l: Live, mut w: bxr.World, step: Step, back: bool) {
+    l.moved()
+    for c in step.changes {
+        match c {
+            .Edited { e, before, after } => { if back { l.note(mut w, e, after, before) } else { l.note(mut w, e, before, after) } }
+            // Removing what the code made is remembered as hiding it, which can't stop the world.
+            .Removed { e, look } => {
+                let gone = look.clone()
+                gone.shown = false
+                if back { l.note(mut w, e, gone, look) } else { l.note(mut w, e, look, gone) }
+            }
+            .Material { id, before, after } => l.note_material(id, if back { before } else { after })
+            .Env { before, after } => { if back { l.note_env(after, before) } else { l.note_env(before, after) } }
+            .Spawned { .. } => {}
+        }
+    }
+}
+
+fn Live.note_material(mut l: Live, id: bxr.MaterialId, want: bxr.Material) {
+    if l.made.contains(id) || id.raw.to_u64() >= l.materials.len() { return }
+    let mask = material_fields(l.materials[id.raw.to_u64()], want)
+    for i in 0..l.changed.len() {
+        if l.changed[i].id != id { continue }
+        if mask == 0 { let _ = l.changed.remove(i) ?? KeptMaterial { id, mask, want } } else { l.changed[i] = KeptMaterial { id, mask, want } }
+        return
+    }
+    if mask != 0 { l.changed.push(KeptMaterial { id, mask, want }) }
+}
+
+fn Live.note_env(mut l: Live, from: bxr.Env, to: bxr.Env) {
+    for i in 0..ENV_FIELDS {
+        let bit = 1u32 << i.to_u32()
+        if env_field(from, i) == env_field(to, i) { continue }
+        if (l.sky_kept.mask & bit) == 0 { l.sky_kept.base = with_env_field(l.sky_kept.base, i, env_field(from, i)) }
+        l.sky_kept.want = with_env_field(l.sky_kept.want, i, env_field(to, i))
+        l.sky_kept.mask = l.sky_kept.mask | bit
+        if env_field(l.sky_kept.base, i).distance(env_field(to, i)) < 0.0001 { l.sky_kept.mask = l.sky_kept.mask & ~bit }
+    }
+}
+
+fn env_field(e: bxr.Env, i: u64) -> math.Vec3 {
+    match i {
+        0 => e.sun_dir
+        1 => e.sun_color
+        2 => math.Vec3.new(e.exposure, 0.0, 0.0)
+        3 => math.Vec3.new(e.fog_start, 0.0, 0.0)
+        4 => math.Vec3.new(e.fog_end, 0.0, 0.0)
+        5 => e.sky_top
+        6 => e.sky_horizon
+        _ => e.sky_ground
+    }
+}
+
+fn with_env_field(e: bxr.Env, i: u64, v: math.Vec3) -> bxr.Env {
+    let out = e
+    match i {
+        0 => { out.sun_dir = v }
+        1 => { out.sun_color = v }
+        2 => { out.exposure = v.x }
+        3 => { out.fog_start = v.x }
+        4 => { out.fog_end = v.x }
+        5 => { out.sky_top = v }
+        6 => { out.sky_horizon = v }
+        _ => { out.sky_ground = v }
+    }
+    out
+}
+
+const M_SHADE: u32 = 1
+const M_FLAGS: u32 = 2
+const M_TEXTURE: u32 = 4
+const M_ROUGH: u32 = 8
+const M_METAL: u32 = 16
+const M_COLOR: u32 = 32
+const M_OPACITY: u32 = 64
+const M_EMISSIVE: u32 = 128
+const M_PARAMS: u32 = 256
+
+fn material_fields(a: bxr.Material, b: bxr.Material) -> u32 {
+    let m: u32 = 0
+    if a.shade != b.shade { m = m | M_SHADE }
+    if a.flags != b.flags { m = m | M_FLAGS }
+    if a.texture != b.texture { m = m | M_TEXTURE }
+    if (a.roughness - b.roughness).abs() > 0.00005 { m = m | M_ROUGH }
+    if (a.metallic - b.metallic).abs() > 0.00005 { m = m | M_METAL }
+    if a.color.distance(b.color) > 0.00005 { m = m | M_COLOR }
+    if (a.opacity - b.opacity).abs() > 0.00005 { m = m | M_OPACITY }
+    if a.emissive.distance(b.emissive) > 0.00005 { m = m | M_EMISSIVE }
+    if a.params != b.params { m = m | M_PARAMS }
+    m
+}
+
+fn put_fields(from: bxr.Material, to: bxr.Material, mask: u32) -> bxr.Material {
+    let m = to
+    if (mask & M_SHADE) != 0 { m.shade = from.shade }
+    if (mask & M_FLAGS) != 0 { m.flags = from.flags }
+    if (mask & M_TEXTURE) != 0 { m.texture = from.texture }
+    if (mask & M_ROUGH) != 0 { m.roughness = from.roughness }
+    if (mask & M_METAL) != 0 { m.metallic = from.metallic }
+    if (mask & M_COLOR) != 0 { m.color = from.color }
+    if (mask & M_OPACITY) != 0 { m.opacity = from.opacity }
+    if (mask & M_EMISSIVE) != 0 { m.emissive = from.emissive }
+    if (mask & M_PARAMS) != 0 { m.params = from.params }
+    m
+}
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+/// Gives the code its own values back. Call before the experience updates. Free when nothing is
+/// changed, and it never allocates.
+pub fn Live.before(l: Live, mut w: bxr.World) {
+    for i in 0..l.kept.len() {
+        if l.kept[i].lifted == 0 || !w.alive(l.kept[i].e) { continue }
+        lower(mut w, l.kept[i], l.kept[i].lifted)
+    }
+    if l.sky_kept.mask != 0 { w.env = env_with(w.env, l.sky_kept.base, l.sky_kept.mask) }
+}
+
+/// Puts the person's changes back on top of what the code did. Call after the experience updates.
+pub fn Live.after(mut l: Live, mut w: bxr.World) {
+    for i in 0..l.kept.len() {
+        let e = l.kept[i].e
+        if !w.alive(e) { continue }
+        let lifted = l.kept[i].lifted
+        if lifted != 0 {
+            learn(w, mut l.kept[i], lifted)
+            raise(mut w, l.kept[i], lifted)
+        }
+        let watched = l.kept[i].mask & ~(lifted | l.kept[i].freed)
+        if watched != 0 {
+            settle(mut w, mut l.kept[i], watched)
+            if l.kept[i].lifted != lifted { l.moved() }
+        }
+    }
+    for i in 0..l.changed.len() {
+        let id = l.changed[i].id
+        let now = w.material_at(id)
+        let want = put_fields(l.changed[i].want, now, l.changed[i].mask)
+        if !same_material(now, want) { w.update_material(id, want) }
+    }
+    if l.sky_kept.mask != 0 {
+        l.sky_kept.base = w.env
+        w.env = env_with(w.env, l.sky_kept.want, l.sky_kept.mask)
+    }
+}
+
+fn env_with(e: bxr.Env, from: bxr.Env, mask: u32) -> bxr.Env {
+    let out = e
+    for i in 0..ENV_FIELDS { if (mask >> i.to_u32() & 1) != 0 { out = with_env_field(out, i, env_field(from, i)) } }
+    out
+}
+
+/// Reads what the code has just written.
+fn learn(w: bxr.World, mut k: Kept, mask: u32) {
+    if (mask & POS) != 0 { k.base.pos = w.pos(k.e) }
+    if (mask & ROT) != 0 { k.base.rot = w.rot(k.e) }
+    if (mask & SCALE) != 0 { k.base.scale = w.scale(k.e) }
+    if (mask & COLOR) != 0 { k.base.color = w.color(k.e) }
+    if (mask & PARAM) != 0 { k.base.param = w.param(k.e) }
+    if (mask & SHOWN) != 0 { k.base.shown = w.shown(k.e) }
+    if (mask & MESH) != 0 { k.base.mesh = w.mesh_of(k.e) }
+    if (mask & MATERIAL) != 0 { k.base.material = w.material_of(k.e) }
+}
+
+/// Writes the code's values.
+fn lower(mut w: bxr.World, k: Kept, mask: u32) {
+    if (mask & POS) != 0 { w.set_pos(k.e, k.base.pos) }
+    if (mask & ROT) != 0 { w.set_rot(k.e, k.base.rot) }
+    if (mask & SCALE) != 0 { w.set_scale(k.e, k.base.scale) }
+    if (mask & COLOR) != 0 { w.set_color(k.e, k.base.color) }
+    if (mask & PARAM) != 0 { w.set_param(k.e, k.base.param) }
+    if (mask & SHOWN) != 0 { w.set_shown(k.e, k.base.shown) }
+    if (mask & MESH) != 0 { w.set_mesh(k.e, k.base.mesh) }
+    if (mask & MATERIAL) != 0 { w.set_material(k.e, k.base.material) }
+}
+
+/// Writes the code's values with the person's change on top.
+fn raise(mut w: bxr.World, k: Kept, mask: u32) {
+    if (mask & POS) != 0 { w.set_pos(k.e, k.base.pos.add(k.by.pos)) }
+    if (mask & ROT) != 0 { w.set_rot(k.e, k.by.turn.mul(k.base.rot)) }
+    if (mask & SCALE) != 0 { w.set_scale(k.e, k.base.scale.mul(k.by.grow)) }
+    if (mask & COLOR) != 0 { w.set_color(k.e, k.want.color) }
+    if (mask & PARAM) != 0 { w.set_param(k.e, k.want.param) }
+    if (mask & SHOWN) != 0 { w.set_shown(k.e, k.want.shown) }
+    if (mask & MESH) != 0 { w.set_mesh(k.e, k.want.mesh) }
+    if (mask & MATERIAL) != 0 { w.set_material(k.e, k.want.material) }
+}
+
+/// Finds out what the code does with values that were changed under it.
+fn settle(mut w: bxr.World, mut k: Kept, watched: u32) {
+    let back: u32 = 0
+    let on: u32 = 0
+    if (watched & POS) != 0 {
+        let now = w.pos(k.e)
+        if now != k.want.pos {
+            if now.distance_sq(k.base.pos) < now.distance_sq(k.want.pos) { back = back | POS } else { on = on | POS }
+        }
+    }
+    if (watched & ROT) != 0 {
+        let now = w.rot(k.e)
+        if now != k.want.rot {
+            if now.dot(k.base.rot).abs() > now.dot(k.want.rot).abs() { back = back | ROT } else { on = on | ROT }
+        }
+    }
+    if (watched & SCALE) != 0 {
+        let now = w.scale(k.e)
+        if now != k.want.scale {
+            if now.distance_sq(k.base.scale) < now.distance_sq(k.want.scale) { back = back | SCALE } else { on = on | SCALE }
+        }
+    }
+    // A colour, a material or a mesh is chosen, not nudged, so the choice always stands.
+    if (watched & COLOR) != 0 && w.color(k.e) != k.want.color { back = back | COLOR }
+    if (watched & PARAM) != 0 && w.param(k.e) != k.want.param { back = back | PARAM }
+    if (watched & SHOWN) != 0 && w.shown(k.e) != k.want.shown { back = back | SHOWN }
+    if (watched & MESH) != 0 && w.mesh_of(k.e) != k.want.mesh { back = back | MESH }
+    if (watched & MATERIAL) != 0 && w.material_of(k.e) != k.want.material { back = back | MATERIAL }
+    k.freed = k.freed | on
+    if back == 0 { return }
+    k.lifted = k.lifted | back
+    learn(w, mut k, back)
+    raise(mut w, k, back)
+}
+
+/// A thing was made again under a new handle.
+fn Live.renew(mut l: Live, old: bxr.Entity, now: bxr.Entity) {
+    for k in mut l.kept {
+        if k.e == old { k.e = now }
+        if k.base.parent == .Some(old) { k.base.parent = .Some(now) }
+        if k.want.parent == .Some(old) { k.want.parent = .Some(now) }
+    }
+    for s in mut l.starts { if s.e == old { s.e = now } }
+    for e in mut l.known.e { if e == old { e = now } }
+}
+
+// ── Putting everything back ────────────────────────────────────────────────────────────────────
+
+/// `reset`, which is one step of undo like any other edit. With "entity", only that thing.
+fn Live.reset(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    only(v, "reset", ["entity", "entities"])?
+    let some: Vec<bxr.Entity> = []
+    let all = v.get_view("entity") is .None && v.get_view("entities") is .None
+    if !all { some = l.targets(w, v)? }
+    let n: u64 = 0
+    for i in 0..l.kept.len() {
+        let e = l.kept[i].e
+        if !w.alive(e) || (!all && !some.contains(e)) { continue }
+        let before = look(w, e)
+        let after = before.clone()
+        put(mut after, l.kept[i].base, l.kept[i].mask)
+        if after.parent is .Some(p) { if !w.alive(p) { after.parent = .None } }
+        dress(mut w, e, before, after)
+        step.changes.push(Change.Edited { e, before, after })
+        n += 1
+    }
+    let k = l.patches.len()
+    while k > 0 {
+        k -= 1
+        let p = l.patches[k].e
+        if !w.alive(p) || (!all && !some.contains(p) && !some.contains(l.patches[k].on)) { continue }
+        step.changes.push(Change.Removed { e: p, look: look(w, p) })
+        w.despawn(p)
+        n += 1
+    }
+    l.mend(mut w)
+    // The last made first, so that what hangs on something goes before it.
+    let i = l.owned.len()
+    while i > 0 {
+        i -= 1
+        let e = l.owned[i]
+        if !w.alive(e) || (!all && !some.contains(e)) { continue }
+        step.changes.push(Change.Removed { e, look: look(w, e) })
+        w.despawn(e)
+        n += 1
+    }
+    if all {
+        for c in l.changed {
+            let before = w.material_at(c.id)
+            let after = put_fields(l.materials[c.id.raw.to_u64()], before, c.mask)
+            w.update_material(c.id, after)
+            step.changes.push(Change.Material { id: c.id, before, after })
+            n += 1
+        }
+        if l.sky_kept.mask != 0 {
+            let before = w.env
+            w.env = env_with(before, l.sky_kept.base, l.sky_kept.mask)
+            step.changes.push(Change.Env { before, after: w.env })
+            n += 1
+        }
+        l.asleep.clear()
+        l.asleep_paint.clear()
+        l.moved()
+    }
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.field_u64("put_back", n)
+    if n == 0 { o.field_str("note", if all { "Nothing here had been changed." } else { "That hadn't been changed." }) }
+    o.end_object()
+    o.finish()
+}

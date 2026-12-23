@@ -1,19 +1,22 @@
 // The per-view uniform block, and the one place where the contract's OpenGL depth becomes reverse-Z.
 import * as abi from '../abi.js';
 
-/** Floats between two views in the uniform buffer: 256 bytes, WebGPU's default offset alignment. */
-export const VIEW_FLOATS = 64;
+/** Floats between two views in the uniform buffer: a multiple of 256 bytes, WebGPU's default alignment. */
+export const VIEW_FLOATS = 192;
+/** Bytes of it that the shader reads. */
+export const VIEW_BYTES = 132 * 4;
 
 const LIGHT_FLOATS = 28;
 const LIGHT = 20;
 const RAY = LIGHT + LIGHT_FLOATS;
+const LAMP = RAY + 12;
 
 /**
  * Writes the environment at float `at` of `out`, in the layout of `View` in shaders.js. `blend` is
  * one of `BLEND_*`. Where the room shows, distance fades things into it: there is no sky for them to
  * take on.
  */
-export function writeLight(out, at, env, blend) {
+export function writeLight(out, at, env, blend, time) {
   const o = at + LIGHT;
   const start = env[abi.ENV_FOG_START];
   const length = env[abi.ENV_FOG_END] - start;
@@ -34,6 +37,16 @@ export function writeLight(out, at, env, blend) {
   out[o + 7] = start;
   out[o + 15] = blend === abi.BLEND_OPAQUE ? 0 : 1;
   out[o + 11] = start > 0 && length > 0 ? 1 / Math.max(length, 1e-3) : 0;
+  const l = at + LAMP;
+  const reach = env[abi.ENV_LAMP_REACH];
+  for (let i = 0; i < 3; i++) {
+    out[l + i] = env[abi.ENV_LAMP + i];
+    out[l + 4 + i] = reach > 0 ? env[abi.ENV_LAMP_COLOR + i] : 0;
+  }
+  // Off, the lamp reaches a hundredth of a millimetre.
+  out[l + 3] = reach > 0 ? 1 / (reach * reach) : 1e10;
+  out[l + 7] = time;
+  for (let i = 0; i < abi.MAX_ROOMS * abi.ROOM_STRIDE; i++) out[l + 8 + i] = env[abi.ENV_ROOMS + i];
 }
 
 /**

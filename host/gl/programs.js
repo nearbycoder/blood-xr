@@ -60,6 +60,11 @@ export class Programs {
         const index = gl.getUniformBlockIndex(program, name);
         if (index !== gl.INVALID_INDEX) gl.uniformBlockBinding(program, index, binding);
       }
+      const noise = gl.getUniformLocation(program, 'u_noise');
+      if (noise) {
+        gl.useProgram(program);
+        gl.uniform1i(noise, 1);
+      }
       entry.ready = program;
     } else if (!gl.isContextLost()) {
       const log = [vertex, fragment].map((s) => gl.getShaderInfoLog(s)).concat(gl.getProgramInfoLog(program));

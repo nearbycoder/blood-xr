@@ -225,7 +225,7 @@ export class Companion {
     const chat = state.talking ? [...this.#log, { who: YOU, text: `You: ${this.#heard || '…'}` }] : this.#log;
     const mute = !this.#live.voice?.supported;
     const next = {
-      name, model: state.agent.model ?? '', status, about, chat, change: state.change || 'Nothing has been changed yet.',
+      name, model: state.agent.model ?? '', voice: this.#voiceName(state), status, about, chat, change: state.change || 'Nothing has been changed yet.',
       phase: PHASES[state.phase], speech: !mute, button: mute ? 'No speech here' : state.talking ? 'Listening' : 'Hold to talk',
       undo: state.canUndo, redo: state.canRedo, stop: state.agent.working, switch: state.agents.length > 1,
       ask: state.ask && { title: state.ask.title ?? `${name} asks for permission`, text: state.ask.text },
@@ -272,6 +272,7 @@ export class Companion {
       case 'opened': if (live.mute && !live.state.ask) this.#commands(); break;
       case 'commands': this.#page = 0; this.#commands(); break;
       case 'switch': this.#agents(); break;
+      case 'voice': this.#voices(); break;
       case 'model': this.#page = 0; this.#models(); break;
       case 'chose': this.#choices[n]?.(); break;
       default:
@@ -290,6 +291,33 @@ export class Companion {
       this.#live.choose(a.id);
       this.panel.tell({ list: null });
     }, { chosen: a.id === agent.id }]));
+  }
+
+  /** What the button for the voice says. */
+  #voiceName({ voices, voice, muted }) {
+    if (!this.#live.voice?.canSpeak) return '';
+    return muted ? 'Off' : voices.find((v) => v.id === voice)?.name ?? 'Built in';
+  }
+
+  /** Each press is heard at once, and the list stays, so that voices can be compared. */
+  #voices() {
+    const live = this.#live;
+    const { voices, voice, speed, muted } = live.state;
+    const again = (change) => () => { change(); this.#voices(); };
+    const paces = [1, 1.25, 1.5, 0.8];
+    const say = { 1: 'Its own pace', 1.25: 'Faster', 1.5: 'Much faster', 0.8: 'Slower' };
+    this.#list('Voice', muted ? 'Answers are only shown.' : voices.length ? 'Press one to hear it.' : "This computer's own voice.", [
+      ...voices.slice(0, ROOM - 2).map((v) => [v.name, again(() => {
+        live.setVoice(v.id);
+        if (muted) live.muted = false;
+        live.sampleVoice(v.id);
+      }), { about: v.about, chosen: v.id === voice }]),
+      ...(voices.length ? [[say[speed] ?? say[1], again(() => {
+        live.setSpeed(paces[(paces.indexOf(speed) + 1) % paces.length]);
+        if (!muted) live.sampleVoice(voice);
+      })]] : []),
+      [muted ? 'Read answers aloud' : "Don't speak", again(() => { live.muted = !muted; })],
+    ]);
   }
 
   /** The models the agent has, newest first, and how hard it thinks. */

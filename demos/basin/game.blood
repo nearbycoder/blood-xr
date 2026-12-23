@@ -1,0 +1,460 @@
+/// A stone basin of thick dark liquid. Plunge your hands in, scoop it up, pour it from vessel to
+/// vessel, and hold a hand under the stream.
+///
+/// Everything is worked out in the basin's own space, whose origin is the middle of the pool's floor.
+/// `stage` says where that is in the world.
+namespace basin
+
+pub const WANTS: u32 = bxr.abi.WANT_VR | bxr.abi.WANT_AR | bxr.abi.WANT_HANDS | bxr.abi.WANT_PLANES
+
+/// Particles poured in at the start, and the most there can be.
+const FILL: u64 = 4000
+const ROOM_FOR: u64 = 4300
+/// Vertices that the liquid's skin may have.
+const SKIN_ROOM: u64 = 12000
+/// The stream, at a flow of 1: particles a second, and metres a second at the lip. With fewer it
+/// breaks where it falls fastest.
+const STREAM: f32 = 380.0
+const STREAM_SPEED: f32 = 0.55
+
+/// Sounds, in the order they are loaded.
+const RUN: u32 = 64
+const PLUNGE: u32 = 65
+const DRIP: u32 = 66
+const BEAT: u32 = 67
+const TOLL: u32 = 68
+
+pub struct Game {
+    pub fluid: bxr.fluid.Fluid
+    pub skin: bxr.fluid.Skin
+    pub ripples: bxr.fluid.Ripples
+    pub tracker: bxr.input.Tracker
+    pub hands: [Hand; 2]
+    pub cursor: Cursor
+    pub vessels: [Vessel; 3]
+    pub floats: [Float; 3]
+    pub heart: Heart
+    pub stage: bxr.input.Pose
+    pub on_table: bool = false
+    /// How strongly the font runs. 1 is the usual flow.
+    pub flow: f32 = 1.0
+
+    look: Look
+    candles: Candles
+    drops: Drops
+    /// What stands with the basin, what only the room has, and what holds the basin up.
+    fixed: Vec<bxr.Entity>
+    room: Vec<bxr.Entity>
+    foot: bxr.Entity
+    plinth: bxr.Entity
+    liquid: bxr.Entity
+    pool: bxr.MeshId
+
+    /// Particles the font keeps it at.
+    fill: u64
+    time: f32 = 0.0
+    mode: u32 = 0
+    blend: u32 = 0
+    /// Frames since the mode changed. A headset takes a few to find its place.
+    since: u32 = 0
+    /// Someone put the basin where it is.
+    placed: bool = false
+    owed: f32 = 0.0
+    poured: u32 = 0
+    running: f32 = 9.0
+    splash: f32 = 9.0
+    toll: f32 = 9.0
+    /// Where new code finds the basin that the old code had placed.
+    resume: Option<Spot> = .None
+    /// How often the bell was rung.
+    pub rings: u32 = 0
+    pressed: [f32; 2] = [0.0; 2]
+}
+
+fn fract(v: f32) -> f32 { v - v.floor() }
+
+pub fn setup(mut w: bxr.World) -> Game { build(mut w, FILL) }
+
+/// The basin with `most` particles in its pool.
+fn build(mut w: bxr.World, most: u64) -> Game {
+    let stone = Stone.new(mut w)
+    let look = Look.new(mut w)
+    for name in ["run", "plunge", "drip", "beat", "bell"] { let _ = w.load_sound("../../demos/basin/$name.mp3") }
+    let candles = Candles.new(mut w)
+    let at = FIRST.pos
+    let fixed: Vec<bxr.Entity> = []
+    for m in [stone.basin, stone.arch, stone.font] { fixed.push(w.spawn(m, look.stone, at)) }
+    fixed.push(w.spawn(stone.pane, look.pane, at))
+    let top = w.mesh(font_pool())
+    fixed.push(w.spawn(top, look.liquid, at))
+    let names = ["basin", "arch", "font", "glowing pane", "liquid in the font"]
+    for i in 0..fixed.len() { w.set_name(fixed[i], names[i]) }
+    let room: Vec<bxr.Entity> = []
+    for m in [stone.wall, stone.floor, stone.dome] { room.push(w.spawn(m, look.room, at)) }
+    let foot = w.spawn(stone.foot, look.stone, at)
+    let plinth = w.spawn(stone.plinth, look.stone, at)
+
+    let spec = bxr.fluid.Spec {}
+    let fluid = bxr.fluid.Fluid.new(spec, ROOM_FOR)
+    fluid.shells.push(bxr.fluid.Shell.new(basin_outline(), 0.0, false))
+    let skin = bxr.fluid.Skin.new(spec, SKIN_ROOM)
+    skin.set_stone(fluid.shells)
+    for i in 0..HAND_STICKS { let far = v3(5.0 + i.to_f32(), -9.0, 0.0); fluid.capsules.push(bxr.fluid.Capsule.new(far, far, 0.008)) }
+    let ripples = bxr.fluid.Ripples.new(0.286)
+    ripples.level = fill(mut fluid, most)
+    let vessels = make_vessels(mut w, mut fluid, look)
+    for _ in 0..2u64 { fluid.shells.push(hollow()) }
+    let floats = make_floats(mut w, mut fluid, look)
+    // Let it find its level before anyone looks.
+    for _ in 0..40u64 { fluid.step(0.0138889) }
+
+    let pool = w.stream_mesh(SKIN_ROOM, bxr.fluid.index_room(SKIN_ROOM), 1.0)
+    let liquid = w.spawn(pool, look.liquid, at)
+    w.set_name(liquid, "liquid")
+    let cuff = w.mesh(bxr.geo.lathe([v2(0.0246, -0.004), v2(0.0262, -0.0025), v2(0.0262, 0.0025), v2(0.0246, 0.004), v2(0.020, 0.004), v2(0.020, -0.004), v2(0.0246, -0.004)], 28)
+        .transformed(math.Transform.from_rotation_x(std.f32.HALF_PI)))
+    let hands = [Hand.new(mut w, -1.0, look.china, cuff, look.brass), Hand.new(mut w, 1.0, look.china, cuff, look.brass)]
+    let drops = Drops.new(mut w, look.bead)
+    let g = Game {
+        fluid, skin, ripples, tracker: bxr.input.Tracker.new(), hands, cursor: Cursor.new(), vessels, floats, heart: Heart {}
+        stage: FIRST, look, candles, drops, fixed, room, foot, plinth, liquid, pool, fill: most
+    }
+    g.stand(mut w, Spot { pose: FIRST })
+    g
+}
+
+/// Fills the pool from the bottom up with `most` particles, and returns how high they came.
+priv fn fill(mut f: bxr.fluid.Fluid, most: u64) -> f32 {
+    let s = f.spec.spacing
+    let y: f32 = 0.022 + s * 0.45
+    let left = most
+    let row: u64 = 0
+    while left > 0 && y < 0.3 {
+        for i in 0..40u64 { for k in 0..40u64 {
+            // Not quite in rows, which would stand like bricks.
+            let n = (i * 37 + k * 91 + row * 57).to_f32()
+            let x = (i.to_f32() - 19.5 + (row % 2).to_f32() * 0.5 + fract(n * 0.618034) * 0.25) * s
+            let z = (k.to_f32() - 19.5 + (row % 2).to_f32() * 0.5 + fract(n * 0.414214) * 0.25) * s
+            let p = v3(x, y, z)
+            let (d, _) = f.shells[0].distance(p)
+            if x * x + z * z > 0.09 || d < s * 0.4 || left == 0 { continue }
+            if f.pour(p, math.Vec3.ZERO) { left -= 1 }
+        } }
+        y += s
+        row += 1
+    }
+    y
+}
+
+/// Puts the basin somewhere, with everything that belongs to it.
+pub fn Game.stand(mut g: Game, mut w: bxr.World, to: Spot) {
+    g.stage = to.pose
+    g.on_table = to.on_table
+    let p = to.pose
+    for e in g.fixed { w.set_pos(e, p.pos); w.set_rot(e, p.rot) }
+    w.set_pos(g.liquid, p.pos)
+    w.set_rot(g.liquid, p.rot)
+    let level = v3(p.pos.x, STANDS, p.pos.z)
+    for e in g.room { w.set_pos(e, level); w.set_rot(e, p.rot); w.set_shown(e, g.mode != bxr.abi.MODE_AR) }
+    w.set_pos(g.foot, p.point(v3(0.0, UNDERSIDE, 0.0)))
+    w.set_rot(g.foot, p.rot)
+    w.set_scale(g.foot, v3(1.0, std.f32.max((p.pos.y + UNDERSIDE) / 0.65, 0.05), 1.0))
+    w.set_shown(g.foot, !to.on_table)
+    w.set_pos(g.plinth, p.point(v3(0.0, PLINTH_TOP, 0.0)))
+    w.set_rot(g.plinth, p.rot)
+    let tall = if to.on_table { PLINTH_TOP - UNDERSIDE } else { p.pos.y + PLINTH_TOP }
+    w.set_scale(g.plinth, v3(1.0, tall / 0.86, 1.0))
+    g.look.suit(mut w, g.blend == bxr.abi.BLEND_ADDITIVE)
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.tracker.update(f)
+    let hands = bxr.interact.actors(g.tracker, f)
+    let dt = std.f32.clamp(f.dt, 0.004, 0.0167)
+    g.time += f.dt
+    g.find_place(mut w, f)
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    if flat { g.point(mut w, f, hands[1], dt) } else { g.reach(mut w, f, hands, dt) }
+
+    g.pour_font(mut w, dt)
+    for i in 0..FLOATS {
+        let b = g.floats[i]
+        let want: Option<math.Vec3> = if b.hand < 2 { .Some(g.grab_point(b.hand, hands, flat, f).point(b.grip)) } else { .None }
+        b.step(mut g.fluid, HAND_STICKS, want, dt)
+        g.floats[i] = b
+    }
+    part_balls(mut g.floats)
+    // Liquid this thick creeps to a stop before it is level.
+    if g.ripples.lean.length() > 0.035 { g.fluid.rouse(math.Vec3.ZERO, 0.4) }
+    g.heart.update(mut w, mut g.fluid, mut g.ripples, g.stage, dt)
+    g.drops.soak(mut g.fluid)
+    g.fluid.step(dt)
+    g.ripples.step(dt)
+    g.hear(mut w, dt)
+    g.show(mut w)
+}
+
+/// Stands the basin in front of someone who has just put a headset on, and back when they leave.
+priv fn Game.find_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if f.mode != g.mode || f.blend != g.blend {
+        g.mode = f.mode
+        g.blend = f.blend
+        g.since = 0
+        g.placed = false
+        g.stand(mut w, Spot { pose: FIRST })
+    }
+    if g.since < 100000 { g.since += 1 }
+    if f.mode == bxr.abi.MODE_FLAT { return }
+    if g.since == 5 {
+        g.stand(mut w, g.resume ?? before(f.head))
+        g.placed = g.resume.is_some()
+        g.resume = .None
+    }
+    // Planes can take a while to arrive.
+    if f.mode == bxr.abi.MODE_AR && !g.placed && !g.on_table && g.since > 5 && f.plane_count > 0 {
+        if table(f) is .Some(t) { g.stand(mut w, t) }
+    }
+    if g.tracker.left().menu.down || g.tracker.right().menu.down {
+        g.placed = true
+        g.stand(mut w, before(f.head))
+    }
+}
+
+/// Where a hand holds things, in the basin's space.
+priv fn Game.grab_point(g: Game, hand: u64, hands: [bxr.interact.Actor; 2], flat: bool, f: bxr.input.Frame) -> bxr.input.Pose {
+    if flat { return dragged(g.stage.relative(sight(f)), g.ripples.level) }
+    g.stage.relative(bxr.input.Pose { pos: hands[hand].pinch, rot: hands[hand].grip.rot })
+}
+
+/// A headset: two hands, and whatever they hold.
+priv fn Game.reach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2], dt: f32) {
+    let wants: [Option<bxr.input.Pose>; 3] = [.None, .None, .None]
+    for i in 0..2u64 {
+        let a = hands[i]
+        let grab = g.stage.relative(bxr.input.Pose { pos: a.pinch, rot: a.grip.rot })
+        g.hands[i].shown = a.active
+        if a.grab.down || a.select.down { g.take(mut w, i, grab) }
+        let holding = false
+        for k in 0..VESSELS {
+            if g.vessels[k].hand != i { continue }
+            if !a.grab.held && !a.select.held { g.let_go(k); continue }
+            holding = true
+            wants[k] = .Some(grab.compose(g.vessels[k].grip))
+        }
+        for k in 0..FLOATS { if g.floats[k].hand == i && !a.grab.held && !a.select.held { g.floats[k].hand = 2 } }
+        if a.active {
+            let b = if f.has_joints(i) { tracked(f, i) } else { from_controller(a, bxr.input.side(i), holding) }
+            for j in 0..JOINTS { b.at[j] = g.stage.relative(b.at[j]) }
+            g.hands[i].bones = b
+        }
+        g.touch(mut w, i, dt)
+    }
+    g.carry(wants, dt)
+}
+
+/// A page: one hand that follows the cursor.
+priv fn Game.point(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.Actor, dt: f32) {
+    let ray = g.stage.relative(sight(f))
+    let over = g.looked_at(ray)
+    if a.grab.down {
+        if over is .Some(k) {
+            g.cursor.drags = true
+            g.cursor.moved = 0.0
+            if k < VESSELS { g.vessels[k].hand = 1 } else { g.floats[k - VESSELS].hand = 1; g.floats[k - VESSELS].grip = math.Vec3.ZERO }
+            w.sound(bxr.abi.SND_GRAB, g.stage.point(if k < VESSELS { g.vessels[k].pos } else { g.floats[k - VESSELS].pos }), 0.2, 0.8)
+        }
+    }
+    if g.cursor.drags { g.cursor.moved += f.desktop.cursor.sub(g.cursor.last).length() }
+    if g.cursor.drags && !a.grab.held {
+        g.cursor.drags = false
+        for k in 0..VESSELS { if g.vessels[k].hand == 1 { g.let_go(k); if k == BELL && g.cursor.moved < 0.02 { g.ring(mut w, 0.9) } } }
+        for k in 0..FLOATS { g.floats[k].hand = 2 }
+    }
+    for k in 0..VESSELS { g.vessels[k].lit = if over == .Some(k) || g.vessels[k].hand < 2 { 1.0 } else { 0.0 } }
+    let drags = g.cursor.drags
+    g.cursor.step(f, g.stage, a, g.ripples.level, drags, dt)
+    // The hand shows once the cursor has moved, and leaves when it rests.
+    g.hands[0].shown = false
+    g.hands[1].shown = !drags && g.cursor.rests < 7.0 && g.time > 0.3
+    if g.hands[1].shown { g.hands[1].bones = made_up(g.cursor.palm, 1.0, g.cursor.hold) } else { g.cursor.seen = false }
+    g.touch(mut w, 1, dt)
+    feel(mut g.hands[0], mut g.fluid, 0, g.ripples.level, dt)
+    let wants: [Option<bxr.input.Pose>; 3] = [.None, .None, .None]
+    // A short press is a tap. Only a drag lifts.
+    if drags && g.cursor.moved > 0.02 { for k in 0..VESSELS { if g.vessels[k].hand == 1 { wants[k] = .Some(dragged(ray, g.ripples.level)) } } }
+    if drags && g.cursor.moved <= 0.02 { for k in 0..VESSELS { if g.vessels[k].hand == 1 { wants[k] = .Some(bxr.input.Pose { pos: g.vessels[k].pos, rot: g.vessels[k].rot }) } } }
+    g.carry(wants, dt)
+}
+
+/// The vessel or, after the vessels, the ball that a sight line passes through first.
+priv fn Game.looked_at(g: Game, ray: bxr.input.Pose) -> Option<u64> {
+    let d = ray.forward()
+    let best: Option<u64> = .None
+    let least: f32 = 9.0
+    for k in 0..VESSELS + FLOATS {
+        let mid = if k < VESSELS { g.vessels[k].middle() } else { g.floats[k - VESSELS].pos }
+        let r = if k < VESSELS { 0.056 } else { g.floats[k - VESSELS].radius + 0.006 }
+        let to = mid.sub(ray.pos)
+        let t = to.dot(d)
+        if t < 0.0 || t > least || to.sub(d.scale(t)).length() > r { continue }
+        least = t
+        best = .Some(k)
+    }
+    best
+}
+
+/// Takes the nearest thing in reach.
+priv fn Game.take(mut g: Game, mut w: bxr.World, hand: u64, grab: bxr.input.Pose) {
+    let best: Option<u64> = .None
+    let least = TAKE
+    for k in 0..VESSELS {
+        if g.vessels[k].hand == hand { return }
+        let d = g.vessels[k].middle().distance(grab.pos) - 0.035
+        if d < least { least = d; best = .Some(k) }
+    }
+    for k in 0..FLOATS {
+        if g.floats[k].hand == hand { return }
+        let d = g.floats[k].pos.distance(grab.pos)
+        if d < least * 0.6 { least = d; best = .Some(VESSELS + k) }
+    }
+    let .Some(k) = best else { return }
+    if k < VESSELS {
+        g.vessels[k].hand = hand
+        g.vessels[k].grip = grab.relative(bxr.input.Pose { pos: g.vessels[k].pos, rot: g.vessels[k].rot })
+    } else {
+        g.floats[k - VESSELS].hand = hand
+        g.floats[k - VESSELS].grip = grab.relative(bxr.input.Pose { pos: g.floats[k - VESSELS].pos, rot: math.Quat.IDENTITY }).pos
+    }
+    w.haptic(hand.to_u32(), 0.35, 18.0)
+    w.sound(bxr.abi.SND_GRAB, g.stage.point(grab.pos), 0.2, 0.8)
+}
+
+priv fn Game.let_go(mut g: Game, k: u64) {
+    g.vessels[k].hand = 2
+    g.vessels[k].turn = free_turn(g.vessels, k, g.vessels[k].pos)
+}
+
+priv fn Game.carry(mut g: Game, wants: [Option<bxr.input.Pose>; 3], dt: f32) {
+    for k in 0..VESSELS {
+        let v = g.vessels[k]
+        v.step(mut g.fluid, wants[k], dt)
+        g.vessels[k] = v
+        if v.hand < 2 { g.heart.quiet = 0.0 }
+    }
+}
+
+/// What a hand does to the liquid this frame, and what it hears and feels of it.
+priv fn Game.touch(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
+    let level = g.ripples.level
+    feel(mut g.hands[i], mut g.fluid, i, level, dt)
+    if !g.hands[i].shown { g.pressed[i] = 0.0; return }
+    let sum: f32 = 0.0
+    let deepest: f32 = 0.0
+    for k in 0..STICKS {
+        let c = g.fluid.capsules[i * STICKS + k]
+        let b = c.b
+        if b.x * b.x + b.z * b.z > 0.075 { continue }
+        let go = b.sub(c.was_b).scale(1.0 / dt)
+        let under = level - b.y
+        deepest = std.f32.max(deepest, under)
+        // What crosses the surface makes waves finer than particles can.
+        if under.abs() < 0.022 {
+            g.ripples.press(b.x, b.z, 0.018, std.f32.clamp(go.y * 0.10 + go.length() * 0.012, -0.10, 0.10))
+            sum += go.length()
+        }
+    }
+    let was = g.pressed[i]
+    g.pressed[i] = was + (std.f32.max(deepest, 0.0) - was) * std.f32.min(dt * 12.0, 1.0)
+    if deepest > -0.02 { g.heart.quiet = 0.0 }
+    let at = g.stage.point(g.hands[i].bones.palm())
+    let hard = std.f32.min(sum * 0.12, 1.0)
+    if deepest > 0.012 && was < 0.006 && g.splash > 0.12 {
+        g.splash = 0.0
+        w.sound(PLUNGE, at, 0.25 + hard * 0.55, 1.15 - hard * 0.25)
+        w.haptic(i.to_u32(), 0.25 + hard * 0.5, 40.0)
+    } else if hard > 0.25 && g.splash > 0.22 {
+        g.splash = 0.0
+        w.sound(DRIP, at, 0.12 + hard * 0.3, 0.55 + fract(g.time * 7.31) * 0.4)
+        w.haptic(i.to_u32(), 0.10 + hard * 0.15, 14.0)
+    }
+    // A finger or a knuckle on the bell.
+    let v = g.vessels[BELL]
+    if v.hand == i { return }
+    for k in 0..14u64 {
+        let c = g.fluid.capsules[i * STICKS + k]
+        let speed = c.b.distance(c.was_b) / dt
+        if speed < 0.12 { continue }
+        let l = v.rot.conjugate().mul_vec3(c.b.sub(v.pos))
+        let r = v2(l.x, l.z).length()
+        if l.y > -0.01 && l.y < 0.085 && r < 0.078 && r > 0.040 { g.ring(mut w, std.f32.min(speed, 1.0)) ; return }
+    }
+}
+
+/// Rings the bell. It sounds lower the fuller it is.
+pub fn Game.ring(mut g: Game, mut w: bxr.World, hard: f32) {
+    if g.toll < BELL_GAP { return }
+    g.toll = 0.0
+    g.rings += 1
+    let v = g.vessels[BELL]
+    // Liquid deadens it a little too.
+    w.sound(TOLL, g.stage.point(v.middle()), std.f32.clamp(hard, 0.05, 1.0) * (0.75 - v.fill * 0.25), bell_pitch(v.fill))
+    if v.hand < 2 { w.haptic(v.hand.to_u32(), 0.3 * hard, 60.0) }
+}
+
+/// Runs the font, and takes back from under the stream what it gives.
+priv fn Game.pour_font(mut g: Game, mut w: bxr.World, dt: f32) {
+    let much = g.fluid.count()
+    if much > g.fill { let _ = g.fluid.drain(v3(LIP.x, 0.025, LIP.z + 0.10), 0.07, std.num.min(much - g.fill, 16)) }
+    // One at a time and spread over the lip, or a stream that speeds up would part into rows. Thick
+    // enough there that they aren't crowded, or it bursts into strands, and drawn in to one thread.
+    g.owed = std.f32.min(g.owed + dt * STREAM * g.flow, 12.0)
+    while g.owed > 0.0 {
+        g.owed -= 1.0
+        g.poured = (g.poured + 1) % 100000
+        let n = g.poured.to_f32()
+        let r = std.f32.sqrt(fract(n * 0.754877))
+        let (s, c) = std.f32.sin_cos(fract(n * 0.381966) * 6.2831853)
+        let x = r * c * 0.031
+        let y = r * s * 0.020 + 0.010
+        let _ = g.fluid.pour(LIP.add(v3(x, y - x * x * 4.0, STREAM_SPEED * fract(n * 0.569840) * dt)), v3(x * -5.0, -0.15, STREAM_SPEED))
+    }
+    g.running += dt
+    if g.flow > 0.02 && g.running > 1.42 {
+        g.running = 0.0
+        w.sound(RUN, g.stage.point(v3(0.0, g.ripples.level, LIP.z + 0.10)), 0.55 * std.f32.min(g.flow, 1.4), 0.92 + fract(g.time * 0.37) * 0.14)
+    }
+}
+
+/// Listens to the liquid: what lands in the bell plays it.
+priv fn Game.hear(mut g: Game, mut w: bxr.World, dt: f32) {
+    g.splash += dt
+    g.toll += dt
+    let v = g.vessels[BELL]
+    let hit = g.fluid.shells[v.shell].felt.length()
+    if hit > 0.030 && g.toll > 0.24 && v.hand != 2 || hit > 0.05 && g.toll > 0.24 { g.ring(mut w, std.f32.min(hit * 1.8, 0.35)) }
+}
+
+/// Puts everything where it is now.
+priv fn Game.show(mut g: Game, mut w: bxr.World) {
+    let p = g.stage
+    for k in 0..VESSELS {
+        let v = g.vessels[k]
+        w.set_pos(v.entity, p.point(v.pos))
+        w.set_rot(v.entity, p.rot.mul(v.rot))
+        let bright = if k == BELL { std.f32.max(v.lit * 0.6, std.f32.max(1.0 - g.toll * 1.5, 0.0)) } else { v.lit }
+        let t = 0.78 + 0.22 * bright
+        w.set_color(v.entity, bxr.rgba(t, t, t, 1.0))
+    }
+    for k in 0..FLOATS { w.set_pos(g.floats[k].entity, p.point(g.floats[k].pos)) }
+    // The pane swells with each beat, as if the light were on the other side of a skin.
+    let warm = 0.90 + 0.10 * g.heart.glow
+    w.set_color(g.fixed[3], bxr.rgba(warm, warm * (0.98 + 0.02 * g.heart.glow), warm, 1.0))
+    for i in 0..2u64 { g.hands[i].draw(mut w, p) }
+    g.candles.update(mut w, bxr.input.Pose { pos: v3(p.pos.x, STANDS, p.pos.z), rot: p.rot }, g.time, g.mode != bxr.abi.MODE_AR)
+    g.drops.update(mut w, g.fluid, p)
+    let pool = g.pool
+    w.write_stream(pool) { mut verts, mut indices =>
+        let e = g.skin.build(g.fluid, mut g.ripples, mut verts, mut indices)
+        (e.vertices, e.indices)
+    }
+}

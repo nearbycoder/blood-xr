@@ -1,0 +1,232 @@
+/// Small waves on a round pool, finer than its particles can make. They are a height for each
+/// square of the pool that follows the wave equation, and the skin adds them where it is level.
+namespace bxr.fluid
+
+/// Squares on a side. A multiple of 4.
+const SIDE: u64 = 96
+
+/// Patches on a side, for telling where the pool is moving.
+const PATCHES: u64 = 24
+/// How far from level the pool may lie and still be drawn level, where it is still and where it moves.
+/// Thick liquid creeps to a stop a little before it is flat.
+const LEVEL_STILL: f32 = 0.022
+const LEVEL_STIRRED: f32 = 0.004
+
+pub struct Ripples {
+    /// Metres from the middle to the wall.
+    radius: f32
+    size: f32
+    /// Metres per second.
+    pub speed: f32 = 0.34
+    /// Part of a wave's height left after a second.
+    pub keep: f32 = 0.22
+    /// How high the pool's surface is. It follows the liquid by itself.
+    pub level: f32 = 0.0
+    /// How much the surface leans, as a slope along X and Z.
+    pub lean: math.Vec2 = math.Vec2.ZERO
+    /// How far from that the waves have faded out.
+    pub fade: f32 = 0.02
+    height: Vec<f32>
+    speed_y: Vec<f32>
+    /// 1 inside the pool.
+    wet: Vec<f32>
+    /// By patch of the pool, how lately something moved there: 1 now, then down to 0.
+    stir: Vec<f32>
+    /// The tallest wave, roughly.
+    pub swell: f32 = 0.0
+}
+
+pub fn Ripples.new(radius: f32) -> Ripples {
+    let size = radius * 2.0 / (SIDE - 6).to_f32()
+    let r = Ripples { radius, size, height: zeros(SIDE * SIDE), speed_y: zeros(SIDE * SIDE), wet: zeros(SIDE * SIDE), stir: zeros(PATCHES * PATCHES) }
+    for z in 1..SIDE - 1 { for x in 1..SIDE - 1 {
+        let px = r.place(x)
+        let pz = r.place(z)
+        if px * px + pz * pz < radius * radius { r.wet[z * SIDE + x] = 1.0 }
+    } }
+    r
+}
+
+priv fn Ripples.place(r: Ripples, i: u64) -> f32 { (i.to_f32() - (SIDE - 1).to_f32() * 0.5) * r.size }
+
+/// Pushes the surface: `speed` is metres per second, up or down, over a soft disc.
+pub fn Ripples.press(mut r: Ripples, x: f32, z: f32, wide: f32, speed: f32) {
+    let w = std.f32.max(wide, r.size * 1.5)
+    let lo = clamp_side((x - w) / r.size)
+    let hi = clamp_side((x + w) / r.size)
+    for k in clamp_side((z - w) / r.size)..=clamp_side((z + w) / r.size) { for i in lo..=hi {
+        let dx = r.place(i) - x
+        let dz = r.place(k) - z
+        let d = (dx * dx + dz * dz) / (w * w)
+        if d >= 1.0 { continue }
+        let at = k * SIDE + i
+        r.speed_y[at] = r.speed_y[at] + speed * (1.0 - d) * (1.0 - d) * r.wet[at]
+    } }
+}
+
+/// A ring that sets out from the middle: one beat.
+pub fn Ripples.ring(mut r: Ripples, x: f32, z: f32, inner: f32, outer: f32, speed: f32) {
+    let mid = (inner + outer) * 0.5
+    let half = (outer - inner) * 0.5
+    for k in 1..SIDE - 1 { for i in 1..SIDE - 1 {
+        let dx = r.place(i) - x
+        let dz = r.place(k) - z
+        let d = (std.f32.sqrt(dx * dx + dz * dz) - mid) / half
+        if d * d >= 1.0 { continue }
+        let at = k * SIDE + i
+        r.speed_y[at] = r.speed_y[at] + speed * (1.0 - d * d) * (1.0 - d * d) * r.wet[at]
+    } }
+}
+
+priv fn clamp_side(v: f32) -> u64 {
+    std.f32.clamp(v + (SIDE - 1).to_f32() * 0.5, 1.0, (SIDE - 2).to_f32()).to_u64()
+}
+
+/// Moves the waves on by `dt` seconds.
+@overflow(wrap)
+pub fn Ripples.step(mut r: Ripples, dt: f32) {
+    // Past this a wave would cross a square in one step and grow.
+    let c = std.f32.min(r.speed * dt / r.size, 0.6)
+    let k = all(c * c / dt)
+    let one = all(1.0)
+    let keep = all(std.f32.pow(r.keep, dt))
+    let step = all(dt)
+    for z in 1..SIDE - 1 {
+        let x: u64 = 0
+        let row = z * SIDE
+        while x < SIDE {
+            let a = row + x
+            x += 4
+            let h = at4(r.height, a)
+            let wet = at4(r.wet, a)
+            // The wall gives back what comes to it: a dry neighbour stands as high as the square itself.
+            let left = at4(r.wet, a - 1) * (at4(r.height, a - 1) - h)
+            let right = at4(r.wet, a + 1) * (at4(r.height, a + 1) - h)
+            let back = at4(r.wet, a - SIDE) * (at4(r.height, a - SIDE) - h)
+            let front = at4(r.wet, a + SIDE) * (at4(r.height, a + SIDE) - h)
+            ((at4(r.speed_y, a) + (left + right + back + front) * k) * keep * wet * one).store_slice(mut r.speed_y, a)
+        }
+    }
+    // Movement spreads to the patches around it and fades in half a second.
+    let fade = 1.0 - std.f32.min(dt * 5.0, 0.5)
+    for i in PATCHES + 1..PATCHES * PATCHES - PATCHES - 1 {
+        let s = r.stir
+        let round = (s[i - 1] + s[i + 1] + s[i - PATCHES] + s[i + PATCHES]) * 0.25
+        r.stir[i] = (s[i] * 0.8 + round * 0.2) * fade
+    }
+    let most = all(0.0)
+    let a: u64 = 0
+    let settle = all(1.0 - dt * 0.6)
+    while a < SIDE * SIDE {
+        let h = (at4(r.height, a) + at4(r.speed_y, a) * step) * settle
+        h.store_slice(mut r.height, a)
+        most = more4(most, h.abs())
+        a += 4
+    }
+    r.swell = most.reduce_max()
+}
+
+/// Notes that the pool moves at a place.
+@inline(always)
+@overflow(wrap)
+fn Ripples.stirred(mut r: Ripples, x: f32, y: f32, z: f32, much: f32) {
+    if (y - r.level).abs() > 0.06 { return }
+    let k = (PATCHES - 2).to_f32() / (2.0 * r.radius)
+    let half = PATCHES.to_f32() * 0.5
+    let i = x * k + half
+    let j = z * k + half
+    if i < 0.0 || j < 0.0 || i >= half * 2.0 || j >= half * 2.0 { return }
+    let at = j.to_u64() * PATCHES + i.to_u64()
+    if much > r.stir[at] { r.stir[at] = if much < 1.0 { much } else { 1.0 } }
+}
+
+/// How lately the pool moved near a place, blended between patches.
+@inline(always)
+@overflow(wrap)
+priv fn Ripples.stir_at(r: Ripples, x: f32, z: f32) -> f32 {
+    let k = (PATCHES - 2).to_f32() / (2.0 * r.radius)
+    let half = PATCHES.to_f32() * 0.5
+    let most = PATCHES.to_f32() - 1.001
+    let i = std.f32.clamp(x * k + half - 0.5, 0.0, most)
+    let j = std.f32.clamp(z * k + half - 0.5, 0.0, most)
+    let a = j.to_u64() * PATCHES + i.to_u64()
+    let u = i - i.floor()
+    let v = j - j.floor()
+    let s = r.stir
+    let near = s[a] + (s[a + 1] - s[a]) * u
+    near + (s[a + PATCHES] + (s[a + PATCHES + 1] - s[a + PATCHES]) * u - near) * v
+}
+
+/// Looks for the pool's surface: the average height of what is level, near where it last was.
+@overflow(wrap)
+fn Ripples.find_level(
+    mut r: Ripples, nx: [f32], ny: [f32], nz: [f32], px: [f32], py: [f32], pz: [f32], lo: math.Vec3, size: f32, count: u64,
+) {
+    let most = r.radius * r.radius * 0.7
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    let sx: f32 = 0.0
+    let sz: f32 = 0.0
+    let sq: f32 = 0.0
+    let any: f32 = 0.0
+    let flat: f32 = 0.0
+    for i in 0..count {
+        let across = nx[i] * nx[i] + nz[i] * nz[i]
+        if ny[i] <= 0.0 || across > ny[i] * ny[i] * 0.03 { continue }
+        let x = lo.x + px[i] * size
+        let z = lo.z + pz[i] * size
+        let y = lo.y + py[i] * size
+        if x * x + z * z > most { continue }
+        any += y
+        flat += 1.0
+        if (y - r.level).abs() > 0.03 { continue }
+        sum += y
+        n += 1.0
+        sx += x * (y - r.level)
+        sz += z * (y - r.level)
+        sq += x * x + z * z
+    }
+    if n < flat * 0.5 {
+        // Lost it, or never had it: most of what is level lies elsewhere.
+        if flat > 40.0 { r.level = r.level + (any / flat - r.level) * 0.5 }
+        return
+    }
+    if n <= 40.0 { return }
+    r.level = r.level + (sum / n - r.level) * 0.2
+    r.lean = math.Vec2.new(sx, sz).scale(2.0 / sq)
+}
+
+/// Changes a vertex that belongs to the pool's level surface: a height to add in `y`, a lean for its
+/// normal in `x` and `z`, and how much of its own lean to keep in `w`. Particles leave a pool faintly
+/// lumpy and curl it down at the wall, which a mirror shows, so what is nearly level is made level.
+@inline
+@overflow(wrap)
+fn Ripples.at(r: Ripples, x: f32, y: f32, z: f32, up: f32) -> math.Vec4 {
+    let none = math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+    let off = r.level - y
+    let away = off.abs()
+    if up < 0.4 || away > 0.05 { return none }
+    let fx = x / r.size + (SIDE - 1).to_f32() * 0.5
+    let fz = z / r.size + (SIDE - 1).to_f32() * 0.5
+    let most = (SIDE - 3).to_f32()
+    if fx < 1.0 || fz < 1.0 || fx > most || fz > most { return none }
+    let give = LEVEL_STILL + (LEVEL_STIRRED - LEVEL_STILL) * r.stir_at(x, z)
+    let near_level = 1.0 - std.f32.clamp((away - give) / (give + 0.003), 0.0, 1.0)
+    let calm = near_level * near_level * (3.0 - 2.0 * near_level) * std.f32.min((up - 0.4) * 4.0, 1.0)
+    let k = std.f32.max(calm, std.f32.clamp((1.0 - away / r.fade) * 2.0, 0.0, 1.0) * std.f32.clamp((up - 0.5) * 3.0, 0.0, 1.0))
+    let ix = fx.to_u64()
+    let iz = fz.to_u64()
+    let tx = fx - ix.to_f32()
+    let tz = fz - iz.to_f32()
+    let a = iz * SIDE + ix
+    let h = r.height
+    let near = h[a] + (h[a + 1] - h[a]) * tx
+    let far = h[a + SIDE] + (h[a + SIDE + 1] - h[a + SIDE]) * tx
+    // Slopes over two squares either side blend smoothly from one to the next.
+    let west = h[a - 1] + (h[a + SIDE - 1] - h[a - 1]) * tz
+    let east = h[a + 2] + (h[a + SIDE + 2] - h[a + 2]) * tz
+    let north = h[a - SIDE] + (h[a - SIDE + 1] - h[a - SIDE]) * tx
+    let south = h[a + 2 * SIDE] + (h[a + 2 * SIDE + 1] - h[a + 2 * SIDE]) * tx
+    let per = k / (3.0 * r.size)
+    math.Vec4.new((west - east) * per, (near + (far - near) * tz) * k + off * calm, (north - south) * per, 1.0 - calm)
+}

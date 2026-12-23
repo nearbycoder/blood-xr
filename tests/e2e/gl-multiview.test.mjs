@@ -162,7 +162,7 @@ test('scale and samples change mid-session, once the browser switches layers', a
     flat(x, 0);
     return { ...out, draws: renderer.stats.draws, gl: fixture.glErrors(gl) };
   }, SIZE);
-  assert.deepEqual(seen, { early: false, late: true, changed: true, scale: 0.8, foveation: 1, freed: true, draws: 19, gl: [] });
+  assert.deepEqual(seen, { early: false, late: true, changed: true, scale: 0.8, foveation: 1, freed: true, draws: 22, gl: [] });
   assert.deepEqual(errors, []);
 });
 
@@ -225,7 +225,7 @@ test('older browsers: layers that fail, and no layers at all', async (t) => {
   for (const [name, result] of Object.entries(seen)) {
     assert.deepEqual(result.gl, [], name);
     assert.equal(result.multiview, false, name);
-    assert.equal(result.draws, 38, name);
+    assert.equal(result.draws, 44, name);
     assert.ok(result.painted && !result.foveation, name);
   }
   assert.deepEqual(errors, []);

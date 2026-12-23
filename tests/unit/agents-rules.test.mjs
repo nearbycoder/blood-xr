@@ -1,7 +1,7 @@
 // What this project promises about the agent apps it starts: they stay as their makers ship them,
 // keep asking, keep their sign-in to themselves, and are told truthfully who is calling.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { connect as dial } from 'node:net';
 import { join } from 'node:path';
@@ -156,6 +156,9 @@ test('published pages and files hold none of it', (t) => {
     if (!f.endsWith('.js') || f.startsWith('live/')) continue;
     assert.doesNotMatch(readFileSync(join(repo, 'host', f), 'utf8'), /live\/agent|agent_state|agent_request/, f);
   }
+  // The voices' model has a licence of its own, and is downloaded by whoever wants to hear it.
+  const kept = execFileSync('git', ['ls-files'], { cwd: repo, encoding: 'utf8' }).split('\n');
+  assert.deepEqual(kept.filter((f) => /\.(gguf|mtv|mlmodelc|onnx|safetensors)(\W|$)|^dist\/|\.wav$/.test(f)), []);
   const shown = readFileSync(join(repo, 'host/live/agent.js'), 'utf8');
   for (const app of APPS) assert.doesNotMatch(shown, new RegExp(`\\b${app.name}\\b`), `${app.name} is named by the server only`);
 });

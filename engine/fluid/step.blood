@@ -1,0 +1,490 @@
+/// One step of the liquid: sort, find neighbours, push apart, meet the walls, share motion.
+namespace bxr.fluid
+
+@inline(always)
+fn all(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+
+@inline(always)
+fn at4(v: [f32], i: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(v, i) }
+
+/// These skip the NaN rules of `std.simd.f32x4.min` and `max`, which cost a few percent here.
+@inline(always)
+fn less4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+
+@inline(always)
+fn more4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+
+/// Moves the liquid on by `dt` seconds, which is best kept between a 60th and a 120th. Place
+/// `capsules` and `shells` first; afterwards their `felt` says how the liquid pushed back.
+pub fn Fluid.step(mut f: Fluid, dt: f32) {
+    f.steps += 1
+    f.lost = 0
+    for c in mut f.capsules { c.felt = math.Vec3.ZERO }
+    for s in mut f.shells { s.felt = math.Vec3.ZERO; s.twist = math.Vec3.ZERO }
+    f.rouse_movers(dt)
+    f.act.clear()
+    if f.n == 0 { return }
+    f.advance(dt)
+    f.remove_strays()
+    f.sort()
+    f.collect()
+    if f.act.len() == 0 { return }
+    // A little farther than the reach, because the rounds move things after this.
+    let far = f.h + f.spec.spacing * 0.15
+    for k in 0..f.act.len() { let i = f.act[k].to_u64(); f.cell[i] = f.cell_here(i).to_u32() }
+    neighbours(f.act, f.cell, f.start, f.nx, f.ny, f.nz, far, f.qx, f.qy, f.qz, mut f.list, mut f.ends)
+    let most = f.spec.spacing * 0.3
+    let rounds = if f.act.len() > f.spec.busy.to_u64() && f.spec.rounds > 2 { f.spec.rounds - 1 } else { f.spec.rounds }
+    for r in 0..rounds {
+        crowd(f.act, f.ends, f.list, f.h, f.rest, f.spec.cohesion, f.qx, f.qy, f.qz, mut f.full, mut f.push)
+        part(
+            f.act, f.ends, f.list, f.h, f.h * f.rest / 3.0, most, f.qx, f.qy, f.qz, f.push,
+            mut f.dx, mut f.dy, mut f.dz,
+        )
+        shift(f.act, f.dx, mut f.qx)
+        shift(f.act, f.dy, mut f.qy)
+        shift(f.act, f.dz, mut f.qz)
+        f.walls(dt, r + 1 == rounds)
+    }
+    f.settle(dt)
+}
+
+/// Where every awake particle would go by itself.
+@overflow(wrap)
+priv fn Fluid.advance(mut f: Fluid, dt: f32) {
+    let g = f.spec.gravity.scale(dt)
+    let step = all(dt)
+    let top = all(f.spec.max_speed * f.spec.max_speed)
+    let i: u64 = 0
+    while i < f.n {
+        let on = at4(f.awake, i)
+        let u = at4(f.u, i) + all(g.x)
+        let v = at4(f.v, i) + all(g.y)
+        let w = at4(f.w, i) + all(g.z)
+        let s2 = u * u + v * v + w * w + all(TINY)
+        let k = less4((top / s2).sqrt(), all(1.0)) * step
+        (at4(f.x, i) + u * k).store_slice(mut f.qx, i)
+        (at4(f.y, i) + v * k).store_slice(mut f.qy, i)
+        (at4(f.z, i) + w * k).store_slice(mut f.qz, i)
+        i += 4
+    }
+    for i in 0..f.n {
+        if f.still[i] < DOZE { continue }
+        f.qx[i] = f.x[i]
+        f.qy[i] = f.y[i]
+        f.qz[i] = f.z[i]
+    }
+}
+
+/// Takes away what left the box.
+priv fn Fluid.remove_strays(mut f: Fluid) {
+    let lo = f.spec.lo
+    let hi = f.spec.hi
+    let i = f.n
+    while i > 0 {
+        i -= 1
+        let x = f.qx[i]
+        let y = f.qy[i]
+        let z = f.qz[i]
+        // Written so that a NaN is a stray too.
+        if x > lo.x && x < hi.x && y > lo.y && y < hi.y && z > lo.z && z < hi.z { continue }
+        let last = f.n - 1
+        f.qx[i] = f.qx[last]
+        f.qy[i] = f.qy[last]
+        f.qz[i] = f.qz[last]
+        f.qx[last] = FAR
+        f.qy[last] = FAR
+        f.qz[last] = FAR
+        f.take(i)
+        f.lost += 1
+    }
+}
+
+/// The cell a particle is in now.
+@inline(always)
+@overflow(wrap)
+priv fn Fluid.cell_here(f: Fluid, i: u64) -> u64 {
+    let p = math.Vec3.new(f.qx[i], f.qy[i], f.qz[i])
+    let c = f.box_cells(p, p)
+    (c.z0 * f.ny + c.y0) * f.nx + c.x0
+}
+
+// ── Order ──────────────────────────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn Fluid.sort(mut f: Fluid) {
+    let n = f.n
+    let inv = all(1.0 / f.h)
+    let ox = all(f.spec.lo.x)
+    let oy = all(f.spec.lo.y)
+    let oz = all(f.spec.lo.z)
+    let zero = all(0.0)
+    let ex = all((f.nx - 1).to_f32())
+    let ey = all((f.ny - 1).to_f32())
+    let ez = all((f.nz - 1).to_f32())
+    let nx = all(f.nx.to_f32())
+    let ny = all(f.ny.to_f32())
+    let i: u64 = 0
+    while i < n {
+        let cx = less4(more4((at4(f.qx, i) - ox) * inv, zero), ex).to_i32().to_f32()
+        let cy = less4(more4((at4(f.qy, i) - oy) * inv, zero), ey).to_i32().to_f32()
+        let cz = less4(more4((at4(f.qz, i) - oz) * inv, zero), ez).to_i32().to_f32()
+        ((cz * ny + cy) * nx + cx).to_u32().store_slice(mut f.cell, i)
+        i += 4
+    }
+    f.wake_near_heat()
+    std.slice.fill(mut f.start, 0)
+    for i in 0..n {
+        let c = f.cell[i].to_u64()
+        f.start[c] = f.start[c] + 1
+    }
+    let sum: u32 = 0
+    for c in mut f.start {
+        sum += c
+        c = sum
+    }
+    // Filling each cell from its end leaves `start` at the beginnings and keeps the order.
+    let k = n
+    while k > 0 {
+        k -= 1
+        let c = f.cell[k].to_u64()
+        let to = f.start[c] - 1
+        f.start[c] = to
+        f.slot[k] = to
+    }
+    place(mut f.x, mut f.spare, f.slot, n)
+    place(mut f.y, mut f.spare, f.slot, n)
+    place(mut f.z, mut f.spare, f.slot, n)
+    place(mut f.qx, mut f.spare, f.slot, n)
+    place(mut f.qy, mut f.spare, f.slot, n)
+    place(mut f.qz, mut f.spare, f.slot, n)
+    place(mut f.u, mut f.spare, f.slot, n)
+    place(mut f.v, mut f.spare, f.slot, n)
+    place(mut f.w, mut f.spare, f.slot, n)
+    place(mut f.sx, mut f.spare, f.slot, n)
+    place(mut f.sy, mut f.spare, f.slot, n)
+    place(mut f.sz, mut f.spare, f.slot, n)
+    place(mut f.full, mut f.spare, f.slot, n)
+    place(mut f.company, mut f.spare, f.slot, n)
+    place(mut f.push, mut f.spare, f.slot, n)
+    for i in 0..n { f.spare_u[f.slot[i].to_u64()] = f.still[i] }
+    std.mem.swap(mut f.still, mut f.spare_u)
+}
+
+/// Puts one column in its new order. The spare takes on the column's old memory.
+@overflow(wrap)
+priv fn place(mut v: Vec<f32>, mut spare: Vec<f32>, slot: [u32], n: u64) {
+    for i in 0..n { spare[slot[i].to_u64()] = v[i] }
+    for i in n..v.len() { spare[i] = FAR }
+    std.mem.swap(mut v, mut spare)
+}
+
+/// Wakes the particles in and around cells where something moved.
+@overflow(wrap)
+priv fn Fluid.wake_near_heat(mut f: Fluid) {
+    let first = f.hot.len()
+    if first == 0 { return }
+    for k in 0..first {
+        let c = f.hot[k].to_u64()
+        let x = c % f.nx
+        let y = c / f.nx % f.ny
+        let z = c / f.nx / f.ny
+        for oz in std.num.max(z, 1) - 1..std.num.min(z + 2, f.nz) {
+            for oy in std.num.max(y, 1) - 1..std.num.min(y + 2, f.ny) {
+                for ox in std.num.max(x, 1) - 1..std.num.min(x + 2, f.nx) {
+                    f.heat((oz * f.ny + oy) * f.nx + ox)
+                }
+            }
+        }
+    }
+    for i in 0..f.n { if f.is_hot[f.cell[i].to_u64()] != 0 { f.still[i] = std.num.min(f.still[i], DOZE / 2) } }
+    for c in f.hot { f.is_hot[c.to_u64()] = 0 }
+    f.hot.clear()
+}
+
+/// Lists the particles that are awake.
+@overflow(wrap)
+priv fn Fluid.collect(mut f: Fluid) {
+    for i in 0..f.n {
+        if f.still[i] < DOZE {
+            f.act.push(i.to_u32())
+            f.awake[i] = 1.0
+        } else {
+            f.awake[i] = 0.0
+        }
+    }
+}
+
+/// For every awake particle, the aligned groups of four that hold something within reach. Runs of
+/// cells come in memory order, so a group that belongs to two runs is only listed once.
+@inline(never)
+@overflow(wrap)
+priv fn neighbours(
+    act: [u32], cell: [u32], start: [u32], nx: u64, ny: u64, nz: u64, far: f32,
+    qx: [f32], qy: [f32], qz: [f32], mut list: [u32], mut ends: [u32],
+) {
+    let near = all(far * far)
+    let n: u64 = 0
+    let most = list.len - 256
+    ends[0] = 0
+    for k in 0..act.len {
+        let i = act[k].to_u64()
+        let c = cell[i].to_u64()
+        let row = c / nx
+        let ox = c - row * nx
+        let oz = row / ny
+        let oy = row - oz * ny
+        let x = all(qx[i])
+        let y = all(qy[i])
+        let z = all(qz[i])
+        let x0 = if ox == 0 { 0 } else { ox - 1 }
+        let x1 = std.num.min(ox + 2, nx)
+        let next: u64 = 0
+        let cz = if oz == 0 { 0 } else { oz - 1 }
+        while cz < nz && cz <= oz + 1 {
+            let cy = if oy == 0 { 0 } else { oy - 1 }
+            while cy < ny && cy <= oy + 1 {
+                let row = (cz * ny + cy) * nx
+                let from = start[row + x0].to_u64()
+                let to = start[row + x1].to_u64()
+                cy += 1
+                if from == to { continue }
+                let a = from & 0xffff_ffff_ffff_fffc
+                if a < next { a = next }
+                while a < to {
+                    let ex = at4(qx, a) - x
+                    let ey = at4(qy, a) - y
+                    let ez = at4(qz, a) - z
+                    let hit = (ex * ex + ey * ey + ez * ez < near).bitmask()
+                    list[n] = a.to_u32()
+                    n += if hit != 0 { 1 } else { 0 }
+                    a += 4
+                }
+                next = a
+            }
+            cz += 1
+        }
+        if n > most { n = most }
+        ends[k + 1] = n.to_u32()
+    }
+}
+
+// ── Pushing apart ──────────────────────────────────────────────────────────────────────────────
+// With t = 1 - distance / h, a neighbour adds t cubed to a particle's crowding, and moving away
+// from it lowers that by 3 t squared / h. `crowd` measures how far each particle is from the
+// crowding it should have, over how fast moving would mend it; `part` moves them by that much.
+//
+// Distances here are in units of h, squared, and no more than 1. At 1 a weight must be zero and not
+// merely small: the padding after the last particle is so far off that a trace of it is a shove.
+
+/// 1 / sqrt(x) for the squared distances that matter, within 0.6% from 0.08 up. Below that it stays
+/// finite, which is what a push between two particles in the same place needs. A cubic, then one
+/// step of Newton's method: SIMD has no quick square root here.
+@inline(always)
+priv fn per_root(x: simd<f32, 4>) -> simd<f32, 4> {
+    let y = all(4.1902478) + x * (all(-12.163701) + x * (all(16.847794) - x * all(7.9350407)))
+    y * (all(1.5) - all(0.5) * x * y * y)
+}
+
+/// Works out every awake particle's crowding, and how hard it pushes.
+@inline(never)
+@overflow(wrap)
+priv fn crowd(
+    act: [u32], ends: [u32], list: [u32], h: f32, rest: f32, loose: f32,
+    qx: [f32], qy: [f32], qz: [f32], mut full: [f32], mut push: [f32],
+) {
+    let one = all(1.0)
+    let zero = all(0.0)
+    let ih = all(1.0 / h)
+    let per = 1.0 / rest
+    let j: u64 = 0
+    for k in 0..act.len {
+        let i = act[k].to_u64()
+        let x = all(qx[i])
+        let y = all(qy[i])
+        let z = all(qz[i])
+        let rho = zero
+        let gx = zero
+        let gy = zero
+        let gz = zero
+        let g2 = zero
+        let end = ends[k + 1].to_u64()
+        while j < end {
+            let a = list[j].to_u64()
+            j += 1
+            let ex = (x - at4(qx, a)) * ih
+            let ey = (y - at4(qy, a)) * ih
+            let ez = (z - at4(qz, a)) * ih
+            let d2 = less4(ex * ex + ey * ey + ez * ez, one)
+            let ir = per_root(d2)
+            let t = std.simd.f32x4.select(d2 < one, one - d2 * ir, zero)
+            let t2 = t * t
+            rho = rho + t2 * t
+            let g = t2 * ir
+            gx = gx + g * ex
+            gy = gy + g * ey
+            gz = gz + g * ez
+            g2 = g2 + t2 * t2
+        }
+        let filled = rho.reduce_add() * per
+        let over = filled - 1.0
+        if over < 0.0 { over = (if over > -0.5 { over } else { -0.5 }) * loose }
+        let s2 = gx.reduce_add() * gx.reduce_add() + gy.reduce_add() * gy.reduce_add() + gz.reduce_add() * gz.reduce_add()
+        full[i] = filled
+        // A particle counts itself, for 1. Only one that the list had no room for has less.
+        let ease = s2 + g2.reduce_add()
+        push[i] = over / (if ease > 1.0 { ease } else { 1.0 })
+    }
+}
+
+/// Keeps particles from sitting on top of each other where they are drawn together.
+const APART: f32 = 0.05
+
+/// Works out how far each awake particle must move, `far` at most.
+@inline(never)
+@overflow(wrap)
+priv fn part(
+    act: [u32], ends: [u32], list: [u32], h: f32, size: f32, far: f32,
+    qx: [f32], qy: [f32], qz: [f32], push: [f32], mut dx: [f32], mut dy: [f32], mut dz: [f32],
+) {
+    let one = all(1.0)
+    let zero = all(0.0)
+    let ih = all(1.0 / h)
+    let apart = all(APART)
+    let j: u64 = 0
+    for k in 0..act.len {
+        let i = act[k].to_u64()
+        let x = all(qx[i])
+        let y = all(qy[i])
+        let z = all(qz[i])
+        let mine = all(push[i])
+        let mx = zero
+        let my = zero
+        let mz = zero
+        let end = ends[k + 1].to_u64()
+        while j < end {
+            let a = list[j].to_u64()
+            j += 1
+            let ex = (x - at4(qx, a)) * ih
+            let ey = (y - at4(qy, a)) * ih
+            let ez = (z - at4(qz, a)) * ih
+            let d2 = less4(ex * ex + ey * ey + ez * ez, one)
+            let ir = per_root(d2)
+            let t = std.simd.f32x4.select(d2 < one, one - d2 * ir, zero)
+            let t2 = t * t
+            let g = (mine + at4(push, a) + apart * t2 * t2) * t2 * ir
+            mx = mx + g * ex
+            my = my + g * ey
+            mz = mz + g * ez
+        }
+        let x1 = mx.reduce_add() * size
+        let y1 = my.reduce_add() * size
+        let z1 = mz.reduce_add() * size
+        let l2 = x1 * x1 + y1 * y1 + z1 * z1
+        let k1: f32 = if l2 > far * far { far / std.f32.sqrt(l2) } else { 1.0 }
+        dx[i] = x1 * k1
+        dy[i] = y1 * k1
+        dz[i] = z1 * k1
+    }
+}
+
+/// Adds to a column what was worked out for the awake particles.
+@overflow(wrap)
+priv fn shift(act: [u32], by: [f32], mut to: [f32]) {
+    for k in act { let i = k.to_u64(); to[i] = to[i] + by[i] }
+}
+
+// ── Motion ─────────────────────────────────────────────────────────────────────────────────────
+
+/// How far the skin's points lean from where a particle is to the middle of its neighbours.
+const SMOOTH: f32 = 0.8
+
+/// Blends each awake particle's velocity with its neighbours', into `du`, `dv` and `dw`, and finds
+/// the smoothed places that the skin is drawn round.
+@inline(never)
+@overflow(wrap)
+priv fn blend(
+    act: [u32], ends: [u32], list: [u32], h: f32, share: f32,
+    qx: [f32], qy: [f32], qz: [f32], u: [f32], v: [f32], w: [f32],
+    mut du: [f32], mut dv: [f32], mut dw: [f32], mut sx: [f32], mut sy: [f32], mut sz: [f32], mut company: [f32],
+) {
+    let one = all(1.0)
+    let zero = all(0.0)
+    let ih = all(1.0 / h)
+    let j: u64 = 0
+    for k in 0..act.len {
+        let i = act[k].to_u64()
+        let x = all(qx[i])
+        let y = all(qy[i])
+        let z = all(qz[i])
+        let sum = zero
+        let su = zero
+        let sv = zero
+        let sw = zero
+        let px = zero
+        let py = zero
+        let pz = zero
+        let end = ends[k + 1].to_u64()
+        while j < end {
+            let a = list[j].to_u64()
+            j += 1
+            // Offsets, because places themselves would lose precision.
+            let ex = (x - at4(qx, a)) * ih
+            let ey = (y - at4(qy, a)) * ih
+            let ez = (z - at4(qz, a)) * ih
+            let t = one - less4(ex * ex + ey * ey + ez * ez, one)
+            let t2 = t * t
+            sum = sum + t2
+            su = su + t2 * at4(u, a)
+            sv = sv + t2 * at4(v, a)
+            sw = sw + t2 * at4(w, a)
+            px = px + t2 * ex
+            py = py + t2 * ey
+            pz = pz + t2 * ez
+        }
+        let all_of = sum.reduce_add()
+        company[i] = all_of
+        let per = 1.0 / (if all_of > 1.0 { all_of } else { 1.0 })
+        let m = per * SMOOTH * h
+        du[i] = u[i] + (su.reduce_add() * per - u[i]) * share
+        dv[i] = v[i] + (sv.reduce_add() * per - v[i]) * share
+        dw[i] = w[i] + (sw.reduce_add() * per - w[i]) * share
+        sx[i] = qx[i] - px.reduce_add() * m
+        sy[i] = qy[i] - py.reduce_add() * m
+        sz[i] = qz[i] - pz.reduce_add() * m
+    }
+}
+
+/// Takes velocities from where the particles ended up, shares them out, and lets what has come to
+/// rest doze.
+@overflow(wrap)
+priv fn Fluid.settle(mut f: Fluid, dt: f32) {
+    let per = 1.0 / dt
+    let i: u64 = 0
+    while i < f.n {
+        let k = at4(f.awake, i) * all(per)
+        ((at4(f.qx, i) - at4(f.x, i)) * k).store_slice(mut f.u, i)
+        ((at4(f.qy, i) - at4(f.y, i)) * k).store_slice(mut f.v, i)
+        ((at4(f.qz, i) - at4(f.z, i)) * k).store_slice(mut f.w, i)
+        i += 4
+    }
+    let share = 1.0 - std.f32.pow(1.0 - std.f32.clamp(f.spec.viscosity, 0.0, 0.99), dt * 72.0)
+    blend(
+        f.act, f.ends, f.list, f.h, share, f.qx, f.qy, f.qz, f.u, f.v, f.w,
+        mut f.dx, mut f.dy, mut f.dz, mut f.sx, mut f.sy, mut f.sz, mut f.company,
+    )
+    for k in 0..f.act.len() {
+        let i = f.act[k].to_u64()
+        let v = math.Vec3.new(f.dx[i], f.dy[i], f.dz[i])
+        f.u[i] = v.x
+        f.v[i] = v.y
+        f.w[i] = v.z
+        f.x[i] = f.qx[i]
+        f.y[i] = f.qy[i]
+        f.z[i] = f.qz[i]
+        let s2 = v.length_sq()
+        let slow = if f.company[i] < FEW { SLOW_DROP } else { SLOW }
+        f.still[i] = if s2 < slow * slow { f.still[i] + 1 } else { 0 }
+        if s2 > ROUSING * ROUSING { f.heat(f.cell_here(i)) }
+    }
+}
