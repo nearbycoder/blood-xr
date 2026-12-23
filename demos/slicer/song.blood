@@ -1,0 +1,134 @@
+/// What the music is about to do. The host renders a track from a seed; this works out the melody of
+/// the same seed the same way (`compose` in host/audio/score.js), so shapes can arrive on its notes.
+/// `tests/e2e/slicer.test.mjs` checks that the two agree.
+namespace slicer
+
+pub const BPM: f32 = 112.0
+pub const SEED: u32 = 18
+/// The music loops after this many beats, and repeats exactly.
+pub const LOOP: f32 = 32.0
+/// Sixteenths in a loop. The melody is written on these.
+pub const STEPS: u64 = 128
+pub const SPB: f32 = 60.0 / BPM
+
+pub struct Song {
+    /// Midi note of the key.
+    pub root: u32
+    /// For each sixteenth of the loop: 0 for no note, else how high it is, from 1 to 5.
+    pub lead: [u8; 128]
+}
+
+/// The generator in host/audio/dsp.js, to the last bit.
+@derive(Copy)
+priv struct Dice { state: u32 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice) -> f64 {
+    d.state = d.state + 0x6d2b79f5
+    let a = d.state
+    let t = (a ^ (a >> 15)) * (1 | a)
+    t = (t + (t ^ (t >> 7)) * (61 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 { (d.roll() * n.to_f64()).to_u64() }
+
+priv fn rhythm(which: u64) -> str {
+    match which {
+        0 => "x..x..x.x..x..x."
+        1 => "x.x..x..x.x.x..."
+        2 => "..x..x.x..x..x.x"
+        _ => "x...x.x...x.x..."
+    }
+}
+
+pub fn Song.compose(seed: u32) -> Song {
+    let d = Dice { state: seed }
+    let root = 43 + d.below(8).to_u32()
+    // Chords and bass are drawn here; only the order of the draws matters to the melody.
+    let _ = d.below(6)
+    let _ = d.below(5)
+    let beats = rhythm(d.below(4))
+    let contour: [u64; 8] = [0; 8]
+    for i in 0..8u64 { contour[i] = d.below(5) }
+    for i in 0..16u64 { if i % 4 != 2 { let _ = d.roll() } }
+    let lead: [u8; 128] = [0; 128]
+    for bar in 0..8u64 {
+        let step: u64 = 0
+        for i in 0..16u64 {
+            if beats.byte(i) != 120 { continue }
+            let height = contour[step % 8]
+            step += 1
+            if bar >= 4 && d.roll() < 0.18 { continue }
+            lead[bar * 16 + i] = (height + 1).to_u8()
+        }
+    }
+    Song { root, lead }
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Beats of the round. It runs by itself, and leans towards the music whenever there is any, so
+/// nothing ever waits for sound.
+@derive(Copy)
+pub struct Clock {
+    /// Below zero before the first shape is due.
+    pub beat: f32 = 0.0
+    /// The bar of the loop that is playing when `beat` is 0.
+    pub bar: u32 = 0
+    /// Following the music right now.
+    pub locked: bool = false
+    priv heard: f32 = bxr.abi.NO_BEAT
+    /// Seconds since the music last moved. A suspended page reports the same beat for ever.
+    priv still: f32 = 1.0
+}
+
+/// Music that hasn't moved for this long isn't playing.
+const STILL: f32 = 0.2
+/// How much faster or slower than the tempo the round may run to catch up. Shapes in the air change
+/// speed by this much, which is too little to notice.
+const LEAN: f32 = 0.12
+/// Until this beat nothing is in sight, so the clock can jump.
+pub const QUIET: f32 = -4.7
+
+/// Gets ready for a round. If music is playing the first shape lands on the start of a bar.
+pub fn Clock.start(mut c: Clock) {
+    if c.still < STILL && c.heard > -8.0 {
+        let first = std.f32.ceil((c.heard + 6.0) * 0.25) * 4.0
+        c.beat = c.heard - first
+        c.bar = (std.f32.rem_euclid(first, LOOP) * 0.25 + 0.5).to_u32() % 8
+    } else {
+        c.beat = -7.0
+        c.bar = 0
+    }
+}
+
+/// Moves on by `dt`. True if the music turned out to be in another bar, so shapes that aren't in
+/// the air yet have to be written again.
+pub fn Clock.step(mut c: Clock, dt: f32, music: f32) -> bool {
+    let ahead = dt / SPB
+    if music <= bxr.abi.NO_BEAT + 1.0 {
+        c.still = 1.0
+    } else if music == c.heard {
+        c.still += dt
+    } else {
+        c.still = 0.0
+    }
+    c.heard = music
+    c.locked = c.still < STILL
+    c.beat += ahead
+    if !c.locked { return false }
+    let off = around(music - c.beat - c.bar.to_f32() * 4.0)
+    let bars = std.f32.round(off * 0.25)
+    off -= bars * 4.0
+    if bars != 0.0 { c.bar = (std.f32.rem_euclid(c.bar.to_f32() + bars, 8.0) + 0.5).to_u32() % 8 }
+    if c.beat + off < QUIET {
+        c.beat += off
+    } else {
+        c.beat += std.f32.clamp(off * std.f32.min(dt * 8.0, 1.0), -LEAN * ahead, LEAN * ahead)
+    }
+    bars != 0.0
+}
+
+/// The same place in the loop, between half a loop back and half a loop on.
+priv fn around(beats: f32) -> f32 { std.f32.rem_euclid(beats + LOOP * 0.5, LOOP) - LOOP * 0.5 }

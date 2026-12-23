@@ -1,0 +1,117 @@
+/// The brush stroke behind a blade. Each step of a swing is a flat piece, narrow at the hilt and wide
+/// at the tip, and a few ready-made ones stretch to fit them all.
+namespace slicer
+
+const STROKES: u64 = 14
+const TAPERS: u64 = 9
+/// Pieces drawn between two frames, so that a fast swing is a curve.
+const PARTS: u64 = 2
+/// Seconds a stroke stays.
+const FADE: f32 = 0.13
+
+@derive(Copy)
+priv struct Mark { a: math.Vec3, b: math.Vec3, age: f32, fast: f32 }
+
+pub struct Trail {
+    tapers: Vec<bxr.MeshId>
+    marks: Vec<Mark>
+    parts: Vec<bxr.Entity>
+    used: u64
+}
+
+pub fn taper_meshes(mut w: bxr.World) -> Vec<bxr.MeshId> {
+    let all: Vec<bxr.MeshId> = []
+    for i in 0..TAPERS {
+        let k = i.to_f32() / (TAPERS - 1).to_f32() * 0.5
+        let m = bxr.geo.Mesh.new()
+        let n = math.Vec3.Z
+        let a = m.vertex(math.Vec3.new(-k, 0.0, 0.0), n, 0.0, 0.0)
+        let b = m.vertex(math.Vec3.new(k, 0.0, 0.0), n, 1.0, 0.0)
+        let c = m.vertex(math.Vec3.new(0.5, 1.0, 0.0), n, 1.0, 1.0)
+        let d = m.vertex(math.Vec3.new(-0.5, 1.0, 0.0), n, 0.0, 1.0)
+        m.triangle(a, b, c)
+        m.triangle(a, c, d)
+        all.push(w.mesh(move m))
+    }
+    all
+}
+
+pub fn Trail.new(mut w: bxr.World, tapers: Vec<bxr.MeshId>, ink: bxr.MaterialId) -> Trail {
+    let blank = Mark { a: math.Vec3.ZERO, b: math.Vec3.ZERO, age: 1.0, fast: 0.0 }
+    let t = Trail { tapers: tapers.clone(), marks: Vec.filled(STROKES, blank), parts: [], used: 0 }
+    for _ in 0..STROKES * PARTS {
+        let e = w.spawn(tapers[0], ink, math.Vec3.ZERO)
+        for m in tapers { w.set_mesh(e, m) }
+        w.set_shown(e, false)
+        t.parts.push(e)
+    }
+    t
+}
+
+pub fn Trail.clear(mut t: Trail, mut w: bxr.World) {
+    t.used = 0
+    for e in t.parts { w.set_shown(e, false) }
+}
+
+/// Adds the blade's place this frame, from `a` near the hilt to `b` at the tip, in the world.
+/// `fast` is how strongly it should show, from 0 to 1.
+pub fn Trail.step(mut t: Trail, mut w: bxr.World, a: math.Vec3, b: math.Vec3, fast: f32, color: math.Vec3, dt: f32) {
+    let i = STROKES - 1
+    while i > 0 {
+        t.marks[i] = t.marks[i - 1]
+        t.marks[i].age += dt
+        i -= 1
+    }
+    t.marks[0] = Mark { a, b, age: 0.0, fast }
+    t.used = std.num.min(t.used + 1, STROKES)
+    for k in 0..STROKES - 1 {
+        let now = t.marks[k]
+        let was = t.marks[k + 1]
+        let on = k + 1 < t.used && was.age < FADE && std.f32.min(now.fast, was.fast) > 0.02
+        if !on {
+            for i in 0..PARTS { w.set_shown(t.parts[k * PARTS + i], false) }
+            continue
+        }
+        // The frames on either side say how the swing bends in between.
+        let next = if k > 0 { t.marks[k - 1] } else { now }
+        let last = if k + 2 < t.used { t.marks[k + 2] } else { was }
+        let mid = Mark {
+            a: halfway(next.a, now.a, was.a, last.a), b: halfway(next.b, now.b, was.b, last.b)
+            age: (now.age + was.age) * 0.5, fast: (now.fast + was.fast) * 0.5
+        }
+        t.piece(mut w, k * PARTS, now, mid, color)
+        t.piece(mut w, k * PARTS + 1, mid, was, color)
+    }
+}
+
+/// The middle of a smooth curve through four points, between the second and the third.
+priv fn halfway(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.Vec3 {
+    b.add(c).scale(0.5625).sub(a.add(d).scale(0.0625))
+}
+
+priv fn Trail.piece(t: Trail, mut w: bxr.World, i: u64, now: Mark, was: Mark, color: math.Vec3) {
+    let e = t.parts[i]
+    let fade = std.f32.max(1.0 - was.age / FADE, 0.0)
+    let foot = now.a.lerp(was.a, 0.5)
+    let up = now.b.lerp(was.b, 0.5).sub(foot)
+    let y = up.normalize_or_zero()
+    let x = now.b.sub(was.b)
+    x = x.sub(y.scale(x.dot(y)))
+    let out = x.length()
+    if out < 0.003 || y == math.Vec3.ZERO { w.set_shown(e, false); return }
+    x = x.scale(1.0 / out)
+    // Rounded up: pieces that overlap a little look better than pieces with gaps.
+    let share = std.f32.clamp(now.a.sub(was.a).dot(x).abs() / out, 0.0, 1.0)
+    w.set_shown(e, true)
+    w.set_mesh(e, t.tapers[std.f32.ceil(share * (TAPERS - 1).to_f32()).to_u64()])
+    put(mut w, e, foot, axes(x, y), math.Vec3.new(out * 1.01, up.length(), 1.0))
+    w.set_color(e, bxr.rgba(color.x, color.y, color.z, 0.5 * std.f32.min(now.fast, was.fast) * fade * fade))
+}
+
+/// The turn that takes +X to `x` and +Y to `y`, which must be square to each other.
+pub fn axes(x: math.Vec3, y: math.Vec3) -> math.Quat {
+    let first = math.Quat.from_rotation_arc(math.Vec3.Y, y)
+    let side = first.mul_vec3(math.Vec3.X)
+    let angle = std.f32.atan2(side.cross(x).dot(y), side.dot(x))
+    math.Quat.from_axis_angle(y, angle).mul(first).normalize_or_identity()
+}

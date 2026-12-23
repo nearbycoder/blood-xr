@@ -1,0 +1,264 @@
+/// The shapes, and what they look like in two.
+///
+/// A mesh can't be made while playing, so every cut a shape can have is made at the start: its
+/// outline repeats every few degrees, which leaves a handful of directions times a handful of
+/// distances from the middle. The nearest half is then turned the last few degrees and moved the last
+/// few millimetres, so that its cut face lies exactly in the blade's plane.
+namespace slicer
+
+pub const PUCK: u32 = 0
+pub const BALL: u32 = 1
+pub const HEX: u32 = 2
+pub const WEDGE: u32 = 3
+pub const SHAPES: u64 = 4
+
+/// Distances from the middle that halves are made for, as shares of the way to the edge.
+const DEPTHS: u64 = 7
+const DEEPEST: f32 = 0.72
+/// Width of the coloured band round a cut face, as a share of it.
+const SKIN: f32 = 0.86
+
+/// One half of a shape: its outside, and the pale wood of the cut.
+@derive(Copy)
+pub struct Half { pub skin: bxr.MeshId, pub heart: bxr.MeshId }
+
+/// A shape: rods run along X and the flat face looks along +Z. Its radius is 1.
+struct Shape {
+    whole: bxr.MeshId
+    /// Turning by this angle about Z leaves it looking the same, in `turns` steps.
+    sector: f32
+    turns: u64
+    /// Distance to the edge for each step.
+    reach: Vec<f32>
+    /// `DEPTHS` for each step.
+    halves: Vec<Half>
+}
+
+pub struct Shapes {
+    kinds: Vec<Shape>
+    pub rod: bxr.MeshId
+}
+
+pub fn Shapes.new(mut w: bxr.World) -> Shapes {
+    let kinds: Vec<Shape> = []
+    kinds.push(shape(mut w, prism(28, 1.0, 1.0, 0.1), 1.0, 1))
+    kinds.push(shape(mut w, bxr.geo.sphere(0.94, 28, 14), 1.0, 1))
+    kinds.push(shape(mut w, prism(6, 1.0, 0.22, 0.1), 6.0, 6))
+    kinds.push(shape(mut w, prism(3, 1.12, 0.3, 0.1), 3.0, 10))
+    // It sticks out at both ends, so its direction can be read from far away.
+    let rod = w.mesh(bxr.geo.rounded_box(math.Vec3.new(2.44, 0.17, 0.17), 0.07))
+    Shapes { kinds, rod }
+}
+
+pub fn Shapes.whole(s: Shapes, kind: u32) -> bxr.MeshId { s.kinds[kind.to_u64()].whole }
+
+/// `repeats`: how many times it looks the same in a full turn.
+priv fn shape(mut w: bxr.World, move m: bxr.geo.Mesh, repeats: f32, turns: u64) -> Shape {
+    let sector = std.f32.TAU / repeats
+    let reach: Vec<f32> = []
+    let halves: Vec<Half> = []
+    for t in 0..turns {
+        let n = across(sector * t.to_f32() / turns.to_f32())
+        let far = support(m, n)
+        // The other way, a shape may reach a different distance.
+        let near = support(m, n.neg())
+        reach.push(far)
+        for d in 0..DEPTHS {
+            let share = depth_share(d)
+            let (skin, heart) = halve(m, n, share * if share > 0.0 { far } else { near })
+            halves.push(Half { skin: w.mesh(move skin), heart: w.mesh(move heart) })
+        }
+    }
+    Shape { whole: w.mesh(move m), sector, turns, reach, halves }
+}
+
+priv fn across(angle: f32) -> math.Vec3 {
+    let (sin, cos) = std.f32.sin_cos(angle)
+    math.Vec3.new(cos, sin, 0.0)
+}
+
+priv fn depth_share(d: u64) -> f32 { (d.to_f32() / (DEPTHS - 1).to_f32() * 2.0 - 1.0) * DEEPEST }
+
+priv fn support(m: bxr.geo.Mesh, n: math.Vec3) -> f32 {
+    let far: f32 = 0.0
+    for i in 0..m.vertex_count() { far = std.f32.max(far, m.position(i).dot(n)) }
+    far
+}
+
+/// Which half a cut leaves, and how to hold it.
+@derive(Copy)
+pub struct Fit {
+    pub half: Half
+    /// Turn it by this in the shape's own space, then move it by `shift` radii.
+    pub turn: math.Quat
+    pub shift: math.Vec3
+}
+
+/// The half on the side `n` points to, for a cut `off` radii along `n` from the middle. All of it is
+/// in the shape's own space.
+pub fn Shapes.fit(s: Shapes, kind: u32, n: math.Vec3, off: f32) -> Fit {
+    let k = kind.to_u64()
+    let turns = s.kinds[k].turns.to_f32()
+    let step = s.kinds[k].sector / turns
+    // Cutting straight across the face has no direction in it. No blade does that on purpose.
+    let angle = if std.f32.hypot(n.x, n.y) < 0.001 { 0.0 } else { std.f32.atan2(n.y, n.x) }
+    let whole = std.f32.round(angle / step)
+    let t = (std.f32.rem_euclid(whole, turns) + 0.5).to_u64() % s.kinds[k].turns
+    let other = {
+        let back = std.f32.round((angle + std.f32.PI) / step)
+        (std.f32.rem_euclid(back, turns) + 0.5).to_u64() % s.kinds[k].turns
+    }
+    let reach = s.kinds[k].reach[if off > 0.0 { t } else { other }]
+    let share = std.f32.clamp(off / reach, -DEEPEST, DEEPEST)
+    let d = ((share / DEEPEST + 1.0) * 0.5 * (DEPTHS - 1).to_f32() + 0.5).to_u64()
+    // The mesh was cut at one of the first `turns` directions; the shape looks the same turned to
+    // any of the others.
+    let there = across(step * whole)
+    let spin = math.Quat.from_rotation_z(step * (whole - t.to_f32()))
+    let turn = math.Quat.from_rotation_arc(there, n).mul(spin).normalize_or_identity()
+    let at = depth_share(d) * reach
+    Fit { half: s.kinds[k].halves[t * DEPTHS + d], turn, shift: n.scale(std.f32.clamp(off, -reach * 0.8, reach * 0.8) - at) }
+}
+
+// ── Making them ────────────────────────────────────────────────────────────────────────────────
+
+/// A slab with `sides` corners, one of them on +X for an even number and one on +Y for three. The
+/// corners are rounded by `round` radii and the edges bevelled.
+priv fn prism(sides: u64, radius: f32, round: f32, bevel: f32) -> bxr.geo.Mesh {
+    let at: Vec<math.Vec3> = []
+    let out: Vec<math.Vec3> = []
+    let first: f32 = if sides == 3 { std.f32.HALF_PI } else { 0.0 }
+    let each = std.f32.TAU / sides.to_f32()
+    let arc: u64 = if sides > 12 { 0 } else { 4 }
+    for i in 0..sides {
+        let corner = first + each * i.to_f32()
+        if arc == 0 {
+            at.push(across(corner).scale(radius))
+            out.push(across(corner))
+            continue
+        }
+        let middle = across(corner).scale(radius - round / std.f32.cos(each * 0.5))
+        for j in 0..=arc {
+            let n = across(corner + each * (j.to_f32() / arc.to_f32() - 0.5))
+            at.push(middle.add(n.scale(round)))
+            out.push(n)
+        }
+    }
+    let half: f32 = 0.42
+    let z = math.Vec3.Z
+    let m = bxr.geo.Mesh.new()
+    let n = at.len()
+    let front = m.vertex(z.scale(half), z, 0.5, 0.5)
+    let back = m.vertex(z.scale(-half), z.neg(), 0.5, 0.5)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let a = at[i]
+        let b = at[j]
+        let ai = a.sub(out[i].scale(bevel))
+        let bi = b.sub(out[j].scale(bevel))
+        let face = m.vertex(ai.add(z.scale(half)), z, 0.5, 0.5)
+        let _ = m.vertex(bi.add(z.scale(half)), z, 0.5, 0.5)
+        m.triangle(front, face, face + 1)
+        let rear = m.vertex(ai.sub(z.scale(half)), z.neg(), 0.5, 0.5)
+        let _ = m.vertex(bi.sub(z.scale(half)), z.neg(), 0.5, 0.5)
+        m.triangle(back, rear + 1, rear)
+        let lean_a = out[i].add(z).normalize_or_zero()
+        let lean_b = out[j].add(z).normalize_or_zero()
+        wall(mut m, ai.add(z.scale(half)), bi.add(z.scale(half)), a.add(z.scale(half - bevel)), b.add(z.scale(half - bevel)), lean_a, lean_b)
+        wall(mut m, a.add(z.scale(half - bevel)), b.add(z.scale(half - bevel)), a.sub(z.scale(half - bevel)), b.sub(z.scale(half - bevel)), out[i], out[j])
+        let dip_a = out[i].sub(z).normalize_or_zero()
+        let dip_b = out[j].sub(z).normalize_or_zero()
+        wall(mut m, a.sub(z.scale(half - bevel)), b.sub(z.scale(half - bevel)), ai.sub(z.scale(half)), bi.sub(z.scale(half)), dip_a, dip_b)
+    }
+    m
+}
+
+/// A strip between two edges, the first nearer the front.
+priv fn wall(mut m: bxr.geo.Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, na: math.Vec3, nb: math.Vec3) {
+    let i = m.vertex(a, na, 0.5, 0.5)
+    let _ = m.vertex(b, nb, 0.5, 0.5)
+    let _ = m.vertex(c, na, 0.5, 0.5)
+    let _ = m.vertex(d, nb, 0.5, 0.5)
+    m.triangle(i, i + 2, i + 3)
+    m.triangle(i, i + 3, i + 1)
+}
+
+@derive(Copy)
+priv struct Corner { p: math.Vec3, n: math.Vec3, over: f32 }
+
+/// Keeps the part of a solid without dents where `n.p > d`. Returns its outside, with a band round
+/// the cut, and the rest of the cut face.
+fn halve(m: bxr.geo.Mesh, n: math.Vec3, d: f32) -> (bxr.geo.Mesh, bxr.geo.Mesh) {
+    let skin = bxr.geo.Mesh.new()
+    let rim: Vec<math.Vec3> = []
+    for t in 0..m.triangle_count() {
+        let kept: Vec<Corner> = []
+        for c in 0..3u64 {
+            let i = corner(m, t, c, n, d)
+            let j = corner(m, t, (c + 1) % 3, n, d)
+            if i.over >= 0.0 { kept.push(i) }
+            if (i.over >= 0.0) != (j.over >= 0.0) {
+                let s = i.over / (i.over - j.over)
+                let p = i.p.lerp(j.p, s)
+                kept.push(Corner { p, n: i.n.lerp(j.n, s).normalize_or_zero(), over: 0.0 })
+                rim.push(p)
+            }
+        }
+        if kept.len() < 3 { continue }
+        let first = skin.vertex_count().to_u32()
+        for k in kept { let _ = skin.vertex(k.p, k.n, 0.5, 0.5) }
+        for k in 2..kept.len() { skin.triangle(first, first + k.to_u32() - 1, first + k.to_u32()) }
+    }
+    let heart = bxr.geo.Mesh.new()
+    if rim.len() < 3 { return (skin, heart) }
+    let middle = math.Vec3.ZERO
+    for p in rim { middle = middle.add(p) }
+    middle = middle.scale(1.0 / rim.len().to_f32())
+    // Round the face in order, which is enough because the outline has no dents. The face looks
+    // along -n.
+    let u = (if n.z.abs() < 0.9 { math.Vec3.Z } else { math.Vec3.X }).cross(n).normalize_or_zero()
+    let v = n.cross(u)
+    let order: Vec<math.Vec2> = []
+    for i in 0..rim.len() {
+        let r = rim[i].sub(middle)
+        order.push(math.Vec2.new(std.f32.atan2(r.dot(v), r.dot(u)), i.to_f32()))
+    }
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 && order[j].x < order[j - 1].x {
+            let hold = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = hold
+            j -= 1
+        }
+    }
+    let face = n.neg()
+    let hub = heart.vertex(middle, face, 0.5, 0.5)
+    let ring: Vec<math.Vec3> = []
+    for o in order {
+        let p = rim[(o.y + 0.5).to_u64()]
+        if ring.len() == 0 || p.distance(ring[ring.len() - 1]) > 0.0005 { ring.push(p) }
+    }
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        let ai = middle.lerp(a, SKIN)
+        let bi = middle.lerp(b, SKIN)
+        let q = skin.vertex(a, face, 0.5, 0.5)
+        let _ = skin.vertex(b, face, 0.5, 0.5)
+        let _ = skin.vertex(ai, face, 0.5, 0.5)
+        let _ = skin.vertex(bi, face, 0.5, 0.5)
+        skin.triangle(q, q + 2, q + 3)
+        skin.triangle(q, q + 3, q + 1)
+        let h = heart.vertex(ai, face, 0.5, 0.5)
+        let _ = heart.vertex(bi, face, 0.5, 0.5)
+        heart.triangle(hub, h + 1, h)
+    }
+    (skin, heart)
+}
+
+priv fn corner(m: bxr.geo.Mesh, t: u64, c: u64, n: math.Vec3, d: f32) -> Corner {
+    let i = m.indices[t * 3 + c].to_u64()
+    let p = m.position(i)
+    Corner { p, n: m.normal(i), over: p.dot(n) - d }
+}

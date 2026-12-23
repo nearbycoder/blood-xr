@@ -1,0 +1,116 @@
+/// What is left of a shape: two halves that fly apart, or a whole one that was missed.
+namespace slicer
+
+const PIECES: u64 = 48
+
+@derive(Copy)
+priv struct Piece {
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    spin: math.Vec3 = math.Vec3.ZERO
+    size: f32 = 0.0
+    age: f32 = 0.0
+    life: f32 = 0.0
+}
+
+pub struct Pieces {
+    all: Vec<Piece>
+    skins: Vec<bxr.Entity>
+    hearts: Vec<bxr.Entity>
+    next: u64
+}
+
+pub fn Pieces.new(mut w: bxr.World, shapes: Shapes, skin: bxr.MaterialId, heart: bxr.MaterialId) -> Pieces {
+    let p = Pieces { all: Vec.filled(PIECES, Piece {}), skins: [], hearts: [], next: 0 }
+    let first = shapes.kinds[0].halves[0]
+    for _ in 0..PIECES {
+        p.skins.push(w.spawn(first.skin, skin, math.Vec3.ZERO))
+        p.hearts.push(w.spawn(first.heart, heart, math.Vec3.ZERO))
+    }
+    // The world makes room for a mesh the first time it is used, and that must not be during play.
+    for k in 0..SHAPES {
+        w.set_mesh(p.skins[0], shapes.kinds[k].whole)
+        for i in 0..shapes.kinds[k].halves.len() {
+            w.set_mesh(p.skins[0], shapes.kinds[k].halves[i].skin)
+            w.set_mesh(p.hearts[0], shapes.kinds[k].halves[i].heart)
+        }
+    }
+    for i in 0..PIECES {
+        w.set_shown(p.skins[i], false)
+        w.set_shown(p.hearts[i], false)
+    }
+    p
+}
+
+/// How a piece sets off, in the world.
+@derive(Copy)
+pub struct Launch {
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub rot: math.Quat
+    /// Axis times radians a second.
+    pub spin: math.Vec3
+    pub size: f32
+    pub life: f32 = 1.1
+    pub skin: u32
+    pub heart: u32
+}
+
+pub fn Pieces.throw(mut p: Pieces, mut w: bxr.World, skin: bxr.MeshId, heart: Option<bxr.MeshId>, l: Launch) {
+    let i = p.next
+    p.next = (i + 1) % PIECES
+    p.all[i] = Piece { pos: l.pos, vel: l.vel, rot: l.rot, spin: l.spin, size: l.size, life: l.life }
+    w.set_mesh(p.skins[i], skin)
+    w.set_color(p.skins[i], l.skin)
+    w.set_shown(p.skins[i], true)
+    if heart is .Some(h) {
+        w.set_mesh(p.hearts[i], h)
+        w.set_color(p.hearts[i], l.heart)
+    }
+    w.set_shown(p.hearts[i], heart.is_some())
+    p.show(mut w, i)
+}
+
+priv fn Pieces.show(p: Pieces, mut w: bxr.World, i: u64) {
+    let a = p.all[i]
+    // They shrink away at the end instead of vanishing.
+    let left = std.f32.clamp((a.life - a.age) / 0.35, 0.0, 1.0)
+    let size = math.Vec3.splat(a.size * bxr.anim.ease(.OutQuad, left))
+    put(mut w, p.skins[i], a.pos, a.rot, size)
+    put(mut w, p.hearts[i], a.pos, a.rot, size)
+}
+
+fn put(mut w: bxr.World, e: bxr.Entity, at: math.Vec3, rot: math.Quat, size: math.Vec3) {
+    w.set_pos(e, at)
+    w.set_rot(e, rot)
+    w.set_scale(e, size)
+}
+
+/// `eye` is the player's head. Nothing gets near it.
+pub fn Pieces.step(mut p: Pieces, mut w: bxr.World, dt: f32, eye: math.Vec3) {
+    for i in 0..PIECES {
+        if p.all[i].life == 0.0 { continue }
+        let a = p.all[i]
+        a.age += dt
+        if a.pos.distance(eye) < 0.55 { a.age = std.f32.max(a.age, a.life - 0.12) }
+        if a.age >= a.life {
+            p.all[i].life = 0.0
+            w.set_shown(p.skins[i], false)
+            w.set_shown(p.hearts[i], false)
+            continue
+        }
+        a.vel.y -= 7.5 * dt
+        a.vel = a.vel.scale(1.0 / (1.0 + 0.5 * dt))
+        a.pos = a.pos.add(a.vel.scale(dt))
+        a.rot = a.rot.integrate(a.spin, dt)
+        p.all[i] = a
+        p.show(mut w, i)
+    }
+}
+
+pub fn Pieces.flying(p: Pieces) -> u64 {
+    let n: u64 = 0
+    for a in p.all { if a.life > 0.0 { n += 1 } }
+    n
+}

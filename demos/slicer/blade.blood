@@ -1,0 +1,240 @@
+/// Blades: where each one is, how it moves, and whether it met something on the way.
+///
+/// Everything here is in the player's space: the floor under them is the origin and they face -Z.
+namespace slicer
+
+/// The cutting edge at one moment. On a page it is the line of sight through the cursor, so what is
+/// under the cursor is what gets cut, however far away it is.
+@derive(Copy)
+pub struct Edge { pub from: math.Vec3 = math.Vec3.ZERO, pub to: math.Vec3 = math.Vec3.ZERO }
+
+pub fn Edge.at(e: Edge, s: f32) -> math.Vec3 { e.from.lerp(e.to, s) }
+
+const MEMORY: u64 = 4
+
+@derive(Copy)
+pub struct Blade {
+    pub live: bool = false
+    /// The hand holds a handle, so one is drawn.
+    pub handle: bool = false
+    /// The drawn blade, from hilt to tip, and the way its flat side turns.
+    pub hilt: math.Vec3 = math.Vec3.ZERO
+    pub tip: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub edge: Edge = Edge {}
+    /// Where the edge was the frame before. Meaningless unless `swept`.
+    pub before: Edge = Edge {}
+    pub swept: bool = false
+    /// Metres the swing has gone, measured where the edge meets the shapes, since it last stopped or
+    /// turned back.
+    pub swing: f32 = 0.0
+    /// Metres a second there.
+    pub speed: f32 = 0.0
+    /// Along the edge, 0 to 1: the place those two are measured at.
+    pub reach: f32 = 1.0
+    priv way: math.Vec3 = math.Vec3.ZERO
+    /// The last few edges with the time each took, newest first.
+    priv past: [Edge; 4] = [Edge {}; 4]
+    priv took: [f32; 4] = [0.0; 4]
+    priv kept: u64 = 0
+}
+
+/// Slower than this the swing is over.
+const SWING_STOPS: f32 = 0.5
+/// The direction of a cut is taken over at least this long. A single frame of a hand is mostly shake.
+const LOOK_BACK: f32 = 0.022
+
+/// Puts the blade somewhere without swinging it there.
+pub fn Blade.jump(mut b: Blade, edge: Edge) {
+    b.edge = edge
+    b.before = edge
+    b.swept = false
+    b.swing = 0.0
+    b.speed = 0.0
+    b.way = math.Vec3.ZERO
+    b.kept = 0
+}
+
+/// Swings the blade to its next place.
+pub fn Blade.swing_to(mut b: Blade, edge: Edge, dt: f32) {
+    if !b.live || dt <= 0.0 {
+        b.jump(edge)
+        return
+    }
+    b.before = b.edge
+    b.edge = edge
+    b.swept = true
+    let i = MEMORY - 1
+    while i > 0 {
+        b.past[i] = b.past[i - 1]
+        b.took[i] = b.took[i - 1]
+        i -= 1
+    }
+    b.past[0] = b.before
+    b.took[0] = dt
+    b.kept = std.num.min(b.kept + 1, MEMORY)
+    let step = edge.at(b.reach).sub(b.before.at(b.reach))
+    let far = step.length()
+    b.speed = far / dt
+    if b.speed < SWING_STOPS {
+        b.swing = 0.0
+        b.way = math.Vec3.ZERO
+        return
+    }
+    let way = step.scale(1.0 / far)
+    b.swing = if way.dot(b.way) > 0.2 || b.way == math.Vec3.ZERO { b.swing + far } else { far }
+    b.way = way
+}
+
+/// How a point of the edge has been moving, in metres a second.
+pub fn Blade.motion(b: Blade, s: f32) -> math.Vec3 {
+    if b.kept == 0 { return math.Vec3.ZERO }
+    let time: f32 = 0.0
+    let from: u64 = 0
+    for i in 0..b.kept {
+        time += b.took[i]
+        from = i
+        if time >= LOOK_BACK { break }
+    }
+    let far = b.edge.at(s).sub(b.past[from].at(s))
+    // Where a swing turns round, the older frames point the wrong way.
+    let last = b.edge.at(s).sub(b.before.at(s))
+    if far.dot(last) <= 0.0 { return last.scale(1.0 / b.took[0]) }
+    far.scale(1.0 / time)
+}
+
+@derive(Copy)
+pub struct Contact {
+    /// When, as a share of the frame.
+    pub time: f32
+    /// Where along the edge.
+    pub along: f32
+}
+
+/// The first moment in a frame that a moving edge comes within `radius` of a moving point. Both are
+/// followed through the frame together, in steps shorter than half the radius, so neither can jump
+/// over the other however fast they are. `squash` shrinks distances along Z.
+pub fn sweep(was: Edge, now: Edge, from: math.Vec3, to: math.Vec3, radius: f32, squash: f32) -> Option<Contact> {
+    let k = math.Vec3.new(1.0, 1.0, squash)
+    let a0 = was.from.sub(from).mul(k)
+    let b0 = was.to.sub(from).mul(k)
+    let a1 = now.from.sub(to).mul(k)
+    let b1 = now.to.sub(to).mul(k)
+    let far = std.f32.max(a0.distance(a1), b0.distance(b1))
+    // Everything an edge can touch on the way lies within half its journey of the middle.
+    let steps = std.f32.clamp(std.f32.ceil(far / (radius * 0.5)), 1.0, 64.0)
+    let n = steps.to_u64()
+    for i in 0..=n {
+        let t = i.to_f32() / steps
+        let a = a0.lerp(a1, t)
+        let b = b0.lerp(b1, t)
+        let ab = b.sub(a)
+        let s = std.f32.clamp(-a.dot(ab) / std.f32.max(ab.length_sq(), 0.000001), 0.0, 1.0)
+        if a.add(ab.scale(s)).length_sq() <= radius * radius { return .Some(Contact { time: t, along: s }) }
+    }
+    .None
+}
+
+/// The plane a blade is cutting in: its unit normal, or nothing if the edge moves along itself.
+pub fn plane_of(edge: Edge, motion: math.Vec3) -> Option<math.Vec3> {
+    let along = edge.to.sub(edge.from).normalize_or_zero()
+    let n = along.cross(motion)
+    // Less than about 6 degrees between them says nothing about direction.
+    if n.length() < motion.length() * 0.1 || n.length_sq() < 0.0000001 { return .None }
+    .Some(n.normalize_or_zero())
+}
+
+// ── Holding one ────────────────────────────────────────────────────────────────────────────────
+
+/// Blade in metres, from the hilt.
+pub const LENGTH: f32 = 0.92
+
+/// Between where a controller points and where its handle does. People hold a knife between the two.
+const TILT: f32 = 0.35
+
+@derive(Copy)
+pub struct Hold { pub pos: math.Vec3, pub rot: math.Quat, pub handle: bool }
+
+/// Where the blade grows from a hand, in the world, pointing along its -Z.
+///
+/// A controller is a handle. A fist has the blade come out beside the thumb, as a hammer's head
+/// would, and a pointing finger carries it on from the fingertip.
+pub fn hold(s: bxr.input.HandState, f: bxr.input.Frame, hand: u64) -> Hold {
+    if s.source == .Hand && f.has_joints(hand) {
+        let index = f.joint_pos(hand, bxr.input.JOINT_INDEX_KNUCKLE)
+        let little = f.joint_pos(hand, bxr.input.JOINT_LITTLE_KNUCKLE)
+        let end = f.joint_pos(hand, bxr.input.JOINT_INDEX_TIP)
+        // 0 pointing, 1 a fist, with a short blend so that the blade never leaps.
+        let fist = std.f32.clamp((s.shape.curl[bxr.input.INDEX] - 0.35) / 0.25, 0.0, 1.0)
+        let finger = end.sub(index).normalize_or_zero()
+        let thumbward = index.sub(little).normalize_or_zero()
+        let dir = finger.lerp(thumbward, fist).normalize_or_zero()
+        let from = end.lerp(index.lerp(s.shape.palm, 0.5), fist)
+        return Hold { pos: from, rot: along(dir, s.grip.rot), handle: false }
+    }
+    if s.source == .Controller {
+        return Hold { pos: s.grip.pos, rot: s.aim.rot.slerp(s.grip.rot, TILT), handle: true }
+    }
+    Hold { pos: s.grip.pos, rot: s.aim.rot, handle: s.source == .Mouse }
+}
+
+/// The turn that points -Z along `dir` and changes `near` as little as it can.
+pub fn along(dir: math.Vec3, near: math.Quat) -> math.Quat {
+    let is = near.mul_vec3(math.Vec3.NEG_Z)
+    if dir == math.Vec3.ZERO { return near }
+    math.Quat.from_rotation_arc(is, dir).mul(near).normalize_or_identity()
+}
+
+// ── The demonstration ──────────────────────────────────────────────────────────────────────────
+
+/// Plays by itself: a hand that swings through each shape along its rod, on the beat.
+@derive(Copy)
+pub struct Pilot {
+    /// What the blade points at, a metre or so away.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    priv from: math.Vec3 = math.Vec3.ZERO
+    priv goal: math.Vec3 = math.Vec3.ZERO
+    priv half: math.Vec3 = math.Vec3.ZERO
+    /// Seconds until the shape arrives.
+    priv left: f32 = -1.0
+    /// How long half of this swing takes. Shorter when the shape is nearly there.
+    priv pace: f32 = 0.17
+    priv busy: bool = false
+}
+
+/// Half the length of its swings, and how long half a swing takes.
+const STROKE: f32 = 0.55
+const HALF: f32 = 0.17
+
+pub fn Pilot.free(p: Pilot) -> bool { !p.busy }
+
+/// Takes on the next shape: it will be at `goal` in `left` seconds.
+pub fn Pilot.take(mut p: Pilot, goal: math.Vec3, angle: f32, left: f32) {
+    let (sin, cos) = std.f32.sin_cos(angle)
+    let half = math.Vec3.new(cos * STROKE, sin * STROKE, 0.0)
+    // Starts from whichever end is nearer, as anyone would.
+    if goal.add(half).distance_sq(p.at) < goal.sub(half).distance_sq(p.at) { half = half.neg() }
+    p.goal = goal
+    p.half = half
+    p.from = p.at
+    p.left = left
+    p.pace = std.f32.clamp(left * 0.8, 0.06, HALF)
+    p.busy = true
+}
+
+pub fn Pilot.step(mut p: Pilot, dt: f32) {
+    if !p.busy { return }
+    p.left -= dt
+    if p.left > p.pace {
+        let near = 1.0 - std.f32.exp(-dt * 9.0 / std.f32.max(p.left, 0.35))
+        p.at = p.at.lerp(p.goal.sub(p.half), near)
+        p.from = p.at
+        return
+    }
+    let u = std.f32.clamp((p.pace - p.left) / (2.0 * p.pace), 0.0, 1.0)
+    let e = bxr.anim.ease(.InOutSine, u)
+    // Whatever was left of the way to the start is made up during the first half.
+    let start = p.from.lerp(p.goal.sub(p.half), std.f32.min(u * 3.0, 1.0))
+    p.at = start.lerp(p.goal.add(p.half), e)
+    if u >= 1.0 { p.busy = false }
+}

@@ -1,0 +1,273 @@
+namespace slicer
+
+// The same list is checked against the host's own score by tests/e2e/slicer.test.mjs.
+/// Sixteenths of the loop on which the melody has a note, for `SEED`.
+const MELODY: [u8; 47] = [
+    0, 3, 6, 8, 11, 14, 16, 19, 22, 24, 27, 30, 32, 35, 38, 40, 43, 46, 48, 51, 54, 56, 59, 62,
+    64, 67, 70, 72, 75, 78, 80, 83, 86, 88, 91, 94, 96, 99, 102, 104, 107, 112, 115, 118, 120, 123, 126,
+]
+
+test "the melody is the one the host plays" {
+    let song = Song.compose(SEED)
+    assert song.root == 46
+    let n: u64 = 0
+    for i in 0..STEPS {
+        if song.lead[i] == 0 { continue }
+        assert n < MELODY.len() && MELODY[n].to_u64() == i
+        assert song.lead[i] <= 5
+        n += 1
+    }
+    assert n == MELODY.len()
+}
+
+fn round_of(s: Setup) -> Vec<Note> {
+    let out: Vec<Note> = []
+    compose_round(Song.compose(SEED), s, mut out)
+    out
+}
+
+fn between(notes: Vec<Note>, from: f32, to: f32) -> u64 {
+    let n: u64 = 0
+    for a in notes { if a.beat >= from && a.beat < to { n += 1 } }
+    n
+}
+
+test "every shape lands on a beat or a note of the melody" (seed: u64) {
+    let song = Song.compose(SEED)
+    let bar = (seed % 8).to_u32()
+    for one in [false, true] {
+        let notes = round_of(Setup { seed, bar, one })
+        for n in notes {
+            let k = ((n.beat * 4.0 + 0.5).to_u64() + bar.to_u64() * 16) % STEPS
+            // The last three sixteenths of the loop are the claps that close it.
+            assert song.lead[k] != 0 || k % 4 == 0 || k >= 125
+            assert n.beat >= 0.0 && n.beat < ROUND
+        }
+    }
+}
+
+test "a round gets harder and leaves each hand time" (seed: u64) {
+    for one in [false, true] {
+        let notes = round_of(Setup { seed, bar: (seed % 8).to_u32(), one })
+        let parts = [between(notes, 0.0, 32.0), between(notes, 32.0, 64.0), between(notes, 64.0, 96.0), between(notes, 96.0, 128.0)]
+        assert parts[0] < parts[1] && parts[1] < parts[2] && parts[2] < parts[3]
+        assert notes.len() > 90 && notes.len() < 260
+        let last: [f32; 2] = [-9.0; 2]
+        for n in notes {
+            let h = if one { 0u64 } else { n.hand.to_u64() }
+            // Together is a pair, which one swing takes. Otherwise at least a quarter of a second.
+            assert n.beat == last[h] || (n.beat - last[h]) * SPB > 0.25
+            last[h] = n.beat
+        }
+    }
+}
+
+test "the same setup is the same round, and writing it again allocates nothing" {
+    let song = Song.compose(SEED)
+    let a = round_of(Setup { seed: 4 })
+    let b: Vec<Note> = []
+    compose_round(song, Setup { seed: 4 }, mut b)
+    let before = std.perf.heap_allocs()
+    compose_round(song, Setup { seed: 4 }, mut b)
+    assert std.perf.heap_allocs() == before
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i].x == b[i].x && a[i].angle == b[i].angle && a[i].beat == b[i].beat }
+}
+
+test "everybody can reach everything, sitting or standing" (seed: u64) {
+    for one in [false, true] {
+        let hand: u32 = if one && seed % 2 == 0 { LEFT } else { RIGHT }
+        let notes = round_of(Setup { seed, one, hand })
+        let eye: f32 = 0.95
+        while eye < 2.0 {
+            let l = Layout.fit(eye)
+            // Arms grow with height. Somebody sitting is taller than their eyes say, so this is the
+            // shortest arm that eye height can mean.
+            let arm = 0.36 * std.f32.clamp(eye, 1.05, 1.9)
+            for n in notes {
+                let at = l.at(n, n.beat)
+                let side: f32 = if (if one { hand } else { n.hand }) == LEFT { -1.0 } else { 1.0 }
+                let shoulder = math.Vec3.new(side * 0.17, eye - 0.2, 0.0)
+                assert at.distance(shoulder) < arm + LENGTH - 0.05
+                assert at.distance(math.Vec3.new(0.0, eye, 0.0)) > 0.75
+                // Clear of the lap of somebody sitting.
+                assert eye > 1.4 || at.y - l.radius > eye - 0.85
+            }
+            eye += 0.1
+        }
+    }
+}
+
+// ── Cutting ────────────────────────────────────────────────────────────────────────────────────
+
+test "a fast blade and a fast shape never pass through each other" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    for _ in 0..60u64 {
+        // A shape at 6 m/s and a tip at up to 45 m/s, at 30 frames a second, somewhere in the frame
+        // meeting exactly.
+        let dt: f32 = 1.0 / 30.0
+        let to = rng.unit_vec3().scale(rng.range(0.2, 1.0))
+        let from = to.sub(math.Vec3.new(0.0, 0.0, SPEED * dt))
+        let t = rng.unit()
+        let meet = from.lerp(to, t)
+        let along = rng.unit_vec3()
+        let swing = rng.unit_vec3().scale(rng.range(1.0, 45.0) * dt)
+        let share = rng.range(0.1, 0.9)
+        let hilt = meet.sub(along.scale(LENGTH * share))
+        let mid = Edge { from: hilt, to: hilt.add(along.scale(LENGTH)) }
+        let was = Edge { from: mid.from.sub(swing.scale(t)), to: mid.to.sub(swing.scale(t)) }
+        let now = Edge { from: mid.from.add(swing.scale(1.0 - t)), to: mid.to.add(swing.scale(1.0 - t)) }
+        let hit = sweep(was, now, from, to, 0.155, 1.0)
+        assert hit is .Some(c) && c.time <= t + 0.001
+    }
+}
+
+test "a blade that goes past leaves a shape whole" {
+    let at = math.Vec3.new(0.0, 1.2, -1.0)
+    let was = Edge { from: math.Vec3.new(-0.5, 1.0, -0.2), to: math.Vec3.new(-0.5, 1.0, -1.4) }
+    let now = Edge { from: math.Vec3.new(0.5, 1.0, -0.2), to: math.Vec3.new(0.5, 1.0, -1.4) }
+    assert sweep(was, now, at, at, 0.155, 1.0).is_none()
+    assert sweep(was, now, at, at, 0.205, 1.0).is_some()
+    // On a page the window along the flight is longer.
+    let early = math.Vec3.new(0.0, 1.0, -1.7)
+    assert sweep(was, now, early, early, 0.155, 1.0).is_none()
+    assert sweep(was, now, early, early, 0.155, 0.45).is_some()
+}
+
+test "the cut lies along the swing" {
+    let edge = Edge { from: math.Vec3.ZERO, to: math.Vec3.new(0.0, 0.0, -1.0) }
+    assert plane_of(edge, math.Vec3.new(3.0, 0.0, 0.0)) is .Some(n) && n.y.abs() > 0.999
+    assert plane_of(edge, math.Vec3.new(0.0, 3.0, -8.0)) is .Some(n) && n.x.abs() > 0.999
+    // Stabbing isn't cutting.
+    assert plane_of(edge, math.Vec3.new(0.0, 0.0, -3.0)).is_none()
+}
+
+fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+test "two halves make the whole, for every cut there is" {
+    let w = bxr.World.new()
+    let shapes = Shapes.new(mut w)
+    let whole = [prism(28, 1.0, 1.0, 0.1), bxr.geo.sphere(0.94, 28, 14), prism(6, 1.0, 0.22, 0.1), prism(3, 1.12, 0.3, 0.1)]
+    for k in 0..SHAPES {
+        let all = whole[k].volume()
+        assert all > 0.5
+        for a in 0..9u64 {
+            let n = math.Quat.from_rotation_z(a.to_f32() * 0.37).mul_vec3(math.Vec3.X)
+            for d in [-0.35f32, 0.0, 0.2] {
+                let (s1, h1) = halve(whole[k], n, d)
+                let (s2, h2) = halve(whole[k], n.neg(), -d)
+                s1.append(h1)
+                s2.append(h2)
+                // Closed, facing out, and nothing lost.
+                assert s1.volume() > 0.0 && s2.volume() > 0.0
+                assert near(s1.volume() + s2.volume(), all, all * 0.002)
+            }
+        }
+    }
+}
+
+test "halves are laid exactly in the plane of the cut" (seed: u64) {
+    let w = bxr.World.new()
+    let shapes = Shapes.new(mut w)
+    let rng = bxr.anim.Rng.new(seed)
+    for _ in 0..40u64 {
+        let kind = rng.below(4)
+        // As a blade would: mostly along the flight, tilted by up to 35 degrees.
+        let n = math.Quat.from_rotation_z(rng.range(-3.1, 3.1)).mul(math.Quat.from_rotation_y(rng.range(-0.6, 0.6))).mul_vec3(math.Vec3.X)
+        let off = rng.range(-0.4, 0.4)
+        let fit = shapes.fit(kind, n, off)
+        let info: [u32; 4] = [0; 4]
+        w.mesh_info(fit.half.heart.raw, mut info)
+        let verts: Vec<f32> = Vec.filled(info[0].to_u64() * 8, 0.0)
+        let index: Vec<u32> = Vec.filled(info[1].to_u64(), 0)
+        w.copy_mesh(fit.half.heart.raw, mut verts, mut index)
+        for v in 0..info[0].to_u64() {
+            let p = fit.turn.mul_vec3(math.Vec3.new(verts[v * 8], verts[v * 8 + 1], verts[v * 8 + 2])).add(fit.shift)
+            assert near(p.dot(n), off, 0.002)
+        }
+        // The face looks away from the half.
+        assert fit.turn.mul_vec3(math.Vec3.new(verts[3], verts[4], verts[5])).dot(n) < -0.999
+    }
+}
+
+// ── Scoring ────────────────────────────────────────────────────────────────────────────────────
+
+test "a clean, full, central cut is 100, and each fault costs something" {
+    let best = Cut { slant: 0.05, off: 0.1, swing: 1.3, right_hand: true }
+    assert best.points() == 100
+    assert Cut { slant: 0.5, ..best }.points() < 85
+    assert Cut { slant: 1.5, ..best }.points() == 55
+    assert Cut { off: -0.7, ..best }.points() < 90
+    assert Cut { swing: 0.2, ..best }.points() == 76
+    assert Cut { right_hand: false, ..best }.points() == 50
+}
+
+test "a row multiplies, and a miss or the wrong blade ends it" {
+    let t = Tally {}
+    let good = Cut { slant: 0.0, off: 0.0, swing: 1.0, right_hand: true }
+    for _ in 0..7u64 { assert t.add(good) == 100 }
+    assert t.add(good) == 200
+    for _ in 0..12u64 { let _ = t.add(good) }
+    assert t.combo == 20 && t.times() == 3
+    t.miss()
+    assert t.combo == 0 && t.longest == 20 && t.times() == 1
+    let _ = t.add(good)
+    assert t.add(Cut { right_hand: false, ..good }) == 50 && t.combo == 0
+    assert t.percent() == (2100 + 50) / 23
+}
+
+// ── Time ───────────────────────────────────────────────────────────────────────────────────────
+
+/// How far the round is from the music, in beats, once whole bars are taken off.
+fn drift(c: Clock, music: f32) -> f32 {
+    let off = std.f32.rem_euclid(music - c.beat - c.bar.to_f32() * 4.0 + 16.0, LOOP) - 16.0
+    off.abs()
+}
+
+test "without music the round runs on its own clock" {
+    let c = Clock {}
+    let _ = c.step(0.01, bxr.abi.NO_BEAT)
+    c.start()
+    let from = c.beat
+    for _ in 0..720u64 { assert !c.step(1.0 / 72.0, bxr.abi.NO_BEAT) }
+    assert near(c.beat - from, 10.0 / SPB, 0.01) && !c.locked
+}
+
+test "music that starts late, stops, or freezes never stops the round" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    let c = Clock {}
+    c.start()
+    let dt: f32 = 1.0 / 72.0
+    let late = rng.range(0.1, 20.0)
+    let time: f32 = 0.0
+    let music = bxr.abi.NO_BEAT
+    for _ in 0..4000u64 {
+        time += dt
+        let playing = time > late && !(time > late + 15.0 && time < late + 17.0)
+        // Paused, a page repeats the beat it had. Afterwards it goes on from there.
+        if playing { music = if music < -900.0 { -0.05 } else { music + dt / SPB } }
+        let was = c.beat
+        let _ = c.step(dt, music)
+        let ran = c.beat - was
+        // It may jump while nothing is in sight. After that it only leans.
+        if was > QUIET { assert ran < dt / SPB * 1.13 && ran > dt / SPB * 0.87 }
+        // Long enough after each start for any lean to be over.
+        if playing && ((time > late + 13.0 && time < late + 15.0) || time > late + 31.0) {
+            assert drift(c, music) < 0.02
+        }
+    }
+}
+
+test "a round started over music begins on a bar" (seed: u64) {
+    let rng = bxr.anim.Rng.new(seed)
+    let music = rng.range(0.0, 200.0)
+    let c = Clock {}
+    for _ in 0..10u64 {
+        music += 0.03
+        let _ = c.step(0.016, music)
+    }
+    c.start()
+    assert c.beat > -10.1 && c.beat <= -5.9
+    assert drift(c, music) < 0.01
+    assert !c.step(0.016, music + 0.03)
+}
