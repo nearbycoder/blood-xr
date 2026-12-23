@@ -130,6 +130,7 @@ export class Companion {
         this.#show({ notice: HINT / 1000 });
       }
     }
+    this.#app.reading = mode !== 0 && panel.open && panel.seen;
     if (!mode) return;
     if (panel.placed !== this.#placed) this.#keep();
     if (panel.open !== this.#open) {

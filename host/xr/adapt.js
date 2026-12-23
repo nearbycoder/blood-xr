@@ -170,8 +170,24 @@ export function createQuality(xr, renderer = null) {
   });
   const meter = createRefreshMeter();
   const last = new Float64Array(1);
+  let given = adapt.foveation, reading = false;
+  /** Tells the headset how strongly to foveate, if that has changed. */
+  const foveate = () => {
+    const want = reading ? Math.min(adapt.foveation, STEP) : adapt.foveation;
+    if (want === given) return;
+    given = want;
+    // A renderer that can replace its layer has to know the setting, to carry it over.
+    if (renderer && 'foveation' in renderer) renderer.foveation = want;
+    else setFoveation(session, want);
+  };
   return {
-    get foveation() { return adapt.foveation; },
+    /** Set while someone has words to read that may be off to the side, where foveation is strongest. */
+    get reading() { return reading; },
+    set reading(on) {
+      reading = on;
+      foveate();
+    },
+    get foveation() { return given; },
     get scale() { return adapt.scale; },
     get level() { return adapt.level; },
 
@@ -182,11 +198,7 @@ export function createQuality(xr, renderer = null) {
       if (xr.visible && ms > 0 && ms < 250) {
         if (meter.sample(ms)) xr.measuredHz = meter.hz;
         const hz = xr.refreshHz;
-        if (hz && adapt.update(ms, 1000 / hz)) {
-          // A renderer that can replace its layer has to know the setting, to carry it over.
-          if (renderer && 'foveation' in renderer) renderer.foveation = adapt.foveation;
-          else setFoveation(session, adapt.foveation);
-        }
+        if (hz && adapt.update(ms, 1000 / hz)) foveate();
       }
       const { views } = pose;
       for (let i = 0; i < views.length; i++) {
