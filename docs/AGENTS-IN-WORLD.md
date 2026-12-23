@@ -196,7 +196,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_describe` | Summarises the world in a few kilobytes, however big it is |
 | `world_list`, `world_get` | Find entities by name, distance, mesh or material, and read them |
 | `world_pointing` | Where you are, what you look at and what each hand points at |
-| `world_edit` | Changes, adds and removes things, materials, light and sky |
+| `world_edit` | Changes, adds and removes things, materials, light and sky. Use [model and wear](WORKSHOP.md) for detailed objects. |
 | `world_undo` | Takes edits back, or puts them back again |
 | `world_screenshot` | A picture of what you see |
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |

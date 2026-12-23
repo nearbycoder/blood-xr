@@ -5,7 +5,7 @@
 // Opens demos/hello in Chrome, says a few ordinary things to the real agent app, and prints when the
 // world changed, when the answer began, and when the turn was over. It uses the person's own plan,
 // a turn for each sentence. It works on a copy, so nothing here is changed.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -47,7 +47,7 @@ try {
     if (!row) return reply;
     if (method === 'say') row.answer ??= since();
     const ops = [].concat(params?.request ?? []).map((r) => r.op);
-    if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) row.changed ??= since(); else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
+    if (method === 'reload' || ops.some((op) => ['model', 'set', 'spawn', 'despawn', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) row.changed ??= since(); else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
     return reply;
   };
   const { tell } = bridge;
@@ -70,7 +70,11 @@ try {
     const took = [row.changed, row.answer, since()];
     took.forEach((v, i) => { total[i] += v ?? 0; });
     console.log(`${took.map(s).join(' ')}   ${words}  [${row.did.join(', ')}]${row.failed.map((f) => `\n${' '.repeat(26)}failed: ${f}`).join('')}\n${' '.repeat(26)}${text}`);
-    if (o.shots) await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
+    if (o.shots) {
+      await page.screenshot({ path: join(o.shots, `time-${key}.png`) });
+      const { image } = await page.evaluate(() => app.live.screenshot(1600));
+      writeFileSync(join(o.shots, `world-${key}.jpg`), Buffer.from(image, 'base64'));
+    }
     row = null;
     await page.waitForTimeout(1500);
   }

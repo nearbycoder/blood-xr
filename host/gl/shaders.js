@@ -708,7 +708,7 @@ void main() {
 export function normalizeKey(key) {
   const shade = shadeOf(key);
   if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
-  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN) key &= ~KEY_TWO_SIDED;
+  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN && shade !== abi.SHADE_WORN) key &= ~KEY_TWO_SIDED;
   if (shade !== abi.SHADE_LIT) key &= ~KEY_CUT;
   if (key & KEY_CUT) key &= ~KEY_TWO_SIDED;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;

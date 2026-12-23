@@ -75,7 +75,9 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   highp vec2 q = flatten_out(local);
   vec4 broad = texture(u_noise, q * 0.54);
   vec4 fine = texture(u_noise, q * 4.6);
-  highp vec2 st = q * 0.83;
+  // Scratches stay the same width even on a bevel edge-on to the cloud projection.
+  highp vec3 axis = abs(cross(dFdx(local), dFdy(local)));
+  highp vec2 st = (axis.y > max(axis.x, axis.z) ? local.xz : axis.x > axis.z ? local.zy : local.xy) * 0.83;
   vec3 grit = vec3(0.5, 0.0, 0.5);
 #ifdef TEXTURED
   if (textureSize(u_texture, 0).x > 1) {

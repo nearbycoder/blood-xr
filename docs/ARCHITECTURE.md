@@ -75,6 +75,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/world` | `bxr` | Entities, materials, culling, events |
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/fluid` | `bxr.fluid` | Liquid made of particles, and the skin around it |
+| `engine/model` | `bxr.model` | Detailed parts, [workshop lighting and sheet metal](WORKSHOP.md) |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
@@ -88,7 +89,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/run.js`, `host/element.js` | | Putting it on a page |
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
-other beyond that. The exception is `bxr.live`, whose panel is made with `bxr.ui`.
+other beyond that. The exception is `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses `bxr.model`.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
@@ -180,6 +181,7 @@ its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.
 - `WATER`: dark liquid that mirrors its room, and the rings that cross it.
 - `BEAM`: light in the air, as shafts or dust.
 - `THIN`: leaves, cloth and alabaster, with light coming through.
+- `WORN` uses baked vertex light, occlusion and curvature. Its room picture holds scratch detail in the left half.
 - `INLAY`: metal letters let into a surface.
 
 None of them draws the scene again or needs a pass over the whole screen. A world bakes a *room

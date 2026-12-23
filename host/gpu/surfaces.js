@@ -65,7 +65,8 @@ fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, n
   var q = flatten_out(local);
   var broad = pattern(q * 0.54);
   var fine = pattern(q * 4.6);
-  var st = q * 0.83;
+  let axis = abs(cross(dpdx(local), dpdy(local)));
+  let st = select(select(local.xy, local.zy, axis.x > axis.z), local.xz, axis.y > max(axis.x, axis.z)) * 0.83;
   var grit = vec3f(0.5, 0.0, 0.5);
   if (TEXTURED && textureDimensions(tex, 0).x > 1u) {
     grit = textureSampleGrad(tex, tex_sampler, vec2f(0.002, 0.0) + fract(st) * vec2f(0.496, 1.0), dpdx(st) * vec2f(0.5, 1.0), dpdy(st) * vec2f(0.5, 1.0)).rgb;

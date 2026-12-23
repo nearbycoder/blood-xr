@@ -40,8 +40,9 @@ const EXPERIENCE = { experience: { type: 'string', description: 'A folder of dem
 const SAY = { say: { type: 'string', maxLength: 1000, description: 'What to tell the person. Read aloud as soon as this call has worked, and not if it fails.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 
-const EDITS = ['set', 'paint', 'spawn', 'despawn', 'material', 'env', 'reset'];
+const EDITS = ['set', 'paint', 'spawn', 'model', 'despawn', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
+- model: a detailed assembly with "name", "position", optional "looks", and "parts" by name. Give a part "box":[width,height,depth] and "round" in metres, "rod":[radius,height], or "use":"wheel" or "engine". Place it with "at" and "turn". For wear give a look a "wear" object with chips, rust, scratches, grime and wet from 0 to 1, stripes and plates in metres. Example {"op":"model","name":"barrier","position":[0,0,-3],"looks":{"hazard":{"stuff":"yellow paint","wear":{"chips":0.6,"stripes":0.35}}},"parts":{"rail":{"box":[2,0.32,0.14],"round":0.03,"at":[0,0.85,0],"look":"hazard"}}}. Reusing the name edits that model
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
 - paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent

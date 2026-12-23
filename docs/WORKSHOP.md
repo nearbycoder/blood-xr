@@ -1,0 +1,79 @@
+# A workshop in a running world
+
+Ask for a chipped yellow barrier beside the car, with black hazard stripes, bolts and a caged lamp.
+The agent can send this to `world_edit` as one undoable operation.
+
+```json
+{
+  "op":"model", "name":"guard", "position":[-2.8,-0.85,-4],
+  "looks":{
+    "rail":{"stuff":"yellow paint","wear":{"chips":0.6,"stripes":0.32,"rust":0.2}},
+    "foot":{"stuff":"steel","wear":{"rust":0.6,"grime":0.8}},
+    "tube":{"stuff":"cyan lamp","glow":4}
+  },
+  "parts":{
+    "bar":{"box":[1.6,0.33,0.12],"round":0.025,"at":[0,0.84,0],"look":"rail"},
+    "post":{"box":[0.095,0.84,0.1],"at":[0.64,0.42,0],"mirror":"x","look":"foot"},
+    "shoe":{"box":[0.31,0.07,0.48],"at":[0.64,0.035,0],"mirror":"x","look":"foot"},
+    "lamp":{"rod":[0.054,0.16],"at":[-0.63,1.08,0],"look":"tube"},
+    "cage":{"rod":[0.006,0.17],"at":[-0.69,1.085,0.04],"copies":[3,0.06,0,0],"look":"foot"},
+    "bolt":{"rod":[0.026,0.032],"axis":"z","at":[0.64,0.82,0.068],"mirror":"x","look":"foot"}
+  }
+}
+```
+
+Use `wear` on a named look. Chips, rust, grime, scratches and wet run from 0 to 1.
+Stripes and plates are repeat distances in metres. Use a rough dark paint with wet 1 and plates
+1.25 for a wet floor. The finish uses the model's own occlusion. Give an edge a radius to let it
+catch light. Model coordinates stay with moving parts. A repaint leaves the original bake in place.
+
+## A room in setup
+
+Add `bxr.model` from `../../engine/model` to the demo's package. This puts the floor at y = 0.
+
+```blood
+let bay = bxr.model.Factory {
+    room: bxr.Room { center: math.Vec3.new(0.0,3.0,-4.0), half: math.Vec3.new(6.0,3.0,8.0) }
+}
+let picture = bay.install(mut w)
+```
+
+The default lamps are cyan and orange. Set `cool` and `warm` to linear RGB to change them.
+Pass false after the world for just the lighting and reflections. To choose the positions too,
+call `bxr.model.workshop(mut w,room,lamps)` with a list of `bxr.Fixture`. Use one room per world.
+The asset worker projects the first 64 lamps that fit the 4096 byte request onto the room box.
+It makes a 1024 by 512 picture with mips. The other half holds tiling scratches and grain.
+Reflections show the lamps and wall pattern. Moving objects cast no reflections.
+
+For a mesh made in code use `bxr.model.Occlusion.new(bounds)` with the bounds of the entire
+assembly. Add all its meshes in that space with `add(mesh)`. Call
+`finish_surface(mut mesh,w.fixtures,pose)` once per material before uploading it.
+The material is `bxr.model.Finish { paint: colour }.material(picture)`. Use
+`bxr.model.Stencil.new(mut w,ink).print(mut w,text,at,rot,size)` for lettering.
+Occupancy cones approximate shadowing and a small term represents light coming back from the floor.
+Direct light is sampled at vertices. Subdivide large surfaces before baking. The mesh's two UV
+floats are then reserved for light, occlusion and edge wear.
+
+## Moving and breaking things
+
+- `bxr.anim.Crane.follow` returns the two bones. Point the links along local −Z. Use
+  `bxr.anim.piston` for the rod and sleeve, with two world points and a radius.
+- Before the bake, `bxr.model.panel_detail(mut mesh,0.2,4000)` adds up to 4000 triangles
+  along long edges. Make a `bxr.model.Panel` for each sheet that can come off. Call
+  `press` in local metres at a contact. When it returns true, move the detached entity
+  with a reserved physics body. Call `restore` to reuse it.
+- `bxr.phys.Fragments` reserves rigid bodies for broken glass. Put the room on layer 1 and the
+  vehicle on layer 2. Call `shatter` and draw each piece at its body's pose. Use
+  `bxr.anim.Particles` for short-lived sparks.
+
+## Play Breaker 09
+
+Build with `node tools/build.mjs crusher` and open `/demos/crusher/`.
+In VR, reach down to the bodywork and squeeze or pinch. Lift, then push toward the rollers.
+On the page, hold the mouse button near the middle of the car and drag up. W feeds the mill,
+S pulls back, A and D move across. Space also closes the claws. Hold Shift to use the right
+claw alone. R brings a fresh car. The agent can call `fresh_car` or `finish` with wet, chips or rust.
+
+The car uses a single box for physics. Dents change the rendered shell and the hood has its own
+breakable seam. After the rollers take hold the mill drives the car and compresses its visible
+parts. A rebuild keeps the roller phase and starts a fresh car.
