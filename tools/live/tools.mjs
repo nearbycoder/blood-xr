@@ -438,7 +438,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
   }, [], async (a) => [plain(use(a))], { destructiveHint: false }));
 
   if (background) list.push(
-    tool('background_start', 'Hand over work that takes more than about 15 seconds: another agent like you does it beside this conversation, in a copy of the project, and what it changed goes into the world by itself when it is finished and compiles. It returns at once. It knows nothing but what you write here, the last of this conversation, and the world and code as you were given them.', {
+    tool('background_start', 'Hand over work that takes more than about 15 seconds: another agent like you does it beside this conversation, in a copy of the project, and what it changed goes into the world by itself, a first version after a few minutes and then step by step. It returns at once. It knows nothing but what you write here, the last of this conversation, and the world and code as you were given them.', {
       say: { ...SAY.say, description: 'Write this first: what to tell the person, one short sentence. They hear it before you have written the rest.' },
       title: { type: 'string', maxLength: 60, description: 'What it is, in two to five plain words: "A more realistic car".' },
       task: { type: 'string', maxLength: 12_000, description: 'What they want and what it has to be like when it is done, in a few sentences. Their own words, the code, the world and what they point at are passed on by themselves.' }, ...DEVICE,
