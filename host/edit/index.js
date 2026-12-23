@@ -15,7 +15,7 @@ const PROOF = 120;
 /** Milliseconds a page waits for the bigger build before it opens the world as it was made. */
 const PATIENCE = 15_000;
 /** Milliseconds of a frame that making models may take. */
-const BUILD_MS = 3;
+const BUILD_MS = 1.3;
 
 const NOTES = {
   large: 'That is more than this browser keeps for one world, so the last changes will be gone next time.',
