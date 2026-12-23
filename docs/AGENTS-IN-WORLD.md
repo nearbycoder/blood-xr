@@ -202,6 +202,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_edit` | Changes, adds and removes things, materials, light and sky. Its `model` operation makes a detailed object from a description. See [models](MODELS.md) and [wear](WORKSHOP.md). |
 | `model_keep` | Keeps a model: in the code of the experience for everyone, or in your own library on this computer, `~/.blood-xr/live/models`, for any world |
 | `model_help` | The language for models, whole examples, and the ready parts with their parameters |
+| `worlds` | [Worlds of your own](WORLDS.md): begins, saves, opens and lists them |
 | `world_undo` | Takes edits back, or puts them back again |
 | `world_screenshot` | A picture of what you see |
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |

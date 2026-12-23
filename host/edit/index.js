@@ -31,13 +31,15 @@ export class Edit {
   state = { on: false, loading: false, count: 0, note: '', undo: 0, redo: 0, sky: false, alike: false, chosen: null };
   #app; #canvas; #store = null; #getting = null; #bar = null; #swapper = null;
   /** The instance that `drawn` last saw, and what it had to say. */
+  /** Where the person should stand in a world of their own, until they do: `{ at, turn }`. */
+  #stand = null;
   #x = null; #news = 0; #rev = -1; #calm = 0; #proof = 0; #code = ''; #inside = false;
   #listeners = new AbortController();
 
   constructor(app, canvas) {
     this.#app = app;
     this.#canvas = canvas;
-    if (app.url) this.#store = new Store(app.url);
+    if (app.url) this.#store = storeOf(app);
     const { signal } = this.#listeners;
     // Closing the page soon after a change shouldn't lose it, and isn't the world's fault.
     addEventListener('pagehide', () => this.closing(), { signal });
@@ -67,12 +69,13 @@ export class Edit {
   /** `host/run.js` calls this with a world that is about to run. Returns the one that should. */
   opened(x) {
     const app = this.#app;
-    this.#store = new Store(app.url);
+    this.#store = storeOf(app);
+    this.#stand = x.changeable ? app.world?.world.stand ?? null : null;
     this.#swapper = null;
     this.#getting = null;
     this.#code = app.build ?? '';
     this.#x = x;
-    this.#rev = -1;
+    this.#rev = x.changeable ? x.edit({}).rev : -1;
     this.#calm = this.#proof = 0;
     this.#set({ on: false, loading: false, count: 0, note: '', undo: 0, redo: 0, chosen: null });
     const kept = this.#store.read();
@@ -88,6 +91,8 @@ export class Edit {
       again.module = x.module;
       app.restoreSaved(again);
       this.#x = again;
+      // Counted from here, or what was left out would be written over with nothing.
+      this.#rev = again.edit({}).rev;
       return again;
     }
   }
@@ -95,7 +100,9 @@ export class Edit {
   #apply(x, { changes, code }) {
     x.command(JSON.stringify({ op: 'apply', changes, same_code: code !== '' && code === this.#code }));
     this.#proof = PROOF;
-    this.#set({ count: x.edit({}).count });
+    const { count, rev } = x.edit({});
+    this.#rev = rev;
+    this.#set({ count });
   }
 
   /** What is kept, for a world that starts again from the beginning. The second time in a row, nothing. */
@@ -104,7 +111,52 @@ export class Edit {
     const kept = falls === 1 && !this.#proof && this.#store.read();
     this.#calm = this.#proof = 0;
     this.#rev = -1;
+    this.#stand = this.#app.world?.world.stand ?? null;
     if (kept) { try { this.#apply(x, kept); } catch { /* it opens as it was made */ } }
+  }
+
+  // ── For a world of one's own; see host/worlds ───────────────────────────────────────────────
+
+  /** What is changed now: `{ changes, code }`, or null if this build can't say. */
+  now() {
+    if (!this.#can) return null;
+    return { changes: JSON.parse(this.#app.x.command('{"op":"changes"}')).changes, code: this.#code };
+  }
+
+  /** Keeps from now on in `store` what is changed here. */
+  keepIn(store) {
+    if (this.#proof) this.#store?.proved();
+    this.#calm = this.#proof = 0;
+    this.#store = store;
+  }
+
+  /** Shows the person a sentence. */
+  tell(note) { this.#set({ note }); }
+
+  /** Keeps now what would be kept in a moment, also what no frame has shown yet. */
+  settle() {
+    if (!this.#can) return;
+    let news = this.#calm > 0;
+    try { news ||= this.#rev !== -1 && this.#app.x.edit({}).rev !== this.#rev; } catch { return; }
+    if (news) this.#keep();
+  }
+
+  /** Where the person stands and which way they face: `{ at, turn }`, or null. */
+  stands() {
+    if (!this.#can || this.#stand) return this.#stand;
+    const { at, turn } = this.#ask({ op: 'stand', head: this.#head() });
+    return at ? { at, turn } : null;
+  }
+
+  #head() { return Array.from(this.#app.x.input.subarray(abi.IN_HEAD, abi.IN_HEAD + 7)); }
+  #ask(request) { return JSON.parse(this.#app.x.command(JSON.stringify(request))); }
+
+  /** Before a frame, while the input still says where the head is in the room. */
+  arrive() {
+    if (!this.#stand) return;
+    const stand = this.#stand;
+    this.#stand = null;
+    if (this.#can) this.#ask({ op: 'stand', head: this.#head(), ...stand });
   }
 
   // ── On and off ───────────────────────────────────────────────────────────────────────────────
@@ -157,7 +209,7 @@ export class Edit {
 
   /** The world is about to be let go of. */
   closing() {
-    if (this.#calm) this.#keep();
+    this.settle();
     if (this.#proof) this.#store.proved();
     this.#calm = this.#proof = 0;
   }
@@ -279,6 +331,9 @@ export class Edit {
     this.#bar?.then((bar) => bar.remove());
   }
 }
+
+/** A world of one's own keeps its changes with the rest of it. */
+const storeOf = (app) => app.world?.store ?? new Store(app.url);
 
 /** The build beside `url` that takes changes, and a name for exactly that code. */
 async function download(url) {

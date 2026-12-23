@@ -71,6 +71,7 @@ function buildAll() {
  * whatever none of them picks is a part too, so a new test can't be left out.
  */
 const PARTS = {
+  worlds: ['by hand on a page|two tabs', 'any world can be kept|a moment before'],
   edit: ['things in it can be changed', 'with controllers|bare hands|a world that stops'],
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
   menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'carried by its bar', 'unharmed: [a-h]', 'unharmed: [i-z]',

@@ -70,6 +70,7 @@ Early. The interfaces will change.
 - [Putting an experience on a page](docs/EMBED.md)
 - [Agents in your world](docs/AGENTS-IN-WORLD.md)
 - [Changing things in a world by hand](docs/CHANGING.md)
+- [Making worlds of your own](docs/WORLDS.md)
 - [Architecture](docs/ARCHITECTURE.md): the interfaces and the rules for speed
 - `npm install`, then `npm test` and `npm run e2e`, run the tests. The second needs Chrome.
 

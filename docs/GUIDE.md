@@ -331,6 +331,7 @@ allocate.
 - `--template game`, `site` and `ar` are bigger examples: a throwing game with a high score, a page
   with panels and links, and flowers to plant on your own table.
 - [CHANGING.md](CHANGING.md) is about the pencil: anyone can change your world for themselves.
+- [WORLDS.md](WORLDS.md) is about worlds that people make for themselves, starting from yours or from nothing.
 - [AGENTS-IN-WORLD.md](AGENTS-IN-WORLD.md) lets an AI agent change the world while you stand in it.
 - [ARCHITECTURE.md](ARCHITECTURE.md) has the interfaces and the rules for speed.
 - `blood map --sig 'bxr.interact.*'` lists what a package offers, and `blood guide` explains the
