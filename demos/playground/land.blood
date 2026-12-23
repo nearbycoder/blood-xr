@@ -1,0 +1,207 @@
+/// The empty place: a dark, wet plain two kilometres across under a wide sky, at any hour.
+namespace playground
+
+/// Half its side. The fog has closed before the edge is near.
+const PLAIN: f32 = 1300.0
+const STARS: u64 = 420
+
+pub struct Land {
+    plain: bxr.Entity
+    grid: bxr.Entity
+    sun: bxr.Entity
+    glow: bxr.Entity
+    stars: Vec<bxr.Entity>
+    star_dirs: Vec<math.Vec3>
+    lake: bxr.Entity
+    water_look: bxr.MaterialId
+    skin: bxr.MaterialId
+    /// The hour, from 0 to 24, and where it is on its way to.
+    pub hour: f32 = 19.0
+    pub goal: f32 = 19.0
+    /// Metres of water over everything.
+    pub depth: f32 = 0.0
+    pub wet: f32 = 0.0
+    clock: f32 = 0.0
+    bright: f32 = 1.0
+    /// The hour the light was last worked out for.
+    lit: f32 = -1.0
+}
+
+/// The look of one hour.
+@derive(Copy)
+struct Sky { hour: f32, top: math.Vec3, rim: math.Vec3, below: math.Vec3, sun: math.Vec3, veins: f32, star: f32 }
+
+priv fn c(r: f32, g: f32, b: f32) -> math.Vec3 { math.Vec3.new(r, g, b) }
+
+priv fn hours() -> [Sky; 9] {
+    let night = Sky { hour: 0.0, top: c(0.004, 0.006, 0.020), rim: c(0.030, 0.026, 0.060), below: c(0.006, 0.005, 0.009), sun: c(0.28, 0.36, 0.60), veins: 1.0, star: 1.0 }
+    [
+        night
+        Sky { hour: 4.8, top: c(0.008, 0.012, 0.045), rim: c(0.10, 0.045, 0.075), below: c(0.010, 0.007, 0.012), sun: c(0.25, 0.25, 0.42), veins: 0.8, star: 0.7 }
+        Sky { hour: 6.3, top: c(0.055, 0.080, 0.20), rim: c(0.85, 0.34, 0.20), below: c(0.05, 0.025, 0.025), sun: c(2.6, 1.25, 0.65), veins: 0.35, star: 0.1 }
+        Sky { hour: 9.0, top: c(0.085, 0.17, 0.42), rim: c(0.52, 0.56, 0.66), below: c(0.09, 0.075, 0.075), sun: c(3.2, 2.7, 2.1), veins: 0.12, star: 0.0 }
+        Sky { hour: 15.5, top: c(0.085, 0.18, 0.44), rim: c(0.54, 0.56, 0.62), below: c(0.09, 0.075, 0.07), sun: c(3.4, 2.8, 2.1), veins: 0.12, star: 0.0 }
+        Sky { hour: 17.8, top: c(0.055, 0.070, 0.20), rim: c(0.95, 0.40, 0.16), below: c(0.06, 0.028, 0.022), sun: c(3.0, 1.45, 0.60), veins: 0.3, star: 0.05 }
+        Sky { hour: 19.0, top: c(0.012, 0.010, 0.040), rim: c(0.36, 0.050, 0.040), below: c(0.018, 0.007, 0.010), sun: c(2.1, 0.78, 0.42), veins: 0.75, star: 0.45 }
+        Sky { hour: 21.0, top: c(0.006, 0.008, 0.028), rim: c(0.075, 0.030, 0.055), below: c(0.009, 0.006, 0.010), sun: c(0.26, 0.32, 0.55), veins: 1.0, star: 1.0 }
+        Sky { hour: 24.0, top: night.top, rim: night.rim, below: night.below, sun: night.sun, veins: 1.0, star: 1.0 }
+    ]
+}
+
+priv fn sky_at(hour: f32) -> Sky {
+    let all = hours()
+    for i in 1..9u64 {
+        if hour > all[i].hour { continue }
+        let a = all[i - 1]
+        let b = all[i]
+        let t = (hour - a.hour) / (b.hour - a.hour)
+        let k = t * t * (3.0 - 2.0 * t)
+        return Sky {
+            hour, top: a.top.lerp(b.top, k), rim: a.rim.lerp(b.rim, k), below: a.below.lerp(b.below, k), sun: a.sun.lerp(b.sun, k)
+            veins: a.veins + (b.veins - a.veins) * k, star: a.star + (b.star - a.star) * k
+        }
+    }
+    all[8]
+}
+
+pub fn Land.new(mut w: bxr.World) -> Land {
+    let skin = w.material(skin_look(1.0))
+    let floor = w.mesh(bxr.geo.plane(PLAIN * 2.0, PLAIN * 2.0, 8))
+    let plain = w.spawn(floor, skin, math.Vec3.ZERO)
+    w.set_name(plain, "ground")
+    w.set_color(plain, 0xffff_ffff)
+    // Lines every ten metres, for how far away things are and how fast one goes.
+    let lines = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GRID, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, color: c(0.9, 0.25, 0.22), opacity: 0.30
+        params: math.Vec4.new(10.0, 0.05, 30.0, 150.0)
+    })
+    let sheet = w.mesh(metres(bxr.geo.plane(320.0, 320.0, 4)))
+    let grid = w.spawn(sheet, lines, c(0.0, 0.004, 0.0))
+    w.set_pickable(grid, false)
+
+    let light = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE, emissive: math.Vec3.ONE, params: math.Vec4.new(0.0, 2.0, 0.4, 0.0) })
+    let haze = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE, emissive: math.Vec3.ONE, params: math.Vec4.new(0.0, 2.0, 9.0, 0.0) })
+    let ball = w.mesh(bxr.geo.icosphere(1.0, 3))
+    let speck = w.mesh(bxr.geo.icosphere(1.0, 0))
+    let spark = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_ADDITIVE })
+    let sun = w.spawn(ball, light, math.Vec3.ZERO)
+    let glow = w.spawn(ball, haze, math.Vec3.ZERO)
+    w.set_pickable(sun, false)
+    w.set_pickable(glow, false)
+    let stars: Vec<bxr.Entity> = []
+    let star_dirs: Vec<math.Vec3> = []
+    for i in 0..STARS {
+        let a = bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 1)) * std.f32.TAU
+        // As many low as high would crowd the top of the sky.
+        let y = 0.04 + 0.95 * bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 2))
+        let r = std.f32.sqrt(1.0 - y * y)
+        let e = w.spawn(speck, spark, math.Vec3.ZERO)
+        w.set_scale(e, math.Vec3.splat(0.35 + 0.9 * std.f32.pow(bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 3)), 5.0)))
+        w.set_pickable(e, false)
+        stars.push(e)
+        star_dirs.push(c(r * std.f32.cos(a), y, r * std.f32.sin(a)))
+    }
+    let water_look = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_WET, color: c(0.012, 0.030, 0.040), opacity: 0.78, roughness: 0.06, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
+        params: math.Vec4.new(0.10, 0.9, 0.0, 1.6)
+    })
+    let lake = w.spawn(floor, water_look, math.Vec3.ZERO)
+    w.set_shown(lake, false)
+    w.set_pickable(lake, false)
+    Land { plain, grid, sun, glow, stars, star_dirs, lake, water_look, skin }
+}
+
+/// Dark and wet, with veins that glow as much as the dark lets them.
+priv fn skin_look(veins: f32) -> bxr.Material {
+    bxr.Material {
+        shade: bxr.abi.SHADE_WET, color: c(0.020, 0.0105, 0.0125), roughness: 0.13
+        emissive: c(0.42, 0.018, 0.022).scale(veins), params: math.Vec4.new(0.016, 0.75, 0.022, 0.05)
+    }
+}
+
+/// A plane whose texture is measured in cells of the grid.
+priv fn metres(move m: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    for i in 0..m.vertex_count() { let p = m.position(i); m.set_uv(i, math.Vec2.new(p.x, p.z)) }
+    m
+}
+
+/// Where the light comes from at an hour: the sun, or at night the moon.
+priv fn light_from(hour: f32) -> math.Vec3 {
+    let day = hour >= 5.6 && hour <= 19.6
+    let u = if day { (hour - 5.6) / 14.0 } else { std.f32.rem_euclid(hour - 19.6, 24.0) / 10.0 }
+    let high = std.f32.sin(u * std.f32.PI)
+    // It never quite touches the horizon, or every shadow would run for ever.
+    let lift = 0.06 + high * (if day { 0.95 } else { 0.75 })
+    let a = (u - 0.5) * 1.5
+    c(std.f32.sin(a) * 0.8, lift, -std.f32.cos(a) * 0.9 + high * 0.25).normalize_or_zero()
+}
+
+pub fn Land.step(mut l: Land, mut w: bxr.World, f: bxr.input.Frame) {
+    l.clock += f.dt
+    let ar = f.mode == bxr.abi.MODE_AR
+    let away = l.goal - l.hour
+    if away.abs() > 0.001 {
+        if away > 12.0 { away -= 24.0 } else if away < -12.0 { away += 24.0 }
+        let step = std.f32.clamp(away, -f.dt * 4.0, f.dt * 4.0)
+        l.hour = std.f32.rem_euclid(l.hour + step, 24.0)
+        if (l.hour - l.goal).abs() < 0.002 { l.hour = l.goal }
+    }
+    if (l.hour - l.lit).abs() > 0.004 { l.light(mut w) }
+    l.wet += (l.depth - l.wet) * (1.0 - std.f32.exp(-f.dt * 0.8))
+    if (l.wet - l.depth).abs() < 0.002 { l.wet = l.depth }
+
+    let head = f.head.pos
+    w.set_shown(l.plain, !ar)
+    w.set_shown(l.grid, !ar)
+    w.set_pos(l.grid, c(std.f32.round(head.x / 10.0) * 10.0, 0.004, std.f32.round(head.z / 10.0) * 10.0))
+    w.set_param(l.plain, l.clock * 0.22)
+    w.set_shown(l.lake, !ar && l.wet > 0.004)
+    if l.wet > 0.004 { w.set_pos(l.lake, c(0.0, l.wet, 0.0)); w.set_param(l.lake, l.clock * 0.35) }
+    let up = light_from(l.hour)
+    w.set_shown(l.sun, !ar)
+    w.set_shown(l.glow, !ar)
+    w.set_pos(l.sun, head.add(up.scale(880.0)))
+    w.set_pos(l.glow, head.add(up.scale(860.0)))
+    for i in 0..STARS {
+        w.set_shown(l.stars[i], !ar && l.bright > 0.02)
+        if l.bright > 0.02 { w.set_pos(l.stars[i], head.add(l.star_dirs[i].scale(850.0))) }
+    }
+}
+
+priv fn Land.light(mut l: Land, mut w: bxr.World) {
+    l.lit = l.hour
+    let s = sky_at(l.hour)
+    let up = light_from(l.hour)
+    let day = l.hour >= 5.6 && l.hour <= 19.6
+    w.env.sky_top = s.top
+    w.env.sky_horizon = s.rim
+    w.env.sky_ground = s.below
+    w.env.sun_dir = up.neg()
+    w.env.sun_color = s.sun
+    w.env.exposure = 1.15
+    w.env.fog_start = 140.0
+    w.env.fog_end = 880.0
+    w.update_material(l.skin, skin_look(s.veins))
+    let low = 1.0 - std.f32.clamp(up.y * 1.6, 0.0, 1.0)
+    let hue = if day { c(1.0, 0.85 - 0.5 * low, 0.65 - 0.52 * low) } else { c(0.75, 0.82, 1.0) }
+    w.set_scale(l.sun, math.Vec3.splat(if day { 16.0 + 16.0 * low } else { 12.0 }))
+    w.set_color(l.sun, bxr.rgba(hue.x, hue.y, hue.z, 1.0))
+    w.set_param(l.sun, if day { 1.4 } else { 0.4 })
+    w.set_scale(l.glow, math.Vec3.splat(if day { 150.0 + 120.0 * low } else { 80.0 }))
+    w.set_color(l.glow, bxr.rgba(hue.x, hue.y, hue.z, 1.0))
+    w.set_param(l.glow, if day { -0.1 } else { -0.7 })
+    l.bright = s.star
+    for i in 0..STARS {
+        let k = s.star * (0.35 + 0.65 * bxr.geo.unit(bxr.geo.hash2(5, i.to_i32(), 4)))
+        w.set_color(l.stars[i], bxr.rgba(k, k * 0.94, k * 0.9, 1.0))
+    }
+}
+
+/// An hour in words or as a number.
+fn hour_of(s: str) -> Option<f32> {
+    match std.text.ascii_lower_str(s) {
+        "midnight" => .Some(0.0), "night" => .Some(22.5), "dawn" | "sunrise" => .Some(6.3), "morning" => .Some(8.5), "noon" | "midday" | "day" => .Some(12.5)
+        "afternoon" => .Some(15.5), "evening" => .Some(17.8), "sunset" => .Some(18.3), "dusk" => .Some(19.0)
+        _ => try { .Some(std.num.parse_f64(s)?.to_f32()) } catch { _ => .None }
+    }
+}

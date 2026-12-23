@@ -1,0 +1,89 @@
+/// The plain as somebody uses it: with orders like an agent's and frames like a headset's.
+namespace playground
+
+struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32> }
+
+fn start(mode: u32) -> Sim {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.mode = mode
+    f.dt = 1.0 / 72.0
+    f.head = bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.IDENTITY }
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    Sim {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn Sim.run(mut s: Sim, seconds: f32) {
+    for _ in 0..(seconds * 72.0).to_u64() {
+        s.f.time += s.f.dt
+        let f = s.f
+        s.w.rig.apply(mut f)
+        s.w.begin()
+        update(mut s.g, mut s.w, f)
+        s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+    }
+}
+
+fn Sim.ask(mut s: Sim, name: str, args: str) -> str { tool(mut s.g, mut s.w, name, args) }
+
+/// Seconds a driver without hands needs for two laps, and the worst that happened to them.
+priv fn drive_round(track: str, car: str, most: f32) -> (u32, f32, f32) {
+    let s = start(bxr.abi.MODE_FLAT)
+    let said = s.ask("track", track)
+    assert std.text.starts_with(said, "Laid a track")
+    assert !std.text.contains(said, "Not done")
+    s.ask("build", "{\"from\":\"$car\",\"pilot\":\"race\",\"name\":\"driver\"}")
+    let .Some(i) = s.g.find_thing("driver") else { assert false; return (0, 0.0, 0.0) }
+    s.g.yard.set_on_road(i, -8.0)
+    let race = Race {}
+    let off: f32 = 0.0
+    let low: f32 = 1.0
+    let gone: f32 = 0.0
+    while gone < most && race.laps < 2 {
+        s.run(0.1)
+        gone += 0.1
+        let t = s.g.yard.things[i]
+        let _ = race.follow(s.g.track.road, t.pos, t.rot, "", 0.1)
+        if s.g.track.road.find(t.pos) is .Some(at) { if at.surface != bxr.phys.ON_TARMAC && at.surface != bxr.phys.ON_KERB { off += 0.1 } } else { off += 0.1 }
+        low = std.f32.min(low, t.rot.mul_vec3(math.Vec3.Y).y)
+    }
+    dbg("$track: laps ${race.laps}, best ${lap_time(race.best)}, off ${metre(off)} s, tilt ${lap_time(low)}, ${metre(gone)} s")
+    (race.laps, off, low)
+}
+
+test "the comet hopper drives round an oval by itself and stays on it" {
+    let (laps, off, low) = drive_round("{\"shape\":\"oval\"}", "comet hopper", 110.0)
+    assert laps == 2
+    assert off < 0.5
+    assert low > 0.85
+}
+
+test "a car drives the circuit" {
+    let (laps, off, low) = drive_round("{\"shape\":\"circuit\"}", "car", 170.0)
+    assert laps == 2
+    assert off < 3.0
+    assert low > 0.8
+}
+
+test "a figure of eight goes over itself on a bridge" {
+    let (laps, off, low) = drive_round("{\"shape\":\"figure eight\"}", "comet hopper", 170.0)
+    assert laps == 2
+    assert off < 3.0
+    assert low > 0.7
+}
+
+test "a mountain road is driven up and down" {
+    let (laps, off, low) = drive_round("{\"shape\":\"mountain\"}", "comet hopper", 240.0)
+    assert laps == 2
+    assert off < 5.0
+    assert low > 0.6
+}
