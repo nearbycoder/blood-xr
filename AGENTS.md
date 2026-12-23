@@ -62,6 +62,8 @@ prints a package's signatures.
   `bxr.ui.light(hex, exposure)` for an exact screen colour.
 - `World.finish` is what empties the event queue, so a test loop without it grows.
 - Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
+- Move the player with `bxr.interact.Locomotion.step`, which knows hands, controllers and keys. Setting
+  `w.rig` takes effect from the next frame.
 - `math.Quat.mul_vec3` normalises every time. In a hot loop, cache a `Mat3`.
 - `Vec3` maths doesn't turn into vector code by itself. Write hot loops with `simd<f32, 4>`.
 - `Vec.reserve(n)` reserves `n` beyond the current length. Reserve when things are added, so that
