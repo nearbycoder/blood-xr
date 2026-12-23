@@ -1,0 +1,172 @@
+/// What edits put in falls, rests, is carried and thrown, and costs nothing while it isn't there.
+namespace bxr.solid
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+struct Place { w: bxr.World, p: bxr.phys.Physics, g: Guests }
+
+fn place() -> Place {
+    let p = bxr.phys.Physics.new()
+    let _ = p.add(bxr.phys.Body { shape: .Plane, kind: .Static })
+    Place { w: bxr.World.new(), p, g: Guests.new() }
+}
+
+/// Puts a mesh in as an edit would.
+fn Place.put(mut s: Place, move m: bxr.geo.Mesh, at: math.Vec3, firm: bxr.Firm, rests: bool = false) -> bxr.Entity {
+    let mesh = s.w.mesh(move m)
+    let look = s.w.material(bxr.Material {})
+    let e = s.w.spawn(mesh, look, at)
+    s.w.guests.push(bxr.Guest { e, firm, rev: 1, rests })
+    e
+}
+
+fn Place.run(mut s: Place, frames: u64) {
+    for _ in 0..frames { s.g.follow(s.w, mut s.p, []); s.p.step(1.0 / 72.0); s.g.show(mut s.w, s.p) }
+}
+
+fn Place.hold(mut s: Place, a: bxr.interact.Actor, frames: u64) -> bool {
+    let has = false
+    for _ in 0..frames {
+        s.g.follow(s.w, mut s.p, [])
+        has = s.g.carry(mut s.w, mut s.p, [bxr.interact.Actor.new(0), a], [false; 2], 1.0 / 72.0)[1]
+        s.p.step(1.0 / 72.0)
+        s.g.show(mut s.w, s.p)
+    }
+    has
+}
+
+fn hand(at: math.Vec3, down: bool, held: bool) -> bxr.interact.Actor {
+    let pose = bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY }
+    bxr.interact.Actor { hand: 1, kind: bxr.abi.HAND_CONTROLLER, active: true, grip: pose, aim: pose, pinch: at, tip: at, grab: bxr.interact.Button { down, held } }
+}
+
+/// A table: a top on four legs.
+fn table() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    m.append(bxr.geo.cuboid(v3(1.2, 0.05, 0.8)), math.Transform.from_translation(v3(0.0, 0.72, 0.0)))
+    for i in 0..4u64 {
+        m.append(bxr.geo.cuboid(v3(0.06, 0.7, 0.06)), math.Transform.from_translation(v3(if i % 2 == 0 { -0.55 } else { 0.55 }, 0.35, if i < 2 { -0.35 } else { 0.35 })))
+    }
+    m
+}
+
+test "a loose one falls on the floor and lies there" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(v3(0.3, 0.2, 0.3)), v3(0.0, 1.5, -1.0), .Loose)
+    s.run(200)
+    assert (s.w.pos(e).y - 0.1).abs() < 0.01
+    assert s.p.awake_count() == 0
+}
+
+test "a resting one hangs in the air until something hits it" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.3)), v3(0.0, 1.5, -1.0), .Loose, true)
+    s.run(100)
+    assert s.w.pos(e) == v3(0.0, 1.5, -1.0)
+    let _ = s.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.1 }, pos: v3(0.0, 2.2, -1.0) })
+    s.run(200)
+    assert s.w.pos(e).y < 0.3
+}
+
+test "a fixed one is stood on, and keeps the room below its top" {
+    let s = place()
+    let e = s.put(table(), v3(0.0, 0.0, -2.0), .Fixed)
+    let on = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 1.3, -2.0), .Loose)
+    s.run(200)
+    assert (s.w.pos(on).y - 0.845).abs() < 0.02
+    assert s.w.pos(e) == v3(0.0, 0.0, -2.0)
+    let .Some(top) = s.p.raycast(v3(0.3, 3.0, -2.0), math.Vec3.NEG_Y, 5.0) else { assert false; return }
+    assert (top.point.y - 0.745).abs() < 0.01
+    assert s.p.raycast(v3(-3.0, 0.3, -2.0), math.Vec3.X, 6.0) is .None
+}
+
+test "a ball is few boxes and a table no more than it needs" {
+    let s = place()
+    let ball = s.put(bxr.geo.sphere(0.3, 24, 16), math.Vec3.ZERO, .Loose)
+    let desk = s.put(table(), math.Vec3.ZERO, .Fixed)
+    let b = boxes(s.w, ball, true, FEW)
+    let t = boxes(s.w, desk, false, MORE)
+    dbg("ball ${b.len()} table ${t.len()}")
+    assert b.len() > 0 && b.len() <= FEW
+    assert t.len() >= 5 && t.len() <= MORE
+    for q in t { if q.shape is .Box { half } { assert half.x <= 0.601 && q.pos.y + half.y <= 0.7451 } }
+}
+
+test "a hand takes it and throws it" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 0.1, -1.0), .Loose)
+    s.run(60)
+    assert s.hold(hand(v3(0.0, 0.15, -0.92), true, true), 1)
+    for i in 0..30u64 { let _ = s.hold(hand(v3(0.0, 0.15 + i.to_f32() * 0.03, -0.92), false, true), 1) }
+    assert s.hold(hand(v3(0.0, 1.05, -0.92), false, true), 40)
+    assert (s.w.pos(e).y - 1.0).abs() < 0.03
+    for i in 0..10u64 { let _ = s.hold(hand(v3(0.0, 1.05, -0.92 - i.to_f32() * 0.05), false, true), 1) }
+    assert !s.hold(hand(v3(0.0, 1.05, -1.4), false, false), 1)
+    let from = s.w.pos(e).z
+    s.run(30)
+    assert s.w.pos(e).z < from - 0.8
+}
+
+test "it is taken from afar along the ray, and a fixed one isn't" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.3)), v3(0.0, 1.0, -4.0), .Loose, true)
+    let _ = s.put(bxr.geo.cuboid(math.Vec3.splat(0.3)), v3(2.0, 1.0, -4.0), .Fixed)
+    assert !s.hold(hand(v3(2.0, 1.0, 0.0), true, true), 1)
+    assert !s.hold(hand(v3(1.0, 1.0, 0.0), true, true), 1)
+    assert s.hold(hand(v3(0.0, 1.0, 0.0), true, true), 1)
+    assert s.hold(hand(v3(0.5, 1.2, 0.0), false, true), 60)
+    assert s.w.pos(e).distance(v3(0.5, 1.2, -4.0)) < 0.05
+}
+
+test "an edit moves it, sizes it and takes it away" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 1.0, -1.0), .Loose)
+    s.run(120)
+    s.w.set_pos(e, v3(0.5, 1.4, -1.0))
+    s.run(60)
+    assert s.w.pos(e) == v3(0.5, 1.4, -1.0)
+    s.w.set_scale(e, math.Vec3.splat(2.0))
+    s.w.set_pos(e, v3(0.5, 0.5, -1.0))
+    s.run(1)
+    let .Some(hit) = s.p.raycast(v3(0.5, 3.0, -1.0), math.Vec3.NEG_Y, 5.0) else { assert false; return }
+    assert (hit.point.y - 0.7).abs() < 0.01
+    s.w.despawn(e)
+    s.w.guests.clear()
+    s.run(1)
+    assert s.g.count() == 0 && s.p.count() == 1
+}
+
+test "a new shape goes on falling as the old one did" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 5.0, -1.0), .Loose)
+    s.run(30)
+    s.w.guests[0].rev = 2
+    s.w.guests[0].rests = true
+    s.run(1)
+    let .Some(id) = s.g.body(e) else { assert false; return }
+    assert s.p.velocity(id).y < -3.0
+}
+
+test "one that the experience moves gets no body" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 1.0, -1.0), .Loose)
+    s.g.follow(s.w, mut s.p, [])
+    assert s.g.count() == 1
+    s.g.follow(s.w, mut s.p, [e])
+    assert s.g.count() == 0
+}
+
+test "nothing is allocated in a warm frame, with some or with none" {
+    let s = place()
+    s.run(3)
+    let none = std.perf.heap_allocs()
+    s.run(20)
+    assert std.perf.heap_allocs() == none
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 1.0, -1.0), .Loose)
+    let _ = s.put(table(), v3(0.0, 0.0, -1.0), .Fixed)
+    s.run(200)
+    let some = std.perf.heap_allocs()
+    s.run(50)
+    assert std.perf.heap_allocs() == some
+    let _ = e
+}

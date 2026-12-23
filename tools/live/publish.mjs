@@ -42,7 +42,7 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), 
     writeFileSync(join(work, 'workspace.blood'), readFileSync(join(root, 'workspace.blood')));
     const exports = join(work, folder, 'exports.blood');
     writeFileSync(exports, (edit ? withoutAgent : withoutLive)(readFileSync(exports, 'utf8')));
-    for (const file of globSync('engine/live/*.blood', { cwd: work })) {
+    for (const file of globSync(['engine/live/*.blood', `${folder}/*.blood`], { cwd: work })) {
       const path = join(work, file);
       const source = readFileSync(path, 'utf8');
       if (source.includes('//+agent')) writeFileSync(path, withoutAgent(source));
