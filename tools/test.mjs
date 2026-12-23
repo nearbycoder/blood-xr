@@ -59,7 +59,9 @@ function buildAll() {
  */
 const PARTS = {
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
-  menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'waits for the menu', 'song in the slicer|choices last|music waits'],
+  menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'carried by its bar', 'waits for the menu', 'song in the slicer|choices last|music waits'],
+  'live-panel': ['asked by voice|outlives a rebuild'],
+  'live-panel-move': ['by a ray|by hand|a list'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song'],
 };

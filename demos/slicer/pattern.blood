@@ -40,33 +40,11 @@ pub struct Setup {
     pub stop: f32 = NEVER
 }
 
-/// How much is asked of the player `at` seconds into a song, 0 to 1. It rises over the first minute,
-/// follows the music up and down, and starts higher in harder songs.
-fn heat(t: Track, level: Level, at: f32, bar: u64) -> f32 {
-    let by: f32 = match level { .Gentle => -0.30, .Usual => 0.0, .Busy => 0.26 }
-    let rise = std.f32.clamp(at / 65.0, 0.0, 1.0)
-    std.f32.clamp(0.06 + 0.36 * rise + 0.36 * t.force(bar) + 0.05 * (t.level.to_f32() - 3.0) + by, 0.0, 1.0)
-}
+/// Each record holds the arrival time in the file, the two difficulty thresholds,
+/// the lane and a swing per level. Decode only when starting or seeking a round.
+priv fn digit(score: str, i: u64) -> u32 { (score.byte(i) - 48).to_u32() }
 
-/// Seconds between one shape and the next, whichever hand they are for, and between two for the same
-/// hand. Seconds and not beats, because arms are no faster in a fast song.
-fn pace(s: Setup, heat: f32) -> (f32, f32) {
-    if s.one {
-        let gap = 0.95 - 0.55 * heat
-        return (gap, gap)
-    }
-    let gap = 0.90 - 0.64 * heat
-    (gap, std.f32.max(gap * 1.35, 0.33))
-}
-
-/// How well a shape would sit on a sixteenth: what is heard there, and where it is in the bar.
-priv fn pull(t: Track, i: u64) -> f32 {
-    let place: f32 = if i % 16 == 0 { 3.0 } else if i % 4 == 0 { 2.0 } else if i % 2 == 0 { 0.4 } else { -1.2 }
-    t.hit(i).to_f32() + place + if t.note(i) != 0 { 0.8 } else { 0.0 }
-}
-
-/// Writes a round into `out`, in order of time. The same song and setup always give the same round.
-/// Allocates nothing once `out` has held one.
+/// Writes a round into `out`, in order of time. Allocates nothing once it has held one.
 pub fn compose_round(t: Track, s: Setup, mut out: Vec<Note>) {
     out.clear()
     let rng = bxr.anim.Rng.new(s.seed)
@@ -74,90 +52,31 @@ pub fn compose_round(t: Track, s: Setup, mut out: Vec<Note>) {
         compose_idle(t, s, mut rng, mut out)
         return
     }
-    let step = t.spb() * 0.25
-    let was: [Note; 2] = [Note { beat: 0.0, hand: 0, shape: 0, x: -0.4, y: 0.0, angle: 0.0 }; 2]
-    was[1].x = 0.4
-    // Seconds of the last shape for each hand, the last of all, and the last pair.
-    let last: [f32; 2] = [-9.0; 2]
-    let before: f32 = -1.0
-    let pair: f32 = -9.0
-    let hand = if s.one { s.hand } else { RIGHT }
-    let high: f32 = 0.0
-    let end = t.steps()
-    for i in 0..end {
-        if i.to_f32() * 0.25 >= s.stop { break }
-        let at = i.to_f32() * step
-        if t.note(i) != 0 { high = (t.note(i).to_f32() - 3.0) * 0.5 }
-        let heat = heat(t, s.level, at, i / BAR)
-        let (gap, own) = pace(s, heat)
-        if at - before < gap - 0.01 { continue }
-        let here = pull(t, i)
-        // The longer nothing has come, the less it takes.
-        if here < 9.0 - 4.2 * heat - 1.6 * (at - before - gap) { continue }
-        // Something stronger just ahead would be lost if this one were taken.
-        let near = (gap * 0.75 / step).to_u64()
-        let better = false
-        for j in 1..=near { if i + j < end && pull(t, i + j) > here + 1.1 { better = true } }
-        if better { continue }
-        let y = if t.note(i) != 0 { high } else { std.f32.clamp(high + rng.range(-0.8, 0.8), -1.0, 1.0) }
-        let both = i % 4 == 0 && t.hit(i) >= 7 && heat > 0.42 && at - pair > 7.5 - 5.5 * heat
-        let beat = i.to_f32() * 0.25
-        if s.one {
-            let a = place(s, at, was[0], y, mut rng)
-            a.beat = beat
-            a.hand = if rng.unit() < 0.3 { 1 - s.hand } else { s.hand }
-            a.shape = shape_for(a.hand, at, mut rng)
-            if both {
-                // Two in a row along one line: a single swing takes both.
-                let (sin, cos) = std.f32.sin_cos(a.angle)
-                a.x = a.x * 0.3
-                a.y = a.y * 0.3
-                let b = a
-                a.x -= cos * 0.42
-                a.y -= sin * 0.72
-                b.x += cos * 0.42
-                b.y += sin * 0.72
-                out.push(a)
-                out.push(b)
-                pair = at
-            } else {
-                out.push(a)
-            }
-            was[0] = a
-            before = at
-            continue
+    let level = s.level.index()
+    for i in 0..(t.score.len() / 8) {
+        let k = 8 * i
+        let flags = digit(t.score, k + 3)
+        let threshold = if s.one { (flags / 4) % 4 } else { flags % 4 }
+        if threshold.to_u64() > level { continue }
+        let ms = digit(t.score, k) + 64 * digit(t.score, k + 1) + 4096 * digit(t.score, k + 2)
+        let beat = std.f32.max(0.0, (ms.to_f32() * 0.001 - t.offset) / t.spb())
+        if beat >= s.stop { break }
+        let lane = digit(t.score, k + 4)
+        let swing = digit(t.score, k + 5 + level)
+        let pair = !s.one && (flags & 16) != 0
+        let bold = flags / 32
+        let hand = if s.one { s.hand } else { swing % 2 }
+        let side: f32 = if hand == LEFT { -1.0 } else { 1.0 }
+        let width = 0.42 + 0.18 * (lane / 8).to_f32()
+        let y = ((lane % 8).to_f32() - 3.0) * 0.3
+        let turn = if s.one { swing / 16 } else { (swing / 2) % 8 }
+        let angle = turn.to_f32() * std.f32.PI * 0.25
+        let x = if s.one { (width - 0.63) * 1.7 } else { width }
+        let a = Note { beat, hand, shape: hand * 2 + bold, x: side * x, y, angle: if hand == LEFT { std.f32.PI - angle } else { angle } }
+        out.push(a)
+        if pair {
+            out.push(Note { hand: 1 - hand, shape: (1 - hand) * 2 + bold, x: -a.x, angle: std.f32.PI - a.angle, ..a })
         }
-        if both && at - last[0] > own - 0.01 && at - last[1] > own - 0.01 {
-            // Mirror images, so both hands do the same thing.
-            let a = place(Setup { hand: RIGHT, ..s }, at, was[1], y, mut rng)
-            a.beat = beat
-            a.hand = RIGHT
-            a.x = std.f32.max(a.x.abs(), 0.45)
-            a.shape = shape_for(RIGHT, at, mut rng)
-            let b = Note { hand: LEFT, x: -a.x, angle: std.f32.PI - a.angle, shape: shape_for(LEFT, at, mut rng), ..a }
-            out.push(b)
-            out.push(a)
-            was[0] = b
-            was[1] = a
-            last = [at; 2]
-            before = at
-            pair = at
-            continue
-        }
-        let h = (1 - hand).to_u64()
-        // Now and then the same hand goes twice, where it has had time to.
-        if rng.unit() < 0.22 || at - last[h] < own - 0.01 { h = 1 - h }
-        if at - last[h] < own - 0.01 { h = 1 - h }
-        if at - last[h] < own - 0.01 { continue }
-        hand = h.to_u32()
-        let n = place(Setup { hand, ..s }, at, was[h], y, mut rng)
-        n.beat = beat
-        n.hand = hand
-        n.shape = shape_for(hand, at, mut rng)
-        out.push(n)
-        was[h] = n
-        last[h] = at
-        before = at
     }
     if s.stop < NEVER {
         // Shapes that will never arrive, so that there is something in the air to stop with the song.
@@ -175,10 +94,9 @@ priv fn compose_idle(t: Track, s: Setup, mut rng: bxr.anim.Rng, mut out: Vec<Not
     let first = std.f32.ceil(s.from / every) * every
     for i in 0..96u64 {
         let hand = (i % 2).to_u32()
-        let n = place(Setup { hand, ..s }, 60.0, Note { beat: 0.0, hand, shape: 0, x: 0.0, y: 0.0, angle: 0.0 }, 0.0, mut rng)
-        n.beat = first + i.to_f32() * every
-        n.hand = hand
-        n.shape = shape_for(hand, 60.0, mut rng)
+        let side: f32 = if hand == LEFT { -1.0 } else { 1.0 }
+        let turn = rng.below(4).to_f32() * std.f32.PI * 0.25
+        let n = Note { beat: first + i.to_f32() * every, hand, shape: shape_for(hand, 60.0, mut rng), x: side, y: rng.range(-1.0, 1.0), angle: turn }
         out.push(n)
     }
 }
@@ -187,38 +105,6 @@ priv fn compose_idle(t: Track, s: Setup, mut rng: bxr.anim.Rng, mut out: Vec<Not
 priv fn shape_for(hand: u32, at: f32, mut rng: bxr.anim.Rng) -> u32 {
     let second = at >= 13.0 && rng.unit() < 0.35
     if hand == LEFT { if second { THORN } else { ALMOND } } else if second { GLOBE } else { LANTERN }
-}
-
-/// A place and a direction that follow from the last one for this hand.
-priv fn place(s: Setup, at: f32, was: Note, high: f32, mut rng: bxr.anim.Rng) -> Note {
-    let side: f32 = if s.hand == LEFT { -1.0 } else { 1.0 }
-    let quarter = std.f32.PI * 0.25
-    if s.idle {
-        let turn = rng.below(4).to_f32() * quarter
-        return Note { beat: 0.0, hand: s.hand, shape: 0, x: side, y: rng.range(-1.0, 1.0), angle: turn }
-    }
-    let x = if s.one {
-        // Never far from the last one, and across the middle as often as not.
-        let step = rng.range(0.45, 0.9) * if rng.unit() < 0.5 { -1.0f32 } else { 1.0 }
-        let to = was.x + step
-        if to.abs() > 0.9 { was.x - step } else { to }
-    } else if (was.x.abs() < 0.6) != (rng.unit() < 0.3) {
-        side
-    } else {
-        side * 0.4
-    }
-    // Rows are where the melody is, so high notes are high.
-    let y = std.f32.clamp(high, -1.0, 1.0)
-    if (x - was.x).abs() < 0.3 && (y - was.y).abs() < 0.5 { y = if was.y > 0.0 { was.y - 1.0 } else { was.y + 1.0 } }
-    // Half of the time the line runs on from the last shape, so one movement leads to the next.
-    let flowing = std.f32.atan2((y - was.y) * 0.5, x - was.x)
-    let kinds: u32 = if at < 9.0 { 2 } else { 4 }
-    let turn = if at >= 9.0 && rng.unit() < 0.5 {
-        std.f32.round(flowing / quarter)
-    } else {
-        (rng.below(kinds) * (4 / kinds)).to_f32()
-    }
-    Note { beat: 0.0, hand: s.hand, shape: 0, x, y, angle: std.f32.rem_euclid(turn, 4.0) * quarter }
 }
 
 // ── Where that is ──────────────────────────────────────────────────────────────────────────────

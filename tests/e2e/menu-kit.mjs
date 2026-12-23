@@ -8,6 +8,7 @@ export const SPOTS = {
   carryOn: [0.1, 0.104], third: (n) => [-0.13665 + 0.13665 * n, 0.031], half: (n) => [-0.1025 + 0.205 * n, 0.031],
   moving: [-0.1025, -0.042], picture: [0.1025, -0.042], head: [-0.173, 0.158],
   auto: [-0.1025, 0.078], smooth: [0.1025, 0.078], balanced: [-0.1025, -0.018], sharp: [0.1025, -0.018],
+  grip: [0.05, -0.28], pin: [-0.19, -0.28],
   row: (y, n) => [-0.0465 + 0.0995 * n, y],
 };
 /** The front of a button, before the pool's middle. */
@@ -72,6 +73,24 @@ const setUp = ({ abi, FRONT }) => {
     const pos = [h[0] - Math.sin(yaw) * 0.56, h[1] - 0.13, h[2] - Math.cos(yaw) * 0.56];
     const up = Math.atan2(0.13, 0.56);
     me.base = { pos, rot: mul([0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)], [-Math.sin(up / 2), 0, 0, Math.cos(up / 2)]) };
+  };
+  /** The pool as it is drawn, in the room and in the world, for a person who hasn't turned. The first time
+   * it has to be where `me.ahead` says, which is how it is told from the rest. */
+  me.pool = () => {
+    const { inst, draws, out } = app.menu.instance;
+    const rig = [0, 1, 2].map((i) => app.x.input[abi.IN_HEAD + i] - me.raw[abi.IN_HEAD + i]);
+    for (let d = 0; d < out[abi.OUT_DRAWS]; d++) {
+      const [mesh, , first, count] = draws.subarray(d * abi.DRAW_STRIDE);
+      if (me.poolMesh !== undefined && mesh !== me.poolMesh) continue;
+      for (let i = first; i < first + count; i++) {
+        const v = Array.from(inst.subarray(i * abi.INSTANCE_STRIDE, (i + 1) * abi.INSTANCE_STRIDE));
+        const pos = v.slice(0, 3).map((p, k) => p - rig[k]);
+        if (me.poolMesh === undefined && length(less(pos, me.base.pos)) > 0.002) continue;
+        me.poolMesh = mesh;
+        return { pos, rot: v.slice(4, 8), world: v.slice(0, 3), size: v[8] };
+      }
+    }
+    return null;
   };
   /** Presses a place on the open pool with a ray. */
   me.ray = async (at, side = 'right') => {

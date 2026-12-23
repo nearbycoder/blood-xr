@@ -56,6 +56,61 @@ for (const hands of [false, true]) {
   });
 }
 
+for (const hands of [false, true]) {
+  const how = hands ? 'a pinch' : 'a ray';
+  test(`carried by its bar with ${how}, it stays there, and opens there again`, async (t) => {
+    // The atrium can be walked through.
+    const { page, errors } = await visit(t, hands ? '/demos/hello/' : '/demos/atrium/', { hands });
+    const pool = () => page.evaluate(() => me.pool());
+    const far = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+    await page.evaluate((hands) => (hands ? me.openByFinger() : me.openByRay()), hands);
+    const before = await pool();
+    await page.evaluate(async ([grip, hands]) => {
+      const steps = 16;
+      if (hands) {
+        await me.pinch('right', me.spot(grip, 0.012));
+        const { right } = headset.hands;
+        const { x, y } = right.position;
+        for (let i = 1; i <= steps; i++) { right.position.x = x + 0.2 * i / steps; right.position.y = y + 0.06 * i / steps; await me.frame(); }
+        await me.frames(20);
+        right.updatePinchValue(0);
+      } else {
+        const from = me.spot(grip);
+        await me.aim('right', from, [0.25, 1.25, -0.15]);
+        headset.controllers.right.updateButtonValue('trigger', 1);
+        await me.frames(4);
+        for (let i = 1; i <= steps; i++) await me.aim('right', [from[0] + 0.25 * i / steps, from[1] + 0.06 * i / steps, from[2]]);
+        await me.frames(20);
+        headset.controllers.right.updateButtonValue('trigger', 0);
+      }
+      await me.frames(10);
+    }, [SPOTS.grip, hands]);
+    const moved = await pool();
+    assert.ok(far(moved.pos, before.pos) > 0.12, `it moved ${far(moved.pos, before.pos)} m`);
+    await shot(page, `moved-${hands ? 'hands' : 'controllers'}`);
+
+    // Its buttons went with it.
+    const carryOn = () => page.evaluate(([at, hands]) => { me.base = me.pool(); return hands ? me.poke(at) : me.ray(at); }, [SPOTS.carryOn, hands]);
+    await carryOn();
+    assert.equal(await page.evaluate(() => me.isOpen()), false);
+    // A step back, by foot. The world doesn't move, and neither does the menu in it.
+    await page.evaluate(async () => { headset.position.z += 0.4; await me.frames(5); });
+    if (!hands) await page.evaluate(async () => {
+      headset.controllers.left.updateAxes('thumbstick', 0, 1);
+      await me.frames(15);
+      headset.controllers.left.updateAxes('thumbstick', 0, 0);
+      await me.frames(5);
+    });
+    await page.evaluate(() => { app.menu.show(); return me.frames(40); });
+    const again = await pool();
+    assert.ok(far(again.world, moved.world) < 0.003, `it is ${far(again.world, moved.world)} m from where it was left`);
+    if (!hands) assert.ok(far(again.pos, moved.pos) > 0.05, 'the stick did carry the person');
+    await carryOn();
+    assert.equal(await page.evaluate(() => me.isOpen()), false);
+    assert.deepEqual(errors, []);
+  });
+}
+
 test('each level of picture takes effect at once and says so to the world', async (t) => {
   const { page, errors, choices } = await visit(t, '/demos/hello/');
   await page.evaluate(() => me.openByRay());
@@ -228,6 +283,9 @@ test('the first visit shows how to open it, once', async (t) => {
   await page.waitForFunction(() => app.renderer.overlay, null, { timeout: 10000 });
   await page.waitForTimeout(500);
   await shot(page, 'hint');
+  await page.evaluate(async () => { headset.primaryInputMode = 'hand'; await me.frames(20); });
+  await shot(page, 'hint-hands');
+  await page.evaluate(async () => { headset.primaryInputMode = 'controller'; await me.frames(10); });
   await page.evaluate(() => me.openByRay());
   assert.equal(await page.evaluate(() => localStorage.getItem('bxr.menu')), 'seen');
 });

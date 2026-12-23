@@ -39,6 +39,8 @@ const TRACK: f32 = 0.008
 const TOGGLE_W: f32 = 0.034
 const TOGGLE_H: f32 = 0.018
 const THUMB: f32 = 0.020
+/// How high the bar of a handle is.
+const GRIP: f32 = 0.012
 const LINE: f32 = 1.9
 /// Width of every outline: about 2.5 pixels on a Quest 3 from 0.6 m.
 const RULE: f32 = 0.0011
@@ -81,7 +83,7 @@ pub struct PanelStyle {
 }
 
 @derive(Copy, Eq)
-enum Kind { Row, Column, Stack, Label, Button, Toggle, Slider, Progress, Image, Spacer }
+enum Kind { Row, Column, Stack, Label, Button, Toggle, Slider, Progress, Handle, Image, Spacer }
 
 @derive(Copy)
 struct Elem {
@@ -110,6 +112,12 @@ struct Elem {
     h: f32 = 0.0
     /// Its text, or `NONE`.
     text: u32 = 0xffff_ffff
+    /// The small line under a button's words, or `NONE`.
+    about: u32 = 0xffff_ffff
+    /// Takes its room but isn't there; see `reveal`.
+    gone: bool = false
+    /// Lit whatever the hands do; see `light`.
+    lit: bool = false
     /// Drawn state, easing towards what the hands ask for.
     glow: f32 = 0.0
     sink: f32 = 0.0
@@ -120,11 +128,14 @@ struct Elem {
 pub struct Panel {
     priv kit: Kit
     priv pose: bxr.input.Pose
+    /// Times the size it was laid out at.
+    priv zoom: f32
     priv elems: Vec<Elem>
     /// Containers still being filled.
     priv open: Vec<u64>
     /// The words of each element until `build` turns them into texts.
     priv words: Vec<str>
+    priv abouts: Vec<str>
     priv texts: Vec<Text>
     /// The rim and face, then each element's, in element order.
     priv slabs: Vec<Slab>
@@ -134,7 +145,7 @@ pub struct Panel {
     priv moved: bool
     priv blend: u32
     /// Easing back in front of the head; see `follow`.
-    priv chasing: bool
+    priv chase: Chase
     pointers: [Pointer; 4]
     pokes: [Poke; 4]
 }
@@ -150,8 +161,8 @@ pub fn Panel.new(kit: Kit, style: PanelStyle) -> Panel {
         width: fixed(style.width), height: fixed(style.height)
     }
     Panel {
-        kit, pose: bxr.input.Pose.IDENTITY, elems: [root], open: [0], words: [""], texts: []
-        slabs: [], pictures: [], built: false, shown: true, moved: true, chasing: false, blend: 0
+        kit, pose: bxr.input.Pose.IDENTITY, zoom: 1.0, elems: [root], open: [0], words: [""], abouts: [""], texts: []
+        slabs: [], pictures: [], built: false, shown: true, moved: true, chase: Chase {}, blend: 0
         pointers: [Pointer {}; 4], pokes: [Poke {}; 4]
     }
 }
@@ -163,6 +174,7 @@ priv fn Panel.add(mut p: Panel, e: Elem, words: str) -> Id {
     assert !p.built
     p.elems.push(e)
     p.words.push(words.clone())
+    p.abouts.push("")
     let i = p.elems.len() - 1
     p.elems[i].end = i + 1
     Id { raw: i.to_u32() }
@@ -205,8 +217,28 @@ pub fn Panel.button(mut p: Panel, s: str) -> Id {
 /// A button in the accent colour, for the one action a panel is about.
 pub fn Panel.primary(mut p: Panel, s: str) -> Id {
     let id = p.button(s)
-    p.elems[id.raw.to_u64()].primary = true
+    p.accent(id)
     id
+}
+
+/// Gives a button the accent colour, for the one that is chosen among several, or a label, for words
+/// that mustn't be missed. Call before [`Panel.build`].
+pub fn Panel.accent(mut p: Panel, id: Id) {
+    assert !p.built
+    p.elems[id.raw.to_u64()].primary = true
+}
+
+/// A button with a small, quiet line under its words. Give it room for both with [`Panel.size`].
+pub fn Panel.button_about(mut p: Panel, s: str, about: str) -> Id {
+    let id = p.button(s)
+    p.abouts[id.raw.to_u64()] = about.clone()
+    id
+}
+
+/// A bar to take hold of: a press on it is the start of moving something. See [`Holder`], which has
+/// one and does the moving.
+pub fn Panel.handle(mut p: Panel) -> Id {
+    p.add(Elem { kind: .Handle, end: 0, width: .Grow, height: .Fit }, "")
 }
 
 /// Words on the left and a switch on the right; the whole width is the target.
@@ -255,7 +287,7 @@ pub fn Panel.align(mut p: Panel, id: Id, align: Align) {
 
 // ── Layout ─────────────────────────────────────────────────────────────────────────────────────
 
-fn Elem.touchable(e: Elem) -> bool { e.kind == .Button || e.kind == .Toggle || e.kind == .Slider }
+fn Elem.touchable(e: Elem) -> bool { e.kind == .Button || e.kind == .Toggle || e.kind == .Slider || e.kind == .Handle }
 
 priv fn Elem.holds(e: Elem) -> bool { e.kind == .Row || e.kind == .Column || e.kind == .Stack }
 
@@ -291,9 +323,9 @@ priv fn Panel.word_width(p: Panel, i: u64) -> f32 {
     let words = measure(p.words[i], e.size)
     match e.kind {
         .Label => words
-        .Button => words + PAD * 2.0
+        .Button => std.f32.max(words, measure(p.abouts[i], p.kit.theme.note)) + PAD * 2.0
         .Toggle => words + PAD + TOGGLE_W
-        .Slider | .Progress => 0.12
+        .Slider | .Progress | .Handle => 0.12
         _ => 0.0
     }
 }
@@ -306,7 +338,7 @@ priv fn Panel.own_height(p: Panel, i: u64) -> f32 {
             let style = TextStyle { size: e.size, wrap: e.w, line_height: LINE }
             layout(p.words[i], style, mut glyphs).lines.to_f32() * LINE * e.size
         }
-        .Button | .Toggle | .Slider => p.kit.theme.control
+        .Button | .Toggle | .Slider | .Handle => p.kit.theme.control
         .Progress => TRACK
         _ => 0.0
     }
@@ -395,8 +427,10 @@ pub fn Panel.build(mut p: Panel, mut w: bxr.World, pose: bxr.input.Pose) {
     p.slab(mut w, 0, math.Vec3.ZERO, root.w, root.h, SlabStyle {
         role: .Face, material: k.solid, radius: r, depth: THICK * 0.5
     })
+    p.shine(mut w, 0, math.Vec3.ZERO, root.w, root.h, r)
     for i in 1..p.elems.len() { p.make(mut w, i) }
     p.words.clear()
+    p.abouts.clear()
     p.update(mut w, 0.0, p.blend)
 }
 
@@ -422,6 +456,7 @@ priv fn Panel.make(mut p: Panel, mut w: bxr.World, i: u64) {
                 role: .Cap, material: if e.primary { k.accent } else { k.solid }
                 radius: t.control_radius - RULE, depth: cap
             })
+            p.shine(mut w, i, mid.add(up(RAISE)), e.w, e.h, std.f32.min(t.control_radius, e.h * 0.5))
         }
         .Toggle => {
             let at = mid.add(math.Vec3.new((e.w - TOGGLE_W) * 0.5, 0.0, 0.0))
@@ -438,6 +473,9 @@ priv fn Panel.make(mut p: Panel, mut w: bxr.World, i: u64) {
             })
         }
         .Progress => p.trough(mut w, i, mid, e.w, TRACK)
+        .Handle => p.slab(mut w, i, mid.add(up(0.005)), e.w * 0.72, GRIP, SlabStyle {
+            role: .Grip, material: k.ink, radius: GRIP, depth: 0.005
+        })
         .Image => {
             let material = w.material(bxr.Material {
                 shade: bxr.abi.SHADE_UNLIT, texture: e.texture, color: math.Vec3.splat(2.0 / k.pen.exposure)
@@ -460,7 +498,26 @@ priv fn Panel.make(mut p: Panel, mut w: bxr.World, i: u64) {
         }
         p.elems[i].text = p.texts.len().to_u32()
         p.texts.push(Text.new(mut w, k, p.words[i], p.text_pose(p.elems[i]), style))
+        if !p.abouts[i].is_empty() {
+            style.size = t.note
+            style.color = t.muted
+            p.elems[i].about = p.texts.len().to_u32()
+            p.texts.push(Text.new(mut w, k, p.abouts[i], p.about_pose(p.elems[i]), style))
+        }
     }
+}
+
+/// The light a wet surface throws back: a streak and a drop along its upper left edge.
+priv fn Panel.shine(mut p: Panel, mut w: bxr.World, i: u64, at: math.Vec3, wide: f32, high: f32, r: f32) {
+    if p.kit.theme.gloss == 0 { return }
+    let thick: f32 = if i == 0 { 0.0020 } else { 0.0024 }
+    let from = at.x - wide * 0.5 + std.f32.max(r * 0.75, 0.006)
+    let y = at.y + high * 0.5 - thick * 0.5 - (if i == 0 { 0.0042 } else { 0.0040 })
+    let long = std.f32.min((wide - r * 1.5) * (if i == 0 { 0.55 } else { 0.42 }), 0.16)
+    if long < thick * 2.0 { return }
+    let style = SlabStyle { role: .Gloss, material: p.kit.line, radius: thick, depth: 0.0003 }
+    p.slab(mut w, i, math.Vec3.new(from + long * 0.5, y, at.z + 0.0004), long, thick, style)
+    p.slab(mut w, i, math.Vec3.new(from + long + thick * 2.0, y, at.z + 0.0004), thick * 1.6, thick, style)
 }
 
 priv fn up(z: f32) -> math.Vec3 { math.Vec3.new(0.0, 0.0, z) }
@@ -483,7 +540,7 @@ priv fn Panel.trough(mut p: Panel, mut w: bxr.World, i: u64, at: math.Vec3, wide
 priv fn Panel.ink(p: Panel, i: u64) -> u32 {
     let e = p.elems[i]
     let t = p.kit.theme_for(p.blend)
-    if !e.enabled { t.muted } else if e.primary { t.on_primary } else if e.kind == .Label && e.size == t.note { t.muted } else { t.ink }
+    if !e.enabled { t.muted } else if e.primary && e.kind == .Label { t.fill } else if e.primary { t.on_primary } else if e.kind == .Label && e.size == t.note { t.muted } else { t.ink }
 }
 
 priv fn Panel.text_pose(p: Panel, e: Elem) -> bxr.input.Pose {
@@ -494,8 +551,15 @@ priv fn Panel.text_pose(p: Panel, e: Elem) -> bxr.input.Pose {
     }
     // The first line's capitals sit in the middle of a line's height.
     let y = if e.kind == .Label { e.y + e.h * 0.5 - (LINE - 1.0) * 0.5 * e.size } else { e.y }
+    if e.about != NONE { y += p.kit.theme.note }
     let z = e.z + LIFT + if e.kind == .Button { RAISE - e.sink } else { 0.0 }
-    bxr.input.Pose { pos: p.pose.point(math.Vec3.new(x, y, z)), rot: p.pose.rot }
+    bxr.input.Pose { pos: p.point(math.Vec3.new(x, y, z)), rot: p.pose.rot }
+}
+
+/// The small line of a button, under its words.
+priv fn Panel.about_pose(p: Panel, e: Elem) -> bxr.input.Pose {
+    let at = math.Vec3.new(e.x, e.y - e.size, e.z + LIFT + RAISE - e.sink)
+    bxr.input.Pose { pos: p.point(at), rot: p.pose.rot }
 }
 
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
@@ -514,6 +578,7 @@ pub fn Panel.update(mut p: Panel, mut w: bxr.World, dt: f32, blend: u32) {
         if swap {
             p.elems[i].stale = true
             if e.text != NONE { p.texts[e.text.to_u64()].set_color(mut w, p.ink(i)) }
+            if e.about != NONE { p.texts[e.about.to_u64()].set_color(mut w, p.kit.theme_for(blend).muted) }
         }
         if !e.touchable() && e.kind != .Progress { continue }
         let want = p.touch(i.to_u32())
@@ -531,19 +596,21 @@ pub fn Panel.update(mut p: Panel, mut w: bxr.World, dt: f32, blend: u32) {
     for i in 0..p.slabs.len() {
         let e = p.elems[p.slabs[i].owner.to_u64()]
         if e.stale { p.restyle(mut w, i) }
-        if e.stale || p.moved { p.slabs[i].place(mut w, p.pose, if p.slabs[i].moves() { e.sink } else { 0.0 }) }
+        if e.stale || p.moved { p.slabs[i].place(mut w, p.pose, p.zoom, if p.slabs[i].moves() { e.sink } else { 0.0 }) }
     }
     for i in 0..p.elems.len() {
         let e = p.elems[i]
         if e.text != NONE && (p.moved || (e.stale && e.kind == .Button)) {
-            p.texts[e.text.to_u64()].place(mut w, p.text_pose(e))
+            p.texts[e.text.to_u64()].place_at(mut w, p.text_pose(e), p.zoom)
+            if e.about != NONE { p.texts[e.about.to_u64()].place_at(mut w, p.about_pose(e), p.zoom) }
         }
         p.elems[i].stale = false
     }
     if p.moved {
         for c in p.pictures {
             let e = p.elems[c.owner.to_u64()]
-            w.set_pos(c.entity, p.pose.point(math.Vec3.new(e.x, e.y, e.z + LIFT)))
+            w.set_pos(c.entity, p.point(math.Vec3.new(e.x, e.y, e.z + LIFT)))
+            w.set_scale(c.entity, math.Vec3.new(e.w * p.zoom, e.h * p.zoom, 1.0))
             w.set_rot(c.entity, p.pose.rot)
         }
     }
@@ -568,6 +635,9 @@ priv fn Panel.restyle(mut p: Panel, mut w: bxr.World, i: u64) {
         .Cap => if e.primary { k.primary.lerp(k.primary_hover, e.glow) } else { k.raised.lerp(k.hover, e.glow) }
         .Track => k.track.lerp(k.edge_hover, e.glow)
         .Fill => k.fill
+        // Wetter under a pointer, and pressed flat by a push.
+        .Gloss => if p.slabs[i].owner == 0 { k.gloss.scale(0.55) } else { k.gloss.scale(0.75 + 0.5 * e.glow - std.f32.min(e.sink / RAISE, 0.8)) }
+        .Grip => k.thumb.scale(0.4 + 0.6 * e.glow)
         .Thumb => if e.kind == .Toggle { k.thumb.lerp(k.thumb_on, e.shown_value) } else { k.thumb }
     }
     // Disabled controls keep their shape and lose most of their light.
@@ -613,6 +683,13 @@ pub fn Panel.set_text(mut p: Panel, mut w: bxr.World, id: Id, s: str) {
     p.texts[t.to_u64()].set(mut w, s)
 }
 
+/// Changes the small line of a button made with [`Panel.button_about`].
+pub fn Panel.set_about(mut p: Panel, mut w: bxr.World, id: Id, s: str) {
+    let t = p.elems[id.raw.to_u64()].about
+    assert t != NONE
+    p.texts[t.to_u64()].set(mut w, s)
+}
+
 /// `prefix` and then a whole number, without building a string.
 pub fn Panel.set_int(mut p: Panel, mut w: bxr.World, id: Id, prefix: str, n: i64) {
     let t = p.elems[id.raw.to_u64()].text
@@ -630,14 +707,29 @@ pub fn Panel.enable(mut p: Panel, mut w: bxr.World, id: Id, enabled: bool) {
     if t != NONE { p.texts[t.to_u64()].set_color(mut w, p.ink(i)) }
 }
 
+/// Takes one element away, or puts it back. Its room stays empty meanwhile.
+pub fn Panel.reveal(mut p: Panel, mut w: bxr.World, id: Id, there: bool) {
+    let i = id.raw.to_u64()
+    if p.elems[i].gone != there { return }
+    p.elems[i].gone = !there
+    p.elems[i].stale = true
+    for k in 0..p.slabs.len() { if p.slabs[k].owner == id.raw { p.slabs[k].show(mut w, p.shown && there) } }
+    for t in [p.elems[i].text, p.elems[i].about] { if t != NONE { p.texts[t.to_u64()].show(mut w, p.shown && there) } }
+}
+
+/// Keeps a control lit as if a hand were on it, or stops that.
+pub fn Panel.light(mut p: Panel, id: Id, lit: bool) { p.elems[id.raw.to_u64()].lit = lit }
+
 /// Hides or shows the panel. A hidden one ignores hands, and one that has just appeared ignores a
 /// trigger that was already down, so the press that opens a menu can't also choose from it.
 pub fn Panel.show(mut p: Panel, mut w: bxr.World, shown: bool) {
     if p.shown == shown { return }
     p.shown = shown
     p.forget(shown)
-    for s in mut p.slabs { s.show(mut w, shown) }
-    for t in mut p.texts { t.show(mut w, shown) }
+    for i in 0..p.slabs.len() { p.slabs[i].show(mut w, shown && !p.elems[p.slabs[i].owner.to_u64()].gone) }
+    for e in p.elems {
+        for t in [e.text, e.about] { if t != NONE { p.texts[t.to_u64()].show(mut w, shown && !e.gone) } }
+    }
     for c in p.pictures { w.set_shown(c.entity, shown) }
     // Some fills stay hidden.
     for i in 0..p.slabs.len() { if p.slabs[i].role == .Fill { p.restyle(mut w, i) } }
@@ -651,8 +743,8 @@ pub fn Panel.despawn(move p: Panel, mut w: bxr.World) {
     for t in move p.texts { t.despawn(mut w) }
 }
 
-/// Width and height in metres, once built.
-pub fn Panel.extent(p: Panel) -> math.Vec2 { math.Vec2.new(p.elems[0].w, p.elems[0].h) }
+/// Width and height in metres as they are now, once built.
+pub fn Panel.extent(p: Panel) -> math.Vec2 { math.Vec2.new(p.elems[0].w, p.elems[0].h).scale(p.zoom) }
 
 /// An element's middle and size in the panel's space.
 pub fn Panel.rect(p: Panel, id: Id) -> Rect {
@@ -672,6 +764,18 @@ pub fn Panel.place(mut p: Panel, pose: bxr.input.Pose) {
     p.pose = pose
     p.moved = true
 }
+
+/// Makes the whole panel `zoom` times as large as it was laid out, around its middle.
+pub fn Panel.resize(mut p: Panel, zoom: f32) {
+    if p.zoom == zoom { return }
+    p.zoom = zoom
+    p.moved = true
+}
+
+pub fn Panel.zoom(p: Panel) -> f32 { p.zoom }
+
+/// A place in the panel's own space, which is what [`Panel.rect`] speaks of, in the world.
+pub fn Panel.point(p: Panel, at: math.Vec3) -> math.Vec3 { p.pose.point(at.scale(p.zoom)) }
 
 /// Turns the panel, level, to face a point such as the head.
 pub fn Panel.face(mut p: Panel, eye: math.Vec3) {
@@ -709,27 +813,59 @@ pub struct Follow {
     pub slack: f32 = 0.4
     /// How quickly it catches up, per second.
     pub rate: f32 = 4.0
+    /// Where it stands from straight ahead, in radians, positive to the left.
+    pub aside: f32 = 0.0
+    /// How far from its distance and height it may get before it comes along, in metres.
+    pub loose: f32 = 0.25
+    /// Seconds someone must have turned or walked away before it moves. Above 0 it also starts gently.
+    pub patience: f32 = 0.0
+}
+
+/// What following has to remember.
+@derive(Copy)
+struct Chase {
+    on: bool = false
+    /// Seconds it has been on its way, or has had a reason to go.
+    since: f32 = 0.0
+}
+
+/// Where it stands in front of someone.
+pub fn Follow.place(f: Follow, head: bxr.input.Pose) -> bxr.input.Pose {
+    let turn = std.f32.sin_cos(bxr.input.heading(head) + f.aside)
+    let pos = head.pos.add(math.Vec3.new(-turn.0 * f.distance, -f.drop, -turn.1 * f.distance))
+    bxr.input.Pose { pos, rot: facing(pos, head.pos) }
+}
+
+/// The next pose of something that follows, or None while it stays where it is.
+fn Follow.step(f: Follow, mut c: Chase, pose: bxr.input.Pose, head: bxr.input.Pose, dt: f32) -> Option<bxr.input.Pose> {
+    let ahead = head.forward()
+    // Looking straight up or down says nothing about which way someone faces.
+    if std.f32.hypot(ahead.x, ahead.z) < 0.2 { return .None }
+    let d = pose.pos.sub(head.pos)
+    let far = std.f32.hypot(d.x, d.z)
+    let yaw = bxr.input.heading_of(d)
+    let turn = bxr.input.wrap_angle(bxr.input.heading_of(ahead) + f.aside - yaw)
+    let out = f.distance - far
+    let rise = -f.drop - d.y
+    if !c.on {
+        if turn.abs() <= f.slack && out.abs() <= f.loose + 0.05 && rise.abs() <= f.loose { c.since = 0.0; return .None }
+        c.since += dt
+        if c.since < f.patience { return .None }
+        c = Chase { on: true }
+    }
+    c.since += dt
+    if turn.abs() < 0.02 && out.abs() < 0.01 && rise.abs() < 0.01 { c = Chase {} }
+    // Around the head rather than straight across, so it never passes through a face.
+    let pace = if f.patience > 0.0 { std.f32.min(c.since * 2.5, 1.0) } else { 1.0 }
+    let k = 1.0 - std.f32.exp(-dt * f.rate * pace)
+    let to = std.f32.sin_cos(yaw + turn * k)
+    let reach = far + out * k
+    let pos = head.pos.add(math.Vec3.new(-to.0 * reach, d.y + rise * k, -to.1 * reach))
+    .Some(bxr.input.Pose { pos, rot: facing(pos, head.pos) })
 }
 
 /// Keeps the panel in front of someone lazily: it stays put in the world while they glance around,
 /// and swings round to them once they turn or walk away. Call every frame.
 pub fn Panel.follow(mut p: Panel, head: bxr.input.Pose, dt: f32, f: Follow) {
-    let ahead = head.forward()
-    // Looking straight up or down says nothing about which way someone faces.
-    if std.f32.hypot(ahead.x, ahead.z) < 0.2 { return }
-    let d = p.pose.pos.sub(head.pos)
-    let far = std.f32.hypot(d.x, d.z)
-    let yaw = std.f32.atan2(d.x, d.z)
-    let turn = std.f32.rem_euclid(std.f32.atan2(ahead.x, ahead.z) - yaw + std.f32.PI, std.f32.TAU) - std.f32.PI
-    let out = f.distance - far
-    let rise = -f.drop - d.y
-    if turn.abs() > f.slack || out.abs() > 0.3 || rise.abs() > 0.25 { p.chasing = true }
-    if !p.chasing { return }
-    if turn.abs() < 0.02 && out.abs() < 0.01 && rise.abs() < 0.01 { p.chasing = false }
-    // Around the head rather than straight across, so it never passes through a face.
-    let k = 1.0 - std.f32.exp(-dt * f.rate)
-    let to = std.f32.sin_cos(yaw + turn * k)
-    let reach = far + out * k
-    let pos = head.pos.add(math.Vec3.new(to.0 * reach, d.y + rise * k, to.1 * reach))
-    p.place(bxr.input.Pose { pos, rot: facing(pos, head.pos) })
+    if f.step(mut p.chase, p.pose, head, dt) is .Some(to) { p.place(to) }
 }

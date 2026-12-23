@@ -14,6 +14,10 @@ const SEEN = 'bxr.menu';
 /** The built menu, next to the experiences. `tools/build.mjs` makes it. */
 const WASM = new URL('../dist/menu.wasm', import.meta.url);
 
+/** The rig is worked out from the head, so it trembles in its last digits while nobody moves. Changes
+ * smaller than this, in metres and radians, wait until they add up. */
+const STILL = 2e-4;
+
 let compiled = null;
 /** The menu's code, fetched once for a page. Null when it isn't there: a session then has no menu. */
 function code() {
@@ -34,7 +38,7 @@ function code() {
 export class Menu {
   #x; #does; #rig = { x: 0, y: 0, z: 0, sin: 0, cos: 1, half: 0, w: 1 };
   #room = new Float32Array(7); #mask = new Float32Array(4);
-  #exposure = 0; #table = null; #once = 0; #new = true; #holds = 0;
+  #stood = new Float32Array(4); #exposure = 0; #table = null; #once = 0; #new = true; #holds = 0;
   #sent = { inst: null, draws: null, instanceCount: 0, drawCount: 0 };
 
   /** `does` holds what the menu's buttons call: `back`, `home`, `leave`, `edit(how)`, `pulse` and `play`. */
@@ -71,6 +75,7 @@ export class Menu {
     this.#once = 0;
     x.input[abi.IN_MENU + abi.MENU_STATE] = state | once | (this.#new ? abi.MENU_NEW : 0);
     x.input[abi.IN_MENU + abi.MENU_FPS] = fps;
+    x.input.set(this.#stood, abi.IN_MENU + abi.MENU_RIG);
     x.frame();
     this.#holds = x.out[abi.OUT_HOLDS];
     return this.open && !(state & abi.MENU_RUNS);
@@ -101,6 +106,8 @@ export class Menu {
   after(world, renderer) {
     const x = this.#x;
     const calls = x.out[abi.OUT_DRAWS];
+    // Read while it is closed too: where it was pinned is a place in the world.
+    this.#readRig(world.input);
     if (!calls) {
       renderer.overlay = null;
       return;
@@ -109,7 +116,6 @@ export class Menu {
     const exposure = Math.max(world.env[abi.ENV_EXPOSURE], 0.001);
     // Its colours are what the eye should see, so they undo the world's exposure.
     if (Math.abs(exposure - this.#exposure) > this.#exposure * 0.01) this.#paint(renderer, exposure);
-    this.#readRig(world.input);
     this.#carry(x.out[abi.OUT_INSTANCES]);
     const sent = this.#sent;
     sent.inst = x.inst;
@@ -159,6 +165,9 @@ export class Menu {
     r.x = world[h] - (r.cos * room[0] + r.sin * room[2]);
     r.y = world[h + 1] - room[1];
     r.z = world[h + 2] - (-r.sin * room[0] + r.cos * room[2]);
+    const s = this.#stood, yaw = Math.atan2(r.sin, r.cos);
+    if (Math.abs(r.x - s[0]) < STILL && Math.abs(r.y - s[1]) < STILL && Math.abs(r.z - s[2]) < STILL && Math.abs(yaw - s[3]) < STILL) return;
+    s[0] = r.x; s[1] = r.y; s[2] = r.z; s[3] = yaw;
   }
 
   /** Moves what the menu drew from the room into the world, in place. Tints aren't touched: some are a NaN when read as a float. */

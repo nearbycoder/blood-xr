@@ -76,7 +76,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
-| `engine/ui` | `bxr.ui` | Text and panels in space |
+| `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
@@ -241,7 +241,10 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
 - **Out of the way.** `WANT_MENU_RIGHT` puts the drop on the right hand, for a world with something on
   the left wrist. `WANT_NO_MENU` leaves it out, for a world with a way out of its own.
 
-`Menu.stand_at(pose)` is the one place that says where the panel is.
+- **Moving it.** It stands on a [`bxr.ui.Holder`](PANELS.md): people carry it by the bar underneath,
+  change its size, and pin it. A pinned menu keeps its place in the world and opens there again, unless
+  the person isn't looking that way: then it opens in front of them, unpinned. The pin lasts as long as
+  the visit to that world. The size is kept on the device with the other choices.
 
 ## Roadmap
 
