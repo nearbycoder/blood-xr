@@ -373,13 +373,170 @@ test "running moves the way the body faces, with the edges of the view drawn in"
     // Looking 50 degrees to the left all the while.
     m.head.rot = math.Quat.from_rotation_y(0.87)
     m.jog(2.0)
-    assert m.out[bxr.abi.OUT_DRAWS] > before && m.l.vignette > 0.9
+    assert m.out[bxr.abi.OUT_DRAWS] > before && m.l.vignette > 0.6
     let p = m.place()
     assert p.z < -2.5 && p.x.abs() < 0.8
     assert m.l.running() && m.l.busy == [true, true]
     m.wait(1.5)
     assert m.place().distance(p) < 0.75
     assert m.l.vignette < 0.02 && m.out[bxr.abi.OUT_DRAWS] <= before + 1
+}
+
+test "with controllers the left stick walks, and the right one turns and teleports" {
+    let m = mover()
+    m.controllers = true
+    m.wait(0.2)
+    // Looking left and down at the floor: they walk left, on the level.
+    m.head.rot = math.Quat.from_euler(.Yxz, std.f32.HALF_PI, -0.6, 0.0)
+    m.stick[0] = math.Vec2.new(0.0, 1.0)
+    m.wait(2.0)
+    let p = m.place()
+    assert p.x < -3.3 && p.x > -3.7 && p.z.abs() < 0.01 && p.y == 1.62
+    assert m.jumps == 0 && m.turned == 0.0
+    assert m.l.vignette > 0.5 && m.l.vignette < 0.7
+    // Turning on the way doesn't stop them.
+    m.stick[1] = math.Vec2.new(1.0, 0.1)
+    m.wait(0.5)
+    assert (m.turned + std.f32.PI / 6.0).abs() < 0.001 && m.jumps == 1
+    assert m.place().distance(p) > 0.7
+    m.stick = [math.Vec2.ZERO; 2]
+    m.wait(1.4)
+    assert m.l.vignette < 0.02
+    // Forward on the right stick aims, and letting go lands.
+    let from = m.place()
+    m.clear()
+    m.stick[1] = math.Vec2.new(0.0, 1.0)
+    m.wait(0.3)
+    assert m.l.teleport.aiming().is_some() && m.place() == from
+    m.stick[1] = math.Vec2.ZERO
+    m.wait(0.1)
+    assert m.landed.is_some() && m.place().distance(from) > 2.0
+    // The left one doesn't aim, and the right one doesn't walk.
+    m.wait(0.3)
+    assert m.l.teleport.aiming() is .None
+}
+
+test "a wall stops the stick at any speed, and what is behind it stays out of reach" (seed: u64) {
+    let m = mover(RATES[seed % 3])
+    m.controllers = true
+    m.l.settings.walk_speed = 6.0
+    // A closed room, four metres across.
+    for (at, half) in [
+        (math.Vec3.new(0.0, 1.5, -2.05), math.Vec3.new(2.1, 1.5, 0.05)), (math.Vec3.new(0.0, 1.5, 2.05), math.Vec3.new(2.1, 1.5, 0.05))
+        (math.Vec3.new(-2.05, 1.5, 0.0), math.Vec3.new(0.05, 1.5, 2.1)), (math.Vec3.new(2.05, 1.5, 0.0), math.Vec3.new(0.05, 1.5, 2.1))
+    ] { m.l.teleport.walls.push(math.Aabb.new(at.sub(half), at.add(half))) }
+    let d = dice(seed + 40)
+    for _ in 0..30u64 {
+        m.head.rot = math.Quat.from_rotation_y(d.range(-3.1, 3.1))
+        m.stick[0] = math.Vec2.new(d.range(-1.0, 1.0), d.range(-1.0, 1.0))
+        m.stick[1] = math.Vec2.new(d.range(-1.0, 1.0), 0.0)
+        m.wait(0.5)
+        let p = m.place()
+        assert p.x.abs() < 2.0 - GIRTH + 0.01 && p.z.abs() < 2.0 - GIRTH + 0.01
+    }
+}
+
+test "feet follow a low step, and stop at a ledge and a pond" {
+    let m = mover()
+    m.controllers = true
+    m.l.teleport.ground.clear()
+    m.l.teleport.ground.push(Ground { center: math.Vec3.ZERO, half: math.Vec2.new(3.0, 3.0) })
+    m.l.teleport.ground.push(Ground { center: math.Vec3.new(0.0, 0.2, -4.0), half: math.Vec2.new(3.0, 1.0) })
+    m.l.teleport.ground.push(Ground { center: math.Vec3.new(0.0, -1.5, -8.0), half: math.Vec2.new(3.0, 3.0) })
+    m.l.teleport.ground.push(Ground { center: math.Vec3.new(0.0, 0.05, 2.0), half: math.Vec2.new(3.0, 0.5), open: false })
+    m.stick[0] = math.Vec2.new(0.0, 1.0)
+    let last: f32 = 0.0
+    let steepest: f32 = 0.0
+    for _ in 0..360u64 {
+        m.frame()
+        steepest = std.f32.max(steepest, (m.w.rig.pos.y - last).abs() * m.hz)
+        last = m.w.rig.pos.y
+    }
+    assert (m.place().z + 5.0).abs() < 0.03
+    assert (m.w.rig.pos.y - 0.2).abs() < 0.001
+    // Lifted no faster than they walk.
+    assert steepest <= 1.85
+    m.stick[0] = math.Vec2.new(0.0, -1.0)
+    m.wait(6.0)
+    assert (m.place().z - 1.5).abs() < 0.03
+    assert m.w.rig.pos.y.abs() < 0.001
+}
+
+fn bend(z: f32) -> math.Vec3 { math.Vec3.new(1.2 * std.f32.sin(0.2 * z), 0.45 * std.f32.sin(0.15 * z), -z) }
+
+test "a winding lane is walked from end to end by pushing forward, and never left" {
+    let m = mover()
+    m.controllers = true
+    m.l.teleport.ground.clear()
+    m.l.teleport.ground.push(Ground { center: math.Vec3.ZERO, half: math.Vec2.splat(0.8) })
+    for i in 0..=40u64 { m.l.lane.push(Lane { at: bend(i.to_f32()), half: 0.9 }) }
+    m.stick[0] = math.Vec2.new(0.0, 1.0)
+    for i in 0..2700u64 {
+        m.frame()
+        let p = m.place()
+        let mid = bend(-p.z)
+        assert (p.x - mid.x).abs() < 1.0
+        assert (m.w.rig.pos.y - mid.y).abs() < 0.12
+        if i % 90 == 0 { m.stick[0].x = if i % 180 == 0 { 0.6 } else { -0.6 } }
+    }
+    assert (m.place().z + 40.0).abs() < 0.01
+    // And back.
+    m.stick[0] = math.Vec2.new(0.0, -1.0)
+    m.wait(24.0)
+    assert m.place().z > 0.0 - 0.01
+    // Someone who leans out over the side isn't pushed back until they walk.
+    m.head.pos.x += 2.0
+    m.stick[0] = math.Vec2.ZERO
+    m.wait(0.3)
+    let out = m.place()
+    m.wait(0.5)
+    assert m.place() == out
+}
+
+test "a person's choices take hold at once" {
+    let m = mover()
+    m.controllers = true
+    m.l.settings = Settings.from_numbers(1.0, 1.0, 1.0, 0.0, 1.0)
+    m.wait(0.1)
+    m.stick = [math.Vec2.new(0.0, 1.0); 2]
+    m.wait(1.0)
+    // Walk only, at 1 m/s, with nothing darkened.
+    assert m.place().z < -0.85 && m.place().z > -1.05 && m.l.teleport.aiming() is .None
+    assert m.w.shown(m.l.shade.tube) == false
+    m.stick = [math.Vec2.ZERO, math.Vec2.new(1.0, 0.0)]
+    m.wait(0.2)
+    assert (m.turned + TURN_45).abs() < 0.001
+    // Teleport only: either stick aims, and nobody walks.
+    m.stick = [math.Vec2.ZERO; 2]
+    m.wait(0.3)
+    m.l.settings = Settings.from_numbers(2.0, 2.0, 0.0, 1.0, 1.0)
+    let from = m.place()
+    m.stick[0] = math.Vec2.new(0.0, 1.0)
+    m.wait(0.3)
+    assert m.place() == from && m.l.teleport.aiming().is_some()
+    // Off, in the middle of aiming.
+    m.l.settings.movement = .Off
+    m.wait(0.3)
+    assert m.place() == from && m.l.teleport.aiming() is .None
+    // Turning smoothly still works.
+    m.clear()
+    m.stick = [math.Vec2.ZERO, math.Vec2.new(1.0, 0.0)]
+    m.wait(1.0)
+    assert (m.turned + 1.6).abs() < 0.05 && m.jumps == 0 && m.w.shown(m.l.shade.tube)
+    assert Settings.from_numbers(0.0, 0.0, 0.0, 1.0, 1.0) == Settings {}
+    assert Settings.from_numbers(-4.0, 9.0, std.f32.NAN, 1.0, 1.0) == Settings {}
+}
+
+test "running by hand stops when it is switched off or only teleporting is allowed" {
+    for s in [Settings { run_by_hand: false }, Settings { movement: .Teleport }, Settings { movement: .Off }] {
+        let m = mover()
+        m.l.settings = s
+        m.jog(2.0)
+        assert m.place().z == 0.0
+        m.ease(1, ell(1, 0.1, 0.0), 0.3)
+        m.wait(0.5)
+        assert m.l.teleport.aiming().is_some() == (s.movement != .Off)
+    }
 }
 
 test "controllers run only when asked to" {

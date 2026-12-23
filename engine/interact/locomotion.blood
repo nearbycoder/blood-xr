@@ -6,12 +6,13 @@ namespace bxr.interact
 @derive(Copy)
 pub struct Turn {
     /// Radians per snap. 0 turns smoothly instead.
-    pub snap: f32 = 0.5235988
+    pub snap: f32 = TURN_30
     /// Radians per second when turning smoothly.
     pub speed: f32 = 1.6
     priv ready: bool = true
 }
 
+pub const TURN_30: f32 = 0.5235988
 pub const TURN_45: f32 = 0.7853982
 
 /// Turns about the head, given in world space, and returns how far. Pushing right turns right,
@@ -102,18 +103,55 @@ pub fn WorldGrab.step(mut g: WorldGrab, mut rig: bxr.input.Rig, actors: [Actor; 
 
 priv fn level(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x, 0.0, v.z) }
 
-/// How the left stick moves the player.
+/// Which ways of getting about there are, with controllers and with hands. Running counts as walking.
 @derive(Copy, Eq)
-pub enum Travel { Teleport, Walk, Stay }
+pub enum Movement { Both, Walk, Teleport, Off }
+
+@derive(Copy, Eq)
+pub enum Turning { Snap30, Snap45, Smooth }
+
+/// What people like to choose for themselves. It can change at any time while the world runs.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub movement: Movement = Movement.Both
+    pub turning: Turning = Turning.Snap30
+    /// Metres per second with the stick pushed all the way.
+    pub walk_speed: f32 = 1.8
+    /// Darkens the edges of the view while it slides.
+    pub darken: bool = true
+    pub run_by_hand: bool = true
+}
+
+/// From plain numbers, as a menu outside the world sends them. `movement`: 0 walk and teleport, 1 walk
+/// only, 2 teleport only, 3 off. `turning`: 0 by 30 degrees, 1 by 45, 2 smoothly. `walk_speed` is in
+/// metres per second. `darken` and `run_by_hand`: 0 is off. A number that means nothing gives the usual.
+pub fn Settings.from_numbers(movement: f32, turning: f32, walk_speed: f32, darken: f32, run_by_hand: f32) -> Settings {
+    Settings {
+        movement: if movement == 1.0 { .Walk } else if movement == 2.0 { .Teleport } else if movement == 3.0 { .Off } else { .Both }
+        turning: if turning == 1.0 { .Snap45 } else if turning == 2.0 { .Smooth } else { .Snap30 }
+        walk_speed: if walk_speed > 0.0 { std.f32.clamp(walk_speed, 0.3, 6.0) } else { 1.8 }
+        darken: darken != 0.0
+        run_by_hand: run_by_hand != 0.0
+    }
+}
+
+priv fn Settings.walks(s: Settings) -> bool { s.movement == .Both || s.movement == .Walk }
+priv fn Settings.teleports(s: Settings) -> bool { s.movement == .Both || s.movement == .Teleport }
 
 /// All of it together. Call [`Locomotion.step`] once a frame and everything works: bare hands,
 /// controllers, and the keys of a flat page.
 ///
-/// Bare hands: swing the arms to run, make an L to teleport, lean a raised thumb to turn. Controllers,
-/// teleporting: either stick, forward to aim and sideways to turn. Controllers, walking: left stick to
-/// walk, right stick to turn. A page: WASD or the arrow keys.
+/// Bare hands: swing the arms to run, make an L to teleport, lean a raised thumb to turn. Controllers:
+/// the left stick walks where the player looks, the right stick turns when pushed sideways and
+/// teleports when pushed forward. A page: WASD or the arrow keys.
+///
+/// People can walk and land on `teleport.ground`, walk along `lane`, and are stopped by
+/// `teleport.walls`.
 pub struct Locomotion {
-    pub travel: Travel = .Teleport
+    /// What the person has chosen. An experience can start with its own.
+    pub settings: Settings = Settings {}
+    /// A winding path to walk on, which the arc doesn't land on.
+    pub lane: Vec<Lane> = []
     pub teleport: Teleport
     pub turn: Turn = Turn {}
     pub walk: Walk = Walk {}
@@ -123,7 +161,7 @@ pub struct Locomotion {
     pub hand_turn: bool = true
     /// The ghost hands that teach all this.
     pub hint: Hint
-    /// The dark at the edges while the view slides. Its `comfort` sets how much.
+    /// The dark at the edges while the view slides, and between places.
     pub shade: Shade
     pub world_grab: WorldGrab = WorldGrab {}
     /// Off by default: it needs a grab button that nothing else wants.
@@ -133,7 +171,7 @@ pub struct Locomotion {
     /// The hands that are moving the player now. Mute grabbing and pointing with these.
     pub busy: [bool; 2] = [false; 2]
     /// How much to darken the edges of the view for comfort, 0 to 1. It rises while the view
-    /// slides or turns smoothly and stays 0 for snaps and teleports. `step` draws it.
+    /// slides or turns smoothly and stays 0 for snaps and teleports.
     pub vignette: f32 = 0.0
     priv swing: Swing = Swing {}
     priv shown: [Shown; 2] = [Shown {}; 2]
@@ -167,6 +205,8 @@ const LEAN_FOR: f32 = 0.08
 const AGAIN: f32 = 0.6
 /// Metres per second. A hand on its way somewhere isn't turning anyone.
 const STEADY_HAND: f32 = 0.7
+/// Metres per second at which the edges of the view have closed in all the way.
+const FASTEST: f32 = 3.0
 /// What the person has learned and switched off is kept under this name, and shared by every experience
 /// on the site.
 const MEMORY: str = "bxr.moves"
@@ -245,6 +285,8 @@ pub fn Locomotion.step(mut l: Locomotion, mut w: bxr.World, t: bxr.input.Tracker
         l.shade.step(mut w, f.head, 0.0, false, f.dt)
         return Moved { jumped: false, turned: 0.0, landed: .None }
     }
+    l.turn.snap = match l.settings.turning { .Snap30 => TURN_30, .Snap45 => TURN_45, .Smooth => 0.0 }
+    l.walk.speed = l.settings.walk_speed
     let rig = w.rig
     // Someone else moved the player since the poses were read. They are right from the next frame.
     if rig != f.rig { l.feet = rig.to_world(f.rig.to_room(f.head)).pos; return Moved { jumped: true, turned: 0.0, landed: .None } }
@@ -260,13 +302,10 @@ pub fn Locomotion.step(mut l: Locomotion, mut w: bxr.World, t: bxr.input.Tracker
         l.in_headset(mut w, mut rig, t, acts, f, dt)
     }
     w.rig = rig
-    let narrow = if flat { 0.0 } else { l.vignette }
+    let narrow = if flat || !l.settings.darken { 0.0 } else { l.vignette }
     l.shade.step(mut w, f.head, narrow, l.going.is_some(), dt)
     let bare = !flat && (t.hands[0].source == .Hand || t.hands[1].source == .Hand)
-    let stays = l.travel == .Stay
-    let may = [
-        l.may(.Run) && !stays, l.may(.Teleport) && !stays && l.teleport.ground.len() > 0, l.may(.Turn)
-    ]
+    let may = [l.may(.Run), l.may(.Teleport) && l.teleport.ground.len() > 0, l.may(.Turn)]
     let moving = out.jumped || out.sliding || out.turned != 0.0 || l.teleport.aiming().is_some()
     l.hint.step(mut w, f.head, rig.pos.y, may, bare && !l.mute[0] && !l.mute[1], moving, dt)
     out
@@ -274,7 +313,11 @@ pub fn Locomotion.step(mut l: Locomotion, mut w: bxr.World, t: bxr.input.Tracker
 
 /// The experience and the person both allow it.
 priv fn Locomotion.may(l: Locomotion, way: Way) -> bool {
-    (l.off & way.bit()) == 0 && match way { .Run => l.run.on, .Teleport => l.hand_teleport, .Turn => l.hand_turn }
+    (l.off & way.bit()) == 0 && match way {
+        .Run => l.run.on && l.settings.run_by_hand && l.settings.walks()
+        .Teleport => l.hand_teleport && l.settings.teleports()
+        .Turn => l.hand_turn
+    }
 }
 
 /// Puts everything away.
@@ -313,15 +356,15 @@ priv fn Locomotion.on_page(
     mut l: Locomotion, mut w: bxr.World, mut rig: bxr.input.Rig, t: bxr.input.Tracker, f: bxr.input.Frame, dt: f32,
 ) -> Moved {
     let out = Moved { jumped: false, turned: 0.0, landed: .None }
-    if l.travel == .Stay { l.feet = f.head.pos; return out }
+    if l.settings.movement == .Off { l.feet = f.head.pos; return out }
     w.walks()
     let keys = t.hands[bxr.input.LEFT].stick
     let _ = l.walk.step(mut rig, math.Vec2.new(keys.x, -keys.y), f.head, dt)
     let want = f.head.pos.add(rig.pos.sub(f.rig.pos))
     let from = math.Vec3.new(l.feet.x, rig.pos.y, l.feet.z)
     let step = math.Vec3.new(want.x - from.x, 0.0, want.z - from.z)
-    let to = walk_clear(l.teleport.ground, l.teleport.walls, from, step, want.y - rig.pos.y)
-    rig.pos = rig.pos.add(math.Vec3.new(to.x - want.x, 0.0, to.z - want.z))
+    let to = walk_clear(l.teleport.ground, l.lane, l.teleport.walls, from, step, want.y - rig.pos.y)
+    rig.pos = rig.pos.add(math.Vec3.new(to.x - want.x, to.y - from.y, to.z - want.z))
     l.feet = to
     out.sliding = step.length() > 0.0005
     out
@@ -332,7 +375,6 @@ priv fn Locomotion.in_headset(
     f: bxr.input.Frame, dt: f32,
 ) -> Moved {
     let head = f.head
-    let stays = l.travel == .Stay
     let free: [bool; 2] = [false; 2]
     let tips: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
     for h in 0..2u64 {
@@ -344,7 +386,7 @@ priv fn Locomotion.in_headset(
     }
 
     let landed: Option<math.Vec3> = .None
-    if !stays && l.may(.Teleport) && !l.swing.running {
+    if l.may(.Teleport) && !l.swing.running {
         landed = l.teleport.sign(mut w, mut rig, l.shown, tips, free, head, dt)
         if landed.is_some() { l.learned(mut w, .Teleport) }
     } else if l.teleport.by_sign {
@@ -380,31 +422,32 @@ priv fn Locomotion.in_headset(
     }
     let size = std.f32.max(t.hands[0].shape.size, t.hands[1].shape.size)
     let run = l.run
-    run.on = !stays && !signing && !l.teleport.aiming().is_some() && l.may(.Run)
+    run.on = !signing && !l.teleport.aiming().is_some() && l.may(.Run)
     let speed = l.swing.step(run, arms, f.rig.to_room(head), if size > 0.0 { size / 0.095 } else { 1.0 }, dt)
     if speed > 0.0 {
         rig.pos = rig.pos.add(ahead(f.rig.yaw + l.swing.yaw).scale(speed * dt))
-        slide = std.f32.max(slide, speed / 1.8)
         if l.swing.time > 1.0 { l.learned(mut w, .Run) }
     }
 
-    if !out.jumped {
+    // A snap turn is a leap too, and people walk while they turn.
+    if out.landed is .None {
         // Only what moved the view is stopped. Someone who walks through a wall in their room may.
         let from = math.Vec3.new(head.pos.x, f.rig.pos.y, head.pos.z)
         let now = rig.to_world(f.rig.to_room(head)).pos
         let step = math.Vec3.new(now.x - from.x, 0.0, now.z - from.z)
         if step.length() > 0.00001 {
-            let to = walk_clear(l.teleport.ground, l.teleport.walls, from, step, head.pos.y - from.y)
-            rig.pos = rig.pos.add(math.Vec3.new(to.x - now.x, 0.0, to.z - now.z))
-            out.sliding = to.distance(from) > 0.0001
-            // Standing against a wall, nothing slides, so nothing needs hiding.
-            if speed > 0.0 && dt > 0.0 { slide = std.f32.min(slide, to.distance(from) / dt / 1.2) }
+            let to = walk_clear(l.teleport.ground, l.lane, l.teleport.walls, from, step, head.pos.y - from.y)
+            rig.pos = rig.pos.add(math.Vec3.new(to.x - now.x, to.y - from.y, to.z - now.z))
+            let gone = to.distance(from)
+            out.sliding = gone > 0.0001
+            // As fast as they really go: standing against a wall, nothing slides, so nothing is hidden.
+            if dt > 0.0 { slide = std.f32.max(slide, gone / dt / FASTEST) }
         }
     }
     l.narrow(std.f32.min(slide, 1.0), dt)
     for h in 0..2u64 {
         let aims = l.teleport.hand == h.to_u32()
-        let shows = free[h] && ((l.may(.Teleport) && !stays && l.shown[h].sign == .Ell) || (l.may(.Turn) && l.shown[h].sign == .Thumb))
+        let shows = free[h] && ((l.may(.Teleport) && l.shown[h].sign == .Ell) || (l.may(.Turn) && l.shown[h].sign == .Thumb))
         l.busy[h] = aims || shows || l.swing.running
     }
     out
@@ -447,41 +490,35 @@ priv fn Locomotion.lean_turn(
     0.0
 }
 
-/// Moves the rig by controller sticks and held pinches only, for an experience that has no tracker or
-/// draws its own vignette. [`Locomotion.step`] does more. `actors` and `head` are in world space, as `rig`
-/// stood when they were read.
-pub fn Locomotion.update(
-    mut l: Locomotion, mut w: bxr.World, mut rig: bxr.input.Rig, actors: [Actor; 2], head: bxr.input.Pose, dt: f32,
-) -> Moved {
-    let (out, slide) = l.sticks(mut w, mut rig, actors, head, dt)
-    l.narrow(slide, dt)
-    out
-}
-
 /// Closes the edges quickly and opens them slowly.
 priv fn Locomotion.narrow(mut l: Locomotion, slide: f32, dt: f32) {
     let rate: f32 = if slide > l.vignette { 0.08 } else { 0.3 }
     l.vignette = std.f32.clamp(l.vignette + (slide - l.vignette) * (1.0 - std.f32.exp(-dt / rate)), 0.0, 1.0)
 }
 
-/// What the sticks did, and how fast the view slides, as a share of the most it does.
-priv fn Locomotion.sticks(
+/// What the sticks did, and how fast the view turns, as a share of the fastest.
+fn Locomotion.sticks(
     mut l: Locomotion, mut w: bxr.World, mut rig: bxr.input.Rig, actors: [Actor; 2], head: bxr.input.Pose, dt: f32,
 ) -> (Moved, f32) {
     let out = Moved { jumped: false, turned: 0.0, landed: .None }
     let room_head = rig.to_room(head)
     let hands = [rig.point_to_room(actors[0].pinch), rig.point_to_room(actors[1].pinch)]
     let slide: f32 = 0.0
+    // With nothing else to do, the left stick aims and turns as the right one does.
+    let walks = l.settings.walks()
+    let teleports = l.settings.teleports()
+    l.teleport.sticks = [teleports && !walks, teleports]
     let busy = false
-    if l.travel == .Teleport {
+    if teleports {
         out.landed = l.teleport.update(mut w, mut rig, actors, l.mute, head, dt)
         busy = !(l.teleport.aiming() is .None) || !(out.landed is .None)
+    } else {
+        l.teleport.cancel(mut w)
     }
     let x: f32 = 0.0
     for h in 0..2u64 {
         let s = actors[h].stick
-        let walks = l.travel == .Walk && h == 0
-        if l.mute[h] || walks || s.x.abs() < s.y.abs() { continue }
+        if l.mute[h] || (walks && h == 0) || s.x.abs() < s.y.abs() { continue }
         if s.x.abs() > x.abs() { x = s.x }
     }
     if busy {
@@ -495,11 +532,10 @@ priv fn Locomotion.sticks(
             slide = out.turned.abs() / (dt * l.turn.speed)
         }
     }
-    if l.travel == .Walk {
-        let stick = if l.mute[0] { math.Vec2.ZERO } else { actors[0].stick }
-        slide = std.f32.max(slide, l.walk.step(mut rig, stick, rig.to_world(room_head), dt))
-    }
-    if l.grab_world && !busy { l.world_grab.step(mut rig, actors, hands, l.mute) }
     out.jumped = !(out.landed is .None) || (l.turn.snap > 0.0 && out.turned != 0.0)
+    let stick = if l.mute[0] || !walks || out.landed.is_some() { math.Vec2.ZERO } else { actors[0].stick }
+    if out.landed.is_some() { l.walk.vel = math.Vec3.ZERO }
+    let _ = l.walk.step(mut rig, stick, rig.to_world(room_head), dt)
+    if l.grab_world && !busy { l.world_grab.step(mut rig, actors, hands, l.mute) }
     (out, slide)
 }
