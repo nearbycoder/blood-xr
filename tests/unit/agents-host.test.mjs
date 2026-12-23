@@ -12,7 +12,7 @@ const WAYS = { claude: 'claude', codex: 'codex', opencode: 'opencode', pi: 'pi' 
 async function start(t, id, { bridge = fakeBridge(), set, options, fakes = install(t) } = {}) {
   if (set) fakes.set({ [{ cursor: 'cursor-agent' }[id] ?? id]: set });
   const host = new Host(bridge, { home: fakes.home, ...options });
-  t.after(() => host.close());
+  fakes.ends.push(() => host.close());
   await host.choose(id);
   return { bridge, host, fakes, states: () => bridge.sent.filter((m) => m.type === 'agent_state').map((m) => m.state) };
 }
@@ -160,7 +160,9 @@ test('an app that only finds out as it starts is told apart too', async (t) => {
 test('a turn no one asked for is interrupted', async (t) => {
   const { bridge, fakes } = await start(t, 'codex', { set: { ownTurn: true } });
   await bridge.say('hello');
-  assert.ok(fakes.log.some((l) => l.got?.method === 'turn/interrupt' && l.got.params.turnId === 'own'));
+  const interrupted = () => fakes.log.some((l) => l.got?.method === 'turn/interrupt' && l.got.params.turnId === 'own');
+  for (let i = 0; i < 100 && !interrupted(); i++) await new Promise((done) => { setTimeout(done, 20); });
+  assert.ok(interrupted());
 });
 
 test('the Agent Client Protocol: only a single yes is ever given, and a command can\'t pass as our tool', async (t) => {
@@ -168,7 +170,7 @@ test('the Agent Client Protocol: only a single yes is ever given, and a command 
   assert.equal(JSON.parse(await bridge.say('ours')).optionId, 'once');
   assert.equal(JSON.parse((await saying(bridge, host, 'pose', false)).answer).optionId, 'no');
   const carried = await saying(bridge, host, 'carried', false);
-  assert.match(carried.r.details, /"ServerName": "other"/);
+  assert.match(carried.r.details, /^ServerName: other$/m);
   assert.deepEqual(JSON.parse(carried.answer).map((o) => o.optionId), ['once', 'no']);
   // With nothing but "always" to choose, even a yes is a no.
   assert.equal(JSON.parse(await bridge.say('always')).optionId, 'no');
@@ -239,15 +241,47 @@ test('a request runs out, and is repeated to a page that joins', async (t) => {
   const request = bridge.until((m) => m.type === 'agent_request');
   bridge.emit('said', { text: 'shell', how: 'spoken', device: 'Quest 3', pointing: null });
   const { id } = await request;
-  assert.match(bridge.said.at(-1), /asks to run a command/);
   const again = [];
   bridge.emit('joined', { ws: { send: (text) => again.push(JSON.parse(text)) } });
   assert.deepEqual(again.map((m) => m.type), ['agent_state', 'agent_request']);
+  assert.ok(again[1].seconds > 290 && again[1].seconds <= 300);
   const resolved = bridge.until((m) => m.type === 'agent_resolved');
   t.mock.timers.tick(5 * 60_000);
   assert.deepEqual(await resolved, { type: 'agent_resolved', id, allowed: false });
   t.mock.timers.reset();
   assert.equal(host.state.state, 'working');
+});
+
+for (const [way, id] of Object.entries(WAYS)) {
+  test(`${way}: losing the page they spoke on refuses what it asked`, async (t) => {
+    const { bridge } = await start(t, id);
+    const other = { ...bridge.peers[0], name: 'Mac' };
+    bridge.peers.push(other);
+    const request = bridge.until((m) => m.type === 'agent_request');
+    const answer = bridge.say('shell');
+    await request;
+    bridge.peers.splice(1, 1);
+    bridge.emit('left', other);
+    assert.equal(bridge.sent.some((m) => m.type === 'agent_resolved'), false, 'another page going changes nothing');
+    bridge.peers.splice(0, 1, other);
+    const resolved = bridge.until((m) => m.type === 'agent_resolved');
+    bridge.emit('left', { ...bridge.peers[0] });
+    bridge.emit('left', bridge.speaker);
+    assert.equal((await resolved).allowed, false);
+    assert.equal(await answer, 'It was refused.', 'the app itself was told no');
+  });
+}
+
+test('"new conversation" is an instruction to this, and not to the agent', async (t) => {
+  const { bridge } = await start(t, 'codex');
+  assert.equal(await bridge.say('count'), 'Turn 1.');
+  assert.equal(await bridge.say('New conversation.'), 'This is a new conversation.');
+  assert.equal(await bridge.say('count'), 'Turn 1.');
+});
+
+test('a choice that fails is told on the page', async (t) => {
+  const { bridge } = await start(t, 'grok', { set: { signedOut: true } });
+  assert.ok(bridge.sent.some((m) => m.type === 'note' && /run: grok login/.test(m.text)));
 });
 
 test('what the world says stays marked as the world\'s, and the person\'s words come first', () => {
@@ -263,7 +297,7 @@ test('the list of apps comes from their own commands', async (t) => {
   const lines = (await describeApps()).join('\n');
   assert.match(lines, /claude +Claude Code +2\.1\.355 +says it is signed in/);
   assert.match(lines, /codex .*not signed in: run codex login/);
-  assert.match(lines, /agy .*no command that says/);
+  assert.match(lines, /agy .*doesn't say/);
   assert.match(lines, /grok .*not installed/);
   assert.deepEqual(fakes.log.map((l) => `${l.app} ${l.args.join(' ')}`).sort(), ['agy --version', 'claude --version', 'claude auth status --json', 'codex --version', 'codex login status']);
 });

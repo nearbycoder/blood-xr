@@ -3,7 +3,7 @@ import { AgentFault, Child, Rpc, agentEnv, kindOf, unsupported } from './process
 import { CLIENT } from './client.mjs';
 
 export class CodexAgent {
-  #ctx; #child; #rpc; #thread; #turn = null; #items = new Map();
+  #ctx; #child; #rpc; #thread = null; #early = []; #turn = null; #items = new Map();
 
   constructor(ctx) { this.#ctx = ctx; }
 
@@ -24,14 +24,19 @@ export class CodexAgent {
       if (resume) {
         try {
           const { thread } = await this.#rpc.request('thread/resume', { threadId: resume, excludeTurns: true, ...settings }, 60);
-          this.#thread = thread.id;
+          this.#opened(thread.id);
           return { session: thread.id, resumed: true };
         } catch (e) { if (child.exited) throw e; }
       }
       const { thread } = await this.#rpc.request('thread/start', { ...settings, serviceName: CLIENT.name }, 60);
-      this.#thread = thread.id;
+      this.#opened(thread.id);
       return { session: thread.id, resumed: false };
     } catch (e) { throw e.kind && e.kind !== 'crashed' ? e : child.exited ? crashed(child) : new AgentFault(kindOf(e.message), e.message); }
+  }
+
+  #opened(thread) {
+    this.#thread = thread;
+    for (const p of this.#early.splice(0)) if (p.threadId === thread) this.#interrupt(p.turn.id);
   }
 
   turn(text) {
@@ -54,6 +59,8 @@ export class CodexAgent {
   #hear(method, p) {
     const { progress } = this.#ctx;
     const turn = this.#turn;
+    // News can come with the answer that names the thread, before that has been read.
+    if (this.#thread === null && method === 'turn/started') this.#early.push(p);
     if (p.threadId && p.threadId !== this.#thread) return;
     if (method === 'turn/started') {
       // Only something the person said may start a turn. Whose it is may not be known yet.
@@ -84,7 +91,7 @@ export class CodexAgent {
       const net = p.networkApprovalContext;
       const yes = await ask(net
         ? { what: 'network', title: 'Use the internet', text: `${net.protocol ?? ''} ${net.host ?? ''}`.trim(), more: { ...net, ...why } }
-        : { what: 'command', title: 'Run a command', text: p.command ?? this.#items.get(p.itemId)?.command, more: { command: p.command, cwd: p.cwd, ...why } });
+        : { what: 'command', title: 'Run a command', text: p.command ?? this.#items.get(p.itemId)?.command, more: { command: p.command, ...(p.cwd === this.#ctx.cwd ? {} : { in: p.cwd }), ...why } });
       return { decision: yes ? 'accept' : 'decline' };
     }
     if (method === 'item/fileChange/requestApproval') {

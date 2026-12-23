@@ -25,7 +25,7 @@ const MAX_ANSWER = 4000;
  */
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
-  #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #text = ''; #flush = null; #closed = false;
+  #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
 
   constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort } = {}) {
     super();
@@ -39,8 +39,10 @@ export class Host extends EventEmitter {
     bridge.on('agent', (m) => this.#told(m));
     bridge.on('joined', (peer) => {
       peer.ws.send(JSON.stringify(this.state));
-      for (const { message } of this.#requests.values()) peer.ws.send(JSON.stringify(message));
+      for (const { message, until } of this.#requests.values()) peer.ws.send(JSON.stringify({ ...message, seconds: Math.max(0, (until - Date.now()) / 1000) }));
     });
+    // Whoever spoke can't be asked any more, and silence means no.
+    bridge.on('left', (peer) => { if (peer === this.#speaker) this.#refuse(); });
   }
 
   get state() {
@@ -86,7 +88,11 @@ export class Host extends EventEmitter {
         if (signedIn === false) throw new AgentFault('signed_out', '');
         this.#exe = exe;
         this.#set('ready');
-      } catch (e) { this.#exe = null; this.#set('failed', this.#explain(e)); }
+      } catch (e) {
+        this.#exe = null;
+        this.#set('failed', this.#explain(e));
+        this.#bridge.tell({ type: 'note', text: this.#error.message });
+      }
     });
     this.#choosing = run.catch(() => {}).then(() => { this.#changing--; this.#begin(); });
     return run;
@@ -129,13 +135,16 @@ export class Host extends EventEmitter {
   stop() {
     this.#queue.length = 0;
     this.#stopping = true;
-    for (const id of [...this.#requests.keys()]) this.answer(id, false);
+    this.#refuse();
     this.#agent?.stop();
   }
+
+  #refuse() { for (const id of [...this.#requests.keys()]) this.answer(id, false); }
 
   #said(m) {
     if (!this.#app || this.#closed) return;
     // The word alone is the quickest stop button there is in a headset.
+    if (/^\s*new conversation[\s.!]*$/i.test(m.text)) return void this.forget().then(() => this.#speak(m, 'This is a new conversation.')).catch(() => {});
     if (this.#running && /^\s*(stop|cancel|stop it|never ?mind)[\s.!]*$/i.test(m.text)) return this.stop();
     if (this.#queue.length >= MAX_QUEUE) return this.#bridge.tell({ type: 'note', text: `${this.#app.name} is still busy, so that was not passed on.` });
     this.#queue.push(m);
@@ -177,6 +186,7 @@ export class Host extends EventEmitter {
   async #one(m, again = false) {
     if (this.#stopping) return this.#speak(m, 'Stopped.');
     const turn = ++this.#turn;
+    this.#speaker = this.#page(m);
     this.#set('working');
     let answer;
     try { answer = await this.#agent.turn(prompt(m)); } catch (e) {
@@ -220,12 +230,14 @@ export class Host extends EventEmitter {
       await agent?.close();
       door?.close();
     }
-    for (const id of [...this.#requests.keys()]) this.answer(id, false);
+    this.#refuse();
   }
+
+  #page(m) { return this.#bridge.peers.find((p) => p.name === m.device); }
 
   /** Answers where they spoke, or on the page they use now if that one has gone. */
   async #speak(m, text) {
-    const peer = this.#bridge.peers.find((p) => p.name === m.device) ?? this.#bridge.peers[0];
+    const peer = this.#page(m) ?? this.#bridge.peers[0];
     if (peer) await this.#bridge.ask(peer, 'say', { text: text.length > MAX_ANSWER ? `${text.slice(0, MAX_ANSWER)}…` : text }).catch(() => {});
   }
 
@@ -250,8 +262,8 @@ export class Host extends EventEmitter {
   /** Shows one request and resolves true only if the person allows it. */
   async #ask({ what, title, text, more }) {
     // Between turns there is nobody's request to act on.
-    if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping) return false;
-    const shown = visible(String(text ?? '')), details = visible(typeof more === 'string' ? more : JSON.stringify(more ?? {}, null, 2));
+    if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping || !this.#bridge.peers.includes(this.#speaker)) return false;
+    const shown = visible(String(text ?? '')), details = visible(besides(more, text));
     if (shown.length + details.length > MAX_REQUEST) {
       this.#bridge.tell({ type: 'note', text: `${this.#app.name} wanted to do something too long to show here in full, so it was refused.` });
       return false;
@@ -260,12 +272,10 @@ export class Host extends EventEmitter {
     const message = { type: 'agent_request', id, name: this.#app.name, what, title: visible(title), text: shown, details, seconds: ANSWER_WITHIN / 1000 };
     return new Promise((done) => {
       const timer = setTimeout(() => this.answer(id, false), ANSWER_WITHIN);
-      this.#requests.set(id, { message, done, timer });
+      this.#requests.set(id, { message, done, timer, until: Date.now() + ANSWER_WITHIN });
       this.#set('waiting');
       this.#bridge.tell(message);
       this.emit('request', message);
-      // In a headset the page is out of sight, so say that something is waiting.
-      for (const p of this.#bridge.peers) if (p.mode !== 'flat') this.#bridge.ask(p, 'say', { text: `${this.#app.name} asks to ${title.charAt(0).toLowerCase()}${title.slice(1)}. Allow or refuse it on the panel or the page.` }).catch(() => {});
     });
   }
 
@@ -319,6 +329,21 @@ export function prompt({ text, how, device, pointing, pointing_at_start }) {
 
 /** Shows characters that could hide or reorder part of a request. */
 const visible = (text) => String(text).replace(/[^\P{C}\n\t]|[\u2028\u2029\u115f\u1160\u3164\uffa0]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+
+/** The rest of a request, without what `text` already shows. Empty when there is nothing more. */
+function besides(more, text) {
+  const strip = (v) => {
+    if (v === text || v === undefined || v === null) return undefined;
+    if (typeof v !== 'object' || Array.isArray(v)) return v;
+    const kept = Object.entries(v).map(([k, w]) => [k, strip(w)]).filter(([, w]) => w !== undefined);
+    return kept.length ? Object.fromEntries(kept) : undefined;
+  };
+  let rest = strip(more);
+  if (rest === undefined || typeof rest !== 'object') return String(rest ?? '');
+  if (Object.keys(rest).join() === 'input' && typeof rest.input === 'object') rest = rest.input;
+  // A text of several lines stays quoted, or it could pass for the lines after it.
+  return Object.entries(rest).map(([k, v]) => `${k}: ${typeof v === 'string' && !/[\n\r]/.test(v) ? v : JSON.stringify(v, null, 2)}`).join('\n');
+}
 
 const DOING = {
   world_describe: 'Looking around', world_list: 'Looking around', world_get: 'Looking closely', world_pointing: 'Looking where you point', world_screenshot: 'Looking at the picture',

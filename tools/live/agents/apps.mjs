@@ -36,7 +36,7 @@ export const APPS = [
     status: ['auth', 'status', '--json'], signedIn: ({ out }) => json(out)?.loggedIn ?? null,
   },
   {
-    id: 'codex', name: 'Codex', command: 'codex', install: 'https://learn.chatgpt.com/docs/codex-cli', login: 'codex login', agent: CodexAgent,
+    id: 'codex', name: 'Codex', command: 'codex', install: 'https://learn.chatgpt.com/docs/codex/cli', login: 'codex login', agent: CodexAgent,
     status: ['login', 'status'], signedIn: ({ out, code }) => (/not logged in/i.test(out) ? false : code === 0 && /logged in/i.test(out) ? true : null),
   },
   {
@@ -50,7 +50,7 @@ export const APPS = [
     status: ['auth', 'list', '--format', 'json'], signedIn: ({ out }) => { const list = json(out); return Array.isArray(list) ? list.length > 0 : null; },
   },
   {
-    id: 'cursor', name: 'Cursor', command: 'cursor-agent', install: 'https://cursor.com/docs/cli', login: 'cursor-agent login', agent: AcpAgent, args: ['acp'],
+    id: 'cursor', name: 'Cursor', command: 'cursor-agent', install: 'https://cursor.com/cli', login: 'cursor-agent login', agent: AcpAgent, args: ['acp'],
     status: ['status', '--format', 'json'], signedIn: ({ out }) => json(out)?.isAuthenticated ?? null,
   },
   {
@@ -107,7 +107,7 @@ export async function describeApps(apps = APPS) {
       : i.old ? `too old: needs ${app.least} or newer`
         : i.signedIn === true ? 'says it is signed in'
           : i.signedIn === false ? `says it is not signed in: run ${app.login}`
-            : 'has no command that says whether it is signed in';
+            : 'doesn\'t say whether it is signed in';
     return [app.id, app.name, i.version ?? '', state];
   }));
   const wide = [0, 1, 2].map((c) => Math.max(...rows.map((r) => r[c].length)));

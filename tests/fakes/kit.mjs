@@ -21,10 +21,12 @@ export function install(t, names = Object.keys(SPEAKS)) {
   const before = { PATH: process.env.PATH, FAKE_FOLDER: process.env.FAKE_FOLDER };
   process.env.PATH = `${bin}:/usr/bin:/bin`;
   process.env.FAKE_FOLDER = folder;
-  const undo = () => { process.env.PATH = before.PATH; if (before.FAKE_FOLDER === undefined) delete process.env.FAKE_FOLDER; else process.env.FAKE_FOLDER = before.FAKE_FOLDER; rmSync(folder, { recursive: true, force: true }); };
+  // Hooks run in the order they were added, and what uses the folder has to end before it goes.
+  const ends = [];
+  const undo = async () => { for (const end of ends.reverse()) await end(); process.env.PATH = before.PATH; if (before.FAKE_FOLDER === undefined) delete process.env.FAKE_FOLDER; else process.env.FAKE_FOLDER = before.FAKE_FOLDER; rmSync(folder, { recursive: true, force: true }); };
   t.after(undo);
   return {
-    folder, bin, home: join(folder, 'home'),
+    ends, folder, bin, home: join(folder, 'home'),
     set: (what) => writeFileSync(join(folder, 'set.json'), JSON.stringify(what)),
     get log() { return existsSync(join(folder, 'log.jsonl')) ? readFileSync(join(folder, 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []; },
   };
@@ -36,7 +38,7 @@ export function fakeBridge({ mode = 'flat', root = repo } = {}) {
   const keep = (m) => { sent.push(m); bridge.emit('sent', m); };
   const peer = { name: 'Quest 3', experience: 'hello', mode, problems: [], ws: { send: (text) => keep(JSON.parse(text)) } };
   const bridge = Object.assign(new EventEmitter(), {
-    root, peers: [peer], experience: 'hello', hearing: false, wifi: false, addresses: ['http://localhost:1'],
+    root, peers: [peer], speaker: peer, experience: 'hello', hearing: false, wifi: false, addresses: ['http://localhost:1'],
     pairing: { code: () => ({ code: '123456', seconds: 300 }), link: () => 'link', paired: [] },
     choose: () => [peer], tell: keep, sent, said, edits,
     async ask(_, method, params) {

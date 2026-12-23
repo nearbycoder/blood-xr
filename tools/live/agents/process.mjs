@@ -16,6 +16,7 @@ const FORBIDDEN = new Set([
   '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--dangerously-bypass-approvals-and-sandbox',
   '--dangerously-bypass-hook-trust', '--yolo', '--force', '--full-auto', '--auto', '--always-approve', '--approve', '--approve-mcps', '--auto-review',
   '--auto-approve', '--trust', '--trust-all-tools', '--override_user_agent_name', '--use_stubby_auth', '--api-key', '--header',
+  'print-api-key', 'print-bearer-token', '--credentials',
 ]);
 const FORBIDDEN_VALUES = /^(bypassPermissions|dontAsk|danger-full-access|accept-?edits|yolo|turbo)$/i;
 // In these apps the short forms mean the same.

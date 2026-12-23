@@ -89,7 +89,7 @@ test('Codex and Claude Code are asked to ask', async (t) => {
   const fakes = install(t);
   for (const id of ['codex', 'claude']) {
     const bridge = fakeBridge(), host = new Host(bridge, { home: fakes.home });
-    t.after(() => host.close());
+    fakes.ends.push(() => host.close());
     await host.choose(id);
     await bridge.say('hello');
   }
@@ -105,7 +105,7 @@ test('Codex and Claude Code are asked to ask', async (t) => {
 test('flags that skip questions are refused, in every form', () => {
   for (const args of [
     ['--dangerously-skip-permissions'], ['--yolo'], ['--permission-mode', 'bypassPermissions'], ['--permission-mode=bypassPermissions'], ['--permission-mode', 'acceptEdits'], ['--force'], ['--full-auto'],
-    ['--sandbox', 'danger-full-access'], ['--always-approve'], ['--trust'], ['--api-key', 'x'], ['--api-key=x'],
+    ['--sandbox', 'danger-full-access'], ['--always-approve'], ['--trust'], ['--api-key', 'x'], ['--api-key=x'], ['auth', 'print-bearer-token'],
   ]) assert.throws(() => checkArgs('/bin/x', args), /doesn't pass/, args.join(' '));
   assert.throws(() => checkArgs('/bin/cursor-agent', ['-f', 'acp']));
   assert.throws(() => customApp('gemini --yolo --acp'), /doesn't pass --yolo/);

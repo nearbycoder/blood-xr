@@ -65,7 +65,7 @@ export async function serveLive(argv) {
       shown = line ?? (s.state === 'starting' ? '' : shown);
       last = s.state;
     });
-    host.on('request', (r) => { pending = r.id; say(`\n${r.name} asks: ${r.title}\n${r.text}\n${r.details}\nAnswer in the page or the headset, or type yes or no here.`); });
+    host.on('request', (r) => { pending = r.id; say(`\n${r.name} asks: ${r.title}\n${[r.text, r.details].filter(Boolean).join('\n')}\nAnswer in the page or the headset, or type yes or no here.`); });
     host.on('resolved', (id, allowed) => { if (pending === id) pending = null; say(allowed ? 'Allowed, this once.' : 'Refused.'); });
     host.on('trouble', (text) => say(text));
     host.find();

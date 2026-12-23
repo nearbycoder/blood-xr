@@ -1,36 +1,106 @@
-// The page's side of an agent app that runs on the person's computer: which one, what it is doing,
-// a stop button, and its requests for permission. The live server adds this file to a page only
-// when it was started with --agent. What the agent answers arrives as before, as a 'reply' of app.live.
+// Joins an agent app that runs on the person's computer to `app.live`, and so to the console on the
+// page and the panel in the headset: which one, whether it is busy, stopping it, and its requests for
+// permission. The live server adds this file to a page only when it was started with --agent.
 //
-// It is an EventTarget, so an in-world panel can import it and draw its own:
+// It is an EventTarget too, for anything that wants more than `app.live` shows:
 //   'state'     { state, agent, name, queued, choices, error }   state: off, starting, ready, working, waiting, failed
 //   'progress'  { turn, text } or { turn, doing } or { turn, done, stopped }
 //   'request'   { id, name, what, title, text, details, seconds }
 //   'resolved'  { id, allowed }
 //   agent.choose(id), agent.stop(), agent.renew(), agent.answer(id, allow)
 
+const BUSY = ['starting', 'working', 'waiting'];
+
 class Agent extends EventTarget {
-  #socket = null;
+  #socket = null; #live = null; #asked = null; #remark = ''; #last = '';
   state = { state: 'off', agent: null, name: null, queued: 0, choices: [] };
+  /** Open requests by id, oldest first. The person sees one at a time. */
   requests = new Map();
 
   /** Listens on the page's one socket to the live server. */
   attach(socket) {
+    this.#drop();
     this.#socket = socket;
     socket.addEventListener('message', (e) => {
+      if (socket !== this.#socket) return;
       const m = JSON.parse(e.data);
-      const kind = /^agent_(\w+)$/.exec(m.type)?.[1];
+      const kind = /^agent_(state|progress|request|resolved)$/.exec(m.type)?.[1];
       if (!kind) return;
       const { type, ...detail } = m;
-      if (kind === 'state') this.state = detail;
-      if (kind === 'request') this.requests.set(m.id, detail);
-      if (kind === 'resolved') this.requests.delete(m.id);
+      this.#take(kind, detail);
       this.dispatchEvent(new CustomEvent(kind, { detail }));
     });
-    // Requests are sent again on connecting, if they are still open.
-    socket.addEventListener('close', () => {
-      for (const id of [...this.requests.keys()]) { this.requests.delete(id); this.dispatchEvent(new CustomEvent('resolved', { detail: { id, allowed: false } })); }
+    // The server takes the loss of the page the person spoke on as a refusal. This page forgets.
+    socket.addEventListener('close', () => { if (socket === this.#socket) this.#drop(); });
+  }
+
+  /** Joins the client of the running experience: `app.live`. */
+  join(live) {
+    if (live === this.#live) return;
+    this.#live = live;
+    live.addEventListener('choose', (e) => { if (e.detail.id) this.choose(e.detail.id); });
+    live.addEventListener('stop', () => this.stop());
+    live.addEventListener('decision', ({ detail }) => {
+      if (detail.id !== this.#asked) return;
+      this.#asked = null;
+      this.requests.delete(detail.id);
+      if (this.#socket?.readyState !== 1) return this.#drop();
+      this.answer(detail.id, detail.allow);
+      // Not from within the event: the client is still putting this question away.
+      queueMicrotask(() => this.#ask());
     });
+    this.#show();
+    this.#ask();
+  }
+
+  #take(kind, m) {
+    if (kind === 'state') { this.state = m; this.#show(); } else if (kind === 'request') {
+      this.requests.set(m.id, { ...m, until: performance.now() + m.seconds * 1000 });
+      this.#ask();
+    } else if (kind === 'resolved') {
+      this.requests.delete(m.id);
+      if (this.#asked === m.id) { this.#asked = null; this.#live?.ask(null); }
+      this.#ask();
+    } else this.#tell(m);
+  }
+
+  #show() {
+    const { state, agent, name, choices } = this.state;
+    const agents = choices.map((c) => ({ id: c.id, name: c.name }));
+    if (agent && !agents.some((a) => a.id === agent)) agents.unshift({ id: agent, name });
+    // A list needs something to be on before one is chosen.
+    if (!agent && agents.length) agents.unshift({ id: '', name: 'Choose an agent' });
+    this.#live?.setAgent({ id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents });
+  }
+
+  /** Puts the oldest open request to the person. A second would refuse the first, so it waits. */
+  #ask() {
+    if (this.#asked !== null || !this.#live) return;
+    const [next] = this.requests.values();
+    if (!next) return;
+    this.#asked = next.id;
+    this.#live.ask({
+      id: next.id, title: `${next.name} asks: ${next.title}`, text: [next.text, next.details].filter(Boolean).join('\n\n'),
+      seconds: Math.max(0, (next.until - performance.now()) / 1000),
+    });
+  }
+
+  /** What it does on the way goes in the transcript. Its last words arrive as its answer. */
+  #tell({ text, doing, done }) {
+    if (text) this.#remark += text;
+    if (doing) {
+      const line = this.#remark.trim() || doing;
+      if (line !== this.#last) this.#live?.dispatchEvent(new CustomEvent('note', { detail: { text: line } }));
+      this.#last = line;
+    }
+    if (doing || done) this.#remark = '';
+    if (done) this.#last = '';
+  }
+
+  #drop() {
+    this.requests.clear();
+    this.#remark = this.#last = '';
+    if (this.#asked !== null) { this.#asked = null; this.#live?.ask(null); }
   }
 
   #send(message) { if (this.#socket?.readyState === 1) this.#socket.send(JSON.stringify({ type: 'agent', ...message })); }
@@ -44,92 +114,16 @@ class Agent extends EventTarget {
 export const agent = new Agent();
 
 // client.js opens the socket and keeps it to itself. This file is loaded first, so it can watch for
-// that one address being opened. When client.js calls `agent.attach(ws)` itself, this can go.
+// that one address being opened. When client.js hands on what it doesn't know, this can go.
 const Real = globalThis.WebSocket;
 globalThis.WebSocket = class extends Real {
   constructor(url, protocols) {
     super(url, protocols);
-    if (String(url).endsWith('/live/socket')) agent.attach(this);
+    if (!String(url).endsWith('/live/socket')) return;
+    agent.attach(this);
+    // The client that opened it is only now being given to its app.
+    const find = () => [...document.querySelectorAll('blood-xr')].map((e) => e.app).concat(globalThis.app).find((a) => a?.live)?.live;
+    const look = () => { const live = find(); if (live) agent.join(live); else if (this.readyState < 2) setTimeout(look, 100); };
+    look();
   }
 };
-
-const STYLE = `
-:host { all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 11; width: min(340px, calc(100vw - 32px)); font: 14px/1.45 system-ui, sans-serif; color: #e8e9ec; }
-* { box-sizing: border-box; font: inherit; color: inherit; }
-section { padding: 12px 14px; border-radius: 12px; background: #1b1e24; box-shadow: 0 8px 32px #0008; }
-.row { display: flex; align-items: center; gap: 8px; }
-select { flex: 1; min-width: 0; height: 36px; padding: 0 8px; border: 1px solid #3a3f4a; border-radius: 8px; background: #14161a; font-weight: 600; }
-button { height: 36px; padding: 0 14px; border: 0; border-radius: 8px; background: #353a45; font-weight: 600; cursor: pointer; }
-button:hover { background: #434956; }
-p { margin: 8px 0 0; color: #aeb3bd; overflow-wrap: anywhere; max-height: 7.3em; overflow: auto; }
-p.bad { color: #ff9aa1; }
-article { margin-top: 12px; padding-top: 12px; border-top: 1px solid #3a3f4a; }
-article b { font-weight: 600; } article .row { margin-top: 10px; }
-pre { margin: 8px 0; padding: 8px 10px; max-height: 30vh; overflow: auto; border-radius: 8px; background: #14161a; font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-summary { cursor: pointer; color: #aeb3bd; }
-.yes { background: #1f6b41; } .yes:hover { background: #278552; }
-:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
-[hidden] { display: none !important; }
-@media (max-width: 760px) { :host { bottom: auto; top: 16px; } }`;
-
-const make = (tag, props = {}, ...kids) => {
-  const e = Object.assign(document.createElement(tag), props);
-  e.append(...kids);
-  return e;
-};
-
-function createPanel() {
-  const host = make('bxr-live-agent');
-  const root = host.attachShadow({ mode: 'closed' });
-  const pick = make('select', { ariaLabel: 'Agent' });
-  const stop = make('button', { type: 'button', textContent: 'Stop', hidden: true });
-  const fresh = make('button', { type: 'button', textContent: 'New', title: 'Start a new conversation', hidden: true });
-  const line = make('p', { role: 'status' });
-  const asks = make('div');
-  root.append(make('style', { textContent: STYLE }), make('section', {}, make('div', { className: 'row' }, pick, fresh, stop), line, asks));
-  for (const type of ['keydown', 'keyup', 'keypress']) host.addEventListener(type, (e) => e.stopPropagation());
-  pick.onchange = () => { if (pick.value) agent.choose(pick.value); };
-  stop.onclick = () => agent.stop();
-  fresh.onclick = () => agent.renew();
-
-  const WORDS = { off: 'Pick one to talk to. It runs on your computer.', starting: 'Starting', ready: 'Ready. Say or type something.', working: 'Working', waiting: 'Waiting for you to allow something.' };
-  let said = '', turn = 0;
-  const show = () => {
-    const s = agent.state;
-    const choices = s.agent && !s.choices.some((c) => c.id === s.agent) ? [{ id: s.agent, name: s.name }, ...s.choices] : s.choices;
-    pick.replaceChildren(...(s.agent ? [] : [make('option', { value: '', textContent: choices.length ? 'Choose an agent' : 'No agent found' })]),
-      ...choices.map((c) => make('option', { value: c.id, textContent: c.name, selected: c.id === s.agent })));
-    const busy = ['starting', 'working', 'waiting'].includes(s.state);
-    stop.hidden = !busy;
-    fresh.hidden = busy || !s.agent;
-    line.className = s.state === 'failed' ? 'bad' : '';
-    line.textContent = `${s.error?.text ?? WORDS[s.state] ?? ''}${s.queued ? ` ${s.queued} more waiting.` : ''}`;
-  };
-  agent.addEventListener('state', show);
-  agent.addEventListener('progress', ({ detail: p }) => {
-    if (p.done) return;
-    if (p.turn !== turn || p.doing) said = '';
-    turn = p.turn;
-    said += p.text ?? '';
-    line.textContent = p.doing ?? said;
-    line.scrollTop = line.scrollHeight;
-  });
-  const cards = new Map();
-  agent.addEventListener('request', ({ detail: r }) => {
-    // A stray press of Enter or Space must not allow anything, so nothing here takes the focus.
-    const yes = make('button', { type: 'button', className: 'yes', textContent: 'Allow once', onclick: (e) => { if (e.isTrusted) agent.answer(r.id, true); } });
-    const no = make('button', { type: 'button', textContent: 'Refuse', onclick: () => agent.answer(r.id, false) });
-    const card = make('article', { ariaLive: 'assertive' }, make('b', { textContent: `${r.name} asks: ${r.title}` }),
-      ...(r.text ? [make('pre', { textContent: r.text })] : []),
-      ...(r.details && r.details !== '{}' ? [make('details', { open: !r.text || r.what === 'file' }, make('summary', { textContent: 'All of it' }), make('pre', { textContent: r.details }))] : []),
-      make('div', { className: 'row' }, no, yes));
-    cards.get(r.id)?.remove();
-    cards.set(r.id, card);
-    asks.append(card);
-  });
-  agent.addEventListener('resolved', ({ detail }) => { cards.get(detail.id)?.remove(); cards.delete(detail.id); });
-  show();
-  document.body.append(host);
-}
-
-if (document.body) createPanel(); else addEventListener('DOMContentLoaded', createPanel, { once: true });
