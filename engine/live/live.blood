@@ -1,0 +1,227 @@
+/// The live-editing protocol. A request is one operation, `{"op":"set",...}`, or an array of them.
+/// An array is applied in order and is all or nothing: if one fails, the earlier ones are put back.
+/// Whatever a request changed is one undo step.
+///
+/// Every reply is an object with `ok`. A failed one has `error`, a sentence that says what would
+/// have worked. Requests come from outside, so nothing here may trap on bad input.
+namespace bxr.live
+
+/// Why a request was refused, in words the caller can act on.
+pub struct Fault { pub text: str }
+
+/// An entity spawned again by undo or redo has a new handle; the old one still finds it.
+@derive(Copy)
+struct Alias { old: bxr.Entity, now: bxr.Entity }
+
+/// A built-in shape this session has turned into a mesh. Shapes are one metre across, and an
+/// entity's scale is its size.
+struct MadeShape { kind: str, mesh: bxr.MeshId }
+
+/// Editing state that belongs beside a world: undo history and what live edits added.
+pub struct Live {
+    /// The experience's own tools, a JSON array of name, description and params.
+    priv tools: str
+    priv undo: Vec<Step> = []
+    priv redo: Vec<Step> = []
+    /// Entities that live edits spawned. The experience's code holds no handle to them.
+    priv owned: Vec<bxr.Entity> = []
+    priv aliases: Vec<Alias> = []
+    priv shapes: Vec<MadeShape> = []
+    priv made: Vec<bxr.MaterialId> = []
+}
+
+pub fn Live.new(tools: str) -> Live { Live { tools: tools.clone() } }
+
+const MAX_BATCH: u64 = 256
+const MAX_UNDO: u64 = 64
+const MAX_ALIASES: u64 = 256
+
+/// Answers one request. Call it between frames.
+pub fn Live.handle(mut l: Live, mut w: bxr.World, request: [u8]) -> Vec<u8> {
+    let text = try { l.answer(mut w, request)? } catch { Fault { text } => refusal(text) }
+    std.bytes.of_str(text)
+}
+
+fn refusal(text: str) -> str {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", false)
+    o.field_str("error", text)
+    o.end_object()
+    o.finish()
+}
+
+fn Live.answer(mut l: Live, mut w: bxr.World, request: [u8]) -> str fails { Fault } {
+    let v = parse(request)?
+    match v {
+        .Object { .. } => {
+            let op = op_name(v)?
+            if op == "undo" { return l.step_back(mut w, v)? }
+            if op == "redo" { return l.step_forward(mut w, v)? }
+            let step = Step { label: op.clone(), changes: [] }
+            let reply = try { l.run(mut w, op, v, mut step)? } catch {
+                Fault { text } => {
+                    // A `set` can fail on its third entity with two already changed.
+                    let _ = l.revert(mut w, step)
+                    fail Fault { text }
+                }
+            }
+            l.remember(move step)
+            reply
+        }
+        .List { .. } => l.batch(mut w, v)?
+        _ => fail Fault { text: "A request is an object like {\"op\":\"describe\"}, or an array of them." }
+    }
+}
+
+fn parse(request: [u8]) -> std.json.Value fails { Fault } {
+    std.json.Value.parse_bytes(request) catch {
+        std.json.Bad { .. } => fail Fault { text: "The request is not valid JSON." }
+    }
+}
+
+fn op_name(v: std.json.Value) -> str fails { Fault } {
+    match v.get_view("op") {
+        .Some(op) => op.as_str() ?? fail Fault { text: "\"op\" must be a string. $OPS" }
+        .None => fail Fault { text: "The request has no \"op\". $OPS" }
+    }
+}
+
+const OPS: str = "Operations: describe, list, get, set, spawn, despawn, material, env, pick, undo, redo, history, settled, tools."
+
+fn Live.batch(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    let n = v.len()
+    if n > MAX_BATCH { fail Fault { text: "A batch holds at most $MAX_BATCH operations; this one has $n." } }
+    let step = Step { label: "batch of $n", changes: [] }
+    let out = "{\"ok\":true,\"results\":["
+    for i in 0..n {
+        let .Some(item) = v.at_view(i) else { break }
+        let one = try {
+            let op = op_name(item)?
+            if op == "undo" || op == "redo" { fail Fault { text: "$op can't be part of a batch; send it alone." } }
+            l.run(mut w, op, item, mut step)?
+        } catch {
+            Fault { text } => {
+                let _ = l.revert(mut w, step)
+                fail Fault { text: "Operation $i failed, so nothing was changed. $text" }
+            }
+        }
+        if i > 0 { out.push(",") }
+        out.push(one)
+    }
+    out.push("]}")
+    l.remember(move step)
+    out
+}
+
+fn Live.run(mut l: Live, mut w: bxr.World, op: str, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    if op == "describe" { return l.describe(w, v)? }
+    if op == "list" { return l.list(w, v)? }
+    if op == "get" { return l.get(w, v)? }
+    if op == "set" { return l.set(mut w, v, mut step)? }
+    if op == "spawn" { return l.spawn(mut w, v, mut step)? }
+    if op == "despawn" { return l.despawn(mut w, v, mut step)? }
+    if op == "material" { return l.material(mut w, v, mut step)? }
+    if op == "env" { return env(mut w, v, mut step)? }
+    if op == "pick" { return pick(w, v)? }
+    if op == "history" { return l.history() }
+    if op == "settled" { return l.settled(w) }
+    if op == "tools" { return "{\"ok\":true,\"tools\":${l.tool_list()}}" }
+    if op == "tool" {
+        let names = tool_names(l.tools)
+        if names.len() == 0 { fail Fault { text: "This experience offers no tools of its own." } }
+        fail Fault { text: "A tool call needs \"name\", one of: ${quoted(names)}, and is sent on its own, not in a batch." }
+    }
+    fail Fault { text: "There is no operation \"$op\". $OPS" }
+}
+
+/// Finds the entity a caller means: a name, or an id such as `3:1` from an earlier reply.
+fn Live.resolve(l: Live, w: bxr.World, v: std.json.Value) -> bxr.Entity fails { Fault } {
+    let text = v.as_str() ?? fail Fault { text: "An entity is a name, or an id such as \"3:1\"." }
+    if read_id(text) is .Some(e) {
+        if w.alive(e) { return e }
+        for a in l.aliases { if a.old == e && w.alive(a.now) { return a.now } }
+        if e.slot.to_u64() < w.slots() {
+            fail Fault { text: "$text is gone: that entity was removed. Use list to see what is there now." }
+        }
+    }
+    w.find(text) ?? fail Fault { text: "Nothing is named \"$text\". ${known_names(w, text)}" }
+}
+
+/// `entity` or `entities` of a request.
+fn Live.targets(l: Live, w: bxr.World, v: std.json.Value) -> Vec<bxr.Entity> fails { Fault } {
+    let out: Vec<bxr.Entity> = []
+    if v.get_view("entity") is .Some(one) { out.push(l.resolve(w, one)?) }
+    if v.get_view("entities") is .Some(many) {
+        if !many.is_array() { fail Fault { text: "\"entities\" is an array of names or ids; use \"entity\" for one." } }
+        for i in 0..many.len() {
+            let .Some(item) = many.at_view(i) else { break }
+            let e = l.resolve(w, item)?
+            if !out.contains(e) { out.push(e) }
+        }
+    }
+    if out.len() == 0 { fail Fault { text: "Say which entity: \"entity\": a name or an id such as \"3:1\"." } }
+    out
+}
+
+fn read_id(text: str) -> Option<bxr.Entity> {
+    let at = try { text.find(":")? } catch { NotFound => return .None }
+    let slot = try { std.text.parse_u64(text[0..at])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let gen = try { std.text.parse_u64(text[at + 1..text.len()])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if slot > 0xffff_ffff || gen > 0xffff_ffff { return .None }
+    .Some(bxr.Entity { slot: slot.to_u32(), gen: gen.to_u32() })
+}
+
+pub fn id_text(e: bxr.Entity) -> str { "${e.slot}:${e.gen}" }
+
+/// The names closest to `wanted`, for an error message.
+fn known_names(w: bxr.World, wanted: str) -> str {
+    let near: Vec<str> = []
+    let any: Vec<str> = []
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        let name = w.name(e)
+        if name.is_empty() { continue }
+        if alike(name, wanted) { if near.len() < 8 { near.push(name.clone()) } }
+        if any.len() < 8 { any.push(name) }
+    }
+    if near.len() > 0 { return "Did you mean ${quoted(near)}?" }
+    if any.len() > 0 { return "Names here include ${quoted(any)}; list shows the rest, with ids." }
+    "Nothing here has a name yet; list shows ids such as \"3:1\", and set can give one a name."
+}
+
+fn listed(all: [str], one: str) -> bool {
+    for s in all { if s == one { return true } }
+    false
+}
+
+fn alike(a: str, b: str) -> bool {
+    let x = std.text.ascii_lower_str(a)
+    let y = std.text.ascii_lower_str(b)
+    if y.is_empty() { return false }
+    x.contains(y) || y.contains(x) || std.text.damerau_levenshtein(x, y, 2) is .Some(_)
+}
+
+fn quoted(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("\"")
+        out.push(names[i])
+        out.push("\"")
+    }
+    out
+}
+
+/// Refuses a field the operation does not read, so a misspelling is never silently ignored.
+fn only(v: std.json.Value, op: str, fields: [str]) fails { Fault } {
+    let .Object { keys, .. } = v else { fail Fault { text: "$op takes an object." } }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "op" || listed(fields, key) { continue }
+        let near: Vec<str> = []
+        for f in fields { if alike(f, key) { near.push(f.clone()) } }
+        if near.len() > 0 { fail Fault { text: "$op has no field \"$key\". Did you mean ${quoted(near)}?" } }
+        fail Fault { text: "$op has no field \"$key\". Its fields: ${std.text.join(fields.to_vec(), ", ")}." }
+    }
+}
