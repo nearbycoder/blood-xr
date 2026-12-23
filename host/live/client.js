@@ -8,20 +8,22 @@ import { forEar } from './ear.js';
 import { Figures } from './figures.js';
 import { Log } from './log.js';
 import { Reloader } from '../edit/reload.js';
+import { copyView, encode } from '../picture.js';
 import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
 const SILENCE = 12_000;
 // Of a frame, for making models. At 90 Hz a frame has 11.
-const BUILD_MS = 3;
+const BUILD_MS = 1.3;
 const building = (reply) => reply.building || reply.results?.some((r) => r.building);
-const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'scene_plan']);
+const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'draft', 'scene_plan']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];
 
 export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
+  #worked = null;
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false; #talksTo = this;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
   #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
@@ -40,6 +42,10 @@ export class Client extends EventTarget {
     this.browse = new Browse(this, app, this.figures);
     this.#companion = new Companion(this, app);
     app.addEventListener('edit', (e) => this.#byHand(e.detail));
+    app.addEventListener('world', ({ detail }) => {
+      if (detail.note) this.#note(detail.note);
+      this.send({ type: 'opened', ...this.#where() });
+    });
     this.#reloader = new Reloader(app, this);
     addEventListener('error', (e) => this.#problem('error', e.message || String(e.error)));
     addEventListener('unhandledrejection', (e) => this.#problem('error', String(e.reason?.message ?? e.reason)));
@@ -64,29 +70,27 @@ export class Client extends EventTarget {
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
     ws.binaryType = 'arraybuffer';
     this.#heard = performance.now();
-    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page, language: navigator.language });
+    ws.onopen = () => this.send({ type: 'hello', ...this.#where(), mode: MODES[this.#mode], page: this.#page, language: navigator.language });
     ws.onmessage = (e) => { this.#heard = performance.now(); if (ws !== this.#ws) return; if (typeof e.data === 'string') this.#take(JSON.parse(e.data)); else this.browse.picture(e.data); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
+
+  /** What the page runs, for the bridge. */
+  #where() { return { experience: this.experience, build: this.#app.build ?? '', world: this.#app.world?.card ?? null }; }
 
   get experience() { return /([^/]+)\.wasm$/.exec(this.#app.url.pathname)?.[1] ?? ''; }
 
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
     this.#companion.adopt();
+    this.browse.wrap(this.#app.x);
     this.figures.forget();
     this.#reloader = new Reloader(this.#app, this);
     this.#forget();
     this.#set({ stopped: null });
     this.#clicked = this.#atStart = null;
-    // The bridge learns what a page runs when it connects.
-    const ws = this.#ws;
-    this.#ws = null;
-    if (ws) { ws.onclose = ws.onmessage = null; ws.close(); }
-    // The server takes the old connection's end as a refusal.
-    this.decide(false);
-    this.#emit('lost');
-    this.connect();
+    // The line stays open, so whoever asked for another world hears how it went, and the conversation
+    // goes on there. The app's 'world' event tells the bridge.
   }
 
   #lost() {
@@ -166,6 +170,7 @@ export class Client extends EventTarget {
     if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app, this.#companion.panel) };
     if (method === 'stand') return this.figures.place(params.figure, params);
     if (method === 'say') return this.#reply(params);
+    if (method === 'worlds') return (await this.#app.worlds()).do(params);
     if (method === 'reload') {
       const result = await this.#reloader.load(params.url);
       if (result.ok) {
@@ -187,7 +192,7 @@ export class Client extends EventTarget {
   async command(request) {
     if (!this.#reloader.editable) throw new Error('This build has no live editing: it was built for publishing.');
     if (this.stopped) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
-    const edits = [].concat(request).some((r) => !READS.has(r?.op));
+    const edits = [].concat(request).some((r) => !READS.has(r?.op) && !(r?.op === 'tool' && r.args?.draft));
     if (edits) this.#reloader.mark();
     let reply = this.#run(request);
     // A seated machine needs both hands in view. Never move a headset camera.
@@ -211,7 +216,12 @@ export class Client extends EventTarget {
   async #build(request, reply) {
     let built;
     // A page that isn't drawing has nothing to keep smooth.
-    do built = this.#run({ op: 'work', steps: (await this.#frames(1)) ? 1 : 100 }); while (built.building && !this.stopped);
+    do {
+      this.#worked = null;
+      const drawn = await this.#frames(1);
+      // If the frame already spent its allowance, use that answer without doing an extra step.
+      built = this.#worked ?? this.#run({ op: 'work', steps: drawn ? 1 : 100 });
+    } while (built.building && !this.stopped);
     // In a batch, or after an undo, the reply says more than the last model does.
     if (Array.isArray(request)) return { ...reply, built };
     return reply.undone || reply.redone ? { ...reply, building: undefined } : built;
@@ -340,7 +350,10 @@ export class Client extends EventTarget {
   /** Goes on with a model. */
   #make() {
     const from = performance.now();
-    try { while (this.#run({ op: 'work' }).building && performance.now() - from < BUILD_MS); } catch { /* it is told */ }
+    try {
+      do this.#worked = this.#run({ op: 'work' });
+      while (this.#worked.building && performance.now() - from < BUILD_MS);
+    } catch { /* it is told */ }
   }
 
   // ── What the person sees ──
@@ -357,40 +370,25 @@ export class Client extends EventTarget {
     });
   }
 
+  /** How much a headset draws of the world itself, before what live editing puts in front of it. */
+  get ownDraws() {
+    const { panel } = this.#companion;
+    return (panel?.shown ? panel : this.browse.shown ? this.browse : null)?.own.draws;
+  }
+
   #shoot() {
     const { renderer, x } = this.#app;
-    const canvas = this.#canvas;
-    const { width, height } = canvas;
-    if (this.#mode !== 0) {
-      // The headset's own picture can't be read back, so draw the left eye's view again here.
-      const { input } = x;
-      const p = abi.IN_VIEWS + 16;
-      const aspect = Math.abs(input[p + 5] / input[p]) || 1;
-      canvas.width = Math.max(1024, ...this.#shots.map((s) => s.size));
-      canvas.height = Math.round(canvas.width / aspect);
-      // The agent wants to see the world, not its own words in front of it.
-      const { panel } = this.#companion;
-      const { out } = x;
-      const all = out[abi.OUT_DRAWS];
-      if (!this.#shots.some((s) => s.panel)) out[abi.OUT_DRAWS] = panel?.shown ? panel.own.draws : this.browse.shown ? this.browse.own.draws : all;
-      renderer.drawFlat(x);
-      out[abi.OUT_DRAWS] = all;
-    }
-    for (const { size, panel, done, fail } of this.#shots.splice(0)) {
-      const k = Math.min(1, size / Math.max(canvas.width, canvas.height));
-      const copy = new OffscreenCanvas(Math.max(1, Math.round(canvas.width * k)), Math.max(1, Math.round(canvas.height * k)));
-      const c = copy.getContext('2d');
-      c.drawImage(canvas, 0, 0, copy.width, copy.height);
-      copy.convertToBlob({ type: 'image/jpeg', quality: 0.85 }).then(dataUrl).then((url) => done({
+    const inside = this.#mode !== 0;
+    for (const { size, panel: withPanel, done, fail } of this.#shots.splice(0)) {
+      const copy = copyView(renderer, x, this.#canvas, { size, inside, draws: withPanel ? undefined : this.ownDraws });
+      encode(copy, 'image/jpeg', 0.85).then((url) => done({
         image: url.slice(url.indexOf(',') + 1), type: 'image/jpeg', width: copy.width, height: copy.height, mode: MODES[this.#mode],
         // It could have words of a stranger's on it, and whoever reads this should know. The conversation
         // on the panel counts too: it can show what the agent once read, after the agent has forgotten it.
-        ...(this.figures.any || panel && (this.browse.shown || this.log.lines.some((l) => l.web)) ? { web: true } : {}),
+        ...(this.figures.any || (withPanel || !inside) && this.browse.shown || withPanel && this.log.lines.some((l) => l.web) ? { web: true } : {}),
         ...(this.#mode === 2 ? { note: 'The room itself is missing: a page is not allowed to see the cameras.' } : {}),
       }), fail);
     }
-    // Setting a size clears the canvas, so only when it was changed.
-    if (this.#mode !== 0) Object.assign(canvas, { width, height });
   }
 
   #at(e) {
@@ -487,6 +485,9 @@ export class Client extends EventTarget {
     this.#emit('said', { text, how, ref });
     this.#set({});
   }
+
+  /** What a controller reports, for the server's log. A real headset is the only place to find that out. */
+  controller(text) { if (!this.send({ type: 'controller', text })) this.#outbox.push({ type: 'controller', text }); }
 
   /** Push-to-talk. Call with true on press and false on release. */
   talk(on) {
@@ -607,10 +608,3 @@ function turn(pose, x, y, z) {
   const tx = 2 * (b * z - c * y), ty = 2 * (c * x - a * z), tz = 2 * (a * y - b * x);
   return [x + w * tx + b * tz - c * ty, y + w * ty + c * tx - a * tz, z + w * tz + a * ty - b * tx].map(short);
 }
-
-const dataUrl = (blob) => new Promise((done, fail) => {
-  const r = new FileReader();
-  r.onload = () => done(r.result);
-  r.onerror = () => fail(r.error);
-  r.readAsDataURL(blob);
-});

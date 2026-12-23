@@ -278,7 +278,7 @@ test('in a headset a stick walks round the drawing, and a bare hand teleports wi
   await stick('left', 0, -1);
   await page.waitForTimeout(1700);
   await stick('left', 0, 0);
-  // Round to face the drawing again.
+  // A third of a turn to the left looks back at it. The stick turns smoothly, so hold it until then.
   await stick('right', -1, 0);
   await page.waitForFunction(([at, turn]) => {
     const [x, y, z, w] = window.app.x.input.slice(at + 3, at + 7);

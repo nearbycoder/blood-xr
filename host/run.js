@@ -5,15 +5,23 @@ import { createAudio } from './audio/audio.js';
 import { Experience, ExperienceError } from './core.js';
 import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
-import { follow } from './navigate.js';
+import { Menu } from './menu.js';
+import { canGoBack, follow, goBack, homeOf, isLeaving } from './navigate.js';
+import { settings } from './settings.js';
 import { createQuality } from './xr/adapt.js';
 import { createXRInput } from './xr/input.js';
-import { chooseFrameRate, openSession, SessionError } from './xr/session.js';
+import { openSession, SessionError } from './xr/session.js';
 
 const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant step
-const SHARPEST = 2; // canvas pixels per CSS pixel; phones report 3, which costs twice the pixels for little
+// Canvas pixels per CSS pixel, by `QUALITY_*`. Phones report 3, which costs twice the pixels for little.
+const SHARPEST = [2, 1, 1.5, 2];
 const OURS = 'bxr.'; // keys the engine saves about the person, once for every experience on the site
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
+
+/** What a world saves under to be told when to save; `World.saves_late` in engine/world. */
+const KEEP = '@keep';
+
+const pictures = () => import('./picture.js');
 
 /** The key is the one in host/edit/store.js, which most visits have no other use for. */
 function hasChanges(url) {
@@ -38,8 +46,6 @@ class App extends EventTarget {
   frames = 0;
   /** What `openSession` returned, while in a headset. */
   xr = null;
-  /** Whether there are words to read that may be off to the side. The edges of the view stay sharper then. */
-  reading = false;
   /** What stopped the experience, if something did. */
   error = null;
   x = null;
@@ -50,12 +56,31 @@ class App extends EventTarget {
   build = null;
   /** What its links and files are relative to. */
   base = null;
+  /** The world of the person's own that this is, or null. It has a `name` and an `id`; see host/worlds. */
+  world = null;
+  #worlds = null;
+  #late = false;
+  #pictures = [];
+  #shoot = null;
+  /** The address of the world that leads to all the others, relative to `base`. See `homeOf`. */
+  home = null;
+  /** What chooses the picture's quality, while in a headset. */
+  quality = null;
+  /** The menu, once a headset session has loaded it. */
+  menu = null;
+  #making = null;
+  #reading = false;
+  // What the menu can offer here, as `MENU_*`.
+  #offers = 0;
+  // The menu is open, and the experience stands still. Seconds it has done so in all, and the beat at which its music waits.
+  #still = false;
+  #held = new Float64Array(2);
   #options;
   #canvas;
   #loader = null;
   #textures = new Map();
   /** Files the renderer and the sound hold, by kind and id, and those kept from before a swap. */
-  #held = new Map();
+  #files = new Map();
   #kept = new Map();
   #prefix = '';
   #last = 0;
@@ -74,6 +99,8 @@ class App extends EventTarget {
   #edit = null;
   // What each hand held when the experience was opened: buttons, then whether its pointer was in use.
   #presses = new Uint32Array(4);
+  /** How "Change things" is coming along, for the menu: `MENU_FETCHING`, `MENU_NO_EDITS` or 0. */
+  #fetching = 0;
   #listeners = new AbortController();
 
   constructor(canvas, renderer, options) {
@@ -82,12 +109,15 @@ class App extends EventTarget {
     this.#options = options;
     this.renderer = renderer;
     this.audio = createAudio();
+    this.home = options.home ?? null;
     this.controls = createFlatControls(canvas, options.controls);
     renderer.onTexturesLost = (ids) => {
       for (const id of ids) this.#loader?.handle(this.#textures.get(id), abi.LOAD_TEXTURE, id);
     };
 
     const { signal } = this.#listeners;
+    this.audio.setVolume(settings.volume);
+    settings.addEventListener('change', () => this.#chosen(), { signal });
     // Browsers only allow sound after a press. On a page with several experiences, only the one
     // that was pressed should make any.
     const wake = () => {
@@ -97,7 +127,8 @@ class App extends EventTarget {
     canvas.addEventListener('pointerdown', wake, { signal });
     canvas.addEventListener('pointerup', wake, { signal });
     canvas.addEventListener('keydown', wake, { signal });
-    document.addEventListener('visibilitychange', () => this.#hear(), { signal });
+    document.addEventListener('visibilitychange', () => { this.#hear(); if (document.hidden) this.keepNow(); }, { signal });
+    addEventListener('pagehide', () => this.keepNow(), { signal });
 
     this.resized = new ResizeObserver(() => this.#resize());
     this.resized.observe(canvas);
@@ -110,6 +141,13 @@ class App extends EventTarget {
     });
     this.seen.observe(canvas);
   }
+
+  /**
+   * Whether there are words to read that may be off to the side. The edges of the view stay sharper then.
+   * Whoever else has some says so here, and the menu counts by itself.
+   */
+  get reading() { return this.#reading || Boolean(this.menu?.open); }
+  set reading(on) { this.#reading = on; }
 
   /** The XRSession, while in a headset. */
   get session() { return this.xr?.session ?? null; }
@@ -124,19 +162,22 @@ class App extends EventTarget {
    * one runs until the new one has loaded. If it can't be, or wasn't made for the open session, this
    * rejects and the old one carries on. Resolves to false if a later `open` overtook this one.
    *
-   * `base` is what the experience's own links and files are relative to, if not this page.
+   * `base` is what the experience's own links and files are relative to, if not this page. `home` is where
+   * the menu's "All worlds" goes. `world` is the id of a world of the person's own that starts from it.
    */
-  async open(url, { base = document.baseURI } = {}) {
+  async open(url, { base = document.baseURI, home = this.home, world = null } = {}) {
     const turn = ++this.#opening;
     const from = new URL(url, base);
+    const own = world && await (await this.worlds()).take(world, from);
     // A world that was changed on this device opens as the build that can hold the changes.
     // Whatever goes wrong with that, the world opens as it was made.
     const changing = () => this.#changing().catch(() => null);
-    const changed = hasChanges(from) && await (await changing())?.fetch(from);
+    const changed = (own || hasChanges(from)) && await (await changing())?.fetch(from);
     const wasm = changed ? null : fetch(from);
     const next = changed ? changed.x : await Experience.load(wasm);
     const build = changed ? changed.build : (await wasm).headers.get('x-bxr-build');
-    if (next.changeable) await changing();
+    if (own || next.changeable) await changing();
+    if (this.world) await this.#worlds.leaving();
     if (turn !== this.#opening) {
       next.free();
       return false;
@@ -147,16 +188,25 @@ class App extends EventTarget {
     }
     this.#close();
     this.#last = 0;
+    this.world = own;
     this.url = from;
     this.base = base;
+    this.home = home;
     this.build = build;
     this.#presses.fill(~0);
     this.#hushed = true;
     this.#prefix = `bxr:${from.pathname}:`;
     this.restoreSaved(next);
+    // It says itself where to stand, and that is counted from the middle of the room.
+    if (own) { this.controls.place(0, 1.6, 0); this.controls.lookAt(0, 1.6, -1); }
     this.#adopt(this.#edit ? this.#edit.opened(next) : next);
-    if (this.xr) this.#setFrameRate();
+    this.#still = false;
+    this.#fetching = 0;
+    this.menu?.show(false);
+    this.quality?.use(settings.quality, next.targetHz);
+    this.arrived();
     this.live?.opened();
+    this.tellWorld();
     return true;
   }
 
@@ -167,12 +217,65 @@ class App extends EventTarget {
     this.error = null;
     const experience = {
       loaded: (kind, id, radius, triangles) => {
-        this.#held.set(`${kind} ${id}`, { url: next.loads.get(`${kind} ${id}`), radius, triangles });
+        this.#files.set(`${kind} ${id}`, { url: next.loads.get(`${kind} ${id}`), radius, triangles });
         next.loaded(kind, id, radius, triangles);
       },
     };
     this.#loader = createLoader({ renderer: this.renderer, experience, audio: this.audio, base: this.base });
     this.#start();
+  }
+
+  /** The person has chosen something, in the menu or on the page. */
+  #chosen() {
+    this.audio.setVolume(settings.volume);
+    this.quality?.use(settings.quality, this.x?.targetHz);
+    this.#resize();
+  }
+
+  /** The page this is on, or what runs on it, has changed. For navigate.js. */
+  arrived() {
+    const wants = this.x?.wants ?? 0;
+    const levels = this.xr?.profile.levels ?? {};
+    this.#offers = (canGoBack() ? abi.MENU_BACK : 0)
+      | (homeOf(this) ? abi.MENU_HOME : 0)
+      | (levels.smooth ? abi.MENU_SMOOTH : 0) | (levels.balanced ? abi.MENU_BALANCED : 0) | (levels.sharp ? abi.MENU_SHARP : 0)
+      | (wants & abi.WANT_NO_MENU || this.#options.menu === false ? abi.MENU_AWAY : 0)
+      | (wants & abi.WANT_MENU_RIGHT ? abi.MENU_RIGHT : 0)
+      | (wants & abi.WANT_RUN_ON ? abi.MENU_RUNS : 0);
+  }
+
+  /** Goes back to the experience the person came from, if there is one. */
+  back() { goBack(this); }
+
+  /** Goes to the world that leads to all the others, if there is one. */
+  goHome() {
+    const url = homeOf(this);
+    if (url) this.#follow(url);
+  }
+
+  /** Loads the menu, if there is to be one. */
+  async prepareMenu() {
+    if (this.#options.menu === false || this.menu) return;
+    this.#making ??= Menu.create({
+      back: () => this.back(),
+      home: () => this.goHome(),
+      leave: () => this.leave(),
+      edit: (how) => this.#change(how),
+      pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
+      play: (...sound) => this.audio.play(...sound),
+    });
+    this.menu = await this.#making;
+    this.#making = null;
+  }
+
+  /** What the menu or the experience asks for in `EVENT_EDIT`. */
+  #change(how) {
+    this.#fetching = abi.MENU_FETCHING;
+    const done = how === 2 ? this.resetChanges() : this.edit(how === 1);
+    done.then(() => { this.#fetching = 0; }, (error) => {
+      this.#fetching = abi.MENU_NO_EDITS;
+      console.warn('[blood-xr]', error);
+    });
   }
 
   // ── Changing things by hand ──────────────────────────────────────────────────────────────────
@@ -205,13 +308,57 @@ class App extends EventTarget {
   /** For a world that starts again under `host/live`: gives it what this device remembers. */
   remembered(x, falls = 1) { this.#edit?.again(x, falls); }
 
-  // `openSession` does this for the experience that opened the session.
-  #setFrameRate() {
-    const { session, profile } = this.xr;
-    const rates = session.supportedFrameRates;
-    if (!rates?.length || !session.updateTargetFrameRate) return;
-    const wanted = chooseFrameRate(rates, this.x.targetHz, profile.maxHz);
-    if (wanted !== session.frameRate) session.updateTargetFrameRate(wanted).catch(() => {});
+  // ── Worlds of the person's own ───────────────────────────────────────────────────────────────
+
+  /** What makes, saves, opens and lists them. */
+  async worlds() {
+    if (!this.#worlds) {
+      const { Worlds } = await import('./worlds/index.js');
+      this.#worlds ??= new Worlds(this);
+    }
+    return this.#worlds;
+  }
+
+  /** What changes things here, for host/worlds. */
+  editor() { return this.#changing(); }
+
+  /** Says which world of their own this is now, and `note` to the person. */
+  tellWorld(note = '') {
+    if (note) this.editor().then((edit) => edit.tell(note));
+    this.dispatchEvent(new CustomEvent('world', { detail: { world: this.world?.card ?? null, note } }));
+  }
+
+  /**
+   * A picture of what is seen now, as a `data:` address. Rejects when nothing is being drawn.
+   * `{ size, shape, type, quality }`: the longest side in pixels, and width over height.
+   */
+  picture({ size = 480, shape, type = 'image/webp', quality = 0.75 } = {}) {
+    return new Promise((done, fail) => {
+      const timer = setTimeout(fail, 2000, new Error('Nothing is being drawn.'));
+      this.#pictures.push(async (view) => {
+        clearTimeout(timer);
+        try { done(await view({ size, shape }, type, quality)); } catch (error) { fail(error); }
+      });
+    });
+  }
+
+  /** After each drawn frame, while the canvas still holds it. */
+  #picture() {
+    if (this.#shoot) {
+      const shoot = this.#shoot;
+      this.#shoot = null;
+      shoot();
+    }
+    if (this.#pictures.length) this.#takePictures();
+  }
+
+  async #takePictures() {
+    const waiting = this.#pictures.splice(0);
+    const { renderer, x } = this;
+    const { copyView, encode } = await pictures();
+    if (this.x !== x) return;
+    // The next frame, since this one may be gone from the canvas by now.
+    this.#shoot = () => { for (const take of waiting) take((how, type, quality) => encode(copyView(renderer, x, this.#canvas, { ...how, draws: this.live?.ownDraws }), type, quality)); };
   }
 
   /**
@@ -226,8 +373,8 @@ class App extends EventTarget {
     next.meshRevs.length = 0;
     next.meshRev = next.materialRev = -1;
     // One that ran before won't ask for its files again, and its ids may have been reused since.
-    this.#kept = next.loads.size ? new Map() : this.#held;
-    this.#held = new Map();
+    this.#kept = next.loads.size ? new Map() : this.#files;
+    this.#files = new Map();
     this.#tuneKept = true;
     this.#adopt(next);
     for (const [key, url] of next.loads) this.#load(url, ...key.split(' ').map(Number));
@@ -241,20 +388,24 @@ class App extends EventTarget {
     if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
     const kept = this.#kept.get(key);
     if (kept?.url === url) {
-      this.#held.set(key, kept);
+      this.#files.set(key, kept);
       this.x.loaded(kind, id, kept.radius, kept.triangles);
     } else this.#loader.handle(url, kind, id);
   }
 
   #close() {
+    this.keepNow();
+    this.#late = false;
     this.#edit?.closing();
+    this.world?.flush();
+    this.world = null;
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
     this.#music?.stop();
     this.#music = null;
     this.#tune = '';
-    this.#held = new Map();
+    this.#files = new Map();
     this.#kept = new Map();
     // A trap leaves its state locked, and freeing that would trap again. Its memory goes with it.
     if (!this.error) this.x?.free();
@@ -268,6 +419,7 @@ class App extends EventTarget {
   async enter(mode = 'immersive-vr') {
     const { renderer, x } = this;
     if (!x || this.error) throw new SessionError('failed', 'The experience is not running.');
+    this.prepareMenu();
     const opening = openSession({
       mode, wants: x.wants, targetHz: x.targetHz, renderer, onEnd: () => this.#left(), onVisibility: () => this.#hear(),
     });
@@ -280,9 +432,13 @@ class App extends EventTarget {
     }
     const { session } = xr;
     const input = createXRInput(session, xr.space, xr);
+    if (this.live) input.tell = (line) => this.live.controller(line);
     const quality = createQuality(xr, renderer);
     this.xr = xr;
     this.input = input;
+    this.quality = quality;
+    if (settings.quality) quality.use(settings.quality, x.targetHz);
+    this.arrived();
     this.#last = 0;
     const tick = (now, frame) => {
       if (xr.ended) return;
@@ -302,6 +458,7 @@ class App extends EventTarget {
       }
       this.live?.drawn(now, performance.now() - started);
       this.#edit?.drawn();
+      this.#picture();
     };
     session.requestAnimationFrame(tick);
     return xr;
@@ -315,6 +472,9 @@ class App extends EventTarget {
   #left() {
     this.xr = null;
     this.input = null;
+    this.quality = null;
+    this.menu?.put(this.renderer);
+    this.#stand(false);
     this.#last = 0;
     // Blending and the like would stay as the headset had them.
     this.x?.input.fill(0);
@@ -338,6 +498,7 @@ class App extends EventTarget {
     const { renderer } = this;
     renderer.onTexturesLost = null;
     this.#close();
+    this.#worlds?.dispose();
     this.controls.dispose();
     this.audio.dispose();
     await this.xr?.end();
@@ -357,7 +518,7 @@ class App extends EventTarget {
 
   #resize() {
     const canvas = this.#canvas;
-    const sharp = Math.min(devicePixelRatio, SHARPEST);
+    const sharp = Math.min(devicePixelRatio, SHARPEST[settings.quality]);
     const width = Math.max(1, Math.round(canvas.clientWidth * sharp));
     const height = Math.max(1, Math.round(canvas.clientHeight * sharp));
     if (width === canvas.width && height === canvas.height) return;
@@ -395,6 +556,7 @@ class App extends EventTarget {
     }
     this.live?.drawn(now, performance.now() - started);
     this.#edit?.drawn();
+    this.#picture();
   };
 
   /** Whether there is something to run and something to draw it with. */
@@ -447,11 +609,24 @@ class App extends EventTarget {
   #step(now) {
     const { x, renderer } = this;
     const { input } = x;
-    if (this.#hushed) this.#hush(input);
-    input[abi.IN_TIME] = now / 1000;
-    input[abi.IN_DT] = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
-    input[abi.IN_BEAT] = this.#music?.playing ? this.#music.position() : abi.NO_BEAT;
+    let dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
     this.#last = now;
+    input[abi.IN_DT] = dt;
+    input.set(settings.values, abi.IN_CHOICES);
+    const menu = this.xr ? this.menu : null;
+    if (menu) this.#stand(this.#ask(menu, x));
+    input[abi.IN_MENU_OPEN] = menu?.open ? 1 : 0;
+    if (this.#hushed) this.#hush(input);
+    this.#edit?.arrive();
+    // While it stands still no time passes for the experience, so nothing leaps when it goes on.
+    if (this.#still) {
+      this.#held[0] += dt;
+      dt = 0;
+    }
+    input[abi.IN_TIME] = now / 1000 - this.#held[0];
+    input[abi.IN_DT] = dt;
+    input[abi.IN_BEAT] = this.#still ? this.#held[1] : this.#music?.playing ? this.#music.position() : abi.NO_BEAT;
+    menu?.hide(input);
     try {
       x.frame();
     } catch (error) {
@@ -461,8 +636,11 @@ class App extends EventTarget {
         if (!this.#edit?.trapped(error)) throw error;
       } else if (!this.live.trapped(error)) this.error = error;
       return false;
+    } finally {
+      menu?.unhide(input);
     }
     x.sync(renderer);
+    menu?.after(x, renderer);
     renderer.begin(x);
     this.audio.listen(x.input);
     const pointed = x.outFloats[abi.OUT_POINTED];
@@ -473,6 +651,36 @@ class App extends EventTarget {
     if (++this.frames === 1 && this.#options.onStart) renderer.ready().then(this.#options.onStart);
     if (x.out[abi.OUT_EVENTS]) this.#events();
     return this.x === x;
+  }
+
+  /** Runs the menu for a frame. The experience must not suffer for a fault in it. */
+  #ask(menu, x) {
+    const state = this.#offers | (isLeaving() ? abi.MENU_LEAVING : 0)
+      | abi.MENU_EDITS | (this.editing ? abi.MENU_EDITING : 0) | (this.changes ? abi.MENU_CHANGED : 0) | this.#fetching;
+    try {
+      return menu.before(x, state, this.quality.fps);
+    } catch (error) {
+      console.error('The menu stopped:', error);
+      menu.put(this.renderer);
+      this.menu = null;
+      return false;
+    }
+  }
+
+  /** Stops the experience's time and its music, or lets them go on from there. */
+  #stand(still) {
+    if (still === this.#still) return;
+    this.#still = still;
+    const music = this.#music;
+    if (still) {
+      this.#held[1] = music?.playing ? music.position() : abi.NO_BEAT;
+      music?.stop();
+      return;
+    }
+    // A button that is still down was pressed on the menu.
+    this.#presses.fill(~0);
+    this.#hushed = true;
+    if (music && this.#held[1] !== abi.NO_BEAT) music.resume(this.#held[1]);
   }
 
   // ── What the experience asks for ─────────────────────────────────────────────────────────────
@@ -520,6 +728,18 @@ class App extends EventTarget {
         case abi.EVENT_NAVIGATE:
           this.#navigate(x.text(a));
           break;
+        case abi.EVENT_CHOOSE:
+          settings.choose(a, f[at + 2]);
+          break;
+        case abi.EVENT_BACK:
+          this.back();
+          break;
+        case abi.EVENT_HOME:
+          this.goHome();
+          break;
+        case abi.EVENT_EDIT:
+          this.#change(a);
+          break;
         default:
       }
     }
@@ -529,6 +749,10 @@ class App extends EventTarget {
     if (!URL.canParse(link, this.base)) return;
     const url = new URL(link, this.base);
     if (!/^https?:$/.test(url.protocol)) return;
+    this.#follow(url);
+  }
+
+  #follow(url) {
     if (this.#options.onNavigate) this.#options.onNavigate(url);
     else follow(this, url);
   }
@@ -568,23 +792,52 @@ class App extends EventTarget {
     this.#music = music;
     await music.ready;
     // Sound may still be waiting for a press.
-    while (this.#music === music && !music.start()) await new Promise((done) => setTimeout(done, 100));
+    while (this.#music === music && (this.#still || !music.start())) await new Promise((done) => setTimeout(done, 100));
   }
 
   // Storage throws in private windows and when full. Losing a high score is better than stopping.
   #save(key, value) {
+    if (key === KEEP) { this.#late = true; return; }
+    if (this.world && !key.startsWith(OURS)) return void this.world.keep(key, value);
     try {
       localStorage.setItem((key.startsWith(OURS) ? '' : this.#prefix) + key, value);
     } catch { /* see above */ }
   }
 
-  /** Hands an experience what it saved on earlier visits. */
-  restoreSaved(x) {
+  /**
+   * Has a world that saves some time after a change do it now, in one frame more that takes no time. Most
+   * worlds save at once, and are left alone.
+   */
+  keepNow() {
+    const { x } = this;
+    if (!this.#late || !x || this.error) return;
+    x.restore(KEEP, 'now');
+    x.input[abi.IN_DT] = 0;
+    // One that stops here stops again in its next frame, where that is seen to.
+    try { x.frame(); } catch { return; }
+    if (x.out[abi.OUT_EVENTS]) this.#events();
+  }
+
+  /** What the running experience has saved, by key. In a world of one's own it is part of that world. */
+  saves() {
+    if (this.world) return this.world.world.saves;
+    const found = {};
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key.startsWith(this.#prefix)) x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
-        else if (key.startsWith(OURS)) x.restore(key, localStorage.getItem(key));
+        if (key.startsWith(this.#prefix)) found[key.slice(this.#prefix.length)] = localStorage.getItem(key);
+      }
+    } catch { /* see above */ }
+    return found;
+  }
+
+  /** Hands an experience what it saved on earlier visits. */
+  restoreSaved(x) {
+    for (const [key, value] of Object.entries(this.saves())) x.restore(key, value);
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key.startsWith(OURS)) x.restore(key, localStorage.getItem(key));
       }
     } catch { /* see above */ }
   }
@@ -596,8 +849,11 @@ class App extends EventTarget {
  * Rejects with an `ExperienceError`.
  *
  * Options: `renderer` ('webgl2' or 'webgpu'), `font` (atlas URL), `base` (what its own files and links
- * are relative to, if not this page), `controls` (see `createFlatControls`), and the callbacks `onStart()` once there is something to see, `onError(error)`,
- * `onLeave()` and `onNavigate(url)`. Without `onNavigate`, links are followed as in navigate.js.
+ * are relative to, if not this page), `home` (where the menu's "All worlds" goes), `menu` (false leaves
+ * the headset's menu out), `controls` (see `createFlatControls`), and the callbacks `onStart()` once there is something to see, `onError(error)`,
+ * `onLeave()` and `onNavigate(url)`. Without `onNavigate`, links are followed as in navigate.js. `world`
+ * is the id of a world of the person's own that starts from this experience; if it isn't kept in this
+ * browser, the experience runs as it was made.
  */
 export async function run(canvas, wasmUrl, options = {}) {
   const renderer = await pickRenderer(canvas, options);
@@ -606,7 +862,14 @@ export async function run(canvas, wasmUrl, options = {}) {
   }
   const app = new App(canvas, renderer, options);
   try {
-    await app.open(wasmUrl, options.base && { base: options.base });
+    const where = { ...(options.base && { base: options.base }) };
+    try { await app.open(wasmUrl, { ...where, world: options.world }); } catch (error) {
+      if (error.code !== 'world') throw error;
+      await app.open(wasmUrl, where);
+      app.tellWorld(error.message);
+    }
+    // Fetched early, so that it is there when a session opens.
+    if (globalThis.navigator?.xr) app.renderer.ready().then(() => app.prepareMenu());
   } catch (error) {
     app.dispose();
     throw error;

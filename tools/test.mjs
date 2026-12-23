@@ -25,6 +25,7 @@ const NEEDS_GPU = {
   flat: { tests: 'upward flick', why: 'it measures the speed of a flick, which needs even frames' },
   navigate: { tests: 'in webgpu', why: 'WebGPU, see gpu' },
   site: { tests: 'what is written can be read|worlds wake|opens to fill the window', why: 'they run full worlds in the page and wait on them' },
+  menu: { why: 'its hands act within moments of a real frame rate, and it visits every world' },
   'live-panel': { why: 'its hands and its agent act within moments of a real frame rate' },
   'live-panel-move': { why: 'its hands act within moments of a real frame rate' },
 };
@@ -35,11 +36,11 @@ const PLAYED = { why: 'it plays a demo in real time, which a processor draws too
 const played = (name) => !['hello', 'bench-world'].includes(name) && existsSync(join(root, 'demos', name));
 
 /**
- * Every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
+ * The menu and every package under demos/ and fixtures/, as [folder, wasm file]. Fixtures have a folder of their
  * own because `blood build` leaves out whatever is under one called `tests`.
  */
 function packages() {
-  const list = [];
+  const list = [['engine/menu', 'dist/menu.wasm']];
   for (const [from, to] of [['demos', 'dist'], ['fixtures', 'dist/fixtures']]) {
     if (!existsSync(join(root, from))) continue;
     for (const name of readdirSync(join(root, from))) {
@@ -70,8 +71,12 @@ function buildAll() {
  * whatever none of them picks is a part too, so a new test can't be left out.
  */
 const PARTS = {
+  worlds: ['by hand on a page|two tabs', 'any world can be kept|a moment before'],
   edit: ['things in it can be changed', 'with controllers|bare hands|a world that stops'],
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
+  menu: ['level of picture|carry a level|without the menu', 'opens and closes|goes to all', 'carried by its bar', 'unharmed: [a-h]', 'unharmed: [i-z]',
+    'song in Kerf|music waits|Organ Ninja', 'how to turn|things are changed|choices last|counts as reading'],
+  navigate: ['on the live server', 'swaps leave'],
   published: ['has a build that can be changed'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],

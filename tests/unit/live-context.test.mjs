@@ -80,6 +80,15 @@ test('the world is told when it is new, and what is pointed at has its size', as
   assert.match(big.cut_short, /world_describe/);
 });
 
+test('a world of their own is told by its name and purpose, again when that has changed', async (t) => {
+  const { context, peer } = world(t, { 'lamps.blood': LAMPS });
+  peer.world = { id: 'abcdefabcdef', name: 'Harbour', about: '' };
+  assert.deepEqual((await context.about(said('hello'), peer)).world.their_own_world, { name: 'Harbour', starts_from: 'place' });
+  assert.equal((await context.about(said('hello'), peer)).world, undefined);
+  peer.world = { ...peer.world, about: 'A foggy harbour' };
+  assert.equal((await context.about(said('hello'), peer)).world.their_own_world.about, 'A foggy harbour');
+});
+
 test('a page that doesn\'t answer, or runs something else, is no reason to wait', async (t) => {
   const { context, peer, bridge } = world(t, { 'lamps.blood': LAMPS });
   bridge.gone = true;

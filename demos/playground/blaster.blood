@@ -1,0 +1,167 @@
+/// A toy blaster. It shoots glowing balls that knock things about and let the air out of tyres for a moment.
+namespace playground
+
+const MOST_SHOTS: u64 = 24
+/// Metres a second, on top of what the shooter does.
+const SHOT_FAST: f32 = 95.0
+const SHOT_LIFE: f32 = 1.5
+const SHOTS_APART: f32 = 0.17
+/// Seconds a tyre stays flat: one that was hit itself, and one near where the car was hit.
+const FLAT_LONG: f32 = 4.5
+const FLAT_SHORT: f32 = 2.2
+/// What a ball gives to what it meets, in newton seconds.
+const KNOCK: f32 = 55.0
+
+@derive(Copy)
+struct Shot { at: math.Vec3, vel: math.Vec3, age: f32, own: u32 }
+
+pub struct Blaster {
+    /// Somebody asked for it, so it works outside of a race too.
+    pub on: bool = false
+    shots: Vec<Shot> = []
+    looks: Vec<bxr.Entity>
+    gun: Vec<bxr.Entity>
+    wait: f32 = 0.0
+    pub hits: u32 = 0
+}
+
+pub fn Blaster.new(mut w: bxr.World) -> Blaster {
+    let hot = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(7.0, 2.6, 0.5) })
+    let ball = w.mesh(bxr.geo.capsule(0.05, 0.5, 10))
+    let looks: Vec<bxr.Entity> = []
+    for _ in 0..MOST_SHOTS { looks.push(hidden(mut w, ball, hot)) }
+    // A round, bright toy, nothing like a real one.
+    let shell = w.material(bxr.Material { color: math.Vec3.new(0.82, 0.16, 0.02), roughness: 0.3 })
+    let pale = w.material(bxr.Material { color: math.Vec3.new(0.74, 0.64, 0.50), roughness: 0.4 })
+    let gun: Vec<bxr.Entity> = [
+        hidden(mut w, w.mesh(bxr.geo.rounded_box(math.Vec3.new(0.052, 0.068, 0.17), 0.022)), shell)
+        hidden(mut w, w.mesh(bxr.geo.capsule(0.02, 0.10, 14)), pale)
+        hidden(mut w, w.mesh(bxr.geo.sphere(0.034, 16, 10)), hot)
+    ]
+    for e in looks { w.set_pickable(e, false) }
+    for e in gun { w.set_pickable(e, false) }
+    Blaster { looks, gun }
+}
+
+/// Whether there is anything to fire with now: when somebody asked for it, and in a race against others.
+fn Game.armed(g: Game) -> bool {
+    g.blaster.on || ((g.contest.stage == .Race || g.contest.stage == .Over) && g.contest.racers.len() > 1 && g.ride.riding())
+}
+
+/// The nearest thing that drives within `wide` radians of a line, led by how fast it goes.
+priv fn Game.led(g: Game, from: math.Vec3, dir: math.Vec3, own: u32, carried: math.Vec3, wide: f32) -> math.Vec3 {
+    let best = dir
+    let least = wide
+    for i in 0..g.yard.things.len() {
+        let t = g.yard.things[i]
+        if t.id == own || t.plan.drive == .None || t.plan.fixed { continue }
+        let at = t.pos.add(t.rot.mul_vec3(t.middle))
+        let far = at.distance(from)
+        if far > 120.0 || far < 1.0 { continue }
+        let to = at.add(g.yard.velocity(i).sub(carried).scale(far / SHOT_FAST)).sub(from).normalize_or_zero()
+        let off = std.f32.acos(std.f32.clamp(to.dot(dir), -1.0, 1.0))
+        if off < least { least = off; best = to }
+    }
+    best
+}
+
+/// Fires for as long as whoever has it asks for it, and moves what is in the air.
+fn Game.use_blaster(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2], f: bxr.input.Frame, dt: f32) {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let armed = g.armed()
+    let right = g.tracker.hands[1]
+    let left = g.tracker.hands[0]
+    let own: u32 = 0
+    let car: Option<u64> = .None
+    if g.ride.thing is .Some(id) { own = id; car = g.yard.find(id) }
+    // Where it points, and whether the car aims for them because their hands are on the wheel.
+    let asked = false
+    let ahead = false
+    if armed && !g.menu.open && !g.ride.wants_dark() && !g.hands.busy[1] {
+        if flat {
+            asked = actors[1].select.held
+            if car is .Some(i) { if !asked && drives(g.yard.things[i]) && (f.desktop.keys & bxr.abi.KEY_SHIFT) != 0 { asked = true; ahead = true } }
+        } else if car is .Some(_) {
+            let bare = right.source == .Hand
+            asked = right.live && (if bare { right.select.held && right.shape.grasp < 0.5 } else { right.grab.held && !left.grab.held })
+            if !asked && (f.hands[0].buttons & bxr.abi.BTN_PRIMARY) != 0 { asked = true; ahead = true }
+        } else { asked = actors[1].select.held && g.carries[1] is .None }
+    }
+    let shows = armed && f.mode == bxr.abi.MODE_VR && right.live && !(car.is_some() && left.grab.held)
+    for e in g.blaster.gun { w.set_shown(e, shows) }
+    if shows {
+        let at = bxr.input.Pose { pos: right.grip.pos, rot: right.aim.rot }
+        let places = [math.Vec3.new(0.0, 0.035, -0.045), math.Vec3.new(0.0, 0.042, -0.165), math.Vec3.new(0.0, 0.042, -0.235)]
+        for k in 0..3u64 {
+            w.set_pos(g.blaster.gun[k], at.point(places[k]))
+            w.set_rot(g.blaster.gun[k], if k == 1 { at.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)) } else { at.rot })
+        }
+    }
+
+    g.blaster.wait = std.f32.max(g.blaster.wait - dt, 0.0)
+    if asked && g.blaster.wait <= 0.0 && g.blaster.shots.len() < MOST_SHOTS {
+        g.blaster.wait = SHOTS_APART
+        let carried = math.Vec3.ZERO
+        let from = if flat { f.head.pos.add(f.head.rot.mul_vec3(math.Vec3.new(0.12, -0.16, -0.3))) } else { right.grip.pos.add(right.aim.rot.mul_vec3(math.Vec3.new(0.0, 0.042, -0.25))) }
+        let dir = actors[1].aim.forward()
+        if flat { dir = actors[1].aim.pos.add(dir.scale(40.0)).sub(from).normalize_or_zero() }
+        if car is .Some(i) {
+            carried = g.yard.velocity(i)
+            let t = g.yard.things[i]
+            if ahead || flat {
+                // Out of the car's own nose.
+                let nose = t.pos.add(t.rot.mul_vec3(math.Vec3.new(0.0, t.plan.low.y + 0.55 * (t.plan.high.y - t.plan.low.y), t.plan.low.z - 0.15)))
+                if ahead { dir = t.rot.mul_vec3(math.Vec3.NEG_Z) } else { dir = actors[1].aim.pos.add(actors[1].aim.forward().scale(40.0)).sub(nose).normalize_or_zero() }
+                from = nose
+            }
+        }
+        dir = g.led(from, dir, own, carried, if ahead { 0.26 } else { 0.07 })
+        g.blaster.shots.push(Shot { at: from, vel: carried.add(dir.scale(SHOT_FAST)), age: 0.0, own })
+        w.sound_near(bxr.abi.SND_SHOOT, 0.34, 1.5 + 0.12 * std.f32.sin(g.clock * 37.0))
+        if !flat { w.haptic(1, 0.55, 28.0) }
+    }
+
+    let k: u64 = 0
+    while k < g.blaster.shots.len() {
+        let s = g.blaster.shots[k]
+        let speed = s.vel.length()
+        let way = s.vel.scale(1.0 / std.f32.max(speed, 0.1))
+        let hit = g.yard.strike(s.at, way, speed * dt + 0.1, .Some(s.own))
+        if hit is .Some(h) { g.land_shot(mut w, h, way, flat) }
+        s.age += dt
+        s.at = s.at.add(s.vel.scale(dt))
+        if hit.is_some() || s.age > SHOT_LIFE || s.at.y < 0.0 { let _ = g.blaster.shots.swap_remove(k) catch { _ => break }; continue }
+        g.blaster.shots[k] = s
+        k += 1
+    }
+    for n in 0..MOST_SHOTS {
+        let e = g.blaster.looks[n]
+        let on = n < g.blaster.shots.len()
+        w.set_shown(e, on)
+        if !on { continue }
+        let s = g.blaster.shots[n]
+        w.set_pos(e, s.at)
+        // A capsule stands along Y.
+        w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.Y, s.vel.normalize_or_zero()))
+    }
+}
+
+/// What a ball does where it lands.
+priv fn Game.land_shot(mut g: Game, mut w: bxr.World, h: bxr.craft.Strike, way: math.Vec3, flat: bool) {
+    g.dust.spark(h.at, 8.0)
+    if h.thing is .Some(i) {
+        if g.yard.flatten(i, h.at, if h.wheel { FLAT_LONG } else { FLAT_SHORT }) {
+            g.blaster.hits += 1
+            for _ in 0..4u64 { g.dust.kick(h.at, g.yard.velocity(i).scale(0.6), 0.45, math.Vec4.new(0.62, 0.58, 0.55, 0.35)) }
+            w.sound(bxr.abi.SND_BURST, h.at, 0.9, 1.25)
+            if g.ride.riding() { w.sound_near(bxr.abi.SND_CLICK, 0.5, 1.6) }
+            if !flat { w.haptic(1, 0.8, 45.0) }
+            return
+        }
+    }
+    if h.body is .Some(b) {
+        let kg = g.yard.phys.mass(b)
+        if kg > 0.0 { g.yard.phys.wake(b); g.yard.phys.impulse_at(b, way.scale(std.f32.min(KNOCK, kg * 12.0)), h.at) }
+    }
+    w.sound(bxr.abi.SND_IMPACT, h.at, 0.35, 1.4)
+}

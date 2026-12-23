@@ -67,8 +67,8 @@ export class ClaudeAgent {
   }
 
   async turn(text) {
-    const { progress, step, stepped, coming } = this.#ctx;
-    let writing = { name: '', json: '' };
+    const { progress, step, stepped, writing, coming } = this.#ctx;
+    let call = { name: '', json: '' };
     this.#stopped = false;
     // One that gave up while it waited is replaced, and then says why.
     const child = this.#child = this.#next && !this.#next.exited ? this.#next : this.#start();
@@ -88,12 +88,17 @@ export class ClaudeAgent {
         if (m.model) this.#ctx.using?.({ model: now?.id ?? m.model });
         if (!ours || ['failed', 'disabled', 'needs-auth'].includes(ours.status)) { broken = new AgentFault('tools', 'It started, but could not reach the tools for the world.'); child.interrupt(); }
       } else if (m.type === 'stream_event' && m.event?.delta?.type === 'text_delta') progress({ text: m.event.delta.text });
-      else if (m.type === 'stream_event' && m.event?.delta?.type === 'input_json_delta') coming?.(writing.name, writing.json += m.event.delta.partial_json);
+      else if (m.type === 'stream_event' && m.event?.delta?.type === 'input_json_delta') {
+        const more = m.event.delta.partial_json;
+        writing?.({ more });
+        coming?.(call.name, call.json += more);
+      }
       // It can take a while to write down all that a tool is to do, so what it is for is said before.
       else if (m.type === 'stream_event' && m.event?.type === 'content_block_start') {
         doing(m.event.content_block);
-        writing = { name: String(m.event.content_block?.name ?? '').replace(SERVER, ''), json: '' };
-        if (writing.name) coming?.(writing.name, '');
+        const { type, name, id } = m.event.content_block ?? {};
+        call = { name: type === 'tool_use' ? String(name).replace(SERVER, '') : '', json: '' };
+        if (call.name) { writing?.({ tool: call.name, id }); coming?.(call.name, ''); }
       }
       else if (m.type === 'assistant') {
         for (const block of m.message?.content ?? []) {
@@ -101,7 +106,10 @@ export class ClaudeAgent {
           if (block.type === 'tool_use' && !String(block.name).startsWith(SERVER)) step(block.id, ...plainly(block.name, block.input ?? {}));
         }
       } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
-        for (const block of m.message.content) if (block.type === 'tool_result') stepped(block.tool_use_id, { content: contentOf(block.content), failed: block.is_error === true });
+        for (const block of m.message.content) if (block.type === 'tool_result') {
+          writing?.({ ended: block.tool_use_id });
+          stepped(block.tool_use_id, { content: contentOf(block.content), failed: block.is_error === true });
+        }
       } else if (m.type === 'result' && !result) {
         result = m;
         child.close(4000);

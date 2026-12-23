@@ -13,6 +13,8 @@ struct Loose {
 }
 struct Linkage { links: Vec<bxr.Entity>, machine: bxr.anim.Crane, hand: u64, gain: f32 }
 struct Motion {
+    joints: Vec<Joint> = []
+    clock: f32 = 0.0
     tracker: bxr.input.Tracker
     physics: bxr.phys.Physics
     panels: Vec<Loose> = []
@@ -26,10 +28,25 @@ struct Motion {
 
 fn Modelled.connect(mut m: Modelled,mut w: bxr.World) {
     let old=std.mem.take(mut m.motion)
+    if m.standing.moving.len()==0 { return }
     let source=read_source(m.source)
-    if source.get_view("tear") is .None && source.get_view("rig") is .None { return }
     let r=Motion { tracker:bxr.input.Tracker.new(),physics:bxr.phys.Physics.new() }
     let _=r.physics.add(bxr.phys.Body { kind:.Static,shape:.Plane })
+    for part in m.standing.moving {
+        if !part.motion.is_object() { continue }
+        let bounds=math.Aabb.EMPTY
+        for made in m.standing.made { for e in made.entities {
+            if !w.alive(e) || w.parent_of(e)!=.Some(part.e) { continue }
+            let (lo,hi)=w.mesh_bounds(made.mesh)
+            bounds=bounds.expand(lo).expand(hi)
+        } }
+        if bounds.min.x>bounds.max.x { continue }
+        let joint=read_joint(part.motion,part,bounds)
+        for previous in old { for before in previous.joints {
+            if before.e==joint.e { joint.angle=before.angle; joint.goal=before.goal; r.clock=previous.clock }
+        } }
+        r.joints.push(joint)
+    }
     let tear=bxr.model.part_of(source,"tear")
     for part in m.standing.moving {
         if r.panels.len()>=24 { break }
@@ -82,7 +99,7 @@ fn Modelled.connect(mut m: Modelled,mut w: bxr.World) {
             r.arms.push(Linkage { links,machine,hand,gain })
         }
     }
-    m.motion.push(move r)
+    if r.joints.len()+r.panels.len()+r.arms.len()>0 { m.motion.push(move r) }
 }
 
 fn anchored(w: bxr.World,root: bxr.Entity,at: math.Vec3) -> math.Vec3 {
@@ -94,6 +111,10 @@ fn Motion.tick(mut r: Motion,mut w: bxr.World,f: bxr.input.Frame,root: bxr.Entit
     r.tracker.update(f)
     let hands=bxr.interact.actors(r.tracker,f)
     let flat=f.mode==bxr.abi.MODE_FLAT
+    r.clock+=f.dt
+    for j in mut r.joints {
+        if w.alive(j.e) { j.drive(mut w,root,hands,f,flat,r.clock) }
+    }
     for a in mut r.arms {
         let h=hands[a.hand]
         if !flat && !h.active { continue }

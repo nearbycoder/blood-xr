@@ -8,8 +8,9 @@
 //   - what a visitor downloads first can't be changed at all. It can say how it stands (`bxr_snapshot`),
 //     which only reads, so that the build that can be changed takes over without a jump
 //   - that second build is beside each world and answers to nothing an agent uses
-//   - the scripts that send it anything (host/edit) have no ear for the network, another window, another
-//     site or the page's address, never run text as code, and no other script calls it
+//   - the scripts that send it anything (host/edit), and those that keep somebody's own worlds
+//     (host/worlds), have no ear for the network, another window, another site or the page's address, and
+//     never run text as code. No other script calls the first
 //
 // docs/CHANGING.md says why this is enough. The site has to work both at the top of its own domain and in
 // a folder of github.io, so whatever it loads is named by a relative path. The few places that need a
@@ -55,9 +56,9 @@ const HANDS_OVER = ['bxr_snapshot', 'bxr_reply'];
 
 /**
  * Problems with one WebAssembly file. `edit` says that it is the build of a world that takes changes, which
- * has another name on the site. Only experiences are looked at closely.
+ * has another name on the site, and `menu` that it is the headset's menu, which is nobody's world. Only experiences are looked at closely.
  */
-export function checkWasm(bytes, { edit = false } = {}) {
+export function checkWasm(bytes, { edit = false, menu = false } = {}) {
   const names = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name);
   if (!names.some((name) => name.startsWith('bxr_'))) return [];
   const has = (name) => names.includes(name);
@@ -65,7 +66,7 @@ export function checkWasm(bytes, { edit = false } = {}) {
   if (edit) problems.push(...EDITS.filter((name) => !has(name)).map((name) => `has no ${name}, so nothing in it can be changed`));
   else problems.push(...EDITS.filter(has).map((name) => `exports ${name}, so it was not built for publishing`));
   if (Buffer.from(bytes).includes('/live/plucked/')) problems.push('asks for things out of the browser that only an agent has');
-  problems.push(...['bxr_frame', ...HANDS_OVER].filter((name) => !has(name)).map((name) => `has no ${name}`));
+  problems.push(...['bxr_frame', ...(menu ? [] : HANDS_OVER)].filter((name) => !has(name)).map((name) => `has no ${name}`));
   return problems;
 }
 
@@ -84,8 +85,9 @@ const OUTSIDE = [
 export function checkScript(path, source) {
   const code = source.replace(/\/\*[^]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
   if (path.startsWith('host/live/')) return ['belongs to live editing, which stays on a developer\'s computer'];
-  if (path.startsWith('host/edit/')) return OUTSIDE.filter(([pattern]) => pattern.test(code)).map(([, what]) => `${what}, and what it hears could change the world`);
-  const problems = [];
+  const hears = /^host\/(?:edit|worlds)\//.test(path) ? OUTSIDE.filter(([pattern]) => pattern.test(code)).map(([, what]) => `${what}, and what it hears could change the world`) : [];
+  if (path.startsWith('host/edit/')) return hears;
+  const problems = [...hears];
   if (path !== 'host/core.js' && /\bbxr_(?:command|edit|resume)\b|\.command\s*\(/.test(code)) problems.push('sends changes to a world, which only host/edit may');
   if (path !== 'host/run.js' && /['"`][^'"`]*\bedit\/(?:index|reload)\.js['"`]/.test(code)) problems.push('imports host/edit, which only host/run.js may');
   return problems;
@@ -121,8 +123,9 @@ export function checkSite(folder) {
     } else if (file.endsWith('.wasm')) {
       const bytes = readFileSync(file);
       const edit = file.endsWith('.edit.wasm');
-      found.push(...checkWasm(bytes, { edit }));
-      if (bytes.includes('bxr_frame')) {
+      const menu = relative(folder, file) === join('dist', 'menu.wasm');
+      found.push(...checkWasm(bytes, { edit, menu }));
+      if (!menu && bytes.includes('bxr_frame')) {
         if (!edit) worlds++;
         const other = edit ? file.replace(/\.edit\.wasm$/, '.wasm') : file.replace(/\.wasm$/, '.edit.wasm');
         if (!existsSync(other)) found.push(`has no ${basename(other)} beside it`);

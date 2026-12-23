@@ -17,6 +17,8 @@ Set the size in your own CSS, as above, so that nothing moves when the script ar
 | `poster` | A picture to show until there is something to see. |
 | `modes` | `vr ar` unless given. Which headset buttons to offer, favourite first. Only those that the device and the experience support appear. |
 | `activate` | `visible` (the default) starts it when it scrolls into view. `click` waits for a press, and downloads nothing before it. |
+| `home` | The page of the world that leads to all the others, for "All worlds" in the headset's menu. Without it that button is left out. |
+| `menu` | `off` leaves out the headset's menu and the settings button. |
 | `fingers` | `two` gives a finger on each side of a touch screen a hand of its own, instead of looking around with the second. |
 | `aria-label` | What the scene is, for screen readers. |
 | `renderer`, `font` | `webgpu` to try WebGPU; another font atlas. |
@@ -34,7 +36,8 @@ Someone who asks their system for less motion always gets a Start button.
 | `state` | `idle`, `loading`, `running` or `failed`. |
 
 `app.edit(true)` and `app.resetChanges()` let the person [change things](CHANGING.md) in the world for
-themselves. For that, put the `.edit.wasm` file beside the `.wasm`.
+themselves. For that, put the `.edit.wasm` file beside the `.wasm`. `app.worlds()` has
+[worlds of their own](WORLDS.md), on a site laid out like this repository.
 
 Events don't bubble: `ready` (something is on screen), `enter` (`detail.mode`), `leave`, and `error`
 (`detail.code`, `detail.message`, and `detail.fatal` when it has stopped). The element already tells
@@ -43,11 +46,16 @@ straight in from a poster.
 
 **Style** it with `--bxr-accent`, `--bxr-on-accent`, `--bxr-background`, `--bxr-radius`, `--bxr-gap`
 and `--bxr-font`, or `::part()`: `button`, `start`, `enter`, `enter-vr`, `enter-ar`, `leave`, `fill`,
-`change`, `edit`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
+`change`, `edit`, `worlds`, `your-worlds`, `settings`, `site`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
 
 **Links.** `World.navigate(url)` in a headset opens another page of your site without leaving it, if
 that page has a `<blood-xr>`. Its experience runs on the host already loaded, and the page itself
 loads when the headset comes off. Any other link ends the session and is followed.
+
+**The menu.** In a headset, people get a menu with Back, how to move, the picture's quality and the
+volume, and on the page a button with the same choices. It is a file of its own: put `dist/menu.wasm`,
+which every `tools/build.mjs` makes, next to the `host` folder, in `dist`. Without it everything else
+works and the console says so.
 
 **Offline and installable.** On the copy of the site you are about to publish, run this last:
 

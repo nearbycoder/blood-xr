@@ -79,21 +79,25 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
+| `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/model` | `bxr.model` | Detailed objects from a description in JSON, made a little each frame: [MODELS.md](MODELS.md) |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `engine/sculpt` | `bxr.sculpt` | Makes a thing for a headset of a block of numbers that says how solid each place is. The live server runs it, see [Whole things](AGENTS-IN-WORLD.md#whole-things) |
 | `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
+| `host/worlds` | | Worlds that somebody made for themselves, and the browser storage they are in, see [Worlds of your own](WORLDS.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
 | `host/flat`, `host/audio`, `host/assets` | | Page controls, sound, loading |
 | `host/run.js`, `host/element.js` | | Putting it on a page |
+| `host/menu.js`, `host/settings.js`, `host/choices.js` | | The menu's other half, what people chose, and the same choices on a page |
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
 other beyond that. The exceptions are `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
-`bxr.model`, and `bxr.browse` and `bxr.sculpt`, which no experience contains.
+`bxr.model`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
+contains the last three.
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
@@ -165,6 +169,11 @@ renderer.drawFlat(x)                            // view 0 to the canvas
 await renderer.bindSession(session, options)    // { scale, foveation, samples }
 renderer.drawXR(x, xrFrame, viewerPose)
 renderer.unbindSession()
+renderer.adjust({ scale, foveation, samples })  // several at once, so buffers are made again only once
+renderer.setOverlayMesh(id, vertices, indices)  // what the host draws over the experience: see "The menu"
+renderer.setOverlayMaterials(table, count)      // up to 16, besides the experience's own
+renderer.overlay = { inst, draws, instanceCount, drawCount }   // or null. Set it before `begin`
+renderer.overlayWanted                          // true until it has the overlay's meshes and materials
 ```
 
 `x` is an `Experience` from `host/core.js`. Colours are linear until the last line of the fragment
@@ -205,12 +214,13 @@ the next frame. What it bounces onto its neighbours, and its reflection, change 
 `host/run.js` puts these together, and is all a page needs:
 
 ```js
-const app = await run(canvas, wasmUrl, { renderer, font, controls, onError, onLeave, onNavigate });
+const app = await run(canvas, wasmUrl, { renderer, font, controls, home, menu, onError, onLeave, onNavigate });
 app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; rejects with a SessionError
 app.leave()
 app.open(wasmUrl)                               // swap the experience, keeping any headset session
+app.back(), app.goHome()                        // to the last experience, or the one that leads to them all
 app.dispose()
-app.x, app.xr, app.session, app.renderer, app.audio, app.controls, app.frames, app.error
+app.x, app.xr, app.session, app.renderer, app.audio, app.controls, app.menu, app.frames, app.error
 ```
 
 An experience off screen stops costing anything. Page paths are relative, never `/host/…`, because
@@ -223,18 +233,57 @@ await supportedModes()                          // { vr, ar }, never rejects
 // host/xr/input.js
 createXRInput(session, space, xr)               // { write(frame, pose, input), pulse(hand, strength, ms) }
 // host/xr/adapt.js
-createQuality(xr, renderer)                     // { update(now, pose) }: trades sharpness for frame rate
+createQuality(xr, renderer)                     // { update(now, pose), use(level, targetHz), fps }: trades sharpness for frame rate, or holds a level
 // host/flat/controls.js
 createFlatControls(canvas, options)             // { write(input, width, height, dt), distance, dispose() }
 // host/audio/audio.js, host/audio/music.js
 createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, bytes) }
-createTrack({ audio, bpm, seed })               // { start(), stop(), position() }
+createTrack({ audio, bpm, seed })               // { start(), stop(), resume(beat), position() }
 // host/assets/index.js
 createLoader({ renderer, experience, audio })   // { handle(url, kind, id), dispose() }
 ```
 
 A frame without a viewer pose must skip `bxr_frame` too. It moves `IN_HEAD` and `IN_VIEWS` from the
 room into the world in place, and running it twice on the same poses would move them twice.
+
+## The menu
+
+Every headset session has a menu with the way back, how to move, the picture and the volume. No world
+has to do anything for it. `engine/menu` is an experience of its own that `host/menu.js` runs beside the
+world's, with the room's poses, so the world's buffers, materials and limits are untouched. The renderers
+draw it last, as an overlay in the nearest 2% of the depth range, so that no wall hides it.
+
+- **Opening it.** Turn the inside of the left wrist, or the back of the hand that holds the left
+  controller, to your face. A drop of blood comes out. Touch it, or point at it and press. It stays
+  away from a hand that moves fast or while anything is pressed. Holding the left stick in for 0.6 s
+  opens it too. B and Y go back a page, then close it.
+- **Standing still.** While it is open the world gets `IN_DT` 0, the same `IN_TIME` and `IN_BEAT`, and
+  no hands, and its music waits. A frame of no time must therefore do no harm: guard what divides by it.
+  A world that others share, or that is only scenery, can ask for `WANT_RUN_ON`. `f.menu_open` says the
+  menu is open. A game opens its own pause then, so that nobody is thrown back into a round when the menu
+  closes: see Kerf and Organ Ninja.
+- **Going back.** `host/navigate.js` keeps how many worlds deep the person is in the browser's history,
+  and Back is `history.back()`. "All worlds" goes to the page's `home`, or, for a page in `demos/`, to
+  `demos/atrium/`. A button that leads nowhere isn't shown.
+- **The picture.** Auto adapts, as it always has. The other levels are fixed numbers in
+  `host/xr/profiles.js`. One that a profile has as `null` is shown as not for that headset.
+- **What was chosen** is kept in `host/settings.js`, in one place for the whole site, and reaches worlds
+  in `IN_CHOICES`: `f.choices` in Blood. `f.choices.plenty()` says how many birds to draw.
+  `Locomotion.step` takes over the choices about moving by itself, through `Locomotion.choose` in
+  `engine/interact/choices.blood`, once the person has made one. A world with a switch of its own for the
+  same thing sets it with `World.choose`, as the Atrium does. Worlds can also call `World.go_back` and
+  `World.go_home`.
+- **Things.** "Change things" turns on [changing by hand](CHANGING.md), and the menu goes away once that is
+  ready. "Put everything back" takes two presses.
+- **Words stay sharp.** While it is open `app.reading` is true, which holds foveation to one step at any
+  level of picture. The agent's panel sets `app.reading` for itself, and neither undoes the other.
+- **Out of the way.** `WANT_MENU_RIGHT` puts the drop on the right hand, for a world with something on
+  the left wrist. `WANT_NO_MENU` leaves it out, for a world with a way out of its own.
+
+- **Moving it.** It stands on a [`bxr.ui.Holder`](PANELS.md): people carry it by the bar underneath,
+  change its size, and pin it. A pinned menu keeps its place in the world and opens there again, unless
+  the person isn't looking that way: then it opens in front of them, unpinned. The pin lasts as long as
+  the visit to that world. The size is kept on the device with the other choices.
 
 ## Roadmap
 

@@ -307,3 +307,24 @@ for (const blend of ['alpha-blend', 'additive']) {
     await clean();
   });
 }
+
+test('what the host draws over a world has materials of its own, and no wall hides it', async (t) => {
+  const { page, clean } = await scene(t);
+  const seen = await page.evaluate(async () => {
+    const { overlaid } = await import('/tests/e2e/gl-fixture.js');
+    const canvas = document.querySelector('canvas');
+    return overlaid(renderer, async (x) => {
+      renderer.begin(x);
+      await renderer.ready?.();
+      for (let i = 0; i < 5; i++) {
+        renderer.begin(x);
+        renderer.drawFlat(x);
+      }
+      const copy = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');
+      copy.drawImage(canvas, 0, 0);
+      return [0.5, 0.1].map((at) => [...copy.getImageData(at * canvas.width, canvas.height / 2, 1, 1).data]);
+    });
+  });
+  assert.deepEqual(seen, { with: ['green', 'red'], reset: ['green', 'none'], without: ['red', 'red'] });
+  await clean();
+});

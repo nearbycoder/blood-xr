@@ -1,0 +1,75 @@
+# Worlds of your own
+
+Anyone can begin a new world, or keep any world as one of theirs, and build in it by hand or by talking to an agent. It keeps itself.
+
+## How it's used
+
+| | By hand | With an [agent](AGENTS-IN-WORLD.md) |
+|---|---|---|
+| A new one | **Your worlds**, then **New world** | "Make a new world: a foggy harbour at night with a lighthouse" |
+| Keep the one you are in, or name it | Type a name, then **Save** | "Save this as Harbour" |
+| Make a copy | Save under another name | "Make a copy of this and turn it to winter" |
+| Go to one | Press its picture | "Open my racetrack" |
+| See which there are | **Your worlds** | "What worlds do I have?" |
+
+**Your worlds** is the button beside the pencil, on the page of any world. In a headset with an agent's panel it is under **Commands**. The headset stays on from one world to the next, and a talk with an agent goes on.
+
+- **A new world is empty:** ground, sky and haze. It can also begin from any other world.
+- **What you change is kept by itself.** Saving also keeps where you stand, so you begin there next time, and takes a new picture.
+- **In a built-in world, saving makes a world of your own** out of what you changed there, and you go on in that. The built-in one stays as it was.
+
+## Where they are kept
+
+In your own browser, in IndexedDB, and nowhere else. Another browser or device doesn't have them.
+
+- The browser is asked to keep them when it runs low on room (`navigator.storage.persist`). It may refuse, and clearing the site's data removes them.
+- If there is no room, or the browser keeps nothing, as in some private windows, the world says so and goes on. What was kept before stays.
+- If one world is changed in two tabs, the second goes on as a copy, so neither loses anything.
+- What changes in a page's very last moment goes into `localStorage`, because a closing page can't wait for IndexedDB. The next opening takes it over.
+
+Each has the address of the world it began from, with `#world=` and an id behind it. That works for the back button, a reload and a bookmark, but only in the browser that has the world. Anywhere else the world it began from opens, with a sentence saying why.
+
+## What a world is
+
+Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
+
+| Field | |
+|---|---|
+| `v` | The version of this format, 1. A newer one is refused in words, not guessed at |
+| `id`, `name`, `about`, `made`, `changed` | `named` is false until the person has given it a name |
+| `start` | The world it begins from: a folder of `demos/` |
+| `changes`, `code` | What is different from that, and in which build it was said. [Changing things](CHANGING.md#what-is-remembered) has the rules, also for when the code has changed since |
+| `saves` | What the world's own code saved with `World.save`. In a world of your own that belongs to that world |
+| `stand` | Where you begin and which way you face, or null |
+| `picture` | A small WebP |
+
+`changes` is a state, not a list of steps, so opening a world doesn't depend on the order or timing of what was done in it.
+
+**Nothing in it is ever run.** Text is shown as text, and an agent gets it marked as coming from the world. Whatever doesn't belong is left out when it is read, and the engine checks each change again.
+
+## For your own page
+
+```js
+const worlds = await app.worlds();
+await worlds.make({ name: 'Harbour', about: 'Foggy, at night', start: 'blank' });
+await worlds.save({ name: 'Harbour' });   // the one that is open
+await worlds.open('Harbour');             // a name or an id
+await worlds.list();                      // [{ id, name, about, start, made, changed, picture }]
+app.world;                                // the open one, or null
+app.addEventListener('world', ({ detail }) => { /* world, note */ });
+```
+
+Each rejects with a sentence for people. A world can only begin from one in this site's `demos/` folder. For a world to be a good start, everything in it that people build has to be in the [changes](CHANGING.md) or saved with `World.save`.
+
+On a page with more on it than one world, going to another loads its page when no headset is on.
+
+## Measured
+
+On an Apple M5 Max in Chrome, with an emulated headset, from asking to the first frame of the other world, with its files already downloaded once:
+
+| | |
+|---|---|
+| A new, empty world | 45 to 100 ms |
+| One with 1,000 added things (180,000 letters) | 65 to 75 ms |
+
+Neither has been measured in a real headset.

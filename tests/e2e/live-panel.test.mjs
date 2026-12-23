@@ -155,19 +155,19 @@ test('without speech recognition there are commands, and the experience\'s own t
   await shot('no-speech');
   const was = await get('1:2');
   await page.evaluate(async () => { await me.aim('right', [0, 1.4, -2], [0.3, 1.4, -0.4]); await me.frames(60); });
-  await press(item(7, 0, 2));
+  await press(item(8, 0, 2));
   await page.waitForFunction(() => app.live.state.canUndo);
   assert.ok(Math.abs((await get('1:2')).scale[0] / was.scale[0] - 1.25) < 0.01, 'Bigger');
   assert.match((await state()).change, /size/);
 
   await page.evaluate(() => me.frames(10));
-  await press(item(7, 6, 2));
+  await press(item(8, 7, 2));
   await page.evaluate(() => me.frames(10));
   await shot('tool');
   const turned = (await get('2:3')).rotation;
   await page.evaluate(() => me.frames(10));
   assert.deepEqual((await get('2:3')).rotation, turned, 'the first press stops the ring');
-  await press(item(7, 3));
+  await press(item(8, 3));
   assert.equal((await agent.call('wait_for_user', { timeout_seconds: 10 })).data.text, 'What is this?');
   assert.deepEqual(errors, []);
 });

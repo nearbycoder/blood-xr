@@ -7,7 +7,7 @@ const encoder = new TextEncoder();
 
 /** Why an experience didn't start. `message` is fit to show; `code` is for branching. */
 export class ExperienceError extends Error {
-  /** @param {'network'|'missing'|'broken'|'version'|'memory'|'mode'|'graphics'} code */
+  /** @param {'network'|'missing'|'broken'|'version'|'memory'|'mode'|'graphics'|'world'} code */
   constructor(code, message, cause) {
     super(message, { cause });
     this.name = 'ExperienceError';

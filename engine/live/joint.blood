@@ -1,0 +1,118 @@
+/// One axis about a named part's pivot, in its parent's coordinates.
+namespace bxr.live
+
+//+agent
+struct Joint {
+    e: bxr.Entity
+    rest: math.Quat
+    bounds: math.Aabb
+    axis: math.Vec3
+    rate: f32
+    sweep: f32
+    frequency: f32
+    grip: bool
+    low: f32
+    high: f32
+    hold: u64 = 2
+    down: bool = false
+    angle: f32 = 0.0
+    goal: f32 = 0.0
+    last: math.Vec3 = math.Vec3.ZERO
+    reach: f32 = 0.0
+    travel: f32 = 0.0
+}
+
+fn setting(spec: std.json.Value,key: str,base: f32) -> f32 {
+    amount_or(spec,key,base) catch { Fault { .. } => base }
+}
+
+fn read_joint(spec: std.json.Value,part: bxr.model.Moving,bounds: math.Aabb) -> Joint {
+    let axis=math.Vec3.Y
+    let motor=false
+    let rocker=false
+    let handle=false
+    for key in ["spin","swing","hinge","turn","axis"] {
+        let .Some(v)=spec.get_view(key) else { continue }
+        if !v.is_array() && v.as_str() is .None { continue }
+        if key=="spin" { motor=true }
+        if key=="swing" { rocker=true }
+        if key=="turn" || key=="hinge" { handle=true }
+        if v.is_array() {
+            let dir=vec3(v,key) catch { Fault { .. }=>math.Vec3.Y }
+            axis=dir.try_normalize() ?? math.Vec3.Y
+        } else {
+            axis=match (v.as_str() ?? "y") { "x"=>math.Vec3.X, "z"=>math.Vec3.Z, _=>math.Vec3.Y }
+        }
+    }
+    let k=std.f32.PI/180.0
+    let speed=setting(spec,"speed",30.0)
+    let rate=if motor { speed } else { setting(spec,"spin",0.0) }
+    let sweep=if rocker { setting(spec,"angle",18.0) } else { setting(spec,"swing",0.0) }
+    let period=if rocker { 1.0/std.f32.max(0.01,setting(spec,"speed",0.5)) } else { 2.0 }
+    let a=setting(spec,"min",-3600.0)*k
+    let b=setting(spec,"max",3600.0)*k
+    Joint { e:part.e,rest:part.rot,bounds,axis,
+        rate:rate*k,sweep:sweep*k,
+        frequency:2.0*std.f32.PI/std.f32.max(0.1,setting(spec,"period",period)),
+        grip:bxr.model.part_of(spec,"grip").as_bool() ?? handle,
+        low:std.f32.min(a,b),high:std.f32.max(a,b) }
+}
+
+fn Joint.drive(mut j: Joint,mut w: bxr.World,root: bxr.Entity,hands: [bxr.interact.Actor],f: bxr.input.Frame,flat: bool,time: f32) {
+    let pivot=w.world_pos(j.e)
+    let axis=w.world_rot(root).mul_vec3(j.axis)
+    let pressed=false
+    if j.grip { for k in 0..2u64 {
+        if (flat && k==0) || (j.hold!=2 && j.hold!=k) { continue }
+        let h=hands[k]
+        let down=if flat { (f.desktop.buttons&1)!=0 } else { h.active && (h.grab.held || h.select.held) }
+        if !down { continue }
+        pressed=true
+        let eye=if flat { f.head.pos } else { h.grip.pos }
+        let dir=h.aim.rot.mul_vec3(math.Vec3.NEG_Z)
+        if !j.down {
+            let scale=w.world_scale(j.e).abs().max(math.Vec3.splat(0.0001))
+            let local=Ray { from:anchored(w,j.e,eye),dir:w.world_rot(j.e).conjugate().mul_vec3(dir).div(scale) }
+            let pad=math.Vec3.splat(0.047).div(scale)
+            let .Some(d)=box_hit(local,j.bounds.min.sub(pad),j.bounds.max.add(pad)) else { continue }
+            if d>14.0 { continue }
+            j.hold=k
+            j.reach=d
+            j.last=eye.add(dir.scale(d)).sub(pivot)
+            j.travel=0.0
+            j.goal=j.angle
+        }
+        if j.hold!=k { continue }
+        let next=eye.add(dir.scale(j.reach)).sub(pivot)
+        let delta=next.sub(j.last)
+        j.travel+=delta.length()
+        let arm=j.last.sub(axis.scale(j.last.dot(axis)))
+        // At a handle seen edge on, lifting or sliding the hand also opens it.
+        let twist=if arm.length_sq()>0.005 && dir.dot(axis).abs()>0.25 {
+            std.f32.atan2(axis.dot(arm.cross(next)),arm.dot(next))
+        } else { (delta.x+delta.y-delta.z)*3.2 }
+        j.goal=std.f32.clamp(j.goal+twist,j.low,j.high)
+        j.last=next
+    } }
+    if !pressed && j.hold!=2 {
+        if j.travel<0.03 {
+            j.goal=if j.high-j.low<6.4 {
+                if j.angle<(j.low+j.high)*0.5 { j.high } else { j.low }
+            } else { j.angle+std.f32.HALF_PI }
+        }
+        j.hold=2
+    }
+    j.down=pressed
+    if j.hold==2 {
+        if j.sweep!=0.0 { j.goal=j.sweep*std.f32.sin(j.frequency*time) }
+        else { j.goal+=j.rate*f.dt }
+    }
+    j.angle+=(std.f32.clamp(j.goal,j.low,j.high)-j.angle)*std.f32.min(f.dt*17.0,1.0)
+    if j.high-j.low>12.57 && j.angle.abs()>6.29 {
+        let turn=if j.angle>0.0 { std.f32.PI*2.0 } else { -std.f32.PI*2.0 }
+        j.angle-=turn
+        j.goal-=turn
+    }
+    w.set_rot(j.e,math.Quat.from_axis_angle(j.axis,j.angle).mul(j.rest))
+}
+//-agent

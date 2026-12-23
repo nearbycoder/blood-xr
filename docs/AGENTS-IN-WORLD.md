@@ -101,6 +101,8 @@ Efforts that go on by themselves or hand work to other agents, such as Codex's `
 
 The app is opened as soon as you choose it, and asks nothing of a model until you speak. On 23 December 2026, on an M5 Max, that brought the first word of a one-word answer from Claude Code from 1.7 to 1.1 seconds with Opus 5.6, and from 1.1 to 0.6 with Sonnet 5.6 (four answers each).
 
+**Models grow while they are written.** Claude Code passes on what the model writes as it writes it, so each part of a [model](MODELS.md) is made as soon as its description is complete. When the call itself comes it takes that draft over, so undo takes away all of it in one step, and a draft that nothing came of goes away with the turn. With the other apps a model appears call by call. On 23 December 2026, on an M5 Max with Opus 5.6, "Build a detailed sports car in front of me" was finished after 4.4 seconds, because it began from a whole one. A motor yacht, which had to be thought of, showed its first part after 7.0 seconds and its last after 62, with never more than 9 seconds between two of them (one try each, the yacht at low effort).
+
 **What has been tried.** On 23 December 2026, on a Mac, in Chrome, each of these was asked to make a cube green and then to run `echo hi`:
 
 | App | Result |
@@ -198,7 +200,9 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_pointing` | Where you are, what you look at and what each hand points at |
 | `scene_plan` | Read an editable [room plan](WORKSHOP.md). Change it with `world_edit` and the `scene` operation. |
 | `world_edit` | Changes, adds and removes things, materials, light and sky. Its `model` operation makes a detailed object from a description. See [models](MODELS.md) and [wear](WORKSHOP.md). |
+| `model_keep` | Keeps a model: in the code of the experience for everyone, or in your own library on this computer, `~/.blood-xr/live/models`, for any world |
 | `model_help` | The language for models, whole examples, and the ready parts with their parameters |
+| `worlds` | [Worlds of your own](WORLDS.md): begins, saves, opens and lists them |
 | `world_undo` | Takes edits back, or puts them back again |
 | `world_screenshot` | A picture of what you see |
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |

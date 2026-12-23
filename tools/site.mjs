@@ -15,11 +15,13 @@ import { availableParallelism } from 'node:os';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { build } from './build.mjs';
+import { build, MENU } from './build.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'dist/site');
 const HOME = 'https://bloodxr.com/';
+/** Those with a card on the site. The others are only gone to from inside, so they are published all the same. */
+const shown = (worlds) => worlds.filter((w) => !w.hidden);
 /** Folders under site/ that become folders of the site itself. */
 const PAGES = ['demos', 'start', 'agents'];
 
@@ -71,10 +73,13 @@ export function fill(html, worlds, up) {
 
 export const allWorlds = () => JSON.parse(readFileSync(join(root, 'site/worlds.json'), 'utf8'));
 
-/** The files of a world: what every visitor gets, and what a page fetches when somebody changes things by hand. */
-const files = ({ id }) => [`${id}.wasm`, `${id}.edit.wasm`];
+/** What the menu is built and named by, like a world. */
+const THE_MENU = { id: MENU };
 
-/** Builds what isn't there yet, a few at a time, and returns the worlds that have both their files. */
+/** The files of a world: what every visitor gets, and what a page fetches when somebody changes things by hand. */
+const files = (w) => (w === THE_MENU ? ['menu.wasm'] : [`${w.id}.wasm`, `${w.id}.edit.wasm`]);
+
+/** Builds what isn't there yet, a few at a time, and returns the worlds that have all their files. */
 async function published(worlds, keep) {
   const queue = worlds.flatMap((w) => files(w).map((file, i) => ({ w, edit: i === 1, built: join(root, 'dist/published', file) })))
     .filter(({ built }) => !keep || !existsSync(built));
@@ -85,6 +90,7 @@ async function published(worlds, keep) {
       const { ok, diagnostics } = await build(w.id, { publish: true, edit, out: built, optimize: false });
       if (ok || failed.has(w)) continue;
       failed.add(w);
+      if (w === THE_MENU) throw new Error(`${diagnostics}\nThe menu could not be built, and every world needs it.`);
       // One world that doesn't compile shouldn't take the site down with it.
       console.error(`${diagnostics}\n${w.id}: build failed, so the site leaves it out`);
     }
@@ -94,10 +100,11 @@ async function published(worlds, keep) {
 
 /** Writes dist/site and returns the worlds that are in it. `keep` uses worlds that are already built. */
 export async function assemble({ keep = false } = {}) {
-  const worlds = await published(allWorlds().filter(({ id }) => existsSync(join(root, `demos/${id}/index.html`))), keep);
+  const there = allWorlds().filter(({ id }) => existsSync(join(root, `demos/${id}/index.html`)));
+  const worlds = (await published([THE_MENU, ...there], keep)).filter((w) => w !== THE_MENU);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(join(out, 'dist'), { recursive: true });
-  for (const w of worlds) for (const file of files(w)) cpSync(join(root, 'dist/published', file), join(out, 'dist', file));
+  for (const w of [...worlds, THE_MENU]) for (const file of files(w)) cpSync(join(root, 'dist/published', file), join(out, 'dist', file));
   if (!worlds.length) throw new Error('No world could be built, so there is no site.');
   const copy = (path, keep = () => true) => cpSync(join(root, path), join(out, path), { recursive: true, filter: (from) => keep(relative(root, from)) });
   const page = (from, to, change = (html) => html) => {
@@ -117,13 +124,13 @@ export async function assemble({ keep = false } = {}) {
 
   // The site's own folders move up one level.
   const lift = (html) => html.replace(/(["'])((?:\.\.\/)*)site\/(demos|start|agents)\//g, '$1$2$3/');
-  page('index.html', 'index.html', (html) => lift(fill(html, worlds, '')));
+  page('index.html', 'index.html', (html) => lift(fill(html, shown(worlds), '')));
   for (const name of PAGES) {
-    page(`site/${name}/index.html`, `${name}/index.html`, (html) => lift(fill(html, worlds, '../../')).replaceAll('../../', '../'));
+    page(`site/${name}/index.html`, `${name}/index.html`, (html) => lift(fill(html, shown(worlds), '../../')).replaceAll('../../', '../'));
   }
   page('site/404.html', '404.html');
 
-  const urls = ['', ...PAGES.map((p) => `${p}/`), ...worlds.map((w) => `demos/${w.id}/`)];
+  const urls = ['', ...PAGES.map((p) => `${p}/`), ...shown(worlds).map((w) => `demos/${w.id}/`)];
   writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.map((u) => `  <url><loc>${HOME}${u}</loc></url>`).join('\n')}\n</urlset>\n`);
   writeFileSync(join(out, '.nojekyll'), '');
   return worlds;
@@ -169,9 +176,9 @@ async function pictures(worlds, only) {
     writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
     console.log(path);
   };
-  for (const w of worlds.filter((w) => !only.length || only.includes(w.id))) {
+  for (const w of shown(worlds).filter((w) => !only.length || only.includes(w.id))) {
     await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
-    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(bar) { display: none !important }' });
+    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(worlds), blood-xr::part(settings), blood-xr::part(site), blood-xr::part(bar) { display: none !important }' });
     if (w.pictureOf) {
       // A world that starts empty: what to put in it, and the key that sets it going.
       await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 20);

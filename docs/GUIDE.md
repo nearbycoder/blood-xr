@@ -289,7 +289,9 @@ node tools/dev.mjs basket --wifi
 
 It prints an address and a code. Open the address in the headset's browser, accept the certificate
 warning, type the code, choose **basket** and press **Enter VR**. Saves on your computer now appear
-around you. [HEADSETS.md](HEADSETS.md) explains the warning and what differs between headsets.
+around you. To get back out, turn your left wrist to your face and press the drop of blood: every world
+has that menu, with the way back, ways to move, and picture quality. [HEADSETS.md](HEADSETS.md)
+explains the warning and what differs between headsets.
 
 ## 7. Keep it working
 
@@ -324,11 +326,12 @@ allocate.
 ## Next
 
 - `node tools/build.mjs basket --publish` makes the files for a website, without live editing. The
-  site needs `demos/basket/index.html`, `dist/basket.wasm`, `dist/basket.edit.wasm`, and the `host` and
-  `assets` folders, kept in the same places relative to each other. [EMBED.md](EMBED.md) puts it on a page of your own.
+  site needs `demos/basket/index.html`, `dist/basket.wasm`, `dist/basket.edit.wasm`, `dist/menu.wasm`, and
+  the `host` and `assets` folders, kept in the same places relative to each other. [EMBED.md](EMBED.md) puts it on a page of your own.
 - `--template game`, `site` and `ar` are bigger examples: a throwing game with a high score, a page
   with panels and links, and flowers to plant on your own table.
 - [CHANGING.md](CHANGING.md) is about the pencil: anyone can change your world for themselves.
+- [WORLDS.md](WORLDS.md) is about worlds that people make for themselves, starting from yours or from nothing.
 - [AGENTS-IN-WORLD.md](AGENTS-IN-WORLD.md) lets an AI agent change the world while you stand in it.
 - [ARCHITECTURE.md](ARCHITECTURE.md) has the interfaces and the rules for speed.
 - `blood map --sig 'bxr.interact.*'` lists what a package offers, and `blood guide` explains the

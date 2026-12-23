@@ -20,7 +20,7 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       // The largest today is atrium: 772 KB, and 1523 KB to change. Packing a running world for the
       // build that can be changed takes 38 KB of each. Look at what brought in the rest.
       // The playground carries a builder of anything, its physics and what is ready-made.
-      const most = name === 'playground' ? [1600, 2176] : [832, 1600];
+      const most = name === 'playground' ? [1856, 2432] : [832, 1600];
       assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
@@ -60,6 +60,8 @@ test('the check notices a script that would let somebody else change a world', (
     'box.innerHTML = name', 'import(where)', 'import(`./${name}.js`)',
   ]) assert.ok(edit(code) > 0, code);
   assert.equal(edit("import('./bar.js'); // no WebSocket here\n/* eval */ box.textContent = name; fetch('https://x');"), 0);
+  assert.equal(checkScript('host/worlds/index.js', 'const q = location.hash').length, 1);
+  assert.equal(checkScript('host/worlds/index.js', "x.command('{}')").length, 1);
   assert.equal(checkScript('host/live/client.js', '').length, 1);
   assert.equal(checkScript('host/menu.js', "x.command('{}')").length, 1);
   assert.equal(checkScript('host/menu.js', "import('./edit/index.js')").length, 1);

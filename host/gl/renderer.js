@@ -4,6 +4,7 @@
 // the sky behind them, blended draws. Nothing per draw goes through a uniform; a material is a range
 // of one buffer.
 import * as abi from '../abi.js';
+import { OVERLAY_DEPTH, OVERLAY_MATERIALS, SLOTS } from '../overlay.js';
 import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
@@ -44,6 +45,7 @@ export async function createGLRenderer(canvas, options = {}) {
 export class GLRenderer {
   #slot = 0;
   #count = 0;
+  #overlayCount = 0;
   #program = null;
   #vao = null;
   #blend = -1;
@@ -73,14 +75,22 @@ export class GLRenderer {
      */
     this.onTexturesLost = null;
     this.meshes = [];
+    this.overlayMeshes = [];
+    /**
+     * What the host draws over the experience: `{ inst, draws, instanceCount, drawCount }`, laid out as an
+     * experience's are, or null. Its ids are its own, from `setOverlayMesh` and `setOverlayMaterials`.
+     */
+    this.overlay = null;
+    /** True until the overlay's meshes and materials have been given to this renderer. */
+    this.overlayWanted = true;
     /** Draws, triangles and program switches of the last pass; `gpuMs` is 0 where it can't be measured. */
     this.stats = { draws: 0, triangles: 0, programSwitches: 0, gpuMs: 0, compiling: 0 };
     this.capabilities = { multiview: false, msaa: 0, foveation: false };
-    this.table = new Float32Array(abi.MAX_MATERIALS * MATERIAL_FLOATS);
-    this.keys = new Int32Array(abi.MAX_MATERIALS);
-    this.blends = new Uint8Array(abi.MAX_MATERIALS);
-    this.flags = new Uint8Array(abi.MAX_MATERIALS);
-    this.textureIds = new Int32Array(abi.MAX_MATERIALS);
+    this.table = new Float32Array(SLOTS * MATERIAL_FLOATS);
+    this.keys = new Int32Array(SLOTS);
+    this.blends = new Uint8Array(SLOTS);
+    this.flags = new Uint8Array(SLOTS);
+    this.textureIds = new Int32Array(SLOTS);
     this.frameData = new Float32Array(FRAME_FLOATS);
     this.clear = new Float32Array(3);
     this.textures = new Textures(gl, options.font ?? new URL('../../assets/font/atlas.png', import.meta.url).href);
@@ -106,6 +116,8 @@ export class GLRenderer {
     this.timer = new GpuTimer(gl);
     this.instances = Array.from({ length: RING }, () => gl.createBuffer());
     this.instanceBytes = new Int32Array(RING);
+    this.overlayInstances = Array.from({ length: RING }, () => gl.createBuffer());
+    this.overlayBytes = new Int32Array(RING);
     this.frames = this.instances.map(() => {
       const buffer = gl.createBuffer();
       gl.bindBuffer(gl.UNIFORM_BUFFER, buffer);
@@ -115,6 +127,8 @@ export class GLRenderer {
     this.materialBuffer = gl.createBuffer();
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.materialBuffer);
     gl.bufferData(gl.UNIFORM_BUFFER, this.table, gl.DYNAMIC_DRAW);
+    // The sky can be the first thing drawn, and its program names this block without reading it.
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, BLOCK_MATERIAL, this.materialBuffer, 0, abi.MATERIAL_STRIDE * 4);
     this.empty = gl.createVertexArray();
     this.#stale = true;
     this.#warmed = 0;
@@ -124,6 +138,7 @@ export class GLRenderer {
     this.#create();
     this.textures.create(this.gl);
     for (let id = 0; id < this.meshes.length; id++) this.meshes[id]?.create(this.gl, this.instances);
+    for (const mesh of this.overlayMeshes) mesh.create(this.gl, this.overlayInstances);
     this.lost = false;
     const missing = this.textures.missing();
     if (missing.length > 0) this.onTexturesLost?.(missing);
@@ -133,7 +148,7 @@ export class GLRenderer {
     }
   }
 
-  /** Frees every mesh, material and texture, for the next experience. Programs and the font stay. */
+  /** Frees every mesh, material and texture, for the next experience. Programs, the font and the overlay stay. */
   reset() {
     for (const mesh of this.meshes) mesh?.free(this.gl);
     this.meshes.length = 0;
@@ -177,8 +192,23 @@ export class GLRenderer {
     this.#stale = true;
   }
 
-  #readMaterial(from, i) {
-    const src = i * abi.MATERIAL_STRIDE;
+  setOverlayMesh(id, vertices, indices) {
+    const { gl } = this;
+    this.#vao = null;
+    (this.overlayMeshes[id] ??= new Mesh(gl, this.overlayInstances)).set(gl, vertices, indices);
+  }
+
+  setOverlayMaterials(table, count) {
+    const { gl } = this;
+    this.#overlayCount = Math.min(count, OVERLAY_MATERIALS);
+    for (let i = 0; i < this.#overlayCount; i++) this.#readMaterial(table, abi.MAX_MATERIALS + i, i);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.materialBuffer);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.table, gl.DYNAMIC_DRAW);
+    this.#stale = true;
+  }
+
+  #readMaterial(from, i, row = i) {
+    const src = row * abi.MATERIAL_STRIDE;
     const at = i * MATERIAL_FLOATS;
     const { table } = this;
     for (let k = 0; k < abi.MATERIAL_STRIDE; k++) table[at + k] = from[src + k];
@@ -228,6 +258,9 @@ export class GLRenderer {
   /** Asks for every program the current materials need, for one kind of target. */
   #compile(multiview) {
     for (let i = 0; i < this.#count; i++) {
+      this.programs.get(normalizeKey(this.keys[i] | this.#fog | this.#dissolve | multiview));
+    }
+    for (let i = abi.MAX_MATERIALS; i < abi.MAX_MATERIALS + this.#overlayCount; i++) {
       this.programs.get(normalizeKey(this.keys[i] | this.#fog | this.#dissolve | multiview));
     }
     this.programs.get(SHADE_SKY | multiview);
@@ -281,6 +314,14 @@ export class GLRenderer {
       gl.bufferData(gl.ARRAY_BUFFER, x.inst.byteLength, gl.DYNAMIC_DRAW);
     }
     if (used > 0) gl.bufferSubData(gl.ARRAY_BUFFER, 0, x.inst, 0, used);
+    const { overlay } = this;
+    if (!overlay) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.overlayInstances[slot]);
+    if (this.overlayBytes[slot] < overlay.inst.byteLength) {
+      this.overlayBytes[slot] = overlay.inst.byteLength;
+      gl.bufferData(gl.ARRAY_BUFFER, overlay.inst.byteLength, gl.DYNAMIC_DRAW);
+    }
+    if (overlay.instanceCount > 0) gl.bufferSubData(gl.ARRAY_BUFFER, 0, overlay.inst, 0, overlay.instanceCount * abi.INSTANCE_STRIDE);
   }
 
   /** Draws view 0 to the canvas. */
@@ -390,21 +431,35 @@ export class GLRenderer {
     gl.bindBufferRange(
       gl.UNIFORM_BUFFER, BLOCK_VIEWS, this.frames[this.#slot], view * SECOND_VIEW_AT, multiview ? bytes * 2 : bytes,
     );
-    const blended = this.#draws(x, false, multiview);
-    if (!this.#seeThrough) this.#sky(multiview);
-    if (blended) this.#draws(x, true, multiview);
-  }
-
-  /** Submits the solid or the blended draws. Returns whether any blended ones were seen. */
-  #draws(x, wantBlended, multiview) {
-    const { gl, stats, meshes, blends, baseInstance } = this;
     const { draws } = x;
     const count = x.out[abi.OUT_DRAWS];
+    const blended = this.#draws(draws, count, 0, false, multiview);
+    if (!this.#seeThrough) this.#sky(multiview);
+    if (blended) this.#draws(draws, count, 0, true, multiview);
+    const { overlay } = this;
+    if (!overlay || overlay.drawCount === 0) return;
+    gl.depthRange(0, OVERLAY_DEPTH);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.overlayInstances[this.#slot]);
+    if (this.#draws(overlay.draws, overlay.drawCount, abi.MAX_MATERIALS, false, multiview)) {
+      this.#draws(overlay.draws, overlay.drawCount, abi.MAX_MATERIALS, true, multiview);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instances[this.#slot]);
+    gl.depthRange(0, 1);
+  }
+
+  /**
+   * Submits the solid or the blended ones of a list of draws. Returns whether any blended ones were seen.
+   * `base` is where the list's materials start, which also says whose it is.
+   */
+  #draws(draws, count, base, wantBlended, multiview) {
+    const { gl, stats, blends, baseInstance } = this;
+    const meshes = base ? this.overlayMeshes : this.meshes;
+    const materials = base ? base + this.#overlayCount : this.#count;
     const slot = this.#slot;
     let blended = false;
     for (let i = 0, d = 0; i < count; i++, d += abi.DRAW_STRIDE) {
-      const material = draws[d + abi.DRAW_MATERIAL];
-      if (material >= this.#count) continue;
+      const material = draws[d + abi.DRAW_MATERIAL] + base;
+      if (material >= materials) continue;
       if ((blends[material] !== SOLID) !== wantBlended) {
         blended = true;
         continue;
@@ -415,7 +470,7 @@ export class GLRenderer {
       if (material !== this.#material && !this.#useMaterial(material, multiview)) continue;
       if (this.keys[material] & KEY_MORPH && !mesh.morphing) {
         mesh.morph(gl);
-        gl.bindBuffer(gl.ARRAY_BUFFER, this.instances[slot]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, base ? this.overlayInstances[slot] : this.instances[slot]);
         this.#vao = null;
       }
       const vao = mesh.vaos[slot];
@@ -445,7 +500,7 @@ export class GLRenderer {
     if (this.textureIds[i] === abi.TEX_FONT && this.textures.font === null) return false;
     // While fog's programs compile, the ones without it are better than nothing, and the reverse.
     const key = this.keys[i] | this.#dissolve | multiview;
-    if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG)))) {
+    if (!this.#useProgram(normalizeKey(key | this.#fog)) && !this.#useProgram(normalizeKey(key | (this.#fog ^ KEY_FOG))) && !this.#useSimpler(key | this.#fog)) {
       return false;
     }
     this.#material = i;
@@ -461,6 +516,15 @@ export class GLRenderer {
     const cull = (flags & abi.MATF_TWO_SIDED) === 0 && !(this.keys[i] & KEY_CUT);
     this.#setState(this.blends[i], cull, (flags & abi.MATF_NO_DEPTH_WRITE) === 0);
     return true;
+  }
+
+  // A model that somebody watches being made gets materials all the time. Until its own program is
+  // there, one without the pattern shows the surface plain, which is better than a car with no body.
+  #useSimpler(key) {
+    if (!(key & (KEY_MADE | KEY_TWO_SIDED))) return false;
+    const plain = key & ~(KEY_TWO_SIDED | PATTERNS << PATTERN_SHIFT);
+    return this.programs.has(normalizeKey(plain)) ? this.#useProgram(normalizeKey(plain))
+      : this.programs.has(normalizeKey(plain & ~KEY_MADE)) && this.#useProgram(normalizeKey(plain & ~KEY_MADE));
   }
 
   #useProgram(key) {
@@ -581,6 +645,15 @@ export class GLRenderer {
   set scale(value) {
     if (value === this.#options.scale) return;
     this.#options.scale = value;
+    if (this.#session) this.#makeTarget();
+  }
+
+  /** Several of `foveation`, `scale` and `samples` at once, so that new buffers are made only once. */
+  adjust({ foveation = this.foveation, scale = this.scale, samples = this.samples }) {
+    this.foveation = foveation;
+    if (scale === this.scale && samples === this.samples) return;
+    this.#options.scale = scale;
+    this.#options.samples = samples;
     if (this.#session) this.#makeTarget();
   }
 

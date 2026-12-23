@@ -3,6 +3,8 @@
 // way to learn that quality can come back is to try it. A failed try doubles the wait before the
 // next, which is what stops it from swinging back and forth.
 
+import { chooseFrameRate } from './session.js';
+
 const STEP = 1 / 3; // foveation: runtimes map 0..1 onto a few levels, so finer steps do nothing
 const SCALE_STEP = 0.1;
 const WINDOW_MS = 1000;
@@ -157,23 +159,38 @@ function setFoveation(session, value) {
   }
 }
 
+/** The names of `QUALITY_*`, as profiles use them. Auto has none. */
+export const LEVELS = [null, 'smooth', 'balanced', 'sharp'];
+
 /**
- * Applies `createAdapt` to an open session. `xr` is what `openSession` returned. Call
- * `update(now, pose)` once per headset frame, before the renderer asks for its viewports.
+ * Keeps the picture of an open session as the person chose it, or, if they left that to us, by
+ * `createAdapt`. `xr` is what `openSession` returned. Call `update(now, pose)` once per headset frame,
+ * before the renderer asks for its viewports, and `use(level, targetHz)` when a choice is made.
  */
 export function createQuality(xr, renderer = null) {
   const { session, profile } = xr;
-  const adapt = createAdapt({
+  const start = () => createAdapt({
     foveation: profile.foveation,
     minScale: profile.minScale,
     canFoveate: renderer?.capabilities?.foveation ?? true,
   });
+  let adapt = start();
+  /** The numbers of the chosen level, or null while it adapts. */
+  let fixed = null;
+  let chosen = 0;
   const meter = createRefreshMeter();
-  const last = new Float64Array(1);
+  // The last frame's time, then when the count of frames began.
+  const times = new Float64Array(2);
+  let frames = 0;
   let given = adapt.foveation, reading = false;
-  /** Tells the headset how strongly to foveate, if that has changed. */
+  /** How strongly to foveate now, whoever chose the picture. */
+  const wanted = () => {
+    const { foveation } = fixed ?? adapt;
+    return reading ? Math.min(foveation, STEP) : foveation;
+  };
+  /** Tells the headset, if that has changed. */
   const foveate = () => {
-    const want = reading ? Math.min(adapt.foveation, STEP) : adapt.foveation;
+    const want = wanted();
     if (want === given) return;
     given = want;
     // A renderer that can replace its layer has to know the setting, to carry it over.
@@ -188,25 +205,56 @@ export function createQuality(xr, renderer = null) {
       foveate();
     },
     get foveation() { return given; },
-    get scale() { return adapt.scale; },
+    get scale() { return fixed ? 1 : adapt.scale; },
     get level() { return adapt.level; },
+    /** The `QUALITY_*` in use. 0 if the one asked for is more than this headset can carry. */
+    get chosen() { return chosen; },
+    /** Frames a second over the last half second, or 0. */
+    fps: 0,
+
+    /** Changes to a `QUALITY_*` at once. `targetHz` is what the experience was tuned for. */
+    use(level, targetHz = 0) {
+      const next = profile.levels?.[LEVELS[level]] ?? null;
+      const now = next ? level : 0;
+      if (now !== chosen) {
+        chosen = now;
+        fixed = next;
+        adapt = start();
+        const { scale, samples } = next ?? profile;
+        if (renderer?.adjust) renderer.adjust({ scale, foveation: given = wanted(), samples });
+        else foveate();
+      }
+      const rates = session.supportedFrameRates;
+      if (!rates?.length || !session.updateTargetFrameRate) return;
+      const rate = fixed ? chooseFrameRate(rates, 0, fixed.hz) : chooseFrameRate(rates, targetHz, profile.maxHz);
+      if (rate !== session.frameRate) session.updateTargetFrameRate(rate).catch(() => {});
+    },
 
     update(now, pose) {
-      const ms = now - last[0];
-      last[0] = now;
+      const ms = now - times[0];
+      times[0] = now;
+      frames++;
+      const span = now - times[1];
+      if (span >= 500) {
+        // After a pause the count says nothing.
+        this.fps = span < 1000 ? (frames * 1000) / span : 0;
+        times[1] = now;
+        frames = 0;
+      }
       // After a pause there is no interval to judge, and a covered session is throttled on purpose.
       if (xr.visible && ms > 0 && ms < 250) {
         if (meter.sample(ms)) xr.measuredHz = meter.hz;
         const hz = xr.refreshHz;
-        if (hz && adapt.update(ms, 1000 / hz)) foveate();
+        if (!fixed && hz && adapt.update(ms, 1000 / hz)) foveate();
       }
       const { views } = pose;
+      const { scale } = this;
       for (let i = 0; i < views.length; i++) {
         const view = views[i];
         if (!view.requestViewportScale) return;
         // The browser sees GPU load, which intervals can't show, so its advice wins when lower.
-        const advised = view.recommendedViewportScale;
-        view.requestViewportScale(advised > 0 && advised < adapt.scale ? advised : adapt.scale);
+        const advised = fixed ? 0 : view.recommendedViewportScale;
+        view.requestViewportScale(advised > 0 && advised < scale ? advised : scale);
       }
     },
   };

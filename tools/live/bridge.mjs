@@ -11,9 +11,10 @@ import { createServer as createHttp } from 'node:http';
 import { createServer as createHttps } from 'node:https';
 import { createServer as createNet } from 'node:net';
 import { homedir } from 'node:os';
+import { Library } from './keep.mjs';
 import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BROWSER } from '../build.mjs';
+import { BROWSER, MENU } from '../build.mjs';
 import { BrowseService } from './browse/service.mjs';
 import { Builder } from './builder.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
@@ -41,7 +42,7 @@ const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src '
 
 export class DeviceFault extends Error {}
 
-/** Events: `joined`, `left`, `said`, `agent`, `problem`, `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
+/** Events: `joined`, `left`, `opened` (a page has gone on to another world), `controller` (what one reports, as a line), `said`, `agent`, `problem`, `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
 export class Bridge extends EventEmitter {
   static async start(options = {}) {
     const bridge = new Bridge(options);
@@ -59,6 +60,7 @@ export class Bridge extends EventEmitter {
     this.pairing = new Pairing(home, { forget });
     this.builder = new Builder(this.root);
     this.voice = new Voice(home);
+    this.library = new Library(home);
     this.browse = new BrowseService(this, home, browse);
     this.voice.speaker.on('news', (text) => this.emit('voice', text));
     this.voice.speaker.on('state', () => this.#voicesChanged());
@@ -330,7 +332,7 @@ export class Bridge extends EventEmitter {
     if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
     const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
     let body;
-    if (wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
+    if (wasm === MENU || wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
       const build = await this.builder.current(wasm);
       if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
       res.setHeader('x-bxr-build', build.id);
@@ -366,7 +368,7 @@ export class Bridge extends EventEmitter {
     const ws = accept(req, socket, head);
     if (!ws) return;
     this.#sockets.add(ws);
-    const peer = { ws, device, name: this.#peerName(device.name), experience: null, mode: 'flat', build: null, waiting: new Map(), problems: [], connected: Date.now() };
+    const peer = { ws, device, name: this.#peerName(device.name), experience: null, world: null, mode: 'flat', build: null, waiting: new Map(), problems: [], connected: Date.now() };
     const late = setTimeout(() => ws.close(1008), 10_000);
     ws.on('message', (text) => {
       let m;
@@ -394,10 +396,9 @@ export class Bridge extends EventEmitter {
   }
 
   #joined(peer, m) {
-    peer.experience = m.experience;
+    this.#runs(peer, m);
     peer.mode = mode(m.mode);
     peer.language = clip(m.language, 40) || 'en';
-    peer.build = clip(m.build, 40);
     // A page that slept through its own disconnect comes back beside its old self: drop that one.
     for (const p of [...this.peers]) if (m.page && p.page === m.page) { p.ws.close(1000); peer.name = p.name; }
     peer.page = clip(m.page, 64);
@@ -405,7 +406,18 @@ export class Bridge extends EventEmitter {
     peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available, browser_window: this.browse.window, shapes: this.browse.shapes, ...this.#voices(peer) }));
     this.#apologise();
     this.emit('joined', peer);
-    // It may have missed a rebuild while it was away.
+    this.#catchUp(peer);
+  }
+
+  /** What a page says it runs. `world` is the person's own world, if it is one of those. */
+  #runs(peer, { experience, build, world }) {
+    peer.experience = experience;
+    peer.build = clip(build, 40);
+    peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300) } : null;
+  }
+
+  /** It may have missed a rebuild while it was away, or elsewhere. */
+  #catchUp(peer) {
     const good = this.builder.good.get(peer.experience);
     if (good && peer.build && peer.build !== good.id) this.#push(peer, good.id).catch(() => {});
   }
@@ -420,6 +432,12 @@ export class Bridge extends EventEmitter {
       const text = clip(m.text, 2000).trim();
       peer.spoke = m.how === 'spoken';
       if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, ref: clip(m.ref, 40) || undefined, at: new Date().toISOString(), ...this.browse.told(peer, m) });
+    } else if (m.type === 'opened') {
+      if (!experiences(this.root).includes(m.experience)) return peer.ws.close(1008);
+      const before = `${peer.experience} ${peer.world?.id}`;
+      this.#runs(peer, m);
+      if (before !== `${peer.experience} ${peer.world?.id}`) this.emit('opened', peer);
+      this.#catchUp(peer);
     } else if (m.type === 'browse') {
       this.touch(peer);
       this.browse.heard(m, peer);
@@ -430,6 +448,8 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'mode') {
       peer.mode = mode(m.mode);
       if (peer.mode !== 'flat') this.touch(peer);
+    } else if (m.type === 'controller') {
+      this.emit('controller', clip(m.text, 400), peer);
     } else if (m.type === 'problem') {
       const problem = { kind: clip(m.kind, 20), text: clip(m.text, 4000), device: peer.name };
       if (peer.problems.push(problem) > 50) peer.problems.shift();

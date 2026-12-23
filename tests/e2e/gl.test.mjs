@@ -144,6 +144,31 @@ test('see-through displays get black where there is nothing, and no sky', async 
   }
 });
 
+test('a surface whose program is still compiling is drawn plain, not left out', async (t) => {
+  const { page, errors } = await scene(t);
+  const seen = await page.evaluate(async () => {
+    const { abi, quad, materials, experience, camera } = fixture;
+    const mesh = quad();
+    renderer.setMesh(0, mesh.vertices, mesh.indices);
+    renderer.setMaterials(materials([
+      { shade: abi.SHADE_LIT, color: [0, 9, 0] },
+      { shade: abi.SHADE_MADE, flags: abi.MATF_TWO_SIDED, color: [9, 0, 0], params: [1, 3, 1, 0] },
+    ]), 2);
+    const x = experience();
+    x.setDraws([{ mesh: 0, material: 0, at: [{ pos: [-0.8, 0, 0] }] }, { mesh: 0, material: 1, at: [{ pos: [0.8, 0, 0] }] }]);
+    camera(x, 0, [0, 0, 2]);
+    renderer.begin(x);
+    await renderer.ready();
+    for (const [key, entry] of renderer.programs.byKey) if (key >> 19 & 1) entry.ready = null;
+    draw(x);
+    return { draws: renderer.stats.draws, red: probe(0.7, 0.5), gl: fixture.glErrors(gl) };
+  });
+  assert.deepEqual(seen.gl, []);
+  assert.equal(seen.draws, 2);
+  assert.ok(seen.red[0] > 150 && seen.red[1] < 120, String(seen.red));
+  assert.deepEqual(errors, []);
+});
+
 test('a texture that has not arrived shows the plain colour, and text waits for its font', async (t) => {
   const { page, errors } = await scene(t);
   await page.route('**/assets/font/atlas.png', (route) => route.fulfill({ status: 404 }));
@@ -211,6 +236,19 @@ test('a lost context comes back with everything in it', async (t) => {
   assert.equal(seen.draws, 22);
   assert.ok(seen.apart < 0.1, `${seen.apart}`);
   assert.deepEqual(seen.missing, [9]);
+  assert.deepEqual(errors, []);
+});
+
+test('what the host draws over a world has materials of its own, and no wall hides it', async (t) => {
+  const { page, errors } = await scene(t);
+  const seen = await page.evaluate(() => fixture.overlaid(renderer, async (x) => {
+    renderer.begin(x);
+    await renderer.ready();
+    for (let i = 0; i < 5; i++) draw(x);
+    return [probe(0.5, 0.5), probe(0.1, 0.5)];
+  }));
+  assert.deepEqual(seen, { with: ['green', 'red'], reset: ['green', 'none'], without: ['red', 'red'] });
+  assert.deepEqual(await page.evaluate(() => fixture.glErrors(gl)), []);
   assert.deepEqual(errors, []);
 });
 

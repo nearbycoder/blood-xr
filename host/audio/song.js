@@ -37,15 +37,15 @@ class Song {
     this.ready = decode(url).then((buffer) => { this.#buffer = buffer; });
   }
 
-  /** Starts it. Returns false, and does nothing, before `ready` or while audio is off. */
-  start() {
+  /** Starts it, or goes on `from` a beat. Returns false, and does nothing, before `ready` or while audio is off. */
+  start(from = this.#from) {
     if (!this.#buffer || !this.#audio.running) return false;
     this.stop();
     const ctx = this.#audio.context;
     const beat = 60 / this.bpm;
     const now = ctx.currentTime + 0.06;
-    this.#zero = now - this.#from * beat;
-    const into = this.#offset + this.#from * beat;
+    this.#zero = now - from * beat;
+    const into = this.#offset + from * beat;
     const out = new GainNode(ctx, { gain: into > 0 ? 0 : this.#volume });
     if (into > 0) out.gain.setValueAtTime(0, now).linearRampToValueAtTime(this.#volume, now + 0.25);
     out.connect(this.#audio.musicInput);
@@ -61,6 +61,9 @@ class Song {
     this.playing = true;
     return true;
   }
+
+  /** Goes on from a beat that `position` gave. */
+  resume(beat) { return this.start(beat); }
 
   stop(fade = 0.12) {
     if (!this.playing) return;

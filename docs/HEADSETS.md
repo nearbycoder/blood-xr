@@ -16,7 +16,7 @@ The simplest way. Open this in the headset's browser and pick a demo:
 
 Your own experience works the same way on any web host that has HTTPS, such as GitHub Pages. Build
 it with `node tools/build.mjs my-game --publish`. Then put `demos/my-game/index.html`,
-`dist/my-game.wasm`, `host` and `assets` there, in the same places relative to each other.
+`dist/my-game.wasm`, `dist/menu.wasm`, `host` and `assets` there, in the same places relative to each other.
 
 ## 2. Your computer, over Wi-Fi
 
@@ -39,6 +39,9 @@ reaching each other.
 Press **Enter VR** or **Enter AR**. A button is missing when the browser says it can't do that, or
 when the experience doesn't ask for it. The browser may ask for permission to track your hands or
 your room. If you say no to hands, use controllers.
+
+To go back, change the picture or leave, turn the inside of your left wrist to your face, or the back of
+the hand with the left controller. Press the drop that comes out with your other hand.
 
 ## Each headset
 
