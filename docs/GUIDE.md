@@ -243,7 +243,7 @@ You can already move. The line with `g.loco.step` does it, for whatever the play
 |---|---|---|---|
 | **Bare hands** | Swing both arms, as if jogging | Thumb up, then lean it to a side | Point with the thumb up, then close the hand |
 | **Controllers** | Left stick | Right stick to a side | Right stick forward, then let go |
-| **On a page** | WASD or arrow keys | Drag | |
+| **On a page** | WASD or arrow keys | Drag with the right button | |
 
 While the arc shows, turning your wrist chooses which way you will face, and opening the hand calls it
 off. The first time someone stands still with bare hands, a pair of ghost hands shows them how.
