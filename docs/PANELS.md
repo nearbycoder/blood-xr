@@ -57,6 +57,15 @@ It faces them while they move it, until they turn it on purpose. It never goes b
 ## What it leaves to you
 
 - **`free`**, the array given to `step`, says which hands aren't busy with something else. One that is false can't take the bar on its way past.
+- **Walking with `bxr.interact.Locomotion`.** The stick that sends a panel away would walk the player too. Step the holder first, then quiet the hands it has:
+
+  ```blood
+  for i in 0..2u64 {
+      g.loco.mute[i] = g.holder.caught(i)
+      if g.holder.caught(i) { g.tracker.hands[i].stick = math.Vec2.ZERO }
+  }
+  let moved = g.loco.step(mut w, g.tracker, f)
+  ```
 - **`step` returns news:** `.Taken`, `.Pinned`, `.Loosed`, and `.Fold` or `.Close` when `HolderStyle` asks for those buttons. It never hides the panel itself.
 - **Several panels can share a holder.** They stand on the bar, so changing from a low one to a tall one doesn't move the bar. Give `stand` the one that is shown.
 - **`place()` and `restore()`** keep where it is for another visit.
