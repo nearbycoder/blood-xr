@@ -153,6 +153,15 @@ export class StreamMesh {
     else this.count = 0;
   }
 
+  /** Gives everything back to the GPU. */
+  free(gl) {
+    for (const { vaos, vertexBuffer, indexBuffer } of this.copies) {
+      for (const vao of vaos) gl.deleteVertexArray(vao);
+      gl.deleteBuffer(vertexBuffer);
+      gl.deleteBuffer(indexBuffer);
+    }
+  }
+
   #use(copy) {
     this.vaos = copy.vaos;
     this.firsts = copy.firsts;

@@ -211,3 +211,30 @@ test('a lost context comes back with everything in it', async (t) => {
   assert.deepEqual(seen.missing, [9]);
   assert.deepEqual(errors, []);
 });
+
+test('a mesh that streams gives everything back when it changes kind or the experience ends', async (t) => {
+  const { page, errors } = await scene(t);
+  const seen = await page.evaluate(() => {
+    let made = 0;
+    for (const kind of ['Buffer', 'VertexArray']) {
+      const { [`create${kind}`]: create, [`delete${kind}`]: free } = gl;
+      gl[`create${kind}`] = () => (made++, create.call(gl));
+      gl[`delete${kind}`] = (it) => (made--, free.call(gl, it));
+    }
+    const vertices = new Float32Array(24);
+    const indices = new Uint32Array([0, 1, 2]);
+    renderer.setMesh(0, vertices, indices);
+    const still = made;
+    renderer.streamMesh(0, vertices, 24, indices, 3);
+    const streaming = made;
+    renderer.streamMesh(0, vertices, 24, indices, 0);
+    const again = made;
+    renderer.setMesh(0, vertices, indices);
+    const back = made;
+    renderer.streamMesh(1, vertices, 24, indices, 3);
+    renderer.reset();
+    return { streams: streaming > still, again: again - streaming, back: back - still, left: made, gl: fixture.glErrors(gl) };
+  });
+  assert.deepEqual(seen, { streams: true, again: 0, back: 0, left: 0, gl: [] });
+  assert.deepEqual(errors, []);
+});

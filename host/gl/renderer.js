@@ -145,7 +145,7 @@ export class GLRenderer {
   setMesh(id, vertices, indices) {
     const { gl } = this;
     this.#vao = null;
-    (this.meshes[id] ??= new Mesh(gl, this.instances)).set(gl, vertices, indices);
+    this.#mesh(id, Mesh).set(gl, vertices, indices);
   }
 
   /**
@@ -153,10 +153,17 @@ export class GLRenderer {
    * `count` of `indices`. The arrays keep their size from call to call.
    */
   streamMesh(id, vertices, words, indices, count) {
-    const { gl, meshes } = this;
+    const { gl } = this;
     this.#vao = null;
-    if (!(meshes[id] instanceof StreamMesh)) meshes[id] = new StreamMesh(gl, this.instances);
-    meshes[id].set(gl, vertices, words, indices, count);
+    this.#mesh(id, StreamMesh).set(gl, vertices, words, indices, count);
+  }
+
+  // A mesh can change kind when an edit to the experience renumbers them.
+  #mesh(id, Kind) {
+    const { gl, meshes } = this;
+    if (meshes[id] instanceof Kind) return meshes[id];
+    meshes[id]?.free(gl);
+    return (meshes[id] = new Kind(gl, this.instances));
   }
 
   setMaterials(table, count) {
