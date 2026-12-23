@@ -35,6 +35,11 @@ export const parts = {
     if (!w) return '<div class="stage"></div>';
     return `<div class="stage" data-stage${w.path ? ` data-path="${up}demos/${w.id}/${w.path}"` : ''}>${view(w, up, `${w.name}, behind the page. ${w.line}`)}</div>`;
   },
+  /** How big the smallest world is, from the file itself, so that the page can't be wrong about it. */
+  size(worlds) {
+    const file = readFileSync(join(out, `dist/${worlds.at(-1).id}.wasm`));
+    return `${Math.round(file.length / 1024)} KB, or ${Math.round(gzipSync(file, { level: 9 }).length / 1024)} KB compressed`;
+  },
   worlds(worlds, up) {
     return worlds.map((w) => `<article class="world" id="${w.id}">
           <div class="chamber">
@@ -42,7 +47,7 @@ export const parts = {
             <button aria-label="Open ${quoted(w.name)}" tabindex="-1"></button>
           </div>
           <div class="about">
-            <h3>${text(w.name)}</h3>
+            <h3 style="--letters: ${w.name.length}">${text(w.name)}</h3>
             <p>${text(w.line)}</p>
             <p class="play">${text(w.play)}</p>
             <div class="act">
