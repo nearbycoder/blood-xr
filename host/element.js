@@ -67,6 +67,8 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 }
 /* On a small screen the tools for changing things take the bottom of it. */
 @media (max-width: 640px) { :host([data-editing]) .bar { display: none; } }
+/* On a phone, one row of them would reach a game's pause in the other corner. */
+@media (max-width: 640px) { .corner { flex-wrap: wrap; justify-content: flex-end; max-width: 148px; } }
 .message { width: max-content; max-width: min(calc(100% - 32px), 420px); padding: 20px; text-align: center; text-wrap: pretty; }
 .message p { margin: 0 0 16px; }
 @keyframes appear { from { opacity: 0; } }
