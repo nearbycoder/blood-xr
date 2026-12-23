@@ -37,6 +37,7 @@ fn Sim.run(mut s: Sim, seconds: f32) {
 fn Sim.roll(mut s: Sim, seconds: f32) {
     for _ in 0..(seconds * 72.0).to_u64() {
         s.w.begin()
+        if s.g.contest.stage != .Rest { s.g.run_race(mut s.w, s.f, s.f.dt) }
         s.g.yard.step(mut s.w, s.f.dt, bxr.craft.Person { head: s.f.head.pos })
         for i in 0..s.g.yard.things.len() { let b = s.g.yard.things[i].bodies[0]; let (pos, rot) = s.g.yard.phys.pose(b); s.g.yard.things[i].pos = pos; s.g.yard.things[i].rot = rot }
     }
@@ -140,4 +141,81 @@ test "a track is changed by saying only what changes" {
     assert std.text.contains(s.ask("track", "{\"shape\":\"banana\"}"), "There are oval")
     assert std.text.contains(s.ask("track", "{\"path\":\"S100 Q12\"}"), "isn't a piece of a path")
     assert s.g.track.shown
+}
+
+test "rivals wait on the grid, race whoever sits down, and the first over the line wins" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let said = s.ask("track", "{\"race\":true,\"laps\":1,\"rivals\":3}")
+    assert std.text.contains(said, "3 rivals and 1 lap:") && std.text.contains(said, "sit in it now")
+    let .Some(kart) = s.g.find_thing("kart") else { assert false; return }
+    let id = s.g.yard.things[kart].id
+    s.run(3.0)
+    assert s.g.contest.stage == .Count && s.g.contest.racers.len() == 4
+    let .Some(first) = s.g.find_thing("rival 1") else { assert false; return }
+    let from = s.g.yard.things[first].pos
+    // Theirs is last on the grid, and nobody jumps the start, whatever they press.
+    let .Some(me) = s.g.contest.racer(id) else { assert false; return }
+    assert s.g.contest.place(me) == 4
+    let line = s.g.yard.things[kart].pos
+    s.f.desktop.keys = bxr.abi.KEY_SPACE
+    s.run(0.5)
+    s.f.desktop.keys = 0
+    assert s.g.yard.things[kart].pos.distance(line) < 0.1 && s.g.yard.things[first].pos.distance(from) < 0.1
+    // A driver without hands takes their place too.
+    s.g.yard.things[kart].plan.pilot = .Race
+    s.g.yard.things[kart].eager = 1.2
+    // Its seat stays taken, but nobody holds the wheel.
+    s.g.yard.things[kart].ridden = false
+    let gone: f32 = 0.0
+    let low: f32 = 1.0
+    while gone < 80.0 && s.g.contest.stage != .Over {
+        s.roll(0.5)
+        gone += 0.5
+        for t in s.g.yard.things { low = std.f32.min(low, t.rot.mul_vec3(math.Vec3.Y).y) }
+    }
+    assert s.g.contest.stage == .Over
+    let .Some(k) = s.g.contest.racer(id) else { assert false; return }
+    dbg("came in ${s.g.contest.place(k)} after ${lap_time(s.g.contest.racers[k].done)}, tilt ${metre(low)}")
+    assert s.g.contest.racers[k].done > 15.0
+    // Nobody was left behind on the way.
+    for r in s.g.contest.racers { assert r.gone > s.g.track.road.length * 0.6 }
+    // Once more, on the same track.
+    let best = s.g.track.road.length
+    assert std.text.contains(s.ask("track", "{\"race\":true}"), "starts again")
+    assert s.g.track.road.length == best && s.g.contest.stage == .Grid
+    assert s.g.contest.racers.len() == 4
+    // One undo takes all of it away.
+    let _ = s.ask("world", "{\"remove\":\"all\"}")
+    let _ = s.ask("track", "{\"race\":true}")
+    s.run(1.5)
+    let _ = s.ask("world", "{\"undo\":1}")
+    assert s.g.yard.things.is_empty() && !s.g.track.shown
+    s.run(0.1)
+    assert s.g.contest.stage == .Rest
+}
+
+test "a toy blaster flattens a rival's tyre, and only fires when there is something to race" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let _ = s.ask("build", "{\"from\":\"kart\",\"ride\":true}")
+    s.run(1.5)
+    s.f.desktop.keys = bxr.abi.KEY_SHIFT
+    s.run(0.5)
+    assert s.g.blaster.shots.is_empty() && s.g.blaster.hits == 0
+    s.f.desktop.keys = 0
+    let _ = s.ask("world", "{\"remove\":\"all\"}")
+    let _ = s.ask("track", "{\"race\":true}")
+    let gone: f32 = 0.0
+    while gone < 12.0 && s.g.contest.stage != .Race { s.run(0.1); gone += 0.1 }
+    assert s.g.contest.stage == .Race
+    s.f.desktop.keys = bxr.abi.KEY_SHIFT
+    s.run(1.2)
+    assert s.g.blaster.hits > 0
+    let flat: u64 = 0
+    for i in 0..s.g.yard.things.len() { flat += s.g.yard.flats(i) }
+    assert flat > 0
+    s.f.desktop.keys = 0
+    s.run(6.0)
+    flat = 0
+    for i in 0..s.g.yard.things.len() { flat += s.g.yard.flats(i) }
+    assert flat == 0 && s.g.blaster.shots.is_empty()
 }

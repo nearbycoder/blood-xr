@@ -106,7 +106,7 @@ pub fn Yard.remake(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan, sourc
     let live = y.things[i].stage == .Live && !y.things[i].bodies.is_empty()
     let t = Thing {
         id: y.things[i].id, name: plan.name.clone(), source: source.clone(), plan: move plan, pos: y.things[i].pos, rot: y.things[i].rot
-        ridden: y.things[i].ridden, controls: y.things[i].controls, engine: y.things[i].engine, age: y.things[i].age
+        ridden: y.things[i].ridden, controls: y.things[i].controls, engine: y.things[i].engine, age: y.things[i].age, hold: y.things[i].hold, eager: y.things[i].eager
     }
     if live {
         t.start = y.phys.velocity(y.things[i].bodies[0])
@@ -252,6 +252,82 @@ pub fn Yard.aim(y: Yard, w: bxr.World, from: math.Vec3, dir: math.Vec3, reach: f
     .Some((i, part, hit.distance))
 }
 
+/// What something thrown or fired meets.
+@derive(Copy)
+pub struct Strike {
+    pub at: math.Vec3
+    pub distance: f32
+    pub body: Option<bxr.phys.BodyId> = .None
+    /// Where in `things` it is.
+    pub thing: Option<u64> = .None
+    pub wheel: bool = false
+}
+
+/// The first thing along a line, wheels too, which have no bodies for a ray to meet. It goes through `own`.
+pub fn Yard.strike(y: Yard, from: math.Vec3, dir: math.Vec3, reach: f32, own: Option<u32> = .None) -> Option<Strike> {
+    let at = from
+    let gone: f32 = 0.0
+    let best: Option<Strike> = .None
+    for _ in 0..8u64 {
+        let .Some(hit) = y.phys.raycast(at, dir, reach - gone) else { break }
+        let whose = y.of_body(hit.body)
+        gone += hit.distance
+        let mine = false
+        if whose is .Some(i) { mine = own == .Some(y.things[i].id) }
+        if !mine { best = .Some(Strike { at: hit.point, distance: gone, body: .Some(hit.body), thing: whose }); break }
+        gone += 0.02
+        at = hit.point.add(dir.scale(0.02))
+    }
+    let far = if best is .Some(b) { b.distance } else { reach }
+    for i in 0..y.things.len() {
+        if y.things[i].rims.is_empty() || own == .Some(y.things[i].id) { continue }
+        let to = y.things[i].pos.sub(from)
+        let along = to.dot(dir)
+        let room = y.things[i].reach + y.things[i].middle.length() + 0.5
+        if along < -room || along > far + room || to.length_sq() - along * along > room * room { continue }
+        for k in 0..y.things[i].rims.len() {
+            let r = y.things[i].rims[k]
+            if r.role != .Wheel { continue }
+            let hub = y.hub(i, k).sub(from)
+            let near = hub.dot(dir)
+            let off = hub.length_sq() - near * near
+            if off > r.radius * r.radius { continue }
+            let d = std.f32.max(near - std.f32.sqrt(r.radius * r.radius - off), 0.0)
+            if near > 0.0 && d < far { far = d; best = .Some(Strike { at: from.add(dir.scale(d)), distance: d, body: .Some(y.things[i].bodies[r.body.to_u64()]), thing: .Some(i), wheel: true }) }
+        }
+    }
+    best
+}
+
+priv fn Yard.hub(y: Yard, i: u64, k: u64) -> math.Vec3 {
+    let (pos, rot) = y.phys.pose(y.things[i].bodies[y.things[i].rims[k].body.to_u64()])
+    pos.add(rot.mul_vec3(y.things[i].rim_place(k)))
+}
+
+/// Lets the air out of the tyre nearest to a point, for so many seconds. False if it has none near.
+pub fn Yard.flatten(mut y: Yard, i: u64, at: math.Vec3, seconds: f32) -> bool {
+    let best: Option<u64> = .None
+    let least: f32 = 1.5
+    for k in 0..y.things[i].rims.len() {
+        if y.things[i].rims[k].role != .Wheel || y.things[i].rims[k].flat > 0.0 { continue }
+        let d = y.hub(i, k).distance(at)
+        if d < least { least = d; best = .Some(k) }
+    }
+    let .Some(k) = best else { return false }
+    y.things[i].rims[k].flat = seconds
+    // It lurches to the side that gave way.
+    let hub = y.hub(i, k)
+    y.phys.impulse_at(y.things[i].bodies[0], y.things[i].rot.mul_vec3(math.Vec3.new(-y.things[i].rims[k].side * 0.5, 0.35, 0.0)).scale(y.things[i].mass), hub)
+    true
+}
+
+/// How many of its tyres are flat.
+pub fn Yard.flats(y: Yard, i: u64) -> u64 {
+    let n: u64 = 0
+    for r in y.things[i].rims { if r.flat > 0.0 { n += 1 } }
+    n
+}
+
 /// Whose piece an entity is.
 pub fn Yard.owner(y: Yard, e: bxr.Entity) -> Option<(u64, u64)> {
     for i in 0..y.things.len() {
@@ -284,7 +360,8 @@ pub fn Yard.step(mut y: Yard, mut w: bxr.World, dt: f32, who: Person) {
         // It drives whoever sits in it too, until they take the wheel.
         let c = y.things[i].controls
         let idle = c.left.length() + c.right.length() + c.triggers.length() + c.brake < 0.1
-        if y.things[i].plan.pilot == .Race && (!y.things[i].ridden || idle) { y.race(i, dt) }
+        if y.things[i].hold { y.things[i].controls = Controls { brake: 1.0 } }
+        else if y.things[i].plan.pilot == .Race && (!y.things[i].ridden || idle) { y.race(i, dt) }
         else if !y.things[i].ridden && y.things[i].plan.pilot != .Nobody { y.things[i].pilot_controls(who.head, y.clock) }
         y.sense(i, who)
         y.things[i].read_controls(dt)

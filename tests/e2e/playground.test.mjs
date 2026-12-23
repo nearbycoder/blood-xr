@@ -144,3 +144,42 @@ test('on a phone the page has pedals, and one press puts someone in a car on a t
   assert.ok(Math.hypot(b[0] - a[0], b[2] - a[2]) > 12, `the pedal moved it from ${a} to ${b}`);
   assert.deepEqual(errors, []);
 });
+
+test('one press starts a race of karts, and a click fires at the rivals', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  await page.getByRole('button', { name: 'Race', exact: true }).click();
+  await page.waitForTimeout(1500);
+  assert.match(await ask(page, 'things', {}), /a race of 6 over 3 laps (waits on the grid|counts down), they are 6th/);
+  await page.waitForFunction(() => /is on/.test(JSON.parse(window.app.x.command(JSON.stringify({ op: 'tool', name: 'things', args: {} }))).result), null, { timeout: 15000 });
+  await page.keyboard.down('ShiftLeft');
+  await page.waitForTimeout(1500);
+  await page.keyboard.up('ShiftLeft');
+  await shot(page, 'race');
+  assert.match(await ask(page, 'things', {}), /the blaster hit \d+ times/);
+  assert.match(await ask(page, 'track', { race: true, laps: 2 }), /starts again.*2 laps/);
+  assert.deepEqual(errors, []);
+});
+
+test('in a headset the right hand holds a toy blaster in a race, and its grip fires', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.evaluate(async () => {
+    headset.stereoEnabled = false;
+    headset.controllers.left.position.set(-0.25, 1.15, -0.35);
+    headset.controllers.right.position.set(0.16, 1.32, -0.45);
+    await app.enter('immersive-vr');
+  });
+  await page.waitForTimeout(500);
+  await ask(page, 'track', { race: true });
+  await page.waitForFunction(() => /is on/.test(JSON.parse(window.app.x.command(JSON.stringify({ op: 'tool', name: 'things', args: {} }))).result), null, { timeout: 15000 });
+  await page.evaluate(() => headset.controllers.right.updateButtonValue('squeeze', 1));
+  await page.waitForTimeout(700);
+  await shot(page, 'blaster');
+  await page.waitForTimeout(800);
+  // The front button of the left hand fires ahead, for when both hands are on the wheel.
+  await page.evaluate(() => { headset.controllers.right.updateButtonValue('squeeze', 0); headset.controllers.left.updateButtonValue('x-button', 1); });
+  await page.waitForTimeout(1000);
+  assert.match(await ask(page, 'things', {}), /the blaster hit \d+ times/);
+  assert.deepEqual(errors, []);
+});
