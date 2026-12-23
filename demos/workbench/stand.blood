@@ -1,0 +1,85 @@
+/// Where the bench stands: in front of someone, on a real table, or wherever they carried it.
+namespace workbench
+
+/// Labels the host gives planes it knows.
+const LABEL_FLOOR: u32 = 1
+const LABEL_WALL: u32 = 2
+const LABEL_TABLE: u32 = 4
+
+/// The board's top is this far above the table it lies on.
+pub const LIE: f32 = BOARD_THICK + 0.002
+/// How much of the table shows in front of the board: room for the strip with the buttons.
+const APRON: f32 = 0.09
+
+@derive(Copy)
+pub struct Spot { pub pos: math.Vec3, pub yaw: f32 }
+
+pub fn Spot.pose(s: Spot) -> bxr.input.Pose { bxr.input.Pose { pos: s.pos, rot: math.Quat.from_rotation_y(s.yaw) } }
+
+/// The turn about +Y that makes the bench's front face along `d`.
+priv fn facing(d: math.Vec3) -> f32 { std.f32.atan2(d.x, d.z) }
+
+/// A comfortable height for someone whose eyes are at `eyes`: just below the elbows, sitting too.
+pub fn working_height(eyes: f32) -> f32 { std.f32.clamp(eyes - 0.66, 0.45, 1.0) }
+
+/// In front of the person, facing them.
+pub fn before(head: bxr.input.Pose) -> Spot {
+    let ahead = math.Quat.from_rotation_y(bxr.input.heading(head)).mul_vec3(math.Vec3.NEG_Z)
+    let at = head.pos.add(ahead.scale(0.74))
+    Spot { pos: math.Vec3.new(at.x, working_height(head.pos.y), at.z), yaw: facing(ahead.neg()) }
+}
+
+pub fn is_level(p: bxr.input.Plane) -> bool { p.pose.rot.mul_vec3(math.Vec3.Y).y > 0.95 }
+
+/// Whether the board can lie on a plane: a table, or something unnamed at a table's height.
+pub fn is_table(p: bxr.input.Plane) -> bool {
+    if !is_level(p) || std.f32.min(p.half.x, p.half.y) < 0.2 { return false }
+    p.label == LABEL_TABLE || (p.label == 0 && p.pose.pos.y > 0.35 && p.pose.pos.y < 1.2)
+}
+
+/// Lays the board on a table: along its edges, facing the side where the person is, and as near to
+/// them as it fits.
+pub fn on_table(p: bxr.input.Plane, head: math.Vec3) -> Spot {
+    let local = p.pose.rot.conjugate().mul_vec3(head.sub(p.pose.pos))
+    // Past which edge is the person? Compared as a share of the table, so a long side stays long.
+    let across = local.x.abs() / p.half.x > local.z.abs() / p.half.y
+    let front = if across { math.Vec3.X.scale(std.f32.signum(local.x)) } else { math.Vec3.Z.scale(std.f32.signum(local.z)) }
+    let side = math.Vec3.new(front.z, 0.0, -front.x)
+    let deep = if across { p.half.x } else { p.half.y }
+    let wide = if across { p.half.y } else { p.half.x }
+    let ahead = std.f32.max(deep - BOARD.y - APRON, 0.0)
+    let room = std.f32.max(wide - BOARD.x, 0.0)
+    let along = std.f32.clamp(local.dot(side), -room, room)
+    let at = p.pose.point(front.scale(ahead).add(side.scale(along)))
+    let world = p.pose.rot.mul_vec3(front)
+    Spot { pos: math.Vec3.new(at.x, at.y + LIE, at.z), yaw: facing(world) }
+}
+
+/// The table the person most likely means: near them, and rather ahead than behind.
+pub fn nearest_table(f: bxr.input.Frame) -> Option<u64> {
+    let ahead = math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul_vec3(math.Vec3.NEG_Z)
+    let best: Option<u64> = .None
+    let least: f32 = 3.5
+    for i in 0..f.plane_count {
+        let p = f.plane(i)
+        if !is_table(p) { continue }
+        let q = p.pose.rot.conjugate().mul_vec3(f.head.pos.sub(p.pose.pos))
+        let near = math.Vec3.new(std.f32.clamp(q.x, -p.half.x, p.half.x), 0.0, std.f32.clamp(q.z, -p.half.y, p.half.y))
+        let way = p.pose.point(near).sub(f.head.pos)
+        way.y = 0.0
+        let cost = way.length() + (if way.dot(ahead) < 0.0 { 1.5 } else { 0.0 })
+        if cost < least { least = cost; best = .Some(i) }
+    }
+    best
+}
+
+/// A level plane just under the board, where someone has let go of it.
+pub fn plane_under(f: bxr.input.Frame, pos: math.Vec3) -> Option<u64> {
+    for i in 0..f.plane_count {
+        let p = f.plane(i)
+        if !is_level(p) || p.label == LABEL_FLOOR { continue }
+        let q = p.pose.rot.conjugate().mul_vec3(pos.sub(p.pose.pos))
+        if q.x.abs() < p.half.x && q.z.abs() < p.half.y && q.y > -0.1 && q.y < 0.14 { return .Some(i) }
+    }
+    .None
+}

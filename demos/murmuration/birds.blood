@@ -1,0 +1,369 @@
+/// What a starling looks like, near and far, and the falcon. Wings beat by stretching the bird's
+/// height from one side of its back to the other, so a beat costs one number and no extra vertices.
+namespace murmuration
+
+/// Birds nearer than this get a body with volume.
+const CLOSE: f32 = 11.0
+/// Most of those at once.
+pub const CLOSE_BIRDS: u64 = 256
+/// Beats a second. A real starling manages about twelve; this reads better at 72 frames a second.
+const BEAT: f32 = 8.5
+
+/// How birds are lit. Linear colours, 0 to 1.
+@derive(Copy)
+pub struct Plumage {
+    /// Against the light.
+    pub dark: math.Vec3
+    /// Added as a bird rolls to face the sun.
+    pub warm: math.Vec3
+    /// What distance turns them into, and how many metres that takes.
+    pub haze: math.Vec3
+    pub fade: f32
+}
+
+/// How the sky in which the flock flies maps to where you are: one to one outdoors, and shrunk to fit
+/// a real room.
+@derive(Copy)
+pub struct Stage {
+    pub scale: f32 = 1.0
+    pub sky: math.Vec3 = math.Vec3.ZERO
+    pub room: math.Vec3 = math.Vec3.ZERO
+    /// Size of a bird against the distances it flies.
+    pub bird: f32 = 1.0
+}
+
+pub fn Stage.to_room(s: Stage, p: math.Vec3) -> math.Vec3 { s.room.add(p.sub(s.sky).scale(s.scale)) }
+pub fn Stage.to_sky(s: Stage, p: math.Vec3) -> math.Vec3 { s.sky.add(p.sub(s.room).scale(1.0 / s.scale)) }
+
+pub struct Birds {
+    pub far: bxr.Batch
+    pub bodies: bxr.Batch
+    pub wings: bxr.Batch
+    pub far_triangles: u64
+    pub body_triangles: u64
+    pub wing_triangles: u64
+    gloss: bxr.MaterialId
+    /// Birds drawn in full this frame.
+    pub close: u64 = 0
+    priv near: Vec<u32>
+    /// How near a bird must be, which shrinks when a crowd comes close.
+    priv within: f32 = CLOSE
+    priv phase: Vec<f32>
+    priv rate: Vec<f32>
+    priv whim: Vec<f32>
+    priv clock: f32 = 0.0
+}
+
+pub fn Birds.new(mut w: bxr.World) -> Birds {
+    let far = distant()
+    let body = torso()
+    let wing = wings(1.0)
+    let far_triangles = far.triangle_count()
+    let body_triangles = body.triangle_count()
+    let wing_triangles = wing.triangle_count()
+    let paint = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED })
+    // A starling's gloss: nearly black, with the sky sliding over it.
+    let gloss = w.material(feather(false))
+    let r = bxr.anim.Rng.new(11)
+    let phase: Vec<f32> = []
+    let rate: Vec<f32> = []
+    let whim: Vec<f32> = []
+    for _ in 0..FULL {
+        phase.push(r.unit())
+        rate.push(BEAT * r.range(0.85, 1.15))
+        whim.push(r.unit())
+    }
+    let mesh = w.mesh(move far)
+    let torso = w.mesh(move body)
+    let feathers = w.mesh(move wing)
+    Birds {
+        far: w.spawn_batch(mesh, paint, FULL)
+        bodies: w.spawn_batch(torso, gloss, CLOSE_BIRDS)
+        wings: w.spawn_batch(feathers, gloss, CLOSE_BIRDS)
+        far_triangles, body_triangles, wing_triangles, gloss
+        near: Vec.filled(CLOSE_BIRDS + 4, 0)
+        phase, rate, whim
+    }
+}
+
+priv fn feather(light: bool) -> bxr.Material {
+    bxr.Material {
+        flags: bxr.abi.MATF_TWO_SIDED, roughness: 0.42, metallic: 0.25
+        color: if light { math.Vec3.new(0.62, 0.50, 0.42) } else { math.Vec3.new(0.055, 0.047, 0.062) }
+    }
+}
+
+/// Clear lenses can't show a dark bird, so there they are pale.
+pub fn Birds.dress(b: Birds, mut w: bxr.World, light: bool) { w.update_material(b.gloss, feather(light)) }
+
+/// A sine of `turns`, near enough for a wing. Good for 0 and up.
+@inline(always)
+priv fn wave(turns: simd<f32, 4>) -> simd<f32, 4> {
+    let t = turns - turns.to_i32().to_f32() - std.simd.f32x4.splat(0.5)
+    t * (std.simd.f32x4.splat(16.0) * t.abs() - std.simd.f32x4.splat(8.0))
+}
+
+@inline(always)
+priv fn lesser(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a < b, a, b) }
+
+@inline(always)
+priv fn greater(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(a > b, a, b) }
+
+/// Puts the flock in the world. `eye` is where it is seen from, in the flock's own sky.
+pub fn Birds.draw(
+    mut b: Birds, mut w: bxr.World, f: bxr.anim.Flock, stage: Stage, look: Plumage, sun: math.Vec3,
+    eye: math.Vec3, dt: f32,
+) {
+    let n = f.count()
+    w.show_first(b.far, n)
+    b.clock = std.f32.rem_euclid(b.clock + dt, 1000.0)
+    place(mut w.positions(b.far), f.positions(), stage)
+    let turned = w.rotations(b.far)
+    let facings = f.facings()
+    for i in 0..n { turned[i] = facings[i] }
+    let close = b.beat(mut w.scales(b.far), f, eye, stage.scale * stage.bird, dt)
+    tint(mut w.colors(b.far), f, look, sun, eye)
+    b.detail(mut w, f, stage, close)
+}
+
+@overflow(wrap)
+priv fn place(mut out: [math.Vec3], from: [math.Vec3], stage: Stage) {
+    if stage.scale == 1.0 {
+        for i in 0..from.len() { out[i] = from[i] }
+        return
+    }
+    let shift = stage.room.sub(stage.sky.scale(stage.scale))
+    for i in 0..from.len() { out[i] = from[i].scale(stage.scale).add(shift) }
+}
+
+/// Beats every wing and lists the birds close enough to deserve a body. Those are squashed to nothing
+/// here, because `detail` draws them. Returns how many there are.
+@overflow(wrap)
+priv fn Birds.beat(mut b: Birds, mut out: [math.Vec3], f: bxr.anim.Flock, eye: math.Vec3, size: f32, dt: f32) -> u64 {
+    let pos = f.positions()
+    let rot = f.facings()
+    let one = std.simd.f32x4.splat(1.0)
+    let zero = std.simd.f32x4.splat(0.0)
+    let step = std.simd.f32x4.splat(dt)
+    let slow = std.simd.f32x4.splat(b.clock * 0.37)
+    let ex = std.simd.f32x4.splat(eye.x)
+    let ey = std.simd.f32x4.splat(eye.y)
+    let ez = std.simd.f32x4.splat(eye.z)
+    let limit = std.simd.f32x4.splat(b.within * b.within)
+    let big = std.simd.f32x4.splat(size)
+    let found: u64 = 0
+    let missed: u64 = 0
+    let i: u64 = 0
+    while i < pos.len() {
+        let phase = std.simd.f32x4.load_slice(b.phase, i) + std.simd.f32x4.load_slice(b.rate, i) * step
+        phase = phase - phase.to_i32().to_f32()
+        phase.store_slice(mut b.phase, i)
+        // Starlings beat in bursts and glide between. Climbing needs more of it and a dive none.
+        let q0 = rot[i]
+        let q1 = rot[i + 1]
+        let q2 = rot[i + 2]
+        let q3 = rot[i + 3]
+        let x = std.simd.f32x4.from_array([q0.x, q1.x, q2.x, q3.x])
+        let y = std.simd.f32x4.from_array([q0.y, q1.y, q2.y, q3.y])
+        let z = std.simd.f32x4.from_array([q0.z, q1.z, q2.z, q3.z])
+        let u = std.simd.f32x4.from_array([q0.w, q1.w, q2.w, q3.w])
+        let climb = (u * x - y * z) * std.simd.f32x4.splat(5.0)
+        let burst = wave(std.simd.f32x4.load_slice(b.whim, i) + slow) * std.simd.f32x4.splat(3.0) + std.simd.f32x4.splat(1.3)
+        let effort = lesser(greater(burst + climb, zero), one)
+        let flap = std.simd.f32x4.splat(0.24) + effort * (wave(phase) * std.simd.f32x4.splat(0.92) - std.simd.f32x4.splat(0.08))
+        let span = one - flap * flap * std.simd.f32x4.splat(0.26)
+
+        let p0 = pos[i]
+        let p1 = pos[i + 1]
+        let p2 = pos[i + 2]
+        let p3 = pos[i + 3]
+        let dx = std.simd.f32x4.from_array([p0.x, p1.x, p2.x, p3.x]) - ex
+        let dy = std.simd.f32x4.from_array([p0.y, p1.y, p2.y, p3.y]) - ey
+        let dz = std.simd.f32x4.from_array([p0.z, p1.z, p2.z, p3.z]) - ez
+        let near = dx * dx + dy * dy + dz * dz < limit
+        let sx = (span * big).to_array()
+        let sy = (flap * big).to_array()
+        for k in 0..4u64 { out[i + k] = math.Vec3 { x: sx[k], y: sy[k], z: size } }
+        let bits = near.bitmask()
+        if bits != 0 {
+            for k in 0..4u64 {
+                if (bits >> k.to_u32() & 1) == 0 { continue }
+                if found == CLOSE_BIRDS { missed += 1; continue }
+                b.near[found] = (i + k).to_u32()
+                found += 1
+            }
+        }
+        i += 4
+    }
+    // Too many this time means a smaller circle next time, so that the nearest win.
+    b.within = if missed > 0 { std.f32.max(b.within * 0.96, 2.0) } else { std.f32.min(b.within + dt * 2.0, CLOSE) }
+    b.close = found
+    found
+}
+
+/// Colours birds by how they are turned to the sun and how far off they are.
+@overflow(wrap)
+priv fn tint(mut out: [u32], f: bxr.anim.Flock, look: Plumage, sun: math.Vec3, eye: math.Vec3) {
+    let pos = f.positions()
+    let rot = f.facings()
+    let one = std.simd.f32x4.splat(1.0)
+    let two = std.simd.f32x4.splat(2.0)
+    let most = std.simd.f32x4.splat(255.0)
+    let round = std.simd.f32x4.splat(0.5)
+    let ex = std.simd.f32x4.splat(eye.x)
+    let ey = std.simd.f32x4.splat(eye.y)
+    let ez = std.simd.f32x4.splat(eye.z)
+    let lx = std.simd.f32x4.splat(sun.x)
+    let ly = std.simd.f32x4.splat(sun.y)
+    let lz = std.simd.f32x4.splat(sun.z)
+    let fade = std.simd.f32x4.splat(1.0 / look.fade)
+    let i: u64 = 0
+    while i < pos.len() {
+        let q0 = rot[i]
+        let q1 = rot[i + 1]
+        let q2 = rot[i + 2]
+        let q3 = rot[i + 3]
+        let x = std.simd.f32x4.from_array([q0.x, q1.x, q2.x, q3.x])
+        let y = std.simd.f32x4.from_array([q0.y, q1.y, q2.y, q3.y])
+        let z = std.simd.f32x4.from_array([q0.z, q1.z, q2.z, q3.z])
+        let u = std.simd.f32x4.from_array([q0.w, q1.w, q2.w, q3.w])
+        // The bird's back, dotted with the way to the sun.
+        let face = two * (x * y - u * z) * lx + (one - two * (x * x + z * z)) * ly + two * (y * z + u * x) * lz
+        let shine = face * face
+        let p0 = pos[i]
+        let p1 = pos[i + 1]
+        let p2 = pos[i + 2]
+        let p3 = pos[i + 3]
+        let dx = std.simd.f32x4.from_array([p0.x, p1.x, p2.x, p3.x]) - ex
+        let dy = std.simd.f32x4.from_array([p0.y, p1.y, p2.y, p3.y]) - ey
+        let dz = std.simd.f32x4.from_array([p0.z, p1.z, p2.z, p3.z]) - ez
+        let away = lesser((dx * dx + dy * dy + dz * dz).sqrt() * fade, std.simd.f32x4.splat(0.8))
+        let here = one - away
+        let r = lesser((std.simd.f32x4.splat(look.dark.x) + std.simd.f32x4.splat(look.warm.x) * shine) * here
+            + std.simd.f32x4.splat(look.haze.x) * away, one)
+        let g = lesser((std.simd.f32x4.splat(look.dark.y) + std.simd.f32x4.splat(look.warm.y) * shine) * here
+            + std.simd.f32x4.splat(look.haze.y) * away, one)
+        let c = lesser((std.simd.f32x4.splat(look.dark.z) + std.simd.f32x4.splat(look.warm.z) * shine) * here
+            + std.simd.f32x4.splat(look.haze.z) * away, one)
+        // Three bytes fit a float exactly, so they are packed by adding.
+        let low = (r * most + round).to_i32().to_f32()
+        let mid = (g * most + round).to_i32().to_f32() * std.simd.f32x4.splat(256.0)
+        let high = (c * most + round).to_i32().to_f32() * std.simd.f32x4.splat(65536.0)
+        let packed = (low + mid + high).to_u32().to_array()
+        for k in 0..4u64 { out[i + k] = packed[k] | 0xff00_0000 }
+        i += 4
+    }
+}
+
+/// Draws the nearest birds in full, in place of the simple ones.
+priv fn Birds.detail(mut b: Birds, mut w: bxr.World, f: bxr.anim.Flock, stage: Stage, close: u64) {
+    w.show_first(b.bodies, close)
+    w.show_first(b.wings, close)
+    if close == 0 { return }
+    let pos = f.positions()
+    let rot = f.facings()
+    let far = w.scales(b.far)
+    let flaps: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let k: u64 = 0
+    // Four at a time, because only one batch can be lent out at once.
+    while k < close {
+        let m = std.num.min(close - k, 4)
+        far = w.scales(b.far)
+        for j in 0..m {
+            let i = b.near[k + j].to_u64()
+            flaps[j] = far[i]
+            far[i] = math.Vec3.ZERO
+        }
+        let wing = w.scales(b.wings)
+        for j in 0..m { wing[k + j] = flaps[j] }
+        k += 4
+    }
+    let size = math.Vec3.splat(stage.scale * stage.bird)
+    let s = w.scales(b.bodies)
+    for j in 0..close { s[j] = size }
+    let p = w.positions(b.bodies)
+    for j in 0..close { p[j] = stage.to_room(pos[b.near[j].to_u64()]) }
+    p = w.positions(b.wings)
+    for j in 0..close { p[j] = stage.to_room(pos[b.near[j].to_u64()]) }
+    let q = w.rotations(b.bodies)
+    for j in 0..close { q[j] = rot[b.near[j].to_u64()] }
+    q = w.rotations(b.wings)
+    for j in 0..close { q[j] = rot[b.near[j].to_u64()] }
+}
+
+// ── Meshes. Beak along -Z, back along +Y, one unit of height being a raised wing ───────────────
+
+priv fn dot(mut m: bxr.geo.Mesh, x: f32, y: f32, z: f32) -> u32 {
+    m.vertex(math.Vec3.new(x, y, z), math.Vec3.Y, 0.0, 0.0)
+}
+
+/// Six triangles: a body seen from above, one seen from the side, and two bent wings.
+fn distant() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let beak = dot(mut m, 0.0, 0.0, -0.13)
+    let left = dot(mut m, -0.032, 0.0, 0.12)
+    let right = dot(mut m, 0.032, 0.0, 0.12)
+    m.triangle(beak, left, right)
+    let belly = dot(mut m, 0.0, -0.06, -0.01)
+    let tail = dot(mut m, 0.0, 0.0, 0.12)
+    m.triangle(beak, belly, tail)
+    let front = dot(mut m, 0.0, 0.01, -0.07)
+    let back = dot(mut m, 0.0, 0.01, 0.05)
+    for side in [-1.0f32, 1.0] {
+        let wrist = dot(mut m, side * 0.10, 0.075, -0.075)
+        let tip = dot(mut m, side * 0.235, 0.16, 0.035)
+        m.triangle(front, wrist, back)
+        m.triangle(wrist, tip, back)
+    }
+    m
+}
+
+/// A body turned from a few circles, with a short square tail.
+fn torso() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let sides: u32 = 5
+    let along = [-0.088f32, -0.05, 0.0, 0.055]
+    let round = [0.017f32, 0.027, 0.034, 0.018]
+    let beak = m.vertex(math.Vec3.new(0.0, -0.004, -0.135), math.Vec3.NEG_Z, 0.0, 0.0)
+    let first = m.vertex_count().to_u32()
+    for k in 0..4u64 {
+        for i in 0..sides {
+            let a = i.to_f32() * std.f32.TAU / sides.to_f32()
+            let out = math.Vec3.new(std.f32.sin(a), std.f32.cos(a), 0.0)
+            let _ = m.vertex(math.Vec3.new(out.x * round[k], out.y * round[k] * 0.9, along[k]), out, 0.0, 0.0)
+        }
+    }
+    for i in 0..sides { m.triangle(beak, first + i, first + (i + 1) % sides) }
+    for k in 0..3u32 {
+        for i in 0..sides {
+            let a = first + k * sides + i
+            let b = first + k * sides + (i + 1) % sides
+            m.triangle(a, a + sides, b + sides)
+            m.triangle(a, b + sides, b)
+        }
+    }
+    let root = dot(mut m, 0.0, 0.008, 0.045)
+    let left = dot(mut m, -0.032, 0.0, 0.125)
+    let right = dot(mut m, 0.032, 0.0, 0.125)
+    m.triangle(root, left, right)
+    m
+}
+
+/// Two wings in the shape a starling is known by: broad at the root and sharp at the tip. `reach`
+/// stretches them.
+fn wings(reach: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in [-1.0f32, 1.0] {
+        let front = dot(mut m, side * 0.012, 0.008, -0.065)
+        let back = dot(mut m, side * 0.012, 0.004, 0.05)
+        let wrist = dot(mut m, side * 0.10 * reach, 0.075, -0.08)
+        let elbow = dot(mut m, side * 0.095 * reach, 0.065, 0.038)
+        let hand = dot(mut m, side * 0.17 * reach, 0.12, -0.03)
+        let tip = dot(mut m, side * 0.24 * reach, 0.165, 0.04)
+        m.triangle(front, wrist, elbow)
+        m.triangle(front, elbow, back)
+        m.triangle(wrist, hand, elbow)
+        m.triangle(hand, tip, elbow)
+    }
+    m
+}
