@@ -139,6 +139,7 @@ export const MATF_BLEND = 1;
 export const MATF_ADDITIVE = 2;
 export const MATF_TWO_SIDED = 4;
 export const MATF_NO_DEPTH_WRITE = 8;
+export const MATF_TUBE = 16;
 export const ENV_WORDS = 32;
 export const ENV_SUN_DIR = 0;
 export const ENV_EXPOSURE = 3;
