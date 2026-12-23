@@ -1,0 +1,79 @@
+// Runs inside a page, in a world of its own that the page's scripts can't see or change. It only
+// reads. What it returns was written by strangers and is treated so by whoever gets it.
+
+/** What is at a point of the page: a picture, a model, text to type in, a link, or nothing much. */
+export function look(x, y) {
+  const all = (root) => {
+    const found = [];
+    for (const el of root.elementsFromPoint(x, y)) {
+      if (el.shadowRoot && el.shadowRoot !== root) found.push(...all(el.shadowRoot));
+      if (!found.includes(el)) found.push(el);
+    }
+    return found;
+  };
+  const web = (url) => { try { const u = new URL(url, document.baseURI); return /^(https?|data|blob):$/.test(u.protocol) ? u.href : null; } catch { return null; } };
+  const short = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const box = (el) => {
+    const r = el.getBoundingClientRect();
+    const left = Math.max(r.left, 0), top = Math.max(r.top, 0), right = Math.min(r.right, innerWidth), bottom = Math.min(r.bottom, innerHeight);
+    return { x: left, y: top, w: right - left, h: bottom - top };
+  };
+  // Each entry of a srcset with how wide it is, or how dense.
+  const widest = (set) => [...String(set ?? '').matchAll(/(\S+?)(?:\s+([\d.]+)([wx]))?\s*(?:,\s|,$|$)/g)]
+    .map(([, url, n, unit]) => ({ url, size: Number(n ?? 1) * (unit === 'w' ? 1 : 1000) })).sort((a, b) => b.size - a.size).map((s) => s.url);
+  // Search pages show small copies and name the original beside them.
+  const originals = (el) => {
+    const out = [];
+    for (let at = el, up = 0; at && up < 6; at = at.parentElement ?? at.getRootNode().host, up++) {
+      for (const name of ['data-original', 'data-full-url', 'data-zoom-image', 'data-src-large']) if (at.hasAttribute?.(name)) out.push(at.getAttribute(name));
+      const m = at.getAttribute?.('m');
+      if (m?.startsWith('{')) try { out.push(JSON.parse(m).murl); } catch { /* not that kind of m */ }
+      if (at.localName !== 'a' || !at.href) continue;
+      try {
+        const link = new URL(at.href);
+        for (const name of ['imgurl', 'mediaurl', 'iurl']) if (link.searchParams.get(name)) out.push(link.searchParams.get(name));
+        if (/\.(png|jpe?g|webp|avif|gif)$/i.test(link.pathname)) out.push(link.href);
+      } catch { /* not an address */ }
+      break;
+    }
+    return out;
+  };
+  const answer = (kind, el, sources, more = {}) => ({
+    kind, rect: box(el), label: short(el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || el.closest?.('figure')?.querySelector('figcaption')?.textContent),
+    sources: [...new Set(sources.filter(Boolean).map(web).filter(Boolean))].slice(0, 6), ...more,
+  });
+  const here = all(document);
+  for (const el of here) {
+    if (el.localName === 'model-viewer' && el.getAttribute('src')) return answer('model', el, [el.getAttribute('src')]);
+    const a = el.closest?.('a[href]');
+    if (a && /\.glb$/i.test((() => { try { return new URL(a.href).pathname; } catch { return ''; } })())) return answer('model', a, [a.href]);
+  }
+  // A picture may have a clear sheet or a caption over it, so look below what is on top.
+  for (const el of here.slice(0, 12)) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) continue;
+    if (el.localName === 'img' && (el.currentSrc || el.src)) {
+      const sets = [el.srcset, ...(el.parentElement?.localName === 'picture' ? [...el.parentElement.querySelectorAll('source')].map((s) => s.srcset) : [])];
+      return answer('picture', el, [...originals(el), ...sets.flatMap(widest).slice(0, 2), el.currentSrc, el.src], { shown: [el.naturalWidth, el.naturalHeight] });
+    }
+    if (el.localName === 'canvas' || el.localName === 'video') return answer('picture', el, []);
+    if (el.localName === 'svg' || (el.ownerSVGElement && el.ownerSVGElement.getBoundingClientRect().width >= 40)) return answer('picture', el.ownerSVGElement ?? el, []);
+    const back = getComputedStyle(el).backgroundImage.match(/url\("([^"]+)"\)/);
+    if (back && r.width < innerWidth * 0.98) return answer('picture', el, [...originals(el), back[1]]);
+  }
+  const top = here[0];
+  const field = here.find((el) => el.matches?.('input:not([type=button],[type=submit],[type=checkbox],[type=radio],[type=range]),textarea,[contenteditable=""],[contenteditable=true]'));
+  if (field) return answer('field', field, []);
+  const link = top?.closest?.('a[href],button,[role=button],input,select,summary,label');
+  if (link) return answer('link', link, [], { label: short(link.innerText || link.getAttribute('aria-label') || link.value) });
+  return { kind: 'page', rect: null, label: '', sources: [] };
+}
+
+/** What it is called, and whether what has the keyboard takes text, so that one can be shown. */
+export function state() {
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  try { while (el?.localName === 'iframe' && el.contentDocument?.activeElement) el = el.contentDocument.activeElement; } catch { /* another site's frame */ }
+  const typing = !!el && (el.isContentEditable || el.localName === 'textarea' || (el.localName === 'input' && !/^(button|submit|checkbox|radio|range|color|file|image|reset)$/.test(el.type)));
+  return { title: document.title.slice(0, 200), typing };
+}
