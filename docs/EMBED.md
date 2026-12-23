@@ -31,7 +31,7 @@ Someone who asks their system for less motion always gets a Start button.
 | | |
 |---|---|
 | `start()`, `stop()` | Run it; end it and free its context. Both return promises. |
-| `enter('vr')` | Same as the button. Call it from a click. |
+| `enter('vr')` | Same as the button. Call it from a click. While it is still loading, people wait in the headset. |
 | `app` | The running app from `host/run.js`, or `null`. |
 | `state` | `idle`, `loading`, `running` or `failed`. |
 

@@ -46,7 +46,8 @@ export class Early {
     const names = this.#names();
     for (const name of [...new Set([MENU, ...names.filter((n) => n === HALL), ...names])]) {
       if (turn !== this.#turn) return;
-      try { await this.#builder.early(name); } catch { /* Whoever goes there is told. */ }
+      // One that had to give way gets another chance.
+      try { for (let i = 0; i < 3 && turn === this.#turn && await this.#builder.early(name); i++); } catch { /* Whoever goes there is told. */ }
     }
   }
 

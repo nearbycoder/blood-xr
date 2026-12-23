@@ -84,15 +84,26 @@ test('somebody who asks for what is being compiled ahead waits for that, unless 
   builder.changed('one');
   ahead = builder.early('one');
   await until(() => built().length === 2);
-  // Another isn't kept waiting by it.
+  // Another isn't kept waiting by it, and never runs beside it.
   await builder.current('two');
+  assert.equal(await ahead, true, 'it gave way');
   assert.equal(builder.ready('one'), false);
+  ahead = builder.early('one');
+  await until(() => built().length === 4);
   const asked = builder.current('one');
   builder.changed('one');
   assert.ok(await asked);
   await ahead;
   assert.equal(builder.ready('one'), true);
-  assert.deepEqual(built(), ['one', 'one', 'two', 'one']);
+  assert.deepEqual(built(), ['one', 'one', 'two', 'one', 'one']);
+});
+
+test('a compiler that somebody else took the source from is run again', async () => {
+  const builder = fresh();
+  const file = join(root, 'bin/blood'), was = readFileSync(file, 'utf8');
+  writeFileSync(file, was.replace('for last', '[ "$(wc -l < built)" -lt 3 ] && echo "error: source was superseded by a newer owner (pid 1, build)" && exit 2\nfor last'));
+  try { assert.ok(await builder.current('one')); } finally { writeFileSync(file, was); }
+  assert.deepEqual(built(), ['one', 'one', 'one']);
 });
 
 /** What `send` answers to a request with those headers. */

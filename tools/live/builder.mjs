@@ -1,5 +1,6 @@
-// Compiles experiences, one at a time, and notices when their source changes. Another may be compiled
-// beside that, ahead of anybody asking for it; see early.mjs.
+// Compiles experiences, one at a time, and notices when their source changes. While nobody waits for one, it
+// may compile another ahead of that; see early.mjs. Never two at once: `blood` gives the source to whichever
+// began last, and the other fails.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, utimesSync, watch } from 'node:fs';
@@ -9,6 +10,9 @@ import { folderOf, readable, toolEnv } from '../build.mjs';
 import { newest } from './early.mjs';
 
 const TIMEOUT = 180_000;
+/** What `blood` says when somebody else began to compile the same source, such as an agent in a terminal. */
+const TAKEN = /superseded by a newer owner/;
+const TRIES = 4;
 
 /** Names a build by its code alone: the debug names hold a temporary file's name, new every time. */
 export function codeId(wasm) {
@@ -33,7 +37,7 @@ export class Builder {
   #stale = new Set();
   /** What is being compiled, by name: its result. */
   #making = new Map();
-  /** The one that is compiled ahead: `{ name, stop }`. */
+  /** The one that is compiled ahead: `{ name, stop, over }`. */
   #early = null;
   /** The last good build of each experience: { id, bytes }. */
   good = new Map();
@@ -48,7 +52,12 @@ export class Builder {
   build(name) {
     const waiting = this.#waiting.get(name);
     if (waiting) return waiting;
-    const run = this.#queue.then(() => { this.#waiting.delete(name); return this.#compile(name); });
+    const run = this.#queue.then(async () => {
+      this.#early?.stop();
+      await this.#early?.over;
+      this.#waiting.delete(name);
+      return this.#compile(name);
+    });
     this.#waiting.set(name, run);
     this.#queue = run.catch(() => {});
     return run;
@@ -72,15 +81,19 @@ export class Builder {
     if (this.#early && (!name || name === this.#early.name)) this.#early.stop();
   }
 
-  /** Compiles one that nobody waits for yet, out of the way of everything else this computer does. */
+  /**
+   * Compiles one that nobody waits for yet, out of the way of everything else this computer does. True if it had
+   * to give way.
+   */
   async early(name) {
-    if (this.ready(name) || this.#early || this.#fromDisk(name)) return;
+    if (this.ready(name) || this.#early || this.#fromDisk(name)) return false;
     // What runs is compiled first, and most likely this too.
-    await this.#queue;
-    if (this.ready(name) || this.#early) return;
+    for (let queue = null; queue !== this.#queue;) await (queue = this.#queue);
+    if (this.ready(name) || this.#early) return false;
     const stopping = new AbortController();
-    this.#early = { name, stop: () => stopping.abort() };
-    try { await this.#compile(name, stopping.signal); } finally { this.#early = null; }
+    const over = this.#compile(name, stopping.signal);
+    this.#early = { name, stop: () => stopping.abort(), over: over.catch(() => {}) };
+    try { return Boolean((await over).stopped); } finally { this.#early = null; }
   }
 
   stop() { this.#early?.stop(); }
@@ -110,18 +123,18 @@ export class Builder {
     this.#stale.delete(name);
     // --symbols keeps function names, so a trap names the function it happened in.
     const args = ['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', '-o', file];
-    const { code, text } = await new Promise((done) => {
-      let text = '';
-      const [command, ...rest] = stopping && process.platform !== 'win32' ? ['nice', '-n', '15', 'blood', ...args] : ['blood', ...args];
-      const child = spawn(command, rest, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT, signal: stopping });
-      const add = (d) => { if (text.length < 64_000) text += d; };
-      child.stdout.on('data', add);
-      child.stderr.on('data', add);
-      child.on('error', (e) => done({ code: -1, text: e.code === 'ENOENT' ? 'The `blood` compiler was not found. Install it, or add it to PATH.' : e.message }));
-      child.on('close', (code) => done({ code, text }));
-    });
+    let code, text;
+    for (let i = 0; i < (stopping ? 1 : TRIES); i++) {
+      ({ code, text } = await this.#blood(args, stopping));
+      if (code === 0 || !TAKEN.test(text)) break;
+    }
     const ms = Math.round(performance.now() - started);
-    if (stopping?.aborted) return { ok: false, stopped: true, ms, diagnostics: 'The source was changed meanwhile.' };
+    const stopped = stopping && (stopping.aborted || TAKEN.test(text));
+    // The build there is, if any, is still of what the source was before.
+    if (stopped) {
+      this.#stale.add(name);
+      return { ok: false, stopped: true, ms, diagnostics: 'Something else had to be compiled first.' };
+    }
     if (code !== 0) return { ok: false, ms, diagnostics: readable(stripVTControlCharacters(text)) || `blood exited with ${code}` };
     // Saved while it compiled counts as saved afterwards.
     utimesSync(file, begun, begun);
@@ -130,6 +143,25 @@ export class Builder {
     const id = codeId(bytes);
     this.good.set(name, { id, bytes });
     return { ok: true, id, ms, bytes: bytes.length };
+  }
+
+  /** Runs the compiler to its end, or until `stopping`: `{ code, text }`. */
+  #blood(args, stopping) {
+    return new Promise((done) => {
+      let text = '';
+      const quiet = stopping && process.platform !== 'win32';
+      const [command, ...rest] = quiet ? ['nice', '-n', '15', 'blood', ...args] : ['blood', ...args];
+      // The quiet one is a group of its own, so that the linker it started stops with it.
+      const child = spawn(command, rest, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT, detached: Boolean(quiet) });
+      const stop = () => { try { if (quiet) process.kill(-child.pid, 'SIGTERM'); else child.kill(); } catch { /* It has ended. */ } };
+      if (stopping?.aborted) stop();
+      stopping?.addEventListener('abort', stop, { once: true });
+      const add = (d) => { if (text.length < 64_000) text += d; };
+      child.stdout.on('data', add);
+      child.stderr.on('data', add);
+      child.on('error', (e) => done({ code: -1, text: e.code === 'ENOENT' ? 'The `blood` compiler was not found. Install it, or add it to PATH.' : e.message }));
+      child.on('close', (code) => { stopping?.removeEventListener('abort', stop); done({ code, text }); });
+    });
   }
 
   /** Calls `changed(folder, path)` for each source or asset file saved in `folder`. Returns a stop function. */
