@@ -1,6 +1,7 @@
 // Claude Code through `claude -p`, with JSON messages in and out. One process a turn: it ends with
 // the answer, so nothing it left in the background can begin another turn on its own. The next one
-// resumes the same conversation by its id.
+// resumes the same conversation by its id. It is started ahead of time and waits, so that the person
+// doesn't: until it is sent their words it asks nothing of a model.
 import { AgentFault, Child, agentEnv, kindOf } from './process.mjs';
 
 const SERVER = 'mcp__blood-xr__';
@@ -9,16 +10,23 @@ const SERVER = 'mcp__blood-xr__';
 const ASK = ['Bash', 'PowerShell', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch'];
 
 // Leaves out what could start work later or elsewhere: schedules, background agents, other sessions.
+// Asks for the list of models and nothing else: no turn, no tools, and nobody's hooks.
+const LIST = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--tools', '', '--settings', '{"disableAllHooks":true}', '--no-session-persistence'];
+// In case it doesn't answer. These names always mean the newest of their kind.
+const ALWAYS = ['opus', 'fable', 'sonnet', 'haiku'].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1), about: 'The newest one', older: false, efforts: [] }));
+
 const TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch', 'Skill'];
 
 export class ClaudeAgent {
-  #ctx; #child = null; #session = null; #stopped = false; #args;
+  #ctx; #child = null; #session = null; #stopped = false; #args; #models = []; #next = null; #closed = false;
 
   constructor(ctx) { this.#ctx = ctx; }
 
   async open(resume) {
-    const { door, instructions, tools, model, effort } = this.#ctx;
+    const { door, instructions, tools, model, effort, kept } = this.#ctx;
     this.#session = resume ?? null;
+    this.#models = await this.#list();
+    if (kept && model && !this.#models.some((m) => m.id === model)) throw new AgentFault('failed', `It has no model "${model}".`);
     const servers = door.put('claude.json', JSON.stringify({ mcpServers: { 'blood-xr': { type: 'stdio', ...door.command } } }));
     this.#args = [
       '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
@@ -26,19 +34,50 @@ export class ClaudeAgent {
       '--tools', TOOLS.join(','), '--allowed-tools', tools.map((t) => SERVER + t).join(','), '--strict-mcp-config', '--mcp-config', servers,
       '--append-system-prompt', instructions, ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []),
     ];
-    return { session: this.#session, resumed: !!resume };
+    this.#prepare();
+    // Its own default comes first in its list. The first turn says which model it really is.
+    return { session: this.#session, resumed: !!resume, models: this.#models, model: model ?? this.#models[0]?.id ?? '', effort: effort ?? '' };
+  }
+
+  #start() {
+    const { exe, cwd } = this.#ctx;
+    const args = [...this.#args, ...(this.#session ? ['--resume', this.#session] : [])];
+    return new Child(exe, args, { cwd, env: agentEnv({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }) });
+  }
+
+  #prepare() { if (!this.#closed) this.#next = this.#start(); }
+
+  async #list() {
+    const child = new Child(this.#ctx.exe, LIST, { cwd: this.#ctx.cwd, env: agentEnv() });
+    const answer = await new Promise((done) => {
+      const timer = setTimeout(done, 10_000);
+      const end = (v) => { clearTimeout(timer); done(v); };
+      child.on('message', (m) => { if (m.type === 'control_response') end(m.response?.response?.models); });
+      child.on('exit', () => end());
+      child.send({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } });
+    });
+    child.close(0);
+    if (!Array.isArray(answer) || !answer.length) return ALWAYS;
+    const own = answer.find((m) => m.value === 'default')?.resolvedModel;
+    const list = answer.filter((m) => m.value !== 'default').map((m) => ({
+      id: String(m.value), name: String(m.displayName ?? m.value), about: String(m.description ?? ''), older: m.overflow === true, efforts: m.supportedEffortLevels ?? [], full: m.resolvedModel,
+    }));
+    return [...list.filter((m) => m.full === own), ...list.filter((m) => m.full !== own)];
   }
 
   async turn(text) {
-    const { exe, cwd, progress } = this.#ctx;
+    const { progress } = this.#ctx;
     this.#stopped = false;
-    const args = [...this.#args, ...(this.#session ? ['--resume', this.#session] : [])];
-    const child = this.#child = new Child(exe, args, { cwd, env: agentEnv({ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' }) });
+    // One that gave up while it waited is replaced, and then says why.
+    const child = this.#child = this.#next && !this.#next.exited ? this.#next : this.#start();
+    this.#next = null;
     let result = null, broken = null;
     child.on('message', (m) => {
       if (m.parent_tool_use_id) return;
       if (m.type === 'system' && m.subtype === 'init') {
         const ours = m.mcp_servers?.find((s) => s.name === 'blood-xr');
+        const now = this.#models.find((x) => x.full === m.model || x.id === m.model);
+        if (m.model) this.#ctx.using?.({ model: now?.id ?? m.model });
         if (!ours || ['failed', 'disabled', 'needs-auth'].includes(ours.status)) { broken = new AgentFault('tools', 'It started, but could not reach the tools for the world.'); child.interrupt(); }
       } else if (m.type === 'stream_event' && m.event?.delta?.type === 'text_delta') progress({ text: m.event.delta.text });
       else if (m.type === 'assistant') {
@@ -52,15 +91,18 @@ export class ClaudeAgent {
     await child.done;
     this.#child = null;
     if (broken) throw broken;
-    if (this.#stopped) { this.#session = result?.session_id ?? this.#session; return { text: '', stopped: true, session: this.#session }; }
+    if (this.#stopped) { this.#session = result?.session_id ?? this.#session; this.#prepare(); return { text: '', stopped: true, session: this.#session }; }
     if (!result) throw Object.assign(new AgentFault(kindOf(child.errors) === 'old' ? 'old' : 'crashed', ''), { errors: child.errors, code: child.code });
     const words = String(result.result ?? result.errors?.join('\n') ?? '');
     if (result.is_error) {
       // A conversation that is gone is not a reason to fail for ever.
       if (/no conversation found/i.test(words)) throw new AgentFault('gone', words);
+      // After a limit this goes on being used.
+      if (kindOf(words) === 'limit') this.#prepare();
       throw new AgentFault(kindOf(words), words || String(result.subtype));
     }
     this.#session = result.session_id;
+    this.#prepare();
     return { text: words, stopped: false, session: this.#session };
   }
 
@@ -72,7 +114,11 @@ export class ClaudeAgent {
     setTimeout(() => child.close(0), 4000).unref();
   }
 
-  async close() { this.stop(); await this.#child?.close(0); }
+  async close() {
+    this.#closed = true;
+    this.stop();
+    await Promise.all([this.#child?.close(0), this.#next?.close(0)]);
+  }
 }
 
 /** What `--permission-prompt-tool` calls: the tool it wants, to be allowed once or refused. */

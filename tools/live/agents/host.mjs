@@ -1,5 +1,6 @@
 // Runs one agent app at a time on this computer, and makes each thing the person says in the world
 // one turn of it. Nothing else starts a turn: no timer, no retry, no other app when one hits a limit.
+// An app is opened as soon as it is chosen, so that the first answer doesn't wait for it to start.
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ import { HOSTED_INSTRUCTIONS, createTools, fromWorld } from '../tools.mjs';
 import { APPS, inspect } from './apps.mjs';
 import { ClaudeAgent, approveTool } from './claude.mjs';
 import { Door } from './door.mjs';
+import { Choices, EFFORTS, NOTHING, askingWish, effortName, modelWish } from './models.mjs';
 import { AgentFault } from './process.mjs';
 
 const MAX_QUEUE = 10;
@@ -18,27 +20,32 @@ const ANSWER_WITHIN = 5 * 60_000;
 const MAX_ANSWER = 4000;
 
 /**
- * Events, for the terminal: `state`, `request`, `resolved`, `trouble` (what the app wrote as it failed).
+ * Events, for the terminal: `state`, `model`, `asking`, `allowed` (without a question), `request`, `resolved`, `trouble` (what the app wrote as it failed).
  *
- * To pages it sends `agent_state`, `agent_progress`, `agent_request` and `agent_resolved`, and it
- * takes `{ type: 'agent', do: 'choose' | 'stop' | 'new' | 'answer' }`. docs/AGENTS-IN-WORLD.md has the fields.
+ * To pages it sends `agent_state`, `agent_models`, `agent_progress`, `agent_request` and `agent_resolved`,
+ * and it takes `{ type: 'agent', do: 'choose' | 'model' | 'asking' | 'stop' | 'new' | 'answer' }`. docs/AGENTS-IN-WORLD.md has the fields.
  */
 export class Host extends EventEmitter {
   #bridge; #file; #apps; #options; #app = null; #exe = null; #agent = null; #door = null; #queue = []; #running = null; #turn = 0;
   #requests = new Map(); #state = 'off'; #error = null; #found = null; #choosing = Promise.resolve(); #changing = 0; #tools; #stopping = false; #forgetting = false; #speaker = null; #text = ''; #flush = null; #closed = false;
+  #choices; #using = NOTHING; #cold = false; #warming = false; #met = false;
 
-  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort } = {}) {
+  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
     super();
     this.#bridge = bridge;
     this.#file = join(home, 'agents.json');
     this.#apps = apps;
+    // Asked for in the terminal, so for the app that was named there and no other.
     this.#options = { model, effort };
+    this.#choices = new Choices(home);
+    if (allowAll) this.#choices.asking = false;
     this.#tools = createTools(bridge, { ask: (request) => this.#ask(request) });
     bridge.hosting = true;
     bridge.on('said', (m) => this.#said(m));
     bridge.on('agent', (m) => this.#told(m));
     bridge.on('joined', (peer) => {
       peer.ws.send(JSON.stringify(this.state));
+      if (this.#using.models.length) peer.ws.send(JSON.stringify(this.models));
       for (const { message, until } of this.#requests.values()) peer.ws.send(JSON.stringify({ ...message, seconds: Math.max(0, (until - Date.now()) / 1000) }));
     });
     // Whoever spoke can't be asked any more, and silence means no.
@@ -48,8 +55,30 @@ export class Host extends EventEmitter {
   get state() {
     return {
       type: 'agent_state', state: this.#state, agent: this.#app?.id ?? null, name: this.#app?.name ?? null, queued: this.#queue.length,
-      choices: this.#found ?? [], ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
+      choices: this.#found ?? [], asks: this.#choices.asking, ...this.#shown(), ...(this.#error ? { error: { kind: this.#error.kind, text: this.#error.message } } : {}),
     };
+  }
+
+  /** Everything the app offers, and what it uses now. */
+  get models() {
+    const { models, model, effort } = this.#using;
+    return { type: 'agent_models', agent: this.#app?.id ?? null, model, effort, models: models.map(({ id, name, about, older, efforts }) => ({ id, name, about, older, efforts })) };
+  }
+
+  /** The names of what is in use, as people say them. */
+  #shown() {
+    const { models, model, effort } = this.#using;
+    return { model: models.find((m) => m.id === model)?.name ?? model, effort: effortName(effort) };
+  }
+
+  #uses(change) {
+    const before = JSON.stringify(this.models);
+    this.#using = { ...this.#using, ...change };
+    this.#using.models = this.#using.models.map((m) => ({ ...m, efforts: m.efforts.filter((e) => EFFORTS.includes(e)) }));
+    if (JSON.stringify(this.models) === before) return;
+    this.#bridge.tell(this.models);
+    this.#bridge.tell(this.state);
+    if (this.#using.model) this.emit('model', { name: this.#app?.name, ...this.#shown() });
   }
 
   #set(state, error = null) {
@@ -79,7 +108,10 @@ export class Host extends EventEmitter {
       await this.#leave();
       if (this.#forgetting) this.#remember(app.id, null);
       this.#forgetting = false;
+      if (this.#app && this.#app !== app) this.#options = {};
+      if (this.#app !== app) this.#using = NOTHING;
       this.#app = app;
+      this.#met = false;
       this.#set('starting');
       try {
         const { exe, old, version, signedIn } = await inspect(app);
@@ -87,6 +119,7 @@ export class Host extends EventEmitter {
         if (old) throw new AgentFault('old', `It is version ${version}.`);
         if (signedIn === false) throw new AgentFault('signed_out', '');
         this.#exe = exe;
+        this.#cold = true;
         this.#set('ready');
       } catch (e) {
         this.#exe = null;
@@ -101,9 +134,8 @@ export class Host extends EventEmitter {
   /** Ends the app and forgets what was waiting. The conversation can be picked up again. */
   async #leave() {
     await this.#running;
-    await this.#agent?.close();
-    this.#door?.close();
-    this.#agent = this.#door = this.#exe = null;
+    await this.#shut();
+    this.#exe = null;
   }
 
   async close() {
@@ -118,8 +150,41 @@ export class Host extends EventEmitter {
   #told(m) {
     if (m.do === 'stop') this.stop();
     else if (m.do === 'choose' && typeof m.agent === 'string') this.choose(m.agent).catch(() => {});
+    else if (m.do === 'model') this.use(m);
+    else if (m.do === 'asking' && typeof m.on === 'boolean') this.asking(m.on);
     else if (m.do === 'new') this.forget().catch(() => {});
     else if (m.do === 'answer') this.answer(m.id, m.allow === true);
+  }
+
+  /**
+   * Another model, or another effort, from the app's own list. The conversation goes on, a turn that
+   * is running ends with what it began with, and the choice is kept for next time.
+   */
+  use({ model = this.#using.model, effort }) {
+    const chosen = this.#using.models.find((m) => m.id === model);
+    if (!this.#app || !chosen) return false;
+    // What one model can do another may not. Then the app decides.
+    const wanted = effort ?? this.#wanted().effort;
+    if (effort !== undefined && !chosen.efforts.includes(effort)) return false;
+    this.#options = {};
+    this.#choices.keep(this.#app.id, { model, effort: chosen.efforts.includes(wanted) ? wanted : undefined });
+    this.#uses({ model, effort: this.#wanted().effort ?? (chosen.efforts.includes(this.#using.effort) ? this.#using.effort : '') });
+    this.#cold = true;
+    this.#begin();
+    return true;
+  }
+
+  /** Whether each thing the app wants to do is put to the person first. Off, everything is allowed as it comes, and what is waiting now too. */
+  asking(on) {
+    this.#choices.asking = on;
+    if (!on) for (const id of [...this.#requests.keys()]) this.answer(id, true);
+    this.#bridge.tell(this.state);
+    this.emit('asking', on);
+  }
+
+  #wanted() {
+    const { model, effort } = this.#options;
+    return { ...this.#choices.of(this.#app.id), ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   }
 
   /** Starts a new conversation with the same app. */
@@ -146,16 +211,51 @@ export class Host extends EventEmitter {
     // The word alone is the quickest stop button there is in a headset.
     if (/^\s*new conversation[\s.!]*$/i.test(m.text)) return void this.forget().then(() => this.#speak(m, 'This is a new conversation.')).catch(() => {});
     if (this.#running && /^\s*(stop|cancel|stop it|never ?mind)[\s.!]*$/i.test(m.text)) return this.stop();
+    const asking = askingWish(m.text);
+    if (asking !== null) {
+      this.asking(asking);
+      return void this.#speak(m, asking ? 'I will ask you first from now on.' : 'I will stop asking, and just do it. Say "ask me first" to change that.');
+    }
+    const wish = modelWish(m.text, this.#using);
+    if (wish) return void this.#speak(m, this.#grant(wish));
     if (this.#queue.length >= MAX_QUEUE) return this.#bridge.tell({ type: 'note', text: `${this.#app.name} is still busy, so that was not passed on.` });
     this.#queue.push(m);
-    if (this.#running) this.#bridge.tell(this.state);
+    if (this.#warming) this.#set('starting');
+    else if (this.#running) this.#bridge.tell(this.state);
     this.#begin();
+  }
+
+  /** Answers a wish about the model here, without spending a turn on it. */
+  #grant(wish) {
+    const before = this.#shown();
+    if (!wish.ask && !this.use(wish)) return `${this.#app.name} can't do that with ${before.model}.`;
+    const { model, effort } = this.#shown();
+    if (wish.ask) return `${this.#app.name} is using ${model || 'the model it chose itself'}${effort ? `, with ${effort} effort` : ''}.`;
+    return wish.effort ? `${model} now thinks with ${effort} effort.` : `This is ${model} now.`;
   }
 
   /** Takes up what was said, unless a turn is running or the app is being changed. */
   #begin() {
-    if (this.#running || this.#changing || !this.#queue.length) return;
-    this.#running = this.#work().finally(() => { this.#running = null; this.#begin(); });
+    if (this.#running || this.#changing || this.#closed || !(this.#queue.length || (this.#cold && this.#exe))) return;
+    this.#running = (this.#queue.length ? this.#work() : this.#warm()).finally(() => { this.#running = null; this.#begin(); });
+  }
+
+  /** Has the app ready before anyone speaks. No model hears of it. If it fails, the next thing said finds out and says why. */
+  async #warm() {
+    this.#warming = true;
+    try {
+      await this.#shut();
+      await this.#open(true);
+    } catch { await this.#shut(); }
+    this.#warming = false;
+    if (this.#state === 'starting' && !this.#queue.length) this.#set('ready');
+  }
+
+  async #shut() {
+    const [agent, door] = [this.#agent, this.#door];
+    this.#agent = this.#door = null;
+    await agent?.close();
+    door?.close();
   }
 
   async #work() {
@@ -169,6 +269,7 @@ export class Host extends EventEmitter {
           if (!exe || old || signedIn === false) throw new AgentFault(!exe ? 'missing' : old ? 'old' : 'signed_out', '');
           this.#exe = exe;
         }
+        if (this.#cold) await this.#shut();
         if (!this.#agent) await this.#open();
         await this.#one(m);
         if (!this.#queue.length) this.#set('ready');
@@ -203,10 +304,13 @@ export class Host extends EventEmitter {
     await this.#speak(m, answer.stopped ? (this.#stopping ? 'Stopped.' : `${this.#app.name} stopped there.`) : answer.text || `${this.#app.name} finished without saying anything.`);
   }
 
-  async #open() {
-    this.#set('starting');
+  async #open(early = false) {
+    if (!early) this.#set('starting');
+    this.#cold = false;
     const app = this.#app;
     const ask = (request) => this.#ask(request);
+    const wanted = this.#wanted();
+    const kept = !this.#options.model && !this.#options.effort && !!(wanted.model || wanted.effort);
     let tools = this.#tools;
     const names = tools.definitions.map((d) => d.name);
     if (app.agent === ClaudeAgent) {
@@ -215,20 +319,29 @@ export class Host extends EventEmitter {
     }
     this.#door = await Door.open((write) => createServer(this.#bridge, write, { tools, instructions: HOSTED_INSTRUCTIONS }));
     this.#agent = new app.agent({
-      app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...this.#options, ask, progress: (p) => this.#progress(p),
+      app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p), using: (u) => this.#uses(u),
     });
-    const { session, resumed } = await this.#agent.open(this.#sessions()[app.id]?.[this.#bridge.root]);
+    let opened;
+    try { opened = await this.#agent.open(this.#sessions()[app.id]?.[this.#bridge.root]); } catch (e) {
+      // A model chosen a while ago may be gone. That is no reason to fail for ever.
+      if (!kept || !['failed', 'crashed'].includes(e.kind)) throw e;
+      this.#choices.keep(app.id, {});
+      await this.#shut();
+      this.#bridge.tell({ type: 'note', text: `${app.name} would not start with ${wanted.model ?? `${effortName(wanted.effort)} effort`}, so it uses its own choice again.` });
+      return this.#open(early);
+    }
+    const { session, resumed, models = [], model = '', effort = '' } = opened;
+    // Unless they chose another while this one started.
+    if (!this.#cold) this.#uses({ models, model, effort });
     if (session) this.#remember(app.id, session);
-    if (resumed) this.#bridge.tell({ type: 'note', text: `${app.name} remembers your last conversation.` });
+    if (resumed && !this.#met) this.#bridge.tell({ type: 'note', text: `${app.name} remembers your last conversation.` });
+    this.#met = true;
   }
 
   async #drop(e) {
     // After a limit the app is well and keeps its place; after anything else it starts afresh.
     if (e.kind !== 'limit') {
-      const [agent, door] = [this.#agent, this.#door];
-      this.#agent = this.#door = null;
-      await agent?.close();
-      door?.close();
+      await this.#shut();
     }
     this.#refuse();
   }
@@ -262,7 +375,12 @@ export class Host extends EventEmitter {
   /** Shows one request and resolves true only if the person allows it. */
   async #ask({ what, title, text, more }) {
     // Between turns there is nobody's request to act on.
-    if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping || !this.#bridge.peers.includes(this.#speaker)) return false;
+    if (this.#state !== 'working' && this.#state !== 'waiting' || this.#stopping) return false;
+    if (!this.#choices.asking) {
+      this.emit('allowed', { name: this.#app.name, title: visible(title), text: visible(String(text ?? '')) });
+      return true;
+    }
+    if (!this.#bridge.peers.includes(this.#speaker)) return false;
     const shown = visible(String(text ?? '')), details = visible(besides(more, text));
     if (shown.length + details.length > MAX_REQUEST) {
       this.#bridge.tell({ type: 'note', text: `${this.#app.name} wanted to do something too long to show here in full, so it was refused.` });
