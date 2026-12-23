@@ -1,102 +1,315 @@
-// Puts an experience on a page: one canvas, a flat view, and a way into the headset.
+// Puts an experience on a page: a canvas you can look around in, and a way into the headset.
 import * as abi from './abi.js';
+import { createLoader } from './assets/index.js';
+import { createAudio } from './audio/audio.js';
 import { Experience } from './core.js';
+import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
+import { createQuality } from './xr/adapt.js';
+import { createXRInput } from './xr/input.js';
+import { openSession } from './xr/session.js';
 
-const FLAT_EYE = 1.6;
-const BLEND = { opaque: abi.BLEND_OPAQUE, 'alpha-blend': abi.BLEND_ALPHA, additive: abi.BLEND_ADDITIVE };
+const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant step
+const SHARPEST = 2; // canvas pixels per CSS pixel; phones report 3, which costs twice the pixels for little
 
-function perspective(out, at, fovY, aspect, near, far) {
-  const f = 1 / Math.tan(fovY / 2);
-  out.fill(0, at, at + 16);
-  out[at] = f / aspect;
-  out[at + 5] = f;
-  out[at + 10] = (far + near) / (near - far);
-  out[at + 11] = -1;
-  out[at + 14] = (2 * far * near) / (near - far);
+async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
+  if (renderer === 'webgpu') {
+    const { createGPURenderer } = await import('./gpu/renderer.js');
+    const gpu = await createGPURenderer(canvas, { xr: Boolean(navigator.xr), ...(font && { font }) });
+    if (gpu) return gpu;
+  }
+  return createGLRenderer(canvas, { font });
 }
 
-function writePose(out, at, transform) {
-  const { position: p, orientation: q } = transform;
-  out[at] = p.x; out[at + 1] = p.y; out[at + 2] = p.z;
-  out[at + 3] = q.x; out[at + 4] = q.y; out[at + 5] = q.z; out[at + 6] = q.w;
-}
+class App {
+  /** Frames stepped. */
+  frames = 0;
+  /** What `openSession` returned, while in a headset. */
+  xr = null;
+  /** What stopped the experience, if something did. */
+  error = null;
+  x = null;
+  #options;
+  #canvas;
+  #loader = null;
+  #textures = new Map();
+  #prefix = '';
+  #last = 0;
+  #music = null;
+  #shown = true;
+  #ticking = false;
+  #opening = 0;
+  #listeners = new AbortController();
 
-export async function run(canvas, wasmUrl) {
-  const [x, renderer] = await Promise.all([Experience.load(fetch(wasmUrl)), createGLRenderer(canvas)]);
-  if (!renderer) throw new Error('This browser has no WebGL2.');
-  const app = { x, renderer, frames: 0, session: null, error: null };
-  let last = 0;
+  constructor(canvas, renderer, options) {
+    this.#canvas = canvas;
+    this.#options = options;
+    this.renderer = renderer;
+    this.audio = createAudio();
+    this.controls = createFlatControls(canvas, options.controls);
+    renderer.onTexturesLost = (ids) => {
+      for (const id of ids) this.#loader?.handle(this.#textures.get(id), abi.LOAD_TEXTURE, id);
+    };
 
-  const step = (now, views) => {
-    const dt = last ? Math.min((now - last) / 1000, 0.1) : 0;
-    last = now;
-    x.input[abi.IN_TIME] = now / 1000;
-    x.input[abi.IN_DT] = dt;
-    x.input[abi.IN_VIEW_COUNT] = views;
-    x.frame();
+    const { signal } = this.#listeners;
+    // Browsers only allow sound after a press. On a page with several experiences, only the one
+    // that was pressed should make any.
+    const wake = () => this.audio.resume();
+    canvas.addEventListener('pointerdown', wake, { signal });
+    canvas.addEventListener('pointerup', wake, { signal });
+    canvas.addEventListener('keydown', wake, { signal });
+
+    this.resized = new ResizeObserver(() => this.#resize());
+    this.resized.observe(canvas);
+    this.#resize();
+    // Off screen, an experience costs nothing.
+    this.seen = new IntersectionObserver(([entry]) => {
+      this.#shown = entry.isIntersecting;
+      if (this.#shown) this.#start();
+      else if (!this.xr) this.audio.suspend();
+    });
+    this.seen.observe(canvas);
+  }
+
+  /** The XRSession, while in a headset. */
+  get session() { return this.xr?.session ?? null; }
+
+  /**
+   * Replaces the running experience, keeping the canvas, the sound and any headset session. If the
+   * new one can't be loaded, the old one carries on.
+   */
+  async open(url) {
+    const turn = ++this.#opening;
+    const next = await Experience.load(fetch(url));
+    if (turn !== this.#opening) {
+      next.free();
+      return;
+    }
+    this.#close();
+    this.x = next;
+    this.error = null;
+    this.#last = 0;
+    this.#prefix = `bxr:${new URL(url, document.baseURI).pathname}:`;
+    this.#restoreSaved();
+    this.#loader = createLoader({ renderer: this.renderer, experience: next, audio: this.audio });
+    this.#start();
+  }
+
+  #close() {
+    this.#loader?.dispose();
+    this.#loader = null;
+    this.#textures.clear();
+    this.#music?.stop();
+    this.#music = null;
+    this.x?.free();
+    this.x = null;
+  }
+
+  /** Enters the headset. Call it straight from a click. Rejects with a `SessionError`. */
+  async enter(mode = 'immersive-vr') {
+    const { renderer, x } = this;
+    const opening = openSession({ mode, wants: x.wants, targetHz: x.targetHz, renderer, onEnd: () => this.#left() });
+    this.audio.resume();
+    const xr = await opening;
+    const { session } = xr;
+    const input = createXRInput(session, xr.space, xr);
+    const quality = createQuality(xr, renderer);
+    this.xr = xr;
+    this.input = input;
+    this.#last = 0;
+    const tick = (now, frame) => {
+      if (xr.ended) return;
+      session.requestAnimationFrame(tick);
+      const pose = frame.getViewerPose(xr.space);
+      if (!pose || !this.x) return;
+      input.write(frame, pose, this.x.input);
+      if (!this.#step(now)) return;
+      quality.update(now, pose);
+      renderer.drawXR(this.x, frame, pose);
+    };
+    session.requestAnimationFrame(tick);
+    return xr;
+  }
+
+  /** Leaves the headset. */
+  async leave() {
+    await this.xr?.end();
+  }
+
+  #left() {
+    this.xr = null;
+    this.input = null;
+    this.#last = 0;
+    this.#start();
+    this.#options.onLeave?.();
+  }
+
+  /** Stops everything and lets go of the page. The canvas can't be used again. */
+  dispose() {
+    this.#opening++;
+    this.#listeners.abort();
+    this.resized.disconnect();
+    this.seen.disconnect();
+    this.xr?.end();
+    this.#close();
+    this.controls.dispose();
+    this.audio.dispose();
+  }
+
+  // ── Frames ───────────────────────────────────────────────────────────────────────────────────
+
+  #resize() {
+    const canvas = this.#canvas;
+    const sharp = Math.min(devicePixelRatio, SHARPEST);
+    canvas.width = Math.max(1, Math.round(canvas.clientWidth * sharp));
+    canvas.height = Math.max(1, Math.round(canvas.clientHeight * sharp));
+  }
+
+  #start() {
+    if (this.#ticking) return;
+    this.#ticking = true;
+    this.#last = 0;
+    requestAnimationFrame(this.#flat);
+  }
+
+  #flat = (now) => {
+    if (!this.x || this.xr || this.error || !this.#shown) {
+      this.#ticking = false;
+      return;
+    }
+    requestAnimationFrame(this.#flat);
+    const { width, height } = this.#canvas;
+    const dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
+    this.controls.write(this.x.input, width, height, dt);
+    if (this.#step(now)) this.renderer.drawFlat(this.x);
+  };
+
+  /** Runs the experience for one frame and does what it asked for. False once it has failed. */
+  #step(now) {
+    const { x, renderer } = this;
+    if (this.error) return false;
+    const { input } = x;
+    input[abi.IN_TIME] = now / 1000;
+    input[abi.IN_DT] = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
+    input[abi.IN_BEAT] = this.#music?.playing ? this.#music.position() : abi.NO_BEAT;
+    this.#last = now;
+    try {
+      x.frame();
+    } catch (error) {
+      // A trap leaves the experience's state locked, so there is no next frame.
+      this.error = error;
+      this.xr?.end();
+      if (this.#options.onError) this.#options.onError(error);
+      else console.error(error);
+      return false;
+    }
     x.sync(renderer);
     renderer.begin(x);
-    app.frames++;
-  };
+    this.audio.listen(x.input);
+    const pointed = x.outFloats[abi.OUT_POINTED];
+    // Nothing under the cursor keeps the last distance; jumping back would move the ray, which
+    // could find the thing again and flicker.
+    if (pointed > 0) this.controls.distance = pointed;
+    this.frames++;
+    if (x.out[abi.OUT_EVENTS]) this.#events();
+    return true;
+  }
 
-  const flat = (now) => {
-    if (app.session) return;
-    requestAnimationFrame(flat);
-    const w = Math.round(canvas.clientWidth * devicePixelRatio);
-    const h = Math.round(canvas.clientHeight * devicePixelRatio);
-    if (canvas.width !== w || canvas.height !== h) Object.assign(canvas, { width: w, height: h });
-    const { input } = x;
-    input[abi.IN_MODE] = abi.MODE_FLAT;
-    input[abi.IN_DEVICE] = abi.DEVICE_DESKTOP;
-    input[abi.IN_BLEND] = abi.BLEND_OPAQUE;
-    input.set([0, FLAT_EYE, 0, 0, 0, 0, 1], abi.IN_HEAD);
-    input.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -FLAT_EYE, 0, 1], abi.IN_VIEWS);
-    perspective(input, abi.IN_VIEWS + 16, 1.1, w / h, 0.05, 200);
-    step(now, 1);
-    renderer.drawFlat(x);
-  };
-  requestAnimationFrame(flat);
+  // ── What the experience asks for ─────────────────────────────────────────────────────────────
 
-  app.enter = async (mode = 'immersive-vr') => {
-    const session = await navigator.xr.requestSession(mode, {
-      requiredFeatures: ['local-floor'],
-      optionalFeatures: ['hand-tracking'],
-    });
-    await renderer.bindSession(session);
-    const space = await session.requestReferenceSpace('local-floor');
-    app.session = session;
-    last = 0;
-    session.addEventListener('end', () => {
-      app.session = null;
-      renderer.unbindSession();
-      last = 0;
-      requestAnimationFrame(flat);
-    });
-    const immersive = (now, frame) => {
-      session.requestAnimationFrame(immersive);
-      const pose = frame.getViewerPose(space);
-      if (!pose) return;
-      const { input } = x;
-      input[abi.IN_BLEND] = BLEND[session.environmentBlendMode] ?? abi.BLEND_OPAQUE;
-      input[abi.IN_MODE] = mode === 'immersive-ar' ? abi.MODE_AR : abi.MODE_VR;
-      writePose(input, abi.IN_HEAD, pose.transform);
-      pose.views.forEach((view, i) => {
-        const at = abi.IN_VIEWS + i * abi.VIEW_STRIDE;
-        input.set(view.transform.inverse.matrix, at);
-        input.set(view.projectionMatrix, at + 16);
-      });
-      for (const source of session.inputSources) {
-        const hand = source.handedness === 'left' ? 0 : 1;
-        const at = abi.IN_HANDS + hand * abi.HAND_STRIDE;
-        const grip = source.gripSpace && frame.getPose(source.gripSpace, space);
-        input[at + abi.HAND_KIND] = grip ? (source.hand ? abi.HAND_TRACKED_HAND : abi.HAND_CONTROLLER) : 0;
-        if (grip) writePose(input, at + abi.HAND_GRIP, grip.transform);
+  #events() {
+    const { x } = this;
+    const count = x.out[abi.OUT_EVENTS];
+    for (let i = 0, at = 0; i < count; i++, at += abi.EVENT_STRIDE) {
+      // Read through `x` each time: a text can grow the module's memory, which detaches views.
+      const f = x.eventFloats;
+      const a = x.events[at + 1];
+      switch (x.events[at]) {
+        case abi.EVENT_SOUND:
+          this.audio.play(a, f[at + 2], f[at + 3], f[at + 4], f[at + 5], f[at + 6]);
+          break;
+        case abi.EVENT_HAPTIC:
+          this.input?.pulse(a, f[at + 2], f[at + 3]);
+          break;
+        case abi.EVENT_LOAD: {
+          const url = x.text(a);
+          const kind = x.events[at + 2];
+          const id = x.events[at + 3];
+          if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
+          this.#loader.handle(url, kind, id);
+          break;
+        }
+        case abi.EVENT_SAVE:
+          this.#save(x.text(a), x.text(x.events[at + 2]));
+          break;
+        case abi.EVENT_MUSIC:
+          this.#playMusic(f[at + 1], x.events[at + 2], f[at + 3]);
+          break;
+        case abi.EVENT_LOG:
+          console.log(x.text(a));
+          break;
+        case abi.EVENT_EXIT:
+          this.xr?.end();
+          break;
+        case abi.EVENT_NAVIGATE:
+          this.#navigate(x.text(a));
+          break;
+        default:
       }
-      step(now, pose.views.length);
-      renderer.drawXR(x, frame, pose);
-    };
-    session.requestAnimationFrame(immersive);
-  };
+    }
+  }
+
+  #navigate(link) {
+    const url = new URL(link, document.baseURI);
+    if (!/^https?:$/.test(url.protocol)) return;
+    if (this.#options.onNavigate) this.#options.onNavigate(url);
+    else location.assign(url);
+  }
+
+  async #playMusic(bpm, seed, volume) {
+    this.#music?.stop();
+    this.#music = null;
+    if (!(bpm > 0)) return;
+    const { createTrack } = await import('./audio/music.js');
+    const track = createTrack({ audio: this.audio, bpm, seed, volume });
+    this.#music = track;
+    await track.ready;
+    // Sound may still be waiting for a press.
+    while (this.#music === track && !track.start()) await new Promise((done) => setTimeout(done, 100));
+  }
+
+  // Storage throws in private windows and when full. Losing a high score is better than stopping.
+  #save(key, value) {
+    try {
+      localStorage.setItem(this.#prefix + key, value);
+    } catch { /* see above */ }
+  }
+
+  #restoreSaved() {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key.startsWith(this.#prefix)) this.x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
+      }
+    } catch { /* see above */ }
+  }
+}
+
+/**
+ * Runs the experience at `wasmUrl` in `canvas`. Resolves to the app once it is loaded.
+ *
+ * Options: `renderer` ('webgl2' or 'webgpu'), `font` (atlas URL), `controls` (see
+ * `createFlatControls`), and the callbacks `onError(error)`, `onLeave()` and `onNavigate(url)`.
+ */
+export async function run(canvas, wasmUrl, options = {}) {
+  const renderer = await pickRenderer(canvas, options);
+  if (!renderer) throw new Error('This browser has no WebGL2, which Blood XR needs.');
+  const app = new App(canvas, renderer, options);
+  try {
+    await app.open(wasmUrl);
+  } catch (error) {
+    app.dispose();
+    throw error;
+  }
   return app;
 }

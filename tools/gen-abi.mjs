@@ -5,7 +5,7 @@ const root = new URL('../', import.meta.url);
 
 export function generate() {
   const source = readFileSync(new URL('engine/abi/abi.blood', root), 'utf8');
-  const lines = [...source.matchAll(/^pub const (\w+): u(?:32|64) = (\d+)$/gm)];
+  const lines = [...source.matchAll(/^pub const (\w+): (?:u32|u64|f32) = (-?[\d.]+)$/gm)];
   const declared = source.match(/^pub const /gm).length;
   if (lines.length !== declared) throw new Error(`parsed ${lines.length} of ${declared} constants`);
   return (

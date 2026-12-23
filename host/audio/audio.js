@@ -65,14 +65,18 @@ class AudioEngine {
     return this.#mixer.play(id, buffer, Math.min(gain, 4), Math.min(Math.max(pitch, 0.1), 8), x, y, z);
   }
 
-  /** Fetches a sound file under an id from `SND_USER` up. Works before `resume`. */
-  async load(id, url) {
+  /** Keeps a sound file, given as its bytes or a URL, under an id from `SND_USER` up. Works before `resume`. */
+  async load(id, source) {
     const turn = (this.#loads.get(id) ?? 0) + 1;
     this.#loads.set(id, turn);
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Could not load the sound ${url}: ${response.status}.`);
+    let bytes = source;
+    if (!(source instanceof ArrayBuffer)) {
+      const response = await fetch(source);
+      if (!response.ok) throw new Error(`Could not load the sound ${source}: ${response.status}.`);
+      bytes = await response.arrayBuffer();
+    }
     const decoder = this.#ctx ?? new OfflineAudioContext(1, 1, RATE);
-    const buffer = await decoder.decodeAudioData(await response.arrayBuffer());
+    const buffer = await decoder.decodeAudioData(bytes);
     // Two loads of one id can finish in either order. The later call wins.
     if (this.#loads.get(id) === turn) this.#sounds.set(id, [buffer]);
   }

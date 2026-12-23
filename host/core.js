@@ -67,6 +67,7 @@ export class Experience {
     this.env = f32('env');
     this.materials = f32('materials');
     this.out = u32('out');
+    this.outFloats = f32('out');
     this.draws = u32('draws');
     this.events = u32('events');
     this.eventFloats = f32('events');
