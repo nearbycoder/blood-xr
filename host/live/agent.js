@@ -65,7 +65,7 @@ class Agent extends EventTarget {
     if (!agent && agents.length) agents.unshift({ id: '', name: 'Choose an agent' });
     const m = this.models?.agent === agent ? this.models : null;
     this.#live?.setAgent({
-      id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents, model: this.state.model ?? '', asks: this.state.asks !== false,
+      id: agent ?? '', name: name ?? '', working: BUSY.includes(state), agents, model: this.state.model ?? '', asks: this.state.asks !== false, web: this.state.web === true,
       models: { list: m?.models ?? [], model: m?.model ?? '', effort: m?.effort ?? '' },
     });
   }

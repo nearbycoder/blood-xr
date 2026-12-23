@@ -44,11 +44,14 @@ export function fakeBridge({ mode = 'flat', root = repo, browse, screenshot = {}
     async ask(_, method, params) {
       if (method === 'say') { said.push(params.text); bridge.emit('spoken', params.text); return { reply: { ok: true } }; }
       if (method === 'screenshot') return screenshot;
+      const op = params?.request?.op;
+      if (op === 'describe') return { reply: { ok: true, entities: 2, named: [{ id: '1:2', name: 'cube' }], meshes: [{ mesh: 'box', size: [0.3, 0.3, 0.3], used_by: 2 }], materials: [{ material: 'red', used_by: 2 }] } };
+      if (op === 'tools') return { reply: { ok: true, tools: [{ name: 'spin', description: 'Set how fast the ring turns.' }] } };
       edits.push({ method, params });
       return { reply: { ok: true, results: [{ ok: true }] } };
     },
     /** The person says something; resolves with what is said back. */
-    say: (text) => new Promise((done) => { bridge.once('spoken', done); bridge.emit('said', { text, how: 'spoken', device: peer.name, pointing: { best: { entity: '1v1', name: 'cube' } } }); }),
+    say: (text) => new Promise((done) => { bridge.once('spoken', done); bridge.emit('said', { text, how: 'spoken', device: peer.name, pointing: { best: '1:2', right_hand: { id: '1:2', name: 'cube', mesh: 'box', material: 'red', scale: [2, 1, 1] } } }); }),
     /** Resolves with the next message to the page that `is` accepts. */
     until: (is) => new Promise((done) => { const f = (m) => { if (is(m)) { bridge.off('sent', f); done(m); } }; bridge.on('sent', f); }),
   });

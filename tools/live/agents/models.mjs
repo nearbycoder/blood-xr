@@ -52,33 +52,5 @@ export function findModel(models, words) {
     ?? models.find((m) => !m.older && short(m) && short(m) === want.replace(/^(claude|gemini|gpt)/, '')) ?? null;
 }
 
-/**
- * What someone wants of the model, when that is all they said: `{ ask: true }`, `{ model }` or `{ effort }`.
- * Null for anything else, which is for the agent: "use gold" and "make it think" are about the world.
- */
-export function modelWish(text, { models, model }) {
-  const said = text.trim().replace(/[.!?\s]+$/, '').replace(/^(please|ok|okay|hey)[, ]+/i, '').replace(/[, ]+please$/i, '');
-  if (/^(what|which) (ai )?model (are you|is this|am i using|are we using|do you use)( \w+)?$/i.test(said)) return { ask: true };
-  const named = /^(?:switch|change|go|use|set)(?: over| back)?(?: the| your)?(?: ai)?(?: model)?(?: it| yourself)?(?: to| over to| back to)? (?:the )?(.+?)(?: model)?$/i.exec(said);
-  // "Use neon" is about the world, though there is a model of that name.
-  const found = named && /\bmodel\b|\d|claude|opus|sonnet|haiku|fable|gemini|gpt/i.test(said) && findModel(models, named[1]);
-  if (found) return { model: found.id };
-  const efforts = models.find((m) => m.id === model)?.efforts ?? [];
-  const level = /^(?:use|set|switch to|change to)(?: the)?(?: your)?(?: (?:thinking|effort)(?: level)?)?(?: to)? (low|medium|high|max|maximum|extra high|minimal)(?: thinking| effort)?$/i.exec(said);
-  if (level && /think|effort/i.test(said)) {
-    const effort = { maximum: 'max', 'extra high': 'xhigh' }[level[1].toLowerCase()] ?? level[1].toLowerCase();
-    if (efforts.includes(effort)) return { effort };
-  }
-  return null;
-}
-
-/** True for "ask me first", false for "approve everything", null for anything else. */
-export function askingWish(text) {
-  const said = text.trim().toLowerCase().replace(/[.!?\s]+$/, '').replace(/^(please|ok|okay|hey|just)[, ]+/, '').replace(/[, ]+please$/, '');
-  if (/^((auto[- ]?)?(approve|allow) everything|auto[- ]?approve|(stop|don't|do not) (asking|ask)( me)?( for permission| first| every time)?|don't ask again)$/.test(said)) return false;
-  if (/^(ask me first|(start|keep) asking( me)?( first| for permission)?|ask (me )?(for permission|before (you do|doing) (anything|things))( first)?)$/.test(said)) return true;
-  return null;
-}
-
 /** How an effort is shown. */
 export const effortName = (id) => ({ xhigh: 'extra high', '': '' }[id] ?? String(id));

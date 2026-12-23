@@ -34,6 +34,7 @@ test('it opens in front of the person, sharp, and in its own colours', { skip },
   await until(() => page.evaluate(() => app.live.browse.pictures > 0), 'a picture');
   assert.equal(await page.evaluate(() => app.renderer.textures.sources[1002].width), 1536);
   await wait(300);
+  // Both are above the agent's greeting, which stands in front for the first seconds.
   const [white, blue] = await page.evaluate(async (at) => {
     const { image } = await app.live.screenshot(1024, { panel: true });
     const bmp = await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${image}`)).blob());
@@ -47,7 +48,7 @@ test('it opens in front of the person, sharp, and in its own colours', { skip },
       const u = (p[0] * a + p[8] * d) / -d, t = (p[5] * b + p[9] * d) / -d;
       return Array.from(c.getImageData(Math.round((u * 0.5 + 0.5) * bmp.width), Math.round((0.5 - t * 0.5) * bmp.height), 1, 1).data.slice(0, 3));
     });
-  }, [spot(500, 560), spot(900, 150)]);
+  }, [spot(500, 260), spot(900, 150)]);
   assert.ok(Math.min(...white) > 245, `white is ${white}`);
   assert.ok(Math.abs(blue[1] - 0x66) < 14 && Math.abs(blue[2] - 0xcc) < 14 && blue[0] < 20, `#0066cc is ${blue}`);
 });

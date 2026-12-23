@@ -439,13 +439,16 @@ export class Bridge extends EventEmitter {
   }
 
   async #push(peer, id) {
-    if (peer.build === id) return { ok: true, note: 'Already running this code.' };
     const before = this.#pushes.get(peer) ?? Promise.resolve();
-    const run = before.catch(() => {}).then(() => this.ask(peer, 'reload', { build: id, url: `/dist/${peer.experience}.wasm?build=${id}` }, 30_000));
+    const run = before.catch(() => {}).then(async () => {
+      // Asked only now: a save the system reports twice makes the same code twice, close together.
+      if (peer.build === id) return { ok: true, note: 'Already running this code.' };
+      const result = await this.ask(peer, 'reload', { build: id, url: `/dist/${peer.experience}.wasm?build=${id}` }, 30_000);
+      if (result?.ok) peer.build = id;
+      return result;
+    });
     this.#pushes.set(peer, run);
-    const result = await run;
-    if (result?.ok) peer.build = id;
-    return result;
+    return run;
   }
 }
 

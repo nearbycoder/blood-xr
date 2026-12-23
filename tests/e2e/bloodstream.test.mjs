@@ -167,6 +167,27 @@ test('in a headset you stand still until you press on a disc', async (t) => {
   assert.deepEqual(errors, []);
 });
 
+test('in a headset the left stick walks up the artery', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
+  const push = (side, x, y) => page.evaluate(([side, x, y]) => window.headset.controllers[side].updateAxes('thumbstick', x, y), [side, x, y]);
+  // Forward is negative in WebXR.
+  await push('left', 0, -1);
+  await page.waitForTimeout(3000);
+  await page.screenshot({ path: 'dist/shots/bloodstream-vr-walk.png' });
+  await push('left', 0, 0);
+  await page.waitForTimeout(500);
+  const there = -(await depth(page));
+  assert.ok(there > 3.5 && there < 7, `walked ${there} m`);
+  await page.waitForTimeout(500);
+  assert.ok(Math.abs(-(await depth(page)) - there) < 0.01, 'still moving');
+  await page.screenshot({ path: 'dist/shots/bloodstream-vr-walked.png' });
+  assert.equal(await page.evaluate(() => window.app.error), null);
+  assert.deepEqual(errors, []);
+});
+
 test('in a room the heart floats ahead of you', async (t) => {
   const { page, errors, close } = await visit({ headset: true });
   t.after(close);
