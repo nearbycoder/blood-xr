@@ -1,0 +1,290 @@
+// GLSL for the WebGL2 renderer. A program is specialised by a small bit key, so a fragment never
+// branches on what its material is. `programSource(key)` turns a key into source.
+import * as abi from '../abi.js';
+
+/** The low three bits of a key hold `SHADE_*`, or this for the sky. */
+export const SHADE_SKY = 5;
+export const KEY_SHADE = 7;
+export const KEY_TEXTURE = 8;
+export const KEY_TWO_SIDED = 16;
+export const KEY_FOG = 32;
+/** Writes real alpha. Without it a surface is solid, so it hides the room in AR. */
+export const KEY_BLEND = 64;
+/** Fog thins a surface away instead of tinting it: for added light, and wherever the room shows. */
+export const KEY_DISSOLVE = 128;
+export const KEY_MULTIVIEW = 256;
+
+/** Uniform block binding points. */
+export const BLOCK_VIEWS = 0;
+export const BLOCK_ENV = 1;
+export const BLOCK_MATERIAL = 2;
+
+/** Floats per view: viewproj, eye, then the sky ray's origin, x and y steps in clip space. */
+export const VIEW_FLOATS = 32;
+export const ENV_FLOATS = 28;
+
+// Both stages declare these, and block members must agree on precision to link.
+const BLOCKS = `
+layout(std140) uniform Env {
+  highp vec4 e_sun;        // towards the sun, exposure
+  highp vec4 e_sun_color;  // rgb, fog start
+  highp vec4 e_top;        // rgb, 1 / fog length
+  highp vec4 e_horizon;
+  highp vec4 e_ground;
+  highp vec4 e_above;      // average light from the upper half, for diffuse ambient
+  highp vec4 e_below;
+};
+layout(std140) uniform Material {
+  highp vec4 m_info;       // shade, flags, texture, roughness
+  highp vec4 m_color;
+  highp vec4 m_emissive;   // rgb, metallic
+  highp vec4 m_params;
+};`;
+
+const VIEWS = `
+struct View { highp mat4 viewproj; highp vec4 eye; highp vec4 ray; highp vec4 ray_x; highp vec4 ray_y; };
+layout(std140) uniform Views { View u_views[VIEW_COUNT]; };`;
+
+const VERTEX = `
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec4 a_normal;
+layout(location=2) in vec2 a_uv;
+layout(location=3) in vec3 i_pos;
+layout(location=4) in vec4 i_tint;
+layout(location=5) in vec4 i_rot;
+layout(location=6) in vec4 i_scale;  // xyz, param
+
+flat out mediump vec4 v_color;
+#ifdef NEEDS_VIEW
+out highp vec3 v_view;
+#endif
+#ifdef NEEDS_NORMAL
+out mediump vec3 v_normal;
+#endif
+#ifdef NEEDS_UV
+out highp vec2 v_uv;
+#endif
+
+vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+
+void main() {
+  vec3 world = i_pos + turn(i_rot, a_pos * i_scale.xyz);
+  gl_Position = VIEW.viewproj * vec4(world, 1.0);
+  v_color = m_color * i_tint;
+#if SHADE == GLOW
+  v_color.rgb *= m_emissive.rgb * (1.0 + i_scale.w);
+#endif
+#ifdef NEEDS_VIEW
+  v_view = VIEW.eye.xyz - world;
+#endif
+#ifdef NEEDS_NORMAL
+  // Products of the other two scales point the same way as dividing by the scale, and stay finite
+  // when an object is squashed flat. Normalised here because a tiny object's would underflow mediump.
+  vec3 s = i_scale.xyz;
+  vec3 n = a_normal.xyz * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
+  v_normal = turn(i_rot, n / max(length(n), 1e-30));
+#endif
+#if SHADE == TEXT
+  // Cells run left to right, then down; the quad's uv starts at its bottom left.
+  int cell = int(i_scale.w + 0.5);
+  v_uv = (vec2(cell & 15, cell >> 4) + vec2(a_uv.x, 1.0 - a_uv.y)) / 16.0;
+#elif SHADE == GRID
+  v_uv = world.xz / m_params.x;
+#elif defined(NEEDS_UV)
+  v_uv = a_uv;
+#endif
+}`;
+
+// The sky's colour towards height y. Rougher reflections see a softer horizon. The background, fog
+// and reflections all use it, so a distant object melts into what is behind it. The ground colour
+// starts a little below level, so the far edge of a finite floor meets haze rather than a dark band.
+const SKY = `
+vec3 sky(float y, float rough) {
+  float soft = mix(0.06, 0.8, rough);
+  float up = 1.0 - max(y, 0.0);
+  vec3 above = mix(e_top.rgb, e_horizon.rgb, mix(up * up * up, 0.4, rough));
+  return mix(e_ground.rgb, above, smoothstep(-soft, soft, y + 0.12 * (1.0 - rough)));
+}
+vec3 encode(vec3 c) {
+  // The cap keeps a very bright 16-bit colour from becoming infinity over infinity.
+  c = min(c * e_sun.w, 30000.0);
+  c /= 1.0 + c;
+  return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThan(c, vec3(0.0031308))));
+}`;
+
+const FRAGMENT = `
+flat in mediump vec4 v_color;
+#ifdef NEEDS_VIEW
+in highp vec3 v_view;
+#endif
+#ifdef NEEDS_NORMAL
+in mediump vec3 v_normal;
+#endif
+#ifdef NEEDS_UV
+in highp vec2 v_uv;
+#endif
+#ifdef TEXTURED
+uniform mediump sampler2D u_texture;
+#endif
+out vec4 color;
+${SKY}
+
+#if SHADE == LIT
+// One sun with GGX, sky light by direction, and the sky's own reflection. Everything stays inside
+// mediump: roughness is at least 0.1, and 1 - NdotH^2 comes from a cross product because the plain
+// subtraction loses the highlight to rounding.
+vec3 lit(vec3 base, vec3 n, vec3 v) {
+  float rough = m_info.w;
+  float metal = m_emissive.w;
+  vec3 f0 = mix(vec3(0.04), base, metal);
+  vec3 diffuse = base * (1.0 - metal);
+  float nv = clamp(dot(n, v), 0.0, 1.0);
+
+  // Widen the highlight where the normal turns quickly inside a pixel, or it shimmers in a headset.
+  vec3 dx = dFdx(n), dy = dFdy(n);
+  float a = rough * rough;
+  a = sqrt(min(a * a + min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18), 1.0));
+
+  vec3 l = e_sun.xyz;
+  vec3 h = normalize(l + v);
+  float nl = max(dot(n, l), 0.0);
+  float nh = max(dot(n, h), 0.0);
+  float lh = max(dot(l, h), 0.0);
+  vec3 nxh = cross(n, h);
+  float d = a / (dot(nxh, nxh) + nh * nh * a * a);
+  float spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  vec3 c = (diffuse + f0 * spec) * e_sun_color.rgb * nl;
+
+  c += diffuse * mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
+
+  // Karis's fit of the environment BRDF.
+  float ry = 2.0 * dot(n, v) * n.y - v.y;
+  vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+  float k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  vec3 mirror = mix(sky(ry, rough), mix(e_below.rgb, e_above.rgb, ry * 0.5 + 0.5), rough * rough);
+  return c + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
+}
+#endif
+
+void main() {
+  vec3 c = v_color.rgb;
+  float alpha = v_color.a;
+#ifdef NEEDS_VIEW
+  highp float dist = length(v_view);
+  vec3 v = v_view / dist;
+#endif
+#ifdef NEEDS_NORMAL
+  vec3 n = normalize(v_normal);
+#ifdef TWO_SIDED
+  n = gl_FrontFacing ? n : -n;
+#endif
+#endif
+
+#if SHADE == TEXT
+  float edge = texture(u_texture, v_uv).r;
+  float w = max(0.7 * fwidth(edge), 0.004);
+  alpha *= smoothstep(0.5 - w, 0.5 + w, edge);
+  c += m_emissive.rgb;
+#elif SHADE == GRID
+  // Thin lines are drawn one pixel wide and dimmed instead, and once cells shrink below a pixel the
+  // grid settles to its average, so nothing crawls in the distance.
+  highp vec2 px = vec2(length(vec2(dFdx(v_uv.x), dFdy(v_uv.x))), length(vec2(dFdx(v_uv.y), dFdy(v_uv.y))));
+  highp vec2 want = vec2(m_params.y / m_params.x);
+  highp vec2 wide = clamp(want, px, vec2(0.5));
+  highp vec2 at = 1.0 - abs(fract(v_uv) * 2.0 - 1.0);
+  highp vec2 line = 1.0 - smoothstep(wide - 1.5 * px, wide + 1.5 * px, at);
+  line *= clamp(want / wide, 0.0, 1.0);
+  line = mix(line, want, clamp(px * 2.0 - 1.0, 0.0, 1.0));
+  alpha *= mix(line.x, 1.0, line.y) * (1.0 - smoothstep(m_params.z, m_params.w, dist));
+  c += m_emissive.rgb;
+#else
+#ifdef TEXTURED
+  vec4 texel = texture(u_texture, v_uv);
+  c *= texel.rgb;
+  alpha *= texel.a;
+#endif
+#if SHADE == LIT
+  c = lit(c, n, v) + m_emissive.rgb;
+#elif SHADE == GLOW
+  c *= 0.45 + m_params.x * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), m_params.y);
+#else
+  c += m_emissive.rgb;
+#endif
+#endif
+
+#ifndef BLEND
+  alpha = 1.0;
+#endif
+#ifdef FOG
+  float fog = smoothstep(0.0, 1.0, (dist - e_sun_color.w) * e_top.w);
+#ifdef DISSOLVE
+  alpha *= 1.0 - fog;
+#else
+  c = mix(c, sky(max(-v.y, 0.0), 0.0), fog);
+#endif
+#endif
+  // Premultiplied, so a display that ignores alpha and only adds light still dims what is faint.
+  color = vec4(encode(c), 1.0);
+#if defined(BLEND) || defined(DISSOLVE)
+  color *= alpha;
+#endif
+}`;
+
+const SKY_VERTEX = `
+out highp vec3 v_ray;
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  v_ray = VIEW.ray.xyz + VIEW.ray_x.xyz * p.x + VIEW.ray_y.xyz * p.y;
+  gl_Position = vec4(p, 1.0, 1.0);
+}`;
+
+const SKY_FRAGMENT = `
+in highp vec3 v_ray;
+out vec4 color;
+${SKY}
+void main() {
+  // Half a step of noise hides the bands an 8-bit gradient would show.
+  highp float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  color = vec4(encode(sky(normalize(v_ray).y, 0.0)) + (noise - 0.5) / 255.0, 1.0);
+}`;
+
+/** Clears bits that would compile to the same program. */
+export function normalizeKey(key) {
+  const shade = key & KEY_SHADE;
+  if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
+  if (shade !== abi.SHADE_LIT) key &= ~KEY_TWO_SIDED;
+  if (shade === abi.SHADE_TEXT) key |= KEY_TEXTURE | KEY_BLEND;
+  if (shade === abi.SHADE_GRID) key = (key & ~(KEY_TEXTURE | KEY_FOG)) | KEY_BLEND;
+  if (!(key & KEY_FOG)) key &= ~KEY_DISSOLVE;
+  return key;
+}
+
+export function programSource(key) {
+  const shade = key & KEY_SHADE;
+  const on = (bit) => (key & bit) !== 0;
+  const multiview = on(KEY_MULTIVIEW);
+  const head = ['#version 300 es'];
+  if (multiview) head.push('#extension GL_OVR_multiview2 : require');
+  const defines = [
+    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
+    `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
+  ];
+  const lit = shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW;
+  if (lit) defines.push('#define NEEDS_NORMAL');
+  if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
+  if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
+  if (on(KEY_FOG)) defines.push('#define FOG');
+  if (on(KEY_BLEND)) defines.push('#define BLEND');
+  if (on(KEY_DISSOLVE)) defines.push('#define DISSOLVE');
+  const top = [...head, ...defines].join('\n');
+  const views = multiview
+    ? 'layout(num_views=2) in;\n#define VIEW_COUNT 2\n#define VIEW u_views[gl_ViewID_OVR]'
+    : '#define VIEW_COUNT 1\n#define VIEW u_views[0]';
+  const sky = shade === SHADE_SKY;
+  return {
+    vertex: `${top}\nprecision highp float;\n${views}\n${VIEWS}\n${BLOCKS}\n${sky ? SKY_VERTEX : VERTEX}`,
+    fragment: `${top}\nprecision mediump float;\n${BLOCKS}\n${sky ? SKY_FRAGMENT : FRAGMENT}`,
+  };
+}
