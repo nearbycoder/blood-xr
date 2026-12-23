@@ -448,6 +448,9 @@ class App {
         case abi.EVENT_SONG:
           this.#playSong(x.text(a), f[at + 2], f[at + 3], f[at + 4], f[at + 5]);
           break;
+        case abi.EVENT_VOLUME:
+          this.#music?.setVolume(f[at + 1]);
+          break;
         case abi.EVENT_LOG:
           console.log(x.text(a));
           break;
