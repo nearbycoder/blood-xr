@@ -1,10 +1,14 @@
 // The MCP server an agent starts: JSON-RPC on standard input and output, and a Bridge for pages.
 // `node tools/live/mcp.mjs [--wifi] [--experience name] [--port n] [--forget]`
 //
+// `--join <folder>`, or BXR_LIVE_JOIN, is for an app that tools/live/agents started: it carries the
+// messages to the Bridge that is already running, instead of starting another.
+//
 // Speaks both ways clients open a connection: with `initialize` (2025-11-25 and earlier) and
 // without it, each request carrying its own version (2026-07-28).
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { joinDoor } from './agents/door.mjs';
 import { Bridge } from './bridge.mjs';
 import { INSTRUCTIONS, createTools } from './tools.mjs';
 
@@ -28,15 +32,14 @@ export function parseArgs(argv) {
 }
 
 /** Answers JSON-RPC messages. `write` receives one object per message to send. */
-export function createServer(bridge, write) {
-  const tools = createTools(bridge);
+export function createServer(bridge, write, { tools = createTools(bridge), instructions = INSTRUCTIONS } = {}) {
   const active = new Map();
   const fault = (code, message, data) => Object.assign(new Error(message), { code, data });
 
   async function answer(method, params, id) {
     if (method === 'initialize') {
       const asked = params.protocolVersion;
-      return { protocolVersion: LEGACY.includes(asked) ? asked : LEGACY[0], capabilities: { tools: {} }, serverInfo: INFO, instructions: INSTRUCTIONS };
+      return { protocolVersion: LEGACY.includes(asked) ? asked : LEGACY[0], capabilities: { tools: {} }, serverInfo: INFO, instructions };
     }
     const version = params._meta?.[`${META}protocolVersion`];
     if (version !== undefined && !MODERN.includes(version)) throw fault(-32022, 'Unsupported protocol version', { supported: [...MODERN, ...LEGACY], requested: version });
@@ -44,7 +47,7 @@ export function createServer(bridge, write) {
     const whole = (result, cache) => (modern
       ? { resultType: 'complete', ...result, ...(cache ? { ttlMs: 3_600_000, cacheScope: 'private' } : {}), _meta: { [`${META}serverInfo`]: INFO } }
       : result);
-    if (method === 'server/discover') return whole({ supportedVersions: [...MODERN, ...LEGACY], capabilities: { tools: {} }, instructions: INSTRUCTIONS }, true);
+    if (method === 'server/discover') return whole({ supportedVersions: [...MODERN, ...LEGACY], capabilities: { tools: {} }, instructions }, true);
     if (method === 'ping') return {};
     if (method === 'tools/list') return whole({ tools: tools.definitions }, true);
     if (method === 'tools/call') {
@@ -89,7 +92,11 @@ export function createServer(bridge, write) {
   };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+const joining = process.argv[2] === '--join' ? process.argv[3] : process.env.BXR_LIVE_JOIN;
+if (process.argv[1] === fileURLToPath(import.meta.url) && joining) {
+  await joinDoor(joining).catch((e) => { console.error(`Blood XR is not answering: ${e.message}`); process.exitCode = 1; });
+  process.exit();
+} else if (process.argv[1] === fileURLToPath(import.meta.url)) {
   let bridge;
   try { bridge = await Bridge.start(parseArgs(process.argv.slice(2))); } catch (e) { console.error(e.message); process.exit(2); }
   // Standard output belongs to the protocol; people read this on standard error.

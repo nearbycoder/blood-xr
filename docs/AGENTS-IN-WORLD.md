@@ -1,36 +1,48 @@
 # Agents in your world
 
-Connect your own agent to a running experience and talk to it from inside the headset. It can see the world, change it while you stand in it, and rewrite the code behind it. The headset session never ends for any of this.
+Talk to your own agent from inside a running experience. It can see the world, change it while you stand in it, and rewrite the code behind it. The headset session never ends for any of this.
 
-The agent and its model are yours. Blood XR runs a local [MCP](https://modelcontextprotocol.io) server for it, holds no API keys and calls no model provider.
+The agent and its model are yours. Blood XR starts the app you already have, or lets it connect, and offers it tools over [MCP](https://modelcontextprotocol.io). It holds no API keys, shows no sign-in and calls no model provider.
+
+There are two ways:
+
+| | Blood XR starts the agent | You start the agent |
+| --- | --- | --- |
+| Command | `node tools/live/serve.mjs --wifi --agent codex` | `node tools/live/connect.mjs codex`, once |
+| What you say | Each thing is one turn | The agent waits in a loop, which you ask it to keep up |
+| What it costs | Only what you say | Also the waiting: each round of the loop is a request to the model |
+| Permission | On the page, in the headset or in the terminal | In the agent's own window |
+| Works with | The apps below, and any that speaks the Agent Client Protocol | Any agent that takes MCP servers |
 
 ## Start, over Wi-Fi
 
 You need Node (this was tested on 26) and the `blood` compiler. The computer and the headset must be on the same network.
 
-**1. Give your agent the server.** For Claude Code:
+**1. See which agents you have.**
 
 ```sh
-claude mcp add blood-xr -- node /path/to/blood-xr/tools/live/mcp.mjs --wifi
+node tools/live/serve.mjs --agents
 ```
 
-Most other agents take this in their MCP settings:
+It lists each app, its version, and whether it says it is signed in. If one isn't, sign in with its own command, which the list names.
 
-```json
-{ "mcpServers": { "blood-xr": { "command": "node", "args": ["/path/to/blood-xr/tools/live/mcp.mjs", "--wifi"] } } }
+**2. Start the server with one of them.**
+
+```sh
+node tools/live/serve.mjs --wifi --agent claude
 ```
 
-**2. Ask the agent how to connect.** It answers with an address such as `https://192.168.1.20:8443` and a six-digit code.
+It prints an address such as `https://192.168.1.20:8443` and a six-digit code. `--agent ask` lets you choose on the page or in the headset instead.
 
 **3. Open the address in the headset's browser.** The first time, the browser warns that the connection is not private. Choose **Advanced**, then **Proceed**. The next section says why.
 
 **4. Type the code** and pick an experience. The headset stays paired, so you don't need a code next time.
 
-**5. Enter VR and talk.** Tell the agent something like "listen to what I say in the headset". Hold **Y** on the left controller while you speak. "Make this one bigger" works, because the agent gets what you point at along with your words.
+**5. Enter VR and talk.** Hold **Y** on the left controller while you speak. "Make this one bigger" works, because the agent gets what you point at along with your words.
 
 Your computer's firewall may ask whether Node may accept connections. It has to.
 
-To use a headset without an agent, run `node tools/serve.mjs --wifi`. It prints the address and code, and every file you save appears in the headset.
+Without `--agent`, the same command is a plain server for a headset: every file you save appears in it. Without `--wifi`, it prints a link that works on this computer only.
 
 ### Why the browser warns
 
@@ -56,6 +68,89 @@ The world lives in the headset, so it carries on without the computer. The page 
 
 There is no public tunnel. This server can rewrite source code, so it should not be on the internet.
 
+## The agents
+
+| `--agent` | App | How it is driven | Whose plan or key it uses |
+| --- | --- | --- | --- |
+| `claude` | Claude Code | `claude -p` with JSON messages, one process a turn | The one you signed in to Claude Code with |
+| `codex` | Codex | `codex app-server` | The ChatGPT plan or key you signed in to Codex with |
+| `agy` | Antigravity | `agy acp` | Your Google account, or a Gemini key |
+| `opencode` | OpenCode | `opencode acp` | The provider you connected in OpenCode |
+| `cursor` | Cursor | `cursor-agent acp` | Your Cursor account |
+| `grok` | Grok | `grok agent stdio` | Your Grok account |
+| `pi` | Pi | `pi --mode rpc` | The provider you connected in Pi |
+
+`acp` is the [Agent Client Protocol](https://agentclientprotocol.com). Any other app that speaks it works by its command:
+
+```sh
+node tools/live/serve.mjs --wifi --agent-command "my-agent acp"
+```
+
+`--agent-model` and `--agent-effort` pick a model and how hard it thinks, by the app's own names.
+
+**What has been tried.** On 23 December 2026, on a Mac, in Chrome, each of these was asked to make a cube green and then to run `echo hi`:
+
+| App | Result |
+| --- | --- |
+| Claude Code 2.1.355, Codex 0.179.0, OpenCode 2.4.4, Pi 1.11.0 | Both worked, and the command waited for a yes |
+| Antigravity 1.6.3 | The command worked. The cube was refused, because its request for our tool came in a form that wasn't recognised. That is mended and tested against a copy of the request, but not yet with the app again |
+| Cursor 2026.12.15 | Stopped before the first turn: it wants you to trust the folder. Run `cursor-agent` in the folder once and answer |
+| Grok 1.0.98 | Not signed in on that computer, so only its start was tried |
+
+After those runs, OpenCode and Claude Code were given fewer tools. That was checked with the real apps and a stand-in for the model. Windows has not been tried.
+
+### While it works
+
+- What it does on the way shows in the transcript, and its last words are read to you.
+- **Stop** ends the turn. So does saying "stop".
+- What you say during a turn waits for it, up to ten things.
+- The conversation goes on after a restart. Say "new conversation" for a fresh one. Blood XR keeps only its id, in `~/.blood-xr/live/agents.json`.
+- If the app is missing, too old, not signed in, at a limit or crashed, you are told which and what to do. At a limit it stops. It never tries another account or another app.
+
+### What it may do
+
+It runs in the project folder, with its own permission questions on. Blood XR never passes a flag that turns them off.
+
+- **Allowed:** the tools in the next section, which includes editing the experience's own `.blood` files.
+- **Asked each time:** what the app asks about, such as commands, other files and the internet, and changes to files that run in the page, such as `index.html`. You see the real text. A yes is for that one request.
+- **Refusing** is also what happens when you close the panel, don't answer for 5 minutes, or lose the connection on the page you spoke from. The app is told no.
+
+What an app does without asking is up to its makers, and differs. Codex can read files anywhere on the computer without a question, in a sandbox that can't write or use the internet. The others read at least the project freely. Your own settings for an app count too: rules there that allow something can mean it doesn't ask. For Claude Code and OpenCode, Blood XR adds rules for the session that ask again.
+
+MCP servers that you set up in an app yourself stay on, except in Claude Code, which gets ours alone.
+
+### Whether you may
+
+This follows what each provider had published when it was read, on 23 December 2026. **It is not a guarantee, and not legal advice.** Terms change, and the provider decides.
+
+| Provider | What its pages say |
+| --- | --- |
+| Anthropic | [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance): you may sign in to the unmodified Claude Code with your own subscription, for ordinary, individual use. Others may not offer a Claude sign-in or route requests through a plan for their users, and products should use API keys. Its [page on `claude -p`](https://code.claude.com/docs/en/headless) calls that the Agent SDK through the command line, which is why the line between the two is worth reading yourself |
+| OpenAI | [App-server](https://learn.chatgpt.com/docs/app-server): local and open-source applications may keep using a Codex sign-in, though it recommends moving to Sign in with ChatGPT. It "has never been permitted for commercial or hosted services" |
+| Google | [Terms](https://antigravity.google/terms) and [FAQ](https://antigravity.google/docs/faq): another interface may drive the unmodified app through the Agent Client Protocol. Using its sign-in in other software, changing the app, or sharing or reselling access is not allowed |
+| Cursor | [Terms](https://cursor.com/terms-of-service): nothing about other clients was found in them. Renting out or reselling is not allowed. The app has its own `acp` command for this use |
+| xAI | [Docs](https://docs.x.ai/build/overview): made for use "through the Agent Client Protocol (ACP) in other apps". Its [terms](https://x.ai/legal/terms-of-service) could not be read by the tool used here, so read them yourself |
+| OpenCode | [Terms](https://opencode.ai/legal/terms-of-service): for your own use, with no reselling and no making your account or keys available to others. Models from other companies have their own terms |
+| Pi | [Subscriptions](https://pi.dev/docs/latest/subscriptions): it signs in to several providers itself, and says to check each one's terms |
+
+In short:
+
+- Use your own accounts, on your own computer, for yourself.
+- **A Claude plan can only be used through Claude Code itself.**
+- **A Codex sign-in used this way is for local or open-source work,** and not for a commercial or hosted product.
+- **For a commercial product, use API keys.** That is the clear choice with every provider.
+
+## Connect an agent that you start
+
+```sh
+node tools/live/connect.mjs claude        # or codex, agy, pi, opencode, cursor, grok
+node tools/live/connect.mjs claude --undo
+```
+
+It shows the app's own command that adds the server, and runs it after you say yes. OpenCode has no command to remove a server and Cursor has none to add one, so for those it says what to change. For any other name it prints settings to paste. `--local` leaves out Wi-Fi.
+
+Then start the agent in this folder and tell it: "Start live editing for hello and wait for me." It answers with an address and a code. If it stops waiting, ask it to wait again; what you said in the meantime is kept.
+
 ## What the agent can do
 
 | Tool | What it does |
@@ -70,7 +165,7 @@ There is no public tunnel. This server can rewrite source code, so it should not
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |
 | `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world |
 | `frame_stats` | Frame times, what is drawn, and recent errors |
-| `wait_for_user`, `say` | The conversation |
+| `wait_for_user`, `say` | The conversation, for an agent that you start |
 
 Edits are instant, and a group of them is one undo step. They last until the page closes. To keep a change, the agent writes it into the source.
 
@@ -90,15 +185,33 @@ On an Apple M5 Max with headless Chrome on the same machine, `demos/hello` went 
 
 ## Talking
 
-Hold **Y** in the headset, or hold the button on the page. You hear a rising beep when it starts to listen and a falling one when it stops. It never listens at any other time. Typing on the page always works.
+Every experience has a panel for this in the headset, and a small console on its page.
+
+| | Controllers | Hands |
+| --- | --- | --- |
+| Talk | Hold **Y** | Turn a palm to your face, and hold **Hold to talk** on the small panel beside it |
+| Open the panel | Tap **Y** | Press **Open** on the small panel |
+
+Buttons work with a fingertip, a pinch or a ray. The panel shows what was said, what the agent changed, with **Undo** and **Redo**, and why a build failed. Yellow corners mark what "this" means. It stands to the left of what you look at and follows when you turn away.
+
+You hear a rising beep when it starts to listen and a falling one when it stops. It never listens at any other time. Typing on the page always works.
 
 - **Allow the microphone once on the page before you enter VR.** The browser's question can't be answered from inside.
 - **Speech may leave your device.** Many browsers send the sound to their maker to turn it into text. Where the browser can do it on the device, that is used.
 - Answers are read aloud in the headset. The page shows them too.
-- Speech recognition depends on the browser. Meta added it to Quest Browser in version 158. Without it, the page says so and you can type.
-- Hands have no Y button. An experience can put a button in the world and call `app.live.talk(true)` and `app.live.talk(false)`.
+- Speech recognition depends on the browser. Meta added it to Quest Browser in version 158. Without it, the panel says so and offers buttons instead: bigger, smaller, take it away, yes, no, and the experience's own verbs. On the page you can type.
 
-`app.live` is an `EventTarget` with everything an in-world panel needs. See `host/live/index.js`.
+The panel has a world and an instance of its own, so it stays out of the way:
+
+- The agent doesn't find it, and it is left out of snapshots, undo and the agent's screenshots. `frame_stats` counts it apart, as `panel`.
+- A hand on the panel is hidden from the experience until it leaves. A hand that already holds something isn't taken.
+- It outlives new code. When an experience keeps stopping, its last picture stays and you can still ask for a fix.
+- It uses the last 6 of the 64 materials. An experience with more than 58 has no panel.
+- A thing nearer than the panel hides it, as it would anything else.
+
+It has been tried in an emulated headset only. Closed, it adds about 1.4 µs to a frame, and open about 14 µs, measured in Node on an Apple M5 Max without drawing. Finding what you point at takes longer in a big world: 0.8 ms with 5,000 things, at most 8 times a second and only while the panel is out.
+
+`app.live` is an `EventTarget` with everything the panel and the console are made from, including which agent is connected, stopping it, and asking you for permission. See `host/live/index.js`.
 
 ## Give your experience its own verbs
 
@@ -129,7 +242,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 ## Publishing
 
-`node tools/live/publish.mjs hello` builds without the live-editing exports: 89 KB instead of 566 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that.
+`node tools/live/publish.mjs hello` builds without the live-editing exports: 89 KB instead of 742 KB for `demos/hello`. The page needs no change. It loads `host/live` only when the server that sent it added a mark to it, and only the live server does that. Starting agents is part of that server, so a published page can't do it or offer it.
 
 ## Security
 
@@ -141,8 +254,27 @@ The live server can change source code on your computer, so it assumes that stra
 - **`--forget` unpairs every device.** Start the server with it once if a headset is lost or lent out.
 - **Other websites can't reach it.** Requests must name an address of this computer, and sockets and pairing must come from the server's own pages.
 - **No request over the network can read or write source, or start a build.** Only the agent can, through its own process, and only inside one experience's folder. Paths that lead out, hidden files and symbolic links are refused.
-- **A paired device can speak to your agent.** Pair only devices whose users you trust with that.
+- **A paired device can speak to your agent.** With `--agent` it can also start turns, change agent and allow requests. Pair only devices whose users you trust with that.
+- **An agent that Blood XR starts joins the running server through a private folder** that only your user can open. The key in it is never in a command line or an environment variable, and it is gone when the agent ends.
+- **It opens no sign-in or settings file of an agent,** and gives its true name, `blood-xr`, where an app asks.
 - **Text from a world is marked as untrusted** in what the agent reads, because names and logs may come from someone else. The mark helps, but no mark can stop every trick. Keep your agent's own permission prompts on.
+
+## Messages, for your own interface
+
+`app.live` covers most needs; see `host/live/index.js`. Underneath, with `--agent`, these JSON messages use the page's one socket. `host/live/agent.js` turns them into events and joins them to `app.live`.
+
+From the server:
+
+| `type` | Fields |
+| --- | --- |
+| `agent_state` | `state` (`off`, `starting`, `ready`, `working`, `waiting` or `failed`), `agent`, `name`, `queued`, `choices: [{ id, name, version, signed_in }]`, and `error: { kind, text }` when there is one |
+| `agent_progress` | `turn`, and one of `text` (a piece of what it is saying), `doing` (a few words) or `done` with `stopped` |
+| `agent_request` | `id`, `name`, `what` (`command`, `file`, `network` or `tool`), `title`, `text`, `details`, `seconds` left to answer |
+| `agent_resolved` | `id`, `allowed` |
+
+`signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
+
+To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
 
 ## Over USB
 

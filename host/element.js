@@ -23,7 +23,9 @@ const STYLE = `
 /* The usual shape, for a page that gives none. On the host itself, a height would then decide the width. */
 .stage { aspect-ratio: 16 / 9; }
 canvas, .poster { position: absolute; inset: 0; width: 100%; height: 100%; display: block; border-radius: inherit; }
-canvas:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
+/* Moving the focus here from a script counts as visible even after a click, so the last input decides. */
+canvas:focus-visible { outline: none; }
+:host([data-keys]) canvas:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
 .poster { object-fit: cover; transition: opacity 0.4s; pointer-events: none; }
 .poster.gone { opacity: 0; }
 .bar {
@@ -146,6 +148,10 @@ export class BloodXR extends HTMLElement {
     this.#page = new AbortController();
     const { signal } = this.#page;
     document.addEventListener('fullscreenchange', () => this.#showFill(), { signal });
+    // On the window, because the key that brings the focus in is pressed outside. Only Tab counts: other
+    // keys are for playing.
+    addEventListener('keydown', ({ key }) => { if (key === 'Tab') this.toggleAttribute('data-keys', true); }, { signal, capture: true });
+    addEventListener('pointerdown', () => this.toggleAttribute('data-keys', false), { signal, capture: true });
     this.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && this.hasAttribute('data-filled')) this.#toggleFill();
     }, { signal });

@@ -111,10 +111,25 @@ test('flat: the aim ray passes through what is under the cursor', async (t) => {
   assert.deepEqual(problems(), []);
 });
 
+test('flat: told how far along its ray the hand found something, the ray settles there', async (t) => {
+  const { page, input } = await stage(t, FULL);
+  for (const [x, y] of [[640, 360], [300, 640]]) {
+    await page.mouse.move(x, y);
+    const before = await input(60);
+    const target = under(before, (x / 1280) * 2 - 1, 1 - (y / 720) * 2, 0.95);
+    const metres = len(sub(target, pos(before, RIGHT + abi.HAND_AIM)));
+    await page.evaluate((m) => window.stage.controls.pointed(m), metres);
+    assert.ok(miss(await input(60), RIGHT, target) < 0.001);
+  }
+});
+
 test('flat: head, projection and resting hands are well formed', async (t) => {
   const { page, input } = await stage(t, FULL);
   await page.mouse.move(640, 360);
+  // As an AR session would leave it.
+  await page.evaluate((at) => { window.stage.input[at] = 1; }, abi.IN_BLEND);
   const now = await input();
+  assert.equal(now[abi.IN_BLEND], abi.BLEND_OPAQUE);
   assert.deepEqual(pos(now, abi.IN_HEAD).map((v) => +v.toFixed(5)), [0, 1.6, 0]);
   assert.equal(now[abi.IN_MODE], abi.MODE_FLAT);
   assert.equal(now[abi.IN_DEVICE], abi.DEVICE_DESKTOP);

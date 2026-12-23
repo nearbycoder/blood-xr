@@ -1,0 +1,315 @@
+/// The building on paper: where its rooms, doors and furniture are, where a visitor can stand, and
+/// how to get from one room to another. Everything else here reads this file.
+///
+/// ```text
+///            [hello] [bench] [slicer] [flock]
+///   +--------+-------------------------------+--------+
+///   | engine =                               = workshop
+///   +--------+             court             +--------+
+///   | frame  =              map              = headsets
+///   +--------+-------------------------------+--------+
+/// ```
+///
+/// Every room but the court is the same room, turned to put its door on the court. A room's own space
+/// has its origin on the floor in the middle of the door: +X right, +Y up, and -Z into the room.
+namespace atrium
+
+pub const COURT: u64 = 0
+pub const ENGINE: u64 = 1
+pub const FRAME: u64 = 2
+pub const WORKSHOP: u64 = 3
+pub const HEADSETS: u64 = 4
+pub const ZONES: u64 = 5
+/// Not in the building.
+pub const NOWHERE: u64 = 99
+
+/// Half the court, from its middle, and its height.
+pub const COURT_X: f32 = 6.5
+pub const COURT_Z: f32 = 6.0
+pub const COURT_H: f32 = 5.0
+/// Between the court and a room, and between two rooms.
+pub const WALL: f32 = 0.4
+pub const ROOM_HALF: f32 = 2.9
+pub const ROOM_DEEP: f32 = 5.6
+pub const ROOM_H: f32 = 3.6
+/// Rooms sit this far north or south of the middle.
+pub const ROOM_Z: f32 = 3.1
+pub const DOOR_HALF: f32 = 0.9
+pub const DOOR_H: f32 = 2.7
+
+/// The arches in the north wall.
+pub const ARCHES: u64 = 4
+pub const ARCH_HALF: f32 = 1.1
+pub const ARCH_SPRING: f32 = 2.05
+pub const ARCH_DEEP: f32 = 2.5
+const ARCH_PITCH: f32 = 3.1
+
+pub fn arch_x(i: u64) -> f32 { (i.to_f32() - 1.5) * ARCH_PITCH }
+
+/// The map table, and the bed the tree stands in.
+pub const MAP_AT: math.Vec3 = math.Vec3 { x: 0.0, y: 0.9, z: 2.1 }
+pub const MAP_HALF: math.Vec2 = math.Vec2 { x: 0.72, y: 0.46 }
+pub const TREE_AT: math.Vec3 = math.Vec3 { x: 4.15, y: 0.0, z: 1.75 }
+pub const BED_HALF: f32 = 0.65
+pub const BED_H: f32 = 0.42
+
+/// How wide a visitor is, for bumping into things.
+pub const BODY: f32 = 0.34
+
+/// What each room is called.
+pub fn zone_name(zone: u64) -> str {
+    match zone {
+        1 => "The engine"
+        2 => "A frame"
+        3 => "Workshop"
+        4 => "Headsets"
+        _ => "Court"
+    }
+}
+
+/// A room's own space. The court's is the world's.
+pub fn room_pose(zone: u64) -> bxr.input.Pose {
+    if zone == COURT { return bxr.input.Pose.IDENTITY }
+    let west = zone == ENGINE || zone == FRAME
+    let z = if zone == ENGINE || zone == WORKSHOP { -ROOM_Z } else { ROOM_Z }
+    let x = if west { -COURT_X - WALL } else { COURT_X + WALL }
+    bxr.input.Pose { pos: math.Vec3.new(x, 0.0, z), rot: math.Quat.from_rotation_y(room_yaw(zone)) }
+}
+
+/// The way someone faces when they walk into a room.
+pub fn room_yaw(zone: u64) -> f32 {
+    match zone {
+        1 | 2 => std.f32.HALF_PI
+        3 | 4 => -std.f32.HALF_PI
+        _ => 0.0
+    }
+}
+
+/// A pose in a room's own space, in the world.
+pub fn in_room(zone: u64, at: math.Vec3, yaw: f32) -> bxr.input.Pose {
+    let room = room_pose(zone)
+    bxr.input.Pose { pos: room.point(at), rot: math.Quat.from_rotation_y(room_yaw(zone) + yaw) }
+}
+
+/// A box in a room's own space, in the world. Rooms only turn by quarters, so it stays a box.
+pub fn box_in(zone: u64, lo: math.Vec3, hi: math.Vec3) -> math.Aabb {
+    let room = room_pose(zone)
+    let a = room.point(lo)
+    let b = room.point(hi)
+    math.Aabb.new(a.min(b), a.max(b))
+}
+
+/// The inside of a room, for telling where someone is.
+pub fn zone_box(zone: u64) -> math.Aabb {
+    if zone == COURT {
+        return math.Aabb.new(math.Vec3.new(-COURT_X, 0.0, -COURT_Z), math.Vec3.new(COURT_X, COURT_H, COURT_Z))
+    }
+    box_in(zone, math.Vec3.new(-ROOM_HALF, 0.0, -ROOM_DEEP), math.Vec3.new(ROOM_HALF, ROOM_H, 0.0))
+}
+
+/// The room a point is in. A doorway belongs to the court.
+pub fn zone_at(p: math.Vec3) -> u64 {
+    for z in 1..ZONES {
+        let b = zone_box(z)
+        if p.x > b.min.x && p.x < b.max.x && p.z > b.min.z && p.z < b.max.z { return z }
+    }
+    COURT
+}
+
+/// Where to put a visitor who asks for a room, and which way to turn them.
+pub fn stand(zone: u64) -> (math.Vec3, f32) {
+    if zone == COURT { return (math.Vec3.new(0.0, 0.0, 4.6), 0.0) }
+    (room_pose(zone).point(math.Vec3.new(0.0, 0.0, room_stand(zone))), room_yaw(zone))
+}
+
+/// How far into a room someone stands: back a little where the panel is wide.
+pub fn room_stand(zone: u64) -> f32 { if zone == FRAME { -0.5 } else { -1.0 } }
+
+/// The furniture of a room, in its own space: low corner, then high corner, two by two.
+pub fn furniture(zone: u64) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    match zone {
+        1 => {
+            out.push(math.Vec3.new(-2.3, 0.0, -4.75))
+            out.push(math.Vec3.new(2.3, 0.88, -4.25))
+        }
+        2 => {
+            out.push(math.Vec3.new(-0.75, 0.0, -3.35))
+            out.push(math.Vec3.new(0.75, 0.85, -2.45))
+        }
+        3 => {
+            out.push(math.Vec3.new(0.15, 0.0, -3.1))
+            out.push(math.Vec3.new(0.85, 0.8, -2.4))
+        }
+        4 => {
+            out.push(math.Vec3.new(-2.3, 0.0, -4.55))
+            out.push(math.Vec3.new(2.3, 0.88, -4.05))
+        }
+        _ => {
+            out.push(math.Vec3.new(MAP_AT.x - MAP_HALF.x, 0.0, MAP_AT.z - MAP_HALF.y))
+            out.push(math.Vec3.new(MAP_AT.x + MAP_HALF.x, MAP_AT.y, MAP_AT.z + MAP_HALF.y))
+            out.push(math.Vec3.new(TREE_AT.x - BED_HALF, 0.0, TREE_AT.z - BED_HALF))
+            out.push(math.Vec3.new(TREE_AT.x + BED_HALF, BED_H, TREE_AT.z + BED_HALF))
+            for side in [-1.0f32, 1.0] {
+                let x = side * (COURT_X - 0.35)
+                out.push(math.Vec3.new(x - 0.25, 0.0, -1.1))
+                out.push(math.Vec3.new(x + 0.25, 0.42, 1.1))
+            }
+        }
+    }
+    out
+}
+
+/// Everything that stops a visitor, a teleport arc or a pointer.
+pub fn solids() -> Vec<math.Aabb> {
+    let out: Vec<math.Aabb> = []
+    let far = COURT_X + WALL + ROOM_DEEP
+    let edge = COURT_Z + WALL
+    // South, then the outer ends of the rooms.
+    wall(mut out, -far - WALL, 0.0, COURT_Z, far + WALL, COURT_H, edge)
+    wall(mut out, -far - WALL, 0.0, -edge, -COURT_X, COURT_H, -COURT_Z)
+    wall(mut out, COURT_X, 0.0, -edge, far + WALL, COURT_H, -COURT_Z)
+    for side in [-1.0f32, 1.0] {
+        let a = side * COURT_X
+        let b = side * (COURT_X + WALL)
+        wall(mut out, side * far, 0.0, -edge, side * (far + WALL), COURT_H, edge)
+        wall(mut out, b, 0.0, -ROOM_Z + ROOM_HALF, side * far, COURT_H, ROOM_Z - ROOM_HALF)
+        let near = ROOM_Z - DOOR_HALF
+        let wide = ROOM_Z + DOOR_HALF
+        wall(mut out, a, 0.0, -edge, b, COURT_H, -wide)
+        wall(mut out, a, 0.0, -near, b, COURT_H, near)
+        wall(mut out, a, 0.0, wide, b, COURT_H, edge)
+        wall(mut out, a, DOOR_H, -wide, b, COURT_H, -near)
+        wall(mut out, a, DOOR_H, near, b, COURT_H, wide)
+    }
+    // Between the arches, and behind them.
+    let back = -COURT_Z - ARCH_DEEP
+    let x = -COURT_X
+    for i in 0..ARCHES {
+        wall(mut out, x, 0.0, back, arch_x(i) - ARCH_HALF, COURT_H, -COURT_Z)
+        x = arch_x(i) + ARCH_HALF
+        wall(mut out, arch_x(i) - ARCH_HALF, ARCH_SPRING + ARCH_HALF, back, x, COURT_H, -COURT_Z)
+    }
+    wall(mut out, x, 0.0, back, COURT_X, COURT_H, -COURT_Z)
+    wall(mut out, -COURT_X, 0.0, back - WALL, COURT_X, COURT_H, back)
+    for zone in 0..ZONES {
+        let f = furniture(zone)
+        for i in 0..f.len() / 2 { out.push(box_in(zone, f[i * 2], f[i * 2 + 1])) }
+    }
+    out
+}
+
+priv fn wall(mut out: Vec<math.Aabb>, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) {
+    let a = math.Vec3.new(x0, y0, z0)
+    let b = math.Vec3.new(x1, y1, z1)
+    out.push(math.Aabb.new(a.min(b), a.max(b)))
+}
+
+/// Floor that a visitor can land on, clear of the walls.
+pub fn floors() -> Vec<bxr.interact.Ground> {
+    let out: Vec<bxr.interact.Ground> = []
+    for zone in 0..ZONES {
+        let b = zone_box(zone)
+        let half = b.extents().scale(0.5)
+        out.push(bxr.interact.Ground {
+            center: math.Vec3.new(b.center().x, 0.0, b.center().z)
+            half: math.Vec2.new(half.x - BODY, half.z - BODY)
+        })
+        if zone == COURT { continue }
+        // The doorway, reaching into both rooms.
+        out.push(bxr.interact.Ground {
+            center: room_pose(zone).point(math.Vec3.new(0.0, 0.0, WALL * 0.5))
+            half: math.Vec2.new(WALL * 0.5 + BODY + 0.05, DOOR_HALF - BODY)
+        })
+    }
+    for i in 0..ARCHES {
+        out.push(bxr.interact.Ground {
+            center: math.Vec3.new(arch_x(i), 0.0, -COURT_Z)
+            half: math.Vec2.new(ARCH_HALF - BODY, 0.7)
+        })
+    }
+    out
+}
+
+/// The arch whose threshold a point has crossed.
+pub fn arch_at(p: math.Vec3) -> Option<u64> {
+    if p.z > -COURT_Z - 0.12 { return .None }
+    for i in 0..ARCHES {
+        if (p.x - arch_x(i)).abs() < ARCH_HALF { return .Some(i) }
+    }
+    .None
+}
+
+/// The corners of a walk from a point to a room, through the doors on the way. Returns how many of
+/// `out` it used; the first is `from`.
+pub fn route(from: math.Vec3, to: u64, mut out: [math.Vec3; 6]) -> u64 {
+    let at = zone_at(from)
+    let n: u64 = 1
+    out[0] = math.Vec3.new(from.x, 0.0, from.z)
+    if at != to {
+        if at != COURT {
+            out[n] = room_pose(at).point(math.Vec3.new(0.0, 0.0, -0.4))
+            out[n + 1] = room_pose(at).point(math.Vec3.new(0.0, 0.0, 1.45))
+            n += 2
+        }
+        if (at == ENGINE && to == HEADSETS) || (at == HEADSETS && to == ENGINE) {
+            // The tree is in the way.
+            out[n] = math.Vec3.new(TREE_AT.x + BED_HALF + BODY + 0.2, 0.0, 0.5)
+            n += 1
+        }
+        if to != COURT {
+            out[n] = room_pose(to).point(math.Vec3.new(0.0, 0.0, 1.45))
+            n += 1
+        }
+    }
+    let (end, _) = stand(to)
+    out[n] = end
+    n + 1
+}
+
+/// Pushes a visitor's feet out of whatever they are standing in.
+pub fn clear_of(solids: [math.Aabb], p: math.Vec3) -> math.Vec3 {
+    let at = p
+    for _ in 0..3u64 {
+        let moved = false
+        for b in solids {
+            if b.min.y > 1.7 || at.x < b.min.x - BODY || at.x > b.max.x + BODY { continue }
+            if at.z < b.min.z - BODY || at.z > b.max.z + BODY { continue }
+            let nx = std.f32.clamp(at.x, b.min.x, b.max.x)
+            let nz = std.f32.clamp(at.z, b.min.z, b.max.z)
+            let dx = at.x - nx
+            let dz = at.z - nz
+            let d = std.f32.hypot(dx, dz)
+            if d >= BODY { continue }
+            moved = true
+            if d > 0.0001 {
+                at.x = nx + dx * BODY / d
+                at.z = nz + dz * BODY / d
+                continue
+            }
+            // Inside it: out by the nearest side.
+            let west = at.x - b.min.x
+            let east = b.max.x - at.x
+            let north = at.z - b.min.z
+            let south = b.max.z - at.z
+            let least = std.f32.min(std.f32.min(west, east), std.f32.min(north, south))
+            if least == west { at.x = b.min.x - BODY }
+            else if least == east { at.x = b.max.x + BODY }
+            else if least == north { at.z = b.min.z - BODY }
+            else { at.z = b.max.z + BODY }
+        }
+        if !moved { break }
+    }
+    at
+}
+
+/// How far a ray goes before something solid stops it.
+pub fn blocked_at(solids: [math.Aabb], from: math.Vec3, dir: math.Vec3) -> f32 {
+    let best = std.f32.INFINITY
+    let ray = math.Ray.new(from, dir)
+    for b in solids {
+        let t = ray.intersect_aabb(b) ?? std.f32.INFINITY
+        if t < best { best = t }
+    }
+    best
+}
