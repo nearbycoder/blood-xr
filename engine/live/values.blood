@@ -1,0 +1,193 @@
+/// Reading numbers, vectors and colours out of a request, and writing them into a reply.
+namespace bxr.live
+
+/// Anything farther out or bigger than this is a mistake, and huge numbers break culling.
+const FAR: f64 = 100000.0
+
+fn number(v: std.json.Value, what: str) -> f32 fails { Fault } {
+    let n = v.as_f64() ?? fail Fault { text: "\"$what\" needs a number." }
+    if !(n >= -FAR && n <= FAR) { fail Fault { text: "\"$what\" must be between -100000 and 100000." } }
+    n.to_f32()
+}
+
+fn number_in(v: std.json.Value, what: str, lo: f32, hi: f32) -> f32 fails { Fault } {
+    let n = number(v, what)?
+    if n < lo || n > hi { fail Fault { text: "\"$what\" goes from $lo to $hi; got $n." } }
+    n
+}
+
+fn flag(v: std.json.Value, what: str) -> bool fails { Fault } {
+    v.as_bool() ?? fail Fault { text: "\"$what\" is true or false." }
+}
+
+fn words(v: std.json.Value, what: str) -> str fails { Fault } {
+    v.as_str() ?? fail Fault { text: "\"$what\" is a string." }
+}
+
+/// A name people and agents will refer to: short, printable and not mistakable for an id.
+fn new_name(v: std.json.Value) -> str fails { Fault } {
+    let s = words(v, "name")?
+    let name = std.text.trim(s)
+    if name.len() > 64 { fail Fault { text: "A name is at most 64 bytes." } }
+    let bytes: [u8] = name
+    for b in bytes { if b < 32 || b == 127 { fail Fault { text: "A name can't hold control characters." } } }
+    if read_id(name) is .Some(_) { fail Fault { text: "\"$name\" looks like an id; choose a name with letters." } }
+    name
+}
+
+/// `[x, y, z]` or `{"x":..,"y":..,"z":..}`.
+fn vec3(v: std.json.Value, what: str) -> math.Vec3 fails { Fault } {
+    if v.is_array() && v.len() == 3 {
+        if v.at_view(0) is .Some(x) { if v.at_view(1) is .Some(y) { if v.at_view(2) is .Some(z) {
+            return math.Vec3.new(number(x, what)?, number(y, what)?, number(z, what)?)
+        } } }
+    }
+    if v.is_object() {
+        if v.get_view("x") is .Some(x) { if v.get_view("y") is .Some(y) { if v.get_view("z") is .Some(z) {
+            return math.Vec3.new(number(x, what)?, number(y, what)?, number(z, what)?)
+        } } }
+    }
+    fail Fault { text: "\"$what\" is three numbers, [x, y, z]." }
+}
+
+/// Three numbers, or one for all three.
+fn vec3_or_one(v: std.json.Value, what: str) -> math.Vec3 fails { Fault } {
+    if v.is_number() { return math.Vec3.splat(number(v, what)?) }
+    vec3(v, what)?
+}
+
+/// Degrees about x, y and z, turned y then x then z, or a quaternion as four numbers.
+fn rotation(v: std.json.Value, what: str) -> math.Quat fails { Fault } {
+    if v.is_array() && v.len() == 4 {
+        let q: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 { if v.at_view(i) is .Some(n) { q[i] = number(n, what)? } }
+        return math.Quat.from_xyzw(q[0], q[1], q[2], q[3]).try_normalize()
+            ?? fail Fault { text: "\"$what\" as a quaternion [x, y, z, w] can't be all zeros." }
+    }
+    let d = vec3(v, what) catch { Fault { .. } =>
+        fail Fault { text: "\"$what\" is degrees about [x, y, z], or a quaternion [x, y, z, w]." }
+    }
+    let r = d.scale(std.f32.PI / 180.0)
+    math.Quat.from_euler(.Yxz, r.y, r.x, r.z)
+}
+
+/// The inverse of [`rotation`]: degrees about x, y and z.
+fn degrees(q: math.Quat) -> math.Vec3 {
+    let sin_x = std.f32.clamp(2.0 * (q.w * q.x - q.y * q.z), -1.0, 1.0)
+    let x = std.f32.asin(sin_x)
+    let turn = if sin_x.abs() > 0.9999 {
+        // Looking straight up or down, y and z turn about the same line: give it all to y.
+        (std.f32.atan2(2.0 * (q.w * q.y - q.x * q.z), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)), 0.0f32)
+    } else {
+        (
+            std.f32.atan2(2.0 * (q.x * q.z + q.w * q.y), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)),
+            std.f32.atan2(2.0 * (q.x * q.y + q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z)),
+        )
+    }
+    math.Vec3.new(x, turn.0, turn.1).scale(180.0 / std.f32.PI)
+}
+
+// ── Colour ─────────────────────────────────────────────────────────────────────────────────────
+
+const COLOUR_HELP: str = "a colour is \"#rrggbb\", three linear numbers [r, g, b], or a name: white, black, grey, red, orange, yellow, green, cyan, blue, purple, pink, brown, gold"
+
+/// `#rrggbb` and names are what a screen shows; three numbers are linear light, and may pass 1.
+fn colour(v: std.json.Value, what: str) -> math.Vec3 fails { Fault } {
+    if v.is_array() {
+        let c = vec3(v, what)?
+        if c.x < 0.0 || c.y < 0.0 || c.z < 0.0 { fail Fault { text: "\"$what\" can't be negative; $COLOUR_HELP." } }
+        return c
+    }
+    let s = v.as_str() ?? fail Fault { text: "\"$what\": $COLOUR_HELP." }
+    let hex = named_colour(std.text.ascii_lower_str(s))
+    read_hex(if hex.is_empty() { s.clone() } else { hex }) ?? fail Fault { text: "\"$what\": can't read \"$s\"; $COLOUR_HELP." }
+}
+
+fn named_colour(s: str) -> str {
+    if s == "white" { return "#ffffff" }
+    if s == "black" { return "#000000" }
+    if s == "grey" || s == "gray" { return "#808080" }
+    if s == "red" { return "#e0201b" }
+    if s == "orange" { return "#f58216" }
+    if s == "yellow" { return "#f7d11e" }
+    if s == "green" { return "#2fa84f" }
+    if s == "cyan" { return "#22c3d6" }
+    if s == "blue" { return "#2463eb" }
+    if s == "purple" { return "#8b3fd9" }
+    if s == "pink" { return "#f26fb0" }
+    if s == "brown" { return "#7a4a26" }
+    if s == "gold" { return "#e6b325" }
+    ""
+}
+
+fn read_hex(s: str) -> Option<math.Vec3> {
+    let b: [u8] = s
+    if b.len() != 7 && b.len() != 4 { return .None }
+    if b[0] != '#' { return .None }
+    let c: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        let v = if b.len() == 7 { hex_digit(b[1 + i * 2])? * 16 + hex_digit(b[2 + i * 2])? } else { hex_digit(b[1 + i])? * 17 }
+        c[i] = to_linear(v.to_f32() / 255.0)
+    }
+    .Some(math.Vec3.new(c[0], c[1], c[2]))
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+fn to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+fn to_screen(c: f32) -> f32 {
+    let x = std.f32.clamp(c, 0.0, 1.0)
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// Linear light as `#rrggbb`. Light brighter than 1 loses its strength here.
+fn hex(c: math.Vec3) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    for x in [c.x, c.y, c.z] {
+        let v = (to_screen(x) * 255.0 + 0.5).to_u64()
+        out.push_byte(digits[(v >> 4) & 15])
+        out.push_byte(digits[v & 15])
+    }
+    out.to_str() ?? "#000000"
+}
+
+/// The tint an entity carries, as linear light and alpha.
+fn tint_of(c: u32) -> math.Vec4 {
+    math.Vec4.new(
+        (c & 255).to_f32() / 255.0, ((c >> 8) & 255).to_f32() / 255.0,
+        ((c >> 16) & 255).to_f32() / 255.0, (c >> 24).to_f32() / 255.0,
+    )
+}
+
+// ── Writing ────────────────────────────────────────────────────────────────────────────────────
+
+/// Three decimals: a millimetre, and cheap to read.
+fn put_number(mut o: std.json.Writer, v: f32) {
+    let n = (v.to_f64() * 1000.0)
+    let whole = if n < 0.0 { -((-n + 0.5).to_i64()) } else { (n + 0.5).to_i64() }
+    o.f64(whole.to_f64() / 1000.0)
+}
+
+fn put_vec3(mut o: std.json.Writer, name: str, v: math.Vec3) {
+    o.key(name)
+    o.begin_array()
+    put_number(mut o, v.x)
+    put_number(mut o, v.y)
+    put_number(mut o, v.z)
+    o.end_array()
+}
+
+fn put_field(mut o: std.json.Writer, name: str, v: f32) {
+    o.key(name)
+    put_number(mut o, v)
+}

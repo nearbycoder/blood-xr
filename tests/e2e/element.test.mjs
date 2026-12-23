@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { open } from './browser.mjs';
-import { buildPortal } from './portal.mjs';
+import { buildPortal, buildPublished } from './portal.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 buildPortal();
+buildPublished();
 
 const HELLO = '../dist/hello.wasm';
 const PORTAL = '../dist/portal.wasm';
@@ -87,6 +88,17 @@ test('a poster waits for a press, nothing on the page moves, and focus follows',
   await page.screenshot({ path: 'dist/shots/element-running.png' });
   assert.equal(await page.evaluate(() => window.shift), 0);
   assert.deepEqual(await events(), ['ready']);
+  assert.deepEqual(errors, []);
+});
+
+test('a published build runs as well as one with live editing in it', async (t) => {
+  const { page, errors, ready, run } = await show(t, '<blood-xr src="../dist/hello.publish.wasm"></blood-xr>', { headset: true });
+  await ready();
+  await run();
+  assert.equal(await page.evaluate(() => performance.getEntriesByType('resource').some((r) => r.name.includes('/host/live/'))), false);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => el.app.session);
+  await run();
   assert.deepEqual(errors, []);
 });
 

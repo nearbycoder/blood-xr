@@ -1,0 +1,419 @@
+/// The operations that change a world.
+namespace bxr.live
+
+const LOOKS: str = "color, roughness, metallic, opacity, emissive, emissive_strength, shade, two_sided, additive, texture, params"
+
+/// The experience may add materials while it runs, and the table is fixed: leave it some room.
+const SPARE_MATERIALS: u64 = 4
+
+fn find_mesh(w: bxr.World, v: std.json.Value) -> bxr.MeshId fails { Fault } {
+    let name = words(v, "mesh")?
+    if w.find_mesh(name) is .Some(id) { return id }
+    if numbered(name, "mesh:") is .Some(n) { if n < w.mesh_count() { return bxr.MeshId { raw: n.to_u32() } } }
+    let known: Vec<str> = []
+    for i in 0..std.num.min(w.mesh_count(), 12) { known.push(mesh_label(w, bxr.MeshId { raw: i.to_u32() })) }
+    fail Fault { text: "There is no mesh \"$name\". Meshes here: ${quoted(known)}. For a built-in shape use \"shape\": $SHAPES." }
+}
+
+fn find_material(w: bxr.World, v: std.json.Value) -> bxr.MaterialId fails { Fault } {
+    let name = words(v, "material")?
+    material_named(w, name) ?? fail Fault { text: "There is no material \"$name\". ${known_materials(w)} The material operation makes a new one." }
+}
+
+fn material_named(w: bxr.World, name: str) -> Option<bxr.MaterialId> {
+    if w.find_material(name) is .Some(id) { return .Some(id) }
+    let n = numbered(name, "material:")?
+    if n < w.material_count() { .Some(bxr.MaterialId { raw: n.to_u32() }) } else { .None }
+}
+
+fn known_materials(w: bxr.World) -> str {
+    let known: Vec<str> = []
+    for i in 0..std.num.min(w.material_count(), 16) { known.push(material_label(w, bxr.MaterialId { raw: i.to_u32() })) }
+    if known.len() == 0 { return "This world has no materials yet." }
+    "Materials here: ${quoted(known)}."
+}
+
+fn numbered(name: str, prefix: str) -> Option<u64> {
+    if !name.starts_with(prefix) { return .None }
+    try { .Some(std.text.parse_u64(name[prefix.len()..name.len()])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+fn Live.add_material(mut l: Live, mut w: bxr.World, m: bxr.Material, name: str) -> bxr.MaterialId fails { Fault } {
+    if w.material_count() + SPARE_MATERIALS >= bxr.abi.MAX_MATERIALS {
+        fail Fault { text: "The material table is full (${w.material_count()} of ${bxr.abi.MAX_MATERIALS}). Change one that exists with the material operation, or reuse one. ${known_materials(w)}" }
+    }
+    let id = w.material(m)
+    w.name_material(id, name)
+    l.made.push(id)
+    id
+}
+
+/// `material` of a set or spawn: a name, or an object of looks to make one on the spot.
+fn Live.pick_material(mut l: Live, mut w: bxr.World, v: std.json.Value) -> bxr.MaterialId fails { Fault } {
+    if !v.is_object() { return find_material(w, v)? }
+    let m = read_looks(v, bxr.Material { roughness: 0.6 }, "an inline material")?
+    for id in l.made { if same_material(w.material_at(id), m) { return id } }
+    let n: u64 = 1
+    while w.find_material("live $n") is .Some(_) { n += 1 }
+    l.add_material(mut w, m, "live $n")?
+}
+
+fn read_looks(v: std.json.Value, from: bxr.Material, op: str) -> bxr.Material fails { Fault } {
+    only(v, op, ["name", "color", "roughness", "metallic", "opacity", "emissive", "emissive_strength", "shade", "two_sided", "additive", "texture", "params"])?
+    let m = from
+    if v.get_view("color") is .Some(c) { m.color = colour(c, "color")? }
+    if v.get_view("roughness") is .Some(n) { m.roughness = number_in(n, "roughness", 0.0, 1.0)? }
+    if v.get_view("metallic") is .Some(n) { m.metallic = number_in(n, "metallic", 0.0, 1.0)? }
+    if v.get_view("emissive") is .Some(c) { m.emissive = colour(c, "emissive")? }
+    if v.get_view("emissive_strength") is .Some(n) {
+        if m.emissive == math.Vec3.ZERO { fail Fault { text: "\"emissive_strength\" multiplies \"emissive\", and this material has none; give it a colour too." } }
+        m.emissive = m.emissive.scale(number_in(n, "emissive_strength", 0.0, 100.0)?)
+    }
+    if v.get_view("opacity") is .Some(n) {
+        m.opacity = number_in(n, "opacity", 0.0, 1.0)?
+        m.flags = if m.opacity < 1.0 { m.flags | bxr.abi.MATF_BLEND } else { m.flags & ~bxr.abi.MATF_BLEND }
+    }
+    if v.get_view("two_sided") is .Some(b) { m.flags = flagged(m.flags, bxr.abi.MATF_TWO_SIDED, flag(b, "two_sided")?) }
+    if v.get_view("additive") is .Some(b) { m.flags = flagged(m.flags, bxr.abi.MATF_ADDITIVE, flag(b, "additive")?) }
+    if v.get_view("texture") is .Some(n) {
+        let id = n.as_u64() ?? fail Fault { text: "\"texture\" is the number of a texture the experience loaded; 0 is none." }
+        if id > 4096 { fail Fault { text: "\"texture\" $id is not a texture the experience loaded." } }
+        m.texture = id.to_u32()
+    }
+    if v.get_view("params") is .Some(p) {
+        if !p.is_array() || p.len() != 4 { fail Fault { text: "\"params\" is four numbers whose meaning depends on \"shade\"." } }
+        let n: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 { if p.at_view(i) is .Some(x) { n[i] = number(x, "params")? } }
+        m.params = math.Vec4.new(n[0], n[1], n[2], n[3])
+    }
+    if v.get_view("shade") is .Some(s) {
+        let name = words(s, "shade")?
+        let kind = std.u32.MAX
+        for k in 0..5u32 { if shade_name(k) == name { kind = k } }
+        if kind == std.u32.MAX { fail Fault { text: "There is no shade \"$name\". Shades: lit, unlit, glow, text, grid." } }
+        m.shade = kind
+    }
+    m
+}
+
+fn flagged(flags: u32, bit: u32, on: bool) -> u32 { if on { flags | bit } else { flags & ~bit } }
+
+fn same_material(a: bxr.Material, b: bxr.Material) -> bool {
+    a.shade == b.shade && a.flags == b.flags && a.texture == b.texture && a.roughness == b.roughness
+        && a.metallic == b.metallic && a.color == b.color && a.opacity == b.opacity && a.emissive == b.emissive
+        && a.params == b.params && a.layer == b.layer
+}
+
+// ── Colour of one entity ───────────────────────────────────────────────────────────────────────
+
+/// Makes an entity look `want`. The tint only multiplies its material's colour, so it can darken
+/// but never turn red into blue; when it can't get there the entity moves to a white twin of its
+/// material. Returns a note for the caller, or "".
+fn Live.recolour(mut l: Live, mut w: bxr.World, e: bxr.Entity, want: math.Vec3) -> str fails { Fault } {
+    let id = w.material_of(e)
+    let m = w.material_at(id)
+    let alpha = w.color(e) >> 24
+    let note = if m.emissive != math.Vec3.ZERO {
+        "Its material also gives off light (emissive), which a colour doesn't change; the material operation does."
+    } else { "" }
+    let c = want.clamp(math.Vec3.ZERO, math.Vec3.ONE)
+    if c.x <= m.color.x + 0.002 && c.y <= m.color.y + 0.002 && c.z <= m.color.z + 0.002 {
+        w.set_color(e, with_alpha(over(c, m.color), alpha))
+        return note
+    }
+    let twin = m
+    twin.color = math.Vec3.ONE
+    for made in l.made {
+        if same_material(w.material_at(made), twin) {
+            w.set_material(e, made)
+            w.set_color(e, with_alpha(c, alpha))
+            return note
+        }
+    }
+    let base = material_label(w, id)
+    let name = "$base (any colour)"
+    let n: u64 = 2
+    while w.find_material(name) is .Some(_) { name = "$base (any colour $n)"; n += 1 }
+    let fresh = l.add_material(mut w, twin, name)?
+    w.set_material(e, fresh)
+    w.set_color(e, with_alpha(c, alpha))
+    note
+}
+
+fn with_alpha(c: math.Vec3, alpha: u32) -> u32 { (bxr.rgba(c.x, c.y, c.z, 0.0) & 0x00ff_ffff) | (alpha << 24) }
+
+// ── set ────────────────────────────────────────────────────────────────────────────────────────
+
+fn Live.set(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    only(v, "set", [
+        "entity", "entities", "position", "move", "rotation", "turn", "scale", "grow", "size", "color", "tint",
+        "opacity", "param", "material", "mesh", "shape", "shown", "name", "parent",
+    ])?
+    let targets = l.targets(w, v)?
+    if targets.len() > 1 && v.get_view("name") is .Some(_) { fail Fault { text: "A name belongs to one entity; set names one at a time." } }
+    if v.len() < 3 && v.get_view("op") is .Some(_) { fail Fault { text: "set needs something to change, such as \"position\", \"scale\" or \"color\"." } }
+    let note = ""
+    for e in targets {
+        let before = look(w, e)
+        let one = try { l.set_one(mut w, e, v)? } catch {
+            Fault { text } => {
+                let half = look(w, e)
+                dress(mut w, e, half, before)
+                fail Fault { text }
+            }
+        }
+        if !one.is_empty() { note = one }
+        step.changes.push(Change.Edited { e, before, after: look(w, e) })
+    }
+    rows_reply(w, targets, note)
+}
+
+fn Live.set_one(mut l: Live, mut w: bxr.World, e: bxr.Entity, v: std.json.Value) -> str fails { Fault } {
+    let note = ""
+    // The parent first: position, rotation and scale are relative to it.
+    if v.get_view("parent") is .Some(p) {
+        if p.is_null() { adopt(mut w, e, .None)? } else { adopt(mut w, e, .Some(l.resolve(w, p)?))? }
+    }
+    if v.get_view("mesh") is .Some(m) { w.set_mesh(e, find_mesh(w, m)?) }
+    if v.get_view("shape") is .Some(s) { let id = l.shape(mut w, words(s, "shape")?)?; w.set_mesh(e, id) }
+    if v.get_view("position") is .Some(p) { w.set_pos(e, vec3(p, "position")?) }
+    if v.get_view("move") is .Some(p) { w.set_pos(e, w.pos(e).add(vec3(p, "move")?)) }
+    if v.get_view("rotation") is .Some(r) { w.set_rot(e, rotation(r, "rotation")?) }
+    if v.get_view("turn") is .Some(r) { w.set_rot(e, rotation(r, "turn")?.mul(w.rot(e)).normalize_or_identity()) }
+    if v.get_view("scale") is .Some(s) { w.set_scale(e, vec3_or_one(s, "scale")?) }
+    if v.get_view("grow") is .Some(s) { w.set_scale(e, w.scale(e).mul(vec3_or_one(s, "grow")?)) }
+    if v.get_view("size") is .Some(s) {
+        let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+        if lo == hi { fail Fault { text: "This mesh is empty or still loading, so its size isn't known; use \"scale\" or \"grow\"." } }
+        let want = vec3_or_one(s, "size")?
+        let has = hi.sub(lo)
+        let one = v.get_view("size") is .Some(n) && n.is_number()
+        if one {
+            // One number is the longest side, keeping the proportions.
+            w.set_scale(e, math.Vec3.splat(part(want.x, std.f32.max(has.x, std.f32.max(has.y, has.z)))))
+        } else {
+            w.set_scale(e, math.Vec3.new(fit(want.x, has.x), fit(want.y, has.y), fit(want.z, has.z)))
+        }
+    }
+    let reach = w.scale(e)
+    if std.f32.max(reach.x.abs(), std.f32.max(reach.y.abs(), reach.z.abs())) > 100000.0 { fail Fault { text: "That would make it bigger than 100 km." } }
+    if v.get_view("material") is .Some(m) {
+        let id = l.pick_material(mut w, m)?
+        w.set_material(e, id)
+        // The old tint was chosen against the old material.
+        w.set_color(e, 0x00ff_ffff | (w.color(e) & 0xff00_0000))
+    }
+    if v.get_view("tint") is .Some(c) { w.set_color(e, with_alpha(colour(c, "tint")?, w.color(e) >> 24)) }
+    if v.get_view("color") is .Some(c) { note = l.recolour(mut w, e, colour(c, "color")?)? }
+    if v.get_view("opacity") is .Some(n) {
+        let a = number_in(n, "opacity", 0.0, 1.0)?
+        w.set_color(e, (w.color(e) & 0x00ff_ffff) | ((a * 255.0 + 0.5).to_u32() << 24))
+        if a < 1.0 && (w.material_at(w.material_of(e)).flags & bxr.abi.MATF_BLEND) == 0 {
+            note = "Its material draws solid, so this opacity won't show; give the material an opacity below 1, or this entity a see-through material."
+        }
+    }
+    if v.get_view("param") is .Some(n) { w.set_param(e, number(n, "param")?) }
+    if v.get_view("shown") is .Some(b) { w.set_shown(e, flag(b, "shown")?) }
+    if v.get_view("name") is .Some(n) { rename(mut w, e, n)? }
+    note
+}
+
+/// A flat side keeps its scale: no factor can give it a thickness.
+fn fit(want: f32, has: f32) -> f32 { if has < 0.000001 { 1.0 } else { want / has } }
+
+fn rename(mut w: bxr.World, e: bxr.Entity, v: std.json.Value) fails { Fault } {
+    let name = new_name(v)?
+    if !name.is_empty() {
+        if w.find(name) is .Some(other) {
+            if other != e { fail Fault { text: "\"$name\" is already the name of ${id_text(other)}. Try \"${free_name(w, name)}\"." } }
+        }
+    }
+    w.set_name(e, name)
+}
+
+fn free_name(w: bxr.World, name: str) -> str {
+    let n: u64 = 2
+    while w.find("$name $n") is .Some(_) { n += 1 }
+    "$name $n"
+}
+
+/// `a / b`, or 0 where nothing times `b` gives `a`.
+fn part(a: f32, b: f32) -> f32 { if b.abs() < 0.000001 { 0.0 } else { a / b } }
+
+fn over(v: math.Vec3, by: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(part(v.x, by.x), part(v.y, by.y), part(v.z, by.z))
+}
+
+/// Changes an entity's parent and leaves it where it is in the world.
+fn adopt(mut w: bxr.World, e: bxr.Entity, parent: Option<bxr.Entity>) fails { Fault } {
+    let up = parent
+    for _ in 0..64u64 {
+        let .Some(p) = up else { break }
+        if p == e { fail Fault { text: "An entity can't be inside itself or something it holds." } }
+        up = w.parent_of(p)
+    }
+    w.attach(e, parent)
+}
+
+// ── spawn and despawn ──────────────────────────────────────────────────────────────────────────
+
+fn Live.spawn(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    only(v, "spawn", [
+        "shape", "mesh", "position", "rotation", "scale", "size", "color", "tint", "opacity", "param", "material",
+        "shown", "name", "parent",
+    ])?
+    if w.count() >= bxr.MAX_INSTANCES { fail Fault { text: "The world is full: ${w.count()} entities, and it draws at most ${bxr.MAX_INSTANCES}." } }
+    let at = match v.get_view("position") {
+        .Some(p) => vec3(p, "position")?
+        .None => fail Fault { text: "spawn needs a \"position\", [x, y, z] in metres. The person's eyes are near [0, 1.6, 0], looking toward -z, when they start." }
+    }
+    let mesh = match v.get_view("mesh") {
+        .Some(m) => {
+            if v.get_view("shape") is .Some(_) { fail Fault { text: "Give \"shape\" or \"mesh\", not both." } }
+            find_mesh(w, m)?
+        }
+        .None => match v.get_view("shape") {
+            .Some(s) => l.shape(mut w, words(s, "shape")?)?
+            .None => fail Fault { text: "spawn needs a \"shape\" ($SHAPES) or a \"mesh\" from describe." }
+        }
+    }
+    let material = match v.get_view("material") {
+        .Some(m) => l.pick_material(mut w, m)?
+        .None => l.plain(mut w)?
+    }
+    let e = w.spawn(mesh, material, at)
+    // `set_one` reads the rest; material and mesh are already right, and reading them again is harmless.
+    let note = try { l.set_one(mut w, e, v)? } catch {
+        Fault { text } => { w.despawn(e); fail Fault { text } }
+    }
+    // A parent keeps things where they were in the world, but a spawn's position is relative to it.
+    if v.get_view("parent") is .Some(p) { if !p.is_null() {
+        w.set_pos(e, at)
+        if v.get_view("rotation") is .None { w.set_rot(e, math.Quat.IDENTITY) }
+        if v.get_view("scale") is .None { if v.get_view("size") is .None { w.set_scale(e, math.Vec3.ONE) } }
+    } }
+    l.owned.push(e)
+    step.changes.push(Change.Spawned { e, look: look(w, e) })
+    rows_reply(w, [e], note)
+}
+
+/// A white material for things spawned with only a colour.
+fn Live.plain(mut l: Live, mut w: bxr.World) -> bxr.MaterialId fails { Fault } {
+    if w.find_material("live plain") is .Some(id) { return id }
+    l.add_material(mut w, bxr.Material { roughness: 0.6 }, "live plain")?
+}
+
+fn Live.despawn(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    only(v, "despawn", ["entity", "entities", "force"])?
+    let force = match v.get_view("force") { .Some(b) => flag(b, "force")?, .None => false }
+    let all = l.targets(w, v)?
+    let k: u64 = 0
+    while k < all.len() {
+        for i in 0..w.slots() {
+            let .Some(e) = w.entity_at(i) else { continue }
+            if w.parent_of(e) == .Some(all[k]) && !all.contains(e) { all.push(e) }
+        }
+        k += 1
+    }
+    let removed: Vec<str> = []
+    let hidden: Vec<str> = []
+    // Children first, so undo puts parents back before them.
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let e = all[i]
+        let before = look(w, e)
+        if force || l.owned.contains(e) {
+            w.despawn(e)
+            step.changes.push(Change.Removed { e, look: before })
+            removed.push(id_text(e))
+        } else {
+            w.set_shown(e, false)
+            step.changes.push(Change.Edited { e, before, after: look(w, e) })
+            hidden.push(id_text(e))
+        }
+    }
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    if removed.len() > 0 { o.field<Vec<str>>("removed", removed) }
+    if hidden.len() > 0 {
+        o.field<Vec<str>>("hidden", hidden)
+        o.field_str("note", "The experience's code made these and may still use them, so they are hidden, not removed. Remove them for good in the source. \"force\": true removes them now, and stops the experience if its code still uses them.")
+    }
+    o.end_object()
+    o.finish()
+}
+
+// ── material and env ───────────────────────────────────────────────────────────────────────────
+
+fn Live.material(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    let name = match v.get_view("name") {
+        .Some(_) => new_name_of(v)?
+        .None => fail Fault { text: "material needs a \"name\": one that exists to change it, or a new one to make it. ${known_materials(w)}" }
+    }
+    let id = match material_named(w, name) {
+        .Some(id) => {
+            let before = w.material_at(id)
+            let after = read_looks(v, before, "material")?
+            w.update_material(id, after)
+            step.changes.push(Change.Material { id, before, after })
+            id
+        }
+        .None => {
+            if numbered(name, "material:") is .Some(_) { fail Fault { text: "There is no \"$name\". ${known_materials(w)}" } }
+            l.add_material(mut w, read_looks(v, bxr.Material { roughness: 0.6 }, "material")?, name)?
+        }
+    }
+    let users: u64 = 0
+    for i in 0..w.slots() { if w.entity_at(i) is .Some(e) { if w.material_of(e) == id { users += 1 } } }
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    put_material(mut o, w, id)
+    o.field_u64("used_by", users)
+    o.end_object()
+    o.finish()
+}
+
+/// Material labels such as `material:2` are allowed here, unlike in an entity's name.
+fn new_name_of(v: std.json.Value) -> str fails { Fault } {
+    let .Some(n) = v.get_view("name") else { return "" }
+    let s = words(n, "name")?
+    if numbered(s, "material:") is .Some(_) { return s }
+    let name = new_name(n)?
+    if name.is_empty() { fail Fault { text: "A material's name can't be empty." } }
+    name
+}
+
+fn env(mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    only(v, "env", [
+        "sun_direction", "sun_color", "sun_strength", "exposure", "fog_start", "fog_end", "sky_top", "sky_horizon", "sky_ground",
+    ])?
+    let before = w.env
+    let e = before
+    if v.get_view("sun_direction") is .Some(d) {
+        e.sun_dir = vec3(d, "sun_direction")?.try_normalize()
+            ?? fail Fault { text: "\"sun_direction\" is the way the light travels, such as [0, -1, 0] for straight down." }
+    }
+    if v.get_view("sun_color") is .Some(c) { e.sun_color = colour(c, "sun_color")? }
+    if v.get_view("sun_strength") is .Some(n) { e.sun_color = e.sun_color.scale(number_in(n, "sun_strength", 0.0, 100.0)?) }
+    if v.get_view("exposure") is .Some(n) { e.exposure = number_in(n, "exposure", 0.0, 32.0)? }
+    if v.get_view("fog_start") is .Some(n) { e.fog_start = number_in(n, "fog_start", 0.0, 100000.0)? }
+    if v.get_view("fog_end") is .Some(n) { e.fog_end = number_in(n, "fog_end", 0.0, 100000.0)? }
+    if v.get_view("sky_top") is .Some(c) { e.sky_top = colour(c, "sky_top")? }
+    if v.get_view("sky_horizon") is .Some(c) { e.sky_horizon = colour(c, "sky_horizon")? }
+    if v.get_view("sky_ground") is .Some(c) { e.sky_ground = colour(c, "sky_ground")? }
+    if e.fog_start > 0.0 && e.fog_end <= e.fog_start { fail Fault { text: "Fog needs \"fog_end\" beyond \"fog_start\"; \"fog_start\": 0 turns it off." } }
+    if v.len() > 1 {
+        w.env = e
+        step.changes.push(Change.Env { before, after: e })
+    }
+    let o = std.json.Writer.new()
+    o.begin_object()
+    o.field_bool("ok", true)
+    o.key("env")
+    put_env(mut o, w.env)
+    o.end_object()
+    o.finish()
+}

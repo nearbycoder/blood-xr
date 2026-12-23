@@ -1,0 +1,207 @@
+/// What a head or a hand points at, down to the triangle.
+namespace bxr.live
+
+fn fetch(w: bxr.World, id: bxr.MeshId) -> bxr.geo.Mesh {
+    let info: [u32; 4] = [0; 4]
+    w.mesh_info(id.raw, mut info)
+    let m = bxr.geo.Mesh {
+        verts: Vec.filled(info[0].to_u64() * bxr.abi.VERTEX_STRIDE, 0.0)
+        indices: Vec.filled(info[1].to_u64(), 0)
+    }
+    w.copy_mesh(id.raw, mut m.verts, mut m.indices)
+    m
+}
+
+fn has_triangles(w: bxr.World, id: bxr.MeshId) -> bool {
+    let info: [u32; 4] = [0; 4]
+    w.mesh_info(id.raw, mut info)
+    info[1] > 0
+}
+
+/// True if neither the entity nor anything above it is hidden.
+fn visible(w: bxr.World, e: bxr.Entity) -> bool {
+    let at = e
+    while w.shown(at) { at = w.parent_of(at) ?? return true }
+    false
+}
+
+fn corner(m: bxr.geo.Mesh, i: u64) -> math.Vec3 {
+    let at = i * bxr.abi.VERTEX_STRIDE
+    math.Vec3.new(m.verts[at], m.verts[at + 1], m.verts[at + 2])
+}
+
+@derive(Copy)
+struct Ray { from: math.Vec3, dir: math.Vec3 }
+
+@derive(Copy)
+struct Hit { e: bxr.Entity, away: f32, exact: bool }
+
+/// A shaky hand misses small things: passing this close to one, in radians, still counts.
+const NEARLY: f32 = 0.05
+const BESIDE: f32 = 0.35
+
+/// The first thing a ray meets. `held` is something small the ray starts inside of, which is what
+/// a controller's own model or a held object looks like.
+fn cast(w: bxr.World, r: Ray) -> (Option<Hit>, Option<bxr.Entity>) {
+    let best: Option<Hit> = .None
+    let near = std.f32.INFINITY
+    let held: Option<bxr.Entity> = .None
+    let close: Option<Hit> = .None
+    let close_angle = NEARLY
+    let mesh_id = bxr.MeshId { raw: std.u32.MAX }
+    let mesh = bxr.geo.Mesh.new()
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        if !w.pickable(e) || !visible(w, e) { continue }
+        let pos = w.world_pos(e)
+        let s = w.world_scale(e)
+        if s.x.abs() < 0.000001 || s.y.abs() < 0.000001 || s.z.abs() < 0.000001 { continue }
+        let id = w.mesh_of(e)
+        let (lo, hi) = w.mesh_bounds(id)
+        if lo == hi { continue }
+        let back = w.world_rot(e).conjugate()
+        // Not normalized, so a distance along it is a distance in the world.
+        let local = Ray { from: back.mul_vec3(r.from.sub(pos)).div(s), dir: back.mul_vec3(r.dir).div(s) }
+        let size = hi.sub(lo).mul(s.abs())
+        let small = std.f32.max(size.x, std.f32.max(size.y, size.z)) < 0.6
+        if small && within(local.from, lo, hi) {
+            held = .Some(e)
+            continue
+        }
+        if box_hit(local, lo, hi) is .Some(t) {
+            if t >= near { continue }
+            // The host keeps the triangles of a mesh it loaded.
+            if !has_triangles(w, id) {
+                near = t
+                best = .Some(Hit { e, away: t, exact: false })
+                continue
+            }
+            if mesh_id != id { mesh = fetch(w, id); mesh_id = id }
+            if mesh_hit(local, mesh, near) is .Some(d) {
+                near = d
+                best = .Some(Hit { e, away: d, exact: true })
+            }
+            continue
+        }
+        if small {
+            let to = pos.sub(r.from)
+            let away = to.length()
+            if away < 0.05 { continue }
+            let half = std.f32.max(size.x, std.f32.max(size.y, size.z)) * 0.5
+            let angle = std.f32.acos(std.f32.clamp(to.dot(r.dir) / away, -1.0, 1.0)) - std.f32.atan(half / away)
+            if angle < close_angle { close_angle = angle; close = .Some(Hit { e, away, exact: false }) }
+        }
+    }
+    // Prefer the near miss only when it is in front of whatever the ray went on to hit.
+    if close is .Some(c) { if c.away < near - BESIDE { return (.Some(c), held) } }
+    (best, held)
+}
+
+fn within(p: math.Vec3, lo: math.Vec3, hi: math.Vec3) -> bool {
+    p.x > lo.x && p.y > lo.y && p.z > lo.z && p.x < hi.x && p.y < hi.y && p.z < hi.z
+}
+
+/// Distance to a box, 0 from inside it.
+fn box_hit(r: Ray, lo: math.Vec3, hi: math.Vec3) -> Option<f32> {
+    let enter: f32 = 0.0
+    let leave = std.f32.INFINITY
+    let from = [r.from.x, r.from.y, r.from.z]
+    let dir = [r.dir.x, r.dir.y, r.dir.z]
+    let low = [lo.x, lo.y, lo.z]
+    let high = [hi.x, hi.y, hi.z]
+    for k in 0..3u64 {
+        if dir[k].abs() < 0.0000001 {
+            if from[k] < low[k] || from[k] > high[k] { return .None }
+            continue
+        }
+        let a = (low[k] - from[k]) / dir[k]
+        let c = (high[k] - from[k]) / dir[k]
+        enter = std.f32.max(enter, std.f32.min(a, c))
+        leave = std.f32.min(leave, std.f32.max(a, c))
+    }
+    // The slack keeps flat meshes, whose box has no thickness.
+    if enter <= leave + 0.0001 { .Some(enter) } else { .None }
+}
+
+/// The nearest triangle, from either side, closer than `limit`.
+fn mesh_hit(r: Ray, m: bxr.geo.Mesh, limit: f32) -> Option<f32> {
+    let near = limit
+    for t in 0..m.indices.len() / 3 {
+        let a = corner(m, m.indices[t * 3].to_u64())
+        let ab = corner(m, m.indices[t * 3 + 1].to_u64()).sub(a)
+        let ac = corner(m, m.indices[t * 3 + 2].to_u64()).sub(a)
+        let p = r.dir.cross(ac)
+        let det = ab.dot(p)
+        if det == 0.0 { continue }
+        let from = r.from.sub(a)
+        let u = from.dot(p) / det
+        if !(u >= 0.0 && u <= 1.0) { continue }
+        let q = from.cross(ab)
+        let v = r.dir.dot(q) / det
+        if !(v >= 0.0 && u + v <= 1.0) { continue }
+        let d = ac.dot(q) / det
+        if d > 0.0 && d < near { near = d }
+    }
+    if near < limit { .Some(near) } else { .None }
+}
+
+/// A pose of 7 numbers is how the host's input buffer has it after a frame: the head is where the
+/// player stands in the world, but hands are still where they are in the room.
+fn read_ray(w: bxr.World, v: std.json.Value, what: str) -> Ray fails { Fault } {
+    if v.is_array() && v.len() == 7 {
+        let n: [f32; 7] = [0.0; 7]
+        for i in 0..7u64 { if v.at_view(i) is .Some(x) { n[i] = number(x, what)? } }
+        let q = math.Quat.from_xyzw(n[3], n[4], n[5], n[6]).try_normalize() ?? fail Fault { text: "\"$what\" has a rotation of all zeros." }
+        let from = math.Vec3.new(n[0], n[1], n[2])
+        let dir = q.mul_vec3(math.Vec3.NEG_Z)
+        if what == "head" { return Ray { from, dir } }
+        return Ray { from: w.rig.point_to_world(from), dir: w.rig.rot().mul_vec3(dir) }
+    }
+    if v.is_object() {
+        only(v, what, ["from", "direction"])?
+        if v.get_view("from") is .Some(f) { if v.get_view("direction") is .Some(d) {
+            let dir = vec3(d, "direction")?.try_normalize() ?? fail Fault { text: "\"direction\" can't be all zeros." }
+            return Ray { from: vec3(f, "from")?, dir }
+        } }
+    }
+    fail Fault { text: "\"$what\" is a pose of 7 numbers (position, then quaternion x, y, z, w), or {\"from\": [x, y, z], \"direction\": [x, y, z]}." }
+}
+
+fn pick(w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    let rays = ["right", "left", "head"]
+    only(v, "pick", rays)?
+    let o = std.json.Writer.new()
+    let best = ""
+    let asked = false
+    o.begin_object()
+    o.field_bool("ok", true)
+    for name in rays {
+        let .Some(given) = v.get_view(name) else { continue }
+        if given.is_null() { continue }
+        asked = true
+        let r = read_ray(w, given, name)?
+        let (hit, held) = cast(w, r)
+        o.key(name)
+        o.begin_object()
+        match hit {
+            .Some(h) => {
+                put_row_fields(mut o, w, h.e)
+                put_field(mut o, "distance", h.away)
+                put_vec3(mut o, "point", r.from.add(r.dir.scale(h.away)))
+                if !h.exact { o.field_bool("roughly", true) }
+                if best.is_empty() { best = id_text(h.e) }
+            }
+            .None => { o.field_null("id") }
+        }
+        if held is .Some(e) {
+            o.field_str("holding", id_text(e))
+            let n = w.name(e)
+            if !n.is_empty() { o.field_str("holding_name", n) }
+        }
+        o.end_object()
+    }
+    if !asked { fail Fault { text: "pick needs at least one of \"right\", \"left\" and \"head\", each a pose of 7 numbers." } }
+    if best.is_empty() { o.field_null("best") } else { o.field_str("best", best) }
+    o.end_object()
+    o.finish()
+}

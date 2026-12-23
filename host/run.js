@@ -31,13 +31,25 @@ class App {
   /** What stopped the experience, if something did. */
   error = null;
   x = null;
+  /** The live-editing client, on a page the bridge in tools/live serves. */
+  live = null;
+  /** Where the running experience came from, and which build it is if its server says. */
+  url = null;
+  build = null;
+  /** What its links and files are relative to. */
+  base = null;
   #options;
   #canvas;
   #loader = null;
   #textures = new Map();
+  /** Files the renderer and the sound hold, by kind and id, and those kept from before a swap. */
+  #held = new Map();
+  #kept = new Map();
   #prefix = '';
   #last = 0;
   #music = null;
+  #tune = '';
+  #tuneKept = false;
   #shown = true;
   #ticking = false;
   #opening = 0;
@@ -47,7 +59,7 @@ class App {
   #lostAt = 0;
   #hushed = false;
   // What each hand held when the experience was opened: buttons, then whether its pointer was in use.
-  #held = new Uint32Array(4);
+  #presses = new Uint32Array(4);
   #listeners = new AbortController();
 
   constructor(canvas, renderer, options) {
@@ -102,7 +114,9 @@ class App {
   async open(url, { base = document.baseURI } = {}) {
     const turn = ++this.#opening;
     const from = new URL(url, base);
-    const next = await Experience.load(fetch(from));
+    const wasm = fetch(from);
+    const next = await Experience.load(wasm);
+    const build = (await wasm).headers.get('x-bxr-build');
     if (turn !== this.#opening) {
       next.free();
       return false;
@@ -112,18 +126,33 @@ class App {
       throw new ExperienceError('mode', `The experience was not made for ${this.mode === 'immersive-ar' ? 'AR' : 'VR'}.`);
     }
     this.#close();
-    this.x = next;
-    this.base = base;
-    this.error = null;
     this.#last = 0;
-    this.#held.fill(~0);
+    this.url = from;
+    this.base = base;
+    this.build = build;
+    this.#presses.fill(~0);
     this.#hushed = true;
     this.#prefix = `bxr:${from.pathname}:`;
-    this.#restoreSaved();
-    this.#loader = createLoader({ renderer: this.renderer, experience: next, audio: this.audio, base });
+    this.restoreSaved(next);
+    this.#adopt(next);
     if (this.xr) this.#setFrameRate();
-    this.#start();
+    this.live?.opened();
     return true;
+  }
+
+  #adopt(next) {
+    this.#loader?.dispose();
+    this.#textures.clear();
+    this.x = next;
+    this.error = null;
+    const experience = {
+      loaded: (kind, id, radius, triangles) => {
+        this.#held.set(`${kind} ${id}`, { url: next.loads.get(`${kind} ${id}`), radius, triangles });
+        next.loaded(kind, id, radius, triangles);
+      },
+    };
+    this.#loader = createLoader({ renderer: this.renderer, experience, audio: this.audio, base: this.base });
+    this.#start();
   }
 
   // `openSession` does this for the experience that opened the session.
@@ -135,12 +164,46 @@ class App {
     if (wanted !== session.frameRate) session.updateTargetFrameRate(wanted).catch(() => {});
   }
 
+  /**
+   * Runs `next`, another build of the same experience, from the next frame on. Returns the one it
+   * replaces, still alive, so that it can be swapped back. Files that `next` asks for again and the
+   * same music carry on without a gap.
+   */
+  swap(next) {
+    const old = this.x;
+    next.input.set(old.input);
+    // The renderer holds the other one's meshes and materials, so send this one's.
+    next.meshRevs.length = 0;
+    next.meshRev = next.materialRev = -1;
+    // One that ran before won't ask for its files again, and its ids may have been reused since.
+    this.#kept = next.loads.size ? new Map() : this.#held;
+    this.#held = new Map();
+    this.#tuneKept = true;
+    this.#adopt(next);
+    for (const [key, url] of next.loads) this.#load(url, ...key.split(' ').map(Number));
+    return old;
+  }
+
+  #load(url, kind, id) {
+    const key = `${kind} ${id}`;
+    this.x.loads.set(key, url);
+    if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
+    const kept = this.#kept.get(key);
+    if (kept?.url === url) {
+      this.#held.set(key, kept);
+      this.x.loaded(kind, id, kept.radius, kept.triangles);
+    } else this.#loader.handle(url, kind, id);
+  }
+
   #close() {
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
     this.#music?.stop();
     this.#music = null;
+    this.#tune = '';
+    this.#held = new Map();
+    this.#kept = new Map();
     this.x?.free();
     this.x = null;
     this.#drawn = false;
@@ -173,6 +236,7 @@ class App {
       session.requestAnimationFrame(tick);
       const pose = frame.getViewerPose(xr.space);
       if (!pose || !this.#ready(now)) return;
+      const started = performance.now();
       try {
         input.write(frame, pose, this.x.input);
         if (!this.#step(now)) return;
@@ -180,7 +244,9 @@ class App {
         renderer.drawXR(this.x, frame, pose);
       } catch (error) {
         this.#fail(error);
+        return;
       }
+      this.live?.drawn(now, performance.now() - started);
     };
     session.requestAnimationFrame(tick);
     return xr;
@@ -261,6 +327,7 @@ class App {
     if (!this.#ready(now)) return;
     const { width, height } = this.#canvas;
     const dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
+    const started = performance.now();
     try {
       this.controls.write(this.x.input, width, height, dt);
       if (!this.#step(now)) return;
@@ -268,7 +335,9 @@ class App {
       this.#drawn = true;
     } catch (error) {
       this.#fail(error);
+      return;
     }
+    this.live?.drawn(now, performance.now() - started);
   };
 
   /** Whether there is something to run and something to draw it with. */
@@ -299,7 +368,7 @@ class App {
 
   // The press that opened this experience was meant for the last one, so it stays hidden until it ends.
   #hush(input) {
-    const held = this.#held;
+    const held = this.#presses;
     let any = 0;
     for (let i = 0; i < 2; i++) {
       const hand = abi.IN_HANDS + i * abi.HAND_STRIDE;
@@ -324,8 +393,15 @@ class App {
     input[abi.IN_DT] = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
     input[abi.IN_BEAT] = this.#music?.playing ? this.#music.position() : abi.NO_BEAT;
     this.#last = now;
-    // A trap in here leaves the experience's state locked, so there is no next frame.
-    x.frame();
+    try {
+      x.frame();
+    } catch (error) {
+      // A trap leaves the experience's state locked, so there is no next frame. Live editing can
+      // start it again, or wait in the headset for code that works.
+      if (!this.live) throw error;
+      if (!this.live.trapped(error)) this.error = error;
+      return false;
+    }
     x.sync(renderer);
     renderer.begin(x);
     this.audio.listen(x.input);
@@ -357,10 +433,7 @@ class App {
           break;
         case abi.EVENT_LOAD: {
           const url = x.text(a);
-          const kind = x.events[at + 2];
-          const id = x.events[at + 3];
-          if (kind === abi.LOAD_TEXTURE) this.#textures.set(id, url);
-          this.#loader.handle(url, kind, id);
+          this.#load(url, x.events[at + 2], x.events[at + 3]);
           break;
         }
         case abi.EVENT_SAVE:
@@ -392,6 +465,11 @@ class App {
   }
 
   async #playMusic(bpm, seed, volume) {
+    const tune = `${bpm} ${seed} ${volume}`;
+    const kept = this.#tuneKept && tune === this.#tune;
+    this.#tuneKept = false;
+    this.#tune = tune;
+    if (kept) return;
     this.#music?.stop();
     this.#music = null;
     if (!(bpm > 0)) return;
@@ -410,11 +488,12 @@ class App {
     } catch { /* see above */ }
   }
 
-  #restoreSaved() {
+  /** Hands an experience what it saved on earlier visits. */
+  restoreSaved(x) {
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key.startsWith(this.#prefix)) this.x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
+        if (key.startsWith(this.#prefix)) x.restore(key.slice(this.#prefix.length), localStorage.getItem(key));
       }
     } catch { /* see above */ }
   }
@@ -441,5 +520,7 @@ export async function run(canvas, wasmUrl, options = {}) {
     app.dispose();
     throw error;
   }
+  // The bridge in tools/live marks the pages it serves. A published page has no mark.
+  if (document.querySelector('meta[name="bxr-live"]')) (await import('./live/index.js')).start(app, canvas);
   return app;
 }

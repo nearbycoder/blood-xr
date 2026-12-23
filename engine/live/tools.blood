@@ -1,0 +1,71 @@
+/// Verbs an experience offers to an agent, beyond editing entities.
+///
+/// An experience declares `pub const TOOLS: str`, a JSON array of `{"name", "description",
+/// "params"}` where `params` is a JSON schema, and answers in
+/// `pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str`. `args` is a JSON
+/// object. Return "" for a name you don't know.
+///
+/// Two names are reserved and optional. `@save` returns the game's state as text, and `@load`
+/// receives it in the rebuilt code after a hot reload.
+namespace bxr.live
+
+pub struct Call { pub name: str, pub args: str }
+
+/// Reads `{"op":"tool","name":...,"args":{...}}`. `.None` leaves the request to [`Live.handle`].
+pub fn Live.tool_call(l: Live, request: [u8]) -> Option<Call> {
+    let v = parse(request) catch { Fault { .. } => return .None }
+    if (v.get_view("op")?.as_str() ?? "") != "tool" { return .None }
+    let name = v.get_view("name")?.as_str()?
+    if !tool_names(l.tools).contains(name) { return .None }
+    let args = match v.get_view("args") { .Some(a) => a.encode(), .None => "{}" }
+    .Some(Call { name, args })
+}
+
+/// Wraps what an experience's `tool` returned.
+pub fn tool_reply(name: str, result: str) -> Vec<u8> {
+    let o = std.json.Writer.new()
+    o.begin_object()
+    if result.is_empty() {
+        o.field_bool("ok", false)
+        o.field_str("error", "The experience lists \"$name\" in TOOLS but its tool function doesn't answer it.")
+    } else {
+        o.field_bool("ok", true)
+        o.field_str("result", result)
+    }
+    o.end_object()
+    std.bytes.of_str(o.finish())
+}
+
+fn tool_names(tools: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(tools) catch { std.json.Bad { .. } => return out }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(t) { if t.get_view("name") is .Some(n) { if n.as_str() is .Some(s) { out.push(s) } } }
+    }
+    out
+}
+
+fn put_tool_names(mut o: std.json.Writer, tools: str) {
+    o.begin_array()
+    for n in tool_names(tools) { o.str(n) }
+    o.end_array()
+}
+
+/// `TOOLS` as it can be put in a reply, or an empty list when it isn't JSON.
+fn Live.tool_list(l: Live) -> str {
+    let v = std.json.Value.parse(l.tools) catch { std.json.Bad { .. } => return "[]" }
+    if v.is_array() { v.encode() } else { "[]" }
+}
+
+/// A number from a tool's `args`.
+pub fn number_arg(args: str, key: str) -> Option<f32> {
+    let v = std.json.Value.parse(args) catch { std.json.Bad { .. } => return .None }
+    let n = v.get_view(key)?.as_f64()?
+    if n >= -FAR && n <= FAR { .Some(n.to_f32()) } else { .None }
+}
+
+/// A string from a tool's `args`.
+pub fn text_arg(args: str, key: str) -> Option<str> {
+    let v = std.json.Value.parse(args) catch { std.json.Bad { .. } => return .None }
+    v.get_view(key)?.as_str()
+}

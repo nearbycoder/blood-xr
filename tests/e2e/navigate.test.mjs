@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { open } from './browser.mjs';
-import { buildPortal } from './portal.mjs';
+import { buildPortal, buildPublished } from './portal.mjs';
 
 buildPortal();
+buildPublished();
 
 async function rooms(t, options = { headset: true }) {
   const it = await open('/fixtures/portal/', options);
@@ -59,6 +60,35 @@ test('a link inside the headset opens in place, once, and back works', async (t)
   await page.goBack();
   await page.waitForFunction(() => document.querySelector('h1')?.textContent === 'First room');
   await arrive('/fixtures/portal/');
+  assert.deepEqual(errors, []);
+});
+
+test('development and published builds both open in the headset', async (t) => {
+  const { page, errors, inside, enter, trigger } = await rooms(t);
+  const visit = async (file) => {
+    await page.route('**/portal/next/', (route) => route.fulfill({
+      contentType: 'text/html', body: `<title>${file}</title><blood-xr src="../../../dist/${file}"></blood-xr>`,
+    }));
+    await enter();
+    await trigger(1);
+    await page.waitForFunction((name) => document.title === name, file);
+    const from = await page.evaluate(() => document.querySelector('blood-xr').app.frames);
+    await page.waitForFunction((n) => document.querySelector('blood-xr').app.frames > n + 10, from);
+    assert.ok(await inside());
+    const seen = await page.evaluate(() => {
+      const { app } = document.querySelector('blood-xr');
+      return { live: 'bxr_command' in app.x.e, client: app.live, draws: app.renderer.stats.draws > 0 };
+    });
+    await trigger(0);
+    // The fixture above has no script, so go back before the page is loaded for real.
+    await page.goBack();
+    await page.waitForFunction(() => document.title === 'First room');
+    await page.evaluate(() => document.querySelector('blood-xr').app.leave());
+    await page.waitForFunction(() => !document.querySelector('blood-xr').app.session);
+    return seen;
+  };
+  assert.deepEqual(await visit('hello.wasm'), { live: true, client: null, draws: true });
+  assert.deepEqual(await visit('hello.publish.wasm'), { live: false, client: null, draws: true });
   assert.deepEqual(errors, []);
 });
 

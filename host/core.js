@@ -38,8 +38,10 @@ export class Experience {
   /** Rejects with an `ExperienceError`. */
   static async load(source) {
     try {
-      const { instance } = await instantiate(source);
-      return new Experience(instance.exports);
+      const { instance, module } = await instantiate(source);
+      const x = new Experience(instance.exports);
+      x.module = module;
+      return x;
     } catch (error) {
       if (error instanceof ExperienceError) throw error;
       // A download that breaks off half way fails as a TypeError or an AbortError.
@@ -78,6 +80,8 @@ export class Experience {
       scratch: 1024,
     };
     this.at = Object.fromEntries(Object.entries(this.size).map(([name, n]) => [name, this.#alloc(n)]));
+    /** URLs of the files it has asked for, by `${kind} ${id}`. */
+    this.loads = new Map();
     this.meshRevs = [];
     this.meshRev = 0;
     this.materialRev = 0;
@@ -139,6 +143,8 @@ export class Experience {
       const [vertices, indices, rev] = this.scratch;
       if (this.meshRevs[id] === rev) continue;
       this.meshRevs[id] = rev;
+      // Nothing draws an empty mesh, and the renderer may hold one loaded from a file under this id.
+      if (!indices) continue;
       const words = vertices * abi.VERTEX_STRIDE;
       const v = this.#alloc(words);
       const i = this.#alloc(indices);
@@ -181,6 +187,44 @@ export class Experience {
   supports(mode) {
     const wanted = this.wants & (abi.WANT_VR | abi.WANT_AR);
     return wanted === 0 || (wanted & (mode === 'immersive-ar' ? abi.WANT_AR : abi.WANT_VR)) !== 0;
+  }
+
+  // ── Live editing. Published builds lack these exports; see engine/live. ──
+
+  /** Calls a live export with byte arguments and returns the bytes of its reply. */
+  #live(name, ...args) {
+    const { e } = this;
+    const at = args.map((bytes) => {
+      if (!bytes.length) return 0;
+      const p = e.blood_alloc(bytes.length, 16) >>> 0;
+      if (!p) throw new ExperienceError('memory', `Out of memory allocating ${bytes.length} bytes.`);
+      new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
+      return p;
+    });
+    const n = e[name](this.h, ...args.flatMap((bytes, i) => [at[i], bytes.length])) >>> 0;
+    args.forEach((bytes, i) => at[i] && e.blood_free(at[i], bytes.length));
+    const p = e.blood_alloc(n, 16) >>> 0;
+    if (!p) throw new ExperienceError('memory', `Out of memory allocating ${n} bytes.`);
+    e.bxr_reply(this.h, p, n);
+    const reply = new Uint8Array(e.memory.buffer, p, n).slice();
+    e.blood_free(p, n);
+    this.#view();
+    return reply;
+  }
+
+  /** One live-editing request, JSON in and JSON out. Call between frames. */
+  command(request) {
+    return decoder.decode(this.#live('bxr_command', encoder.encode(request)));
+  }
+
+  /** The running world as bytes, for `resume` on a rebuilt module. */
+  snapshot() {
+    return this.#live('bxr_snapshot');
+  }
+
+  /** Brings a running world into this fresh one. `base` is how the old module starts. */
+  resume(base, now) {
+    return JSON.parse(decoder.decode(this.#live('bxr_resume', base, now)));
   }
 
   /** Lets go of its state. One that has trapped can't be freed; its memory goes with this object. */
