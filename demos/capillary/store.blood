@@ -1,0 +1,148 @@
+/// The drawing as text, small enough to keep in the browser: six characters a node.
+///
+/// A node is stored as the step from its parent, in sixths of a millimetre. The step is measured from
+/// where the reader will have put the parent, so rounding never adds up along a vessel.
+namespace capillary
+
+const LETTERS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
+const GRAIN: f32 = 0.00016
+/// The first character of a drawing, for when this changes.
+const FORMAT: u8 = 'b'
+
+const F_ROOT: u32 = 1
+/// Doesn't grow from the node before it, so its parent's number follows.
+const F_FORK: u32 = 2
+const F_FLOWER: u32 = 4
+
+priv fn put(mut out: Vec<u8>, letters: [u8], v: u32, chars: u32) {
+    for k in 0..chars { out.push(letters[(v >> (k * 6) & 63).to_u64()]) }
+}
+
+priv fn steps(v: f32, bits: u32) -> u32 {
+    let half = (1u32 << (bits - 1)).to_f32()
+    (std.f32.clamp(std.f32.floor(v / GRAIN + 0.5), 1.0 - half, half - 1.0) + half).to_u32()
+}
+
+priv fn metres(v: u32, bits: u32) -> f32 { (v.to_f32() - (1u32 << (bits - 1)).to_f32()) * GRAIN }
+
+/// Radii from 0.6 to 24 mm on 64 even ratios.
+priv fn radius_code(r: f32) -> u32 { std.f32.clamp(std.f32.ln(std.f32.max(r, 0.0006) / 0.0006) * 17.07 + 0.5, 0.0, 63.0).to_u32() }
+
+priv fn radius_of(code: u32) -> f32 { 0.0006 * std.f32.exp(code.to_f32() / 17.07) }
+
+/// Writes everything healthy. Acts keep their order, so undo still works after a visit.
+pub fn Plant.save(p: Plant) -> str {
+    let letters: [u8] = LETTERS
+    let out: Vec<u8> = Vec.with_capacity(p.used * 7 + 16)
+    out.push(FORMAT)
+    let place: Vec<math.Vec3> = Vec.from_fn(p.high, { _ => math.Vec3.ZERO })
+    let number: Vec<u32> = Vec.from_fn(p.high, { _ => NONE })
+    let flowers: Vec<bool> = Vec.from_fn(p.high, { _ => false })
+    for f in p.flowers { if f.node.to_u64() < p.high { flowers[f.node.to_u64()] = true } }
+    let stack: Vec<u32> = []
+    let count: u32 = 0
+    let last = NONE
+    let roots: Vec<u64> = []
+    for i in 0..p.high { if p.healthy(i.to_u32()) && p.up[i] == NONE { roots.push(p.act[i].to_u64() << 32 | i) } }
+    roots.sort()
+    let act = NONE
+    for r in roots {
+        stack.push((r & 0xffff_ffff).to_u32())
+        while stack.len() != 0 {
+            let i = stack.pop() ?? 0
+            let n = i.to_u64()
+            let up = p.up[n]
+            let head = radius_code(p.goal[n]) << 3 | (if flowers[n] { F_FLOWER } else { 0 })
+            if up == NONE {
+                let fresh: u32 = if p.act[n] != act { 4 } else { 0 }
+                act = p.act[n]
+                put(mut out, letters, head | F_ROOT | (p.kind[n].to_u32() | fresh) << 9, 3)
+                let q = [steps(p.pos[n].x, 18), steps(p.pos[n].y, 18), steps(p.pos[n].z, 18)]
+                for v in q { put(mut out, letters, v, 3) }
+                place[n] = math.Vec3.new(metres(q[0], 18), metres(q[1], 18), metres(q[2], 18))
+            } else {
+                let u = up.to_u64()
+                let d = p.pos[n].sub(place[u])
+                let q = [steps(d.x, 9), steps(d.y, 9), steps(d.z, 9)]
+                put(mut out, letters, head | (if up != last { F_FORK } else { 0 }) | q[0] << 9, 3)
+                put(mut out, letters, q[1] | q[2] << 9, 3)
+                if up != last { put(mut out, letters, number[u], 3) }
+                place[n] = place[u].add(math.Vec3.new(metres(q[0], 9), metres(q[1], 9), metres(q[2], 9)))
+            }
+            number[n] = count
+            count += 1
+            last = i
+            let c = p.kid[n]
+            while c != NONE {
+                if p.healthy(c) { stack.push(c) }
+                c = p.next[c.to_u64()]
+            }
+        }
+    }
+    std.bytes.Bytes.from_vec(move out).to_str() ?? ""
+}
+
+priv struct Reader { bytes: Vec<u8>, at: u64, bad: bool }
+
+priv fn Reader.take(mut r: Reader, chars: u32) -> u32 {
+    let v: u32 = 0
+    for k in 0..chars {
+        if r.at >= r.bytes.len() { r.bad = true; return 0 }
+        let b = r.bytes[r.at].to_u32()
+        r.at += 1
+        let x: u32 = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 90 { b - 55 } else if b >= 97 && b <= 122 { b - 61 } else if b == 45 { 62 } else if b == 95 { 63 } else { r.bad = true; 0 }
+        v |= x << (k * 6)
+    }
+    v
+}
+
+/// Puts a saved drawing back, growing again from its roots over a few seconds. Text that isn't a
+/// drawing adds whatever came before the damage. Returns how many nodes came back.
+pub fn Plant.load(mut p: Plant, text: str) -> u64 {
+    let bytes: [u8] = text
+    if bytes.len() < 2 || bytes[0] != FORMAT { return 0 }
+    let own: Vec<u8> = []
+    for b in bytes { own.push(b) }
+    let r = Reader { bytes: move own, at: 1, bad: false }
+    let nodes: Vec<u32> = []
+    let act: u32 = 0
+    let line: u32 = 0
+    let last = NONE
+    while r.at < r.bytes.len() && !r.bad {
+        let head = r.take(3)
+        let radius = radius_of(head >> 3 & 63)
+        let made = NONE
+        if (head & F_ROOT) != 0 {
+            let at = math.Vec3.new(metres(r.take(3), 18), metres(r.take(3), 18), metres(r.take(3), 18))
+            if r.bad { break }
+            if (head >> 11 & 1) != 0 || act == 0 { act = p.new_act() }
+            line = p.new_line()
+            made = p.add(NONE, at, radius, Strain { act, kind: head >> 9 & 3, line }) ?? break
+        } else {
+            let rest = r.take(3)
+            let up = last
+            if (head & F_FORK) != 0 {
+                let k = r.take(3).to_u64()
+                if k >= nodes.len() { break }
+                up = nodes[k]
+                line = p.new_line()
+            }
+            if r.bad || up == NONE { break }
+            let step = math.Vec3.new(metres(head >> 9, 9), metres(rest & 511, 9), metres(rest >> 9, 9))
+            let kind = p.kind[up.to_u64()].to_u32()
+            made = p.add(up, p.pos[up.to_u64()].add(step), radius, Strain { act, kind, line }) ?? break
+        }
+        p.settle(made)
+        let wait = std.f32.min(p.dist[made.to_u64()] * 1.6, 4.0)
+        p.born[made.to_u64()] = p.clock + wait
+        if (head & F_FLOWER) != 0 {
+            let up = p.up[made.to_u64()]
+            let dir = if up == NONE { math.Vec3.Y } else { p.pos[made.to_u64()].sub(p.pos[up.to_u64()]).normalize_or_zero() }
+            let h = habit(p.kind[made.to_u64()].to_u32())
+            p.bloom(made, dir, h.petal * p.rng.range(0.7, 1.15), wait + 0.6)
+        }
+        nodes.push(made)
+        last = made
+    }
+    nodes.len()
+}

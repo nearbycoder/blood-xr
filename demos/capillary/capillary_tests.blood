@@ -1,0 +1,316 @@
+namespace capillary
+
+/// Draws a straight stroke of `metres` along X at height `y`.
+fn stroke(mut p: Plant, y: f32, metres: f32, kind: u32, sym: Symmetry) -> Pen {
+    let act = p.new_act()
+    let pen = Pen.start(mut p, math.Vec3.new(-0.2, y, 0.0), 0.007, kind, sym, act)
+    let n = (metres / 0.01).to_u64()
+    for i in 1..=n { pen.draw(mut p, math.Vec3.new(-0.2 + i.to_f32() * 0.01, y, 0.0), 0.007) }
+    pen.lift(mut p)
+    pen
+}
+
+fn run(mut p: Plant, seconds: f32) { for _ in 0..(seconds * 60.0).to_u64() { p.step(1.0 / 60.0) } }
+
+fn near_to(a: math.Vec3, b: math.Vec3, by: f32) -> bool { a.distance(b) <= by }
+
+/// Every link of the forest agrees with its other end.
+fn sound(p: Plant) -> bool {
+    let n: u64 = 0
+    for i in 0..NODES {
+        if (p.state[i] & ALIVE) == 0 { continue }
+        n += 1
+        if i >= p.high { return false }
+        let c = p.kid[i]
+        while c != NONE {
+            if !p.alive(c) || p.up[c.to_u64()] != i.to_u32() { return false }
+            c = p.next[c.to_u64()]
+        }
+        if p.up[i] != NONE && !p.alive(p.up[i]) { return false }
+    }
+    n == p.used
+}
+
+test "a stroke is a chain of even steps" {
+    let p = Plant.new(1)
+    let _ = stroke(mut p, 0.0, 0.4, BONE, Symmetry {})
+    let long: u64 = 0
+    for i in 0..p.high {
+        let up = p.up[i]
+        if up == NONE { continue }
+        let d = p.pos[i].distance(p.pos[up.to_u64()])
+        if p.kid[i] != NONE { assert (d - 0.0168).abs() < 0.0002 }
+        long += 1
+    }
+    assert long >= 23 && long <= 26
+    assert sound(p)
+}
+
+test "a stroke comes alive, and then it stops" (seed: u64) {
+    let p = Plant.new(seed)
+    let _ = stroke(mut p, 0.0, 0.5, ARTERY, Symmetry {})
+    let drawn = p.used
+    run(mut p, 6.0)
+    let grown = p.used
+    assert grown > drawn + 12
+    run(mut p, 6.0)
+    let settled = p.used
+    assert !p.busy()
+    run(mut p, 20.0)
+    assert p.used == settled
+    assert sound(p)
+}
+
+test "scribbling in one place can't fill the view" {
+    let p = Plant.new(3)
+    for k in 0..60u64 {
+        let _ = stroke(mut p, k.to_f32() * 0.004, 0.4, ARTERY, Symmetry {})
+        run(mut p, 0.3)
+    }
+    run(mut p, 12.0)
+    assert !p.busy()
+    // 60 bare strokes are 1500 nodes. Crowding keeps the branches to little more than that again.
+    assert p.used < 4200
+}
+
+test "vessels find each other" {
+    let p = Plant.new(5)
+    for k in 0..5u64 { let _ = stroke(mut p, k.to_f32() * 0.12, 0.5, VEIN, Symmetry {}) }
+    run(mut p, 12.0)
+    assert p.joins >= 2
+    let met = false
+    for i in 0..p.high {
+        if p.joined[i] == NONE || !p.healthy(i.to_u32()) { continue }
+        met = true
+        assert near_to(p.pos[i], p.pos[p.joined[i].to_u64()], 0.002)
+    }
+    assert met
+}
+
+test "symmetry draws exact copies" {
+    let p = Plant.new(2)
+    let both = Symmetry { mirror: true, wheel: true }
+    assert both.count() == 6
+    let _ = stroke(mut p, 0.2, 0.3, ARTERY, both)
+    run(mut p, 8.0)
+    // Everything grew six times over, and each node has a twin across the mirror.
+    assert p.used % 6 == 0
+    for i in 0..p.high {
+        if !p.alive(i.to_u32()) { continue }
+        let q = p.pos[i]
+        p.look(math.Vec3.new(-q.x, q.y, q.z), 0.002)
+        assert p.found.len() >= 1
+    }
+}
+
+test "undo takes back a stroke and all that grew from it" {
+    let p = Plant.new(4)
+    let _ = stroke(mut p, 0.0, 0.4, VEIN, Symmetry {})
+    run(mut p, 6.0)
+    let first = p.used
+    let _ = stroke(mut p, 0.6, 0.4, CORAL, Symmetry {})
+    run(mut p, 6.0)
+    assert p.used > first
+    let act = p.newest() ?? 0
+    assert act == 2
+    assert p.wither_act(act) > 0
+    run(mut p, 4.0)
+    assert p.used == first
+    assert (p.newest() ?? 0) == 1
+    assert sound(p)
+}
+
+test "a cut withers outwards and spares the root side" {
+    let p = Plant.new(4)
+    let _ = stroke(mut p, 0.0, 0.4, BONE, Symmetry {})
+    let before = p.used
+    assert p.erase(math.Vec3.new(0.0, 0.0, 0.0), 0.02) == 1
+    run(mut p, 4.0)
+    assert p.used < before && p.used > before / 3
+    for i in 0..p.high { if p.alive(i.to_u32()) && p.act[i] == 1 && p.line[i] == 1 { assert p.pos[i].x < 0.0 } }
+    assert p.erase(math.Vec3.new(3.0, 0.0, 0.0), 0.05) == 0
+    assert sound(p)
+}
+
+test "a seed fills its crown and flowers" (seed: u64) {
+    let p = Plant.new(seed)
+    let act = p.new_act()
+    assert p.seed(math.Vec3.ZERO, math.Vec3.Y, ARTERY, .Heart, 1.0, act)
+    run(mut p, 14.0)
+    assert !p.busy()
+    let hi: f32 = 0.0
+    let thickest: f32 = 0.0
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    for i in 0..p.high {
+        if !p.alive(i.to_u32()) { continue }
+        hi = std.f32.max(hi, p.pos[i].y)
+        left = std.f32.min(left, p.pos[i].x)
+        right = std.f32.max(right, p.pos[i].x)
+        thickest = std.f32.max(thickest, p.goal[i])
+    }
+    assert hi > 0.85 && hi < 1.1
+    assert left < -0.25 && right > 0.25
+    assert p.used > 300 && p.used < 1800
+    assert p.flowers.len() > 25
+    // The trunk carries the whole tree, so it is the thickest part.
+    assert p.goal[0] >= thickest * 0.9 || p.goal[1] >= thickest * 0.9
+    assert sound(p)
+}
+
+test "a full drawing refuses politely" {
+    let p = Plant.new(9)
+    let k: u32 = 0
+    while p.fullness() < 1.0 && k < 2000 {
+        let act = p.new_act()
+        let at = math.Vec3.new((k % 12).to_f32() * 0.3, (k / 12 % 12).to_f32() * 0.3, (k / 144).to_f32() * 0.3)
+        let pen = Pen.start(mut p, at, 0.005, ARTERY, Symmetry {}, act)
+        for i in 1..40u64 { pen.draw(mut p, at.add(math.Vec3.X.scale(i.to_f32() * 0.01)), 0.005) }
+        pen.lift(mut p)
+        k += 1
+    }
+    // Hundreds of strokes fit first.
+    assert k > 350
+    run(mut p, 3.0)
+    assert sound(p)
+}
+
+test "a saved drawing comes back" (seed: u64) {
+    let p = Plant.new(seed)
+    let _ = stroke(mut p, 0.0, 0.5, ARTERY, Symmetry { mirror: true })
+    run(mut p, 5.0)
+    let _ = stroke(mut p, 0.3, 0.4, BONE, Symmetry {})
+    run(mut p, 8.0)
+    let text = p.save()
+    assert text.len() < p.used * 7 + 40
+    let q = Plant.new(1)
+    assert q.load(text) == p.used
+    assert q.used == p.used && q.flowers.len() == p.flowers.len()
+    // The same places, whatever the order.
+    let far: f32 = 0.0
+    for i in 0..p.high {
+        if !p.alive(i.to_u32()) { continue }
+        let near = q.nearest(p.pos[i], 0.004) ?? NONE
+        assert near != NONE
+        far = std.f32.max(far, q.pos[near.to_u64()].distance(p.pos[i]))
+    }
+    assert far < 0.0005
+    // Undo still knows the two strokes apart.
+    let act = q.newest() ?? 0
+    let _ = q.wither_act(act)
+    run(mut q, 4.0)
+    for i in 0..q.high { if q.alive(i.to_u32()) { assert q.kind[i].to_u32() == ARTERY } }
+    assert sound(q)
+}
+
+test "damaged text does no harm" (seed: u64) {
+    let p = Plant.new(1)
+    let _ = stroke(mut p, 0.0, 0.3, VEIN, Symmetry {})
+    run(mut p, 4.0)
+    let text = p.save()
+    let bytes: [u8] = text
+    let rng = bxr.anim.Rng.new(seed)
+    let bad: Vec<u8> = []
+    for b in bytes { bad.push(b) }
+    for _ in 0..6u64 { bad[rng.below(bad.len().to_u32()).to_u64()] = (32 + rng.below(90)).to_u8() }
+    let q = Plant.new(1)
+    let _ = q.load(std.bytes.Bytes.from_vec(move bad).to_str() ?? "")
+    run(mut q, 1.0)
+    assert sound(q)
+    assert q.load("") == 0 && q.load("nonsense") == 0
+}
+
+test "arcs meet end to end in the same direction" {
+    let p = Plant.new(1)
+    let s = Strain { act: 1, kind: 0, line: 1 }
+    let last = p.add(NONE, math.Vec3.ZERO, 0.01, s) ?? NONE
+    let at = math.Vec3.ZERO
+    let dir = math.Vec3.X
+    let before: Option<Arc> = .None
+    for i in 0..30u64 {
+        dir = math.Quat.from_axis_angle(math.Vec3.new(0.3, 0.8, i.to_f32() * 0.05).normalize_or_zero(), 0.3).mul_vec3(dir)
+        at = at.add(dir.scale(0.02))
+        last = p.add(last, at, 0.01, s) ?? NONE
+        p.shape(last.to_u64())
+        let arc = p.arc[last.to_u64()]
+        if before is .Some(b) {
+            assert near_to(b.point(1.0), arc.at, 0.00002)
+            let end = b.point(1.0).sub(b.point(0.99)).normalize_or_zero()
+            assert end.dot(arc.rot.mul_vec3(math.Vec3.Z)) > 0.9999
+        }
+        before = .Some(arc)
+    }
+}
+
+test "every named shape can be drawn" {
+    for k in 0..9u32 {
+        let name = title_of(k)
+        assert (title_index(name) ?? 99) == k
+        assert SHAPE_NAMES.contains(name)
+        // The length each shape claims is close to its real one.
+        let long: f32 = 0.0
+        for i in 0..400u64 {
+            let a = shape_point(name, i.to_f32() / 400.0)
+            let b = shape_point(name, (i + 1).to_f32() / 400.0)
+            long += a.distance(b)
+            assert a.length() < 0.75
+        }
+        assert (long / shape_length(name) - 1.0).abs() < 0.25
+    }
+}
+
+// ── With the world ─────────────────────────────────────────────────────────────────────────────
+
+fn frame(mut g: Game, mut w: bxr.World, time: f32) {
+    let input: Vec<f32> = Vec.from_fn(bxr.abi.IN_WORDS, { _ => 0.0 })
+    input[bxr.abi.IN_TIME] = time
+    input[bxr.abi.IN_DT] = 1.0 / 60.0
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_HEAD + 1] = 1.6
+    input[bxr.abi.IN_HEAD + 6] = 1.0
+    for i in 0..4u64 {
+        input[bxr.abi.IN_VIEWS + i * 5] = 1.0
+        input[bxr.abi.IN_VIEWS + 16 + i * 5] = 1.0
+    }
+    let f = bxr.input.Frame.decode(input)
+    w.begin()
+    update(mut g, mut w, f)
+}
+
+test "a warm frame allocates nothing" {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    for i in 0..900u64 { frame(mut g, mut w, i.to_f32() / 60.0) }
+    assert g.plant.used > 300
+    // The tree has grown by now, and blood is flowing. The frame decoded here isn't the experience's.
+    let input: Vec<f32> = Vec.from_fn(bxr.abi.IN_WORDS, { _ => 0.0 })
+    input[bxr.abi.IN_DT] = 1.0 / 60.0
+    input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    input[bxr.abi.IN_HEAD + 1] = 1.6
+    input[bxr.abi.IN_HEAD + 6] = 1.0
+    let f = bxr.input.Frame.decode(input)
+    let before = std.perf.heap_allocs()
+    for _ in 0..120u64 { w.begin(); update(mut g, mut w, f) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "an agent can grow, draw, change and prune" {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    frame(mut g, mut w, 0.0)
+    assert tool(mut g, mut w, "grow_tree", "{\"height\":0.5,\"material\":\"vein\"}").contains("growing")
+    assert tool(mut g, mut w, "draw_shape", "{\"shape\":\"star\",\"size\":0.4,\"material\":\"bone\"}").contains("star")
+    assert tool(mut g, mut w, "draw_shape", "{\"shape\":\"dog\"}").contains("no shape")
+    for i in 0..600u64 { frame(mut g, mut w, i.to_f32() / 60.0) }
+    assert !g.showing && g.plant.used > 200
+    assert tool(mut g, mut w, "set_material", "{\"material\":\"coral\",\"which\":\"all\"}").contains("coral")
+    for i in 0..g.plant.high { if g.plant.healthy(i.to_u32()) { assert g.plant.kind[i].to_u32() == CORAL } }
+    let saved = tool(mut g, mut w, "@save", "")
+    let w2 = bxr.World.new()
+    let g2 = setup(mut w2)
+    let _ = tool(mut g2, mut w2, "@load", saved)
+    assert g2.plant.used + 40 > g.plant.used && !g2.showing
+    let _ = tool(mut g, mut w, "prune", "{\"which\":\"all\"}")
+    for i in 0..300u64 { frame(mut g, mut w, i.to_f32() / 60.0) }
+    assert g.plant.used == 0
+}

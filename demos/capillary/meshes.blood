@@ -1,0 +1,215 @@
+/// The shapes everything is made of. Tubes and buds are for `MATF_TUBE`: one unit across at the wall,
+/// from z = 0 to 1.
+namespace capillary
+
+/// A tube whose wall follows `profile`: pairs of height and radius. It reaches a little past its ends,
+/// which hides the hairline where two pieces with different corners meet.
+fn tube_mesh(sides: u32, profile: [math.Vec2]) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n = profile.len()
+    for j in 0..n {
+        let a = profile[if j == 0 { 0 } else { j - 1 }]
+        let b = profile[std.num.min(j + 1, n - 1)]
+        // A piece is about twice as long as it is thick, so a slope along it looks half as steep.
+        let slope = (b.y - a.y) / (b.x - a.x) * 0.5
+        for i in 0..sides {
+            let (s, c) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+            let normal = math.Vec3.new(c, s, -slope).normalize_or_zero()
+            let _ = m.vertex(math.Vec3.new(c * profile[j].y, s * profile[j].y, profile[j].x), normal, 0.0, 0.0)
+        }
+    }
+    join_rings(mut m, sides, n.to_u32())
+    m
+}
+
+/// Joins rings of `sides` vertices each, one above the other.
+fn join_rings(mut m: bxr.geo.Mesh, sides: u32, rings: u32, inward: bool = false) {
+    for j in 0..rings - 1 {
+        for i in 0..sides {
+            let a = j * sides + i
+            let b = j * sides + (i + 1) % sides
+            if inward {
+                m.triangle(a, b + sides, b)
+                m.triangle(a, a + sides, b + sides)
+            } else {
+                m.triangle(a, b, b + sides)
+                m.triangle(a, b + sides, a + sides)
+            }
+        }
+    }
+}
+
+/// A rounded end.
+fn bud_mesh(sides: u32, rings: u32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for j in 0..=rings {
+        let (z, r) = std.f32.sin_cos(j.to_f32() / rings.to_f32() * std.f32.PI * 0.5)
+        for i in 0..sides {
+            let (s, c) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+            let _ = m.vertex(math.Vec3.new(c * r, s * r, if j == 0 { -0.03 } else { z }), math.Vec3.new(c * r, s * r, z), 0.0, 0.0)
+        }
+    }
+    join_rings(mut m, sides, rings + 1)
+    m
+}
+
+/// A ruffled cup of petals round +Z, one unit in radius and open at the top. Seen from both sides.
+fn petal_mesh(petals: u32, around: u32, rings: u32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for j in 0..=rings {
+        for i in 0..around {
+            let u = i.to_f32() / around.to_f32() * std.f32.TAU
+            let v = j.to_f32() / rings.to_f32()
+            let at = petal(petals.to_f32(), u, v)
+            let du = petal(petals.to_f32(), u + 0.02, v).sub(petal(petals.to_f32(), u - 0.02, v))
+            let dv = petal(petals.to_f32(), u, v + 0.02).sub(petal(petals.to_f32(), u, v - 0.02))
+            let _ = m.vertex(at, du.cross(dv).normalize_or_zero(), 0.0, 0.0)
+        }
+    }
+    // Wound so that the outside of the cup is the front.
+    join_rings(mut m, around, rings + 1)
+    m
+}
+
+priv fn petal(petals: f32, u: f32, v: f32) -> math.Vec3 {
+    let w = std.f32.max(v, 0.0)
+    let lobe = std.f32.cos(petals * u)
+    let r = 0.10 + 0.90 * std.f32.pow(w, 0.8) * (1.0 + 0.20 * lobe * w)
+    // Flares outwards, with a rim that waves twice for every petal.
+    let z = 0.62 * std.f32.pow(w, 0.55) - 0.16 * w * w + (0.10 * std.f32.cos(petals * 2.0 * u + 1.0) - 0.10 * lobe) * w * w
+    let (s, c) = std.f32.sin_cos(u)
+    math.Vec3.new(c * r, s * r, z)
+}
+
+/// A polyp: a short cup with a ring of arms that curve out and up.
+fn polyp_mesh(arms: u32, bends: u32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for a in 0..arms {
+        let turn = a.to_f32() / arms.to_f32() * std.f32.TAU
+        let (s, c) = std.f32.sin_cos(turn)
+        let long = if a % 2 == 0 { 1.0f32 } else { 0.76f32 }
+        let first = m.vertex_count().to_u32()
+        for j in 0..=bends {
+            let t = j.to_f32() / bends.to_f32()
+            let out = 0.16 + long * 0.84 * std.f32.sin(t * 1.35)
+            let z = 0.10 + 0.95 * long * t * t
+            let r = 0.15 * (1.0 - 0.82 * t)
+            // The arm leans from outwards to upwards.
+            let lean = 0.35 + t * 0.9
+            for i in 0..3u32 {
+                let (si, ci) = std.f32.sin_cos(i.to_f32() / 3.0 * std.f32.TAU)
+                let across = math.Vec3.new(-s, c, 0.0)
+                let over = math.Vec3.new(-c * std.f32.sin(lean), -s * std.f32.sin(lean), std.f32.cos(lean))
+                let n = across.scale(ci).add(over.scale(si))
+                let _ = m.vertex(math.Vec3.new(c * out, s * out, z).add(n.scale(r)), n, 0.0, 0.0)
+            }
+        }
+        for j in 0..bends {
+            for i in 0..3u32 {
+                let p = first + j * 3 + i
+                let q = first + j * 3 + (i + 1) % 3
+                m.triangle(p, q + 3, q)
+                m.triangle(p, p + 3, q + 3)
+            }
+        }
+    }
+    m
+}
+
+/// A small round bead for blood cells and the hearts of flowers.
+fn bead_mesh() -> bxr.geo.Mesh { bxr.geo.sphere(1.0, 8, 5) }
+
+// ── The place ──────────────────────────────────────────────────────────────────────────────────
+
+/// Middle of the light behind the shell, seen from where the player starts.
+priv fn shine() -> math.Vec3 { math.Vec3.new(-0.16, 0.13, -1.0).normalize_or_zero() }
+
+/// How much light comes through the shell in a direction, 0 to 1.
+priv fn lamp(d: math.Vec3) -> f32 {
+    let c = std.f32.clamp(d.dot(shine()), -1.0, 1.0)
+    let a = std.f32.acos(c)
+    let core = std.f32.exp(-(a * a) / 0.20)
+    let wide = std.f32.exp(-(a * a) / 1.1)
+    // Uneven, like anything that grew.
+    let cloud = bxr.geo.fbm3(11, d.scale(2.1), 4) * 0.5 + bxr.geo.fbm3(12, d.scale(6.5), 3) * 0.22
+    std.f32.clamp((core * 0.72 + wide * 0.20 + 0.012) * (1.0 + cloud * 0.75), 0.0, 1.0)
+}
+
+/// The inside of an egg held up to a lamp. `SHADE_GLOW` is brightest where the normal turns away from
+/// the eye, so each normal is tilted to give its vertex the light it should have.
+fn shell_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let around: u32 = 72
+    let rings: u32 = 40
+    for j in 0..=rings {
+        let (r, y) = std.f32.sin_cos(j.to_f32() / rings.to_f32() * std.f32.PI)
+        for i in 0..around {
+            let (s, c) = std.f32.sin_cos(i.to_f32() / around.to_f32() * std.f32.TAU)
+            let d = math.Vec3.new(c * r, y, s * r)
+            let eye = d.neg()
+            let side = any_side(d)
+            let k = 1.0 - lamp(d)
+            let n = eye.scale(k).add(side.scale(std.f32.sqrt(std.f32.max(1.0 - k * k, 0.0))))
+            let _ = m.vertex(math.Vec3.new(d.x * SHELL, d.y * SHELL * 0.86, d.z * SHELL), n, 0.0, 0.0)
+        }
+    }
+    join_rings(mut m, around, rings + 1, true)
+    m
+}
+
+const SHELL: f32 = 9.0
+
+/// Vessels in the shell: forking ribbons that climb towards the light.
+fn shell_veins() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rng = bxr.anim.Rng.new(5)
+    for i in 0..15u32 {
+        let turn = -2.4 + i.to_f32() * 0.34 + rng.range(-0.1, 0.1)
+        let start = math.Vec3.new(std.f32.sin(turn), if i % 2 == 0 { -0.75f32 } else { 1.1f32 }, -std.f32.cos(turn)).normalize_or_zero()
+        let wide = rng.range(0.045, 0.085)
+        shell_vein(mut m, mut rng, start, shine(), wide, 34, 0)
+    }
+    m
+}
+
+priv fn shell_vein(
+    mut m: bxr.geo.Mesh, mut rng: bxr.anim.Rng, from: math.Vec3, to: math.Vec3, wide: f32,
+    steps: u32, depth: u32,
+) {
+    let d = from
+    let way = to.sub(d.scale(to.dot(d))).normalize_or_zero()
+    let left = NONE
+    let right = NONE
+    for i in 0..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let across = d.cross(way).normalize_or_zero()
+        let w = wide * (1.0 - 0.85 * t)
+        let mid = math.Vec3.new(d.x * SHELL, d.y * SHELL * 0.86, d.z * SHELL).scale(0.985)
+        let a = m.vertex(mid.sub(across.scale(w)), d.neg(), 0.0, 0.0)
+        let b = m.vertex(mid.add(across.scale(w)), d.neg(), 0.0, 0.0)
+        if left != NONE { m.triangle(left, a, b); m.triangle(left, b, right) }
+        left = a
+        right = b
+        if depth < 3 && i > 4 && i + 6 < steps && rng.unit() < 0.17 {
+            let turn = rng.range(0.4, 0.8) * (if rng.unit() < 0.5 { -1.0f32 } else { 1.0f32 })
+            let aim = d.add(math.Quat.from_axis_angle(d, turn).mul_vec3(way)).normalize_or_zero()
+            shell_vein(mut m, mut rng, d, aim, w * 0.62, (steps - i) * 3 / 4, depth + 1)
+        }
+        let bend = bxr.geo.fbm3(3, d.scale(3.5).add(math.Vec3.splat(depth.to_f32() * 7.0)), 2) * 0.42 + rng.range(-0.1, 0.1)
+        way = math.Quat.from_axis_angle(d, bend).mul_vec3(way)
+        d = d.add(way.scale(0.034)).normalize_or_zero()
+        way = way.sub(d.scale(way.dot(d))).normalize_or_zero()
+    }
+}
+
+/// A shallow bone dish on a stem, turned in one piece.
+fn dish_mesh() -> bxr.geo.Mesh {
+    let at: Vec<math.Vec2> = []
+    // Outside from the floor up, over the rim, and down into the bowl.
+    for p in [
+        (0.0f32, 0.0f32), (0.21, 0.0), (0.215, 0.012), (0.19, 0.03), (0.10, 0.06), (0.052, 0.12), (0.036, 0.24),
+        (0.032, 0.40), (0.036, 0.54), (0.055, 0.635), (0.10, 0.69), (0.17, 0.725), (0.225, 0.762), (0.242, 0.80),
+        (0.236, 0.808), (0.226, 0.802), (0.20, 0.772), (0.14, 0.744), (0.07, 0.732), (0.0, 0.73),
+    ] { at.push(math.Vec2.new(p.0, p.1)) }
+    bxr.geo.lathe(at, 40, 0.9)
+}
