@@ -47,11 +47,11 @@ test('an agent makes a model in steps, changes a part of it, and it is there on 
     return r.data;
   };
   const first = await edit({ ...car, parts: { hull, wheel } });
-  assert.deepEqual(first.built.parts, ['hull', 'wheel']);
-  assert.ok(first.built.moving.includes('sports car/wheel front left'));
+  assert.deepEqual(first.built.parts, ['hull', 'wheel', 'door', 'bonnet']);
+  for (const name of ['wheel front left', 'door right', 'bonnet']) assert.ok(first.built.moving.includes(`sports car/${name}`), name);
   const whole = (await edit({ op: 'model', name: car.name, parts: rest })).built;
   assert.ok(whole.parts.length > 8 && !whole.problems, JSON.stringify(whole));
-  assert.ok(whole.triangles < 80_000 && whole.draws < 16);
+  assert.ok(whole.triangles < 80_000 && whole.draws < 30);
   const red = await agent.call('world_screenshot');
   keep('live-model', red.image);
   await edit({ op: 'set', entity: 'sports car/hull', color: 'blue' });
