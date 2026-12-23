@@ -111,6 +111,18 @@ test('flat: the aim ray passes through what is under the cursor', async (t) => {
   assert.deepEqual(problems(), []);
 });
 
+test('flat: told how far along its ray the hand found something, the ray settles there', async (t) => {
+  const { page, input } = await stage(t, FULL);
+  for (const [x, y] of [[640, 360], [300, 640]]) {
+    await page.mouse.move(x, y);
+    const before = await input(60);
+    const target = under(before, (x / 1280) * 2 - 1, 1 - (y / 720) * 2, 0.95);
+    const metres = len(sub(target, pos(before, RIGHT + abi.HAND_AIM)));
+    await page.evaluate((m) => window.stage.controls.pointed(m), metres);
+    assert.ok(miss(await input(60), RIGHT, target) < 0.001);
+  }
+});
+
 test('flat: head, projection and resting hands are well formed', async (t) => {
   const { page, input } = await stage(t, FULL);
   await page.mouse.move(640, 360);
