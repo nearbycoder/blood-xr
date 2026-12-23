@@ -59,6 +59,8 @@ function buildAll() {
  */
 const PARTS = {
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
+  'live-panel': ['asked by voice|outlives a rebuild'],
+  'live-panel-move': ['by a ray|by hand|a list'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song', 'in a headset|bare hands'],
 };
