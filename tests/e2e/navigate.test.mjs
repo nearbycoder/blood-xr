@@ -104,6 +104,10 @@ test('a link to anything else ends the session and is followed', async (t) => {
   await page.route('**/next/next/', (route) => route.fulfill({ contentType: 'text/html', body: '<title>Words</title><h1>Just words</h1>' }));
   await page.evaluate(() => { document.querySelector('blood-xr').addEventListener('leave', () => sessionStorage.setItem('left', 'yes')); });
   await trigger(1);
+  // The menu says so first, or VR would just stop.
+  await page.waitForFunction(() => document.querySelector('blood-xr').app.menu.open);
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: 'dist/shots/menu-outside.png' });
   await page.waitForFunction(() => document.querySelector('h1')?.textContent === 'Just words');
   assert.equal(await page.evaluate(() => sessionStorage.getItem('left')), 'yes');
   assert.equal((await at())[0], '/fixtures/portal/next/next/');

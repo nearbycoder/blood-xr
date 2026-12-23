@@ -213,7 +213,9 @@ test('a controller is told of once, and a button without a name once', () => {
   const { io, step } = setup([left, bareHand('right')]);
   const lines = [];
   io.tell = (line) => lines.push(line);
+  assert.equal(io.menuButton, false);
   step(); step();
+  assert.equal(io.menuButton, true, 'before it is ever pressed');
   assert.deepEqual(lines, ['left controller: meta-quest-touch-plus-v2, oculus-touch-v3. 8 buttons, 4 axes, mapping "xr-standard".']);
   left.gamepad = pad([1, 1, 0, 1, 1, 1, 1, 1]);
   step(); step();
