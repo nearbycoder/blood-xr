@@ -3,9 +3,16 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
-import { open } from './browser.mjs';
+import { open as openPage } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
+
+/** Opens the demo, with its running app as `window.app`. */
+async function open(options) {
+  const it = await openPage('/demos/murmuration/', options);
+  await it.page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app)?.frames > 60);
+  return it;
+}
 
 /** Where on the page the birds are: their mean x from -1 to 1, and how many are near a point. */
 const look = (page, x = 0, y = 0) => page.evaluate(([abi, px, py]) => {
@@ -43,9 +50,8 @@ const letters = (page) => page.evaluate((abi) => {
 }, { ...abi });
 
 test('the cursor leads the flock across the sky and a press scatters it', async (t) => {
-  const { page, errors, close } = await open('/demos/murmuration/');
+  const { page, errors, close } = await open();
   t.after(close);
-  await page.waitForFunction(() => window.app?.frames > 60);
   await page.screenshot({ path: 'dist/shots/murmuration.png' });
 
   // A hand is never quite still, and a mouse that is has been let go of.
@@ -78,9 +84,8 @@ test('the cursor leads the flock across the sky and a press scatters it', async 
 });
 
 test('a click shows the numbers and a tap puts them away', async (t) => {
-  const { page, errors, close } = await open('/demos/murmuration/');
+  const { page, errors, close } = await open();
   t.after(close);
-  await page.waitForFunction(() => window.app?.frames > 60);
   const quiet = await letters(page);
   // The switch hangs low and to the left. See the screenshot.
   await page.mouse.move(456, 664, { steps: 5 });
@@ -103,10 +108,9 @@ test('a click shows the numbers and a tap puts them away', async (t) => {
 });
 
 test('both eyes see it in a headset, and a trigger works there', async (t) => {
-  const { page, errors, close } = await open('/demos/murmuration/', { headset: true });
+  const { page, errors, close } = await open({ headset: true });
   t.after(close);
-  await page.waitForFunction(() => window.app && !document.getElementById('vr').hidden);
-  await page.click('#vr');
+  await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => window.app.session && window.app.frames > 60);
   await page.evaluate(() => {
     const { right } = window.headset.controllers;
