@@ -7,6 +7,11 @@ if (args[0] === 'models') { console.log(set().signedOut ? 'You are not authentic
 
 const waiting = new Map();
 let next = 100, tools, session, stop, mode = set().mode ?? 'default';
+const now = { model: 'big', effort: 'low' };
+const config = () => [
+  { id: 'model', category: 'model', currentValue: now.model, options: [{ value: 'small', name: 'Lab / Small 9' }, { value: 'big', name: 'Lab / Big 9' }] },
+  { id: 'effort', category: 'thought_level', currentValue: now.effort, options: [{ value: 'low' }, { value: 'high' }] },
+];
 const ask = (method, params) => new Promise((done) => { waiting.set(++next, done); send({ jsonrpc: '2.0', id: next, method, params }); });
 const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: session, update: u } });
 
@@ -22,8 +27,8 @@ eachMessage(async (m) => {
     if (old && !conversation.has(old)) return fail(-32602, 'Session not found');
     tools = await mcp(m.params.mcpServers[0]);
     session = old ?? conversation.start();
-    reply({ ...(old ? {} : { sessionId: session }), modes: { currentModeId: mode, availableModes: [{ id: 'default' }, { id: 'auto' }] }, configOptions: [{ id: 'model', category: 'model', options: [{ value: 'small' }, { value: 'big' }] }] });
-  } else if (m.method === 'session/set_mode') { mode = m.params.modeId; reply({}); } else if (m.method === 'session/set_config_option') reply({});
+    reply({ ...(old ? {} : { sessionId: session }), modes: { currentModeId: mode, availableModes: [{ id: 'default' }, { id: 'auto' }] }, configOptions: config() });
+  } else if (m.method === 'session/set_mode') { mode = m.params.modeId; reply({}); } else if (m.method === 'session/set_config_option') { now[m.params.configId] = m.params.value; reply({ configOptions: config() }); }
   else if (m.method === 'session/cancel') stop?.();
   else if (m.method === 'session/prompt') {
     const text = m.params.prompt[0].text;

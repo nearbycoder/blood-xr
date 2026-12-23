@@ -14,6 +14,7 @@ if (!set().noExtension) {
 }
 const tools = servers.length ? await mcp(servers[0]) : null;
 const id = resume ?? conversation.start();
+const MODELS = ['big', 'small'].map((id) => ({ id, name: `Pi ${id} 9`, provider: 'x', reasoning: true, thinkingLevelMap: { minimal: null, max: 'max' } }));
 let next = 0, stop;
 const confirm = (title, message) => new Promise((done) => { waiting.set(`u${++next}`, done); send({ type: 'extension_ui_request', id: `u${next}`, method: 'confirm', title, message }); });
 const gate = async (toolName, input) => !(await gates[0]({ toolName, input }, { cwd: process.cwd(), ui: { confirm } }))?.block;
@@ -21,7 +22,8 @@ const gate = async (toolName, input) => !(await gates[0]({ toolName, input }, { 
 eachMessage(async (m) => {
   if (m.type === 'extension_ui_response') { waiting.get(m.id)?.(m.confirmed === true); return; }
   const reply = (data) => send({ type: 'response', id: m.id, command: m.type, success: true, data });
-  if (m.type === 'get_state') reply({ sessionId: id, model: set().signedOut ? null : { id: 'small' } });
+  if (m.type === 'get_state') reply({ sessionId: id, model: set().signedOut ? null : MODELS.find((x) => x.id === (option('--model') ?? 'x/small').split('/')[1]), thinkingLevel: option('--thinking') ?? 'off' });
+  else if (m.type === 'get_available_models') reply({ models: MODELS });
   else if (m.type === 'get_commands') reply({ commands });
   else if (m.type === 'abort') { stop?.(); reply({}); } else if (m.type === 'prompt') {
     reply({});
