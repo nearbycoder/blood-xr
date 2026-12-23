@@ -86,7 +86,11 @@ export class List {
     const title = make('h2', { textContent: 'Your worlds', id: 'title' });
     this.#dialog = make('dialog', {}, make('header', {}, title, fresh, close), form, said, list, earlier, thrown);
     this.#dialog.setAttribute('aria-labelledby', 'title');
-    this.#dialog.addEventListener('close', () => this.#canvas.focus({ preventScroll: true }));
+    this.#dialog.addEventListener('close', () => {
+      // Whoever came from a link on the page is back on that link, and stays there.
+      const at = document.activeElement;
+      if (!at || at === document.body || at === this.#canvas.getRootNode().host) this.#canvas.focus({ preventScroll: true });
+    });
     const question = make('p', { id: 'question' });
     const yes = make('button', { type: 'button', className: 'main', onclick: () => this.#answered(true) });
     this.#sure = make('dialog', { className: 'sure' }, question, make('div', {}, make('button', { type: 'button', textContent: 'Keep it', autofocus: true, onclick: () => this.#answered(false) }), yes));
