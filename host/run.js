@@ -18,6 +18,11 @@ const SHARPEST = [2, 1, 1.5, 2];
 const OURS = 'bxr.'; // keys the engine saves about the person, once for every experience on the site
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
 
+/** The key is the one in host/edit/store.js, which most visits have no other use for. */
+function hasChanges(url) {
+  try { return localStorage.getItem(`bxr-changes:${url.pathname}`) !== null; } catch { return false; }
+}
+
 async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
   if (renderer === 'webgpu') {
     const { createGPURenderer } = await import('./gpu/renderer.js');
@@ -27,7 +32,11 @@ async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
   return createGLRenderer(canvas, { font });
 }
 
-class App {
+/**
+ * `edit` events say how changing things by hand stands: `detail` is `{ on, loading, count, note, … }`,
+ * where `count` is how many changes this device remembers for the world and `note` is for the person.
+ */
+class App extends EventTarget {
   /** Frames stepped. */
   frames = 0;
   /** What `openSession` returned, while in a headset. */
@@ -49,6 +58,7 @@ class App {
   /** The menu, once a headset session has loaded it. */
   menu = null;
   #making = null;
+  #reading = false;
   // What the menu can offer here, as `MENU_*`.
   #offers = 0;
   // The menu is open, and the experience stands still. Seconds it has done so in all, and the beat at which its music waits.
@@ -74,11 +84,16 @@ class App {
   #drawn = false;
   #lostAt = 0;
   #hushed = false;
+  /** What host/edit/index.js makes, once something has been changed or somebody wants to. */
+  #edit = null;
   // What each hand held when the experience was opened: buttons, then whether its pointer was in use.
   #presses = new Uint32Array(4);
+  /** How "Change things" is coming along, for the menu: `MENU_FETCHING`, `MENU_NO_EDITS` or 0. */
+  #fetching = 0;
   #listeners = new AbortController();
 
   constructor(canvas, renderer, options) {
+    super();
     this.#canvas = canvas;
     this.#options = options;
     this.renderer = renderer;
@@ -115,6 +130,13 @@ class App {
     this.seen.observe(canvas);
   }
 
+  /**
+   * Whether there are words to read that may be off to the side. The edges of the view stay sharper then.
+   * Whoever else has some says so here, and the menu counts by itself.
+   */
+  get reading() { return this.#reading || Boolean(this.menu?.open); }
+  set reading(on) { this.#reading = on; }
+
   /** The XRSession, while in a headset. */
   get session() { return this.xr?.session ?? null; }
 
@@ -134,9 +156,14 @@ class App {
   async open(url, { base = document.baseURI, home = this.home } = {}) {
     const turn = ++this.#opening;
     const from = new URL(url, base);
-    const wasm = fetch(from);
-    const next = await Experience.load(wasm);
-    const build = (await wasm).headers.get('x-bxr-build');
+    // A world that was changed on this device opens as the build that can hold the changes.
+    // Whatever goes wrong with that, the world opens as it was made.
+    const changing = () => this.#changing().catch(() => null);
+    const changed = hasChanges(from) && await (await changing())?.fetch(from);
+    const wasm = changed ? null : fetch(from);
+    const next = changed ? changed.x : await Experience.load(wasm);
+    const build = changed ? changed.build : (await wasm).headers.get('x-bxr-build');
+    if (next.changeable) await changing();
     if (turn !== this.#opening) {
       next.free();
       return false;
@@ -155,8 +182,9 @@ class App {
     this.#hushed = true;
     this.#prefix = `bxr:${from.pathname}:`;
     this.restoreSaved(next);
-    this.#adopt(next);
+    this.#adopt(this.#edit ? this.#edit.opened(next) : next);
     this.#still = false;
+    this.#fetching = 0;
     this.menu?.show(false);
     this.quality?.use(settings.quality, next.targetHz);
     this.arrived();
@@ -214,7 +242,7 @@ class App {
       back: () => this.back(),
       home: () => this.goHome(),
       leave: () => this.leave(),
-      edit: (how) => this.#edit(how),
+      edit: (how) => this.#change(how),
       pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
       play: (...sound) => this.audio.play(...sound),
     });
@@ -222,11 +250,45 @@ class App {
     this.#making = null;
   }
 
-  // Changing things by hand is a part that not every app has.
-  #edit(how) {
-    if (how === 2) this.resetChanges?.();
-    else this.edit?.(how === 1);
+  /** What the menu or the experience asks for in `EVENT_EDIT`. */
+  #change(how) {
+    this.#fetching = abi.MENU_FETCHING;
+    const done = how === 2 ? this.resetChanges() : this.edit(how === 1);
+    done.then(() => { this.#fetching = 0; }, (error) => {
+      this.#fetching = abi.MENU_NO_EDITS;
+      console.warn('[blood-xr]', error);
+    });
   }
+
+  // ── Changing things by hand ──────────────────────────────────────────────────────────────────
+
+  async #changing() {
+    if (!this.#edit) {
+      const { Edit } = await import('./edit/index.js');
+      this.#edit ??= new Edit(this, this.#canvas);
+    }
+    return this.#edit;
+  }
+
+  /**
+   * Turns "Change things" on or off. The first time, this downloads the build that allows it, and the
+   * world goes on in that one. Rejects if it can't be had.
+   */
+  async edit(on = true) {
+    if (on || this.#edit) await (await this.#changing()).turn(on);
+  }
+
+  /** Puts everything back as the world was made, and forgets what this device remembered. */
+  async resetChanges() { (await this.#changing()).reset(); }
+
+  /** Whether "Change things" is on. */
+  get editing() { return this.#edit?.state.on ?? false; }
+
+  /** How many changes this world has. */
+  get changes() { return this.#edit?.state.count ?? 0; }
+
+  /** For a world that starts again under `host/live`: gives it what this device remembers. */
+  remembered(x, falls = 1) { this.#edit?.again(x, falls); }
 
   /**
    * Runs `next`, another build of the same experience, from the next frame on. Returns the one it
@@ -260,6 +322,7 @@ class App {
   }
 
   #close() {
+    this.#edit?.closing();
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
@@ -309,6 +372,7 @@ class App {
       try {
         input.write(frame, pose, this.x.input);
         if (!this.#step(now)) return;
+        quality.reading = this.reading;
         quality.update(now, pose);
         renderer.drawXR(this.x, frame, pose);
       } catch (error) {
@@ -316,6 +380,7 @@ class App {
         return;
       }
       this.live?.drawn(now, performance.now() - started);
+      this.#edit?.drawn();
     };
     session.requestAnimationFrame(tick);
     return xr;
@@ -349,6 +414,7 @@ class App {
     this.#disposed = true;
     this.#opening++;
     this.#listeners.abort();
+    this.#edit?.dispose();
     this.resized.disconnect();
     this.seen.disconnect();
     const { renderer } = this;
@@ -410,6 +476,7 @@ class App {
       return;
     }
     this.live?.drawn(now, performance.now() - started);
+    this.#edit?.drawn();
   };
 
   /** Whether there is something to run and something to draw it with. */
@@ -468,6 +535,7 @@ class App {
     input.set(settings.values, abi.IN_CHOICES);
     const menu = this.xr ? this.menu : null;
     if (menu) this.#stand(this.#ask(menu, x));
+    input[abi.IN_MENU_OPEN] = menu?.open ? 1 : 0;
     if (this.#hushed) this.#hush(input);
     // While it stands still no time passes for the experience, so nothing leaps when it goes on.
     if (this.#still) {
@@ -483,8 +551,9 @@ class App {
     } catch (error) {
       // A trap leaves the experience's state locked, so there is no next frame. Live editing can
       // start it again, or wait in the headset for code that works.
-      if (!this.live) throw error;
-      if (!this.live.trapped(error)) this.error = error;
+      if (!this.live) {
+        if (!this.#edit?.trapped(error)) throw error;
+      } else if (!this.live.trapped(error)) this.error = error;
       return false;
     } finally {
       menu?.unhide(input);
@@ -506,7 +575,7 @@ class App {
   /** Runs the menu for a frame. The experience must not suffer for a fault in it. */
   #ask(menu, x) {
     const state = this.#offers | (isLeaving() ? abi.MENU_LEAVING : 0)
-      | (typeof this.edit === 'function' ? abi.MENU_EDITS | (this.editing ? abi.MENU_EDITING : 0) : 0);
+      | abi.MENU_EDITS | (this.editing ? abi.MENU_EDITING : 0) | (this.changes ? abi.MENU_CHANGED : 0) | this.#fetching;
     try {
       return menu.before(x, state, this.quality.fps);
     } catch (error) {
@@ -564,6 +633,9 @@ class App {
         case abi.EVENT_SONG:
           this.#playSong(x.text(a), f[at + 2], f[at + 3], f[at + 4], f[at + 5]);
           break;
+        case abi.EVENT_VOLUME:
+          this.#music?.setVolume(f[at + 1]);
+          break;
         case abi.EVENT_LOG:
           console.log(x.text(a));
           break;
@@ -583,7 +655,7 @@ class App {
           this.goHome();
           break;
         case abi.EVENT_EDIT:
-          this.#edit(a);
+          this.#change(a);
           break;
         default:
       }

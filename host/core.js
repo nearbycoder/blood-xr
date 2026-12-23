@@ -86,6 +86,9 @@ export class Experience {
     this.loads = new Map();
     this.meshRevs = [];
     this.meshRev = 0;
+    /** Meshes that change all the time, each with buffers of its own that are filled again and again. */
+    this.streams = [];
+    this.streamRev = 0;
     this.materialRev = 0;
     this.#view();
   }
@@ -113,6 +116,12 @@ export class Experience {
     this.events = u32('events');
     this.eventFloats = f32('events');
     this.scratch = u32('scratch');
+    this.streams.forEach((s) => this.#viewStream(s));
+  }
+
+  #viewStream(s) {
+    s.vertices = new Float32Array(this.buffer, s.verticesAt, s.vertexRoom * abi.VERTEX_STRIDE);
+    s.indices = new Uint32Array(this.buffer, s.indicesAt, s.indexRoom);
   }
 
   /** Steps the experience. Fill `this.input` first; read `out`, `inst`, `draws`, `env` after. */
@@ -125,9 +134,10 @@ export class Experience {
     this.#view();
   }
 
-  /** Hands new meshes and materials to a renderer. Costs two comparisons when nothing changed. */
+  /** Hands new meshes and materials to a renderer. Costs three comparisons when nothing changed. */
   sync(renderer) {
     if (this.out[abi.OUT_MESH_REV] !== this.meshRev) this.#syncMeshes(renderer);
+    if (this.out[abi.OUT_STREAM_REV] !== this.streamRev) this.#syncStreams(renderer);
     if (this.out[abi.OUT_MATERIAL_REV] !== this.materialRev) {
       this.materialRev = this.out[abi.OUT_MATERIAL_REV];
       this.e.bxr_copy_materials(this.h, this.at.materials, this.size.materials);
@@ -138,11 +148,18 @@ export class Experience {
 
   #syncMeshes(renderer) {
     this.meshRev = this.out[abi.OUT_MESH_REV];
+    // A renderer that has lost its meshes has lost the streamed ones too.
+    this.streamRev = -1;
     const count = this.out[abi.OUT_MESH_COUNT];
     for (let id = 0; id < count; id++) {
+      this.scratch[abi.MESH_VERTEX_ROOM] = 0;
       this.e.bxr_mesh_info(this.h, id, this.at.scratch, abi.MESH_INFO_WORDS);
       this.#view();
-      const [vertices, indices, rev] = this.scratch;
+      const [vertices, indices, rev, vertexRoom, indexRoom] = this.scratch;
+      if (vertexRoom) {
+        this.#addStream(id, vertexRoom, indexRoom);
+        continue;
+      }
       if (this.meshRevs[id] === rev) continue;
       this.meshRevs[id] = rev;
       // Nothing draws an empty mesh, and the renderer may hold one loaded from a file under this id.
@@ -155,6 +172,38 @@ export class Experience {
       renderer.setMesh(id, new Float32Array(this.buffer, v, words), new Uint32Array(this.buffer, i, indices));
       this.e.blood_free(v, words * 4);
       this.e.blood_free(i, indices * 4);
+    }
+  }
+
+  #addStream(id, vertexRoom, indexRoom) {
+    let s = this.streams.find((known) => known.id === id);
+    if (!s) {
+      const verticesAt = this.#alloc(vertexRoom * abi.VERTEX_STRIDE);
+      const indicesAt = this.#alloc(indexRoom);
+      s = { id, rev: 0, vertexRoom, indexRoom, verticesAt, indicesAt, vertices: null, indices: null };
+      this.#view();
+      this.#viewStream(s);
+      this.streams.push(s);
+    }
+    s.rev = -1;
+  }
+
+  // Runs nearly every frame, so it makes no objects.
+  #syncStreams(renderer) {
+    this.streamRev = this.out[abi.OUT_STREAM_REV];
+    const { streams, e, h, at } = this;
+    for (let i = 0; i < streams.length; i++) {
+      const s = streams[i];
+      e.bxr_mesh_info(h, s.id, at.scratch, abi.MESH_INFO_WORDS);
+      this.#view();
+      const { scratch } = this;
+      if (scratch[2] === s.rev) continue;
+      s.rev = scratch[2];
+      const words = scratch[0] * abi.VERTEX_STRIDE;
+      const count = scratch[1];
+      e.bxr_copy_mesh(h, s.id, s.verticesAt, words, s.indicesAt, count);
+      this.#view();
+      renderer.streamMesh(s.id, s.vertices, words, s.indices, count);
     }
   }
 
@@ -191,20 +240,20 @@ export class Experience {
     return wanted === 0 || (wanted & (mode === 'immersive-ar' ? abi.WANT_AR : abi.WANT_VR)) !== 0;
   }
 
-  // ── Live editing. Published builds lack these exports; see engine/live. ──
+  // ── Changing a running world. What visitors download first has only `snapshot`; see engine/live. ──
 
-  /** Calls a live export with byte arguments and returns the bytes of its reply. */
+  /** Calls a live export with arrays as arguments and returns the bytes of its reply. */
   #live(name, ...args) {
     const { e } = this;
-    const at = args.map((bytes) => {
-      if (!bytes.length) return 0;
-      const p = e.blood_alloc(bytes.length, 16) >>> 0;
-      if (!p) throw new ExperienceError('memory', `Out of memory allocating ${bytes.length} bytes.`);
-      new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
+    const at = args.map((given) => {
+      if (!given.length) return 0;
+      const p = e.blood_alloc(given.byteLength, 16) >>> 0;
+      if (!p) throw new ExperienceError('memory', `Out of memory allocating ${given.byteLength} bytes.`);
+      new given.constructor(e.memory.buffer, p, given.length).set(given);
       return p;
     });
-    const n = e[name](this.h, ...args.flatMap((bytes, i) => [at[i], bytes.length])) >>> 0;
-    args.forEach((bytes, i) => at[i] && e.blood_free(at[i], bytes.length));
+    const n = e[name](this.h, ...args.flatMap((given, i) => [at[i], given.length])) >>> 0;
+    args.forEach((given, i) => at[i] && e.blood_free(at[i], given.byteLength));
     const p = e.blood_alloc(n, 16) >>> 0;
     if (!p) throw new ExperienceError('memory', `Out of memory allocating ${n} bytes.`);
     e.bxr_reply(this.h, p, n);
@@ -214,12 +263,21 @@ export class Experience {
     return reply;
   }
 
+  /** Whether this is a build in which things can be changed. */
+  get changeable() { return typeof this.e.bxr_edit === 'function'; }
+
   /** One live-editing request, JSON in and JSON out. Call between frames. */
   command(request) {
     return decoder.decode(this.#live('bxr_command', encoder.encode(request)));
   }
 
-  /** The running world as bytes, for `resume` on a rebuilt module. */
+  /** One press of what changes things by hand: `{ do, arg }`. Returns how things stand; see engine/live/hand_acts.blood. */
+  edit(request) {
+    const head = this.input.slice(abi.IN_HEAD, abi.IN_HEAD + 7);
+    return JSON.parse(decoder.decode(this.#live('bxr_edit', encoder.encode(JSON.stringify(request)), head)));
+  }
+
+  /** The running world as bytes, for `resume` on another build of it. */
   snapshot() {
     return this.#live('bxr_snapshot');
   }

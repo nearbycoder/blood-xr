@@ -47,9 +47,9 @@ test('every shading model draws without a GL error', async (t) => {
     await page.screenshot({ path: `dist/shots/gl-${name}.png` });
     assert.deepEqual(result.gl, []);
     assert.equal(result.waiting, 0);
-    assert.equal(result.stats.draws, 19);
+    assert.equal(result.stats.draws, 22);
     assert.ok(result.stats.triangles > 30000);
-    assert.ok(result.stats.programSwitches <= 11);
+    assert.ok(result.stats.programSwitches <= 13);
   }
   assert.deepEqual(errors, []);
 });
@@ -206,7 +206,7 @@ test('a lost context comes back with everything in it', async (t) => {
     return { apart: fixture.difference(before, fixture.readCanvas(gl)), draws: renderer.stats.draws, missing, gl: fixture.glErrors(gl) };
   });
   assert.deepEqual(seen.gl, []);
-  assert.equal(seen.draws, 19);
+  assert.equal(seen.draws, 22);
   assert.ok(seen.apart < 0.1, `${seen.apart}`);
   assert.deepEqual(seen.missing, [9]);
   assert.deepEqual(errors, []);
@@ -222,5 +222,32 @@ test('what the host draws over a world has materials of its own, and no wall hid
   }));
   assert.deepEqual(seen, { with: ['green', 'red'], reset: ['green', 'none'], without: ['red', 'red'] });
   assert.deepEqual(await page.evaluate(() => fixture.glErrors(gl)), []);
+  assert.deepEqual(errors, []);
+});
+
+test('a mesh that streams gives everything back when it changes kind or the experience ends', async (t) => {
+  const { page, errors } = await scene(t);
+  const seen = await page.evaluate(() => {
+    let made = 0;
+    for (const kind of ['Buffer', 'VertexArray']) {
+      const { [`create${kind}`]: create, [`delete${kind}`]: free } = gl;
+      gl[`create${kind}`] = () => (made++, create.call(gl));
+      gl[`delete${kind}`] = (it) => (made--, free.call(gl, it));
+    }
+    const vertices = new Float32Array(24);
+    const indices = new Uint32Array([0, 1, 2]);
+    renderer.setMesh(0, vertices, indices);
+    const still = made;
+    renderer.streamMesh(0, vertices, 24, indices, 3);
+    const streaming = made;
+    renderer.streamMesh(0, vertices, 24, indices, 0);
+    const again = made;
+    renderer.setMesh(0, vertices, indices);
+    const back = made;
+    renderer.streamMesh(1, vertices, 24, indices, 3);
+    renderer.reset();
+    return { streams: streaming > still, again: again - streaming, back: back - still, left: made, gl: fixture.glErrors(gl) };
+  });
+  assert.deepEqual(seen, { streams: true, again: 0, back: 0, left: 0, gl: [] });
   assert.deepEqual(errors, []);
 });

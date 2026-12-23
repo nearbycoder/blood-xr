@@ -69,6 +69,7 @@ Early. The interfaces will change.
 - [Opening a build on a headset](docs/HEADSETS.md)
 - [Putting an experience on a page](docs/EMBED.md)
 - [Agents in your world](docs/AGENTS-IN-WORLD.md)
+- [Changing things in a world by hand](docs/CHANGING.md)
 - [Architecture](docs/ARCHITECTURE.md): the interfaces and the rules for speed
 - `npm install`, then `npm test` and `npm run e2e`, run the tests. The second needs Chrome.
 

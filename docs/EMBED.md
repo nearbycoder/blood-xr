@@ -19,6 +19,7 @@ Set the size in your own CSS, as above, so that nothing moves when the script ar
 | `activate` | `visible` (the default) starts it when it scrolls into view. `click` waits for a press, and downloads nothing before it. |
 | `home` | The page of the world that leads to all the others, for "All worlds" in the headset's menu. Without it that button is left out. |
 | `menu` | `off` leaves out the headset's menu and the settings button. |
+| `fingers` | `two` gives a finger on each side of a touch screen a hand of its own, instead of looking around with the second. |
 | `aria-label` | What the scene is, for screen readers. |
 | `renderer`, `font` | `webgpu` to try WebGPU; another font atlas. |
 
@@ -34,6 +35,9 @@ Someone who asks their system for less motion always gets a Start button.
 | `app` | The running app from `host/run.js`, or `null`. |
 | `state` | `idle`, `loading`, `running` or `failed`. |
 
+`app.edit(true)` and `app.resetChanges()` let the person [change things](CHANGING.md) in the world for
+themselves. For that, put the `.edit.wasm` file beside the `.wasm`.
+
 Events don't bubble: `ready` (something is on screen), `enter` (`detail.mode`), `leave`, and `error`
 (`detail.code`, `detail.message`, and `detail.fatal` when it has stopped). The element already tells
 the person what went wrong and how to go on. `enter` can come before `ready` when someone goes
@@ -41,7 +45,7 @@ straight in from a poster.
 
 **Style** it with `--bxr-accent`, `--bxr-on-accent`, `--bxr-background`, `--bxr-radius`, `--bxr-gap`
 and `--bxr-font`, or `::part()`: `button`, `start`, `enter`, `enter-vr`, `enter-ar`, `leave`, `fill`,
-`settings`, `site`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
+`change`, `edit`, `settings`, `site`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
 
 **Links.** `World.navigate(url)` in a headset opens another page of your site without leaving it, if
 that page has a `<blood-xr>`. Its experience runs on the host already loaded, and the page itself

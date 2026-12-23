@@ -182,13 +182,29 @@ export function createQuality(xr, renderer = null) {
   // The last frame's time, then when the count of frames began.
   const times = new Float64Array(2);
   let frames = 0;
-  const foveate = (value) => {
+  let given = adapt.foveation, reading = false;
+  /** How strongly to foveate now, whoever chose the picture. */
+  const wanted = () => {
+    const { foveation } = fixed ?? adapt;
+    return reading ? Math.min(foveation, STEP) : foveation;
+  };
+  /** Tells the headset, if that has changed. */
+  const foveate = () => {
+    const want = wanted();
+    if (want === given) return;
+    given = want;
     // A renderer that can replace its layer has to know the setting, to carry it over.
-    if (renderer && 'foveation' in renderer) renderer.foveation = value;
-    else setFoveation(session, value);
+    if (renderer && 'foveation' in renderer) renderer.foveation = want;
+    else setFoveation(session, want);
   };
   return {
-    get foveation() { return fixed ? fixed.foveation : adapt.foveation; },
+    /** Set while someone has words to read that may be off to the side, where foveation is strongest. */
+    get reading() { return reading; },
+    set reading(on) {
+      reading = on;
+      foveate();
+    },
+    get foveation() { return given; },
     get scale() { return fixed ? 1 : adapt.scale; },
     get level() { return adapt.level; },
     /** The `QUALITY_*` in use. 0 if the one asked for is more than this headset can carry. */
@@ -204,14 +220,14 @@ export function createQuality(xr, renderer = null) {
         chosen = now;
         fixed = next;
         adapt = start();
-        const { scale, foveation, samples } = next ?? profile;
-        if (renderer?.adjust) renderer.adjust({ scale, foveation, samples });
-        else foveate(foveation);
+        const { scale, samples } = next ?? profile;
+        if (renderer?.adjust) renderer.adjust({ scale, foveation: given = wanted(), samples });
+        else foveate();
       }
       const rates = session.supportedFrameRates;
       if (!rates?.length || !session.updateTargetFrameRate) return;
-      const wanted = fixed ? chooseFrameRate(rates, 0, fixed.hz) : chooseFrameRate(rates, targetHz, profile.maxHz);
-      if (wanted !== session.frameRate) session.updateTargetFrameRate(wanted).catch(() => {});
+      const rate = fixed ? chooseFrameRate(rates, 0, fixed.hz) : chooseFrameRate(rates, targetHz, profile.maxHz);
+      if (rate !== session.frameRate) session.updateTargetFrameRate(rate).catch(() => {});
     },
 
     update(now, pose) {
@@ -229,7 +245,7 @@ export function createQuality(xr, renderer = null) {
       if (xr.visible && ms > 0 && ms < 250) {
         if (meter.sample(ms)) xr.measuredHz = meter.hz;
         const hz = xr.refreshHz;
-        if (!fixed && hz && adapt.update(ms, 1000 / hz)) foveate(adapt.foveation);
+        if (!fixed && hz && adapt.update(ms, 1000 / hz)) foveate();
       }
       const { views } = pose;
       const { scale } = this;

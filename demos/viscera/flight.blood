@@ -1,0 +1,295 @@
+/// Everything in the air: how it is thrown, falls, parts and lands.
+///
+/// All of this is in the player's space, like the blades. Nothing here knows about the score.
+namespace viscera
+
+/// Where things fly on this display, for this player.
+@derive(Copy)
+pub struct Field {
+    /// Metres ahead of the eyes, and how much nearer or further than that.
+    pub plane: f32
+    pub deep: f32
+    /// Half its width.
+    pub wide: f32
+    /// Where things come from, and below which they are missed.
+    pub low: f32
+    /// Between these a throw turns round.
+    pub under: f32
+    pub over: f32
+    /// Times the usual size.
+    pub size: f32
+}
+
+pub const GRAVITY: f32 = 4.3
+
+/// In a headset or a room: at arm's length and a blade, from knee height to just above the eyes, so that
+/// nobody has to turn, stoop or step back.
+pub fn Field.around(eye: f32) -> Field {
+    Field { plane: 0.98, deep: 0.12, wide: 0.56, low: smaller(0.10, eye - 0.85), under: eye - 0.52, over: eye + 0.04, size: 1.0 }
+}
+
+/// On a page: across the whole view. `half` and `tall` are half its width and height a metre away.
+pub fn Field.page(eye: f32, half: f32, tall: f32) -> Field {
+    let up = tall * 1.6
+    let across = half * 1.6
+    Field {
+        plane: 1.6, deep: 0.10, wide: smaller(across * 0.80, 1.35), low: eye - up - 0.20
+        // A narrow page is a tall one, and has smaller things on it.
+        under: eye - up * 0.05, over: eye + up * 0.68, size: larger(smaller(across * 1.1, 1.18), 0.66)
+    }
+}
+
+@derive(Copy)
+pub struct Throwing { pub pos: math.Vec3, pub vel: math.Vec3 }
+
+/// The start of a throw that turns round where it was meant to.
+pub fn Field.throw(l: Field, t: Throw) -> Throwing {
+    let top = l.under + (l.over - l.under) * t.high
+    let rise = std.f32.sqrt(2.0 * GRAVITY * larger(top - l.low, 0.1))
+    let time = rise / GRAVITY
+    let from = v3(t.from * l.wide, l.low, -l.plane - l.deep * t.deep)
+    // It is at `to` when it is highest, and drifts on as far again, but never off to the side.
+    let to = smaller(larger(t.to, (t.from - 1.7) * 0.5), (t.from + 1.7) * 0.5)
+    Throwing { pos: from, vel: v3((to - t.from) * l.wide / time, rise, 0.0) }
+}
+
+/// A plane in a shape's own space, as the shader takes it: what is on the side of the normal is gone.
+@derive(Copy)
+pub struct Plane { pub n: math.Vec3 = math.Vec3.ZERO, pub d: f32 = 0.0, pub cuts: bool = false }
+
+pub fn Plane.other(p: Plane) -> Plane { Plane { n: p.n.neg(), d: -p.d, cuts: p.cuts } }
+
+priv fn eighth(v: f32) -> u32 { ((unit(v * 0.5 + 0.5)) * 255.0 + 0.5).to_u32() }
+
+/// As a tint: three bytes of normal and one of distance.
+pub fn Plane.tint(p: Plane) -> u32 {
+    if !p.cuts { return 0xffff_ffff }
+    // 255 in the last byte would mean there is none.
+    eighth(p.n.x) | (eighth(p.n.y) << 8) | (eighth(p.n.z) << 16) | (std.num.min(eighth(p.d), 254) << 24)
+}
+
+/// As a param: the normal folded onto an octahedron, and the distance.
+pub fn Plane.param(p: Plane) -> f32 {
+    if !p.cuts { return 0.0 }
+    let k = 1.0 / (p.n.x.abs() + p.n.y.abs() + p.n.z.abs())
+    let x = p.n.x * k
+    let y = p.n.y * k
+    if p.n.z < 0.0 {
+        let fold = (1.0 - y.abs()) * if x < 0.0 { -1.0 } else { 1.0 }
+        y = (1.0 - x.abs()) * if y < 0.0 { -1.0 } else { 1.0 }
+        x = fold
+    }
+    (eighth(x) | (eighth(y) << 8) | (std.num.max(eighth(p.d), 1) << 16)).to_f32()
+}
+
+pub const PIECES: u64 = 32
+/// Seconds after a cut in which the same blade can't cut again.
+const SETTLES: f32 = 0.16
+/// Halves lie on the floor this long.
+const LIES: f32 = 2.2
+
+@derive(Copy)
+pub struct Piece {
+    pub used: bool = false
+    pub kind: u32 = 0
+    /// 0 whole, 1 a half, 2 a quarter.
+    pub cuts: u32 = 0
+    /// Its middle, which it turns about.
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    /// Where that was last frame.
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    /// Metres that 1 in the mesh is.
+    pub size: f32 = 0.15
+    /// Its middle in the mesh's own space.
+    pub middle: math.Vec3 = math.Vec3.ZERO
+    pub one: Plane = Plane {}
+    pub two: Plane = Plane {}
+    pub age: f32 = 0.0
+    /// Seconds until it may be cut.
+    pub safe: f32 = 0.0
+    /// Times it has hit the floor.
+    pub landed: u32 = 0
+    pub lies: f32 = 0.0
+    /// Goes up once each time the slot is used, so that nothing holds on to what isn't there.
+    pub life: u32 = 0
+    /// It is for show and counts for nothing.
+    pub show: bool = false
+}
+
+/// The place in the player's space of a place in the mesh.
+pub fn Piece.point(p: Piece, at: math.Vec3) -> math.Vec3 { p.pos.add(p.rot.mul_vec3(at.sub(p.middle).scale(p.size))) }
+
+pub fn Piece.whole(p: Piece) -> bool { p.cuts == 0 }
+
+/// What became of a piece in a frame.
+@derive(Copy, Eq)
+pub enum Fate {
+    Flies
+    /// Whole, uncut, and out of reach.
+    Missed
+    /// A part hit the floor for the first time.
+    Lands
+}
+
+pub struct Flock {
+    pub all: Vec<Piece>
+    rng: bxr.anim.Rng
+    /// How many times sooner than usual what lies on the floor goes.
+    pub hurry: f32
+}
+
+pub fn Flock.new() -> Flock { Flock { all: Vec.filled(PIECES, Piece {}), rng: bxr.anim.Rng.new(11), hurry: 1.0 } }
+
+/// A free slot, or the part that has been about the longest.
+priv fn Flock.slot(g: Flock) -> u64 {
+    let oldest: u64 = 0
+    let age: f32 = -1.0
+    for i in 0..PIECES {
+        let p = g.all[i]
+        if !p.used { return i }
+        let a = p.age + if p.cuts > 0 { 100.0 } else { 0.0 }
+        if a > age {
+            age = a
+            oldest = i
+        }
+    }
+    oldest
+}
+
+pub fn Flock.throw(mut g: Flock, l: Field, t: Throw) -> u64 {
+    let s = l.throw(t)
+    let about = trait_of(t.kind)
+    let axis = g.rng.unit_vec3()
+    // Kept near the way they are made, so that each shows its best side.
+    let rot = math.Quat.from_axis_angle(g.rng.unit_vec3(), g.rng.range(0.0, 0.7))
+    let i = g.slot()
+    g.all[i] = Piece {
+        used: true, kind: t.kind, pos: s.pos, was: s.pos, vel: s.vel, rot, size: about.size * l.size
+        // Mostly about the line of sight and upright: tumbling end over end hides what it is.
+        spin: v3(axis.x * 0.35, axis.y * 0.7, axis.z).scale(about.spin), life: g.all[i].life + 1
+    }
+    i
+}
+
+pub fn Flock.clear(mut g: Flock) {
+    for i in 0..PIECES { g.all[i].used = false }
+}
+
+/// How many things nobody has cut are in the air.
+pub fn Flock.whole(g: Flock) -> u64 {
+    let n: u64 = 0
+    for i in 0..PIECES { if g.all[i].used && g.all[i].cuts == 0 { n += 1 } }
+    n
+}
+
+/// Moves one for `dt` seconds. `floor` is the height it lands on.
+pub fn Flock.step(mut g: Flock, i: u64, l: Field, floor: f32, dt: f32) -> Fate {
+    let p = g.all[i]
+    p.was = p.pos
+    p.age += dt
+    p.safe = larger(p.safe - dt, 0.0)
+    let fate: Fate = .Flies
+    if p.lies > 0.0 {
+        p.lies -= dt * g.hurry
+        // Sinks away once nobody looks at it any more.
+        if p.lies < 0.7 { p.pos.y -= dt * 0.35 * g.hurry }
+        if p.lies <= 0.0 { p.used = false }
+        g.all[i] = p
+        return fate
+    }
+    p.vel.y -= GRAVITY * dt
+    p.pos = p.pos.add(p.vel.scale(dt))
+    let turn = p.spin.length()
+    if turn > 0.001 { p.rot = math.Quat.from_axis_angle(p.spin.scale(1.0 / turn), turn * dt).mul(p.rot).normalize_or_identity() }
+    if p.cuts == 0 {
+        if p.vel.y < 0.0 && p.pos.y < l.low {
+            p.used = false
+            fate = .Missed
+        }
+    } else {
+        let rest = floor + p.size * 0.22
+        if p.pos.y < rest && p.vel.y < 0.0 {
+            p.pos.y = rest
+            p.landed += 1
+            if p.landed == 1 { fate = .Lands }
+            p.vel = v3(p.vel.x * 0.35, p.vel.y * -0.22, p.vel.z * 0.35)
+            p.spin = p.spin.scale(0.35)
+            if p.landed > 2 {
+                p.vel = math.Vec3.ZERO
+                p.lies = LIES
+            }
+        }
+    }
+    g.all[i] = p
+    fate
+}
+
+/// Where the middle of what is left of a ball lies, along the normal, when the part past `d` is gone.
+priv fn balance(d: f32) -> f32 {
+    let r: f32 = 0.62
+    let x = smaller(larger(d, -r * 0.9), r * 0.9)
+    // A cap's middle, from the other side.
+    -0.75 * (r - x) * (r - x) / (2.0 * r - x)
+}
+
+/// Parts piece `i` in the plane through `at` with normal `n`, by a blade that moves at `motion` there.
+/// Returns where the two parts are, the second of them possibly nowhere, and how far from its middle the
+/// plane went as a share of its size.
+pub fn Flock.part(mut g: Flock, i: u64, at: math.Vec3, n: math.Vec3, motion: math.Vec3) -> (u64, u64, f32) {
+    let p = g.all[i]
+    let back = p.rot.conjugate()
+    let normal = back.mul_vec3(n).normalize_or_zero()
+    let off = back.mul_vec3(at.sub(p.pos)).scale(1.0 / p.size).dot(normal)
+    // A graze takes off a slice, never nothing.
+    let most: f32 = if p.cuts == 0 { 0.42 } else { 0.16 }
+    let near = smaller(larger(off, -most), most)
+    let plane = Plane { n: normal, d: near + p.middle.dot(normal), cuts: true }
+    let j = g.free_beside(i)
+    let first = p
+    let second = p
+    first.cuts = p.cuts + 1
+    second.cuts = p.cuts + 1
+    if p.cuts == 0 {
+        first.one = plane
+        second.one = plane.other()
+        first.middle = normal.scale(balance(plane.d))
+        second.middle = normal.scale(-balance(-plane.d))
+    } else {
+        first.two = plane
+        second.two = plane.other()
+        first.middle = p.middle.add(normal.scale(near - 0.17))
+        second.middle = p.middle.add(normal.scale(near + 0.17))
+    }
+    first.pos = p.point(first.middle)
+    second.pos = p.point(second.middle)
+    let fast = motion.length()
+    let along = motion.scale(smaller(0.12, 0.55 / larger(fast, 0.1)))
+    let apart = 0.42 + 0.055 * smaller(fast, 8.0)
+    let lift = v3(0.0, larger(0.55 - p.vel.y * 0.35, 0.0), 0.0)
+    first.vel = p.vel.scale(0.75).add(along).add(lift).sub(n.scale(apart))
+    second.vel = p.vel.scale(0.75).add(along).add(lift).add(n.scale(apart))
+    // Each turns its cut towards the player, who is along +Z from here.
+    let open = n.cross(math.Vec3.Z).scale(1.9)
+    first.spin = p.spin.scale(0.4).add(open)
+    second.spin = p.spin.scale(0.4).sub(open)
+    for s in [i, j] {
+        let q = if s == i { first } else { second }
+        q.was = q.pos
+        q.age = 0.0
+        q.safe = SETTLES
+        q.used = true
+        q.landed = 0
+        q.life = g.all[s].life + 1
+        g.all[s] = q
+    }
+    (i, j, off)
+}
+
+/// A slot for the second part. If every one is taken, the longest-lived part gives way.
+priv fn Flock.free_beside(g: Flock, i: u64) -> u64 {
+    let j = g.slot()
+    if j == i { (i + 1) % PIECES } else { j }
+}

@@ -134,7 +134,8 @@ test('each level of picture takes effect at once and says so to the world', asyn
       };
     }, abi.IN_CHOICES + abi.CHOICE_QUALITY);
     assert.deepEqual([seen.level, seen.chosen, seen.scale, seen.samples], [level, level, wanted.scale, wanted.samples], name);
-    if (level) assert.deepEqual([seen.foveation, seen.hz], [wanted.foveation, wanted.hz], name);
+    // With the menu open there are words to read, so the edges are never softer than one step.
+    if (level) assert.deepEqual([seen.foveation, seen.hz], [Math.min(wanted.foveation, 1 / 3), wanted.hz], name);
     assert.deepEqual([seen.same, seen.open, seen.error], [true, true, 0], name);
     assert.ok(seen.fps > 5, `${seen.fps} frames a second`);
     assert.equal((await choices()).quality, level);
@@ -319,21 +320,28 @@ test('music waits with the world, and goes on from the same beat', async (t) => 
   assert.deepEqual(errors, []);
 });
 
-test('a song in the slicer waits and goes on, and slicing never brings the menu out', { timeout: 120_000 }, async (t) => {
+/** Points a controller at something a game shows, and pulls the trigger. */
+const pull = (page, at) => page.evaluate(async (at) => {
+  await me.aim('right', at, [0.22, 1.2, -0.35]);
+  await me.frames(30);
+  await me.press('right', 'trigger', 200);
+  await me.frames(6);
+}, at);
+
+test('a song in Kerf waits in its own pause, and slicing never brings the menu out', { timeout: 120_000 }, async (t) => {
   const { page, errors } = await visit(t, '/demos/slicer/');
+  await page.evaluate(() => { window.screenNow = () => JSON.parse(JSON.parse(app.x.command('{"op":"tool","name":"screen"}')).result); });
   const beat = () => page.evaluate((i) => app.x.input[i], abi.IN_BEAT);
-  const begun = () => page.waitForFunction((i) => app.x.input[i] > -20 && app.x.input[i] < 8, abi.IN_BEAT, { timeout: 4000 }).then(() => true, () => false);
-  // Bringing the blade up may cut a shape on the way, which leads to another board first.
-  for (let tries = 0; ; tries++) {
-    assert.ok(tries < 5, 'the song never began');
-    await page.waitForTimeout(1500);
-    await page.evaluate(async () => {
-      await me.aim('right', [0, 1.33, -0.8], [0.5, 1.25, -0.35]);
-      await me.frames(20);
-      await me.press('right', 'trigger', 200);
-    });
-    if (await begun()) break;
-  }
+  const arrives = (name) => page.waitForFunction((name) => screenNow().screen === name, name, { timeout: 20_000 });
+  const press = async (act) => {
+    const it = await page.waitForFunction((act) => { const now = screenNow(); return now.ready && now.items.find((i) => i.act === act); }, act, { timeout: 20_000 });
+    await pull(page, (await it.jsonValue()).at);
+  };
+  await press('songs');
+  await arrives('songs');
+  await press('play');
+  await arrives('playing');
+  await page.waitForFunction((i) => app.x.input[i] > -20, abi.IN_BEAT);
   // Both blades, back and forth across the face, wrists turning over.
   const seen = await page.evaluate(async () => {
     const { left, right } = headset.controllers;
@@ -353,16 +361,115 @@ test('a song in the slicer waits and goes on, and slicing never brings the menu 
   });
   assert.equal(seen, 0);
   await page.evaluate(async () => { app.menu.show(); await me.frames(30); });
+  assert.equal(await page.evaluate(() => screenNow().screen), 'paused');
   const held = await beat();
-  await page.screenshot({ path: 'dist/shots/menu-slicer.png' });
-  await page.waitForTimeout(1500);
-  assert.equal(await beat(), held);
-  await page.evaluate(() => app.menu.show(false));
-  await page.waitForFunction(([i, held]) => app.x.input[i] > held, [abi.IN_BEAT, held]);
-  assert.ok((await beat()) - held < 3);
+  await shot(page, 'slicer');
   await page.waitForTimeout(1000);
-  assert.ok((await beat()) > held + 1, 'the song plays on');
+  assert.equal(await beat(), held);
+  await page.evaluate(async () => { app.menu.show(false); await me.away('left'); await me.away('right'); });
+  await page.waitForTimeout(1500);
+  assert.equal(await page.evaluate(() => screenNow().screen), 'paused', 'nobody is thrown back into a song');
+  await shot(page, 'slicer-after');
+  await press('resume');
+  await arrives('playing');
+  await page.waitForFunction(([i, held]) => app.x.input[i] > held + 1, [abi.IN_BEAT, held], { timeout: 20_000 });
   assert.deepEqual(errors, []);
+});
+
+test('a round of Organ Ninja waits in its own pause', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/viscera/');
+  await page.evaluate(() => { window.ask = (args) => JSON.parse(app.x.command(JSON.stringify({ op: 'tool', name: 'round', args }))).result; });
+  const said = () => page.evaluate(() => ask({ action: 'score' }));
+  await page.evaluate(() => ask({ action: 'start', mode: 'calm' }));
+  await page.waitForTimeout(1500);
+  assert.doesNotMatch(await said(), /Paused/);
+  await page.evaluate(() => me.openByRay());
+  assert.match(await said(), /Paused/);
+  await page.evaluate((at) => me.ray(at), SPOTS.carryOn);
+  assert.equal(await page.evaluate(() => me.isOpen()), false);
+  await page.waitForTimeout(1000);
+  assert.match(await said(), /Paused/);
+  await shot(page, 'viscera-after');
+  assert.deepEqual(errors, []);
+});
+
+test('how to turn, chosen in the menu, is how the world turns', async (t) => {
+  const { page, errors } = await visit(t, '/demos/atrium/');
+  /** Holds the right stick over for some frames, and says how far each one turned the world, in degrees. */
+  const turn = (frames) => page.evaluate(async ([HEAD, frames]) => {
+    const yaw = (b) => 2 * Math.atan2(b[HEAD + 4], b[HEAD + 6]);
+    const facing = () => yaw(app.x.input) - yaw(me.raw);
+    const { right } = headset.controllers;
+    const by = [];
+    let was = facing();
+    right.updateAxes('thumbstick', 1, 0);
+    for (let i = 0; i < frames; i++) {
+      await me.frame();
+      const now = facing();
+      by.push(Math.atan2(Math.sin(now - was), Math.cos(now - was)) * 180 / Math.PI);
+      was = now;
+    }
+    right.updateAxes('thumbstick', 0, 0);
+    await me.frames(20);
+    return by.map((v) => Math.abs(v)).filter((v) => v > 0.01);
+  }, [abi.IN_HEAD, frames]);
+  const choose = async (n) => {
+    await page.evaluate(() => me.openByRay());
+    await page.evaluate((at) => me.ray(at), SPOTS.moving);
+    await page.evaluate((at) => me.ray(at), SPOTS.row(0.038, n));
+    await page.evaluate(async () => { app.menu.show(false); await me.away('right'); });
+  };
+  const smooth = await turn(30);
+  assert.ok(smooth.length > 10 && Math.max(...smooth) < 15, `smoothly at first: ${smooth}`);
+  await choose(1);
+  const steps = await turn(30);
+  assert.ok(steps.length === 1 && Math.abs(steps[0] - 30) < 0.1, `one step of 30 degrees: ${steps}`);
+  await choose(0);
+  const again = await turn(30);
+  assert.ok(again.length > 10 && Math.max(...again) < 15, `smoothly again: ${again}`);
+  assert.deepEqual(errors, []);
+});
+
+test('things are changed by hand from the menu, and all put back', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  const things = async () => { await page.evaluate(() => me.openByRay()); await page.evaluate((at) => me.ray(at), SPOTS.things); };
+  await things();
+  await shot(page, 'things');
+  await page.evaluate((at) => me.ray(at), SPOTS.change);
+  await page.waitForFunction(() => app.editing && !me.isOpen());
+  await page.evaluate(() => { app.x.command(JSON.stringify({ op: 'set', entity: '1:2', color: '#2040ff' })); });
+  await page.waitForFunction(() => app.changes === 1);
+  await things();
+  await shot(page, 'things-changed');
+  await page.evaluate((at) => me.ray(at), SPOTS.restore);
+  assert.equal(await page.evaluate(() => app.changes), 1, 'it takes a second press');
+  await page.evaluate((at) => me.ray(at), SPOTS.restore);
+  await page.waitForFunction(() => app.changes === 0);
+  await page.evaluate((at) => me.ray(at), SPOTS.change);
+  await page.waitForFunction(() => !app.editing);
+  assert.equal(await page.evaluate(() => me.isOpen()), true);
+  // When the build that can be changed can't be had, the menu stays and says so.
+  await page.evaluate(() => { app.edit = async () => { throw new Error('no connection'); }; });
+  await page.evaluate((at) => me.ray(at), SPOTS.change);
+  await page.evaluate(() => me.frames(10));
+  assert.deepEqual(await page.evaluate(() => [app.editing, me.isOpen()]), [false, true]);
+  await shot(page, 'things-absent');
+  assert.deepEqual(errors, []);
+});
+
+test('the open menu counts as reading, whatever else is being read', async (t) => {
+  const { page } = await visit(t, '/demos/hello/');
+  const reading = () => page.evaluate(async () => { await me.frames(3); return [app.reading, app.quality.reading]; });
+  assert.deepEqual(await reading(), [false, false]);
+  await page.evaluate(() => { app.menu.show(); });
+  assert.deepEqual(await reading(), [true, true]);
+  // The agent's panel says on every frame whether it has words to read. Neither undoes the other.
+  await page.evaluate(() => { app.reading = false; });
+  assert.deepEqual(await reading(), [true, true]);
+  await page.evaluate(() => { app.reading = true; app.menu.show(false); });
+  assert.deepEqual(await reading(), [true, true]);
+  await page.evaluate(() => { app.reading = false; });
+  assert.deepEqual(await reading(), [false, false]);
 });
 
 // Standing still means frames in which no time passes, and code that divides by it.

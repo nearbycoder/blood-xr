@@ -48,6 +48,8 @@ button:is(:focus-visible, .quiet:focus-visible) { outline: 3px solid #fff; outli
   border-radius: var(--bxr-radius, 8px); background: rgb(20 22 26 / 0.72); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.25);
   color: #fff; font-weight: 600; text-decoration: none;
 }
+/* What there is to change things with takes the corner this is in. */
+:host([data-editing]) .site { visibility: hidden; }
 .site:hover { background: rgb(20 22 26 / 0.9); }
 .site:focus-visible { outline: 3px solid #fff; outline-offset: 2px; box-shadow: 0 0 0 2px #000; }
 svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
@@ -61,6 +63,8 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   content: ''; width: 16px; height: 16px; border-radius: 50%; border: 2px solid rgb(255 255 255 / 0.3);
   border-top-color: #fff; box-sizing: border-box; animation: turn 0.9s linear infinite;
 }
+/* On a small screen the tools for changing things take the bottom of it. */
+@media (max-width: 640px) { :host([data-editing]) .bar { display: none; } }
 .message { width: max-content; max-width: min(calc(100% - 32px), 420px); padding: 20px; text-align: center; text-wrap: pretty; }
 .message p { margin: 0 0 16px; }
 @keyframes appear { from { opacity: 0; } }
@@ -84,6 +88,9 @@ const MARKUP = `
 </div>
 <a class="site" part="site" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 5l-7 7 7 7"/></svg>Blood XR</a>
 <div class="corner">
+  <button part="change" class="change quiet" aria-pressed="false" aria-label="Change things" title="Change things" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM13.5 7.5l3 3"/></svg>
+  </button>
   <button part="settings" class="settings quiet" aria-haspopup="dialog" aria-label="Settings" title="Settings">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>
   </button>
@@ -152,10 +159,10 @@ export class BloodXR extends HTMLElement {
     const one = (selector) => root.querySelector(selector);
     this.#parts = {
       stage: one('.stage'), poster: one('.poster'), start: one('.start'), enter: [...root.querySelectorAll('.enter')], leave: one('.leave'),
-      bar: one('.bar'), fill: one('.fill'), settings: one('.settings'), site: one('.site'), loading: one('.loading'), message: one('.message'),
-      text: one('.message p'), dismiss: one('.message button'),
+      bar: one('.bar'), fill: one('.fill'), change: one('.change'), settings: one('.settings'), site: one('.site'),
+      loading: one('.loading'), message: one('.message'), text: one('.message p'), dismiss: one('.message button'),
     };
-    const { start, enter, leave, fill, dismiss, settings, site } = this.#parts;
+    const { start, enter, leave, fill, change, dismiss, settings, site } = this.#parts;
     const back = siteOf();
     site.hidden = !back;
     if (back) site.href = back;
@@ -164,6 +171,10 @@ export class BloodXR extends HTMLElement {
     for (const button of enter) button.onclick = () => this.enter(button.dataset.mode).catch(() => {});
     leave.onclick = () => this.app?.leave();
     fill.onclick = () => this.#toggleFill();
+    change.onclick = () => {
+      this.app?.edit(!this.app.editing).catch((error) => console.warn('[blood-xr]', error));
+      this.#canvas?.focus({ preventScroll: true });
+    };
     dismiss.onclick = () => this.#retry();
     // Fetch the player when someone is about to press, so that the press feels quick.
     this.addEventListener('pointerenter', () => this.#wantsPress() && player(), { once: true });
@@ -304,6 +315,7 @@ export class BloodXR extends HTMLElement {
         base: this.#base,
         home: this.getAttribute('home'),
         menu: this.#hasMenu,
+        controls: { twoHands: this.getAttribute('fingers') === 'two' },
         onStart: () => !overtaken() && this.#showing(),
         onLeave: () => !overtaken() && this.#left(),
         onError: (error) => !overtaken() && this.#failed(error),
@@ -313,6 +325,7 @@ export class BloodXR extends HTMLElement {
         return null;
       }
       this.app = app;
+      app.addEventListener('edit', () => !overtaken() && this.#render());
       this.#setState('running');
       // The source may have changed while the first one loaded.
       if (src !== this.src) this.#changeSource();
@@ -464,7 +477,7 @@ export class BloodXR extends HTMLElement {
   }
 
   #render() {
-    const { start, enter, leave, bar, loading, message } = this.#parts;
+    const { start, enter, leave, bar, change, loading, message } = this.#parts;
     const { state } = this;
     const inside = Boolean(this.app?.xr);
     const offered = this.#offered();
@@ -486,6 +499,10 @@ export class BloodXR extends HTMLElement {
     this.#parts.settings.hidden = state !== 'running' || !this.#hasMenu;
     this.#showFill();
     loading.hidden = state !== 'loading' || !message.hidden;
+    const editing = Boolean(this.app?.editing);
+    change.hidden = state !== 'running' || inside;
+    change.setAttribute('aria-pressed', editing);
+    this.toggleAttribute('data-editing', editing && !inside);
     this.toggleAttribute('data-running', state === 'running');
     this.#label();
   }

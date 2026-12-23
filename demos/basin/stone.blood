@@ -1,0 +1,263 @@
+/// The stone: a basin on a foot, an arch behind it with a pane of alabaster that light comes through,
+/// a font in the arch that the liquid runs over, and a dark round room.
+///
+/// Everything here is lit once, by bake.mjs, which follows light around these same meshes and writes
+/// stone.webp. Each piece has its own rectangle of that picture, so run it again after a change.
+/// Places are measured from the middle of the pool's floor.
+namespace basin
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+
+/// How high the pool's floor is above the room's, unless the person is short or tall.
+pub const STANDS: f32 = 0.80
+/// Where the liquid leaves the font.
+pub const LIP: math.Vec3 = math.Vec3 { x: 0.0, y: 0.405, z: -0.298 }
+/// The top of the rim, near its middle.
+pub const RIM: f32 = 0.114
+/// The basin's underside, which stands on a table when there is one, and hangs its foot otherwise.
+pub const UNDERSIDE: f32 = -0.15
+/// Where the block under the arch hangs from.
+pub const PLINTH_TOP: f32 = 0.06
+
+const FONT_Y: f32 = 0.40
+const FONT_Z: f32 = -0.44
+const ARCH_Y: f32 = 0.36
+const ARCH_WIDE: f32 = 0.215
+const PANE_Z: f32 = -0.575
+const ROOM: f32 = 2.4
+
+pub struct Stone {
+    pub basin: bxr.MeshId
+    pub arch: bxr.MeshId
+    pub pane: bxr.MeshId
+    pub font: bxr.MeshId
+    pub foot: bxr.MeshId
+    pub plinth: bxr.MeshId
+    pub wall: bxr.MeshId
+    pub floor: bxr.MeshId
+    pub dome: bxr.MeshId
+}
+
+/// The meshes, in the order bake.mjs expects them.
+pub fn Stone.new(mut w: bxr.World) -> Stone {
+    Stone {
+        basin: w.mesh(basin_mesh()), arch: w.mesh(arch_mesh()), pane: w.mesh(pane_mesh()), font: w.mesh(font_mesh())
+        foot: w.mesh(foot_mesh()), plinth: w.mesh(plinth_mesh()), wall: w.mesh(wall_mesh()), floor: w.mesh(floor_mesh())
+        dome: w.mesh(dome_mesh())
+    }
+}
+
+/// What the liquid feels of the basin, from the middle of the floor outwards. The rim leans in, so
+/// what spills on it runs back.
+pub fn basin_outline() -> [math.Vec2; 11] {
+    [
+        v2(0.0, 0.022), v2(0.20, 0.024), v2(0.250, 0.036), v2(0.278, 0.066), v2(0.290, 0.098), v2(0.302, 0.108)
+        v2(0.425, 0.117), v2(0.441, 0.113), v2(0.447, 0.100), v2(0.440, 0.080), v2(0.36, -0.06),
+    ]
+}
+
+/// A grid of `across` by `up` cells bent into shape. `f` gives the place for u and v from 0 to 1, and
+/// the front is the side from which u runs right and v runs up. `x`, `y`, `wide` and `high` are its
+/// rectangle of the picture.
+priv fn patch(
+    x: f32, y: f32, wide: f32, high: f32, across: u64, up: u64, f: |f32, f32| -> math.Vec3 from { f },
+) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    // Two texels kept clear, so that neighbours don't bleed in.
+    let gap: f32 = 0.001
+    for j in 0..up + 1 { for i in 0..across + 1 {
+        let u = i.to_f32() / across.to_f32()
+        let v = j.to_f32() / up.to_f32()
+        let e: f32 = 0.002
+        let a = f(std.f32.max(u - e, 0.0), v)
+        let b = f(std.f32.min(u + e, 1.0), v)
+        let c = f(u, std.f32.max(v - e, 0.0))
+        let d = f(u, std.f32.min(v + e, 1.0))
+        let n = b.sub(a).cross(d.sub(c)).normalize_or_zero()
+        let p = f(u, v)
+        for k in [p.x, p.y, p.z, n.x, n.y, n.z] { m.verts.push(k) }
+        m.verts.push(x + gap + u * (wide - 2.0 * gap))
+        m.verts.push(y + gap + v * (high - 2.0 * gap))
+        if i < across && j < up {
+            let at = (j * (across + 1) + i).to_u32()
+            let next = at + across.to_u32() + 1
+            for k in [at, at + 1, next + 1, at, next + 1, next] { m.indices.push(k) }
+        }
+    } }
+    m
+}
+
+/// A smooth curve through `line`, at `t` from 0 to 1 of the way by number of points.
+priv fn along(line: [math.Vec2], t: f32) -> math.Vec2 {
+    let last = line.len - 1
+    let at = std.f32.clamp(t, 0.0, 1.0) * last.to_f32()
+    let i = std.num.min(at.to_u64(), last - 1)
+    let k = at - i.to_f32()
+    let a = if i == 0 { line[0] } else { line[i - 1] }
+    let b = line[i]
+    let c = line[i + 1]
+    let d = if i + 2 > last { line[last] } else { line[i + 2] }
+    // Half the usual tension keeps corners tight.
+    let t0 = c.sub(a).scale(0.28)
+    let t1 = d.sub(b).scale(0.28)
+    let k2 = k * k
+    let k3 = k2 * k
+    b.scale(2.0 * k3 - 3.0 * k2 + 1.0).add(t0.scale(k3 - 2.0 * k2 + k)).add(c.scale(3.0 * k2 - 2.0 * k3)).add(t1.scale(k3 - k2))
+}
+
+/// A turned shape. `u` starts at the back, where the seam doesn't show.
+priv fn turned(r: f32, y: f32, u: f32, z: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(u * std.f32.TAU)
+    v3(-s * r, y, z - c * r)
+}
+
+priv fn basin_mesh() -> bxr.geo.Mesh {
+    let line = [
+        v2(0.36, -0.06), v2(0.405, 0.012), v2(0.432, 0.062), v2(0.434, 0.078), v2(0.4465, 0.086), v2(0.4475, 0.102), v2(0.440, 0.1135)
+        v2(0.424, 0.1175), v2(0.36, 0.1125), v2(0.307, 0.1085), v2(0.297, 0.1055), v2(0.289, 0.096), v2(0.278, 0.066), v2(0.250, 0.036), v2(0.20, 0.024)
+        v2(0.0, 0.022),
+    ]
+    let under = [v2(0.10, -0.15), v2(0.19, -0.148), v2(0.28, -0.118), v2(0.36, -0.06)]
+    patch(0.0, 0.0, 1.0, 0.26, 160, 64) { u, v =>
+        let p = if v < 0.2 { along(under, v * 5.0) } else { along(line, (v - 0.2) * 1.25) }
+        // Gadroons: rounded ribs that swell from the foot and end under the lip.
+        let on = smooth(0.015, 0.10, v) * (1.0 - smooth(0.30, 0.345, v))
+        let rib = std.f32.sin(u * std.f32.TAU * 15.0).abs()
+        turned(p.x + (rib - 0.8) * 0.017 * on, p.y, u, 0.0)
+    }
+}
+
+fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A walk up one side of the arch, over it and down the other, `o` outside the opening. `low` is
+/// where it starts.
+priv fn arch_at(u: f32, o: f32, low: f32, z: f32) -> math.Vec3 {
+    let leg = ARCH_Y - low
+    let round = std.f32.PI * (ARCH_WIDE + 0.06)
+    let s = u * (2.0 * leg + round)
+    let r = ARCH_WIDE + o
+    if s < leg { return v3(-r, low + s, z) }
+    if s > leg + round { return v3(r, ARCH_Y - (s - leg - round), z) }
+    let (sin, cos) = std.f32.sin_cos((s - leg) / round * std.f32.PI)
+    v3(-cos * r, ARCH_Y + sin * r, z)
+}
+
+priv fn arch_mesh() -> bxr.geo.Mesh {
+    // Across the moulding, from the pane outwards and round to the back.
+    let line = [
+        v2(0.0, PANE_Z - 0.01), v2(0.0, -0.53), v2(0.001, -0.505), v2(0.010, -0.497), v2(0.019, -0.505), v2(0.022, -0.513), v2(0.030, -0.514)
+        v2(0.036, -0.494), v2(0.044, -0.488), v2(0.094, -0.488), v2(0.102, -0.494), v2(0.106, -0.506), v2(0.114, -0.509), v2(0.122, -0.516), v2(0.125, -0.53)
+        v2(0.125, -0.62),
+    ]
+    patch(0.0, 0.26, 1.0, 0.20, 120, 60) { u, v =>
+        let p = along(line, v)
+        arch_at(u, p.x, 0.05, p.y)
+    }
+}
+
+/// The alabaster. It bulges a little, as if the light had weight.
+priv fn pane_mesh() -> bxr.geo.Mesh {
+    patch(0.0, 0.46, 0.30, 0.42, 24, 40) { u, v =>
+        let y = 0.05 + v * (ARCH_Y + ARCH_WIDE - 0.05)
+        let up = std.f32.max(y - ARCH_Y, 0.0) / ARCH_WIDE
+        let wide = ARCH_WIDE * std.f32.max(1.0 - up * up, 0.0).sqrt() + 0.002
+        let x = (u - 0.5) * 2.0
+        v3(x * wide, y, PANE_Z + 0.012 * (1.0 - x * x))
+    }
+}
+
+priv fn font_mesh() -> bxr.geo.Mesh {
+    let line = [
+        v2(0.0, -0.190), v2(0.013, -0.182), v2(0.017, -0.170), v2(0.011, -0.158), v2(0.022, -0.146), v2(0.050, -0.125), v2(0.088, -0.092), v2(0.112, -0.052)
+        v2(0.121, -0.018), v2(0.122, -0.011), v2(0.131, -0.007), v2(0.132, 0.003), v2(0.125, 0.007), v2(0.117, 0.004), v2(0.110, -0.012), v2(0.08, -0.04)
+        v2(0.0, -0.05),
+    ]
+    patch(0.30, 0.46, 0.45, 0.16, 96, 64) { u, v =>
+        let p = along(line, v)
+        // The lip dips and reaches out at the front, where the liquid leaves.
+        let turn = (u - 0.5) * 6.2831853
+        let here = std.f32.exp(turn * turn * -7.0) * smooth(0.55, 0.75, v) * (1.0 - smooth(0.82, 0.93, v))
+        let ribs = (std.f32.sin(u * std.f32.TAU * 9.0).abs() - 0.8) * 0.012 * smooth(0.33, 0.42, v) * (1.0 - smooth(0.48, 0.54, v))
+        // Lower down it draws back to the wall.
+        let back = std.f32.min(p.y + 0.02, 0.0) * 0.62
+        turned(p.x + here * 0.018 + ribs, FONT_Y + p.y - here * 0.010, u, FONT_Z + back)
+    }
+}
+
+/// Hangs from its top, so that it can be stretched to reach the floor.
+priv fn foot_mesh() -> bxr.geo.Mesh {
+    let line = [
+        v2(0.26, -0.65), v2(0.26, -0.615), v2(0.245, -0.605), v2(0.235, -0.60), v2(0.23, -0.575), v2(0.19, -0.55), v2(0.13, -0.49), v2(0.105, -0.40)
+        v2(0.095, -0.28), v2(0.10, -0.17), v2(0.118, -0.10), v2(0.135, -0.085), v2(0.142, -0.07), v2(0.135, -0.055), v2(0.12, -0.045), v2(0.125, -0.02)
+        v2(0.17, 0.004),
+    ]
+    patch(0.30, 0.62, 0.45, 0.14, 72, 56) { u, v =>
+        let p = along(line, v)
+        let on = smooth(0.40, 0.48, v) * (1.0 - smooth(0.62, 0.68, v))
+        turned(p.x + (std.f32.sin(u * std.f32.TAU * 8.0).abs() - 0.7) * 0.010 * on, p.y, u, 0.0)
+    }
+}
+
+/// The block under the arch. It hangs from its top too.
+priv fn plinth_mesh() -> bxr.geo.Mesh {
+    let half: f32 = ARCH_WIDE + 0.145
+    // Round three sides and in over the top.
+    let m = patch(0.30, 0.76, 0.45, 0.12, 60, 24) { u, v =>
+        let s = (u - 0.5) * (2.0 * half + 0.36)
+        let y = -0.86 * (1.0 - std.f32.min(v / 0.9, 1.0))
+        let inn = smooth(0.88, 1.0, v) * 0.09
+        let base = 0.03 * (1.0 - smooth(0.10, 0.16, v))
+        if s < -half { return v3(-half - base + inn, y, -0.47 - (-half - s)) }
+        if s > half { return v3(half + base - inn, y, -0.47 - (s - half)) }
+        v3(s * (half + base - inn) / half, y, -0.47 + base - inn)
+    }
+    m
+}
+
+/// A pilaster stands out at every twelfth of the way round.
+priv fn wall_mesh() -> bxr.geo.Mesh {
+    patch(0.0, 0.88, 1.0, 0.12, 240, 28) { u, v =>
+        let y = -STANDS + v * 2.75
+        let (s, c) = std.f32.sin_cos(u * std.f32.TAU)
+        let part = u * 12.0 + 0.5
+        let near = (part - part.floor() - 0.5).abs()
+        let post = 1.0 - smooth(0.13, 0.15, near)
+        let ledge = smooth(0.93, 0.955, v) * 0.16 + (1.0 - smooth(0.05, 0.065, v)) * 0.05
+        let r = ROOM - post * 0.2 - ledge - post * smooth(0.80, 0.84, v) * 0.06
+        // Inside out, so that the front faces in.
+        v3(-s * r, y, 0.42 + c * r)
+    }
+}
+
+priv fn floor_mesh() -> bxr.geo.Mesh {
+    patch(0.75, 0.46, 0.25, 0.25, 16, 16) { u, v => v3((u - 0.5) * 2.0 * ROOM, -STANDS, 0.42 - (v - 0.5) * 2.0 * ROOM) }
+}
+
+/// Closed at the top by a round opening, a little behind the middle.
+priv fn dome_mesh() -> bxr.geo.Mesh {
+    patch(0.75, 0.71, 0.25, 0.17, 96, 24) { u, v =>
+        let a = v * 1.5707963
+        let r = std.f32.max(ROOM * a.cos(), 0.0)
+        let (s, c) = std.f32.sin_cos(u * std.f32.TAU)
+        let coffer = smooth(0.1, 0.2, (std.f32.sin(u * std.f32.PI * 24.0) * std.f32.sin(v * std.f32.PI * 6.0)).abs()) * 0.05
+        v3(-s * (r + coffer), -STANDS + 2.75 + a.sin() * 1.3 + coffer, 0.42 + c * (r + coffer))
+    }
+}
+
+/// The liquid standing in the font. Nothing stirs it but what runs over the lip.
+fn font_pool() -> bxr.geo.Mesh {
+    let m = patch(0.0, 0.0, 1.0, 1.0, 48, 6) { u, v =>
+        let turn = (u - 0.5) * 6.2831853
+        let here = std.f32.exp(turn * turn * -8.0) * (1.0 - v) * (1.0 - v)
+        turned((1.0 - v) * (0.112 + here * 0.034), FONT_Y - 0.004 - here * 0.004, u, FONT_Z)
+    }
+    for i in 0..m.vertex_count() {
+        m.set_uv(i, v2(6.0, 0.0))
+        m.set_normal(i, math.Vec3.Y)
+    }
+    m
+}

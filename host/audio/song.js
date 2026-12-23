@@ -74,6 +74,15 @@ class Song {
     this.#source.stop(now + fade * 2);
   }
 
+  setVolume(v, fade = 0.05) {
+    this.#volume = Math.min(Math.max(v, 0), 1);
+    if (!this.playing) return;
+    const now = this.#audio.now();
+    // A ramp still fading the song in would win over this.
+    this.#out.gain.cancelScheduledValues(now);
+    this.#out.gain.setTargetAtTime(this.#volume, now, fade / 3);
+  }
+
   /** The beat being heard now, latency and all. Smooth from frame to frame, and allocates nothing. */
   position() {
     return this.playing ? ((this.#audio.heard() - this.#zero) * this.bpm) / 60 : 0;

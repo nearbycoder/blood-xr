@@ -1,11 +1,21 @@
 // Is this folder fit to publish? node .github/check-site.mjs dist/site
 //
-// Live editing lets an agent change a running world. It belongs on a developer's computer, so
-// nothing published may answer to it. The site has to work both at the top of its own domain and in
+// Anyone may change what is in a world, for themselves: with their own hands, kept in their own browser.
+// Nobody else may, and an agent only on its developer's computer. So this checks that
+//
+//   - no page has the mark that starts host/live, and host/live isn't there: that is what listens to a
+//     server and lets an agent in
+//   - what a visitor downloads first can't be changed at all. It can say how it stands (`bxr_snapshot`),
+//     which only reads, so that the build that can be changed takes over without a jump
+//   - that second build is beside each world and answers to nothing an agent uses
+//   - the scripts that send it anything (host/edit) have no ear for the network, another window, another
+//     site or the page's address, never run text as code, and no other script calls it
+//
+// docs/CHANGING.md says why this is enough. The site has to work both at the top of its own domain and in
 // a folder of github.io, so whatever it loads is named by a relative path. The few places that need a
 // whole address, for search engines and link previews, use the `homepage` in package.json.
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const home = new URL(JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).homepage);
@@ -40,13 +50,43 @@ export function checkPage(html) {
   return problems;
 }
 
-/** Problems with one WebAssembly file. Only experiences are looked at closely. */
-export function checkWasm(bytes) {
+const EDITS = ['bxr_command', 'bxr_edit', 'bxr_resume'];
+const HANDS_OVER = ['bxr_snapshot', 'bxr_reply'];
+
+/**
+ * Problems with one WebAssembly file. `edit` says that it is the build of a world that takes changes, which
+ * has another name on the site, and `menu` that it is the headset's menu, which is nobody's world. Only experiences are looked at closely.
+ */
+export function checkWasm(bytes, { edit = false, menu = false } = {}) {
   const names = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name);
   if (!names.some((name) => name.startsWith('bxr_'))) return [];
-  const problems = ['bxr_command', 'bxr_snapshot', 'bxr_resume', 'bxr_reply'].filter((name) => names.includes(name))
-    .map((name) => `exports ${name}, so it was not built for publishing`);
-  if (!names.includes('bxr_frame')) problems.push('has no bxr_frame');
+  const has = (name) => names.includes(name);
+  const problems = names.filter((name) => name.startsWith('bxr_panel')).map((name) => `exports ${name}, which only an agent uses`);
+  if (edit) problems.push(...EDITS.filter((name) => !has(name)).map((name) => `has no ${name}, so nothing in it can be changed`));
+  else problems.push(...EDITS.filter(has).map((name) => `exports ${name}, so it was not built for publishing`));
+  problems.push(...['bxr_frame', ...(menu ? [] : HANDS_OVER)].filter((name) => !has(name)).map((name) => `has no ${name}`));
+  return problems;
+}
+
+/** Ways in from outside, and ways to turn text into code. */
+const OUTSIDE = [
+  [/\b(?:WebSocket|EventSource|RTCPeerConnection|BroadcastChannel|MessageChannel|SharedWorker|Worker|postMessage|onmessage|importScripts)\b/, 'can hear from outside the page'],
+  [/['"`]message['"`]/, 'listens for messages'],
+  [/\blocation\b|\bdocument\s*\.\s*(?:referrer|cookie|URL)\b/, 'reads the address of the page'],
+  [/\b(?:window|globalThis|self)\s*\.\s*(?:parent|top|opener|name)\b/, 'reaches for another window'],
+  [/\beval\b|\bFunction\s*\(|\b(?:setTimeout|setInterval)\s*\(\s*['"`]/, 'runs text as code'],
+  [/\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b|\bdocument\s*\.\s*write/, 'makes a page out of text'],
+  [/\bimport\s*\(\s*(?!['"][^'"]*['"]\s*\))/, 'imports from an address it puts together'],
+];
+
+/** Problems with one script, by its path on the site. */
+export function checkScript(path, source) {
+  const code = source.replace(/\/\*[^]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+  if (path.startsWith('host/live/')) return ['belongs to live editing, which stays on a developer\'s computer'];
+  if (path.startsWith('host/edit/')) return OUTSIDE.filter(([pattern]) => pattern.test(code)).map(([, what]) => `${what}, and what it hears could change the world`);
+  const problems = [];
+  if (path !== 'host/core.js' && /\bbxr_(?:command|edit|resume)\b|\.command\s*\(/.test(code)) problems.push('sends changes to a world, which only host/edit may');
+  if (path !== 'host/run.js' && /['"`][^'"`]*\bedit\/(?:index|reload)\.js['"`]/.test(code)) problems.push('imports host/edit, which only host/run.js may');
   return problems;
 }
 
@@ -67,6 +107,7 @@ export function checkSite(folder) {
     const { size } = statSync(file);
     bytesInAll += size;
     if (/(^|\/)\.(?!well-known\/|nojekyll$)/.test(relative(folder, file))) found.push('is hidden, so it was probably not meant to be published');
+    if (/\.(gguf|mtv|mlmodelc|onnx|safetensors)(\.|\/|$)|(^|\/)(speak\.py|voices\.json)$/.test(relative(folder, file))) found.push('belongs to the voices, whose licence and place are on a developer\'s computer');
     if (size > LARGEST) found.push(`is ${Math.round(size / 1e6)} MB`);
     if (/^(sitemap.*\.xml|robots\.txt)$/.test(entry.name)) {
       for (const [, url] of readFileSync(file, 'utf8').matchAll(/(?:<loc>|^sitemap:)\s*([^<\s]+)/gim)) found.push(...checkAddress('address', url));
@@ -74,10 +115,18 @@ export function checkSite(folder) {
     if (file.endsWith('.html')) {
       pages++;
       found.push(...checkPage(readFileSync(file, 'utf8')));
+    } else if (/\.m?js$/.test(file)) {
+      found.push(...checkScript(relative(folder, file).split(sep).join('/'), readFileSync(file, 'utf8')));
     } else if (file.endsWith('.wasm')) {
       const bytes = readFileSync(file);
-      found.push(...checkWasm(bytes));
-      if (bytes.includes('bxr_frame')) worlds++;
+      const edit = file.endsWith('.edit.wasm');
+      const menu = relative(folder, file) === join('dist', 'menu.wasm');
+      found.push(...checkWasm(bytes, { edit, menu }));
+      if (!menu && bytes.includes('bxr_frame')) {
+        if (!edit) worlds++;
+        const other = edit ? file.replace(/\.edit\.wasm$/, '.wasm') : file.replace(/\.wasm$/, '.edit.wasm');
+        if (!existsSync(other)) found.push(`has no ${basename(other)} beside it`);
+      }
     }
     problems.push(...found.map((p) => `${relative(folder, file)} ${p}`));
   }

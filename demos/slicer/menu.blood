@@ -1,0 +1,696 @@
+/// What every screen is made of: leaves of dark glass in a gilt frame, words, and panes that can be
+/// pressed. Blood runs into a pane that is pointed at.
+///
+/// A screen says what is on it with `leaf`, `say` and `add`, once, and again only when something on it
+/// reads differently. Lengths are in metres on the leaf, before its `scale`.
+namespace slicer
+
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    Songs, Settings, How, Back
+    /// A song in the list, a shelf of songs, and a page up or down.
+    Pick, Shelf, Up, Down
+    Pace, Words, Calm, Volume, Timing
+    Play, Pause, Resume, Restart, End
+    /// Answers to "are you sure".
+    Sure, No
+    Again, Next
+}
+
+pub fn Act.name(a: Act) -> str {
+    match a {
+        .Nothing => "nothing", .Songs => "songs", .Settings => "settings", .How => "how", .Back => "back", .Pick => "pick", .Shelf => "shelf"
+        .Up => "up", .Down => "down", .Pace => "pace", .Words => "words", .Calm => "calm", .Volume => "volume", .Timing => "timing", .Play => "play", .Pause => "pause"
+        .Resume => "resume", .Restart => "restart", .End => "end", .Sure => "sure", .No => "no", .Again => "again", .Next => "next"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Button
+    /// What most people want next. It is full of blood already.
+    Primary
+    Row
+    Tab
+    /// One of several, of which one is on.
+    Choice
+    Slider
+    /// A small one with an arrow or bars in it.
+    Up, Down, Bars
+}
+
+/// Something that can be pressed: its middle and half its size on its leaf.
+@derive(Copy)
+pub struct Item {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub kind: Kind
+    pub act: Act
+    pub arg: u64 = 0
+    pub on: bool = false
+    pub leaf: u64 = 0
+    /// How far the blood has run in, 0 to 1.
+    glow: f32 = 0.0
+    push: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Leaf {
+    /// Its middle, in the player's space.
+    pub at: bxr.input.Pose
+    pub w: f32
+    pub h: f32
+    pub scale: f32 = 1.0
+    /// Without glass or a frame.
+    pub bare: bool = false
+}
+
+/// Where a hand points, in the player's space.
+@derive(Copy)
+pub struct Ray {
+    pub live: bool = false
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    pub down: bool = false
+    pub held: bool = false
+    pub up: bool = false
+    /// A mouse or a finger: the page shows where that is, so nothing has to be drawn.
+    pub page: bool = false
+    /// A finger, which isn't anywhere once it has let go.
+    pub touch: bool = false
+}
+
+@derive(Copy)
+priv struct Grip {
+    over: u64 = 9999
+    held: u64 = 9999
+    /// Pressed on a row, and moved far enough to be pulling the list.
+    pulls: bool = false
+    from: f32 = 0.0
+    /// Where the ray meets a leaf, in the player's space.
+    hits: bool = false
+    at: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct Menu {
+    pub leaves: Vec<Leaf>
+    pub items: Vec<Item>
+    old: Vec<Item>
+    texts: Vec<bxr.ui.Text>
+    /// How many are in use, and how many were before this build.
+    said: u64
+    were: u64
+    grips: [Grip; 2]
+    /// Chosen with the arrow keys, or none.
+    pub focus: u64
+    pub dirty: bool
+    /// Seconds since this screen appeared.
+    pub age: f32
+    /// Rows that the list was pulled by since the last time somebody asked.
+    pub pulled: f32
+    home: bxr.input.Pose
+    glass: Pool
+    arch: Pool
+    /// Panes with pointed ends, one of each for every sharpness in `ENDS`, and square ones for blood.
+    pane: Vec<Pool>
+    fill: Vec<Pool>
+    bath: Pool
+    gilt: Pool
+    gilt_arch: Pool
+    knob: Pool
+    lines: Pool
+    dots: Pool
+    /// Soft light in front of the glass.
+    light: Pool
+    glassy: bxr.MaterialId
+    bloody: bxr.MaterialId
+}
+
+pub const NONE: u64 = 9999
+const LINES: u64 = 72
+/// How high the arch over a leaf is, as a share of its width.
+const RISE: f32 = 0.13
+/// How far the ends of a pane stick out, as shares of half its width. Blood runs across a pane without a
+/// seam because it is one mesh, so there is only a mesh for each of these.
+const ENDS: [f32; 5] = [0.15, 0.23, 0.36, 0.60, 1.10]
+/// Seconds a leaf takes to open.
+const OPENS: f32 = 0.2
+/// Pulled further than this share of a row, a press on a row scrolls instead.
+const PULLS: f32 = 0.7
+
+pub fn Menu.new(mut w: bxr.World, ui: bxr.ui.Kit, k: Kit) -> Menu {
+    let quad = w.mesh(bxr.geo.quad(1.0, 1.0))
+    let arch = w.mesh(arch_fill())
+    let bar = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
+    let ball = w.mesh(bxr.geo.sphere(1.0, 14, 8))
+    let post = w.mesh(bxr.geo.cylinder(1.0, 1.0, 8))
+    // It hides what is behind it, so that words far down the nave can't show through these.
+    let glass = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_WET, flags: bxr.abi.MATF_BLEND, layer: 7, roughness: 0.3, metallic: 0.2, opacity: 0.90
+        color: math.Vec3.new(0.010, 0.0022, 0.0034), emissive: math.Vec3.new(0.050, 0.0012, 0.0012), params: math.Vec4.new(0.16, 4.2, 0.035, 0.25)
+    })
+    let pane = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_LIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 8, roughness: 0.4
+        color: math.Vec3.new(0.030, 0.004, 0.006), emissive: math.Vec3.new(0.011, 0.0012, 0.0016), opacity: 0.9
+    })
+    let fill = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_WET, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 9, roughness: 0.2
+        color: math.Vec3.new(0.30, 0.004, 0.006), emissive: math.Vec3.new(0.16, 0.002, 0.002), params: math.Vec4.new(0.30, 15.0, 1.9, 1.2), opacity: 1.0
+    })
+    let panes: Vec<Pool> = []
+    let fills: Vec<Pool> = []
+    for e in ENDS {
+        let m = w.mesh(pane_mesh(e))
+        panes.push(Pool.new(mut w, m, pane, 24))
+        fills.push(Pool.new(mut w, m, fill, 24))
+    }
+    let line = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, params: math.Vec4.new(0.0001, 1.0, 0.0, 0.0), emissive: math.Vec3.splat(2.2) })
+    let light = w.material(bxr.Material { layer: 10, flags: ADDS, params: math.Vec4.new(0.0001, 1.0, 6.0, 0.0), ..w.material_at(line) })
+    let here = bxr.input.Pose.IDENTITY
+    let texts: Vec<bxr.ui.Text> = []
+    for _ in 0..LINES {
+        let t = bxr.ui.Text.new(mut w, ui, "A title of some length", here, bxr.ui.TextStyle { anchor: .Middle })
+        t.show(mut w, false)
+        texts.push(t)
+    }
+    Menu {
+        leaves: [], items: [], old: [], texts, said: 0, were: 0, grips: [Grip {}; 2], focus: NONE, dirty: true, age: 0.0, pulled: 0.0, home: here
+        glass: Pool.new(mut w, quad, glass, 3), arch: Pool.new(mut w, arch, glass, 3)
+        pane: panes, fill: fills, bath: Pool.new(mut w, quad, fill, 16)
+        gilt: Pool.new(mut w, post, k.gilt, 12), gilt_arch: Pool.new(mut w, w.mesh(arch_rib()), k.gilt, 3)
+        knob: Pool.new(mut w, ball, k.core, 24), lines: Pool.new(mut w, bar, line, 260), dots: Pool.new(mut w, ball, line, 72), light: Pool.new(mut w, ball, light, 12)
+        glassy: glass, bloody: fill
+    }
+}
+
+/// In a room the light comes from in front, and a shine that strong would cover the words.
+pub fn Menu.dress(m: Menu, mut w: bxr.World, room: bool) {
+    w.update_material(m.glassy, bxr.Material { roughness: if room { 1.0 } else { 0.3 }, metallic: if room { 1.0 } else { 0.2 }, ..w.material_at(m.glassy) })
+    w.update_material(m.bloody, bxr.Material { roughness: if room { 0.9 } else { 0.2 }, ..w.material_at(m.bloody) })
+}
+
+/// How high a keel arch is at `u`, from its edge at 0 to its point at 1.
+priv fn keel(u: f32) -> f32 { 0.60 * (1.0 - std.f32.pow(1.0 - u, 2.4)) + 0.40 * std.f32.pow(u, 5.0) }
+
+/// The outline from left to right, for an arch 1 wide and 1 high.
+priv fn keel_at(i: u64) -> math.Vec3 {
+    let x = i.to_f32() / 32.0 * 2.0 - 1.0
+    math.Vec3.new(x * 0.5, keel(1.0 - x.abs()), 0.0)
+}
+
+priv fn arch_fill() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..=32u64 {
+        let p = keel_at(i)
+        let _ = m.vertex(math.Vec3.new(p.x, 0.0, 0.0), math.Vec3.Z, 0.0, 0.0)
+        let _ = m.vertex(p, math.Vec3.Z, 0.0, 1.0)
+    }
+    for i in 0..32u32 {
+        let a = i * 2
+        m.triangle(a, a + 2, a + 3)
+        m.triangle(a, a + 3, a + 1)
+    }
+    m
+}
+
+/// Made for a leaf of the usual width, so that it comes out as thick as the posts.
+priv fn arch_rib() -> bxr.geo.Mesh {
+    let path: Vec<math.Vec3> = []
+    for i in 0..=32u64 { path.push(keel_at(i).mul(math.Vec3.new(1.0, RISE, 1.0))) }
+    bxr.geo.tube(path, 0.0075, 6)
+}
+
+/// A pane from -1 to 1 both ways, with ends that stick out by `e`.
+priv fn pane_mesh(e: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let mid = m.vertex(math.Vec3.ZERO, math.Vec3.Z, 0.5, 0.5)
+    let at = [math.Vec2.new(1.0, 1.0), math.Vec2.new(-1.0, 1.0), math.Vec2.new(-1.0 - e, 0.0), math.Vec2.new(-1.0, -1.0), math.Vec2.new(1.0, -1.0), math.Vec2.new(1.0 + e, 0.0)]
+    for p in at { let _ = m.vertex(math.Vec3.new(p.x, p.y, 0.0), math.Vec3.Z, 0.5 + p.x * 0.5, 0.5 + p.y * 0.5) }
+    for i in 0..6u32 { m.triangle(mid, mid + 1 + i, mid + 1 + (i + 1) % 6) }
+    m
+}
+
+// ── Saying what is on a screen ─────────────────────────────────────────────────────────────────
+
+/// Starts over. `home` takes the player's space to the world.
+pub fn Menu.start(mut m: Menu, home: bxr.input.Pose) {
+    m.dirty = false
+    m.home = home
+    m.old.clear()
+    for i in 0..m.items.len() { m.old.push(m.items[i]) }
+    m.items.clear()
+    m.leaves.clear()
+    m.were = m.said
+    m.said = 0
+}
+
+pub fn Menu.leaf(mut m: Menu, l: Leaf) -> u64 {
+    m.leaves.push(l)
+    m.leaves.len() - 1
+}
+
+/// Puts something to press on the last leaf.
+pub fn Menu.add(mut m: Menu, i: Item) {
+    let it = i
+    it.leaf = m.leaves.len() - 1
+    // The same thing as before goes on glowing.
+    for k in 0..m.old.len() {
+        if m.old[k].act == i.act && m.old[k].arg == i.arg { it.glow = m.old[k].glow }
+    }
+    m.items.push(it)
+}
+
+/// Writes on the last leaf and returns how wide it came out. `style` has its lengths before scaling.
+pub fn Menu.say(mut m: Menu, mut w: bxr.World, s: str, x: f32, y: f32, style: bxr.ui.TextStyle) -> f32 {
+    if m.said >= LINES { return 0.0 }
+    let l = m.leaves[m.leaves.len() - 1]
+    let i = m.said
+    m.said += 1
+    m.texts[i].set_style(mut w, bxr.ui.TextStyle { size: style.size * l.scale, wrap: style.wrap * l.scale, ..style })
+    m.texts[i].set(mut w, s)
+    m.texts[i].place(mut w, m.pin(l, x, y, 0.012))
+    m.texts[i].block.width / l.scale
+}
+
+pub fn Menu.finish(mut m: Menu, mut w: bxr.World) {
+    for i in m.said..m.were { m.texts[i].show(mut w, false) }
+    let n = m.items.len()
+    for h in 0..2u64 {
+        m.grips[h].over = m.moved(m.grips[h].over)
+        m.grips[h].held = m.moved(m.grips[h].held)
+    }
+    m.focus = m.moved(m.focus)
+    if n == 0 { m.focus = NONE }
+}
+
+/// Where the item that was `i` before is now.
+priv fn Menu.moved(m: Menu, i: u64) -> u64 {
+    if i >= m.old.len() { return NONE }
+    let o = m.old[i]
+    for k in 0..m.items.len() { if m.items[k].act == o.act && m.items[k].arg == o.arg { return k } }
+    NONE
+}
+
+/// Another screen: whatever was pressed or pointed at is forgotten, so letting go here does nothing.
+pub fn Menu.turn_over(mut m: Menu) {
+    m.grips = [Grip {}; 2]
+    m.focus = NONE
+    m.age = 0.0
+    m.pulled = 0.0
+    m.dirty = true
+    m.items.clear()
+}
+
+priv fn Menu.pin(m: Menu, l: Leaf, x: f32, y: f32, out: f32) -> bxr.input.Pose {
+    let p = m.home.compose(l.at)
+    bxr.input.Pose { pos: p.point(math.Vec3.new(x * l.scale, y * l.scale, out * l.scale)), rot: p.rot }
+}
+
+/// Where an item is, in the player's space.
+pub fn Menu.place_of(m: Menu, act: Act, arg: u64 = 0) -> Option<math.Vec3> {
+    for i in m.items {
+        if i.act != act || i.arg != arg { continue }
+        let l = m.leaves[i.leaf]
+        return .Some(l.at.point(math.Vec3.new(i.x * l.scale, i.y * l.scale, 0.0)))
+    }
+    .None
+}
+
+// ── Pointing ───────────────────────────────────────────────────────────────────────────────────
+
+/// Follows both hands. Returns what was pressed, once it is let go over the thing it went down on. `ready`
+/// is false while the screen is too new to be pressed.
+pub fn Menu.step(mut m: Menu, mut w: bxr.World, rays: [Ray; 2], ready: bool, cues: bxr.interact.Cues, dt: f32) -> (Act, u64) {
+    let out = (Act.Nothing, 0u64)
+    for h in 0..2u64 {
+        let r = rays[h]
+        let g = m.grips[h]
+        let was = g.over
+        g.over = NONE
+        g.hits = false
+        let near: f32 = 99.0
+        let on = math.Vec3.ZERO
+        if r.live {
+            for i in 0..m.leaves.len() {
+                let l = m.leaves[i]
+                let back = l.at.rot.conjugate()
+                let p = back.mul_vec3(r.from.sub(l.at.pos))
+                let d = back.mul_vec3(r.dir)
+                if d.z > -0.02 || p.z <= 0.0 { continue }
+                let t = -p.z / d.z
+                let hit = p.add(d.scale(t)).scale(1.0 / l.scale)
+                // Whatever is held is all that matters, and pulling a list may go past its edge.
+                if g.held < m.items.len() { if m.items[g.held].leaf != i { continue } } else {
+                    if t >= near || (!l.bare && (hit.x.abs() > l.w * 0.5 + 0.04 || hit.y.abs() > l.h * 0.5 + 0.04)) { continue }
+                }
+                let found = m.under(i, hit)
+                if l.bare && found == NONE { continue }
+                near = t
+                on = hit
+                g.hits = true
+                g.at = r.from.add(r.dir.scale(t))
+                g.over = found
+            }
+        }
+        if r.touch && !r.held && !r.up && !r.down { g.over = NONE }
+        let place = m.home.point(g.at)
+        if g.over != NONE && g.over != was && g.held == NONE {
+            cues.play(mut w, .Hover, h.to_u32(), place)
+        }
+        if r.down && ready && g.over != NONE {
+            g.held = g.over
+            g.pulls = false
+            g.from = on.y
+            m.focus = NONE
+            cues.play(mut w, .Press, h.to_u32(), place)
+        }
+        if g.held != NONE && g.held < m.items.len() {
+            let it = m.items[g.held]
+            if it.kind == .Row && g.hits {
+                let by = on.y - g.from
+                if by.abs() > it.h * 2.0 * PULLS { g.pulls = true }
+                if g.pulls {
+                    m.pulled += by / (it.h * 2.0)
+                    g.from = on.y
+                }
+            }
+            if it.kind == .Slider && g.hits && (r.held || r.up) { out = (it.act, it.mark(on.x)) }
+            if r.up {
+                if g.over == g.held && !g.pulls && it.kind != .Slider { out = (it.act, it.arg) }
+                g.held = NONE
+            }
+        }
+        if !r.held { g.held = NONE }
+        m.grips[h] = g
+    }
+    let ease = 1.0 - std.f32.exp(-dt * 16.0)
+    for i in 0..m.items.len() {
+        let over = m.focus == i
+        let held = false
+        for h in 0..2u64 {
+            if m.grips[h].over == i && (m.grips[h].held == NONE || m.grips[h].held == i) && !m.grips[h].pulls { over = true }
+            if m.grips[h].held == i && !m.grips[h].pulls { held = true }
+        }
+        m.items[i].glow += ((if over || held { 1.0f32 } else { 0.0 }) - m.items[i].glow) * ease
+        m.items[i].push += ((if held { 1.0f32 } else { 0.0 }) - m.items[i].push) * (1.0 - std.f32.exp(-dt * 30.0))
+    }
+    out
+}
+
+/// The step of ten that `x` is on.
+fn Item.mark(i: Item, x: f32) -> u64 {
+    let u = (x - (i.x - i.w)) / (2.0 * i.w)
+    std.f32.clamp(std.f32.ceil(u * 10.0 - 0.15), 0.0, 10.0).to_u64()
+}
+
+priv fn Menu.under(m: Menu, leaf: u64, p: math.Vec3) -> u64 {
+    for i in 0..m.items.len() {
+        let it = m.items[i]
+        if it.leaf == leaf && (p.x - it.x).abs() <= it.w + it.end() * 0.6 && (p.y - it.y).abs() <= it.h { return i }
+    }
+    NONE
+}
+
+/// How far its pointed ends stick out.
+fn Item.end(i: Item) -> f32 { match i.kind { .Row | .Tab | .Slider => 0.0, _ => i.w * ENDS[i.sharp()] } }
+
+/// Which of `ENDS` comes nearest to ends of 60 degrees or so.
+priv fn Item.sharp(i: Item) -> u64 {
+    let want = 0.55 * i.h / i.w
+    let best: u64 = 0
+    for k in 1..5u64 { if (ENDS[k] - want).abs() < (ENDS[best] - want).abs() { best = k } }
+    best
+}
+
+/// Moves the focus to the nearest thing in a direction. Without one it starts at what most people want.
+pub fn Menu.nudge(mut m: Menu, x: f32, y: f32) {
+    if m.focus == NONE {
+        m.focus = m.first()
+        return
+    }
+    let from = m.items[m.focus]
+    let best: f32 = 1.0e6
+    let found = m.focus
+    for i in 0..m.items.len() {
+        if i == m.focus { continue }
+        let d = math.Vec2.new(m.items[i].x - from.x, m.items[i].y - from.y)
+        let along = d.x * x + d.y * y
+        let across = (d.x * y - d.y * x).abs()
+        if along < 0.01 || across > along * 4.0 { continue }
+        if along + across * 2.0 < best {
+            best = along + across * 2.0
+            found = i
+        }
+    }
+    m.focus = found
+}
+
+/// What Enter presses when nothing else was chosen.
+pub fn Menu.first(m: Menu) -> u64 {
+    for i in 0..m.items.len() { if m.items[i].kind == .Primary { return i } }
+    if m.items.len() > 0 { 0 } else { NONE }
+}
+
+pub fn Menu.pulling(m: Menu) -> bool { m.grips[0].pulls || m.grips[1].pulls }
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+const GOLD_LINE: math.Vec3 = math.Vec3 { x: 0.80, y: 0.42, z: 0.17 }
+const HOT_LINE: math.Vec3 = math.Vec3 { x: 1.0, y: 0.62, z: 0.40 }
+
+pub fn Menu.begin(mut m: Menu) {
+    m.glass.begin()
+    m.arch.begin()
+    for i in 0..5u64 {
+        m.pane[i].begin()
+        m.fill[i].begin()
+    }
+    m.bath.begin()
+    m.gilt.begin()
+    m.gilt_arch.begin()
+    m.knob.begin()
+    m.lines.begin()
+    m.dots.begin()
+    m.light.begin()
+}
+
+pub fn Menu.end(mut m: Menu, mut w: bxr.World) {
+    m.glass.finish(mut w)
+    m.arch.finish(mut w)
+    for i in 0..5u64 {
+        m.pane[i].finish(mut w)
+        m.fill[i].finish(mut w)
+    }
+    m.bath.finish(mut w)
+    m.gilt.finish(mut w)
+    m.gilt_arch.finish(mut w)
+    m.knob.finish(mut w)
+    m.lines.finish(mut w)
+    m.dots.finish(mut w)
+    m.light.finish(mut w)
+}
+
+/// Shows the screen. `kick` is the beat, 0 to 1.
+pub fn Menu.draw(mut m: Menu, mut k: Kit, mut w: bxr.World, time: f32, kick: f32, dt: f32) {
+    m.age += dt
+    // The leaves open like the wings of an altar piece, and then there is something to read.
+    let open = bxr.anim.ease(.OutCubic, std.f32.min(m.age / OPENS, 1.0))
+    let read = m.age >= OPENS * 0.7
+    for i in 0..m.said { m.texts[i].show(mut w, read) }
+    for i in 0..m.leaves.len() { m.draw_leaf(mut k, mut w, i, open, time, kick) }
+    if !read { return }
+    for i in 0..m.items.len() { m.draw_item(mut w, i, time, kick) }
+}
+
+priv fn Menu.draw_leaf(mut m: Menu, mut k: Kit, mut w: bxr.World, i: u64, open: f32, time: f32, kick: f32) {
+    let l = m.leaves[i]
+    if l.bare { return }
+    let s = l.scale
+    let (hw, hh) = (l.w * 0.5 * open, l.h * 0.5)
+    let c = m.pin(l, 0.0, 0.0, 0.0)
+    let clock = time * 0.35 + i.to_f32() * 0.4 + 1.0
+    m.glass.show(mut w, c.pos, c.rot, math.Vec3.new(hw * 2.0 * s, l.h * s, 1.0), math.Vec3.ONE, clock)
+    let rise = l.w * RISE
+    m.arch.show(mut w, m.pin(l, 0.0, hh, 0.0).pos, c.rot, math.Vec3.new(hw * 2.0 * s, rise * s, 1.0), math.Vec3.ONE, clock)
+    // The frame: two posts, a sill, and a rib along the arch.
+    let post: f32 = 0.0065
+    for side in [-1.0f32, 1.0] {
+        m.gilt.show(mut w, m.pin(l, side * hw, 0.0, 0.0).pos, c.rot, math.Vec3.new(post * s, l.h * s, post * s), math.Vec3.ONE, 1.0)
+        m.knob.show(mut w, m.pin(l, side * hw, -hh, 0.0).pos, c.rot, math.Vec3.splat(0.013 * s), math.Vec3.new(0.60, 0.006, 0.008), 1.0)
+        m.knob.show(mut w, m.pin(l, side * hw, hh, 0.0).pos, c.rot, math.Vec3.splat(0.011 * s), math.Vec3.new(0.60, 0.006, 0.008), 1.0)
+    }
+    m.gilt.show(mut w, m.pin(l, 0.0, -hh, 0.0).pos, c.rot.mul(math.Quat.from_rotation_z(std.f32.HALF_PI)), math.Vec3.new(post * s, hw * 2.0 * s, post * s), math.Vec3.ONE, 1.0)
+    let deep = l.w * s
+    m.gilt_arch.show(mut w, m.pin(l, 0.0, hh, 0.0).pos, c.rot, math.Vec3.new(deep * open, deep, deep), math.Vec3.ONE, 1.0)
+    // A drop of blood at the point, and the light of it on the glass.
+    let tip = m.pin(l, 0.0, hh + rise + 0.012, 0.0)
+    m.knob.show(mut w, tip.pos, c.rot, math.Vec3.new(0.014, 0.022, 0.014).scale(s), math.Vec3.new(0.75, 0.006, 0.008), 1.3 + kick)
+    k.glow(mut w, tip.pos, 0.10 * s, math.Vec3.new(1.0, 0.03, 0.02), 0.10 + 0.12 * kick)
+}
+
+priv fn Menu.glow(mut m: Menu, mut w: bxr.World, at: math.Vec3, size: f32, color: math.Vec3, bright: f32) {
+    m.light.show(mut w, at, math.Quat.IDENTITY, math.Vec3.splat(size), color, bright)
+}
+
+/// A thread that is thick and dim at the hand, and thin and bright where it lands.
+priv fn Menu.thread(mut m: Menu, mut w: bxr.World, a: math.Vec3, b: math.Vec3, color: math.Vec3, bright: f32) {
+    let d = b.sub(a)
+    let long = std.f32.max(d.length(), 0.001)
+    let rot = math.Quat.from_rotation_arc(math.Vec3.X, d.scale(1.0 / long))
+    for i in 0..6u64 {
+        let u = (i.to_f32() + 0.5) / 6.0
+        let wide = 0.0030 - 0.0014 * u
+        m.lines.show(mut w, a.lerp(b, u), rot, math.Vec3.new(long / 6.0, wide, wide), color, bright * (0.12 + 0.88 * u * u))
+    }
+}
+
+/// A line on a leaf from `a` to `b`.
+priv fn Menu.line(mut m: Menu, mut w: bxr.World, l: Leaf, a: math.Vec2, b: math.Vec2, out: f32, thick: f32, color: math.Vec3, bright: f32) {
+    let d = b.sub(a)
+    let p = m.pin(l, (a.x + b.x) * 0.5, (a.y + b.y) * 0.5, out)
+    let rot = p.rot.mul(math.Quat.from_rotation_z(std.f32.atan2(d.y, d.x)))
+    m.lines.show(mut w, p.pos, rot, math.Vec3.new((d.length() + thick) * l.scale, thick * l.scale, 0.002 * l.scale), color, bright)
+}
+
+/// The line round a pane.
+priv fn Menu.rim(mut m: Menu, mut w: bxr.World, l: Leaf, i: Item, out: f32, thick: f32, color: math.Vec3, bright: f32) {
+    let e = i.end()
+    let (x0, x1, y0, y1) = (i.x - i.w, i.x + i.w, i.y - i.h, i.y + i.h)
+    m.line(mut w, l, math.Vec2.new(x0, y1), math.Vec2.new(x1, y1), out, thick, color, bright)
+    m.line(mut w, l, math.Vec2.new(x0, y0), math.Vec2.new(x1, y0), out, thick, color, bright)
+    m.line(mut w, l, math.Vec2.new(x1, y1), math.Vec2.new(x1 + e, i.y), out, thick, color, bright)
+    m.line(mut w, l, math.Vec2.new(x1, y0), math.Vec2.new(x1 + e, i.y), out, thick, color, bright)
+    m.line(mut w, l, math.Vec2.new(x0, y1), math.Vec2.new(x0 - e, i.y), out, thick, color, bright)
+    m.line(mut w, l, math.Vec2.new(x0, y0), math.Vec2.new(x0 - e, i.y), out, thick, color, bright)
+}
+
+/// Fills a pane, `share` of the way: a square one from the left, another from its middle.
+priv fn Menu.flood(mut m: Menu, mut w: bxr.World, l: Leaf, i: Item, out: f32, share: f32, color: math.Vec3, clock: f32) {
+    if share <= 0.02 { return }
+    let s = l.scale
+    if i.end() > 0.0 {
+        let c = m.pin(l, i.x, i.y, out)
+        m.fill[i.sharp()].show(mut w, c.pos, c.rot, math.Vec3.new(i.w * share * s, i.h * s, 1.0), color, clock)
+        return
+    }
+    let c = m.pin(l, i.x - i.w + i.w * share, i.y, out)
+    m.bath.show(mut w, c.pos, c.rot, math.Vec3.new(i.w * 2.0 * share * s, i.h * 2.0 * s, 1.0), color, clock)
+}
+
+priv fn Menu.draw_item(mut m: Menu, mut w: bxr.World, n: u64, time: f32, kick: f32) {
+    let i = m.items[n]
+    let l = m.leaves[i.leaf]
+    let out = 0.007 - 0.004 * i.push
+    let clock = time * 0.55 + n.to_f32() * 0.31 + 1.0
+    let g = i.glow
+    let edge = GOLD_LINE.lerp(HOT_LINE, g)
+    let bright = 0.26 + 0.55 * g + 0.5 * i.push
+    match i.kind {
+        .Row => {
+            if i.on {
+                m.flood(mut w, l, i, 0.003, 1.0, math.Vec3.splat(0.75 + 0.25 * g), clock)
+            } else {
+                // Only the chosen one has blood in it.
+                if g > 0.05 { m.rim(mut w, l, i, 0.005, 0.0020, HOT_LINE, 0.75 * g) }
+                m.line(mut w, l, math.Vec2.new(i.x - i.w, i.y - i.h), math.Vec2.new(i.x + i.w, i.y - i.h), 0.004, 0.0009, GOLD_LINE, 0.10)
+            }
+        }
+        .Tab => {
+            let u = if i.on { 1.0 } else { g * 0.6 }
+            if u > 0.02 {
+                let y = i.y - i.h * 0.72
+                m.line(mut w, l, math.Vec2.new(i.x - i.w * u * 0.9, y), math.Vec2.new(i.x + i.w * u * 0.9, y), 0.006, 0.0032, if i.on { math.Vec3.new(1.0, 0.12, 0.07) } else { GOLD_LINE }, 0.8)
+            }
+        }
+        .Slider => {
+            for j in 0..10u64 {
+                let step = i.w * 2.0 / 10.0
+                let on = j < i.arg
+                let x = i.x - i.w + step * (j.to_f32() + 0.5)
+                let tall = i.h * (0.30 + 0.055 * j.to_f32())
+                let one = Item { x, y: i.y - i.h * 0.75 + tall, w: step * 0.32, h: tall, kind: .Row, act: .Nothing }
+                if on {
+                    let (a, b) = (math.Vec2.new(x, one.y - tall), math.Vec2.new(x, one.y + tall))
+                    m.line(mut w, l, a, b, out, step * 0.64, math.Vec3.new(1.0, 0.055, 0.035), 0.42 + 0.02 * j.to_f32() + 0.16 * g)
+                } else { m.rim(mut w, l, one, out, 0.0013, edge, bright) }
+            }
+        }
+        _ => {
+            let full = i.kind == .Primary || i.on
+            let c = m.pin(l, i.x, i.y, out - 0.002)
+            m.pane[i.sharp()].show(mut w, c.pos, c.rot, math.Vec3.new(i.w * l.scale, i.h * l.scale, 1.0), math.Vec3.ONE, 1.0)
+            if full {
+                let lit = if i.kind == .Primary { 0.72 + 0.14 * kick + 0.24 * g } else { 0.62 + 0.3 * g }
+                m.flood(mut w, l, i, out, 1.0, math.Vec3.splat(lit), clock)
+            } else {
+                m.flood(mut w, l, i, out, bxr.anim.ease(.OutQuad, g), math.Vec3.splat(0.55), clock)
+            }
+            m.rim(mut w, l, i, out + 0.002, 0.0022, edge, if full { bright + 0.2 } else { bright })
+            if i.kind == .Primary {
+                m.glow(mut w, m.pin(l, i.x, i.y, 0.0).pos, i.w * 1.5 * l.scale, math.Vec3.new(1.0, 0.03, 0.02), 0.012 + 0.012 * kick + 0.02 * g)
+            }
+            if i.kind == .Up || i.kind == .Down {
+                let way: f32 = if i.kind == .Up { 1.0 } else { -1.0 }
+                let r = i.h * 0.34
+                for side in [-1.0f32, 1.0] {
+                    m.line(mut w, l, math.Vec2.new(i.x + side * r * 1.2, i.y - way * r * 0.6), math.Vec2.new(i.x, i.y + way * r * 0.6), out + 0.003, 0.0048, HOT_LINE, 0.9)
+                }
+            }
+            if i.kind == .Bars {
+                for side in [-1.0f32, 1.0] {
+                    let x = i.x + side * i.h * 0.24
+                    m.line(mut w, l, math.Vec2.new(x, i.y - i.h * 0.36), math.Vec2.new(x, i.y + i.h * 0.36), out + 0.003, i.h * 0.16, HOT_LINE, 0.9)
+                }
+            }
+        }
+    }
+}
+
+/// A line that sets two parts of a leaf apart, with a drop in the middle.
+pub fn Menu.divide(mut m: Menu, mut w: bxr.World, leaf: u64, y: f32, half: f32) {
+    if leaf >= m.leaves.len() || m.age < OPENS * 0.7 { return }
+    let l = m.leaves[leaf]
+    m.line(mut w, l, math.Vec2.new(-half, y), math.Vec2.new(-0.018, y), 0.005, 0.0013, GOLD_LINE, 0.34)
+    m.line(mut w, l, math.Vec2.new(0.018, y), math.Vec2.new(half, y), 0.005, 0.0013, GOLD_LINE, 0.34)
+    m.bead(mut w, leaf, 0.0, y, 0.0055, true)
+}
+
+/// A drop of blood on a leaf, full or empty.
+pub fn Menu.bead(mut m: Menu, mut w: bxr.World, leaf: u64, x: f32, y: f32, size: f32, full: bool) {
+    if leaf >= m.leaves.len() || m.age < OPENS * 0.7 { return }
+    let l = m.leaves[leaf]
+    let p = m.pin(l, x, y, 0.008)
+    m.dots.show(mut w, p.pos, p.rot, math.Vec3.new(size, size, size * 0.4).scale(l.scale), if full { math.Vec3.new(1.0, 0.06, 0.04) } else { math.Vec3.new(0.16, 0.05, 0.04) }, if full { 0.75 } else { 0.35 })
+}
+
+/// A bar that stands on `y`, for whatever moves with the music.
+pub fn Menu.bar(mut m: Menu, mut w: bxr.World, leaf: u64, x: f32, y: f32, tall: f32, thick: f32, color: math.Vec3, bright: f32) {
+    if leaf >= m.leaves.len() || m.age < OPENS * 0.7 { return }
+    m.line(mut w, m.leaves[leaf], math.Vec2.new(x, y), math.Vec2.new(x, y + tall), 0.006, thick, color, bright)
+}
+
+/// The thread from each hand to what it points at, and the dot where it lands.
+pub fn Menu.draw_rays(mut m: Menu, mut w: bxr.World, rays: [Ray; 2], paint: Paint) {
+    for h in 0..2u64 {
+        let r = rays[h]
+        if !r.live || r.page { continue }
+        let g = m.grips[h]
+        let to = m.home.point(if g.hits { g.at } else { r.from.add(r.dir.scale(2.2)) })
+        let from = m.home.point(r.from)
+        let pressed = r.held
+        m.thread(mut w, from.lerp(to, 0.03), to, paint.hot[h], if g.hits { 0.55 } else { 0.16 })
+        // Something in the hand to point with, now that the blade is away.
+        let along = math.Quat.from_rotation_arc(math.Vec3.X, m.home.rot.mul_vec3(r.dir))
+        m.knob.show(mut w, from, along, math.Vec3.new(0.034, 0.011, 0.011), paint.gem[h], 1.0)
+        if !g.hits { continue }
+        w.point_at(from.distance(to))
+        // Bone in the middle and dark round it, so that it shows on blood and on black.
+        let size: f32 = if pressed { 0.0062 } else { 0.0088 }
+        let near = to.lerp(from, 0.012)
+        m.dots.show(mut w, near, math.Quat.IDENTITY, math.Vec3.splat(size), math.Vec3.new(1.0, 0.86, 0.70), 1.2)
+        m.glow(mut w, near, size * 4.0, paint.hot[h], if pressed { 1.0 } else { 0.5 })
+    }
+}

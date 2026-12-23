@@ -74,12 +74,14 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/input` | `bxr.input` | Typed input, intent, and the rig that moves the player |
 | `engine/world` | `bxr` | Entities, materials, culling, events |
 | `engine/phys` | `bxr.phys` | Rigid bodies |
+| `engine/fluid` | `bxr.fluid` | Liquid made of particles, and the skin around it |
 | `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
 | `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
+| `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
@@ -92,8 +94,10 @@ other beyond that. The exceptions are `bxr.live` and `bxr.menu`, whose panels ar
 
 Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
 because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
-every experience apart from its namespace line; `tools/live/publish.mjs` leaves out the part between
-`//+live` and `//-live`, which is most of the download. Exported symbols such as `bxr_frame` may repeat.
+every experience apart from its namespace line. Exported symbols such as `bxr_frame` may repeat. Marks in
+it make three builds of one world: a developer's has all of it; the one that can be changed by hand
+leaves out what is between `//+agent` and `//-agent`; and what visitors download first also leaves out
+what is between `//+live` and `//-live`, which is most of it.
 
 ## Getting about
 
@@ -150,6 +154,7 @@ await renderer.ready()                          // shaders compiled
 renderer.lost, renderer.stats                   // context gone; draws and triangles last frame
 renderer.scale, .foveation, .samples, .viewportScale   // may be set during a session
 renderer.setMesh(id, vertices, indices)         // copies; views die when wasm memory grows
+renderer.streamMesh(id, vertices, words, indices, count)  // the same, for a mesh that changes every frame
 renderer.setMaterials(table, count)             // Float32Array, MATERIAL_STRIDE per material
 renderer.setTexture(id, source)                 // ImageBitmap, or { format, width, height, levels }
 renderer.begin(x)                               // once per frame: upload instances
@@ -174,6 +179,24 @@ browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
 A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as bright as its colour,
 because `param` starts at 0. Its third parameter fades it where it turns away from
 the eye, so with `MATF_ADDITIVE` a sphere becomes a soft light without an edge. `TEXT` and `GRID` always blend and never write depth.
+
+Shades from 8 on are for rooms with light and depth. Each is one function in `host/gl/surfaces.js` and
+its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.
+
+- `STONE`: veined and polished, with joints. Mirrors its room.
+- `WATER`: dark liquid that mirrors its room, and the rings that cross it.
+- `BEAM`: light in the air, as shafts or dust.
+- `THIN`: leaves, cloth and alabaster, with light coming through.
+- `INLAY`: metal letters let into a surface.
+
+None of them draws the scene again or needs a pass over the whole screen. A world bakes a *room
+picture*: a light map on the left, and on the right the view from the middle of the room, which the
+shader looks up as if it were painted on the room's walls. Up to `MAX_ROOMS` of these can be in use.
+Patterns come from one small tiling picture made in `host/noise.js`, never from sums of sines, which
+shimmer in a headset. `demos/atrium/bake.mjs` bakes two rooms and shows the layout.
+
+The colour of stone is in its material and the picture holds only light, so painting a wall shows in
+the next frame. What it bounces onto its neighbours, and its reflection, change with the next bake.
 
 `IN_VIEWS` projections map depth to -1..1, because culling reads them. A WebGPU session reports
 0..1, so the session code converts.
@@ -228,7 +251,9 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   opens it too. B and Y go back a page, then close it.
 - **Standing still.** While it is open the world gets `IN_DT` 0, the same `IN_TIME` and `IN_BEAT`, and
   no hands, and its music waits. A frame of no time must therefore do no harm: guard what divides by it.
-  A world that others share, or that is only scenery, can ask for `WANT_RUN_ON`.
+  A world that others share, or that is only scenery, can ask for `WANT_RUN_ON`. `f.menu_open` says the
+  menu is open. A game opens its own pause then, so that nobody is thrown back into a round when the menu
+  closes: see Kerf and Organ Ninja.
 - **Going back.** `host/navigate.js` keeps how many worlds deep the person is in the browser's history,
   and Back is `history.back()`. "All worlds" goes to the page's `home`, or, for a page in `demos/`, to
   `demos/atrium/`. A button that leads nowhere isn't shown.
@@ -236,9 +261,14 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   `host/xr/profiles.js`. One that a profile has as `null` is shown as not for that headset.
 - **What was chosen** is kept in `host/settings.js`, in one place for the whole site, and reaches worlds
   in `IN_CHOICES`: `f.choices` in Blood. `f.choices.plenty()` says how many birds to draw.
-  `Locomotion.choose` in `engine/interact/choices.blood` is where the choices about moving join the code
-  that moves people. Worlds can change them with `World.choose`, and call `World.go_back` and
+  `Locomotion.step` takes over the choices about moving by itself, through `Locomotion.choose` in
+  `engine/interact/choices.blood`, once the person has made one. A world with a switch of its own for the
+  same thing sets it with `World.choose`, as the Atrium does. Worlds can change choices with `World.choose`, and call `World.go_back` and
   `World.go_home`.
+- **Things.** "Change things" turns on [changing by hand](CHANGING.md), and the menu goes away once that is
+  ready. "Put everything back" takes two presses.
+- **Words stay sharp.** While it is open `app.reading` is true, which holds foveation to one step at any
+  level of picture. The agent's panel sets `app.reading` for itself, and neither undoes the other.
 - **Out of the way.** `WANT_MENU_RIGHT` puts the drop on the right hand, for a world with something on
   the left wrist. `WANT_NO_MENU` leaves it out, for a world with a way out of its own.
 

@@ -73,6 +73,25 @@ test('a level sets the resolution, samples, foveation and rate, once, and Auto b
   assert.equal(asked.at(-1), 80, 'and the rate the experience was made for');
 });
 
+test('while someone reads, a chosen level keeps the edges sharp enough, and gets them back', () => {
+  const { quest2 } = PROFILES;
+  const { renderer, quality } = headset(quest2);
+  quality.use(abi.QUALITY_SMOOTH);
+  assert.equal(renderer.foveation, quest2.levels.smooth.foveation);
+  quality.reading = true;
+  assert.equal(renderer.foveation, 1 / 3);
+  // Another level, chosen with the menu open.
+  quality.use(abi.QUALITY_BALANCED);
+  assert.equal(renderer.foveation, 1 / 3);
+  quality.reading = false;
+  assert.equal(renderer.foveation, quest2.levels.balanced.foveation);
+  // One that is sharper than reading needs stays as it is.
+  const better = headset(PROFILES.quest3);
+  better.quality.use(abi.QUALITY_SHARP);
+  better.quality.reading = true;
+  assert.equal(better.renderer.foveation, 0);
+});
+
 test('no headset is given a level it cannot carry', () => {
   const { renderer, quality } = headset(PROFILES.quest2);
   quality.use(abi.QUALITY_SHARP);

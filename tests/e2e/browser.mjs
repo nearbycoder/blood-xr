@@ -22,7 +22,8 @@ export async function open(path, { headset = false, device = 'metaQuest3', multi
   const page = await browser.newPage({ viewport });
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  // Chrome asks for an icon by itself where a page names none, and as late as it likes.
+  page.on('console', (m) => m.type() === 'error' && !m.location().url.endsWith('/favicon.ico') && errors.push(m.text()));
   if (headset) {
     await page.addInitScript({
       content: `${iwer};

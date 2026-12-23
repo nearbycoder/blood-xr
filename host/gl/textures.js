@@ -2,6 +2,7 @@
 // with a WebGL enum for a format. An id with nothing loaded yet reads as white, so its material shows its plain
 // colour. Row 0 of a source is at v = 0; loaders flip whatever needs flipping.
 import * as abi from '../abi.js';
+import { NOISE_SIZE, noisePixels } from '../noise.js';
 
 const COMPRESSED = ['astc', 'etc', 's3tc', 's3tc_srgb'].map((n) => `WEBGL_compressed_texture_${n}`)
   .concat('EXT_texture_compression_bptc');
@@ -19,6 +20,7 @@ export class Textures {
     this.gl = gl;
     this.handles = [];
     this.sizes = [];
+    this.noise = null;
     for (const name of COMPRESSED) gl.getExtension(name);
     this.aniso = gl.getExtension('EXT_texture_filter_anisotropic');
     this.white = gl.createTexture();
@@ -52,6 +54,30 @@ export class Textures {
   /** Ids that were set once but have nothing to upload from. */
   missing() {
     return this.sources.flatMap((source, id) => (source && !source.width ? [id] : []));
+  }
+
+  /** Makes the pattern that surfaces share, the first time a material asks for it. */
+  needNoise() {
+    if (this.noise) return;
+    const { gl } = this;
+    this.noise = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.noise);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, NOISE_SIZE, NOISE_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, noisePixels());
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    if (this.aniso) gl.texParameterf(gl.TEXTURE_2D, this.aniso.TEXTURE_MAX_ANISOTROPY_EXT, 2);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** It has a unit of its own, so a frame binds it once. */
+  bindNoise() {
+    if (!this.noise) return;
+    const { gl } = this;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.noise);
   }
 
   get(id) {
