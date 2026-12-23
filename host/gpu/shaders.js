@@ -2,6 +2,8 @@
 // Positions are f32; colours and directions are f16 where the GPU has it, as `mediump` is in WebGL.
 // One module serves every pipeline: the overrides cut it down to one model.
 
+import { SURFACES } from './surfaces.js';
+
 const REAL = `
 alias real = f32;
 alias real3 = vec3f;
@@ -34,6 +36,11 @@ struct View {
   ray: vec4f,
   ray_x: vec4f,
   ray_y: vec4f,
+  // Where the moving lamp is, and 1 / its reach squared. Its colour, and the time in seconds.
+  lamp: vec4f,
+  lamp_color: vec4f,
+  // The middle of a room, then half its size.
+  rooms: array<vec4f, 16>,
 }
 struct Material {
   shade: f32,
@@ -64,8 +71,7 @@ const LIT = 1u;
 const GLOW = 2u;
 const TEXT = 3u;
 const GRID = 4u;
-// SHADE_WET as a pipeline key has it.
-const WET = 7u;
+const WET = 20u;
 
 struct Surface {
   @builtin(position) clip: vec4f,
@@ -73,10 +79,13 @@ struct Surface {
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) @interpolate(flat, either) color: vec4f,
-  // A place on a wet skin, and its clock.
-  @location(4) skin: vec4f,
+  @location(4) world: vec3f,
+  @location(5) local: vec3f,
+  @location(6) @interpolate(flat, either) param: f32,
   // Metres past the plane of a cut.
-  @location(5) past: f32,
+  @location(7) past: f32,
+  // A place on a wet skin, and its clock.
+  @location(8) skin: vec4f,
 }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
@@ -114,7 +123,11 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
     n = vec3f(normal.xy, normal.z - (s.y - s.x) / max(s.z, 1e-6));
     n = vec3f(n.x, n.y * end.y + n.z * end.x, n.z * end.y - n.y * end.x);
   }
-  let world = at + turn(rotation, local);
+  var world = at + turn(rotation, local);
+  if (SHADE == BEAM) { world = beam_corner(at, turn(rotation, vec3f(0.0, 1.0, 0.0)), view.eye.xyz, scale.xyz, uv); }
+  out.world = world;
+  out.local = position;
+  out.param = scale.w;
   out.clip = view.view_proj * vec4f(world, 1.0);
   out.to_eye = view.eye.xyz - world;
   out.normal = turn(rotation, n / max(length(n), 1e-30));
@@ -123,7 +136,7 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
   out.skin = vec4f(position * scale.xyz * material.params.y, scale.w);
-  if (SHADE == TEXT) {
+  if (SHADE == TEXT || SHADE == INLAY) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
     let cell = u32(scale.w + 0.5);
     out.uv = (vec2f(f32(cell & 15u), f32(cell >> 4u)) + vec2f(uv.x, 1.0 - uv.y)) / 16.0;
@@ -205,7 +218,27 @@ fn relief(at: vec3f) -> vec4f {
   var c = real3(in.color.rgb);
   var alpha = real(in.color.a);
 
-  if (SHADE == TEXT) {
+  if (SHADE >= STONE && SHADE <= INLAY) {
+    let nf = vec3f(n);
+    let vf = vec3f(v);
+    if (SHADE == STONE) {
+      var light = mix(view.below.rgb, view.above.rgb, nf.y * 0.5 + 0.5) + view.sun_color * max(dot(nf, view.to_sun), 0.0);
+      if (TEXTURED) { light = unfold_light(textureSample(tex, tex_sampler, in.uv).rgb); }
+      c = real3(stone(in.color.rgb, light, in.local, in.world, in.param, nf, vf));
+    } else if (SHADE == WATER) {
+      let wet = water(in.uv, in.world, in.param, vf);
+      c = real3(wet.rgb);
+      alpha *= real(wet.a);
+    } else if (SHADE == BEAM) {
+      c *= real(beam(in.uv, in.world, in.param, away));
+    } else if (SHADE == THIN) {
+      c = real3(thin(in.color.rgb, in.local, in.world, in.param, nf, vf));
+    } else if (SHADE == INLAY) {
+      let metal = inlay(in.color.rgb, in.uv, in.world, nf, vf);
+      c = real3(metal.rgb);
+      alpha *= real(metal.a);
+    }
+  } else if (SHADE == TEXT) {
     let edge = textureSample(tex, tex_sampler, in.uv).r;
     let w = max(0.7 * fwidth(edge), 0.004);
     alpha *= real(smoothstep(0.5 - w, 0.5 + w, edge));
@@ -260,7 +293,7 @@ fn relief(at: vec3f) -> vec4f {
   if (SHADE == GLOW) {
     let facing = clamp(dot(n, v), 0.001, 1.0);
     c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
-  } else if (SHADE != WET && !CUT) {
+  } else if (SHADE < STONE && !CUT) {
     c += real3(material.emissive);
   }
 
@@ -290,7 +323,7 @@ struct SkyRay { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
 `;
 
 export function sceneShader(f16) {
-  return (f16 ? REAL_F16 : REAL) + BODY;
+  return (f16 ? REAL_F16 : REAL) + BODY + SURFACES;
 }
 
 /** Draws one mip level from the level above it. */

@@ -167,6 +167,24 @@ A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as br
 because `param` starts at 0. Its third parameter fades it where it turns away from
 the eye, so with `MATF_ADDITIVE` a sphere becomes a soft light without an edge. `TEXT` and `GRID` always blend and never write depth.
 
+Shades from 8 on are for rooms with light and depth. Each is one function in `host/gl/surfaces.js` and
+its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.
+
+- `STONE`: veined and polished, with joints. Mirrors its room.
+- `WATER`: dark liquid that mirrors its room, and the rings that cross it.
+- `BEAM`: light in the air, as shafts or dust.
+- `THIN`: leaves, cloth and alabaster, with light coming through.
+- `INLAY`: metal letters let into a surface.
+
+None of them draws the scene again or needs a pass over the whole screen. A world bakes a *room
+picture*: a light map on the left, and on the right the view from the middle of the room, which the
+shader looks up as if it were painted on the room's walls. Up to `MAX_ROOMS` of these can be in use.
+Patterns come from one small tiling picture made in `host/noise.js`, never from sums of sines, which
+shimmer in a headset. `demos/atrium/bake.mjs` bakes two rooms and shows the layout.
+
+The colour of stone is in its material and the picture holds only light, so painting a wall shows in
+the next frame. What it bounces onto its neighbours, and its reflection, change with the next bake.
+
 `IN_VIEWS` projections map depth to -1..1, because culling reads them. A WebGPU session reports
 0..1, so the session code converts.
 
