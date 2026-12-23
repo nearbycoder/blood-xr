@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { listFiles, readSource, writeSource } from '../../tools/live/files.mjs';
+import { withoutLive } from '../../tools/live/publish.mjs';
+
+function folder() {
+  const root = mkdtempSync(join(tmpdir(), 'bxr-files-'));
+  const exp = join(root, 'demos', 'cave');
+  mkdirSync(exp, { recursive: true });
+  writeFileSync(join(exp, 'game.blood'), 'let a = 1\nlet b = 1\n');
+  writeFileSync(join(root, 'secret.txt'), 'secret');
+  mkdirSync(join(root, 'elsewhere'));
+  symlinkSync(join(root, 'secret.txt'), join(exp, 'link.txt'));
+  symlinkSync(join(root, 'elsewhere'), join(exp, 'out'));
+  return { root, exp };
+}
+
+test('every way out of the folder is refused, for reading and writing', () => {
+  const { root, exp } = folder();
+  const paths = [
+    '../../secret.txt', '/etc/passwd', 'a/../../../secret.txt', './game.blood', '..', '', 'link.txt', 'out/new.txt', '.env', '.git/config.txt',
+    'a//b.txt', 'game.blood\0.txt', 'a\\..\\b.txt', 'run.sh', 'game', 'x'.repeat(400) + '.txt', null, 7, ['game.blood'],
+  ];
+  for (const path of paths) {
+    assert.throws(() => readSource(exp, path), { name: 'Error', message: /./ }, String(path));
+    assert.throws(() => writeSource(exp, path, { content: 'owned' }), undefined, String(path));
+  }
+  assert.equal(readFileSync(join(root, 'secret.txt'), 'utf8'), 'secret');
+  assert.deepEqual(listFiles(exp).map((f) => f.path), ['game.blood']);
+});
+
+test('a replacement has to match exactly once', () => {
+  const { exp } = folder();
+  assert.throws(() => writeSource(exp, 'game.blood', { find: 'let c', replace: '' }), /doesn't occur/);
+  assert.throws(() => writeSource(exp, 'game.blood', { find: '= 1', replace: '= 2' }), /more than once/);
+  assert.throws(() => writeSource(exp, 'game.blood', {}), /Give either/);
+  writeSource(exp, 'game.blood', { find: 'a = 1', replace: 'a = $&' });
+  assert.equal(readSource(exp, 'game.blood'), 'let a = $&\nlet b = 1\n');
+  writeSource(exp, 'levels/one.json', { content: '{}' });
+  assert.equal(readSource(exp, 'levels/one.json'), '{}');
+  assert.throws(() => readSource(exp, 'gmae.blood'), /Files here: game.blood/);
+});
+
+test('publishing drops the marked lines and nothing else', () => {
+  assert.equal(withoutLive('a\n  //+live\nb\n  //-live\nc'), 'a\nc');
+  assert.throws(() => withoutLive('//+live\na'));
+  assert.throws(() => withoutLive('//-live\na'));
+  const exports = readFileSync(new URL('../../demos/hello/exports.blood', import.meta.url), 'utf8');
+  assert.ok(!/bxr\.live|bxr_command|bxr_snapshot/.test(withoutLive(exports).replace(/^\/\/\/.*$/gm, '')));
+});
