@@ -12,7 +12,8 @@ import { parseArgs } from 'node:util';
 import { toolEnv } from './build.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const env = toolEnv();
+// A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more.
+const env = { BLOOD_TEST_TIMEOUT_MS: '120000', ...toolEnv() };
 const logs = join(root, 'dist/test-logs');
 const LONGEST = 300_000; // milliseconds for one suite
 
@@ -20,6 +21,9 @@ const LONGEST = 300_000; // milliseconds for one suite
 const NEEDS_GPU = {
   gpu: { why: "Chrome's software WebGPU can't copy a picture into a texture" },
   'gpu-parity': { why: 'it compares WebGL2 with WebGPU, see gpu' },
+  // These two play in real time and expect to keep up. Their rules are tested by `blood` all the same.
+  murmuration: { why: 'a processor draws its sky and 9,000 birds too slowly to play' },
+  workbench: { why: 'a processor draws its shadows and blocks too slowly to play' },
 };
 
 /**
@@ -78,7 +82,7 @@ function suites(software) {
     const filters = [...parts.map((p) => `--test-name-pattern=${p}`), parts.length ? `--test-skip-pattern=${parts.join('|')}` : null];
     filters.forEach((filter, i) => list.push({
       name: i ? `${name}-${i + 1}` : name, file: name, browser: true, why: rule?.why,
-      runs: [nodeTest('--test-timeout=60000', ...(filter ? [filter] : []), file)],
+      runs: [nodeTest(`--test-timeout=${software ? 180_000 : 60_000}`, ...(filter ? [filter] : []), file)],
     }));
   }
   return list;
