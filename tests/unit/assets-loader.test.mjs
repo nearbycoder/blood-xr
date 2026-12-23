@@ -86,7 +86,7 @@ test('a missing file leaves a placeholder and one message', async () => {
   loader.handle('http://', LOAD_SOUND, 64);
   await finished;
   assert.deepEqual(hits, ['/gone.glb']);
-  assert.deepEqual(calls.filter((c) => c[3] !== 64), [['mesh', 1, 24, 8], ['loaded', LOAD_MESH, 1, 0.1, 8]]);
+  assert.deepEqual(calls.filter((c) => c[2] !== 64), [['mesh', 1, 24, 8], ['loaded', LOAD_MESH, 1, 0.1, 8]]);
   assert.equal(messages.length, 2);
   assert.match(messages.join(), /Could not load the mesh http:.*gone\.glb: the server answered 404\. A placeholder/);
   assert.equal(loader.progress.failed, 2);
