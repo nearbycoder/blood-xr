@@ -130,6 +130,16 @@ export class GLRenderer {
     }
   }
 
+  /** Frees every mesh, material and texture, for the next experience. Programs and the font stay. */
+  reset() {
+    for (const mesh of this.meshes) mesh?.free(this.gl);
+    this.meshes.length = 0;
+    this.textures.reset();
+    this.#count = 0;
+    this.#vao = this.#texture = null;
+    this.#stale = true;
+  }
+
   setMesh(id, vertices, indices) {
     const { gl } = this;
     this.#vao = null;

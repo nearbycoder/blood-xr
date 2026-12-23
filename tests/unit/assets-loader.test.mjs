@@ -101,6 +101,22 @@ test('nothing arrives after dispose', async () => {
   assert.deepEqual(calls, []);
 });
 
+test('a placeholder made after dispose is not delivered', async (t) => {
+  const { loader, calls } = setup();
+  const drawn = new Promise((done) => {
+    globalThis.ImageData = class {};
+    globalThis.createImageBitmap = async () => {
+      loader.dispose();
+      setTimeout(done, 20);
+      return {};
+    };
+  });
+  t.after(() => { delete globalThis.ImageData; delete globalThis.createImageBitmap; });
+  loader.handle('/gone.png', LOAD_TEXTURE, 2);
+  await drawn;
+  assert.deepEqual(calls, []);
+});
+
 test('loadSound returns an ArrayBuffer of the file', async () => {
   const sound = await loadSound(new URL('/bell.ogg', base));
   assert.ok(sound instanceof ArrayBuffer);

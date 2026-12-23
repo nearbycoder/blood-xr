@@ -1,0 +1,203 @@
+/// The bench without a headset. A click taps a piece where it was clicked. A drag lifts it and holds
+/// it just above whatever is under the cursor, so blocks can be stacked by pointing at the top of the
+/// pile. The wheel turns what is held, and a right click or R tips it over.
+namespace workbench
+
+pub struct Mouse {
+    /// The piece under the button, or `NOBODY`.
+    pub piece: u32 = 0xffff_ffff
+    /// It has been lifted. Until then a release is a click.
+    pub carrying: bool = false
+    priv since: f32 = 0.0
+    priv dir: math.Vec3 = math.Vec3.NEG_Z
+    priv hit: math.Vec3 = math.Vec3.ZERO
+    priv at: math.Vec3 = math.Vec3.ZERO
+    priv rot: math.Quat = math.Quat.IDENTITY
+    priv tipping: bool = false
+}
+
+/// Turns a piece the least it takes to stand squarely on one of its sides.
+pub fn squared(rot: math.Quat) -> math.Quat {
+    let best = math.Vec3.Y
+    let most: f32 = 0.0
+    for i in 0..3u64 {
+        let axis = rot.mul_vec3(if i == 0 { math.Vec3.X } else if i == 1 { math.Vec3.Y } else { math.Vec3.Z })
+        if axis.y.abs() > most { most = axis.y.abs(); best = if axis.y < 0.0 { axis.neg() } else { axis } }
+    }
+    math.Quat.from_rotation_arc(best, math.Vec3.Y).mul(rot).normalize_or_identity()
+}
+
+/// The line of sight through the cursor. The page's hand hangs beside the eye and its ray only meets
+/// the cursor at one distance, which among a hundred small things is not exact enough.
+pub fn sight(f: bxr.input.Frame) -> bxr.input.Pose {
+    let p = f.views[0].proj
+    let c = f.desktop.cursor
+    let dir = v3(c.x / std.f32.max(p.x_axis.x, 0.01), c.y / std.f32.max(p.y_axis.y, 0.01), -1.0)
+    let rot = f.head.rot.mul(math.Quat.from_rotation_arc(math.Vec3.NEG_Z, dir.normalize_or_zero()))
+    bxr.input.Pose { pos: f.head.pos, rot }
+}
+
+/// How far a piece reaches along `n` from its middle.
+fn reach_along(q: Part, rot: math.Quat, n: math.Vec3) -> f32 {
+    let h = q.half()
+    if q.form == .Ball { return q.size }
+    let l = rot.conjugate().mul_vec3(n).abs()
+    l.x * h.x + l.y * h.y + l.z * h.z
+}
+
+/// The first thing along a ray, seeing through the piece that is held.
+priv fn look_past(g: Game, from: math.Vec3, dir: math.Vec3) -> Option<bxr.phys.RayHit> {
+    let start = from
+    let gone: f32 = 0.0
+    for _ in 0..3u64 {
+        let .Some(hit) = g.p.raycast_layers(start, dir, 6.0 - gone, LAYER_PIECE | LAYER_FIXED) else { return .None }
+        let mine = g.mouse.piece != NOBODY && hit.body == g.ids[g.mouse.piece.to_u64()]
+        let far = gone + hit.distance
+        if !mine { return .Some(bxr.phys.RayHit { distance: far, ..hit }) }
+        // From inside a shape a ray doesn't see it.
+        gone = far + 0.001
+        start = from.add(dir.scale(gone))
+    }
+    .None
+}
+
+fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.Actor) {
+    let back = g.stand.rot.conjugate()
+    let from = back.mul_vec3(a.aim.pos.sub(g.stand.pos))
+    let dir = back.mul_vec3(a.aim.forward())
+    let hit = look_past(g, from, dir)
+    if hit is .Some(h) { w.point_at(h.distance) }
+    let over = NOBODY
+    if hit is .Some(h) {
+        let slot = h.body.slot.to_u64()
+        if slot < g.piece_at.len() { over = g.piece_at[slot] }
+    }
+    let free = g.stage != .Tidying && !g.pointer.busy(1)
+
+    if a.grab.down && free && over != NOBODY && g.mouse.piece == NOBODY {
+        g.mouse.piece = over
+        g.mouse.carrying = false
+        g.mouse.since = 0.0
+        g.mouse.dir = dir
+        if hit is .Some(h) { g.mouse.hit = h.point }
+        noticed(mut g)
+    }
+    if a.grab.down { g.calm = 0.0 }
+    let k = g.mouse.piece
+    light_up(mut g, mut w, if k != NOBODY { k } else if free { over } else { NOBODY }, NOBODY)
+    if k == NOBODY { return }
+    g.calm = 0.0
+    let i = k.to_u64()
+    g.mouse.since += f.dt
+    if a.grab.up || !a.active {
+        let id = g.ids[i]
+        if g.mouse.carrying {
+            let go = g.p.velocity(id)
+            // A flick throws. A still cursor just lets go.
+            let v = if go.length() > 0.45 { capped(go, 3.5) } else { math.Vec3.ZERO }
+            g.p.release(id, v, math.Vec3.ZERO)
+        } else {
+            tap(mut g, mut w, i, dir)
+        }
+        g.mouse.piece = NOBODY
+        g.mouse.carrying = false
+        return
+    }
+    if !g.mouse.carrying {
+        if g.mouse.dir.dot(dir) > 0.99993 && g.mouse.since < 0.3 { return }
+        g.mouse.carrying = true
+        let (pos, rot) = g.p.pose(g.ids[i])
+        g.mouse.at = pos
+        g.mouse.rot = squared(rot)
+        w.sound(bxr.abi.SND_GRAB, g.stand.point(pos), 0.3, 1.1)
+    }
+    turn_held(mut g, f)
+    if hit is .Some(h) { carry(mut g, h, i, f.dt) }
+    g.p.hold(g.ids[i], g.mouse.at, g.mouse.rot, 1.0)
+}
+
+priv fn turn_held(mut g: Game, f: bxr.input.Frame) {
+    let tip = (f.hands[1].buttons & bxr.abi.BTN_SQUEEZE) != 0 || (f.desktop.keys & bxr.abi.KEY_R) != 0
+    if tip && !g.mouse.tipping {
+        g.mouse.rot = math.Quat.from_rotation_x(std.f32.HALF_PI).mul(g.mouse.rot).normalize_or_identity()
+    }
+    g.mouse.tipping = tip
+    if f.desktop.wheel != 0.0 {
+        let turn = std.f32.clamp(f.desktop.wheel, -2.0, 2.0) * 0.2617994
+        g.mouse.rot = math.Quat.from_rotation_y(turn).mul(g.mouse.rot).normalize_or_identity()
+    }
+}
+
+/// Moves the held piece towards the place under the cursor. It hovers above whatever is there, and
+/// rises over anything in between, so that nothing gets swept off the bench on the way.
+priv fn carry(mut g: Game, h: bxr.phys.RayHit, i: u64, dt: f32) {
+    let q = g.parts[i]
+    let half = v3(
+        reach_along(q, g.mouse.rot, math.Vec3.X), reach_along(q, g.mouse.rot, math.Vec3.Y)
+        reach_along(q, g.mouse.rot, math.Vec3.Z),
+    )
+    let goal = h.point
+    // Anywhere over the ring means on top of the tower, in the middle.
+    if math.Vec2.new(goal.x - RING.x, goal.z - RING.z).length() < RING_RADIUS && goal.y > -0.01 { goal = v3(RING.x, goal.y, RING.z) }
+    goal.y = std.f32.max(goal.y, highest(g, goal, goal, half)) + half.y + 0.010
+    let clear = highest(g, g.mouse.at, goal, half) + half.y + 0.010
+    let away = math.Vec2.new(goal.x - g.mouse.at.x, goal.z - g.mouse.at.z).length()
+    let k = bxr.anim.damp_factor(16.0, dt)
+    // Up first, then across, then down. Going across too soon drags a neighbour along.
+    let (now, _) = g.p.pose(g.ids[i])
+    let across = if std.f32.min(now.y, g.mouse.at.y) > clear - 0.012 { k } else { 0.0 }
+    let y = if away > 0.012 { std.f32.max(goal.y, clear) } else { goal.y }
+    g.mouse.at = v3(
+        g.mouse.at.x + (goal.x - g.mouse.at.x) * across
+        g.mouse.at.y + (y - g.mouse.at.y) * k
+        g.mouse.at.z + (goal.z - g.mouse.at.z) * across,
+    )
+}
+
+/// The top of the highest thing that a piece of size `half` would pass over between two places.
+priv fn highest(g: Game, a: math.Vec3, b: math.Vec3, half: math.Vec3) -> f32 {
+    let left = std.f32.min(a.x, b.x) - half.x + 0.003
+    let right = std.f32.max(a.x, b.x) + half.x - 0.003
+    let back = std.f32.min(a.z, b.z) - half.z + 0.003
+    let front = std.f32.max(a.z, b.z) + half.z - 0.003
+    let top: f32 = -9.0
+    for i in 0..g.parts.len() {
+        if i.to_u32() == g.mouse.piece { continue }
+        let (pos, rot) = g.p.pose(g.ids[i])
+        let y = pos.y + height_of(g.parts[i], rot)
+        if y <= top { continue }
+        let x = reach_along(g.parts[i], rot, math.Vec3.X)
+        if pos.x + x < left || pos.x - x > right { continue }
+        let z = reach_along(g.parts[i], rot, math.Vec3.Z)
+        if pos.z + z < back || pos.z - z > front { continue }
+        top = y
+    }
+    for i in 0..g.fixed.len() {
+        let c = g.fixed[i].block
+        let turn = c.rot.conjugate()
+        let x = turn.mul_vec3(math.Vec3.X).abs().dot(c.half)
+        let y = turn.mul_vec3(math.Vec3.Y).abs().dot(c.half)
+        let z = turn.mul_vec3(math.Vec3.Z).abs().dot(c.half)
+        if c.pos.x + x < left || c.pos.x - x > right || c.pos.z + z < back || c.pos.z - z > front { continue }
+        top = std.f32.max(top, c.pos.y + y)
+    }
+    top
+}
+
+/// A finger's tap at the spot that was clicked, away from the viewer. A domino only falls one of two
+/// ways, so it gets a tap near its top along the chain, or back along it when seen from the far end.
+priv fn tap(mut g: Game, mut w: bxr.World, i: u64, dir: math.Vec3) {
+    let id = g.ids[i]
+    let push = v3(dir.x, 0.0, dir.z).normalize_or_zero()
+    let at = g.mouse.hit
+    if g.parts[i].form == .Domino {
+        let (pos, rot) = g.p.pose(id)
+        let along = rot.mul_vec3(math.Vec3.Z)
+        if along.y.abs() < 0.5 {
+            push = if push.dot(along) < -0.6 { along.neg() } else { along }
+            at = pos.add(v3(0.0, 0.02, 0.0))
+        }
+    }
+    g.p.impulse_at(id, push.scale(g.p.mass(id) * 0.55), at)
+    w.sound(bxr.abi.SND_CLICK, g.stand.point(g.mouse.hit), 0.35, 1.0)
+}

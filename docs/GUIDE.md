@@ -280,7 +280,7 @@ allocate.
 
 - `node tools/build.mjs basket --publish` makes the file for a website, without live editing. The
   site needs `demos/basket/index.html`, `dist/basket.wasm`, and the `host` and `assets` folders, kept
-  in the same places relative to each other.
+  in the same places relative to each other. [EMBED.md](EMBED.md) puts it on a page of your own.
 - `--template game`, `site` and `ar` are bigger examples: a throwing game with a high score, a page
   with panels and links, and flowers to plant on your own table.
 - [AGENTS-IN-WORLD.md](AGENTS-IN-WORLD.md) lets an AI agent change the world while you stand in it.

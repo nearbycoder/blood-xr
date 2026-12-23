@@ -257,3 +257,79 @@ test('music: the heard clock is smooth, latency-compensated and in step', async 
   assert.ok(Math.abs(lag - 0.006) < 0.006, `${lag * 1000} ms`);
   assert.deepEqual(problems(), []);
 });
+
+test('song: a file plays from any beat, and the beat follows what is heard', async (t) => {
+  const { page, problems } = await stage(t);
+  // Clicks on every beat at 150 a minute, the first 0.3 s in, and 4 s long.
+  const wav = Buffer.alloc(44 + 48000 * 4 * 2);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write('WAVEfmt ', 8);
+  [16, 0, 1 | (1 << 16), 0].forEach((v, i) => i % 2 || wav.writeUInt32LE(v, 16 + i * 2));
+  wav.writeUInt32LE(48000, 24);
+  wav.writeUInt32LE(96000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(48000 * 8, 40);
+  for (let at = 0.3; at < 3.9; at += 0.4) {
+    for (let i = 0; i < 96; i++) wav.writeInt16LE(i % 2 ? -26000 : 26000, 44 + (Math.round(at * 48000) + i) * 2);
+  }
+  await page.route('**/clicks.wav', (route) => route.fulfill({ contentType: 'audio/wav', body: wav }));
+  await page.evaluate(async () => {
+    const { createAudio } = await import('/host/audio/audio.js');
+    const { createSong } = await import('/host/audio/song.js');
+    window.audio = createAudio();
+    window.make = (from) => createSong({ audio: window.audio, url: new URL('/clicks.wav', location.href), bpm: 150, offset: 0.3, volume: 0.8, from });
+    window.early = window.make(0);
+    document.querySelector('button').onclick = () => { window.resumed = window.audio.resume(); };
+  });
+  const early = await page.evaluate(async () => { await window.early.ready; return window.early.playing; });
+  assert.equal(early, false);
+  await page.click('button');
+  const runs = await page.evaluate(async () => {
+    const { audio, make } = window;
+    await window.resumed;
+    // Records what reaches the speakers' side of the graph, with the time on the audio clock.
+    const code = `registerProcessor('tap', class extends AudioWorkletProcessor {
+      process([input]) { if (input[0]) this.port.postMessage([currentFrame, input[0].slice()]); return true; }
+    })`;
+    await audio.context.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+    const tap = new AudioWorkletNode(audio.context, 'tap');
+    audio.musicInput.connect(tap).connect(audio.context.destination);
+    const runs = [];
+    for (const from of [-3, 4]) {
+      const song = make(from);
+      await song.ready;
+      const clicks = [];
+      let last = 0;
+      tap.port.onmessage = ({ data: [frame, samples] }) => {
+        const i = samples.findIndex((v) => Math.abs(v) > 0.2);
+        if (i >= 0 && frame + i - last > 4800) clicks.push((last = frame + i) / 48000);
+      };
+      const started = song.start();
+      const first = song.position();
+      const at = audio.heard();
+      await new Promise((done) => setTimeout(done, from < 0 ? 2400 : 900));
+      // The beat of every click, by the song's own reckoning of the clock.
+      const zero = at - (first * 60) / 150;
+      runs.push({ from, started, first, beats: clicks.map((c) => ((c - zero) * 150) / 60) });
+      if (from < 0) song.stop();
+      else {
+        while (song.playing) await new Promise((done) => setTimeout(done, 50));
+        runs.at(-1).ended = song.position();
+      }
+      await new Promise((done) => setTimeout(done, 300));
+    }
+    return runs;
+  });
+  for (const { from, started, first, beats } of runs) {
+    assert.equal(started, true);
+    assert.ok(first < from && first > from - 1, `starts at beat ${first}`);
+    assert.ok(beats.length > 1, `${beats.length} clicks`);
+    for (const beat of beats) assert.ok(Math.abs(beat - Math.round(beat)) < 0.01, `a click at beat ${beat}`);
+  }
+  assert.equal(Math.round(runs[0].beats[0]), 0);
+  assert.equal(runs[1].ended, 0);
+  assert.deepEqual(problems(), []);
+});
