@@ -187,7 +187,8 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
 
   if (SHADE == LIT) { c = lit(c, n, v); }
   if (SHADE == GLOW) {
-    c *= 0.45 + real(material.params.x) * pow(1.0 - saturate(dot(n, v)), real(material.params.y));
+    let facing = clamp(dot(n, v), 0.001, 1.0);
+    c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
   } else {
     c += real3(material.emissive);
   }

@@ -206,7 +206,8 @@ void main() {
 #if SHADE == LIT
   c = lit(c, n, v) + m_emissive.rgb;
 #elif SHADE == GLOW
-  c *= 0.45 + m_params.x * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), m_params.y);
+  float facing = clamp(dot(n, v), 0.001, 1.0);
+  c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
 #else
   c += m_emissive.rgb;
 #endif
