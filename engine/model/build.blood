@@ -32,6 +32,10 @@ pub struct Job {
     /// Shapes made for this model before, which a change can use again.
     pub pieces: Vec<Piece>
     tol: f32
+    /// How much coarser than that each item is made, to stay within `MOST`.
+    coarse: Vec<f32>
+    /// How many triangles each try came to.
+    told: Vec<u64>
     stage: u32
     at: u64
     in_at: u64
@@ -58,7 +62,7 @@ pub fn Job.new(source: std.json.Value, move kept: Vec<Piece>) -> Job {
     let tol = std.f32.clamp(far / 3600.0, 0.00005, 0.03) / plan.detail
     let n = plan.items.len()
     Job {
-        plan, pieces: kept, tol, stage: 0, at: 0, in_at: 0, stand: 0, tri: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
+        plan, pieces: kept, tol, coarse: Vec.filled(n, 1.0), told: [], stage: 0, at: 0, in_at: 0, stand: 0, tri: 0, tries: 0, skin: [], rough: [], places: [], stands: [], piece_of: Vec.filled(n, NONE)
         built: Built { sheets: [], stands: [], triangles: 0, draws: 0, bounds: math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.ZERO } }
         shadow: Shadow.new(math.Aabb { min: math.Vec3.ZERO, max: math.Vec3.splat(0.01) }), shadow_of: NONE, shade_floor: false
     }
@@ -94,6 +98,7 @@ pub fn Job.doing(j: Job) -> str {
 /// The largest shapes, for finding out where triangles go.
 pub fn Job.heaviest(j: Job) -> str {
     let out = ""
+    for n in j.told { out.push("$n then ") }
     for i in 0..j.plan.items.len() {
         let n = j.pieces[j.piece_of[i].to_u64()].triangles()
         if n * j.plan.items[i].places() > 800 { out.push("${j.plan.items[i].label} $n x ${j.plan.items[i].places()}; ") }
@@ -139,7 +144,7 @@ priv fn Job.fine(j: Job, i: u64) -> Fine {
     let own = match it.spec.get_view("detail") { .Some(d) => std.f32.clamp((d.as_f64() ?? 1.0).to_f32(), 0.1, 4.0), .None => 1.0 }
     // A small thing far from anything large is looked at up close.
     let reach = std.f32.max(reach_of(it.spec) * size, 0.0001)
-    let tol = std.f32.min(j.tol, reach * 0.03) * many / own
+    let tol = std.f32.min(j.tol, reach * 0.03) * many * j.coarse[i] / own
     // In steps, so that a slightly larger model finds the pieces it had.
     tol = std.f32.exp2(std.f32.round(std.f32.log2(tol) * 2.0) * 0.5)
     Fine { tol: std.f32.max(tol / std.f32.max(size, 0.0001), 0.00002) }
@@ -202,15 +207,37 @@ priv fn mixed(key: u64, tol: f32) -> u64 { (key ^ tol.to_bits().to_u64()) * 0x9e
 /// Counts what it comes to, and starts again more coarsely if that is too much.
 priv fn Job.weigh(mut j: Job) {
     let n: u64 = 0
+    let each: Vec<f32> = []
+    let worth: Vec<f32> = []
+    let far = j.tol * j.plan.detail * 3600.0
     for i in 0..j.plan.items.len() {
         let it = j.plan.items[i]
         let places = it.places()
         if it.mover != NONE { let m = j.plan.movers[it.mover.to_u64()]; places *= m.before.len() * m.after.len() }
-        n += j.pieces[j.piece_of[i].to_u64()].triangles() * places
+        let own = j.pieces[j.piece_of[i].to_u64()].triangles() * places
+        each.push(own.to_f32())
+        // The hull of a car is worth more triangles than all of its rivets.
+        let size: f32 = 0.0
+        for a in it.before { size = std.f32.max(size, a.size()) }
+        worth.push(std.f32.clamp(std.f32.sqrt(reach_of(it.spec) * size * 2.0 / far), 0.12, 1.0))
+        n += own
     }
     if n > MOST && j.tries < 4 {
+        // What takes the most gives the most: small parts keep their detail while there is a share for
+        // them. The share is found by halving.
+        let (low, high) = (0.0f32, MOST.to_f32() * 4.0)
+        for _ in 0..20u64 {
+            let share = (low + high) * 0.5
+            let sum: f32 = 0.0
+            for i in 0..each.len() { sum += std.f32.min(each[i], share * worth[i]) }
+            if sum > MOST.to_f32() * 0.9 { high = share } else { low = share }
+        }
+        for i in 0..each.len() {
+            let over = each[i] / std.f32.max(low * worth[i], 1.0)
+            if over > 1.0 { j.coarse[i] = std.f32.min(j.coarse[i] * std.f32.clamp(over, 1.2, 4.0), 12.0) }
+        }
+        j.told.push(n)
         j.tries += 1
-        j.tol *= std.f32.clamp(n.to_f32() / MOST.to_f32() * 1.15, 1.3, 4.0)
         j.stage = 0
         j.at = 0
         return
@@ -322,6 +349,35 @@ fn ray(m: bxr.geo.Mesh, from: math.Vec3, dir: math.Vec3, limit: f32) -> Option<(
     if near < limit { .Some((near, n)) } else { .None }
 }
 
+/// Why nothing was found to lie on.
+priv fn Job.missed(j: Job, l: Laid) -> str {
+    let lo = math.Vec2.splat(1.0e9)
+    let hi = math.Vec2.splat(-1.0e9)
+    let inside = "${l.near}/"
+    let own = "${l.part}/"
+    for i in 0..j.plan.items.len() {
+        let it = j.plan.items[i]
+        if it.laid is .Some(_) { continue }
+        if it.label != l.near && it.label != l.part && !it.label.starts_with(inside) && !it.label.starts_with(own) { continue }
+        for m in j.pieces[j.piece_of[i].to_u64()].meshes {
+            let b = m.bounds()
+            for a in it.before { for x in it.after { for c in 0..8u64 {
+                let p = flatten(l.view, a.then(x).point(math.Vec3.new(if (c & 1) == 0 { b.min.x } else { b.max.x }, if (c & 2) == 0 { b.min.y } else { b.max.y }, if (c & 4) == 0 { b.min.z } else { b.max.z })))
+                lo = lo.min(p)
+                hi = hi.max(p)
+            } } }
+        }
+    }
+    if lo.x > hi.x { return "there is no part \"${l.part}\" to lie on. ${nearest(j.plan.parts, l.part)}" }
+    "\"${l.part}\" isn't there at [${short_number(l.at.x)}, ${short_number(l.at.y)}]. Seen from that side it reaches from [${short_number(lo.x)}, ${short_number(lo.y)}] to [${short_number(hi.x)}, ${short_number(hi.y)}]."
+}
+
+priv fn short_number(v: f32) -> str {
+    let n = whole(v.abs() * 100.0 - 0.5)
+    let part = n % 100
+    "${if v < 0.0 && n > 0 { "-" } else { "" }}${n / 100}.${if part < 10 { "0" } else { "" }}$part"
+}
+
 priv fn Job.placed(mut j: Job, before: [Frame], laid: Option<Laid>, after: [Frame], label: str) -> Vec<Frame> {
     let out: Vec<Frame> = []
     for a in before {
@@ -330,8 +386,7 @@ priv fn Job.placed(mut j: Job, before: [Frame], laid: Option<Laid>, after: [Fram
             match j.surface(l, a) {
                 .Some(f) => { base = f }
                 .None => {
-                    let there = std.text.join(j.plan.parts, ", ")
-                    let text = "\"$label\": found nothing of \"${l.part}\" at that place to lie on. \"on\" names a part (${there}), and \"at\" is the place seen from \"from\"."
+                    let text = "\"$label\": ${j.missed(l)}"
                     if !j.plan.problems.contains(text) && j.plan.problems.len() < 12 { j.plan.problems.push(text) }
                     continue
                 }
@@ -343,17 +398,30 @@ priv fn Job.placed(mut j: Job, before: [Frame], laid: Option<Laid>, after: [Fram
 }
 
 priv fn Job.find_places(mut j: Job) {
-    for i in 0..j.plan.items.len() {
-        let it = j.plan.items[i].clone()
-        j.places.push(j.placed(it.before, it.laid, it.after, it.label))
-    }
-    for k in 0..j.plan.movers.len() {
-        let m = j.plan.movers[k].clone()
-        let name = j.plan.parts[m.part.to_u64()].clone()
-        let all = j.placed(m.before, m.laid, m.after, name)
+    // Looking for a place on another part means trying all of its triangles, so those take turns.
+    let n = j.plan.items.len()
+    while j.at < n + j.plan.movers.len() {
+        let moving = j.at >= n
+        let k = if moving { j.at - n } else { j.at }
+        let (before, laid, after, label) = if moving {
+            let m = j.plan.movers[k].clone()
+            (m.before, m.laid, m.after, j.plan.parts[m.part.to_u64()].clone())
+        } else {
+            let it = j.plan.items[k].clone()
+            (it.before, it.laid, it.after, it.label)
+        }
+        if j.in_at == 0 { if moving { j.stands.push([]) } else { j.places.push([]) } }
+        let all = if laid is .Some(_) { j.placed([before[j.in_at]], laid, after, label) } else { j.placed(before, laid, after, label) }
         // A wheel looks the same from behind when it is turned about, so both sides share a mesh.
-        for f in mut all { if m.spin && f.flips() { f = Frame { m: f.m.mul(math.Mat3.from_diagonal(math.Vec3.new(1.0, 1.0, -1.0))), t: f.t } } }
-        j.stands.push(all)
+        if moving { if j.plan.movers[k].spin { for f in mut all { if f.flips() { f = Frame { m: f.m.mul(math.Mat3.from_diagonal(math.Vec3.new(1.0, 1.0, -1.0))), t: f.t } } } } }
+        for f in all { if moving { j.stands[k].push(f) } else { j.places[k].push(f) } }
+        if laid is .Some(_) {
+            j.in_at += 1
+            if j.in_at < before.len() { return }
+        }
+        j.in_at = 0
+        j.at += 1
+        if laid is .Some(_) { return }
     }
     j.next()
 }
