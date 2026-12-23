@@ -66,6 +66,8 @@ pub struct WheelState {
     pub push: f32 = 0.0
     /// What it stands on.
     pub on: Option<BodyId> = .None
+    /// `ON_TARMAC` and so on, where there is a road.
+    pub surface: u32 = 0
 }
 
 @derive(Copy)
@@ -88,6 +90,9 @@ struct Rim {
     pedals: Pedals
     /// Slot of the body it stands on.
     under: u32
+    /// The road it was last on, and the station there.
+    road: u32 = 0
+    station: u32 = 0xffff_ffff
     state: WheelState
     /// Impulses of the last substep.
     press: f32
@@ -141,6 +146,8 @@ struct Wheels {
     rolls: Vec<Roll> = []
     /// Slots near the wheel being felt for.
     near: Vec<u32> = []
+    /// Counts steps.
+    turn: u32 = 0
 }
 
 pub fn Physics.add_wheel(mut p: Physics, w: Wheel) -> WheelId {
@@ -210,6 +217,7 @@ priv fn feeler(i: u64) -> f32 {
 /// Feels for the ground under every wheel and sets up what the solver needs.
 fn prepare_wheels(mut p: Physics, sub: f32) {
     p.wheels.rolls.clear()
+    p.wheels.turn = (p.wheels.turn + 1) & 0xffff
     for i in 0..p.wheels.wheels.len() {
         let w = p.wheels.wheels[i]
         let slot = w.slot.to_u64()
@@ -255,11 +263,26 @@ fn prepare_wheels(mut p: Physics, sub: f32) {
             }
         }
 
+        let surface = ON_GROUND
+        if road_under(mut p, i, hub) is .Some(s) {
+            let lean = up.dot(s.normal)
+            if lean > 0.25 {
+                let deep = reach - from.sub(s.point).dot(s.normal) / lean
+                // Ground that lies under a verge is still the verge.
+                if deep > deepest - 0.02 {
+                    if deep > deepest { deepest = deep; normal = s.normal }
+                    surface = s.surface
+                    if p.road_body is .Some(b) { on = b.slot }
+                }
+            }
+        }
+
         let grounded = deepest > 0.0 && on != NO_SLOT
         let bump = if grounded { std.f32.min(deepest, w.travel + w.radius * 0.6) - half } else { -half }
         p.wheels.wheels[i].state.lift = std.f32.min(bump, half)
         p.wheels.wheels[i].state.steer = w.pedals.steer
         p.wheels.wheels[i].state.grounded = grounded
+        p.wheels.wheels[i].state.surface = if grounded { surface } else { ON_GROUND }
         if !grounded {
             p.wheels.wheels[i].under = NO_SLOT
             p.wheels.wheels[i].state.on = .None
@@ -305,8 +328,8 @@ fn prepare_wheels(mut p: Physics, sub: f32) {
             bump, travel: half
             stiff: w.load * omega * omega, damp: 2.0 * w.damping * w.load * omega
             base: w.load * p.gravity.length()
-            radius: w.radius, inv_wheel, spin: w.state.spin, grip: w.grip, side: w.side
-            torque: w.pedals.torque, top: w.pedals.top, brake: w.pedals.brake
+            radius: w.radius, inv_wheel, spin: w.state.spin, grip: w.grip * surface_grip(surface), side: w.side
+            torque: w.pedals.torque, top: w.pedals.top, brake: w.pedals.brake + surface_drag(surface) * w.load * 9.81 * w.radius
             press: if fresh { 0.0 } else { w.press }, along: if fresh { 0.0 } else { w.along }
             aside: if fresh { 0.0 } else { w.aside }, hold: 0.0, slip: 0.0, total: 0.0
         })

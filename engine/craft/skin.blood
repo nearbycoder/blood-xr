@@ -36,9 +36,27 @@ struct Bit {
     share: f32
 }
 
+/// One mesh of a model, with what it is painted with.
+@derive(Copy)
+pub struct Coat {
+    pub mesh: bxr.MeshId
+    pub material: bxr.MaterialId
+    pub tint: u32 = 0xffff_ffff
+    pub rot: math.Quat = math.Quat.IDENTITY
+}
+
+/// A look with a name, for parts whose blueprint says `"model":"name"`.
+pub struct Model {
+    pub name: str
+    /// One line for whoever builds with it.
+    pub about: str = ""
+    pub coats: Vec<Coat>
+}
+
 /// The meshes most parts are made of, and what remembers the rest.
 pub struct Kit {
     pub paints: Paints
+    pub models: Vec<Model> = []
     book: Book = Book {}
     box: bxr.MeshId
     rod: bxr.MeshId
@@ -53,6 +71,10 @@ pub struct Kit {
     blur: bxr.MaterialId
     halo: bxr.MaterialId
     flame: bxr.MaterialId
+    /// The card and the dark of a shadow, and the soft round texture they use.
+    card: bxr.MeshId
+    dark: bxr.MaterialId
+    pub melt: u32
 }
 
 pub fn Kit.new(mut w: bxr.World) -> Kit {
@@ -68,7 +90,11 @@ pub fn Kit.new(mut w: bxr.World) -> Kit {
         bend.triangle(a, a + 1, a + 10)
         bend.triangle(a, a + 10, a + 9)
     } }
+    let melt = w.load_texture(MELT)
     let k = Kit {
+        melt
+        card: w.mesh(bxr.geo.plane(1.0, 1.0))
+        dark: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, texture: melt, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1 })
         paints: Paints.new(mut w)
         box: w.mesh(bxr.geo.soft_box())
         rod: w.mesh(bxr.geo.soft_rod())
@@ -86,6 +112,19 @@ pub fn Kit.new(mut w: bxr.World) -> Kit {
         })
     }
     k
+}
+
+/// Gives a look a name. Its meshes face -Z, with their origin at the middle of the part, or at the hub
+/// of a wheel, whose axle runs along X. A later one of the same name takes its place.
+pub fn Kit.add_model(mut k: Kit, move m: Model) {
+    for i in 0..k.models.len() { if k.models[i].name == m.name { k.models[i] = move m; return } }
+    k.models.push(move m)
+}
+
+/// Whether there is such a look: one that was added, or any mesh of the world that has the name.
+pub fn Kit.has_model(k: Kit, w: bxr.World, name: str) -> bool {
+    for m in k.models { if m.name == name { return true } }
+    w.find_mesh(name).is_some()
 }
 
 /// Puts the pieces of one part on a list as they are drawn.
@@ -127,6 +166,7 @@ fn dress(mut k: Kit, mut w: bxr.World, p: Part, index: u64) -> Vec<Bit> {
     let zero = math.Vec3.ZERO
     let still = math.Quat.IDENTITY
     let r = p.size.x * 0.5
+    if p.model != "" && d.model(k, w, p) { return d.out }
     match p.kind {
         .Plain => plain(mut d, mut k, mut w, p)
         .Wheel => {
@@ -247,6 +287,31 @@ fn dress(mut k: Kit, mut w: bxr.World, p: Part, index: u64) -> Vec<Bit> {
         }
     }
     d.out
+}
+
+/// Dresses a part in a model. False when there is none of that name.
+priv fn Dresser.model(mut d: Dresser, k: Kit, w: bxr.World, p: Part) -> bool {
+    let motion: Motion = match p.kind { .Wheel => .SpinX, .Rotor => .SpinY, .Prop => .SpinZ, _ => .Still }
+    // The wheel on the other side of a car shows its good side too.
+    let about = if p.kind == .Wheel && p.side < 0.0 { math.Quat.from_rotation_y(std.f32.PI) } else { math.Quat.IDENTITY }
+    for m in k.models {
+        if m.name != p.model { continue }
+        for c in m.coats {
+            d.out.push(Bit { part: d.part, motion, mesh: c.mesh, material: c.material, tint: c.tint, pos: math.Vec3.ZERO, rot: about.mul(c.rot), scale: math.Vec3.splat(p.grown), param: 0.0, share: 0.0 })
+        }
+        return true
+    }
+    // Any mesh with a name will do. It is made to fill the part, in the part's own paint.
+    let .Some(id) = w.find_mesh(p.model) else { return false }
+    let (low, high) = w.mesh_bounds(id)
+    let has = high.sub(low)
+    let s = p.size
+    let across = if p.kind == .Wheel || p.kind == .Rotor || p.kind == .Prop { std.f32.max(s.x, s.z) / std.f32.max(has.y, 0.001) } else {
+        std.f32.min(s.x / std.f32.max(has.x, 0.001), std.f32.min(s.y / std.f32.max(has.y, 0.001), s.z / std.f32.max(has.z, 0.001)))
+    }
+    let middle = low.add(high).scale(-0.5 * across)
+    d.out.push(Bit { part: d.part, motion, mesh: id, material: k.paints.plain[p.look.stuff.index()], tint: p.look.tint(), pos: middle, rot: math.Quat.IDENTITY, scale: math.Vec3.splat(across), param: 0.0, share: 0.0 })
+    true
 }
 
 priv fn plain(mut d: Dresser, mut k: Kit, mut w: bxr.World, p: Part) {

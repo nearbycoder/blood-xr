@@ -7,7 +7,7 @@
 import * as abi from '../abi.js';
 
 const NEAR = 0.05;
-const FAR = 200;
+const FAR = 2000;
 const MAX_PITCH = 1.5;
 
 // How far the hand sits from the line of sight, in head space, and how far the aim origin (the

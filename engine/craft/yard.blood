@@ -51,7 +51,11 @@ pub struct Yard {
     spare: Vec<bxr.Entity> = []
     next: u32 = 1
     pub clock: f32 = 0.0
+    /// Metres a second. It leans on whatever is loose.
+    pub wind: math.Vec3 = math.Vec3.ZERO
     near: Vec<bxr.phys.BodyId> = []
+    free_cards: Vec<bxr.Entity> = []
+    card_count: u64 = 0
 }
 
 const MOST_SHELLS: u64 = 40
@@ -88,6 +92,7 @@ pub fn Yard.add(mut y: Yard, mut w: bxr.World, move plan: Plan, source: str, pos
     let t = Thing { id, name: plan.name.clone(), source: source.clone(), plan: move plan, pos, rot: math.Quat.from_rotation_y(facing) }
     t.fit(mut y.kit, mut w, 0)
     y.things.push(move t)
+    y.lay_cards(mut w, y.things.len() - 1)
     id
 }
 
@@ -116,6 +121,7 @@ pub fn Yard.remake(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan, sourc
     let _ = young
     if live { t.wake_up(mut y.phys) }
     y.things[i] = move t
+    y.lay_cards(mut w, i)
 }
 
 /// Dresses its parts from `from` on, and works out its size.
@@ -153,6 +159,7 @@ pub fn Yard.extend(mut y: Yard, mut w: bxr.World, i: u64, move plan: Plan) {
     if y.things[i].stage != .Growing || plan.parts.len() < from { return }
     y.things[i].plan = move plan
     y.things[i].fit(mut y.kit, mut w, from)
+    y.lay_cards(mut w, i)
 }
 
 /// Takes its bodies and its pieces away, and leaves the thing on the list.
@@ -160,6 +167,7 @@ fn Yard.clear_away(mut y: Yard, mut w: bxr.World, i: u64) {
     y.things[i].take_down(mut y.phys)
     for e in y.things[i].looks { w.despawn(e) }
     undress(mut y.kit, y.things[i].bits)
+    y.pick_up_cards(i, mut w)
     y.things[i].looks.clear()
     y.things[i].bits.clear()
 }
@@ -172,6 +180,9 @@ pub fn Yard.remove(mut y: Yard, mut w: bxr.World, i: u64) {
 pub fn Yard.clear(mut y: Yard, mut w: bxr.World) {
     while y.things.len() > 0 { let last = y.things.len() - 1; y.clear_away(mut w, last); y.things.truncate(last) }
     while y.shells.len() > 0 { y.end_shell(mut w, y.shells.len() - 1) }
+    for e in y.free_cards { w.despawn(e) }
+    y.free_cards.clear()
+    y.card_count = 0
 }
 
 /// Moves a thing to a place, standing still and the right way up.
@@ -182,6 +193,54 @@ pub fn Yard.put(mut y: Yard, i: u64, pos: math.Vec3, facing: f32) {
     y.things[i].idle = false
     for b in y.things[i].bodies { y.phys.teleport(b, pos, rot); y.phys.set_velocity(b, math.Vec3.ZERO, math.Vec3.ZERO) }
 }
+
+/// Where the eyes of someone in a seat are, and which way they look. `seat` counts its seats.
+pub fn Yard.eyes(y: Yard, i: u64, seat: u64) -> (math.Vec3, math.Quat) {
+    if y.things[i].seats.is_empty() { return (y.things[i].pos.add(y.things[i].rot.mul_vec3(y.things[i].middle)), y.things[i].rot) }
+    let part = y.things[i].seats[seat % y.things[i].seats.len()].to_u64()
+    let (pos, rot) = y.things[i].part_pose(y.phys, part)
+    (pos.add(rot.mul_vec3(EYES)), rot)
+}
+
+/// Changes how fast all of a thing goes.
+pub fn Yard.push(mut y: Yard, i: u64, by: math.Vec3) {
+    y.things[i].idle = false
+    for b in y.things[i].bodies {
+        if y.phys.mass(b) <= 0.0 { continue }
+        y.phys.wake(b)
+        y.phys.set_velocity(b, y.phys.velocity(b).add(by), y.phys.angular_velocity(b))
+    }
+}
+
+/// Wakes everything, for when the world itself has changed.
+pub fn Yard.stir(mut y: Yard) {
+    for i in 0..y.things.len() {
+        y.things[i].idle = false
+        for b in y.things[i].bodies { if y.phys.mass(b) > 0.0 { y.phys.wake(b) } }
+    }
+}
+
+priv fn Yard.blow_about(mut y: Yard) {
+    for t in y.things {
+        if t.stage == .Growing || t.bodies.is_empty() { continue }
+        let share = 1.0 / t.bodies.len().to_f32()
+        let area = t.reach * t.reach * 0.8 * share
+        for b in t.bodies {
+            let m = y.phys.mass(b)
+            if m <= 0.0 { continue }
+            let rush = y.wind.sub(y.phys.velocity(b))
+            // No gust throws a thing about faster than ten metres a second in a second.
+            let force = std.f32.min(0.6 * rush.length() * area, m * 10.0 / std.f32.max(rush.length(), 0.1))
+            y.phys.push(b, rush.scale(force), y.phys.center(b))
+        }
+    }
+}
+
+/// Metres a second of its first body.
+pub fn Yard.velocity(y: Yard, i: u64) -> math.Vec3 { if y.things[i].bodies.is_empty() { math.Vec3.ZERO } else { y.phys.velocity(y.things[i].bodies[0]) } }
+
+/// From the hips to the eyes of someone who sits.
+const EYES: math.Vec3 = math.Vec3 { x: 0.0, y: 0.68, z: -0.06 }
 
 /// The part a ray meets first, with its thing and how far away it is.
 pub fn Yard.aim(y: Yard, w: bxr.World, from: math.Vec3, dir: math.Vec3, reach: f32) -> Option<(u64, u64, f32)> {
@@ -219,16 +278,24 @@ pub fn Yard.step(mut y: Yard, mut w: bxr.World, dt: f32, who: Person) {
             }
             continue
         }
-        if !y.things[i].ridden && y.things[i].plan.pilot != .Nobody { y.things[i].pilot_controls(who.head, y.clock) }
+        if !y.things[i].ridden && y.things[i].plan.pilot == .Race { y.race(i, dt) }
+        else if !y.things[i].ridden && y.things[i].plan.pilot != .Nobody { y.things[i].pilot_controls(who.head, y.clock) }
         y.sense(i, who)
         y.things[i].read_controls(dt)
         y.run_parts(mut w, i, who, dt)
         if y.things[i].bodies.is_empty() { continue }
         y.things[i].run_drive(mut y.phys, y.clock, dt)
     }
+    if y.wind != math.Vec3.ZERO { y.blow_about() }
     y.phys.step(dt)
     y.after(mut w, dt)
+}
+
+/// Moves what is drawn to where everything is now. Someone who rides along sees this frame from where
+/// the last one left them, so draw before `step`, not after it.
+pub fn Yard.show(mut y: Yard, mut w: bxr.World, dt: f32) {
     for i in 0..y.things.len() { y.draw(mut w, i, dt) }
+    for s in y.shells { let (pos, _) = y.phys.pose(s.body); w.set_pos(s.look, pos) }
 }
 
 /// What it can feel: how fast it goes, how high it is, and what its joints read.
@@ -460,7 +527,6 @@ priv fn Yard.after(mut y: Yard, mut w: bxr.World, dt: f32) {
     while s < y.shells.len() {
         y.shells[s].age += dt
         let (pos, _) = y.phys.pose(y.shells[s].body)
-        w.set_pos(y.shells[s].look, pos)
         if y.shells[s].age > 9.0 || pos.y < -50.0 { y.end_shell(mut w, s) } else { s += 1 }
     }
     for id in y.phys.links_broken() {
@@ -474,4 +540,15 @@ priv fn Yard.after(mut y: Yard, mut w: bxr.World, dt: f32) {
 pub fn Yard.burst(mut y: Yard, at: math.Vec3, size: f32) {
     y.phys.explode(at, size, size * size * 45.0)
     y.cues.push(Cue { kind: .Blast, at, strength: size, thing: 0 })
+}
+
+/// Where the driven or sliding wheels of a thing touch the ground, with how fast each slides over it.
+pub fn Yard.contact_spots(y: Yard, i: u64) -> Vec<(math.Vec3, f32)> {
+    let out: Vec<(math.Vec3, f32)> = []
+    for r in y.things[i].rims {
+        if !r.grounded || r.role == .Pad || r.role == .Foot { continue }
+        let s = y.phys.wheel(r.id)
+        if r.steer == 0.0 || s.slip > 1.6 { out.push((s.point, s.slip)) }
+    }
+    out
 }
