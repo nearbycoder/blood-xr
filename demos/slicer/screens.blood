@@ -1,0 +1,696 @@
+/// What each screen says, where it hangs, and what pressing things on it does.
+namespace slicer
+
+/// Where the leaves of a screen go and how large they are there.
+@derive(Copy)
+priv struct Space {
+    flat: bool
+    /// Taller than wide.
+    slim: bool
+    touch: bool
+    /// Metres ahead.
+    far: f32
+    /// Height of the eyes.
+    eye: f32
+    /// Half of what can be seen, in metres that far ahead. Endless in a headset.
+    half: f32
+    high: f32
+}
+
+/// Seconds the song goes back when it goes on after a pause, so that nobody is thrown at the next shape.
+const REWIND: f32 = 0.8
+/// Seconds for each number of the count.
+const COUNT: f32 = 0.7
+/// Songs that show at once.
+const ROWS: u64 = 8
+const PITCH: f32 = 0.073
+/// Between the settings, and from the middle of their leaf to where they start and end.
+const ROW_PITCH: f32 = 0.125
+const EDGE: f32 = 0.405
+
+priv fn space(g: Game, f: bxr.input.Frame) -> Space {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let half = page_half(f)
+    let p = f.views[0].proj.y_axis.y
+    Space {
+        flat, slim: flat && half < 0.75, touch: flat && f.device == bxr.abi.DEVICE_PHONE
+        far: 1.6, eye: g.eye
+        half: if flat { half * PAGE_PLANE } else { 9.0 }, high: if flat && p > 0.01 { PAGE_PLANE / p } else { 9.0 }
+    }
+}
+
+/// How large something `w` by `h` can be. In a headset the smallest words have to be 0.7 degrees high.
+priv fn Space.fit(s: Space, w: f32, h: f32, most: f32) -> f32 {
+    if !s.flat { return 1.2 }
+    std.f32.min(std.f32.min(s.half * 2.0 * 0.94 / w, s.high * 2.0 * 0.94 / h), most)
+}
+
+/// A place `x` to the side and `y` above the eyes. In a headset it faces them.
+priv fn Space.put(s: Space, x: f32, y: f32) -> bxr.input.Pose {
+    let at = math.Vec3.new(x, s.eye + y, -s.far)
+    if s.flat { return bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY } }
+    let eye = math.Vec3.new(0.0, s.eye, 0.0)
+    // On an arc, so that a leaf at the side is no further away.
+    let turned = math.Quat.from_rotation_y(-x / s.far).mul_vec3(math.Vec3.new(0.0, 0.0, -s.far))
+    let there = math.Vec3.new(turned.x, s.eye + y, turned.z)
+    bxr.input.Pose { pos: there, rot: bxr.ui.facing(there, eye) }
+}
+
+const BIG: f32 = 0.034
+const BODY: f32 = 0.0225
+const SMALL: f32 = 0.0185
+
+priv fn words(size: f32, color: u32) -> bxr.ui.TextStyle { bxr.ui.TextStyle { size, color, align: .Center, anchor: .Middle } }
+
+/// Writes the screen again. Only when it is new, or when something on it changed.
+fn compose_screen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let s = space(g, f)
+    g.menu.start(g.home)
+    match g.stage {
+        .Menu => if g.resting { invite(mut g, mut w, s) } else { main_menu(mut g, mut w, s) }
+        .How => how_to(mut g, mut w, s)
+        .Settings => settings(mut g, mut w, s)
+        .Songs => songs(mut g, mut w, s)
+        .Playing => if s.flat { pause_corner(mut g, s) }
+        .Paused => pause_menu(mut g, mut w, s)
+        .Counting => {}
+        .Results => results(mut g, mut w, s)
+    }
+    g.menu.finish(mut w)
+}
+
+priv fn press(mut g: Game, mut w: bxr.World, s: str, size: f32, i: Item) {
+    g.menu.add(i)
+    let full = i.kind == .Primary || i.on
+    let _ = g.menu.say(mut w, s, i.x, i.y, words(size, if full { 0xfff1dc } else { BONE }))
+}
+
+/// Under the title while nobody has touched the page.
+priv fn invite(mut g: Game, mut w: bxr.World, s: Space) {
+    let _ = g.menu.leaf(Leaf { at: s.put(0.0, -0.62), w: 1.0, h: 0.1, bare: true })
+    let _ = g.menu.say(mut w, if s.touch { "Tap to begin" } else { "Click to begin" }, 0.0, 0.0, words(0.046, BONE))
+}
+
+priv fn main_menu(mut g: Game, mut w: bxr.World, s: Space) {
+    let k = s.fit(0.66, 0.98, if s.slim { 1.9 } else { 1.42 })
+    let _ = g.menu.leaf(Leaf { at: s.put(0.0, if s.flat { -0.43 } else { -0.36 }), w: 0.58, h: 0.50, scale: k })
+    press(mut g, mut w, "Play", BIG, Item { x: 0.0, y: 0.135, w: 0.19, h: 0.062, kind: .Primary, act: .Songs })
+    press(mut g, mut w, "Settings", 0.025, Item { x: 0.0, y: -0.02, w: 0.19, h: 0.047, kind: .Button, act: .Settings })
+    press(mut g, mut w, "How to play", 0.025, Item { x: 0.0, y: -0.15, w: 0.19, h: 0.047, kind: .Button, act: .How })
+}
+
+priv fn how_to(mut g: Game, mut w: bxr.World, s: Space) {
+    let k = s.fit(if s.slim { 0.92 } else { 1.8 }, if s.slim { 1.7 } else { 0.96 }, 1.6)
+    // The blades show how it is done beside it, or above it on a narrow page.
+    let at = if s.slim { s.put(0.0, -0.66) } else if s.flat { s.put(-s.half * 0.50, -0.06 * k) } else { s.put(-0.68, -0.16) }
+    let _ = g.menu.leaf(Leaf { at, w: 0.86, h: 0.80, scale: k })
+    let _ = g.menu.say(mut w, "How to play", 0.0, 0.335, words(BIG, BONE))
+    let both = if s.flat { "The mouse, or a finger, cuts both colours." } else { "Red is for your left blade, gold for your right." }
+    let stop = if s.touch { "The button in the corner pauses." } else if s.flat { "Escape or P pauses, and so does the button in the corner." } else {
+        "B or X pauses. With bare hands, hold an open palm to your face."
+    }
+    let lines = [
+        "Blood comes up the nave on the beat. Cut it when it reaches you.", "Swing along the bright line in it, right through the middle."
+        both, "Long swings score more, and cuts in a row multiply that.", stop
+    ]
+    for i in 0..5u64 {
+        let y = 0.212 - 0.098 * i.to_f32()
+        let _ = g.menu.say(mut w, lines[i], -0.365, y, bxr.ui.TextStyle { size: 0.0215, color: BONE, align: .Left, anchor: .Middle, wrap: 0.74, line_height: 1.7 })
+    }
+    press(mut g, mut w, "Back", BODY, Item { x: 0.0, y: -0.325, w: 0.12, h: 0.042, kind: .Button, act: .Back })
+}
+
+priv fn settings(mut g: Game, mut w: bxr.World, s: Space) {
+    // One more row here makes the leaf that much higher, and nothing else has to move by hand.
+    let names = ["Pace", "Words", "Calm light", "Volume"]
+    let notes = ["How much there is to cut", "Sung lines, as you play", "Less movement and flicker", ""]
+    let rows = names.len()
+    let h = 0.28 + ROW_PITCH * rows.to_f32()
+    let k = s.fit(0.98, h + 0.17, 1.5)
+    let _ = g.menu.leaf(Leaf { at: s.put(0.0, if s.flat { -0.06 * k } else { -0.10 }), w: 0.94, h, scale: k })
+    let top = h * 0.5
+    let _ = g.menu.say(mut w, "Settings", 0.0, top - 0.068, words(BIG, BONE))
+    let row = top - 0.190
+    for i in 0..rows {
+        let y = row - ROW_PITCH * i.to_f32()
+        let up: f32 = if notes[i].len() > 0 { 0.018 } else { 0.0 }
+        let left = bxr.ui.TextStyle { size: 0.025, color: BONE, align: .Left, anchor: .Middle }
+        let _ = g.menu.say(mut w, names[i], -EDGE, y + up, left)
+        if up > 0.0 { let _ = g.menu.say(mut w, notes[i], -EDGE, y - 0.024, bxr.ui.TextStyle { size: SMALL, color: DIM, ..left }) }
+    }
+    // Everything on the right ends at the same edge.
+    paces(mut g, mut w, EDGE - 0.244, row, 0.040, 0.058)
+    for i in 0..2u64 {
+        let on = i == 0
+        let x = EDGE - 0.196 + 0.133 * i.to_f32()
+        press(mut g, mut w, if on { "On" } else { "Off" }, BODY, Item { x, y: row - ROW_PITCH, w: 0.040, h: 0.040, kind: .Choice, act: .Words, arg: i, on: g.lyrics.on == on })
+        press(mut g, mut w, if on { "On" } else { "Off" }, BODY, Item { x, y: row - ROW_PITCH * 2.0, w: 0.040, h: 0.040, kind: .Choice, act: .Calm, arg: i, on: g.calm == on })
+    }
+    g.menu.add(Item { x: EDGE - 0.163, y: row - ROW_PITCH * 3.0, w: 0.163, h: 0.042, kind: .Slider, act: .Volume, arg: g.volume })
+    press(mut g, mut w, "Back", BODY, Item { x: 0.0, y: -top + 0.072, w: 0.12, h: 0.042, kind: .Button, act: .Back })
+}
+
+/// Three panes in a row round `x`, for how much there is to cut.
+priv fn paces(mut g: Game, mut w: bxr.World, x: f32, y: f32, h: f32, half: f32) {
+    let names = ["Gentle", "Usual", "Busy"]
+    let apart = (half + Item { x, y, w: half, h, kind: .Choice, act: .Pace }.end()) * 2.0 + 0.008
+    for i in 0..3u64 {
+        press(mut g, mut w, names[i], 0.0195, Item { x: x + apart * (i.to_f32() - 1.0), y, w: half, h, kind: .Choice, act: .Pace, arg: i, on: g.level.index() == i })
+    }
+}
+
+// ── Songs ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn songs(mut g: Game, mut w: bxr.World, s: Space) {
+    let (lw, lh, dw) = (0.84f32, 0.86f32, 0.62f32)
+    let dh: f32 = if s.slim { 0.62 } else { lh }
+    let k = if s.slim { s.fit(lw + 0.03, lh + dh + 0.30, 2.0) } else { s.fit(lw + dw + 0.09, lh + 0.15, if s.touch { 2.0 } else { 1.62 }) }
+    let mid: f32 = if s.flat { -0.05 * k } else { -0.10 }
+    let (list, about) = if s.slim {
+        (s.put(0.0, mid + (dh + 0.12) * 0.5 * k), s.put(0.0, mid - (lh + 0.12) * 0.5 * k))
+    } else {
+        (s.put(-(dw + 0.05) * 0.5 * k, mid), s.put((lw + 0.05) * 0.5 * k, mid))
+    }
+
+    // The list.
+    let _ = g.menu.leaf(Leaf { at: list, w: lw, h: lh, scale: k })
+    let tabs = ["Songs with words", "Instrumentals"]
+    for i in 0..2u64 {
+        let here = i == g.shelf
+        let x: f32 = if i == 0 { -0.195 } else { 0.215 }
+        let half: f32 = if i == 0 { 0.185 } else { 0.150 }
+        g.menu.add(Item { x, y: 0.375, w: half, h: 0.040, kind: .Tab, act: .Shelf, arg: i, on: here })
+        let _ = g.menu.say(mut w, tabs[i], x, 0.379, words(BODY, if here { BONE } else { DIM }))
+    }
+    let n = g.shelves[g.shelf].len()
+    for r in 0..ROWS {
+        let at = g.top + r
+        if at >= n { continue }
+        let id = g.shelves[g.shelf][at]
+        let mine = id == g.pick
+        let y = 0.318 - PITCH * (r.to_f32() + 0.5)
+        g.menu.add(Item { x: -0.038, y, w: 0.360, h: PITCH * 0.5, kind: .Row, act: .Pick, arg: id, on: mine })
+        let _ = g.menu.say(mut w, track(id).title, -0.375, y, bxr.ui.TextStyle { size: BODY, color: if mine { 0xfff1dc } else { BONE }, align: .Left, anchor: .Middle })
+    }
+    if n > ROWS {
+        g.menu.add(Item { x: 0.367, y: 0.281, w: 0.018, h: 0.037, kind: .Up, act: .Up })
+        g.menu.add(Item { x: 0.367, y: -0.229, w: 0.018, h: 0.037, kind: .Down, act: .Down })
+    }
+    press(mut g, mut w, "Back", BODY, Item { x: -0.275, y: -0.355, w: 0.085, h: 0.042, kind: .Button, act: .Back })
+    let from = g.top + 1
+    let to = std.num.min(g.top + ROWS, n)
+    let _ = g.menu.say(mut w, "$from to $to of $n", 0.385, -0.355, bxr.ui.TextStyle { size: SMALL, color: DIM, align: .Right, anchor: .Middle })
+
+    // The one that is chosen.
+    let t = g.track
+    let _ = g.menu.leaf(Leaf { at: about, w: dw, h: dh, scale: k })
+    let up = dh * 0.5
+    let left = bxr.ui.TextStyle { size: SMALL, color: DIM, align: .Left, anchor: .Middle }
+    let right = bxr.ui.TextStyle { size: BODY, color: BONE, align: .Right, anchor: .Middle }
+    let _ = g.menu.say(mut w, t.genre, -0.27, up - 0.052, left)
+    // The longest titles take two lines.
+    let _ = g.menu.say(mut w, t.title, -0.27, up - 0.092, bxr.ui.TextStyle { size: 0.032, color: BONE, align: .Left, anchor: .Top, wrap: 0.54, line_height: 1.65 })
+    let seconds = (t.beats.to_f32() * t.spb()).to_u32()
+    let (minutes, rest) = (seconds / 60, seconds % 60)
+    let best = g.best[g.pick * 3 + g.level.index()]
+    let facts = ["Tempo", "Length", "Difficulty", "Best"]
+    let values = [
+        "${std.f32.round(t.bpm).to_u32()}", if rest < 10 { "$minutes:0$rest" } else { "$minutes:$rest" }, "", if best > 0 { "$best" } else { "None yet" }
+    ]
+    for i in 0..4u64 {
+        let (x0, x1, y) = if s.slim {
+            let col = (i % 2).to_f32()
+            (-0.27 + 0.29 * col, -0.02 + 0.29 * col, up - 0.232 - 0.056 * (i / 2).to_f32())
+        } else { (-0.27f32, 0.27f32, up - 0.245 - 0.056 * i.to_f32()) }
+        let _ = g.menu.say(mut w, facts[i], x0, y, left)
+        if i == 2 { g.pips = math.Vec2.new(x1 - 0.004, y) } else { let _ = g.menu.say(mut w, values[i], x1, y, right) }
+    }
+    paces(mut g, mut w, 0.0, if s.slim { up - 0.385 } else { -0.105 }, 0.038, 0.060)
+    press(mut g, mut w, "Play", if s.slim { 0.034 } else { 0.042 }, Item {
+        x: 0.0, y: if s.slim { -up + 0.096 } else { -0.290 }, w: 0.205, h: if s.slim { 0.062 } else { 0.078 }, kind: .Primary, act: .Play
+    })
+}
+
+/// What on the songs moves: how hard each one is, where the list is, and the preview being heard.
+priv fn songs_alive(mut g: Game, mut w: bxr.World) {
+    let n = g.shelves[g.shelf].len()
+    for r in 0..ROWS {
+        let at = g.top + r
+        if at >= n { continue }
+        let y = 0.318 - PITCH * (r.to_f32() + 0.5)
+        let hard = track(g.shelves[g.shelf][at]).level.to_u64()
+        for j in 0..hard { g.menu.bead(mut w, 0, 0.300 - 0.0155 * (hard - 1 - j).to_f32(), y, 0.0048, true) }
+    }
+    if n > ROWS {
+        // How far down the list this is, between the two arrows.
+        let (high, low) = (0.232f32, -0.180f32)
+        let long = (high - low) * ROWS.to_f32() / n.to_f32()
+        let down = (high - low - long) * g.top.to_f32() / (n - ROWS).to_f32()
+        g.menu.bar(mut w, 0, 0.367, low, high - low, 0.0014, math.Vec3.new(0.8, 0.42, 0.17), 0.18)
+        g.menu.bar(mut w, 0, 0.367, high - down - long, long, 0.0065, math.Vec3.new(1.0, 0.10, 0.06), 0.75)
+    }
+    for j in 0..5u64 { g.menu.bead(mut w, 1, g.pips.x - 0.021 * (4 - j).to_f32(), g.pips.y, 0.0068, j < g.track.level.to_u64()) }
+    // A preview is playing while these move.
+    let up = g.menu.leaves[1].h * 0.5 - 0.060
+    for j in 0..5u64 {
+        let u = std.f32.sin(g.time * (5.0 + 1.7 * j.to_f32()) + j.to_f32()) * 0.5 + 0.5
+        let tall = if g.clock.locked && g.heard == g.pick { 0.004 + (0.010 + 0.012 * g.mood.kick) * u } else { 0.002 }
+        g.menu.bar(mut w, 1, 0.226 + 0.010 * j.to_f32(), up, tall, 0.0042, math.Vec3.new(1.0, 0.12, 0.07), 0.7)
+    }
+}
+
+/// Moves the list so that row `to` is at its top, or as near as there are songs for.
+priv fn scroll(mut g: Game, to: i64) {
+    let n = g.shelves[g.shelf].len().to_i64()
+    let most = std.num.max(n - ROWS.to_i64(), 0)
+    let top = std.num.min(std.num.max(to, 0), most).to_u64()
+    if top != g.top { g.menu.dirty = true }
+    g.top = top
+}
+
+/// Opens the shelf that the chosen song is on, with it in sight.
+fn show_pick(mut g: Game) {
+    for i in 0..2u64 {
+        for k in 0..g.shelves[i].len() {
+            if g.shelves[i][k] != g.pick { continue }
+            if g.shelf != i { g.top = 0 }
+            g.shelf = i
+            let at = k.to_i64()
+            if k < g.top { scroll(mut g, at) } else if k >= g.top + ROWS { scroll(mut g, at - ROWS.to_i64() + 1) }
+        }
+    }
+    g.menu.dirty = true
+}
+
+/// The song `by` places on in the same list, going round at the ends.
+fn song_after(g: Game, by: i64) -> u64 {
+    let list = if track(g.pick).sung() { 0u64 } else { 1 }
+    let n = g.shelves[list].len()
+    let at = g.shelves[list].find_index { i => i == g.pick } ?? 0
+    g.shelves[list][((at + n).to_i64() + by).to_u64() % n]
+}
+
+// ── In a song ──────────────────────────────────────────────────────────────────────────────────
+
+/// The only thing to press during a song, and only on a page: a headset has buttons and hands for it.
+priv fn pause_corner(mut g: Game, s: Space) {
+    let k: f32 = if s.slim { 1.5 } else { 1.0 }
+    let _ = g.menu.leaf(Leaf { at: s.put(-s.half + 0.105 * k, s.high - 0.095 * k), w: 0.2, h: 0.2, scale: k, bare: true })
+    g.menu.add(Item { x: 0.0, y: 0.0, w: 0.022, h: 0.052, kind: .Bars, act: .Pause })
+}
+
+priv fn pause_menu(mut g: Game, mut w: bxr.World, s: Space) {
+    let k = s.fit(0.76, 0.92, if s.slim { 1.9 } else { 1.5 })
+    let _ = g.menu.leaf(Leaf { at: s.put(0.0, if s.flat { -0.08 * k } else { -0.20 }), w: 0.66, h: 0.66, scale: k })
+    if g.asking != .Nothing {
+        let end = g.asking == .End
+        let _ = g.menu.say(mut w, if end { "End this song?" } else { "Start again?" }, 0.0, 0.235, words(0.030, BONE))
+        let _ = g.menu.say(mut w, "Your score so far will be lost.", 0.0, 0.170, words(SMALL, DIM))
+        // Whoever presses twice in the same place by mistake goes on playing.
+        press(mut g, mut w, if end { "End song" } else { "Restart" }, 0.025, Item { x: 0.0, y: 0.055, w: 0.21, h: 0.050, kind: .Button, act: .Sure })
+        press(mut g, mut w, "Go back", 0.025, Item { x: 0.0, y: -0.150, w: 0.21, h: 0.095, kind: .Primary, act: .No })
+        return
+    }
+    let _ = g.menu.say(mut w, "Paused", 0.0, 0.250, words(BIG, BONE))
+    let _ = g.menu.say(mut w, g.track.title, 0.0, 0.190, words(0.020, DIM))
+    press(mut g, mut w, "Resume", 0.030, Item { x: 0.0, y: 0.065, w: 0.21, h: 0.062, kind: .Primary, act: .Resume })
+    press(mut g, mut w, "Restart", 0.025, Item { x: 0.0, y: -0.085, w: 0.21, h: 0.048, kind: .Button, act: .Restart })
+    press(mut g, mut w, "End song", 0.025, Item { x: 0.0, y: -0.215, w: 0.21, h: 0.048, kind: .Button, act: .End })
+}
+
+priv fn results(mut g: Game, mut w: bxr.World, s: Space) {
+    let (lw, lh) = if s.slim { (0.80f32, 1.06f32) } else { (0.98f32, 0.80f32) }
+    let k = s.fit(lw + 0.04, lh + 0.18, if s.slim { 2.0 } else { 1.5 })
+    let _ = g.menu.leaf(Leaf { at: s.put(0.0, if s.flat { -0.08 } else { -0.10 }), w: lw, h: lh, scale: k })
+    let t = g.tally
+    let top = lh * 0.5
+    let pace = match g.level { .Gentle => "gentle", .Usual => "usual", .Busy => "busy" }
+    let _ = g.menu.say(mut w, g.track.title, 0.0, top - 0.060, words(0.030, BONE))
+    let _ = g.menu.say(mut w, "${g.track.genre}, $pace pace", 0.0, top - 0.110, words(SMALL, DIM))
+    // The grade in a ring, and what it was for beside it, or under it on a narrow page.
+    let ring = if s.slim { math.Vec2.new(0.0, top - 0.300) } else { math.Vec2.new(-0.275, 0.045) }
+    g.pips = ring
+    let _ = g.menu.say(mut w, grade(t.percent()), ring.x, ring.y, words(0.130, 0xfff1dc))
+    let (x0, x1) = if s.slim { (-0.29f32, 0.29f32) } else { (-0.03f32, 0.42f32) }
+    let y = if s.slim { top - 0.500 } else { 0.170 }
+    let left = bxr.ui.TextStyle { size: SMALL, color: DIM, align: .Left, anchor: .Middle }
+    let right = bxr.ui.TextStyle { size: BODY, color: BONE, align: .Right, anchor: .Middle }
+    let _ = g.menu.say(mut w, "Score", x0, y, left)
+    g.score_text = g.menu.said
+    let _ = g.menu.say(mut w, "${t.score}", x1, y, bxr.ui.TextStyle { size: 0.042, ..right })
+    let best = g.best[g.pick * 3 + g.level.index()]
+    let news = if g.better { "A new best" } else if g.fair { "Best $best" } else { "Not counted: the shapes were resized" }
+    let _ = g.menu.say(mut w, news, x1, y - 0.055, bxr.ui.TextStyle { size: 0.020, color: if g.better { 0xffb48c } else { DIM }, ..right })
+    let names = ["Accuracy", "Best streak", "Cut"]
+    let values = ["${t.percent()}%", "${t.longest}", "${t.cut} of ${t.cut + t.missed}"]
+    for i in 0..3u64 {
+        let at = y - 0.120 - 0.052 * i.to_f32()
+        let _ = g.menu.say(mut w, names[i], x0, at, left)
+        let _ = g.menu.say(mut w, values[i], x1, at, right)
+    }
+    let low = -top + 0.095
+    if s.slim {
+        press(mut g, mut w, "Again", 0.026, Item { x: 0.0, y: low + 0.118, w: 0.27, h: 0.050, kind: .Primary, act: .Again })
+        press(mut g, mut w, "Next song", BODY, Item { x: -0.165, y: low - 0.010, w: 0.112, h: 0.046, kind: .Button, act: .Next })
+        press(mut g, mut w, "Songs", BODY, Item { x: 0.165, y: low - 0.010, w: 0.112, h: 0.046, kind: .Button, act: .Songs })
+        return
+    }
+    press(mut g, mut w, "Again", 0.026, Item { x: -0.300, y: low, w: 0.100, h: 0.054, kind: .Primary, act: .Again })
+    press(mut g, mut w, "Next song", 0.0235, Item { x: 0.0, y: low, w: 0.100, h: 0.054, kind: .Button, act: .Next })
+    press(mut g, mut w, "Songs", 0.0235, Item { x: 0.300, y: low, w: 0.100, h: 0.054, kind: .Button, act: .Songs })
+}
+
+/// The ring round the grade fills as far as the cuts were good, and the score counts up.
+priv fn results_alive(mut g: Game, mut w: bxr.World) {
+    let u = bxr.anim.ease(.OutCubic, std.f32.clamp((g.menu.age - 0.15) / 0.9, 0.0, 1.0))
+    if g.score_text < g.menu.said { g.menu.texts[g.score_text].set_int(mut w, "", (g.tally.score.to_f32() * u + 0.5).to_i64()) }
+    let n: u64 = 40
+    let full = g.tally.percent().to_f32() / 100.0 * u * n.to_f32()
+    for i in 0..n {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
+        g.menu.bead(mut w, 0, g.pips.x + sin * 0.150, g.pips.y + cos * 0.150, 0.0062, i.to_f32() < full)
+    }
+}
+
+// ── Working them ───────────────────────────────────────────────────────────────────────────────
+
+/// Goes to another screen, if this one leads there. Everything that changes `Game.stage` once a game is
+/// running comes through here.
+fn go(mut g: Game, mut w: bxr.World, to: Stage) -> bool {
+    if !g.stage.leads(to) { return false }
+    g.stage = to
+    g.asking = .Nothing
+    g.idle = 0.0
+    g.menu.turn_over()
+    g.push = math.Vec2.ZERO
+    g.push_time = 0.0
+    for i in 0..2u64 {
+        g.blades[i].live = false
+        g.trails[i].clear()
+    }
+    true
+}
+
+/// Opens the pause menu, or closes it and counts down. This is the one place for both, whatever asked: a
+/// button, a hand, a headset taken off, or a menu that isn't this game's own.
+fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
+    if on {
+        let sounding = g.wait < 0.0 && g.clock.locked
+        let counting = g.stage == .Counting
+        if !go(mut g, mut w, .Paused) { return }
+        // A pause during the count is the same pause.
+        if !counting { g.sounding = sounding || g.wait >= 0.0 }
+        w.stop_music()
+        g.lyrics.clear(mut w)
+        g.wait = -1.0
+        g.late = false
+        g.away = 0.0
+        g.count_in = 0.0
+        w.sound(bxr.abi.SND_DROP, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.25 * g.loud(), 0.7)
+        return
+    }
+    if !go(mut g, mut w, .Counting) { return }
+    g.count_in = COUNT * 3.0
+    g.count_from = g.clock.beat
+}
+
+/// Counts, and draws everything a little way back up the nave meanwhile.
+priv fn count_down(mut g: Game, mut w: bxr.World, dt: f32) {
+    let was = std.f32.ceil(g.count_in / COUNT)
+    g.count_in -= dt
+    let now = std.f32.ceil(g.count_in / COUNT)
+    // After its last words there is no song left to go back into.
+    let ends = std.f32.min(g.stop, g.track.beats.to_f32() - 2.0)
+    let over = g.count_from >= ends
+    if !over {
+        let u = std.f32.clamp(1.0 - g.count_in / (COUNT * 3.0), 0.0, 1.0)
+        g.clock.beat = std.f32.max(g.count_from - REWIND / g.clock.spb * bxr.anim.ease(.InOutSine, u), std.f32.min(g.count_from, -g.track.run_up()))
+    }
+    if now != was && now > 0.0 { w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.5 * g.loud(), 0.8) }
+    if g.count_in > 0.0 || !go(mut g, mut w, .Playing) { return }
+    g.lyrics.seek(mut w, g.clock.beat)
+    if over { return }
+    g.deaf = 0.15
+    g.silent = 0.0
+    // Where there was no sound before the pause, nobody should have to wait for it now.
+    if g.sounding { g.wait = 0.0 } else { g.late = true }
+    w.song(g.track.file, g.track.bpm, g.track.offset, VOLUME * g.loud(), g.clock.beat)
+}
+
+/// Whether somebody asked for the pause menu: B on the right controller, X on the left, an open palm held
+/// to the face, Escape or P. Y on the left is for talking to an agent.
+priv fn asks_pause(g: Game, pressed: u32, buttons: u32) -> bool {
+    buttons != 0 || (pressed & (bxr.abi.KEY_ESCAPE | bxr.abi.KEY_P)) != 0 || g.palm > PALM
+}
+
+/// Seconds more that a palm has to be shown, after the tracker is sure of it.
+const PALM: f32 = 0.3
+
+priv fn rays_of(g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2]) -> [Ray; 2] {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let out = [Ray {}; 2]
+    for h in 0..2u64 {
+        let a = actors[h]
+        if !a.active || (flat && h == 0) { continue }
+        let (from, dir) = aim_of(g, f, a, flat)
+        out[h] = Ray {
+            live: true, from, dir: dir.normalize_or_zero(), down: a.select.down, held: a.select.held, up: a.select.up
+            page: flat, touch: flat && f.device == bxr.abi.DEVICE_PHONE
+        }
+    }
+    out
+}
+
+/// Looks after whatever is on screen: buttons, sticks, keys, and hands on what is written there.
+priv fn tend(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let pressed = f.desktop.keys & (g.keys ^ 0xffff_ffff)
+    g.keys = f.desktop.keys
+    if pressed != 0 { g.idle = 0.0 }
+    let buttons: u32 = 0
+    for h in 0..2u64 {
+        let now = if f.hands[h].kind == bxr.abi.HAND_CONTROLLER && !flat { f.hands[h].buttons } else { 0 }
+        let which = if h == 0 { bxr.abi.BTN_PRIMARY } else { bxr.abi.BTN_SECONDARY }
+        buttons = buttons | (now & (g.buttons[h] ^ 0xffff_ffff) & which)
+        g.buttons[h] = now
+    }
+    let shown = g.tracker.hands[0].source == .Hand && g.tracker.hands[0].menu.held || g.tracker.hands[1].source == .Hand && g.tracker.hands[1].menu.held
+    // Once for each time a palm is shown.
+    if !shown { g.palm = 0.0 } else if g.palm >= 0.0 { g.palm += dt }
+    let ready = g.menu.age >= g.stage.settles()
+
+    if g.stage == .Playing || g.stage == .Counting {
+        if asks_pause(g, pressed, buttons) {
+            g.palm = -1.0
+            set_paused(mut g, mut w, true)
+        }
+    } else if ready && (buttons != 0 || (pressed & (bxr.abi.KEY_ESCAPE | bxr.abi.KEY_P)) != 0) {
+        go_back(mut g, mut w)
+    } else if ready || g.resting {
+        steer(mut g, mut w, f, actors, pressed, dt)
+    }
+    // Nobody is on this page. It goes back to showing itself.
+    if flat && g.idle > 60.0 && !g.stage.in_song() && g.stage != .Menu {
+        let _ = go(mut g, mut w, .Songs)
+        let _ = go(mut g, mut w, .Menu)
+        g.idle = 60.0
+    }
+    let resting = flat && g.stage == .Menu && g.idle > 20.0
+    if resting != g.resting {
+        g.resting = resting
+        ground(mut g, mut w)
+        begin_demo(mut g)
+        g.menu.turn_over()
+    }
+
+    let rays = rays_of(g, f, actors)
+    let songs = g.stage == .Songs
+    let cues = bxr.interact.Cues { gain: g.loud(), haptic: !flat, sound: g.stage != .Playing }
+    // A page can change its shape, and somebody in a headset can sit down.
+    let shape = (page_half(f) * 1000.0).to_u32() + f.device * 100_000
+    if shape != g.shape || (g.eye - g.menu_eye).abs() > 0.12 { g.menu.dirty = true }
+    if g.menu.dirty {
+        g.shape = shape
+        g.menu_eye = g.eye
+        compose_screen(mut g, mut w, f)
+    }
+    let (act, arg) = g.menu.step(mut w, rays, g.menu.age >= g.stage.settles(), cues, dt)
+    if songs && g.menu.pulled.abs() >= 1.0 {
+        let by = g.menu.pulled.to_i64()
+        g.menu.pulled -= by.to_f32()
+        // The list follows the hand.
+        scroll(mut g, g.top.to_i64() + by)
+    }
+    if act != .Nothing {
+        g.idle = 0.0
+        do_act(mut g, mut w, f, act, arg)
+    }
+    if g.menu.dirty { compose_screen(mut g, mut w, f) }
+
+    g.menu.begin()
+    g.menu.draw(mut g.kit, mut w, g.time, g.mood.kick, dt)
+    match g.stage {
+        .Songs => songs_alive(mut g, mut w)
+        .Results => results_alive(mut g, mut w)
+        .Settings => g.menu.divide(mut w, 0, g.menu.leaves[0].h * 0.5 - 0.115, EDGE)
+        .How => g.menu.divide(mut w, 0, 0.285, 0.365)
+        _ => {}
+    }
+    if g.stage != .Playing && g.stage != .Counting { g.menu.draw_rays(mut w, rays, g.paint) }
+    g.menu.end(mut w)
+}
+
+/// Escape, B and X go back one screen.
+priv fn go_back(mut g: Game, mut w: bxr.World) {
+    if g.stage == .Paused {
+        if g.asking != .Nothing { ask(mut g, .Nothing) } else { set_paused(mut g, mut w, false) }
+        return
+    }
+    if g.stage == .Results { to_songs(mut g, mut w) } else { let _ = go(mut g, mut w, .Menu) }
+}
+
+priv fn ask(mut g: Game, what: Act) {
+    g.menu.turn_over()
+    g.asking = what
+}
+
+fn to_songs(mut g: Game, mut w: bxr.World) {
+    if !go(mut g, mut w, .Songs) { return }
+    ground(mut g, mut w)
+    g.lyrics.clear(mut w)
+    show_pick(mut g)
+    if g.heard != g.pick { g.preview_in = 0.25 }
+}
+
+/// Sticks, the wheel and the keys.
+priv fn steer(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], pressed: u32, dt: f32) {
+    if g.stage == .Songs && f.desktop.wheel != 0.0 && f.mode == bxr.abi.MODE_FLAT {
+        g.wheel -= f.desktop.wheel
+        let by = g.wheel.to_i64()
+        g.wheel -= by.to_f32()
+        scroll(mut g, g.top.to_i64() + by)
+        g.idle = 0.0
+    }
+    // Keys and sticks are pushed one way at a time, and repeat while they are held.
+    let keys = math.Vec2.new(f.desktop.move_x, -f.desktop.move_z)
+    let stick = if actors[0].stick.length() > actors[1].stick.length() { actors[0].stick } else { actors[1].stick }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let way = if flat { keys } else { stick }
+    let push = if way.x.abs() > 0.6 && way.x.abs() > way.y.abs() {
+        math.Vec2.new(std.f32.signum(way.x), 0.0)
+    } else if way.y.abs() > 0.6 { math.Vec2.new(0.0, std.f32.signum(way.y)) } else { math.Vec2.ZERO }
+    let again = false
+    if push == math.Vec2.ZERO || push != g.push { g.push_time = 0.0 } else {
+        g.push_time += dt
+        if g.push_time > 0.38 {
+            g.push_time -= 0.085
+            again = true
+        }
+    }
+    let fresh = push != g.push && push != math.Vec2.ZERO
+    g.push = push
+    if fresh || again {
+        g.idle = 0.0
+        if g.stage == .Songs {
+            if push.y != 0.0 {
+                let on: i64 = if push.y < 0.0 { 1 } else { -1 }
+                // A stick moves the list under the hand that points at it. Keys choose.
+                if flat { choose_song(mut g, mut w, song_after(g, on)) } else { scroll(mut g, g.top.to_i64() + on) }
+                if flat { show_pick(mut g) }
+            } else if fresh { open_shelf(mut g, if push.x > 0.0 { 1 } else { 0 }) }
+        } else {
+            let slider = g.menu.focus < g.menu.items.len() && g.menu.items[g.menu.focus].kind == .Slider
+            if slider && push.x != 0.0 {
+                let now = g.volume.to_i64() + if push.x > 0.0 { 1 } else { -1 }
+                set_volume(mut g, mut w, std.num.min(std.num.max(now, 0), 10).to_u64())
+            } else if fresh { g.menu.nudge(push.x, push.y) }
+        }
+    }
+    if (pressed & (bxr.abi.KEY_ENTER | bxr.abi.KEY_SPACE)) != 0 {
+        let at = if g.menu.focus < g.menu.items.len() { g.menu.focus } else { g.menu.first() }
+        if at >= g.menu.items.len() { return }
+        let i = g.menu.items[at]
+        if i.kind == .Slider { return }
+        w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.4 * g.loud(), 1.0)
+        do_act(mut g, mut w, f, i.act, i.arg)
+    }
+}
+
+/// Another list. The song that is chosen stays chosen.
+priv fn open_shelf(mut g: Game, i: u64) {
+    if g.shelf == i { return }
+    g.shelf = i
+    g.top = 0
+    g.menu.dirty = true
+}
+
+/// Does what was pressed. Everything here is a step that `Stage.leads` allows, or changes nothing.
+priv fn do_act(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act, arg: u64) {
+    match act {
+        .Songs => to_songs(mut g, mut w)
+        .Settings => { let _ = go(mut g, mut w, .Settings) }
+        .How => if go(mut g, mut w, .How) { begin_demo(mut g) }
+        .Back => go_back(mut g, mut w)
+        .Pick => if g.stage == .Songs { choose_song(mut g, mut w, arg) }
+        .Shelf => open_shelf(mut g, arg)
+        .Up => scroll(mut g, g.top.to_i64() - ROWS.to_i64() + 1)
+        .Down => scroll(mut g, g.top.to_i64() + ROWS.to_i64() - 1)
+        .Pace => set_level(mut g, mut w, match arg { 0 => .Gentle, 1 => .Usual, _ => .Busy })
+        .Words => set_words(mut g, mut w, arg == 0)
+        .Calm => set_calm(mut g, mut w, arg == 0)
+        .Volume => set_volume(mut g, mut w, arg)
+        .Play | .Again => play(mut g, mut w, f)
+        .Next => if g.stage == .Results {
+            choose_song(mut g, mut w, song_after(g, 1))
+            play(mut g, mut w, f)
+        }
+        .Pause => set_paused(mut g, mut w, true)
+        .Resume => set_paused(mut g, mut w, false)
+        .Restart | .End => ask(mut g, act)
+        .No => ask(mut g, .Nothing)
+        .Sure => {
+            if g.asking == .Restart { play(mut g, mut w, f) } else if g.asking == .End { to_songs(mut g, mut w) }
+        }
+        .Nothing => {}
+    }
+}
+
+// ── Settings ───────────────────────────────────────────────────────────────────────────────────
+
+fn set_level(mut g: Game, mut w: bxr.World, to: Level) {
+    g.level = to
+    let n = to.index() + 1
+    w.save("pace", "$n")
+    g.menu.dirty = true
+}
+
+fn set_words(mut g: Game, mut w: bxr.World, on: bool) {
+    if !on { g.lyrics.clear(mut w) } else if g.stage == .Playing { g.lyrics.seek(mut w, g.clock.beat) }
+    g.lyrics.on = on
+    w.save("no-words", if on { "0" } else { "1" })
+    g.menu.dirty = true
+}
+
+fn set_calm(mut g: Game, mut w: bxr.World, on: bool) {
+    g.calm = on
+    w.save("calm", if on { "1" } else { "0" })
+    g.menu.dirty = true
+}
+
+/// How loud everything is, in tenths.
+fn set_volume(mut g: Game, mut w: bxr.World, to: u64) {
+    if g.volume == to { return }
+    g.volume = to
+    // Nothing saved reads as 0, so this is one more than it says.
+    let n = to + 1
+    w.save("volume", "$n")
+    w.music_volume((if g.stage.in_song() { VOLUME } else { QUIETER }) * g.loud())
+    w.sound(bxr.abi.SND_CLICK, at_home(g, math.Vec3.new(0.0, g.eye, -1.5)), 0.35 * g.loud(), 0.9 + 0.04 * to.to_f32())
+    g.menu.dirty = true
+}
+
+/// What every sound is multiplied by. Halving the setting sounds like half as loud, which takes a square.
+pub fn Game.loud(g: Game) -> f32 {
+    let u = g.volume.to_f32() / LOUD.to_f32()
+    u * u
+}

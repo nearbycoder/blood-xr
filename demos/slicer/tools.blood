@@ -3,8 +3,8 @@ namespace slicer
 
 pub const TOOLS: str = r#"[{
     "name": "round",
-    "description": "Start a round, stop it and go back to the title, or ask how it is going. A round is one song, about two minutes, and its first shape lands a few seconds after the start.",
-    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "stop", "score"]}}, "required": ["action"]}
+    "description": "Start a round, pause it, go on with it, end it and go back to the songs, or ask how it is going. A round is one song, about two minutes, and its first shape lands a few seconds after the start.",
+    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "pause", "resume", "stop", "score"]}}, "required": ["action"]}
 }, {
     "name": "song",
     "description": "Choose the song for the next round by its title, or list the songs there are by leaving the title out.",
@@ -21,11 +21,15 @@ pub const TOOLS: str = r#"[{
     "name": "shape_size",
     "description": "Make the shapes bigger, which is easier, or smaller. 1 is the usual size; from 0.6 to 1.8.",
     "params": {"type": "object", "properties": {"size": {"type": "number"}}, "required": ["size"]}
+}, {
+    "name": "screen",
+    "description": "Which screen is showing, whether it takes presses yet, and what can be pressed on it, with its place in the world in metres. Only a person can press.",
+    "params": {"type": "object", "properties": {}}
 }]"#
 
 /// Asked for by an agent, and done in the next frame, which knows where the player is.
 @derive(Copy, Eq)
-pub enum Wish { Nothing, Start, Stop }
+pub enum Wish { Nothing, Start, Pause, Resume, Stop }
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     match name {
@@ -37,10 +41,20 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
             }
             if action == "stop" {
                 g.wish = .Stop
-                return "Back at the title."
+                return "Back at the songs."
+            }
+            if action == "pause" {
+                if g.stage != .Playing { return "Nobody is playing." }
+                g.wish = .Pause
+                return "Paused."
+            }
+            if action == "resume" {
+                if g.stage != .Paused { return "It isn't paused." }
+                g.wish = .Resume
+                return "It goes on after a count of three."
             }
             if action == "score" { return g.describe() }
-            "\"action\" is \"start\", \"stop\" or \"score\"."
+            "\"action\" is \"start\", \"pause\", \"resume\", \"stop\" or \"score\"."
         }
         "level" => {
             let level = bxr.live.text_arg(args, "level") ?? ""
@@ -51,7 +65,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                 _ => return "\"level\" is \"gentle\", \"usual\" or \"busy\"."
             }
             // Changing it on the way would make two different rounds of one.
-            if g.stage == .Playing {
+            if g.stage.in_song() {
                 g.fair = g.fair && now == g.level
                 g.setup.level = now
                 rewrite(mut g, mut w)
@@ -63,9 +77,9 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
             let title = bxr.live.text_arg(args, "title") ?? ""
             for i in 0..count() {
                 if track(i).title != title { continue }
-                if g.stage == .Playing { return "A round is being played. Stop it first." }
+                if g.stage.in_song() { return "A round is being played. Stop it first." }
                 choose_song(mut g, mut w, i)
-                g.preview_in = 0.1
+                show_pick(mut g)
                 return "The next round is $title."
             }
             let all = "\"title\" is one of:"
@@ -85,9 +99,10 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         "shape_size" => {
             let size = bxr.live.number_arg(args, "size") ?? return "\"size\" is a number; it is ${g.size} now."
             g.size = std.f32.clamp(size, 0.6, 1.8)
-            if g.stage == .Playing { g.fair = g.fair && g.size == 1.0 }
+            if g.stage.in_song() { g.fair = g.fair && g.size == 1.0 }
             "Shapes are ${g.size} times their usual size."
         }
+        "screen" => g.on_screen()
         "@save" => g.pack()
         "@load" => {
             unpack(mut g, mut w, args)
@@ -97,13 +112,28 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     }
 }
 
+priv fn Game.on_screen(g: Game) -> str {
+    let all = "{\"screen\":\"${g.stage.name()}\",\"ready\":${bit(g.menu.age >= g.stage.settles())},\"items\":["
+    for i in 0..g.menu.items.len() {
+        let it = g.menu.items[i]
+        let p = g.home.point(g.menu.place_of(it.act, it.arg) ?? math.Vec3.ZERO)
+        if i > 0 { all.push(",") }
+        all.push("{\"act\":\"${it.act.name()}\",\"arg\":${it.arg},\"at\":[${p.x},${p.y},${p.z}]}")
+    }
+    all.push("]}")
+    all
+}
+
 priv fn Game.describe(g: Game) -> str {
     let t = g.tally
     let best = "The song is ${g.track.title}; the best at this pace is ${g.best[g.pick * 3 + g.level.index()]}."
     match g.stage {
-        .Title => "Nobody is playing. $best"
-        .Playing => "Playing, beat ${std.f32.max(g.clock.beat, 0.0).to_u32()} of ${g.track.beats}: score ${t.score}, cut ${t.cut}, missed ${t.missed}, ${t.combo} in a row. $best"
-        .Over => "The round is over: score ${t.score}, cut ${t.cut}, missed ${t.missed}, cleanness ${t.percent()} out of 100. $best"
+        .Playing | .Paused | .Counting => {
+            let how = if g.stage == .Playing { "Playing" } else { "Paused" }
+            "$how, beat ${std.f32.max(g.clock.beat, 0.0).to_u32()} of ${g.track.beats}: score ${t.score}, cut ${t.cut}, missed ${t.missed}, ${t.combo} in a row. $best"
+        }
+        .Results => "The round is over: score ${t.score}, cut ${t.cut}, missed ${t.missed}, accuracy ${t.percent()} out of 100, grade ${grade(t.percent())}. $best"
+        _ => "Nobody is playing. $best"
     }
 }
 
@@ -111,11 +141,13 @@ priv fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
 
 priv fn Game.pack(g: Game) -> str {
     let t = g.tally
-    let stage: u32 = match g.stage { .Title => 0, .Playing => 1, .Over => 2 }
+    // A count starts again from the pause it came from.
+    let stage = if g.stage == .Counting { Stage.Paused.index() } else { g.stage.index() }
+    let beat = if g.stage == .Counting { g.count_from } else { g.clock.beat }
     let level: u32 = match g.level { .Gentle => 0, .Usual => 1, .Busy => 2 }
     let p = g.home.pos
     let who = "\"mode\":${g.mode},\"blend\":${g.blend},\"eye\":${g.eye},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"turn\":${bxr.input.heading(g.home)}"
-    let when = "\"stage\":$stage,\"beat\":${g.clock.beat},\"loose\":${bit(g.clock.loose)},\"wait\":${g.wait},\"song\":${g.pick},\"rounds\":${g.rounds},\"grace\":${g.mood.grace},\"idle\":${g.idle}"
+    let when = "\"stage\":$stage,\"beat\":$beat,\"loose\":${bit(g.clock.loose)},\"wait\":${g.wait},\"song\":${g.pick},\"rounds\":${g.rounds},\"grace\":${g.mood.grace},\"idle\":${g.idle},\"rests\":${bit(g.resting)},\"sounds\":${bit(g.sounding)},\"better\":${bit(g.better)},\"halt\":${g.halt}"
     let how = "\"one\":${bit(g.one)},\"hand\":${g.setup.hand},\"level\":$level,\"size\":${g.size},\"fair\":${bit(g.fair)}"
     let score = "\"score\":${t.score},\"cut\":${t.cut},\"missed\":${t.missed},\"combo\":${t.combo},\"longest\":${t.longest},\"raw\":${t.raw}"
     "{$who,$when,$how,$score}"
@@ -156,19 +188,23 @@ priv fn unpack(mut g: Game, mut w: bxr.World, s: str) {
     g.wait = real(s, "wait", -1.0)
     // Sound goes on through a rebuild, so nothing has to be asked for again.
     g.heard = g.pick
-    g.stage = match whole(s, "stage") { 1 => .Playing, 2 => .Over, _ => .Title }
-    g.setup = if g.stage == .Title {
+    g.stage = stage_at(whole(s, "stage").to_u64())
+    g.resting = whole(s, "rests") == 1
+    g.sounding = whole(s, "sounds") == 1
+    g.better = whole(s, "better") == 1
+    g.halt = real(s, "halt", 0.0)
+    g.menu.turn_over()
+    show_pick(mut g)
+    g.setup = if !g.stage.in_song() {
         Setup { idle: true, seed: 7, from: g.clock.beat }
     } else {
-        Setup { seed: g.pick + 1, one: g.one, hand: whole(s, "hand") % 2, level: g.level }
+        Setup { seed: g.pick + 1, one: g.one, hand: whole(s, "hand") % 2, level: g.level, stop: g.stop }
     }
     compose_round(g.track, g.setup, mut g.notes)
     g.next = 0
     ground(mut g, mut w)
     dress(mut g, mut w)
     place_words(mut g, mut w)
-    if g.stage == .Over { write_result(mut g, mut w, false) }
-    offer(mut g, g.stage != .Playing)
     g.lyrics.seek(mut w, g.clock.beat)
 }
 
