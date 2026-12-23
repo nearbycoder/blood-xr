@@ -1,0 +1,120 @@
+/// Turns a shape from `organs.blood` into a mesh by surface nets: one vertex in every cell of a grid that
+/// the surface passes through, and a square across every grid edge it crosses. The result is closed,
+/// which the cut needs: whatever is behind a plane has to end in a back.
+namespace viscera
+
+const NO_VERTEX: u32 = 0xffff_ffff
+/// Half the side of the grid.
+const REACH: f32 = 1.12
+/// Cells along each side of a block that is skipped when nothing is near its middle.
+const BLOCK: u64 = 4
+
+priv fn slope(kind: u32, p: math.Vec3, h: f32) -> math.Vec3 {
+    let x = field(kind, p.add(v3(h, 0.0, 0.0))).0 - field(kind, p.sub(v3(h, 0.0, 0.0))).0
+    let y = field(kind, p.add(v3(0.0, h, 0.0))).0 - field(kind, p.sub(v3(0.0, h, 0.0))).0
+    let z = field(kind, p.add(v3(0.0, 0.0, h))).0 - field(kind, p.sub(v3(0.0, 0.0, h))).0
+    v3(x, y, z).scale(0.5 / h)
+}
+
+/// Meshes a kind with `cells` along each side. A vertex's u is which colour it has, 0 to 1, and its v is
+/// how open to the light it is.
+pub fn net(kind: u32, cells: u64) -> bxr.geo.Mesh {
+    let n = cells + 1
+    let cell = REACH * 2.0 / cells.to_f32()
+    let d: Vec<f32> = Vec.filled(n * n * n, 1.0)
+    let blocks = (n + BLOCK - 1) / BLOCK
+    let half = BLOCK.to_f32() * 0.5
+    let far = half * cell * 1.7321 * 1.5 + cell
+    for b in 0..blocks * blocks * blocks {
+        let bi = b % blocks * BLOCK
+        let bj = b / blocks % blocks * BLOCK
+        let bk = b / (blocks * blocks) * BLOCK
+        let mid = v3((bi.to_f32() + half) * cell - REACH, (bj.to_f32() + half) * cell - REACH, (bk.to_f32() + half) * cell - REACH)
+        let near = field(kind, mid).0
+        let close = near.abs() < far
+        for k in bk..std.num.min(bk + BLOCK, n) {
+            for j in bj..std.num.min(bj + BLOCK, n) {
+                for i in bi..std.num.min(bi + BLOCK, n) {
+                    d[(k * n + j) * n + i] = if close {
+                        field(kind, v3(i.to_f32() * cell - REACH, j.to_f32() * cell - REACH, k.to_f32() * cell - REACH)).0
+                    } else {
+                        near
+                    }
+                }
+            }
+        }
+    }
+
+    let m = bxr.geo.Mesh.new()
+    let at: Vec<u32> = Vec.filled(cells * cells * cells, NO_VERTEX)
+    for k in 0..cells {
+        for j in 0..cells {
+            for i in 0..cells {
+                let solid: u32 = 0
+                let c: [f32; 8] = [0.0; 8]
+                for q in 0..8u64 {
+                    c[q] = d[((k + (q >> 2)) * n + j + ((q >> 1) & 1)) * n + i + (q & 1)]
+                    if c[q] < 0.0 { solid += 1 }
+                }
+                if solid == 0 || solid == 8 { continue }
+                let sum = math.Vec3.ZERO
+                let count: f32 = 0.0
+                for e in 0..3u64 {
+                    let step = 1u64 << e
+                    for q in 0..8u64 {
+                        if (q & step) != 0 { continue }
+                        let a = c[q]
+                        let z = c[q | step]
+                        if (a < 0.0) == (z < 0.0) { continue }
+                        let t = a / (a - z)
+                        let from = v3((q & 1).to_f32(), ((q >> 1) & 1).to_f32(), (q >> 2).to_f32())
+                        sum = sum.add(from).add(if e == 0 { v3(t, 0.0, 0.0) } else if e == 1 { v3(0.0, t, 0.0) } else { v3(0.0, 0.0, t) })
+                        count += 1.0
+                    }
+                }
+                let p = v3(i.to_f32(), j.to_f32(), k.to_f32()).add(sum.scale(1.0 / count)).scale(cell).sub(math.Vec3.splat(REACH))
+                let g = slope(kind, p, cell * 0.35)
+                let out = g.normalize_or_zero()
+                // Onto the surface, but never out of its own cell.
+                let by = std.f32.clamp(field(kind, p).0 / larger(g.length(), 0.3), cell * -0.4, cell * 0.4)
+                p = p.sub(out.scale(by))
+                let open = unit(0.35 + 0.65 * field(kind, p.add(out.scale(0.13))).0 / 0.11)
+                at[(k * cells + j) * cells + i] = m.vertex(p, out, field(kind, p).1, open)
+            }
+        }
+    }
+
+    // A square across every grid edge the surface crosses, between the four cells round it.
+    for k in 0..cells {
+        for j in 0..cells {
+            for i in 0..cells {
+                let o = (k * n + j) * n + i
+                let here = (k * cells + j) * cells + i
+                let inside = d[o] < 0.0
+                if j > 0 && k > 0 && (d[o + 1] < 0.0) != inside {
+                    square(mut m, at[here], at[here - cells], at[here - cells - cells * cells], at[here - cells * cells], inside)
+                }
+                if i > 0 && k > 0 && (d[o + n] < 0.0) != inside {
+                    square(mut m, at[here], at[here - cells * cells], at[here - cells * cells - 1], at[here - 1], inside)
+                }
+                if i > 0 && j > 0 && (d[o + n * n] < 0.0) != inside {
+                    square(mut m, at[here], at[here - 1], at[here - 1 - cells], at[here - cells], inside)
+                }
+            }
+        }
+    }
+    m
+}
+
+priv fn square(mut m: bxr.geo.Mesh, a: u32, b: u32, c: u32, d: u32, inside: bool) {
+    if a == NO_VERTEX || b == NO_VERTEX || c == NO_VERTEX || d == NO_VERTEX { return }
+    let (p, r) = if inside { (b, d) } else { (d, b) }
+    // The shorter diagonal folds less.
+    if m.position(a.to_u64()).distance_sq(m.position(c.to_u64())) <= m.position(b.to_u64()).distance_sq(m.position(d.to_u64())) {
+        m.triangle(a, p, c)
+        m.triangle(a, c, r)
+    } else {
+        m.triangle(a, p, r)
+        m.triangle(p, c, r)
+    }
+}

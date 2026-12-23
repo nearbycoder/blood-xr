@@ -1,0 +1,166 @@
+/// What an agent may ask of the game, and what is carried into rebuilt code. See `bxr.live`.
+namespace viscera
+
+pub const TOOLS: str = r#"[{
+    "name": "round",
+    "description": "Start a round, pause it, go on, end it, or ask how it is going. A round is classic (three misses and it is over), timed (90 seconds) or calm (no end).",
+    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "pause", "resume", "end", "score"]}, "mode": {"type": "string", "enum": ["classic", "timed", "calm"]}}, "required": ["action"]}
+}, {
+    "name": "blood",
+    "description": "Set how much blood there is: light, full or flood. It is remembered.",
+    "params": {"type": "object", "properties": {"amount": {"type": "string", "enum": ["light", "full", "flood"]}}, "required": ["amount"]}
+}, {
+    "name": "throw",
+    "description": "Throw something up in front of the player now, during a round or in the menus.",
+    "params": {"type": "object", "properties": {"what": {"type": "string", "enum": ["heart", "brain", "lungs", "liver", "kidney", "stomach", "eyeball", "gut", "bone", "gallstone", "blood bag", "acid vial", "spiked mine", "beating heart"]}, "count": {"type": "number", "description": "How many, 1 to 6."}}, "required": ["what"]}
+}, {
+    "name": "fountain",
+    "description": "Send up the well, as a big combo does.",
+    "params": {"type": "object", "properties": {}}
+}, {
+    "name": "wash",
+    "description": "Wash the blood off the floor and the walls.",
+    "params": {"type": "object", "properties": {}}
+}, {
+    "name": "setting",
+    "description": "Switch the calm light without flashes, the sounds or the music on or off. It is remembered.",
+    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["calm light", "sounds", "music"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
+}]"#
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    match name {
+        "round" => {
+            let action = bxr.live.text_arg(args, "action") ?? ""
+            match action {
+                "start" => {
+                    let mode: Mode = match bxr.live.text_arg(args, "mode") ?? "classic" {
+                        "timed" => .Timed
+                        "calm" => .Calm
+                        _ => .Classic
+                    }
+                    g.wish = .Some(mode)
+                    "A ${mode.name()} round starts now."
+                }
+                "pause" => {
+                    if g.stage != .Playing { return "Nobody is playing." }
+                    set_paused(mut g, mut w, true)
+                    "Paused."
+                }
+                "resume" => {
+                    if g.stage != .Playing || !g.paused { return "Nothing is paused." }
+                    set_paused(mut g, mut w, false)
+                    "It goes on after a count of three."
+                }
+                "end" => {
+                    if g.stage != .Playing { return "Nobody is playing." }
+                    finish(mut g, mut w)
+                    "The round is over. ${g.describe()}"
+                }
+                "score" => g.describe()
+                _ => "\"action\" is \"start\", \"pause\", \"resume\", \"end\" or \"score\"."
+            }
+        }
+        "blood" => {
+            let amount = bxr.live.text_arg(args, "amount") ?? ""
+            let n: u32 = match amount { "light" => 0, "full" => 1, "flood" => 2, _ => return "\"amount\" is \"light\", \"full\" or \"flood\"." }
+            g.set.blood = n
+            keep_settings(mut g, mut w)
+            "The amount of blood is $amount now."
+        }
+        "throw" => {
+            let what = bxr.live.text_arg(args, "what") ?? ""
+            let .Some(kind) = kind_named(what) else { return "There is no \"$what\" to throw." }
+            let n = std.f32.clamp(bxr.live.number_arg(args, "count") ?? 1.0, 1.0, 6.0).to_u64()
+            for i in 0..n {
+                let at = if n == 1 { 0.0f32 } else { i.to_f32() / (n - 1).to_f32() * 1.4 - 0.7 }
+                launch(mut g, mut w, Throw { kind, from: at * 0.6, to: at, high: 0.8 }, g.stage != .Playing)
+            }
+            "Thrown: $n of $what."
+        }
+        "fountain" => {
+            g.gore.fountain(1.8)
+            "Up it goes."
+        }
+        "wash" => {
+            g.gore.wash()
+            "Clean."
+        }
+        "setting" => {
+            let on = (bxr.live.text_arg(args, "to") ?? "on") == "on"
+            match bxr.live.text_arg(args, "name") ?? "" {
+                "calm light" => { g.set.calm = on }
+                "sounds" => { g.set.sounds = on }
+                "music" => { g.set.music = on }
+                _ => return "\"name\" is \"calm light\", \"sounds\" or \"music\"."
+            }
+            keep_settings(mut g, mut w)
+            "Done."
+        }
+        "@save" => g.pack()
+        "@load" => {
+            unpack(mut g, mut w, args)
+            "loaded"
+        }
+        _ => ""
+    }
+}
+
+priv fn Game.describe(g: Game) -> str {
+    let r = g.round
+    let best = "Best scores: classic ${g.best[0]}, timed ${g.best[1]}, calm ${g.best[2]}."
+    if g.stage == .Menu { return "Nobody is playing. $best" }
+    let how = match r.mode {
+        .Classic => "${LIVES - std.num.min(r.lost, LIVES)} lives left"
+        .Timed => "${r.left.to_u32()} seconds left"
+        .Calm => "no end"
+    }
+    let state = if g.stage == .Over { "The round is over" } else if g.paused { "Paused" } else { "Playing" }
+    "$state (${r.mode.name()}, $how): score ${r.score}, cut ${r.cut}, missed ${r.missed}, most in one swing ${r.longest}. $best"
+}
+
+priv fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// Enough to go on after the code was rebuilt: the round starts again where its numbers were, with an empty air.
+priv fn Game.pack(g: Game) -> str {
+    let r = g.round
+    let stage: u32 = match g.stage { .Menu => 0, .Playing => 1, .Over => 2 }
+    let p = g.home.pos
+    let who = "\"mode\":${g.mode},\"blend\":${g.blend},\"eye\":${g.eye},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"turn\":${bxr.input.heading(g.home)}"
+    let what = "\"stage\":$stage,\"game\":${r.mode.index()},\"paused\":${bit(g.paused)},\"score\":${r.score},\"lost\":${r.lost},\"left\":${r.left},\"time\":${r.time},\"cut\":${r.cut},\"missed\":${r.missed},\"critical\":${r.critical},\"longest\":${r.longest}"
+    "{$who,$what,\"level\":${g.gore.level}}"
+}
+
+priv fn number(args: str, key: str) -> f32 { bxr.live.number_arg(args, key) ?? 0.0 }
+priv fn whole(args: str, key: str) -> u32 { larger(number(args, key), 0.0).to_u32() }
+
+priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
+    g.mode = whole(args, "mode")
+    g.blend = whole(args, "blend")
+    g.eye = number(args, "eye")
+    g.home = bxr.input.Pose { pos: v3(number(args, "x"), number(args, "y"), number(args, "z")), rot: math.Quat.from_rotation_y(number(args, "turn")) }
+    g.placed = true
+    recall(mut g, mut w)
+    dress(mut g, mut w)
+    settle_place(mut g, mut w)
+    let stage = whole(args, "stage")
+    if stage == 1 {
+        let r = Round.new(MODES[std.num.min(whole(args, "game").to_u64(), 2)], g.rounds + 1)
+        r.score = whole(args, "score")
+        r.lost = std.num.min(whole(args, "lost"), LIVES - 1)
+        r.left = number(args, "left")
+        r.time = number(args, "time")
+        r.cut = whole(args, "cut")
+        r.missed = whole(args, "missed")
+        r.critical = whole(args, "critical")
+        r.longest = whole(args, "longest")
+        r.waves = 3
+        g.round = r
+        g.stage = .Playing
+        g.menu.open(mut w, .None)
+        set_paused(mut g, mut w, whole(args, "paused") == 1)
+        play_music(mut g, mut w)
+    } else {
+        to_menu(mut g, mut w)
+    }
+    g.gore.level = number(args, "level")
+}
