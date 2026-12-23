@@ -1,0 +1,250 @@
+/// The part of a mesh that somebody means by pointing at one spot of it: a wall, a floor, the side of
+/// a column.
+namespace bxr.live
+
+/// Triangles of one surface, as numbers in the mesh they came from.
+struct Surface { triangles: Vec<u32>, area: f32, away: f32 }
+
+/// Vertices closer than this are the same corner. Surfaces are built one by one, so where two meet
+/// each has its own.
+const CORNER: f32 = 0.0005
+/// Cosines: of a flat surface, and of the most it may bend from one flat piece to the next.
+const FLAT: f32 = 0.9998
+const BENT: f32 = 0.883
+/// Pieces of a curve are of a size. Next to a wall, a strip of the moulding along its top is not.
+const ALIKE: f32 = 8.0
+/// Edges that only partly meet are compared one by one, which is too slow for more than this many pairs.
+const PAIRS: u64 = 4_000_000
+
+/// What the search needs to know about a mesh.
+struct Shape {
+    /// Corner number of each index, corners being welded.
+    corner: Vec<u32>
+    /// Triangles around each corner: `around[first[c]..first[c + 1]]`.
+    first: Vec<u32>
+    around: Vec<u32>
+    normal: Vec<math.Vec3>
+    area: Vec<f32>
+    /// 0 is untouched, 1 is taken, and more marks one search.
+    mark: Vec<u32>
+    /// Positions of the indices, in metres.
+    at: Vec<math.Vec3>
+}
+
+/// Grows from the triangle nearest to `point` over everything flat around it, and over what curves
+/// away gently. `size` is the entity's scale; `point` is in the mesh's own space.
+fn surface_at(m: bxr.geo.Mesh, point: math.Vec3, size: math.Vec3) -> Option<Surface> {
+    let n = m.indices.len() / 3
+    if n == 0 { return .None }
+    let s = shape_of(m, size)
+    let p = point.mul(size)
+    let start: u64 = 0
+    let away = std.f32.INFINITY
+    for t in 0..n {
+        if s.area[t] == 0.0 { continue }
+        let d = gap(p, s.at[t * 3], s.at[t * 3 + 1], s.at[t * 3 + 2])
+        if d < away { away = d; start = t }
+    }
+    if away == std.f32.INFINITY { return .None }
+
+    let out: Vec<u32> = []
+    flat_from(mut s, start, 1, mut out)
+    meet(mut s, start, mut out)
+    let total: f32 = 0.0
+    for t in out { total += s.area[t.to_u64()] }
+    // Flat pieces that still have neighbours to look at: where each begins in `out`, and its area.
+    let pieces: Vec<Piece> = [Piece { from: 0, to: out.len(), area: total }]
+    let next: Vec<u32> = []
+    let look: u64 = 0
+    let stamp: u32 = 2
+    while look < pieces.len() {
+        let here = pieces[look]
+        look += 1
+        for k in here.from..here.to {
+            let t = out[k].to_u64()
+            for side in 0..3u64 {
+                let a = s.corner[t * 3 + side]
+                let b = s.corner[t * 3 + (side + 1) % 3]
+                for i in s.first[a.to_u64()]..s.first[a.to_u64() + 1] {
+                    let u = s.around[i.to_u64()].to_u64()
+                    if s.mark[u] == 1 || s.normal[u].dot(s.normal[t]) < BENT || !touches(s, u, b) { continue }
+                    next.clear()
+                    flat_from(mut s, u, stamp, mut next)
+                    stamp += 1
+                    let area: f32 = 0.0
+                    for v in next { area += s.area[v.to_u64()] }
+                    if area * ALIKE < here.area || here.area * ALIKE < area { continue }
+                    for v in next { s.mark[v.to_u64()] = 1 }
+                    pieces.push(Piece { from: out.len(), to: out.len() + next.len(), area })
+                    total += area
+                    for v in next { out.push(v) }
+                }
+            }
+        }
+    }
+    .Some(Surface { triangles: out, area: total, away })
+}
+
+@derive(Copy)
+priv struct Piece { from: u64, to: u64, area: f32 }
+
+@overflow(wrap)
+priv fn shape_of(m: bxr.geo.Mesh, size: math.Vec3) -> Shape {
+    let n = m.indices.len() / 3
+    let vertices = m.vertex_count()
+    // Corners by where they are, in an open table.
+    let wide: u64 = 16
+    while wide < vertices * 2 { wide = wide * 2 }
+    let table: Vec<u32> = Vec.filled(wide, 0xffff_ffff)
+    let keys: Vec<u64> = []
+    keys.reserve(vertices)
+    let welded: Vec<u32> = []
+    welded.reserve(vertices)
+    for v in 0..vertices {
+        let p = m.position(v).mul(size)
+        let key = grid(p.x) | grid(p.y) << 21 | grid(p.z) << 42
+        let at = (key * 0x9e37_79b9_7f4a_7c15) >> 20 & (wide - 1)
+        loop {
+            let id = table[at]
+            if id == 0xffff_ffff {
+                table[at] = keys.len().to_u32()
+                welded.push(keys.len().to_u32())
+                keys.push(key)
+                break
+            }
+            if keys[id.to_u64()] == key { welded.push(id); break }
+            at = at + 1 & (wide - 1)
+        }
+    }
+    let s = Shape {
+        corner: [], first: Vec.filled(keys.len() + 1, 0), around: Vec.filled(n * 3, 0)
+        normal: [], area: [], mark: Vec.filled(n, 0), at: []
+    }
+    s.corner.reserve(n * 3)
+    s.at.reserve(n * 3)
+    s.normal.reserve(n)
+    s.area.reserve(n)
+    // A mirrored entity turns its triangles inside out.
+    let way: f32 = if size.x * size.y * size.z < 0.0 { -1.0 } else { 1.0 }
+    for t in 0..n {
+        for k in 0..3u64 {
+            let i = m.indices[t * 3 + k].to_u64()
+            s.corner.push(welded[i])
+            s.at.push(m.position(i).mul(size))
+            s.first[welded[i].to_u64()] = s.first[welded[i].to_u64()] + 1
+        }
+        let c = s.at[t * 3 + 1].sub(s.at[t * 3]).cross(s.at[t * 3 + 2].sub(s.at[t * 3])).scale(way)
+        let long = c.length()
+        s.area.push(if long > 0.000000001 { long * 0.5 } else { 0.0 })
+        s.normal.push(if long > 0.000000001 { c.scale(1.0 / long) } else { math.Vec3.ZERO })
+    }
+    let total: u32 = 0
+    for c in 0..s.first.len() { let count = s.first[c]; s.first[c] = total; total = total + count }
+    let filled = s.first.clone()
+    for i in 0..n * 3 {
+        let c = s.corner[i].to_u64()
+        s.around[filled[c].to_u64()] = (i / 3).to_u32()
+        filled[c] = filled[c] + 1
+    }
+    s
+}
+
+/// A length as a step of the grid that welds corners, in 21 bits: half a kilometre each way before two
+/// places share a number, and then they are far apart.
+@overflow(wrap)
+priv fn grid(v: f32) -> u64 { ((std.f32.clamp(v / CORNER, -900000000.0, 900000000.0) + 0.5).floor().to_i64() + 1048576).to_u64() & 0x1f_ffff }
+
+priv fn touches(s: Shape, t: u64, c: u32) -> bool { s.corner[t * 3] == c || s.corner[t * 3 + 1] == c || s.corner[t * 3 + 2] == c }
+
+/// Whether triangle `t` lies in the plane of `of`.
+priv fn level(s: Shape, t: u64, of: u64) -> bool {
+    let n = s.normal[of]
+    if s.normal[t].dot(n) < FLAT { return false }
+    let from = s.at[of * 3]
+    for k in 0..3u64 {
+        let away = s.at[t * 3 + k].sub(from)
+        if away.dot(n).abs() > 0.001 + away.length() * 0.0005 { return false }
+    }
+    true
+}
+
+/// Everything flat that hangs together with `start`, marked with `stamp`.
+priv fn flat_from(mut s: Shape, start: u64, stamp: u32, mut out: Vec<u32>) {
+    let at = out.len()
+    s.mark[start] = stamp
+    out.push(start.to_u32())
+    while at < out.len() {
+        let t = out[at].to_u64()
+        at += 1
+        for k in 0..3u64 {
+            let c = s.corner[t * 3 + k].to_u64()
+            for i in s.first[c]..s.first[c + 1] {
+                let u = s.around[i.to_u64()].to_u64()
+                if s.mark[u] == 1 || s.mark[u] == stamp || !level(s, u, start) { continue }
+                s.mark[u] = stamp
+                out.push(u.to_u32())
+            }
+        }
+    }
+}
+
+/// Adds what is flat with `start` and meets it along part of an edge: the strip above a door has no
+/// corner in common with a tall piece beside it.
+priv fn meet(mut s: Shape, start: u64, mut out: Vec<u32>) {
+    let rest: Vec<u32> = []
+    for t in 0..s.mark.len() { if s.mark[t] == 0 && s.area[t] > 0.0 && level(s, t, start) { rest.push(t.to_u32()) } }
+    let done: u64 = 0
+    let pairs: u64 = 0
+    while done < out.len() {
+        let t = out[done].to_u64()
+        done += 1
+        pairs += rest.len()
+        if pairs > PAIRS { return }
+        for r in rest {
+            let u = r.to_u64()
+            if s.mark[u] != 0 || !share(s, t, u) { continue }
+            flat_from(mut s, u, 1, mut out)
+        }
+    }
+}
+
+/// Whether two flat triangles have part of an edge in common.
+priv fn share(s: Shape, t: u64, u: u64) -> bool {
+    for i in 0..3u64 {
+        let a = s.at[t * 3 + i]
+        let along = s.at[t * 3 + (i + 1) % 3].sub(a)
+        let long = along.length()
+        if long < 0.001 { continue }
+        let d = along.scale(1.0 / long)
+        for k in 0..3u64 {
+            let c = s.at[u * 3 + k].sub(a)
+            let e = s.at[u * 3 + (k + 1) % 3].sub(a)
+            let x = c.dot(d)
+            let y = e.dot(d)
+            if std.f32.min(std.f32.max(x, y), long) - std.f32.max(std.f32.min(x, y), 0.0) < 0.001 { continue }
+            if c.sub(d.scale(x)).length() < CORNER * 2.0 && e.sub(d.scale(y)).length() < CORNER * 2.0 { return true }
+        }
+    }
+    false
+}
+
+/// Distance from a point to a triangle.
+priv fn gap(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac)
+    let ap = p.sub(a)
+    let size = n.length_sq()
+    if size > 0.0 {
+        let v = ap.cross(ac).dot(n) / size
+        let w = ab.cross(ap).dot(n) / size
+        if v >= 0.0 && w >= 0.0 && v + w <= 1.0 { return ap.dot(n).abs() / size.sqrt() }
+    }
+    std.f32.min(to_edge(p, a, b), std.f32.min(to_edge(p, b, c), to_edge(p, c, a)))
+}
+
+priv fn to_edge(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let t = std.f32.clamp(p.sub(a).dot(ab) / std.f32.max(ab.length_sq(), 0.000000001), 0.0, 1.0)
+    p.distance(a.add(ab.scale(t)))
+}

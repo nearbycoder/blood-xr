@@ -34,6 +34,7 @@ function one(request, reply) {
       const what = new Set(Object.keys(request).map((k) => WORDS[k]).filter(Boolean));
       return `${things(reply.entities)}: ${[...what].join(', ')}`;
     }
+    case 'paint': return `painted a surface${colour(reply.entities?.[0]?.color) && ` ${colour(reply.entities[0].color)}`}`;
     case 'spawn': return `added ${calls(reply.entities?.[0])}`;
     case 'despawn': return `took away ${things([...(reply.removed ?? []), ...(reply.hidden ?? [])])}`;
     case 'material': return `material ${reply.material}`;
