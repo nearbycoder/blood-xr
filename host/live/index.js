@@ -37,6 +37,8 @@ export function start(app, canvas, { console: showConsole = true } = {}) {
   live.voice = createVoice(live);
   app.live = live;
   if (showConsole) createConsole(live);
+  // Before the first message can arrive.
+  dispatchEvent(new CustomEvent('bxr-live', { detail: live }));
   live.connect();
   return live;
 }

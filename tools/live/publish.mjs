@@ -24,7 +24,8 @@ export function withoutLive(source) {
   return kept.join('\n');
 }
 
-export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`)) {
+/** `symbols` keeps function names, for looking into what the bytes are. */
+export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), { symbols = false } = {}) {
   const work = mkdtempSync(join(tmpdir(), 'bxr-publish-'));
   try {
     for (const file of ['engine', 'package.lock', `demos/${name}`]) cpSync(join(root, file), join(work, file), { recursive: true });
@@ -32,7 +33,7 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`)) 
     const exports = join(work, 'demos', name, 'exports.blood');
     writeFileSync(exports, withoutLive(readFileSync(exports, 'utf8')));
     mkdirSync(join(root, 'dist'), { recursive: true });
-    execFileSync('blood', ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', resolve(out)], {
+    execFileSync('blood', ['build', `demos/${name}`, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(symbols ? ['--symbols'] : []), '-o', resolve(out)], {
       cwd: work, env: toolEnv(), stdio: ['ignore', 'inherit', 'inherit'],
     });
     return { out, bytes: statSync(out).size };
@@ -42,10 +43,11 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`)) 
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [name, out] = process.argv.slice(2);
+  const symbols = process.argv.includes('--symbols');
+  const [name, out] = process.argv.slice(2).filter((a) => a !== '--symbols');
   if (!name) {
-    console.error('usage: node tools/live/publish.mjs <experience> [out.wasm]');
+    console.error('usage: node tools/live/publish.mjs <experience> [out.wasm] [--symbols]');
     process.exit(2);
   }
-  console.log(`${name}: ${(publish(name, out).bytes / 1024).toFixed(1)} KB`);
+  console.log(`${name}: ${(publish(name, out, { symbols }).bytes / 1024).toFixed(1)} KB`);
 }
