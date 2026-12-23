@@ -26,9 +26,10 @@ function round(x, frames) {
   return ((performance.now() - t) / frames) * 1000;
 }
 
-for (const n of [0, 1000, 10000, 50000]) {
+// Two is next to nothing, and the least that asks for this and not for the headset's benchmark.
+for (const n of [2, 1000, 10000, 50000]) {
   for (let mode = 0; mode < MODES.length; mode++) {
-    if (!n && mode) continue;
+    if (n === 2 && mode) continue;
     const xs = await Promise.all(files.map((file) => open(file, n, mode)));
     const best = files.map(() => Infinity);
     const frames = Math.max(20, Math.min(2000, 4e6 / (n + 500)));
