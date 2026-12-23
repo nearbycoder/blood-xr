@@ -231,10 +231,13 @@ test('a bare hand points at the map and pinches to go there', async (t) => {
   const { page, errors } = await wear(t, 'immersive-vr');
   await page.evaluate(() => {
     headset.primaryInputMode = 'hand';
-    headset.hands.left.position.set(-0.3, 0.9, 0);
+    headset.hands.left.position.set(3, 0.9, -3.6);
+    // Beside the pool, looking down at the map from a step away.
+    headset.position.set(3.6, 1.6, -3.6);
+    headset.quaternion.set(-0.24, -0.33, -0.09, 0.91);
   });
-  // The headsets' room on the map, which stands beside the pool.
-  await aim(page, 'hands.right', [0.3, 1.5, -0.3], [4.62, 0.9, -4.9]);
+  // The headsets' room on the map.
+  await aim(page, 'hands.right', [3.8, 1.4, -3.9], [4.62, 0.9, -4.9]);
   await page.waitForTimeout(500);
   await shot(page, 'hand');
   await page.evaluate(() => headset.hands.right.updatePinchValue(1));
