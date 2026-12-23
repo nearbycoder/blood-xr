@@ -268,6 +268,23 @@ class GPURenderer {
 
   // ── Resources ────────────────────────────────────────────────────────────────────────────────
 
+  /** Frees every mesh, material and texture, for the next experience. Pipelines and the font stay. */
+  reset() {
+    this.vertexPool.reset();
+    this.indexPool.reset();
+    this.meshes = [];
+    this.materials = [];
+    for (const set of this.pipelineSets) set.byMaterial.length = 0;
+    this.textures.forEach((texture, id) => id !== abi.TEX_FONT && texture.destroy());
+    for (const list of [this.textures, this.#sources]) {
+      const font = list[abi.TEX_FONT];
+      list.length = 0;
+      if (font) list[abi.TEX_FONT] = font;
+    }
+    this.drawCount = 0;
+    this.epoch++;
+  }
+
   setMesh(id, vertices, indices) {
     const { queue } = this.device;
     let mesh = this.meshes[id];
