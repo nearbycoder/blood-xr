@@ -52,7 +52,8 @@ function about(tool, input, reply) {
     case 'read': return [basename(String(input.path ?? '')), input.about].filter(Boolean).join(', ');
     case 'search': return [input.what, input.where && `in ${input.where}`].filter(Boolean).join(' ');
     case 'web': return input.what ?? '';
-    default: return readable(input ?? '');
+    // The title of the rest says it all.
+    default: return TITLES[tool] ? '' : readable(input ?? '');
   }
 }
 

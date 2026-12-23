@@ -2,10 +2,11 @@
 // `engine/live/panel.blood`; the conversation is `client.js`.
 import * as abi from '../abi.js';
 import { calls } from './changes.js';
+import { LEVELS } from './log.js';
+import { PanelLog, brief } from './panel-log.js';
 import { Panel } from './panel.js';
 
 const PHASES = { idle: 0, waiting: 0, listening: 1, thinking: 2, answering: 3 };
-const YOU = 0, AGENT = 1, NEWS = 2;
 /** Milliseconds between looks at what is pointed at. Each look tests every entity, so in a big world
  * the wait grows to this many times what the last look took. */
 const LOOK = 120, REST = 50;
@@ -16,26 +17,21 @@ const PLACE = 3;
 /** Buttons on one page of a list. */
 const ROOM = 12;
 const HINT = 12_000;
-/** Things said that can be read again on the panel. */
-const KEPT = 24;
 /** Seconds the caption keeps what the agent is doing, until it does something else. */
 const DOING = 25;
 
 export class Companion {
-  #live; #app; #sent = {}; #log = []; #heard = ''; #hints = 0; #kind = 0; #mode = 0; #next = 0; #passing = null; #meant = null;
+  #live; #app; #sent = {}; #log; #heard = ''; #hints = 0; #kind = 0; #mode = 0; #next = 0; #passing = null; #meant = null;
   #target = null; #choices = []; #tries = new Map(); #page = 0;
-  #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = true; #busy = false; #doing = false; #talked = false; #coming = '';
+  #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = true; #busy = false; #doing = false; #talked = false; #before = null;
   panel = null;
 
   constructor(live, app) {
     this.#live = live;
     this.#app = app;
+    this.#log = new PanelLog(live, () => this.panel);
     this.adopt();
-    const add = (who, text) => {
-      this.#log.push({ who, text });
-      if (this.#log.length > KEPT) this.#log.shift();
-      this.#show();
-    };
+    live.log.addEventListener('change', () => this.#show());
     live.addEventListener('state', () => {
       const { asks } = live.state.agent;
       if (asks !== this.#asks) {
@@ -47,20 +43,19 @@ export class Companion {
     });
     live.addEventListener('heard', ({ detail }) => { this.#heard = detail.text; this.#show(); });
     live.addEventListener('said', ({ detail }) => {
-      this.#heard = this.#coming = '';
-      add(YOU, `You: ${detail.text}`);
+      this.#heard = '';
+      this.#show();
       this.#caption(detail.text, live.state.agent.id || live.state.agentListening ? `${this.#name} is on it` : 'Sent', DOING);
     });
     // The agent's words as they come, long before it is done. See `agent.js` for what these are.
     live.addEventListener('message', ({ detail: m }) => {
       if (m.type !== 'agent_progress') return;
-      this.#coming = m.text ? this.#coming + m.text : '';
-      if (this.#coming.trim()) this.#caption(this.#coming.trim(), `${this.#name} is working on it`, DOING);
+      const words = m.doing ?? live.log.coming.trim();
+      if (words) this.#caption(words, `${this.#name} is working on it`, DOING);
     });
-    live.addEventListener('reply', ({ detail }) => { add(AGENT, `${this.#name}: ${detail.text}`); this.#caption(detail.text, this.#name); });
+    live.addEventListener('reply', ({ detail }) => this.#caption(detail.text, this.#name));
     live.addEventListener('note', ({ detail }) => {
       const text = brief(detail.text), busy = this.#working;
-      add(NEWS, text);
       this.#caption(text, busy ? `${this.#name} is working on it` : '', busy ? DOING : undefined);
     });
   }
@@ -127,11 +122,13 @@ export class Companion {
       // Once a visit, say how to get here.
       if (mode && !this.#hints) {
         this.#hints = now + HINT;
+        this.#before = this.#last;
         this.#show({ notice: HINT / 1000 });
       }
     }
     if (!mode) return;
     if (panel.placed !== this.#placed) this.#keep();
+    this.#log.drawn(now);
     if (panel.open !== this.#open) {
       this.#open = panel.open;
       this.#show();
@@ -222,10 +219,9 @@ export class Companion {
             : state.phase === 'thinking' ? `${name} is working on it`
               : state.phase === 'waiting' ? `Sent. ${name} will see it when it next looks.`
                 : state.agentListening || state.agent.id ? 'Ready when you are' : `Connected. ${name} isn't waiting for you yet.`;
-    const chat = state.talking ? [...this.#log, { who: YOU, text: `You: ${this.#heard || '…'}` }] : this.#log;
     const mute = !this.#live.voice?.supported;
     const next = {
-      name, model: state.agent.model ?? '', status, about, chat, change: state.change || 'Nothing has been changed yet.',
+      name, model: state.agent.model ?? '', status, about, change: state.change || 'Nothing has been changed yet.',
       phase: PHASES[state.phase], speech: !mute, button: mute ? 'No speech here' : state.talking ? 'Listening' : 'Hold to talk',
       undo: state.canUndo, redo: state.canRedo, stop: state.agent.working, switch: state.agents.length > 1,
       ask: state.ask && { title: state.ask.title ?? `${name} asks for permission`, text: state.ask.text },
@@ -233,8 +229,6 @@ export class Companion {
       mark: state.agent.id && state.agent.asks === false ? 'Approves everything' : '',
       ready: !state.connected ? 'No connection' : state.stopped ? 'Stopped' : state.phase === 'waiting' ? 'Sent' : 'Ready',
     };
-    // Laying out all that was said takes a while, and it can wait until somebody looks.
-    if (!panel.open) delete next.chat;
     const change = {};
     for (const [key, value] of Object.entries(next)) {
       const text = JSON.stringify(value);
@@ -247,12 +241,16 @@ export class Companion {
     this.#listen(state, this.#target ? about : '');
   }
 
+  /** What was last said, by anyone. */
+  get #last() { return this.#live.log.lines.findLast((l) => l.who !== 'step' && l.who !== 'remark'); }
+
   #wrist(state, name, about, status) {
     if (state.ask) return `${name} asks for permission. Open to read it.`;
     if (state.talking) return this.#heard ? tail(this.#heard, 52) : this.#target ? about : 'Listening';
-    const last = this.#log.at(-1);
-    if (last && last.who !== YOU && state.phase !== 'thinking') return last.text;
-    if (!last && state.connected && this.#hints > 0) {
+    const last = this.#last;
+    const hint = state.connected && this.#hints > 0 && last === this.#before;
+    if (last && !hint && last.who !== 'you' && state.phase !== 'thinking') return last.who === 'agent' ? `${last.name || name}: ${last.text}` : brief(last.text);
+    if (hint) {
       return this.#kind === abi.HAND_CONTROLLER ? 'Hold Y to talk. Tap it to open.' : 'Turn a palm to your face to talk.';
     }
     return status;
@@ -268,11 +266,15 @@ export class Companion {
       case 'stop': live.stop(); break;
       case 'allow': live.decide(true); break;
       case 'refuse': live.decide(false); break;
-      case 'closed': live.decide(false); break;
+      case 'closed': live.decide(false); this.#log.close(); break;
       case 'opened': if (live.mute && !live.state.ask) this.#commands(); break;
       case 'commands': this.#page = 0; this.#commands(); break;
       case 'switch': this.#agents(); break;
       case 'model': this.#page = 0; this.#models(); break;
+      case 'older': this.#log.older(); break;
+      case 'open': this.#log.open(n); break;
+      case 'more': this.#log.more(n); break;
+      case 'back': this.#log.close(); break;
       case 'chose': this.#choices[n]?.(); break;
       default:
     }
@@ -316,6 +318,15 @@ export class Companion {
     }, { chosen: e === effort }]));
   }
 
+  /** How much of what the agent does is in the conversation. */
+  #levels() {
+    const { log } = this.#live;
+    this.#list('What to show', 'Of what the agent does. Tap a step to see all of it.', LEVELS.map(([level, words]) => [words, () => {
+      log.level = level;
+      this.panel.tell({ list: null });
+    }, { chosen: level === log.level }]));
+  }
+
   /** A list that may need more than one page. */
   #pages(title, note, all, again) {
     const pages = all.length <= ROOM ? 1 : Math.ceil(all.length / (ROOM - 1));
@@ -348,7 +359,9 @@ export class Companion {
       ...(live.state.agent.id ? [['Approve everything', () => {
         this.#asked = performance.now();
         live.setAsking(!live.state.agent.asks);
-      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: 'On. It never asks', chosen: true }]] : []), ...this.#tools(),
+      }, live.state.agent.asks ? { about: 'Off. It asks you first' } : { about: 'On. It never asks', chosen: true }],
+      ['Show', () => this.#levels(), { about: LEVELS.find(([level]) => level === live.log.level)[1] }],
+      ['New conversation', () => { live.renew(); this.panel.tell({ list: null }); }]] : []), ...this.#tools(),
     ];
     this.#pages('Commands', note ?? (live.mute
       ? "This browser can't turn speech into text, so choose instead. Point at something, then press."
@@ -404,16 +417,6 @@ function range(p = {}) {
   const low = p.minimum ?? 0, high = p.maximum ?? low + 2;
   const middle = (low + high) / 2;
   return [low, p.type === 'integer' ? Math.round(middle) : middle, high];
-}
-
-/** A compiler's or a trap's message, down to what is worth reading in a headset. */
-export function brief(text) {
-  const [first, ...rest] = String(text).split('\n').map((l) => l.trim()).filter(Boolean);
-  if (!rest.length) return first ?? '';
-  const what = rest.find((l) => /reject|error|refus/i.test(l)) ?? rest[0];
-  const where = /([\w./-]+\.blood:\d+)/.exec(text)?.[1].split('/').pop();
-  const clean = what.replace(/^\[\w+\]\s*/, '').replace(/^rejected \w+:\s*/, '').replace(/\s*\([^)]*\)/g, '').replace(/ at \S+\.blood:\S+/, '');
-  return `${first} ${where ? `${where}: ` : ''}${clean}`;
 }
 
 const tail = (text, n) => (text.length > n ? `…${text.slice(-n)}` : text);

@@ -15,7 +15,9 @@ import { createVoice } from './voice.js';
  *                       who is on the other end, whether it is busy, and who else could be; any part of it
  *   ask({ id, text, title, seconds } | null)
  *                       ask the person to allow one thing
+ *   renew()             an empty conversation with the same agent
  *   state               everything below, now
+ *   log                 the conversation, with what each tool call did; see log.js
  *
  *   'state'    { connected, agentListening, talking, device,
  *                phase: 'idle' | 'listening' | 'waiting' | 'thinking' | 'answering',
@@ -26,6 +28,7 @@ import { createVoice } from './voice.js';
  *   'reply'    { text, spoken }     what the agent answered
  *   'note'     { text }             builds, traps and other news
  *   'choose'   { id }               the person picked another agent
+ *   'renew'                         the person wants a new conversation
  *   'stop'     { agent }            the person wants the agent to stop working
  *   'decision' { id, allow }        the answer to `ask`; false unless they pressed "Allow once"
  */

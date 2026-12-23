@@ -15,14 +15,14 @@ const GAP: f32 = 0.0085
 const TALL: f32 = 0.046
 /// What a button's words leave free on both sides.
 const SIDES: f32 = 0.022
-/// Lines of conversation, and of a question.
-const CHAT_LINES: u32 = 7
+/// Lines of a question.
 const ASK_LINES: u32 = 10
-/// The buttons that turn the conversation's pages, beside it.
-const TURN: f32 = 0.050
-const CHAT_WIDE: f32 = INNER - TURN - 0.010
-/// Of the conversation, this much can be read again.
-const MAX_ROWS: u64 = 160
+/// How much of the conversation is in view, and of what is inside a tool call.
+const CHAT_HIGH: f32 = 0.186
+const DETAIL_HIGH: f32 = 0.340
+/// The scroll bar beside those, as wide as what is pressed, though it is drawn thinner.
+const TURN: f32 = 0.056
+const CHAT_WIDE: f32 = INNER - TURN - 0.008
 /// Text placed on a panel by hand sits this far out, as the panel's own does.
 const LIFT: f32 = 0.0008
 
@@ -104,9 +104,7 @@ struct Talk {
     /// What had better not be forgotten, such as that the agent doesn't ask first.
     mark: bxr.ui.Id
     meter: bxr.ui.Id
-    room: bxr.ui.Id
-    earlier: bxr.ui.Id
-    later: bxr.ui.Id
+    latest: bxr.ui.Id
     about: bxr.ui.Id
     change: bxr.ui.Id
     undo: bxr.ui.Id
@@ -114,20 +112,8 @@ struct Talk {
     commands: bxr.ui.Id
     talk: bxr.ui.Id
     stop: bxr.ui.Id
-    /// The conversation cut into lines, and the first one in view.
-    rows: Vec<Row>
-    top: u64
-    /// Part of a line that the stick has turned so far.
-    roll: f32
-    texts: Vec<bxr.ui.Text>
-    at: bxr.input.Pose
-    zoom: f32
+    feed: Feed
 }
-
-struct Row { who: u32, words: str }
-
-const PERSON: u32 = 0
-const NEWS: u32 = 2
 
 fn Talk.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Talk {
     let p = bxr.ui.Panel.new(kit, style(GAP))
@@ -151,14 +137,14 @@ fn Talk.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Talk {
     p.end()
     let meter = p.progress(0.0)
     p.size(meter, .Grow, .Fixed(0.006))
-    let _ = p.row(bxr.ui.Flow { gap: 0.010 })
+    let _ = p.row(bxr.ui.Flow { gap: 0.008 })
     let room = p.spacer()
-    p.size(room, wide(CHAT_WIDE), .Fixed(CHAT_LINES.to_f32() * LINE * BODY))
-    let _ = p.column(bxr.ui.Flow { width: wide(TURN) })
-    let earlier = p.button("▲")
-    p.size(earlier, wide(TURN), .Fixed(TURN))
-    let later = p.button("▼")
-    p.size(later, wide(TURN), .Fixed(TURN))
+    p.size(room, wide(CHAT_WIDE), .Fixed(CHAT_HIGH))
+    let _ = p.column(bxr.ui.Flow { width: wide(TURN), gap: 0.006 })
+    let bar = p.spacer()
+    p.size(bar, wide(TURN), .Fixed(CHAT_HIGH - 0.052))
+    let latest = p.button_about("▼", "Latest")
+    p.size(latest, wide(TURN), .Fixed(0.046))
     p.end()
     p.end()
     let about = p.note("Point at something and say what to change.")
@@ -178,14 +164,13 @@ fn Talk.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Talk {
     p.size(stop, wide(0.10), .Fixed(0.060))
     p.end()
     p.build(mut w, bxr.input.Pose.IDENTITY)
-    for id in [undo, redo, stop, earlier, later] { p.enable(mut w, id, false) }
-    for id in [model, voice, change_agent, mark] { p.reveal(mut w, id, false) }
-    let texts: Vec<bxr.ui.Text> = []
-    for _ in 0..CHAT_LINES { texts.push(blank(mut w, kit, 0.0)) }
+    for id in [undo, redo, stop] { p.enable(mut w, id, false) }
+    for id in [model, voice, change_agent, mark, latest] { p.reveal(mut w, id, false) }
+    let feed = Feed.new(mut w, kit, p, room, bar, false)
     p.show(mut w, false)
     Talk {
-        p, title, model, voice, change_agent, status, mark, meter, room, earlier, later, about, change, undo, redo, commands
-        talk, stop, rows: [], top: 0, roll: 0.0, texts, at: bxr.input.Pose.IDENTITY, zoom: 1.0
+        p, title, model, voice, change_agent, status, mark, meter, latest, about, change, undo, redo, commands
+        talk, stop, feed
     }
 }
 
@@ -212,102 +197,71 @@ fn Talk.note(mut t: Talk, mut w: bxr.World, s: str) {
 
 fn Talk.line(mut t: Talk, mut w: bxr.World, id: bxr.ui.Id, s: str) { t.p.set_text(mut w, id, trimmed(s, NOTE, INNER, 1)) }
 
-fn ink(who: u32, theme: bxr.ui.Theme) -> u32 {
-    // Coral for news, so that a build error doesn't read as something somebody said.
-    if who == PERSON { theme.muted } else if who == NEWS { 0xff9d84 } else { theme.ink }
-}
-
-/// Everything said, oldest first: `[{"who":0,"text":"You: ..."}]`. It turns to the newest, and a long
-/// answer shows its beginning.
-fn Talk.chat(mut t: Talk, mut w: bxr.World, lines: std.json.Value, theme: bxr.ui.Theme) {
-    t.rows.clear()
-    let last: u64 = 0
-    for i in 0..lines.len() {
-        let .Some(m) = lines.at_view(i) else { break }
-        let who = match m.get_view("who") { .Some(k) => (k.as_u64() ?? 1).to_u32(), .None => 1 }
-        let s = text_of(m, "text") ?? ""
-        last = t.rows.len()
-        let from: u64 = 0
-        while from < s.len() {
-            let to = fit(s, from, BODY, CHAT_WIDE, 1)
-            t.rows.push(Row { who, words: s[from..to].clone() })
-            from = past(s, to)
-        }
-    }
-    if t.rows.len() > MAX_ROWS {
-        let extra = t.rows.len() - MAX_ROWS
-        let kept: Vec<Row> = []
-        for i in 0..MAX_ROWS { kept.push(Row { who: t.rows[i + extra].who, words: t.rows[i + extra].words.clone() }) }
-        t.rows = kept
-        last = if last > extra { last - extra } else { 0 }
-    }
-    t.top = std.num.min(last, t.end())
-    t.roll = 0.0
-    t.write(mut w, theme)
-}
-
-/// The first line in view when the last one is.
-fn Talk.end(t: Talk) -> u64 {
-    let room = CHAT_LINES.to_u64()
-    if t.rows.len() > room { t.rows.len() - room } else { 0 }
-}
-
-/// Moves the conversation by `n` lines, forward or back.
-fn Talk.turn(mut t: Talk, mut w: bxr.World, n: i64, theme: bxr.ui.Theme) {
-    let to = std.num.clamp(t.top.to_i64() + n, 0, t.end().to_i64()).to_u64()
-    if to == t.top { return }
-    t.top = to
-    t.write(mut w, theme)
-}
-
-/// The stick turns it too, while the hand points at the panel. `y` is positive backwards.
-fn Talk.scroll(mut t: Talk, mut w: bxr.World, y: f32, dt: f32, theme: bxr.ui.Theme) {
-    if y == 0.0 { t.roll = 0.0; return }
-    t.roll += y * y.abs() * 22.0 * dt
-    if t.roll.abs() < 1.0 { return }
-    t.turn(mut w, if t.roll > 0.0 { 1 } else { -1 }, theme)
-    t.roll -= std.f32.copysign(1.0, t.roll)
-}
-
-fn Talk.write(mut t: Talk, mut w: bxr.World, theme: bxr.ui.Theme) {
-    let on = t.p.shown()
-    for k in 0..t.texts.len() {
-        let i = t.top + k
-        let there = i < t.rows.len()
-        if there {
-            t.texts[k].set_color(mut w, ink(t.rows[i].who, theme))
-            t.texts[k].set(mut w, t.rows[i].words)
-        } else { t.texts[k].set(mut w, "") }
-        t.texts[k].show(mut w, on)
-    }
-    t.p.enable(mut w, t.earlier, t.top > 0)
-    t.p.enable(mut w, t.later, t.top < t.end())
-    t.pin(mut w)
-}
-
-fn Talk.pin(mut t: Talk, mut w: bxr.World) {
-    t.at = t.p.pose()
-    t.zoom = t.p.zoom()
-    let r = t.p.rect(t.room)
-    for k in 0..t.texts.len() { t.texts[k].place_at(mut w, spot(t.p, r, k.to_f32() * LINE * BODY, BODY), t.zoom) }
-}
-
-fn Talk.recolour(mut t: Talk, mut w: bxr.World, theme: bxr.ui.Theme) { t.write(mut w, theme) }
-
 fn Talk.show(mut t: Talk, mut w: bxr.World, on: bool) {
     t.p.show(mut w, on)
-    for x in mut t.texts { x.show(mut w, on) }
+    t.feed.show(mut w, on)
 }
 
-fn Talk.refresh(mut t: Talk, mut w: bxr.World, full: f32, dt: f32, blend: u32) {
+fn Talk.refresh(mut t: Talk, mut w: bxr.World, theme: bxr.ui.Theme, full: f32, dt: f32, blend: u32) {
     if t.p.value(t.meter) != full { t.p.set_value(t.meter, full) }
+    t.feed.refresh(mut w, t.p, theme, dt, blend)
+    t.p.reveal(mut w, t.latest, !t.feed.scroll.at_end())
+    t.p.light(t.latest, t.feed.fresh)
     t.p.update(mut w, dt, blend)
-    if moved(t.p, t.at, t.zoom) { t.pin(mut w) }
 }
 
 /// Whether a panel has gone from where text was last put on it.
 fn moved(p: bxr.ui.Panel, at: bxr.input.Pose, zoom: f32) -> bool {
     p.pose().pos != at.pos || p.pose().rot != at.rot || p.zoom() != zoom
+}
+
+// ── Inside a tool call ─────────────────────────────────────────────────────────────────────────
+
+struct Detail { p: bxr.ui.Panel, title: bxr.ui.Id, about: bxr.ui.Id, back: bxr.ui.Id, feed: Feed }
+
+fn Detail.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Detail {
+    let p = bxr.ui.Panel.new(kit, style(GAP))
+    let _ = p.row(bxr.ui.Flow {})
+    let _ = p.column(bxr.ui.Flow { gap: 0.0 })
+    let title = p.title("")
+    one_line(mut p, title, TITLE)
+    let about = p.note("")
+    one_line(mut p, about, NOTE)
+    p.end()
+    let back = p.button("Back")
+    p.size(back, wide(0.085), .Fixed(TALL))
+    p.end()
+    let _ = p.row(bxr.ui.Flow { gap: 0.008 })
+    let room = p.spacer()
+    p.size(room, wide(CHAT_WIDE), .Fixed(DETAIL_HIGH))
+    let bar = p.spacer()
+    p.size(bar, wide(TURN), .Fixed(DETAIL_HIGH))
+    p.end()
+    p.build(mut w, bxr.input.Pose.IDENTITY)
+    let feed = Feed.new(mut w, kit, p, room, bar, true)
+    // It is read from the beginning.
+    feed.follow = false
+    p.show(mut w, false)
+    Detail { p, title, about, back, feed }
+}
+
+/// `{"title":"...","about":"...", ...}` and what [`Feed.take`] takes. `fresh` starts at the top.
+fn Detail.hear(mut d: Detail, mut w: bxr.World, v: std.json.Value) {
+    if text_of(v, "title") is .Some(s) { d.p.set_text(mut w, d.title, trimmed(s, TITLE, d.p.rect(d.title).w, 1)) }
+    if text_of(v, "about") is .Some(s) { d.p.set_text(mut w, d.about, trimmed(s, NOTE, d.p.rect(d.about).w, 1)) }
+    d.feed.take(v)
+    if flag_of(v, "fresh") ?? false { d.feed.scroll.go(0.0) }
+}
+
+fn Detail.show(mut d: Detail, mut w: bxr.World, on: bool) {
+    d.p.show(mut w, on)
+    d.feed.show(mut w, on)
+}
+
+fn Detail.refresh(mut d: Detail, mut w: bxr.World, theme: bxr.ui.Theme, dt: f32, blend: u32) {
+    d.feed.refresh(mut w, d.p, theme, dt, blend)
+    d.feed.follow = false
+    d.p.update(mut w, dt, blend)
 }
 
 // ── A question ─────────────────────────────────────────────────────────────────────────────────

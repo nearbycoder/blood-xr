@@ -61,6 +61,8 @@ const PARTS = {
   live: ['saving a file|holding the talk button|in a headset', 'files the world loaded|over Wi-Fi'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],
+  'agents-log': ['step by step'],
+  'agents-panel': ['with controllers'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song'],
 };
