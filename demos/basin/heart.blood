@@ -1,0 +1,135 @@
+/// What the basin does by itself: a slow heartbeat on the pool, and now and then a drop from above
+/// that throws up a crown. Both grow quiet while someone is busy with it.
+namespace basin
+
+/// Seconds without a touch before the heart is heard.
+const QUIET: f32 = 2.5
+/// Between a beat and its echo.
+const ECHO: f32 = 0.27
+/// Where the drop lets go, and how many particles are in it.
+const DROP_FROM: f32 = 0.66
+const DROP_SIZE: u64 = 13
+/// The crown is a sheet thrown up in rings, one a step, for this many seconds.
+const CROWN_FOR: f32 = 0.075
+const CROWN_ROUND: u64 = 19
+/// Its points.
+const POINTS: f32 = 9.0
+
+pub struct Heart {
+    /// Beats a minute.
+    pub rate: f32 = 44.0
+    /// Seconds since anyone touched anything.
+    pub quiet: f32 = 0.0
+    since: f32 = 0.0
+    echoed: bool = true
+    /// The next drop is due in this many seconds of quiet.
+    due: f32 = 3.0
+    /// Seconds since the drop let go, or below zero for none.
+    falling: f32 = -1.0
+    at: math.Vec3 = math.Vec3.ZERO
+    /// Seconds since it landed.
+    landed: f32 = 9.0
+    /// How this crown's points are turned.
+    skew: f32 = 0.0
+    seed: u32 = 11
+    /// 1 on a beat, fading.
+    pub glow: f32 = 0.0
+    /// Crowns so far.
+    pub crowns: u32 = 0
+}
+
+@overflow(wrap)
+priv fn Heart.random(mut h: Heart) -> f32 {
+    h.seed = h.seed * 1664525 + 1013904223
+    (h.seed >> 8).to_f32() / 16777216.0
+}
+
+/// Lets a drop fall from under the arch's top onto the pool at `x`, `z`.
+pub fn Heart.drop(mut h: Heart, mut f: bxr.fluid.Fluid, x: f32, z: f32) {
+    h.at = v3(x, 0.0, z)
+    h.falling = 0.0
+    let gap = f.spec.spacing * 0.92
+    for i in 0..DROP_SIZE {
+        // The middle one and twelve around it.
+        let y = if i == 0 { 0.0 } else { 1.0 - ((i - 1).to_f32() + 0.5) / 6.0 }
+        let r = if i == 0 { 0.0 } else { std.f32.sqrt(1.0 - y * y) }
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.3999632)
+        let _ = f.pour(v3(x + r * c * gap, DROP_FROM + y * gap, z + r * s * gap), v3(0.0, -0.8, 0.0))
+    }
+}
+
+pub fn Heart.update(mut h: Heart, mut w: bxr.World, mut f: bxr.fluid.Fluid, mut r: bxr.fluid.Ripples, stage: bxr.input.Pose, dt: f32) {
+    h.quiet += dt
+    h.glow *= 1.0 - std.f32.min(dt * 4.0, 1.0)
+    let calm = smooth(QUIET, QUIET + 3.0, h.quiet)
+    h.since += dt
+    if h.since > 60.0 / h.rate {
+        h.since = 0.0
+        h.echoed = false
+        beat(mut h, mut w, mut r, stage, calm, 1.0)
+        if calm > 0.05 { w.sound(BEAT, stage.point(v3(0.0, 0.05, 0.0)), 0.55 * calm, 1.0) }
+    }
+    if !h.echoed && h.since > ECHO {
+        h.echoed = true
+        beat(mut h, mut w, mut r, stage, calm, 0.6)
+    }
+
+    if h.landed < CROWN_FOR { h.crown(mut f, r.level) }
+    h.landed += dt
+    if h.falling < 0.0 {
+        if h.quiet > QUIET { h.due -= dt }
+        if h.due <= 0.0 {
+            h.due = 6.5 + h.random() * 5.0
+            let turn = h.random() * 6.2831853
+            let away = h.random() * 0.06
+            h.drop(mut f, turn.cos() * away, 0.06 + turn.sin() * away)
+        }
+    } else {
+        h.falling += dt
+        // The liquid never falls faster than its top speed, which it reaches early on.
+        let top = f.spec.max_speed
+        let early = (top - 0.8) / 9.81
+        let fallen = if h.falling < early { 0.8 * h.falling + 4.9 * h.falling * h.falling } else { 0.8 * early + 4.9 * early * early + top * (h.falling - early) }
+        if DROP_FROM - fallen < r.level + 0.004 { h.land(mut w, mut f, mut r, stage) }
+    }
+    // The hollow closes and throws a bead up from the middle.
+    if h.landed < 0.5 && h.landed + dt >= 0.5 { h.landed = 9.0 }
+    if h.landed >= 0.13 && h.landed - dt < 0.13 {
+        f.kick(v3(h.at.x, r.level, h.at.z), 0.021, v3(0.0, 1.75, 0.0))
+        r.press(h.at.x, h.at.z, 0.03, 0.12)
+    }
+}
+
+/// One ring of the crown. The first goes highest, and it leans outwards more and more.
+priv fn Heart.crown(mut h: Heart, mut f: bxr.fluid.Fluid, level: f32) {
+    let t = h.landed / CROWN_FOR
+    for i in 0..CROWN_ROUND {
+        let a = (i.to_f32() + (h.landed * 720.0).round() * 0.31) / CROWN_ROUND.to_f32() * 6.2831853
+        let (s, c) = std.f32.sin_cos(a)
+        let up = (1.42 - 0.66 * t) * (1.0 + (0.22 * std.f32.cos(a * POINTS + h.skew)) * (1.0 - t)) + h.random() * 0.05
+        let r = 0.035 + 0.007 * t
+        let out = 0.26 + 0.16 * t
+        let _ = f.pour(v3(h.at.x + c * r, level + 0.004, h.at.z + s * r), v3(c * out, up, s * out))
+    }
+}
+
+priv fn beat(mut h: Heart, mut w: bxr.World, mut r: bxr.fluid.Ripples, stage: bxr.input.Pose, calm: f32, k: f32) {
+    if calm <= 0.0 { return }
+    r.press(0.0, 0.0, 0.055, -0.085 * calm * k)
+    r.ring(0.0, 0.0, 0.03, 0.085, 0.045 * calm * k)
+    h.glow = std.f32.max(h.glow, calm * k)
+}
+
+priv fn Heart.land(mut h: Heart, mut w: bxr.World, mut f: bxr.fluid.Fluid, mut r: bxr.fluid.Ripples, stage: bxr.input.Pose) {
+    h.falling = -1.0
+    h.landed = 0.0
+    h.crowns += 1
+    let level = r.level
+    // What goes up comes out of the hollow it leaves.
+    let _ = f.drain(v3(h.at.x, level - 0.012, h.at.z), 0.036, 60)
+    h.skew = h.random() * 6.2831853
+    r.press(h.at.x, h.at.z, 0.04, -0.30)
+    r.ring(h.at.x, h.at.z, 0.035, 0.075, 0.16)
+    w.sound(PLUNGE, stage.point(v3(h.at.x, level, h.at.z)), 0.5, 1.25)
+    w.sound(DRIP, stage.point(v3(h.at.x, level, h.at.z)), 0.35, 0.7)
+}

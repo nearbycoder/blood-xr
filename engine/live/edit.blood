@@ -48,10 +48,23 @@ fn Live.add_material(mut l: Live, mut w: bxr.World, m: bxr.Material, name: str) 
     id
 }
 
+/// A material that looks like `m`: one that edits made before, or a new one named after `from`.
+fn Live.like_material(mut l: Live, mut w: bxr.World, m: bxr.Material, from: bxr.MaterialId) -> bxr.MaterialId fails { Fault } {
+    for made in l.made { if same_material(w.material_at(made), m) { return made } }
+    let base = material_label(w, from)
+    let n: u64 = 2
+    while w.find_material("$base (by hand $n)") is .Some(_) { n += 1 }
+    l.add_material(mut w, m, "$base (by hand $n)")?
+}
+
 /// `material` of a set or spawn: a name, or an object of looks to make one on the spot.
 fn Live.pick_material(mut l: Live, mut w: bxr.World, v: std.json.Value) -> bxr.MaterialId fails { Fault } {
     if !v.is_object() { return find_material(w, v)? }
-    let m = read_looks(v, bxr.Material { roughness: 0.6 }, "an inline material")?
+    l.material_like(mut w, read_looks(v, bxr.Material { roughness: 0.6 }, "an inline material")?)?
+}
+
+/// A material that looks like `m`, the same one each time.
+fn Live.material_like(mut l: Live, mut w: bxr.World, m: bxr.Material) -> bxr.MaterialId fails { Fault } {
     for id in l.made { if same_material(w.material_at(id), m) { return id } }
     let n: u64 = 1
     while w.find_material("live $n") is .Some(_) { n += 1 }
@@ -301,6 +314,9 @@ fn Live.spawn(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) 
     rows_reply(w, [e], note)
 }
 
+/// Takes something that was just made as an edit's own.
+fn Live.own(mut l: Live, e: bxr.Entity) { l.owned.push(e) }
+
 /// A white material for things spawned with only a colour.
 fn Live.plain(mut l: Live, mut w: bxr.World) -> bxr.MaterialId fails { Fault } {
     if w.find_material("live plain") is .Some(id) { return id }
@@ -311,7 +327,9 @@ fn Live.despawn(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step
     only(v, "despawn", ["entity", "entities", "force"])?
     let force = match v.get_view("force") { .Some(b) => flag(b, "force")?, .None => false }
     let all = l.targets(w, v)?
+    //+agent
     for e in all.clone() { l.unmake(mut w, e, mut step) }
+    //-agent
     let k: u64 = 0
     while k < all.len() {
         for i in 0..w.slots() {
@@ -322,7 +340,23 @@ fn Live.despawn(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step
     }
     let removed: Vec<str> = []
     let hidden: Vec<str> = []
-    // Children first, so undo puts parents back before them.
+    // Children first, so undo puts parents back before them, and nothing goes with its parent unseen.
+    // They may have been named in any order, or twice.
+    let order: Vec<bxr.Entity> = []
+    let depth: u64 = 0
+    while order.len() < all.len() && depth <= all.len() {
+        for e in all {
+            let up: u64 = 0
+            let at = w.parent_of(e)
+            while at is .Some(p) {
+                if all.contains(p) { up += 1 }
+                at = w.parent_of(p)
+            }
+            if up == depth && !order.contains(e) { order.push(e) }
+        }
+        depth += 1
+    }
+    all = order
     let i = all.len()
     while i > 0 {
         i -= 1

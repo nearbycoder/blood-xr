@@ -98,27 +98,48 @@ fn trigger(mut p: Player, on: bool) {
     p.f.hands[1].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
 }
 
-/// Swings the right hand through the vessel that starts a round, and waits for the round.
+/// Points the right hand at a place in the player's space.
+fn point(mut p: Player, to: math.Vec3) {
+    if p.f.mode == bxr.abi.MODE_FLAT {
+        let d = to.sub(p.f.head.pos)
+        p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
+        p.f.hands[1].linear_vel = math.Vec3.new(0.01, 0.0, 0.0)
+        return
+    }
+    let hand = math.Vec3.new(0.1, p.g.eye - 0.45, -0.25)
+    let rot = p.g.home.rot.mul(along(to.sub(hand).normalize_or_zero(), math.Quat.IDENTITY))
+    p.f.hands[1].aim = bxr.input.Pose { pos: p.g.home.point(hand), rot }
+    p.f.hands[1].grip = p.f.hands[1].aim
+}
+
+fn wait(mut p: Player, frames: u64) { for _ in 0..frames { frame(mut p) } }
+
+/// Points at something on the screen, pulls the trigger and lets go, as a person would. False if there is no such
+/// thing there.
+fn push(mut p: Player, act: Act, arg: u64 = 0) -> bool {
+    wait(mut p, 30)
+    let .Some(at) = p.g.menu.place_of(act, arg) else { return false }
+    point(mut p, at)
+    // The aim is steadied, so it takes a moment to get there.
+    wait(mut p, 40)
+    trigger(mut p, true)
+    wait(mut p, 6)
+    trigger(mut p, false)
+    wait(mut p, 2)
+    true
+}
+
+/// From the main menu to a round, by way of the songs.
 fn choose(mut p: Player) {
     p.pilots = [Pilot {}; 2]
     p.aimed = [-99.0; 2]
-    let flat = p.f.mode == bxr.abi.MODE_FLAT
-    for i in 0..130u64 {
-        let u = std.f32.clamp((i.to_f32() - 60.0) / 12.0, 0.0, 1.0) * 2.0 - 1.0
-        let target = p.g.offer.at.add(math.Vec3.new(u * 0.5, 0.0, 0.0))
-        if flat {
-            let d = target.sub(p.f.head.pos)
-            p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
-            p.f.hands[1].linear_vel = math.Vec3.new(0.01, 0.0, 0.0)
-        } else {
-            let hand = math.Vec3.new(0.1, p.g.eye - 0.45, -0.25)
-            let rot = p.g.home.rot.mul(along(target.sub(hand).normalize_or_zero(), math.Quat.IDENTITY))
-            p.f.hands[1].aim = bxr.input.Pose { pos: p.g.home.point(hand), rot }
-            p.f.hands[1].grip = p.f.hands[1].aim
-        }
-        frame(mut p)
-        if p.g.stage == .Playing { return }
-    }
+    if p.f.mode == bxr.abi.MODE_FLAT { point(mut p, math.Vec3.new(0.1, 1.0, -1.6)) }
+    wait(mut p, 4)
+    if p.g.stage == .Results { assert push(mut p, .Songs) }
+    if p.g.stage == .Menu { assert push(mut p, .Songs) }
+    assert p.g.stage == .Songs
+    assert push(mut p, .Play)
+    assert p.g.stage == .Playing
 }
 
 fn play_round(mut p: Player) {
@@ -134,11 +155,11 @@ fn play_round(mut p: Player) {
 priv fn cuts_everything(eye: f32) {
     let p = player(bxr.abi.MODE_VR, eye)
     for _ in 0..30u64 { frame(mut p) }
-    assert p.g.stage == .Title
+    assert p.g.stage == .Menu
     choose(mut p)
     assert p.g.stage == .Playing && !p.g.one
     play_round(mut p)
-    assert p.g.stage == .Over
+    assert p.g.stage == .Results
     let t = p.g.tally
     assert t.cut + t.missed == p.g.notes.len().to_u32()
     assert t.cut > 120 && t.missed <= 6
@@ -160,7 +181,7 @@ test "one mouse is enough, and the best score comes back" {
     assert p.g.stage == .Playing && p.g.one
     play_round(mut p)
     // This pilot looks only one shape ahead, and still gets seven out of eight.
-    assert p.g.stage == .Over && p.g.tally.missed.to_u64() * 8 < p.g.notes.len() && p.g.tally.percent() > 65
+    assert p.g.stage == .Results && p.g.tally.missed.to_u64() * 8 < p.g.notes.len() && p.g.tally.percent() > 65
     assert p.g.best[1] == p.g.tally.score && p.g.best[1] > 123
     // And again, without leaving.
     let first = p.g.rounds
@@ -177,7 +198,7 @@ test "doing nothing cuts nothing, and the round still ends" {
         frame(mut p)
         n += 1
     }
-    assert p.g.stage == .Over
+    assert p.g.stage == .Results
     assert p.g.tally.cut == 0 && p.g.tally.missed.to_u64() == p.g.notes.len()
     assert p.g.best[1] == 0 && p.w.saved(best_key(track(0), 1)).is_none()
 }
@@ -189,7 +210,7 @@ test "nobody there: the blades cut by themselves" {
         frame(mut p)
         most = std.num.max(most, p.g.pieces.flying())
     }
-    assert p.g.stage == .Title && most >= 4
+    assert p.g.stage == .Menu && p.g.resting && most >= 4
     assert p.g.tally.cut == 0
 }
 
@@ -256,16 +277,17 @@ test "a pointing finger carries the blade on, and a fist holds it like a sword" 
     assert fist.handle && way.y > 0.5 && way.z < -0.5 && fist.pos.distance(s.shape.palm) < 0.06
 }
 
-test "putting a headset on or pressing menu goes back to the title" {
+test "putting a headset on in the middle of a song pauses it" {
     let p = player(bxr.abi.MODE_FLAT, 1.6)
-    for _ in 0..10u64 { frame(mut p) }
+    wait(mut p, 10)
     choose(mut p)
-    assert p.g.stage == .Playing
+    wait(mut p, 900)
+    let (song, score) = (p.g.pick, p.g.tally.missed)
     // The player turns up a step away, looking to one side.
     p.f.mode = bxr.abi.MODE_VR
     p.f.head = bxr.input.Pose { pos: math.Vec3.new(0.7, 1.3, 0.4), rot: math.Quat.from_rotation_y(1.0) }
-    for _ in 0..3u64 { frame(mut p) }
-    assert p.g.stage == .Title
+    wait(mut p, 3)
+    assert p.g.stage == .Paused && p.g.pick == song && p.g.tally.missed == score && score > 0
     let f = p.f
     p.w.rig.apply(mut f)
     assert std.f32.hypot(f.head.pos.x, f.head.pos.z) < 0.001 && f.head.forward().z < -0.999
@@ -280,29 +302,25 @@ test "in AR the nave is gone and everything is laid out from where the player st
     for _ in 0..5u64 { frame(mut p) }
     assert p.w.rig.pos == math.Vec3.ZERO && p.w.rig.yaw == 0.0
     for e in p.g.scene.parts { assert !p.w.shown(e) }
-    // They face -X, so that is where the shapes and the panel are.
-    let start = p.w.pos(p.g.offer_parts[0])
-    assert start.x < 0.8 && near(start.z, 2.0, 0.01)
-    let seen = false
-    for i in 0..AIRBORNE {
-        if !p.g.flying[i].used { continue }
-        seen = true
-        assert p.w.pos(p.g.skins[i]).x < 0.6
+    // They face -X, so that is where the menu and the shapes are.
+    let .Some(start) = p.g.menu.place_of(.Songs) else { assert false; return }
+    let there = p.g.home.point(start)
+    assert near(there.x, 1.5 - 1.6, 0.05) && near(there.z, 2.0, 0.01)
+    choose(mut p)
+    let seen: u64 = 0
+    let furthest: f32 = 9.0
+    for _ in 0..900u64 {
+        frame(mut p)
+        for i in 0..AIRBORNE {
+            if !p.g.flying[i].used { continue }
+            let at = p.w.pos(p.g.skins[i])
+            seen += 1
+            // The last of them can have gone past already.
+            assert at.x < 2.7 && near(at.z, 2.0, 1.3)
+            if at.x < furthest { furthest = at.x }
+        }
     }
-    assert seen
-}
-
-test "Y on the left controller is left alone, and X there or B on the right leaves a round" {
-    for way in 0..3u64 {
-        let p = player(bxr.abi.MODE_VR, 1.6)
-        for _ in 0..10u64 { frame(mut p) }
-        choose(mut p)
-        assert p.g.stage == .Playing
-        let hand: u64 = if way == 2 { 1 } else { 0 }
-        p.f.hands[hand].buttons = if way == 1 { bxr.abi.BTN_PRIMARY } else { bxr.abi.BTN_SECONDARY }
-        for _ in 0..4u64 { frame(mut p) }
-        assert p.g.stage == if way == 0 { Stage.Playing } else { Stage.Title }
-    }
+    assert seen > 100 && furthest < -3.0
 }
 
 test "an agent can start a round, change it and stop it" {
@@ -318,11 +336,11 @@ test "an agent can start a round, change it and stop it" {
     assert p.g.notes.len() < usual && near(layout(p.g, p.f).radius, small * 1.5, 0.001)
     // Easier than everybody else's, so it can't be a best score.
     play_round(mut p)
-    assert p.g.stage == .Over && p.g.tally.cut > 80 && p.g.best[0] == 0
+    assert p.g.stage == .Results && p.g.tally.cut > 80 && p.g.best[0] == 0
     assert tool(mut p.g, mut p.w, "round", "{\"action\":\"score\"}").contains("cut ${p.g.tally.cut}")
     let _ = tool(mut p.g, mut p.w, "round", "{\"action\":\"stop\"}")
     frame(mut p)
-    assert p.g.stage == .Title
+    assert p.g.stage == .Songs
     for bad in ["round", "level", "shape_size"] { assert tool(mut p.g, mut p.w, bad, "{}").contains("is") }
     assert tool(mut p.g, mut p.w, "other", "{}") == ""
 }
@@ -332,7 +350,7 @@ test "a round carries on in rebuilt code" {
     for _ in 0..10u64 { frame(mut p) }
     choose(mut p)
     for _ in 0..2000u64 { swing(mut p); frame(mut p) }
-    let saved = tool(mut p.g, mut p.w, "@save", "")
+    let saved = keep(p.g)
     let was = p.g
     let n = player(bxr.abi.MODE_VR, 1.6)
     assert n.w.apply_snapshot(p.w.snapshot())
@@ -351,13 +369,13 @@ test "a round carries on in rebuilt code" {
     }
     assert same >= 1
     play_round(mut n)
-    assert n.g.stage == .Over && n.g.tally.score > was.tally.score && n.g.tally.missed < 12
+    assert n.g.stage == .Results && n.g.tally.score > was.tally.score && n.g.tally.missed < 12
     // From before the first frame there is nothing to carry.
     let q = player(bxr.abi.MODE_FLAT, 1.6)
-    let blank = tool(mut q.g, mut q.w, "@save", "")
+    let blank = keep(q.g)
     let _ = tool(mut q.g, mut q.w, "@load", blank)
     for _ in 0..3u64 { frame(mut q) }
-    assert q.g.stage == .Title && q.g.placed
+    assert q.g.stage == .Menu && q.g.placed
 }
 
 test "a song that breaks off leaves everything hanging, and then drops it" {
@@ -381,6 +399,6 @@ test "a song that breaks off leaves everything hanging, and then drops it" {
     assert p.g.flying.count { s => s.used } == 0
     assert p.g.stage == .Playing
     for _ in 0..144u64 { frame(mut p) }
-    assert p.g.stage == .Over
+    assert p.g.stage == .Results
     assert p.g.tally.missed == missed
 }

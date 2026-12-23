@@ -109,6 +109,91 @@ export class Mesh {
   }
 }
 
+/**
+ * A mesh rewritten every frame or so. It is uploaded as it comes, 32 bytes a vertex: packing would
+ * cost more than the memory it saves. It keeps a few copies and writes the one used longest ago, so
+ * it never waits for a frame the GPU is still drawing.
+ */
+export class StreamMesh {
+  constructor(gl, instanceBuffers) {
+    this.count = 0;
+    this.type = gl.UNSIGNED_INT;
+    this.turn = 0;
+    this.vertices = null;
+    this.indices = null;
+    this.words = 0;
+    this.create(gl, instanceBuffers);
+  }
+
+  create(gl, instanceBuffers) {
+    this.copies = instanceBuffers.map(() => {
+      const vertexBuffer = gl.createBuffer();
+      const indexBuffer = gl.createBuffer();
+      const vaos = instanceBuffers.map((instances) => {
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+        const bytes = abi.VERTEX_STRIDE * 4;
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, bytes, 0);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, bytes, 12);
+        gl.vertexAttribPointer(2, 2, gl.FLOAT, false, bytes, 24);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+        gl.bindBuffer(gl.ARRAY_BUFFER, instances);
+        pointInstances(gl, 0);
+        for (let slot = 0; slot < 7; slot++) gl.enableVertexAttribArray(slot);
+        for (let slot = 3; slot < 7; slot++) gl.vertexAttribDivisor(slot, 1);
+        return vao;
+      });
+      return { vertexBuffer, indexBuffer, vaos, firsts: new Int32Array(instanceBuffers.length), vertexBytes: 0, indexBytes: 0 };
+    });
+    gl.bindVertexArray(null);
+    this.#use(this.copies[0]);
+    // After a lost context, what was last sent is still in the module's memory.
+    if (this.vertices?.length) this.set(gl, this.vertices, this.words, this.indices, this.count);
+    else this.count = 0;
+  }
+
+  /** Gives everything back to the GPU. */
+  free(gl) {
+    for (const { vaos, vertexBuffer, indexBuffer } of this.copies) {
+      for (const vao of vaos) gl.deleteVertexArray(vao);
+      gl.deleteBuffer(vertexBuffer);
+      gl.deleteBuffer(indexBuffer);
+    }
+  }
+
+  #use(copy) {
+    this.vaos = copy.vaos;
+    this.firsts = copy.firsts;
+  }
+
+  /** Sends the first `words` of `vertices` and the first `count` of `indices`. Makes no objects. */
+  set(gl, vertices, words, indices, count) {
+    this.vertices = vertices;
+    this.indices = indices;
+    this.words = words;
+    this.count = count;
+    if (count === 0) return;
+    this.turn = (this.turn + 1) % this.copies.length;
+    const copy = this.copies[this.turn];
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, copy.vertexBuffer);
+    if (copy.vertexBytes !== vertices.byteLength) {
+      copy.vertexBytes = vertices.byteLength;
+      gl.bufferData(gl.ARRAY_BUFFER, copy.vertexBytes, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices, 0, words);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, copy.indexBuffer);
+    if (copy.indexBytes !== indices.byteLength) {
+      copy.indexBytes = indices.byteLength;
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, copy.indexBytes, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, indices, 0, count);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    this.#use(copy);
+  }
+}
+
 /** Aims the bound VAO's instance attributes at instance `first` of the bound array buffer. */
 export function pointInstances(gl, first) {
   const at = first * INSTANCE_BYTES;

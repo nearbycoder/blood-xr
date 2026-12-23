@@ -2,6 +2,9 @@
 // Positions are f32; colours and directions are f16 where the GPU has it, as `mediump` is in WebGL.
 // One module serves every pipeline: the overrides cut it down to one model.
 
+import { SURFACES } from './surfaces.js';
+import { GORE } from './gore.js';
+
 const REAL = `
 alias real = f32;
 alias real3 = vec3f;
@@ -34,6 +37,11 @@ struct View {
   ray: vec4f,
   ray_x: vec4f,
   ray_y: vec4f,
+  // Where the moving lamp is, and 1 / its reach squared. Its colour, and the time in seconds.
+  lamp: vec4f,
+  lamp_color: vec4f,
+  // The middle of a room, then half its size.
+  rooms: array<vec4f, 16>,
 }
 struct Material {
   shade: f32,
@@ -67,8 +75,8 @@ const LIT = 1u;
 const GLOW = 2u;
 const TEXT = 3u;
 const GRID = 4u;
-// SHADE_WET as a pipeline key has it.
-const WET = 7u;
+const WET = 20u;
+const LIQUID = 6u;
 
 struct Surface {
   @builtin(position) clip: vec4f,
@@ -76,13 +84,24 @@ struct Surface {
   @location(1) normal: vec3f,
   @location(2) uv: vec2f,
   @location(3) @interpolate(flat, either) color: vec4f,
-  // A place on a wet skin, and its clock; or a place on a model in metres, and how much light gets there.
-  @location(4) skin: vec4f,
+  @location(4) world: vec3f,
+  @location(5) local: vec3f,
+  @location(6) @interpolate(flat, either) param: f32,
   // Metres past the plane of a cut.
-  @location(5) past: f32,
+  @location(7) past: f32,
+  // A place on a wet skin, and its clock. For liquid, the place in the mesh's own space from where its
+  // picture was taken. For a model, a place on it in metres, and how much light gets there.
+  @location(8) skin: vec4f,
+  // How the mesh is turned, for liquid.
+  @location(9) @interpolate(flat, either) rotation: vec4f,
   // Where a model faces before it is turned, and the axis of its grain.
-  @location(6) facing: vec4f,
+  @location(10) facing: vec4f,
 }
+
+// How far a pixel reaches in the distances of the letters' picture, from how its place there changes.
+// The distances themselves are level along the middle of a stroke, so a stroke a pixel wide would come
+// out sharp, just under the threshold, and gone.
+fn softness(dx: vec2f, dy: vec2f) -> f32 { return clamp((length(dx) + length(dy)) * 26.0, 0.004, 0.36); }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
@@ -119,7 +138,11 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
     n = vec3f(normal.xy, normal.z - (s.y - s.x) / max(s.z, 1e-6));
     n = vec3f(n.x, n.y * end.y + n.z * end.x, n.z * end.y - n.y * end.x);
   }
-  let world = at + turn(rotation, local);
+  var world = at + turn(rotation, local);
+  if (SHADE == BEAM) { world = beam_corner(at, turn(rotation, vec3f(0.0, 1.0, 0.0)), view.eye.xyz, scale.xyz, uv); }
+  out.world = world;
+  out.local = position;
+  out.param = scale.w;
   out.clip = view.view_proj * vec4f(world, 1.0);
   out.to_eye = view.eye.xyz - world;
   out.normal = turn(rotation, n / max(length(n), 1e-30));
@@ -132,7 +155,8 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
     out.skin = vec4f(position, uv.x);
     out.facing = vec4f(normal, uv.y);
   }
-  if (SHADE == TEXT) {
+  if (SHADE == LIQUID) { out.skin = vec4f(position * scale.xyz - material.params.xyz, 0.0); out.rotation = rotation; }
+  if (SHADE == TEXT || SHADE == INLAY) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
     let cell = u32(scale.w + 0.5);
     out.uv = (vec2f(f32(cell & 15u), f32(cell >> 4u)) + vec2f(uv.x, 1.0 - uv.y)) / 16.0;
@@ -163,12 +187,32 @@ fn encode(linear: real3) -> real3 {
   return select(1.055 * pow(c, real3(1.0 / 2.4)) - 0.055, c * 12.92, c < real3(0.0031308));
 }
 
+// What is seen from a liquid's surface along a direction.
+fn around(at: vec3f, rotation: vec4f, dir: real3, rough: real) -> real3 {
+  if (!TEXTURED) { return sky(dir.y, rough); }
+  // Turned back into the mesh's own space, which is the picture's.
+  var d = turn(vec4f(-rotation.xyz, rotation.w), vec3f(dir));
+  if (material.params.w > 0.0) {
+    // Where the ray meets a ball around the place the picture was taken from.
+    let p = at;
+    let b = dot(p, d);
+    d = normalize(p + d * (sqrt(max(b * b - dot(p, p) + material.params.w * material.params.w, 0.0)) - b));
+  }
+  // The turn of the direction picks the mip level: the folds would throw off the texture unit's own.
+  let turn = max(length(dpdx(d)), length(dpdy(d))) * f32(textureDimensions(tex, 0).x) * 0.5;
+  var o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
+  if (d.y < 0.0) { o = (1.0 - abs(o.yx)) * select(vec2f(1.0), vec2f(-1.0), o < vec2f(0.0)); }
+  let level = max(log2(max(turn, 1.0)), f32(rough) * 6.0 - 0.6);
+  let c = real3(textureSampleLevel(tex, tex_sampler, o * 0.5 + 0.5, level).rgb);
+  return c * real(material.metallic) / (1.0 - min(c, real3(0.98)));
+}
+
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything fits f16:
 // the renderer keeps roughness above 0.1, and 1 - NdotH^2 comes from a cross product because the plain subtraction
 // loses the highlight to rounding.
-fn lit(base: real3, n: real3, v: real3) -> real3 {
+fn lit(base: real3, n: real3, v: real3, at: vec3f, rotation: vec4f) -> real3 {
   let rough = real(material.roughness);
-  let metal = real(material.metallic);
+  let metal = select(real(material.metallic), real(0.0), SHADE == LIQUID);
   let f0 = mix(real3(0.04), base, metal);
   let diffuse = base * (1.0 - metal);
   let nv = saturate(dot(n, v));
@@ -187,14 +231,17 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
   let lh = max(dot(l, h), 0.0);
   let nxh = cross(n, h);
   let d = a / (dot(nxh, nxh) + nh * nh * a * a);
-  let spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  var spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  // The picture that a liquid mirrors has the lamps in it.
+  if (SHADE == LIQUID && TEXTURED) { spec = 0.0; }
   let sun = (diffuse + f0 * spec) * real3(view.sun_color) * nl;
 
   // Karis's fit of the environment BRDF.
   let ry = 2.0 * dot(n, v) * n.y - v.y;
   let r = rough * real4(-1.0, -0.0275, -0.572, 0.022) + real4(1.0, 0.0425, 1.04, -0.04);
   let k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-  let mirror = mix(sky(ry, rough), ambient(ry), rough * rough);
+  var mirror: real3;
+  if (SHADE == LIQUID) { mirror = around(at, rotation, reflect(-v, n), rough); } else { mirror = mix(sky(ry, rough), ambient(ry), rough * rough); }
   return sun + diffuse * ambient(n.y) + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 
@@ -204,7 +251,7 @@ fn hash(p: vec3f) -> real {
   return real(fract((q.x + q.y) * q.z));
 }
 // Smooth noise from 0 to 1, one bump to a unit.
-fn noise(p: vec3f) -> real {
+fn swirl(p: vec3f) -> real {
   let i = floor(p);
   let t = real3(p - i);
   let f = t * t * (3.0 - 2.0 * t);
@@ -214,30 +261,30 @@ fn noise(p: vec3f) -> real {
 }
 // How much of the second colour there is, how high the surface stands, how much rougher it is, and how
 // bright this brick, board or tile is among the others. p is in units of the pattern, along its grain.
-fn pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
+fn made_pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
   var o = real4(0.0, 0.0, 0.0, 1.0);
   // What is smaller than a pixel would only sparkle.
   let near = real(1.0 - smoothstep(0.25, 0.7, px));
   if (PATTERN == 1u) {
-    let a = noise(vec3f((p.x + p.z) * 60.0, p.y * 0.6, (p.x - p.z) * 60.0));
+    let a = swirl(vec3f((p.x + p.z) * 60.0, p.y * 0.6, (p.x - p.z) * 60.0));
     o = real4(a * 0.6 * real(1.0 - smoothstep(0.01, 0.04, px)), 0.0, (a - 0.5) * 0.25, 1.0);
   } else if (PATTERN == 2u) {
     let q = vec3f(p.x, p.y * 0.12, p.z);
-    let d = length(q.xz + vec2f(0.31, 0.17)) * 5.0 + f32(noise(q * 2.3)) * 2.6;
+    let d = length(q.xz + vec2f(0.31, 0.17)) * 5.0 + f32(swirl(q * 2.3)) * 2.6;
     let ring = real(fract(d));
-    let fibre = noise(vec3f(p.x * 34.0, p.y * 1.3, p.z * 34.0));
+    let fibre = swirl(vec3f(p.x * 34.0, p.y * 1.3, p.z * 34.0));
     let fine = real(1.0 - smoothstep(0.02, 0.05, px));
     o = real4(ring * ring * (1.0 - smoothstep(0.86, 1.0, ring)) * 0.85 + (fibre - 0.4) * 0.5 * fine, -fibre * 0.02 * fine, 0.08 * ring, 1.0);
   } else if (PATTERN == 3u) {
-    let a = noise(p * 2.1);
-    let b = noise(p * 6.3 + 3.7);
-    let c = noise(p * 19.0);
+    let a = swirl(p * 2.1);
+    let b = swirl(p * 6.3 + 3.7);
+    let c = swirl(p * 19.0);
     let far = real(1.0 - smoothstep(0.03, 0.08, px));
     o = real4(clamp(a * 0.7 + b * 0.5 + (c - 0.5) * 0.4 * far - 0.25, 0.0, 1.0), (b * 0.05 + c * 0.025 * far) * near, 0.0, 1.0);
   } else if (PATTERN == 4u) {
-    let warp = f32(noise(p * 1.7)) * 2.2;
-    let a = 1.0 - abs(2.0 * noise(p * 1.3 + warp) - 1.0);
-    let b = 1.0 - abs(2.0 * noise(p * 3.9 - warp) - 1.0);
+    let warp = f32(swirl(p * 1.7)) * 2.2;
+    let a = 1.0 - abs(2.0 * swirl(p * 1.3 + warp) - 1.0);
+    let b = 1.0 - abs(2.0 * swirl(p * 3.9 - warp) - 1.0);
     o = real4(clamp(pow(a, 9.0) + pow(b, 12.0) * 0.45 + 0.12 * a, 0.0, 1.0), 0.0, 0.0, 1.0);
   } else if (PATTERN == 5u) {
     var q = vec2f(uv.x, uv.y * 2.9);
@@ -246,7 +293,7 @@ fn pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
     let e = 0.5 - abs(fract(q) - 0.5);
     let joint = real(1.0 - smoothstep(0.018, 0.04 + px, min(e.x, e.y * 0.36)));
     let one = hash(vec3f(floor(q.x), row, 3.0));
-    let grit = noise(p * 26.0) * near;
+    let grit = swirl(p * 26.0) * near;
     o = real4(joint * (1.0 - smoothstep(0.3, 0.9, real(px))), (1.0 - joint) * 0.05 + grit * 0.012, 0.0, 0.7 + 0.5 * one + 0.12 * grit);
   } else if (PATTERN == 6u) {
     var q = vec2f(uv.x, uv.y * 1.35);
@@ -265,16 +312,16 @@ fn pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
     let one = hash(vec3f(board, 5.0, 2.0));
     let long = uv.y * 0.14 + f32(one) * 7.0;
     let joint = real(1.0 - smoothstep(0.012, 0.03 + px, min(0.5 - abs(f - 0.5), (0.5 - abs(fract(long) - 0.5)) * 7.0)));
-    let fibre = noise(vec3f(uv.x * 16.0, uv.y * 0.9 + f32(one) * 40.0, 1.0)) * near;
+    let fibre = swirl(vec3f(uv.x * 16.0, uv.y * 0.9 + f32(one) * 40.0, 1.0)) * near;
     o = real4(clamp(joint + (fibre - 0.45) * 0.6, 0.0, 1.0), (1.0 - joint) * 0.04 - fibre * 0.008, 0.0, 0.75 + 0.4 * hash(vec3f(board, floor(long), 9.0)));
   } else if (PATTERN == 8u) {
-    let a = smoothstep(0.0, 0.32, abs(2.0 * noise(p) - 1.0)) * smoothstep(0.0, 0.3, abs(2.0 * noise(p * 1.3 + 7.1) - 1.0));
-    let big = noise(p * 0.06);
+    let a = smoothstep(0.0, 0.32, abs(2.0 * swirl(p) - 1.0)) * smoothstep(0.0, 0.3, abs(2.0 * swirl(p * 1.3 + 7.1) - 1.0));
+    let big = swirl(p * 0.06);
     o = real4((1.0 - a) * 0.8 * near + 0.35 * big, a * 0.16 * near, (1.0 - a) * 0.2 * near, 1.0);
   } else if (PATTERN == 9u) {
     let q = uv * 3.14159;
     let a = real(abs(sin(q.x)) * abs(cos(q.y * 0.5)) + abs(sin(q.y)) * abs(cos(q.x * 0.5))) * 0.7;
-    let big = noise(p * 0.05);
+    let big = swirl(p * 0.05);
     o = real4(((1.0 - a) * near + big * 0.5) * 0.8, a * 0.25 * near, 0.0, 1.0);
   } else if (PATTERN == 10u) {
     var q = vec2f(uv.x, uv.y * 1.6);
@@ -286,11 +333,11 @@ fn pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
     let one = hash(vec3f(floor(q.x), row, 4.0));
     o = real4(rim, (1.0 - d * 1.5) * 0.22 * near, rim * 0.3, 0.8 + 0.35 * one);
   } else if (PATTERN == 11u) {
-    let a = noise(vec3f(p.x * 2.2, p.y * 0.28, p.z * 2.2));
-    let b = noise(vec3f(p.x * 0.5, p.y * 0.12, p.z * 0.5));
+    let a = swirl(vec3f(p.x * 2.2, p.y * 0.28, p.z * 2.2));
+    let b = swirl(vec3f(p.x * 0.5, p.y * 0.12, p.z * 0.5));
     o = real4(clamp(1.35 - a * 1.6 * near - b * 0.5, 0.0, 1.0), a * 0.3 * near, 0.0, 0.8 + 0.4 * b);
   } else if (PATTERN == 12u) {
-    let a = noise(p * 1.1) * 0.6 + noise(p * 4.3 + 2.0) * 0.3 + noise(p * 17.0) * 0.18;
+    let a = swirl(p * 1.1) * 0.6 + swirl(p * 4.3 + 2.0) * 0.3 + swirl(p * 17.0) * 0.18;
     let bare = smoothstep(0.5, 0.64, a);
     o = real4(bare, bare * -0.01, bare * 0.4, 0.85 + 0.3 * a);
   } else if (PATTERN == 13u) {
@@ -313,7 +360,7 @@ fn pattern(p: vec3f, uv: vec2f, px: f32) -> real4 {
 }
 // What a smooth surface mirrors: the sky, a darker world under it, and one long soft light overhead,
 // which draws the highlights that show how a surface bends.
-fn around(r: real3, rough: real) -> real3 {
+fn made_around(r: real3, rough: real) -> real3 {
   let soft = 0.12 + rough;
   let up = sky(r.y, rough);
   let dusk = 1.0 - 0.45 * (1.0 - rough) * smoothstep(0.05, -0.12, r.y) * smoothstep(-0.9, -0.1, r.y);
@@ -348,14 +395,14 @@ fn made_lit(base: real3, n: real3, flat_n: real3, v: real3, rough: real, metal: 
   let m = 2.0 * dot(n, v) * n - v;
   let r = rough * real4(-1.0, -0.0275, -0.572, 0.022) + real4(1.0, 0.0425, 1.04, -0.04);
   let k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-  let mirror = mix(around(m, rough), ambient(m.y), rough * rough);
+  let mirror = mix(made_around(m, rough), ambient(m.y), rough * rough);
   c += mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k)) * shine;
   if (coat > 0.0) {
     let cv = clamp(dot(flat_n, v), 0.0, 1.0);
     let e = 1.0 - cv;
     let f = coat * (0.04 + 0.96 * e * e * e * e * e);
     let q = 2.0 * dot(flat_n, v) * flat_n - v;
-    c = c * (1.0 - f) + around(q, 0.06) * f * clamp(cv + open * 2.0 - 1.0, 0.0, 1.0)
+    c = c * (1.0 - f) + made_around(q, 0.06) * f * clamp(cv + open * 2.0 - 1.0, 0.0, 1.0)
       + real3(view.sun_color) * glint(flat_n, h, lh, sqrt(0.0004 + turning)) * 0.04 * coat * max(dot(flat_n, l), 0.0) * sun;
   }
   return c;
@@ -377,10 +424,37 @@ fn relief(at: vec3f) -> vec4f {
   var c = real3(in.color.rgb);
   var alpha = real(in.color.a);
 
-  if (SHADE == TEXT) {
-    let edge = textureSample(tex, tex_sampler, in.uv).r;
-    let w = max(0.7 * fwidth(edge), 0.004);
-    alpha *= real(smoothstep(0.5 - w, 0.5 + w, edge));
+  if (SHADE >= STONE && SHADE <= INLAY) {
+    let nf = vec3f(n);
+    let vf = vec3f(v);
+    if (SHADE == STONE) {
+      var light = mix(view.below.rgb, view.above.rgb, nf.y * 0.5 + 0.5) + view.sun_color * max(dot(nf, view.to_sun), 0.0);
+      if (TEXTURED) { light = unfold_light(textureSample(tex, tex_sampler, in.uv).rgb); }
+      c = real3(stone(in.color.rgb, light, in.local, in.world, in.param, nf, vf));
+    } else if (SHADE == WATER) {
+      let wet = water(in.uv, in.world, in.param, vf);
+      c = real3(wet.rgb);
+      alpha *= real(wet.a);
+    } else if (SHADE == BEAM) {
+      c *= real(beam(in.uv, in.world, in.param, away));
+    } else if (SHADE == THIN) {
+      c = real3(thin(in.color.rgb, in.local, in.world, in.param, nf, vf));
+    } else if (SHADE == INLAY) {
+      let metal = inlay(in.color.rgb, in.uv, in.world, nf, vf);
+      c = real3(metal.rgb);
+      alpha *= real(metal.a);
+    }
+  } else if (SHADE == TEXT) {
+    // How much of a pixel the letter covers, from four samples, which keep the smallest text whole.
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    let w = softness(dx, dy);
+    let a = 0.125 * dx + 0.375 * dy;
+    let b = 0.375 * dx - 0.125 * dy;
+    let edge = vec4f(
+      textureSampleBias(tex, tex_sampler, in.uv + a, -1.0).r, textureSampleBias(tex, tex_sampler, in.uv - a, -1.0).r,
+      textureSampleBias(tex, tex_sampler, in.uv + b, -1.0).r, textureSampleBias(tex, tex_sampler, in.uv - b, -1.0).r);
+    alpha *= real(dot(smoothstep(vec4f(0.5 - 1.2 * w), vec4f(0.5 + 0.8 * w), edge), vec4f(0.25)));
   } else if (SHADE == GRID) {
     // Thin lines are drawn one pixel wide and dimmed instead, and once cells shrink below a pixel the
     // grid settles to its average, so nothing crawls in the distance.
@@ -394,6 +468,12 @@ fn relief(at: vec3f) -> vec4f {
     line *= saturate(want / wide);
     line = mix(line, want, saturate(px * 2.0 - 1.0));
     alpha *= real(mix(line.x, 1.0, line.y) * (1.0 - smoothstep(material.params.z, material.params.w, away)));
+  } else if (SHADE == LIQUID) {
+    let left = pow(c, real3(real(in.uv.x)));
+    let past = 1.0 - max(dot(n, v), 0.0);
+    c = lit(real3(material.emissive) * (1.0 - left), n, v, in.skin.xyz, in.rotation);
+    // Light from behind bends a little on its way through.
+    c += around(in.skin.xyz, in.rotation, normalize(-v - 0.3 * n), 0.0) * left * (1.0 - past * past * past * past * past);
   } else if (TEXTURED) {
     let texel = real4(textureSample(tex, tex_sampler, in.uv));
     c *= texel.rgb;
@@ -425,7 +505,7 @@ fn relief(at: vec3f) -> vec4f {
       let uv = select(select(p.xy, p.zy, f.x > f.z), select(p.xz, p.zx, f.x > f.z), f.y > max(f.x, f.z));
       let across = fwidth(p) / material.params.z;
       let strength = real(material.params.w);
-      let o = pattern(p / material.params.z, uv / material.params.z, max(across.x, max(across.y, across.z)));
+      let o = made_pattern(p / material.params.z, uv / material.params.z, max(across.x, max(across.y, across.z)));
       let tint = c / max(real3(material.color.rgb), real3(0.001));
       c = mix(c, real3(material.emissive) * tint, saturate(o.x) * strength) * mix(real(1.0), o.w, strength);
       rough = clamp(rough + o.z * strength, 0.1, 1.0);
@@ -447,7 +527,7 @@ fn relief(at: vec3f) -> vec4f {
       let rim = 1.0 - saturate(dot(n, v));
       alpha = mix(alpha, 1.0, rim * rim * rim * 0.85);
     }
-  } else if (SHADE == LIT) { c = lit(c, n, v); }
+  } else if (SHADE == LIT) { c = lit(c, n, v, in.skin.xyz, in.rotation); }
   if (SHADE == WET) {
     let across = fwidth(in.skin.xyz);
     // Bumps smaller than a pixel would only sparkle, so they flatten out first.
@@ -458,7 +538,7 @@ fn relief(at: vec3f) -> vec4f {
     let small = relief(in.skin.xyz * 2.7 - vec3f(0.4 * flow, 1.7 * flow, 0.0));
     let rise = real3(big.xyz) / (1.0 + px * px) + real3(small.xyz) * 0.5 / (1.0 + 8.0 * px * px);
     n = normalize(n - real(material.params.x) * (rise - n * dot(rise, n)));
-    c = lit(c, n, v);
+    c = lit(c, n, v, in.skin.xyz, in.rotation);
     if (material.params.z > 0.0) {
       let wide = real(material.params.z) + 1.5 * px;
       let vein = 1.0 - smoothstep(0.0, wide, abs(real(big.w + 0.3 * small.w)));
@@ -470,10 +550,17 @@ fn relief(at: vec3f) -> vec4f {
   if (SHADE == GLOW) {
     let facing = clamp(dot(n, v), 0.001, 1.0);
     c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
-  } else if (SHADE != WET && !CUT && !MADE) {
+  } else if (SHADE < STONE && SHADE != LIQUID && !CUT && !MADE) {
     c += real3(material.emissive);
   }
 
+  return finish(c, alpha, away, v);
+}
+
+// Fog, tone mapping and what the display wants. v points to the eye, which is so far away.
+fn finish(linear: real3, cover: real, away: f32, v: real3) -> vec4f {
+  var c = linear;
+  var alpha = cover;
   if (!BLEND) { alpha = 1.0; }
   // A branch on a uniform, so turning fog on never compiles a pipeline.
   if (view.fog_rate > 0.0 && SHADE != GRID) {
@@ -500,7 +587,12 @@ struct SkyRay { @builtin(position) clip: vec4f, @location(0) ray: vec3f }
 `;
 
 export function sceneShader(f16) {
-  return (f16 ? REAL_F16 : REAL) + BODY;
+  return (f16 ? REAL_F16 : REAL) + BODY + SURFACES;
+}
+
+/** The same with the shades from 60 up, which have entry points of their own. */
+export function goreShader(f16) {
+  return sceneShader(f16) + GORE;
 }
 
 /** Draws one mip level from the level above it. */

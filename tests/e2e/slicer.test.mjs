@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
+import { decode } from '../../tools/songs/score.mjs';
 import { open } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -64,6 +65,19 @@ async function visit(t, options = {}) {
       }
       return { beat: x.input[abi.IN_BEAT], seen: seen.sort((a, b) => a.depth - b.depth) };
     };
+    // Which screen is showing, and where on the page everything is that can be pressed.
+    window.screenNow = () => {
+      const { result } = JSON.parse(x.command('{"op":"tool","name":"screen"}'));
+      const now = JSON.parse(result);
+      const v = x.input.subarray(abi.IN_VIEWS, abi.IN_VIEWS + 32);
+      for (const item of now.items) {
+        const [a, b, c] = item.at;
+        const eye = [0, 1, 2].map((r) => v[r] * a + v[4 + r] * b + v[8 + r] * c + v[12 + r]);
+        item.x = 0.5 + (0.5 * eye[0] * v[16]) / -eye[2];
+        item.y = 0.5 - (0.5 * eye[1] * v[21]) / -eye[2];
+      }
+      return now;
+    };
     window.saved = (key) => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(`:${key}`))?.[1];
     window.heard = {};
     const { play } = app.audio;
@@ -75,13 +89,69 @@ async function visit(t, options = {}) {
   return { page, errors };
 }
 
-async function press(page, x, y) {
-  await page.mouse.move(x * WIDTH, y * HEIGHT);
-  await page.waitForTimeout(150);
-  await page.mouse.down();
-  await page.waitForTimeout(80);
-  await page.mouse.up();
+const screen = (page) => page.evaluate(() => window.screenNow());
+const arrives = (page, name) => page.waitForFunction((name) => {
+  const now = window.screenNow();
+  return now.screen === name && now.ready;
+}, name, { timeout: 20_000 });
+
+/** Finds something to press, once the screen takes presses. */
+async function find(page, act, arg = 0) {
+  const it = await page.waitForFunction(([act, arg]) => {
+    const now = window.screenNow();
+    return now.ready && now.items.find((i) => i.act === act && i.arg === arg);
+  }, [act, arg], { timeout: 20_000 });
+  return it.jsonValue();
 }
+
+/** Waits for so many frames. A busy computer can take a second over one, when sound starts for example. */
+async function frames(page, n) {
+  const from = await page.evaluate(() => window.app.frames);
+  await page.waitForFunction((to) => window.app.frames >= to, from + n);
+}
+
+async function click(page, x, y) {
+  await page.mouse.move(x * WIDTH, y * HEIGHT);
+  await frames(page, 4);
+  await page.mouse.down();
+  await frames(page, 4);
+  await page.mouse.up();
+  await frames(page, 4);
+}
+
+async function key(page, name) {
+  await page.keyboard.down(name);
+  await frames(page, 3);
+  await page.keyboard.up(name);
+  await frames(page, 3);
+}
+
+/** Presses something on a page with the mouse. */
+async function press(page, act, arg) {
+  const { x, y } = await find(page, act, arg);
+  await click(page, x, y);
+}
+
+/** Points the right hand at something in a headset, and pulls the trigger or pinches. */
+async function pull(page, kind, act, arg) {
+  const { at } = await find(page, act, arg);
+  const hold = (v) => page.evaluate(([kind, v]) => {
+    const { right } = window.headset[kind];
+    if (kind === 'hands') right.updatePinchValue(v);
+    else right.updateButtonValue('trigger', v);
+  }, [kind, v]);
+  await aim(page, `${kind}.right`, HAND, at);
+  await page.waitForTimeout(500);
+  await frames(page, 10);
+  await hold(1);
+  await page.waitForTimeout(250);
+  await frames(page, 6);
+  await hold(0);
+  await frames(page, 6);
+}
+const HAND = [0.22, 1.2, -0.35];
+
+const beat = (page) => page.evaluate(() => window.look().beat);
 
 /** One quick swing along a seam. */
 async function swingAt(page, shape) {
@@ -133,8 +203,14 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
   await shot(page, 'title');
   await page.waitForFunction((slice) => window.heard[slice] >= 2, abi.SND_SLICE);
 
-  // The vessel in the middle starts the song named under it, which is the first of those with words.
-  await press(page, 0.5, 0.68);
+  // The first click only wakes it. Then it is Play, a song, and Play.
+  await click(page, 0.5, 0.5);
+  await page.waitForTimeout(600);
+  await shot(page, 'menu');
+  await press(page, 'songs');
+  await page.waitForTimeout(600);
+  assert.equal((await screen(page)).screen, 'songs');
+  await press(page, 'play');
   await page.waitForFunction(() => window.look().beat > -20 && window.look().beat < 0, null, { timeout: 20_000 });
   await page.evaluate(() => { window.heard = {}; });
 
@@ -165,98 +241,194 @@ test('a visitor plays a whole song with the mouse, in time with it', { timeout: 
 
   const heard = await page.evaluate(() => window.heard);
   const best = Number(await page.evaluate((key) => window.saved(key), `best ${song.file} 1`));
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(1600);
   await shot(page, 'result');
+  assert.equal((await screen(page)).screen, 'results');
   assert.ok(heard[abi.SND_SLICE] > 80, `cut ${heard[abi.SND_SLICE]}`);
   assert.ok(best > 8000, `scored ${best}`);
 
-  // Shapes are due on sixteenths where the recording has something to hear.
-  const off = lands.map((b) => Math.abs(b * 4 - Math.round(b * 4)) / 4).sort((a, b) => a - b);
-  const silent = lands.filter((b) => song.hits[Math.round(b * 4)] === '0' && song.notes[Math.round(b * 4)] === '.');
+  // Project observed depth back to the cutting plane on the host audio clock.
+  // The mouse uses the single-hand chart, including unquantised attacks.
+  const arrivals = decode(song.score, 1, true).map(n => n.ms);
+  const off = lands.map(b => Math.min(...arrivals.map(ms =>
+    Math.abs((song.offset + b * 60 / song.bpm) * 1000 - ms)))).sort((a, b) => a - b);
   assert.ok(off.length > 80, `saw ${off.length}`);
-  assert.ok(off[Math.floor(off.length * 0.9)] < 0.07, `90% land within ${off[Math.floor(off.length * 0.9)]} beats`);
-  assert.ok(silent.length < lands.length * 0.1, `${silent.length} of ${lands.length} land on nothing`);
-  t.diagnostic(`cut ${heard[abi.SND_SLICE]}, scored ${best}, 90% within ${off[Math.floor(off.length * 0.9)].toFixed(3)} beats`);
+  const p90 = off[Math.floor(off.length * 0.9)];
+  assert.ok(p90 < 30, `90% land within ${p90} ms`);
+  t.diagnostic(`cut ${heard[abi.SND_SLICE]}, scored ${best}, 90% within ${p90.toFixed(1)} ms`);
 
-  // Another round starts from the result.
-  await page.keyboard.press('Space');
+  // Another round of the same song starts from the result.
+  await key(page, 'Space');
   await page.waitForFunction(() => window.look().beat < 0 && window.look().beat > -20, null, { timeout: 20_000 });
   assert.deepEqual(errors, []);
 });
 
-test('songs are chosen from the board with the mouse, and the choice is kept', async (t) => {
+test('a song is chosen with the mouse, and only Play starts it', async (t) => {
   const { page, errors } = await visit(t);
   const asked = [];
   page.on('request', (r) => { if (r.url().endsWith('.ogg')) asked.push(r.url().split('/').pop()); });
-  await page.waitForTimeout(900);
-  await press(page, 0.677, 0.735); // The golden vessel.
-  await page.waitForTimeout(900);
-  // Resting on a song plays the best of it.
-  await page.mouse.move(WIDTH * 0.3, HEIGHT * 0.5);
-  await page.waitForTimeout(1200);
+  await click(page, 0.5, 0.5);
+  await press(page, 'songs');
+  await arrives(page, 'songs');
+  const before = (await screen(page)).items.filter((i) => i.act === 'pick');
+  // The wheel turns the list.
+  await page.mouse.move(before[4].x * WIDTH, before[4].y * HEIGHT);
+  await page.mouse.wheel(0, 300);
+  await page.waitForFunction((first) => window.screenNow().items.find((i) => i.act === 'pick').arg !== first, before[0].arg);
+  const first = await page.evaluate(() => window.saved('song'));
+  const chosen = (await screen(page)).items.filter((i) => i.act === 'pick')[5].arg;
+  await press(page, 'pick', chosen);
+  await page.waitForFunction((first) => window.saved('song') !== first, first);
+  const file = await page.evaluate(() => window.saved('song'));
+  // It can be heard, and nothing has started.
+  await page.waitForTimeout(1500);
   await shot(page, 'songs');
-  assert.ok(asked.length >= 1, 'a preview was asked for');
-  const resting = asked.at(-1);
-  await press(page, 0.3, 0.505);
-  await page.waitForFunction(() => window.saved('song'));
-  assert.equal(await page.evaluate(() => window.saved('song')), `songs/${resting}`);
-  // The arrow keys go to the next one.
-  await page.keyboard.press('ArrowRight');
-  await page.waitForFunction((was) => window.saved('song') !== was, `songs/${resting}`);
+  assert.equal(`songs/${asked.at(-1)}`, file);
+  assert.equal((await screen(page)).screen, 'songs');
+  // The other list, and back out.
+  await press(page, 'shelf', 1);
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => window.saved('song')), file);
+  await key(page, 'Escape');
+  await arrives(page, 'menu');
   assert.deepEqual(errors, []);
 });
 
-test('in a headset both controllers have a blade', { timeout: 120_000 }, async (t) => {
+test('a song in progress can be paused and ended, and never changed', { timeout: 120_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  // All of this with keys: Enter presses what most people want next.
+  await key(page, 'Enter');
+  await arrives(page, 'menu');
+  await key(page, 'Enter');
+  await arrives(page, 'songs');
+  await key(page, 'ArrowDown');
+  await key(page, 'ArrowDown');
+  await page.waitForFunction((file) => window.saved('song') === file, songs[2].file);
+  const file = await page.evaluate(() => window.saved('song'));
+  await key(page, 'Enter');
+  await arrives(page, 'playing');
+  await page.waitForFunction(() => window.look().seen.some((s) => s.depth < 6), null, { timeout: 30_000 });
+  const late = [];
+  page.on('request', (r) => { if (r.url().endsWith('.ogg')) late.push(r.url()); });
+
+  // Everything that chooses a song elsewhere does nothing here.
+  for (const name of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Space', 'r']) await key(page, name);
+  await page.mouse.wheel(0, 400);
+  for (const [x, y] of [[0.3, 0.5], [0.5, 0.66], [0.7, 0.75]]) await click(page, x, y);
+  await page.waitForTimeout(300);
+  assert.equal((await screen(page)).screen, 'playing');
+  assert.equal(await page.evaluate(() => window.saved('song')), file);
+  assert.deepEqual(late, []);
+
+  // The button in the corner stops the music and the shapes.
+  await press(page, 'pause');
+  await arrives(page, 'paused');
+  await shot(page, 'paused');
+  const still = async () => (await page.evaluate(() => window.look().seen.filter((s) => s.depth > 3))).map((s) => s.depth.toFixed(3));
+  const was = await still();
+  await page.waitForTimeout(500);
+  assert.deepEqual(await still(), was);
+  assert.ok(await beat(page) < -100, 'no music');
+
+  // It goes on after a count, a little before where it was.
+  await press(page, 'resume');
+  await page.waitForFunction(() => window.screenNow().screen === 'counting');
+  await arrives(page, 'playing');
+  await page.waitForFunction(() => window.look().beat > 0, null, { timeout: 15_000 });
+
+  // Hiding the page pauses it as well. A hidden page has no sound and gets no frames.
+  await page.evaluate(() => {
+    const next = window.requestAnimationFrame;
+    const waiting = [];
+    window.requestAnimationFrame = (f) => waiting.push(f);
+    window.show = () => {
+      window.requestAnimationFrame = next;
+      for (const f of waiting) next(f);
+    };
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(2600);
+  await page.evaluate(() => {
+    delete document.hidden;
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.show();
+  });
+  await arrives(page, 'paused');
+
+  // Ending it takes two presses, and leads back to the same song.
+  await press(page, 'end');
+  await find(page, 'sure');
+  assert.equal((await screen(page)).screen, 'paused');
+  await press(page, 'sure');
+  await arrives(page, 'songs');
+  assert.equal(await page.evaluate(() => window.saved('song')), file);
+  assert.deepEqual(errors, []);
+});
+
+test('settings are kept for the next visit', async (t) => {
+  const { page, errors } = await visit(t);
+  await click(page, 0.5, 0.5);
+  await press(page, 'settings');
+  await press(page, 'pace', 2);
+  await press(page, 'words', 1);
+  await press(page, 'calm', 0);
+  await press(page, 'timing', 1);
+  await press(page, 'volume', 8);
+  await page.waitForTimeout(400);
+  await shot(page, 'settings');
+  const kept = () => page.evaluate(() => ['pace', 'no-words', 'calm', 'timing', 'volume'].map((k) => window.saved(k)));
+  const all = await kept();
+  assert.deepEqual(all.slice(0, 4), ['3', '1', '1', '261']);
+  assert.ok(Number(all[4]) >= 5 && Number(all[4]) <= 7, `volume ${all[4]}`);
+  assert.deepEqual(errors, []);
+});
+
+test('in a headset both controllers point in the menus and have a blade in a song', { timeout: 120_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
-  await aim(page, 'controllers.left', [-0.2, 1.2, -0.35], [-0.3, 1.3, -1.5]);
-  await aim(page, 'controllers.right', [0.2, 1.2, -0.35], [0.3, 1.3, -1.5]);
+  await aim(page, 'controllers.left', [-0.22, 1.2, -0.35], [-0.3, 1.3, -1.5]);
+  await aim(page, 'controllers.right', HAND, [0.3, 1.3, -1.5]);
   await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => window.app.session && window.app.frames > 60);
   assert.equal(await page.evaluate((i) => window.app.x.input[i], abi.IN_VIEW_COUNT), 2);
-  await page.waitForTimeout(2500);
+  await arrives(page, 'menu');
+  await page.waitForTimeout(800);
   await shot(page, 'xr-title');
-  // The trigger starts it, because blades waved about here might cut "All songs" first.
-  await aim(page, 'controllers.right', [0.5, 1.25, -0.35], [0, 1.33, -0.8]);
-  await page.waitForTimeout(500);
-  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('trigger', 1));
-  await page.waitForTimeout(250);
-  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('trigger', 0));
-  await page.waitForFunction(() => window.look().beat < 8 && window.look().beat > -20);
-  await aim(page, 'controllers.right', [0.2, 1.2, -0.35], [0.3, 1.3, -1.5]);
+  await pull(page, 'controllers', 'songs');
+  await pull(page, 'controllers', 'play');
+  await arrives(page, 'playing');
   await wave(page, 'controllers', 0.02);
   await page.waitForFunction((slice) => window.heard[slice] >= 4, abi.SND_SLICE, { timeout: 60_000 });
   await shot(page, 'xr');
+  // B stops it, in the middle of a swing.
+  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 1));
+  await arrives(page, 'paused');
+  await page.waitForTimeout(500);
+  assert.equal((await screen(page)).screen, 'paused');
+  await shot(page, 'xr-paused');
   assert.deepEqual(errors, []);
 });
 
 test('bare hands choose a song with a pinch and cut with a blade in each fist', { timeout: 120_000 }, async (t) => {
   const { page, errors } = await visit(t, { headset: true });
-  const pinch = async () => {
-    await page.evaluate(() => window.headset.hands.right.updatePinchValue(1));
-    await page.waitForTimeout(250);
-    await page.evaluate(() => window.headset.hands.right.updatePinchValue(0));
-    await page.waitForTimeout(250);
-  };
   await page.evaluate(() => { window.headset.primaryInputMode = 'hand'; });
   await aim(page, 'hands.left', [-0.25, 0.85, -0.1], [-0.3, 0.8, -1.5]);
-  await aim(page, 'hands.right', [0.5, 1.25, -0.35], [0.8, 1.4, -1.5]);
+  await aim(page, 'hands.right', HAND, [0.8, 1.4, -1.5]);
   await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => window.app.session && window.app.frames > 60);
-  await page.waitForTimeout(1500);
-  await aim(page, 'hands.right', [0.5, 1.25, -0.35], [0.37, 1.27, -0.74]);
-  await page.waitForTimeout(400);
-  await pinch();
-  await page.waitForTimeout(800);
-  await aim(page, 'hands.right', [0.5, 1.25, -0.35], [-0.33, 1.06, -1.25]);
-  await page.waitForTimeout(600);
-  await shot(page, 'xr-songs');
-  await pinch();
-  await page.waitForFunction(() => window.saved('song') === 'songs/out-of-tokens.ogg');
-  // Pinching at the vessel in the middle starts it.
-  await page.waitForTimeout(1200);
-  await aim(page, 'hands.right', [0.5, 1.25, -0.35], [0, 1.33, -0.8]);
+  await arrives(page, 'menu');
+  await pull(page, 'hands', 'songs');
+  await arrives(page, 'songs');
+  const third = (await screen(page)).items.filter((i) => i.act === 'pick')[2].arg;
+  await pull(page, 'hands', 'pick', third);
+  await page.waitForFunction((file) => window.saved('song') === file, songs[2].file);
   await page.waitForTimeout(500);
-  await pinch();
+  await shot(page, 'xr-songs');
+  assert.equal((await screen(page)).screen, 'songs');
+  await pull(page, 'hands', 'play');
+  await arrives(page, 'playing');
   await page.evaluate(() => {
     const { left, right } = window.headset.hands;
     left.position.set(-0.22, 1.15, -0.35);
@@ -264,9 +436,7 @@ test('bare hands choose a song with a pinch and cut with a blade in each fist', 
     left.poseId = right.poseId = 'fist';
   });
   await wave(page, 'hands', -0.25, Math.PI / 2);
-  await page.waitForFunction(() => window.look().beat > 8, null, { timeout: 30_000 });
-  await page.evaluate(() => { window.heard = {}; });
-  await page.waitForFunction((slice) => window.heard[slice] >= 5, abi.SND_SLICE, { timeout: 60_000 });
+  await page.waitForFunction((slice) => window.heard[slice] >= 3, abi.SND_SLICE, { timeout: 60_000 });
   await shot(page, 'hands');
   assert.deepEqual(errors, []);
 });

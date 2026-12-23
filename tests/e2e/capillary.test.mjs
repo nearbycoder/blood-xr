@@ -265,3 +265,66 @@ for (const blend of ['alpha-blend', 'additive']) {
     assert.deepEqual(errors, []);
   });
 }
+
+test('in a headset a stick walks round the drawing, and a bare hand teleports without holding or drawing', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
+  const stick = (side, x, y) => page.evaluate(([side, x, y]) => window.headset.controllers[side].updateAxes('thumbstick', x, y), [side, x, y]);
+  const eye = () => page.evaluate((i) => [...window.app.x.input.slice(i, i + 3)], abi.IN_HEAD);
+  await stick('left', 1, 0);
+  await page.waitForTimeout(900);
+  await stick('left', 0, -1);
+  await page.waitForTimeout(1700);
+  await stick('left', 0, 0);
+  // Round to face the drawing again.
+  await stick('right', -1, 0);
+  await page.waitForFunction(([at, turn]) => {
+    const [x, y, z, w] = window.app.x.input.slice(at + 3, at + 7);
+    return Math.atan2(2 * (w * y + x * z), 1 - 2 * (x * x + y * y)) > turn;
+  }, [abi.IN_HEAD, 1.9]);
+  await stick('right', 0, 0);
+  await page.waitForTimeout(6000);
+  await page.screenshot({ path: 'dist/shots/capillary-vr-round.png' });
+  const there = await eye();
+  assert.ok(there[2] < -1.8, `walked to ${there}`);
+  /** The foot of the tree, looking all round for it, because only what is in view is drawn. */
+  const root = async () => {
+    let low = [0, 9, 0];
+    for (let i = 5; i >= 0; i--) {
+      await page.evaluate((a) => window.headset.quaternion.set(0, Math.sin(a / 2), 0, Math.cos(a / 2)), (i * Math.PI) / 3);
+      await page.waitForTimeout(120);
+      for (const v of await vessels(page)) if (v.at[1] < low[1]) low = v.at;
+    }
+    assert.ok(low[1] < 9, 'no tree');
+    return low;
+  };
+  await page.evaluate(() => {
+    const { headset } = window;
+    headset.primaryInputMode = 'hand';
+    headset.hands.left.position.set(-0.3, 0.8, 0);
+    headset.hands.right.position.set(0.25, 1.15, -0.25);
+    // Down, and well to the right of what stands in the middle.
+    const [down, aside] = [0.35, -0.5];
+    headset.hands.right.quaternion.set(-Math.sin(down) * Math.cos(aside), Math.sin(aside) * Math.cos(down), Math.sin(down) * Math.sin(aside), Math.cos(down) * Math.cos(aside));
+    headset.hands.right.poseId = 'default';
+  });
+  await page.waitForTimeout(1200);
+  const before = await root();
+  const pose = (id) => page.evaluate((id) => { window.headset.hands.right.poseId = id; }, id);
+  await pose('finger-gun');
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: 'dist/shots/capillary-vr-arc.png' });
+  await pose('fist');
+  await page.waitForTimeout(300);
+  await pose('default');
+  await page.waitForTimeout(400);
+  const landed = await eye();
+  assert.ok(Math.hypot(landed[0] - there[0], landed[2] - there[2]) > 0.4, `from ${there} to ${landed}`);
+  const after = await root();
+  assert.ok(Math.hypot(...before.map((v, i) => v - after[i])) < 0.02, `the drawing went from ${before} to ${after}`);
+  assert.equal(await kept(page), '', 'closing the hand drew something');
+  assert.equal(await page.evaluate(() => window.app.error), null);
+  assert.deepEqual(errors, []);
+});

@@ -65,6 +65,7 @@ fn Rig.run(mut r: Rig, frames: u64) {
     for _ in 0..frames {
         r.input[bxr.abi.IN_TIME] = r.input[bxr.abi.IN_TIME] + r.input[bxr.abi.IN_DT]
         let f = bxr.input.Frame.decode(r.input)
+        r.w.rig.apply(mut f)
         r.w.begin()
         update(mut r.g, mut r.w, f)
         r.w.finish(f, mut r.out, mut r.inst, mut r.draws, mut r.events, mut r.env)
@@ -269,7 +270,7 @@ test "an agent can set the pace, change the view and point something out" {
     assert said.contains("Mitral valve")
     r.run(5)
     assert r.g.tag.label == 7
-    let saved = tool(mut r.g, mut r.w, "@save", "")
+    let saved = keep(r.g)
     r.g.view(mut r.w, false, false)
     r.g.pace = Pace {}
     let _ = tool(mut r.g, mut r.w, "@load", saved)
@@ -298,4 +299,81 @@ test "a warm frame allocates nothing, and stays within what a headset can draw" 
         if round == 2 { assert std.perf.heap_allocs() == before }
     }
     assert draws < 150 && triangles < 200000
+}
+
+/// Pushes a stick. Ahead is negative.
+fn Rig.stick(mut r: Rig, h: u64, x: f32, y: f32) {
+    let k = bxr.abi.IN_HANDS + h * bxr.abi.HAND_STRIDE
+    r.input[k + bxr.abi.HAND_STICK_X] = x
+    r.input[k + bxr.abi.HAND_STICK_Y] = y
+}
+
+/// From the middle of the basin to the eye, along the floor.
+fn Rig.off(r: Rig) -> math.Vec2 {
+    let c = r.w.pos(r.g.theatre.root)
+    let eye = r.w.rig.point_to_world(v3(0.0, 1.6, 0.0))
+    math.Vec2.new(eye.x - c.x, eye.z - c.z)
+}
+
+test "a stick walks all round it, and the board and the cut come along" {
+    let r = stand()
+    r.enter(bxr.abi.MODE_VR)
+    let heart = r.g.home
+    // Straight ahead is the basin.
+    r.stick(0, 0.0, -1.0)
+    r.run(100)
+    assert r.off().length() > BASIN + 0.15 && r.off().length() < 0.8
+    // Right, on past it, and across behind it.
+    let nearest: f32 = 9.0
+    let furthest: f32 = 0.0
+    for leg in [(1.0f32, 0.0f32, 50u64), (0.0, -1.0, 75), (-1.0, 0.0, 40)] {
+        r.stick(0, leg.0, leg.1)
+        for _ in 0..leg.2 {
+            r.run(1)
+            nearest = smaller(nearest, r.off().length())
+            furthest = larger(furthest, r.off().length())
+        }
+    }
+    r.stick(0, 0.0, 0.0)
+    assert nearest > BASIN && furthest < 2.0
+    assert r.off().y < -0.6
+    r.run(300)
+    // It is where it was, and the board has come round.
+    assert r.g.home == heart
+    let to = r.off().normalize_or_zero()
+    assert r.g.sheet.panel.pose().rot.mul_vec3(math.Vec3.Z).dot(v3(to.x, 0.0, to.y)) > 0.8
+    r.g.view(mut r.w, true, false)
+    r.run(100)
+    if r.g.slice() is .Some(s) { assert s.normal.dot(v3(to.x, 0.0, to.y)) > 0.9 && s.normal.y.abs() < 0.01 } else { assert false }
+    // Leaving puts everything back.
+    r.input[bxr.abi.IN_MODE] = 0.0
+    r.run(3)
+    assert r.w.rig.pos.length() < 0.01 && r.g.desk == 0.0
+}
+
+test "the floor is under the feet of anyone, tall or sitting" {
+    let r = stand()
+    for tall in [1.15f32, 1.6, 1.95] {
+        r.input[bxr.abi.IN_MODE] = 0.0
+        r.run(2)
+        r.input[bxr.abi.IN_HEAD + 1] = tall
+        r.enter(bxr.abi.MODE_VR)
+        let floor = r.w.pos(r.g.theatre.root).y + r.w.pos(r.g.theatre.ground).y
+        assert floor.abs() < 0.001
+    }
+}
+
+test "walking round it allocates nothing" {
+    let r = stand()
+    r.enter(bxr.abi.MODE_VR)
+    let before: u64 = 0
+    for round in 0..4u64 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        for leg in [(1.0f32, 0.0f32), (0.0, -1.0), (-1.0, 0.0), (0.0, 1.0)] {
+            r.stick(0, leg.0, leg.1)
+            r.stick(1, leg.0, 0.0)
+            r.run(70)
+        }
+    }
+    assert std.perf.heap_allocs() == before
 }

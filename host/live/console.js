@@ -26,6 +26,11 @@ select { height: 26px; max-width: 150px; border: 0; border-radius: 6px; backgrou
 .free { display: flex; align-items: center; gap: 8px; margin: 0 14px 8px; font-size: 13px; color: #aeb3bd; cursor: pointer; }
 .free input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #b3121d; }
 .model select { flex: 1; min-width: 0; max-width: none; } .model select + select { flex: none; }
+.voice { display: grid; gap: 8px; margin: 0 14px 8px; padding: 10px; border-radius: 8px; background: #2a2e37; font-size: 13px; }
+.voice p { margin: 0; color: #aeb3bd; }
+.row { display: flex; align-items: center; gap: 8px; }
+.row select { flex: 1; min-width: 0; max-width: none; padding: 0 6px; }
+.row input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #b3121d; }
 form { display: flex; gap: 8px; padding: 0 10px 10px; }
 input { flex: 1; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid #3a3f4a; border-radius: 8px; background: #14161a; }
 input::placeholder { color: #9ba1ac; }
@@ -37,6 +42,9 @@ button.x { height: 26px; padding: 0 8px; background: none; }
 :focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
 [hidden] { display: none !important; }`;
 
+/** The speeds that tools/live/voices.mjs knows. */
+const PACES = [[0.8, 'Slower'], [1, 'Its own'], [1.25, 'Faster'], [1.5, 'Much faster']];
+
 const make = (tag, props = {}, ...kids) => {
   const e = Object.assign(document.createElement(tag), props);
   e.append(...kids);
@@ -47,10 +55,16 @@ export function createConsole(live) {
   const host = make('bxr-live-console');
   const root = host.attachShadow({ mode: 'closed' });
   const dot = make('i'), title = make('span', { textContent: 'Connecting' });
-  const mute = make('button', { type: 'button', className: 'x', textContent: 'Sound on', title: 'Read answers aloud' });
+  const tune = make('button', { type: 'button', className: 'x', textContent: 'Voice', ariaExpanded: 'false', hidden: !live.voice.canSpeak });
   const who = make('select', { hidden: true, ariaLabel: 'Which agent' });
   const halt = make('button', { type: 'button', className: 'x', textContent: 'Stop', hidden: true });
-  const head = make('header', {}, dot, title, who, halt, mute);
+  const head = make('header', {}, dot, title, who, halt, tune);
+  const voice = make('select', { ariaLabel: 'Voice' }), try_ = make('button', { type: 'button', className: 'x', textContent: 'Hear it' });
+  const pace = make('select', { ariaLabel: 'How fast' }, ...PACES.map(([value, textContent]) => make('option', { value, textContent })));
+  const aloud = make('input', { type: 'checkbox' });
+  const about = make('p');
+  const choice = make('div', { className: 'row' }, voice, try_), speed = make('label', { className: 'row' }, 'Pace', pace);
+  const voices = make('div', { className: 'voice', hidden: true }, choice, about, speed, make('label', { className: 'row' }, aloud, 'Read answers aloud'));
   const wish = make('pre'), asks = make('b');
   const refuse = make('button', { type: 'button', textContent: 'Refuse' }), allow = make('button', { type: 'button', textContent: 'Allow once' });
   const asking = make('div', { className: 'ask', hidden: true, role: 'alertdialog' }, asks, wish, refuse, allow);
@@ -83,7 +97,7 @@ export function createConsole(live) {
     permit.hidden = await live.voice.allow();
     add('note', permit.hidden ? 'The microphone is ready, in VR too.' : 'The browser refused the microphone. Allow it for this page next to the address.');
   };
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, model, freely, log, asking, chosen, hearing, permit, form));
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, log, asking, chosen, hearing, permit, form));
   if (live.voice.supported) live.voice.microphone().then((state) => { permit.hidden = state !== 'prompt'; });
 
   // One button at a time: talk while the box is empty, send once it isn't.
@@ -100,11 +114,12 @@ export function createConsole(live) {
   };
   talk.onpointerdown = talk.onkeydown = press(true);
   talk.onpointerup = talk.onpointercancel = talk.onkeyup = press(false);
-  mute.onclick = () => {
-    live.muted = !live.muted;
-    mute.textContent = live.muted ? 'Sound off' : 'Sound on';
-    if (live.muted) live.voice.quiet();
-  };
+  tune.onclick = () => { voices.hidden = !voices.hidden; tune.ariaExpanded = String(!voices.hidden); };
+  // Hearing it is how to choose.
+  voice.onchange = () => { live.setVoice(voice.value); live.sampleVoice(voice.value); };
+  try_.onclick = () => live.sampleVoice(voice.value);
+  pace.onchange = () => { live.setSpeed(Number(pace.value)); live.sampleVoice(voice.value); };
+  aloud.onchange = () => { live.muted = !aloud.checked; };
   drop.onclick = () => live.clearPicked();
 
   refuse.onclick = () => live.decide(false);
@@ -114,7 +129,7 @@ export function createConsole(live) {
   which.onchange = () => live.useModel(which.value);
   effort.onchange = () => live.useModel(undefined, effort.value);
   free.onchange = () => live.setAsking(!free.checked);
-  let listed = '', offered = '';
+  let listed = '', offered = '', voiced = '';
   const offer = ({ list, model: now, effort: how }) => {
     const text = JSON.stringify([list, now, how]);
     if (text === offered) return;
@@ -137,6 +152,16 @@ export function createConsole(live) {
       listed = list;
       who.replaceChildren(...s.agents.map((a) => make('option', { value: a.id, textContent: a.name, selected: a.id === s.agent.id })));
     }
+    if (JSON.stringify(s.voices) !== voiced) {
+      voiced = JSON.stringify(s.voices);
+      voice.replaceChildren(...s.voices.map((v) => make('option', { value: v.id, textContent: v.name })));
+    }
+    choice.hidden = about.hidden = speed.hidden = !s.voices.length;
+    voice.value = s.voice;
+    about.textContent = s.voices.find((v) => v.id === s.voice)?.about ?? '';
+    pace.value = s.speed;
+    aloud.checked = !s.muted;
+    tune.textContent = s.muted ? 'Voice off' : 'Voice';
     offer(s.models);
     freely.hidden = !s.agent.id;
     free.checked = !s.agent.asks;

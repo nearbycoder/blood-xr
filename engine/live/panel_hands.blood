@@ -1,8 +1,13 @@
 /// Hands on the companion: when it takes one from the experience, and what is drawn in its place.
 namespace bxr.live.panel
 
+/// What a hand is on.
+@derive(Copy, Eq)
+enum Surface { Nothing, Main, Bar, Pill, Wrist, Caption }
+
 @derive(Copy)
 struct Reach {
+    of: Surface = Surface.Nothing
     /// The panel has this hand, and the experience doesn't see it.
     caught: bool = false
     /// Pressing or holding something of the experience's. Such a hand can cross the panel freely.
@@ -19,44 +24,38 @@ struct Reach {
 const NEAR: f32 = 0.05
 const BEHIND: f32 = 0.05
 /// Farther than this it is part of the scenery.
-const REACH: f32 = 2.5
+const REACH: f32 = 6.0
 /// A hand that has the panel keeps it a little past the edge, or it would flicker between the two.
 const EDGE: f32 = 0.02
 
-/// What touches: the index finger, or the front of a controller.
-fn fingertip(f: bxr.input.Frame, h: bxr.input.HandState, i: u64) -> Option<math.Vec3> {
-    if !h.tracked { return .None }
-    if h.source == .Controller { return .Some(h.aim.pos) }
-    if h.source == .Hand && f.has_joints(i) { return .Some(f.joint_pos(i, bxr.input.JOINT_INDEX_TIP)) }
-    .None
-}
-
 fn into(pose: bxr.input.Pose, at: math.Vec3) -> math.Vec3 { pose.rot.conjugate().mul_vec3(at.sub(pose.pos)) }
-
-/// Whether the hand is doing something. A pointing finger leaves the others curled, which reads as a
-/// grab, and it is how people poke.
-fn holding(h: bxr.input.HandState) -> bool {
-    h.select.held || h.grab.held && !(h.source == .Hand && h.shape.gesture == .Point)
-}
 
 /// The panel isn't there for this hand.
 fn let_go(mut r: Reach, h: bxr.input.HandState) {
-    let down = holding(h)
+    let down = bxr.ui.holding(h)
     // What it still holds down was meant for the panel.
     if r.caught && down { return }
     r = Reach { busy: down }
 }
 
+/// How far from this hand a panel is: 0 when it is close enough to touch, else along its ray.
+fn meets(p: bxr.ui.Panel, h: bxr.input.HandState, tip: Option<math.Vec3>, slack: f32) -> Option<f32> {
+    if tip is .Some(t) { if touches(p, t, slack) { return .Some(0.0) } }
+    aimed(p, h.aim, slack)
+}
+
+fn touches(p: bxr.ui.Panel, tip: math.Vec3, slack: f32) -> bool {
+    let half = p.extent().scale(0.5)
+    let at = into(p.pose(), tip)
+    at.x.abs() < half.x + slack && at.y.abs() < half.y + slack && at.z < NEAR + slack && at.z > -BEHIND
+}
+
 fn feed(mut p: bxr.ui.Panel, mut r: Reach, h: bxr.input.HandState, tip: Option<math.Vec3>, i: u64) -> Option<bxr.ui.Event> {
     if !h.live { r = Reach {}; return .None }
-    let down = holding(h)
-    let half = p.extent().scale(0.5)
+    let down = bxr.ui.holding(h)
     let slack = if r.caught { EDGE } else { 0.0 }
     let near = false
-    if tip is .Some(t) {
-        let at = into(p.pose(), t)
-        near = at.x.abs() < half.x + slack && at.y.abs() < half.y + slack && at.z < NEAR + slack && at.z > -BEHIND
-    }
+    if tip is .Some(t) { near = touches(p, t, slack) }
     let ray = aimed(p, h.aim, slack)
     let on = near || ray is .Some(_)
     if on && !r.busy { r.caught = true }
@@ -106,7 +105,7 @@ struct Pens {
     size: math.Vec2
 }
 
-const PALE: u32 = 0xe9ecef
+const PALE: u32 = 0xf3e6da
 const MARK: u32 = 0xffc94d
 
 fn tint(hex: u32) -> u32 {
@@ -126,7 +125,7 @@ fn Pens.new(mut w: bxr.World) -> Pens {
     let stroke = w.mesh(bxr.geo.cuboid(math.Vec3.ONE))
     let ball = w.mesh(bxr.geo.sphere(1.0))
     let joints: Vec<bxr.Entity> = []
-    for _ in 0..bxr.abi.JOINT_COUNT * 2 { joints.push(hidden(mut w, ball, flat, 0x8d949b)) }
+    for _ in 0..bxr.abi.JOINT_COUNT * 2 { joints.push(hidden(mut w, ball, flat, 0xc99a8c)) }
     let corners: Vec<bxr.Entity> = []
     for _ in 0..8u64 { corners.push(hidden(mut w, stroke, flat, MARK)) }
     Pens {
@@ -135,6 +134,21 @@ fn Pens.new(mut w: bxr.World) -> Pens {
         joints, drawn: [false; 2], boned: [false; 2], corners, marked: false, middle: math.Vec3.ZERO, size: math.Vec2.ZERO
     }
 }
+
+/// The material they are drawn with, for others that are flat and white.
+fn Pens.ink(s: Pens, w: bxr.World) -> bxr.MaterialId { w.material_of(s.corners[0]) }
+
+/// Another set for the same world.
+fn Pens.twin(s: Pens, mut w: bxr.World) -> Pens {
+    let flat = w.material_of(s.corners[0])
+    let stroke = w.mesh_of(s.corners[0])
+    let corners: Vec<bxr.Entity> = []
+    for _ in 0..8u64 { corners.push(hidden(mut w, stroke, flat, MARK)) }
+    Pens { rays: s.rays, dots: s.dots, joints: [], drawn: [false; 2], boned: [false; 2], corners, marked: false, middle: math.Vec3.ZERO, size: math.Vec2.ZERO }
+}
+
+/// Another colour for the marker.
+fn Pens.dye(s: Pens, mut w: bxr.World, colour: u32) { for e in s.corners { w.set_color(e, tint(colour)) } }
 
 /// A caught hand is gone from the experience, so the panel draws it: a ray and a dot, and in VR,
 /// where nobody can see their own hands, the hand.

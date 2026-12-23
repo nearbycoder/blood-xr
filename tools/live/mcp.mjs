@@ -1,5 +1,5 @@
 // The MCP server an agent starts: JSON-RPC on standard input and output, and a Bridge for pages.
-// `node tools/live/mcp.mjs [--wifi] [--experience name] [--port n] [--forget]`
+// `node tools/live/mcp.mjs [--wifi] [--experience name] [--port n] [--voice name] [--forget]`
 //
 // `--join <folder>`, or BXR_LIVE_JOIN, is for an app that tools/live/agents started: it carries the
 // messages to the Bridge that is already running, instead of starting another.
@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { joinDoor } from './agents/door.mjs';
 import { Bridge } from './bridge.mjs';
 import { INSTRUCTIONS, createTools } from './tools.mjs';
+import { VOICES, voiceCalled } from './voices.mjs';
 
 const MODERN = ['2026-07-28'];
 const LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -24,8 +25,12 @@ export function parseArgs(argv) {
     const a = argv[i];
     if (a === '--wifi' || a === '--forget') options[a.slice(2)] = true;
     else if (a === '--no-watch') options.watch = false;
-    else if ((a === '--port' || a === '--experience') && argv[i + 1]) options[a.slice(2)] = a === '--port' ? Number(argv[++i]) : argv[++i];
-    else throw new Error(`Unknown option ${a}. Options: --wifi, --experience <name>, --port <n>, --forget, --no-watch.`);
+    else if (a === '--voice') {
+      const found = voiceCalled(argv[++i]);
+      if (!found) throw new Error(`--voice takes one of ${VOICES.map((v) => v.id).join(', ')}.`);
+      options.voice = found.id;
+    } else if ((a === '--port' || a === '--experience') && argv[i + 1]) options[a.slice(2)] = a === '--port' ? Number(argv[++i]) : argv[++i];
+    else throw new Error(`Unknown option ${a}. Options: --wifi, --experience <name>, --port <n>, --voice <name>, --forget, --no-watch.`);
   }
   if (options.port !== undefined && !(Number.isInteger(options.port) && options.port >= 0 && options.port < 65536)) throw new Error('--port takes a port number.');
   return options;
@@ -101,6 +106,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && joining) {
   try { bridge = await Bridge.start(parseArgs(process.argv.slice(2))); } catch (e) { console.error(e.message); process.exit(2); }
   // Standard output belongs to the protocol; people read this on standard error.
   console.error(`Blood XR live editing at ${bridge.addresses.join(' or ')}`);
+  // An agent may keep this open all day without a page, so the voices wait for the first one.
+  bridge.on('voice', (text) => console.error(text));
+  bridge.once('joined', () => bridge.voice.start());
   const receive = createServer(bridge, (m) => process.stdout.write(`${JSON.stringify(m)}\n`));
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   lines.on('line', (line) => { if (line.trim() && line.length <= MAX_LINE) receive(line); });

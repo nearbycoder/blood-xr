@@ -42,6 +42,11 @@ pub const TOOLS: str = r#"[{
 
 /// Where the drawing starts out: in front of a standing player, at the height of the chest.
 const HOME: math.Vec3 = math.Vec3 { x: 0.0, y: 1.66, z: -1.45 }
+/// How far from the middle people can walk, to each side.
+const WANDER: f32 = 3.5
+/// How much bigger the shell is than it was shaped, so that it still holds its vessels after moving with
+/// someone to a corner.
+const ROOMY: f32 = 1.6
 const DISH: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.5 }
 /// Top of the bowl.
 const BOWL: f32 = 0.995
@@ -79,6 +84,9 @@ pub struct Game {
     flesh: Flesh
     tray: Tray
     track: bxr.input.Tracker
+    pub loco: bxr.interact.Locomotion
+    /// The hand moved the player and hasn't opened since, so it neither draws nor holds.
+    tied: [bool; 2]
     pub at: bxr.input.Pose
     pub scale: f32
     pub kind: u32
@@ -138,6 +146,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     })
     let e = w.spawn(w.mesh(shell_mesh()), shell, math.Vec3.new(0.0, 1.6, 0.0))
     w.set_name(e, "shell")
+    w.set_scale(e, math.Vec3.splat(ROOMY))
     w.set_pickable(e, false)
     room.push(e)
     let threads = w.material(bxr.Material {
@@ -176,6 +185,12 @@ pub fn setup(mut w: bxr.World) -> Game {
     let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let look = bxr.interact.Look.new(mut w)
     let tray = Tray.new(mut w, flesh, kit, look)
+    let loco = bxr.interact.Locomotion.new(mut w, look)
+    loco.teleport.ground.push(bxr.interact.Ground { center: math.Vec3.ZERO, half: math.Vec2.new(WANDER, WANDER) })
+    loco.teleport.walls.push(math.Aabb.new(DISH, DISH))
+    // A fist holds the drawing wherever it is made, and arms run and thumbs go up from a fist.
+    loco.run.on = false
+    loco.hand_turn = false
     let hint = bxr.ui.Text.new(
         mut w, kit, "Drag to draw. It grows.", bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY },
         bxr.ui.TextStyle { size: 0.034, align: .Center, color: 0xf6e9d4 },
@@ -183,7 +198,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     hint.show(mut w, false)
     let sky = w.env
     Game {
-        plant: Plant.new(7), flesh, tray, track: bxr.input.Tracker.new(), at: bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY }
+        plant: Plant.new(7), flesh, tray, track: bxr.input.Tracker.new(), loco, tied: [false; 2], at: bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY }
         scale: 1.0, kind: ARTERY, tool: 99, sym: Symmetry {}, brush: [Brush {}; 2], hold: Hold {}, showing: false, started: false
         scene: 0, scene_time: 0.0, cue: 0, idle: 0.0, ghost: Ghost.new(), unsaved: false, kept: false, quiet: 0.0, strokes: 0, hint, hint_time: 0.0, told: 0, held: false
         light, axis, room, dish: [dish, stem], rise: 1.0, sky, blend: 0, mode: bxr.abi.MODE_FLAT, beat: 0.0, tick_wait: 0.0, note: 0, planes_done: false
@@ -209,15 +224,40 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     chosen[MIRROR] = g.sym.mirror
     chosen[WHEEL] = g.sym.wheel
     if g.tray.update(mut w, f, g.track, actors, chosen) is .Some(k) { g.choose(mut w, k) }
+    g.walk_about(mut w, f, actors)
 
     g.carry(f, actors)
     for h in 0..2u64 { g.draw_with(mut w, f, h, actors[h], dt) }
     g.perform(f, dt)
     g.plant.step(dt)
     g.sing(mut w, f, dt)
+    // The light in the shell and on the floor is drawn for an eye in the middle, so they go where the eye
+    // goes. The vessels in the shell stay, and slide past.
+    w.set_pos(g.room[0], math.Vec3.new(f.head.pos.x, 1.6, f.head.pos.z))
+    w.set_pos(g.room[2], math.Vec3.new(f.head.pos.x, 0.0, f.head.pos.z))
     g.flesh.show(mut w, mut g.plant, g.at, g.scale, f.head.pos, dt)
     g.guides(mut w, f, dt)
     g.keep(mut w, dt)
+}
+
+/// Round the drawing and through it. A hand that draws, holds or picks a tool moves nobody by its shape.
+priv fn Game.walk_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2]) {
+    // The bowl stands in the way while it is up.
+    let at = g.world(DISH.sub(HOME))
+    let up = g.rise > 0.3 && g.blend == bxr.abi.BLEND_OPAQUE
+    let half: f32 = if up { 0.215 * g.scale } else { 0.0 }
+    let low: f32 = if up { 0.0 } else { -20.0 }
+    g.loco.teleport.walls[0] = math.Aabb.new(math.Vec3.new(at.x - half, low, at.z - half), math.Vec3.new(at.x + half, low + 1.07 * g.scale, at.z + half))
+    for h in 0..2u64 {
+        g.loco.mute[h] = g.brush[h].pen.on || g.brush[h].erasing || g.hold.hands != 0 || g.tray.busy(h) || (h == 0 && g.track.hands[0].palm_to_face)
+    }
+    let moved = g.loco.step(mut w, g.track, f)
+    for h in 0..2u64 {
+        if g.loco.busy[h] && g.track.hands[h].source == .Hand { g.tied[h] = true }
+        else if !actors[h].grab.held && !actors[h].select.held { g.tied[h] = false }
+        // A leap isn't a line.
+        if moved.jumped { g.brush[h].pen.lift(mut g.plant); g.brush[h].erasing = false }
+    }
 }
 
 // ── Coming in ──────────────────────────────────────────────────────────────────────────────────
@@ -253,11 +293,12 @@ priv fn Game.enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     for h in 0..2u64 { g.brush[h].pen.lift(mut g.plant) }
     g.hold = Hold {}
     g.planes_done = false
+    // Every visit starts in the middle.
+    w.rig = bxr.input.Rig {}
     // Somebody who sits, or is small, gets the drawing at their own height.
     g.go_home()
     if f.mode != bxr.abi.MODE_FLAT && f.head.pos.y > 0.5 {
-        g.at.pos = f.rig.point_to_world(HOME.add(math.Vec3.Y.scale(std.f32.clamp(f.head.pos.y - f.rig.pos.y - 1.6, -0.6, 0.3))))
-        g.at.rot = math.Quat.from_rotation_y(f.rig.yaw)
+        g.at.pos = HOME.add(math.Vec3.Y.scale(std.f32.clamp(f.head.pos.y - f.rig.pos.y - 1.6, -0.6, 0.3)))
     }
     if g.strokes == 0 { g.hint_time = 0.0 }
 }
@@ -337,7 +378,7 @@ priv fn Game.draw_with(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, h: u64
     let paper = on_paper(s.source)
     let target = g.pen_point(f, h, a)
     if paper && h == 1 && a.active && !g.tray.busy(h) { w.point_at(target.distance(a.aim.pos)) }
-    if a.select.down && a.active && !g.tray.busy(h) && g.hold.hands == 0 && !(s.source == .Hand && s.palm_to_face) {
+    if a.select.down && a.active && !g.tied[h] && !g.tray.busy(h) && g.hold.hands == 0 && !(s.source == .Hand && s.palm_to_face) {
         g.clear_stage()
         b.time = 0.0
         b.speed = 0.0
@@ -479,7 +520,9 @@ priv fn Game.carry(mut g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor;
     let grips: [bool; 2] = [false; 2]
     for h in 0..2u64 {
         let s = g.track.hands[h]
-        grips[h] = s.grab.held && (s.source == .Controller || (s.source == .Hand && !s.select.held))
+        // With the index finger straight it is no fist, but on its way to an L, which is for teleporting.
+        let fist = !s.select.held && !g.tied[h] && (g.hold.hands != 0 || s.shape.curl[bxr.input.INDEX] > 0.45)
+        grips[h] = s.grab.held && (s.source == .Controller || (s.source == .Hand && fist))
     }
     let pinches = g.track.hands[0].source == .Hand && g.track.hands[1].source == .Hand
         && g.track.hands[0].select.held && g.track.hands[1].select.held
@@ -703,13 +746,13 @@ priv fn Game.guides(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     let right = g.track.hands[1]
     if second {
         g.hint.set(mut w, if flat { "Scroll to scale it. Q and E turn it." } else if right.source == .Controller { "Squeeze to hold it. Both hands scale it." } else { "Close a fist to hold it. Both hands scale it." })
-    } else { g.hint.set(mut w, if flat { "Drag to draw. It grows." } else if right.source == .Controller { "Hold the trigger and draw. It grows." } else { "Pinch and draw. It grows.\nTurn your left palm to you for tools." }) }
+    } else { g.hint.set(mut w, if flat { "Drag to draw. It grows." } else if right.source == .Controller { "Hold the trigger and draw. It grows.\nThe left stick walks." } else { "Pinch and draw. It grows.\nTurn your left palm to you for tools." }) }
     if flat {
         let hy = 1.0 / std.f32.max(f.views[0].proj.y_axis.y, 0.01)
         let y = hy - 0.075
         g.hint.place(mut w, bxr.input.Pose { pos: f.head.point(math.Vec3.new(0.0, y, -1.0)), rot: f.head.rot })
     } else {
-        g.hint.place(mut w, bxr.input.Pose { pos: g.at.pos.add(math.Vec3.Y.scale(0.56)), rot: math.Quat.from_rotation_y(f.rig.yaw) })
+        g.hint.place(mut w, bxr.input.Pose { pos: g.at.pos.add(math.Vec3.Y.scale(0.56)), rot: math.Quat.from_rotation_y(std.f32.atan2(f.head.pos.x - g.at.pos.x, f.head.pos.z - g.at.pos.z)) })
     }
 }
 
@@ -739,10 +782,12 @@ priv fn Game.spot(g: Game, args: str, or: math.Vec3) -> math.Vec3 {
     g.local(math.Vec3.new(x ?? home.x, y ?? home.y, z ?? home.z))
 }
 
+/// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
+pub fn keep(g: Game) -> str {
+    "{\"kind\":${g.kind},\"scale\":${g.scale},\"showing\":${g.showing},\"strokes\":${g.strokes},\"drawing\":\"${if g.showing { "" } else { g.plant.save() }}\"}"
+}
+
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
-    if name == "@save" {
-        return "{\"kind\":${g.kind},\"scale\":${g.scale},\"showing\":${g.showing},\"strokes\":${g.strokes},\"drawing\":\"${if g.showing { "" } else { g.plant.save() }}\"}"
-    }
     if name == "@load" {
         g.kind = (bxr.live.number_arg(args, "kind") ?? 0.0).to_u32() & 3
         g.scale = std.f32.clamp(bxr.live.number_arg(args, "scale") ?? 1.0, 0.2, 5.0)
