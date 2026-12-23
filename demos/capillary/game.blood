@@ -101,6 +101,9 @@ pub struct Game {
     pub strokes: u32
     hint: bxr.ui.Text
     hint_time: f32
+    /// Strokes when the hint last started, and whether the player has moved the drawing yet.
+    told: u32
+    held: bool
     light: bxr.Entity
     axis: bxr.Entity
     room: Vec<bxr.Entity>
@@ -175,14 +178,14 @@ pub fn setup(mut w: bxr.World) -> Game {
     let tray = Tray.new(mut w, flesh, kit, look)
     let hint = bxr.ui.Text.new(
         mut w, kit, "Drag to draw. It grows.", bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY },
-        bxr.ui.TextStyle { size: 0.026, align: .Center, color: 0xf6e9d4 },
+        bxr.ui.TextStyle { size: 0.034, align: .Center, color: 0xf6e9d4 },
     )
     hint.show(mut w, false)
     let sky = w.env
     Game {
         plant: Plant.new(7), flesh, tray, track: bxr.input.Tracker.new(), at: bxr.input.Pose { pos: HOME, rot: math.Quat.IDENTITY }
         scale: 1.0, kind: ARTERY, tool: 99, sym: Symmetry {}, brush: [Brush {}; 2], hold: Hold {}, showing: false, started: false
-        scene: 0, scene_time: 0.0, cue: 0, idle: 0.0, ghost: Ghost.new(), unsaved: false, kept: false, quiet: 0.0, strokes: 0, hint, hint_time: 0.0
+        scene: 0, scene_time: 0.0, cue: 0, idle: 0.0, ghost: Ghost.new(), unsaved: false, kept: false, quiet: 0.0, strokes: 0, hint, hint_time: 0.0, told: 0, held: false
         light, axis, room, dish: [dish, stem], rise: 1.0, sky, blend: 0, mode: bxr.abi.MODE_FLAT, beat: 0.0, tick_wait: 0.0, note: 0, planes_done: false
     }
 }
@@ -224,7 +227,7 @@ priv fn Game.begin(mut g: Game, w: bxr.World) {
     g.started = true
     let back = g.plant.load(kept_drawing(w))
     g.showing = back == 0
-    if back != 0 { g.hint_time = 100.0 }
+    if back != 0 { g.hint_time = 100.0; g.held = true }
 }
 
 /// The page became a headset, or the other way round.
@@ -250,6 +253,12 @@ priv fn Game.enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     for h in 0..2u64 { g.brush[h].pen.lift(mut g.plant) }
     g.hold = Hold {}
     g.planes_done = false
+    // Somebody who sits, or is small, gets the drawing at their own height.
+    g.go_home()
+    if f.mode != bxr.abi.MODE_FLAT && f.head.pos.y > 0.5 {
+        g.at.pos = f.rig.point_to_world(HOME.add(math.Vec3.Y.scale(std.f32.clamp(f.head.pos.y - f.rig.pos.y - 1.6, -0.6, 0.3))))
+        g.at.rot = math.Quat.from_rotation_y(f.rig.yaw)
+    }
     if g.strokes == 0 { g.hint_time = 0.0 }
 }
 
@@ -347,6 +356,7 @@ priv fn Game.draw_with(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, h: u64
             } else if snap(f, target) is .Some(q) { target = q }
             b.r = 0.006
             b.pen = Pen.start(mut g.plant, g.local(target), b.r / g.scale, g.kind, g.sym, g.plant.new_act())
+            if !paper { b.pen.reach = 0.68 }
             w.sound(bxr.abi.SND_GRAB, target, 0.10, 0.8)
         }
         b.at = target
@@ -461,7 +471,7 @@ priv fn Game.plant_seed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, at: m
 /// a fist, or pinch with both at once. On a page the wheel scales and Q and E turn.
 priv fn Game.carry(mut g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2]) {
     if f.mode == bxr.abi.MODE_FLAT {
-        if f.desktop.wheel != 0.0 { g.scale = std.f32.clamp(g.scale * std.f32.exp(f.desktop.wheel * 0.09), 0.3, 3.0); g.idle = 0.0 }
+        if f.desktop.wheel != 0.0 { g.scale = std.f32.clamp(g.scale * std.f32.exp(f.desktop.wheel * 0.09), 0.3, 3.0); g.idle = 0.0; g.held = true }
         let turn: f32 = if (f.desktop.keys & bxr.abi.KEY_Q) != 0 { 1.0 } else if (f.desktop.keys & bxr.abi.KEY_E) != 0 { -1.0 } else { 0.0 }
         if turn != 0.0 { g.at.rot = math.Quat.from_rotation_y(turn * f.dt * 1.4).mul(g.at.rot).normalize_or_identity(); g.idle = 0.0 }
         return
@@ -485,6 +495,7 @@ priv fn Game.carry(mut g: Game, f: bxr.input.Frame, actors: [bxr.interact.Actor;
         return
     }
     g.idle = 0.0
+    g.held = true
     if n == 1 {
         let grip = actors[if grips[0] { 0 } else { 1 }].grip
         if g.hold.hands != 1 { g.hold = Hold { hands: 1, pose: grip.relative(g.at) } }
@@ -680,18 +691,25 @@ priv fn Game.guides(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     }
 
     g.hint_time += dt
-    let show = g.strokes == 0 && g.hint_time > 1.2 && g.hint_time < 90.0
+    if g.strokes != g.told { g.told = g.strokes; g.hint_time = 0.0 }
+    let first = g.strokes == 0 && g.hint_time > 1.2 && g.hint_time < 90.0
+    // How to hold the drawing, once there is one.
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let second = !g.held && g.strokes > 0 && g.strokes < 4 && g.hint_time > 3.0 && g.hint_time < 11.0
+        && !(flat && g.track.hands[1].source != .Mouse)
+    let show = first || second
     g.hint.show(mut w, show)
     if !show { return }
-    let flat = f.mode == bxr.abi.MODE_FLAT
     let right = g.track.hands[1]
-    g.hint.set(mut w, if flat { "Drag to draw. It grows." } else if right.source == .Controller { "Hold the trigger and draw. It grows." } else { "Pinch and draw. It grows." })
+    if second {
+        g.hint.set(mut w, if flat { "Scroll to scale it. Q and E turn it." } else if right.source == .Controller { "Squeeze to hold it. Both hands scale it." } else { "Close a fist to hold it. Both hands scale it." })
+    } else { g.hint.set(mut w, if flat { "Drag to draw. It grows." } else if right.source == .Controller { "Hold the trigger and draw. It grows." } else { "Pinch and draw. It grows.\nTurn your left palm to you for tools." }) }
     if flat {
         let hy = 1.0 / std.f32.max(f.views[0].proj.y_axis.y, 0.01)
         let y = hy - 0.075
         g.hint.place(mut w, bxr.input.Pose { pos: f.head.point(math.Vec3.new(0.0, y, -1.0)), rot: f.head.rot })
     } else {
-        g.hint.place(mut w, bxr.input.Pose { pos: f.rig.point_to_world(math.Vec3.new(0.0, 1.18, -1.15)), rot: math.Quat.from_rotation_y(f.rig.yaw) })
+        g.hint.place(mut w, bxr.input.Pose { pos: g.at.pos.add(math.Vec3.Y.scale(0.56)), rot: math.Quat.from_rotation_y(f.rig.yaw) })
     }
 }
 
