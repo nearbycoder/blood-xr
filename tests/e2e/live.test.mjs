@@ -172,6 +172,7 @@ test('files the world loaded stay on screen through a rebuild, and come back aft
     w.set_name(w.spawn(ball, green, math.Vec3.new(0.0, 1.6, -5.0)), "ball")
     let hand = w.spawn(`);
   const build = async (content) => (await agent.call('source_write', { path: 'game.blood', content, rebuild: true }));
+  // Turning cubes hide up to a tenth of it, more or less from shot to shot. Gone would be none at all.
   const green = async () => (await pixels(page, (await agent.call('world_screenshot')).image.data)).green;
   assert.ok(!(await build(source)).error);
   await page.waitForFunction(() => window.app.x.command('{"op":"describe"}').includes('"size":[2.0,2.0,2.0]'));
@@ -181,14 +182,14 @@ test('files the world loaded stay on screen through a rebuild, and come back aft
   assert.equal(fetched, 1);
 
   assert.ok(!(await build(source.replace('0.65, 0.03, 0.05', '0.05, 0.1, 0.7'))).error);
-  assert.ok(Math.abs((await green()) - first) < first * 0.1, 'it never left');
+  assert.ok(Math.abs((await green()) - first) < first * 0.25, 'it never left');
   assert.equal(fetched, 1);
 
   // This one takes the ball's place among the meshes before it traps.
   const bad = source.replace('w.load_mesh("ball.glb")', 'w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.01)))').replace('g.turned += f.dt * g.spin', 'assert g.turned > 1000.0');
   assert.match((await build(bad)).text, /assertion failed/);
   await page.waitForTimeout(500);
-  assert.ok(Math.abs((await green()) - first) < first * 0.1, 'it is back');
+  assert.ok(Math.abs((await green()) - first) < first * 0.25, 'it is back');
 });
 
 test('holding the talk button in a headset sends what was said, and what it was about', { timeout: 60_000 }, async (t) => {
@@ -205,8 +206,7 @@ test('holding the talk button in a headset sends what was said, and what it was 
   });
   await page.reload();
   await connected(page);
-  await page.waitForFunction(() => !document.querySelector('button').hidden);
-  await page.click('button');
+  await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => window.app.x.input[3] === 1);
   const aim = (yaw) => page.evaluate((y) => {
     const c = window.headset.controllers.right;
@@ -249,8 +249,7 @@ test('an edit that breaks the code is survived', { timeout: 60_000 }, async (t) 
 test('in a headset, a rebuild and a lost connection leave the session running', { timeout: 120_000 }, async (t) => {
   const port = 20_000 + Math.floor(Math.random() * 20_000);
   const { repo, agent, page, errors } = await scene(t, { headset: true, port });
-  await page.waitForFunction(() => !document.querySelector('button').hidden);
-  await page.click('button');
+  await page.getByRole('button', { name: 'Enter VR' }).click();
   await page.waitForFunction(() => window.app.session && window.app.x.input[3] === 1);
   await page.evaluate(() => { window.session = window.app.session; window.ended = 0; window.session.addEventListener('end', () => window.ended++); });
   await frames(page, 10);

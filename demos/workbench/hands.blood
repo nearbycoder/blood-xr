@@ -1,0 +1,177 @@
+/// Hands that push things. Each fingertip and palm is a kinematic ball; a controller is a little
+/// mallet. They stop pushing while the hand is closing on something or holding it, or a piece would
+/// be knocked over by the very hand that reaches for it.
+namespace workbench
+
+const TIPS: u64 = 5
+/// Bodies in each hand: five tips, the palm, then the mallet's head and shaft.
+const PALM: u64 = 5
+const HEAD: u64 = 6
+const SHAFT: u64 = 7
+const IN_HAND: u64 = 8
+/// Bones drawn for each hand.
+const BONES: u64 = 15
+
+const TIP_RADIUS: f32 = 0.0085
+const PALM_RADIUS: f32 = 0.026
+const HEAD_RADIUS: f32 = 0.021
+/// The mallet's head is this far in front of the controller.
+const HEAD_AHEAD: f32 = 0.075
+
+/// Physics layers.
+pub const LAYER_PIECE: u32 = 1
+pub const LAYER_FIXED: u32 = 2
+pub const LAYER_HAND: u32 = 4
+
+/// The joints at each end of a drawn bone, and how thick it is.
+@derive(Copy)
+priv struct Bone { from: u64, to: u64, radius: f32 }
+
+priv fn bone(i: u64) -> Bone {
+    let radii: [f32; 3] = [0.0098, 0.0088, 0.0078]
+    if i < 3 { return Bone { from: 1 + i, to: 2 + i, radius: 0.0135 - i.to_f32() * 0.0018 } }
+    let k = i - 3
+    let first = 6 + (k / 3) * 5
+    let last = first + k % 3
+    Bone { from: last, to: last + 1, radius: radii[k % 3] * (if k / 3 == 3 { 0.85 } else { 1.0 }) }
+}
+
+pub struct Hands {
+    bodies: Vec<bxr.phys.BodyId>
+    /// Whether each hand is pushing now.
+    pub pushing: [bool; 2] = [false; 2]
+    /// Seconds until a hand that let go pushes again.
+    priv wait: [f32; 2] = [0.0; 2]
+    priv bones: Vec<bxr.Entity>
+    priv palms: Vec<bxr.Entity>
+    priv tips: Vec<bxr.Entity>
+    priv heads: Vec<bxr.Entity>
+    priv shafts: Vec<bxr.Entity>
+}
+
+/// Out of everyone's way, each to its own spot.
+priv fn parked(i: u64) -> math.Vec3 { v3(i.to_f32() * 0.5, -60.0, 0.0) }
+
+priv fn hidden(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, color: u32, scale: math.Vec3) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_color(e, color)
+    w.set_scale(e, scale)
+    w.set_shown(e, false)
+    e
+}
+
+pub fn Hands.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look) -> Hands {
+    let h = Hands { bodies: [], bones: [], palms: [], tips: [], heads: [], shafts: [] }
+    let maple = tint(0xe6c08c, false, false, 1.0)
+    let brass = tint(0xe8b45a, true, false, 1.0)
+    for i in 0..2 * IN_HAND {
+        let k = i % IN_HAND
+        let shape: bxr.phys.Shape = if k == SHAFT {
+            .Capsule { radius: 0.009, half: 0.03 }
+        } else {
+            .Sphere { radius: if k == HEAD { HEAD_RADIUS } else if k == PALM { PALM_RADIUS } else { TIP_RADIUS } }
+        }
+        h.bodies.push(p.add(bxr.phys.Body {
+            shape, kind: .Kinematic, pos: parked(i), friction: 0.7, layer: LAYER_HAND, hits: LAYER_PIECE
+        }))
+    }
+    for _ in 0..2u64 {
+        for _ in 0..BONES { h.bones.push(hidden(mut w, l.bone, l.wood, maple, math.Vec3.ONE)) }
+        for _ in 0..TIPS { h.tips.push(hidden(mut w, l.ball, l.metal, brass, math.Vec3.splat(0.004))) }
+        h.palms.push(hidden(mut w, l.cube, l.wood, maple, v3(1.35, 0.46, 1.5)))
+        h.heads.push(hidden(mut w, l.mallet, l.wood, tint(0xb93a22, false, false, 1.0), math.Vec3.splat(HEAD_RADIUS)))
+        h.shafts.push(hidden(mut w, l.bone, l.wood, maple, v3(0.009, 0.11, 0.009)))
+    }
+    h
+}
+
+/// Which hand a body belongs to.
+pub fn Hands.owner(h: Hands, b: bxr.phys.BodyId) -> Option<u64> {
+    if h.bodies.len() == 0 { return .None }
+    let first = h.bodies[0].slot
+    if b.slot < first || b.slot >= first + (2 * IN_HAND).to_u32() { return .None }
+    .Some((b.slot - first).to_u64() / IN_HAND)
+}
+
+/// The mallet's head, which is where a controller touches and takes things.
+pub fn mallet_at(aim: bxr.input.Pose) -> math.Vec3 { aim.point(v3(0.0, 0.0, -HEAD_AHEAD)) }
+
+/// Moves the hands. `stand` is the bench, `holding` says which hands carry something, and `show` is
+/// false on a flat page, where the mouse needs no hands.
+pub fn Hands.update(
+    mut h: Hands, mut w: bxr.World, mut p: bxr.phys.Physics, f: bxr.input.Frame,
+    actors: [bxr.interact.Actor; 2], stand: bxr.input.Pose, holding: [bool; 2], show: bool,
+) {
+    for i in 0..2u64 {
+        let a = actors[i]
+        let bare = f.has_joints(i)
+        let stick = a.kind == bxr.abi.HAND_CONTROLLER
+        let there = show && a.active && (bare || stick)
+        if holding[i] { h.wait[i] = 0.3 } else { h.wait[i] = std.f32.max(h.wait[i] - f.dt, 0.0) }
+        let closing = std.f32.max(a.grab.value, a.select.value) > (if bare { 0.4 } else { 0.1 })
+        let push = there && !holding[i] && !closing && h.wait[i] == 0.0
+        let fresh = push && !h.pushing[i]
+        if push || h.pushing[i] {
+            for k in 0..IN_HAND {
+                let id = h.bodies[i * IN_HAND + k]
+                if !push || (k < HEAD) != bare {
+                    if !push || fresh { p.teleport(id, parked(i * IN_HAND + k), math.Quat.IDENTITY) }
+                    continue
+                }
+                let at = if k < TIPS {
+                    bxr.input.Pose { pos: f.joint_pos(i, 4 + k * 5), rot: math.Quat.IDENTITY }
+                } else if k == PALM {
+                    bxr.input.Pose { pos: f.joint_pos(i, 10).lerp(f.joint_pos(i, 0), 0.35), rot: math.Quat.IDENTITY }
+                } else if k == HEAD {
+                    bxr.input.Pose { pos: mallet_at(a.aim), rot: math.Quat.IDENTITY }
+                } else {
+                    shaft_pose(a.aim)
+                }
+                let here = stand.relative(at)
+                if fresh { p.teleport(id, here.pos, here.rot) } else { p.move_to(id, here.pos, here.rot) }
+            }
+        }
+        h.pushing[i] = push
+        h.draw(mut w, f, a, i, there && bare, there && stick && !holding[i])
+    }
+}
+
+priv fn shaft_pose(aim: bxr.input.Pose) -> bxr.input.Pose {
+    bxr.input.Pose { pos: aim.point(v3(0.0, 0.0, -0.02)), rot: aim.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)) }
+}
+
+/// In VR a bare hand is drawn as an artist's wooden one. In a real room the person sees their own,
+/// so only the points that touch are marked.
+priv fn Hands.draw(h: Hands, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.Actor, i: u64, bare: bool, stick: bool) {
+    let whole = bare && f.blend == bxr.abi.BLEND_OPAQUE
+    for k in 0..BONES {
+        let e = h.bones[i * BONES + k]
+        w.set_shown(e, whole)
+        if !whole { continue }
+        let b = bone(k)
+        let from = f.joint_pos(i, b.from)
+        let to = f.joint_pos(i, b.to)
+        w.set_pos(e, from.lerp(to, 0.5))
+        w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.Y, to.sub(from)))
+        w.set_scale(e, v3(b.radius, from.distance(to) + b.radius * 0.9, b.radius))
+    }
+    w.set_shown(h.palms[i], whole)
+    if whole {
+        let root = f.joint(i, 10)
+        w.set_pos(h.palms[i], root.pos.lerp(f.joint_pos(i, 11), 0.42))
+        w.set_rot(h.palms[i], root.rot)
+    }
+    for k in 0..TIPS {
+        let e = h.tips[i * TIPS + k]
+        w.set_shown(e, bare && !whole)
+        if bare && !whole { w.set_pos(e, f.joint_pos(i, 4 + k * 5)) }
+    }
+    w.set_shown(h.heads[i], stick)
+    w.set_shown(h.shafts[i], stick)
+    if stick {
+        let s = shaft_pose(a.aim)
+        w.set_pos(h.heads[i], mallet_at(a.aim))
+        w.set_pos(h.shafts[i], s.pos)
+        w.set_rot(h.shafts[i], s.rot)
+    }
+}
