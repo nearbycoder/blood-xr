@@ -31,7 +31,7 @@ const DEPTH = [
  */
 export const profile = (home, folder) => `(version 1)(allow default)(deny network*)
 (deny file-write*)(allow file-write* (subpath ${q(folder)}) (subpath ${q(realpathSync(tmpdir()))}) (subpath "/private/var/folders") (subpath ${q(join(homedir(), 'Library/Caches'))}) (literal "/dev/null"))
-(deny file-read-data (subpath ${q(homedir())}))(allow file-read-data (subpath ${q(home)}) (subpath ${q(folder)}) (subpath ${q(join(homedir(), 'Library/Caches'))}))
+(deny file-read-data (subpath ${q(homedir())}) (subpath "/Volumes") (subpath "/private/tmp"))(allow file-read-data (subpath ${q(home)}) (subpath ${q(folder)}) (subpath ${q(join(homedir(), 'Library/Caches'))}))
 (deny process-exec*)(allow process-exec (regex #"/cutout-[0-9a-f]+$"))`;
 const q = (path) => JSON.stringify(path);
 

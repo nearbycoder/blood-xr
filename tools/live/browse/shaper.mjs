@@ -36,10 +36,13 @@ const PATIENCE = 60_000, IDLE = 10 * 60_000, WAITING = 6;
 const uv = () => which('uv') ?? which('uv', ['/opt/homebrew/bin', '/usr/local/bin', join(homedir(), '.local/bin'), join(homedir(), '.cargo/bin')].join(':'));
 const q = (path) => JSON.stringify(path);
 
-/** What reads strangers' pictures has no network, writes only beside them, and can't read what the person keeps. */
+/**
+ * What reads strangers' pictures has no network, writes only beside them, and can't read what the person keeps,
+ * at home, on other drives or in the shared temporary folder.
+ */
 export const profile = ({ env, python, model, folder }) => `(version 1)(allow default)(deny network*)
 (deny file-write*)(allow file-write* (subpath ${q(folder)}) (subpath ${q(realpathSync(tmpdir()))}) (subpath "/private/var/folders") (literal "/dev/null"))
-(deny file-read-data (subpath ${q(homedir())}))(allow file-read-data (subpath ${q(env)}) (subpath ${q(python)}) (literal ${q(model)}) (literal ${q(SCRIPT)}) (subpath ${q(folder)}))
+(deny file-read-data (subpath ${q(homedir())}) (subpath "/Volumes") (subpath "/private/tmp"))(allow file-read-data (subpath ${q(env)}) (subpath ${q(python)}) (literal ${q(model)}) (literal ${q(SCRIPT)}) (subpath ${q(folder)}))
 (deny process-exec*)(allow process-exec (subpath ${q(env)}) (subpath ${q(python)}))`;
 
 /**
