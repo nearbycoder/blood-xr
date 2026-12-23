@@ -531,8 +531,8 @@ class App {
  *
  * Rejects with an `ExperienceError`.
  *
- * Options: `renderer` ('webgl2' or 'webgpu'), `font` (atlas URL), `controls` (see
- * `createFlatControls`), and the callbacks `onStart()` once there is something to see, `onError(error)`,
+ * Options: `renderer` ('webgl2' or 'webgpu'), `font` (atlas URL), `base` (what its own files and links
+ * are relative to, if not this page), `controls` (see `createFlatControls`), and the callbacks `onStart()` once there is something to see, `onError(error)`,
  * `onLeave()` and `onNavigate(url)`. Without `onNavigate`, links are followed as in navigate.js.
  */
 export async function run(canvas, wasmUrl, options = {}) {
@@ -542,7 +542,7 @@ export async function run(canvas, wasmUrl, options = {}) {
   }
   const app = new App(canvas, renderer, options);
   try {
-    await app.open(wasmUrl);
+    await app.open(wasmUrl, options.base && { base: options.base });
   } catch (error) {
     app.dispose();
     throw error;

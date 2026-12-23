@@ -1,0 +1,141 @@
+/// Five lanterns on iron crooks. They are what the night wants, and an arrow lights them.
+namespace nightwatch
+
+pub const LANTERNS: u64 = 5
+/// The one in the middle, which begins the night.
+pub const MIDDLE: u64 = 2
+
+/// Across, metres away, height.
+const PLACES: [math.Vec3; 5] = [
+    math.Vec3 { x: -0.90, y: 3.7, z: 2.35 }, math.Vec3 { x: -0.47, y: 4.5, z: 1.62 }, math.Vec3 { x: 0.03, y: 5.2, z: 1.78 }
+    math.Vec3 { x: 0.50, y: 4.5, z: 1.62 }, math.Vec3 { x: 0.92, y: 3.7, z: 2.35 }
+]
+
+@derive(Copy)
+pub struct Lantern {
+    pub lit: bool = false
+    /// How much light is left in it, 0 to 1.
+    pub light: f32 = 0.0
+    /// How bright it looks. Follows `light`, but catches with a flare.
+    glow: f32 = 0.0
+    swing: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 0.8, damping: 0.09 } }
+    tilt: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 0.9, damping: 0.09 } }
+    pub hook: math.Vec3 = math.Vec3.ZERO
+    /// The middle of its flame.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    hung: bool = false
+    frame: bxr.Entity
+    glass: bxr.Entity
+    fire: bxr.Entity
+    halo: bxr.Entity
+    core: bxr.Entity
+    pole: bxr.Entity
+    hoop: bxr.Entity
+}
+
+pub struct Lanterns { pub all: Vec<Lantern> = [] }
+
+pub fn Lanterns.new(mut w: bxr.World, looks: Looks) -> Lanterns {
+    let frame = w.mesh(lantern_frame())
+    let glass = w.mesh(lantern_glass())
+    let fire = w.mesh(flame())
+    let halo = w.mesh(soft_disc(0.0, 3.4))
+    let pole = w.mesh(crook())
+    let hoop = w.mesh(soft_ring(0.10))
+    let l = Lanterns {}
+    let o = math.Vec3.ZERO
+    for i in 0..LANTERNS {
+        let e = Lantern {
+            frame: w.spawn(frame, looks.shadow, o), glass: w.spawn(glass, looks.soft, o), fire: w.spawn(fire, looks.ink, o)
+            halo: w.spawn(halo, looks.soft, o), core: w.spawn(halo, looks.soft, o), pole: w.spawn(pole, looks.shadow, o), hoop: w.spawn(hoop, looks.soft, o)
+        }
+        w.set_name(e.frame, if i == MIDDLE { "the middle lantern" } else { "lantern ${i + 1}" })
+        l.all.push(e)
+    }
+    l
+}
+
+pub fn Lanterns.lit(l: Lanterns) -> u64 {
+    let n: u64 = 0
+    for x in l.all { if x.lit { n += 1 } }
+    n
+}
+
+pub fn Lantern.kindle(mut l: Lantern) {
+    l.lit = true
+    l.light = 1.0
+    l.glow = 2.2
+}
+
+pub fn Lantern.douse(mut l: Lantern) {
+    l.lit = false
+    l.light = 0.0
+}
+
+/// Something knocked it, moving at `push`.
+pub fn Lantern.knock(mut l: Lantern, push: math.Vec3, stage: Stage) {
+    let local = math.Quat.from_rotation_y(stage.yaw).conjugate().mul_vec3(push)
+    l.swing.velocity += local.x * 0.22
+    l.tilt.velocity -= local.z * 0.22
+}
+
+/// `beckon` puts a slow hoop of light round the middle lantern, for when it is time to begin.
+pub fn Lanterns.step(mut l: Lanterns, mut w: bxr.World, stage: Stage, eye: math.Vec3, beckon: bool, time: f32, day: f32, dt: f32) {
+    let k = stage.size * 1.25
+    for i in 0..LANTERNS {
+        let x = l.all[i]
+        let place = PLACES[i]
+        let hook = stage.at(place.x, place.y, place.z).add(math.Vec3.Y.scale(0.34 * k))
+        x.hook = if x.hung { bxr.anim.damp_vec3(x.hook, hook, 10.0, dt) } else { hook }
+        x.hung = true
+        let gust = 0.035 * std.f32.sin(time * 0.9 + i.to_f32() * 1.7)
+        let a = x.swing.step(gust, dt)
+        let b = x.tilt.step(gust * 0.6, dt)
+        let turn = math.Quat.from_rotation_y(stage.yaw - place.x * stage.half)
+        let hang = turn.mul(math.Quat.from_rotation_z(a)).mul(math.Quat.from_rotation_x(b))
+        x.at = x.hook.add(hang.mul_vec3(math.Vec3.new(0.0, -0.36 * k, 0.0)))
+        x.glow = bxr.anim.damp(x.glow, if x.lit { 0.35 + 0.65 * x.light } else { 0.0 }, 5.0, dt)
+
+        let flicker = 0.86 + 0.14 * bxr.anim.noise(time * 7.0, i.to_u32()) + 0.05 * std.f32.sin(time * 23.0 + i.to_f32())
+        // One that is being drained gutters.
+        let shake = if x.lit && x.light < 0.6 { 0.6 + 0.4 * std.f32.sin(time * 31.0) } else { 1.0 }
+        let g = x.glow * flicker * shake
+        for e in [x.frame, x.glass, x.fire] {
+            w.set_pos(e, x.hook)
+            w.set_rot(e, hang)
+            w.set_scale(e, math.Vec3.splat(k))
+        }
+        let sway = 1.0 + 0.16 * bxr.anim.noise(time * 9.0, i.to_u32() + 40)
+        w.set_scale(x.fire, math.Vec3.new(k * (0.55 + 0.45 * g), k * (0.45 + 0.55 * g) * sway, k * (0.55 + 0.45 * g)))
+        w.set_pos(x.fire, x.hook.add(hang.mul_vec3(math.Vec3.Y.scale(-0.47 * k * (1.0 - (0.45 + 0.55 * g) * sway)))))
+        w.set_shown(x.fire, x.glow > 0.05)
+        w.set_color(x.fire, bxr.rgba(1.0, 0.70, 0.30, 1.0))
+        w.set_shown(x.glass, true)
+        // An unlit pane still shows, as a dark red reflection of the moon.
+        w.set_color(x.glass, bxr.rgba(0.008 + 0.20 * g, 0.0008 + 0.062 * g, 0.001 + 0.010 * g, 1.0))
+        let face = bxr.ui.facing(x.at, eye)
+        let near = eye.sub(x.at).normalize_or_zero()
+        for e in [x.halo, x.core] {
+            w.set_shown(e, x.glow > 0.02)
+            w.set_pos(e, x.at.add(near.scale(0.05 * k)))
+            w.set_rot(e, face)
+        }
+        w.set_scale(x.halo, math.Vec3.splat(k * (1.15 + 0.30 * g)))
+        w.set_color(x.halo, tint(math.Vec3.new(0.085, 0.020, 0.003).scale(g * (1.0 - 0.6 * day))))
+        w.set_scale(x.core, math.Vec3.splat(k * 0.50))
+        w.set_color(x.core, tint(math.Vec3.new(0.27, 0.105, 0.024).scale(g)))
+        w.set_pos(x.pole, x.hook)
+        w.set_rot(x.pole, turn.mul(math.Quat.from_rotation_y(if place.x > 0.0 { 0.0 } else { std.f32.PI })))
+        w.set_scale(x.pole, math.Vec3.new(k, k * (if stage.room { std.f32.max((x.hook.y - stage.center.y) / (4.0 * k), 0.2) } else { 1.0 }), k))
+        let calls = beckon && i == MIDDLE
+        w.set_shown(x.hoop, calls)
+        if calls {
+            let pulse = std.f32.fract(time * 0.55)
+            w.set_pos(x.hoop, x.at)
+            w.set_rot(x.hoop, face)
+            w.set_scale(x.hoop, math.Vec3.splat(k * (0.75 - 0.42 * bxr.anim.ease(.OutCubic, pulse))))
+            w.set_color(x.hoop, tint(math.Vec3.new(0.42, 0.18, 0.05).scale(std.f32.sin(pulse * std.f32.PI))))
+        }
+        l.all[i] = x
+    }
+}

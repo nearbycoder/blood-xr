@@ -1,0 +1,215 @@
+/// Arrows in the air and in what they hit.
+namespace nightwatch
+
+pub const ARROWS: u64 = 26
+pub const GRAVITY: f32 = 9.81
+/// Seconds an arrow stays where it stuck.
+pub const STAY: f32 = 24.0
+
+@derive(Copy, Eq)
+pub enum Host { World, Cloak, Lantern }
+
+@derive(Copy)
+pub struct Arrow {
+    pub on: bool = false
+    pub flying: bool = false
+    /// The tip, now and the frame before.
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub age: f32 = 0.0
+    /// Bursts where it lands.
+    pub ember: bool = false
+    /// Shot by nobody, to show how it is done. It scores nothing.
+    pub ghost: bool = false
+    /// It can't hit anything any more, and only falls.
+    pub spent: bool = false
+    /// Creatures it has gone through.
+    pub hits: u32 = 0
+    pub host: Host = Host.World
+    pub index: u64 = 0
+    rot: math.Quat = math.Quat.IDENTITY
+    /// Tip and direction in the host's space.
+    local: math.Vec3 = math.Vec3.ZERO
+    local_rot: math.Quat = math.Quat.IDENTITY
+    wobble: f32 = 0.0
+    shown: bool = true
+}
+
+pub struct Arrows {
+    pub all: Vec<Arrow> = []
+    priv next: u64 = 0
+    priv bodies: Vec<bxr.Entity> = []
+    priv trails: Vec<bxr.Entity> = []
+    priv coals: Vec<bxr.Entity> = []
+}
+
+pub fn Arrows.new(mut w: bxr.World, looks: Looks) -> Arrows {
+    let body = w.mesh(arrow())
+    let streak = w.mesh(comet())
+    let coal = w.mesh(soft_disc(0.05, 2.4))
+    let a = Arrows {}
+    for _ in 0..ARROWS {
+        a.all.push(Arrow {})
+        a.bodies.push(w.spawn(body, looks.bone, math.Vec3.ZERO))
+        a.trails.push(w.spawn(streak, looks.soft, math.Vec3.ZERO))
+        a.coals.push(w.spawn(coal, looks.soft, math.Vec3.ZERO))
+    }
+    a
+}
+
+/// A streak of light one metre long behind the origin, thinning to nothing. Two crossed blades with
+/// two faces each, because an added light only shows on the side its normals face.
+priv fn comet() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for turn in 0..4u64 {
+        let q = math.Quat.from_rotation_z(turn.to_f32() * std.f32.PI * 0.5)
+        // Mostly seen from behind, by whoever shot it.
+        let n = q.mul_vec3(math.Vec3.new(0.0, 0.6, 0.8))
+        let first = m.vertex_count().to_u32()
+        for i in 0..=5u64 {
+            let t = i.to_f32() / 5.0
+            let wide = 0.5 * (1.0 - t)
+            let b = painted(n, q.mul_vec3(math.Vec3.X), (1.0 - t) * (1.0 - t))
+            for x in [-wide, wide] { let _ = m.vertex(q.mul_vec3(math.Vec3.new(x, 0.0, t)), b, 0.5, 0.5) }
+        }
+        for i in 0..5u32 {
+            let k = first + i * 2
+            m.triangle(k, k + 2, k + 3)
+            m.triangle(k, k + 3, k + 1)
+        }
+    }
+    m
+}
+
+pub fn Arrows.loose(mut a: Arrows, from: math.Vec3, vel: math.Vec3, ember: bool, ghost: bool) {
+    let i = a.next
+    a.next = (i + 1) % ARROWS
+    a.all[i] = Arrow {
+        on: true, flying: true, pos: from, was: from, vel, ember, ghost
+        rot: bxr.anim.look_rotation(vel, math.Vec3.Y), shown: a.all[i].shown
+    }
+}
+
+pub fn Arrow.stick(mut a: Arrow, at: math.Vec3, host: Host, index: u64, base: math.Vec3, turn: math.Quat) {
+    a.flying = false
+    a.age = 0.0
+    a.host = host
+    a.index = index
+    // The head goes in a little.
+    a.pos = at.add(a.vel.normalize_or_zero().scale(0.05))
+    a.wobble = 1.0
+    a.local = turn.conjugate().mul_vec3(a.pos.sub(base))
+    a.local_rot = turn.conjugate().mul(a.rot)
+}
+
+/// Where an arrow would be after `t` seconds.
+pub fn arc(from: math.Vec3, vel: math.Vec3, t: f32) -> math.Vec3 {
+    from.add(vel.scale(t)).add(math.Vec3.Y.scale(-0.5 * GRAVITY * t * t))
+}
+
+/// The velocity that takes an arrow of this `speed` from `from` to something at `to` that is moving.
+pub fn solve(from: math.Vec3, to: math.Vec3, moving: math.Vec3, speed: f32) -> math.Vec3 {
+    let t = to.distance(from) / speed
+    let way = to.sub(from)
+    for _ in 0..5u64 {
+        way = to.add(moving.scale(t)).sub(from).add(math.Vec3.Y.scale(0.5 * GRAVITY * t * t))
+        t = std.f32.min(way.length() / speed, 3.0)
+    }
+    (way.try_normalize() ?? math.Vec3.NEG_Z).scale(speed)
+}
+
+/// Whether an arrow's tip going from `a` to `b` touches a ball that goes from `was` to `pos` in the
+/// same time. Returns how far along, 0 to 1, it first does.
+pub fn sweep(a: math.Vec3, b: math.Vec3, was: math.Vec3, pos: math.Vec3, radius: f32) -> Option<f32> {
+    // Seen from the ball, the arrow moves and the ball stands still.
+    let from = a.sub(was)
+    let run = b.sub(pos).sub(from)
+    let c = from.length_sq() - radius * radius
+    if c <= 0.0 { return .Some(0.0) }
+    let q = run.length_sq()
+    if q < 0.0000001 { return .None }
+    let h = from.dot(run)
+    if h >= 0.0 { return .None }
+    let d = h * h - q * c
+    if d < 0.0 { return .None }
+    let t = (-h - std.f32.sqrt(d)) / q
+    if t <= 1.0 { .Some(t) } else { .None }
+}
+
+/// Moves arrows that fly. Those that have stuck are carried by [`Arrows.draw`].
+pub fn Arrows.fly(mut a: Arrows, dt: f32) {
+    for i in 0..ARROWS {
+        let x = a.all[i]
+        if !x.on { continue }
+        x.age += dt
+        if x.flying {
+            x.was = x.pos
+            x.pos = arc(x.pos, x.vel, dt)
+            x.vel.y -= GRAVITY * dt
+            x.rot = bxr.anim.look_rotation(x.vel, math.Vec3.Y)
+            if x.pos.y < -18.0 || x.age > 6.0 { x.on = false }
+        } else if x.age > STAY { x.on = false }
+        a.all[i] = x
+    }
+}
+
+/// Lets go of everything stuck in the Count's cloak.
+pub fn Arrows.drop_from(mut a: Arrows, host: Host) {
+    for i in 0..ARROWS {
+        if !a.all[i].on || a.all[i].flying || a.all[i].host != host { continue }
+        a.all[i].flying = true
+        a.all[i].spent = true
+        a.all[i].age = 0.0
+        a.all[i].vel = math.Vec3.new(0.0, 1.0, 0.0)
+    }
+}
+
+/// `carry` gives the place and turn of a host.
+pub fn Arrows.draw(mut a: Arrows, mut w: bxr.World, stage: Stage, eye: math.Vec3, count: Count, lanterns: Vec<Lantern>, dt: f32) {
+    for i in 0..ARROWS {
+        let x = a.all[i]
+        if x.on != x.shown {
+            x.shown = x.on
+            w.set_shown(a.bodies[i], x.on)
+            w.set_shown(a.trails[i], x.on)
+            w.set_shown(a.coals[i], x.on)
+        }
+        if !x.on { a.all[i] = x; continue }
+        let rot = x.rot
+        if !x.flying {
+            if x.host == .Cloak {
+                x.pos = count.pos.add(count.rot.mul_vec3(x.local))
+                x.rot = count.rot.mul(x.local_rot)
+            } else if x.host == .Lantern {
+                x.pos = lanterns[x.index].at.add(x.local)
+            }
+            // It shivers when it stops.
+            x.wobble = bxr.anim.damp(x.wobble, 0.0, 5.0, dt)
+            rot = x.rot.mul(math.Quat.from_rotation_x(0.10 * x.wobble * std.f32.sin(x.age * 95.0)))
+        }
+        a.all[i] = x
+        let size = (if stage.room { 0.8 } else { 1.25 }) * std.f32.clamp((STAY - x.age) * 1.5, 0.0, 1.0)
+        w.set_pos(a.bodies[i], x.pos)
+        w.set_rot(a.bodies[i], if x.flying { rot.mul(math.Quat.from_rotation_z(x.age * 22.0)) } else { rot })
+        w.set_scale(a.bodies[i], math.Vec3.splat(size))
+        w.set_param(a.bodies[i], if x.flying { 0.7 } else { -0.2 })
+        w.set_shown(a.trails[i], x.flying && !x.spent)
+        if x.flying {
+            let fast = x.vel.length()
+            let far = std.f32.max(x.pos.distance(eye) * 0.0035, 0.012)
+            w.set_pos(a.trails[i], x.pos.sub(x.vel.scale(0.3 / std.f32.max(fast, 1.0))))
+            w.set_rot(a.trails[i], rot)
+            w.set_scale(a.trails[i], math.Vec3.new(far * 2.0, far * 2.0, std.f32.min(x.age, 0.09) * fast))
+            w.set_color(a.trails[i], if x.ember { bxr.rgba(0.50, 0.20, 0.05, 1.0) } else { bxr.rgba(0.16, 0.105, 0.085, 1.0) })
+        }
+        w.set_shown(a.coals[i], x.ember)
+        if x.ember {
+            let beat = 1.0 + 0.2 * std.f32.sin(x.age * 40.0)
+            w.set_pos(a.coals[i], x.pos)
+            w.set_rot(a.coals[i], bxr.ui.facing(x.pos, eye))
+            w.set_scale(a.coals[i], math.Vec3.splat(0.42 * stage.size * beat))
+            w.set_color(a.coals[i], bxr.rgba(0.55, 0.22, 0.05, 1.0))
+        }
+    }
+}

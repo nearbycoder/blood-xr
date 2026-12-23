@@ -39,6 +39,7 @@ export class Mesh {
       return vao;
     });
     this.firsts = new Int32Array(instanceBuffers.length);
+    this.morphing = false;
     gl.bindVertexArray(null);
     if (this.position) this.#upload(gl);
   }
@@ -67,6 +68,25 @@ export class Mesh {
     this.#upload(gl);
   }
 
+  /**
+   * Points the last two attributes at the second half of the vertices, where a mesh with `MATF_MORPH`
+   * keeps its other shape. Only the first draw after an upload has anything to do.
+   */
+  morph(gl) {
+    if (this.morphing) return;
+    this.morphing = true;
+    const half = (this.position.length / 6) * 12;
+    for (const vao of this.vaos) {
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
+      gl.vertexAttribPointer(7, 3, gl.FLOAT, false, 12, half);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.surfaceBuffer);
+      gl.vertexAttribPointer(8, 4, gl.INT_2_10_10_10_REV, true, 12, half);
+      gl.enableVertexAttribArray(7);
+      gl.enableVertexAttribArray(8);
+    }
+  }
+
   /** Gives everything back to the GPU. */
   free(gl) {
     for (const vao of this.vaos) gl.deleteVertexArray(vao);
@@ -77,6 +97,7 @@ export class Mesh {
 
   // Fresh storage each time: a mesh being replaced may still be in use by the last frame.
   #upload(gl) {
+    this.morphing = false;
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, this.position, gl.STATIC_DRAW);
