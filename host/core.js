@@ -43,6 +43,8 @@ export class Experience {
       scratch: 1024,
     };
     this.at = Object.fromEntries(Object.entries(this.size).map(([name, n]) => [name, this.#alloc(n)]));
+    // Setting up leaves freed memory behind, and a host only writes the inputs it has.
+    for (const name in this.at) new Uint32Array(exports.memory.buffer, this.at[name], this.size[name]).fill(0);
     this.meshRevs = [];
     this.meshRev = 0;
     this.materialRev = 0;
