@@ -323,6 +323,7 @@ export class Host extends EventEmitter {
     try {
       const known = this.#speaker ? await this.#context.about(m, this.#speaker) : {};
       if (this.#stopping) return await this.#speak(m, 'Stopped.');
+      this.#growing.knows(this.#context.tools);
       answer = await this.#agent.turn(prompt({ ...m, ...known }));
     } catch (e) {
       if (e.kind !== 'gone' || again) throw e;

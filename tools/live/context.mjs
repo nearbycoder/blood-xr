@@ -92,6 +92,9 @@ export class Context {
   constructor(bridge) { this.#bridge = bridge; }
 
   /** For a conversation that starts, or one that may have forgotten. */
+  /** The tools of the world that was told about last. */
+  tools = [];
+
   forget() { this.#world = ''; this.#code.clear(); }
 
   /**
@@ -110,6 +113,7 @@ export class Context {
     let names = '';
     try {
       const [world, { tools }] = await Promise.all([ask('describe'), ask('tools')]);
+      this.tools = tools;
       const by = (list, key) => new Map((list ?? []).map((v) => [v[key], v]));
       const meshes = by(world.meshes, 'mesh'), materials = by(world.materials, 'material');
       out.pointing = measured(pointing, meshes, materials);

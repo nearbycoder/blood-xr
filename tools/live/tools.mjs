@@ -231,7 +231,10 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       async (a) => [fromWorld(await world(a.device, { op: 'tools' }))], READ),
 
     tool('experience_call', 'Call one of the experience\'s own verbs. world_undo does not take these back.', { name: { type: 'string' }, args: { type: 'object', description: 'As its params describe.' }, ...SAY, ...DEVICE }, ['name'],
-      async (a) => [fromWorld(await world(a.device, { op: 'tool', name: a.name, args: a.args ?? {} }))]),
+      async (a) => {
+        const after = await before();
+        try { return [fromWorld(await world(a.device, { op: 'tool', name: a.name, args: a.args ?? {} }))]; } finally { after(); }
+      }),
 
     tool('source_read', 'Read a file of the experience, or list its files when no path is given.', { path: { type: 'string', description: 'Relative to the experience, like "game.blood".' }, ...EXPERIENCE }, [],
       async (a) => {

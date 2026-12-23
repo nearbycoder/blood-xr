@@ -54,8 +54,9 @@ try {
     const reply = await ask.call(bridge, peer, method, params, timeout);
     if (!row) return reply;
     if (method === 'say') row.answer ??= since();
-    if (params?.request?.op === 'draft' && !params.request.drop && reply?.reply?.ok) { row.drafts.push(since().toFixed(1)); if (o.shots && row.drafts.length % 3 === 1) await page.screenshot({ path: join(o.shots, `draft-${row.key}-${row.drafts.length}.png`) }); }
-    const ops = [].concat(params?.request ?? []).map((r) => r.op);
+    const drawn = params?.request?.op === 'tool' ? params.request.args : params?.request;
+    if ((drawn?.op === 'draft' || drawn?.draft) && !drawn.drop && reply?.reply?.ok) { row.drafts.push(since().toFixed(1)); if (o.shots && row.drafts.length % 3 === 1) await page.screenshot({ path: join(o.shots, `draft-${row.key}-${row.drafts.length}.png`) }); }
+    const ops = [].concat(params?.request ?? []).filter((r) => !r.args?.draft).map((r) => r.op);
     if (method === 'reload' || ops.some((op) => ['set', 'spawn', 'despawn', 'model', 'workshop', 'material', 'env', 'paint', 'tool'].includes(op))) { if (reply?.reply?.ok !== false) { row.changed ??= since(); row.last = since(); row.steps.push(row.last.toFixed(1)); if (o.keep) writeFileSync(join(o.keep, `${row.key}-${row.steps.length}.json`), JSON.stringify({ at: row.last, request: params.request, reply: reply?.reply }, null, 1)); if (o.shots) await page.screenshot({ path: join(o.shots, `time-${row.key}-${row.steps.length}.png`) }); } else row.failed.push(`${JSON.stringify(params.request).slice(0, 200)} -> ${reply?.reply?.error}`); }
     return reply;
   };

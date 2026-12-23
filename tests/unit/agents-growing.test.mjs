@@ -1,7 +1,7 @@
 // A model that shows while its description is still being written.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Growing, modelsSoFar } from '../../tools/live/agents/growing.mjs';
+import { Growing, modelsSoFar, toolSoFar } from '../../tools/live/agents/growing.mjs';
 
 const CALL = JSON.stringify({ operations: [
   { op: 'set', entity: 'lamp', color: 'red' },
@@ -60,4 +60,25 @@ test('a call written while the one before it runs is drafted after that', async 
   after();
   await soon(10);
   assert.ok(sent.length > n && sent.at(-1).parts.roof);
+});
+
+test("a world's own tool grows too, when it says which list of it does", async () => {
+  const args = { name: 'cart', drive: 'car', parts: [{ box: [1, 1, 2], at: [0, 1, 0] }, { wheel: [0.3, 0.2] }], ride: true };
+  const text = JSON.stringify({ name: 'build', args, say: 'Hop in.' });
+  assert.equal(toolSoFar(text, {}), null);
+  assert.equal(toolSoFar(text.slice(0, text.indexOf('"at"')), { build: 'parts' }), null);
+  assert.deepEqual(toolSoFar(text.slice(0, text.indexOf(',{"wheel"')), { build: 'parts' }), { op: 'tool', name: 'build', args: { name: 'cart', drive: 'car', parts: [args.parts[0]] } });
+  const sent = [];
+  const g = new Growing(async (r) => { sent.push(r); await soon(1); });
+  g.knows([{ name: 'build', grows: 'parts' }, { name: 'world' }]);
+  g.begin('experience_call', 'a');
+  await write(g, JSON.stringify({ name: 'world', args: { parts: [{}] } }));
+  (await g.settle())();
+  assert.equal(sent.length, 0);
+  g.begin('experience_call', 'b');
+  await write(g, text);
+  await g.end();
+  assert.deepEqual(sent.pop(), { op: 'tool', name: 'build', args: { draft: true, drop: true } });
+  assert.ok(sent.length >= 2 && sent.every((r) => r.op === 'tool' && r.args.draft === true));
+  assert.equal(sent.at(-1).args.parts.length, 2);
 });

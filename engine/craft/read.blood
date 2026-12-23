@@ -12,10 +12,10 @@ const SHAPES: [str; 34] = [
 ]
 
 /// Every other key a part may have.
-const FIELDS: [str; 44] = [
+const FIELDS: [str; 46] = [
     "name", "at", "turn", "on", "look", "color", "round", "mass", "mirror", "copies", "around", "about", "hinge", "slide", "swivel", "spin", "loose",
     "pivot", "limits", "spring", "breaks", "force", "quick", "run", "steer", "free", "ghost", "power", "blades", "blast", "to", "end", "length", "deep",
-    "r", "every", "top", "along", "size", "taper", "bend", "axis", "solid", "model",
+    "r", "every", "top", "along", "size", "taper", "bend", "axis", "solid", "model", "view", "unseen",
 ]
 
 priv fn nums(v: std.json.Value, what: str) -> Vec<f32> fails { Wrong } {
@@ -287,15 +287,29 @@ priv fn one_part(mut plan: Plan, v: std.json.Value, names: [str], at: u64) fails
     if v.get_view("model") is .Some(m) { p.model = text_of(m, "model")? }
 
     // Where it is.
-    if v.get_view("turn") is .Some(t) { p.rot = turning(t, "turn")? }
+    // What sits on it goes by `turn`. How its own shape lies is its own business.
+    if v.get_view("turn") is .Some(t) { p.frame = turning(t, "turn")? }
+    p.rot = p.frame
     if v.get_view("along") is .Some(t) {
         let d = axis_of(t, "along")?
         p.rot = math.Quat.from_rotation_arc(math.Vec3.Y, d).mul(p.rot)
     }
+    if v.get_view("view") is .Some(t) {
+        let seen = text_of(t, "view")?
+        if p.form != .Cut { fail Wrong { text: "\"view\" says from where a \"cut\" is drawn; other shapes have none." } }
+        match seen {
+            // [x, z] as seen from above, and as thick upwards as it is deep.
+            "top" | "bottom" => p.rot = p.rot.mul(math.Quat.from_xyzw(0.5, 0.5, 0.5, 0.5))
+            // [x, y].
+            "front" | "back" => p.rot = p.rot.mul(math.Quat.from_rotation_y(0.5 * std.f32.PI))
+            "side" => {}
+            _ => fail Wrong { text: "\"view\" is side ([z,y] corners), top ([x,z]) or front ([x,y])." }
+        }
+    }
     if v.get_view("at") is .Some(t) { p.pos = vector(t, "at")? }
     let joint_at = p.pos
     let pivot_said = false
-    if v.get_view("pivot") is .Some(t) { p.pivot = p.pos.add(p.rot.mul_vec3(vector(t, "pivot")?)); pivot_said = true } else { p.pivot = p.pos }
+    if v.get_view("pivot") is .Some(t) { p.pivot = p.pos.add(p.frame.mul_vec3(vector(t, "pivot")?)); pivot_said = true } else { p.pivot = p.pos }
     let _ = joint_at
     let _ = pivot_said
 
@@ -319,10 +333,15 @@ priv fn one_part(mut plan: Plan, v: std.json.Value, names: [str], at: u64) fails
     if v.get_view("spring") is .Some(s) { p.spring = std.f32.clamp(number_of(s, "spring")?, 0.0, 20.0) }
     if v.get_view("breaks") is .Some(s) { p.strength = std.f32.max(number_of(s, "breaks")?, 1.0) }
     if v.get_view("force") is .Some(s) { p.force = std.f32.max(number_of(s, "force")?, 0.0) }
-    if v.get_view("quick") is .Some(s) { p.quick = number_of(s, "quick")?.abs() * (if p.joint == .Slide { 1.0 } else { std.f32.PI / 180.0 }) }
+    if v.get_view("quick") is .Some(s) {
+        let most: f32 = 0.0
+        if s.as_bool() is .Some(b) { if b { most = if p.joint == .Slide { 6.0 } else { 720.0 } } } else { most = number_of(s, "quick")? }
+        p.quick = most.abs() * (if p.joint == .Slide { 1.0 } else { std.f32.PI / 180.0 })
+    }
     if v.get_view("mass") is .Some(s) { p.mass = std.f32.clamp(number_of(s, "mass")?, 0.01, 100000.0) }
     if v.get_view("ghost") is .Some(s) { p.ghost = s.as_bool() ?? false }
     if v.get_view("solid") is .Some(s) { p.ghost = !(s.as_bool() ?? true) }
+    if v.get_view("unseen") is .Some(s) { p.unseen = s.as_bool() ?? false }
     if v.get_view("free") is .Some(s) { p.free = s.as_bool() ?? false }
     if v.get_view("steer") is .Some(s) {
         // `true` steers as far as it usually does.
@@ -377,6 +396,7 @@ priv fn one_part(mut plan: Plan, v: std.json.Value, names: [str], at: u64) fails
                     q.pivot = t.mul_vec3(q.pivot)
                     q.axis = t.mul_vec3(q.axis)
                     q.rot = t.mul(q.rot)
+                    q.frame = t.mul(q.frame)
                 }
                 if m == 1 { flip(mut q) }
                 if on != NOWHERE {
@@ -384,10 +404,11 @@ priv fn one_part(mut plan: Plan, v: std.json.Value, names: [str], at: u64) fails
                     let to = twin(plan.parts, on, q)
                     let mother = plan.parts[to].clone()
                     q.on = to
-                    q.pos = mother.pos.add(mother.rot.mul_vec3(q.pos))
-                    q.pivot = mother.pos.add(mother.rot.mul_vec3(q.pivot))
-                    q.axis = mother.rot.mul_vec3(q.axis)
-                    q.rot = mother.rot.mul(q.rot)
+                    q.pos = mother.pos.add(mother.frame.mul_vec3(q.pos))
+                    q.pivot = mother.pos.add(mother.frame.mul_vec3(q.pivot))
+                    q.axis = mother.frame.mul_vec3(q.axis)
+                    q.rot = mother.frame.mul(q.rot)
+                    q.frame = mother.frame.mul(q.frame)
                     if m == 0 && around == 1 && mother.side < 0.0 { q.side = -1.0 }
                 }
                 plan.parts.push(q)
@@ -406,10 +427,11 @@ priv fn one_part(mut plan: Plan, v: std.json.Value, names: [str], at: u64) fails
             if plan.parts[k].side < 0.0 { flip(mut q) }
             let to = plan.parts[k].clone()
             q.on = k
-            q.pos = to.pos.add(to.rot.mul_vec3(q.pos))
-            q.pivot = to.pos.add(to.rot.mul_vec3(q.pivot))
-            q.axis = to.rot.mul_vec3(q.axis)
-            q.rot = to.rot.mul(q.rot)
+            q.pos = to.pos.add(to.frame.mul_vec3(q.pos))
+            q.pivot = to.pos.add(to.frame.mul_vec3(q.pivot))
+            q.axis = to.frame.mul_vec3(q.axis)
+            q.rot = to.frame.mul(q.rot)
+            q.frame = to.frame.mul(q.frame)
             plan.parts.push(q)
         }
     }
@@ -423,6 +445,7 @@ priv fn flip(mut q: Part) {
     q.pivot.x = -q.pivot.x
     q.end.x = -q.end.x
     q.rot = math.Quat.from_xyzw(q.rot.x, -q.rot.y, -q.rot.z, q.rot.w)
+    q.frame = math.Quat.from_xyzw(q.frame.x, -q.frame.y, -q.frame.z, q.frame.w)
     if q.joint == .Slide { q.axis.x = -q.axis.x } else { q.axis.y = -q.axis.y; q.axis.z = -q.axis.z }
     // Custom shapes are the same on both sides, apart from pipes.
     if q.form == .Tube { for i in 0..q.rows.len() / 3 { q.rows[i * 3] = -q.rows[i * 3] } }
