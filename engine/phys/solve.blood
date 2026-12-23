@@ -37,6 +37,8 @@ struct Gear {
     inv_inertia: math.Mat3 = math.Mat3.ZERO
     /// Speed gained per substep, and what damping leaves of it.
     fall: simd<f32, 4> = NIL
+    /// Spin gained per substep from what twists it.
+    wring: simd<f32, 4> = NIL
     keep_v: f32 = 1.0
     keep_w: f32 = 1.0
     /// A held body's way to the hand by the end of the step.
@@ -121,7 +123,7 @@ fn Solver.reserve(mut s: Solver, bodies: u64) {
     s.queue.reserve(bodies * 6)
     s.layers.reserve(LAYERS)
     s.rows.reserve(bodies * 24)
-    s.index.reserve(bodies)
+    s.index.reserve(bodies + 1)
     s.calm.reserve(bodies)
 }
 
@@ -155,10 +157,16 @@ fn solve(mut p: Physics) {
     let sub = STEP / subs.to_f32()
     let give = soft(sub)
     prepare(mut p, give)
+    prepare_links(mut p, sub)
+    prepare_wheels(mut p, sub)
     for i in 0..subs {
         let left = STEP - i.to_f32() * sub
         push_bodies(mut p.solver.movers, p.solver.gears, sub, left)
+        warm_links(mut p.links.ties, mut p.solver.movers, p.solver.gears)
+        warm_wheels(mut p.wheels.rolls, mut p.solver.movers, p.solver.gears, sub)
         warm(mut p.solver.movers, p.solver.joints, p.solver.rows)
+        relax_links(mut p.links.ties, mut p.solver.movers, p.solver.gears, sub, true)
+        relax_wheels(mut p.wheels.rolls, mut p.solver.movers, p.solver.gears, sub, true)
         relax(mut p.solver.movers, p.solver.gears, mut p.solver.joints, mut p.solver.rows, 1.0 / sub, true)
         for m in mut p.solver.movers {
             let spin = sum(m.w * m.w)
@@ -166,6 +174,8 @@ fn solve(mut p: Physics) {
             m.move_by = m.move_by + m.v * times(sub)
             m.turn = m.turn + m.w * times(sub)
         }
+        relax_links(mut p.links.ties, mut p.solver.movers, p.solver.gears, sub, false)
+        relax_wheels(mut p.wheels.rolls, mut p.solver.movers, p.solver.gears, sub, false)
         relax(mut p.solver.movers, p.solver.gears, mut p.solver.joints, mut p.solver.rows, 1.0 / sub, false)
         for r in mut p.solver.rows { r.total += r.push }
     }
@@ -178,6 +188,8 @@ fn solve(mut p: Physics) {
         )
         p.pairs.contacts[c].twist = p.solver.joints[j].jn
     }
+    save_links(mut p)
+    save_wheels(mut p)
     // After the impulses are saved: next step shouldn't start from a bounce.
     bounce(mut p.solver.movers, p.solver.joints, mut p.solver.rows)
 }
@@ -212,9 +224,12 @@ priv fn prepare(mut p: Physics, give: Soft) {
             let wb = lower(p.solver.movers[b].w)
             let ca = math.Vec3.ZERO
             let cb = math.Vec3.ZERO
+            // A limb turns about the middle of its body, not its own.
+            let arm_a = arm(p, sa)
+            let arm_b = arm(p, sb)
             for i in 0..count {
-                let ra = out_of(p.basis[sa], p.pairs.contacts[c].on_a[i])
-                let rb = out_of(p.basis[sb], p.pairs.contacts[c].on_b[i])
+                let ra = out_of(p.basis[sa], p.pairs.contacts[c].on_a[i]).add(arm_a)
+                let rb = out_of(p.basis[sb], p.pairs.contacts[c].on_b[i]).add(arm_b)
                 ca = ca.add(ra)
                 cb = cb.add(rb)
                 let xa = ra.cross(n)
@@ -239,7 +254,7 @@ priv fn prepare(mut p: Physics, give: Soft) {
             cb = cb.scale(share)
             if count > 1 {
                 for i in 0..count {
-                    let ra = out_of(p.basis[sa], p.pairs.contacts[c].on_a[i])
+                    let ra = out_of(p.basis[sa], p.pairs.contacts[c].on_a[i]).add(arm_a)
                     p.solver.rows[first + i].lever = ra.distance(ca)
                 }
             }
@@ -289,6 +304,11 @@ priv fn prepare(mut p: Physics, give: Soft) {
             })
         }
     }
+}
+
+@inline
+priv fn arm(p: Physics, slot: u64) -> math.Vec3 {
+    if p.class[slot] == LIMB { p.pos[slot].sub(p.pos[p.owner[slot].to_u64()]) } else { math.Vec3.ZERO }
 }
 
 priv const LAYERS: u64 = 256
@@ -368,7 +388,7 @@ priv fn push_bodies(mut movers: [Mover], gears: [Gear], sub: f32, left: f32) {
             pull(mut movers[i], gears[i], sub, left)
         } else {
             movers[i].v = (movers[i].v + gears[i].fall) * times(gears[i].keep_v)
-            movers[i].w = movers[i].w * times(gears[i].keep_w)
+            movers[i].w = (movers[i].w + gears[i].wring) * times(gears[i].keep_w)
         }
     }
 }

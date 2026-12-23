@@ -1,0 +1,196 @@
+namespace bxr.phys
+
+fn yaw(r: math.Quat) -> f32 {
+    let f = r.mul_vec3(at(0.0, 0.0, -1.0))
+    std.f32.atan2(-f.x, -f.z)
+}
+
+struct Cart {
+    body: BodyId
+    wheels: Vec<WheelId> = []
+}
+
+/// Four wheels under a box: 900 kg, facing -Z.
+fn cart(mut p: Physics, pos: math.Vec3, side: f32 = 1.0) -> Cart {
+    let c = Cart { body: p.add_pieces(Body { shape: .Nothing, pos }, [
+        Piece { shape: .Box { half: at(0.8, 0.25, 1.9) }, pos: at(0.0, 0.6, 0.0), mass: 800.0 }
+        Piece { shape: .Box { half: at(0.6, 0.25, 0.8) }, pos: at(0.0, 1.1, 0.2), mass: 100.0 }
+    ]) }
+    for i in 0..4u64 {
+        let x: f32 = if i % 2 == 0 { -0.8 } else { 0.8 }
+        let z: f32 = if i < 2 { -1.3 } else { 1.3 }
+        c.wheels.push(p.add_wheel(Wheel { body: c.body, at: at(x, 0.35, z), radius: 0.35, travel: 0.15, load: 225.0, side }))
+    }
+    c
+}
+
+fn pedals(mut p: Physics, c: Cart, steer: f32, torque: f32, brake: f32) {
+    for i in 0..4u64 {
+        p.set_wheel(c.wheels[i], Pedals { steer: if i < 2 { steer } else { 0.0 }, torque, brake })
+    }
+}
+
+test "a car stands on its wheels at its own height and sleeps" {
+    let p = floored()
+    let c = cart(mut p, at(0.0, 0.05, 0.0))
+    run(mut p, 6.0)
+    let (pos, rot) = p.pose(c.body)
+    assert pos.y.abs() < 0.03 && rot.w.abs() > 0.9999
+    for w in c.wheels { let s = p.wheel(w); assert s.grounded && s.lift.abs() < 0.03 }
+    assert p.asleep(c.body)
+    pedals(mut p, c, 0.0, 200.0, 0.0)
+    run(mut p, 1.0)
+    assert where_is(p, c.body).z < -0.2
+}
+
+test "a car drives, turns and stops" {
+    let p = floored()
+    let c = cart(mut p, at(0.0, 0.0, 0.0))
+    pedals(mut p, c, 0.0, 400.0, 0.0)
+    run(mut p, 5.0)
+    let v = p.velocity(c.body)
+    // 1600 newton metres at 0.35 m on 900 kg is 5 m/s a second.
+    assert v.z < -15.0 && v.z > -26.0 && v.x.abs() < 0.1
+    let s = p.wheel(c.wheels[0])
+    assert near(s.spin.abs() * 0.35, -v.z, 1.0)
+    // Turning left is a positive angle and yaw.
+    pedals(mut p, c, 0.1, 0.0, 0.0)
+    run(mut p, 1.0)
+    let (_, rot) = p.pose(c.body)
+    assert yaw(rot) > 0.2 && rot.mul_vec3(at(0.0, 1.0, 0.0)).y > 0.95
+    pedals(mut p, c, 0.0, 0.0, 3000.0)
+    run(mut p, 4.0)
+    assert p.velocity(c.body).length() < 0.05
+    let there = where_is(p, c.body)
+    run(mut p, 3.0)
+    assert where_is(p, c.body).distance(there) < 0.05
+}
+
+test "a car stays the right way up over bumps, at any speed" (seed: u64) {
+    let p = floored()
+    let speed = 6.0 + seed.to_f32() * 2.0
+    for i in 0..30u64 {
+        let x: f32 = if i % 3 == 0 { -0.7 } else if i % 3 == 1 { 0.7 } else { 0.0 }
+        let _ = p.add(Body { shape: .Sphere { radius: 1.0 }, kind: .Static, pos: at(x, -0.88, -8.0 - i.to_f32() * 3.0) })
+    }
+    let c = cart(mut p, at(0.0, 0.0, 0.0))
+    p.set_velocity(c.body, at(0.0, 0.0, -speed), math.Vec3.ZERO)
+    let high: f32 = 0.0
+    for _ in 0..720u64 {
+        p.step(FRAME)
+        let v = p.velocity(c.body)
+        assert v.length() < speed + 3.0
+        high = std.f32.max(high, where_is(p, c.body).y)
+        let (_, rot) = p.pose(c.body)
+        assert rot.mul_vec3(at(0.0, 1.0, 0.0)).y > 0.5
+    }
+    assert high < 1.2
+}
+
+test "a parked car holds on a slope, and rolls when it is let go" {
+    let p = Physics.new()
+    let tilt = math.Quat.from_rotation_x(-0.25)
+    let _ = p.add(Body { shape: .Box { half: at(10.0, 0.5, 60.0) }, kind: .Static, rot: tilt, pos: tilt.mul_vec3(at(0.0, -0.5, 0.0)), friction: 1.0 })
+    let c = cart(mut p, at(0.0, 0.05, 0.0))
+    p.teleport(c.body, tilt.mul_vec3(at(0.0, 0.03, 0.0)), tilt)
+    pedals(mut p, c, 0.0, 0.0, 2000.0)
+    run(mut p, 1.0)
+    let there = where_is(p, c.body)
+    run(mut p, 8.0)
+    assert where_is(p, c.body).distance(there) < 0.05
+    pedals(mut p, c, 0.0, 0.0, 0.0)
+    run(mut p, 3.0)
+    assert where_is(p, c.body).distance(there) > 5.0
+}
+
+test "a tank turns on the spot by its two sides" {
+    let p = floored()
+    let c = cart(mut p, at(0.0, 0.0, 0.0), 0.35)
+    for _ in 0..180u64 {
+        for i in 0..4u64 { p.set_wheel(c.wheels[i], Pedals { torque: if i % 2 == 0 { -900.0 } else { 900.0 }, top: 4.0 }) }
+        p.step(FRAME)
+    }
+    let (pos, rot) = p.pose(c.body)
+    assert p.angular_velocity(c.body).y > 0.3
+    assert pos.length() < 0.5
+}
+
+test "a car crosses loose planks and carries on" {
+    let p = floored()
+    for i in 0..6u64 {
+        let _ = p.add(Body { shape: .Box { half: at(1.5, 0.04, 0.4) }, pos: at(0.0, 0.04, -5.0 - i.to_f32() * 1.2), density: 500.0 })
+    }
+    let c = cart(mut p, at(0.0, 0.0, 0.0))
+    for _ in 0..450u64 {
+        pedals(mut p, c, 0.0, 150.0, 0.0)
+        p.step(FRAME)
+        for v in p.vel { assert v.length() < 20.0 }
+    }
+    let (pos, rot) = p.pose(c.body)
+    assert pos.z < -14.0 && rot.mul_vec3(at(0.0, 1.0, 0.0)).y > 0.98
+}
+
+test "a rotor holds a helicopter up, and level" {
+    let p = floored()
+    let id = p.add_pieces(Body { shape: .Nothing, pos: at(0.0, 2.0, 0.0), rot: math.Quat.from_rotation_z(0.5) }, [
+        Piece { shape: .Capsule { radius: 0.7, half: 1.0 }, rot: math.Quat.from_rotation_x(std.f32.HALF_PI), mass: 700.0 }
+        Piece { shape: .Box { half: at(0.1, 0.1, 1.5) }, pos: at(0.0, 0.2, 2.5), mass: 60.0 }
+    ])
+    let rotor = p.add_air(Air { body: id, kind: .Rotor, at: at(0.0, 1.0, 0.2), force: 760.0 * 9.81 * 2.0 })
+    let gyro = p.add_air(Air { body: id, kind: .Gyro, hz: 0.6, damping: 1.0 })
+    p.blow(rotor, Blow { input: 0.5 })
+    p.blow(gyro, Blow { input: 1.0 })
+    run(mut p, 8.0)
+    let (pos, rot) = p.pose(id)
+    assert rot.mul_vec3(at(0.0, 1.0, 0.0)).y > 0.998
+    assert pos.y > 1.0
+    // Lift is the same whether the frame was one step long or three.
+    let v = p.velocity(id).y
+    for _ in 0..30u64 { p.step(3.0 * FRAME) }
+    assert near(p.velocity(id).y, v, 0.5)
+}
+
+test "a wing carries a glider a long way" {
+    let p = floored()
+    let id = p.add_pieces(Body { shape: .Nothing, pos: at(0.0, 60.0, 0.0), linear: at(0.0, 0.0, -20.0) }, [
+        Piece { shape: .Box { half: at(0.3, 0.3, 1.5) }, pos: at(0.0, 0.0, -0.2), mass: 200.0 }
+        Piece { shape: .Box { half: at(5.0, 0.05, 0.5) }, mass: 60.0 }
+        Piece { shape: .Box { half: at(1.0, 0.03, 0.3) }, pos: at(0.0, 0.0, 3.5), mass: 8.0 }
+    ])
+    let _ = p.add_air(Air { body: id, kind: .Wing, at: at(-2.5, 0.0, 0.0), along: at(0.0, 1.0, 0.0), ahead: at(0.0, 0.0, -1.0), area: 7.0 })
+    let _ = p.add_air(Air { body: id, kind: .Wing, at: at(2.5, 0.0, 0.0), along: at(0.0, 1.0, 0.0), ahead: at(0.0, 0.0, -1.0), area: 7.0 })
+    let tail = p.add_air(Air { body: id, kind: .Wing, at: at(0.0, 0.0, 3.5), along: at(0.0, 1.0, 0.0), ahead: at(0.0, 0.0, -1.0), area: 1.5 })
+    // Nose up a little, or it would dive until it flew fast.
+    p.blow(tail, Blow { input: -0.5 })
+    let _ = p.add_air(Air { body: id, kind: .Wing, at: at(0.0, 0.4, 3.5), along: at(1.0, 0.0, 0.0), ahead: at(0.0, 0.0, -1.0), area: 1.0 })
+    for i in 0..1800u64 {
+        p.step(FRAME)
+        assert p.velocity(id).length() < 45.0
+        if where_is(p, id).y < 1.0 { break }
+    }
+    let there = where_is(p, id)
+    // Falling 60 m takes 3.5 s and 70 m of flight.
+    assert there.z < -300.0
+}
+
+test "a box floats, and lead sinks" {
+    let p = floored()
+    p.waters.push(Water { at: at(0.0, 5.0, 0.0), half: math.Vec2 { x: 10.0, y: 10.0 }, depth: 5.0 })
+    let wood = p.add(Body { shape: .Box { half: at(0.5, 0.2, 0.5) }, pos: at(0.0, 7.0, 0.0), rot: math.Quat.from_rotation_z(0.6), density: 500.0 })
+    let lead = p.add(Body { shape: .Box { half: at(0.1, 0.1, 0.1) }, pos: at(3.0, 6.0, 0.0), density: 8000.0 })
+    run(mut p, 12.0)
+    let (pos, rot) = p.pose(wood)
+    assert near(pos.y, 5.0, 0.12) && rot.mul_vec3(at(0.0, 1.0, 0.0)).y.abs() > 0.99
+    assert where_is(p, lead).y < 0.12
+}
+
+test "driving and flying don't allocate" {
+    let p = floored()
+    let c = cart(mut p, at(0.0, 0.0, 0.0))
+    let _ = p.add_air(Air { body: c.body, kind: .Rotor, at: at(0.0, 2.0, 0.0), force: 5000.0 })
+    pedals(mut p, c, 0.1, 300.0, 0.0)
+    p.step(FRAME)
+    let before = std.perf.heap_allocs()
+    for _ in 0..500u64 { p.step(FRAME) }
+    assert std.perf.heap_allocs() == before
+}
