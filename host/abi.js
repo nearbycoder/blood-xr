@@ -134,6 +134,7 @@ export const SHADE_LIT = 1;
 export const SHADE_GLOW = 2;
 export const SHADE_TEXT = 3;
 export const SHADE_GRID = 4;
+export const SHADE_WET = 20;
 export const TEX_FONT = 1;
 export const TEX_USER = 2;
 export const MATF_BLEND = 1;
