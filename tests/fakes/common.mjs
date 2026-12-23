@@ -11,6 +11,7 @@ const app = process.argv[2];
 export const args = process.argv.slice(3);
 export const LIMIT = "You've hit your usage limit. It resets at 5pm.";
 export const COMMAND = 'echo hi';
+export const WROTE = '\u001b[32mhi\u001b[0m <b>there</b>';
 
 /** Notes something for the test to read. */
 export const note = (what) => appendFileSync(join(folder, 'log.jsonl'), `${JSON.stringify({ app, pid: process.pid, ...what })}\n`);

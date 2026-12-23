@@ -326,7 +326,7 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'said') {
       this.touch(peer);
       const text = clip(m.text, 2000).trim();
-      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
+      if (text) this.emit('said', { text, how: m.how === 'spoken' ? 'spoken' : 'typed', device: peer.name, ref: clip(m.ref, 40) || undefined, at: new Date().toISOString(), pointing: m.pointing ?? null, pointing_at_start: m.pointing_at_start });
     } else if (m.type === 'agent') {
       this.emit('agent', m, peer);
     } else if (m.type === 'mode') {

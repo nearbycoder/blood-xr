@@ -71,14 +71,16 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `ask(request)` is given for an app started here, and resolves true if the person allows it. Such
  * an app is told what they say and answers with its own words, so it gets no wait_for_user or say.
  * `say(text)` tells the person something in the middle of its turn. `wrote(experience, path, text)`
- * hears of each file it changed. `use(settings)` changes the app's own settings and says what they are.
+ * hears of each file it changed. `watch(tool, args)` hears of each call as it begins, and what it returns hears of the end:
+ * `(content, failed, { before })`, with the whole file as it was if all of it was replaced. `use(settings)` changes the app's own settings and says what they are.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use } = {}) {
   const said = [];
   const waiters = new Set();
   const problems = [];
   if (!ask) bridge.on('said', (m) => {
-    if (said.push(m) > 100) said.shift();
+    const { ref: _, ...rest } = m;
+    if (said.push(rest) > 100) said.shift();
     for (const wake of [...waiters]) wake();
   });
   bridge.on('problem', (p) => { if (problems.push(p) > 30) problems.shift(); });
@@ -178,11 +180,12 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
       path: { type: 'string' },
       edits: { type: 'array', minItems: 1, maxItems: 100, description: 'Applied in order. Each "find" occurs exactly once in the file.', items: { type: 'object', properties: { find: { type: 'string' }, replace: { type: 'string' } }, required: ['find', 'replace'] } },
       content: { type: 'string' }, rebuild: { type: 'boolean' }, ...SAY, ...EXPERIENCE,
-    }, ['path'], async (a) => {
+    }, ['path'], async (a, { keep }) => {
       const name = running(a);
       if (ask && RUNS_IN_PAGE(a.path) && !(await ask({ what: 'file', title: 'Change a file that runs in the page', text: `demos/${name}/${a.path}`, more: { edits: a.edits, content: a.content } }))) {
         throw new ToolFault('The person did not allow this file to be changed. Files that run in the page need their approval each time; .blood files do not.');
       }
+      if (a.content !== undefined) try { keep({ before: readSource(folder(name), a.path) }); } catch { /* a new file */ }
       const next = writeSource(folder(name), a.path, a);
       bridge.wrote(name, a.path, next);
       wrote(name, a.path, next);
@@ -252,16 +255,19 @@ export function createTools(bridge, { ask, say, wrote = () => {}, use } = {}) {
       const t = byName.get(name);
       if (!t) return null;
       const { signal = new AbortController().signal, progress = () => {} } = context;
+      const more = {}, over = watch(name, args);
       let result;
       try {
         check(t.definition.inputSchema, args);
-        result = { content: await t.run(args, { signal, progress }) };
+        result = { content: await t.run(args, { signal, progress, keep: (what) => Object.assign(more, what) }) };
+        over(result.content, false, more);
         // It has worked, so they needn't wait for the turn to end to hear so.
         if (name !== 'say' && args.say?.trim()) await (say ? say(args.say) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
-        if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof ToolFault)) throw e;
+        if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof ToolFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
         // Messages from a page can quote names from its world.
         result = { content: [e instanceof DeviceFault ? fromWorld({ error: e.message }) : plain(e.message)], isError: true };
+        over(result.content, true, more);
       }
       // A trap after an edit is news the agent needs, whichever tool it calls next.
       const news = problems.splice(0).filter((p) => p.kind !== 'warn');
