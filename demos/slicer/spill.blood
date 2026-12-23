@@ -1,0 +1,160 @@
+/// What runs out of a cut: a thick ribbon that follows the blade, thins into drops, falls, and rings
+/// the flood.
+namespace slicer
+
+pub const DROPS: u64 = 480
+const RINGS: u64 = 40
+
+@derive(Copy)
+priv struct Drop {
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    /// The way the ribbon runs here.
+    along: math.Vec3 = math.Vec3.X
+    size: f32 = 0.0
+    /// How many times longer than wide.
+    long: f32 = 1.0
+    age: f32 = 0.0
+    /// Neighbours draw this one in, and then it is gone.
+    joins: f32 = 9.0
+    hand: u32 = 0
+    live: bool = false
+}
+
+@derive(Copy)
+priv struct Ripple { at: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, life: f32 = 1.0, size: f32 = 0.0, color: math.Vec3 = math.Vec3.ONE, bright: f32 = 0.0 }
+
+pub struct Spill {
+    all: Vec<Drop>
+    next: u64
+    ripples: Vec<Ripple>
+    next_ripple: u64
+    rng: bxr.anim.Rng
+    /// Where things land.
+    pub ground: f32
+}
+
+pub fn Spill.new() -> Spill {
+    Spill { all: Vec.filled(DROPS, Drop {}), next: 0, ripples: Vec.filled(RINGS, Ripple {}), next_ripple: 0, rng: bxr.anim.Rng.new(3), ground: WATER }
+}
+
+priv fn Spill.add(mut s: Spill, d: Drop) {
+    s.all[s.next] = d
+    s.next = (s.next + 1) % DROPS
+}
+
+/// Lays ribbon from `a` to `b`. `strength` runs from 0 at the ends of a pour to 1 in the middle.
+pub fn Spill.pour(mut s: Spill, a: math.Vec3, b: math.Vec3, vel: math.Vec3, strength: f32, hand: u32) {
+    let far = a.distance(b)
+    let n = std.num.min(std.f32.ceil(far / 0.012).to_u64(), 20)
+    if n == 0 { return }
+    let way = b.sub(a).scale(1.0 / far)
+    let gap = far / n.to_f32()
+    for i in 0..n {
+        let u = (i.to_f32() + 0.5) / n.to_f32()
+        let size = (0.004 + 0.0085 * strength) * s.rng.range(0.7, 1.15)
+        // Two in three are drawn into the third, which is how a ribbon turns to drops.
+        let keeps = s.rng.unit() < 0.3
+        s.add(Drop {
+            pos: a.lerp(b, u).add(s.rng.in_sphere().scale(0.004)), vel: vel.scale(s.rng.range(0.7, 1.15)).add(s.rng.in_sphere().scale(0.22))
+            along: way, size: if keeps { size * 1.2 } else { size }, long: std.f32.max(gap * 2.6 / size, 2.4)
+            joins: if keeps { 9.0 } else { s.rng.range(0.14, 0.42) }, hand, live: true
+        })
+    }
+}
+
+/// A sheet that opens along a cut and tears into strings and then drops. `deep` and `half` reach from its
+/// middle to its edges, across the way it goes and along it.
+pub fn Spill.sheet(mut s: Spill, at: math.Vec3, vel: math.Vec3, deep: math.Vec3, half: math.Vec3, strength: f32, size: f32, hand: u32) {
+    let rows: u64 = 7
+    let each = (6.0 + 7.0 * strength).to_u64()
+    for r in 0..rows {
+        let v = r.to_f32() / (rows - 1).to_f32() * 2.0 - 1.0
+        for i in 0..each {
+            let u = (i.to_f32() + 0.5) / each.to_f32() * 2.0 - 1.0
+            // The front runs ahead of the back, so it stretches as it goes.
+            let fast = 0.42 + 0.34 * u + 0.10 * std.f32.cos(v * 1.5) + s.rng.range(-0.05, 0.05)
+            let keeps = (i + r) % 3 == 0
+            let thick = size * (0.026 + 0.022 * strength) * (0.5 + 1.1 * s.rng.unit() * s.rng.unit()) * (1.0 - 0.4 * v * v)
+            s.add(Drop {
+                pos: at.add(deep.scale(v)).add(half.scale(u)), vel: vel.scale(fast).add(deep.scale(v * 1.5)).add(s.rng.in_sphere().scale(0.10))
+                along: half.normalize_or_zero(), size: thick, long: 7.0
+                joins: if keeps { 9.0 } else { s.rng.range(0.16, 0.50) }, hand, live: true
+            })
+        }
+    }
+}
+
+/// A splash of `count` drops.
+pub fn Spill.burst(mut s: Spill, at: math.Vec3, way: math.Vec3, speed: f32, count: u64, hand: u32) {
+    for _ in 0..count {
+        let dir = way.add(s.rng.in_sphere().scale(0.75)).normalize_or_zero()
+        let size = s.rng.range(0.0025, 0.009)
+        s.add(Drop {
+            pos: at.add(s.rng.in_sphere().scale(0.05)), vel: dir.scale(speed * s.rng.range(0.3, 1.0))
+            along: dir, size, long: 2.4, hand, live: true
+        })
+    }
+}
+
+/// A ring that spreads over the flood to `size` metres.
+pub fn Spill.ripple(mut s: Spill, at: math.Vec3, size: f32, life: f32, color: math.Vec3, bright: f32) {
+    s.ripples[s.next_ripple] = Ripple { at: math.Vec3.new(at.x, s.ground + 0.004, at.z), age: 0.0, life, size, color, bright }
+    s.next_ripple = (s.next_ripple + 1) % RINGS
+}
+
+pub fn Spill.clear(mut s: Spill) {
+    for i in 0..DROPS { s.all[i].live = false }
+    for i in 0..RINGS { s.ripples[i].age = 9.0 }
+}
+
+pub fn Spill.step(mut s: Spill, mut k: Kit, mut w: bxr.World, paint: Paint, eye: math.Vec3, dt: f32) {
+    for i in 0..DROPS {
+        let d = s.all[i]
+        if !d.live { continue }
+        d.age += dt
+        // It hangs in the air for a moment before it knows it is falling.
+        let falls = std.f32.clamp((d.age - 0.05) / 0.22, 0.0, 1.0)
+        d.vel = d.vel.scale(std.f32.exp(-dt * (4.5 * (1.0 - falls) + 0.4)))
+        d.vel.y -= 8.5 * falls * dt
+        d.pos = d.pos.add(d.vel.scale(dt))
+        let drawn = std.f32.exp(-dt * 4.0)
+        d.long = 1.0 + (d.long - 1.0) * drawn
+        let speed = d.vel.length()
+        if falls > 0.5 && speed > 0.1 { d.along = d.along.lerp(d.vel.scale(1.0 / speed), 1.0 - drawn).normalize_or_zero() }
+        if d.pos.y < s.ground {
+            let c = paint.fire[d.hand.to_u64()]
+            s.ripple(d.pos, 8.0 * d.size + 0.10, 0.9, c, 0.5)
+            d.live = false
+        }
+        let left = std.f32.clamp((d.joins - d.age) / 0.10, 0.0, 1.0)
+        if left <= 0.0 || d.age > 3.0 || d.pos.distance(eye) < 0.4 { d.live = false }
+        s.all[i] = d
+        if !d.live { continue }
+        let size = d.size * left
+        let rot = math.Quat.from_rotation_arc(math.Vec3.X, d.along)
+        let long = std.f32.max(d.long, 1.0 + std.f32.min(speed * 0.28, 1.6))
+        let shape = math.Vec3.new(size * long, size, size)
+        let c = paint.fire[d.hand.to_u64()]
+        k.drops.show(mut w, d.pos, rot, shape, c, if d.hand == LEFT { 0.6 } else { 0.7 })
+        if size > 0.0055 { k.shine.show(mut w, d.pos, rot, shape, math.Vec3.ONE, 1.0) }
+    }
+    for i in 0..RINGS {
+        let r = s.ripples[i]
+        if r.age >= r.life { continue }
+        r.age += dt
+        s.ripples[i] = r
+        let u = std.f32.min(r.age / r.life, 1.0)
+        let out = r.size * bxr.anim.ease(.OutQuad, u)
+        let fade = (1.0 - u) * (1.0 - u) * std.f32.min(u * 12.0, 1.0)
+        if r.size > 1.0 {
+            for i in 0..3u64 {
+                let inner = 1.0 - 0.13 * i.to_f32()
+                k.waves.show(mut w, r.at, math.Quat.IDENTITY, math.Vec3.new(out * inner, 0.4, out * inner), r.color, r.bright * fade * (1.0 - 0.3 * i.to_f32()))
+            }
+        } else {
+            k.rings.show(mut w, r.at, math.Quat.IDENTITY, math.Vec3.new(out, 0.05, out), r.color, r.bright * fade)
+            k.rings.show(mut w, r.at, math.Quat.IDENTITY, math.Vec3.new(out * 0.6, 0.05, out * 0.6), r.color, r.bright * fade * 0.4)
+        }
+    }
+}

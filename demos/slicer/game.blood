@@ -1,6 +1,6 @@
-/// Kerf: shapes come in over the water on the music, each with a rod through it. Cut along the rod.
+/// Kerf: vessels of blood come up a flooded nave on the music, each with a seam. Cut along the seam.
 ///
-/// A kerf is the gap a saw leaves. The round is written from the same notes the host plays, in
+/// A kerf is the gap a cut leaves. The round is written from the same notes the host plays, in
 /// `song.blood` and `pattern.blood`; what a cut is worth is in `score.blood`.
 namespace slicer
 
@@ -24,8 +24,24 @@ priv struct Flying {
     was: math.Vec3 = math.Vec3.ZERO
 }
 
+/// The light along a cut, for a moment.
 @derive(Copy)
-priv struct Glint { pos: math.Vec3, rot: math.Quat, age: f32, size: f32 }
+priv struct Flash { a: math.Vec3 = math.Vec3.ZERO, b: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, wide: f32 = 0.0, color: math.Vec3 = math.Vec3.ONE, bright: f32 = 0.0 }
+
+/// Blood leaving a cut while the blade goes on.
+@derive(Copy)
+priv struct Pour { left: f32 = 0.0, along: f32 = 0.0, strength: f32 = 0.0, hand: u32 = 0 }
+
+/// The vessel that hangs in front of the player on the title and after a round. Cutting it starts one.
+@derive(Copy)
+priv struct Offer {
+    up: bool = false
+    /// Seconds since it appeared, or since it was cut.
+    age: f32 = 0.0
+    cut: bool = false
+    at: math.Vec3 = math.Vec3.ZERO
+    size: f32 = 0.2
+}
 
 pub struct Game {
     pub stage: Stage
@@ -48,8 +64,11 @@ pub struct Game {
     setup: Setup
     rounds: u64
     flying: Vec<Flying>
+    /// Shell, its shine, the blood inside, and the seam.
     skins: Vec<bxr.Entity>
-    rods: Vec<bxr.Entity>
+    coats: Vec<bxr.Entity>
+    bloods: Vec<bxr.Entity>
+    seams: Vec<bxr.Entity>
 
     tracker: bxr.input.Tracker
     blades: [Blade; 2]
@@ -71,17 +90,25 @@ pub struct Game {
     shapes: Shapes
     paint: Paint
     pieces: Pieces
-    chips: bxr.anim.Particles
+    kit: Kit
+    spill: Spill
+    pours: [Pour; 2]
     trails: [Trail; 2]
-    steel: [bxr.Entity; 2]
-    grips: [bxr.Entity; 2]
-    glints: Vec<Glint>
-    glint_parts: Vec<bxr.Entity>
-    next_glint: u64
+    bodies: [bxr.Entity; 2]
+    edges: [bxr.Entity; 2]
+    hilts: [bxr.Entity; 2]
+    pommels: [bxr.Entity; 2]
+    /// How far each drawn blade is rolled, so that its edge leads.
+    roll: [f32; 2]
+    flashes: Vec<Flash>
+    next_flash: u64
     scene: Scene
     frames: u32
-    /// How far the sun has climbed.
-    day: f32
+    mood: Mood
+    /// Seconds since the start.
+    time: f32
+    /// Less light and movement, for anybody who asks.
+    pub calm: bool
 
     title: bxr.ui.Text
     points: bxr.ui.Text
@@ -90,22 +117,17 @@ pub struct Game {
     pop_age: Vec<f32>
     pop_at: Vec<math.Vec3>
     next_pop: u64
-    menu: bxr.ui.Panel
-    start: bxr.ui.Id
-    menu_best: bxr.ui.Id
-    menu_how: bxr.ui.Id
-    result: bxr.ui.Panel
-    again: bxr.ui.Id
-    r_words: bxr.ui.Id
-    r_score: bxr.ui.Id
-    r_best: bxr.ui.Id
-    r_cut: bxr.ui.Id
-    r_row: bxr.ui.Id
-    r_clean: bxr.ui.Id
+    offer: Offer
+    offer_parts: [bxr.Entity; 4]
+    ask: bxr.ui.Text
+    hint: bxr.ui.Text
+    lines: Vec<bxr.ui.Text>
 }
 
 const AIRBORNE: u64 = 28
-const GLINTS: u64 = 6
+const FLASHES: u64 = 6
+/// Lines of the result.
+const LINES: u64 = 4
 const POPS: u64 = 6
 /// Blades slower than this, in metres a second, push instead of cutting.
 const CUTS_AT: f32 = 1.0
@@ -121,179 +143,91 @@ const PAGE_FAR: f32 = 2.9
 
 // ── Setup ──────────────────────────────────────────────────────────────────────────────────────
 
-/// Dark words on paper, with the coral of the cut wood for what matters.
-priv fn theme() -> bxr.ui.Theme {
-    bxr.ui.Theme {
-        surface: 0xf1eadb, rim: 0x6f6455, ink: 0x1d2b29, muted: 0x5b5a50
-        raised: 0xe3d8c2, hover: 0xd8c9ab, edge: 0x8a7c66, edge_hover: 0x5b5a50
-        fill: 0xc8472a, primary: 0xc8472a, primary_hover: 0xd95a3a, primary_edge: 0x6f2312, on_primary: 0xffffff
-        // The panels stand 0.8 m away, where 17 mm is 1.2 degrees.
-        title: 0.027, body: 0.0175, note: 0.017, radius: 0.02, control: 0.062, control_radius: 0.014
-    }
-}
-
 pub fn setup(mut w: bxr.World) -> Game {
-    w.env.sun_dir = math.Vec3.new(0.45, -0.62, -0.64)
     w.env.exposure = 1.25
-    w.env.fog_start = 10.0
-    w.env.fog_end = 230.0
+    w.env.fog_start = 4.0
+    w.env.fog_end = 190.0
     let shapes = Shapes.new(mut w)
-    let skin = w.material(bxr.Material { roughness: 0.32 })
-    let heart = w.material(bxr.Material { roughness: 0.85, emissive: math.Vec3.splat(0.02) })
-    let steel_mat = w.material(bxr.Material { roughness: 0.25, metallic: 0.7, color: math.Vec3.new(0.44, 0.50, 0.52) })
-    let see_through = bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED
-    let ink = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: see_through })
-    let light = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: see_through, layer: 1, color: math.Vec3.splat(5.0) })
-    let scene = Scene.new(mut w, shapes, skin, heart)
-    let pieces = Pieces.new(mut w, shapes, skin, heart)
+    let kit = Kit.new(mut w)
+    let scene = Scene.new(mut w, kit)
+    let pieces = Pieces.new(mut w, shapes, kit)
 
     let nothing = Note { beat: 0.0, hand: 0, shape: 0, x: 0.0, y: 0.0, angle: 0.0 }
     let skins: Vec<bxr.Entity> = []
-    let rods: Vec<bxr.Entity> = []
-    for _ in 0..AIRBORNE {
-        skins.push(w.spawn(shapes.whole(PUCK), skin, math.Vec3.ZERO))
-        rods.push(w.spawn(shapes.rod, skin, math.Vec3.ZERO))
+    let coats: Vec<bxr.Entity> = []
+    let bloods: Vec<bxr.Entity> = []
+    let seams: Vec<bxr.Entity> = []
+    let ball = w.mesh(bxr.geo.sphere(1.0, 18, 10))
+    // One more than can fly: the last is the offer.
+    for _ in 0..=AIRBORNE {
+        skins.push(w.spawn(shapes.whole(ALMOND), kit.glass, math.Vec3.ZERO))
+        coats.push(w.spawn(shapes.whole(ALMOND), kit.coat, math.Vec3.ZERO))
+        bloods.push(w.spawn(ball, kit.core, math.Vec3.ZERO))
+        seams.push(w.spawn(shapes.seam(ALMOND), kit.hot, math.Vec3.ZERO))
     }
-    for i in 0..AIRBORNE {
-        w.set_shown(skins[i], false)
-        w.set_shown(rods[i], false)
-    }
-    let chip = w.mesh(bxr.geo.cuboid(math.Vec3.new(1.0, 0.35, 0.6)))
-    let chips = bxr.anim.Particles.new(mut w, chip, heart, 320, 11)
+    for i in 0..=AIRBORNE { for e in [skins[i], coats[i], bloods[i], seams[i]] { w.set_shown(e, false) } }
+    let offer_parts = [skins[AIRBORNE], coats[AIRBORNE], bloods[AIRBORNE], seams[AIRBORNE]]
+    w.set_name(offer_parts[0], "start vessel")
 
-    let edge = w.mesh(blade_mesh())
-    let grip = w.mesh(grip_mesh())
-    let steel = [w.spawn(edge, steel_mat, math.Vec3.ZERO), w.spawn(edge, steel_mat, math.Vec3.ZERO)]
-    let grips = [w.spawn(grip, skin, math.Vec3.ZERO), w.spawn(grip, skin, math.Vec3.ZERO)]
-    let corner = w.mesh(corner_mesh())
-    let trails = [Trail.new(mut w, corner, ink), Trail.new(mut w, corner, ink)]
-    let sliver = w.mesh(bxr.geo.disc(1.0, 24))
-    let glint_parts: Vec<bxr.Entity> = []
-    for _ in 0..GLINTS {
-        let e = w.spawn(sliver, light, math.Vec3.ZERO)
-        w.set_shown(e, false)
-        glint_parts.push(e)
-    }
-
-    let kit = bxr.ui.Kit.new(mut w, theme())
-    let here = bxr.input.Pose.IDENTITY
-    let big = bxr.ui.TextStyle { size: 1.0, color: 0x1d2b29, align: .Center, anchor: .Middle }
-    let title = bxr.ui.Text.new(mut w, kit, "KERF", here, big)
-    // Made with the longest words they will hold, so that nothing grows during play.
-    let points = bxr.ui.Text.new(mut w, kit, "00000000", here, bxr.ui.TextStyle { size: 0.46, ..big })
-    let row = bxr.ui.Text.new(mut w, kit, "Cut along the rods, on the beat", here, bxr.ui.TextStyle { size: 0.22, ..big })
-    let pops: Vec<bxr.ui.Text> = []
-    for _ in 0..POPS {
-        let t = bxr.ui.Text.new(mut w, kit, "0000", here, bxr.ui.TextStyle { size: 0.066, ..big })
-        t.show(mut w, false)
-        pops.push(move t)
-    }
-
-    let style = bxr.ui.PanelStyle { width: 0.50, padding: 0.026, gap: 0.014 }
-    let menu = bxr.ui.Panel.new(kit, style)
-    let line = menu.label("Cut along the rod, on the beat.")
-    menu.align(line, .Center)
-    let menu_how = menu.note("Yellow with your left hand")
-    menu.align(menu_how, .Center)
-    let start = menu.primary("Start")
-    let menu_best = menu.note("Best: 00000000")
-    menu.align(menu_best, .Center)
-    menu.build(mut w, here)
-
-    let result = bxr.ui.Panel.new(kit, style)
-    let r_words = result.title("Getting an edge")
-    result.align(r_words, .Center)
-    let r_score = result.label("Score: 00000000")
-    let r_best = result.label("Best: 00000000, new best")
-    let r_cut = result.note("Cut 000 of 000")
-    let r_row = result.note("Most in a row: 000")
-    let r_clean = result.note("Cleanness: 000 out of 100")
-    let again = result.primary("Again")
-    result.build(mut w, here)
-    result.show(mut w, false)
-
+    let bodies = [w.spawn(w.mesh(blade_mesh(0)), kit.vein, math.Vec3.ZERO), w.spawn(w.mesh(blade_mesh(1)), kit.vein, math.Vec3.ZERO)]
+    let edges = [w.spawn(w.mesh(edge_mesh(0)), kit.hot, math.Vec3.ZERO), w.spawn(w.mesh(edge_mesh(1)), kit.hot, math.Vec3.ZERO)]
+    let hilts = [w.spawn(w.mesh(hilt_mesh(0)), kit.gilt, math.Vec3.ZERO), w.spawn(w.mesh(hilt_mesh(1)), kit.gilt, math.Vec3.ZERO)]
+    let pommels = [w.spawn(ball, kit.core, math.Vec3.ZERO), w.spawn(ball, kit.core, math.Vec3.ZERO)]
     for i in 0..2u64 {
-        w.set_name(steel[i], if i == 0 { "left blade" } else { "right blade" })
-        w.set_name(grips[i], if i == 0 { "left handle" } else { "right handle" })
+        w.set_name(bodies[i], if i == 0 { "left blade" } else { "right blade" })
+        w.set_name(hilts[i], if i == 0 { "left hilt" } else { "right hilt" })
     }
+
+    let ui = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    // Words draw after the flood and every light, or the flood would cover them.
+    for i in 0..w.material_count() {
+        let id = bxr.MaterialId { raw: i.to_u32() }
+        let m = w.material_at(id)
+        if m.shade == bxr.abi.SHADE_TEXT { w.update_material(id, bxr.Material { layer: 6, ..m }) }
+    }
+    let here = bxr.input.Pose.IDENTITY
+    let style = bxr.ui.TextStyle { size: 1.0, color: BONE, align: .Center, anchor: .Middle }
+    let title = bxr.ui.Text.new(mut w, ui, "KERF", here, style)
+    // Made with the longest words they will hold, so that nothing grows during play.
+    let points = bxr.ui.Text.new(mut w, ui, "00000000", here, style)
+    let row = bxr.ui.Text.new(mut w, ui, "In a row: 0000", here, style)
+    let ask = bxr.ui.Text.new(mut w, ui, "Cut along the seam to begin", here, style)
+    let hint = bxr.ui.Text.new(mut w, ui, "Scarlet with the left, gold with the right", here, style)
+    let lines: Vec<bxr.ui.Text> = []
+    for _ in 0..LINES { lines.push(bxr.ui.Text.new(mut w, ui, "Most in a row 000   Cleanness 000 of 100", here, style)) }
+    let pops: Vec<bxr.ui.Text> = []
+    for _ in 0..POPS { pops.push(bxr.ui.Text.new(mut w, ui, "0000", here, bxr.ui.TextStyle { size: 0.05, ..style })) }
+
     w.music(BPM, SEED, 0.75)
     let g = Game {
         stage: .Title, tally: Tally {}, best: [0; 2], clock: Clock {}, one: true
         level: .Usual, size: 1.0, fair: true, wish: .Nothing
         song: Song.compose(SEED), notes: [], next: 0, setup: Setup {}, rounds: 0
-        flying: Vec.filled(AIRBORNE, Flying { note: nothing }), skins, rods
+        flying: Vec.filled(AIRBORNE, Flying { note: nothing }), skins, coats, bloods, seams
         tracker: bxr.input.Tracker.new(), blades: [Blade {}; 2], pilots: [Pilot {}; 2]
         idle: 60.0, cursor: math.Vec2.ZERO, seen: false, keys: 0, buttons: 0, mode: 99, blend: 0, home: here, eye: 1.6, placed: false
-        shapes, paint: Paint.of(0), pieces, chips, trails, steel, grips
-        glints: Vec.filled(GLINTS, Glint { pos: math.Vec3.ZERO, rot: math.Quat.IDENTITY, age: 1.0, size: 0.0 })
-        glint_parts, next_glint: 0, scene, frames: 0, day: 0.35
+        shapes, paint: Paint.of(0), pieces, kit, spill: Spill.new(), pours: [Pour {}; 2], trails: [Trail.new(), Trail.new()]
+        bodies, edges, hilts, pommels, roll: [0.0; 2]
+        flashes: Vec.filled(FLASHES, Flash {}), next_flash: 0, scene, frames: 0
+        mood: Mood {}, time: 0.0, calm: false
         title, points, row, pops, pop_age: Vec.filled(POPS, 9.0), pop_at: Vec.filled(POPS, math.Vec3.ZERO), next_pop: 0
-        menu, start, menu_best, menu_how, result, again, r_words, r_score, r_best, r_cut, r_row, r_clean
+        offer: Offer {}, offer_parts, ask, hint, lines
     }
     // The longest round there is, so that later ones fit where it was.
-    compose_round(g.song, Setup { seed: 1 }, mut g.notes)
+    compose_round(g.song, Setup { seed: 1, level: .Busy }, mut g.notes)
     for _ in 0..80u64 { g.notes.push(nothing) }
     g
 }
 
-/// A straight blade with its point drawn towards the back, 1 long, from the hilt along -Z.
-priv fn blade_mesh() -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    // Width and height of the blade's diamond section, and how far the middle rides up at the tip.
-    let at = [0.0f32, 0.02, 0.86, 0.95, 1.0]
-    let wide = [0.012f32, 0.019, 0.017, 0.010, 0.001]
-    let rise = [0.0f32, 0.0, 0.0, 0.004, 0.012]
-    for i in 0..at.len() - 1 {
-        for side in 0..4u64 {
-            let a = corner_of(side, at[i], wide[i], rise[i])
-            let b = corner_of((side + 1) % 4, at[i], wide[i], rise[i])
-            let c = corner_of(side, at[i + 1], wide[i + 1], rise[i + 1])
-            let d = corner_of((side + 1) % 4, at[i + 1], wide[i + 1], rise[i + 1])
-            let n = b.sub(a).cross(c.sub(a)).normalize_or_zero().neg()
-            let first = m.vertex(a, n, 0.5, 0.5)
-            let _ = m.vertex(b, n, 0.5, 0.5)
-            let _ = m.vertex(c, n, 0.5, 0.5)
-            let _ = m.vertex(d, n, 0.5, 0.5)
-            m.triangle(first, first + 2, first + 3)
-            m.triangle(first, first + 3, first + 1)
-        }
-    }
-    m
-}
-
-/// Corners of a section, turning so that sides face out: right, bottom, left, top.
-priv fn corner_of(side: u64, along: f32, wide: f32, rise: f32) -> math.Vec3 {
-    let (x, y): (f32, f32) = match side % 4 {
-        0 => (0.0035, 0.0)
-        1 => (0.0, -1.0)
-        2 => (-0.0035, 0.0)
-        _ => (0.0, 1.0)
-    }
-    let thick = if wide < 0.005 { 0.2 } else { 1.0 }
-    math.Vec3.new(x * thick, y * wide + rise, -along)
-}
-
-/// A turned handle behind the hilt, with a collar and a few grooves.
-priv fn grip_mesh() -> bxr.geo.Mesh {
-    // From the collar back, as distance behind the hilt and radius.
-    let long = [-0.012f32, -0.012, 0.004, 0.004, 0.03, 0.036, 0.042, 0.062, 0.068, 0.074, 0.112, 0.128, 0.136, 0.14]
-    let thick = [0.0f32, 0.021, 0.021, 0.0135, 0.0155, 0.0135, 0.016, 0.0165, 0.0145, 0.0165, 0.0155, 0.018, 0.015, 0.0]
-    let profile: Vec<math.Vec2> = []
-    let i = long.len()
-    while i > 0 {
-        i -= 1
-        profile.push(math.Vec2.new(thick[i], -long[i]))
-    }
-    // The lathe turns about Y, and the blade runs along -Z.
-    let lie = math.Quat.from_rotation_x(-std.f32.HALF_PI)
-    bxr.geo.lathe(profile, 16).transformed(math.Transform.from_scale_rotation_translation(
-        math.Vec3.new(0.8, 1.0, 1.15), lie, math.Vec3.ZERO))
-}
+/// Words, as light. 0xRRGGBB as seen.
+const BONE: u32 = 0xf6e3c4
+const DIM: u32 = 0xc9946e
 
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
+    g.time += dt
     if f.mode != g.mode || f.blend != g.blend { enter(mut g, mut w, f) }
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
@@ -304,30 +238,65 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.idle = 0.0
     }
     let l = layout(g, f)
+    g.kit.begin()
 
+    let was = g.clock.beat
     if g.clock.step(dt, f.beat) { rewrite(mut g) }
+    feel(mut g, was, dt)
     move_blades(mut g, f, actors, l, dt)
     fly(mut g, mut w, l)
     if g.stage == .Title && g.clock.beat > ROUND { begin(mut g, .Title) }
     if g.stage == .Playing && g.clock.beat > ROUND + 1.5 { finish(mut g, mut w) }
-
-    panels(mut g, mut w, f, actors, dt)
+    tend(mut g, mut w, f, actors, l, dt)
 
     let eye = f.head.pos
     g.pieces.step(mut w, dt, eye)
-    g.chips.step(mut w, dt)
     draw_blades(mut g, mut w, f, dt)
+    pour(mut g, dt)
+    g.spill.step(mut g.kit, mut w, g.paint, eye, dt)
+    draw_flashes(mut g, mut w, dt)
+    g.scene.step(mut g.kit, mut w, g.mood, dt)
+    if g.mode == bxr.abi.MODE_AR { corona(mut g.kit, mut w, f.head.pos, at_home(g, small_moon(g)), g.home.rot, 0.40, g.mood, g.time) }
     if g.frames < 2 { rehearse(mut g, mut w, f, g.frames == 0) }
     if g.frames < 2 { g.frames += 1 }
-    draw_glints(mut g, mut w, dt)
+    g.kit.finish(mut w)
     if g.frames != 1 { draw_words(mut g, mut w, eye, dt) }
-    let goal: f32 = match g.stage {
-        .Title => 0.35
-        .Playing => std.f32.clamp(g.clock.beat / ROUND, 0.0, 1.0)
-        .Over => 1.0
+}
+
+/// Where the eclipse hangs in a room, in the player's space.
+priv fn small_moon(g: Game) -> math.Vec3 { math.Vec3.new(0.0, g.eye + 0.75, -3.6) }
+
+/// Works out what the music did since the last frame.
+priv fn feel(mut g: Game, was: f32, dt: f32) {
+    let now = g.clock.beat
+    let m = g.mood
+    m.beat = now
+    m.calm = g.calm
+    let phase = std.f32.rem_euclid(now, 1.0)
+    // Up in a tenth of a beat and down over the rest of it: a swell, not a blink.
+    m.kick = bxr.anim.ease(.InOutSine, std.f32.min(phase * 10.0, 1.0)) * (1.0 - phase) * (1.0 - phase)
+    m.struck = std.f32.floor(now) != std.f32.floor(was)
+    m.sung = 0
+    let step = std.f32.floor(now * 4.0)
+    if step != std.f32.floor(was * 4.0) {
+        let k = std.f32.rem_euclid(step + g.clock.bar.to_f32() * 16.0, STEPS.to_f32())
+        m.sung = g.song.lead[std.num.min(k.to_u64(), STEPS - 1)].to_u32()
     }
-    g.day += (goal - g.day) * (1.0 - std.f32.exp(-dt * 0.9))
-    g.scene.step(mut w, g.clock.beat, g.day, 1.0)
+    let goal: f32 = match g.stage {
+        .Title => 0.62
+        .Playing => std.f32.min(g.tally.combo.to_f32() / 40.0, 1.0)
+        .Over => std.f32.clamp(g.tally.percent().to_f32() / 90.0, 0.2, 1.0)
+    }
+    // It takes a while to win and less to lose, but never all at once.
+    m.grace += (goal - m.grace) * (1.0 - std.f32.exp(-dt * if goal > m.grace { 0.9f32 } else { 2.2 }))
+    g.mood = m
+    if m.struck {
+        // A slow ring on every beat, in a different place each time.
+        let n = std.f32.rem_euclid(std.f32.floor(now), 8.0)
+        let side: f32 = if n % 2.0 < 0.5 { -1.0 } else { 1.0 }
+        let at = math.Vec3.new(side * (2.2 + 0.25 * n), 0.0, -5.0 - 2.2 * n)
+        g.spill.ripple(at_home(g, at), if n < 0.5 { 5.0 } else { 2.4 }, 1.9, g.paint.fire[0], 0.32 + 0.3 * m.grace)
+    }
 }
 
 /// A headset went on or came off, or the page just opened.
@@ -340,15 +309,13 @@ priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     dress(mut g, mut w)
     for i in 0..2u64 {
         g.blades[i].live = false
-        g.trails[i].clear(mut w)
+        g.trails[i].clear()
     }
     if first {
         g.best = [saved(w, "best-one"), saved(w, "best-two")]
         // A little way in, so there is something to see at once.
-        begin(mut g, .Title)
-    } else {
-        title(mut g, mut w)
     }
+    title(mut g, mut w)
 }
 
 /// Colours and scenery for this display. In AR the room is the scene.
@@ -356,8 +323,18 @@ priv fn dress(mut g: Game, mut w: bxr.World) {
     let room = g.mode == bxr.abi.MODE_AR
     g.paint = Paint.of(g.blend)
     g.scene.show(mut w, !room)
-    w.env.fog_start = if room { 0.0 } else { 10.0 }
-    w.env.fog_end = if room { 0.0 } else { 230.0 }
+    w.env.fog_start = if room { 0.0 } else { 4.0 }
+    w.env.fog_end = if room { 0.0 } else { 190.0 }
+    // In a room there is no flood, so things fall to the floor.
+    g.spill.ground = if room { g.home.pos.y } else { WATER }
+    if room {
+        // Light from in front, for the hilts and the shine on wet things.
+        w.env.exposure = 1.25
+        w.env.sun_dir = math.Vec3.new(0.25, -0.75, -0.6)
+        w.env.sun_color = math.Vec3.new(3.4, 2.7, 2.2)
+        w.env.sky_top = math.Vec3.splat(0.12)
+        w.env.sky_horizon = math.Vec3.new(0.20, 0.13, 0.11)
+    }
 }
 
 /// Shows more at once than any round will, for one frame and too small to see, because the world's
@@ -366,24 +343,43 @@ priv fn rehearse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: bool) {
     let ahead = f.head.pos.add(f.head.forward().scale(3.0))
     let tiny = math.Vec3.splat(0.00001)
     for i in 0..PIECES {
-        let half = g.shapes.kinds[(2 + i % 2)].halves[i / 2]
+        let half = g.shapes.kinds[(i % 4)].halves[0]
         w.set_mesh(g.pieces.skins[i], half.skin)
         w.set_mesh(g.pieces.hearts[i], half.heart)
         glimpse(mut w, g.pieces.skins[i], ahead, tiny, on)
         glimpse(mut w, g.pieces.hearts[i], ahead, tiny, on)
     }
-    for t in g.trails { for e in t.parts { glimpse(mut w, e, ahead, tiny, on) } }
-    for e in g.glint_parts { glimpse(mut w, e, ahead, tiny, on) }
+    for i in 0..AIRBORNE {
+        let kind = i.to_u32() % 4
+        w.set_mesh(g.skins[i], g.shapes.whole(kind))
+        w.set_mesh(g.coats[i], g.shapes.whole(kind))
+        w.set_mesh(g.seams[i], g.shapes.seam(kind))
+        if g.flying[i].used { continue }
+        for e in [g.skins[i], g.coats[i], g.bloods[i], g.seams[i]] { glimpse(mut w, e, ahead, tiny, on) }
+    }
+    if on {
+        for _ in 0..1100u64 { g.kit.air.show(mut w, ahead, math.Quat.IDENTITY, tiny, math.Vec3.ONE, 1.0) }
+        for _ in 0..260u64 { g.kit.deep.show(mut w, ahead, math.Quat.IDENTITY, tiny, math.Vec3.ONE, 1.0) }
+        for _ in 0..24u64 { g.kit.waves.show(mut w, ahead, math.Quat.IDENTITY, tiny, math.Vec3.ONE, 1.0) }
+        for _ in 0..80u64 { g.kit.rings.show(mut w, ahead, math.Quat.IDENTITY, tiny, math.Vec3.ONE, 1.0) }
+        for _ in 0..DROPS {
+            g.kit.drops.show(mut w, ahead, math.Quat.IDENTITY, tiny, math.Vec3.ONE, 1.0)
+            g.kit.shine.show(mut w, ahead, math.Quat.IDENTITY, tiny, math.Vec3.ONE, 1.0)
+        }
+        // A volume of 0 is never played.
+        for _ in 0..32u64 { w.sound(bxr.abi.SND_CLICK, ahead, 0.0, 1.0) }
+    }
     for i in 0..POPS {
         g.pops[i].place(mut w, bxr.input.Pose { pos: ahead, rot: math.Quat.IDENTITY })
         g.pops[i].show(mut w, on)
     }
     if on {
-        // A volume of 0 is never played.
-        for _ in 0..32u64 { w.sound(bxr.abi.SND_CLICK, ahead, 0.0, 1.0) }
         g.points.show(mut w, true)
         g.row.show(mut w, true)
         g.title.show(mut w, true)
+        g.ask.show(mut w, true)
+        g.hint.show(mut w, true)
+        for i in 0..LINES { g.lines[i].show(mut w, true) }
     }
 }
 
@@ -463,17 +459,15 @@ priv fn layout(g: Game, f: bxr.input.Frame) -> Layout {
 priv fn title(mut g: Game, mut w: bxr.World) {
     begin(mut g, .Title)
     ground(mut g, mut w)
-    g.result.show(mut w, false)
-    g.menu.show(mut w, true)
+    offer(mut g, true)
 }
+
+/// Hangs up the vessel that starts a round, or takes it away.
+priv fn offer(mut g: Game, up: bool) { g.offer = Offer { up } }
 
 /// Takes everything out of the air.
 priv fn ground(mut g: Game, mut w: bxr.World) {
-    for i in 0..AIRBORNE {
-        g.flying[i].used = false
-        w.set_shown(g.skins[i], false)
-        w.set_shown(g.rods[i], false)
-    }
+    for i in 0..AIRBORNE { hide(mut g, mut w, i) }
 }
 
 priv fn begin(mut g: Game, stage: Stage) {
@@ -510,8 +504,7 @@ priv fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     begin(mut g, .Playing)
     ground(mut g, mut w)
     stand_here(mut g, mut w, f)
-    g.menu.show(mut w, false)
-    g.result.show(mut w, false)
+    offer(mut g, false)
 }
 
 priv fn finish(mut g: Game, mut w: bxr.World) {
@@ -526,7 +519,7 @@ priv fn finish(mut g: Game, mut w: bxr.World) {
         w.save(if g.one { "best-one" } else { "best-two" }, "$n")
     }
     write_result(mut g, mut w, better)
-    g.result.show(mut w, true)
+    offer(mut g, true)
     w.sound(bxr.abi.SND_CHIME, at_home(g, math.Vec3.new(0.0, 1.4, -1.5)), 0.5, in_key(g.song.root))
     g.idle = 0.0
 }
@@ -534,15 +527,11 @@ priv fn finish(mut g: Game, mut w: bxr.World) {
 priv fn write_result(mut g: Game, mut w: bxr.World, better: bool) {
     let t = g.tally
     let all = t.cut + t.missed
-    let cut = t.cut
-    let clean = t.percent()
     let best = g.best[if g.one { 0u64 } else { 1 }]
-    g.result.set_text(mut w, g.r_words, t.words())
-    g.result.set_int(mut w, g.r_score, "Score: ", t.score.to_i64())
-    g.result.set_text(mut w, g.r_best, if better { "A new best" } else { "Best: $best" })
-    g.result.set_text(mut w, g.r_cut, "Cut $cut of $all")
-    g.result.set_int(mut w, g.r_row, "Most in a row: ", t.longest.to_i64())
-    g.result.set_text(mut w, g.r_clean, "Cleanness: $clean out of 100")
+    g.lines[0].set(mut w, t.words())
+    g.lines[1].set(mut w, if better { "A new best" } else { "Best $best" })
+    g.lines[2].set(mut w, "Cut ${t.cut} of $all")
+    g.lines[3].set(mut w, "Most in a row ${t.longest}   Cleanness ${t.percent()} of 100")
 }
 
 priv fn at_home(g: Game, p: math.Vec3) -> math.Vec3 { g.home.point(p) }
@@ -671,10 +660,8 @@ priv fn fly(mut g: Game, mut w: bxr.World, l: Layout) {
         if slot == AIRBORNE { continue }
         g.flying[slot] = Flying { used: true, note: n, was: l.at(n, beat) }
         w.set_mesh(g.skins[slot], g.shapes.whole(n.shape))
-        w.set_color(g.skins[slot], tint(g.paint.skin[n.hand.to_u64()]))
-        w.set_color(g.rods[slot], tint(g.paint.rod[n.hand.to_u64()]))
-        w.set_shown(g.skins[slot], true)
-        w.set_shown(g.rods[slot], true)
+        w.set_mesh(g.coats[slot], g.shapes.whole(n.shape))
+        w.set_mesh(g.seams[slot], g.shapes.seam(n.shape))
     }
     for i in 0..AIRBORNE {
         let s = g.flying[i]
@@ -694,22 +681,52 @@ priv fn fly(mut g: Game, mut w: bxr.World, l: Layout) {
             continue
         }
         g.flying[i].was = at
-        let grow = bxr.anim.ease(.OutBack, (LEAD - ahead) / 0.4)
-        let swell = 1.0 + 0.05 * std.f32.max(0.0, 1.0 - std.f32.rem_euclid(beat, 1.0) * 4.0)
-        let size = l.radius * grow * swell
-        let rot = g.home.rot.mul(turn)
-        let world = at_home(g, at)
-        put(mut w, g.skins[i], world, rot, math.Vec3.splat(size))
-        // Through the front, where it can be seen.
-        let front: f32 = if s.note.shape == BALL { 0.86 } else { 0.42 }
-        put(mut w, g.rods[i], world.add(g.home.rot.mul_vec3(math.Vec3.new(0.0, 0.0, front * size))), rot, math.Vec3.splat(size))
+        let grow = bxr.anim.ease(.OutQuad, (LEAD - ahead) / 0.5)
+        let swell = 1.0 + 0.05 * g.mood.kick
+        let parts = [g.skins[i], g.coats[i], g.bloods[i], g.seams[i]]
+        vessel(mut g, mut w, parts, s.note.shape, s.note.hand, at_home(g, at), g.home.rot.mul(turn), l.radius * grow * swell, -at.z, i.to_f32(), 1.0)
+    }
+}
+
+/// Draws one vessel: glass, the blood moving in it, its seam, and the light all of that gives off.
+/// `far` is how far away it is, `seed` keeps neighbours from moving alike.
+priv fn vessel(
+    mut g: Game, mut w: bxr.World, parts: [bxr.Entity; 4], shape: u32, hand: u32,
+    at: math.Vec3, rot: math.Quat, size: f32, far: f32, seed: f32, bright: f32,
+) {
+    let h = hand.to_u64()
+    for e in parts { w.set_shown(e, true) }
+    put(mut w, parts[0], at, rot, math.Vec3.splat(size))
+    put(mut w, parts[1], at, rot, math.Vec3.splat(size * 1.002))
+    w.set_color(parts[0], tint(g.paint.shell[h]))
+    // The blood slops about as it comes.
+    let t = g.time * 5.0 + seed * 1.7
+    let fill = g.shapes.fill(shape)
+    let slop = math.Vec3.new(std.f32.sin(t), std.f32.cos(t * 1.3), std.f32.sin(t * 0.7)).scale(0.06 * size)
+    let shape_now = fill.mul(math.Vec3.new(1.0 + 0.09 * std.f32.sin(t * 1.1), 1.0 + 0.10 * std.f32.cos(t * 1.5), 1.0)).scale(size)
+    put(mut w, parts[2], at.add(rot.mul_vec3(slop)), rot.mul(math.Quat.from_rotation_z(0.10 * std.f32.sin(t * 0.9))), shape_now)
+    w.set_color(parts[2], tint(g.paint.gem[h]))
+    w.set_param(parts[2], (0.34 + 0.20 * g.mood.kick) * bright - 0.75)
+    // A line this thin would be lost far away, so there it is drawn thicker.
+    let thick = 1.0 + std.f32.max(far - 2.0, 0.0) * 0.16
+    put(mut w, parts[3], at, rot, math.Vec3.new(size, size * thick, size * std.f32.min(thick, 1.3)))
+    w.set_color(parts[3], tint(g.paint.hot[h]))
+    w.set_param(parts[3], 1.4 * bright)
+    g.kit.air.show(mut w, at, rot, math.Vec3.new(size * 3.0, size * 2.2, size * 2.2), g.paint.fire[h], 0.030 * bright)
+    // The light in the middle of it, and two glints on the glass.
+    g.kit.glow(mut w, at, size * 1.05, g.paint.fire[h], (0.10 + 0.16 * g.mood.kick) * bright)
+    if far < 9.0 {
+        g.kit.glow(mut w, at.add(rot.mul_vec3(math.Vec3.new(-0.40, 0.33, 0.40).scale(size))), size * 0.13, g.paint.hot[h], 1.2 * bright)
+        g.kit.glow(mut w, at.add(rot.mul_vec3(math.Vec3.new(0.46, -0.28, 0.40).scale(size))), size * 0.08, g.paint.hot[h], 0.7 * bright)
+    }
+    if g.mode != bxr.abi.MODE_AR {
+        g.kit.below(mut w, at, math.Vec3.new(size * 1.3, size * 2.2, size * 1.3), g.paint.fire[h], 1.5 * bright)
     }
 }
 
 priv fn hide(mut g: Game, mut w: bxr.World, i: u64) {
     g.flying[i].used = false
-    w.set_shown(g.skins[i], false)
-    w.set_shown(g.rods[i], false)
+    for e in [g.skins[i], g.coats[i], g.bloods[i], g.seams[i]] { w.set_shown(e, false) }
 }
 
 priv fn miss(mut g: Game, mut w: bxr.World, s: Flying, at: math.Vec3, turn: math.Quat, l: Layout) {
@@ -719,8 +736,10 @@ priv fn miss(mut g: Game, mut w: bxr.World, s: Flying, at: math.Vec3, turn: math
         pos: at_home(g, at), rot: g.home.rot.mul(turn), size: l.radius, life: 0.5
         vel: g.home.rot.mul_vec3(math.Vec3.new(side * 0.9, -0.6, 0.6))
         spin: math.Vec3.new(3.0, 0.0, side * 2.0)
-        skin: tint(g.paint.skin[hand].scale(0.7)), heart: 0
+        skin: g.paint.shell[hand].scale(0.6)
     })
+    // The blood goes with it, and bursts below.
+    g.spill.burst(at_home(g, at), g.home.rot.mul_vec3(math.Vec3.new(side * 0.5, -1.0, -0.2)), 1.6, 10, s.note.hand)
     if g.stage == .Playing {
         g.tally.miss()
         w.sound(bxr.abi.SND_DROP, at_home(g, at), 0.22, 0.8)
@@ -750,81 +769,96 @@ priv fn cut_by(mut g: Game, mut w: bxr.World, s: Flying, at: math.Vec3, turn: ma
             slant: std.f32.acos(same), off, swing: b.swing / full
             right_hand: (g.stage == .Playing && g.one) || s.note.hand.to_u64() == h || g.mode == bxr.abi.MODE_FLAT
         }
-        split(mut g, mut w, s.note, place, turn, n, off, motion, l)
-        reward(mut g, mut w, c, place, motion, n, h, l)
+        let clean = c.points().to_f32() / 100.0
+        split(mut g, mut w, s.note, place, turn, n, off, motion, l.radius, clean)
+        g.pours[h] = Pour { left: 0.07 + 0.11 * clean, along: touch.along, strength: 0.25 + 0.75 * clean, hand: s.note.hand }
+        reward(mut g, mut w, c, place, motion, h)
         return true
     }
     false
 }
 
-/// Replaces a shape with its two halves.
+/// Replaces a shape with its two halves. `clean` is how good the cut was, 0 to 1: a poor one only
+/// cracks the shell, and little comes out.
 priv fn split(
     mut g: Game, mut w: bxr.World, note: Note, at: math.Vec3, turn: math.Quat,
-    n: math.Vec3, off: f32, motion: math.Vec3, l: Layout,
+    n: math.Vec3, off: f32, motion: math.Vec3, size: f32, clean: f32,
 ) {
     let hand = note.hand.to_u64()
+    let way = motion.normalize_or_zero()
     // They keep some of the way they were going and some of the blade's.
-    let push = motion.scale(std.f32.min(0.30, 3.2 / std.f32.max(motion.length(), 0.01)))
-    let keep = math.Vec3.new(0.0, 0.7, SPEED * 0.16).add(push)
+    let push = motion.scale(std.f32.min(0.24, 2.6 / std.f32.max(motion.length(), 0.01)))
+    let keep = math.Vec3.new(0.0, 0.6, SPEED * 0.14).add(push)
     let hinge = n.cross(motion).normalize_or_zero()
     let inside = turn.conjugate().mul_vec3(n)
+    let open = 0.25 + 0.95 * clean
+    let hold: f32 = if clean > 0.85 && !g.calm { 0.12 } else { 0.0 }
     for side in [1.0f32, -1.0] {
         let fit = g.shapes.fit(note.shape, inside.scale(side), off * side)
         let away = n.scale(side)
         g.pieces.throw(mut w, fit.half.skin, .Some(fit.half.heart), Launch {
-            pos: at_home(g, at.add(turn.mul_vec3(fit.shift).scale(l.radius)).add(away.scale(0.012)))
-            vel: g.home.rot.mul_vec3(keep.add(away.scale(1.15)))
+            pos: at_home(g, at.add(turn.mul_vec3(fit.shift).scale(size)).add(away.scale(0.014)))
+            vel: g.home.rot.mul_vec3(keep.add(away.scale(open)))
             rot: g.home.rot.mul(turn).mul(fit.turn)
-            spin: g.home.rot.mul_vec3(hinge.scale(-3.4 * side).add(motion.normalize_or_zero().scale(1.6 * side)))
-            size: l.radius
-            skin: tint(g.paint.skin[hand]), heart: tint(g.paint.heart[hand])
+            spin: g.home.rot.mul_vec3(hinge.scale(-3.2 * side * open).add(way.scale(1.4 * side)))
+            size, hold, skin: g.paint.shell[hand], fire: g.paint.fire[hand]
         })
     }
     let world = at_home(g, at)
-    let fling = g.home.rot.mul_vec3(motion.normalize_or_zero().add(math.Vec3.new(0.0, 0.25, 0.0)))
-    let spray = bxr.anim.Burst {
-        speed: std.f32.clamp(motion.length() * 0.55, 1.4, 4.5), speed_vary: 0.6, spread: 0.55, radius: l.radius * 0.5
-        life: 0.6, life_vary: 0.4, size: 0.028, size_end: 0.004, gravity: 6.0, drag: 1.8
-        color: g.paint.heart[hand].extend(1.0), color_end: g.paint.heart[hand].extend(1.0)
+    let trace = n.cross(math.Vec3.Z).normalize_or_zero()
+    let fling = g.home.rot.mul_vec3(way.add(math.Vec3.new(0.0, 0.22, 0.0)))
+    let speed = std.f32.clamp(motion.length() * 0.42, 1.2, 3.4)
+    g.spill.burst(world, fling, speed, (6.0 + 14.0 * clean).to_u64(), note.hand)
+    // Along a clean cut it all leaves at once, as a sheet.
+    if clean > 0.4 {
+        let deep = g.home.rot.mul_vec3(n.cross(way)).normalize_or_zero()
+        g.spill.sheet(world, fling.scale(speed), deep.scale(size * 0.62), g.home.rot.mul_vec3(way).scale(size * 0.8), clean, size, note.hand)
     }
-    g.chips.burst(world, fling, 24, spray)
-    g.chips.burst(world, fling, 10, bxr.anim.Burst {
-        size: 0.021, color: g.paint.skin[hand].extend(1.0), color_end: g.paint.skin[hand].extend(1.0), ..spray
-    })
+    let i = g.next_flash
+    g.next_flash = (i + 1) % FLASHES
+    let long = g.home.rot.mul_vec3(trace.scale(size * (1.8 + 2.2 * clean)))
+    g.flashes[i] = Flash { a: world.sub(long), b: world.add(long), age: 0.0, wide: size * 0.16, color: g.paint.hot[hand], bright: 0.5 + 1.1 * clean }
 }
 
 /// Everything the player hears, feels and reads about a cut, on the frame it happens.
-priv fn reward(mut g: Game, mut w: bxr.World, c: Cut, at: math.Vec3, motion: math.Vec3, n: math.Vec3, hand: u64, l: Layout) {
+priv fn reward(mut g: Game, mut w: bxr.World, c: Cut, at: math.Vec3, motion: math.Vec3, hand: u64) {
     let world = at_home(g, at)
     let raw = c.points()
     let good = raw.to_f32() / 100.0
     w.sound(bxr.abi.SND_SLICE, world, 0.45 + 0.35 * good, 0.9 + 0.2 * good)
     w.haptic(hand.to_u32(), 0.45 + 0.5 * good, 24.0 + 22.0 * good)
-    let i = g.next_glint
-    g.next_glint = (i + 1) % GLINTS
-    g.glints[i] = Glint {
-        pos: world, rot: g.home.rot.mul(axes(motion.normalize_or_zero(), n)), age: 0.0, size: l.radius * (1.0 + good)
-    }
     if g.stage != .Playing { return }
     let row = g.tally.combo
     let won = g.tally.add(c)
     if raw >= 85 { w.sound(bxr.abi.SND_CHIME, world, 0.16, in_key(g.song.root)) }
     if g.tally.combo > row && (g.tally.combo == 8 || g.tally.combo == 20 || g.tally.combo == 40) {
         w.sound(bxr.abi.SND_CHIME, world, 0.4, in_key(g.song.root) * 1.5)
+        // The next multiplier sends a wave down the nave.
+        g.spill.ripple(at_home(g, math.Vec3.new(0.0, 0.0, -4.0)), 14.0, 2.6, g.paint.fire[1], 0.7)
     }
     let p = g.next_pop
     g.next_pop = (p + 1) % POPS
     g.pops[p].set_int(mut w, "", won.to_i64())
-    g.pops[p].set_color(mut w, if g.mode == bxr.abi.MODE_AR {
-        0xffffff
-    } else if raw >= 85 {
-        0xb23518
-    } else {
-        0x1d2b29
-    })
+    g.pops[p].set_color(mut w, if raw >= 85 { 0xfff1d6 } else { DIM })
     g.pop_age[p] = 0.0
-    g.pop_at[p] = at_home(g, at.add(math.Vec3.new(0.0, 0.16, -0.5)))
+    g.pop_at[p] = at_home(g, at.add(math.Vec3.new(if at.x < 0.0 { -0.24 } else { 0.24 }, 0.05, -0.5)))
     g.pops[p].show(mut w, true)
+}
+
+/// Lets blood follow each blade for a moment after a cut.
+priv fn pour(mut g: Game, dt: f32) {
+    for h in 0..2u64 {
+        let p = g.pours[h]
+        if p.left <= 0.0 { continue }
+        g.pours[h].left -= dt
+        let b = g.blades[h]
+        if !b.live || !b.swept { continue }
+        let from = at_home(g, b.before.at(p.along))
+        let to = at_home(g, b.edge.at(p.along))
+        let motion = g.home.rot.mul_vec3(b.motion(p.along))
+        let vel = motion.scale(std.f32.min(0.16, 1.3 / std.f32.max(motion.length(), 0.01))).add(math.Vec3.new(0.0, 0.5, 0.0))
+        g.spill.pour(from, to, vel, p.strength * std.f32.clamp(p.left / 0.10, 0.15, 1.0), p.hand)
+    }
 }
 
 // ── Drawing ────────────────────────────────────────────────────────────────────────────────────
@@ -833,79 +867,110 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     let flat = f.mode == bxr.abi.MODE_FLAT
     for i in 0..2u64 {
         let b = g.blades[i]
-        w.set_shown(g.steel[i], b.live)
-        w.set_shown(g.grips[i], b.live && b.handle)
+        w.set_shown(g.bodies[i], b.live)
+        w.set_shown(g.edges[i], b.live)
+        w.set_shown(g.hilts[i], b.live && b.handle)
+        w.set_shown(g.pommels[i], b.live && b.handle)
         if !b.live {
-            g.trails[i].clear(mut w)
+            g.trails[i].clear()
             continue
         }
         let hilt = at_home(g, b.hilt)
         let tip = at_home(g, b.tip)
         let rot = g.home.rot.mul(b.rot)
         let long = hilt.distance(tip)
-        // Seen end on from behind, a true blade is a hair. On a page it is drawn thicker.
-        let wide: f32 = if flat { 1.6 } else { 1.3 }
-        put(mut w, g.steel[i], hilt, rot, math.Vec3.new(wide, wide, long))
-        put(mut w, g.grips[i], hilt, rot, math.Vec3.ONE)
-        w.set_color(g.grips[i], tint(g.paint.skin[i]))
+        if flat || g.idle >= 3.5 {
+            // Nobody holds this one, so it turns its edge the way it is going, as a wrist would.
+            let going = rot.conjugate().mul_vec3(g.home.rot.mul_vec3(b.motion(b.reach)))
+            if b.speed > 0.8 {
+                let want = std.f32.atan2(going.x, -going.y)
+                let off = std.f32.rem_euclid(want - g.roll[i] + std.f32.PI, std.f32.TAU) - std.f32.PI
+                g.roll[i] += off * (1.0 - std.f32.exp(-dt * 22.0))
+            }
+            rot = rot.mul(math.Quat.from_rotation_z(g.roll[i]))
+        }
+        let wide: f32 = if flat { 1.40 } else { 1.15 }
+        let size = math.Vec3.new(wide, wide, long)
+        put(mut w, g.bodies[i], hilt, rot, size)
+        put(mut w, g.edges[i], hilt, rot, size)
+        put(mut w, g.hilts[i], hilt, rot, math.Vec3.splat(if flat { 1.25 } else { 1.0 }))
+        put(mut w, g.pommels[i], hilt.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, POMMEL * if flat { 1.25 } else { 1.0 }))), rot, math.Vec3.splat(0.019))
+        // Deeper than the same blood in glass.
+        let deep = g.paint.gem[i].mul(math.Vec3.new(0.9, 0.52, 0.4))
+        w.set_color(g.bodies[i], tint(deep))
+        w.set_color(g.pommels[i], tint(deep))
+        w.set_param(g.pommels[i], -0.6)
+        w.set_color(g.edges[i], tint(g.paint.hot[i]))
+        w.set_param(g.bodies[i], 0.25 * g.mood.kick)
+        w.set_param(g.edges[i], 1.6)
+        // Light round the edge, following its curve.
+        for j in 0..5u64 {
+            let a = edge_at(i, std.f32.max(j.to_f32() / 5.0 - 0.26, 0.0)).mul(size)
+            let c = edge_at(i, std.f32.min(j.to_f32() / 5.0 + 0.46, 1.0)).mul(size)
+            g.kit.streak(mut w, hilt.add(rot.mul_vec3(a)), hilt.add(rot.mul_vec3(c)), 0.060 * wide, g.paint.fire[i], 0.022)
+        }
         let fast = std.f32.clamp((b.speed - 1.2) / 3.0, 0.0, 1.0)
-        g.trails[i].step(mut w, hilt.lerp(tip, 0.42), tip, fast, g.paint.stroke[i], dt)
+        let root = hilt.add(rot.mul_vec3(edge_at(i, 0.42).mul(size)))
+        let end = hilt.add(rot.mul_vec3(edge_at(i, 0.985).mul(size)))
+        g.trails[i].step(root, end, fast, dt)
+        g.trails[i].draw(mut g.kit, mut w, g.paint.fire[i], g.paint.hot[i])
+        if g.mode != bxr.abi.MODE_AR && b.speed > 0.1 {
+            g.kit.below(mut w, hilt.lerp(tip, 0.6), math.Vec3.new(0.10, 0.22, 0.12), g.paint.fire[i], 0.5)
+        }
     }
 }
 
-const GLINT: f32 = 0.16
+const FLASH: f32 = 0.24
 
-priv fn draw_glints(mut g: Game, mut w: bxr.World, dt: f32) {
-    for i in 0..GLINTS {
-        if g.glints[i].age >= GLINT { continue }
-        g.glints[i].age += dt
-        let k = g.glints[i]
-        let e = g.glint_parts[i]
-        w.set_shown(e, k.age < GLINT)
-        if k.age >= GLINT { continue }
-        let t = k.age / GLINT
-        put(mut w, e, k.pos, k.rot, math.Vec3.new(k.size * (0.7 + 0.5 * t), 1.0, k.size * 0.2 * (1.0 - t)))
-        w.set_color(e, bxr.rgba(1.0, 0.93, 0.8, 0.5 * (1.0 - t)))
+priv fn draw_flashes(mut g: Game, mut w: bxr.World, dt: f32) {
+    for i in 0..FLASHES {
+        if g.flashes[i].age >= FLASH { continue }
+        let k = g.flashes[i]
+        g.flashes[i].age += dt
+        let u = k.age / FLASH
+        let fade = (1.0 - u) * (1.0 - u) * if g.calm { 0.4 } else { 1.0 }
+        let out = 0.55 + 0.6 * bxr.anim.ease(.OutCubic, u)
+        let middle = k.a.lerp(k.b, 0.5)
+        g.kit.streak(mut w, middle.lerp(k.a, out), middle.lerp(k.b, out), k.wide * (1.0 - 0.6 * u), k.color, 1.5 * k.bright * fade)
+        g.kit.glow(mut w, middle, k.wide * 9.0, k.color, 0.045 * k.bright * fade)
     }
 }
 
-/// Hangs the big words from the first gate, or in the room when there is no gate.
+/// Puts the big words inside the eclipse, and the small ones near the vessel that starts a round.
 priv fn place_words(mut g: Game, mut w: bxr.World) {
     let room = g.mode == bxr.abi.MODE_AR
-    let k: f32 = if room { 0.36 } else { 1.0 }
-    let far = if room { -3.3 } else { GATE + 0.2 }
-    let base = if room { g.eye + 0.45 } else { 2.62 }
-    let ink: u32 = if room { 0xffffff } else { 0x1d2b29 }
-    let big = bxr.ui.TextStyle { color: ink, align: .Center, anchor: .Middle }
-    let rot = g.home.rot
-    let from = if room { g.home } else { bxr.input.Pose.IDENTITY }
-    let turn = if room { rot } else { math.Quat.IDENTITY }
-    g.title.set_style(mut w, bxr.ui.TextStyle { size: 0.80 * k, ..big })
-    g.points.set_style(mut w, bxr.ui.TextStyle { size: 0.44 * k, ..big })
-    g.row.set_style(mut w, bxr.ui.TextStyle { size: 0.21 * k, ..big })
-    g.title.place(mut w, bxr.input.Pose { pos: from.point(math.Vec3.new(0.0, base + 0.56 * k, far)), rot: turn })
-    g.points.place(mut w, bxr.input.Pose { pos: from.point(math.Vec3.new(0.0, base + 0.80 * k, far)), rot: turn })
-    g.row.place(mut w, bxr.input.Pose { pos: from.point(math.Vec3.new(0.0, base + 0.22 * k, far)), rot: turn })
+    let rot = if room { g.home.rot } else { math.Quat.IDENTITY }
+    let c = if room { at_home(g, small_moon(g)) } else { FACE.add(math.Vec3.new(0.0, 0.0, 0.6)) }
+    // Metres for one radius of the disc.
+    let k: f32 = if room { 0.40 } else { ROUND_FACE }
+    let base = bxr.ui.TextStyle { color: BONE, align: .Center, anchor: .Middle }
+    g.title.set_style(mut w, bxr.ui.TextStyle { size: 0.36 * k, ..base })
+    g.title.place(mut w, bxr.input.Pose { pos: c.add(math.Vec3.new(0.0, 0.0 * k, 0.0)), rot })
+    g.points.set_style(mut w, bxr.ui.TextStyle { size: 0.30 * k, ..base })
+    g.points.place(mut w, bxr.input.Pose { pos: c.add(math.Vec3.new(0.0, 0.14 * k, 0.0)), rot })
+    g.row.set_style(mut w, bxr.ui.TextStyle { size: 0.155 * k, color: DIM, ..base })
+    g.row.place(mut w, bxr.input.Pose { pos: c.add(math.Vec3.new(0.0, -0.34 * k, 0.0)), rot })
 }
 
 priv fn draw_words(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     let playing = g.stage == .Playing
-    g.title.show(mut w, !playing)
-    g.points.show(mut w, playing)
+    let over = g.stage == .Over
+    g.title.show(mut w, g.stage == .Title)
+    g.points.show(mut w, !(g.stage == .Title))
     g.row.show(mut w, playing)
+    let up = g.offer.up && !g.offer.cut
+    g.ask.show(mut w, up)
+    g.hint.show(mut w, up && !over)
+    for i in 0..LINES { g.lines[i].show(mut w, over && up) }
+    if !(g.stage == .Title) { g.points.set_int(mut w, "", g.tally.score.to_i64()) }
     if playing {
-        g.points.set_int(mut w, "", g.tally.score.to_i64())
-        if g.tally.cut + g.tally.missed == 0 {
-            g.row.set(mut w, "Cut along the rods, on the beat")
-        } else {
-            let words = match g.tally.times() {
-                4 => "× 4    In a row: "
-                3 => "× 3    In a row: "
-                2 => "× 2    In a row: "
-                _ => "In a row: "
-            }
-            g.row.set_int(mut w, words, g.tally.combo.to_i64())
+        let words = match g.tally.times() {
+            4 => "× 4   Row "
+            3 => "× 3   Row "
+            2 => "× 2   Row "
+            _ => "Row "
         }
+        g.row.set_int(mut w, words, g.tally.combo.to_i64())
     }
     for i in 0..POPS {
         if g.pop_age[i] > 0.7 { continue }
@@ -914,99 +979,128 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, eye: math.Vec3, dt: f32) {
             g.pops[i].show(mut w, false)
             continue
         }
-        let up = bxr.anim.ease(.OutCubic, g.pop_age[i] / 0.7) * 0.22
-        let at = g.pop_at[i].add(math.Vec3.new(0.0, up, 0.0))
+        let rise = bxr.anim.ease(.OutCubic, g.pop_age[i] / 0.7) * 0.22
+        let at = g.pop_at[i].add(math.Vec3.new(0.0, rise, 0.0))
         g.pops[i].place(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) })
     }
 }
 
-// ── Panels ─────────────────────────────────────────────────────────────────────────────────────
+// ── Starting ───────────────────────────────────────────────────────────────────────────────────
 
-priv fn panels(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
+/// Looks after the vessel that starts a round, and everything else that isn't playing.
+priv fn tend(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], l: Layout, dt: f32) {
     let flat = f.mode == bxr.abi.MODE_FLAT
     let pressed = f.desktop.keys & (g.keys ^ 0xffff_ffff)
     g.keys = f.desktop.keys
-    let go = flat && (pressed & (bxr.abi.KEY_SPACE | bxr.abi.KEY_R)) != 0
     // Y on the left controller is for talking to an agent, so there it is X that leaves. The left
     // palm still does.
     let x = f.hands[0].kind == bxr.abi.HAND_CONTROLLER && (f.hands[0].buttons & (g.buttons ^ 0xffff_ffff) & bxr.abi.BTN_PRIMARY) != 0
     let palm = f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND && g.tracker.hands[0].menu.down
     g.buttons = f.hands[0].buttons
-    if g.stage == .Playing {
-        if x || palm || g.tracker.hands[1].menu.down {
-            title(mut g, mut w)
-            g.idle = 0.0
-        }
-    } else {
-        let spot = math.Vec3.new(0.0, g.eye - (if g.stage == .Title { 0.27 } else { 0.10 }), -0.82)
-        let at = at_home(g, spot)
-        let high = at_home(g, math.Vec3.new(0.0, g.eye, 0.0))
-        let pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, high) }
-        if g.stage == .Title {
-            how_to(mut g, mut w)
-            g.menu.place(pose)
-            if press(mut g.menu, mut w, g.start, mut g.blades, g.home, f, actors) || go { play(mut g, mut w, f) }
-        } else {
-            g.result.place(pose)
-            if press(mut g.result, mut w, g.again, mut g.blades, g.home, f, actors) || go { play(mut g, mut w, f) }
-            // A page nobody is using goes back to showing itself off.
-            else if flat && g.idle > 25.0 { title(mut g, mut w); g.idle = 60.0 }
-        }
+    let leave = x || palm || g.tracker.hands[1].menu.down
+    if leave && g.stage != .Title {
+        title(mut g, mut w)
+        g.idle = 0.0
     }
-    g.menu.update(mut w, dt, f.blend)
-    g.result.update(mut w, dt, f.blend)
-}
-
-/// The two lines on the title panel that depend on who is playing.
-priv fn how_to(mut g: Game, mut w: bxr.World) {
-    let one = g.mode == bxr.abi.MODE_FLAT || g.tracker.hands[0].live != g.tracker.hands[1].live
-    g.menu.set_text(mut w, g.menu_how, if g.mode == bxr.abi.MODE_FLAT {
-        "Swing with the mouse or a finger"
-    } else if one {
-        "One blade cuts everything"
-    } else {
-        "Yellow left, green right"
-    })
-    g.menu.set_int(mut w, g.menu_best, "Best: ", g.best[if one { 0u64 } else { 1 }].to_i64())
-}
-
-/// Lets the hands use a panel. The blade is the pointer, and stops at the panel. True when `button`
-/// was pressed.
-priv fn press(
-    mut p: bxr.ui.Panel, mut w: bxr.World, button: bxr.ui.Id, mut blades: [Blade; 2], home: bxr.input.Pose,
-    f: bxr.input.Frame, actors: [bxr.interact.Actor; 2],
-) -> bool {
-    let flat = f.mode == bxr.abi.MODE_FLAT
-    let yes = false
-    for i in 0..2u64 {
-        let a = actors[i]
-        if !a.active || (flat && i == 0) { continue }
-        let b = blades[i]
-        let from = if flat { f.head.pos } else { home.point(b.hilt) }
-        let dir = home.point(b.tip).sub(from).normalize_or_zero()
-        if flat {
-            // The blade may be playing by itself; the cursor is still the cursor.
-            let c = f.desktop.cursor
-            let up = f.views[0].proj.y_axis.y
-            dir = f.head.rot.mul_vec3(math.Vec3.new(c.x * page_half(f), if up > 0.01 { c.y / up } else { 0.0 }, -1.0)).normalize_or_zero()
+    // A page nobody is using goes back to showing itself off.
+    if flat && g.stage == .Over && g.idle > 25.0 {
+        title(mut g, mut w)
+        g.idle = 60.0
+    }
+    if !g.offer.up {
+        for e in g.offer_parts { w.set_shown(e, false) }
+        return
+    }
+    g.offer.age += dt
+    if g.offer.cut {
+        // Long enough to watch it open.
+        if g.offer.age > 0.55 { play(mut g, mut w, f) }
+        return
+    }
+    if flat && (pressed & (bxr.abi.KEY_SPACE | bxr.abi.KEY_R)) != 0 {
+        play(mut g, mut w, f)
+        return
+    }
+    let over = g.stage == .Over
+    let slim = flat && page_half(f) < 0.75
+    g.offer.size = if flat { 0.20 } else { 0.15 }
+    g.offer.at = math.Vec3.new(0.0, g.eye - (if flat { if over { 0.52 } else { 0.40 } } else if over { 0.46 } else { 0.30 }), if flat { -PAGE_PLANE } else { -0.80 })
+    words_round(mut g, mut w, flat, slim, over)
+    let angle = 0.10 * std.f32.sin(g.time * 0.8)
+    let turn = math.Quat.from_rotation_z(angle)
+    let grown = bxr.anim.ease(.OutCubic, std.f32.min(g.offer.age / 0.5, 1.0))
+    vessel(mut g, mut w, g.offer_parts, ALMOND, LEFT, at_home(g, g.offer.at), g.home.rot.mul(turn), g.offer.size * grown, 1.0, 3.0, 1.0)
+    // Only once it hangs there: the last swing of a round must not start the next.
+    if g.offer.age < 0.7 { return }
+    let note = Note { beat: 0.0, hand: LEFT, shape: ALMOND, x: 0.0, y: 0.0, angle }
+    for h in 0..2u64 {
+        if !actors[h].active || (flat && h == 0) { continue }
+        let b = g.blades[h]
+        let own = g.stage == .Over || g.idle < 3.5
+        if own && b.live && b.swept && sweep(b.before, b.edge, g.offer.at, g.offer.at, g.offer.size, l.squash) is .Some(touch) {
+            let motion = b.motion(touch.along)
+            if motion.length() >= CUTS_AT && plane_of(b.edge, motion) is .Some(n) {
+                open_offer(mut g, mut w, note, turn, n, motion, h, touch.along)
+                return
+            }
         }
-        let e = p.pointer_from(i, from, dir, a.select.held)
-        if p.hit(from, dir) is .Some(far) {
-            w.point_at(from.add(dir.scale(far)).distance(a.aim.pos))
-            // On a page the blade would only be in the way.
-            if flat { blades[i].live = false } else if home.point(b.tip).distance(from) > far { blades[i].tip = home.relative(bxr.input.Pose { pos: from.add(dir.scale(far)), rot: a.aim.rot }).pos }
-        }
-        if e is .Some(v) {
-            p.feedback(mut w, v, i.to_u32())
-            if v == bxr.ui.Event.Click(button) { yes = true }
-        }
-        if a.kind == bxr.abi.HAND_TRACKED_HAND {
-            let q = p.poke_from(i, a.tip)
-            if q is .Some(v) {
-                p.feedback(mut w, v, i.to_u32())
-                if v == bxr.ui.Event.Click(button) { yes = true }
+        // Pressing on it cuts it too, for anybody who would rather not swing.
+        if actors[h].select.down {
+            let (from, dir) = if flat { sight(g, f) } else {
+                let a = g.home.relative(bxr.input.Pose { pos: actors[h].aim.pos, rot: actors[h].aim.rot })
+                (a.pos, a.rot.mul_vec3(math.Vec3.NEG_Z))
+            }
+            let along = dir.normalize_or_zero()
+            let to = g.offer.at.sub(from)
+            if to.sub(along.scale(to.dot(along))).length() < g.offer.size * 1.3 {
+                open_offer(mut g, mut w, note, turn, turn.mul_vec3(math.Vec3.Y), turn.mul_vec3(math.Vec3.X).scale(5.0), h, 0.5)
+                return
             }
         }
     }
-    yes
+}
+
+priv fn open_offer(mut g: Game, mut w: bxr.World, note: Note, turn: math.Quat, n: math.Vec3, motion: math.Vec3, hand: u64, along: f32) {
+    split(mut g, mut w, note, g.offer.at, turn, n, 0.0, motion, g.offer.size, 1.0)
+    g.pours[hand] = Pour { left: 0.18, along, strength: 1.0, hand: LEFT }
+    let at = at_home(g, g.offer.at)
+    w.sound(bxr.abi.SND_SLICE, at, 0.8, 0.85)
+    w.sound(bxr.abi.SND_CHIME, at, 0.3, in_key(g.song.root))
+    w.haptic(hand.to_u32(), 0.9, 45.0)
+    g.offer.cut = true
+    g.offer.age = 0.0
+    g.idle = 0.0
+    for e in g.offer_parts { w.set_shown(e, false) }
+}
+
+/// The words round the vessel, close enough to read and large enough at that distance.
+priv fn words_round(mut g: Game, mut w: bxr.World, flat: bool, slim: bool, over: bool) {
+    // A capital is 1.3 degrees high in a headset.
+    let k: f32 = if flat { if slim { 0.034 } else { 0.046 } } else { 0.0185 }
+    let base = bxr.ui.TextStyle { size: k, color: BONE, align: .Center, anchor: .Middle }
+    let down = g.offer.size * 0.62
+    g.ask.set(mut w, if over { "Cut again" } else { "Cut along the seam to begin" })
+    let one = flat || g.tracker.hands[0].live != g.tracker.hands[1].live
+    let best = g.best[if one { 0u64 } else { 1 }]
+    if best > 0 { g.hint.set_int(mut w, "Best ", best.to_i64()) } else {
+        g.hint.set(mut w, if flat { "Swing with the mouse or a finger" } else if one { "One blade cuts everything" } else { "Scarlet with the left, gold with the right" })
+    }
+    g.ask.set_style(mut w, base)
+    g.ask.place(mut w, by_offer(g, -down - k * 1.6))
+    g.hint.set_style(mut w, bxr.ui.TextStyle { color: DIM, size: k * 0.86, ..base })
+    g.hint.place(mut w, by_offer(g, -down - k * 3.6))
+    if !over { return }
+    let top = g.offer.size * 0.75 + k * 9.0
+    g.lines[0].set_style(mut w, bxr.ui.TextStyle { size: k * 1.7, ..base })
+    g.lines[0].place(mut w, by_offer(g, top))
+    for i in 1..LINES {
+        g.lines[i].set_style(mut w, bxr.ui.TextStyle { color: if i == 1 { BONE } else { DIM }, ..base })
+        g.lines[i].place(mut w, by_offer(g, top - k * (0.9 + 2.0 * i.to_f32())))
+    }
+}
+
+/// A place `y` metres above the vessel, facing the eyes.
+priv fn by_offer(g: Game, y: f32) -> bxr.input.Pose {
+    let p = g.offer.at.add(math.Vec3.new(0.0, y, 0.0))
+    bxr.input.Pose { pos: at_home(g, p), rot: g.home.rot.mul(bxr.ui.facing(p, math.Vec3.new(0.0, g.eye, 0.0))) }
 }

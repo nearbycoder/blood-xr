@@ -1,121 +1,91 @@
-/// The brush stroke behind a blade: a ribbon through where the blade has been. Its pieces share their
-/// edges exactly, because see-through pieces that overlap or gape show as stripes.
+/// The light a blade leaves behind it: strands along the way the edge went, brightest at the tip.
 ///
-/// An entity can stretch but not shear, so only a right-angled triangle can take any size. Every
-/// triangle is two of those, and every piece of ribbon is two triangles.
+/// Every strand is a run of long soft lights that overlap six deep, so there is no edge to see
+/// between one and the next, however fast the swing or low the frame rate.
 namespace slicer
 
-const STROKES: u64 = 14
-/// Pieces drawn between two frames, so that a fast swing is a curve.
-const PARTS: u64 = 2
-const CORNERS: u64 = 4
-/// Seconds a stroke stays.
-const FADE: f32 = 0.13
+const MARKS: u64 = 16
+/// Seconds it stays.
+const FADE: f32 = 0.17
+const SAMPLES: u64 = 34
+const STRANDS: u64 = 5
 
 @derive(Copy)
-priv struct Mark { a: math.Vec3, b: math.Vec3, age: f32, fast: f32 }
-
-pub struct Trail {
-    marks: Vec<Mark>
-    parts: Vec<bxr.Entity>
-    used: u64
+priv struct Mark {
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+    age: f32 = 9.0
+    fast: f32 = 0.0
 }
 
-/// The right-angled triangle, with sides of 1 along X and Y.
-pub fn corner_mesh() -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    let a = m.vertex(math.Vec3.ZERO, math.Vec3.Z, 0.0, 0.0)
-    let b = m.vertex(math.Vec3.X, math.Vec3.Z, 1.0, 0.0)
-    let c = m.vertex(math.Vec3.Y, math.Vec3.Z, 0.0, 1.0)
-    m.triangle(a, b, c)
-    m
-}
+pub struct Trail { marks: Vec<Mark>, used: u64 }
 
-pub fn Trail.new(mut w: bxr.World, corner: bxr.MeshId, ink: bxr.MaterialId) -> Trail {
-    let blank = Mark { a: math.Vec3.ZERO, b: math.Vec3.ZERO, age: 1.0, fast: 0.0 }
-    let t = Trail { marks: Vec.filled(STROKES, blank), parts: [], used: 0 }
-    for _ in 0..(STROKES - 1) * PARTS * CORNERS {
-        let e = w.spawn(corner, ink, math.Vec3.ZERO)
-        w.set_shown(e, false)
-        t.parts.push(e)
-    }
-    t
-}
+pub fn Trail.new() -> Trail { Trail { marks: Vec.filled(MARKS, Mark {}), used: 0 } }
 
-pub fn Trail.clear(mut t: Trail, mut w: bxr.World) {
-    t.used = 0
-    for e in t.parts { w.set_shown(e, false) }
-}
+pub fn Trail.clear(mut t: Trail) { t.used = 0 }
 
-/// Adds the blade's place this frame, from `a` near the hilt to `b` at the tip, in the world.
-/// `fast` is how strongly it should show, from 0 to 1.
-pub fn Trail.step(mut t: Trail, mut w: bxr.World, a: math.Vec3, b: math.Vec3, fast: f32, color: math.Vec3, dt: f32) {
-    let i = STROKES - 1
+/// Adds the edge's place this frame, from `a` nearer the hilt to `b` at the tip, in the world. `fast`
+/// is how strongly it should show, from 0 to 1.
+pub fn Trail.step(mut t: Trail, a: math.Vec3, b: math.Vec3, fast: f32, dt: f32) {
+    let i = MARKS - 1
     while i > 0 {
         t.marks[i] = t.marks[i - 1]
         t.marks[i].age += dt
         i -= 1
     }
     t.marks[0] = Mark { a, b, age: 0.0, fast }
-    t.used = std.num.min(t.used + 1, STROKES)
-    for k in 0..STROKES - 1 {
-        let now = t.marks[k]
-        let was = t.marks[k + 1]
-        let on = k + 1 < t.used && was.age < FADE && std.f32.min(now.fast, was.fast) > 0.02
-        if !on {
-            for i in 0..PARTS * CORNERS { w.set_shown(t.parts[k * PARTS * CORNERS + i], false) }
-            continue
-        }
-        // The frames on either side say how the swing bends in between.
-        let next = if k > 0 { t.marks[k - 1] } else { now }
-        let last = if k + 2 < t.used { t.marks[k + 2] } else { was }
-        let mid = Mark {
-            a: halfway(next.a, now.a, was.a, last.a), b: halfway(next.b, now.b, was.b, last.b)
-            age: (now.age + was.age) * 0.5, fast: (now.fast + was.fast) * 0.5
-        }
-        t.piece(mut w, k * PARTS * CORNERS, now, mid, color)
-        t.piece(mut w, (k * PARTS + 1) * CORNERS, mid, was, color)
+    t.used = std.num.min(t.used + 1, MARKS)
+}
+
+/// Where the edge was `age` seconds ago, on a smooth curve through the frames.
+fn Trail.at(t: Trail, age: f32) -> Mark {
+    let i: u64 = 0
+    while i + 2 < t.used && t.marks[i + 1].age < age { i += 1 }
+    if t.used < 2 { return t.marks[0] }
+    let p = t.marks[i]
+    let q = t.marks[i + 1]
+    let before = if i > 0 { t.marks[i - 1] } else { p }
+    let after = if i + 2 < t.used { t.marks[i + 2] } else { q }
+    let u = std.f32.clamp((age - p.age) / std.f32.max(q.age - p.age, 0.0001), 0.0, 1.0)
+    Mark {
+        a: curve(before.a, p.a, q.a, after.a, u), b: curve(before.b, p.b, q.b, after.b, u)
+        age, fast: p.fast + (q.fast - p.fast) * u
     }
 }
 
-/// The middle of a smooth curve through four points, between the second and the third.
-priv fn halfway(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.Vec3 {
-    b.add(c).scale(0.5625).sub(a.add(d).scale(0.0625))
+/// Catmull and Rom's curve from `b` to `c`.
+priv fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, u: f32) -> math.Vec3 {
+    let one = c.sub(a).scale(0.5)
+    let two = d.sub(b).scale(0.5)
+    let u2 = u * u
+    let u3 = u2 * u
+    b.scale(2.0 * u3 - 3.0 * u2 + 1.0).add(one.scale(u3 - 2.0 * u2 + u)).add(c.scale(3.0 * u2 - 2.0 * u3)).add(two.scale(u3 - u2))
 }
 
-priv fn Trail.piece(t: Trail, mut w: bxr.World, i: u64, now: Mark, was: Mark, color: math.Vec3) {
-    let fade = std.f32.max(1.0 - (now.age + was.age) * 0.5 / FADE, 0.0)
-    let ink = bxr.rgba(color.x, color.y, color.z, 0.5 * std.f32.min(now.fast, was.fast) * fade * fade)
-    fill(mut w, t.parts[i], t.parts[i + 1], now.a, now.b, was.b, ink)
-    fill(mut w, t.parts[i + 2], t.parts[i + 3], now.a, was.b, was.a, ink)
-}
-
-/// Covers a triangle with two right-angled ones, split where its longest side is nearest the corner
-/// opposite.
-priv fn fill(mut w: bxr.World, one: bxr.Entity, two: bxr.Entity, a: math.Vec3, b: math.Vec3, c: math.Vec3, ink: u32) {
-    let (p, q, top) = if a.distance(b) >= b.distance(c) && a.distance(b) >= c.distance(a) {
-        (a, b, c)
-    } else if b.distance(c) >= c.distance(a) {
-        (b, c, a)
-    } else {
-        (c, a, b)
+pub fn Trail.draw(t: Trail, mut k: Kit, mut w: bxr.World, fire: math.Vec3, hot: math.Vec3) {
+    if t.used < 3 { return }
+    let end = std.f32.min(FADE, t.marks[t.used - 1].age)
+    let step = end / SAMPLES.to_f32()
+    let last = t.at(0.0)
+    for i in 1..=SAMPLES {
+        let next = t.at(step * i.to_f32())
+        let left = 1.0 - (i.to_f32() - 0.5) / SAMPLES.to_f32()
+        let shown = next.fast * left * left
+        if shown > 0.01 {
+            for s in 0..STRANDS {
+                // From the tip inwards, wider and fainter.
+                let in = s.to_f32() / (STRANDS - 1).to_f32()
+                let from = last.b.lerp(last.a, in)
+                let to = next.b.lerp(next.a, in)
+                let middle = from.lerp(to, 0.5)
+                let reach = to.sub(from).scale(3.0)
+                let wide = (if s == 0 { 0.012f32 } else { 0.075 + 0.05 * in }) * (0.35 + 0.65 * left)
+                let bright = if s == 0 { 1.1f32 } else { 0.028 * (1.0 - 0.7 * in) }
+                k.streak(mut w, middle.sub(reach), middle.add(reach), wide, if s == 0 { hot } else { fire }, bright * shown)
+            }
+        }
+        last = next
     }
-    let base = q.sub(p)
-    let long = base.length()
-    let x = base.normalize_or_zero()
-    let left = top.sub(p).dot(x)
-    let foot = p.add(x.scale(left))
-    let up = top.sub(foot)
-    let high = up.length()
-    let on = long > 0.0001 && high > 0.0001
-    w.set_shown(one, on)
-    w.set_shown(two, on)
-    if !on { return }
-    let y = up.scale(1.0 / high)
-    put(mut w, one, foot, axes(x.neg(), y), math.Vec3.new(left, high, 1.0))
-    put(mut w, two, foot, axes(x, y), math.Vec3.new(long - left, high, 1.0))
-    w.set_color(one, ink)
-    w.set_color(two, ink)
 }
 
 /// The turn that takes +X to `x` and +Y to `y`, which must be square to each other.
