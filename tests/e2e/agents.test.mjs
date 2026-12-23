@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { install } from '../fakes/kit.mjs';
 import { copyRepo, openBrowser, pixels } from './live-kit.mjs';
-import { person, SPOTS } from './live-panel-kit.mjs';
+import { ASKED, item, person, SPOTS } from './live-panel-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
@@ -122,19 +122,19 @@ test('in a headset: allow and refuse on the panel, and closing it or going away 
   await asked();
   await settle();
   await shot('agent-panel-request');
-  await press([0.045, -0.1425]);
+  await press(ASKED.allow);
   assert.equal(await answer, 'It ran.');
 
   answer = say('shell');
   await asked();
   await settle();
-  await press([-0.095, -0.1425]);
+  await press(ASKED.refuse);
   assert.equal(await answer, 'It was refused.');
   await shot('agent-panel-answered');
 
   answer = say('shell');
   await asked();
-  await tapY();
+  await press(ASKED.close);
   assert.equal(await answer, 'It was refused.', 'closing the panel is no');
 
   // Two at once are put one after the other, and each gets its own answer.
@@ -181,22 +181,19 @@ test('the model: shown and changed on the page, and in a headset on the panel', 
     await me.press('left', 'y-button', 60);
     await me.frames(20);
   });
-  const item = (n, i) => {
-    const rows = Math.ceil(n / 2), high = 0.032 + 0.034 + 0.0133 + rows * 0.040 + 0.009 * (rows + 1), wide = i === n - 1 && n % 2 ? 0 : 0.0845;
-    return [i % 2 ? wide : -wide, -high / 2 + 0.036 + (rows - 1 - Math.floor(i / 2)) * 0.049];
-  };
   const pick = async (words) => {
-    const { items } = await page.evaluate(() => window.shown);
-    const at = items.indexOf(words);
-    assert.ok(at >= 0, `${words} is not in ${items.join(', ')}`);
-    await page.evaluate(async (s) => { await me.frames(10); await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, item(items.length, at));
+    const { items, note } = await page.evaluate(() => window.shown);
+    const at = items.findIndex((it) => (it.text ?? it) === words);
+    assert.ok(at >= 0, `${words} is not in ${JSON.stringify(items)}`);
+    const tall = items.flatMap((it, i) => (it.about ? [Math.floor(i / 2)] : []));
+    await page.evaluate(async (s) => { await me.frames(10); await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, item(items.length, at, note ? 1 : 0, tall));
   };
   const shot = async (name) => writeFileSync(`dist/shots/${name}.jpg`, Buffer.from((await page.evaluate(() => app.live.screenshot(1024, { panel: true }))).image, 'base64'));
   await shot('agent-model-panel');
   await page.evaluate(async (s) => { await me.aim('right', me.at(me.seen(), s)); await me.press('right'); await me.frames(10); }, SPOTS.commands);
   await pick('Model...');
   await shot('agent-model-list');
-  assert.deepEqual(await page.evaluate(() => window.shown.items), ['Opus 9', '✓ Haiku 9', 'Older models']);
+  assert.deepEqual(await page.evaluate(() => window.shown.items.map((it) => [it.text ?? it, !!it.chosen])), [['Opus 9', false], ['Haiku 9', true], ['Older models', false]]);
   await pick('Opus 9');
   await page.waitForFunction(() => app.live.state.agent.model === 'Opus 9');
   assert.deepEqual(errors, []);
