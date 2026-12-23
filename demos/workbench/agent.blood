@@ -1,0 +1,162 @@
+/// What an agent can do here besides editing the world. See `bxr.live`.
+namespace workbench
+
+pub const TOOLS: str = r#"[
+{"name": "play", "description": "Press one of the bench's two buttons. go rolls the steel marble that starts the domino chain; at its end a bell lets a heavy ball knock the tower of planks down. reset flies every piece back to where it started.",
+ "params": {"type": "object", "properties": {"button": {"type": "string", "enum": ["go", "reset"]}}, "required": ["button"]}},
+{"name": "build_tower", "description": "Fly loose blocks onto the white ring as a straight tower, 5 to 65 centimetres high in steps of 5. It doesn't count as the person's best.",
+ "params": {"type": "object", "properties": {"cm": {"type": "number"}}, "required": ["cm"]}},
+{"name": "gravity", "description": "Set how strongly things fall: 1 is Earth, 0.17 the Moon, 0 none, at most 3.",
+ "params": {"type": "object", "properties": {"strength": {"type": "number"}}, "required": ["strength"]}},
+{"name": "bench_height", "description": "Raise or lower the bench so that its top is this many centimetres above the floor, 40 to 130. Everything on it comes along.",
+ "params": {"type": "object", "properties": {"cm": {"type": "number"}}, "required": ["cm"]}}
+]"#
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "play" { return play(mut g, mut w, bxr.live.text_arg(args, "button") ?? "") }
+    if name == "build_tower" {
+        let cm = bxr.live.number_arg(args, "cm") ?? return "\"cm\" is a number, 5 to 65."
+        if cm < 5.0 || cm > 65.0 { return "A tower here can be 5 to 65 cm high." }
+        if g.stage == .Tidying { return "Things are still flying. Try again in a second." }
+        let made = build_tower(mut g, mut w, cm)
+        return "A tower $made cm high is on its way to the ring."
+    }
+    if name == "gravity" {
+        let k = bxr.live.number_arg(args, "strength") ?? return "\"strength\" is a number, 0 to 3."
+        if k < 0.0 || k > 3.0 { return "\"strength\" goes from 0 to 3." }
+        set_gravity(mut g, k)
+        return "Things now fall at $k times Earth's gravity."
+    }
+    if name == "bench_height" {
+        let cm = bxr.live.number_arg(args, "cm") ?? return "\"cm\" is a number, 40 to 130."
+        if cm < 40.0 || cm > 130.0 { return "The bench can be 40 to 130 cm high." }
+        let ahead = g.stand.rot.mul_vec3(math.Vec3.Z)
+        g.glide = .Some(Spot { pos: v3(g.stand.pos.x, g.floor_y + cm / 100.0, g.stand.pos.z), yaw: std.f32.atan2(ahead.x, ahead.z) })
+        g.chosen = true
+        g.on_real = false
+        noticed(mut g)
+        return "The bench is moving to $cm cm."
+    }
+    if name == "@save" { return save_game(g) }
+    if name == "@load" { load_game(mut g, args); return "loaded" }
+    ""
+}
+
+priv fn play(mut g: Game, mut w: bxr.World, button: str) -> str {
+    if button != "go" && button != "reset" { return "\"button\" is \"go\" or \"reset\"." }
+    if g.stage == .Tidying { return "Things are still flying home. Try again in a second." }
+    noticed(mut g)
+    if button == "reset" {
+        tidy(mut g, mut w)
+        return "Everything is flying home."
+    }
+    arm(mut g, mut w)
+    "The marble is about to roll."
+}
+
+/// Half of a brick standing up and of a cube, which both stand on a 5 cm square.
+const TALL: f32 = 0.05
+const SHORT: f32 = 0.025
+
+/// Sends blocks to the ring. Returns the height they will reach, in centimetres.
+fn build_tower(mut g: Game, mut w: bxr.World, cm: f32) -> u64 {
+    note_places(mut g, w)
+    // Clear the ring first.
+    for i in 0..g.ids.len() {
+        let at = g.from[i].pos
+        if math.Vec2.new(at.x - RING.x, at.z - RING.z).length() < RING_RADIUS + 0.03 && on_bench(at) {
+            g.to[i] = Home { pos: g.parts[i].pos, rot: g.parts[i].rot }
+        }
+    }
+    let fives = std.num.clamp((cm / 5.0 + 0.5).to_u64(), 1, 13)
+    let bricks = std.num.min(fives / 2, BRICKS)
+    let y: f32 = 0.0
+    for k in 0..bricks {
+        // From the top of the pile down.
+        g.to[FIRST_BRICK + BRICKS - 1 - k] = Home { pos: RING.add(v3(0.0, y + TALL, 0.0)), rot: math.Quat.IDENTITY }
+        y += TALL * 2.0
+    }
+    for k in 0..fives - bricks * 2 {
+        g.to[FIRST_CUBE + CUBES - 1 - k] = Home { pos: RING.add(v3(0.0, y + SHORT, 0.0)), rot: math.Quat.IDENTITY }
+        y += SHORT * 2.0
+    }
+    noticed(mut g)
+    g.helped = true
+    take_off(mut g, mut w)
+    fives * 5
+}
+
+const EARTH: f32 = 9.81
+
+fn set_gravity(mut g: Game, strength: f32) {
+    g.p.gravity = v3(0.0, -EARTH * strength, 0.0)
+    for i in 0..g.ids.len() { g.p.wake(g.ids[i]) }
+}
+
+/// The pieces themselves needn't be saved: new code finds them where the world has them, and
+/// `follow_edits` puts their bodies there.
+priv fn save_game(g: Game) -> str {
+    let s = g.stand
+    let ahead = s.rot.mul_vec3(math.Vec3.Z)
+    let yaw = std.f32.atan2(ahead.x, ahead.z)
+    let real = if g.on_real { 1u32 } else { 0u32 }
+    let chosen = if g.chosen { 1u32 } else { 0u32 }
+    let touched = if g.touched { 1u32 } else { 0u32 }
+    let helped = if g.helped { 1u32 } else { 0u32 }
+    "{\"x\":${s.pos.x},\"y\":${s.pos.y},\"z\":${s.pos.z},\"yaw\":$yaw,\"best\":${g.record.best},\"gravity\":${g.p.gravity.y / -EARTH},\"real\":$real,\"chosen\":$chosen,\"touched\":$touched,\"helped\":$helped}"
+}
+
+priv fn load_game(mut g: Game, args: str) {
+    let y = bxr.live.number_arg(args, "y") ?? return
+    let pos = v3(bxr.live.number_arg(args, "x") ?? 0.0, y, bxr.live.number_arg(args, "z") ?? 0.0)
+    g.stand = Spot { pos, yaw: bxr.live.number_arg(args, "yaw") ?? 0.0 }.pose()
+    g.record.best = bxr.live.number_arg(args, "best") ?? 0.0
+    g.on_real = (bxr.live.number_arg(args, "real") ?? 0.0) > 0.0
+    g.chosen = (bxr.live.number_arg(args, "chosen") ?? 0.0) > 0.0
+    g.touched = (bxr.live.number_arg(args, "touched") ?? 0.0) > 0.0
+    g.helped = (bxr.live.number_arg(args, "helped") ?? 0.0) > 0.0
+    set_gravity(mut g, bxr.live.number_arg(args, "gravity") ?? 1.0)
+    // Past the moments when the bench looks for a place to stand.
+    g.since = 1000
+    g.shows = 1
+    g.resumed = true
+}
+
+/// A piece that isn't where it was last drawn was moved by an agent, or was carried over into new
+/// code. Its body goes there too.
+fn follow_edits(mut g: Game, w: bxr.World) {
+    for i in 0..g.ids.len() {
+        let pos = w.pos(g.entities[i])
+        if pos == g.drawn[i] { continue }
+        let at = g.stand.relative(bxr.input.Pose { pos, rot: w.rot(g.entities[i]) })
+        g.p.teleport(g.ids[i], at.pos, at.rot)
+        g.restless[i] = true
+        g.drawn[i] = pos
+    }
+}
+
+/// Names for what people will talk about.
+fn name_all(g: Game, mut w: bxr.World) {
+    w.set_name(g.root, "bench")
+    w.set_name(g.ring, "ring")
+    w.set_name(g.slate, "scoreboard")
+    w.set_name(g.handle, "handle")
+    w.set_name(g.bell_entity, "bell")
+    w.set_name(g.caps[0], "go button")
+    w.set_name(g.caps[1], "reset button")
+    let seen: [u32; 6] = [0; 6]
+    for i in 0..g.parts.len() {
+        if i == MARBLE { w.set_name(g.entities[i], "marble"); continue }
+        if i == HEAVY { w.set_name(g.entities[i], "heavy ball"); continue }
+        let (kind, what) = match g.parts[i].form {
+            .Domino => (0u64, "domino")
+            .Cube => (1u64, "cube")
+            .Brick => (2u64, "brick")
+            .Plank => (3u64, "plank")
+            .Peg => (4u64, "peg")
+            .Ball => (5u64, "ball")
+        }
+        seen[kind] += 1
+        w.set_name(g.entities[i], "$what ${seen[kind]}")
+    }
+}

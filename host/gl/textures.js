@@ -37,6 +37,18 @@ export class Textures {
     this.#upload(id, source);
   }
 
+  /** Frees every texture but the font, which all experiences share. */
+  reset() {
+    for (let id = 0; id < this.handles.length; id++) {
+      if (id !== abi.TEX_FONT && this.handles[id]) this.gl.deleteTexture(this.handles[id]);
+    }
+    for (const list of [this.handles, this.sizes, this.sources]) {
+      const font = list[abi.TEX_FONT];
+      list.length = 0;
+      if (font !== undefined) list[abi.TEX_FONT] = font;
+    }
+  }
+
   /** Ids that were set once but have nothing to upload from. */
   missing() {
     return this.sources.flatMap((source, id) => (source && !source.width ? [id] : []));

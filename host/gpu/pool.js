@@ -6,7 +6,16 @@ export class Pool {
     this.label = label;
     this.usage = usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     this.used = 0;
+    this.bytes = bytes;
     this.buffer = this.#create(bytes);
+  }
+
+  /** Forgets everything reserved. A buffer that has grown goes back to its first size. */
+  reset() {
+    this.used = 0;
+    if (this.buffer.size === this.bytes) return;
+    this.buffer.destroy();
+    this.buffer = this.#create(this.bytes);
   }
 
   #create(size) {

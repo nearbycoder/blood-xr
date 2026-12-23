@@ -261,12 +261,21 @@ class FlatControls {
     this.#fills = window.top === window
       && box.width >= innerWidth * 0.9 && box.height >= innerHeight * 0.9
       && page.scrollHeight <= innerHeight + 1;
-    this.#canvas.style.touchAction = this.#fills || document.activeElement === this.#canvas ? 'none' : 'pan-y';
+    this.#canvas.style.touchAction = this.#fills || this.#focused() ? 'none' : 'pan-y';
+  }
+
+  // Inside a shadow root, the document only sees the element that holds it.
+  #root() {
+    return this.#canvas.getRootNode?.() ?? document;
+  }
+
+  #focused() {
+    return this.#root().activeElement === this.#canvas;
   }
 
   #active() {
     const { activeElement } = document;
-    return this.#locked || activeElement === this.#canvas
+    return this.#locked || this.#focused()
       || (this.#fills && (!activeElement || activeElement === document.body));
   }
 
@@ -363,7 +372,7 @@ class FlatControls {
   }
 
   #lockChanged() {
-    this.#locked = document.pointerLockElement === this.#canvas;
+    this.#locked = this.#root().pointerLockElement === this.#canvas;
     this.#release();
     const hand = this.#hands[1];
     hand.forget();
