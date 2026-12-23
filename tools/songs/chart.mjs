@@ -6,12 +6,13 @@
 //   node tools/songs/chart.mjs --scan [folder]              measure every take, to choose from
 //   node tools/songs/chart.mjs demos/slicer --clicks <dir>  mixes with a click on each beat, to judge by ear
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { RATE, analyse } from './analyse.mjs';
+import { Worker } from 'node:worker_threads';
+import { RATE } from './analyse.mjs';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -36,6 +37,16 @@ function takes(folder) {
   return readdirSync(folder).filter((f) => /-\d\.(wav|flac|mp3|m4a|ogg)$/.test(f)).sort();
 }
 
+/** `analyse` on a core of its own. */
+function analyse(samples, options) {
+  return new Promise((done, fail) => {
+    const worker = new Worker(new URL('./analyse.mjs', import.meta.url), { workerData: 'bxr-songs' });
+    worker.once('error', fail);
+    worker.once('message', (found) => { worker.terminate(); done(found); });
+    worker.postMessage({ samples, options }, [samples.buffer]);
+  });
+}
+
 /** Does `work` for each item, a few at a time. */
 async function each(items, work) {
   const queue = [...items.entries()];
@@ -54,12 +65,36 @@ async function scan(folder) {
     const wanted = list.find((s) => file.startsWith(`${s.id}-`))?.bpm ?? 120;
     const samples = await read(join(folder, file));
     // A song can come out at another tempo than asked for, so look widely first.
-    const found = analyse(samples, { bpm: wanted, spread: 0.3 });
-    return { file, wanted, seconds: samples.length / RATE, ...found };
+    const seconds = samples.length / RATE;
+    return { file, wanted, seconds, ...await analyse(samples, { bpm: wanted, spread: +(option('--spread') ?? 0.3) }) };
   });
   for (const r of rows) {
-    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)}  ${r.energy.join('')}`);
+    console.log(`${r.file.padEnd(22)} asked ${r.wanted} got ${r.bpm.toFixed(2)}  ${r.seconds.toFixed(0)} s  ${r.beats} beats  drift ${(worst(r.drift) * 1000).toFixed(0)} ms (${r.drift.length})  bar ${r.sure.toFixed(2)}  ${r.energy.join('')}${args.includes('--drift') ? `\n    ${r.drift.map((d) => Math.round(d * 1000)).join(' ')}` : ''}`);
   }
+}
+
+/**
+ * Plays stereo samples a hair faster and slower so that what strayed by `off` at `time` lands on a steady
+ * beat. The most it takes is a few thousandths of the speed, which nobody can hear.
+ */
+function straighten(pcm, rate, wander) {
+  const out = new Float32Array(pcm.length);
+  const last = pcm.length / 2 - 3;
+  let g = 0;
+  for (let i = 0; i < pcm.length / 2; i++) {
+    const time = i / rate;
+    while (g < wander.length - 2 && time > wander[g + 1].time) g++;
+    const [a, b] = [wander[g], wander[g + 1]];
+    const t = Math.min(1, Math.max(0, (time - a.time) / (b.time - a.time)));
+    const x = Math.min(last, Math.max(1, i + (a.off + (b.off - a.off) * t * t * (3 - 2 * t)) * rate));
+    const k = Math.floor(x);
+    const f = x - k;
+    for (let c = 0; c < 2; c++) {
+      const [p, q, r, s] = [pcm[2 * k - 2 + c], pcm[2 * k + c], pcm[2 * k + 2 + c], pcm[2 * k + 4 + c]];
+      out[2 * i + c] = q + 0.5 * f * (r - p + f * (2 * p - 5 * q + 4 * r - s + f * (3 * (q - r) + s - p)));
+    }
+  }
+  return out;
 }
 
 /** Cuts and packs one song, then charts the packed file, because that is the one that plays. */
@@ -73,8 +108,15 @@ async function pack(demo, song) {
   // One gain for the whole song. Turning up a quiet one stops where its peaks would clip.
   const gain = Math.min(LOUDNESS - lufs, -1 - peak);
   const cut = [...(song.start ? ['-ss', `${song.start}`] : []), ...(song.end ? ['-to', `${song.end}`] : [])];
-  await ffmpeg([...cut, '-i', source, '-map_metadata', '-1', '-map', '0:a', '-af', `volume=${gain.toFixed(2)}dB`, '-ar', '48000', '-ac', '2', '-c:a', 'libopus', '-b:a', '96k', out]);
-  const found = analyse(await read(out), { bpm: song.bpm, spread: song.spread ?? 0.01, shift: song.shift ?? 0 });
+  const level = ['-af', `volume=${gain.toFixed(2)}dB`, '-ar', '48000', '-ac', '2'];
+  const { stdout } = await ffmpeg([...cut, '-i', source, ...level, '-f', 'f32le', '-']);
+  const pcm = new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + (stdout.length & ~7)));
+  const loose = await analyse(Float32Array.from({ length: pcm.length >> 2 }, (_, i) => (pcm[4 * i] + pcm[4 * i + 1] + pcm[4 * i + 2] + pcm[4 * i + 3]) / 4), { bpm: song.bpm, spread: song.spread ?? 0.02 });
+  const raw = `${out}.f32`;
+  writeFileSync(raw, new Uint8Array((worst(loose.drift) > 0.003 ? straighten(pcm, 48000, loose.wander) : pcm).buffer));
+  await ffmpeg(['-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', raw, '-c:a', 'libopus', '-b:a', '96k', out]);
+  rmSync(raw);
+  const found = await analyse(await read(out), { bpm: loose.bpm, spread: 0.002, shift: song.shift ?? 0 });
   // The round ends with the last bar that has anything in it.
   let bars = found.energy.length;
   while (bars > 4 && found.hits.slice(bars * 16 - 16, bars * 16).every((h) => h < 3)) bars--;
@@ -86,7 +128,7 @@ async function pack(demo, song) {
     const sum = energy.slice(b, b + 8).reduce((s, v) => s + v, 0);
     if (sum > best) [best, preview] = [sum, b * 4];
   }
-  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)}`);
+  console.log(`${file.padEnd(20)} ${(statSync(out).size / 1e6).toFixed(2)} MB  ${found.bpm.toFixed(3)} bpm  first bar ${found.offset.toFixed(3)} s  ${bars * 4} beats  drift ${(worst(loose.drift) * 1000).toFixed(0)} to ${(worst(found.drift) * 1000).toFixed(0)} ms  bar ${found.sure.toFixed(2)}`);
   return {
     title: song.title, genre: song.genre, file: `songs/${file}`, bpm: found.bpm, offset: found.offset,
     beats: bars * 4, root: found.root, preview: song.preview ?? preview,
@@ -155,7 +197,7 @@ async function clicks(demo, tracks, folder) {
     const raw = join(folder, `${t.file.split('/').pop()}.f32`);
     writeFileSync(raw, new Uint8Array(out.buffer));
     await ffmpeg(['-i', join(demo, t.file), '-f', 'f32le', '-ar', `${rate}`, '-ac', '1', '-i', raw, '-filter_complex', '[0:a]volume=0.5[a];[a][1:a]amix=inputs=2:normalize=0', '-b:a', '128k', raw.replace(/\.ogg\.f32$/, '.mp3')]);
-    await run('rm', [raw]);
+    rmSync(raw);
   });
 }
 
