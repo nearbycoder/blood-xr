@@ -129,6 +129,16 @@ test('what is under a point, and the largest copy of it', { skip }, async () => 
   assert.ok(WIDTH > 0 && HEIGHT > 0);
 });
 
+test('a picture in a frame, fitted into its box, or under a link is found too', { skip }, async () => {
+  await go('/results');
+  const opened = await until(async () => { const it = await browser.look(400, 200); return it.kind === 'picture' && it.shown[0] ? it : null; });
+  assert.equal(opened.label, 'Fitted');
+  // 300 high in a box 580 wide, inside a frame with an edge of 10.
+  assert.deepEqual(opened.rect, { x: 250, y: 50, w: 300, h: 300 });
+  const deaf = await browser.look(850, 150);
+  assert.deepEqual([deaf.kind, deaf.label, deaf.rect.x], ['picture', 'Deaf', 750]);
+});
+
 test('it closes by itself when nobody uses it, and opens again', { skip }, async () => {
   const mine = new Browser({ home: mkdtempSync(join(home, 'idle-')), also: [`127.0.0.1:${site.port}`], idle: 1500 });
   const closed = new Promise((done) => mine.once('closed', done));

@@ -29,9 +29,11 @@ export function isPublic(address, own = networkInterfaces()) {
   if (kind === 6 && (!GLOBAL.check(ip, 'ipv6') || SPECIAL.check(ip, 'ipv6'))) return false;
   if (!kind) return false;
   // At home every machine has a public IPv6 address too, and shares the first half of it with this one.
+  // Each kind is asked about its own kind only: to a list, `::1` and its neighbours are also every IPv4 address.
   const near = new BlockList();
   for (const { address: mine, family } of Object.values(own).flat()) {
-    if (family === 'IPv4') near.addAddress(mine, 'ipv4'); else near.addSubnet(mine.replace(/%.*$/, ''), 64, 'ipv6');
+    if (family !== `IPv${kind}`) continue;
+    if (kind === 4) near.addAddress(mine, 'ipv4'); else near.addSubnet(mine.replace(/%.*$/, ''), 64, 'ipv6');
   }
   return !near.check(ip, kind === 4 ? 'ipv4' : 'ipv6');
 }
@@ -56,7 +58,7 @@ export class Guard extends EventEmitter {
     return guard;
   }
 
-  /** An address to connect to for `host`, or null after saying that there is none it may reach. */
+  /** How to connect to `host`, or null after saying that there is no address of it that may be reached. */
   async #way(host, port) {
     const bare = host.replace(/^\[|\]$/g, '').replace(/%.*$/, '');
     let found;
@@ -64,7 +66,11 @@ export class Guard extends EventEmitter {
     // One private answer among public ones is how a name is made to change its mind, so all have to pass.
     const good = found.length > 0 && found.every(({ address }) => isPublic(address) || this.#also.has(`${address}:${port}`));
     if (!good) this.emit('refused', bare);
-    return good ? found[0].address : null;
+    if (!good) return null;
+    // It may have several, and not all of them answer: many homes have an IPv6 that goes nowhere. They
+    // are tried in turn, and only these, for the name isn't looked up again.
+    const all = found.map(({ address }) => ({ address, family: isIP(address) }));
+    return { host: bare, port, autoSelectFamily: all.length > 1, autoSelectFamilyAttemptTimeout: 400, lookup: (_, options, done) => (options.all ? done(null, all) : done(null, all[0].address, all[0].family)) };
   }
 
   async #tunnel(req, socket, head) {
@@ -72,7 +78,7 @@ export class Guard extends EventEmitter {
     const m = /^(.+):(\d{1,5})$/.exec(req.url);
     const to = m && await this.#way(m[1], Number(m[2]));
     if (!to) return void socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-    const out = connect({ host: to, port: Number(m[2]) }, () => {
+    const out = connect(to, () => {
       socket.write('HTTP/1.1 200 OK\r\n\r\n');
       out.write(head);
       out.pipe(socket).pipe(out);
@@ -92,7 +98,7 @@ export class Guard extends EventEmitter {
     const to = await this.#way(url.hostname, port);
     if (!to) return void res.writeHead(403, { 'content-type': 'text/plain' }).end('This browser only opens public addresses.');
     const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !HOP.has(k)));
-    const out = request({ host: to, port, method: req.method, path: url.pathname + url.search, headers: { ...headers, host: url.host }, agent: false }, (answer) => {
+    const out = request({ ...to, method: req.method, path: url.pathname + url.search, headers: { ...headers, host: url.host }, agent: false }, (answer) => {
       res.writeHead(answer.statusCode, answer.statusMessage, Object.fromEntries(Object.entries(answer.headers).filter(([k]) => !HOP.has(k))));
       answer.pipe(res);
     });

@@ -19,10 +19,14 @@ const PATIENCE = 8000;
 /** How long one press, move or scroll may take before the next goes anyway. */
 const ANSWERS_IN = 1000;
 
-/** Where a search goes. The first is where the browser starts. */
+/**
+ * Where a search goes. The first is where the browser starts, and `refuses` is how its address looks when
+ * it wants to know whether a person is there. Bing's address is the one its own search box makes: with
+ * less, the first page of a new browser shows most of its pictures as grey boxes.
+ */
 export const ENGINES = {
-  google: { name: 'Google', home: 'https://www.google.com/imghp?hl=en', find: 'https://www.google.com/search?udm=2&hl=en&q=' },
-  bing: { name: 'Bing', home: 'https://www.bing.com/images?setlang=en', find: 'https://www.bing.com/images/search?setlang=en&q=' },
+  google: { name: 'Google', home: 'https://www.google.com/imghp?hl=en', find: 'https://www.google.com/search?udm=2&hl=en&q=', refuses: /^https:\/\/www\.google\.[a-z.]+\/sorry\// },
+  bing: { name: 'Bing', home: 'https://www.bing.com/images', find: 'https://www.bing.com/images/search?form=HDRSC2&first=1&q=' },
   wikimedia: { name: 'Wikimedia', home: 'https://commons.wikimedia.org/wiki/Special:MediaSearch?type=image', find: 'https://commons.wikimedia.org/wiki/Special:MediaSearch?type=image&search=' },
 };
 
@@ -37,7 +41,7 @@ export function address(text, engine = 'google') {
   if (/^[\p{L}\p{N}-]+(\.[\p{L}\p{N}-]+)+(:\d+)?([/?#]\S*)?$/u.test(typed) && !/^[\d.]+$/.test(typed)) {
     try { return new URL(`https://${typed}`).href; } catch { /* a search, then */ }
   }
-  return (ENGINES[engine] ?? ENGINES.google).find + encodeURIComponent(typed);
+  return (ENGINES[engine] ?? ENGINES.google).find + encodeURIComponent(typed).replaceAll('%20', '+');
 }
 
 const KEYS = {
@@ -118,6 +122,8 @@ export class Browser extends EventEmitter {
     mine('Page.frameNavigated', ({ frame }) => { if (!frame.parentId) { this.#frame = frame.id; this.#world = null; this.#moved(); this.#say({ address: frame.url, typing: false }); } });
     mine('Page.navigatedWithinDocument', ({ frameId, url }) => { if (frameId === this.#frame) { this.#say({ address: url }); this.#read(); } });
     mine('Page.frameStartedLoading', ({ frameId }) => { if (frameId === this.#frame) this.#say({ loading: true }); });
+    // It can be read and used from here on. Some pages go on fetching for ever.
+    mine('Page.domContentEventFired', () => { this.#say({ loading: false }); this.#read(); });
     mine('Page.frameStoppedLoading', ({ frameId }) => { if (frameId === this.#frame) { this.#say({ loading: false }); this.#read(); } });
     // A box a page opens would hold everything up and has nowhere to be shown, so it is answered with no.
     mine('Page.javascriptDialogOpening', ({ type, message }) => {

@@ -13,6 +13,8 @@ const MOVED = 1, PRESSED = 2, SCROLLED = 3, KEYED = 4, CHOSE = 5, PULLED = 6, PL
 const BACK = 1, FORWARD = 2, RELOAD = 3, ADDRESS = 4, ENGINE = 5, CLOSE = 6;
 const TEX_PAGE = 2, TEX_PICTURE = 3;
 const TAKEN = 28, PINNED = 16;
+/** Google's question whether a person is there. The bridge goes elsewhere by itself unless they chose Google. */
+const SORRY = /^https:\/\/www\.google\.[a-z.]+\/sorry\//;
 const PAGE_W = 1024;
 const HELP = 'Point at a picture. Pull it out, or hold still on it.';
 const NAMED = { Backspace: 8, Enter: 13, Escape: 27 };
@@ -52,6 +54,8 @@ export class Browse extends EventTarget {
   /** How much was drawn before it. */
   get own() { return this.#beside?.own; }
   get instance() { return this.#beside?.instance; }
+  /** Where the room stands in the world. */
+  get rig() { return { ...this.#beside?.rig }; }
   get page() { return this.#page; }
   get under() { return this.#under; }
   /** Whether it stays at a place in the world, instead of following. */
@@ -147,7 +151,7 @@ export class Browse extends EventTarget {
     if (page.address !== was.address) { this.#look(null); this.#quiet = false; }
     if (!page.typing) this.#quiet = false;
     const host = short(page.address);
-    if (page.address !== was.address && /^https:\/\/www\.google\.[a-z.]+\/sorry\//.test(page.address)) this.#note('Google asks whether you are a person. Answer it here, or press Google to search somewhere else.', 60);
+    if (page.address !== was.address && SORRY.test(page.address)) this.#note('Google asks whether you are a person. Answer it here, or press the button beside the address to search somewhere else.', 60);
     this.#tell({ address: this.#entry !== null ? this.#entry : page.loading ? `${host}  …` : page.title ? `${host}   ${page.title}`.slice(0, 58) : host, back: page.back, forward: page.forward });
     this.#keys();
   }

@@ -3,6 +3,18 @@
 
 /** What is at a point of the page: a picture, a model, text to type in, a link, or nothing much. */
 export function look(x, y) {
+  // A frame of the same site is part of the page to whoever looks at it. Another site's is closed to us.
+  let doc = document, left0 = 0, top0 = 0;
+  for (let deep = 0; deep < 4; deep++) {
+    const frame = doc.elementsFromPoint(x - left0, y - top0).find((el) => el.localName === 'iframe' || el.localName === 'img');
+    let inner = null;
+    try { inner = frame?.localName === 'iframe' ? frame.contentDocument : null; } catch { /* not ours to read */ }
+    if (!inner?.body) break;
+    const r = frame.getBoundingClientRect();
+    left0 += r.left + frame.clientLeft; top0 += r.top + frame.clientTop;
+    doc = inner;
+  }
+  x -= left0; y -= top0;
   const all = (root) => {
     const found = [];
     for (const el of root.elementsFromPoint(x, y)) {
@@ -11,11 +23,19 @@ export function look(x, y) {
     }
     return found;
   };
-  const web = (url) => { try { const u = new URL(url, document.baseURI); return /^(https?|data|blob):$/.test(u.protocol) ? u.href : null; } catch { return null; } };
+  const web = (url) => { try { const u = new URL(url, doc.baseURI); return /^(https?|data|blob):$/.test(u.protocol) ? u.href : null; } catch { return null; } };
   const short = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  // Where the picture itself is, for one that was fitted into a box of another shape.
+  const fitted = (el) => {
+    const r = el.getBoundingClientRect(), w = el.naturalWidth, h = el.naturalHeight;
+    if (!w || !h || !/contain|scale-down/.test(getComputedStyle(el).objectFit)) return r;
+    const k = Math.min(r.width / w, r.height / h, getComputedStyle(el).objectFit === 'scale-down' ? 1 : Infinity);
+    const left = r.left + (r.width - w * k) / 2, top = r.top + (r.height - h * k) / 2;
+    return { left, top, right: left + w * k, bottom: top + h * k };
+  };
   const box = (el) => {
-    const r = el.getBoundingClientRect();
-    const left = Math.max(r.left, 0), top = Math.max(r.top, 0), right = Math.min(r.right, innerWidth), bottom = Math.min(r.bottom, innerHeight);
+    const r = fitted(el);
+    const left = Math.max(r.left + left0, 0), top = Math.max(r.top + top0, 0), right = Math.min(r.right + left0, innerWidth), bottom = Math.min(r.bottom + top0, innerHeight);
     return { x: left, y: top, w: right - left, h: bottom - top };
   };
   // Each entry of a srcset with how wide it is, or how dense.
@@ -24,6 +44,9 @@ export function look(x, y) {
   // Search pages show small copies and name the original beside them.
   const originals = (el) => {
     const out = [];
+    // Wikimedia makes copies of any picture in a few set sizes.
+    const copy = /^https:\/\/\w+\.wikimedia\.org(\/.+)\/thumb(\/.+)\/\d+px-([^/?]+)/.exec(el.currentSrc || el.src || '');
+    if (copy) out.push(`https://upload.wikimedia.org${copy[1]}/thumb${copy[2]}/1280px-${copy[3]}`, `https://upload.wikimedia.org${copy[1]}${copy[2]}`);
     for (let at = el, up = 0; at && up < 6; at = at.parentElement ?? at.getRootNode().host, up++) {
       for (const name of ['data-original', 'data-full-url', 'data-zoom-image', 'data-src-large']) if (at.hasAttribute?.(name)) out.push(at.getAttribute(name));
       const m = at.getAttribute?.('m');
@@ -42,7 +65,14 @@ export function look(x, y) {
     kind, rect: box(el), label: short(el.getAttribute('alt') || el.getAttribute('aria-label') || el.getAttribute('title') || el.closest?.('figure')?.querySelector('figcaption')?.textContent),
     sources: [...new Set(sources.filter(Boolean).map(web).filter(Boolean))].slice(0, 6), ...more,
   });
-  const here = all(document);
+  const here = all(doc);
+  const within = (el) => { const r = el.getBoundingClientRect(); return x >= r.left && y >= r.top && x <= r.right && y <= r.bottom && r.width >= 40 && r.height >= 40; };
+  // A picture can be deaf to the pointer, and then only the link around it is found.
+  for (const el of here.slice(0, 3)) {
+    if (el.localName === 'img' || !el.closest('a,button,[role=button]')) continue;
+    const img = [...el.querySelectorAll('img')].find((i) => getComputedStyle(i).pointerEvents === 'none' && within(i));
+    if (img) here.splice(here.indexOf(el), 0, img);
+  }
   for (const el of here) {
     if (el.localName === 'model-viewer' && el.getAttribute('src')) return answer('model', el, [el.getAttribute('src')]);
     const a = el.closest?.('a[href]');

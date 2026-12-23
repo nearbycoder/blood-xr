@@ -14,7 +14,7 @@ import { Plucker } from './pluck.mjs';
 const JUST_NOW = 4000;
 
 export class BrowseService {
-  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = '';
+  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false;
 
   constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker } = {}) {
     this.#bridge = bridge;
@@ -32,6 +32,7 @@ export class BrowseService {
       // What was under the pointer went with the old page, even if the new one has the same in its place.
       if (page.address !== was) this.#here = null;
       was = page.address;
+      if (this.#refused(page.address)) return;
       this.#tell({ page });
       if (!page.loading) this.#peek();
     });
@@ -89,11 +90,31 @@ export class BrowseService {
     throw new BrowserFault(`The browser can't do "${String(what).slice(0, 20)}".`);
   }
 
+  /**
+   * A search engine that asks whether a person is there gets no answer from here, and no disguise: the
+   * same search goes to the next one, and the person is told. If they chose this one themselves, they see
+   * what it asks and can answer it.
+   */
+  #refused(address) {
+    const b = this.#browser;
+    if (this.#chosen || !ENGINES[b.engine].refuses?.test(address) || !this.#searches()) return false;
+    const was = ENGINES[b.engine].name;
+    b.engine = 'bing';
+    const { name } = ENGINES[b.engine];
+    this.#tell({ engine: name, note: `${was} wants to know if you are a person, so this went to ${name}. The button beside the address changes it.` });
+    b.go(this.#asked).catch(() => {});
+    return true;
+  }
+
+  /** Whether they are where words or nothing at all took them, and not at an address they gave. */
+  #searches() { return !/^https?:|^\S+\.\S+$/.test(this.#asked); }
+
   async #engine() {
+    this.#chosen = true;
     const names = Object.keys(ENGINES), b = this.#browser;
     b.engine = names[(names.indexOf(b.engine) + 1) % names.length];
     this.#tell({ engine: ENGINES[b.engine].name });
-    await b.go(this.#asked && !/^https?:|^\S+\.\S+$/.test(this.#asked) ? this.#asked : '');
+    await b.go(this.#searches() ? this.#asked : '');
   }
 
   /** Takes out what `peer` points at in the page. It comes loose by itself and stands beside them. */

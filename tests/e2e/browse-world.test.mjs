@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test, { after, before } from 'node:test';
 import { findChrome } from '../../tools/live/browse/chrome.mjs';
+import { ENGINES } from '../../tools/live/browse/browser.mjs';
 import { startSite } from '../fakes/site.mjs';
 import { spot, startWorld, until, wait } from './browse-kit.mjs';
 
@@ -15,6 +16,27 @@ const go = async (path) => {
   await page.evaluate((to) => app.live.browse.show(to), site.url + path);
   await until(() => page.evaluate((to) => app.live.browse.page.address === to && !app.live.browse.page.loading, site.url + path), `the page at ${path}`);
 };
+
+/** In the page: where in the world the sheet with the page on it was drawn. */
+const sheetFinder = () => {
+  window.sheet = () => {
+    const { inst, out } = app.x;
+    for (let i = 0; i < out[1] * 12; i += 12) if (Math.abs(inst[i + 8] - 1.6) < 1e-3 && Math.abs(inst[i + 9] - 1) < 1e-3 && inst[i + 10] === 1) return [inst[i], inst[i + 1], inst[i + 2]];
+    return null;
+  };
+};
+/** Takes the bar under the page by a ray, and leaves it at a place in the room. */
+const drag = (on, to) => on.evaluate(async (p) => {
+  const from = [0, 0.905, -1.475];
+  await me.aim('right', from);
+  headset.controllers.right.updateButtonValue('trigger', 1);
+  await me.frames(4);
+  for (let i = 1; i <= 8; i++) await me.aim('right', from.map((v, k) => v + (p[k] - v) * i / 8));
+  await me.frames(30);
+  headset.controllers.right.updateButtonValue('trigger', 0);
+  await me.frames(6);
+  await me.aim('right', [1.5, 0.3, -0.5]);
+}, to);
 
 before(async () => {
   if (skip) return;
@@ -163,8 +185,69 @@ test('the agent takes out what is pointed at in one call, and is told nothing th
   await assert.rejects(bridge.browse.pluck(peer), /not pointing at a picture/);
 });
 
+test('its bar moves it, and letting go pins it', { skip }, async () => {
+  const place = () => page.evaluate(() => window.sheet());
+  await page.evaluate(sheetFinder);
+  await go('/');
+  const was = await place();
+  assert.ok(Math.abs(was[2] + 1.5) < 0.02 && !(await page.evaluate(() => app.live.browse.pinned)), JSON.stringify(was));
+  await drag(page, [0.7, 1.1, -1.4]);
+  assert.equal(await page.evaluate(() => app.live.browse.pinned), true);
+  const at = await place();
+  assert.ok(Math.hypot(...at.map((v, i) => v - was[i])) > 0.3, JSON.stringify([was, at]));
+  await page.evaluate(() => app.live.browse.show(''));
+  await until(() => page.evaluate(() => !app.live.browse.pinned), 'asked for again, it comes');
+});
+
+test('where a search engine asks if they are a person, the search goes to another, unless they chose it', { skip }, async () => {
+  const { google, bing } = ENGINES, was = [google.find, google.refuses, bing.find, bing.home];
+  Object.assign(google, { find: `${site.url}/sorry/index?q=`, refuses: /\/sorry\// });
+  Object.assign(bing, { find: `${site.url}/found?q=` });
+  try {
+    await page.evaluate(() => { const { live } = app; window.told = []; live.addEventListener('message', ({ detail: m }) => { if (m.type === 'browse' && m.note) window.told.push(m.note); }); live.browse.show('red dragons'); });
+    await until(() => page.evaluate((to) => app.live.browse.page.address === to, `${site.url}/found?q=red+dragons`), 'the other one');
+    assert.match(await page.evaluate(() => window.told.join()), /^Google wants to know if you are a person, so this went to Bing/);
+    // Round to Google again by the button, which is a choice.
+    bing.find = google.find;
+    await bridge.browse.act('engine').catch(() => {});
+    ENGINES.wikimedia.find = `${site.url}/found?q=`;
+    await bridge.browse.act('engine');
+    await until(async () => (await title()) === 'Sorry', 'the question itself');
+    await wait(300);
+    assert.equal(await title(), 'Sorry');
+  } finally {
+    [google.find, google.refuses, bing.find, bing.home] = was;
+  }
+});
+
 test('it closes, gives the hands back, and has left no error behind', { skip }, async () => {
   await page.evaluate(() => app.live.browse.close());
   await until(() => !bridge.browse.open && page.evaluate(() => !app.live.browse.shown), 'it is gone');
   assert.deepEqual(w.errors.filter((e) => !/401|data:,/.test(e)), []);
+});
+
+test('pinned, it keeps its place in every picture while the person walks and turns', { skip }, async () => {
+  const other = await startWorld({ site, experience: 'workbench' });
+  try {
+    const p = other.page;
+    await p.evaluate(sheetFinder);
+    await p.evaluate((to) => app.live.browse.show(to), `${site.url}/`);
+    await until(() => p.evaluate(() => app.live.browse.pictures > 0 && window.sheet()), 'the page');
+    await drag(p, [0.5, 1.1, -1.4]);
+    assert.equal(await p.evaluate(() => app.live.browse.pinned), true);
+    const far = await p.evaluate(async () => {
+      const at = window.sheet(), rig = app.live.browse.rig, from = [rig.x, rig.z, rig.half];
+      let worst = 0;
+      headset.controllers.left.updateAxes('thumbstick', 0.3, -1);
+      headset.controllers.right.updateAxes('thumbstick', 1, 0);
+      for (let i = 0; i < 60; i++) { await me.frames(1); worst = Math.max(worst, Math.hypot(...window.sheet().map((v, k) => v - at[k]))); }
+      const to = app.live.browse.rig;
+      headset.controllers.left.updateAxes('thumbstick', 0, 0);
+      headset.controllers.right.updateAxes('thumbstick', 0, 0);
+      return { worst, walked: Math.hypot(to.x - from[0], to.z - from[1]), turned: Math.abs(to.half - from[2]) };
+    });
+    assert.ok(far.walked > 0.3 && far.turned > 0.05, JSON.stringify(far));
+    assert.ok(far.worst < 0.002, JSON.stringify(far));
+    assert.deepEqual(other.errors.filter((e) => !/401|data:,/.test(e)), []);
+  } finally { await other.close(); }
 });

@@ -44,6 +44,12 @@ const PAGES = {
     <a href="/toy.glb" style="position:absolute;left:50px;top:400px;width:200px;height:60px;background:#def">A model</a>
     <button onclick="alert('hello');document.title='After'" style="position:absolute;left:300px;top:400px;width:200px;height:60px">Say hello</button>`),
   '/long': page('Long', '<div style="height:6000px;background:linear-gradient(#fff,#06c)">The top</div><script>addEventListener("scroll",()=>{document.title="At "+Math.round(scrollY)})</script>'),
+  // How search pages show pictures: in a frame, fitted into a wider box, and under a link that takes the pointer.
+  '/results': page('Results', `<iframe src="/opened" style="position:absolute;left:100px;top:40px;width:600px;height:320px;border:10px solid #ccc"></iframe>
+    <a href="/long" style="position:absolute;left:750px;top:50px;width:200px;height:200px"><img src="/large.png" alt="Deaf" style="pointer-events:none;width:200px;height:200px"></a>`),
+  '/opened': page('Opened', '<img src="/large.png" alt="Fitted" style="width:580px;height:300px;object-fit:contain">'),
+  '/sorry/index': page('Sorry', 'Are you a person?'),
+  '/found': page('Found', 'What was looked for'),
   '/popup': page('Popup', 'Opened by a link'),
   '/asks': page('Asks', `<script>
     const say = (k, v) => { document.title += ' ' + k + '=' + v; };

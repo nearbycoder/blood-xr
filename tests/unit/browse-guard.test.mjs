@@ -10,7 +10,7 @@ import { Guard, isPublic } from '../../tools/live/browse/guard.mjs';
 import { pear, startSite } from '../fakes/site.mjs';
 
 test('only addresses that the whole internet can reach are public', () => {
-  const own = { en0: [{ address: '203.1.2.3', family: 'IPv4' }, { address: '2600:1700:1:2::5', family: 'IPv6' }] };
+  const own = { lo0: [{ address: '127.0.0.1', family: 'IPv4' }, { address: '::1', family: 'IPv6' }, { address: 'fe80::1%lo0', family: 'IPv6' }], en0: [{ address: '203.1.2.3', family: 'IPv4' }, { address: '2600:1700:1:2::5', family: 'IPv6' }] };
   for (const no of [
     '127.0.0.1', '127.9.9.9', '0.0.0.0', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '224.0.0.1', '255.255.255.255',
     '::', '::1', '::ffff:127.0.0.1', '::ffff:192.168.1.1', '::ffff:7f00:1', 'fe80::1', 'fd00::1', 'ff02::1', '64:ff9b::7f00:1', '2002:7f00:1::', '2001:db8::1',
@@ -56,7 +56,7 @@ test('what is typed is an address or a search, and never a file', () => {
   assert.equal(address('https://example.org/a b'), 'https://example.org/a%20b');
   assert.equal(address('example.org'), 'https://example.org/');
   assert.equal(address('images.google.com/x?y=1'), 'https://images.google.com/x?y=1');
-  assert.equal(address('red dragons'), `${ENGINES.google.find}red%20dragons`);
+  assert.equal(address('red dragons'), `${ENGINES.google.find}red+dragons`);
   assert.equal(address('chair', 'bing'), `${ENGINES.bing.find}chair`);
   assert.equal(address('  '), ENGINES.google.home);
   assert.equal(address('3.5'), `${ENGINES.google.find}3.5`);
