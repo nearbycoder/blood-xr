@@ -15,7 +15,7 @@ const SILENCE = 12_000;
 // Of a frame, for making models. At 90 Hz a frame has 11.
 const BUILD_MS = 3;
 const building = (reply) => reply.building || reply.results?.some((r) => r.building);
-const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts']);
+const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'draft']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];

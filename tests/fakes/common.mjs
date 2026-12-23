@@ -1,6 +1,6 @@
 // What the fake agent apps share. They act on words in the request: "paint" uses our tools,
 // "shell" wants to run a command, "wait" goes on until it is stopped, "crash" and "limit" fail,
-// and "count" tells how many turns the conversation has had.
+// "model" writes a model a little at a time, and "count" tells how many turns the conversation has had.
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -63,7 +63,7 @@ export async function mcp({ command, args: list, env = {} }) {
 const has = (all, word, text = /^The person [^\n]*:\n([^]*?)\n\n/.exec(all)?.[1] ?? all) => new RegExp(`\\n${word}\\b|^${word}\\b`, 'm').test(text);
 
 /** One turn. Returns the answer, or throws. `ways` has the app's own way to do each thing. */
-export async function act(text, { tools, use, allowed, say, stopped }) {
+export async function act(text, { tools, use, allowed, say, stopped, write }) {
   if (has(text, 'crash')) { process.stderr.write('Segmentation fault, sorry\n'); process.exit(3); }
   if (has(text, 'limit')) throw new Error(LIMIT);
   if (has(text, 'wait')) { say('Working on it'); await stopped; return null; }
@@ -71,6 +71,14 @@ export async function act(text, { tools, use, allowed, say, stopped }) {
     use('world_edit');
     const r = await tools.call('world_edit', { operations: [{ op: 'set', entities: ['1:2', '2:3'], color: 'blue' }] });
     return r.isError ? `It failed: ${r.content[0].text}` : 'It is blue now.';
+  }
+  if (has(text, 'model')) {
+    const part = (y) => ({ box: [0.5, 0.2, 0.5], at: [0, y, 0], look: 'blue plastic' });
+    const input = { operations: [{ op: 'model', name: 'tower', position: [0, 0, -2], parts: { low: part(0.1), middle: part(0.4), high: part(0.7) } }] };
+    await write('world_edit', JSON.stringify(input), has(text, 'model never'));
+    if (has(text, 'model never')) return 'I thought better of it.';
+    const r = await tools.call('world_edit', input);
+    return r.isError ? r.content[0].text : 'It stands.';
   }
   if (has(text, 'tint')) {
     use('world_edit');
