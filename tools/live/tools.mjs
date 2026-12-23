@@ -31,8 +31,10 @@ const DEVICE = { device: { type: 'string', description: 'A device name from live
 const EXPERIENCE = { experience: { type: 'string', description: 'A folder of demos/. Leave out for the one that is running.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
 
+const EDITS = ['set', 'paint', 'spawn', 'despawn', 'material', 'env'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint
+- paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent
 - despawn: entity or entities. Things the experience's code made are hidden instead, because it may still use them
 - material: name (makes it if new); color, roughness 0-1, metallic 0-1, emissive, emissive_strength, opacity, shade (lit, unlit, glow, grid, text), two_sided, additive, params. Affects everything that uses it
@@ -135,10 +137,10 @@ export function createTools(bridge, { ask } = {}) {
     tool('world_pointing', 'Where the person is, what they look at and what each hand points at, now. With a message from them, use the "pointing" that came with it instead.', DEVICE, [],
       async (a) => [fromWorld(await each(a.device, 'point'))], READ),
 
-    tool('world_edit', EDIT_HELP, { operations: { type: 'array', minItems: 1, maxItems: 256, items: { type: 'object', properties: { op: { type: 'string', enum: ['set', 'spawn', 'despawn', 'material', 'env'] } }, required: ['op'] } }, ...DEVICE }, ['operations'],
+    tool('world_edit', EDIT_HELP, { operations: { type: 'array', minItems: 1, maxItems: 256, items: { type: 'object', properties: { op: { type: 'string', enum: EDITS } }, required: ['op'] } }, ...DEVICE }, ['operations'],
       async (a) => {
-        const other = a.operations.find((o) => !['set', 'spawn', 'despawn', 'material', 'env'].includes(o?.op));
-        if (other) throw new ToolFault(`world_edit takes set, spawn, despawn, material and env; got ${JSON.stringify(other?.op ?? null)}.`);
+        const other = a.operations.find((o) => !EDITS.includes(o?.op));
+        if (other) throw new ToolFault(`world_edit takes ${EDITS.join(', ')}; got ${JSON.stringify(other?.op ?? null)}.`);
         return [fromWorld(await world(a.device, a.operations))];
       }, { destructiveHint: false }),
 
