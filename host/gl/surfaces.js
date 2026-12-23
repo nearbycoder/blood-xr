@@ -72,12 +72,14 @@ highp vec2 flatten_out(highp vec3 p) { return vec2(p.x + 0.5 * p.y - 0.5 * p.z, 
 
 const WORN = `
 vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 at, vec3 normal, vec3 v) {
-  highp vec2 q = flatten_out(local);
+  // Use the face with the largest projected area so grain keeps its scale on sloping panels.
+  highp vec3 axis = abs(cross(dFdx(local), dFdy(local)));
+  highp vec2 q = axis.y > max(axis.x, axis.z) ? local.xz : axis.x > axis.z ? local.zy : local.xy;
+  highp vec2 st = q * 0.83;
   vec4 broad = texture(u_noise, q * 0.54);
   vec4 fine = texture(u_noise, q * 4.6);
-  // Scratches stay the same width even on a bevel edge-on to the cloud projection.
-  highp vec3 axis = abs(cross(dFdx(local), dFdy(local)));
-  highp vec2 st = (axis.y > max(axis.x, axis.z) ? local.xz : axis.x > axis.z ? local.zy : local.xy) * 0.83;
+  float detail = 1.0 - smoothstep(0.004, 0.032, length(fwidth(q)));
+  fine = mix(vec4(0.5), fine, 0.18 + 0.82 * detail);
   vec3 grit = vec3(0.5, 0.0, 0.5);
 #ifdef TEXTURED
   if (textureSize(u_texture, 0).x > 1) {
@@ -88,9 +90,9 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   float pits = smoothstep(0.54, 0.8, stain);
   float scar = grit.g * m_emissive.x;
   float exposed = wear.y * (0.45 + pits);
-  float chip = smoothstep(0.68, 0.75, stain + m_params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, m_params.x * 3.0);
+  float chip = smoothstep(0.64, 0.79, stain + m_params.x * (0.32 * exposed + 0.20 * pits) + scar * 0.42) * min(1.0, m_params.x * 3.0);
   float oxide = smoothstep(0.62, 0.8, (0.55 * broad.g + 0.45 * stain) + m_params.y * (0.22 + 0.31 * (1.0 - wear.x))) * min(1.0, m_params.y * 3.0);
-  float wet = smoothstep(0.52, 0.66, broad.g * 0.62 + fine.g * 0.16 + m_params.w * 0.28) * m_params.w;
+  float wet = smoothstep(0.47, 0.71, broad.g * 0.70 + fine.g * 0.08 + m_params.w * 0.28) * m_params.w;
   vec3 base = paint;
   if (m_emissive.z > 0.0) {
     highp float line = (local.x + local.y + local.z) / m_emissive.z;
