@@ -4,7 +4,7 @@
 // the sky behind them, blended draws. Nothing per draw goes through a uniform; a material is a range
 // of one buffer.
 import * as abi from '../abi.js';
-import { Mesh, pointInstances } from './meshes.js';
+import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
   BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MORPH, KEY_MULTIVIEW,
@@ -146,7 +146,25 @@ export class GLRenderer {
   setMesh(id, vertices, indices) {
     const { gl } = this;
     this.#vao = null;
-    (this.meshes[id] ??= new Mesh(gl, this.instances)).set(gl, vertices, indices);
+    this.#mesh(id, Mesh).set(gl, vertices, indices);
+  }
+
+  /**
+   * Sets a mesh that changes all the time: the first `words` floats of `vertices` and the first
+   * `count` of `indices`. The arrays keep their size from call to call.
+   */
+  streamMesh(id, vertices, words, indices, count) {
+    const { gl } = this;
+    this.#vao = null;
+    this.#mesh(id, StreamMesh).set(gl, vertices, words, indices, count);
+  }
+
+  // A mesh can change kind when an edit to the experience renumbers them.
+  #mesh(id, Kind) {
+    const { gl, meshes } = this;
+    if (meshes[id] instanceof Kind) return meshes[id];
+    meshes[id]?.free(gl);
+    return (meshes[id] = new Kind(gl, this.instances));
   }
 
   setMaterials(table, count) {

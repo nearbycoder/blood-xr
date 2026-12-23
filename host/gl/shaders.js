@@ -4,7 +4,7 @@ import * as abi from '../abi.js';
 import { BEAM_VERTEX, SURFACE_IN, SURFACE_OUT, isSurface, surfaceSource } from './surfaces.js';
 import { GORE_FRAGMENT, GORE_VERTEX_MAIN, GORE_VERTEX_OUT } from './gore.js';
 
-/** The low three bits of a key hold `SHADE_*`, or this for the sky. */
+/** The low three bits of a key hold `SHADE_*`, or this for the sky, which no material may use. */
 export const SHADE_SKY = 5;
 export const KEY_SHADE = 7;
 export const KEY_TEXTURE = 8;
@@ -78,6 +78,10 @@ flat out mediump vec4 v_color;
 #ifdef NEEDS_VIEW
 out highp vec3 v_view;
 #endif
+#if SHADE == LIQUID
+out highp vec3 v_from;
+flat out highp vec4 v_rot;
+#endif
 #ifdef NEEDS_NORMAL
 out mediump vec3 v_normal;
 #endif
@@ -140,6 +144,10 @@ void main() {
 #ifdef NEEDS_VIEW
   v_view = VIEW.eye.xyz - world;
 #endif
+#if SHADE == LIQUID
+  v_from = a_pos * i_scale.xyz - m_params.xyz;
+  v_rot = i_rot;
+#endif
 #ifdef CUT
   v_past = dot(world, m_params.xyz) - m_params.w;
 #endif
@@ -191,6 +199,10 @@ flat in mediump vec4 v_color;
 #ifdef NEEDS_VIEW
 in highp vec3 v_view;
 #endif
+#if SHADE == LIQUID
+in highp vec3 v_from;
+flat in highp vec4 v_rot;
+#endif
 #ifdef NEEDS_NORMAL
 in mediump vec3 v_normal;
 #endif
@@ -214,13 +226,41 @@ out vec4 color;
 ${SKY}
 /*SURFACE*/
 
-#if SHADE == LIT || SHADE == WET
+#if SHADE == LIQUID
+// What is seen from the surface along a direction.
+vec3 around(vec3 dir, float rough) {
+#ifdef TEXTURED
+  // Turned back into the mesh's own space, which is the picture's.
+  highp vec3 d = dir + 2.0 * cross(v_rot.xyz, cross(v_rot.xyz, dir) - v_rot.w * dir);
+  if (m_params.w > 0.0) {
+    // Where the ray meets a ball around the place the picture was taken from.
+    highp vec3 p = v_from;
+    highp float b = dot(p, d);
+    d = normalize(p + d * (sqrt(max(b * b - dot(p, p) + m_params.w * m_params.w, 0.0)) - b));
+  }
+  // The turn of the direction picks the mip level: the folds would throw off the texture unit's own.
+  float turn = max(length(dFdx(d)), length(dFdy(d))) * float(textureSize(u_texture, 0).x) * 0.5;
+  highp vec2 o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
+  if (d.y < 0.0) o = (1.0 - abs(o.yx)) * vec2(o.x < 0.0 ? -1.0 : 1.0, o.y < 0.0 ? -1.0 : 1.0);
+  vec3 c = textureLod(u_texture, o * 0.5 + 0.5, max(log2(max(turn, 1.0)), rough * 6.0 - 0.6)).rgb;
+  return c * m_emissive.w / (1.0 - min(c, 0.98));
+#else
+  return sky(dir.y, rough);
+#endif
+}
+#endif
+
+#if SHADE == LIT || SHADE == LIQUID || SHADE == WET
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything stays inside
 // mediump: roughness is at least 0.1, and 1 - NdotH^2 comes from a cross product because the plain
 // subtraction loses the highlight to rounding.
 vec3 lit(vec3 base, vec3 n, vec3 v) {
   float rough = m_info.w;
+#if SHADE == LIQUID
+  float metal = 0.0;
+#else
   float metal = m_emissive.w;
+#endif
   vec3 f0 = mix(vec3(0.04), base, metal);
   vec3 diffuse = base * (1.0 - metal);
   float nv = clamp(dot(n, v), 0.0, 1.0);
@@ -238,6 +278,10 @@ vec3 lit(vec3 base, vec3 n, vec3 v) {
   vec3 nxh = cross(n, h);
   float d = a / (dot(nxh, nxh) + nh * nh * a * a);
   float spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+#if SHADE == LIQUID && defined(TEXTURED)
+  // The picture has the lamps in it.
+  spec = 0.0;
+#endif
   vec3 c = (diffuse + f0 * spec) * e_sun_color.rgb * nl;
 
   c += diffuse * mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
@@ -246,7 +290,11 @@ vec3 lit(vec3 base, vec3 n, vec3 v) {
   float ry = 2.0 * dot(n, v) * n.y - v.y;
   vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
   float k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+#if SHADE == LIQUID
+  vec3 mirror = around(reflect(-v, n), rough);
+#else
   vec3 mirror = mix(sky(ry, rough), mix(e_below.rgb, e_above.rgb, ry * 0.5 + 0.5), rough * rough);
+#endif
   return c + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 #endif
@@ -313,6 +361,12 @@ void main() {
   line = mix(line, want, clamp(px * 2.0 - 1.0, 0.0, 1.0));
   alpha *= mix(line.x, 1.0, line.y) * (1.0 - smoothstep(m_params.z, m_params.w, dist));
   c += m_emissive.rgb;
+#elif SHADE == LIQUID
+  vec3 left = pow(c, vec3(v_uv.x));
+  float past = 1.0 - max(dot(n, v), 0.0);
+  c = lit(m_emissive.rgb * (1.0 - left), n, v);
+  // Light from behind bends a little on its way through.
+  c += around(normalize(-v - 0.3 * n), 0.0) * left * (1.0 - past * past * past * past * past);
 #else
 #ifdef TEXTURED
   vec4 texel = texture(u_texture, v_uv);
@@ -427,17 +481,17 @@ export function programSource(key) {
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
-    `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`, `#define WET ${abi.SHADE_WET}`,
+    `#define LIQUID ${abi.SHADE_LIQUID}`, `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`, `#define WET ${abi.SHADE_WET}`,
     `#define FLESH ${abi.SHADE_FLESH}`, `#define TILE ${abi.SHADE_TILE}`, `#define SPLASH ${abi.SHADE_SPLASH}`,
     `#define STEEL ${abi.SHADE_STEEL}`, `#define BLOOD ${abi.SHADE_BLOOD}`,
   ];
   if (gore) defines.push('#define GORE');
   const surface = isSurface(abi, shade);
   if (surface) defines.push('#define SURFACE');
-  const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || gore;
+  const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || shade === abi.SHADE_LIQUID || gore;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || gore) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_TUBE)) defines.push('#define TUBE');

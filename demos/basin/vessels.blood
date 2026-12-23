@@ -1,0 +1,157 @@
+/// Three things that hold liquid: a beaker and a bowl of bone, and a bronze bell. Dip one, lift it,
+/// tip it. The bell's note falls as it fills.
+namespace basin
+
+pub const VESSELS: u64 = 3
+pub const BELL: u64 = 2
+/// Half as thick as a vessel's wall is to the liquid.
+const WALL: f32 = 0.003
+/// Vessels stand in a ring on the rim, this far out.
+const STAND_R: f32 = 0.366
+/// The fastest a vessel may go before liquid would slip through it, in metres per second.
+const VESSEL_SPEED: f32 = 1.7
+/// Seconds before the bell can sound again.
+const BELL_GAP: f32 = 0.16
+
+@derive(Copy)
+pub struct Vessel {
+    pub entity: bxr.Entity
+    /// Its place in the liquid's list of shells.
+    shell: u64
+    outline: [math.Vec2; 6]
+    points: u64
+    /// Where it stands on the rim, as a turn about the pool.
+    pub turn: f32
+    pub pos: math.Vec3
+    pub rot: math.Quat
+    /// The hand that has it, or 2 for none.
+    pub hand: u64 = 2
+    /// Its pose in that hand.
+    pub grip: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// 1 when just let go, down to 0 when it stands again.
+    away: f32 = 0.0
+    /// Particles in it when it is full to the brim.
+    holds: f32
+    /// How full it is, 0 to 1.
+    pub fill: f32 = 0.0
+    lit: f32 = 0.0
+}
+
+priv fn outline_of(i: u64) -> [math.Vec2; 6] {
+    if i == 0 { return [v2(0.0, 0.006), v2(0.027, 0.006), v2(0.036, 0.013), v2(0.040, 0.034), v2(0.043, 0.056), v2(0.048, 0.078)] }
+    if i == 1 { return [v2(0.0, 0.007), v2(0.026, 0.008), v2(0.044, 0.018), v2(0.056, 0.034), v2(0.061, 0.048), v2(0.063, 0.058)] }
+    [v2(0.0, 0.006), v2(0.030, 0.008), v2(0.050, 0.022), v2(0.058, 0.042), v2(0.060, 0.058), v2(0.064, 0.070)]
+}
+
+/// Litres inside an outline, over what one particle stands for.
+priv fn held_by(line: [math.Vec2; 6], particle: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..5u64 {
+        let a = line[i]
+        let b = line[i + 1]
+        sum += (b.y - a.y) * (a.x * a.x + a.x * b.x + b.x * b.x) * 1.0471976
+    }
+    sum / particle
+}
+
+/// A turned body with an inside and an outside, from the outline of the middle of its wall.
+priv fn turned_vessel(line: [math.Vec2; 6], foot: f32, beads: bool) -> bxr.geo.Mesh {
+    let path: Vec<math.Vec2> = [v2(0.0, 0.0), v2(foot, 0.0), v2(foot + 0.002, 0.002)]
+    let t: f32 = 0.0022
+    for i in 2..6u64 {
+        let a = line[i - 1]
+        let b = line[i]
+        let n = v2(b.y - a.y, a.x - b.x).normalize_or_zero()
+        path.push(b.add(n.scale(t)))
+        if beads && i == 4 { path.push(v2(b.x + 0.0048, b.y + 0.004)); path.push(v2(b.x + 0.0028, b.y + 0.008)) }
+    }
+    path.push(v2(line[5].x + 0.0012, line[5].y + 0.0022))
+    path.push(v2(line[5].x - 0.0012, line[5].y + 0.0018))
+    for k in 0..4u64 {
+        let i = 5 - k
+        let a = line[i - 1]
+        let b = line[i]
+        let n = v2(b.y - a.y, a.x - b.x).normalize_or_zero()
+        path.push(b.sub(n.scale(t)))
+    }
+    path.push(v2(line[1].x - 0.004, line[1].y + 0.001))
+    path.push(v2(0.0, line[0].y))
+    bxr.geo.lathe(path, 40)
+}
+
+pub fn make_vessels(mut w: bxr.World, mut f: bxr.fluid.Fluid, look: Look) -> [Vessel; 3] {
+    let turns = [-0.92f32, 0.62, 1.22]
+    let feet = [0.026f32, 0.026, 0.028]
+    let names = ["beaker", "bowl", "bell"]
+    let made: Vec<Vessel> = []
+    for i in 0..VESSELS {
+        let line = outline_of(i)
+        let mesh = w.mesh(turned_vessel(line, feet[i], i != 1))
+        let at = standing(turns[i])
+        let e = w.spawn(mesh, if i == BELL { look.brass } else { look.bone }, at)
+        w.set_name(e, names[i])
+        let shell = bxr.fluid.Shell.new(line, WALL, true)
+        shell.put(at, math.Quat.IDENTITY)
+        f.shells.push(shell)
+        made.push(Vessel {
+            entity: e, shell: f.shells.len() - 1, outline: line, points: 6, turn: turns[i], pos: at, rot: math.Quat.IDENTITY
+            holds: held_by(line, f.litres() * 0.001)
+        })
+    }
+    [made[0], made[1], made[2]]
+}
+
+/// A place on the rim. `turn` is 0 at the front, towards the viewer, and grows to the right.
+pub fn standing(turn: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(turn)
+    v3(s * STAND_R, RIM - 0.001, c * STAND_R)
+}
+
+/// The free place on the rim nearest to `p`, clear of the arch and of the other vessels.
+fn free_turn(all: [Vessel; 3], me: u64, p: math.Vec3) -> f32 {
+    let want = std.f32.clamp(std.f32.atan2(p.x, p.z), -2.3, 2.3)
+    let best = all[me].turn
+    let least: f32 = 100.0
+    for k in 0..93u64 {
+        let turn = -2.3 + k.to_f32() * 0.05
+        let ok = true
+        for i in 0..VESSELS { if i != me && (all[i].turn - turn).abs() < 0.40 { ok = false } }
+        if ok && (turn - want).abs() < least { least = (turn - want).abs(); best = turn }
+    }
+    best
+}
+
+/// The middle of a vessel, for reaching for it.
+pub fn Vessel.middle(v: Vessel) -> math.Vec3 { v.pos.add(v.rot.mul_vec3(v3(0.0, 0.032, 0.0))) }
+
+/// Moves a vessel to where its hand wants it, or home, and says how full it is.
+pub fn Vessel.step(mut v: Vessel, mut f: bxr.fluid.Fluid, want: Option<bxr.input.Pose>, dt: f32) {
+    let to = want ?? home_from(v)
+    if want.is_none() && v.away > 0.0 { v.away = std.f32.max(v.away - dt * 1.1, 0.0) }
+    let step = to.pos.sub(v.pos)
+    let far = step.length()
+    let most = VESSEL_SPEED * dt
+    v.pos = if far > most { v.pos.add(step.scale(most / far)) } else { to.pos }
+    // At most a third of a turn a second.
+    let gap = std.f32.max(1.0 - v.rot.dot(to.rot).abs(), 0.0)
+    let angle = 2.0 * std.f32.sqrt(2.0 * gap)
+    let k = std.f32.min(dt * 7.0 / std.f32.max(angle, 0.001), 1.0)
+    v.rot = v.rot.nlerp(to.rot, k).normalize_or_identity()
+    f.shells[v.shell].go(v.pos, v.rot)
+    let fill = std.f32.min(f.held(v.shell).to_f32() / v.holds, 1.0)
+    v.fill += (fill - v.fill) * std.f32.min(dt * 6.0, 1.0)
+}
+
+/// On the way home a vessel rises over the rim before it comes down on it.
+priv fn home_from(v: Vessel) -> bxr.input.Pose {
+    let at = standing(v.turn)
+    let beside = v2(v.pos.x - at.x, v.pos.z - at.z).length()
+    let over = smooth(0.004, 0.05, beside)
+    at.y += over * 0.07
+    // Lifts first when it is still down in the pool.
+    if v.pos.y < RIM + 0.02 && beside > 0.03 { at = v3(v.pos.x, RIM + 0.075, v.pos.z) }
+    bxr.input.Pose { pos: v.pos.lerp(at, 0.16), rot: math.Quat.IDENTITY }
+}
+
+/// The bell's pitch when it is this full, over its pitch when empty.
+pub fn bell_pitch(fill: f32) -> f32 { std.f32.pow(2.0, -1.15 * std.f32.clamp(fill, 0.0, 1.0)) }

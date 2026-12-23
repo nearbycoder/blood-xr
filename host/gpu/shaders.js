@@ -73,6 +73,7 @@ const GLOW = 2u;
 const TEXT = 3u;
 const GRID = 4u;
 const WET = 20u;
+const LIQUID = 6u;
 
 struct Surface {
   @builtin(position) clip: vec4f,
@@ -85,8 +86,11 @@ struct Surface {
   @location(6) @interpolate(flat, either) param: f32,
   // Metres past the plane of a cut.
   @location(7) past: f32,
-  // A place on a wet skin, and its clock.
+  // A place on a wet skin, and its clock. For liquid, the place in the mesh's own space from where its
+  // picture was taken.
   @location(8) skin: vec4f,
+  // How the mesh is turned, for liquid.
+  @location(9) @interpolate(flat, either) rotation: vec4f,
 }
 
 fn turn(q: vec4f, v: vec3f) -> vec3f { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
@@ -137,6 +141,7 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   if (SHADE == GLOW) { out.color *= vec4f(material.emissive * (1.0 + scale.w), 1.0); }
   out.uv = uv;
   out.skin = vec4f(position * scale.xyz * material.params.y, scale.w);
+  if (SHADE == LIQUID) { out.skin = vec4f(position * scale.xyz - material.params.xyz, 0.0); out.rotation = rotation; }
   if (SHADE == TEXT || SHADE == INLAY) {
     // Cells run left to right, then down; the quad's uv starts at its bottom left.
     let cell = u32(scale.w + 0.5);
@@ -168,12 +173,32 @@ fn encode(linear: real3) -> real3 {
   return select(1.055 * pow(c, real3(1.0 / 2.4)) - 0.055, c * 12.92, c < real3(0.0031308));
 }
 
+// What is seen from a liquid's surface along a direction.
+fn around(at: vec3f, rotation: vec4f, dir: real3, rough: real) -> real3 {
+  if (!TEXTURED) { return sky(dir.y, rough); }
+  // Turned back into the mesh's own space, which is the picture's.
+  var d = turn(vec4f(-rotation.xyz, rotation.w), vec3f(dir));
+  if (material.params.w > 0.0) {
+    // Where the ray meets a ball around the place the picture was taken from.
+    let p = at;
+    let b = dot(p, d);
+    d = normalize(p + d * (sqrt(max(b * b - dot(p, p) + material.params.w * material.params.w, 0.0)) - b));
+  }
+  // The turn of the direction picks the mip level: the folds would throw off the texture unit's own.
+  let turn = max(length(dpdx(d)), length(dpdy(d))) * f32(textureDimensions(tex, 0).x) * 0.5;
+  var o = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
+  if (d.y < 0.0) { o = (1.0 - abs(o.yx)) * select(vec2f(1.0), vec2f(-1.0), o < vec2f(0.0)); }
+  let level = max(log2(max(turn, 1.0)), f32(rough) * 6.0 - 0.6);
+  let c = real3(textureSampleLevel(tex, tex_sampler, o * 0.5 + 0.5, level).rgb);
+  return c * real(material.metallic) / (1.0 - min(c, real3(0.98)));
+}
+
 // One sun with GGX, sky light by direction, and the sky's own reflection. Everything fits f16:
 // the renderer keeps roughness above 0.1, and 1 - NdotH^2 comes from a cross product because the plain subtraction
 // loses the highlight to rounding.
-fn lit(base: real3, n: real3, v: real3) -> real3 {
+fn lit(base: real3, n: real3, v: real3, at: vec3f, rotation: vec4f) -> real3 {
   let rough = real(material.roughness);
-  let metal = real(material.metallic);
+  let metal = select(real(material.metallic), real(0.0), SHADE == LIQUID);
   let f0 = mix(real3(0.04), base, metal);
   let diffuse = base * (1.0 - metal);
   let nv = saturate(dot(n, v));
@@ -192,14 +217,17 @@ fn lit(base: real3, n: real3, v: real3) -> real3 {
   let lh = max(dot(l, h), 0.0);
   let nxh = cross(n, h);
   let d = a / (dot(nxh, nxh) + nh * nh * a * a);
-  let spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  var spec = min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+  // The picture that a liquid mirrors has the lamps in it.
+  if (SHADE == LIQUID && TEXTURED) { spec = 0.0; }
   let sun = (diffuse + f0 * spec) * real3(view.sun_color) * nl;
 
   // Karis's fit of the environment BRDF.
   let ry = 2.0 * dot(n, v) * n.y - v.y;
   let r = rough * real4(-1.0, -0.0275, -0.572, 0.022) + real4(1.0, 0.0425, 1.04, -0.04);
   let k = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-  let mirror = mix(sky(ry, rough), ambient(ry), rough * rough);
+  var mirror: real3;
+  if (SHADE == LIQUID) { mirror = around(at, rotation, reflect(-v, n), rough); } else { mirror = mix(sky(ry, rough), ambient(ry), rough * rough); }
   return sun + diffuse * ambient(n.y) + mirror * (f0 * (r.z - 1.04 * k) + (r.w + 1.04 * k));
 }
 
@@ -256,6 +284,12 @@ fn relief(at: vec3f) -> vec4f {
     line *= saturate(want / wide);
     line = mix(line, want, saturate(px * 2.0 - 1.0));
     alpha *= real(mix(line.x, 1.0, line.y) * (1.0 - smoothstep(material.params.z, material.params.w, away)));
+  } else if (SHADE == LIQUID) {
+    let left = pow(c, real3(real(in.uv.x)));
+    let past = 1.0 - max(dot(n, v), 0.0);
+    c = lit(real3(material.emissive) * (1.0 - left), n, v, in.skin.xyz, in.rotation);
+    // Light from behind bends a little on its way through.
+    c += around(in.skin.xyz, in.rotation, normalize(-v - 0.3 * n), 0.0) * left * (1.0 - past * past * past * past * past);
   } else if (TEXTURED) {
     let texel = real4(textureSample(tex, tex_sampler, in.uv));
     c *= texel.rgb;
@@ -271,7 +305,7 @@ fn relief(at: vec3f) -> vec4f {
       c = real3(material.emissive);
     }
   }
-  if (SHADE == LIT) { c = lit(c, n, v); }
+  if (SHADE == LIT) { c = lit(c, n, v, in.skin.xyz, in.rotation); }
   if (SHADE == WET) {
     let across = fwidth(in.skin.xyz);
     // Bumps smaller than a pixel would only sparkle, so they flatten out first.
@@ -282,7 +316,7 @@ fn relief(at: vec3f) -> vec4f {
     let small = relief(in.skin.xyz * 2.7 - vec3f(0.4 * flow, 1.7 * flow, 0.0));
     let rise = real3(big.xyz) / (1.0 + px * px) + real3(small.xyz) * 0.5 / (1.0 + 8.0 * px * px);
     n = normalize(n - real(material.params.x) * (rise - n * dot(rise, n)));
-    c = lit(c, n, v);
+    c = lit(c, n, v, in.skin.xyz, in.rotation);
     if (material.params.z > 0.0) {
       let wide = real(material.params.z) + 1.5 * px;
       let vein = 1.0 - smoothstep(0.0, wide, abs(real(big.w + 0.3 * small.w)));
@@ -294,7 +328,7 @@ fn relief(at: vec3f) -> vec4f {
   if (SHADE == GLOW) {
     let facing = clamp(dot(n, v), 0.001, 1.0);
     c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
-  } else if (SHADE < STONE && !CUT) {
+  } else if (SHADE < STONE && SHADE != LIQUID && !CUT) {
     c += real3(material.emissive);
   }
 
