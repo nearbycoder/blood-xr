@@ -62,7 +62,7 @@ export function plain(answer) {
     .replace(/^[ \t]*\|.*$/gm, () => drop(''))
     .replace(/!?\[([^\]]*)\]\([^)\s]*(?:\s+"[^"]*")?\)/g, '$1')
     .replace(/<\/?[a-z][^>]*>/gi, '')
-    .replace(/`+([^`\n]+)`+/g, (_, c) => code(c) ?? drop('some code'))
+    .replace(/`+([^`\n]+)`+/g, (_, c) => (code(c) === 'a command' ? drop('a command') : code(c) ?? drop('some code')))
     .replace(/\s*\((?:https?:\/\/|www\.)[^\s)]*\)/g, '')
     .replace(/<?(?:https?:\/\/|www\.)[^\s>]*[^\s>.,;:!?)]>?/g, 'a link')
     .replace(PATH, (p) => file(p));

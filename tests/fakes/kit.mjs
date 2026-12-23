@@ -15,7 +15,7 @@ export function install(t, names = Object.keys(SPEAKS)) {
   mkdirSync(bin);
   for (const name of names) {
     const file = join(bin, name);
-    writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${join(repo, 'tests/fakes', `${SPEAKS[name]}.mjs`)}' '${name}' "$@"\n`);
+    writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${join(repo, 'tests/fakes', `${SPEAKS[name] ?? name}.mjs`)}' '${name}' "$@"\n`);
     chmodSync(file, 0o755);
   }
   const before = { PATH: process.env.PATH, FAKE_FOLDER: process.env.FAKE_FOLDER };

@@ -15,7 +15,8 @@ const MOST = 64;
 /** The voice called `name`, by its id, its name or a word for what it is like. */
 export function voiceCalled(name) {
   const word = String(name ?? '').toLowerCase().replace(/[^a-z ]/g, '').replace(/^(the|a|an|your) /, '').replace(/ (voice|one)$/, '').trim();
-  return VOICES.find((v) => v.id === word) ?? VOICES.find((v) => v.words.includes(word)) ?? null;
+  const called = (w) => VOICES.find((v) => v.words.includes(w));
+  return called(word) ?? called(word.replace(/s$/, '')) ?? null;
 }
 
 /** What each paired device chose, kept on this computer. */
@@ -85,7 +86,7 @@ export function wish(text) {
     const name = m[2].replace(/^(the|a|an) /, '');
     return found ? { voice: found.id } : m[1] && !name.includes(' ') ? { unknown: name } : null;
   }
-  m = is('(?:change|switch|set) (?:the |to )?voice to (.+)') ?? is('(?:(?:change|switch) (?:back )?to|use|try|give me|i want|put on|speak in|talk in|speak with|talk with|answer in|answer with|go back to) (?:the |your |a )?(.+?)s? voice')
+  m = is('(?:change|switch|set) (?:the |to )?voice to (.+)') ?? is('(?:(?:change|switch) (?:back )?to|use|try|give me|i want|put on|speak in|talk in|speak with|talk with|answer in|answer with|go back to) (?:the |your |a )?(.+?) voice')
     ?? is('(?:use|try|change to|switch to) (?:the )?voice (?:called |named )?(.+)') ?? is('(?:the )?(.+?) voice');
   if (m) { const found = voiceCalled(m[1]); return found ? { voice: found.id } : null; }
   // Without the word "voice", only a name will do. "Change to scarlet" is about a colour.
