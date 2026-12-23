@@ -16,7 +16,7 @@ const JUST_NOW = 4000;
 export class BrowseService {
   #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = '';
 
-  constructor(bridge, home, { exe = findChrome(), also, idle, find, plucker } = {}) {
+  constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker } = {}) {
     this.#bridge = bridge;
     this.available = exe !== null;
     this.#browser = new Browser({ home, exe, also, idle, find });

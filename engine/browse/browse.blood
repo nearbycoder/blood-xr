@@ -14,20 +14,26 @@ pub const PAGE_H: f32 = 640.0
 const WIDE: f32 = 1.6
 const HIGH: f32 = 1.0
 const AWAY: f32 = 1.5
+/// Between the page, the bar above it and the line below it.
+const APART: f32 = 0.018
+/// It is wide and people look past it at the world, so it comes along later than a small panel would.
+const FOLLOW: bxr.ui.Follow = bxr.ui.Follow { distance: AWAY, drop: 0.06, slack: 1.3, loose: 1.0, rate: 3.0, patience: 0.8 }
 const REACH: f32 = 8.0
 const EDGE: f32 = 0.03
 const NEAR: f32 = 0.06
+/// A ray from here, straight up, meets nothing.
+const ELSEWHERE: math.Vec3 = math.Vec3.new(0.0, 1000.0, 0.0)
 
 /// Textures the host fills in: the page, and what was pulled out of it.
 pub const TEX_PAGE: u32 = 2
 pub const TEX_PICTURE: u32 = 3
 
-/// Where the host says which hands the agent's panel has, a bit for each, and where it reads which ones
-/// this has taken: `HAND` and `POINTER` shifted by the hand.
-pub const AWAY_HANDS: u64 = 1023
+/// Where the host reads which hands this has taken: `HAND` and `POINTER` shifted by the hand.
 pub const TAKEN: u64 = 28
 pub const HAND: u32 = 1
 pub const POINTER: u32 = 4
+/// And whether it is pinned to the world.
+pub const PINNED: u32 = 16
 
 /// What the person did, as `bxr_browse_acts` hands it over: one of these, then eight numbers. Places are
 /// in the page's units.
@@ -116,31 +122,41 @@ pub struct Browse {
     priv reload: bxr.ui.Id
     priv address: bxr.ui.Id
     priv engine: bxr.ui.Id
-    priv shut: bxr.ui.Id
     priv foot: bxr.ui.Panel
     priv note: bxr.ui.Id
     keys: Keys
-    priv page: bxr.Entity
+    page: bxr.Entity
     priv back_board: bxr.Entity
     priv picture: bxr.Entity
     priv frame: [bxr.Entity; 4]
     priv pens: Pens
-    /// Where all of it stands: the middle of the page. Nothing else says where it is.
-    priv pose: bxr.input.Pose
+    /// What people move it by, and where all of it stands.
+    hold: bxr.ui.Holder
+    /// The middle of the page, and how large it is against `WIDE` and `HIGH`, as `hold` last said.
+    pose: bxr.input.Pose
+    size: f32
     /// Where the person was last seen.
     priv head: bxr.input.Pose
     priv shown: bool
     priv fresh: bool
-    priv hands: [Touching; 2]
+    hands: [Touching; 2]
     priv pointers: [bool; 2]
     /// The hand whose pointer the page follows.
     priv lead: u64
     priv sent: math.Vec2
     /// The picture under the pointer, and whether it can be pulled out.
-    priv under: Option<Part>
-    priv loose: Option<Loose>
+    under: Option<Part>
+    loose: Option<Loose>
     acts: Vec<f32>
+    /// What the host said before this frame, and what the last one took.
+    away: u32
+    again: bool
+    rig: bxr.input.Rig
+    taken: u32
 }
+
+/// Whether it stays at a place in the world, however the room moves.
+pub fn Browse.pinned(b: Browse) -> bool { b.shown && b.hold.pinned() }
 
 pub fn Browse.new() -> Browse {
     let w = bxr.World.new()
@@ -162,13 +178,16 @@ pub fn Browse.new() -> Browse {
     let address = bar.button("Search or type an address")
     let engine = bar.button("Google")
     bar.size(engine, .Fixed(0.24), .Fixed(0.072))
-    let shut = square(mut bar, "✗")
     bar.end()
     bar.build(mut w, bxr.input.Pose.IDENTITY)
     let foot = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: WIDE * 0.8, padding: 0.014 })
     let note = foot.note("Point at a picture. Pull it out, or hold still on it.")
     foot.align(note, .Center)
     foot.build(mut w, bxr.input.Pose.IDENTITY)
+    let hold = bxr.ui.Holder.new(mut w, kit, bxr.ui.HolderStyle {
+        width: 0.72, rise: HIGH * 0.5 + APART + foot.extent().y, control: 0.06, close: true, space: .Room, follow: FOLLOW
+    })
+    hold.carry(WIDE, HIGH + APART * 2.0 + bar.extent().y + foot.extent().y)
     let keys = Keys.new(mut w, small)
     let sheet = w.mesh(sheet_mesh())
     let page = w.spawn(sheet, page_look, math.Vec3.ZERO)
@@ -180,9 +199,9 @@ pub fn Browse.new() -> Browse {
     let acts: Vec<f32> = []
     acts.reserve(ACT_STRIDE * 64)
     let b = Browse {
-        world: w, tracker: bxr.input.Tracker.new(), bar, back, forward, reload, address, engine, shut, foot, note, keys, page, back_board
-        picture, frame, pens, pose: bxr.input.Pose.IDENTITY, head: bxr.input.Pose.IDENTITY, shown: true, fresh: true, hands: [Touching {}; 2], pointers: [false; 2], lead: 1
-        sent: math.Vec2.ZERO, under: .None, loose: .None, acts
+        world: w, tracker: bxr.input.Tracker.new(), bar, back, forward, reload, address, engine, foot, note, keys, page, back_board
+        picture, frame, pens, hold, pose: bxr.input.Pose.IDENTITY, size: 1.0, head: bxr.input.Pose.IDENTITY, shown: true, fresh: true, hands: [Touching {}; 2], pointers: [false; 2], lead: 1
+        sent: math.Vec2.ZERO, under: .None, loose: .None, acts, away: 0, again: false, rig: bxr.input.Rig {}, taken: 0
     }
     b.world.set_shown(b.picture, false)
     b.show(true)
@@ -223,6 +242,7 @@ priv fn Browse.show(mut b: Browse, on: bool) {
     b.shown = on
     b.bar.show(mut b.world, on)
     b.foot.show(mut b.world, on)
+    b.hold.show(mut b.world, on)
     b.world.set_shown(b.page, on)
     b.world.set_shown(b.back_board, on)
     if !on {
@@ -235,25 +255,27 @@ priv fn Browse.show(mut b: Browse, on: bool) {
 
 // ── Where it stands ────────────────────────────────────────────────────────────────────────────
 
-/// In front of the person, upright, a little under their eyes.
-priv fn Browse.bring(mut b: Browse, head: bxr.input.Pose) {
-    let turn = std.f32.sin_cos(bxr.input.heading(head))
-    let at = head.pos.add(math.Vec3.new(-turn.0 * AWAY, -0.06, -turn.1 * AWAY))
-    b.pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, math.Vec3.new(head.pos.x, at.y, head.pos.z)) }
-    b.stand()
-}
-
-/// Puts the parts where `pose` says.
+/// Puts the parts where the holder says. Costs a comparison while nothing moves.
 priv fn Browse.stand(mut b: Browse) {
-    let p = b.pose
+    let p = b.hold.pose()
+    let k = b.hold.size()
+    if p.pos == b.pose.pos && p.rot == b.pose.rot && k == b.size && !b.fresh { return }
+    b.pose = p
+    b.size = k
     b.world.set_pos(b.page, p.pos)
     b.world.set_rot(b.page, p.rot)
+    b.world.set_scale(b.page, math.Vec3.new(b.wide(), b.high(), 1.0))
     b.world.set_pos(b.back_board, p.point(math.Vec3.new(0.0, 0.0, -0.012)))
     b.world.set_rot(b.back_board, p.rot)
-    b.world.set_scale(b.back_board, math.Vec3.new(WIDE + 0.02, HIGH + 0.02, 0.02))
-    b.bar.place(bxr.input.Pose { pos: p.point(math.Vec3.new(0.0, (HIGH + b.bar.extent().y) * 0.5 + 0.018, 0.0)), rot: p.rot })
-    b.foot.place(bxr.input.Pose { pos: p.point(math.Vec3.new(0.0, -(HIGH + b.foot.extent().y) * 0.5 - 0.018, 0.0)), rot: p.rot })
+    b.world.set_scale(b.back_board, math.Vec3.new(b.wide() + 0.02, b.high() + 0.02, 0.02))
+    b.bar.resize(k)
+    b.foot.resize(k)
+    b.bar.place(bxr.input.Pose { pos: p.point(math.Vec3.new(0.0, (b.high() + b.bar.extent().y) * 0.5 + APART * k, 0.0)), rot: p.rot })
+    b.foot.place(bxr.input.Pose { pos: p.point(math.Vec3.new(0.0, -(b.high() + b.foot.extent().y) * 0.5 - APART * k, 0.0)), rot: p.rot })
 }
+
+fn Browse.wide(b: Browse) -> f32 { WIDE * b.size }
+priv fn Browse.high(b: Browse) -> f32 { HIGH * b.size }
 
 priv fn Browse.bring_keys(mut b: Browse) {
     let head = b.head
@@ -263,24 +285,35 @@ priv fn Browse.bring_keys(mut b: Browse) {
 }
 
 /// A place on the page, in the room.
-priv fn Browse.on_page(b: Browse, x: f32, y: f32, out: f32) -> math.Vec3 {
-    b.pose.point(math.Vec3.new((x / PAGE_W - 0.5) * WIDE, (0.5 - y / PAGE_H) * HIGH, out))
+fn Browse.on_page(b: Browse, x: f32, y: f32, out: f32) -> math.Vec3 {
+    b.pose.point(math.Vec3.new((x / PAGE_W - 0.5) * b.wide(), (0.5 - y / PAGE_H) * b.high(), out))
 }
 
 // ── A frame ────────────────────────────────────────────────────────────────────────────────────
 
-/// Returns which hands and pointers it has. `away` are the hands that something else has already.
-pub fn Browse.step(mut b: Browse, f: bxr.input.Frame, away: u32) -> u32 {
+/// Returns which hands and pointers it has. `away` are the hands that something else has already, and
+/// `rig` is where the room stands in the world.
+pub fn Browse.step(mut b: Browse, f: bxr.input.Frame, away: u32, rig: bxr.input.Rig) -> u32 {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
+    b.hold.ride(rig)
     b.tracker.update(f)
     b.head = f.head
-    if b.fresh { b.fresh = false; b.bring(f.head) }
+    // Opened again, one that was left somewhere on purpose is still there, unless they can't see it.
+    if b.fresh && !(b.hold.pinned() && b.hold.in_view(f.head)) { b.hold.bring(f.head) }
+    let mine = [away & 1 == 0, away & 2 == 0]
+    if b.hold.step(mut b.world, f, b.tracker, [mine[0] && b.free(0), mine[1] && b.free(1)], b.used()) == .Some(.Close) {
+        b.act(CHOSE, one(DO_CLOSE.to_f32()))
+    }
+    b.stand()
+    b.fresh = false
     let taken: u32 = 0
     for i in 0..2u64 {
-        if away >> i.to_u32() & 1 == 1 { b.hands[i] = Touching {} } else { b.serve(f, i, dt) }
+        let held = b.shown && b.hold.caught(i)
+        if !mine[i] || held { b.leave(i) } else { b.serve(f, i, dt) }
         let holds = if b.loose is .Some(l) { l.hand == .Some(i) && !l.placed } else { false }
-        let has = b.hands[i].of != .Nothing || holds
-        b.pens.hand(mut b.world, f, b.tracker.hands[i], b.hands[i], has, i)
+        let has = b.hands[i].of != .Nothing || holds || held
+        let on = if held { Touching { of: .Bar, at: b.hold.at(i), poking: b.hold.near(i) } } else { b.hands[i] }
+        b.pens.hand(mut b.world, f, b.tracker.hands[i], on, has, i)
         if has { taken = taken | HAND << i.to_u32() }
     }
     for p in 0..2u64 {
@@ -290,15 +323,51 @@ pub fn Browse.step(mut b: Browse, f: bxr.input.Frame, away: u32) -> u32 {
     }
     b.outline()
     b.carry(f, dt)
+    b.refresh(f, dt)
+    taken
+}
+
+priv fn Browse.refresh(mut b: Browse, f: bxr.input.Frame, dt: f32) {
     b.bar.update(mut b.world, dt, f.blend)
     b.foot.update(mut b.world, dt, f.blend)
     b.keys.p.update(mut b.world, dt, f.blend)
-    taken
+}
+
+/// Moves what is pinned after the experience moved its rig, before anything is drawn, or it would lag a
+/// frame behind the world and seem to shake. Reads no hands.
+pub fn Browse.catch_up(mut b: Browse, f: bxr.input.Frame, rig: bxr.input.Rig) {
+    b.hold.ride(rig)
+    if !b.shown || !b.hold.pinned() { return }
+    b.hold.redraw(mut b.world, f)
+    b.stand()
+    b.outline()
+    b.refresh(f, 0.0)
+}
+
+/// A hand that does something here can't take the bar on its way. A squeeze on a picture pulls it out,
+/// and one anywhere else moves the panel.
+priv fn Browse.free(b: Browse, i: u64) -> bool {
+    let t = b.hands[i]
+    if b.loose is .Some(l) { if l.hand == .Some(i) && !l.placed { return false } }
+    !(t.down || t.busy || t.of == .Keys || t.of == .Page && b.tracker.hands[i].grab.down && b.over_picture(t.x, t.y))
+}
+
+/// While it is pointed at, typed on or pulled at, it doesn't follow.
+priv fn Browse.used(b: Browse) -> bool {
+    b.hands[0].of != .Nothing || b.hands[1].of != .Nothing || b.loose is .Some(_) || b.keys.p.shown()
+}
+
+/// Something else has this hand now, and what it was on hears that it left.
+priv fn Browse.leave(mut b: Browse, i: u64) {
+    let was = b.hands[i].of
+    b.hands[i] = Touching {}
+    if was == .Keys { let _ = b.keys.p.pointer_from(i, ELSEWHERE, math.Vec3.Y, false) }
+    if was == .Bar { let _ = b.bar.pointer_from(i, ELSEWHERE, math.Vec3.Y, false) }
 }
 
 priv fn Browse.covers(b: Browse, ray: bxr.input.Pose) -> bool {
     b.keys.p.hit(ray.pos, ray.forward()) is .Some(_) || b.bar.hit(ray.pos, ray.forward()) is .Some(_)
-        || meets(b.pose, math.Vec2.new(WIDE, HIGH), ray, 0.0) is .Some(_)
+        || b.hold.covers(ray) || meets(b.pose, math.Vec2.new(b.wide(), b.high()), ray, 0.0) is .Some(_)
 }
 
 /// One hand: what it is on, and what it does there.
@@ -307,11 +376,11 @@ priv fn Browse.serve(mut b: Browse, f: bxr.input.Frame, i: u64, dt: f32) {
     let t = b.hands[i]
     if b.loose is .Some(l) { if l.hand == .Some(i) && !l.placed { b.hands[i] = Touching {}; return } }
     if !h.live || !b.shown { b.hands[i] = Touching {}; return }
-    let held = holding(h)
+    let held = bxr.ui.holding(h)
     if t.busy { b.hands[i] = Touching { busy: held }; return }
-    let tip = fingertip(f, h, i)
+    let tip = bxr.ui.fingertip(f, h, i)
     let slack = if t.of == .Nothing { 0.0 } else { EDGE }
-    let size = math.Vec2.new(WIDE, HIGH)
+    let size = math.Vec2.new(b.wide(), b.high())
     let was = t.of
     let ray = Option<f32>.None
     t.poking = false
@@ -363,7 +432,7 @@ priv fn Browse.feed_panels(mut b: Browse, h: bxr.input.HandState, tip: Option<ma
         b.bar.feedback(mut b.world, it, i.to_u32())
         if it is .Click(id) {
             let what: u32 = if id == b.back { DO_BACK } else if id == b.forward { DO_FORWARD } else if id == b.reload { DO_RELOAD }
-                else if id == b.address { DO_ADDRESS } else if id == b.engine { DO_ENGINE } else { DO_CLOSE }
+                else if id == b.address { DO_ADDRESS } else { DO_ENGINE }
             b.act(CHOSE, one(what.to_f32()))
         }
     }
@@ -374,8 +443,8 @@ fn one(v: f32) -> [f32; 8] { [v, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
 priv fn Browse.on_the_page(mut b: Browse, h: bxr.input.HandState, i: u64, dt: f32) {
     let t = b.hands[i]
     let at = into(b.pose, t.at)
-    let x = std.f32.clamp((at.x / WIDE + 0.5) * PAGE_W, 0.0, PAGE_W)
-    let y = std.f32.clamp((0.5 - at.y / HIGH) * PAGE_H, 0.0, PAGE_H)
+    let x = std.f32.clamp((at.x / b.wide() + 0.5) * PAGE_W, 0.0, PAGE_W)
+    let y = std.f32.clamp((0.5 - at.y / b.high()) * PAGE_H, 0.0, PAGE_H)
     let dx = x - t.x
     let dy = y - t.y
     t.x = x
@@ -431,7 +500,7 @@ priv fn Browse.over_picture(b: Browse, x: f32, y: f32) -> bool {
 /// The picture at a place comes loose, into a hand or out by itself.
 priv fn Browse.pull(mut b: Browse, x: f32, y: f32, hand: Option<u64>, squeezed: bool) {
     let u = b.under ?? Part { x: x - 100.0, y: y - 100.0, w: 200.0, h: 200.0 }
-    let size = math.Vec2.new(u.w / PAGE_W * WIDE, u.h / PAGE_H * HIGH)
+    let size = math.Vec2.new(u.w / PAGE_W * b.wide(), u.h / PAGE_H * b.high())
     let k = LOOSE / std.f32.max(std.f32.max(size.x, size.y), 0.01)
     let pose = bxr.input.Pose { pos: b.on_page(u.x + u.w * 0.5, u.y + u.h * 0.5, 0.02), rot: b.pose.rot }
     b.loose = .Some(Loose {
@@ -465,7 +534,7 @@ priv fn Browse.carry(mut b: Browse, f: bxr.input.Frame, dt: f32) {
         drop = !h.live || !(if l.squeezed { h.grab.held } else { h.select.held })
     } else {
         // Out by itself: to the right of the page, on the near side of it.
-        to = b.pose.point(math.Vec3.new(WIDE * 0.5 + 0.32, -0.1, 0.35))
+        to = b.pose.point(math.Vec3.new(b.wide() * 0.5 + 0.32, -0.1, 0.35))
         drop = l.time > 0.7
     }
     l.pose.pos = l.pose.pos.lerp(to, k)
@@ -499,8 +568,8 @@ priv fn Browse.outline(mut b: Browse) {
     for e in b.frame { b.world.set_shown(e, on is .Some(_)) }
     let .Some(u) = on else { return }
     let thick: f32 = 0.006
-    let w = u.w / PAGE_W * WIDE
-    let h = u.h / PAGE_H * HIGH
+    let w = u.w / PAGE_W * b.wide()
+    let h = u.h / PAGE_H * b.high()
     let places = [
         (u.x + u.w * 0.5, u.y, w + thick, thick), (u.x + u.w * 0.5, u.y + u.h, w + thick, thick),
         (u.x, u.y + u.h * 0.5, thick, h), (u.x + u.w, u.y + u.h * 0.5, thick, h),
@@ -526,8 +595,8 @@ pub fn Browse.hear(mut b: Browse, v: std.json.Value) {
         if on && !b.keys.p.shown() { b.bring_keys() }
         b.keys.p.show(mut b.world, on && b.shown)
     }
-    if flag_of(v, "shown") is .Some(on) { if on != b.shown { b.show(on) } }
-    if flag_of(v, "bring") is .Some(_) { b.fresh = true }
+    if flag_of(v, "shown") is .Some(on) { if on != b.shown { b.show(on); b.fresh = on } }
+    if flag_of(v, "bring") is .Some(_) { b.hold.bring(b.head) }
     if flag_of(v, "arrived") is .Some(_) { b.put_away() }
     if v.get_view("under") is .Some(u) { b.under = part_of(u) }
     if v.get_view("loosen") is .Some(u) {

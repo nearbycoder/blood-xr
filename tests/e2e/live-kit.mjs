@@ -23,7 +23,7 @@ export function copyRepo() {
 /** Starts tools/live/mcp.mjs and speaks MCP to it. `era` picks the handshake. */
 export async function startAgent(dir, args = [], { era = '2026-07-28', port = 0, voice = false } = {}) {
   const child = spawn(process.execPath, [join(dir, 'tools/live/mcp.mjs'), '--port', String(port), ...args], {
-    env: { ...process.env, BXR_LIVE_HOME: join(dir, 'home'), BXR_LIVE_VOICE: voice ? '' : 'off' }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, BXR_LIVE_HOME: join(dir, 'home'), BXR_LIVE_VOICE: voice ? '' : 'off', BXR_LIVE_BROWSER: 'off' }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   let errors = '';
   child.stderr.on('data', (d) => { errors += d; });

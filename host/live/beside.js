@@ -12,6 +12,9 @@ const SLOT = abi.MAX_MATERIALS - ABOVE - MATERIALS;
 /** The renderer's meshes and textures from here are its own. The panel's meshes begin at 256. */
 const FIRST_MESH = 512;
 const FIRST_TEXTURE = 1000;
+/** The room's place is worked out from the head, so it trembles in its last digits while nobody moves.
+ * Changes smaller than this, in metres and in halves of a turn, wait until they add up. */
+const STILL = 2e-4, STILL_TURN = 5e-5;
 
 /** The renderer's name for a texture that the instance calls `id`. */
 export const textureOf = (id) => FIRST_TEXTURE + id;
@@ -28,9 +31,10 @@ export class Beside {
   shown = false;
 
   /**
-   * `me` is an `Experience`. `hooks.away(hand)` says whether something else has a hand already,
-   * `hooks.before(input)` may change its input, `hooks.after()` runs when it has made a frame, and
-   * `hooks.failed(error)` when it has stopped.
+   * `me` is an `Experience`. `hooks.before(rig, again)` runs before each of its frames, with where the
+   * room is. A frame that comes `again` is the same one after the experience moved the room, and is only
+   * made while `hooks.fixed()`, when something of it stands still in the world. `hooks.after()` runs when
+   * it is done, and `hooks.failed(error)` when it has stopped.
    */
   constructor(me, hooks) {
     this.#me = me;
@@ -54,23 +58,27 @@ export class Beside {
     const me = this.#me, h = abi.IN_HEAD;
     for (let i = 0; i < 7; i++) this.#room[i] = x.input[h + i];
     me.input.set(x.input);
-    me.input[abi.IN_WORDS - 1] = (this.#hooks.away(0) ? 1 : 0) | (this.#hooks.away(1) ? 2 : 0);
-    this.#hooks.before(me.input);
-    try {
-      me.frame();
-    } catch (error) {
-      this.busy = this.shown = false;
-      this.#hooks.failed(error);
-      return inner();
-    }
+    if (!this.#run(false)) return inner();
     this.#taken = me.out[28];
     this.shown = true;
     this.#hide(x.input);
     try { inner(); } finally { this.#unhide(x.input); }
-    this.#readRig(x.input);
+    if (this.#readRig(x.input) && this.#hooks.fixed() && !this.#run(true)) return;
     this.own.draws = x.out[abi.OUT_DRAWS];
     this.#append(x);
     this.#hooks.after();
+  }
+
+  #run(again) {
+    try {
+      this.#hooks.before(this.rig, again);
+      this.#me.frame();
+      return true;
+    } catch (error) {
+      this.busy = this.shown = false;
+      this.#hooks.failed(error);
+      return false;
+    }
   }
 
   /** To the experience, a hand on it is a hand put away: it lets go, and presses nothing. */
@@ -91,19 +99,22 @@ export class Beside {
     }
   }
 
-  /** From where the experience put the head. The turn is about y alone. */
+  /** From where the experience put the head. The turn is about y alone. Says whether it changed. */
   #readRig(world) {
     const h = abi.IN_HEAD, room = this.#room, r = this.rig;
     const ax = world[h + 3], ay = world[h + 4], az = world[h + 5], aw = world[h + 6];
     const bx = room[3], by = room[4], bz = room[5], bw = room[6];
     let half = ay * bw - aw * by + ax * bz - az * bx, w = aw * bw + ax * bx + ay * by + az * bz;
     const n = Math.hypot(half, w) || 1;
+    // The same turn has two signs.
+    if (w < 0) { half = -half; w = -w; }
     half /= n; w /= n;
-    r.half = half; r.w = w;
-    r.sin = 2 * half * w; r.cos = 1 - 2 * half * half;
-    r.x = world[h] - (r.cos * room[0] + r.sin * room[2]);
-    r.y = world[h + 1] - room[1];
-    r.z = world[h + 2] - (-r.sin * room[0] + r.cos * room[2]);
+    const sin = 2 * half * w, cos = 1 - 2 * half * half;
+    const x = world[h] - (cos * room[0] + sin * room[2]), y = world[h + 1] - room[1], z = world[h + 2] - (-sin * room[0] + cos * room[2]);
+    if (Math.abs(x - r.x) < STILL && Math.abs(y - r.y) < STILL && Math.abs(z - r.z) < STILL && Math.abs(half - r.half) < STILL_TURN) return false;
+    r.half = half; r.w = w; r.sin = sin; r.cos = cos;
+    r.x = x; r.y = y; r.z = z;
+    return true;
   }
 
   /** A pose of the room, `[x, y, z, qx, qy, qz, qw]`, in the world. */

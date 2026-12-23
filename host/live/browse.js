@@ -12,6 +12,7 @@ const STRIDE = 9;
 const MOVED = 1, PRESSED = 2, SCROLLED = 3, KEYED = 4, CHOSE = 5, PULLED = 6, PLACED = 7;
 const BACK = 1, FORWARD = 2, RELOAD = 3, ADDRESS = 4, ENGINE = 5, CLOSE = 6;
 const TEX_PAGE = 2, TEX_PICTURE = 3;
+const TAKEN = 28, PINNED = 16;
 const PAGE_W = 1024;
 const HELP = 'Point at a picture. Pull it out, or hold still on it.';
 const NAMED = { Backspace: 8, Enter: 13, Escape: 27 };
@@ -53,6 +54,8 @@ export class Browse extends EventTarget {
   get instance() { return this.#beside?.instance; }
   get page() { return this.#page; }
   get under() { return this.#under; }
+  /** Whether it stays at a place in the world, instead of following. */
+  get pinned() { return ((this.#beside?.instance.out[TAKEN] ?? 0) & PINNED) !== 0; }
   /** Nothing hangs between the page and the world. */
   get idle() { return this.#pulls.length === 0; }
   get keysShown() { return this.#sent.keys === 'true'; }
@@ -110,8 +113,11 @@ export class Browse extends EventTarget {
       this.#sent = {};
       const { companion } = this.#live;
       this.#beside = new Beside(me, {
-        away: (hand) => companion?.panel?.caught(hand) ?? false,
-        before: () => {},
+        before: (rig, again) => {
+          const panel = companion?.panel;
+          me.e.bxr_browse_where(me.h, (panel?.caught(0) ? 1 : 0) | (panel?.caught(1) ? 2 : 0), again ? 1 : 0, rig.x, rig.y, rig.z, 2 * Math.atan2(rig.half, rig.w));
+        },
+        fixed: () => (me.out[TAKEN] & PINNED) !== 0,
         after: () => this.#take(),
         failed: (error) => { console.error('The browser stopped:', error); this.#beside = null; this.open = false; this.close(); },
       });
