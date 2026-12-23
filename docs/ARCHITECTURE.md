@@ -118,24 +118,47 @@ WebGL2 is the default because it can draw both eyes in one pass. WebGPU has no m
 yet, so it is an opt-in until it has been measured on a headset. A canvas can't change API: if the
 browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
 
+A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as bright as its colour,
+because `param` starts at 0. `TEXT` and `GRID` always blend and never write depth.
+
 `IN_VIEWS` projections map depth to -1..1, because culling reads them. A WebGPU session reports
 0..1, so the session code converts.
 
 ## Host modules
 
+`host/run.js` puts these together, and is all a page needs:
+
+```js
+const app = await run(canvas, wasmUrl, { renderer, font, controls, onError, onLeave, onNavigate });
+app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; rejects with a SessionError
+app.leave()
+app.open(wasmUrl)                               // swap the experience, keeping any headset session
+app.dispose()
+app.x, app.xr, app.session, app.renderer, app.audio, app.controls, app.frames, app.error
+```
+
+An experience off screen stops costing anything. Page paths are relative, never `/host/…`, because
+the site is served from a subfolder.
+
 ```js
 // host/xr/session.js
-await openSession({ mode, wants, renderer })    // { session, space, features, end() }
-await supportedModes()                          // { vr, ar }
+await openSession({ mode, wants, renderer, targetHz, features, onVisibility, onEnd })
+await supportedModes()                          // { vr, ar }, never rejects
 // host/xr/input.js
-createXRInput(session, space)                   // { write(frame, pose, input), pulse(hand, strength, ms) }
+createXRInput(session, space, xr)               // { write(frame, pose, input), pulse(hand, strength, ms) }
+// host/xr/adapt.js
+createQuality(xr, renderer)                     // { update(now, pose) }: trades sharpness for frame rate
 // host/flat/controls.js
-createFlatControls(canvas)                      // { write(input, width, height, dt), dispose() }
-// host/audio/audio.js
-createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, arrayBuffer) }
+createFlatControls(canvas, options)             // { write(input, width, height, dt), distance, dispose() }
+// host/audio/audio.js, host/audio/music.js
+createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, bytes) }
+createTrack({ audio, bpm, seed })               // { start(), stop(), position() }
 // host/assets/index.js
 createLoader({ renderer, experience, audio })   // { handle(url, kind, id), dispose() }
 ```
+
+A frame without a viewer pose must skip `bxr_frame` too. It moves `IN_HEAD` and `IN_VIEWS` from the
+room into the world in place, and running it twice on the same poses would move them twice.
 
 ## Roadmap
 
