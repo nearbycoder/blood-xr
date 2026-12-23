@@ -288,7 +288,7 @@ longer than that. So in a session there is always a frame, and the page's thread
   time, and after 12 s the menu comes up by itself. No time has passed in the old world.
 - **The live server.** It sends code packed with Brotli and an `ETag`, so what a headset has already isn't sent
   again. After it starts, and 6 s after the last save, it builds every world that has changed, one at a time and
-  at the lowest priority, so that few have to be waited for.
+  at low priority, so that few have to be waited for.
 
 ## The menu
 
