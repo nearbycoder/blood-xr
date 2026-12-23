@@ -1,0 +1,199 @@
+/// Light, weather and lettering share one pool. Edits reuse the entities by index.
+namespace bxr.live
+
+//+agent
+struct Scene {
+    entry: math.Vec3
+    water: f32
+    room: bxr.Room
+    lamps: Vec<bxr.Fixture> = []
+    fog: math.Vec3
+    far: f32
+    exposure: f32
+    fields: Vec<Field> = []
+}
+
+struct Field {
+    kind: str
+    at: math.Vec3
+    size: math.Vec3
+    color: math.Vec3
+    turn: math.Quat
+    count: u64
+    text: str
+    speed: f32
+    first: u64 = 0
+}
+
+struct Effects {
+    source: str = ""
+    keys: Vec<bxr.Entity> = []
+    mesh: Vec<bxr.MeshId> = []
+    mat: Vec<bxr.MaterialId> = []
+    fields: Vec<Field> = []
+    clock: f32 = 0.0
+    entry: math.Vec3 = math.Vec3.ZERO
+    first: bool = false
+    outside: bxr.input.Rig = bxr.input.Rig {}
+    water: f32 = -500.0
+    eye: math.Vec3 = math.Vec3 { x:0.0,y:1.6,z:0.0 }
+}
+
+fn point_or(v: std.json.Value,key: str,base: math.Vec3) -> math.Vec3 fails { Fault } {
+    if v.get_view(key) is .Some(a) { return vec3_or_one(a,key)? }
+    base
+}
+fn amount_or(v: std.json.Value,key: str,base: f32) -> f32 fails { Fault } {
+    if v.get_view(key) is .Some(a) { return number(a,key)? }
+    base
+}
+
+fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
+    if !v.is_object() { fail Fault { text:"A plan is an object" } }
+    let h=point_or(v,"size",math.Vec3.new(12.0,6.0,18.0))?.scale(0.5).clamp(math.Vec3.splat(0.1),math.Vec3.splat(100.0))
+    let c=point_or(v,"center",math.Vec3.new(0.0,h.y,-h.z*0.55))?
+    let s=Scene { water:amount_or(v,"waterline",-500.0)?,entry:point_or(v,"entry",math.Vec3.ZERO)?,room:bxr.Room { center:c,half:h },fog:point_or(v,"fog",math.Vec3.new(0.009,0.021,0.034))?,
+        far:std.f32.clamp(amount_or(v,"far",h.z*2.7)?,2.0,500.0),exposure:std.f32.clamp(amount_or(v,"exposure",0.85)?,0.04,10.0) }
+    if v.get_view("lamps") is .Some(list) {
+        if !list.is_array() || list.len()>64 { fail Fault { text:"Use up to 64 lamps per room" } }
+        for i in 0..list.len() {
+            let .Some(a)=list.at_view(i) else { continue }
+            s.lamps.push(bxr.Fixture { at:point_or(a,"at",c)?,light:point_or(a,"light",math.Vec3.splat(3.0))?.clamp(math.Vec3.ZERO,math.Vec3.splat(100.0)),
+                radius:std.f32.clamp(amount_or(a,"radius",0.34)?,0.01,9.0),reach:std.f32.clamp(amount_or(a,"reach",6.0)?,0.1,100.0) })
+        }
+    }
+    let total:u64=0
+    if v.get_view("fields") is .Some(list) {
+        if !list.is_array() || list.len()>160 { fail Fault { text:"Use up to 160 effects" } }
+        for i in 0..list.len() {
+            let .Some(a)=list.at_view(i) else { continue }
+            let kind=match a.get_view("kind") { .Some(k)=>words(k,"kind")?,.None=>"" }
+            if !listed(["rain","fire","sparks","spray","smoke","glow","shaft","label"],kind) { fail Fault { text:"Unknown effect: $kind" } }
+            let text=match a.get_view("text") { .Some(t)=>words(t,"text")?,.None=>"" }
+            let count=if kind=="label" { text.len() } else { std.f32.clamp(amount_or(a,"count",1.0)?,1.0,600.0).to_u64() }
+            let rotation_q=match a.get_view("turn") { .Some(q)=>rotation(q,"turn")?,.None=>math.Quat.IDENTITY }
+            s.fields.push(Field { kind,at:point_or(a,"at",c)?,size:point_or(a,"size",math.Vec3.ONE)?.abs().min(math.Vec3.splat(200.0)),
+                color:point_or(a,"color",math.Vec3.ONE)?.clamp(math.Vec3.ZERO,math.Vec3.splat(25.0)),turn:rotation_q,count,text,
+                speed:std.f32.clamp(amount_or(a,"speed",1.0)?,0.0,20.0),first:total })
+            total+=count
+        }
+    }
+    if total>1024 { fail Fault { text:"Use up to 1024 drops, sparks, lights and letters together" } }
+    s
+}
+
+fn Effects.init(mut fx: Effects,mut w: bxr.World) {
+    if fx.mesh.len()>0 { return }
+    fx.mesh.push(w.mesh(bxr.geo.quad(1.0,1.0)))
+    fx.mesh.push(w.mesh(bxr.geo.icosphere(1.0,1)))
+    fx.mesh.push(w.mesh(bxr.geo.cuboid(math.Vec3.ONE)))
+    fx.mat.push(w.material(bxr.Material { shade:bxr.abi.SHADE_TEXT,color:math.Vec3.splat(5.0) }))
+    fx.mat.push(w.material(bxr.Material { shade:bxr.abi.SHADE_GLOW,emissive:math.Vec3.ONE,params:math.Vec4.new(0.001,1.0,6.0,0.0),flags:10 }))
+    fx.mat.push(w.material(bxr.Material { shade:bxr.abi.SHADE_BEAM,color:math.Vec3.splat(0.055),params:math.Vec4.new(0.05,0.65,0.57,0.15),flags:14 }))
+    fx.mat.push(w.material(bxr.Material { shade:0,color:math.Vec3.splat(6.0),flags:10 }))
+    fx.mat.push(w.material(bxr.Material { shade:0,color:math.Vec3.ONE,opacity:0.49,flags:bxr.abi.MATF_BLEND|bxr.abi.MATF_NO_DEPTH_WRITE }))
+}
+
+fn Effects.set(mut fx: Effects,mut w: bxr.World,mut stage: bxr.workshop.Stage,text: str) {
+    for e in fx.keys { w.set_shown(e,false) }
+    fx.fields.clear()
+    let start=fx.source.is_empty()
+    if start { fx.outside=w.rig }
+    fx.source=text.clone()
+    if text.is_empty() { w.rig=fx.outside; fx.first=false; return }
+    let s=read_scene(read_source(text)) catch { Fault { .. } => { return } }
+    fx.first=start || s.entry!=fx.entry
+    fx.entry=s.entry
+    fx.water=s.water
+    stage.light(mut w,s.room,s.lamps,s.fog,s.far,s.exposure)
+    fx.init(mut w)
+    fx.fields=move s.fields
+    for a in fx.fields {
+        let k = match a.kind { "label"=>0u64, "glow" | "smoke"=>1u64, "shaft"=>2u64, "rain" | "spray"=>4u64, _=>3u64 }
+        let shape=if k==0 || k==2 { 0u64 } else if k==1 { 1u64 } else { 2u64 }
+        let bytes: [u8]=a.text
+        for i in 0..a.count {
+            if fx.keys.len()<=a.first+i { fx.keys.push(w.spawn(fx.mesh[shape],fx.mat[k],a.at)) }
+            let e=fx.keys[a.first+i]
+            w.set_look(e,fx.mesh[shape],fx.mat[k])
+            w.set_shown(e,true)
+            w.set_pos(e,a.at)
+            w.set_rot(e,a.turn)
+            w.set_scale(e,a.size)
+            let t=a.color.scale(1.0/std.f32.max(1.0,std.f32.max(a.color.x,std.f32.max(a.color.y,a.color.z))))
+            w.set_color(e,bxr.rgba(t.x,t.y,t.z,1.0))
+            if k==0 {
+                if bytes[i]<33 || bytes[i]>126 { w.set_shown(e,false); continue }
+                w.set_param(e,bytes[i].to_f32()-33.0)
+                w.set_pos(e,a.at.add(a.turn.mul_vec3(math.Vec3.X.scale((i.to_f32()-(a.count.to_f32()-1.0)*0.5)*a.size.x*0.54))))
+            }
+        }
+    }
+}
+
+fn Effects.tick(mut fx: Effects,mut w: bxr.World,dt: f32) {
+    fx.clock+=dt
+    for a in fx.fields {
+        if a.kind=="label" || a.kind=="shaft" || a.kind=="glow" { continue }
+        for i in 0..a.count {
+            let e=fx.keys[a.first+i]
+            let n=(i+1).to_f32()
+            let x=std.f32.fract(0.618034*n)-0.5
+            let z=std.f32.fract(0.754878*n)-0.5
+            let t=std.f32.fract(fx.clock*a.speed*(0.87+0.23*std.f32.fract(0.358*n))+0.5317*n)
+            let p=math.Vec3.new(x,0.5-t,z)
+            let size=math.Vec3.new(0.005,0.047+0.127*(x+0.5),0.005)
+            if a.kind=="spray" || a.kind=="sparks" {
+                p=math.Vec3.new(x*t,0.34*t-t*t,z*t)
+                size=math.Vec3.new(0.014,0.036,0.014).scale(1.0-t*0.7)
+            } else if a.kind=="fire" || a.kind=="smoke" {
+                p=math.Vec3.new(x*(1.0-t),t,z*(1.0-t))
+                size=if a.kind=="smoke" { a.size.scale(0.12+0.21*t) } else { math.Vec3.new(0.07,0.24,0.07).scale(1.0-t) }
+            }
+            if a.kind=="smoke" {
+                let fade=0.095*(1.0-t)
+                w.set_color(e,bxr.rgba(a.color.x*fade,a.color.y*fade,a.color.z*fade,1.0))
+            }
+            w.set_scale(e,size)
+            w.set_pos(e,a.at.add(a.turn.mul_vec3(p.mul(a.size))))
+        }
+    }
+}
+// Send the larger pieces of real models to the worker when the last mesh goes up.
+// The probe sees boxes of the materials, including their light, between the eye and each wall.
+fn Live.mirror(l: Live,mut w: bxr.World) {
+    if w.reflection==0 { return }
+    let boxes=""
+    let count:u64=0
+    let room=w.env.rooms[0]
+    for m in l.models {
+        if !w.alive(m.standing.root) || !w.shown(m.standing.root) || w.name(m.standing.root)=="architecture" { continue }
+        for item in m.standing.made {
+            if count>=24 || item.entities.len()==0 { break }
+            let e=item.entities[0]
+            if !w.alive(e) || !w.shown(e) { continue }
+            let (lo,hi)=w.mesh_bounds(item.mesh)
+            let scale=w.world_scale(e)
+            let q=w.world_rot(e)
+            let p=w.world_pos(e).add(q.mul_vec3(lo.add(hi).scale(0.5).mul(scale))).sub(room.center)
+            let half=hi.sub(lo).mul(scale.abs()).scale(0.5)
+            if half.length()<0.14 || half.length()>room.half.length()*0.7 { continue }
+            let h=q.mul_vec3(math.Vec3.X.scale(half.x)).abs().add(q.mul_vec3(math.Vec3.Y.scale(half.y)).abs()).add(q.mul_vec3(math.Vec3.Z.scale(half.z)).abs())
+            if p.abs().sub(h).max(math.Vec3.ZERO).length()<0.12 { continue }
+            let material=w.material_at(w.material_of(e))
+            let c=material.color.scale(0.28)
+            if material.shade==bxr.abi.SHADE_LIT { c=c.add(material.emissive) }
+            if material.opacity<0.35 { continue }
+            let data=std.json.Writer.new()
+            data.begin_array()
+            for n in [p.x,p.y,p.z,h.x,h.y,h.z,c.x,c.y,c.z] { put_number(mut data,n) }
+            data.end_array()
+            let row=data.finish()
+            boxes.push(if count==0 { "~" } else { "," })
+            boxes.push(row[1..row.len()-1])
+            count+=1
+        }
+    }
+    if count>0 { w.replace_texture(w.reflection,bxr.model.room_url(room,w.fixtures,boxes)) }
+}
+//-agent

@@ -55,7 +55,7 @@ export class Host extends EventEmitter {
     this.#tools = createTools(bridge, {
       ask: (request) => this.#ask(request), say: (text) => this.#aside(text), use: (settings) => this.#settings(settings), wrote: (...file) => this.#context.wrote(...file),
       before: () => this.#growing.settle(),
-      web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to) },
+      web: { get read() { return host.#fromWeb; }, saw: () => this.#sawWeb(), goes: (to) => this.#goes(to), chooser: () => this.#agent?.chooser?.() ?? null },
       watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
     });
     this.#ways = createHash('sha256').update(HOSTED_INSTRUCTIONS).update(JSON.stringify(this.#tools.definitions)).digest('hex').slice(0, 12);
@@ -375,6 +375,7 @@ export class Host extends EventEmitter {
       app, exe: this.#exe, cwd: this.#bridge.root, door: this.#door, instructions: HOSTED_INSTRUCTIONS, tools: names, ...wanted, kept, ask, progress: (p) => this.#progress(p),
       step: (key, tool, input) => this.#step(key, tool, input), stepped: (key, result) => this.#stepped(key, result), using: (u) => this.#uses(u),
       writing: ({ tool, id, more, ended }) => { if (tool) this.#growing.begin(tool, id); else if (more) this.#growing.more(more); else if (ended) this.#growing.ended(ended); },
+      coming: (name, json) => { if (name === 'browser_find') this.#bridge.browse?.expect?.(wordsOf(json), () => this.#agent?.chooser?.() ?? null); },
     });
     const before = this.#session(app.id);
     this.#lost ||= !before && !!this.#sessions()[app.id]?.[this.#bridge.root];
@@ -612,4 +613,10 @@ function besides(more, text) {
   if (Object.keys(rest).join() === 'input' && typeof rest.input === 'object') rest = rest.input;
   // A text of several lines stays quoted, or it could pass for the lines after it.
   return Object.entries(rest).map(([k, v]) => `${k}: ${typeof v === 'string' && !/[\n\r]/.test(v) ? v : JSON.stringify(v, null, 2)}`).join('\n');
+}
+
+/** What a call to look for something that is still being written will look for, once that much of it is there. */
+export function wordsOf(json) {
+  const m = /(?:^\s*\{|,)\s*"find"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(json);
+  try { return m ? JSON.parse(m[1]) : ''; } catch { return ''; }
 }
