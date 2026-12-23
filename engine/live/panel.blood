@@ -1,13 +1,15 @@
-/// The companion: a panel inside the world for talking to an agent, and the small one at the wrist
-/// that leads to it.
+/// The companion: a panel inside the world for talking to an agent, and the small things that stand in
+/// for it. It follows the person, or is pinned to a place in the world, or is folded away to something
+/// small; `bxr.ui.Holder` is what moves and pins it. Whoever talks without opening it gets a caption,
+/// and an open palm shows a small panel at the wrist.
 ///
 /// It has a world of its own, and the host runs it in a second instance of the module. So an agent
 /// never finds it among the experience's things, snapshots and undo never touch it, a rebuild
 /// doesn't blink it, and it still answers when the experience has trapped. The host draws both
 /// worlds in one pass; see `host/live/panel.js`.
 ///
-/// Everything here is in the room's space, not the world's. The panel rides along when the player
-/// moves through the world.
+/// Everything here is in the room's space, not the world's, so it rides along when the player moves
+/// through the world. What is pinned stands in the world instead: the host says where the room is.
 namespace bxr.live.panel
 
 /// What [`frame`] returns: who the panel has taken from the experience this frame, what it shows,
@@ -22,6 +24,13 @@ pub const TALKING: u32 = 32
 pub const OPEN: u32 = 64
 /// The small panel at the wrist is out.
 pub const WORN: u32 = 128
+/// The large panel is pinned, or what it folded away to is.
+pub const PINNED: u32 = 1 << 24
+/// It is folded away. `OPEN` is off then.
+pub const FOLDED: u32 = 1 << 25
+/// Whichever of the two there is can be seen from here.
+pub const SEEN: u32 = 1 << 26
+pub const CAPTION: u32 = 1 << 27
 /// The action is in bits 8 to 15 and its number in bits 16 to 23.
 pub const ACTION_SHIFT: u32 = 8
 pub const ARG_SHIFT: u32 = 16
@@ -37,42 +46,94 @@ const CLOSED: u32 = 8
 const SWITCH: u32 = 9
 const COMMANDS: u32 = 10
 
-/// Where the host puts the marker, in words of the input buffer that the contract leaves free: on or
-/// off, a middle, half sizes and a rotation.
-pub const MARKER: u64 = 984
-/// 1 opens or closes the panel, for a button the host watches.
-pub const TOGGLE: u64 = 995
+const MODEL: u32 = 11
+const VOICE: u32 = 12
+
+/// The panel's own words, after the contract's. First the marker: on or off, a middle, half sizes and a
+/// rotation.
+pub const MARKER: u64 = bxr.abi.IN_WORDS
+/// 1 opens or folds the panel, for a button the host watches.
+pub const TOGGLE: u64 = MARKER + 11
+/// Where the room is in the world: x, y, z and a turn.
+pub const RIG: u64 = MARKER + 12
+/// 1 when only the rig has changed since the last call. See [`frame`].
+pub const AGAIN: u64 = MARKER + 16
+pub const IN_ALL: u64 = MARKER + 17
+/// Where the panel is, for the host to keep until the next visit, after the contract's output: a number
+/// that changes when it is worth keeping, and then what `tell({ place })` takes.
+pub const PLACE: u64 = bxr.abi.OUT_WORDS
+pub const PLACE_WORDS: u64 = 14
+pub const OUT_ALL: u64 = PLACE + 1 + PLACE_WORDS
 /// Materials it adds to the host's table.
 pub const MATERIALS: u64 = 6
 
 /// In front of the person, a little to the left, so that what they talk about isn't behind it.
-const AHEAD: bxr.ui.Follow = bxr.ui.Follow { distance: 0.6, drop: 0.17, slack: 0.45, rate: 3.0 }
-const ASIDE: f32 = 0.25
+const AHEAD: bxr.ui.Follow = bxr.ui.Follow { distance: 0.8, drop: 0.16, aside: 0.25, slack: 0.85, loose: 0.45, rate: 3.0, patience: 0.6 }
+/// From the bar up to the point the panel turns around. About half of its height.
+const RISE: f32 = 0.225
 /// Seconds the wrist panel waits before going when the palm turns away.
 const LINGER: f32 = 0.5
 /// Seconds before an approval can be given, so that a press meant for something else can't give it.
 const CONSIDER: f32 = 0.8
+/// Frames after an arrival before the panel takes its place. The first ones may not know the head.
+const SETTLE: u32 = 5
+/// A pin farther off than this belongs to another place.
+const LOST: f32 = 10.0
 
 @derive(Copy, Eq)
 enum Screen { Closed, Talk, List, Ask }
+
+/// Someone has come into a world, with where the panel was on the last visit.
+@derive(Copy)
+struct Arrival {
+    kept: Option<Kept>
+    /// From another world in the same visit, rather than putting the headset on.
+    travel: bool
+    wait: u32
+}
+
+@derive(Copy)
+struct Kept {
+    place: bxr.ui.Place
+    /// 0 closed, 1 open, 2 folded away.
+    shown: u32
+    /// How high the head was.
+    eye: f32
+}
 
 struct Companion {
     world: bxr.World
     kit: bxr.ui.Kit
     tracker: bxr.input.Tracker
+    /// Moves the large panel, whichever screen it shows.
+    hold: bxr.ui.Holder
     talk: Talk
     wrist: Wrist
     ask: Ask
     /// None or one. Made afresh for each list, so its buttons fit what they say.
     list: Vec<List>
+    pill: Pill
+    caption: Caption
     screen: Screen
+    /// The pill is there instead of the screen.
+    folded: bool
+    /// Whichever of the two there is can be seen from here.
+    seen: bool
+    /// An answer came that nobody has looked at.
+    unread: bool
+    arrival: Option<Arrival>
+    /// Counts changes to where the panel is.
+    rev: u32
     pens: Pens
     reach: [Reach; 2]
     pointers: [bool; 2]
-    /// The hand holding a talk button, and whether by a finger.
+    /// The hand holding a talk button, and on which panel.
     holder: Option<u64>
+    spoken: Surface
     /// What the conversation is doing: idle, listening, thinking or answering.
     phase: u32
+    /// The pill's words while nothing goes on.
+    ready: str
     time: f32
     /// Seconds the wrist panel still has to show news.
     notice: f32
@@ -91,15 +152,21 @@ fn Companion.new() -> Companion {
     let w = bxr.World.new()
     // The host divides the materials by the experience's own exposure.
     w.env.exposure = 1.0
-    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let kit = bxr.ui.Kit.new(mut w, theme())
     let pens = Pens.new(mut w)
     let talk = Talk.new(mut w, kit)
     let wrist = Wrist.new(mut w, kit)
     let ask = Ask.new(mut w, kit)
+    let pill = Pill.new(mut w, kit)
+    let caption = Caption.new(mut w, kit)
+    let hold = bxr.ui.Holder.new(mut w, kit, bxr.ui.HolderStyle {
+        width: WIDE, rise: RISE, fold: true, close: true, space: .Room, follow: AHEAD
+    })
     Companion {
-        world: w, kit, tracker: bxr.input.Tracker.new(), talk, wrist, ask, list: [], screen: .Closed, pens
-        reach: [Reach {}; 2], pointers: [false; 2], holder: .None, phase: 0, time: 0.0, notice: 0.0
-        linger: 0.0, wearer: 0, asked: false, waited: 0.0, blend: 0, drawn: false, action: 0, arg: 0
+        world: w, kit, tracker: bxr.input.Tracker.new(), hold, talk, wrist, ask, list: [], pill, caption, screen: .Closed
+        folded: false, seen: false, unread: false, arrival: .None, rev: 0, pens, reach: [Reach {}; 2], pointers: [false; 2]
+        holder: .None, spoken: .Nothing, phase: 0, ready: "Ready", time: 0.0, notice: 0.0, linger: 0.0, wearer: 0
+        asked: false, waited: 0.0, blend: 0, drawn: false, action: 0, arg: 0
     }
 }
 
@@ -137,21 +204,34 @@ pub fn mesh(h: u64, id: u32, mut info: [u32], mut verts: [f32], mut indices: [u3
     std.hot.box_restore<Companion>(move lease, move c)
 }
 
-/// One frame, from the host's input buffer as it is before the experience moves it into the world.
+/// One frame, from the host's input buffer as it is before the experience moves it into the world, with
+/// the rig as it was in the last frame. If the experience then moves its rig, the host calls again with
+/// `AGAIN` and the new rig before anything is drawn, or what is pinned would lag a frame behind the world
+/// and seem to shake. That call reads no hands and does nothing twice.
 pub fn frame(h: u64, input: [f32], mut out: [u32], mut inst: [f32], mut draws: [u32], mut events: [u32], mut env: [f32]) -> u32 {
     let (lease, c) = open(h)
     let f = bxr.input.Frame.decode(input)
+    let rig = bxr.input.Rig { pos: math.Vec3.new(input[RIG], input[RIG + 1], input[RIG + 2]), yaw: input[RIG + 3] }
+    if input[AGAIN] > 0.0 {
+        c.hold.ride(rig)
+        c.settle_down(f)
+        c.world.finish(f, mut out, mut inst, mut draws, mut events, mut env)
+        std.hot.box_restore<Companion>(move lease, move c)
+        return DRAWN
+    }
     let marker: [f32; 11] = [0.0; 11]
     for i in 0..11u64 { marker[i] = input[MARKER + i] }
     c.world.begin()
+    c.hold.ride(rig)
     let flags = c.step(f, marker, input[TOGGLE] > 0.0)
     // One frame more after the last thing goes, for the sound of its going.
-    let on = c.screen != .Closed || c.wrist.p.shown() || marker[0] > 0.0
+    let on = c.screen != .Closed || c.wrist.p.shown() || c.caption.shown() || marker[0] > 0.0
     if on || c.drawn {
         c.world.finish(f, mut out, mut inst, mut draws, mut events, mut env)
         flags = flags | DRAWN
     }
     c.drawn = on
+    c.write_place(f, mut out)
     std.hot.box_restore<Companion>(move lease, move c)
     flags
 }
@@ -170,25 +250,33 @@ pub fn tell(h: u64, message: [u8]) {
 fn Companion.step(mut c: Companion, f: bxr.input.Frame, marker: [f32; 11], toggle: bool) -> u32 {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     c.time += dt
-    c.action = 0
+    c.act(0, 0)
     c.tracker.update(f)
     if f.blend != c.blend {
         c.blend = f.blend
         c.talk.recolour(mut c.world, c.kit.theme_for(c.blend))
         c.ask.recolour(mut c.world, c.kit.theme_for(c.blend))
     }
-    if toggle { if c.screen == .Closed { c.open_up(f.head) } else { c.shut() } }
+    c.arrive(f)
+    c.look(f.head)
+    if toggle { c.tap(f.head) }
     c.wear(f, dt)
-    c.stand(f, dt)
+    c.stand(f)
+    c.tuck(f, dt)
     for i in 0..2u64 { c.serve(f, i) }
-    c.hold(f)
+    c.keep_talking(f)
     let flags = c.catch_pointers(f)
     for i in 0..2u64 { if c.reach[i].caught { flags = flags | HAND << i.to_u32() } }
+    c.caption.step(mut c.world, f.head, !(c.large() && c.seen), c.on(.Caption), dt, c.blend)
     c.refresh(dt)
     c.pens.mark(mut c.world, f.head, marker, dt)
     if c.holder is .Some(_) { flags = flags | TALKING }
-    if c.screen != .Closed { flags = flags | OPEN }
+    if c.large() { flags = flags | OPEN }
     if c.wrist.p.shown() { flags = flags | WORN }
+    if c.hold.pinned() { flags = flags | PINNED }
+    if c.screen != .Closed && c.folded { flags = flags | FOLDED }
+    if c.seen { flags = flags | SEEN }
+    if c.caption.shown() { flags = flags | CAPTION }
     flags | c.action << ACTION_SHIFT | c.arg << ARG_SHIFT
 }
 
@@ -197,25 +285,48 @@ fn Companion.act(mut c: Companion, action: u32, arg: u32) {
     c.arg = arg
 }
 
-fn Companion.go(mut c: Companion, screen: Screen) {
-    if c.screen == screen { return }
+/// The large panel is there, in view or not.
+fn Companion.large(c: Companion) -> bool { c.screen != .Closed && !c.folded }
+fn Companion.on(c: Companion, s: Surface) -> bool { c.reach[0].caught && c.reach[0].of == s || c.reach[1].caught && c.reach[1].of == s }
+
+/// Shows one screen, or what it folds away to, and hides the rest.
+fn Companion.go(mut c: Companion, screen: Screen, folded: bool = false) {
+    if c.screen == screen && c.folded == folded { return }
+    let was = c.large()
     c.screen = screen
-    c.holder = .None
-    c.talk.show(mut c.world, screen == .Talk)
-    c.ask.show(mut c.world, screen == .Ask)
-    for l in mut c.list { l.p.show(mut c.world, screen == .List) }
-    if screen != .Closed { c.wrist.p.show(mut c.world, false) }
+    c.folded = folded
+    let on = c.large()
+    if was != on || c.spoken == .Main { c.holder = .None }
+    c.hold.show(mut c.world, on)
+    c.talk.show(mut c.world, on && screen == .Talk)
+    c.ask.show(mut c.world, on && screen == .Ask)
+    for l in mut c.list { l.p.show(mut c.world, on && screen == .List) }
+    if screen == .Closed || !folded { c.pill.p.show(mut c.world, false) }
+    if on { c.unread = false }
     c.waited = 0.0
+    c.rev += 1
+    c.label()
 }
 
-/// Opens in front of the person, wherever they have turned to.
+/// Opens it: where it is pinned if that is in view, and otherwise in front of the person, wherever they
+/// have turned to.
 fn Companion.open_up(mut c: Companion, head: bxr.input.Pose) {
-    let yaw = bxr.input.heading(head) + ASIDE
-    let turn = std.f32.sin_cos(yaw)
-    let pos = head.pos.add(math.Vec3.new(-turn.0 * AHEAD.distance, -AHEAD.drop, -turn.1 * AHEAD.distance))
-    c.put(bxr.input.Pose { pos, rot: bxr.ui.facing(pos, head.pos) })
-    c.go(if c.asked { .Ask } else { .Talk })
-    c.act(OPENED, 0)
+    let closed = c.screen == .Closed
+    if !c.hold.pinned() || !c.hold.in_view(head) { c.fetch(head) }
+    c.go(if closed { if c.asked { .Ask } else { .Talk } } else { c.screen })
+    c.seen = true
+    if closed { c.act(OPENED, 0) }
+}
+
+fn Companion.fetch(mut c: Companion, head: bxr.input.Pose) {
+    c.hold.bring(head)
+    c.seen = true
+    c.rev += 1
+}
+
+fn Companion.fold(mut c: Companion) {
+    let screen = c.screen
+    c.go(screen, true)
 }
 
 fn Companion.shut(mut c: Companion) {
@@ -225,38 +336,104 @@ fn Companion.shut(mut c: Companion) {
     c.act(CLOSED, 0)
 }
 
-/// Every screen stands in the same place.
-fn Companion.put(mut c: Companion, pose: bxr.input.Pose) {
-    c.talk.p.place(pose)
-    c.ask.p.place(pose)
-    for l in mut c.list { l.p.place(pose) }
+/// The one button that does it all: opens the panel, folds it away, and brings it when it is elsewhere.
+fn Companion.tap(mut c: Companion, head: bxr.input.Pose) {
+    if c.large() && c.seen { c.fold() } else { c.open_up(head) }
 }
 
-/// Keeps the open panel near the person. It holds still while a hand is on it.
-fn Companion.stand(mut c: Companion, f: bxr.input.Frame, dt: f32) {
-    if c.screen == .Closed || c.reach[0].caught || c.reach[1].caught { return }
-    let head = bxr.input.Pose { pos: f.head.pos, rot: math.Quat.from_rotation_y(ASIDE).mul(f.head.rot) }
-    let was = c.talk.p.pose()
-    c.talk.p.follow(head, dt, AHEAD)
-    let now = c.talk.p.pose()
-    if was.pos != now.pos { c.put(now) }
+/// Whether what there is of the panel is in view. It takes more to come into view than to stay there, or
+/// the wrist panel would blink at the edge.
+fn Companion.look(mut c: Companion, head: bxr.input.Pose) {
+    c.seen = c.screen != .Closed
+        && (c.folded && !c.hold.pinned() || c.hold.in_view(head, if c.seen { 0.75 } else { 0.55 }))
 }
 
-/// The small panel: beside an open palm turned to the face, or for a while when there is news.
+/// The panel on its bar: following, pinned, or in somebody's hand.
+fn Companion.stand(mut c: Companion, f: bxr.input.Frame) {
+    if !c.large() { return }
+    let free = [c.free(f, 0), c.free(f, 1)]
+    if c.hold.step(mut c.world, f, c.tracker, free, c.on(.Main) || c.holder is .Some(_)) is .Some(news) {
+        match news {
+            .Taken => {}
+            .Pinned | .Loosed => c.rev += 1
+            .Fold => { c.fold(); return }
+            .Close => { c.shut(); return }
+        }
+    }
+    c.put()
+}
+
+/// A hand that presses something, or has the wrist panel in front of the bar, can't take the bar.
+fn Companion.free(c: Companion, f: bxr.input.Frame, i: u64) -> bool {
+    if c.holder == .Some(i) { return false }
+    let h = c.tracker.hands[i]
+    if c.reach[i].caught && c.reach[i].of != .Bar && bxr.ui.holding(h) {
+        // Squeezing a controller moves the panel wherever it points on it.
+        return c.reach[i].of == .Main && !h.select.held && h.source == .Controller
+    }
+    let tip = bxr.ui.fingertip(f, h, i)
+    !(c.wrist.p.shown() && i != c.wearer && meets(c.wrist.p, h, tip, 0.0) is .Some(_))
+}
+
+/// Puts whichever screen is open on the bar.
+fn Companion.put(mut c: Companion) {
+    match c.screen {
+        .Talk => c.hold.stand(mut c.talk.p)
+        .Ask => c.hold.stand(mut c.ask.p)
+        .List => { for l in mut c.list { c.hold.stand(mut l.p) } }
+        .Closed => {}
+    }
+}
+
+/// What the panel folded away to: near the person, or where the bar of a pinned one was.
+fn Companion.tuck(mut c: Companion, f: bxr.input.Frame, dt: f32) {
+    if c.screen == .Closed || !c.folded { return }
+    if c.hold.pinned() { c.tuck_there(f.head.pos) } else if !c.pill.p.shown() {
+        c.pill.p.place(ASIDE.place(f.head))
+        c.pill.p.resize(1.0)
+    } else if !c.on(.Pill) { c.pill.p.follow(f.head, dt, ASIDE) }
+    c.pill.p.show(mut c.world, true)
+}
+
+fn Companion.tuck_there(mut c: Companion, eye: math.Vec3) {
+    let at = c.hold.pose().point(math.Vec3.new(0.0, -RISE * c.hold.size(), 0.0))
+    c.pill.p.resize(c.hold.size())
+    if c.pill.p.pose().pos == at && c.pill.p.faces(eye) { return }
+    c.pill.p.place(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) })
+}
+
+/// Moves what is pinned after the experience moved its rig, and nothing else.
+fn Companion.settle_down(mut c: Companion, f: bxr.input.Frame) {
+    if c.screen == .Closed || !c.hold.pinned() { return }
+    if c.folded {
+        c.tuck_there(f.head.pos)
+        c.pill.p.update(mut c.world, 0.0, c.blend)
+        return
+    }
+    c.hold.redraw(mut c.world, f)
+    c.put()
+    c.refresh(0.0)
+}
+
+/// The small panel: beside an open palm turned to the face, for a while when there is news, and for as
+/// long as a question waits that can't be seen.
 fn Companion.wear(mut c: Companion, f: bxr.input.Frame, dt: f32) {
     let palm = false
     for i in 0..2u64 {
         let h = c.tracker.hands[i]
         if h.source == .Hand && h.menu.held && !palm { palm = true; c.wearer = i }
     }
-    let held = c.reach[0].caught || c.reach[1].caught
+    let held = c.on(.Wrist)
     c.linger = if palm { LINGER } else { std.f32.max(c.linger - dt, 0.0) }
     if c.notice > 0.0 && !held { c.notice = std.f32.max(c.notice - dt, 0.0) }
-    let want = c.screen == .Closed && (c.linger > 0.0 || c.notice > 0.0 || held && c.wrist.p.shown())
+    let news = c.notice > 0.0 && c.screen == .Closed || c.asked && !c.seen
+    let talks = c.holder is .Some(_) && c.spoken == .Wrist
+    let want = talks || !(c.large() && c.seen) && (c.linger > 0.0 || news || held && c.wrist.p.shown())
     if !want { c.wrist.p.show(mut c.world, false); return }
     if c.linger == 0.0 && !held && !c.tracker.hands[c.wearer].live {
         c.wearer = if c.tracker.hands[0].live { 0 } else { 1 }
     }
+    c.wrist.p.set_text(mut c.world, c.wrist.more, if c.screen != .Closed && !c.seen { "Bring it here" } else { "Open" })
     let fresh = !c.wrist.p.shown()
     if held && !fresh { return }
     let at = c.wrist_place(f)
@@ -290,74 +467,204 @@ fn Companion.wrist_place(c: Companion, f: bxr.input.Frame) -> math.Vec3 {
 /// Eases everything shown and moves what goes with it. Hidden panels cost nothing.
 fn Companion.refresh(mut c: Companion, dt: f32) {
     c.waited += dt
+    if c.wrist.p.shown() { c.wrist.p.update(mut c.world, dt, c.blend) }
+    if c.screen == .Closed { return }
     let full: f32 = match c.phase {
         1 => 0.6 + 0.35 * std.f32.sin(c.time * 3.0)
         2 => std.f32.rem_euclid(c.time * 0.5, 1.0)
         3 => 1.0
         _ => 0.0
     }
+    if c.folded {
+        c.pill.p.set_value(c.pill.meter, full)
+        c.pill.p.update(mut c.world, dt, c.blend)
+        return
+    }
     match c.screen {
         .Talk => c.talk.refresh(mut c.world, full, dt, c.blend)
         .Ask => c.ask.refresh(mut c.world, c.waited > CONSIDER, dt, c.blend)
         .List => { for l in mut c.list { l.p.update(mut c.world, dt, c.blend) } }
-        .Closed => { if c.wrist.p.shown() { c.wrist.p.update(mut c.world, dt, c.blend) } }
+        .Closed => {}
     }
+}
+
+// ── From one visit to the next ─────────────────────────────────────────────────────────────────
+
+fn Companion.write_place(c: Companion, f: bxr.input.Frame, mut out: [u32]) {
+    let p = c.hold.place()
+    let shown: f32 = if c.screen == .Closed { 0.0 } else if c.folded { 2.0 } else { 1.0 }
+    let all: [f32; 14] = [
+        if p.pinned { 1.0 } else { 0.0 }, shown, p.pose.pos.x, p.pose.pos.y, p.pose.pos.z
+        p.pose.rot.x, p.pose.rot.y, p.pose.rot.z, p.pose.rot.w, p.size, p.aside, p.distance, p.drop, f.head.pos.y
+    ]
+    out[PLACE] = c.rev
+    for i in 0..PLACE_WORDS { out[PLACE + 1 + i] = all[i].to_bits() }
+}
+
+fn kept_of(v: std.json.Value) -> Option<Kept> {
+    if v.len() != PLACE_WORDS { return .None }
+    let n: [f32; 14] = [0.0; 14]
+    for i in 0..PLACE_WORDS {
+        n[i] = (v.at_view(i)?.as_f64()?).to_f32()
+        if !std.f32.is_finite(n[i]) { return .None }
+    }
+    let pose = bxr.input.Pose { pos: math.Vec3.new(n[2], n[3], n[4]), rot: math.Quat.from_xyzw(n[5], n[6], n[7], n[8]) }
+    .Some(Kept {
+        place: bxr.ui.Place { pinned: n[0] > 0.5, pose, size: n[9], aside: n[10], distance: n[11], drop: n[12] }
+        shown: if n[1] > 1.5 { 2 } else if n[1] > 0.5 { 1 } else { 0 }, eye: n[13]
+    })
+}
+
+/// Takes its place after coming into a world. Nothing ever starts out in someone's face: what followed
+/// them comes back folded away, and so does what they would find themselves standing against.
+fn Companion.arrive(mut c: Companion, f: bxr.input.Frame) {
+    let .Some(a) = c.arrival else { return }
+    if a.wait > 0 { a.wait -= 1; c.arrival = .Some(a); return }
+    c.arrival = .None
+    let was = c.screen
+    // In hand or at their side, it comes along to the next world.
+    if a.travel && was != .Closed && !c.hold.pinned() { return }
+    let shown: u32 = if a.travel && was != .Closed { 2 } else { 0 }
+    let at = bxr.ui.Place {
+        size: if a.travel { c.hold.size() } else { 1.0 }, aside: AHEAD.aside, distance: AHEAD.distance, drop: AHEAD.drop
+    }
+    if a.kept is .Some(k) {
+        at = k.place
+        shown = std.num.max(shown, k.shown)
+        // Someone who stood then and sits now, or another person: the same height before their eyes.
+        let rise = f.head.pos.y - k.eye
+        if rise.abs() > 0.15 && rise.abs() < 1.5 { at.pose.pos.y += rise }
+    }
+    c.hold.restore(at, f.head)
+    if c.hold.pinned() {
+        let d = c.hold.pose().pos.sub(f.head.pos)
+        let away = d.length()
+        if away > LOST { at.pinned = false; c.hold.restore(at, f.head) } else {
+            let low = c.hold.pose()
+            if low.pos.y < 0.45 { low.pos.y = 0.45; c.hold.pin_at(low, c.hold.size()) }
+            if shown == 1 && away < 1.1 * c.hold.size() && d.normalize_or_zero().dot(f.head.forward()) > 0.8 { shown = 2 }
+        }
+    }
+    if shown == 1 && !c.hold.pinned() { shown = 2 }
+    if shown == 0 { c.go(.Closed); return }
+    c.go(if was != .Closed { was } else if c.asked { .Ask } else { .Talk }, shown == 2)
+    if was == .Closed { c.act(OPENED, 0) }
 }
 
 // ── Hands ──────────────────────────────────────────────────────────────────────────────────────
 
-/// Gives hand `i` to the panel while it is on it, and acts on what it does there.
+/// The nearest panel under this hand. One that holds something down stays where it began.
+fn Companion.under(c: Companion, h: bxr.input.HandState, tip: Option<math.Vec3>, i: u64) -> Surface {
+    let r = c.reach[i]
+    if r.caught && r.of != .Nothing && r.of != .Bar && bxr.ui.holding(h) && c.there(r.of) { return r.of }
+    let best: Surface = .Nothing
+    let least: f32 = 1000.0
+    for s in [Surface.Main, .Pill, .Wrist, .Caption] {
+        if !c.there(s) || s == .Wrist && i == c.wearer { continue }
+        let slack = if r.of == s && r.caught { EDGE } else { 0.0 }
+        let d = match s {
+            .Main => match c.screen {
+                .Talk => meets(c.talk.p, h, tip, slack)
+                .Ask => meets(c.ask.p, h, tip, slack)
+                .List => if c.list.len() > 0 { meets(c.list[0].p, h, tip, slack) } else { Option<f32>.None }
+                .Closed => Option<f32>.None
+            }
+            .Pill => meets(c.pill.p, h, tip, slack)
+            .Wrist => meets(c.wrist.p, h, tip, slack)
+            .Caption => meets(c.caption.all[c.caption.now].p, h, tip, slack)
+            _ => Option<f32>.None
+        }
+        if d is .Some(x) { if x < least { least = x; best = s } }
+    }
+    best
+}
+
+/// Whether a panel is there for hands. A caption with nothing to press isn't.
+fn Companion.there(c: Companion, s: Surface) -> bool {
+    match s {
+        .Main => c.large()
+        .Pill => c.pill.p.shown()
+        .Wrist => c.wrist.p.shown()
+        .Caption => c.caption.shown() && c.caption.all[c.caption.now].more is .Some(_)
+        _ => false
+    }
+}
+
+/// Gives hand `i` to the panel while it is on one, and acts on what it does there.
 fn Companion.serve(mut c: Companion, f: bxr.input.Frame, i: u64) {
     let h = c.tracker.hands[i]
-    let tip = fingertip(f, h, i)
-    let e: Option<bxr.ui.Event> = match c.screen {
-        .Talk => feed(mut c.talk.p, mut c.reach[i], h, tip, i)
-        .Ask => feed(mut c.ask.p, mut c.reach[i], h, tip, i)
-        .List => if c.list.len() > 0 { feed(mut c.list[0].p, mut c.reach[i], h, tip, i) } else { Option<bxr.ui.Event>.None }
-        .Closed => if c.wrist.p.shown() && i != c.wearer {
-            feed(mut c.wrist.p, mut c.reach[i], h, tip, i)
-        } else {
-            let_go(mut c.reach[i], h)
-            Option<bxr.ui.Event>.None
+    if c.large() && c.hold.caught(i) {
+        c.reach[i] = Reach { of: .Bar, caught: true, poking: c.hold.near(i), at: c.hold.at(i) }
+        c.pens.hand(mut c.world, f, h, c.reach[i], i)
+        return
+    }
+    if c.reach[i].of == .Bar && !c.large() { let_go(mut c.reach[i], h) }
+    let tip = bxr.ui.fingertip(f, h, i)
+    let on = c.under(h, tip, i)
+    if on != .Nothing { c.reach[i].of = on } else { on = c.reach[i].of }
+    let e: Option<bxr.ui.Event> = .None
+    if !c.there(on) { let_go(mut c.reach[i], h) } else {
+        e = match on {
+            .Main => match c.screen {
+                .Talk => feed(mut c.talk.p, mut c.reach[i], h, tip, i)
+                .Ask => feed(mut c.ask.p, mut c.reach[i], h, tip, i)
+                _ => if c.list.len() > 0 { feed(mut c.list[0].p, mut c.reach[i], h, tip, i) } else { Option<bxr.ui.Event>.None }
+            }
+            .Pill => feed(mut c.pill.p, mut c.reach[i], h, tip, i)
+            .Wrist => feed(mut c.wrist.p, mut c.reach[i], h, tip, i)
+            _ => feed(mut c.caption.all[c.caption.now].p, mut c.reach[i], h, tip, i)
         }
     }
     c.pens.hand(mut c.world, f, h, c.reach[i], i)
     let .Some(it) = e else { return }
     let hand = i.to_u32()
-    match c.screen {
-        .Talk => {
-            c.talk.p.feedback(mut c.world, it, hand)
-            if it == bxr.ui.Event.Press(c.talk.talk) { c.holder = .Some(i) }
-            if it is .Click(id) { c.press_talk(id) }
+    match on {
+        .Main => match c.screen {
+            .Talk => {
+                c.talk.p.feedback(mut c.world, it, hand)
+                if it == bxr.ui.Event.Press(c.talk.talk) { c.holder = .Some(i); c.spoken = .Main }
+                if it is .Click(id) { c.press_talk(id) }
+            }
+            .Ask => {
+                c.ask.p.feedback(mut c.world, it, hand)
+                if it is .Click(id) { c.press_ask(id) }
+            }
+            _ => {
+                c.list[0].p.feedback(mut c.world, it, hand)
+                if it is .Click(id) { c.press_list(id) }
+            }
         }
-        .Ask => {
-            c.ask.p.feedback(mut c.world, it, hand)
-            if it is .Click(id) { c.press_ask(id) }
+        .Pill => {
+            c.pill.p.feedback(mut c.world, it, hand)
+            if it == bxr.ui.Event.Click(c.pill.open) { c.open_up(f.head) }
         }
-        .List => {
-            c.list[0].p.feedback(mut c.world, it, hand)
-            if it is .Click(id) { c.press_list(id) }
-        }
-        .Closed => {
+        .Wrist => {
             c.wrist.p.feedback(mut c.world, it, hand)
-            if it == bxr.ui.Event.Press(c.wrist.talk) { c.holder = .Some(i) }
+            if it == bxr.ui.Event.Press(c.wrist.talk) { c.holder = .Some(i); c.spoken = .Wrist }
             if it == bxr.ui.Event.Click(c.wrist.more) { c.open_up(f.head) }
+        }
+        _ => {
+            c.caption.all[c.caption.now].p.feedback(mut c.world, it, hand)
+            if it is .Click(_) { c.caption.turn(mut c.world) }
         }
     }
 }
 
 fn Companion.press_talk(mut c: Companion, id: bxr.ui.Id) {
-    if id == c.talk.close { c.shut() }
+    let page = CHAT_LINES.to_i64() - 1
+    if id == c.talk.earlier { c.talk.turn(mut c.world, -page, c.kit.theme_for(c.blend)) }
+    if id == c.talk.later { c.talk.turn(mut c.world, page, c.kit.theme_for(c.blend)) }
     if id == c.talk.undo { c.act(UNDO, 0) }
     if id == c.talk.redo { c.act(REDO, 0) }
     if id == c.talk.stop { c.act(STOP, 0) }
     if id == c.talk.change_agent { c.act(SWITCH, 0) }
     if id == c.talk.commands { c.act(COMMANDS, 0) }
+    if id == c.talk.model { c.act(MODEL, 0) }
+    if id == c.talk.voice { c.act(VOICE, 0) }
 }
 
 fn Companion.press_list(mut c: Companion, id: bxr.ui.Id) {
     if id == c.list[0].back { c.go(.Talk); return }
-    if id == c.list[0].close { c.shut(); return }
     for i in 0..c.list[0].items.len() { if c.list[0].items[i] == id { c.act(CHOSE, i.to_u32()); return } }
 }
 
@@ -373,22 +680,23 @@ fn Companion.press_ask(mut c: Companion, id: bxr.ui.Id) {
 
 /// Holding to talk lasts longer than a press does: the eyes and the other hand are elsewhere by then,
 /// so the finger may wander off the button, and a pinch may leave the panel altogether.
-fn Companion.hold(mut c: Companion, f: bxr.input.Frame) {
+fn Companion.keep_talking(mut c: Companion, f: bxr.input.Frame) {
     let .Some(i) = c.holder else { return }
     let h = c.tracker.hands[i]
-    let wrist = c.screen == .Closed
+    let tip = bxr.ui.fingertip(f, h, i)
     let keep = h.live && (if c.reach[i].poking {
-        let r = if wrist { c.wrist.p.rect(c.wrist.talk) } else { c.talk.p.rect(c.talk.talk) }
-        let pose = if wrist { c.wrist.p.pose() } else { c.talk.p.pose() }
-        // A finger the cameras lost for a moment is still where it was.
-        let tip = fingertip(f, h, i)
-        if tip is .Some(t) {
-            let at = into(pose, t)
-            at.z < bxr.ui.RAISE + 0.006 && at.z > -0.09
-                && (at.x - r.x).abs() < r.w * 0.5 + 0.04 && (at.y - r.y).abs() < r.h * 0.5 + 0.04
-        } else { true }
+        if c.spoken == .Wrist { still_on(c.wrist.p, c.wrist.talk, tip) } else { still_on(c.talk.p, c.talk.talk, tip) }
     } else { h.select.held })
-    if keep { c.reach[i].caught = true } else { c.holder = .None }
+    if keep { c.reach[i].caught = true; c.reach[i].of = c.spoken } else { c.holder = .None }
+}
+
+fn still_on(p: bxr.ui.Panel, id: bxr.ui.Id, tip: Option<math.Vec3>) -> bool {
+    // A finger the cameras lost for a moment is still where it was.
+    let .Some(t) = tip else { return true }
+    let r = p.rect(id)
+    let at = p.local(t)
+    at.z < bxr.ui.RAISE + 0.006 && at.z > -0.09
+        && (at.x - r.x).abs() < r.w * 0.5 + 0.04 && (at.y - r.y).abs() < r.h * 0.5 + 0.04
 }
 
 /// Gaze-and-pinch arrives as a pointer beside the hands, and one that began on the panel is the
@@ -404,58 +712,88 @@ fn Companion.catch_pointers(mut c: Companion, f: bxr.input.Frame) -> u32 {
 }
 
 fn Companion.covers(c: Companion, ray: bxr.input.Pose) -> bool {
-    match c.screen {
-        .Talk => c.talk.p.hit(ray.pos, ray.forward()) is .Some(_)
-        .Ask => c.ask.p.hit(ray.pos, ray.forward()) is .Some(_)
-        .List => c.list.len() > 0 && c.list[0].p.hit(ray.pos, ray.forward()) is .Some(_)
-        .Closed => c.wrist.p.hit(ray.pos, ray.forward()) is .Some(_)
+    if c.there(.Wrist) && met(c.wrist.p, ray) || c.there(.Pill) && met(c.pill.p, ray) { return true }
+    if c.there(.Caption) && met(c.caption.all[c.caption.now].p, ray) { return true }
+    if !c.large() { return false }
+    c.hold.covers(ray) || match c.screen {
+        .Talk => met(c.talk.p, ray)
+        .Ask => met(c.ask.p, ray)
+        _ => c.list.len() > 0 && met(c.list[0].p, ray)
     }
 }
+
+fn met(p: bxr.ui.Panel, ray: bxr.input.Pose) -> bool { p.hit(ray.pos, ray.forward()) is .Some(_) }
 
 // ── News ───────────────────────────────────────────────────────────────────────────────────────
 
 fn Companion.hear(mut c: Companion, v: std.json.Value) {
-    if text_of(v, "name") is .Some(s) { c.talk.name(mut c.world, s) }
+    if text_of(v, "name") is .Some(s) { c.talk.name(mut c.world, s); c.pill.name(mut c.world, s) }
+    if text_of(v, "model") is .Some(s) { c.talk.label(mut c.world, c.talk.model, s) }
+    if text_of(v, "voice") is .Some(s) { c.talk.label(mut c.world, c.talk.voice, s) }
     if text_of(v, "status") is .Some(s) { c.talk.line(mut c.world, c.talk.status, s) }
     if text_of(v, "about") is .Some(s) { c.talk.line(mut c.world, c.talk.about, s) }
     if text_of(v, "change") is .Some(s) { c.talk.line(mut c.world, c.talk.change, s) }
     if text_of(v, "wrist") is .Some(s) { c.wrist.say(mut c.world, s) }
+    if text_of(v, "ready") is .Some(s) { c.ready = s.clone() }
     if text_of(v, "button") is .Some(s) {
         c.talk.p.set_text(mut c.world, c.talk.talk, s)
         c.wrist.p.set_text(mut c.world, c.wrist.talk, s)
     }
-    if flag_of(v, "voice") is .Some(on) {
+    if flag_of(v, "speech") is .Some(on) {
         c.talk.p.enable(mut c.world, c.talk.talk, on)
         c.wrist.p.enable(mut c.world, c.wrist.talk, on)
     }
     if flag_of(v, "undo") is .Some(on) { c.talk.p.enable(mut c.world, c.talk.undo, on) }
     if flag_of(v, "redo") is .Some(on) { c.talk.p.enable(mut c.world, c.talk.redo, on) }
     if flag_of(v, "stop") is .Some(on) { c.talk.p.enable(mut c.world, c.talk.stop, on) }
-    if flag_of(v, "switch") is .Some(on) { c.talk.p.enable(mut c.world, c.talk.change_agent, on) }
-    if v.get_view("phase") is .Some(n) { c.phase = (n.as_u64() ?? 0).to_u32() }
+    if flag_of(v, "switch") is .Some(on) { c.talk.p.reveal(mut c.world, c.talk.change_agent, on) }
+    if v.get_view("phase") is .Some(n) {
+        let now = (n.as_u64() ?? 0).to_u32()
+        if now == 0 && c.phase >= 2 && !(c.large() && c.seen) { c.unread = true } else if now != 0 { c.unread = false }
+        c.phase = now
+    }
     if v.get_view("notice") is .Some(n) { c.notice = (n.as_f64() ?? 0.0).to_f32() }
+    if v.get_view("caption") is .Some(s) {
+        let seconds: f32 = if s.is_object() { -1.0 } else { 0.0 }
+        if s.get_view("seconds") is .Some(n) { seconds = (n.as_f64() ?? -1.0).to_f32() }
+        c.caption.say(mut c.world, text_of(s, "text") ?? "", text_of(s, "note") ?? "", seconds)
+    }
     if v.get_view("chat") is .Some(lines) { c.talk.chat(mut c.world, lines, c.kit.theme_for(c.blend)) }
     if v.get_view("ask") is .Some(a) {
         c.asked = a.is_object()
         if c.asked {
             c.ask.question(mut c.world, text_of(a, "title") ?? "", text_of(a, "text") ?? "")
-            c.world.sound(bxr.abi.SND_CHIME, c.talk.p.pose().pos, 0.5, 1.0)
-            if c.screen != .Closed { c.go(.Ask); c.waited = 0.0 }
-        } else if c.screen == .Ask { c.go(.Talk) }
+            // From wherever it can be answered.
+            let at = if c.large() { c.hold.pose().pos } else if c.folded { c.pill.p.pose().pos } else { c.wrist.p.pose().pos }
+            c.world.sound(bxr.abi.SND_CHIME, at, 0.5, 1.0)
+            if c.screen != .Closed { c.go(.Ask, c.folded); c.waited = 0.0 }
+        } else if c.screen == .Ask { c.go(.Talk, c.folded) }
     }
     if v.get_view("list") is .Some(l) { if c.screen != .Closed && c.screen != .Ask { c.make_list(l) } }
+    if v.get_view("place") is .Some(p) {
+        c.arrival = .Some(Arrival { kept: kept_of(p), travel: flag_of(v, "travel") ?? false, wait: SETTLE })
+    }
+    c.label()
+}
+
+/// What the small one says of it all.
+fn Companion.label(mut c: Companion) {
+    let s = if c.asked { "Needs you" } else if c.phase == 1 { "Listening" } else if c.phase == 2 { "Working" }
+        else if c.phase == 3 { "Answering" } else if c.unread { "Answered" } else { c.ready }
+    c.pill.p.set_about(mut c.world, c.pill.open, s)
+    c.pill.p.light(c.pill.open, c.asked || c.unread)
 }
 
 fn Companion.make_list(mut c: Companion, v: std.json.Value) {
-    c.go(.Talk)
+    c.go(.Talk, c.folded)
     while c.list.len() > 0 {
         let old = try { c.list.pop()? } catch { std.NotFound { .. } => break }
         old.discard(mut c.world)
     }
     if !v.is_object() { return }
-    let l = List.new(mut c.world, c.kit, v, c.talk.p.pose())
+    let l = List.new(mut c.world, c.kit, v)
     c.list.push(move l)
-    c.go(.List)
+    c.go(.List, c.folded)
 }
 
 fn text_of(v: std.json.Value, key: str) -> Option<str> { v.get_view(key)?.as_str() }
