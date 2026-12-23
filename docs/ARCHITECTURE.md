@@ -75,6 +75,10 @@ right-hand record from the mouse, so an experience works without a headset and w
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
 other beyond that.
 
+Each experience in `demos/` has a namespace of its own, matching its folder with `-` written as `_`,
+because a workspace refuses two definitions with the same full name. `exports.blood` is the same in
+every experience apart from its namespace line; exported symbols such as `bxr_frame` may repeat.
+
 ## Renderer interface
 
 Both renderers export `create…Renderer(canvas, options)`, which resolves to `null` if unsupported.
