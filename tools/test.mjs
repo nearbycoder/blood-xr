@@ -75,6 +75,8 @@ const PARTS = {
   published: ['has a build that can be changed'],
   'live-panel': ['asked by voice|outlives a rebuild'],
   'live-panel-move': ['by a ray|by hand|a list'],
+  'agents-log': ['step by step'],
+  'agents-panel': ['with controllers'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song', 'in a headset|bare hands'],
   viscera: ['classic round', 'in a headset'],

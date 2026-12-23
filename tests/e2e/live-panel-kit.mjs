@@ -7,17 +7,21 @@ import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
-/** Heights of the three large screens, and what is on the bar under them: metres from the middle. */
-const TALK = 0.46096, ASK = 0.37972;
+/** Heights of the large screens, and what is on the bar under them: metres from the middle. */
+const TALK = 0.50066, DETAIL = 0.4345, ASK = 0.37972;
 const under = (high) => {
   const y = -high / 2 - 0.036;
   return { pin: [-0.196, y], grip: [-0.03, y], fold: [0.151, y], close: [0.212, y], corner: [0.252, -high / 2 - 0.075] };
 };
 /** Where things are on the open panel, from its middle. Mirrors `Talk.new` in engine/live/panel_screens.blood. */
 export const SPOTS = {
-  ...under(TALK), voice: [-0.037, 0.184], model: [0.0755, 0.184], switch: [0.181, 0.184], earlier: [0.195, 0.0651], later: [0.195, 0.0071],
-  undo: [-0.1565, -0.119], redo: [-0.0215, -0.119], commands: [0.135, -0.119], talk: [-0.054, -0.1805], stop: [0.17, -0.1805],
+  ...under(TALK), voice: [-0.037, 0.2039], model: [0.0755, 0.2039], switch: [0.181, 0.2039],
+  /** The top edge of the conversation, near its two ends, and beside it the top of the bar and the button under that. */
+  top: 0.10995, high: [-0.03, 0.09], low: [-0.03, -0.05], bar: [0.192, 0.105], latest: [0.192, -0.053],
+  undo: [-0.1565, -0.1389], redo: [-0.0215, -0.1389], commands: [0.135, -0.1389], talk: [-0.054, -0.2004], stop: [0.17, -0.2004],
 };
+/** Inside a tool call. */
+export const INSIDE = { ...under(DETAIL), back: [0.1775, 0.1743], high: [-0.03, 0.12], low: [-0.03, -0.12] };
 /** On a question. */
 export const ASKED = { ...under(ASK), refuse: [-0.139, -0.1399], allow: [0.031, -0.1399], more: [0.17, -0.1399] };
 export const WRIST = { talk: [-0.0565, -0.0215], more: [0.0555, -0.0215] };
@@ -98,6 +102,21 @@ export async function visit(t, { mode = 'VR', hands = false, before, prepare } =
   const state = () => page.evaluate(() => app.live.state);
   const get = async (id) => (await agent.call('world_get', { entities: [id] })).data.entities[0];
   return { repo, agent, page, errors, shot, press, tapY, state, get, enter, address };
+}
+
+/** A part of what the headset shows, `[x, y, w, h]` of it, large enough to read a panel. It needs a large viewport. */
+export async function picture(page, name, [x, y, w, h] = [0.2, 0.35, 0.5, 0.5]) {
+  const data = await page.evaluate(async ([ax, ay, aw, ah]) => {
+    const { image } = await app.live.screenshot(2400, { panel: true });
+    const bmp = await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${image}`)).blob());
+    const c = new OffscreenCanvas(Math.round(bmp.width * aw), Math.round(bmp.height * ah));
+    c.getContext('2d').drawImage(bmp, -bmp.width * ax, -bmp.height * ay);
+    const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return btoa(s);
+  }, [x, y, w, h]);
+  writeFileSync(`dist/shots/${name}.png`, Buffer.from(data, 'base64'));
 }
 
 /** Runs in the page before anything else. */

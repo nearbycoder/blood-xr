@@ -3,6 +3,7 @@
 import { fileURLToPath } from 'node:url';
 import { AgentFault, Child, agentEnv, kindOf } from './process.mjs';
 
+const OURS = /^mcp__blood_xr__/;
 const EXTENSION = fileURLToPath(new URL('./pi-extension.js', import.meta.url));
 
 export class PiAgent {
@@ -64,7 +65,7 @@ export class PiAgent {
 
   async #hear(m, child) {
     if (child !== this.#child) return;
-    const turn = this.#turn, { progress, ask } = this.#ctx;
+    const turn = this.#turn, { progress, step, stepped, ask } = this.#ctx;
     if (m.type === 'response') {
       const w = this.#waiting.get(m.id);
       this.#waiting.delete(m.id);
@@ -78,7 +79,10 @@ export class PiAgent {
       } else if (['select', 'input', 'editor'].includes(m.method)) child.send({ type: 'extension_ui_response', id: m.id, cancelled: true });
     } else if (!turn) return;
     else if (m.type === 'message_update' && m.assistantMessageEvent?.type === 'text_delta') progress({ text: m.assistantMessageEvent.delta });
-    else if (m.type === 'tool_execution_start') progress({ doing: String(m.toolName).replace(/^mcp__blood_xr__/, '') });
+    else if (m.type === 'tool_execution_start') {
+      progress({ doing: String(m.toolName).replace(OURS, '') });
+      if (!OURS.test(m.toolName)) step(m.toolCallId, ...plainly(String(m.toolName), m.args ?? {}));
+    } else if (m.type === 'tool_execution_end') stepped(m.toolCallId, { content: m.result?.content ?? [], failed: m.isError === true });
     else if (m.type === 'message_end' && m.message?.role === 'assistant') {
       const said = (m.message.content ?? []).filter((c) => c.type === 'text').map((c) => c.text).join('').trim();
       if (said) turn.text = said;
@@ -101,3 +105,13 @@ export class PiAgent {
 }
 
 const crashed = (child) => Object.assign(new AgentFault(kindOf(child.errors) === 'old' ? 'old' : 'crashed', ''), { errors: child.errors, code: child.code });
+
+/** A call of one of its own tools, as `steps.mjs` knows them. */
+function plainly(tool, a) {
+  if (tool === 'bash') return ['command', { command: a.command }];
+  if (tool === 'edit') return ['edit', { files: (a.edits ?? [a]).map((e) => ({ path: a.path, before: e.oldText, after: e.newText })) }];
+  if (tool === 'write') return ['edit', { files: [{ path: a.path, after: a.content }] }];
+  if (tool === 'read') return ['read', { path: a.path }];
+  if (['grep', 'find', 'ls'].includes(tool)) return ['search', { what: a.pattern ?? '', where: a.path }];
+  return [tool, a];
+}

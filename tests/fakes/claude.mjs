@@ -1,6 +1,6 @@
 // Speaks as `claude -p` does with stream-json: one turn a process, permission through an MCP tool.
 import { readFileSync } from 'node:fs';
-import { COMMAND, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
+import { COMMAND, WROTE, act, args, conversation, eachMessage, mcp, send, set } from './common.mjs';
 
 if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: !set().signedOut })); process.exit(); }
 const MODELS = [
@@ -27,15 +27,18 @@ const lines = eachMessage(async ({ type, message }) => {
   send({ type: 'system', subtype: 'init', session_id: id, model: MODELS.find((m) => m.value === (args.includes('--model') ? option('--model') : 'default')).resolvedModel, mcp_servers: [{ name: 'blood-xr', status: set().noTools ? 'failed' : 'connected' }] });
   const text = message.content[0].text;
   conversation.add(id);
-  const use = (name) => send({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input: {} }] } });
+  const use = (name, input = {}, id = undefined) => send({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
   try {
     const answer = /^count/m.test(text) ? `Turn ${conversation.turns(id)}.` : await act(text, {
       tools: server, stopped, use: (name) => use(`mcp__blood-xr__${name}`),
       say: (t) => send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } }),
       async allowed() {
-        use('Bash');
+        send({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 't1', name: 'Bash', input: {} } } });
+        use('Bash', { command: COMMAND }, 't1');
         const r = await server.call('approve', { tool_name: 'Bash', input: { command: COMMAND }, tool_use_id: 't1' });
-        return JSON.parse(r.content[0].text).behavior === 'allow';
+        const yes = JSON.parse(r.content[0].text).behavior === 'allow';
+        send({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', is_error: !yes, content: yes ? WROTE : 'The person did not allow this.' }] } });
+        return yes;
       },
     });
     send(answer === null ? { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: id, errors: ['Interrupted'] } : { type: 'result', subtype: 'success', is_error: false, session_id: id, result: answer });

@@ -1,0 +1,212 @@
+namespace bxr.live.panel
+
+/// `n` lines from key `from` on: every third a tool call, the others two rows or so.
+fn lines_from(from: u64, n: u64) -> str {
+    let out = "["
+    for i in from..from + n {
+        if i > from { out.push(",") }
+        if i % 3 == 0 {
+            out.push("{\"key\":$i,\"who\":4,\"title\":\"✓ Changed the world\",\"text\":\"step $i, painted the wall\",\"time\":\"1.2 s\",\"state\":1}")
+        } else { out.push("{\"key\":$i,\"who\":1,\"text\":\"line $i says something that is a little longer than one row of it can be\"}") }
+    }
+    out.push("]")
+    out
+}
+
+fn talking(n: u64) -> Stage {
+    let s = stage()
+    s.open()
+    s.say("{\"chat\":{\"lines\":${lines_from(100, n)}}}")
+    let _ = s.run(3)
+    s
+}
+
+fn text_at(p: bxr.ui.Panel, f: Feed, x: f32, y: f32) -> math.Vec3 {
+    p.point(math.Vec3.new(f.room.x - f.room.w * 0.5 + x, f.room.y + f.room.h * 0.5 - y, 0.001))
+}
+fn high_up(c: Companion) -> math.Vec3 { text_at(c.talk.p, c.talk.feed, 0.2, 0.02) }
+fn low_down(c: Companion) -> math.Vec3 { text_at(c.talk.p, c.talk.feed, 0.2, 0.17) }
+fn on_the_bar(c: Companion) -> math.Vec3 { c.talk.p.point(math.Vec3.new(c.talk.feed.bar.x, c.talk.feed.bar.y + c.talk.feed.bar.h * 0.5 - 0.002, 0.001)) }
+fn latest_button(c: Companion) -> math.Vec3 { spot_of(c.talk.p, c.talk.latest) }
+fn back_button(c: Companion) -> math.Vec3 { spot_of(c.detail.p, c.detail.back) }
+/// How far down, how far that can be, and how many lines there are.
+fn scrolled(c: Companion) -> math.Vec3 { math.Vec3.new(c.talk.feed.scroll.at, c.talk.feed.scroll.end(), c.talk.feed.items.len().to_f32()) }
+fn detailed(c: Companion) -> math.Vec3 { math.Vec3.new(c.detail.feed.scroll.at, c.detail.feed.scroll.end(), c.detail.feed.items.len().to_f32()) }
+/// The key of the line at the top of the view, and how far that has gone out of it.
+fn top_line(c: Companion) -> math.Vec3 {
+    let i = c.talk.feed.first()
+    math.Vec3.new(c.talk.feed.items[i].key.to_f32(), c.talk.feed.scroll.at - c.talk.feed.items[i].top, 0.0)
+}
+/// The middle of the first tool call that is wholly in view.
+fn a_step(c: Companion) -> math.Vec3 {
+    for i in c.talk.feed.first()..c.talk.feed.items.len() {
+        let y = c.talk.feed.items[i].top - c.talk.feed.scroll.at
+        if c.talk.feed.items[i].who == STEP && y > 0.0 { return text_at(c.talk.p, c.talk.feed, 0.2, y + 0.02) }
+    }
+    math.Vec3.ZERO
+}
+fn screen_of(c: Companion) -> math.Vec3 { math.Vec3.new(if c.screen == .Detail { 1.0 } else { 0.0 }, 0.0, 0.0) }
+
+/// Presses the trigger at one place and lets go at another.
+fn Stage.pull(mut s: Stage, from: math.Vec3, to: math.Vec3) -> u32 {
+    s.trigger(R, false)
+    s.aim(R, FROM, from)
+    let _ = s.run(3)
+    s.trigger(R, true)
+    let _ = s.run(2)
+    for i in 1..16u64 { s.aim(R, FROM, from.lerp(to, i.to_f32() / 15.0)); let _ = s.run(1) }
+    // Held still, so that it isn't thrown.
+    let _ = s.run(30)
+    s.trigger(R, false)
+    s.run(5)
+}
+
+test "it shows the newest, and goes along with what comes" {
+    let s = talking(40)
+    let a = s.find(scrolled)
+    assert a.y > 1.0 && a.x == a.y && a.z == 40.0
+    s.say("{\"chat\":{\"lines\":${lines_from(140, 5)}}}")
+    let _ = s.run(3)
+    let b = s.find(scrolled)
+    assert b.y > a.y && b.x == b.y && b.z == 45.0
+}
+
+test "pulled by a ray it scrolls, stays there while lines come, and the button goes back down" {
+    let s = talking(40)
+    let was = s.find(scrolled)
+    let f = s.pull(s.find(high_up), s.find(low_down))
+    assert act_of(f) == 0
+    let at = s.find(scrolled)
+    assert (was.x - at.x - 0.14).abs() < 0.03
+    s.say("{\"chat\":{\"lines\":${lines_from(140, 5)}}}")
+    let _ = s.run(3)
+    assert s.find(scrolled).x == at.x
+    let _ = s.press(s.find(latest_button))
+    let end = s.find(scrolled)
+    assert end.x == end.y
+}
+
+test "the bar scrolls it all" {
+    let s = talking(40)
+    let _ = s.press(s.find(on_the_bar))
+    assert s.find(scrolled).x < 0.1
+}
+
+test "the stick scrolls it, and only while it points there" {
+    let s = talking(40)
+    s.input[R + bxr.abi.HAND_STICK_Y] = -1.0
+    let _ = s.run(30)
+    assert s.find(scrolled).x == s.find(scrolled).y
+    s.aim(R, FROM, s.find(high_up))
+    let _ = s.run(30)
+    assert s.find(scrolled).x < s.find(scrolled).y - 0.15
+}
+
+test "lines put in front don't move what is read" {
+    let s = talking(40)
+    let _ = s.pull(s.find(high_up), s.find(low_down))
+    let was = s.find(top_line)
+    s.say("{\"chat\":{\"before\":${lines_from(60, 40)},\"more\":true}}")
+    let _ = s.run(3)
+    let now = s.find(top_line)
+    assert now.x == was.x && (now.y - was.y).abs() < 0.0001
+    assert s.find(scrolled).z == 80.0
+}
+
+test "near the top it asks for older lines, once" {
+    let s = talking(40)
+    s.say("{\"chat\":{\"more\":true}}")
+    assert act_of(s.run(10)) == 0
+    let up = s.press(s.find(on_the_bar))
+    s.aim(R, math.Vec3.new(0.3, 0.9, 0.0), math.Vec3.new(0.3, 0.0, -0.2))
+    assert act_of(up) == OLDER
+    assert act_of(s.run(60)) == 0
+    s.say("{\"chat\":{\"before\":${lines_from(60, 40)},\"more\":false}}")
+    assert act_of(s.run(60)) == 0
+}
+
+test "a tap opens a tool call, and nothing but one" {
+    let s = talking(40)
+    let f = s.press(s.find(a_step))
+    assert act_of(f) == OPEN_STEP
+    let key = s.out[KEY_AT]
+    assert key % 3 == 0 && key >= 100 && key < 140
+    s.say("{\"detail\":{\"title\":\"Changed the world\",\"about\":\"1.2 s\",\"fresh\":true,\"keep\":0,\"lines\":[{\"key\":1,\"who\":5,\"text\":\"What it changed\"},{\"key\":2,\"who\":7,\"text\":\"-old\\n+new\\n same\"}]}}")
+    let _ = s.run(3)
+    assert s.find(screen_of).x == 1.0
+    let at = s.find(scrolled)
+    let back = s.press(s.find(back_button))
+    assert act_of(back) == BACK
+    assert s.find(screen_of).x == 0.0 && s.find(scrolled).x == at.x
+    // A line that somebody said opens nothing.
+    let t = stage()
+    t.open()
+    t.say("{\"chat\":{\"lines\":[{\"key\":1,\"who\":1,\"text\":\"Done.\"}]}}")
+    let _ = t.run(3)
+    assert act_of(t.press(t.find(high_up))) == 0
+}
+
+test "what is cut off is asked for when it comes into view" {
+    let s = talking(6)
+    let long = ""
+    for i in 0..60u64 { long.push("row $i\\n") }
+    s.say("{\"detail\":{\"fresh\":true,\"lines\":[{\"key\":1,\"who\":6,\"text\":\"$long\"},{\"key\":9,\"who\":9,\"title\":\"More\"}]}}")
+    assert act_of(s.run(10)) == 0
+    assert s.find(detailed).x == 0.0
+    s.aim(R, FROM, s.find(back_button).add(math.Vec3.new(-0.15, -0.2, 0.0)))
+    s.input[R + bxr.abi.HAND_STICK_Y] = 1.0
+    let f = s.run(200)
+    assert act_of(f) == REST_OF
+    assert s.out[KEY_AT] == 9
+}
+
+test "a new state of a line, fewer lines, and none" {
+    let s = talking(12)
+    s.say("{\"chat\":{\"lines\":[{\"key\":102,\"who\":4,\"title\":\"✓ Ran a command\",\"time\":\"3 s\",\"state\":1}]}}")
+    assert s.find(scrolled).z == 12.0
+    s.say("{\"chat\":{\"lines\":[{\"key\":102,\"time\":\"4 s\"}]}}")
+    let _ = s.run(2)
+    assert s.find(scrolled).z == 12.0
+    s.say("{\"chat\":{\"drop\":2,\"keep\":5,\"lines\":${lines_from(200, 1)}}}")
+    let _ = s.run(2)
+    assert s.find(scrolled).z == 6.0
+    s.say("{\"chat\":{\"keep\":0}}")
+    let _ = s.run(2)
+    assert s.find(scrolled).z == 0.0
+}
+
+test "the beginning of a long answer is what shows" {
+    let s = talking(10)
+    let long = ""
+    for _ in 0..80u64 { long.push("many words ") }
+    s.say("{\"chat\":{\"lines\":[{\"key\":900,\"who\":1,\"text\":\"$long\"}]}}")
+    let _ = s.run(3)
+    let top = s.find(top_line)
+    assert top.x == 900.0 && top.y == 0.0
+}
+
+test "scrolling allocates nothing once each text has been as long as it gets" {
+    let s = talking(40)
+    let up = s.find(high_up)
+    s.aim(R, FROM, up)
+    for _ in 0..3u64 {
+        for y in [-1.0f32, 1.0] { s.input[R + bxr.abi.HAND_STICK_Y] = y; let _ = s.run(400) }
+    }
+    let before = std.perf.heap_allocs()
+    for y in [-1.0f32, 1.0] { s.input[R + bxr.abi.HAND_STICK_Y] = y; let _ = s.run(400) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "no more is drawn than there is room for" {
+    let s = stage()
+    s.open()
+    let wide = ""
+    for _ in 0..3000u64 { wide.push("il. ") }
+    for who in [1u64, 4, 7] {
+        s.say("{\"chat\":{\"lines\":[{\"key\":$who,\"who\":$who,\"title\":\"$wide\",\"text\":\"$wide\",\"peek\":\"$wide\",\"time\":\"1 s\"}]}}")
+        s.say("{\"detail\":{\"fresh\":true,\"lines\":[{\"key\":$who,\"who\":$who,\"title\":\"$wide\",\"text\":\"$wide\",\"peek\":\"$wide\",\"time\":\"1 s\"}]}}")
+        let _ = s.run(5)
+        assert s.out[bxr.abi.OUT_INSTANCES] < 2048
+        assert s.out[bxr.abi.OUT_DRAWS] < 64
+    }
+}
