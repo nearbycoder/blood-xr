@@ -204,7 +204,8 @@ class App {
     this.#tune = '';
     this.#held = new Map();
     this.#kept = new Map();
-    this.x?.free();
+    // A trap leaves its state locked, and freeing that would trap again. Its memory goes with it.
+    if (!this.error) this.x?.free();
     this.x = null;
     this.#drawn = false;
     // Ids start again with each experience, and what the last one left would never be freed.

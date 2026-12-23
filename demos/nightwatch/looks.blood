@@ -1,0 +1,274 @@
+/// The picture book: ink-black shapes, a red moon behind them, and everything thin glowing where the
+/// light comes through.
+namespace nightwatch
+
+/// Every material, made once.
+@derive(Copy)
+pub struct Looks {
+    /// Near stone and roofs, lit by the moon from behind.
+    pub stone: bxr.MaterialId
+    /// Flat colour from the tint: far roofs, windows, the paper-cut look.
+    pub ink: bxr.MaterialId
+    /// The same, blended by the tint's opacity.
+    pub wash: bxr.MaterialId
+    /// Light added to what is behind it. How bright each part is comes from its normals: see [`soft_disc`].
+    pub soft: bxr.MaterialId
+    /// The moon's face, painted the same way, but solid. White is three times as bright.
+    pub moon: bxr.MaterialId
+    /// Bodies, bones, iron: black, with a red edge.
+    pub shadow: bxr.MaterialId
+    /// Wings and capes. The instance param says how much moon comes through.
+    pub membrane: bxr.MaterialId
+    pub bone: bxr.MaterialId
+    pub wood: bxr.MaterialId
+    pub ruby: bxr.MaterialId
+    /// Wet, for droplets and ribbons.
+    pub blood: bxr.MaterialId
+}
+
+/// What [`soft_disc`] and the moon divide out: a GLOW surface seen face on shows this share.
+const FACE: f32 = 0.45
+
+pub fn Looks.new(mut w: bxr.World) -> Looks {
+    let glow = bxr.abi.SHADE_GLOW
+    let additive = bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED
+    let l = Looks {
+        stone: w.material(bxr.Material { color: math.Vec3.new(0.050, 0.030, 0.036), roughness: 0.62 })
+        ink: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_TWO_SIDED })
+        moon: w.material(bxr.Material { shade: glow, emissive: math.Vec3.splat(3.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0) })
+        shadow: w.material(rim(false))
+        membrane: w.material(bxr.Material {
+            shade: glow, flags: bxr.abi.MATF_TWO_SIDED, color: math.Vec3.new(0.62, 0.012, 0.016)
+            emissive: math.Vec3.ONE, params: math.Vec4.new(0.55, 1.0, 0.0, 0.0)
+        })
+        bone: w.material(bxr.Material { shade: glow, color: math.Vec3.new(0.80, 0.50, 0.33), emissive: math.Vec3.ONE, params: math.Vec4.new(-0.3, 1.2, 0.0, 0.0) })
+        wood: w.material(bxr.Material { shade: glow, color: math.Vec3.new(0.12, 0.014, 0.010), emissive: math.Vec3.ONE, params: math.Vec4.new(5.0, 3.0, 0.0, 0.0) })
+        ruby: w.material(bxr.Material { shade: glow, color: math.Vec3.new(1.7, 0.016, 0.020), emissive: math.Vec3.ONE, params: math.Vec4.new(-0.40, 0.5, 0.0, 0.0) })
+        // Nearly black where you look into it, bright where the moon comes through the edge.
+        blood: w.material(bxr.Material {
+            shade: glow, color: math.Vec3.new(0.075, 0.0016, 0.0030), emissive: math.Vec3.ONE, params: math.Vec4.new(15.0, 2.4, 0.0, 0.0)
+        })
+        soft: w.material(bxr.Material {
+            shade: glow, flags: additive, emissive: math.Vec3.splat(4.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0)
+        })
+        wash: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 2 })
+    }
+    l
+}
+
+/// The shadow material. Clear lenses can't show black, so there its edges have to carry the shape.
+priv fn rim(clear: bool) -> bxr.Material {
+    bxr.Material {
+        shade: bxr.abi.SHADE_GLOW
+        color: if clear { math.Vec3.new(0.12, 0.012, 0.012) } else { math.Vec3.new(0.013, 0.0016, 0.0020) }
+        emissive: math.Vec3.ONE
+        params: if clear { math.Vec4.new(9.0, 1.6, 0.0, 0.0) } else { math.Vec4.new(22.0, 3.2, 0.0, 0.0) }
+    }
+}
+
+pub fn Looks.for_blend(l: Looks, mut w: bxr.World, blend: u32) {
+    w.update_material(l.shadow, rim(blend == bxr.abi.BLEND_ADDITIVE))
+}
+
+// ── Meshes whose normals are paint ─────────────────────────────────────────────────────────────
+
+/// A normal that a GLOW surface facing `toward` shows at brightness `b`, 0 to 1. `lean` is any
+/// direction across the surface.
+pub fn painted(toward: math.Vec3, lean: math.Vec3, b: f32) -> math.Vec3 {
+    let k = std.f32.clamp(b, -0.1, 1.0)
+    let side = lean.sub(toward.scale(lean.dot(toward))).try_normalize() ?? toward.cross(math.Vec3.new(0.3, 0.9, 0.2)).normalize_or_zero()
+    toward.scale(k).add(side.scale(std.f32.sqrt(1.0 - k * k))).normalize_or_zero()
+}
+
+/// A disc one metre in radius that fades from its middle to nothing at its edge, facing +Z.
+/// `hard` is how much of it is evenly bright first.
+pub fn soft_disc(hard: f32, power: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rings: u64 = 9
+    let sides: u64 = 28
+    let _ = m.vertex(math.Vec3.ZERO, math.Vec3.Z, 0.5, 0.5)
+    for r in 1..rings + 1 {
+        let far = r.to_f32() / rings.to_f32()
+        let fade = std.f32.clamp((1.0 - far) / (1.0 - hard), 0.0, 1.0)
+        for s in 0..sides {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+            let p = math.Vec3.new(cs * far, sn * far, 0.0)
+            // Leaning along the rim, not out of it, keeps a wide disc right when it fills the view.
+            // Just below nothing at the rim, because a packed normal is a little off and would show.
+            let _ = m.vertex(p, painted(math.Vec3.Z, math.Vec3.new(-sn, cs, 0.0), std.f32.pow(fade, power) - 0.007 * far), 0.5, 0.5)
+        }
+    }
+    for s in 0..sides { m.triangle(0, ring_vertex(1, s, sides), ring_vertex(1, s + 1, sides)) }
+    for r in 1..rings { join(mut m, r, sides) }
+    m
+}
+
+priv fn ring_vertex(r: u64, s: u64, sides: u64) -> u32 { (1 + (r - 1) * sides + s % sides).to_u32() }
+
+priv fn join(mut m: bxr.geo.Mesh, r: u64, sides: u64) {
+    for s in 0..sides {
+        let a = ring_vertex(r, s, sides)
+        let b = ring_vertex(r, s + 1, sides)
+        let c = ring_vertex(r + 1, s, sides)
+        let d = ring_vertex(r + 1, s + 1, sides)
+        m.triangle(a, c, d)
+        m.triangle(a, d, b)
+    }
+}
+
+/// A hoop of light one metre across its bright line, for shockwaves and portals. Faces +Z.
+pub fn soft_ring(width: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let sides: u64 = 48
+    let steps: u64 = 6
+    for r in 0..=steps {
+        let t = r.to_f32() / steps.to_f32() * 2.0 - 1.0
+        let b = (1.0 - t.abs()) * (1.0 - t.abs())
+        for s in 0..=sides {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+            let out = math.Vec3.new(cs, sn, 0.0)
+            let _ = m.vertex(out.scale(1.0 + t * width), painted(math.Vec3.Z, math.Vec3.new(-sn, cs, 0.0), b), 0.5, 0.5)
+        }
+    }
+    let row = sides + 1
+    for r in 0..steps {
+        for s in 0..sides {
+            let a = (r * row + s).to_u32()
+            let c = ((r + 1) * row + s).to_u32()
+            m.triangle(a, c, c + 1)
+            m.triangle(a, c + 1, a + 1)
+        }
+    }
+    m
+}
+
+/// The moon: a disc of radius 1 whose seas, craters and rays are painted in its normals.
+pub fn moon_face() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rings: u64 = 46
+    let sides: u64 = 110
+    let _ = m.vertex(math.Vec3.ZERO, painted(math.Vec3.Z, math.Vec3.X, moonlight(0.0, 0.0)), 0.5, 0.5)
+    for r in 1..rings + 1 {
+        let far = r.to_f32() / rings.to_f32()
+        for s in 0..sides {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+            let p = math.Vec3.new(cs * far, sn * far, 0.0)
+            let _ = m.vertex(p, painted(math.Vec3.Z, math.Vec3.new(-sn, cs, 0.0), moonlight(p.x, p.y)), 0.5, 0.5)
+        }
+    }
+    for s in 0..sides { m.triangle(0, ring_vertex(1, s, sides), ring_vertex(1, s + 1, sides)) }
+    for r in 1..rings { join(mut m, r, sides) }
+    m
+}
+
+priv fn moonlight(x: f32, y: f32) -> f32 {
+    let far = std.f32.sqrt(x * x + y * y)
+    let seas = bxr.geo.fbm2(11, x * 1.5 + 3.1, y * 1.5 - 1.7, 3)
+    let grain = bxr.geo.fbm2(5, x * 7.0, y * 7.0, 3)
+    let b = 0.78 + grain * 0.13 - std.f32.smoothstep(0.02, 0.24, seas) * 0.46
+    let craters: [math.Vec3; 7] = [
+        math.Vec3.new(-0.28, -0.60, 0.11), math.Vec3.new(0.42, -0.34, 0.075), math.Vec3.new(0.12, 0.62, 0.09),
+        math.Vec3.new(-0.62, 0.18, 0.07), math.Vec3.new(0.66, 0.30, 0.085), math.Vec3.new(-0.10, -0.12, 0.055),
+        math.Vec3.new(0.16, -0.74, 0.06),
+    ]
+    for c in craters {
+        let d = std.f32.hypot(x - c.x, y - c.y) / c.z
+        if d < 2.2 { b += 0.26 * std.f32.exp(-(d - 1.0) * (d - 1.0) * 9.0) - 0.16 * std.f32.exp(-d * d * 2.5) }
+    }
+    // Rays from the largest crater.
+    let dx = x - craters[0].x
+    let dy = y - craters[0].y
+    let reach = std.f32.hypot(dx, dy)
+    let spoke = std.f32.pow(std.f32.sin(std.f32.atan2(dy, dx) * 5.5 + 0.7).abs(), 9.0)
+    b += spoke * 0.20 * std.f32.exp(-reach * 1.9) * std.f32.smoothstep(0.10, 0.2, reach)
+    // The limb darkens, more on the lower left, so it reads as a ball.
+    b *= 1.0 - 0.5 * std.f32.pow(far, 5.0)
+    b *= 0.86 + 0.16 * (x * 0.4 + y * 0.6)
+    std.f32.clamp(b, 0.06, 1.0)
+}
+
+/// A curved band of mist round the origin. It is brightest at `mid` and gone at `low` and `high`.
+pub fn mist_band(radius: f32, low: f32, mid: f32, high: f32, half: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let cols: u64 = 30
+    let rows: u64 = 8
+    for r in 0..=rows {
+        let t = r.to_f32() / rows.to_f32()
+        for c in 0..=cols {
+            let a = (c.to_f32() / cols.to_f32() * 2.0 - 1.0) * half
+            let (sn, cs) = std.f32.sin_cos(a)
+            let swell = bxr.geo.simplex2(3, a * 4.0, radius) * 0.22 * (high - mid)
+            let y = low + (high - low) * t
+            let b = if y < mid {
+                std.f32.smoothstep(low, mid, y)
+            } else {
+                std.f32.pow(std.f32.clamp(1.0 - (y - mid) / (high - mid + swell), 0.0, 1.0), 2.2)
+            }
+            let ends = std.f32.clamp((1.0 - (c.to_f32() / cols.to_f32() * 2.0 - 1.0).abs()) * 5.0, 0.0, 1.0)
+            let p = math.Vec3.new(sn * radius, y, -cs * radius)
+            let toward = math.Vec3.new(0.0, 1.6, 0.0).sub(p).normalize_or_zero()
+            let _ = m.vertex(p, painted(toward, math.Vec3.Y, b * ends), 0.5, 0.5)
+        }
+    }
+    let row = cols + 1
+    for r in 0..rows {
+        for c in 0..cols {
+            let a = (r * row + c).to_u32()
+            let d = ((r + 1) * row + c).to_u32()
+            m.triangle(a, a + 1, d + 1)
+            m.triangle(a, d + 1, d)
+        }
+    }
+    m
+}
+
+// ── Cut-outs ───────────────────────────────────────────────────────────────────────────────────
+
+/// A flat shape fanned out from `points[0]`, on XZ with +Y up. `lift` raises a point by its distance
+/// from the middle.
+pub fn fan(points: [math.Vec2], lift: |math.Vec2| -> f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for p in points { let _ = m.vertex(math.Vec3.new(p.x, lift(p), p.y), math.Vec3.Y, 0.5, 0.5) }
+    for i in 1..points.len() - 1 { m.triangle(0, (i + 1).to_u32(), i.to_u32()) }
+    m.recompute_normals()
+    m
+}
+
+/// A mesh and its mirror image across X.
+pub fn mirrored(m: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    let both = bxr.geo.Mesh.new()
+    both.append(m)
+    let first = both.vertex_count().to_u32()
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let _ = both.vertex(math.Vec3.new(-p.x, p.y, p.z), math.Vec3.new(-n.x, n.y, n.z), 0.5, 0.5)
+    }
+    for t in 0..m.triangle_count() {
+        both.triangle(first + m.indices[t * 3], first + m.indices[t * 3 + 2], first + m.indices[t * 3 + 1])
+    }
+    both
+}
+
+/// A tapering bone from `a` to `b`: a three-sided spike.
+pub fn spike(mut m: bxr.geo.Mesh, a: math.Vec3, b: math.Vec3, thick: f32, thin: f32) {
+    let q = bxr.anim.look_rotation(b.sub(a), math.Vec3.Y)
+    let first = m.vertex_count().to_u32()
+    for i in 0..3u64 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() / 3.0 * std.f32.TAU + 0.5)
+        let out = q.mul_vec3(math.Vec3.new(cs, sn, 0.0))
+        let _ = m.vertex(a.add(out.scale(thick)), out, 0.5, 0.5)
+        let _ = m.vertex(b.add(out.scale(thin)), out, 0.5, 0.5)
+    }
+    for i in 0..3u32 {
+        let j = (i + 1) % 3
+        m.triangle(first + i * 2, first + j * 2 + 1, first + j * 2)
+        m.triangle(first + i * 2, first + i * 2 + 1, first + j * 2 + 1)
+    }
+}
+
+pub fn at(p: math.Vec3) -> math.Transform { math.Transform.from_translation(p) }
+
+pub fn sized(scale: math.Vec3, turn: math.Quat, p: math.Vec3) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(scale, turn, p)
+}

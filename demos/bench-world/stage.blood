@@ -1,0 +1,233 @@
+/// What the climbing benchmark looks like: a load to draw, and a board that says how it went.
+namespace bench_world
+
+const PAIRS: u64 = 480
+const SHAPES: u64 = 15
+/// Triangles in one ball, so that a thousand thousands is 500 of them.
+const BALL: u32 = 2000
+
+pub struct Stage {
+    board: bxr.ui.Panel
+    status: bxr.ui.Id
+    rows: Vec<bxr.ui.Id>
+    foot: bxr.ui.Id
+    /// One entity for every mesh and material there is, so each is a draw of its own.
+    pairs: Vec<bxr.Entity>
+    cube: bxr.MeshId
+    ball: bxr.MeshId
+    sheet: bxr.MeshId
+    clay: bxr.MaterialId
+    glass: bxr.MaterialId
+    /// The batch of the current load.
+    batch: Option<bxr.Batch>
+    /// What `batch` holds: a load, `IDLE` or `NOTHING`.
+    holds: u64
+    shown: u32
+    said: (Phase, u64, u32)
+    pressed: bool
+    /// The most Blood took in a frame, from what the page reported.
+    blood_ms: f32
+}
+
+const IDLE: u64 = 98
+const NOTHING: u64 = 99
+const IDLE_COUNT: u64 = 1400
+
+fn Stage.new(mut w: bxr.World) -> Stage {
+    w.env = bxr.Env {
+        sky_top: bxr.ui.light(0x16323a, 1.0)
+        sky_horizon: bxr.ui.light(0xd9a066, 1.0)
+        sky_ground: bxr.ui.light(0x1d2426, 1.0)
+        ..bxr.Env {}
+    }
+    // Sized to be read from 1.7 m.
+    let day = bxr.ui.Theme { surface: 0x142a30, rim: 0xd9a066, title: 0.05, body: 0.036, note: 0.036, radius: 0.04, ..bxr.ui.Theme {} }
+    let clear = bxr.ui.Theme { title: 0.05, body: 0.036, note: 0.036, radius: 0.04, ..bxr.ui.Theme.additive() }
+    let kit = bxr.ui.Kit.with_themes(mut w, day, clear)
+    let board = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 1.5, padding: 0.07, gap: 0.035 })
+    let _ = board.title("What can this display draw?")
+    let status = board.label("Pull the trigger, pinch or click to start. It takes up to a minute and a half.")
+    let rows: Vec<bxr.ui.Id> = []
+    for i in 0..LOADS { rows.push(board.label("${NAMES[i]}: not measured yet")) }
+    let foot = board.note("Look straight ahead. The picture may stutter at times: that is what it looks for.")
+    board.build(mut w, bxr.input.Pose { pos: math.Vec3.new(0.0, 1.55, -1.7), rot: math.Quat.IDENTITY })
+
+    let shapes: Vec<bxr.MeshId> = []
+    for i in 0..SHAPES { shapes.push(w.mesh(bxr.geo.cuboid(math.Vec3.new(0.16, 0.10 + i.to_f32() * 0.01, 0.16)))) }
+    let paints: Vec<bxr.MaterialId> = []
+    for i in 0..PAIRS / SHAPES {
+        let t = i.to_f32() / 31.0
+        paints.push(w.material(bxr.Material { color: math.Vec3.new(0.75 - t * 0.6, 0.18 + t * 0.12, 0.06 + t * 0.24), roughness: 0.5 }))
+    }
+    let pairs: Vec<bxr.Entity> = []
+    for i in 0..PAIRS {
+        let e = w.spawn(shapes[i % SHAPES], paints[i / SHAPES], ahead(i))
+        w.set_shown(e, false)
+        pairs.push(e)
+    }
+    Stage {
+        board, status, rows, foot, pairs
+        cube: shapes[0]
+        ball: w.mesh(bxr.geo.sphere(0.07, 50, 21))
+        sheet: w.mesh(bxr.geo.quad(60.0, 60.0))
+        clay: paints[3]
+        glass: w.material(bxr.Material {
+            color: math.Vec3.new(0.3, 0.5, 0.5), opacity: 0.04, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
+        })
+        batch: .None, holds: NOTHING, shown: 0, said: (Phase.Waiting, 0, 0), pressed: true, blood_ms: 0.0
+    }
+}
+
+const NAMES: [str; 4] = ["Draw calls", "Triangles", "Moving things", "Full-view layers"]
+
+@overflow(wrap)
+fn scatter(i: u64) -> math.Vec3 {
+    let h = (i + 1) * 0x9e37_79b9_7f4a_7c15
+    let h = (h ^ (h >> 31)) * 0xbf58_476d_1ce4_e5b9
+    let u = ((h >> 20) & 1023).to_f32()
+    let v = ((h >> 34) & 1023).to_f32()
+    let t = ((h >> 48) & 1023).to_f32()
+    math.Vec3.new(u, v, t).scale(1.0 / 512.0).sub(math.Vec3.ONE)
+}
+
+/// Somewhere in front, past the board and well inside the view of any headset.
+fn ahead(i: u64) -> math.Vec3 {
+    let s = scatter(i)
+    let z = 7.0 + s.z * 3.0
+    math.Vec3.new(s.x * z * 0.55, 1.6 + s.y * z * 0.45, -z)
+}
+
+/// Somewhere all round, at least 4 m away. About a quarter of these is in view.
+fn around(i: u64, time: f32) -> math.Vec3 {
+    let s = scatter(i)
+    let far = 4.0 + 10.0 * (s.z + 1.0)
+    let turn = s.x * std.f32.PI + time * 0.03
+    let flat = (1.0 - s.y * s.y).max(0.0).sqrt() * far
+    math.Vec3.new(turn.sin() * flat, 1.6 + s.y * far + (time + s.x * 9.0).sin() * 0.2, turn.cos() * flat)
+}
+
+/// One frame of the climbing benchmark.
+fn show(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    // Out for the length of the frame, and back at the end of it.
+    let s = std.mem.replace(mut g.stage, .None) ?? Stage.new(mut w)
+    // Any trigger, pinch or click: there is nothing here to aim at.
+    let pressed = f.pointers[0].active || f.pointers[1].active
+    for hand in f.hands { pressed = pressed || hand.buttons & bxr.abi.BTN_TRIGGER != 0 }
+    let idle = g.ladder.phase == .Waiting || g.ladder.phase == .Done
+    if pressed && !s.pressed && idle { g.ladder.start() }
+    s.pressed = pressed
+
+    // A headset has no mouse, so its page leaves there what Blood's last frame took.
+    let blood_ms = if f.mode == bxr.abi.MODE_FLAT { 0.0 } else { f.desktop.look.x }
+    let was = g.ladder.phase
+    g.ladder.frame(f.dt, f.refresh_hz, blood_ms)
+    if g.ladder.phase == .Done && was != .Done { report(g.ladder, mut w, f) }
+    s.load(mut w, g.ladder, f.time)
+    s.say(mut w, g.ladder, f)
+    s.board.update(mut w, f.dt, f.blend)
+    g.stage = .Some(move s)
+}
+
+fn Stage.load(mut s: Stage, mut w: bxr.World, l: Ladder, time: f32) {
+    let wanted = match l.phase {
+        .Waiting | .Done => IDLE
+        .Calm => NOTHING
+        .Rest | .Climb => l.load
+    }
+    if wanted != s.holds {
+        if s.batch is .Some(b) { w.despawn_batch(b) }
+        s.batch = match wanted {
+            IDLE => .Some(w.spawn_batch(s.cube, s.clay, IDLE_COUNT))
+            TRIANGLES => .Some(w.spawn_batch(s.ball, s.clay, (LADDER[TRIANGLES][11] * 1000 / BALL).to_u64()))
+            MOVING => .Some(w.spawn_batch(s.cube, s.clay, LADDER[MOVING][11].to_u64()))
+            LAYERS => .Some(w.spawn_batch(s.sheet, s.glass, LADDER[LAYERS][11].to_u64()))
+            _ => .None
+        }
+        if s.batch is .Some(b) {
+            let pos = w.positions(b)
+            for i in 0..b.len() {
+                pos[i] = if wanted == LAYERS { math.Vec3.new(0.0, 1.6, -3.0 - i.to_f32() * 0.1) } else { ahead(i) }
+            }
+            w.show_first(b, 0)
+        }
+        for e in s.pairs { w.set_shown(e, false) }
+        s.holds = wanted
+        s.shown = 0
+    }
+    let amount = if wanted == IDLE { IDLE_COUNT.to_u32() } else { l.amount() }
+    if amount != s.shown {
+        s.shown = amount
+        for i in 0..PAIRS { w.set_shown(s.pairs[i], wanted == DRAWS && i < amount.to_u64()) }
+        if s.batch is .Some(b) {
+            w.show_first(b, if wanted == TRIANGLES { (amount * 1000 / BALL).to_u64() } else { amount.to_u64() })
+        }
+    }
+    if wanted != MOVING && wanted != IDLE { return }
+    let .Some(b) = s.batch else { return }
+    let turn = math.Quat.from_euler(.Yxz, time * 0.6, time * 0.4, 0.0)
+    let pos = w.positions(b)
+    for i in 0..amount.to_u64() { pos[i] = around(i, time) }
+    let rot = w.rotations(b)
+    for i in 0..amount.to_u64() { rot[i] = turn }
+}
+
+/// How a load's amount reads: triangles are counted in thousands.
+fn worded(load: u64, n: u32) -> str {
+    if load != TRIANGLES { return if n < 1000 { "${n}" } else { "${n / 1000},${n % 1000 / 100}00" } }
+    if n < 1000 { return "${n},000" }
+    "${n / 1000}.${n % 1000 / 100} million"
+}
+
+fn row(load: u64, found: Found) -> str {
+    if found.held == 0 { return "${NAMES[load]}: fewer than ${worded(load, found.missed)}" }
+    let held = worded(load, found.held)
+    if found.missed == 0 { return "${NAMES[load]}: ${held}, the most it tries" }
+    "${NAMES[load]}: ${held} (${worded(load, found.missed)} was too much)"
+}
+
+/// Milliseconds with one decimal.
+fn tenths(ms: f32) -> str {
+    let n = (ms * 10.0 + 0.5).to_u32()
+    "${n / 10}.${n % 10}"
+}
+
+/// Puts words on the board, only when they have changed: making them allocates.
+fn Stage.say(mut s: Stage, mut w: bxr.World, l: Ladder, f: bxr.input.Frame) {
+    let now = (l.phase, l.load, l.amount())
+    if now == s.said { return }
+    let was = s.said
+    s.said = now
+    match l.phase {
+        .Waiting => {}
+        .Calm => {
+            s.board.set_text(mut w, s.status, "Looking at the display when it is easy")
+            for i in 0..LOADS { s.board.set_text(mut w, s.rows[i], "${NAMES[i]}: next") }
+        }
+        .Rest => if l.load > 0 { s.board.set_text(mut w, s.rows[l.load - 1], row(l.load - 1, l.found[l.load - 1])) }
+        .Climb => s.board.set_text(mut w, s.status, "${NAMES[l.load]}: trying ${worded(l.load, l.amount())}")
+        .Done => {
+            s.board.set_text(mut w, s.rows[LOADS - 1], row(LOADS - 1, l.found[LOADS - 1]))
+            s.board.set_text(mut w, s.status, "Done. Please read these numbers out. Press again to repeat.")
+            let hz = l.hz()
+            let calm = if l.calm_late * ONE_IN > l.calm_seen { " It was busy before the test began, so don't trust this." } else { "" }
+            let blood = l.found[MOVING].blood_ms
+            let share = if blood > 0.0 { " Blood took ${tenths(blood)} ms for the moving things." } else { "" }
+            let where = if f.mode == bxr.abi.MODE_FLAT { "This screen, not a headset" } else { "This headset" }
+            let claim = if l.guessed && l.told > 1.0 { " (it says ${(l.told + 0.5).to_u32()})" } else { "" }
+            s.board.set_text(mut w, s.foot, "${where}, at ${hz} frames a second${claim}.${share}${calm}")
+        }
+    }
+    let _ = was
+}
+
+/// Leaves the result for the page, which shows it as text after the headset comes off.
+fn report(l: Ladder, mut w: bxr.World, f: bxr.input.Frame) {
+    let text = ""
+    for i in 0..LOADS {
+        let r = l.found[i]
+        text = "${text}${row(i, r)}; Blood ${tenths(r.blood_ms)} ms\n"
+    }
+    let hz = l.hz()
+    let measured = if l.guessed { " measured, ${(l.told + 0.5).to_u32()} reported" } else { "" }
+    w.save("result", "${text}${hz} Hz${measured}, ${l.calm_late} of ${l.calm_seen} easy frames late, mode ${f.mode}, blend ${f.blend}")
+}
