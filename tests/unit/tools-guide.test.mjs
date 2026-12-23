@@ -15,7 +15,7 @@ test('the guide works, one step at a time', { skip: lacking && `needs ${lacking}
     const checked = run(dir, 'blood', 'check', 'demos/basket');
     assert.equal(checked.code, 0, `after "${heading}"\n${checked.text}`);
   });
-  assert.equal(steps, 4, 'steps with code');
+  assert.equal(steps, 5, 'steps with code');
   const tested = run(dir, 'blood', 'test', 'demos/basket');
   assert.equal(tested.code, 0, tested.text);
   assert.match(tested.text, /passed=2 failed=0/);

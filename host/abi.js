@@ -141,6 +141,7 @@ export const OUT_CULLED = 9;
 export const OUT_TRIANGLES = 10;
 export const OUT_BODIES = 11;
 export const OUT_POINTED = 12;
+export const OUT_WALKS = 13;
 export const OUT_HOLDS = 24;
 export const HOLDS_HAND = 1;
 export const HOLDS_POINTER = 4;
