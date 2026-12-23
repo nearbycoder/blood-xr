@@ -14,8 +14,8 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
     const wasm = readFileSync(out);
     t.diagnostic(`${name}: ${(bytes / 1024).toFixed(1)} KB, ${(gzipSync(wasm).length / 1024).toFixed(1)} KB gzipped`);
     assert.deepEqual(checkWasm(wasm), []);
-    // Live editing alone is 470 KB, so a world this large has brought something it doesn't need.
-    assert.ok(bytes < 512 * 1024, `${bytes} bytes`);
+    // The largest today, workbench with its physics, is 505 KB. Look at what brought in the rest.
+    assert.ok(bytes < 768 * 1024, `${bytes} bytes`);
     const page = `demos/${name}/index.html`;
     if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
   });

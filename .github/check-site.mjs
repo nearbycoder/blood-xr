@@ -66,6 +66,7 @@ export function checkSite(folder) {
     const found = [];
     const { size } = statSync(file);
     bytesInAll += size;
+    if (/(^|\/)\.(?!well-known\/|nojekyll$)/.test(relative(folder, file))) found.push('is hidden, so it was probably not meant to be published');
     if (size > LARGEST) found.push(`is ${Math.round(size / 1e6)} MB`);
     if (/^(sitemap.*\.xml|robots\.txt)$/.test(entry.name)) {
       for (const [, url] of readFileSync(file, 'utf8').matchAll(/(?:<loc>|^sitemap:)\s*([^<\s]+)/gim)) found.push(...checkAddress('address', url));
