@@ -1,0 +1,132 @@
+/// A picture taken from above shows a thing that leans toward the camera, and so would its solid. This finds
+/// the turn on which it stands: its middle over what touches the ground, and the ground touched widely.
+namespace bxr.sculpt
+
+/// A turn about the picture's own left-to-right line, and then a smaller one within the picture.
+pub struct Stance { pub back: f32, pub roll: f32 }
+
+/// Whoever takes a picture stands above a thing far more often than below it. Radians, as everywhere.
+const HIGHEST: f32 = 0.98
+const LOWEST: f32 = -0.18
+const ROLL: f32 = 0.16
+/// How far apart the turns are that it tries, first and then round the best.
+const STEP: f32 = 0.0524
+const FINE: f32 = 0.0131
+/// This near to the lowest point, as a part of the thing's size, is on the ground: nothing it makes is flat.
+const TOUCH: f32 = 0.03
+/// The least part of its outline from above that has to be ground, or it stands on a point.
+const WIDE: f32 = 0.2
+/// What stands as it is already can only be set straight by this much.
+const NUDGE: f32 = 0.2
+/// How much ground a turn has to win for each radian. A camera is rarely held askew.
+const COST: f32 = 0.28
+const ASKEW: f32 = 0.56
+const WAYS: u64 = 32
+
+/// Turns a place or a direction.
+pub fn Stance.apply(s: Stance, p: math.Vec3) -> math.Vec3 {
+    let y = std.f32.cos(s.back) * p.y + std.f32.sin(s.back) * p.z
+    let z = std.f32.cos(s.back) * p.z - std.f32.sin(s.back) * p.y
+    math.Vec3.new(std.f32.cos(s.roll) * p.x - std.f32.sin(s.roll) * y, std.f32.sin(s.roll) * p.x + std.f32.cos(s.roll) * y, z)
+}
+
+/// How to turn it. No turn at all if it never stands, as a bird in the air doesn't.
+pub fn standing(s: Surface) -> Stance {
+    let still = Stance { back: 0.0, roll: 0.0 }
+    if s.at.len() == 0 { return still }
+    let lo = s.at[0]
+    let hi = s.at[0]
+    for p in s.at { lo = lo.min(p); hi = hi.max(p) }
+    let d = hi.sub(lo)
+    let size = std.f32.max(d.x, std.f32.max(d.y, d.z))
+    let mid = middle(s)
+    let ways: Vec<math.Vec2> = Vec.from_fn(WAYS, { k => let a = k.to_f32() * 6.2831853 / 32.0; math.Vec2.new(std.f32.cos(a), std.f32.sin(a)) })
+
+    let now = ground(s.at, mid, still, size * TOUCH, ways)
+    let stands = now >= WIDE * 0.5
+    let best = still
+    let most: f32 = if stands { now } else { 0.05 }
+    let limit: f32 = if stands { NUDGE } else { HIGHEST }
+    let back = LOWEST
+    while back <= limit {
+        let roll = -ROLL
+        while roll <= ROLL {
+            let t = Stance { back: back, roll: roll }
+            let g = ground(s.at, mid, t, size * TOUCH, ways)
+            let worth = g - t.cost()
+            if g >= WIDE && worth > most { most = worth; best = t }
+            roll += STEP
+        }
+        back += STEP
+    }
+    if best.back == 0.0 && best.roll == 0.0 { return still }
+    // Closer, and with less of it counted as ground, so that the widest foot lies flat.
+    let near = best
+    most = 0.0
+    for i in 0..9u64 { for j in 0..9u64 {
+        let t = Stance { back: near.back + (i.to_f32() - 4.0) * FINE, roll: near.roll + (j.to_f32() - 4.0) * FINE }
+        let worth = ground(s.at, mid, t, size * TOUCH * 0.5, ways) - t.cost()
+        if worth > most { most = worth; best = t }
+    } }
+    best
+}
+
+priv fn Stance.cost(s: Stance) -> f32 { std.f32.abs(s.back) * COST + std.f32.abs(s.roll) * ASKEW }
+
+/// The middle of its weight, as if it were filled.
+priv fn middle(s: Surface) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    let all: f32 = 0.0
+    let from = s.at[0]
+    for t in 0..s.triangles() {
+        let a = s.at[s.indices[t * 3].to_u64()].sub(from)
+        let b = s.at[s.indices[t * 3 + 1].to_u64()].sub(from)
+        let c = s.at[s.indices[t * 3 + 2].to_u64()].sub(from)
+        let v = a.dot(b.cross(c))
+        sum = sum.add(a.add(b).add(c).scale(v * 0.25))
+        all += v
+    }
+    if std.f32.abs(all) < 0.000001 { from } else { from.add(sum.scale(1.0 / all)) }
+}
+
+/// How much of its outline from above is ground once it's turned, or 0 if it would fall over.
+priv fn ground(at: Vec<math.Vec3>, mid: math.Vec3, s: Stance, touch: f32, ways: Vec<math.Vec2>) -> f32 {
+    // Only its height matters until it's known what touches.
+    let up = math.Vec3.new(std.f32.sin(s.roll), std.f32.cos(s.roll) * std.f32.cos(s.back), std.f32.cos(s.roll) * std.f32.sin(s.back))
+    let low = at[0].dot(up)
+    for p in at { let y = p.dot(up); if y < low { low = y } }
+    let foot = Outline.new()
+    for p in at { if p.dot(up) < low + touch { foot.add(s.apply(p), ways) } }
+    let m = s.apply(mid)
+    if !foot.holds(m.x, m.z) { return 0.0 }
+    let whole = Outline.new()
+    for i in 0..at.len() { if i % 8 == 0 { whole.add(s.apply(at[i]), ways) } }
+    std.num.min(foot.area() / std.f32.max(whole.area(), 0.000001), 1.0)
+}
+
+/// The farthest points of a few on the ground, one each way, which is their outline near enough.
+priv struct Outline { x: [f32; 32], y: [f32; 32], far: [f32; 32] }
+
+priv fn Outline.new() -> Outline { Outline { x: [0.0f32; 32], y: [0.0f32; 32], far: [-1000000.0f32; 32] } }
+
+priv fn Outline.add(mut o: Outline, p: math.Vec3, ways: Vec<math.Vec2>) {
+    for k in 0..WAYS {
+        let d = p.x * ways[k].x + p.z * ways[k].y
+        if d > o.far[k] { o.far[k] = d; o.x[k] = p.x; o.y[k] = p.z }
+    }
+}
+
+priv fn Outline.area(o: Outline) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..WAYS { let n = (k + 1) % WAYS; sum += o.x[k] * o.y[n] - o.y[k] * o.x[n] }
+    sum * 0.5
+}
+
+/// Whether a point is inside.
+priv fn Outline.holds(o: Outline, x: f32, y: f32) -> bool {
+    for k in 0..WAYS {
+        let n = (k + 1) % WAYS
+        if (o.x[n] - o.x[k]) * (y - o.y[k]) - (o.y[n] - o.y[k]) * (x - o.x[k]) < 0.0 { return false }
+    }
+    true
+}
