@@ -58,8 +58,11 @@ test('Blood shown on the site is copied from code that compiles', () => {
 });
 
 test('only worlds that were built are on the site', () => {
-  const ids = [...page('demos').matchAll(/<article class="world"/g)].length;
-  assert.equal(ids, readdirSync(join(SITE, 'dist')).filter((file) => file !== 'menu.wasm' && !file.endsWith('.edit.wasm')).length);
+  const cards = [...page('demos').matchAll(/<article class="world" id="([^"]+)"/g)].map((m) => m[1]);
+  const built = readdirSync(join(SITE, 'dist')).filter((file) => file !== 'menu.wasm' && !file.endsWith('.edit.wasm')).map((file) => basename(file, '.wasm'));
+  // A new world of one's own begins in `blank`, which is nothing to look at.
+  assert.deepEqual([...cards, 'blank'].sort(), built.sort());
+  assert.ok(!page('').includes('demos/blank/') && !readFileSync(join(SITE, 'sitemap.xml'), 'utf8').includes('demos/blank/'));
 });
 
 test('sound files are on the site once, and no page fetches one by itself', async (t) => {

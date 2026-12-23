@@ -10,7 +10,7 @@ const places = [...list.matchAll(/Place \{ name: "([^"]*)", folder: "([^"]*)", m
   .map(([, name, folder, mini]) => ({ name, folder, mini }));
 const open = places.filter((p) => p.folder);
 /** Worlds that aren't for visitors, and the atrium itself. */
-const NOT_SHOWN = ['atrium', 'bench-world'];
+const NOT_SHOWN = ['atrium', 'bench-world', 'blank'];
 
 test('every arch leads to a world that exists', () => {
   assert.equal(places.length, 12);

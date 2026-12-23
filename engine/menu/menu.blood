@@ -9,7 +9,7 @@ const BELOW: f32 = 0.13
 /// Until it is pinned it stays put for a glance or a lean, and comes along when the person turns or walks away.
 const FOLLOW: bxr.ui.Follow = bxr.ui.Follow { distance: AHEAD, drop: BELOW, slack: 0.85, loose: 0.45, rate: 3.0, patience: 0.6 }
 /// From the pool's middle to the bar it is moved by, which leaves room for what drips.
-const HANGS: f32 = 0.243
+const HANGS: f32 = 0.278
 /// How near a finger has to come to be touching, rather than pointing.
 const NEAR: f32 = 0.055
 const BEHIND: f32 = 0.06
@@ -22,6 +22,9 @@ const DROP_REACH: f32 = 0.034
 /// Seconds in a session before the hint, and how long it stays.
 const HINT_AFTER: f32 = 2.5
 const HINT_FOR: f32 = 10.0
+/// Seconds in sight for the line near the left hand that each session begins with, and how long it waits to be seen.
+const TOLD_FOR: f32 = 5.0
+const TOLD_BY: f32 = 30.0
 /// Kept on the device once the hint has been seen, for every world on the site.
 const SEEN: str = "bxr.menu"
 
@@ -35,6 +38,15 @@ struct Hint {
     shown: bool = false
     bare: bool = false
     at: bxr.input.Pose = bxr.input.Pose.IDENTITY
+}
+
+/// What the line near the hand is made of, and the seconds it has left: in sight, and in all.
+struct Told {
+    slab: Wet
+    words: bxr.ui.Text
+    left: f32 = 0.0
+    by: f32 = 0.0
+    shown: bool = false
 }
 
 pub struct Menu {
@@ -53,6 +65,7 @@ pub struct Menu {
     veiled: f32 = 0.0
     hint: Hint
     wait: Wait
+    told: Told
     open: bool = false
     /// 0 to 1 while it opens.
     grown: f32 = 0.0
@@ -91,6 +104,12 @@ pub fn Menu.new() -> Menu {
         drop: Wet.new(mut w, look, bead, look.hot)
         words: bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0165, color: BONE, anchor: .Middle })
     }
+    let strip = form(mut w, raised(outline(0.204, 0.036, 0.017, []), 0.008, FACE))
+    let told = Told {
+        slab: Wet.new(mut w, look, strip, look.pool)
+        words: plain(look, mut w, 0.0145, .Center, BONE)
+    }
+    told.words.set(mut w, "☰ opens the menu")
     let drop = Wet.new(mut w, look, bead, look.hot)
     let drop_name = plain(look, mut w, 0.012, .Center, BONE)
     let pool_wet = Wet.new(mut w, look, pool, look.pool)
@@ -101,7 +120,7 @@ pub fn Menu.new() -> Menu {
     let wait = Wait.new(mut w, look)
     drop_name.set(mut w, "Menu")
     let holder = bxr.ui.Holder.new(mut w, look.kit, bxr.ui.HolderStyle { width: WIDE, rise: HANGS, control: 0.044, space: .Room, follow: FOLLOW })
-    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, hands, drop, drop_name, pool: pool_wet, veil, hint, wait, holder }
+    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, hands, drop, drop_name, pool: pool_wet, veil, hint, wait, told, holder }
 }
 
 pub fn Menu.is_open(m: Menu) -> bool { m.open }
@@ -122,8 +141,9 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     let asked = m.wrist.watch(input, hand, m.reach[other].caught && m.reach[other].over == DROP, dt)
     let sudden = (state & (bxr.abi.MENU_CLOSE | bxr.abi.MENU_OPEN)) != 0
     let new = (state & bxr.abi.MENU_NEW) != 0 && !m.hint.over && !m.wait.on()
+    if (state & bxr.abi.MENU_ARRIVED) != 0 { m.told.left = TOLD_FOR; m.told.by = TOLD_BY }
     // Nothing to see or do, which is nearly always.
-    if !m.open && m.wrist.up == 0.0 && !new && !sudden && !asked && m.veiled == 0.0 && !m.reach[0].caught && !m.reach[1].caught && !m.wait.up() {
+    if !m.open && m.wrist.up == 0.0 && !new && !sudden && !asked && m.veiled == 0.0 && m.told.left <= 0.0 && !m.reach[0].caught && !m.reach[1].caught && !m.wait.up() {
         if m.awake { m.sleep() }
         return (0, false)
     }
@@ -137,7 +157,11 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     m.know(f, state)
     if m.wait.offers() && !m.open { m.turn(f, input, true) }
     if m.open && m.pages.page == .Waiting { if !m.wait.on() { m.turn(f, input, false) } else if news { m.lay_out() } }
-    if asked || (state & bxr.abi.MENU_OPEN) != 0 && !m.open { m.turn(f, input, !m.open) }
+    if asked { m.turn(f, input, !m.open) }
+    if (state & bxr.abi.MENU_OPEN) != 0 {
+        // The room may have begun somewhere else since it was opened.
+        if m.open { m.arrive(f, input) } else { m.turn(f, input, true) }
+    }
     if (state & bxr.abi.MENU_CLOSE) != 0 && m.open { m.turn(f, input, false) }
     // There is nothing to change while the menu is in the way. Until then it says how that is going.
     if m.open && m.pages.eager && m.known.has(bxr.abi.MENU_EDITING) { m.turn(f, input, false) }
@@ -152,6 +176,7 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     m.wait.draw(mut m.world, f, dt, m.open)
     m.draw(f, input, dt, hand)
     if new { m.teach(f, dt, hand) } else if m.hint.shown { m.hint_off() }
+    m.tell(f, dt)
 
     let holds: u32 = if m.open { bxr.abi.HOLDS_OPEN } else { 0 }
     for i in 0..2u64 {
@@ -170,10 +195,13 @@ priv fn Menu.sleep(mut m: Menu) {
     m.wrist.up = 0.0
     m.show_drop(false)
     m.hint_off()
+    m.told.left = 0.0
+    m.told_off()
 }
 
 priv fn Menu.know(mut m: Menu, f: bxr.input.Frame, state: u32) {
-    let k = Known { state: state & (bxr.abi.MENU_CLOSE - 1 | bxr.abi.MENU_EDITS | bxr.abi.MENU_EDITING | bxr.abi.MENU_RUNS | bxr.abi.MENU_CHANGED | bxr.abi.MENU_FETCHING | bxr.abi.MENU_NO_EDITS), choices: f.choices, ar: f.mode == bxr.abi.MODE_AR }
+    // All but what is only there for a frame.
+    let k = Known { state: state - (state & (bxr.abi.MENU_CLOSE | bxr.abi.MENU_OPEN | bxr.abi.MENU_ARRIVED)), choices: f.choices, ar: f.mode == bxr.abi.MODE_AR }
     if k == m.known { return }
     m.known = k
     if m.open { m.lay_out() }
@@ -439,6 +467,8 @@ priv fn Menu.act(mut m: Menu, f: bxr.input.Frame, input: [f32], a: Act) {
         .Back => m.world.go_back()
         .Home => m.world.go_home()
         .Leave => m.world.exit()
+        .Room => m.world.see_room(true)
+        .World => m.world.see_room(false)
         .Open(page) => m.go(page)
         .Choose(choice, value) => m.world.choose(choice, value.to_f32())
         .Edit => {
@@ -466,7 +496,7 @@ priv fn ease(from: f32, to: f32, k: f32) -> f32 {
 priv fn Menu.draw(mut m: Menu, f: bxr.input.Frame, input: [f32], dt: f32, wearer: u64) {
     let k = 1.0 - std.f32.exp(-dt * 16.0)
     // Added light can't darken a room.
-    let dark: f32 = if m.open && f.blend != bxr.abi.BLEND_ADDITIVE && !m.wait.on() { 0.62 } else { 0.0 }
+    let dark: f32 = if m.open && !m.wait.on() && !m.known.has(bxr.abi.MENU_ROOM) && f.blend != bxr.abi.BLEND_ADDITIVE { 0.62 } else { 0.0 }
     m.veiled = ease(m.veiled, dark, 1.0 - std.f32.exp(-dt * 9.0))
     // The waiting room is as dark as the host says, at once. Where the real room shows it leaves that be.
     let veiled = if f.mode == bxr.abi.MODE_AR { m.veiled } else { std.f32.max(m.veiled, m.wait.dark) }
@@ -588,7 +618,7 @@ priv fn Menu.teach(mut m: Menu, f: bxr.input.Frame, dt: f32, hand: u64) {
     if !m.hint.shown || bare != m.hint.bare {
         m.hint.words.set(mut m.world, if hand == 1 {
             if bare { "Menu: turn the inside of your\nright wrist to your face" } else { "Menu: look at the back of\nyour right hand" }
-        } else if bare { "Menu: turn the inside of your\nleft wrist to your face" } else { "Menu: look at the back of\nyour left hand" })
+        } else if bare { "Menu: turn the inside of your\nleft wrist to your face" } else if m.known.has(bxr.abi.MENU_BUTTON) { "Menu: press ☰ on the\nleft controller" } else { "Menu: look at the back of\nyour left hand" })
         m.hint.bare = bare
         if !m.hint.shown {
             m.hint.shown = true
@@ -610,4 +640,44 @@ priv fn Menu.teach(mut m: Menu, f: bxr.input.Frame, dt: f32, hand: u64) {
     m.hint.drop.place(mut m.world, bxr.input.Pose { pos: at.point(math.Vec3.new(-0.18, -0.002, FACE).scale(s)), rot: at.rot }, math.Vec3.splat(0.024 * s * beat))
     m.hint.words.show(mut m.world, s >= 1.0)
     m.hint.words.place(mut m.world, bxr.input.Pose { pos: at.point(math.Vec3.new(-0.14, 0.0, FACE + 0.001)), rot: at.rot })
+}
+
+// ── The line near the hand ─────────────────────────────────────────────────────────────────────
+
+priv fn Menu.told_off(mut m: Menu) {
+    if !m.told.shown { return }
+    m.told.shown = false
+    m.told.slab.show(mut m.world, false)
+    m.told.words.show(mut m.world, false)
+}
+
+/// Says over the left controller what its ☰ does. Its time only runs while it can be read, since a hand
+/// hangs out of sight to begin with, and it is over once the menu has been opened.
+priv fn Menu.tell(mut m: Menu, f: bxr.input.Frame, dt: f32) {
+    if m.told.left <= 0.0 { return }
+    if m.open { m.told.left = 0.0; m.told_off(); return }
+    // It isn't about the room between worlds, and can wait until that is over.
+    if m.wait.on() { m.told_off(); return }
+    m.told.by -= dt
+    if m.told.by <= 0.0 { m.told.left = 0.0; m.told_off(); return }
+    let h = m.tracker.hands[0]
+    // Whoever has begun to play needs no line on that hand. One quick move, or a hand that is lost and found,
+    // only hides it for a moment.
+    if m.wrist.swings(m.told.shown) { m.told.left -= dt * 8.0; m.told_off(); return }
+    // A drop that is out has a name of its own there.
+    if !h.live || h.source != .Controller || m.wrist.up > 0.0 { m.told_off(); return }
+    let at = h.grip.pos.add(math.Vec3.new(0.0, 0.085, 0.0))
+    let to = at.sub(f.head.pos)
+    let far = to.length()
+    if far < 0.15 || f.head.forward().dot(to) < far * 0.75 { m.told_off(); return }
+    m.told.left -= dt
+    if m.told.left <= 0.0 { m.told_off(); return }
+    if !m.told.shown {
+        m.told.shown = true
+        m.told.slab.show(mut m.world, true)
+        m.told.words.show(mut m.world, true)
+    }
+    let pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }
+    m.told.slab.place(mut m.world, pose, math.Vec3.ONE)
+    m.told.words.place(mut m.world, bxr.input.Pose { pos: pose.point(math.Vec3.new(0.0, 0.0, FACE + 0.001)), rot: pose.rot })
 }

@@ -16,6 +16,8 @@ const LONGEST_NAME = 24;
  */
 export class Nowhere {
   blank = true;
+  /** Tells the menu that nothing has moved the head. */
+  bare = true;
   input = new Float32Array(abi.IN_WORDS);
   out = new Uint32Array(abi.OUT_WORDS);
   inst = new Float32Array(abi.INSTANCE_STRIDE);

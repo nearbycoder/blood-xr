@@ -8,6 +8,7 @@ import { forEar } from './ear.js';
 import { Figures } from './figures.js';
 import { Log } from './log.js';
 import { Reloader } from '../edit/reload.js';
+import { copyView, encode } from '../picture.js';
 import { Stats } from './stats.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
@@ -41,6 +42,10 @@ export class Client extends EventTarget {
     this.browse = new Browse(this, app, this.figures);
     this.#companion = new Companion(this, app);
     app.addEventListener('edit', (e) => this.#byHand(e.detail));
+    app.addEventListener('world', ({ detail }) => {
+      if (detail.note) this.#note(detail.note);
+      this.send({ type: 'opened', ...this.#where() });
+    });
     this.#reloader = new Reloader(app, this);
     addEventListener('error', (e) => this.#problem('error', e.message || String(e.error)));
     addEventListener('unhandledrejection', (e) => this.#problem('error', String(e.reason?.message ?? e.reason)));
@@ -65,10 +70,13 @@ export class Client extends EventTarget {
     const ws = (this.#ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/live/socket`));
     ws.binaryType = 'arraybuffer';
     this.#heard = performance.now();
-    ws.onopen = () => this.send({ type: 'hello', experience: this.experience, mode: MODES[this.#mode], build: this.#app.build ?? '', page: this.#page, language: navigator.language });
+    ws.onopen = () => this.send({ type: 'hello', ...this.#where(), mode: MODES[this.#mode], page: this.#page, language: navigator.language });
     ws.onmessage = (e) => { this.#heard = performance.now(); if (ws !== this.#ws) return; if (typeof e.data === 'string') this.#take(JSON.parse(e.data)); else this.browse.picture(e.data); };
     ws.onclose = () => { if (ws === this.#ws) this.#lost(); };
   }
+
+  /** What the page runs, for the bridge. */
+  #where() { return { experience: this.experience, build: this.#app.build ?? '', world: this.#app.world?.card ?? null }; }
 
   get experience() { return /([^/]+)\.wasm$/.exec(this.#app.url.pathname)?.[1] ?? ''; }
 
@@ -91,19 +99,14 @@ export class Client extends EventTarget {
   /** `host/run.js` calls this when the page has gone on to another experience. */
   opened() {
     this.#companion.adopt();
+    this.browse.wrap(this.#app.x);
     this.figures.forget();
     this.#reloader = new Reloader(this.#app, this);
     this.#forget();
     this.#set({ stopped: null });
     this.#clicked = this.#atStart = null;
-    // The bridge learns what a page runs when it connects.
-    const ws = this.#ws;
-    this.#ws = null;
-    if (ws) { ws.onclose = ws.onmessage = null; ws.close(); }
-    // The server takes the old connection's end as a refusal.
-    this.decide(false);
-    this.#emit('lost');
-    this.connect();
+    // The line stays open, so whoever asked for another world hears how it went, and the conversation
+    // goes on there. The app's 'world' event tells the bridge.
   }
 
   #lost() {
@@ -182,6 +185,7 @@ export class Client extends EventTarget {
     if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app, this.#companion.panel) };
     if (method === 'stand') return this.figures.place(params.figure, params);
     if (method === 'say') return this.#reply(params);
+    if (method === 'worlds') return (await this.#app.worlds()).do(params);
     if (method === 'reload') {
       const result = await this.#reloader.load(params.url);
       if (result.ok) {
@@ -381,40 +385,25 @@ export class Client extends EventTarget {
     });
   }
 
+  /** How much a headset draws of the world itself, before what live editing puts in front of it. */
+  get ownDraws() {
+    const { panel } = this.#companion;
+    return (panel?.shown ? panel : this.browse.shown ? this.browse : null)?.own.draws;
+  }
+
   #shoot() {
     const { renderer, x } = this.#app;
-    const canvas = this.#canvas;
-    const { width, height } = canvas;
-    if (this.#mode !== 0) {
-      // The headset's own picture can't be read back, so draw the left eye's view again here.
-      const { input } = x;
-      const p = abi.IN_VIEWS + 16;
-      const aspect = Math.abs(input[p + 5] / input[p]) || 1;
-      canvas.width = Math.max(1024, ...this.#shots.map((s) => s.size));
-      canvas.height = Math.round(canvas.width / aspect);
-      // The agent wants to see the world, not its own words in front of it.
-      const { panel } = this.#companion;
-      const { out } = x;
-      const all = out[abi.OUT_DRAWS];
-      if (!this.#shots.some((s) => s.panel)) out[abi.OUT_DRAWS] = panel?.shown ? panel.own.draws : this.browse.shown ? this.browse.own.draws : all;
-      renderer.drawFlat(x);
-      out[abi.OUT_DRAWS] = all;
-    }
-    for (const { size, panel, done, fail } of this.#shots.splice(0)) {
-      const k = Math.min(1, size / Math.max(canvas.width, canvas.height));
-      const copy = new OffscreenCanvas(Math.max(1, Math.round(canvas.width * k)), Math.max(1, Math.round(canvas.height * k)));
-      const c = copy.getContext('2d');
-      c.drawImage(canvas, 0, 0, copy.width, copy.height);
-      copy.convertToBlob({ type: 'image/jpeg', quality: 0.85 }).then(dataUrl).then((url) => done({
+    const inside = this.#mode !== 0;
+    for (const { size, panel: withPanel, done, fail } of this.#shots.splice(0)) {
+      const copy = copyView(renderer, x, this.#canvas, { size, inside, draws: withPanel ? undefined : this.ownDraws });
+      encode(copy, 'image/jpeg', 0.85).then((url) => done({
         image: url.slice(url.indexOf(',') + 1), type: 'image/jpeg', width: copy.width, height: copy.height, mode: MODES[this.#mode],
         // It could have words of a stranger's on it, and whoever reads this should know. The conversation
         // on the panel counts too: it can show what the agent once read, after the agent has forgotten it.
-        ...(this.figures.any || panel && (this.browse.shown || this.log.lines.some((l) => l.web)) ? { web: true } : {}),
+        ...(this.figures.any || (withPanel || !inside) && this.browse.shown || withPanel && this.log.lines.some((l) => l.web) ? { web: true } : {}),
         ...(this.#mode === 2 ? { note: 'The room itself is missing: a page is not allowed to see the cameras.' } : {}),
       }), fail);
     }
-    // Setting a size clears the canvas, so only when it was changed.
-    if (this.#mode !== 0) Object.assign(canvas, { width, height });
   }
 
   #at(e) {
@@ -634,10 +623,3 @@ function turn(pose, x, y, z) {
   const tx = 2 * (b * z - c * y), ty = 2 * (c * x - a * z), tz = 2 * (a * y - b * x);
   return [x + w * tx + b * tz - c * ty, y + w * ty + c * tx - a * tz, z + w * tz + a * ty - b * tx].map(short);
 }
-
-const dataUrl = (blob) => new Promise((done, fail) => {
-  const r = new FileReader();
-  r.onload = () => done(r.result);
-  r.onerror = () => fail(r.error);
-  r.readAsDataURL(blob);
-});

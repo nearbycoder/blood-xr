@@ -7,12 +7,13 @@ import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
 import { Menu } from './menu.js';
 import { canGoBack, follow, goBack, homeOf, isLeaving } from './navigate.js';
+import { Room } from './room.js';
 import { nameOf, Wait } from './wait.js';
 import { settings } from './settings.js';
 import { prepare, start } from './start.js';
 import { createQuality } from './xr/adapt.js';
 import { createXRInput } from './xr/input.js';
-import { openSession, SessionError } from './xr/session.js';
+import { openSession, SessionError, supportedModes } from './xr/session.js';
 
 const LONGEST_STEP = 0.1; // seconds; a stalled tab must not become one giant step
 // Canvas pixels per CSS pixel, by `QUALITY_*`. Phones report 3, which costs twice the pixels for little.
@@ -26,7 +27,13 @@ const FILES = 4000;
 const COMPILING = 12_000;
 /** Frames a new world is drawn behind the dark. What a graphics driver puts off, it does in the first. */
 const BEHIND = 3;
+const NOTICE = 1800; // milliseconds to read why the headset session is about to end
 const LOST_FOR_GOOD = 5000; // milliseconds; a browser that will give the GPU back does it well before this
+
+/** What a world saves under to be told when to save; `World.saves_late` in engine/world. */
+const KEEP = '@keep';
+
+const pictures = () => import('./picture.js');
 
 /** The key is the one in host/edit/store.js, which most visits have no other use for. */
 function hasChanges(url) {
@@ -45,9 +52,10 @@ async function pickRenderer(canvas, { renderer = 'webgl2', font }) {
 /**
  * `edit` events say how changing things by hand stands: `detail` is `{ on, loading, count, note, … }`,
  * where `count` is how many changes this device remembers for the world and `note` is for the person.
+ * `leave` says that the person has left the headset, which a session may end without: see `see`.
  */
 class App extends EventTarget {
-  /** Frames stepped. */
+  /** Frames shown, of the world or of the menu in the person's own room. */
   frames = 0;
   /** What `openSession` returned, while in a headset. */
   xr = null;
@@ -61,6 +69,12 @@ class App extends EventTarget {
   build = null;
   /** What its links and files are relative to. */
   base = null;
+  /** The world of the person's own that this is, or null. It has a `name` and an `id`; see host/worlds. */
+  world = null;
+  #worlds = null;
+  #late = false;
+  #pictures = [];
+  #shoot = null;
   /** The address of the world that leads to all the others, relative to `base`. See `homeOf`. */
   home = null;
   /** What chooses the picture's quality, while in a headset. */
@@ -112,6 +126,17 @@ class App extends EventTarget {
   #presses = new Uint32Array(4);
   /** How "Change things" is coming along, for the menu: `MENU_FETCHING`, `MENU_NO_EDITS` or 0. */
   #fetching = 0;
+  /** The person's own room, while they are in that and not in the world. */
+  #room = null;
+  /** Whether this browser can show it, once it is known. */
+  #sees = null;
+  /** One session is ending so that another can begin. When the last one drew its last frame, for the clock. */
+  #crossing = false;
+  #parted = 0;
+  /** What the menu says meanwhile: `MENU_AGAIN`, `MENU_OUTSIDE` or 0. */
+  #saying = 0;
+  /** The menu has yet to say in this session what ☰ does. */
+  #untold = false;
   #listeners = new AbortController();
 
   constructor(canvas, renderer, options) {
@@ -138,7 +163,8 @@ class App extends EventTarget {
     canvas.addEventListener('pointerdown', wake, { signal });
     canvas.addEventListener('pointerup', wake, { signal });
     canvas.addEventListener('keydown', wake, { signal });
-    document.addEventListener('visibilitychange', () => this.#hear(), { signal });
+    document.addEventListener('visibilitychange', () => { this.#hear(); if (document.hidden) this.keepNow(); }, { signal });
+    addEventListener('pagehide', () => this.keepNow(), { signal });
 
     this.resized = new ResizeObserver(() => this.#resize());
     this.resized.observe(canvas);
@@ -176,10 +202,11 @@ class App extends EventTarget {
    * once they have chosen to return.
    *
    * `base` is what the experience's own links and files are relative to, if not this page. `home` is where
-   * the menu's "All worlds" goes, and `name` is what to call the world.
+   * the menu's "All worlds" goes, and `name` is what to call the world. `world` is the id of a world of the
+   * person's own that starts from it.
    */
-  async open(url, { base = document.baseURI, home = this.home, name } = {}) {
-    const to = { src: new URL(url, base).href, base, home, name };
+  async open(url, { base = document.baseURI, home = this.home, name, world = null } = {}) {
+    const to = { src: new URL(url, base).href, base, home, name, world };
     if (this.xr) {
       const { found, error } = await this.#travel(name ?? nameOf(new URL(base)), async () => to);
       if (found !== null) {
@@ -190,7 +217,8 @@ class App extends EventTarget {
       // The headset came off meanwhile, so it opens on the page.
     }
     const turn = ++this.#opening;
-    const next = await this.#fetch(new URL(to.src));
+    const next = await this.#fetch(to);
+    if (this.world) await this.#worlds.leaving();
     if (turn !== this.#opening) {
       next.x.free();
       return false;
@@ -203,11 +231,16 @@ class App extends EventTarget {
 
   /**
    * Takes somebody in a headset to another world by way of the room. `look` finds out about it: it resolves
-   * to `{ src, base, home, name }`, or to null when there is no world there, and may be asked again. Resolves
-   * to what it found once that is on show, to null if there was nothing or the headset came off, or to false if the person returned to
-   * the world they were in or went somewhere else meanwhile.
+   * to `{ src, base, home, name, world }`, or to null when there is no world there, and may be asked again.
+   * Resolves to what it found once that is on show, to null if there was nothing or the headset came off, or to
+   * false if the person changed their mind or went somewhere else. Rejects if it couldn't be opened, once they
+   * have chosen to return to the world they were in.
    */
-  async travel(name, look) { return (await this.#travel(name, look)).found; }
+  async travel(name, look) {
+    const { found, error } = await this.#travel(name, look);
+    if (error && found === false) throw error;
+    return found;
+  }
 
   #travel(name, look) {
     const turn = ++this.#opening;
@@ -224,6 +257,8 @@ class App extends EventTarget {
     wait.canReturn = Boolean(this.x);
     wait.open(name, this.#name);
     prepare();
+    // The card's picture is taken while the world is still to be seen.
+    const parted = this.world && this.#worlds.leaving().catch(() => {});
     const gone = () => turn !== this.#opening || !this.xr;
     for (;;) {
       let next = null, to = null;
@@ -231,13 +266,19 @@ class App extends EventTarget {
         to = await look();
         // Whoever has overtaken this has the room now. Without a session there is no need for one.
         if (turn !== this.#opening) return { found: false };
-        if (!to || !this.xr) return { found: null };
+        if (!this.xr) return { found: null };
+        if (!to) {
+          // Nothing that opens in a headset. The menu says so, over the world they are in.
+          this.#stay();
+          return { found: null };
+        }
         if (to.name) wait.called(name = to.name);
-        next = await this.#fetch(new URL(to.src), wait);
+        next = await this.#fetch(to, wait);
         if (!gone() && !next.x.supports(this.mode)) {
           throw new ExperienceError('mode', `The experience was not made for ${this.mode === 'immersive-ar' ? 'AR' : 'VR'}.`);
         }
         if (!gone()) await wait.covered();
+        await parted;
         if (gone()) {
           next.x.free();
           return { found: turn === this.#opening ? null : false };
@@ -296,8 +337,11 @@ class App extends EventTarget {
     else this.stay();
   }
 
-  /** Fetches and starts what is at `from`: `{ x, build }`. The room, if somebody waits there, says how it goes. */
-  async #fetch(from, wait = null) {
+  /** Fetches and starts a world: `{ x, build, own }`. The room, if somebody waits there, says how it goes. */
+  async #fetch({ src, world }, wait = null) {
+    const from = new URL(src);
+    const own = world ? await (await this.worlds()).take(world, from) : null;
+    if (own) wait?.called(own.name);
     // A world that was changed on this device opens as the build that can hold the changes.
     // Whatever goes wrong with that, the world opens as it was made.
     const changing = () => this.#changing().catch(() => null);
@@ -305,7 +349,7 @@ class App extends EventTarget {
       arrived: (have, of) => wait.tell(abi.WAIT_LOADING, have, of),
       compiled: () => wait.tell(abi.WAIT_SETTING_UP),
     };
-    let next = hasChanges(from) ? await (await changing())?.fetch(from, on ?? undefined) : null;
+    let next = own || hasChanges(from) ? await (await changing())?.fetch(from, on ?? undefined) : null;
     if (!next) {
       const wasm = fetch(from);
       const answered = wait && this.live?.building(from, () => wait.tell(abi.WAIT_BUILDING));
@@ -313,23 +357,26 @@ class App extends EventTarget {
       const x = await start(wasm, { on: on ?? undefined });
       next = { x, build: (await wasm).headers.get('x-bxr-build') };
     }
-    if (next.x.changeable) await changing();
-    return next;
+    if (own || next.x.changeable) await changing();
+    return { ...next, own };
   }
 
   /** Puts a started experience in place of what `#leaveBehind` took away. */
-  #move({ x: next, build }, { src, base, home, name }) {
+  #move({ x: next, build, own }, { src, base, home, name }) {
     const from = new URL(src);
     this.#last = 0;
+    this.world = own;
     this.url = from;
     this.base = base;
     this.home = home;
     this.build = build;
-    this.#name = name ?? nameOf(new URL(base));
+    this.#name = own?.name ?? name ?? nameOf(new URL(base));
     this.#presses.fill(~0);
     this.#hushed = true;
     this.#prefix = `bxr:${from.pathname}:`;
     this.restoreSaved(next);
+    // It says itself where to stand, and that is counted from the middle of the room.
+    if (own) { this.controls.place(0, 1.6, 0); this.controls.lookAt(0, 1.6, -1); }
     this.#adopt(this.#edit ? this.#edit.opened(next) : next);
     this.#still = false;
     this.#fetching = 0;
@@ -337,6 +384,7 @@ class App extends EventTarget {
     this.quality?.use(settings.quality, next.targetHz);
     this.arrived();
     this.live?.opened();
+    this.tellWorld();
   }
 
   #adopt(next) {
@@ -370,16 +418,17 @@ class App extends EventTarget {
       | (levels.smooth ? abi.MENU_SMOOTH : 0) | (levels.balanced ? abi.MENU_BALANCED : 0) | (levels.sharp ? abi.MENU_SHARP : 0)
       | (wants & abi.WANT_NO_MENU || this.#options.menu === false ? abi.MENU_AWAY : 0)
       | (wants & abi.WANT_MENU_RIGHT ? abi.MENU_RIGHT : 0)
-      | (wants & abi.WANT_RUN_ON ? abi.MENU_RUNS : 0);
+      | (wants & abi.WANT_RUN_ON ? abi.MENU_RUNS : 0)
+      | (this.#sees ? abi.MENU_SEES : 0);
   }
 
   /** Goes back to the experience the person came from, if there is one. */
-  back() { goBack(this); }
+  async back() { if (await this.#inWorld()) goBack(this); }
 
   /** Goes to the world that leads to all the others, if there is one. */
-  goHome() {
+  async goHome() {
     const url = homeOf(this);
-    if (url) this.#follow(url);
+    if (url && await this.#inWorld()) this.#follow(url);
   }
 
   /** Loads the menu. Where there is to be none, it still draws the room. */
@@ -389,6 +438,7 @@ class App extends EventTarget {
       back: () => this.back(),
       home: () => this.goHome(),
       leave: () => this.leave(),
+      room: (on) => this.see(on),
       edit: (how) => this.#change(how),
       wait: (how) => this.#chose(how),
       pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
@@ -438,6 +488,59 @@ class App extends EventTarget {
   /** For a world that starts again under `host/live`: gives it what this device remembers. */
   remembered(x, falls = 1) { this.#edit?.again(x, falls); }
 
+  // ── Worlds of the person's own ───────────────────────────────────────────────────────────────
+
+  /** What makes, saves, opens and lists them. */
+  async worlds() {
+    if (!this.#worlds) {
+      const { Worlds } = await import('./worlds/index.js');
+      this.#worlds ??= new Worlds(this);
+    }
+    return this.#worlds;
+  }
+
+  /** What changes things here, for host/worlds. */
+  editor() { return this.#changing(); }
+
+  /** Says which world of their own this is now, and `note` to the person. */
+  tellWorld(note = '') {
+    if (note) this.editor().then((edit) => edit.tell(note));
+    this.dispatchEvent(new CustomEvent('world', { detail: { world: this.world?.card ?? null, note } }));
+  }
+
+  /**
+   * A picture of what is seen now, as a `data:` address. Rejects when nothing is being drawn.
+   * `{ size, shape, type, quality }`: the longest side in pixels, and width over height.
+   */
+  picture({ size = 480, shape, type = 'image/webp', quality = 0.75 } = {}) {
+    return new Promise((done, fail) => {
+      const timer = setTimeout(fail, 2000, new Error('Nothing is being drawn.'));
+      this.#pictures.push(async (view) => {
+        clearTimeout(timer);
+        try { done(await view({ size, shape }, type, quality)); } catch (error) { fail(error); }
+      });
+    });
+  }
+
+  /** After each drawn frame, while the canvas still holds it. */
+  #picture() {
+    if (this.#shoot) {
+      const shoot = this.#shoot;
+      this.#shoot = null;
+      shoot();
+    }
+    if (this.#pictures.length) this.#takePictures();
+  }
+
+  async #takePictures() {
+    const waiting = this.#pictures.splice(0);
+    const { renderer, x } = this;
+    const { copyView, encode } = await pictures();
+    if (this.x !== x) return;
+    // The next frame, since this one may be gone from the canvas by now.
+    this.#shoot = () => { for (const take of waiting) take((how, type, quality) => encode(copyView(renderer, x, this.#canvas, { ...how, draws: this.live?.ownDraws }), type, quality)); };
+  }
+
   /**
    * Runs `next`, another build of the same experience, from the next frame on. Returns the one it
    * replaces, still alive, so that it can be swapped back. Files that `next` asks for again and the
@@ -475,16 +578,26 @@ class App extends EventTarget {
    * case the next one can't be shown.
    */
   #leaveBehind() {
+    this.keepNow();
     this.#edit?.closing();
+    this.world?.flush();
+    this.#behind = this.x && {
+      world: this.world, late: this.#late,
+      x: this.x, error: this.error, url: this.url, base: this.base, home: this.home, build: this.build,
+      name: this.#name, prefix: this.#prefix, played: this.#played, beat: this.#held[1],
+    };
+    this.#clear();
+  }
+
+  /** Empties the renderer, the sound and what is known here about the experience. */
+  #clear() {
+    this.world = null;
+    this.#late = false;
     this.#loader?.dispose();
     this.#loader = null;
     this.#textures.clear();
     this.#music?.stop();
     this.#music = null;
-    this.#behind = this.x && {
-      x: this.x, error: this.error, url: this.url, base: this.base, home: this.home, build: this.build,
-      name: this.#name, prefix: this.#prefix, played: this.#played, beat: this.#held[1],
-    };
     this.#tune = '';
     this.#played = null;
     this.#files = new Map();
@@ -508,15 +621,15 @@ class App extends EventTarget {
     this.#coming = null;
     const old = this.#behind;
     if (!old) return;
-    // Nobody has seen anything of it, so it goes without ceremony.
-    const failed = this.error ? null : this.x;
-    this.#leaveBehind();
+    // Nobody has seen anything of the other, so there is nothing of it to keep.
+    if (!this.error) this.x?.free();
+    this.#clear();
     this.#behind = null;
-    failed?.free();
-    const { x, name, prefix, played, beat, ...was } = old;
+    const { x, name, prefix, played, beat, late, ...was } = old;
     Object.assign(this, was);
     this.#name = name;
     this.#prefix = prefix;
+    this.#late = late;
     // What it loaded has to be fetched again: the renderer was emptied for the other world.
     x.meshRevs.length = 0;
     x.meshRev = x.materialRev = -1;
@@ -525,6 +638,7 @@ class App extends EventTarget {
     for (const [key, url] of x.loads) this.#load(url, ...key.split(' ').map(Number));
     this.arrived();
     this.live?.opened();
+    this.tellWorld();
     // The room is still up, so the music waits at the beat where it stopped.
     this.#still = this.xr !== null;
     this.#held[1] = beat;
@@ -555,6 +669,8 @@ class App extends EventTarget {
     this.input = input;
     this.quality = quality;
     if (settings.quality) quality.use(settings.quality, x.targetHz);
+    if (!this.#crossing) this.#untold = true;
+    if (this.#sees === null) supportedModes().then(({ ar }) => { this.#sees = ar; this.arrived(); });
     this.arrived();
     this.#last = 0;
     const tick = (now, frame) => {
@@ -575,13 +691,14 @@ class App extends EventTarget {
       const started = performance.now();
       try {
         input.write(frame, pose, this.x.input);
-        if (!this.#step(now)) return;
+        const room = this.#there();
+        if (!(room ? this.#rest(now) : this.#step(now))) return;
         // How long the first frames take says nothing about the rest.
         if (!this.#coming) {
           quality.reading = this.reading;
           quality.update(now, pose);
         }
-        renderer.drawXR(this.x, frame, pose);
+        renderer.drawXR(room ?? this.x, frame, pose);
       } catch (error) {
         if (!this.#coming) this.#fail(error);
         else this.#coming.fail(error);
@@ -594,6 +711,7 @@ class App extends EventTarget {
       }
       this.live?.drawn(now, performance.now() - started);
       this.#edit?.drawn();
+      this.#picture();
     };
     session.requestAnimationFrame(tick);
     return xr;
@@ -607,8 +725,7 @@ class App extends EventTarget {
     if (!this.#ready(now)) return;
     const { renderer, input } = this;
     const { nowhere } = this.wait;
-    const dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
-    this.#last = now;
+    const dt = this.#pass(now);
     // No time passes for a world that isn't seen.
     this.#held[0] += dt;
     if (!this.#coming) this.#stand(true);
@@ -665,6 +782,111 @@ class App extends EventTarget {
     await this.xr?.end();
   }
 
+  // ── The person's own room ────────────────────────────────────────────────────────────────────
+
+  /**
+   * Puts the world away and shows the person their own room, with the menu still there, or brings the world
+   * back as it was. Between VR and the room that takes a new session, which a browser may refuse. Then the
+   * headset session is over, as after `leave`.
+   */
+  async see(room = true) {
+    if (!this.xr || this.#crossing || this.#saying === abi.MENU_OUTSIDE) return;
+    if (!room) {
+      if (await this.#inWorld()) this.menu?.show(false);
+    } else if (!this.#there()) {
+      const next = new Room(this);
+      if (!this.menu || (this.#offers & abi.MENU_AWAY) || !(this.#sees || this.mode === 'immersive-ar')) await this.leave();
+      else if (await this.#cross('immersive-ar')) this.#room = next;
+    }
+  }
+
+  /** Whether the person sees the room and not the world. */
+  get inRoom() { return this.#there() !== null; }
+
+  /** The room, unless another world has been opened since. */
+  #there() {
+    if (this.#room && this.#room.url !== this.url) this.#room = null;
+    return this.#room;
+  }
+
+  /** Brings the world back, if it was put away. False if that ended the session. */
+  async #inWorld() {
+    const room = this.#there();
+    if (!room) return true;
+    if (!(await this.#cross(room.mode))) return false;
+    this.#room = null;
+    return true;
+  }
+
+  /** Goes on in a session of another kind. False if it stayed in this one, or the browser refused. */
+  async #cross(mode) {
+    if (this.mode === mode) return true;
+    if (this.#crossing || this.#saying === abi.MENU_OUTSIDE) return false;
+    // Only one session can be open, so this one has to end before anything is known about the next. A
+    // browser wants a trigger or a pinch for that, and a finger that touches a button is neither. So the
+    // menu asks for one, but not twice.
+    if (navigator.userActivation?.isActive === false && !this.#saying) {
+      this.#saying = abi.MENU_AGAIN;
+      return false;
+    }
+    this.#saying = 0;
+    this.#crossing = true;
+    this.#parted = this.#last;
+    try {
+      await this.xr.end();
+      await this.enter(mode);
+      this.#crossing = false;
+      this.menu.show(true);
+      return true;
+    } catch (error) {
+      console.warn('[blood-xr] The headset could not go on to the next session:', error);
+      if (mode === 'immersive-ar') this.#sees = false;
+      this.#crossing = false;
+      this.#left();
+      return false;
+    }
+  }
+
+  /** A frame in the room: the menu's, and no time for the world. */
+  #rest(now) {
+    const { x, renderer } = this;
+    const { input } = x;
+    const dt = this.#pass(now);
+    input[abi.IN_DT] = dt;
+    input[abi.IN_TIME] = now / 1000 - this.#held[0];
+    input.set(settings.values, abi.IN_CHOICES);
+    this.#stand(true);
+    this.#held[0] += dt;
+    this.#ask(this.menu, x);
+    if (!this.menu) {
+      this.leave(); // Nobody could get out of it.
+      return false;
+    }
+    this.menu.after(this.#room, renderer);
+    renderer.begin(this.#room);
+    this.frames++;
+    this.audio.listen(input);
+    return true;
+  }
+
+  /** Seconds since the last frame. The world's clock doesn't run between two sessions. */
+  #pass(now) {
+    if (this.#parted) this.#held[0] += Math.max(now - this.#parted, 0) / 1000;
+    this.#parted = 0;
+    const dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
+    this.#last = now;
+    return dt;
+  }
+
+  /** Says on the menu that the headset session is about to end, for long enough to read it. For navigate.js. */
+  async parting() {
+    if (!this.xr || !this.menu || this.#offers & abi.MENU_AWAY) return;
+    this.#saying = abi.MENU_OUTSIDE;
+    this.menu.show(true);
+    await Promise.race([new Promise((resolve) => { setTimeout(resolve, NOTICE); }), this.xr.over]);
+    this.#saying = 0;
+  }
+
   #left() {
     this.xr = null;
     this.input = null;
@@ -674,12 +896,17 @@ class App extends EventTarget {
     this.#coming?.fail(new Error('The headset came off.'));
     this.#return();
     this.menu?.put(this.renderer);
+    if (this.#crossing) return;
+    this.#room = null;
+    this.#saying = 0;
+    this.#parted = 0;
     this.#stand(false);
     this.#last = 0;
     // Blending and the like would stay as the headset had them.
     this.x?.input.fill(0);
     this.#hear();
     this.#start();
+    this.dispatchEvent(new Event('leave'));
     this.#options.onLeave?.();
   }
 
@@ -702,6 +929,7 @@ class App extends EventTarget {
     this.#forgetBehind();
     this.#leaveBehind();
     this.#forgetBehind();
+    this.#worlds?.dispose();
     this.controls.dispose();
     this.audio.dispose();
     await this.xr?.end();
@@ -759,6 +987,7 @@ class App extends EventTarget {
     }
     this.live?.drawn(now, performance.now() - started);
     this.#edit?.drawn();
+    this.#picture();
   };
 
   /** Whether there is something to run and something to draw it with. */
@@ -811,8 +1040,7 @@ class App extends EventTarget {
   #step(now) {
     const { x, renderer } = this;
     const { input } = x;
-    let dt = this.#last ? Math.min((now - this.#last) / 1000, LONGEST_STEP) : 0;
-    this.#last = now;
+    let dt = this.#pass(now);
     input[abi.IN_DT] = dt;
     input.set(settings.values, abi.IN_CHOICES);
     const menu = this.xr ? this.menu : null;
@@ -822,6 +1050,7 @@ class App extends EventTarget {
     // The menu can be open in the room, which is none of the world's business.
     input[abi.IN_MENU_OPEN] = menu?.open && !wait.up ? 1 : 0;
     if (this.#hushed) this.#hush(input);
+    this.#edit?.arrive();
     // While it stands still no time passes for the experience, so nothing leaps when it goes on.
     if (this.#still) {
       this.#held[0] += dt;
@@ -873,10 +1102,16 @@ class App extends EventTarget {
 
   /** Runs the menu for a frame. The experience must not suffer for a fault in it. */
   #ask(menu, x) {
+    const told = this.#untold && this.input.menuButton && !(this.#offers & abi.MENU_AWAY);
+    if (told) this.#untold = false;
     const state = this.#offers | (isLeaving() ? abi.MENU_LEAVING : 0)
+      | (this.#room ? abi.MENU_ROOM : 0) | (this.input.menuButton ? abi.MENU_BUTTON : 0) | this.#saying
+      | (told ? abi.MENU_ARRIVED : 0)
       | abi.MENU_EDITS | (this.editing ? abi.MENU_EDITING : 0) | (this.changes ? abi.MENU_CHANGED : 0) | this.#fetching;
     try {
-      return menu.before(x, state, this.quality.fps, this.wait);
+      const still = menu.before(x, state, this.quality.fps, this.wait);
+      if (!menu.open && this.#saying === abi.MENU_AGAIN) this.#saying = 0;
+      return still;
     } catch (error) {
       console.error('The menu stopped:', error);
       menu.put(this.renderer);
@@ -958,6 +1193,9 @@ class App extends EventTarget {
         case abi.EVENT_EDIT:
           this.#change(a);
           break;
+        case abi.EVENT_ROOM:
+          this.see(a !== 0);
+          break;
         default:
       }
     }
@@ -1018,19 +1256,47 @@ class App extends EventTarget {
 
   // Storage throws in private windows and when full. Losing a high score is better than stopping.
   #save(key, value) {
+    if (key === KEEP) { this.#late = true; return; }
+    if (this.world && !key.startsWith(OURS)) return void this.world.keep(key, value);
     try {
       localStorage.setItem((key.startsWith(OURS) ? '' : this.#prefix) + key, value);
     } catch { /* see above */ }
   }
 
-  /** What the running experience saved on earlier visits, and what the engine did about the person, as pairs. */
-  saved() {
-    const pairs = [];
+  /**
+   * Has a world that saves some time after a change do it now, in one frame more that takes no time. Most
+   * worlds save at once, and are left alone.
+   */
+  keepNow() {
+    const { x } = this;
+    if (!this.#late || !x || this.error) return;
+    x.restore(KEEP, 'now');
+    x.input[abi.IN_DT] = 0;
+    // One that stops here stops again in its next frame, where that is seen to.
+    try { x.frame(); } catch { return; }
+    if (x.out[abi.OUT_EVENTS]) this.#events();
+  }
+
+  /** What the running experience has saved, by key. In a world of one's own it is part of that world. */
+  saves() {
+    if (this.world) return this.world.world.saves;
+    const found = {};
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key.startsWith(this.#prefix)) pairs.push([key.slice(this.#prefix.length), localStorage.getItem(key)]);
-        else if (key.startsWith(OURS)) pairs.push([key, localStorage.getItem(key)]);
+        if (key.startsWith(this.#prefix)) found[key.slice(this.#prefix.length)] = localStorage.getItem(key);
+      }
+    } catch { /* see above */ }
+    return found;
+  }
+
+  /** The same as pairs, with what the engine keeps about the person. */
+  saved() {
+    const pairs = Object.entries(this.saves());
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key.startsWith(OURS)) pairs.push([key, localStorage.getItem(key)]);
       }
     } catch { /* see above */ }
     return pairs;
@@ -1050,7 +1316,9 @@ class App extends EventTarget {
  * Options: `renderer` ('webgl2' or 'webgpu'), `font` (atlas URL), `base` (what its own files and links
  * are relative to, if not this page), `home` (where the menu's "All worlds" goes), `menu` (false leaves
  * the headset's menu out), `controls` (see `createFlatControls`), and the callbacks `onStart()` once there is something to see, `onError(error)`,
- * `onLeave()` and `onNavigate(url)`. Without `onNavigate`, links are followed as in navigate.js.
+ * `onLeave()` and `onNavigate(url)`. Without `onNavigate`, links are followed as in navigate.js. `world`
+ * is the id of a world of the person's own that starts from this experience; if it isn't kept in this
+ * browser, the experience runs as it was made.
  */
 export async function run(canvas, wasmUrl, options = {}) {
   prepare();
@@ -1060,7 +1328,12 @@ export async function run(canvas, wasmUrl, options = {}) {
   }
   const app = new App(canvas, renderer, options);
   try {
-    await app.open(wasmUrl, options.base && { base: options.base });
+    const where = { ...(options.base && { base: options.base }) };
+    try { await app.open(wasmUrl, { ...where, world: options.world }); } catch (error) {
+      if (error.code !== 'world') throw error;
+      await app.open(wasmUrl, where);
+      app.tellWorld(error.message);
+    }
     // Fetched early, so that it is there when a session opens.
     if (globalThis.navigator?.xr) app.renderer.ready().then(() => app.prepareMenu());
   } catch (error) {

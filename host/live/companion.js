@@ -384,7 +384,7 @@ export class Companion {
     const all = [
       ['Bigger', edit({ op: 'set', grow: 1.25 })], ['Smaller', edit({ op: 'set', grow: 0.8 })],
       ['Take it away', edit({ op: 'despawn' })], ['What is this?', say('What is this?')],
-      ['Yes', say('Yes.')], ['No', say('No.')],
+      ['Yes', say('Yes.')], ['No', say('No.')], ['Your worlds', () => { this.#page = 0; this.#worlds(); }],
       ...(live.state.browser ? [[live.browse.open ? 'Close the browser' : 'Open the browser', () => { if (live.browse.open) live.browse.close(); else live.browse.show(''); this.panel.tell({ list: null }); }]] : []),
       ...(live.state.more ? [['Another one', () => { live.send({ type: 'browse', do: 'another' }); this.panel.tell({ list: null }); }, { about: `For the last thing found. ${live.state.more} more` }]] : []),
       ...(live.state.agent.id ? [['Approve everything', () => {
@@ -402,6 +402,23 @@ export class Companion {
     this.#pages('Commands', note ?? (live.mute
       ? "This browser can't turn speech into text, so choose instead. Point at something, then press."
       : 'Point at something, then press.'), all, () => this.#commands());
+  }
+
+  /** The person's own worlds: a new one, keeping this one, or going to another. */
+  async #worlds(note = '') {
+    const worlds = await this.#app.worlds();
+    const act = (run) => async () => {
+      this.panel.tell({ list: null });
+      try { await run(); } catch (e) { this.#worlds(e.message); }
+    };
+    const own = this.#app.world;
+    let all = [];
+    try { all = await worlds.list(); } catch (e) { note ||= e.message; }
+    this.#pages('Your worlds', note || (all.length ? 'A press takes you there. Everything you change is kept.' : 'None yet. Make a new one, or keep the one you are in.'), [
+      ['New world', act(() => worlds.make())],
+      [own ? 'Start here' : 'Keep this one', act(() => worlds.save()), { about: own ? 'You will stand here next time' : 'As a world of your own' }],
+      ...all.map((w) => [w.name, act(() => worlds.open(w.id)), { about: w.about, chosen: w.id === own?.id }]),
+    ], () => this.#worlds());
   }
 
   /** It can't be taken back, so it is asked. */

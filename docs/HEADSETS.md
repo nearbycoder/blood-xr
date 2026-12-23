@@ -40,8 +40,14 @@ Press **Enter VR** or **Enter AR**. A button is missing when the browser says it
 when the experience doesn't ask for it. The browser may ask for permission to track your hands or
 your room. If you say no to hands, use controllers.
 
-To go back, change the picture or leave, turn the inside of your left wrist to your face, or the back of
-the hand with the left controller. Press the drop that comes out with your other hand.
+To go to another world, change the picture or leave, press **☰** on the left controller. With bare hands, or
+if the browser doesn't report that button, turn the inside of your left wrist to your face, or the back of the
+hand with the left controller, and press the drop that comes out with your other hand. Holding the left stick
+in works too. **All worlds** takes you to the hall without leaving VR.
+
+**Real world** shows you your own room, with the menu still there, and the world waits for you. The headset may
+show the browser for a moment on the way, and may ask to use its cameras the first time. **Leave VR** ends it and
+goes back to the browser.
 
 ## Each headset
 

@@ -104,6 +104,10 @@ test('a link to anything else ends the session and is followed', async (t) => {
   await page.route('**/next/next/', (route) => route.fulfill({ contentType: 'text/html', body: '<title>Words</title><h1>Just words</h1>' }));
   await page.evaluate(() => { document.querySelector('blood-xr').addEventListener('leave', () => sessionStorage.setItem('left', 'yes')); });
   await trigger(1);
+  // The menu says so first, or VR would just stop.
+  await page.waitForFunction(() => document.querySelector('blood-xr').app.menu.open);
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: 'dist/shots/menu-outside.png' });
   await page.waitForFunction(() => document.querySelector('h1')?.textContent === 'Just words');
   assert.equal(await page.evaluate(() => sessionStorage.getItem('left')), 'yes');
   assert.equal((await at())[0], '/fixtures/portal/next/next/');
@@ -183,7 +187,7 @@ for (const kind of ['webgl2', 'webgpu']) {
     errors.length = 0;
     const seen = await page.evaluate(async (renderer) => {
       const { run } = await import('/host/run.js');
-      const app = await run(document.querySelector('canvas'), '/dist/portal.wasm', { renderer });
+      const app = await run(document.querySelector('canvas'), '/dist/portal.wasm', { renderer, menu: false });
       if (renderer === 'webgl2') await app.enter('immersive-vr');
       const settle = async () => {
         const goal = app.frames + 8;
@@ -194,7 +198,7 @@ for (const kind of ['webgl2', 'webgpu']) {
       const measure = () => ({ ...live, draws: app.renderer.stats.draws, meshes: app.renderer.meshes.filter(Boolean).length });
       await settle();
       if (app.session) {
-        // The room between worlds is made once, for the first that needs it, and stays.
+        // What draws the room between worlds is made once, for the first that needs it, and stays.
         await app.open('/dist/portal.wasm');
         await settle();
       }

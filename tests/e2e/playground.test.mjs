@@ -37,6 +37,15 @@ test('a track and a car are asked for, and the car is driven with keys', async (
   assert.deepEqual(errors, []);
 });
 
+test('what was built a moment before the page goes is there when it comes back', async (t) => {
+  const { page, close } = await visit();
+  t.after(close);
+  await ask(page, 'track', { shape: 'oval' });
+  await page.reload();
+  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr')?.app)?.frames > 20, null, { timeout: 60000 });
+  assert.doesNotMatch(await ask(page, 'things', {}), /Nothing yet/);
+});
+
 test('in a headset the car is driven with triggers, and with both hands on the wheel', async (t) => {
   const { page, errors, close } = await visit({ headset: true });
   t.after(close);

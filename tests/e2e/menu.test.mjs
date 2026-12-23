@@ -165,23 +165,148 @@ test('goes to all the worlds, back again and out, all with the headset on', asyn
   };
   await page.evaluate(() => { window.before = app.session; return me.openByRay(); });
   await shot(page, 'root');
-  // Nothing to go back to yet, so the row is All worlds and Leave VR.
-  await page.evaluate((at) => me.ray(at), SPOTS.half(0));
+  // Nothing to go back to yet, so there is only All worlds.
+  await page.evaluate((at) => me.ray(at), SPOTS.home);
   await arrive('/demos/atrium/');
   assert.ok(await page.evaluate(() => app.session === before));
   await page.evaluate(() => me.openByRay());
   await shot(page, 'atrium');
-  // Here it is Back and Leave VR: this is all the worlds.
-  await page.evaluate((at) => me.ray(at), SPOTS.half(0));
+  // Here it is only Back: this is all the worlds.
+  await page.evaluate((at) => me.ray(at), SPOTS.back);
   await arrive('/demos/hello/');
   assert.ok(await page.evaluate(() => app.session === before));
 
   // This is where it began, so there is no Back again.
   await page.evaluate(() => me.openByRay());
-  await page.evaluate((at) => me.ray(at), SPOTS.half(1));
+  await page.evaluate((at) => me.ray(at), SPOTS.leave);
   await page.waitForFunction(() => !app.session && !app.renderer.overlay);
   assert.equal(await page.evaluate(() => app.x.input[1] > 0 && document.querySelector('blood-xr').state), 'running');
   assert.deepEqual(errors, []);
+});
+
+/** What the page can say about being in the person's own room. */
+const where = (page) => page.evaluate(() => ({ mode: app.mode, room: app.inRoom, menu: Boolean(app.menu?.open), session: Boolean(app.session) }));
+
+test('the real world is the person\'s own room, with the menu there, and the world waits as it was', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  await page.waitForFunction(() => navigator.userActivation && app.session);
+  // The emulator's trigger isn't a press to the browser, and a real one is.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, get: () => ({ isActive: window.pressed ?? true }) });
+    window.left = 0;
+    document.querySelector('blood-xr').addEventListener('leave', () => { left++; });
+    window.first = app.session;
+    window.world = app.x;
+  });
+  await page.evaluate(() => me.openByRay());
+  await shot(page, 'ways-out');
+  const time = await page.evaluate((T) => app.x.input[T], abi.IN_TIME);
+  await page.evaluate((at) => me.ray(at), SPOTS.room);
+  await page.waitForFunction(() => app.inRoom && app.menu.open);
+  await page.evaluate(() => { me.watch(); return me.frames(40); });
+  assert.deepEqual(await where(page), { mode: 'immersive-ar', room: true, menu: true, session: true });
+  const drawn = await page.evaluate((abi) => ({ blend: app.x.input[abi.IN_BLEND], stats: app.renderer.stats.draws, overlay: app.renderer.overlay.drawCount }), { ...abi });
+  assert.equal(drawn.blend, abi.BLEND_ALPHA);
+  // Once for each eye, unless both are drawn at the same time.
+  assert.ok([1, 2].includes(drawn.stats / drawn.overlay), `only the menu is drawn: ${JSON.stringify(drawn)}`);
+  await shot(page, 'room');
+
+  // It can be put away to look round, and ☰ or the wrist brings it back.
+  await page.evaluate(async (at) => { me.ahead(); await me.ray(at); await me.frames(30); }, SPOTS.room);
+  assert.equal((await where(page)).menu, false);
+  assert.equal(await page.evaluate(() => app.renderer.overlay?.drawCount ?? 0), 0, 'nothing but the room');
+  await page.evaluate(() => me.openByRay());
+  await shot(page, 'room-again');
+  await page.evaluate((at) => me.ray(at), SPOTS.carryOn);
+  await page.waitForFunction(() => app.mode === 'immersive-vr' && !app.inRoom && !app.menu.open);
+  const back = await page.evaluate(async (T) => { const now = app.x.input[T]; await me.frames(10); return { now, same: app.x === world, left, another: app.session !== first, moves: app.x.input[T] > now }; }, abi.IN_TIME);
+  assert.ok(back.same && back.another && back.moves, JSON.stringify(back));
+  assert.equal(back.left, 0, 'to the page the person never left');
+  assert.ok(back.now - time < 1.5, `the world's clock stood still, but it moved ${back.now - time} s`);
+  await page.evaluate(() => app.leave());
+  await page.waitForFunction(() => left === 1);
+  assert.deepEqual(errors, []);
+});
+
+test('a finger on the button isn\'t a press to the browser, so the menu asks for one', { timeout: 60_000 }, async (t) => {
+  const { page } = await visit(t, '/demos/hello/');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, get: () => ({ isActive: window.pressed ?? false }) });
+    window.first = app.session;
+  });
+  await page.evaluate(() => me.openByRay());
+  await page.evaluate((at) => me.ray(at), SPOTS.room);
+  await page.evaluate(() => me.frames(20));
+  assert.deepEqual(await where(page), { mode: 'immersive-vr', room: false, menu: true, session: true });
+  assert.ok(await page.evaluate(() => app.session === first));
+  await shot(page, 'once-more');
+  await page.evaluate((at) => { window.pressed = true; return me.ray(at); }, SPOTS.room);
+  await page.waitForFunction(() => app.inRoom && app.menu.open);
+});
+
+test('from the room to all the worlds, and off with the headset there', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  await page.evaluate(() => { Object.defineProperty(navigator, 'userActivation', { configurable: true, get: () => ({ isActive: true }) }); return me.openByRay(); });
+  await page.evaluate((at) => me.ray(at), SPOTS.home);
+  await page.waitForFunction(() => app.x && app.base.endsWith('/demos/atrium/') && !app.menu.open);
+  // The address has moved on. The session that did that ends here, and the page must not be loaded again for it.
+  await page.evaluate(async () => { await me.frames(20); window.kept = true; app.menu.show(); await me.frames(10); await app.see(true); me.watch(); await me.frames(40); });
+  assert.deepEqual(await where(page), { mode: 'immersive-ar', room: true, menu: true, session: true });
+  await page.evaluate(async (at) => { me.ahead(); await me.ray(at); }, SPOTS.back);
+  await page.waitForFunction(() => app.x && app.base.endsWith('/demos/hello/') && app.mode === 'immersive-vr' && !app.inRoom);
+  assert.ok(await page.evaluate(() => window.kept && location.pathname.endsWith('/demos/hello/')));
+  assert.deepEqual(errors, []);
+});
+
+test('a browser that won\'t show the room ends VR, and offers it no more', { timeout: 60_000 }, async (t) => {
+  const { page, enter } = await visit(t, '/demos/hello/');
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'userActivation', { configurable: true, get: () => ({ isActive: true }) });
+    const { xr } = navigator, ask = xr.requestSession.bind(xr);
+    window.asked = [];
+    xr.requestSession = (mode, init) => {
+      asked.push(mode);
+      return mode === 'immersive-ar' ? Promise.reject(new DOMException('No press.', 'SecurityError')) : ask(mode, init);
+    };
+    window.left = 0;
+    document.querySelector('blood-xr').addEventListener('leave', () => { left++; });
+    return me.openByRay();
+  });
+  await page.evaluate((at) => me.ray(at), SPOTS.room);
+  await page.waitForFunction(() => left === 1);
+  assert.deepEqual(await where(page), { mode: null, room: false, menu: false, session: false });
+  assert.deepEqual(await page.evaluate(() => asked), ['immersive-ar']);
+  await page.waitForFunction(() => document.querySelector('blood-xr').state === 'running');
+  await enter();
+  await page.evaluate(() => me.openByRay());
+  await shot(page, 'one-way-out');
+  // Where the room was is now part of the one way out.
+  await page.evaluate((at) => me.ray(at), SPOTS.room);
+  await page.waitForFunction(() => left === 2);
+  assert.deepEqual(await page.evaluate(() => asked), ['immersive-ar', 'immersive-vr']);
+});
+
+test('each session says once by the left hand what ☰ does', { timeout: 60_000 }, async (t) => {
+  const { page, enter } = await visit(t, '/demos/hello/');
+  const said = () => page.evaluate(async () => {
+    headset.controllers.left.position.set(-0.2, 1.4, -0.45);
+    let frames = 0;
+    for (let i = 0; i < 40; i++) { await me.frame(); if (app.renderer.overlay) frames++; }
+    return frames > 20;
+  });
+  assert.equal(await said(), true);
+  await shot(page, 'told');
+  // Whoever has opened it knows. Another world in the same session says nothing either.
+  await page.evaluate(async () => { await me.press('left', 'menu', 60); await me.frames(10); await me.press('left', 'menu', 60); await me.frames(40); });
+  assert.equal(await said(), false);
+  await page.evaluate(() => app.goHome());
+  await page.waitForFunction(() => app.x && app.base.endsWith('/demos/atrium/'));
+  await page.evaluate(() => me.frames(20));
+  assert.equal(await said(), false);
+  await page.evaluate(() => { document.querySelector('blood-xr').marked = true; app.leave(); });
+  await page.waitForFunction(() => !document.querySelector('blood-xr').marked && document.querySelector('blood-xr').app?.frames > 5);
+  await enter();
+  assert.equal(await said(), true);
 });
 
 test('a world opened from another page\'s link knows the way back', async (t) => {
@@ -199,8 +324,9 @@ test('a world opened from another page\'s link knows the way back', async (t) =>
   await page.getByRole('button', { name: 'Enter VR' }).click().catch(() => {});
   await page.waitForFunction(() => app.session && app.menu);
   await page.evaluate(() => app.back());
-  await page.waitForFunction(() => app.base.endsWith('/demos/atrium/'));
-  assert.ok(await page.evaluate(() => location.pathname.endsWith('/demos/atrium/') && Boolean(app.session)));
+  // The address follows once the world is there to see.
+  await page.waitForFunction(() => app.base.endsWith('/demos/atrium/') && location.pathname.endsWith('/demos/atrium/'));
+  assert.ok(await page.evaluate(() => Boolean(app.session)));
 });
 
 test('the way back survives taking the headset off half way', async (t) => {
@@ -223,10 +349,10 @@ test('choices last: after a reload, in another world and on the page', async (t)
   const { page, choices, enter } = await visit(t, '/demos/hello/');
   await page.evaluate(() => me.openByRay());
   await page.evaluate((at) => me.ray(at), SPOTS.moving);
-  await page.evaluate((at) => me.ray(at), SPOTS.row(0.096, 1));
-  await page.evaluate((at) => me.ray(at), SPOTS.row(0.038, 2));
+  await page.evaluate((at) => me.ray(at), SPOTS.row(0.118, 1));
+  await page.evaluate((at) => me.ray(at), SPOTS.row(0.054, 2));
   await shot(page, 'moving');
-  await page.evaluate((at) => me.ray(at), SPOTS.row(-0.078, 1));
+  await page.evaluate((at) => me.ray(at), SPOTS.row(-0.074, 1));
   const kept = await choices();
   assert.deepEqual([kept.moved, kept.movement, kept.turning, kept.darken, kept.runByHand], [1, 1, 1, 0, 1]);
   await page.goto(page.url().replace('hello', 'atrium'));
@@ -366,7 +492,9 @@ test('a song in Kerf waits in its own pause, and slicing never brings the menu o
     }
     return shown;
   });
-  assert.equal(seen, 0);
+  // Only the line about ☰, until the hand is under way.
+  assert.ok(seen < 30, `${seen} frames`);
+  assert.equal(await page.evaluate(() => app.renderer.overlay), null);
   await page.evaluate(async () => { app.menu.show(); await me.frames(30); });
   assert.equal(await page.evaluate(() => screenNow().screen), 'paused');
   const held = await beat();
@@ -423,7 +551,7 @@ test('how to turn, chosen in the menu, is how the world turns', async (t) => {
   const choose = async (n) => {
     await page.evaluate(() => me.openByRay());
     await page.evaluate((at) => me.ray(at), SPOTS.moving);
-    await page.evaluate((at) => me.ray(at), SPOTS.row(0.038, n));
+    await page.evaluate((at) => me.ray(at), SPOTS.row(0.054, n));
     await page.evaluate(async () => { app.menu.show(false); await me.away('right'); });
   };
   const smooth = await turn(30);

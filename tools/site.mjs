@@ -20,6 +20,8 @@ import { build, MENU } from './build.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const out = join(root, 'dist/site');
 const HOME = 'https://bloodxr.com/';
+/** Those with a card on the site. The others are only gone to from inside, so they are published all the same. */
+const shown = (worlds) => worlds.filter((w) => !w.hidden);
 /** Folders under site/ that become folders of the site itself. */
 const PAGES = ['demos', 'start', 'agents'];
 
@@ -122,13 +124,13 @@ export async function assemble({ keep = false } = {}) {
 
   // The site's own folders move up one level.
   const lift = (html) => html.replace(/(["'])((?:\.\.\/)*)site\/(demos|start|agents)\//g, '$1$2$3/');
-  page('index.html', 'index.html', (html) => lift(fill(html, worlds, '')));
+  page('index.html', 'index.html', (html) => lift(fill(html, shown(worlds), '')));
   for (const name of PAGES) {
-    page(`site/${name}/index.html`, `${name}/index.html`, (html) => lift(fill(html, worlds, '../../')).replaceAll('../../', '../'));
+    page(`site/${name}/index.html`, `${name}/index.html`, (html) => lift(fill(html, shown(worlds), '../../')).replaceAll('../../', '../'));
   }
   page('site/404.html', '404.html');
 
-  const urls = ['', ...PAGES.map((p) => `${p}/`), ...worlds.map((w) => `demos/${w.id}/`)];
+  const urls = ['', ...PAGES.map((p) => `${p}/`), ...shown(worlds).map((w) => `demos/${w.id}/`)];
   writeFileSync(join(out, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.map((u) => `  <url><loc>${HOME}${u}</loc></url>`).join('\n')}\n</urlset>\n`);
   writeFileSync(join(out, '.nojekyll'), '');
   return worlds;
@@ -174,9 +176,9 @@ async function pictures(worlds, only) {
     writeFileSync(join(root, path), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
     console.log(path);
   };
-  for (const w of worlds.filter((w) => !only.length || only.includes(w.id))) {
+  for (const w of shown(worlds).filter((w) => !only.length || only.includes(w.id))) {
     await page.goto(`http://localhost:${port}/blood-xr/demos/${w.id}/`);
-    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(bar) { display: none !important }' });
+    await page.addStyleTag({ content: 'body > :not(canvas, blood-xr), blood-xr::part(fill), blood-xr::part(change), blood-xr::part(worlds), blood-xr::part(settings), blood-xr::part(site), blood-xr::part(bar) { display: none !important }' });
     if (w.pictureOf) {
       // A world that starts empty: what to put in it, and the key that sets it going.
       await page.waitForFunction(() => document.querySelector('blood-xr').app?.frames > 20);

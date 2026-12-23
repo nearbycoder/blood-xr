@@ -1,0 +1,284 @@
+/// A longbow for two hands, with arrows that burn. The left hand holds it. The right takes the string
+/// near it, draws and lets go. On a page the mouse button draws, and the arrow flies where you look.
+namespace playground
+
+const QUIVER: u64 = 14
+/// Nock to tip, in metres.
+const ARROW: f32 = 0.80
+/// How far the string stands behind the grip at rest, and how much further it can be drawn.
+const BRACE: f32 = 0.17
+const DRAW: f32 = 0.52
+/// Metres a second at full draw.
+const LOOSE: f32 = 42.0
+const LIMB: math.Vec3 = math.Vec3 { x: 0.0, y: 0.13, z: 0.0 }
+const TIP: math.Vec3 = math.Vec3 { x: 0.0, y: 0.60, z: 0.13 }
+
+@derive(Copy, Eq)
+enum Going { Spare, Flying, Stuck }
+
+@derive(Copy)
+struct Arrow {
+    going: Going = .Spare
+    /// Where its tip is, and which way it points: -Z is ahead.
+    tip: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    vel: math.Vec3 = math.Vec3.ZERO
+    age: f32 = 0.0
+    /// What it stands in, and its place there.
+    body: Option<bxr.phys.BodyId> = .None
+    held: bxr.input.Pose = bxr.input.Pose.IDENTITY
+}
+
+pub struct Bow {
+    pub on: bool = false
+    /// Metres the string is drawn past its rest.
+    pub drawn: f32 = 0.0
+    pub nocked: bool = false
+    pub score: u32 = 0
+    grip: bxr.Entity
+    limbs: [bxr.Entity; 2]
+    strings: [bxr.Entity; 2]
+    /// The arrow on the string is the last of these.
+    shafts: Vec<bxr.Entity>
+    coals: Vec<bxr.Entity>
+    arrows: Vec<Arrow>
+    next: u64 = 0
+    flame: f32 = 0.0
+    said: bxr.ui.Text
+    said_for: f32 = 0.0
+    said_at: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn Bow.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Bow {
+    let wood = w.material(bxr.Material { color: math.Vec3.new(0.23, 0.085, 0.030), roughness: 0.35 })
+    let hide = w.material(bxr.Material { color: math.Vec3.new(0.05, 0.028, 0.02), roughness: 0.85 })
+    let cord = w.material(bxr.Material { color: math.Vec3.new(0.75, 0.68, 0.52), roughness: 0.8 })
+    let ash = w.material(bxr.Material { color: math.Vec3.new(0.62, 0.42, 0.22), roughness: 0.6, flags: bxr.abi.MATF_TWO_SIDED })
+    let hot = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(7.0, 1.7, 0.18) })
+
+    let handle = bxr.geo.capsule(0.017, 0.24, 14)
+    for y in [-0.075f32, 0.075] { handle.append(bxr.geo.torus(0.0165, 0.004, 18, 6), math.Transform.from_translation(math.Vec3.new(0.0, y, 0.0))) }
+    let grip = unseen(mut w, w.mesh(handle), hide)
+    let limbs: [bxr.Entity; 2] = [grip; 2]
+    let strings: [bxr.Entity; 2] = [grip; 2]
+    let line = w.mesh(bxr.geo.cylinder(0.0016, 1.0, 6))
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { 1.0 } else { -1.0 }
+        // It leans to the string, and its end curls away again.
+        let m = bxr.geo.Mesh.new()
+        let path = [math.Vec3.new(0.0, -0.05 * s, 0.0), math.Vec3.new(0.0, 0.08 * s, 0.004), math.Vec3.new(0.0, 0.22 * s, 0.030), math.Vec3.new(0.0, 0.36 * s, 0.076), math.Vec3.new(0.0, 0.48 * s, 0.116), math.Vec3.new(0.0, 0.56 * s, 0.134), math.Vec3.new(0.0, TIP.y * s, TIP.z), math.Vec3.new(0.0, 0.635 * s, 0.108)]
+        m.append(bxr.geo.tube(path, 0.0115, 10))
+        limbs[i] = unseen(mut w, w.mesh(m), wood)
+        strings[i] = unseen(mut w, line, cord)
+    }
+
+    // An arrow, with its tip at the origin and three feathers.
+    let along = math.Quat.from_rotation_x(std.f32.HALF_PI)
+    let shaft = bxr.geo.Mesh.new()
+    shaft.append(bxr.geo.cylinder(0.0042, ARROW, 8), math.Transform.from_rotation_translation(along, math.Vec3.new(0.0, 0.0, ARROW * 0.5)))
+    for i in 0..3u64 {
+        let q = math.Quat.from_rotation_z(i.to_f32() * std.f32.TAU / 3.0)
+        shaft.append(bxr.geo.cuboid(math.Vec3.new(0.0012, 0.024, 0.11)), math.Transform.from_rotation_translation(q, q.mul_vec3(math.Vec3.new(0.0, 0.014, ARROW - 0.09))))
+    }
+    let coal = bxr.geo.Mesh.new()
+    coal.append(bxr.geo.capsule(0.013, 0.07, 10), math.Transform.from_rotation_translation(along, math.Vec3.new(0.0, 0.0, 0.055)))
+    coal.append(bxr.geo.cone(0.009, 0.045, 8), math.Transform.from_rotation_translation(math.Quat.from_rotation_x(-std.f32.HALF_PI), math.Vec3.new(0.0, 0.0, 0.010)))
+    let shaft_mesh = w.mesh(shaft)
+    let coal_mesh = w.mesh(coal)
+    let shafts: Vec<bxr.Entity> = []
+    let coals: Vec<bxr.Entity> = []
+    for _ in 0..QUIVER + 1 {
+        shafts.push(unseen(mut w, shaft_mesh, ash))
+        coals.push(unseen(mut w, coal_mesh, hot))
+    }
+    let said = bxr.ui.Text.new(mut w, kit, "Bullseye! 10", bxr.input.Pose { pos: math.Vec3.new(0.0, -5.0, 0.0), rot: math.Quat.IDENTITY }, bxr.ui.TextStyle { size: 0.16, color: 0xffc36a, align: .Center })
+    said.show(mut w, false)
+    Bow { grip, limbs, strings, shafts, coals, arrows: Vec.filled(QUIVER, Arrow {}), said }
+}
+
+priv fn unseen(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_shown(e, false)
+    w.set_pickable(e, false)
+    e
+}
+
+/// The turn that points -Z along `dir`, with +Y as near to `up` as it can be.
+priv fn pointing(dir: math.Vec3, up: math.Vec3) -> math.Quat {
+    let z = dir.neg().normalize_or_zero()
+    let y = up.sub(z.scale(up.dot(z))).try_normalize() ?? math.Vec3.Y
+    bxr.craft.frame_along(z, y)
+}
+
+/// Puts the bow away or takes it up.
+pub fn Bow.carry(mut b: Bow, mut w: bxr.World, on: bool) {
+    b.on = on
+    b.nocked = false
+    b.drawn = 0.0
+    if !on { b.show_bow(mut w, false) }
+}
+
+priv fn Bow.show_bow(b: Bow, mut w: bxr.World, on: bool) {
+    w.set_shown(b.grip, on)
+    for i in 0..2u64 { w.set_shown(b.limbs[i], on); w.set_shown(b.strings[i], on) }
+    w.set_shown(b.shafts[QUIVER], on)
+    w.set_shown(b.coals[QUIVER], on)
+}
+
+/// Holding, drawing and letting go. `free` is false while the hands have something else to do.
+fn Bow.hold(mut b: Bow, mut w: bxr.World, mut d: Dust, actors: [bxr.interact.Actor; 2], f: bxr.input.Frame, free: bool, dt: f32) {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let seen = b.on && free && (flat || actors[0].active)
+    if b.on { b.show_bow(mut w, seen) }
+    if !seen { b.nocked = false; b.drawn = 0.0; return }
+
+    let at = actors[0].grip.pos
+    let rot = pointing(actors[0].aim.forward(), actors[0].aim.rot.mul_vec3(math.Vec3.Y))
+    let let_go = false
+    if flat {
+        rot = f.head.rot
+        at = f.head.pos.add(rot.mul_vec3(math.Vec3.new(0.16, -0.12, -0.62)))
+        rot = rot.mul(math.Quat.from_rotation_z(-0.25))
+        let held = (f.desktop.buttons & 1) != 0
+        let_go = b.nocked && !held
+        b.nocked = held
+        if held { b.drawn = std.f32.min(b.drawn + dt * 0.75, DRAW) }
+    } else {
+        let a = actors[1]
+        let pull = a.pinch
+        let held = a.active && (a.select.held || a.grab.held)
+        if !b.nocked && a.active && (a.select.down || a.grab.down) {
+            let rest = at.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, BRACE)))
+            if pull.distance(rest) < 0.30 {
+                b.nocked = true
+                w.sound(bxr.abi.SND_GRAB, rest, 0.4, 1.5)
+                w.haptic(1, 0.4, 15.0)
+            }
+        }
+        if b.nocked {
+            let line = at.sub(pull)
+            let was = b.drawn
+            // Two hands aim better than one: the arrow runs from the one through the other.
+            if line.length() > 0.12 && line.dot(actors[0].aim.forward()) > -0.1 { rot = pointing(line, actors[0].aim.rot.mul_vec3(math.Vec3.Y)) }
+            if held { b.drawn = std.f32.clamp(line.length() - BRACE, 0.0, DRAW) }
+            // It creaks in both hands as it bends.
+            if (b.drawn * 28.0).to_i32() != (was * 28.0).to_i32() {
+                for h in 0..2u32 { w.haptic(h, 0.12 + b.drawn * 0.7, 9.0) }
+            }
+            if !held { let_go = true; b.nocked = false }
+        }
+    }
+
+    let nock = at.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, BRACE + b.drawn)))
+    let tip = nock.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, -ARROW)))
+    if let_go {
+        if b.drawn > 0.06 {
+            let dir = if flat { f.head.forward() } else { rot.mul_vec3(math.Vec3.NEG_Z) }
+            let k = b.drawn / DRAW
+            b.arrows[b.next] = Arrow { going: .Flying, tip, rot: pointing(dir, math.Vec3.Y), vel: dir.scale(7.0 + (LOOSE - 7.0) * k) }
+            b.next = (b.next + 1) % QUIVER
+            w.sound(bxr.abi.SND_WHOOSH, at, 0.4 + 0.5 * k, 1.5)
+            w.sound(bxr.abi.SND_SLICE, at, 0.35, 0.55)
+            for h in 0..2u32 { w.haptic(h, 0.4 + 0.5 * k, 45.0) }
+        }
+        b.drawn = 0.0
+    }
+
+    w.set_pos(b.grip, at)
+    w.set_rot(b.grip, rot)
+    let bend = 0.10 + b.drawn * 0.72
+    let string_at = at.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, BRACE + b.drawn)))
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let q = rot.mul(math.Quat.from_rotation_x((bend - 0.10) * s))
+        let root = at.add(rot.mul_vec3(math.Vec3.new(0.0, LIMB.y * s, 0.0)))
+        w.set_pos(b.limbs[i], root)
+        w.set_rot(b.limbs[i], q)
+        let end = root.add(q.mul_vec3(math.Vec3.new(0.0, TIP.y * s, TIP.z)))
+        let cord = string_at.sub(end)
+        w.set_pos(b.strings[i], end.lerp(string_at, 0.5))
+        w.set_rot(b.strings[i], math.Quat.from_rotation_arc(math.Vec3.Y, cord.try_normalize() ?? math.Vec3.Y))
+        w.set_scale(b.strings[i], math.Vec3.new(1.0, std.f32.max(cord.length(), 0.001), 1.0))
+    }
+    let shown_tip = string_at.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, -ARROW)))
+    for e in [b.shafts[QUIVER], b.coals[QUIVER]] { w.set_pos(e, shown_tip); w.set_rot(e, rot) }
+    b.flame += dt
+    if b.flame > 0.028 { b.flame = 0.0; d.flame(shown_tip, math.Vec3.ZERO, 0.075) }
+    w.env.lamp = bxr.Lamp { pos: shown_tip, reach: 3.2, color: math.Vec3.new(2.2, 0.75, 0.16) }
+}
+
+/// Arrows on their way and where they struck.
+fn Bow.fly(mut b: Bow, mut w: bxr.World, mut d: Dust, mut y: bxr.craft.Yard, eye: math.Vec3, dt: f32) {
+    for i in 0..QUIVER {
+        let a = b.arrows[i]
+        if a.going == .Spare { continue }
+        let was = a.age
+        a.age += dt
+        if a.going == .Flying {
+            a.vel = a.vel.add(y.phys.gravity.scale(dt))
+            let step = a.vel.scale(dt)
+            let to = a.tip.add(step)
+            a.rot = pointing(a.vel, math.Vec3.Y)
+            if y.phys.raycast(a.tip, step, step.length()) is .Some(hit) {
+                let dir = a.vel.normalize_or_zero()
+                a.going = .Stuck
+                a.age = 0.0
+                a.tip = hit.point.add(dir.scale(0.05))
+                a.body = .Some(hit.body)
+                let (pos, rot) = y.phys.pose(hit.body)
+                a.held = bxr.input.Pose { pos, rot }.relative(bxr.input.Pose { pos: a.tip, rot: a.rot })
+                if y.phys.mass(hit.body) > 0.0 { y.phys.impulse_at(hit.body, a.vel.scale(0.09), hit.point) }
+                w.sound(bxr.abi.SND_IMPACT, hit.point, 0.7, 1.5)
+                d.spark(hit.point, 9.0)
+                for _ in 0..5u64 { d.flame(hit.point, math.Vec3.Y.scale(0.5), 0.16) }
+                b.count(mut w, mut d, y, hit)
+            } else { a.tip = to }
+            d.flame(a.tip, a.vel.scale(0.12), 0.11)
+            if a.age > 8.0 || a.tip.y < -20.0 { a.going = .Spare }
+        } else {
+            if a.body is .Some(id) {
+                if y.phys.alive(id) {
+                    let (pos, rot) = y.phys.pose(id)
+                    let now = bxr.input.Pose { pos, rot }.compose(a.held)
+                    a.tip = now.pos
+                    a.rot = now.rot
+                } else { a.going = .Spare }
+            }
+            // It burns down where it stands, and stays there cold until it is wanted again.
+            if a.age < 14.0 && (was * 14.0).to_i32() != (a.age * 14.0).to_i32() { d.flame(a.tip.sub(a.rot.mul_vec3(math.Vec3.NEG_Z).scale(0.07)), math.Vec3.Y.scale(0.25), 0.10 * (1.0 - a.age / 20.0)) }
+        }
+        b.arrows[i] = a
+        let shown = a.going != .Spare
+        for e in [b.shafts[i], b.coals[i]] { w.set_pos(e, a.tip); w.set_rot(e, a.rot) }
+        w.set_shown(b.shafts[i], shown)
+        w.set_shown(b.coals[i], shown && (a.going == .Flying || a.age < 14.0))
+    }
+    if b.said_for <= 0.0 { return }
+    b.said_for -= dt
+    b.said_at.y += dt * 0.25
+    b.said.place(mut w, bxr.input.Pose { pos: b.said_at, rot: bxr.ui.facing(b.said_at, eye) })
+    if b.said_for <= 0.0 { b.said.show(mut w, false) }
+}
+
+/// Points for a hit on anything called a target, by how far from the middle of its first part it is.
+priv fn Bow.count(mut b: Bow, mut w: bxr.World, mut d: Dust, y: bxr.craft.Yard, hit: bxr.phys.RayHit) {
+    for t in y.things {
+        if t.plan.parts.is_empty() || t.bodies.is_empty() || !std.text.contains(t.name, "target") { continue }
+        let mine = false
+        for id in t.bodies { if id == hit.body { mine = true } }
+        if !mine { continue }
+        let (pos, rot) = t.part_pose(y.phys, 0)
+        let p = rot.conjugate().mul_vec3(hit.point.sub(pos))
+        let off = std.f32.hypot(p.x, p.y)
+        if off > 0.62 { return }
+        let points: u32 = if off < 0.12 { 10 } else if off < 0.25 { 8 } else if off < 0.37 { 6 } else if off < 0.49 { 4 } else { 2 }
+        b.score += points
+        b.said.set(mut w, if points == 10 { "Bullseye! 10" } else { "$points" })
+        b.said.show(mut w, true)
+        b.said_at = pos.add(math.Vec3.Y.scale(0.85))
+        b.said_for = 1.8
+        w.sound(bxr.abi.SND_CHIME, pos, 0.8, 0.7 + points.to_f32() * 0.08)
+        if points == 10 { d.blast(hit.point, 0.45); w.sound(bxr.abi.SND_BURST, pos, 0.5, 1.2) }
+        return
+    }
+}

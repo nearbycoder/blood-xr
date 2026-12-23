@@ -85,7 +85,10 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
+| `host/worlds` | | Worlds that somebody made for themselves, and the browser storage they are in, see [Worlds of your own](WORLDS.md) |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
+| `host/start.js`, `host/start-worker.js` | | Sets a world up in a worker, away from the page's thread |
+| `host/wait.js` | `engine/menu/wait.blood` | The room between worlds |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
 | `host/flat`, `host/audio`, `host/assets` | | Page controls, sound, loading |
@@ -214,7 +217,9 @@ the next frame. What it bounces onto its neighbours, and its reflection, change 
 const app = await run(canvas, wasmUrl, { renderer, font, controls, home, menu, onError, onLeave, onNavigate });
 app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; rejects with a SessionError
 app.leave()
+await app.see(true)                             // the person's own room, with the menu; false brings the world back
 app.open(wasmUrl)                               // swap the experience, keeping any headset session
+app.travel(name, look)                          // the same by way of the room between worlds; `look` finds out what to open
 app.back(), app.goHome()                        // to the last experience, or the one that leads to them all
 app.dispose()
 app.x, app.xr, app.session, app.renderer, app.audio, app.controls, app.menu, app.frames, app.error
@@ -243,6 +248,28 @@ createLoader({ renderer, experience, audio })   // { handle(url, kind, id), disp
 A frame without a viewer pose must skip `bxr_frame` too. It moves `IN_HEAD` and `IN_VIEWS` from the
 room into the world in place, and running it twice on the same poses would move them twice.
 
+## Going from world to world
+
+A headset replaces a page that sends no frames with its own waiting place, and setting a world up can take
+longer than that. So in a session there is always a frame, and the page's thread never sets a world up.
+
+- **Starting.** `start(response)` in `host/start.js` compiles the module, and a worker makes an instance of
+  it, runs `bxr_boot` and sends its memory over in 1 MB pieces. The page makes a second instance and writes
+  them in; nothing runs twice. This works because a world keeps nothing outside its memory: it imports
+  nothing, its stack pointer is back where it began between calls, and its function table never changes.
+  `tests/unit/start.test.mjs` holds every world to it. Where workers fail, it starts on the page. For a
+  moment there are two copies of the new world's memory, and the old world's.
+- **The room.** `host/wait.js` says how dark it is and what is going on, in `IN_WAIT`, and the menu's instance
+  draws it over whatever else there is. The old world goes dark in 0.22 s. After 0.35 s the room shows the
+  new one's name and what is happening, with sizes only where the server gave them. Meanwhile the renderers
+  are given a stand-in without a world in it (`x.blank`). In AR the person's own room stays in sight.
+- **Arriving.** Behind the dark the new world runs one frame of no time, hands over its meshes for 4 ms of
+  each frame (`x.syncSome`), waits for its shaders (`renderer.prepare(x)` says how many are left) and for
+  what it can show of its files, and is drawn three times. Then the dark clears, and the address changes.
+- **Going back.** The old world is kept as it stands until then. If the new one can't be had, or stops
+  before it has been seen, the room says why, with "Return" and "Try again". ☰ offers to return at any
+  time, and after 12 s the menu comes up by itself. No time has passed in the old world.
+
 ## The menu
 
 Every headset session has a menu with the way back, how to move, the picture and the volume. No world
@@ -250,10 +277,14 @@ has to do anything for it. `engine/menu` is an experience of its own that `host/
 world's, with the room's poses, so the world's buffers, materials and limits are untouched. The renderers
 draw it last, as an overlay in the nearest 2% of the depth range, so that no wall hides it.
 
-- **Opening it.** Turn the inside of the left wrist, or the back of the hand that holds the left
+- **Opening it.** Press ☰ on the left controller, and again to close it. It is `BTN_MENU`, which the menu
+  takes before a world sees it. Not every browser reports that button, and bare hands have none, so there
+  are two more ways. Turn the inside of the left wrist, or the back of the hand that holds the left
   controller, to your face. A drop of blood comes out. Touch it, or point at it and press. It stays
   away from a hand that moves fast or while anything is pressed. Holding the left stick in for 0.6 s
-  opens it too. B and Y go back a page, then close it.
+  opens it too. B and Y go back a page, then close it. Where ☰ is reported, each session says so once in a
+  line over the left controller, for five seconds in sight, or until the menu is opened
+  or the hand starts to swing.
 - **Standing still.** While it is open the world gets `IN_DT` 0, the same `IN_TIME` and `IN_BEAT`, and
   no hands, and its music waits. A frame of no time must therefore do no harm: guard what divides by it.
   A world that others share, or that is only scenery, can ask for `WANT_RUN_ON`. `f.menu_open` says the
@@ -261,7 +292,16 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   closes: see Kerf and Organ Ninja.
 - **Going back.** `host/navigate.js` keeps how many worlds deep the person is in the browser's history,
   and Back is `history.back()`. "All worlds" goes to the page's `home`, or, for a page in `demos/`, to
-  `demos/atrium/`. A button that leads nowhere isn't shown.
+  `demos/atrium/`. A button that leads nowhere isn't shown. What can't open in the running session, such as
+  a page without a world, ends it. The menu says "Opens in the browser…" for 1.8 s first.
+- **The real world.** "Real world" is `app.see(true)`: the person's own room through the cameras, with only
+  the menu in it, while the world waits undrawn and unrun (`host/room.js`). "Back into the world" is
+  `app.see(false)`. The cameras need an `immersive-ar` session and a page can have only one session, so
+  this one ends and the next is asked for at once. Neither the page's `leave` event nor `onLeave` comes in
+  between. The browser wants a trigger or a pinch for it. After the touch of a finger the menu asks for one.
+  If the browser refuses, the headset session is over. Where there is no `immersive-ar` at all, there is
+  only "Leave VR", which says that it leads to the real world. In an AR world no session has to change.
+  Worlds can call `World.see_room`.
 - **The picture.** Auto adapts, as it always has. The other levels are fixed numbers in
   `host/xr/profiles.js`. One that a profile has as `null` is shown as not for that headset.
 - **What was chosen** is kept in `host/settings.js`, in one place for the whole site, and reaches worlds

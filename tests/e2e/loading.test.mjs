@@ -7,7 +7,7 @@ import { travelling } from './loading-kit.mjs';
 import { inside } from './menu-kit.mjs';
 
 /** The buttons of the page that comes up in the room. Mirrors `Pages.waiting` in engine/menu/wait.blood. */
-const RETURN = [0, 0.022], STAY = [0, -0.002], AGAIN = [-0.1025, -0.075];
+const RETURN = [0, 0.054], STAY = [0, 0.03], AGAIN = [-0.1025, -0.043];
 
 /** A person in a world, and a server that can hold a file back or refuse it. */
 async function visit(t, path = '/demos/heart/') {

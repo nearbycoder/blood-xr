@@ -36,7 +36,8 @@ Someone who asks their system for less motion always gets a Start button.
 | `state` | `idle`, `loading`, `running` or `failed`. |
 
 `app.edit(true)` and `app.resetChanges()` let the person [change things](CHANGING.md) in the world for
-themselves. For that, put the `.edit.wasm` file beside the `.wasm`.
+themselves. For that, put the `.edit.wasm` file beside the `.wasm`. `app.worlds()` has
+[worlds of their own](WORLDS.md), on a site laid out like this repository.
 
 Events don't bubble: `ready` (something is on screen), `enter` (`detail.mode`), `leave`, and `error`
 (`detail.code`, `detail.message`, and `detail.fatal` when it has stopped). The element already tells
@@ -45,7 +46,7 @@ straight in from a poster.
 
 **Style** it with `--bxr-accent`, `--bxr-on-accent`, `--bxr-background`, `--bxr-radius`, `--bxr-gap`
 and `--bxr-font`, or `::part()`: `button`, `start`, `enter`, `enter-vr`, `enter-ar`, `leave`, `fill`,
-`change`, `edit`, `settings`, `site`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
+`change`, `edit`, `worlds`, `your-worlds`, `settings`, `site`, `bar`, `poster`, `canvas`, `loading`, `message`, `dismiss`.
 
 **Links.** `World.navigate(url)` in a headset opens another page of your site without leaving it, if
 that page has a `<blood-xr>`. Its experience runs on the host already loaded, and the page itself

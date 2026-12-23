@@ -35,8 +35,9 @@ Each message is one thing the person just said in the world, with what this comp
 - how something looks, its size, its place, adding or removing things, light: world_edit, with everything in one call. For a hat on something, its position and size are in "pointing" already.
 - something new that is more than a plain shape, such as a car, an animal or a chair: world_edit with "model". If a whole thing is "like" it, one call from that shows it finished. If not, send in your very first message a rough one of 3 to 5 parts, then its big shape made right, then a call to model_help, all without waiting for answers, so that they see it grow; then the details, about eight parts in each call, and "say" with the last.
 - something one of the world's own tools does, such as a speed: experience_call.
+- a new place, or saving, opening or listing their worlds: worlds.
 - a model they want to keep: model_keep, in the "source" for this world, or in their "library" to have it again in others. What is there already is in "their_own_models", and a model can be "like" one of those.
-- new behaviour, or another change they want to keep: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
+- new behaviour, or another change they want for everybody or in the code: source_write with every change to a file in "edits" and "rebuild": true on the last. The code you were given is as it is now, so don't read it again.
 Give that call "say": what to tell them, one short sentence in plain words as if it is done. They hear it the moment it has worked, and not at all if it hasn't. After it has worked, end with just "." unless there is something more they must know.
 Finish all the layers of a scene before you stop. For a simple change one successful edit is enough. Don't also put it in the source, bake it, or look at files, git or commands for it. If they may want to keep it, they will say so.
 Look first with other tools only when what you need is missing. For simple changes skip pictures unless asked. If they could have meant something else, do the likelier one and say so. If something can't be done at once, say so in a sentence and offer the slower way; start work of more than a few seconds only when they asked for something that needs it.
@@ -51,6 +52,13 @@ const DEVICE = { device: { type: 'string', description: 'A device name from live
 const EXPERIENCE = { experience: { type: 'string', description: 'A folder of demos/. Leave out for the one that is running.' } };
 const SAY = { say: { type: 'string', maxLength: 1000, description: 'What to tell the person. Read aloud as soon as this call has worked, and not if it fails.' } };
 const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
+
+const WORLDS_HELP = `Worlds of the person's own. Each starts from another world and keeps everything that is changed in it, by itself, on their device. "do":
+- new: they stand in an empty place at once: plain ground, sky, haze. Give "name" and "about". Then fill it around them with world_edit, big things and light first, a few calls of many operations each; they watch it grow. "start" is another world to begin from instead
+- save: keeps the world they are in as "name", with a picture, and starts them where they stand now. Any world can be saved as one of theirs. In one of theirs another name makes a copy and goes on in that
+- open: goes to "world", by name
+- list
+The headset stays on and this conversation goes on in the other world; what you knew of the last one is gone.`;
 
 const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'scene', 'workshop', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
@@ -167,7 +175,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       const { code, seconds } = bridge.pairing.code();
       const start = `/demos/${bridge.experience}/`;
       return [plain({
-        connected: bridge.peers.map((p) => ({ device: p.name, experience: p.experience, mode: p.mode })),
+        connected: bridge.peers.map((p) => ({ device: p.name, experience: p.experience, mode: p.mode, ...(p.world && { in_a_world_of_their_own: true }) })),
         paired_before: bridge.pairing.paired,
         to_connect: {
           address: bridge.wifi ? bridge.addresses : `${bridge.addresses[0]}${start}#pair=${bridge.pairing.link()}`,
@@ -302,6 +310,17 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
 
     tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', EXPERIENCE, [],
       async (a) => rebuild(running(a)), { destructiveHint: false }),
+
+    tool('worlds', WORLDS_HELP, {
+      do: { type: 'string', enum: ['new', 'save', 'open', 'list'] }, name: { type: 'string', maxLength: 60, description: 'As the person calls it, or a short one you make up.' },
+      about: { type: 'string', maxLength: 300, description: 'What it is, in one line.' }, world: { type: 'string', description: 'For open.' },
+      start: { type: 'string', description: 'For new: a folder of demos/. Leave out for the empty one.' }, ...SAY, ...DEVICE,
+    }, ['do'], async ({ device, say: _, ...a }) => {
+      const all = experiences(bridge.root);
+      if (a.start !== undefined && !all.includes(a.start)) throw new ToolFault(`There is no "${a.start.slice(0, 60)}" to start from. There are: ${all.join(', ')}.`);
+      if (a.do === 'open' && !a.world && !a.name) throw new ToolFault('Say which "world" to open.');
+      return [fromWorld(await each(device, 'worlds', a, 40_000))];
+    }, { destructiveHint: false }),
 
     tool('frame_stats', 'Frame rate and timing over the last seconds, how much is drawn, and recent errors and warnings from the page.', DEVICE, [],
       async (a) => {
