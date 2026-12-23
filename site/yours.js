@@ -1,8 +1,7 @@
 // The visitor's own worlds, on the page that lists all of them. They are kept in this browser, so the
 // page is the same for everybody until this has looked. Names and descriptions may be somebody else's
 // words, so they are only ever set as text.
-import { BLANK, begin, isId, isStart } from '../host/worlds/format.js';
-import { ago } from '../host/worlds/list.js';
+import { BLANK, ago, begin, isId, isStart } from '../host/worlds/format.js';
 import { Shelf } from '../host/worlds/shelf.js';
 
 const part = document.getElementById('yours');

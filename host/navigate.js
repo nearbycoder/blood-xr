@@ -112,12 +112,18 @@ async function look(url) {
 }
 
 /** Swaps in what is at `url`. Resolves to null if there is nothing to swap in, or false if overtaken. */
-async function swap(app, url, anyway = false) {
+async function swap(app, url, anyway = false, passing = true) {
   const found = await look(url);
   // Another link was followed, or back was pressed, while this one was looked at.
   if (heading !== url.href) return false;
   if (!found || !(app.xr || anyway)) return null;
-  if (!(await app.open(found.src, { base: found.base, home: found.home, world: ownWorldIn(found.page) }))) return false;
+  const open = (world) => app.open(found.src, { base: found.base, home: found.home, world });
+  const there = await open(ownWorldIn(found.page)).catch((error) => {
+    // Going back leads past worlds that were thrown away since. What they began from is still there.
+    if (error.code !== 'world' || !passing) throw error;
+    return open(null).then((there) => { if (there) app.tellWorld(error.message); return there; });
+  });
+  if (!there) return false;
   return app.world ? { ...found, title: app.world.name } : found;
 }
 
@@ -179,14 +185,13 @@ export async function follow(app, url, { replace = false } = {}) {
   }
 }
 
-/** Moves the address on to the page that runs now. `replace` leaves none to go back to. */
-function arrive(app, found, replace = false) {
+/** Moves the address on to the page that runs now. `replace` takes the place of the one before, with `left` to go back to. */
+function arrive(app, found, replace = false, left = trail().slice(0, -1)) {
   const behind = trail();
   if (!history.state?.[MARK]) history.replaceState({ ...history.state, [MARK]: { trail: behind } }, '');
   relabel(found);
   if (replace) {
-    const left = behind.slice(0, -1);
-    older = left.length;
+    if (left.length < behind.length) older = left.length;
     history.replaceState({ [MARK]: { trail: left } }, '', found.page);
   } else {
     history.pushState({ [MARK]: { trail: [...behind, location.href].slice(-LONGEST_TRAIL) } }, '', found.page);
@@ -198,20 +203,22 @@ function arrive(app, found, replace = false) {
 /**
  * Opens a world of this site in place of the one that runs, in a headset and on a page alike, so that
  * whoever asked is still there afterwards. Rejects, with the old world still running, if it can't be. A
- * page with more on it than one world is left like any other when there is no headset.
+ * page with more on it than one world is left like any other when there is no headset. `replace` takes the
+ * place of the running one in the browser's history, for when that is gone.
  */
-export async function settle(app, url) {
+export async function settle(app, url, { replace = false } = {}) {
   if (!app.xr && !onWorldPage()) {
-    location.assign(url);
+    if (replace) location.replace(url);
+    else location.assign(url);
     return;
   }
   heading = url.href;
   try {
-    const found = await swap(app, url, true);
+    const found = await swap(app, url, true, false);
     if (!found && found !== false) throw new Error('That world could not be opened. Check the connection.');
     if (!found) return;
     staying = app;
-    arrive(app, found);
+    arrive(app, found, replace, trail());
   } finally {
     if (heading === url.href) heading = null;
   }

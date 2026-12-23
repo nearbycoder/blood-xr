@@ -1,9 +1,12 @@
 // Where somebody's own worlds are kept: this browser's IndexedDB. A list of cards is kept beside the
-// worlds, so that showing it doesn't mean reading them all.
-import { MOST, card, read } from './format.js';
+// worlds, so that showing it doesn't mean reading them all. Versions to go back to are in a third place.
+import { MOST, card, read, thinned } from './format.js';
 
 const NAME = 'blood-xr';
-const EDITION = 1;
+const EDITION = 2;
+const STORES = ['cards', 'worlds', 'versions'];
+/** Milliseconds that a world somebody threw away can still be brought back. */
+const REMEMBERED = 30 * 24 * 3600_000;
 
 const done = (request) => new Promise((ok, no) => {
   request.onsuccess = () => ok(request.result);
@@ -27,10 +30,14 @@ export class Shelf {
       // Asking for `indexedDB` can itself be refused.
       const request = this.#factory().open(NAME, EDITION);
       request.onupgradeneeded = () => {
-        request.result.createObjectStore('cards', { keyPath: 'id' });
-        request.result.createObjectStore('worlds', { keyPath: 'id' });
+        const db = request.result;
+        for (const name of STORES) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'id' });
       };
-      const db = await done(request);
+      // Another tab may have a newer version of this file, which only ever adds to what is here.
+      const db = await done(request).catch((error) => {
+        if (error?.name !== 'VersionError') throw error;
+        return done(this.#factory().open(NAME));
+      });
       const forget = () => { this.#db = null; };
       // A newer version of this file in another tab is waiting for this one to let go.
       db.onversionchange = () => { db.close(); forget(); };
@@ -40,16 +47,16 @@ export class Shelf {
     return this.#db;
   }
 
-  /** Runs `act(cards, worlds)` in one transaction: all of what it writes is kept, or none of it. */
+  /** Runs `act(cards, worlds, versions)` in one transaction: all of what it writes is kept, or none of it. */
   async #use(mode, act) {
-    if (this.#passing) return act(this.#passing.cards, this.#passing.worlds);
+    if (this.#passing) return act(...STORES.map((name) => this.#passing[name]));
     let db;
     try { db = await this.#open(); } catch {
       this.#db = null;
-      this.#passing = { cards: new Passing(), worlds: new Passing() };
+      this.#passing = Object.fromEntries(STORES.map((name) => [name, new Passing()]));
       return this.#use(mode, act);
     }
-    const all = db.transaction(['cards', 'worlds'], mode);
+    const all = db.transaction(STORES, mode);
     const kept = new Promise((ok, no) => {
       all.oncomplete = ok;
       all.onabort = () => no(all.error ?? new Error('It was not kept.'));
@@ -57,7 +64,7 @@ export class Shelf {
     // Which of the two is told first differs between browsers, and only one of them is waited for.
     kept.catch(() => {});
     try {
-      const result = await act(all.objectStore('cards'), all.objectStore('worlds'));
+      const result = await act(...STORES.map((name) => all.objectStore(name)));
       await kept;
       return result;
     } catch (error) {
@@ -67,9 +74,16 @@ export class Shelf {
   }
 
   /** A card for each world, the last changed first. */
-  async list() {
+  async list() { return (await this.#cards()).filter((w) => !w.gone); }
+
+  /** Those that were thrown away and can still be brought back, the last one first. */
+  async thrown() { return (await this.#cards()).filter((w) => w.gone).sort((a, b) => b.gone - a.gone); }
+
+  async #cards() {
     const cards = await this.#use('readonly', (cards) => done(cards.getAll()));
-    return cards.sort((a, b) => b.changed - a.changed);
+    const over = cards.filter((w) => w.gone && w.gone < Date.now() - REMEMBERED);
+    if (over.length) this.#use('readwrite', (...stores) => { for (const { id } of over) for (const store of stores) store.delete(id); }).catch(() => {});
+    return cards.filter((w) => !over.includes(w)).sort((a, b) => b.changed - a.changed);
   }
 
   /** `name`, or the first of `name 2`, `name 3` that nobody has. */
@@ -83,7 +97,7 @@ export class Shelf {
   /** A whole world, or null. Throws a `WorldFault` if what is kept there can't be read. */
   async get(id) {
     const [kept, seen] = await this.#use('readonly', (cards, worlds) => Promise.all([done(worlds.get(id)), done(cards.get(id))]));
-    return kept ? read({ ...kept, picture: seen?.picture }) : null;
+    return kept && !seen?.gone ? read({ ...kept, picture: seen?.picture }) : null;
   }
 
   /**
@@ -101,7 +115,29 @@ export class Shelf {
     });
   }
 
-  remove(id) { return this.#use('readwrite', (cards, worlds) => { cards.delete(id); worlds.delete(id); }); }
+  /** Throws a world away, or takes one back out. A tab that still has it open goes on in a copy of its own. */
+  remove(id, gone = true) {
+    return this.#use('readwrite', async (cards) => {
+      const there = await done(cards.get(id));
+      if (!there) return;
+      delete there.gone;
+      cards.put(gone ? { ...there, gone: Date.now(), changed: Math.max(Date.now(), there.changed + 1) } : there);
+    });
+  }
+
+  // ── Versions of one world ────────────────────────────────────────────────────────────────────
+
+  /** Those of a world, the newest first, see `versionOf`. */
+  async versions(id) { return (await this.#use('readonly', (_, __, versions) => done(versions.get(id))))?.list ?? []; }
+
+  /** Changes the list of them with `change(list)`, in one go, and makes room. */
+  changeVersions(id, change) {
+    return this.#use('readwrite', async (_, __, versions) => {
+      const list = (await done(versions.get(id)))?.list ?? [];
+      const next = change(list);
+      if (next !== list) versions.put({ id, list: thinned(next) });
+    });
+  }
 }
 
 /** As much of an object store as is used here, in memory. */

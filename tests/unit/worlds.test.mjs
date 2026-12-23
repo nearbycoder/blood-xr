@@ -1,7 +1,7 @@
 // Worlds of somebody's own as data, and the shelf they are kept on, without a browser.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MOST, VERSION, WorldFault, begin, card, empty, isId, line, read } from '../../host/worlds/format.js';
+import { MOST, VERSION, WorldFault, asOf, begin, card, empty, isId, line, read, thinned, versionOf } from '../../host/worlds/format.js';
 import { MenuPage } from '../../host/worlds/menu.js';
 import { Shelf } from '../../host/worlds/shelf.js';
 
@@ -61,11 +61,11 @@ test('small things', () => {
 
 /** An IndexedDB with as much in it as the shelf uses. `fault` may refuse a write. */
 function database() {
-  const kept = { cards: new Map(), worlds: new Map() };
+  const kept = { cards: new Map(), worlds: new Map(), versions: new Map() };
   const state = { fault: null, kept };
   const answer = (result) => { const r = { result }; setTimeout(() => r.onsuccess?.()); return r; };
   const db = {
-    createObjectStore() {},
+    createObjectStore() {}, objectStoreNames: { contains: () => false },
     transaction(names, mode) {
       const copy = Object.fromEntries(names.map((n) => [n, new Map(kept[n])]));
       const all = {
@@ -164,4 +164,64 @@ test('a name that is taken gets a number', async () => {
   assert.equal(await shelf.freeName('Harbour'), 'Harbour 3');
   await shelf.put(begin({ name: 'x'.repeat(MOST.name) }));
   assert.equal(await shelf.freeName('X'.repeat(MOST.name)), `${'X'.repeat(MOST.name - 5)} 2`);
+});
+
+test('versions: named ones stay, those kept by themselves make room, and one can be gone back to', async () => {
+  const world = full();
+  const old = versionOf(world, 'before the storm', 1000);
+  const now = { ...world, name: 'Renamed', changes: { added: [] }, saves: {}, stand: null };
+  assert.deepEqual(asOf(now, old), { ...world, name: 'Renamed' });
+  assert.throws(() => asOf(now, { ...old, changes: { added: 7 } }), WorldFault);
+  const many = [old, ...Array.from({ length: 30 }, (_, i) => versionOf(world, '', 2000 + i))];
+  const left = thinned(many);
+  assert.equal(left.length, MOST.passing + 1);
+  assert.deepEqual([left[0].at, left.at(-1).name], [2029, 'before the storm']);
+  const large = versionOf({ ...world, saves: { x: 'x'.repeat(MOST.ofVersions) } }, '', 5000);
+  assert.ok(!thinned([large, old]).includes(large));
+
+  const db = database();
+  const shelf = new Shelf(() => db);
+  await shelf.changeVersions(world.id, () => many);
+  assert.equal((await shelf.versions(world.id)).length, MOST.passing + 1);
+  assert.deepEqual(await shelf.versions('abcdefabcdef'), []);
+});
+
+test('what is thrown away is out of sight, comes back whole, and goes after a month', async () => {
+  const db = database();
+  const shelf = new Shelf(() => db);
+  const world = { ...full(), changed: 1000 };
+  await shelf.put(world);
+  await shelf.changeVersions(world.id, () => [versionOf(world, 'one')]);
+  await shelf.remove(world.id);
+  assert.deepEqual([(await shelf.list()).length, await shelf.get(world.id), (await shelf.thrown()).length], [0, null, 1]);
+  // A tab that still has it open doesn't bring it back by writing.
+  assert.equal(await shelf.put({ ...world, changed: Date.now() + 5 }, 1000), false);
+  await shelf.remove(world.id, false);
+  assert.deepEqual(await shelf.get(world.id), world);
+  assert.equal((await shelf.list()).length, 1);
+  await shelf.remove(world.id);
+  db.kept.cards.get(world.id).gone -= 31 * 24 * 3600_000;
+  assert.deepEqual(await shelf.thrown(), []);
+  await new Promise((done) => setTimeout(done, 60));
+  assert.deepEqual([db.kept.worlds.size, db.kept.versions.size, db.kept.cards.size], [0, 0, 0]);
+});
+
+test('a question in the menu is answered there, and by nothing else', async () => {
+  const told = [];
+  const app = { xr: {}, menu: { open: false, tell: (_, text) => told.push(text), show() { this.open = true; } } };
+  const page = new MenuPage({ app, shelf: { lasting: true }, list: async () => [] });
+  const ask = page.confirm('Throw away\nHarbour?', 'Throw away');
+  assert.equal(told[0], 'ask\nThrow away Harbour?\nThrow away');
+  await page.asked('#worlds/yes');
+  assert.equal(await ask, true);
+  assert.equal(told.at(-1), 'ask\n\n');
+  // Too late, or never asked.
+  await page.asked('#worlds/yes');
+  const no = page.confirm('?', 'Yes');
+  await page.asked('#worlds/no');
+  assert.equal(await no, false);
+  const closing = page.confirm('?', 'Yes');
+  setTimeout(() => { app.menu.open = false; }, 300);
+  assert.equal(await closing, false);
+  assert.equal(await page.confirm('?', 'Yes', 100), false);
 });

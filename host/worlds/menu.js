@@ -2,6 +2,7 @@
 // links such as `#worlds/open/2`. This answers: with names and news as text, and with the pictures, which
 // go into one texture. Names may be somebody else's words. Text is all they ever are here.
 import { OVERLAY_PEAK } from '../abi.js';
+import { PATIENCE } from './format.js';
 
 const KEY = '@worlds';
 const SHOWN = 6;
@@ -22,7 +23,7 @@ const straight = Uint8ClampedArray.from({ length: 256 }, (_, i) => {
 const bytesOf = (url) => new Blob([Uint8Array.from(atob(url.slice(url.indexOf(',') + 1)), (c) => c.charCodeAt(0))]);
 
 export class MenuPage {
-  #worlds; #cards = []; #first = 0; #turn = 0; #sheet = null;
+  #worlds; #cards = []; #first = 0; #turn = 0; #sheet = null; #answer = null;
 
   constructor(worlds) { this.#worlds = worlds; }
 
@@ -34,13 +35,35 @@ export class MenuPage {
     this.#menu?.show();
   }
 
+  /** Puts a question to the person there. Resolves to whether they said yes: shutting the menu or no answer is a no. */
+  async confirm(question, yes, patience = PATIENCE) {
+    this.#answer?.(false);
+    this.#menu?.tell(KEY, `ask\n${question.replaceAll('\n', ' ')}\n${yes}`);
+    this.#menu?.show();
+    const until = performance.now() + patience;
+    let seen = false, timer = 0;
+    const said = await new Promise((done) => {
+      this.#answer = done;
+      timer = setInterval(() => {
+        const open = Boolean(this.#menu?.open);
+        seen ||= open;
+        if ((seen && !open) || performance.now() > until || !this.#worlds.app.xr) done(false);
+      }, 200);
+    });
+    clearInterval(timer);
+    this.#answer = null;
+    this.#menu?.tell(KEY, 'ask\n\n');
+    return said;
+  }
+
   /** What the page asked for. It may be asked again before the last answer is there. */
   async asked(link) {
-    const [, what, n] = /^#worlds\/(list|open|new|save)(?:\/(\d{1,6}))?$/.exec(link) ?? [];
+    const [, what, n] = /^#worlds\/(list|open|new|save|yes|no)(?:\/(\d{1,6}))?$/.exec(link) ?? [];
     const worlds = this.#worlds;
     try {
       if (what === 'list') await this.#fill(Number(n), worlds.shelf.lasting ? '' : 'This browser forgets them when you close it.');
       else if (what === 'open' && this.#cards[this.#first + Number(n)]) await worlds.open(this.#cards[this.#first + Number(n)].id);
+      else if (what === 'yes' || what === 'no') this.#answer?.(what === 'yes');
       else if (what === 'new') await worlds.make();
       else if (what === 'save') {
         this.#say('Saving…');

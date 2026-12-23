@@ -281,7 +281,7 @@ class App extends EventTarget {
       worlds: async (link) => {
         const worlds = await this.worlds();
         // Anything but looking happens in the world, so whoever is in their own room goes there first.
-        if (link.startsWith('#worlds/list/') || await this.#inWorld()) worlds.asked(link);
+        if (/^#worlds\/(list|yes|no)\b/.test(link) || await this.#inWorld()) worlds.asked(link);
       },
       pulse: (hand, strength, ms) => this.input?.pulse(hand, strength, ms),
       play: (...sound) => this.audio.play(...sound),
@@ -343,6 +343,8 @@ class App extends EventTarget {
 
   /** The list of them, on the page or in the headset's menu. A link to `#worlds` leads here too. */
   async showWorlds() { await (await this.worlds()).show(this.#canvas); }
+
+  get canvas() { return this.#canvas; }
 
   /** What changes things here, for host/worlds. */
   editor() { return this.#changing(); }

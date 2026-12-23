@@ -1,6 +1,7 @@
-// "Your worlds" on a page: making one, keeping the one that is open, and going to another. Names and
+// "Your worlds" on a page: making one, keeping the one that is open, going to another or to how one was
+// before, and copying, naming and throwing them away. Names and
 // descriptions may be somebody else's words, so they are only ever set as text.
-import { MOST } from './format.js';
+import { MOST, PATIENCE, ago } from './format.js';
 
 const STYLE = `
 dialog {
@@ -22,14 +23,31 @@ button { cursor: pointer; }
 button:hover { background: #6d161e; }
 button:active { background: #8a1a22; }
 button:disabled { opacity: 0.5; cursor: default; }
-:is(button, input):focus-visible { outline: 2px solid #f6ead6; outline-offset: 2px; }
+:is(button, input, summary):focus-visible { outline: 2px solid #f6ead6; outline-offset: 2px; }
 button.main { background: #c4161f; color: #fff6e6; box-shadow: inset 0 1px 0 #ff9d9880; }
 button.main:hover { background: #e02a32; }
 input { background: #1c0507; font-weight: 500; flex: 1 1 200px; min-width: 0; }
 form { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
 .said { min-height: 1.4em; }
 ul { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
-li button { display: block; width: 100%; height: 100%; padding: 0; text-align: left; overflow: hidden; }
+li { position: relative; }
+.open { display: block; width: 100%; padding: 0; text-align: left; overflow: hidden; }
+.more { position: absolute; top: 8px; right: 8px; width: 44px; padding: 0; background: #1c0507d9; }
+.act { display: grid; gap: 8px; margin-top: 8px; }
+.act form { margin: 0; }
+details { margin-top: 20px; }
+summary { min-height: 44px; display: flex; align-items: center; gap: 10px; cursor: pointer; font-weight: 600; border-radius: 10px; }
+summary::before { content: '+'; width: 1em; text-align: center; color: #ff8a85; font-size: 20px; }
+[open] > summary::before { content: '−'; }
+summary::-webkit-details-marker { display: none; }
+.rows { grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 0; }
+.rows li { display: flex; align-items: center; gap: 8px; }
+.rows span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rows small { margin: 0; }
+.sure { width: min(420px, calc(100% - 24px)); }
+.sure p { color: inherit; font-size: 18px; overflow-wrap: anywhere; }
+.sure div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.sure button { flex: 1; }
 li .picture { display: block; aspect-ratio: 16 / 9; background: radial-gradient(#5a0a10, #1c0507) center / cover; }
 li .words { display: block; padding: 10px 12px 12px; }
 li b { display: block; font-size: 16px; line-height: 1.25; overflow-wrap: anywhere; }
@@ -43,21 +61,8 @@ const make = (tag, props = {}, ...children) => {
   return node;
 };
 
-const STEPS = [[60, 'second'], [60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']];
-
-/** "3 hours ago" */
-export function ago(then, now = Date.now()) {
-  let n = Math.max(0, (now - then) / 1000);
-  if (n < 45) return 'just now';
-  for (const [size, unit] of STEPS) {
-    if (Math.round(n) < size) return new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-Math.round(n), unit);
-    n /= size;
-  }
-  return '';
-}
-
 export class List {
-  #worlds; #canvas; #box; #dialog; #parts;
+  #worlds; #canvas; #box; #dialog; #parts; #sure; #answer = null;
 
   constructor(worlds, canvas) {
     this.#worlds = worlds;
@@ -69,18 +74,32 @@ export class List {
     const said = make('p', { className: 'said' });
     said.setAttribute('role', 'status');
     const list = make('ul');
+    const named = make('input', { type: 'text', maxLength: MOST.name, placeholder: 'Before the storm', autocomplete: 'off', required: true });
+    named.setAttribute('aria-label', 'What to call this version');
+    const versions = make('ul', { className: 'rows' });
+    const earlier = make('details', {}, make('summary', { textContent: 'Earlier versions' }), make('p', { textContent: 'Going back keeps how it is now as a version too.' }),
+      make('form', { onsubmit: (e) => { e.preventDefault(); this.#act(() => worlds.keepVersion(named.value), 'Kept. You can go back to it from here.', true).then(() => { named.value = ''; }); } }, named, make('button', { textContent: 'Keep this version' })), versions);
+    const back = make('ul', { className: 'rows' });
+    const thrown = make('details', {}, make('summary', { textContent: 'Thrown away' }), make('p', { textContent: 'These can be brought back for 30 days.' }), back);
     const close = make('button', { type: 'button', textContent: 'Close', onclick: () => this.#dialog.close() });
     const fresh = make('button', { type: 'button', className: 'main', textContent: 'New world', onclick: () => this.#act(() => worlds.make()) });
     const title = make('h2', { textContent: 'Your worlds', id: 'title' });
-    this.#dialog = make('dialog', {}, make('header', {}, title, fresh, close), form, said, list);
+    this.#dialog = make('dialog', {}, make('header', {}, title, fresh, close), form, said, list, earlier, thrown);
     this.#dialog.setAttribute('aria-labelledby', 'title');
     this.#dialog.addEventListener('close', () => this.#canvas.focus({ preventScroll: true }));
+    const question = make('p', { id: 'question' });
+    const yes = make('button', { type: 'button', className: 'main', onclick: () => this.#answered(true) });
+    this.#sure = make('dialog', { className: 'sure' }, question, make('div', {}, make('button', { type: 'button', textContent: 'Keep it', autofocus: true, onclick: () => this.#answered(false) }), yes));
+    this.#sure.setAttribute('role', 'alertdialog');
+    this.#sure.setAttribute('aria-labelledby', 'question');
+    // Told late, when the next question may be there already.
+    this.#sure.addEventListener('close', () => { if (!this.#sure.open) this.#answered(false); });
     // Keys typed here are not for the world behind it.
-    for (const type of ['keydown', 'keyup']) this.#dialog.addEventListener(type, (e) => e.stopPropagation());
-    this.#parts = { name, save, said, list, fresh };
+    for (const dialog of [this.#dialog, this.#sure]) for (const type of ['keydown', 'keyup']) dialog.addEventListener(type, (e) => e.stopPropagation());
+    this.#parts = { name, save, said, list, fresh, earlier, versions, thrown, back, question, yes };
     this.#box = make('div');
     this.#box.setAttribute('part', 'your-worlds');
-    this.#box.attachShadow({ mode: 'open' }).append(make('style', { textContent: STYLE }), this.#dialog);
+    this.#box.attachShadow({ mode: 'open' }).append(make('style', { textContent: STYLE }), this.#dialog, this.#sure);
     canvas.parentElement.append(this.#box);
   }
 
@@ -90,17 +109,39 @@ export class List {
     if (!this.#dialog.open) this.#dialog.showModal();
   }
 
+  /** Puts a question to the person. Resolves to whether they said yes. No answer in `patience` ms is a no. */
+  async confirm(question, yes, patience = PATIENCE) {
+    this.#answered(false);
+    this.#parts.question.textContent = question;
+    this.#parts.yes.textContent = yes;
+    this.#sure.showModal();
+    const late = setTimeout(() => this.#answered(false), patience);
+    const said = await new Promise((done) => { this.#answer = done; });
+    clearTimeout(late);
+    return said;
+  }
+
+  #answered(yes) {
+    const answer = this.#answer;
+    this.#answer = null;
+    if (this.#sure.open) this.#sure.close();
+    answer?.(yes);
+  }
+
   #say(text) { this.#parts.said.textContent = text; }
 
-  /** Does what a button says, and closes unless there is something to `stay` for. */
+  /**
+   * Does what a button says, and closes unless there is something to `stay` for. If `run` gives back a
+   * sentence, that is said instead of `done`.
+   */
   async #act(run, done = '', stay = false) {
     this.#busy(true);
     this.#say(stay ? '' : 'Opening…');
     try {
-      await run();
+      const told = await run();
       if (!stay) this.#dialog.close();
-      this.#say(done);
       if (stay) await this.#fill();
+      this.#say(typeof told?.say === 'string' ? told.say : done);
     } catch (error) {
       this.#say(error.message);
     } finally { this.#busy(false); }
@@ -109,13 +150,13 @@ export class List {
   #busy(on) { for (const b of this.#dialog.querySelectorAll('button')) b.disabled = on; }
 
   async #fill() {
-    const { name, save, list } = this.#parts;
+    const { name, save, list, earlier, versions, thrown, back } = this.#parts;
     const { app } = this.#worlds;
     const own = app.world;
     name.value = own?.name ?? '';
     save.textContent = own ? 'Save' : 'Keep this world';
-    let all;
-    try { all = await this.#worlds.list(); } catch {
+    let all, before, gone;
+    try { [all, before, gone] = [await this.#worlds.list(), await this.#worlds.versions(), await this.#worlds.thrown()]; } catch {
       this.#say('This browser won\'t say which worlds it keeps.');
       return;
     }
@@ -124,10 +165,51 @@ export class List {
       const picture = make('span', { className: 'picture' });
       if (w.picture) picture.style.backgroundImage = `url("${w.picture}")`;
       const about = [w.about, ago(w.changed)].filter(Boolean);
-      const button = make('button', { type: 'button', onclick: () => this.#act(() => this.#worlds.open(w.id)) },
+      const button = make('button', { type: 'button', className: 'open', onclick: () => this.#act(() => this.#worlds.open(w.id)) },
         picture, make('span', { className: 'words' }, make('b', { textContent: w.name }), ...about.map((text) => make('small', { textContent: text }))));
       if (w.id === own?.id) button.setAttribute('aria-current', 'true');
-      return make('li', {}, button);
+      return make('li', {}, button, ...this.#more(w));
     }));
+    earlier.hidden = !own;
+    versions.replaceChildren(...before.map((v) => {
+      const when = new Date(v.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+      const words = make('span', { textContent: v.name || when }, make('small', { textContent: v.name ? when : ago(v.at) }));
+      const go = make('button', { type: 'button', textContent: 'Go back', onclick: () => this.#act(() => this.#worlds.back(v.id)) });
+      const drop = make('button', { type: 'button', textContent: 'Remove', onclick: () => this.#act(async () => {
+        if (await this.confirm(`Remove the version ${v.name || when}? It can't be brought back.`, 'Remove')) await this.#worlds.dropVersion(v.id);
+      }, '', true) });
+      for (const b of [go, drop]) b.setAttribute('aria-label', `${b.textContent}: ${v.name || when}`);
+      return make('li', {}, words, go, drop);
+    }));
+    thrown.hidden = !gone.length;
+    back.replaceChildren(...gone.map((w) => {
+      const bring = make('button', { type: 'button', textContent: 'Bring back', onclick: () => this.#act(() => this.#worlds.restore(w.id), 'It\'s back.', true) });
+      bring.setAttribute('aria-label', `Bring back: ${w.name}`);
+      return make('li', {}, make('span', { textContent: w.name }, make('small', { textContent: ago(w.gone) })), bring);
+    }));
+  }
+
+  /** What else can be done with a world: a button, and what it opens. */
+  #more(world) {
+    const { id } = world;
+    const worlds = this.#worlds;
+    const name = make('input', { type: 'text', value: world.name, maxLength: MOST.name, required: true, autocomplete: 'off' });
+    name.setAttribute('aria-label', 'New name');
+    const act = make('div', { className: 'act', hidden: true },
+      make('form', { onsubmit: (e) => { e.preventDefault(); this.#act(() => worlds.rename(id, name.value), 'Renamed.', true); } }, name, make('button', { textContent: 'Rename' })),
+      make('button', { type: 'button', textContent: 'Make a copy', onclick: () => this.#act(async () => ({ say: `Copied to ${(await worlds.copy(id)).name}.` }), '', true) }),
+      make('button', { type: 'button', textContent: 'Throw away', onclick: () => this.#act(async () => {
+        const open = worlds.app.world?.id === id;
+        const gone = await worlds.remove(id, this.#canvas);
+        if (gone && open) this.#dialog.close();
+        return { say: gone ? `${gone.name} is under Thrown away.` : '' };
+      }, '', true) }));
+    const more = make('button', { type: 'button', className: 'more', textContent: '⋯', onclick: () => {
+      act.hidden = !act.hidden;
+      more.setAttribute('aria-expanded', String(!act.hidden));
+    } });
+    more.setAttribute('aria-label', `More for ${world.name}`);
+    more.setAttribute('aria-expanded', 'false');
+    return [more, act];
   }
 }

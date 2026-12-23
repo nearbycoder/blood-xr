@@ -55,9 +55,12 @@ const VEC = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3
 
 const WORLDS_HELP = `Worlds of the person's own. Each starts from another world and keeps everything that is changed in it, by itself, on their device. "do":
 - new: they stand in an empty place at once: plain ground, sky, haze. Give "name" and "about". Then fill it around them with world_edit, big things and light first, a few calls of many operations each; they watch it grow. "start" is another world to begin from instead
-- save: keeps the world they are in as "name", with a picture, and starts them where they stand now. Any world can be saved as one of theirs. In one of theirs another name makes a copy and goes on in that
+- save: keeps the world they are in as "name", with a picture, and starts them where they stand now. Any world can be saved as one of theirs. In one of theirs another name makes a copy and goes on in that. "version" also keeps how it is now under that name, to go back to: do that before a big change
+- back: makes the open one what it was at "version", by name or time as list has them. How it is now becomes a version first
 - open: goes to "world", by name
-- list
+- copy, rename: "world", or the open one, to "name". Copying doesn't go there
+- delete: "world", or the open one. They are asked on their own device whatever is approved, so don't ask as well. restore: brings "world" back
+- list: all of them, versions of the open one, and what was thrown away
 The headset stays on and this conversation goes on in the other world; what you knew of the last one is gone.`;
 
 const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'scene', 'workshop', 'material', 'env', 'reset'];
@@ -312,14 +315,16 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       async (a) => rebuild(running(a)), { destructiveHint: false }),
 
     tool('worlds', WORLDS_HELP, {
-      do: { type: 'string', enum: ['new', 'save', 'open', 'list'] }, name: { type: 'string', maxLength: 60, description: 'As the person calls it, or a short one you make up.' },
-      about: { type: 'string', maxLength: 300, description: 'What it is, in one line.' }, world: { type: 'string', description: 'For open.' },
+      do: { type: 'string', enum: ['new', 'save', 'back', 'open', 'copy', 'rename', 'delete', 'restore', 'list'] }, name: { type: 'string', maxLength: 60, description: 'As the person calls it, or a short one you make up.' },
+      about: { type: 'string', maxLength: 300, description: 'What it is, in one line.' }, world: { type: 'string', description: 'By its name.' }, version: { type: 'string', maxLength: 60 },
       start: { type: 'string', description: 'For new: a folder of demos/. Leave out for the empty one.' }, ...SAY, ...DEVICE,
     }, ['do'], async ({ device, say: _, ...a }) => {
       const all = experiences(bridge.root);
       if (a.start !== undefined && !all.includes(a.start)) throw new ToolFault(`There is no "${a.start.slice(0, 60)}" to start from. There are: ${all.join(', ')}.`);
       if (a.do === 'open' && !a.world && !a.name) throw new ToolFault('Say which "world" to open.');
-      return [fromWorld(await each(device, 'worlds', a, 40_000))];
+      if (['copy', 'rename'].includes(a.do) && !a.name) throw new ToolFault('Say the new "name".');
+      // The person has 45 seconds to say yes.
+      return [fromWorld(await each(device, 'worlds', a, 55_000))];
     }, { destructiveHint: false }),
 
     tool('frame_stats', 'Frame rate and timing over the last seconds, how much is drawn, and recent errors and warnings from the page.', DEVICE, [],

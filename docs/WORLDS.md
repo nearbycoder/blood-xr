@@ -10,6 +10,9 @@ Anyone can begin a new world, or keep any world as one of theirs, and build in i
 | Keep the one you are in, or name it | Type a name, then **Save** | "Save this as Harbour" |
 | Make a copy | Save under another name | "Make a copy of this and turn it to winter" |
 | Go to one | Press its picture | "Open my racetrack" |
+| Keep a version to go back to | **Earlier versions**, a name, **Keep this version** | "I'll want this back if the storm looks bad" |
+| Go back to it | **Earlier versions**, then **Go back** | "Go back to how it was before the storm" |
+| Copy, rename or throw away | **⋯** on its picture | "Call it Race", "Throw away the old harbour" |
 | See which there are | **Your worlds** | "What worlds do I have?" |
 
 **Your worlds** is in these places:
@@ -24,6 +27,15 @@ The headset stays on from one world to the next, and a talk with an agent goes o
 - **A new world is empty:** ground, sky and haze. It can also begin from any other world.
 - **What you change is kept by itself.** Saving also keeps where you stand, so you begin there next time, and takes a new picture.
 - **In a built-in world, saving makes a world of your own** out of what you changed there, and you go on in that. The built-in one stays as it was.
+
+## Going back, and throwing away
+
+- **Versions with a name stay** until you remove them, up to 40 in a world.
+- **Some are kept by themselves:** how you found a world when you opened it, one for every ten minutes of building, and how it was before you went back. So going back can be undone the same way. The newest ten stay.
+- **A world you throw away can be brought back for 30 days**, under **Thrown away** or by asking an agent. After that it is deleted the next time your worlds are listed.
+- **An agent can't throw one away.** It can only have the question put to you, by the page or by the headset's menu, whatever you let it do without asking. No answer in 45 seconds means no.
+
+In a headset the menu lists, opens, begins and saves. For the rest there, ask an agent.
 
 ## Where they are kept
 
@@ -61,6 +73,12 @@ const worlds = await app.worlds();
 await worlds.make({ name: 'Harbour', about: 'Foggy, at night', start: 'blank' });
 await worlds.save({ name: 'Harbour' });   // the one that is open
 await worlds.open('Harbour');             // a name or an id
+await worlds.keepVersion('before the storm');
+await worlds.back('before the storm');    // or a version's id, from worlds.versions()
+await worlds.copy('Harbour', 'Harbour in winter');
+await worlds.rename('Harbour', 'Port');
+await worlds.remove('Port');              // asks the person, null if they don't say yes
+await worlds.restore('Port');
 await worlds.list();                      // [{ id, name, about, start, made, changed, picture }]
 app.world;                                // the open one, or null
 app.showWorlds();                         // the list: on the page, or in the headset's menu

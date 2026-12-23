@@ -7,7 +7,7 @@ import { copyRepo, openBrowser, startAgent } from './live-kit.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
 
-test('"make a new world", "save this", "what worlds do I have", "open": the headset and the talk go on', { timeout: 90_000 }, async (t) => {
+test('"make a new world", "save this", "what worlds do I have", "open": the headset and the talk go on', { timeout: 150_000 }, async (t) => {
   const repo = copyRepo();
   t.after(repo.remove);
   const agent = await startAgent(repo.dir);
@@ -24,7 +24,7 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   await page.waitForFunction(() => app.xr);
   await page.evaluate(() => { window.session = app.session; window.line = 0; app.live.addEventListener('lost', () => { window.line++; }); });
 
-  const wait = agent.call('wait_for_user', { timeout_seconds: 60 });
+  const wait = agent.call('wait_for_user', { timeout_seconds: 120 });
   await page.waitForFunction(() => app.live.state.agentListening);
   const none = (await agent.call('worlds', { do: 'list' })).data;
   assert.deepEqual([none.open, none.worlds, none.note], [null, [], undefined]);
@@ -75,6 +75,31 @@ test('"make a new world", "save this", "what worlds do I have", "open": the head
   });
   assert.match(await page.evaluate(() => Object.values(app.saves()).join()), /oval|path/);
   await agent.call('worlds', { do: 'open', world: 'Harbour' });
+
+  // "Go back to how it was before the storm."
+  const world = async (args) => { const r = await agent.call('worlds', args); assert.ok(!r.error, r.text); return r.data; };
+  const here = async () => (await agent.call('world_describe')).data.named.map((n) => n.name);
+  assert.equal((await world({ do: 'save', version: 'before the storm' })).version, 'before the storm');
+  await agent.call('world_edit', { operations: [{ op: 'despawn', entity: 'lighthouse' }] });
+  assert.ok(!(await here()).includes('lighthouse'));
+  assert.equal((await world({ do: 'back', version: 'storm' })).back_to, 'before the storm');
+  assert.ok((await here()).includes('lighthouse'));
+  assert.ok((await world({ do: 'list' })).versions_of_it.length >= 2);
+  assert.equal((await world({ do: 'copy', name: 'Harbour in spring' })).copied_to.name, 'Harbour in spring');
+  assert.equal((await world({ do: 'rename', world: 'spring', name: 'Spring' })).renamed.name, 'Spring');
+  assert.match((await agent.call('worlds', { do: 'rename', world: 'Spring' })).text, /new "name"/);
+  // Nothing goes without the person's own yes, and that is asked in the menu.
+  const going = world({ do: 'delete', world: 'Spring' });
+  await page.waitForFunction(() => app.menu.open);
+  await page.evaluate(() => app.menu.show(false));
+  assert.equal((await going).kept, true);
+  const gone = world({ do: 'delete', world: 'Spring' });
+  await page.waitForFunction(() => app.menu.open);
+  await page.evaluate(() => app.worlds().then((w) => w.asked('#worlds/yes')));
+  assert.equal((await gone).thrown_away, 'Spring');
+  await page.evaluate(() => app.menu.show(false));
+  assert.deepEqual((await world({ do: 'list' })).thrown_away, ['Spring']);
+  assert.equal((await world({ do: 'restore', world: 'Spring' })).restored.name, 'Spring');
 
   // Whoever was listening before the first of these still is.
   await page.evaluate(() => app.live.say('is anybody there', 'typed'));

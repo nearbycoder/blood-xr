@@ -5,11 +5,14 @@
 
 export const VERSION = 1;
 /** Letters of each part. A thousand things take about 200,000. */
-export const MOST = { name: 60, about: 300, changes: 8e6, saves: 2e6, picture: 200_000 };
+export const MOST = { name: 60, about: 300, changes: 8e6, saves: 2e6, picture: 200_000, versions: 40, passing: 10, ofVersions: 20e6 };
 /** The world to begin from when nobody says. */
 export const BLANK = 'blank';
 
 /** Why something can't be a world, in words for the person. */
+/** Milliseconds that a question to the person waits. An agent that wanted it asked can't wait for ever. */
+export const PATIENCE = 45_000;
+
 export class WorldFault extends Error {}
 
 const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -58,5 +61,38 @@ export function read(value) {
   return world;
 }
 
+/** How `world` is now, to go back to. Without a `name` it is one that was kept by itself, and makes room for others. */
+export const versionOf = ({ changes, code, saves, stand }, name = '', at = Date.now()) => ({ id: newId(), name, at, changes, code, saves, stand });
+
+/** `world` as it was at `version`, or a `WorldFault` if that can't be read. It keeps its name and all else. */
+export const asOf = (world, { changes, code, saves, stand }) => read({ ...world, changes, code, saves, stand });
+
+/** Whether going from one to the other would change anything but where somebody stands. */
+export const alike = (a, b) => JSON.stringify([a.changes, a.saves]) === JSON.stringify([b.changes, b.saves]);
+
+/** `list`, newest first, without those kept by themselves that there is no room for. Named ones always stay. */
+export function thinned(list) {
+  let passing = 0, size = 0;
+  return list.toSorted((a, b) => b.at - a.at).filter((v) => {
+    const long = JSON.stringify(v).length;
+    if (!v.name && (++passing > MOST.passing || size + long > MOST.ofVersions)) return false;
+    size += long;
+    return true;
+  });
+}
+
 /** What a list needs to know of a world, which is much less than all of it. */
 export const card = ({ id, name, about, start, made, changed, picture }) => ({ id, name, about, start, made, changed, picture });
+
+const STEPS = [[60, 'second'], [60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']];
+
+/** "3 hours ago" */
+export function ago(then, now = Date.now()) {
+  let n = Math.max(0, (now - then) / 1000);
+  if (n < 45) return 'just now';
+  for (const [size, unit] of STEPS) {
+    if (Math.round(n) < size) return new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-Math.round(n), unit);
+    n /= size;
+  }
+  return '';
+}

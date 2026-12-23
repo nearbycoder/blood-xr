@@ -361,3 +361,106 @@ test('an address that ends in #worlds shows the list once, and a link on the pag
   assert.equal(await page.evaluate(() => history.length), depth);
   assert.deepEqual(errors, []);
 });
+
+test('by hand on a page: a version to go back to, a copy, another name, thrown away and brought back', { timeout: 90_000 }, async (t) => {
+  const { page, errors, shot } = await visit(t);
+  const changes = (n) => page.waitForFunction((n) => app.world && app.frames > 5 && app.changes === n, n);
+  await press(page, 'Your worlds');
+  await press(page, 'New world');
+  await page.waitForFunction(() => app.world && app.frames > 40);
+  await build3(page);
+  const session = await page.evaluate(() => history.length);
+
+  await press(page, 'Your worlds');
+  await box(page).locator('summary', { hasText: 'Earlier versions' }).click();
+  await box(page).getByLabel('What to call this version').fill('before the storm');
+  await press(page, 'Keep this version');
+  await box(page).locator('.said', { hasText: 'Kept. You can' }).waitFor();
+  await press(page, 'Close');
+  await page.evaluate(async () => { await app.edit(true); app.x.edit({ do: 'add', arg: 'cone' }); await app.edit(false); });
+  await changes(4);
+  await press(page, 'Your worlds');
+  await shot('versions');
+  await press(page, 'Go back: before the storm');
+  await changes(3);
+  assert.equal(await page.evaluate(() => history.length), session);
+  // How it was until then is a version too.
+  assert.deepEqual(await page.evaluate(async () => (await (await app.worlds()).versions()).map((v) => v.name)), ['', 'before the storm']);
+  await page.evaluate(async () => { const w = await app.worlds(); await w.back((await w.versions())[0].id); });
+  await changes(4);
+  await settle(page);
+  await page.reload();
+  await running(page);
+  assert.equal((await here(page)).changes, 4);
+
+  await press(page, 'Your worlds');
+  await press(page, 'More for New world');
+  await box(page).getByLabel('New name').fill('Harbour');
+  await press(page, 'Rename');
+  await box(page).locator('b', { hasText: 'Harbour' }).waitFor();
+  assert.equal(await page.title(), 'Harbour');
+  await press(page, 'More for Harbour');
+  await press(page, 'Make a copy');
+  await box(page).locator('.said', { hasText: 'Copied to Harbour 2.' }).waitFor();
+  assert.equal((await here(page)).name, 'Harbour');
+
+  // The copy goes, once they are sure, and comes back.
+  const sure = page.locator('blood-xr .sure');
+  await press(page, 'More for Harbour 2');
+  await press(page, 'Throw away');
+  await sure.locator('p', { hasText: 'Throw away Harbour 2?' }).waitFor();
+  await shot('sure');
+  await sure.getByRole('button', { name: 'Keep it' }).click();
+  assert.equal(await box(page).locator('b').count(), 2);
+  await press(page, 'More for Harbour 2');
+  await box(page).getByRole('button', { name: 'Throw away' }).click();
+  await sure.getByRole('button', { name: 'Throw away' }).click();
+  await box(page).locator('.said', { hasText: 'Harbour 2 is under Thrown away.' }).waitFor();
+  await box(page).locator('summary', { hasText: 'Thrown away' }).click();
+  await press(page, 'Bring back: Harbour 2');
+  await page.waitForFunction(() => document.querySelector('blood-xr').shadowRoot.querySelector('[part="your-worlds"]').shadowRoot.querySelectorAll('.open').length === 2);
+
+  // The one they are in can go too. They are taken elsewhere, and going back doesn't bring it back.
+  await press(page, 'More for Harbour');
+  await box(page).getByRole('button', { name: 'Throw away' }).click();
+  await sure.getByRole('button', { name: 'Throw away' }).click();
+  await page.waitForFunction(() => location.pathname === '/demos/atrium/' && !app.world);
+  assert.deepEqual(await page.evaluate(async () => (await (await app.worlds()).list()).map((w) => w.name)), ['Harbour 2']);
+  assert.deepEqual(errors, []);
+});
+
+test('in the headset throwing one away is asked in the menu, and going back passes the place where it was', { timeout: 90_000 }, async (t) => {
+  const { page, errors, shot } = await visit(t, { headset: true });
+  await page.locator('blood-xr .enter[data-mode=vr]').click();
+  await page.waitForFunction(() => app.xr && app.menu && app.frames > 60);
+  await prepare(page);
+  await page.evaluate(async () => {
+    window.session = app.session;
+    await me.away('left'); await me.away('right');
+    const worlds = await app.worlds();
+    await worlds.make({ name: 'Harbour' });
+    await worlds.make({ name: 'Race' });
+  });
+  const ask = (what) => page.evaluate((what) => { window.answer = undefined; app.worlds().then((w) => w.do(what)).then((a) => { window.answer = a; }, (e) => { window.answer = e.message; }); }, what);
+  const answer = async () => { await page.waitForFunction(() => window.answer !== undefined); return page.evaluate(() => window.answer); };
+  const open = async () => { await page.waitForFunction(() => app.menu.open); await page.evaluate(async () => { await me.frames(40); me.ahead(); }); };
+  await ask({ do: 'delete', world: 'harbour' });
+  await open();
+  await shot('menu-sure');
+  await page.evaluate((spot) => me.ray(spot), SPOTS.save);
+  assert.equal((await answer()).kept, true);
+  // Shutting the menu is no answer either.
+  await ask({ do: 'delete', world: 'harbour' });
+  await open();
+  await page.evaluate(() => app.menu.show(false));
+  assert.equal((await answer()).kept, true);
+  await ask({ do: 'delete', world: 'harbour' });
+  await open();
+  await page.evaluate((spot) => me.ray(spot), SPOTS.fresh);
+  assert.equal((await answer()).thrown_away, 'Harbour');
+  assert.deepEqual(await page.evaluate(async () => (await (await app.worlds()).do({ do: 'list' })).thrown_away), ['Harbour']);
+  await page.evaluate(() => { app.menu.show(false); app.back(); });
+  await page.waitForFunction(() => location.pathname === '/demos/blank/' && app.x && !app.world && app.frames > 5);
+  assert.ok(await page.evaluate(() => app.session === session && Boolean(app.xr)));
+  assert.deepEqual(errors, []);
+});
