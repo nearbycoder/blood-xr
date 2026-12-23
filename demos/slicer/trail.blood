@@ -1,11 +1,14 @@
-/// The brush stroke behind a blade. Each step of a swing is a flat piece, narrow at the hilt and wide
-/// at the tip, and a few ready-made ones stretch to fit them all.
+/// The brush stroke behind a blade: a ribbon through where the blade has been. Its pieces share their
+/// edges exactly, because see-through pieces that overlap or gape show as stripes.
+///
+/// An entity can stretch but not shear, so only a right-angled triangle can take any size. Every
+/// triangle is two of those, and every piece of ribbon is two triangles.
 namespace slicer
 
 const STROKES: u64 = 14
-const TAPERS: u64 = 9
 /// Pieces drawn between two frames, so that a fast swing is a curve.
 const PARTS: u64 = 2
+const CORNERS: u64 = 4
 /// Seconds a stroke stays.
 const FADE: f32 = 0.13
 
@@ -13,35 +16,26 @@ const FADE: f32 = 0.13
 priv struct Mark { a: math.Vec3, b: math.Vec3, age: f32, fast: f32 }
 
 pub struct Trail {
-    tapers: Vec<bxr.MeshId>
     marks: Vec<Mark>
     parts: Vec<bxr.Entity>
     used: u64
 }
 
-pub fn taper_meshes(mut w: bxr.World) -> Vec<bxr.MeshId> {
-    let all: Vec<bxr.MeshId> = []
-    for i in 0..TAPERS {
-        let k = i.to_f32() / (TAPERS - 1).to_f32() * 0.5
-        let m = bxr.geo.Mesh.new()
-        let n = math.Vec3.Z
-        let a = m.vertex(math.Vec3.new(-k, 0.0, 0.0), n, 0.0, 0.0)
-        let b = m.vertex(math.Vec3.new(k, 0.0, 0.0), n, 1.0, 0.0)
-        let c = m.vertex(math.Vec3.new(0.5, 1.0, 0.0), n, 1.0, 1.0)
-        let d = m.vertex(math.Vec3.new(-0.5, 1.0, 0.0), n, 0.0, 1.0)
-        m.triangle(a, b, c)
-        m.triangle(a, c, d)
-        all.push(w.mesh(move m))
-    }
-    all
+/// The right-angled triangle, with sides of 1 along X and Y.
+pub fn corner_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let a = m.vertex(math.Vec3.ZERO, math.Vec3.Z, 0.0, 0.0)
+    let b = m.vertex(math.Vec3.X, math.Vec3.Z, 1.0, 0.0)
+    let c = m.vertex(math.Vec3.Y, math.Vec3.Z, 0.0, 1.0)
+    m.triangle(a, b, c)
+    m
 }
 
-pub fn Trail.new(mut w: bxr.World, tapers: Vec<bxr.MeshId>, ink: bxr.MaterialId) -> Trail {
+pub fn Trail.new(mut w: bxr.World, corner: bxr.MeshId, ink: bxr.MaterialId) -> Trail {
     let blank = Mark { a: math.Vec3.ZERO, b: math.Vec3.ZERO, age: 1.0, fast: 0.0 }
-    let t = Trail { tapers: tapers.clone(), marks: Vec.filled(STROKES, blank), parts: [], used: 0 }
-    for _ in 0..STROKES * PARTS {
-        let e = w.spawn(tapers[0], ink, math.Vec3.ZERO)
-        for m in tapers { w.set_mesh(e, m) }
+    let t = Trail { marks: Vec.filled(STROKES, blank), parts: [], used: 0 }
+    for _ in 0..(STROKES - 1) * PARTS * CORNERS {
+        let e = w.spawn(corner, ink, math.Vec3.ZERO)
         w.set_shown(e, false)
         t.parts.push(e)
     }
@@ -69,7 +63,7 @@ pub fn Trail.step(mut t: Trail, mut w: bxr.World, a: math.Vec3, b: math.Vec3, fa
         let was = t.marks[k + 1]
         let on = k + 1 < t.used && was.age < FADE && std.f32.min(now.fast, was.fast) > 0.02
         if !on {
-            for i in 0..PARTS { w.set_shown(t.parts[k * PARTS + i], false) }
+            for i in 0..PARTS * CORNERS { w.set_shown(t.parts[k * PARTS * CORNERS + i], false) }
             continue
         }
         // The frames on either side say how the swing bends in between.
@@ -79,8 +73,8 @@ pub fn Trail.step(mut t: Trail, mut w: bxr.World, a: math.Vec3, b: math.Vec3, fa
             a: halfway(next.a, now.a, was.a, last.a), b: halfway(next.b, now.b, was.b, last.b)
             age: (now.age + was.age) * 0.5, fast: (now.fast + was.fast) * 0.5
         }
-        t.piece(mut w, k * PARTS, now, mid, color)
-        t.piece(mut w, k * PARTS + 1, mid, was, color)
+        t.piece(mut w, k * PARTS * CORNERS, now, mid, color)
+        t.piece(mut w, (k * PARTS + 1) * CORNERS, mid, was, color)
     }
 }
 
@@ -90,22 +84,38 @@ priv fn halfway(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.
 }
 
 priv fn Trail.piece(t: Trail, mut w: bxr.World, i: u64, now: Mark, was: Mark, color: math.Vec3) {
-    let e = t.parts[i]
-    let fade = std.f32.max(1.0 - was.age / FADE, 0.0)
-    let foot = now.a.lerp(was.a, 0.5)
-    let up = now.b.lerp(was.b, 0.5).sub(foot)
-    let y = up.normalize_or_zero()
-    let x = now.b.sub(was.b)
-    x = x.sub(y.scale(x.dot(y)))
-    let out = x.length()
-    if out < 0.003 || y == math.Vec3.ZERO { w.set_shown(e, false); return }
-    x = x.scale(1.0 / out)
-    // Rounded up: pieces that overlap a little look better than pieces with gaps.
-    let share = std.f32.clamp(now.a.sub(was.a).dot(x).abs() / out, 0.0, 1.0)
-    w.set_shown(e, true)
-    w.set_mesh(e, t.tapers[std.f32.ceil(share * (TAPERS - 1).to_f32()).to_u64()])
-    put(mut w, e, foot, axes(x, y), math.Vec3.new(out * 1.01, up.length(), 1.0))
-    w.set_color(e, bxr.rgba(color.x, color.y, color.z, 0.5 * std.f32.min(now.fast, was.fast) * fade * fade))
+    let fade = std.f32.max(1.0 - (now.age + was.age) * 0.5 / FADE, 0.0)
+    let ink = bxr.rgba(color.x, color.y, color.z, 0.5 * std.f32.min(now.fast, was.fast) * fade * fade)
+    fill(mut w, t.parts[i], t.parts[i + 1], now.a, now.b, was.b, ink)
+    fill(mut w, t.parts[i + 2], t.parts[i + 3], now.a, was.b, was.a, ink)
+}
+
+/// Covers a triangle with two right-angled ones, split where its longest side is nearest the corner
+/// opposite.
+priv fn fill(mut w: bxr.World, one: bxr.Entity, two: bxr.Entity, a: math.Vec3, b: math.Vec3, c: math.Vec3, ink: u32) {
+    let (p, q, top) = if a.distance(b) >= b.distance(c) && a.distance(b) >= c.distance(a) {
+        (a, b, c)
+    } else if b.distance(c) >= c.distance(a) {
+        (b, c, a)
+    } else {
+        (c, a, b)
+    }
+    let base = q.sub(p)
+    let long = base.length()
+    let x = base.normalize_or_zero()
+    let left = top.sub(p).dot(x)
+    let foot = p.add(x.scale(left))
+    let up = top.sub(foot)
+    let high = up.length()
+    let on = long > 0.0001 && high > 0.0001
+    w.set_shown(one, on)
+    w.set_shown(two, on)
+    if !on { return }
+    let y = up.scale(1.0 / high)
+    put(mut w, one, foot, axes(x.neg(), y), math.Vec3.new(left, high, 1.0))
+    put(mut w, two, foot, axes(x, y), math.Vec3.new(long - left, high, 1.0))
+    w.set_color(one, ink)
+    w.set_color(two, ink)
 }
 
 /// The turn that takes +X to `x` and +Y to `y`, which must be square to each other.
