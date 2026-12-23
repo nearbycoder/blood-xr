@@ -2,7 +2,7 @@
 //
 // Or in another world, with your own words: --experience atrium --say "Make this wall blue." [--at 640,300]
 // Beside something that takes long: --beside "Remodel the car." says that first, and the rest --after
-// seconds later (20). Then it waits until that is finished, and says what came of it. May be given twice.
+// seconds later (20). Then it waits until that is finished, --wait minutes at most (28), and says what came of it. May be given twice.
 // With --shots folder there is a picture after each change, and with --keep folder what was asked of the world.
 //
 // Opens demos/hello in Chrome, says a few ordinary things to the real agent app, and prints when the
@@ -25,13 +25,13 @@ const SAID = [
   ['code', CUBE, 'Make all the cubes bob up and down.'],
 ];
 
-const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' }, keep: { type: 'string' }, experience: { type: 'string', default: 'hello' }, say: { type: 'string', multiple: true }, beside: { type: 'string', multiple: true, default: [] }, after: { type: 'string', default: '20' }, at: { type: 'string', default: '640,360' } } });
+const { values: o } = parseArgs({ options: { agent: { type: 'string', default: 'claude' }, model: { type: 'string' }, effort: { type: 'string' }, only: { type: 'string' }, shots: { type: 'string' }, keep: { type: 'string' }, experience: { type: 'string', default: 'hello' }, say: { type: 'string', multiple: true }, beside: { type: 'string', multiple: true, default: [] }, after: { type: 'string', default: '20' }, wait: { type: 'string', default: '28' }, at: { type: 'string', default: '640,360' } } });
 const said = o.say ? o.say.map((words, i) => [`said-${i + 1}`, o.at.split(',').map(Number), words]) : SAID;
 const repo = copyRepo(), home = mkdtempSync(join(tmpdir(), 'bxr-time-'));
 const { Bridge } = await import(join(repo.dir, 'tools/live/bridge.mjs'));
 const { Host } = await import(join(repo.dir, 'tools/live/agents/host.mjs'));
 // What somebody at work here would have too, to look at what they make.
-if (o.beside.length) for (const part of ['docs', 'tests', 'node_modules', 'templates', 'fixtures', 'CLAUDE.md', 'index.html', 'package-lock.json']) if (existsSync(part) && part) cpSync(part, join(repo.dir, part), { recursive: true, force: false, mode: constants.COPYFILE_FICLONE });
+if (o.beside.length) for (const part of ['docs', 'tests', 'node_modules', 'templates', 'fixtures', 'CLAUDE.md', 'AGENTS.md', 'README.md', 'LICENSE', 'site', 'index.html', 'package-lock.json']) if (existsSync(part) && part) cpSync(part, join(repo.dir, part), { recursive: true, force: false, mode: constants.COPYFILE_FICLONE });
 process.env.BXR_LIVE_HOME = join(repo.dir, 'home');
 process.env.BXR_LIVE_VOICE = 'off';
 const bridge = await Bridge.start({ experience: o.experience, port: 0 });
@@ -75,9 +75,12 @@ try {
   const jobs = () => host.jobs.list.map((j) => `${j.id} ${j.state}, ${((j.ended ?? Date.now()) - j.began) / 1000 | 0} s, "${j.title}": ${j.live ? j.row().doing : `${j.result} [${j.files.join(', ')}]`}`).join('\n  ');
   for (const words of o.beside) {
     from = performance.now();
+    const before = host.jobs.list.length;
     row = { key: 'beside', did: [], failed: [], steps: [], drafts: [] };
     await page.evaluate((w) => { app.live.say(w); }, words);
     await wait(Number(o.after) * 1000);
+    // Another one begins once this has been handed over.
+    for (let i = 0; i < 60 && host.jobs.list.length === before; i++) await wait(500);
     console.log(`${[row.changed, row.answer].map(s).join(' ')}         ${words}  [${row.did.join(', ')}]\n  ${jobs() || 'It was not handed over, and goes on.'}`);
     row = null;
   }
@@ -113,7 +116,7 @@ try {
   console.log(`${total.map((v) => s(v / chosen.length)).join(' ')}   on average`);
   if (o.beside.length) {
     console.log(`Meanwhile, with a load of ${loadavg()[0].toFixed(0)}:\n  ${jobs()}`);
-    const end = Date.now() + 28 * 60_000;
+    const end = Date.now() + Number(o.wait) * 60_000;
     while (host.jobs.list.some((j) => j.live) && Date.now() < end) await wait(1000);
     await wait(8000);
     console.log(`At the end:\n  ${jobs()}`);

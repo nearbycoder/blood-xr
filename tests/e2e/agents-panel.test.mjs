@@ -190,3 +190,34 @@ test('with bare hands: a pinch pulls it, and so does a finger, and older lines c
   assert.equal(await page.evaluate(() => app.live.log.lines.length), 75, 'all of it');
   assert.deepEqual(errors, []);
 });
+
+test('what goes on in the background: its button, the list, its steps, and stopping it', { timeout: 110_000 }, async (t) => {
+  const { page, say, errors, press, pick, enter, choose } = await visit(t);
+  await choose('claude');
+  await enter();
+  await page.evaluate(async () => { await me.press('left', 'y-button', 60); await me.frames(30); });
+  await say('hand A real car: long');
+  await page.waitForFunction(() => app.live.jobs.sign === '1 going on');
+  await page.evaluate(() => me.frames(20));
+  const shot = (name) => picture(page, `jobs-panel-${name}`, [0.3, 0.4, 0.27, 0.47]);
+  await shot('sign');
+  await press(SPOTS.jobs);
+  assert.deepEqual(await page.evaluate(() => [shown.title, shown.items[0].text]), ['In the background', 'A real car']);
+  await shot('list');
+  await pick('A real car');
+  await page.evaluate(() => me.frames(10));
+  await shot('one');
+  await pick('See its steps');
+  await page.waitForFunction(() => told.some((m) => m.name === 'A real car') && told.some((m) => m.chat?.lines?.some((l) => /Read the code/.test(l.title))));
+  await page.evaluate(() => me.frames(20));
+  await shot('steps');
+  await page.waitForFunction(() => told.findLast((m) => 'jobs' in m)?.jobs === 'Back');
+  await press(SPOTS.jobs);
+  assert.equal(await page.evaluate(() => told.findLast((m) => m.name)?.name), 'Claude Code');
+  await press(SPOTS.jobs);
+  await pick('A real car');
+  await page.evaluate(() => me.frames(10));
+  await pick('Stop it');
+  await page.waitForFunction(() => app.live.jobs.list[0].state === 'stopped');
+  assert.deepEqual(errors, []);
+});

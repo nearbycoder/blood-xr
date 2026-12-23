@@ -12,6 +12,7 @@ const TITLES = {
   world_pointing: ['Looking where you point', 'Looked where you point'], world_screenshot: ['Looking at the picture', 'Looked at a picture'],
   scene_plan: ['Reading the room plan', 'Read the room plan'],
   world_edit: ['Changing the world', 'Changed the world'], model_help: ['Reading how to make models', 'Read how to make models'], model_keep: ['Keeping a model', 'Kept a model'], world_undo: ['Undoing', 'Took changes back'],
+  background_start: ['Handing it over', 'Handed it over'], background_job: ['Seeing to work in the background', 'Saw to work in the background'],
   experience_tools: ['Looking around', 'Looked at what the experience can do'], experience_call: ['Using the experience', 'Used the experience'],
   browser_find: ['Looking for a picture of it', 'Found a picture and made it'], browser: ['Using the browser', 'Used the browser'], browser_pluck: ['Taking it out of the page', 'Took it out of the page'], browser_look: ['Looking at the page', 'Looked at the page'],
   source_read: ['Reading the code', 'Read the code'], source_write: ['Changing the code', 'Changed the code'], rebuild: ['Building', 'Built it'],
@@ -43,6 +44,8 @@ function about(tool, input, reply) {
   switch (tool) {
     case 'world_edit': return (reply && summary(input.operations, reply)) || many([].concat(input.operations ?? []).length, 'change');
     case 'world_undo': return input.redo ? 'put changes back' : input.steps > 1 ? many(input.steps, 'step') : '';
+    case 'background_start': return String(input.title ?? '');
+    case 'background_job': return [input.do, input.message].filter(Boolean).join(': ');
     case 'world_list': return [input.name, input.mesh, input.material].filter(Boolean).join(', ');
     case 'world_get': return readable(input.entities ?? '');
     case 'experience_call': return [String(input.name ?? '').replaceAll('_', ' '), input.args && readable(input.args)].filter(Boolean).join(': ');

@@ -160,6 +160,14 @@ A job changes files in a copy of the project, in `~/.blood-xr/live/jobs`, with e
 2. The copy is compiled. If that fails, the job goes on.
 3. Only then are the changed files written into the project, all in one go, and the running world takes the new code with its state. If the new code fails there, the files go back to how they were, and the job goes on.
 
+New code never comes in the middle of a round. If the world says that one is going on, the job asks once whether it should go in now or after it, and otherwise goes in by itself when the round is over. A world of your own can say so too, with [`@busy`](#give-your-experience-its-own-verbs).
+
+**1 going on**, on the panel and in the console of the page, opens the list of jobs: what each is doing and for how long, all its steps, and **Stop**, **Take back** or **Put it in**. What has ended stays on the list, up to eight.
+
+A job says one sentence when it is finished. If you are in another world, or the headset lies on the table, it waits until you are back, and so does a request for permission.
+
+A job can also build in the world itself, such as a large model. Those steps are its own. **Undo** passes over them while the job goes on, and taking the job back takes back all of them, as long as no later change stands on them and no new code has come in since.
+
 Builds and commands of a job run at a low priority. A job asks for what it may do like any other turn, and if the conversation it comes from had read the web, it asks about everything outside the world too. After a restart of the server it goes on where it was, as far as its app can.
 
 On this project the copy takes half a second and next to no room on a Mac, whose disk shares files between copies. Elsewhere it is about 100 MB for each job, until it has ended.
@@ -249,7 +257,7 @@ When a `.blood` file is saved, by you or the agent, the experience is rebuilt an
 - When it isn't certain which new thing an old one is, the new code's value stands too. [Names help](CHANGING.md#when-the-worlds-code-changes).
 - Code that doesn't compile changes nothing. The agent gets the compiler's message, and the page shows it.
 - Code that stops with an error in its first 120 frames is put aside, and the old code carries on where it was.
-- Undo history starts afresh.
+- Undo history starts afresh. That also happens when a job's code goes in.
 
 On an Apple M5 Max with headless Chrome on the same machine, `demos/hello` went from a saved file to a drawn frame in 0.63 to 0.78 seconds over 12 saves. Nearly all of it is compiling; the swap takes about 4 ms. A headset adds the Wi-Fi download, and that has not been measured.
 
@@ -428,6 +436,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 - With nothing to offer, use `TOOLS = "[]"` and return `""` from both.
 - The world survives new code by itself, but your `Game` struct starts afresh. Return what matters from `keep`, as text, and read it back in `tool` under the name `@load`.
+- If your world has rounds, answer `@busy` with what is going on, such as `"the round"`, and with `""` when nothing is. New code from the background waits for the end of it. It must begin with "the".
 - Name the things people will talk about with `w.set_name(e, "lamp")`. A name is also the surest way to find a thing again after a rebuild or on the next visit. [How things are found](CHANGING.md#when-the-worlds-code-changes) says what happens to those without one.
 - The package needs `bxr.live` among its `deps`. Copy `exports.blood` from `demos/hello` and change its namespace.
 
@@ -493,14 +502,14 @@ From the server:
 | `agent_resolved` | `id`, `allowed` |
 | `agent_lines` | `talk` (a number for the conversation), `start` (its first line), `last` when the newest is among them, and `lines`: `[{ n, who, text, name, ref, title, state, ms, peek }]`. `who` is `you`, `agent`, `remark`, `news` or `step`, and a line that comes again has changed |
 | `agent_step` | `talk`, `n` and `parts` of what is inside a step: `[{ part, title, kind, from, text, size }]`, or a picture with `data` and `type`. `gone` when it is no longer kept |
-| `agent_jobs` | `jobs`: `[{ id, title, state, ms, doing, ahead, result, files, undo, web }]`. `state` is `waiting` (with how many are `ahead`), `working`, `joining` (going into the project), `done`, `failed`, `stopped` or `undone` |
+| `agent_jobs` | `jobs`: `[{ id, title, state, ms, doing, ahead, result, files, undo, web }]`. `state` is `waiting` (with how many are `ahead`), `working`, `joining` (going into the project), `ready` (finished, and waiting for the end of a round), `done`, `failed`, `stopped` or `undone` |
 | `agent_models` | `agent`, `model` and `effort` in use, `models`: `[{ id, name, about, older, efforts }]` |
 
 With or without `--agent`, `welcome` and `voice` say which voice reads answers: `voices: [{ id, name, about }]`, `voice`, `speed` and `muted`. The list is empty when there is only the computer's own voice. To change it, send `type: "voice"` with any of `voice`, `speed` (0.8, 1, 1.25 or 1.5) and `muted`; or use `app.live.setVoice(id)`, `sampleVoice(id)`, `setSpeed(speed)` and `muted`. A page gets the sound from `POST /live/speak`, as 16-bit samples, 24,000 a second, while it is being made.
 
 `signed_in` is null when the app doesn't say. The answer itself comes as `say`, as for any agent.
 
-To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "lines", before }` for older lines, `{ do: "open", n }` for what is inside a step, or `{ do: "open", n, part, from }` for more of one part, both also with `job` for those of a job, `{ do: "job", job, what }` with `stop` or `undo`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
+To the server, with `type: "agent"`: `{ do: "choose", agent }`, `{ do: "model", model, effort }` with either or both, `{ do: "asking", on }`, `{ do: "stop" }`, `{ do: "new" }`, `{ do: "lines", before }` for older lines, `{ do: "open", n }` for what is inside a step, or `{ do: "open", n, part, from }` for more of one part, both also with `job` for those of a job, `{ do: "job", job, what }` with `stop`, `undo` or `put`, `{ do: "answer", id, allow }`. Anything but `allow: true` is a refusal, and the first answer counts.
 
 ## Over USB
 

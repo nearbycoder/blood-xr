@@ -55,7 +55,7 @@ export const JOB_INSTRUCTIONS = `${WHERE}
 You work in the background. Another agent talks with the person; they go on with other things and don't wait for you, so take the time to do this well. You were given all that is known about it. Nobody answers questions: where something is open, choose what they would most likely want.
 - Your folder is a copy of the project, made for this. Change files, build and run things here and nowhere else. source_read, source_write and rebuild work in this copy too. When you end your turn, what you changed is merged into the real project, compiled there and put into the running world by itself, with its state carried over: don't copy, commit or publish anything. The experience is a folder of demos/.
 - The world_ tools act at once on the world where the person is, which runs the old code until you are done. Use them for what belongs in this world alone, such as a big model made with world_edit, and to see it as it is. They are changing things there too: work on your own things, and leave the rest alone.
-- See how it really looks and works before you stop, where the project gives you a way to.
+- See how it really looks and works before you stop, where the project gives you a way to. The copy has no git history. Test what you changed, and not the whole project. The person waits to see it: when it is good, stop.
 - You may get a message while you work, with something they added. It counts as if it had been in the task.
 ${WAYS}
 End with what they should hear when it is done: one short plain sentence, such as "The new car is ready: its panels bend where you hit it." No Markdown, and no account of how you did it.
@@ -119,11 +119,12 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `before()` resolves when an edit may begin, because drafts of it may be on their way to the world, to what is called after it.
  * `at()` says where the experience's files are, for work in a copy of the project: `{ root, experience, copy, rebuild(name), wrote(name, path, text) }`.
  * `background` starts and steers work that goes on beside the conversation, see agents/jobs.mjs. `here(peer)` throws when what is
- * done in the world would be done in another one than was meant.
+ * done in the world would be done in another one than was meant. `by()` is the job that is at work here, if one is: its steps in the
+ * world are signed with that, and undo keeps to them. `others()` are the jobs that go on, whose steps the person's undo leaves alone.
  * `web.saw()` is called before anything that came off the web is given to it, and `web.goes(address)`
  * resolves true if it may open that address. `web.chooser()` starts something that looks at pictures in its place. `web.read` is whether it has been given any.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {} } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {}, by = () => null, others = () => [] } = {}) {
   const live = { root: bridge.root, rebuild: (name) => bridge.rebuild(name), wrote: (...file) => bridge.wrote(...file) };
   const place = async () => (await at()) ?? live;
   const said = [];
@@ -154,8 +155,16 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     })) };
   }
 
+  /** So that undo can tell whose step is whose. */
+  const signed = (request) => {
+    const job = by(), going = others();
+    if (request.op === 'undo' || request.op === 'redo') return { ...request, ...(job ? { by: job } : going.length ? { but: going } : {}) };
+    return job ? { by: job, do: request } : request;
+  };
+
   /** One request to the world, unwrapped so that the reply is not nested twice. */
   async function world(device, request) {
+    request = signed(request);
     const flat = ({ reply, ...rest }) => ({ ...rest, ...reply });
     const r = await each(device, 'command', { request });
     if (r.devices) return { devices: r.devices.map(flat) };
@@ -285,7 +294,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       }
     }, { destructiveHint: true }),
 
-    tool('world_undo', 'Take back the last edits made with world_edit, or put them back with "redo".', { steps: { type: 'integer', minimum: 1, description: '1 unless given.' }, redo: { type: 'boolean' }, ...DEVICE }, [],
+    tool('world_undo', 'Take back the last edits made with world_edit, or put them back with "redo". What work in the background builds is left alone: background_job takes that back.', { steps: { type: 'integer', minimum: 1, description: '1 unless given.' }, redo: { type: 'boolean' }, ...DEVICE }, [],
       async (a) => [fromWorld(await world(a.device, { op: a.redo ? 'redo' : 'undo', ...(a.steps ? { steps: a.steps } : {}) }))], { destructiveHint: false }),
 
     tool('world_screenshot', 'A picture of what the person sees now. In a headset, the left eye\'s view.', { size: { type: 'integer', minimum: 128, maximum: 2048, description: 'Longest side in pixels; 1024 unless given.' }, ...DEVICE }, [],
@@ -427,8 +436,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       task: { type: 'string', maxLength: 12_000, description: 'What they want and what it has to be like when it is done, in a few sentences. Their own words, the code, the world and what they point at are passed on by themselves.' }, ...DEVICE,
     }, ['say', 'title', 'task'], async (a) => [plain(await background.start(a))], { destructiveHint: false }),
 
-    tool('background_job', 'Steer work that goes on in the background, or did, by its "id" in "background". "tell" passes on something about it, such as a change to what they want: it hears of it while it works, or goes on from where it ended. "stop" ends it and nothing of it goes in. "look" says what it has done so far, when what you were given is not enough. "undo" takes a finished one out of the code again and leaves what changed since.', {
-      job: { type: 'string', maxLength: 20 }, do: { type: 'string', enum: ['tell', 'stop', 'look', 'undo'] }, message: { type: 'string', maxLength: 4000, description: 'For tell.' }, ...SAY,
+    tool('background_job', 'Steer work that goes on in the background, or did, by its "id" in "background". "tell" passes on something about it, such as a change to what they want: it hears of it while it works, or goes on from where it ended. "stop" ends it and nothing of it goes in. "look" says what it has done so far, when what you were given is not enough. "undo" takes a finished one out again and leaves what changed since. "put" is for one that is "ready" but would come in the middle of a round: it goes in at once when they want it now, and by itself when that is over.', {
+      job: { type: 'string', maxLength: 20 }, do: { type: 'string', enum: ['tell', 'stop', 'look', 'undo', 'put'] }, message: { type: 'string', maxLength: 4000, description: 'For tell.' }, ...SAY,
     }, ['job', 'do'], async (a) => {
       if (a.do === 'tell' && !a.message) throw new ToolFault('"message" is required for "tell".');
       const r = await background.steer(a);

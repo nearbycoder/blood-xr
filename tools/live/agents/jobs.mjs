@@ -18,8 +18,14 @@ const MOST = 3, HANDED = 2;
 const ROUNDS = 4;
 /** Finished ones that are remembered, and can be taken back. */
 const KEPT = 8;
-const LIVE = ['waiting', 'working', 'joining'];
-const WORDS = { waiting: 'Waiting for its turn', joining: 'Putting it into the world' };
+/** More than the history of a world holds. */
+const STEPS = 64;
+const LIVE = ['waiting', 'working', 'joining', 'ready'];
+const WORDS = { waiting: 'Waiting for its turn', joining: 'Putting it into the world', ready: 'Ready. It goes in when you are done with what you play' };
+/** Milliseconds between looks at whether a round is over. */
+const LOOK = 2000;
+/** What `#join` returns when now is a bad moment. */
+const LATER = Symbol('later');
 
 export class JobFault extends Error {}
 
@@ -29,18 +35,21 @@ const sentence = (text, n = 140) => clip(/^[^]*?[.!?](?=\s|$)/.exec(String(text 
 
 class Job {
   #jobs;
-  session = null; copy = null; builder = null; journal = null; stopping = false; late = [];
+  session = null; copy = null; builder = null; journal = null; stopping = false; late = []; names = []; wake = () => {};
 
   constructor(jobs, kept) {
     this.#jobs = jobs;
-    Object.assign(this, { state: 'waiting', files: [], note: '', result: '', notice: '', said: '', told: false, web: false, ended: null }, kept);
+    Object.assign(this, { state: 'waiting', files: [], note: '', result: '', notice: '', said: '', told: false, web: false, built: false, now: false, asked: false, ended: null }, kept);
   }
 
   get live() { return LIVE.includes(this.state); }
 
-  /** It was asked for in one world. Somewhere else the same edit would hit something else. */
+  /** Whether that page is in the world this was asked for in. */
+  at(peer) { return peer.experience === this.experience && (peer.world?.id ?? null) === this.world; }
+
+  /** Somewhere else the same edit would hit something else. */
   here(peer) {
-    if (peer.experience === this.experience && (peer.world?.id ?? null) === this.world) return;
+    if (this.at(peer)) return;
     throw new ToolFault('The person is in another world now, so nothing was done there. Go on with what you can do in the files, and end your turn when that is done.');
   }
 
@@ -58,9 +67,9 @@ class Job {
 
   /** For the pages. */
   row(ahead = 0) {
-    const doing = WORDS[this.state] ?? (this.note || this.session?.doing || 'Thinking');
+    const doing = this.cut ? `The server was started again. It goes on when you choose ${this.#jobs.nameOf(this.app)}` : WORDS[this.state] ?? (this.note || this.session?.doing || 'Thinking');
     return {
-      id: this.id, title: this.title, state: this.state, ms: (this.ended ?? Date.now()) - this.began, ...(this.live ? { doing } : { result: this.result, files: this.files.length, undo: this.state === 'done' && this.files.length > 0 }),
+      id: this.id, title: this.title, state: this.state, ms: (this.ended ?? Date.now()) - this.began, ...(this.live ? { doing } : { result: this.result, files: this.files.length, undo: this.state === 'done' && (this.files.length > 0 || this.built) }),
       ...(ahead ? { ahead } : {}), ...(this.web ? { web: true } : {}),
     };
   }
@@ -73,8 +82,8 @@ class Job {
 
   /** What outlives this process. */
   get kept() {
-    const { id, title, words, task, message, device, experience, world, app, state, files, result, notice, began, ended, web, conversation, ways, moved } = this;
-    return { id, title, words, task, message, device, experience, world, app, state, files, result, notice, began, ended, web, conversation, ways, moved };
+    const { id, title, words, task, message, device, experience, world, app, state, files, result, notice, began, ended, web, built, asked, offered, conversation, ways, moved } = this;
+    return { id, title, words, task, message, device, experience, world, app, state, files, result, notice, began, ended, web, built, asked, offered, conversation, ways, moved };
   }
 }
 
@@ -93,6 +102,7 @@ export class Jobs {
   }
 
   get list() { return this.#jobs; }
+  nameOf(app) { return this.#host.nameOf(app); }
   get running() { return this.#jobs.filter((j) => j.state === 'working' || j.state === 'joining'); }
   /** Whether the turn that runs now can go on in the background. */
   get room() { return this.running.length < MOST; }
@@ -219,12 +229,18 @@ export class Jobs {
         job.web ||= job.session?.web ?? false;
         if (answer.stopped || job.stopping) return this.#end(job, 'stopped', '');
         job.set('joining');
-        const why = await this.#alone(() => this.#join(job)) ?? (job.late.length ? job.late.splice(0).join('\n\n') : null);
+        let why = await this.#alone(() => this.#join(job));
+        while (why === LATER) {
+          await this.#quiet(job, this.#words(job, answer));
+          // What they added in the meantime comes first.
+          why = job.late.length ? job.late.splice(0).join('\n\n') : await this.#alone(() => this.#join(job));
+        }
+        why ??= job.late.length ? job.late.splice(0).join('\n\n') : null;
         if (job.stopping && !job.files.length) return this.#end(job, 'stopped', '');
         if (why === null) return this.#end(job, 'done', this.#words(job, answer));
         if (round === ROUNDS) throw new JobFault('It could not be made to fit with what changed meanwhile, so nothing of it went in.');
         job.set('working');
-        answer = await job.session.turn(job.message, async () => why);
+        answer = job.session ? await job.session.turn(job.message, async () => why) : await this.#begin(job, { conversation: job.conversation, text: why });
       }
     } catch (e) {
       if (this.#closed) return;
@@ -237,6 +253,38 @@ export class Jobs {
     }
   }
 
+  /**
+   * Waits until nobody is in the middle of a round any more, or they want it now. Nothing runs meanwhile.
+   * Once, they are asked.
+   */
+  async #quiet(job, words) {
+    const { session } = job;
+    job.session = null;
+    job.result = job.offered = clip(words, 600);
+    if (!job.asked) job.notice = [job.notice, `${job.result} Shall I put it in now, or after ${job.busy}?`].filter(Boolean).join(' ');
+    job.asked = true;
+    job.set('ready');
+    this.#host.news();
+    if (session) { this.#host.refuse(session); await session.close(); }
+    this.#fill();
+    while (!this.#closed && !job.stopping && !job.now && !job.late.length && await this.#busy(job)) {
+      await new Promise((done) => { const timer = setTimeout(done, LOOK); job.wake = () => { clearTimeout(timer); done(); }; });
+    }
+    if (this.#closed) throw new JobFault('The server was stopped.');
+    if (!job.stopping) job.set('joining');
+  }
+
+  /** What new code would come in the middle of, such as "the round", as the worlds it goes into say. */
+  async #busy(job) {
+    for (const peer of this.#bridge.peers.filter((p) => job.names.includes(p.experience))) {
+      const reply = await this.#bridge.ask(peer, 'command', { request: { op: 'tool', name: '@busy', args: {} } }, 3000).then((r) => r?.reply, () => null);
+      // A world may have an answer to every name, and that isn't one to this.
+      const what = /^the [\p{L} '-]{2,30}$/u.exec(reply?.result ?? '')?.[0];
+      if (what) return (job.busy = what);
+    }
+    return null;
+  }
+
   #words(job, answer) {
     const text = /[\p{L}\p{N}]/u.test(answer.text ?? '') ? answer.text.trim() : '';
     // Told already, with the change itself.
@@ -247,7 +295,9 @@ export class Jobs {
   #end(job, state, text) {
     if (this.#closed) return;
     job.result = clip(text, 600);
-    const news = state === 'failed' ? `${job.title.replace(/[.!?…]+$/, '')}: that didn't work. ${text}` : text;
+    // They have heard already that it was ready, and now only that it is in.
+    const known = state === 'done' && job.asked && clip(text, 600) === job.offered;
+    const news = known ? (job.now ? '' : `${job.title.replace(/[.!?…]+$/, '')}: that is in now.`) : state === 'failed' ? `${job.title.replace(/[.!?…]+$/, '')}: that didn't work. ${text}` : text;
     if (news) job.notice = [job.notice, news].filter(Boolean).join(' ');
     if (text && text !== job.said) job.journal.add({ who: 'agent', name: this.#host.nameOf(job.app), text, ...(job.web ? { web: true } : {}) });
     if (state === 'stopped') job.copy?.remove(); else job.copy?.tidy({ work: state === 'failed' });
@@ -273,12 +323,13 @@ export class Jobs {
         return `This can't go into the project yet. While you worked, the person or another agent changed the same things:\n${[...torn.map((t) => `- ${t.path}: ${t.why}`), ...marked.filter((p) => !torn.some((t) => t.path === p)).map((p) => `- ${p}: there are still marks in it`)].join('\n')}\nYour copy has everything of the project as it is now. Where both changed the same lines, a file has both versions between <<<<<<< and >>>>>>>. Make each of these files right, so that what they did is kept and yours works with it. Then rebuild, and end your turn with the sentence for the person.`;
       }
       if (!files.length) { job.files = []; return null; }
-      const names = this.#touched(files, job);
+      const names = job.names = this.#touched(files, job);
       for (const name of names) {
         const built = await job.builder.build(name);
         if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, demos/${name} does not compile.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there, rebuild, and end your turn with the sentence for the person.`;
       }
       if (job.stopping) return null;
+      if (!job.now && await this.#busy(job)) return LATER;
       if (!copy.put(writing)) continue;
       job.files = files;
       const open = new Set(this.#bridge.peers.map((p) => p.experience));
@@ -322,6 +373,7 @@ export class Jobs {
     if (what === 'tell') return this.#tell(job, message, from);
     if (what === 'stop') return this.stop(job);
     if (what === 'undo') return this.undo(job);
+    if (what === 'put') return this.put(job);
     if (job.web) from?.taint();
     return { ...job.about(true), lines: job.journal.page().lines.slice(-14).map((l) => [l.title, l.text, l.state === 'done' ? '' : l.state].filter(Boolean).join(': ').slice(0, 300)) };
   }
@@ -329,7 +381,7 @@ export class Jobs {
   async #tell(job, message, from) {
     if (from?.web && !job.web) { job.web = true; job.session?.taint(); }
     if (job.state === 'waiting') { job.task += `\n\nAdded since: ${message}`; return { told: job.id }; }
-    if (job.state === 'joining') { job.late.push(message); return { told: job.id }; }
+    if (job.state === 'joining' || job.state === 'ready') { job.late.push(message); job.wake(); return { told: job.id }; }
     if (job.state === 'working') {
       if (await job.session?.tell(message)) return { told: job.id };
       job.late.push(message);
@@ -340,6 +392,7 @@ export class Jobs {
     // It has ended, but remembers what it did: it goes on from the project as it is now.
     const conversation = job.ways === this.#host.ways ? job.conversation : undefined;
     job.journal.add({ who: 'you', text: message });
+    Object.assign(job, { now: false, asked: false });
     this.#follow(job, async () => {
       job.files = [];
       await this.#copy(job).make();
@@ -348,26 +401,53 @@ export class Jobs {
     return { going_on: job.id };
   }
 
+  /** Now, in the middle of a round or not. */
+  put(job) {
+    if (job.state !== 'ready') return { already: job.state };
+    job.now = true;
+    job.wake();
+    return { goes_in: job.id };
+  }
+
   stop(job) {
     if (!job.live) return { already: job.state };
     job.stopping = true;
+    job.wake();
     if (job.state === 'waiting') { job.set('stopped'); return { stopped: job.id }; }
     if (job.session) { this.#host.refuse(job.session); job.session.stop(); }
     return { stopped: job.id, note: 'Nothing of it goes into the code.' };
   }
 
-  /** Takes a finished one out of the code again. */
+  /** Takes a finished one out of the world and the code again. */
   async undo(job) {
-    if (job.state !== 'done' || !job.files.length) throw new ToolFault('Nothing of that is in the code, so there is nothing to take back.');
+    if (job.state !== 'done' || !(job.files.length || job.built)) throw new ToolFault('Nothing of that went in, so there is nothing to take back.');
     return this.#alone(async () => {
-      let files;
-      try { files = await this.#copy(job).takeBack((file, text) => { if (file.endsWith('.blood')) this.#bridge.wroteFile(file, text); }); } catch (e) { throw e instanceof CopyFault ? new ToolFault(e.message) : e; }
+      // First, because new code begins with an empty history.
+      const left = job.built ? await this.#unbuild(job) : '';
+      let files = [];
+      if (job.files.length) try { files = await this.#copy(job).takeBack((file, text) => { if (file.endsWith('.blood')) this.#bridge.wroteFile(file, text); }); } catch (e) { throw e instanceof CopyFault ? new ToolFault(e.message) : e; }
       const open = new Set(this.#bridge.peers.map((p) => p.experience)), names = new Set(files.map((f) => /^demos\/([^/]+)\//.exec(f)?.[1]));
       const failed = [];
       for (const name of open) if (names.has(name) || files.some((f) => f.startsWith('engine/'))) { const r = await this.#bridge.rebuild(name); if (!r.ok) failed.push(r.diagnostics); }
       job.set('undone');
-      return { taken_back: job.id, files, ...(failed.length ? { but: `The code does not compile now:\n${failed.join('\n')}` } : {}) };
+      const but = [left, failed.length ? `The code does not compile now:\n${failed.join('\n')}` : ''].filter(Boolean).join('\n');
+      return { taken_back: job.id, files, ...(but ? { but } : {}) };
     });
+  }
+
+  /** Takes back what it did in the world itself. Returns what could not be. */
+  async #unbuild(job) {
+    const peer = this.#bridge.peers.find((p) => p.name === job.device) ?? this.#bridge.peers[0], stays = 'What it built in the world itself is still there: ';
+    if (!peer) return `${stays}nobody is in it.`;
+    try {
+      job.here(peer);
+      const undo = async () => (await this.#bridge.ask(peer, 'command', { request: { op: 'undo', by: job.id, steps: STEPS } })).reply;
+      const first = await undo();
+      if (!first.ok) return stays + first.error;
+      // Asked again, it says whether anything is left, and why.
+      const rest = await undo();
+      return rest.ok || /nothing/.test(rest.error) ? '' : `Some of ${stays[0].toLowerCase()}${stays.slice(1)}${rest.error}`;
+    } catch (e) { return `${stays}${e.message}`; }
   }
 
   // ── What there is to tell ──
@@ -403,7 +483,7 @@ export class Jobs {
     for (const row of kept.jobs) {
       const job = new Job(this, row);
       // What was under way goes on when its app is there again.
-      if (job.live && job.state !== 'waiting') { job.state = 'waiting'; job.cut = true; }
+      if (job.live && job.state !== 'waiting') { job.finished = job.state === 'ready'; job.state = 'waiting'; job.cut = true; }
       job.journal = this.#journal(job);
       this.#jobs.push(job);
     }
@@ -416,6 +496,8 @@ export class Jobs {
       job.journal.add({ who: 'news', text: 'The computer\'s server was started again. This goes on.' });
       const conversation = job.ways === this.#host.ways ? job.conversation : undefined;
       if (job.moved && !this.#copy(job).made) { this.#end(job, 'failed', 'The server was stopped before it had begun.'); continue; }
+      // All that was left to do is to put it in.
+      if (job.finished && this.#copy(job).made) { this.#follow(job, async () => { await this.#prepare(job, true); return { text: job.result, session: job.conversation }; }); continue; }
       this.#follow(job, () => this.#begin(job, { conversation, text: `The computer was interrupted while you worked on this. What you had changed is still in ${this.#copy(job).root}. See how far you were, and go on from there.` }));
     }
     this.#fill();
@@ -426,7 +508,7 @@ export class Jobs {
     this.#save();
     this.#closed = true;
     clearTimeout(this.#soon);
-    await Promise.all(this.#jobs.map(async (j) => { const { session } = j; session?.stop(); await session?.close(); await j.over; j.journal.close(); }));
+    await Promise.all(this.#jobs.map(async (j) => { const { session } = j; j.wake(); session?.stop(); await session?.close(); await j.over; j.journal.close(); }));
   }
 }
 

@@ -5,23 +5,25 @@ import { install } from '../fakes/kit.mjs';
 import { copyRepo, openBrowser } from './live-kit.mjs';
 import { person } from './live-panel-kit.mjs';
 
-export async function serve(t, fakes, args) {
-  const repo = copyRepo();
-  t.after(repo.remove);
-  const child = spawn(process.execPath, [join(repo.dir, 'tools/live/serve.mjs'), '--port', '0', ...args], { cwd: repo.dir, env: { ...process.env, BXR_LIVE_HOME: join(repo.dir, 'home') }, stdio: ['pipe', 'pipe', 'inherit'] });
+/** `again` is what an earlier one returned: the same project, address and memory, after it was ended. */
+export async function serve(t, fakes, args, again) {
+  const repo = again?.repo ?? copyRepo();
+  if (!again) t.after(repo.remove);
+  const child = spawn(process.execPath, [join(repo.dir, 'tools/live/serve.mjs'), '--port', again ? new URL(again.address).port : '0', ...args], { cwd: repo.dir, env: { ...process.env, BXR_LIVE_HOME: join(repo.dir, 'home') }, stdio: ['pipe', 'pipe', 'inherit'] });
   const ended = new Promise((done) => { child.on('exit', done); });
-  fakes.ends.push(async () => { child.kill('SIGTERM'); await ended; });
+  const end = async () => { child.kill('SIGTERM'); await ended; };
+  fakes.ends.push(end);
   const terminal = { text: '', type: (line) => child.stdin.write(`${line}\n`) };
   child.stdout.on('data', (d) => { terminal.text += d; });
   terminal.until = async (what) => { for (let i = 0; i < 200; i++) { const m = what.exec(terminal.text); if (m) return m; await new Promise((r) => { setTimeout(r, 50); }); } throw new Error(`The terminal never said ${what}:\n${terminal.text}`); };
   const [, address] = await terminal.until(/Open +(\S+)/);
-  return { terminal, address, dir: repo.dir };
+  return { terminal, address, dir: repo.dir, repo, end };
 }
 
 /** Opens a page of the server, with everything the page hears kept in `heard`. */
 export async function visit(t, args, { headset = false } = {}) {
   const fakes = install(t);
-  const { terminal, address, dir } = await serve(t, fakes, args);
+  const server = await serve(t, fakes, args), { terminal, address, dir } = server;
   const browser = await openBrowser({ headset });
   t.after(browser.close);
   if (headset) await browser.tab.addInitScript(person);
@@ -48,5 +50,13 @@ export async function visit(t, args, { headset = false } = {}) {
   const asked = () => page.waitForFunction(() => app.live.state.ask).then((h) => h.jsonValue());
   /** What the app was told, each time it asked. */
   const told = () => fakes.log.filter((l) => l.got?.result?.decision).map((l) => l.got.result.decision);
-  return { address, dir, fakes, terminal, page, errors, choose, say, asked, told, tab: browser.tab };
+  /** The computer's server ends and is started again. The page stays. */
+  const restart = async () => {
+    await server.end();
+    await page.waitForFunction(() => !app.live.state.connected);
+    const next = await serve(t, fakes, args, server);
+    await page.waitForFunction(() => app.live.state.connected, null, { timeout: 30_000 });
+    return next;
+  };
+  return { restart, address, dir, fakes, terminal, page, errors, choose, say, asked, told, tab: browser.tab };
 }

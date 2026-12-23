@@ -124,6 +124,10 @@ export async function act(text, { tools, use, allowed, say, stopped, write }) {
   if (has(text, 'crash')) { process.stderr.write('Segmentation fault, sorry\n'); process.exit(3); }
   if (has(text, 'limit')) throw new Error(LIMIT);
   if (has(text, 'wait')) { say('Working on it'); await stopped; return null; }
+  if (has(text, 'undo')) {
+    const r = await tools.call('world_undo', {});
+    return r.isError ? r.content[0].text : 'It is as it was.';
+  }
   if (has(text, 'paint')) {
     use('world_edit');
     const r = await tools.call('world_edit', { operations: [{ op: 'set', entities: ['1:2', '2:3'], color: 'blue' }] });

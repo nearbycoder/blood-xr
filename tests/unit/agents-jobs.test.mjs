@@ -291,3 +291,110 @@ test('what a turn says with a change is heard although it has moved away', async
   await sleep(100);
   assert.deepEqual(w.bridge.said, ['Hello there.', 'It is tinted.'], 'once, and nothing after it');
 });
+
+test('a round is not broken into: what is ready asks once, and goes in by itself when the round is over', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  const ready = await w.job(1, 'ready');
+  assert.match(ready.doing, /^Ready/);
+  await w.heard('The long one is ready. Shall I put it in now, or after the round?');
+  assert.match(w.code(), /body: plain/);
+  // Nothing of it runs while it waits.
+  await until('its app has ended', () => w.host.jobs.list[0].session === null);
+  await w.bridge.say('hello');
+  assert.match(w.code(), /body: plain/);
+  w.bridge.round = '';
+  await w.job(1, 'done');
+  assert.match(w.code(), /body: real/);
+  await w.heard('Body: that is in now.');
+  assert.equal(w.bridge.said.filter((s) => s.includes('Shall I')).length, 1);
+});
+
+test('what is ready goes in at once when they want it, and takes more to do with it first', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  await w.job(1, 'ready');
+  assert.match(await w.bridge.say('job job1 tell long car.blood glass: clear => glass: dark'), /told/);
+  await until('it has seen to that too', () => w.host.jobs.list[0].copy.changes().length && readFileSync(join(w.host.jobs.list[0].copy.root, 'demos/hello/car.blood'), 'utf8').includes('dark'));
+  await w.job(1, 'ready');
+  assert.match(w.code(), /body: plain/);
+  assert.match(await w.bridge.say('job job1 put'), /goes_in/);
+  await w.job(1, 'done');
+  assert.match(w.code(), /body: real\n[^]*glass: dark/);
+});
+
+test('an answer to every name is not a round', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'There is no tool of that name.';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  await w.job(1, 'done');
+});
+
+test('what is ready is put in after a new start of the server, without another turn', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  await w.job(1, 'ready');
+  await w.host.close();
+  const turns = w.prompts().length;
+  const again = await start(t, 'claude', { fakes: w.fakes });
+  await again.job(1, 'done');
+  assert.match(again.code(), /body: real/);
+  assert.equal(w.prompts().length, turns);
+});
+
+test('what a job builds in the world is signed, and undo keeps to whoever it is for', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand Tint: long then tint');
+  await w.bridge.say('paint this blue');
+  await w.bridge.say('undo');
+  const requests = () => w.bridge.edits.filter((e) => e.method === 'command').map((e) => e.params.request);
+  assert.deepEqual(requests().find((r) => r.op === 'undo'), { op: 'undo', but: ['job1'] });
+  w.go();
+  const job = await w.job(1, 'done');
+  assert.deepEqual([job.files, job.undo], [0, true]);
+  assert.equal(requests().find((r) => r.do)?.by, 'job1');
+  await w.bridge.say('undo');
+  assert.deepEqual(requests().at(-1), { op: 'undo' }, 'what has finished is a change like any other');
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.deepEqual(requests().at(-1), { op: 'undo', by: 'job1', steps: 64 });
+  await w.job(1, 'undone');
+});
+
+test('news waits for a headset to be put on again, and for them to be back in that world', async (t) => {
+  const w = await start(t, 'claude'), [peer] = w.bridge.peers;
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.bridge.here = false;
+  w.go();
+  await w.job(1, 'done');
+  await sleep(200);
+  assert.equal(w.bridge.said.includes('The long one is ready.'), false);
+  w.bridge.here = true;
+  peer.experience = 'atrium';
+  w.bridge.emit('opened', peer);
+  await sleep(200);
+  assert.equal(w.bridge.said.includes('The long one is ready.'), false);
+  peer.experience = 'hello';
+  w.bridge.emit('back', peer);
+  await w.heard('The long one is ready.');
+});
+
+test('a job that needs a permission waits for somebody to be there to be asked', async (t) => {
+  const w = await start(t, 'claude', { allowAll: false });
+  w.bridge.here = false;
+  await w.bridge.say('hand A command: shell');
+  await w.job(1, 'working');
+  await sleep(900);
+  assert.equal(w.bridge.sent.some((m) => m.type === 'agent_request'), false);
+  const request = w.bridge.until((m) => m.type === 'agent_request');
+  w.bridge.here = true;
+  w.bridge.emit('back', w.bridge.peers[0]);
+  w.host.answer((await request).id, true);
+  await w.heard('It ran.');
+});

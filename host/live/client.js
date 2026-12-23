@@ -6,6 +6,7 @@ import { Browse } from './browse.js';
 import { Companion } from './companion.js';
 import { forEar } from './ear.js';
 import { Figures } from './figures.js';
+import { Jobs } from './jobs.js';
 import { Log } from './log.js';
 import { Reloader } from '../edit/reload.js';
 import { copyView, encode } from '../picture.js';
@@ -20,12 +21,23 @@ const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
 const MODES = ['flat', 'vr', 'ar'];
+/** Milliseconds without a frame after which nobody is looking. */
+const AWAY = 1500;
+/** How many steps the world remembers. */
+const STEPS = 64;
+
+/** The newest step that is `theirs` goes from one list to the other. */
+function carry(from, to, theirs) {
+  const at = from.findLastIndex(theirs);
+  if (at >= 0) to.push(...from.splice(at, 1));
+}
 
 export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
   #worked = null;
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false; #talksTo = this;
   #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
+  #drawn = 0; #missed = false;
   #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
 
   constructor(app, canvas) {
@@ -38,6 +50,9 @@ export class Client extends EventTarget {
       voices: [], voice: null, speed: 1, muted: false,
     };
     this.log = new Log(this);
+    this.jobs = new Jobs(this);
+    // Undo passes over what is still being done.
+    this.jobs.addEventListener('change', () => this.#set(this.#ways));
     this.figures = new Figures(this, app);
     this.browse = new Browse(this, app, this.figures);
     this.#companion = new Companion(this, app);
@@ -128,6 +143,8 @@ export class Client extends EventTarget {
   #emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
   #note(text) { this.#emit('note', { text }); }
   tellPerson(text) { this.#note(text); }
+  /** Whether anybody can see and hear this page: nothing is drawn in a hidden tab, or for a headset that was taken off. */
+  get #here() { return performance.now() - this.#drawn < AWAY; }
   get companion() { return this.#companion; }
 
   #problem(kind, text) {
@@ -169,6 +186,7 @@ export class Client extends EventTarget {
     if (method === 'stats') return { mode: MODES[this.#mode], ...this.#stats.read(this.#app, this.#companion.panel) };
     if (method === 'stand') return this.figures.place(params.figure, params);
     if (method === 'say') return this.#reply(params);
+    if (method === 'here') { this.#missed ||= !this.#here; return { here: this.#here }; }
     if (method === 'worlds') return (await this.#app.worlds()).do(params);
     if (method === 'reload') {
       const result = await this.#reloader.load(params.url);
@@ -187,20 +205,24 @@ export class Client extends EventTarget {
 
   // ── The world ──
 
-  /** One request to the world, or an array of them. JavaScript runs one thing at a time, so this is always between frames. */
-  async command(request) {
+  /**
+   * One request to the world, or an array of them, or either as `{ by, do }` from work in the background. JavaScript
+   * runs one thing at a time, so this is always between frames.
+   */
+  async command(sent) {
+    const request = sent?.do ?? sent, by = sent?.do ? sent.by : '';
     if (!this.#reloader.editable) throw new Error('This build has no live editing: it was built for publishing.');
     if (this.stopped) throw new Error('The experience has stopped. Fix the source and rebuild; the page will pick it up.');
     const edits = [].concat(request).some((r) => !READS.has(r?.op) && !(r?.op === 'tool' && r.args?.draft));
     if (edits) this.#reloader.mark();
-    let reply = this.#run(request);
+    let reply = this.#run(sent);
     // A seated machine needs both hands in view. Never move a headset camera.
     if (reply.ok && this.#mode === 0 && [].concat(request).some((r) => r?.op === 'workshop' && (r.arms || r.car))) {
       this.#app.controls.fov = 1.45;
       this.#app.controls.lookAt(0, 0.15, -5);
     }
     if (reply.ok && building(reply)) reply = await this.#build(request, reply);
-    if (edits && reply.ok) this.#changed(request, reply);
+    if (edits && reply.ok) this.#changed(request, reply, by);
     if (!edits || !reply.ok) return { reply };
     // Give the experience two frames to write over the edit, then see whether it did.
     if (!(await this.#frames(2))) return { reply };
@@ -244,35 +266,44 @@ export class Client extends EventTarget {
   }
 
   /** Keeps what the person is told about edits, and can take back, in step with the world's own history. */
-  #changed(request, reply) {
+  #changed(request, reply, by) {
     const undone = reply.undone?.length ?? 0, redone = reply.redone?.length ?? 0;
+    const theirs = (step) => (request.by === undefined ? !request.but?.includes(step.by) : step.by === request.by);
     let change;
     if (undone) {
-      for (let i = 0; i < undone && this.#done.length; i++) this.#undone.push(this.#done.pop());
-      change = `Took back: ${this.#undone.at(-1) ?? 'the last change'}`;
+      for (let i = 0; i < undone; i++) carry(this.#done, this.#undone, theirs);
+      change = `Took back: ${this.#undone.at(-1)?.what ?? 'the last change'}`;
     } else if (redone) {
-      for (let i = 0; i < redone && this.#undone.length; i++) this.#done.push(this.#undone.pop());
-      change = `Put back: ${this.#done.at(-1) ?? 'the last change'}`;
+      for (let i = 0; i < redone; i++) carry(this.#undone, this.#done, theirs);
+      change = `Put back: ${this.#done.at(-1)?.what ?? 'the last change'}`;
     } else {
       const what = summary(request, reply);
       if (!what) return;
-      this.#undone = [];
-      this.#done.push(what);
-      if (this.#done.length > 64) this.#done.shift();
-      change = `Last change: ${what}`;
+      this.#undone = this.#undone.filter((s) => s.by !== by);
+      this.#done.push({ what, by });
+      // As the world does: long work doesn't push out what the person did.
+      if (this.#done.length > STEPS) this.#done.splice(this.#done.filter((s) => s.by === by).length > STEPS / 2 ? this.#done.findIndex((s) => s.by === by) : 0, 1);
+      change = by ? `In the background: ${what}` : `Last change: ${what}`;
     }
-    this.#set({ change, canUndo: this.#done.length > 0, canRedo: this.#undone.length > 0 });
+    this.#set({ change, ...this.#ways });
+  }
+
+  /** Whether there is something for the person's own undo and redo. */
+  get #ways() {
+    const going = this.jobs.running.map((j) => j.id), own = (s) => !going.includes(s.by);
+    return { canUndo: this.#done.some(own), canRedo: this.#undone.some(own) };
   }
 
   /** What the person changed by hand is in the same history, so undo here takes that back too. */
   #byHand({ undo, redo }) {
     if (undo === this.#done.length && redo === this.#undone.length) return;
-    const more = undo > this.#done.length;
-    while (this.#done.length < undo) this.#done.push('something by hand');
-    while (this.#undone.length < redo) this.#undone.push('something by hand');
-    this.#done.length = undo;
-    this.#undone.length = redo;
-    this.#set({ canUndo: undo > 0, canRedo: redo > 0, ...(more && { change: 'Last change: by hand' }) });
+    const more = undo > this.#done.length && redo <= this.#undone.length, mine = (s) => !s.by, any = () => true;
+    const move = (from, to) => carry(from, to, from.some(mine) ? mine : any);
+    while (this.#done.length > undo) move(this.#done, this.#undone);
+    while (this.#undone.length > redo) move(this.#undone, this.#done.length < undo ? this.#done : []);
+    while (this.#done.length < undo) this.#done.push({ what: 'something by hand', by: '' });
+    while (this.#undone.length < redo) this.#undone.push({ what: 'something by hand', by: '' });
+    this.#set({ ...this.#ways, ...(more && { change: 'Last change: by hand' }) });
   }
 
   /** New code and a restart both begin with an empty history. */
@@ -285,7 +316,8 @@ export class Client extends EventTarget {
   /** Takes back the last edit, or puts it back, for the person. The agent hears of it with their next words. */
   async undo(redo = false) {
     try {
-      const { reply } = await this.command({ op: redo ? 'redo' : 'undo' });
+      const going = this.jobs.running.map((j) => j.id);
+      const { reply } = await this.command({ op: redo ? 'redo' : 'undo', ...(going.length ? { but: going } : {}) });
       if (!reply.ok) return this.#note(reply.error);
       this.#did.push(this.state.change);
       if (this.#did.length > 10) this.#did.shift();
@@ -318,6 +350,9 @@ export class Client extends EventTarget {
   drawn(now, work) {
     this.#stats.frame(now, work);
     this.#reloader.drawn();
+    this.#drawn = performance.now();
+    // Something waited for them.
+    if (this.#missed) { this.#missed = false; this.send({ type: 'back' }); }
     const { input } = this.#app.x;
     if (input[abi.IN_MODE] !== this.#mode) {
       this.#mode = input[abi.IN_MODE];

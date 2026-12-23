@@ -9,7 +9,7 @@ import { Experience, ExperienceError } from '../core.js';
 // Mirrors engine/live/panel.blood.
 const HAND = 1, POINTER = 4, DRAWN = 16, TALKING = 32, OPEN = 64, WORN = 128;
 const PINNED = 1 << 24, FOLDED = 1 << 25, SEEN = 1 << 26, CAPTION = 1 << 27;
-const ACTIONS = [null, 'undo', 'redo', 'chose', 'stop', 'allow', 'refuse', 'opened', 'closed', 'switch', 'commands', 'model', 'voice', 'older', 'more', 'open', 'back'];
+const ACTIONS = [null, 'undo', 'redo', 'chose', 'stop', 'allow', 'refuse', 'opened', 'closed', 'switch', 'commands', 'model', 'voice', 'older', 'more', 'open', 'back', 'jobs'];
 /** Actions about one line, which come with its key. */
 const ABOUT_LINE = ['more', 'open'];
 // The panel's own words come after the contract's.
@@ -132,12 +132,14 @@ export class Panel {
    *   phase                         0 idle, 1 listening, 2 thinking, 3 answering
    *   button, speech                the talk button's words, and whether it can be used
    *   undo, redo, stop, switch      whether each button can be used
+   *   jobs                          words for the button of what goes on in the background, whose action is 'jobs'. Empty takes it away
    *   notice                        seconds to show the wrist panel for, while the large one is closed
    *   caption { text, note, seconds } | null   words low in view with a quiet line under them, for whoever doesn't have
    *                                 the panel in front of them. Without `seconds` they stay as long as they take to read
    *   ask { title, text } | null    a question; the actions 'allow' and 'refuse' answer it
    *   list { title, note, items }   a list; the action 'chose' answers it with a number. Null closes it. An item is its
-   *                                 words, or { text, about, chosen }: with a small second line, or marked as the one in use
+   *                                 words, or { text, about, chosen }: with a small second line, or marked as the one in use.
+   *                                 With `again` it only takes the place of a list that is still open
    *   place, travel                 someone has come into a world: what `place` gave on the last visit or null, and
    *                                 whether they came from another world without leaving the headset
    */

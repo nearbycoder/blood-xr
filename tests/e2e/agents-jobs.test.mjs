@@ -1,9 +1,11 @@
 // Long work beside a running world: the real server, compiler and page, and a fake agent app.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { visit } from './agents-kit.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
 
 const COLOR = 'long game.blood color: math.Vec3.new(0.65, 0.03, 0.05) => color: math.Vec3.new(0.03, 0.05, 0.65)';
 const TURN = 'long game.blood g.turned \\* 0.7 => g.turned * 0.5'.replace('\\', '');
@@ -60,5 +62,67 @@ test('two jobs and a hand in the same file, and one that is stopped', { timeout:
   assert.match(v.code(), /0\.03, 0\.05, 0\.65/);
   assert.match(v.code(), /g\.turned \* 0\.5/);
   assert.match(v.code(), /splat\(0\.3\)\)\n +Game/);
+  assert.deepEqual(v.errors, []);
+});
+
+const ONCE = 'g.turned += f.dt * g.spin';
+
+test('the page lists what goes on, shows its steps, and stops it', { timeout: 110_000 }, async (t) => {
+  const v = await open(t), { page } = v;
+  await v.say(`hand Blue: ${COLOR}`);
+  await v.job('job1', 'working');
+  const list = page.getByRole('list', { name: 'In the background' });
+  await list.getByText('Blue').waitFor();
+  await list.getByRole('button', { name: 'Steps' }).click();
+  const steps = page.getByRole('list', { name: 'What it did' });
+  await steps.getByText('Changed the code').click();
+  await steps.getByText('0.03, 0.05, 0.65').first().waitFor();
+  await page.screenshot({ path: 'dist/shots/jobs-page.png' });
+  await page.getByRole('button', { name: 'Back to the conversation' }).click();
+  await page.getByRole('list', { name: 'Conversation' }).getByText('I am on it.', { exact: true }).waitFor();
+  await list.getByRole('button', { name: 'Stop' }).click();
+  await v.job('job1', 'stopped');
+  await list.getByText('Stopped').waitFor();
+  assert.match(v.code(), /0\.65, 0\.03, 0\.05/);
+  assert.deepEqual(v.errors, []);
+});
+
+test('a line that was changed by hand meanwhile is kept, and the job makes its own fit', { timeout: 110_000 }, async (t) => {
+  const v = await open(t);
+  await v.say(`hand Faster: long game.blood ${ONCE} => ${ONCE} * 2.0`);
+  await v.page.waitForFunction(() => window.jobs[0]?.state === 'working');
+  await v.until(() => v.fakes.log.some((l) => l.cwd?.includes('/jobs/')));
+  await v.until(() => { try { return readFileSync(join(v.dir, `home/jobs/${readdirSync(join(v.dir, 'home/jobs'))[0]}/job1/work/demos/hello/game.blood`), 'utf8').includes('* 2.0'); } catch { return false; } });
+  writeFileSync(v.file, v.code().replace(ONCE, `${ONCE} * 0.5`));
+  v.go();
+  await v.job('job1', 'done');
+  assert.match(v.code(), /g\.spin \* 0\.5\n/, 'theirs');
+  assert.match(v.code(), /g\.spin \* 2\.0\n/, 'its own');
+  assert.doesNotMatch(v.code(), /<<<<|>>>>/);
+  await v.heard('It fits now.');
+  // And all of it is taken back again, but not what they did.
+  await v.page.getByRole('button', { name: 'Take back' }).click();
+  await v.job('job1', 'undone');
+  assert.match(v.code(), /g\.spin \* 0\.5\n/);
+  assert.doesNotMatch(v.code(), /g\.spin \* 2\.0/);
+  assert.deepEqual(v.errors, []);
+});
+
+test('work goes on after the server was started again, and the page that stayed hears of its end', { timeout: 110_000 }, async (t) => {
+  const v = await open(t);
+  await v.page.evaluate(() => app.x.command('{"op":"tool","name":"spin","args":{"speed":0.25}}'));
+  await v.say(`hand Blue: ${COLOR}`);
+  await v.until(() => v.fakes.log.some((l) => l.cwd?.includes('/jobs/')));
+  await v.job('job1', 'working');
+  await v.restart();
+  // This server asks which app to use each time it starts, and until then nothing of one runs.
+  await v.page.getByText('It goes on when you choose Claude Code').waitFor();
+  await v.choose('claude');
+  await v.job('job1', 'working');
+  v.go();
+  await v.job('job1', 'done');
+  await v.heard('The long one is ready.');
+  assert.match(v.code(), /0\.03, 0\.05, 0\.65/);
+  assert.equal(await v.spin(), '0.25', 'the world went on through all of it');
   assert.deepEqual(v.errors, []);
 });
