@@ -1,0 +1,141 @@
+/// The panel at the left of the bench: drills, how far the paper hangs, which gun to bring, the sights, and the
+/// two helpers. It stands on a holder, so it can be taken anywhere and folded away.
+namespace dry_fire
+
+@derive(Copy, Eq)
+pub enum Wish { None, Course, Start { task: Task }, Far { metres: f32 }, Bring { gun: u64 }, Hints { on: bool }, Easy { on: bool }, Click { up: f32, right: f32 }, Zero, Clean, Tidy }
+
+pub struct Panel {
+    pub panel: bxr.ui.Panel
+    pub holder: bxr.ui.Holder
+    pub open: bool = true
+    course: bxr.ui.Id
+    tasks: Vec<bxr.ui.Id>
+    far: Vec<bxr.ui.Id>
+    guns: Vec<bxr.ui.Id>
+    pub hints: bxr.ui.Id
+    pub easy: bxr.ui.Id
+    clicks: Vec<bxr.ui.Id>
+    sights: bxr.ui.Id
+    clean: bxr.ui.Id
+    tidy: bxr.ui.Id
+    said: i32 = -9999
+    /// A hand points at it or touches it, so the hand isn't reaching for anything else.
+    pub busy: [bool; 2] = [false; 2]
+}
+
+const METRES: [f32; 5] = [5.0, 10.0, 15.0, 25.0, 50.0]
+const WHERE: math.Vec3 = math.Vec3 { x: -1.02, y: 1.34, z: -0.70 }
+
+pub fn Panel.new(mut w: bxr.World, kit: bxr.ui.Kit, guns: [Gun]) -> Panel {
+    let p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.40, gap: 0.008 })
+    p.title("Dry Fire")
+    let course = p.primary("Shoot the course")
+    p.size(course, .Grow, .Fit)
+    let tasks: Vec<bxr.ui.Id> = []
+    let words = ["Six plates", "Reload", "Table", "Ten on paper"]
+    p.row(bxr.ui.Flow {})
+    for i in 0..4u64 { let id = p.button(words[i]); p.size(id, .Grow, .Fit); tasks.push(id) }
+    p.end()
+    p.label("Send the paper to")
+    let far: Vec<bxr.ui.Id> = []
+    p.row(bxr.ui.Flow {})
+    for i in 0..5u64 { let id = p.button("${METRES[i].to_u32()} m"); p.size(id, .Grow, .Fit); far.push(id) }
+    p.end()
+    p.label("Put on the bench")
+    let list: Vec<bxr.ui.Id> = []
+    for r in 0..4u64 {
+        p.row(bxr.ui.Flow {})
+        for c in 0..3u64 {
+            let id = p.button(guns[r * 3 + c].arm.name)
+            p.size(id, .Grow, .Fit)
+            list.push(id)
+        }
+        p.end()
+    }
+    let sights = p.label("Sights as they came")
+    let clicks: Vec<bxr.ui.Id> = []
+    p.row(bxr.ui.Flow {})
+    for s in ["Up", "Down", "Left", "Right", "Reset"] { let id = p.button(s); p.size(id, .Grow, .Fit); clicks.push(id) }
+    p.end()
+    p.row(bxr.ui.Flow {})
+    let hints = p.toggle("Show the next step", true)
+    p.size(hints, .Grow, .Fit)
+    let easy = p.toggle("Easy hands", false)
+    p.size(easy, .Grow, .Fit)
+    p.end()
+    p.row(bxr.ui.Flow {})
+    let clean = p.button("Fresh paper")
+    p.size(clean, .Grow, .Fit)
+    let tidy = p.button("Bring it all back")
+    p.size(tidy, .Grow, .Fit)
+    p.end()
+    p.build(mut w, bxr.input.Pose.IDENTITY)
+    let holder = bxr.ui.Holder.new(mut w, kit, bxr.ui.HolderStyle { width: 0.40, rise: p.extent().y * 0.5, fold: true })
+    holder.show(mut w, true)
+    holder.pin_at(bxr.input.Pose { pos: WHERE, rot: bxr.ui.facing(WHERE, v3(0.0, 1.55, 0.25)) }, 0.92)
+    Panel { panel: move p, holder, course, tasks, far, guns: list, hints, easy, clicks, sights, clean, tidy }
+}
+
+/// What was asked of it this frame. `free` hands have nothing in them.
+pub fn Panel.step(mut q: Panel, mut w: bxr.World, f: bxr.input.Frame, t: bxr.input.Tracker, free: [bool; 2]) -> Wish {
+    let wish: Wish = .None
+    if q.holder.step(mut w, f, t, free) is .Some(news) {
+        if news == .Fold { q.open = !q.open; q.panel.show(mut w, q.open) }
+    }
+    q.holder.stand(mut q.panel)
+    for i in 0..2u64 {
+        q.busy[i] = false
+        if q.holder.caught(i) { q.busy[i] = true; continue }
+        if !free[i] || !q.open || !t.hands[i].live { continue }
+        let h = t.hands[i]
+        let event: Option<bxr.ui.Event> = .None
+        let tip = bxr.ui.fingertip(f, h, i)
+        if tip is .Some(at) && f.mode != bxr.abi.MODE_FLAT { event = q.panel.poke_from(i, at) }
+        if q.panel.hit(h.aim.pos, h.aim.forward()) is .Some(d) { if d < 2.2 { q.busy[i] = true } }
+        if event is .None && q.busy[i] { event = q.panel.pointer_from(i, h.aim.pos, h.aim.forward(), h.select.held) }
+        else if event is .None { let _ = q.panel.pointer_from(i, v3(0.0, -50.0, 0.0), math.Vec3.Y.neg(), false) }
+        if event is .Some(e) {
+            q.panel.feedback(mut w, e, i.to_u32())
+            let asked = q.wish(e)
+            if asked != .None { wish = asked }
+        }
+    }
+    q.panel.update(mut w, f.dt, f.blend)
+    wish
+}
+
+priv fn Panel.wish(q: Panel, e: bxr.ui.Event) -> Wish {
+    match e {
+        .Click(id) => {
+            if id == q.course { return .Course }
+            let all: [Task; 4] = [.Plates, .Reload, .Table, .Paper]
+            for i in 0..4u64 { if id == q.tasks[i] { return .Start { task: all[i] } } }
+            for i in 0..5u64 { if id == q.far[i] { return .Far { metres: METRES[i] } } }
+            for i in 0..q.guns.len() { if id == q.guns[i] { return .Bring { gun: i } } }
+            if id == q.clicks[0] { return .Click { up: 1.0, right: 0.0 } }
+            if id == q.clicks[1] { return .Click { up: -1.0, right: 0.0 } }
+            if id == q.clicks[2] { return .Click { up: 0.0, right: -1.0 } }
+            if id == q.clicks[3] { return .Click { up: 0.0, right: 1.0 } }
+            if id == q.clicks[4] { return .Zero }
+            if id == q.clean { return .Clean }
+            if id == q.tidy { return .Tidy }
+            .None
+        }
+        .Toggle { id, on } => if id == q.hints { .Hints { on } } else if id == q.easy { .Easy { on } } else { .None }
+        _ => .None
+    }
+}
+
+priv fn cm(clicks: f32) -> u32 { (clicks.abs() * CLICK * 2500.0 + 0.5).to_u32() }
+
+/// How the sights of the gun in the hand stand, in centimetres at 25 metres.
+pub fn Panel.tell_sights(mut q: Panel, mut w: bxr.World, up: f32, right: f32) {
+    let now = (up * 100.0 + right).to_i32()
+    if now == q.said { return }
+    q.said = now
+    if up == 0.0 && right == 0.0 { q.panel.set_text(mut w, q.sights, "Sights as they came"); return }
+    let high = if up == 0.0 { "" } else { "${cm(up)} cm ${if up > 0.0 { "higher" } else { "lower" }}" }
+    let wide = if right == 0.0 { "" } else { "${cm(right)} cm ${if right > 0.0 { "right" } else { "left" }}" }
+    q.panel.set_text(mut w, q.sights, "Hits ${high}${if up != 0.0 && right != 0.0 { ", " } else { "" }}${wide} at 25 m")
+}

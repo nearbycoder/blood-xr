@@ -24,7 +24,8 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       // Graveshift has guns and a horde in it, Brickyard its bricks, their physics and eight plans, Red Line nine scenes.
       // Apothecary has 38 wonders that each do something to the whole room, and is nearly all code.
       // Nine Pints is nine holes with a shape and a rule of its own each: 1095 KB, and 1815 KB to change.
-      const most = { playground: [1856, 2464], crusher: [880, 1712], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'nine-pints': [1200, 1984], apothecary: [1472, 2352] }[name] ?? [832, 1696];
+      // Dry Fire has the works, parts and sounds of twelve guns.
+      const most = { playground: [1856, 2464], crusher: [880, 1712], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'nine-pints': [1200, 1984], apothecary: [1472, 2352], 'dry-fire': [1376, 2208] }[name] ?? [832, 1696];
       assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);

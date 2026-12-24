@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+  <!-- The guns by themselves, in the range's evening light, to look at closely while they are being made: turn one by
+       dragging, come nearer with the wheel, and move its parts. ?gpu draws with WebGPU. A script can call show(). -->
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dry Fire · the guns</title>
+  <link rel="icon" href="../../../assets/icon.svg">
+  <style>
+    :root { color-scheme: dark; --bone: #e9e0cd; --brass: #c79a52; --dim: #9d8f78; }
+    html, body { margin: 0; height: 100%; background: #17110c; color: var(--bone); font: 14px/1.45 ui-serif, Georgia, serif; overflow: hidden; }
+    canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    nav, form, footer { position: fixed; }
+    nav { left: 20px; top: 18px; display: grid; gap: 1px; justify-items: start; }
+    button { all: unset; cursor: pointer; padding: 5px 2px; color: var(--dim); }
+    button:hover, button[aria-pressed=true] { color: var(--bone); }
+    button[aria-pressed=true] { box-shadow: inset 0 -1px var(--brass); }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--brass); outline-offset: 3px; }
+    form { right: 20px; top: 22px; display: grid; grid-template-columns: auto 130px; gap: 6px 12px; align-items: center; justify-items: end; }
+    input { width: 130px; margin: 0; accent-color: var(--brass); }
+    footer { left: 20px; right: 20px; bottom: 14px; color: var(--dim); font-size: 12px; }
+    .bare nav, .bare form, .bare footer { display: none; }
+  </style>
+  <canvas></canvas>
+  <nav aria-label="Guns"></nav>
+  <form aria-label="Moving parts"></form>
+  <footer></footer>
+  <script type="module">
+    import * as abi from '../../../host/abi.js';
+    import { decode } from '../../../host/assets/decode.js';
+    import { textureSupport } from '../../../host/assets/ktx2.js';
+
+    const GUNS = ['pistol', 'revolver', 'pump', 'classic', 'frontier', 'double', 'lever', 'bolt', 'carbine', 'battle', 'smg', 'flintlock'];
+    const AT = [0, 1.25, 0];
+    const query = new URLSearchParams(location.search);
+    const canvas = document.querySelector('canvas');
+    const problems = (window.problems = []);
+
+    // ── A stand-in for a world ───────────────────────────────────────────────────────────────
+
+    const input = new Float32Array(abi.IN_WORDS);
+    const out = new Uint32Array(abi.OUT_WORDS);
+    const inst = new Float32Array(512 * abi.INSTANCE_STRIDE);
+    const bits = new Uint32Array(inst.buffer);
+    const draws = new Uint32Array(256 * abi.DRAW_STRIDE);
+    const env = new Float32Array(abi.ENV_WORDS);
+    const materials = new Float32Array(abi.MAX_MATERIALS * abi.MATERIAL_STRIDE);
+    const x = (window.x = { input, out, inst, draws, env, materials });
+    const SUN = [0.868, -0.322, 0.378];
+    env.set([...SUN, 0.92, 3.6, 2.2, 1.08, 40, 0.2, 0.27, 0.42, 260, 0.92, 0.62, 0.38, 0, 0.17, 0.13, 0.095, 0], 0);
+    env.set([0, 1.65, 1.65, 0, 4.2, 1.65, 3.55], abi.ENV_ROOMS);
+
+    const [FLOOR, FIRST] = [0, 1];
+    const ROOM = abi.TEX_USER;
+    let materialCount = 1;
+    const paint = (i, m) => materials.set(m, i * abi.MATERIAL_STRIDE);
+    paint(0, [abi.SHADE_LIT, 0, 0, 0.85, 0.05, 0.035, 0.024, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+    const { createGLRenderer } = await import('../../../host/gl/renderer.js');
+    const { createGPURenderer } = await import('../../../host/gpu/renderer.js');
+    const size = () => Object.assign(canvas, { width: innerWidth * devicePixelRatio, height: innerHeight * devicePixelRatio });
+    size();
+    const renderer = (window.renderer = await (query.has('gpu') ? createGPURenderer : createGLRenderer)(canvas, { onerror: (e) => problems.push(e.message) }));
+    const support = textureSupport(renderer.gl ?? renderer.device);
+    const fetched = async (kind, file) => (await decode(kind, new URL(file, location.href).href, support)).value;
+    renderer.setMesh(FLOOR, new Float32Array([-9, 0, 9, 0, 1, 0, 0, 0, 9, 0, 9, 0, 1, 0, 1, 0, 9, 0, -9, 0, 1, 0, 1, 1, -9, 0, -9, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2, 0, 2, 3]));
+    // The hall: daylight from the lanes in front, the low sun in the door on the left, a lamp above.
+    renderer.setTexture(ROOM, (await decode('texture', 'bxr-room:4.2,1.65,3.55,0,0.1,-3.55,1.9,1.7,1.6,1.5,-4.2,-0.4,-0.9,5.5,3.4,1.7,1.0,0,1.65,-1.5,2.2,1.9,1.5,0.35,2.6,1.65,1.4,1.6,1.35,1.0,0.3', support)).value);
+
+    // ── Loading ──────────────────────────────────────────────────────────────────────────────
+
+    let nextMesh = FIRST, nextTexture = abi.TEX_USER + 1;
+    const loaded = new Map();
+
+    async function pictures(folder) {
+      const first = nextTexture;
+      nextTexture += 3;
+      const all = await Promise.all(['colour.avif#colour', 'shape.avif#shape', 'finish.avif#plain'].map((f) => fetched('texture', `${folder}/${f}`)));
+      for (let k = 0; k < 3; k++) await renderer.setTexture(first + k, all[k]);
+      const id = materialCount++;
+      paint(id, [abi.SHADE_FINE, 0, first, 1, 1, 1, 1, 1, 0, 0, 0, 0, ROOM, 1, 0.013, 0.5]);
+      renderer.setMaterials(materials, materialCount);
+      return id;
+    }
+    async function mesh(file) {
+      const id = nextMesh++;
+      const { vertices, indices, radius } = await fetched('mesh', file);
+      renderer.setMesh(id, vertices, indices);
+      return { id, triangles: indices.length / 3, radius };
+    }
+    const once = (key, make) => loaded.get(key) ?? loaded.set(key, make()).get(key);
+    const gun = (id) => once(id, async () => {
+      const about = await (await fetch(`${id}/gun.json`)).json();
+      const [material, ...meshes] = await Promise.all([pictures(id), ...Object.values(about.parts).map((p) => (p.mesh ? mesh(`${id}/${p.mesh}`) : null))]);
+      return { about, material, meshes: Object.fromEntries(Object.keys(about.parts).map((n, i) => [n, meshes[i]])) };
+    });
+    const round = (file) => once(file, () => mesh(`rounds/${file}.glb`));
+    const ammo = () => once('rounds', () => pictures('rounds'));
+
+    // ── Where parts are ──────────────────────────────────────────────────────────────────────
+
+    const times = (a, b) => [
+      a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]];
+    const turned = (q, v) => times(times(q, [...v, 0]), [-q[0], -q[1], -q[2], q[3]]).slice(0, 3);
+    const about = (axis, degrees) => { const a = (degrees * Math.PI) / 360; return [...axis.map((v) => v * Math.sin(a)), Math.cos(a)]; };
+    const plus = (a, b) => a.map((v, i) => v + b[i]);
+    const compose = (a, b) => ({ at: plus(a.at, turned(a.rot, b.at)), rot: times(a.rot, b.rot) });
+    const REST = { at: [0, 0, 0], rot: [0, 0, 0, 1] };
+
+    /** Where a part is when it has gone `pose[name]` of its way, from 0 to 1, riding on its parent. */
+    function place(parts, name, pose) {
+      const p = parts[name];
+      const way = (pose[name] ?? 0) * (p.to ?? 0);
+      let own = REST;
+      if (p.kind === 'slide') own = { at: p.axis.map((v) => v * way), rot: REST.rot };
+      if (p.kind === 'turn') {
+        const rot = about(p.axis, way);
+        const pivot = p.pivot ?? [0, 0, 0];
+        own = { at: plus(pivot, turned(rot, pivot).map((v) => -v)), rot };
+      }
+      if (p.kind === 'free' && pose[name]) own = { at: [0, -0.14 * pose[name], 0.03 * pose[name]], rot: REST.rot };
+      return p.parent && p.parent !== 'frame' ? compose(place(parts, p.parent, pose), own) : own;
+    }
+
+    // ── Drawing ──────────────────────────────────────────────────────────────────────────────
+
+    const view = (window.view = { gun: query.get('gun') ?? 'pistol', turn: 25, tilt: 12, away: 0.6, look: [0, -0.03, -0.04], lens: 26, pose: {}, hide: [], rounds: [], spin: true });
+    let list = [];
+
+    /** Points of view as in bake/peek.py: degrees round the gun (0 is its right side) and up, and metres away. */
+    function camera() {
+      const a = (view.turn * Math.PI) / 180, e = (view.tilt * Math.PI) / 180;
+      const back = [Math.cos(a) * Math.cos(e), Math.sin(e), -Math.sin(a) * Math.cos(e)];
+      const eye = plus(plus(AT, view.look), back.map((v) => v * view.away));
+      const right = [-back[2], 0, back[0]].map((v) => -v / Math.hypot(back[0], back[2]));
+      const up = [back[1] * right[2] - back[2] * right[1], back[2] * right[0] - back[0] * right[2], back[0] * right[1] - back[1] * right[0]];
+      const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+      input.set([right[0], up[0], back[0], 0, right[1], up[1], back[1], 0, right[2], up[2], back[2], 0, -dot(right, eye), -dot(up, eye), -dot(back, eye), 1], abi.IN_VIEWS);
+      const f = 1 / Math.tan((view.lens * Math.PI) / 360), near = 0.02, far = 60;
+      input.set([(f * canvas.height) / canvas.width, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, (2 * far * near) / (near - far), 0], abi.IN_VIEWS + 16);
+    }
+
+    function frame() {
+      let n = 0, d = 0, triangles = 0;
+      const put = (id, material, at, rot, scale = 1) => {
+        const o = n * abi.INSTANCE_STRIDE;
+        inst.set([...at, 0, ...rot, scale, scale, scale, 0], o);
+        bits[o + abi.INST_COLOR] = 0xffffffff;
+        draws.set([id, material, n++, 1], d++ * abi.DRAW_STRIDE);
+      };
+      put(FLOOR, 0, [0, 0, 0], REST.rot);
+      env.set(view.sun ?? SUN, 0);
+      for (const { mesh, material, pose } of list) {
+        if (!mesh) continue;
+        put(mesh.id, material, plus(AT, pose.at), pose.rot);
+        triangles += mesh.triangles;
+      }
+      out[abi.OUT_DRAWS] = d;
+      out[abi.OUT_INSTANCES] = n;
+      window.stats = { draws: d - 1, triangles };
+      input[abi.IN_TIME] = 5;
+      camera();
+      renderer.begin(x);
+      renderer.drawFlat(x);
+    }
+
+    async function lay() {
+      const id = view.gun;
+      const g = await gun(id);
+      if (id !== view.gun) return;
+      const next = Object.keys(g.about.parts).filter((n) => !view.hide.includes(n)).map((n) => ({ mesh: g.meshes[n], material: g.material, pose: place(g.about.parts, n, view.pose) }));
+      if (view.whole) next.splice(0, Infinity, { mesh: await once(`${id} whole`, () => mesh(`${id}/whole.glb`)), material: g.material, pose: REST });
+      // Loose rounds: [file, [x, y, z], [axis x, y, z, degrees], the part they ride on].
+      for (const [file, at, turn, on] of view.rounds) {
+        const own = { at, rot: turn ? about(turn.slice(0, 3), turn[3]) : REST.rot };
+        next.push({ mesh: await round(file), material: await ammo(), pose: on ? compose(place(g.about.parts, on, view.pose), own) : own });
+      }
+      list = next;
+      return g;
+    }
+
+    /** For scripts: changes what is seen, and is done when it has been drawn. */
+    window.show = async (change) => {
+      Object.assign(view, { pose: {}, hide: [], rounds: [], whole: false, spin: false, sun: SUN }, change);
+      document.body.className = 'bare';
+      await lay();
+      await renderer.ready?.();
+      for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+      frame();
+      return { ...window.stats, problems };
+    };
+
+    /** The same picture again, as bytes. */
+    window.look = () => {
+      frame();
+      const small = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d', { willReadFrequently: true });
+      small.drawImage(canvas, 0, 0);
+      return small.getImageData(0, 0, canvas.width, canvas.height).data;
+    };
+
+    // ── The page ─────────────────────────────────────────────────────────────────────────────
+
+    const nav = document.querySelector('nav'), form = document.querySelector('form'), footer = document.querySelector('footer');
+    async function choose(id) {
+      view.gun = id;
+      for (const b of nav.children) b.setAttribute('aria-pressed', b.value === id);
+      view.pose = {};
+      const g = await lay();
+      if (!g) return;
+      const long = Math.abs(g.about.sockets.muzzle?.[2] ?? 0.2);
+      view.away = 0.35 + long * 2.6;
+      view.look = [0, -0.03, long > 0.3 ? -long * 0.28 : -0.04];
+      form.replaceChildren(...Object.entries(g.about.parts).filter(([, p]) => p.to || p.kind === 'free').flatMap(([name]) => {
+        const label = Object.assign(document.createElement('label'), { textContent: name.replace('_', ' '), htmlFor: name });
+        const slider = Object.assign(document.createElement('input'), { type: 'range', id: name, min: 0, max: 1, step: 0.01, value: 0 });
+        slider.oninput = () => { view.pose[name] = Number(slider.value); lay(); };
+        return [label, slider];
+      }));
+      footer.textContent = `${g.about.name}. ${Object.values(g.meshes).reduce((n, m) => n + (m?.triangles ?? 0), 0).toLocaleString('en')} triangles.`;
+    }
+    for (const id of GUNS) nav.append(Object.assign(document.createElement('button'), { value: id, textContent: id, onclick: () => choose(id) }));
+    canvas.onpointerdown = (e) => canvas.setPointerCapture(e.pointerId);
+    canvas.onpointermove = (e) => {
+      if (!e.buttons) return;
+      view.spin = false;
+      view.turn -= e.movementX * 0.4;
+      view.tilt = Math.min(Math.max(view.tilt + e.movementY * 0.3, -85), 85);
+    };
+    canvas.onwheel = (e) => { e.preventDefault(); view.away = Math.min(Math.max(view.away * Math.exp(e.deltaY * 0.001), 0.08), 4); };
+    canvas.addEventListener('wheel', () => {}, { passive: false });
+    onresize = size;
+    renderer.setMaterials(materials, materialCount);
+    if (!query.has('still')) {
+      await choose(view.gun);
+      const loop = () => {
+        if (view.spin) view.turn += 0.25;
+        frame();
+        requestAnimationFrame(loop);
+      };
+      loop();
+    }
+    window.ready = true;
+  </script>
+</html>

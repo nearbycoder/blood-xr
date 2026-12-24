@@ -4,6 +4,7 @@ import { roomPicture } from './room.js';
 import { AssetError, fetchBytes } from './fetch.js';
 import { loadGltf } from './gltf.js';
 import { decodeKtx2, isKtx2 } from './ktx2.js';
+import { KINDS, squeeze } from './squeeze.js';
 
 /** `{ value, transfer }`: transferring the buffers makes the trip back from the worker free. */
 export async function decode(kind, url, support) {
@@ -11,9 +12,20 @@ export async function decode(kind, url, support) {
     const value = await loadGltf(await fetchBytes(url), (uri) => fetchBytes(new URL(uri, url).href));
     return { value, transfer: [value.vertices.buffer, value.indices.buffer] };
   }
-  const value = url.startsWith('bxr-room:') ? roomPicture(url) : await decodeTexture(await fetchBytes(url), support);
+  const value = url.startsWith('bxr-room:') ? roomPicture(url) : await prepare(await decodeTexture(await fetchBytes(url), support), new URL(url).hash.slice(1), support);
   const transfer = value.levels ? [...new Set(value.levels.map((level) => level.buffer))] : [value];
   return { value, transfer };
+}
+
+/** Compresses an image whose URL ends in `#colour`, `#plain` or `#shape`. Others go to the GPU as they are. */
+async function prepare(image, kind, support) {
+  if (!KINDS.includes(kind) || image.levels) return image;
+  const { width, height } = image;
+  const canvas = globalThis.OffscreenCanvas ? new OffscreenCanvas(width, height) : Object.assign(document.createElement('canvas'), { width, height });
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(image, 0, 0);
+  image.close();
+  return squeeze(context.getImageData(0, 0, width, height).data, width, height, kind, support);
 }
 
 async function decodeTexture(bytes, support) {

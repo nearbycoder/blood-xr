@@ -1,0 +1,189 @@
+/// A flat page has one pointer and no hands. So the gun is held for the visitor and points where the pointer
+/// is; the right button brings its sights up to the eye, and what they cover is what gets hit.
+namespace dry_fire
+
+pub struct Page {
+    /// 0 at the hip, 1 with the eye behind the sights.
+    pub up: f32 = 0.0
+    /// The gun was thrown up and comes back by itself.
+    tossed: u32 = NOBODY
+    keys: u32 = 0
+    /// 1 while the gun is turned up for loading.
+    work: f32 = 0.0
+    /// Held up to be looked at, for a picture.
+    pub shown: bool = false
+    /// The press that took the gun is over, so the next one is for the trigger.
+    let_go: bool = true
+    twirl: bool = false
+    pub lines: bxr.ui.Text
+    said: u32 = 0
+    /// Seconds with nothing in hand, for the first hint.
+    idle: f32 = 0.0
+}
+
+pub fn Page.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Page {
+    let lines = bxr.ui.Text.new(mut w, kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0046, color: 0xf4ecdb, align: .Center, anchor: .Middle })
+    lines.show(mut w, false)
+    Page { lines }
+}
+
+/// The turn that points a gun's sights along `way`, upright.
+pub fn Gun.look_along(g: Gun, way: math.Vec3) -> math.Quat {
+    let own = frame(g.sight().neg(), math.Vec3.Y)
+    frame(way.neg(), math.Vec3.Y).mul(own.conjugate()).normalize_or_identity()
+}
+
+/// From the eye through the pointer.
+fn sight_line(f: bxr.input.Frame) -> bxr.input.Pose {
+    let p = f.views[0].proj
+    let way = v3(f.desktop.cursor.x / p.x_axis.x, f.desktop.cursor.y / p.y_axis.y, -1.0).normalize_or_zero()
+    let rot = frame(f.head.rot.mul_vec3(way).neg(), math.Vec3.Y)
+    bxr.input.Pose { pos: f.head.pos, rot }
+}
+
+/// Turns the pointer into a right hand that holds what it has where a person would.
+pub fn Game.read_page(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, over_panel: bool) {
+    let dt = f.dt
+    let ray = sight_line(f)
+    let select = g.tracker.hands[1].select
+    let eye = f.head
+    let way = ray.forward()
+    let keys = f.desktop.keys
+    let fresh = keys & ~g.page.keys
+    g.page.keys = keys
+    let has = g.hands[1].has == .Gun
+    let k = if has { g.hands[1].gun.to_u64() } else { 0 }
+    g.page.idle = if has { 0.0 } else { g.page.idle + dt }
+
+    // Where the pointer meets the world, a good way off.
+    let far = eye.pos.add(way.scale(std.f32.max(g.targets.far, 5.0)))
+    // The host's own ray starts beside the eye, and has to know how far off to meet the line of sight.
+    let met = if g.panel.open { g.panel.panel.hit(ray.pos, way) ?? 0.0 } else { 0.0 }
+    if met <= 0.0 { met = if way.y < -0.05 { std.f32.min((ray.pos.y - BENCH_TOP) / -way.y, 9.0) } else { 9.0 } }
+    if met > 0.0 { w.point_at(ray.pos.add(way.scale(met)).distance(g.tracker.hands[1].aim.pos)) }
+    let sights = has && (f.desktop.buttons & 2) != 0
+    g.page.up = bxr.anim.damp(g.page.up, if sights { 1.0 } else { 0.0 }, 14.0, dt)
+
+    if !select.held { g.page.let_go = true }
+    let h = HandIn { live: true, finger: true }
+    if has {
+        let long = g.guns[k].arm.long
+        let hip = eye.point(if long { v3(0.15, -0.20, -0.30) } else { v3(0.12, -0.15, -0.47) })
+        let rear = g.guns[k].arm.rear
+        // The line over the sights goes through the point the pointer is on, from the hip as from the eye.
+        let hip_way = far.sub(hip).normalize_or_zero()
+        let rot = g.guns[k].look_along(hip_way)
+        let grip = g.guns[k].arm.grip.pos
+        let at_hip = bxr.input.Pose { pos: hip.sub(rot.mul_vec3(grip)), rot }
+        let up_way = far.sub(eye.pos).normalize_or_zero()
+        let up_rot = g.guns[k].look_along(up_way)
+        let eye_to_rear: f32 = if !long { 0.56 } else { std.f32.max(0.32, g.guns[k].arm.grip.pos.z + 0.31 - rear.z) }
+        let at_eye = bxr.input.Pose { pos: eye.pos.add(up_way.scale(eye_to_rear)).sub(up_rot.mul_vec3(rear)), rot: up_rot }
+        let e = g.page.up * g.page.up * (3.0 - 2.0 * g.page.up)
+        let to = bxr.input.Pose { pos: at_hip.pos.lerp(at_eye.pos, e), rot: at_hip.rot.slerp(at_eye.rot, e) }
+        // Loading is done where one can see it. The stroke between two shots isn't, or it would hide what was hit.
+        let step = g.guns[k].auto.step
+        let near = g.guns[k].auto.on && step != .Work && step != .Fire && step != .Cock
+        g.page.work = bxr.anim.damp(g.page.work, if near { 1.0 } else { 0.0 }, 12.0, dt)
+        let q = g.page.work
+        if q > 0.001 { to = to.compose(bxr.input.Pose { pos: v3(-0.03, 0.03, 0.04).scale(q), rot: math.Quat.from_rotation_y(0.35 * q).mul(math.Quat.from_rotation_x(0.22 * q)).mul(math.Quat.from_rotation_z(-0.25 * q)) }) }
+        if g.page.shown { to = eye.compose(bxr.input.Pose { pos: v3(0.10, -0.02, -0.40), rot: math.Quat.from_rotation_y(1.05).mul(math.Quat.from_rotation_x(0.16)) }) }
+        h.palm = Palm { pos: to.point(grip), rot: to.rot.mul(g.guns[k].arm.grip.rot) }
+        h.grip = true
+        h.trigger = if select.held && !over_panel && g.page.let_go { 1.0 } else { 0.0 }
+        if g.guns[k].auto.on && g.guns[k].works.count(g.guns[k].arm) > 0 && select.down { g.guns[k].auto.on = false }
+
+        if (fresh & bxr.abi.KEY_R) != 0 { g.guns[k].auto = Auto { on: true, fill: true } }
+        let spin = (keys & bxr.abi.KEY_Q) != 0 && !long
+        if spin && g.guns[k].way == .Grip { g.guns[k].way = .Twirl; g.guns[k].feel.round = 0.0; g.guns[k].feel.round_speed = 15.0; g.guns[k].feel.waiting = false }
+        if g.guns[k].way == .Twirl {
+            h.grip = !spin
+            if spin { g.guns[k].feel.round_speed = std.f32.max(g.guns[k].feel.round_speed, 13.0) }
+        }
+        if (fresh & bxr.abi.KEY_E) != 0 && g.guns[k].way == .Grip {
+            // Up in the air, turning over itself, and back into the hand.
+            g.hands[1].has = .Nothing
+            g.drop_gun(k, eye.rot.mul_vec3(v3(0.0, 0.0, -0.25)).add(v3(0.0, 3.1, 0.0)), eye.rot.mul_vec3(math.Vec3.X).scale(10.5))
+            g.page.tossed = k.to_u32()
+            g.noise.play(mut w, g.noise.ear.slip, g.guns[k].pose.pos, 0.3)
+        }
+    } else {
+        h.palm = Palm { pos: eye.point(v3(0.16, -0.24, -0.42)), rot: eye.rot }
+        h.palm.velocity = math.Vec3.ZERO
+    }
+    h.tip = h.palm.pos.add(h.palm.rot.mul_vec3(PINCH_AT))
+    if g.page.tossed != NOBODY {
+        let t = g.page.tossed.to_u64()
+        let at = g.guns[t].pose.pos
+        h.palm.pos = eye.point(v3(0.12, -0.15, -0.47))
+        if g.guns[t].main != NOBODY { g.page.tossed = NOBODY }
+        else if g.guns[t].velocity.y < 0.0 && at.y < eye.pos.y - 0.12 {
+            g.hands[1].now = h
+            g.take_grip(mut w, 1, g.page.tossed)
+            g.page.tossed = NOBODY
+        }
+    }
+    g.hands[1].now = h
+    g.hands[0].now = HandIn {}
+
+    // A click on a gun, a box or the bell. With a gun in the hand only another gun close by counts.
+    if select.down && !over_panel && g.page.tossed == NOBODY {
+        if ray_near(ray, BELL) < 0.07 { g.noise.play(mut w, g.noise.ear.bell, BELL, 0.9); g.tidy(false) }
+        else if g.gun_under(ray) is .Some(n) {
+            if !(has && n == k) && !(has && g.page.up > 0.3) {
+                if has { g.send_home(k); g.hands[1].has = .Nothing }
+                g.take_grip(mut w, 1, n.to_u32())
+                g.hands[1].closed = true
+                g.hands[1].now.trigger = 0.0
+                g.page.let_go = false
+            }
+        }
+    }
+    if (fresh & bxr.abi.KEY_SPACE) != 0 { if g.drill.phase == .Idle || g.drill.phase == .Done { g.begin_course(mut w) } }
+    if f.desktop.wheel != 0.0 { g.targets.goal = std.f32.clamp(g.targets.goal + (if f.desktop.wheel > 0.0 { 2.5 } else { -2.5 }), 5.0, 50.0) }
+}
+
+fn ray_near(ray: bxr.input.Pose, at: math.Vec3) -> f32 {
+    let d = at.sub(ray.pos)
+    let along = d.dot(ray.forward())
+    if along < 0.0 { 9.0 } else { d.sub(ray.forward().scale(along)).length() }
+}
+
+/// The gun a pointer means: the one whose outline it comes nearest to, within reach.
+fn Game.gun_under(g: Game, ray: bxr.input.Pose) -> Option<u64> {
+    let best: Option<u64> = .None
+    let near: f32 = 0.05
+    for k in 0..g.guns.len() {
+        if g.guns[k].main != NOBODY || g.guns[k].fly > 0.0 { continue }
+        let own = g.guns[k].pose.relative(ray)
+        if own.pos.sub(g.guns[k].mid).length() > 6.0 { continue }
+        // March along the ray in the gun's own space.
+        let way = own.forward()
+        let along = std.f32.max(g.guns[k].mid.sub(own.pos).dot(way), 0.0)
+        for s in 0..9u64 {
+            let p = own.pos.add(way.scale(std.f32.max(along + (s.to_f32() - 4.0) * 0.12, 0.0)))
+            let d = off_box(p, g.guns[k].mid, g.guns[k].half)
+            if d < near { near = d; best = .Some(k) }
+        }
+    }
+    best
+}
+
+/// A line or two at the lower edge of the view, about what comes next.
+pub fn Game.write_line(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if !g.flat { if g.page.said != 0 { g.page.said = 0; g.page.lines.show(mut w, false) }; return }
+    let touch = f.device == bxr.abi.DEVICE_PHONE
+    let k = if g.hands[1].has == .Gun { g.hands[1].gun.to_u64() } else { 99 }
+    let now: u32 = if g.page.shown { 5 } else if k == 99 { 1 } else if g.guns[k].auto.on { 3 } else if g.fired < 3 { 2 } else if g.fired < 12 && !touch { 4 } else { 5 }
+    if now != g.page.said {
+        g.page.said = now
+        g.page.lines.show(mut w, now != 5)
+        g.page.lines.set(mut w, match now {
+            1 => if touch { "Tap a gun to take it. Drag to look around" } else { "Click a gun to take it. Drag to look around" }
+            2 => if touch { "Tap where you want to hit" } else { "Click to shoot, right button for the sights" }
+            3 => "Working on it"
+            _ => "R loads, Q twirls, E throws it up, Space starts the course"
+        })
+    }
+    g.page.lines.place(mut w, bxr.input.Pose { pos: f.head.point(v3(0.0, -0.119, -0.24)), rot: f.head.rot })
+}

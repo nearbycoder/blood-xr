@@ -52,7 +52,7 @@ test('every template makes an experience that passes its tests, builds and runs'
     for (let i = 0; i < 72; i++) { x.input[abi.IN_TIME] += 1 / 72; x.frame(); }
     assert.ok(x.out[abi.OUT_DRAWS] > 0, name);
   }
-  assert.ok(!existsSync(join(dir, 'dist/my-game.wasm.fresh')));
+  assert.deepEqual(readdirSync(join(dir, 'dist')).filter((f) => f.endsWith('.fresh')), []);
 
   // The same, through the module's own functions, and with one experience broken.
   const { build, buildAll } = await import(pathToFileURL(join(dir, 'tools/build.mjs')));

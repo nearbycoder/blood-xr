@@ -7,6 +7,8 @@
 <script type="module">
   // A stand-in for an Experience: hand-made meshes, one of every material, and the fields a renderer reads.
   import * as abi from '/host/abi.js';
+  import { squeeze } from '/host/assets/squeeze.js';
+  import { textureSupport } from '/host/assets/ktx2.js';
 
   function sphere() {
     const verts = [], index = [], w = 48, h = 24;
@@ -78,9 +80,37 @@
     return [verts.map((x, i) => (i % 8 === 6 ? x * 2 - 1 + 8 * kind : i % 8 === 7 ? (kind === 3 ? x : x * 2 - 1 + 8 * 5) : x)), index];
   });
 
-  const [SPHERE, CUBE, QUAD, FLOOR, TUBE, SHELL, STREAM] = [0, 1, 2, 3, 4, 5, 6];
-  const TOWN = towns.map((_, i) => STREAM + 1 + i);
-  const meshes = [sphere(), cube(), quad(), floor(), tube(), shell()].map(([v, i]) => [new Float32Array(v), new Uint32Array(i)]);
+  /** The sphere, with the direction in which u runs packed into the last bits of its uvs, for SHADE_FINE. */
+  function fine() {
+    const [verts, index] = sphere();
+    for (let at = 0; at < verts.length; at += 8) {
+      const n = verts.slice(at + 3, at + 6).map((v) => Math.round(v * 511) / 511);
+      const size = Math.hypot(...n);
+      const [x, y, z] = n.map((v) => v / size);
+      const s = z >= 0 ? 1 : -1;
+      const a = -1 / (s + z), b = x * y * a;
+      const round = verts[at + 6] * 2 * Math.PI;
+      const want = [Math.cos(round), 0, -Math.sin(round)];
+      const along = (d) => d[0] * want[0] + d[2] * want[2];
+      const turn = Math.atan2(along([b, 0, -y]), along([1 + s * x * x * a, 0, -s * x])) / (2 * Math.PI);
+      const pack = (v, part) => (Math.min(Math.floor(v * 32767), 32766) + part) / 32768;
+      verts[at + 6] = pack(verts[at + 6], (Math.round((turn + 1) * 256) % 256) / 256 + 1 / 512);
+      // Up the ball is up v, and that is normal x tangent.
+      verts[at + 7] = pack(verts[at + 7], 0.25);
+    }
+    return [verts, index];
+  }
+
+  /** A card that faces +X, or as good as: whether its z counts as below 0 decides how a tangent is unpacked. */
+  function side() {
+    const verts = [[0, 0], [1, 0], [1, 1], [0, 1]].flatMap(([u, v]) =>
+      [0, v - 0.5, 0.5 - u, 1, 0, -0.0004, (Math.min(Math.floor(u * 32767), 32766) + 1 / 512) / 32768, (Math.min(Math.floor(v * 32767), 32766) + 0.25) / 32768]);
+    return [verts, [0, 1, 2, 0, 2, 3]];
+  }
+
+  const [SPHERE, CUBE, QUAD, FLOOR, TUBE, SHELL, STREAM, FINE, SIDE] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  const TOWN = towns.map((_, i) => SIDE + 1 + i);
+  const meshes = [sphere(), cube(), quad(), floor(), tube(), shell(), [[], []], fine(), side()].map(([v, i]) => [new Float32Array(v), new Uint32Array(i)]);
 
   const turned = [0.1, 0.38, 0.04, 0.918];
   const materials = [];
@@ -176,6 +206,18 @@
     const night = { shade: abi.SHADE_TOWN, color: [0.30, 0.30, 0.34, 1], emissive: [2.6, 1.2, 0.4], metallic: 1.5, roughness: 2, params: [0.10, 0.12, 0.18, 0.05] };
     draw(FLOOR, night, [{ at: [0, 0, 0] }]);
     TOWN.forEach((mesh, i) => draw(mesh, night, [{ at: [(i % 3) * 1.5 - 1.5, i < 3 ? 2.2 : 0.9, -3.4], rot: turned, scale: [1.1, 1.1, 1.1], tint: i % 2 ? 0xffffffff : 0xffc0d0ff }]));
+  }
+
+  // Things held close, compressed on this device: mirroring the sky and a room, by day and by lamplight: `?fine`.
+  if (location.search === '?fine') {
+    for (const list of [materials, instances, draws]) list.length = 0;
+    draw(FLOOR, { color: [0.12, 0.13, 0.15, 1], roughness: 0.6 }, [{ at: [0, 0, 0] }]);
+    for (let k = 0; k < 6; k++) {
+      draw(FINE, { shade: abi.SHADE_FINE, texture: abi.TEX_USER + 2, roughness: 0.5 + (k % 3) * 0.5, params: [k < 3 ? 0 : ROOM, k < 3 ? 0 : 1, 0.2, 0.6] },
+        [{ at: [(k % 3) * 1.3 - 1.3, k < 3 ? 2.2 : 0.95, -2.8], rot: k % 3 === 1 ? turned : [0, 0, 0, 1], scale: [1.15, 1.15, 1.15] }]);
+    }
+    draw(FINE, { shade: abi.SHADE_FINE, texture: 50, params: [0, 0, 0.2, 0] }, [{ at: [2.4, 1.6, -3], scale: [0.4, 0.4, 0.4] }]);
+    draw(SIDE, { shade: abi.SHADE_FINE, texture: abi.TEX_USER + 2, params: [0, 0, 0.2, 0.6] }, [{ at: [-2.35, 1.6, -2.9], rot: [0, -0.62, 0, 0.785], scale: [1, 1, 1] }]);
   }
   // Every pattern a model can have, on a ball and a box, then glass and the shadow under one: `?made`. With
   // the moving lamp on them, and on a wet and a plain floor: `?lamp`.
@@ -281,6 +323,25 @@
     return createImageBitmap(canvas);
   }
 
+  /** The three pictures of a fine thing: patches of paint, brass and steel, with round studs in rows. */
+  function finePictures(target) {
+    const size = 512;
+    const [colour, shape, finish] = [0, 0, 0].map(() => new Uint8ClampedArray(size * size * 4).fill(255));
+    for (let y = 0, at = 0; y < size; y++) {
+      for (let x = 0; x < size; x++, at += 4) {
+        const patch = ((x >> 7) + (y >> 7)) % 3;
+        const u = ((x % 32) - 15.5) / 12, v = ((y % 32) - 15.5) / 12;
+        const r = Math.hypot(u, v);
+        const lean = r < 1 && r > 0.4 ? 0.7 : 0;
+        colour.set([[120, 24, 20], [240, 200, 120], [190, 192, 200]][patch].map((c) => c * (0.8 + 0.2 * (y / size))), at);
+        shape.set([128 + (127 * lean * u) / (r || 1), 128 + (127 * lean * v) / (r || 1), 255], at);
+        finish.set([r < 1.3 && r > 1 ? 110 : 255, [140, 60, 90][patch] + (x % 128) / 2, patch ? 255 : 0], at);
+      }
+    }
+    const support = textureSupport(target);
+    return [[colour, 'colour'], [shape, 'shape'], [finish, 'plain']].map(([pixels, kind]) => squeeze(pixels, size, size, kind, support));
+  }
+
   export class Scene {
     constructor() {
       this.input = new Float32Array(abi.IN_WORDS);
@@ -321,7 +382,7 @@
     sync(renderer) {
       if (this.meshRev !== this.out[abi.OUT_MESH_REV]) {
         this.meshRev = this.out[abi.OUT_MESH_REV];
-        meshes.forEach(([v, i], id) => renderer.setMesh(id, v, i));
+        meshes.forEach(([v, i], id) => id !== STREAM && renderer.setMesh(id, v, i));
         if (location.search === '?town') towns.forEach(([v, i], k) => renderer.setMesh(TOWN[k], new Float32Array(v), new Uint32Array(i)));
       }
       // Grows to its full size, so what a streamed mesh had before must not show through.
@@ -348,6 +409,7 @@
     renderer.setTexture?.(abi.TEX_USER, await checker());
     renderer.setTexture?.(abi.TEX_USER + 1, await room());
     renderer.setTexture?.(abi.TEX_FONT, await atlas());
+    if (location.search === '?fine') finePictures(renderer.gl ?? renderer.device).forEach((source, k) => renderer.setTexture(abi.TEX_USER + 2 + k, source));
     x.lens(canvas.width / canvas.height);
     x.sync(renderer);
     await renderer.ready?.();

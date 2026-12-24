@@ -114,6 +114,8 @@ export function readable(text) {
 // The features Blood compiles for. Naming them stops wasm-opt from using any others.
 const FEATURES = ['simd', 'bulk-memory', 'mutable-globals', 'sign-ext', 'nontrapping-float-to-int'].map((f) => `--enable-${f}`);
 
+let builds = 0;
+
 /** Replaces a wasm file by a smaller one that exports the same things, or leaves it alone. */
 async function shrink(file) {
   const small = `${file}.small`;
@@ -144,7 +146,8 @@ async function shrink(file) {
 export async function build(name, { out = join(root, 'dist', `${name}.wasm`), publish = false, edit = false, symbols = false, optimize = publish && !symbols } = {}) {
   const started = performance.now();
   mkdirSync(join(out, '..'), { recursive: true });
-  const fresh = `${out}.fresh`;
+  // Tests build the same world at the same moment, each from a process of its own.
+  const fresh = `${out}.${process.pid}-${++builds}.fresh`;
   const names = symbols ? ['--symbols'] : [];
   // publish.mjs compiles a copy of the source and waits for it, so it gets a process of its own.
   const apart = !publish && folderOf(name).startsWith(`${OWN}/`) ? await (await import('./apart.mjs')).stage(root, name) : null;
@@ -152,6 +155,7 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
     ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...(edit ? ['--edit'] : []), ...names])
     : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh], apart?.cwd).finally(() => apart?.done());
   const ms = () => Math.round(performance.now() - started);
+  if (!ok) rmSync(fresh, { force: true });
   // Under a compiler error, publish.mjs adds where in itself it stopped.
   if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text.split(/\n(?:file|node):/)[0]) };
   const shrunk = optimize && (await shrink(fresh));

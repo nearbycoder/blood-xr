@@ -1,7 +1,7 @@
 // GLSL for the WebGL2 renderer. A program is specialised by a small bit key, so a fragment never
 // branches on what its material is. `programSource(key)` turns a key into source.
 import * as abi from '../abi.js';
-import { BEAM_VERTEX, SURFACE_IN, SURFACE_OUT, isSurface, surfaceSource } from './surfaces.js';
+import { BEAM_VERTEX, SURFACE_IN, SURFACE_OUT, TANGENT_VERTEX, isSurface, surfaceSource } from './surfaces.js';
 import { GORE_FRAGMENT, GORE_VERTEX_MAIN, GORE_VERTEX_OUT } from './gore.js';
 
 /** The low three bits of a key hold `SHADE_*`, or this for the sky, which no material may use. */
@@ -103,6 +103,10 @@ out mediump vec3 v_light;
 ${SURFACE_OUT}
 ${BEAM_VERTEX}
 #endif
+#if SHADE == FINE
+out mediump vec4 v_tangent;
+${TANGENT_VERTEX}
+#endif
 #if SHADE == WET
 out highp vec3 v_skin;
 flat out highp float v_clock;
@@ -196,6 +200,10 @@ void main() {
 #endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
 #endif
+#if SHADE == FINE
+  vec4 along = tangent_of(a_normal.xyz, a_uv);
+  v_tangent = vec4(turn(i_rot, along.xyz * i_scale.xyz), along.w);
+#endif
 #if SHADE == TEXT || SHADE == INLAY
   // Cells run left to right, then down; the quad's uv starts at its bottom left.
   int cell = int(i_scale.w + 0.5);
@@ -277,6 +285,9 @@ ${SKY}
 // distances themselves are level along the middle of a stroke, so a stroke a pixel wide would come out
 // sharp, just under the threshold, and gone.
 float softness(highp vec2 uv) { return clamp((length(dFdx(uv)) + length(dFdy(uv))) * 26.0, 0.004, 0.36); }
+#endif
+#if SHADE == FINE
+in mediump vec4 v_tangent;
 #endif
 /*SURFACE*/
 #ifdef LAMPLIT
@@ -575,6 +586,8 @@ void main() {
 
 #if SHADE == WORN
   c = worn(c, v_light, v_uv, v_local, v_world, n, v);
+#elif SHADE == FINE
+  c = fine(c, n, v_tangent, v) + m_emissive.rgb;
 #elif SHADE == STONE
 #ifdef TEXTURED
   c = stone(c, unfold_light(texture(u_texture, v_uv).rgb), n, v);
@@ -772,6 +785,7 @@ export function normalizeKey(key) {
   if (key & KEY_CUT) key &= ~(KEY_TWO_SIDED | KEY_LAMP);
   if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_WET) key &= ~KEY_LAMP;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
+  if (shade === abi.SHADE_FINE) key |= KEY_TEXTURE;
   if (shade === abi.SHADE_GRID) key = (key & ~(KEY_TEXTURE | KEY_FOG)) | KEY_BLEND;
   if (!(key & KEY_FOG)) key &= ~KEY_DISSOLVE;
   return key;
@@ -786,7 +800,7 @@ export function programSource(key) {
   if (multiview) head.push('#extension GL_OVR_multiview2 : require');
   const made = on(KEY_MADE);
   const defines = [
-    `#define WORN ${abi.SHADE_WORN}`, `#define TOWN ${abi.SHADE_TOWN}`,
+    `#define WORN ${abi.SHADE_WORN}`, `#define TOWN ${abi.SHADE_TOWN}`, `#define FINE ${abi.SHADE_FINE}`,
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`, `#define FAR ${abi.MATF_FAR}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,

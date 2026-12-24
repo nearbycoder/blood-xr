@@ -1,0 +1,299 @@
+/// One gun in the world: its description, its mechanism, its body, and where each part of it is drawn.
+namespace dry_fire
+
+pub const NOBODY: u32 = 0xffff_ffff
+
+/// What bodies are, for who bumps into whom.
+pub const LAYER_FIXED: u32 = 1
+pub const LAYER_THING: u32 = 2
+/// Rounds and cases: they lie on things but push nothing.
+pub const LAYER_SMALL: u32 = 4
+/// What bullets look for.
+pub const LAYER_TARGET: u32 = 8
+
+/// How a gun is held.
+@derive(Copy, Eq, std.Show)
+pub enum Way {
+    /// Nobody has it: it lies, hangs or flies.
+    Loose
+    /// By its grip.
+    Grip
+    /// Anywhere else, by one hand, as it was when it was taken.
+    Any
+    /// Hanging by its guard on a finger.
+    Twirl
+}
+
+@derive(Copy)
+pub struct Bit { pub entity: bxr.Entity, pub role: u64, pub lump: Lump }
+
+pub struct Gun {
+    pub arm: Arm
+    pub works: Works
+    pub body: bxr.phys.BodyId
+    /// Its stand-ins, or the outline it has until its model arrives.
+    pub bits: Vec<Bit>
+    /// The model, if its folder has one, part by part, and all of it as one light mesh for seeing it from afar.
+    pub skin: Vec<Skin>
+    pub fine: Vec<Bit>
+    pub whole: bxr.Entity
+    /// 0 the outline, 1 the light mesh, 2 every part.
+    pub detail: u32 = 0
+    /// Where it was drawn, which is also where it shoots from.
+    pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    pub home: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    pub way: Way = .Loose
+    /// The hand that has it, and one that helps.
+    pub main: u32 = NOBODY
+    pub other: u32 = NOBODY
+    /// For a gun held anywhere: where it is from the hand's side.
+    pub off: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// How it follows the hand.
+    pub feel: Feel = Feel {}
+    /// The magazine in it, by its number among all magazines, and how far out of its well it is, in metres.
+    pub magazine: u32 = NOBODY
+    pub out: f32 = 0.0
+    pub out_speed: f32 = 0.0
+    /// What hands do to it this frame.
+    pub touch: Touch = Touch {}
+    /// Radians by which the barrel looks higher than the sights, and to the side, to meet them at `zero`.
+    pub rise: f32 = 0.0
+    pub aside: f32 = 0.0
+    /// The person's own sight settings, in clicks.
+    pub up_clicks: f32 = 0.0
+    pub side_clicks: f32 = 0.0
+    /// Hot after many shots, 0 to 1: it smokes.
+    pub heat: f32 = 0.0
+    /// It was drawn since it last moved.
+    pub settled: u32 = 0
+    /// How it moved last frame, for what swings inside it.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    pub last: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// How it pulls and turns by its own movement, smoothed.
+    pub fall: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    pub swirl: math.Vec3 = math.Vec3.ZERO
+    pub shots: u32 = 0
+    /// Practised hands that do the work by themselves.
+    pub auto: Auto = Auto {}
+    /// On its way home: seconds left, and from where.
+    pub fly: f32 = 0.0
+    pub from: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// Seconds since anybody had it.
+    pub alone: f32 = 0.0
+    /// Where along the gun the other hand has it, and the part's place less the hand's when it took it.
+    pub support_at: math.Vec3 = math.Vec3.ZERO
+    pub slip: f32 = 0.0
+    /// The lever's hand: how far the wrist is bent from when the gun was taken.
+    pub rod_out: bool = false
+    /// How long it is, for its shadow, and the middle of its shape.
+    pub half: math.Vec3 = math.Vec3.ZERO
+    pub mid: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Where one part is in the gun's own space, given how far it and those that carry it have moved.
+pub fn Gun.part(g: Gun, role: u64) -> bxr.input.Pose {
+    let p: view Part = g.arm.parts[role]
+    let own = moved(g, role)
+    if p.parent == FRAME { return own }
+    moved(g, p.parent).compose(own)
+}
+
+priv fn moved(g: Gun, role: u64) -> bxr.input.Pose {
+    let p: view Part = g.arm.parts[role]
+    let at = if role == CYLINDER { g.works.cylinder(g.arm) } else { g.works.at[role] }
+    match p.mode {
+        .Fixed => bxr.input.Pose.IDENTITY
+        .Slide => still(p.axis.scale(at))
+        .Turn => {
+            let rot = math.Quat.from_axis_angle(p.axis, at)
+            bxr.input.Pose { pos: p.pivot.sub(rot.mul_vec3(p.pivot)), rot }
+        }
+        .Free => {
+            if role != MAGAZINE { return bxr.input.Pose.IDENTITY }
+            still(g.arm.magwell.rot.mul_vec3(math.Vec3.Y).scale(-g.out))
+        }
+    }
+}
+
+/// Where a part is taken hold of, in the gun's own space.
+pub fn Gun.hold_of(g: Gun, role: u64) -> math.Vec3 { g.part(role).point(g.arm.parts[role].hold) }
+
+/// Whether a part is there to be seen and touched now.
+pub fn Gun.there(g: Gun, role: u64) -> bool {
+    if !g.arm.has(role) { return false }
+    if role == MAGAZINE { return if g.arm.feed == .Clip { g.works.loaded } else { g.magazine != NOBODY } }
+    true
+}
+
+/// Puts every piece of it where it belongs.
+pub fn Gun.draw(g: Gun, mut w: bxr.World, ramrod_out: bool) {
+    g.lay(mut w, g.bits, ramrod_out, g.detail == 0)
+    g.lay(mut w, g.fine, ramrod_out, g.detail == 2)
+    if g.skin.len() == 0 { return }
+    if w.shown(g.whole) != (g.detail == 1) { w.set_shown(g.whole, g.detail == 1) }
+    if g.detail == 1 { w.set_pos(g.whole, g.pose.pos); w.set_rot(g.whole, g.pose.rot) }
+}
+
+/// Whether its model has arrived. A gun without one is ready at once.
+pub fn Gun.ready(g: Gun) -> bool { g.skin.len() == 0 || g.detail == 1 || g.detail == 2 }
+
+/// Chooses how finely it is drawn. Says whether that changed. Until its model comes there is nothing to see,
+/// and where that takes too long, an outline made of boxes.
+pub fn Gun.see(mut g: Gun, w: bxr.World, near: bool, late: bool) -> bool {
+    if g.skin.len() == 0 { return false }
+    let want: u32 = if !g.skin[0].ready(w) { if late { 0 } else { 3 } } else if near { 2 } else { 1 }
+    if want == g.detail { return false }
+    g.detail = want
+    true
+}
+
+priv fn Gun.lay(g: Gun, mut w: bxr.World, bits: [Bit], ramrod_out: bool, wanted: bool) {
+    let last = NONE
+    let at = bxr.input.Pose.IDENTITY
+    let shown = true
+    for b in bits {
+        if b.role != last {
+            last = b.role
+            at = g.pose.compose(g.part(b.role))
+            // Magazines are things of their own, in the gun or out of it.
+            shown = wanted && g.there(b.role) && !(b.role == RAMROD && ramrod_out) && (b.role != MAGAZINE || g.arm.feed == .Clip)
+        }
+        if w.shown(b.entity) != shown { w.set_shown(b.entity, shown) }
+        if !shown { continue }
+        w.set_pos(b.entity, at.point(b.lump.at))
+        w.set_rot(b.entity, at.rot.mul(b.lump.rot))
+    }
+}
+
+/// Entities for the stand-in shapes of a part.
+pub fn dress(mut w: bxr.World, l: Look, lumps: [Lump], role: u64, mut out: Vec<Bit>) {
+    for one in lumps {
+        let e = w.spawn(if one.form == .Rod { l.rod } else { l.box }, l.of(one.look), math.Vec3.ZERO)
+        let h = one.half
+        // The rod stands along Y, and descriptions lay it along Z.
+        w.set_scale(e, if one.form == .Rod { v3(h.x * 2.0, h.z * 2.0, h.x * 2.0) } else { h.scale(2.0) })
+        w.set_param(e, one.round)
+        w.set_color(e, look_tint(one.look))
+        let lying = one
+        if one.form == .Rod { lying.rot = one.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)) }
+        out.push(Bit { entity: e, role, lump: lying })
+    }
+}
+
+/// The pieces of a body, sharing its weight by their size.
+pub fn pieces(solid: [Lump], mass: f32) -> Vec<bxr.phys.Piece> {
+    let all: f32 = 0.0
+    for l in solid { all += l.half.x * l.half.y * l.half.z }
+    let out: Vec<bxr.phys.Piece> = []
+    for l in solid {
+        out.push(bxr.phys.Piece {
+            shape: .Box { half: l.half }, pos: l.at, rot: l.rot, mass: mass * l.half.x * l.half.y * l.half.z / all
+        })
+    }
+    out
+}
+
+pub fn Gun.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, move arm: Arm, home: bxr.input.Pose, room: u32) -> Gun {
+    let bits: Vec<Bit> = []
+    for role in 0..ROLES { dress(mut w, l, arm.parts[role].lumps, role, mut bits) }
+    let skin: Vec<Skin> = []
+    let fine: Vec<Bit> = []
+    let whole = bxr.Entity { slot: 0, gen: 0 }
+    if arm.parts[FRAME].mesh.len() != 0 {
+        let s = Skin.new(mut w, arm, room)
+        s.dress(mut w, mut fine)
+        for b in fine { w.set_shown(b.entity, false) }
+        whole = w.spawn(s.whole, s.material, home.pos)
+        w.set_shown(whole, false)
+        skin.push(s)
+        if bits.len() == 0 { dress(mut w, l, arm.solid, FRAME, mut bits) }
+    }
+    let body = p.add_pieces(bxr.phys.Body {
+        shape: .Nothing, pos: home.pos, rot: home.rot, friction: 0.55, restitution: 0.08, angular_damping: 0.35
+        layer: LAYER_THING, hits: LAYER_FIXED | LAYER_THING
+    }, pieces(arm.solid, arm.mass))
+    let works = Works.new()
+    works.hand_over(arm)
+    let lo = math.Vec3.splat(9.0)
+    let hi = math.Vec3.splat(-9.0)
+    for l in arm.solid {
+        // Turned pieces are taken a little too large, which nobody sees.
+        let e = v3(l.half.x, std.f32.min(l.half.y, l.half.y + l.half.z * 0.2), l.half.z)
+        lo = lo.min(l.at.sub(e))
+        hi = hi.max(l.at.add(e))
+    }
+    let half = hi.sub(lo).scale(0.5)
+    let mid = hi.add(lo).scale(0.5)
+    let g = Gun { arm, works, body, bits, skin, fine, whole, pose: home, home, last: home, half, mid }
+    g.zero_in()
+    g
+}
+
+// ── Sights ─────────────────────────────────────────────────────────────────────────────────────
+
+pub const CLICK: f32 = 0.0005
+
+/// Where its sights look, in its own space: from the notch over the post.
+pub fn Gun.sight(g: Gun) -> math.Vec3 { g.arm.front.sub(g.arm.rear).normalize_or_zero() }
+
+/// Raises the barrel in its frame until a bullet crosses the line over the sights at `zero` metres.
+pub fn Gun.zero_in(mut g: Gun) {
+    let s = g.sight()
+    let away = g.arm.zero + g.arm.rear.z - g.arm.muzzle.z
+    let want = g.arm.rear.add(s.scale(g.arm.zero))
+    let rise: f32 = 0.0
+    for _ in 0..6u64 {
+        let (drop, _) = fall_at(g.arm.round, rise, away)
+        rise += (want.y - g.arm.muzzle.y - drop) / away
+    }
+    g.rise = rise
+}
+
+/// Which way a barrel sends its bullet, in the gun's own space.
+pub fn Gun.bore(g: Gun) -> math.Vec3 {
+    let up = g.rise + g.up_clicks * CLICK
+    let right = g.aside + g.side_clicks * CLICK
+    v3(std.f32.sin(right), std.f32.sin(up), -std.f32.cos(up) * std.f32.cos(right))
+}
+
+/// How high a bullet is after so many metres, and how long it took, when the gun is level.
+pub fn fall_at(r: Round, rise: f32, away: f32) -> (f32, f32) {
+    let v = r.speed
+    let y: f32 = 0.0
+    let x: f32 = 0.0
+    let vy = v * std.f32.sin(rise)
+    let vx = v * std.f32.cos(rise)
+    let t: f32 = 0.0
+    let h: f32 = 0.0005
+    while x < away && t < 2.0 {
+        let k = 1.0 - r.drag * std.f32.sqrt(vx * vx + vy * vy) * h
+        vx *= k
+        vy = vy * k - 9.81 * h
+        let part = std.f32.min((away - x) / (vx * h), 1.0)
+        x += vx * h * part
+        y += vy * h * part
+        t += h * part
+        if part < 1.0 { break }
+    }
+    (y, t)
+}
+
+// Each of these changes the state by the description of the same gun, which only a method of its own may do.
+
+pub fn Gun.fill(mut g: Gun) { g.works.hand_over(g.arm) }
+
+pub fn Gun.push_in(mut g: Gun, place: u64) -> bool { g.works.push_in(g.arm, place) }
+
+pub fn Gun.seat(mut g: Gun, rounds: u32) { g.works.seat(g.arm, rounds) }
+
+pub fn Gun.run(mut g: Gun, t: Touch, dt: f32) { g.works.step(g.arm, t, dt) }
+
+pub fn Gun.follow(mut g: Gun, want: bxr.input.Pose, two: bool, dt: f32) { g.pose = g.feel.step(g.arm, want, two, dt) }
+
+pub fn Gun.kick(mut g: Gun, two: bool, luck: math.Vec2, strength: f32) { g.feel.shoot(g.arm, two, luck, strength) }
+
+pub fn Gun.swing(mut g: Gun, hand: Palm, pull: math.Vec3, flick: f32, dt: f32) -> bool { g.feel.swing(g.arm, hand, pull, flick, dt) }
+
+/// The helper's own hand on it, for easy hands and for a page.
+pub fn Gun.help(mut g: Gun, place: u64, dt: f32) -> bool { g.auto.work(g.arm, mut g.works, mut g.touch, place, dt) }

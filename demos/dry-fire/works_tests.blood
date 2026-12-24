@@ -1,0 +1,529 @@
+/// Every gun, in the right order and the wrong one. The guns are the real descriptions, so a change to one of
+/// them that breaks its mechanism shows here.
+namespace dry_fire
+
+fn numbered(i: u64) -> Arm {
+    let rounds = std.json.Value.parse(ROUNDS) catch { std.json.Bad { .. } => std.json.Value.Null }
+    Arm.read(gun_source(i), rounds)
+}
+
+fn gun(id: str) -> Arm {
+    for i in 0..GUNS {
+        let a = numbered(i)
+        if a.id == id { return a }
+    }
+    assert false
+    Arm {}
+}
+
+struct Told { shots: u32 = 0, clicks: u32 = 0, live_out: u32 = 0, spent_out: u32 = 0, drops: u32 = 0, flashes: u32 = 0, fed: u32 = 0 }
+
+/// Runs some frames of a headset at 72 a second and counts what happened.
+fn run(mut w: Works, a: Arm, t: Touch, frames: u64) -> Told {
+    let told = Told {}
+    let touch = t
+    for i in 0..frames {
+        w.step(a, touch, 1.0 / 72.0)
+        // Buttons are pressed for one frame.
+        touch.release = false
+        touch.stop = false
+        touch.thumb = false
+        touch.safety = false
+        for e in w.news {
+            if e.what == .Shot { told.shots += 1 }
+            if e.what == .Click { told.clicks += 1 }
+            if e.what == .Drop { told.drops += 1 }
+            if e.what == .Flash { told.flashes += 1 }
+            if e.what == .Feed { told.fed += 1 }
+            if e.what == .Eject { if e.n % 16 == 1 { told.live_out += 1 } else { told.spent_out += 1 } }
+        }
+    }
+    told
+}
+
+fn pull(mut w: Works, a: Arm) -> Told {
+    let one = run(mut w, a, Touch { trigger: 1.0 }, 12)
+    let two = run(mut w, a, Touch {}, 14)
+    Told { shots: one.shots + two.shots, clicks: one.clicks + two.clicks, live_out: one.live_out + two.live_out, spent_out: one.spent_out + two.spent_out
+        drops: one.drops + two.drops, flashes: one.flashes + two.flashes, fed: one.fed + two.fed }
+}
+
+/// A hand takes a part somewhere, in shares of its travel, and holds it there.
+fn take(mut w: Works, a: Arm, role: u64, share: f32) -> Told {
+    let t = Touch {}
+    t.held[role] = true
+    t.to[role] = a.to(role) * share
+    run(mut w, a, t, 24)
+}
+
+fn rack(mut w: Works, a: Arm) -> Told {
+    let role: u64 = if a.has(WORK) { WORK } else if a.has(CHARGING) { CHARGING } else { BOLT }
+    let one = take(mut w, a, role, 1.0)
+    let two = if a.has(WORK) { take(mut w, a, role, 0.0) } else { run(mut w, a, Touch {}, 24) }
+    Told { live_out: one.live_out + two.live_out, spent_out: one.spent_out + two.spent_out, fed: one.fed + two.fed, shots: one.shots + two.shots }
+}
+
+test "every gun is described" {
+    let rounds = std.json.Value.parse(ROUNDS) catch { std.json.Bad { .. } => std.json.Value.Null }
+    for i in 0..GUNS {
+        let a = Arm.read(gun_source(i), rounds)
+        assert a.id.len() > 2
+        assert a.name.len() > 2
+        assert a.has(TRIGGER)
+        assert a.mass > 0.4 && a.mass < 6.0
+        assert a.round.speed > 200.0
+        assert !a.solid.is_empty()
+        assert a.muzzle.z < -0.1
+        // Both sights stand over the bore, at one height or nearly.
+        assert a.front.y > 0.01 && (a.front.y - a.rear.y).abs() < 0.004
+        assert a.front.z < a.rear.z
+    }
+}
+
+test "a pistol fires once a pull, throws the case and takes the next round" {
+    let a = gun("pistol")
+    let w = Works.new()
+    w.seat(a, 3)
+    // Nothing in the chamber yet, and nothing cocked.
+    assert pull(mut w, a).shots == 0
+    assert rack(mut w, a).fed == 1
+    assert w.chamber[0] == LIVE && w.cocked && w.rounds == 2
+    let told = pull(mut w, a)
+    assert told.shots == 1 && told.spent_out == 1 && told.fed == 1
+    assert w.rounds == 1 && w.chamber[0] == LIVE
+    // Held down, it doesn't fire again.
+    assert run(mut w, a, Touch { trigger: 1.0 }, 90).shots == 1
+    assert w.rounds == 0
+}
+
+test "the last shot leaves the slide back, and the stop lets it go" {
+    for id in ["pistol", "classic", "carbine"] {
+        let a = gun(id)
+        let w = Works.new()
+        w.seat(a, 1)
+        rack(mut w, a)
+        assert pull(mut w, a).shots == 1
+        assert w.caught
+        assert w.at[BOLT] > a.to(BOLT) * 0.8
+        assert pull(mut w, a).shots == 0
+        // A fresh magazine, and the stop pressed.
+        w.unseat()
+        run(mut w, a, Touch {}, 10)
+        assert w.caught
+        w.seat(a, 5)
+        assert run(mut w, a, Touch { stop: true }, 24).fed == 1
+        assert w.at[BOLT] == 0.0 && w.chamber[0] == LIVE && w.rounds == 4
+        assert pull(mut w, a).shots == 1
+    }
+}
+
+test "racking a loaded pistol throws a good round on the floor" {
+    let a = gun("pistol")
+    let w = Works.new()
+    w.fill(a)
+    rack(mut w, a)
+    let told = rack(mut w, a)
+    assert told.live_out == 1 && told.spent_out == 0
+    assert w.rounds == a.holds - 2
+}
+
+test "a press check shows the round and keeps it" {
+    let a = gun("pistol")
+    let w = Works.new()
+    w.fill(a)
+    rack(mut w, a)
+    let left = w.rounds
+    let told = take(mut w, a, BOLT, 0.35)
+    assert told.live_out == 0
+    assert w.face == LIVE
+    run(mut w, a, Touch {}, 24)
+    assert w.chamber[0] == LIVE && w.rounds == left
+    assert pull(mut w, a).shots == 1
+}
+
+test "without a magazine the round in the chamber still fires" {
+    let a = gun("pistol")
+    let w = Works.new()
+    w.fill(a)
+    rack(mut w, a)
+    assert w.unseat() == a.holds - 1
+    assert pull(mut w, a).shots == 1
+    assert !w.caught && w.at[BOLT] == 0.0
+    let told = pull(mut w, a)
+    assert told.shots == 0 && told.clicks == 1
+}
+
+test "the safety keeps the trigger from doing anything" {
+    for id in ["classic", "carbine", "battle", "pump", "bolt", "double"] {
+        let a = gun(id)
+        let w = Works.new()
+        w.fill(a)
+        w.chamber[0] = LIVE
+        w.cocked = true
+        run(mut w, a, Touch { safety: true }, 4)
+        assert w.safe
+        assert pull(mut w, a).shots == 0
+        run(mut w, a, Touch { safety: true }, 4)
+        assert pull(mut w, a).shots == 1
+    }
+}
+
+test "a classic's hammer is let down gently, and thumbed back" {
+    let a = gun("classic")
+    let w = Works.new()
+    w.fill(a)
+    rack(mut w, a)
+    assert w.at[HAMMER] > a.to(HAMMER) * 0.95
+    assert run(mut w, a, Touch { thumb: true }, 30).shots == 0
+    assert !w.cocked && w.at[HAMMER] < 0.05
+    // Single action: the trigger alone doesn't cock it.
+    assert pull(mut w, a).shots == 0
+    run(mut w, a, Touch { thumb: true }, 12)
+    assert w.cocked
+    assert pull(mut w, a).shots == 1
+}
+
+test "a revolver fires six by the trigger alone, then clicks" {
+    let a = gun("revolver")
+    let w = Works.new()
+    w.fill(a)
+    for i in 0..6 { assert pull(mut w, a).shots == 1 }
+    let told = pull(mut w, a)
+    assert told.shots == 0 && told.clicks == 1
+    assert w.count(a) == 0
+}
+
+test "a revolver fires six by the thumb" {
+    let a = gun("revolver")
+    let w = Works.new()
+    w.fill(a)
+    for i in 0..6 {
+        run(mut w, a, Touch { thumb: true }, 12)
+        assert w.cocked
+        assert run(mut w, a, Touch { trigger: 0.45 }, 12).shots == 1
+        run(mut w, a, Touch {}, 12)
+    }
+}
+
+test "a revolver opens, drops its cases by the rod and takes six again" {
+    let a = gun("revolver")
+    let w = Works.new()
+    w.fill(a)
+    for i in 0..6 { pull(mut w, a) }
+    run(mut w, a, Touch { release: true }, 60)
+    assert w.chambers_open(a)
+    assert w.at[CRANE] > a.to(CRANE) * 0.6
+    // Open, it doesn't fire.
+    assert pull(mut w, a).shots == 0
+    assert take(mut w, a, EJECTOR, 1.0).spent_out == 6
+    run(mut w, a, Touch {}, 12)
+    for i in 0..6u64 { assert w.push_in(a, i) }
+    assert !w.push_in(a, 2)
+    take(mut w, a, CRANE, 0.0)
+    assert !w.free && w.at[CRANE] == 0.0
+    for i in 0..6 { assert pull(mut w, a).shots == 1 }
+}
+
+test "a round left out of a cylinder clicks when its turn comes" {
+    let a = gun("revolver")
+    let w = Works.new()
+    w.fill(a)
+    w.chamber[3] = EMPTY
+    let shots: u32 = 0
+    let clicks: u32 = 0
+    for i in 0..6 {
+        let told = pull(mut w, a)
+        shots += told.shots
+        clicks += told.clicks
+    }
+    assert shots == 5 && clicks == 1
+}
+
+test "a flick shuts the crane, and live rounds fall out muzzle up" {
+    let a = gun("revolver")
+    let w = Works.new()
+    w.fill(a)
+    run(mut w, a, Touch { release: true }, 60)
+    assert w.chambers_open(a)
+    let told = run(mut w, a, Touch { fall: math.Vec3.new(0.0, 0.0, 9.81) }, 10)
+    assert told.live_out == 6
+    let flick = Touch { swirl: a.parts[CRANE].axis.scale(700.0) }
+    run(mut w, a, flick, 9)
+    run(mut w, a, Touch {}, 4)
+    assert !w.free
+}
+
+test "a frontier revolver needs its hammer thumbed every time" {
+    let a = gun("frontier")
+    let w = Works.new()
+    w.fill(a)
+    assert pull(mut w, a).shots == 0
+    for i in 0..6 {
+        run(mut w, a, Touch { thumb: true }, 12)
+        assert w.cocked
+        assert pull(mut w, a).shots == 1
+    }
+    run(mut w, a, Touch { thumb: true }, 12)
+    assert pull(mut w, a).clicks == 1
+    // Through the gate, one after another.
+    run(mut w, a, Touch { release: true }, 20)
+    assert w.chambers_open(a)
+    for i in 0..6 {
+        assert take(mut w, a, EJECTOR, 1.0).spent_out == 1
+        run(mut w, a, Touch {}, 12)
+        assert w.push_in(a, w.standing(a, 1))
+        run(mut w, a, Touch { stop: true }, 6)
+    }
+    assert w.count(a) == 6
+    run(mut w, a, Touch { release: true }, 20)
+    assert !w.chambers_open(a)
+    run(mut w, a, Touch { thumb: true }, 12)
+    assert pull(mut w, a).shots == 1
+}
+
+test "a pump gun is worked for every shot, and stays shut until it fired" {
+    let a = gun("pump")
+    let w = Works.new()
+    w.fill(a)
+    assert pull(mut w, a).shots == 0
+    rack(mut w, a)
+    assert w.chamber[0] == LIVE && w.rounds == 4
+    // Locked: the hand pulls and nothing moves.
+    take(mut w, a, WORK, 1.0)
+    assert w.at[WORK] < a.to(WORK) * 0.05
+    run(mut w, a, Touch {}, 4)
+    assert pull(mut w, a).shots == 1
+    assert w.chamber[0] == SPENT
+    // Not worked, it doesn't fire again.
+    assert pull(mut w, a).shots == 0
+    let told = rack(mut w, a)
+    assert told.spent_out == 1 && told.fed == 1
+    // The button unlocks it, and a good shell falls out.
+    run(mut w, a, Touch { stop: true }, 4)
+    assert rack(mut w, a).live_out == 1
+}
+
+test "a pump worked too short leaves the chamber empty" {
+    let a = gun("pump")
+    let w = Works.new()
+    w.fill(a)
+    rack(mut w, a)
+    pull(mut w, a)
+    let told = take(mut w, a, WORK, 0.8)
+    assert told.spent_out == 1
+    assert take(mut w, a, WORK, 0.0).fed == 0
+    let after = pull(mut w, a)
+    assert after.shots == 0 && after.clicks == 1
+}
+
+test "shells go into the tube one at a time, and one into the open breech" {
+    let a = gun("pump")
+    let w = Works.new()
+    take(mut w, a, WORK, 1.0)
+    assert w.push_in(a, 0)
+    assert !w.push_in(a, 0)
+    take(mut w, a, WORK, 0.0)
+    assert w.chamber[0] == LIVE && w.cocked
+    for i in 0..5 { assert w.push_in(a, 0) }
+    assert !w.push_in(a, 0)
+    assert w.count(a) == 6
+}
+
+test "a double fires right, then left, and throws only what was fired" {
+    let a = gun("double")
+    let w = Works.new()
+    w.fill(a)
+    assert pull(mut w, a).shots == 1
+    assert w.chamber[0] == SPENT && w.chamber[1] == LIVE
+    let told = run(mut w, a, Touch { release: true }, 90)
+    assert w.at[BARREL] > a.to(BARREL) * 0.8
+    assert told.spent_out == 1 && told.live_out == 0
+    assert w.push_in(a, 0)
+    assert !w.push_in(a, 1)
+    assert pull(mut w, a).shots == 0
+    take(mut w, a, BARREL, 0.0)
+    assert !w.free
+    assert pull(mut w, a).shots == 1
+    assert pull(mut w, a).shots == 1
+    assert pull(mut w, a).shots == 0
+}
+
+test "a lever rifle cocks and feeds in one stroke" {
+    let a = gun("lever")
+    let w = Works.new()
+    w.fill(a)
+    rack(mut w, a)
+    assert w.cocked && w.chamber[0] == LIVE
+    assert pull(mut w, a).shots == 1
+    let told = rack(mut w, a)
+    assert told.spent_out == 1 && told.fed == 1
+    assert pull(mut w, a).shots == 1
+}
+
+test "a bolt goes up, back, forward and down" {
+    let a = gun("bolt")
+    let w = Works.new()
+    // It doesn't come back until it is turned.
+    take(mut w, a, BOLT, 1.0)
+    assert w.at[BOLT] == 0.0
+    take(mut w, a, HANDLE, 1.0)
+    assert w.cocked
+    take(mut w, a, BOLT, 1.0)
+    assert w.breech_open(a)
+    for i in 0..5 { assert w.push_in(a, 0) }
+    assert !w.push_in(a, 0)
+    assert take(mut w, a, BOLT, 0.0).fed == 1
+    // Not turned down, it doesn't fire.
+    assert pull(mut w, a).shots == 0
+    take(mut w, a, HANDLE, 0.0)
+    assert pull(mut w, a).shots == 1
+    take(mut w, a, HANDLE, 1.0)
+    assert take(mut w, a, BOLT, 1.0).spent_out == 1
+}
+
+test "a battle rifle's clip rings out with the last case and the bolt stays back" {
+    let a = gun("battle")
+    let w = Works.new()
+    take(mut w, a, CHARGING, 1.0)
+    run(mut w, a, Touch {}, 20)
+    assert w.caught
+    assert w.takes_magazine(a)
+    w.seat(a, 8)
+    run(mut w, a, Touch {}, 20)
+    assert w.chamber[0] == LIVE && w.rounds == 7
+    assert !w.takes_magazine(a)
+    for i in 0..7 { assert pull(mut w, a).drops == 0 }
+    let told = pull(mut w, a)
+    assert told.shots == 1 && told.drops == 1
+    assert w.caught && !w.loaded
+}
+
+test "a submachine gun fires as long as it is asked, from an open bolt" {
+    let a = gun("smg")
+    let w = Works.new()
+    w.fill(a)
+    assert pull(mut w, a).shots == 0
+    take(mut w, a, CHARGING, 1.0)
+    run(mut w, a, Touch {}, 20)
+    assert w.cocked && w.at[BOLT] > a.to(BOLT) * 0.8
+    let told = run(mut w, a, Touch { trigger: 1.0 }, 72)
+    // Between 400 and 800 a minute.
+    assert told.shots >= 6 && told.shots <= 14
+    run(mut w, a, Touch {}, 30)
+    assert w.cocked && w.at[BOLT] > a.to(BOLT) * 0.8
+}
+
+test "a flintlock wants powder, ball, priming and a shut pan" {
+    let a = gun("flintlock")
+    let w = Works.new()
+    w.powder = 1.0
+    w.ball = 1.0
+    run(mut w, a, Touch { thumb: true }, 12)
+    // Not primed: sparks, no flash.
+    assert pull(mut w, a).flashes == 0
+    w.primed = true
+    run(mut w, a, Touch { thumb: true }, 12)
+    // The pan stands open after the first strike, so the flint has nothing to hit.
+    assert pull(mut w, a).flashes == 0
+    run(mut w, a, Touch { release: true }, 20)
+    run(mut w, a, Touch { thumb: true }, 12)
+    let told = pull(mut w, a)
+    assert told.flashes == 1 && told.shots == 1
+    // A flash in the pan.
+    w.primed = true
+    run(mut w, a, Touch { release: true }, 20)
+    run(mut w, a, Touch { thumb: true }, 12)
+    let again = pull(mut w, a)
+    assert again.flashes == 1 && again.shots == 0
+}
+
+test "nothing breaks whatever hands do" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let rounds = std.json.Value.parse(ROUNDS) catch { std.json.Bad { .. } => std.json.Value.Null }
+    for g in 0..GUNS {
+        let a = Arm.read(gun_source(g), rounds)
+        let w = Works.new()
+        w.fill(a)
+        let t = Touch {}
+        for i in 0..400 {
+            if r.next() % 6 == 0 {
+                t = Touch { trigger: (r.next() % 100).to_f32() * 0.01 }
+                let role = 1 + r.next() % 21
+                if a.has(role) { t.held[role] = true; t.to[role] = a.to(role) * ((r.next() % 140).to_f32() * 0.01 - 0.2) }
+                t.release = r.next() % 5 == 0
+                t.stop = r.next() % 5 == 0
+                t.thumb = r.next() % 5 == 0
+                t.safety = r.next() % 9 == 0
+                t.swirl = math.Vec3.new((r.next() % 400).to_f32() - 200.0, 0.0, (r.next() % 400).to_f32() - 200.0)
+                t.fall = math.Vec3.new(0.0, (r.next() % 20).to_f32() - 10.0, (r.next() % 20).to_f32() - 10.0)
+                let _ = w.push_in(a, (r.next() % a.chambers.to_u64()))
+                if w.loaded && r.next() % 4 == 0 { w.unseat() } else if w.takes_magazine(a) { w.seat(a, a.holds) }
+            }
+            w.step(a, t, if i % 50 == 0 { 0.05 } else { 0.0139 })
+            for role in 0..ROLES {
+                assert w.at[role] == w.at[role]
+                if a.has(role) { assert w.at[role].abs() <= a.to(role).abs() * 1.1 + 0.001 }
+            }
+            assert w.rounds <= a.holds
+        }
+    }
+}
+
+/// Somebody practised, with a pocket full of magazines. Returns how long it took.
+fn practised(a: Arm, mut w: Works, fill: bool) -> f32 {
+    let q = Auto { on: true, fill }
+    let t: f32 = 0.0
+    let h: f32 = 1.0 / 72.0
+    while q.on && t < 20.0 {
+        let hands = Touch {}
+        let place: u64 = 0
+        if a.feed == .Cylinder && a.has(GATE) { place = w.standing(a, 1) } else {
+            for i in 0..a.chambers.to_u64() { if w.chamber[i] == EMPTY { place = i; break } }
+        }
+        let _ = q.work(a, mut w, mut hands, place, h)
+        w.step(a, hands, h)
+        if hands.release && w.loaded && a.feed == .Box { let _ = w.unseat() }
+        if q.step == .PutIn && q.t > 0.2 && w.takes_magazine(a) { w.seat(a, a.holds) }
+        t += h
+    }
+    t
+}
+
+test "easy hands bring every gun from empty to ready, and it fires" {
+    for i in 0..GUNS {
+        let a = numbered(i)
+        let w = Works.new()
+        let t = practised(a, mut w, false)
+        dbg("${a.id} ready after $t, step ${next_step(a, w, false) == .Fire}")
+        assert t < 8.0
+        assert w.ready(a)
+        let shots: u32 = 0
+        for k in 0..40u64 { shots += run(mut w, a, Touch { trigger: if k > 4 { 1.0 } else { 0.0 } }, 1).shots }
+        assert shots >= 1
+    }
+}
+
+test "easy hands fill every gun that was shot empty" {
+    for i in 0..GUNS {
+        let a = numbered(i)
+        let w = Works.new()
+        let _ = practised(a, mut w, true)
+        for k in 0..1400u64 { let _ = run(mut w, a, Touch { trigger: if k % 12 < 6 { 1.0 } else { 0.0 } }, 1) }
+        let t = practised(a, mut w, true)
+        dbg("${a.id} full after $t with ${w.count(a)}")
+        assert t < 14.0
+        assert w.ready(a)
+        assert w.count(a) >= (if a.feed == .Clip { 1 } else { a.holds })
+    }
+}
+
+test "a gun that is handed over fires at the first pull" {
+    for i in 0..GUNS {
+        let a = numbered(i)
+        let w = Works.new()
+        w.hand_over(a)
+        w.step(a, Touch {}, 1.0 / 72.0)
+        if a.action == .Flint || (a.action == .Revolver && !a.double_action) { continue }
+        assert w.ready(a)
+    }
+}

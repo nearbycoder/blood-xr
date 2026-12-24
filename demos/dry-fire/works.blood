@@ -1,0 +1,789 @@
+/// What happens inside a gun. It knows where every part is, what is in every chamber and what is cocked,
+/// and moves on in steps shorter than a millisecond, because a slide goes back and forth in forty of them.
+///
+/// Hands say where they hold a part and how far the trigger is pulled. What comes of that is up to the
+/// springs, stops and notches here: nothing asks for "reload". `works_tests.blood` is the list of what must
+/// come out, right and wrong orders alike.
+namespace dry_fire
+
+pub const EMPTY: u8 = 0
+pub const LIVE: u8 = 1
+pub const SPENT: u8 = 2
+/// Powder and ball, of a gun that has no cartridges.
+pub const CHARGED: u8 = 3
+
+/// Something that can be heard, felt or seen outside.
+@derive(Copy, Eq)
+pub enum What {
+    /// A chamber fired. `n` is which.
+    Shot
+    /// A hammer or striker fell on nothing.
+    Click
+    /// A part met its stop, as hard as `hard` says in metres or radians per second.
+    Stop
+    /// A part left its place, or came past a notch.
+    Notch
+    /// A case or a round leaves. `n` is `LIVE` or `SPENT`, `hard` how fast it is thrown.
+    Eject
+    /// A round went from its magazine into the breech.
+    Feed
+    /// The trigger is ready again.
+    Reset
+    /// The magazine or clip was let go.
+    Drop
+    /// Powder in the pan went off. The charge follows, if there is one.
+    Flash
+}
+
+@derive(Copy)
+pub struct Event { pub what: What, pub role: u64 = 0, pub hard: f32 = 0.0, pub n: u32 = 0 }
+
+/// What hands and the world do to a gun during one frame.
+@derive(Copy)
+pub struct Touch {
+    /// Parts a hand moves, and where to, in the part's own metres or radians.
+    pub held: [bool; 23] = [false; 23]
+    pub to: [f32; 23] = [0.0; 23]
+    /// 0 off, 1 all the way.
+    pub trigger: f32 = 0.0
+    /// The gun's own thumb: the release and the slide stop, pressed for this frame.
+    pub release: bool = false
+    pub stop: bool = false
+    /// Thumbs the hammer back, or lets it down if it is back.
+    pub thumb: bool = false
+    pub safety: bool = false
+    /// Which way things fall and how strongly, in the gun's space: gravity less the gun's own acceleration.
+    pub fall: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// How quickly the gun's turning changes, about each of its axes, in radians per second squared.
+    pub swirl: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct Works {
+    /// Where every part is, by role, and how fast it goes.
+    pub at: [f32; 23] = [0.0; 23]
+    pub vel: [f32; 23] = [0.0; 23]
+    /// What each chamber holds. A cylinder's first chamber is behind the barrel when it is shut.
+    pub chamber: [u8; 8] = [0; 8]
+    /// What the bolt's face carries on its way.
+    pub face: u8 = 0
+    /// Rounds in the magazine, tube, clip or box in the gun.
+    pub rounds: u32 = 0
+    /// A magazine or clip is in and caught.
+    pub loaded: bool = false
+    pub cocked: bool = false
+    /// Of a second barrel.
+    pub cocked_2: bool = false
+    /// The bolt is held open.
+    pub caught: bool = false
+    pub safe: bool = false
+    /// The trigger has broken and hasn't come back yet.
+    pub broke: bool = false
+    /// Which chamber stands behind the barrel, and how far on the way to the next, 0 to 1.
+    pub turn: u32 = 0
+    pub on_way: f32 = 0.0
+    /// The bolt went far enough back to take the next round.
+    priv reached: bool = false
+    /// The hammer is on its way down.
+    priv falling: bool = false
+    /// The crane or the barrels are free to move.
+    pub free: bool = false
+    /// A muzzle loader: powder 0 to 1, and how far down the ball is, 0 for none and 1 for seated.
+    pub powder: f32 = 0.0
+    pub ball: f32 = 0.0
+    pub primed: bool = false
+    /// Seconds until the charge follows the flash.
+    priv fuse: f32 = 0.0
+    /// The trigger as the shooter's finger has it, for one frame longer.
+    priv pull: f32 = 0.0
+    /// Seconds since the last shot.
+    pub since: f32 = 9.0
+    /// What happened during the last `step`.
+    pub news: Vec<Event> = []
+}
+
+pub fn Works.new() -> Works {
+    let w = Works {}
+    w.news.reserve(64)
+    w
+}
+
+const TICK: f32 = 0.0006
+
+/// A spring between two stops, with a hand that may have hold of it.
+priv fn Works.glide(mut w: Works, a: Arm, role: u64, t: Touch, pull: f32, slow: f32, dt: f32, low: f32, high: f32, bounce: f32) {
+    if !a.has(role) { return }
+    let was = w.at[role]
+    if t.held[role] {
+        let goal = std.f32.clamp(t.to[role], low, high)
+        // Fast enough to seem direct, slow enough that the notches on the way are not skipped.
+        let v = std.f32.clamp((goal - was) / (dt * 6.0), -most(a, role), most(a, role))
+        let next = was + v * dt
+        // It only ever comes closer, and a latch needs it to arrive.
+        if (goal - next).abs() < (high - low) * 0.004 { next = goal }
+        w.vel[role] = v
+        met(mut w, a, role, was, next, low, high)
+        w.at[role] = std.f32.clamp(next, low, high)
+        return
+    }
+    let v = w.vel[role] + pull * dt
+    v -= v * std.f32.min(slow * dt, 1.0)
+    let next = was + v * dt
+    if next <= low {
+        met(mut w, a, role, was, next, low, high)
+        next = low
+        v = if v < 0.0 { -v * bounce } else { v }
+        if v < 0.02 { v = 0.0 }
+    } else if next >= high {
+        met(mut w, a, role, was, next, low, high)
+        next = high
+        v = if v > 0.0 { -v * bounce } else { v }
+        if v > -0.02 { v = 0.0 }
+    }
+    w.at[role] = next
+    w.vel[role] = v
+}
+
+/// The fastest a hand moves a part, in its own units.
+@inline
+priv fn most(a: Arm, role: u64) -> f32 { if a.parts[role].mode == .Turn { 30.0 } else { 3.5 } }
+
+@inline
+priv fn met(mut w: Works, a: Arm, role: u64, was: f32, next: f32, low: f32, high: f32) {
+    let there = 0.0002 * (if a.parts[role].mode == .Turn { 20.0 } else { 1.0 })
+    let hit = (next <= low && was > low + there * 0.0 && was != low) || (next >= high && was < high)
+    if hit { w.say(.Stop, role, w.vel[role].abs(), if next >= high { 1 } else { 0 }) }
+}
+
+fn Works.say(mut w: Works, what: What, role: u64, hard: f32, n: u32) {
+    if w.news.len() < 64 { w.news.push(Event { what, role, hard, n }) }
+}
+
+/// Moves everything on by a frame.
+pub fn Works.step(mut w: Works, a: Arm, t: Touch, dt: f32) {
+    w.news.clear()
+    if dt <= 0.0 { return }
+    if t.safety && a.has(SAFETY) {
+        w.safe = !w.safe
+        w.say(.Notch, SAFETY, 1.0, if w.safe { 1 } else { 0 })
+    }
+    let from = w.pull
+    let n = std.f32.clamp(std.f32.ceil(dt / TICK), 1.0, 90.0).to_u64()
+    let h = dt / n.to_f32()
+    for i in 0..n {
+        w.pull = from + (t.trigger - from) * ((i + 1).to_f32() / n.to_f32())
+        w.since += h
+        w.small_parts(a, t, i == 0, h)
+        match a.action {
+            .Slide => w.self_loading(a, t, i == 0, h)
+            .Revolver => w.revolver(a, t, i == 0, h)
+            .Pump | .Lever => w.worked(a, t, i == 0, h)
+            .Break => w.tipping(a, t, i == 0, h)
+            .Bolt => w.turning(a, t, i == 0, h)
+            .Flint => w.flint(a, t, i == 0, h)
+        }
+    }
+}
+
+/// Safety, stock, release and what else only has a spring.
+priv fn Works.small_parts(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    if a.has(SAFETY) {
+        if t.held[SAFETY] && first {
+            let on = t.to[SAFETY] > a.to(SAFETY) * 0.5
+            if on != w.safe { w.safe = on; w.say(.Notch, SAFETY, 1.0, if on { 1 } else { 0 }) }
+        }
+        let goal = if w.safe { a.to(SAFETY) } else { 0.0 }
+        w.at[SAFETY] += (goal - w.at[SAFETY]) * std.f32.min(h * 90.0, 1.0)
+    }
+    if a.has(RELEASE) && a.action != .Break {
+        let goal = if t.held[RELEASE] { std.f32.clamp(t.to[RELEASE], 0.0, a.to(RELEASE)) } else if t.release { a.to(RELEASE) } else { 0.0 }
+        w.at[RELEASE] += (goal - w.at[RELEASE]) * std.f32.min(h * 110.0, 1.0)
+    }
+    if a.has(STOCK) {
+        let end = a.to(STOCK)
+        // It stays where it was put, and falls into the nearer end when it is close.
+        let near: f32 = if w.at[STOCK] > end * 0.5 { end } else { 0.0 }
+        w.glide(a, STOCK, t, (near - w.at[STOCK]) * 160.0, 14.0, h, std.f32.min(0.0, end), std.f32.max(0.0, end), 0.0)
+        if a.has(BUTT) { w.at[BUTT] = w.at[STOCK] / end * a.to(BUTT) }
+    }
+    if a.has(COVER) {
+        let end = a.to(COVER)
+        let open = w.at[COVER] > end * 0.5 || (a.has(BOLT) && w.at[BOLT] > 0.01)
+        w.glide(a, COVER, t, if open { 900.0 } else { -200.0 }, 3.0, h, 0.0, end, 0.15)
+    }
+    if a.has(TRIGGER) { w.at[TRIGGER] = a.to(TRIGGER) * w.pull }
+    if a.has(TRIGGER_2) { w.at[TRIGGER_2] = 0.0 }
+}
+
+/// Whether the trigger breaks now. It must come back before it can again.
+priv fn Works.breaks(mut w: Works, a: Arm) -> bool {
+    if w.broke {
+        if w.pull < a.resets { w.broke = false; w.say(.Reset, TRIGGER, 0.4, 0) }
+        return false
+    }
+    if w.pull < a.breaks { return false }
+    w.broke = true
+    if w.safe { return false }
+    w.say(.Notch, TRIGGER, 1.0, 0)
+    true
+}
+
+/// The hammer, which stands back while it is cocked and strikes when it is let go. True as it strikes.
+priv fn Works.hammer(mut w: Works, a: Arm, t: Touch, first: bool, pushed: f32, h: f32) -> bool {
+    if !a.hammer {
+        // A spring inside: it strikes the moment it is let go.
+        if w.falling { w.falling = false; return true }
+        return false
+    }
+    let full = a.to(HAMMER)
+    if first && t.thumb {
+        if w.cocked { w.cocked = false; w.falling = false; w.vel[HAMMER] = -2.0; w.say(.Notch, HAMMER, 0.4, 0) } else if pushed == 0.0 { cock(mut w, a) }
+    }
+    if t.held[HAMMER] {
+        let was = w.at[HAMMER]
+        w.at[HAMMER] = std.f32.clamp(t.to[HAMMER], 0.0, full * 1.06)
+        w.vel[HAMMER] = 0.0
+        if was < full * 0.97 && w.at[HAMMER] >= full * 0.97 && !w.cocked { cock(mut w, a) }
+        // Held back with the trigger pulled, it comes down with the thumb: letting it down gently.
+        if w.pull > a.breaks && w.cocked { w.cocked = false }
+        w.falling = false
+        if w.cocked { w.at[HAMMER] = std.f32.max(w.at[HAMMER], full) }
+        return false
+    }
+    if pushed > w.at[HAMMER] { w.at[HAMMER] = pushed; w.vel[HAMMER] = 0.0; return false }
+    if w.cocked && !w.falling {
+        w.at[HAMMER] += (full - w.at[HAMMER]) * std.f32.min(h * 120.0, 1.0)
+        return false
+    }
+    if w.at[HAMMER] <= 0.0 { w.falling = false; return false }
+    let was_falling = w.falling
+    w.vel[HAMMER] -= (if was_falling { 9000.0 } else { 700.0 }) * h
+    w.at[HAMMER] += w.vel[HAMMER] * h
+    if w.at[HAMMER] > 0.0 { return false }
+    w.at[HAMMER] = 0.0
+    w.vel[HAMMER] = 0.0
+    w.falling = false
+    was_falling
+}
+
+priv fn cock(mut w: Works, a: Arm) {
+    if w.cocked { return }
+    w.cocked = true
+    w.say(.Notch, HAMMER, 1.0, 1)
+}
+
+/// What a hammer or striker finds in a chamber.
+priv fn Works.strike(mut w: Works, a: Arm, i: u64) -> bool {
+    if w.chamber[i] != LIVE { w.say(.Click, HAMMER, 1.0, i.to_u32()); return false }
+    w.chamber[i] = SPENT
+    w.since = 0.0
+    w.say(.Shot, HAMMER, 1.0, i.to_u32())
+    true
+}
+
+// ── What a bolt does on its way ────────────────────────────────────────────────────────────────
+
+/// Shares of a bolt's travel at which things happen.
+const PULLS: f32 = 0.10
+const THROWS: f32 = 0.70
+const COCKS: f32 = 0.40
+const TAKES: f32 = 0.90
+
+/// Carries cases out and rounds in as a bolt goes from `was` to `now`, both as shares of its travel.
+/// `more` says that there is a round to take.
+priv fn Works.carry(mut w: Works, a: Arm, was: f32, now: f32, more: bool) {
+    let speed = (now - was).abs()
+    if now > was {
+        if now >= PULLS && w.chamber[0] != EMPTY && w.face == EMPTY {
+            w.face = w.chamber[0]
+            w.chamber[0] = EMPTY
+        }
+        if now >= THROWS && was < THROWS && w.face != EMPTY {
+            w.say(.Eject, BOLT, std.f32.clamp(w.vel[BOLT].abs(), 0.3, 6.0), w.face.to_u32())
+            w.face = EMPTY
+        }
+        if now >= TAKES { w.reached = true }
+        return
+    }
+    if speed == 0.0 { return }
+    // A bolt that didn't come far enough back passes over the next round and closes on nothing.
+    if w.reached && now < TAKES - 0.06 {
+        w.reached = false
+        if more && w.face == EMPTY && w.chamber[0] == EMPTY {
+            w.rounds -= 1
+            w.face = LIVE
+            w.say(.Feed, BOLT, 1.0, w.rounds)
+        }
+    }
+    if now <= 0.02 && w.face != EMPTY { w.chamber[0] = w.face; w.face = EMPTY }
+}
+
+/// Pistols, carbines and submachine guns.
+priv fn Works.self_loading(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    let full = a.to(BOLT)
+    let was = w.at[BOLT]
+    let shut = was < full * 0.05
+    let clip = a.feed == .Clip
+
+    // The stop: pushed up by an empty magazine, or by a thumb while the slide is back.
+    let empty = if clip { !w.loaded } else { w.loaded && w.rounds == 0 }
+    if a.has(CATCH) || clip {
+        let up = t.held[CATCH] && t.to[CATCH] > a.to(CATCH) * 0.5
+        if !w.caught && !a.open_bolt && was > full * 0.93 && (empty || up) && w.vel[BOLT] <= 0.0 && !t.held[BOLT] && !t.held[CHARGING] {
+            w.caught = true
+            // Held behind the next round, it will take that one along whenever it goes.
+            w.reached = true
+            w.vel[BOLT] = 0.0
+            w.at[BOLT] = full * 0.93
+            w.say(.Stop, CATCH, 1.5, 1)
+        }
+        let down = (first && t.stop) || (t.held[CATCH] && t.to[CATCH] < -a.to(CATCH) * 0.3)
+        let pressed = w.caught && down
+        if pressed { w.caught = false; w.say(.Notch, CATCH, 1.0, 0) }
+        // Pulling the slide back a little lets the stop fall, unless an empty magazine holds it up.
+        if w.caught && was > full * 0.96 && !empty { w.caught = false }
+        if first && t.stop && !pressed && !w.caught && was > full * 0.9 && a.has(CATCH) { w.caught = true }
+        if a.has(CATCH) {
+            let goal = if w.caught { a.to(CATCH) } else { 0.0 }
+            w.at[CATCH] += (goal - w.at[CATCH]) * std.f32.min(h * 160.0, 1.0)
+        }
+    }
+
+    let low: f32 = 0.0
+    if a.open_bolt {
+        // The sear holds the bolt back until the trigger is pulled, and catches it again when it isn't.
+        let sear = full * 0.86
+        if w.cocked {
+            low = sear
+            if !w.safe && w.pull >= a.breaks { w.cocked = false; low = 0.0; w.say(.Notch, TRIGGER, 1.0, 0); w.broke = true }
+        } else if was > sear && (w.pull < a.resets || !a.auto || w.safe) { w.cocked = true; low = sear; w.say(.Notch, HAMMER, 0.8, 1) }
+        if w.broke && w.pull < a.resets { w.broke = false }
+    }
+    if w.caught { low = full * 0.93 }
+
+    // A handle that stays forward pulls the bolt and comes back alone.
+    if a.has(CHARGING) && a.handle_stays {
+        let end = a.to(CHARGING)
+        w.glide(a, CHARGING, t, -900.0, 6.0, h, 0.0, end, 0.1)
+        let pulled = w.at[CHARGING] / end * full
+        if t.held[CHARGING] && pulled > w.at[BOLT] {
+            w.at[BOLT] = pulled
+            w.vel[BOLT] = std.f32.max(w.vel[BOLT], 0.4)
+        }
+    }
+    let share = was / full
+    let push = (a.spring + (a.spring_open - a.spring) * share) / a.bolt_mass
+    let drag = t
+    if t.held[CHARGING] && !a.handle_stays { drag.held[BOLT] = true; drag.to[BOLT] = t.to[CHARGING] }
+    if t.held[BOLT] || !(a.handle_stays && t.held[CHARGING]) {
+        w.glide(a, BOLT, drag, -push, 1.5, h, low, full, 0.12)
+    }
+    if a.has(CHARGING) && !a.handle_stays { w.at[CHARGING] = w.at[BOLT] }
+    // It must be shut on the way back to pass the sear.
+    let now = w.at[BOLT]
+    w.carry(a, share, now / full, w.loaded && w.rounds > 0)
+
+    // An empty clip jumps out with the last case.
+    if clip && w.loaded && w.rounds == 0 && w.face == EMPTY && w.chamber[0] == EMPTY && now > full * 0.8 {
+        w.loaded = false
+        w.say(.Drop, MAGAZINE, 3.0, 1)
+    }
+
+    if a.open_bolt {
+        if now <= full * 0.02 && was > full * 0.02 && w.face != EMPTY { w.chamber[0] = w.face; w.face = EMPTY }
+        if now <= 0.0 && was > 0.0 && w.chamber[0] == LIVE && w.strike(a, 0) { w.vel[BOLT] = a.cycle }
+        return
+    }
+    // The slide pushes the hammer down as it passes.
+    let pushed: f32 = if a.hammer { std.f32.clamp(now / (full * COCKS), 0.0, 1.0) * a.to(HAMMER) * 1.05 } else { 0.0 }
+    if now > full * COCKS && !w.cocked { w.cocked = true; w.falling = false }
+    let struck = w.hammer(a, t, first, if now > full * 0.05 { pushed } else { 0.0 }, h)
+    if struck && w.strike(a, 0) { w.vel[BOLT] = a.cycle; w.at[BOLT] = std.f32.max(w.at[BOLT], 0.0001) }
+    if a.auto && w.broke && !w.safe && shut && w.cocked && w.pull >= a.breaks && w.since < 0.5 && w.since > 0.03 { w.broke = false }
+    // Out of battery, or with nothing cocked, the trigger is only a trigger.
+    if w.breaks(a) && shut && w.cocked { w.cocked = false; w.falling = true }
+}
+
+/// Pump guns and lever guns: a hand does what the shot does in others.
+priv fn Works.worked(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    let end = a.to(WORK)
+    let full = a.to(BOLT)
+    let was = w.at[WORK]
+    let lever = a.action == .Lever
+    // Cocked and shut, a pump is locked until the shot or the button.
+    if first && t.stop && !lever { w.free = true }
+    if !lever && t.held[CATCH] && t.to[CATCH] > a.to(CATCH) * 0.5 { w.free = true }
+    let locked = !lever && was < end * 0.02 && w.cocked && !w.free
+    let high = if locked { end * 0.015 } else { end }
+    // A lever has a catch that keeps it shut. A pump stays where it was left.
+    let rest: f32 = if lever && was < end * 0.25 { -120.0 } else { 0.0 }
+    w.glide(a, WORK, t, rest, if lever { 6.0 } else { 9.0 }, h, 0.0, high, 0.05)
+    let now = w.at[WORK] / end
+    if now > 0.05 { w.free = true }
+    let before = w.at[BOLT] / full
+    w.at[BOLT] = now * full
+    w.vel[BOLT] = w.vel[WORK] / end * full
+    if w.at[BOLT] < full * 0.02 { w.at[BOLT] = 0.0 }
+
+    if a.has(LIFTER) {
+        let goal = if now > 0.9 || (w.at[LIFTER] > 0.0 && now > 0.25 && w.vel[WORK] <= 0.0) { a.to(LIFTER) } else { 0.0 }
+        w.at[LIFTER] += (goal - w.at[LIFTER]) * std.f32.min(h * 60.0, 1.0)
+    }
+    w.carry(a, before, w.at[BOLT] / full, w.rounds > 0)
+    if now > COCKS && !w.cocked { w.cocked = true; w.falling = false }
+    if now <= 0.0 && was > 0.0 { w.free = false }
+
+    let pushed: f32 = if a.hammer { std.f32.clamp(now / COCKS, 0.0, 1.0) * a.to(HAMMER) * 1.05 } else { 0.0 }
+    let struck = w.hammer(a, t, first, if now > 0.03 { pushed } else { 0.0 }, h)
+    if struck && w.strike(a, 0) { w.free = true }
+    if struck && !lever { w.free = true }
+    if w.breaks(a) && now < 0.03 && w.cocked { w.cocked = false; w.falling = true }
+}
+
+/// A bolt that is turned up, drawn back, pushed forward and turned down.
+priv fn Works.turning(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    let up = a.to(HANDLE)
+    let full = a.to(BOLT)
+    let was = w.at[BOLT]
+    if was <= full * 0.01 {
+        // Cocked as the handle lifts, which is what makes the first half of the lift heavy.
+        let rest: f32 = if w.at[HANDLE] < up * 0.3 { -160.0 } else { 0.0 }
+        w.glide(a, HANDLE, t, rest, 16.0, h, 0.0, up, 0.0)
+        if w.at[HANDLE] > up * 0.6 && !w.cocked { w.cocked = true; w.falling = false; w.say(.Notch, HAMMER, 0.7, 1) }
+    }
+    let drag = t
+    if w.at[HANDLE] < up * 0.9 { drag.held[BOLT] = false; w.at[BOLT] = 0.0; w.vel[BOLT] = 0.0 } else {
+        drag.held[BOLT] = t.held[BOLT] || t.held[HANDLE]
+        w.glide(a, BOLT, drag, 0.0, 18.0, h, 0.0, full, 0.05)
+    }
+    w.carry(a, was / full, w.at[BOLT] / full, w.rounds > 0)
+    let shut = w.at[HANDLE] < up * 0.08 && w.at[BOLT] <= full * 0.01
+    let struck = w.hammer(a, t, first, 0.0, h)
+    if struck { let _ = w.strike(a, 0) }
+    if w.breaks(a) && shut && w.cocked { w.cocked = false; w.falling = true }
+}
+
+/// How far the cylinder turned from shut and level, in radians.
+pub fn Works.cylinder(w: Works, a: Arm) -> f32 {
+    (w.turn.to_f32() + w.on_way) * (std.f32.TAU / a.chambers.to_f32())
+}
+
+/// Which chamber stands in a place: 0 is behind the barrel, then on round as the cylinder turns.
+pub fn Works.standing(w: Works, a: Arm, place: u32) -> u64 { ((w.turn + place) % a.chambers).to_u64() }
+
+priv fn Works.advance(mut w: Works, a: Arm) {
+    w.turn = (w.turn + 1) % a.chambers
+    w.on_way = 0.0
+    w.say(.Notch, CYLINDER, 0.6, w.turn)
+}
+
+/// The cylinder's spin when nothing holds it, with a tick at each chamber.
+priv fn Works.spin(mut w: Works, a: Arm, t: Touch, slow: f32, h: f32) {
+    let one = std.f32.TAU / a.chambers.to_f32()
+    if t.held[CYLINDER] { w.vel[CYLINDER] = std.f32.clamp(t.to[CYLINDER], -60.0, 60.0) }
+    w.vel[CYLINDER] -= w.vel[CYLINDER] * std.f32.min(slow * h, 1.0)
+    if w.vel[CYLINDER].abs() < 0.4 {
+        // It settles in a notch.
+        let to: f32 = if w.on_way > 0.5 { 1.0 } else { 0.0 }
+        w.on_way += (to - w.on_way) * std.f32.min(h * 30.0, 1.0)
+        if w.on_way > 0.98 { w.advance(a) }
+        return
+    }
+    w.on_way += w.vel[CYLINDER] / one * h
+    if w.on_way >= 1.0 { w.on_way -= 1.0; w.turn = (w.turn + 1) % a.chambers; w.say(.Notch, CYLINDER, std.f32.min(w.vel[CYLINDER].abs() * 0.05, 1.0), w.turn) }
+    if w.on_way < 0.0 { w.on_way += 1.0; w.turn = (w.turn + a.chambers - 1) % a.chambers; w.say(.Notch, CYLINDER, std.f32.min(w.vel[CYLINDER].abs() * 0.05, 1.0), w.turn) }
+}
+
+priv fn Works.revolver(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    let swings = a.has(CRANE)
+    let open = false
+    if swings {
+        let end = a.to(CRANE)
+        if w.at[CRANE] <= 0.0 && !w.free && (t.release && first || t.held[RELEASE] && w.at[RELEASE] > a.to(RELEASE) * 0.6) && w.at[HAMMER] < 0.1 {
+            w.free = true
+            // Enough to carry it past upright; from there its weight opens it.
+            w.vel[CRANE] = 8.0
+            w.say(.Notch, RELEASE, 1.0, 1)
+        }
+        // It hangs on its pin to one side: what is down for the gun decides, and so does a flick.
+        let axis = a.parts[CRANE].axis
+        let arm = a.parts[CYLINDER].pivot.sub(a.parts[CRANE].pivot)
+        let now = math.Quat.from_axis_angle(axis, w.at[CRANE]).mul_vec3(arm)
+        let long = std.f32.max(arm.length_sq(), 0.0001)
+        // Its pin rubs, so weight alone opens it at leisure.
+        let pull = axis.dot(now.cross(t.fall)) / long * 0.55 - axis.dot(t.swirl)
+        let was = w.at[CRANE]
+        w.glide(a, CRANE, t, if w.free { pull * 0.7 } else { 0.0 }, 3.5, h, 0.0, if w.free { end } else { 0.0 }, 0.12)
+        if w.free && w.at[CRANE] <= 0.0 && was > 0.0 {
+            // Slowly it only leans there. It takes a push to catch.
+            w.free = false
+            let k = (w.on_way + 0.5).to_u32()
+            if k > 0 { w.turn = (w.turn + 1) % a.chambers }
+            w.on_way = 0.0
+            w.vel[CYLINDER] = 0.0
+            w.say(.Stop, CRANE, 2.0, 0)
+        }
+        open = w.free
+    } else if a.has(GATE) {
+        w.glide(a, GATE, t, if w.at[GATE] > a.to(GATE) * 0.5 { 260.0 } else { -260.0 }, 8.0, h, 0.0, a.to(GATE), 0.0)
+        if first && t.release {
+            let shut = w.at[GATE] < a.to(GATE) * 0.5
+            w.at[GATE] = if shut { a.to(GATE) * 0.6 } else { a.to(GATE) * 0.4 }
+            w.say(.Notch, GATE, 1.0, if shut { 1 } else { 0 })
+        }
+        open = w.at[GATE] > a.to(GATE) * 0.5
+        if first && t.stop && open { w.advance(a) }
+    }
+
+    if open { w.spin(a, t, if swings { 1.1 } else { 9.0 }, h) }
+    if a.has(EJECTOR) {
+        let was = w.at[EJECTOR]
+        let end = a.to(EJECTOR)
+        w.glide(a, EJECTOR, t, -500.0, 10.0, h, 0.0, if open { end } else { 0.0 }, 0.05)
+        if was < end * 0.72 && w.at[EJECTOR] >= end * 0.72 {
+            // The star lifts all of them. A rod pushes out the one at the gate.
+            if swings { for i in 0..a.chambers.to_u64() { w.push_out(i) } } else { w.push_out(w.standing(a, 1)) }
+        }
+    }
+    // A live round slides out by itself when its chamber points down. A fired case sticks.
+    if open && t.fall.z > 5.0 {
+        if swings { for i in 0..a.chambers.to_u64() { if w.chamber[i] == LIVE { w.push_out(i) } } }
+        else { let i = w.standing(a, 1); if w.chamber[i] == LIVE { w.push_out(i) } }
+    }
+
+    // The trigger turns the cylinder and lifts the hammer, unless a thumb has done both already.
+    let shut = !open && (!swings || w.at[CRANE] <= 0.0)
+    let full = a.to(HAMMER)
+    if !shut { if w.breaks(a) {}; w.cocked = false; let _ = w.hammer(a, t, false, 0.0, h); return }
+    let was_cocked = w.cocked
+    let lifted: f32 = 0.0
+    if a.double_action && !w.cocked && !w.falling && !w.broke && !w.safe {
+        lifted = std.f32.min(w.pull / a.breaks, 1.0)
+        if lifted > 0.04 { w.on_way = std.f32.max(w.on_way, std.f32.min(lifted * 1.12, 1.0)) }
+        if w.pull < 0.02 && w.at[HAMMER] < 0.1 && w.on_way > 0.0 { settle(mut w, a) }
+    }
+    if t.held[HAMMER] && !w.cocked { w.on_way = std.f32.clamp(t.to[HAMMER] / full * 1.05, w.on_way, 1.0) }
+    let struck = w.hammer(a, t, first, lifted * full, h)
+    if w.cocked && !was_cocked { if w.on_way > 0.0 || t.thumb || t.held[HAMMER] { w.on_way = 0.0; w.advance(a) } }
+    if struck { let _ = w.strike(a, w.standing(a, 0)) }
+    let light = if w.cocked { 0.30 } else { a.breaks }
+    if w.broke { if w.pull < a.resets * 0.6 { w.broke = false; w.say(.Reset, TRIGGER, 0.5, 0) } }
+    else if w.pull >= light && !w.safe && (w.cocked || a.double_action) {
+        if !w.cocked && w.on_way > 0.0 { w.advance(a) }
+        w.broke = true
+        w.cocked = false
+        w.falling = true
+        w.vel[HAMMER] = 0.0
+        w.say(.Notch, TRIGGER, 1.0, 0)
+        if w.at[HAMMER] < full * 0.5 { w.at[HAMMER] = full }
+    }
+}
+
+/// A trigger let go halfway: the cylinder falls back, or on if it was nearly there.
+priv fn settle(mut w: Works, a: Arm) { if w.on_way > 0.7 { w.advance(a) } else { w.on_way = 0.0 } }
+
+priv fn Works.push_out(mut w: Works, i: u64) {
+    if w.chamber[i] == EMPTY { return }
+    w.say(.Eject, CYLINDER, 0.5, w.chamber[i].to_u32() + i.to_u32() * 16)
+    w.chamber[i] = EMPTY
+}
+
+/// Barrels that tip down on a hinge.
+priv fn Works.tipping(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    let end = a.to(BARREL)
+    let end_lever = a.to(RELEASE)
+    if first && t.release && w.at[BARREL] <= 0.0 { w.at[RELEASE] = end_lever; w.free = true; w.vel[BARREL] = 1.0; w.say(.Notch, RELEASE, 1.0, 1) }
+    let was_free = w.free
+    w.glide(a, RELEASE, t, if w.free { 0.0 } else { -500.0 }, 8.0, h, 0.0, end_lever, 0.0)
+    if !w.free && w.at[RELEASE] > end_lever * 0.7 { w.free = true; w.vel[BARREL] = 0.8; w.say(.Notch, RELEASE, 1.0, 1) }
+    // Heavy in front of the hinge: they fall open, and a flick upward shuts them.
+    let axis = a.parts[BARREL].axis
+    let arm = a.muzzle.sub(a.parts[BARREL].pivot).scale(0.55)
+    let now_at = math.Quat.from_axis_angle(axis, w.at[BARREL]).mul_vec3(arm)
+    let pull = axis.dot(now_at.cross(t.fall)) / arm.length_sq() - axis.dot(t.swirl)
+    let was = w.at[BARREL]
+    // Hammers and ejectors are cocked on the way, so the first half goes stiffly.
+    let stiff: f32 = if was < end * 0.5 && !w.cocked { 7.0 } else { 3.0 }
+    w.glide(a, BARREL, t, if w.free { pull } else { 0.0 }, stiff, h, 0.0, if w.free { end } else { 0.0 }, 0.08)
+    let now = w.at[BARREL]
+    if now > end * 0.45 && !w.cocked { w.cocked = true; w.say(.Notch, HAMMER, 0.9, 1) }
+    if now > end * 0.5 { w.cocked_2 = true }
+    if a.has(EJECTOR) { w.at[EJECTOR] = a.to(EJECTOR) * std.f32.clamp(now / end * 1.4 - 0.4, 0.0, 1.0) }
+    if now > end * 0.86 && was <= end * 0.86 {
+        for i in 0..a.chambers.to_u64() {
+            if w.chamber[i] == SPENT { w.chamber[i] = EMPTY; w.say(.Eject, BARREL, 2.6, SPENT.to_u32() + i.to_u32() * 16) }
+        }
+    }
+    // Live shells fall out if the breech looks down.
+    if now > end * 0.6 {
+        let back = math.Quat.from_axis_angle(axis, now).mul_vec3(math.Vec3.Z)
+        if back.dot(t.fall) > 5.5 { for i in 0..a.chambers.to_u64() { if w.chamber[i] == LIVE { w.chamber[i] = EMPTY; w.say(.Eject, BARREL, 0.3, LIVE.to_u32() + i.to_u32() * 16) } } }
+    }
+    if was_free && now <= 0.0 && was > 0.0 {
+        // The lever snaps back over the bolts.
+        w.free = false
+        w.vel[RELEASE] = 0.0
+        w.at[RELEASE] = std.f32.min(w.at[RELEASE], end_lever * 0.6)
+    }
+
+    // One pull, one barrel: the right one, then the left.
+    if w.breaks(a) && now <= 0.0 && !w.free {
+        if w.cocked { w.cocked = false; let _ = w.strike(a, 0) }
+        else if w.cocked_2 && a.chambers > 1 { w.cocked_2 = false; let _ = w.strike(a, 1) }
+    }
+}
+
+/// Powder in the pan, a flint on steel, and a moment of doubt.
+priv fn Works.flint(mut w: Works, a: Arm, t: Touch, first: bool, h: f32) {
+    let open = a.to(FRIZZEN)
+    let was_open = w.at[FRIZZEN] > open * 0.5
+    w.glide(a, FRIZZEN, t, if was_open { 300.0 } else { -300.0 }, 6.0, h, 0.0, open, 0.05)
+    if first && t.release {
+        w.at[FRIZZEN] = if was_open { open * 0.45 } else { open * 0.55 }
+        w.say(.Notch, FRIZZEN, 1.0, if was_open { 0 } else { 1 })
+    }
+    // Turned over with the pan open, the priming is gone.
+    if w.primed && was_open && t.fall.y > 3.0 { w.primed = false }
+    let struck = w.hammer(a, t, first, 0.0, h)
+    if struck {
+        let sparks = w.at[FRIZZEN] < open * 0.5
+        w.say(.Click, HAMMER, 1.0, if sparks { 1 } else { 0 })
+        if sparks {
+            w.at[FRIZZEN] = open * 0.7
+            w.vel[FRIZZEN] = 30.0
+            if w.primed { w.primed = false; w.say(.Flash, FRIZZEN, 1.0, 0); w.fuse = 0.055 }
+        }
+    }
+    if w.fuse > 0.0 {
+        w.fuse -= h
+        if w.fuse <= 0.0 && w.powder > 0.05 {
+            // `n` says whether a ball was in front of it, and `hard` how much powder was behind.
+            w.since = 0.0
+            w.say(.Shot, HAMMER, w.powder, if w.ball > 0.0 { 0 } else { 1 })
+            w.powder = 0.0
+            w.ball = 0.0
+        }
+    }
+    if w.breaks(a) && w.cocked { w.cocked = false; w.falling = true }
+}
+
+// ── What fingers put in and take out ───────────────────────────────────────────────────────────
+
+/// Seats a magazine or clip with `rounds` in it. A clip lets the bolt go by itself.
+pub fn Works.seat(mut w: Works, a: Arm, rounds: u32) {
+    w.loaded = true
+    w.rounds = rounds
+    if a.feed == .Clip { w.caught = false }
+}
+
+/// Takes the magazine out, and says how many rounds are in it.
+pub fn Works.unseat(mut w: Works) -> u32 {
+    let n = w.rounds
+    w.loaded = false
+    w.rounds = 0
+    n
+}
+
+/// Whether a magazine can go in now.
+pub fn Works.takes_magazine(w: Works, a: Arm) -> bool {
+    !w.loaded && (a.feed == .Box || (a.feed == .Clip && w.at[BOLT] > a.to(BOLT) * 0.85))
+}
+
+/// Pushes one round in with the fingers, wherever this gun takes one. `place` is a chamber for guns that
+/// have several open. Returns whether it went in.
+pub fn Works.push_in(mut w: Works, a: Arm, place: u64) -> bool {
+    match a.feed {
+        .Tube => {
+            // Into the open breech goes the first, the rest into the tube.
+            if w.breech_open(a) {
+                if w.chamber[0] != EMPTY || w.face != EMPTY { return false }
+                w.face = LIVE
+                w.reached = false
+                return true
+            }
+            if w.at[WORK] > a.to(WORK) * 0.05 || w.rounds >= a.holds { return false }
+            w.rounds += 1
+            true
+        }
+        .Fixed => {
+            if !w.breech_open(a) || w.rounds >= a.holds { return false }
+            w.rounds += 1
+            true
+        }
+        .Cylinder => {
+            if !w.chambers_open(a) || w.chamber[place] != EMPTY { return false }
+            w.chamber[place] = LIVE
+            true
+        }
+        .Barrels => {
+            if w.at[BARREL] < a.to(BARREL) * 0.6 || w.chamber[place] != EMPTY { return false }
+            w.chamber[place] = LIVE
+            true
+        }
+        .Box | .Clip => {
+            if !w.breech_open(a) || w.chamber[0] != EMPTY || w.face != EMPTY { return false }
+            w.chamber[0] = LIVE
+            true
+        }
+        .Muzzle => {
+            if w.ball > 0.0 { return false }
+            w.ball = 0.05
+            true
+        }
+    }
+}
+
+/// The bolt is far enough back for a finger to reach the chamber.
+pub fn Works.breech_open(w: Works, a: Arm) -> bool { a.has(BOLT) && w.at[BOLT] > a.to(BOLT) * 0.8 }
+
+/// The chambers of a revolver can be reached.
+pub fn Works.chambers_open(w: Works, a: Arm) -> bool {
+    if a.has(CRANE) { return w.free && w.at[CRANE] > a.to(CRANE) * 0.55 }
+    a.has(GATE) && w.at[GATE] > a.to(GATE) * 0.5
+}
+
+/// Live rounds behind the barrel or on their way there.
+pub fn Works.ready(w: Works, a: Arm) -> bool {
+    if a.feed == .Cylinder { return w.chamber[w.standing(a, if w.cocked { 0 } else { 1 })] == LIVE && !w.free }
+    if a.feed == .Barrels { return (w.cocked && w.chamber[0] == LIVE || w.cocked_2 && w.chamber[1] == LIVE) && !w.free }
+    if a.action == .Flint { return w.powder > 0.0 && w.ball >= 1.0 && w.primed && w.cocked }
+    if a.open_bolt { return w.cocked && w.loaded && w.rounds > 0 }
+    w.chamber[0] == LIVE && w.cocked
+}
+
+/// Every live round in it.
+pub fn Works.count(w: Works, a: Arm) -> u32 {
+    let n = w.rounds + (if w.face == LIVE { 1 } else { 0 })
+    for i in 0..a.chambers.to_u64() { if w.chamber[i] == LIVE { n += 1 } }
+    if a.action == .Flint && w.ball > 0.0 && w.powder > 0.0 { n = 1 }
+    n
+}
+
+/// Loads it to the full, cocked and shut, as somebody else would hand it over.
+pub fn Works.fill(mut w: Works, a: Arm) {
+    let news: Vec<Event> = std.mem.replace(mut w.news, [])
+    w = Works { news }
+    w.news.clear()
+    match a.feed {
+        .Box | .Clip => { w.loaded = true; w.rounds = a.holds }
+        .Tube | .Fixed => { w.rounds = a.holds }
+        .Cylinder | .Barrels => { for i in 0..a.chambers.to_u64() { w.chamber[i] = LIVE }; w.cocked = a.feed == .Barrels; w.cocked_2 = w.cocked }
+        .Muzzle => { w.powder = 1.0; w.ball = 1.0; w.primed = true }
+    }
+}
+
+/// The same with a round behind the barrel, so that the next pull fires it. Whoever has a hammer to thumb back
+/// still has to do that where the first shot always wants it.
+pub fn Works.hand_over(mut w: Works, a: Arm) {
+    w.fill(a)
+    match a.action {
+        .Revolver | .Break | .Flint => {}
+        _ => {
+            w.cocked = true
+            if a.open_bolt { w.at[BOLT] = a.to(BOLT) * 0.86; w.reached = true; return }
+            w.chamber[0] = LIVE
+            // A clip of eight has given one of them. Others were topped up.
+            if a.feed == .Clip { w.rounds -= 1 }
+            if a.hammer { w.at[HAMMER] = a.to(HAMMER) }
+        }
+    }
+}

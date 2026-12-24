@@ -1,0 +1,129 @@
+/// Materials and the few meshes that everything loose is made of. A box with soft edges and a rod with soft
+/// edges draw every stand-in, round, case and finger, so all of them together cost a handful of draws.
+namespace dry_fire
+
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// 0xRRGGBB as linear light.
+pub fn linear(hex: u32) -> math.Vec3 { v3(channel(hex >> 16), channel(hex >> 8), channel(hex)) }
+
+priv fn channel(bits: u32) -> f32 {
+    let s = (bits & 255).to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+pub fn tint(hex: u32, k: f32 = 1.0) -> u32 {
+    let c = linear(hex).scale(k)
+    bxr.rgba(c.x, c.y, c.z, 1.0)
+}
+
+@derive(Copy)
+pub struct Look {
+    pub box: bxr.MeshId
+    pub rod: bxr.MeshId
+    pub ball: bxr.MeshId
+    /// One metre square, lying flat, facing up.
+    pub sheet: bxr.MeshId
+    /// The same standing up, facing +Z.
+    pub card: bxr.MeshId
+    pub beam_quad: bxr.MeshId
+
+    /// For the soft box and rod: metal, everything dull, and things with a sheen such as polymer and lacquer.
+    pub metal: bxr.MaterialId
+    pub dull: bxr.MaterialId
+    pub satin: bxr.MaterialId
+    /// The same without rounding, for other meshes.
+    pub plain: bxr.MaterialId
+    pub steel: bxr.MaterialId
+    pub glass: bxr.MaterialId
+    /// Soft dark spots, and soft bright ones.
+    pub shade: bxr.MaterialId
+    pub smoke: bxr.MaterialId
+    pub flame: bxr.MaterialId
+    /// Things that shine by themselves: hints, sparks, tracers.
+    pub glow: bxr.MaterialId
+    /// The same for the soft box and rod.
+    pub glow_soft: bxr.MaterialId
+    pub hole: bxr.MaterialId
+}
+
+pub fn Look.new(mut w: bxr.World) -> Look {
+    let melt = w.load_texture(MELT)
+    let puff = w.load_texture(PUFF)
+    let star = w.load_texture(STAR)
+    let soft = bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
+    let round = bxr.abi.MATF_ROUND
+    Look {
+        box: w.mesh(bxr.geo.soft_box(1))
+        rod: w.mesh(bxr.geo.soft_rod(18, 2))
+        ball: w.mesh(bxr.geo.sphere(1.0, 20, 12))
+        sheet: w.mesh(bxr.geo.plane(1.0, 1.0))
+        card: w.mesh(bxr.geo.quad(1.0, 1.0))
+        beam_quad: w.mesh(bxr.geo.quad(1.0, 1.0))
+        metal: w.material(bxr.Material { flags: round, roughness: 0.34, metallic: 0.92 })
+        dull: w.material(bxr.Material { flags: round, roughness: 0.86 })
+        satin: w.material(bxr.Material { flags: round, roughness: 0.46 })
+        plain: w.material(bxr.Material { roughness: 0.8 })
+        steel: w.material(bxr.Material { roughness: 0.42, metallic: 0.75 })
+        glass: w.material(bxr.Material { flags: bxr.abi.MATF_BLEND, roughness: 0.08, opacity: 0.55 })
+        shade: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: soft, texture: melt, color: v3(0.010, 0.008, 0.007) })
+        smoke: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: soft | bxr.abi.MATF_TWO_SIDED, texture: puff, color: v3(0.55, 0.50, 0.45), layer: 2 })
+        flame: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: soft | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_TWO_SIDED, texture: star, color: v3(9.0, 5.0, 1.8), layer: 3 })
+        glow: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.splat(5.0) })
+        glow_soft: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: round | bxr.abi.MATF_ADDITIVE | soft, color: v3(1.6, 0.9, 0.25), opacity: 0.8, layer: 1 })
+        hole: w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: soft, texture: melt, color: v3(0.004, 0.004, 0.004), layer: 1 })
+    }
+}
+
+/// How the looks of a stand-in are drawn.
+pub const LOOKS: u64 = 8
+priv const LOOK_HEX: [u32; 8] = [0x3b3e44, 0xb9b8b2, 0x24262a, 0x6b3f22, 0xc89a4a, 0x141517, 0xb3261e, 0xf2efe6]
+
+pub fn Look.of(l: Look, look: u32) -> bxr.MaterialId {
+    if look == 0 || look == 1 || look == 4 { return l.metal }
+    if look == 2 || look == 3 { return l.satin }
+    l.dull
+}
+
+pub fn look_tint(look: u32) -> u32 { tint(LOOK_HEX[look.to_u64()], 1.0) }
+
+/// Draws things that come and go, from a stock of entities that is laid out afresh every frame. Used for
+/// rounds, cases, holes, shadows and smoke: whatever has no life of its own.
+pub struct Pen {
+    priv all: Vec<bxr.Entity>
+    priv used: u64 = 0
+    priv last: u64 = 0
+}
+
+pub fn Pen.new(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, count: u64) -> Pen {
+    let all: Vec<bxr.Entity> = []
+    for _ in 0..count {
+        let e = w.spawn(mesh, material, math.Vec3.ZERO)
+        w.set_shown(e, false)
+        w.set_pickable(e, false)
+        all.push(e)
+    }
+    Pen { all }
+}
+
+pub fn Pen.put(mut p: Pen, mut w: bxr.World, pos: math.Vec3, rot: math.Quat, scale: math.Vec3, color: u32, param: f32) {
+    if p.used >= p.all.len() { return }
+    let e = p.all[p.used]
+    p.used += 1
+    w.set_pos(e, pos)
+    w.set_rot(e, rot)
+    w.set_scale(e, scale)
+    w.set_color(e, color)
+    w.set_param(e, param)
+    if p.used > p.last { w.set_shown(e, true) }
+}
+
+/// Hides what the last frame drew and this one didn't.
+pub fn Pen.done(mut p: Pen, mut w: bxr.World) {
+    for i in p.used..p.last { w.set_shown(p.all[i], false) }
+    p.last = p.used
+    p.used = 0
+}
+
+/// A turn that takes +Z along `d`, with `up` as near +Y as it goes.
+pub fn frame(d: math.Vec3, up: math.Vec3) -> math.Quat { bxr.anim.look_rotation(d.neg(), up) }
