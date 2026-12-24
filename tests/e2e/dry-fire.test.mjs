@@ -172,3 +172,34 @@ test('someone in a headset loads a pistol by hand, shoots, and throws it up', { 
   await shot(page, 'home');
   assert.deepEqual(errors, []);
 });
+
+test('bare fingers pick up a magazine and let it go', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await until(page, () => window.app.session);
+  const palm = [0.25, 1.2, -0.2];
+  const put = (p) => page.evaluate((p) => {
+    window.headset.primaryInputMode = 'hand';
+    const hand = window.headset.hands.right;
+    hand.position.set(...p);
+    hand.quaternion.set(0, 0, -0.7071, 0.7071);
+  }, p);
+  const pinch = (v) => page.evaluate((v) => window.headset.hands.right.updatePinchValue(v), v);
+  await put(palm);
+  await until(page, () => window.where().hands[1].at[1] > 1 && window.where().hands[1].tip[1] > 1);
+  await page.waitForTimeout(500);
+  const now = await where(page);
+  // How far the fingertips are from the hand's own origin, with the room's place in it.
+  const off = now.hands[1].tip.map((v, i) => v - palm[i]);
+  const to = (p) => put(p.map((v, i) => v - off[i]));
+  await to(now.magazines.find((m) => m.gun === 'pistol' && m.at[1] > 0.8).at);
+  await page.waitForTimeout(400);
+  await pinch(1);
+  await until(page, () => window.where().hands[1].has === 'Thing');
+  await to([0.05, 1.35, -0.4]);
+  await page.waitForTimeout(400);
+  await shot(page, 'fingers');
+  await pinch(0);
+  await until(page, () => window.where().hands[1].has === 'Nothing');
+  assert.deepEqual(errors, []);
+});
