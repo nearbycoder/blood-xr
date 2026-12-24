@@ -103,6 +103,10 @@ const SOUNDS = {
   flash: [1.2, -19, (o, r) => { noise(o, r, { gain: 1, attack: 0.002, decay: 0.05, from: 4200, to: 900, sweep: 0.15 }); thump(o, { gain: 0.8, from: 220, to: 70, drop: 0.02, decay: 0.05, drive: 2 }); tone(o, { at: 0.12, length: 0.95, hz: (t) => 2400 + 3600 * t, overtones: [1], shape: swell(0.95, 0.3, 0.4), gain: 0.07 }); }],
   flare: [0.9, -23, (o, r) => { noise(o, r, { gain: 1, attack: 0.05, decay: 0.11, from: 240, to: 900, sweep: 0.25, type: 'low', flutter: 0.6 }); noise(o, r, { gain: 0.4, attack: 0.02, decay: 0.05, from: 2800, q: 0.8 }); hall(o, 0.5, 1.5); }],
   pop: [0.5, -21, (o, r) => { thump(o, { gain: 1, from: 420, to: 130, drop: 0.012, decay: 0.03, drive: 1.4 }); for (let i = 0; i < 9; i++) noise(o, r, { at: 0.03 + r() * 0.3, gain: 0.25, decay: 0.006, from: 3200 + r() * 3000 }); }],
+  // What came later. Each name seeds its own noise by its place in this list, so new ones go at the end.
+  squeak: [0.32, -23, (o, r) => { tone(o, { length: 0.11, hz: (t) => 2300 + 1500 * Math.sin(Math.min(t / 0.11, 1) * Math.PI), overtones: [1, 0.3, 0.12], shape: swell(0.11, 0.008, 0.05), breath: 0.3, random: r }); tone(o, { at: 0.13, length: 0.15, hz: (t) => 2900 - 5200 * t, overtones: [1, 0.35, 0.1], shape: swell(0.15, 0.008, 0.09), gain: 0.8, breath: 0.3, random: r }); }],
+  brake: [0.75, -23, (o, r) => { tone(o, { length: 0.72, hz: (t) => 1720 + 60 * Math.sin(TAU * 27 * t) + 40 * Math.sin(TAU * 11 * t), overtones: [1, 0.55, 0.4, 0.1], shape: swell(0.72, 0.09, 0.3), gain: 0.35, random: r }); tone(o, { length: 0.72, hz: (t) => 1235 + 45 * Math.sin(TAU * 33 * t), overtones: [1, 0.7, 0.3], shape: swell(0.72, 0.05, 0.3), gain: 0.25, random: r }); noise(o, r, { gain: 0.8, hump: 0.7, from: 2600, q: 0.9, flutter: 0.9 }); }],
+  purr: [1.3, -21, (o, r) => { for (let i = 0; i < 27; i++) { const at = 0.02 + i * 0.044; const g = Math.sin((i / 27) * Math.PI); thump(o, { at, gain: 0.7 * g, from: 150, to: 84, drop: 0.014, decay: 0.022, drive: 1.3 }); noise(o, r, { at, gain: 0.16 * g, decay: 0.012, from: 620, q: 1.2 }); } hall(o, 0.3); }],
 };
 
 /** Half the samples, with what they can't hold taken out first. */

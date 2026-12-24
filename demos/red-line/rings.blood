@@ -1,0 +1,195 @@
+/// Brass rings on the fast run. Hands come out of the walls and hold them out, as the arm beside an old
+/// merry-go-round did, and whoever has a hand in the right place when one goes by has caught it.
+namespace red_line
+
+pub const HELD_OUT: u64 = 13
+/// The last one is gold, and held out from above.
+pub const GOLDEN: u64 = 12
+/// How far past the ring's middle a hand still has it, in metres.
+priv const CATCH: f32 = 0.25
+
+/// Metres after the drop, to the right of the seat, and up from the rails. Either hand has as many as the other.
+priv const PLACES: [(f32, f32, f32); 13] = [
+    (20.0, -0.66, 1.40), (24.0, 0.66, 1.40), (28.0, -0.66, 1.40), (32.0, 0.66, 1.40)
+    (37.5, -0.64, 1.52), (37.5, 0.64, 1.52)
+    (43.0, -0.68, 1.26), (46.5, -0.62, 1.56), (50.5, 0.68, 1.26), (54.0, 0.62, 1.56)
+    (59.5, -0.64, 1.52), (59.5, 0.64, 1.52)
+    (66.5, 0.0, 1.98),
+]
+/// Where the caught ones are put, over one another.
+pub const SPINDLE: math.Vec3 = math.Vec3 { x: 0.125, y: 1.030, z: -0.745 }
+/// Up the scale of the waltz, a step for each.
+priv const STEPS: [u32; 13] = [69, 70, 72, 74, 76, 77, 79, 81, 82, 84, 86, 88, 93]
+priv const SLEEVES: [u32; 4] = [0xff28_20a0, 0xff38_6828, 0xff60_3018, 0xff50_2870]
+
+pub struct Rings {
+    rings: bxr.Batch
+    arms: bxr.Batch
+    left: bxr.Batch
+    right: bxr.Batch
+    at: [bxr.input.Pose; 13]
+    from: [math.Vec3; 13]
+    /// How long ago each was caught, or below 0.
+    since: [f32; 13]
+    order: [u32; 13]
+    /// Where it was when it was caught, in the carriage's space, and where it was a frame ago.
+    had: [math.Vec3; 13]
+    last: [math.Vec3; 13]
+    pub count: u32
+    shown: bool
+}
+
+pub fn Rings.new(mut w: bxr.World, paints: Paints, bones: Bones, t: Track) -> Rings {
+    let ring = bxr.geo.torus(0.100, 0.0135, 22, 7).transformed(math.Transform.from_rotation_x(std.f32.HALF_PI))
+    stage_light(mut ring) { _, _ => 1.0 }
+    let o = math.Vec3.ZERO
+    let r = Rings {
+        rings: w.spawn_batch(w.mesh(ring), paints.all[BRASS], HELD_OUT), arms: w.spawn_batch(bones.sleeve, bones.cloth, HELD_OUT)
+        left: w.spawn_batch(bones.hand[0], bones.bone, 6), right: w.spawn_batch(bones.hand[1], bones.bone, 7)
+        at: [bxr.input.Pose.IDENTITY; 13], from: [o; 13], since: [-1.0; 13], order: [0; 13], had: [o; 13], last: [v3(0.0, 0.0, -99.0); 13], count: 0, shown: true
+    }
+    let c = w.colors(r.arms)
+    for i in 0..HELD_OUT {
+        let (m, x, y) = PLACES[i]
+        let f = t.frame(DROP + m)
+        r.at[i] = bxr.input.Pose { pos: f.point(v3(x, y, 0.0)), rot: f.rot }
+        r.from[i] = f.point(if i == GOLDEN { v3(0.10, 3.95, 0.0) } else { v3(std.f32.signum(x) * 2.13, y - 0.16, 0.0) })
+        c[i] = SLEEVES[i % 4]
+    }
+    r.hide(mut w)
+    r
+}
+
+pub fn Rings.again(mut r: Rings) {
+    r.count = 0
+    for i in 0..HELD_OUT { r.since[i] = -1.0; r.last[i] = v3(0.0, 0.0, -99.0) }
+}
+pub fn Rings.recall(mut r: Rings, mask: u32) {
+    r.again()
+    for i in 0..HELD_OUT { if (mask & (1u32 << i.to_u32())) != 0 { r.since[i] = 9.0; r.order[i] = r.count; r.count += 1 } }
+}
+pub fn Rings.mask(r: Rings) -> u32 { let n: u32 = 0; for i in 0..HELD_OUT { if r.since[i] >= 0.0 { n |= 1u32 << i.to_u32() } }; n }
+
+priv fn Rings.hide(mut r: Rings, mut w: bxr.World) {
+    if !r.shown { return }
+    r.shown = false
+    for b in [r.rings, r.arms, r.left, r.right] { w.show_first(b, 0) }
+}
+
+/// Which one a line of sight on a page meets, while it is near enough to snatch at.
+pub fn Rings.aimed_at(r: Rings, n: Now, from: math.Vec3, way: math.Vec3) -> Option<u64> {
+    let best: f32 = 1.0
+    let pick: Option<u64> = .None
+    if n.at < DROP || n.at > NAVE { return .None }
+    for i in 0..HELD_OUT {
+        let ahead = DROP + PLACES[i].0 - n.at
+        if r.since[i] >= 0.0 || ahead < 0.3 || ahead > 9.0 { continue }
+        let a = aimed(from, way, r.at[i].pos, 0.20)
+        if a < best { best = a; pick = .Some(i) }
+    }
+    pick
+}
+
+/// Has one, from wherever it is now.
+pub fn Rings.take(mut r: Rings, mut w: bxr.World, n: Now, i: u64, snd: Sounds) {
+    if r.since[i] >= 0.0 { return }
+    r.since[i] = 0.0
+    r.had[i] = to_local(n.car, r.at[i].pos)
+    r.order[i] = r.count
+    let step = STEPS[std.num.min(r.count, 12).to_u64()]
+    r.count += 1
+    let at = n.car.point(v3(r.had[i].x, 1.45, -0.55))
+    w.sound(snd.box, at, 1.0, pitch(step + 12, 84))
+    w.sound(snd.tick, at, 1.0, 1.5)
+    if i == GOLDEN {
+        for k in 0..3u32 { w.sound(snd.box, at, 0.8, pitch(86 + [0u32, 4, 7][k.to_u64()], 84)) }
+        w.sound(snd.bell, at, 0.8, 1.19)
+    }
+}
+
+/// Holds them out and lets hands take them. Says which hand caught one just now.
+pub fn Rings.step(mut r: Rings, mut w: bxr.World, n: Now, snd: Sounds) -> Option<u64> {
+    let on = n.at > DROP - 1.0 && n.at < NAVE + 1.6
+    if !on && r.count == 0 { r.hide(mut w); return .None }
+    r.shown = true
+    let out: Option<u64> = .None
+    let k: u64 = 0
+    let (lefts, rights) = (0u64, 0u64)
+    let arms: u64 = 0
+    for i in 0..HELD_OUT {
+        let ahead = DROP + PLACES[i].0 - n.at
+        let caught = r.since[i] >= 0.0
+        if on && !caught && ahead < 6.0 {
+            let now = to_local(n.car, r.at[i].pos)
+            let was = r.last[i].z
+            r.last[i] = now
+            for h in 0..2u64 {
+                if r.since[i] >= 0.0 { continue }
+                // A frame of this is a hand's breadth, so what counts is whether it went by in between.
+                for p in [n.hands[h], n.palms[h]] {
+                    let hand = to_local(n.car, p)
+                    if now.z < hand.z - 0.10 || was > hand.z + 0.10 { continue }
+                    if math.Vec2.new(hand.x - now.x, hand.y - now.y).length() > CATCH { continue }
+                    r.take(mut w, n, i, snd)
+                    r.had[i] = v3(now.x, now.y, hand.z)
+                    out = .Some(h)
+                    break
+                }
+            }
+        }
+        // The arm shoots out of the wall as you come, and is gone again once it has been relieved of its ring.
+        let reach = ramp(25.0, 16.0, ahead) * ramp(-3.0, -1.5, ahead)
+        if r.since[i] >= 0.0 { r.since[i] += n.dt; reach *= ramp(0.45, 0.0, r.since[i]) }
+        let ring = r.at[i]
+        let way = ring.pos.sub(r.from[i])
+        let long = way.length()
+        way = way.scale(1.0 / long)
+        let wrist = r.from[i].add(way.scale((long - 0.300) * reach))
+        if on && reach > 0.01 {
+            // The sleeve ends before the bone it was made for does.
+            put_rod(mut w, r.arms, arms, r.from[i], r.from[i].add(wrist.sub(r.from[i]).scale(1.18)), 1.35, 0.9)
+            let ink = w.colors(r.arms)
+            ink[arms] = SLEEVES[i % 4]
+            arms += 1
+            let from_left = r.from[i].sub(ring.pos).dot(ring.rot.mul_vec3(math.Vec3.X)) < 0.0
+            let b = if from_left { r.left } else { r.right }
+            let j = if from_left { lefts } else { rights }
+            let p = w.positions(b)
+            p[j] = wrist
+            let q = w.rotations(b)
+            q[j] = bxr.anim.look_rotation(way, ring.rot.mul_vec3(if i == GOLDEN { math.Vec3.Z } else { v3(0.0, 0.6, 0.8) }))
+            let s = w.scales(b)
+            s[j] = math.Vec3.splat(1.55)
+            if from_left { lefts += 1 } else { rights += 1 }
+        }
+        // The ring itself: held out, or on its way to the spindle, or on it.
+        let there = ring.point(math.Vec3.ZERO).sub(way.scale((long - 0.300) * (1.0 - reach)))
+        let rot = ring.rot.mul(math.Quat.from_rotation_y(0.35 * std.f32.sin(n.time * 5.0 + i.to_f32())))
+        let size: f32 = if i == GOLDEN { 1.25 } else { 1.0 }
+        if r.since[i] >= 0.0 {
+            let u = ramp(0.06, 0.62, r.since[i])
+            let rest = SPINDLE.add(v3(0.0, 0.0135 * r.order[i].to_f32(), 0.0))
+            let local = r.had[i].lerp(rest, u).add(v3(0.0, 0.22 * std.f32.sin(u * std.f32.PI), 0.0))
+            there = n.car.point(local)
+            rot = n.car.rot.mul(math.Quat.from_rotation_x(u * std.f32.HALF_PI * 5.0))
+            size = between(size, 0.44, u)
+            // The last hop on to the others.
+            let landed = r.since[i] - 0.62
+            if landed >= 0.0 && landed - n.dt < 0.0 && n.dt > 0.0 { w.sound(snd.tick, there, 0.6, 1.8 + 0.05 * r.order[i].to_f32()) }
+        } else if !on || reach <= 0.01 { continue }
+        let p = w.positions(r.rings)
+        p[k] = there
+        let q = w.rotations(r.rings)
+        q[k] = rot
+        let s = w.scales(r.rings)
+        s[k] = math.Vec3.splat(size)
+        let c = w.colors(r.rings)
+        c[k] = if i == GOLDEN { bxr.rgba(1.0, 0.92, 0.45, 1.0) } else { bxr.rgba(1.0, 0.80, 0.62, 1.0) }
+        k += 1
+    }
+    w.show_first(r.rings, k)
+    w.show_first(r.arms, arms)
+    w.show_first(r.left, lefts)
+    w.show_first(r.right, rights)
+    out
+}
