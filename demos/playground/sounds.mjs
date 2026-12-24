@@ -52,6 +52,15 @@ const SOUNDS = {
       noise(out, random, { gain: 0.5, hump: out.length / RATE, from: 1500, q: 1.2 });
     },
   },
+  BOOM: {
+    says: 'A barrel of powder going off, and the ground giving it back.', rate: 6000, length: 1.2, level: -13, once: true,
+    make(out, random) {
+      noise(out, random, { gain: 1.0, attack: 0.001, decay: 0.05, from: 2600, to: 300, sweep: 0.10, q: 0.6, type: 'low' });
+      noise(out, random, { gain: 1.3, attack: 0.004, decay: 0.32, from: 420, to: 70, sweep: 0.5, q: 0.7, type: 'low' });
+      let a = 0;
+      for (let i = 0; i < out.length; i++) { const t = i / RATE; a += (2 * Math.PI * (34 + 70 * Math.exp(-t / 0.07))) / RATE; out[i] = Math.tanh((out[i] + 1.3 * Math.sin(a) * Math.exp(-t / 0.30)) * 1.5) * Math.min(1, (1.2 - t) / 0.2); }
+    },
+  },
   CHOP: {
     says: 'One blade of a rotor going by.', rate: 6000, length: 0.2, level: -19, once: true,
     make(out, random) {

@@ -1,0 +1,269 @@
+/// What a first visit finds, and the challenges, each won by a driver who only has sticks and triggers.
+namespace playground
+
+priv fn Sim.hold_pads(mut s: Sim) {
+    for i in 0..2u64 {
+        s.f.hands[i].kind = bxr.abi.HAND_CONTROLLER
+        s.f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+        s.f.hands[i].grip = bxr.input.Pose { pos: math.Vec3.new(if i == 0 { -0.2 } else { 0.2 }, 1.1, -0.35), rot: math.Quat.IDENTITY }
+        s.f.hands[i].aim = s.f.hands[i].grip
+    }
+}
+
+/// How far to the right a place is of where a thing heads, in radians, and how far away over the ground.
+priv fn bearing(t: bxr.craft.Thing, to: math.Vec3) -> (f32, f32) {
+    let way = to.sub(t.pos)
+    let nose = t.rot.mul_vec3(math.Vec3.NEG_Z)
+    let off = bxr.input.wrap_angle(std.f32.atan2(way.x, -way.z) - std.f32.atan2(nose.x, -nose.z))
+    (off, std.f32.sqrt(way.x * way.x + way.z * way.z))
+}
+
+/// Plays one until it is over. `skill` is how much of the throttle they dare to use.
+priv fn Sim.compete(mut s: Sim, which: u64, skill: f32, most: f32) -> f32 {
+    s.hold_pads()
+    for h in 0..2u64 { s.f.hands[h].stick = math.Vec2.ZERO; s.f.hands[h].trigger = 0.0; s.f.hands[h].buttons = 0 }
+    let was: f32 = 0.0
+    s.g.play(mut s.w, which)
+    s.run(2.2)
+    assert s.g.trial.on() && s.g.trial.which == which && s.g.ride.riding()
+    let gone: f32 = 0.0
+    while gone < most && s.g.trial.phase != .Done {
+        let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return 0.0 }
+        let t = s.g.yard.things[i]
+        let left = math.Vec2.ZERO
+        let right = math.Vec2.ZERO
+        let pedals = math.Vec2.ZERO
+        match which {
+            JUMP => {
+                let to = math.Vec3.new(0.0, 0.0, -260.0)
+                for k in 0..STRIPS { if !s.g.trial.met[k] && t.pos.z > s.g.trial.spots[k].z + 1.0 && k.to_f32() < skill * 4.0 { to = s.g.trial.spots[k]; break } }
+                // Whoever leaves the strips out drives beside them.
+                if to.z == -260.0 { to = math.Vec3.new(-3.9, 0.0, t.pos.z - 28.0) }
+                let (off, _) = bearing(t, to)
+                left.x = std.f32.clamp(off * 6.0 + (off - was) * 20.0, -1.0, 1.0)
+                was = off
+                pedals.y = 1.0
+            }
+            RINGS | AIR => {
+                let to = s.g.trial.spots[s.g.trial.ring]
+                let (off, far) = bearing(t, to)
+                let swing = bxr.input.wrap_angle(off - was)
+                was = off
+                left.x = std.f32.clamp(off * 1.3 + swing * 9.0, -1.0, 1.0)
+                let up = std.f32.clamp((to.y - t.pos.y - t.middle.y) * (if which == AIR { 0.09 } else { 0.4 }), -1.0, 1.0)
+                left.y = up
+                if which == RINGS { right.y = std.f32.clamp((std.f32.min(skill * 40.0, 7.0 + far * 0.5) * std.f32.clamp(1.3 - off.abs(), 0.1, 1.0) - t.speed) * 0.25, -1.0, 1.0) }
+            }
+            _ => {}
+        }
+        s.f.hands[0].stick = math.Vec2.new(left.x, -left.y)
+        s.f.hands[1].stick = math.Vec2.new(right.x, -right.y)
+        s.f.hands[1].trigger = pedals.y
+        s.f.hands[1].buttons = if pedals.y > 0.5 { bxr.abi.BTN_TRIGGER } else { 0 }
+        s.run(0.06)
+        gone += 0.06
+    }
+    dbg("${PLAY_NAMES[which]} at $skill: ${s.g.trial.score}, medal ${s.g.trial.medal}, ring ${s.g.trial.ring}, after $gone s")
+    s.g.trial.score
+}
+
+test "the big jump is worth more with every strip" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    assert s.compete(JUMP, 0.0, 30.0) > 0.0
+    assert s.g.trial.ring == 0 && s.g.trial.medal <= 1
+    assert s.compete(JUMP, 1.0, 30.0) >= GOALS[JUMP][2]
+    assert s.g.trial.ring == STRIPS && s.g.trial.medal == 3 && s.g.trial.record
+}
+
+test "the rings are flown by helicopter" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    assert s.compete(RINGS, 0.45, 100.0) > 25.0
+    assert s.g.trial.phase == .Done && s.g.trial.medal >= 1
+}
+
+test "the rings are flown by plane" {
+    let s = start(bxr.abi.MODE_VR)
+    s.run(0.1)
+    assert s.compete(AIR, 1.0, 120.0) > 30.0
+    assert s.g.trial.phase == .Done && s.g.trial.medal >= 1
+}
+
+test "a demolition counts what fell, and barrels help" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    s.g.play(mut s.w, SMASH)
+    s.run(5.0)
+    assert s.g.trial.phase == .Ready && s.g.trial.homes.len() > 60
+    // Without a shot nothing counts.
+    assert s.g.trial.score == 0.0
+    s.f.desktop.move_z = -1.0
+    s.run(0.6)
+    s.f.desktop.move_z = 0.0
+    assert s.g.trial.phase == .Go
+    s.run(1.0)
+    assert s.g.trial.score == 0.0
+    let barrels: u64 = 0
+    for i in 0..s.g.yard.things.len() { if is_powder(s.g.yard.things[i].name) { barrels += 1; if barrels == 1 { s.g.light_fuse(i, 0.0) } } }
+    assert barrels == 7
+    s.run(4.0)
+    dbg("after one barrel: ${s.g.trial.score}% of ${s.g.trial.homes.len()}")
+    assert s.g.trial.score > 0.0 && s.g.trial.phase == .Go
+    for i in 0..s.g.yard.things.len() { if is_powder(s.g.yard.things[i].name) { s.g.light_fuse(i, 0.0) } }
+    s.run(4.0)
+    dbg("after all barrels: ${s.g.trial.score}%")
+    s.run(70.0)
+    assert s.g.trial.phase == .Done
+}
+
+test "the time trial is timed, and its best is kept for another visit" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    s.g.play(mut s.w, LAP)
+    s.run(2.5)
+    assert s.g.trial.on() && s.g.track.shown && s.g.ride.riding()
+    let .Some(i) = s.g.yard.find(s.g.trial.mount) else { assert false; return }
+    s.g.yard.things[i].plan.pilot = .Race
+    for eager in [1.0f32, 1.4] {
+        s.g.yard.things[i].eager = eager
+        let laps = s.g.track.race.laps
+        let gone: f32 = 0.0
+        while gone < 90.0 && s.g.track.race.laps < laps + 1 { s.run(0.5); gone += 0.5 }
+        dbg("a lap at $eager: ${lap_time(s.g.track.race.last)}, medal ${s.g.trial.medals[LAP]}")
+    }
+    let best = s.g.trial.best[LAP]
+    assert best > 15.0
+    let kept = s.w.saved(MEDAL_SHELF) ?? ""
+    let t = first_visit(bxr.abi.MODE_FLAT)
+    t.w.restore(MEDAL_SHELF, kept)
+    t.run(0.1)
+    assert (t.g.trial.best[LAP] - best).abs() < 0.01 && t.g.trial.medals[LAP] == s.g.trial.medals[LAP]
+}
+
+test "a first visit finds things to drive and to shoot, and whoever comes back to an empty plain doesn't" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    assert s.g.hello.fresh() && s.g.yard.things.len() == WELCOME.len() && s.g.blaster.on
+    // It is theirs from the first change, and nothing is kept before that.
+    s.run(3.0)
+    assert s.w.saved(SHELF) is .None
+    assert std.text.contains(s.ask("things", "{}"), "Nothing yet")
+    // Nothing of it can be undone, because nobody did it.
+    assert s.g.undo.steps.is_empty()
+    let _ = s.ask("world", "{\"remove\":\"all\"}")
+    assert s.g.yard.things.is_empty() && !s.g.blaster.on
+    s.run(2.0)
+    let kept = s.w.saved(SHELF) ?? ""
+    assert kept != ""
+    let t = first_visit(bxr.abi.MODE_FLAT)
+    t.w.restore(SHELF, kept)
+    t.run(0.2)
+    assert t.g.yard.things.is_empty() && !t.g.blaster.on && !t.g.hello.fresh()
+    // In a room it is smaller, and a track needs the room it takes.
+    let r = first_visit(bxr.abi.MODE_AR)
+    r.run(0.1)
+    assert r.g.yard.things.len() == WELCOME_SMALL.len()
+    let u = first_visit(bxr.abi.MODE_FLAT)
+    u.run(0.1)
+    let _ = u.ask("track", "{\"shape\":\"oval\"}")
+    assert u.g.yard.things.is_empty() && u.g.track.shown
+}
+
+test "what they build beside the first things is kept with them" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("build", "{\"from\":\"crane\"}")
+    s.run(3.0)
+    assert !s.g.hello.fresh()
+    let kept = s.w.saved(SHELF) ?? ""
+    let t = first_visit(bxr.abi.MODE_FLAT)
+    t.w.restore(SHELF, kept)
+    t.run(0.2)
+    // What stood where the crane went made room for it, and the rest is there.
+    assert t.g.yard.things.len() == s.g.yard.things.len() && t.g.yard.things.len() > 8 && t.g.blaster.on
+    assert t.g.find_thing("crane") is .Some(_)
+}
+
+test "a challenge puts away what stood there, and brings it back" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    let _ = s.ask("track", "{\"shape\":\"oval\"}")
+    let _ = s.ask("build", "{\"from\":\"crane\",\"at\":[30,-20]}")
+    let _ = s.ask("world", "{\"gravity\":3}")
+    s.run(2.5)
+    let steps = s.g.undo.steps.len()
+    let g = s.g.yard.phys.gravity.y
+    let .Some(first) = s.g.find_thing("crane") else { assert false; return }
+    let stood = s.g.yard.things[first].pos
+    for which in [JUMP, SMASH, RINGS, AIR, LAP] {
+        assert std.text.contains(s.ask("play", "{\"name\":\"${PLAY_NAMES[which]}\"}"), "being set out")
+        s.run(1.5)
+        assert s.g.trial.on() && s.g.trial.which == which && s.g.ride.riding()
+        assert s.g.find_thing("crane") is .None && s.g.yard.phys.gravity.y < -9.0
+        // Whoever leaves the page now finds what they had built, and nothing of the challenge.
+        let t = first_visit(bxr.abi.MODE_FLAT)
+        t.w.restore(SHELF, s.g.kept(false))
+        t.run(0.2)
+        assert t.g.yard.things.len() == 1 && t.g.track.shown && !t.g.trial.on()
+        assert t.g.find_thing("crane") is .Some(_)
+    }
+    let _ = s.ask("play", "{\"stop\":true}")
+    s.run(1.5)
+    assert !s.g.trial.on() && !s.g.ride.riding() && s.g.yard.things.len() == 1 && s.g.track.shown
+    let .Some(i) = s.g.find_thing("crane") else { assert false; return }
+    let p = s.g.yard.things[i].pos
+    dbg("stood ${metre(stood.x)} ${metre(stood.z)}, stands ${metre(p.x)} ${metre(p.z)}")
+    assert p.distance(stood) < 0.3
+    assert s.g.undo.steps.len() == steps && s.g.yard.phys.gravity.y == g
+    // An order for the plain ends one at once.
+    s.g.play(mut s.w, JUMP)
+    s.run(1.5)
+    let _ = s.ask("world", "{\"undo\":1}")
+    assert !s.g.trial.on() && s.g.find_thing("runway") is .None
+}
+
+test "one powder barrel sets off the next" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.run(0.1)
+    for x in ["0", "3", "6"] { let _ = s.ask("build", "{\"from\":\"powder barrel\",\"at\":[$x,-12]}") }
+    let _ = s.ask("build", "{\"from\":\"powder barrel\",\"at\":[60,-12]}")
+    let _ = s.ask("build", "{\"from\":\"powder barrel\",\"name\":\"rain barrel\",\"at\":[0,-14.5]}")
+    s.run(2.0)
+    assert s.g.yard.things.len() == 5
+    s.g.light_fuse(0, 0.0)
+    s.run(2.0)
+    // The far one stands, and one with another name is a barrel and nothing more.
+    assert s.g.yard.things.len() == 2
+    assert s.g.find_thing("rain barrel") is .Some(_)
+}
+
+test "nothing is taken from the heap while the first things stand, nor while somebody flies through rings" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.run(8.0)
+    let before = std.perf.heap_allocs()
+    s.run(1.0)
+    dbg("standing ${std.perf.heap_allocs() - before}")
+    assert std.perf.heap_allocs() == before
+    s.g.play(mut s.w, RINGS)
+    s.run(8.0)
+    s.f.desktop.keys = bxr.abi.KEY_SPACE
+    s.run(4.0)
+    before = std.perf.heap_allocs()
+    s.run(1.0)
+    // The clock beside the speed is written ten times a second, and nothing else is.
+    dbg("flying ${std.perf.heap_allocs() - before}")
+    assert std.perf.heap_allocs() - before <= 40
+}
+
+test "whoever is on foot sees which seat they can take" {
+    let s = first_visit(bxr.abi.MODE_FLAT)
+    s.f.head.pos = math.Vec3.new(1.6, 1.6, -0.9)
+    s.run(1.0)
+    assert s.g.hello.over is .Some(_)
+    s.f.desktop.keys = bxr.abi.KEY_E
+    s.run(0.1)
+    s.f.desktop.keys = 0
+    s.run(1.0)
+    assert s.g.ride.riding() && s.g.hello.over is .None
+}

@@ -8,6 +8,9 @@ const THINGS = [
 ];
 const TRACKS = [['Oval', 'oval'], ['Kart track', 'kart'], ['Circuit', 'circuit'], ['Mountain road', 'mountain'], ['Figure of eight', 'figure eight']];
 
+/** What there is a medal for, besides the race. */
+const PLAYS = ['Time trial', 'Big jump', 'Demolition', 'Ring flight', 'Air race'];
+
 const make = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
   node.append(...children);
@@ -18,6 +21,8 @@ const world = document.querySelector('blood-xr');
 
 /** Tells the running world something. The buttons wait until there is one. */
 function ask(tool, args) {
+  // Only what hovers needs a pedal that lifts.
+  if (args.from || args.name || args.shape || args.race) document.body.classList.toggle('lifts', args.from === 'helicopter' || args.name === 'Ring flight');
   world.app?.x.restore('@do', `${tool} ${JSON.stringify(args)}`);
   focus();
 }
@@ -41,6 +46,8 @@ const more = button('Take something', () => open(shelf.hidden));
 more.setAttribute('aria-controls', 'shelf');
 const shut = (f) => () => { open(false); f(); };
 shelf.append(
+  make('h2', { textContent: 'For a medal' }),
+  make('div', { className: 'grid' }, ...PLAYS.map((name) => button(name, shut(() => ask('play', { name })))), button('Stop playing', shut(() => ask('play', { stop: true })))),
   make('h2', { textContent: 'Tracks, with a car on the line' }),
   make('div', { className: 'grid' }, ...TRACKS.map(([label, shape]) => button(label, shut(() => ask('track', { shape, car: 'comet hopper', ride: true }))))),
   make('h2', { textContent: 'Things' }),
@@ -61,6 +68,8 @@ world.addEventListener('pointerdown', () => open(false));
 
 // Fingers have no keys, so they get pedals.
 if (matchMedia('(pointer: coarse)').matches) {
+  // What the world says about driving names these and not keys.
+  const tell = setInterval(() => { if (world.app) { clearInterval(tell); world.app.x.restore('@touch', '1'); } }, 200);
   const pedal = (label, code, name) => {
     const b = make('button', { type: 'button', textContent: label, ariaLabel: name, className: 'pedal' });
     const hold = (down) => (e) => { e.preventDefault(); if (down) { b.setPointerCapture?.(e.pointerId); focus(); } key(code, down); };
@@ -71,5 +80,5 @@ if (matchMedia('(pointer: coarse)').matches) {
   };
   document.body.append(
     make('div', { className: 'pedals left' }, pedal('◀', 'KeyA', 'Left'), pedal('▶', 'KeyD', 'Right')),
-    make('div', { className: 'pedals right' }, pedal('Fire', 'ShiftLeft', 'Fire'), pedal('Brake', 'KeyS', 'Brake'), pedal('Go', 'KeyW', 'Go')));
+    make('div', { className: 'pedals right' }, pedal('Fire', 'ShiftLeft', 'Fire'), pedal('Up', 'Space', 'Up'), pedal('Brake', 'KeyS', 'Brake'), pedal('Go', 'KeyW', 'Go')));
 }

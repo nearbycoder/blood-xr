@@ -27,6 +27,8 @@ pub struct Contest {
     lamps: Vec<bxr.Entity>
     big: bxr.ui.Text
     small: bxr.ui.Text
+    /// Dark glass behind the small words.
+    plate: bxr.Entity
     shown: str = ""
     /// Seconds the words in front of them stay.
     stays: f32 = 0.0
@@ -54,10 +56,13 @@ pub fn Contest.new(mut w: bxr.World, kit: bxr.ui.Kit) -> Contest {
     }
     let far = bxr.input.Pose { pos: math.Vec3.new(0.0, -5.0, 0.0), rot: math.Quat.IDENTITY }
     let big = bxr.ui.Text.new(mut w, kit, "", far, bxr.ui.TextStyle { size: 0.16, color: 0xfff6e6, align: .Center })
-    let small = bxr.ui.Text.new(mut w, kit, "", far, bxr.ui.TextStyle { size: 0.034, color: 0xffd9a0, align: .Center })
+    let small = bxr.ui.Text.new(mut w, kit, "", far, bxr.ui.TextStyle { size: SMALL, color: 0xfff0d6, align: .Center, anchor: .Middle })
     big.show(mut w, false)
     small.show(mut w, false)
-    Contest { lamps, big, small }
+    let glass = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: math.Vec3.new(0.012, 0.008, 0.010), opacity: 0.55, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE })
+    let plate = hidden(mut w, w.mesh(bxr.geo.quad(1.0, 1.0)), glass)
+    w.set_pickable(plate, false)
+    Contest { lamps, big, small, plate }
 }
 
 /// `1st`, `2nd`, `3rd`, `4th`.
@@ -102,11 +107,22 @@ priv fn Contest.shine(c: Contest, mut w: bxr.World, road: bxr.phys.Road, lit: u6
 
 priv fn Contest.dim(c: Contest, mut w: bxr.World) { for e in c.lamps { w.set_shown(e, false) } }
 
+/// How high the small letters are.
+const SMALL: f32 = 0.046
+
 /// Says something large in front of whoever drives, for a while.
-priv fn Contest.say(mut c: Contest, mut w: bxr.World, big: str, small: str, seconds: f32) {
+@inline(never)
+fn Contest.say(mut c: Contest, mut w: bxr.World, big: str, small: str, seconds: f32) {
     if big != c.shown { c.shown = big.clone(); c.big.set(mut w, big) }
     c.small.set(mut w, small)
     c.stays = seconds
+}
+
+/// Counts something large in front of them, a frame after the other, without making words of it.
+fn Contest.count(mut c: Contest, mut w: bxr.World, n: i64) {
+    if c.shown != "#" { c.shown = "#"; c.small.set(mut w, "metres") }
+    c.big.set_int(mut w, "", n)
+    c.stays = 0.6
 }
 
 fn Contest.stop(mut c: Contest, mut w: bxr.World) {
@@ -233,9 +249,15 @@ priv fn Game.beep(mut g: Game, mut w: bxr.World, pitch: f32) {
 priv fn Game.home_again(mut g: Game, mut w: bxr.World, n: u64) {
     let place = g.contest.place(n)
     g.contest.stage = .Over
+    let medal: u32 = 0
+    // A race against one or two is no race.
+    if g.contest.racers.len() > 3 { medal = g.trial.award(mut w, RACE, place.to_f32()) }
+    g.result_in = 3.4
+    g.trial.score_of_race = place.to_f32()
     let words = if place == 1 { "You won!" } else { "${nth(place)} of ${g.contest.racers.len()}" }
     g.contest.say(mut w, words, "${g.contest.laps} laps in ${lap_time(g.contest.racers[n].done)}", 9.0)
     w.sound_near(if place == 1 { bxr.abi.SND_CHIME } else { bxr.abi.SND_WHOOSH }, 0.8, if place == 1 { 1.0 } else { 0.8 })
+    if medal > 0 { g.cheer(mut w, medal) }
     if place == 1 { w.sound_near(bxr.abi.SND_CHIME, 0.7, 1.5); g.dust.blast(g.track.road.stations[0].pos.add(math.Vec3.Y.scale(9.0)), 5.0) }
 }
 
@@ -245,11 +267,18 @@ priv fn Game.show_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let on = g.contest.stays > 0.0 && g.ride.riding()
     g.contest.big.show(mut w, on)
     g.contest.small.show(mut w, on)
+    w.set_shown(g.contest.plate, on && g.contest.small.block.width > 0.0)
     if !on { return }
     let turned = math.Quat.from_rotation_y(g.ride.turned)
-    let at = g.ride.home.add(turned.mul_vec3(math.Vec3.new(0.0, 0.42, -2.6)))
+    let at = g.ride.home.add(turned.mul_vec3(math.Vec3.new(0.0, 0.62, -2.6)))
     g.contest.big.place(mut w, f.rig.to_world(bxr.input.Pose { pos: at, rot: turned }))
-    g.contest.small.place(mut w, f.rig.to_world(bxr.input.Pose { pos: at.sub(math.Vec3.Y.scale(0.17)), rot: turned }))
+    // Words alone hang where the large ones would, over the horizon.
+    let low: f32 = if g.contest.shown == "" { 0.0 } else { 0.18 + std.f32.max(g.contest.big.block.height - 0.16, 0.0) }
+    let under = f.rig.to_world(bxr.input.Pose { pos: at.sub(math.Vec3.Y.scale(low)), rot: turned })
+    g.contest.small.place(mut w, under)
+    w.set_pos(g.contest.plate, under.point(math.Vec3.new(0.0, 0.0, -0.01)))
+    w.set_rot(g.contest.plate, under.rot)
+    w.set_scale(g.contest.plate, math.Vec3.new(g.contest.small.block.width + 0.10, g.contest.small.block.height + 0.07, 1.0))
 }
 
 /// What the driver reads: `3rd of 6`, and the lap.

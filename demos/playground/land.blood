@@ -33,7 +33,30 @@ pub struct Land {
     bright: f32 = 1.0
     /// The hour the light was last worked out for.
     lit: f32 = -1.0
+    /// Red rocks with pale bands, far out: two pieces each, and what a plane flies into.
+    rocks: Vec<bxr.Entity>
+    walls: Vec<bxr.phys.BodyId> = []
+    /// The road they were last put clear of.
+    clear_of: f32 = -1.0
+    tufts: bxr.Batch
+    stones: bxr.Batch
+    /// Where the plants and stones are: the square each belongs to, its place, and its size.
+    cells: Vec<Spot>
+    turn: u64 = 0
 }
+
+/// What grows or lies in one square of the ground.
+@derive(Copy)
+struct Spot { x: i32 = 1048576, z: i32 = 1048576, at: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, size: f32 = 0.0 }
+
+/// Squares along one side of the patch round whoever looks, and how wide each is.
+const ACROSS: u64 = 26
+const SQUARE: f32 = 5.6
+/// Where the rocks stand, how wide and how high they are.
+const ROCKS: [[f32; 4]; 8] = [
+    [215.0, -690.0, 105.0, 92.0], [395.0, -600.0, 62.0, 118.0], [-640.0, -690.0, 150.0, 74.0], [760.0, -230.0, 130.0, 104.0]
+    [-800.0, -160.0, 84.0, 122.0], [-560.0, 560.0, 140.0, 80.0], [120.0, 830.0, 110.0, 100.0], [640.0, 500.0, 70.0, 132.0]
+]
 
 /// The hour it is for someone who hasn't asked for another.
 pub const MORNING: f32 = 9.5
@@ -119,11 +142,30 @@ pub fn Land.new(mut w: bxr.World, puff: u32, grit: u32) -> Land {
     let lake = w.spawn(floor, water_look, math.Vec3.ZERO)
     w.set_shown(lake, false)
     w.set_pickable(lake, false)
-    let hills = w.spawn(w.mesh(hill_mesh()), w.material(bxr.Material { color: c(0.20, 0.20, 0.13), roughness: 0.95 }), math.Vec3.ZERO)
+    let hills = w.spawn(w.mesh(hill_mesh()), w.material(bxr.Material { color: c(0.30, 0.17, 0.10), roughness: 0.95 }), math.Vec3.ZERO)
     w.set_pickable(hills, false)
     let fluff = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, texture: puff, color: math.Vec3.splat(9.0), flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED })
     let clouds = w.spawn_batch(w.mesh(bxr.geo.quad(1.0, 1.0)), fluff, CLOUDS * PUFFS_EACH)
-    Land { grit, hills, clouds, lines, plain, grid, sun, glow, stars, star_dirs, lake, water_look, skin }
+    let red = w.material(bxr.Material { color: c(0.36, 0.10, 0.04), roughness: 0.95 })
+    let pale = w.material(bxr.Material { color: c(0.56, 0.28, 0.14), roughness: 0.95 })
+    let sides = w.mesh(rock_mesh(false))
+    let bands = w.mesh(rock_mesh(true))
+    let rocks: Vec<bxr.Entity> = []
+    for k in 0..ROCKS.len() { for part in 0..2u64 {
+        let e = w.spawn(if part == 0 { sides } else { bands }, if part == 0 { red } else { pale }, c(ROCKS[k][0], 0.0, ROCKS[k][1]))
+        w.set_scale(e, c(ROCKS[k][2], ROCKS[k][3], ROCKS[k][2] * (0.7 + 0.5 * luck(k, 11))))
+        w.set_rot(e, math.Quat.from_rotation_y(luck(k, 12) * std.f32.TAU))
+        w.set_pickable(e, false)
+        rocks.push(e)
+    } }
+    let tufts = w.spawn_batch(w.mesh(tuft_mesh()), w.material(bxr.Material { color: math.Vec3.ONE, roughness: 0.9, flags: bxr.abi.MATF_TWO_SIDED }), ACROSS * ACROSS)
+    let stones = w.spawn_batch(w.mesh(bxr.geo.icosphere(1.0, 0).flat_shaded()), w.material(bxr.Material { color: math.Vec3.ONE, roughness: 0.95 }), ACROSS * ACROSS)
+    let cells: Vec<Spot> = []
+    let hue = w.colors(tufts)
+    for i in 0..ACROSS * ACROSS { cells.push(Spot {}); let k = luck(i, 21); hue[i] = bxr.rgba(0.30 + 0.16 * k, 0.24 + 0.08 * k, 0.10 + 0.02 * k, 1.0) }
+    let grey = w.colors(stones)
+    for i in 0..ACROSS * ACROSS { let k = 0.7 + 0.5 * luck(i, 22); grey[i] = bxr.rgba(0.42 * k, 0.24 * k, 0.15 * k, 1.0) }
+    Land { rocks, tufts, stones, cells, grit, hills, clouds, lines, plain, grid, sun, glow, stars, star_dirs, lake, water_look, skin }
 }
 
 /// Dark and wet with veins that glow as much as the dark lets them, or pale and dry.
@@ -174,6 +216,148 @@ priv fn hill_mesh() -> bxr.geo.Mesh {
         }
     }
     m
+}
+
+/// How far out a rock of width and height one is at an angle, from its foot (0) to its top (1).
+priv fn rock_wide(a: f32, high: f32) -> f32 {
+    // Rubble below, then a wall in steps.
+    let wall = if high < 0.34 { 1.0 - 0.95 * high } else { 0.68 - 0.10 * std.f32.floor((high - 0.34) * 6.0) / 4.0 }
+    let fold = 0.10 * std.f32.sin(a * 3.0 + 1.0) + 0.06 * std.f32.sin(a * 7.0) + 0.045 * std.f32.sin(a * 13.0 + 2.0)
+    wall * (1.0 + fold)
+}
+
+/// A flat-topped rock. The pale half is the bands between the red ones.
+priv fn rock_mesh(pale: bool) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rows = [0.0f32, 0.12, 0.34, 0.50, 0.55, 0.74, 0.80, 0.96, 1.0]
+    let light = [false, false, true, false, true, false, true, false]
+    let n: u64 = 40
+    for k in 0..8u64 {
+        if light[k] != pale { continue }
+        for i in 0..n {
+            let a = i.to_f32() / n.to_f32() * std.f32.TAU
+            let b = (i + 1).to_f32() / n.to_f32() * std.f32.TAU
+            // Each row stands straight up from its own foot, so the ones above are steps.
+            let foot = rows[k]
+            let head = if k < 2 { rows[k + 1] } else { rows[k] }
+            let p = [ledge(a, foot, rows[k]), ledge(b, foot, rows[k]), ledge(b, head, rows[k + 1]), ledge(a, head, rows[k + 1])]
+            four(mut m, p, p[3].sub(p[0]).cross(p[1].sub(p[0])).normalize_or_zero(), true)
+            // The step up to the next, or the top.
+            let inner: f32 = if k == 7 { 0.0 } else { rows[k + 1] }
+            if k < 1 { continue }
+            let t = [p[3], p[2], if k == 7 { c(0.0, 1.0, 0.0) } else { ledge(b, inner, rows[k + 1]) }, if k == 7 { c(0.0, 1.0, 0.0) } else { ledge(a, inner, rows[k + 1]) }]
+            four(mut m, t, math.Vec3.Y, k < 7)
+        }
+    }
+    m
+}
+
+/// One side of a rock, or only the first half of it.
+@inline(never)
+priv fn four(mut m: bxr.geo.Mesh, p: [math.Vec3; 4], up: math.Vec3, whole: bool) {
+    let first = m.vertex(p[0], up, 0.0, 0.0)
+    for q in 1..4u64 { let _ = m.vertex(p[q], up, 0.0, 0.0) }
+    m.triangle(first, first + 2, first + 1)
+    if whole { m.triangle(first, first + 3, first + 2) }
+}
+
+@inline(never)
+priv fn ledge(a: f32, wide: f32, high: f32) -> math.Vec3 { let r = rock_wide(a, wide); c(std.f32.cos(a) * r, high, std.f32.sin(a) * r) }
+
+/// Dry grass: thin blades that lean out from one foot.
+priv fn tuft_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for k in 0..9u64 {
+        let a = k.to_f32() * 2.4
+        let out = c(std.f32.cos(a), 0.0, std.f32.sin(a))
+        let side = c(-out.z, 0.0, out.x).scale(0.045)
+        let foot = out.scale(0.10 + 0.08 * luck(k, 31))
+        let tip = foot.add(out.scale(0.25 + 0.3 * luck(k, 32))).add(math.Vec3.Y.scale(0.75 + 0.35 * luck(k, 33)))
+        // Lit like the ground under it, or half of it would be black.
+        let first = m.vertex(foot.sub(side), math.Vec3.Y, 0.0, 0.0)
+        let _ = m.vertex(foot.add(side), math.Vec3.Y, 0.0, 0.0)
+        let _ = m.vertex(tip, math.Vec3.Y, 0.0, 0.0)
+        m.triangle(first, first + 1, first + 2)
+    }
+    m
+}
+
+/// Plants and stones round whoever looks: they show how fast one goes. None grows on a road or a runway.
+fn Land.strew(mut l: Land, mut w: bxr.World, mut p: bxr.phys.Physics, f: bxr.input.Frame, road: bxr.phys.Road, laid: bool, strip: bool) {
+    let ar = f.mode == bxr.abi.MODE_AR
+    // The rocks make way for a road, and for whoever is in their own room.
+    let mark = if ar { -2.0 } else if laid { road.length } else { 0.0 }
+    if l.clear_of != mark {
+        l.clear_of = mark
+        for b in l.walls { p.remove(b) }
+        l.walls.clear()
+        for k in 0..ROCKS.len() {
+            let r = ROCKS[k]
+            let there = !ar
+            if there && laid { for s in road.stations { if math.Vec2.new(s.pos.x - r[0], s.pos.z - r[1]).length() < r[2] * 1.4 + 40.0 { there = false; break } } }
+            w.set_shown(l.rocks[k * 2], there)
+            w.set_shown(l.rocks[k * 2 + 1], there)
+            if there { l.walls.push(p.add(bxr.phys.Body { shape: .Box { half: c(r[2] * 0.5, r[3] * 0.5, r[2] * 0.5) }, kind: .Static, pos: c(r[0], r[3] * 0.5, r[1]) })) }
+        }
+        for q in mut l.cells { q.x = 1048576 }
+    }
+    let on = !ar && l.wet < 0.05
+    w.show_first(l.tufts, if on { ACROSS * ACROSS } else { 0 })
+    w.show_first(l.stones, if on { ACROSS * ACROSS } else { 0 })
+    if !on { return }
+    let side = ACROSS.to_i32()
+    let moved = false
+    let cx = std.f32.floor(f.head.pos.x / SQUARE).to_i32()
+    let cz = std.f32.floor(f.head.pos.z / SQUARE).to_i32()
+    for i in 0..ACROSS * ACROSS {
+        // Every square of the world has one place in the list, and the nearest that shares it has it.
+        let gx = (i % ACROSS).to_i32()
+        let gz = (i / ACROSS).to_i32()
+        let x = cx + wrapped(gx - cx + side / 2, side) - side / 2
+        let z = cz + wrapped(gz - cz + side / 2, side) - side / 2
+        let q = l.cells[i]
+        if q.x == x && q.z == z { continue }
+        moved = true
+        l.cells[i].x = x
+        l.cells[i].z = z
+        let at = c((x.to_f32() + bxr.geo.unit(bxr.geo.hash2(91, x, z))) * SQUARE, 0.0, (z.to_f32() + bxr.geo.unit(bxr.geo.hash2(92, x, z))) * SQUARE)
+        let much = bxr.geo.unit(bxr.geo.hash2(93, x, z))
+        // They grow in patches, and the ground before the start is bare.
+        let patch = bxr.geo.value2(94, at.x * 0.05, at.z * 0.05)
+        let free = much < 0.42 + patch * 0.9 && at.length() > 7.0 && !(strip && at.x.abs() < 10.0 && at.z < 14.0 && at.z > -345.0)
+        if free && laid { if road.find(at) is .Some(s) { let n = road.stations[s.station.to_u64()]; if s.aside.abs() < n.half + n.verge + 1.2 { free = false } } }
+        l.cells[i].at = at
+        l.cells[i].size = if free { 0.22 + 0.45 * much } else { 0.0 }
+    }
+    let head = f.head.pos
+    if moved {
+        let tuft = w.positions(l.tufts)
+        for i in 0..ACROSS * ACROSS { tuft[i] = l.cells[i].at }
+        let stone = w.positions(l.stones)
+        for i in 0..ACROSS * ACROSS { stone[i] = l.cells[i].at }
+    }
+    // They grow and shrink slowly, so a quarter of them a frame is enough, or all where one has moved.
+    l.turn = (l.turn + 1) % 4
+    let from = if moved { 0u64 } else { l.turn }
+    let step: u64 = if moved { 1 } else { 4 }
+    let grown = w.scales(l.tufts)
+    let i = from
+    while i < ACROSS * ACROSS { let q = l.cells[i]; grown[i] = math.Vec3.splat(if is_stone(q) { 0.0 } else { q.size * nearness(q.at, head) }); i += step }
+    let large = w.scales(l.stones)
+    i = from
+    while i < ACROSS * ACROSS { let q = l.cells[i]; let s = if is_stone(q) { q.size * nearness(q.at, head) * 0.55 } else { 0.0 }; large[i] = c(s * 1.3, s * 0.7, s); i += step }
+}
+
+priv fn wrapped(v: i32, n: i32) -> i32 { let r = v % n; if r < 0 { r + n } else { r } }
+
+priv fn is_stone(q: Spot) -> bool { (q.x * 7 + q.z * 13) % 4 == 0 }
+
+/// One nearby and nothing at the edge of the patch, so that none appears at once.
+priv fn nearness(at: math.Vec3, head: math.Vec3) -> f32 {
+    let far = SQUARE * (ACROSS / 2).to_f32()
+    let x = at.x - head.x
+    let z = at.z - head.z
+    std.f32.clamp((far - 4.0 - std.f32.sqrt(x * x + z * z)) / 14.0, 0.0, 1.0)
 }
 
 /// A plane whose texture is measured in cells of the grid.

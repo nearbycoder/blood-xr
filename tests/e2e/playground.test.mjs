@@ -217,3 +217,101 @@ test('a detailed model is given physics and driven', async (t) => {
   assert.match(await ask(page, 'things', {}), /Nothing yet/);
   assert.deepEqual(errors, []);
 });
+
+test('a first visit finds barrels to shoot and a kart to get in, and an emptied plain stays empty', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  const barrels = async () => (await ask(page, 'things', {})).match(/powder barrel \(/g)?.length ?? 0;
+  const before = await barrels();
+  assert.ok(before >= 4);
+  // Clicks about where the foot of the near tower is, until one of them hits.
+  const at = await page.evaluate(() => { const c = document.querySelector('blood-xr').getBoundingClientRect(); return { w: c.width, h: c.height }; });
+  let left = before;
+  for (const dx of [0.03, 0.02, 0.04, 0.01, 0.05]) {
+    for (const dy of [0.56, 0.58, 0.6]) {
+      await page.mouse.click(at.w * (0.5 + dx), at.h * dy);
+      await page.waitForTimeout(250);
+      left = await barrels();
+      if (left < before) break;
+    }
+    if (left < before) break;
+  }
+  await shot(page, 'first-shot');
+  assert.ok(left < before, 'a barrel went off');
+  await page.keyboard.down('e');
+  await page.waitForTimeout(150);
+  await page.keyboard.up('e');
+  await page.waitForFunction(() => /they ride it/.test(JSON.parse(window.app.x.command(JSON.stringify({ op: 'tool', name: 'things', args: {} }))).result), null, { timeout: 5000 });
+  assert.match(await ask(page, 'things', {}), /kart \(\d+\) at \[[^\]]+\], they ride it/);
+  await page.getByRole('button', { name: 'Take something' }).click();
+  await page.getByRole('button', { name: 'Clear everything' }).click();
+  await page.waitForTimeout(2200);
+  assert.match(await ask(page, 'things', {}), /^Nothing yet: an empty plain/);
+  await page.reload();
+  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr')?.app)?.frames > 20, null, { timeout: 60000 });
+  assert.match(await ask(page, 'things', {}), /^Nothing yet: an empty plain/);
+  assert.deepEqual(errors, []);
+});
+
+test('in a headset the menu starts a challenge, and leads back to what they had built', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.evaluate(async () => {
+    headset.stereoEnabled = false;
+    headset.controllers.left.position.set(-0.25, 1.15, -0.35);
+    headset.controllers.right.position.set(0.25, 1.15, -0.35);
+    await app.enter('immersive-vr');
+    window.aim = (to) => {
+      const c = headset.controllers.right;
+      const d = [to[0] - c.position.x, to[1] - c.position.y, to[2] - c.position.z];
+      const [yaw, pitch] = [Math.atan2(-d[0], -d[2]) / 2, Math.asin(d[1] / Math.hypot(...d)) / 2];
+      c.quaternion.set(Math.cos(yaw) * Math.sin(pitch), Math.sin(yaw) * Math.cos(pitch), -Math.sin(yaw) * Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+    };
+  });
+  await page.waitForTimeout(500);
+  const press = async (side, button) => {
+    await page.evaluate(([s, b]) => headset.controllers[s].updateButtonValue(b, 1), [side, button]);
+    await page.waitForTimeout(200);
+    await page.evaluate(([s, b]) => headset.controllers[s].updateButtonValue(b, 0), [side, button]);
+    await page.waitForTimeout(300);
+  };
+  await ask(page, 'world', { remove: 'all' });
+  await ask(page, 'build', { from: 'crane' });
+  await press('left', 'y-button');
+  // The third of six, in the middle of the page.
+  const head = await page.evaluate(() => headset.position.y);
+  await page.evaluate((y) => aim([-0.16, y - 0.1, -0.72]), head);
+  await page.waitForTimeout(300);
+  await shot(page, 'menu');
+  await press('right', 'trigger');
+  await page.waitForTimeout(1800);
+  await shot(page, 'big-jump');
+  assert.match(await ask(page, 'things', {}), /They play "Big jump".*comet hopper \(\d+\) at \[[^\]]+\], they ride it/);
+  assert.doesNotMatch(await ask(page, 'things', {}), /crane/);
+  await press('left', 'y-button');
+  await page.evaluate((y) => aim([0, y + 0.085, -0.74]), head);
+  await page.waitForTimeout(300);
+  await shot(page, 'ride-menu');
+  await press('right', 'trigger');
+  await page.waitForTimeout(1800);
+  const things = await ask(page, 'things', {});
+  assert.match(things, /crane/);
+  assert.doesNotMatch(things, /hopper|runway/);
+  assert.deepEqual(errors, []);
+});
+
+test('the page offers the challenges too', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  await page.getByRole('button', { name: 'Take something' }).click();
+  await page.getByRole('button', { name: 'Ring flight' }).click();
+  await page.waitForTimeout(2500);
+  await page.keyboard.down('Space');
+  await page.waitForTimeout(2500);
+  await shot(page, 'rings');
+  await page.keyboard.up('Space');
+  const up = Number((await ask(page, 'things', {})).match(/helicopter \(\d+\) at \[[-\d.]+,([-\d.]+)/)[1]);
+  assert.ok(up > 4, `Space lifts it: ${up} m`);
+  assert.match(await ask(page, 'play', {}), /Ring flight: not played/);
+  assert.deepEqual(errors, []);
+});

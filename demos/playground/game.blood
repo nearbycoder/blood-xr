@@ -34,6 +34,15 @@ pub struct Game {
     chute: Chute
     figure: Figure
     pub bow: Bow
+    pub trial: Trial
+    pub hello: Welcome
+    results: Results
+    /// Seconds until the panel that says how a race went.
+    result_in: f32 = 0.0
+    /// Barrels that are about to go off.
+    fuses: Vec<Fuse> = []
+    /// Things are put down without a sound, for when many come at once.
+    quiet: bool = false
     //+agent
     /// Things out of pictures and models, which fall and can be thrown here too.
     pub guests: bxr.solid.Guests
@@ -87,6 +96,9 @@ pub fn setup(mut w: bxr.World) -> Game {
     let chute = Chute.new(mut w)
     let figure = Figure.new(mut w)
     let bow = Bow.new(mut w, kit)
+    let trial = Trial.new(mut w, kit)
+    let hello = Welcome.new(mut w, kit)
+    let results = Results.new(mut w, kit)
     //+agent
     let guests = bxr.solid.Guests { knocks: false, shades: bxr.solid.Shades.new(mut w) }
     //-agent
@@ -94,7 +106,7 @@ pub fn setup(mut w: bxr.World) -> Game {
         //+agent
         guests
         //-agent
-        bow, contest, blaster, chute, figure, yard, land, loco, dust, track, hands, menu, hud, noise, eye: bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
+        bow, trial, hello, results, contest, blaster, chute, figure, yard, land, loco, dust, track, hands, menu, hud, noise, eye: bxr.input.Pose { pos: math.Vec3.new(0.0, 1.6, 0.0), rot: math.Quat.IDENTITY }
     }
 }
 
@@ -114,8 +126,14 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     w.walks()
     if !g.restored {
         g.restored = true
-        if w.saved(SHELF) is .Some(text) { if text != "" && g.yard.things.is_empty() { g.bring_back(mut w, text) } }
+        g.trial.recall(w)
+        let kept = w.saved(SHELF) ?? ""
+        if g.yard.things.is_empty() && !g.track.shown {
+            if kept != "" { g.bring_back(mut w, kept) } else { g.eye = f.head; g.welcome_in(mut w, f.mode == bxr.abi.MODE_AR) }
+        }
     }
+    // What was put out for the plain is too large for a room, and the other way about.
+    if g.hello.fresh() && g.hello.small != (f.mode == bxr.abi.MODE_AR) { g.fold_welcome(mut w); g.eye = f.head; g.welcome_in(mut w, f.mode == bxr.abi.MODE_AR) }
     g.clock += f.dt
     g.eye = f.head
     let dt = std.f32.min(f.dt, 0.05)
@@ -133,7 +151,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     //-agent
     g.hands.own.tool = [g.bow.on, g.bow.on || g.blaster.on]
     g.hands.draw(mut w, g.tracker, f)
-    g.hud.begin(mut w, g.yard.things.is_empty() && !g.track.shown && !g.menu.open, g.tracker.hands[0].source == .Hand, f)
+    g.hud.begin(mut w, !g.track.shown && !g.menu.open && !g.trial.on() && !g.ride.busy() && !g.dims() && (g.yard.things.is_empty() || (g.hello.fresh() && !g.menu.seen)), g.hello.fresh(), g.tracker.hands[0].source == .Hand, f)
+    g.show_seat(mut w, f)
 
     let pressed: [u32; 2] = [f.hands[0].buttons & ~g.buttons[0], f.hands[1].buttons & ~g.buttons[1]]
     let keys = f.desktop.keys & ~g.keys
@@ -146,7 +165,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let toggled = if flat { (keys & bxr.abi.KEY_E) != 0 } else { (pressed[1] & bxr.abi.BTN_SECONDARY) != 0 }
     if toggled {
         if g.ride.busy() { g.ride.leave(mut w, mut g.yard, f.head) }
-        else if g.nearest_seat(14.0) is .Some(i) { g.ride.board(g.yard.things[i].id) }
+        else if g.nearest_seat(14.0) is .Some(i) { if !g.dims() { g.ride.board(g.yard.things[i].id) } }
     }
     if flat && (keys & bxr.abi.KEY_R) != 0 { g.upright(mut w) }
 
@@ -160,13 +179,12 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             if g.hands.busy[0] { c.triggers.x = 0.0 }
             g.yard.things[i].controls = c
             g.watch_turtle(mut w, i, dt)
-            // Wheels that slide or run over a kerb are felt in the hands.
-            let shake = std.f32.min(std.f32.max(g.yard.things[i].slip - 1.6, 0.0) * 0.07 + (if g.yard.things[i].surface == bxr.phys.ON_KERB && g.yard.things[i].speed > 3.0 { 0.3 } else { 0.0 }), 0.6)
-            if shake > 0.05 && !flat { for h in 0..2u64 { w.haptic(h.to_u32(), shake, 20.0) } }
+            g.feel_ride(mut w, i, flat, dt)
+            g.tell_how(mut w, i, flat)
         }
     } else if g.ride.falling { g.ride.glide(mut w, g.yard, g.tracker, f) }
     // Whoever is getting in stands still until the dark has come; walking would clear it again.
-    else if !g.ride.wants_dark() {
+    else if !g.dims() {
         for h in 0..2u64 { g.loco.mute[h] = g.hands.busy[h] || g.carries[h].is_some() }
         //+agent
         for h in 0..2u64 { g.loco.mute[h] = g.loco.mute[h] || g.with_guest[h] }
@@ -191,30 +209,33 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.chute.hang(mut w, g.ride, f.head.pos)
     g.run_race(mut w, f, dt)
     g.yard.step(mut w, dt, bxr.craft.Person { head: f.head.pos, hands: [actors[0].tip, actors[1].tip] })
+    g.burn_powder(mut w, flat, dt)
+    g.run_trial(mut w, f, dt)
     g.show_cues(mut w, dt)
     g.time_lap(mut w, dt)
 
-    if !sliding || g.ride.wants_dark() { g.loco.shade.step(mut w, f.head, if flat { 0.0 } else { g.ride.narrow }, g.ride.wants_dark(), f.dt) }
-    if g.ride.sit(mut g.yard, f, g.loco.shade.dark()) { w.sound(bxr.abi.SND_GRAB, f.head.pos, 0.5, 0.7); if g.menu.open { g.menu.toggle(mut w, f.head, false, false) } }
+    if !sliding || g.dims() { g.loco.shade.step(mut w, f.head, if flat { 0.0 } else { g.ride.narrow }, g.dims(), f.dt) }
+    if g.ride.sit(mut g.yard, f, g.loco.shade.dark()) { w.sound(bxr.abi.SND_GRAB, f.head.pos, 0.5, 0.7); if g.menu.open { g.shut_menu(mut w) } }
     g.ride.carry(mut w, mut g.yard, f)
     g.figure.sit(mut w, g.ride, g.yard)
 
     g.land.step(mut w, f)
+    g.land.strew(mut w, mut g.yard.phys, f, g.track.road, g.track.shown, g.trial.on())
     if g.land.hour == g.land.goal { g.track.throw_shade(mut w, w.env.sun_dir) }
     w.env.lamp = bxr.Lamp {}
-    g.bow.hold(mut w, mut g.dust, actors, f, !g.menu.open && !g.ride.busy(), dt)
+    g.bow.hold(mut w, mut g.dust, actors, f, !g.menu.open && !g.results.open && !g.ride.busy(), dt)
     g.bow.fly(mut w, mut g.dust, mut g.yard, f.head.pos, dt)
     let light = w.env.sun_color.scale(0.22).add(w.env.sky_horizon.scale(0.8)).add(math.Vec3.splat(0.06))
     g.dust.step(mut w, f.head.pos, light, g.yard.wind, dt)
     g.noise.step(mut w, g.yard, f.head.pos, dt)
-    g.hud.step(mut w, g.yard, g.ride, g.track, g.contest, f)
+    g.hud.step(mut w, g.yard, g.ride, g.track, g.contest, g.trial, f)
 
     // Kept a little after the last change, once, or now if they are about to leave.
     let now = w.must_save()
     //+agent
     if now { g.guests.lie(mut w) }
     //-agent
-    if g.changed_at >= 0.0 && (now || g.clock > g.changed_at + 1.5) { g.changed_at = -1.0; w.save(SHELF, g.kept(false)) }
+    if g.changed_at >= 0.0 && (now || g.clock > g.changed_at + 1.5) { g.changed_at = -1.0; g.hello.own.clear(); w.save(SHELF, g.kept(false)) }
 }
 
 /// Times whoever sits in a car on the track.
@@ -225,6 +246,7 @@ priv fn Game.time_lap(mut g: Game, mut w: bxr.World, dt: f32) {
     let best = g.track.race.best
     if g.track.race.follow(g.track.road, g.yard.things[i].pos, g.yard.things[i].rot, g.yard.things[i].source, dt) {
         w.sound_near(bxr.abi.SND_CHIME, 0.6, if g.track.race.best != best { 1.3 } else { 0.9 })
+        if g.trial.on() && g.trial.which == LAP { g.lap_done(mut w) }
     }
     g.track.haunt(mut w, g.yard, i)
 }
@@ -250,18 +272,29 @@ fn Game.use_menu(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2],
     if asked {
         let flying = false
         if g.ride.thing is .Some(id) { if g.yard.find(id) is .Some(i) { flying = !g.yard.things[i].grounded } }
-        g.menu.toggle(mut w, f.head, g.ride.riding(), flying)
+        g.results.hide(mut w)
+        g.result_in = 0.0
+        g.menu.seen = true
+        g.menu.toggle(mut w, f.head, g.ride.riding(), flying, g.trial)
     }
-    if !g.menu.open { g.hands.busy = [false; 2]; g.hands.rest(mut w); return }
-    if g.hands.use_panel(mut w, mut g.menu.panel, actors, f.head.pos) is .Some(e) {
-        let said = match g.menu.wish(e) {
-            .Race => g.obey(mut w, "track {\"race\":true}")
+    g.use_results(mut w, actors, f)
+    if g.results.open { return }
+    if !g.menu.open { g.hands.busy = [false; 2]; g.hands.rest(mut w); g.menu.wear_medals(mut w, g.trial); return }
+    g.menu.come_along(f.rig, g.ride.riding())
+    if g.hands.use_panel(mut w, mut g.menu.pages[g.menu.page], actors, f.head.pos) is .Some(e) {
+        let wish = g.menu.wish(mut w, e)
+        let said = match wish {
+            .Play(which) => { g.shut_menu(mut w); g.play(mut w, which) }
+            .Bow => g.obey(mut w, "bow {\"on\":${!g.bow.on}}")
+            .Welcome => { g.end_trial(mut w); let _ = g.obey(mut w, "world {\"remove\":\"all\"}"); g.shut_menu(mut w); g.welcome_in(mut w, f.mode == bxr.abi.MODE_AR); g.changed_at = g.clock; "" }
+            .Again => { g.shut_menu(mut w); if g.trial.on() { g.play(mut w, g.trial.which) } else { "" } }
+            .Home => { g.shut_menu(mut w); g.trial.next = .Some(HOME); "" }
             .Blaster => g.obey(mut w, "world {\"blaster\":${!g.blaster.on}}")
             .Oval => g.obey(mut w, "track {\"shape\":\"oval\",\"car\":\"comet hopper\"}")
             .Build(which) => g.obey(mut w, "build {\"from\":\"${WARES[which.to_u64()]}\"}")
             .Undo => g.obey(mut w, "world {\"undo\":1}")
             .Clear => g.obey(mut w, "world {\"remove\":\"all\"}")
-            .Out => { g.ride.leave(mut w, mut g.yard, f.head); "" }
+            .Out => { g.shut_menu(mut w); g.ride.leave(mut w, mut g.yard, f.head); "" }
             .View => { g.ride.look = if g.ride.look == .Seat { .Behind } else { .Seat }; "" }
             .Upright => { g.upright(mut w); "" }
             .Time(hour) => { g.land.goal = hour; g.changed_at = g.clock; "" }
@@ -270,7 +303,53 @@ fn Game.use_menu(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2],
         }
         let _ = said
     }
-    g.menu.panel.update(mut w, f.dt, f.blend)
+    if g.menu.open { let k = g.menu.page; g.menu.pages[k].update(mut w, f.dt, f.blend) }
+    g.menu.wear_medals(mut w, g.trial)
+}
+
+/// Whether the view goes dark for something that is about to happen.
+fn Game.dims(g: Game) -> bool { g.ride.wants_dark() || g.trial.wants_dark() }
+
+fn Game.shut_menu(mut g: Game, mut w: bxr.World) {
+    if g.menu.open { g.menu.open = false; g.menu.turn_to(mut w, g.menu.page) }
+    g.menu.wear_medals(mut w, g.trial)
+    g.hands.busy = [false; 2]
+    g.hands.rest(mut w)
+}
+
+/// The panel with the medal: it comes a moment after the end, and leads on.
+priv fn Game.use_results(mut g: Game, mut w: bxr.World, actors: [bxr.interact.Actor; 2], f: bxr.input.Frame) {
+    let race = g.contest.stage == .Over
+    if g.result_in > 0.0 { g.result_in -= f.dt; if g.result_in <= 0.0 && race && !g.menu.open && g.ride.riding() { g.results.show(mut w, RACE, g.trial.score_of_race, g.trial) } }
+    let over = g.trial.phase == .Done
+    if over && !g.results.open && !g.menu.open && !g.dims() && g.trial.over > 2.6 && g.trial.over - f.dt <= 2.6 { g.results.show(mut w, g.trial.which, g.trial.score, g.trial) }
+    if !g.results.open { return }
+    if g.dims() || !(over || race) || !g.ride.riding() { g.results.hide(mut w); return }
+    if g.hands.use_panel(mut w, mut g.results.panel, actors, f.head.pos) is .Some(e) {
+        if e is .Click(id) {
+            let which = g.results.which
+            if id == g.results.again { g.results.hide(mut w); let _ = g.play(mut w, which) }
+            else if id == g.results.next { g.results.hide(mut w); if !g.menu.open { g.menu.toggle(mut w, f.head, true, true, g.trial); g.menu.turn_to(mut w, PAGE_PLAY) } }
+            else if id == g.results.done { g.results.hide(mut w); if which != RACE { g.trial.next = .Some(HOME) } }
+        }
+    }
+    g.results.step(mut w, g.ride, f)
+    if !g.results.open { g.hands.busy = [false; 2]; g.hands.rest(mut w) }
+}
+
+/// The first two times somebody sits in a car, a plane or anything else, it says how that is driven.
+priv fn Game.tell_how(mut g: Game, mut w: bxr.World, i: u64, flat: bool) {
+    // During a trial its own words come first.
+    let when: f32 = if g.trial.on() { 6.2 } else if g.contest.stage == .Rest { 0.6 } else { 5.4 }
+    if g.ride.since < when || g.ride.told { return }
+    g.ride.told = true
+    let drive = g.yard.things[i].plan.drive
+    let k: u64 = match drive { .Car => 0, .Bike => 1, .Tank => 2, .Hover => 3, .Boat => 4, .Plane => 5, .Helicopter => 6, .Fly => 7, .Walk => 8, .None => 9 }
+    if g.hello.told[k] >= 2 { return }
+    let words = how_to(drive, flat, g.tracker.hands[0].source == .Hand, flat && w.saved("@touch") is .Some(_))
+    if words == "" { return }
+    g.hello.told[k] += 1
+    g.contest.say(mut w, "", words, 7.0)
 }
 
 /// Sets what they sit in back on its wheels where it is.
@@ -323,8 +402,8 @@ priv fn Game.carry_things(mut g: Game, mut w: bxr.World, actors: [bxr.interact.A
         let a = actors[h]
         if g.carries[h] is .Some(c) { g.keep_carrying(mut w, h, c, a, f); continue }
         if !a.active || g.hands.busy[h] || g.loco.busy[h] { continue }
-        // With a blaster in that hand the trigger is for firing.
-        if h == 1 && g.blaster.on { a.select = bxr.interact.Button {} }
+        // With a blaster in that hand the trigger is for firing, unless it points at a seat close by.
+        if h == 1 && g.blaster.on && !g.seat_ahead(w, a) { a.select = bxr.interact.Button {} }
         if a.select.held { if g.yard.aim(w, a.aim.pos, a.aim.forward(), 60.0) is .Some(hit) { g.yard.things[hit.0].touched[hit.1] = 1.0 } }
         if !a.select.down && !a.grab.down { continue }
         let .Some(hit) = g.yard.aim(w, a.aim.pos, a.aim.forward(), 60.0) else { continue }
@@ -338,6 +417,12 @@ priv fn Game.carry_things(mut g: Game, mut w: bxr.World, actors: [bxr.interact.A
         g.carries[h] = .Some(Carry { thing: g.yard.things[i].id, body, far, grip, near, from: a.aim.forward(), taken: a.grab.down && !a.select.down, last: at.pos })
         w.haptic(h.to_u32(), 0.3, 12.0)
     }
+}
+
+priv fn Game.seat_ahead(g: Game, w: bxr.World, a: bxr.interact.Actor) -> bool {
+    if !a.select.down { return false }
+    let .Some(hit) = g.yard.aim(w, a.aim.pos, a.aim.forward(), 4.5) else { return false }
+    !g.yard.things[hit.0].seats.is_empty()
 }
 
 priv fn Game.keep_carrying(mut g: Game, mut w: bxr.World, h: u64, was: Carry, a: bxr.interact.Actor, f: bxr.input.Frame) {
@@ -391,10 +476,12 @@ priv fn Game.show_cues(mut g: Game, mut w: bxr.World, dt: f32) {
         match c.kind {
             .Grew => w.sound(bxr.abi.SND_DROP, c.at, 0.5, std.f32.clamp(1.6 / (0.6 + c.strength * 0.4), 0.35, 1.4))
             .Shot => { g.dust.shot(c.at, c.toward, c.strength); w.sound(bxr.abi.SND_SHOOT, c.at, std.f32.clamp(0.25 + c.strength * 9.0, 0.2, 1.0), std.f32.clamp(0.05 / (c.strength + 0.02), 0.28, 1.3)) }
-            .Blast => { g.dust.blast(c.at, c.strength); w.sound(bxr.abi.SND_BURST, c.at, 1.0, 0.45); w.sound(bxr.abi.SND_IMPACT, c.at, 1.0, 0.3) }
+            .Blast => { g.dust.blast(c.at, c.strength); w.sound(g.noise.boom, c.at, 1.0, std.f32.clamp(1.25 - c.strength * 0.045, 0.6, 1.3)); w.sound(bxr.abi.SND_BURST, c.at, 0.8, 0.45) }
             .Thud => {
                 if c.strength > 5.0 { g.dust.spark(c.at, c.strength) }
-                w.sound(bxr.abi.SND_IMPACT, c.at, std.f32.clamp(c.strength * 0.07, 0.04, 0.9), std.f32.clamp(1.5 - c.strength * 0.05, 0.5, 1.5))
+                w.sound(bxr.abi.SND_IMPACT, c.at, std.f32.clamp(c.strength * 0.085, 0.04, 1.0), std.f32.clamp(1.35 - c.strength * 0.06, 0.45, 1.35))
+                // What lands hard on the ground beats the dust out of it.
+                if c.strength > 3.0 && c.at.y < 0.5 { g.dust.kick(c.at, math.Vec3.ZERO, std.f32.min(0.14 + c.strength * 0.05, 0.7), EARTH) }
             }
             .Snap => w.sound(bxr.abi.SND_SLICE, c.at, 0.8, 0.5)
             .Puff => { g.dust.kick(c.at, math.Vec3.ZERO, 0.12 + c.strength * 0.08, EARTH); w.sound(bxr.abi.SND_DROP, c.at, 0.12, 0.6) }
