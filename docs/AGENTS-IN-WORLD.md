@@ -228,7 +228,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_list`, `world_get` | Find entities by name, distance, mesh or material, and read them |
 | `world_pointing` | Where you are, what you look at and what each hand points at |
 | `scene_plan` | Read an editable [room plan](WORKSHOP.md). Change it with `world_edit` and the `scene` operation. |
-| `world_edit` | Changes, adds and removes things, materials, light and sky. Its `model` operation makes a detailed object from a description. See [models](MODELS.md) and [wear](WORKSHOP.md). |
+| `world_edit` | Changes, adds and removes things, materials, light and sky. Its `model` operation makes a detailed object from a description. See [models](MODELS.md) and [wear](WORKSHOP.md). `does` gives things [rules](WORLDS.md#things-that-do-something), such as a door that opens for whoever comes near |
 | `model_keep` | Keeps a model: in the code of the experience for everyone, or in your own library on this computer, `~/.blood-xr/live/models`, for any world |
 | `model_help` | The language for models, whole examples, and the ready parts with their parameters |
 | `worlds` | [Worlds of your own](WORLDS.md): begins, saves, opens and lists them |

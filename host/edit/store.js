@@ -11,7 +11,7 @@ const VERSION = 1;
 const TRIES = 2;
 
 const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
-const LISTS = ['things', 'added', 'painted', 'materials', 'looks'];
+const LISTS = ['things', 'added', 'painted', 'materials', 'looks', 'does'];
 
 /** The changes in `text`, or null when it isn't what this file writes. */
 export function read(text) {

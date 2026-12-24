@@ -71,6 +71,38 @@ A page from [your own server](AGENTS-IN-WORLD.md) keeps worlds on that computer 
 - **Throwing away** counts for all devices, unless one of them had changed the world in the meantime. Versions are shared too.
 - **Any paired device can read and change them.** They aren't in the project's folder, so publishing doesn't include them. Each is a folder with a `world.json`, readable only by you, and up to 1,000 fit.
 
+## Things that do something
+
+Much of what makes a world a game needs no code. Say it, and the agent gives a thing rules: when something happens, it does something. They work on the site too, and in a file you give to somebody.
+
+| When | |
+|---|---|
+| `"touched"` | You press while pointing at it, or put a finger in it |
+| `{"near": 2}` | You come within so many metres |
+| `{"every": 5}` | So many seconds have passed, 0.5 at least |
+| `"start"` | The visit begins |
+| `{"count": "coins", "reaches": 3}` | A counter gets there. Without `reaches`, whenever it changes |
+
+| Then | |
+|---|---|
+| `go` | Along up to 16 points, once, to and fro, or round and round |
+| `turn` | By so many degrees, or for ever |
+| `open` | To another place or angle, and back the next time. With `near`, it shuts when you leave |
+| `show` | Appears, disappears, or the other one |
+| `sound` | One of the engine's sounds, from where it is |
+| `count` | Adds to a counter that has a name |
+| `say` | A line above it, turned to you. `{coins}` in it shows that counter |
+
+A button that opens a gate counts something, and the gate waits for that. A treasure hunt is coins that count and hide when they are touched, and a chest that appears at three.
+
+- **Playing never changes your world.** What rules moved, hid or counted isn't saved. Every visit begins afresh, and so does the world after you have changed things by hand. "Start again" does it at once.
+- **While you build,** a thing counts as being where it rests. The agent still finds what is hidden. Rules can be taken back like any other change.
+- **Something that goes for ever** stops when it is set off again, and then goes on.
+- **Rules that set each other off in a ring** end by themselves: each fires at most once in a frame. While the menu is open, nothing goes on.
+- **Limits:** 8 rules on a thing and 256 in a world, 16 counters, 16 things that say something, 120 letters at a time. A press reaches 6 m, with a mouse 12 m, and goes through what stands in between.
+
+For anything else, there is code.
+
 ## Code of its own
 
 Some wishes need code: "the tide comes in every five minutes", "a treasure hunt with a score". On your own server an agent writes it while you stand in the world. The world gets a folder with its own copy of the code it began from, everything built in it stays, and the headset stays on. No other world changes.

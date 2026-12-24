@@ -81,7 +81,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/model` | `bxr.model` | Detailed objects from a description in JSON, made a little each frame: [MODELS.md](MODELS.md) |
-| `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
+| `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world, and runs the [rules](WORLDS.md#things-that-do-something) that things were given |
 | `engine/solid` | `bxr.solid` | Bodies in an experience's own physics for what edits added: [Things with weight](AGENTS-IN-WORLD.md#things-with-weight) |
 | `engine/sculpt` | `bxr.sculpt` | Makes a thing for a headset of a block of numbers that says how solid each place is. The live server runs it, see [Whole things](AGENTS-IN-WORLD.md#whole-things) |
 | `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |

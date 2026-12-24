@@ -22,7 +22,7 @@ const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 // for every world. No world has them among its own, so one that does would be giving orders.
 const NOT_ITS_OWN = ['@keep', '@do', '@worlds'];
 const itsOwn = (key) => key !== '' && key.length <= 200 && !key.startsWith('bxr.') && !NOT_ITS_OWN.includes(key);
-const LISTS = ['things', 'added', 'painted', 'materials', 'looks'];
+const LISTS = ['things', 'added', 'painted', 'materials', 'looks', 'does'];
 
 /** One line of text that shows what it says: no control characters, none that turn text around. */
 export function line(text, most) {

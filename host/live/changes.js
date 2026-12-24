@@ -39,6 +39,8 @@ function one(request, reply) {
     case 'model': return `made ${reply.name ?? request.name}`;
     case 'despawn': return `took away ${things([...(reply.removed ?? []), ...(reply.hidden ?? [])])}`;
     case 'material': return `material ${reply.material}`;
+    case 'does': return request.rules?.length ? `${things(reply.entities)}: what happens with it` : `${things(reply.entities)}: no rules any more`;
+    case 'again': return 'started again';
     case 'env': return Object.keys(request).length > 1 ? 'light and sky' : '';
     default: return '';
   }
