@@ -259,7 +259,7 @@ When a `.blood` file is saved, by you or the agent, the experience is rebuilt an
 - When it isn't certain which new thing an old one is, the new code's value stands too. [Names help](CHANGING.md#when-the-worlds-code-changes).
 - Code that doesn't compile changes nothing. The agent gets the compiler's message, and the page shows it.
 - Code that stops with an error in its first 120 frames is put aside, and the old code carries on where it was.
-- Undo history starts afresh. That also happens when a job's code goes in.
+- Undo and redo go on as before, for you and for each job, however many steps of a job come in between. Undoing leads to what the new code has there. A step of something that the new code hasn't got, or has decided anew, is dropped by itself, and the next undo says so.
 
 On an Apple M5 Max with headless Chrome on the same machine, `demos/hello` went from a saved file to a drawn frame in 0.63 to 0.78 seconds over 12 saves. Nearly all of it is compiling; the swap takes about 4 ms. A headset adds the Wi-Fi download, and that has not been measured.
 

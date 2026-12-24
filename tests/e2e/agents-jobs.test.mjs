@@ -43,7 +43,7 @@ test('someone who speaks during a long turn is answered, and its change arrives 
   assert.equal(await v.spin(), '0.25', 'the world went on');
   const spoken = await v.page.evaluate(() => app.live.log.lines.filter((l) => l.who === 'you').map((l) => l.text));
   assert.deepEqual(spoken, [COLOR, 'paint two of these blue'], 'the conversation is still there, and the job\'s own lines are not in it');
-  const material = (text) => JSON.parse(text).material;
+  const material = (text) => JSON.parse(text).entities[0].material;
   assert.equal(material(await v.page.evaluate(() => app.x.command('{"op":"get","entity":"1:2"}'))), material(painted), 'and what was painted meanwhile is still so');
   assert.deepEqual(v.errors, []);
 });
@@ -51,6 +51,10 @@ test('someone who speaks during a long turn is answered, and its change arrives 
 test('what a job has so far is shown, and it goes on', { timeout: 110_000 }, async (t) => {
   const v = await open(t);
   await v.page.evaluate(() => app.x.command('{"op":"tool","name":"spin","args":{"speed":0.25}}'));
+  const material = () => v.page.evaluate(() => JSON.parse(app.x.command('{"op":"get","entity":"1:2"}')).entities[0].material), was = await material();
+  await v.page.evaluate(() => app.live.command({ op: 'set', entity: '1:2', color: '#2463eb' }));
+  const blue = await material();
+  assert.notEqual(blue, was);
   await v.say('hand A new colour: grow game.blood color: math.Vec3.new(0.65, 0.03, 0.05) => color: math.Vec3.new(0.03, 0.05, 0.65) => color: math.Vec3.new(0.02, 0.5, 0.06)');
   await v.heard('The first of it is there.');
   assert.match(v.code(), /0\.03, 0\.05, 0\.65/);
@@ -61,6 +65,13 @@ test('what a job has so far is shown, and it goes on', { timeout: 110_000 }, asy
   await v.heard('All of it is there.');
   assert.match(v.code(), /0\.02, 0\.5, 0\.06/);
   assert.equal(await v.spin(), '0.25');
+  // Two builds came since they changed something themselves, and that can still be taken back and done again.
+  assert.equal(await material(), blue);
+  const undo = async (redo) => { await v.page.evaluate((redo) => app.live.undo(redo), redo); return v.page.evaluate(() => { const { change, canUndo, canRedo } = app.live.state; return { change, canUndo, canRedo }; }); };
+  assert.deepEqual(await undo(), { change: 'Took back: the blue thing: colour', canUndo: false, canRedo: true });
+  assert.equal(await material(), was);
+  assert.deepEqual(await undo(true), { change: 'Put back: the blue thing: colour', canUndo: true, canRedo: false });
+  assert.equal(await material(), blue);
   await v.page.evaluate(() => app.live.jobs.undo('job1'));
   await v.job('job1', 'undone');
   assert.match(v.code(), /0\.65, 0\.03, 0\.05/);

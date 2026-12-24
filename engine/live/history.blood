@@ -28,8 +28,9 @@ enum Change {
     Model { e: bxr.Entity, before: str, after: str },
 }
 
-/// `by` is the work in the background that made it, and empty for whoever is there.
-struct Step { label: str, changes: Vec<Change>, by: str = "" }
+/// `by` is the work in the background that made it, and empty for whoever is there. `n` is its number for
+/// as long as the page is open, and `gone` how many of its changes new code left nothing of.
+struct Step { label: str, changes: Vec<Change>, by: str = "", n: u64 = 0, gone: u64 = 0 }
 
 fn look(w: bxr.World, e: bxr.Entity) -> Look {
     Look {
@@ -74,6 +75,11 @@ fn Live.remember(mut l: Live, mut w: bxr.World, move step: Step) {
     let i = l.redo.len()
     while i > 0 { i -= 1; if l.redo[i].by == step.by { let _ = l.redo.remove(i) ?? step_done() } }
     let by = step.by.clone()
+    //+agent
+    let _ = l.gone_steps(Whose { by: .Some(by.clone()) })
+    //-agent
+    l.steps_made += 1
+    step.n = l.steps_made
     l.undo.push(step)
     if l.undo.len() > MAX_UNDO { l.make_room(by) }
 }
@@ -178,8 +184,8 @@ fn Live.revert(mut l: Live, mut w: bxr.World, step: Step) -> (u64, Vec<Rebound>)
                 if w.alive(now) { w.despawn(now) } else { lost += 1 }
             }
             .Removed { e, look } => { let now = l.respawn(mut w, e, rehung(look, moved)); moved.push(Rebound { old: e, now }) }
-            .Material { id, before, .. } => w.update_material(id, before)
-            .Env { before, .. } => { w.env = before }
+            .Material { id, before, after } => w.update_material(id, put_fields(before, w.material_at(id), material_fields(before, after)))
+            .Env { before, after } => { w.env = env_with(w.env, before, env_changes(before, after)) }
             .Workshop { before, .. } => {
                 //+agent
                 l.restore_room(mut w,before)
@@ -210,8 +216,8 @@ fn Live.replay(mut l: Live, mut w: bxr.World, step: Step) -> (u64, Vec<Rebound>)
                 let now = current(moved, e)
                 if w.alive(now) { w.despawn(now) } else { lost += 1 }
             }
-            .Material { id, after, .. } => w.update_material(id, after)
-            .Env { after, .. } => { w.env = after }
+            .Material { id, before, after } => w.update_material(id, put_fields(after, w.material_at(id), material_fields(before, after)))
+            .Env { before, after } => { w.env = env_with(w.env, after, env_changes(before, after)) }
             .Workshop { after, .. } => {
                 //+agent
                 l.restore_room(mut w,after)
@@ -257,7 +263,11 @@ fn Live.step_back(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails
     let n = steps_wanted(v, "undo")?
     let o = whose(v)
     let at = newest(l.undo, o)
-    if at == l.undo.len() { fail Fault { text: if at == 0 { "There is nothing to undo. History starts when the experience loads or is rebuilt." } else { "There is nothing of that to undo." } } }
+    if at == l.undo.len() {
+        let gone = l.gone_steps(o)
+        if !gone.is_empty() { fail Fault { text: "There is nothing to undo. $gone" } }
+        fail Fault { text: if at == 0 { "There is nothing to undo. History starts when the experience loads." } else { "There is nothing of that to undo." } }
+    }
     if l.in_the_way(at) { fail Fault { text: "\"${l.undo[at].label}\" can't be taken back: later changes by others stand on it." } }
     l.travel(mut w, n, true, o)
 }
@@ -265,18 +275,29 @@ fn Live.step_back(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails
 fn Live.step_forward(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
     let n = steps_wanted(v, "redo")?
     let o = whose(v)
-    if newest(l.redo, o) == l.redo.len() { fail Fault { text: "There is nothing to redo." } }
+    if newest(l.redo, o) == l.redo.len() { let gone = l.gone_steps(o); fail Fault { text: "There is nothing to redo.${if gone.is_empty() { "" } else { " $gone" }}" } }
     l.travel(mut w, n, false, o)
 }
 
 /// Whether a later step stands on what step `at` made, in a way that can't be told apart from it.
 fn Live.in_the_way(l: Live, at: u64) -> bool {
     for c in l.undo[at].changes {
+        if idle(c) { continue }
         for i in at + 1..l.undo.len() {
-            for later in l.undo[i].changes { if stands_on(later, c) { return true } }
+            for later in l.undo[i].changes { if stands_on(later, c) && !idle(later) { return true } }
         }
     }
     false
+}
+
+/// Somebody may have set a thing to what it was already.
+fn idle(c: Change) -> bool {
+    match c {
+        .Edited { before, after, .. } => differs(before, after) == 0
+        .Material { before, after, .. } => material_fields(before, after) == 0
+        .Env { before, after } => env_changes(before, after) == 0
+        .Spawned { .. } | .Removed { .. } | .Workshop { .. } | .Model { .. } => false
+    }
 }
 
 fn stands_on(later: Change, c: Change) -> bool {
@@ -356,14 +377,19 @@ fn Live.travel(mut l: Live, mut w: bxr.World, n: u64, back: bool, o: Whose) -> s
         let step = if back { l.undo.remove(at) ?? step_done() } else { l.redo.remove(at) ?? step_done() }
         o.str(step.label)
         let done = if back { l.revert(mut w, step) } else { l.replay(mut w, step) }
-        lost += done.0
+        lost += done.0 + step.gone
+        step.gone = 0
         for m in done.1 { rebind(mut step, m.old, m.now) }
         l.rebind_all(done.1)
         l.note_step(mut w, step, back)
         if back { l.redo.push(step) } else { l.undo.push(step) }
     }
     o.end_array()
-    if lost > 0 { o.field_str("note", "$lost of the changes no longer had an entity to act on.") }
+    let notes: Vec<str> = []
+    if lost > 0 { notes.push("$lost of the changes in that no longer had an entity to act on, or the new code has its own value there.") }
+    let gone = l.gone_steps(who)
+    if !gone.is_empty() { notes.push(gone) }
+    if !notes.is_empty() { o.field_str("note", std.text.join(notes, " ")) }
     if l.busy() { o.field_bool("building", true) }
     o.field_u64("undo_left", l.undo.len())
     o.field_u64("redo_left", l.redo.len())
@@ -381,8 +407,22 @@ fn Live.history(l: Live) -> str {
     while i > 0 { i -= 1; o.str(l.undo[i].label) }
     o.end_array()
     o.field_u64("redo_left", l.redo.len())
+    //+agent
+    // For the page, which has better words for each: its number and who made it, oldest first.
+    o.key("steps")
+    o.begin_array()
+    put_numbers(mut o, l.undo)
+    put_numbers(mut o, l.redo)
+    o.end_array()
+    //-agent
     o.end_object()
     o.finish()
+}
+
+fn put_numbers(mut o: std.json.Writer, steps: [Step]) {
+    o.begin_array()
+    for s in steps { o.begin_object(); o.field_u64("n", s.n); o.field_str("by", s.by); o.end_object() }
+    o.end_array()
 }
 
 /// Compares the last edit with the world a few frames later. What the code writes every frame, or

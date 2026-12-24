@@ -1,0 +1,319 @@
+/// Undo and redo after new code.
+namespace bxr.live
+
+/// New code takes over from `l` and `w`, which began as `base`.
+fn take_over(mut l: Live, mut w: bxr.World, base: [u8], move code: bxr.World) -> Visit {
+    let now = l.pack(mut w, "")
+    let v = Visit { w: move code, l: Live.new("[]") }
+    v.l.begin(v.w)
+    assert ok(std.json.Value.parse_bytes(v.l.resume(mut v.w, base, now)) ?? std.json.Value.Null)
+    v
+}
+
+fn starts_as(w: bxr.World, mut l: Live) -> Vec<u8> {
+    l.begin(w)
+    pack_world(w, "")
+}
+
+fn told(v: std.json.Value) -> str { match v.get_view("note") { .Some(s) => s.as_str() ?? "", .None => "" } }
+
+/// A room whose code makes `more` things first and has the lamp `high`, and leaves out the cubes if not `cubes`.
+fn other_room(more: u64, high: f32, cubes: bool) -> bxr.World {
+    let w = bxr.World.new()
+    for i in 0..more {
+        let mesh = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.05 * (i.to_f32() + 1.0))))
+        let skin = w.material(bxr.Material { roughness: 0.02 * (i.to_f32() + 1.0) })
+        let _ = w.spawn(mesh, skin, math.Vec3.new(i.to_f32(), 9.0, 0.0))
+    }
+    let cube = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.3)))
+    let slab = w.mesh(bxr.geo.cuboid(math.Vec3.new(12.0, 0.05, 12.0)))
+    let red = w.material(bxr.Material { color: math.Vec3.new(0.65, 0.03, 0.05) })
+    w.name_material(red, "red")
+    w.name_mesh(cube, "cube")
+    w.set_name(w.spawn(slab, red, math.Vec3.ZERO), "floor")
+    w.set_name(w.spawn(cube, red, math.Vec3.new(0.0, high, -2.0)), "lamp")
+    if cubes { for i in 0..3u64 { let _ = w.spawn(cube, red, math.Vec3.new(i.to_f32() + 1.0, 1.5, -2.0)) } }
+    w
+}
+
+test "undo gives the old look after new code, and redo the new one" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    let was = seen_colour(w, entity(w, "lamp"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"color\":\"#2463eb\"}"))
+    let n = take_over(mut l, mut w, base, other_room(3, 1.5, true))
+    assert looks(n.w, "lamp", "#2463eb")
+    // And once more, as jobs do.
+    let again = starts_as(other_room(3, 1.5, true), mut Live.new("[]"))
+    let m = take_over(mut n.l, mut n.w, again, room())
+    assert looks(m.w, "lamp", "#2463eb")
+    assert ok(m.does("{\"op\":\"undo\",\"by\":\"\"}"))
+    assert seen_colour(m.w, entity(m.w, "lamp")).distance(was) < 0.004
+    assert m.l.count(m.w) == 0
+    assert ok(m.does("{\"op\":\"redo\",\"by\":\"\"}"))
+    assert looks(m.w, "lamp", "#2463eb")
+    assert problem(m.does("{\"op\":\"redo\"}")) == "There is nothing to redo."
+}
+
+test "what was undone before new code can be done again after it" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    assert ok(ask(mut l, mut w, "{\"op\":\"spawn\",\"shape\":\"sphere\",\"name\":\"moon\",\"position\":[0,3,0],\"color\":\"#ffcc00\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"moon\",\"scale\":2}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\",\"steps\":2}"))
+    let n = take_over(mut l, mut w, base, other_room(2, 1.5, true))
+    assert n.w.find("moon") is .None && n.w.count() == 7
+    assert ok(n.does("{\"op\":\"redo\",\"steps\":2}"))
+    assert looks(n.w, "moon", "#ffcc00")
+    assert n.w.scale(entity(n.w, "moon")) == math.Vec3.splat(2.0)
+    assert ok(n.does("{\"op\":\"undo\",\"steps\":2}"))
+    assert n.w.find("moon") is .None && n.w.count() == 7
+}
+
+test "the person's steps and a job's stay apart through new code" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[0,2,-2]}"))
+    assert ok(job(mut l, mut w, "job1", "{\"op\":\"set\",\"entity\":\"lamp\",\"scale\":3}"))
+    assert ok(job(mut l, mut w, "job2", "{\"op\":\"spawn\",\"shape\":\"box\",\"name\":\"crate\",\"position\":[1,0,0]}"))
+    assert ok(job(mut l, mut w, "job1", "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[0,4,-2]}"))
+    let n = take_over(mut l, mut w, base, other_room(4, 1.5, true))
+    assert ok(n.does("{\"op\":\"undo\",\"by\":\"job1\",\"steps\":64}"))
+    assert near(at_of(n, "lamp"), math.Vec3.new(0.0, 2.0, -2.0)) && n.w.scale(entity(n.w, "lamp")) == math.Vec3.ONE
+    assert n.w.find("crate") is .Some(_)
+    assert ok(n.does("{\"op\":\"undo\",\"by\":\"\"}"))
+    assert near(at_of(n, "lamp"), math.Vec3.new(0.0, 1.5, -2.0))
+    assert !ok(n.does("{\"op\":\"undo\",\"by\":\"\"}"))
+    assert ok(n.does("{\"op\":\"undo\",\"by\":\"job2\"}"))
+    assert n.w.find("crate") is .None
+}
+
+test "a step of what the new code hasn't got goes by itself, and the answer says so" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[0,2,-2]}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"3:4\",\"scale\":3}"))
+    assert ok(ask(mut l, mut w, "[{\"op\":\"set\",\"entity\":\"floor\",\"position\":[0,-1,0]},{\"op\":\"set\",\"entity\":\"2:3\",\"scale\":3}]"))
+    let n = take_over(mut l, mut w, base, other_room(0, 1.5, false))
+    let both = n.does("{\"op\":\"undo\"}")
+    assert ok(both) && told(both).contains("1 of the changes") && told(both).contains("One change from before")
+    assert near(at_of(n, "floor"), math.Vec3.ZERO) && near(at_of(n, "lamp"), math.Vec3.new(0.0, 2.0, -2.0))
+    let one = n.does("{\"op\":\"undo\"}")
+    assert ok(one) && told(one).is_empty()
+    assert near(at_of(n, "lamp"), math.Vec3.new(0.0, 1.5, -2.0))
+}
+
+test "when nothing is left to undo the answer says why, to whoever it was" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"3:4\",\"scale\":3}"))
+    let n = take_over(mut l, mut w, base, other_room(0, 1.5, false))
+    assert !problem(n.does("{\"op\":\"undo\",\"by\":\"job1\"}")).contains("One change")
+    assert problem(n.does("{\"op\":\"undo\",\"by\":\"\"}")).contains("One change")
+    assert !problem(n.does("{\"op\":\"undo\",\"by\":\"\"}")).contains("One change")
+}
+
+test "undo leads to what the new code has, and leaves alone what it decided anew" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    assert ok(ask(mut l, mut w, "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[0,2,-2],\"scale\":2}"))
+    let n = take_over(mut l, mut w, base, other_room(1, 5.0, true))
+    // The code moved it on purpose, so its place isn't the person's any more. The size still is.
+    assert near(at_of(n, "lamp"), math.Vec3.new(0.0, 5.0, -2.0))
+    assert ok(n.does("{\"op\":\"undo\"}"))
+    assert near(at_of(n, "lamp"), math.Vec3.new(0.0, 5.0, -2.0)) && n.w.scale(entity(n.w, "lamp")) == math.Vec3.ONE
+
+    let p = room()
+    let k = Live.new("[]")
+    let from = starts_as(p, mut k)
+    assert ok(ask(mut k, mut p, "{\"op\":\"set\",\"entity\":\"lamp\",\"position\":[0,2,-2]}"))
+    assert ok(ask(mut k, mut p, "{\"op\":\"undo\"}"))
+    let m = take_over(mut k, mut p, from, other_room(1, 5.0, true))
+    assert ok(m.does("{\"op\":\"redo\"}"))
+    assert near(at_of(m, "lamp"), math.Vec3.new(0.0, 2.0, -2.0))
+    assert ok(m.does("{\"op\":\"undo\"}"))
+    assert near(at_of(m, "lamp"), math.Vec3.new(0.0, 5.0, -2.0))
+}
+
+test "light and a material go back one by one after new code" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    let env = w.env
+    assert ok(ask(mut l, mut w, "{\"op\":\"env\",\"exposure\":3}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"material\",\"name\":\"red\",\"roughness\":0.1}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"env\",\"fog_start\":5,\"fog_end\":40}"))
+    let code = other_room(2, 1.5, true)
+    let rough = red_of(code).roughness
+    let n = take_over(mut l, mut w, base, code)
+    assert ok(n.does("{\"op\":\"undo\"}"))
+    assert n.w.env.fog_end == env.fog_end && n.w.env.exposure == 3.0
+    assert (red_of(n.w).roughness - 0.1).abs() < 0.001
+    assert ok(n.does("{\"op\":\"undo\"}"))
+    assert (red_of(n.w).roughness - rough).abs() < 0.001
+    assert ok(n.does("{\"op\":\"undo\"}"))
+    assert n.w.env.exposure == env.exposure
+    assert n.l.count(n.w) == 0
+}
+
+test "paint comes off and goes on again after new code" {
+    let w = hall()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    let all = triangles(w, entity(w, "hall"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[0.2,1.1,-2],\"color\":\"#2463eb\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"paint\",\"entity\":\"hall\",\"point\":[2,1.1,0.2],\"color\":\"#22aa44\"}"))
+    assert ok(ask(mut l, mut w, "{\"op\":\"undo\"}"))
+    let n = take_over(mut l, mut w, base, hall())
+    assert triangles(n.w, entity(n.w, "hall")) == all - 6 && n.w.count() == 3
+    assert ok(n.does("{\"op\":\"undo\"}"))
+    assert triangles(n.w, entity(n.w, "hall")) == all && n.w.count() == 2
+    let start = starts_as(hall(), mut Live.new("[]"))
+    let m = take_over(mut n.l, mut n.w, start, hall())
+    assert ok(m.does("{\"op\":\"redo\"}"))
+    assert triangles(m.w, entity(m.w, "hall")) == all - 6
+    let green = m.does("{\"op\":\"redo\"}")
+    assert ok(green) && m.w.count() == 4 && triangles(m.w, entity(m.w, "hall")) == all - 12
+    let seen: u64 = 0
+    for i in 0..m.w.slots() {
+        let .Some(e) = m.w.entity_at(i) else { continue }
+        if like(m.w, e, "#2463eb") || like(m.w, e, "#22aa44") { seen += 1; assert triangles(m.w, e) == 6 }
+    }
+    assert seen == 2
+}
+
+test "a model goes back a step, comes and goes after new code" {
+    let w = room()
+    let l = Live.new("[]")
+    let base = starts_as(w, mut l)
+    let empty = w.count()
+    let _ = made(mut l, mut w, CART)
+    let n = w.count()
+    let whole = cart_source(mut l, mut w)
+    assert ok(made(mut l, mut w, "{\"op\":\"model\",\"name\":\"cart\",\"parts\":{\"seat\":{\"box\":[0.8,0.1,0.4],\"at\":[0,1,0.5],\"look\":\"wood\"}}}"))
+    let v = take_over(mut l, mut w, base, other_room(2, 1.5, true))
+    let _ = made(mut v.l, mut v.w, "{\"op\":\"work\"}")
+    assert has(cart_source(mut v.l, mut v.w), "parts", "seat")
+    assert ok(made(mut v.l, mut v.w, "{\"op\":\"undo\"}"))
+    assert cart_source(mut v.l, mut v.w) == whole && v.w.count() == n + 2
+    assert ok(made(mut v.l, mut v.w, "{\"op\":\"undo\"}"))
+    assert v.w.find("cart") is .None && v.w.count() == empty + 2
+    let start = starts_as(other_room(2, 1.5, true), mut Live.new("[]"))
+    let u = take_over(mut v.l, mut v.w, start, room())
+    assert u.w.count() == empty
+    assert ok(made(mut u.l, mut u.w, "{\"op\":\"redo\",\"steps\":2}"))
+    assert has(cart_source(mut u.l, mut u.w), "parts", "seat")
+}
+
+// ── Anything at all ────────────────────────────────────────────────────────────────────────────
+
+fn thousandth(v: f32) -> u64 { ((v + 1000.0) * 1000.0 + 0.5).to_u64() }
+
+/// All that shows in a world, in a number that says nothing of the order of things.
+@overflow(wrap)
+fn sight(w: bxr.World) -> u64 {
+    let all: u64 = 0
+    for i in 0..w.slots() {
+        let .Some(e) = w.entity_at(i) else { continue }
+        if !w.shown(e) { continue }
+        let h = stir_text(1, w.name(e))
+        let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+        let m = w.material_at(w.material_of(e))
+        for v in [w.world_pos(e), w.world_scale(e), lo, hi, m.color] { for n in [v.x, v.y, v.z] { h = stir(h, thousandth(n)) } }
+        h = stir(stir(h, w.color(e).to_u64()), thousandth(m.roughness))
+        all += h
+    }
+    for v in [w.env.sun_color, w.env.sky_top] { for n in [v.x, v.y, v.z] { all += stir(all, thousandth(n)) } }
+    all
+}
+
+/// Something that somebody might do.
+fn whim(w: bxr.World, mut r: std.rand.Rng, n: u64) -> str {
+    let all: Vec<bxr.Entity> = []
+    for i in 0..w.slots() { if w.entity_at(i) is .Some(e) { all.push(e) } }
+    let id = id_text(all[r.below(all.len())])
+    let other = id_text(all[r.below(all.len())])
+    let q = r.below(9)
+    match r.below(14) {
+        0 | 1 => "{\"op\":\"set\",\"entity\":\"$id\",\"position\":[$q,1,2]}"
+        2 => "{\"op\":\"set\",\"entities\":[\"$id\",\"$other\"],\"scale\":${1 + q}}"
+        3 | 4 => "{\"op\":\"set\",\"entity\":\"$id\",\"color\":\"#${q}0ff${q}0\"}"
+        5 => "{\"op\":\"set\",\"entity\":\"$id\",\"shown\":false}"
+        6 => "{\"op\":\"set\",\"entity\":\"$id\",\"name\":\"thing $n\"}"
+        7 => "{\"op\":\"spawn\",\"shape\":\"box\",\"name\":\"box $n\",\"position\":[$q,0,1],\"color\":\"#ff${q}0${q}0\"}"
+        8 => "{\"op\":\"despawn\",\"entity\":\"$id\"}"
+        9 => "{\"op\":\"material\",\"name\":\"material:${r.below(w.material_count())}\",\"roughness\":0.$q}"
+        10 => "{\"op\":\"env\",\"sun_color\":[1,0.$q,0.5]}"
+        11 => "[{\"op\":\"spawn\",\"shape\":\"sphere\",\"position\":[1,$q,1]},{\"op\":\"set\",\"entity\":\"$other\",\"position\":[$q,2,2]}]"
+        12 => "{\"op\":\"undo\"}"
+        _ => "{\"op\":\"redo\"}"
+    }
+}
+
+fn fresh_court(more: u64) -> bxr.World { let c = court(more, 0); let Court { w, .. } = move c; w }
+
+fn live_a_little(mut c: Court, mut r: std.rand.Rng, n: u64) {
+    for i in 0..n {
+        let request = whim(c.w, mut r, i)
+        let _ = if r.below(3) == 0 { job(mut c.l, mut c.w, "job1", request) } else { ask(mut c.l, mut c.w, request) }
+    }
+}
+
+test "history goes on after the same code as if nothing had come between" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let a = court(1, 0)
+    let base = pack_world(a.w, "")
+    live_a_little(mut a, mut r, 30)
+    let seen = sight(a.w)
+    let n = take_over(mut a.l, mut a.w, base, fresh_court(1))
+    assert sight(a.w) == seen && sight(n.w) == seen
+    assert n.l.undo.len() == a.l.undo.len() && n.l.redo.len() == a.l.redo.len()
+    for _ in 0..60u64 {
+        let word = if r.below(4) == 0 { "redo" } else { "undo" }
+        let by = ["", ",\"by\":\"\"", ",\"by\":\"job1\""][r.below(3)].clone()
+        let request = "{\"op\":\"$word\"$by}"
+        assert ok(ask(mut a.l, mut a.w, request)) == ok(n.does(request))
+        assert sight(a.w) == sight(n.w)
+    }
+}
+
+test "undoing everything after new code leaves what the new code made" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let a = court(1, 0)
+    let base = pack_world(a.w, "")
+    live_a_little(mut a, mut r, 25)
+    let more = 1 + r.below(6)
+    let n = take_over(mut a.l, mut a.w, base, fresh_court(more))
+    let steps = n.l.undo.len()
+    assert steps == a.l.undo.len()
+    for _ in 0..steps { let _ = n.does("{\"op\":\"undo\"}"); let _ = ask(mut a.l, mut a.w, "{\"op\":\"undo\"}") }
+    assert n.l.undo.len() == 0
+    assert sight(n.w) == sight(court(more, 0).w)
+    assert n.l.count(n.w) == a.l.count(a.w)
+    for _ in 0..n.l.redo.len() { assert ok(n.does("{\"op\":\"redo\"}")) }
+}
+
+test "a whole history is no weight on a swap, and none on a frame" {
+    let c = court(1, 0)
+    let base = pack_world(c.w, "")
+    for i in 0..MAX_UNDO {
+        let list = ""
+        for k in 0..40u64 { list = "$list${if k == 0 { "" } else { "," }}\"${id_text(c.e[(i + k) % c.e.len()])}\"" }
+        assert ok(ask(mut c.l, mut c.w, "{\"op\":\"set\",\"entities\":[$list],\"position\":[$i,1,1]}"))
+    }
+    let bytes = c.l.pack(mut c.w, "").len()
+    assert bytes < 2_000_000
+    let n = take_over(mut c.l, mut c.w, base, fresh_court(3))
+    assert n.l.undo.len() == MAX_UNDO
+    n.play(3)
+    let before = std.perf.heap_allocs()
+    n.l.before(mut n.w)
+    n.l.after(mut n.w)
+    assert std.perf.heap_allocs() == before
+}

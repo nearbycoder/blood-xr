@@ -470,7 +470,7 @@ export class Jobs {
   async undo(job) {
     if (!job.canUndo) throw new ToolFault('Nothing of that went in, so there is nothing to take back.');
     return this.#alone(async () => {
-      // First, because new code begins with an empty history.
+      // First, while everything is still there that its steps are about.
       const left = job.built ? await this.#unbuild(job) : '';
       let files = [];
       if (job.files.length) try { files = await this.#copy(job).takeBack((file, text) => { if (file.endsWith('.blood')) this.#bridge.wroteFile(file, text); }); } catch (e) { throw e instanceof CopyFault ? new ToolFault(e.message) : e; }
@@ -491,7 +491,8 @@ export class Jobs {
       job.here(peer);
       const undo = async () => (await this.#bridge.ask(peer, 'command', { request: { op: 'undo', by: job.id, steps: STEPS } })).reply;
       const first = await undo();
-      if (!first.ok) return stays + first.error;
+      // New code can have done away with all of it already.
+      if (!first.ok) return /isn't there any more/.test(first.error) ? '' : stays + first.error;
       // Asked again, it says whether anything is left, and why.
       const rest = await undo();
       return rest.ok || /nothing/.test(rest.error) ? '' : `Some of ${stays[0].toLowerCase()}${stays.slice(1)}${rest.error}`;
