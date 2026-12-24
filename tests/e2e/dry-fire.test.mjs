@@ -34,6 +34,8 @@ async function visit(t, options = {}) {
       return [innerWidth * (0.5 + (0.5 * eye[0] * v[16]) / -eye[2]), innerHeight * (0.5 - (0.5 * eye[1] * v[21]) / -eye[2])];
     };
   }, { ...abi });
+  // The first three are on the bench, once their models have arrived.
+  await page.waitForFunction(() => window.where().guns.slice(0, 3).every((g) => g.here), null, { timeout: 30_000 });
   return { page, errors };
 }
 
