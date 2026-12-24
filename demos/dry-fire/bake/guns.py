@@ -503,7 +503,9 @@ def smg(g):
     """Fires from an open bolt. The model's stock was out, and so it is here."""
     s = Source(g.sources, 'smg-38', (1, 0, 0), (0, 0, 1), 0.982, (0.004, 0, 0.0998))
     t = 'smg-38/'
-    g.wears(t + 'MP40', t + '0', t + '2', t + '1')
+    p = g.wears(t + 'MP40', t + '0', t + '2', t + '1')
+    # Blued, and less worn.
+    p.tone(colour=lambda c: c ** 1.25 * 0.16 * np.array([0.98, 0.99, 1.02], np.float32), where=lambda p: p.finish[:, :, 2] > 128)
     stock, end = (0, -0.0380, 0.0140), (0, -0.0380, 0.2400)
     g.part('frame', s[0, 1, 2, 3, 5, 6, 7, 12, 13, 14, 16, 17, 19, 22, 23, 24, 26, 28, 29, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 52])
     g.part('bolt', s[10, 38], 'slide', (0, 0, 1), None, 0, 0.1)
@@ -527,10 +529,17 @@ def bolt(g):
     t = 'bolt_action_rifle_7_62/'
     n = t + 'bolt_action_rifle_7_62'
     p = g.wears(n, n + '_diff_4k', n + '_nor_gl_4k', n + '_arm_4k', n + '_arm_4k', 2048)
-    marks(p, ((816, 684, 918, 760),))
+    marks(p, ((816, 684, 918, 760), (842, 361, 902, 385), (788, 67, 828, 80), (198, 668, 267, 686), (239, 730, 279, 758), (556, 753, 575, 771, 300, 737),
+              (106, 783, 136, 805), (102, 805, 140, 821), (60, 804, 100, 828), (743, 831, 781, 842), (1009, 919, 1019, 949)))
+    # The star on the end of the knob is only pressed in.
+    y, x = np.mgrid[:p.size, :p.size] * 1024 / p.size
+    p.shape[np.hypot(x - 564.5, y - 763.5) < 10.6] = (128, 128, 255)
     g.part('frame', s[1, 5, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 27, 28, 29, 30, 31, 32, 33, 37, 40, 41, 44, 47, 48]
            + pocket((-0.0100, -0.0440, -0.2120), (0.0100, -0.0120, -0.1270), 'steel-in', ('+y', '-y'), (0.5, 0.9)))
-    g.part('bolt', s[4], 'slide', (0, 0, 1), None, 0, 0.105)
+    # The knob behind is turned aside to make it safe, with all but the bar below it.
+    at, up, down = (0, -0.0084, 0), (0, 1, 0), (0, -1, 0)
+    g.part('bolt', s[4].cut(at, down).shut(at, down), 'slide', (0, 0, 1), None, 0, 0.105)
+    g.part('safety', s[4].cut(at, up).shut(at, up), 'turn', (0, 0, 1), (0, 0, 0), 0, 45, 'bolt')
     g.part('handle', s[2], 'turn', (0, 0, 1), (0, 0, 0), 0, 90, 'bolt')
     g.part('trigger', s[21], 'turn', (-1, 0, 0), (0, -0.0430, -0.0850), 0, 12)
     g.mass = 4.0
