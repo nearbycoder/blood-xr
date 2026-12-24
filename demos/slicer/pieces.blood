@@ -14,24 +14,27 @@ priv struct Piece {
     life: f32 = 0.0
     /// Seconds it hangs before it moves at full speed.
     hold: f32 = 0.0
-    /// The colour the blood in it dries to.
-    deep: math.Vec3 = math.Vec3.ZERO
+    /// It is half of something, and not a whole one that was missed.
+    open: bool = false
 }
 
 pub struct Pieces {
     all: Vec<Piece>
     skins: Vec<bxr.Entity>
     hearts: Vec<bxr.Entity>
-    blood: [bxr.MaterialId; 2]
+    glass: bxr.MaterialId
+    flesh: [bxr.MaterialId; 2]
+    /// Of the outside of a half.
+    skin: [math.Vec3; 2]
     next: u64
 }
 
 pub fn Pieces.new(mut w: bxr.World, shapes: Shapes, k: Kit) -> Pieces {
-    let p = Pieces { all: Vec.filled(PIECES, Piece {}), skins: [], hearts: [], blood: k.blood, next: 0 }
+    let p = Pieces { all: Vec.filled(PIECES, Piece {}), skins: [], hearts: [], glass: k.glass, flesh: k.flesh, skin: [math.Vec3.new(0.42, 0.003, 0.006), math.Vec3.new(0.80, 0.17, 0.004)], next: 0 }
     let first = shapes.kinds[0].halves[0]
     for _ in 0..PIECES {
         p.skins.push(w.spawn(first.skin, k.glass, math.Vec3.ZERO))
-        p.hearts.push(w.spawn(first.heart, k.blood[0], math.Vec3.ZERO))
+        p.hearts.push(w.spawn(first.heart, k.pulp, math.Vec3.ZERO))
     }
     // The world makes room for a mesh the first time it is used, and that must not be during play.
     for k in 0..SHAPES {
@@ -39,7 +42,7 @@ pub fn Pieces.new(mut w: bxr.World, shapes: Shapes, k: Kit) -> Pieces {
         for i in 0..shapes.kinds[k].halves.len() {
             w.set_mesh(p.skins[0], shapes.kinds[k].halves[i].skin)
             w.set_mesh(p.hearts[0], shapes.kinds[k].halves[i].heart)
-            for b in p.blood { w.set_material(p.hearts[0], b) }
+            for m in [p.flesh[0], p.flesh[1], p.glass] { w.set_material(p.skins[0], m) }
         }
     }
     for i in 0..PIECES {
@@ -68,13 +71,13 @@ pub struct Launch {
 pub fn Pieces.throw(mut p: Pieces, mut w: bxr.World, skin: bxr.MeshId, heart: Option<bxr.MeshId>, l: Launch) {
     let i = p.next
     p.next = (i + 1) % PIECES
-    p.all[i] = Piece { pos: l.pos, vel: l.vel, rot: l.rot, spin: l.spin, size: l.size, life: l.life, hold: l.hold, deep: l.skin.scale(0.45) }
+    p.all[i] = Piece { pos: l.pos, vel: l.vel, rot: l.rot, spin: l.spin, size: l.size, life: l.life, hold: l.hold, open: heart.is_some() }
     w.set_mesh(p.skins[i], skin)
-    w.set_color(p.skins[i], tint(l.skin))
+    w.set_color(p.skins[i], tint(if heart.is_some() { p.skin[l.hand.to_u64()] } else { l.skin }))
+    w.set_material(p.skins[i], if heart.is_some() { p.flesh[l.hand.to_u64()] } else { p.glass })
     w.set_shown(p.skins[i], true)
     if heart is .Some(h) {
         w.set_mesh(p.hearts[i], h)
-        w.set_material(p.hearts[i], p.blood[l.hand.to_u64()])
     }
     w.set_shown(p.hearts[i], heart.is_some())
     p.show(mut w, i)
@@ -84,13 +87,15 @@ priv fn Pieces.show(p: Pieces, mut w: bxr.World, i: u64) {
     let a = p.all[i]
     // They shrink away at the end instead of vanishing.
     let left = std.f32.clamp((a.life - a.age) / 0.35, 0.0, 1.0)
-    let size = math.Vec3.splat(a.size * bxr.anim.ease(.OutQuad, left))
+    // Nearer the eye they would hide what comes next, so they grow smaller on the way.
+    let near = 1.0 - (if a.open { 0.30f32 } else { 0.5 }) * std.f32.min(a.age / 0.5, 1.0)
+    let size = math.Vec3.splat(a.size * near * bxr.anim.ease(.OutQuad, left))
     put(mut w, p.skins[i], a.pos, a.rot, size)
     put(mut w, p.hearts[i], a.pos, a.rot, size)
-    let drained = std.f32.exp(-a.age * 5.0)
-    w.set_color(p.hearts[i], tint(a.deep.scale(0.3 + 0.7 * drained)))
-    w.set_param(p.hearts[i], a.age * 1.4 + i.to_f32() * 0.37)
-    w.set_param(p.skins[i], 1.6 * drained)
+    let drained = std.f32.exp(-a.age * 3.0)
+    // The light in it goes out. Glass takes its brightness here.
+    w.set_param(p.hearts[i], -0.45 * (1.0 - drained))
+    w.set_param(p.skins[i], if a.open { 0.0 } else { 1.6 * drained })
 }
 
 fn put(mut w: bxr.World, e: bxr.Entity, at: math.Vec3, rot: math.Quat, size: math.Vec3) {
