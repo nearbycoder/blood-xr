@@ -108,6 +108,8 @@ pub struct Game {
     pub giant: Giant
     paints: Paints
     lights: Lights
+    /// What a hole stands on when it stands on a table.
+    tray: Built
 
     pops: Vec<bxr.ui.Text>
     popped: [Pop; 4]
@@ -127,6 +129,8 @@ pub struct Game {
     cam: math.Vec3
     cam_yaw: f32
     cam_set: bool
+    /// Where a page looks from: 0 behind the ball, 1 the whole fairground, 2 up at the giant. The card is only with the ball.
+    pub view: u32
 
     keys: u32
     buttons: [u32; 2]
@@ -150,7 +154,7 @@ const PAGE_FAST: f32 = 5.0
 const FROM_BALL: f32 = 1.75
 const CAM_HIGH: f32 = 1.30
 /// A hole on a table, against a real one.
-pub const MINI: f32 = 0.175
+pub const MINI: f32 = 0.165
 
 // Places in `Game.sounds`.
 const N_TOCK: u64 = 0
@@ -198,6 +202,8 @@ pub fn setup(mut w: bxr.World) -> Game {
 
     let gore = Gore.new(mut w)
     let things = Things.new(mut w, p)
+    let board = tray().build(mut w, p, "tray")
+    board.show(mut w, false)
     let menu = Menu.new(mut w)
     let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let here = bxr.input.Pose.IDENTITY
@@ -228,8 +234,8 @@ pub fn setup(mut w: bxr.World) -> Game {
         finale: 0.0, pints: 0.0, owing: 0.0, joy: 0.0, next_rocket: 0.0, next_ha: 0.0, has: 0, was: .Still, wish: .None, wish_hole: .None
         tracker: bxr.input.Tracker.new(), loco, club: Club {}, hand: 1, holding: false, pull: Pull {}, dir: math.Vec3.NEG_Z, aim: 0.0
         swung: 9.0, swing_way: math.Vec3.NEG_Z, swing_from: math.Vec3.ZERO, tape: Tape { at: Vec.filled(SAMPLES, math.Vec3.ZERO), met }
-        menu, gore, things, organs, park, giant, paints: p, lights: l, pops, popped: [Pop {}; 4], next_pop: 0, hint, hinting: 0, jumps: 0, putts: 0
-        holder, spot: home(PALM), eye: 1.6, placed: false, cam: math.Vec3.ZERO, cam_yaw: 0.0, cam_set: false
+        menu, gore, things, organs, park, giant, paints: p, lights: l, tray: board, pops, popped: [Pop {}; 4], next_pop: 0, hint, hinting: 0, jumps: 0, putts: 0
+        holder, spot: home(PALM), eye: 1.6, placed: false, cam: math.Vec3.ZERO, cam_yaw: 0.0, cam_set: false, view: 0
         keys: 0, buttons: [0; 2], mode: 99, blend: 0, frames: 0, time: 0.0, sounds, turn: 0, hush: 0.0, snore: 3.0, tune: 0.0, noted: 999
     }
 }
@@ -260,6 +266,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let flat = f.mode == bxr.abi.MODE_FLAT
     let table = f.mode == bxr.abi.MODE_AR
     if !g.placed { settle(mut g, mut w, f) }
+    // How the site takes a world's picture.
+    if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); do_order(mut g, mut w, order) } }
 
     let rays = point(g, f, actors)
     hang(mut g, mut w, f)
@@ -335,7 +343,9 @@ fn Game.dress(mut g: Game, mut w: bxr.World) {
     w.env.fog_start = if table { 200.0 } else { 26.0 }
     w.env.fog_end = if table { 400.0 } else { 90.0 }
     g.holder.show(mut w, table)
-    if !table { g.spot = home(g.at) }
+    g.tray.show(mut w, table)
+    // Somewhere else, so that it is put on its board when that is known.
+    g.spot = if table { Spot { k: 0.0, ..g.spot } } else { home(g.at) }
 }
 
 /// Finds out where the player is and how tall, and puts them, or the table, in place.
@@ -346,7 +356,7 @@ priv fn settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.mode == bxr.abi.MODE_AR {
         let yaw = bxr.input.heading(f.head)
         let (s, c) = std.f32.sin_cos(yaw)
-        let far: f32 = 0.46
+        let far: f32 = 0.34
         g.holder.pin_at(bxr.input.Pose { pos: v3(f.head.pos.x - s * far, larger(f.head.pos.y - 0.62, 0.35), f.head.pos.z - c * far), rot: math.Quat.from_rotation_y(yaw) })
         stand_table(mut g, mut w, f)
     } else if f.mode == bxr.abi.MODE_VR {
@@ -366,11 +376,27 @@ priv fn stand_table(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let k = MINI * g.holder.size()
     let yaw = bxr.input.heading(p)
     let (s, c) = std.f32.sin_cos(yaw)
-    let s2 = Spot { pos: p.pos.add(v3(-s, 0.0, -c).scale(0.62 * k)), yaw, k }
-    if g.at == GUT { s2.pos.y -= 0.0 }
+    let hole = g.table.hole
+    // The arch before the tee, or the steps up to it, end where the bar begins.
+    let front: f32 = if g.at == GUT { 3.75 } else { 1.75 }
+    let s2 = Spot { pos: p.pos.add(v3(-s, 0.0, -c).scale(front * k + 0.02)), yaw, k }
     if s2.pos.distance(g.spot.pos) < 0.00001 && s2.yaw == g.spot.yaw && s2.k == g.spot.k { return }
     g.spot = s2
     g.organs[g.at].put(mut w, s2, true)
+    let low = v2(smaller(hole.low.x - 0.55, -1.95), hole.low.y - 1.0)
+    let high = v2(larger(hole.high.x + 0.55, 1.30), front)
+    let middle = s2.point(v3((low.x + high.x) * 0.5, -0.055, (low.y + high.y) * 0.5))
+    for e in g.tray.all { w.set_pos(e, middle); w.set_rot(e, s2.rot()); w.set_scale(e, v3((high.x - low.x) * k, 2.0 * k, (high.y - low.y) * k)) }
+}
+
+/// A board to stand a hole on, 1 by 1, its top at 0.
+fn tray() -> Heap {
+    let h = Heap.new()
+    h.box(BOARDS, v3(1.0, 0.05, 1.0), 0.004, at(v3(0.0, -0.025, 0.0)))
+    h.box(RED, v3(1.025, 0.05, 1.018), 0.008, at(v3(0.0, -0.033, 0.0)))
+    h.box(BRASS, v3(1.032, 0.012, 1.024), 0.004, at(v3(0.0, -0.062, 0.0)))
+    h.plain()
+    h
 }
 
 // ── Where to stand ─────────────────────────────────────────────────────────────────────────────
@@ -427,7 +453,7 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
         g.at = id
         g.table = Table.new(id)
         g.table.set_clock(std.f32.rem_euclid(g.time, g.table.hole.cycle))
-        if g.mode == bxr.abi.MODE_AR { g.organs[id].put(mut w, g.spot, true) } else { g.spot = home(id) }
+        if g.mode == bxr.abi.MODE_AR { g.spot.k = 0.0 } else { g.spot = home(id) }
     } else { g.table.tee() }
     g.things.wipe()
     g.strokes = 0
@@ -437,6 +463,7 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
     g.tape.now = -1.0
     g.tape.used = 0
     g.pull = Pull {}
+    g.view = 0
     g.was = .Still
     if g.owing > 0.0 { g.owing = 0.0; g.pints = g.card.played().to_f32() }
     g.paused = false
@@ -581,10 +608,12 @@ priv fn hang(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let (half, tall) = page_half(f)
         let size = g.menu.extent()
         let far = larger(larger(size.x * 0.54 / half, size.y * 0.55 / tall), 1.0)
-        g.menu.place(bxr.input.Pose { pos: f.head.pos.add(f.head.forward().scale(far)), rot: f.head.rot })
+        // The first screen leaves room for the giant beside it.
+        let aside = if g.menu.screen == .Main && half > 0.85 { -0.46 * half * far } else { 0.0 }
+        g.menu.place(bxr.input.Pose { pos: f.head.point(v3(aside, 0.0, -far)), rot: f.head.rot })
         let d: f32 = 1.2
         // At the top left, a fifth of the page wide, or half of it on a phone.
-        g.menu.set_card(mut w, !up)
+        g.menu.set_card(mut w, !up && g.view == 0 && g.finale == 0.0)
         let wide = smaller(larger(half * 0.42, 0.30), half * 1.1)
         let zoom = wide * d / 0.250
         g.menu.size_card(zoom)
@@ -609,7 +638,7 @@ priv fn hang(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.menu.size_card(1.0)
     if s.source == .Hand && f.has_joints(off) { g.menu.wear_wrist(f.joint(off, bxr.input.JOINT_WRIST), off.to_u32()) } else {
         // Above the back of the controller, tilted up to be read as a watch is.
-        let at = s.grip.pos.add(s.grip.rot.mul_vec3(v3(0.0, 0.035, 0.03))).add(v3(0.0, 0.085, 0.0))
+        let at = s.grip.pos.add(s.grip.rot.mul_vec3(v3(0.0, 0.03, 0.0))).add(v3(0.0, 0.15, 0.0))
         g.menu.wear(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) })
     }
     let look = f.head.forward().dot(s.grip.pos.sub(f.head.pos).normalize_or_zero())
@@ -617,7 +646,7 @@ priv fn hang(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let shows = if s.source == .Hand { g.menu.card_faces(f.head.pos) && near } else {
         near && s.grip.pos.y > f.head.pos.y - 0.48 && look > (if g.menu.card_shown() { 0.62 } else { 0.78 })
     }
-    g.menu.set_card(mut w, shows)
+    g.menu.set_card(mut w, shows && !up)
 }
 
 // ── The club ───────────────────────────────────────────────────────────────────────────────────
@@ -679,6 +708,10 @@ priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bx
         }
     }
     if !g.ready() { g.pull = Pull {}; return }
+    if g.greets() {
+        if actors[1].select.down && !g.menu.over[1] { g.menu.open(mut w, .None) }
+        return
+    }
     let u = g.pull
     if !u.on {
         if flat && (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 && !g.menu.up() {
@@ -1155,6 +1188,9 @@ priv fn Game.draw_hint(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, ready:
     g.hint.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, if which >= 4 { 0.9 } else if f.mode == bxr.abi.MODE_FLAT { 2.0 } else { k })
 }
 
+/// A page begins with a look at the giant, and at the ball only once somebody wants to play.
+priv fn Game.greets(g: Game) -> bool { g.mode == bxr.abi.MODE_FLAT && g.menu.screen == .Main }
+
 /// A page's camera stands behind the ball and comes along when it goes.
 priv fn Game.follow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     w.walks()
@@ -1167,7 +1203,7 @@ priv fn Game.follow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     let low = if p.y < 0.0 { 0.0 } else { p.y }
     let at = g.spot.point(v3(p.x, low, p.z)).sub(d.scale(FROM_BALL))
     let high = at.y + CAM_HIGH
-    if g.finale > 0.0 { at = v3(0.6, 0.0, 8.0); high = 4.6; yaw = 0.05 }
+    if g.greets() { at = v3(-0.8, 0.0, 9.2); high = 4.9; yaw = 0.36 } else if g.finale > 0.0 || g.view == 2 { at = v3(0.6, 0.0, 8.0); high = 4.6; yaw = 0.05 } else if g.view == 1 { at = v3(-3.0, 0.0, 13.0); high = 5.6; yaw = -0.16 }
     let to = v3(at.x, high, at.z)
     if !g.cam_set {
         g.cam_set = true
