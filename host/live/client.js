@@ -20,23 +20,16 @@ const building = (reply) => reply.building || reply.results?.some((r) => r.build
 const READS = new Set(['describe', 'list', 'get', 'pick', 'outline', 'history', 'settled', 'tools', 'parts', 'draft', 'scene_plan']);
 /** Milliseconds Y has to be down before it means talking and not opening the panel. */
 const HOLD = 220;
+/** What a step is called that nobody described here. */
+const HAND = 'something by hand';
 const MODES = ['flat', 'vr', 'ar'];
 /** Milliseconds without a frame after which nobody is looking. */
 const AWAY = 1500;
-/** How many steps the world remembers. */
-const STEPS = 64;
-
-/** The newest step that is `theirs` goes from one list to the other. */
-function carry(from, to, theirs) {
-  const at = from.findLastIndex(theirs);
-  if (at >= 0) to.push(...from.splice(at, 1));
-}
-
 export class Client extends EventTarget {
   #app; #canvas; #ws = null; #retry = 0; #timer = 0; #heard = 0; #outbox = [];
   #worked = null;
   #reloader; #stats = new Stats(); #shots = []; #afterFrames = []; #mode = 0; #talkKey = false; #talksTo = this;
-  #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #did = []; #companion;
+  #talkSince = 0; #pending = false; #waiting = false; #speaking = false; #askTimer = 0; #done = []; #undone = []; #words = new Map(); #did = []; #companion;
   #drawn = 0; #missed = false;
   #cursor = null; #clicked = null; #atStart = null; #atEnd = null; #unsaved = {}; #page = crypto.randomUUID();
 
@@ -117,7 +110,8 @@ export class Client extends EventTarget {
     this.browse.wrap(this.#app.x);
     this.figures.forget();
     this.#reloader = new Reloader(this.#app, this);
-    this.#forget();
+    this.#words.clear();
+    this.#recall();
     this.#set({ stopped: null });
     this.#clicked = this.#atStart = null;
     // The line stays open, so whoever asked for another world hears how it went, and the conversation
@@ -212,7 +206,7 @@ export class Client extends EventTarget {
         this.#companion.adopt();
         this.#set({ stopped: null });
       }
-      this.#forget();
+      this.#recall();
       this.#clicked = null;
       this.#note(result.ok ? 'New code is running.' : `The new code failed.\n${result.error}`);
       return result;
@@ -282,24 +276,16 @@ export class Client extends EventTarget {
     });
   }
 
-  /** Keeps what the person is told about edits, and can take back, in step with the world's own history. */
+  /** What the person is told about an edit. */
   #changed(request, reply, by) {
-    const undone = reply.undone?.length ?? 0, redone = reply.redone?.length ?? 0;
-    const theirs = (step) => request.by === undefined || step.by === request.by;
     let change;
-    if (undone) {
-      for (let i = 0; i < undone; i++) carry(this.#done, this.#undone, theirs);
-      change = `Took back: ${this.#undone.at(-1)?.what ?? 'the last change'}`;
-    } else if (redone) {
-      for (let i = 0; i < redone; i++) carry(this.#undone, this.#done, theirs);
-      change = `Put back: ${this.#done.at(-1)?.what ?? 'the last change'}`;
+    if (reply.undone || reply.redone) {
+      this.#recall();
+      change = reply.undone ? `Took back: ${this.#undone.at(-1)?.what ?? 'the last change'}` : `Put back: ${this.#done.at(-1)?.what ?? 'the last change'}`;
     } else {
       const what = summary(request, reply);
       if (!what) return;
-      this.#undone = this.#undone.filter((s) => s.by !== by);
-      this.#done.push({ what, by });
-      // As the world does: long work doesn't push out what the person did.
-      if (this.#done.length > STEPS) this.#done.splice(this.#done.filter((s) => s.by === by).length > STEPS / 2 ? this.#done.findIndex((s) => s.by === by) : 0, 1);
+      this.#recall(what);
       change = by ? `In the background: ${what}` : `Last change: ${what}`;
     }
     this.#set({ change, ...this.#ways });
@@ -314,20 +300,28 @@ export class Client extends EventTarget {
   /** What the person changed by hand is in the same history, so undo here takes that back too. */
   #byHand({ undo, redo }) {
     if (undo === this.#done.length && redo === this.#undone.length) return;
-    const more = undo > this.#done.length && redo <= this.#undone.length, mine = (s) => !s.by, any = () => true;
-    const move = (from, to) => carry(from, to, from.some(mine) ? mine : any);
-    while (this.#done.length > undo) move(this.#done, this.#undone);
-    while (this.#undone.length > redo) move(this.#undone, this.#done.length < undo ? this.#done : []);
-    while (this.#done.length < undo) this.#done.push({ what: 'something by hand', by: '' });
-    while (this.#undone.length < redo) this.#undone.push({ what: 'something by hand', by: '' });
-    this.#set({ ...this.#ways, ...(more && { change: 'Last change: by hand' }) });
+    const before = this.#done.at(-1)?.n ?? 0;
+    this.#recall();
+    if (this.#done.at(-1)?.n > before && this.#done.at(-1).what === HAND) this.#set({ change: 'Last change: by hand' });
   }
 
-  /** New code and a restart both begin with an empty history. */
-  #forget() {
-    this.#done = [];
-    this.#undone = [];
-    this.#set({ canUndo: false, canRedo: false });
+  /**
+   * Asks the world for its history. It outlives new code, less the steps of what that hasn't got, so every
+   * step has a number that stays; the words for it are kept here. `what` was the newest.
+   */
+  #recall(what) {
+    let steps = [[], []];
+    if (this.#reloader.editable && !this.stopped) try { ({ steps } = JSON.parse(this.#app.x.command('{"op":"history"}'))); } catch { /* It says so elsewhere. */ }
+    const [done, undone] = steps, known = new Set([...this.#done, ...this.#undone].map((s) => s.n));
+    // Numbers begin again with a world that did.
+    if (!done.length && !undone.length) this.#words.clear();
+    const last = Math.max(0, ...known);
+    for (const { n } of [...done, ...undone]) if (n > last || !this.#words.has(n)) this.#words.set(n, HAND);
+    if (what && done.length) this.#words.set(done.at(-1).n, what);
+    const worded = (s) => ({ ...s, what: this.#words.get(s.n) });
+    this.#done = done.map(worded);
+    this.#undone = undone.map(worded);
+    this.#set(this.#ways);
   }
 
   /** Takes back the last edit, or puts it back, for the person. The agent hears of it with their next words. */
@@ -336,6 +330,7 @@ export class Client extends EventTarget {
       // What a job did in the background is taken back in the list of jobs.
       const { reply } = await this.command({ op: redo ? 'redo' : 'undo', by: '' });
       if (!reply.ok) return this.#note(reply.error);
+      if (reply.note) this.#note(reply.note);
       this.#did.push(this.state.change);
       if (this.#did.length > 10) this.#did.shift();
     } catch (e) { this.#note(e.message); }
@@ -356,7 +351,11 @@ export class Client extends EventTarget {
   /** `host/run.js` calls this when the experience traps. True if there is still something to draw. */
   trapped(error) {
     const text = this.#reloader.trapped(error);
-    this.#forget();
+    if (text) this.#recall();
+    else {
+      this.#done = this.#undone = [];
+      this.#set({ canUndo: false, canRedo: false });
+    }
     const last = `${error.message}. It keeps stopping, so it was left stopped; fix the source and rebuild.`;
     if (!text && this.#companion.halt()) this.#set({ stopped: last });
     this.#problem('trap', text ?? last);

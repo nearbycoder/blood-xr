@@ -35,7 +35,7 @@ It is in `localStorage`, under `bxr-changes:` and the path of the world's `.wasm
 
 A physics body is drawn where it was put, but still collides where the code has it.
 
-**Undo** goes back 64 steps, until the page is closed or the world is rebuilt.
+**Undo** goes back 64 steps, until the page is closed. It [outlives new code](AGENTS-IN-WORLD.md#new-code-in-a-running-world).
 
 ## When the world's code changes
 
