@@ -211,7 +211,12 @@ fn keep_light(mut m: bxr.geo.Mesh, i: u64, light: math.Vec3, open: f32) {
 ///
 /// Doing it all at the start would keep people waiting for seconds, so only the station is lit then. The
 /// others are lit a little each frame, long before the carriage gets there.
-pub struct Bakery { jobs: Vec<Bake>, next: u64 }
+pub struct Bakery {
+    jobs: Vec<Bake>
+    next: u64
+    /// Counts rays and casts none, so that a test doesn't wait for light that nobody sees.
+    pub blind: bool = false
+}
 
 priv struct Bake {
     parts: Vec<bxr.geo.Mesh>
@@ -232,7 +237,7 @@ pub fn Bakery.step(mut b: Bakery, mut w: bxr.World, rays: u64) {
     let left = rays
     while b.next < b.jobs.len() {
         let k = b.next
-        left = b.jobs[k].work(mut w, left)
+        left = b.jobs[k].work(mut w, left, b.blind)
         if left == 0 { return }
         // What it was made from isn't needed again.
         b.jobs[k].parts = []
@@ -242,17 +247,17 @@ pub fn Bakery.step(mut b: Bakery, mut w: bxr.World, rays: u64) {
 }
 
 /// Finishes room `job` now, because somebody is there already.
-pub fn Bakery.hurry(mut b: Bakery, mut w: bxr.World, job: u64) { if job >= b.next { let _ = b.jobs[job].work(mut w, 0xffff_ffff_ffff) } }
+pub fn Bakery.hurry(mut b: Bakery, mut w: bxr.World, job: u64) { if job >= b.next { let _ = b.jobs[job].work(mut w, 0xffff_ffff_ffff, b.blind) } }
 
 /// Gives back how many rays are left over, which is none unless the room is done.
-priv fn Bake.work(mut b: Bake, mut w: bxr.World, rays: u64) -> u64 {
+priv fn Bake.work(mut b: Bake, mut w: bxr.World, rays: u64, blind: bool) -> u64 {
     let left = rays
     while b.k < b.parts.len() {
         let k = b.k
         let n = b.parts[k].vertex_count()
         let i = b.i
         while i < n {
-            let used = light_corner(mut b.parts[k], i, b.lamps, b.above, b.below, b.shade)
+            let used = light_corner(mut b.parts[k], i, b.lamps, b.above, b.below, b.shade, blind)
             i += 1
             if used >= left { b.i = i; return 0 }
             left -= used
@@ -264,7 +269,7 @@ priv fn Bake.work(mut b: Bake, mut w: bxr.World, rays: u64) -> u64 {
     left
 }
 
-priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec3, below: math.Vec3, shade: bxr.geo.Bvh) -> u64 {
+priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec3, below: math.Vec3, shade: bxr.geo.Bvh, blind: bool) -> u64 {
     let used: u64 = 3
     let p = m.position(i)
     let nor = m.normal(i)
@@ -275,6 +280,7 @@ priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec
     let v = nor.cross(u)
     let open: f32 = 1.0
     for (a, b) in [(0.8f32, 0.0f32), (-0.4, 0.7), (-0.4, -0.7)] {
+        if blind { break }
         let dir = nor.scale(0.55).add(u.scale(a)).add(v.scale(b))
         if shade.raycast(math.Ray.new(from, dir), 0.55) is .Some(h) { open -= 0.24 * (1.0 - h.t / 0.55) }
     }
@@ -290,10 +296,13 @@ priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec
         let facing = larger(nor.dot(dir) * 0.88 + 0.12, 0.0)
         let fall = 1.0 - sq / reach
         let much = facing * fall * fall / (sq + 0.10)
-        if much * larger(l.light.x, l.light.z) < 0.004 { continue }
+        let counts = much * larger(l.light.x, l.light.z)
+        if counts < 0.004 { continue }
+        // What hardly shows isn't worth looking for a shadow in.
+        if counts < 0.022 { c = c.add(l.light.scale(much * 0.6)); continue }
         used += 1
         // Lamps have a size, and stand in something: what is nearly there doesn't count.
-        let reaches = if far < 0.3 { 1.0 } else if shade.raycast(math.Ray.new(from, dir), far - 0.22) is .Some(_) { 0.10f32 } else { 1.0 }
+        let reaches = if far < 0.3 || blind { 1.0 } else if shade.raycast(math.Ray.new(from, dir), far - 0.22) is .Some(_) { 0.10f32 } else { 1.0 }
         c = c.add(l.light.scale(much * reaches))
     }
     keep_light(mut m, i, c, open)
@@ -303,7 +312,7 @@ priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec
 /// Puts the room in the world, one entity to a paint, and leaves its light to `bakery`.
 pub fn Set.finish(move s: Set, mut w: bxr.World, paints: Paints, mut bakery: Bakery, name: str) -> Room {
     let whole = bxr.geo.Mesh.new()
-    for m in s.parts { whole.append(m) }
+    if !bakery.blind { for m in s.parts { whole.append(m) } }
     let shade = bxr.geo.Bvh.build(whole)
     let out: Vec<bxr.Entity> = []
     let parts: Vec<bxr.geo.Mesh> = []

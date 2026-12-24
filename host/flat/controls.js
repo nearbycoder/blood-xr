@@ -347,7 +347,9 @@ class FlatControls {
         const before = this.#dragged;
         this.#dragged += Math.abs(dx) + Math.abs(dy);
         // The slop is swallowed, so a slightly shaky right-click does not nudge the view.
-        if (before >= CLICK_SLOP) this.#turn(-dx * this.#radPerPx, -dy * this.#radPerPx);
+        // The left button takes hold of the picture, as a finger does. The right one turns the head.
+        const way = this.#mouse & 1 ? this.#radPerPx : -this.#radPerPx;
+        if (before >= CLICK_SLOP) this.#turn(dx * way, dy * way);
       }
       this.#lastX = e.clientX;
       this.#lastY = e.clientY;

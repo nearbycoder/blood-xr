@@ -24,13 +24,13 @@ const ride = (page) => page.evaluate(() => {
 
 const tool = (page, name, args = {}) => page.evaluate(([name, args]) => document.querySelector('blood-xr').app.x.command(JSON.stringify({ op: 'tool', name, args })), [name, args]);
 
-/** Where a place on the carriage is on the page. */
+/** Where a place on the carriage is on the page, while it stands in the station, 6 m along the line. */
 const onPage = (page, [x, y, z]) => page.evaluate(([p, V]) => {
   const { x: { input } } = document.querySelector('blood-xr').app;
   const by = (m, v) => [0, 1, 2, 3].map((r) => m[r] * v[0] + m[r + 4] * v[1] + m[r + 8] * v[2] + m[r + 12] * v[3]);
   const [cx, cy, , w] = by(input.slice(V + 16, V + 32), by(input.slice(V, V + 16), p));
   return [(cx / w * 0.5 + 0.5) * innerWidth, (0.5 - cy / w * 0.5) * innerHeight];
-}, [[x, y + 0.02, z, 1], abi.IN_VIEWS]);
+}, [[x, y, z - 6, 1], abi.IN_VIEWS]);
 
 async function until(what, seconds, message) {
   const end = Date.now() + seconds * 1000;
