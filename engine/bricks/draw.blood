@@ -1,0 +1,570 @@
+/// Drawing the table: bricks and their way to a new place, ghosts, trays, and shadows.
+namespace bxr.bricks
+
+const GHOSTS: u64 = 72
+
+// ── Bricks ─────────────────────────────────────────────────────────────────────────────────────
+
+/// How strongly a brick is darkened by others in its light.
+const DUSK: f32 = 0.42
+
+priv fn ease_out(t: f32) -> f32 { let k = 1.0 - t; 1.0 - k * k * k }
+
+fn Table.show_bricks(mut t: Table, mut w: bxr.World, dt: f32) {
+    // Where every part's grid is now.
+    t.at.clear()
+    for p in 0..t.b.parts.len() { t.at.push(if t.b.parts[p].live { t.b.pose_of(p.to_u32()) } else { bxr.input.Pose.IDENTITY }) }
+    let rounds = std.num.min(t.dusk_left, 24)
+    for _ in 0..rounds {
+        if t.dusk_next >= t.b.bricks.len() { t.dusk_next = 0 }
+        t.find_dusk(t.dusk_next)
+        t.dusk_next += 1
+        t.dusk_left -= 1
+    }
+    for i in 0..t.seen.len() {
+        let alive = i < t.b.bricks.len() && t.b.part[i] != NONE
+        if !alive {
+            if t.seen[i].shown {
+                w.set_shown(t.seen[i].body, false)
+                if t.seen[i].extra is .Some(e) { w.set_shown(e, false) }
+                t.seen[i].shown = false
+                t.shades.fixed_stale = true
+            }
+            continue
+        }
+        if t.stage == .Rewinding { t.set_brick(mut w, i, t.seen[i].at, 1.0); continue }
+        let part = t.b.part[i].to_u64()
+        let q = t.b.bricks[i]
+        let bare = t.seen[i].taken >= stud_count(q.kind) && t.seen[i].taken > 0 && spec(q.kind).form != .Slope
+        let fresh = !t.seen[i].shown || t.seen[i].kind != q.kind
+        if fresh || t.seen[i].bare != bare { t.dress(mut w, i, q, bare) }
+        let boss = if part < t.boss.len() { t.boss[part] } else { part.to_u32() }
+        let b = boss.to_u64()
+        let moving = b < t.loose.len() && t.loose[b].has && t.loose[b].moving
+        let held = boss != 0 && t.held_part(boss)
+        let flying = t.seen[i].left > 0.0 || t.seen[i].wait > 0.0
+        if fresh || moving || held || flying || t.stale || t.seen[i].size != 1.0 {
+            let to = t.at[part].compose(q.pose())
+            if moving {
+                for n in 0..t.loose[b].wheel_count {
+                    if t.loose[b].wheels[n].slot == i.to_u32() { let (pos, rot) = t.p.pose(t.loose[b].wheels[n].body); to = bxr.input.Pose { pos, rot } }
+                }
+            }
+            let size: f32 = 1.0
+            if flying {
+                if t.seen[i].wait > 0.0 { t.seen[i].wait -= dt } else { t.seen[i].left = std.f32.max(t.seen[i].left - dt, 0.0) }
+                let k = ease_out(1.0 - t.seen[i].left / t.seen[i].time)
+                let from = t.seen[i].from
+                to = bxr.input.Pose { pos: from.pos.lerp(to.pos, k), rot: from.rot.nlerp(to.rot, k) }
+                to.pos.y += 4.0 * k * (1.0 - k) * t.seen[i].hop
+                size = t.seen[i].from_size + (1.0 - t.seen[i].from_size) * k
+                if t.seen[i].left <= 0.0 && t.seen[i].wait <= 0.0 { t.shades.fixed_stale = true }
+            }
+            t.set_brick(mut w, i, to, size)
+        } else if t.seen[i].size == 1.0 && b > 0 && b < t.loose.len() && t.loose[b].has && t.seen[i].at.pos != t.at[part].point(q.middle()) && t.loose[b].wheel_count == 0 {
+            // It fell asleep since it was last drawn.
+            t.set_brick(mut w, i, t.at[part].compose(q.pose()), 1.0)
+        }
+        // Light and shade.
+        let goal: f32 = if t.over[0].slot == i.to_u32() || t.over[1].slot == i.to_u32() { 1.55 } else { 1.0 }
+        if t.seen[i].glow != goal { t.seen[i].glow = if dt > 0.0 { t.seen[i].glow + std.f32.clamp(goal - t.seen[i].glow, -dt * 9.0, dt * 9.0) } else { goal } }
+        let dusk = if boss == 0 { t.seen[i].dusk } else { 0.0 }
+        let tint = tinted(COLOURS[q.colour.to_u64() % 16], (1.0 - DUSK * dusk) * t.seen[i].glow)
+        if tint != t.seen[i].tint || fresh { t.seen[i].tint = tint; w.set_color(t.seen[i].body, tint) }
+    }
+}
+
+fn Table.set_brick(mut t: Table, mut w: bxr.World, i: u64, at: bxr.input.Pose, size: f32) {
+    t.seen[i].at = at
+    t.seen[i].size = size
+    let e = t.seen[i].body
+    w.set_pos(e, at.pos)
+    w.set_rot(e, at.rot)
+    w.set_scale(e, math.Vec3.splat(size))
+    if has_extra(t.seen[i].kind) {
+        if t.seen[i].extra is .Some(x) {
+            w.set_pos(x, at.pos)
+            w.set_rot(x, at.rot)
+            w.set_scale(x, math.Vec3.splat(size))
+        }
+    }
+}
+
+/// Gives a slot the mesh of its brick.
+priv fn Table.dress(mut t: Table, mut w: bxr.World, i: u64, q: Brick, bare: bool) {
+    let mesh = if bare { t.look.bare[q.kind.to_u64()] } else { t.look.mesh[q.kind.to_u64()] }
+    if t.seen[i].body == t.root {
+        t.seen[i].body = hidden(mut w, mesh, t.look.gloss, t.root)
+        w.set_pickable(t.seen[i].body, true)
+    }
+    w.set_look(t.seen[i].body, mesh, t.look.gloss)
+    w.set_shown(t.seen[i].body, true)
+    if has_extra(q.kind) {
+        let other = t.look.extra_material(q.kind)
+        let m = t.look.extra[q.kind.to_u64()]
+        let e = if t.seen[i].extra is .Some(x) { x } else { hidden(mut w, m, other, t.root) }
+        w.set_look(e, m, other)
+        w.set_shown(e, true)
+        w.set_color(e, 0xffff_ffff)
+        t.seen[i].extra = .Some(e)
+    } else if t.seen[i].extra is .Some(x) { w.set_shown(x, false) }
+    if !t.seen[i].shown || t.seen[i].kind != q.kind { t.seen[i].glow = 1.0 }
+    t.seen[i].kind = q.kind
+    t.seen[i].bare = bare
+    t.seen[i].shown = true
+}
+
+/// Makes room for a full table, so that a busy moment doesn't have to find memory. Takes a few
+/// milliseconds, so call it while loading.
+pub fn Table.warm(mut t: Table, mut w: bxr.World, bricks: u64) {
+    while t.seen.len() < bricks {
+        let e = hidden(mut w, t.look.mesh[0], t.look.gloss, t.root)
+        t.seen.push(Seen { body: e })
+    }
+}
+
+/// The entity that shows a brick, for whoever wants to name it.
+pub fn Table.entity(t: Table, slot: u32) -> Option<bxr.Entity> {
+    if slot.to_u64() < t.seen.len() && t.seen[slot.to_u64()].shown { .Some(t.seen[slot.to_u64()].body) } else { .None }
+}
+
+/// How much of the sun others keep from a brick of the board.
+priv fn Table.find_dusk(mut t: Table, i: u64) {
+    if i >= t.b.bricks.len() || t.b.part[i] == NONE || t.boss[t.b.part[i].to_u64()] != 0 { return }
+    let at = t.b.brick_pose(i.to_u32())
+    let h = t.b.bricks[i].half()
+    // A point on the side the sun is on, high up.
+    let up = t.style.sun.neg().normalize_or_zero()
+    let from = at.pos.add(v3(up.x * h.x * 0.9, h.y * 0.75, up.z * h.z * 0.9))
+    let sum: f32 = 0.0
+    for k in 0..t.stones.len() {
+        if k == i || !t.stones[k].has || t.b.part[k] != 0 { continue }
+        let q = t.b.bricks[k]
+        let c = q.middle().add(t.b.parts[0].pose.pos)
+        let half = q.half()
+        // Quick to say no: nothing lower, and nothing on the far side.
+        if c.y + half.y < from.y { continue }
+        sum += chord(from.sub(c), up, half)
+    }
+    t.seen[i].dusk = std.f32.min(sum / 0.022, 1.0)
+}
+
+/// How long a ray is inside a box around the origin.
+@inline
+priv fn chord(from: math.Vec3, way: math.Vec3, half: math.Vec3) -> f32 {
+    let near: f32 = 0.0
+    let far: f32 = 9.0
+    let ix = 1.0 / way.x
+    let a = (-half.x - from.x) * ix
+    let b = (half.x - from.x) * ix
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+    if lo > near { near = lo }
+    if hi < far { far = hi }
+    let iy = 1.0 / way.y
+    a = (-half.y - from.y) * iy
+    b = (half.y - from.y) * iy
+    let (lo2, hi2) = if a < b { (a, b) } else { (b, a) }
+    if lo2 > near { near = lo2 }
+    if hi2 < far { far = hi2 }
+    let iz = 1.0 / way.z
+    a = (-half.z - from.z) * iz
+    b = (half.z - from.z) * iz
+    let (lo3, hi3) = if a < b { (a, b) } else { (b, a) }
+    if lo3 > near { near = lo3 }
+    if hi3 < far { far = hi3 }
+    if far > near { far - near } else { 0.0 }
+}
+
+// ── Ghosts ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Where what is held would snap on, and what a plan wants next.
+fn Table.show_ghosts(mut t: Table, mut w: bxr.World) {
+    let n: u64 = 0
+    let beat = 0.5 + 0.5 * std.f32.sin(t.pulse * 7.0)
+    if t.stage == .Building {
+        for h in 0..2u64 {
+            let part = t.hold[h].part
+            if part == NONE { continue }
+            let .Some(to) = t.hold[h].to else { continue }
+            let on = t.b.pose_of(to.part)
+            for k in 0..t.b.bricks.len() {
+                if n >= GHOSTS || t.b.part[k] != part { continue }
+                let q = t.b.bricks[k].turned(to.fit.turn).moved(to.fit.x, to.fit.y, to.fit.z)
+                t.ghost(mut w, n, on, q, 0.34 + 0.16 * beat, 1.25)
+                n += 1
+                if t.mirror && to.part == 0 && n < GHOSTS {
+                    let twin = q.mirrored(t.b.wide)
+                    if twin != q { t.ghost(mut w, n, on, twin, 0.22 + 0.10 * beat, 1.25); n += 1 }
+                }
+            }
+        }
+        for q in t.wanted {
+            if n >= GHOSTS { break }
+            t.ghost(mut w, n, t.b.parts[0].pose, q, 0.16 + 0.30 * beat, 1.1 + 0.4 * beat)
+            n += 1
+        }
+    }
+    for i in n..t.ghost_count { w.set_shown(t.ghosts[i], false) }
+    t.ghost_count = n
+}
+
+priv fn Table.ghost(t: Table, mut w: bxr.World, i: u64, on: bxr.input.Pose, q: Brick, clear: f32, glow: f32) {
+    let e = t.ghosts[i]
+    let at = on.compose(q.pose())
+    let mesh = t.look.mesh[q.kind.to_u64()]
+    if w.mesh_of(e) != mesh { w.set_mesh(e, mesh) }
+    w.set_pos(e, at.pos)
+    w.set_rot(e, at.rot)
+    // A hair larger, so that it doesn't flicker inside its neighbours.
+    w.set_scale(e, math.Vec3.splat(1.006))
+    w.set_color(e, tinted(COLOURS[q.colour.to_u64() % 16], glow, clear))
+    w.set_shown(e, true)
+}
+
+fn Table.show_tips(mut t: Table, mut w: bxr.World) {
+    for i in 0..2u64 {
+        let r = t.reach[i]
+        let on = t.style.tips && r.live && r.tool && t.hold[i].part == NONE
+        w.set_shown(t.tips[i], on)
+        if on { w.set_pos(t.tips[i], r.at); w.set_scale(t.tips[i], math.Vec3.splat(1.0 / t.zoom)) }
+    }
+}
+
+// ── Trays ──────────────────────────────────────────────────────────────────────────────────────
+
+/// One kind waiting in the trays, or one colour.
+struct Item {
+    body: bxr.Entity
+    extra: Option<bxr.Entity> = .None
+    kind: u32
+    /// `NONE` for a brick, else the colour it stands for.
+    colour: u32 = 0xffff_ffff
+    at: bxr.input.Pose
+    size: f32
+    /// How far it has come out to be picked, 0 to 1.
+    out: f32 = 0.0
+    drawn: f32 = -1.0
+    lit: bool = false
+}
+
+const IN_ROW: u64 = 13
+const PITCH: f32 = 0.0585
+/// How far the rack starts from the board, and where its steps are.
+const RACK: f32 = 0.008
+const SWATCH_Z: f32 = 0.022
+const BACK_Z: f32 = 0.066
+const FRONT_Z: f32 = 0.124
+pub const RACK_DEEP: f32 = 0.158
+const SWATCH_Y: f32 = 0.012
+const BACK_Y: f32 = 0.009
+const FRONT_Y: f32 = 0.004
+
+priv fn fits(kind: u32) -> f32 {
+    let s = spec(kind)
+    let wide = std.num.max(s.w, s.d).to_f32() * STUD
+    if s.form == .Wheel { return std.f32.min(0.046 / (s.h.to_f32() * LAYER), 1.0) }
+    std.f32.min(std.f32.min(0.047 / wide, 0.044 / (s.h.to_f32() * LAYER)), 1.0)
+}
+
+/// Where a kind waits.
+fn tray_place(style: Style, kind: u32) -> bxr.input.Pose {
+    let k = std.num.min(kind, KINDS - 1).to_u64()
+    let half_z = style.deep.to_f32() * STUD * 0.5
+    let s = spec(kind)
+    let back = k < IN_ROW
+    let x = ((k % IN_ROW).to_f32() - (IN_ROW - 1).to_f32() * 0.5) * PITCH
+    let y = (if back { BACK_Y } else { FRONT_Y }) + s.h.to_f32() * LAYER * 0.5 * fits(kind)
+    let turn: f32 = if s.form == .Wheel { -1.15 } else if s.w > 2 && s.d == 1 { 0.35 } else { -0.45 }
+    bxr.input.Pose { pos: v3(x, y, half_z + (if back { BACK_Z } else { FRONT_Z })), rot: math.Quat.from_rotation_y(turn) }
+}
+
+fn lay_tray(mut w: bxr.World, look: Look, style: Style, root: bxr.Entity) -> (Vec<Item>, bxr.Entity) {
+    let half_z = style.deep.to_f32() * STUD * 0.5
+    let long = PITCH * IN_ROW.to_f32() + 0.02
+    // Three steps down to the front, in one piece.
+    let m = bxr.geo.Mesh.new()
+    let steps: [(f32, f32, f32); 3] = [(RACK, SWATCH_Z + 0.017, SWATCH_Y), (SWATCH_Z + 0.017, BACK_Z + 0.029, BACK_Y), (BACK_Z + 0.029, RACK_DEEP, FRONT_Y)]
+    for i in 0..3u64 {
+        let (z0, z1, top) = steps[i]
+        slab(mut m, v3(-long * 0.5, -THICK, z0), v3(long * 0.5, top, z1), 0.0016)
+    }
+    // Hollows that each kind sits in.
+    for i in 0..IN_ROW * 2 {
+        let x = ((i % IN_ROW).to_f32() - (IN_ROW - 1).to_f32() * 0.5) * PITCH
+        let (z, y) = if i < IN_ROW { (BACK_Z, BACK_Y) } else { (FRONT_Z, FRONT_Y) }
+        dish(mut m, v3(x, y + 0.0002, z), 0.0255)
+    }
+    let rack = w.spawn(w.mesh(move m), look.gloss, v3(0.0, 0.0, half_z))
+    w.set_parent(rack, .Some(root))
+    w.set_color(rack, tinted(style.rack))
+    w.set_name(rack, "brick trays")
+    let tray: Vec<Item> = []
+    for k in 0..KINDS {
+        let body = hidden(mut w, look.mesh[k.to_u64()], look.gloss, root)
+        w.set_name(body, "tray ${name_of(k)}")
+        let extra: Option<bxr.Entity> = if has_extra(k) { .Some(hidden(mut w, look.extra[k.to_u64()], look.extra_material(k), root)) } else { .None }
+        tray.push(Item { body, extra, kind: k, at: tray_place(style, k), size: fits(k) })
+    }
+    for c in 0..COLOURS.len.to_u32() {
+        let x = (c.to_f32() - (COLOURS.len.to_f32() - 1.0) * 0.5) * 0.0475
+        let at = still(v3(x, SWATCH_Y + LAYER * 0.5, half_z + SWATCH_Z))
+        let body = hidden(mut w, look.mesh[PLATE_1X1.to_u64()], look.gloss, root)
+        w.set_name(body, "colour ${COLOUR_NAMES[c.to_u64()]}")
+        tray.push(Item { body, kind: PLATE_1X1, colour: c, at, size: 0.92 })
+    }
+    (tray, rack)
+}
+
+/// A shallow round hollow, drawn as shade alone.
+priv fn dish(mut m: bxr.geo.Mesh, at: math.Vec3, r: f32) {
+    let n: u32 = 20
+    let middle = m.vertex(at, math.Vec3.Y, 0.74, 0.0)
+    let first = m.vertex_count().to_u32()
+    for i in 0..n {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
+        let _ = m.vertex(at.add(v3(cos * r, 0.0, sin * r)), v3(-cos * 0.35, 1.0, -sin * 0.35).normalize_or_zero(), 0.62, 0.0)
+    }
+    for i in 0..n { m.triangle(middle, first + (i + 1) % n, first + i) }
+}
+
+fn still(pos: math.Vec3) -> bxr.input.Pose { bxr.input.Pose { pos, rot: math.Quat.IDENTITY } }
+
+/// Whether the trays offer something now.
+fn Table.offers(t: Table, i: u64) -> bool {
+    if !t.stocked || t.stage != .Building { return false }
+    if !t.fussy { return true }
+    if t.tray[i].colour != NONE { return false }
+    for q in t.wanted { if q.kind == t.tray[i].kind { return true } }
+    false
+}
+
+fn Table.show_tray(mut t: Table, mut w: bxr.World, dt: f32) {
+    let paint = t.colour != t.tray_colour || t.stale
+    t.tray_colour = t.colour
+    for i in 0..t.tray.len() {
+        let on = t.offers(i)
+        let it = t.tray[i].colour != NONE
+        let over = t.over[0].item == i.to_u32() || t.over[1].item == i.to_u32()
+        // The colour in use stands out from the rest.
+        let goal: f32 = if over { 1.0 } else if it && t.tray[i].colour == t.colour { 0.7 } else if t.fussy && on { 0.55 + 0.35 * std.f32.sin(t.pulse * 6.0) } else { 0.0 }
+        t.tray[i].out += (goal - t.tray[i].out) * std.f32.min(dt * 14.0, 1.0)
+        if (t.tray[i].out - goal).abs() < 0.004 { t.tray[i].out = goal }
+        if on != w.shown(t.tray[i].body) {
+            w.set_shown(t.tray[i].body, on)
+            if t.tray[i].extra is .Some(e) { w.set_shown(e, on) }
+            t.tray[i].drawn = -1.0
+        }
+        if !on { continue }
+        if t.tray[i].drawn != t.tray[i].out || t.stale {
+            let k = t.tray[i].out
+            t.tray[i].drawn = k
+            let rise: f32 = if it { 0.006 } else { 0.012 }
+            let pos = t.tray[i].at.pos.add(v3(0.0, rise * k, 0.0))
+            let rot = t.tray[i].at.rot.mul(math.Quat.from_rotation_y(if it { 0.0 } else { k * 0.5 }))
+            let size = math.Vec3.splat(t.tray[i].size * (1.0 + (if it { 0.28 } else { 0.18 }) * k))
+            w.set_pos(t.tray[i].body, pos)
+            w.set_rot(t.tray[i].body, rot)
+            w.set_scale(t.tray[i].body, size)
+            if t.tray[i].extra is .Some(e) { w.set_pos(e, pos); w.set_rot(e, rot); w.set_scale(e, size) }
+        }
+        if paint || over != t.tray[i].lit || t.fussy || it {
+            t.tray[i].lit = over
+            let c = if it { t.tray[i].colour } else { t.offered(t.tray[i].kind) }
+            let tint = tinted(COLOURS[c.to_u64() % 16], if over { 1.35 } else { 1.0 })
+            if w.color(t.tray[i].body) != tint { w.set_color(t.tray[i].body, tint) }
+        }
+    }
+}
+
+/// The colour a kind comes in: what a plan wants, or what was picked.
+fn Table.offered(t: Table, kind: u32) -> u32 {
+    for q in t.wanted { if q.kind == kind { return q.colour } }
+    t.colour
+}
+
+// ── Shadows ────────────────────────────────────────────────────────────────────────────────────
+
+const FINE: f32 = 0.012
+/// How far past the board shadows are drawn, in steps of `FINE`.
+const SIDE: i32 = 8
+const FAR_BACK: i32 = 6
+/// Metres of brick that keep out all the light. Less than that is the soft edge.
+const SOFT: f32 = 0.016
+const DARKEST: f32 = 0.60
+
+/// The shade that bricks throw on the board, as one sheet over it.
+struct Shades {
+    mesh: bxr.MeshId
+    entity: bxr.Entity
+    across: i32
+    down: i32
+    x0: f32
+    z0: f32
+    /// Metres of brick between each point and the sun, from what lies still and from what moves.
+    fixed: Vec<f32>
+    moving: Vec<f32>
+    index: Vec<u32>
+    fixed_stale: bool = true
+    was_moving: bool = true
+    half: math.Vec2
+}
+
+fn Shades.new(mut w: bxr.World, look: Look, style: Style, root: bxr.Entity) -> Shades {
+    let half = v2(style.wide.to_f32(), style.deep.to_f32()).scale(STUD * 0.5)
+    let across = style.wide * 2 + SIDE * 2 + 1
+    let down = style.deep * 2 + FAR_BACK * 2 + 1
+    let n = (across * down).to_u64()
+    let mesh = w.stream_mesh(n, n * 6, 0.8)
+    let entity = w.spawn(mesh, look.shade, math.Vec3.ZERO)
+    w.set_parent(entity, .Some(root))
+    w.set_pickable(entity, false)
+    w.set_name(entity, "brick shadows")
+    Shades {
+        mesh, entity, across, down, half
+        x0: -half.x - SIDE.to_f32() * FINE, z0: -half.y - FAR_BACK.to_f32() * FINE
+        fixed: Vec.filled(n, 0.0f32), moving: Vec.filled(n, 0.0f32), index: Vec.filled(n, 0u32)
+    }
+}
+
+/// Adds the shadow of one box to a field.
+priv fn throw(s: (i32, i32, f32, f32), mut field: Vec<f32>, sun: math.Vec3, at: bxr.input.Pose, half: math.Vec3) {
+    let (across, down, x0, z0) = s
+    let x = at.rot.mul_vec3(math.Vec3.X)
+    let y = at.rot.mul_vec3(math.Vec3.Y)
+    let z = at.rot.mul_vec3(math.Vec3.Z)
+    let up = x.y.abs() * half.x + y.y.abs() * half.y + z.y.abs() * half.z
+    let rx = x.x.abs() * half.x + y.x.abs() * half.y + z.x.abs() * half.z
+    let rz = x.z.abs() * half.x + y.z.abs() * half.y + z.z.abs() * half.z
+    let top = std.f32.max(at.pos.y + up, 0.0)
+    let low = std.f32.max(at.pos.y - up, 0.0)
+    if at.pos.y + up < 0.0 { return }
+    let kx = sun.x / -sun.y
+    let kz = sun.z / -sun.y
+    let ax = std.f32.min(top * kx, low * kx) + at.pos.x - rx
+    let bx = std.f32.max(top * kx, low * kx) + at.pos.x + rx
+    let az = std.f32.min(top * kz, low * kz) + at.pos.z - rz
+    let bz = std.f32.max(top * kz, low * kz) + at.pos.z + rz
+    let i0 = std.num.max(std.f32.floor((ax - x0) / FINE).to_i32(), 0)
+    let i1 = std.num.min(std.f32.ceil((bx - x0) / FINE).to_i32(), across - 1)
+    let j0 = std.num.max(std.f32.floor((az - z0) / FINE).to_i32(), 0)
+    let j1 = std.num.min(std.f32.ceil((bz - z0) / FINE).to_i32(), down - 1)
+    if i0 > i1 || j0 > j1 { return }
+    let back = sun.neg()
+    // A way straight along an axis would divide by nothing.
+    let way = v3(nudge(back.dot(x)), nudge(back.dot(y)), nudge(back.dot(z)))
+    for j in j0..j1 + 1 {
+        for i in i0..i1 + 1 {
+            let d = v3(x0 + i.to_f32() * FINE - at.pos.x, -at.pos.y, z0 + j.to_f32() * FINE - at.pos.z)
+            let c = chord(v3(d.dot(x), d.dot(y), d.dot(z)), way, half)
+            if c > 0.0 { let k = (j * across + i).to_u64(); field[k] = field[k] + c }
+        }
+    }
+}
+
+@inline
+priv fn nudge(v: f32) -> f32 { if v.abs() < 0.0001 { 0.0001 } else { v } }
+
+fn Table.show_shades(mut t: Table, mut w: bxr.World) {
+    let sun = t.style.sun.normalize_or_zero()
+    let frame = (t.shades.across, t.shades.down, t.shades.x0, t.shades.z0)
+    let any = false
+    for i in 0..t.seen.len() {
+        if t.seen[i].shown && t.in_motion(i) { any = true; break }
+    }
+    if !t.shades.fixed_stale && !any && !t.shades.was_moving { return }
+    if t.shades.fixed_stale {
+        for k in 0..t.shades.fixed.len() { t.shades.fixed[k] = 0.0 }
+        for i in 0..t.seen.len() {
+            if !t.seen[i].shown || t.in_motion(i) { continue }
+            throw(frame, mut t.shades.fixed, sun, t.seen[i].at, unturned_half(t.seen[i].kind, t.seen[i].size))
+        }
+    }
+    for k in 0..t.shades.moving.len() { t.shades.moving[k] = 0.0 }
+    if any {
+        for i in 0..t.seen.len() {
+            if t.seen[i].shown && t.in_motion(i) { throw(frame, mut t.shades.moving, sun, t.seen[i].at, unturned_half(t.seen[i].kind, t.seen[i].size)) }
+        }
+    }
+    t.shades.fixed_stale = false
+    t.shades.was_moving = any
+    t.shades.write(mut w)
+}
+
+priv fn unturned_half(kind: u32, size: f32) -> math.Vec3 {
+    let s = spec(kind)
+    let round: f32 = if s.form == .Round || s.form == .Cone || s.form == .Horn { 0.84 } else { 1.0 }
+    v3(s.w.to_f32() * STUD * round, s.h.to_f32() * LAYER, s.d.to_f32() * STUD * round).scale(0.5 * size)
+}
+
+priv fn Table.in_motion(t: Table, i: u64) -> bool {
+    if t.stage == .Rewinding || t.seen[i].left > 0.0 { return true }
+    if i >= t.b.part.len() || t.b.part[i] == NONE { return false }
+    let p = t.b.part[i].to_u64()
+    if p >= t.boss.len() { return true }
+    let boss = t.boss[p]
+    if boss == 0 { return false }
+    t.held_part(boss) || (boss.to_u64() < t.loose.len() && t.loose[boss.to_u64()].moving)
+}
+
+priv fn Shades.write(mut s: Shades, mut w: bxr.World) {
+    let half = s.half
+    let across = s.across.to_u64()
+    let down = s.down.to_u64()
+    let x0 = s.x0
+    let z0 = s.z0
+    let fixed: [f32] = s.fixed
+    let moving: [f32] = s.moving
+    for k in 0..s.index.len() { s.index[k] = NONE }
+    // Closures can't hold on to a field, so the numbers travel by themselves.
+    write_sheet(mut w, s.mesh, across, down, x0, z0, half, fixed, moving, mut s.index)
+}
+
+priv fn write_sheet(
+    mut w: bxr.World, mesh: bxr.MeshId, across: u64, down: u64, x0: f32, z0: f32, half: math.Vec2, fixed: [f32], moving: [f32], mut index: [u32],
+) {
+    w.write_stream(mesh) { mut verts, mut tris =>
+        let nv: u64 = 0
+        let ni: u64 = 0
+        for j in 0..down - 1 {
+            for i in 0..across - 1 {
+                let a = j * across + i
+                let corners: [u64; 4] = [a, a + 1, a + across + 1, a + across]
+                let most: f32 = 0.0
+                for c in 0..4u64 { let v = fixed[corners[c]] + moving[corners[c]]; if v > most { most = v } }
+                if most <= 0.0002 { continue }
+                let at: [u32; 4] = [0; 4]
+                for c in 0..4u64 {
+                    let k = corners[c]
+                    if index[k] == NONE {
+                        let x = x0 + (k % across).to_f32() * FINE
+                        let z = z0 + (k / across).to_f32() * FINE
+                        // Over the board it lies on the studs.
+                        let on = x.abs() < half.x + 0.001 && z.abs() < half.y + 0.001
+                        let v = fixed[k] + moving[k]
+                        let dark = if v > SOFT { 1.0 } else { v / SOFT }
+                        let o = nv * bxr.abi.VERTEX_STRIDE
+                        verts[o] = x
+                        verts[o + 1] = if on { STUD_HIGH + 0.0004 } else { 0.0010 }
+                        verts[o + 2] = z
+                        verts[o + 3] = 0.0
+                        verts[o + 4] = 1.0
+                        verts[o + 5] = 0.0
+                        verts[o + 6] = 1.0 - DARKEST * dark * dark * (3.0 - 2.0 * dark)
+                        verts[o + 7] = 0.0
+                        index[k] = nv.to_u32()
+                        nv += 1
+                    }
+                    at[c] = index[k]
+                }
+                tris[ni] = at[0]
+                tris[ni + 1] = at[2]
+                tris[ni + 2] = at[1]
+                tris[ni + 3] = at[0]
+                tris[ni + 4] = at[3]
+                tris[ni + 5] = at[2]
+                ni += 6
+            }
+        }
+        (nv, ni)
+    }
+}

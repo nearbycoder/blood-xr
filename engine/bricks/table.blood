@@ -1,0 +1,750 @@
+/// A table to build on: a board of studs, trays of every kind that never run out, colours, and hands that
+/// pick up, snap on and pull off. It draws itself, and has the physics of whatever isn't held by a stud.
+///
+/// ```blood
+/// let table = bxr.bricks.Table.new(mut w, bxr.bricks.Style {})
+/// table.place(mut w, bxr.input.Pose { pos: v3(0.0, 0.9, -0.6), rot: math.Quat.IDENTITY })
+/// // Every frame, after `tracker.update(f)`:
+/// let news = table.step(mut w, tracker, f)
+/// ```
+///
+/// Everything here is in the table's own space: its origin is the middle of the board, at the foot of the
+/// studs, and +z points at whoever builds. `place` puts that space in the world, at any size.
+namespace bxr.bricks
+
+pub struct Style {
+    /// Studs across and along, at most 32 of each.
+    pub wide: i32 = 32
+    pub deep: i32 = 20
+    /// 0xRRGGBB.
+    pub board: u32 = 0xe9dfc8
+    pub rack: u32 = 0xf3ead8
+    /// Half of the solid top under the board, and how far its middle is towards the builder.
+    pub top: math.Vec2 = math.Vec2 { x: 0.46, y: 0.42 }
+    pub top_z: f32 = 0.09
+    /// The way sunlight goes, for the shadows on the board.
+    pub sun: math.Vec3 = math.Vec3 { x: 0.45, y: -0.80, z: -0.30 }
+    /// The most bricks there can be.
+    pub most: u32 = 480
+    /// Marks where a controller picks things up. Turn it off to draw hands of your own.
+    pub tips: bool = true
+    /// Sound and buzz.
+    pub loud: f32 = 1.0
+}
+
+/// How a brick is drawn, and on which way there.
+struct Seen {
+    body: bxr.Entity
+    extra: Option<bxr.Entity> = .None
+    kind: u32 = 0xffff_ffff
+    bare: bool = false
+    shown: bool = false
+    at: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    size: f32 = 1.0
+    from: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    from_size: f32 = 1.0
+    /// Seconds before it sets off, still to go, and for all of it.
+    wait: f32 = 0.0
+    left: f32 = 0.0
+    time: f32 = 0.0
+    hop: f32 = 0.0
+    /// How much of the sun others keep from it, and how lit up it is.
+    dusk: f32 = 0.0
+    glow: f32 = 1.0
+    tint: u32 = 0
+    /// Studs with something on them, for `bare`.
+    taken: u32 = 0
+}
+
+/// A wheel that turns on an axle of a loose piece.
+@derive(Copy)
+struct Wheeled { slot: u32 = 0xffff_ffff, body: bxr.phys.BodyId = NO_BODY }
+const NO_BODY: bxr.phys.BodyId = bxr.phys.BodyId { slot: 0xffff_ffff, gen: 0 }
+
+/// The body of a piece that isn't on the board.
+@derive(Copy)
+struct Loose {
+    has: bool = false
+    body: bxr.phys.BodyId = NO_BODY
+    /// What it was made of, to know when to make it again.
+    stamp: u64 = 0
+    /// Where the body's own middle is on the part's grid.
+    base: math.Vec3 = math.Vec3.ZERO
+    wheels: [Wheeled; 8] = [Wheeled {}; 8]
+    wheel_count: u64 = 0
+    moving: bool = false
+    /// Seconds it has lain on the floor.
+    lost: f32 = 0.0
+}
+
+/// What keeps a brick of the board solid.
+@derive(Copy)
+struct Stone { has: bool = false, body: bxr.phys.BodyId = NO_BODY, brick: Brick = Brick { kind: 0 }, angle: f32 = 0.0 }
+
+/// Who moves things now.
+@derive(Copy, Eq)
+pub enum Stage {
+    Building
+    /// Things can break, and all of it is remembered for the way back.
+    Breaking
+    Rewinding
+}
+
+/// What happened during a step.
+@derive(Copy)
+pub struct News {
+    /// Hands that hold something or are about to, which shouldn't do anything else.
+    pub busy: [bool; 2] = [false; 2]
+    /// Bricks that snapped on, came off, or were thrown back.
+    pub snapped: u32 = 0
+    pub pulled: u32 = 0
+    pub binned: u32 = 0
+    /// Something was picked from the trays, and its colour.
+    pub colour: bool = false
+    /// The build isn't what it was, so save it.
+    pub changed: bool = false
+    /// How hard things hit each other this frame, in metres a second.
+    pub crash: f32 = 0.0
+    /// Everything is back where it was.
+    pub rewound: bool = false
+}
+
+pub struct Table {
+    pub b: Build
+    pub p: bxr.phys.Physics
+    pub look: Look
+    pub style: Style
+    /// Everything hangs from this one.
+    pub root: bxr.Entity
+    pub board: bxr.Entity
+    pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// How many times its size it is seen. 16 makes a small brick as high as a knee.
+    pub zoom: f32 = 1.0
+
+    /// The colour that trays offer.
+    pub colour: u32 = 0
+    /// Builds the other half too, across the middle of the board.
+    pub mirror: bool = false
+    /// A press takes everything that holds together, and not one brick.
+    pub whole: bool = false
+    /// Nothing falls, for as long as somebody follows a plan.
+    pub calm: bool = false
+    /// Hands that are busy elsewhere.
+    pub mute: [bool; 2] = [false; 2]
+    /// Trays and swatches can be used. They can't while things are being broken.
+    pub stocked: bool = true
+    /// Bricks somebody is meant to put on next, shown as a pulse of light. What is held goes there first.
+    pub wanted: Vec<Brick> = []
+    /// Only the kinds in `wanted` are offered.
+    pub fussy: bool = false
+
+    pub stage: Stage = .Building
+    pub hold: [Hold; 2]
+    /// Where each hand works, on the table, and what it is over.
+    pub reach: [Reach; 2] = [Reach {}; 2]
+    pub over: [Over; 2] = [Over {}; 2]
+
+    seen: Vec<Seen> = []
+    stones: Vec<Stone> = []
+    loose: Vec<Loose> = []
+    /// By body slot: the part it is, or `NONE`.
+    part_at: Vec<u32> = []
+    /// By part, worked out by `sync`.
+    boss: Vec<u32> = []
+    stamps: Vec<u64> = []
+    at: Vec<bxr.input.Pose> = []
+    /// The ball around a part, on its own grid.
+    ball: Vec<math.Vec4> = []
+    pieces: Vec<bxr.phys.Piece> = []
+    kicks: Vec<Kick> = []
+    changed: bool = true
+    /// Everything has to be drawn again.
+    stale: bool = true
+    floor: bxr.phys.BodyId
+    voices: f32 = 5.0
+
+    ghosts: Vec<bxr.Entity>
+    ghost_count: u64 = 0
+    pulse: f32 = 0.0
+    tray: Vec<Item>
+    tray_colour: u32 = 0xffff_ffff
+    rack: bxr.Entity
+    tips: [bxr.Entity; 2]
+    shades: Shades
+    /// Bricks whose `dusk` is still to be worked out.
+    dusk_left: u64 = 0
+    dusk_next: u64 = 0
+
+    past: Vec<str> = []
+    ahead: Vec<str> = []
+    reel: Reel = Reel {}
+
+    snap: u32
+    pull: u32
+    clack: u32
+}
+
+/// A push for a brick that has just come loose.
+@derive(Copy)
+struct Kick { slot: u32, linear: math.Vec3, angular: math.Vec3 }
+
+const THICK: f32 = 0.014
+
+pub fn Table.new(mut w: bxr.World, move style: Style) -> Table {
+    let look = Look.new(mut w)
+    let root = w.spawn(look.mesh[0], look.gloss, math.Vec3.ZERO)
+    // The root itself is only a place.
+    w.set_look(root, w.mesh(bxr.geo.Mesh.new()), look.gloss)
+    let board = w.spawn(w.mesh(board_mesh(style.wide, style.deep, THICK)), look.gloss, math.Vec3.ZERO)
+    w.set_parent(board, .Some(root))
+    w.set_color(board, tinted(style.board))
+    w.set_name(root, "brick table")
+    w.set_name(board, "board")
+
+    let p = bxr.phys.Physics.new()
+    p.substeps = 4
+    let floor = p.add(bxr.phys.Body { shape: .Plane, kind: .Static, pos: v3(0.0, -0.9, 0.0), friction: 0.7 })
+    let _ = p.add(bxr.phys.Body {
+        shape: .Box { half: v3(style.top.x, 0.03, style.top.y) }, kind: .Static, pos: v3(0.0, -0.03, style.top_z), friction: 0.6
+    })
+
+    let b = Build.new(style.wide, style.deep)
+    let n = style.most.to_u64()
+    b.reserve(n + 32)
+    let part = b.parts.len()
+    assert part == 1
+    b.parts[0].pose = bxr.input.Pose { pos: v3(-style.wide.to_f32() * STUD * 0.5, 0.0, -style.deep.to_f32() * STUD * 0.5), rot: math.Quat.IDENTITY }
+
+    let ghosts: Vec<bxr.Entity> = []
+    for _ in 0..GHOSTS { ghosts.push(hidden(mut w, look.mesh[0], look.ghost, root)) }
+    let (tray, rack) = lay_tray(mut w, look, style, root)
+    let bead = w.mesh(bxr.geo.sphere(0.0042, 12, 8))
+    let bright = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: v3(1.6, 1.5, 1.3) })
+    let tips: [bxr.Entity; 2] = [root; 2]
+    for i in 0..2u64 { tips[i] = hidden(mut w, bead, bright, root) }
+    let shades = Shades.new(mut w, look, style, root)
+    let snap = w.load_sound(SNAP)
+    let pull = w.load_sound(PULL)
+    let clack = w.load_sound(CLACK)
+    let t = Table {
+        b, p, look, style, root, board, floor, ghosts, tray, rack, tips, shades, snap, pull, clack
+        hold: [Hold {}, Hold {}]
+    }
+    t.seen.reserve(n + 32)
+    t.stones.reserve(n + 32)
+    t.loose.reserve(n + 32)
+    t.boss.reserve(n + 32)
+    t.stamps.reserve(n + 32)
+    t.at.reserve(n + 32)
+    t.ball.reserve(n + 32)
+    t.pieces.reserve(n * 2)
+    t.kicks.reserve(128)
+    t.part_at.reserve(n * 4)
+    t
+}
+
+fn hidden(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, root: bxr.Entity) -> bxr.Entity {
+    let e = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_parent(e, .Some(root))
+    w.set_shown(e, false)
+    w.set_pickable(e, false)
+    e
+}
+
+/// Puts the table in the world, `zoom` times its size, with the floor `floor` metres up.
+pub fn Table.place(mut t: Table, mut w: bxr.World, pose: bxr.input.Pose, zoom: f32 = 1.0, floor: f32 = 0.0) {
+    t.pose = pose
+    t.zoom = zoom
+    w.set_pos(t.root, pose.pos)
+    w.set_rot(t.root, pose.rot)
+    w.set_scale(t.root, math.Vec3.splat(zoom))
+    t.p.teleport(t.floor, v3(0.0, std.f32.min((floor - pose.pos.y) / zoom, -0.05), 0.0), math.Quat.IDENTITY)
+    // Something sixteen times the size falls as slowly as that.
+    t.p.gravity = v3(0.0, -9.81 / zoom, 0.0)
+}
+
+/// From the table to the world, and back.
+pub fn Table.out(t: Table, p: math.Vec3) -> math.Vec3 { t.pose.point(p.scale(t.zoom)) }
+pub fn Table.into(t: Table, p: math.Vec3) -> math.Vec3 { t.pose.rot.conjugate().mul_vec3(p.sub(t.pose.pos)).scale(1.0 / t.zoom) }
+pub fn Table.into_way(t: Table, v: math.Vec3) -> math.Vec3 { t.pose.rot.conjugate().mul_vec3(v) }
+
+/// Half the size of the board, in metres.
+pub fn Table.half(t: Table) -> math.Vec2 { v2(t.b.wide.to_f32(), t.b.deep.to_f32()).scale(STUD * 0.5) }
+
+// ── A frame ────────────────────────────────────────────────────────────────────────────────────
+
+pub fn Table.step(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f: bxr.input.Frame) -> News {
+    let news = News {}
+    if f.dt <= 0.0 {
+        if t.stale { t.settle(mut w, 0.0) }
+        return news
+    }
+    t.pulse += f.dt
+    if t.stage == .Rewinding {
+        t.play_back(mut w, f.dt, mut news)
+    } else {
+        t.use_hands(mut w, tracker, f, mut news)
+        if t.changed { t.sync(); news.changed = true }
+        t.p.step(f.dt)
+        t.follow(mut w, f.dt, mut news)
+        if t.stage == .Breaking { t.record(f.dt) }
+        if t.changed { t.sync(); news.changed = true }
+    }
+    t.settle(mut w, f.dt)
+    news
+}
+
+/// Draws whatever is out of date.
+fn Table.settle(mut t: Table, mut w: bxr.World, dt: f32) {
+    if t.changed { t.sync() }
+    t.show_tray(mut w, dt)
+    t.show_bricks(mut w, dt)
+    t.show_ghosts(mut w)
+    t.show_shades(mut w)
+    t.show_tips(mut w)
+    t.stale = false
+}
+
+// ── Bodies ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Everything that touches what a brick is made of adds to this.
+@overflow(wrap)
+priv fn mixed(a: u64, b: u64) -> u64 { ((a ^ b) * 0x9e37_79b9_7f4a_7c15) ^ (a >> 31) }
+
+fn Table.held_part(t: Table, part: u32) -> bool { t.hold[0].part == part || t.hold[1].part == part }
+
+/// Makes the bodies agree with the bricks, after anything changed.
+fn Table.sync(mut t: Table) {
+    t.changed = false
+    let parts = t.b.parts.len()
+    while t.loose.len() < parts { t.loose.push(Loose {}) }
+    t.boss.clear()
+    t.stamps.clear()
+    t.ball.clear()
+    for p in 0..parts {
+        t.boss.push(if t.b.parts[p].live { t.b.carrier(p.to_u32()) } else { NONE })
+        t.stamps.push(p + 1)
+        t.ball.push(math.Vec4.ZERO)
+    }
+    for p in 0..parts {
+        if !t.b.parts[p].live { continue }
+        let on = t.boss[p].to_u64()
+        t.stamps[on] = mixed(t.stamps[on], mixed(t.b.parts[p].rev.to_u64(), std.f32.round((t.b.parts[p].angle + 4.0) * 256.0).to_u64()))
+        let (lo, hi) = t.b.span(p.to_u32())
+        let a = v3(lo.0.to_f32() * STUD, lo.1.to_f32() * LAYER, lo.2.to_f32() * STUD)
+        let b = v3(hi.0.to_f32() * STUD, hi.1.to_f32() * LAYER, hi.2.to_f32() * STUD)
+        t.ball[p] = a.add(b).scale(0.5).extend(a.distance(b) * 0.5)
+    }
+    // Bricks of the board stand still, one body each.
+    while t.stones.len() < t.b.bricks.len() { t.stones.push(Stone {}) }
+    for i in 0..t.stones.len() {
+        let part = t.b.part[i]
+        let fixed = part != NONE && t.boss[part.to_u64()] == 0
+        let s = t.stones[i]
+        let angle = if fixed { t.b.parts[part.to_u64()].angle } else { 0.0 }
+        if s.has && fixed && s.brick == t.b.bricks[i] && s.angle == angle { continue }
+        if s.has { t.p.remove(s.body); t.stones[i].has = false }
+        if !fixed { continue }
+        let q = t.b.bricks[i]
+        let body = t.make_body(.Static, t.b.brick_pose(i.to_u32()), q.kind)
+        t.note_body(body, NONE)
+        t.stones[i] = Stone { has: true, body, brick: q, angle }
+    }
+    for p in parts..t.loose.len() { t.drop_body(p) }
+    for p in 1..parts {
+        let id = p.to_u32()
+        let want = t.b.parts[p].live && t.boss[p] == id && t.b.parts[p].count > 0 && !t.held_part(id)
+        if t.loose[p].has && want && t.loose[p].stamp == t.stamps[p] { continue }
+        let linear = math.Vec3.ZERO
+        let angular = math.Vec3.ZERO
+        if t.loose[p].has {
+            if want { linear = t.p.velocity(t.loose[p].body); angular = t.p.angular_velocity(t.loose[p].body) }
+            t.drop_body(p)
+        }
+        if want { t.add_loose(p, linear, angular) }
+    }
+    for k in t.kicks {
+        if !t.b.alive(k.slot) { continue }
+        let part = t.boss[t.b.part[k.slot.to_u64()].to_u64()].to_u64()
+        if part == 0 || !t.loose[part].has { continue }
+        // A whole piece takes its share of the push.
+        let n = std.f32.sqrt(t.b.parts[part].count.to_f32())
+        let id = t.loose[part].body
+        t.p.set_velocity(id, t.p.velocity(id).add(k.linear.scale(1.0 / n)), t.p.angular_velocity(id).add(k.angular.scale(1.0 / n)))
+    }
+    t.kicks.clear()
+    t.count_studs()
+    t.shades.fixed_stale = true
+    t.dusk_left = t.b.bricks.len()
+}
+
+/// Which bricks have something on every stud.
+priv fn Table.count_studs(mut t: Table) {
+    while t.seen.len() < t.b.bricks.len() { t.seen.push(Seen { body: t.root }) }
+    for i in 0..t.seen.len() { t.seen[i].taken = 0 }
+    for k in 0..t.b.bonds.len() { let low = t.b.bonds[k].low.to_u64(); t.seen[low].taken += t.b.bonds[k].studs }
+}
+
+fn Table.note_body(mut t: Table, id: bxr.phys.BodyId, part: u32) {
+    while t.part_at.len() <= id.slot.to_u64() { t.part_at.push(NONE) }
+    t.part_at[id.slot.to_u64()] = part
+}
+
+fn Table.drop_body(mut t: Table, p: u64) {
+    if !t.loose[p].has { return }
+    for i in 0..t.loose[p].wheel_count { t.p.remove(t.loose[p].wheels[i].body) }
+    t.p.remove(t.loose[p].body)
+    t.loose[p].has = false
+    t.loose[p].wheel_count = 0
+}
+
+const DENSITY: f32 = 520.0
+/// A hair smaller than they are, so that neighbours don't push each other away.
+const SLIM: f32 = 0.0004
+
+/// The solid shapes of a kind, around the middle of its box.
+priv fn solids(kind: u32, at: bxr.input.Pose, mut out: Vec<bxr.phys.Piece>) {
+    let s = spec(kind)
+    let x = s.w.to_f32() * STUD * 0.5 - SLIM
+    let y = s.h.to_f32() * LAYER * 0.5 - SLIM * 0.5
+    let z = s.d.to_f32() * STUD * 0.5 - SLIM
+    match s.form {
+        .Slope => {
+            block(mut out, at, v3(0.0, 0.0, -z * 0.5), v3(x, y, z * 0.5))
+            block(mut out, at, v3(0.0, -y * 0.55, z * 0.5), v3(x, y * 0.45, z * 0.5))
+        }
+        .Lean => {
+            block(mut out, at, v3(0.0, 0.0, -z * 0.5), v3(x, y, z * 0.5))
+            block(mut out, at, v3(0.0, y * 0.55, z * 0.5), v3(x, y * 0.45, z * 0.5))
+        }
+        .Arch => {
+            block(mut out, at, v3(0.0, y * 0.66, 0.0), v3(x, y * 0.34, z))
+            block(mut out, at, v3(-x + STUD * 0.5, -y * 0.34, 0.0), v3(STUD * 0.5, y * 0.66, z))
+            block(mut out, at, v3(x - STUD * 0.5, -y * 0.34, 0.0), v3(STUD * 0.5, y * 0.66, z))
+        }
+        .Round | .Dome => {
+            tube(mut out, at, math.Quat.IDENTITY, x, if s.form == .Dome { y * 0.6 } else { y }, if s.form == .Dome { -y * 0.4 } else { 0.0 })
+            block(mut out, at, math.Vec3.ZERO, v3(x * 0.68, y, z * 0.68))
+        }
+        .Cone => {
+            tube(mut out, at, math.Quat.IDENTITY, x, y * 0.2, -y * 0.8)
+            block(mut out, at, v3(0.0, -y * 0.45, 0.0), v3(x * 0.62, y * 0.55, z * 0.62))
+            block(mut out, at, v3(0.0, y * 0.5, 0.0), v3(x * 0.3, y * 0.5, z * 0.3))
+        }
+        .Horn => { block(mut out, at, v3(0.0, -y * 0.4, 0.0), v3(x * 0.75, y * 0.6, z * 0.75)); block(mut out, at, v3(0.0, y * 0.4, x * 0.4), v3(x * 0.3, y * 0.6, z * 0.3)) }
+        .Wheel => {
+            tube(mut out, at, math.Quat.from_rotation_z(std.f32.HALF_PI), y, x * 0.84, 0.0)
+            block(mut out, at, math.Vec3.ZERO, v3(x * 0.86, y * 0.66, y * 0.66))
+        }
+        _ => { block(mut out, at, math.Vec3.ZERO, v3(x, y, z)) }
+    }
+}
+
+priv fn block(mut out: Vec<bxr.phys.Piece>, at: bxr.input.Pose, pos: math.Vec3, half: math.Vec3) {
+    out.push(bxr.phys.Piece { shape: .Box { half }, pos: at.point(pos), rot: at.rot, density: DENSITY })
+}
+
+priv fn tube(mut out: Vec<bxr.phys.Piece>, at: bxr.input.Pose, turn: math.Quat, radius: f32, half: f32, up: f32) {
+    out.push(bxr.phys.Piece { shape: .Tube { radius, half }, pos: at.point(v3(0.0, up, 0.0)), rot: at.rot.mul(turn), density: DENSITY })
+}
+
+/// A body of one brick, around its middle.
+fn Table.make_body(mut t: Table, kind: bxr.phys.Kind, at: bxr.input.Pose, brick: u32) -> bxr.phys.BodyId {
+    t.pieces.clear()
+    solids(brick, bxr.input.Pose.IDENTITY, mut t.pieces)
+    let one = t.pieces[0]
+    if t.pieces.len() == 1 {
+        return t.p.add(bxr.phys.Body { shape: one.shape, kind, pos: at.pos, rot: at.rot, density: DENSITY, friction: 0.55, restitution: 0.12 })
+    }
+    t.p.add_pieces(bxr.phys.Body { shape: .Nothing, kind, pos: at.pos, rot: at.rot, friction: 0.55, restitution: 0.12, angular_damping: 0.3 }, t.pieces)
+}
+
+/// Gives a loose piece its body, and wheels of its own if it has any on an axle.
+priv fn Table.add_loose(mut t: Table, p: u64, linear: math.Vec3, angular: math.Vec3) {
+    let id = p.to_u32()
+    let home = t.b.pose_of(id)
+    let l = Loose { has: true, stamp: t.stamps[p], moving: true }
+    if t.b.parts[p].count == 1 {
+        for k in 0..t.b.bricks.len() {
+            if t.b.part[k] != id { continue }
+            let q = t.b.bricks[k]
+            // The hinge's flap may still hang on it, so that isn't one brick after all.
+            if q.kind == HINGE { break }
+            // `base` can't turn, so the body stands the way its grid does and not the way its brick does.
+            l.base = q.middle()
+            t.pieces.clear()
+            solids(q.kind, bxr.input.Pose { pos: math.Vec3.ZERO, rot: quarter(q.turn) }, mut t.pieces)
+            l.body = t.p.add_pieces(bxr.phys.Body {
+                shape: .Nothing, pos: home.point(l.base), rot: home.rot, linear, angular, friction: 0.55, restitution: 0.12, angular_damping: 0.3
+            }, t.pieces)
+            t.note_body(l.body, id)
+            t.loose[p] = l
+            return
+        }
+    }
+    t.pieces.clear()
+    let wheels: [u32; 8] = [NONE; 8]
+    let n: u64 = 0
+    for k in 0..t.b.bricks.len() {
+        if t.b.part[k] == NONE || t.boss[t.b.part[k].to_u64()] != id { continue }
+        let q = t.b.bricks[k]
+        if spec(q.kind).form == .Wheel && t.b.part[k] == id && n < 8 && t.on_axle(k.to_u32()) { wheels[n] = k.to_u32(); n += 1; continue }
+        let at = if t.b.part[k] == id { q.pose() } else { home.relative(t.b.brick_pose(k.to_u32())) }
+        solids(q.kind, at, mut t.pieces)
+    }
+    if t.pieces.len() == 0 { return }
+    l.body = t.p.add_pieces(bxr.phys.Body {
+        shape: .Nothing, pos: home.pos, rot: home.rot, linear, angular, friction: 0.55, restitution: 0.08, angular_damping: 0.25, family: id
+    }, t.pieces)
+    t.note_body(l.body, id)
+    for i in 0..n {
+        let q = t.b.bricks[wheels[i].to_u64()]
+        let at = home.compose(q.pose())
+        t.pieces.clear()
+        solids(q.kind, bxr.input.Pose.IDENTITY, mut t.pieces)
+        let body = t.p.add_pieces(bxr.phys.Body {
+            shape: .Nothing, pos: at.pos, rot: at.rot, linear, angular, friction: 0.9, restitution: 0.05, angular_damping: 0.1, family: id
+        }, t.pieces)
+        t.note_body(body, id)
+        let _ = t.p.link(bxr.phys.Link { a: l.body, b: body, kind: .Hinge, at: at.pos, axis: at.rot.mul_vec3(math.Vec3.X) })
+        l.wheels[i] = Wheeled { slot: wheels[i], body }
+    }
+    l.wheel_count = n
+    t.loose[p] = l
+}
+
+priv fn Table.on_axle(t: Table, slot: u32) -> bool {
+    for k in 0..t.b.bonds.len() { let b = t.b.bonds[k]; if b.studs == 0 && (b.low == slot || b.high == slot) { return true } }
+    false
+}
+
+/// Takes over where the physics moved things, listens to what hit what, and clears the floor.
+fn Table.follow(mut t: Table, mut w: bxr.World, dt: f32, mut news: News) {
+    for p in 1..t.loose.len() {
+        if !t.loose[p].has { continue }
+        let l = t.loose[p]
+        let awake = !t.p.asleep(l.body)
+        if awake != l.moving { t.shades.fixed_stale = true }
+        // Once more after it falls asleep, so that it is drawn where it came to rest.
+        if awake || l.moving {
+            let (pos, rot) = t.p.pose(l.body)
+            t.b.parts[p].pose = bxr.input.Pose { pos: pos.sub(rot.mul_vec3(l.base)), rot }
+        }
+        t.loose[p].moving = awake
+        if t.stage == .Building {
+            let low = t.b.parts[p].pose.pos.y < -0.12
+            t.loose[p].lost = if low { t.loose[p].lost + dt } else { 0.0 }
+            if t.loose[p].lost > 2.2 && t.b.parts[p].count <= 8 {
+                // Whatever falls on the floor goes back where it came from.
+                t.bin(p.to_u32())
+                news.binned += 1
+            }
+        }
+    }
+    t.voices = std.f32.min(t.voices + dt * 26.0, 6.0)
+    let cracks: [(u32, math.Vec3); 6] = [(NONE, math.Vec3.ZERO); 6]
+    let n: u64 = 0
+    for c in t.p.contacts_begun() {
+        news.crash = std.f32.max(news.crash, c.speed)
+        if c.speed > 0.25 && t.voices >= 1.0 {
+            t.voices -= 1.0
+            let k = std.f32.clamp(c.speed / 2.4, 0.08, 1.0)
+            w.sound(t.clack, t.out(c.point), k * 0.55 * t.style.loud, 0.85 + 0.35 * bxr.geo.unit(bxr.geo.hash2(5, c.a.slot.to_i32(), c.b.slot.to_i32())))
+        }
+        if t.stage != .Breaking || c.speed < CRACKS { continue }
+        for side in 0..2u64 {
+            let s = if side == 0 { c.a.slot.to_u64() } else { c.b.slot.to_u64() }
+            let part = if s < t.part_at.len() { t.part_at[s] } else { NONE }
+            if part == NONE || n >= 6 || !t.b.parts[part.to_u64()].live || t.b.parts[part.to_u64()].count < 2 { continue }
+            cracks[n] = (part, c.point)
+            n += 1
+        }
+    }
+    for i in 0..n { t.crack(cracks[i].0, cracks[i].1) }
+}
+
+/// How fast a piece lands for it to break, in metres a second.
+const CRACKS: f32 = 0.9
+
+/// Puts every brick of a part back in its tray.
+fn Table.bin(mut t: Table, part: u32) {
+    for k in 0..t.b.bricks.len() {
+        if t.b.part[k] != NONE && t.b.carrier(t.b.part[k]) == part && t.b.bricks[k].kind != FLAP { t.b.remove(k.to_u32()) }
+    }
+    t.b.drop_empty(part)
+    t.changed = true
+}
+
+/// Clears everything loose off the table. What is on the board stays.
+pub fn Table.sweep(mut t: Table) -> u32 {
+    let n: u32 = 0
+    for p in 1..t.b.parts.len() {
+        if !t.b.parts[p].live || t.b.parts[p].hinge != NONE || t.held_part(p.to_u32()) { continue }
+        n += t.b.parts[p].count
+        t.bin(p.to_u32())
+    }
+    n
+}
+
+// ── Changing what is there ─────────────────────────────────────────────────────────────────────
+
+/// How many steps can be undone.
+const PAST: u64 = 40
+
+/// Remembers a build to go back to.
+fn Table.note(mut t: Table, move before: str) {
+    if t.past.len() > 0 { if t.past[t.past.len() - 1] == before { return } }
+    if t.past.len() >= PAST {
+        for i in 1..t.past.len() { t.past[i - 1] = t.past[i].clone() }
+        t.past.truncate(PAST - 1)
+    }
+    t.past.push(move before)
+    t.ahead.clear()
+}
+
+pub fn Table.can_undo(t: Table) -> bool { t.past.len() > 0 }
+pub fn Table.can_redo(t: Table) -> bool { t.ahead.len() > 0 }
+
+/// Takes back the last thing anybody did here.
+pub fn Table.undo(mut t: Table) -> bool {
+    if t.stage != .Building { return false }
+    t.let_go()
+    let now = t.b.text()
+    if t.past.len() == 0 { return false }
+    let was = t.past.pop() ?? ""
+    t.ahead.push(move now)
+    t.fly_to(was, 0.26, 0.0)
+    true
+}
+
+pub fn Table.redo(mut t: Table) -> bool {
+    if t.stage != .Building { return false }
+    t.let_go()
+    let now = t.b.text()
+    if t.ahead.len() == 0 { return false }
+    let then = t.ahead.pop() ?? ""
+    t.past.push(move now)
+    t.fly_to(then, 0.26, 0.0)
+    true
+}
+
+/// Forgets what was in the hands: it goes back in the trays.
+pub fn Table.let_go(mut t: Table) {
+    for i in 0..2u64 {
+        let part = t.hold[i].part
+        t.hold[i] = Hold {}
+        if part != NONE { t.bin(part) }
+    }
+}
+
+/// What is built, as text. See [`Build.text`].
+pub fn Table.text(t: Table) -> str { t.b.text() }
+
+/// Builds what a text says in place of what there is, as one step that can be undone. Bricks fly to their
+/// new places over `time` seconds, one `apart` seconds after another, and new ones come up from the trays.
+/// Returns how many bricks there were room for, and how many were left out.
+pub fn Table.load(mut t: Table, text: str, time: f32 = 0.45, apart: f32 = 0.004) -> (u32, u32) {
+    t.stage = .Building
+    t.let_go()
+    t.note(t.b.text())
+    t.fly_to(text, time, apart)
+}
+
+/// Takes everything off the table.
+pub fn Table.clear(mut t: Table) { let _ = t.load("") }
+
+/// Where a brick came from, for its way to a new place.
+@derive(Copy)
+priv struct Was { slot: u32, kind: u32, colour: u32, at: bxr.input.Pose, size: f32, used: bool }
+
+priv fn Table.fly_to(mut t: Table, text: str, time: f32, apart: f32) -> (u32, u32) {
+    let was: Vec<Was> = []
+    for i in 0..t.b.bricks.len() {
+        if t.b.part[i] == NONE || i >= t.seen.len() || !t.seen[i].shown { continue }
+        was.push(Was { slot: i.to_u32(), kind: t.b.bricks[i].kind, colour: t.b.bricks[i].colour, at: t.seen[i].at, size: t.seen[i].size, used: false })
+    }
+    // Other pieces get the same numbers, so no body can stay.
+    for p in 0..t.loose.len() { t.drop_body(p) }
+    let told = t.b.read(text)
+    while t.seen.len() < t.b.bricks.len() { t.seen.push(Seen { body: t.root }) }
+    // First those that stay, then those that move.
+    let source: Vec<u32> = Vec.filled(t.b.bricks.len(), NONE)
+    for round in 0..2u64 {
+        for i in 0..t.b.bricks.len() {
+            if t.b.part[i] == NONE || source[i] != NONE { continue }
+            let q = t.b.bricks[i]
+            let to = t.b.brick_pose(i.to_u32())
+            let least: f32 = if round == 0 { 0.0005 } else { std.f32.INFINITY }
+            for k in 0..was.len() {
+                if was[k].used || was[k].kind != q.kind || was[k].colour != q.colour { continue }
+                let far = was[k].at.pos.distance(to.pos)
+                if far < least { least = far; source[i] = k.to_u32() }
+            }
+            if source[i] != NONE { was[source[i].to_u64()].used = true }
+        }
+    }
+    let k: f32 = 0.0
+    for i in 0..t.b.bricks.len() {
+        if t.b.part[i] == NONE { continue }
+        let from = tray_place(t.style, t.b.bricks[i].kind)
+        let size: f32 = 0.2
+        if source[i] != NONE { let s = was[source[i].to_u64()]; from = s.at; size = s.size }
+        let to = t.b.brick_pose(i.to_u32())
+        let still = from.pos.distance(to.pos) < 0.0005 && from.rot.dot(to.rot).abs() > 0.9999
+        t.seen[i].at = from
+        t.seen[i].size = size
+        if still { t.seen[i].left = 0.0; t.seen[i].wait = 0.0 } else {
+            t.send(i.to_u32(), time, k * apart, std.f32.min(from.pos.distance(to.pos) * 0.35, 0.12))
+            k += 1.0
+        }
+        t.seen[i].dusk = 0.0
+    }
+    t.changed = true
+    t.stale = true
+    told
+}
+
+/// Lets a brick fly from where it was last drawn to where it is now.
+fn Table.send(mut t: Table, slot: u32, time: f32, wait: f32, hop: f32) {
+    let i = slot.to_u64()
+    while t.seen.len() <= i { t.seen.push(Seen { body: t.root }) }
+    t.seen[i].from = t.seen[i].at
+    t.seen[i].from_size = t.seen[i].size
+    t.seen[i].time = std.f32.max(time, 0.001)
+    t.seen[i].left = t.seen[i].time
+    t.seen[i].wait = wait
+    t.seen[i].hop = hop
+}
+
+/// Adds one brick to the board, if there is room and something for it to hold on to. For agents and for plans.
+pub fn Table.put(mut t: Table, q: Brick) -> bool {
+    if t.b.count >= t.style.most || !t.b.free_for(0, q) { return false }
+    let slot = t.b.add(0, q)
+    if !t.calm && !t.held(slot) { t.b.remove(slot); return false }
+    t.settle_in(slot)
+    true
+}
+
+/// A brick that came from the trays by itself.
+fn Table.settle_in(mut t: Table, slot: u32) {
+    while t.seen.len() < t.b.bricks.len() { t.seen.push(Seen { body: t.root }) }
+    let at = t.b.brick_pose(slot)
+    t.seen[slot.to_u64()].at = bxr.input.Pose { pos: at.pos.add(v3(0.0, 0.05, 0.0)), rot: at.rot }
+    t.seen[slot.to_u64()].size = 0.2
+    t.send(slot, 0.16, 0.0, 0.0)
+    t.changed = true
+}
+
+/// Whether a brick of the board has a stud under it or a neighbour.
+fn Table.held(t: Table, slot: u32) -> bool {
+    if t.b.grounded(slot) { return true }
+    for k in 0..t.b.bonds.len() { if t.b.bonds[k].low == slot || t.b.bonds[k].high == slot { return true } }
+    false
+}
+
+/// How many bricks are on the board, or on something that is.
+pub fn Table.standing(t: Table) -> u32 {
+    let n: u32 = 0
+    for i in 0..t.b.bricks.len() { if t.b.part[i] != NONE && t.b.carrier(t.b.part[i]) == 0 { n += 1 } }
+    n
+}
