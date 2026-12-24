@@ -131,8 +131,8 @@ async function enter(page, mode) {
 
 // Where buttons are on a panel that hangs 1.05 m in front of eyes 1.6 m up.
 const HAND = [0.25, 1.25, -0.3];
-const PLAY = [0, 1.565, -1.05];
-const CALM = [0, 1.36, -1.05];
+const PLAY = [0, 1.606, -1.06];
+const CALM = [0, 1.458, -1.046];
 
 const trigger = async (page) => {
   for (const v of [1, 0]) {
@@ -146,8 +146,8 @@ test('a visitor plays a classic round with the mouse, from the menu to the resul
   const { page, errors } = await visit(t);
   await page.waitForTimeout(1500);
   await shot(page, 'menu');
-  await press(page, 0.5, 0.448); // Play
-  await press(page, 0.5, 0.296); // Classic
+  await press(page, 0.5, 0.495); // Play
+  await press(page, 0.5, 0.453); // Classic
   await until(page, 'Playing (Classic, 3 lives left)');
 
   const from = Date.now();
@@ -246,6 +246,22 @@ test('in a headset a swing presses nothing, and both controllers have a blade', 
   await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 0));
   await page.waitForTimeout(400);
   await shot(page, 'xr-pause');
+  assert.deepEqual(errors, []);
+});
+
+test('two controllers hack a giant to pieces, which ends the act', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await enter(page, 'vr');
+  await page.evaluate(() => window.ask('round', { action: 'start', mode: 'calm' }));
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => window.ask('throw', { what: 'giant' })), 'Up it comes.');
+  await page.evaluate(() => { for (const s of ['left', 'right']) window.headset.controllers[s].position.set(s === 'left' ? -0.18 : 0.18, 1.25, -0.42); });
+  await page.waitForTimeout(1900);
+  await wave(page, 'controllers', 0.12);
+  // Twelve hits and the bonus for all of them.
+  await page.waitForFunction(() => Number(window.said().match(/score (\d+)/)?.[1]) >= 260, null, { timeout: 15_000 });
+  await shot(page, 'giant');
+  await rest(page);
   assert.deepEqual(errors, []);
 });
 

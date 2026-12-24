@@ -13,6 +13,8 @@ pub struct Mood {
     pub force: f32 = 0.0
     /// Everything has just come in, and dies away over a couple of seconds.
     pub surge: f32 = 0.0
+    /// Seconds since it did.
+    pub since: f32 = 99.0
     /// What old glass looks like with only the night behind it.
     pub dusk: math.Vec3 = math.Vec3 { x: 0.34, y: 0.22, z: 1.0 }
     /// A beat fell in this frame.
@@ -25,6 +27,9 @@ pub struct Mood {
     pub calm: bool = false
     /// Less light in the great window, 0 to 1, because words hang in front of it.
     pub hush: f32 = 0.0
+    /// What is left of the light, 0 to 1, and how close it is to going out.
+    pub light: f32 = 1.0
+    pub dread: f32 = 0.0
 }
 
 const BAYS: u64 = 9
@@ -61,6 +66,8 @@ pub struct Scene {
     panes: Vec<bxr.Entity>
     /// Light in each pair of bays, set off by the melody and dying away.
     lit: [f32; 9]
+    /// How dark it has grown, 0 to 1, because the player's light is going out.
+    dim: f32
     next: u64
     shown: bool
     time: f32
@@ -129,7 +136,7 @@ pub fn Scene.new(mut w: bxr.World, k: Kit) -> Scene {
         let (sin, cos) = std.f32.sin_cos(a)
         stars.push(math.Vec3.new(sin * std.f32.cos(up), std.f32.sin(up), -cos * std.f32.cos(up)).scale(80.0))
     }
-    Scene { parts, stones: [above, under, step], flood, under, disc, low_disc, candles, panes, lit: [0.0; 9], next: 0, shown: true, time: 0.0, stars }
+    Scene { parts, stones: [above, under, step], flood, under, disc, low_disc, candles, panes, lit: [0.0; 9], dim: 0.0, next: 0, shown: true, time: 0.0, stars }
 }
 
 /// In AR the room is the scene, and only the eclipse comes with the player.
@@ -400,6 +407,62 @@ priv fn halo(mut k: Kit, mut w: bxr.World, eye: math.Vec3, at: math.Vec3, size: 
     k.back(mut w, eye.lerp(at, more), size * more, color, bright)
 }
 
+/// Blood goes up on both sides, pair after pair down the nave, when everything comes in. Each drop is where it
+/// would be by now, so there is nothing to keep.
+priv fn fountains(mut k: Kit, mut w: bxr.World, since: f32) {
+    if since > 3.0 { return }
+    for i in 0..FOUNTAINS {
+        let t = since - 0.11 * (i / 2).to_f32()
+        if t <= 0.0 || t > 2.2 { continue }
+        let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let foot = math.Vec3.new(side * 3.1, k.level, -7.5 - 5.5 * (i / 2).to_f32())
+        for j in 0..JETS {
+            let n = i.to_u32() * 31 + j.to_u32()
+            // The first out go highest.
+            let late = 0.32 * j.to_f32() / JETS.to_f32()
+            let u = t - late
+            let up = 9.4 - 9.0 * late + 1.4 * bxr.anim.noise(1.0, n)
+            let y = up * u - 4.9 * u * u
+            if u <= 0.0 || y < 0.0 { continue }
+            let out = math.Vec3.new(0.75 * bxr.anim.noise(2.0, n), 0.0, 0.75 * bxr.anim.noise(3.0, n))
+            let way = math.Vec3.new(out.x, up - 9.8 * u, out.z)
+            let size = 0.055 + 0.035 * bxr.anim.noise(4.0, n).abs()
+            let long = 1.2 + 0.32 * way.length()
+            k.drops.show(mut w, foot.add(math.Vec3.new(out.x * u, y, out.z * u)), math.Quat.from_rotation_arc(math.Vec3.X, way.normalize_or_zero()), math.Vec3.new(size * long, size, size), RED, 0.7)
+        }
+        let high = std.f32.max(8.8 * t - 4.9 * t * t, 0.0)
+        let left = 1.0 - t / 2.2
+        k.streak(mut w, foot, foot.add(math.Vec3.new(0.0, high + 0.5, 0.0)), 0.55, RED, 0.20 * left)
+        k.below(mut w, foot.add(math.Vec3.new(0.0, high * 0.5, 0.0)), math.Vec3.new(0.5, high * 0.5 + 0.5, 0.5), RED, 0.5 * left)
+    }
+}
+
+const FOUNTAINS: u64 = 10
+const JETS: u64 = 13
+
+/// What is left of the player's light, as a ring just inside the edge of the eclipse. It goes out from the top.
+pub fn gauge(mut k: Kit, mut w: bxr.World, at: math.Vec3, rot: math.Quat, size: f32, m: Mood) {
+    let n: u64 = 26
+    let low = std.f32.clamp((DREAD + 0.06 - m.light) / 0.08, 0.0, 1.0)
+    let color = GOLD.lerp(math.Vec3.new(1.0, 0.06, 0.03), low)
+    let beat = 1.0 + low * (if m.calm { 0.4f32 } else { 1.6 }) * m.kick
+    for i in 0..n {
+        let u = (i.to_f32() + 0.5) / n.to_f32()
+        // The last one that is lit is only as bright as there is light for.
+        let on = std.f32.clamp((m.light - u) * n.to_f32() + 0.5, 0.0, 1.0)
+        let bright = 0.05 + 1.15 * on * beat
+        for side in [-1.0f32, 1.0] {
+            let half = std.f32.PI * 0.40 / n.to_f32()
+            let a = std.f32.PI * (u - 0.5)
+            let (s0, c0) = std.f32.sin_cos(a - half)
+            let (s1, c1) = std.f32.sin_cos(a + half)
+            let from = at.add(rot.mul_vec3(math.Vec3.new(side * c0, s0, 0.0).scale(size)))
+            let to = at.add(rot.mul_vec3(math.Vec3.new(side * c1, s1, 0.0).scale(size)))
+            k.streak(mut w, from, to, size * 0.028, color, bright)
+        }
+    }
+}
+
 pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) {
     if !s.shown { return }
     s.time += dt
@@ -413,12 +476,16 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
     for e in s.stones { w.set_param(e, clock) }
     w.set_pos(s.under, math.Vec3.new(0.0, 2.0 * k.level, 0.0))
 
-    w.env.exposure = 1.25
+    let gone: f32 = if m.light <= 0.0 { 1.0 } else { 0.34 * m.dread }
+    s.dim += (gone - s.dim) * (1.0 - std.f32.exp(-dt * 5.0))
+    // A verse is dark, so that a chorus can be bright.
+    let loud = m.force * m.force
+    w.env.exposure = 1.18 * (1.0 - 0.80 * s.dim) * (1.0 + (if m.calm { 0.0f32 } else { 0.14 * loud + 0.42 * m.surge }))
     w.env.sky_top = math.Vec3.new(0.0060, 0.0050, 0.0170)
-    w.env.sky_horizon = math.Vec3.new(0.050, 0.0030, 0.0045).scale(0.8 + 0.5 * g)
+    w.env.sky_horizon = math.Vec3.new(0.050, 0.0030, 0.0045).scale(0.6 + 0.4 * g + 0.9 * loud + 0.8 * m.surge)
     w.env.sky_ground = math.Vec3.new(0.016, 0.0010, 0.0016)
     w.env.sun_dir = math.Vec3.new(0.0, -0.50, 0.866)
-    w.env.sun_color = math.Vec3.new(2.8, 0.15, 0.07).scale(0.8 + 0.25 * kick + 0.5 * g)
+    w.env.sun_color = math.Vec3.new(2.8, 0.15, 0.07).scale(0.55 + 0.25 * kick + 0.45 * g + 0.7 * loud + 1.2 * m.surge)
     corona(mut k, mut w, math.Vec3.new(0.0, 1.6, 0.0), GLARE, math.Quat.IDENTITY, DISC * NEARER, m, s.time)
     // Its image in the flood.
     let low = k.mirror(FACE)
@@ -435,7 +502,7 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
         s.lit[i] *= std.f32.exp(-dt * 1.9)
         let z = pier_z(i) - BAY * 0.5
         let lit = if m.calm { 0.35 } else { bxr.anim.ease(.InOutSine, s.lit[i]) }
-        let bright = 0.07 + 0.10 * m.force + 0.28 * g + 0.25 * m.surge + (0.40 + 0.60 * g) * lit
+        let bright = 0.05 + (0.20 + 0.16 * kick) * loud + 0.24 * g + 0.55 * m.surge + (0.40 + 0.60 * g) * lit
         // How far up the glass the blood has climbed.
         let full = 0.16 + 0.84 * std.f32.clamp(g * 1.35 - i.to_f32() * 0.04, 0.0, 1.0)
         let high = full * (STRAIGHT + ARCH)
@@ -497,6 +564,16 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
         k.below(mut w, tip.add(math.Vec3.new(0.0, 0.05, 0.0)), math.Vec3.new(0.05, 0.16, 0.05), GOLD, 1.0 * on)
     }
 
+    if !m.calm { fountains(mut k, mut w, m.since) }
+    // Where everybody is playing, light stands in the nave from the great window to the flood.
+    let open = std.f32.clamp((m.force - 0.62) / 0.25, 0.0, 1.0) * (1.0 - 0.6 * m.hush) + m.surge
+    if open > 0.02 && !m.calm {
+        for i in 0..5u64 {
+            let x = (i.to_f32() - 2.0) + 0.35 * std.f32.sin(s.time * 0.21 + i.to_f32() * 1.9)
+            k.streak(mut w, math.Vec3.new(x * 3.0, 19.0, END + 1.0), math.Vec3.new(x * 5.6, -1.0, -25.0), 1.5, EMBER, (0.020 + 0.014 * kick) * std.f32.min(open, 1.4))
+        }
+    }
+
     // Haze over the flood, thicker far away.
     for i in 0..9u64 {
         let f = i.to_f32()
@@ -504,7 +581,7 @@ pub fn Scene.step(mut s: Scene, mut k: Kit, mut w: bxr.World, m: Mood, dt: f32) 
         k.air.show(mut w, math.Vec3.new(x, 0.7, -9.0 - f * 5.6), math.Quat.IDENTITY, math.Vec3.new(8.0, 2.2 + 0.2 * f, 4.4), RED, 0.004 + 0.006 * g)
     }
     // Embers rise from the flood on a streak.
-    let sparks = (12.0 + 56.0 * g).to_u64()
+    let sparks = (10.0 + 44.0 * g + 26.0 * loud).to_u64()
     for i in 0..sparks {
         let f = i.to_f32()
         let life = 5.0 + 3.0 * bxr.anim.noise(9.0, i.to_u32()).abs()

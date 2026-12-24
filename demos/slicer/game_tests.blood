@@ -19,6 +19,9 @@ struct Player {
 
 fn player(mode: u32, eye: f32) -> Player {
     let w = bxr.World.new()
+    // Somebody who has played before. What a stranger meets has tests of its own.
+    w.restore(std.bytes.of_str("pace"), std.bytes.of_str("2"))
+    w.restore(std.bytes.of_str("learnt"), std.bytes.of_str("1"))
     let g = setup(mut w)
     let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
     let f = bxr.input.Frame.decode(blank)
@@ -166,6 +169,7 @@ priv fn cuts_everything(eye: f32) {
     assert t.percent() > 75
     assert p.g.best[1] == t.score && p.g.best[0] == 0
     assert p.w.saved(best_key(track(0), 1)).is_some()
+    assert p.w.saved(mark_key(track(0), 1)) == .Some("${t.percent() + 1}") && p.g.marks[1] == t.percent() + 1
 }
 
 test "two hands that follow the rods cut everything, standing" { cuts_everything(1.75) }
@@ -189,18 +193,143 @@ test "one mouse is enough, and the best score comes back" {
     assert p.g.stage == .Playing && p.g.rounds == first + 1 && p.g.tally.score == 0
 }
 
-test "doing nothing cuts nothing, and the round still ends" {
-    let p = player(bxr.abi.MODE_VR, 1.6)
-    for _ in 0..10u64 { frame(mut p) }
+/// A round in which nobody lifts a hand. Returns the frames it took.
+priv fn sit_out(mut p: Player) -> u64 {
     choose(mut p)
     let n: u64 = 0
     while p.g.stage == .Playing && n < 12000 {
         frame(mut p)
         n += 1
     }
-    assert p.g.stage == .Results
-    assert p.g.tally.cut == 0 && p.g.tally.missed.to_u64() == p.g.notes.len()
+    assert p.g.stage == .Results && p.g.tally.cut == 0
     assert p.g.best[1] == 0 && p.w.saved(best_key(track(0), 1)).is_none()
+    n
+}
+
+test "doing nothing cuts nothing, and the round still ends" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 10)
+    set_risk(mut p.g, mut p.w, false)
+    let _ = sit_out(mut p)
+    assert !p.g.out && p.g.tally.missed.to_u64() == p.g.notes.len()
+}
+
+test "missing nearly everything puts the light out, and the next round starts afresh" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 10)
+    let n = sit_out(mut p)
+    // Nine misses, a moment of darkness, and that is that.
+    assert p.g.out && p.g.tally.out() && p.g.tally.missed == 9 && n < 72 * 20
+    assert p.g.flying.count { s => s.used } == 0
+    assert verdict(p.g).0.contains("went out")
+    assert push(mut p, .Again) && p.g.stage == .Playing
+    assert !p.g.out && p.g.stop == p.g.track.stops() && p.g.tally.light == START && p.g.mixed == 1.0
+    play_round(mut p)
+    assert p.g.stage == .Results && !p.g.out && p.g.best[1] == p.g.tally.score
+}
+
+test "a gentle round can't be lost, nor the first one, nor any with losing switched off" {
+    for way in 0..4u64 {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        wait(mut p, 3)
+        if way == 0 { set_level(mut p.g, mut p.w, .Gentle) }
+        if way == 1 { p.g.coach.done = false }
+        if way == 2 { set_risk(mut p.g, mut p.w, false) }
+        begin_round(mut p.g)
+        for _ in 0..50u64 { p.g.tally.miss(0.085) }
+        assert p.g.tally.out() == (way == 3)
+        // No heartbeat where there is nothing to fear.
+        assert p.g.dread() == if way == 3 { 1.0 } else { 0.0 }
+    }
+}
+
+test "a stranger starts gently, is told what to do, and only once" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.w.restore(std.bytes.of_str("pace"), std.bytes.of_str("0"))
+    p.w.restore(std.bytes.of_str("learnt"), std.bytes.of_str("0"))
+    wait(mut p, 3)
+    assert p.g.level == .Gentle && !p.g.coach.done
+    choose(mut p)
+    let told = false
+    while p.g.stage == .Playing && p.g.clock.beat < 4.0 {
+        frame(mut p)
+        told = told || p.g.shout_age < p.g.shout_life
+    }
+    assert told
+    play_round(mut p)
+    assert p.g.stage == .Results && p.g.coach.done && p.w.saved("learnt") == .Some("1")
+    assert p.g.coach.speak(false, true, 9.0).is_none()
+    // Somebody with a score from before there was anything to learn has played before.
+    let q = player(bxr.abi.MODE_VR, 1.6)
+    q.w.restore(std.bytes.of_str("pace"), std.bytes.of_str("0"))
+    q.w.restore(std.bytes.of_str("learnt"), std.bytes.of_str("0"))
+    q.w.restore(std.bytes.of_str(best_key(track(3), 2)), std.bytes.of_str("900"))
+    wait(mut q, 3)
+    assert q.g.level == .Usual && q.g.coach.done && q.g.best[11] == 900 && q.g.marks[11] == 0
+}
+
+test "either blade cuts a heart, for three times as much" {
+    for blade in 0..2u64 {
+        for hand in 0..2u32 {
+            for big in [false, true] {
+                let p = player(bxr.abi.MODE_VR, 1.6)
+                wait(mut p, 3)
+                begin_round(mut p.g)
+                p.g.stage = .Playing
+                let l = layout(p.g, p.f)
+                let note = Note { beat: 4.0, hand, shape: if big { GLOBE } else { hand * 2 }, x: 0.0, y: 0.0, angle: 0.0, big }
+                let at = l.at(note, 0.0)
+                // Straight along the seam, through the middle.
+                let from = math.Vec3.new(0.0, at.y, -0.2)
+                p.g.blades[blade] = Blade {}
+                for i in 0..12u64 {
+                    let x = -0.6 + 0.1 * i.to_f32()
+                    p.g.blades[blade].swing_to(Edge { from, to: math.Vec3.new(x, at.y, at.z - 0.1) }, DT)
+                    p.g.blades[blade].live = true
+                    p.g.blades[blade].reach = 0.85
+                    if cut_by(mut p.g, mut p.w, Flying { used: true, note, was: at }, at, math.Quat.IDENTITY, l) { break }
+                }
+                let t = p.g.tally
+                assert t.cut == 1 && t.raw > 0
+                let fits = big || hand.to_u64() == blade
+                assert t.combo == if fits { 1u32 } else { 0 }
+                assert t.score == t.raw * if big { HEART_WORTH } else { 1 }
+                assert (t.light > START) == fits
+            }
+        }
+    }
+}
+
+test "the music sinks on a miss and comes back" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 10)
+    set_risk(mut p.g, mut p.w, false)
+    choose(mut p)
+    while p.g.tally.missed == 0 { frame(mut p) }
+    frame(mut p)
+    assert p.g.mixed < 0.8
+    // Until the next one is missed.
+    p.g.next = p.g.notes.len()
+    ground(mut p.g, mut p.w)
+    wait(mut p, 60)
+    assert p.g.mixed == 1.0
+}
+
+test "the results say what to beat" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    wait(mut p, 3)
+    p.g.fair = true
+    p.g.tally = Tally { score: 900, cut: 90, missed: 2, raw: 7000, longest: 50 }
+    p.g.better = true
+    assert verdict(p.g) == ("Your first score here", true) && next_goal(p.g) == "2 from a full cut"
+    p.g.before = 600
+    assert verdict(p.g) == ("A new best, by 300", true)
+    p.g.better = false
+    p.g.before = 1000
+    p.g.tally.missed = 20
+    assert verdict(p.g) == ("100 short of your best", false) && next_goal(p.g) == "5% more for B"
+    p.g.tally = Tally { cut: 90, raw: 7000, longest: 90 }
+    assert p.g.tally.full() && next_goal(p.g) == "Full cut"
 }
 
 test "nobody there: the blades cut by themselves" {
@@ -387,6 +516,8 @@ test "a song that breaks off leaves everything hanging, and then drops it" {
     while i < count() && track(i).stops() >= NEVER { i += 1 }
     assert i < count()
     choose_song(mut p.g, mut p.w, i)
+    // Nobody is playing, and the light would go out first.
+    p.g.risk = false
     p.g.wish = .Start
     frame(mut p)
     while p.g.stage == .Playing && p.g.clock.beat < p.g.stop + 1.0 { frame(mut p) }
