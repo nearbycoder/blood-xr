@@ -10,8 +10,8 @@
 ///  arches (  |         | pool|         |  )  arches
 ///         (  |         |     |         |  )
 ///         (  |         \_____/         |  )
-///   +--------+                         +--------+
-///   | frame  =          you            = headsets
+///   +--------+    PLAY       WANDER    +--------+
+///   | frame  =    \\\\\  you  /////MAKE = headsets
 ///   +--------+--------= = =------------+--------+
 ///                     gates
 /// ```
@@ -89,6 +89,127 @@ pub const MAP_HALF: math.Vec2 = math.Vec2 { x: 0.42, y: 0.44 }
 
 /// How wide a visitor is, for bumping into things.
 pub const BODY: f32 = 0.34
+
+// ── The racks ──────────────────────────────────────────────────────────────────────────────────
+// Every world is here once, small, on two curved stands like those for candles in a church. They curve about
+// the place where people arrive, so all of it can be read and pointed at from there, and between them the
+// view to the pool stays open. Thirty places; those without a world hold a candle.
+
+/// What they curve about.
+pub const RACKS_AT: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 4.8 }
+pub const RACK_ROWS: u64 = 3
+/// Columns in both together, counted from the far left to the far right.
+pub const RACK_COLUMNS: u64 = 10
+pub const SEATS: u64 = RACK_ROWS * RACK_COLUMNS
+/// The angle at which each begins, away from straight ahead, and from one column to the next.
+pub const RACK_FROM: f32 = 0.2443
+pub const RACK_PITCH: f32 = 0.1396
+/// The nearest step: how far away its middle is, and how high. Each one behind it is a step further and higher.
+const STEP_NEAR: f32 = 2.55
+const STEP_LOW: f32 = 0.60
+pub const STEP_DEEP: f32 = 0.20
+pub const STEP_RISE: f32 = 0.30
+/// The front and the back of a rack, and the top of what runs along its back.
+pub const RACK_NEAR: f32 = STEP_NEAR - STEP_DEEP * 0.5
+pub const RACK_FAR: f32 = RACK_NEAR + STEP_DEEP * 3.0 + 0.07
+pub const RACK_TOP: f32 = STEP_LOW + STEP_RISE * 2.0 + 0.07
+/// A small world in the racks: how big, and how far over its step.
+pub const SEAT_SIZE: f32 = 0.120
+pub const SEAT_UP: f32 = 0.138
+
+/// How far away the front edge of a row's step is, and how high it is. Row 0 is the top one, at the back.
+pub fn step_of(row: u64) -> (f32, f32) {
+    let up = (RACK_ROWS - 1 - row).to_f32()
+    (RACK_NEAR + up * STEP_DEEP, STEP_LOW + up * STEP_RISE)
+}
+
+/// Which columns each group has: the first, and how many. Together they are all of them, with what one plays
+/// on the left, then where one wanders, and what one makes things with on the far right.
+@derive(Copy)
+pub struct Columns { pub first: [u64; 3], pub many: [u64; 3] }
+
+/// The columns for so many worlds of each group. Playing keeps the whole left side, and gives up columns, or
+/// takes more, only when the others can't do otherwise. So the names over the racks stay where they are
+/// until a group outgrows its part.
+pub fn share_out(worlds: [u64; 3]) -> Columns {
+    let need: [u64; 3] = [1; 3]
+    for g in 0..GROUPS { need[g] = std.num.max((worlds[g] + RACK_ROWS - 1) / RACK_ROWS, 1) }
+    let side = RACK_COLUMNS / 2
+    let others = need[WANDER] + need[MAKE]
+    let play = std.num.max(need[PLAY], side)
+    if others > RACK_COLUMNS - play { play = std.num.max(need[PLAY], if others < RACK_COLUMNS { RACK_COLUMNS - others } else { 1 }) }
+    play = std.num.min(play, RACK_COLUMNS - 2)
+    let rest = RACK_COLUMNS - play
+    let wander = std.num.max(std.num.min(rest - 1, need[WANDER]), 1)
+    // What is over goes to wandering, but making things has two if it can.
+    let make = std.num.min(std.num.max(need[MAKE], 2), rest - wander)
+    wander = rest - make
+    let c = Columns { first: [0; 3], many: [0; 3] }
+    c.many[PLAY] = play
+    c.first[WANDER] = play
+    c.many[WANDER] = wander
+    c.first[MAKE] = play + wander
+    c.many[MAKE] = make
+    c
+}
+
+/// The place in the racks for the `n`th world of a group, or `NOWHERE` when its columns are full: from the top
+/// row down, and in each from the middle of the hall outwards.
+pub fn Columns.seat(c: Columns, group: u64, n: u64) -> u64 {
+    let many = c.many[group]
+    if n >= many * RACK_ROWS { return NOWHERE }
+    let k = n % many
+    (n / many) * RACK_COLUMNS + c.first[group] + (if group == PLAY { many - 1 - k } else { k })
+}
+
+/// The middle of a group, counted in columns.
+pub fn Columns.middle(c: Columns, group: u64) -> f32 { c.first[group].to_f32() + c.many[group].to_f32() * 0.5 }
+
+/// The way from where people arrive to a place between columns, as a turn to the left.
+pub fn column_yaw(column: f32) -> f32 {
+    let half = RACK_COLUMNS.to_f32() * 0.5
+    if column < half { RACK_FROM + (half - column) * RACK_PITCH } else { -RACK_FROM - (column - half) * RACK_PITCH }
+}
+
+/// A point `far` from where people arrive, facing back there.
+pub fn on_rack(yaw: f32, far: f32, y: f32) -> bxr.input.Pose {
+    let (sin, cos) = std.f32.sin_cos(yaw)
+    bxr.input.Pose { pos: RACKS_AT.add(math.Vec3.new(-sin * far, y, -cos * far)), rot: math.Quat.from_rotation_y(yaw) }
+}
+
+/// The top of the step at a place in the racks, in the middle.
+pub fn seat_foot(s: u64) -> bxr.input.Pose {
+    let (far, y) = step_of(s / RACK_COLUMNS)
+    on_rack(column_yaw((s % RACK_COLUMNS).to_f32() + 0.5), far + STEP_DEEP * 0.5, y)
+}
+
+/// Whether a point on the ground is under a rack.
+priv fn in_rack(p: math.Vec3) -> bool {
+    let d = p.sub(RACKS_AT)
+    let far = std.f32.hypot(d.x, d.z)
+    let yaw = std.f32.atan2(d.x.abs(), -d.z)
+    far > RACK_NEAR && far < RACK_FAR && yaw > RACK_FROM && yaw < RACK_FROM + RACK_PITCH * 5.0
+}
+
+/// The racks as boxes, small enough that they don't stand far out of the curve.
+priv fn racks(mut out: Vec<math.Aabb>) {
+    for side in [-1.0f32, 1.0] {
+        for i in 0..10u64 {
+            let yaw = RACK_FROM + (i.to_f32() + 0.5) * RACK_PITCH * 0.5
+            for k in 0..2u64 {
+                let from = if k == 0 { RACK_NEAR } else { RACK_NEAR + STEP_DEEP * 1.5 }
+                let to = if k == 0 { from + STEP_DEEP * 1.5 } else { RACK_FAR }
+                let a = on_rack(side * (yaw - RACK_PITCH * 0.25), from, 0.0).pos
+                let b = on_rack(side * (yaw + RACK_PITCH * 0.25), from, 0.0).pos
+                let c = on_rack(side * (yaw - RACK_PITCH * 0.25), to, 0.0).pos
+                let d = on_rack(side * (yaw + RACK_PITCH * 0.25), to, 0.0).pos
+                let lo = a.min(b).min(c.min(d))
+                let hi = a.max(b).max(c.max(d))
+                out.push(math.Aabb.new(lo, hi.add(math.Vec3.new(0.0, if k == 0 { STEP_LOW + STEP_RISE } else { RACK_TOP }, 0.0))))
+            }
+        }
+    }
+}
 
 /// What each room is called.
 pub fn zone_name(zone: u64) -> str {
@@ -266,6 +387,7 @@ pub fn solids() -> Vec<math.Aabb> {
         out.push(box_in(zone, math.Vec3.new(half, 0.0, deep), math.Vec3.new(half + WALL, ROOM_H, WALL)))
     }
     pool(mut out)
+    racks(mut out)
     for zone in 0..ZONES {
         let f = furniture(zone)
         for i in 0..f.len() / 2 { out.push(box_in(zone, f[i * 2], f[i * 2 + 1])) }
@@ -332,20 +454,93 @@ pub fn arch_at(p: math.Vec3) -> Option<u64> {
     .None
 }
 
-/// Whether a straight walk would end up in the pool.
-priv fn wet(a: math.Vec3, b: math.Vec3) -> bool {
-    let wide = POOL_HALF + RIM + BODY
-    for i in 0..=40u64 {
-        let p = a.lerp(b, i.to_f32() / 40.0)
-        if p.x.abs() < wide && p.z < POOL_END { return true }
-        if std.f32.hypot(p.x, p.z - POOL_END) < wide && p.z >= POOL_END { return true }
-    }
-    false
+/// What somebody in the court has to walk round.
+priv fn stands() -> Vec<math.Aabb> {
+    let out: Vec<math.Aabb> = []
+    pool(mut out)
+    racks(mut out)
+    let f = furniture(COURT)
+    out.push(math.Aabb.new(f[0], f[1]))
+    out
 }
 
-/// The corners of a walk from a point to a room, through the doors on the way and round the pool.
+/// Whether a straight walk brushes against none of `things`.
+priv fn open_way(things: [math.Aabb], a: math.Vec3, b: math.Vec3) -> bool {
+    let near = BODY - 0.02
+    let long = a.distance(b)
+    if long < 0.001 { return true }
+    let ray = math.Ray.new(math.Vec3.new(a.x, 0.05, a.z), b.sub(a).scale(1.0 / long))
+    for t in things {
+        let wide = math.Aabb.new(t.min.sub(math.Vec3.splat(near)), t.max.add(math.Vec3.splat(near)))
+        if (ray.intersect_aabb(wide) ?? std.f32.INFINITY) > long { continue }
+        // Its corners are round for somebody who walks past.
+        for i in 0..=60u64 {
+            let p = a.lerp(b, i.to_f32() / 60.0)
+            let x = std.f32.max((p.x - (t.min.x + t.max.x) * 0.5).abs() - (t.max.x - t.min.x) * 0.5, 0.0)
+            let z = std.f32.max((p.z - (t.min.z + t.max.z) * 0.5).abs() - (t.max.z - t.min.z) * 0.5, 0.0)
+            if std.f32.hypot(x, z) < near { return false }
+        }
+    }
+    true
+}
+
+/// Places to turn at in the court: before and behind the gap between the racks, beside the pool's round end,
+/// at the outer end of each rack, and at the corners of the map's table.
+priv fn turns() -> [math.Vec3; 10] {
+    let x = MAP_HALF.x + BODY + 0.02
+    let z = MAP_HALF.y + BODY + 0.02
+    [
+        math.Vec3.new(0.0, 0.0, 4.2), math.Vec3.new(0.0, 0.0, 1.6), math.Vec3.new(-3.35, 0.0, 1.35), math.Vec3.new(3.35, 0.0, 1.35)
+        math.Vec3.new(-2.75, 0.0, 3.75), math.Vec3.new(2.75, 0.0, 3.75)
+        math.Vec3.new(MAP_AT.x - x, 0.0, MAP_AT.z - z), math.Vec3.new(MAP_AT.x + x, 0.0, MAP_AT.z - z)
+        math.Vec3.new(MAP_AT.x + x, 0.0, MAP_AT.z + z), math.Vec3.new(MAP_AT.x - x, 0.0, MAP_AT.z + z),
+    ]
+}
+
+/// Adds the corners of the shortest walk inside the court to `out`, which has `used` of them already, the last
+/// being where it starts. Returns how many it has then; the last is `to`.
+pub fn stroll(to: math.Vec3, mut out: [math.Vec3; 12], used: u64) -> u64 {
+    let from = out[used - 1]
+    let things = stands()
+    if open_way(things, from, to) {
+        out[used] = to
+        return used + 1
+    }
+    // From the far end, so that the way can be read off forwards.
+    let at = turns()
+    let far = [std.f32.INFINITY; 10]
+    let next = [NOWHERE; 10]
+    let done = [false; 10]
+    for i in 0..10u64 { if open_way(things, at[i], to) { far[i] = at[i].distance(to) } }
+    for _ in 0..10u64 {
+        let best = NOWHERE
+        for i in 0..10u64 { if !done[i] && far[i] < std.f32.INFINITY && (best == NOWHERE || far[i] < far[best]) { best = i } }
+        if best == NOWHERE { break }
+        done[best] = true
+        for i in 0..10u64 {
+            let d = far[best] + at[i].distance(at[best])
+            if !done[i] && d < far[i] && open_way(things, at[i], at[best]) { far[i] = d; next[i] = best }
+        }
+    }
+    let first = NOWHERE
+    let least = std.f32.INFINITY
+    for i in 0..10u64 {
+        let d = far[i] + at[i].distance(from)
+        if d < least && open_way(things, from, at[i]) { least = d; first = i }
+    }
+    let n = used
+    while first != NOWHERE && n < 11 {
+        out[n] = at[first]
+        n += 1
+        first = next[first]
+    }
+    out[n] = to
+    n + 1
+}
+
+/// The corners of a walk from a point to a room, through the doors on the way and round what is in the court.
 /// Returns how many of `out` it used; the first is `from`.
-pub fn route(from: math.Vec3, to: u64, mut out: [math.Vec3; 8]) -> u64 {
+pub fn route(from: math.Vec3, to: u64, mut out: [math.Vec3; 12]) -> u64 {
     let at = zone_at(from)
     let n: u64 = 1
     out[0] = math.Vec3.new(from.x, 0.0, from.z)
@@ -356,99 +551,23 @@ pub fn route(from: math.Vec3, to: u64, mut out: [math.Vec3; 8]) -> u64 {
             out[n + 1] = room_pose(at).point(math.Vec3.new(0.0, 0.0, 1.45))
             n += 2
         }
-        let next = if to == COURT { end } else { room_pose(to).point(math.Vec3.new(0.0, 0.0, 1.45)) }
-        let last = out[n - 1]
-        n = round_pool(last, next, mut out, n)
-        if to != COURT {
-            out[n] = next
-            n += 1
-        }
-    } else if to == COURT && wet(out[0], end) {
-        out[n] = corner(from.x)
-        n += 1
-    }
+        if to == COURT { return stroll(end, mut out, n) }
+        n = stroll(room_pose(to).point(math.Vec3.new(0.0, 0.0, 1.45)), mut out, n)
+    } else if to == COURT { return stroll(end, mut out, n) }
     out[n] = end
     n + 1
-}
-
-/// Adds the corners of a walk round the pool's southern end, on whichever sides the two points are, if
-/// the straight way is through it. Returns how many of `out` are used then.
-pub fn round_pool(from: math.Vec3, to: math.Vec3, mut out: [math.Vec3; 8], used: u64) -> u64 {
-    if !wet(from, to) { return used }
-    let n = used
-    if from.z < FORE + BODY { out[n] = corner(from.x); n += 1 }
-    if to.z < FORE + BODY { out[n] = corner(to.x); n += 1 }
-    n
-}
-
-/// The corners of a walk inside the court, round the pool and the map's table. Returns how many of
-/// `out` it used.
-pub fn stroll(from: math.Vec3, to: math.Vec3, mut out: [math.Vec3; 8]) -> u64 {
-    let bare: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
-    bare[0] = from
-    let n = round_pool(from, to, mut bare, 1)
-    bare[n] = to
-    out[0] = from
-    let used: u64 = 1
-    for i in 1..=n {
-        used = past_table(bare[i - 1], bare[i], mut out, used)
-        out[used] = bare[i]
-        used += 1
-    }
-    used
-}
-
-/// Whether the straight way between two points brushes against the map's table.
-priv fn brushes(a: math.Vec3, b: math.Vec3) -> bool {
-    for i in 0..=40u64 {
-        let p = a.lerp(b, i.to_f32() / 40.0)
-        let x = std.f32.max((p.x - MAP_AT.x).abs() - MAP_HALF.x, 0.0)
-        let z = std.f32.max((p.z - MAP_AT.z).abs() - MAP_HALF.y, 0.0)
-        if std.f32.hypot(x, z) < BODY - 0.02 { return true }
-    }
-    false
-}
-
-/// A place to stand at one of the table's four corners, counted round it.
-priv fn table_corner(i: u64) -> math.Vec3 {
-    let x = MAP_HALF.x + BODY + 0.02
-    let z = MAP_HALF.y + BODY + 0.02
-    math.Vec3.new(MAP_AT.x + if i == 0 || i == 3 { -x } else { x }, 0.0, MAP_AT.z + if i < 2 { -z } else { z })
-}
-
-/// Adds the shortest way past the table, by one of its corners or by two that are next to each other.
-priv fn past_table(a: math.Vec3, b: math.Vec3, mut out: [math.Vec3; 8], used: u64) -> u64 {
-    if used + 3 > 8 || !brushes(a, b) { return used }
-    let best: f32 = 1.0e9
-    let n = used
-    for i in 0..4u64 {
-        let one = table_corner(i)
-        if brushes(a, one) { continue }
-        for by in [0u64, 1, 3] {
-            let two = table_corner((i + by) % 4)
-            let long = a.distance(one) + one.distance(two) + two.distance(b)
-            if long >= best || brushes(one, two) || brushes(two, b) { continue }
-            best = long
-            out[used] = one
-            out[used + 1] = two
-            n = if by == 0 { used + 1 } else { used + 2 }
-        }
-    }
-    n
 }
 
 /// Whether a point on the ground is floor that someone could walk to, or nearly. `lawns` are `floors()`.
 pub fn is_floor(lawns: [bxr.interact.Ground], p: math.Vec3) -> bool {
     if p.x.abs() < COURT_X && p.z > COURT_N && p.z < COURT_S {
+        if in_rack(p) { return false }
         let wide = POOL_HALF + RIM
         return if p.z < POOL_END { p.x.abs() > wide } else { std.f32.hypot(p.x, p.z - POOL_END) > wide }
     }
     for g in lawns { if (p.x - g.center.x).abs() < g.half.x && (p.z - g.center.z).abs() < g.half.y { return true } }
     false
 }
-
-/// Beside the pool's round end, on the side of `x`.
-priv fn corner(x: f32) -> math.Vec3 { math.Vec3.new(if x < 0.0 { -3.35 } else { 3.35 }, 0.0, 1.35) }
 
 /// Pushes a visitor's feet out of whatever they are standing in.
 pub fn clear_of(solids: [math.Aabb], p: math.Vec3) -> math.Vec3 {
