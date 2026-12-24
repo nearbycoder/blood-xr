@@ -2,13 +2,20 @@
 // would otherwise be most of the download. `node tools/live/publish.mjs hello [out.wasm]`
 // With --edit it is the build that takes over when somebody changes things by hand: everything but
 // what only an agent uses.
+//
+//   --symbols             keep the functions' names, and print the largest and what each package takes
+//   --against old.wasm    print what grew and shrank since another build with names, and nothing else changes
+//
+// Names take 3 to 4% more. The size that is printed with them is without, so it can be held against a limit.
 import { execFileSync } from 'node:child_process';
 import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { workspaceWith } from '../apart.mjs';
 import { folderOf, MENU, OWN, toolEnv } from '../build.mjs';
+import { byFunction, byPackage, changed, contents, strays } from '../wasm.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -58,12 +65,47 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), 
   }
 }
 
+const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
+/** Rows of numbers and a name, the numbers right-aligned. */
+const table = (rows) => rows.map(([name, ...numbers]) => `${numbers.map((n) => n.padStart(11)).join('')}  ${name.slice(0, 100)}`).join('\n');
+
+/** What the bytes of a build with names are, as text. */
+export function describe(wasm) {
+  const { data } = contents(wasm);
+  return `The twenty largest functions:\n${table(byFunction(wasm).slice(0, 20).map(([name, n]) => [name, kb(n)]))}
+
+By package:\n${table([...byPackage(wasm), ['(data: text, tables and sounds)', data]].sort((a, b) => b[1] - a[1]).map(([name, n]) => [name, kb(n)]))}`;
+}
+
+/** What grew and what shrank from one build with names to another, as text. */
+export function compare(before, after, most = 30) {
+  const signed = (n) => `${n > 0 ? '+' : '-'}${kb(Math.abs(n))}`;
+  const [a, b] = [before, after].map(contents);
+  if (![a, b].every((c) => c.names)) return 'Both have to be builds with names in them: --symbols.';
+  const rows = (of) => changed(of(before), of(after)).map(([name, x, y]) => [name, signed(y - x), kb(x), kb(y)]);
+  const some = rows(byFunction);
+  const total = after.length - b.names - before.length + a.names;
+  if (!some.length && a.data === b.data) return 'Nothing changed.';
+  return `Since then, ${total ? signed(total) : 'no change'} in all, of which ${a.data === b.data ? 'none' : signed(b.data - a.data)} is data.\n
+By function:\n${table(some.slice(0, most))}${some.length > most ? `\n${''.padStart(35)}and ${some.length - most} more` : ''}\n\nBy package:\n${table(rows(byPackage))}`;
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [symbols, edit] = ['--symbols', '--edit'].map((flag) => process.argv.includes(flag));
-  const [name, out] = process.argv.slice(2).filter((a) => !a.startsWith('--'));
+  const { values: { symbols, edit, against }, positionals: [name, out] } = parseArgs({
+    allowPositionals: true, options: { symbols: { type: 'boolean' }, edit: { type: 'boolean' }, against: { type: 'string' } },
+  });
   if (!name) {
-    console.error('usage: node tools/live/publish.mjs <experience> [out.wasm] [--edit] [--symbols]');
+    console.error('usage: node tools/live/publish.mjs <experience> [out.wasm] [--edit] [--symbols] [--against old.wasm]');
     process.exit(2);
   }
-  console.log(`${name}: ${(publish(name, out, { symbols, edit }).bytes / 1024).toFixed(1)} KB`);
+  // Read first: it may be the file that is about to be written.
+  const old = against && readFileSync(against);
+  const { out: file, bytes } = publish(name, out, { symbols: symbols || Boolean(against), edit });
+  if (!symbols && !against) console.log(`${name}: ${kb(bytes)}`);
+  else {
+    const wasm = readFileSync(file);
+    const { names } = contents(wasm);
+    console.log(`${name}: ${kb(bytes - names)}, and ${kb(names)} of names\n\n${symbols || !old ? describe(wasm) : ''}${old ? `${symbols ? '\n\n' : ''}${compare(old, wasm)}` : ''}`);
+    if (!edit) for (const said of strays(wasm)) console.warn(`\n! ${said}`);
+  }
 }
