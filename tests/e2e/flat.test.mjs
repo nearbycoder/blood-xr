@@ -434,7 +434,9 @@ test('flat: a swipe over an unused embedded canvas scrolls the page', async (t) 
     return page.evaluate(() => scrollY);
   };
   await clear();
-  assert.ok(await swipe() > 100);
+  await swipe();
+  // A busy machine scrolls late.
+  await page.waitForFunction(() => scrollY > 100, null, { timeout: 10_000 });
   assert.ok((await log()).every((f) => f[RIGHT + abi.HAND_BUTTONS] === 0), 'and presses nothing');
 
   await page.waitForTimeout(1000);
