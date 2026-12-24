@@ -456,13 +456,15 @@ export class Client extends EventTarget {
     const inside = this.#mode !== 0;
     for (const { size, panel: withPanel, done, fail } of this.#shots.splice(0)) {
       const copy = copyView(renderer, x, this.#canvas, { size, inside, draws: withPanel ? undefined : this.ownDraws });
-      encode(copy, 'image/jpeg', 0.85).then((url) => done({
-        image: url.slice(url.indexOf(',') + 1), type: 'image/jpeg', width: copy.width, height: copy.height, mode: MODES[this.#mode],
+      // All that is told of the picture is read now, while it is what is there: by the time it is packed, words on it may be gone.
+      const told = {
+        width: copy.width, height: copy.height, mode: MODES[this.#mode],
         // It could have words of a stranger's on it, and whoever reads this should know. The conversation
         // on the panel counts too: it can show what the agent once read, after the agent has forgotten it.
         ...(this.figures.any || (withPanel || !inside) && this.browse.shown || this.#marked || withPanel && this.log.lines.some((l) => l.web) ? { web: true } : {}),
         ...(this.#mode === 2 ? { note: 'The room itself is missing: a page is not allowed to see the cameras.' } : {}),
-      }), fail);
+      };
+      encode(copy, 'image/jpeg', 0.85).then((url) => done({ image: url.slice(url.indexOf(',') + 1), type: 'image/jpeg', ...told }), fail);
     }
   }
 

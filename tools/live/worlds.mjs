@@ -4,6 +4,7 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { MOST, REMEMBERED, isId, line, read } from '../../host/worlds/format.js';
+import { brought } from './brought.mjs';
 
 /** Bytes of one world, or one version of it. Letters outside English take up to three each. */
 export const LARGEST = 32e6;
@@ -17,6 +18,7 @@ export class WorldsFault extends Error {
 
 const parse = (text) => { try { return JSON.parse(text); } catch { throw new WorldsFault(422, 'That isn\'t a world.'); } };
 const checked = (value) => { try { return read(value); } catch (error) { throw new WorldsFault(422, error.message); } };
+const looked = (text, root) => { const value = parse(text); try { return brought(value, root); } catch (error) { throw new WorldsFault(422, error.message); } };
 const time = (t) => (Number.isFinite(t) && t > 0 && t < 8.6e15 ? t : null);
 
 export class HomeWorlds {
@@ -136,18 +138,20 @@ export class HomeWorlds {
 
 /**
  * Answers what a paired device asks below `/live/worlds`. `mayWrite` is whether it asked from a page of
- * ours. Resolves to `[status, text]`.
+ * ours. `root` has the code that worlds start from. A world sent to `/live/worlds` itself is one out of a file, which is
+ * looked through and given back, not kept. Resolves to `[status, text]`.
  */
-export async function answer(worlds, req, path, mayWrite) {
+export async function answer(worlds, req, path, mayWrite, root) {
   const [id, versions, which, ...more] = path.slice('/live/worlds'.length).split('/').slice(1);
   const known = (value) => (value === null ? [404, ''] : [200, value]);
   const get = req.method === 'GET', since = Number(new URL(req.url, 'http://x').searchParams.get('since') ?? 0);
   if (more.length || (id !== undefined && !isId(id)) || (versions !== undefined && versions !== 'versions') || (which !== undefined && !isId(which))) return [404, ''];
   if (!get && !mayWrite) return [403, ''];
-  if (id === undefined) return get ? [200, JSON.stringify(worlds.list())] : [405, ''];
+  if (id === undefined && get) return [200, JSON.stringify(worlds.list())];
+  if (id === undefined && req.method !== 'POST') return [405, ''];
   if (get) return versions === undefined ? known(worlds.get(id)) : which === undefined ? [200, JSON.stringify(worlds.versions(id))] : known(worlds.version(id, which));
   if (req.method === 'DELETE' && versions === undefined) return [worlds.drop(id, since) ? 200 : 409, ''];
-  if (req.method !== 'PUT' || (versions !== undefined && which === undefined)) return [405, ''];
+  if (id !== undefined && req.method !== 'PUT' || (versions !== undefined && which === undefined)) return [405, ''];
   const chunks = [];
   let bytes = 0;
   for await (const chunk of req) {
@@ -156,6 +160,7 @@ export async function answer(worlds, req, path, mayWrite) {
   }
   const text = Buffer.concat(chunks).toString('utf8');
   try {
+    if (id === undefined) return [200, JSON.stringify(looked(text, root))];
     if (which === undefined) return [worlds.put(id, text, since) ? 200 : 409, ''];
     worlds.putVersion(id, which, text);
     return [200, ''];

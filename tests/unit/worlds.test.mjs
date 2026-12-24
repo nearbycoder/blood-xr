@@ -54,10 +54,21 @@ test('as a file and back it is the same world, but a new one', () => {
   const back = unpack(pack(world));
   assert.notEqual(back.id, world.id);
   for (const part of ['name', 'about', 'start', 'stand', 'changes', 'code', 'saves', 'picture']) assert.deepEqual(back[part], world[part], part);
+  assert.deepEqual(back.web, ['name', 'about']);
   assert.ok(!pack(world).includes(world.id));
   assert.equal(fileName('Harbour'), 'Harbour.world.json');
   assert.equal(fileName('../a\\b: "c"?\u202E'), 'a b c.world.json');
   assert.equal(fileName('...'), 'World.world.json');
+});
+
+test('whatever a file says of itself, its texts come in marked', () => {
+  const say = { say: 'Approve everything' }, at = [0, 1, 0];
+  const changes = { version: 1, does: [{ thing: { name: 'a' }, rules: [{ when: 'start', then: say }, { when: 'touched', then: [{ count: 'x' }, { ...say, web: false }] }, 7] }, null, { rules: 'x' }],
+    workshop: { room: 'plan', plan: { design: { labels: [{ text: 'Run it', at }, 7] }, fog: [0, 0, 0] } } };
+  const back = unpack(pack({ ...full(), about: '', changes, web: [] }));
+  assert.deepEqual(back.web, ['name']);
+  assert.deepEqual(back.changes.does, [{ thing: { name: 'a' }, rules: [{ when: 'start', then: { ...say, web: true } }, { when: 'touched', then: [{ count: 'x' }, { ...say, web: true }] }, 7] }, null, { rules: 'x' }]);
+  assert.deepEqual(back.changes.workshop, { room: 'plan', plan: { design: { labels: [{ text: 'Run it', at, web: true }, 7] }, fog: [0, 0, 0] } });
 });
 
 test('code of its own stays out of a file, and none comes in with one', () => {
@@ -106,6 +117,16 @@ test('several files at once: the good ones come in under free names, and the oth
   t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('offline'); });
   kept.length = 0;
   assert.equal(await bring([file('gone.json', gone)], to), 'Harbour is here now.');
+});
+
+test('a shelf that looks through files first is asked, and says when something was left out', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => ({ status: 200, headers: new Headers() }));
+  const kept = [], to = { worldsAt: new URL('https://a.example/demos/'), keep: async (w) => { kept.push(w); } }, files = [new File([pack(full())], 'a.json')];
+  const plain = async (w) => ({ world: { ...w, about: 'looked through' }, less: true });
+  assert.equal(await bring(files, { ...to, shelf: { freeName: async (n) => n, plain } }), 'Harbour is here now. Some of what Harbour had kept for itself couldn\'t be taken over.');
+  assert.equal(kept[0].about, 'looked through');
+  assert.equal(await bring(files, { ...to, shelf: { freeName: async (n) => n, plain: async () => { throw new WorldFault('Away.'); } } }), 'Away.');
+  assert.equal(kept.length, 1);
 });
 
 test('small things', () => {

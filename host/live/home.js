@@ -3,7 +3,7 @@
 // anywhere else, so that nothing waits for the network and nothing is lost while the server is away. This
 // brings the two in step: before worlds are listed or opened, a little after a change, and when somebody
 // comes back to the page.
-import { newId, read } from '../worlds/format.js';
+import { WorldFault, newId, read } from '../worlds/format.js';
 import { Shelf } from '../worlds/shelf.js';
 
 const AT = '/live/worlds';
@@ -37,6 +37,18 @@ export class HomeShelf extends Shelf {
   dispose() {
     clearTimeout(this.#timer);
     document.removeEventListener('visibilitychange', this.#seen);
+  }
+
+  /** Said where somebody can bring a world from a file. */
+  note = 'Things in a world from a file get plain names here, also in one that you saved yourself, and your agent isn’t told what its texts say.';
+
+  /** `{ world, less }` of a world out of a file, with names in plain words, see tools/live/brought.mjs. Without the server it can't come in. */
+  async plain(world) {
+    const r = await ask('', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(world) }).catch(() => null);
+    if (r?.status === 422) throw new WorldFault((await r.json()).error);
+    if (!r?.ok) throw new WorldFault('Your computer has to look through a file first, and it can’t be reached.');
+    const { world: clean, less } = await r.json();
+    return { world: read(clean), less };
   }
 
   get lasting() { return super.lasting || this.#reached; }

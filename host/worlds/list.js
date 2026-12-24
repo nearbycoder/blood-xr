@@ -37,6 +37,7 @@ li { position: relative; }
 .act { display: grid; gap: 8px; margin-top: 8px; }
 .act form { margin: 0; }
 .bring { margin-top: 16px; }
+.note { margin-top: 8px; font-size: 13px; }
 details { margin-top: 20px; }
 summary { min-height: 44px; display: flex; align-items: center; gap: 10px; cursor: pointer; font-weight: 600; border-radius: 10px; }
 summary::before { content: '+'; width: 1em; text-align: center; color: #ff8a85; font-size: 20px; }
@@ -88,7 +89,7 @@ export class List {
     const bring = make('button', { type: 'button', className: 'bring', textContent: 'Bring one from a file' });
     const title = make('h2', { textContent: 'Your worlds', id: 'title' });
     this.#dialog = make('dialog', {}, make('header', {}, title, fresh, close), form, said, list, bring, earlier, thrown);
-    chooser(bring, this.#dialog, (files) => this.#act(async () => ({ say: await worlds.fromFiles(files) }), '', true));
+    chooser(bring, this.#dialog, (files) => this.#act(async () => ({ say: await worlds.fromFiles(files) }), '', true), worlds.shelf.note);
     this.#dialog.setAttribute('aria-labelledby', 'title');
     this.#dialog.addEventListener('close', () => {
       // Whoever came from a link on the page is back on that link, and stays there.

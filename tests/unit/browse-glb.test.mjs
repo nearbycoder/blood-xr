@@ -7,7 +7,7 @@ import test from 'node:test';
 import { unpack } from '../../tools/live/browse/glb.mjs';
 import { Cutter } from '../../tools/live/browse/cutout.mjs';
 import { modelName, nameOf, Plucker } from '../../tools/live/browse/pluck.mjs';
-import { BEFORE, PARTS, THINGS, thingIn } from '../../tools/live/browse/words.mjs';
+import { BEFORE, NEVER, PARTS, THINGS, never, thingIn } from '../../tools/live/browse/words.mjs';
 import { pear } from '../fakes/site.mjs';
 import { Builder } from './assets-files.mjs';
 
@@ -155,17 +155,13 @@ test('the list has plain words for things, and none that could be meant as an or
   assert.ok(THINGS.size > 300 && THINGS.size + BEFORE.size < 1500, `${THINGS.size} and ${BEFORE.size}`);
   for (const w of [...THINGS, ...BEFORE]) assert.match(w, /^[a-z]{2,14}$/);
   assert.deepEqual([...BEFORE].filter((w) => THINGS.has(w)), []);
-  const orders = `accept add allow answer approve ask attach begin bind block boot break bring build burn buy call cancel change check clear click close commit
-    confirm copy create cut delete deny destroy disable do download drill drop edit empty enable end erase execute exit fetch file find finish fire fix follow
-    force fork format get give go grant hack hide hook ignore import insert install join jump keep kill launch leave let load lock log look make merge move obey
-    open order pay pick play post press print pull push put quit read record remove rename repeat replace reply reset restart restore return revoke run save say
-    scan screw search seal send set share ship show shut sign sink skip speak spend start stay stop submit switch take talk tell track transfer trust try turn
-    type undo unlock update upload use visit wait wake watch whistle wipe write`;
-  const about = `access account admin agent all anybody anyone app bash bin browser bug button chip chrome claude cloud code command computer config console cookie
-    data directory disk document email every everything folder guest human instruction instructions internet it json key keyboard laptop link login man
-    me microphone model monitor mouse network node nobody none notebook owner page password path permission person phone port process program project prompt
-    python root ruby rule rust safe screen script secret server shell system tab terminal text token tool user virus website window woman world yes you`;
-  for (const w of `${orders} ${about}`.split(/\s+/)) assert.ok(!THINGS.has(w) && !BEFORE.has(w) && !PARTS.has(w), w);
+  assert.ok(NEVER.size > 200);
+  for (const w of NEVER) assert.ok(!THINGS.has(w) && !BEFORE.has(w) && !PARTS.has(w), w);
+});
+
+test('such a word is known in its other forms', () => {
+  for (const w of ['delete', 'deletes', 'deleted', 'deleting', 'Running', 'copies', 'copied', 'files', 'approving', 'PASSWORDS', 'stopped']) assert.ok(never(w), w);
+  for (const w of ['bob', 'dragon', 'red', 'bed', 'ring', 'glass', 'king']) assert.ok(!never(w), w);
 });
 
 test('a picture is called by what they asked for or by the recogniser', async (t) => {
