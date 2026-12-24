@@ -268,7 +268,9 @@ async function main(args) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const problem = await main(process.argv.slice(2));
-  if (problem) console.error(problem);
-  if (problem !== null) process.exitCode = 1;
+  // Not awaited: apart.mjs, which a world of one's own needs, waits for this module to be done.
+  main(process.argv.slice(2)).then((problem) => {
+    if (problem) console.error(problem);
+    if (problem !== null) process.exitCode = 1;
+  });
 }
