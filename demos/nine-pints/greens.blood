@@ -1,0 +1,243 @@
+/// Draws what the ball feels: greens, kerbs, cups and gutters, from the numbers in `holes.blood`.
+namespace nine_pints
+
+/// The side of one square of a green's mesh, in metres.
+const CELL: f32 = 0.07
+
+/// Which of its two felts is at a place on a green.
+priv fn second(id: u64, x: f32, z: f32) -> bool {
+    let a = std.f32.floor(x / 0.35 + 0.5).to_i32()
+    let b = std.f32.floor(z / 0.35 + 0.5).to_i32()
+    match id {
+        // Chequers, stripes across, stripes along, and rings about the pupil.
+        1 | 5 => ((a % 2 + 2) % 2) != 0
+        2 | 4 | 9 => ((b % 2 + 2) % 2) != 0
+        7 => (std.f32.hypot(x - PUPIL.x, z - PUPIL.y) / 0.24).to_u64() % 2 == 1
+        _ => ((a + b) % 2 + 2) % 2 != 0
+    }
+}
+
+priv fn felts(id: u64) -> (u64, u64) {
+    match id {
+        1 | 5 | 8 => (LEAF, LEAF_TOO)
+        7 => (ICE, ICE_TOO)
+        _ => (FELT, FELT_TOO)
+    }
+}
+
+/// A point of a green's mesh: moved onto the edge if it lies outside.
+priv fn held(g: [math.Vec2], p: math.Vec2) -> math.Vec2 {
+    if within(g, p.x, p.y) { return p }
+    let best = p
+    let near = std.f32.INFINITY
+    let j = g.len - 1
+    for i in 0..g.len {
+        let d = g[i].sub(g[j])
+        let u = unit(p.sub(g[j]).dot(d) / larger(d.length_sq(), 0.000001))
+        let q = g[j].add(d.scale(u))
+        let far = q.distance_sq(p)
+        if far < near { near = far; best = q }
+        j = i
+    }
+    best
+}
+
+priv fn ground_normal(id: u64, x: f32, z: f32, t: f32) -> math.Vec3 {
+    let d: f32 = 0.02
+    v3(height(id, x - d, z, t) - height(id, x + d, z, t), 2.0 * d, height(id, x, z - d, t) - height(id, x, z + d, t)).normalize_or_zero()
+}
+
+/// One of the two meshes of a green, which only makes the points it needs.
+priv struct Sheet { seen: [Vec<u32>; 2] }
+
+/// Lays the felt of green `which`. `t` is the time on the hole's clock that it is drawn at.
+pub fn Heap.felt(mut h: Heap, hole: Hole, which: u64, t: f32) {
+    let g: [math.Vec2] = hole.greens[which]
+    let low = v2(9.0, 9.0)
+    let high = v2(-9.0, -9.0)
+    for p in g { low = low.min(p); high = high.max(p) }
+    // The squares fall in step with the pattern.
+    let x0 = std.f32.floor((low.x - 0.175) / 0.35) * 0.35 + 0.175
+    let z0 = std.f32.floor((low.y - 0.175) / 0.35) * 0.35 + 0.175
+    let nx = std.f32.ceil((high.x - x0) / CELL).to_u64()
+    let nz = std.f32.ceil((high.y - z0) / CELL).to_u64()
+    let (a, b) = felts(hole.id)
+    let mats = [a, b]
+    let row = nx + 1
+    let points: Vec<math.Vec2> = []
+    let inside: Vec<bool> = []
+    for j in 0..=nz { for i in 0..=nx {
+        let p = v2(x0 + i.to_f32() * CELL, z0 + j.to_f32() * CELL)
+        inside.push(within(g, p.x, p.y))
+        points.push(held(g, p))
+    } }
+    let sheet = Sheet { seen: [Vec.filled(points.len(), 0xffff_ffffu32), Vec.filled(points.len(), 0xffff_ffffu32)] }
+    // Where there are cups, three squares each way are left out and filled around the hole.
+    let gaps: Vec<(u64, u64)> = []
+    for c in hole.cups {
+        if within(g, c.at.x, c.at.z) { gaps.push((((c.at.x - x0) / CELL).to_u64() - 1, ((c.at.z - z0) / CELL).to_u64() - 1)) }
+    }
+    for j in 0..nz { for i in 0..nx {
+        let k = [j * row + i, j * row + i + 1, (j + 1) * row + i + 1, (j + 1) * row + i]
+        if !inside[k[0]] && !inside[k[1]] && !inside[k[2]] && !inside[k[3]] { continue }
+        let gap = false
+        for q in gaps { if i >= q.0 && i < q.0 + 3 && j >= q.1 && j < q.1 + 3 { gap = true } }
+        if gap { continue }
+        let m: u64 = if second(hole.id, x0 + (i.to_f32() + 0.5) * CELL, z0 + (j.to_f32() + 0.5) * CELL) { 1 } else { 0 }
+        let v = [0u32; 4]
+        for c in 0..4u64 { v[c] = h.felt_point(mut sheet, mats, m, hole.id, k[c], points[k[c]], t) }
+        // Z grows with j, so this winds the right way round seen from above.
+        h.m[mats[m]].triangle(v[0], v[3], v[2])
+        h.m[mats[m]].triangle(v[0], v[2], v[1])
+    } }
+    let n: u64 = 0
+    for c in hole.cups {
+        if !within(g, c.at.x, c.at.z) { continue }
+        let (ci, cj) = gaps[n]
+        n += 1
+        // Round the edge of the gap, and a point of the cup's rim for each of its corners and one between.
+        for s in 0..12u64 {
+            let p = edge_of(s)
+            let q = edge_of((s + 1) % 12)
+            let kp = (cj + p.1) * row + ci + p.0
+            let kq = (cj + q.1) * row + ci + q.0
+            let mid = points[kp].lerp(points[kq], 0.5)
+            let m: u64 = if second(hole.id, mid.x + (c.at.x - mid.x) * 0.2, mid.y + (c.at.z - mid.y) * 0.2) { 1 } else { 0 }
+            let a = h.felt_point(mut sheet, mats, m, hole.id, kp, points[kp], t)
+            let b = h.felt_point(mut sheet, mats, m, hole.id, kq, points[kq], t)
+            let ra = h.rim_point(mats[m], c, points[kp])
+            let rm = h.rim_point(mats[m], c, mid)
+            let rb = h.rim_point(mats[m], c, points[kq])
+            h.m[mats[m]].triangle(a, b, rm)
+            h.m[mats[m]].triangle(a, rm, ra)
+            h.m[mats[m]].triangle(b, rb, rm)
+        }
+    }
+}
+
+/// The twelve points round three squares by three, going from (0, 0) along z first.
+priv fn edge_of(s: u64) -> (u64, u64) {
+    if s < 3 { (0, s) } else if s < 6 { (s - 3, 3) } else if s < 9 { (3, 9 - s) } else { (12 - s, 0) }
+}
+
+priv fn Heap.felt_point(mut h: Heap, mut s: Sheet, mats: [u64; 2], m: u64, id: u64, k: u64, p: math.Vec2, t: f32) -> u32 {
+    if s.seen[m][k] != 0xffff_ffff { return s.seen[m][k] }
+    let v = h.m[mats[m]].vertex(v3(p.x, height(id, p.x, p.y, t), p.y), ground_normal(id, p.x, p.y, t), 1.0, 0.0)
+    s.seen[m][k] = v
+    v
+}
+
+priv fn Heap.rim_point(mut h: Heap, mat: u64, c: bxr.phys.Cup, towards: math.Vec2) -> u32 {
+    let d = v2(towards.x - c.at.x, towards.y - c.at.z).normalize_or_zero().scale(c.radius)
+    let y = c.at.y - (c.normal.x * d.x + c.normal.z * d.y) / c.normal.y
+    h.m[mat].vertex(v3(c.at.x + d.x, y, c.at.z + d.y), c.normal, 1.0, 0.0)
+}
+
+/// The inside of a cup, and the brass round it.
+pub fn Heap.cup(mut h: Heap, c: bxr.phys.Cup) {
+    let turn = math.Transform.from_rotation_translation(math.Quat.from_rotation_arc(math.Vec3.Y, c.normal), c.at)
+    let m = bxr.geo.Mesh.new()
+    let n: u64 = 24
+    for ring in 0..3u64 { for i in 0..n {
+        let (s, co) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
+        let r = if ring == 2 { 0.0004 } else { c.radius }
+        let y = if ring == 0 { 0.0 } else { -c.depth }
+        let _ = m.vertex(v3(co * r, y, s * r), if ring == 2 { math.Vec3.Y } else { v3(-co, 0.0, -s) }, 1.0, 0.0)
+    } }
+    for ring in 0..2u64 { for i in 0..n {
+        let a = (ring * n + i).to_u32()
+        let b = (ring * n + (i + 1) % n).to_u32()
+        m.triangle(a, a + 24, b + 24)
+        m.triangle(a, b + 24, b)
+    } }
+    // Wound so that it is seen from within.
+    let flip = m.position(m.indices[1].to_u64()).sub(m.position(m.indices[0].to_u64())).cross(m.position(m.indices[2].to_u64()).sub(m.position(m.indices[0].to_u64()))).dot(m.normal(0))
+    if flip < 0.0 {
+        let i: u64 = 0
+        while i < m.indices.len() { let k = m.indices[i + 1]; m.indices[i + 1] = m.indices[i + 2]; m.indices[i + 2] = k; i += 3 }
+    }
+    h.add(PORCELAIN, m, turn)
+    let rim = bxr.geo.torus(c.radius + 0.003, 0.0035, 32, 6)
+    h.add(BRASS, rim, turn)
+}
+
+/// All the kerbs. They are striped, as a barber's pole is, and brass at the corners.
+pub fn Heap.kerbs(mut h: Heap, hole: Hole, one: u64, other: u64) {
+    let turn: u64 = 0
+    for r in hole.rails {
+        let base = if hole.id == GUT && r.a.y > -4.0 { DECK - 0.16 } else { -0.03 }
+        if r.kind == WOOD {
+            let long = r.a.distance(r.b)
+            let n = std.num.max((long / 0.2 + 0.5).to_u64(), 1)
+            for i in 0..n {
+                let a = r.a.lerp(r.b, i.to_f32() / n.to_f32())
+                let b = r.a.lerp(r.b, (i + 1).to_f32() / n.to_f32())
+                h.bar(if turn % 2 == 0 { one } else { other }, a, b, r.half, base, r.top)
+                turn += 1
+            }
+            let p = [
+                v2(r.half + 0.003, base), v2(r.half + 0.003, r.top - 0.004), v2(r.half * 0.86, r.top + 0.006), v2(r.half * 0.4, r.top + 0.012), v2(0.0, r.top + 0.013)
+            ]
+            h.lathe(BRASS, p, 12, at(v3(r.a.x, 0.0, r.a.y)))
+        } else {
+            // A bone or a fold of the brain is one round piece.
+            let y = r.top - r.half
+            let a = v3(r.a.x, y, r.a.y)
+            let b = v3(r.b.x, y, r.b.y)
+            let mat = if r.kind == BONE { IVORY } else { PINK }
+            let over: f32 = 1.0
+            let _ = over
+            h.add(mat, limb([v4(a.x, a.y, a.z, r.half), v4((a.x + b.x) * 0.5, y, (a.z + b.z) * 0.5, r.half * 1.02), v4(b.x, b.y, b.z, r.half)], 14, 6), math.Transform.IDENTITY)
+        }
+    }
+}
+
+/// A straight piece of kerb.
+pub fn Heap.bar(mut h: Heap, paint: u64, a: math.Vec2, b: math.Vec2, half: f32, base: f32, top: f32) {
+    let p = [
+        v2(-half, base), v2(-half, top - 0.018), v2(-half * 0.80, top - 0.005), v2(-half * 0.42, top)
+        v2(half * 0.42, top), v2(half * 0.80, top - 0.005), v2(half, top - 0.018), v2(half, base)
+    ]
+    h.add(paint, sweep_up([v3(a.x, 0.0, a.y), v3(b.x, 0.0, b.y)], p, false), math.Transform.IDENTITY)
+}
+
+/// The gutter that the ball runs in, open at the top, with thick lips. Its outside bulges `knots` times to the
+/// metre, by `swell` metres, as a gut does.
+pub fn Heap.gutter(mut h: Heap, k: Track, paint: u64, deep: f32, knots: f32, swell: f32) {
+    let w = k.half
+    let up = w * w / (2.0 * k.bowl)
+    let q = w * 0.6
+    let low = q * q / (2.0 * k.bowl)
+    let p = [
+        v2(0.0, -deep), v2(-w * 0.75, -deep * 0.75), v2(-w - 0.035, -deep * 0.2), v2(-w - 0.04, up * 0.7), v2(-w - 0.022, up + 0.030), v2(-w - 0.004, up + 0.024)
+        v2(-w, up), v2(-q, low), v2(-q * 0.5, low * 0.25), v2(0.0, 0.0), v2(q * 0.5, low * 0.25), v2(q, low), v2(w, up)
+        v2(w + 0.004, up + 0.024), v2(w + 0.022, up + 0.030), v2(w + 0.04, up * 0.7), v2(w + 0.035, -deep * 0.2), v2(w * 0.75, -deep * 0.75), v2(0.0, -deep)
+    ]
+    // Close enough together for the bulges to be round.
+    let step: f32 = 0.05
+    let n = (k.length() / step).to_u64()
+    let path: Vec<math.Vec3> = []
+    for i in 0..=n { path.push(k.at(k.length() * i.to_f32() / n.to_f32())) }
+    let m = sweep_up(path, p, false)
+    if swell > 0.0 {
+        for i in 0..=n {
+            let s = std.f32.sin(k.length() * i.to_f32() / n.to_f32() * knots * std.f32.PI).abs()
+            let by = swell * (std.f32.sqrt(s) - 0.5)
+            for j in 0..p.len {
+                if j > 4 && j < 14 { continue }
+                let v = i * p.len + j
+                let c = path[i].add(v3(0.0, up * 0.3, 0.0))
+                let o = m.position(v)
+                m.set_position(v, o.add(o.sub(c).normalize_or_zero().scale(by)))
+            }
+        }
+        smooth(mut m, 0, 0)
+    }
+    h.add(paint, m, math.Transform.IDENTITY)
+}
+
+/// A bar that follows a line, as wide as `half` to each side, with a round back. Its middle is at the line.
+pub fn Heap.rope(mut h: Heap, paint: u64, path: [math.Vec3], r: f32, sides: u64 = 8) {
+    let m = bxr.geo.tube(path, r, sides)
+    h.add(paint, m, math.Transform.IDENTITY)
+}

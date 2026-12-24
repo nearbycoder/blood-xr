@@ -1,0 +1,895 @@
+/// The organs the holes run through, and what moves in them. What the ball can touch stands where
+/// `holes.blood` says; everything else here is show, and keeps clear of where a ball or a player goes.
+namespace nine_pints
+
+/// Everything about one hole that is seen.
+pub struct Organ {
+    pub id: u64
+    pub still: Built
+    /// Moving parts, in the order that `Organ.move` knows.
+    pub parts: Vec<Built> = []
+    /// Where its light bulbs are.
+    pub bulbs: Vec<math.Vec3> = []
+    /// How hard each thing was just hit, dying away.
+    pub kick: [f32; 13] = [0.0; 13]
+    pub spot: Spot = Spot {}
+    pub shown: bool = false
+}
+
+/// Paints that move or glow, which the still ones can't.
+pub struct Lights {
+    pub nerve: bxr.MaterialId
+    pub acid: bxr.MaterialId
+    pub swell: [bxr.MaterialId; 2]
+    pub bulb: bxr.MaterialId
+    pub bubble: bxr.MaterialId
+}
+
+pub fn Lights.new(mut w: bxr.World) -> Lights {
+    let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: math.Vec3.ONE }
+    Lights {
+        nerve: w.material(bxr.Material { emissive: v3(0.55, 0.42, 1.6), params: math.Vec4.new(0.6, 2.0, 0.0, 0.0), ..glow })
+        acid: w.material(bxr.Material { shade: bxr.abi.SHADE_LIT, flags: bxr.abi.MATF_MORPH, roughness: 0.12, color: hue(0xb9d32a), emissive: v3(0.16, 0.22, 0.0) })
+        swell: [w.material(bxr.Material { flags: bxr.abi.MATF_MORPH, ..paint(FELT, 0) }), w.material(bxr.Material { flags: bxr.abi.MATF_MORPH, ..paint(FELT_TOO, 0) })]
+        bulb: w.material(bxr.Material { emissive: v3(1.0, 0.62, 0.24), params: math.Vec4.new(1.0, 2.0, 0.0, 0.0), ..glow })
+        bubble: w.material(bxr.Material { shade: bxr.abi.SHADE_LIT, roughness: 0.10, color: hue(0xd7e84a), emissive: v3(0.18, 0.24, 0.0) })
+    }
+}
+
+/// The two stripes of a hole's kerbs.
+priv fn stripes(id: u64) -> (u64, u64) {
+    match id {
+        0 | 3 | 5 => (RED, CREAM)
+        1 | 6 => (MUSTARD, CREAM)
+        2 | 8 => (TEAL, CREAM)
+        4 => (BLUE, CREAM)
+        7 => (RED, PORCELAIN)
+        _ => (RED, MUSTARD)
+    }
+}
+
+pub fn Organ.new(id: u64, mut w: bxr.World, p: Paints, l: Lights, sun: math.Vec3) -> Organ {
+    let hole = Hole.new(id)
+    let h = Heap.new()
+    let o = Organ { id, still: Built {} }
+    let (one, other) = stripes(id)
+    if id == EYE { h.dish() } else if id != LUNG { for i in 0..hole.greens.len() { h.felt(hole, i, 0.0) } }
+    for c in hole.cups { h.cup(c) }
+    h.kerbs(hole, one, other)
+    match id {
+        0 => o.gut(mut h, hole)
+        1 => o.stomach(mut h)
+        2 => o.ribs(mut h)
+        3 => o.heart(mut h)
+        4 => o.lung(mut h)
+        5 => o.teeth(mut h)
+        6 => o.ear(mut h, hole)
+        7 => o.eye(mut h)
+        8 => o.brain(mut h)
+        _ => o.palm(mut h)
+    }
+    if id != PALM { o.sign(mut h) }
+    h.light(sun)
+    o.still = h.build(mut w, p, about(id).name)
+    o.make_parts(mut w, p, l, hole, sun)
+    move o
+}
+
+/// The painted board beside the tee, on two posts, with bulbs round it.
+priv fn Organ.sign(mut o: Organ, mut h: Heap) {
+    let wide: f32 = 0.62
+    let tall: f32 = 0.83
+    let x: f32 = match o.id { 0 => -1.25, 7 => -1.05, _ => -1.12 }
+    let t = put(v3(x, 0.98, -0.10), 0.35)
+    h.box(RED, v3(wide + 0.10, tall + 0.10, 0.035), 0.012, math.Transform.mul(t, at(v3(0.0, 0.0, -0.022))))
+    h.picture(v2(wide, tall), sign_at(o.id), t)
+    // A crown on top, as every booth has.
+    for i in 0..7u64 {
+        let a = (i.to_f32() - 3.0) * 0.36
+        let (s, c) = std.f32.sin_cos(a)
+        h.add(if i % 2 == 0 { MUSTARD } else { TEAL }, bxr.geo.rounded_box(v3(0.075, 0.16, 0.022), 0.008), math.Transform.mul(t, put(v3(s * 0.17, tall * 0.5 + 0.02 + c * 0.13, -0.022), 0.0, 0.0, -a)))
+    }
+    for side in [-1.0f32, 1.0] {
+        let foot = t.transform_point3(v3(side * wide * 0.36, -0.98, -0.04))
+        h.rod(BRASS, foot, foot.add(v3(0.0, 0.56, 0.0)), 0.017)
+        h.lathe(BRASS, [v2(0.07, 0.0), v2(0.07, 0.012), v2(0.03, 0.03), v2(0.018, 0.05)], 14, at(foot))
+    }
+    for i in 0..18u64 {
+        let u = i.to_f32() / 18.0 * 2.0 * (wide + tall)
+        let e = if u < wide { v2(u - wide * 0.5, tall * 0.5) } else if u < wide + tall { v2(wide * 0.5, tall * 0.5 - (u - wide)) } else if u < 2.0 * wide + tall { v2(wide * 0.5 - (u - wide - tall), -tall * 0.5) } else { v2(-wide * 0.5, (u - 2.0 * wide - tall) - tall * 0.5) }
+        o.bulbs.push(t.transform_point3(v3(e.x * 1.085, e.y * 1.062, 0.006)))
+    }
+}
+
+/// An arch of bulbs over the way in.
+priv fn Organ.arch(mut o: Organ, mut h: Heap, z: f32, half: f32, tall: f32, paint: u64) {
+    let pts: Vec<math.Vec3> = []
+    for i in 0..=18u64 {
+        let (s, c) = std.f32.sin_cos(std.f32.PI * i.to_f32() / 18.0)
+        pts.push(v3(-c * half, (tall - half) + s * half, z))
+    }
+    h.rope(paint, pts, 0.035, 10)
+    for side in [-1.0f32, 1.0] { h.post(paint, BRASS, v3(side * half, 0.0, z), tall - half, 0.035) }
+    for i in 1..18u64 { o.bulbs.push(pts[i].add(v3(0.0, 0.0, 0.045))) }
+}
+
+// ── The still parts ────────────────────────────────────────────────────────────────────────────
+
+priv fn Organ.gut(mut o: Organ, mut h: Heap, hole: Hole) {
+    // A stage to putt from, with steps up on both sides.
+    h.box(BOARDS, v3(1.30, 0.05, 1.36), 0.01, at(v3(0.0, DECK - 0.055, 1.12)))
+    h.box(BOARDS, v3(1.24, 0.04, 2.1), 0.01, at(v3(0.0, DECK - 0.14, -0.62)))
+    // Boards to stand on beside the tee.
+    for side in [-1.0f32, 1.0] {
+        h.box(BOARDS, v3(0.92, 0.05, 2.6), 0.01, at(v3(side * 1.15, DECK - 0.055, 0.50)))
+        for z in [-0.75f32, 0.5, 1.7] { h.rod(BRASS, v3(side * 1.55, 0.0, z), v3(side * 1.55, DECK - 0.08, z), 0.025) }
+        // A rail along the outer side.
+        for z in [-0.75f32, 0.5] { h.post(BRASS, RED, v3(side * 1.58, DECK - 0.03, z), 0.78, 0.016) }
+        h.rod(RED, v3(side * 1.58, DECK + 0.72, -0.75), v3(side * 1.58, DECK + 0.72, 0.5), 0.022)
+    }
+    for i in 0..5u64 {
+        let y = DECK - 0.17 * (i + 1).to_f32()
+        h.box(if i % 2 == 0 { RED } else { CREAM }, v3(1.7, 0.17, 0.30), 0.012, at(v3(0.0, y - 0.03, 1.93 + 0.28 * i.to_f32())))
+    }
+    // The front of the stage is a curtain of flesh.
+    for i in 0..13u64 {
+        let x = (i.to_f32() - 6.0) * 0.255
+        h.add(MUSCLE, limb([v4(x, DECK - 0.10, 1.76, 0.10), v4(x, 0.5, 1.74, 0.125), v4(x, 0.05, 1.77, 0.15)], 8, 3), math.Transform.IDENTITY)
+    }
+    h.gutter(hole.track, PINK, 0.19, 2.9, 0.035)
+    // It hangs from candy-striped poles.
+    let k = hole.track
+    for s in [1.0f32, 2.55, 3.1, 4.95, 5.6, 7.3, 8.0] {
+        let p = k.at(s)
+        h.rod(BRASS, v3(p.x, 0.0, p.z), v3(p.x, p.y - 0.16, p.z), 0.024)
+        h.lathe(BRASS, [v2(0.10, 0.0), v2(0.10, 0.015), v2(0.04, 0.035), v2(0.025, 0.06)], 14, at(v3(p.x, 0.0, p.z)))
+    }
+    // The rest of the gut lies in a heap around the last green, and climbs.
+    let heap = [
+        v4(-1.45, 0.16, -4.9, 0.15), v4(-1.62, 0.17, -5.9, 0.17), v4(-1.45, 0.18, -7.0, 0.18), v4(-0.6, 0.18, -7.75, 0.18), v4(0.6, 0.18, -7.75, 0.18), v4(1.5, 0.18, -7.0, 0.18)
+        v4(1.65, 0.18, -5.9, 0.17), v4(1.5, 0.34, -5.1, 0.17), v4(1.95, 0.5, -5.7, 0.16), v4(1.85, 0.5, -7.1, 0.17), v4(0.7, 0.52, -8.0, 0.17), v4(-0.7, 0.55, -8.0, 0.17)
+        v4(-1.7, 0.6, -7.2, 0.16), v4(-1.7, 0.95, -7.6, 0.15), v4(-0.5, 1.2, -8.15, 0.15), v4(0.6, 1.0, -8.2, 0.14), v4(1.1, 0.8, -8.1, 0.10), v4(1.3, 1.1, -8.0, 0.05)
+    ]
+    h.add(PINK, limb(heap, 12, 9, 74.0, 0.10), math.Transform.IDENTITY)
+}
+
+priv fn Organ.stomach(mut o: Organ, mut h: Heap) {
+    // The bag of the stomach, cut open along the kerb and folded back.
+    let hole = Hole.new(STOMACH)
+    let ring: Vec<math.Vec3> = []
+    let g = hole.greens[0]
+    for i in 1..g.len() - 1 { ring.push(v3(g[i].x, 0.0, g[i].y)) }
+    let line: Vec<math.Vec3> = []
+    for i in 0..ring.len() - 1 { for k in 0..6u64 {
+        let u = k.to_f32() / 6.0
+        let a = ring[if i == 0 { 0 } else { i - 1 }]
+        let d = ring[std.num.min(i + 2, ring.len() - 1)]
+        let p = curve(v2(a.x, a.z), v2(ring[i].x, ring[i].z), v2(ring[i + 1].x, ring[i + 1].z), v2(d.x, d.z), u)
+        line.push(v3(p.x, 0.0, p.y))
+    } }
+    // Seen along the way the edge goes, the outside is to the left.
+    let m = sweep_up(line, [v2(-0.62, -0.05), v2(-0.66, 0.16), v2(-0.52, 0.34), v2(-0.30, 0.43), v2(-0.13, 0.36), v2(-0.055, 0.20), v2(-0.05, 0.02)], false)
+    let row: u64 = 7
+    let n = m.vertex_count() / row
+    for i in 0..n { for k in 0..row {
+        // Folds, and lower at both ends so that the tee is open.
+        let u = i.to_f32() / (n - 1).to_f32()
+        let end = ramp(0.0, 0.16, u) * ramp(1.0, 0.84, u)
+        let p = m.position(i * row + k)
+        let fold = 1.0 + 0.10 * std.f32.sin(i.to_f32() * 0.95) + 0.05 * std.f32.sin(i.to_f32() * 2.3)
+        let c = line[i]
+        let out = p.sub(c)
+        m.set_position(i * row + k, c.add(v3(out.x * (0.35 + 0.65 * end) * fold, 0.02 + out.y * (0.22 + 0.78 * end) * fold, out.z * (0.35 + 0.65 * end) * fold)))
+    } }
+    smooth(mut m, 0, 0)
+    h.add(PINK, m, math.Transform.IDENTITY)
+    // The bed of the acid, and planks at both shores.
+    h.box(DARK, v3(2.3, 0.02, SHORE - SHORE_TOO), 0.004, at(v3(0.0, -0.30, 0.5 * (SHORE + SHORE_TOO))))
+    for z in [SHORE + 0.02, SHORE_TOO - 0.02] { h.box(BRASS, v3(2.2, 0.018, 0.035), 0.006, at(v3(0.0, -0.013 + if z > -3.0 { 0.0f32 } else { 0.0 }, z))) }
+    // The gullet comes down from above, and what was swallowed waits on it.
+    let tube = [v4(-1.5, 0.35, -5.6, 0.34), v4(-1.9, 0.9, -5.9, 0.26), v4(-1.85, 1.6, -6.3, 0.19), v4(-1.4, 2.3, -6.6, 0.17), v4(-0.6, 2.62, -6.75, 0.18), v4(0.1, 2.45, -6.7, 0.21), v4(0.35, 2.2, -6.55, 0.25)]
+    h.add(MUSCLE, limb(tube, 14, 8, 30.0, 0.08), math.Transform.IDENTITY)
+    h.add(DARK, bxr.geo.icosphere(0.20, 2), sized(v3(0.37, 2.13, -6.49), v3(1.0, 0.5, 1.0)))
+    // Things that went down badly: a boot, a fish bone, a dice.
+    h.box(IVORY, v3(0.16, 0.16, 0.16), 0.03, put(v3(-0.78, -0.05, -3.35), 0.6, 0.5, 0.3))
+    let spine = [v3(0.62, -0.02, -3.95), v3(0.80, 0.02, -3.6), v3(0.86, 0.0, -3.2)]
+    h.rope(IVORY, spine, 0.014, 6)
+    for i in 0..5u64 {
+        let p = spine[0].lerp(spine[2], 0.15 + 0.17 * i.to_f32()).add(v3(0.045, 0.02, 0.0))
+        let long = 0.13 - 0.018 * i.to_f32()
+        h.rod(IVORY, p.add(v3(-long, 0.0, 0.05)), p, 0.008, 5)
+        h.rod(IVORY, p.add(v3(long * 0.7, 0.0, 0.07)), p, 0.008, 5)
+    }
+    o.arch(mut h, 0.30, 0.86, 2.35, MUSTARD)
+}
+
+priv fn Organ.ribs(mut o: Organ, mut h: Heap) {
+    // A rib cage to walk through: a spine far overhead and ribs down to both sides.
+    let top: f32 = 2.95
+    let back: Vec<math.Vec4> = []
+    for i in 0..8u64 {
+        let u = i.to_f32() / 7.0
+        back.push(v4(0.0, top + 0.16 * std.f32.sin(u * 3.0) , -0.55 - 5.0 * u, 0.10))
+    }
+    h.add(IVORY, limb(back, 12, 8, 26.0, 0.30), math.Transform.IDENTITY)
+    for i in 0..7u64 {
+        let u = (i.to_f32() + 0.5) / 7.0
+        let z = -0.55 - 5.0 * u
+        let y = top + 0.16 * std.f32.sin(u * 3.0)
+        let wide = 1.42 + 0.22 * std.f32.sin(u * 2.6 + 0.3)
+        for side in [-1.0f32, 1.0] {
+            let rib = [
+                v4(side * 0.05, y, z, 0.055), v4(side * 0.55, y - 0.03, z + 0.05, 0.062), v4(side * wide * 0.85, y - 0.62, z + 0.10, 0.060)
+                v4(side * wide, y - 1.45, z + 0.02, 0.054), v4(side * wide * 0.96, 0.62, z - 0.10, 0.052), v4(side * wide * 0.82, 0.14, z - 0.16, 0.062)
+            ]
+            h.add(IVORY, limb(rib, 10, 5, 0.0, 0.0, 1.35), math.Transform.IDENTITY)
+        }
+        h.ball(BRASS, v3(0.0, y - 0.15, z), 0.05)
+        o.bulbs.push(v3(0.0, y - 0.24, z))
+        for side in [-1.0f32, 1.0] { o.bulbs.push(v3(side * 0.55, y - 0.13, z + 0.05)); o.bulbs.push(v3(side * (wide * 0.85 - 0.05), y - 0.70, z + 0.10)) }
+    }
+    // Curbs of gristle where the ribs come down.
+    for side in [-1.0f32, 1.0] { h.add(PINK, limb([v4(side * 1.12, 0.03, -0.5, 0.07), v4(side * 1.26, 0.05, -2.0, 0.11), v4(side * 1.30, 0.05, -4.0, 0.11), v4(side * 1.12, 0.03, -5.8, 0.07)], 10, 8, 20.0, 0.12), math.Transform.IDENTITY) }
+    // A skull watches from the far end, with a paper hat.
+    let skull = blob(3, { d =>
+        let brow = 0.07 * std.f32.exp(-((d.y - 0.25) * (d.y - 0.25)) * 18.0) * unit(d.z)
+        let jaw = -0.22 * ramp(-0.35, -0.75, d.y) * ramp(0.35, -0.3, d.z)
+        let cheek = -0.14 * std.f32.exp(-((d.y + 0.25) * (d.y + 0.25)) * 14.0) * ramp(0.45, 0.8, d.x.abs())
+        let socket = v3(d.x.abs() - 0.36, d.y - 0.02, d.z - 0.92).length()
+        let nose = v3(d.x, d.y + 0.30, d.z - 0.95).length()
+        1.0 + brow + jaw + cheek - 0.26 * std.f32.exp(-socket * socket * 26.0) - 0.16 * std.f32.exp(-nose * nose * 90.0)
+    })
+    h.add(IVORY, skull, sized(v3(0.0, 0.95, -6.85), v3(0.60, 0.72, 0.62)))
+    for side in [-1.0f32, 1.0] { h.add(DARK, bxr.geo.icosphere(0.12, 2), sized(v3(side * 0.205, 0.96, -6.40), v3(1.0, 1.05, 0.45))) }
+    h.add(DARK, bxr.geo.icosphere(0.06, 1), sized(v3(0.0, 0.73, -6.285), v3(0.7, 1.0, 0.4)))
+    for i in 0..8u64 {
+        let a = (i.to_f32() - 3.5) * 0.17
+        let (s, c) = std.f32.sin_cos(a)
+        h.box(PORCELAIN, v3(0.075, 0.13, 0.05), 0.018, put(v3(s * 0.44, 0.44, -6.83 + c * 0.46), a))
+        h.box(PORCELAIN, v3(0.070, 0.11, 0.05), 0.018, put(v3(s * 0.42, 0.30, -6.84 + c * 0.44), a))
+    }
+    h.add(IVORY, limb([v4(-0.40, 0.55, -6.95, 0.07), v4(-0.36, 0.20, -6.62, 0.08), v4(0.0, 0.16, -6.40, 0.09), v4(0.36, 0.20, -6.62, 0.08), v4(0.40, 0.55, -6.95, 0.07)], 10, 6), math.Transform.IDENTITY)
+    let hat = put(v3(0.10, 1.52, -6.9), 0.0, -0.06, -0.20)
+    h.add(RED, bxr.geo.cone(0.27, 0.62, 28), math.Transform.mul(hat, at(v3(0.0, 0.31, 0.0))))
+    for i in 0..3u64 { let r = 0.225 - 0.07 * i.to_f32(); h.add(CREAM, bxr.geo.torus(r, 0.018, 24, 6), math.Transform.mul(hat, at(v3(0.0, 0.10 + 0.16 * i.to_f32(), 0.0)))) }
+    h.add(MUSTARD, bxr.geo.icosphere(0.075, 2), math.Transform.mul(hat, at(v3(0.0, 0.64, 0.0))))
+}
+
+priv fn Organ.heart(mut o: Organ, mut h: Heap) {
+    // Muscle outside the kerbs: two chambers, as thick as they are in a real one.
+    for side in [-1.0f32, 1.0] {
+        h.add(MUSCLE, limb([
+            v4(side * 0.95, 0.04, -0.5, 0.06), v4(side * 1.02, 0.12, -1.2, 0.15), v4(side * 1.10, 0.16, -2.0, 0.20), v4(side * 1.36, 0.18, -2.8, 0.24), v4(side * 1.36, 0.20, -3.7, 0.26)
+            v4(side * 1.18, 0.20, -4.7, 0.24), v4(side * 0.98, 0.18, -5.6, 0.22), v4(side * 0.55, 0.16, -6.35, 0.18), v4(side * 0.1, 0.12, -6.45, 0.14)
+        ], 12, 6, 9.0, 0.07), math.Transform.IDENTITY)
+        // The arteries that feed it wind along the top.
+        h.add(RED, limb([v4(side * 1.02, 0.27, -1.1, 0.02), v4(side * 1.16, 0.38, -2.0, 0.028), v4(side * 1.26, 0.45, -2.9, 0.03), v4(side * 1.44, 0.47, -3.6, 0.028), v4(side * 1.12, 0.46, -4.6, 0.024), v4(side * 1.0, 0.41, -5.4, 0.014)], 8, 6), math.Transform.IDENTITY)
+        h.add(BLUE, limb([v4(side * 1.20, 0.30, -1.5, 0.018), v4(side * 1.30, 0.36, -2.4, 0.026), v4(side * 1.52, 0.38, -3.2, 0.026), v4(side * 1.40, 0.42, -4.2, 0.022), v4(side * 1.24, 0.36, -5.0, 0.012)], 8, 6), math.Transform.IDENTITY)
+    }
+    // A gate over each valve, like the ones on a fairground's river.
+    for k in 0..2u64 {
+        let z = if k == 0 { VALVE_ONE } else { VALVE_TWO }
+        let x = if k == 0 { 0.0f32 } else { VALVE_SHIFT }
+        let pts: Vec<math.Vec3> = []
+        for i in 0..=14u64 {
+            let (s, c) = std.f32.sin_cos(std.f32.PI * i.to_f32() / 14.0)
+            pts.push(v3(x - c * (VALVE_HALF + 0.07), 0.12 + s * 0.42, z))
+        }
+        h.rope(BRASS, pts, 0.024, 8)
+        for i in 1..14u64 { o.bulbs.push(pts[i].add(v3(0.0, 0.0, 0.032))) }
+    }
+    // The great heart itself hangs behind the last green: see `move`. Its pipes come out of the ground.
+    let pipes = [[v4(-0.45, 1.95, -7.5, 0.13), v4(-0.9, 2.5, -7.6, 0.13), v4(-1.6, 2.2, -7.6, 0.13), v4(-1.75, 1.0, -7.3, 0.13), v4(-1.7, -0.1, -7.2, 0.14)], [v4(0.25, 2.1, -7.6, 0.15), v4(0.6, 2.85, -7.7, 0.15), v4(1.5, 2.6, -7.7, 0.15), v4(1.85, 1.3, -7.4, 0.15), v4(1.8, -0.1, -7.2, 0.16)]]
+    h.add(BLUE, limb(pipes[0], 14, 6), math.Transform.IDENTITY)
+    h.add(RED, limb(pipes[1], 14, 6), math.Transform.IDENTITY)
+}
+
+priv fn Organ.lung(mut o: Organ, mut h: Heap) {
+    // The windpipe: a slide of rings from behind the green up over it, that forks to both lungs.
+    let pipe = [v4(0.0, 1.35, -6.9, 0.14), v4(0.0, 2.2, -7.0, 0.15), v4(0.0, 2.95, -6.7, 0.15), v4(0.0, 3.35, -6.0, 0.17), v4(0.0, 3.4, -5.4, 0.24)]
+    h.add(CREAM, limb(pipe, 14, 7, 34.0, 0.10), math.Transform.IDENTITY)
+    h.add(DARK, bxr.geo.icosphere(0.19, 2), sized(v3(0.0, 3.39, -5.24), v3(1.0, 1.0, 0.5)))
+    for side in [-1.0f32, 1.0] {
+        h.add(CREAM, limb([v4(0.0, 1.45, -6.9, 0.13), v4(side * 0.4, 1.15, -6.75, 0.11), v4(side * 1.0, 0.95, -6.2, 0.10), v4(side * 1.55, 0.8, -5.3, 0.09)], 12, 6, 20.0, 0.10), math.Transform.IDENTITY)
+    }
+    let _ = o.id
+}
+
+priv fn Organ.teeth(mut o: Organ, mut h: Heap) {
+    // A jaw over each row: gums with a mechanism on top, and lips of red enamel towards the player.
+    for k in 0..2u64 {
+        let z = if k == 0 { BITE_ONE } else { BITE_TWO }
+        let up: f32 = 0.62
+        h.add(PINK, limb([v4(-0.86, 0.10, z, 0.10), v4(-0.80, up, z, 0.12), v4(-0.4, up + 0.12, z, 0.12), v4(0.0, up + 0.15, z, 0.12), v4(0.4, up + 0.12, z, 0.12), v4(0.80, up, z, 0.12), v4(0.86, 0.10, z, 0.10)], 12, 6), math.Transform.IDENTITY)
+        if k == 0 {
+            let lip = [v4(-1.02, 0.45, z + 0.10, 0.05), v4(-0.75, 0.86, z + 0.12, 0.10), v4(-0.28, 1.04, z + 0.16, 0.125), v4(0.0, 0.95, z + 0.17, 0.105), v4(0.28, 1.04, z + 0.16, 0.125), v4(0.75, 0.86, z + 0.12, 0.10), v4(1.02, 0.45, z + 0.10, 0.05)]
+            h.add(RED, limb(lip, 14, 7), math.Transform.IDENTITY)
+        }
+        for x in [-0.42f32, 0.42] {
+            h.lathe(BRASS, [v2(0.0, -0.02), v2(0.09, -0.02), v2(0.09, 0.02), v2(0.0, 0.02)], 18, put(v3(x, up + 0.30, z - 0.04), 0.0, std.f32.HALF_PI))
+            h.rod(BRASS, v3(x, up + 0.05, z - 0.04), v3(x, up + 0.30, z - 0.04), 0.014)
+        }
+    }
+    // The lower jaw stands outside the kerbs, and the uvula swings at the end.
+    for side in [-1.0f32, 1.0] {
+        h.add(PINK, limb([v4(side * 0.88, 0.02, -0.7, 0.06), v4(side * 0.90, 0.06, -1.6, 0.11), v4(side * 0.90, 0.07, -3.2, 0.12), v4(side * 0.88, 0.07, -4.6, 0.12), v4(side * 0.58, 0.06, -5.6, 0.12), v4(0.0, 0.05, -5.85, 0.12)], 12, 7), math.Transform.IDENTITY)
+        for i in 0..8u64 {
+            let z = -1.0 - 0.47 * i.to_f32()
+            if (z - BITE_ONE).abs() < 0.2 || (z - BITE_TWO).abs() < 0.2 { continue }
+            let big = 1.0 + 0.05 * i.to_f32()
+            h.box(PORCELAIN, v3(0.13, 0.20, 0.17).scale(big), 0.05, put(v3(side * 0.905, 0.24, z), 0.0, 0.0, side * 0.08))
+            // One of gold, one that wasn't looked after.
+        }
+        h.box(BRASS, v3(0.15, 0.22, 0.19), 0.05, at(v3(side * 0.905, 0.245, -3.32)))
+    }
+    // The palate: ridges between the two rows, open enough to see down through.
+    for i in 0..4u64 {
+        let z = -2.72 - 0.25 * i.to_f32()
+        h.add(PINK, limb([v4(-0.80, 0.70, z, 0.05), v4(-0.4, 0.93, z, 0.055), v4(0.0, 1.0, z, 0.06), v4(0.4, 0.93, z, 0.055), v4(0.80, 0.70, z, 0.05)], 8, 5), math.Transform.IDENTITY)
+    }
+    h.add(RED, limb([v4(-1.0, 0.42, -5.3, 0.10), v4(-0.8, 1.3, -5.95, 0.16), v4(0.0, 1.75, -6.15, 0.18), v4(0.8, 1.3, -5.95, 0.16), v4(1.0, 0.42, -5.3, 0.10)], 12, 7), math.Transform.IDENTITY)
+    h.add(DARK, bxr.geo.icosphere(1.0, 3), sized(v3(0.0, 0.62, -6.25), v3(0.86, 0.98, 0.16)))
+    o.arch(mut h, 0.30, 0.86, 2.25, RED)
+}
+
+priv fn Organ.ear(mut o: Organ, mut h: Heap, hole: Hole) {
+    h.gutter(hole.track, LILAC, 0.13, 3.4, 0.012)
+    // The basin at the end of the spiral.
+    let bowl = [
+        v2(BASIN + 0.035, -0.02), v2(BASIN + 0.035, SHELL_TOP + 0.01), v2(BASIN + 0.018, SHELL_TOP + 0.022), v2(BASIN, SHELL_TOP + 0.01), v2(BASIN, 0.055)
+        v2(BASIN * 0.7, 0.0402), v2(BASIN * 0.4, 0.0268), v2(0.054, 0.015)
+    ]
+    let _ = bowl
+    let m = bxr.geo.Mesh.new()
+    let n: u64 = 48
+    for q in 0..8u64 { for i in 0..n {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
+        // The wall is open where the gutter comes in.
+        let _ = m.vertex(v3(SHELL.x + bowl[q].x * c, bowl[q].y, SHELL.y + bowl[q].x * s), math.Vec3.Y, 1.0, 0.0)
+    } }
+    let end = hole.track.at(hole.track.length() - 0.42)
+    let way = v2(end.x - SHELL.x, end.z - SHELL.y).normalize_or_zero()
+    for q in 0..7u64 { for i in 0..n {
+        let (s, c) = std.f32.sin_cos((i.to_f32() + 0.5) / n.to_f32() * std.f32.TAU)
+        if q < 4 && c * way.x + s * way.y > 0.80 { continue }
+        let a = (q * n + i).to_u32()
+        let b = (q * n + (i + 1) % n).to_u32()
+        m.triangle(a, a + n.to_u32(), b + n.to_u32())
+        m.triangle(a, b + n.to_u32(), b)
+    } }
+    smooth(mut m, 0, 0)
+    if m.normal(6 * n + 3).y < 0.0 {
+        let i: u64 = 0
+        while i < m.indices.len() { let k = m.indices[i + 1]; m.indices[i + 1] = m.indices[i + 2]; m.indices[i + 2] = k; i += 3 }
+        smooth(mut m, 0, 0)
+    }
+    h.add(PLUM, m, math.Transform.IDENTITY)
+    // The outer shell of the snail, a big whorl round the whole of it.
+    for i in 0..15u64 {
+        let u = i.to_f32() / 14.0
+        let (s, c) = std.f32.sin_cos(0.55 + u * 5.0)
+        h.post(BRASS, if i % 2 == 0 { RED } else { CREAM }, v3(SHELL.x + 1.36 * c, 0.0, SHELL.y - 1.36 * s), 0.34 + 0.05 * std.f32.sin(u * 9.0), 0.014)
+        if i > 0 {
+            let (s2, c2) = std.f32.sin_cos(0.55 + (i.to_f32() - 1.0) / 14.0 * 5.0)
+            let a = v3(SHELL.x + 1.36 * c, 0.33, SHELL.y - 1.36 * s)
+            let b = v3(SHELL.x + 1.36 * c2, 0.33, SHELL.y - 1.36 * s2)
+            h.rope(RED, [a, a.lerp(b, 0.25).sub(v3(0.0, 0.045, 0.0)), a.lerp(b, 0.5).sub(v3(0.0, 0.06, 0.0)), a.lerp(b, 0.75).sub(v3(0.0, 0.045, 0.0)), b], 0.010, 6)
+        }
+    }
+    // The ear stands behind it, as high as a door.
+    let rim = [
+        v4(-1.65, 0.65, -5.35, 0.13), v4(-1.95, 1.35, -5.35, 0.15), v4(-2.0, 2.2, -5.4, 0.17), v4(-1.55, 2.95, -5.45, 0.18), v4(-0.75, 3.15, -5.45, 0.17), v4(-0.15, 2.7, -5.4, 0.15)
+        v4(-0.10, 2.05, -5.35, 0.12), v4(-0.42, 1.65, -5.3, 0.10)
+    ]
+    h.add(HIDE, limb(rim, 14, 7), math.Transform.IDENTITY)
+    let inner = [v4(-1.45, 1.1, -5.35, 0.13), v4(-1.62, 1.75, -5.40, 0.14), v4(-1.40, 2.45, -5.45, 0.13), v4(-0.85, 2.65, -5.45, 0.11), v4(-0.55, 2.35, -5.42, 0.08)]
+    h.add(HIDE, limb(inner, 12, 7), math.Transform.IDENTITY)
+    h.add(HIDE, blob(3, { d => 1.0 - 0.10 * d.z * unit(1.0 - d.x * d.x - d.y * d.y) }), sized(v3(-1.05, 1.90, -5.62), v3(0.92, 1.25, 0.22)))
+    h.add(HIDE, bxr.geo.icosphere(1.0, 3), sized(v3(-1.30, 0.55, -5.40), v3(0.36, 0.42, 0.20)))
+    h.add(DARK, bxr.geo.icosphere(1.0, 2), sized(v3(-0.92, 1.72, -5.44), v3(0.20, 0.27, 0.09)))
+    h.add(BRASS, bxr.geo.torus(0.17, 0.028, 32, 10), put(v3(-1.32, 0.14, -5.30), 0.3, std.f32.HALF_PI))
+    h.add(RED, bxr.geo.icosphere(0.075, 2), at(v3(-1.32, -0.06 + 0.08, -5.24)))
+    // Gallows for the hammer.
+    for side in [-1.0f32, 1.0] { h.post(BRASS, RED, v3(side * 0.62, 0.0, HAMMER), 1.42, 0.022) }
+    h.rod(BRASS, v3(-0.62, 1.38, HAMMER), v3(0.62, 1.38, HAMMER), 0.020)
+    for i in 0..9u64 { o.bulbs.push(v3((i.to_f32() - 4.0) * 0.135, 1.42, HAMMER + 0.02)) }
+}
+
+/// The dish of the eye: rings instead of squares, so that iris and pupil are round.
+priv fn Heap.dish(mut h: Heap) {
+    let c = Hole.new(EYE).cups[0]
+    let rings: [f32; 16] = [0.054, 0.10, 0.16, 0.24, 0.33, 0.44, 0.56, 0.68, 0.80, 0.90, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45]
+    let n: u64 = 64
+    for q in 0..15u64 { for i in 0..n {
+        let mat = if q < 5 { DARK } else if q < 9 { if i % 4 < 2 { BLUE } else { TEAL } } else if q == 9 { MUSTARD } else if i / 4 % 2 == 0 { ICE } else { ICE_TOO }
+        let v = [0u32; 4]
+        for k in 0..4u64 {
+            let r = rings[q + if k == 1 || k == 2 { 1 } else { 0 }]
+            let (s, co) = std.f32.sin_cos((i + if k > 1 { 1 } else { 0 }).to_f32() / n.to_f32() * std.f32.TAU)
+            let x = PUPIL.x + r * co
+            let z = PUPIL.y - r * s
+            v[k] = h.m[mat].vertex(v3(x, height(EYE, x, z, 0.0), z), ground_normal(EYE, x, z, 0.0), 1.0, 0.0)
+        }
+        h.m[mat].triangle(v[0], v[1], v[2])
+        h.m[mat].triangle(v[0], v[2], v[3])
+    } }
+    let _ = c
+    // The way in.
+    let across: u64 = 12
+    let along: u64 = 28
+    for j in 0..along { for i in 0..across {
+        let mat = if (j / 4) % 2 == 0 { ICE } else { ICE_TOO }
+        let v = [0u32; 4]
+        for k in 0..4u64 {
+            let x = ((i + if k == 1 || k == 2 { 1 } else { 0 }).to_f32() / across.to_f32() - 0.5) * 0.9
+            let far = PUPIL.y + std.f32.sqrt(EYE_WIDE * EYE_WIDE - x * x)
+            let z = 0.45 + (far - 0.45) * (j + if k > 1 { 1 } else { 0 }).to_f32() / along.to_f32()
+            v[k] = h.m[mat].vertex(v3(x, height(EYE, x, z, 0.0), z), ground_normal(EYE, x, z, 0.0), 1.0, 0.0)
+        }
+        h.m[mat].triangle(v[0], v[1], v[2])
+        h.m[mat].triangle(v[0], v[2], v[3])
+    } }
+}
+
+/// A place on the ball of the eye: `a` round from the way in, `r` from its middle, seen from above.
+priv fn on_eye(a: f32, r: f32, y: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(a)
+    v3(PUPIL.x + r * s, y, PUPIL.y + r * c)
+}
+
+priv fn Organ.eye(mut o: Organ, mut h: Heap) {
+    // The white swells up round the dish, but for the way in, and is bloodshot.
+    let ring: Vec<math.Vec3> = []
+    for i in 0..=40u64 { ring.push(on_eye(-0.52 - (std.f32.TAU - 1.04) * i.to_f32() / 40.0, EYE_WIDE, 0.0)) }
+    let white = [v2(-0.52, -0.05), v2(-0.52, 0.06), v2(-0.44, 0.18), v2(-0.30, 0.25), v2(-0.15, 0.25), v2(-0.06, 0.19), v2(-0.036, 0.10)]
+    h.add(PORCELAIN, sweep_up(ring, white, false), math.Transform.IDENTITY)
+    for i in 0..15u64 {
+        let a = 0.75 + (std.f32.TAU - 1.5) * i.to_f32() / 14.0
+        let b = a + 0.13 * std.f32.sin(i.to_f32() * 2.4)
+        let c = b + 0.10 * std.f32.cos(i.to_f32() * 3.1)
+        h.add(RED, limb([v4c(on_eye(a, 1.96, 0.05), 0.014), v4c(on_eye(b, 1.88, 0.185), 0.013), v4c(on_eye(c, 1.75, 0.248), 0.010), v4c(on_eye(c + 0.06, 1.60, 0.246), 0.005)], 5, 5), math.Transform.IDENTITY)
+        h.add(RED, limb([v4c(on_eye(b, 1.88, 0.185), 0.009), v4c(on_eye(b - 0.07, 1.78, 0.244), 0.008), v4c(on_eye(b - 0.09, 1.66, 0.252), 0.004)], 5, 4), math.Transform.IDENTITY)
+    }
+    // Lower lid, and the brow above the upper one.
+    let low: Vec<math.Vec4> = []
+    for i in 0..=8u64 { low.push(v4c(on_eye(0.62 + (std.f32.TAU - 1.24) * i.to_f32() / 8.0, 2.08, 0.10), 0.16)) }
+    h.add(HIDE, limb(low, 12, 7, 0.0, 0.0), math.Transform.IDENTITY)
+    let brow = [v4(-1.35, 2.55, -5.7, 0.05), v4(-0.8, 2.92, -5.95, 0.15), v4(0.0, 3.02, -6.05, 0.17), v4(0.8, 2.88, -5.95, 0.14), v4(1.4, 2.42, -5.7, 0.04)]
+    h.add(PLUM, limb(brow, 10, 8, 26.0, 0.16), math.Transform.IDENTITY)
+    for side in [-1.0f32, 1.0] { h.post(BRASS, MUSTARD, v3(side * 0.95, 0.0, -6.1), 2.72, 0.024) }
+    o.arch(mut h, 0.30, 0.80, 2.2, BLUE)
+}
+
+pub fn v4c(p: math.Vec3, r: f32) -> math.Vec4 { v4(p.x, p.y, p.z, r) }
+
+priv fn Organ.brain(mut o: Organ, mut h: Heap) {
+    // Both halves, opened like a book, with the green down the middle.
+    let folds = blob(5, { d =>
+        let q = d.scale(2.6)
+        let bend = v3(bxr.geo.simplex3(3, q), bxr.geo.simplex3(5, q), bxr.geo.simplex3(9, q)).scale(0.55)
+        let f = bxr.geo.simplex3(17, q.scale(1.35).add(bend)).abs()
+        0.90 + 0.16 * std.f32.sqrt(f)
+    })
+    h.add(PINK, folds, sized(v3(-2.22, 0.36, -3.55), v3(0.66, 0.86, 2.35), 0.03, 0.0, 0.10))
+    h.add(PINK, folds, sized(v3(2.22, 0.36, -3.45), v3(0.66, 0.86, 2.35), std.f32.PI - 0.03, 0.0, 0.10))
+    h.add(PINK, folds, sized(v3(0.0, 0.42, -7.45), v3(0.95, 0.72, 0.62), 1.2))
+    // The top of the skull is propped open behind it.
+    let cap = bxr.geo.Mesh.new()
+    let _ = cap
+    let dome = [
+        v2(1.18, 0.0), v2(1.20, 0.05), v2(1.12, 0.35), v2(0.92, 0.68), v2(0.58, 0.93), v2(0.22, 1.05), v2(0.0, 1.07), v2(0.0, 1.0), v2(0.22, 0.97), v2(0.53, 0.86), v2(0.84, 0.62), v2(1.03, 0.32), v2(1.10, 0.05), v2(1.18, 0.0)
+    ]
+    h.lathe(IVORY, dome, 40, put(v3(0.0, 1.25, -7.95), 0.0, -1.95))
+    for side in [-1.0f32, 1.0] { h.post(BRASS, TEAL, v3(side * 1.12, 0.0, -7.9), 1.18, 0.026) }
+    // A coil over the place where the nerves begin.
+    for side in [-1.0f32, 1.0] {
+        h.post(BRASS, TEAL, v3(side * 1.25, 0.0, SPARK.y + 0.2), 2.25, 0.024)
+    }
+    h.rod(BRASS, v3(-1.25, 2.22, SPARK.y + 0.2), v3(1.25, 2.22, SPARK.y + 0.2), 0.022)
+    h.rod(CREAM, v3(0.0, 2.22, SPARK.y + 0.2), v3(0.0, 1.98, SPARK.y + 0.03), 0.028)
+    for i in 0..5u64 { h.add(RED, bxr.geo.torus(0.044, 0.014, 20, 8), put(v3(0.0, 2.19 - 0.042 * i.to_f32(), SPARK.y + 0.18 - 0.032 * i.to_f32()), 0.0, 0.62)) }
+    h.ball(BRASS, v3(0.0, 1.92, SPARK.y), 0.085, 3)
+    let floor = height(BRAIN, SPARK.x, SPARK.y, 0.0)
+    h.add(BRASS, bxr.geo.torus(0.085, 0.006, 32, 6), at(v3(SPARK.x, floor + 0.0005, SPARK.y)))
+    for i in 0..11u64 { o.bulbs.push(v3((i.to_f32() - 5.0) * 0.22, 2.26, SPARK.y + 0.225)) }
+}
+
+priv fn Organ.palm(mut o: Organ, mut h: Heap) {
+    // The giant's hand lies open on the ground, and somebody laid felt in it.
+    let hole = Hole.new(PALM)
+    let g = hole.greens[0]
+    let ring: Vec<math.Vec3> = []
+    for p in g { ring.push(v3(p.x, 0.0, p.y)) }
+    let edge = [v2(-0.40, -0.04), v2(-0.38, 0.03), v2(-0.27, 0.085), v2(-0.13, 0.10), v2(-0.03, 0.055), v2(-0.02, 0.0)]
+    h.add(HIDE, sweep_up(ring, edge, true), math.Transform.IDENTITY)
+    let fingers = [
+        [v4(-0.95, 0.02, 0.25, 0.20), v4(-1.42, 0.03, 0.95, 0.17), v4(-1.72, 0.05, 1.50, 0.16), v4(-1.86, 0.17, 1.86, 0.14)]
+        [v4(-0.36, 0.0, 0.45, 0.20), v4(-0.52, 0.0, 1.25, 0.18), v4(-0.62, 0.02, 1.95, 0.17), v4(-0.66, 0.15, 2.36, 0.15)]
+        [v4(0.36, 0.0, 0.45, 0.20), v4(0.46, 0.0, 1.30, 0.18), v4(0.52, 0.02, 2.02, 0.17), v4(0.55, 0.15, 2.46, 0.15)]
+        [v4(0.95, 0.02, 0.25, 0.20), v4(1.30, 0.03, 1.05, 0.17), v4(1.50, 0.05, 1.68, 0.16), v4(1.60, 0.17, 2.06, 0.14)]
+        [v4(1.45, 0.08, -2.2, 0.30), v4(1.98, 0.12, -1.65, 0.25), v4(2.34, 0.16, -1.0, 0.21), v4(2.48, 0.34, -0.42, 0.17)]
+    ]
+    for i in 0..5u64 {
+        h.add(HIDE, limb(fingers[i], 14, 6, 0.0, 0.0, 0.62), math.Transform.IDENTITY)
+        let tip = fingers[i][3]
+        let was = fingers[i][2]
+        let d = v3(tip.x - was.x, 0.0, tip.z - was.z).normalize_or_zero()
+        h.add(PORCELAIN, bxr.geo.icosphere(1.0, 2), sized(v3(tip.x + d.x * 0.10, tip.y + 0.045, tip.z + d.z * 0.10), v3(0.075, 0.05, 0.085)))
+    }
+    // The wrist, in a cuff with a button of brass.
+    h.add(HIDE, limb([v4(0.0, 0.0, -3.1, 0.75), v4(0.0, 0.10, -3.7, 0.62), v4(0.0, 0.28, -4.4, 0.58)], 18, 6, 0.0, 0.0, 0.52), math.Transform.IDENTITY)
+    let _ = o.id
+}
+
+// ── What moves ─────────────────────────────────────────────────────────────────────────────────
+
+/// Adds a moving part. Its meshes go under one number.
+priv fn Organ.part(mut o: Organ, mut w: bxr.World, p: Paints, move h: Heap) {
+    for i in 0..PAINTS { for k in 0..h.m[i].vertex_count() { if i != ART { h.m[i].set_uv(k, v2(0.88, 0.0)) } } }
+    let b = h.build(mut w, p, "${about(o.id).name} part")
+    o.parts.push(b)
+}
+
+priv fn Organ.make_parts(mut o: Organ, mut w: bxr.World, p: Paints, l: Lights, hole: Hole, sun: math.Vec3) {
+    let none = math.Transform.IDENTITY
+    match o.id {
+        0 => for _ in 0..2u64 {
+            let h = Heap.new()
+            h.add(PINK, limb([v4(0.0, 0.0, 0.0, 0.055), v4(0.0, 0.09, 0.0, 0.055)], 14, 3), none)
+            h.add(RED, bxr.geo.torus(0.052, 0.010, 20, 6), at(v3(0.0, 0.085, 0.0)))
+            o.part(mut w, p, h)
+        }
+        1 => {
+            let raft = Heap.new()
+            raft.box(MUSTARD, v3(RAFT * 2.0 + 0.02, 0.045, RAFT * 2.0 - 0.004), 0.012, at(v3(0.0, -0.0245, 0.0)))
+            raft.picture(v2(RAFT * 2.0 - 0.02, RAFT * 2.0 - 0.02), CRACKER, put(v3(0.0, 0.0012, 0.0), 0.0, -std.f32.HALF_PI))
+            for side in [-1.0f32, 1.0] {
+                for i in 0..6u64 {
+                    let z = -RAFT + RAFT * 2.0 * i.to_f32() / 6.0
+                    raft.rod(if i % 2 == 0 { RED } else { CREAM }, v3(side * RAFT, 0.055, z), v3(side * RAFT, 0.055, z + RAFT / 3.0), 0.015)
+                }
+                for z in [-0.38f32, 0.0, 0.38] { raft.rod(CREAM, v3(side * RAFT, -0.02, z), v3(side * RAFT, 0.055, z), 0.009) }
+            }
+            // A flag of a paper napkin at one corner.
+            raft.rod(BRASS, v3(RAFT, 0.0, -RAFT + 0.03), v3(RAFT, 0.62, -RAFT + 0.03), 0.007)
+            for i in 0..4u64 { raft.box(if i % 2 == 0 { RED } else { CREAM }, v3(0.06, 0.15, 0.006), 0.002, at(v3(RAFT + 0.035 + 0.058 * i.to_f32(), 0.53, -RAFT + 0.03))) }
+            o.part(mut w, p, raft)
+            for _ in 0..2u64 {
+                let gate = Heap.new()
+                for i in 0..6u64 { gate.rod(if i % 2 == 1 { RED } else { CREAM }, v3(-RAFT + RAFT / 3.0 * i.to_f32(), -0.014, 0.0), v3(-RAFT + RAFT / 3.0 * (i + 1).to_f32(), -0.014, 0.0), 0.014) }
+                o.part(mut w, p, gate)
+            }
+            // The acid heaves between two shapes.
+            let e = w.spawn(w.mesh(waves()), l.acid, math.Vec3.ZERO)
+            w.set_pickable(e, false)
+            o.parts.push(Built { all: [e] })
+            for i in 0..5u64 {
+                let b = w.spawn(w.mesh(bxr.geo.icosphere(0.05 + 0.012 * (i % 3).to_f32(), 2)), l.bubble, math.Vec3.ZERO)
+                w.set_pickable(b, false)
+                o.parts.push(Built { all: [b] })
+            }
+        }
+        2 => for i in 0..6u64 {
+            let h = Heap.new()
+            // From its root, at the origin, along +X, towards the middle of the green.
+            h.add(IVORY, limb([v4(-0.02, 0.065, 0.0, 0.050), v4(RIB_LONG * 0.35, 0.075, 0.0, 0.036), v4(RIB_LONG * 0.75, 0.070, 0.0, 0.036), v4(RIB_LONG, 0.068, 0.0, 0.046)], 12, 5), none)
+            h.rod(BRASS, v3(-0.02, -0.02, 0.0), v3(-0.02, 0.15, 0.0), 0.026)
+            h.ball(if i % 2 == 0 { RED } else { TEAL }, v3(-0.02, 0.165, 0.0), 0.034)
+            o.part(mut w, p, h)
+        }
+        3 => {
+            for i in 0..4u64 {
+                let h = Heap.new()
+                // A leaf of the valve, from its hinge along +X.
+                let m = blob(3, { d => 1.0 - 0.10 * d.y })
+                h.add(RED, m, sized(v3(VALVE_HALF * 0.5, 0.062, 0.0), v3(VALVE_HALF * 0.5 - 0.004, 0.066, 0.021)))
+                h.rod(BRASS, v3(0.0, -0.01, 0.0), v3(0.0, 0.15, 0.0), 0.014)
+                h.ball(BRASS, v3(0.0, 0.16, 0.0), 0.022)
+                o.part(mut w, p, h)
+                let _ = i
+            }
+            o.part(mut w, p, great_heart())
+        }
+        4 => {
+            for d in DOMES {
+                let h = Heap.new()
+                h.add(PINK, blob(3, { q => 1.0 - 0.05 * std.f32.sin(q.x * 9.0) * std.f32.sin(q.z * 9.0) }), sized(math.Vec3.ZERO, v3(d.y, 0.17, d.y)))
+                o.part(mut w, p, h)
+            }
+            // The green has two shapes, full and empty.
+            let full = Heap.new()
+            full.felt(hole, 0, 2.8)
+            let empty = Heap.new()
+            empty.felt(hole, 0, 0.0)
+            full.light(sun)
+            let two: Vec<bxr.Entity> = []
+            for k in 0..2u64 {
+                let m = empty.m[FELT + k].clone()
+                for i in 0..m.vertex_count() { m.set_uv(i, full.m[FELT + k].uv(i)) }
+                for x in full.m[FELT + k].verts { m.verts.push(x) }
+                let e = w.spawn(w.mesh(m), l.swell[k], math.Vec3.ZERO)
+                w.set_pickable(e, false)
+                two.push(e)
+            }
+            o.parts.push(Built { all: two })
+            for side in [-1.0f32, 1.0] {
+                let h = Heap.new()
+                let lobes = blob(5, { d =>
+                    // Clefts between the lobes, and the hollow the heart lies in.
+                    let cleft = (d.y * 0.8 + d.z * 0.6 - 0.12).abs()
+                    let other = (d.y * 0.9 - d.z * 0.5 + 0.38).abs()
+                    1.0 - 0.13 * std.f32.exp(-cleft * cleft * 160.0) - 0.11 * std.f32.exp(-other * other * 160.0) + 0.018 * bxr.geo.simplex3(5, d.scale(7.0))
+                })
+                h.add(PINK, lobes, sized(v3(0.0, 0.95, 0.0), v3(0.55, 1.05, 1.55), 0.0, 0.0, side * 0.12))
+                o.part(mut w, p, h)
+            }
+        }
+        5 => {
+            for k in 0..12u64 {
+                let h = Heap.new()
+                let i = k % 6
+                let front = i == 2 || i == 3
+                let t = bxr.geo.rounded_box(v3(TEETH_WIDE - 0.012, 0.42, 0.095), 0.035, 3)
+                // Broader below, as front teeth are.
+                for v in 0..t.vertex_count() {
+                    let q = t.position(v)
+                    let f = if q.y < -0.05 { 1.0 } else { 0.88 }
+                    t.set_position(v, v3(q.x * f, q.y, q.z * (1.0 + 0.25 * (q.y + 0.2))))
+                }
+                h.add(if k == 1 || k == 10 { BRASS } else { PORCELAIN }, t, at(v3(0.0, 0.21, 0.0)))
+                let _ = front
+                o.part(mut w, p, h)
+            }
+            let u = Heap.new()
+            u.add(PINK, limb([v4(0.0, 0.0, 0.0, 0.05), v4(0.0, -0.16, 0.0, 0.055), v4(0.0, -0.32, 0.0, 0.10), v4(0.0, -0.42, 0.0, 0.085)], 12, 5), none)
+            o.part(mut w, p, u)
+        }
+        6 => {
+            let h = Heap.new()
+            // The hammer hangs from the origin.
+            h.rod(BRASS, v3(0.0, 0.0, 0.0), v3(0.0, -1.10, 0.0), 0.012)
+            h.add(IVORY, limb([v4(0.0, -0.85, 0.0, 0.028), v4(0.0, -1.0, 0.0, 0.040), v4(0.0, -1.12, 0.0, 0.070), v4(0.0, -1.18, 0.0, 0.074)], 14, 5), none)
+            h.add(RED, bxr.geo.torus(0.052, 0.012, 24, 8), at(v3(0.0, -1.04, 0.0)))
+            o.part(mut w, p, h)
+        }
+        7 => {
+            let ring = Heap.new()
+            ring.add(MUSTARD, bxr.geo.torus(IRIS, IRIS_THICK, 48, 10), none)
+            for i in 0..24u64 {
+                let a = i.to_f32() / 24.0 * std.f32.TAU
+                ring.ball(if i % 2 == 0 { RED } else { CREAM }, v3(IRIS * std.f32.cos(a), IRIS_THICK - 0.004, IRIS * std.f32.sin(a)), 0.011, 1)
+            }
+            o.part(mut w, p, ring)
+            o.part(mut w, p, eyelid())
+        }
+        8 => {
+            for n in hole.nerves {
+                let path: Vec<math.Vec3> = []
+                for q in n.pts { path.push(q.add(v3(0.0, 0.002, 0.0))) }
+                let e = w.spawn(w.mesh(bxr.geo.tube(path, 0.019, 8)), l.nerve, math.Vec3.ZERO)
+                w.set_pickable(e, false)
+                o.parts.push(Built { all: [e] })
+            }
+            // Three bolts from the coil, that take turns.
+            for i in 0..3u64 {
+                let path: Vec<math.Vec3> = []
+                for k in 0..=9u64 {
+                    let u = k.to_f32() / 9.0
+                    let off = 0.11 * std.f32.sin(u * std.f32.PI)
+                    path.push(v3(SPARK.x + off * (bxr.geo.unit(bxr.geo.hash2(5, k.to_i32(), i.to_i32())) * 2.0 - 1.0), 1.85 * (1.0 - u) + 0.01, SPARK.y + off * (bxr.geo.unit(bxr.geo.hash2(9, k.to_i32(), i.to_i32())) * 2.0 - 1.0)))
+                }
+                let e = w.spawn(w.mesh(bxr.geo.tube(path, 0.009, 5)), l.nerve, math.Vec3.ZERO)
+                w.set_pickable(e, false)
+                o.parts.push(Built { all: [e] })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The acid between the shores: a sheet with one swell, and with another.
+priv fn waves() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let nx: u64 = 22
+    let nz: u64 = 20
+    let long = SHORE - SHORE_TOO
+    for shape in 0..2u64 { for j in 0..=nz { for i in 0..=nx {
+        let x = (i.to_f32() / nx.to_f32() - 0.5) * 2.34
+        let z = SHORE - long * j.to_f32() / nz.to_f32()
+        let a = if shape == 0 { 0.0 } else { 1.6 }
+        let s = 0.011 * std.f32.sin(x * 5.0 + z * 2.0 + a) + 0.009 * std.f32.sin(z * 7.0 - x * 2.0 + a * 1.7)
+        let sx = 0.055 * std.f32.cos(x * 5.0 + z * 2.0 + a) - 0.018 * std.f32.cos(z * 7.0 - x * 2.0 + a * 1.7)
+        let sz = 0.022 * std.f32.cos(x * 5.0 + z * 2.0 + a) + 0.063 * std.f32.cos(z * 7.0 - x * 2.0 + a * 1.7)
+        let _ = m.vertex(v3(x, -0.072 + s, z), v3(-sx * 2.0, 1.0, -sz * 2.0).normalize_or_zero(), 0.5, 0.5)
+    } } }
+    for j in 0..nz { for i in 0..nx {
+        let a = (j * (nx + 1) + i).to_u32()
+        let b = a + nx.to_u32() + 1
+        m.triangle(a, a + 1, b + 1)
+        m.triangle(a, b + 1, b)
+    } }
+    m
+}
+
+/// The heart of the giant, about its own middle.
+priv fn great_heart() -> Heap {
+    let h = Heap.new()
+    let body = blob(4, { d =>
+        // Pointed below and to the left, with a groove between the two halves.
+        let point = 0.22 * ramp(-0.2, -1.0, d.y)
+        let groove = (d.x * 0.85 + d.y * 0.35 + 0.05).abs()
+        1.0 + point - 0.07 * std.f32.exp(-groove * groove * 90.0) * unit(d.z + 0.4) + 0.012 * bxr.geo.simplex3(3, d.scale(5.0))
+    })
+    h.add(MUSCLE, body, sized(math.Vec3.ZERO, v3(0.80, 0.92, 0.66), 0.0, 0.0, -0.35))
+    h.add(PLUM, blob(3, { d => 1.0 + 0.06 * std.f32.sin(d.x * 7.0) }), sized(v3(0.62, 0.62, 0.08), v3(0.38, 0.34, 0.36)))
+    h.add(PLUM, blob(3, { d => 1.0 + 0.06 * std.f32.sin(d.y * 7.0) }), sized(v3(-0.58, 0.60, 0.02), v3(0.34, 0.32, 0.36)))
+    h.add(RED, limb([v4(0.0, 0.5, 0.1, 0.20), v4(0.05, 0.95, 0.0, 0.19), v4(0.35, 1.2, -0.1, 0.17)], 14, 6), math.Transform.IDENTITY)
+    h.add(BLUE, limb([v4(-0.18, 0.5, 0.2, 0.17), v4(-0.28, 0.85, 0.1, 0.16), v4(-0.52, 1.02, 0.0, 0.14)], 14, 6), math.Transform.IDENTITY)
+    h.add(MUSTARD, limb([v4(-0.44, 0.52, 0.42, 0.05), v4(-0.10, 0.25, 0.66, 0.045), v4(0.10, -0.15, 0.70, 0.04), v4(0.20, -0.6, 0.55, 0.02)], 8, 7, 11.0, 0.16), math.Transform.IDENTITY)
+    h.add(RED, limb([v4(0.02, 0.18, 0.685, 0.022), v4(0.28, -0.05, 0.655, 0.02), v4(0.48, -0.36, 0.47, 0.012)], 6, 6), math.Transform.IDENTITY)
+    h.add(BLUE, limb([v4(-0.06, 0.05, 0.69, 0.02), v4(-0.36, -0.12, 0.60, 0.018), v4(-0.52, -0.42, 0.36, 0.010)], 6, 6), math.Transform.IDENTITY)
+    h
+}
+
+/// The upper lid, which turns about its hinges at both ends. The origin is between them.
+priv fn eyelid() -> Heap {
+    let h = Heap.new()
+    let m = bxr.geo.Mesh.new()
+    let across: u64 = 28
+    let up: u64 = 8
+    let out: f32 = 1.95
+    for layer in 0..2u64 { for j in 0..=up { for i in 0..=across {
+        let a = std.f32.PI * i.to_f32() / across.to_f32()
+        let b = 0.10 + 1.0 * j.to_f32() / up.to_f32()
+        let (sa, ca) = std.f32.sin_cos(a)
+        let (sb, cb) = std.f32.sin_cos(b)
+        let r = out - 0.09 * layer.to_f32()
+        let n = v3(-ca, sa * sb, -sa * cb)
+        let _ = m.vertex(n.scale(r), if layer == 0 { n } else { n.neg() }, 1.0, 0.0)
+    } } }
+    let row = (across + 1).to_u32()
+    let half = row * (up + 1).to_u32()
+    for j in 0..up.to_u32() { for i in 0..across.to_u32() {
+        let a = j * row + i
+        m.triangle(a, a + 1, a + row + 1)
+        m.triangle(a, a + row + 1, a + row)
+        m.triangle(half + a, half + a + row + 1, half + a + 1)
+        m.triangle(half + a, half + a + row, half + a + row + 1)
+    } }
+    h.add(HIDE, m, math.Transform.IDENTITY)
+    // The edge of the lid, and lashes on it.
+    let edge: Vec<math.Vec4> = []
+    for i in 0..=10u64 {
+        let (sa, ca) = std.f32.sin_cos(std.f32.PI * i.to_f32() / 10.0)
+        let (sb, cb) = std.f32.sin_cos(1.10f32)
+        edge.push(v4c(v3(-ca, sa * sb, -sa * cb).scale(out - 0.045), 0.065))
+    }
+    h.add(HIDE, limb(edge, 10, 4), math.Transform.IDENTITY)
+    for i in 1..14u64 {
+        let a = std.f32.PI * i.to_f32() / 14.0
+        let (sa, ca) = std.f32.sin_cos(a)
+        let (sb, cb) = std.f32.sin_cos(1.12f32)
+        let p = v3(-ca, sa * sb, -sa * cb).scale(out - 0.02)
+        let (sc, cc) = std.f32.sin_cos(1.50f32)
+        let q = v3(-ca * 1.12, sa * sc * 1.13, -sa * cc).scale(out)
+        h.add(DARK, limb([v4c(p, 0.030), v4c(p.lerp(q, 0.55).add(v3(0.0, -0.03, -0.02)), 0.022), v4c(q.add(v3(0.0, 0.06, 0.02)), 0.004)], 6, 5), math.Transform.IDENTITY)
+    }
+    h
+}
+
+/// Puts the whole hole somewhere, or away.
+pub fn Organ.put(mut o: Organ, mut w: bxr.World, s: Spot, shown: bool) {
+    o.spot = s
+    o.shown = shown
+    o.still.put(mut w, s, shown)
+    for b in o.parts { b.put(mut w, s, shown) }
+}
+
+/// Places a moving part, in the hole's own space.
+priv fn Organ.set(o: Organ, mut w: bxr.World, i: u64, p: math.Vec3, turn: math.Quat, size: math.Vec3) {
+    let s = o.spot
+    let q = s.rot().mul(turn)
+    let to = s.point(p)
+    for e in o.parts[i].all {
+        w.set_pos(e, to)
+        w.set_rot(e, q)
+        w.set_scale(e, size.scale(s.k))
+    }
+}
+
+/// Something was hit, `hard` metres a second.
+pub fn Organ.hit(mut o: Organ, which: u64, hard: f32) { if which < 13 { o.kick[which] = smaller(o.kick[which] + 0.35 + hard * 0.4, 1.2) } }
+
+/// Everything that moves, `t` seconds into the hole's clock. `time` never goes back to 0.
+pub fn Organ.move_to(mut o: Organ, mut w: bxr.World, t: f32, time: f32, dt: f32) {
+    let keep = std.f32.exp(-dt * 7.0)
+    for i in 0..13u64 { o.kick[i] = o.kick[i] * keep }
+    if !o.shown { return }
+    let m = [Mover {}; 12]
+    let n = movers(o.id, t, mut m)
+    let one = math.Vec3.ONE
+    let wob = std.f32.sin(time * 46.0)
+    let level = math.Quat.IDENTITY
+    match o.id {
+        0 => for i in 0..n {
+            let fat = 1.0 + 0.16 * o.kick[i] * wob
+            o.set(mut w, i, v3(m[i].at.x, 0.0, m[i].at.y), level, v3(fat, 1.0, fat))
+        }
+        1 => {
+            let lean = raft_lean(t)
+            let z = raft_z(t)
+            let bob = 0.004 * std.f32.sin(time * 2.1)
+            o.set(mut w, 0, v3(0.0, lean * RAFT + bob, z), math.Quat.from_rotation_x(-std.f32.atan(lean)), one)
+            for i in 0..2u64 { o.set(mut w, i + 1, v3(m[i + 2].at.x, m[i + 2].hi, m[i + 2].at.y), level, one) }
+            o.set(mut w, 3, math.Vec3.ZERO, level, one)
+            for e in o.parts[3].all { w.set_param(e, 0.5 + 0.5 * std.f32.sin(time * 1.3)) }
+            for i in 0..5u64 {
+                // Bubbles grow, rise a little and burst, each at its own pace.
+                let u = std.f32.fract(time * (0.30 + 0.07 * i.to_f32()) + i.to_f32() * 0.37)
+                let turn = std.f32.floor(time * (0.30 + 0.07 * i.to_f32()) + i.to_f32() * 0.37)
+                let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+                let x = side * (0.58 + 0.45 * bxr.geo.unit(bxr.geo.hash2(7, turn.to_i32(), i.to_i32())))
+                let z = SHORE - 0.2 - 1.6 * bxr.geo.unit(bxr.geo.hash2(8, turn.to_i32(), i.to_i32()))
+                let big = ramp(0.0, 0.8, u) * ramp(1.0, 0.985, u)
+                o.set(mut w, 4 + i, v3(x, -0.085 + 0.05 * u, z), level, math.Vec3.splat(larger(big, 0.001)))
+            }
+        }
+        2 => for i in 0..n {
+            let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+            let a = rib_turn(i, t)
+            // Struck, it rings.
+            let ring = 0.05 * o.kick[i] * wob
+            o.set(mut w, i, v3(side * 0.80, 0.0, RIB_Z[i]), math.Quat.from_rotation_y(inward(side, a) + ring), v3(1.0, 1.0 + 0.2 * o.kick[i], 1.0))
+        }
+        3 => {
+            for i in 0..4u64 {
+                let k = i / 2
+                let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+                let x = if k == 0 { 0.0 } else { VALVE_SHIFT }
+                let z = if k == 0 { VALVE_ONE } else { VALVE_TWO }
+                let open = valve(k, t) * 1.35 + 0.05 * o.kick[i] * wob
+                o.set(mut w, i, v3(x + side * VALVE_HALF, 0.0, z), math.Quat.from_rotation_y(inward(side, open)), one)
+            }
+            // Lub when the first shuts and dub when the second does.
+            let a = std.f32.exp(-std.f32.rem_euclid(t - 0.02 * BEAT, BEAT) * 5.0) + 0.6 * std.f32.exp(-std.f32.rem_euclid(t - 0.52 * BEAT, BEAT) * 6.0)
+            o.set(mut w, 4, v3(0.0, 1.30 + 0.03 * a, -7.45), math.Quat.from_rotation_z(0.03 * a), v3(1.0 + 0.09 * a, 1.0 - 0.02 * a, 1.0 + 0.10 * a))
+        }
+        4 => {
+            let b = breath(t)
+            for i in 0..5u64 {
+                let y = height(LUNG, m[i].at.x, m[i].at.y, t)
+                let f = m[i].round / DOMES[i].y * (1.0 + 0.10 * o.kick[i] * wob)
+                o.set(mut w, i, v3(m[i].at.x, y - 0.01, m[i].at.y), level, v3(f, 0.86 + 0.14 * b, f))
+            }
+            for e in o.parts[5].all { w.set_param(e, b) }
+            for i in 0..2u64 {
+                let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+                let f = 0.90 + 0.14 * b
+                o.set(mut w, 6 + i, v3(side * 2.02, 0.0, -3.4), level, v3(f, 0.94 + 0.08 * b, 0.96 + 0.05 * b))
+            }
+        }
+        5 => {
+            for i in 0..n { o.set(mut w, i, v3(m[i].at.x + 0.006 * o.kick[i] * wob, m[i].lo, m[i].at.y), level, one) }
+            o.set(mut w, 12, v3(0.0, 1.62, -6.0), math.Quat.from_rotation_z(0.22 * std.f32.sin(time * 2.3)).mul(math.Quat.from_rotation_x(0.12 * std.f32.sin(time * 1.7))), one)
+        }
+        6 => o.set(mut w, 0, v3(0.0, 1.38, HAMMER), math.Quat.from_rotation_z(std.f32.atan2(hammer(t), 1.18)), one)
+        7 => {
+            o.set(mut w, 0, v3(PUPIL.x, iris_top(t) - IRIS_THICK + height(EYE, PUPIL.x + IRIS, PUPIL.y, 0.0), PUPIL.y), level, one)
+            // The lid comes down as the iris closes.
+            o.set(mut w, 1, v3(PUPIL.x, 0.10, PUPIL.y), math.Quat.from_rotation_x(0.30 * iris(t) - 0.06), one)
+        }
+        8 => {
+            for i in 0..3u64 {
+                let on = lit(i, t)
+                let run = 0.35 * std.f32.sin(time * 31.0 + i.to_f32()) * on
+                for e in o.parts[i].all { w.set_param(e, -0.90 + 2.6 * on + run) }
+                let flash = std.f32.rem_euclid(time * 13.0, 3.0).to_u64() == i && (lit(0, t) > 0.5 || lit(1, t) > 0.5 || lit(2, t) > 0.5)
+                for e in o.parts[3 + i].all { w.set_shown(e, flash); w.set_param(e, 2.5) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The turn about +Y that points something made along +X from its hinge on `side` into the green, `a` down it.
+priv fn inward(side: f32, a: f32) -> f32 { if side < 0.0 { a } else { std.f32.PI - a } }
