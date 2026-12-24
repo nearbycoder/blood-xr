@@ -166,7 +166,7 @@ test('in a headset a swing putts, a hole in one is written down, and A goes on',
   await ask(page, 'round', { action: 'restart hole' });
   await until(page, 'after 0 strokes');
   await page.waitForTimeout(900);
-  await ask(page, 'putt', { speed: 2.5, left: 2 });
+  await ask(page, 'putt', { speed: 3.28, left: 0.5 });
   await until(page, '1 of 9 holes in 1 strokes', 30_000);
   await page.waitForTimeout(900);
   await shot(page, 'xr-ace');
@@ -231,7 +231,7 @@ test('on a page the mouse pulls back and lets go', { timeout: 60_000 }, async (t
   await page.keyboard.press('Escape');
   await ask(page, 'hole', { number: 1 });
   await page.waitForTimeout(700);
-  await ask(page, 'putt', { speed: 2.5, left: 2 });
+  await ask(page, 'putt', { speed: 3.28, left: 0.5 });
   await until(page, '1 of 9 holes in 1 strokes', 30_000);
   await page.waitForTimeout(600);
   await shot(page, 'ace');
