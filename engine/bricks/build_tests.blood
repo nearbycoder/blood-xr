@@ -1,0 +1,269 @@
+namespace bxr.bricks
+
+fn board() -> Build { Build.new(32, 20) }
+fn one(kind: u32, x: i32, y: i32, z: i32) -> Brick { Brick { kind, x, y, z } }
+
+/// A held brick right over where its corner should land, a little off and turned.
+fn try_fit(mut b: Build, kind: u32, x: f32, y: f32, z: f32, yaw: f32) -> Option<Fit> {
+    let q = Brick { kind }
+    let grip = q.middle()
+    let rot = math.Quat.from_rotation_y(yaw)
+    let want = math.Vec3.new(x * STUD, y * LAYER, z * STUD).add(grip)
+    let part = b.new_part(bxr.input.Pose { pos: want.sub(rot.mul_vec3(grip)), rot })
+    let _ = b.add(part, q)
+    let found = b.fit(part, 0, grip)
+    for k in 0..b.bricks.len() { if b.part[k] == part { b.remove(k.to_u32()) } }
+    b.drop_empty(part)
+    if found is .Some(f) { .Some(f.0) } else { .None }
+}
+
+fn need(f: Option<Fit>) -> Fit {
+    let .Some(it) = f else { assert false; return Fit { turn: 9, x: 0, y: 0, z: 0 } }
+    it
+}
+
+test "turning a brick by quarters keeps its cells together" {
+    for kind in 0..ALL_KINDS {
+        let q = Brick { kind, x: 3, y: 2, z: -5 }
+        for t in 0..4u32 {
+            let r = q.turned(t)
+            // The middle of the box goes where a turn about the corner of the grid puts it.
+            assert r.middle().distance(quarter(t).mul_vec3(q.middle())) < 1.0e-5
+            assert r.wide() * r.deep() == q.wide() * q.deep()
+        }
+        // The cells of a turned brick are the cells of the brick, each once.
+        for t in 0..4u32 {
+            let seen: u32 = 0
+            let r = Brick { kind, turn: t }
+            let s = spec(kind)
+            for x in 0..r.wide() { for z in 0..r.deep() {
+                let (ux, uz) = unturned(kind, t, x, z)
+                assert ux >= 0 && uz >= 0 && ux < s.w && uz < s.d
+                let bit = 1u32 << (ux + uz * s.w).to_u32()
+                assert (seen & bit) == 0
+                seen = seen | bit
+            } }
+        }
+    }
+}
+
+test "a mirrored brick mirrored again is itself, and its studs are mirrored" {
+    for kind in 0..KINDS { for t in 0..4u32 {
+        let q = Brick { kind, turn: t, x: 5, y: 1, z: 7 }
+        let m = q.mirrored(32)
+        assert m.mirrored(32) == q
+        for x in 0..q.wide() { for z in 0..q.deep() {
+            let (ax, az) = unturned(kind, q.turn, x, z)
+            let (bx, bz) = unturned(kind, m.turn, q.wide() - 1 - x, z)
+            assert has_stud(kind, ax, az) == has_stud(kind, bx, bz)
+            assert has_socket(kind, ax, az) == has_socket(kind, bx, bz)
+        } }
+    } }
+}
+
+test "studs hold only where there are studs and sockets" {
+    assert studs_between(one(BRICK_4X2, 0, 0, 0), one(BRICK_4X2, 2, 3, 1)) == 2
+    assert studs_between(one(BRICK_4X2, 0, 0, 0), one(BRICK_4X2, 4, 3, 0)) == 0
+    assert studs_between(one(BRICK_4X2, 0, 0, 0), one(BRICK_4X2, 0, 4, 0)) == 0
+    assert studs_between(one(TILE_2X1, 0, 0, 0), one(CUBE, 0, 1, 0)) == 0
+    // Only the back row of a slope has studs.
+    assert studs_between(one(SLOPE_2, 0, 0, 0), one(BRICK_2X2, 0, 3, 0)) == 2
+    assert studs_between(one(SLOPE_2, 0, 0, 0), one(BRICK_2X1, 0, 3, 1)) == 0
+    // An arch stands on its two feet.
+    assert studs_between(one(BRICK_4X1, 0, 0, 0), one(ARCH, 0, 3, 0)) == 2
+}
+
+test "a wheel sits on either end of an axle and nowhere else" {
+    let axle = one(AXLE, 4, 5, 4)
+    assert pinned(axle, one(WHEEL, 6, 3, 4))
+    assert pinned(axle, one(WHEEL, 3, 3, 4))
+    assert !pinned(axle, one(WHEEL, 7, 3, 4))
+    assert !pinned(axle, one(WHEEL, 6, 4, 4))
+    assert !pinned(axle, Brick.new(WHEEL, 0, 1, 6, 3, 4))
+    assert pinned(axle, one(BIG_WHEEL, 6, 0, 3))
+    assert !pinned(axle, one(AXLE, 6, 5, 4))
+}
+
+test "a brick held over the board snaps to the nearest studs, whichever way the hand is turned" (seed: u64) {
+    let b = board()
+    let off = ((seed % 7).to_f32() - 3.0) * 0.12
+    let yaw = ((seed % 5).to_f32() - 2.0) * 0.25
+    let f = need(try_fit(mut b, BRICK_4X2, 10.0 + off, 3.0, 6.0 - off, yaw))
+    assert f == Fit { turn: 0, x: 10, y: 0, z: 6 }
+    let part = b.count
+    assert part == 0
+}
+
+test "a quarter turn of the hand is a quarter turn of the brick" {
+    let b = board()
+    let f = need(try_fit(mut b, BRICK_4X2, 10.0, 1.0, 6.0, 1.4))
+    assert f.turn == 1
+    let g = need(try_fit(mut b, BRICK_4X2, 10.0, 1.0, 6.0, -1.7))
+    assert g.turn == 3
+}
+
+test "a brick goes on top of another and never into it" {
+    let b = board()
+    let _ = b.add(0, one(BRICK_4X2, 10, 0, 6))
+    // Held right inside the lower one, the only place left is on top or beside.
+    let f = need(try_fit(mut b, BRICK_4X2, 10.2, 2.0, 6.1, 0.0))
+    assert f.y == 3 && f.x == 10 && f.z == 6
+    let q = Brick { kind: BRICK_4X2 }.moved(f.x, f.y, f.z)
+    assert b.free_for(0, q)
+}
+
+test "too far away, or tipped over, nothing snaps" {
+    let b = board()
+    assert try_fit(mut b, CUBE, 10.0, 14.0, 6.0, 0.0) is .None
+    assert try_fit(mut b, CUBE, 40.0, 0.0, 6.0, 0.0) is .None
+    let q = Brick { kind: CUBE }
+    let part = b.new_part(bxr.input.Pose { pos: math.Vec3.new(0.2, 0.01, 0.2), rot: math.Quat.from_rotation_x(1.5) })
+    let _ = b.add(part, q)
+    assert b.fit(part, 0, q.middle()) is .None
+}
+
+test "a plank that nothing holds falls, and one held by an end stays" {
+    let b = board()
+    let _ = b.add(0, one(BRICK_2X2, 4, 0, 4))
+    let _ = b.add(0, one(BRICK_4X2, 4, 3, 4))
+    let _ = b.add(0, one(BRICK_4X2, 8, 3, 4))
+    assert b.loosen() == 1
+    assert b.parts[0].count == 2
+    // Something held from below, by what it hangs on.
+    let _ = b.add(0, one(CUBE, 7, 0, 4))
+    assert b.loosen() == 0
+}
+
+test "a tower stands, and falls when its foot is taken away" {
+    let b = board()
+    let foot = b.add(0, one(BRICK_2X2, 4, 0, 4))
+    for i in 1..5i32 { let _ = b.add(0, one(BRICK_2X2, 4, i * 3, 4)) }
+    assert b.loosen() == 0
+    let part = b.lift_one(foot)
+    assert part != 0 && b.parts[part.to_u64()].count == 1
+    assert b.loosen() == 1
+    let fell = b.fresh[0]
+    assert b.parts[fell.to_u64()].count == 4 && b.parts[0].count == 0
+    // It is still where it was.
+    let (lo, _) = b.span(fell)
+    assert lo == (0, 0, 0)
+    assert b.pose_of(fell).pos.distance(math.Vec3.new(4.0 * STUD, 3.0 * LAYER, 4.0 * STUD)) < 1.0e-5
+}
+
+test "an arch holds up what stands on it until one foot is left, and then still does" {
+    let b = board()
+    let left = b.add(0, one(CUBE, 4, 0, 4))
+    let _ = b.add(0, one(CUBE, 7, 0, 4))
+    let _ = b.add(0, one(ARCH, 4, 3, 4))
+    let _ = b.add(0, one(CUBE, 5, 9, 4))
+    assert b.loosen() == 0
+    b.remove(left)
+    assert b.loosen() == 0
+    // Its opening is free for something small.
+    assert b.free_for(0, one(CUBE, 5, 0, 4))
+    assert b.free_for(0, one(CUBE, 5, 3, 4))
+    assert !b.free_for(0, one(CUBE, 5, 6, 4))
+}
+
+test "a whole piece comes off the board and goes back on, turned" {
+    let b = board()
+    let a = b.add(0, one(BRICK_4X2, 4, 0, 4))
+    let c = b.add(0, one(BRICK_2X2, 4, 3, 4))
+    let alone = b.add(0, one(BRICK_2X2, 20, 0, 4))
+    let part = b.lift_whole(c)
+    assert b.parts[part.to_u64()].count == 2 && b.parts[0].count == 1
+    assert b.part[a.to_u64()] == part && b.part[alone.to_u64()] == 0
+    let grip = b.bricks[a.to_u64()].middle()
+    let rot = quarter(1)
+    let want = math.Vec3.new(0.4, 0.02, 0.3)
+    b.parts[part.to_u64()].pose = bxr.input.Pose { pos: want.sub(rot.mul_vec3(grip)), rot }
+    let near = b.fit(part, 0, grip)
+    let f = need(if near is .Some(n) { .Some(n.0) } else { .None })
+    assert f.turn == 1 && f.y == 0
+    b.join(part, 0, f)
+    assert b.parts[0].count == 3 && b.loosen() == 0
+    assert b.bricks[a.to_u64()].middle().distance(want) < 0.02
+    // Still tied to each other, and now to nothing else.
+    assert b.bonds.len() == 1
+}
+
+test "a hinge brings a flap, which carries bricks and swings them" {
+    let b = board()
+    let hinge = b.add(0, one(HINGE, 4, 0, 4))
+    let flap = b.flap_of(hinge)
+    assert flap != NONE && b.count == 2
+    let on = b.add(flap, one(BRICK_2X2, 0, 1, 0))
+    assert b.loosen() == 0
+    let flat = b.brick_pose(on).pos
+    b.parts[flap.to_u64()].angle = std.f32.HALF_PI
+    let up = b.brick_pose(on).pos
+    assert up.y > flat.y + 0.007 && up.z < flat.z - 0.02
+    assert b.carrier(flap) == 0
+    // Lying flat, the flap goes on from the hinge.
+    b.parts[flap.to_u64()].angle = 0.0
+    assert b.pose_of(flap).pos.distance(math.Vec3.new(4.0 * STUD, 0.0, 5.0 * STUD)) < 1.0e-5
+    // Take the hinge away, and what was on the flap is on its own.
+    b.remove(hinge)
+    assert b.count == 1 && b.alive(on)
+    assert b.parts[b.part[on.to_u64()].to_u64()].hinge == NONE
+}
+
+test "something put on a flap that isn't on it any more falls" {
+    let b = board()
+    let hinge = b.add(0, one(HINGE, 4, 0, 4))
+    let flap = b.flap_of(hinge)
+    let low = b.add(flap, one(BRICK_2X2, 0, 1, 0))
+    let _ = b.add(flap, one(BRICK_2X2, 0, 4, 0))
+    let taken = b.lift_one(low)
+    assert b.loosen() == 1
+    assert b.parts[flap.to_u64()].count == 1 && taken != flap
+}
+
+test "slots and parts are used again" {
+    let b = board()
+    b.reserve(64)
+    for _ in 0..50u64 {
+        let a = b.add(0, one(HINGE, 4, 0, 4))
+        let part = b.lift_one(a)
+        b.remove(a)
+        b.drop_empty(part)
+    }
+    assert b.count == 0 && b.bricks.len() <= 3 && b.parts.len() <= 4
+}
+
+test "every kind has a mesh that fits its box and faces outwards" {
+    for k in 0..ALL_KINDS {
+        for studs in 0..2u64 {
+            let m = made(k, studs == 1)
+            let b = m.bounds()
+            let h = Brick.new(k, 0, 0, 0, 0, 0).half()
+            let over: f32 = 0.0092
+            assert b.min.x > -h.x - over && b.max.x < h.x + over
+            assert b.min.y > -h.y - 0.0003 && b.max.y < h.y + STUD_HIGH + 0.0001
+            assert b.min.z > -h.z - over && b.max.z < h.z + over
+            assert m.volume() > 0.25 * 8.0 * h.x * h.y * h.z || spec(k).form == .Window || spec(k).form == .Horn || spec(k).form == .Wheel
+            assert m.volume() > 0.0
+            for i in 0..m.vertex_count() { let u = m.uv(i).x; assert u > 0.0 && u <= 1.001 }
+            // Every triangle winds the way its normals point.
+            let wrong: u64 = 0
+            for t in 0..m.triangle_count() {
+                let (a, c, d) = (m.indices[t * 3].to_u64(), m.indices[t * 3 + 1].to_u64(), m.indices[t * 3 + 2].to_u64())
+                let n = m.position(c).sub(m.position(a)).cross(m.position(d).sub(m.position(a)))
+                if n.dot(m.normal(a).add(m.normal(c)).add(m.normal(d))) < 0.0 && n.length() > 1.0e-9 { wrong += 1 }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "how many triangles a kind takes" {
+    let most: u64 = 0
+    for k in 0..ALL_KINDS {
+        let n = made(k, true).triangle_count()
+        most = std.num.max(most, n)
+    }
+    assert most < 1300
+    assert board_mesh(32, 20, 0.012).triangle_count() < 27000
+    // The one to stand on is dearer, but it is seen without the trays.
+    assert board_mesh(32, 20, 0.012, 20).triangle_count() < 66000
+}

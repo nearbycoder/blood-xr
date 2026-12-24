@@ -1,0 +1,349 @@
+/// The table with hands and a page as a headset or a browser would send them.
+namespace bxr.bricks
+
+struct Sim { w: bxr.World, t: Table, tracker: bxr.input.Tracker, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32>, news: News }
+
+fn start(mode: u32) -> Sim {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.mode = mode
+    f.dt = 1.0 / 90.0
+    // Leaning over the table and looking down at it.
+    f.head = bxr.input.Pose { pos: v3(0.0, 0.75, 0.62), rot: math.Quat.from_rotation_x(-0.95) }
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.IDENTITY }
+    f.views[0].proj.x_axis.x = 0.9
+    f.views[0].proj.y_axis.y = 1.6
+    let w = bxr.World.new()
+    let t = Table.new(mut w, Style {})
+    t.place(mut w, bxr.input.Pose.IDENTITY, 1.0, -0.8)
+    Sim {
+        w, t, f, tracker: bxr.input.Tracker.new(), news: News {}
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn tick(mut s: Sim) {
+    s.f.time += s.f.dt
+    s.w.begin()
+    s.tracker.update(s.f)
+    let n = s.t.step(mut s.w, s.tracker, s.f)
+    s.news.snapped += n.snapped
+    s.news.pulled += n.pulled
+    s.news.binned += n.binned
+    s.news.rewound = s.news.rewound || n.rewound
+    s.w.finish(s.f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+}
+
+fn run(mut s: Sim, seconds: f32) { for _ in 0..(seconds * 90.0).to_u64() { tick(mut s) } }
+
+/// Holds a controller so that its point is at `at`.
+fn tool_at(mut s: Sim, hand: u64, at: math.Vec3, one: bool, all: bool) {
+    let rot = math.Quat.from_rotation_x(-0.8)
+    let pose = bxr.input.Pose { pos: at.add(rot.mul_vec3(v3(0.0, 0.0, TIP_AHEAD))), rot }
+    s.f.hands[hand].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[hand].tracked = 3
+    s.f.hands[hand].linear_vel = pose.pos.sub(s.f.hands[hand].aim.pos).scale(1.0 / s.f.dt)
+    s.f.hands[hand].aim = pose
+    s.f.hands[hand].grip = pose
+    s.f.hands[hand].trigger = if one { 1.0 } else { 0.0 }
+    s.f.hands[hand].squeeze = if all { 1.0 } else { 0.0 }
+    s.f.hands[hand].buttons = (if one { bxr.abi.BTN_TRIGGER } else { 0u32 }) | (if all { bxr.abi.BTN_SQUEEZE } else { 0u32 })
+}
+
+fn slide(mut s: Sim, hand: u64, from: math.Vec3, to: math.Vec3, seconds: f32, one: bool, all: bool) {
+    let n = (seconds * 90.0).to_u64()
+    for i in 0..n { tool_at(mut s, hand, from.lerp(to, (i + 1).to_f32() / n.to_f32()), one, all); tick(mut s) }
+}
+
+/// Takes something at `from` and lets it go at `to`.
+fn move_it(mut s: Sim, hand: u64, from: math.Vec3, to: math.Vec3, all: bool) {
+    let over = from.add(v3(0.0, 0.08, 0.0))
+    slide(mut s, hand, over, from, 0.1, false, false)
+    slide(mut s, hand, from, from, 0.06, !all, all)
+    slide(mut s, hand, from, over, 0.1, !all, all)
+    slide(mut s, hand, over, to, 0.3, !all, all)
+    slide(mut s, hand, to, to, 0.1, !all, all)
+    slide(mut s, hand, to, to, 0.05, false, false)
+    slide(mut s, hand, to, to.add(v3(0.0, 0.12, 0.0)), 0.1, false, false)
+}
+
+fn tray_of(s: Sim, kind: u32) -> math.Vec3 { s.t.tray[kind.to_u64()].at.pos }
+
+/// The middle of a brick that would be at a place on the board.
+fn middle(s: Sim, q: Brick) -> math.Vec3 { s.t.b.parts[0].pose.pos.add(q.middle()) }
+
+fn cursor(mut s: Sim, at: math.Vec3, one: bool) {
+    let l = s.f.head.rot.conjugate().mul_vec3(at.sub(s.f.head.pos))
+    s.f.desktop.cursor = v2(l.x / -l.z * 0.9, l.y / -l.z * 1.6)
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = 3
+    s.f.hands[1].trigger = if one { 1.0 } else { 0.0 }
+    s.f.hands[1].buttons = if one { bxr.abi.BTN_TRIGGER } else { 0u32 }
+}
+
+test "a controller takes a brick from the tray, sees where it goes, and snaps it on" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.1)
+    let q = Brick.new(BRICK_4X2, 0, 0, 10, 0, 8)
+    let to = middle(s, q)
+    let from = tray_of(s, BRICK_4X2)
+    slide(mut s, 1, from.add(v3(0.0, 0.05, 0.0)), from, 0.1, false, false)
+    assert s.t.over[1].item == BRICK_4X2
+    slide(mut s, 1, from, from, 0.05, true, false)
+    assert s.t.hold[1].part != NONE
+    slide(mut s, 1, from, to.add(v3(0.003, 0.02, -0.004)), 0.3, true, false)
+    // The ghost is there before anything is let go.
+    assert s.t.hold[1].to.is_some() && s.t.ghost_count == 1
+    slide(mut s, 1, to.add(v3(0.003, 0.02, -0.004)), to.add(v3(0.003, 0.02, -0.004)), 0.1, false, false)
+    assert s.news.snapped == 1 && s.t.b.count == 1
+    let got = s.t.b.bricks[0]
+    assert got.kind == BRICK_4X2 && got.x == 10 && got.y == 0 && got.z == 8
+    assert s.t.seen[0].at.pos.distance(to) < 0.0005
+}
+
+test "one brick on another, the whole piece moved, one pulled off again, and all of it undone" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.05)
+    let low = middle(s, Brick.new(BRICK_2X2, 0, 0, 8, 0, 8))
+    let high = middle(s, Brick.new(BRICK_2X2, 0, 0, 8, 3, 8))
+    move_it(mut s, 1, tray_of(s, BRICK_2X2), low, false)
+    move_it(mut s, 1, tray_of(s, BRICK_2X2), high, false)
+    assert s.t.b.count == 2 && s.t.b.bonds.len() == 1
+    // Squeezing the lower one brings the upper one.
+    let far = middle(s, Brick.new(BRICK_2X2, 0, 0, 20, 0, 10))
+    move_it(mut s, 1, low, far, true)
+    assert s.t.b.count == 2 && s.t.standing() == 2
+    assert s.t.b.bricks[0].x == 20 && s.t.b.bricks[1].x == 20
+    // A pinch takes only the upper one, and puts it down beside.
+    let top = s.t.b.brick_pose(1).pos
+    move_it(mut s, 1, top, middle(s, Brick.new(BRICK_2X2, 0, 0, 4, 0, 4)), false)
+    assert s.t.b.bonds.len() == 0 && s.t.b.bricks[1].x == 4 && s.t.b.bricks[1].y == 0
+    assert s.t.undo()
+    run(mut s, 0.5)
+    assert s.t.b.bonds.len() == 1 && s.t.standing() == 2
+    for _ in 0..3u64 { assert s.t.undo() }
+    assert s.t.b.count == 0 && !s.t.can_undo()
+    assert s.t.redo() && s.t.redo() && s.t.redo() && s.t.redo()
+    assert s.t.b.count == 2 && s.t.b.bonds.len() == 0
+}
+
+test "what is let go in the air falls, comes to rest, and can be built on" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.05)
+    let air = v3(0.1, 0.25, 0.0)
+    move_it(mut s, 1, tray_of(s, PLATE_4X4), air, false)
+    assert s.t.b.count == 1 && s.t.standing() == 0
+    run(mut s, 2.5)
+    let part = s.t.b.part[0].to_u64()
+    let at = s.t.b.brick_pose(0)
+    assert part != 0 && !s.t.loose[part].moving
+    assert at.pos.y > 0.002 && at.pos.y < 0.006
+    move_it(mut s, 1, tray_of(s, CUBE), at.pos.add(v3(0.0, 0.016, 0.0)), false)
+    assert s.t.b.count == 2 && s.t.b.bonds.len() == 1
+}
+
+test "pulling out the bottom of a tower lets the rest fall" {
+    let s = start(bxr.abi.MODE_VR)
+    let _ = s.t.load("board 0,0,0,10,0,10 0,1,0,10,3,10 0,2,0,10,6,10 0,3,0,10,9,10")
+    run(mut s, 1.0)
+    assert s.t.standing() == 4
+    let low = s.t.b.brick_pose(0).pos
+    slide(mut s, 1, low, low, 0.05, false, false)
+    slide(mut s, 1, low, low, 0.05, true, false)
+    slide(mut s, 1, low, low.add(v3(0.2, 0.1, 0.0)), 0.2, true, false)
+    assert s.t.standing() == 0
+    run(mut s, 1.5)
+    // It fell as one, by the height of a brick at least.
+    assert s.t.b.brick_pose(3).pos.y < 0.075
+}
+
+test "adding with one hand to what the other holds" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.05)
+    let from = tray_of(s, PLATE_4X2)
+    let up = v3(-0.1, 0.2, 0.05)
+    slide(mut s, 0, from, from, 0.05, false, false)
+    slide(mut s, 0, from, from, 0.05, true, false)
+    slide(mut s, 0, from, up, 0.4, true, false)
+    let other = tray_of(s, BRICK_2X2)
+    slide(mut s, 1, other, other, 0.05, false, false)
+    slide(mut s, 1, other, other, 0.05, true, false)
+    slide(mut s, 1, other, up.add(v3(0.01, 0.022, 0.0)), 0.4, true, false)
+    assert s.t.hold[1].to.is_some()
+    slide(mut s, 1, up.add(v3(0.01, 0.022, 0.0)), up.add(v3(0.01, 0.022, 0.0)), 0.06, false, false)
+    assert s.t.b.count == 2 && s.t.b.bonds.len() == 1
+    assert s.t.b.parts[s.t.hold[0].part.to_u64()].count == 2
+}
+
+test "a page builds by clicking, twice over, and against the side of a brick" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.05)
+    // Press, drag and let go.
+    let from = tray_of(s, BRICK_2X2)
+    for i in 0..30u64 { cursor(mut s, from, i > 20); tick(mut s) }
+    assert s.t.hold[1].part != NONE
+    let q = Brick.new(BRICK_2X2, 0, 0, 14, 0, 8)
+    let spot = middle(s, q)
+    spot.y = 0.0
+    for i in 0..60u64 { cursor(mut s, from.lerp(spot, std.f32.min(i.to_f32() / 40.0, 1.0)), true); tick(mut s) }
+    cursor(mut s, spot, false)
+    run(mut s, 0.1)
+    assert s.t.b.count == 1 && s.t.b.bricks[0].x == 14 && s.t.b.bricks[0].z == 8
+    // Click, move, click.
+    s.t.colour = 5
+    for i in 0..12u64 { cursor(mut s, from, i > 4 && i < 9); tick(mut s) }
+    assert s.t.hold[1].part != NONE
+    let top = middle(s, q).add(v3(0.0, 0.0125, 0.0))
+    for i in 0..60u64 { cursor(mut s, from.lerp(top, std.f32.min(i.to_f32() / 40.0, 1.0)), false); tick(mut s) }
+    assert s.t.hold[1].part != NONE
+    cursor(mut s, top, true)
+    run(mut s, 0.05)
+    cursor(mut s, top, false)
+    run(mut s, 0.2)
+    assert s.t.hold[1].part == NONE
+    assert s.t.b.count == 2 && s.t.b.bricks[1].y == 3 && s.t.b.bricks[1].colour == 5
+}
+
+test "a mirror builds both halves, and takes both off" {
+    let s = start(bxr.abi.MODE_VR)
+    s.t.mirror = true
+    run(mut s, 0.05)
+    let q = Brick.new(SLOPE_2, 0, 0, 6, 0, 8)
+    move_it(mut s, 1, tray_of(s, SLOPE_2), middle(s, q), false)
+    run(mut s, 0.3)
+    assert s.t.b.count == 2 && s.t.standing() == 2
+    let other = s.t.b.bricks[1]
+    assert other.x == 32 - 6 - 2 && other.z == 8 && other.kind == SLOPE_2
+    move_it(mut s, 1, middle(s, q), tray_of(s, SLOPE_2).add(v3(0.0, 0.03, 0.0)), false)
+    run(mut s, 0.2)
+    assert s.t.b.count == 0
+}
+
+/// A wall and a tower.
+fn castle() -> str {
+    let text = "board"
+    for row in 0..8u64 { for k in 0..6u64 { text = "${text} 5,${row % 4},0,${k * 4 + 2 + row % 2 * 2},${row * 3},10" } }
+    text
+}
+
+test "a cannonball goes through a wall, and every brick flies back to its place" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let (made, _) = s.t.load(castle())
+    assert made == 48
+    run(mut s, 1.5)
+    assert s.t.standing() == 48
+    let before = s.t.text()
+    s.t.break_up()
+    let ball = s.t.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.022 }, density: 5000.0, pos: v3(0.0, 0.12, 0.35), linear: v3(0.0, 0.5, -5.0) })
+    for _ in 0..180u64 {
+        let (at, _) = s.t.p.pose(ball)
+        let _ = s.t.plough(at, 0.045, s.t.p.velocity(ball), s.f.dt, 0.6)
+        tick(mut s)
+    }
+    assert s.t.fallen() > 0.1
+    let (at, _) = s.t.p.pose(ball)
+    assert at.z < -0.1
+    s.t.p.remove(ball)
+    s.t.rewind()
+    run(mut s, 4.0)
+    assert s.news.rewound && s.t.stage == .Building
+    assert s.t.text() == before && s.t.standing() == 48
+    for i in 0..48u32 { assert s.t.seen[i.to_u64()].at.pos.distance(s.t.b.brick_pose(i).pos) < 0.001 }
+}
+
+test "a bang takes the corner off, what hung on it falls, and that can be undone" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let _ = s.t.load(castle())
+    run(mut s, 1.5)
+    let n = s.t.blast(mut s.w, s.t.out(v3(-0.28, 0.04, 0.0)), 0.06, 1.0)
+    assert n > 3
+    run(mut s, 1.0)
+    assert s.t.standing() < 48
+    assert s.t.undo()
+    run(mut s, 1.0)
+    assert s.t.standing() == 48
+    // A shot from the front takes a few out.
+    let hit = s.t.shoot(mut s.w, v3(0.0, 0.1, 0.6), v3(0.0, 0.0, -1.0), 1.0)
+    assert hit.is_some()
+    run(mut s, 0.5)
+    assert s.t.standing() < 48 && s.t.standing() > 30
+}
+
+test "a car stands on its wheels and rolls" {
+    let s = start(bxr.abi.MODE_FLAT)
+    // Two axles under a long plate, a wheel on each end, held up by nothing.
+    s.t.calm = true
+    let (made, left) = s.t.load("board 22,0,0,12,2,4 22,0,0,12,2,9 9,1,1,12,4,4 9,1,1,12,4,8 23,1,0,11,0,4 23,1,0,14,0,4 23,1,0,11,0,9 23,1,0,14,0,9 3,1,0,12,5,7")
+    assert made == 9 && left == 0
+    run(mut s, 1.0)
+    s.t.calm = false
+    assert s.t.b.loosen() == 1
+    s.t.changed = true
+    run(mut s, 0.5)
+    let part = s.t.b.part[0].to_u64()
+    assert part != 0 && s.t.loose[part].wheel_count == 4
+    let at = s.t.b.parts[part].pose.pos
+    assert at.y > -0.004 && at.y < 0.004
+    s.t.p.set_velocity(s.t.loose[part].body, v3(0.0, 0.0, 0.3), math.Vec3.ZERO)
+    run(mut s, 0.7)
+    // Without wheels it would stop within one centimetre.
+    assert s.t.b.parts[part].pose.pos.z - at.z > 0.04
+}
+
+test "no frame allocates once warm: hands moving over a full table, one of them holding a brick" {
+    let s = start(bxr.abi.MODE_VR)
+    s.t.warm(mut s.w, 128)
+    let _ = s.t.load(castle())
+    run(mut s, 1.5)
+    let from = tray_of(s, BRICK_4X2)
+    slide(mut s, 1, from, from, 0.05, false, false)
+    slide(mut s, 1, from, from, 0.05, true, false)
+    let before: u64 = 0
+    for round in 0..3u64 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        for i in 0..270u64 {
+            let a = i.to_f32() / 270.0 * std.f32.TAU
+            tool_at(mut s, 0, v3(std.f32.sin(a) * 0.35, 0.05, std.f32.cos(a) * 0.3), false, false)
+            tool_at(mut s, 1, v3(std.f32.sin(a) * 0.3, 0.1 + 0.08 * std.f32.cos(a), 0.0), true, false)
+            tick(mut s)
+        }
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a smaller build, or none, takes the place of a larger one while a hand is over it" {
+    let s = start(bxr.abi.MODE_FLAT)
+    let _ = s.t.load(castle(), 0.0, 0.0)
+    run(mut s, 0.4)
+    let many = s.t.b.count
+    for text in ["board 0,0,0,31,0,19", "", "board 3,0,0,10,0,8 3,1,0,10,3,8"] {
+        cursor(mut s, v3(0.0, 0.03, 0.0), false)
+        tick(mut s)
+        let (made, _) = s.t.load(text, 0.2, 0.0)
+        assert made < many
+        run(mut s, 0.4)
+        assert s.t.standing() == made
+        assert s.t.aim_at(middle(s, Brick.new(BRICK_2X2, 0, 0, 10, 0, 8)).add(v3(0.0, 0.5, 0.0)), math.Vec3.NEG_Y, 2.0).is_some() == (made == 2)
+    }
+}
+
+test "what only calm held up falls when it ends, and a car can be set going" {
+    let s = start(bxr.abi.MODE_VR)
+    s.t.calm = true
+    for q in [Brick.new(AXLE, 0, 1, 11, 2, 9), Brick.new(AXLE, 0, 1, 18, 2, 9), Brick.new(PLATE_4X2, 0, 0, 10, 4, 9), Brick.new(PLATE_4X2, 0, 0, 14, 4, 9), Brick.new(PLATE_4X2, 0, 0, 18, 4, 9), Brick.new(BRICK_4X2, 0, 0, 12, 5, 9), Brick.new(BRICK_4X2, 0, 0, 16, 5, 9)] { assert s.t.put(q) }
+    for x in [11i32, 18] { for z in [8i32, 11] { assert s.t.put(Brick.new(WHEEL, 3, 1, x, 0, z)) } }
+    run(mut s, 0.4)
+    let slot: u32 = 0
+    assert s.t.b.carrier(s.t.b.part[0]) == 0
+    s.t.calm = false
+    assert s.t.push(slot, v3(-0.3, 0.0, 0.0))
+    let from = s.t.b.brick_pose(slot).pos
+    run(mut s, 0.6)
+    let to = s.t.b.brick_pose(slot).pos
+    assert from.x - to.x > 0.05
+    assert (from.y - to.y).abs() < 0.02
+}

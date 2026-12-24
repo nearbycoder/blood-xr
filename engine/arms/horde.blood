@@ -1,0 +1,708 @@
+/// The dead who come for the player: they climb out of the ground, walk round what is in their way, strike,
+/// lose limbs and fall. A `Horde` puts what can be shot into `Arms.bodies`, and takes the hits from it.
+namespace bxr.arms
+
+/// What happened to somebody in this frame.
+@derive(Copy, Eq)
+pub enum Event {
+    /// Out of the ground and on its way.
+    Rose
+    /// Hit, and still coming.
+    Hurt
+    /// An arm or a leg came off.
+    Lost
+    /// A lid, a bell or something else hard took it.
+    Blocked
+    /// The lid broke.
+    Broke
+    Killed
+    /// A lantern went up. Whoever stood near is reported on their own.
+    Burst
+    /// Raised its arms: a blow comes in `Traits.windup` seconds.
+    Threat
+    /// The blow landed on the player.
+    Struck
+}
+
+@derive(Copy)
+pub struct News {
+    pub what: Event
+    /// Its place in `Horde.dead`.
+    pub who: u64
+    pub kind: Kind
+    pub at: math.Vec3
+    /// The part, for hits and kills.
+    pub part: u32 = 0
+    /// The hand whose shot did it; 2 for an explosion.
+    pub hand: u64 = 2
+    pub gun: Gun = .Revolver
+    pub far: f32 = 0.0
+}
+
+/// Something upright that the dead walk round: a tomb, a tree, the player's own cover.
+@derive(Copy)
+pub struct Post { pub x: f32, pub z: f32, pub r: f32 }
+
+/// A limb or a hat that flies on its own.
+@derive(Copy)
+priv struct Piece {
+    live: bool = false
+    part: u64 = 0
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    spin: math.Vec3 = math.Vec3.ZERO
+    size: f32 = 1.0
+    tint: u32 = 0xffff_ffff
+    age: f32 = 0.0
+    /// Another piece that hangs on to it, such as a hand on a forearm, and where on it.
+    bleeds: f32 = 0.0
+}
+
+/// One part to draw.
+@derive(Copy)
+priv struct Put { pos: math.Vec3, rot: math.Quat, size: math.Vec3, tint: u32, param: f32 }
+
+const PIECES: u64 = 48
+
+pub struct Horde {
+    pub dead: Vec<Dead>
+    /// What happened in this frame, to give points for.
+    pub news: Vec<News> = []
+    pub posts: Vec<Post> = []
+    /// How fast they are, times the usual.
+    pub haste: f32 = 1.0
+    /// How near they come before they strike, in metres.
+    pub near: f32 = 1.05
+    /// Lets points leap out by itself, and counts them in `score`. A game with rules of its own turns it off.
+    pub scores: bool = true
+    pub score: u32 = 0
+    pub kills: u32 = 0
+    /// Nothing below the ground is drawn, for a room whose floor hides nothing.
+    pub room: bool = false
+    /// Where they are drawn as dark as this, 0 to 1.
+    pub shadows: f32 = 0.75
+    priv pieces: Vec<Piece>
+    priv next_piece: u64 = 0
+    priv puts: Vec<Vec<Put>>
+    priv batches: Vec<bxr.Batch>
+    priv rest: [math.Vec3; 15]
+    priv rng: bxr.anim.Rng = bxr.anim.Rng.new(17)
+    priv wait: f32 = 0.0
+    /// Who a plain `wave` still has to send.
+    priv owed: u32 = 0
+    priv owed_in: f32 = 0.0
+    priv frames: u32 = 0
+}
+
+/// Makes room for `most` of them at once, on their feet or lying down.
+pub fn Horde.new(mut w: bxr.World, most: u64 = 24) -> Horde {
+    let looks: Vec<bxr.MaterialId> = []
+    for k in 0..PARTS {
+        let from = same_look(k)
+        looks.push(if from < k { looks[from] } else { w.material(part_material(k)) })
+        if from == k { w.name_material(looks[k], "dead ${PART_NAMES[k]}") }
+    }
+    let puts: Vec<Vec<Put>> = []
+    let batches: Vec<bxr.Batch> = []
+    for k in 0..PARTS {
+        // Rare parts need only a few.
+        let count = if k == P_BELL || k == P_HEART { 2 } else if k == P_LID || k == P_LANTERN || k == P_FLAME { most / 2 + 2 } else { most * PART_EACH[k] + if k == P_STUMP { 0 } else { 16 } }
+        let b = w.spawn_batch(w.mesh(part_mesh(k)), looks[k], count)
+        w.show_first(b, 0)
+        for i in 0..count { if w.batch_entity(b, i) is .Some(e) { w.set_pickable(e, false) } }
+        batches.push(b)
+        puts.push(Vec.with_capacity<Put>(count))
+    }
+    let h = Horde { dead: Vec.filled(most, Dead {}), pieces: Vec.filled(PIECES, Piece {}), puts, batches, rest: at_rest() }
+    h.news.reserve(96)
+    h
+}
+
+/// How many are up, or on their way up.
+pub fn Horde.standing(h: Horde) -> u64 {
+    let n: u64 = 0
+    for i in 0..h.dead.len() { if h.dead[i].stands() { n += 1 } }
+    n
+}
+
+/// How many are drawn, with those that have fallen.
+pub fn Horde.shown(h: Horde) -> u64 {
+    let n: u64 = 0
+    for i in 0..h.dead.len() { if h.dead[i].state != .Gone { n += 1 } }
+    n
+}
+
+pub fn Horde.clear(mut h: Horde) {
+    for i in 0..h.dead.len() { h.dead[i].state = .Gone }
+    for i in 0..PIECES { h.pieces[i].live = false }
+    h.news.clear()
+    h.owed = 0
+}
+
+/// Sends somebody up out of the ground at a place. None if everybody is out already.
+pub fn Horde.raise(mut h: Horde, kind: Kind, at: math.Vec3, toward: math.Vec3) -> Option<u64> {
+    let slot: Option<u64> = .None
+    let oldest: f32 = 0.0
+    for i in 0..h.dead.len() {
+        let d = h.dead[i]
+        if d.state == .Gone { slot = .Some(i); break }
+        // Those that have fallen make room, the longest first.
+        if d.state == .Fallen && d.t > 0.8 && d.t > oldest {
+            oldest = d.t
+            slot = .Some(i)
+        }
+    }
+    let i = slot ?? return .None
+    let k = kind.traits()
+    let u = h.rng.unit()
+    let skins = [bxr.rgba(0.34, 0.40, 0.32, 1.0), bxr.rgba(0.42, 0.40, 0.33, 1.0), bxr.rgba(0.25, 0.34, 0.31, 1.0), bxr.rgba(0.48, 0.48, 0.42, 1.0)]
+    let cloths = [bxr.rgba(0.050, 0.050, 0.060, 1.0), bxr.rgba(0.105, 0.080, 0.058, 1.0), bxr.rgba(0.30, 0.30, 0.26, 1.0), bxr.rgba(0.075, 0.105, 0.095, 1.0), bxr.rgba(0.070, 0.034, 0.034, 1.0), bxr.rgba(0.085, 0.095, 0.125, 1.0)]
+    let hairs = [bxr.rgba(0.12, 0.10, 0.085, 1.0), bxr.rgba(0.34, 0.32, 0.28, 1.0), bxr.rgba(0.17, 0.075, 0.035, 1.0)]
+    let cloth = h.rng.below(6).to_u64()
+    let life = h.dead[i].life + 1
+    h.dead[i] = Dead {
+        kind, state: .Rising, pos: at, face: bxr.input.heading_of(toward.sub(at)), health: k.health, tall: k.tall * h.rng.range(0.94, 1.06), life
+        shield: k.shield, limbs: [0.9, 0.9, 1.7, 1.7], phase: h.rng.unit(), seed: u, wide: h.rng.range(0.9, 1.14)
+        skin: skins[h.rng.below(4).to_u64()], cloth: cloths[cloth], trousers: cloths[(cloth + 3) % 6], hair: hairs[h.rng.below(3).to_u64()]
+        top: if kind == .Runner || kind == .Crawler { 0 } else if u < 0.28 { 1 } else if u < 0.72 { 0 } else { 2 }
+        ribs: h.rng.unit() < 0.55, groan: h.rng.range(1.0, 4.0)
+    }
+    if kind == .Ringer { h.dead[i].top = 1; h.dead[i].ribs = true; h.dead[i].tall = k.tall; h.dead[i].wide = 1.12; h.dead[i].cloth = cloths[0]; h.dead[i].limbs = [99.0; 4] }
+    if kind == .Crawler {
+        h.dead[i].low = 1.0
+        h.dead[i].lost = (1u32 << AT_SHIN) | if u < 0.5 { 1u32 << (AT_SHIN + 1) } else { 0u32 }
+    }
+    .Some(i)
+}
+
+/// Sends `count` of them, one after the other, from round the player: the whole of a small game's wave.
+pub fn Horde.wave(mut h: Horde, count: u32) {
+    h.owed += count
+    h.owed_in = 0.4
+}
+
+/// Whether everybody of the waves so far has come and gone, so that the next can start.
+pub fn Horde.waved(h: Horde) -> bool { h.owed == 0 && h.standing() == 0 }
+
+priv fn Horde.tell(mut h: Horde, what: Event, who: u64, at: math.Vec3) {
+    let kind = h.dead[who].kind
+    h.news.push(News { what, who, kind, at })
+}
+
+/// Everybody's frame. Call it after `Arms.step` and before `Arms.draw`. `eye` is the player's head, and `dt`
+/// may be slowed.
+pub fn Horde.step(mut h: Horde, mut w: bxr.World, mut a: Arms, eye: math.Vec3, dt: f32) {
+    h.news.clear()
+    if h.owed > 0 { h.send(eye, dt) }
+    h.take_hits(mut w, mut a)
+    h.walk(mut w, mut a, eye, dt)
+    h.fly(mut a, dt)
+    a.bodies.clear()
+    for i in 0..h.dead.len() { if h.dead[i].stands() { h.dead[i].bodies(i.to_u32(), mut a.bodies) } }
+    if h.scores { h.count_points(mut w, mut a) }
+    h.draw(mut w, a.cover.land)
+}
+
+priv fn Horde.send(mut h: Horde, eye: math.Vec3, dt: f32) {
+    h.owed_in -= dt
+    if h.owed_in > 0.0 { return }
+    h.owed_in = h.rng.range(0.5, 1.3)
+    // From everywhere but close behind.
+    let turn = h.rng.range(0.0, std.f32.TAU)
+    let far = h.rng.range(7.0, 11.0)
+    let (s, c) = std.f32.sin_cos(turn)
+    let u = h.rng.unit()
+    let kind: Kind = if u < 0.50 { .Walker } else if u < 0.68 { .Limper } else if u < 0.84 { .Runner } else { .Crawler }
+    if h.raise(kind, v3(eye.x + s * far, 0.0, eye.z + c * far), eye) is .Some(_) { h.owed -= 1 }
+}
+
+/// Points for those who don't count for themselves.
+priv fn Horde.count_points(mut h: Horde, mut w: bxr.World, mut a: Arms) {
+    for i in 0..h.news.len() {
+        let n = h.news[i]
+        if n.what != .Killed { continue }
+        let points: u32 = if n.part == AT_HEAD { 250 } else { 100 }
+        h.score += points
+        a.points.count(mut w, n.at, if n.part == AT_HEAD { "Headshot " } else { "" }, points, if n.part == AT_HEAD { 1.5 } else { 1.0 }, if n.part == AT_HEAD { 0xff5a3c } else { 0xf3e2c0 })
+    }
+}
+
+// ── Hits ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn Horde.take_hits(mut h: Horde, mut w: bxr.World, mut a: Arms) {
+    let heard: u32 = 0
+    for n in 0..a.hits.len() {
+        let hit = a.hits[n]
+        if hit.id == NOBODY || hit.id.to_u64() >= h.dead.len() { continue }
+        let who = hit.id.to_u64()
+        // The first of a spread of shot may have killed it. The rest still push what falls.
+        if h.dead[who].state == .Fallen {
+            h.dead[who].shove(hit.at, hit.dir.scale(hit.shove * 1.3).add(v3(0.0, 0.3, 0.0)))
+            if n % 3 == 0 { a.fx.bleed(w, a.cover, hit.at, hit.dir, 0.6) }
+            continue
+        }
+        if !h.dead[who].stands() { continue }
+        h.strike(mut w, mut a, who, hit, heard < 2)
+        if !hit.hard { heard += 1 }
+    }
+}
+
+/// One pellet. `loud` if it may be heard: nine at once are one sound.
+priv fn Horde.strike(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, hit: Hit, loud: bool) {
+    let d = h.dead[who]
+    let news = News { what: .Hurt, who, kind: d.kind, at: hit.at, part: hit.part, hand: hit.hand, gun: hit.gun, far: hit.distance }
+    if hit.part == AT_LID {
+        d.shield -= hit.harm * if hit.gun == .Shotgun { 1.4 } else { 1.0 }
+        d.push = d.push.add(v3(hit.dir.x, 0.0, hit.dir.z).scale(hit.shove * 0.35))
+        a.fx.chips(hit.at, hit.normal, 4, 2.4, 0.026, v3(0.20, 0.12, 0.06))
+        if loud { a.say(mut w, S_CHIP, hit.at, 0.6, 0.6) }
+        h.dead[who] = d
+        if d.shield <= 0.0 {
+            h.throw_part(P_LID, d.lid(), d, hit.dir.scale(2.4).add(v3(0.0, 1.8, 0.0)), 0xffff_ffff, 0.0)
+            a.fx.chips(hit.at, hit.dir, 18, 3.6, 0.045, v3(0.20, 0.12, 0.06))
+            a.say(mut w, S_SKULL, hit.at, 1.0, 0.55)
+            h.dead[who].stun = 0.6
+            h.news.push(News { what: .Broke, ..news })
+        } else { h.news.push(News { what: .Blocked, ..news }) }
+        return
+    }
+    if hit.part == AT_BELL {
+        a.say(mut w, S_CHIP, hit.at, 0.5, 0.8)
+        w.sound(bxr.abi.SND_CHIME, hit.at, 0.35 * a.volume, a.rng.range(0.42, 0.5))
+        h.news.push(News { what: .Blocked, ..news })
+        return
+    }
+    if hit.part == AT_LANTERN {
+        h.burst(mut w, mut a, who, hit.at, news)
+        return
+    }
+    let head = hit.part == AT_HEAD
+    let boss = d.kind == .Ringer
+    let harm = hit.harm * if hit.part == AT_HEART { 2.2 } else if head { if boss { 1.0 } else { 3.0 } } else if hit.part >= AT_THIGH { 0.7 } else if hit.part >= AT_UPPER { 0.6 } else { 1.0 }
+    if boss && hit.part != AT_HEART { harm *= 0.35 }
+    d.health -= harm
+    let flat = v3(hit.dir.x, 0.0, hit.dir.z)
+    d.push = d.push.add(flat.scale(hit.shove * if boss { 0.12 } else { 0.55 }))
+    // It is thrown about the way it was hit: round the axis across the shot, more the higher it is.
+    let arm = hit.at.sub(d.joints[PELVIS])
+    let twist = arm.cross(hit.dir).scale(hit.shove * if boss { 2.0 } else { 7.5 })
+    d.bend.velocity = d.bend.velocity.add(twist)
+    if head { d.whip.velocity = d.whip.velocity.add(math.Vec3.Y.cross(hit.dir).scale(hit.shove * 13.0)) }
+    if hit.shove > 0.9 || head { d.stun = larger(d.stun, if boss { 0.0 } else { 0.32 }) }
+    d.pace *= if boss { 0.96 } else { 0.62 }
+    h.dead[who] = d
+    a.fx.bleed(w, a.cover, hit.at, hit.dir, if head { 1.5 } else { larger(0.55, hit.harm * 0.8) })
+    if loud {
+        a.say(mut w, S_FLESH, hit.at, 0.75)
+        w.sound(bxr.abi.SND_IMPACT, hit.at, 0.18 * a.volume, 0.8)
+    }
+
+    // What takes too much comes off, and that alone may be the end of it.
+    let limb: Option<u64> = if hit.part >= AT_THIGH && hit.part < AT_LID { .Some(2 + ((hit.part - AT_THIGH) % 2).to_u64()) } else if hit.part >= AT_UPPER && hit.part < AT_THIGH { .Some(((hit.part - AT_UPPER) % 2).to_u64()) } else { .None }
+    if limb is .Some(l) {
+        h.dead[who].limbs[l] -= hit.harm
+        if h.dead[who].limbs[l] <= 0.0 {
+            h.sever(who, hit.part, hit.dir.scale(hit.shove * 1.2))
+            if h.dead[who].health > 0.0 { h.news.push(News { what: .Lost, ..news }) }
+        }
+    }
+    if h.dead[who].health <= 0.0 {
+        h.kill(mut w, mut a, who, hit.at, hit.dir.scale(hit.shove), head && hit.harm > 0.0)
+        h.news.push(News { what: .Killed, ..news })
+        return
+    }
+    h.news.push(news)
+}
+
+/// Ends one of them. `way` is how it is pushed, in metres a second, and `head` takes that off.
+pub fn Horde.kill(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, at: math.Vec3, way: math.Vec3, head: bool) {
+    let d = h.dead[who]
+    if !d.stands() { return }
+    let (s, c) = std.f32.sin_cos(d.face)
+    let on = v3(-s, 0.0, -c).scale(d.kind.traits().speed * d.pace * h.haste * if d.state == .Coming { 1.0 } else { 0.0 })
+    h.kills += 1
+    if head && d.has(AT_HEAD) {
+        d.lost = d.lost | (1u32 << AT_HEAD)
+        let top = d.joints[HEAD]
+        a.fx.bleed(w, a.cover, top, way.normalize_or_zero(), 2.6)
+        a.fx.bleed(w, a.cover, top, math.Vec3.Y, 1.6)
+        a.fx.chips(top, way.normalize_or_zero().add(v3(0.0, 0.5, 0.0)), 7, 2.6, 0.030, v3(0.60, 0.50, 0.34))
+        a.say(mut w, S_SKULL, top, 1.0)
+        h.dead[who] = d
+        if d.top == 1 { h.throw_part(P_HAT, bxr.input.Pose { pos: top.add(v3(0.0, 0.08, 0.0)), rot: d.carriage().head }, d, way.scale(0.7).add(v3(0.0, 3.6, 0.0)), 0xffff_ffff, 0.0) }
+        h.throw_part(P_JAW, bxr.input.Pose { pos: top, rot: d.carriage().head }, d, way.scale(1.1).add(v3(0.6, 2.0, 0.0)), d.skin, 0.5)
+    }
+    // Carried things fall.
+    if d.kind == .Bearer && d.shield > 0.0 { h.throw_part(P_LID, d.lid(), d, on.add(v3(0.0, 0.4, 0.0)), 0xffff_ffff, 0.0) }
+    if d.kind == .Lantern && d.has(AT_LANTERN) { h.throw_part(P_LANTERN, bxr.input.Pose { pos: d.joints[WRIST], rot: d.carriage().hips }, d, on.add(v3(0.0, 0.8, 0.0)), 0xffff_ffff, 0.0) }
+    if d.kind == .Ringer { h.throw_part(P_BELL, d.bell(), d, on.add(v3(0.0, 1.6, 0.0)), 0xffff_ffff, 0.0) }
+    d.shield = 0.0
+    d.let_go(on)
+    d.shove(at, way.scale(2.1).add(v3(0.0, 0.8, 0.0)))
+    d.shove(d.joints[NECK], way.scale(0.9))
+    h.dead[who] = d
+    a.say(mut w, if d.kind == .Runner { S_SHRIEK } else { S_MOAN }, at, 0.35, 1.3)
+}
+
+/// The lantern goes up, and takes along whoever is near.
+priv fn Horde.burst(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, at: math.Vec3, news: News) {
+    h.dead[who].lost = h.dead[who].lost | (1u32 << AT_LANTERN)
+    a.explode(mut w, at, 2.6)
+    h.news.push(News { what: .Burst, at, ..news })
+    h.blast(mut w, mut a, at, 2.6, 4.0, news.hand)
+}
+
+/// Harm to everybody within `reach` metres, less with distance.
+pub fn Horde.blast(mut h: Horde, mut w: bxr.World, mut a: Arms, at: math.Vec3, reach: f32, harm: f32, hand: u64 = 2) {
+    for i in 0..h.dead.len() {
+        let d = h.dead[i]
+        if !d.stands() { continue }
+        let mid = d.joints[NECK].lerp(d.joints[PELVIS], 0.4)
+        let far = mid.distance(at)
+        if far > reach { continue }
+        let k = 1.0 - 0.6 * far / reach
+        let way = mid.sub(at).normalize_or_zero().add(v3(0.0, 0.55, 0.0)).scale(4.2 * k)
+        h.dead[i].health -= harm * k * if d.kind == .Ringer { 0.6 } else { 1.0 }
+        h.dead[i].shield -= harm * k
+        if h.dead[i].health > 0.0 {
+            h.dead[i].stun = 0.8
+            h.dead[i].push = h.dead[i].push.add(v3(way.x, 0.0, way.z))
+            continue
+        }
+        for part in [AT_FOREARM, AT_FOREARM + 1, AT_SHIN] { if h.rng.unit() < 0.45 * k { h.sever(i, part, way) } }
+        a.fx.bleed(w, a.cover, mid, way.normalize_or_zero(), 1.8)
+        h.kill(mut w, mut a, i, mid, way, false)
+        h.news.push(News { what: .Killed, who: i, kind: d.kind, at: mid, part: AT_CHEST, hand, far: 0.0 })
+    }
+}
+
+/// A limb's place, from one joint to another.
+priv fn Dead.bone(d: Dead, from: u64, to: u64, hint: math.Vec3) -> bxr.input.Pose {
+    bxr.input.Pose { pos: d.joints[from], rot: bxr.anim.look_rotation(d.joints[to].sub(d.joints[from]), hint) }
+}
+
+/// Takes off a limb at the joint above `part`.
+priv fn Horde.sever(mut h: Horde, who: u64, part: u32, way: math.Vec3) {
+    let d = h.dead[who]
+    if !d.has(part) || d.kind == .Ringer { return }
+    let i = ((part - AT_UPPER) % 2).to_u64()
+    let v = way.add(v3(0.0, 1.5, 0.0))
+    let c = d.carriage()
+    if part >= AT_THIGH {
+        if d.has(AT_SHIN + i.to_u32()) {
+            h.throw_part(P_SHIN, d.bone(KNEE + i, ANKLE + i, c.fwd), d, v, d.trousers, 0.8)
+            h.throw_part(P_BOOT, bxr.input.Pose { pos: d.joints[ANKLE + i], rot: d.boot(i) }, d, v.scale(1.2), 0xffff_ffff, 0.2)
+        }
+        d.lost = d.lost | (1u32 << (AT_SHIN + i.to_u32()))
+        if part < AT_SHIN {
+            h.throw_part(P_THIGH, d.bone(HIP + i, KNEE + i, c.fwd), d, v.scale(0.8), d.trousers, 0.8)
+            d.lost = d.lost | (1u32 << (AT_THIGH + i.to_u32()))
+        }
+    } else {
+        if d.has(AT_FOREARM + i.to_u32()) {
+            let pose = d.bone(ELBOW + i, WRIST + i, c.up)
+            h.throw_part(P_FOREARM, pose, d, v, d.skin, 0.8)
+            h.throw_part(if i == 0 { P_LEFT_HAND } else { P_HAND }, bxr.input.Pose { pos: d.joints[WRIST + i], rot: pose.rot }, d, v.scale(1.15), d.skin, 0.0)
+        }
+        d.lost = d.lost | (1u32 << (AT_FOREARM + i.to_u32()))
+        if part < AT_FOREARM {
+            h.throw_part(P_UPPER, d.bone(SHOULDER + i, ELBOW + i, c.up), d, v.scale(0.8), d.cloth, 0.8)
+            d.lost = d.lost | (1u32 << (AT_UPPER + i.to_u32()))
+        }
+        if d.kind == .Lantern && i == 0 && d.has(AT_LANTERN) {
+            d.lost = d.lost | (1u32 << AT_LANTERN)
+            h.throw_part(P_LANTERN, bxr.input.Pose { pos: d.joints[WRIST], rot: math.Quat.IDENTITY }, d, v.scale(0.4), 0xffff_ffff, 0.0)
+        }
+    }
+    h.dead[who] = d
+}
+
+priv fn Horde.throw_part(mut h: Horde, part: u64, pose: bxr.input.Pose, d: Dead, vel: math.Vec3, tint: u32, bleeds: f32) {
+    let i = h.next_piece
+    h.next_piece = (i + 1) % PIECES
+    h.pieces[i] = Piece { live: true, part, pos: pose.pos, rot: pose.rot, vel: vel.add(h.rng.in_sphere().scale(0.5)), spin: h.rng.in_sphere().scale(11.0), size: d.tall, tint, bleeds }
+}
+
+/// Moves what came off.
+priv fn Horde.fly(mut h: Horde, mut a: Arms, dt: f32) {
+    for i in 0..PIECES {
+        let p = h.pieces[i]
+        if !p.live { continue }
+        p.age += dt
+        if p.age > 7.0 { h.pieces[i].live = false; continue }
+        p.vel = v3(p.vel.x, p.vel.y - 9.8 * dt, p.vel.z)
+        p.pos = p.pos.add(p.vel.scale(dt))
+        let turn = p.spin.length() * dt
+        if turn > 0.0001 { p.rot = math.Quat.from_axis_angle(p.spin.scale(dt / turn), turn).mul(p.rot).normalize_or_identity() }
+        let floor = a.cover.land.at(p.pos.x, p.pos.z) + 0.05 * p.size - larger(p.age - 5.0, 0.0) * 0.14
+        if p.pos.y < floor {
+            p.pos = v3(p.pos.x, floor, p.pos.z)
+            p.vel = v3(p.vel.x * 0.5, if p.vel.y < -1.0 { p.vel.y * -0.3 } else { 0.0 }, p.vel.z * 0.5)
+            p.spin = p.spin.scale(0.45)
+        }
+        h.pieces[i] = p
+    }
+}
+
+// ── Coming on ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn Horde.walk(mut h: Horde, mut w: bxr.World, mut a: Arms, eye: math.Vec3, dt: f32) {
+    h.wait -= dt
+    for i in 0..h.dead.len() {
+        if h.dead[i].state == .Gone { continue }
+        let d = h.dead[i]
+        d.t += dt
+        if d.state == .Fallen {
+            let before = d.joints[PELVIS].y
+            d.fall(a.cover.land, h.rest, dt)
+            if d.t < 1.5 && d.t - dt < 0.45 && d.t >= 0.45 && before < 99.0 { a.say(mut w, S_FALL, d.joints[PELVIS], 0.6) }
+            if d.t > 4.6 { d.sunk += dt * 0.22 }
+            if d.t > 6.8 { d.state = .Gone }
+            h.dead[i] = d
+            continue
+        }
+        let _ = d.bend.step(math.Vec3.ZERO, dt)
+        let _ = d.whip.step(math.Vec3.ZERO, dt)
+        d.stun = larger(d.stun - dt, 0.0)
+        d.groan -= dt
+        if d.groan < 0.0 {
+            d.groan = h.rng.range(2.5, 6.5)
+            if h.wait <= 0.0 {
+                h.wait = 0.45
+                a.say(mut w, if d.kind == .Runner { S_SHRIEK } else if h.rng.unit() < 0.5 { S_GROWL } else { S_MOAN }, d.joints[HEAD], 0.55, if d.kind == .Ringer { 0.6 } else { h.rng.range(0.85, 1.2) })
+            }
+        }
+        // One leg is not enough to stand on.
+        let legs = d.has(AT_SHIN) && d.has(AT_SHIN + 1)
+        if !legs || d.kind == .Crawler { d.low = smaller(d.low + dt * 2.6, 1.0) }
+        let k = d.kind.traits()
+        let to = v3(eye.x - d.pos.x, 0.0, eye.z - d.pos.z)
+        let far = to.length()
+        match d.state {
+            .Rising => {
+                if d.t - dt <= 0.0 {
+                    a.fx.chips(d.pos.add(v3(0.0, 0.05, 0.0)), math.Vec3.Y, 12, 2.6, 0.040, v3(0.060, 0.045, 0.032))
+                    a.say(mut w, S_EARTH, d.pos, 0.9)
+                }
+                if d.t < RISE * 0.8 && h.rng.unit() < dt * 14.0 { a.fx.chips(d.pos.add(v3(h.rng.range(-0.3, 0.3), 0.04, h.rng.range(-0.3, 0.3))), math.Vec3.Y, 2, 1.5, 0.032, v3(0.060, 0.045, 0.032)) }
+                if d.t >= RISE {
+                    d.state = .Coming
+                    d.t = 0.0
+                    d.pace = 0.2
+                    h.tell(.Rose, i, d.pos)
+                }
+            }
+            .Coming => {
+                let way = h.steer(i, d, to, far)
+                let want = bxr.input.heading_of(way)
+                let turn = bxr.input.wrap_angle(want - d.face)
+                d.face += turn * (1.0 - std.f32.exp(-dt * if d.kind == .Runner { 7.0 } else { 3.2 }))
+                let goal = if d.stun > 0.0 { 0.0 } else { 1.0 }
+                d.pace = bxr.anim.damp(d.pace, goal, if goal > d.pace { 2.6 } else { 7.0 }, dt)
+                let (s, c) = std.f32.sin_cos(d.face)
+                // It slows down only when it is about to strike, and turns on the spot before it goes.
+                let ahead = larger(1.0 - turn.abs() * 0.7, 0.15)
+                let speed = k.speed * h.haste * d.pace * ahead * (if d.low > 0.5 && d.kind != .Crawler { 0.8 / larger(k.speed, 0.8) } else { 1.0 })
+                d.pos = d.pos.add(v3(-s, 0.0, -c).scale(speed * dt))
+                d.phase += speed * dt / (k.stride * d.tall)
+                if far < h.near + if d.kind == .Ringer { 0.9 } else { 0.0 } {
+                    d.state = .Striking
+                    d.t = 0.0
+                    d.struck = false
+                    h.tell(.Threat, i, d.joints[HEAD])
+                    a.say(mut w, S_GROWL, d.joints[HEAD], 1.0, if d.kind == .Ringer { 0.55 } else { 1.05 })
+                }
+            }
+            .Striking => {
+                d.pace = bxr.anim.damp(d.pace, 0.0, 6.0, dt)
+                let turn = bxr.input.wrap_angle(bxr.input.heading_of(to) - d.face)
+                d.face += turn * (1.0 - std.f32.exp(-dt * 6.0))
+                // A hit puts the blow off.
+                if d.stun > 0.0 && !d.struck { d.t = larger(d.t - dt * 2.0, 0.0) }
+                if !d.struck && d.t >= k.windup {
+                    d.struck = true
+                    if far < h.near + 0.9 { h.tell(.Struck, i, d.joints[HEAD]) }
+                }
+                if d.t > k.windup * 2.4 {
+                    d.state = .Coming
+                    d.t = 0.0
+                    if far < h.near { d.pos = d.pos.sub(to.normalize_or_zero().scale(0.02)) }
+                }
+            }
+            _ => {}
+        }
+        d.pos = d.pos.add(d.push.scale(dt))
+        d.push = d.push.scale(std.f32.exp(-dt * 5.5))
+        d.pos = v3(d.pos.x, a.cover.land.at(d.pos.x, d.pos.z), d.pos.z)
+        d.step = larger(dt, 0.001)
+        d.pose(a.cover.land, eye)
+        h.dead[i] = d
+    }
+}
+
+/// The way to go: to the player, round what stands in between, and not into each other.
+priv fn Horde.steer(h: Horde, i: u64, d: Dead, to: math.Vec3, far: f32) -> math.Vec3 {
+    let way = to.scale(1.0 / larger(far, 0.01))
+    let push = math.Vec3.ZERO
+    for p in h.posts {
+        let x = p.x - d.pos.x
+        let z = p.z - d.pos.z
+        let along = x * way.x + z * way.z
+        let r = p.r + 0.34
+        if along < -r || along > r + 1.8 || along > far { continue }
+        // Passes on the side it is already on.
+        let side = x * -way.z + z * way.x
+        let clear = r - side.abs()
+        if clear <= 0.0 { continue }
+        let s = if side > 0.0 { -1.0f32 } else { 1.0 }
+        push = push.add(v3(-way.z * s, 0.0, way.x * s).scale(clear / r * 2.4))
+        let near = std.f32.hypot(x, z)
+        if near < r { push = push.add(v3(-x, 0.0, -z).scale(1.6 * (r - near) / (r * larger(near, 0.05)))) }
+    }
+    for k in 0..h.dead.len() {
+        if k == i || !h.dead[k].stands() { continue }
+        let x = d.pos.x - h.dead[k].pos.x
+        let z = d.pos.z - h.dead[k].pos.z
+        let near = x * x + z * z
+        let room = 0.85 * (0.5 + 0.5 * h.dead[k].tall)
+        if near < room * room && near > 0.0001 {
+            let n = std.f32.sqrt(near)
+            push = push.add(v3(x, 0.0, z).scale((room - n) / (n * room) * 1.5))
+        }
+    }
+    let sum = way.add(push)
+    if sum.length_sq() < 0.02 { way } else { sum.normalize_or_zero() }
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn Horde.put(mut h: Horde, part: u64, pos: math.Vec3, rot: math.Quat, size: math.Vec3, tint: u32, param: f32 = 0.0) {
+    if h.puts[part].len() < h.batches[part].len() { h.puts[part].push(Put { pos, rot, size, tint, param }) }
+}
+
+priv fn Horde.draw(mut h: Horde, mut w: bxr.World, land: Land) {
+    for k in 0..PARTS { h.puts[k].clear() }
+    for i in 0..h.dead.len() { if h.dead[i].state != .Gone { h.draw_one(h.dead[i], land) } }
+    for i in 0..PIECES {
+        let p = h.pieces[i]
+        if p.live { h.put(p.part, p.pos, p.rot, math.Vec3.splat(p.size), p.tint) }
+    }
+    // The first frame shows as much as there will ever be, too small to see, so that nothing grows later.
+    let whole = h.frames == 0
+    if h.frames < 2 { h.frames += 1 }
+    for k in 0..PARTS {
+        let b = h.batches[k]
+        let all: [Put] = h.puts[k]
+        w.edit_batch(b) { mut pos, mut rot, mut size =>
+            if whole { for i in 0..pos.len() { size[i] = math.Vec3.splat(0.00001) } }
+            for i in 0..all.len() {
+                pos[i] = all[i].pos
+                rot[i] = all[i].rot
+                size[i] = all[i].size
+            }
+        }
+        let tints = w.colors(b)
+        for i in 0..all.len() { tints[i] = all[i].tint }
+        if k == P_EYES || k == P_HEART || k == P_FLAME {
+            let shines = w.params(b)
+            for i in 0..all.len() { shines[i] = all[i].param }
+        }
+        w.show_first(b, if whole { b.len() } else { all.len() })
+    }
+}
+
+priv fn Horde.draw_one(mut h: Horde, d: Dead, land: Land) {
+    let s = d.tall
+    let c = d.carriage()
+    let j = d.joints
+    if d.sunk > 0.0 { for i in 0..JOINTS { j[i] = v3(j[i].x, j[i].y - d.sunk, j[i].z) } }
+    let white: u32 = 0xffff_ffff
+    let usual = math.Vec3.splat(s)
+    let broad = v3(s * d.wide, s, s * d.wide)
+    // Below the floor of a real room nothing may show.
+    let least = if h.room { land.at(d.pos.x, d.pos.z) - 0.02 } else { -1.0e9 }
+    let red = bxr.rgba(1.0, 1.0, 1.0, 1.0)
+
+    if d.has(AT_HEAD) {
+        if j[HEAD].y > least {
+            let up = c.head
+            h.put(P_HEAD, j[HEAD], up, usual, d.skin)
+            h.put(P_TEETH, j[HEAD], up, usual, white)
+            let hinge = v3(0.0, -0.036, 0.008)
+            let open = math.Quat.from_rotation_x(-(0.10 + d.jaw * 0.62))
+            let under = up.mul(open)
+            let at = j[HEAD].add(up.mul_vec3(hinge.sub(open.mul_vec3(hinge)).scale(s)))
+            h.put(P_JAW, at, under, usual, d.skin)
+            // The lower row is the upper one turned over, and goes with the jaw.
+            h.put(P_TEETH, at.add(under.mul_vec3(v3(0.0, -0.158 * s, 0.0))), under.mul(math.Quat.from_rotation_z(std.f32.PI)), usual.scale(0.97), white)
+            if d.state != .Fallen || d.t < 0.35 { h.put(P_EYES, j[HEAD], up, usual, white, if d.state == .Striking { 0.9 } else { 0.0 }) }
+            if d.top == 0 { h.put(P_HAIR, j[HEAD], up, usual, d.hair) }
+            if d.top == 1 { h.put(P_HAT, j[HEAD].add(up.mul_vec3(v3(0.004, 0.066, 0.010).scale(s))), up.mul(math.Quat.from_rotation_x(0.14)), usual, white) }
+        }
+    } else { h.put(P_STUMP, j[NECK].add(c.up.scale(0.025 * s)), bxr.anim.look_rotation(c.up, c.fwd), usual, red) }
+
+    if j[NECK].y - 0.2 > least {
+        h.put(P_CHEST, j[NECK], c.chest, broad, d.cloth)
+        if d.ribs { h.put(P_RIBS, j[NECK], c.chest, broad, white) }
+    }
+    if j[PELVIS].y > least { h.put(P_HIPS, j[PELVIS], c.hips, broad, d.trousers) }
+
+    for i in 0..2u64 {
+        let n = i.to_u32()
+        // Arms: the hint for their front is halfway between ahead and up, which is never along the arm.
+        let hint = c.up.scale(0.62).add(c.fwd.scale(0.38))
+        if d.has(AT_UPPER + n) {
+            let a = j[SHOULDER + i]
+            let b = j[ELBOW + i]
+            if a.y > least { h.put(P_UPPER, a, bxr.anim.look_rotation(b.sub(a), hint), broad, d.cloth) }
+            if d.has(AT_FOREARM + n) {
+                let e = j[WRIST + i]
+                let turn = bxr.anim.look_rotation(e.sub(b), hint)
+                if e.y > least {
+                    h.put(P_FOREARM, b, turn, usual, d.skin)
+                    h.put(if i == 0 { P_LEFT_HAND } else { P_HAND }, e, turn, usual, d.skin)
+                }
+            } else { h.put(P_STUMP, b, bxr.anim.look_rotation(b.sub(a), hint), usual.scale(0.92), red) }
+        } else { h.put(P_STUMP, j[SHOULDER + i], bxr.anim.look_rotation(c.right.scale(bxr.input.side(i)), c.up), usual.scale(1.1), red) }
+        if d.has(AT_THIGH + n) {
+            let a = j[HIP + i]
+            let b = j[KNEE + i]
+            if b.y > least { h.put(P_THIGH, a, bxr.anim.look_rotation(b.sub(a), c.fwd), broad, d.trousers) }
+            if d.has(AT_SHIN + n) {
+                let e = j[ANKLE + i]
+                if e.y > least {
+                    h.put(P_SHIN, b, bxr.anim.look_rotation(e.sub(b), c.fwd), broad, d.trousers)
+                    h.put(P_BOOT, e, d.boot(i), usual, white)
+                }
+            } else { h.put(P_STUMP, b, bxr.anim.look_rotation(b.sub(a), c.fwd), usual.scale(1.15), red) }
+        } else { h.put(P_STUMP, j[HIP + i], bxr.anim.look_rotation(c.up.neg(), c.fwd), usual.scale(1.5), red) }
+    }
+
+    // Its shade on the ground, darker and smaller the nearer the body is to it.
+    let mid = if d.state == .Fallen || d.low > 0.5 { j[PELVIS].lerp(j[NECK], 0.5) } else { d.pos }
+    let long = if d.state == .Fallen || d.low > 0.5 { 0.85f32 } else { 0.52 }
+    let dark = h.shadows * if d.state == .Rising { unit(d.t / RISE) } else { unit(1.0 - d.sunk * 2.0) }
+    let ground = land.at(mid.x, mid.z)
+    h.put(P_SHADOW, v3(mid.x, ground + 0.012, mid.z), math.Quat.from_rotation_arc(math.Vec3.Y, land.normal(mid.x, mid.z)), v3(long * s, 1.0, long * s), bxr.rgba(0.0, 0.0, 0.0, dark))
+
+    if d.kind == .Bearer && d.shield > 0.0 && j[PELVIS].y > least {
+        let l = d.lid()
+        h.put(P_LID, l.pos, l.rot, usual, white)
+    }
+    if d.kind == .Lantern && d.has(AT_LANTERN) && d.has(AT_FOREARM) && d.state != .Fallen && j[WRIST].y > least {
+        let sway = c.hips.mul(math.Quat.from_rotation_z(0.16 * std.f32.sin(d.phase * std.f32.TAU)))
+        h.put(P_LANTERN, j[WRIST], sway, usual, white)
+        h.put(P_FLAME, j[WRIST], sway, usual, white, 0.4 + 0.25 * std.f32.sin(d.t * 17.0 + d.seed * 9.0))
+    }
+    if d.kind == .Ringer {
+        if d.state != .Fallen && d.has(AT_BELL) {
+            let b = d.bell()
+            h.put(P_BELL, b.pos, b.rot, usual, white)
+        }
+        if d.state != .Fallen {
+            let beat = std.f32.sin(d.t * 7.0)
+            h.put(P_HEART, d.heart(), c.chest, usual.scale(if d.open { 1.25 + 0.14 * beat } else { 0.9 }), white, if d.open { 1.4 + 0.9 * beat } else { -0.6 })
+        }
+    }
+}
