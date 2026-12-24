@@ -1,0 +1,458 @@
+/// The hill: where everything stands, and its shapes. Numbers here are metres, the player stands at the
+/// origin and looks along -Z, at the chapel and the moon behind it.
+namespace graveshift
+
+@inline(always)
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+@inline(always)
+fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+@inline(always)
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The way moonlight goes: from ahead, a little higher than the moon is seen, or the graves would be all
+/// shadow.
+const MOONLIGHT: math.Vec3 = math.Vec3 { x: -0.17, y: -0.50, z: 0.85 }
+/// The chest tomb the player stands behind.
+pub const TOMB: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -0.92 }
+pub const TOMB_TOP: f32 = 0.80
+const CHAPEL: math.Vec3 = math.Vec3 { x: -8.0, y: 0.0, z: -33.0 }
+
+/// How high the ground is.
+pub fn hill(x: f32, z: f32) -> f32 {
+    let r = std.f32.hypot(x, z)
+    let falls = -2.6 * ramp(5.0, 30.0, r) - 5.0 * ramp(34.0, 90.0, r)
+    let lumps = bxr.geo.fbm2(41, x * 0.13, z * 0.13, 3) * 0.55 * ramp(3.0, 12.0, r)
+    let knoll = 2.7 * (1.0 - ramp(7.0, 19.0, std.f32.hypot(x - CHAPEL.x, z - CHAPEL.z - 3.0)))
+    falls + lumps + knoll
+}
+
+/// A grave: where its stone stands, which way it faces and what it is.
+@derive(Copy)
+pub struct Grave { pub x: f32, pub z: f32, pub turn: f32, pub shape: u32, pub size: f32, pub lean: f32 }
+
+pub const GRAVES: u64 = 58
+
+/// Rows that have sunk and shifted. The first 18 are near enough for somebody to climb out of in a fight.
+pub fn graves() -> Vec<Grave> {
+    let out: Vec<Grave> = Vec.with_capacity<Grave>(GRAVES)
+    let r = bxr.anim.Rng.new(77)
+    for ring in 0..5u64 {
+        let far = 6.6 + ring.to_f32() * 3.9
+        let n = 7 + ring * 3
+        for i in 0..n {
+            if out.len() >= GRAVES { break }
+            let spread = 1.42 + ring.to_f32() * 0.10
+            let a = ((i.to_f32() + 0.5) / n.to_f32() * 2.0 - 1.0) * spread + r.range(-0.07, 0.07)
+            let d = far + r.range(-0.9, 0.9)
+            let x = std.f32.sin(a) * d
+            let z = -std.f32.cos(a) * d
+            // Not inside the chapel, the vault or the big tree.
+            if std.f32.hypot(x - CHAPEL.x, z - CHAPEL.z) < 9.0 || std.f32.hypot(x - 11.5, z + 14.5) < 4.2 || std.f32.hypot(x + 8.2, z + 9.6) < 1.7 { continue }
+            out.push(Grave { x, z, turn: -a * 0.55 + r.range(-0.22, 0.22), shape: r.below(7), size: r.range(0.88, 1.2), lean: r.range(-0.11, 0.11) })
+        }
+    }
+    out
+}
+
+// ── Making things ──────────────────────────────────────────────────────────────────────────────
+
+fn put(at: math.Vec3, rot: math.Quat) -> math.Transform { math.Transform.from_rotation_translation(rot, at) }
+
+/// Adds a mesh whose first texture coordinate becomes the light that reaches it: less near the ground.
+/// `axis` is the way its grain runs.
+fn add(mut m: bxr.geo.Mesh, move part: bxr.geo.Mesh, at: math.Vec3, rot: math.Quat, axis: f32 = 0.0, light: f32 = 1.0) {
+    let first = m.vertex_count()
+    m.append(part, put(at, rot))
+    for i in first..m.vertex_count() {
+        let p = m.position(i)
+        let low = 0.42 + 0.58 * ramp(0.0, 0.42, p.y - hill(p.x, p.z))
+        m.set_uv(i, v2(low * light, axis))
+    }
+}
+
+/// A slab cut out along a line, standing on the ground and facing +Z, with a frame round its face.
+fn slab(outline: [math.Vec2], thick: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    m.append(bxr.geo.extrude(outline, thick))
+    // The face stands out again inside a border.
+    let lo = v2(99.0, 99.0)
+    let hi = v2(-99.0, -99.0)
+    for p in outline {
+        lo = v2(smaller(lo.x, p.x), smaller(lo.y, p.y))
+        hi = v2(larger(hi.x, p.x), larger(hi.y, p.y))
+    }
+    let mid = v2((lo.x + hi.x) * 0.5, lo.y + (hi.y - lo.y) * 0.54)
+    let inner: Vec<math.Vec2> = []
+    for p in outline { inner.push(v2(mid.x + (p.x - mid.x) * 0.80, mid.y + (p.y - mid.y) * 0.80)) }
+    m.append(bxr.geo.extrude(inner, thick * 0.4), put(v3(0.0, 0.0, thick * 0.42), math.Quat.IDENTITY))
+    m
+}
+
+/// A line of a stone with a round, a pointed or a shouldered head.
+fn head_of(kind: u32, w: f32, h: f32) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = [v2(-w, -0.3), v2(w, -0.3)]
+    match kind {
+        0 => { for i in 0..9u64 { let (s, c) = std.f32.sin_cos(i.to_f32() / 8.0 * std.f32.PI); out.push(v2(c * w, h - w + s * w)) } }
+        1 => {
+            // Two arcs that meet in a point.
+            for i in 0..5u64 { let t = i.to_f32() / 4.0; out.push(v2(w * (1.0 - t * t), h - w * 1.5 + w * 1.5 * std.f32.sin(t * std.f32.HALF_PI))) }
+            for i in 0..4u64 { let t = 1.0 - (i.to_f32() + 1.0) / 4.0; out.push(v2(-w * (1.0 - t * t), h - w * 1.5 + w * 1.5 * std.f32.sin(t * std.f32.HALF_PI))) }
+        }
+        _ => {
+            out.push(v2(w, h - w * 0.62))
+            out.push(v2(w * 0.72, h - w * 0.62))
+            for i in 0..7u64 { let (s, c) = std.f32.sin_cos(i.to_f32() / 6.0 * std.f32.PI); out.push(v2(c * w * 0.62, h - w * 0.62 + s * w * 0.62)) }
+            out.push(v2(-w * 0.72, h - w * 0.62))
+            out.push(v2(-w, h - w * 0.62))
+        }
+    }
+    out
+}
+
+/// One gravestone. Two meshes, because there are two kinds of stone.
+fn stone(mut pale: bxr.geo.Mesh, mut dark: bxr.geo.Mesh, g: Grave) {
+    let at = v3(g.x, hill(g.x, g.z), g.z)
+    let rot = math.Quat.from_rotation_y(g.turn).mul(math.Quat.from_rotation_z(g.lean)).mul(math.Quat.from_rotation_x(g.lean * 0.8))
+    let s = g.size
+    match g.shape {
+        0 | 1 | 2 => {
+            let m = slab(head_of(g.shape, 0.33 * s, 1.02 * s), 0.15)
+            if g.shape == 1 { add(mut dark, move m, at, rot) } else { add(mut pale, move m, at, rot) }
+            add(mut pale, bxr.geo.rounded_box(v3(0.92 * s, 0.20, 0.34), 0.03), at.add(v3(0.0, 0.04, 0.0)), math.Quat.from_rotation_y(g.turn))
+        }
+        3 => {
+            // A cross in a ring, on steps.
+            for (w, y) in [(0.62f32, 0.08f32), (0.44, 0.24)] { add(mut dark, bxr.geo.rounded_box(v3(w * s, 0.18, w * s), 0.02), at.add(v3(0.0, y, 0.0)), math.Quat.from_rotation_y(g.turn)) }
+            add(mut dark, bxr.geo.rounded_box(v3(0.17 * s, 1.30 * s, 0.13 * s), 0.02), at.add(rot.mul_vec3(v3(0.0, 0.92 * s, 0.0))), rot)
+            add(mut dark, bxr.geo.rounded_box(v3(0.68 * s, 0.17 * s, 0.13 * s), 0.02), at.add(rot.mul_vec3(v3(0.0, 1.20 * s, 0.0))), rot)
+            add(mut dark, bxr.geo.torus(0.235 * s, 0.038 * s, 20, 6), at.add(rot.mul_vec3(v3(0.0, 1.20 * s, 0.0))), rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+        }
+        4 => {
+            // An obelisk.
+            add(mut pale, bxr.geo.rounded_box(v3(0.58 * s, 0.46 * s, 0.58 * s), 0.025), at.add(v3(0.0, 0.18 * s, 0.0)), rot)
+            let m = bxr.geo.lathe([v2(0.0, 0.0), v2(0.27, 0.0), v2(0.275, 0.05), v2(0.235, 0.07), v2(0.155, 1.22), v2(0.0, 1.42)], 4, 0.3)
+            add(mut pale, m.transformed(math.Transform.from_rotation_translation(math.Quat.from_rotation_y(std.f32.HALF_PI * 0.5), math.Vec3.ZERO)), at.add(rot.mul_vec3(v3(0.0, 0.40 * s, 0.0))), rot)
+        }
+        5 => {
+            // An urn with a cloth over it, on a column.
+            add(mut pale, bxr.geo.rounded_box(v3(0.52 * s, 0.22, 0.52 * s), 0.02), at.add(v3(0.0, 0.08, 0.0)), rot)
+            add(mut pale, bxr.geo.lathe([v2(0.0, 0.0), v2(0.20, 0.0), v2(0.21, 0.05), v2(0.155, 0.10), v2(0.135, 0.60), v2(0.175, 0.66), v2(0.18, 0.72), v2(0.07, 0.75), v2(0.06, 0.80), v2(0.17, 0.95), v2(0.185, 1.05), v2(0.12, 1.14), v2(0.09, 1.16), v2(0.11, 1.20), v2(0.03, 1.27), v2(0.0, 1.31)], 14), at.add(rot.mul_vec3(v3(0.0, 0.16, 0.0))), rot)
+        }
+        _ => {
+            // Broken off: a stump, and the rest lying before it.
+            add(mut dark, bxr.geo.extrude([v2(-0.32 * s, -0.3), v2(0.32 * s, -0.3), v2(0.32 * s, 0.42 * s), v2(0.12 * s, 0.30 * s), v2(-0.05 * s, 0.45 * s), v2(-0.20 * s, 0.36 * s), v2(-0.32 * s, 0.52 * s)], 0.14), at, rot)
+            add(mut dark, slab(head_of(0, 0.32 * s, 0.55 * s), 0.12), at.add(rot.mul_vec3(v3(0.14, 0.09, 0.62))), rot.mul(math.Quat.from_rotation_x(-1.44)).mul(math.Quat.from_rotation_z(0.4)))
+        }
+    }
+}
+
+/// The long shadow of something `wide` and `tall` on the ground, away from the moon, as strips that
+/// follow the hill. Pattern 16 draws it: the darker, the less light.
+fn cast(mut m: bxr.geo.Mesh, at: math.Vec3, wide: f32, tall: f32, dark: f32) {
+    let way = v3(MOONLIGHT.x, 0.0, MOONLIGHT.z).normalize_or_zero()
+    let side = v3(way.z, 0.0, -way.x)
+    let long = tall / MOONLIGHT.y.abs() * std.f32.hypot(MOONLIGHT.x, MOONLIGHT.z) * 1.15
+    let steps: u32 = 5
+    let first = m.vertex_count().to_u32()
+    let cols = [-1.0f32, -0.72, 0.0, 0.72, 1.0]
+    for i in 0..=steps {
+        let u = i.to_f32() / steps.to_f32()
+        for c in cols {
+            let p = v3(at.x, 0.0, at.z).add(way.scale(u * long - 0.05)).add(side.scale(c * wide * 0.5 * (1.0 + 0.35 * u)))
+            let edge = if c.abs() > 0.9 { 0.0 } else { 1.0 }
+            let ends = if i == steps { 0.0 } else { 1.0 - 0.45 * u }
+            let _ = m.vertex(v3(p.x, hill(p.x, p.z) + 0.018, p.z), math.Vec3.Y, 1.0 - dark * edge * ends, 0.0)
+        }
+    }
+    for i in 0..steps { for c in 0..4u32 {
+        let a = first + i * 5 + c
+        // The side facing up, whichever way the strip runs.
+        m.triangle(a, a + 5, a + 6)
+        m.triangle(a, a + 6, a + 1)
+    } }
+}
+
+fn ground_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let sectors: u64 = 84
+    let rings: u64 = 44
+    for r in 0..rings {
+        let t = r.to_f32() / (rings - 1).to_f32()
+        let far = 0.4 + 11.0 * t + 100.0 * t * t * t * t
+        for s in 0..=sectors {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sectors.to_f32() * std.f32.TAU)
+            let x = sn * far
+            let z = -cs * far
+            let e: f32 = 0.3
+            let n = v3(hill(x - e, z) - hill(x + e, z), 2.0 * e, hill(x, z - e) - hill(x, z + e)).normalize_or_zero()
+            // Paths are paler: patches of light that come from no lamp keep it from being flat.
+            let patch = 0.80 + 0.20 * bxr.geo.simplex2(9, x * 0.35, z * 0.35)
+            let _ = m.vertex(v3(x, hill(x, z), z), n, patch, 0.0)
+        }
+    }
+    let row = (sectors + 1).to_u32()
+    let middle = m.vertex(v3(0.0, hill(0.0, 0.0), 0.0), math.Vec3.Y, 0.9, 0.0)
+    for s in 0..sectors.to_u32() { m.triangle(middle, s + 1, s) }
+    for r in 0..(rings - 1).to_u32() { for s in 0..sectors.to_u32() {
+        let a = r * row + s
+        m.triangle(a, a + 1, a + row + 1)
+        m.triangle(a, a + row + 1, a + row)
+    } }
+    m
+}
+
+/// The heap of earth on a grave, long towards the player.
+fn mound(mut m: bxr.geo.Mesh, g: Grave) {
+    let part = bxr.geo.icosphere(1.0, 2)
+    for i in 0..part.vertex_count() {
+        let p = part.position(i)
+        let bump = 1.0 + 0.16 * bxr.geo.simplex3(g.shape + 3, p.scale(2.6).add(v3(g.x, 0.0, g.z)))
+        part.set_position(i, v3(p.x * 0.46 * bump, p.y * 0.21 * bump, p.z * 0.92 * bump))
+    }
+    part.recompute_normals()
+    let (s, c) = std.f32.sin_cos(g.turn)
+    let x = g.x + s * 1.15
+    let z = g.z + c * 1.15
+    let first = m.vertex_count()
+    m.append(part, put(v3(x, hill(x, z) - 0.03, z), math.Quat.from_rotation_y(g.turn)))
+    for i in first..m.vertex_count() { m.set_uv(i, v2(0.55 + 0.45 * ramp(0.0, 0.14, m.position(i).y - hill(x, z)), 0.0)) }
+}
+
+/// Where somebody climbs out: the middle of the heap.
+pub fn Grave.mouth(g: Grave) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(g.turn)
+    let x = g.x + s * 1.1
+    let z = g.z + c * 1.1
+    v3(x, hill(x, z), z)
+}
+
+/// A wall with a pointed window through it, as two halves, each a plain outline. Its middle bottom is the
+/// origin, and `top` is a jagged or stepped upper edge from the left to the right.
+fn gable(half: f32, sill: f32, spring: f32, arch: f32, top_left: [math.Vec2], top_right: [math.Vec2], thick: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let w = half
+    let apex = v2(0.0, spring + arch)
+    let left: Vec<math.Vec2> = [v2(0.0, -1.5), v2(0.0, sill), v2(-w, sill), v2(-w, spring)]
+    let right: Vec<math.Vec2> = [v2(0.0, sill), v2(0.0, -1.5)]
+    for i in 1..5u64 {
+        let t = i.to_f32() / 5.0
+        left.push(v2(-w * (1.0 - t * t), spring + arch * std.f32.sin(t * std.f32.HALF_PI)))
+    }
+    left.push(apex)
+    for i in 0..top_left.len() { left.push(top_left[i]) }
+    // The right half goes round the other way, so that both run anticlockwise.
+    for i in 0..top_right.len() { right.push(top_right[i]) }
+    right.push(apex)
+    for i in 1..5u64 {
+        let t = 1.0 - i.to_f32() / 5.0
+        right.push(v2(w * (1.0 - t * t), spring + arch * std.f32.sin(t * std.f32.HALF_PI)))
+    }
+    right.push(v2(w, spring))
+    right.push(v2(w, sill))
+    for side in [left, right] {
+        let outline: Vec<math.Vec2> = []
+        // `extrude` wants them anticlockwise.
+        if bxr.geo.area(side) < 0.0 { for i in 0..side.len() { outline.push(side[side.len() - 1 - i]) } } else { for p in side { outline.push(p) } }
+        m.append(bxr.geo.extrude(outline, thick, 0.4))
+    }
+    // Stone ribs in the window.
+    for x in [-0.33f32, 0.33] { m.append(bxr.geo.rounded_box(v3(0.14, spring - sill + arch * 0.72, 0.22), 0.03), put(v3(x * w, (sill + spring + arch * 0.72) * 0.5, 0.0), math.Quat.IDENTITY)) }
+    m.append(bxr.geo.torus(w * 0.36, 0.075, 22, 5), put(v3(0.0, spring + arch * 0.42, 0.0), math.Quat.from_rotation_x(std.f32.HALF_PI)))
+    m
+}
+
+/// The chapel: a gable whose window the moon stands in, two walls that have fallen in, and half a tower.
+fn chapel_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let o = v3(CHAPEL.x, hill(CHAPEL.x, CHAPEL.z), CHAPEL.z)
+    let turn = math.Quat.from_rotation_y(0.24)
+    add(mut m, gable(1.75, 2.1, 5.2, 2.6, [v2(-1.2, 9.6), v2(-2.6, 7.9), v2(-4.6, 5.6), v2(-4.6, -1.5)], [v2(4.6, -1.5), v2(4.6, 4.7), v2(3.9, 5.5), v2(3.2, 6.1), v2(2.5, 7.6), v2(1.3, 9.0), v2(0.6, 9.9)], 0.75), o, turn)
+    for s in [-1.0f32, 1.0] {
+        for (x, h) in [(4.7f32, 4.4f32), (2.45, 5.2)] {
+            add(mut m, bxr.geo.rounded_box(v3(0.62, h + 1.2, 1.15), 0.05), o.add(turn.mul_vec3(v3(s * x, h * 0.5 - 0.6, 0.7))), turn)
+            add(mut m, bxr.geo.rounded_box(v3(0.72, 0.3, 1.5), 0.05), o.add(turn.mul_vec3(v3(s * x, h * 0.52, 0.82))), turn)
+        }
+    }
+    // The walls behind it, lower the further they go.
+    let side = turn.mul(math.Quat.from_rotation_y(std.f32.HALF_PI))
+    add(mut m, bxr.geo.extrude([v2(0.0, -1.5), v2(8.5, -1.5), v2(8.5, 0.9), v2(7.4, 1.7), v2(6.3, 1.2), v2(5.2, 2.9), v2(4.1, 2.6), v2(3.2, 4.3), v2(1.6, 4.0), v2(0.0, 5.2)], 0.6), o.add(turn.mul_vec3(v3(-4.4, 0.0, -0.2))), side)
+    add(mut m, bxr.geo.extrude([v2(0.0, -1.5), v2(8.5, -1.5), v2(8.5, 2.2), v2(6.9, 1.9), v2(5.4, 3.6), v2(4.3, 3.1), v2(2.2, 4.4), v2(0.0, 4.4)], 0.6), o.add(turn.mul_vec3(v3(4.4, 0.0, -0.2))), side)
+    // The tower on the left, with an opening where the bell hung.
+    let t = turn.mul_vec3(v3(-7.4, 0.0, -0.6))
+    let b = o.add(t)
+    add(mut m, bxr.geo.rounded_box(v3(3.6, 9.4, 3.6), 0.08), b.add(v3(0.0, 3.2, 0.0)), turn)
+    add(mut m, bxr.geo.rounded_box(v3(4.0, 0.35, 4.0), 0.06), b.add(v3(0.0, 7.95, 0.0)), turn)
+    for x in [-1.45f32, 1.45] { for z in [-1.45f32, 1.45] {
+        let h = if x > 0.0 && z > 0.0 { 1.5f32 } else if x > 0.0 { 2.5 } else { 3.6 }
+        add(mut m, bxr.geo.rounded_box(v3(0.85, h, 0.85), 0.06), b.add(turn.mul_vec3(v3(x, 8.1 + h * 0.5, z))), turn)
+    } }
+    add(mut m, bxr.geo.extrude([v2(-1.85, 0.0), v2(-1.0, 0.0), v2(-0.7, 0.75), v2(0.0, 1.1), v2(0.35, 1.0), v2(0.5, 1.55), v2(-0.2, 1.9), v2(-0.8, 3.0), v2(-1.85, 2.4)], 0.8), b.add(turn.mul_vec3(v3(0.0, 10.6, 1.45))), turn)
+    // What has come down.
+    let r = bxr.anim.Rng.new(5)
+    for _ in 0..16u64 {
+        let x = r.range(-6.0, 7.0)
+        let z = r.range(1.0, 4.5)
+        let p = o.add(turn.mul_vec3(v3(x, 0.0, z)))
+        add(mut m, bxr.geo.rounded_box(v3(r.range(0.4, 1.0), r.range(0.3, 0.6), r.range(0.4, 0.8)), 0.05), v3(p.x, hill(p.x, p.z) + 0.12, p.z), bxr.anim.look_rotation(r.unit_vec3(), math.Vec3.Y))
+    }
+    m
+}
+
+/// A family vault on the right: steps, two columns, a pediment, and an iron door that stands ajar.
+fn vault_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let o = v3(11.5, hill(11.5, -14.5) - 0.1, -14.5)
+    let turn = math.Quat.from_rotation_y(-0.62)
+    for (w, y, d) in [(4.4f32, 0.12f32, 5.0f32), (4.0, 0.36, 4.5)] { add(mut m, bxr.geo.rounded_box(v3(w, 0.26, d), 0.03), o.add(v3(0.0, y, 0.0)), turn) }
+    add(mut m, bxr.geo.rounded_box(v3(3.2, 2.7, 2.9), 0.03), o.add(turn.mul_vec3(v3(0.0, 1.8, -0.5))), turn)
+    add(mut m, bxr.geo.rounded_box(v3(1.15, 2.0, 0.12), 0.02), o.add(turn.mul_vec3(v3(0.0, 1.45, 0.94))), turn, 0.0, 0.12)
+    for s in [-1.0f32, 1.0] {
+        add(mut m, bxr.geo.lathe([v2(0.0, 0.0), v2(0.24, 0.0), v2(0.24, 0.12), v2(0.17, 0.18), v2(0.15, 2.32), v2(0.23, 2.42), v2(0.23, 2.52), v2(0.0, 2.52)], 14), o.add(turn.mul_vec3(v3(s * 1.35, 0.48, 1.75))), turn)
+        add(mut m, bxr.geo.rounded_box(v3(0.16, 2.15, 0.2), 0.02), o.add(turn.mul_vec3(v3(s * 0.66, 1.5, 0.98))), turn)
+    }
+    add(mut m, bxr.geo.rounded_box(v3(3.7, 0.38, 4.1), 0.03), o.add(turn.mul_vec3(v3(0.0, 3.2, 0.1))), turn)
+    add(mut m, bxr.geo.extrude([v2(-1.95, 0.0), v2(1.95, 0.0), v2(0.0, 0.95)], 4.2), o.add(turn.mul_vec3(v3(0.0, 3.39, 0.1))), turn)
+    add(mut m, bxr.geo.rounded_box(v3(0.14, 0.75, 0.14), 0.02), o.add(turn.mul_vec3(v3(0.0, 4.65, 2.0))), turn)
+    add(mut m, bxr.geo.rounded_box(v3(0.46, 0.14, 0.14), 0.02), o.add(turn.mul_vec3(v3(0.0, 4.75, 2.0))), turn)
+    m
+}
+
+/// The tomb the player stands behind, with a lid that juts out and panels down its sides.
+fn tomb_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let i = math.Quat.IDENTITY
+    add(mut m, bxr.geo.rounded_box(v3(2.10, 0.16, 0.86), 0.02, 2), TOMB.add(v3(0.0, 0.06, 0.0)), i, 1.0)
+    add(mut m, bxr.geo.rounded_box(v3(1.84, 0.56, 0.62), 0.012), TOMB.add(v3(0.0, 0.42, 0.0)), i, 1.0, 0.75)
+    for s in [-1.0f32, 1.0] {
+        for x in [-0.84f32, -0.28, 0.28, 0.84] { add(mut m, bxr.geo.lathe([v2(0.0, 0.0), v2(0.068, 0.0), v2(0.068, 0.05), v2(0.045, 0.08), v2(0.040, 0.26), v2(0.045, 0.42), v2(0.066, 0.46), v2(0.066, 0.54), v2(0.0, 0.54)], 10), TOMB.add(v3(x, 0.14, s * 0.32)), i) }
+        for x in [-0.56f32, 0.0, 0.56] { add(mut m, bxr.geo.rounded_box(v3(0.36, 0.34, 0.03), 0.012), TOMB.add(v3(x, 0.42, s * 0.315)), i, 1.0, 0.9) }
+    }
+    add(mut m, bxr.geo.rounded_box(v3(2.06, 0.05, 0.82), 0.016, 2), TOMB.add(v3(0.0, 0.705, 0.0)), i, 1.0, 0.8)
+    add(mut m, bxr.geo.rounded_box(v3(2.16, 0.075, 0.90), 0.022, 2), TOMB.add(v3(0.0, TOMB_TOP - 0.0375, 0.0)), i, 1.0)
+    m
+}
+
+/// A bare tree. Branches are pipes that part and thin.
+fn branch(mut m: bxr.geo.Mesh, mut r: bxr.anim.Rng, from: math.Vec3, way: math.Vec3, long: f32, thick: f32, depth: u32) {
+    let path: Vec<math.Vec3> = [from]
+    let at = from
+    let dir = way
+    for _ in 0..3u64 {
+        dir = dir.add(r.in_sphere().scale(0.42)).add(v3(0.0, 0.10, 0.0)).normalize_or_zero()
+        at = at.add(dir.scale(long / 3.0))
+        path.push(at)
+    }
+    let first = m.vertex_count()
+    bxr.arms.pipe(mut m, path, thick, thick * 0.62, if depth > 2 { 9 } else if depth > 1 { 6 } else { 4 })
+    for i in first..m.vertex_count() { m.set_uv(i, v2(if depth > 2 { 0.5 + 0.5 * ramp(0.0, 0.8, m.position(i).y - from.y) } else { 1.0 }, 0.0)) }
+    if depth == 0 { return }
+    let n = if depth > 2 { 4u64 } else { 3 }
+    for i in 0..n {
+        let start = if i == 0 { at } else { path[1 + (i % 3)] }
+        let out = dir.add(r.unit_vec3().scale(0.95)).add(v3(0.0, 0.15, 0.0)).normalize_or_zero()
+        let next = long * r.range(0.55, 0.78)
+        branch(mut m, mut r, start, out, next, thick * if i == 0 { 0.6 } else { 0.42 }, depth - 1)
+    }
+}
+
+const TREES: [math.Vec3; 4] = [math.Vec3 { x: -8.2, y: 3.0, z: -9.6 }, math.Vec3 { x: 17.0, y: 2.6, z: -24.0 }, math.Vec3 { x: 4.5, y: 2.2, z: -29.0 }, math.Vec3 { x: -21.0, y: 2.8, z: -19.0 }]
+
+fn trees_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let r = bxr.anim.Rng.new(23)
+    for i in 0..4u64 {
+        let t = TREES[i]
+        let foot = v3(t.x, hill(t.x, t.z) - 0.2, t.z)
+        branch(mut m, mut r, foot, v3(0.12, 1.0, 0.05), t.y, if i == 0 { 0.30 } else { 0.24 }, if i == 0 { 4 } else { 3 })
+        // Roots.
+        if i == 0 { for k in 0..5u64 {
+            let (s, c) = std.f32.sin_cos(k.to_f32() * 1.26 + 0.3)
+            let first = m.vertex_count()
+            bxr.arms.pipe(mut m, [foot.add(v3(0.0, 0.62, 0.0)), foot.add(v3(s * 0.34, 0.30, c * 0.34)), foot.add(v3(s * 0.8, 0.14, c * 0.8)), foot.add(v3(s * 1.3, 0.05, c * 1.3))], 0.16, 0.05, 6)
+            for j in first..m.vertex_count() { m.set_uv(j, v2(0.7, 0.0)) }
+        } }
+    }
+    m
+}
+
+/// Railings round the hill, bent here and there, with spikes.
+fn fence_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let r = bxr.anim.Rng.new(8)
+    let n: u64 = 150
+    for i in 0..n {
+        let a = (i.to_f32() / n.to_f32() * 2.0 - 1.0) * 1.75
+        let far: f32 = 25.5
+        let x = std.f32.sin(a) * far
+        let z = -std.f32.cos(a) * far
+        if std.f32.hypot(x - CHAPEL.x, z - CHAPEL.z) < 9.6 { continue }
+        let y = hill(x, z)
+        let tilt = math.Quat.from_rotation_y(-a).mul(math.Quat.from_rotation_z(r.range(-0.05, 0.05)))
+        if i % 10 == 0 {
+            m.append(bxr.geo.cuboid(v3(0.20, 2.0, 0.20)), put(v3(x, y + 0.9, z), tilt))
+            m.append(bxr.geo.icosphere(0.17, 1), put(v3(x, y + 2.0, z), tilt))
+            continue
+        }
+        if r.unit() < 0.10 { continue }
+        m.append(bxr.geo.cuboid(v3(0.045, 1.6, 0.045)), put(v3(x, y + 0.75, z), tilt))
+        m.append(bxr.geo.cone(0.05, 0.2, 4), put(v3(x, y + 1.64, z), tilt))
+        for h in [0.35f32, 1.35] { m.append(bxr.geo.cuboid(v3(0.62, 0.05, 0.035)), put(v3(x, y + h, z), math.Quat.from_rotation_y(-a))) }
+    }
+    for i in 0..m.vertex_count() { m.set_uv(i, v2(1.0, 0.0)) }
+    m
+}
+
+/// Wooden crosses and planks on the poorer graves, between the stones.
+fn crosses_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let r = bxr.anim.Rng.new(31)
+    for i in 0..15u64 {
+        let a = (i.to_f32() / 14.0 * 2.0 - 1.0) * 1.35
+        let far = r.range(8.4, 21.0)
+        let x = std.f32.sin(a) * far
+        let z = -std.f32.cos(a) * far
+        let turn = math.Quat.from_rotation_y(-a + r.range(-0.4, 0.4)).mul(math.Quat.from_rotation_z(r.range(-0.22, 0.22)))
+        let at = v3(x, hill(x, z), z)
+        add(mut m, bxr.geo.rounded_box(v3(0.09, 1.15, 0.05), 0.012), at.add(turn.mul_vec3(v3(0.0, 0.42, 0.0))), turn)
+        add(mut m, bxr.geo.rounded_box(v3(0.56, 0.09, 0.05), 0.012), at.add(turn.mul_vec3(v3(0.0, 0.68, 0.03))), turn.mul(math.Quat.from_rotation_z(r.range(-0.12, 0.12))), 1.0)
+    }
+    m
+}
+
+/// Tufts of dead grass: blades that stand in fans, thickest where nobody walks.
+fn grass_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let r = bxr.anim.Rng.new(12)
+    for _ in 0..440u64 {
+        let a = r.range(-1.7, 1.7)
+        let far = 2.4 + 17.0 * r.unit() * r.unit() + r.unit() * 3.0
+        let cx = std.f32.sin(a) * far
+        let cz = -std.f32.cos(a) * far
+        for _ in 0..7u64 {
+            let x = cx + r.range(-0.13, 0.13)
+            let z = cz + r.range(-0.13, 0.13)
+            let y = hill(x, z) - 0.02
+            let tall = r.range(0.12, 0.38)
+            let (s, c) = std.f32.sin_cos(r.range(0.0, 6.28))
+            let lean = v3(s, 0.0, c).scale(tall * r.range(0.15, 0.7))
+            let side = v3(c, 0.0, -s).scale(0.012)
+            let base = v3(x, y, z)
+            let up = v3(s * 0.35, 1.0, c * 0.35).normalize_or_zero()
+            let i = m.vertex(base.sub(side), up, 0.45, 0.0)
+            let _ = m.vertex(base.add(side), up, 0.45, 0.0)
+            let _ = m.vertex(base.add(lean.scale(0.4)).add(v3(0.0, tall * 0.62, 0.0)).add(side.scale(0.6)), up, 0.9, 0.0)
+            let _ = m.vertex(base.add(lean).add(v3(0.0, tall, 0.0)), up, 1.0, 0.0)
+            m.triangle(i, i + 1, i + 2)
+            m.triangle(i, i + 2, i + 3)
+        }
+    }
+    m
+}

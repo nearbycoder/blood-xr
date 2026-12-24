@@ -1,0 +1,321 @@
+/// The menus: ordinary panels, pointed at with the guns and pressed with the trigger.
+///
+/// A press counts when the trigger comes up over the button it went down on, and not at all from a trigger
+/// that was already down when the screen came, or in the first moment of a screen: somebody who was
+/// shooting until then must not choose anything by it.
+namespace graveshift
+
+@derive(Copy, Eq)
+pub enum Screen { None, Main, Settings, Help, Pause, Confirm, Results }
+
+const SCREENS: u64 = 6
+
+/// What a button asks for.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    PlayNight
+    PlayEndless
+    OpenSettings
+    OpenHelp
+    Back
+    LittleBlood
+    MuchBlood
+    TooMuchBlood
+    Gentle
+    CalmLight
+    AutoLoad
+    Dots
+    Sounds
+    Music
+    Resume
+    Restart
+    AskEnd
+    End
+    KeepPlaying
+    Again
+    MainMenu
+    /// The small button on a page.
+    Pause
+}
+
+/// Nothing is pressed this soon after a screen changes, in seconds.
+pub const HUSH: f32 = 0.35
+
+@derive(Copy)
+priv struct Wire { screen: Screen, id: bxr.ui.Id, act: Act }
+
+/// One hand as the menu sees it.
+@derive(Copy)
+pub struct Ray {
+    pub live: bool = false
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    /// Where its line is drawn from.
+    pub tip: math.Vec3 = math.Vec3.ZERO
+    pub pressed: bool = false
+}
+
+/// What the settings screen shows.
+@derive(Copy)
+pub struct Settings {
+    /// 0 a little, 1 plenty, 2 far too much.
+    pub blood: u32 = 1
+    pub gentle: bool = false
+    pub calm: bool = false
+    pub auto_load: bool = true
+    pub dots: bool = true
+    pub sounds: bool = true
+    pub music: bool = true
+}
+
+pub fn Settings.amount(s: Settings) -> f32 { match s.blood { 0 => 0.25, 1 => 1.0, _ => 1.9 } }
+
+pub struct Menu {
+    pub screen: Screen
+    /// Where settings and help go back to.
+    under: Screen
+    /// Seconds since the screen changed.
+    since: f32
+    /// The trigger has been seen up since then.
+    armed: [bool; 2]
+    panels: Vec<bxr.ui.Panel>
+    wires: Vec<Wire>
+    /// The small pause button, for a mouse and fingers.
+    corner: bxr.ui.Panel
+    corner_shown: bool
+    best: bxr.ui.Id
+    endless: bxr.ui.Id
+    radio: [bxr.ui.Id; 3]
+    switches: [bxr.ui.Id; 6]
+    result: [bxr.ui.Id; 6]
+    lines: [bxr.interact.Beam; 2]
+    look: bxr.interact.Look
+    /// Where the screens hang, in the world.
+    pose: bxr.input.Pose
+}
+
+/// Slate and old brass, with one red button.
+priv fn theme() -> bxr.ui.Theme {
+    bxr.ui.Theme {
+        surface: 0x0a1416, rim: 0x86713f, ink: 0xf2ead2, muted: 0xa9b3a6, raised: 0x17282b, hover: 0x2b484a, edge: 0x04090a, edge_hover: 0xd8a94e
+        track: 0x6d7a6c, fill: 0xd08a2e, thumb: 0xf2ead2, primary: 0x9c1d16, primary_hover: 0xc8321f, primary_edge: 0x360a07
+        title: 0.032, body: 0.0185, note: 0.0145, radius: 0.012, control_radius: 0.008, control: 0.072
+    }
+}
+
+pub fn Menu.new(mut w: bxr.World) -> Menu {
+    let kit = bxr.ui.Kit.new(mut w, theme())
+    let style = bxr.ui.PanelStyle { width: 0.62, padding: 0.040, gap: 0.018 }
+    let panels: Vec<bxr.ui.Panel> = []
+    let wires: Vec<Wire> = []
+
+    let p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.56, ..style })
+    centre(mut p, p.title("Graveshift"))
+    centre(mut p, p.label("They won't stay down. See to it."))
+    wires.push(Wire { screen: .Main, id: p.primary("Start the night"), act: .PlayNight })
+    let best = p.note("Best 000000000, gentle 000000000")
+    centre(mut p, best)
+    wires.push(Wire { screen: .Main, id: p.button("Endless night"), act: .PlayEndless })
+    let endless = p.note("Best 000000000, gentle 000000000")
+    centre(mut p, endless)
+    wires.push(Wire { screen: .Main, id: p.button("How to play"), act: .OpenHelp })
+    wires.push(Wire { screen: .Main, id: p.button("Settings"), act: .OpenSettings })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { gap: 0.013, ..style })
+    let _ = p.title("Settings")
+    let _ = p.note("Blood")
+    let radio = [p.toggle("A little", false), p.toggle("Plenty", true), p.toggle("Far too much", false)]
+    let _ = p.note("Play")
+    let switches = [
+        p.toggle("Gentle: slower and fewer", false), p.toggle("Load by itself", true), p.toggle("Light where the guns point", true)
+        p.toggle("Calm flashes", false), p.toggle("Sounds", true), p.toggle("Music", true)
+    ]
+    let amounts = [Act.LittleBlood, .MuchBlood, .TooMuchBlood]
+    for i in 0..3u64 { wires.push(Wire { screen: .Settings, id: radio[i], act: amounts[i] }) }
+    let others = [Act.Gentle, .AutoLoad, .Dots, .CalmLight, .Sounds, .Music]
+    for i in 0..6u64 { wires.push(Wire { screen: .Settings, id: switches[i], act: others[i] }) }
+    wires.push(Wire { screen: .Settings, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.82, gap: 0.014, ..style })
+    let _ = p.title("How to play")
+    for s in [
+        "Shoot whatever climbs out. Heads count for more."
+        "Kill after kill without a pause multiplies the points."
+        "Each blow puts out a candle. When the last is out, so are you."
+        "Between the hours, shoot a coffin to take its gun into that hand."
+        "Load at once: flick a gun up, or drop it to your hip. On a page, R; the space bar shoots too."
+        "Bare hands: point and pinch, or point and drop your thumb."
+        "Pause: B or X, the left palm towards your face, or Esc."
+    ] { let _ = p.note(s) }
+    wires.push(Wire { screen: .Help, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.54, ..style })
+    centre(mut p, p.title("Paused"))
+    wires.push(Wire { screen: .Pause, id: p.primary("Go on"), act: .Resume })
+    wires.push(Wire { screen: .Pause, id: p.button("Start again"), act: .Restart })
+    wires.push(Wire { screen: .Pause, id: p.button("Settings"), act: .OpenSettings })
+    wires.push(Wire { screen: .Pause, id: p.button("End the night"), act: .AskEnd })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.54, ..style })
+    centre(mut p, p.title("End this night?"))
+    centre(mut p, p.note("The score so far counts."))
+    wires.push(Wire { screen: .Confirm, id: p.primary("Keep playing"), act: .KeepPlaying })
+    wires.push(Wire { screen: .Confirm, id: p.button("End it"), act: .End })
+    panels.push(p)
+
+    // How it went. Made with the longest words these lines will hold.
+    p = bxr.ui.Panel.new(kit, style)
+    let head = p.title("The dead won")
+    let line = p.note("Fell at the hour of the bell-ringer")
+    let score = p.title("0000000000")
+    let best_line = p.label("A new best of all nights")
+    let kills = p.note("Put down 0000   Headshots 0000")
+    let aim = p.note("Shots that hit 100%   Longest chain 0000")
+    for id in [head, line, score, best_line, kills, aim] { centre(mut p, id) }
+    wires.push(Wire { screen: .Results, id: p.primary("Again"), act: .Again })
+    wires.push(Wire { screen: .Results, id: p.button("Main menu"), act: .MainMenu })
+    panels.push(p)
+
+    let corner = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.105, padding: 0.010 })
+    let _ = corner.button("⏸")
+    let away = bxr.input.Pose { pos: v3(0.0, -50.0, 0.0), rot: math.Quat.IDENTITY }
+    for i in 0..panels.len() {
+        panels[i].build(mut w, away)
+        panels[i].show(mut w, false)
+    }
+    corner.build(mut w, away)
+    corner.show(mut w, false)
+    let look = bxr.interact.Look { idle: 0xff6a_b4e8, active: 0xff40_60ff, ..bxr.interact.Look.new(mut w) }
+    Menu {
+        screen: .None, under: .Main, since: 0.0, armed: [false; 2], panels, wires, corner, corner_shown: false, best, endless, radio, switches
+        result: [head, line, score, best_line, kills, aim], lines: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)], look, pose: away
+    }
+}
+
+priv fn centre(mut p: bxr.ui.Panel, id: bxr.ui.Id) { p.align(id, .Center) }
+
+fn index(s: Screen) -> u64 {
+    match s { .None => SCREENS, .Main => 0, .Settings => 1, .Help => 2, .Pause => 3, .Confirm => 4, .Results => 5 }
+}
+
+pub fn Menu.up(m: Menu) -> bool { m.screen != .None }
+
+/// Shows a screen instead of the one there is, or none.
+pub fn Menu.open(mut m: Menu, mut w: bxr.World, s: Screen) {
+    if m.up() { m.panels[index(m.screen)].show(mut w, false) }
+    if (s == .Settings || s == .Help) && m.screen != s { m.under = m.screen }
+    m.screen = s
+    m.since = 0.0
+    m.armed = [false; 2]
+    if m.up() {
+        m.panels[index(s)].place(m.pose)
+        m.panels[index(s)].show(mut w, true)
+    } else {
+        for i in 0..2u64 { m.lines[i].hide(mut w) }
+    }
+}
+
+/// Size of the screen that is up, in metres.
+pub fn Menu.extent(m: Menu) -> math.Vec2 { if m.up() { m.panels[index(m.screen)].extent() } else { math.Vec2.ZERO } }
+
+pub fn Menu.place(mut m: Menu, pose: bxr.input.Pose) {
+    if m.pose.pos == pose.pos && m.pose.rot == pose.rot { return }
+    m.pose = pose
+    if m.up() { m.panels[index(m.screen)].place(pose) }
+}
+
+pub fn Menu.set_corner(mut m: Menu, mut w: bxr.World, on: bool, pose: bxr.input.Pose) {
+    if on { m.corner.place(pose) }
+    if m.corner_shown != on { m.corner.show(mut w, on) }
+    m.corner_shown = on
+}
+
+pub fn Menu.show_settings(mut m: Menu, s: Settings) {
+    let p = index(.Settings)
+    for i in 0..3u64 { m.panels[p].set_on(m.radio[i], s.blood.to_u64() == i) }
+    let on = [s.gentle, s.auto_load, s.dots, s.calm, s.sounds, s.music]
+    for i in 0..6u64 { m.panels[p].set_on(m.switches[i], on[i]) }
+}
+
+/// Night, gentle night, endless, gentle endless.
+pub fn Menu.show_bests(mut m: Menu, mut w: bxr.World, best: [u32; 4]) {
+    let p = index(.Main)
+    m.panels[p].set_text(mut w, m.best, bests(best[0], best[1]))
+    m.panels[p].set_text(mut w, m.endless, bests(best[2], best[3]))
+}
+
+priv fn bests(full: u32, gentle: u32) -> str {
+    if full == 0 && gentle == 0 { return "No score yet" }
+    if gentle == 0 { "Best $full" } else if full == 0 { "Best, gentle $gentle" } else { "Best $full, gentle $gentle" }
+}
+
+pub fn Menu.show_result(mut m: Menu, mut w: bxr.World, n: Night, best: u32, better: bool, share: u32) {
+    let p = index(.Results)
+    let won = n.phase == .Dawn
+    m.panels[p].set_text(mut w, m.result[0], if won { "Dawn" } else { "The dead won" })
+    m.panels[p].set_text(mut w, m.result[1], if won { "They sleep. So may you." } else if n.hour == HOURS { "The bell-ringer took the last hour" } else if n.hour > HOURS { "You held out ${n.hour} hours" } else { "Fell at ${n.hour + 11 - if n.hour > 1 { 12 } else { 0 }} o'clock" })
+    m.panels[p].set_int(mut w, m.result[2], "", n.score.to_i64())
+    m.panels[p].set_text(mut w, m.result[3], if better { "A new best" } else { "Best $best" })
+    m.panels[p].set_text(mut w, m.result[4], "Put down ${n.kills}   Headshots ${n.heads}")
+    m.panels[p].set_text(mut w, m.result[5], "Shots that hit $share%   Longest chain ${n.longest}")
+}
+
+/// Whether hand `i` may press now. Also remembers that its trigger was let go.
+priv fn Menu.trigger(mut m: Menu, i: u64, r: Ray) -> bool {
+    if !r.pressed {
+        if m.since >= HUSH { m.armed[i] = true }
+        return false
+    }
+    m.armed[i]
+}
+
+/// Whether a line of sight goes through the small button, which mustn't also fire.
+pub fn Menu.over_corner(m: Menu, from: math.Vec3, dir: math.Vec3) -> bool { m.corner_shown && m.corner.hit(from, dir) is .Some(_) }
+
+/// Feeds both hands to whatever is on show, and says what was pressed. `beams` draws a line from each hand.
+pub fn Menu.step(mut m: Menu, mut w: bxr.World, rays: [Ray; 2], eye: math.Vec3, blend: u32, beams: bool, dt: f32) -> Act {
+    m.since += dt
+    let out: Act = .Nothing
+    if m.corner_shown {
+        for i in 0..2u64 {
+            let r = rays[i]
+            if !r.live { continue }
+            if m.corner.pointer_from(i, r.from, r.dir, r.pressed) is .Some(e) {
+                m.corner.feedback(mut w, e, 9)
+                if e is .Click(_) { out = .Pause }
+            }
+        }
+        m.corner.update(mut w, dt, blend)
+    }
+    if !m.up() { return out }
+    let k = index(m.screen)
+    let away = m.pose.rot.mul_vec3(math.Vec3.Z)
+    for i in 0..2u64 {
+        let r = rays[i]
+        if !r.live {
+            // Whatever it held, it lets go of without pressing.
+            let _ = m.panels[k].pointer_from(i, r.from, away, false)
+            m.lines[i].hide(mut w)
+            continue
+        }
+        let pressed = m.trigger(i, r)
+        if m.panels[k].pointer_from(i, r.from, r.dir, pressed) is .Some(e) {
+            m.panels[k].feedback(mut w, e, if beams { i.to_u32() } else { 9 })
+            let hit: Option<bxr.ui.Id> = match e { .Click(id) => .Some(id), .Toggle { id, .. } => .Some(id), _ => .None }
+            if hit is .Some(id) {
+                for wire in m.wires { if wire.screen == m.screen && wire.id == id { out = wire.act } }
+            }
+        }
+        if beams {
+            let far = m.panels[k].hit(r.from, r.dir)
+            m.lines[i].show(mut w, eye, r.tip, r.from.add(r.dir.scale(far ?? 1.4)), away, if pressed { m.look.active } else { m.look.idle }, pressed)
+        }
+    }
+    m.panels[k].update(mut w, dt, blend)
+    out
+}

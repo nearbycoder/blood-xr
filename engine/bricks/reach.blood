@@ -1,0 +1,634 @@
+/// Hands on the table: what they are over, what they hold, and where that would snap on.
+///
+/// | | takes one brick | takes all that holds together | turns it |
+/// |---|---|---|---|
+/// | Controller | trigger | squeeze | stick sideways, or the wrist |
+/// | Bare hand | pinch | fist | the wrist |
+/// | Mouse, touch | press | right click, or Shift | wheel, R and E |
+namespace bxr.bricks
+
+/// One hand, on the table.
+@derive(Copy)
+pub struct Reach {
+    pub live: bool = false
+    /// Between the fingertips, or the point of a controller.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub ray: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    pub speed: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    /// A controller, which has no fingers to see.
+    pub tool: bool = false
+    /// A page: it points at things instead of touching them.
+    pub flat: bool = false
+    one: bool = false
+    all: bool = false
+    let_go: bool = false
+    lost: bool = false
+    turn: i32 = 0
+}
+
+/// What a hand would take.
+@derive(Copy)
+pub struct Over { pub slot: u32 = 0xffff_ffff, pub item: u32 = 0xffff_ffff, pub far: f32 = 9.0 }
+
+@derive(Copy)
+pub struct To { pub part: u32, pub fit: Fit }
+
+/// What a hand holds.
+pub struct Hold {
+    pub part: u32 = 0xffff_ffff
+    /// The point of the part that the hand has, on the part's own grid, and how it is turned in the hand.
+    grip: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    /// How far the part still is from where the hand has it, and how far it still has to turn.
+    off: math.Vec3 = math.Vec3.ZERO
+    late: f32 = 0.0
+    pub to: Option<To> = .None
+    /// The build before this was taken, to undo it.
+    before: str = ""
+    from_tray: bool = false
+    time: f32 = 0.0
+    /// A flap that is swung and not taken.
+    pub swing: u32 = 0xffff_ffff
+    /// On a page, a click takes something and the next click puts it down.
+    sticks: bool = false
+    pressed: math.Vec3 = math.Vec3.ZERO
+    flicked: bool = false
+    /// The brick in the fingers, and the sum of what is told apart when a ghost moves.
+    slot: u32 = 0xffff_ffff
+}
+
+/// How far in front of a controller it picks things up, in metres.
+pub const TIP_AHEAD: f32 = 0.045
+
+/// The line of sight through the cursor of a page.
+pub fn sight(f: bxr.input.Frame) -> bxr.input.Pose {
+    let p = f.views[0].proj
+    let c = f.desktop.cursor
+    let dir = v3(c.x / std.f32.max(p.x_axis.x, 0.01), c.y / std.f32.max(p.y_axis.y, 0.01), -1.0)
+    let rot = f.head.rot.mul(math.Quat.from_rotation_arc(math.Vec3.NEG_Z, dir.normalize_or_zero()))
+    bxr.input.Pose { pos: f.head.pos, rot }
+}
+
+priv fn Table.feel(t: Table, h: bxr.input.HandState, f: bxr.input.Frame, i: u64) -> Reach {
+    if !h.live { return Reach { lost: true } }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    if flat && i == 0 { return Reach {} }
+    let back = t.pose.rot.conjugate()
+    let point = h.source == .Pointer || flat
+    let bare = h.source == .Hand
+    let tool = h.source == .Controller
+    let world = if tool { h.aim.point(v3(0.0, 0.0, -TIP_AHEAD)) } else { h.pinch_point }
+    let ray = if flat { sight(f) } else { h.aim }
+    let shift = flat && (f.desktop.keys & bxr.abi.KEY_SHIFT) != 0
+    // A pinch is also a grab, so with bare hands it is the fist without one that takes everything.
+    let one = h.select.down
+    let all = if flat { h.grab.down && !h.select.down } else { h.grab.down && !h.select.held }
+    if shift && one { all = true }
+    let turn: i32 = 0
+    if flat {
+        if f.desktop.wheel > 0.4 { turn = 1 } else if f.desktop.wheel < -0.4 { turn = -1 }
+    }
+    Reach {
+        live: h.tracked || flat, at: t.into(world), rot: back.mul(h.grip.rot)
+        ray: bxr.input.Pose { pos: t.into(ray.pos), rot: back.mul(ray.rot) }
+        speed: back.mul_vec3(h.velocity).scale(1.0 / t.zoom), spin: back.mul_vec3(h.spin)
+        tool, flat: point, one: one && !all, all
+        let_go: h.select.up || h.grab.up, turn
+        lost: !h.tracked && !flat
+    }
+}
+
+fn Table.use_hands(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f: bxr.input.Frame, mut news: News) {
+    for i in 0..2u64 {
+        let h = tracker.hands[i]
+        t.reach[i] = t.feel(h, f, i)
+        t.over[i] = Over {}
+        if t.hold[i].swing != NONE { t.swing(mut w, i, h) }
+        if t.hold[i].part != NONE {
+            t.flick(mut w, i, h, f)
+            t.carry(mut w, i, f.dt, mut news)
+            let done = if t.hold[i].sticks { t.reach[i].let_go && t.hold[i].time > 0.0 } else { !(h.select.held || h.grab.held) }
+            if done && !t.stays(i) { t.put_down(mut w, i, mut news) }
+            news.busy[i] = true
+            continue
+        }
+        if t.hold[i].swing != NONE { news.busy[i] = true; continue }
+        if !t.reach[i].live || t.mute[i] { continue }
+        let (over, by_ray) = t.find(i)
+        t.over[i] = over
+        if over.slot != NONE || over.item != NONE {
+            news.busy[i] = !by_ray || t.reach[i].one || t.reach[i].all
+            if t.reach[i].flat { w.point_at(over.far * t.zoom) }
+        }
+        if t.reach[i].one || t.reach[i].all { t.take(mut w, i, over, by_ray, mut news) }
+    }
+}
+
+/// A quick click on a page keeps hold of what it took.
+priv fn Table.stays(mut t: Table, i: u64) -> bool {
+    if t.hold[i].sticks || !t.reach[i].flat { return false }
+    if t.hold[i].time < 0.28 && t.hold[i].pressed.dot(t.reach[i].ray.forward()) > 0.9999 {
+        t.hold[i].sticks = true
+        t.hold[i].time = 0.0
+        return true
+    }
+    false
+}
+
+// ── What a hand is over ────────────────────────────────────────────────────────────────────────
+
+/// How far a point is from a box, in the box's own space, and 0 inside it.
+@inline
+priv fn off_box(p: math.Vec3, half: math.Vec3) -> f32 {
+    let d = v3(std.f32.max(p.x.abs() - half.x, 0.0), std.f32.max(p.y.abs() - half.y, 0.0), std.f32.max(p.z.abs() - half.z, 0.0))
+    d.length()
+}
+
+/// Where a ray goes into a box, in the box's own space, and which way the side it meets faces.
+priv fn into_box(from: math.Vec3, way: math.Vec3, half: math.Vec3) -> Option<(f32, math.Vec3)> {
+    let near: f32 = 0.0
+    let far: f32 = 1.0e6
+    let side = math.Vec3.ZERO
+    let o = [from.x, from.y, from.z]
+    let d = [way.x, way.y, way.z]
+    let h = [half.x, half.y, half.z]
+    for k in 0..3u64 {
+        if d[k].abs() < 1.0e-6 { if o[k].abs() > h[k] { return .None }; continue }
+        let s: f32 = if d[k] > 0.0 { -1.0 } else { 1.0 }
+        let a = (s * h[k] - o[k]) / d[k]
+        let b = (-s * h[k] - o[k]) / d[k]
+        if a > near { near = a; side = v3(if k == 0 { s } else { 0.0 }, if k == 1 { s } else { 0.0 }, if k == 2 { s } else { 0.0 }) }
+        if b < far { far = b }
+        if near > far { return .None }
+    }
+    if near <= 0.0 { return .None }
+    .Some((near, side))
+}
+
+/// The brick a ray meets first, how far that is, and the way that side faces. `but` is a part to look past.
+pub fn Table.aim_at(t: Table, from: math.Vec3, way: math.Vec3, reach: f32, but: u32 = 0xffff_ffff) -> Option<(u32, f32, math.Vec3)> {
+    let best: Option<(u32, f32, math.Vec3)> = .None
+    let least = reach
+    for i in 0..std.num.min(t.seen.len(), t.b.part.len()) {
+        if !t.seen[i].shown || t.b.part[i] == NONE || t.b.part[i] == but { continue }
+        let at = t.seen[i].at
+        let to = at.pos.sub(from)
+        let half = unturned_half(t.seen[i].kind, 1.0)
+        // Bricks whose ball the ray misses are most of them.
+        let along = to.dot(way)
+        if along < -0.1 || to.length_sq() - along * along > half.length_sq() { continue }
+        if but != NONE && t.b.carrier(t.b.part[i]) == but { continue }
+        let turn = at.rot.conjugate()
+        if into_box(turn.mul_vec3(to.neg()), turn.mul_vec3(way), half) is .Some((far, side)) {
+            if far < least { least = far; best = .Some((i.to_u32(), far, at.rot.mul_vec3(side))) }
+        }
+    }
+    best
+}
+
+/// The brick nearest to a point, within `reach`.
+pub fn Table.nearest(t: Table, p: math.Vec3, reach: f32) -> Option<(u32, f32)> {
+    let best: Option<(u32, f32)> = .None
+    let least = reach
+    for i in 0..std.num.min(t.seen.len(), t.b.part.len()) {
+        if !t.seen[i].shown || t.b.part[i] == NONE { continue }
+        let at = t.seen[i].at
+        let d = p.sub(at.pos)
+        let half = unturned_half(t.seen[i].kind, 1.0)
+        let most = half.length() + least
+        if d.length_sq() > most * most { continue }
+        // Among bricks a fingertip is inside of, the one whose middle is nearer.
+        let far = off_box(at.rot.conjugate().mul_vec3(d), half) + d.length() * 0.08
+        if far < least { least = far; best = .Some((i.to_u32(), far)) }
+    }
+    best
+}
+
+/// What a hand would take: something at the fingers, or else what it points at.
+priv fn Table.find(t: Table, i: u64) -> (Over, bool) {
+    let r = t.reach[i]
+    let o = Over {}
+    if !r.flat {
+        let reach = 0.026 / std.f32.max(t.zoom, 0.5) + 0.004
+        o.far = reach
+        if t.nearest(r.at, reach) is .Some((slot, far)) { o.slot = slot; o.far = far }
+        for k in 0..t.tray.len() {
+            if !t.offers(k) { continue }
+            let it = t.tray[k].at
+            let half = unturned_half(t.tray[k].kind, t.tray[k].size)
+            let far = off_box(it.rot.conjugate().mul_vec3(r.at.sub(it.pos)), half) + r.at.distance(it.pos) * 0.08
+            if far < o.far { o.far = far; o.item = k.to_u32(); o.slot = NONE }
+        }
+        if o.slot != NONE || o.item != NONE { return (o, false) }
+        // Near the table a hand works by touch, and a ray would take things behind it.
+        if t.zoom < 3.0 && t.near(r.at) { return (Over {}, false) }
+    }
+    o.far = 5.0 / t.zoom + 0.4
+    let way = r.ray.forward()
+    if t.aim_at(r.ray.pos, way, o.far) is .Some((slot, far, _)) { o.slot = slot; o.far = far }
+    for k in 0..t.tray.len() {
+        if !t.offers(k) { continue }
+        let it = t.tray[k].at
+        let turn = it.rot.conjugate()
+        // A little larger than it looks, because these are small.
+        let half = unturned_half(t.tray[k].kind, t.tray[k].size).add(math.Vec3.splat(0.004))
+        if into_box(turn.mul_vec3(r.ray.pos.sub(it.pos)), turn.mul_vec3(way), half) is .Some((far, _)) {
+            if far < o.far { o.far = far; o.item = k.to_u32(); o.slot = NONE }
+        }
+    }
+    (o, true)
+}
+
+/// Whether a point is where people build.
+pub fn Table.near(t: Table, p: math.Vec3) -> bool {
+    let h = t.half()
+    p.x.abs() < h.x + 0.14 && p.z > -h.y - 0.14 && p.z < h.y + RACK_DEEP + 0.10 && p.y > -0.10 && p.y < 0.62
+}
+
+/// Over the trays, where things are given back.
+priv fn Table.over_trays(t: Table, p: math.Vec3) -> bool {
+    let h = t.half()
+    p.z > h.y + RACK && p.z < h.y + RACK_DEEP + 0.07 && p.x.abs() < h.x + 0.08 && p.y < 0.14 && t.stocked
+}
+
+// ── Taking ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The nearest turn that stands upright, so that whatever is picked up is ready to be put on.
+priv fn upright(rot: math.Quat) -> math.Quat {
+    let z = rot.mul_vec3(math.Vec3.Z)
+    let x = rot.mul_vec3(math.Vec3.X)
+    // Lying on its front, its side still says which way it was turned.
+    let yaw = if z.y.abs() < 0.8 { std.f32.atan2(z.x, z.z) } else { std.f32.atan2(-x.z, x.x) }
+    math.Quat.from_rotation_y(yaw)
+}
+
+priv fn Table.buzz(t: Table, mut w: bxr.World, i: u64, strength: f32, ms: f32) { if t.style.loud > 0.0 { w.haptic(i.to_u32(), strength, ms) } }
+
+priv fn Table.take(mut t: Table, mut w: bxr.World, i: u64, over: Over, by_ray: bool, mut news: News) {
+    let r = t.reach[i]
+    if over.item != NONE {
+        let it = over.item.to_u64()
+        if t.tray[it].colour != NONE {
+            t.colour = t.tray[it].colour
+            news.colour = true
+            t.tray[it].out = 1.6
+            w.sound(bxr.abi.SND_CLICK, t.out(t.tray[it].at.pos), 0.4 * t.style.loud, 1.25)
+            t.buzz(mut w, i, 0.4, 14.0)
+            return
+        }
+        let kind = t.tray[it].kind
+        if t.b.count >= t.style.most { w.sound(bxr.abi.SND_FAIL, t.out(t.tray[it].at.pos), 0.4 * t.style.loud, 1.0); return }
+        let before = t.b.text()
+        let at = t.tray[it].at
+        let turn = if kind == ARCH || kind == BRICK_4X1 || spec(kind).form == .Wheel { 0u32 } else { 0u32 }
+        let q = Brick.new(kind, t.offered(kind), turn, 0, 0, 0)
+        for m in t.wanted { if m.kind == kind { q.turn = m.turn } }
+        let part = t.b.new_part(bxr.input.Pose { pos: at.pos.sub(q.middle()), rot: math.Quat.IDENTITY })
+        let slot = t.b.add(part, q)
+        t.tray[it].out = -0.4
+        while t.seen.len() < t.b.bricks.len() { t.seen.push(Seen { body: t.root }) }
+        t.seen[slot.to_u64()].at = bxr.input.Pose { pos: at.pos, rot: at.rot }
+        t.seen[slot.to_u64()].size = t.tray[it].size
+        t.send(slot, 0.10, 0.0, 0.0)
+        t.grip(i, part, slot, r, by_ray, move before, true)
+        w.sound(t.pull, t.out(at.pos), 0.28 * t.style.loud, 1.35)
+        t.buzz(mut w, i, 0.35, 12.0)
+        return
+    }
+    if over.slot == NONE { return }
+    let slot = over.slot
+    let q = t.b.bricks[slot.to_u64()]
+    let from = t.b.carrier(t.b.part[slot.to_u64()])
+    let at = t.seen[slot.to_u64()].at
+    if q.kind == FLAP && !r.all && !t.whole {
+        t.hold[i].swing = t.b.part[slot.to_u64()]
+        t.hold[i].before = t.b.text()
+        w.sound(bxr.abi.SND_GRAB, t.out(at.pos), 0.25 * t.style.loud, 1.2)
+        return
+    }
+    let before = t.b.text()
+    let all = r.all || t.whole
+    let other = t.hold[1 - i].part
+    if all && other != NONE && t.b.carrier(t.b.part[slot.to_u64()]) == other {
+        // Taking the whole of what the other hand has passes it over.
+        t.hold[1 - i] = Hold {}
+        t.grip(i, other, slot, r, by_ray, move before, false)
+        return
+    }
+    let part = if all { t.b.lift_whole(slot) } else { t.b.lift_one(slot) }
+    if t.mirror && from == 0 && !all { t.take_twin(q) }
+    if !t.calm { let _ = t.b.loosen() }
+    t.changed = true
+    t.grip(i, part, slot, r, by_ray, move before, false)
+    news.pulled += 1
+    let big = std.f32.min(spec(q.kind).w.to_f32() * spec(q.kind).d.to_f32() / 8.0, 1.0)
+    w.sound(t.pull, t.out(at.pos), 0.6 * t.style.loud, 1.25 - 0.4 * big)
+    t.buzz(mut w, i, 0.55, 18.0)
+}
+
+/// In the mirror, what comes off one side comes off the other.
+priv fn Table.take_twin(mut t: Table, q: Brick) {
+    let twin = q.mirrored(t.b.wide)
+    for k in 0..t.b.bricks.len() {
+        let o = t.b.bricks[k]
+        if t.b.part[k] == 0 && o.kind == twin.kind && o.x == twin.x && o.y == twin.y && o.z == twin.z && o.turn == twin.turn { t.b.remove(k.to_u32()); return }
+    }
+}
+
+priv fn Table.grip(mut t: Table, i: u64, part: u32, slot: u32, r: Reach, by_ray: bool, move before: str, from_tray: bool) {
+    let pose = t.b.parts[part.to_u64()].pose
+    let q = t.b.bricks[slot.to_u64()]
+    let grip = if t.b.part[slot.to_u64()] == part { q.middle() } else { pose.relative(t.b.brick_pose(slot)).pos }
+    let stand = upright(pose.rot)
+    let now = pose.point(grip)
+    t.hold[i] = Hold {
+        part, grip, slot, before: move before, from_tray
+        rot: r.rot.conjugate().mul(stand)
+        off: now.sub(r.at)
+        pressed: r.ray.forward()
+    }
+    if r.flat { t.hold[i].rot = stand }
+    t.changed = true
+}
+
+// ── Holding ────────────────────────────────────────────────────────────────────────────────────
+
+/// Quarter turns by stick, button, wheel or key.
+priv fn Table.flick(mut t: Table, mut w: bxr.World, i: u64, h: bxr.input.HandState, f: bxr.input.Frame) {
+    let push: i32 = t.reach[i].turn
+    let on = false
+    if f.mode == bxr.abi.MODE_FLAT {
+        let r = (f.desktop.keys & bxr.abi.KEY_R) != 0
+        let e = (f.desktop.keys & bxr.abi.KEY_E) != 0
+        on = r || e
+        if on && !t.hold[i].flicked { push = if r { 1 } else { -1 } }
+        // Once more on the right button turns what is already held.
+        if h.grab.down && t.hold[i].sticks { push = 1 }
+    } else if h.source == .Controller {
+        let a = (f.hands[i].buttons & bxr.abi.BTN_PRIMARY) != 0
+        on = h.stick.x.abs() > 0.6 || a
+        if on && !t.hold[i].flicked { push = if a || h.stick.x < 0.0 { 1 } else { -1 } }
+        if h.stick.x.abs() > 0.35 { on = true }
+    }
+    t.hold[i].flicked = on
+    if push == 0 { return }
+    // Turned about the grid's own up, so that it stays level.
+    t.hold[i].rot = t.hold[i].rot.mul(quarter(if push > 0 { 1 } else { 3 })).normalize_or_identity()
+    t.hold[i].late = if push > 0 { -std.f32.HALF_PI } else { std.f32.HALF_PI }
+    w.sound(bxr.abi.SND_CLICK, t.out(t.reach[i].at), 0.22 * t.style.loud, 1.6)
+    t.buzz(mut w, i, 0.3, 10.0)
+}
+
+priv fn Table.carry(mut t: Table, mut w: bxr.World, i: u64, dt: f32, mut news: News) {
+    let r = t.reach[i]
+    let part = t.hold[i].part
+    let p = part.to_u64()
+    t.hold[i].time += dt
+    if !r.live { return }
+    let fade = std.f32.exp(-dt * 26.0)
+    t.hold[i].off = t.hold[i].off.scale(fade)
+    t.hold[i].late = if t.hold[i].late.abs() < 0.01 { 0.0 } else { t.hold[i].late * std.f32.exp(-dt * 20.0) }
+    let grip = t.hold[i].grip
+    let rot = t.hold[i].rot
+    let at = r.at
+    if r.flat {
+        at = t.under_cursor(i, part, grip, rot)
+    } else {
+        rot = r.rot.mul(rot).normalize_or_identity()
+        // Hands are never quite level. What they hold leans half as much, which is easier to put down.
+        let level = upright(rot)
+        if rot.mul_vec3(math.Vec3.Y).y > 0.45 { rot = rot.slerp(level, 0.6) }
+        // Held a little below the fingers, so that they don't cover it.
+        at = at.sub(v3(0.0, 0.004, 0.0))
+        if t.zoom > 3.0 { at = at.add(r.ray.forward().scale(0.028)) }
+    }
+    let goal = bxr.input.Pose { pos: at.sub(rot.mul_vec3(grip)), rot }
+    t.hold[i].to = t.best_fit(i, goal, grip)
+    let shown = rot.mul(math.Quat.from_rotation_y(t.hold[i].late))
+    let seen = at.add(t.hold[i].off)
+    if r.flat {
+        // Rides just above the place it would go to.
+        let was = t.b.parts[p].pose.point(grip)
+        seen = was.lerp(at.add(v3(0.0, 0.011, 0.0)), 1.0 - std.f32.exp(-dt * 24.0))
+    }
+    t.b.parts[p].pose = bxr.input.Pose { pos: seen.sub(shown.mul_vec3(grip)), rot: shown }
+}
+
+/// Where a page's cursor holds a part: on top of what it points at, or against its side.
+priv fn Table.under_cursor(t: Table, i: u64, part: u32, grip: math.Vec3, rot: math.Quat) -> math.Vec3 {
+    let r = t.reach[i]
+    let way = r.ray.forward()
+    let from = r.ray.pos
+    let q = t.b.bricks[t.hold[i].slot.to_u64()]
+    let (lo, _) = t.b.span(part)
+    let foot = grip.y - lo.1.to_f32() * LAYER
+    let h = q.half()
+    let hit = from.add(way.scale(1.2))
+    let up = math.Vec3.Y
+    let far: f32 = 9.0
+    if way.y < -0.02 {
+        far = -from.y / way.y
+        hit = from.add(way.scale(far))
+        // Past the edges of the table it stays over them.
+        hit = v3(std.f32.clamp(hit.x, -0.62, 0.62), 0.0, std.f32.clamp(hit.z, -0.5, 0.52))
+    }
+    if t.aim_at(from, way, far, part) is .Some((_, d, side)) { hit = from.add(way.scale(d)); up = side }
+    if up.y > 0.7 { return hit.add(v3(0.0, foot, 0.0)) }
+    let half = rot.mul_vec3(h).abs()
+    let out = v3(up.x, 0.0, up.z).normalize_or_zero()
+    let reach = out.x.abs() * half.x + out.z.abs() * half.z
+    v3(hit.x + out.x * reach, hit.y - h.y * 0.5 + foot, hit.z + out.z * reach)
+}
+
+/// The best place for a held part among everything it could snap on to.
+priv fn Table.best_fit(mut t: Table, i: u64, at: bxr.input.Pose, grip: math.Vec3) -> Option<To> {
+    let part = t.hold[i].part
+    let point = at.point(grip)
+    let one = t.b.parts[part.to_u64()].count == 1
+    // What a plan asks for draws from further away.
+    if one && t.wanted.len() > 0 {
+        let q = t.b.bricks[t.hold[i].slot.to_u64()]
+        let best: Option<To> = .None
+        let least: f32 = 0.075
+        for k in 0..t.wanted.len() {
+            let want = t.wanted[k]
+            if want.kind != q.kind { continue }
+            let far = t.b.pose_of(t.wanted_on).point(want.middle()).distance(point)
+            if far >= least { continue }
+            least = far
+            let turn = (want.turn + 4 - q.turn) & 3
+            let lies = q.turned(turn)
+            best = .Some(To { part: t.wanted_on, fit: Fit { turn, x: want.x - lies.x, y: want.y - lies.y, z: want.z - lies.z } })
+        }
+        if best.is_some() { return best }
+        if t.fussy { return .None }
+    }
+    let best: Option<To> = .None
+    let least = std.f32.INFINITY
+    for p in 0..t.b.parts.len() {
+        let on = p.to_u32()
+        if !t.b.parts[p].live || t.b.parts[p].count == 0 && p > 0 { continue }
+        if p >= t.boss.len() || t.b.carrier(on) == part { continue }
+        let boss = t.boss[p].to_u64()
+        // Nothing snaps on to what is still falling, unless the other hand has it.
+        if boss != 0 && boss < t.loose.len() && t.loose[boss].has && t.loose[boss].moving && t.p.velocity(t.loose[boss].body).length() > 0.12 { continue }
+        let home = t.b.pose_of(on)
+        if p > 0 {
+            let s = t.ball[p]
+            let reach = s.w + 0.13
+            if home.point(v3(s.x, s.y, s.z)).distance_sq(point) > reach * reach { continue }
+        }
+        if t.b.fit_at(part, on, home.relative(at), grip) is .Some((fit, off)) {
+            if off < least && !t.in_the_way(part, on, fit) { least = off; best = .Some(To { part: on, fit }) }
+        }
+    }
+    best
+}
+
+/// Whether something loose already lies where a part would go. The grid only knows its own bricks.
+priv fn Table.in_the_way(t: Table, part: u32, on: u32, fit: Fit) -> bool {
+    let any = false
+    for p in 1..t.loose.len() { if t.loose[p].has && p.to_u32() != part { any = true; break } }
+    if !any { return false }
+    let mine = t.b.carrier(on)
+    let home = t.b.pose_of(on)
+    for k in 0..t.b.bricks.len() {
+        if t.b.part[k] != part { continue }
+        let q = t.b.bricks[k].turned(fit.turn).moved(fit.x, fit.y, fit.z)
+        let at = home.compose(q.pose())
+        let half = unturned_half(q.kind, 1.0).sub(math.Vec3.splat(0.0016))
+        for m in 0..t.b.bricks.len() {
+            let o = t.b.part[m]
+            if o == NONE || o == part || o == 0 || o == on || !t.seen[m].shown { continue }
+            let there = t.seen[m].at
+            let other = unturned_half(t.b.bricks[m].kind, 1.0)
+            let far = half.length() + other.length()
+            if at.pos.distance_sq(there.pos) > far * far { continue }
+            let boss = t.b.carrier(o)
+            if boss == mine || boss == part || boss == 0 { continue }
+            if meet(at, half, there, other) { return true }
+        }
+    }
+    false
+}
+
+/// Whether two boxes overlap, by the ways their sides face. Boxes that only pass each other's edges count
+/// as overlapping too, which is near enough here.
+priv fn meet(a: bxr.input.Pose, ha: math.Vec3, b: bxr.input.Pose, hb: math.Vec3) -> bool {
+    let d = b.pos.sub(a.pos)
+    let ax = [a.rot.mul_vec3(math.Vec3.X), a.rot.mul_vec3(math.Vec3.Y), a.rot.mul_vec3(math.Vec3.Z)]
+    let bx = [b.rot.mul_vec3(math.Vec3.X), b.rot.mul_vec3(math.Vec3.Y), b.rot.mul_vec3(math.Vec3.Z)]
+    for i in 0..6u64 {
+        let n = if i < 3 { ax[i] } else { bx[i - 3] }
+        let ra = n.dot(ax[0]).abs() * ha.x + n.dot(ax[1]).abs() * ha.y + n.dot(ax[2]).abs() * ha.z
+        let rb = n.dot(bx[0]).abs() * hb.x + n.dot(bx[1]).abs() * hb.y + n.dot(bx[2]).abs() * hb.z
+        if d.dot(n).abs() > ra + rb { return false }
+    }
+    true
+}
+
+// ── Letting go ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn Table.put_down(mut t: Table, mut w: bxr.World, i: u64, mut news: News) {
+    let part = t.hold[i].part
+    let p = part.to_u64()
+    let to = t.hold[i].to
+    let from_tray = t.hold[i].from_tray
+    let before = t.hold[i].before.clone()
+    let slot = t.hold[i].slot
+    let r = t.reach[i]
+    let at = t.b.parts[p].pose.point(t.hold[i].grip)
+    t.hold[i] = Hold {}
+    t.changed = true
+    // A click on a page over the trays, before going anywhere, isn't giving it back.
+    if t.over_trays(if r.flat { t.on_table(r) } else { at }) && !(to.is_some() && !r.flat) {
+        t.bin(part)
+        if !from_tray { t.note(move before) }
+        news.binned += 1
+        w.sound(bxr.abi.SND_DROP, t.out(at), 0.35 * t.style.loud, 1.5)
+        return
+    }
+    t.note(move before)
+    let .Some(go) = to else {
+        // Hands tremble: what is set down gently isn't thrown.
+        let v = if r.flat { math.Vec3.ZERO } else { r.speed }
+        if v.length() < 0.2 / t.zoom { v = math.Vec3.ZERO }
+        t.kicks.push(Kick { slot, linear: capped(v, 7.0), angular: if v == math.Vec3.ZERO { math.Vec3.ZERO } else { capped(r.spin, 20.0) } })
+        w.sound(bxr.abi.SND_DROP, t.out(at), 0.25 * t.style.loud, 1.3)
+        return
+    }
+    let n: u32 = 0
+    for k in 0..t.b.bricks.len() { if t.b.part[k] == part { t.send(k.to_u32(), 0.055, 0.0, 0.0); n += 1 } }
+    let first = t.b.bricks[slot.to_u64()]
+    t.b.join(part, go.part, go.fit)
+    news.snapped += n
+    if t.mirror && go.part == 0 { t.add_twins() }
+    if !t.calm { let _ = t.b.loosen() }
+    let s = spec(first.kind)
+    let big = std.f32.min((s.w * s.d * s.h).to_f32() / 24.0 + n.to_f32() * 0.05, 1.0)
+    w.sound(t.snap, t.out(at), (0.7 + 0.3 * big) * t.style.loud, 1.28 - 0.42 * big)
+    t.buzz(mut w, i, 0.85, 22.0)
+}
+
+/// Where a page's ray meets the table.
+priv fn Table.on_table(t: Table, r: Reach) -> math.Vec3 {
+    let way = r.ray.forward()
+    if way.y > -0.02 { return v3(0.0, 9.0, 0.0) }
+    r.ray.pos.add(way.scale(-r.ray.pos.y / way.y))
+}
+
+fn capped(v: math.Vec3, most: f32) -> math.Vec3 {
+    let n = v.length()
+    if n > most { v.scale(most / n) } else { v }
+}
+
+/// Puts on the other side whatever the board has on only one.
+priv fn Table.add_twins(mut t: Table) {
+    let n = t.b.bricks.len()
+    for k in 0..n {
+        if t.b.part[k] != 0 || t.b.count >= t.style.most || k >= t.seen.len() || t.seen[k].left <= 0.0 { continue }
+        let twin = t.b.bricks[k].mirrored(t.b.wide)
+        if twin == t.b.bricks[k] || !t.b.free_for(0, twin) { continue }
+        let slot = t.b.add(0, twin)
+        t.settle_in(slot)
+    }
+}
+
+// ── Hinges ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn Table.swing(mut t: Table, mut w: bxr.World, i: u64, h: bxr.input.HandState) {
+    let flap = t.hold[i].swing.to_u64()
+    let gone = flap >= t.b.parts.len() || !t.b.parts[flap].live || t.b.parts[flap].hinge == NONE
+    if gone || !(h.select.held || h.grab.held) || !t.reach[i].live {
+        let before = t.hold[i].before.clone()
+        t.hold[i] = Hold {}
+        if !gone { t.note(move before); t.changed = true }
+        return
+    }
+    let hinge = t.b.parts[flap].hinge
+    let on = t.b.brick_pose(hinge)
+    let r = t.reach[i]
+    let p = r.at
+    if r.flat {
+        // The cursor swings it on the plane across the rod.
+        let axis = on.rot.mul_vec3(math.Vec3.X)
+        let way = r.ray.forward()
+        let slant = way.dot(axis)
+        let near = if slant.abs() > 0.25 { on.pos.sub(r.ray.pos).dot(axis) / slant } else { on.pos.sub(r.ray.pos).dot(way) }
+        p = r.ray.pos.add(way.scale(near))
+    }
+    let l = on.relative(still(p)).pos.sub(v3(0.0, 0.0, STUD * 0.5))
+    if l.y * l.y + l.z * l.z < 0.00004 { return }
+    let angle = std.f32.clamp(std.f32.atan2(l.y, l.z), -OPEN_MOST, OPEN_MOST)
+    // Fifteen degrees at a time, each with a tick.
+    let step: f32 = 0.2617994
+    angle = std.f32.round(angle / step) * step
+    if angle == t.b.parts[flap].angle { return }
+    t.b.parts[flap].angle = angle
+    t.changed = true
+    t.stale = true
+    w.sound(bxr.abi.SND_CLICK, t.out(on.pos), 0.2 * t.style.loud, 1.8)
+    t.buzz(mut w, i, 0.3, 8.0)
+}

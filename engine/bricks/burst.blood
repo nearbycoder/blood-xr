@@ -1,0 +1,325 @@
+/// Knocking it all down, and playing it backwards until it stands again.
+///
+/// ```blood
+/// table.break_up()                             // from now on things can break
+/// table.shoot(mut w, muzzle, forward, 1.0)     // a bullet, wherever it hits
+/// table.blast(mut w, at, 0.2, 2.0)             // a bang, in the world
+/// table.plough(ball, 0.03, velocity, 3.0)      // something heavy on its way through, every frame
+/// table.rewind()
+/// ```
+///
+/// A brick stays where the graph of studs says until something hits it. Then it and its neighbours come
+/// off, whatever they held up falls as one piece, and that piece breaks where it lands.
+namespace bxr.bricks
+
+/// Where every brick was, a number of times a second.
+struct Reel {
+    /// What stood before it was broken.
+    before: str = ""
+    /// Slots by the order of `before`.
+    order: Vec<u32> = []
+    slots: u64 = 0
+    /// Place and turn, 7 numbers a brick, one frame after another.
+    frames: Vec<f32> = []
+    count: u64 = 0
+    /// Seconds from one frame to the next, and since the last.
+    gap: f32 = 0.0
+    clock: f32 = 0.0
+    /// Bricks that stood on the board at first.
+    stood: u32 = 0
+    /// For the way back: how far along, in frames, and seconds it takes.
+    head: f32 = 0.0
+    span: f32 = 1.0
+    gone: f32 = 0.0
+}
+
+const NUMBERS: u64 = 7
+/// Frames kept. When they are full every other one goes, so that a long game fits too.
+const FRAMES: u64 = 160
+const GAP_FIRST: f32 = 1.0 / 20.0
+
+/// From now on things can break, and it is all remembered.
+pub fn Table.break_up(mut t: Table) {
+    if t.stage != .Building { return }
+    t.let_go()
+    if t.changed { t.sync() }
+    t.reel.before = t.b.text()
+    t.reel.order = t.b.order()
+    t.reel.slots = t.b.bricks.len()
+    t.reel.stood = t.standing()
+    t.reel.count = 0
+    t.reel.gap = GAP_FIRST
+    t.reel.clock = GAP_FIRST
+    t.reel.frames.clear()
+    t.reel.frames.reserve(t.reel.slots * NUMBERS * FRAMES)
+    t.stage = .Breaking
+}
+
+/// The slots of the bricks in the order `text` writes them.
+fn Build.order(b: Build) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let told: Vec<bool> = Vec.filled(b.parts.len(), false)
+    let known: Vec<bool> = Vec.filled(b.bricks.len(), false)
+    for _ in 0..8u64 {
+        let more = false
+        for p in 0..b.parts.len() {
+            if told[p] || !b.parts[p].live || (p > 0 && b.parts[p].count == 0) { continue }
+            let hinge = b.parts[p].hinge
+            if hinge != NONE && b.alive(hinge) && !known[hinge.to_u64()] { more = true; continue }
+            told[p] = true
+            for k in 0..b.bricks.len() {
+                if b.part[k] != p.to_u32() || b.bricks[k].kind == FLAP { continue }
+                out.push(k.to_u32())
+                known[k] = true
+            }
+        }
+        if !more { break }
+    }
+    out
+}
+
+/// How much of what stood on the board has come down, 0 to 1.
+pub fn Table.fallen(t: Table) -> f32 {
+    if t.stage == .Building || t.reel.stood == 0 { return 0.0 }
+    1.0 - std.f32.min(t.standing().to_f32() / t.reel.stood.to_f32(), 1.0)
+}
+
+/// Whether anything still moves.
+pub fn Table.restless(t: Table) -> bool {
+    for p in 1..t.loose.len() { if t.loose[p].has && t.loose[p].moving { return true } }
+    false
+}
+
+/// More loose bodies than this, and pieces stop breaking up any smaller.
+const BODIES: u64 = 260
+
+/// Knocks loose every brick within `radius` of a point, on the table. `speed` pushes them along, and `out`
+/// away from the point. Returns how many.
+pub fn Table.knock(mut t: Table, at: math.Vec3, radius: f32, speed: math.Vec3, out: f32) -> u32 {
+    if t.stage == .Rewinding { return 0 }
+    let n: u32 = 0
+    for i in 0..t.b.bricks.len() {
+        let part = t.b.part[i]
+        if part == NONE || i >= t.seen.len() || !t.seen[i].shown { continue }
+        if t.held_part(t.b.carrier(part)) { continue }
+        let d = t.seen[i].at.pos.sub(at)
+        let half = unturned_half(t.seen[i].kind, 1.0)
+        let most = radius + half.length()
+        if d.length_sq() > most * most { continue }
+        let near = off_box(t.seen[i].at.rot.conjugate().mul_vec3(d.neg()), half)
+        if near > radius { continue }
+        let loose = part != 0 && t.b.parts[part.to_u64()].count == 1 && t.b.parts[part.to_u64()].hinge == NONE
+        let k = 1.0 - 0.6 * near / std.f32.max(radius, 0.0001)
+        let away = d.normalize_or_zero()
+        let u = bxr.geo.unit(bxr.geo.hash2(11, i.to_i32(), n.to_i32()))
+        let v = bxr.geo.unit(bxr.geo.hash2(12, i.to_i32(), n.to_i32()))
+        let push = speed.scale(k * (0.75 + 0.5 * u)).add(away.add(v3(u - 0.5, 0.35, v - 0.5)).scale(out * k))
+        let spin = v3(v - 0.5, u - 0.5, u * v - 0.25).scale((speed.length() + out) * 14.0)
+        if !loose {
+            if t.b.bricks[i].kind == FLAP { continue }
+            let _ = t.b.single_out(i.to_u32())
+            t.changed = true
+        }
+        if t.kicks.len() < 128 { t.kicks.push(Kick { slot: i.to_u32(), linear: push, angular: capped(spin, 40.0) }) }
+        n += 1
+    }
+    if n > 0 {
+        // Loose ones only need the push, which `sync` gives.
+        if t.changed { let _ = t.b.loosen() }
+        t.changed = true
+        for i in 0..t.kicks.len() {
+            // Whatever slept wakes up.
+            let slot = t.kicks[i].slot.to_u64()
+            let p = t.b.part[slot].to_u64()
+            if p < t.loose.len() && t.loose[p].has { t.p.wake(t.loose[p].body) }
+        }
+    }
+    n
+}
+
+/// Something heavy on its way through: whatever it is about to reach comes loose before it gets there, so
+/// that it goes on through, slowed by the bricks it takes along. Call it every frame, on the table's space.
+pub fn Table.plough(mut t: Table, at: math.Vec3, radius: f32, velocity: math.Vec3, dt: f32, out: f32 = 0.25) -> u32 {
+    let v = velocity.length()
+    if v < 0.25 { return 0 }
+    let n: u32 = 0
+    // In steps, because at speed it goes several bricks in one frame.
+    let way = v * dt * 1.6 + 0.004
+    let steps = std.num.clamp((way / (radius * 0.9)).to_u64() + 1, 1, 6)
+    for i in 0..steps {
+        let p = at.add(velocity.scale((i + 1).to_f32() / steps.to_f32() * way / v))
+        n += t.knock_fixed(p, radius * 1.04, velocity.scale(0.22), out)
+    }
+    n
+}
+
+/// As `knock`, but leaves alone what is already on its own: the thing itself will push that.
+priv fn Table.knock_fixed(mut t: Table, at: math.Vec3, radius: f32, speed: math.Vec3, out: f32) -> u32 {
+    let any = false
+    for i in 0..t.b.bricks.len() {
+        let part = t.b.part[i]
+        if part == NONE || i >= t.seen.len() || !t.seen[i].shown { continue }
+        if part != 0 && t.b.parts[part.to_u64()].count == 1 && t.b.parts[part.to_u64()].hinge == NONE { continue }
+        let d = t.seen[i].at.pos.sub(at)
+        let half = unturned_half(t.seen[i].kind, 1.0)
+        let most = radius + half.length()
+        if d.length_sq() > most * most { continue }
+        if off_box(t.seen[i].at.rot.conjugate().mul_vec3(d.neg()), half) <= radius { any = true; break }
+    }
+    if any { t.knock(at, radius, speed, out) } else { 0 }
+}
+
+/// A shot from a place in the world. Returns where it hit, in the world, or nothing if it missed. Outside of
+/// `break_up` it only breaks what it hits, and that can be undone.
+pub fn Table.shoot(mut t: Table, mut w: bxr.World, from: math.Vec3, way: math.Vec3, power: f32 = 1.0) -> Option<math.Vec3> {
+    let dir = t.into_way(way).normalize_or_zero()
+    let .Some((_, far, _)) = t.aim_at(t.into(from), dir, 30.0 / t.zoom) else { return .None }
+    let at = t.into(from).add(dir.scale(far))
+    if t.stage == .Building { t.note(t.b.text()) }
+    let _ = t.knock(at.add(dir.scale(0.006)), 0.012 + 0.016 * power, dir.scale(2.6 * power), 0.5 * power)
+    w.sound(t.clack, t.out(at), t.style.loud, 0.8)
+    .Some(t.out(at))
+}
+
+/// A bang in the world: everything within `radius` metres comes loose and flies away from it. Returns how many.
+pub fn Table.blast(mut t: Table, mut w: bxr.World, at: math.Vec3, radius: f32, power: f32 = 1.0) -> u32 {
+    if t.stage == .Building { t.note(t.b.text()) }
+    let n = t.knock(t.into(at), radius / t.zoom, math.Vec3.ZERO, 2.4 * power)
+    w.sound(bxr.abi.SND_BURST, at, 0.8 * t.style.loud, 0.8)
+    n
+}
+
+/// A piece that landed hard comes apart around the place where it hit.
+fn Table.crack(mut t: Table, part: u32, at: math.Vec3) {
+    let p = part.to_u64()
+    if !t.loose[p].has || t.p.awake_count() > BODIES { return }
+    // It goes on at the speed it had.
+    let v = t.p.velocity(t.loose[p].body).scale(0.35)
+    let had: u32 = 0
+    for i in 0..t.b.bricks.len() {
+        if t.b.part[i] != part || t.b.bricks[i].kind == FLAP { continue }
+        let d = t.seen[i].at.pos.distance(at)
+        if d > 0.034 && had > 0 { continue }
+        if d > 0.06 { continue }
+        if t.b.parts[p].count <= 1 || !t.b.parts[p].live { break }
+        let _ = t.b.single_out(i.to_u32())
+        if t.kicks.len() < 128 { t.kicks.push(Kick { slot: i.to_u32(), linear: v, angular: math.Vec3.ZERO }) }
+        had += 1
+    }
+    if had > 0 { let _ = t.b.loosen(); t.changed = true }
+}
+
+// ── There and back ─────────────────────────────────────────────────────────────────────────────
+
+fn Table.record(mut t: Table, dt: f32) {
+    t.reel.clock += dt
+    if t.reel.clock < t.reel.gap { return }
+    t.reel.clock = 0.0
+    let n = t.reel.slots * NUMBERS
+    if t.reel.count >= FRAMES {
+        // Every other frame goes, and from here on they are twice as far apart.
+        let keep = FRAMES / 2
+        for k in 0..keep { for j in 0..n { t.reel.frames[k * n + j] = t.reel.frames[k * 2 * n + j] } }
+        t.reel.frames.truncate(keep * n)
+        t.reel.count = keep
+        t.reel.gap = t.reel.gap * 2.0
+    }
+    for i in 0..t.reel.slots {
+        let at = if i < t.seen.len() { t.seen[i].at } else { bxr.input.Pose.IDENTITY }
+        t.reel.frames.push(at.pos.x)
+        t.reel.frames.push(at.pos.y)
+        t.reel.frames.push(at.pos.z)
+        t.reel.frames.push(at.rot.x)
+        t.reel.frames.push(at.rot.y)
+        t.reel.frames.push(at.rot.z)
+        t.reel.frames.push(at.rot.w)
+    }
+    t.reel.count += 1
+}
+
+/// Every brick flies back the way it came.
+pub fn Table.rewind(mut t: Table) {
+    if t.stage != .Breaking { return }
+    t.let_go()
+    if t.changed { t.sync() }
+    t.reel.clock = t.reel.gap
+    t.record(0.0)
+    // Nothing has a body on the way back.
+    for p in 0..t.loose.len() { t.drop_body(p) }
+    t.reel.head = (t.reel.count - 1).to_f32()
+    t.reel.span = std.f32.clamp(t.reel.count.to_f32() * t.reel.gap * 0.34, 1.1, 3.2)
+    t.reel.gone = 0.0
+    t.stage = .Rewinding
+}
+
+/// Seconds until everything stands again.
+pub fn Table.rewind_left(t: Table) -> f32 { if t.stage == .Rewinding { std.f32.max(t.reel.span - t.reel.gone, 0.0) } else { 0.0 } }
+
+priv fn reel_pose(frames: [f32], at: u64) -> bxr.input.Pose {
+    bxr.input.Pose { pos: v3(frames[at], frames[at + 1], frames[at + 2]), rot: math.Quat.from_xyzw(frames[at + 3], frames[at + 4], frames[at + 5], frames[at + 6]) }
+}
+
+fn Table.play_back(mut t: Table, mut w: bxr.World, dt: f32, mut news: News) {
+    t.reel.gone += dt
+    let s = std.f32.min(t.reel.gone / t.reel.span, 1.0)
+    // Off slowly, then all at once, then gently home.
+    let k = s * s * (3.0 - 2.0 * s)
+    let n = t.reel.slots * NUMBERS
+    let last = (t.reel.count - 1).to_f32()
+    let head = last * (1.0 - k)
+    let a = std.f32.floor(head).to_u64()
+    let b = std.num.min(a + 1, t.reel.count - 1)
+    let part = head - a.to_f32()
+    let moved: f32 = 0.0
+    for i in 0..std.num.min(t.reel.slots, t.seen.len()) {
+        if !t.seen[i].shown { continue }
+        let p = reel_pose(t.reel.frames, a * n + i * NUMBERS)
+        let q = reel_pose(t.reel.frames, b * n + i * NUMBERS)
+        let to = bxr.input.Pose { pos: p.pos.lerp(q.pos, part), rot: p.rot.nlerp(q.rot, part) }
+        let far = to.pos.distance(t.seen[i].at.pos)
+        moved += far
+        t.seen[i].at = to
+        // Falling into place sounds like building, very fast.
+        if far > 0.004 && t.voices > 1.0 && i % 7 == (t.reel.gone * 60.0).to_u64() % 7 {
+            t.voices -= 1.0
+            w.sound(t.snap, t.out(to.pos), 0.22 * t.style.loud, 0.8 + 0.7 * s)
+        }
+    }
+    t.voices = std.f32.min(t.voices + dt * 22.0, 5.0)
+    if s < 1.0 { return }
+    t.restore_all()
+    news.rewound = true
+    news.changed = true
+    w.sound(t.snap, t.out(math.Vec3.ZERO), t.style.loud, 0.7)
+}
+
+/// Puts the build back as it was, brick for brick.
+priv fn Table.restore_all(mut t: Table) {
+    let was: Vec<bxr.input.Pose> = []
+    for k in t.reel.order { was.push(if k.to_u64() < t.seen.len() { t.seen[k.to_u64()].at } else { bxr.input.Pose.IDENTITY }) }
+    let _ = t.b.read(t.reel.before)
+    let order = t.b.order()
+    for i in 0..order.len() {
+        let slot = order[i].to_u64()
+        while t.seen.len() <= slot { t.seen.push(Seen { body: t.root }) }
+        if i < was.len() { t.seen[slot].at = was[i] }
+        t.seen[slot].size = 1.0
+        t.seen[slot].left = 0.0
+        t.seen[slot].wait = 0.0
+    }
+    t.stage = .Building
+    t.changed = true
+    t.stale = true
+    t.reel.count = 0
+}
+
+/// Leaves everything the way it lies now, as the build to go on with.
+pub fn Table.keep_ruins(mut t: Table) {
+    if t.stage != .Breaking { return }
+    t.stage = .Building
+    t.note(t.reel.before.clone())
+    t.changed = true
+}
+
+/// The build as it was before `break_up`, as text.
+pub fn Table.before(t: Table) -> str { t.reel.before.clone() }

@@ -1,0 +1,168 @@
+/// A plan: what goes on in each step, and a small model of it on a stand beside the board. What is built already
+/// has its colours there, this step glows, and the rest is white.
+namespace brickyard
+
+/// A brick of a plan. `on` is the plan's own number of the hinge whose flap it goes on, or `NOWHERE` for the board.
+@derive(Copy)
+struct Put { q: bxr.bricks.Brick, slot: u32, step: u32, on: u32 }
+
+const NOWHERE: u32 = 0xffff_ffff
+const SCALE: f32 = 0.42
+const MOST: u64 = 48
+
+pub struct Model {
+    pub at: u32 = 0xffff_ffff
+    pub name: str = ""
+    b: bxr.bricks.Build
+    puts: Vec<Put> = []
+    pub steps: u32 = 0
+    /// The first step that lacks something. As many as `steps` when it is done.
+    pub step: u32 = 0
+    stand: bxr.Entity
+    turn: bxr.Entity
+    bodies: Vec<bxr.Entity> = []
+    extras: Vec<bxr.Entity> = []
+    spin: f32 = 0.0
+    middle: math.Vec3 = math.Vec3.ZERO
+    foot: f32 = 0.0
+    glow: f32 = 0.0
+}
+
+pub fn Model.new(mut w: bxr.World, t: bxr.bricks.Table) -> Model {
+    let stand = unseen(mut w, t.look.mesh[bxr.bricks.ROUND_2.to_u64()], t.look.gloss, 0xf6ecd8)
+    w.set_parent(stand, .Some(t.root))
+    w.set_scale(stand, v3(2.3, 0.7, 2.3))
+    w.set_name(stand, "plan stand")
+    let turn = unseen(mut w, w.mesh(bxr.geo.Mesh.new()), t.look.gloss, 0xffffff)
+    w.set_parent(turn, .Some(t.root))
+    w.set_scale(turn, math.Vec3.splat(SCALE))
+    let m = Model { b: bxr.bricks.Build.new(32, 20), stand, turn }
+    for _ in 0..MOST {
+        let e = unseen(mut w, t.look.mesh[0], t.look.gloss, 0xffffff)
+        w.set_parent(e, .Some(turn))
+        m.bodies.push(e)
+        let x = unseen(mut w, t.look.mesh[0], t.look.glass, 0xffffff)
+        w.set_parent(x, .Some(turn))
+        m.extras.push(x)
+    }
+    m
+}
+
+/// Opens a plan, or closes them all with `NOWHERE`.
+pub fn Model.open(mut m: Model, mut w: bxr.World, t: bxr.bricks.Table, i: u32) {
+    m.at = i
+    m.puts.clear()
+    m.step = 0
+    m.steps = 0
+    let on = i != NOWHERE
+    w.set_shown(m.stand, on)
+    w.set_shown(m.turn, on)
+    for k in 0..MOST { w.set_shown(m.bodies[k], false); w.set_shown(m.extras[k], false) }
+    if !on { return }
+    let p = plan(i.to_u64())
+    m.name = p.name
+    m.steps = p.steps.len().to_u32()
+    let _ = m.b.read(p.text)
+    let step: u32 = 0
+    let left = p.steps[0]
+    for s in 0..m.b.bricks.len() {
+        if m.b.part[s] == bxr.bricks.NONE || m.b.bricks[s].kind == bxr.bricks.FLAP { continue }
+        while left == 0 && step + 1 < m.steps { step += 1; left = p.steps[step.to_u64()] }
+        if left > 0 { left -= 1 }
+        let hinge = m.b.parts[m.b.part[s].to_u64()].hinge
+        m.puts.push(Put { q: m.b.bricks[s], slot: s.to_u32(), step, on: hinge })
+    }
+    let lo = v3(9.0, 9.0, 9.0)
+    let hi = v3(-9.0, -9.0, -9.0)
+    for s in 0..m.b.bricks.len() {
+        if m.b.part[s] == bxr.bricks.NONE { continue }
+        let at = m.b.brick_pose(s.to_u32()).pos
+        lo = lo.min(at)
+        hi = hi.max(at)
+    }
+    m.middle = v3((lo.x + hi.x) * 0.5, 0.0, (lo.z + hi.z) * 0.5)
+    for k in 0..std.num.min(m.b.bricks.len(), MOST) {
+        if m.b.part[k] == bxr.bricks.NONE { continue }
+        let kind = m.b.bricks[k].kind
+        let at = m.b.brick_pose(k.to_u32())
+        w.set_look(m.bodies[k], t.look.mesh[kind.to_u64()], t.look.gloss)
+        w.set_pos(m.bodies[k], at.pos.sub(m.middle))
+        w.set_rot(m.bodies[k], at.rot)
+        w.set_shown(m.bodies[k], true)
+        if !bxr.bricks.has_extra(kind) { continue }
+        w.set_look(m.extras[k], t.look.extra[kind.to_u64()], t.look.extra_material(kind))
+        w.set_pos(m.extras[k], at.pos.sub(m.middle))
+        w.set_rot(m.extras[k], at.rot)
+        w.set_shown(m.extras[k], true)
+    }
+    m.paint(mut w)
+}
+
+/// The part of the table that a brick of the plan goes on, or `NOWHERE` while its hinge isn't there.
+priv fn Model.part_for(m: Model, t: bxr.bricks.Table, p: Put) -> u32 {
+    if p.on == bxr.bricks.NONE { return 0 }
+    let slot = there(t, 0, m.b.bricks[p.on.to_u64()], true)
+    if slot == NOWHERE { NOWHERE } else { t.b.flap_of(slot) }
+}
+
+/// The brick that stands where a plan wants one, whatever its colour. Only hinges have to look the right way.
+priv fn there(t: bxr.bricks.Table, part: u32, q: bxr.bricks.Brick, turned: bool) -> u32 {
+    for i in 0..t.b.bricks.len() {
+        if t.b.part[i] != part { continue }
+        let o = t.b.bricks[i]
+        if o.kind == q.kind && o.x == q.x && o.y == q.y && o.z == q.z && (!turned || o.turn == q.turn) { return i.to_u32() }
+    }
+    NOWHERE
+}
+
+/// Looks at the table and asks for whatever is missing first. Returns whether that is a later step than before.
+pub fn Model.follow(mut m: Model, mut w: bxr.World, mut t: bxr.bricks.Table) -> bool {
+    if m.at == NOWHERE { return false }
+    t.wanted.clear()
+    let step = m.steps
+    for p in m.puts {
+        if p.step > step { break }
+        let part = m.part_for(t, p)
+        if part != NOWHERE { if there(t, part, p.q, false) != NOWHERE { continue } }
+        step = p.step
+        if part == NOWHERE { continue }
+        t.wanted_on = part
+        t.wanted.push(p.q)
+    }
+    let on = step > m.step
+    m.step = step
+    t.fussy = step < m.steps
+    t.calm = step < m.steps
+    m.paint(mut w)
+    on
+}
+
+pub fn Model.done(m: Model) -> bool { m.at != NOWHERE && m.steps > 0 && m.step >= m.steps }
+
+/// Puts this step's bricks on by itself.
+pub fn Model.help(m: Model, mut t: bxr.bricks.Table) -> u32 {
+    let all = t.wanted.clone()
+    let on = t.wanted_on
+    let n: u32 = 0
+    for q in all {
+        if !t.put(q, on) { continue }
+        n += 1
+    }
+    n
+}
+
+priv fn Model.paint(m: Model, mut w: bxr.World) {
+    for p in m.puts {
+        if p.slot.to_u64() >= MOST { continue }
+        let hex = bxr.bricks.COLOURS[p.q.colour.to_u64() % 16]
+        w.set_color(m.bodies[p.slot.to_u64()], if p.step < m.step { bxr.bricks.tinted(hex) } else if p.step == m.step { bxr.bricks.tinted(hex, 1.25) } else { bxr.bricks.tinted(0xe4ddd0) })
+    }
+}
+
+pub fn Model.step_model(mut m: Model, mut w: bxr.World, at: math.Vec3, dt: f32) {
+    if m.at == NOWHERE { return }
+    m.spin += dt * 0.5
+    w.set_pos(m.stand, at.add(v3(0.0, 0.0084, 0.0)))
+    w.set_pos(m.turn, at.add(v3(0.0, 0.0178, 0.0)))
+    w.set_rot(m.turn, math.Quat.from_rotation_y(std.f32.sin(m.spin) * 0.75 + 0.45))
+}

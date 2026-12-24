@@ -1,0 +1,156 @@
+/// Builds as text, for saving, for undoing, for plans and for agents.
+///
+/// `board 5,0,0,10,0,8 3,2,1,4,3,8; loose 120 15 -80 0 0 0 1000 0,7,0,0,0,0`
+///
+/// A brick is its kind, colour, quarter turns, and x, y and z on the grid. A piece begins with where it is:
+/// `board`; or `loose`, with its place in tenths of a millimetre and its turn in ten-thousandths; or `flap`,
+/// with the number of the hinge that holds it, counted from the first brick, and how far it is open.
+namespace bxr.bricks
+
+priv fn put(mut out: Vec<u8>, s: str) {
+    let bytes: [u8] = s
+    for c in bytes { out.push(c) }
+}
+
+priv fn put_int(mut out: Vec<u8>, v: i32) {
+    let n = if v < 0 { out.push(45u8); (0 - v).to_u32() } else { v.to_u32() }
+    let div: u32 = 1
+    while n / div >= 10 { div = div * 10 }
+    while div > 0 { out.push(48u8 + (n / div % 10).to_u8()); div = div / 10 }
+}
+
+priv fn put_brick(mut out: Vec<u8>, q: Brick) {
+    out.push(32u8)
+    let all: [i32; 6] = [q.kind.to_i32(), q.colour.to_i32(), q.turn.to_i32(), q.x, q.y, q.z]
+    for i in 0..6u64 {
+        if i > 0 { out.push(44u8) }
+        put_int(mut out, all[i])
+    }
+}
+
+/// Everything that is built, as text.
+pub fn Build.text(b: Build) -> str {
+    let out: Vec<u8> = Vec.with_capacity(b.count.to_u64() * 14 + 64)
+    // Which number each brick has in the text.
+    let number: Vec<u32> = Vec.filled(b.bricks.len(), NONE)
+    let told: Vec<bool> = Vec.filled(b.parts.len(), false)
+    let next: u32 = 0
+    // A flap comes after its hinge, however deep.
+    for _ in 0..8u64 {
+        let more = false
+        for p in 0..b.parts.len() {
+            if told[p] || !b.parts[p].live || (p > 0 && b.parts[p].count == 0) { continue }
+            let hinge = b.parts[p].hinge
+            if hinge != NONE && b.alive(hinge) && number[hinge.to_u64()] == NONE { more = true; continue }
+            told[p] = true
+            if out.len() > 0 { put(mut out, "; ") }
+            if p == 0 {
+                put(mut out, "board")
+            } else if hinge != NONE {
+                put(mut out, "flap ")
+                put_int(mut out, number[hinge.to_u64()].to_i32())
+                out.push(32u8)
+                put_int(mut out, std.f32.round(b.parts[p].angle * 1000.0).to_i32())
+            } else {
+                put(mut out, "loose")
+                let at = b.parts[p].pose
+                let all = [at.pos.x * 10000.0, at.pos.y * 10000.0, at.pos.z * 10000.0, at.rot.x * 10000.0, at.rot.y * 10000.0, at.rot.z * 10000.0, at.rot.w * 10000.0]
+                for i in 0..7u64 { out.push(32u8); put_int(mut out, std.f32.round(std.f32.clamp(all[i], -1.0e6, 1.0e6)).to_i32()) }
+            }
+            for k in 0..b.bricks.len() {
+                // The flap itself comes with its hinge.
+                if b.part[k] != p.to_u32() || b.bricks[k].kind == FLAP { continue }
+                put_brick(mut out, b.bricks[k])
+                number[k] = next
+                next += 1
+            }
+        }
+        if !more { break }
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+priv fn blank(c: u8) -> bool { c == 32u8 || c == 44u8 || c == 10u8 || c == 9u8 || c == 13u8 }
+
+priv fn digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// The next number, and where the text goes on after it.
+priv fn number_at(t: [u8], from: u64) -> Option<(i32, u64)> {
+    let at = from
+    while at < t.len && blank(t[at]) { at += 1 }
+    if at >= t.len { return .None }
+    let less = t[at] == 45u8
+    if less { at += 1 }
+    if at >= t.len || !digit(t[at]) { return .None }
+    let n: i32 = 0
+    while at < t.len && digit(t[at]) {
+        if n < 100_000_000 { n = n * 10 + (t[at] - 48u8).to_i32() }
+        at += 1
+    }
+    .Some((if less { 0 - n } else { n }, at))
+}
+
+/// Builds what a text says in place of what there is. What it can't read, or what wouldn't fit, is left
+/// out. The return is how many bricks it had room for and how many it didn't.
+pub fn Build.read(mut b: Build, s: str) -> (u32, u32) {
+    b.clear()
+    let t: [u8] = s
+    let slots: Vec<u32> = []
+    let in_: u64 = 0
+    let left: u32 = 0
+    let made: u32 = 0
+    while in_ < t.len {
+        // One piece, up to its semicolon.
+        let end = in_
+        while end < t.len && t[end] != 59u8 { end += 1 }
+        let at = in_
+        while at < end && blank(t[at]) { at += 1 }
+        let kind = if at < end { t[at] } else { 0u8 }
+        while at < end && !blank(t[at]) && !digit(t[at]) && t[at] != 45u8 { at += 1 }
+        let head: [i32; 7] = [0; 7]
+        let need: u64 = if kind == 108u8 { 7 } else if kind == 102u8 { 2 } else { 0 }
+        let fine = kind != 0u8
+        for i in 0..need {
+            let .Some((v, on)) = number_at(t, at) else { fine = false; break }
+            if on > end { fine = false; break }
+            head[i] = v
+            at = on
+        }
+        let part: u32 = 0
+        if fine && kind == 108u8 {
+            let k: f32 = 0.0001
+            let rot = math.Quat.from_xyzw(head[3].to_f32() * k, head[4].to_f32() * k, head[5].to_f32() * k, head[6].to_f32() * k).normalize_or_identity()
+            part = b.new_part(bxr.input.Pose { pos: v3(head[0].to_f32() * k, head[1].to_f32() * k, head[2].to_f32() * k), rot })
+        } else if fine && kind == 102u8 {
+            part = NONE
+            if head[0] >= 0 && head[0].to_u64() < slots.len() { part = b.flap_of(slots[head[0].to_u64()]) }
+            if part == NONE { fine = false } else { b.parts[part.to_u64()].angle = std.f32.clamp(head[1].to_f32() * 0.001, -OPEN_MOST, OPEN_MOST) }
+        }
+        while fine {
+            let v: [i32; 6] = [0; 6]
+            let whole = true
+            for i in 0..6u64 {
+                let .Some((n, on)) = number_at(t, at) else { whole = false; break }
+                if on > end { whole = false; break }
+                v[i] = n
+                at = on
+            }
+            if !whole { break }
+            if v[0] < 0 || v[0] >= KINDS.to_i32() || v[1] < 0 || v[1] >= COLOURS.len.to_i32() || made >= MOST_BRICKS { left += 1; slots.push(NONE); continue }
+            let q = Brick.new(v[0].to_u32(), v[1].to_u32(), (v[2] & 3).to_u32(), clamped(v[3]), clamped(v[4]), clamped(v[5]))
+            if !b.free_for(part, q) { left += 1; slots.push(NONE); continue }
+            slots.push(b.add(part, q))
+            made += 1
+        }
+        if part != NONE { b.drop_empty(part) }
+        in_ = end + 1
+    }
+    (made, left)
+}
+
+priv fn clamped(v: i32) -> i32 { std.num.clamp(v, -200, 200) }
+
+/// More than this stays out, so that a headset keeps up.
+pub const MOST_BRICKS: u32 = 480
+/// How far a flap opens, in radians, up and down.
+pub const OPEN_MOST: f32 = 2.4

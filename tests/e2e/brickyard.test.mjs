@@ -1,0 +1,248 @@
+// Plays demos/brickyard with the mouse, by touch and in an emulated headset.
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import test from 'node:test';
+import * as abi from '../../host/abi.js';
+import { open } from './browser.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
+
+// The middle of the board, on a page and for eyes at 1.6 m.
+const PAGE = [0, 0.92, -0.70];
+const HERE = [0, 0.94, -0.70];
+const BUTTON = [0.495, 0.02, 0.215];
+/** Where the trays have a 2x2 brick, and a place on the castle's pond for it. */
+const TRAY = [-0.1755, 0.022, 0.306];
+const POND = [0.168, 0.008, 0.144];
+const PUT = /(^| )3,0,\d,22,1,15( |;|$)/;
+
+async function visit(options) {
+  const it = await open('/demos/brickyard/', options);
+  const app = () => Object.defineProperty(window, 'app', { get: () => document.querySelector('blood-xr')?.app, configurable: true });
+  await it.page.addInitScript(app);
+  await it.page.evaluate(app);
+  return it;
+}
+
+/** Waits until the castle has built itself. */
+async function settled(page) {
+  await page.waitForFunction(() => window.app?.frames > 5);
+  await page.waitForTimeout(2200);
+}
+
+/** Where a point of the table is on the page. */
+const onPage = (page, [x, y, z], at = PAGE) => page.evaluate(([p, views]) => {
+  const { input } = window.app.x;
+  const through = (at, v) => [0, 1, 2, 3].map((r) => [0, 1, 2, 3].reduce((n, c) => n + input[at + c * 4 + r] * v[c], 0));
+  const clip = through(views + 16, through(views, [...p, 1]));
+  return { x: (clip[0] / clip[3] * 0.5 + 0.5) * innerWidth, y: (0.5 - clip[1] / clip[3] * 0.5) * innerHeight };
+}, [[x + at[0], y + at[1], z + at[2]], abi.IN_VIEWS]);
+
+const saved = (page, key) => page.evaluate((k) => localStorage[Object.keys(localStorage).find((name) => name.endsWith(`brickyard.wasm:${k}`))] ?? '', key);
+const until = (page, key, what) => page.waitForFunction(([k, source]) => {
+  const name = Object.keys(localStorage).find((n) => n.endsWith(`brickyard.wasm:${k}`));
+  return name && new RegExp(source).test(localStorage[name]);
+}, [key, what.source], { timeout: 15000 });
+
+async function press(page, { x, y }) {
+  await page.mouse.move(x, y);
+  await page.waitForTimeout(70);
+  await page.mouse.down();
+  await page.waitForTimeout(70);
+  await page.mouse.up();
+  await page.waitForTimeout(120);
+}
+
+/** What the world asks to have drawn for each eye. */
+const light = async (page) => {
+  const s = await page.evaluate(([draws, triangles]) => ({ draws: window.app.x.out[draws], triangles: window.app.x.out[triangles], both: { ...window.app.renderer.stats } }), [abi.OUT_DRAWS, abi.OUT_TRIANGLES]);
+  assert.ok(s.draws < 150 && s.triangles < 300000, JSON.stringify(s));
+  return s;
+};
+
+test('with a mouse: a brick snaps on, is there again next time, and cannons bring it all down', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  await settled(page);
+  await page.screenshot({ path: 'dist/shots/brickyard-flat.png' });
+  await light(page);
+  const a = await onPage(page, TRAY);
+  const b = await onPage(page, POND);
+  await page.mouse.move(a.x, a.y);
+  await page.waitForTimeout(80);
+  await page.mouse.down();
+  await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 8 });
+  await page.mouse.move(b.x, b.y, { steps: 8 });
+  await page.waitForTimeout(350);
+  await page.screenshot({ path: 'dist/shots/brickyard-ghost.png' });
+  await page.mouse.up();
+  await until(page, 'build', PUT);
+
+  // Into the castle and out again, with the panel's red button.
+  const table = await light(page);
+  await press(page, { x: 84, y: 205 });
+  await page.waitForTimeout(1500);
+  await page.screenshot({ path: 'dist/shots/brickyard-inside.png' });
+  const inside = await light(page);
+  assert.ok(inside.draws < table.draws - 15, `there are no trays inside: ${JSON.stringify([table, inside])}`);
+
+  await page.reload();
+  await settled(page);
+  // The brick is really there: another one dropped at the same place lands on top of it.
+  await page.mouse.move(a.x, a.y);
+  await page.waitForTimeout(80);
+  await page.mouse.down();
+  await page.mouse.move(b.x, b.y - 12, { steps: 12 });
+  await page.waitForTimeout(350);
+  await page.mouse.up();
+  await until(page, 'build', /(^| )3,0,\d,\d+,4,\d+( |;|$)/);
+  assert.match(await saved(page, 'build'), PUT);
+  await press(page, await onPage(page, BUTTON));
+  await page.waitForTimeout(250);
+  for (const [x, y] of [[-0.2, 0.05], [0.24, 0.05], [0, 0.05], [-0.1, 0.05], [0.1, 0.05], [-0.2, 0.02], [0.24, 0.02], [-0.05, 0.03], [0.05, 0.02], [0.12, 0.02], [-0.12, 0.02], [0, 0.02], [0.2, 0.02], [-0.16, 0.02]]) {
+    await press(page, await onPage(page, [x, y, 0.02]));
+    if (x === 0 && y === 0.05) await page.screenshot({ path: 'dist/shots/brickyard-cannons.png' });
+  }
+  await until(page, 'best1', /^\d+$/);
+  await light(page);
+  await page.screenshot({ path: 'dist/shots/brickyard-down.png' });
+  await press(page, await onPage(page, BUTTON));
+  await page.waitForTimeout(3800);
+  await page.screenshot({ path: 'dist/shots/brickyard-rewound.png' });
+  assert.match(await saved(page, 'build'), PUT, 'a demolition changes nothing that was built');
+  assert.deepEqual(errors, []);
+});
+
+/** Drives a page's emulated controller so that its fingertips are at a place of the table, pointing down. */
+async function reach(page, hand, [x, y, z], trigger, ms = 250, at = HERE) {
+  await page.evaluate(async ([hand, to, trigger, ms]) => {
+    const c = window.headset.controllers[hand];
+    c.quaternion.set(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
+    c.updateButtonValue('trigger', trigger ? 1 : 0);
+    const from = [c.position.x, c.position.y, c.position.z];
+    const start = performance.now();
+    for (let k = 0; k < 1;) {
+      await new Promise((done) => setTimeout(done, 8));
+      k = Math.min((performance.now() - start) / ms, 1);
+      c.position.set(...from.map((v, i) => v + (to[i] - v) * k));
+    }
+  }, [hand, [x + at[0], y + at[1] + 0.045, z + at[2]], trigger, ms]);
+}
+
+/** Takes a 2x2 brick out of the trays and puts it on the pond. */
+async function place(page, at = HERE) {
+  const above = ([x, y, z], up = 0.12) => [x, y + up, z];
+  await reach(page, 'right', above(TRAY), false, 250, at);
+  await reach(page, 'right', TRAY, false, 200, at);
+  await reach(page, 'right', TRAY, true, 80, at);
+  await reach(page, 'right', above(TRAY), true, 150, at);
+  await reach(page, 'right', above(POND, 0.10), true, 350, at);
+  await reach(page, 'right', above(POND, 0.024), true, 250, at);
+  await reach(page, 'right', above(POND, 0.024), true, 150, at);
+  await page.screenshot({ path: `dist/shots/brickyard-hold-${at === HERE ? 'vr' : 'ar'}.png` });
+  await reach(page, 'right', above(POND, 0.024), false, 80, at);
+  await reach(page, 'right', above(POND, 0.2), false, 200, at);
+}
+
+const lookDown = (page) => page.evaluate(() => window.headset.quaternion.set(-0.27, 0, 0, 0.963));
+
+test('in VR: a brick out of the trays, a finger on the red button, a cannon in each hand', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await lookDown(page);
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
+  await page.waitForTimeout(1800);
+  await reach(page, 'left', [-0.2, 0.2, 0.2], false);
+  await place(page);
+  await until(page, 'build', PUT);
+  await light(page);
+  // A finger's width into the red button.
+  await reach(page, 'right', [BUTTON[0], 0.08, BUTTON[2]], false);
+  await reach(page, 'right', [BUTTON[0], -0.005, BUTTON[2]], false, 200);
+  await reach(page, 'right', [BUTTON[0], 0.15, BUTTON[2]], false, 200);
+  // The cannons follow the hands. Both fire, at one part of the castle after another.
+  await page.evaluate(() => {
+    window.fire = async (left, right, y) => {
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      for (const [hand, x, to] of [['left', -0.25, left], ['right', 0.25, right]]) {
+        const c = window.headset.controllers[hand];
+        c.position.set(x, 1.3, -0.15);
+        const d = [to - x, y - 1.3, -0.70 + 0.15];
+        const pitch = Math.atan2(d[1], Math.hypot(d[0], d[2]));
+        const yaw = Math.atan2(-d[0], -d[2]);
+        const [sy, cy, sp, cp] = [Math.sin(yaw / 2), Math.cos(yaw / 2), Math.sin(pitch / 2), Math.cos(pitch / 2)];
+        c.quaternion.set(cy * sp, sy * cp, -sy * sp, cy * cp);
+      }
+      const pull = (v) => { for (const hand of ['left', 'right']) window.headset.controllers[hand].updateButtonValue('trigger', v); };
+      await wait(300);
+      pull(1);
+      await wait(160);
+      pull(0);
+    };
+  });
+  await page.evaluate(() => window.fire(-0.2, 0.24, 1.03));
+  await page.screenshot({ path: 'dist/shots/brickyard-vr-cannons.png' });
+  for (const [a, b] of [[-0.2, 0.24], [-0.05, 0.05], [-0.12, 0.12], [-0.2, 0.24], [0, 0], [-0.1, 0.16], [-0.16, 0.1]]) {
+    await page.evaluate(([a, b]) => window.fire(a, b, 0.97), [a, b]);
+    await page.waitForTimeout(250);
+  }
+  await until(page, 'best1', /^\d+$/);
+  await light(page);
+  await page.screenshot({ path: 'dist/shots/brickyard-vr-down.png' });
+  assert.deepEqual(errors, []);
+});
+
+test('in a real room it lies on the table that is there', async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await page.addInitScript({ content: `
+    window.headset = new IWER.XRDevice({ ...IWER.metaQuest3, environmentBlendModes: { 'immersive-vr': 'opaque', 'immersive-ar': 'alpha-blend' } });
+    window.headset.installRuntime({ forceInstall: true });
+    window.headset.position.set(0, 1.6, 0);
+    const planes = new Set();
+    const plane = async (session, pos, x, z, semanticLabel) => {
+      const floor = await session.requestReferenceSpace('local-floor');
+      const planeSpace = floor.getOffsetReferenceSpace(new XRRigidTransform({ x: pos[0], y: pos[1], z: pos[2] }));
+      const polygon = [[-x, -z], [x, -z], [x, z], [-x, z]].map(([x, z]) => ({ x, y: 0, z }));
+      planes.add({ planeSpace, polygon, semanticLabel, orientation: 'horizontal', lastChangedTime: 1 });
+    };
+    window.furnish = async (session) => {
+      await plane(session, [0, 0, 0], 3, 3, 'floor');
+      await plane(session, [0.1, 0.72, -0.95], 1.0, 0.5, 'table');
+    };
+    Object.defineProperty(XRFrame.prototype, 'detectedPlanes', { get: () => planes });` });
+  await page.reload();
+  await lookDown(page);
+  await page.getByRole('button', { name: 'Enter AR' }).click();
+  await page.waitForFunction(() => window.app?.session);
+  await page.evaluate(() => window.furnish(window.app.session));
+  await page.waitForTimeout(3200);
+  await page.screenshot({ path: 'dist/shots/brickyard-ar.png' });
+  // On the table's top, as near to its front edge as the brickyard's own top fits.
+  await place(page, [0, 0.72 + 0.028, -0.95 + 0.5 - 0.365 - 0.06]);
+  await until(page, 'build', PUT);
+  assert.deepEqual(errors, []);
+});
+
+test('on a phone everything is in view, and a finger picks up bricks', async (t) => {
+  const { page, errors, close } = await visit({ viewport: { width: 390, height: 780 } });
+  t.after(close);
+  await settled(page);
+  await page.screenshot({ path: 'dist/shots/brickyard-phone.png' });
+  const wide = [await onPage(page, [-0.38, 0, 0.36]), await onPage(page, [0.54, 0, 0.215])];
+  assert.ok(wide[0].x > 0 && wide[1].x < 390, `it reaches from ${wide[0].x} to ${wide[1].x}`);
+  const cdp = await page.context().newCDPSession(page);
+  const touch = (type, p) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: p ? [p] : [] });
+  const a = await onPage(page, TRAY);
+  const b = await onPage(page, POND);
+  await touch('touchStart', a);
+  for (let i = 1; i <= 16; i++) {
+    await touch('touchMove', { x: a.x + (b.x - a.x) * i / 16, y: a.y + (b.y - a.y) * i / 16 });
+    await page.waitForTimeout(16);
+  }
+  await page.waitForTimeout(500);
+  await touch('touchEnd');
+  await until(page, 'build', PUT);
+  assert.deepEqual(errors, []);
+});
