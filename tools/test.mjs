@@ -6,7 +6,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { toolEnv } from './build.mjs';
@@ -83,6 +83,7 @@ const PARTS = {
   'live-panel-move': ['by a ray|by hand|a list'],
   'agents-log': ['step by step'],
   'agents-panel': ['with controllers'],
+  site: ['what is written can be read'],
   xr: ['refresh rate measured|allocates nothing'],
   slicer: ['whole song', 'in a headset|bare hands'],
   viscera: ['classic round', 'in a headset'],
@@ -90,11 +91,21 @@ const PARTS = {
 
 const nodeTest = (...args) => [process.execPath, '--test', '--test-reporter=spec', ...args];
 
+/**
+ * The tests written in Blood, a suite for each package that has any. Two processes can't share what Blood
+ * keeps of its work, so each has a folder of its own.
+ */
+function bloodTests() {
+  const written = (folder) => globSync(`${folder}/*.blood`, { cwd: root }).some((f) => /^test "/m.test(readFileSync(join(root, f), 'utf8')));
+  return globSync('{engine,demos,fixtures}/**/package.blood', { cwd: root }).map(dirname).filter(written).sort().map((folder) => (
+    { name: folder, file: 'blood', runs: [['blood', 'test', folder, '--db', join('dist/test-db', folder.replaceAll('/', '-'))]] }));
+}
+
 /** Every suite. Each is one process, or a few that must follow one another. */
 function suites(software) {
   const list = [
-    // `blood` refuses to test while it is checking, so these two take turns.
-    { name: 'blood', runs: [['blood', 'check'], ['blood', 'test']] },
+    { name: 'check', runs: [['blood', 'check']], silent: true },
+    ...bloodTests(),
     { name: 'unit', runs: [nodeTest(...globSync(['host/**/*.test.mjs', 'tests/unit/*.test.mjs'], { cwd: root }))] },
   ];
   for (const file of globSync('tests/e2e/*.test.mjs', { cwd: root }).sort()) {
@@ -191,7 +202,7 @@ async function main() {
   if (values.build || chosen.some((s) => s.browser)) {
     const failed = buildAll();
     const seconds = ((performance.now() - began) / 1000).toFixed(1);
-    console.log(`${failed.length ? '✖' : '✔'} build         ${String(packages().length).padStart(4)} built${' '.repeat(15)}${seconds.padStart(6)} s`);
+    console.log(`${failed.length ? '✖' : '✔'} build              ${String(packages().length).padStart(4)} built${' '.repeat(15)}${seconds.padStart(6)} s`);
     if (failed.length) {
       console.error(failed.join('\n'));
       process.exit(1);
@@ -218,7 +229,7 @@ async function main() {
   const lane = async () => {
     for (let suite; !stopping && (suite = queue.shift());) {
       if (suite.why) {
-        console.log(`– ${suite.name.padEnd(13)} skipped: ${suite.why}`);
+        console.log(`– ${suite.name.padEnd(18)} skipped: ${suite.why}`);
         continue;
       }
       const start = performance.now();
@@ -231,17 +242,17 @@ async function main() {
         if (!ok) break;
       }
       const second = again.includes(suite);
-      writeFileSync(join(logs, `${suite.name}${second ? '.again' : ''}.log`), text);
+      writeFileSync(join(logs, `${suite.name.replaceAll('/', '-')}${second ? '.again' : ''}.log`), text);
       if (stopping) return;
       const n = count(text);
       // Some need what only one kind of computer has, and say so themselves.
       if (ok && !n.pass && n.skipped) {
         total.skipped += n.skipped;
-        console.log(`– ${suite.name.padEnd(13)} skipped: ${text.match(/# (?!SKIP)(.+)$/m)?.[1] ?? 'see its log'}`);
+        console.log(`– ${suite.name.padEnd(18)} skipped: ${text.match(/# (?!SKIP)(.+)$/m)?.[1] ?? 'see its log'}`);
         continue;
       }
       // A suite that ran nothing would otherwise look like one that passed.
-      if (ok && !n.pass) {
+      if (ok && !n.pass && !suite.silent) {
         ok = false;
         text += '\nno test ran\n';
       }
@@ -249,8 +260,8 @@ async function main() {
       if (!retry) for (const key of Object.keys(total)) total[key] += n[key];
       const seconds = ((performance.now() - start) / 1000).toFixed(1);
       times[suite.name] = Number(seconds);
-      const counts = `${String(n.pass).padStart(4)} passed${n.fail ? `, ${n.fail} failed` : ''}${n.skipped ? `, ${n.skipped} skipped` : ''}`;
-      console.log(`${ok ? '✔' : retry ? '↻' : '✖'} ${suite.name.padEnd(13)}${counts.padEnd(24)}${seconds.padStart(6)} s${second ? ', on its second try' : retry ? ', runs again at the end' : ''}`);
+      const counts = suite.silent ? (ok ? '     sound' : '') : `${String(n.pass).padStart(4)} passed${n.fail ? `, ${n.fail} failed` : ''}${n.skipped ? `, ${n.skipped} skipped` : ''}`;
+      console.log(`${ok ? '✔' : retry ? '↻' : '✖'} ${suite.name.padEnd(18)}${counts.padEnd(24)}${seconds.padStart(6)} s${second ? ', on its second try' : retry ? ', runs again at the end' : ''}`);
       if (!ok) {
         (retry ? again : broken).push(retry ? suite : suite.name);
         console.log(reason(text));

@@ -128,7 +128,8 @@ async function unreadable(p, where) {
   }, [png, texts, where]);
 }
 
-test('what is written can be read, whatever is running behind it', async (t) => {
+// It reads every page from top to bottom, which takes most of a minute on a machine with nothing else to do.
+test('what is written can be read, whatever is running behind it', { timeout: 240_000 }, async (t) => {
   const { page: p, close } = await open('/dist/site/');
   t.after(close);
   await settled(p);
