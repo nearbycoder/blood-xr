@@ -18,7 +18,9 @@ pub struct Thing {
     /// The gun it was made for, by number.
     pub gun: u32
     pub body: bxr.phys.BodyId
+    /// Its shape, and whether that is a model that may not have arrived yet.
     pub bits: Vec<Bit>
+    pub model: bool = false
     /// Rounds in it, and how many it takes.
     pub count: u32
     pub holds: u32
@@ -70,15 +72,31 @@ pub struct Things {
     pub crates: Vec<Crate> = []
     pub metal: Pen
     pub satin: Pen
+    /// The models of rounds and cases, a stock of each kind, and the eye they are drawn for.
+    ammo: Ammo
+    live: Vec<Pen>
+    spent: Vec<Pen>
+    ready: bool = false
+    eye: math.Vec3 = math.Vec3.ZERO
 }
+
+/// The names in rounds.json, whose order is a round's number.
+const CALIBRES: [str; 9] = ["9mm", "45", "38", "45-long", "12-gauge", "30-lever", "30-rifle", "22-rifle", "ball"]
 
 /// The colours of what a round is made of.
 const BRASS: u32 = 0xd8a94e
 const COPPER: u32 = 0xc27a4a
 const LEAD: u32 = 0x7d8086
 
-pub fn Things.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look) -> Things {
-    let t = Things { metal: Pen.new(mut w, l.rod, l.metal, 330), satin: Pen.new(mut w, l.rod, l.satin, 150) }
+pub fn Things.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, room: u32) -> Things {
+    let ammo = Ammo.new(mut w, CALIBRES, room)
+    let live: Vec<Pen> = []
+    let spent: Vec<Pen> = []
+    for i in 0..CALIBRES.len {
+        live.push(Pen.new(mut w, ammo.round[i], ammo.material, 36))
+        spent.push(Pen.new(mut w, ammo.case[i], ammo.material, 36))
+    }
+    let t = Things { metal: Pen.new(mut w, l.rod, l.metal, 330), satin: Pen.new(mut w, l.rod, l.satin, 150), ammo, live, spent }
     for i in 0..MOST_LOOSE {
         let body = p.add(small(Round {}, parked(i)))
         p.lull(body)
@@ -117,6 +135,14 @@ pub fn Things.pick_up(mut t: Things, mut p: bxr.phys.Physics, i: u64) {
 
 /// Draws one round. +Y of `pose` runs from its base to its tip, and its place is the middle of the case.
 pub fn Things.draw_round(mut t: Things, mut w: bxr.World, r: Round, pose: bxr.input.Pose, live: bool, glow: f32 = 1.0) {
+    let kind = r.kind.to_u64()
+    if t.ready && pose.pos.distance(t.eye) < 2.6 && (live || r.case > 0.002) {
+        let rot = pose.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI))
+        let at = if r.case < 0.002 { pose.pos.sub(pose.rot.mul_vec3(v3(0.0, r.wide, 0.0))) } else { pose.point(v3(0.0, r.case * -0.5, 0.0)) }
+        let white = bxr.rgba(glow, glow, glow, 1.0)
+        if live { t.live[kind].put(mut w, at, rot, math.Vec3.ONE, white, 0.0) } else { t.spent[kind].put(mut w, at, rot, math.Vec3.ONE, white, 0.0) }
+        return
+    }
     if r.case < 0.002 {
         if live { t.metal.put(mut w, pose.pos, pose.rot, math.Vec3.splat(r.wide * 2.0), tint(LEAD, glow), r.wide) }
         return
@@ -158,9 +184,11 @@ priv fn own_lumps(lumps: [Lump], at: bxr.input.Pose) -> Vec<Lump> {
     out
 }
 
-pub fn Things.add(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, kind: Kind, gun: u32, a: Arm, home: bxr.input.Pose) {
+pub fn Things.add(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, kind: Kind, gun: u32, g: Gun, home: bxr.input.Pose) {
+    let a: view Arm = g.arm
+    let fitted = kind == .Magazine && g.skin.len() != 0
     let lumps: Vec<Lump> = match kind {
-        .Magazine => own_lumps(a.parts[MAGAZINE].lumps, a.magwell)
+        .Magazine => if fitted { own_lumps([magazine_box(a)], a.magwell) } else { own_lumps(a.parts[MAGAZINE].lumps, a.magwell) }
         .Loader => [
             rod_lump(0.017, 0.010, v3(0.0, 0.0, 0.0), 5)
             rod_lump(0.009, 0.026, v3(0.0, -0.016, 0.0), 0)
@@ -179,7 +207,16 @@ pub fn Things.add(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, l: L
         ]
     }
     let bits: Vec<Bit> = []
-    dress(mut w, l, lumps, 0, mut bits)
+    if fitted {
+        let e = w.spawn(g.skin[0].parts[MAGAZINE], g.skin[0].material, math.Vec3.ZERO)
+        let at = a.magwell.relative(bxr.input.Pose.IDENTITY)
+        bits.push(Bit { entity: e, role: 0, lump: Lump { form: .Box, at: at.pos, half: math.Vec3.ONE, rot: at.rot, round: 0.0, look: 0 } })
+    } else if kind == .Loader || kind == .Strip {
+        // Both are modelled with the rounds' tips along -Z. A loader is held with them up, a strip with them away.
+        let e = w.spawn(if kind == .Loader { t.ammo.loader } else { t.ammo.clip }, t.ammo.material, math.Vec3.ZERO)
+        let rot = if kind == .Loader { math.Quat.from_rotation_x(std.f32.HALF_PI) } else { math.Quat.from_rotation_y(std.f32.PI) }
+        bits.push(Bit { entity: e, role: 0, lump: Lump { form: .Box, at: math.Vec3.ZERO, half: math.Vec3.ONE, rot, round: 0.0, look: 0 } })
+    } else { dress(mut w, l, lumps, 0, mut bits) }
     let lo = math.Vec3.splat(9.0)
     let hi = math.Vec3.splat(-9.0)
     for one in lumps {
@@ -197,7 +234,7 @@ pub fn Things.add(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, l: L
         layer: LAYER_THING, hits: LAYER_FIXED | LAYER_THING
     }, [bxr.phys.Piece { shape: .Box { half }, pos: mid, mass }])
     let holds: u32 = match kind { .Flask => 0, .Strip => 5, .Loader => 6, .Magazine => a.holds }
-    t.all.push(Thing { kind, gun, body, bits, count: holds, holds, home, pose: home, half, mid })
+    t.all.push(Thing { kind, gun, body, bits, count: holds, holds, home, pose: home, half, mid, model: fitted || kind == .Loader || kind == .Strip })
 }
 
 /// A rod that stands along the thing's own +Y.
@@ -209,12 +246,12 @@ priv fn rod_lump(radius: f32, long: f32, at: math.Vec3, look: u32) -> Lump {
 pub fn Thing.seat_of(t: Thing, r: Round, i: u32) -> bxr.input.Pose {
     match t.kind {
         .Loader => {
-            let a = i.to_f32() * std.f32.TAU / 6.0
-            still(v3(std.f32.cos(a) * 0.0112, 0.004 + r.case * 0.5, std.f32.sin(a) * 0.0112))
+            let a = std.f32.HALF_PI + i.to_f32() * std.f32.TAU / 6.0
+            still(v3(std.f32.cos(a) * 0.01237, r.case * 0.5, std.f32.sin(a) * 0.01237))
         }
         .Strip => {
-            let y = (i.to_f32() - 2.0) * 0.0128
-            bxr.input.Pose { pos: v3(0.0, y, 0.0030 + r.case * 0.5), rot: along(math.Vec3.Z) }
+            let y = (i.to_f32() - 2.0) * 0.0121
+            bxr.input.Pose { pos: v3(0.0, y, r.case * 0.5), rot: along(math.Vec3.Z) }
         }
         _ => still(math.Vec3.ZERO)
     }
@@ -222,6 +259,12 @@ pub fn Thing.seat_of(t: Thing, r: Round, i: u32) -> bxr.input.Pose {
 
 /// The lips of a magazine, where rounds go in: in its own space, pointing the way a round does.
 pub fn Thing.lips(t: Thing, a: Arm, r: Round) -> bxr.input.Pose {
+    if a.stack_count > 0 {
+        // Said by the model. The place of a round is the middle of its case.
+        let top = a.magwell.relative(a.stack)
+        let way = top.rot.mul_vec3(math.Vec3.Z.neg())
+        return bxr.input.Pose { pos: top.pos.add(way.scale(r.case * 0.5)), rot: along(way) }
+    }
     // A round lies level in the gun when the magazine is in it.
     let ahead = a.magwell.rot.conjugate().mul_vec3(math.Vec3.Z.neg())
     let up: f32 = if a.feed == .Clip { -1.0 } else { 1.0 }
@@ -230,7 +273,7 @@ pub fn Thing.lips(t: Thing, a: Arm, r: Round) -> bxr.input.Pose {
 
 /// Puts a thing's stand-in shapes where it is, with the rounds one can see in it.
 pub fn Things.draw(mut t: Things, mut w: bxr.World, i: u64, arms: [Gun]) {
-    let there = !t.all[i].away
+    let there = !t.all[i].away && (!t.all[i].model || if t.all[i].kind == .Magazine { arms[t.all[i].gun.to_u64()].ready() } else { t.ready })
     let pose = t.all[i].pose
     for b in t.all[i].bits {
         if w.shown(b.entity) != there { w.set_shown(b.entity, there) }
@@ -250,8 +293,19 @@ pub fn Things.draw_rounds(mut t: Things, mut w: bxr.World, p: bxr.phys.Physics, 
         if t.all[i].kind == .Magazine {
             // The one on top. In a gun it is seen when the bolt is back.
             if n == 0 { continue }
-            let at = t.all[i].lips(guns[t.all[i].gun.to_u64()].arm, r)
-            t.draw_round(mut w, r, pose.compose(at), true)
+            let g = t.all[i].gun.to_u64()
+            if !guns[g].ready() || pose.pos.distance(t.eye) > 2.0 { continue }
+            let at = t.all[i].lips(guns[g].arm, r)
+            // Those below show at the lips and through the holes in its side.
+            let few = std.num.min(n, std.num.min(guns[g].arm.stack_count, if t.all[i].inside && guns[g].magazine == i.to_u32() && guns[g].out == 0.0 { 1 } else { 3 }))
+            let step = guns[g].arm.magwell.rot.conjugate().mul_vec3(guns[g].arm.stack_step)
+            let side = guns[g].arm.stack_zig
+            for k in 0..std.num.max(few, 1) {
+                let zig = if side == 0.0 { 0.0 } else if (n - k) % 2 == 0 { side } else { -side }
+                let own = at
+                own.pos = at.pos.add(step.scale(k.to_f32())).add(v3(zig, 0.0, 0.0))
+                t.draw_round(mut w, r, pose.compose(own), true)
+            }
             continue
         }
         for k in 0..n {
@@ -312,4 +366,19 @@ pub fn Things.draw_crates(mut t: Things, mut w: bxr.World, rounds: [Round]) {
     }
 }
 
-pub fn Things.done(mut t: Things, mut w: bxr.World) { t.metal.done(mut w); t.satin.done(mut w) }
+pub fn Things.begin(mut t: Things, w: bxr.World, eye: math.Vec3) {
+    t.eye = eye
+    if !t.ready { t.ready = t.ammo.ready(w) }
+}
+
+pub fn Things.done(mut t: Things, mut w: bxr.World) {
+    t.metal.done(mut w)
+    t.satin.done(mut w)
+    for i in 0..t.live.len() { t.live[i].done(mut w); t.spent[i].done(mut w) }
+}
+
+/// What a modelled magazine bumps with.
+priv fn magazine_box(a: Arm) -> Lump {
+    let long = if a.feed == .Clip { 0.075 } else if a.long { 0.17 } else { 0.115 }
+    Lump { form: .Box, at: a.magwell.point(v3(0.0, -long * 0.42, 0.0)), half: v3(if a.long { 0.012 } else { 0.0095 }, long * 0.5, if a.long { 0.030 } else { 0.017 }), rot: a.magwell.rot, round: 0.0, look: 0 }
+}
