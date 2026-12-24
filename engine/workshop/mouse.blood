@@ -1,0 +1,185 @@
+/// A page has a cursor and one button for two claws. It points at a part, and what the button does follows from
+/// that: a click is a blow, holding a part pulls it off, and holding the body carries the car.
+namespace bxr.workshop
+
+/// Longer than a click.
+const HOLD: f32 = 0.20
+
+struct Mouse {
+    down: bool = false
+    /// Seconds it has been down, or since it came up.
+    clock: f32 = 9.0
+    /// The arm that does it.
+    arm: u64 = 1
+    on: Grip = .Nothing
+    /// What it points at, in the bay and on the car.
+    at: math.Vec3 = math.Vec3.ZERO
+    local: math.Vec3 = math.Vec3.ZERO
+    took: bool = false
+    /// Seconds until a blow lands, or below 0.
+    lunge: f32 = -1.0
+    /// From the place under the cursor to the middle of what it carries.
+    carry: math.Vec3 = math.Vec3.ZERO
+    push: f32 = 0.0
+}
+
+/// Where a ray first meets a box about `mid`, as metres along it.
+fn ray_box(o: math.Vec3,d: math.Vec3,mid: math.Vec3,half: math.Vec3) -> Option<f32> {
+    let near: f32= 0.0
+    let far: f32=99.0
+    for k in 0..3u64 {
+        let (a,b,h)=match k { 0 => (o.x-mid.x,d.x,half.x), 1 => (o.y-mid.y,d.y,half.y), _ => (o.z-mid.z,d.z,half.z) }
+        if b.abs()<0.00001 { if a.abs()>h { return .None }; continue }
+        let p=(-h-a)/b
+        let q=(h-a)/b
+        near=std.f32.max(near,std.f32.min(p,q))
+        far=std.f32.min(far,std.f32.max(p,q))
+    }
+    if near>far || near<=0.0 { .None } else { .Some(near) }
+}
+
+/// Things that are carried move on a slope from the floor before the player up into the rollers, so that a
+/// drag towards them is all it takes.
+fn on_slope(o: math.Vec3,d: math.Vec3) -> math.Vec3 {
+    let n=v(0.0,1.0,0.27).normalize_or_zero()
+    let foot=v(0.0,0.35,-4.7)
+    let down=d.dot(n)
+    let t=if down< -0.02 { foot.sub(o).dot(n)/down } else { 99.0 }
+    let p=o.add(d.scale(std.f32.clamp(t,0.0,99.0)))
+    if p.z<ROLL+0.6 || t>=99.0 {
+        let to=if d.z< -0.05 { (ROLL+0.6-o.z)/d.z } else { 9.0 }
+        p=o.add(d.scale(to))
+    }
+    v(std.f32.clamp(p.x,-3.4,3.4),std.f32.clamp(p.y,0.1,2.6),std.f32.clamp(p.z,ROLL+0.6,-2.6))
+}
+
+/// What is under the cursor.
+fn Game.look(mut g: Game,o: math.Vec3,d: math.Vec3) {
+    let (at,rot)=g.stand()
+    let origin=at.sub(rot.mul_vec3(center()))
+    let back=rot.conjugate()
+    let from=back.mul_vec3(o.sub(origin))
+    let way=back.mul_vec3(d)
+    let far: f32=90.0
+    let on: Grip = .Nothing
+    if g.standing() || g.mill.stage==.Chewing {
+        let size=g.wreck[0].make.size
+        for (mid,half) in [(v(0.0,0.62,0.0),v(0.90,0.34,2.2)),(v(0.0,1.18,-0.22),v(0.66,0.27,0.82))] {
+            if ray_box(from,way,mid.mul(size),half.mul(size)) is .Some(t) { if t<far { far=t; on=.Body } }
+        }
+        if g.mill.stage==.Waiting {
+            // A part lies on the body, so it wins if it is hardly behind it.
+            let part=far+0.16
+            for i in 0..PIECES {
+                if !g.wreck[0].reachable(i) { continue }
+                let p=g.wreck[0].pieces[i]
+                if ray_box(from,way,p.mount.mul(size),p.half.mul(size).add(math.Vec3.splat(0.02))) is .Some(t) {
+                    let t=if i>=FLAPS { t-0.12 } else { t }
+                    if t<part { part=t; far=std.f32.max(t,0.1); on=.Fixed(i) }
+                }
+            }
+        }
+    }
+    if g.wreck.len()>0 {
+        for i in 0..PIECES {
+            if g.wreck[0].pieces[i].at!=.Loose { continue }
+            let (p,q)=g.phys.pose(g.wreck[0].pieces[i].body)
+            let b=q.conjugate()
+            if ray_box(b.mul_vec3(o.sub(p)),b.mul_vec3(d),O,g.wreck[0].pieces[i].half.add(math.Vec3.splat(0.09))) is .Some(t) {
+                if t<far { far=t; on=.Prize(i) }
+            }
+        }
+    }
+    g.mouse.on=on
+    g.mouse.at=if on==.Nothing { on_slope(o,d) } else { o.add(d.scale(far)) }
+    g.mouse.local=back.mul_vec3(g.mouse.at.sub(at))
+}
+
+/// Where each claw goes, and whether it closes.
+fn Game.steer(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) -> [(math.Vec3,bool); 2] {
+    let d=f.desktop
+    let lens=f.views[0].proj
+    let way=f.head.rot.mul_vec3(v(d.cursor.x/lens.x_axis.x,d.cursor.y/lens.y_axis.y,-1.0)).normalize_or_zero()
+    // A finger presses with the page's right hand and moves no mouse button.
+    let press=((d.buttons | f.hands[1].buttons)&bxr.abi.BTN_TRIGGER)!=0 || (d.keys&bxr.abi.KEY_SPACE)!=0
+    if !g.mouse.down && g.mouse.lunge<0.0 { g.look(f.head.pos,way) }
+    let (at,rot)=g.stand()
+    g.mouse.clock+=f.dt
+    if press && !g.mouse.down {
+        g.mouse.down=true
+        g.mouse.clock=0.0
+        g.mouse.took=false
+        g.mouse.push=0.0
+        g.mouse.arm=if g.mouse.at.x<(if g.mouse.on==.Nothing { 0.0 } else { at.x*0.5 }) { 0 } else { 1 }
+    }
+    if !press && g.mouse.down {
+        g.mouse.down=false
+        if !g.mouse.took && g.mouse.on!=.Nothing && !(g.mouse.on is .Prize(_)) { g.mouse.lunge=0.07 }
+        g.mouse.clock=0.0
+    }
+    let i=g.mouse.arm
+    // What it points at, wherever the car has got to since.
+    let spot=if g.mouse.on is .Fixed(_) || g.mouse.on==.Body { at.add(rot.mul_vec3(g.mouse.local)) } else { g.mouse.at }
+    let near=f.head.pos.sub(spot).normalize_or_zero()
+    let to=[(rest(-1.0),false),(rest(1.0),false)]
+    // Before a press the nearer claw comes along, a step away.
+    let hover=if spot.x<at.x*0.5 { 0u64 } else { 1 }
+    if !g.mouse.down && g.mouse.lunge<0.0 {
+        let side=SIDES[hover]
+        // While the mill eats there is nothing to reach for, only something to watch.
+        let off: f32=if g.mill.stage==.Waiting { 1.0 } else { 2.6 }
+        to[hover]=(spot.add(near.scale(0.75*off)).add(v(side*0.42*off,0.22,0.0)),false)
+        return to
+    }
+    if g.mouse.lunge>=0.0 {
+        to[i]=(spot.sub(near.scale(0.25)),true)
+        g.mouse.lunge-=f.dt
+        if g.mouse.lunge<0.0 {
+            g.mouse.lunge= -1.0
+            g.arms[i].fist=true
+            if g.mill.stage==.Chewing { g.shove(mut w,spot) }
+            else if g.standing() {
+                let origin=at.sub(rot.mul_vec3(center()))
+                g.blow(mut w,origin,rot,spot,g.mouse.local.add(center()),rot.conjugate().mul_vec3(way),0.33)
+                g.phys.impulse_at(g.body,way.scale(420.0),spot)
+            }
+        }
+        return to
+    }
+    if !g.mouse.took {
+        to[i]=(spot.add(near.scale(std.f32.max(0.0,0.3-g.mouse.clock*2.0))),g.mouse.clock>0.06)
+        if g.mouse.clock>HOLD && g.mouse.on!=.Nothing && g.mill.stage!=.Chewing {
+            g.mouse.took=true
+            g.mouse.carry=O
+            g.grasp(mut w,i,g.mouse.on,spot)
+            if g.mouse.on==.Body {
+                // The other claw takes the other side.
+                let far=v(-g.mouse.local.x,g.mouse.local.y,g.mouse.local.z)
+                let wide=v(far.x+(if far.x<g.mouse.local.x { -0.5 } else { 0.5 }),far.y,far.z)
+                g.grasp(mut w,1-i,.Body,at.add(rot.mul_vec3(wide.max(v(-0.9,-0.3,-2.0)).min(v(0.9,0.5,2.0)))))
+            }
+            g.mouse.carry=at.sub(on_slope(f.head.pos,way))
+        }
+        return to
+    }
+    g.mouse.push=std.f32.clamp(g.mouse.push+d.move_z*4.5*f.dt-d.wheel*0.22,-5.0,2.5)
+    let along=on_slope(f.head.pos,way).add(v(0.0,-0.09*g.mouse.push,g.mouse.push))
+    match g.arms[i].grip {
+        .Body => {
+            // The place it was taken by stays under the cursor, and the lift comes by itself.
+            let ease_in=std.f32.exp(-g.mouse.clock*1.6)
+            let goal=along.add(v(g.mouse.carry.x,0.0,g.mouse.carry.z).scale(ease_in*0.8)).add(v(0.0,0.42,0.0))
+            for k in 0..2u64 { to[k]=(goal.add(rot.mul_vec3(g.arms[k].anchor)),true) }
+        }
+        .Fixed(_) => {
+            // On the plane through the part that faces the player.
+            let n=f.head.rot.mul_vec3(math.Vec3.Z)
+            let hold=at.add(rot.mul_vec3(g.arms[i].anchor))
+            let t=hold.sub(f.head.pos).dot(n)/std.f32.min(way.dot(n),-0.1)
+            to[i]=(f.head.pos.add(way.scale(t)).add(v(0.0,0.0,-0.3*std.f32.min(g.mouse.push,0.0)+0.5*std.f32.max(g.mouse.push,0.0))),true)
+        }
+        .Prize(_) => { to[i]=(along.add(v(0.0,0.5,0.0)),true) }
+        .Nothing => { to[i]=(along.add(v(0.0,0.6,0.0)),true) }
+    }
+    to
+}

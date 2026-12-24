@@ -1,0 +1,313 @@
+/// The rollers. A car goes in a bite at a time and shows it, chokes on its own engine if that was left in, and
+/// what gas does in there is as bad as it sounds.
+namespace bxr.workshop
+
+@derive(Copy, Eq)
+enum Course { Waiting, Chewing, Sweeping, Leaving }
+
+@derive(Copy)
+struct Mill {
+    stage: Course = .Waiting
+    /// How much of the car is in, 0 to 1, and how much the last bite took hold of.
+    share: f32 = 0.0
+    gulp: f32 = 0.0
+    bite: f32 = 0.0
+    /// Seconds since it took the car, and where it took it from.
+    clock: f32 = 0.0
+    from: math.Vec3 = math.Vec3.ZERO
+    turn: math.Quat = math.Quat.IDENTITY
+    way: math.Quat = math.Quat.IDENTITY
+    /// Radians a second.
+    spin: f32 = 0.5
+    roll: f32 = 0.0
+    /// Blows until it lets go of the engine, and whether it has choked on this car before.
+    jam: u32 = 0
+    choked: bool = false
+    /// Seconds of being out of order.
+    stall: f32 = 0.0
+    wait: f32 = 0.0
+    shake: f32 = 0.0
+}
+
+/// Half the length and half the width of a car of the first make.
+const LONG: f32 = 2.23
+const WIDE: f32 = 0.93
+
+/// Half of what a car takes up along z and along x, turned like this.
+fn Wreck.span(d: Wreck,rot: math.Quat) -> (f32,f32) {
+    let ahead=rot.mul_vec3(math.Vec3.Z)
+    let long=LONG*d.make.size.z
+    let wide=WIDE*d.make.size.x
+    (ahead.z.abs()*long+ahead.x.abs()*wide,ahead.x.abs()*long+ahead.z.abs()*wide)
+}
+/// Bites it takes to eat one.
+const BITES: f32 = 14.0
+
+/// Takes the car that is standing there back up, if the mill hasn't got it, and lets the next one down.
+pub fn Game.hoist(mut g: Game,mut w: bxr.World) {
+    if !g.standing() { return }
+    g.mill.stage=.Leaving
+    g.mill.wait=1.1
+    g.falling=false
+    for a in mut g.arms { if a.on_car() { a.grip=.Nothing; a.fist=true } }
+    w.sound(g.voice.fall,start().add(v(0.0,2.6,0.0)),0.8,1.3)
+}
+
+/// Where the car is and how it is turned. In the mill the mill moves it, and nothing else does.
+fn Game.stand(g: Game) -> (math.Vec3,math.Quat) {
+    if g.mill.stage!=.Chewing { return g.phys.pose(g.body) }
+    let (deep,_)=g.wreck[0].span(g.mill.way)
+    let to=v(0.0,NIP+0.04+0.03*g.mill.shake,ROLL+deep+0.62-g.mill.share*(2.0*deep+0.45))
+    let t=ease(g.mill.clock*2.4)
+    // It bucks as it is pulled in, and what is still outside is lifted.
+    let buck=rx(-0.16*std.f32.min(g.mill.share*1.6,1.0)+0.05*g.mill.shake*std.f32.sin(g.mill.clock*47.0)).mul(rz(0.035*g.mill.shake*std.f32.sin(g.mill.clock*31.0)))
+    (g.mill.from.lerp(to,t),g.mill.turn.slerp(buck.mul(g.mill.way),t))
+}
+
+/// Whether something as wide as a car's piece at a place is where the rollers get hold of it.
+fn in_mouth(p: math.Vec3) -> bool { p.z<ROLL+1.45 && p.x.abs()<2.75 && p.y> -0.45 && p.y<3.1 }
+
+fn Game.take_car(mut g: Game,mut w: bxr.World,at: math.Vec3,rot: math.Quat) {
+    // Whichever side of it is nearest goes in first.
+    let ahead=rot.mul_vec3(math.Vec3.Z)
+    let way=ry(std.f32.round(std.f32.atan2(ahead.x,ahead.z)/std.f32.HALF_PI)*std.f32.HALF_PI)
+    let spin=g.mill.spin
+    g.mill=Mill { stage:.Chewing, from:at, turn:rot, way, spin, bite:0.35 }
+    g.phys.release(g.body,O,O)
+    g.phys.teleport(g.body,v(35.0,FLOOR+2.0,-9.0),I)
+    g.phys.lull(g.body)
+    for a in mut g.arms { if a.grip==.Body || a.holds_fixed() { a.grip=.Nothing; a.fist=true } }
+    for p in mut g.wreck[0].pieces { p.pull=0.0 }
+    w.sound(g.voice.bite,at,1.0,0.6)
+    for i in 0..2u32 { w.haptic(i,0.8,140.0) }
+}
+
+/// Where the rollers meet the car, in the car's own space.
+fn Game.nip(g: Game) -> math.Vec3 {
+    let (deep,broad)=g.wreck[0].span(g.mill.way)
+    let p=v(std.f32.sin(g.phase*21.0)*0.72*broad,0.0,(2.0*std.f32.clamp(g.mill.share,0.0,1.0)-1.0)*deep)
+    g.mill.way.conjugate().mul_vec3(p).add(v(0.0,1.12*g.wreck[0].make.size.y,0.0))
+}
+
+/// One bite: something gives, sparks come out between the rollers, and they are slowed by it.
+fn Game.chomp(mut g: Game,mut w: bxr.World,origin: math.Vec3,rot: math.Quat,more: f32) {
+    let voice=g.voice
+    let nip=g.nip()
+    g.mill.gulp+=more
+    g.mill.shake=1.0
+    g.mill.spin*=0.42
+    g.wreck[0].strike(mut w,mut g.phys,voice,origin,rot,nip,g.mill.way.conjugate().mul_vec3(v(0.0,-0.95,-0.3)),0.41)
+    let x=std.f32.sin(g.phase*7.0)*1.5
+    // The whole mouth lights up with it.
+    w.env.lamp=bxr.Lamp { pos:v(x*0.6,NIP+0.35,ROLL+2.1), reach:5.0, color:v(9.0,2.9,0.5) }
+    for k in 0..2u64 {
+        g.wreck[0].sparks.burst(v(x*SIDES[k],NIP,ROLL+0.72),v(SIDES[k]*0.25,0.55,1.0),26,bxr.anim.Burst { spread:0.5,radius:0.35,speed:7.5,life:0.8,size:1.5 })
+    }
+    w.sound(voice.bite,v(x,NIP,ROLL+0.6),1.0,0.86+0.28*std.f32.fract(g.phase*3.7))
+    for i in 0..2u32 { w.haptic(i,0.5,70.0) }
+}
+
+fn Game.chew(mut g: Game,mut w: bxr.World,pushed: bool,dt: f32) {
+    let (at,rot)=g.stand()
+    let origin=at.sub(rot.mul_vec3(center()))
+    g.mill.clock+=dt
+    g.mill.shake*=std.f32.exp(-dt*7.0)
+    if g.mill.stall>0.0 { return }
+    if g.mill.jam>0 {
+        // It strains at it, and in the end it wins by itself.
+        g.mill.wait+=dt
+        g.mill.shake=0.5+0.5*std.f32.sin(g.mill.wait*34.0)
+        if g.mill.wait>7.0 { g.mill.jam=0; g.mill.wait=0.0; g.chomp(mut w,origin,rot,0.08) }
+        return
+    }
+    g.mill.bite-=dt*(if pushed { 1.75 } else { 1.0 })
+    if g.mill.bite<=0.0 {
+        g.mill.bite=0.31
+        g.chomp(mut w,origin,rot,1.0/(BITES*std.f32.min(g.wreck[0].make.tough,1.5)))
+    }
+    g.mill.share+=(g.mill.gulp-g.mill.share)*std.f32.min(dt*9.0,1.0)
+    // What it had on it goes with it.
+    if g.wreck[0].make.gas && g.wreck[0].pieces[BOTTLE].at==.On && g.mill.share>0.30 {
+        g.wreck[0].pieces[BOTTLE].at=.Gone
+        g.wreck[0].show_piece(mut w,BOTTLE,false)
+        g.explode(mut w,v(0.0,NIP+0.6,ROLL+1.1),true)
+        return
+    }
+    if g.wreck[0].make.jams && !g.mill.choked && g.wreck[0].pieces[MOTOR].at==.On && g.mill.share>0.42 {
+        g.mill.choked=true
+        g.mill.jam=3
+        g.mill.wait=0.0
+        g.tally.jams+=1
+        w.sound(g.voice.jam,v(0.0,2.6,ROLL+1.2),1.0,1.0)
+        for i in 0..2u32 { w.haptic(i,1.0,180.0) }
+    }
+    if g.mill.share>=0.985 { g.swallowed(mut w) }
+}
+
+/// A blow at what hangs out of the rollers drives it in.
+fn Game.shove(mut g: Game,mut w: bxr.World,point: math.Vec3) {
+    let (at,rot)=g.stand()
+    let origin=at.sub(rot.mul_vec3(center()))
+    g.tally.at=point
+    if g.mill.jam>0 {
+        g.mill.jam-=1
+        w.sound(g.voice.blow,point,1.0,0.75+0.12*(3-g.mill.jam).to_f32())
+        g.wreck[0].sparks.burst(point,v(0.0,0.6,1.0),36,bxr.anim.Burst { spread:0.6,speed:6.0,life:0.6,size:1.2 })
+        if g.mill.jam==0 {
+            g.tally.freed+=1
+            g.chomp(mut w,origin,rot,0.14)
+            w.sound(g.voice.hiss,v(0.0,NIP,ROLL+1.0),1.0,0.8)
+        }
+        return
+    }
+    g.chomp(mut w,origin,rot,0.07)
+    g.mill.bite=0.29
+}
+
+fn Game.swallowed(mut g: Game,mut w: bxr.World) {
+    g.tally.crushed+=1
+    g.tally.at=v(0.0,NIP+0.6,ROLL+1.3)
+    g.mill.stage=.Sweeping
+    g.mill.wait=1.25
+    g.wreck[0].appear(mut w,false)
+    g.car.show(mut w,false)
+    if g.shadow is .Some(e) { w.set_shown(e,false) }
+    let n: f32=0.0
+    for i in 0..PIECES {
+        if g.wreck[0].pieces[i].at==.On { g.wreck[0].pieces[i].at=.Gone }
+        // What was left lying goes in after it, one behind the other.
+        if g.wreck[0].pieces[i].at==.Loose && i!=BOTTLE {
+            let (p,_)=g.phys.pose(g.wreck[0].pieces[i].body)
+            g.wreck[0].pieces[i].at=.Swept
+            g.wreck[0].pieces[i].from=p
+            g.wreck[0].pieces[i].clock= -n
+            n+=0.13
+            g.mill.wait+=0.13
+        }
+    }
+    w.sound(g.voice.land,v(0.0,0.5,ROLL-0.4),0.9,0.7)
+    for i in 0..2u32 { w.haptic(i,0.7,160.0) }
+}
+
+/// Pieces on their way in, and the ones that somebody has just brought.
+fn Game.swallow_pieces(mut g: Game,mut w: bxr.World,dt: f32) {
+    if g.wreck.len()==0 { return }
+    for i in 0..PIECES {
+        let now=g.wreck[0].pieces[i].at
+        if (now==.Loose || now==.Held) && g.active.mill && g.mill.stall<=0.0 {
+            let (p,_)=g.phys.pose(g.wreck[0].pieces[i].body)
+            if !in_mouth(p) { continue }
+            for a in mut g.arms { if a.holds(i) { a.grip=.Nothing; a.fist=true } }
+            if i==BOTTLE {
+                g.wreck[0].pieces[i].at=.Gone
+                g.wreck[0].show_piece(mut w,i,false)
+                g.explode(mut w,v(p.x,NIP+0.5,ROLL+1.1),true)
+                continue
+            }
+            g.wreck[0].pieces[i].from=p
+            g.wreck[0].pieces[i].clock=0.0
+            if g.wreck[0].pieces[i].milled { g.wreck[0].pieces[i].at=.Swept; continue }
+            g.wreck[0].pieces[i].at=.Eaten
+            g.tally.fed+=1
+            g.tally.fed_of[g.wreck[0].pieces[i].kind]+=1
+            g.tally.at=p
+            continue
+        }
+        if now!=.Eaten && now!=.Swept { continue }
+        let before=g.wreck[0].pieces[i].clock
+        let t=before+dt*(if now==.Swept { 2.3 } else { 2.6 })
+        g.wreck[0].pieces[i].clock=t
+        let from=g.wreck[0].pieces[i].from
+        let to=v(from.x*0.75,NIP,ROLL-0.35)
+        let k=std.f32.clamp(t,0.0,1.0)
+        let up: f32=if now==.Swept { 1.5*k*(1.0-k)*4.0 } else { 0.0 }
+        let (_,q)=g.phys.pose(g.wreck[0].pieces[i].body)
+        let scale=g.wreck[0].make.size
+        // Pressed flat as it goes through.
+        scale.y*=1.0-0.75*ease((k-0.55)*2.4)
+        g.wreck[0].place_piece(mut w,i,from.lerp(to,k*k*0.6+k*0.4).add(v(0.0,up,0.0)),q.slerp(I,k),scale)
+        if before<0.62 && t>=0.62 {
+            let mouth=v(to.x,NIP,ROLL+0.7)
+            g.mill.spin*=0.6
+            g.wreck[0].sparks.burst(mouth,v(0.0,0.6,1.0),22,bxr.anim.Burst { spread:0.5,speed:6.5,life:0.6,size:1.15 })
+            w.sound(g.voice.bite,mouth,0.8,1.15+0.05*(i%5).to_f32())
+            w.env.lamp=bxr.Lamp { pos:mouth.add(v(0.0,0.2,0.3)), reach:3.0, color:v(3.5,0.69,0.08) }
+            if now==.Eaten { for h in 0..2u32 { w.haptic(h,0.4,60.0) } } else { g.tally.swept+=1 }
+        }
+        if t>=1.0 {
+            g.wreck[0].pieces[i].at=.Gone
+            g.wreck[0].show_piece(mut w,i,false)
+        }
+    }
+}
+
+/// Gas goes off. Close to a car it takes everything off it at once.
+fn Game.explode(mut g: Game,mut w: bxr.World,p: math.Vec3,inside: bool) {
+    let voice=g.voice
+    g.boom=p
+    g.blast=0.0
+    g.tally.blasts+=1
+    g.tally.at=p
+    g.wreck[0].fuse= -1.0
+    w.sound(voice.boom,p,1.0,1.0)
+    for i in 0..2u32 { w.haptic(i,1.0,260.0) }
+    g.wreck[0].sparks.burst(p,math.Vec3.Y,110,bxr.anim.Burst { spread:1.0,speed:11.0,life:0.95,size:1.7 })
+    if inside { g.tally.mishaps+=1; g.mill.stall=5.0; g.mill.spin=0.0 }
+    let (at,rot)=g.stand()
+    let origin=at.sub(rot.mul_vec3(center()))
+    if g.standing() && at.distance(p)<3.4 {
+        for i in 0..PIECES {
+            if i==BOTTLE || !g.wreck[0].reachable(i) || i==MOTOR { continue }
+            for a in mut g.arms { if a.holds(i) { a.grip=.Nothing; a.fist=true } }
+            let out=rot.mul_vec3(g.wreck[0].pieces[i].out)
+            g.wreck[0].free(i,mut g.phys,origin,rot,out.scale(4.2).add(v(0.0,4.0+0.4*(i%3).to_f32(),1.0)),v(out.z*7.0,3.0,-out.x*7.0))
+        }
+        for k in 0..4u64 { if g.wreck[0].whole[k] { g.wreck[0].shatter(mut w,mut g.phys,voice,k,origin,rot) } }
+        for x in SIDES { g.wreck[0].strike(mut w,mut g.phys,voice,origin,rot,v(x*0.4,1.3,x*0.5),v(-x*0.2,-1.0,0.0),0.39) }
+        for a in mut g.arms { if a.grip==.Body { a.grip=.Nothing; a.fist=true } }
+        g.phys.release(g.body,v(0.0,4.6,-0.4),v(0.5,0.6,0.9))
+    }
+    for i in 0..PIECES {
+        if g.wreck[0].pieces[i].at!=.Loose { continue }
+        let (q,_)=g.phys.pose(g.wreck[0].pieces[i].body)
+        let away=q.sub(p)
+        let far=away.length()
+        if far>4.5 || far<0.01 { continue }
+        let push=away.scale((1.0-far/4.5)*6.0/far).add(v(0.0,2.6,0.0))
+        g.phys.set_velocity(g.wreck[0].pieces[i].body,g.phys.velocity(g.wreck[0].pieces[i].body).add(push),v(push.z,2.0,-push.x))
+    }
+}
+
+/// The fireball, which is over before anybody has looked at it.
+fn Game.burn(mut g: Game,mut w: bxr.World,dt: f32) {
+    g.blast+=dt
+    let t=g.blast/0.42
+    for k in 0..g.fire.len() {
+        let on=t<1.0
+        w.set_shown(g.fire[k],on)
+        if !on { continue }
+        let s=(0.5+1.9*ease(t*1.5))*(if k==0 { 1.0 } else { 0.62 })
+        w.set_pos(g.fire[k],g.boom.add(v(0.0,0.5*t+0.3*k.to_f32(),0.0)))
+        w.set_scale(g.fire[k],math.Vec3.splat(s))
+        w.set_param(g.fire[k],-t*t)
+    }
+    if t<1.4 { w.env.lamp=bxr.Lamp { pos:g.boom.add(v(0.0,0.4,0.6)), reach:8.0, color:v(30.0,9.0,1.6).scale(std.f32.max(1.0-t/1.4,0.0)) } }
+}
+
+fn Game.turn_rollers(mut g: Game,mut w: bxr.World,dt: f32) {
+    g.mill.stall=std.f32.max(g.mill.stall-dt,0.0)
+    let stuck=g.mill.stall>0.0 || (g.mill.stage==.Chewing && g.mill.jam>0)
+    let to: f32=if stuck { 0.0 } else if g.mill.stage==.Waiting { 0.55 } else { 3.1 }
+    g.mill.spin+=(to-g.mill.spin)*std.f32.min(dt*(if stuck { 14.0 } else { 4.5 }),1.0)
+    g.phase+=dt*g.mill.spin
+    let judder=if stuck { 0.02*std.f32.sin(g.mill.wait*41.0) } else { 0.0 }
+    for j in 0..g.rollers.len() {
+        g.rollers[j].place(mut w,v(0.0,if j==0 { 0.08 } else { 2.15 },ROLL),rx(SIDES[j]*(g.phase+judder)))
+    }
+    g.mill.roll-=dt
+    if g.mill.roll<=0.0 && g.rollers.len()>0 && g.voice.roll!=0 && g.mill.spin>0.2 {
+        let busy=g.mill.stage!=.Waiting
+        g.mill.roll=if busy { 0.24 } else { 0.42 }
+        w.sound(g.voice.roll,v(0.0,NIP,ROLL+0.5),if busy { 0.95 } else { 0.30 },0.62+g.mill.spin*0.14)
+    }
+}
