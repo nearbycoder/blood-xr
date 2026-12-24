@@ -30,7 +30,9 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
 
 1. **Nothing allocates in a warm frame**, in Blood or JavaScript. Blood tests assert it with
    `std.perf.heap_allocs()`. In JavaScript: no closures, spreads, array literals, destructured
-   iterables or `for...of` on hot paths.
+   iterables or `for...of` on hot paths. Make pools in `setup` with `World.spawn_hidden`: the world's own buffers are
+   as large as it needs from the first frame, however much is shown at once. What is hidden, or has a scale of zero,
+   is neither moved with its parent nor drawn.
 2. **One draw per mesh and material**, instanced. Entities stay sorted, so a frame is one pass.
 3. **Both eyes in one pass** where multiview exists. Cull once against both eyes.
 4. **Render straight to the headset's buffer.** An intermediate target loses MSAA and foveation.
@@ -63,7 +65,9 @@ defaults and for showing the right controller model.
 
 Experiences read intent, such as `grab` or `select`, from `bxr.input`, which maps a trigger, a
 pinch, a gaze-and-pinch and a mouse click to the same action. On a flat page the host drives the
-right-hand record from the mouse, so an experience works without a headset and without extra code.
+right-hand record from the mouse, so an experience works without a headset and without extra code. That hand hangs
+beside the eye. Where small things matter, `Frame.sight()` is the line from the eye through the cursor. Hints that
+name a wheel or a right click should ask `Frame.device` first: it is `DEVICE_PHONE` once somebody used a finger.
 
 ## Packages
 
@@ -276,7 +280,7 @@ createQuality(xr, renderer)                     // { update(now, pose), use(leve
 // host/flat/controls.js
 createFlatControls(canvas, options)             // { write(input, width, height, dt), distance, dispose() }
 // host/audio/audio.js, host/audio/music.js
-createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z), load(id, bytes) }
+createAudio()                                   // { resume(), listen(input), play(id, gain, pitch, x, y, z, carry), load(id, bytes) }
 createTrack({ audio, bpm, seed })               // { start(), stop(), resume(beat), position() }
 // host/assets/index.js
 createLoader({ renderer, experience, audio })   // { handle(url, kind, id), dispose() }

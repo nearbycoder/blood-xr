@@ -200,7 +200,9 @@ pub fn Basket.update(mut b: Basket, mut w: bxr.World, was: math.Vec3, at: math.V
 ```
 
 The sound comes from the ring, so in a headset you can hear where it is. Nothing is loaded for it:
-the engine makes a set of sounds itself.
+the engine makes a set of sounds itself. A sound is as loud as its number says up to a metre away. A bell or
+a howl should be heard from further off: the last argument is how many metres it carries at full strength, as in
+`w.sound(bell, tower, 0.8, 1.0, 5.0)`.
 
 Connect it in `game.blood` the same way. In the `Game` struct:
 
@@ -322,6 +324,10 @@ blood test demos/basket
 
 This plays the game in a pretend headset, without a browser. It also runs the check that frames don't
 allocate.
+
+What appears later, such as sparks, enemies or a score, is made in `setup` with `w.spawn_hidden(mesh, material)` or
+with `Text.new(…, room)`, whose `room` is the most letters it will hold. Hidden things cost nothing, and the first
+frame that shows them all allocates nothing, so there is nothing to rehearse.
 
 ## Next
 
