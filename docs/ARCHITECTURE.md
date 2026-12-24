@@ -43,6 +43,7 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
 - **`World.join(pieces)`** makes one mesh of still things in different materials, and nothing looks different: each vertex
   names its material. Things of one shade join, and for `SHADE_MADE` of one pattern. Colours can still be changed with
   `update_material`. A pixel costs a little more than with one material, so join what would be many draws, not two.
+  With `plain` it also leaves out patterns and varnish: that is for far shapes.
 - **`World.set_far(near, far, metres)`** draws a thing as something plainer from a distance on, for `spawn_batch` with
   `set_batch_far`. The entities stay what they were, so hiding, moving and picking them works as before.
 - **`Mesh.coarse(cell)`** makes such a shape. **`Mesh.seen_from(eyes)`** takes out triangles that turn their back on
