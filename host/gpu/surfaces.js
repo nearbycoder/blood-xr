@@ -275,7 +275,8 @@ fn inlay(tint: vec3f, uv: vec2f, world: vec3f, n: vec3f, v: vec3f) -> vec4f {
 // Unpacks the tangent that a mesh for SHADE_FINE keeps in the last bits of its uvs.
 fn tangent_of(normal: vec3f, uv: vec2f) -> vec4f {
   let last = fract(uv * 32768.0);
-  let n = normalize(normal);
+  // In ten bits, as WebGL stores it: where z is about 0, rounding decides which of two frames it is.
+  let n = normalize(floor(normalize(normal) * 511.0 + 0.5) / 511.0);
   let s = select(-1.0, 1.0, n.z >= 0.0);
   let a = -1.0 / (s + n.z);
   let b = n.x * n.y * a;
