@@ -1,0 +1,150 @@
+/// Small solid things that are knocked loose: chips, clods, splinters, empty cases. They tumble, bounce and lie
+/// still until they shrink away. A fixed pool in one draw, as large as the game asks for.
+namespace bxr.play
+
+@derive(Copy)
+priv struct Chip {
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    spin: math.Vec3 = math.Vec3.ZERO
+    size: f32 = 0.01
+    tint: u32 = 0xffff_ffff
+    age: f32 = 0.0
+    live: bool = false
+    still: bool = false
+    /// How often it has bounced.
+    rung: u32 = 0
+}
+
+pub struct Chips {
+    /// Seconds that one lasts.
+    pub life: f32 = 1.5
+    /// How high the middle of one lies over the ground, times its size.
+    pub lies: f32 = 0.5
+    /// Where one hit the ground hard for the first time in this frame, for the sound of it.
+    pub rang: Option<math.Vec3> = .None
+    batch: bxr.Batch
+    priv all: Vec<Chip>
+    /// The ground under each.
+    priv floors: Vec<f32>
+    priv next: u64 = 0
+    priv rng: bxr.anim.Rng
+}
+
+/// Flakes of something, with room for `most`. The oldest makes way.
+pub fn Chips.new(mut w: bxr.World, most: u64 = 64) -> Chips {
+    let material = w.material(bxr.Material { flags: bxr.abi.MATF_LAMP, roughness: 0.95 })
+    w.name_material(material, "chips")
+    let mesh = w.mesh(flake())
+    Chips.of(mut w, mesh, material, most)
+}
+
+/// The same with a shape of the game's own, one metre long. Each has a colour of its own over the material's.
+pub fn Chips.of(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, most: u64, life: f32 = 1.5, lies: f32 = 0.5) -> Chips {
+    Chips { life, lies, batch: pool(mut w, mesh, material, most), all: Vec.filled(most, Chip {}), floors: Vec.filled(most, 0.0), rng: bxr.anim.Rng.new(5) }
+}
+
+/// Throws one, `size` metres long. `spin` is its axis times radians a second.
+pub fn Chips.throw(mut c: Chips, at: math.Vec3, vel: math.Vec3, size: f32, tint: u32, spin: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY) {
+    if c.all.len() == 0 { return }
+    c.all[c.next] = Chip { pos: at, vel, rot, spin, size, tint, live: true }
+    c.next = after(c.next, c.all.len())
+}
+
+/// Knocks `count` of them out of something, along `way` and about as large as `size`, of `color` in linear light.
+pub fn Chips.burst(mut c: Chips, at: math.Vec3, way: math.Vec3, count: u64, speed: f32, size: f32, color: math.Vec3) {
+    for _ in 0..count {
+        let shade = c.rng.range(0.6, 1.1)
+        let vel = way.scale(speed * c.rng.range(0.4, 1.2)).add(c.rng.in_sphere().scale(speed * 0.55))
+        c.throw(at.add(c.rng.in_sphere().scale(size)), vel, size * c.rng.range(0.4, 1.5), bxr.rgba(color.x * shade, color.y * shade, color.z * shade, 1.0), c.rng.in_sphere().scale(20.0))
+    }
+}
+
+pub fn Chips.clear(mut c: Chips) { for i in 0..c.all.len() { c.all[i].live = false } }
+
+/// How many there are.
+pub fn Chips.live(c: Chips) -> u64 {
+    let n: u64 = 0
+    for b in c.all { if b.live { n += 1 } }
+    n
+}
+
+/// Moves and draws them over level ground. Call it once a frame, after what adds to them.
+pub fn Chips.step(mut c: Chips, mut w: bxr.World, dt: f32, floor: f32 = 0.0) { c.step_on(mut w, dt) { _x, _z => floor } }
+
+/// The same over ground that isn't level: `ground` gives its height at an x and a z.
+pub fn Chips.step_on(mut c: Chips, mut w: bxr.World, dt: f32, ground: |f32, f32| -> f32) {
+    for i in 0..c.all.len() { if c.all[i].live && !c.all[i].still { c.floors[i] = ground(c.all[i].pos.x, c.all[i].pos.z) } }
+    c.tumble(dt)
+    c.draw(mut w)
+}
+
+@inline(never)
+priv fn Chips.tumble(mut c: Chips, dt: f32) {
+    c.rang = .None
+    for i in 0..c.all.len() {
+        let b = c.all[i]
+        if !b.live { continue }
+        b.age += dt
+        if b.age > c.life { c.all[i].live = false; continue }
+        if !b.still {
+            b.vel = v3(b.vel.x, b.vel.y - 9.8 * dt, b.vel.z)
+            b.pos = b.pos.add(b.vel.scale(dt))
+            let turn = b.spin.length() * dt
+            if turn > 0.0001 { b.rot = math.Quat.from_axis_angle(b.spin.scale(dt / turn), turn).mul(b.rot).normalize_or_identity() }
+            let floor = c.floors[i] + b.size * c.lies
+            if b.pos.y < floor && b.vel.y < 0.0 {
+                b.pos = v3(b.pos.x, floor, b.pos.z)
+                b.rung += 1
+                b.vel = v3(b.vel.x * 0.55, -b.vel.y * 0.38, b.vel.z * 0.55)
+                b.spin = b.spin.scale(0.5)
+                if b.rung == 1 && b.vel.y > 0.2 { c.rang = .Some(b.pos) }
+                if b.vel.y < 0.35 {
+                    b.still = true
+                    // It comes to rest on its side, pointing where it pointed.
+                    let along = b.rot.mul_vec3(math.Vec3.Z)
+                    b.rot = math.Quat.from_rotation_y(std.f32.atan2(along.x, along.z))
+                }
+            }
+        }
+        c.all[i] = b
+    }
+}
+
+@inline(never)
+priv fn Chips.draw(mut c: Chips, mut w: bxr.World) {
+    let n: u64 = 0
+    w.edit_batch(c.batch) { mut pos, mut rot, mut size =>
+        for b in c.all {
+            if !b.live { continue }
+            pos[n] = b.pos
+            rot[n] = b.rot
+            size[n] = math.Vec3.splat(b.size * unit((c.life - b.age) * 4.0))
+            n += 1
+        }
+    }
+    w.show_first(c.batch, n)
+    n = 0
+    let tints = w.colors(c.batch)
+    for b in c.all {
+        if !b.live { continue }
+        tints[n] = b.tint
+        n += 1
+    }
+}
+
+/// As `Glows.rehearse`.
+pub fn Chips.rehearse(c: Chips, mut w: bxr.World, at: math.Vec3, on: bool) { fill(mut w, c.batch, at, on) }
+
+/// A flake of stone, a metre long until it is scaled. Its uv says that all light reaches it, for `SHADE_MADE`.
+pub fn flake() -> bxr.geo.Mesh {
+    let m = bxr.geo.icosphere(0.5, 0)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        m.set_position(i, v3(p.x * 1.2, p.y * 0.55, p.z * (0.7 + 0.5 * bxr.geo.unit(bxr.geo.hash2(3, (p.x * 90.0).to_i32(), (p.y * 90.0).to_i32())))))
+    }
+    let out = m.flat_shaded()
+    for i in 0..out.vertex_count() { out.set_uv(i, math.Vec2.new(1.0, 0.0)) }
+    out
+}

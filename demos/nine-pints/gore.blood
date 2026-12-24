@@ -7,7 +7,6 @@ const ROPES: u64 = 300
 const MARKS: u64 = 64
 const PUFFS: u64 = 18
 const SPARKLES: u64 = 520
-const FLASHES: u64 = 7
 const PAPERS: u64 = 320
 const LOOSE: u32 = 0xffff_ffff
 
@@ -24,8 +23,6 @@ priv struct Stain { pos: math.Vec3 = math.Vec3.ZERO, turn: f32 = 0.0, size: f32 
 priv struct Puff { pos: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, life: f32 = 0.3, size: f32 = 0.2, seed: f32 = 0.0, sheet: bool = false }
 @derive(Copy)
 priv struct Sparkle { pos: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, life: f32 = 1.0, size: f32 = 0.02, color: math.Vec3 = math.Vec3.ONE }
-@derive(Copy)
-priv struct Flash { at: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, life: f32 = 0.3, size: f32 = 1.0, color: math.Vec3 = math.Vec3.ONE, bright: f32 = 1.0 }
 
 /// A scrap of coloured paper that tumbles down.
 @derive(Copy)
@@ -48,10 +45,8 @@ pub struct Gore {
     next_puff: u64 = 0
     sparkles: Vec<Sparkle>
     next_sparkle: u64 = 0
-    flashes: [Flash; 7]
     papers: Vec<Paper>
     next_paper: u64 = 0
-    next_flash: u64 = 0
     jets: [Jet; 12]
     behind: Vec<u32>
     beads: bxr.Batch
@@ -59,13 +54,11 @@ pub struct Gore {
     stains: bxr.Batch
     clouds: bxr.Batch
     lights: bxr.Batch
-    glows: bxr.Batch
+    pub glows: bxr.play.Glows
     confetti: bxr.Batch
     pub rng: bxr.anim.Rng
     /// Times the usual amount.
     pub amount: f32 = 1.0
-    /// No flashes, only a slow glow.
-    pub calm: bool = false
     /// Everything about it is this large: 1, or the size of a miniature.
     pub k: f32 = 1.0
     pub heard: f32 = 0.0
@@ -81,22 +74,20 @@ pub fn Gore.new(mut w: bxr.World) -> Gore {
     let flat = bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
     let mark = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: flat, layer: 1 })
     let cloud = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: flat, layer: 4 })
-    let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: flat | bxr.abi.MATF_ADDITIVE, layer: 5, emissive: math.Vec3.ONE }
     // Solid, for light that is only added to a bright evening sky has no colour left.
     let sparkle = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: math.Vec3.ONE, params: math.Vec4.new(1.0, 1.0, 0.0, 0.0) })
-    let soft = w.material(bxr.Material { params: math.Vec4.new(0.0, 1.0, 6.0, 0.0), ..glow })
     let paper = w.material(bxr.Material { shade: bxr.abi.SHADE_LIT, flags: bxr.abi.MATF_TWO_SIDED, roughness: 0.5, emissive: v3(0.10, 0.08, 0.07) })
     let square = w.mesh(bxr.geo.quad(1.0, 1.0))
     let g = Gore {
         drops: Vec.filled(DROPS, Drop {}), marks: Vec.filled(MARKS, Stain {}), puffs: Vec.filled(PUFFS, Puff {}), sparkles: Vec.filled(SPARKLES, Sparkle {})
-        papers: Vec.filled(PAPERS, Paper {}), flashes: [Flash {}; 7], jets: [Jet {}; 12], behind: Vec.filled(DROPS, LOOSE)
+        papers: Vec.filled(PAPERS, Paper {}), jets: [Jet {}; 12], behind: Vec.filled(DROPS, LOOSE)
         beads: w.spawn_batch(w.mesh(bxr.geo.sphere(1.0, 8, 5)), blood, DROPS), ropes: w.spawn_batch(w.mesh(strand()), rope, ROPES)
         stains: w.spawn_batch(square, mark, MARKS), clouds: w.spawn_batch(square, cloud, PUFFS)
-        lights: w.spawn_batch(w.mesh(bxr.geo.sphere(1.0, 6, 4)), sparkle, SPARKLES), glows: w.spawn_batch(w.mesh(bxr.geo.sphere(1.0, 18, 12)), soft, FLASHES)
+        lights: w.spawn_batch(w.mesh(bxr.geo.sphere(1.0, 6, 4)), sparkle, SPARKLES), glows: bxr.play.Glows.new(mut w, 7, true)
         confetti: w.spawn_batch(w.mesh(bxr.geo.quad(1.0, 0.6)), paper, PAPERS)
         rng: bxr.anim.Rng.new(9)
     }
-    for b in [g.beads, g.ropes, g.stains, g.clouds, g.lights, g.glows, g.confetti] { w.show_first(b, 0) }
+    for b in [g.beads, g.ropes, g.stains, g.clouds, g.lights, g.confetti] { w.show_first(b, 0) }
     g
 }
 
@@ -120,7 +111,7 @@ pub fn Gore.clear(mut g: Gore) {
     for i in 0..JETS { g.jets[i].left = 0.0 }
     for i in 0..PUFFS { g.puffs[i].age = 9.0 }
     for i in 0..SPARKLES { g.sparkles[i].age = 9.0 }
-    for i in 0..FLASHES { g.flashes[i].age = 9.0 }
+    g.glows.clear()
     for i in 0..PAPERS { g.papers[i].live = false }
 }
 pub fn Gore.wash(mut g: Gore) { for i in 0..MARKS { g.marks[i].live = false } }
@@ -195,9 +186,7 @@ pub fn Gore.sparkle(mut g: Gore, at: math.Vec3, vel: math.Vec3, life: f32, size:
     g.next_sparkle = (g.next_sparkle + 1) % SPARKLES
 }
 pub fn Gore.flash(mut g: Gore, at: math.Vec3, size: f32, color: math.Vec3, bright: f32, life: f32) {
-    let c = g.calm
-    g.flashes[g.next_flash] = Flash { at, age: 0.0, life: if c { 0.9 } else { life }, size: size * g.k, color, bright: if c { bright * 0.18 } else { bright } }
-    g.next_flash = (g.next_flash + 1) % FLASHES
+    g.glows.flash(at, size * g.k, color, bright, life)
 }
 
 /// Throws `n` scraps of paper up from `at`.
@@ -294,6 +283,7 @@ pub fn Gore.step(mut g: Gore, mut w: bxr.World, hole: Hole, spot: Spot, clock: f
     g.draw_marks(mut w, dt)
     g.draw_puffs(mut w, eye, dt)
     g.draw_lights(mut w, dt)
+    g.glows.step(mut w, eye, dt)
     g.draw_papers(mut w, dt)
 }
 
@@ -535,39 +525,12 @@ priv fn Gore.draw_lights(mut g: Gore, mut w: bxr.World, dt: f32) {
     n = 0
     let bright = w.params(g.lights)
     for i in 0..SPARKLES { if g.sparkles[i].age < g.sparkles[i].life { bright[n] = 2.0; n += 1 } }
-
-    n = 0
-    w.edit_batch(g.glows) { mut pos, mut _rot, mut size =>
-        for i in 0..FLASHES {
-            let k = g.flashes[i]
-            if k.age >= k.life { continue }
-            pos[n] = k.at
-            size[n] = math.Vec3.splat(k.size * (0.6 + 0.5 * k.age / k.life))
-            n += 1
-        }
-    }
-    w.show_first(g.glows, n)
-    n = 0
-    let hues = w.colors(g.glows)
-    for i in 0..FLASHES {
-        let k = g.flashes[i]
-        if k.age < k.life { hues[n] = bxr.rgba(k.color.x, k.color.y, k.color.z, 1.0); n += 1 }
-    }
-    n = 0
-    let shine = w.params(g.glows)
-    for i in 0..FLASHES {
-        let k = g.flashes[i]
-        if k.age >= k.life { continue }
-        let u = k.age / k.life
-        shine[n] = k.bright * smaller(u * if g.calm { 3.0 } else { 8.0 }, 1.0) * (1.0 - u) * (1.0 - u) * 1.3 - 1.0
-        n += 1
-        g.flashes[i].age += dt
-    }
 }
 
 /// Shows as much as it ever will, too small to see, so that no buffer grows during play.
 pub fn Gore.rehearse(g: Gore, mut w: bxr.World, at: math.Vec3, on: bool) {
-    for b in [g.beads, g.ropes, g.stains, g.clouds, g.lights, g.glows, g.confetti] {
+    g.glows.rehearse(mut w, at, on)
+    for b in [g.beads, g.ropes, g.stains, g.clouds, g.lights, g.confetti] {
         w.edit_batch(b) { mut pos, mut _rot, mut size =>
             for i in 0..pos.len() { pos[i] = at; size[i] = math.Vec3.splat(0.00001) }
         }

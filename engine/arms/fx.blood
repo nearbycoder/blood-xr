@@ -13,21 +13,6 @@ const STAINS: u64 = 110
 const PUFFS: u64 = 26
 
 @derive(Copy)
-priv struct Bit {
-    pos: math.Vec3 = math.Vec3.ZERO
-    vel: math.Vec3 = math.Vec3.ZERO
-    rot: math.Quat = math.Quat.IDENTITY
-    spin: math.Vec3 = math.Vec3.ZERO
-    size: f32 = 0.01
-    tint: u32 = 0xffff_ffff
-    age: f32 = 0.0
-    live: bool = false
-    still: bool = false
-    /// How often it has bounced.
-    rung: u32 = 0
-}
-
-@derive(Copy)
 priv struct Hole {
     live: bool = false
     /// What it is in, if that may move.
@@ -42,13 +27,7 @@ priv struct Hole {
 }
 
 @derive(Copy)
-priv struct Streak { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, long: f32 = 0.1, wide: f32 = 0.004, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE, falls: f32 = 0.0 }
-
-@derive(Copy)
 priv struct Flame { at: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, hue: u32 = 0xffff_ffff, hand: u64 = 9 }
-
-@derive(Copy)
-priv struct Halo { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.1, grow: f32 = 0.0, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE }
 
 @derive(Copy)
 priv struct Drop { pos: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.0, age: f32 = 0.0, live: bool = false }
@@ -66,38 +45,23 @@ pub struct Fx {
     pub calm: bool = false
     /// The light when nothing is fired, such as a lantern. A shot borrows it for a moment.
     pub lamp: bxr.Lamp = bxr.Lamp {}
-    /// How bright the last flash still is, 0 to 1, where it was and what colour it had.
-    flash: f32 = 0.0
-    flash_at: math.Vec3 = math.Vec3.ZERO
-    flash_color: math.Vec3 = math.Vec3.ONE
-    flash_reach: f32 = 9.0
-    cases: Vec<Bit>
-    next_case: u64 = 0
-    chips: Vec<Bit>
-    next_chip: u64 = 0
+    flash: bxr.play.Flash
+    cases: bxr.play.Chips
+    chips: bxr.play.Chips
+    sparks: bxr.play.Sparks
+    glows: bxr.play.Glows
     holes: Vec<Hole>
     next_hole: u64 = 0
-    streaks: Vec<Streak>
-    next_streak: u64 = 0
     flames: Vec<Flame>
     next_flame: u64 = 0
-    halos: Vec<Halo>
-    next_halo: u64 = 0
     drops: Vec<Drop>
     next_drop: u64 = 0
     stains: Vec<Stain>
     next_stain: u64 = 0
     puffs: Vec<Puff>
     next_puff: u64 = 0
-    /// Steady lights asked for in this frame, such as where a gun points.
-    spots: [Halo; 4] = [Halo {}; 4]
-    spot_count: u64 = 0
-    b_cases: bxr.Batch
-    b_chips: bxr.Batch
     b_holes: bxr.Batch
-    b_beams: bxr.Batch
     b_flames: bxr.Batch
-    b_halos: bxr.Batch
     b_drops: bxr.Batch
     b_stains: bxr.Batch
     b_puffs: bxr.Batch
@@ -113,28 +77,27 @@ const FACE: f32 = 0.45
 
 pub fn Fx.new(mut w: bxr.World) -> Fx {
     let blended = bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
-    let added = bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
     let brass = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, roughness: 0.32, metallic: 1.0, color: math.Vec3.ONE, params: math.Vec4.new(0.1, 0.0, 0.1, 0.0) })
     let rubble = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, roughness: 0.95 })
-    let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: added, layer: 5, emissive: math.Vec3.splat(4.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0) }
-    // Squared by its last number: the other eye sees a near disc a little from the side, and without that
-    // the edge of it would show.
-    let light = w.material(bxr.Material { flags: added | bxr.abi.MATF_TWO_SIDED, params: math.Vec4.new(-FACE, 1.0, 1.0, 0.0), ..glow })
     // Dimmer than the other lights, and softer at its edges, or all of a flame would be one flat white.
-    let fire = w.material(bxr.Material { emissive: math.Vec3.splat(1.5 / FACE), params: math.Vec4.new(-FACE, 1.0, 1.7, 0.0), ..glow })
-    let ray = w.material(bxr.Material { shade: bxr.abi.SHADE_BEAM, flags: added, layer: 5, color: math.Vec3.splat(5.0), params: math.Vec4.new(0.06, 0.55, 0.0, 0.05) })
+    let fire = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 5, emissive: math.Vec3.splat(1.5 / FACE), params: math.Vec4.new(-FACE, 1.0, 1.7, 0.0) })
     let bead = w.material(bxr.Material { shade: bxr.abi.SHADE_BLOOD })
     let splash = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: blended, layer: 1 })
     let mist = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: blended, layer: 4 })
     let square = w.mesh(bxr.geo.quad(1.0, 1.0))
-    for (id, name) in [(brass, "brass cases"), (rubble, "chips and holes"), (light, "soft light"), (fire, "muzzle flash"), (ray, "tracers"), (splash, "blood stains")] { w.name_material(id, name) }
+    let glows = bxr.play.Glows.new(mut w, HALOS)
+    let sparks = bxr.play.Sparks.new(mut w, BEAMS)
+    for (id, name) in [(brass, "brass cases"), (rubble, "chips and holes"), (fire, "muzzle flash"), (sparks.material, "tracers"), (splash, "blood stains")] { w.name_material(id, name) }
+    let (case, flake) = (w.mesh(case_mesh()), w.mesh(bxr.play.flake()))
+    // A case is thin for its length, and lies on its side.
+    let cases = bxr.play.Chips.of(mut w, case, brass, CASES, 40.0, 0.24)
+    let chips = bxr.play.Chips.of(mut w, flake, rubble, CHIPS)
     let fx = Fx {
-        cases: Vec.filled(CASES, Bit {}), chips: Vec.filled(CHIPS, Bit {}), holes: Vec.filled(HOLES, Hole {}), streaks: Vec.filled(BEAMS, Streak {})
-        flames: Vec.filled(FLAMES, Flame {}), halos: Vec.filled(HALOS, Halo {}), drops: Vec.filled(DROPS, Drop {}), stains: Vec.filled(STAINS, Stain {})
-        puffs: Vec.filled(PUFFS, Puff {})
-        b_cases: w.spawn_batch(w.mesh(case_mesh()), brass, CASES), b_chips: w.spawn_batch(w.mesh(chip_mesh()), rubble, CHIPS)
-        b_holes: w.spawn_batch(w.mesh(hole_mesh()), rubble, HOLES), b_beams: w.spawn_batch(square, ray, BEAMS)
-        b_flames: w.spawn_batch(w.mesh(flame_mesh()), fire, FLAMES), b_halos: w.spawn_batch(w.mesh(halo_mesh()), light, HALOS)
+        flash: bxr.play.Flash.new(), glows, sparks
+        cases, chips
+        holes: Vec.filled(HOLES, Hole {}), flames: Vec.filled(FLAMES, Flame {}), drops: Vec.filled(DROPS, Drop {}), stains: Vec.filled(STAINS, Stain {}), puffs: Vec.filled(PUFFS, Puff {})
+        b_holes: w.spawn_batch(w.mesh(hole_mesh()), rubble, HOLES)
+        b_flames: w.spawn_batch(w.mesh(flame_mesh()), fire, FLAMES)
         b_drops: w.spawn_batch(w.mesh(bxr.geo.sphere(1.0, 7, 4)), bead, DROPS), b_stains: w.spawn_batch(square, splash, STAINS)
         b_puffs: w.spawn_batch(square, mist, PUFFS), rng: bxr.anim.Rng.new(11)
     }
@@ -145,8 +108,8 @@ pub fn Fx.new(mut w: bxr.World) -> Fx {
     fx
 }
 
-priv fn Fx.batches(x: Fx) -> [bxr.Batch; 9] {
-    [x.b_cases, x.b_chips, x.b_holes, x.b_beams, x.b_flames, x.b_halos, x.b_drops, x.b_stains, x.b_puffs]
+priv fn Fx.batches(x: Fx) -> [bxr.Batch; 5] {
+    [x.b_holes, x.b_flames, x.b_drops, x.b_stains, x.b_puffs]
 }
 
 priv fn turn_to(i: u64, n: u64) -> u64 { if i + 1 < n { i + 1 } else { 0 } }
@@ -155,7 +118,7 @@ priv fn turn_to(i: u64, n: u64) -> u64 { if i + 1 < n { i + 1 } else { 0 } }
 pub fn Fx.clean(mut x: Fx) {
     for i in 0..HOLES { x.holes[i].live = false }
     for i in 0..STAINS { x.stains[i].live = false }
-    for i in 0..CASES { x.cases[i].live = false }
+    x.cases.clear()
     for i in 0..DROPS { x.drops[i].live = false }
 }
 
@@ -171,35 +134,18 @@ pub fn Fx.holes_left(x: Fx) -> u64 {
     n
 }
 
-pub fn Fx.cases_left(x: Fx) -> u64 {
-    let n: u64 = 0
-    for i in 0..CASES { if x.cases[i].live { n += 1 } }
-    n
-}
+pub fn Fx.cases_left(x: Fx) -> u64 { x.cases.live() }
 
 // ── Light ──────────────────────────────────────────────────────────────────────────────────────
 
 /// Lights the scene for a moment from `at`.
-pub fn Fx.light(mut x: Fx, at: math.Vec3, color: math.Vec3, reach: f32) {
-    x.flash = 1.0
-    x.flash_at = at
-    x.flash_color = color
-    x.flash_reach = reach
-}
+pub fn Fx.light(mut x: Fx, at: math.Vec3, color: math.Vec3, reach: f32) { x.flash.light(at, color, reach, 0.09) }
 
 /// A soft light that fades. `color` above 1 is brighter.
-pub fn Fx.glow(mut x: Fx, at: math.Vec3, vel: math.Vec3, size: f32, grow: f32, life: f32, color: math.Vec3) {
-    let i = x.next_halo
-    x.next_halo = turn_to(i, HALOS)
-    x.halos[i] = Halo { at, vel, size, grow, age: 0.0, life, tint: color }
-}
+pub fn Fx.glow(mut x: Fx, at: math.Vec3, vel: math.Vec3, size: f32, grow: f32, life: f32, color: math.Vec3) { x.glows.glow(at, vel, size, grow, life, color) }
 
 /// A soft light for this frame only.
-pub fn Fx.spot(mut x: Fx, at: math.Vec3, size: f32, color: math.Vec3) {
-    if x.spot_count >= 4 { return }
-    x.spots[x.spot_count] = Halo { at, size, tint: color }
-    x.spot_count += 1
-}
+pub fn Fx.spot(mut x: Fx, at: math.Vec3, size: f32, color: math.Vec3) { x.glows.spot(at, size, color) }
 
 /// The colour of burning powder.
 pub const USUAL: math.Vec3 = math.Vec3 { x: 1.0, y: 0.52, z: 0.16 }
@@ -245,49 +191,29 @@ pub fn Fx.tracer(mut x: Fx, from: math.Vec3, to: math.Vec3, warm: math.Vec3 = US
     let way = to.sub(from)
     let far = way.length()
     if far < 0.6 { return }
-    let dir = way.scale(1.0 / far)
-    let i = x.next_streak
-    x.next_streak = turn_to(i, BEAMS)
-    x.streaks[i] = Streak { at: from.add(dir.scale(0.3)), vel: dir.scale(0.001), long: far - 0.3, wide, age: 0.0, life: 0.055, tint: v3(warm.x, 0.2 + warm.y, 0.2 + warm.z).scale(if x.calm { 0.18 } else { 0.5 }) }
+    x.sparks.line(from.add(way.scale(0.3 / far)), to, wide, v3(warm.x, 0.2 + warm.y, 0.2 + warm.z).scale(if x.calm { 0.18 } else { 0.5 }))
 }
 
-pub fn Fx.spark(mut x: Fx, at: math.Vec3, vel: math.Vec3, life: f32, color: math.Vec3) {
-    let i = x.next_streak
-    x.next_streak = turn_to(i, BEAMS)
-    x.streaks[i] = Streak { at, vel, long: 0.0, wide: 0.006, age: 0.0, life, tint: color, falls: 9.0 }
-}
+pub fn Fx.spark(mut x: Fx, at: math.Vec3, vel: math.Vec3, life: f32, color: math.Vec3) { x.sparks.spark(at, vel, life, color) }
 
 /// Sparks every way, for metal, and for points that are won.
 pub fn Fx.sparks(mut x: Fx, at: math.Vec3, way: math.Vec3, count: u64, speed: f32, color: math.Vec3) {
-    for _ in 0..count { x.spark(at, way.scale(speed * x.rng.range(0.1, 0.8)).add(x.rng.in_sphere().scale(speed)), x.rng.range(0.10, 0.34), color) }
+    x.sparks.burst(at, way, count, speed, color)
 }
 
 // ── Things that fall ───────────────────────────────────────────────────────────────────────────
 
 /// Throws out an empty case. Red ones are shells.
 pub fn Fx.brass(mut x: Fx, at: math.Vec3, vel: math.Vec3, rot: math.Quat, gun: Gun) {
-    let i = x.next_case
-    x.next_case = turn_to(i, CASES)
     let shell = gun == .Shotgun
-    x.cases[i] = Bit {
-        pos: at, vel: vel.add(x.rng.in_sphere().scale(0.28)), rot, spin: x.rng.in_sphere().scale(26.0).add(v3(0.0, 9.0, 0.0))
-        size: if shell { 0.062 } else if gun == .Revolver { 0.034 } else { 0.024 }
-        tint: if shell { bxr.rgba(0.62, 0.05, 0.035, 1.0) } else { bxr.rgba(0.95, 0.62, 0.24, 1.0) }
-        live: true
-    }
+    let size: f32 = if shell { 0.062 } else if gun == .Revolver { 0.034 } else { 0.024 }
+    let tint = if shell { bxr.rgba(0.62, 0.05, 0.035, 1.0) } else { bxr.rgba(0.95, 0.62, 0.24, 1.0) }
+    x.cases.throw(at, vel.add(x.rng.in_sphere().scale(0.28)), size, tint, x.rng.in_sphere().scale(26.0).add(v3(0.0, 9.0, 0.0)), rot)
 }
 
 /// Knocks chips or clods out of something.
 pub fn Fx.chips(mut x: Fx, at: math.Vec3, way: math.Vec3, count: u64, speed: f32, size: f32, color: math.Vec3) {
-    for _ in 0..count {
-        let i = x.next_chip
-        x.next_chip = turn_to(i, CHIPS)
-        let shade = x.rng.range(0.6, 1.1)
-        x.chips[i] = Bit {
-            pos: at.add(x.rng.in_sphere().scale(size)), vel: way.scale(speed * x.rng.range(0.4, 1.2)).add(x.rng.in_sphere().scale(speed * 0.55)), rot: math.Quat.IDENTITY
-            spin: x.rng.in_sphere().scale(20.0), size: size * x.rng.range(0.4, 1.5), tint: bxr.rgba(color.x * shade, color.y * shade, color.z * shade, 1.0), live: true
-        }
-    }
+    x.chips.burst(at, way, count, speed, size, color)
 }
 
 /// What a surface answers with when a shot meets it: a hole that stays, chips, dust and sparks.
@@ -379,81 +305,22 @@ pub fn Fx.stain(mut x: Fx, at: math.Vec3, normal: math.Vec3, size: f32) {
 /// for their flames. Call it once a frame, last.
 pub fn Fx.step(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32, guns: [bxr.input.Pose; 2]) {
     x.rang = .None
-    x.flash = larger(x.flash - dt * 11.0, 0.0)
-    if x.flash > 0.0 && !x.calm {
-        let k = x.flash * x.flash
-        let still = x.lamp.color.scale(if x.lamp.reach > 0.0 { 1.0 - k } else { 0.0 })
-        w.env.lamp = bxr.Lamp { pos: if k > 0.12 { x.flash_at } else { x.lamp.pos }, reach: if k > 0.12 { x.flash_reach } else { x.lamp.reach }, color: x.flash_color.scale(if k > 0.12 { k } else { 0.0 }).add(still) }
-    } else {
-        w.env.lamp = x.lamp
-    }
+    x.flash.rest = x.lamp
+    x.flash.calm = x.calm
+    x.flash.step(mut w, dt)
     if x.frames < 2 {
         x.rehearse(mut w, eye)
         x.frames += 1
         return
     }
-    let shown = tumble(mut x.cases, land, dt, 40.0, 0.24)
-    for i in 0..CASES { if x.cases[i].live && x.cases[i].rung == 1 && x.cases[i].vel.y > 0.2 { x.rang = .Some(x.cases[i].pos); x.cases[i].rung = 2 } }
-    draw_bits(mut w, x.b_cases, x.cases, shown, 99.0)
-    shown = tumble(mut x.chips, land, dt, 1.5, 0.5)
-    draw_bits(mut w, x.b_chips, x.chips, shown, 1.5)
+    x.cases.step_on(mut w, dt) { px, pz => land.at(px, pz) }
+    x.rang = x.cases.rang
+    x.chips.step_on(mut w, dt) { px, pz => land.at(px, pz) }
     x.draw_holes(mut w)
-    x.draw_light(mut w, eye, dt, guns)
+    x.sparks.step(mut w, dt)
+    x.draw_flames(mut w, dt, guns)
+    x.glows.step(mut w, eye, dt)
     x.draw_blood(mut w, land, eye, dt)
-}
-
-/// Moves bits that fall, bounce and lie still, and says how many there are.
-priv fn tumble(mut bits: Vec<Bit>, land: Land, dt: f32, life: f32, lies: f32) -> u64 {
-    let n: u64 = 0
-    for i in 0..bits.len() {
-        let b = bits[i]
-        if !b.live { continue }
-        b.age += dt
-        if b.age > life { bits[i].live = false; continue }
-        n += 1
-        if !b.still {
-            b.vel = v3(b.vel.x, b.vel.y - 9.8 * dt, b.vel.z)
-            b.pos = b.pos.add(b.vel.scale(dt))
-            let turn = b.spin.length() * dt
-            if turn > 0.0001 { b.rot = math.Quat.from_axis_angle(b.spin.scale(dt / turn), turn).mul(b.rot).normalize_or_identity() }
-            let floor = land.at(b.pos.x, b.pos.z) + b.size * lies
-            if b.pos.y < floor && b.vel.y < 0.0 {
-                b.pos = v3(b.pos.x, floor, b.pos.z)
-                b.rung += 1
-                b.vel = v3(b.vel.x * 0.55, -b.vel.y * 0.38, b.vel.z * 0.55)
-                b.spin = b.spin.scale(0.5)
-                if b.vel.y < 0.35 {
-                    b.still = true
-                    // It comes to rest on its side, pointing where it pointed.
-                    let along = b.rot.mul_vec3(math.Vec3.Z)
-                    b.rot = towards(v3(along.x, 0.0, along.z + 0.001).normalize_or_zero())
-                }
-            }
-        }
-        bits[i] = b
-    }
-    n
-}
-
-priv fn draw_bits(mut w: bxr.World, b: bxr.Batch, bits: [Bit], count: u64, life: f32) {
-    let n: u64 = 0
-    w.edit_batch(b) { mut pos, mut rot, mut size =>
-        for i in 0..bits.len() {
-            if !bits[i].live { continue }
-            pos[n] = bits[i].pos
-            rot[n] = bits[i].rot
-            size[n] = math.Vec3.splat(bits[i].size * unit((life - bits[i].age) * 4.0))
-            n += 1
-        }
-    }
-    n = 0
-    let tints = w.colors(b)
-    for i in 0..bits.len() {
-        if !bits[i].live { continue }
-        tints[n] = bits[i].tint
-        n += 1
-    }
-    w.show_first(b, count)
 }
 
 priv fn Fx.draw_holes(mut x: Fx, mut w: bxr.World) {
@@ -495,52 +362,8 @@ priv fn Fx.draw_holes(mut x: Fx, mut w: bxr.World) {
     }
 }
 
-/// The turn that takes +Y to `d`.
-priv fn rising(d: math.Vec3) -> math.Quat {
-    if d.y < -0.9999 { return math.Quat.from_xyzw(1.0, 0.0, 0.0, 0.0) }
-    let k = 1.0 / std.f32.sqrt(2.0 * (1.0 + d.y))
-    math.Quat.from_xyzw(d.z * k, 0.0, -d.x * k, (1.0 + d.y) * k)
-}
-
-/// A colour as a tint, and what it has to be multiplied by, less one.
-priv fn split(c: math.Vec3) -> (u32, f32) {
-    let top = larger(larger(c.x, c.y), larger(c.z, 0.0001))
-    (bxr.rgba(c.x / top, c.y / top, c.z / top, 1.0), top - 1.0)
-}
-
-priv fn Fx.draw_light(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32, guns: [bxr.input.Pose; 2]) {
+priv fn Fx.draw_flames(mut x: Fx, mut w: bxr.World, dt: f32, guns: [bxr.input.Pose; 2]) {
     let n: u64 = 0
-    for i in 0..BEAMS {
-        if x.streaks[i].age >= x.streaks[i].life { continue }
-        let s = x.streaks[i]
-        s.age += dt
-        s.vel = v3(s.vel.x, s.vel.y - s.falls * dt, s.vel.z)
-        s.at = s.at.add(s.vel.scale(dt))
-        x.streaks[i] = s
-    }
-    w.edit_batch(x.b_beams) { mut pos, mut rot, mut size =>
-        for i in 0..BEAMS {
-            let s = x.streaks[i]
-            if s.age >= s.life { continue }
-            let fast = s.vel.length()
-            pos[n] = s.at
-            rot[n] = rising(s.vel.scale(1.0 / larger(fast, 0.00001)))
-            size[n] = v3(s.wide, if s.long > 0.0 { s.long } else { larger(fast * 0.024, 0.02) }, s.wide)
-            n += 1
-        }
-    }
-    w.show_first(x.b_beams, n)
-    n = 0
-    let tints = w.colors(x.b_beams)
-    for i in 0..BEAMS {
-        let s = x.streaks[i]
-        if s.age >= s.life { continue }
-        let k = 1.0 - s.age / s.life
-        tints[n] = bxr.rgba(s.tint.x * k, s.tint.y * k, s.tint.z * k, 1.0)
-        n += 1
-    }
-
-    n = 0
     for i in 0..FLAMES { x.flames[i].age += dt }
     w.edit_batch(x.b_flames) { mut pos, mut rot, mut size =>
         for i in 0..FLAMES {
@@ -561,50 +384,6 @@ priv fn Fx.draw_light(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32, guns
         heat[n] = x.flames[i].hue
         n += 1
     }
-
-    n = 0
-    for i in 0..HALOS {
-        if x.halos[i].age >= x.halos[i].life { continue }
-        x.halos[i].age += dt
-        x.halos[i].at = x.halos[i].at.add(x.halos[i].vel.scale(dt))
-        x.halos[i].vel = x.halos[i].vel.scale(1.0 - smaller(2.0 * dt, 1.0))
-    }
-    let spots = x.spot_count
-    w.edit_batch(x.b_halos) { mut pos, mut rot, mut size =>
-        for i in 0..spots {
-            pos[n] = x.spots[i].at
-            rot[n] = bxr.ui.facing(x.spots[i].at, eye)
-            size[n] = math.Vec3.splat(x.spots[i].size)
-            n += 1
-        }
-        for i in 0..HALOS {
-            let h = x.halos[i]
-            if h.age >= h.life || n >= HALOS { continue }
-            pos[n] = h.at
-            rot[n] = bxr.ui.facing(h.at, eye)
-            size[n] = math.Vec3.splat(h.size + h.grow * std.f32.sqrt(h.age / h.life))
-            n += 1
-        }
-    }
-    w.show_first(x.b_halos, n)
-    let shines = [(0u32, 0.0f32); 44]
-    n = 0
-    for i in 0..spots {
-        shines[n] = split(x.spots[i].tint)
-        n += 1
-    }
-    for i in 0..HALOS {
-        let h = x.halos[i]
-        if h.age >= h.life || n >= HALOS { continue }
-        let k = 1.0 - h.age / h.life
-        shines[n] = split(h.tint.scale(k * k))
-        n += 1
-    }
-    let hues = w.colors(x.b_halos)
-    for i in 0..n { hues[i] = shines[i].0 }
-    let glares = w.params(x.b_halos)
-    for i in 0..n { glares[i] = shines[i].1 }
-    x.spot_count = 0
 }
 
 priv fn Fx.draw_blood(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32) {
@@ -710,4 +489,8 @@ priv fn Fx.rehearse(mut x: Fx, mut w: bxr.World, eye: math.Vec3) {
         }
         w.show_first(b, if on { b.len() } else { 0 })
     }
+    x.cases.rehearse(mut w, eye, on)
+    x.chips.rehearse(mut w, eye, on)
+    x.sparks.rehearse(mut w, eye, on)
+    x.glows.rehearse(mut w, eye, on)
 }
