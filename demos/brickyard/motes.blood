@@ -8,12 +8,41 @@ const MOTES: u64 = 126
 struct Mote { pos: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, axis: math.Vec3 = math.Vec3.Y, age: f32 = 9.0, life: f32 = 1.0, size: f32 = 1.0, fall: f32 = 1.0, drag: f32 = 0.0, grow: bool = false, shown: bool = false }
 
 /// Their places are the table's, so they are as large as the bricks on it.
-pub struct Motes { all: Vec<Mote>, bodies: Vec<bxr.Entity>, next: u64 = 0, much: f32 = 1.0 }
+pub struct Motes {
+    all: Vec<Mote>
+    bodies: Vec<bxr.Entity>
+    next: u64 = 0
+    much: f32 = 1.0
+    /// Balls of smoke and dust, as solid as everything else here: they swell, and shrink away.
+    clouds: Vec<Mote>
+    puffs: Vec<bxr.Entity>
+    after: u64 = 0
+}
+
+const CLOUDS: u64 = 40
+
+/// A round plate with a stud, made simply: there are over a hundred, as large as a fingernail, and they tumble.
+fn bit_mesh() -> bxr.geo.Mesh {
+    let r = bxr.bricks.STUD * 0.5
+    let y = bxr.bricks.LAYER * 0.5
+    let m = bxr.geo.lathe([math.Vec2.new(0.0, -y), math.Vec2.new(r, -y), math.Vec2.new(r, y), math.Vec2.new(0.0, y)], 8, 0.6)
+    for i in 0..m.vertex_count() { m.set_uv(i, math.Vec2.new(if m.normal(i).y < -0.8 { 0.3 } else { 0.9 }, 0.0)) }
+    plain_stud(mut m, 0.0, y, 0.0, 1.0)
+    m
+}
 
 pub fn Motes.new(mut w: bxr.World, t: bxr.bricks.Table) -> Motes {
-    let m = Motes { all: Vec.filled(MOTES, Mote {}), bodies: [] }
+    let m = Motes { all: Vec.filled(MOTES, Mote {}), bodies: [], clouds: Vec.filled(CLOUDS, Mote {}), puffs: [] }
+    let round = w.mesh(bright(bxr.geo.icosphere(1.0, 1)))
+    let chalk = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, roughness: 1.0, params: math.Vec4.new(0.0, 0.0, 1.0, 0.0) })
+    for _ in 0..CLOUDS {
+        let e = unseen(mut w, round, chalk, 0xf4ead6)
+        w.set_parent(e, .Some(t.root))
+        m.puffs.push(e)
+    }
+    let bit = w.mesh(bit_mesh())
     for _ in 0..MOTES {
-        let e = unseen(mut w, t.look.mesh[bxr.bricks.PLATE_1X1.to_u64()], t.look.gloss, 0xffffff)
+        let e = unseen(mut w, bit, t.look.gloss, 0xffffff)
         w.set_parent(e, .Some(t.root))
         m.bodies.push(e)
     }
@@ -48,6 +77,22 @@ pub fn Motes.puff(mut m: Motes, mut w: bxr.World, at: math.Vec3, way: math.Vec3)
     }
 }
 
+/// Smoke or dust: balls that swell where they are, drift, and shrink away.
+pub fn Motes.smoke(mut m: Motes, mut w: bxr.World, at: math.Vec3, way: math.Vec3, many: u32, size: f32) {
+    let tones: [u32; 4] = [0xffffffu32, 0xf4ead6, 0xe6d6b8, 0xfaf4e8]
+    for k in 0..m.some(many.to_f32()) {
+        let i = m.after
+        m.after = (i + 1) % CLOUDS
+        let n = i * 19 + k
+        let side = v3(any(n, 21), any(n, 22) + 0.15, any(n, 23))
+        m.clouds[i] = Mote {
+            pos: at.add(side.scale(size * 1.1)), vel: way.scale(0.35 + 0.9 * (any(n, 24) + 0.5)).add(side.scale(size * 9.0)), age: 0.0
+            life: 0.40 + 0.55 * (any(n, 25) + 0.5), size: size * (0.55 + 0.7 * (any(n, 26) + 0.5)), fall: -0.012, drag: 3.6, shown: true
+        }
+        w.set_color(m.puffs[i], bxr.bricks.tinted(tones[n % 4]))
+    }
+}
+
 /// A bang.
 pub fn Motes.burst(mut m: Motes, mut w: bxr.World, at: math.Vec3) {
     let hot: [u32; 4] = [0xf9bd12u32, 0xf26a12, 0xc4101f, 0xffffff]
@@ -74,6 +119,22 @@ pub fn Motes.cheer(mut m: Motes, mut w: bxr.World, half: math.Vec2) {
 }
 
 pub fn Motes.step(mut m: Motes, mut w: bxr.World, dt: f32) {
+    for i in 0..CLOUDS {
+        if !m.clouds[i].shown { continue }
+        let q = m.clouds[i]
+        q.age += dt
+        if q.age >= q.life { q.shown = false; m.clouds[i] = q; w.set_shown(m.puffs[i], false); continue }
+        q.vel = q.vel.scale(std.f32.max(1.0 - q.drag * dt, 0.0))
+        q.vel.y -= 9.81 * q.fall * dt
+        q.pos = q.pos.add(q.vel.scale(dt))
+        m.clouds[i] = q
+        let k = q.age / q.life
+        // Up at once, then away slowly.
+        let size = q.size * std.f32.min(k * 7.0, 1.0) * std.f32.min((1.0 - k) * 1.7, 1.0)
+        w.set_pos(m.puffs[i], q.pos)
+        w.set_scale(m.puffs[i], math.Vec3.splat(std.f32.max(size, 0.0002)))
+        w.set_shown(m.puffs[i], true)
+    }
     for i in 0..MOTES {
         if !m.all[i].shown { continue }
         let q = m.all[i]
