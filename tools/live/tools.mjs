@@ -141,7 +141,8 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     if (said.push(rest) > 100) said.shift();
     for (const wake of [...waiters]) wake();
   });
-  const trouble = (p) => { if (problems.push(p) > 30) problems.shift(); };
+  // `detail` is for the terminal: an error about a file from the web can quote it.
+  const trouble = ({ detail: _, ...p }) => { if (problems.push(p) > 30) problems.shift(); };
   bridge.on('problem', trouble);
 
   const running = (args, { root, experience } = live) => {

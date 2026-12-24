@@ -31,7 +31,7 @@ export class BrowseService {
     }));
     this.#plucker = plucker ?? new Plucker(join(home, 'plucked'), home, { solid: this.#shaper });
     this.#shaper?.on('state', () => { bridge.tell({ type: 'browse', shapes: this.shapes }); bridge.emit('shapes', this.shapes); });
-    this.#shaper?.on('trouble', (text) => bridge.emit('problem', { kind: 'browser', text, device: 'The browser' }));
+    this.#shaper?.on('trouble', (text) => bridge.emit('problem', { kind: 'browser', text: 'A thing from a picture keeps its first shape.', detail: text, device: 'The browser' }));
     this.#finder = new Finder(this.#browser, this.#plucker, async (peer, figure, how) => {
       const stands = await bridge.ask(peer, 'stand', { figure, ...how }, 20_000);
       this.#offer();
@@ -402,7 +402,7 @@ export class BrowseService {
       await this.#plucker.make(id, { ...got, at, called: this.#asked, title: this.#browser.page.title, taken: Date.now() - t }, (m) => { say(m); if (m.stage === 'solid') this.#offer(); });
     } catch (e) {
       say({ error: e instanceof BrowserFault ? e.message : 'That picture could not be taken out.' });
-      if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: String(e.stack ?? e), device: peer.name });
+      if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: 'Something could not be taken out of the page.', detail: String(e.stack ?? e), device: peer.name });
     }
   }
 

@@ -7,35 +7,29 @@ import { copyFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cutter } from './cutout.mjs';
 import { unpack } from './glb.mjs';
+import { thingIn } from './words.mjs';
 
 const FILE = 0x46525842, RELIEF = 1;
 
 /** What the recogniser says of nearly everything, so none of it is a name. */
 const VAGUE = /^(machine|vehicle|land|outdoor|people|adult|child|art|illustrations?|structure|wood_processed|material|textile|sky|blue_sky|cloudy|cord|plant|animal|mammal|food|drawing|document|screenshot|printed_page|text|toy|automobile|interior_room|conveyance|consumer_electronics|decoration|grass|night_sky)$/;
 
-/** A short plain name: what the person looked for, or else what the recogniser sees. Never the page's words. */
-export function nameOf(called, labels = []) {
-  const asked = String(called ?? '').toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim();
-  if (asked && asked.length <= 30 && asked.split(/\s+/).length <= 3 && !/^https?:|\w\.\w/.test(called)) return asked;
-  return labels.find((l) => !VAGUE.test(l))?.replaceAll('_', ' ') ?? 'picture';
+/** What the person looked for, if it's short enough to be a name and no address, or null. */
+function asked(called) {
+  const words = String(called ?? '').toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim();
+  return words && words.length <= 30 && words.split(/\s+/).length <= 3 && !/^https?:|\w\.\w/.test(called) ? words : null;
 }
 
-/** What says nothing about the thing itself in the name of a model's file. */
-const EMPTY = /^(glb|gltf|the|and|for|with|from|free|download|downloads|models?|scenes?|mesh|meshes|assets?|objects?|files?|untitled|unnamed|default|export|exported|final|new|copy|test|sample|low|high|poly|lowpoly|highpoly|lod|draco|quantized|embedded|binary|meshopt|textured?|pbr|web|viewer|index|main|raw)$/;
+/** A short plain name: what the person looked for, or else what the recogniser sees. Never the page's words. */
+export function nameOf(called, labels = []) {
+  return asked(called) ?? labels.find((l) => !VAGUE.test(l))?.replaceAll('_', ' ') ?? 'picture';
+}
 
-/**
- * A name for a model out of its file's name, or else out of the link or the page. All of that is a stranger's
- * text, and an agent reads the names of things. So it is at most two words of nothing but letters: enough
- * to call a thing by, and too little to tell anybody what to do.
- */
-export function modelName({ sources = [], label = '', title = '' }) {
-  const files = sources.map((url) => { try { return decodeURIComponent(new URL(url).pathname.split('/').pop()).replace(/\.gl(b|tf)$/i, ''); } catch { return ''; } });
-  for (const text of [files[0], label, title]) {
-    const words = String(text ?? '').slice(0, 200).replace(/(\p{Ll})(?=\p{Lu})/gu, '$1 ').toLowerCase().match(/\p{L}+/gu) ?? [];
-    const told = words.filter((w) => w.length > 2 && w.length < 15 && !EMPTY.test(w)).slice(0, 2);
-    if (told.length) return told.join(' ');
-  }
-  return null;
+/** For a model, which nobody recognises: what they looked for, or else the word of ours that its file, its link or the page names. */
+export function modelName({ called, sources = [], label = '', title = '' }) {
+  let file = '';
+  try { file = decodeURIComponent(new URL(sources[0]).pathname.split('/').pop()).replace(/\.gl(b|tf)$/i, ''); } catch { /* the others may say it */ }
+  return asked(called) ?? thingIn(file) ?? thingIn(label) ?? thingIn(title) ?? 'model';
 }
 
 /** A figure file, see engine/live/figures.blood. Here only for a thin board with the picture on it. */
@@ -82,7 +76,7 @@ export class Plucker {
       if (sheet) await this.#cutter.sheet(folder, sheet);
       renameSync(join(folder, 'next.figure'), join(folder, 'now.figure'));
       // It hangs in the hand as large as its link was, and that says nothing about it: hence `least`.
-      return say({ stage: 'solid', name: modelName(got) ?? nameOf(got.called, ['model']), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
+      return say({ stage: 'solid', name: modelName(got), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
     }
     let cut = null;
     if (this.#cutter.available) cut = await this.#cutter.cut(original, folder, got.at).catch(() => null);
