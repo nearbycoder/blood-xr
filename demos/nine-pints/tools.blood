@@ -1,0 +1,128 @@
+/// What an agent may ask of the game, and what is carried into rebuilt code. See `bxr.live`.
+namespace nine_pints
+
+pub const TOOLS: str = r#"[{
+    "name": "hole",
+    "description": "Take the player to a hole, with the ball on its tee. 1 The Long Gut, 2 Stomach Ferry, 3 Rib Tickler, 4 Two Valves, 5 Deep Breath, 6 The Chatterer, 7 Cochlea, 8 The Big Blink, 9 Brainstorm, 0 the practice green.",
+    "params": {"type": "object", "properties": {"number": {"type": "number"}}, "required": ["number"]}
+}, {
+    "name": "round",
+    "description": "Begin a new round, pause, go on, begin this hole again, show the last putt again, or ask for the score.",
+    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["new", "pause", "resume", "restart hole", "replay", "score"]}}, "required": ["action"]}
+}, {
+    "name": "putt",
+    "description": "Strike the ball for the player. It has to lie still.",
+    "params": {"type": "object", "properties": {"speed": {"type": "number", "description": "Metres a second, 0.2 to 6.5. 1.8 rolls about 3.5 m on the level."}, "left": {"type": "number", "description": "Degrees to the left of straight ahead. Below 0 is to the right."}}, "required": ["speed"]}
+}, {
+    "name": "party",
+    "description": "Fireworks, all the bulbs and a laughing giant, as for a hole in one.",
+    "params": {"type": "object", "properties": {}}
+}, {
+    "name": "wash",
+    "description": "Wash the blood off the greens.",
+    "params": {"type": "object", "properties": {}}
+}, {
+    "name": "setting",
+    "description": "Switch something on or off. It is remembered.",
+    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["left-handed", "little blood", "calm light", "sounds", "music"]}, "to": {"type": "string", "enum": ["on", "off"]}}, "required": ["name", "to"]}
+}]"#
+
+/// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
+pub fn keep(g: Game) -> str {
+    let b = g.table.ball.pos
+    let s = g.table.spot
+    let still = g.table.state == .Still
+    let p = if still { b } else { s }
+    "{\"mode\":${g.mode},\"blend\":${g.blend},\"hole\":${g.at},\"strokes\":${g.strokes},\"x\":${p.x},\"z\":${p.z},\"clock\":${g.table.clock},\"time\":${g.time},\"card\":\"${g.card.pack()}\",\"over\":${g.over},\"long\":${g.club.long},\"hand\":${g.hand}}"
+}
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    match name {
+        "hole" => {
+            let n = std.f32.clamp(bxr.live.number_arg(args, "number") ?? 1.0, 0.0, 9.0).to_u64()
+            g.wish_hole = .Some(if n == 0 { PALM } else { n - 1 })
+            if n == 0 { "To the practice green." } else { "To hole $n, ${about(n - 1).name}." }
+        }
+        "round" => {
+            match bxr.live.text_arg(args, "action") ?? "" {
+                "new" => { g.wish = .Some(.NewRound); "A new round begins at the first tee." }
+                "pause" => { if g.paused { return "It is paused already." }; g.wish = .Some(.Pause); "Paused." }
+                "resume" => { g.wish = .Some(.Close); "On it goes." }
+                "restart hole" => { g.wish = .Some(.Restart); "The ball is back on the tee." }
+                "replay" => { if g.tape.used < 2 { return "There is no putt to show yet." }; g.wish = .Some(.Replay); "Once more." }
+                "score" => g.describe()
+                _ => "\"action\" is \"new\", \"pause\", \"resume\", \"restart hole\", \"replay\" or \"score\"."
+            }
+        }
+        "putt" => {
+            if !g.ready() { return "The ball doesn't lie still, or the hole is over." }
+            let v = std.f32.clamp(bxr.live.number_arg(args, "speed") ?? 1.5, 0.2, FASTEST)
+            let q = math.Quat.from_rotation_y((bxr.live.number_arg(args, "left") ?? 0.0) * std.f32.PI / 180.0)
+            g.strike(mut w, g.spot.turn(q.mul_vec3(g.dir)).scale(v), math.Vec3.ZERO)
+            "Off it goes."
+        }
+        "party" => {
+            g.joy = 6.0
+            g.next_rocket = 0.0
+            g.has = 7
+            g.next_ha = 0.2
+            g.giant.laugh = 4.0
+            "Up they go."
+        }
+        "wash" => { g.gore.wash(); g.things.wipe(); "Clean." }
+        "setting" => {
+            let on = (bxr.live.text_arg(args, "to") ?? "on") == "on"
+            match bxr.live.text_arg(args, "name") ?? "" {
+                "left-handed" => { g.set.left = on; g.hand = if on { 0 } else { 1 }; g.club.drop() }
+                "little blood" => { g.set.little = on }
+                "calm light" => { g.set.calm = on }
+                "sounds" => { g.set.sounds = on }
+                "music" => { g.set.music = on }
+                _ => return "\"name\" is \"left-handed\", \"little blood\", \"calm light\", \"sounds\" or \"music\"."
+            }
+            keep_settings(mut g, mut w)
+            "Done."
+        }
+        "@busy" => if g.at < HOLES && g.over < 0.0 && g.strokes > 0 { "the hole" } else { "" }
+        "@load" => { unpack(mut g, mut w, args); "loaded" }
+        _ => ""
+    }
+}
+
+priv fn Game.describe(g: Game) -> str {
+    let c = g.card
+    let best = if c.best_round == 0 { "No full round yet." } else { "Best round ${c.best_round}." }
+    let here = if g.at == PALM { "On the practice green." } else { "On hole ${g.at + 1}, ${about(g.at).name}, par ${about(g.at).par}, after ${g.strokes} strokes." }
+    "$here Round so far: ${c.played()} of 9 holes in ${c.total()} strokes, ${against(c.over())} par. $best Holes in one, ever: ${c.aces}."
+}
+
+priv fn number(args: str, key: str) -> f32 { bxr.live.number_arg(args, key) ?? 0.0 }
+
+/// The hole goes on where it was. A ball that rolled is back where it was struck from.
+priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
+    g.mode = larger(number(args, "mode"), 0.0).to_u32()
+    g.blend = larger(number(args, "blend"), 0.0).to_u32()
+    recall(mut g, mut w)
+    g.at = std.f32.clamp(number(args, "hole"), 0.0, 9.0).to_u64()
+    g.time = number(args, "time")
+    g.table = Table.new(g.at)
+    g.table.set_clock(number(args, "clock"))
+    g.table.put(number(args, "x"), number(args, "z"))
+    g.strokes = larger(number(args, "strokes"), 0.0).to_u32()
+    g.card.took = unpack_nine(bxr.live.text_arg(args, "card") ?? "")
+    g.pints = g.card.played().to_f32()
+    g.giant.level = g.pints
+    g.over = number(args, "over")
+    g.club.long = std.f32.clamp(number(args, "long"), SHORTEST, LONGEST_CLUB)
+    g.hand = if number(args, "hand") > 0.5 { 1 } else { 0 }
+    g.dir = g.onward()
+    // The player stays where they stand.
+    g.placed = g.mode != bxr.abi.MODE_AR
+    g.dress(mut w)
+    g.tell(mut w)
+    if g.over >= 0.0 && g.at < HOLES {
+        g.over = 9.0
+        g.menu.write_done(mut w, g.card, g.at, g.card.took[g.at], false, true, g.card.next(g.at))
+        g.menu.open(mut w, .Done)
+    } else if g.at == PALM && g.strokes == 0 { g.menu.open(mut w, .Main) }
+}

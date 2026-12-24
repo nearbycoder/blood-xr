@@ -1,0 +1,183 @@
+/// The club: how it lies in a hand, how long it is, and what it does to a ball. No drawing.
+///
+/// Its shaft carries on from the hand. The head keeps itself level and its face upright, because nobody can
+/// feel in the air whether it is, and glides along the floor instead of through it. The face has two sides, so
+/// it is the same club for either hand.
+namespace nine_pints
+
+/// Half the head from toe to heel, up and down, and from face to face.
+pub const HEAD_SIZE: math.Vec3 = math.Vec3 { x: 0.066, y: 0.022, z: 0.016 }
+/// What strikes: a little more than is seen, so that a head that hovers still meets the ball.
+const STRIKES: math.Vec3 = math.Vec3 { x: 0.071, y: 0.052, z: 0.016 }
+/// From the hand to the middle of the head, for a child and for a tall adult.
+pub const SHORTEST: f32 = 0.42
+pub const LONGEST_CLUB: f32 = 1.35
+/// How far the shaft gives, in metres, to keep the head on the floor through a swing.
+const GIVE: f32 = 0.07
+/// The middle of a head that rests on the floor.
+const RESTS: f32 = 0.026
+/// Slower than this, in metres a second, it only touches the ball. A hand that aims is never quite still.
+const TAPS: f32 = 0.14
+/// How long the speed of the head is measured over: tracking shakes more than this evens out.
+const SPAN: f32 = 0.028
+/// A club weighs as much as this many balls, as far as a ball can tell.
+const WEIGHS: f32 = 7.5
+const PLATE: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.78, grip: 0.12 }
+
+/// Where a hand has it.
+@derive(Copy)
+pub struct Hold {
+    pub top: math.Vec3
+    /// Down the shaft.
+    pub dir: math.Vec3
+    /// Out of the palm, or into it: the way the club strikes.
+    pub face: math.Vec3
+    /// Metres a second.
+    pub speed: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Was { at: math.Vec3 = math.Vec3.ZERO, dt: f32 = 0.0 }
+
+@derive(Copy)
+pub struct Club {
+    /// The length it has learned from whoever holds it.
+    pub long: f32 = 0.86
+    pub top: math.Vec3 = math.Vec3.ZERO
+    /// The middle of the head, its +X towards the toe, +Y up and +Z out of the face.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    from: math.Vec3 = math.Vec3.ZERO
+    from_rot: math.Quat = math.Quat.IDENTITY
+    /// It was in a hand in the last frame too, and that hand didn't leap.
+    whole: bool = false
+    /// May strike. One swing strikes once.
+    pub armed: bool = false
+    calm: f32 = 0.0
+    past: [Was; 4] = [Was {}; 4]
+    /// How fast the head goes.
+    pub vel: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Where a hand holds the club, if it can. `dir` and `face` need not be square to each other.
+pub fn hold_of(s: bxr.input.HandState, f: bxr.input.Frame, hand: u64) -> Option<Hold> {
+    if !s.live { return .None }
+    if s.source == .Hand && f.has_joints(hand) {
+        let wrist = f.joint(hand, bxr.input.JOINT_WRIST)
+        let knuckle = f.joint_pos(hand, bxr.input.JOINT_MIDDLE_KNUCKLE)
+        // Pinched, the hand points down its own length, as if the shaft ran along the fingers.
+        return .Some(Hold { top: s.pinch_point, dir: knuckle.sub(wrist.pos).normalize_or_zero(), face: wrist.rot.mul_vec3(math.Vec3.Y), speed: s.velocity.length() })
+    }
+    let q = s.aim.rot.slerp(s.grip.rot, 0.5)
+    .Some(Hold { top: s.grip.pos, dir: q.mul_vec3(math.Vec3.NEG_Z), face: s.grip.rot.mul_vec3(math.Vec3.X), speed: s.velocity.length() })
+}
+
+/// The hand let go of it, or leapt.
+pub fn Club.drop(mut c: Club) {
+    c.whole = false
+    c.armed = false
+    c.calm = 0.0
+    c.vel = math.Vec3.ZERO
+    c.past = [Was {}; 4]
+}
+
+/// Moves it to where a hand has it now. `floor` is how high the ground is where the head goes.
+pub fn Club.take(mut c: Club, h: Hold, floor: f32, dt: f32) {
+    let down = -h.dir.y
+    // Learned while somebody stands ready, never in a swing.
+    if h.speed < 0.30 && down > 0.42 {
+        let want = std.f32.clamp((h.top.y - floor - RESTS) / down, SHORTEST, LONGEST_CLUB)
+        c.long += (want - c.long) * (1.0 - std.f32.exp(-dt * 5.0))
+    }
+    let long = c.long
+    if down > 0.1 {
+        let reach = (h.top.y - floor - RESTS) / down
+        if reach < long { long = larger(reach, 0.12) } else if reach < long + GIVE { long = reach }
+    }
+    c.from = c.at
+    c.from_rot = c.rot
+    c.top = h.top
+    c.at = h.top.add(h.dir.scale(long))
+    c.rot = upright(h, c.rot)
+    if !c.whole {
+        c.from = c.at
+        c.from_rot = c.rot
+        c.whole = true
+        c.past = [Was {}; 4]
+    }
+    // A swing gathers speed. What is suddenly somewhere else was lost by the tracking and found again.
+    let step = c.at.distance(c.from)
+    let going = if c.past[0].dt > 0.0 { c.past[0].at.length() / c.past[0].dt } else { 0.0 }
+    if step > 0.25 + 14.0 * dt || step > (7.0 + 3.0 * going) * dt { c.from = c.at; c.from_rot = c.rot; c.armed = false; c.past = [Was {}; 4] }
+    for i in 0..3u64 { c.past[3 - i] = c.past[2 - i] }
+    c.past[0] = Was { at: c.at.sub(c.from), dt }
+    let went = math.Vec3.ZERO
+    let took: f32 = 0.0
+    for i in 0..4u64 {
+        if took >= SPAN { break }
+        went = went.add(c.past[i].at)
+        took += c.past[i].dt
+    }
+    c.vel = if took > 0.0 { went.scale(1.0 / took) } else { math.Vec3.ZERO }
+}
+
+/// The head's turn: level when the shaft points down, and square to the shaft when somebody waves it about.
+priv fn upright(h: Hold, was: math.Quat) -> math.Quat {
+    let flat = ramp(0.20, 0.55, -h.dir.y)
+    let up = h.dir.neg().lerp(math.Vec3.Y, flat).normalize_or_zero()
+    let z = h.face.sub(up.scale(h.face.dot(up)))
+    if z.length() < 0.15 { return was }
+    z = z.normalize_or_zero()
+    // Both faces are alike, so it never has to turn by more than a quarter.
+    if z.dot(was.mul_vec3(math.Vec3.Z)) < 0.0 { z = z.neg() }
+    turned(up, z)
+}
+
+/// The turn that takes +Y to `up` and +Z to `z`, which are square to each other.
+pub fn turned(up: math.Vec3, z: math.Vec3) -> math.Quat {
+    let first = math.Quat.from_rotation_arc(math.Vec3.Y, up)
+    let is = first.mul_vec3(math.Vec3.Z)
+    let a = std.f32.atan2(is.cross(z).dot(up), is.dot(z))
+    math.Quat.from_axis_angle(up, a).mul(first).normalize_or_identity()
+}
+
+/// Level, and the way the face looks that is nearer to `to`.
+pub fn Club.faces(c: Club, to: math.Vec3) -> math.Vec3 {
+    let z = c.rot.mul_vec3(math.Vec3.Z)
+    let flat = v3(z.x, 0.0, z.z).normalize_or_zero()
+    if flat.dot(to) < 0.0 { flat.neg() } else { flat }
+}
+
+/// Metres from the head to the ball's skin. Below 0 they are in the same place.
+pub fn Club.gap(c: Club, ball: math.Vec3) -> f32 {
+    let (d, _) = bxr.phys.box_gap(STRIKES, c.rot.conjugate().mul_vec3(ball.sub(c.at)))
+    d - BALL
+}
+
+/// Whether the head met a ball at rest on its way here, and what became of the ball. Call it once a frame
+/// after `take`, all the while there is a ball to strike.
+pub fn Club.strike(mut c: Club, ball: math.Vec3, dt: f32) -> Option<bxr.phys.Roller> {
+    if !c.whole { return .None }
+    let gap = c.gap(ball)
+    let hit = bxr.phys.sweep_box(STRIKES, c.from, c.from_rot, c.at, c.rot, ball, ball, BALL)
+    if c.armed && hit is .Some(s) {
+        // The upper edge or a corner may be what met it, but a ball leaves the club along the floor.
+        let n = c.from_rot.slerp(c.rot, s.time).mul_vec3(s.normal)
+        let flat = v3(n.x, 0.0, n.z)
+        let way = if flat.length() > 0.35 { flat.normalize_or_zero() } else { c.faces(c.vel) }
+        let v = v3(c.vel.x, 0.0, c.vel.z)
+        if v.dot(way) > TAPS {
+            let b = bxr.phys.Roller { pos: ball }
+            b.strike(way, v, WEIGHS, PLATE)
+            c.armed = false
+            c.calm = 0.0
+            return .Some(b)
+        }
+    }
+    // Ready again once it is well clear of the ball, or rests near it.
+    if gap < 0.0 { c.armed = false; c.calm = 0.0 } else if gap > 0.035 { c.armed = true } else {
+        c.calm = if c.vel.length() < 0.10 { c.calm + dt } else { 0.0 }
+        if c.calm > 0.12 && gap > 0.002 { c.armed = true }
+    }
+    .None
+}

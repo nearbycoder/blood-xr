@@ -1,0 +1,373 @@
+/// What the player holds and plays with: the ball and the trail it leaves, the club, the gloves, the line to aim
+/// along, and soft shadows under all that moves.
+namespace nine_pints
+
+const TRAIL: u64 = 90
+/// Metres between two places of the trail, and seconds it lasts.
+const TREAD: f32 = 0.035
+const FADES: f32 = 5.0
+const DOTS: u64 = 16
+const SHADES: u64 = 16
+
+@derive(Copy)
+priv struct Tread { at: math.Vec3 = math.Vec3.ZERO, age: f32 = 99.0, broken: bool = true }
+
+pub struct Things {
+    ball: Built
+    glass: bxr.Entity
+    turn: math.Quat = math.Quat.IDENTITY
+    /// The ball of a replay.
+    ghost: bxr.Entity
+    head: Built
+    handle: Built
+    shaft: bxr.Entity
+    fists: Vec<Built>
+    beads: bxr.Batch
+    bones: bxr.Batch
+    trail: bxr.Batch
+    treads: Vec<Tread>
+    tread: u64 = 0
+    dots: bxr.Batch
+    shades: bxr.Batch
+    dark: u64 = 0
+}
+
+/// Shows everything in a picture that is flat on the ground, in the colour and with the opacity of its tint.
+priv fn flat_look(rough: f32, lit: bool, color: math.Vec3) -> bxr.Material {
+    bxr.Material { shade: if lit { bxr.abi.SHADE_LIT } else { bxr.abi.SHADE_UNLIT }, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, roughness: rough, color, layer: 1 }
+}
+
+/// A disc of radius 1 that faces up. Its u is 0 in the middle and 1 at the edge.
+priv fn disc() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let mid = m.vertex(math.Vec3.ZERO, math.Vec3.Y, 0.0, 0.0)
+    for i in 0..18u32 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() / 18.0 * std.f32.TAU)
+        let _ = m.vertex(v3(c, 0.0, -s), math.Vec3.Y, 1.0, 0.0)
+    }
+    for i in 0..18u32 { m.triangle(mid, 1 + i, 1 + (i + 1) % 18) }
+    m
+}
+
+/// A strip along +Z, 1 long and 1 wide, that faces up.
+priv fn strip() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for z in [0.0f32, 1.0] { for x in [-0.5f32, 0.5] { let _ = m.vertex(v3(x, 0.0, z), math.Vec3.Y, 0.0, 0.0) } }
+    m.triangle(0, 2, 3)
+    m.triangle(0, 3, 1)
+    m
+}
+
+pub fn Things.new(mut w: bxr.World, p: Paints) -> Things {
+    // Blood in a glass ball, with a band of cream so that one sees it roll.
+    let inside = Heap.new()
+    let round = bxr.geo.icosphere(BALL * 0.88, 3)
+    let i: u64 = 0
+    while i < round.indices.len() {
+        let a = round.position(round.indices[i].to_u64())
+        let b = round.position(round.indices[i + 1].to_u64())
+        let c = round.position(round.indices[i + 2].to_u64())
+        let mid = a.add(b).add(c).normalize_or_zero()
+        let mat = if mid.y.abs() < 0.17 || mid.x > 0.93 { CREAM } else { RED }
+        let v = [0u32; 3]
+        for k in 0..3u64 { let q = [a, b, c][k]; v[k] = inside.m[mat].vertex(q, q.normalize_or_zero(), 1.0, 0.0) }
+        inside.m[mat].triangle(v[0], v[1], v[2])
+        i += 3
+    }
+    let ball = inside.build(mut w, p, "ball")
+    let shine = bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 3 }
+    let glass = w.spawn(w.mesh(bxr.geo.sphere(BALL, 20, 14)), w.material(bxr.Material { emissive: v3(0.30, 0.26, 0.24), params: math.Vec4.new(2.4, 3.0, 0.0, 0.0), ..shine }), math.Vec3.ZERO)
+    let ghost = w.spawn(w.mesh(bxr.geo.sphere(BALL * 1.15, 20, 14)), w.material(bxr.Material { emissive: v3(0.9, 1.2, 1.5), params: math.Vec4.new(1.6, 1.5, 0.0, 0.0), ..shine }), math.Vec3.ZERO)
+    w.set_shown(ghost, false)
+    for e in [glass, ghost] { w.set_pickable(e, false) }
+
+    // The head of the club, in its own space.
+    let h = Heap.new()
+    let s = HEAD_SIZE
+    h.box(BRASS, v3(s.x * 2.0, s.y * 2.0 - 0.008, s.z * 2.0), 0.006, at(v3(0.0, -0.003, 0.0)))
+    for side in [-1.0f32, 1.0] {
+        h.box(RED, v3(s.x * 0.80, 0.010, s.z * 2.0 - 0.006), 0.003, at(v3(side * s.x * 0.54, s.y - 0.006, 0.0)))
+        h.ball(IVORY, v3(side * (s.x + 0.001), 0.0, 0.0), 0.014)
+    }
+    // The line to aim with runs over the top and down both faces.
+    h.box(PORCELAIN, v3(0.007, 0.006, s.z * 2.0 + 0.002), 0.001, at(v3(0.0, s.y - 0.0035, 0.0)))
+    for side in [-1.0f32, 1.0] { h.box(PORCELAIN, v3(0.007, s.y * 2.0 - 0.008, 0.002), 0.0005, at(v3(0.0, -0.002, side * (s.z + 0.0002)))) }
+    h.plain()
+    let head = h.build(mut w, p, "club head")
+    // The handle is a thigh bone, held where it is bound in red. It hangs from the hand along -Y.
+    let k = Heap.new()
+    k.add(IVORY, limb([v4(0.0, 0.10, 0.0, 0.0125), v4(0.0, 0.03, 0.0, 0.0125), v4(0.0, -0.10, 0.0, 0.0115), v4(0.0, -0.20, 0.0, 0.0095)], 12, 4), math.Transform.IDENTITY)
+    for side in [-1.0f32, 1.0] { k.ball(IVORY, v3(side * 0.013, 0.118, 0.0), 0.0185) }
+    k.lathe(RED, [v2(0.0150, -0.075), v2(0.0158, -0.070), v2(0.0158, 0.070), v2(0.0150, 0.075)], 14, math.Transform.IDENTITY)
+    for y in [-0.076f32, 0.076] { k.add(BRASS, bxr.geo.torus(0.0145, 0.003, 18, 6), at(v3(0.0, y, 0.0))) }
+    k.lathe(BRASS, [v2(0.0075, -0.225), v2(0.0115, -0.205), v2(0.0115, -0.190), v2(0.0095, -0.185)], 12, math.Transform.IDENTITY)
+    k.plain()
+    let handle = k.build(mut w, p, "club handle")
+    let rod = bxr.geo.cylinder(0.0062, 1.0, 10)
+    for q in 0..rod.vertex_count() { rod.set_uv(q, v2(0.95, 0.0)) }
+    let shaft = w.spawn(w.mesh(rod), p.id[BRASS], math.Vec3.ZERO)
+    w.set_name(shaft, "club shaft")
+    w.set_pickable(shaft, false)
+
+    let glove = w.material(made(0xf5ecd8, 0.72, 0.0, 0.12, 9, 0.004, 0.22, 0xdccfb8))
+    let fists: Vec<Built> = []
+    for i in 0..2u64 {
+        let f = fist(if i == 0 { -1.0 } else { 1.0 })
+        f.plain()
+        let b = f.build(mut w, p, if i == 0 { "left glove" } else { "right glove" })
+        // The cream part is first.
+        w.set_material(b.all[0], glove)
+        b.show(mut w, false)
+        fists.push(b)
+    }
+    let bead = bxr.geo.icosphere(1.0, 2)
+    for q in 0..bead.vertex_count() { bead.set_uv(q, v2(0.9, 0.0)) }
+    let felt_disc = w.mesh(disc())
+    let t = Things {
+        ball, glass, ghost, head, handle, shaft, fists, treads: Vec.filled(TRAIL, Tread {})
+        beads: w.spawn_batch(w.mesh(bead), glove, 50), bones: w.spawn_batch(w.mesh(strand(10, 1)), glove, BONES.len * 2)
+        trail: w.spawn_batch(w.mesh(strip()), w.material(flat_look(0.10, true, v3(0.42, 0.006, 0.010))), TRAIL)
+        dots: w.spawn_batch(felt_disc, w.material(bxr.Material { layer: 2, ..flat_look(1.0, false, math.Vec3.ONE) }), DOTS)
+        shades: w.spawn_batch(felt_disc, w.material(bxr.Material { layer: 1, ..bxr.model.shadow_look() }), SHADES)
+    }
+    for b in [t.beads, t.bones, t.trail, t.dots, t.shades] { w.show_first(b, 0) }
+    t
+}
+
+/// A gloved hand closed round something that runs along Z, as a controller's grip does. `side` is 1 for the right.
+/// Its palm looks along -X for the right hand, its knuckles along -Y.
+priv fn fist(side: f32) -> Heap {
+    let h = Heap.new()
+    let none = math.Transform.IDENTITY
+    h.add(CREAM, blob(3, { d => 1.0 - 0.10 * unit(-d.y) }), sized(v3(side * 0.026, 0.014, 0.002), v3(0.023, 0.040, 0.044)))
+    for i in 0..4u64 {
+        let z = -0.031 + 0.0205 * i.to_f32()
+        let r: f32 = if i == 3 { 0.0098 } else { 0.0112 }
+        h.add(CREAM, limb([
+            v4(side * 0.032, -0.008, z, r * 1.08), v4(side * 0.018, -0.034, z, r * 1.05), v4(side * -0.014, -0.033, z, r), v4(side * -0.027, -0.010, z, r), v4(side * -0.018, 0.008, z, r * 0.95)
+        ], 9, 4), none)
+        // Three darts are sewn on the back, as on every fairground glove.
+        if i < 3 { h.add(DARK, limb([v4(side * 0.0465, 0.004, z + 0.010, 0.0014), v4(side * 0.0475, 0.032, z + 0.008, 0.0014)], 5, 2), none) }
+    }
+    h.add(CREAM, limb([v4(side * 0.022, 0.026, -0.030, 0.0135), v4(side * 0.008, 0.010, -0.050, 0.0125), v4(side * -0.014, -0.012, -0.050, 0.0118), v4(side * -0.026, -0.022, -0.044, 0.0108)], 10, 4), none)
+    let cuff = math.Transform.from_rotation_translation(math.Quat.from_rotation_arc(math.Vec3.Y, v3(side * 0.22, 1.0, 0.12).normalize_or_zero()), v3(side * 0.030, 0.050, 0.006))
+    h.lathe(RED, [v2(0.0, -0.012), v2(0.031, -0.012), v2(0.036, 0.0), v2(0.038, 0.040), v2(0.043, 0.044), v2(0.043, 0.052), v2(0.036, 0.055), v2(0.0, 0.050)], 22, cuff)
+    h
+}
+
+/// Joints that a glove runs between, and how thick it is there against the joint itself.
+const BONES: [(u64, u64, f32); 23] = [
+    (1u64, 2u64, 1.1f32), (2, 3, 1.1), (3, 4, 1.0), (6, 7, 1.1), (7, 8, 1.1), (8, 9, 1.05), (11, 12, 1.1), (12, 13, 1.1), (13, 14, 1.05), (16, 17, 1.1), (17, 18, 1.1), (18, 19, 1.05)
+    (21, 22, 1.1), (22, 23, 1.1), (23, 24, 1.05), (0, 6, 1.25), (0, 11, 1.25), (0, 16, 1.25), (0, 21, 1.25), (6, 11, 1.2), (11, 16, 1.2), (16, 21, 1.2), (1, 6, 1.1)
+]
+
+/// The player's hands. In a room the real ones can be seen, and on a page there are none.
+pub fn Things.draw_hands(t: Things, mut w: bxr.World, r: bxr.input.Tracker, f: bxr.input.Frame) {
+    let beads: u64 = 0
+    let bones: u64 = 0
+    for i in 0..2u64 {
+        let s = r.hands[i]
+        let seen = f.mode == bxr.abi.MODE_VR && s.live
+        let fingers = seen && s.source == .Hand && f.has_joints(i)
+        let closed = seen && !fingers
+        for e in t.fists[i].all {
+            w.set_shown(e, closed)
+            if closed { w.set_pos(e, s.grip.pos); w.set_rot(e, s.grip.rot) }
+        }
+        if !fingers { continue }
+        w.edit_batch(t.beads) { mut pos, mut _rot, mut size =>
+            for j in 0..25u64 {
+                pos[beads + j] = f.joint_pos(i, j)
+                size[beads + j] = math.Vec3.splat(f.joint_radius(i, j) * 1.12)
+            }
+        }
+        beads += 25
+        w.edit_batch(t.bones) { mut pos, mut rot, mut size =>
+            for j in 0..BONES.len {
+                let a = f.joint_pos(i, BONES[j].0)
+                let b = f.joint_pos(i, BONES[j].1)
+                let far = larger(a.distance(b), 0.001)
+                let r = smaller(f.joint_radius(i, BONES[j].0), f.joint_radius(i, BONES[j].1)) * BONES[j].2
+                pos[bones + j] = a
+                rot[bones + j] = towards(b.sub(a).scale(1.0 / far))
+                size[bones + j] = v3(r, r, far)
+            }
+        }
+        bones += BONES.len
+    }
+    w.show_first(t.beads, beads)
+    w.show_first(t.bones, bones)
+}
+
+pub fn Things.show_club(t: Things, mut w: bxr.World, on: bool) {
+    t.head.show(mut w, on)
+    t.handle.show(mut w, on)
+    w.set_shown(t.shaft, on)
+}
+
+/// `k` is its size: 1, or that of a miniature.
+pub fn Things.draw_club(t: Things, mut w: bxr.World, c: Club, k: f32) {
+    let to = c.at.add(c.rot.mul_vec3(v3(0.0, HEAD_SIZE.y * 0.6 * k, 0.0)))
+    let along = to.sub(c.top)
+    let long = larger(along.length(), 0.02)
+    let up = along.scale(-1.0 / long)
+    let z = c.rot.mul_vec3(math.Vec3.Z)
+    let face = z.sub(up.scale(z.dot(up))).normalize_or_zero()
+    let turn = turned(up, if face == math.Vec3.ZERO { math.Vec3.X } else { face })
+    for e in t.head.all { w.set_pos(e, c.at); w.set_rot(e, c.rot); w.set_scale(e, math.Vec3.splat(k)) }
+    for e in t.handle.all { w.set_pos(e, c.top); w.set_rot(e, turn); w.set_scale(e, math.Vec3.splat(k)) }
+    let from = c.top.sub(up.scale(0.2 * k))
+    w.set_pos(t.shaft, from.lerp(to, 0.5))
+    w.set_rot(t.shaft, turn)
+    w.set_scale(t.shaft, v3(k, larger(from.distance(to), 0.01), k))
+}
+
+/// The ball, which has turned for `dt` seconds since the last time.
+pub fn Things.draw_ball(mut t: Things, mut w: bxr.World, b: bxr.phys.Roller, spot: Spot, shown: bool, size: f32, dt: f32) {
+    // Never so fast that its band seems to turn backwards.
+    let fast = b.spin.length()
+    let spin = if fast > 70.0 { b.spin.scale(70.0 / fast) } else { b.spin }
+    t.turn = t.turn.integrate(spin, dt)
+    let q = spot.rot().mul(t.turn)
+    let p = spot.point(v3(b.pos.x, b.pos.y + BALL * (size - 1.0), b.pos.z))
+    let k = math.Vec3.splat(spot.k * size)
+    for e in t.ball.all { w.set_shown(e, shown); w.set_pos(e, p); w.set_rot(e, q); w.set_scale(e, k) }
+    w.set_shown(t.glass, shown)
+    w.set_pos(t.glass, p)
+    w.set_scale(t.glass, k)
+}
+
+pub fn Things.draw_ghost(t: Things, mut w: bxr.World, at: Option<math.Vec3>, spot: Spot, size: f32) {
+    w.set_shown(t.ghost, at.is_some())
+    if at is .Some(p) { w.set_pos(t.ghost, spot.point(p)); w.set_scale(t.ghost, math.Vec3.splat(spot.k * size)) }
+}
+
+// ── The trail ──────────────────────────────────────────────────────────────────────────────────
+
+/// Forgets the trail.
+pub fn Things.wipe(mut t: Things) { for i in 0..TRAIL { t.treads[i].age = 99.0; t.treads[i].broken = true } }
+
+/// The ball is somewhere else now, and didn't roll there.
+pub fn Things.lift(mut t: Things, at: math.Vec3) {
+    t.tread = (t.tread + 1) % TRAIL
+    t.treads[t.tread] = Tread { at, age: 0.0, broken: true }
+}
+
+/// The ball rolls over `at`, which is on the ground.
+pub fn Things.roll(mut t: Things, at: math.Vec3) {
+    if t.treads[t.tread].at.distance(at) < TREAD { return }
+    t.tread = (t.tread + 1) % TRAIL
+    t.treads[t.tread] = Tread { at, age: 0.0, broken: false }
+}
+
+pub fn Things.draw_trail(mut t: Things, mut w: bxr.World, spot: Spot, dt: f32) {
+    let n: u64 = 0
+    for i in 0..TRAIL { t.treads[i].age += dt }
+    w.edit_batch(t.trail) { mut pos, mut rot, mut size =>
+        for i in 0..TRAIL {
+            let b = t.treads[i]
+            if b.age > FADES || b.broken { continue }
+            let a = t.treads[(i + TRAIL - 1) % TRAIL]
+            let from = spot.point(a.at)
+            let to = spot.point(b.at)
+            let far = from.distance(to)
+            if far < 0.0001 || a.at.distance(b.at) > 0.5 { continue }
+            let u = b.age / FADES
+            pos[n] = from.add(v3(0.0, 0.0022 * spot.k, 0.0))
+            rot[n] = lying(to.sub(from).scale(1.0 / far))
+            // It beads up as it dries.
+            let wide = 0.019 * (1.0 - 0.65 * u) * (1.0 + 0.30 * std.f32.sin(i.to_f32() * 1.9) * (0.3 + u))
+            size[n] = v3(wide * spot.k, 1.0, far * 1.10)
+            n += 1
+        }
+    }
+    w.show_first(t.trail, n)
+    n = 0
+    let tints = w.colors(t.trail)
+    for i in 0..TRAIL {
+        let b = t.treads[i]
+        if b.age > FADES || b.broken { continue }
+        let a = t.treads[(i + TRAIL - 1) % TRAIL]
+        if spot.point(a.at).distance(spot.point(b.at)) < 0.0001 || a.at.distance(b.at) > 0.5 { continue }
+        let u = b.age / FADES
+        tints[n] = bxr.rgba(1.0, 1.0, 1.0, 0.92 * (1.0 - u * u))
+        n += 1
+    }
+}
+
+/// The turn that lays something flat along `d`, its +Z that way and its +Y up.
+fn lying(d: math.Vec3) -> math.Quat {
+    let side = math.Vec3.Y.cross(d).normalize_or_zero()
+    if side == math.Vec3.ZERO { return math.Quat.IDENTITY }
+    turned(d.cross(side), d)
+}
+
+// ── The line to aim along ──────────────────────────────────────────────────────────────────────
+
+/// A row of dots on the green from the ball along `way`, `long` metres. `wide` is how large they are, and `strong` from 0, which is none.
+pub fn Things.draw_aim(t: Things, mut w: bxr.World, table: Table, spot: Spot, way: math.Vec3, long: f32, wide: f32, strong: f32, time: f32) {
+    if strong <= 0.01 { w.show_first(t.dots, 0); return }
+    let p = table.ball.pos
+    let run = std.f32.fract(time * 1.6)
+    let n: u64 = 0
+    let share = [0.0f32; 16]
+    w.edit_batch(t.dots) { mut pos, mut rot, mut size =>
+        for i in 0..DOTS {
+            let u = (i.to_f32() + run) / DOTS.to_f32()
+            let d = 0.05 + u * long
+            let x = p.x + way.x * d
+            let z = p.z + way.z * d
+            if !table.hole.inside(x, z) && !(table.on == ON_TRACK && d < 0.3) { break }
+            let y = if table.on == ON_TRACK { p.y - BALL } else { height(table.hole.id, x, z, table.clock) }
+            pos[n] = spot.point(v3(x, y + 0.004, z))
+            rot[n] = math.Quat.IDENTITY
+            size[n] = v3(1.0, 1.0, 1.0).scale(0.0085 * spot.k * (1.0 - 0.45 * u) * wide)
+            share[n] = strong * (1.0 - u) * smaller(u * 8.0, 1.0)
+            n += 1
+        }
+    }
+    w.show_first(t.dots, n)
+    let tints = w.colors(t.dots)
+    for i in 0..n { tints[i] = bxr.rgba(1.0, 0.93, 0.78, share[i]) }
+}
+
+// ── Shadows ────────────────────────────────────────────────────────────────────────────────────
+
+/// Under the ball and everything that moves on the hole.
+pub fn Things.draw_shades(t: Things, mut w: bxr.World, table: Table, spot: Spot, ball: bool) {
+    let all = [Mover {}; 12]
+    let movers = if table.hole.id == LUNG { 0u64 } else { movers(table.hole.id, table.clock, mut all) }
+    let n: u64 = 0
+    let b = table.ball.pos
+    w.edit_batch(t.shades) { mut pos, mut rot, mut size =>
+        if ball {
+            let y = if table.on == ON_GREEN { height(table.hole.id, b.x, b.z, table.clock) } else { b.y - BALL }
+            let up = larger(b.y - BALL - y, 0.0)
+            pos[n] = spot.point(v3(b.x - 0.010 - up * 0.4, y + 0.0028, b.z + 0.010 + up * 0.4))
+            rot[n] = math.Quat.IDENTITY
+            size[n] = v3(1.0, 1.0, 1.0).scale(BALL * (1.7 + up * 10.0) * spot.k)
+            n += 1
+        }
+        for i in 0..movers {
+            let m = all[i]
+            if table.hole.id == STOMACH && i < 4 { continue }
+            let y = height(table.hole.id, m.at.x, m.at.y, table.clock)
+            let up = larger(m.lo - y, 0.0)
+            pos[n] = spot.point(v3(m.at.x - up * 0.35, y + 0.0024, m.at.y + up * 0.35))
+            rot[n] = math.Quat.from_rotation_y(spot.yaw + m.yaw)
+            size[n] = v3((m.hx + m.round) * 1.35 + up * 0.2, 1.0, (m.hz + m.round) * 1.6 + up * 0.2).scale(spot.k)
+            n += 1
+        }
+    }
+    w.show_first(t.shades, n)
+}
+
+/// Shows as much as it ever will, too small to see, so that no buffer grows during play.
+pub fn Things.rehearse(t: Things, mut w: bxr.World, ahead: math.Vec3, on: bool) {
+    for b in [t.beads, t.bones, t.trail, t.dots, t.shades] {
+        w.edit_batch(b) { mut pos, mut _rot, mut size =>
+            for i in 0..pos.len() { pos[i] = ahead; size[i] = math.Vec3.splat(0.00001) }
+        }
+        w.show_first(b, if on { b.len() } else { 0 })
+    }
+}
