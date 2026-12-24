@@ -7,17 +7,23 @@ namespace bxr.menu
 const SHELF: str = "@worlds"
 const SHOWN: u64 = 6
 const CARD: math.Vec2 = math.Vec2 { x: 0.1267, y: 0.1 }
+/// One or two worlds have bigger ones, as wide as the buttons below them. Everything on them grows but the words.
+const BIG: f32 = 1.539
+const BIG_CARD: math.Vec2 = math.Vec2 { x: 0.195, y: 0.1539 }
 /// A picture on its card, and how far above the card's middle it sits.
 const SHOT: math.Vec2 = math.Vec2 { x: 0.1147, y: 0.0645 }
 const SHOT_UP: f32 = 0.0115
 /// Rows of cards, buttons and words, from the top of the pool.
 const FIRST_ROW: f32 = 0.119
 const NEXT_ROW: f32 = 0.106
+const BIG_ROW: f32 = 0.147
 const BUTTONS: f32 = 0.314
 const NEWS: f32 = 0.368
 /// A question stands where the pictures were.
 const ASKED: f32 = 0.2
 const NAME_SIZE: f32 = 0.0108
+/// How far a name stands in from the edges of the picture above it.
+const INSET: f32 = 0.004
 
 struct Yours {
     pictures: Vec<bxr.Entity>
@@ -25,6 +31,8 @@ struct Yours {
     said: bxr.ui.Text
     asked: bxr.ui.Text
     names: Vec<str>
+    /// How many there were the last time any were shown, so that nothing moves while the list is on its way.
+    many: u64 = 0
     /// Which of those shown have a picture, by bits.
     drawn: u64 = 0
     /// How many there are before these and in all, and which of these the person is in, from 1.
@@ -115,6 +123,8 @@ fn Yours.told(mut y: Yours, key: [u8], value: [u8]) -> bool {
     y.news = lines[1].clone()
     y.names = []
     for i in 2..lines.len() { if y.names.len() < SHOWN { y.names.push(lines[i].clone()) } }
+    // The last few of a long list stand where the others stood.
+    y.many = if y.total > SHOWN { SHOWN } else { y.names.len() }
     y.heard = true
     true
 }
@@ -136,9 +146,19 @@ fn fitted(s: str, size: f32, width: f32) -> str {
     out
 }
 
-priv fn card_at(i: u64) -> math.Vec2 {
+/// The middle of a card, when there are `many`.
+priv fn card_at(i: u64, many: u64) -> math.Vec2 {
+    if many <= 2 { return math.Vec2.new((i.to_f32() - 0.5) * 0.205, TALL * 0.5 - BIG_ROW) }
     math.Vec2.new(((i % 3).to_f32() - 1.0) * 0.13665, TALL * 0.5 - FIRST_ROW - (i / 3).to_f32() * NEXT_ROW)
 }
+
+priv fn Yours.grown(y: Yours) -> f32 { if y.many <= 2 { BIG } else { 1.0 } }
+
+/// How much higher the buttons and the news are, because there is only one row of small cards.
+priv fn lift(many: u64) -> f32 { if many == 3 { NEXT_ROW } else { 0.0 } }
+
+/// The buttons under the cards.
+priv fn buttons_at(many: u64) -> f32 { TALL * 0.5 - BUTTONS + lift(many) }
 
 /// Lays the page out. The cards are the first buttons, so their words can be found again.
 fn Yours.lay(mut y: Yours, mut p: Pages, mut w: bxr.World, k: Known) {
@@ -161,12 +181,12 @@ fn Yours.lay(mut y: Yours, mut p: Pages, mut w: bxr.World, k: Known) {
         p.button(mut w, .Ask(.Turn(y.first + SHOWN)), at(0.173, 0.19), SMALL, able(y.first + SHOWN < y.total), "→")
     }
     for i in 0..y.names.len() {
-        let c = card_at(i)
-        p.button(mut w, .Ask(.Open(i)), c, CARD, if y.here == i + 1 { .Hot } else { able(!leaving) }, "")
-        y.labels[i].set(mut w, fitted(y.names[i], NAME_SIZE, SHOT.x))
+        let size = if y.many <= 2 { BIG_CARD } else { CARD }
+        p.button(mut w, .Ask(.Open(i)), card_at(i, y.many), size, if y.here == i + 1 { .Hot } else { able(!leaving) }, "")
+        y.labels[i].set(mut w, fitted(y.names[i], NAME_SIZE, SHOT.x * y.grown() - INSET * 2.0))
     }
-    p.button(mut w, .Ask(.Save), at(-0.1025, TALL * 0.5 - BUTTONS), HALF, able(!leaving), if y.own { "Save" } else { "Keep this world" })
-    p.button(mut w, .Ask(.New), at(0.1025, TALL * 0.5 - BUTTONS), HALF, able(!leaving), "New world")
+    p.button(mut w, .Ask(.Save), at(-0.1025, buttons_at(y.many)), HALF, able(!leaving), if y.own { "Save" } else { "Keep this world" })
+    p.button(mut w, .Ask(.New), at(0.1025, buttons_at(y.many)), HALF, able(!leaving), "New world")
     y.said.set(mut w, if leaving { "Opening…" } else if y.news == "" && y.total > SHOWN { "${y.first + 1} to ${y.first + y.names.len()} of ${y.total}" } else { y.news })
     y.said.show(mut w, true)
     for i in 0..SHOWN {
@@ -187,24 +207,28 @@ fn Yours.hide(mut y: Yours, mut w: bxr.World) {
 
 /// Puts the pictures on their cards, which a finger can push in.
 fn Yours.place(y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, scale: f32) {
+    let grown = y.grown()
     for i in 0..y.names.len() {
-        let c = card_at(i)
+        let c = card_at(i, y.many)
         let sunk = p.sunk_at(c)
         let e = y.pictures[i]
-        w.set_pos(e, base.point(math.Vec3.new(c.x, c.y + SHOT_UP, FACE + RISE + 0.0006 - sunk).scale(scale)))
+        w.set_pos(e, base.point(math.Vec3.new(c.x, c.y + SHOT_UP * grown, FACE + RISE + 0.0006 - sunk).scale(scale)))
         w.set_rot(e, base.rot)
-        w.set_scale(e, math.Vec3.splat(scale))
+        w.set_scale(e, math.Vec3.new(grown, grown, 1.0).scale(scale))
     }
 }
 
 /// Its words, which are placed when the pool stands still.
 fn Yours.write(mut y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, size: f32) {
+    let grown = y.grown()
     for i in 0..y.names.len() {
-        let c = card_at(i)
-        let at = math.Vec3.new(c.x - SHOT.x * 0.5, c.y - CARD.y * 0.5 + 0.0135, FACE + RISE + 0.0008 - p.sunk_at(c))
+        let c = card_at(i, y.many)
+        // In the middle of what the picture leaves of the card.
+        let under = (SHOT_UP - (SHOT.y + CARD.y) * 0.5) * 0.5 * grown
+        let at = math.Vec3.new(c.x - SHOT.x * 0.5 * grown + INSET, c.y + under, FACE + RISE + 0.0008 - p.sunk_at(c))
         y.labels[i].place_at(mut w, bxr.input.Pose { pos: base.point(at.scale(size)), rot: base.rot }, size)
     }
-    y.said.place_at(mut w, bxr.input.Pose { pos: base.point(math.Vec3.new(LEFT, TALL * 0.5 - NEWS, FACE + 0.0008).scale(size)), rot: base.rot }, size)
+    y.said.place_at(mut w, bxr.input.Pose { pos: base.point(math.Vec3.new(LEFT, TALL * 0.5 - NEWS + lift(y.many), FACE + 0.0008).scale(size)), rot: base.rot }, size)
     y.asked.place_at(mut w, bxr.input.Pose { pos: base.point(math.Vec3.new(LEFT, TALL * 0.5 - ASKED, FACE + 0.0008).scale(size)), rot: base.rot }, size)
 }
 
