@@ -1,0 +1,199 @@
+/// Bullets on their way: drop and drag, wood and paper they go through, steel and stone they glance off.
+namespace dry_fire
+
+@derive(Copy)
+pub struct Bullet {
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub mass: f32
+    pub radius: f32
+    pub drag: f32
+    pub age: f32 = 0.0
+    /// Metres it came, and whether it has touched something on the way.
+    pub far: f32 = 0.0
+    pub turned: bool = false
+    /// The shot it belongs to: all the pellets of one shell share a number.
+    pub shot: u32 = 0
+}
+
+/// What a bullet met. `index` is the place among its kind.
+@derive(Copy, Eq)
+pub enum Met { Block, Paper, Gong, Plate, Prop }
+
+@derive(Copy)
+pub struct Hit {
+    pub met: Met
+    pub index: u64
+    pub at: math.Vec3
+    /// Out of the surface.
+    pub normal: math.Vec3
+    /// How it came, and how much is left of it afterwards, from 0 to 1.
+    pub way: math.Vec3
+    pub left: f32
+    pub speed: f32
+    pub mass: f32
+    pub radius: f32
+    pub stuff: Stuff
+    pub far: f32
+    pub shot: u32
+    /// It glanced off, and flies on.
+    pub glanced: bool
+}
+
+pub struct Flight {
+    pub bullets: Vec<Bullet> = []
+    /// What was hit during the last `step`.
+    pub hits: Vec<Hit> = []
+    pub shots: u32 = 0
+}
+
+const MOST_BULLETS: u64 = 96
+const MOST_HITS: u64 = 96
+
+pub fn Flight.new() -> Flight {
+    let f = Flight {}
+    f.bullets.reserve(MOST_BULLETS)
+    f.hits.reserve(MOST_HITS)
+    f
+}
+
+/// Sends off what one round holds. `share` is how much powder was behind it.
+pub fn Flight.fire(mut f: Flight, r: Round, at: math.Vec3, way: math.Vec3, carry: math.Vec3, share: f32, mut rng: bxr.anim.Rng) {
+    f.shots += 1
+    let turn = frame(way, math.Vec3.Y)
+    let one = r.mass / r.shot.to_f32()
+    for i in 0..r.shot {
+        if f.bullets.len() >= MOST_BULLETS { let _ = f.bullets.swap_remove(0) catch { _ => return } }
+        let d = way
+        if r.spread > 0.0 {
+            // Closest together in the middle.
+            let a = rng.unit() * std.f32.TAU
+            let k = r.spread * std.f32.sqrt(rng.unit()) * (0.5 + 0.7 * rng.unit())
+            d = turn.mul_vec3(v3(std.f32.cos(a) * k, std.f32.sin(a) * k, 1.0)).normalize_or_zero()
+        }
+        let v = r.speed * std.f32.sqrt(share) * (0.985 + 0.03 * rng.unit())
+        f.bullets.push(Bullet { pos: at, vel: d.scale(v).add(carry), mass: one, radius: r.radius, drag: r.drag, shot: f.shots })
+    }
+}
+
+/// Moves every bullet on. What is hit is told in `hits`, nearest first for each bullet.
+pub fn Flight.step(mut f: Flight, range: Range, targets: Targets, p: bxr.phys.Physics, mut rng: bxr.anim.Rng, dt: f32) {
+    f.hits.clear()
+    let i: u64 = 0
+    while i < f.bullets.len() {
+        let b = f.bullets[i]
+        let gone = go(mut f, mut b, range, targets, p, mut rng, dt)
+        if gone || b.age > 3.0 || b.pos.y < -3.0 || b.vel.length_sq() < 400.0 {
+            let last = f.bullets.len() - 1
+            f.bullets[i] = f.bullets[last]
+            f.bullets.truncate(last)
+            continue
+        }
+        f.bullets[i] = b
+        i += 1
+    }
+}
+
+priv fn go(mut f: Flight, mut b: Bullet, range: Range, targets: Targets, p: bxr.phys.Physics, mut rng: bxr.anim.Rng, dt: f32) -> bool {
+    let left = dt
+    // A few metres at a time, and again from wherever something turned it.
+    for _ in 0..24u64 {
+        if left <= 0.0 { break }
+        let speed = b.vel.length()
+        if speed < 1.0 { return true }
+        let h = std.f32.min(left, 4.0 / speed)
+        let way = b.vel.scale(1.0 / speed)
+        let reach = speed * h
+        let hit = nearest(range, targets, p, b.pos, way, reach)
+        let done = hit.distance / speed
+        let k = 1.0 - b.drag * speed * (if hit.found { done } else { h })
+        b.vel = b.vel.scale(k)
+        b.vel.y -= 9.81 * (if hit.found { done } else { h })
+        if !hit.found {
+            b.pos = b.pos.add(way.scale(reach))
+            b.far += reach
+            b.age += h
+            left -= h
+            continue
+        }
+        b.pos = b.pos.add(way.scale(hit.distance))
+        b.far += hit.distance
+        b.age += done
+        left -= done
+        let along = -way.dot(hit.normal)
+        let energy = 0.5 * b.mass * speed * speed
+        let after = 0.0f32
+        let glanced = false
+        match hit.stuff {
+            .Paper => { after = 0.995 }
+            .Glass => { after = 0.93 }
+            .Fruit => { after = 0.72 }
+            .Wood => {
+                // Joules to go through this much plank, by how wide the hole is.
+                let need = hit.thick / std.f32.max(along, 0.2) * 1.6e8 * b.radius * b.radius * 0.6
+                if energy > need { after = std.f32.sqrt(1.0 - need / energy) }
+            }
+            .Steel => { if along < 0.42 { glanced = true; after = 0.62 } else if rng.unit() < 0.25 { glanced = true; after = 0.10 } }
+            .Concrete => { if along < 0.30 { glanced = true; after = 0.50 } }
+            .Earth => { if along < 0.13 { glanced = true; after = 0.42 } }
+        }
+        if f.hits.len() < MOST_HITS {
+            f.hits.push(Hit { met: hit.met, index: hit.index, at: b.pos, normal: hit.normal, way, left: after, speed, mass: b.mass, radius: b.radius, stuff: hit.stuff, far: b.far, shot: b.shot, glanced })
+        }
+        if after <= 0.0 { return true }
+        if glanced {
+            let off = way.add(hit.normal.scale(2.0 * along))
+            // It leaves flatter than it came, and never quite where one thinks.
+            let loose = v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)).scale(0.10 + 0.25 * (1.0 - after))
+            b.vel = off.sub(hit.normal.scale(along * 0.6)).add(loose).normalize_or_zero().scale(speed * after)
+            if b.vel.dot(hit.normal) < 0.0 { b.vel = b.vel.sub(hit.normal.scale(2.0 * b.vel.dot(hit.normal))) }
+            b.pos = b.pos.add(hit.normal.scale(0.01))
+            b.turned = true
+        } else {
+            b.vel = way.scale(speed * after)
+            if hit.stuff == .Wood || hit.stuff == .Fruit {
+                b.vel = b.vel.add(v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)).scale(speed * 0.012))
+                b.turned = true
+            }
+            let past = hit.thick / std.f32.max(along, 0.2) + 0.003
+            b.pos = b.pos.add(way.scale(past))
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Near { found: bool = false, distance: f32 = 0.0, met: Met = .Block, index: u64 = 0, normal: math.Vec3 = math.Vec3.ZERO, stuff: Stuff = .Earth, thick: f32 = 0.0 }
+
+/// The first thing on a stretch of the way.
+priv fn nearest(range: Range, targets: Targets, p: bxr.phys.Physics, from: math.Vec3, way: math.Vec3, reach: f32) -> Near {
+    let best = Near { distance: reach }
+    for i in 0..range.blocks.len() {
+        let b = range.blocks[i]
+        if through(b, from, way, best.distance) is .Some((t, n)) {
+            let d = b.hi.sub(b.lo)
+            let thick = if n.x != 0.0 { d.x } else if n.y != 0.0 { d.y } else { d.z }
+            best = Near { found: true, distance: t, met: .Block, index: i, normal: n, stuff: b.stuff, thick }
+        }
+    }
+    if targets.paper_hit(from, way, best.distance) is .Some(t) {
+        best = Near { found: true, distance: t, met: .Paper, index: 0, normal: math.Vec3.Z, stuff: .Paper, thick: 0.001 }
+    }
+    for i in 0..targets.gongs.len() {
+        if targets.gongs[i].hit(from, way, best.distance) is .Some(t) {
+            best = Near { found: true, distance: t, met: .Gong, index: i, normal: targets.gongs[i].facing(), stuff: .Steel, thick: 0.02 }
+        }
+    }
+    for i in 0..targets.plates.len() {
+        if targets.plates[i].hit(from, way, best.distance) is .Some(t) {
+            best = Near { found: true, distance: t, met: .Plate, index: i, normal: math.Vec3.Z, stuff: .Steel, thick: 0.02 }
+        }
+    }
+    if p.raycast_layers(from, way, best.distance, LAYER_TARGET) is .Some(h) {
+        if targets.prop_of(h.body) is .Some(i) {
+            let q: view Prop = targets.props[i]
+            best = Near { found: true, distance: h.distance, met: .Prop, index: i, normal: h.normal, stuff: q.kind.stuff(), thick: 0.05 }
+        }
+    }
+    best
+}

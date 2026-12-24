@@ -1,0 +1,188 @@
+/// A gun in somebody's hands. A hand gives a place and a turn; the gun follows with its weight, jumps when it
+/// fires, hangs from a finger, and flies when it is let go.
+namespace dry_fire
+
+/// What a gun in the hand does by itself, on top of where the hand wants it.
+pub struct Feel {
+    /// Where it lags behind to, from where the hand has it.
+    priv at: bxr.anim.Spring3 = bxr.anim.Spring3 {}
+    priv turn: bxr.anim.SpringQuat = bxr.anim.SpringQuat {}
+    priv begun: bool = false
+    /// The jump of a shot: up, to the left and rolled, in radians, and back in metres.
+    pub kick: math.Vec3 = math.Vec3.ZERO
+    pub kick_speed: math.Vec3 = math.Vec3.ZERO
+    pub back: f32 = 0.0
+    pub back_speed: f32 = 0.0
+    /// How far it came from where it was taken to how it is held, 0 to 1.
+    pub closed: f32 = 1.0
+    pub from: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// On a finger: how far round from upright, and how fast. Positive takes the muzzle up.
+    pub round: f32 = 0.0
+    pub round_speed: f32 = 0.0
+    /// Fingers are closing and wait for the grip to come by.
+    pub waiting: bool = false
+    /// The stock is against the shoulder.
+    pub shouldered: bool = false
+}
+
+/// A hand, as something that holds: `rot` is how a level pistol would point in it.
+@derive(Copy)
+pub struct Palm {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Where the hands want the gun.
+pub fn wanted(a: Arm, main: Palm, support: Option<math.Vec3>, support_at: math.Vec3) -> bxr.input.Pose {
+    let rot = main.rot.mul(a.grip.rot.conjugate())
+    if a.long && support is .Some(s) {
+        // The line between the hands points it. The hand on the grip says which way is up.
+        let own = support_at.sub(a.grip.pos)
+        let world = s.sub(main.pos)
+        if world.length() > 0.10 && world.dot(rot.mul_vec3(own)) > 0.0 {
+            let up = rot.mul_vec3(math.Vec3.Y)
+            let q = frame(world, up)
+            let p = frame(own, math.Vec3.Y)
+            rot = q.mul(p.conjugate()).normalize_or_identity()
+        }
+    }
+    bxr.input.Pose { pos: main.pos.sub(rot.mul_vec3(a.grip.pos)), rot }
+}
+
+/// How quickly it follows, in turns a second of a spring that doesn't overshoot.
+pub fn quick(mass: f32, two: bool, shouldered: bool) -> f32 {
+    let k = 21.0 / std.f32.sqrt(0.6 + mass)
+    if shouldered { k * 1.55 } else if two { k * 1.3 } else { k }
+}
+
+pub fn Feel.begin(mut f: Feel, from: bxr.input.Pose) {
+    f.from = from
+    f.closed = 0.0
+    f.begun = false
+    f.waiting = false
+    f.round = 0.0
+    f.round_speed = 0.0
+}
+
+/// Where the gun is now, from where the hands want it.
+pub fn Feel.step(mut f: Feel, a: Arm, want: bxr.input.Pose, two: bool, dt: f32) -> bxr.input.Pose {
+    let to = want
+    if a.long && !two && !f.shouldered {
+        // One hand can't keep a long gun up.
+        to = tip(a, to, -0.055 * a.mass)
+    }
+    if !f.begun {
+        f.begun = true
+        f.at = bxr.anim.Spring3 { value: to.pos }
+        f.turn = bxr.anim.SpringQuat { value: to.rot }
+    }
+    let hz = quick(a.mass, two, f.shouldered)
+    f.at.feel = bxr.anim.Feel { hz, damping: 0.9 }
+    f.turn.feel = bxr.anim.Feel { hz: hz * 0.9, damping: 0.8 }
+    let pos = f.at.step(to.pos, dt)
+    let rot = f.turn.step(to.rot, dt)
+    // Never so far behind that the hand is somewhere else.
+    let far = pos.sub(to.pos)
+    if far.length() > 0.05 { pos = to.pos.add(far.scale(0.05 / far.length())); f.at.value = pos }
+
+    f.recover(two, dt)
+    let held = bxr.input.Pose { pos, rot }
+    let held = tip(a, held, f.kick.x, f.kick.y, f.kick.z)
+    held.pos = held.pos.add(held.rot.mul_vec3(math.Vec3.Z).scale(f.back))
+    if f.closed < 1.0 {
+        // Into the hand within a tenth of a second.
+        f.closed = std.f32.min(f.closed + dt * 9.0, 1.0)
+        let k = f.closed * f.closed * (3.0 - 2.0 * f.closed)
+        return bxr.input.Pose { pos: f.from.pos.lerp(held.pos, k), rot: f.from.rot.slerp(held.rot, k) }
+    }
+    held
+}
+
+/// Turns a gun about the wrist that holds it.
+priv fn tip(a: Arm, p: bxr.input.Pose, up: f32, left: f32 = 0.0, roll: f32 = 0.0) -> bxr.input.Pose {
+    let wrist = a.grip.pos.add(v3(0.0, -0.01, 0.03))
+    let q = math.Quat.from_rotation_y(left).mul(math.Quat.from_rotation_x(up)).mul(math.Quat.from_rotation_z(roll))
+    let rot = p.rot.mul(q)
+    bxr.input.Pose { pos: p.point(wrist).sub(rot.mul_vec3(wrist)), rot }
+}
+
+/// Springs back from a shot.
+priv fn Feel.recover(mut f: Feel, two: bool, dt: f32) {
+    let hz: f32 = if f.shouldered { 4.2 } else if two { 4.6 } else { 3.1 }
+    let k = hz * std.f32.TAU
+    let n: u64 = 4
+    let h = dt / n.to_f32()
+    for _ in 0..n {
+        f.kick_speed = f.kick_speed.add(f.kick.scale(-k * k * h)).scale(1.0 - 2.0 * 0.62 * k * h)
+        f.kick = f.kick.add(f.kick_speed.scale(h))
+        f.back_speed += -f.back * k * k * 1.6 * h
+        f.back_speed *= 1.0 - 2.0 * 0.8 * k * h
+        f.back += f.back_speed * h
+    }
+}
+
+/// How hard a round pushes back, in newton seconds: the bullet, and the gas behind it.
+pub fn push_of(r: Round) -> f32 { r.mass * r.speed + r.powder * 1250.0 }
+
+/// The push of a shot. `luck` is from -1 to 1 twice over: no two are alike.
+pub fn Feel.shoot(mut f: Feel, a: Arm, two: bool, luck: math.Vec2, strength: f32) {
+    let p = push_of(a.round) * (1.0 - a.soft) * strength
+    let over = a.muzzle.y - a.grip.pos.y
+    let arm = a.center.sub(a.grip.pos).length()
+    // What turns with it: the gun, and as much of the hands and shoulder as hold it.
+    let stiff = a.mass * (arm * arm + 0.016) + (if f.shouldered { 0.34 } else if two { 0.021 } else { 0.0125 })
+    let turn = std.f32.min(p * over / stiff, 17.0)
+    f.kick_speed = f.kick_speed.add(v3(turn, turn * 0.22 * luck.x + turn * 0.05, turn * 0.16 * luck.y))
+    f.back_speed += p / (a.mass + (if f.shouldered { 4.5 } else if two { 2.6 } else { 1.7 }))
+}
+
+// ── On one finger ──────────────────────────────────────────────────────────────────────────────
+
+/// Swings the gun about the finger in its guard. Returns whether the grip came round into the palm while
+/// fingers were closing for it.
+pub fn Feel.swing(mut f: Feel, a: Arm, hand: Palm, pull: math.Vec3, flick: f32, dt: f32) -> bool {
+    // About the finger, which lies across the gun.
+    let arm = a.center.sub(a.guard)
+    let long = std.f32.max(arm.length(), 0.035)
+    let n: u64 = 8
+    let h = dt / n.to_f32()
+    let caught = false
+    for _ in 0..n {
+        let q = hand.rot.mul(math.Quat.from_rotation_x(f.round))
+        let out = q.mul_vec3(arm)
+        let axis = hand.rot.mul_vec3(math.Vec3.X)
+        let turn = axis.dot(out.cross(pull)) / (long * long * 1.7)
+        // The finger rubs it along: a flick of the wrist goes over into the gun.
+        turn += (flick * 1.15 - f.round_speed) * (if flick.abs() > 3.0 && flick * f.round_speed > -4.0 && flick.abs() > f.round_speed.abs() { 26.0 } else { 0.0 })
+        turn -= f.round_speed * 0.55
+        f.round_speed = std.f32.clamp(f.round_speed + turn * h, -42.0, 42.0)
+        let was = f.round
+        f.round += f.round_speed * h
+        if f.waiting && near_grip(was, f.round) { caught = true }
+    }
+    if f.waiting && level_of(f.round).abs() < 0.8 { caught = true }
+    // Whole turns don't matter, and small numbers stay exact.
+    if f.round > std.f32.PI { f.round -= std.f32.TAU }
+    if f.round < -std.f32.PI { f.round += std.f32.TAU }
+    caught
+}
+
+/// The turn nearest to upright, from -pi to pi.
+priv fn level_of(a: f32) -> f32 { a - std.f32.round(a / std.f32.TAU) * std.f32.TAU }
+
+/// The grip passed the palm between two angles.
+priv fn near_grip(a: f32, b: f32) -> bool {
+    let p = std.f32.floor(a / std.f32.TAU)
+    let q = std.f32.floor(b / std.f32.TAU)
+    p != q
+}
+
+/// Where a gun is that hangs on the finger of a hand.
+pub fn hanging(a: Arm, hand: Palm, round: f32) -> bxr.input.Pose {
+    let level = hand.rot.mul(a.grip.rot.conjugate())
+    let finger = hand.pos.add(level.mul_vec3(a.guard.sub(a.grip.pos)))
+    let rot = level.mul(math.Quat.from_rotation_x(round))
+    bxr.input.Pose { pos: finger.sub(rot.mul_vec3(a.guard)), rot }
+}
