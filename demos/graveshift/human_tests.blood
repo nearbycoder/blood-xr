@@ -1,0 +1,117 @@
+namespace graveshift
+
+/// Somebody with a person's faults: it takes them a moment to see who is next, their arms turn only so fast, and
+/// the barrel is never quite where they think.
+struct Person {
+    /// How far off they aim, in degrees, and seconds until they act on somebody new.
+    spread: f32
+    react: f32
+    /// Seconds between two shots of one hand.
+    pace: f32
+    who: u64 = 99
+    wait: f32 = 0.0
+    way: [math.Vec3; 2] = [math.Vec3.NEG_Z; 2]
+    off: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    next: [f32; 2] = [0.0; 2]
+    down: [f32; 2] = [0.0; 2]
+    /// How often they think of stepping aside, how long a bone has been in the air for them, and whether they step now.
+    nimble: f32
+    seen: f32 = 0.0
+    steps: bool = false
+    rng: bxr.anim.Rng
+}
+
+/// How far off the next shot goes. Three throws added up come near to the bell curve, with a spread of one.
+fn Person.miss(mut h: Person) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for _ in 0..3u64 { sum = sum.add(v3(h.rng.range(-1.0, 1.0), h.rng.range(-1.0, 1.0), h.rng.range(-1.0, 1.0))) }
+    sum.scale(h.spread * 0.01745)
+}
+
+/// One frame of somebody's hands: both go for the same one, the nearest, until it is down.
+fn Person.play(mut h: Person, mut p: Player) {
+    let eye = p.f.head.pos
+    let breaking = p.g.night.phase == .Break
+    let who: u64 = 99
+    let least: f32 = 99.0
+    for i in 0..p.g.horde.dead.len() {
+        let d = p.g.horde.dead[i]
+        if !d.stands() || (d.state == .Rising && d.t < 1.2) { continue }
+        let far = d.joints[bxr.arms.NECK].distance(eye) - if i == h.who { 1.5 } else { 0.0 } - if d.open { 6.0 } else { 0.0 } + if d.kind == .Ringer && !d.open { 4.0 } else { 0.0 }
+        if far < least { least = far; who = i }
+    }
+    if who != h.who {
+        h.who = who
+        h.wait = h.react * h.rng.range(0.8, 1.3)
+    }
+    h.wait -= DT
+    let bone = p.g.bones.first()
+    if bone is .Some(_) {
+        if h.seen == 0.0 { h.steps = h.rng.unit() < h.nimble }
+        h.seen += DT
+    } else { h.seen = 0.0 }
+    let aside: f32 = if h.steps && h.seen > h.react { 0.5 } else { 0.0 }
+    p.f.head.pos.x += std.f32.clamp(aside - p.f.head.pos.x, -1.2 * DT, 1.2 * DT)
+    for i in 0..2u64 {
+        h.next[i] -= DT
+        h.down[i] -= DT
+        let goal: Option<math.Vec3> = .None
+        if who < 99 {
+            let d = p.g.horde.dead[who]
+            let chest = d.joints[bxr.arms.NECK].lerp(d.joints[bxr.arms.PELVIS], 0.35)
+            goal = .Some(if d.kind == .Ringer && d.open { d.heart() } else if d.kind == .Bearer || d.kind == .Ringer { d.joints[bxr.arms.HEAD] } else { chest })
+        }
+        if breaking { for k in 0..3u64 { if p.g.place.offers(k) && k > p.g.arms.held[i].gun.index() && p.g.night.t > 2.0 { goal = .Some(gun_place(k)) } } }
+        // Whichever hand is on that side goes for a bone.
+        if bone is .Some(b) { if h.seen > h.react && (b.x < 0.0) == (i == 0) { goal = .Some(b) } }
+        let at = goal ?? { trigger(mut p, i, false); continue }
+        if h.wait > 0.0 { trigger(mut p, i, false); continue }
+        let barrel = v3(if i == 0 { -0.18 } else { 0.18 }, eye.y - 0.25, -0.32)
+        let want = at.sub(barrel).normalize_or_zero().add(h.off[i]).normalize_or_zero()
+        // Arms turn a hundred and eighty degrees in a second, and slow down when they are nearly there.
+        let angle = std.f32.acos(larger(smaller(want.dot(h.way[i]), 1.0), -1.0))
+        let turn = smaller(3.2, angle * 9.0 + 0.1) * DT
+        h.way[i] = h.way[i].lerp(want, if angle > turn { turn / angle } else { 1.0 }).normalize_or_zero()
+        point(mut p, i, barrel.add(h.way[i].scale(12.0)))
+        let machine = p.g.arms.held[i].gun == .Machine
+        if h.next[i] <= 0.0 && angle < 0.05 {
+            h.down[i] = if machine { 0.5 } else { 0.07 }
+            h.next[i] = (if machine { 0.65 } else { h.pace }) * h.rng.range(0.8, 1.3)
+        }
+        let on = h.down[i] > 0.0
+        trigger(mut p, i, on)
+        if !on && h.next[i] < 0.12 && h.next[i] + DT >= 0.12 { h.off[i] = h.miss() }
+        if machine && on && p.ticks % 9 == 0 { h.off[i] = h.miss() }
+    }
+}
+
+/// Plays one hour with all lights lit, for each of `times` seeds, and counts the lights it cost in all.
+fn cost(hour: u32, spread: f32, react: f32, pace: f32, nimble: f32, times: u64) -> u32 {
+    let lost: u32 = 0
+    for seed in 0..times {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, hour)
+        p.g.night.begin()
+        for i in 0..2u64 { p.g.arms.give(i, if hour > 3 { .Machine } else { .Shotgun }) }
+        let h = Person { spread, react, pace, nimble, rng: bxr.anim.Rng.new(seed * 77 + 5) }
+        for _ in 0..90 * 120u64 {
+            h.play(mut p)
+            frame(mut p)
+            if p.g.night.phase != .Hour { break }
+        }
+        lost += p.g.night.hurt
+    }
+    lost
+}
+
+test "ordinary aim gets through the red hour with lights to spare" {
+    let lost = cost(6, 2.0, 0.4, 0.55, 0.6, 3)
+    let _ = dbg(lost)
+    assert lost <= 6
+}
+
+test "somebody new gets through the funeral" {
+    let lost = cost(4, 3.0, 0.6, 0.75, 0.35, 3)
+    let _ = dbg(lost)
+    assert lost <= 6
+}
