@@ -1,0 +1,546 @@
+/// Bringing it down: a hammer in each hand, two cannons, bombs, and a ball on a rope. Everything here is in the
+/// table's own space, so it works at any size.
+namespace brickyard
+
+pub const HAMMER: u32 = 0
+pub const CANNON: u32 = 1
+pub const BOMB: u32 = 2
+pub const WRECKER: u32 = 3
+pub const TOOL_NAMES: [str; 4] = ["Hammer", "Cannons", "Bombs", "Wrecking ball"]
+
+const BALL: f32 = 0.016
+const SHOTS: u64 = 10
+/// Seconds between two shots of one gun, for as long as the trigger is held.
+const RELOAD: f32 = 0.30
+/// How much has to lie on the table before it counts as down.
+pub const DOWN: f32 = 0.60
+
+const HEAD: math.Vec3 = math.Vec3 { x: 0.020, y: 0.020, z: 0.036 }
+/// From the fist to the hammer's head.
+const HAFT: f32 = 0.165
+
+/// The rope hangs from here, and is this long down to the middle of the ball.
+const HOOK: math.Vec3 = math.Vec3 { x: 0.0, y: 0.74, z: 0.0 }
+const ROPE: f32 = 0.655
+const HEAVY: f32 = 0.046
+
+@derive(Copy)
+struct Shot { live: bool = false, id: bxr.phys.BodyId = NOBODY, e: bxr.Entity, bomb: bool = false, age: f32 = 0.0, fuse: f32 = 0.0, goal: math.Vec3 = math.Vec3.ZERO }
+const NOBODY: bxr.phys.BodyId = bxr.phys.BodyId { slot: 0xffff_ffff, gen: 0 }
+
+struct Gun { root: bxr.Entity, barrel: bxr.Entity, at: math.Vec3, yaw: f32 = 0.0, pitch: f32 = 0.1, wait: f32 = 0.0, kick: f32 = 0.0, goal: math.Vec3 = math.Vec3.ZERO }
+
+@derive(Copy)
+struct Hammer { head: bxr.Entity, haft: bxr.Entity, body: bxr.phys.BodyId, last: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, seen: bool = false, rest: f32 = 1.0, hits: u32 = 0 }
+
+pub struct Smash {
+    pub on: bool = false
+    pub tool: u32 = 1
+    pub shots: u32 = 0
+    /// Fewest shots that brought a build down, by tool. 0 is none yet.
+    pub best: [u32; 4] = [0; 4]
+    /// It is down, and this many seconds ago.
+    pub won: bool = false
+    pub since: f32 = 0.0
+    pub record: bool = false
+    guns: [Gun; 2]
+    turn: u64 = 0
+    balls: Vec<Shot>
+    hammers: [Hammer; 2]
+    /// On a page: where the hammer comes down, and how far on the way it is. 2 is not at all.
+    blow: math.Vec3 = math.Vec3.ZERO
+    blow_t: f32 = 2.0
+    crane: Vec<bxr.Entity>
+    rope: bxr.Entity
+    heavy: bxr.Entity
+    heavy_id: bxr.phys.BodyId = NOBODY
+    hook: bxr.phys.BodyId = NOBODY
+    link: Option<bxr.phys.LinkId> = .None
+    /// The hand that has the ball, and how far along its ray. 9 is the crane itself, 8 nobody.
+    has: u64 = 9
+    along: f32 = 0.0
+    idle: f32 = 0.0
+    winch: f32 = 1.0
+    flash: bxr.Entity
+    flash_t: f32 = 1.0
+    boom: u32
+}
+
+priv fn part(mut w: bxr.World, t: bxr.bricks.Table, mesh: bxr.MeshId, material: bxr.MaterialId, hex: u32, at: math.Vec3 = math.Vec3.ZERO) -> bxr.Entity {
+    let e = unseen(mut w, mesh, material, hex)
+    w.set_parent(e, .Some(t.root))
+    w.set_pos(e, at)
+    e
+}
+
+priv fn bright(move m: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    for i in 0..m.vertex_count() { m.set_uv(i, v2(0.96, 0.0)) }
+    m
+}
+
+/// A cannon's barrel, along -z from where it tilts.
+priv fn barrel_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([
+        v2(0.0, -0.046), v2(0.006, -0.045), v2(0.0075, -0.040), v2(0.005, -0.036), v2(0.021, -0.031), v2(0.0245, -0.022), v2(0.0245, -0.014), v2(0.0225, -0.012)
+        v2(0.0205, 0.020), v2(0.0225, 0.021), v2(0.0225, 0.026), v2(0.0195, 0.027), v2(0.0180, 0.060), v2(0.0215, 0.064), v2(0.0230, 0.070), v2(0.0215, 0.076)
+        v2(0.0165, 0.077), v2(0.0150, 0.072), v2(0.0140, 0.040), v2(0.0, 0.039),
+    ], 28, 0.6)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let out = std.f32.sqrt(p.x * p.x + p.z * p.z)
+        m.set_uv(i, v2(if p.y > 0.038 && out < 0.0155 { 0.12 } else { 0.95 }, 0.0))
+        m.set_position(i, v3(p.x, p.z, -p.y))
+        let n = m.normal(i)
+        m.set_normal(i, v3(n.x, n.z, -n.y))
+    }
+    m
+}
+
+priv fn carriage_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in 0..2u64 {
+        let x: f32 = if side == 0 { -0.030 } else { 0.022 }
+        block(mut m, v3(x, 0.010, -0.034), v3(x + 0.008, 0.046, 0.030), 0.002)
+        block(mut m, v3(x, 0.004, 0.026), v3(x + 0.008, 0.024, 0.074), 0.002)
+    }
+    block(mut m, v3(-0.030, 0.012, -0.030), v3(0.030, 0.020, 0.040), 0.002)
+    m
+}
+
+/// A round axle or post along y, from its foot, 1 m long.
+priv fn post_mesh(r: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.cylinder(r, 1.0, 14)
+    for i in 0..m.vertex_count() { let p = m.position(i); m.set_position(i, v3(p.x, p.y + 0.5, p.z)); m.set_uv(i, v2(0.95, 0.0)) }
+    m
+}
+
+pub fn Smash.new(mut w: bxr.World, mut t: bxr.bricks.Table) -> Smash {
+    let gloss = t.look.gloss
+    let brass = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, roughness: 0.28, metallic: 0.85, params: math.Vec4.new(0.4, 0.0, 1.0, 0.0) })
+    let glow = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, color: v3(6.0, 3.4, 1.2), layer: 2 })
+    let barrel = w.mesh(barrel_mesh())
+    let carriage = w.mesh(carriage_mesh())
+    let kind = bxr.bricks.BIG_WHEEL.to_u64()
+    let guns: [Gun; 2] = [Gun { root: t.root, barrel: t.root, at: math.Vec3.ZERO }, Gun { root: t.root, barrel: t.root, at: math.Vec3.ZERO }]
+    for i in 0..2u64 {
+        let x: f32 = if i == 0 { -0.27 } else { 0.27 }
+        let root = part(mut w, t, carriage, gloss, 0xc4101f, v3(x, 0.0, 0.345))
+        let b = unseen(mut w, barrel, brass, 0xf3c04a)
+        w.set_parent(b, .Some(root))
+        w.set_pos(b, v3(0.0, 0.047, -0.004))
+        w.set_shown(b, true)
+        for side in 0..2u64 {
+            let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+            for k in 0..2u64 {
+                let e = unseen(mut w, if k == 0 { t.look.mesh[kind] } else { t.look.extra[kind] }, if k == 0 { gloss } else { t.look.rubber }, if k == 0 { 0xf9bd12 } else { 0xffffff })
+                w.set_parent(e, .Some(root))
+                w.set_pos(e, v3(s * 0.041, 0.024, -0.004))
+                w.set_rot(e, math.Quat.from_rotation_y(std.f32.HALF_PI * s))
+                w.set_shown(e, true)
+            }
+        }
+        guns[i].root = root
+        guns[i].barrel = b
+        guns[i].at = v3(x, 0.047, 0.341)
+        w.set_name(root, if i == 0 { "left cannon" } else { "right cannon" })
+    }
+    let round = w.mesh(bright(bxr.geo.icosphere(1.0, 3)))
+    let balls: Vec<Shot> = []
+    for _ in 0..SHOTS { balls.push(Shot { e: part(mut w, t, round, gloss, 0x25262b) }) }
+
+    let head = w.mesh(bright(bxr.geo.rounded_box(HEAD.scale(2.0), 0.005, 2)))
+    let haft = w.mesh(post_mesh(0.0085))
+    let nothing = Hammer { head: t.root, haft: t.root, body: NOBODY }
+    let hammers: [Hammer; 2] = [nothing; 2]
+    for i in 0..2u64 {
+        let body = t.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.030 }, kind: .Kinematic, pos: v3(i.to_f32(), -60.0, 0.0), friction: 0.5 })
+        hammers[i] = Hammer { head: part(mut w, t, head, gloss, 0xc4101f), haft: part(mut w, t, haft, gloss, 0xe9c793), body }
+        w.set_name(hammers[i].head, if i == 0 { "left hammer" } else { "right hammer" })
+    }
+
+    // The crane: two posts of the table's own kind and a beam.
+    let crane: Vec<bxr.Entity> = []
+    let post = w.mesh(post_mesh(0.012))
+    for i in 0..2u64 {
+        let x: f32 = if i == 0 { -0.46 } else { 0.46 }
+        let e = part(mut w, t, post, gloss, 0xf9bd12, v3(x, 0.0, 0.0))
+        w.set_scale(e, v3(1.0, HOOK.y + 0.02, 1.0))
+        crane.push(e)
+        for k in 0..2u64 {
+            let lean: f32 = if k == 0 { -1.0 } else { 1.0 }
+            let strut = part(mut w, t, post, gloss, 0xc4101f, v3(x, 0.0, lean * 0.115))
+            w.set_rot(strut, math.Quat.from_rotation_x(-lean * 0.40))
+            w.set_scale(strut, v3(0.6, 0.30, 0.6))
+            crane.push(strut)
+        }
+        let foot = part(mut w, t, t.look.mesh[bxr.bricks.PLATE_4X4.to_u64()], gloss, 0x25262b, v3(x, 0.004, 0.0))
+        w.set_scale(foot, v3(0.6, 1.0, 2.7))
+        crane.push(foot)
+    }
+    let beam = part(mut w, t, post, gloss, 0xc4101f, v3(0.50, HOOK.y + 0.012, 0.0))
+    w.set_rot(beam, math.Quat.from_rotation_z(std.f32.HALF_PI))
+    crane.push(beam)
+    let rope = part(mut w, t, post, gloss, 0x4a3b2c)
+    let heavy = part(mut w, t, round, gloss, 0x34363d)
+    w.set_scale(heavy, math.Vec3.splat(HEAVY))
+    w.set_name(heavy, "wrecking ball")
+    let flash = part(mut w, t, round, glow, 0xffffff)
+    Smash { guns, balls, hammers, crane, rope, heavy, flash, boom: bxr.abi.SND_SHOOT }
+}
+
+priv fn show_tree(mut w: bxr.World, all: [bxr.Entity], on: bool) { for e in all { w.set_shown(e, on) } }
+
+/// Starts it, with the build as it stands. `hand` is true at life size, where shots come out of the hands.
+pub fn Smash.begin(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
+    s.on = true
+    s.shots = 0
+    s.won = false
+    s.record = false
+    t.break_up()
+    t.stocked = false
+    t.mute = [true; 2]
+    s.pick(mut w, mut t, s.tool)
+}
+
+/// Puts everything away. The build is whoever's who called.
+pub fn Smash.end(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
+    s.on = false
+    s.clear(mut w, mut t)
+    t.stocked = true
+    t.mute = [false; 2]
+    s.show(mut w, 99, false)
+}
+
+pub fn Smash.pick(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, tool: u32) {
+    if tool != s.tool { s.shots = 0; s.won = false }
+    s.tool = tool
+    s.drop_heavy(mut t)
+    for i in 0..2u64 { t.p.teleport(s.hammers[i].body, v3(i.to_f32(), -60.0, 0.0), math.Quat.IDENTITY); s.hammers[i].seen = false }
+    s.show(mut w, tool, t.zoom > 1.5)
+    if tool != WRECKER { return }
+    s.hook = t.p.add(bxr.phys.Body { shape: .Sphere { radius: 0.004 }, kind: .Static, pos: HOOK, hits: 0 })
+    s.heavy_id = t.p.add(bxr.phys.Body { shape: .Sphere { radius: HEAVY }, pos: ready(), density: 5200.0, friction: 0.3, angular_damping: 0.8 })
+    s.link = .Some(t.p.link(bxr.phys.Link { a: s.hook, b: s.heavy_id, kind: .Rope, at: HOOK, to: ready(), high: ROPE }))
+    s.has = 9
+    s.winch = 1.0
+}
+
+/// Where the crane holds the ball back: towards whoever is there, and a little to the right.
+priv fn ready() -> math.Vec3 { HOOK.add(v3(0.42, -0.62, 0.72).normalize_or_zero().scale(ROPE)) }
+
+priv fn Smash.show(mut s: Smash, mut w: bxr.World, tool: u32, life: bool) {
+    let guns = (tool == CANNON || tool == BOMB) && !life
+    for i in 0..2u64 {
+        w.set_shown(s.guns[i].root, guns)
+        w.set_shown(s.hammers[i].head, false)
+        w.set_shown(s.hammers[i].haft, false)
+    }
+    let crane = tool == WRECKER
+    show_tree(mut w, s.crane, crane)
+    w.set_shown(s.rope, crane)
+    w.set_shown(s.heavy, crane)
+}
+
+priv fn Smash.drop_heavy(mut s: Smash, mut t: bxr.bricks.Table) {
+    if s.link is .Some(l) { t.p.unlink(l) }
+    s.link = .None
+    if s.heavy_id != NOBODY { t.p.remove(s.heavy_id); t.p.remove(s.hook) }
+    s.heavy_id = NOBODY
+    s.hook = NOBODY
+}
+
+/// Takes every shot off the table.
+pub fn Smash.clear(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
+    for i in 0..SHOTS {
+        if s.balls[i].live { t.p.remove(s.balls[i].id) }
+        s.balls[i].live = false
+        w.set_shown(s.balls[i].e, false)
+    }
+    s.drop_heavy(mut t)
+    for i in 0..2u64 { t.p.teleport(s.hammers[i].body, v3(i.to_f32(), -60.0, 0.0), math.Quat.IDENTITY) }
+}
+
+/// Starts again after everything flew back.
+pub fn Smash.again(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table) {
+    s.clear(mut w, mut t)
+    s.begin(mut w, mut t)
+}
+
+/// Where a ray points on what is built, or past it.
+priv fn aimed(t: bxr.bricks.Table, ray: bxr.input.Pose) -> math.Vec3 {
+    let way = ray.forward()
+    let far: f32 = 3.0
+    if t.aim_at(ray.pos, way, 3.0) is .Some((_, d, _)) { far = d } else {
+        // The board, or a wall through its middle, whichever comes first.
+        if way.y < -0.05 { far = std.f32.min(far, -ray.pos.y / way.y) }
+        if way.z < -0.05 { far = std.f32.min(far, std.f32.max((-0.02 - ray.pos.z) / way.z, 0.2)) }
+    }
+    ray.pos.add(way.scale(std.f32.max(far, 0.05)))
+}
+
+/// Fires at a place on the table.
+pub fn Smash.fire(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, from: math.Vec3, to: math.Vec3, bomb: bool) {
+    let i: u64 = 0
+    let oldest: f32 = -1.0
+    for k in 0..SHOTS {
+        let age: f32 = if s.balls[k].live { s.balls[k].age } else { 1000.0 }
+        if age > oldest { oldest = age; i = k }
+    }
+    if s.balls[i].live { t.p.remove(s.balls[i].id) }
+    let life = t.zoom > 1.5
+    let speed: f32 = if life { 2.0 } else if bomb { 2.6 } else { 4.6 }
+    let d = to.sub(from)
+    let time = std.f32.max(d.length() / speed, 0.04)
+    let v = d.scale(1.0 / time).add(v3(0.0, 0.5 * 9.81 / t.zoom * time, 0.0))
+    let r: f32 = if bomb { BALL * 1.25 } else { BALL }
+    let id = t.p.add(bxr.phys.Body { shape: .Sphere { radius: r }, pos: from, density: 7200.0, friction: 0.4, restitution: 0.15, angular_damping: 1.0 })
+    t.p.set_velocity(id, v, math.Vec3.ZERO)
+    s.balls[i] = Shot { live: true, id, e: s.balls[i].e, bomb, fuse: time, goal: to }
+    w.set_scale(s.balls[i].e, math.Vec3.splat(r))
+    w.set_pos(s.balls[i].e, from)
+    w.set_color(s.balls[i].e, bxr.bricks.tinted(if bomb { 0xc4101f } else { 0x2b2d34 }))
+    w.set_shown(s.balls[i].e, true)
+    s.shots += 1
+    let way = d.normalize_or_zero()
+    m.puff(mut w, from, way.scale(if life { 0.4 } else { 1.0 }))
+    w.sound(s.boom, t.out(from), 0.75, if bomb { 0.46 } else { 0.56 })
+    w.sound(bxr.abi.SND_BURST, t.out(from), 0.35, 1.3)
+}
+
+/// A frame. `free` says which hands may do something, and `flat` that there is only a page.
+pub fn Smash.step(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, tracker: bxr.input.Tracker, free: [bool; 2], flat: bool, dt: f32) {
+    if !s.on || dt <= 0.0 { return }
+    s.flash_t = std.f32.min(s.flash_t + dt * 5.0, 1.0)
+    w.set_shown(s.flash, s.flash_t < 1.0)
+    if s.flash_t < 1.0 { w.set_scale(s.flash, math.Vec3.splat(0.02 + 0.11 * std.f32.sqrt(s.flash_t))); let k = 1.0 - s.flash_t; w.set_color(s.flash, bxr.rgba(k, k, k, k)) }
+    if t.stage != .Breaking { return }
+    let life = t.zoom > 1.5
+    if s.tool == CANNON || s.tool == BOMB { s.use_guns(mut w, mut t, mut m, tracker, free, flat, life, dt) }
+    if s.tool == HAMMER { if flat { s.click_hammer(mut w, mut t, tracker, free[1], dt) } else { s.swing(mut w, mut t, tracker, free, dt) } }
+    if s.tool == WRECKER { s.wreck(mut w, mut t, tracker, free, flat, dt) }
+    s.fly(mut w, mut t, mut m, dt)
+    if s.won { s.since += dt }
+}
+
+/// Whether this shot brought it down. Says so once.
+pub fn Smash.check(mut s: Smash, t: bxr.bricks.Table) -> bool {
+    if s.won || !s.on || s.shots == 0 || t.stage != .Breaking || t.fallen() < DOWN { return false }
+    s.won = true
+    s.since = 0.0
+    let k = s.tool.to_u64()
+    s.record = s.best[k] == 0 || s.shots < s.best[k]
+    if s.record { s.best[k] = s.shots }
+    true
+}
+
+priv fn Smash.use_guns(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, tracker: bxr.input.Tracker, free: [bool; 2], flat: bool, life: bool, dt: f32) {
+    for i in 0..2u64 {
+        let h = tracker.hands[if flat { 1u64 } else { i }]
+        let r = t.reach[if flat { 1u64 } else { i }]
+        let g = s.guns[i].at
+        s.guns[i].wait = std.f32.max(s.guns[i].wait - dt, 0.0)
+        s.guns[i].kick = std.f32.max(s.guns[i].kick - dt * 5.0, 0.0)
+        let mine = free[if flat { 1u64 } else { i }] && r.live
+        if mine {
+            s.guns[i].goal = aimed(t, r.ray)
+            let d = s.guns[i].goal.sub(g)
+            let flatly = std.f32.sqrt(d.x * d.x + d.z * d.z)
+            let k = std.f32.min(dt * 26.0, 1.0)
+            s.guns[i].yaw += (std.f32.atan2(-d.x, -d.z) - s.guns[i].yaw) * k
+            s.guns[i].pitch += (std.f32.clamp(std.f32.atan2(d.y + 0.03, flatly), -0.12, 1.1) - s.guns[i].pitch) * k
+        }
+        let kick = s.guns[i].kick * s.guns[i].kick
+        w.set_rot(s.guns[i].root, math.Quat.from_rotation_y(s.guns[i].yaw))
+        w.set_pos(s.guns[i].root, v3(g.x, 0.0, g.z).add(math.Quat.from_rotation_y(s.guns[i].yaw).mul_vec3(v3(0.0, 0.0, kick * 0.026))))
+        w.set_rot(s.guns[i].barrel, math.Quat.from_rotation_x(s.guns[i].pitch + kick * 0.20))
+        // On a page the two take turns.
+        let pull = mine && (h.select.down || (h.select.held && s.guns[i].wait == 0.0 && !flat))
+        if !pull || s.guns[i].wait > 0.0 || (flat && s.turn != i) { continue }
+        s.turn = 1 - s.turn
+        s.guns[i].wait = if flat { 0.0 } else { RELOAD }
+        s.guns[i].kick = 1.0
+        let way = math.Quat.from_rotation_y(s.guns[i].yaw).mul_vec3(math.Quat.from_rotation_x(s.guns[i].pitch).mul_vec3(math.Vec3.NEG_Z))
+        let from = if life { r.ray.pos.add(r.ray.forward().scale(0.04)) } else { g.add(way.scale(0.095)) }
+        s.fire(mut w, mut t, mut m, from, s.guns[i].goal, s.tool == BOMB)
+        if !flat { w.haptic(i.to_u32(), 0.9, 50.0) }
+        if flat { break }
+    }
+}
+
+/// Where a shot is, what it hits, and when it is over.
+priv fn Smash.fly(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, mut m: Motes, dt: f32) {
+    for i in 0..SHOTS {
+        if !s.balls[i].live { continue }
+        let q = s.balls[i]
+        q.age += dt
+        let (pos, rot) = t.p.pose(q.id)
+        let v = t.p.velocity(q.id)
+        let gone = q.age > 3.2 || pos.length_sq() > 30.0
+        if q.bomb {
+            let hit = t.nearest(pos, 0.030).is_some() && q.age > 0.05
+            if hit || q.age >= q.fuse {
+                let n = t.knock(pos, 0.085, v.scale(0.12), 2.1)
+                m.burst(mut w, pos)
+                s.flash_t = 0.0
+                w.set_pos(s.flash, pos)
+                w.sound(bxr.abi.SND_BURST, t.out(pos), 1.0, 0.72)
+                w.sound(s.boom, t.out(pos), 1.0, 0.4)
+                let k = std.f32.min(0.35 + n.to_f32() * 0.04, 1.0)
+                w.haptic(0, k, 90.0)
+                w.haptic(1, k, 90.0)
+                gone = true
+            }
+        } else {
+            let n = t.plough(pos, 0.026, v, dt, 0.55)
+            if n > 0 { let k = std.f32.min(0.3 + n.to_f32() * 0.1, 1.0); w.haptic(0, k, 30.0); w.haptic(1, k, 30.0) }
+        }
+        if gone { t.p.remove(q.id); q.live = false; w.set_shown(q.e, false) } else {
+            w.set_pos(q.e, pos)
+            w.set_rot(q.e, rot)
+            let r: f32 = if q.bomb { BALL * 1.25 } else { BALL }
+            w.set_scale(q.e, math.Vec3.splat(r * std.f32.min((3.2 - q.age) * 4.0, 1.0)))
+        }
+        s.balls[i] = q
+    }
+}
+
+/// Which way the haft of a hammer points in a hand, and where the fist is, on the table.
+priv fn held_hammer(t: bxr.bricks.Table, h: bxr.input.HandState, i: u64) -> (math.Vec3, math.Quat) {
+    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+    if h.source == .Controller {
+        let rot = h.aim.rot.mul(math.Quat.from_rotation_x(-0.62))
+        return (t.into(h.aim.point(v3(0.028 * side, -0.006, 0.010))), t.pose.rot.conjugate().mul(rot))
+    }
+    (t.into(h.grip.pos), t.pose.rot.conjugate().mul(h.grip.rot.mul(math.Quat.from_rotation_x(-std.f32.HALF_PI))))
+}
+
+priv fn Smash.draw_hammer(s: Smash, mut w: bxr.World, i: u64, fist: math.Vec3, rot: math.Quat, k: f32) {
+    let q = s.hammers[i]
+    w.set_shown(q.head, true)
+    w.set_shown(q.haft, true)
+    w.set_pos(q.haft, fist.sub(rot.mul_vec3(v3(0.0, 0.055 * k, 0.0))))
+    w.set_rot(q.haft, rot)
+    w.set_scale(q.haft, v3(k, (HAFT + 0.055) * k, k))
+    w.set_pos(q.head, fist.add(rot.mul_vec3(v3(0.0, HAFT * k, 0.0))))
+    w.set_rot(q.head, rot)
+    w.set_scale(q.head, math.Vec3.splat(k))
+}
+
+priv fn Smash.swing(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, tracker: bxr.input.Tracker, free: [bool; 2], dt: f32) {
+    // At life size a hammer is as large as it is on the table, times two, and not times sixteen.
+    let k: f32 = if t.zoom > 1.5 { 3.0 / t.zoom } else { 1.0 }
+    for i in 0..2u64 {
+        let h = tracker.hands[i]
+        if !h.live {
+            s.hammers[i].seen = false
+            w.set_shown(s.hammers[i].head, false)
+            w.set_shown(s.hammers[i].haft, false)
+            continue
+        }
+        let (fist, rot) = held_hammer(t, h, i)
+        s.draw_hammer(mut w, i, fist, rot, k)
+        let at = fist.add(rot.mul_vec3(v3(0.0, HAFT * k, 0.0)))
+        if !s.hammers[i].seen { s.hammers[i].last = at; s.hammers[i].vel = math.Vec3.ZERO; t.p.teleport(s.hammers[i].body, at, rot) }
+        let v = at.sub(s.hammers[i].last).scale(1.0 / dt)
+        s.hammers[i].vel = s.hammers[i].vel.lerp(v, 0.6)
+        s.hammers[i].last = at
+        s.hammers[i].seen = true
+        s.hammers[i].rest += dt
+        t.p.move_to(s.hammers[i].body, at, rot)
+        if !free[i] { continue }
+        let vel = s.hammers[i].vel
+        if vel.length() * t.zoom < 0.7 { continue }
+        let n = t.plough(at, 0.036, vel, dt, std.f32.min(0.2 + vel.length() * 0.18, 0.9))
+        if n == 0 { continue }
+        if s.hammers[i].rest > 0.35 { s.shots += 1; w.sound(bxr.abi.SND_IMPACT, t.out(at), std.f32.min(0.4 + vel.length() * 0.15, 1.0), 0.9) }
+        s.hammers[i].rest = 0.0
+        w.haptic(i.to_u32(), std.f32.min(0.4 + n.to_f32() * 0.08, 1.0), 40.0)
+    }
+}
+
+/// On a page the hammer comes down where somebody clicks.
+priv fn Smash.click_hammer(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, tracker: bxr.input.Tracker, free: bool, dt: f32) {
+    let r = t.reach[1]
+    if s.blow_t >= 1.0 && free && r.live {
+        let to = aimed(t, r.ray)
+        if s.blow_t >= 2.0 { s.blow = to }
+        if tracker.hands[1].select.down { s.blow = to; s.blow_t = 0.0; w.sound(bxr.abi.SND_WHOOSH, t.out(to), 0.5, 1.2) }
+    }
+    let was = s.blow_t
+    if s.blow_t < 2.0 { s.blow_t = std.f32.min(s.blow_t + dt * (if s.blow_t < 1.0 { 7.5 } else { 2.6 }), 2.0) }
+    // Raised, down, and up again.
+    let down = if s.blow_t < 1.0 { s.blow_t * s.blow_t } else { let k = s.blow_t - 1.0; 1.0 - k * k * (3.0 - 2.0 * k) }
+    let lean = 0.55 - 1.75 * down
+    let rot = math.Quat.from_rotation_y(-0.35).mul(math.Quat.from_rotation_x(lean))
+    let head = s.blow.add(v3(0.030, 0.13, 0.05).scale(1.0 - down)).add(v3(0.0, 0.012, 0.012))
+    s.draw_hammer(mut w, 1, head.sub(rot.mul_vec3(v3(0.0, HAFT, 0.0))), rot, 1.0)
+    if was < 1.0 && s.blow_t >= 1.0 {
+        s.shots += 1
+        let n = t.knock(s.blow, 0.048, v3(-0.25, -1.0, -1.7), 0.9)
+        w.sound(bxr.abi.SND_IMPACT, t.out(s.blow), std.f32.min(0.5 + n.to_f32() * 0.05, 1.0), 0.9)
+    }
+}
+
+/// The ball on its rope: pull it back, and let it go.
+priv fn Smash.wreck(mut s: Smash, mut w: bxr.World, mut t: bxr.bricks.Table, tracker: bxr.input.Tracker, free: [bool; 2], flat: bool, dt: f32) {
+    let (pos, _) = t.p.pose(s.heavy_id)
+    for i in 0..2u64 {
+        let h = tracker.hands[i]
+        let r = t.reach[i]
+        if s.has == i {
+            if h.select.held || h.grab.held {
+                let want = if s.along > 0.0 { r.ray.pos.add(r.ray.forward().scale(s.along)) } else { r.at }
+                t.p.hold(s.heavy_id, on_rope(want), math.Quat.IDENTITY, 1.0)
+                continue
+            }
+            s.has = 8
+            s.shots += 1
+            s.idle = 0.0
+            let push = if flat { math.Vec3.ZERO } else { r.speed.scale(0.6) }
+            t.p.release(s.heavy_id, push, math.Vec3.ZERO)
+            w.sound(bxr.abi.SND_WHOOSH, t.out(pos), 0.8, 0.7)
+            continue
+        }
+        if s.has < 2 || !free[i] || !r.live { continue }
+        let to = pos.sub(r.ray.pos)
+        let along = to.dot(r.ray.forward())
+        let near = !r.flat && r.at.distance(pos) < HEAVY + 0.05
+        let hit = along > 0.0 && to.sub(r.ray.forward().scale(along)).length() < HEAVY * 1.35
+        if (near || hit) && (h.select.down || h.grab.down) {
+            s.has = i
+            s.along = if near { 0.0 } else { along }
+            w.sound(bxr.abi.SND_GRAB, t.out(pos), 0.6, 0.8)
+            w.haptic(i.to_u32(), 0.5, 25.0)
+        }
+    }
+    if s.has == 9 {
+        s.winch = std.f32.min(s.winch + dt * 1.4, 1.0)
+        let k = s.winch * s.winch * (3.0 - 2.0 * s.winch)
+        t.p.hold(s.heavy_id, on_rope(HOOK.add(v3(0.0, -ROPE, 0.0)).lerp(ready(), k)), math.Quat.IDENTITY, 1.0)
+    }
+    if s.has == 8 {
+        let v = t.p.velocity(s.heavy_id)
+        let n = t.plough(pos, HEAVY + 0.006, v, dt, 0.5)
+        if n > 0 {
+            w.sound(bxr.abi.SND_IMPACT, t.out(pos), std.f32.min(0.4 + v.length() * 0.2, 1.0), 0.6)
+            for i in 0..2u32 { w.haptic(i, std.f32.min(0.3 + n.to_f32() * 0.07, 1.0), 40.0) }
+        }
+        // Once it only hangs there, the crane pulls it back up.
+        s.idle = if v.length() < 0.55 && pos.y < HOOK.y - ROPE * 0.93 { s.idle + dt } else { 0.0 }
+        if s.idle > 0.5 { s.has = 9; s.winch = 0.0 }
+    }
+    let (now, rot) = t.p.pose(s.heavy_id)
+    w.set_pos(s.heavy, now)
+    w.set_rot(s.heavy, rot)
+    let d = HOOK.sub(now)
+    w.set_pos(s.rope, now)
+    w.set_rot(s.rope, math.Quat.from_rotation_arc(math.Vec3.Y, d))
+    w.set_scale(s.rope, v3(0.22, d.length(), 0.22))
+}
+
+/// The nearest place for the ball that a taut rope lets it reach.
+priv fn on_rope(p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(HOOK)
+    if d.y > -0.06 { d.y = -0.06 }
+    HOOK.add(d.normalize_or_zero().scale(ROPE * 0.998))
+}
