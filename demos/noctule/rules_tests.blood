@@ -1,0 +1,184 @@
+namespace noctule
+
+/// Steers at a place the way a person would, and no better: it turns toward it, and climbs or sinks.
+fn steer(f: Flight, k: Pace, to: math.Vec3) -> Wish {
+    let d = to.sub(f.pos)
+    let off = wrap(std.f32.atan2(-d.x, -d.z) - f.heading)
+    let far = larger(std.f32.hypot(d.x, d.z), 3.0)
+    let rise = d.y / far * larger(f.speed, 3.0) * 1.4
+    // Too close to turn in time, it flies slower.
+    Wish {
+        bank: std.f32.clamp(-off * 2.2, -1.0, 1.0), climb: std.f32.clamp(if rise > 0.0 { rise / k.climb } else { rise / (k.plunge * 0.75) }, -1.0, 1.0)
+        pace: if off.abs() > 0.5 && far < 40.0 { -0.8 } else { 0.0 }
+    }
+}
+
+test "every ring hangs in the open and in the world" {
+    let p = Plan.new()
+    for route in [Route.Bells, Route.River] {
+        let list = rings(p, route)
+        assert list.len() > 20 && list.len() < 40
+        for i in 0..list.len() {
+            let r = list[i]
+            let far = p.solids.clear(p.land, r.at).far
+            if far < 1.6 { dbg("${route.name()} ring ${i}: ${far}") }
+            assert far >= 1.6
+            assert std.f32.hypot(r.at.x, r.at.z) < EDGE - 40.0 && r.at.y < CEILING - 6.0
+            assert (r.way.length() - 1.0).abs() < 0.01
+        }
+    }
+}
+
+test "both flights can be flown home in every comfort" {
+    let p = Plan.new()
+    for route in [Route.Bells, Route.River] {
+        for comfort in 0..3u64 {
+            let r = Run.new(p, route)
+            let f = Flight.new(p.perches[0].at, p.perches[0].yaw)
+            f.flying = true
+            let ticks: u64 = 0
+            while !r.over() && ticks < 60 * 400 {
+                let was = f.pos
+                let g = r.rings[r.next]
+                // A little before the ring first, so that it comes through and not along it.
+                let back = std.f32.clamp(g.at.sub(f.pos).dot(g.way), 0.0, 9.0)
+                f.step(p.land, p.solids, pace(comfort), steer(f, pace(comfort), g.at.sub(g.way.scale(back * 0.8))), 1.0 / 60.0)
+                let _ = r.step(was, f.pos, 1.0 / 60.0)
+                ticks += 1
+            }
+            dbg("${route.name()} at comfort ${comfort}: ${r.time} s, missed ${r.missed} of ${r.rings.len()}, trace ${r.trace.len()}")
+            assert r.over()
+            assert r.missed <= 1
+            assert r.time < 220.0
+        }
+    }
+}
+
+test "a missed ring costs time and the flight goes on" {
+    let p = Plan.new()
+    let r = Run.new(p, .Bells)
+    let first = r.rings[0]
+    assert r.step(first.at.sub(first.way), first.at.add(first.way), 0.1) == .Through
+    assert r.flying && r.time == 0.0 && r.next == 1
+    let g = r.rings[1]
+    let side = g.way.cross(math.Vec3.Y).normalize_or_zero().scale(g.wide * 2.0)
+    assert r.step(g.at.sub(g.way).add(side), g.at.add(g.way.scale(4.0)).add(side), 0.1) == .Missed
+    assert r.missed == 1 && r.next == 2 && (r.time - 0.1 - MISSED).abs() < 0.001
+}
+
+test "a ghost fits into what a device keeps, and comes back the same" {
+    let trace: Vec<math.Vec3> = []
+    for i in 0..640u64 {
+        let t = i.to_f32() * 0.05
+        trace.push(v3(std.f32.sin(t) * 220.0, 40.0 + 30.0 * std.f32.cos(t * 0.7), std.f32.cos(t) * 220.0))
+    }
+    let s = pack_trace(trace)
+    assert s.len() <= 4096
+    let back = unpack_trace(s)
+    assert back.len() == trace.len()
+    for i in 0..trace.len() { assert back[i].sub(trace[i]).length() < 0.5 }
+    assert ghost_at(back, 0.2) is .Some(_)
+    assert ghost_at(back, 1000.0) is .None
+    // What was damaged is no ghost at all.
+    assert unpack_trace("\"\"\"\"\"\"").len() == 0
+    assert unpack_trace("").len() == 0
+}
+
+test "moths come in strings, in the open, and in a row they are worth more" (seed: u64) {
+    let p = Plan.new()
+    let prey = Prey.new(seed)
+    let f = Flight.new(p.perches[0].at, p.perches[0].yaw)
+    f.flying = true
+    let got: [Catch; 4] = [Catch { at: math.Vec3.ZERO, gold: false, points: 0, run: 0 }; 4]
+    // Somebody who simply flies at the nearest one in front.
+    for _ in 0..60 * 90u64 {
+        let best: f32 = 1e9
+        let to = f.pos.add(forward(f.heading).scale(30.0))
+        let way = forward(f.heading)
+        for m in prey.moths {
+            if !m.live { continue }
+            let d = m.at.sub(f.pos)
+            let cost = d.length() * (1.6 - way.dot(d.normalize_or_zero()))
+            if cost < best { best = cost; to = m.at }
+        }
+        f.step(p.land, p.solids, pace(1), steer(f, pace(1), to), 1.0 / 60.0)
+        let _ = prey.step(p, f.pos, way, 1.0 / 60.0, mut got)
+        for m in prey.moths { if m.live && m.grown == 0.0 { assert p.solids.clear(p.land, m.home).far >= 1.8 } }
+    }
+    dbg("${prey.caught} moths in 90 seconds, ${prey.points} points, ${prey.longest} in one run")
+    assert prey.caught > 25
+    assert prey.longest >= 7
+    assert prey.points > prey.caught * 10
+}
+
+test "a run ends when nothing is caught for a while" {
+    let prey = Prey.new(3)
+    let p = Plan.new()
+    let got: [Catch; 4] = [Catch { at: math.Vec3.ZERO, gold: false, points: 0, run: 0 }; 4]
+    prey.run = 12
+    prey.since = 0.0
+    assert prey.times() == 3
+    prey.warm = 2.0
+    assert prey.times() == 6
+    for _ in 0..60 * 5u64 { let _ = prey.step(p, v3(0.0, 105.0, 0.0), math.Vec3.X, 1.0 / 60.0, mut got) }
+    assert prey.run == 0 && prey.times() == 1
+}
+
+test "every bowl can be sipped from, once until it is full again" {
+    let p = Plan.new()
+    let b = Bowls.new(p)
+    for i in 0..p.bowls.len() {
+        // Skimming past above it.
+        let mouth = p.bowls[i].at.add(v3(0.0, 1.8, 0.0))
+        let _ = p.solids.push_out(p.land, mut mouth, ROOM)
+        let got = b.step(p, mouth, 0.01)
+        assert got is .Some(_)
+        assert b.step(p, mouth, 0.01) is .None
+        assert b.count() == (i + 1).to_u32()
+    }
+    for _ in 0..41u64 { let _ = b.step(p, v3(0.0, 100.0, 0.0), 1.0) }
+    assert b.step(p, p.bowls[0].at.add(v3(0.0, 1.0, 0.0)), 0.01) is .Some(_)
+}
+
+/// Seconds until the owl has struck three times, or [`DAWN`], when flown a certain way.
+fn outfly(p: Plan, how: u32, comfort: u64) -> (f32, u32, u32) {
+    let o = Owl {}
+    let f = Flight.new(p.perches[0].at, p.perches[0].yaw)
+    f.flying = true
+    let k = pace(comfort)
+    o.wake(f.pos, forward(f.heading))
+    let time: f32 = 0.0
+    let next: u64 = 0
+    while time < DAWN && o.strikes < LIVES {
+        let w = Wish {}
+        if how == 1 {
+            // Turns hard and dives whenever it is close.
+            let near = o.mood == .Stooping || o.mood == .Chasing
+            if near { w.bank = 1.0; w.climb = if f.below > 9.0 { -0.8 } else { 0.2 } } else { w.bank = 0.15; w.climb = if f.pos.y < 45.0 { 0.7 } else { 0.0 } }
+        }
+        if how == 2 {
+            // Shouts as soon as it can.
+            if o.mood == .Chasing || o.mood == .Stooping && o.at.sub(f.pos).length() < 28.0 { let _ = o.dazzle(f.pos) }
+            w.bank = 0.2
+        }
+        f.step(p.land, p.solids, k, w, 1.0 / 60.0)
+        let _ = o.step(p, f.pos, f.velocity, k.cruise, unit(time / DAWN), 1.0 / 60.0)
+        time += 1.0 / 60.0
+        next += 1
+        assert o.at.length() < 900.0
+    }
+    (time, o.strikes, o.shaken)
+}
+
+test "the owl catches who glides on, and not who turns, dives or shouts" {
+    let p = Plan.new()
+    for comfort in 0..3u64 {
+        let glide = outfly(p, 0, comfort)
+        let dodge = outfly(p, 1, comfort)
+        let shout = outfly(p, 2, comfort)
+        dbg("comfort ${comfort}: gliding ${glide.0} s, struck ${glide.1}; dodging ${dodge.0} s, struck ${dodge.1}, shaken ${dodge.2}; shouting ${shout.0} s, struck ${shout.1}, shaken ${shout.2}")
+        assert glide.0 < DAWN && glide.0 > 12.0
+        assert dodge.0 > glide.0
+        assert shout.0 >= DAWN
+    }
+}

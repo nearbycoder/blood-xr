@@ -1,0 +1,321 @@
+/// Builds in stone and slate for `SHADE_TOWN`: every flat side knows where its own edges are, so that a
+/// sound passing over the town can draw them.
+namespace noctule
+
+pub const WALL: f32 = 0.0
+pub const ROOF: f32 = 1.0
+pub const WINDOW: f32 = 2.0
+pub const LEAVES: f32 = 5.0
+
+/// A mesh being built, and where the next piece of it goes.
+pub struct Mason {
+    pub m: bxr.geo.Mesh
+    at: math.Vec3 = math.Vec3.ZERO
+    turn: math.Quat = math.Quat.IDENTITY
+    seed: bxr.anim.Rng
+}
+
+pub fn Mason.new(seed: u64) -> Mason { Mason { m: bxr.geo.Mesh.new(), seed: bxr.anim.Rng.new(seed) } }
+
+pub fn Mason.stand(mut b: Mason, at: math.Vec3, turn: f32) {
+    b.at = at
+    b.turn = math.Quat.from_rotation_y(turn)
+}
+
+/// A shade of wall, or how bright a window is: a whole number from 0 to 7.
+priv fn Mason.any(mut b: Mason) -> f32 { b.seed.below(8).to_f32() }
+
+priv fn Mason.vertex(mut b: Mason, p: math.Vec3, n: math.Vec3, u: f32, v: f32) -> u32 {
+    let q = b.turn
+    b.m.vertex(b.at.add(q.mul_vec3(p)), q.mul_vec3(n), u, v)
+}
+
+/// A flat side with four corners, against the clock from the lower left as it is looked at, and its own
+/// place at each of them.
+priv fn Mason.side_as(mut b: Mason, p: [math.Vec3; 4], uv: [math.Vec2; 4], kind: f32, shade: f32) {
+    let n = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+    n = n.add(p[2].sub(p[0]).cross(p[3].sub(p[0]))).normalize_or_zero()
+    let first = b.m.vertex_count().to_u32()
+    for i in 0..4u64 { let _ = b.vertex(p[i], n, uv[i].x + 8.0 * kind, uv[i].y + 8.0 * shade) }
+    b.m.triangle(first, first + 1, first + 2)
+    b.m.triangle(first, first + 2, first + 3)
+}
+
+const WHOLE: [math.Vec2; 4] = [math.Vec2 { x: -1.0, y: -1.0 }, math.Vec2 { x: 1.0, y: -1.0 }, math.Vec2 { x: 1.0, y: 1.0 }, math.Vec2 { x: -1.0, y: 1.0 }]
+
+pub fn Mason.side(mut b: Mason, p: [math.Vec3; 4], kind: f32, shade: f32) { b.side_as(p, WHOLE, kind, shade) }
+
+/// A triangle standing on its base, in two halves so that each of its three edges is the edge of something.
+pub fn Mason.gable(mut b: Mason, left: math.Vec3, right: math.Vec3, tip: math.Vec3, kind: f32, shade: f32) {
+    let mid = left.lerp(right, 0.5)
+    let n = right.sub(left).cross(tip.sub(left)).normalize_or_zero()
+    let (u, v) = (8.0 * kind, 8.0 * shade)
+    let first = b.m.vertex_count().to_u32()
+    let _ = b.vertex(left, n, u - 1.0, v - 1.0)
+    let _ = b.vertex(mid, n, u, v - 1.0)
+    let _ = b.vertex(tip, n, u - 1.0, v)
+    let _ = b.vertex(mid, n, u, v - 1.0)
+    let _ = b.vertex(right, n, u + 1.0, v - 1.0)
+    let _ = b.vertex(tip, n, u + 1.0, v)
+    b.m.triangle(first, first + 1, first + 2)
+    b.m.triangle(first + 3, first + 4, first + 5)
+}
+
+/// A box without its underside.
+pub fn Mason.box(mut b: Mason, lo: math.Vec3, hi: math.Vec3, kind: f32, shade: f32) {
+    b.side([v3(lo.x, lo.y, hi.z), v3(hi.x, lo.y, hi.z), hi, v3(lo.x, hi.y, hi.z)], kind, shade)
+    b.side([v3(hi.x, lo.y, lo.z), lo, v3(lo.x, hi.y, lo.z), v3(hi.x, hi.y, lo.z)], kind, shade)
+    b.side([v3(hi.x, lo.y, hi.z), v3(hi.x, lo.y, lo.z), v3(hi.x, hi.y, lo.z), hi], kind, shade)
+    b.side([lo, v3(lo.x, lo.y, hi.z), v3(lo.x, hi.y, hi.z), v3(lo.x, hi.y, lo.z)], kind, shade)
+    b.side([v3(lo.x, hi.y, hi.z), hi, v3(hi.x, hi.y, lo.z), v3(lo.x, hi.y, lo.z)], kind, shade)
+}
+
+/// The same with its underside, for what sticks out of a wall.
+pub fn Mason.ledge(mut b: Mason, lo: math.Vec3, hi: math.Vec3, shade: f32) {
+    b.box(lo, hi, WALL, shade)
+    b.side([lo, v3(hi.x, lo.y, lo.z), v3(hi.x, lo.y, hi.z), v3(lo.x, lo.y, hi.z)], WALL, shade)
+}
+
+/// A window on a wall that faces `n`, a little proud of it.
+pub fn Mason.window(mut b: Mason, at: math.Vec3, n: math.Vec3, wide: f32, tall: f32, level: f32, proud: f32 = 0.06) {
+    let r = math.Vec3.Y.cross(n).scale(wide * 0.5)
+    let up = math.Vec3.Y.scale(tall * 0.5)
+    let c = at.add(n.scale(proud))
+    b.side([c.sub(r).sub(up), c.add(r).sub(up), c.add(r).add(up), c.sub(r).add(up)], WINDOW, level)
+}
+
+/// Windows in rows on a wall that faces `n`: `across` metres of it about `at`, from `low` up to `high`.
+pub fn Mason.windows(mut b: Mason, at: math.Vec3, n: math.Vec3, across: f32, low: f32, high: f32, count: u64, rows: u64, wide: f32, tall: f32, sills: bool, proud: f32 = 0.06) {
+    let r = math.Vec3.Y.cross(n)
+    for j in 0..rows {
+        let y = low + (high - low) * (j.to_f32() + 0.5) / rows.to_f32()
+        for i in 0..count {
+            let x = across * ((i.to_f32() + 0.5) / count.to_f32() - 0.5)
+            let c = v3(at.x, y, at.z).add(r.scale(x))
+            let level = b.any()
+            b.window(c, n, wide, tall, level, proud)
+            if !sills { continue }
+            // A sill under each, as two sides: that is all that is ever seen of it.
+            let s = r.scale(wide * 0.62)
+            let top = c.sub(math.Vec3.Y.scale(tall * 0.5))
+            let out = n.scale(0.24)
+            let low_edge = top.sub(math.Vec3.Y.scale(0.16)).add(out)
+            b.side([low_edge.sub(s), low_edge.add(s), top.add(out).add(s), top.add(out).sub(s)], WALL, 7.0)
+            b.side([top.add(out).sub(s), top.add(out).add(s), top.add(s), top.sub(s)], WALL, 7.0)
+        }
+    }
+}
+
+/// A steep roof with its ridge along X, and the gables under it.
+pub fn Mason.roof(mut b: Mason, half: math.Vec2, wall: f32, top: f32, over: f32, shade: f32, under: bool) {
+    let x = half.x + over * 0.6
+    let z = half.y + over
+    let low = wall - over * (top - wall) / half.y
+    b.side([v3(-x, low, z), v3(x, low, z), v3(x, top, 0.0), v3(-x, top, 0.0)], ROOF, shade)
+    b.side([v3(x, low, -z), v3(-x, low, -z), v3(-x, top, 0.0), v3(x, top, 0.0)], ROOF, shade)
+    let g = half.x
+    b.gable(v3(g, wall, half.y), v3(g, wall, -half.y), v3(g, top, 0.0), WALL, 5.0)
+    b.gable(v3(-g, wall, -half.y), v3(-g, wall, half.y), v3(-g, top, 0.0), WALL, 5.0)
+    if !under { return }
+    // Seen from down in the street.
+    let d: f32 = 0.18
+    b.side([v3(x, low - d, z), v3(-x, low - d, z), v3(-x, top - d, 0.0), v3(x, top - d, 0.0)], WALL, 0.0)
+    b.side([v3(-x, low - d, -z), v3(x, low - d, -z), v3(x, top - d, 0.0), v3(-x, top - d, 0.0)], WALL, 0.0)
+    b.side([v3(-x, low - d, z), v3(x, low - d, z), v3(x, low, z), v3(-x, low, z)], WALL, 6.0)
+    b.side([v3(x, low - d, -z), v3(-x, low - d, -z), v3(-x, low, -z), v3(x, low, -z)], WALL, 6.0)
+    for e in [x, -x] {
+        // The edge of the slates against the sky.
+        let s: f32 = if e > 0.0 { 1.0 } else { -1.0 }
+        b.side([v3(e, low - d, s * z), v3(e, top - d, 0.0), v3(e, top, 0.0), v3(e, low, s * z)], WALL, 6.0)
+        b.side([v3(e, top - d, 0.0), v3(e, low - d, -s * z), v3(e, low, -s * z), v3(e, top, 0.0)], WALL, 6.0)
+    }
+}
+
+/// Four slopes to a point, on a square `half` to each side.
+pub fn Mason.spire(mut b: Mason, at: math.Vec3, half: f32, tall: f32, kind: f32, shade: f32) {
+    let tip = v3(at.x, at.y + tall, at.z)
+    let c = [v3(at.x - half, at.y, at.z + half), v3(at.x + half, at.y, at.z + half), v3(at.x + half, at.y, at.z - half), v3(at.x - half, at.y, at.z - half)]
+    for i in 0..4u64 { b.gable(c[i], c[(i + 1) % 4], tip, kind, shade) }
+}
+
+/// An upright drum with `sides` sides, or with `r1` at 0 a pointed hat.
+pub fn Mason.drum(mut b: Mason, at: math.Vec3, r0: f32, r1: f32, tall: f32, sides: u64, kind: f32, shade: f32) {
+    for i in 0..sides {
+        let (s0, c0) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+        let (s1, c1) = std.f32.sin_cos((i + 1).to_f32() / sides.to_f32() * std.f32.TAU)
+        let a = at.add(v3(s0 * r0, 0.0, c0 * r0))
+        let d = at.add(v3(s1 * r0, 0.0, c1 * r0))
+        if r1 <= 0.0 { b.gable(a, d, at.add(math.Vec3.Y.scale(tall)), kind, shade); continue }
+        // Round, so only its rims are edges.
+        let uv: [math.Vec2; 4] = [math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, 1.0), math.Vec2.new(0.0, 1.0)]
+        b.side_as([a, d, at.add(v3(s1 * r1, tall, c1 * r1)), at.add(v3(s0 * r1, tall, c0 * r1))], uv, kind, shade)
+    }
+}
+
+/// A flat top for a drum.
+pub fn Mason.lid(mut b: Mason, at: math.Vec3, r: f32, sides: u64, shade: f32) {
+    for i in 0..sides {
+        let (s0, c0) = std.f32.sin_cos(i.to_f32() / sides.to_f32() * std.f32.TAU)
+        let (s1, c1) = std.f32.sin_cos((i + 1).to_f32() / sides.to_f32() * std.f32.TAU)
+        let uv: [math.Vec2; 4] = [math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, -1.0), math.Vec2.ZERO, math.Vec2.ZERO]
+        b.side_as([at.add(v3(s0 * r, 0.0, c0 * r)), at.add(v3(s1 * r, 0.0, c1 * r)), at, at], uv, WALL, shade)
+    }
+}
+
+/// How high a pointed arch is, `x` from its middle.
+pub fn arch_height(open: f32, spring: f32, x: f32) -> f32 {
+    let a = x.abs() + open
+    spring + std.f32.sqrt(larger(4.0 * open * open - a * a, 0.0))
+}
+
+/// A place on one face of a wall, from left to right as that face is looked at.
+priv fn on(mid: f32, s: f32, z: f32, x: f32, y: f32) -> math.Vec3 { v3(mid + x * s, y, z) }
+
+/// A wall `half` wide to each side with a pointed opening through it: both faces and the vault between, but
+/// no top or ends. The opening starts at `low`.
+pub fn Mason.arch(mut b: Mason, mid: f32, half: f32, deep: f32, low: f32, top: f32, open: f32, spring: f32, steps: u64, shade: f32) {
+    for f in 0..2u64 {
+        let s: f32 = if f == 0 { 1.0 } else { -1.0 }
+        let z = deep * s
+        if half > open {
+            let l: [math.Vec2; 4] = [math.Vec2.new(0.0, -1.0), math.Vec2.new(1.0, -1.0), math.Vec2.new(1.0, 0.5), math.Vec2.new(0.0, 0.5)]
+            b.side_as([on(mid, s, z, -half, low), on(mid, s, z, -open, low), on(mid, s, z, -open, spring), on(mid, s, z, -half, spring)], l, WALL, shade)
+            let r: [math.Vec2; 4] = [math.Vec2.new(-1.0, -1.0), math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, 0.5), math.Vec2.new(-1.0, 0.5)]
+            b.side_as([on(mid, s, z, open, low), on(mid, s, z, half, low), on(mid, s, z, half, spring), on(mid, s, z, open, spring)], r, WALL, shade)
+            let plain: [math.Vec2; 4] = [math.Vec2.new(0.0, 0.5), math.Vec2.new(0.0, 0.5), math.Vec2.new(0.0, 1.0), math.Vec2.new(0.0, 1.0)]
+            b.side_as([on(mid, s, z, -half, spring), on(mid, s, z, -open, spring), on(mid, s, z, -open, top), on(mid, s, z, -half, top)], plain, WALL, shade)
+            b.side_as([on(mid, s, z, open, spring), on(mid, s, z, half, spring), on(mid, s, z, half, top), on(mid, s, z, open, top)], plain, WALL, shade)
+        }
+        for i in 0..steps {
+            let x0 = open * (2.0 * i.to_f32() / steps.to_f32() - 1.0)
+            let x1 = open * (2.0 * (i + 1).to_f32() / steps.to_f32() - 1.0)
+            let uv: [math.Vec2; 4] = [math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, -1.0), math.Vec2.new(0.0, 1.0), math.Vec2.new(0.0, 1.0)]
+            b.side_as([on(mid, s, z, x0, arch_height(open, spring, x0)), on(mid, s, z, x1, arch_height(open, spring, x1)), on(mid, s, z, x1, top), on(mid, s, z, x0, top)], uv, WALL, shade)
+        }
+    }
+    let inside: [math.Vec2; 4] = [math.Vec2.new(-1.0, 0.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(-1.0, 0.0)]
+    b.side_as([v3(mid - open, low, deep), v3(mid - open, low, -deep), v3(mid - open, spring, -deep), v3(mid - open, spring, deep)], inside, WALL, 1.0)
+    b.side_as([v3(mid + open, low, -deep), v3(mid + open, low, deep), v3(mid + open, spring, deep), v3(mid + open, spring, -deep)], inside, WALL, 1.0)
+    for i in 0..steps {
+        let x0 = open * (2.0 * i.to_f32() / steps.to_f32() - 1.0)
+        let x1 = open * (2.0 * (i + 1).to_f32() / steps.to_f32() - 1.0)
+        let (y0, y1) = (arch_height(open, spring, x0), arch_height(open, spring, x1))
+        b.side_as([v3(mid + x0, y0, deep), v3(mid + x0, y0, -deep), v3(mid + x1, y1, -deep), v3(mid + x1, y1, deep)], inside, WALL, 1.0)
+    }
+}
+
+// ── Houses ─────────────────────────────────────────────────────────────────────────────────────
+
+/// A kind of house. Its ridge runs along X.
+@derive(Copy)
+pub struct Style {
+    pub half: math.Vec2
+    pub wall: f32
+    pub top: f32
+    pub cols: u64
+    pub ends: u64
+    pub rows: u64
+    pub dormers: u64
+    /// Stands with its gable to the street.
+    pub gabled: bool = false
+    pub turret: bool = false
+    pub oriel: bool = false
+}
+
+pub const STYLES: u64 = 8
+
+pub fn style(i: u64) -> Style {
+    match i {
+        0 => Style { half: math.Vec2.new(4.4, 4.2), wall: 8.0, top: 14.5, cols: 3, ends: 2, rows: 2, dormers: 2 }
+        1 => Style { half: math.Vec2.new(5.2, 4.4), wall: 10.0, top: 17.0, cols: 4, ends: 2, rows: 3, dormers: 1, oriel: true }
+        2 => Style { half: math.Vec2.new(4.8, 3.9), wall: 11.5, top: 19.5, cols: 3, ends: 3, rows: 3, dormers: 1, gabled: true }
+        3 => Style { half: math.Vec2.new(4.8, 4.0), wall: 7.0, top: 14.8, cols: 3, ends: 2, rows: 2, dormers: 3 }
+        4 => Style { half: math.Vec2.new(5.0, 4.0), wall: 13.0, top: 21.0, cols: 3, ends: 3, rows: 4, dormers: 0, gabled: true, oriel: true }
+        5 => Style { half: math.Vec2.new(5.8, 4.6), wall: 9.0, top: 16.6, cols: 4, ends: 2, rows: 2, dormers: 3, turret: true }
+        6 => Style { half: math.Vec2.new(4.2, 4.2), wall: 14.0, top: 23.0, cols: 2, ends: 2, rows: 4, dormers: 1, turret: true }
+        _ => Style { half: math.Vec2.new(5.0, 5.0), wall: 6.5, top: 16.0, cols: 3, ends: 3, rows: 2, dormers: 2, oriel: true }
+    }
+}
+
+/// The house from close by, or the plain one that is drawn from far off.
+pub fn house_mesh(i: u64, plain: bool) -> bxr.geo.Mesh {
+    let s = style(i)
+    let b = Mason.new(i * 31 + 5)
+    let (x, z) = (s.half.x, s.half.y)
+    b.box(v3(-x, -7.0, -z), v3(x, s.wall, z), WALL, i.to_f32())
+    b.roof(s.half, s.wall, s.top, 0.55, (i * 3 % 8).to_f32(), !plain)
+    let first: f32 = 1.2
+    let proud: f32 = if plain { 0.22 } else { 0.05 }
+    let rows = if plain { std.num.min(s.rows, 3) } else { s.rows }
+    for n in [math.Vec3.Z, math.Vec3.NEG_Z] {
+        b.windows(n.scale(z), n, x * 1.85, first, s.wall - 0.3, s.cols, rows, 1.05, 1.95, !plain, proud)
+    }
+    for n in [math.Vec3.X, math.Vec3.NEG_X] {
+        b.windows(n.scale(x), n, z * 1.8, first, s.wall - 0.3, s.ends, rows, 1.0, 1.95, !plain, proud)
+        b.window(v3(0.0, mix(s.wall, s.top, 0.32), 0.0).add(n.scale(x)), n, 1.0, 1.7, 4.0, proud)
+    }
+    let chimney = if i % 2 == 0 { x * 0.55 } else { -x * 0.5 }
+    b.box(v3(chimney - 0.55, s.wall + 1.0, -0.95), v3(chimney + 0.55, s.top + 1.7, 0.15), WALL, 2.0)
+    if plain { return b.m }
+    b.box(v3(chimney - 0.7, s.top + 1.45, -1.1), v3(chimney + 0.7, s.top + 1.8, 0.3), WALL, 6.0)
+    for k in [-0.28f32, 0.28] { b.drum(v3(chimney + k, s.top + 1.8, -0.4), 0.17, 0.13, 0.6, 5, ROOF, 1.0) }
+    // A band of stone where the upper floors begin, and the corners' foot.
+    b.ledge(v3(-x - 0.14, first + 2.5, -z - 0.14), v3(x + 0.14, first + 2.75, z + 0.14), 7.0)
+    for k in 0..s.dormers {
+        let at = x * 1.3 * ((k.to_f32() + 0.5) / s.dormers.to_f32() - 0.5)
+        dormer(mut b, s, at, 1.0)
+        dormer(mut b, s, -at, -1.0)
+    }
+    if s.oriel {
+        b.stand(math.Vec3.ZERO, if s.gabled { std.f32.HALF_PI } else { 0.0 })
+        let out = if s.gabled { x } else { z }
+        b.ledge(v3(-1.3, 4.4, out - 0.2), v3(1.3, 7.6, out + 1.0), 6.0)
+        b.windows(v3(0.0, 0.0, out + 1.0), math.Vec3.Z, 2.3, 4.7, 7.5, 2, 1, 0.9, 2.1, false)
+        for n in [math.Vec3.X, math.Vec3.NEG_X] { b.window(v3(n.x * 1.3, 6.1, out + 0.45), n, 0.7, 2.1, 6.0) }
+        b.side([v3(-1.5, 7.6, out + 1.25), v3(1.5, 7.6, out + 1.25), v3(1.1, 9.0, out - 0.1), v3(-1.1, 9.0, out - 0.1)], ROOF, 5.0)
+        b.stand(math.Vec3.ZERO, 0.0)
+    }
+    if s.turret {
+        let at = v3(x, 4.6, z)
+        b.drum(v3(at.x, at.y - 1.6, at.z), 0.25, 1.35, 1.6, 8, WALL, 3.0)
+        b.drum(at, 1.35, 1.35, s.wall - 2.6, 8, WALL, 5.0)
+        b.drum(v3(at.x, s.wall + 1.9, at.z), 1.7, 0.0, 5.2, 8, ROOF, 6.0)
+        for a in [0.4f32, 1.2] {
+            let (sn, cs) = std.f32.sin_cos(std.f32.PI * 0.25 * a * 2.0)
+            let n = v3(sn, 0.0, cs)
+            for y in [6.0f32, s.wall] { b.window(v3(at.x, y, at.z).add(n.scale(1.26)), n, 0.55, 1.5, 7.0) }
+        }
+    }
+    b.m
+}
+
+/// A little gabled window in the slope of a roof, on the side that `way` says.
+priv fn dormer(mut b: Mason, s: Style, x: f32, way: f32) {
+    b.stand(math.Vec3.ZERO, if way > 0.0 { 0.0 } else { std.f32.PI })
+    let slope = (s.top - s.wall) / s.half.y
+    let front = s.half.y * 0.74
+    let low = s.top - front * slope
+    let (w, high) = (0.85f32, low + 1.9)
+    let back = (s.top - high) / slope
+    let tip = high + 1.25
+    let far = larger((s.top - tip) / slope, 0.0)
+    b.side([v3(x - w, low, front), v3(x + w, low, front), v3(x + w, high, front), v3(x - w, high, front)], WALL, 6.0)
+    b.gable(v3(x - w, high, front), v3(x + w, high, front), v3(x, tip, front), WALL, 6.0)
+    b.gable(v3(x + w, low, front), v3(x + w, high, back), v3(x + w, high, front), WALL, 2.0)
+    b.gable(v3(x - w, high, back), v3(x - w, low, front), v3(x - w, high, front), WALL, 2.0)
+    let e: f32 = 0.22
+    b.side([v3(x + w + e, high - e, front + e), v3(x + w + e, high - e, back - 0.1), v3(x, tip, far), v3(x, tip, front + e)], ROOF, 4.0)
+    b.side([v3(x - w - e, high - e, back - 0.1), v3(x - w - e, high - e, front + e), v3(x, tip, front + e), v3(x, tip, far)], ROOF, 4.0)
+    b.window(v3(x, low + 1.0, front), math.Vec3.Z, 0.95, 1.5, 6.0)
+    b.stand(math.Vec3.ZERO, 0.0)
+}
+
+/// A dark fir.
+pub fn fir_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(9)
+    for k in 0..4u64 {
+        let t = k.to_f32() / 4.0
+        b.drum(v3(0.0, 1.2 + t * 7.0, 0.0), 2.5 - 1.8 * t, 0.0, 3.8 - t, 7, LEAVES, 2.0 + k.to_f32())
+    }
+    b.m
+}

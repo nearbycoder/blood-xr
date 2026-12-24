@@ -1,0 +1,568 @@
+/// Lays out the town: what stands where, what of it is solid, and the places the games use. Whatever is
+/// drawn of a landmark is made solid by the same call, so the two agree.
+namespace noctule
+
+@derive(Copy)
+pub struct House { pub at: math.Vec3, pub turn: f32, pub style: u64, pub tint: f32 }
+
+/// Somewhere to hang and look: where the head is, and which way it faces.
+@derive(Copy)
+pub struct Perch { pub at: math.Vec3, pub yaw: f32 }
+
+/// A way through something, and the direction to take it in.
+@derive(Copy)
+pub struct Gap { pub at: math.Vec3, pub way: math.Vec3, pub wide: f32 }
+
+/// A landmark, drawn once.
+pub struct Work { pub mesh: bxr.geo.Mesh, pub at: math.Vec3, pub turn: f32 }
+
+pub struct Plan {
+    pub land: Land
+    pub solids: Solids
+    pub houses: Vec<House>
+    pub works: Vec<Work>
+    pub firs: Vec<math.Vec4>
+    pub lamps: Vec<math.Vec3>
+    pub perches: Vec<Perch>
+    /// Belfries, bridges, gates and the viaduct's arches, by name in [`Plan.gap`]'s order.
+    pub gaps: Vec<Gap>
+    /// The middles of the belfries, where the bells hang.
+    pub bells: Vec<math.Vec3>
+    /// Stone bowls that gargoyles hold: the middle of what's in them, and which way the beast looks.
+    pub bowls: Vec<Perch>
+    /// Clock faces: where, and which way each looks.
+    pub clocks: Vec<Perch>
+    pub arches: Vec<math.Vec3>
+}
+
+// What each gap is.
+pub const GAP_BRIDGE: u64 = 0
+pub const GAP_VIADUCT: u64 = 3
+pub const GAP_CATHEDRAL: u64 = 4
+pub const GAP_TOWER: u64 = 6
+pub const GAP_CLOCK: u64 = 11
+pub const GAP_CASTLE: u64 = 12
+pub const GAP_GATE: u64 = 13
+pub const GAPS: u64 = 15
+
+pub const VIADUCT_Z: f32 = 175.0
+pub const VIADUCT_DECK: f32 = 32.0
+pub const VIADUCT_PITCH: f32 = 18.0
+pub const VIADUCT_ARCHES: u64 = 39
+
+/// A landmark being built, in its own space.
+priv struct Site { b: Mason, at: math.Vec3, turn: f32, solids: Vec<Solid> }
+
+priv fn Site.new(at: math.Vec3, turn: f32, seed: u64) -> Site { Site { b: Mason.new(seed), at, turn, solids: [] } }
+priv fn Site.world(s: Site, p: math.Vec3) -> math.Vec3 { s.at.add(math.Quat.from_rotation_y(s.turn).mul_vec3(p)) }
+
+/// A hall with its ridge along X, turned by `turn`.
+priv fn Site.hall(mut s: Site, at: math.Vec3, turn: f32, half: math.Vec2, wall: f32, top: f32, shade: f32, low: f32 = -6.0) {
+    s.b.stand(at, turn)
+    s.b.box(v3(-half.x, low, -half.y), v3(half.x, wall, half.y), WALL, shade)
+    s.b.roof(half, wall, top, 0.7, 3.0, true)
+    s.solids.push(Solid { shape: .House, at: s.world(at), turn: s.turn + turn, half, low, wall, top })
+}
+
+priv fn Site.block(mut s: Site, at: math.Vec3, half: math.Vec2, low: f32, top: f32, shade: f32) {
+    s.b.stand(at, 0.0)
+    s.b.box(v3(-half.x, low, -half.y), v3(half.x, top, half.y), WALL, shade)
+    s.solids.push(Solid { shape: .Box, at: s.world(at), turn: s.turn, half, low, top })
+}
+
+priv fn Site.spire(mut s: Site, at: math.Vec3, half: f32, low: f32, top: f32) {
+    s.b.stand(at, 0.0)
+    s.b.spire(v3(0.0, low, 0.0), half, top - low, ROOF, 5.0)
+    s.solids.push(Solid { shape: .Spire, at: s.world(at), turn: s.turn, half: math.Vec2.splat(half), low, top })
+}
+
+priv fn Site.round(mut s: Site, at: math.Vec3, r: f32, low: f32, top: f32, shade: f32) {
+    s.b.stand(at, 0.0)
+    s.b.drum(v3(0.0, low, 0.0), r, r, top - low, 12, WALL, shade)
+    s.b.lid(v3(0.0, top, 0.0), r, 12, shade)
+    s.solids.push(Solid { shape: .Round, at: s.world(at), turn: s.turn, half: math.Vec2.splat(r), low, top })
+}
+
+/// A square room open on all four sides through pointed arches, from `low` to `top`.
+priv fn Site.belfry(mut s: Site, at: math.Vec3, half: f32, low: f32, top: f32, open: f32) {
+    let sill = low + 1.2
+    let spring = top - 1.2 - open * 1.732
+    let q: f32 = 0.45
+    for k in 0..4u64 {
+        let turn = k.to_f32() * std.f32.HALF_PI
+        let (sn, cs) = std.f32.sin_cos(turn)
+        s.b.stand(at.add(v3(sn * (half - q), 0.0, cs * (half - q))), turn)
+        s.b.arch(0.0, half, q, sill, top, open, spring, 8, 6.0)
+        // A hood over the arch, and a small column at each corner.
+        s.b.ledge(v3(-half - 0.25, top - 0.5, q - 0.05), v3(half + 0.25, top, q + 0.35), 7.0)
+        s.b.ledge(v3(-half - 0.25, low, q - 0.05), v3(half + 0.25, low + 0.45, q + 0.35), 7.0)
+        s.b.drum(v3(half - 0.05, low + 0.4, q - 0.05), 0.42, 0.42, top - low - 0.4, 6, WALL, 7.0)
+    }
+    s.b.stand(at, 0.0)
+    s.b.box(v3(-half, low, -half), v3(half, sill, half), WALL, 4.0)
+    s.b.side([v3(-half, top - 0.6, -half), v3(half, top - 0.6, -half), v3(half, top - 0.6, half), v3(-half, top - 0.6, half)], WALL, 0.0)
+    s.solids.push(Solid { shape: .Belfry, at: s.world(at), turn: s.turn, half: math.Vec2.splat(half), low, top, open, sill, spring })
+}
+
+/// Four little points round the foot of a spire.
+priv fn Site.pinnacles(mut s: Site, at: math.Vec3, half: f32, low: f32, tall: f32) {
+    s.b.stand(at, 0.0)
+    for x in [-half, half] {
+        for z in [-half, half] {
+            s.b.box(v3(x - 0.5, low, z - 0.5), v3(x + 0.5, low + tall * 0.4, z + 0.5), WALL, 6.0)
+            s.b.spire(v3(x, low + tall * 0.4, z), 0.62, tall * 0.6, ROOF, 5.0)
+        }
+    }
+}
+
+/// A tower with a belfry you can fly through and a spire on top.
+priv fn Site.tower(mut s: Site, at: math.Vec3, half: f32, belfry: f32, top: f32, tip: f32, open: f32) {
+    s.block(at, math.Vec2.splat(half), -7.0, belfry, 4.0)
+    for n in [math.Vec3.X, math.Vec3.Z, math.Vec3.NEG_X, math.Vec3.NEG_Z] {
+        let c = n.scale(half)
+        s.b.windows(c, n, half * 1.5, belfry * 0.45, belfry - 1.0, 2, std.num.max((belfry / 11.0).to_u64(), 1), 0.9, 2.9, true)
+        // Buttresses in steps at the corners.
+        let r = math.Vec3.Y.cross(n)
+        for e in [-1.0f32, 1.0] {
+            let p = c.add(r.scale(e * (half - 0.6)))
+            let a = p.sub(n.scale(0.2)).sub(r.scale(0.6))
+            let b = p.add(n.scale(1.1)).add(r.scale(0.6))
+            s.b.box(v3(smaller(a.x, b.x), -7.0, smaller(a.z, b.z)), v3(larger(a.x, b.x), belfry * 0.62, larger(a.z, b.z)), WALL, 5.0)
+        }
+    }
+    s.belfry(at, half, belfry, top, open)
+    s.pinnacles(at, half - 0.2, top, (tip - top) * 0.34)
+    s.spire(at, half - 0.5, top, tip)
+}
+
+priv fn spun(sn: f32, cs: f32, x: f32, y: f32) -> math.Vec3 { v3(x * cs + y * sn, y * cs - x * sn, 0.0) }
+
+/// A round window of twelve lights.
+priv fn rose(mut b: Mason, at: math.Vec3, turn: f32, r: f32) {
+    b.stand(at, turn)
+    for i in 0..12u64 {
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() / 12.0 * std.f32.TAU)
+        let (a, z) = (r * 0.36, r)
+        b.side([spun(sn, cs, -a * 0.24, a), spun(sn, cs, a * 0.24, a), spun(sn, cs, z * 0.24, z), spun(sn, cs, -z * 0.24, z)], WINDOW, 7.0)
+    }
+    b.drum(v3(0.0, -0.01, 0.0), 0.0, 0.0, 0.02, 3, WALL, 7.0)
+}
+
+/// A beast on a corner that holds a bowl out over the drop.
+priv fn Site.gargoyle(mut s: Site, mut bowls: Vec<Perch>, at: math.Vec3, turn: f32) {
+    let (sn, cs) = std.f32.sin_cos(turn)
+    s.b.stand(at, turn)
+    // Its haunches, back, wings and head, then the arms and the bowl.
+    s.b.ledge(v3(-0.75, -0.5, -1.0), v3(0.75, 0.0, 1.0), 7.0)
+    s.b.drum(v3(0.0, 0.0, -0.35), 0.62, 0.34, 1.25, 7, WALL, 5.0)
+    s.b.drum(v3(-0.42, 0.0, 0.2), 0.3, 0.16, 0.7, 6, WALL, 4.0)
+    s.b.drum(v3(0.42, 0.0, 0.2), 0.3, 0.16, 0.7, 6, WALL, 4.0)
+    s.b.drum(v3(0.0, 1.15, -0.1), 0.2, 0.33, 0.28, 7, WALL, 6.0)
+    s.b.drum(v3(0.0, 1.43, -0.1), 0.33, 0.14, 0.24, 7, WALL, 6.0)
+    for e in [-1.0f32, 1.0] {
+        s.b.drum(v3(e * 0.2, 1.55, -0.16), 0.09, 0.0, 0.46, 4, WALL, 5.0)
+        // Folded wings: a tall blade behind each shoulder.
+        s.b.gable(v3(e * 0.25 - 0.32, 0.2, -0.75), v3(e * 0.25 + 0.32, 0.2, -0.75), v3(e * 0.95, 2.1, -0.95), WALL, 3.0)
+        s.b.gable(v3(e * 0.25 + 0.32, 0.2, -0.76), v3(e * 0.25 - 0.32, 0.2, -0.76), v3(e * 0.95, 2.1, -0.96), WALL, 3.0)
+        s.b.ledge(v3(e * 0.4 - 0.11, 0.62, 0.0), v3(e * 0.4 + 0.11, 0.84, 0.95), 6.0)
+    }
+    s.b.drum(v3(0.0, 0.5, 1.15), 0.2, 0.78, 0.42, 10, WALL, 7.0)
+    let p = v3(at.x + sn * 1.15, at.y + 0.9, at.z + cs * 1.15)
+    bowls.push(Perch { at: s.world(p), yaw: s.turn + turn })
+    s.solids.push(Solid { shape: .Box, at: s.world(at), turn: s.turn + turn, half: math.Vec2.new(0.7, 0.9), low: -0.5, top: 1.5 })
+}
+
+priv fn cathedral(mut p: Draft) {
+    let at = v3(HILL.x, p.land.ground(HILL.x, HILL.z) - 0.3, HILL.z)
+    let s = Site.new(at, 0.0, 77)
+    // The aisles, the nave above them, and the arm across.
+    s.hall(math.Vec3.ZERO, 0.0, math.Vec2.new(24.0, 13.5), 11.0, 24.0, 5.0)
+    s.b.stand(math.Vec3.ZERO, 0.0)
+    for n in [math.Vec3.Z, math.Vec3.NEG_Z] { s.b.windows(n.scale(13.5), n, 48.0, 2.0, 10.5, 9, 1, 2.0, 6.6, true) }
+    s.hall(math.Vec3.ZERO, 0.0, math.Vec2.new(26.0, 8.0), 23.0, 37.0, 6.0)
+    for n in [math.Vec3.Z, math.Vec3.NEG_Z] { s.b.windows(n.scale(8.0), n, 48.0, 16.0, 22.8, 13, 1, 1.9, 5.8, true) }
+    s.hall(v3(7.0, 0.0, 0.0), std.f32.HALF_PI, math.Vec2.new(18.5, 6.5), 23.0, 36.0, 6.0)
+    for e in [1.0f32, -1.0] {
+        rose(mut s.b, v3(7.0, 19.0, e * 18.56), if e > 0.0 { 0.0 } else { std.f32.PI }, 4.2)
+        s.b.stand(math.Vec3.ZERO, 0.0)
+        s.b.windows(v3(7.0, 0.0, e * 18.5), v3(0.0, 0.0, e), 11.0, 3.0, 13.0, 3, 1, 2.0, 8.0, true)
+        // Buttresses, each with a flying arm to the nave.
+        for i in 0..10u64 {
+            let x = -21.5 + i.to_f32() * 5.33
+            if (x - 7.0).abs() < 9.0 { continue }
+            s.block(v3(x, 0.0, e * 15.3), math.Vec2.new(0.55, 1.5), -6.0, 14.5, 4.0)
+            s.b.spire(v3(0.0, 14.5, 0.0), 0.75, 5.0, ROOF, 5.0)
+            s.b.stand(v3(x, 0.0, 0.0), if e > 0.0 { 0.0 } else { std.f32.PI })
+            for q in [-0.35f32, 0.35] {
+                let w = if q > 0.0 { [v3(q, 13.4, 14.4), v3(q, 19.2, 8.0), v3(q, 21.0, 8.0), v3(q, 14.5, 14.4)] } else { [v3(q, 19.2, 8.0), v3(q, 13.4, 14.4), v3(q, 14.5, 14.4), v3(q, 21.0, 8.0)] }
+                s.b.side(w, WALL, 6.0)
+            }
+            s.b.side([v3(-0.35, 14.5, 14.4), v3(0.35, 14.5, 14.4), v3(0.35, 21.0, 8.0), v3(-0.35, 21.0, 8.0)], WALL, 7.0)
+            s.b.side([v3(0.35, 13.4, 14.4), v3(-0.35, 13.4, 14.4), v3(-0.35, 19.2, 8.0), v3(0.35, 19.2, 8.0)], WALL, 1.0)
+        }
+    }
+    // The round east end.
+    s.round(v3(26.0, 0.0, 0.0), 8.0, -6.0, 23.0, 6.0)
+    for i in 0..5u64 {
+        let (sn, cs) = std.f32.sin_cos((i.to_f32() + 1.0) / 6.0 * std.f32.PI)
+        s.b.window(v3(sn * 7.8, 15.5, cs * 7.8), v3(sn, 0.0, cs), 2.0, 10.0, 7.0, 0.1)
+    }
+    s.b.drum(v3(0.0, 23.0, 0.0), 8.7, 0.0, 13.5, 12, ROOF, 3.0)
+    s.solids.push(Solid { shape: .Spire, at: s.world(v3(26.0, 0.0, 0.0)), turn: 0.0, half: math.Vec2.splat(7.2), low: 23.0, top: 36.5 })
+    // A needle over the crossing.
+    s.block(v3(7.0, 0.0, 0.0), math.Vec2.splat(2.2), 30.0, 41.0, 6.0)
+    for n in [math.Vec3.X, math.Vec3.Z, math.Vec3.NEG_X, math.Vec3.NEG_Z] { s.b.windows(n.scale(2.2), n, 3.8, 36.6, 40.8, 2, 1, 1.0, 3.4, false) }
+    s.spire(v3(7.0, 0.0, 0.0), 2.5, 41.0, 63.0)
+    // The west front.
+    rose(mut s.b, v3(-26.08, 21.5, 0.0), -std.f32.HALF_PI, 5.2)
+    s.b.stand(math.Vec3.ZERO, 0.0)
+    s.b.windows(v3(-26.0, 0.0, 0.0), math.Vec3.NEG_X, 7.0, 0.0, 9.0, 1, 1, 4.4, 8.2, false, 0.1)
+    s.b.windows(v3(-26.0, 0.0, 0.0), math.Vec3.NEG_X, 9.6, 10.6, 15.4, 5, 1, 1.4, 4.0, true)
+    for z in [-11.5f32, 11.5] {
+        s.tower(v3(-24.5, 0.0, z), 5.6, 36.0, 50.0, 76.0, 3.5)
+        let c = s.world(v3(-24.5, 42.5, z))
+        p.gaps.push(Gap { at: c, way: math.Vec3.X, wide: 3.5 })
+        p.bells.push(s.world(v3(-24.5, 47.0, z)))
+        s.gargoyle(mut p.bowls, v3(-31.0, 36.2, z), -std.f32.HALF_PI)
+    }
+    // Where every night begins: on the ledge between the towers, over the whole town.
+    s.b.stand(math.Vec3.ZERO, 0.0)
+    s.b.ledge(v3(-30.6, 34.4, -5.9), v3(-25.9, 35.2, 5.9), 7.0)
+    s.solids.push(Solid { shape: .Box, at: s.world(v3(-28.2, 0.0, 0.0)), turn: 0.0, half: math.Vec2.new(2.4, 5.9), low: 34.4, top: 35.2 })
+    for k in 0..6u64 {
+        let z = -5.0 + k.to_f32() * 2.0
+        s.b.box(v3(-30.6, 35.2, z - 0.55), v3(-30.1, 35.75, z + 0.55), WALL, 7.0)
+    }
+    p.perches.push(Perch { at: s.world(v3(-29.6, 36.8, 0.0)), yaw: std.f32.HALF_PI })
+    p.add(move s)
+}
+
+/// A church with a tower at the end of its nave.
+priv fn church(mut p: Draft, x: f32, z: f32, turn: f32, tall: f32, seed: u64) {
+    let s = Site.new(v3(x, p.land.ground(x, z) - 0.4, z), turn, seed)
+    s.hall(v3(10.0, 0.0, 0.0), 0.0, math.Vec2.new(9.0, 5.4), 9.0, 18.0, 5.0)
+    for n in [math.Vec3.Z, math.Vec3.NEG_Z] {
+        s.b.windows(n.scale(5.4), n, 17.0, 1.6, 8.8, 5, 1, 1.4, 5.0, true)
+        for i in 0..4u64 { s.b.box(v3(-7.0 + i.to_f32() * 4.6 - 0.35, -6.0, if n.z > 0.0 { 5.3 } else { -6.4 }), v3(-7.0 + i.to_f32() * 4.6 + 0.35, 7.0, if n.z > 0.0 { 6.4 } else { -5.3 }), WALL, 4.0) }
+    }
+    s.tower(math.Vec3.ZERO, 4.3, tall, tall + 10.5, tall + 29.0, 2.7)
+    let mid = s.world(v3(0.0, tall + 5.0, 0.0))
+    p.gaps.push(Gap { at: mid, way: math.Quat.from_rotation_y(turn).mul_vec3(math.Vec3.Z), wide: 2.7 })
+    p.bells.push(s.world(v3(0.0, tall + 8.2, 0.0)))
+    s.gargoyle(mut p.bowls, v3(-5.3, tall + 0.2, 0.0), -std.f32.HALF_PI)
+    p.perches.push(Perch { at: s.world(v3(10.0, 19.1, 0.0)), yaw: turn - std.f32.HALF_PI })
+    p.reserve(s.world(v3(7.0, 0.0, 0.0)), 15.5)
+    p.add(move s)
+}
+
+/// Three arches over the river. `built` puts houses on it.
+priv fn bridge(mut p: Draft, z: f32, built: bool, seed: u64) {
+    let d = river(z + 1.0) - river(z - 1.0)
+    let turn = std.f32.atan2(d, 2.0)
+    let s = Site.new(v3(river(z), 0.0, z), turn, seed)
+    let (pitch, open, spring, deck, deep) = (11.2f32, 4.6f32, 1.6f32, 11.0f32, 4.4f32)
+    let half = pitch * 1.5
+    s.b.stand(math.Vec3.ZERO, 0.0)
+    for i in 0..3u64 { s.b.arch((i.to_f32() - 1.0) * pitch, pitch * 0.5, deep, -4.0, deck, open, spring, 9, 4.0) }
+    s.solids.push(Solid { shape: .Arch, at: s.at, turn, half: math.Vec2.new(half, deep), low: -4.0, top: deck, open, spring, pitch })
+    for e in [-1.0f32, 1.0] {
+        // Cutwaters against the piers, and a parapet along the top.
+        for x in [-pitch * 0.5, pitch * 0.5] {
+            s.b.stand(v3(x, 0.0, e * deep), if e > 0.0 { 0.0 } else { std.f32.PI })
+            s.b.gable(v3(-1.0, -4.0, 0.0), v3(0.0, -4.0, 1.4), v3(0.0, 6.5, 0.0), WALL, 5.0)
+            s.b.gable(v3(0.0, -4.0, 1.4), v3(1.0, -4.0, 0.0), v3(0.0, 6.5, 0.0), WALL, 5.0)
+        }
+        s.b.stand(math.Vec3.ZERO, 0.0)
+        s.b.ledge(v3(-half, deck - 0.4, e * deep - 0.35), v3(half, deck + 1.0, e * deep + 0.35), 7.0)
+        s.solids.push(Solid { shape: .Box, at: s.world(v3(0.0, 0.0, e * deep)), turn, half: math.Vec2.new(half, 0.35), low: deck - 0.4, top: deck + 1.0 })
+        for i in 0..4u64 { p.lamps.push(s.world(v3((i.to_f32() - 1.5) * pitch, deck + 2.6, e * deep))) }
+        // The way up from the quay, solid in steps.
+        let (a, b) = (half - 0.2, half + 17.0)
+        s.b.stand(math.Vec3.ZERO, if e > 0.0 { 0.0 } else { std.f32.PI })
+        s.b.side([v3(b, 3.0, deep), v3(b, 3.0, -deep), v3(a, deck, -deep), v3(a, deck, deep)], WALL, 6.0)
+        s.b.side([v3(a, -2.0, deep), v3(b, -2.0, deep), v3(b, 3.0, deep), v3(a, deck, deep)], WALL, 4.0)
+        s.b.side([v3(b, -2.0, -deep), v3(a, -2.0, -deep), v3(a, deck, -deep), v3(b, 3.0, -deep)], WALL, 4.0)
+        for k in 0..4u64 {
+            let x = mix(a, b, (k.to_f32() + 0.5) / 4.0)
+            let top = mix(deck, 3.0, k.to_f32() / 4.0)
+            s.solids.push(Solid { shape: .Box, at: s.world(v3(e * x, 0.0, 0.0)), turn, half: math.Vec2.new((b - a) / 8.0, deep), low: -4.0, top })
+        }
+        p.reserve(s.world(v3(e * (half + 11.0), 0.0, 0.0)), 9.0)
+    }
+    if built {
+        for i in 0..4u64 {
+            let x = (i.to_f32() - 1.5) * 8.0
+            if i == 1 { p.lamps.push(s.world(v3(-0.2, deck + 4.5, 0.0))) }
+            for e in [-1.0f32, 1.0] {
+                let at = v3(x + e * 0.4, deck, e * 3.1)
+                let h = 6.0 + (i * 5 % 7).to_f32() * 0.7
+                s.hall(at, std.f32.HALF_PI, math.Vec2.new(2.7, 3.2), h, h + 5.4, 3.0 + i.to_f32(), -0.5)
+                s.b.stand(at, 0.0)
+                for n in [math.Vec3.Z, math.Vec3.NEG_Z] { s.b.windows(n.scale(2.7), n, 5.8, 0.6, h, 2, 2, 1.0, 1.9, true) }
+            }
+        }
+    } else {
+        // A saint at the middle, with somewhere to hang.
+        s.block(v3(0.0, deck, deep + 0.2), math.Vec2.new(0.9, 0.9), -1.0, 2.2, 6.0)
+        s.b.drum(v3(0.0, 2.2, 0.0), 0.62, 0.3, 2.6, 8, WALL, 6.0)
+        s.b.drum(v3(0.0, 4.8, 0.0), 0.22, 0.3, 0.3, 7, WALL, 6.0)
+        s.b.drum(v3(0.0, 5.1, 0.0), 0.3, 0.1, 0.32, 7, WALL, 6.0)
+        s.solids.push(Solid { shape: .Round, at: s.world(v3(0.0, deck, deep + 0.2)), turn, half: math.Vec2.splat(0.6), low: 2.0, top: 5.4 })
+    }
+    p.gaps.push(Gap { at: s.world(v3(0.0, 4.6, 0.0)), way: math.Quat.from_rotation_y(turn).mul_vec3(math.Vec3.NEG_Z), wide: open })
+    p.add(move s)
+}
+
+/// One arch of the viaduct; the town draws a row of them.
+pub fn viaduct_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(3)
+    let (half, deep) = (VIADUCT_PITCH * 0.5, 2.9f32)
+    b.arch(0.0, half, deep, -6.0, VIADUCT_DECK, 7.0, 15.5, 10, 4.0)
+    for e in [-1.0f32, 1.0] {
+        b.ledge(v3(-half, VIADUCT_DECK - 0.9, e * deep - 0.3), v3(half, VIADUCT_DECK + 0.9, e * deep + 0.4), 7.0)
+        b.ledge(v3(-half - 2.0, 14.6, e * deep - 0.2), v3(-half + 2.0, 15.4, e * deep + 0.4), 7.0)
+        b.box(v3(-half - 1.1, -6.0, e * deep - 0.3), v3(-half + 1.1, 27.0, e * deep + 0.75), WALL, 6.0)
+    }
+    b.side([v3(-half, VIADUCT_DECK, deep), v3(half, VIADUCT_DECK, deep), v3(half, VIADUCT_DECK, -deep), v3(-half, VIADUCT_DECK, -deep)], WALL, 1.0)
+    b.m
+}
+
+priv fn viaduct(mut p: Draft) {
+    let x = river(VIADUCT_Z)
+    p.solids.push(Solid {
+        shape: .Arch, at: v3(x, 0.0, VIADUCT_Z), turn: 0.0,
+        half: math.Vec2.new(VIADUCT_PITCH * VIADUCT_ARCHES.to_f32() * 0.5, 2.9), low: -6.0, top: VIADUCT_DECK + 0.9, open: 7.0, spring: 15.5, pitch: VIADUCT_PITCH,
+    })
+    for i in 0..VIADUCT_ARCHES { p.arches.push(v3(x + (i.to_f32() - (VIADUCT_ARCHES / 2).to_f32()) * VIADUCT_PITCH, 0.0, VIADUCT_Z)) }
+    p.gaps.push(Gap { at: v3(x, 11.0, VIADUCT_Z), way: math.Vec3.Z, wide: 7.0 })
+}
+
+/// The clock tower in the middle of the market.
+priv fn clock(mut p: Draft) {
+    let s = Site.new(v3(MARKET.x, p.land.ground(MARKET.x, MARKET.z) - 0.3, MARKET.z), 0.35, 12)
+    let h: f32 = 31.0
+    s.block(math.Vec3.ZERO, math.Vec2.splat(4.4), -6.0, h, 6.0)
+    for k in 0..4u64 {
+        let turn = k.to_f32() * std.f32.HALF_PI
+        let (sn, cs) = std.f32.sin_cos(turn)
+        let n = v3(sn, 0.0, cs)
+        s.b.windows(n.scale(4.4), n, 6.4, 3.0, 20.0, 2, 3, 1.1, 3.4, true)
+        p.clocks.push(Perch { at: s.world(v3(sn * 4.75, 25.6, cs * 4.75)), yaw: s.turn + turn })
+    }
+    s.b.ledge(v3(-4.7, 21.0, -4.7), v3(4.7, 21.6, 4.7), 7.0)
+    s.b.ledge(v3(-4.9, 29.7, -4.9), v3(4.9, 30.6, 4.9), 7.0)
+    s.belfry(math.Vec3.ZERO, 4.4, h, h + 10.6, 2.8)
+    s.pinnacles(math.Vec3.ZERO, 4.3, h + 10.6, 6.0)
+    s.spire(math.Vec3.ZERO, 4.0, h + 10.6, h + 31.0)
+    s.gargoyle(mut p.bowls, v3(0.0, h + 0.2, 5.4), 0.0)
+    p.gaps.push(Gap { at: s.world(v3(0.0, h + 5.2, 0.0)), way: math.Quat.from_rotation_y(0.35).mul_vec3(math.Vec3.X), wide: 2.8 })
+    p.bells.push(s.world(v3(0.0, h + 8.4, 0.0)))
+    p.reserve(s.at, 16.0)
+    p.add(move s)
+}
+
+/// What is left of the castle on its crag.
+priv fn castle(mut p: Draft) {
+    let s = Site.new(v3(CRAG.x, p.land.ground(CRAG.x, CRAG.z) - 0.5, CRAG.z), 0.7, 21)
+    let towers = [math.Vec4.new(-13.0, -10.0, 3.6, 19.0), math.Vec4.new(13.0, -11.0, 3.2, 9.0), math.Vec4.new(12.0, 11.0, 4.0, 24.0), math.Vec4.new(-12.0, 11.0, 3.0, 13.0)]
+    for i in 0..4u64 {
+        let t = towers[i]
+        s.round(v3(t.x, 0.0, t.y), t.z, -14.0, t.w, 3.0 + i.to_f32())
+        // Broken teeth round the top.
+        for k in 0..7u64 {
+            if (k * 3 + i) % 5 == 0 { continue }
+            let (sn, cs) = std.f32.sin_cos(k.to_f32() / 7.0 * std.f32.TAU)
+            let r = t.z - 0.45
+            s.b.box(v3(sn * r - 0.55, t.w - 0.1, cs * r - 0.55), v3(sn * r + 0.55, t.w + 0.7 + (k * 5 % 4).to_f32() * 0.45, cs * r + 0.55), WALL, 5.0)
+        }
+        if i % 2 == 0 { s.b.window(v3(0.0, t.w * 0.7, t.z), math.Vec3.Z, 1.0, 2.2, 7.0, 0.1) }
+    }
+    // Walls between them, one with its gate still standing.
+    s.b.stand(v3(0.0, 0.0, 11.0), 0.0)
+    s.b.arch(0.0, 10.0, 1.2, -12.0, 13.5, 3.8, 4.6, 9, 4.0)
+    s.b.side([v3(-10.0, 13.5, 1.2), v3(10.0, 13.5, 1.2), v3(10.0, 13.5, -1.2), v3(-10.0, 13.5, -1.2)], WALL, 6.0)
+    s.solids.push(Solid { shape: .Arch, at: s.world(v3(0.0, 0.0, 11.0)), turn: s.turn, half: math.Vec2.new(10.0, 1.2), low: -12.0, top: 13.5, open: 3.8, spring: 4.6 })
+    for k in 0..5u64 { s.block(v3(-8.0 + k.to_f32() * 4.0, 0.0, -10.5), math.Vec2.new(2.05, 1.1), -14.0, 4.0 + (k * 7 % 5).to_f32() * 1.3, 4.0) }
+    for k in 0..4u64 { s.block(v3(-12.6, 0.0, -5.5 + k.to_f32() * 4.0), math.Vec2.new(1.1, 2.05), -14.0, 7.0 - k.to_f32() * 1.2, 3.0) }
+    s.gargoyle(mut p.bowls, v3(12.0, 24.4, 11.0), 0.3)
+    p.gaps.push(Gap { at: s.world(v3(0.0, 5.2, 11.0)), way: math.Quat.from_rotation_y(s.turn).mul_vec3(math.Vec3.NEG_Z), wide: 3.8 })
+    p.perches.push(Perch { at: s.world(v3(-13.0, 20.9, -10.0)), yaw: s.turn + std.f32.PI })
+    p.add(move s)
+}
+
+/// A gate in what used to be the town wall.
+priv fn gate(mut p: Draft, x: f32, z: f32, turn: f32, seed: u64) {
+    let s = Site.new(v3(x, p.land.ground(x, z) - 0.4, z), turn, seed)
+    s.b.stand(math.Vec3.ZERO, 0.0)
+    s.b.arch(0.0, 5.4, 3.2, -6.0, 14.0, 3.7, 4.6, 9, 5.0)
+    s.solids.push(Solid { shape: .Arch, at: s.at, turn, half: math.Vec2.new(5.4, 3.2), low: -6.0, top: 14.0, open: 3.7, spring: 4.6 })
+    for n in [math.Vec3.Z, math.Vec3.NEG_Z] { s.b.windows(n.scale(3.2), n, 6.0, 11.4, 13.8, 2, 1, 1.1, 1.9, true) }
+    s.b.stand(v3(0.0, 14.0, 0.0), 0.0)
+    s.b.roof(math.Vec2.new(5.4, 3.2), 0.0, 7.0, 0.6, 2.0, true)
+    s.solids.push(Solid { shape: .House, at: s.world(v3(0.0, 14.0, 0.0)), turn, half: math.Vec2.new(5.4, 3.2), low: -0.1, wall: 0.0, top: 7.0 })
+    for e in [-1.0f32, 1.0] {
+        s.round(v3(e * 7.2, 0.0, 0.0), 2.7, -6.0, 15.5, 4.0)
+        s.b.window(v3(0.0, 11.0, 2.6), math.Vec3.Z, 0.8, 2.2, 7.0)
+        s.b.drum(v3(0.0, 15.5, 0.0), 3.3, 0.0, 9.5, 12, ROOF, 4.0)
+        s.solids.push(Solid { shape: .Spire, at: s.world(v3(e * 7.2, 0.0, 0.0)), turn, half: math.Vec2.splat(2.8), low: 15.5, top: 25.0 })
+        p.lamps.push(s.world(v3(e * 4.5, 5.0, 3.8)))
+    }
+    p.gaps.push(Gap { at: s.world(v3(0.0, 5.0, 0.0)), way: math.Quat.from_rotation_y(turn).mul_vec3(math.Vec3.Z), wide: 3.7 })
+    p.reserve(s.at, 13.0)
+    // The road to it stays open on both sides.
+    for far in [-29.0f32, -20.0, 20.0, 29.0] { p.reserve(s.world(v3(0.0, 0.0, far)), 9.0) }
+    p.add(move s)
+}
+
+// ── The streets ────────────────────────────────────────────────────────────────────────────────
+
+priv struct Draft {
+    land: Land
+    solids: Vec<Solid>
+    houses: Vec<House>
+    works: Vec<Work>
+    lamps: Vec<math.Vec3>
+    perches: Vec<Perch>
+    gaps: Vec<Gap>
+    bells: Vec<math.Vec3>
+    bowls: Vec<Perch>
+    clocks: Vec<Perch>
+    arches: Vec<math.Vec3>
+    /// Ground kept free: where, and how wide.
+    kept: Vec<math.Vec3>
+    seed: bxr.anim.Rng
+}
+
+priv fn Draft.reserve(mut p: Draft, at: math.Vec3, r: f32) { p.kept.push(v3(at.x, r, at.z)) }
+
+priv fn Draft.add(mut p: Draft, move s: Site) {
+    for x in s.solids { p.solids.push(x) }
+    p.works.push(Work { mesh: s.b.m, at: s.at, turn: s.turn })
+}
+
+/// Whether two upright boxes overlap from above.
+priv fn crossing(a: House, ah: math.Vec2, b: House, bh: math.Vec2) -> bool {
+    let d = b.at.sub(a.at)
+    if d.x * d.x + d.z * d.z > (ah.length() + bh.length()) * (ah.length() + bh.length()) { return false }
+    let (sa, ca) = std.f32.sin_cos(a.turn)
+    let (sb, cb) = std.f32.sin_cos(b.turn)
+    let (c, s) = ((ca * cb + sa * sb).abs(), (sa * cb - ca * sb).abs())
+    if (d.x * ca - d.z * sa).abs() > ah.x + bh.x * c + bh.y * s { return false }
+    if (d.x * sa + d.z * ca).abs() > ah.y + bh.x * s + bh.y * c { return false }
+    if (d.x * cb - d.z * sb).abs() > bh.x + ah.x * c + ah.y * s { return false }
+    (d.x * sb + d.z * cb).abs() <= bh.y + ah.x * s + ah.y * c
+}
+
+/// Puts a house at `x`, `z` with its front toward `turn`, if there is room.
+priv fn Draft.house(mut p: Draft, x: f32, z: f32, turn: f32, kind: u64) -> bool {
+    if (x - river(z)).abs() < RIVER_HALF + 9.0 || (z - VIADUCT_Z).abs() < 10.0 { return false }
+    for k in p.kept { if std.f32.hypot(x - k.x, z - k.z) < k.y + 4.0 { return false } }
+    let s = style(kind)
+    let front = if s.gabled { turn - std.f32.HALF_PI } else { turn }
+    let y = p.land.ground(x, z) - 0.5
+    let h = House { at: v3(x, y, z), turn: front, style: kind, tint: p.seed.unit() }
+    let room = s.half.sub(math.Vec2.splat(0.12))
+    for i in 0..p.houses.len() {
+        if crossing(h, room, p.houses[i], style(p.houses[i].style).half) { return false }
+    }
+    p.houses.push(h)
+    p.solids.push(Solid { shape: .House, at: h.at, turn: front, half: s.half, low: -7.0, wall: s.wall, top: s.top })
+    if p.houses.len() % 7 == 0 { p.perches.push(Perch { at: v3(x, y + s.top + 1.2, z), yaw: std.f32.atan2(x - HILL.x, z - HILL.z) }) }
+    true
+}
+
+/// Streets in rings about `mid`, broken by `lanes` ways out from it.
+priv fn Draft.rings(mut p: Draft, mid: math.Vec3, first: f32, last: f32, lanes: f32, limit: f32) {
+    let r = first
+    while r < last {
+        let a: f32 = p.seed.unit()
+        let full = a + std.f32.TAU
+        while a < full {
+            let kind = p.seed.below(8).to_u64()
+            let s = style(kind)
+            let wide = if s.gabled { s.half.y } else { s.half.x }
+            // Neighbours touch at their inner corners.
+            let inner = r - if s.gabled { s.half.x } else { s.half.y }
+            let mid_a = a + wide / inner
+            let (sn, cs) = std.f32.sin_cos(mid_a)
+            // Every way out winds a little.
+            let lane = std.f32.fract(mid_a * lanes / std.f32.TAU + 0.12 * std.f32.sin(r * 0.03)) - 0.5
+            let clear = (lane * std.f32.TAU / lanes * r).abs() > 1.8 + wide
+            let (x, z) = (mid.x + sn * r, mid.z + cs * r)
+            if !clear || paved(x, z) <= limit || !p.house(x, z, mid_a, kind) { a += 1.6 / r; continue }
+            if p.houses.len() % 3 == 0 {
+                let (lx, lz) = (mid.x + sn * (r + 6.8), mid.z + cs * (r + 6.8))
+                p.lamps.push(v3(lx, p.land.ground(lx, lz) + 3.4, lz))
+            }
+            a += 2.0 * wide / inner + if p.seed.unit() < 0.05 { 4.0 / r } else { 0.002 }
+        }
+        r += 15.5
+    }
+}
+
+pub fn Plan.new() -> Plan {
+    let p = Draft {
+        land: Land.new(), solids: [], houses: [], works: [], lamps: [], perches: [], gaps: [], bells: [], bowls: [], clocks: [],
+        arches: [], kept: [], seed: bxr.anim.Rng.new(1492),
+    }
+    // In the order of the `GAP_` numbers.
+    bridge(mut p, -78.0, false, 5)
+    bridge(mut p, 18.0, true, 6)
+    bridge(mut p, 104.0, false, 7)
+    viaduct(mut p)
+    cathedral(mut p)
+    p.reserve(HILL, 40.0)
+    church(mut p, 42.0, -112.0, -0.5, 19.0, 31)
+    church(mut p, -66.0, -84.0, 0.4, 22.0, 32)
+    church(mut p, -168.0, 12.0, 2.5, 18.0, 33)
+    church(mut p, -84.0, 128.0, 1.2, 21.0, 34)
+    church(mut p, 186.0, 68.0, -2.3, 17.0, 35)
+    clock(mut p)
+    castle(mut p)
+    gate(mut p, 62.0, 126.0, 0.25, 41)
+    gate(mut p, -118.0, -52.0, 0.9, 42)
+    // Along both quays, then about the hill, the market, and the far end by the viaduct.
+    for side in [-1.0f32, 1.0] {
+        let z: f32 = -290.0
+        while z < 300.0 {
+            let kind = p.seed.below(8).to_u64()
+            let s = style(kind)
+            let wide = if s.gabled { s.half.y } else { s.half.x }
+            let at = z + wide
+            let d = (river(at + 2.0) - river(at - 2.0)) * 0.25
+            let lean = std.f32.hypot(1.0, d)
+            let x = river(at) + side * (RIVER_HALF + 12.5) * lean
+            let placed = p.house(x, at, std.f32.atan2(-side, side * d), kind)
+            if !placed { z += 1.5; continue }
+            if placed && p.houses.len() % 2 == 0 {
+                let lx = river(at) + side * (RIVER_HALF + 2.2) * lean
+                p.lamps.push(v3(lx, 6.2, at))
+            }
+            z += 2.0 * wide / lean + if p.seed.unit() < 0.12 { 5.0 } else { 0.05 }
+        }
+    }
+    p.rings(MARKET, 28.0, 150.0, 6.0, 0.08)
+    p.rings(HILL, 48.0, 195.0, 8.0, 0.08)
+    p.rings(v3(river(150.0), 0.0, 150.0), 34.0, 112.0, 5.0, 0.08)
+    let firs = forest(p)
+    Plan {
+        land: p.land, solids: Solids.new(move p.solids), houses: p.houses, works: p.works, firs, lamps: p.lamps,
+        perches: p.perches, gaps: p.gaps, bells: p.bells, bowls: p.bowls, clocks: p.clocks, arches: p.arches,
+    }
+}
+
+/// Firs on the slopes: where each stands, and how large it is.
+priv fn forest(p: Draft) -> Vec<math.Vec4> {
+    let list: Vec<math.Vec4> = []
+    let seed = bxr.anim.Rng.new(8)
+    for _ in 0..5200u64 {
+        let (x, z) = (seed.range(-430.0, 430.0), seed.range(-430.0, 430.0))
+        if paved(x, z) > 0.12 || (x - river(z)).abs() < 40.0 || (z - VIADUCT_Z).abs() < 9.0 { continue }
+        if std.f32.hypot(x - CRAG.x, z - CRAG.z) < 24.0 { continue }
+        // In stands with clearings between them.
+        if bxr.geo.fbm2(3, x * 0.018, z * 0.018, 2) < 0.02 { continue }
+        list.push(math.Vec4.new(x, p.land.ground(x, z) - 0.6, z, seed.range(0.8, 1.55)))
+        if list.len() >= 900 { break }
+    }
+    list
+}

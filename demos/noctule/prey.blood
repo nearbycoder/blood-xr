@@ -1,0 +1,179 @@
+/// Moths in strings through the air, to be swept up in one go, and the bowls that gargoyles hold.
+namespace noctule
+
+pub const TRAILS: u64 = 9
+/// Moths in one string. The last is a gold one.
+pub const STRING: u64 = 7
+pub const MOTHS: u64 = 63
+/// How near a moth has to come, in metres. The mouth is wide, and the wings help.
+const SNAP: f32 = 2.1
+/// From here they are drawn in.
+const PULL: f32 = 5.5
+/// Seconds after a catch in which the next one still counts to the same run.
+pub const RUN: f32 = 4.5
+pub const TOP_TIMES: u32 = 8
+
+@derive(Copy)
+pub struct Moth {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    /// Where it flutters about.
+    pub home: math.Vec3 = math.Vec3.ZERO
+    pub live: bool = false
+    pub gold: bool = false
+    /// Seconds for which it still shines from being called at.
+    pub lit: f32 = 0.0
+    /// How grown it is, from 0 when it appears to 1.
+    pub grown: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Trail { left: u64 = 0, age: f32 = 0.0, wait: f32 = 0.0 }
+
+/// Something caught in this step.
+@derive(Copy)
+pub struct Catch { pub at: math.Vec3, pub gold: bool, pub points: u32, pub run: u32 }
+
+pub struct Prey {
+    pub moths: [Moth; 63] = [Moth {}; 63]
+    trails: [Trail; 9] = [Trail {}; 9]
+    pub points: u32 = 0
+    pub caught: u32 = 0
+    /// Caught one after another, without a gap.
+    pub run: u32 = 0
+    pub longest: u32 = 0
+    pub since: f32 = 9.0
+    /// Seconds for which a sip still counts everything twice.
+    pub warm: f32 = 0.0
+    time: f32 = 0.0
+    seed: bxr.anim.Rng
+}
+
+pub fn Prey.new(seed: u64) -> Prey { Prey { seed: bxr.anim.Rng.new(seed) } }
+
+/// What one more is worth now.
+pub fn Prey.times(p: Prey) -> u32 { std.num.min(1 + p.run / 5, TOP_TIMES) * if p.warm > 0.0 { 2 } else { 1 } }
+
+pub fn Prey.reset(mut p: Prey) {
+    p.points = 0
+    p.caught = 0
+    p.run = 0
+    p.longest = 0
+    p.since = 9.0
+    p.warm = 0.0
+}
+
+/// Moves them and catches those that come near `mouth`. `way` is where the flight goes. New strings appear ahead of it.
+pub fn Prey.step(mut p: Prey, plan: Plan, mouth: math.Vec3, way: math.Vec3, dt: f32, mut caught: [Catch; 4]) -> u64 {
+    if dt <= 0.0 { return 0 }
+    p.time += dt
+    p.warm = larger(p.warm - dt, 0.0)
+    p.since += dt
+    if p.since > RUN { p.run = 0 }
+    let n: u64 = 0
+    for t in 0..TRAILS {
+        p.trails[t].age += dt
+        for k in 0..STRING {
+            let i = t * STRING + k
+            let m = p.moths[i]
+            if !m.live { continue }
+            m.grown = smaller(m.grown + dt * 1.6, 1.0)
+            m.lit = larger(m.lit - dt, 0.0)
+            let s = p.time * 2.1 + i.to_f32() * 1.7
+            let to = m.home.add(v3(std.f32.sin(s) * 0.35, std.f32.sin(s * 1.63) * 0.28, std.f32.cos(s * 0.83) * 0.35))
+            let d = mouth.sub(m.at)
+            let far = d.length()
+            if far < PULL { to = to.lerp(mouth, 1.0 - far / PULL * 0.75) }
+            m.at = m.at.lerp(to, 1.0 - std.f32.exp(-(if far < PULL { 9.0 } else { 4.0f32 }) * dt))
+            if far < SNAP && n < 4 {
+                m.live = false
+                p.trails[t].left -= 1
+                p.run += 1
+                p.longest = std.num.max(p.longest, p.run)
+                p.since = 0.0
+                p.caught += 1
+                let worth = (if m.gold { 50u32 } else { 10u32 }) * p.times()
+                p.points += worth
+                caught[n] = Catch { at: m.at, gold: m.gold, points: worth, run: p.run }
+                n += 1
+            }
+            p.moths[i] = m
+        }
+    }
+    // One string a frame is looked at again, and one place tried for it.
+    let t = (p.time * 60.0).to_u64() % TRAILS
+    let r = p.trails[t]
+    let far = p.moths[t * STRING + 3].home.sub(mouth)
+    let lost = far.length() > 150.0 || (far.length() > 45.0 && far.dot(way) < 0.0) || r.age > 60.0
+    if r.left == 0 || lost { p.string(plan, t, mouth, way) }
+    n
+}
+
+/// Tries to put string `t` somewhere ahead.
+priv fn Prey.string(mut p: Prey, plan: Plan, t: u64, mouth: math.Vec3, way: math.Vec3) {
+    let from = math.Vec3.ZERO
+    let along = math.Vec3.X
+    let bend: f32 = 0.0
+    if t % 3 == 0 {
+        // Through an arch or a belfry not far off.
+        let g = plan.gaps[p.seed.below(GAPS.to_u32()).to_u64()]
+        let d = g.at.sub(mouth)
+        if d.length() < 25.0 || d.length() > 125.0 || d.dot(way) < 0.0 { return }
+        for k in 0..TRAILS { if k != t && p.trails[k].left > 0 && p.moths[k * STRING + 3].home.sub(g.at).length() < 12.0 { return } }
+        along = if g.way.dot(d) > 0.0 { g.way } else { g.way.neg() }
+        from = g.at.sub(along.scale(3.0 * 3.6))
+    } else {
+        let flat = v3(way.x, 0.0, way.z).try_normalize() ?? math.Vec3.NEG_Z
+        let dir = turned(flat, p.seed.range(-0.75, 0.75))
+        let at = mouth.add(dir.scale(p.seed.range(28.0, 78.0)))
+        let floor = plan.land.floor(at.x, at.z)
+        at.y = std.f32.clamp(mouth.y + p.seed.range(-16.0, 9.0), floor + 7.0, 100.0)
+        if std.f32.hypot(at.x, at.z) > EDGE - 60.0 { return }
+        along = turned(dir, p.seed.range(-0.9, 0.9))
+        along.y = p.seed.range(-0.35, 0.3)
+        bend = p.seed.range(-0.16, 0.16)
+        from = at
+    }
+    let q = from
+    let spots: [math.Vec3; 7] = [math.Vec3.ZERO; 7]
+    for k in 0..STRING {
+        if plan.solids.clear(plan.land, q).far < 1.9 { return }
+        spots[k] = q
+        q = q.add(along.scale(3.6))
+        along = turned(along, bend)
+    }
+    for k in 0..STRING { p.moths[t * STRING + k] = Moth { at: spots[k], home: spots[k], live: true, gold: k == STRING - 1 } }
+    p.trails[t] = Trail { left: STRING }
+}
+
+// ── Bowls ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Skimming past a bowl within this many metres is a sip.
+const SIP: f32 = 3.4
+/// Seconds until one is full again.
+pub const REFILL: f32 = 40.0
+
+pub struct Bowls {
+    /// Seconds until each is full.
+    pub empty: Vec<f32>
+    /// Found on some night, one bit each.
+    pub found: u32 = 0
+}
+
+pub fn Bowls.new(plan: Plan) -> Bowls { Bowls { empty: Vec.filled(plan.bowls.len(), 0.0) } }
+
+pub fn Bowls.count(b: Bowls) -> u32 { b.found.popcount() }
+
+/// Which bowl was sipped from in this step, if any.
+pub fn Bowls.step(mut b: Bowls, plan: Plan, mouth: math.Vec3, dt: f32) -> Option<u64> {
+    let got: Option<u64> = .None
+    for i in 0..b.empty.len() {
+        b.empty[i] = larger(b.empty[i] - dt, 0.0)
+        if b.empty[i] > 0.0 || dt <= 0.0 { continue }
+        if plan.bowls[i].at.add(v3(0.0, 0.7, 0.0)).sub(mouth).length() < SIP {
+            b.empty[i] = REFILL
+            b.found = b.found | (1u32 << i.to_u32())
+            got = .Some(i)
+        }
+    }
+    got
+}

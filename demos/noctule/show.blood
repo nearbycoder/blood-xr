@@ -1,0 +1,233 @@
+/// Everything small that moves: moths and their light, rings, the ghost, bells, bowls, the needle that
+/// points the way, and the words in the air.
+namespace noctule
+
+const RINGS: u64 = 4
+
+pub struct Show {
+    moths: bxr.Batch
+    halos: bxr.Batch
+    rings: Vec<bxr.Entity>
+    lit: bxr.MaterialId
+    faint: bxr.MaterialId
+    ghost: bxr.Entity
+    needle: bxr.Entity
+    bells: Vec<bxr.Entity>
+    /// How far each bell swings.
+    swing: Vec<f32>
+    pools: Vec<bxr.Entity>
+    pub dust: bxr.anim.Particles
+    pub words: bxr.ui.Text
+    pub note: bxr.ui.Text
+    pub hint: bxr.ui.Text
+    told: (u32, u32)
+    note_told: (u32, u32)
+    hint_told: u32
+    /// How bright the words are, 0 to 1. They go when nothing changes.
+    zoom: f32
+}
+
+const NOTHING: u32 = 0xffff_ffff
+const BONE: u32 = 0xf3e9d6
+const BRASS: u32 = 0xe8bd6a
+
+/// Four wings and a body, up in the first half of the vertices and down in the second.
+priv fn moth_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for shape in 0..2u64 {
+        let up: f32 = if shape == 0 { 0.85 } else { -0.55 }
+        let (sn, cs) = std.f32.sin_cos(up)
+        for side in [-1.0f32, 1.0] {
+            for p in [v3(0.02, 0.0, -0.10), v3(0.62, 0.0, -0.42), v3(0.78, 0.0, -0.18), v3(0.52, 0.0, 0.10), v3(0.46, 0.0, 0.44), v3(0.16, 0.0, 0.50), v3(0.02, 0.0, 0.12)] {
+                let _ = m.vertex(v3(side * p.x * cs, p.x * sn, p.z), v3(-side * sn, cs, 0.0), 0.5, 0.5)
+            }
+        }
+        for p in [v3(0.0, 0.05, -0.30), v3(0.06, 0.0, 0.0), v3(-0.06, 0.0, 0.0), v3(0.0, 0.0, 0.36)] { let _ = m.vertex(p, math.Vec3.Y, 0.5, 0.5) }
+    }
+    for w in 0..2u32 {
+        let a = w * 7
+        for k in 1..6u32 { m.triangle(a, a + k, a + k + 1) }
+    }
+    m.triangle(14, 15, 16)
+    m.triangle(15, 17, 16)
+    m
+}
+
+priv fn bell_mesh() -> bxr.geo.Mesh {
+    bxr.geo.lathe([
+        math.Vec2.new(0.0, -1.32), math.Vec2.new(0.10, -1.30), math.Vec2.new(0.12, -1.18), math.Vec2.new(0.70, -1.10), math.Vec2.new(0.78, -1.14), math.Vec2.new(0.74, -0.98)
+        math.Vec2.new(0.55, -0.62), math.Vec2.new(0.46, -0.22), math.Vec2.new(0.34, -0.06), math.Vec2.new(0.0, 0.0)
+    ], 20)
+}
+
+priv fn needle_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    // A swallowtail dart along -Z.
+    let p = [v3(0.0, 0.0, -1.0), v3(0.52, 0.0, 0.62), v3(0.0, 0.0, 0.26), v3(-0.52, 0.0, 0.62), v3(0.0, 0.17, 0.12), v3(0.0, -0.17, 0.12)]
+    for f in [[0u64, 4, 1], [1, 4, 2], [2, 4, 3], [3, 4, 0], [0, 1, 5], [1, 2, 5], [2, 3, 5], [3, 0, 5]] {
+        let n = p[f[1]].sub(p[f[0]]).cross(p[f[2]].sub(p[f[0]])).normalize_or_zero()
+        let first = m.vertex_count().to_u32()
+        for i in f { let _ = m.vertex(p[i], n, 0.5, 0.5) }
+        m.triangle(first, first + 1, first + 2)
+    }
+    m
+}
+
+pub fn Show.new(mut w: bxr.World, plan: Plan) -> Show {
+    let glow = bxr.abi.SHADE_GLOW
+    let added = bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
+    let wing = w.material(bxr.Material { shade: glow, flags: bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_MORPH, emissive: v3(1.5, 1.35, 1.05) })
+    let halo = w.material(bxr.Material { shade: glow, flags: added, emissive: math.Vec3.ONE, params: math.Vec4.new(0.0, 1.0, 14.0, 0.0) })
+    let lit = w.material(bxr.Material { shade: glow, emissive: v3(4.2, 1.45, 0.20), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
+    let faint = w.material(bxr.Material { shade: glow, flags: added, emissive: v3(0.55, 0.22, 0.05), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
+    let ball = w.mesh(bxr.geo.icosphere(1.0, 2))
+    let hoop = w.mesh(bxr.geo.torus(1.0, 0.040, 40, 6))
+    let away = v3(0.0, -80.0, 0.0)
+    let moths = w.spawn_batch(w.mesh(moth_mesh()), wing, MOTHS)
+    let halos = w.spawn_batch(ball, halo, MOTHS)
+    let rings: Vec<bxr.Entity> = []
+    for _ in 0..RINGS { rings.push(w.spawn(hoop, faint, away)) }
+    let ghost_look = w.material(bxr.Material { shade: glow, flags: added | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_MORPH, emissive: v3(0.25, 0.75, 0.90) })
+    let ghost = w.spawn(w.mesh(moth_mesh()), ghost_look, away)
+    let needle = w.spawn(w.mesh(needle_mesh()), w.material(bxr.Material { shade: glow, color: v3(1.1, 0.62, 0.20), emissive: math.Vec3.ONE, params: math.Vec4.new(0.9, 1.5, 0.0, 0.0) }), away)
+    let bronze = w.material(bxr.Material { color: v3(0.42, 0.24, 0.10), roughness: 0.35, metallic: 0.85 })
+    let bell = w.mesh(bell_mesh())
+    let bells: Vec<bxr.Entity> = []
+    for b in plan.bells { bells.push(w.spawn(bell, bronze, b)) }
+    // What is in a bowl: dark red, with the moon in it.
+    let red = w.material(bxr.Material { shade: glow, color: v3(0.34, 0.006, 0.010), emissive: v3(1.0, 1.0, 1.0), params: math.Vec4.new(4.0, 1.6, 0.0, 0.0) })
+    let disc = w.mesh(bxr.geo.sphere(1.0, 18, 8))
+    let pools: Vec<bxr.Entity> = []
+    for b in plan.bowls { pools.push(w.spawn(disc, red, b.at)) }
+    let fleck = w.material(bxr.Material { shade: glow, flags: added, emissive: math.Vec3.splat(2.6), params: math.Vec4.new(0.0, 1.0, 1.4, 0.0) })
+    let dust = bxr.anim.Particles.new(mut w, w.mesh(bxr.geo.icosphere(1.0, 1)), fleck, 160, 5)
+    let kit = bxr.ui.Kit.new(mut w, theme())
+    let here = bxr.input.Pose { pos: away, rot: math.Quat.IDENTITY }
+    let style = bxr.ui.TextStyle { size: 0.050, color: BONE, align: .Center, anchor: .Middle }
+    // Made with the longest words they will hold.
+    let words = bxr.ui.Text.new(mut w, kit, "00000000000000", here, style)
+    let note = bxr.ui.Text.new(mut w, kit, "Beat your wings to begin 00000", here, bxr.ui.TextStyle { size: 0.032, color: BRASS, ..style })
+    let hint = bxr.ui.Text.new(mut w, kit, "Bring your hands together at your chest to dive", here, bxr.ui.TextStyle { size: 0.042, ..style })
+    for e in rings { w.set_pickable(e, false); w.set_shown(e, false) }
+    for e in bells { w.set_pickable(e, false) }
+    for e in pools { w.set_pickable(e, false); w.set_scale(e, v3(0.70, 0.10, 0.70)) }
+    for e in [ghost, needle] { w.set_pickable(e, false); w.set_shown(e, false) }
+    let n = bells.len()
+    words.set(mut w, "")
+    note.set(mut w, "")
+    hint.set(mut w, "")
+    Show { moths, halos, rings, lit, faint, ghost, needle, bells, swing: Vec.filled(n, 0.0), pools, dust, words, note, hint, told: (NOTHING, 0), note_told: (NOTHING, 0), hint_told: NOTHING, zoom: 0.0 }
+}
+
+pub fn Show.moths(mut s: Show, mut w: bxr.World, prey: Prey, eye: math.Vec3, time: f32) {
+    let at = w.positions(s.moths)
+    for i in 0..MOTHS { at[i] = prey.moths[i].at }
+    let turn = w.rotations(s.moths)
+    for i in 0..MOTHS { turn[i] = math.Quat.from_rotation_y(time * 0.9 + i.to_f32() * 2.4) }
+    let size = w.scales(s.moths)
+    for i in 0..MOTHS {
+        let m = prey.moths[i]
+        size[i] = math.Vec3.splat(if m.live { (if m.gold { 0.74 } else { 0.52 }) * m.grown } else { 0.0 })
+    }
+    let beat = w.params(s.moths)
+    for i in 0..MOTHS { beat[i] = 0.5 + 0.5 * std.f32.sin(time * 26.0 + i.to_f32() * 1.9) }
+    let tint = w.colors(s.moths)
+    for i in 0..MOTHS { tint[i] = if prey.moths[i].gold { bxr.rgba(1.0, 0.70, 0.22, 1.0) } else { bxr.rgba(1.0, 0.93, 0.82, 1.0) } }
+    let round = w.positions(s.halos)
+    for i in 0..MOTHS { round[i] = prey.moths[i].at }
+    let wide = w.scales(s.halos)
+    for i in 0..MOTHS {
+        let m = prey.moths[i]
+        // Far off, the light stays large enough to be found.
+        let r = (0.80 + 0.009 * m.at.sub(eye).length()) * (1.0 + 0.9 * std.f32.smoothstep(0.0, 1.2, m.lit))
+        wide[i] = math.Vec3.splat(if m.live { r * m.grown } else { 0.0 })
+    }
+    let light = w.colors(s.halos)
+    for i in 0..MOTHS {
+        let m = prey.moths[i]
+        let shine = std.f32.smoothstep(0.0, 1.2, m.lit)
+        let b = 0.13 + 0.17 * shine
+        light[i] = if m.gold { bxr.rgba(1.7 * b, 0.85 * b, 0.14 * b, 1.0) } else { bxr.rgba(0.9 * b, 0.86 * b + 0.05 * shine, 0.68 * b + 0.12 * shine, 1.0) }
+    }
+}
+
+/// Swings bell `i`.
+pub fn Show.ring_bell(mut s: Show, i: u64) { s.swing[i] = 1.0 }
+
+pub fn Show.things(mut s: Show, mut w: bxr.World, plan: Plan, bowls: Bowls, time: f32, dt: f32) {
+    for i in 0..s.bells.len() {
+        s.swing[i] = s.swing[i] * std.f32.exp(-0.5 * dt)
+        if s.swing[i] < 0.004 && s.swing[i] > 0.0 { s.swing[i] = 0.0 }
+        w.set_rot(s.bells[i], math.Quat.from_rotation_x(0.62 * s.swing[i] * std.f32.sin(time * 4.2)))
+    }
+    for i in 0..s.pools.len() {
+        let full = bowls.empty[i] <= 0.0
+        let r: f32 = if full { 0.70 } else { 0.42 }
+        w.set_scale(s.pools[i], v3(r, if full { 0.10 } else { 0.02 }, r))
+        w.set_pos(s.pools[i], plan.bowls[i].at.add(v3(0.0, if full { 0.0 } else { -0.22 }, 0.0)))
+    }
+    s.dust.step(mut w, dt)
+}
+
+/// The next rings of a flight, the nearest one bright.
+pub fn Show.course(mut s: Show, mut w: bxr.World, run: Run, on: bool, time: f32) {
+    for i in 0..RINGS {
+        let k = run.next + i
+        let there = on && k < run.rings.len()
+        if w.shown(s.rings[i]) != there { w.set_shown(s.rings[i], there) }
+        if !there { continue }
+        let r = run.rings[k]
+        w.set_pos(s.rings[i], r.at)
+        // The hoop lies flat, so its up goes along the flight.
+        w.set_rot(s.rings[i], math.Quat.from_rotation_arc(math.Vec3.Y, r.way))
+        let beat = if i == 0 { 1.0 + 0.03 * std.f32.sin(time * 5.0) } else { 1.0f32 }
+        w.set_scale(s.rings[i], v3(1.0, if i == 0 { 1.7 } else { 1.0 }, 1.0).scale(r.wide * beat))
+        w.set_material(s.rings[i], if i == 0 { s.lit } else { s.faint })
+    }
+}
+
+pub fn Show.ghost(mut s: Show, mut w: bxr.World, at: Option<math.Vec3>, ahead: math.Vec3, time: f32) {
+    let there = at is .Some(_)
+    if w.shown(s.ghost) != there { w.set_shown(s.ghost, there) }
+    if at is .Some(p) {
+        w.set_pos(s.ghost, p)
+        if ahead.length() > 0.01 { w.set_rot(s.ghost, bxr.anim.look_rotation(ahead, math.Vec3.Y)) }
+        w.set_scale(s.ghost, math.Vec3.splat(1.7))
+        w.set_param(s.ghost, 0.5 + 0.5 * std.f32.sin(time * 9.0))
+    }
+}
+
+/// A dart under the words that points at `to`, or nothing.
+pub fn Show.point(mut s: Show, mut w: bxr.World, at: math.Vec3, to: Option<math.Vec3>, alarm: bool) {
+    let there = to is .Some(_)
+    if w.shown(s.needle) != there { w.set_shown(s.needle, there) }
+    if to is .Some(p) {
+        w.set_pos(s.needle, at)
+        w.set_rot(s.needle, bxr.anim.look_rotation(p.sub(at), math.Vec3.Y))
+        w.set_scale(s.needle, math.Vec3.splat(0.050))
+        w.set_color(s.needle, if alarm { bxr.rgba(1.0, 0.16, 0.10, 1.0) } else { bxr.rgba(1.0, 0.9, 0.8, 1.0) })
+    }
+}
+
+/// Changes the large words. The same again costs nothing.
+pub fn Show.say(mut s: Show, mut w: bxr.World, which: u32, prefix: str, n: u32, digits: bool) {
+    if s.told == (which, n) { return }
+    s.told = (which, n)
+    if digits { s.words.set_int(mut w, prefix, n.to_i64()) } else { s.words.set(mut w, prefix) }
+}
+
+/// Whether the note says the thing numbered `which`.
+pub fn Show.telling(s: Show, which: u32) -> bool { s.note_told.0 == which }
+
+pub fn Show.say_note(mut s: Show, mut w: bxr.World, which: u32, prefix: str, n: u32, digits: bool) {
+    if s.note_told == (which, n) { return }
+    s.note_told = (which, n)
+    if digits { s.note.set_int(mut w, prefix, n.to_i64()) } else { s.note.set(mut w, prefix) }
+}
+
+/// Shows a hint, or with "" none.
+pub fn Show.advise(mut s: Show, mut w: bxr.World, which: u32, text: str) {
+    if s.hint_told == which { return }
+    s.hint_told = which
+    s.hint.set(mut w, text)
+}

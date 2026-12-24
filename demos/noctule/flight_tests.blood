@@ -1,0 +1,168 @@
+namespace noctule
+
+/// Presses the wrong thing for a while, then another wrong thing.
+priv fn clumsy(mut r: bxr.anim.Rng) -> Wish {
+    let w = Wish {}
+    match r.below(9) {
+        0 => { w.bank = 1.0 }
+        1 => { w.bank = -1.0; w.tuck = 1.0 }
+        2 => { w.tuck = 1.0 }
+        3 => { w.climb = 1.0 }
+        4 => { w.climb = -1.0; w.pace = 1.0 }
+        5 => { w.flap = 1.4 }
+        6 => { w.pace = -1.0; w.bank = r.range(-1.0, 1.0) }
+        7 => { w.climb = r.range(-1.0, 1.0); w.bank = r.range(-1.0, 1.0); w.tuck = r.unit() }
+        _ => {}
+    }
+    w
+}
+
+test "a clumsy flight never ends in a wall, a trap or the void" (seed: u64) {
+    let p = Plan.new()
+    let r = bxr.anim.Rng.new(seed)
+    for comfort in 0..3u64 {
+        let start = p.perches[(r.next().to_u64()) % p.perches.len()]
+        let f = Flight.new(start.at, start.yaw)
+        f.flying = true
+        let k = pace(comfort)
+        let w = Wish {}
+        let mark = f.pos
+        let most: f32 = 0.0
+        let dt: f32 = 1.0 / 60.0
+        for i in 0..60 * 150u64 {
+            if i % 97 == 0 { w = clumsy(mut r) }
+            let now = w
+            if i % 24 != 0 { now.flap = 0.0 }
+            f.step(p.land, p.solids, k, now, dt)
+            assert std.f32.is_finite(f.pos.x + f.pos.y + f.pos.z + f.speed + f.climb + f.heading)
+            let clear = p.solids.clear(p.land, f.pos).far
+            if clear < TOUCH * 0.5 { dbg("inside ${f.pos.x} ${f.pos.y} ${f.pos.z} far ${clear} at ${i}") }
+            assert clear >= TOUCH * 0.5
+            assert std.f32.hypot(f.pos.x, f.pos.z) < EDGE + 1.0
+            assert f.pos.y > 0.4 && f.pos.y < CEILING + 3.0
+            if f.velocity.length() >= k.dive * 1.6 + 6.0 { dbg("fast ${f.velocity.x} ${f.velocity.y} ${f.velocity.z} at ${f.pos.x} ${f.pos.y} ${f.pos.z} speed ${f.speed} climb ${f.climb} slip ${f.slip.length()}") }
+            assert f.velocity.length() < k.dive * 1.6 + 6.0
+            most = larger(most, f.pos.sub(mark).length())
+            if i % 420 == 419 {
+                // Seven seconds are always enough to get somewhere.
+                if most < 6.0 { dbg("stuck at ${f.pos.x} ${f.pos.y} ${f.pos.z}, ${most} m, comfort ${comfort}, blocked ${f.blocked}") }
+                assert most >= 6.0
+                most = 0.0
+                mark = f.pos
+            }
+        }
+    }
+}
+
+test "head on into every kind of wall" {
+    let p = Plan.new()
+    // Straight at the cathedral, the viaduct, a tower, the hill and the market's clock, without steering.
+    let at = [HILL, v3(river(VIADUCT_Z) + 9.0, 14.0, VIADUCT_Z), p.gaps[GAP_TOWER].at, CRAG, MARKET]
+    for a in at {
+        for i in 0..8u64 {
+            let yaw = i.to_f32() * 0.785 + 0.1
+            let from = v3(a.x, a.y + 6.0, a.z).sub(forward(yaw).scale(45.0))
+            from.y = larger(from.y, p.land.floor(from.x, from.z) + 3.0)
+            if !p.solids.push_out(p.land, mut from, 2.0) { continue }
+            let f = Flight.new(from, yaw)
+            f.flying = true
+            let far: f32 = 0.0
+            let late = f.pos
+            for n in 0..60 * 14u64 {
+                if n == 60 * 9 { late = f.pos }
+                f.step(p.land, p.solids, pace(1), Wish {}, 1.0 / 60.0)
+                far = larger(far, f.pos.sub(from).length())
+            }
+            // It got about, and is still getting somewhere.
+            let moved = f.pos.sub(late).length()
+            if far < 25.0 || moved < 12.0 {
+                for s in p.solids.list {
+                    let c = s.clear(f.pos)
+                    if c.far < 3.0 { dbg("shape ${s.shape == .Box} ${s.shape == .Spire} ${s.shape == .House} ${s.shape == .Belfry} at ${s.at.x} ${s.at.y} ${s.at.z} low ${s.low} top ${s.top} far ${c.far} way ${c.way.x} ${c.way.y} ${c.way.z}") }
+                }
+                dbg("held up at ${f.pos.x} ${f.pos.y} ${f.pos.z} after ${far} m, blocked ${f.blocked} yaw ${yaw} v ${f.velocity.x} ${f.velocity.y} ${f.velocity.z} climb ${f.climb}")
+            }
+            assert far > 25.0 && moved > 12.0
+        }
+    }
+}
+
+test "gliding keeps its height for long, and small beats are enough to climb" {
+    let p = Plan.new()
+    let f = Flight.new(v3(0.0, 90.0, 0.0), 0.3)
+    f.flying = true
+    for _ in 0..60 * 20u64 { f.step(p.land, p.solids, pace(1), Wish { bank: 0.3 }, 1.0 / 60.0) }
+    assert f.pos.y > 82.0
+    let low = f.pos.y
+    // A small beat of the hands every second and a half.
+    for i in 0..60 * 9u64 { f.step(p.land, p.solids, pace(1), Wish { flap: if i % 90 == 0 { 0.4 } else { 0.0 }, bank: 0.3 }, 1.0 / 60.0) }
+    assert f.pos.y > low + 12.0
+}
+
+test "it sets off and stops without a jolt" {
+    let p = Plan.new()
+    for comfort in 0..3u64 {
+        let k = pace(comfort)
+        let f = Flight.new(v3(0.0, 90.0, 0.0), 0.0)
+        f.flying = true
+        let was = math.Vec3.ZERO
+        for i in 0..60 * 8u64 {
+            if i == 60 * 5 { f.flying = false }
+            f.step(p.land, p.solids, k, Wish {}, 1.0 / 60.0)
+            let jolt = f.velocity.sub(was).length() * 60.0
+            assert jolt < k.cruise * 2.2
+            was = f.velocity
+        }
+        assert f.velocity.length() == 0.0
+    }
+}
+
+test "a dive gives its speed back as height" {
+    let p = Plan.new()
+    let f = Flight.new(v3(0.0, 110.0, 40.0), 0.0)
+    f.flying = true
+    for _ in 0..60 * 3u64 { f.step(p.land, p.solids, pace(2), Wish { tuck: 1.0 }, 1.0 / 60.0) }
+    assert f.speed > pace(2).cruise * 1.5
+    let low = f.pos.y
+    let top = low
+    for _ in 0..60 * 4u64 { f.step(p.land, p.solids, pace(2), Wish {}, 1.0 / 60.0); top = larger(top, f.pos.y) }
+    dbg("dive to ${low}, back to ${top}, speed ${f.speed}")
+    assert top > low + 4.0
+}
+
+test "flying takes no memory" {
+    let p = Plan.new()
+    let f = Flight.new(p.perches[0].at, p.perches[0].yaw)
+    f.flying = true
+    let before = std.perf.heap_allocs()
+    for i in 0..600u64 { f.step(p.land, p.solids, pace(1), Wish { bank: std.f32.sin(i.to_f32() * 0.01) }, 1.0 / 72.0) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "every gap can be flown through, and every perch and bowl is in the open" {
+    let p = Plan.new()
+    assert p.gaps.len() == GAPS
+    for i in 0..p.gaps.len() {
+        let g = p.gaps[i]
+        for s in 0..40u64 {
+            let at = g.at.add(g.way.scale((s.to_f32() - 20.0) * 0.4))
+            let far = p.solids.clear(p.land, at).far
+            if far < 1.6 { dbg("gap ${i}: ${far} at step ${s}") }
+            assert far >= 1.6
+        }
+    }
+    for i in 0..p.perches.len() {
+        let far = p.solids.clear(p.land, p.perches[i].at).far
+        if far < ROOM { dbg("perch ${i}: ${far}") }
+        assert far >= ROOM
+    }
+    for b in p.bowls { assert p.solids.clear(p.land, b.at.add(v3(0.0, 1.0, 0.0))).far > 0.25 }
+}
+
+test "it is a town" {
+    let p = Plan.new()
+    dbg("${p.houses.len()} houses, ${p.solids.list.len()} solids, ${p.firs.len()} firs, ${p.lamps.len()} lamps, ${p.perches.len()} perches, ${p.bowls.len()} bowls")
+    for i in 0..p.works.len() { dbg("work ${i}: ${p.works[i].mesh.triangle_count()} triangles") }
+    for i in 0..STYLES { dbg("house ${i}: ${house_mesh(i, false).triangle_count()} and ${house_mesh(i, true).triangle_count()}") }
+    assert p.houses.len() > 700 && p.houses.len() < 1500
+}

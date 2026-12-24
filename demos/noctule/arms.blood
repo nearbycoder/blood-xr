@@ -1,0 +1,268 @@
+/// From arms, sticks, a mouse or a finger to what a bat does: a [`Wish`], and where its wings are.
+///
+/// Nothing here is tiring. Arms at one's sides glide, a beat is a hand's breadth, and tilting is a
+/// little higher on one side. Hands that are lost, or resting in a lap, glide straight on.
+namespace noctule
+
+/// Where one wing is, about the head and turned with the body: x right, y up, z back.
+@derive(Copy)
+pub struct Limb {
+    pub wrist: math.Vec3 = math.Vec3.ZERO
+    /// Which way the hand's own back edge lies, for the twist of the wing.
+    pub back: math.Vec3 = math.Vec3.Z
+    /// Metres a second, up.
+    pub beat: f32 = 0.0
+}
+
+pub struct Arms {
+    pub wish: Wish
+    pub limbs: [Limb; 2]
+    /// How far the wings are out, 0 to 1. Dives fold them.
+    pub spread: f32 = 1.0
+    /// Which way the body faces, as a turn from the rig.
+    pub body: f32 = 0.0
+    /// Pressed in this frame.
+    pub call: bool = false
+    pub perch: bool = false
+    pub pause: bool = false
+    /// Wing beats so far.
+    pub beats: u32 = 0
+    /// The last beat came from the arms and not from a button.
+    pub by_arm: bool = false
+    /// Someone sits, and reaches less far.
+    pub sitting: bool = false
+    /// Flies by thumb even when the arms move.
+    pub thumbs: bool = false
+    /// Which way hands are held at rest, one higher than the other, slowly learnt.
+    priv level: f32 = 0.0
+    priv reach: f32 = 0.62
+    priv was: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    priv known: [bool; 2] = [false; 2]
+    priv stroke: f32 = 0.0
+    priv given: u32 = 0
+    /// Seconds for which a stick is in charge.
+    priv stick: f32 = 0.0
+    /// Seconds until a held button beats again.
+    priv again: f32 = 0.0
+    priv keys: u32 = 0
+    priv buttons: [u32; 2] = [0; 2]
+    /// Where a finger came down, and for how long it has been there.
+    priv press: math.Vec2 = math.Vec2.ZERO
+    priv pressed: f32 = 0.0
+    priv holding: bool = false
+    /// Seconds for which both hands have pinched.
+    priv both: f32 = 0.0
+    /// Wings beating by themselves on a page and by thumb: 1 at the top of a beat.
+    priv phase: f32 = 0.0
+    priv steer: math.Vec2 = math.Vec2.ZERO
+}
+
+pub fn Arms.new() -> Arms { Arms { wish: Wish {}, limbs: [Limb { wrist: v3(-0.6, -0.25, -0.2) }, Limb { wrist: v3(0.6, -0.25, -0.2) }] } }
+
+/// For `time` seconds, a button that is still held beats no wings.
+pub fn Arms.rest(mut a: Arms, time: f32) { a.again = time }
+
+/// Seconds between beats while a button is held.
+const REPEAT: f32 = 0.62
+
+/// A share past a dead zone, gentler near it.
+fn curve(x: f32, dead: f32, full: f32) -> f32 {
+    let far = unit((x.abs() - dead) / (full - dead))
+    let y = far * (0.45 + 0.55 * far)
+    if x < 0.0 { -y } else { y }
+}
+
+pub fn Arms.update(mut a: Arms, t: bxr.input.Tracker, f: bxr.input.Frame, dt: f32) {
+    let w = Wish {}
+    a.call = false
+    a.perch = false
+    a.pause = false
+    a.by_arm = false
+    if f.mode == bxr.abi.MODE_FLAT { a.page(t, f, mut w, dt) } else { a.wings(t, f, mut w, dt) }
+    if w.flap > 0.0 { a.beats += 1 }
+    w.bank = std.f32.clamp(w.bank, -1.0, 1.0)
+    w.climb = std.f32.clamp(w.climb, -1.0, 1.0)
+    a.wish = w
+}
+
+/// A turn about up, and back.
+fn turned(p: math.Vec3, yaw: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(yaw)
+    v3(p.x * c + p.z * s, p.y, p.z * c - p.x * s)
+}
+
+priv fn Arms.wings(mut a: Arms, t: bxr.input.Tracker, f: bxr.input.Frame, mut w: Wish, dt: f32) {
+    let seen = [t.hands[0].live && t.hands[0].tracked, t.hands[1].live && t.hands[1].tracked]
+    // In the rig's space, about the head.
+    let at = [math.Vec3.ZERO; 2]
+    let speed: [f32; 2] = [0.0; 2]
+    for i in 0..2u64 {
+        if !seen[i] { a.known[i] = false; continue }
+        at[i] = turned(t.hands[i].grip.pos.sub(f.head.pos), -f.rig.yaw)
+        if a.known[i] && dt > 0.0 { speed[i] = std.f32.clamp((at[i].y - a.was[i].y) / dt, -6.0, 6.0) }
+        a.was[i] = at[i]
+        a.known[i] = true
+    }
+    let two = seen[0] && seen[1]
+    let across = at[1].sub(at[0])
+    let span = std.f32.hypot(across.x, across.z)
+
+    // The body faces where the arms and the head do, and turns after them slowly: a glance isn't a turn.
+    let look = wrap(bxr.input.heading(f.head) - f.rig.yaw)
+    let face = look
+    if two && span > 0.5 {
+        let square = std.f32.atan2(-across.z, across.x)
+        if wrap(square - look).abs() < 1.6 { face = look + wrap(square - look) * 0.6 }
+    }
+    let off = wrap(face - a.body)
+    a.body = wrap(a.body + off * (1.0 - std.f32.exp(-(0.5 + 1.1 * std.f32.smoothstep(0.2, 0.8, off.abs())) * dt)))
+
+    // Sticks: left and right turns, forward climbs, back sinks. The right one also sets the pace.
+    let l = t.hands[0].stick
+    let r = t.hands[1].stick
+    let bank = if l.x.abs() > r.x.abs() { l.x } else { r.x }
+    if bank.abs() > 0.1 || l.y.abs() > 0.1 || r.y.abs() > 0.1 { a.stick = 1.6 } else { a.stick = larger(a.stick - dt, 0.0) }
+    let by_thumb = a.thumbs || a.stick > 0.0
+    if by_thumb {
+        w.bank = curve(bank, 0.08, 0.80)
+        w.climb = curve(-l.y, 0.10, 0.80)
+        w.pace = curve(-r.y, 0.10, 0.80)
+    }
+
+    let tuck: f32 = 0.0
+    if two && !a.thumbs {
+        // Arms differ, and seated ones reach less far: the longest seen lately is a full spread.
+        let half = span * 0.5
+        a.reach = std.f32.clamp(if half > a.reach { mix(a.reach, half, 1.0 - std.f32.exp(-2.0 * dt)) } else { a.reach - 0.004 * dt }, 0.42, 0.85)
+        let wide = half / a.reach
+        // Hands together at the chest fold the wings. In a lap or at one's sides they rest.
+        let high = std.f32.smoothstep(-0.60, -0.50, (at[0].y + at[1].y) * 0.5)
+        let near = 1.0 - std.f32.smoothstep(0.13, 0.24, at[1].sub(at[0]).length() * 0.5)
+        tuck = near * high
+        if !by_thumb {
+            let tilt = std.f32.atan2(at[0].y - at[1].y, larger(span, 0.55)) - a.level
+            let full: f32 = if a.sitting { 0.42 } else { 0.56 }
+            // Hands low and close are resting, and don't steer.
+            let meant = larger(std.f32.smoothstep(0.35, 0.65, wide), high)
+            w.bank = curve(tilt, 0.075, full) * (1.0 - tuck) * meant
+            // Hands raised well above the shoulders catch the air and slow it.
+            let raised = std.f32.smoothstep(0.02, 0.28, larger(at[0].y, at[1].y) * 0.35 + (at[0].y + at[1].y) * 0.325)
+            w.pace = -raised * 0.8
+        }
+        // A beat: both hands going down, counted by the way they go.
+        let down = -(speed[0] + speed[1]) * 0.5
+        if down > 0.28 { a.stroke += down * dt } else if down < 0.0 { a.stroke = 0.0; a.given = 0 }
+        let gain: f32 = if a.sitting { 1.35 } else { 1.0 }
+        if a.given == 0 && a.stroke > 0.075 && tuck < 0.6 {
+            a.given = 1
+            a.by_arm = true
+            w.flap = smaller(0.45 + down * 0.45, 1.4) * gain
+            a.stick = 0.0
+        } else if a.given == 1 && a.stroke > 0.26 {
+            a.given = 2
+            a.by_arm = true
+            w.flap = 0.35 * gain
+        }
+    } else { a.stroke = 0.0; a.given = 0 }
+    w.tuck = tuck
+
+    // Buttons do all of it too.
+    a.again = larger(a.again - dt, 0.0)
+    let pulled = false
+    let squeezed = false
+    for i in 0..2u64 {
+        let h = t.hands[i]
+        let bare = h.source == .Hand
+        if !bare && h.select.held && a.again == 0.0 { pulled = true }
+        if h.grab.down || (bare && h.select.down) { squeezed = true }
+        let now = f.hands[i].buttons
+        let new = now & (a.buttons[i] ^ 0xffff_ffff)
+        a.buttons[i] = now
+        if f.hands[i].kind != bxr.abi.HAND_CONTROLLER { continue }
+        if i == 1 && (new & bxr.abi.BTN_PRIMARY) != 0 { a.perch = true }
+        if i == 0 && (new & bxr.abi.BTN_PRIMARY) != 0 { a.pause = true }
+    }
+    if pulled { w.flap = larger(w.flap, 1.0); a.again = REPEAT }
+    a.call = squeezed
+    if t.hands[1].menu.down || (t.hands[0].source == .Hand && t.hands[0].menu.down) { a.pause = true }
+    // Both hands pinched for a moment is the perch, for those without buttons.
+    let pinched = t.hands[0].source == .Hand && t.hands[1].source == .Hand && t.hands[0].select.held && t.hands[1].select.held
+    let was = a.both
+    a.both = if pinched { a.both + dt } else { 0.0 }
+    if was < 0.7 && a.both >= 0.7 { a.perch = true }
+
+    a.spread = ease_to(a.spread, 1.0 - tuck, 12.0, dt)
+    // The wings are where the hands are. A lost one stays where a glide would have it.
+    a.phase = ease_to(a.phase, if w.flap > 0.0 { 1.0 } else { 0.0 }, if w.flap > 0.0 { 60.0 } else { 3.4 }, dt)
+    for i in 0..2u64 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let rest = a.limbs[i]
+        if seen[i] {
+            let p = turned(at[i], -a.body)
+            let back = turned(t.hands[i].grip.rot.mul_vec3(math.Vec3.Z), -f.rig.yaw - a.body)
+            rest = Limb { wrist: p, back, beat: ease_to(rest.beat, speed[i], 14.0, dt) }
+        } else {
+            rest.wrist = rest.wrist.lerp(v3(side * 0.62, -0.28, -0.22), 1.0 - std.f32.exp(-3.0 * dt))
+            rest.back = rest.back.lerp(math.Vec3.Z, 1.0 - std.f32.exp(-3.0 * dt))
+            rest.beat = ease_to(rest.beat, 0.0, 4.0, dt)
+        }
+        a.limbs[i] = rest
+    }
+}
+
+/// A page: the cursor steers, or a finger that is dragged. The wings beat by themselves.
+priv fn Arms.page(mut a: Arms, t: bxr.input.Tracker, f: bxr.input.Frame, mut w: Wish, dt: f32) {
+    let d = f.desktop
+    let new = d.keys & (a.keys ^ 0xffff_ffff)
+    a.keys = d.keys
+    let held = t.hands[1].select.held
+    let touch = f.device == bxr.abi.DEVICE_PHONE
+    let goal = math.Vec2.ZERO
+    a.again = larger(a.again - dt, 0.0)
+    let beat = false
+    if touch {
+        if held && !a.holding { a.press = d.cursor; a.pressed = 0.0 }
+        if held {
+            a.pressed += dt
+            goal = d.cursor.sub(a.press).scale(2.4)
+            goal.y *= 0.8
+        } else if a.holding && a.pressed < 0.24 && d.cursor.sub(a.press).length() < 0.09 { beat = true }
+    } else {
+        goal = math.Vec2.new(curve(d.cursor.x, 0.07, 0.85), curve(d.cursor.y + 0.04, 0.14, 0.85))
+        if held && a.again == 0.0 { beat = true }
+    }
+    a.holding = held
+    if d.move_x != 0.0 { goal.x = d.move_x }
+    if d.move_z != 0.0 { goal.y = -d.move_z }
+    if (d.keys & bxr.abi.KEY_SPACE) != 0 && a.again == 0.0 { beat = true }
+    a.steer = a.steer.add(goal.sub(a.steer).scale(1.0 - std.f32.exp(-7.0 * dt)))
+    w.bank = a.steer.x
+    w.climb = a.steer.y
+    let tuck: f32 = if (d.keys & bxr.abi.KEY_SHIFT) != 0 { 1.0 } else { larger(-a.steer.y - 0.55, 0.0) * 1.6 }
+    w.tuck = if (d.keys & bxr.abi.KEY_SHIFT) != 0 { 1.0 } else { 0.0 }
+    if beat { w.flap = 1.0; a.again = REPEAT }
+    a.call = (new & bxr.abi.KEY_E) != 0 || t.hands[1].grab.down && !t.hands[1].select.down
+    a.perch = (new & bxr.abi.KEY_P) != 0
+    a.pause = (new & (bxr.abi.KEY_ESCAPE | bxr.abi.KEY_Q)) != 0
+    a.body = wrap(bxr.input.heading(f.head) - f.rig.yaw)
+
+    a.spread = ease_to(a.spread, 1.0 - 0.85 * smaller(tuck, 1.0), 7.0, dt)
+    // One beat: a quick stroke down and a slower one back up. Climbing beats along.
+    if beat { a.phase = 1.0 }
+    if a.steer.y > 0.25 && a.phase <= 0.0 { a.phase = 1.0 }
+    let was = a.phase
+    a.phase = larger(a.phase - dt / REPEAT, 0.0)
+    let p = 1.0 - a.phase
+    let swing = if a.phase <= 0.0 { 0.0 } else if p < 0.42 { -std.f32.sin(p / 0.42 * std.f32.HALF_PI) } else { -std.f32.cos((p - 0.42) / 0.58 * std.f32.PI) * 0.5 - 0.5 }
+    let lift = 0.16 * std.f32.sin(f.time * 0.9) * 0.15 + swing * 0.34 + (if p < 0.12 && a.phase > 0.0 { 0.05 } else { 0.0 })
+    for i in 0..2u64 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let y = -0.30 + lift - side * a.steer.x * 0.20 + 0.10 * (1.0 - a.spread)
+        let to = v3(side * mix(0.24, 0.58, a.spread), y, -0.62 + 0.12 * swing.abs())
+        let old = a.limbs[i]
+        let beat_now: f32 = if dt > 0.0 { std.f32.clamp((to.y - old.wrist.y) / dt, -4.0, 4.0) } else { 0.0 }
+        // The skin leans toward whoever looks along it, or a page would show no more than its edge.
+        a.limbs[i] = Limb { wrist: to, back: v3(0.0, -0.75, 1.0), beat: ease_to(old.beat, beat_now, 14.0, dt) }
+    }
+    let _ = was
+}

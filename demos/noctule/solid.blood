@@ -1,0 +1,194 @@
+/// What stops a bat: a few plain shapes for every building, found through a grid. Each says how far away it
+/// is and which way leads out, so that flying into one turns into sliding along it.
+namespace noctule
+
+@derive(Copy, Eq)
+pub enum Shape {
+    /// Walls up to `wall`, then a roof up to `top` with its ridge along the solid's own X.
+    House
+    /// From `low` to `top`, flat.
+    Box
+    /// A box with an arch through its Z, and with `pitch` a row of them along X.
+    Arch
+    /// A box with an arch through both ways, as a belfry has.
+    Belfry
+    /// From its base to a point.
+    Spire
+    Round
+}
+
+@derive(Copy)
+pub struct Solid {
+    pub shape: Shape
+    /// The middle of its base.
+    pub at: math.Vec3
+    pub turn: f32
+    /// Half its width and depth.
+    pub half: math.Vec2
+    /// Heights above the base.
+    pub low: f32 = 0.0
+    pub wall: f32 = 0.0
+    pub top: f32 = 0.0
+    /// An opening: half its width, where it starts, and where its arch begins.
+    pub open: f32 = 0.0
+    pub sill: f32 = 0.0
+    pub spring: f32 = 0.0
+    pub pitch: f32 = 0.0
+}
+
+/// Metres to a surface, below 0 inside, and the way out.
+@derive(Copy)
+pub struct Clear { pub far: f32, pub way: math.Vec3 }
+
+priv fn deeper(a: Clear, b: Clear) -> Clear { if a.far > b.far { a } else { b } }
+priv fn nearer(a: Clear, b: Clear) -> Clear { if a.far < b.far { a } else { b } }
+
+priv fn sign(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+/// Between `low` and `top`, and within `half` of the axis.
+priv fn block(p: math.Vec3, half: math.Vec2, low: f32, top: f32) -> Clear {
+    let c = Clear { far: p.x.abs() - half.x, way: v3(sign(p.x), 0.0, 0.0) }
+    c = deeper(c, Clear { far: p.z.abs() - half.y, way: v3(0.0, 0.0, sign(p.z)) })
+    c = deeper(c, Clear { far: p.y - top, way: math.Vec3.Y })
+    deeper(c, Clear { far: low - p.y, way: math.Vec3.NEG_Y })
+}
+
+/// The stone round a pointed opening that runs along Z, from inside the opening: how far off it is.
+priv fn opening(p: math.Vec3, s: Solid) -> Clear {
+    let side = sign(p.x)
+    // Two arcs, each about the foot of the other.
+    let up = p.y - s.spring
+    let c = if up > 0.0 {
+        let x = p.x.abs() + s.open
+        let r = larger(std.f32.hypot(x, up), 0.001)
+        Clear { far: 2.0 * s.open - r, way: v3(-side * x / r, -up / r, 0.0) }
+    } else {
+        Clear { far: s.open - p.x.abs(), way: v3(-side, 0.0, 0.0) }
+    }
+    if s.sill <= s.low { return c }
+    nearer(c, Clear { far: p.y - s.sill, way: math.Vec3.Y })
+}
+
+/// How far `p` is from it, `p` in the solid's own space.
+priv fn Solid.local(s: Solid, p: math.Vec3) -> Clear {
+    match s.shape {
+        .House => {
+            let rise = s.top - s.wall
+            let slope = 1.0 / std.f32.hypot(rise, s.half.y)
+            let roof = Clear { far: ((p.y - s.wall) * s.half.y - (s.half.y - p.z.abs()) * rise) * slope, way: v3(0.0, s.half.y * slope, sign(p.z) * rise * slope) }
+            deeper(block(p, s.half, s.low, s.top), roof)
+        }
+        .Box => block(p, s.half, s.low, s.top)
+        .Arch => {
+            let q = p
+            if s.pitch > 0.0 {
+                let most = std.f32.floor(s.half.x / s.pitch - 0.5)
+                q.x = p.x - s.pitch * std.f32.clamp(std.f32.round(p.x / s.pitch), -most, most)
+            }
+            let o = opening(q, s)
+            deeper(block(p, s.half, s.low, s.top), o)
+        }
+        .Belfry => {
+            let a = opening(p, s)
+            let b = opening(v3(p.z, p.y, -p.x), s)
+            // In the cross where both ways meet, only the ceiling counts.
+            let c = deeper(block(p, s.half, s.low, s.top), a)
+            deeper(c, Clear { far: b.far, way: v3(-b.way.z, b.way.y, b.way.x) })
+        }
+        .Spire => {
+            let tall = s.top - s.low
+            let slope = 1.0 / std.f32.hypot(tall, s.half.x)
+            let lean = tall * slope
+            let left = s.half.x * (s.top - p.y) / tall
+            let c = Clear { far: (p.x.abs() - left) * lean, way: v3(sign(p.x) * lean, s.half.x * slope, 0.0) }
+            c = deeper(c, Clear { far: (p.z.abs() - left) * lean, way: v3(0.0, s.half.x * slope, sign(p.z) * lean) })
+            deeper(c, Clear { far: s.low - p.y, way: math.Vec3.NEG_Y })
+        }
+        .Round => {
+            let r = larger(std.f32.hypot(p.x, p.z), 0.001)
+            let c = Clear { far: r - s.half.x, way: v3(p.x / r, 0.0, p.z / r) }
+            c = deeper(c, Clear { far: p.y - s.top, way: math.Vec3.Y })
+            deeper(c, Clear { far: s.low - p.y, way: math.Vec3.NEG_Y })
+        }
+    }
+}
+
+pub fn Solid.clear(s: Solid, p: math.Vec3) -> Clear {
+    let (sn, cs) = std.f32.sin_cos(s.turn)
+    let d = p.sub(s.at)
+    // Into the solid's own space, and the way out back again.
+    let c = s.local(v3(d.x * cs - d.z * sn, d.y, d.x * sn + d.z * cs))
+    Clear { far: c.far, way: v3(c.way.x * cs + c.way.z * sn, c.way.y, c.way.z * cs - c.way.x * sn) }
+}
+
+/// Metres across a cell of the grid.
+const CELL: f32 = 14.0
+const CELLS: u64 = 56
+/// A solid is known this far away. Beyond it, only that nothing is near.
+pub const SIGHT: f32 = 6.0
+
+/// Everything solid, by where it is.
+pub struct Solids {
+    pub list: Vec<Solid>
+    /// Where the solids of a cell begin in `within`, with one more at the end.
+    priv starts: Vec<u32>
+    priv within: Vec<u32>
+}
+
+priv fn cell_of(x: f32) -> u64 { std.f32.clamp(x / CELL + CELLS.to_f32() * 0.5, 0.0, CELLS.to_f32() - 1.0).to_u64() }
+
+pub fn Solids.new(move list: Vec<Solid>) -> Solids {
+    let counts: Vec<u32> = Vec.filled(CELLS * CELLS + 1, 0)
+    for s in list { over(s, { c => counts[c + 1] = counts[c + 1] + 1 }) }
+    for c in 0..CELLS * CELLS { counts[c + 1] = counts[c + 1] + counts[c] }
+    let next: Vec<u32> = counts.clone()
+    let within: Vec<u32> = Vec.filled(counts[CELLS * CELLS].to_u64(), 0)
+    for i in 0..list.len() {
+        over(list[i], { c =>
+            within[next[c].to_u64()] = i.to_u32()
+            next[c] = next[c] + 1
+        })
+    }
+    Solids { list, starts: counts, within }
+}
+
+/// Calls `f` for every cell a solid can be felt from.
+priv fn over(s: Solid, f: |u64| -> ()) {
+    let (sn, cs) = std.f32.sin_cos(s.turn)
+    let x = s.half.x * cs.abs() + s.half.y * sn.abs() + SIGHT
+    let z = s.half.x * sn.abs() + s.half.y * cs.abs() + SIGHT
+    let (x0, x1) = (cell_of(s.at.x - x), cell_of(s.at.x + x))
+    let (z0, z1) = (cell_of(s.at.z - z), cell_of(s.at.z + z))
+    for j in z0..=z1 { for i in x0..=x1 { f(j * CELLS + i) } }
+}
+
+/// The nearest thing to `p`, ground and water among them.
+pub fn Solids.clear(s: Solids, l: Land, p: math.Vec3) -> Clear {
+    let n = l.normal(p.x, p.z)
+    let best = Clear { far: (p.y - l.floor(p.x, p.z)) * n.y, way: n }
+    let c = cell_of(p.z) * CELLS + cell_of(p.x)
+    for k in s.starts[c].to_u64()..s.starts[c + 1].to_u64() { best = nearer(best, s.list[s.within[k].to_u64()].clear(p)) }
+    best
+}
+
+/// How far down the first thing under `p` is, looking no more than `most` metres.
+pub fn Solids.below(s: Solids, l: Land, p: math.Vec3, most: f32) -> f32 {
+    let at: f32 = 0.0
+    for _ in 0..24u64 {
+        let c = s.clear(l, v3(p.x, p.y - at, p.z))
+        if c.far < 0.05 { return at }
+        at += larger(c.far, 0.1)
+        if at >= most { return most }
+    }
+    at
+}
+
+/// Moves `p` until it is `room` metres from everything. False if there is no such place close by.
+pub fn Solids.push_out(s: Solids, l: Land, mut p: math.Vec3, room: f32) -> bool {
+    for _ in 0..8u64 {
+        let c = s.clear(l, p)
+        if c.far >= room - 0.001 { return true }
+        p = p.add(c.way.scale(room - c.far + 0.0005))
+    }
+    s.clear(l, p).far >= room * 0.5
+}

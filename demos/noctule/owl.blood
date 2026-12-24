@@ -1,0 +1,205 @@
+/// The owl. It is faster than you in a stoop and turns worse, it needs more room than you do, and it can't
+/// bear being shouted at.
+namespace noctule
+
+@derive(Copy, Eq)
+pub enum Mood {
+    /// Not here.
+    Away
+    /// High above, choosing.
+    Circling
+    /// It has called, and folds its wings.
+    Stooping
+    /// Close behind.
+    Chasing
+    /// It struck, or lost you, and climbs again.
+    Leaving
+    Dazzled
+}
+
+/// What the owl did in a step.
+@derive(Copy, Eq)
+pub enum Deed { Nothing, Hoots, Screeches, Strikes, GivesUp }
+
+pub const LIVES: u32 = 3
+/// Outlasting it this long is winning.
+pub const DAWN: f32 = 120.0
+const TALONS: f32 = 1.7
+/// The room it needs, in metres: more than any arch, belfry or bridge has.
+const SPAN: f32 = 3.4
+
+pub struct Owl {
+    pub at: math.Vec3 = math.Vec3 { x: 0.0, y: -80.0, z: 0.0 }
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub mood: Mood = Mood.Away
+    /// Seconds in this mood.
+    pub since: f32 = 0.0
+    pub strikes: u32 = 0
+    /// Times it was shaken off.
+    pub shaken: u32 = 0
+    /// Seconds it has been held up.
+    held: f32 = 0.0
+    turns: u32 = 0
+}
+
+fn Owl.to(mut o: Owl, m: Mood) { o.mood = m; o.since = 0.0; o.held = 0.0 }
+
+/// Begins, high up and behind whoever flies along `way`.
+pub fn Owl.wake(mut o: Owl, prey: math.Vec3, way: math.Vec3) {
+    o = Owl {}
+    o.at = prey.sub(way.scale(60.0)).add(v3(18.0, 34.0, 0.0))
+    o.vel = way.scale(8.0)
+    o.to(.Circling)
+}
+
+/// A call dazzles it if it is close enough.
+pub fn Owl.dazzle(mut o: Owl, from: math.Vec3) -> bool {
+    if o.mood != .Chasing && o.mood != .Stooping || o.at.sub(from).length() > 30.0 { return false }
+    o.shaken += 1
+    o.to(.Dazzled)
+    true
+}
+
+/// `cruise` is how fast its prey usually flies, so that it is as hard to shake in every setting.
+pub fn Owl.step(mut o: Owl, plan: Plan, prey: math.Vec3, prey_vel: math.Vec3, cruise: f32, hard: f32, dt: f32) -> Deed {
+    if o.mood == .Away || dt <= 0.0 { return .Nothing }
+    o.since += dt
+    let deed: Deed = .Nothing
+    let d = prey.sub(o.at)
+    let far = d.length()
+    let (speed, agile, goal) = match o.mood {
+        .Circling => {
+            // A wide ring above, which carries it over the prey again and again.
+            let a = o.since * 0.55 + o.turns.to_f32()
+            (cruise * 1.35, 1.6f32, prey.add(v3(std.f32.sin(a) * 26.0, 24.0, std.f32.cos(a) * 26.0)).add(prey_vel.scale(1.2)))
+        }
+        .Stooping => (cruise * (1.75 + 0.2 * hard), 1.5f32, prey.add(prey_vel.scale(smaller(far / 34.0, 1.2))))
+        .Chasing => (cruise * (1.12 + 0.12 * hard), 0.95f32 + 0.25 * hard, prey.add(prey_vel.scale(0.25)))
+        .Leaving => (cruise * 1.2, 1.4f32, v3(o.at.x + o.vel.x * 2.0, prey.y + 34.0, o.at.z + o.vel.z * 2.0))
+        _ => (cruise * 0.55, 0.6f32, o.at.add(o.vel).add(v3(0.0, 6.0, 0.0)))
+    }
+    let want = goal.sub(o.at).normalize_or_zero().scale(speed)
+    // It turns by `agile` radians a second at most.
+    let now = o.vel.normalize_or_zero()
+    let to = want.normalize_or_zero()
+    let angle = std.f32.acos(std.f32.clamp(now.dot(to), -1.0, 1.0))
+    let part = if angle > 0.001 { smaller(agile * dt / angle, 1.0) } else { 1.0 }
+    o.vel = now.lerp(to, part).normalize_or_zero().scale(ease_to(o.vel.length(), speed, 1.5, dt))
+    let c = plan.solids.clear(plan.land, o.at)
+    if c.far < SPAN + 2.0 { o.vel = o.vel.add(c.way.scale((SPAN + 2.0 - c.far) * 9.0 * dt)) }
+    let from = o.at
+    o.at = o.at.add(o.vel.scale(dt))
+    let _ = plan.solids.push_out(plan.land, mut o.at, SPAN)
+    if o.at.sub(from).length() < speed * dt * 0.45 { o.held += dt } else { o.held = larger(o.held - dt, 0.0) }
+
+    match o.mood {
+        .Circling => {
+            if o.since > 5.5 - 2.5 * hard && far < 75.0 { o.to(.Stooping); deed = .Screeches } else if std.f32.fract(o.since * 0.31) < 0.31 * dt { deed = .Hoots }
+        }
+        .Stooping => {
+            if far < TALONS + 0.6 { deed = .Strikes } else if o.since > 4.5 || far < 9.0 || o.vel.dot(d) < 0.0 { o.to(.Chasing) }
+        }
+        .Chasing => {
+            if far < TALONS { deed = .Strikes } else if o.held > 0.9 || o.since > 9.0 || far > 60.0 {
+                o.shaken += 1
+                o.to(.Leaving)
+                deed = .GivesUp
+            }
+        }
+        .Leaving => { if o.since > 4.0 - 1.5 * hard { o.turns += 1; o.to(.Circling) } }
+        .Dazzled => { if o.since > 2.4 { o.to(.Leaving) } }
+        .Away => {}
+    }
+    if deed == .Strikes {
+        o.strikes += 1
+        o.to(.Leaving)
+    }
+    deed
+}
+
+// ── How it looks ───────────────────────────────────────────────────────────────────────────────
+
+pub struct OwlShape { body: bxr.Entity, wings: [bxr.Entity; 2], eyes: bxr.Entity, phase: f32 }
+
+pub fn OwlShape.new(mut w: bxr.World) -> OwlShape {
+    let feather = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_TWO_SIDED, color: v3(0.150, 0.135, 0.120), emissive: math.Vec3.ONE, params: math.Vec4.new(1.8, 2.0, 0.0, 0.0) })
+    let amber = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: v3(6.0, 2.6, 0.2), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
+    let zero = v3(0.0, -80.0, 0.0)
+    let s = OwlShape {
+        body: w.spawn(w.mesh(owl_body()), feather, zero)
+        wings: [w.spawn(w.mesh(owl_wing(-1.0)), feather, zero), w.spawn(w.mesh(owl_wing(1.0)), feather, zero)]
+        eyes: w.spawn(w.mesh(owl_eyes()), amber, zero), phase: 0.0
+    }
+    for e in [s.body, s.wings[0], s.wings[1], s.eyes] {
+        w.set_pickable(e, false)
+        w.set_shown(e, false)
+    }
+    w.set_name(s.body, "owl")
+    s
+}
+
+/// It flies along -Z.
+priv fn owl_body() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([
+        math.Vec2.new(0.0, -0.95), math.Vec2.new(0.16, -0.88), math.Vec2.new(0.34, -0.55), math.Vec2.new(0.42, -0.15), math.Vec2.new(0.40, 0.18)
+        math.Vec2.new(0.33, 0.36), math.Vec2.new(0.37, 0.52), math.Vec2.new(0.38, 0.66), math.Vec2.new(0.30, 0.80), math.Vec2.new(0.0, 0.90)
+    ], 16)
+    for side in [-1.0f32, 1.0] {
+        // Ear tufts, and a tail in two fans.
+        m.append(bxr.geo.tube([v3(side * 0.20, 0.70, -0.15), v3(side * 0.30, 0.84, -0.30), v3(side * 0.34, 0.90, -0.46)], 0.05, 5))
+        m.append(bxr.geo.tube([v3(side * 0.12, -0.80, 0.05), v3(side * 0.20, -1.15, 0.08), v3(side * 0.26, -1.55, 0.10)], 0.13, 5))
+        m.append(bxr.geo.tube([v3(side * 0.18, -0.55, 0.30), v3(side * 0.20, -0.70, 0.52), v3(side * 0.20, -0.62, 0.70)], 0.05, 5))
+    }
+    m.transformed(math.Transform.from_rotation_translation(math.Quat.from_rotation_x(-std.f32.HALF_PI), math.Vec3.ZERO))
+}
+
+/// Long feathers in a fan, on the side that `side` says.
+priv fn owl_wing(side: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..13u64 {
+        let t = i.to_f32() / 12.0
+        let root = v3(side * (0.28 + 1.30 * t), 0.05 * std.f32.sin(t * 3.1), -0.28 - 0.24 * std.f32.sin(t * 2.6) + 0.30 * t * t)
+        let long = 0.85 + 0.30 * std.f32.sin(t * 3.0)
+        let lean = t * t * 1.35
+        let tip = root.add(v3(side * std.f32.sin(lean) * long, -0.05 * t, std.f32.cos(lean) * long))
+        let across = v3(std.f32.cos(lean), 0.0, -side * std.f32.sin(lean)).scale(0.11 + 0.02 * t)
+        let lift = v3(0.0, 0.012 * i.to_f32(), 0.0)
+        let mid = root.lerp(tip, 0.62)
+        let first = m.vertex_count().to_u32()
+        let n = math.Vec3.Y
+        for p in [root.sub(across.scale(0.7)), root.add(across.scale(0.7)), mid.add(across), tip, mid.sub(across)] { let _ = m.vertex(p.add(lift), n, 0.5, 0.5) }
+        m.triangle(first, first + 1, first + 2)
+        m.triangle(first, first + 2, first + 4)
+        m.triangle(first + 4, first + 2, first + 3)
+    }
+    m.append(bxr.geo.tube([v3(side * 0.22, 0.05, -0.20), v3(side * 0.9, 0.12, -0.50), v3(side * 1.62, 0.06, -0.20)], 0.085, 6))
+    m
+}
+
+priv fn owl_eyes() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in [-1.0f32, 1.0] { m.append(bxr.geo.sphere(0.085, 10, 6), math.Transform.from_translation(v3(side * 0.17, 0.12, -0.80))) }
+    m
+}
+
+pub fn OwlShape.step(mut s: OwlShape, mut w: bxr.World, o: Owl, dt: f32) {
+    let here = o.mood != .Away
+    for e in [s.body, s.wings[0], s.wings[1], s.eyes] { if w.shown(e) != here { w.set_shown(e, here) } }
+    if !here { return }
+    let q = bxr.anim.look_rotation(if o.vel.length() > 0.1 { o.vel } else { math.Vec3.NEG_Z }, math.Vec3.Y)
+    let size = math.Vec3.splat(1.25)
+    w.set_pos(s.body, o.at)
+    w.set_rot(s.body, q)
+    w.set_scale(s.body, size)
+    w.set_pos(s.eyes, o.at)
+    w.set_rot(s.eyes, q)
+    w.set_scale(s.eyes, size)
+    s.phase += dt * match o.mood { .Stooping => 1.0, .Dazzled => 15.0, .Chasing => 8.0, _ => 5.0 }
+    let beat = match o.mood { .Stooping => 0.55f32, .Dazzled => 0.75 * std.f32.sin(s.phase), _ => 0.12 + 0.5 * std.f32.sin(s.phase) }
+    for i in 0..2u64 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        w.set_pos(s.wings[i], o.at)
+        w.set_rot(s.wings[i], q.mul(math.Quat.from_rotation_z(side * beat)))
+        w.set_scale(s.wings[i], if o.mood == .Stooping { v3(0.72, 1.2, 1.35) } else { size })
+    }
+}

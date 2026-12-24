@@ -1,0 +1,236 @@
+/// How a bat flies. It always moves forward, holds its height with its wings spread, and never has to be
+/// saved: walls turn into sliding, the ground into a cushion, and the edge of the world into a wind that
+/// brings it round.
+namespace noctule
+
+/// What the arms, sticks, mouse or fingers ask for. Everything is 0 for a steady glide.
+@derive(Copy)
+pub struct Wish {
+    /// -1 is a full turn to the left, 1 to the right.
+    pub bank: f32 = 0.0
+    /// How strong a wing beat is, in the frame it happens. 1 is a good one.
+    pub flap: f32 = 0.0
+    /// Wings folded for a dive, 0 to 1.
+    pub tuck: f32 = 0.0
+    /// Climbing or sinking on purpose, -1 to 1, for those who don't fly with their arms.
+    pub climb: f32 = 0.0
+    /// Slower or faster than usual, -1 to 1.
+    pub pace: f32 = 0.0
+}
+
+/// How lively flying is. The three of [`pace`] go from calm to free.
+@derive(Copy)
+pub struct Pace {
+    /// Metres a second: gliding, and in a full dive.
+    pub cruise: f32
+    pub dive: f32
+    /// Falling: with wings spread, and folded. And rising, with wings beating.
+    pub sink: f32
+    pub plunge: f32
+    pub climb: f32
+    /// Radians a second in a full turn, and how many seconds it takes to get there.
+    pub turn: f32
+    pub lag: f32
+    /// The most the speed ever changes, in metres a second each second.
+    pub push: f32
+    /// How much the edges of sight close in when it does.
+    pub shade: f32
+}
+
+pub fn pace(comfort: u64) -> Pace {
+    match comfort {
+        0 => Pace { cruise: 7.0, dive: 12.0, sink: 0.22, plunge: 5.0, climb: 3.6, turn: 0.42, lag: 0.45, push: 3.0, shade: 1.0 }
+        1 => Pace { cruise: 10.0, dive: 19.0, sink: 0.3, plunge: 9.0, climb: 5.2, turn: 0.75, lag: 0.3, push: 6.5, shade: 0.75 }
+        _ => Pace { cruise: 13.0, dive: 27.0, sink: 0.42, plunge: 15.0, climb: 7.0, turn: 1.25, lag: 0.18, push: 12.0, shade: 0.35 }
+    }
+}
+
+/// How much room a bat needs about its head, in metres.
+pub const ROOM: f32 = 0.85
+/// And the least it ever has.
+pub const TOUCH: f32 = 0.45
+/// From how near a wall begins to push it away.
+const FEEL: f32 = 1.7
+/// Seconds in which it comes to rest, or sets off.
+const EASE: f32 = 1.2
+
+pub struct Flight {
+    pub pos: math.Vec3
+    /// Which way it flies: 0 is north, and it grows to the left, as a rig's does.
+    pub heading: f32
+    pub speed: f32
+    pub climb: f32
+    /// Radians a second, to the right.
+    pub turning: f32
+    /// 0 at rest, 1 flying.
+    pub hold: f32 = 0.0
+    pub flying: bool = false
+    /// What is left of the last wing beats, in metres a second upward.
+    pub lift: f32 = 0.0
+    /// Sideways speed that walls give.
+    pub slip: math.Vec3 = math.Vec3.ZERO
+    /// How it moved in the last step, in metres a second.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// How hard the last moments were on somebody's stomach, 0 to 1.
+    pub strain: f32 = 0.0
+    /// Seconds for which something was in the way.
+    pub blocked: f32 = 0.0
+    /// How near the nearest thing is, up to [`SIGHT`].
+    pub near: f32 = 6.0
+    /// Metres to the ground or roof below, as last looked at.
+    pub below: f32 = 20.0
+    /// The wind at the edge of the world, 0 to 1.
+    pub gale: f32 = 0.0
+}
+
+pub fn forward(yaw: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(yaw)
+    v3(-s, 0.0, -c)
+}
+
+/// An angle between -PI and PI.
+pub fn wrap(a: f32) -> f32 { a - std.f32.TAU * std.f32.round(a / std.f32.TAU) }
+
+/// `now` moved toward `goal` by no more than `most`.
+priv fn toward(now: f32, goal: f32, most: f32) -> f32 { now + std.f32.clamp(goal - now, -most, most) }
+
+pub fn Flight.new(at: math.Vec3, heading: f32) -> Flight { Flight { pos: at, heading, speed: 0.0, climb: 0.0, turning: 0.0 } }
+
+/// Puts it somewhere at once, at rest.
+pub fn Flight.place(mut f: Flight, at: math.Vec3, heading: f32) {
+    f.pos = at
+    f.heading = heading
+    f.speed = 0.0
+    f.climb = 0.0
+    f.turning = 0.0
+    f.lift = 0.0
+    f.slip = math.Vec3.ZERO
+    f.velocity = math.Vec3.ZERO
+    f.strain = 0.0
+    f.hold = 0.0
+    f.flying = false
+}
+
+/// Flies for `dt` seconds. The caller moves the person by what `pos` and `heading` changed.
+pub fn Flight.step(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish, dt: f32) {
+    if dt <= 0.0 { return }
+    let left = smaller(dt, 0.1)
+    f.flap(k, w.flap)
+    // A slow frame is flown in several steps, so that nothing thin is ever jumped.
+    while left > 0.0001 {
+        let d = smaller(left, 1.0 / 50.0)
+        f.part(land, solids, k, w, d)
+        left -= d
+    }
+}
+
+priv fn Flight.flap(mut f: Flight, k: Pace, power: f32) {
+    if power <= 0.0 { return }
+    // Small beats are nearly as good as large ones, and beating faster doesn't lift faster for long.
+    f.lift = smaller(f.lift + k.climb * (0.35 + 0.4 * smaller(power, 1.5)), k.climb * 1.15)
+}
+
+priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish, dt: f32) {
+    let goal: f32 = if f.flying { 1.0 } else { 0.0 }
+    f.hold = toward(f.hold, goal, dt / EASE)
+    if f.hold <= 0.0 {
+        f.velocity = math.Vec3.ZERO
+        f.turning = 0.0
+        f.speed = 0.0
+        f.climb = 0.0
+        f.lift = 0.0
+        f.strain = ease_to(f.strain, 0.0, 3.0, dt)
+        return
+    }
+    let hold = std.f32.smoothstep(0.0, 1.0, f.hold)
+    let before = f.velocity
+    let tuck = unit(w.tuck)
+
+    // The wind that turns it round at the edge, sooner the straighter it heads out.
+    let far = std.f32.hypot(f.pos.x, f.pos.z)
+    let out = std.f32.smoothstep(EDGE - 70.0, EDGE - 15.0, far)
+    let home = wrap(std.f32.atan2(f.pos.x, f.pos.z) - f.heading)
+    f.gale = out * std.f32.smoothstep(0.35, 1.2, home.abs())
+    let bank = std.f32.clamp(w.bank, -1.0, 1.0)
+    // Turning right makes the heading smaller.
+    bank = mix(bank, if home > 0.0 { -1.0 } else { 1.0 }, f.gale)
+    f.turning = ease_to(f.turning, bank * k.turn * hold, 1.0 / k.lag, dt)
+    f.heading = wrap(f.heading - f.turning * dt)
+
+    // Up and down. Beats add lift that fades, and speed left over from a dive becomes height again.
+    f.lift *= std.f32.exp(-0.75 * dt)
+    let stick = std.f32.clamp(w.climb, -1.0, 1.0)
+    let spare = larger(f.speed - k.cruise * 1.08, 0.0) * (1.0 - tuck) * (1.0 - larger(-stick, 0.0)) * 0.8
+    let up = f.lift * (1.0 - tuck) + spare - k.sink - tuck * k.plunge
+    up += if stick > 0.0 { stick * k.climb } else { stick * k.plunge * 0.75 }
+    f.below = solids.below(land, f.pos, 14.0)
+    // The air under its wings bears more near a roof or the ground.
+    if up < 0.0 { up *= std.f32.smoothstep(ROOM + 0.25, 3.0 + f.speed * 0.22, f.below) }
+    if up > 0.0 { up *= unit((CEILING - f.pos.y) / 14.0) }
+    if f.pos.y > CEILING { up = CEILING - f.pos.y }
+
+    let dive = larger(tuck, larger(-stick, 0.0) * 0.6)
+    let wanted = mix(k.cruise, k.dive, dive) + (if w.pace > 0.0 { w.pace * (k.dive - k.cruise) * 0.45 } else { w.pace * k.cruise * 0.45 })
+    wanted = larger(wanted, k.cruise * 0.5)
+
+    // Walls ahead lean on it before it gets there.
+    let ahead = forward(f.heading)
+    let lean = math.Vec3.ZERO
+    f.near = SIGHT
+    for i in 0..3u64 {
+        let t = 0.05 + 0.32 * i.to_f32()
+        let c = solids.clear(land, f.pos.add(f.velocity.scale(t)))
+        if i == 0 { f.near = c.far }
+        if c.far < FEEL { lean = lean.add(c.way.scale(smaller((FEEL - c.far) / FEEL, 1.3) * (1.0 - 0.25 * i.to_f32()))) }
+    }
+    if f.blocked > 0.25 {
+        // Straight at a wall there is no sliding along it, so it climbs, and slips to one side.
+        up = larger(up, k.climb * 0.9 * unit((CEILING + 4.0 - f.pos.y) / 6.0))
+        if f.blocked > 1.4 {
+            let side = if std.f32.sin(f.blocked * 1.3) > 0.0 { 1.0f32 } else { -1.0 }
+            lean = lean.add(v3(-ahead.z * side, -0.35, ahead.x * side)).sub(ahead.scale(0.9))
+        }
+    }
+    up += lean.y * k.climb * 0.9
+    let push = k.push * dt
+    // Spreading the wings again pulls it out of a dive quickly.
+    f.climb = toward(f.climb, up, push * if f.climb < up && f.climb < 0.0 { 2.2 } else { 1.4 })
+    // Speed won in a dive lasts for a while.
+    f.speed = toward(f.speed, wanted, if wanted < f.speed && w.pace >= 0.0 { push * 0.33 } else { push })
+    let shove = v3(lean.x, 0.0, lean.z).scale(k.cruise * 0.7)
+    f.slip = f.slip.add(shove.sub(f.slip).scale(1.0 - std.f32.exp(-6.0 * dt)))
+
+    let v = ahead.scale(f.speed).add(f.slip)
+    v.y = f.climb
+    v = v.scale(hold)
+    // Nothing gets past the edge, whatever it does.
+    if far > EDGE - 12.0 {
+        let r = v3(f.pos.x / far, 0.0, f.pos.z / far)
+        let o = r.dot(v)
+        if o > 0.0 { v = v.sub(r.scale(o * unit((far - EDGE + 12.0) / 12.0))) }
+    }
+    let from = f.pos
+    f.pos = f.pos.add(v.scale(dt))
+    // It is led out of a wall's reach gently, and only stopped short where it would touch.
+    let free = f.pos
+    let _ = solids.push_out(land, mut free, ROOM)
+    let d = free.sub(f.pos)
+    let most = (2.0 + f.speed * 0.45) * dt
+    f.pos = if d.length() > most { f.pos.add(d.scale(most / d.length())) } else { free }
+    let fits = solids.push_out(land, mut f.pos, TOUCH)
+    // A way out through the far side of a wall is no way out: then it stays where it was.
+    let leapt = f.pos.sub(from).length() > v.length() * dt + most * 1.5
+    if (leapt || !fits) && solids.clear(land, from).far >= TOUCH * 0.9 { f.pos = from }
+    f.velocity = f.pos.sub(from).scale(1.0 / dt)
+
+    // Less than a third of the way it wanted to go: something is in the way.
+    let along = f.velocity.dot(ahead)
+    if along < f.speed * hold * 0.3 && hold > 0.5 && f.near < FEEL {
+        f.blocked += dt
+        f.speed = larger(f.speed * std.f32.exp(-2.0 * dt), k.cruise * 0.5)
+    } else { f.blocked = larger(f.blocked - 2.0 * dt, 0.0) }
+
+    let jolt = f.velocity.sub(before).length() / dt
+    let hard = unit(jolt / 14.0) * 0.55 + unit(f.turning.abs() / 1.25) * 0.75 + unit(larger(f.velocity.length() - 11.0, 0.0) / 22.0) * 0.4
+    f.strain = ease_to(f.strain, unit(hard), if hard > f.strain { 8.0 } else { 2.5 }, dt)
+}

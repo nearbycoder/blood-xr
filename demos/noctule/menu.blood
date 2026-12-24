@@ -1,0 +1,333 @@
+/// The menus: ordinary panels, pointed at and pressed while the bat hangs still.
+///
+/// A press counts when the trigger comes up over the button it went down on, and not at all from a hand
+/// that is beating, from a trigger that was already down when the screen came, or in the first moment of
+/// a screen.
+namespace noctule
+
+@derive(Copy, Eq)
+pub enum Screen { None, Main, Games, Settings, Help, Pause, Results }
+
+const SCREENS: u64 = 6
+
+/// What a button asks for.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    Fly
+    OpenGames
+    OpenSettings
+    OpenHelp
+    Back
+    Hunt
+    Bells
+    River
+    OutflyOwl
+    Gentle
+    Easy
+    Free
+    Sitting
+    Thumbs
+    Sounds
+    Music
+    Resume
+    Restart
+    Again
+    MainMenu
+    /// The small buttons on a page.
+    Pause
+    Call
+    Perch
+}
+
+/// Nothing is pressed this soon after a screen changes, in seconds.
+pub const HUSH: f32 = 0.3
+/// A hand faster than this is beating, in metres a second.
+pub const SWINGING: f32 = 1.1
+
+@derive(Copy)
+priv struct Wire { screen: Screen, id: bxr.ui.Id, act: Act }
+
+/// One hand as the menu sees it.
+@derive(Copy)
+pub struct Ray {
+    pub live: bool = false
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    pub pressed: bool = false
+    /// Metres a second.
+    pub speed: f32 = 0.0
+}
+
+/// What the settings screen shows.
+@derive(Copy)
+pub struct Settings {
+    /// 0 calm, 1 easy, 2 free. See [`pace`].
+    pub comfort: u32 = 1
+    pub sitting: bool = false
+    pub thumbs: bool = false
+    pub sounds: bool = true
+    pub music: bool = true
+}
+
+/// What the results screen says.
+pub struct Outcome { pub name: str, pub score: str, pub best: str, pub detail: str, pub better: bool }
+
+pub struct Menu {
+    pub screen: Screen
+    /// Where settings and help go back to.
+    under: Screen
+    /// Seconds since the screen changed.
+    since: f32
+    /// The trigger has been seen up since then.
+    armed: [bool; 2]
+    panels: Vec<bxr.ui.Panel>
+    wires: Vec<Wire>
+    /// Small buttons for a mouse and fingers: call, perch, pause.
+    corner: bxr.ui.Panel
+    corner_shown: bool
+    corner_ids: [bxr.ui.Id; 3]
+    bests: [bxr.ui.Id; 4]
+    radio: [bxr.ui.Id; 3]
+    sitting: bxr.ui.Id
+    thumbs: bxr.ui.Id
+    sounds: bxr.ui.Id
+    music: bxr.ui.Id
+    result: [bxr.ui.Id; 4]
+    lines: [bxr.interact.Beam; 2]
+    look: bxr.interact.Look
+    /// Where the screens hang, in the world.
+    pose: bxr.input.Pose
+}
+
+/// Bone and brass on the blue of the night, with one warm red.
+fn theme() -> bxr.ui.Theme {
+    bxr.ui.Theme {
+        surface: 0x0c1020, rim: 0x8a6b35, ink: 0xf3e9d6, muted: 0xa9adc0, raised: 0x1a2138, hover: 0x2e3a5e, edge: 0x05070f, edge_hover: 0xc79a4b
+        track: 0x7c7a8c, fill: 0xb3202a, thumb: 0xf3e9d6, primary: 0x9e1620, primary_hover: 0xc6232f, primary_edge: 0x3a070b
+        title: 0.030, body: 0.0185, note: 0.0145, radius: 0.026, control_radius: 0.014, control: 0.070
+    }
+}
+
+pub fn Menu.new(mut w: bxr.World) -> Menu {
+    let kit = bxr.ui.Kit.new(mut w, theme())
+    let style = bxr.ui.PanelStyle { width: 0.62, padding: 0.040, gap: 0.016 }
+    let panels: Vec<bxr.ui.Panel> = []
+    let wires: Vec<Wire> = []
+
+    let p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.54, ..style })
+    centre(mut p, p.title("Noctule"))
+    centre(mut p, p.label("The whole town is asleep. It is yours."))
+    wires.push(Wire { screen: .Main, id: p.primary("Fly"), act: .Fly })
+    wires.push(Wire { screen: .Main, id: p.button("Hunts and races"), act: .OpenGames })
+    wires.push(Wire { screen: .Main, id: p.button("How to fly"), act: .OpenHelp })
+    wires.push(Wire { screen: .Main, id: p.button("Settings"), act: .OpenSettings })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { gap: 0.013, ..style })
+    let _ = p.title("Hunts and races")
+    let best: Vec<bxr.ui.Id> = []
+    for i in 0..4u64 {
+        let (name, act, says) = match i {
+            0 => ("Moth hunt", Act.Hunt, "90 seconds. Bowls give more.")
+            1 => ("The bells", Act.Bells, "Rings through every belfry in town.")
+            2 => ("The river", Act.River, "Rings under the arches, and the castle.")
+            _ => ("The owl", Act.OutflyOwl, "Three strikes. Stay ahead for two minutes.")
+        }
+        wires.push(Wire { screen: .Games, id: p.primary(name), act })
+        let _ = p.row(bxr.ui.Flow { gap: 0.01 })
+        let _ = p.note(says)
+        p.end()
+        best.push(p.note("Best 0000000000"))
+    }
+    wires.push(Wire { screen: .Games, id: p.button("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, style)
+    let _ = p.title("Settings")
+    let calm = p.toggle("Calm: slow, wide turns", false)
+    let easy = p.toggle("Easy", true)
+    let free = p.toggle("Free: fast, tight turns", false)
+    let sitting = p.toggle("I'm sitting", false)
+    let thumbs = p.toggle("Fly with the thumbsticks", false)
+    let sounds = p.toggle("Sounds", true)
+    let music = p.toggle("Music", true)
+    for (id, act) in [(calm, Act.Gentle), (easy, Act.Easy), (free, Act.Free), (sitting, Act.Sitting), (thumbs, Act.Thumbs), (sounds, Act.Sounds), (music, Act.Music)] {
+        wires.push(Wire { screen: .Settings, id, act })
+    }
+    wires.push(Wire { screen: .Settings, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.86, gap: 0.013, ..style })
+    let _ = p.title("How to fly")
+    for s in [
+        "Arms out to glide. A small beat of both hands climbs."
+        "Tilt your arms to turn. Hands together at your chest to dive."
+        "Tired? Let your arms hang. You glide on by yourself."
+        "Squeeze, or pinch, to call. The sound shows what is there."
+        "Trigger beats your wings for you. A, or two pinches, to perch."
+        "Thumbsticks: left and right turn, forward climbs, back sinks."
+        "Mouse: steer with it, click to beat, E calls, P perches."
+        "Finger: drag to steer, tap to beat."
+        "Pause: X or B, the left palm to your face, or Esc."
+    ] { let _ = p.note(s) }
+    wires.push(Wire { screen: .Help, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.54, ..style })
+    centre(mut p, p.title("Resting"))
+    wires.push(Wire { screen: .Pause, id: p.primary("Fly on"), act: .Resume })
+    wires.push(Wire { screen: .Pause, id: p.button("Start again"), act: .Restart })
+    wires.push(Wire { screen: .Pause, id: p.button("Settings"), act: .OpenSettings })
+    wires.push(Wire { screen: .Pause, id: p.button("How to fly"), act: .OpenHelp })
+    wires.push(Wire { screen: .Pause, id: p.button("Back to the ledge"), act: .MainMenu })
+    panels.push(p)
+
+    // Made with the longest words these lines will hold.
+    p = bxr.ui.Panel.new(kit, style)
+    let head = p.note("Moth hunt, your best so far")
+    let score = p.title("00000000 points")
+    let best_line = p.label("Best 0000000000")
+    let detail = p.note("000 moths, 000 in one run, 000 bowls sipped")
+    for id in [head, score, best_line, detail] { centre(mut p, id) }
+    wires.push(Wire { screen: .Results, id: p.primary("Again"), act: .Again })
+    wires.push(Wire { screen: .Results, id: p.button("Just fly"), act: .Fly })
+    wires.push(Wire { screen: .Results, id: p.button("Back to the ledge"), act: .MainMenu })
+    panels.push(p)
+
+    let corner = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.34, padding: 0.008 })
+    let _ = corner.row(bxr.ui.Flow { gap: 0.008 })
+    let corner_ids = [corner.button("Call"), corner.button("Perch"), corner.button("⏸")]
+    corner.end()
+    let away = bxr.input.Pose { pos: v3(0.0, -50.0, 0.0), rot: math.Quat.IDENTITY }
+    for i in 0..panels.len() {
+        panels[i].build(mut w, away)
+        panels[i].show(mut w, false)
+    }
+    corner.build(mut w, away)
+    corner.show(mut w, false)
+    let look = bxr.interact.Look { idle: 0xffff_d8b0, active: 0xff50_60ff, ..bxr.interact.Look.new(mut w) }
+    Menu {
+        screen: .None, under: .Main, since: 0.0, armed: [false; 2], panels, wires, corner, corner_shown: false, corner_ids
+        bests: [best[0], best[1], best[2], best[3]], radio: [calm, easy, free], sitting, thumbs, sounds, music
+        result: [head, score, best_line, detail]
+        lines: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)], look, pose: away
+    }
+}
+
+priv fn centre(mut p: bxr.ui.Panel, id: bxr.ui.Id) { p.align(id, .Center) }
+
+priv fn index(s: Screen) -> u64 {
+    match s { .None => SCREENS, .Main => 0, .Games => 1, .Settings => 2, .Help => 3, .Pause => 4, .Results => 5 }
+}
+
+pub fn Menu.up(m: Menu) -> bool { m.screen != .None }
+
+/// Shows a screen instead of the one there is, or none.
+pub fn Menu.open(mut m: Menu, mut w: bxr.World, s: Screen) {
+    if m.up() { m.panels[index(m.screen)].show(mut w, false) }
+    if (s == .Settings || s == .Help) && m.screen != s { m.under = m.screen }
+    m.screen = s
+    m.since = 0.0
+    m.armed = [false; 2]
+    if m.up() {
+        m.panels[index(s)].place(m.pose)
+        m.panels[index(s)].show(mut w, true)
+    } else {
+        for i in 0..2u64 { m.lines[i].hide(mut w) }
+    }
+}
+
+/// Size of the screen that is up, in metres.
+pub fn Menu.extent(m: Menu) -> math.Vec2 { if m.up() { m.panels[index(m.screen)].extent() } else { math.Vec2.ZERO } }
+
+pub fn Menu.place(mut m: Menu, pose: bxr.input.Pose) {
+    if m.pose.pos == pose.pos && m.pose.rot == pose.rot { return }
+    m.pose = pose
+    if m.up() { m.panels[index(m.screen)].place(pose) }
+}
+
+pub fn Menu.set_corner(mut m: Menu, mut w: bxr.World, on: bool, pose: bxr.input.Pose) {
+    if on { m.corner.place(pose) }
+    if m.corner_shown != on { m.corner.show(mut w, on) }
+    m.corner_shown = on
+}
+
+pub fn Menu.show_settings(mut m: Menu, s: Settings) {
+    let p = index(.Settings)
+    for i in 0..3u64 { m.panels[p].set_on(m.radio[i], s.comfort.to_u64() == i) }
+    m.panels[p].set_on(m.sitting, s.sitting)
+    m.panels[p].set_on(m.thumbs, s.thumbs)
+    m.panels[p].set_on(m.sounds, s.sounds)
+    m.panels[p].set_on(m.music, s.music)
+}
+
+pub fn Menu.show_best(mut m: Menu, mut w: bxr.World, i: u64, says: str) { m.panels[index(.Games)].set_text(mut w, m.bests[i], says) }
+
+pub fn Menu.show_result(mut m: Menu, mut w: bxr.World, o: Outcome) {
+    let p = index(.Results)
+    m.panels[p].set_text(mut w, m.result[0], if o.better { "${o.name}, your best so far" } else { o.name.clone() })
+    m.panels[p].set_text(mut w, m.result[1], o.score)
+    m.panels[p].set_text(mut w, m.result[2], o.best)
+    m.panels[p].set_text(mut w, m.result[3], o.detail)
+}
+
+/// Whether hand `i` may press now. Also remembers that its trigger was let go.
+priv fn Menu.trigger(mut m: Menu, i: u64, r: Ray) -> bool {
+    if !r.pressed {
+        // Seen up, but not before the screen has been there for a moment.
+        if m.since >= HUSH { m.armed[i] = true }
+        return false
+    }
+    m.armed[i]
+}
+
+/// Feeds both hands to whatever is on show, and says what was pressed. `beams` draws a line from each hand.
+pub fn Menu.step(mut m: Menu, mut w: bxr.World, rays: [Ray; 2], eye: math.Vec3, blend: u32, beams: bool, dt: f32) -> Act {
+    m.since += dt
+    let out: Act = .Nothing
+    if m.corner_shown {
+        for i in 0..2u64 {
+            let r = rays[i]
+            if !r.live { continue }
+            if m.corner.pointer_from(i, r.from, r.dir, r.pressed) is .Some(e) {
+                m.corner.feedback(mut w, e, 9)
+                if e is .Click(id) {
+                    out = if id == m.corner_ids[0] { .Call } else if id == m.corner_ids[1] { .Perch } else { .Pause }
+                }
+            }
+        }
+        m.corner.update(mut w, dt, blend)
+    }
+    if !m.up() { return out }
+    let k = index(m.screen)
+    for i in 0..2u64 {
+        let r = rays[i]
+        if !r.live {
+            // Whatever it held, it lets go of without pressing.
+            let _ = m.panels[k].pointer_from(i, r.from, m.pose.rot.mul_vec3(math.Vec3.Z), false)
+            m.lines[i].hide(mut w)
+            continue
+        }
+        let swinging = r.speed > SWINGING
+        let pressed = m.trigger(i, r) && !swinging
+        // It has to let go before it may press again.
+        if swinging && r.pressed { m.armed[i] = false }
+        // A swinging hand points nowhere, so that letting go in the middle of a swing presses nothing.
+        let dir = if swinging { m.pose.rot.mul_vec3(math.Vec3.Z) } else { r.dir }
+        if m.panels[k].pointer_from(i, r.from, dir, pressed) is .Some(e) {
+            m.panels[k].feedback(mut w, e, if beams { i.to_u32() } else { 9 })
+            let hit: Option<bxr.ui.Id> = match e { .Click(id) => .Some(id), .Toggle { id, .. } => .Some(id), _ => .None }
+            if hit is .Some(id) {
+                for wire in m.wires { if wire.screen == m.screen && wire.id == id { out = wire.act } }
+            }
+        }
+        if beams {
+            let far = m.panels[k].hit(r.from, r.dir)
+            let end = r.from.add(r.dir.scale(far ?? 0.9))
+            m.lines[i].show(mut w, eye, r.from.add(r.dir.scale(0.06)), end, m.pose.rot.mul_vec3(math.Vec3.Z), if pressed { m.look.active } else { m.look.idle }, pressed)
+        }
+    }
+    m.panels[k].update(mut w, dt, blend)
+    out
+}
