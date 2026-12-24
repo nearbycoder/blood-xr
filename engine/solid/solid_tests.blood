@@ -137,7 +137,7 @@ test "a ball rolls on where a box would slide to a stop, and comes to rest" {
     let can = s.put(bxr.geo.cylinder(0.12, 0.2, 24), v3(0.0, 0.12, -3.0), .Loose)
     let crate = s.put(bxr.geo.cuboid(math.Vec3.splat(0.24)), v3(0.0, 0.12, -5.0), .Loose)
     s.w.set_rot(can, math.Quat.from_rotation_x(std.f32.HALF_PI))
-    s.run(1)
+    s.run(10)
     for e in [ball, can, crate] { if s.g.body(e) is .Some(id) { s.p.set_velocity(id, v3(1.5, 0.0, 0.0), math.Vec3.ZERO) } }
     s.run(60)
     let far = [s.w.pos(ball).x, s.w.pos(can).x, s.w.pos(crate).x]
@@ -253,6 +253,69 @@ test "a new shape goes on falling as the old one did" {
     s.run(1)
     let .Some(id) = s.g.body(e) else { assert false; return }
     assert s.p.velocity(id).y < -3.0
+}
+
+/// Balls in a heap, 9,000 triangles of them.
+fn heap() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..6u64 { m.append(bxr.geo.sphere(0.1, 40, 20), math.Transform.from_translation(v3(0.09 * i.to_f32(), 0.1, if i % 2 == 0 { 0.0 } else { 0.12 }))) }
+    m
+}
+
+test "many triangles take more than a frame, and it keeps the body it had until then" {
+    let s = place()
+    let e = s.put(heap(), v3(0.0, 0.0, -1.0), .Loose)
+    s.run(1)
+    assert s.g.count() == 0
+    s.run(12)
+    let .Some(first) = s.g.body(e) else { assert false; return }
+    s.w.set_scale(e, math.Vec3.splat(2.0))
+    s.run(1)
+    assert s.g.body(e) == .Some(first)
+    // Somebody sizes it with both hands: nothing is finished until they stop.
+    for i in 0..30u64 { s.w.set_scale(e, math.Vec3.splat(2.0 + i.to_f32() * 0.01)); s.run(1) }
+    assert s.g.body(e) == .Some(first)
+    s.run(12)
+    assert s.g.body(e) != .Some(first) && s.g.count() == 1
+    // It goes while the next one is worked out.
+    s.w.set_scale(e, math.Vec3.ONE)
+    s.run(1)
+    s.w.despawn(e)
+    s.w.guests.clear()
+    s.run(12)
+    assert s.g.count() == 0
+}
+
+test "a thing without triangles is left alone, and doesn't hold up the others" {
+    let s = place()
+    let none = s.put(bxr.geo.Mesh.new(), v3(1.0, 0.0, -1.0), .Loose)
+    let some = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 0.1, -1.0), .Loose)
+    s.run(3)
+    assert s.g.body(none) is .None && s.g.body(some) is .Some(_)
+    let before = std.perf.heap_allocs()
+    s.run(20)
+    assert std.perf.heap_allocs() == before
+}
+
+test "one that something moves pushes the loose ones away, and stays with whoever moves it" {
+    for firm in [bxr.Firm.Fixed, bxr.Firm.Loose] {
+        let s = place()
+        let door = s.put(bxr.geo.cuboid(v3(0.1, 1.0, 1.0)), v3(-1.0, 0.55, -1.0), firm, true)
+        let crate = s.put(bxr.geo.cuboid(math.Vec3.splat(0.3)), v3(0.0, 0.15, -1.0), .Loose)
+        s.run(60)
+        s.w.lead(door, true)
+        s.run(3)
+        for i in 0..72u64 { s.w.set_pos(door, v3(-1.0 + 1.5 * i.to_f32() / 72.0, 0.55, -1.0)); s.run(1) }
+        assert s.w.pos(crate).x > 0.55
+        assert (s.w.pos(door).x - 0.479).abs() < 0.001 && s.w.pos(door).y == 0.55
+        // No hand takes it out of there.
+        assert !s.hold(hand(s.w.pos(door), true, true), 2)
+        // Then it stands, and all of them lie still.
+        s.w.lead(door, false)
+        s.run(400)
+        assert s.p.awake_count() == 0
+        assert (s.w.pos(door).x - 0.479).abs() < 0.05
+    }
 }
 
 test "one that the experience moves gets no body" {

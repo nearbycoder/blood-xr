@@ -22,6 +22,9 @@ struct Skin {
     high: math.Vec3
     /// The soft shadow that a model brings along, which is no part of it.
     shadow: Option<bxr.Entity> = .None
+    /// The triangles that reach further than half a cell of the finest grid, as where each starts in `faces`.
+    /// Of any other the corners are enough, and most models are made of those.
+    long: Vec<u64> = []
 }
 
 /// Boxes round `root` and all that hangs on it, in metres from its middle. `most` is how many there may be.
@@ -30,16 +33,19 @@ pub fn boxes(w: bxr.World, root: bxr.Entity, filled: bool, most: u64) -> Vec<bxr
 
 fn boxed(skin: Skin, filled: bool, most: u64) -> Vec<bxr.phys.Piece> {
     let out: Vec<bxr.phys.Piece> = []
-    if skin.faces.is_empty() { return out }
     let n = FINEST
-    while n > 0 {
-        let g = lay(skin, n)
-        if filled { fill(mut g) }
-        merge(mut g, mut out)
-        if out.len() <= most || n == 1 { break }
-        n -= 1
-    }
+    while n > 0 && !coarser(skin, n, filled, most, mut out) { n -= 1 }
     out
+}
+
+/// Tries a grid of `n` cells, and says whether that was coarse enough.
+fn coarser(skin: Skin, n: u64, filled: bool, most: u64, mut out: Vec<bxr.phys.Piece>) -> bool {
+    out.clear()
+    if skin.faces.is_empty() { return true }
+    let g = lay(skin, n)
+    if filled { fill(mut g) }
+    merge(mut g, mut out)
+    out.len() <= most || n == 1
 }
 
 /// Every triangle that is drawn of it, turned and sized as it is, with the root's own place left out.
@@ -68,7 +74,21 @@ fn skin_of(w: bxr.World, root: bxr.Entity) -> Skin {
         for f in faces { s.faces.push(first.to_u32() + f) }
     }
     for p in s.at { s.low = s.low.min(p); s.high = s.high.max(p) }
+    let far = cell_of(s, FINEST) * 0.5
+    let f: u64 = 0
+    while f + 2 < s.faces.len() {
+        let a = s.at[s.faces[f].to_u64()]
+        let b = s.at[s.faces[f + 1].to_u64()]
+        let c = s.at[s.faces[f + 2].to_u64()]
+        if std.f32.max(a.distance_sq(b), std.f32.max(b.distance_sq(c), c.distance_sq(a))) > far * far { s.long.push(f) }
+        f += 3
+    }
     s
+}
+
+priv fn cell_of(s: Skin, fine: u64) -> f32 {
+    let size = s.high.sub(s.low)
+    std.f32.max(std.f32.max(size.x, std.f32.max(size.y, size.z)) / fine.to_f32(), 0.0001)
 }
 
 /// Whether `e` is the root or hangs on it and shows, and what is between them, from `e` up.
@@ -86,14 +106,15 @@ priv fn under(w: bxr.World, root: bxr.Entity, e: bxr.Entity, mut up: Vec<bxr.Ent
 
 priv fn lay(s: Skin, fine: u64) -> Grid {
     let size = s.high.sub(s.low)
-    let cell = std.f32.max(std.f32.max(size.x, std.f32.max(size.y, size.z)) / fine.to_f32(), 0.0001)
+    let cell = cell_of(s, fine)
     let n: [u64; 3] = [cells(size.x, cell, fine), cells(size.y, cell, fine), cells(size.z, cell, fine)]
     let all = n[0] * n[1] * n[2]
     let g = Grid { n, low: s.low, cell, full: Vec.filled(all, false), from: Vec.filled(all, math.Vec3.splat(1.0e9)), to: Vec.filled(all, math.Vec3.splat(-1.0e9)) }
-    for f in 0..s.faces.len() / 3 {
-        let a = s.at[s.faces[f * 3].to_u64()]
-        let b = s.at[s.faces[f * 3 + 1].to_u64()]
-        let c = s.at[s.faces[f * 3 + 2].to_u64()]
+    for p in s.at { g.mark(p) }
+    for f in s.long {
+        let a = s.at[s.faces[f].to_u64()]
+        let b = s.at[s.faces[f + 1].to_u64()]
+        let c = s.at[s.faces[f + 2].to_u64()]
         // Points close enough together that no cell in between is missed.
         let longest = std.f32.max(a.distance(b), std.f32.max(b.distance(c), c.distance(a)))
         let k = std.num.clamp(std.f32.ceil(longest / (cell * 0.5)).to_u64(), 1, 64)

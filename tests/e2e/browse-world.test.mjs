@@ -237,11 +237,11 @@ for (const [from, how] of [['/', 'links to'], ['/code', 'has a page about']]) te
     await me.frames(30);
     headset.controllers.right.updateButtonValue('squeeze', 0);
   });
-  const [toy] = await until(async () => { const now = await things('model'); return now.length && await page.evaluate(() => app.live.browse.idle) ? now : null; }, 'it stands in the world');
+  const [toy] = await until(async () => { const now = await things('toy'); return now.length && await page.evaluate(() => app.live.browse.idle) ? now : null; }, 'it stands in the world');
   assert.ok(Math.abs(toy.scale[0] - 0.8) < 0.01, `twice as wide as its 40 cm of height: ${toy.scale}`);
   await w.shot(join(import.meta.dirname, '../../dist/shots/browser-model.png'));
   assert.ok((await run({ op: 'undo' })).ok);
-  assert.equal((await things('model')).length, 0);
+  assert.equal((await things('toy')).length, 0);
   await go('/');
   await aim(100, 100);
 });

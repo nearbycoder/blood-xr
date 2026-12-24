@@ -56,7 +56,7 @@ export async function serveLive(argv) {
   bridge.on('opened', (p) => say(`${p.name} went on to ${p.world ? `"${p.world.name}", a world of their own` : p.experience}.`));
   bridge.on('left', (p) => say(`${p.name} disconnected.`));
   bridge.on('address', () => { say('This computer has a new address.'); invite(); });
-  bridge.on('problem', (p) => { if (p.kind !== 'warn') say(`${p.device}: ${p.text}`); });
+  bridge.on('problem', (p) => { if (p.kind !== 'warn') say(`${p.device}: ${p.detail ?? p.text}`); });
   bridge.on('controller', (text, p) => say(`${p.name}: ${text}`));
   bridge.on('built', (name, r) => say(r.ok ? `${name} rebuilt in ${r.ms} ms.` : r.diagnostics));
 

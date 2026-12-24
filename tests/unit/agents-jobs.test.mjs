@@ -233,6 +233,24 @@ test('what a conversation has read goes with what it hands over, and with what f
   assert.doesNotMatch(told, /"title"|"result"|"doing"/);
 });
 
+test('what a job that has read a page reports to a new conversation is not handed on by it', async (t) => {
+  const browse = { available: true, look: async () => ({ title: 'Buy now', image: 'AAAA' }) };
+  const w = await start(t, 'claude', { browse });
+  w.bridge.on('sent', (m) => { if (m.type === 'agent_request') w.host.answer(m.id, true); });
+  await w.bridge.say('read this');
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  await w.job(1, 'working');
+  await w.host.forget();
+  w.go();
+  await w.heard('The long one is ready.');
+  assert.equal(w.host.state.web, false);
+  await w.bridge.say('hand A command: shell');
+  await w.job(2, 'done');
+  const told = w.prompts().findLast((p) => p.includes('The end of the conversation it comes from'));
+  assert.match(told, /You: \(something that may quote a web page\)\nThe person: hand A command/);
+  assert.doesNotMatch(told, /The long one is ready/);
+});
+
 test('a job outlives the server', async (t) => {
   const first = await start(t, 'claude');
   await first.bridge.say('hand Body: long car.blood body: plain => body: real');
