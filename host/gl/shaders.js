@@ -685,6 +685,14 @@ void main() {
 #elif defined(MADE) && PATTERN == 16
   // The shadow under a model: nothing but how much light is missing.
   alpha *= 1.0 - v_made.w;
+#elif defined(MADE) && PATTERN == 17
+  // Plain, for what is far away: the varnish and the long light overhead are left out.
+#ifdef LAMPLIT
+  vec3 near = lamplight(c, n, v, m_emissive.w);
+  c = (lit(c, n, v) + near) * v_made.w;
+#else
+  c = lit(c, n, v) * v_made.w;
+#endif
 #elif defined(MADE)
   float rough = m_info.w;
   vec3 bumped = n;
@@ -765,7 +773,8 @@ void main() {
 #elif SHADE == BLOOD
   c = blood(n, v);
 #elif SHADE == GLOW && defined(SOFT)
-  c *= pow(clamp((1.0 - length(v_uv)) / (1.0 - m_params.x), 0.0, 1.0), m_params.z);
+  float far = length(v_uv);
+  c *= pow(clamp((1.0 - mix(far, far * far, m_params.y)) / (1.0 - m_params.x), 0.0, 1.0), m_params.z);
 #elif SHADE == GLOW
   float facing = clamp(dot(n, v), 0.001, 1.0);
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);

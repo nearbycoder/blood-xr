@@ -549,6 +549,9 @@ fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
   if (MADE && PATTERN == 16u) {
     // The shadow under a model: nothing but how much light is missing.
     alpha *= 1.0 - real(in.skin.w);
+  } else if (MADE && PATTERN == 17u) {
+    // Plain, for what is far away: the varnish and the long light overhead are left out.
+    c = (lit(c, n, v, in.skin.xyz, in.rotation) + lamplight(c, n, v, in.world, real(material.metallic))) * real(in.skin.w);
   } else if (MADE) {
     var rough = real(material.roughness);
     var bumped = n;
@@ -606,7 +609,8 @@ fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
     }
   }
   if (SHADE == GLOW && SOFT) {
-    c *= real(pow(saturate((1.0 - length(in.uv)) / (1.0 - material.params.x)), material.params.z));
+    let far = length(in.uv);
+    c *= real(pow(saturate((1.0 - mix(far, far * far, material.params.y)) / (1.0 - material.params.x)), material.params.z));
   } else if (SHADE == GLOW) {
     let facing = clamp(dot(n, v), 0.001, 1.0);
     c *= (0.45 + real(material.params.x) * pow(1.0 - facing, real(material.params.y))) * pow(facing, real(material.params.z));
