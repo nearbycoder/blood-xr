@@ -3,6 +3,8 @@
 
 /** Beside `host/`, on a site laid out as this repository is. */
 const SITE = new URL('../', import.meta.url);
+/** Written out whole, because `host/pwa/build.mjs` finds by its name what a page needs without a network. */
+const LIST = new URL('../site/worlds.json', import.meta.url);
 /** What a world finds the folders under, with spaces between, before its first frame: `HERE` in demos/atrium. */
 export const HERE = 'bxr.worlds';
 /** What one comes to a world for. The first of them is what a world counts as that doesn't say. */
@@ -15,7 +17,7 @@ let list = null;
  * It is asked for once. Where there is no such list, there are none.
  */
 export function places() {
-  list ??= fetch(new URL('site/worlds.json', SITE)).then((there) => (there.ok ? there.json() : [])).then(read, () => {
+  list ??= fetch(LIST).then((there) => (there.ok ? there.json() : [])).then(read, () => {
     // Without a network now, there may be one later.
     list = null;
     return [];
