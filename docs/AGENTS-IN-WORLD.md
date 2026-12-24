@@ -152,7 +152,7 @@ You never wait for something that takes long.
 - What takes more than about 15 seconds, the agent hands over: a second session of the same app does it in the background, and the conversation goes straight on. It decides that itself.
 - If it didn't, and you say something while it works, what it was doing moves to the background as it is, and you are answered by a session that stood ready. It was told the last things that were said.
 - The agent you talk to always knows what goes on there. So "make it red as well", "stop that" and "how far are you?" reach the right work. A finished job can be gone on with, or taken out of the code again.
-- Two jobs can be handed over at once, and one more can move there. Others wait for their turn. An app that can't run twice says so, and then what you say waits, as many as ten things.
+- Up to three jobs go on at the same time. Two can be handed over at once, and one more can move there. Others wait for their turn. An app that can't run twice says so, and then what you say waits, as many as ten things.
 
 A job changes files in a copy of the project, in `~/.blood-xr/live/jobs`, with everything that is on the disk, whether git knows of it or not. The world you are in stays as it is until there is something to see. You see the work grow: a first good version, then a few further steps, each with a sentence about what is new. When nothing new has come for five minutes, the server asks the job for what it has. For every step, and at the end:
 

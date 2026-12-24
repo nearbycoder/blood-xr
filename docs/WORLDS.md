@@ -86,7 +86,7 @@ Much of what makes a world a game needs no code. Say it, and the agent gives a t
 
 | Then | |
 |---|---|
-| `go` | Along up to 16 points, once, to and fro, or round and round |
+| `go` | Along up to 16 points, once, to and fro, or round and round. [What has legs walks](#creatures) |
 | `turn` | By so many degrees, or for ever |
 | `open` | To another place or angle, and back the next time. With `near`, it shuts when you leave |
 | `show` | Appears, disappears, or the other one |
@@ -101,9 +101,22 @@ A button that opens a gate counts something, and the gate waits for that. A trea
 - **While you build,** a thing counts as being where it rests. The agent still finds what is hidden. Rules can be taken back like any other change.
 - **Something that goes for ever** stops when it is set off again, and then goes on.
 - **Rules that set each other off in a ring** end by themselves: each fires at most once in a frame. While the menu is open, nothing goes on.
-- **Limits:** 8 rules on a thing and 256 in a world, 16 counters, 16 things that say something, 120 letters at a time. A press reaches 6 m, with a mouse 12 m, and goes through what stands in between.
+- **Limits:** 8 rules on a thing and 256 in a world, 16 counters, 16 things that say something, 120 letters at a time. A press reaches 12 m and goes through what stands in between. In a headset a ray shows what a press would use.
 
 For anything else, there is code.
+
+### Creatures
+
+A creature with legs walks where a rule takes it: it turns to where it goes, and its feet stay on the ground while its body goes on. The library's person, horse and cat do, once the model says `"walks": true`. So does any model with moving parts called leg, shin, arm, wing, tail or head. With `"walk": true` in the rule something without legs hops along, and with `false` it only glides.
+
+In code, `bxr.anim.Stride` does the same for whatever you move:
+
+```blood
+let cat = bxr.model.place(mut w, CAT, at)              // "use": "cat", "walks": true
+stride: bxr.anim.Stride.new(w, cat.root)               // kept in your state
+w.set_pos(cat.root, next)                              // however it moves
+g.stride.step(mut w, f.dt)                             // after that, every frame
+```
 
 ## Code of its own
 

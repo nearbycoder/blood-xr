@@ -76,8 +76,8 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/phys` | `bxr.phys` | Rigid bodies |
 | `engine/fluid` | `bxr.fluid` | Liquid made of particles, and the skin around it |
 | `engine/workshop` | `bxr.workshop` | [Rooms, machines and things that break](WORKSHOP.md) |
-| `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks |
-| `engine/interact` | `bxr.interact` | Grab, throw, point, poke, and [getting about](#getting-about) |
+| `engine/anim` | `bxr.anim` | Tweens, springs, particles, flocks, and [legs that walk](WORLDS.md#creatures) |
+| `engine/interact` | `bxr.interact` | Grab, throw, point, poke, [getting about](#getting-about), and [the hands people see](#hands) |
 | `engine/ui` | `bxr.ui` | Text and panels in space, and [moving them by hand](PANELS.md) |
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/model` | `bxr.model` | Detailed objects from a description in JSON, made a little each frame: [MODELS.md](MODELS.md) |
@@ -112,6 +112,25 @@ it make three builds of one world: a developer's has all of it; the one that can
 leaves out what is between `//+agent` and `//-agent`; and what visitors download first also leaves out
 what is between `//+live` and `//-live`, which is most of it. An experience's other files can have such marks too, as
 `demos/blank/game.blood` does for the physics that only added things need.
+
+## Hands
+
+Nobody sees their own hands in VR unless the world draws them. `bxr.interact.Hands` does, with a smooth skin
+that follows a bare hand's joints, or that holds a controller and closes with its buttons:
+
+```blood
+hands: bxr.interact.Hands.new(mut w, skin, look)
+g.hands.draw(mut w, g.tracker, f)
+```
+
+| | |
+|---|---|
+| `tool[i]` | The hand holds a tool of the world's, such as a gun: the fingers close around it and the trigger is the tool's. |
+| `on[i]` | Off only if something else shows where the hand is. |
+| `rays` | A ray to what a press would use. Whoever can use a press says so each frame with `World.offer(hand, metres)`: rules and things with weight do already. |
+
+In AR the real hands are in view, and on a page there are none. `Skin` and `made_up` are there for a world that wants
+hands of its own look, as `demos/basin` has. Making the pair takes 15 ms at the start of a world, in Node on an M5 Max.
 
 ## Getting about
 

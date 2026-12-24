@@ -101,7 +101,7 @@ A sports car, 4.3 m long, which `"like": "sports car"` begins from. The hull is 
 
 ## Creature
 
-A dragon. One skin for body, neck, head and legs, and the rest laid over it. For other animals start from the library: horse, bird, fish, person.
+A dragon. One skin for body, neck, head and legs, and the rest laid over it. For other animals start from the library: horse, cat, bird, fish, person. The horse, the cat and the person have legs that go when they do with `"walks": true`: a `go` rule moves them, or in code [`bxr.anim.Stride`](WORLDS.md#creatures). For your own creature, make each leg a part of its own called "leg", with `moves` true and `pivot` at the hip, and below it a "shin" with its pivot at the knee.
 
 ```json
 {"op": "model", "name": "dragon", "position": [0, 0, -5], "looks": {"hide": "dark green scales", "plate": "bronze horn", "belly": "mustard scales"}, "parts": {
