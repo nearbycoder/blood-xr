@@ -6,9 +6,9 @@
 namespace viscera
 
 @derive(Copy, Eq)
-pub enum Screen { None, Main, Modes, Settings, Help, Pause, Confirm, Results }
+pub enum Screen { None, Main, Modes, Settings, Help, Pause, Confirm, Results, Blades }
 
-const SCREENS: u64 = 7
+const SCREENS: u64 = 8
 
 /// What a button asks for.
 @derive(Copy, Eq)
@@ -21,6 +21,12 @@ pub enum Act {
     PlayClassic
     PlayTimed
     PlayCalm
+    PlayOrders
+    OpenBlades
+    Steel0
+    Steel1
+    Steel2
+    Steel3
     Light
     Full
     Flood
@@ -65,6 +71,8 @@ pub struct Settings {
     pub calm: bool = false
     pub sounds: bool = true
     pub music: bool = true
+    /// Which of the `STEELS` is in the hands.
+    pub steel: u32 = 0
 }
 
 pub fn Settings.amount(s: Settings) -> f32 { match s.blood { 0 => 0.35, 1 => 1.0, _ => 1.7 } }
@@ -83,12 +91,13 @@ pub struct Menu {
     corner: bxr.ui.Panel
     corner_shown: bool
     corner_id: bxr.ui.Id
-    bests: [bxr.ui.Id; 3]
+    modes: [bxr.ui.Id; 4]
+    steels: [bxr.ui.Id; 4]
     radio: [bxr.ui.Id; 3]
     calm: bxr.ui.Id
     sounds: bxr.ui.Id
     music: bxr.ui.Id
-    result: [bxr.ui.Id; 5]
+    result: [bxr.ui.Id; 7]
     lines: [bxr.interact.Beam; 2]
     look: bxr.interact.Look
     /// Where the screens hang, in the world.
@@ -99,14 +108,14 @@ pub struct Menu {
 priv fn theme() -> bxr.ui.Theme {
     bxr.ui.Theme {
         surface: 0x0d1412, rim: 0x9a7434, ink: 0xf3e9d6, muted: 0xb5ad98, raised: 0x1d2b27, hover: 0x35504a, edge: 0x050807, edge_hover: 0xc79a4b
-        track: 0x8c7a52, fill: 0xb3202a, thumb: 0xf3e9d6, primary: 0x9e1620, primary_hover: 0xc6232f, primary_edge: 0x3a070b
+        track: 0x8c7a52, fill: 0xd9a441, thumb: 0xf3e9d6, primary: 0x9e1620, primary_hover: 0xc6232f, primary_edge: 0x3a070b
         title: 0.030, body: 0.0185, note: 0.0145, radius: 0.026, control_radius: 0.014, control: 0.072
     }
 }
 
 pub fn Menu.new(mut w: bxr.World) -> Menu {
     let kit = bxr.ui.Kit.new(mut w, theme())
-    let style = bxr.ui.PanelStyle { width: 0.62, padding: 0.040, gap: 0.018 }
+    let style = bxr.ui.PanelStyle { width: 0.70, padding: 0.040, gap: 0.016 }
     let panels: Vec<bxr.ui.Panel> = []
     let wires: Vec<Wire> = []
 
@@ -115,6 +124,7 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
     // The name is on the wall above it.
     centre(mut p, p.label("They come up. You cut them."))
     wires.push(Wire { screen: .Main, id: p.primary("Play"), act: .ChooseMode })
+    wires.push(Wire { screen: .Main, id: p.button("Blades"), act: .OpenBlades })
     wires.push(Wire { screen: .Main, id: p.button("How to play"), act: .OpenHelp })
     wires.push(Wire { screen: .Main, id: p.button("Settings"), act: .OpenSettings })
     panels.push(p)
@@ -122,16 +132,13 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
     // Which game.
     p = bxr.ui.Panel.new(kit, style)
     let _ = p.title("Choose a game")
-    let best: Vec<bxr.ui.Id> = []
+    let modes: Vec<bxr.ui.Id> = []
     for m in MODES {
-        let (act, says) = match m {
-            .Classic => (Act.PlayClassic, "Three misses and it is over. Don't cut the vials or the mines.")
-            .Timed => (Act.PlayTimed, "90 seconds. Cut all you can.")
-            .Calm => (Act.PlayCalm, "No end, no misses, no hurry.")
-        }
-        wires.push(Wire { screen: .Modes, id: p.primary(m.name()), act })
-        let _ = p.note(says)
-        best.push(p.note("Best 00000000"))
+        let act = match m { .Classic => Act.PlayClassic, .Timed => Act.PlayTimed, .Calm => Act.PlayCalm, .Orders => Act.PlayOrders }
+        // The longest these lines will be.
+        let id = p.button_about(m.name(), "${mode_says(m)}   Best 00000000")
+        modes.push(id)
+        wires.push(Wire { screen: .Modes, id, act })
     }
     wires.push(Wire { screen: .Modes, id: p.button("Back"), act: .Back })
     panels.push(p)
@@ -159,9 +166,10 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
     p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.80, gap: 0.014, ..style })
     let _ = p.title("How to play")
     for s in [
-        "Swing through the organs as they come up."
+        "Swing through the organs as they come up. A fast swing cuts hardest."
         "Several in one swing are a combo. Four send up the well."
         "Through the exact middle counts twice."
+        "A giant hangs in the air for a moment. Hack at it, 12 times."
         "Never cut the green vial or the spiked mine."
         "A beating heart slows time. Gold doubles points."
         "A bag of blood gives back a life, or seconds."
@@ -186,17 +194,32 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
     wires.push(Wire { screen: .Confirm, id: p.button("End it"), act: .End })
     panels.push(p)
 
+    // What is in the hands.
+    let blades = bxr.ui.Panel.new(kit, style)
+    let _ = blades.title("Blades")
+    let steels: Vec<bxr.ui.Id> = []
+    for i in 0..STEELS.to_u32() {
+        let id = blades.button_about(steel_name(i), "${steel_says(i)}   After 0000 cuts")
+        steels.push(id)
+        wires.push(Wire { screen: .Blades, id, act: match i { 0 => .Steel0, 1 => .Steel1, 2 => .Steel2, _ => .Steel3 } })
+    }
+    wires.push(Wire { screen: .Blades, id: blades.primary("Back"), act: .Back })
+
     // How it went. Made with the longest words these lines will hold.
     p = bxr.ui.Panel.new(kit, style)
-    let head = p.note("Classic, a new best of all time")
+    let head = p.label("To order, a new best of all time")
     let score = p.title("0000000000")
-    let best_line = p.label("Best 0000000000")
-    let cut = p.note("Cut 00000   Through the middle 00000")
-    let longest = p.note("Most in one swing 00000   Missed 00000")
-    for id in [head, score, best_line, cut, longest] { centre(mut p, id) }
+    let named = p.label("Legend of the house")
+    let best_line = p.note("Best 0000000000   00000 more for the next rank")
+    let cut = p.note("Cut 00000   Through the middle 00000   Missed 00000")
+    let longest = p.note("Most in one swing 00000   In a row 00000   Litres 00000")
+    let next = p.note("New blades: Bone saws, after 0000 more cuts")
+    for id in [head, score, named, best_line, cut, longest, next] { centre(mut p, id) }
+    p.accent(named)
     wires.push(Wire { screen: .Results, id: p.primary("Play again"), act: .Again })
     wires.push(Wire { screen: .Results, id: p.button("Main menu"), act: .MainMenu })
     panels.push(p)
+    panels.push(blades)
 
     let corner = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.105, padding: 0.010 })
     let corner_id = corner.button("⏸")
@@ -210,8 +233,8 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
     let look = bxr.interact.Look { idle: 0xff8c_c8ff, active: 0xff50_60ff, ..bxr.interact.Look.new(mut w) }
     Menu {
         screen: .None, under: .Main, since: 0.0, armed: [false; 2], panels, wires, corner, corner_shown: false, corner_id
-        bests: [best[0], best[1], best[2]], radio: [light, full, flood], calm, sounds, music
-        result: [head, score, best_line, cut, longest]
+        modes: [modes[0], modes[1], modes[2], modes[3]], steels: [steels[0], steels[1], steels[2], steels[3]], radio: [light, full, flood], calm, sounds, music
+        result: [head, score, named, best_line, cut, longest, next]
         lines: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)], look, pose: away
     }
 }
@@ -219,7 +242,7 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
 priv fn centre(mut p: bxr.ui.Panel, id: bxr.ui.Id) { p.align(id, .Center) }
 
 priv fn index(s: Screen) -> u64 {
-    match s { .None => SCREENS, .Main => 0, .Modes => 1, .Settings => 2, .Help => 3, .Pause => 4, .Confirm => 5, .Results => 6 }
+    match s { .None => SCREENS, .Main => 0, .Modes => 1, .Settings => 2, .Help => 3, .Pause => 4, .Confirm => 5, .Results => 6, .Blades => 7 }
 }
 
 pub fn Menu.up(m: Menu) -> bool { m.screen != .None }
@@ -227,7 +250,7 @@ pub fn Menu.up(m: Menu) -> bool { m.screen != .None }
 /// Shows a screen instead of the one there is, or none.
 pub fn Menu.open(mut m: Menu, mut w: bxr.World, s: Screen) {
     if m.up() { m.panels[index(m.screen)].show(mut w, false) }
-    if (s == .Settings || s == .Help) && m.screen != s { m.under = m.screen }
+    if (s == .Settings || s == .Help || s == .Blades) && m.screen != s { m.under = m.screen }
     m.screen = s
     m.since = 0.0
     m.armed = [false; 2]
@@ -262,18 +285,60 @@ pub fn Menu.show_settings(mut m: Menu, s: Settings) {
     m.panels[p].set_on(m.music, s.music)
 }
 
-pub fn Menu.show_bests(mut m: Menu, mut w: bxr.World, best: [u32; 3]) {
-    for i in 0..3u64 { m.panels[index(.Modes)].set_int(mut w, m.bests[i], "Best ", best[i].to_i64()) }
+priv fn mode_says(m: Mode) -> str {
+    match m {
+        .Classic => "Three misses and it is over. A giant ends each act."
+        .Timed => "90 seconds. Don't miss: cuts in a row are worth up to five times."
+        .Calm => "No end, no misses, no hurry."
+        .Orders => "Cut only what is called. Anything else costs a life."
+    }
 }
 
-pub fn Menu.show_result(mut m: Menu, mut w: bxr.World, r: Round, best: u32, better: bool) {
+pub fn Menu.show_bests(mut m: Menu, mut w: bxr.World, best: [u32; 4]) {
+    for mode in MODES {
+        let i = mode.index()
+        let says = mode_says(mode)
+        m.panels[index(.Modes)].set_about(mut w, m.modes[i], if best[i] == 0 { says } else { "$says   Best ${best[i]}" })
+    }
+}
+
+/// `cuts` is how many there have been in all rounds.
+pub fn Menu.show_steels(mut m: Menu, mut w: bxr.World, holds: u32, cuts: u32) {
+    let p = index(.Blades)
+    for i in 0..STEELS.to_u32() {
+        let id = m.steels[i.to_u64()]
+        let has = cuts >= steel_needs(i)
+        let says = steel_says(i)
+        m.panels[p].set_about(mut w, id, if i == holds { "$says   In your hands" } else if has { says } else { "$says   After ${steel_needs(i) - cuts} more cuts" })
+        m.panels[p].enable(mut w, id, has)
+        m.panels[p].light(id, i == holds)
+    }
+}
+
+/// `was` is how many cuts there had been before this round, and `cuts` with it.
+pub fn Menu.show_result(mut m: Menu, mut w: bxr.World, r: Round, best: u32, better: bool, was: u32, cuts: u32) {
     let p = index(.Results)
     let name = r.mode.name()
+    let (called, more) = rank(r.mode, r.score)
     m.panels[p].set_text(mut w, m.result[0], if better { "$name, a new best" } else { name })
     m.panels[p].set_int(mut w, m.result[1], "", r.score.to_i64())
-    m.panels[p].set_int(mut w, m.result[2], "Best ", best.to_i64())
-    m.panels[p].set_text(mut w, m.result[3], "Cut ${r.cut}   Through the middle ${r.critical}")
-    m.panels[p].set_text(mut w, m.result[4], "Most in one swing ${r.longest}   Missed ${r.missed}")
+    m.panels[p].set_text(mut w, m.result[2], called)
+    m.panels[p].set_text(mut w, m.result[3], if more > 0 { "Best $best   $more more for the next rank" } else { "Best $best" })
+    m.panels[p].set_text(mut w, m.result[4], "Cut ${r.cut}   Through the middle ${r.critical}   Missed ${r.missed}")
+    m.panels[p].set_text(mut w, m.result[5], "Most in one swing ${r.longest}   In a row ${r.most}   Litres ${(r.litres + 0.5).to_u32()}")
+    let news = "All the blades are yours"
+    for i in 1..STEELS.to_u32() {
+        let need = steel_needs(i)
+        if cuts < need {
+            news = "${steel_name(i)} after ${need - cuts} more cuts"
+            break
+        }
+        if was < need {
+            news = "${steel_name(i)} are yours now: see Blades in the main menu"
+            break
+        }
+    }
+    m.panels[p].set_text(mut w, m.result[6], news)
 }
 
 /// Whether hand `i` may press now. Also remembers that its trigger was let go.

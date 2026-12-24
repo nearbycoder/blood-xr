@@ -1,0 +1,262 @@
+/// The house: rows of the dead in their best coats, who have paid to see this. They clap, they duck, they
+/// throw their hats, and the front row gets wet.
+///
+/// All of them are four draws. What one does is worked out from its number and the time, so nothing is kept
+/// for each but its place and how much blood is on it.
+namespace viscera
+
+const ROWS: u64 = 3
+const SEATS: [u64; 3] = [25, 29, 33]
+const HOUSE: u64 = 87
+/// They sit this far round to either side of where the player looks, in radians.
+const AROUND: f32 = 2.0
+/// Seconds that a hat is in the air.
+const HATS: f32 = 1.25
+
+@derive(Copy)
+priv struct Sitter {
+    at: math.Vec3 = math.Vec3.ZERO
+    face: math.Quat = math.Quat.IDENTITY
+    /// 0 to 1, different for each.
+    odd: f32 = 0.0
+    wet: f32 = 0.0
+    // Worked out again as it moves.
+    pos: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+}
+
+pub struct Crowd {
+    all: Vec<Sitter>
+    coats: bxr.Batch
+    skulls: bxr.Batch
+    hats: bxr.Batch
+    gloves: bxr.Batch
+    /// How pleased they are, 0 to 1, and how frightened.
+    pub cheer: f32
+    pub shock: f32
+    thrown: f32
+    clock: f32
+    turn: u64
+    /// Somebody got wet since the colours were last written.
+    stale: bool
+    on: bool
+    owed: f32
+    rng: bxr.anim.Rng
+}
+
+/// Somebody from the hips up, facing +Z, with the hollows of the eyes, which are as dark as the coat.
+priv fn coat_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    m.append(bxr.geo.lathe([
+        math.Vec2.new(0.21, 0.0), math.Vec2.new(0.20, 0.22), math.Vec2.new(0.225, 0.36), math.Vec2.new(0.17, 0.44), math.Vec2.new(0.065, 0.485), math.Vec2.new(0.05, 0.54)
+    ], 8), math.Transform.from_scale_rotation_translation(v3(1.0, 1.0, 0.62), math.Quat.IDENTITY, math.Vec3.ZERO))
+    for x in [-0.036f32, 0.036] { m.append(bxr.geo.sphere(1.0, 5, 3), math.Transform.from_scale_rotation_translation(v3(0.024, 0.027, 0.016), math.Quat.IDENTITY, v3(x, 0.622, 0.090))) }
+    m.append(bxr.geo.sphere(1.0, 4, 3), math.Transform.from_scale_rotation_translation(v3(0.011, 0.018, 0.012), math.Quat.IDENTITY, v3(0.0, 0.578, 0.099)))
+    m
+}
+
+/// A skull and a white collar.
+priv fn skull_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.sphere(1.0, 10, 7)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        // Round above, and narrow and forward at the jaw.
+        let low = ramp(0.05, -0.75, p.y)
+        m.set_position(i, v3(p.x * (0.088 - 0.030 * low), 0.63 + p.y * (0.100 + 0.022 * low), p.z * (0.103 - 0.030 * low) + 0.020 * low))
+    }
+    m.recompute_normals()
+    m.append(bxr.geo.lathe([math.Vec2.new(0.085, 0.455), math.Vec2.new(0.075, 0.515), math.Vec2.new(0.058, 0.520)], 7))
+    m
+}
+
+priv fn hat_mesh() -> bxr.geo.Mesh {
+    bxr.geo.lathe([
+        math.Vec2.new(0.0, -0.004), math.Vec2.new(0.142, 0.006), math.Vec2.new(0.088, 0.010), math.Vec2.new(0.084, 0.10), math.Vec2.new(0.094, 0.190), math.Vec2.new(0.0, 0.194)
+    ], 8, 0.4)
+}
+
+/// Both gloves, 1 to either side of the middle.
+priv fn gloves_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for x in [-1.0f32, 1.0] { m.append(bxr.geo.sphere(1.0, 5, 3), math.Transform.from_scale_rotation_translation(v3(0.32, 0.058, 0.036), math.Quat.IDENTITY, v3(x, 0.0, 0.0))) }
+    m
+}
+
+pub fn Crowd.new(mut w: bxr.World) -> Crowd {
+    let cloth = w.material(bxr.Material { roughness: 0.85 })
+    let bone = w.material(bxr.Material { roughness: 0.55 })
+    w.name_material(cloth, "coats and hats")
+    w.name_material(bone, "bones of the audience")
+    let all: Vec<Sitter> = []
+    let rng = bxr.anim.Rng.new(77)
+    for row in 0..ROWS {
+        for i in 0..SEATS[row] {
+            let u = (i.to_f32() + 0.5) / SEATS[row].to_f32() * 2.0 - 1.0
+            let a = u * AROUND + rng.range(-0.03, 0.03)
+            // The score hangs from the rail in front of these.
+            let gone = row == 0 && a.abs() < 0.24
+            let r = WALL + 0.66 + row.to_f32() * 1.05
+            let at = on_circle(r, a, if gone { -40.0 } else { WALL_TOP + 0.34 + row.to_f32() * 0.95 })
+            let face = math.Quat.from_rotation_y(std.f32.atan2(-at.x, -at.z - 1.0))
+            all.push(Sitter { at, face, odd: rng.unit() })
+        }
+    }
+    let c = Crowd {
+        coats: w.spawn_batch(w.mesh(coat_mesh()), cloth, HOUSE), skulls: w.spawn_batch(w.mesh(skull_mesh()), bone, HOUSE)
+        hats: w.spawn_batch(w.mesh(hat_mesh()), cloth, HOUSE), gloves: w.spawn_batch(w.mesh(gloves_mesh()), bone, HOUSE)
+        all, cheer: 0.0, shock: 0.0, thrown: 9.0, clock: 0.0, turn: 0, stale: true, on: true, owed: 0.0, rng
+    }
+    c.move_all(mut w, 1)
+    c
+}
+
+pub fn Crowd.show(mut c: Crowd, mut w: bxr.World, on: bool) {
+    c.on = on
+    for b in [c.coats, c.skulls, c.hats, c.gloves] { w.show_first(b, if on { HOUSE } else { 0 }) }
+}
+
+/// They liked that, this much. More than nearly all there is sends the hats up.
+pub fn Crowd.applaud(mut c: Crowd, much: f32) {
+    c.cheer = larger(c.cheer, smaller(much, 1.0))
+    if much >= 0.9 && c.thrown > HATS { c.thrown = 0.0 }
+}
+
+pub fn Crowd.gasp(mut c: Crowd) {
+    c.shock = 1.0
+    c.cheer = 0.0
+}
+
+/// Blood came over the rail at `at`.
+pub fn Crowd.splash(mut c: Crowd, at: math.Vec3, much: f32) {
+    let best: u64 = 0
+    let near: f32 = 9.0
+    for i in 0..HOUSE {
+        let d = c.all[i].at.distance_sq(at)
+        if d < near {
+            near = d
+            best = i
+        }
+    }
+    c.all[best].wet = smaller(c.all[best].wet + much, 1.0)
+    c.stale = true
+}
+
+/// Everybody in front gets some, those in the first row the most.
+pub fn Crowd.soak(mut c: Crowd, much: f32) {
+    let first: u64 = 0
+    for row in 0..ROWS {
+        for i in first..first + SEATS[row] {
+            if c.all[i].at.z < -1.5 { c.all[i].wet = smaller(c.all[i].wet + much * c.rng.range(0.1, 1.0) / (row + 1).to_f32(), 1.0) }
+        }
+        first += SEATS[row]
+    }
+    c.stale = true
+}
+
+pub fn Crowd.wash(mut c: Crowd) {
+    for i in 0..HOUSE { c.all[i].wet = 0.0 }
+    c.stale = true
+}
+
+/// How many have blood on them.
+pub fn Crowd.wet(c: Crowd) -> u64 {
+    let n: u64 = 0
+    for i in 0..HOUSE { if c.all[i].wet > 0.05 { n += 1 } }
+    n
+}
+
+/// Returns where somebody claps now, if anybody does.
+pub fn Crowd.step(mut c: Crowd, mut w: bxr.World, dt: f32) -> Option<math.Vec3> {
+    c.clock += dt
+    if c.clock > 600.0 { c.clock -= 600.0 }
+    c.cheer = larger(c.cheer - dt * 0.30, 0.0)
+    c.shock = larger(c.shock - dt * 0.9, 0.0)
+    c.thrown += dt
+    let heard: Option<math.Vec3> = .None
+    c.owed += dt * 15.0 * c.cheer
+    if c.owed >= 1.0 {
+        c.owed = 0.0
+        heard = .Some(c.all[c.rng.below(HOUSE.to_u32()).to_u64()].at)
+    }
+    if !c.on { return heard }
+    // Sitting still, a quarter of them at a time is enough to see them breathe.
+    let busy = c.cheer > 0.01 || c.shock > 0.01 || c.thrown < HATS + 0.2
+    c.move_all(mut w, if busy { 1 } else { 4 })
+    if c.stale { c.colour(mut w) }
+    heard
+}
+
+priv fn Crowd.move_all(mut c: Crowd, mut w: bxr.World, every: u64) {
+    c.turn = (c.turn + 1) % every
+    let from = c.turn
+    let cheer = c.cheer
+    let shock = c.shock
+    let clock = c.clock
+    for i in 0..HOUSE {
+        if i % every != from { continue }
+        let s = c.all[i]
+        let jump = std.f32.sin(clock * (6.0 + 2.0 * s.odd) + s.odd * 40.0).abs()
+        let up = cheer * jump * (0.04 + 0.14 * s.odd) - shock * 0.15 * (0.5 + s.odd)
+        let lean = std.f32.sin(clock * 0.8 + s.odd * 30.0) * 0.035 + 0.10 * cheer - 0.30 * shock
+        c.all[i].pos = s.at.add(v3(0.0, up, 0.0))
+        c.all[i].rot = s.face.mul(math.Quat.from_rotation_x(lean))
+    }
+    for b in [c.coats, c.skulls] {
+        w.edit_batch(b) { mut pos, mut rot, mut _size =>
+            for i in 0..HOUSE {
+                pos[i] = c.all[i].pos
+                rot[i] = c.all[i].rot
+            }
+        }
+    }
+    let t = c.thrown
+    w.edit_batch(c.hats) { mut pos, mut rot, mut size =>
+        for i in 0..HOUSE {
+            let s = c.all[i]
+            let on = s.pos.add(s.rot.mul_vec3(v3(0.0, 0.705, -0.012)))
+            // Three in four have one to throw.
+            let u = t - s.odd * 0.25
+            let flies = u > 0.0 && u < HATS - 0.25 && s.odd < 0.8
+            pos[i] = if flies { on.add(v3(0.0, u * (HATS - 0.25 - u) * 4.6, 0.0)) } else { on }
+            rot[i] = if flies { s.rot.mul(math.Quat.from_rotation_x(u * std.f32.TAU / (HATS - 0.25))) } else { s.rot }
+            size[i] = v3(1.0, if s.odd < 0.35 { 0.55 } else { 1.0 }, 1.0)
+        }
+    }
+    w.edit_batch(c.gloves) { mut pos, mut rot, mut size =>
+        for i in 0..HOUSE {
+            let s = c.all[i]
+            let claps = std.f32.sin(clock * (15.0 + 5.0 * s.odd) + s.odd * 50.0).abs()
+            let wide = 0.155 + (0.030 + 0.075 * claps - 0.155) * unit(cheer * 4.0) * (1.0 - shock)
+            pos[i] = s.pos.add(s.rot.mul_vec3(v3(0.0, 0.27 + 0.16 * unit(cheer * 3.0) + 0.24 * shock, 0.215)))
+            rot[i] = s.rot
+            size[i] = v3(wide, 1.0, 1.0)
+        }
+    }
+}
+
+priv fn Crowd.colour(mut c: Crowd, mut w: bxr.World) {
+    c.stale = false
+    let coats = w.colors(c.coats)
+    for i in 0..HOUSE { coats[i] = stained(coat_of(c.all[i].odd), c.all[i].wet, 0.9) }
+    let hats = w.colors(c.hats)
+    for i in 0..HOUSE { hats[i] = stained(v3(0.020, 0.018, 0.020).lerp(coat_of(c.all[i].odd), 0.35), c.all[i].wet, 0.7) }
+    let skulls = w.colors(c.skulls)
+    for i in 0..HOUSE { skulls[i] = stained(v3(0.62, 0.53, 0.37).scale(0.75 + 0.35 * c.all[i].odd), c.all[i].wet, 0.85) }
+    let gloves = w.colors(c.gloves)
+    for i in 0..HOUSE { gloves[i] = stained(v3(0.70, 0.66, 0.56), c.all[i].wet, 1.0) }
+}
+
+/// Sober cloth: green, brown, wine, grey.
+priv fn coat_of(odd: f32) -> math.Vec3 {
+    match (odd * 97.0).to_u32() % 4 {
+        0 => v3(0.030, 0.060, 0.050)
+        1 => v3(0.090, 0.055, 0.030)
+        2 => v3(0.085, 0.022, 0.034)
+        _ => v3(0.045, 0.048, 0.062)
+    }
+}
+
+priv fn stained(c: math.Vec3, wet: f32, most: f32) -> u32 {
+    let d = c.lerp(v3(0.36, 0.006, 0.010), wet * most)
+    bxr.rgba(d.x, d.y, d.z, 1.0)
+}
