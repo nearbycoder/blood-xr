@@ -429,7 +429,7 @@ A thing with a body casts a soft shadow on whatever is under it: a few dark card
 
 Where things come to rest is kept with the other changes, so they lie there on the next visit.
 
-In the Playground, twelve chairs of six parts took 3 µs more of a frame at rest, and 0.2 ms at worst while they were knocked about. That was in Node on an Apple M5 Max, not in a headset.
+Twelve chairs of six parts, with their shadows, took 4 to 6 µs more of a frame at rest, and 0.2 ms while they were knocked about. An own world with nothing in it takes 0.2 µs more than without all this. Finding the shape of a thing with 29,000 triangles took 9 ms, once, as it arrived. That was in Node on an Apple M5 Max, not in a headset.
 
 The Playground, the Workbench and people's own new worlds do this. An own world only has it in the build that can be changed, so visitors who change nothing don't download it. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
 
