@@ -1,0 +1,287 @@
+/// What a gun needs next before it can fire. The glowing hint shows it, easy hands do it, and so does the R key
+/// on a page. It only reads the gun, so it is right in whatever mess somebody has made.
+namespace dry_fire
+
+@derive(Copy, Eq)
+pub enum Step {
+    /// Ready.
+    Fire
+    Safety
+    /// Let the empty magazine out.
+    TakeOut
+    PutIn
+    /// Draw the slide or bolt and let it go.
+    Rack
+    /// Let a slide go that is held open.
+    Slide
+    Open
+    /// Push out the fired cases.
+    Empty
+    Load
+    /// Turn the cylinder on to the next chamber.
+    Turn
+    Shut
+    /// Work the pump or the lever.
+    Work
+    Cock
+    Powder
+    Ram
+    Prime
+}
+
+priv fn any(w: Works, a: Arm, what: u8) -> bool {
+    for i in 0..a.chambers.to_u64() { if w.chamber[i] == what { return true } }
+    false
+}
+
+/// `fill` goes on until it is full.
+pub fn next_step(a: Arm, w: Works, fill: bool) -> Step {
+    if w.safe { return .Safety }
+    let live = w.chamber[0] == LIVE
+    match a.action {
+        .Slide => {
+            if a.feed == .Clip {
+                if !w.loaded && !live && w.face != LIVE { return if w.caught { .PutIn } else { .Rack } }
+                if w.caught { return .Slide }
+                return if live && w.cocked { .Fire } else { .Rack }
+            }
+            if a.open_bolt {
+                if !w.loaded { return .PutIn }
+                if w.rounds == 0 { return .TakeOut }
+                return if w.cocked { .Fire } else { .Rack }
+            }
+            if live && !fill { return if w.cocked { .Fire } else if a.hammer { .Cock } else { .Rack } }
+            if live && w.loaded && w.rounds > 0 { return if w.cocked { .Fire } else { .Rack } }
+            if w.loaded && w.rounds == 0 { return .TakeOut }
+            if !w.loaded { return .PutIn }
+            if w.caught { return .Slide }
+            .Rack
+        }
+        .Revolver => {
+            let full = !any(w, a, EMPTY) && !any(w, a, SPENT)
+            if a.has(CRANE) {
+                if w.free { return if any(w, a, SPENT) { .Empty } else if any(w, a, EMPTY) { .Load } else { .Shut } }
+                return if any(w, a, LIVE) && !(fill && !full) { .Fire } else { .Open }
+            }
+            if w.at[GATE] > a.to(GATE) * 0.5 {
+                if full { return .Shut }
+                return match w.chamber[w.standing(a, 1)] { 0 => .Load, 2 => .Empty, _ => .Turn }
+            }
+            if !any(w, a, LIVE) || (fill && !full) { return .Open }
+            if w.cocked { .Fire } else { .Cock }
+        }
+        .Pump | .Lever => {
+            if w.at[WORK] > a.to(WORK) * 0.05 { return .Work }
+            if fill && w.rounds < a.holds { return .Load }
+            if live { return if w.cocked { .Fire } else if a.hammer { .Cock } else { .Work } }
+            if w.rounds == 0 { .Load } else { .Work }
+        }
+        .Break => {
+            if w.free { return if any(w, a, SPENT) { .Open } else if any(w, a, EMPTY) { .Load } else { .Shut } }
+            if (w.cocked && live) || (w.cocked_2 && w.chamber[1] == LIVE) { if !(fill && any(w, a, SPENT)) { return .Fire } }
+            .Open
+        }
+        .Bolt => {
+            let shut = w.at[HANDLE] < a.to(HANDLE) * 0.08
+            // A round on its way in goes all the way in.
+            if w.face == LIVE || live && !shut { return .Shut }
+            if w.breech_open(a) { return if w.rounds == 0 || fill && w.rounds < a.holds { .Load } else { .Shut } }
+            if live && w.cocked && !(fill && w.rounds == 0) { return if shut { .Fire } else { .Shut } }
+            .Open
+        }
+        .Flint => {
+            if w.powder < 0.85 && w.ball == 0.0 { return .Powder }
+            if w.ball == 0.0 { return .Load }
+            if w.ball < 1.0 { return .Ram }
+            let open = w.at[FRIZZEN] > a.to(FRIZZEN) * 0.5
+            if !w.primed { return if open { .Prime } else { .Open } }
+            if open { return .Shut }
+            if w.cocked { .Fire } else { .Cock }
+        }
+    }
+}
+
+/// Where that is done, in the gun's own space.
+pub fn Gun.place_of(g: Gun, s: Step) -> math.Vec3 {
+    let a: view Arm = g.arm
+    match s {
+        .Fire => a.guard
+        .Safety => g.hold_of(SAFETY)
+        .TakeOut => if a.has(RELEASE) { g.hold_of(RELEASE) } else { a.magwell.pos }
+        .PutIn => a.magwell.pos
+        .Rack => if a.has(CHARGING) { g.hold_of(CHARGING) } else { g.hold_of(BOLT) }
+        .Slide => if a.has(CATCH) { g.hold_of(CATCH) } else { a.magwell.pos }
+        .Open => if a.action == .Bolt { g.hold_of(HANDLE) } else if a.action == .Flint { g.hold_of(FRIZZEN) } else if a.has(GATE) { g.hold_of(GATE) } else { g.hold_of(RELEASE) }
+        .Empty => g.hold_of(EJECTOR)
+        .Load => g.mouth()
+        .Turn => g.hold_of(CYLINDER)
+        .Shut => match a.action {
+            .Revolver => if a.has(CRANE) { g.hold_of(CYLINDER) } else { g.hold_of(GATE) }
+            .Break => g.hold_of(BARREL)
+            .Flint => g.hold_of(FRIZZEN)
+            _ => g.hold_of(HANDLE)
+        }
+        .Work => g.hold_of(WORK)
+        .Cock => g.hold_of(HAMMER)
+        .Powder | .Ram => a.muzzle
+        .Prime => g.pan()
+    }
+}
+
+/// The priming pan of a flintlock.
+pub fn Gun.pan(g: Gun) -> math.Vec3 { g.arm.parts[FRIZZEN].pivot.add(v3(0.0, 0.004, 0.012)) }
+
+/// The middle of a round's base when it is in a chamber.
+pub fn Gun.chamber_at(g: Gun, i: u64) -> bxr.input.Pose {
+    let a: view Arm = g.arm
+    if a.feed == .Cylinder {
+        let axis = a.parts[CYLINDER].pivot
+        let turn = math.Quat.from_rotation_z(-std.f32.TAU / a.chambers.to_f32() * i.to_f32())
+        let at = axis.add(turn.mul_vec3(v3(0.0, a.chamber.y - axis.y, 0.0)))
+        return g.part(CYLINDER).compose(still(v3(at.x, at.y, a.chamber.z)))
+    }
+    if a.feed == .Barrels { return g.part(BARREL).compose(still(if i == 1 { a.chamber_2 } else { a.chamber })) }
+    still(a.chamber)
+}
+
+/// Where the next loose round goes in.
+pub fn Gun.mouth(g: Gun) -> math.Vec3 {
+    let a: view Arm = g.arm
+    match a.feed {
+        .Cylinder => {
+            if a.has(GATE) { return a.gate.pos }
+            for i in 0..a.chambers.to_u64() { if g.works.chamber[i] == EMPTY { return g.chamber_at(i).pos } }
+            g.chamber_at(0).pos
+        }
+        .Barrels => g.chamber_at(if g.works.chamber[0] == EMPTY { 0 } else { 1 }).pos
+        .Tube => if g.works.breech_open(a) { a.eject.pos } else { a.gate.pos }
+        .Muzzle => a.muzzle
+        _ => a.gate.pos
+    }
+}
+
+/// Which chamber that is.
+pub fn Gun.place(g: Gun) -> u64 {
+    let a: view Arm = g.arm
+    if a.feed == .Cylinder && a.has(GATE) { return g.works.standing(a, 1) }
+    for i in 0..a.chambers.to_u64() { if g.works.chamber[i] == EMPTY { return i } }
+    0
+}
+
+/// A few words for each, for the page and the card on the bench.
+pub fn words_for(a: Arm, s: Step) -> str {
+    match s {
+        .Fire => "Ready"
+        .Safety => "Safety off"
+        .TakeOut => "Let the magazine drop"
+        .PutIn => if a.feed == .Clip { "Press a full clip in from above" } else { "Put in a full magazine" }
+        .Rack => if a.feed == .Clip { "Pull the bolt all the way back" } else { "Draw it back and let go" }
+        .Slide => "Let the slide go"
+        .Open => match a.action { .Bolt => "Bolt up, then back", .Break => "Lever over, and let it fall open", .Flint => "Open the pan", _ => if a.has(GATE) { "Open the gate" } else { "Swing the cylinder out" } }
+        .Empty => "Push the cases out"
+        .Load => match a.feed { .Tube => "Push rounds into the gate", .Fixed => "Press a strip of rounds down", .Muzzle => "Set a ball on the muzzle", .Barrels => "Two shells", _ => "Load the chambers" }
+        .Turn => "Turn the cylinder on"
+        .Shut => match a.action { .Bolt => "Bolt forward, then down", .Flint => "Close the pan", _ => "Close it" }
+        .Work => if a.action == .Pump { "Pump it: back, then forward" } else { "Lever down, and up again" }
+        .Cock => "Thumb the hammer back"
+        .Powder => "Pour powder down the barrel"
+        .Ram => "Ram the ball home"
+        .Prime => "A little powder in the pan"
+    }
+}
+
+// ── Easy hands ─────────────────────────────────────────────────────────────────────────────────
+
+/// Does one step after another at a practised pace.
+@derive(Copy)
+pub struct Auto {
+    pub on: bool = false
+    pub fill: bool = false
+    pub step: Step = .Fire
+    pub t: f32 = 0.0
+    beat: f32 = 0.0
+}
+
+priv fn past(was: f32, t: f32, at: f32) -> bool { was < at && t >= at }
+
+/// What the hands of somebody practised do this frame. Magazines are the game's to move; the rest is done
+/// here, through the same `Touch` that real hands use. Returns whether a round was pushed in.
+pub fn Auto.work(mut q: Auto, a: Arm, mut w: Works, mut t: Touch, place: u64, dt: f32) -> bool {
+    let s = next_step(a, w, q.fill)
+    if s == .Fire { q.on = false; q.step = s; return false }
+    if s != q.step { q.step = s; q.t = 0.0; q.beat = 0.0 }
+    let was = q.t
+    q.t += dt
+    // Out for a sixth of a second, let go, and again if that wasn't enough.
+    let out = std.f32.min(q.t / 0.15, 1.0)
+    match s {
+        .Safety => { if past(was, q.t, 0.10) { t.safety = true } }
+        .TakeOut => { if past(was, q.t, 0.05) { t.release = true } }
+        .PutIn => {}
+        .Rack => {
+            let role = if a.has(CHARGING) { CHARGING } else { BOLT }
+            let hold: f32 = if a.feed == .Clip { 0.30 } else { 0.19 }
+            // One that is still on its way forward may well arrive.
+            if was == 0.0 && w.at[BOLT] > a.to(BOLT) * 0.02 && w.vel[BOLT] < -0.01 { q.t = 0.0; return false }
+            if q.t < hold { t.held[role] = true; t.to[role] = a.to(role) * out }
+            if q.t > 0.55 { q.t = 0.0 }
+        }
+        .Slide => { if past(was, q.t, 0.10) { t.stop = true; if a.feed == .Clip { w.caught = false } }; if q.t > 0.5 { q.t = 0.0 } }
+        .Open => {
+            if a.action == .Bolt {
+                t.held[HANDLE] = true
+                t.held[BOLT] = true
+                t.to[HANDLE] = a.to(HANDLE) * std.f32.min(q.t / 0.12, 1.0)
+                t.to[BOLT] = a.to(BOLT) * std.f32.clamp((q.t - 0.15) / 0.13, 0.0, 1.0)
+            } else {
+                if past(was, q.t, 0.08) { t.release = true }
+                if a.action == .Break && q.t > 0.12 { t.held[BARREL] = true; t.to[BARREL] = a.to(BARREL) * std.f32.min((q.t - 0.12) / 0.2, 1.0) }
+                if q.t > 0.7 { q.t = 0.0 }
+            }
+        }
+        .Empty => {
+            if a.has(CRANE) && w.at[CRANE] < a.to(CRANE) * 0.9 { t.held[CRANE] = true; t.to[CRANE] = a.to(CRANE); q.t = 0.0 }
+            else if q.t < 0.2 { t.held[EJECTOR] = true; t.to[EJECTOR] = a.to(EJECTOR) * std.f32.min(q.t / 0.12, 1.0) }
+            if q.t > 0.34 { q.t = 0.0 }
+        }
+        .Load => {
+            if a.has(CRANE) && !w.chambers_open(a) { t.held[CRANE] = true; t.to[CRANE] = a.to(CRANE); q.beat = 0.0; return false }
+            if a.action == .Break && w.at[BARREL] < a.to(BARREL) * 0.9 { t.held[BARREL] = true; t.to[BARREL] = a.to(BARREL); return false }
+            if a.action == .Bolt { t.held[HANDLE] = true; t.held[BOLT] = true; t.to[HANDLE] = a.to(HANDLE); t.to[BOLT] = a.to(BOLT) }
+            if a.action == .Break { t.held[BARREL] = true; t.to[BARREL] = a.to(BARREL) }
+            q.beat += dt
+            let pace: f32 = match a.feed { .Tube => 0.30, .Cylinder => 0.09, .Fixed => 0.09, _ => 0.22 }
+            if q.beat > pace { q.beat = 0.0; return w.push_in(a, place) }
+        }
+        .Turn => { if past(was, q.t, 0.07) { t.stop = true }; if q.t > 0.1 { q.t = 0.0 } }
+        .Shut => {
+            let back = std.f32.max(1.0 - q.t / 0.16, 0.0)
+            match a.action {
+                .Bolt => {
+                    t.held[HANDLE] = true
+                    t.held[BOLT] = true
+                    t.to[BOLT] = a.to(BOLT) * back
+                    t.to[HANDLE] = a.to(HANDLE) * std.f32.clamp(1.0 - (q.t - 0.24) / 0.10, 0.0, 1.0)
+                }
+                .Break => { t.held[BARREL] = true; t.to[BARREL] = a.to(BARREL) * back }
+                .Revolver => { if a.has(CRANE) { t.held[CRANE] = true; t.to[CRANE] = a.to(CRANE) * back } else if past(was, q.t, 0.1) { t.release = true } }
+                _ => { if past(was, q.t, 0.1) { t.release = true } }
+            }
+            if q.t > 0.8 { q.t = 0.0 }
+        }
+        .Work => {
+            // Both ways at the pace of an arm.
+            let k = if q.t < 0.17 { q.t / 0.15 } else { 1.0 - (q.t - 0.17) / 0.15 }
+            if w.at[WORK] < a.to(WORK) * 0.04 && q.t < 0.05 { t.stop = true }
+            t.held[WORK] = true
+            t.to[WORK] = a.to(WORK) * std.f32.clamp(k, 0.0, 1.0)
+            if q.t > 0.42 { q.t = 0.0 }
+        }
+        .Cock => { if past(was, q.t, 0.08) { t.thumb = true }; if q.t > 0.4 { q.t = 0.0 } }
+        .Powder => { w.powder = std.f32.min(w.powder + dt / 0.7, 1.0) }
+        .Ram => { w.ball = std.f32.min(w.ball + dt / 0.4, 1.0) }
+        .Prime => { if q.t > 0.3 { w.primed = true } }
+        .Fire => {}
+    }
+    false
+}

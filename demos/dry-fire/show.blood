@@ -1,0 +1,271 @@
+/// What a shot leaves to be seen: fire at the muzzle, smoke that hangs in the light, sparks, dust, splinters,
+/// shards, holes in the wood, and the soft shadows that put things on the bench.
+namespace dry_fire
+
+@derive(Copy)
+priv struct Flame { at: bxr.input.Pose, age: f32, size: f32, turn: f32 }
+@derive(Copy)
+priv struct Puff { pos: math.Vec3, vel: math.Vec3, age: f32, life: f32, size: f32, grow: f32, turn: f32, dark: f32, hue: u32 }
+
+@derive(Copy, Eq)
+pub enum Crumb { Spark, Dust, Splinter, Shard, Flesh, Paper }
+
+@derive(Copy)
+priv struct Fly { pos: math.Vec3, vel: math.Vec3, rot: math.Quat, spin: math.Vec3, age: f32, life: f32, size: math.Vec3, color: u32, kind: Crumb, lies: bool }
+
+/// Lead on steel, which moves with it.
+@derive(Copy)
+priv struct Splash { gong: u32, x: f32, y: f32, size: f32 }
+
+const PUFFS: u64 = 48
+const FLIES: u64 = 260
+const MARKS: u64 = 120
+
+pub struct Show {
+    flames: Vec<Flame> = []
+    puffs: Vec<Puff> = []
+    flies: Vec<Fly> = []
+    splashes: Vec<Splash> = []
+    marks: Vec<bxr.Entity> = []
+    mark: u64 = 0
+    fire: Pen
+    smoke: Pen
+    hot: Pen
+    chips: Pen
+    lead: Pen
+    pub shade: Pen
+    /// The rings and arrows that show what to do next.
+    pub hint: Pen
+    pub rng: bxr.anim.Rng
+    /// How much of all this to draw, from the headset's menu.
+    pub plenty: f32 = 1.0
+    /// Light that the last shot threw on the room.
+    lit: f32 = 0.0
+    lit_at: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn Show.new(mut w: bxr.World, l: Look) -> Show {
+    let s = Show {
+        fire: Pen.new(mut w, l.card, l.flame, 24), smoke: Pen.new(mut w, l.card, l.smoke, PUFFS), hot: Pen.new(mut w, l.rod, w.material(bxr.Material {
+            shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_ROUND, color: v3(1.0, 1.0, 1.0)
+        }), 120)
+        chips: Pen.new(mut w, l.box, l.dull, 200), lead: Pen.new(mut w, l.sheet, l.hole, 40), shade: Pen.new(mut w, l.sheet, l.shade, 90)
+        hint: Pen.new(mut w, l.rod, l.glow_soft, 40), rng: bxr.anim.Rng.new(4021)
+    }
+    for _ in 0..MARKS {
+        let e = w.spawn(l.sheet, l.hole, math.Vec3.ZERO)
+        w.set_shown(e, false)
+        w.set_pickable(e, false)
+        s.marks.push(e)
+    }
+    s.flames.reserve(8)
+    s.puffs.reserve(PUFFS)
+    s.flies.reserve(FLIES)
+    s.splashes.reserve(40)
+    s
+}
+
+fn Show.any(mut s: Show) -> math.Vec3 { v3(s.rng.range(-1.0, 1.0), s.rng.range(-1.0, 1.0), s.rng.range(-1.0, 1.0)) }
+
+pub fn Show.puff(mut s: Show, pos: math.Vec3, vel: math.Vec3, life: f32, size: f32, grow: f32, dark: f32, hue: u32 = 0xd8cfc2) {
+    if s.puffs.len() >= PUFFS {
+        // The oldest is nearly gone anyway.
+        let k: u64 = 0
+        for i in 1..s.puffs.len() { if s.puffs[i].age / s.puffs[i].life > s.puffs[k].age / s.puffs[k].life { k = i } }
+        s.puffs[k] = s.puffs[s.puffs.len() - 1]
+        s.puffs.truncate(PUFFS - 1)
+    }
+    s.puffs.push(Puff { pos, vel, age: 0.0, life, size, grow, turn: s.rng.unit() * std.f32.TAU, dark, hue })
+}
+
+pub fn Show.fling(mut s: Show, kind: Crumb, pos: math.Vec3, vel: math.Vec3, life: f32, size: math.Vec3, color: u32) {
+    if s.flies.len() >= FLIES { return }
+    let turn = s.any().normalize_or_zero()
+    let spin = s.any().scale(22.0)
+    s.flies.push(Fly { pos, vel, rot: math.Quat.from_axis_angle(if turn.length_sq() < 0.5 { math.Vec3.Y } else { turn }, s.rng.unit() * 6.0), spin, age: 0.0, life, size, color, kind, lies: false })
+}
+
+/// Fire and smoke at a muzzle that points along `at`'s -Z.
+pub fn Show.muzzle(mut s: Show, at: bxr.input.Pose, r: Round, share: f32, carry: math.Vec3) {
+    let big = std.f32.clamp(std.f32.sqrt(r.powder / 0.0016), 0.45, 1.6) * share
+    if s.flames.len() < 8 { s.flames.push(Flame { at, age: 0.0, size: big, turn: s.rng.unit() * 6.0 }) }
+    s.lit = 1.0
+    s.lit_at = at.point(v3(0.0, 0.05, -0.25))
+    let way = at.forward()
+    let n = if r.case < 0.002 { 9u64 } else { 3u64 }
+    for i in 0..n {
+        let k = (i + 1).to_f32()
+        let out = way.scale(2.6 / k * big).add(s.any().scale(0.22)).add(carry)
+        s.puff(at.point(v3(0.0, 0.0, -0.05 * k * big)), out, 0.9 + 0.5 * k * 0.3 + (if n > 3 { 1.6 } else { 0.0 }), 0.06 * big, 0.42 * big, if n > 3 { 0.55 } else { 0.30 })
+    }
+    for _ in 0..(5.0 * big * s.plenty).to_u64() {
+        s.fling(.Spark, at.pos, way.scale(s.rng.range(6.0, 15.0)).add(s.any().scale(2.4)), s.rng.range(0.04, 0.12), v3(0.0022, 0.030, 0.0022), bxr.rgba(9.0, 4.2, 1.2, 1.0))
+    }
+}
+
+/// A hole or a scar on something that stays where it is.
+pub fn Show.scar(mut s: Show, mut w: bxr.World, at: math.Vec3, normal: math.Vec3, size: f32) {
+    let e = s.marks[s.mark]
+    s.mark = (s.mark + 1) % MARKS
+    w.set_pos(e, at.add(normal.scale(0.0022 + 0.00002 * s.mark.to_f32())))
+    w.set_rot(e, math.Quat.from_rotation_arc(math.Vec3.Y, normal))
+    w.set_scale(e, v3(size, 1.0, size))
+    w.set_shown(e, true)
+}
+
+pub fn Show.clean(mut s: Show, mut w: bxr.World) { for e in s.marks { w.set_shown(e, false) }; s.splashes.clear() }
+
+/// What a hit throws up, by what was hit.
+pub fn Show.impact(mut s: Show, mut w: bxr.World, h: Hit, gongs: [Gong]) {
+    let out = h.normal
+    let back = h.way.sub(out.scale(2.0 * h.way.dot(out)))
+    let far = h.at.distance(s.lit_at)
+    let n = (std.f32.clamp(h.mass * h.speed * 3.0, 3.0, 12.0) * s.plenty * (if far > 30.0 { 0.5 } else { 1.0 })).to_u64()
+    match h.stuff {
+        .Steel => {
+            for _ in 0..n { s.fling(.Spark, h.at, back.scale(s.rng.range(1.0, 7.0)).add(s.any().scale(4.0)), s.rng.range(0.08, 0.30), v3(0.004, 0.05, 0.004), bxr.rgba(8.0, 4.6, 1.6, 1.0)) }
+            s.puff(h.at, out.scale(0.6), 0.5, 0.06, 0.4, 0.5, 0x9a9a9c)
+            if h.met == .Gong {
+                let g: view Gong = gongs[h.index]
+                let tilt = math.Quat.from_rotation_x(-g.angle)
+                let p = tilt.mul_vec3(h.at.sub(g.middle()))
+                if s.splashes.len() >= 40 { for i in 1..s.splashes.len() { s.splashes[i - 1] = s.splashes[i] }; s.splashes.truncate(39) }
+                s.splashes.push(Splash { gong: h.index.to_u32(), x: p.x, y: p.y, size: 0.05 + s.rng.unit() * 0.03 })
+            } else if h.met == .Block { s.scar(mut w, h.at, out, 0.045) }
+        }
+        .Concrete | .Earth => {
+            let earth = h.stuff == .Earth
+            let hue: u32 = if earth { 0x7a6248 } else { 0xb3aa9c }
+            for _ in 0..n { s.fling(.Dust, h.at, out.scale(s.rng.range(1.0, 5.0)).add(back.scale(1.2)).add(s.any().scale(1.6)), s.rng.range(0.3, 0.9), v3(0.012, 0.010, 0.014).scale(s.rng.range(0.4, 1.4)), tint(hue, 0.7)) }
+            let big: f32 = if earth { 1.5 } else { 1.0 }
+            s.puff(h.at.add(out.scale(0.05)), out.scale(1.5).add(math.Vec3.Y.scale(0.5)), 1.1 * big, 0.10 * big, 0.9 * big, 0.7, hue)
+            if !earth { s.scar(mut w, h.at, out, 0.05) }
+        }
+        .Wood => {
+            for _ in 0..n { s.fling(.Splinter, h.at, out.scale(s.rng.range(1.0, 4.0)).add(s.any().scale(1.6)), s.rng.range(0.4, 0.9), v3(0.003, 0.003, s.rng.range(0.012, 0.045)), tint(0xb98a55)) }
+            s.puff(h.at, out.scale(0.7), 0.6, 0.05, 0.35, 0.45, 0xb59a78)
+            s.scar(mut w, h.at, out, h.radius * 5.0)
+        }
+        .Paper => { for _ in 0..2u64 { s.fling(.Paper, h.at, h.way.scale(2.0).add(s.any().scale(0.8)), 1.2, v3(0.008, 0.0006, 0.007), tint(0xe6dabd)) } }
+        .Glass | .Fruit => {}
+    }
+}
+
+/// A bottle or a melon goes in every direction.
+pub fn Show.burst(mut s: Show, at: math.Vec3, way: math.Vec3, kind: PropKind, hue: u32) {
+    if kind == .Melon {
+        for i in 0..(34.0 * s.plenty).to_u64() {
+            let rind = i % 3 == 0
+            let d = s.any()
+            let size = if rind { v3(0.045, 0.008, 0.040) } else { v3(0.026, 0.020, 0.024) }
+            s.fling(.Flesh, at.add(d.scale(0.07)), d.scale(3.4).add(way.scale(s.rng.range(0.0, 5.0))).add(v3(0.0, 1.6, 0.0)), s.rng.range(1.2, 3.0), size.scale(s.rng.range(0.6, 1.5)), tint(if rind { 0x3f6b2a } else if i % 7 == 0 { 0x1b1410 } else { 0xd8383a }))
+        }
+        for _ in 0..3u64 { s.puff(at, s.any().scale(0.8).add(way), 0.6, 0.12, 1.0, 0.6, 0xe0605a) }
+        return
+    }
+    for _ in 0..(26.0 * s.plenty).to_u64() {
+        let d = s.any()
+        s.fling(.Shard, at.add(v3(d.x * 0.03, d.y * 0.12, d.z * 0.03)), d.scale(2.2).add(way.scale(s.rng.range(0.0, 3.4))).add(v3(0.0, 0.7, 0.0)), s.rng.range(1.0, 2.6), v3(s.rng.range(0.008, 0.032), 0.0022, s.rng.range(0.008, 0.026)), tint(hue, 1.5))
+    }
+}
+
+/// The surface below a point: the bench, or the floor.
+pub fn ground_under(p: math.Vec3) -> f32 {
+    if (p.x - BENCH.x).abs() < BENCH_HALF.x && (p.z - BENCH.z).abs() < BENCH_HALF.y && p.y > BENCH_TOP - 0.02 { BENCH_TOP } else { 0.0 }
+}
+
+/// A soft shadow under something `wide` and `long`, whose long side runs along `way`.
+pub fn Show.shadow(mut s: Show, mut w: bxr.World, at: math.Vec3, way: math.Vec3, wide: f32, long: f32) {
+    let floor = ground_under(at)
+    let up = at.y - floor
+    if up > 0.55 || at.z < FRONT - 1.0 { return }
+    let k = std.f32.max(1.0 - up / 0.55, 0.0)
+    let flat = v3(way.x, 0.0, way.z)
+    let q = if flat.length() > 0.05 { frame(flat, math.Vec3.Y) } else { math.Quat.IDENTITY }
+    let soft = 0.03 + up * 0.5
+    // The colour's alpha is how dark it is.
+    s.shade.put(mut w, v3(at.x, floor + 0.0016, at.z), q, v3((wide + soft) * 1.5, 1.0, (long * std.f32.max(flat.length(), 0.25) + soft) * 1.35), bxr.rgba(1.0, 1.0, 1.0, k * k * 0.72), 0.0)
+}
+
+pub fn Show.step(mut s: Show, mut w: bxr.World, eye: math.Vec3, gongs: [Gong], dt: f32) {
+    let i: u64 = 0
+    while i < s.flames.len() {
+        let f = s.flames[i]
+        let k = f.age / 0.045
+        if k >= 1.0 { s.flames[i] = s.flames[s.flames.len() - 1]; s.flames.truncate(s.flames.len() - 1); continue }
+        let a = 1.0 - k
+        let c = bxr.rgba(1.0, 1.0, 1.0, a)
+        let size = f.size * (0.7 + k * 0.5)
+        // One that looks at the shooter, and two that cross along the barrel.
+        let front = f.at.point(v3(0.0, 0.0, -0.05 * size))
+        let look = frame(eye.sub(front).normalize_or_zero(), math.Vec3.Y).mul(math.Quat.from_rotation_z(f.turn))
+        s.fire.put(mut w, front, look, v3(0.30, 0.30, 1.0).scale(size), c, 0.0)
+        for q in 0..2u64 {
+            let side = f.at.rot.mul(math.Quat.from_rotation_z(q.to_f32() * std.f32.HALF_PI + f.turn)).mul(math.Quat.from_rotation_y(std.f32.HALF_PI))
+            s.fire.put(mut w, f.at.point(v3(0.0, 0.0, -0.15 * size)), side, v3(0.44, 0.13, 1.0).scale(size), c, 0.0)
+        }
+        s.flames[i].age += dt
+        i += 1
+    }
+    s.fire.done(mut w)
+    // The room lights up with it.
+    w.env.lamp = if s.lit > 0.02 { bxr.Lamp { pos: s.lit_at, reach: 5.0, color: v3(7.0, 4.2, 1.9).scale(s.lit) } } else { bxr.Lamp {} }
+    s.lit = if s.lit > 0.02 { s.lit * std.f32.max(1.0 - dt * 26.0, 0.0) } else { 0.0 }
+
+    i = 0
+    while i < s.puffs.len() {
+        let p = s.puffs[i]
+        p.age += dt
+        if p.age >= p.life { s.puffs[i] = s.puffs[s.puffs.len() - 1]; s.puffs.truncate(s.puffs.len() - 1); continue }
+        // Air stops it at once; then it rises and drifts with the evening.
+        p.vel = p.vel.scale(std.f32.max(1.0 - 5.0 * dt, 0.0)).add(v3(0.10, 0.16, 0.03).scale(dt))
+        p.pos = p.pos.add(p.vel.scale(dt))
+        s.puffs[i] = p
+        let k = p.age / p.life
+        let size = p.size + p.grow * (1.0 - (1.0 - k) * (1.0 - k))
+        let there = std.f32.min(k * 9.0, 1.0) * (1.0 - k) * (1.0 - k) * p.dark
+        let c = linear(p.hue)
+        let q = frame(eye.sub(p.pos).normalize_or_zero(), math.Vec3.Y).mul(math.Quat.from_rotation_z(p.turn + k * 0.7))
+        s.smoke.put(mut w, p.pos, q, v3(size, size, 1.0), bxr.rgba(c.x, c.y, c.z, there), 0.0)
+        i += 1
+    }
+    s.smoke.done(mut w)
+
+    i = 0
+    while i < s.flies.len() {
+        let b = s.flies[i]
+        b.age += dt
+        if b.age >= b.life { s.flies[i] = s.flies[s.flies.len() - 1]; s.flies.truncate(s.flies.len() - 1); continue }
+        if !b.lies {
+            b.vel = b.vel.scale(std.f32.max(1.0 - (if b.kind == .Spark { 3.0 } else if b.kind == .Paper { 5.0 } else { 0.7 }) * dt, 0.0))
+            b.vel.y -= 9.81 * dt
+            b.pos = b.pos.add(b.vel.scale(dt))
+            if b.pos.y < 0.006 {
+                b.pos.y = 0.006
+                if b.vel.y.abs() > 1.2 { b.vel = v3(b.vel.x * 0.5, -b.vel.y * 0.28, b.vel.z * 0.5) } else { b.lies = b.kind != .Spark }
+            }
+            let turn = b.spin.length()
+            if turn > 0.01 { b.rot = math.Quat.from_axis_angle(b.spin.scale(1.0 / turn), turn * dt).mul(b.rot).normalize_or_identity() }
+        }
+        s.flies[i] = b
+        let left = 1.0 - b.age / b.life
+        if b.kind == .Spark {
+            let v = b.vel.length()
+            if v > 0.05 { s.hot.put(mut w, b.pos, along(b.vel), v3(b.size.x, b.size.y * std.f32.clamp(v * 0.25, 0.2, 1.6), b.size.z).scale(std.f32.min(left * 2.0, 1.0)), b.color, b.size.x * 0.45) }
+        } else {
+            s.chips.put(mut w, b.pos, b.rot, b.size.scale(std.f32.min(left * 5.0, 1.0)), b.color, std.f32.min(b.size.y, 0.004) * 0.3)
+        }
+        i += 1
+    }
+    s.hot.done(mut w)
+    s.chips.done(mut w)
+
+    for m in s.splashes {
+        let g: view Gong = gongs[m.gong.to_u64()]
+        let tilt = math.Quat.from_rotation_x(g.angle)
+        s.lead.put(mut w, g.middle().add(tilt.mul_vec3(v3(m.x, m.y, 0.0105))), tilt.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)), v3(m.size, 1.0, m.size), bxr.rgba(1.0, 1.0, 1.0, 0.7), 0.0)
+    }
+    s.lead.done(mut w)
+    s.shade.done(mut w)
+    s.hint.done(mut w)
+}
