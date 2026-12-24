@@ -140,9 +140,17 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
   assert.ok(shots <= 16, `${shots} shots for four`);
   assert.match(played, /headshots [1-9]/);
 
+  // R loads by hand, which the game remembers, so that it needn't be told again.
+  assert.equal(await page.evaluate(() => window.saved('loads by hand')), undefined);
+  const [near] = await page.evaluate(() => window.heads());
+  await click(near ? near.x * 1280 : 640, near ? near.y * 720 : 300);
+  await page.keyboard.press('r');
+  await page.waitForTimeout(1300);
+
   // Nothing moves during a pause, and it goes on after a count.
   await page.keyboard.press('Escape');
   await until(page, 'Paused');
+  assert.ok((await page.evaluate(() => window.saved('loads by hand')))?.includes('1'), 'loading by hand is remembered');
   await page.waitForTimeout(500);
   const still = await page.evaluate(() => window.heads());
   await page.waitForTimeout(500);
@@ -156,6 +164,7 @@ test('a visitor starts a night with the mouse, shoots, pauses and keeps the scor
   await page.waitForTimeout(900);
   await shot(page, 'result');
   assert.ok(Number(await page.evaluate(() => window.saved('night'))) > 400, 'the best score is kept');
+  assert.ok(Number(await page.evaluate(() => window.saved('buried'))) >= 4, 'how many were put to rest is kept');
   assert.deepEqual(errors, []);
 });
 

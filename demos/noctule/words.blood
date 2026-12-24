@@ -1,0 +1,245 @@
+/// What the game says in flight: a line of advice ahead, and a board with the score lower down. Both stand on a
+/// dark plate of their own, because behind them is anything from snow to a thousand lamps. They turn with the body
+/// and not with the head, so that they are something still to hold on to.
+namespace noctule
+
+/// How a line is meant, and which goes first: a louder one takes the place of a quieter one, and never the other
+/// way round.
+@derive(Copy, Eq)
+pub enum Tone { Lesson, Find, Alarm }
+
+priv fn loud(t: Tone) -> u32 { match t { .Lesson => 0, .Find => 1, .Alarm => 2 } }
+
+/// A dark plate with round ends and a thin rim, as wide as it needs to be.
+priv struct Plate { face: bxr.Entity, rim: bxr.Entity }
+
+/// Half the length that the wide shape of a plate has, in its own radii.
+const LONG_WORDS: f32 = 12.0
+
+/// A disc in the first half of its vertices and the same pulled wide in the second, so that one number makes it
+/// any width and its ends stay round.
+priv fn plate_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for shape in 0..2u64 {
+        let out: f32 = if shape == 0 { 0.0 } else { LONG_WORDS }
+        for i in 0..24u64 {
+            let (sn, cs) = std.f32.sin_cos((i.to_f32() + 0.5) / 24.0 * std.f32.TAU)
+            let _ = m.vertex(v3(cs + if cs > 0.0 { out } else { -out }, sn, 0.0), math.Vec3.Z, 0.5, 0.5)
+        }
+    }
+    for i in 1..23u32 { m.triangle(0, i, i + 1) }
+    m
+}
+
+priv fn Plate.put(p: Plate, mut w: bxr.World, pose: bxr.input.Pose, half: f32, r: f32, shown: bool) {
+    for (e, more, back) in [(p.face, 0.0f32, 0.004f32), (p.rim, 0.0035f32, 0.007f32)] {
+        if w.shown(e) != shown { w.set_shown(e, shown) }
+        if !shown { continue }
+        let radius = r + more
+        w.set_pos(e, pose.point(v3(0.0, 0.0, -back)))
+        w.set_rot(e, pose.rot)
+        w.set_scale(e, math.Vec3.splat(radius))
+        w.set_param(e, larger(half + more - radius, 0.0) / (radius * LONG_WORDS))
+    }
+}
+
+/// What the little bat above a lesson does.
+@derive(Copy, Eq)
+pub enum Shows { Nothing, Beat, Tilt, Call, Dive }
+
+pub struct Words {
+    advice: Plate
+    board: Plate
+    dark: bxr.MaterialId
+    red: bxr.MaterialId
+    tip: bxr.ui.Text
+    big: bxr.ui.Text
+    note: bxr.ui.Text
+    side: bxr.ui.Text
+    bat: bxr.Entity
+    /// Seconds for which the line stays, how it is meant, and how far it has come out.
+    left: f32 = 0.0
+    tone: Tone = Tone.Lesson
+    out: f32 = 0.0
+    /// Which line it is, and which numbers are on the board. The same again costs nothing.
+    told: u32 = 0xffff_ffff
+    big_told: u32 = 0xffff_ffff
+    note_told: [u32; 2] = [0xffff_ffff, 0]
+    side_told: u32 = 0
+    /// How far the board has come out, and how it jumps when something was won.
+    up: f32 = 0.0
+    hop: f32 = 0.0
+    shows: Shows = Shows.Nothing
+    time: f32 = 0.0
+}
+
+const BONE: u32 = 0xfff6e4
+const BRASS: u32 = 0xffd27a
+
+/// The height of capitals, in metres: 1.5 degrees for advice and 1.4 for the smallest on the board.
+const TIP_SIZE: f32 = 0.034
+const NOTE_SIZE: f32 = 0.028
+
+/// Longest line of advice, in metres. Longer ones break, so that nobody has to turn their head to read.
+const TIP_WRAP: f32 = 0.80
+
+pub fn Words.new(mut w: bxr.World, kit: bxr.ui.Kit, bat: bxr.MeshId) -> Words {
+    let shape = w.mesh(plate_mesh())
+    let dark = plate_look(mut w, 0x0a0e1c)
+    let red = plate_look(mut w, 0x8c121b)
+    let brass = plate_look(mut w, 0xa07a3a)
+    let away = v3(0.0, -80.0, 0.0)
+    let advice = Plate { face: hidden(mut w, shape, dark, away), rim: hidden(mut w, shape, brass, away) }
+    let board = Plate { face: hidden(mut w, shape, dark, away), rim: hidden(mut w, shape, brass, away) }
+    let here = bxr.input.Pose { pos: away, rot: math.Quat.IDENTITY }
+    let style = bxr.ui.TextStyle { size: TIP_SIZE, color: BONE, align: .Center, anchor: .Middle }
+    let bone = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_MORPH, emissive: v3(2.6, 2.3, 1.7), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0)
+    })
+    // Made with the longest words they will hold, so that nothing is made while somebody flies.
+    let s = Words {
+        advice, board, dark, red
+        tip: bxr.ui.Text.new(mut w, kit, "Under the north bridge\nNight book: 00 of 00, 00 to go", here, bxr.ui.TextStyle { wrap: TIP_WRAP, line_height: 1.75, ..style })
+        big: bxr.ui.Text.new(mut w, kit, "00000000", here, bxr.ui.TextStyle { size: 0.062, ..style })
+        note: bxr.ui.Text.new(mut w, kit, "Beat your wings to fly on 00", here, bxr.ui.TextStyle { size: NOTE_SIZE, color: BRASS, ..style })
+        side: bxr.ui.Text.new(mut w, kit, "-00.0 s", here, bxr.ui.TextStyle { size: 0.040, color: BRASS, align: .Left, ..style })
+        bat: hidden(mut w, bat, bone, away)
+    }
+    for t in 0..4u64 { s.write(mut w, t, "") }
+    s
+}
+
+priv fn plate_look(mut w: bxr.World, hex: u32) -> bxr.MaterialId {
+    let color = bxr.ui.light(hex, w.env.exposure)
+    w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_MORPH, color })
+}
+
+/// Something that no ray meets and nobody sees yet.
+@inline(never)
+fn hidden(mut w: bxr.World, mesh: bxr.MeshId, look: bxr.MaterialId, at: math.Vec3) -> bxr.Entity {
+    let e = w.spawn(mesh, look, at)
+    w.set_pickable(e, false)
+    w.set_shown(e, false)
+    e
+}
+
+@inline(never)
+priv fn Words.write(mut s: Words, mut w: bxr.World, which: u64, text: str) {
+    match which { 0 => { s.tip.set(mut w, text) }, 1 => { s.big.set(mut w, text) }, 2 => { s.note.set(mut w, text) }, _ => { s.side.set(mut w, text) } }
+}
+
+/// Says a line for `secs`, unless a louder one is still there. Say it again, and it stays longer.
+@inline(never)
+pub fn Words.tell(mut s: Words, mut w: bxr.World, id: u32, text: str, tone: Tone, secs: f32) {
+    if s.left > 0.0 && loud(s.tone) > loud(tone) { return }
+    s.left = secs
+    s.tone = tone
+    if s.told == id { return }
+    s.told = id
+    s.out = 0.0
+    if tone != .Lesson { s.shows = .Nothing }
+    s.write(mut w, 0, text)
+    s.tip.set_color(mut w, if tone == .Find { BRASS } else { BONE })
+    w.set_material(s.advice.face, if tone == .Alarm { s.red } else { s.dark })
+}
+
+/// Takes back whatever is said, unless it is louder than `tone`.
+pub fn Words.hush(mut s: Words, tone: Tone) { if loud(s.tone) <= loud(tone) { s.left = 0.0 } }
+
+/// The number on the board.
+pub fn Words.score(mut s: Words, mut w: bxr.World, n: u32) {
+    if s.big_told == n { return }
+    s.big_told = n
+    s.big.set_int(mut w, "", n.to_i64())
+}
+
+/// The line under it: `which` says what the words are, so that they needn't be looked at.
+@inline(never)
+pub fn Words.under(mut s: Words, mut w: bxr.World, which: u32, prefix: str, n: u32) {
+    if s.note_told[0] == which && s.note_told[1] == n { return }
+    s.note_told = [which, n]
+    s.note.set_int(mut w, prefix, n.to_i64())
+}
+
+/// What stands beside the number, with a number of its own for each text. "" is nothing.
+@inline(never)
+pub fn Words.beside(mut s: Words, mut w: bxr.World, which: u32, text: str) {
+    if s.side_told == which { return }
+    s.side_told = which
+    s.write(mut w, 3, text)
+}
+
+/// How many times everything counts, or nothing for 0.
+pub fn Words.times(mut s: Words, mut w: bxr.World, n: u32) { if n == 0 { s.beside(mut w, 0, "") } else { s.beside(mut w, 100 + n, "×$n") } }
+
+/// Hangs it all before whoever flies. `line` and `board` are where the two stand, `size` makes both larger, and
+/// `on` says whether there is anything on the board.
+pub fn Words.step(mut s: Words, mut w: bxr.World, line: bxr.input.Pose, board: bxr.input.Pose, size: f32, quiet: bool, on: bool, dt: f32) {
+    s.time += dt
+    s.left = larger(s.left - dt, 0.0)
+    s.out = ease_to(s.out, if s.left > 0.0 && !quiet { 1.0 } else { 0.0 }, if s.left > 0.0 { 14.0 } else { 9.0 }, dt)
+    let there = s.out > 0.03 && s.told != 0xffff_ffff
+    s.tip.show(mut w, there)
+    let z = size * (0.7 + 0.3 * s.out) * unit(s.out * 1.6)
+    s.advice.put(mut w, line, (s.tip.block.width * 0.5 + 0.052) * z, (s.tip.block.height * 0.5 + 0.030) * z, there)
+    if there { s.tip.place_at(mut w, line, z) } else if s.left <= 0.0 { s.told = 0xffff_ffff }
+    s.perform(mut w, line, z, there)
+
+    s.up = ease_to(s.up, if on { 1.0 } else { 0.0 }, 9.0, dt)
+    s.hop = ease_to(s.hop, 0.0, 6.0, dt)
+    let seen = s.up > 0.03
+    s.big.show(mut w, seen)
+    s.note.show(mut w, seen)
+    s.side.show(mut w, seen)
+    let b = size * larger(s.up, 0.001)
+    let aside = if s.side.block.width > 0.0 { s.side.block.width + 0.022 } else { 0.0 }
+    let half = larger((s.big.block.width + aside) * 0.5, s.note.block.width * 0.5)
+    s.board.put(mut w, board, (half + 0.052) * b, 0.078 * b, seen)
+    if !seen { return }
+    let left = -aside * 0.5
+    s.big.place_at(mut w, bxr.input.Pose { pos: board.point(v3(left * b, 0.026 * b, 0.0)), rot: board.rot }, b * (1.0 + 0.22 * s.hop))
+    s.note.place_at(mut w, bxr.input.Pose { pos: board.point(v3(0.0, -0.042 * b, 0.0)), rot: board.rot }, b)
+    s.side.place_at(mut w, bxr.input.Pose { pos: board.point(v3((left + s.big.block.width * 0.5 + 0.022) * b, 0.026 * b, 0.0)), rot: board.rot }, b)
+}
+
+/// A bat over the line does what the line asks for, for whoever doesn't read.
+priv fn Words.perform(mut s: Words, mut w: bxr.World, line: bxr.input.Pose, size: f32, there: bool) {
+    let on = there && s.shows != .Nothing
+    if w.shown(s.bat) != on { w.set_shown(s.bat, on) }
+    if !on { return }
+    let t = s.time
+    let (roll, wide, drop, beat) = match s.shows {
+        // Down fast and up slowly, as arms should.
+        .Beat => { let p = std.f32.fract(t * 0.8); (0.0f32, 1.0f32, 0.0f32, if p < 0.3 { p / 0.3 } else { 1.0 - (p - 0.3) / 0.7 }) }
+        .Tilt => (0.6f32 * std.f32.sin(t * 2.2), 1.0f32, 0.0f32, 0.35f32)
+        .Dive => { let p = std.f32.smoothstep(0.15, 0.4, std.f32.fract(t * 0.5)); (0.0f32, 1.0 - 0.72 * p, -0.03 * p, 0.35 + 0.3 * p) }
+        _ => (0.0f32, 1.0f32 + 0.12 * larger(std.f32.sin(t * 5.0), 0.0), 0.0f32, 0.35f32)
+    }
+    let high = s.tip.block.height * 0.5 + 0.115
+    w.set_pos(s.bat, line.point(v3(0.0, (high + drop) * size, 0.0)))
+    w.set_rot(s.bat, line.rot.mul(math.Quat.from_rotation_z(-roll)).mul(math.Quat.from_rotation_x(0.75)))
+    w.set_scale(s.bat, v3(wide, 1.0, 1.0).scale(0.105 * size))
+    w.set_param(s.bat, beat)
+}
+
+/// A bat as seen from behind: wings up in the first half of the vertices and down in the second. It flies along
+/// -Z and is 2 metres wide.
+pub fn bat_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for shape in 0..2u64 {
+        let lift: f32 = if shape == 0 { 0.62 } else { -0.50 }
+        for side in [-1.0f32, 1.0] {
+            // From the shoulder over the wrist to the tip, and back along the fingers.
+            for p in [v3(0.06, 0.0, 0.02), v3(0.05, 0.0, -0.16), v3(0.42, 0.0, -0.40), v3(1.0, 0.0, -0.12), v3(0.76, 0.0, 0.06), v3(0.68, 0.0, 0.34), v3(0.48, 0.0, 0.16), v3(0.36, 0.0, 0.42), v3(0.20, 0.0, 0.22), v3(0.04, 0.0, 0.38)] {
+                let _ = m.vertex(v3(side * p.x * (1.0 - 0.12 * lift.abs() * p.x), lift * p.x * (0.45 + 0.55 * p.x), p.z), math.Vec3.Y, 0.5, 0.5)
+            }
+        }
+        for p in [v3(0.0, 0.08, -0.42), v3(0.10, 0.02, -0.20), v3(-0.10, 0.02, -0.20), v3(0.0, 0.0, 0.52), v3(0.08, 0.16, -0.30), v3(-0.08, 0.16, -0.30)] { let _ = m.vertex(p, math.Vec3.Y, 0.5, 0.5) }
+    }
+    for s in 0..2u32 {
+        let a = s * 10
+        for k in 1..9u32 { m.triangle(a, a + k, a + k + 1) }
+    }
+    for t in [[20u32, 21, 22], [21, 23, 22], [20, 21, 24], [20, 22, 25]] { m.triangle(t[0], t[1], t[2]) }
+    m
+}

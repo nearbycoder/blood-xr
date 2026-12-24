@@ -59,6 +59,9 @@ class Gun:
                 self.parts[name]['mesh'] = f'{name}.glb'
         if self.about is not None:
             np.save(f'{self.sources}/{self.name}.whole.npy', np.concatenate([c.tri for _, c in every]).astype(np.float32))
+        for name, chunk in every:
+            if self.about is None or name in ('magazine', 'clip'):
+                np.save(f'{self.sources}/{self.name}+' + name.replace('/', '+') + '.whole.npy', chunk.tri.astype(np.float32))
         if self.about is not None:
             self.describe()
         used = sum(os.path.getsize(f'{self.folder}/{f}') for f in os.listdir(self.folder) if f != 'rounds')
@@ -537,8 +540,13 @@ def bolt(g):
     t = 'bolt_action_rifle_7_62/'
     n = t + 'bolt_action_rifle_7_62'
     p = g.wears(n, n + '_diff_4k', n + '_nor_gl_4k', n + '_arm_4k', n + '_arm_4k', 2048)
-    marks(p, ((816, 684, 918, 760), (842, 361, 902, 385), (788, 67, 828, 80), (198, 668, 267, 686), (239, 730, 279, 758), (556, 753, 575, 771, 300, 737),
-              (106, 783, 136, 805), (102, 805, 140, 821), (60, 804, 100, 828), (743, 831, 781, 842), (1009, 919, 1019, 949)))
+    marks(p, ((842, 361, 902, 385), (788, 67, 828, 80), (198, 668, 267, 686), (239, 730, 279, 758), (556, 753, 575, 771, 300, 737),
+              (743, 831, 781, 842), (1009, 919, 1019, 949)))
+    # What was burnt into the wood: letters and a year behind, two letters, a number and four crosses in front.
+    p.rub(*[[v / 1024 for v in line] for line in (
+        (825, 731, 854, 706, 12, -62, 2), (860, 746, 885, 720, 12, -72, -5), (885, 720, 906, 704, 10, -100, 0), (912.5, 699, 912.5, 699, 3, -60, 2),
+        (117, 795, 129, 796, 10, -34, 0), (107, 809, 135, 814, 6.5, 0, 13),
+        (70, 810, 70, 810, 5, 0, -14), (76.5, 816, 76.5, 816, 5, 0, -15), (88, 819, 88, 819, 5, 0, -17), (101, 821.5, 101, 821.5, 5, 0, -17))])
     # The star on the end of the knob is only pressed in.
     y, x = np.mgrid[:p.size, :p.size] * 1024 / p.size
     p.shape[np.hypot(x - 564.5, y - 763.5) < 10.6] = (128, 128, 255)
@@ -575,7 +583,13 @@ def carbine(g):
     for corner in s[5, 68, 69, 70].tri[:, :, 6:8] % 1 * p.size:
         (x0, y0), (x1, y1) = corner.min(0).astype(int), corner.max(0).astype(int) + 1
         p.finish[y0:y1, x0:x1, 0] = np.maximum(p.finish[y0:y1, x0:x1, 0], 215)
+    # The end of the barrel was painted in blots.
+    end = p.under(s[10])
+    p.tone(colour=lambda c: c * 0.12 + 40, rough=lambda r: r * 0.3 + 88, metal=250, where=lambda _: end)
     p = g.wears(t + 'ar_15_2', t + '3', t + '5', t + '4', t + '4')
+    # The grip in front is of plastic, and was painted as metal polished in spots, which shone like splinters.
+    grip = p.under(s[1, 24])
+    p.tone(colour=lambda c: c * 0.5 + 8, rough=lambda r: np.clip(r, 80, 140) * 0.25 + 106, metal=0, where=lambda _: grip)
     p.tone(colour=lambda c: c * 0 + (58, 46, 30), rough=lambda r: r * 0 + 60, where=lambda p: p.colour.min(2) > 105)
     p.tone(colour=lambda c: c * 1.15)
     z, y = lambda v: -(v + 0.65) * 0.1235, lambda v: (v + 0.018) * 0.1235
@@ -612,11 +626,12 @@ def carbine(g):
 RECIPES = {f.__name__: f for f in (rounds, pistol, revolver, pump, classic, frontier, double, lever, flintlock, battle, smg, bolt, carbine)}
 
 if __name__ == '__main__':
-    if '--whole' in sys.argv:
-        sources, out, *names = [a for a in sys.argv[1:] if a != '--whole']
+    if sys.argv[1] == '--thin':
+        kind, sources, out, *names = sys.argv[2:]
         for name in names:
-            n, _ = write_glb(f'{out}/{name}/whole.glb', np.load(f'{sources}/{name}.thin.npy').astype(np.float64))
-            print(f'{name}: whole.glb, {n} triangles')
+            path = f'{name}-light.glb' if kind == 'light' else f'{name}/{kind}.glb'
+            n, _ = write_glb(f'{out}/{path}', np.load(f'{sources}/' + name.replace('/', '+') + f'.{kind}.thin.npy').astype(np.float64))
+            print(f'{path}, {n} triangles')
         sys.exit()
     sources, out, *names = sys.argv[1:]
     for name in names or RECIPES:

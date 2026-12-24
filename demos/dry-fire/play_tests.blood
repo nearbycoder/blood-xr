@@ -1,0 +1,331 @@
+/// What there is to play for, tried by the same made-up person as in `game_tests`: the sign, the drills and their
+/// medals, barrels, hits in a row, tricks, and how a gun kicks.
+namespace dry_fire
+
+/// Sends one bullet at a place without a gun, and waits until it is there.
+fn Player.snipe(mut p: Player, at: math.Vec3) {
+    let r = p.g.guns[0].arm.round
+    r.spread = 0.0
+    let from = v3(at.x, at.y, at.z + 4.0)
+    let rng = p.g.rng
+    p.g.flight.fire(r, from, v3(0.0, 0.001, -1.0).normalize_or_zero(), math.Vec3.ZERO, 1.0, mut rng)
+    p.run(4)
+}
+
+/// Runs until the buzzer.
+fn Player.wait_for_it(mut p: Player) { for _ in 0..400u64 { if p.g.drill.phase == .Run { return }; p.frame() } }
+
+test "a shot at the sign starts the course, and after a drill it starts that drill again" {
+    let p = player(bxr.abi.MODE_VR)
+    assert p.g.targets.sign.offered
+    p.snipe(SIGN)
+    assert p.g.drill.phase == .Wait && p.g.drill.course && p.g.drill.task == .Plates
+    // It lies down while the clock is on, and bullets go past.
+    p.run(60)
+    assert !p.g.targets.sign.offered && p.g.targets.sign.down == 1.0
+    assert p.g.targets.sign.hit(v3(SIGN.x, SIGN.y, 0.0), math.Vec3.Z.neg(), 50.0) is .None
+    p.g.begin(mut p.w, .Plates)
+    assert !p.g.drill.course
+    p.wait_for_it()
+    for i in 0..6u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.phase == .Done
+    p.run(320)
+    assert p.g.targets.sign.offered
+    p.snipe(SIGN)
+    assert p.g.drill.phase == .Wait && !p.g.drill.course && p.g.drill.task == .Plates
+}
+
+test "six plates in good time are gold, are kept, and only a better time replaces them" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.begin(mut p.w, .Plates)
+    p.wait_for_it()
+    p.run(36)
+    for i in 0..6u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.phase == .Done && p.g.drill.medal == 3 && p.g.drill.record
+    let first = p.g.drill.best[1]
+    assert first > 0.4 && first < 2.0
+    assert p.w.saved("plates") is .Some(_)
+    p.g.begin(mut p.w, .Plates)
+    p.wait_for_it()
+    p.run(200)
+    for i in 0..6u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.phase == .Done && !p.g.drill.record
+    assert p.g.drill.best[1] == first
+    // When the result has hung there long enough the plates are there for anybody again.
+    p.run(330)
+    assert p.g.targets.plates_up() == 6
+}
+
+test "a whole course ends with a grade, is kept, and the sign asks for another" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.begin_course(mut p.w)
+    p.wait_for_it()
+    for i in 0..6u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.phase == .Done && p.g.drill.task == .Plates
+    // Nobody has to press anything between the drills, and the sign stays down.
+    p.run(240)
+    assert !p.g.targets.sign.offered && p.g.drill.task == .Reload
+    p.wait_for_it()
+    for i in 0..2u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.stage == 1
+    p.g.seated += 1
+    p.run(2)
+    for i in 2..4u64 { let at = p.g.targets.plates[i].at; p.snipe(at) }
+    assert p.g.drill.phase == .Done
+    p.run(240)
+    p.wait_for_it()
+    assert p.g.drill.task == .Table
+    for _ in 0..3u64 { for i in 0..p.g.targets.props.len() { if !p.g.targets.props[i].gone { let (at, _) = p.g.phys.pose(p.g.targets.props[i].body); p.snipe(at) } } }
+    assert p.g.drill.phase == .Done
+    p.run(240)
+    p.wait_for_it()
+    assert p.g.drill.task == .Paper
+    for _ in 0..10u64 { let at = p.g.targets.paper().pos; p.snipe(at) }
+    // Triggers count the shots, and nobody pulled one.
+    p.g.drill.shots = 10
+    p.run(120)
+    assert p.g.drill.phase == .Done && p.g.drill.points > 300
+    assert p.g.drill.course_best == p.g.drill.points && p.w.saved("course") is .Some(_)
+    p.run(320)
+    assert p.g.targets.sign.offered
+    p.snipe(SIGN)
+    assert p.g.drill.phase == .Wait && p.g.drill.course && p.g.drill.task == .Plates && p.g.drill.points == 0
+}
+
+test "medals go by time in some drills and by points in others" {
+    assert medal(.Plates, 5.5) == 3 && medal(.Plates, 5.6) == 2 && medal(.Plates, 10.1) == 1 && medal(.Plates, 20.1) == 0
+    assert medal(.Paper, 92.0) == 3 && medal(.Paper, 91.0) == 2 && medal(.Paper, 60.0) == 1 && medal(.Paper, 59.0) == 0
+    assert medal(.Rush, 30.0) == 3 && medal(.Rush, 7.0) == 0
+    // Nothing shot yet is no medal, though no seconds are less than any.
+    for t in [Task.Free, Task.Plates, Task.Reload, Task.Table, Task.Paper, Task.Rush] { assert medal(t, 0.0) == 0 }
+    assert goal(.Plates, 0) == "Bronze under 20 s"
+    assert goal(.Plates, 2) == "Gold under 5.5 s"
+    assert goal(.Rush, 1) == "Silver from 18"
+}
+
+test "a rush gets faster, counts what falls, and is over when three got away" {
+    let (long, pause) = hurry(0)
+    let (short, quick) = hurry(40)
+    assert long > 2.9 && short < 1.6 && short > 0.95 && quick < pause * 0.6
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    p.g.begin(mut p.w, .Rush)
+    p.wait_for_it()
+    let hits: u32 = 0
+    for _ in 0..900u64 {
+        p.frame()
+        for i in 0..6u64 {
+            if p.g.targets.plates[i].left > 0.0 && p.g.targets.plates[i].down == 0.0 && hits < 5 { let at = p.g.targets.plates[i].at; p.snipe(at); hits += 1 }
+        }
+        if hits == 5 { break }
+    }
+    assert hits == 5 && p.g.drill.down == 5 && p.g.drill.missed == 0
+    for _ in 0..1500u64 { p.frame(); if p.g.drill.phase == .Done { break } }
+    assert p.g.drill.phase == .Done && p.g.drill.missed == 3
+    assert p.g.drill.best[5] == 5.0
+}
+
+test "a rush waits for somebody who loads, but not for ever" {
+    let p = player(bxr.abi.MODE_VR)
+    // Nothing in either hand is as good as an empty gun.
+    p.g.begin(mut p.w, .Rush)
+    p.wait_for_it()
+    p.run(300)
+    assert p.g.drill.missed == 0 && p.g.targets.plates_up() == 0
+    p.run(1200)
+    assert p.g.drill.phase == .Done
+    assert !p.g.drill.record && p.g.drill.best[5] == 0.0
+}
+
+test "while the clock runs an empty magazine that was dropped comes back full" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    let first = p.g.guns[0].magazine.to_u64()
+    p.g.guns[0].works.rounds = 0
+    p.g.begin(mut p.w, .Reload)
+    p.wait_for_it()
+    p.press(1, bxr.abi.BTN_PRIMARY)
+    p.run(30)
+    assert p.g.things.all[first].count == 0
+    p.run(330)
+    assert p.g.things.all[first].count == p.g.things.all[first].holds
+    assert p.g.things.all[first].pose.pos.y > BENCH_TOP - 0.05
+}
+
+test "a barrel takes what stands near it along, and another stands there later" {
+    let p = player(bxr.abi.MODE_VR)
+    let had = p.g.targets.standing()
+    let at = p.g.targets.barrels[0].middle()
+    p.snipe(at)
+    assert !p.g.targets.barrels[0].there()
+    let left = p.g.targets.standing()
+    assert left < had && left > 0
+    p.run(800)
+    assert p.g.targets.barrels[0].there()
+    // Clearing the table is meant to take aim.
+    p.g.begin(mut p.w, .Table)
+    p.run(30)
+    assert !p.g.targets.barrels[0].there()
+    p.g.begin(mut p.w, .Free)
+    p.run(60)
+    assert p.g.targets.barrels[0].there()
+}
+
+test "hits in a row are counted by shots, and a miss ends them" {
+    let p = player(bxr.abi.MODE_VR)
+    for n in 0..4u32 { let at = p.g.targets.gongs[0].middle(); p.snipe(at); assert p.g.streak == n + 1 }
+    p.snipe(v3(-6.0, 0.4, -40.0))
+    p.run(30)
+    assert p.g.streak == 0 && p.g.longest == 4
+    // It is written down once things are quiet.
+    p.run(230)
+    assert p.w.saved("streak") is .Some(_)
+    // Nine pellets are one shot, and one of them beside the target is no miss.
+    let r = p.g.guns[2].arm.round
+    let from = p.g.targets.paper().pos.add(v3(0.0, 0.0, 6.0))
+    let rng = p.g.rng
+    p.g.flight.fire(r, from, math.Vec3.Z.neg(), math.Vec3.ZERO, 1.0, mut rng)
+    p.run(60)
+    assert p.g.targets.holes.len() > 1
+    assert p.g.streak == 1
+}
+
+test "a magazine pushed nearly home and let go of stays in" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    let first = p.g.guns[0].magazine
+    p.press(1, bxr.abi.BTN_PRIMARY)
+    p.run(40)
+    let next: u64 = 99
+    for t in 0..p.g.things.all.len() { if p.g.things.all[t].gun == 0 && p.g.things.all[t].kind == .Magazine && t.to_u32() != first && !p.g.things.all[t].inside { next = t; break } }
+    p.go(0, still(p.g.things.all[next].pose.point(p.g.things.all[next].mid)), 30)
+    p.f.hands[0].squeeze = 1.0
+    p.run(20)
+    let well = p.g.guns[0].pose.compose(p.g.guns[0].arm.magwell)
+    let own = p.g.things.all[next].off
+    p.go(0, still(well.point(v3(0.0, -0.20, 0.0)).sub(own.pos)), 30)
+    // Two and a half centimetres short of the catch, and four beside where it belongs.
+    p.go(0, still(well.point(v3(0.03, -0.025, 0.02)).sub(own.pos)), 24)
+    p.run(3)
+    assert p.g.guns[0].magazine == next.to_u32() && !p.g.guns[0].works.loaded
+    p.f.hands[0].squeeze = 0.0
+    p.run(20)
+    assert p.g.guns[0].works.loaded && p.g.guns[0].magazine == next.to_u32()
+}
+
+test "nobody is told to work a slide that is only passing by" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    for _ in 0..5u64 {
+        for k in 0..5u64 { p.f.hands[1].trigger = (k + 1).to_f32() * 0.2; p.frame(); assert p.g.said.0 == 99 }
+        p.f.hands[1].trigger = 0.0
+        for _ in 0..12u64 { p.frame(); assert p.g.said.0 == 99 }
+    }
+    // One that is really needed is told soon after.
+    p.press(1, bxr.abi.BTN_PRIMARY)
+    p.g.guns[0].works.chamber[0] = EMPTY
+    p.run(40)
+    assert p.g.said.0 == 0
+}
+
+test "turns in the air count when it is caught, and the most of them are kept" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 1)
+    p.f.hands[1].squeeze = 0.0
+    p.g.hands[1].has = .Nothing
+    p.g.drop_gun(1, v3(0.0, 3.4, 0.0), v3(16.0, 0.0, 0.0))
+    p.run(40)
+    assert p.g.guns[1].flips > 6.0
+    p.g.take_grip(mut p.w, 1, 1)
+    assert p.g.caught == 1 && p.g.best_trick >= 1
+    assert p.g.said.0 == 98
+    assert p.w.saved("trick") is .Some(_)
+}
+
+/// How far up a gun turns after a shot, and how long until it is down again, in radians and seconds.
+fn kick_of(a: Arm, two: bool, shoulder: bool) -> (f32, f32) {
+    let f = Feel { shouldered: shoulder }
+    f.shoot(a, two, math.Vec2.ZERO, 1.0)
+    let top: f32 = 0.0
+    let down: f32 = 0.0
+    for i in 0..300u64 { f.recover(a.mass, two, 0.005); top = std.f32.max(top, f.kick.x); if f.kick.x.abs() > 0.02 { down = i.to_f32() * 0.005 } }
+    (top, down)
+}
+
+test "a second hand and a shoulder tame a gun, and a heavy one takes longer to come down" {
+    let p = player(bxr.abi.MODE_VR)
+    for k in 0..p.g.guns.len() {
+        let (one, slow) = kick_of(p.g.guns[k].arm, false, false)
+        let (two, quick) = kick_of(p.g.guns[k].arm, true, false)
+        assert one > two * 1.5 && slow > quick
+        if p.g.guns[k].arm.long { let (three, _) = kick_of(p.g.guns[k].arm, true, true); assert two > three * 1.5 }
+    }
+    let (_, light) = kick_of(p.g.guns[gun_named(p.g, "pistol")].arm, false, false)
+    let (high, heavy) = kick_of(p.g.guns[gun_named(p.g, "pump")].arm, false, false)
+    assert heavy > light * 1.2 && high > 0.3
+    // However fast somebody shoots, the gun doesn't go over their head.
+    let a: view Arm = p.g.guns[2].arm
+    let f = Feel {}
+    let top: f32 = 0.0
+    for _ in 0..20u64 { f.shoot(a, false, math.Vec2.ZERO, 1.0); for _ in 0..12u64 { f.recover(a.mass, false, 0.006); top = std.f32.max(top, f.kick.x) } }
+    assert top < 1.2
+}
+
+test "what was saved before there were medals still counts" {
+    let p = player(bxr.abi.MODE_VR)
+    p.w.restore("plates", "4.25")
+    p.w.restore("paper", "71")
+    p.w.restore("course", "233")
+    let d = Drill {}
+    d.read(p.w)
+    assert d.about(.Plates) == "Gold, 4.3 s" && d.about(.Paper) == "Bronze, 71"
+    assert d.about(.Rush) == "Bronze from 8"
+    assert d.about_course() == "Marksman, 233 of 400"
+}
+
+test "every page of the panel leads back to the first" {
+    let p = player(bxr.abi.MODE_VR)
+    let q = p.g.panel
+    let guns = q.to_guns
+    let range = q.to_range
+    let back = q.back
+    assert p.g.panel.wish(mut p.w, 0, .Click(guns)) == .None && p.g.panel.page == 1
+    let bolt = p.g.panel.guns[gun_named(p.g, "bolt")]
+    assert p.g.panel.wish(mut p.w, 1, .Click(bolt)) == Wish.Bring { gun: gun_named(p.g, "bolt") }
+    let _ = p.g.panel.wish(mut p.w, 1, .Click(back[0]))
+    assert p.g.panel.page == 0
+    let _ = p.g.panel.wish(mut p.w, 0, .Click(range))
+    assert p.g.panel.page == 2
+    let _ = p.g.panel.wish(mut p.w, 2, .Click(back[1]))
+    assert p.g.panel.page == 0
+}
+
+test "explosions and fireworks allocate nothing once there has been one" {
+    let p = player(bxr.abi.MODE_VR)
+    for _ in 0..2u64 {
+        for i in 0..4u64 { let at = p.g.targets.barrels[i].middle(); p.snipe(at) }
+        p.g.cheer(mut p.w, 9)
+        p.run(800)
+    }
+    // A record would be written down, which is another matter.
+    p.g.longest = 99
+    let before = std.perf.heap_allocs()
+    for i in 0..4u64 { let at = p.g.targets.barrels[i].middle(); p.snipe(at) }
+    p.g.cheer(mut p.w, 9)
+    p.run(400)
+    let now = std.perf.heap_allocs()
+    if now != before { dbg("${now - before} allocations") }
+    assert now == before
+}
+
+test "words over a far target hang in front of the frames, and in line with it" {
+    let p = player(bxr.abi.MODE_VR)
+    let at = v3(1.35, 1.9, -25.0)
+    p.g.pops.say(mut p.w, "25 m", at, 0xffffff)
+    p.run(20)
+    let i = (p.g.pops.next + p.g.pops.all.len() - 1) % p.g.pops.all.len()
+    let eye = p.f.head.pos
+    let card = p.w.pos(p.g.pops.all[i].card)
+    assert card.distance(eye) < 6.5 && card.distance(eye) > 5.5
+    assert card.sub(eye).normalize_or_zero().dot(at.sub(eye).normalize_or_zero()) > 0.999
+}

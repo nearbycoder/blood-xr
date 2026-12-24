@@ -119,6 +119,8 @@ fn fight(mut p: Player, skill: u64) {
             best = .Some(if d.kind == .Ringer { d.heart() } else if d.kind == .Bearer || p.ticks / 90 % 3 == 0 { d.joints[bxr.arms.HEAD] } else { chest })
         }
         for k in 0..3u64 { if p.g.night.phase == .Break && p.g.place.offers(k) && p.g.arms.held[i].gun != bxr.arms.GUNS[k] && k > p.g.arms.held[i].gun.index() { best = .Some(gun_place(k)) } }
+        // A bone that has come near enough is worth a shot more than anybody.
+        if p.g.bones.first() is .Some(b) { if (b.x < 0.0 || flat) == (i == 0 || flat) && b.distance(eye) < 5.5 { best = .Some(b) } }
         let at = best ?? { trigger(mut p, i, false); continue }
         let beat = (p.ticks + i * skill / 2) % skill
         // Nobody hits every time: two shots in five go wide.
@@ -299,4 +301,148 @@ test "a crowded hour allocates nothing once it is warm, and stays inside the bud
     let _ = dbg((draws, triangles, crowd, std.perf.heap_allocs() - before))
     assert std.perf.heap_allocs() == before
     assert draws < 150 && triangles < 300_000
+}
+
+/// Lets nobody come but whom the test asks for.
+fn quiet(mut p: Player, hour: u32) {
+    press(mut p, .PlayNight)
+    p.g.night.hour = hour
+    p.g.night.begin()
+    p.g.night.owed = 0
+    p.g.horde.clear()
+    p.g.night.phase = .Hour
+}
+
+test "a limper throws a bone, which can be shot down, stepped away from, or puts out a light" {
+    for what in [0u32, 1, 2] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 3)
+        let _ = p.g.horde.raise(.Limper, v3(0.4, 0.0, -9.0), math.Vec3.ZERO)
+        let up = false
+        for _ in 0..90 * 12u64 {
+            // Whoever is still owed keeps the hour from ending.
+            p.g.night.owed = 1
+            p.g.night.wait = 5.0
+            frame(mut p)
+            if p.g.bones.first() is .Some(b) {
+                up = true
+                if what == 0 && b.distance(p.f.head.pos) < 5.0 { point(mut p, 0, b); trigger(mut p, 0, p.ticks % 30 < 5) }
+                if what == 1 { p.f.head.pos.x = 0.6 }
+            } else if up { break }
+        }
+        trigger(mut p, 0, false)
+        for _ in 0..4u64 { frame(mut p) }
+        assert up
+        assert p.g.night.tally.bones == (if what == 0 { 1u32 } else { 0 })
+        assert p.g.night.lives == (if what == 2 { LIVES - 1 } else { LIVES })
+    }
+}
+
+test "burning guns never run out, burst where they hit, and go out by themselves" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 3)
+    for _ in 0..KINDLING { let _ = p.g.night.kill(.Walker, false, 4.0) }
+    assert p.g.night.blaze > 0.0
+    let left: f32 = 0.0
+    for n in 0..90 * 9u64 {
+        p.g.night.owed = 1
+        p.g.night.wait = 5.0
+        trigger(mut p, 1, n % 40 < 5)
+        frame(mut p)
+        if p.g.night.blaze > 0.0 {
+            left += DT
+            assert p.g.arms.bursts > 0.0 || n < 2
+            assert p.g.arms.held[1].rounds >= p.g.arms.held[1].gun.kind().holds - 1
+        }
+    }
+    assert (left - BLAZE).abs() < 0.3
+    assert p.g.arms.bursts == 0.0 && p.g.arms.held[1].rounds < 6
+}
+
+test "the ringer is beaten in three parts, however hard he is hit" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 7)
+    p.g.night.ringer = false
+    p.g.night.ringing = true
+    p.g.wanted.push(.Ringer)
+    let parts: u32 = 0
+    let took: f32 = 0.0
+    for _ in 0..90 * 60u64 {
+        p.g.night.lives = 5
+        frame(mut p)
+        if p.g.ringer is .Some(i) {
+            parts = std.num.max(parts, p.g.part)
+            took += DT
+            // As the horde takes a hit: never below the floor.
+            if p.g.horde.dead[i].open && p.g.part + 1 < PARTS { p.g.horde.dead[i].health = p.g.horde.dead[i].floor }
+            if p.g.part + 1 == PARTS { break }
+        } else if took > 0.0 { break }
+    }
+    let _ = dbg((took, parts))
+    assert parts == PARTS - 1
+    // One part in each peal, and he walks in between.
+    assert took > 8.0
+    // Now nothing holds him up any more.
+    let i = p.g.ringer ?? { assert false; return }
+    assert p.g.horde.dead[i].floor < -1000.0
+}
+
+test "a peal that is rung out takes a light" {
+    for gentle in [true, false] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 7)
+        p.g.night.gentle = gentle
+        p.g.wanted.push(.Ringer)
+        let when: f32 = 0.0
+        for n in 0..90 * 40u64 {
+            // Whoever he wakes stays away.
+            for i in 0..p.g.horde.dead.len() { if p.g.horde.dead[i].kind != .Ringer { p.g.horde.dead[i].state = .Gone } }
+            frame(mut p)
+            if p.g.night.lives < LIVES { when = n.to_f32() * DT; break }
+        }
+        let _ = dbg((gentle, when))
+        assert when > 0.0 && p.g.ringer is .Some(_)
+    }
+}
+
+test "whoever is near and out of sight reddens that side, and only that side" {
+    for side in [-1.0f32, 1.0] {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        quiet(mut p, 3)
+        let who = p.g.horde.raise(.Walker, v3(side * 3.0, 0.0, 0.8), math.Vec3.ZERO) ?? { assert false; return }
+        for _ in 0..90 * 2u64 { p.g.night.owed = 1; p.g.night.wait = 5.0; frame(mut p) }
+        assert p.g.horde.dead[who].stands()
+        let (here, there) = if side < 0.0 { (p.g.dread[0], p.g.dread[1]) } else { (p.g.dread[1], p.g.dread[0]) }
+        assert here > 0.3 && there < 0.01
+        // Turned to, it isn't a surprise any more.
+        p.f.head.rot = math.Quat.from_rotation_y(-side * 1.75)
+        for _ in 0..90u64 { p.g.night.owed = 1; p.g.night.wait = 5.0; frame(mut p) }
+        assert p.g.dread[0] < 0.05 && p.g.dread[1] < 0.05
+    }
+}
+
+test "orders and the hand that loads are kept for the next visit, and bring a gun before midnight" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    quiet(mut p, 3)
+    p.g.night.heads = 10
+    p.g.night.tally.torn = 5
+    p.g.night.tally.clean = 1
+    p.g.arms.held[0].rounds = 0
+    assert p.g.arms.held[0].load(true)
+    for _ in 0..90 * 4u64 { p.g.night.owed = 1; p.g.night.wait = 5.0; frame(mut p) }
+    // What isn't asked for tonight has to wait.
+    assert p.g.orders == 1
+    assert p.g.handy
+    set_paused(mut p.g, mut p.w, true)
+    assert p.w.saved("orders") == .Some("1") && p.w.saved("loads by hand") == .Some("1")
+
+    let q = player(bxr.abi.MODE_VR, 1.6)
+    q.w.restore("orders", "7")
+    q.w.restore("loads by hand", "1")
+    q.g.frames = 0
+    recall(mut q.g, mut q.w)
+    press(mut q, .PlayNight)
+    assert q.g.handy && q.g.night.early == 1
+    for _ in 0..90 * 2u64 { frame(mut q) }
+    assert q.g.place.offers(1) && !q.g.place.offers(2)
 }

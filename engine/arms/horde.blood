@@ -37,6 +37,8 @@ pub struct News {
     pub hand: u64 = 2
     pub gun: Gun = .Revolver
     pub far: f32 = 0.0
+    /// So much shot met it at once that it came apart.
+    pub torn: bool = false
 }
 
 /// Something upright that the dead walk round: a tomb, a tree, the player's own cover.
@@ -89,6 +91,8 @@ pub struct Horde {
     priv rest: [math.Vec3; 15]
     priv rng: bxr.anim.Rng = bxr.anim.Rng.new(17)
     priv wait: f32 = 0.0
+    /// Seconds until another hit may burst, see `Arms.bursts`.
+    priv burst_wait: f32 = 0.0
     /// Who a plain `wave` still has to send.
     priv owed: u32 = 0
     priv owed_in: f32 = 0.0
@@ -239,17 +243,34 @@ priv fn Horde.take_hits(mut h: Horde, mut w: bxr.World, mut a: Arms) {
         // The first of a spread of shot may have killed it. The rest still push what falls.
         if h.dead[who].state == .Fallen {
             h.dead[who].shove(hit.at, hit.dir.scale(hit.shove * 1.3).add(v3(0.0, 0.3, 0.0)))
+            h.dead[who].toss(hit.dir.scale(hit.shove * 0.34).add(v3(0.0, 0.10, 0.0)))
             if n % 3 == 0 { a.fx.bleed(w, a.cover, hit.at, hit.dir, 0.6) }
             continue
         }
         if !h.dead[who].stands() { continue }
-        h.strike(mut w, mut a, who, hit, heard < 2)
+        h.strike(mut w, mut a, who, hit, heard < 2, TORN <= together(a.hits, hit))
         if !hit.hard { heard += 1 }
+        if a.bursts > 0.0 && h.burst_wait <= 0.0 {
+            h.burst_wait = 0.10
+            a.pop(mut w, hit.at, a.bursts)
+            h.blast(mut w, mut a, hit.at, a.bursts, 2.4, hit.hand)
+        }
     }
 }
 
-/// One pellet. `loud` if it may be heard: nine at once are one sound.
-priv fn Horde.strike(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, hit: Hit, loud: bool) {
+/// How many pellets of one shot met the same body. Those from far away don't count.
+priv fn together(hits: [Hit], one: Hit) -> u64 {
+    if one.gun != .Shotgun || one.distance > 6.5 { return 0 }
+    let n: u64 = 0
+    for h in hits { if h.id == one.id && h.hand == one.hand && !h.hard { n += 1 } }
+    n
+}
+
+/// This many of the nine take a body apart.
+const TORN: u64 = 6
+
+/// One pellet. `loud` if it may be heard: nine at once are one sound. `torn` if the rest of them come too.
+priv fn Horde.strike(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, hit: Hit, loud: bool, torn: bool) {
     let d = h.dead[who]
     let news = News { what: .Hurt, who, kind: d.kind, at: hit.at, part: hit.part, hand: hit.hand, gun: hit.gun, far: hit.distance }
     if hit.part == AT_LID {
@@ -281,17 +302,23 @@ priv fn Horde.strike(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, hit:
     let boss = d.kind == .Ringer
     let harm = hit.harm * if hit.part == AT_HEART { 2.2 } else if head { if boss { 1.0 } else { 3.0 } } else if hit.part >= AT_THIGH { 0.7 } else if hit.part >= AT_UPPER { 0.6 } else { 1.0 }
     if boss && hit.part != AT_HEART { harm *= 0.35 }
-    d.health -= harm
+    d.health = larger(d.health - harm, d.floor)
     let flat = v3(hit.dir.x, 0.0, hit.dir.z)
     d.push = d.push.add(flat.scale(hit.shove * if boss { 0.12 } else { 0.55 }))
     // It is thrown about the way it was hit: round the axis across the shot, more the higher it is.
     let arm = hit.at.sub(d.joints[PELVIS])
-    let twist = arm.cross(hit.dir).scale(hit.shove * if boss { 2.0 } else { 7.5 })
+    let twist = arm.cross(hit.dir).scale(hit.shove * if boss { 3.0 } else { 15.0 })
     d.bend.velocity = d.bend.velocity.add(twist)
     if head { d.whip.velocity = d.whip.velocity.add(math.Vec3.Y.cross(hit.dir).scale(hit.shove * 13.0)) }
     if hit.shove > 0.9 || head { d.stun = larger(d.stun, if boss { 0.0 } else { 0.32 }) }
     d.pace *= if boss { 0.96 } else { 0.62 }
+    if a.fx.blood > 0.0 {
+        d.wound(hit.part, hit.at, std.f32.clamp(0.55 + hit.harm * 0.22, 0.6, 1.1))
+        d.soaked = smaller(d.soaked + harm * if boss { 0.02 } else { 0.30 }, 1.0)
+    }
     h.dead[who] = d
+    // Most of it leaves at the back, where whoever fired can't see it.
+    a.fx.spurt(hit.at, hit.normal.sub(hit.dir.scale(0.4)).normalize_or_zero(), if head { 1.4 } else { larger(0.5, hit.harm * 0.75) })
     a.fx.bleed(w, a.cover, hit.at, hit.dir, if head { 1.5 } else { larger(0.55, hit.harm * 0.8) })
     if loud {
         a.say(mut w, S_FLESH, hit.at, 0.75)
@@ -309,10 +336,33 @@ priv fn Horde.strike(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, hit:
     }
     if h.dead[who].health <= 0.0 {
         h.kill(mut w, mut a, who, hit.at, hit.dir.scale(hit.shove), head && hit.harm > 0.0)
-        h.news.push(News { what: .Killed, ..news })
+        if torn && !boss { h.tear(mut w, mut a, who, hit) }
+        h.news.push(News { what: .Killed, torn: torn && !boss, ..news })
         return
     }
     h.news.push(news)
+}
+
+/// Takes one that has just been killed apart: its arms, a leg, its head, and what was inside.
+priv fn Horde.tear(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, hit: Hit) {
+    let mid = h.dead[who].joints[NECK].lerp(h.dead[who].joints[PELVIS], 0.35)
+    let way = hit.dir.scale(2.6).add(v3(0.0, 1.4, 0.0))
+    for part in [AT_UPPER, AT_UPPER + 1, AT_SHIN + h.rng.below(2)] {
+        let side = h.dead[who].carriage().right.scale(if part == AT_UPPER { -2.2 } else { 2.2 })
+        h.sever(who, part, way.add(side))
+    }
+    let d = h.dead[who]
+    if d.has(AT_HEAD) {
+        let pose = bxr.input.Pose { pos: d.joints[HEAD], rot: d.carriage().head }
+        h.throw_part(P_HEAD, pose, d, way.add(v3(0.0, 2.2, 0.0)), d.skin, 0.9)
+        h.dead[who].lost = d.lost | (1u32 << AT_HEAD)
+    }
+    if a.fx.blood > 0.0 { h.dead[who].soaked = 1.0 }
+    h.dead[who].toss(hit.dir.scale(1.6).add(v3(0.0, 1.0, 0.0)))
+    if a.fx.blood > 0.0 { a.fx.chips(mid, way.scale(0.4), 12, 3.6, 0.055, v3(0.30, 0.018, 0.014)) }
+    a.fx.bleed(w, a.cover, mid, hit.dir, 2.8)
+    a.fx.spurt(mid, hit.dir.neg().add(v3(0.0, 0.7, 0.0)).normalize_or_zero(), 2.6)
+    a.say(mut w, S_SKULL, mid, 1.0, 0.72)
 }
 
 /// Ends one of them. `way` is how it is pushed, in metres a second, and `head` takes that off.
@@ -341,6 +391,7 @@ pub fn Horde.kill(mut h: Horde, mut w: bxr.World, mut a: Arms, who: u64, at: mat
     d.let_go(on)
     d.shove(at, way.scale(2.1).add(v3(0.0, 0.8, 0.0)))
     d.shove(d.joints[NECK], way.scale(0.9))
+    d.toss(way.scale(0.55).add(v3(0.0, 0.35, 0.0)))
     h.dead[who] = d
     a.say(mut w, if d.kind == .Runner { S_SHRIEK } else { S_MOAN }, at, 0.35, 1.3)
 }
@@ -363,7 +414,7 @@ pub fn Horde.blast(mut h: Horde, mut w: bxr.World, mut a: Arms, at: math.Vec3, r
         if far > reach { continue }
         let k = 1.0 - 0.6 * far / reach
         let way = mid.sub(at).normalize_or_zero().add(v3(0.0, 0.55, 0.0)).scale(4.2 * k)
-        h.dead[i].health -= harm * k * if d.kind == .Ringer { 0.6 } else { 1.0 }
+        h.dead[i].health = larger(d.health - harm * k * if d.kind == .Ringer { 0.25 } else { 1.0 }, d.floor)
         h.dead[i].shield -= harm * k
         if h.dead[i].health > 0.0 {
             h.dead[i].stun = 0.8
@@ -378,7 +429,7 @@ pub fn Horde.blast(mut h: Horde, mut w: bxr.World, mut a: Arms, at: math.Vec3, r
 }
 
 /// A limb's place, from one joint to another.
-priv fn Dead.bone(d: Dead, from: u64, to: u64, hint: math.Vec3) -> bxr.input.Pose {
+fn Dead.bone(d: Dead, from: u64, to: u64, hint: math.Vec3) -> bxr.input.Pose {
     bxr.input.Pose { pos: d.joints[from], rot: bxr.anim.look_rotation(d.joints[to].sub(d.joints[from]), hint) }
 }
 
@@ -449,6 +500,7 @@ priv fn Horde.fly(mut h: Horde, mut a: Arms, dt: f32) {
 
 priv fn Horde.walk(mut h: Horde, mut w: bxr.World, mut a: Arms, eye: math.Vec3, dt: f32) {
     h.wait -= dt
+    h.burst_wait -= dt
     for i in 0..h.dead.len() {
         if h.dead[i].state == .Gone { continue }
         let d = h.dead[i]
@@ -533,6 +585,9 @@ priv fn Horde.walk(mut h: Horde, mut w: bxr.World, mut a: Arms, eye: math.Vec3, 
             _ => {}
         }
         d.pos = d.pos.add(d.push.scale(dt))
+        // Pushed back, it steps back.
+        let (sn, cs) = std.f32.sin_cos(d.face)
+        d.phase -= (d.push.x * sn + d.push.z * cs) * dt / (k.stride * d.tall)
         d.push = d.push.scale(std.f32.exp(-dt * 5.5))
         d.pos = v3(d.pos.x, a.cover.land.at(d.pos.x, d.pos.z), d.pos.z)
         d.step = larger(dt, 0.001)
@@ -573,6 +628,16 @@ priv fn Horde.steer(h: Horde, i: u64, d: Dead, to: math.Vec3, far: f32) -> math.
     }
     let sum = way.add(push)
     if sum.length_sq() < 0.02 { way } else { sum.normalize_or_zero() }
+}
+
+/// Cloth with this much blood in it.
+priv fn soak(c: u32, much: f32) -> u32 {
+    if much <= 0.0 { return c }
+    let k = much * 0.8
+    let r = (c & 255).to_f32() / 255.0
+    let g = (c >> 8 & 255).to_f32() / 255.0
+    let b = (c >> 16 & 255).to_f32() / 255.0
+    bxr.rgba(r + (0.20 - r) * k, g + (0.008 - g) * k, b + (0.007 - b) * k, 1.0)
 }
 
 // ── Drawing ────────────────────────────────────────────────────────────────────────────────────
@@ -623,6 +688,17 @@ priv fn Horde.draw_one(mut h: Horde, d: Dead, land: Land) {
     // Below the floor of a real room nothing may show.
     let least = if h.room { land.at(d.pos.x, d.pos.z) - 0.02 } else { -1.0e9 }
     let red = bxr.rgba(1.0, 1.0, 1.0, 1.0)
+    let cloth = soak(d.cloth, d.soaked)
+    let trousers = soak(d.trousers, d.soaked * 0.6)
+    for i in 0..std.num.min(d.hurts, 6) {
+        let one = d.wounds[i]
+        // What the hole is in may be gone.
+        if !d.has(one.part) { continue }
+        let f = d.frame(one.part)
+        let at = f.point(one.pos.scale(s)).sub(v3(0.0, d.sunk, 0.0))
+        if at.y < least { continue }
+        h.put(P_STUMP, at, f.rot.mul(bxr.anim.look_rotation(one.out, if one.out.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X })), v3(0.62, 0.62, 0.42).scale(s * one.size), red)
+    }
 
     if d.has(AT_HEAD) {
         if j[HEAD].y > least {
@@ -643,10 +719,10 @@ priv fn Horde.draw_one(mut h: Horde, d: Dead, land: Land) {
     } else { h.put(P_STUMP, j[NECK].add(c.up.scale(0.025 * s)), bxr.anim.look_rotation(c.up, c.fwd), usual, red) }
 
     if j[NECK].y - 0.2 > least {
-        h.put(P_CHEST, j[NECK], c.chest, broad, d.cloth)
+        h.put(P_CHEST, j[NECK], c.chest, broad, cloth)
         if d.ribs { h.put(P_RIBS, j[NECK], c.chest, broad, white) }
     }
-    if j[PELVIS].y > least { h.put(P_HIPS, j[PELVIS], c.hips, broad, d.trousers) }
+    if j[PELVIS].y > least { h.put(P_HIPS, j[PELVIS], c.hips, broad, trousers) }
 
     for i in 0..2u64 {
         let n = i.to_u32()

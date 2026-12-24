@@ -10,6 +10,8 @@ pub enum Mood {
     Circling
     /// It has called, and folds its wings.
     Stooping
+    /// It missed, and shoots past before it can turn.
+    Passing
     /// Close behind.
     Chasing
     /// It struck, or lost you, and climbs again.
@@ -19,7 +21,7 @@ pub enum Mood {
 
 /// What the owl did in a step.
 @derive(Copy, Eq)
-pub enum Deed { Nothing, Hoots, Screeches, Strikes, GivesUp }
+pub enum Deed { Nothing, Hoots, Screeches, Passes, Strikes, GivesUp }
 
 pub const LIVES: u32 = 3
 /// Outlasting it this long is winning.
@@ -44,17 +46,26 @@ pub struct Owl {
 
 fn Owl.to(mut o: Owl, m: Mood) { o.mood = m; o.since = 0.0; o.held = 0.0 }
 
-/// Begins, high up and behind whoever flies along `way`.
+/// Whether this stoop comes from the front, where it is seen, and not from behind. The first one does.
+pub fn Owl.ahead(o: Owl) -> bool { o.turns % 2 == 0 }
+
+/// After you, and close enough to matter.
+pub fn Owl.hunts(o: Owl) -> bool { o.mood == .Stooping || o.mood == .Chasing }
+
+/// Begins as a shape that crosses the moon.
 pub fn Owl.wake(mut o: Owl, prey: math.Vec3, way: math.Vec3) {
+    let _ = way
     o = Owl {}
-    o.at = prey.sub(way.scale(60.0)).add(v3(18.0, 34.0, 0.0))
-    o.vel = way.scale(8.0)
+    let to = MOON.normalize_or_zero()
+    let side = to.cross(math.Vec3.Y).normalize_or_zero()
+    o.at = prey.add(to.scale(72.0)).sub(side.scale(9.0))
+    o.vel = side.scale(9.0)
     o.to(.Circling)
 }
 
 /// A call dazzles it if it is close enough.
 pub fn Owl.dazzle(mut o: Owl, from: math.Vec3) -> bool {
-    if o.mood != .Chasing && o.mood != .Stooping || o.at.sub(from).length() > 30.0 { return false }
+    if !o.hunts() || o.at.sub(from).length() > 30.0 { return false }
     o.shaken += 1
     o.to(.Dazzled)
     true
@@ -67,13 +78,22 @@ pub fn Owl.step(mut o: Owl, plan: Plan, prey: math.Vec3, prey_vel: math.Vec3, cr
     let deed: Deed = .Nothing
     let d = prey.sub(o.at)
     let far = d.length()
+    let heads = v3(prey_vel.x, 0.0, prey_vel.z).normalize_or_zero()
     let (speed, agile, goal) = match o.mood {
         .Circling => {
-            // A wide ring above, which carries it over the prey again and again.
-            let a = o.since * 0.55 + o.turns.to_f32()
-            (cruise * 1.35, 1.6f32, prey.add(v3(std.f32.sin(a) * 26.0, 24.0, std.f32.cos(a) * 26.0)).add(prey_vel.scale(1.2)))
+            // Over the prey's way where it can be seen, or up behind its back.
+            let side = std.f32.sin(o.since * 0.9 + o.turns.to_f32()) * 16.0
+            let off = if o.ahead() { 44.0f32 } else { -26.0 }
+            let at = prey.add(heads.scale(off)).add(v3(-heads.z * side, if o.ahead() { 15.0 } else { 17.0 }, heads.x * side))
+            (cruise * 1.0 + smaller(at.sub(o.at).length() * 0.35, cruise * 1.1), 1.9f32, at)
         }
-        .Stooping => (cruise * (1.75 + 0.2 * hard), 1.5f32, prey.add(prey_vel.scale(smaller(far / 34.0, 1.2))))
+        // Once it is close it has made up its mind, and can't follow somebody who turns.
+        // The very first one skims over the head: that is how one learns what it is.
+        .Stooping => (
+            cruise * (1.75 + 0.2 * hard), if far < (if o.turns == 0 { 7.0f32 } else { 13.0 }) { 0.55f32 + 0.3 * hard } else if o.turns == 0 { 2.6f32 } else { 1.7 }
+            prey.add(prey_vel.scale(smaller(far / 34.0, 1.2))).add(v3(0.0, if o.turns == 0 { 3.4 } else { 0.0 }, 0.0))
+        )
+        .Passing => (cruise * 1.7, 0.5f32, o.at.add(o.vel).add(v3(0.0, 5.0, 0.0)))
         .Chasing => (cruise * (1.12 + 0.12 * hard), 0.95f32 + 0.25 * hard, prey.add(prey_vel.scale(0.25)))
         .Leaving => (cruise * 1.2, 1.4f32, v3(o.at.x + o.vel.x * 2.0, prey.y + 34.0, o.at.z + o.vel.z * 2.0))
         _ => (cruise * 0.55, 0.6f32, o.at.add(o.vel).add(v3(0.0, 6.0, 0.0)))
@@ -97,8 +117,10 @@ pub fn Owl.step(mut o: Owl, plan: Plan, prey: math.Vec3, prey_vel: math.Vec3, cr
             if o.since > 5.5 - 2.5 * hard && far < 75.0 { o.to(.Stooping); deed = .Screeches } else if std.f32.fract(o.since * 0.31) < 0.31 * dt { deed = .Hoots }
         }
         .Stooping => {
-            if far < TALONS + 0.6 { deed = .Strikes } else if o.since > 4.5 || far < 9.0 || o.vel.dot(d) < 0.0 { o.to(.Chasing) }
+            if far < TALONS + 0.6 { deed = .Strikes } else if o.vel.dot(d) < 0.0 && far < 26.0 { o.to(.Passing); deed = .Passes } else if o.since > 6.0 { o.to(.Chasing) }
         }
+        // It comes round and stays behind, or thinks better of it and climbs.
+        .Passing => { if o.since > 1.3 { o.to(if (o.turns + o.strikes) % 3 == 2 { .Leaving } else { .Chasing }) } }
         .Chasing => {
             if far < TALONS { deed = .Strikes } else if o.held > 0.9 || o.since > 9.0 || far > 60.0 {
                 o.shaken += 1
@@ -119,7 +141,7 @@ pub fn Owl.step(mut o: Owl, plan: Plan, prey: math.Vec3, prey_vel: math.Vec3, cr
 
 // ── How it looks ───────────────────────────────────────────────────────────────────────────────
 
-pub struct OwlShape { body: bxr.Entity, wings: [bxr.Entity; 2], eyes: bxr.Entity, pupils: bxr.Entity, phase: f32 }
+pub struct OwlShape { body: bxr.Entity, wings: [bxr.Entity; 2], eyes: bxr.Entity, pupils: bxr.Entity, shine: bxr.Entity, phase: f32 }
 
 pub fn OwlShape.new(mut w: bxr.World) -> OwlShape {
     let feather = w.material(bxr.Material {
@@ -131,9 +153,14 @@ pub fn OwlShape.new(mut w: bxr.World) -> OwlShape {
     let s = OwlShape {
         body: w.spawn(w.mesh(owl_body()), feather, zero)
         wings: [w.spawn(w.mesh(owl_wing(-1.0)), feather, zero), w.spawn(w.mesh(owl_wing(1.0)), feather, zero)]
-        eyes: w.spawn(w.mesh(owl_eyes(0.082, 0.0)), amber, zero), pupils: w.spawn(w.mesh(owl_eyes(0.058, 0.034)), black, zero), phase: 0.0
+        eyes: w.spawn(w.mesh(owl_eyes(0.082, 0.0)), amber, zero), pupils: w.spawn(w.mesh(owl_eyes(0.058, 0.034)), black, zero)
+        // Two eyes in the dark, from farther than the bird itself can be seen.
+        shine: w.spawn(w.mesh(owl_shine()), w.material(bxr.Material {
+            shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
+            emissive: v3(2.4, 0.85, 0.06), params: math.Vec4.new(0.0, 1.0, 5.0, 0.0)
+        }), zero), phase: 0.0
     }
-    for e in [s.body, s.wings[0], s.wings[1], s.eyes, s.pupils] {
+    for e in [s.body, s.wings[0], s.wings[1], s.eyes, s.pupils, s.shine] {
         w.set_pickable(e, false)
         w.set_shown(e, false)
     }
@@ -148,6 +175,7 @@ fn coat(k: f32) -> f32 { 0.51 + 0.23 * k }
 const AROUND: u64 = 18
 
 /// A round skin over cross sections: how far along, how high, half the width and half the height.
+@inline(never)
 priv fn hull(mut m: bxr.geo.Mesh, sections: [math.Vec4]) {
     let first = m.vertex_count().to_u32()
     for i in 0..sections.len() {
@@ -173,6 +201,7 @@ priv fn hull(mut m: bxr.geo.Mesh, sections: [math.Vec4]) {
 }
 
 /// A thing that comes to a point: a beak, a claw, a tuft. `u`, `v` is its place in the picture.
+@inline(never)
 priv fn spike(mut m: bxr.geo.Mesh, from: math.Vec3, mid: math.Vec3, tip: math.Vec3, wide: f32, u: f32, v: f32) {
     let first = m.vertex_count().to_u32()
     let along = tip.sub(from).normalize_or_zero()
@@ -196,6 +225,7 @@ priv fn spike(mut m: bxr.geo.Mesh, from: math.Vec3, mid: math.Vec3, tip: math.Ve
 
 /// One feather from `root` along `way`, with a round end. `lean` tips its face, so that each catches the
 /// light a little differently from the next.
+@inline(never)
 priv fn plume(mut m: bxr.geo.Mesh, root: math.Vec3, way: math.Vec3, long: f32, wide: f32, lean: f32) {
     let across = way.cross(math.Vec3.Y).normalize_or_zero()
     let n = math.Vec3.Y.add(across.scale(lean)).normalize_or_zero()
@@ -302,12 +332,29 @@ priv fn owl_eyes(size: f32, out: f32) -> bxr.geo.Mesh {
     m
 }
 
-pub fn OwlShape.step(mut s: OwlShape, mut w: bxr.World, o: Owl, dt: f32) {
+/// The light round each eye.
+priv fn owl_shine() -> bxr.geo.Mesh {
+    let m = bxr.geo.icosphere(0.34, 1)
+    let n = bxr.geo.icosphere(0.34, 1)
+    let both = bxr.geo.Mesh.new()
+    both.append(m, math.Transform.from_translation(v3(-0.30, 0.0, 0.0)))
+    both.append(n, math.Transform.from_translation(v3(0.30, 0.0, 0.0)))
+    both
+}
+
+/// How large it is, and it has to be large.
+const OWL_SIZE: f32 = 1.6
+
+pub fn OwlShape.step(mut s: OwlShape, mut w: bxr.World, o: Owl, eye: math.Vec3, dt: f32) {
     let here = o.mood != .Away
-    for e in [s.body, s.wings[0], s.wings[1], s.eyes, s.pupils] { if w.shown(e) != here { w.set_shown(e, here) } }
+    for e in [s.body, s.wings[0], s.wings[1], s.eyes, s.pupils, s.shine] { if w.shown(e) != here { w.set_shown(e, here) } }
     if !here { return }
     let q = bxr.anim.look_rotation(if o.vel.length() > 0.1 { o.vel } else { math.Vec3.NEG_Z }, math.Vec3.Y)
-    let size = math.Vec3.splat(1.25)
+    let size = math.Vec3.splat(OWL_SIZE)
+    let far = o.at.sub(eye).length()
+    w.set_pos(s.shine, o.at.add(q.mul_vec3(v3(0.0, 0.15, -1.02).scale(OWL_SIZE))))
+    w.set_rot(s.shine, q)
+    w.set_scale(s.shine, math.Vec3.splat(0.75 + 0.022 * far))
     w.set_pos(s.body, o.at)
     w.set_rot(s.body, q)
     w.set_scale(s.body, size)
@@ -316,12 +363,12 @@ pub fn OwlShape.step(mut s: OwlShape, mut w: bxr.World, o: Owl, dt: f32) {
         w.set_rot(e, q)
         w.set_scale(e, size)
     }
-    s.phase += dt * match o.mood { .Stooping => 1.0, .Dazzled => 15.0, .Chasing => 8.0, _ => 5.0 }
+    s.phase += dt * match o.mood { .Stooping => 1.0, .Dazzled => 15.0, .Chasing | .Passing => 8.0, _ => 5.0 }
     let beat = match o.mood { .Stooping => 0.55f32, .Dazzled => 0.75 * std.f32.sin(s.phase), _ => 0.12 + 0.5 * std.f32.sin(s.phase) }
     for i in 0..2u64 {
         let side: f32 = if i == 0 { -1.0 } else { 1.0 }
         w.set_pos(s.wings[i], o.at)
         w.set_rot(s.wings[i], q.mul(math.Quat.from_rotation_z(side * beat)))
-        w.set_scale(s.wings[i], if o.mood == .Stooping { v3(0.72, 1.2, 1.35) } else { size })
+        w.set_scale(s.wings[i], if o.mood == .Stooping && far > 16.0 { v3(0.72, 1.2, 1.35).scale(1.25) } else { size })
     }
 }
