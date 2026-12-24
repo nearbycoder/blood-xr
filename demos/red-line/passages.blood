@@ -1,10 +1,10 @@
 /// The passages between the rooms: short, dark and curving, so that nobody sees what is next.
 namespace red_line
 
-pub struct Passages { rooms: Vec<Room>, from: Vec<f32>, to: Vec<f32>, candles: Vec<math.Vec3>, count: Vec<u64> }
+pub struct Passages { rooms: Vec<Room>, from: Vec<f32>, to: Vec<f32>, candles: Vec<math.Vec3>, count: Vec<u64>, out: [f32; 4], gone: [bool; 4], knock: f32, knocks: u32 }
 
 pub fn Passages.new(mut w: bxr.World, paints: Paints, t: Track, mut bakery: Bakery) -> Passages {
-    let p = Passages { rooms: [], from: [], to: [], candles: [], count: [] }
+    let p = Passages { rooms: [], from: [], to: [], candles: [], count: [], out: [0.0; 4], gone: [false; 4], knock: 0.0, knocks: 0 }
     for (from, to, wall) in [(BEND, MIRRORS, RED), (RAMP, CRYPT, STONE), (CLIMB, WEB, STONE), (PASSAGE, ORGAN, GREEN)] {
         let s = Set.new(t.frame(from))
         s.tunnel(t, wall, STONE, from + 0.1, to - 0.1, 1.55, 3.2, 0.6)
@@ -36,12 +36,38 @@ pub fn Passages.new(mut w: bxr.World, paints: Paints, t: Track, mut bakery: Bake
     p
 }
 
-pub fn Passages.step(mut p: Passages, mut w: bxr.World, n: Now, mut flames: Flames) {
+/// Lights them all again.
+pub fn Passages.again(mut p: Passages) { p.out = [0.0; 4]; p.gone = [false; 4]; p.knocks = 0 }
+
+/// On the way down to the crypt somebody blows the candles out, the furthest first. The lantern lights them again.
+priv fn Passages.blown(mut p: Passages, mut w: bxr.World, n: Now, k: u64, at: math.Vec3, snd: Sounds) -> f32 {
+    let u = n.at - RAMP
+    if !p.gone[k] && u > 0.4 + 1.0 * (3.0 - k.to_f32()) { p.gone[k] = true; p.out[k] = 1.0; w.sound(snd.gasp, at, 0.8, 0.55 + 0.05 * k.to_f32()) }
+    if p.out[k] > 0.0 && p.out[k] < 0.05 && n.shines(at) > 0.5 && u < 13.0 { p.out[k] = -1.0; w.sound(snd.flare, at, 0.8, 1.1 + 0.1 * k.to_f32()); w.sound(snd.box, at, 0.5, pitch([74u32, 77, 81, 86][k], 84)) }
+    p.out[k] = if p.out[k] > 0.0 { larger(p.out[k] - n.dt * 4.0, 0.001) } else { smaller(p.out[k] + n.dt * 3.0, 0.0) }
+    if p.out[k] > 0.0 { p.out[k] } else { 1.0 + p.out[k] }
+}
+
+pub fn Passages.step(mut p: Passages, mut w: bxr.World, n: Now, mut flames: Flames, snd: Sounds) {
     let c: u64 = 0
     for i in 0..p.rooms.len() {
         let on = n.at > p.from[i] - 2.6 && n.at < p.to[i] + 1.6 && !(p.from[i] == RAMP && Mirrors.closed(n.at))
         p.rooms[i].show(mut w, on)
-        for k in c..c + p.count[i] { if on { flames.burn(mut w, p.candles[k], 0.050, flicker(n.time, k), 0.15) } }
+        let sum: f32 = 0.0
+        for k in c..c + p.count[i] {
+            if !on { continue }
+            let own = k - c
+            let burns = if p.from[i] == RAMP && own < 4 { p.blown(mut w, n, own, p.candles[k], snd) } else { 1.0 }
+            sum += burns
+            if burns > 0.01 { flames.burn(mut w, p.candles[k], 0.050 * burns, flicker(n.time, k) * burns, 0.15 * (0.5 + 0.5 * burns)) }
+        }
+        if p.from[i] == RAMP && on { p.rooms[i].level = 0.10 + 0.90 * sum / p.count[i].to_f32() }
+        // Ring in the dark, and something in the wall knocks back.
+        if on && n.rung && n.at > p.from[i] && n.at < p.to[i] - 1.0 && p.knocks == 0 { p.knocks = 3; p.knock = 1.1 }
         c += p.count[i]
+    }
+    if p.knocks > 0 {
+        p.knock -= n.dt
+        if p.knock <= 0.0 { p.knocks -= 1; p.knock = 0.34; w.sound(snd.slam, n.car.point(v3(if (n.at / 4.0).to_u64() % 2 == 0 { 1.5 } else { -1.5 }, 1.3, -1.2)), 0.55, 2.1) }
     }
 }

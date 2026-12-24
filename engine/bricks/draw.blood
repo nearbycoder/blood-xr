@@ -69,7 +69,7 @@ fn Table.show_bricks(mut t: Table, mut w: bxr.World, dt: f32) {
         let goal: f32 = if t.over[0].slot == i.to_u32() || t.over[1].slot == i.to_u32() { 1.55 } else { 1.0 }
         if t.seen[i].glow != goal { t.seen[i].glow = if dt > 0.0 { t.seen[i].glow + std.f32.clamp(goal - t.seen[i].glow, -dt * 9.0, dt * 9.0) } else { goal } }
         let dusk = if boss == 0 { t.seen[i].dusk } else { 0.0 }
-        let tint = tinted(COLOURS[q.colour.to_u64() % 16], (1.0 - DUSK * dusk) * t.seen[i].glow)
+        let tint = lit_as(t.paints[q.colour.to_u64() % 16], (1.0 - DUSK * dusk) * t.seen[i].glow, 1.0)
         if tint != t.seen[i].tint || fresh { t.seen[i].tint = tint; w.set_color(t.seen[i].body, tint) }
     }
 }
@@ -204,6 +204,18 @@ fn Table.show_ghosts(mut t: Table, mut w: bxr.World) {
             n += 1
         }
     }
+    // One more of the last kind, where somebody points at the bare board.
+    for h in 0..2u64 {
+        let o = t.over[h]
+        if !o.bare || n >= GHOSTS || t.stage != .Building || t.wanted.len() > 0 { continue }
+        let kind = t.tray[o.item.to_u64()].kind
+        let s = spec(kind)
+        let c = o.at.sub(t.b.parts[0].pose.pos).scale(1.0 / STUD)
+        let q = Brick.new(kind, t.offered(kind), 0, std.f32.round(c.x - s.w.to_f32() * 0.5).to_i32(), 0, std.f32.round(c.z - s.d.to_f32() * 0.5).to_i32())
+        if !t.b.free_for(0, q) { continue }
+        t.ghost(mut w, n, t.b.pose_of(0), q, 0.20, 1.2)
+        n += 1
+    }
     for i in n..t.ghost_count { w.set_shown(t.ghosts[i], false) }
     t.ghost_count = n
 }
@@ -217,7 +229,7 @@ priv fn Table.ghost(t: Table, mut w: bxr.World, i: u64, on: bxr.input.Pose, q: B
     w.set_rot(e, at.rot)
     // A hair larger, so that it doesn't flicker inside its neighbours.
     w.set_scale(e, math.Vec3.splat(1.006))
-    w.set_color(e, tinted(COLOURS[q.colour.to_u64() % 16], glow, clear))
+    w.set_color(e, lit_as(t.paints[q.colour.to_u64() % 16], glow, clear))
     w.set_shown(e, true)
 }
 
@@ -228,6 +240,81 @@ fn Table.show_tips(mut t: Table, mut w: bxr.World) {
         w.set_shown(t.tips[i], on)
         if on { w.set_pos(t.tips[i], r.at); w.set_scale(t.tips[i], math.Vec3.splat(1.0 / t.zoom)) }
     }
+}
+
+/// The line from a hand to what it points at, and an edge around whatever it would take.
+fn Table.show_aim(mut t: Table, mut w: bxr.World) {
+    for i in 0..2u64 {
+        let r = t.reach[i]
+        let o = t.over[i]
+        let held = t.hold[i].part
+        let far: f32 = 0.0
+        if r.live && !r.flat && t.stage == .Building {
+            if held != NONE && t.hold[i].afar { far = t.b.parts[held.to_u64()].pose.point(t.hold[i].grip).sub(r.ray.pos).dot(r.ray.forward()) } else if held == NONE && o.by_ray && (o.slot != NONE || o.item != NONE) { far = o.far }
+        }
+        let from = TIP_AHEAD * 1.3 / t.zoom
+        let on = far > from + 0.01
+        w.set_shown(t.lines[i], on)
+        if on {
+            let k = 1.0 / t.zoom
+            w.set_pos(t.lines[i], r.ray.pos.add(r.ray.forward().scale(from)))
+            w.set_rot(t.lines[i], r.ray.rot)
+            w.set_scale(t.lines[i], v3(k, k, far - from))
+            w.set_color(t.lines[i], if t.bright { t.inks.1 } else { t.inks.0 })
+        }
+        let kind = NONE
+        let at = bxr.input.Pose.IDENTITY
+        let size: f32 = 1.0
+        let hue: u32 = 0
+        if held == NONE && r.live && t.stage == .Building {
+            if o.slot != NONE && t.b.alive(o.slot) { let s = o.slot.to_u64(); kind = t.seen[s].kind; hue = t.b.bricks[s].colour; at = t.seen[s].at; size = t.seen[s].size }
+            if o.item != NONE && !o.bare { let s = o.item.to_u64(); kind = t.tray[s].kind; hue = if t.tray[s].colour != NONE { t.tray[s].colour } else { t.offered(kind) }; at = bxr.input.Pose { pos: w.pos(t.tray[s].body), rot: w.rot(t.tray[s].body) }; size = w.scale(t.tray[s].body).x }
+        }
+        let on = kind != NONE
+        if on != t.rimmed[i] { t.rimmed[i] = on; for k in 0..12u64 { w.set_shown(t.rims[i * 12 + k], on) } }
+        if !on { continue }
+        // A large brick is seen from further away, so its edge is thicker, but not by as much as it is larger.
+        let edge = 0.0026 * (1.0 + 0.6 * std.f32.max(t.zoom - 1.0, 0.0)) / std.f32.max(t.zoom, 1.0)
+        let s = spec(kind)
+        let half = v3(s.w.to_f32() * STUD, s.h.to_f32() * LAYER, s.d.to_f32() * STUD).scale(size * 0.5)
+        // Dark around what is light, and light around what is dark. Glasses that add light can't show dark at all.
+        let hex = COLOURS[hue.to_u64() % 16]
+        let light = ((hex >> 16) & 255) * 3 + ((hex >> 8) & 255) * 6 + (hex & 255)
+        let ink = if t.bright || light < 620 { t.inks.1 } else { t.inks.0 }
+        for k in 0..12u64 {
+            let a: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+            let b: f32 = if k % 4 < 2 { -1.0 } else { 1.0 }
+            let (mid, long) = match k / 4 {
+                0 => (v3(0.0, a * half.y, b * half.z), v3(half.x * 2.0, 0.0, 0.0))
+                1 => (v3(a * half.x, 0.0, b * half.z), v3(0.0, half.y * 2.0, 0.0))
+                _ => (v3(a * half.x, b * half.y, 0.0), v3(0.0, 0.0, half.z * 2.0))
+            }
+            let e = t.rims[i * 12 + k]
+            w.set_pos(e, at.point(mid))
+            w.set_rot(e, at.rot)
+            w.set_scale(e, long.add(math.Vec3.splat(edge)))
+            w.set_color(e, ink)
+        }
+    }
+}
+
+/// A thin line 1 m along -z that ends in a bead's width less than it began.
+fn line_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n: u32 = 6
+    for i in 0..n {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
+        let out = v3(cos, sin, 0.0)
+        let _ = m.vertex(out.scale(0.0021), out, 1.0, 0.0)
+        let _ = m.vertex(out.scale(0.0015).add(v3(0.0, 0.0, -1.0)), out, 1.0, 0.0)
+    }
+    for i in 0..n {
+        let a = i * 2
+        let b = (i + 1) % n * 2
+        m.triangle(a, b, b + 1)
+        m.triangle(a, b + 1, a + 1)
+    }
+    m
 }
 
 // ── Trays ──────────────────────────────────────────────────────────────────────────────────────
@@ -334,7 +421,12 @@ fn Table.offers(t: Table, i: u64) -> bool {
     if !t.stocked || t.stage != .Building { return false }
     if !t.fussy { return true }
     if t.tray[i].colour != NONE { return false }
-    for q in t.wanted { if q.kind == t.tray[i].kind { return true } }
+    t.asks_for(t.tray[i].kind)
+}
+
+/// Whether a brick of a kind is wanted next.
+priv fn Table.asks_for(t: Table, kind: u32) -> bool {
+    for q in t.wanted { if q.kind == kind { return true } }
     false
 }
 
@@ -347,7 +439,7 @@ fn Table.show_tray(mut t: Table, mut w: bxr.World, dt: f32) {
         let it = t.tray[i].colour != NONE
         let over = t.over[0].item == i.to_u32() || t.over[1].item == i.to_u32()
         // The colour in use stands out from the rest.
-        let goal: f32 = if over { 1.0 } else if it && t.tray[i].colour == t.colour { 0.7 } else if t.fussy && on { 0.55 + 0.35 * std.f32.sin(t.pulse * 6.0) } else { 0.0 }
+        let goal: f32 = if over { 1.0 } else if it && t.tray[i].colour == t.colour { 0.7 } else if !it && on && t.asks_for(t.tray[i].kind) { 0.55 + 0.35 * std.f32.sin(t.pulse * 6.0) } else { 0.0 }
         t.tray[i].out += (goal - t.tray[i].out) * std.f32.min(dt * 14.0, 1.0)
         if (t.tray[i].out - goal).abs() < 0.004 { t.tray[i].out = goal }
         if on != w.shown(t.tray[i].body) {
@@ -368,10 +460,10 @@ fn Table.show_tray(mut t: Table, mut w: bxr.World, dt: f32) {
             w.set_scale(t.tray[i].body, size)
             if t.tray[i].extra is .Some(e) { w.set_pos(e, pos); w.set_rot(e, rot); w.set_scale(e, size) }
         }
-        if paint || over != t.tray[i].lit || t.fussy || it {
+        if paint || over != t.tray[i].lit || t.fussy || t.wanted.len() > 0 || it {
             t.tray[i].lit = over
             let c = if it { t.tray[i].colour } else { t.offered(t.tray[i].kind) }
-            let tint = tinted(COLOURS[c.to_u64() % 16], if over { 1.35 } else { 1.0 })
+            let tint = lit_as(t.paints[c.to_u64() % 16], if over { 1.35 } else { 1.0 }, 1.0)
             if w.color(t.tray[i].body) != tint { w.set_color(t.tray[i].body, tint) }
         }
     }

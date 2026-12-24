@@ -1,0 +1,741 @@
+/// The little people who live on the board. They walk about on whatever is built, climb it brick by brick, look
+/// up at whoever is there, and can be picked up. When it all comes down they run, tumble and get up again.
+///
+/// Raiders and the king are the same people with other hats. They are what a battle is about, so they stand
+/// still until something knocks them over.
+namespace brickyard
+
+@derive(Copy, Eq)
+pub enum Role { Villager, Raider, King }
+
+@derive(Copy, Eq)
+pub enum Doing {
+    Stand
+    Walk
+    /// Straight down, on their feet.
+    Drop
+    /// Knocked over: the physics has them.
+    Tumble
+    /// In a hand.
+    Held
+    /// On the way back to where they were.
+    Back
+}
+
+pub const VILLAGERS: u64 = 8
+/// Raiders and the king.
+const GUESTS: u64 = 7
+const SOULS: u64 = 15
+/// From the feet to the top of the head, on the table.
+pub const TALL: f32 = 0.050
+const HALF: math.Vec3 = math.Vec3 { x: 0.0105, y: 0.0245, z: 0.0085 }
+const STRIDE: f32 = 0.075
+/// Layers that somebody needs above their feet, and how many they climb in one step.
+const ROOM: i32 = 7
+const CLIMB: i32 = 3
+
+@derive(Copy)
+pub struct Soul {
+    pub there: bool = false
+    pub role: Role = .Villager
+    pub doing: Doing = .Stand
+    /// Where their feet are, on the table, and which way they look.
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    yaw: f32 = 0.0
+    /// The whole of them, for as long as they aren't on their feet.
+    rot: math.Quat = math.Quat.IDENTITY
+    from: math.Vec3 = math.Vec3.ZERO
+    to: math.Vec3 = math.Vec3.ZERO
+    /// How far along that way, 0 to 1, and how much each second adds.
+    way: f32 = 0.0
+    pace: f32 = 1.0
+    phase: f32 = 0.0
+    wait: f32 = 1.0
+    fall: f32 = 0.0
+    /// Seconds left of being glad, of waving, and of being scared.
+    glad: f32 = 0.0
+    wave: f32 = 0.0
+    scared: f32 = 0.0
+    lean: f32 = 0.0
+    nod: f32 = 0.0
+    turn: f32 = 0.0
+    /// The brick they stand on, or `NONE` for the board.
+    on: u32 = 0xffff_ffff
+    body: bxr.phys.BodyId = NOBODY
+    solid: bool = false
+    /// Seconds since they fell over.
+    lain: f32 = 0.0
+    /// Where they stood when it all began.
+    home: math.Vec3 = math.Vec3.ZERO
+    /// Knocked off their feet, or off what they stood on.
+    pub down: bool = false
+    seed: u32 = 0
+    /// How grown up they are on arrival, 0 to 1.
+    size: f32 = 1.0
+}
+
+/// What is drawn of each: trunk, head, hat, two arms, two legs and a shadow.
+const PIECES: u64 = 8
+
+pub struct Folk {
+    pub all: Vec<Soul> = []
+    parts: Vec<bxr.Entity> = []
+    hats: [bxr.MeshId; 3]
+    gloss: bxr.MaterialId
+    /// Who each hand is over, and who it holds. 99 is nobody.
+    pub over: [u64; 2] = [99; 2]
+    pub has: [u64; 2] = [99; 2]
+    clock: f32 = 0.0
+    turn: u64 = 0
+    chat: f32 = 0.0
+    luck: u32 = 1
+    /// A battle: villagers keep out of it.
+    pub away: bool = false
+    shown: [bool; 15] = [false; 15]
+}
+
+priv fn dyed(move m: bxr.geo.Mesh, light: f32) -> bxr.geo.Mesh { for i in 0..m.vertex_count() { m.set_uv(i, v2(light, 0.0)) }; m }
+
+priv fn at_point(x: f32, y: f32, z: f32) -> math.Transform { math.Transform.from_translation(v3(x, y, z)) }
+
+/// A round head with two eyes and a smile, around its middle.
+priv fn head_mesh() -> bxr.geo.Mesh {
+    let m = dyed(bxr.geo.sphere(0.0108, 16, 10), 0.97)
+    let eye = dyed(bxr.geo.sphere(0.0019, 8, 6), 0.02)
+    m.append(eye, at_point(-0.0038, 0.0016, 0.0094))
+    m.append(eye, at_point(0.0038, 0.0016, 0.0094))
+    let smile: Vec<math.Vec3> = []
+    for i in 0..7u64 {
+        let a = (i.to_f32() - 3.0) * 0.30
+        let p = v3(std.f32.sin(a) * 0.0044, -0.0004 - std.f32.cos(a) * 0.0034, 0.0)
+        // On the face, and not in it.
+        p.z = std.f32.sqrt(0.0108 * 0.0108 - p.x * p.x - p.y * p.y) - 0.0001
+        smile.push(p)
+    }
+    m.append(dyed(bxr.geo.tube(smile, 0.00055, 6), 0.03))
+    m
+}
+
+/// A cap with a brim, a helmet with horns, and a crown. Each sits on a head around its middle.
+priv fn hat_mesh(which: u64) -> bxr.geo.Mesh {
+    if which == 0 {
+        return dyed(bxr.geo.lathe([v2(0.0125, 0.0028), v2(0.0128, 0.0040), v2(0.0106, 0.0046), v2(0.0094, 0.0090), v2(0.0052, 0.0152), v2(0.0016, 0.0205), v2(0.0, 0.0210)], 14, 0.8), 0.96)
+    }
+    if which == 1 {
+        let m = dyed(bxr.geo.lathe([v2(0.0118, 0.0020), v2(0.0122, 0.0036), v2(0.0113, 0.0044), v2(0.0100, 0.0086), v2(0.0060, 0.0120), v2(0.0, 0.0130)], 14, 0.8), 0.9)
+        for side in 0..2u64 {
+            let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+            let horn = dyed(bxr.geo.cone(0.0026, 0.0100, 8), 1.0)
+            m.append(horn, math.Transform.from_rotation_translation(math.Quat.from_rotation_z(-s * 0.85), v3(s * 0.0142, 0.0098, 0.0)))
+        }
+        return m
+    }
+    let m = dyed(bxr.geo.lathe([v2(0.0100, 0.0040), v2(0.0106, 0.0042), v2(0.0110, 0.0104), v2(0.0098, 0.0104), v2(0.0092, 0.0060), v2(0.0, 0.0060)], 14, 0.5), 0.97)
+    for i in 0..7u64 {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / 7.0 * std.f32.TAU)
+        m.append(dyed(bxr.geo.cone(0.0026, 0.0060, 5), 1.0), at_point(sin * 0.0103, 0.0126, cos * 0.0103))
+    }
+    m
+}
+
+/// Reaches down from its joint.
+priv fn limb_mesh(size: math.Vec3, round: f32, ahead: f32) -> bxr.geo.Mesh {
+    let m = dyed(bxr.geo.rounded_box(size, round, 1), 0.92)
+    for i in 0..m.vertex_count() { let p = m.position(i); m.set_position(i, p.add(v3(0.0, -size.y * 0.5, ahead))) }
+    m
+}
+
+pub fn Folk.new(mut w: bxr.World, t: bxr.bricks.Table) -> Folk {
+    let trunk = w.mesh(dyed(bxr.geo.lathe([v2(0.0, 0.0110), v2(0.0098, 0.0112), v2(0.0108, 0.0128), v2(0.0104, 0.0180), v2(0.0086, 0.0265), v2(0.0062, 0.0302), v2(0.0, 0.0312)], 14, 0.8), 0.95))
+    let head = w.mesh(head_mesh())
+    let arm = w.mesh(limb_mesh(v3(0.0058, 0.0165, 0.0062), 0.0027, 0.0))
+    let leg = w.mesh(limb_mesh(v3(0.0078, 0.0140, 0.0100), 0.0026, 0.0012))
+    let hats: [bxr.MeshId; 3] = [w.mesh(hat_mesh(0)), w.mesh(hat_mesh(1)), w.mesh(hat_mesh(2))]
+    let blot = w.mesh(blot_mesh())
+    let g = Folk { hats, gloss: t.look.gloss }
+    for i in 0..SOULS {
+        g.all.push(Soul { seed: i.to_u32() * 7 + 3 })
+        for k in 0..PIECES {
+            let mesh = match k { 0 => trunk, 1 => head, 2 => hats[0], 3 => arm, 4 => arm, 5 => leg, 6 => leg, _ => blot }
+            let e = part(mut w, t, mesh, if k == 7 { t.look.shade } else { t.look.gloss }, 0xffffff)
+            if k == 7 { w.set_color(e, bxr.rgba(0.0, 0.0, 0.0, 0.5)) }
+            g.parts.push(e)
+        }
+    }
+    g
+}
+
+const SHIRTS: [u32; 8] = [0x1a47b0, 0xf9bd12, 0x0f9d99, 0xf285ae, 0x86c232, 0xf26a12, 0x7340a8, 0x4db3ea]
+const HATS: [u32; 8] = [0xc4101f, 0x12813c, 0xf26a12, 0x7340a8, 0xc4101f, 0x1a47b0, 0xf9bd12, 0xf8f3e6]
+const SKINS: [u32; 4] = [0xf6c79a, 0x8d5a34, 0xeab07c, 0xc98a55]
+
+priv fn Folk.dress(g: Folk, mut w: bxr.World, i: u64) {
+    let s = g.all[i]
+    let k = (i % 8)
+    let (shirt, hat, skin, legs, which) = match s.role {
+        .Villager => (SHIRTS[k], HATS[k], SKINS[i % 4], 0x3b2f4au32, 0u64)
+        .Raider => (0x4a4d57u32, 0x25262bu32, 0x86c232u32, 0x2b2a33u32, 1u64)
+        .King => (0xc4101fu32, 0xf9bd12u32, 0xeab07cu32, 0x6d0716u32, 2u64)
+    }
+    let first = i * PIECES
+    let dyes: [u32; 7] = [shirt, skin, hat, shirt, shirt, legs, legs]
+    for p in 0..7u64 { w.set_color(g.parts[first + p], bxr.bricks.tinted(dyes[p])) }
+    w.set_mesh(g.parts[first + 2], g.hats[which])
+    w.set_name(g.parts[first], match s.role { .Villager => "villager ${i + 1}", .Raider => "raider", .King => "king" })
+}
+
+// ── Where one can stand ────────────────────────────────────────────────────────────────────────
+
+/// The studs of the board under a place, and the middle of some.
+priv fn cell_of(t: bxr.bricks.Table, p: math.Vec3) -> (i32, i32) {
+    let c = p.sub(t.b.parts[0].pose.pos).scale(1.0 / bxr.bricks.STUD)
+    (std.f32.floor(c.x).to_i32(), std.f32.floor(c.z).to_i32())
+}
+
+priv fn middle_of(t: bxr.bricks.Table, x: i32, z: i32, layer: i32) -> math.Vec3 {
+    let up = if layer == 0 { 0.0034 } else { layer.to_f32() * bxr.bricks.LAYER + 0.0034 }
+    t.b.parts[0].pose.pos.add(v3((x.to_f32() + 0.5) * bxr.bricks.STUD, up, (z.to_f32() + 0.5) * bxr.bricks.STUD))
+}
+
+priv fn layer_of(y: f32) -> i32 { std.f32.floor((y - 0.0034) / bxr.bricks.LAYER + 0.5).to_i32() }
+
+/// The highest place to stand over some studs, no higher than `most` layers, and the brick that it is on.
+pub fn ground(t: bxr.bricks.Table, x: i32, z: i32, most: i32) -> Option<(i32, u32)> {
+    if x < 0 || z < 0 || x >= t.b.wide || z >= t.b.deep { return .None }
+    let full: u64 = 0
+    let full_high: u64 = 0
+    let tops: Option<(i32, u32)> = .None
+    // Which layers have something in them, a bit for each.
+    for i in 0..t.b.bricks.len() {
+        if t.b.part[i] != 0 { continue }
+        let q = t.b.bricks[i]
+        if x < q.x || z < q.z || x >= q.x + q.wide() || z >= q.z + q.deep() || q.y > 60 { continue }
+        let (a, b) = bxr.bricks.unturned(q.kind, q.turn, x - q.x, z - q.z)
+        for k in 0..q.tall() {
+            if !bxr.bricks.fills(q.kind, a, k, b) || q.y + k > 63 { continue }
+            full |= 1u64 << (q.y + k).to_u32()
+        }
+    }
+    let _ = full_high
+    let y = std.num.clamp(most, 0, 56)
+    while y >= 0 {
+        let under = y == 0 || ((full >> (y - 1).to_u32()) & 1) == 1
+        if under && ((full >> y.to_u32()) & ((1u64 << ROOM.to_u32()) - 1)) == 0 {
+            if y == 0 { return .Some((0, bxr.bricks.NONE)) }
+            for i in 0..t.b.bricks.len() {
+                let q = t.b.bricks[i]
+                if t.b.part[i] == 0 && q.y + q.tall() == y && x >= q.x && z >= q.z && x < q.x + q.wide() && z < q.z + q.deep() { return .Some((y, i.to_u32())) }
+            }
+            return tops
+        }
+        y -= 1
+    }
+    tops
+}
+
+@overflow(wrap)
+priv fn Folk.any(mut g: Folk) -> f32 { g.luck = g.luck * 1664525 + 1013904223; bxr.geo.unit(bxr.geo.hash2(g.luck, 3, 5)) }
+
+/// Somebody else is there, or on the way there.
+priv fn Folk.crowded(g: Folk, but: u64, p: math.Vec3) -> bool {
+    for i in 0..SOULS {
+        let s = g.all[i]
+        if i == but || !s.there { continue }
+        let at = if s.doing == .Walk { s.to } else { s.pos }
+        if at.sub(p).length_sq() < 0.018 * 0.018 { return true }
+    }
+    false
+}
+
+/// A free place on the board itself, rather near the front, where people see it.
+priv fn Folk.somewhere(mut g: Folk, t: bxr.bricks.Table, i: u64) -> math.Vec3 {
+    for k in 0..40u64 {
+        let x = (g.any() * t.b.wide.to_f32()).to_i32()
+        let z = ((0.40 + 0.6 * g.any()) * t.b.deep.to_f32()).to_i32()
+        if ground(t, x, z, if k < 30 { 0 } else { 40 }) is .Some((y, _)) {
+            let p = middle_of(t, x, z, y)
+            if !g.crowded(i, p) { return p }
+        }
+    }
+    middle_of(t, 0, t.b.deep - 1, 0)
+}
+
+// ── Coming and going ───────────────────────────────────────────────────────────────────────────
+
+/// As many villagers as this live here now. New ones drop in from above.
+pub fn Folk.settle(mut g: Folk, mut w: bxr.World, mut t: bxr.bricks.Table, many: u64) {
+    for i in 0..VILLAGERS {
+        let want = i < many && !g.away
+        if want == g.all[i].there { continue }
+        g.all[i].there = want
+        if !want { g.soft(mut t, i); continue }
+        let p = g.somewhere(t, i)
+        g.all[i] = Soul { there: true, pos: p.add(v3(0.0, 0.16 + 0.05 * i.to_f32(), 0.0)), to: p, yaw: g.any() * 6.0 - 3.0, doing: .Drop, wait: 0.5 + g.any(), glad: 1.4, seed: g.all[i].seed, size: 0.2 }
+        g.dress(mut w, i)
+    }
+}
+
+/// Puts a raider or the king on a stud.
+pub fn Folk.post(mut g: Folk, mut w: bxr.World, t: bxr.bricks.Table, role: Role, x: i32, z: i32, most: i32 = 56) -> bool {
+    for i in VILLAGERS..SOULS {
+        if g.all[i].there { continue }
+        let .Some((y, on)) = ground(t, x, z, most) else { return false }
+        let p = middle_of(t, x, z, y)
+        g.all[i] = Soul { there: true, role, pos: p, home: p, to: p, on, doing: .Stand, seed: g.all[i].seed, size: 0.2 }
+        g.dress(mut w, i)
+        return true
+    }
+    false
+}
+
+/// Sends the raiders and the king away.
+pub fn Folk.dismiss(mut g: Folk, mut t: bxr.bricks.Table) {
+    for i in VILLAGERS..SOULS { g.soft(mut t, i); g.all[i].there = false }
+}
+
+/// How many of a kind there are, and how many of them are down.
+pub fn Folk.count(g: Folk, role: Role) -> (u32, u32) {
+    let n: u32 = 0
+    let down: u32 = 0
+    for s in g.all { if s.there && s.role == role { n += 1; if s.down { down += 1 } } }
+    (n, down)
+}
+
+/// Everybody is glad, each a moment after the other.
+pub fn Folk.cheer(mut g: Folk, mut w: bxr.World, t: bxr.bricks.Table, long: f32, sounds: Sounds) {
+    let first = true
+    for i in 0..SOULS {
+        if !g.all[i].there || g.all[i].down || g.all[i].role == .Raider { continue }
+        g.all[i].glad = long + 0.12 * (i % 4).to_f32()
+        if first { w.sound(sounds.yay, t.out(g.all[i].pos), 0.55, 1.0); first = false }
+    }
+}
+
+/// Whoever is near a place that something was put on looks there, and is glad for a moment.
+pub fn Folk.notice(mut g: Folk, at: math.Vec3) {
+    for i in 0..SOULS {
+        if !g.all[i].there || g.all[i].doing == .Held || g.all[i].pos.distance(at) > 0.17 { continue }
+        g.all[i].glad = std.f32.max(g.all[i].glad, 0.45)
+        g.all[i].turn = std.f32.atan2(at.x - g.all[i].pos.x, at.z - g.all[i].pos.z)
+    }
+}
+
+// ── When it all comes down ─────────────────────────────────────────────────────────────────────
+
+priv fn Folk.soft(mut g: Folk, mut t: bxr.bricks.Table, i: u64) {
+    if g.all[i].solid { t.p.remove(g.all[i].body); g.all[i].solid = false }
+}
+
+/// Gives somebody a body that things can hit.
+priv fn Folk.firm(mut g: Folk, mut t: bxr.bricks.Table, i: u64, v: math.Vec3, spin: math.Vec3) {
+    if g.all[i].solid { t.p.wake(g.all[i].body); t.p.set_velocity(g.all[i].body, v, spin); return }
+    let rot = math.Quat.from_rotation_y(g.all[i].yaw)
+    let pos = g.all[i].pos.add(v3(0.0, HALF.y + 0.0004, 0.0))
+    g.all[i].body = t.p.add(bxr.phys.Body { shape: .Box { half: HALF }, pos, rot, linear: v, angular: spin, density: 420.0, friction: 0.75, restitution: 0.25, angular_damping: 0.6 })
+    g.all[i].solid = true
+    g.all[i].rot = rot
+}
+
+/// Things are about to break. Everybody remembers where they were.
+pub fn Folk.brace(mut g: Folk, mut t: bxr.bricks.Table) {
+    g.let_go()
+    for i in 0..SOULS {
+        if !g.all[i].there { continue }
+        if g.all[i].doing == .Walk { g.all[i].pos = g.all[i].to }
+        if g.all[i].doing == .Drop { g.all[i].pos = g.all[i].to }
+        g.all[i].home = g.all[i].pos
+        g.all[i].down = false
+        g.all[i].doing = .Stand
+        g.all[i].size = 1.0
+        if g.all[i].role == .Villager { g.all[i].wait = 0.1 * i.to_f32(); g.all[i].scared = 2.5 } else { g.firm(mut t, i, math.Vec3.ZERO, math.Vec3.ZERO) }
+        if ground(t, cell_of(t, g.all[i].pos).0, cell_of(t, g.all[i].pos).1, layer_of(g.all[i].pos.y)) is .Some((_, on)) { g.all[i].on = on }
+    }
+}
+
+/// Knocks somebody over.
+priv fn Folk.topple(mut g: Folk, mut w: bxr.World, mut t: bxr.bricks.Table, i: u64, v: math.Vec3, sounds: Sounds) {
+    let s = g.all[i]
+    if s.doing == .Tumble || s.doing == .Held || s.doing == .Back { return }
+    let a = g.any() - 0.5
+    let b = g.any() - 0.5
+    g.firm(mut t, i, v, v3(v.z * 14.0 + a * 12.0, b * 14.0, -v.x * 14.0 + b * 10.0))
+    g.all[i].doing = .Tumble
+    g.all[i].lain = 0.0
+    if g.chat <= 0.0 { g.chat = 0.10; w.sound(sounds.eek, t.out(s.pos), 0.6, 0.85 + 0.4 * g.any()) }
+}
+
+/// Something fast went by, or off: whoever is within `radius` goes flying. Returns how many.
+pub fn Folk.hit(mut g: Folk, mut w: bxr.World, mut t: bxr.bricks.Table, at: math.Vec3, radius: f32, v: math.Vec3, out: f32, sounds: Sounds) -> u32 {
+    let n: u32 = 0
+    for i in 0..SOULS {
+        let s = g.all[i]
+        if !s.there || s.doing == .Tumble || s.doing == .Held || s.doing == .Back { continue }
+        let mid = s.pos.add(v3(0.0, HALF.y, 0.0))
+        let d = v3(mid.x - at.x, std.f32.max((mid.y - at.y).abs() - HALF.y, 0.0), mid.z - at.z)
+        if d.length() > radius + HALF.x { continue }
+        let away = v3(mid.x - at.x, 0.04, mid.z - at.z).normalize_or_zero()
+        g.topple(mut w, mut t, i, v.scale(0.35).add(away.scale(out)).add(v3(0.0, 0.5, 0.0)), sounds)
+        n += 1
+    }
+    n
+}
+
+/// Everybody goes back to where they were, over the time the bricks take.
+pub fn Folk.go_back(mut g: Folk, mut t: bxr.bricks.Table) {
+    for i in 0..SOULS {
+        if !g.all[i].there { continue }
+        g.soft(mut t, i)
+        g.all[i].from = g.all[i].pos
+        g.all[i].way = 0.0
+        g.all[i].pace = 1.0 / std.f32.max(t.rewind_left(), 0.3)
+        g.all[i].doing = .Back
+        g.all[i].down = false
+    }
+}
+
+/// It is over, and what lies there stays. Whoever still stands goes on, and whoever fell gets up.
+pub fn Folk.relax(mut g: Folk, mut t: bxr.bricks.Table) {
+    for i in 0..SOULS {
+        g.all[i].scared = 0.0
+        if !g.all[i].there || g.all[i].role == .Villager { continue }
+        g.soft(mut t, i)
+        g.all[i].down = false
+        g.all[i].doing = .Drop
+        g.all[i].fall = 0.0
+    }
+}
+
+/// Where the king's feet are.
+pub fn Folk.king(g: Folk) -> math.Vec3 { for s in g.all { if s.there && s.role == .King { return s.pos } }; math.Vec3.ZERO }
+
+/// Brings those who live here to the front of the board, to greet whoever comes to stand in what they built.
+pub fn Folk.gather(mut g: Folk, t: bxr.bricks.Table, long: f32) {
+    for i in 0..VILLAGERS {
+        if !g.all[i].there || g.all[i].doing == .Tumble { continue }
+        for k in 0..12u64 {
+            let x = 9 + (g.any() * 14.0).to_i32()
+            let z = 14 + (g.any() * 5.0).to_i32()
+            let .Some((y, on)) = ground(t, x, z, 1) else { continue }
+            let p = middle_of(t, x, z, y)
+            if g.crowded(i, p) { continue }
+            g.all[i].pos = p
+            g.all[i].to = p
+            g.all[i].on = on
+            g.all[i].doing = .Stand
+            g.all[i].wave = long + 2.0 * g.any()
+            g.all[i].wait = 2.0
+            break
+        }
+    }
+}
+
+// ── Hands ──────────────────────────────────────────────────────────────────────────────────────
+
+pub fn Folk.let_go(mut g: Folk) {
+    for h in 0..2u64 { if g.has[h] < SOULS { g.all[g.has[h]].doing = .Drop; g.all[g.has[h]].fall = 0.0 }; g.has[h] = 99; g.over[h] = 99 }
+}
+
+/// Who a hand is over, and picking them up and putting them down. Returns whether the hand is taken.
+pub fn Folk.handle(mut g: Folk, mut w: bxr.World, mut t: bxr.bricks.Table, tracker: bxr.input.Tracker, h: u64, free: bool, sounds: Sounds) -> bool {
+    let r = t.reach[h]
+    let hand = tracker.hands[h]
+    if g.has[h] < SOULS {
+        let i = g.has[h]
+        let k = 1.0 / t.zoom
+        // On a page, or from afar, they hang where one points.
+        let at = r.at
+        if r.flat || g.all[i].lean > 0.5 {
+            let far: f32 = 2.4 * k
+            let way = r.ray.forward()
+            if t.aim_at(r.ray.pos, way, far) is .Some((_, d, _)) { far = d } else if way.y < -0.05 { far = std.f32.min(far, -r.ray.pos.y / way.y) }
+            at = r.ray.pos.add(way.scale(far)).add(v3(0.0, TALL * 1.3, 0.0))
+        }
+        g.all[i].pos = g.all[i].pos.lerp(at.sub(v3(0.0, TALL * 0.96, 0.0)), 0.45)
+        if hand.select.held || hand.grab.held { return true }
+        g.has[h] = 99
+        w.sound(bxr.abi.SND_DROP, t.out(g.all[i].pos), 0.4, 1.3)
+        if !r.flat && r.speed.length() > 0.75 {
+            g.all[i].doing = .Drop
+            g.topple(mut w, mut t, i, r.speed.scale(0.9), sounds)
+        } else {
+            g.all[i].doing = .Drop
+            g.all[i].fall = 0.0
+        }
+        return true
+    }
+    let was = g.over[h]
+    g.over[h] = 99
+    if !free || !r.live || t.stage == .Rewinding { return false }
+    let least: f32 = 0.024
+    let by_ray = false
+    for i in 0..VILLAGERS {
+        let s = g.all[i]
+        if !s.there || s.doing == .Held || s.doing == .Back || s.doing == .Tumble { continue }
+        let mid = s.pos.add(v3(0.0, TALL * 0.55, 0.0))
+        if !r.flat {
+            let d = r.at.sub(mid)
+            let near = v3(d.x, d.y * 0.6, d.z).length()
+            if near < least { least = near; g.over[h] = i; by_ray = false }
+        }
+    }
+    if g.over[h] == 99 && t.zoom < 1.5 {
+        let nearest: f32 = 9.0
+        for i in 0..VILLAGERS {
+            let s = g.all[i]
+            if !s.there || s.doing == .Held || s.doing == .Back || s.doing == .Tumble { continue }
+            let to = s.pos.add(v3(0.0, TALL * 0.5, 0.0)).sub(r.ray.pos)
+            let along = to.dot(r.ray.forward())
+            if along < 0.02 || along > nearest { continue }
+            let off = to.sub(r.ray.forward().scale(along))
+            if v3(off.x, off.y * 0.5, off.z).length() > 0.0125 { continue }
+            if t.aim_at(r.ray.pos, r.ray.forward(), along - 0.015) is .Some(_) { continue }
+            nearest = along
+            g.over[h] = i
+            by_ray = true
+        }
+        if g.over[h] != 99 && (r.flat || by_ray) { w.point_at(nearest * t.zoom) }
+    }
+    let i = g.over[h]
+    if i >= SOULS { return false }
+    if i != was {
+        w.haptic(h.to_u32(), 0.2, 12.0)
+        if g.chat <= 0.0 { g.chat = 0.5; w.sound(sounds.hi, t.out(g.all[i].pos), 0.4, voice(g.all[i].seed)) }
+        g.all[i].wave = 1.2
+    }
+    if hand.select.down || hand.grab.down {
+        g.has[h] = i
+        g.over[h] = 99
+        g.all[i].doing = .Held
+        g.all[i].lean = if by_ray { 1.0 } else { 0.0 }
+        g.all[i].scared = 0.0
+        w.haptic(h.to_u32(), 0.5, 20.0)
+        w.sound(sounds.oop, t.out(g.all[i].pos), 0.6, voice(g.all[i].seed))
+    }
+    true
+}
+
+/// Everybody has a voice of their own.
+priv fn voice(seed: u32) -> f32 { 0.82 + 0.42 * bxr.geo.unit(bxr.geo.hash2(61, seed.to_i32(), 0)) }
+
+// ── A frame ────────────────────────────────────────────────────────────────────────────────────
+
+/// `eyes` is where whoever plays has their head, on the table.
+pub fn Folk.step(mut g: Folk, mut w: bxr.World, mut t: bxr.bricks.Table, eyes: math.Vec3, dt: f32, sounds: Sounds) {
+    if dt <= 0.0 { return }
+    g.clock += dt
+    g.chat = std.f32.max(g.chat - dt, 0.0)
+    g.turn = (g.turn + 1) % 12
+    for i in 0..SOULS {
+        if !g.all[i].there {
+            if g.shown[i] { g.shown[i] = false; for k in 0..PIECES { w.set_shown(g.parts[i * PIECES + k], false) } }
+            continue
+        }
+        g.live(mut w, mut t, i, eyes, dt, sounds)
+        g.draw(mut w, t, i, eyes, dt)
+    }
+}
+
+priv fn Folk.live(mut g: Folk, mut w: bxr.World, mut t: bxr.bricks.Table, i: u64, eyes: math.Vec3, dt: f32, sounds: Sounds) {
+    let s = g.all[i]
+    s.size = std.f32.min(s.size + dt * 2.4, 1.0)
+    s.glad = std.f32.max(s.glad - dt, 0.0)
+    s.wave = std.f32.max(s.wave - dt, 0.0)
+    s.scared = std.f32.max(s.scared - dt, 0.0)
+    let breaking = t.stage == .Breaking
+    // Raiders and the king are bodies for as long as things can break.
+    if s.role != .Villager && s.solid && s.doing != .Back {
+        let (pos, rot) = t.p.pose(s.body)
+        s.rot = rot
+        s.pos = pos.sub(rot.mul_vec3(v3(0.0, HALF.y, 0.0)))
+        let up = rot.mul_vec3(math.Vec3.Y).y
+        if !s.down && (up < 0.55 || s.pos.y < s.home.y - 0.030) {
+            s.down = true
+            s.lain = 0.0
+            if g.chat <= 0.0 { g.chat = 0.08; w.sound(sounds.eek, t.out(s.pos), 0.7, if s.role == .King { 0.8 } else { 0.62 + 0.2 * g.any() }) }
+        }
+        s.lain += dt
+        s.doing = if s.down { Doing.Tumble } else { Doing.Stand }
+        g.all[i] = s
+        return
+    }
+    match s.doing {
+        .Stand => {
+            s.wait -= dt
+            // Whatever they stand on may have gone, or something may stand where they do.
+            if g.turn == i % 12 || (breaking && s.on != bxr.bricks.NONE) {
+                let (x, z) = cell_of(t, s.pos)
+                let y = layer_of(s.pos.y)
+                if breaking {
+                    if s.on != bxr.bricks.NONE && (!t.b.alive(s.on) || t.b.part[s.on.to_u64()] != 0) { g.all[i] = s; g.topple(mut w, mut t, i, v3(0.0, 0.2, 0.0), sounds); return }
+                    if s.on == bxr.bricks.NONE && t.p.nearest(s.pos.add(v3(0.0, 0.03, 0.0)), 0.014) is .Some(b) {
+                        let v = t.p.velocity(b)
+                        if v.length() > 0.6 { g.all[i] = s; g.topple(mut w, mut t, i, v.scale(0.5).add(v3(0.0, 0.4, 0.0)), sounds); return }
+                    }
+                } else if ground(t, x, z, y) is .Some((h, on)) {
+                    s.on = on
+                    if h != y { s.to = middle_of(t, x, z, h); s.doing = .Drop; s.fall = 0.0 }
+                } else {
+                    // Built over: up they go, or away.
+                    let to = if ground(t, x, z, y + 12) is .Some((h, _)) { middle_of(t, x, z, h) } else { g.somewhere(t, i) }
+                    s.from = s.pos; s.to = to; s.way = 0.0; s.pace = 2.6; s.doing = .Walk; s.glad = 0.0
+                }
+            }
+            if s.doing == .Stand && s.wait <= 0.0 && s.role == .Villager && s.glad <= 0.0 && s.wave <= 0.0 { g.all[i] = s; g.wander(t, i, breaking); s = g.all[i] }
+        }
+        .Walk => {
+            s.way = std.f32.min(s.way + dt * s.pace, 1.0)
+            s.phase += dt * s.pace * std.f32.PI
+            let p = s.from.lerp(s.to, s.way)
+            let rise = s.to.y - s.from.y
+            // Up a step in a hop, and down one too.
+            if rise.abs() > 0.004 { p.y = s.from.y + rise * std.f32.clamp((if rise > 0.0 { s.way * 1.7 } else { s.way * 1.7 - 0.7 }), 0.0, 1.0) + std.f32.sin(s.way * std.f32.PI) * 0.010 }
+            s.pos = p
+            if s.way >= 1.0 { s.doing = .Stand; s.wait = if g.any() < 0.62 || s.scared > 0.0 { 0.0 } else { 0.6 + 2.6 * g.any() } }
+        }
+        .Drop => {
+            // How far down it goes was last looked up a moment ago.
+            let (x, z) = cell_of(t, s.pos)
+            let y = layer_of(s.pos.y + 0.004)
+            let to = s.to.y
+            if s.fall == 0.0 || g.turn % 3 == 0 {
+                if ground(t, x, z, std.num.max(y, 0)) is .Some((h, on)) { s.to = middle_of(t, x, z, h); s.on = on } else { s.from = s.pos; s.to = g.somewhere(t, i); s.way = 0.0; s.pace = 2.2; s.doing = .Walk; g.all[i] = s; return }
+                to = s.to.y
+            }
+            s.fall += dt * 9.81 / t.zoom * 0.55
+            s.pos.y -= s.fall * dt
+            s.pos.x += (s.to.x - s.pos.x) * std.f32.min(dt * 10.0, 1.0)
+            s.pos.z += (s.to.z - s.pos.z) * std.f32.min(dt * 10.0, 1.0)
+            if s.pos.y <= to {
+                if s.fall > 0.25 { w.sound(bxr.abi.SND_DROP, t.out(s.to), 0.3, 1.5) }
+                s.pos = s.to
+                s.fall = 0.0
+                s.doing = .Stand
+                s.wait = 0.5 + g.any()
+            }
+        }
+        .Tumble => {
+            let (pos, rot) = t.p.pose(s.body)
+            s.rot = rot
+            s.pos = pos.sub(rot.mul_vec3(v3(0.0, HALF.y, 0.0)))
+            s.lain += dt
+            s.down = true
+            // Off the table: they come back by themselves.
+            let off = pos.y < -0.10
+            if (!breaking && (s.lain > 1.3 && (t.p.asleep(s.body) || s.lain > 3.0))) || (off && s.lain > 0.6) || (breaking && s.lain > 2.4 && t.p.velocity(s.body).length() < 0.05) {
+                t.p.remove(s.body)
+                s.solid = false
+                s.down = false
+                let (x, z) = cell_of(t, pos)
+                let to = if off { g.somewhere(t, i) } else if ground(t, x, z, layer_of(pos.y) + 3) is .Some((h, _)) { middle_of(t, x, z, h) } else { g.somewhere(t, i) }
+                s.yaw = std.f32.atan2(eyes.x - pos.x, eyes.z - pos.z)
+                s.from = pos; s.to = to; s.way = 0.0; s.pace = if off { 1.4 } else { 3.0 }; s.doing = .Walk
+                if off { s.size = 0.2; s.from = to.add(v3(0.0, 0.2, 0.0)) }
+                if g.chat <= 0.0 { g.chat = 0.2; w.sound(sounds.oop, t.out(to), 0.5, voice(s.seed)) }
+            }
+        }
+        .Held => {}
+        .Back => {
+            s.way = std.f32.min(s.way + dt * s.pace, 1.0)
+            let k = s.way * s.way * (3.0 - 2.0 * s.way)
+            s.pos = s.from.lerp(s.home, k).add(v3(0.0, std.f32.sin(k * std.f32.PI) * 0.07, 0.0))
+            s.rot = s.rot.nlerp(math.Quat.from_rotation_y(s.yaw), std.f32.min(dt * 6.0, 1.0))
+            if s.way >= 1.0 && t.stage != .Rewinding { s.doing = .Stand; s.wait = 0.8; s.pos = s.home }
+        }
+    }
+    g.all[i] = s
+}
+
+/// The next stud to go to.
+priv fn Folk.wander(mut g: Folk, t: bxr.bricks.Table, i: u64, breaking: bool) {
+    let (x, z) = cell_of(t, g.all[i].pos)
+    let y = layer_of(g.all[i].pos.y)
+    // On top of something that is coming down there is nowhere to run.
+    if breaking && y > 0 { g.all[i].wait = 0.4; g.all[i].scared = 1.0; return }
+    let ways: [(i32, i32); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)]
+    // Rather on in the way they look than back.
+    let ahead = (std.f32.floor(g.all[i].yaw / std.f32.HALF_PI + 4.5).to_i32() % 4).to_u64()
+    let first = if g.any() < 0.70 { ahead } else { (ahead + 1 + (g.any() * 2.99).to_u64()) % 4 }
+    // To the near corners, away from whatever is about to fall.
+    if breaking {
+        let side: u64 = if x * 2 < t.b.wide { 3 } else { 1 }
+        first = if (x <= 1 || x >= t.b.wide - 2) || g.any() < 0.35 { 0 } else { side }
+        if z >= t.b.deep - 1 && (x <= 2 || x >= t.b.wide - 3) { g.all[i].wait = 0.5; g.all[i].scared = 0.8; return }
+    }
+    for k in 0..4u64 {
+        let (dx, dz) = ways[(first + k * (if k == 2 { 1 } else { 1u64 })) % 4]
+        let .Some((h, on)) = ground(t, x + dx, z + dz, y + CLIMB) else { continue }
+        if h < y - CLIMB { continue }
+        let to = middle_of(t, x + dx, z + dz, h)
+        if g.crowded(i, to) { continue }
+        g.all[i].from = g.all[i].pos
+        g.all[i].to = to
+        g.all[i].on = on
+        g.all[i].way = 0.0
+        g.all[i].pace = STRIDE / bxr.bricks.STUD * (if breaking || g.all[i].scared > 0.0 { 2.6 } else { 0.8 + 0.5 * bxr.geo.unit(bxr.geo.hash2(62, i.to_i32(), 0)) }) / (if h == y { 1.0 } else { 1.5 })
+        g.all[i].turn = std.f32.atan2(dx.to_f32(), dz.to_f32())
+        g.all[i].doing = .Walk
+        return
+    }
+    g.all[i].wait = 1.0
+}
+
+priv fn Folk.draw(mut g: Folk, mut w: bxr.World, t: bxr.bricks.Table, i: u64, eyes: math.Vec3, dt: f32) {
+    let s = g.all[i]
+    let first = i * PIECES
+    if !g.shown[i] { g.shown[i] = true; for k in 0..PIECES { w.set_shown(g.parts[first + k], true) } }
+    let to_eyes = eyes.sub(s.pos)
+    let watches = s.doing != .Walk || s.scared > 0.0
+    // On their feet they turn towards where they go, or to whoever looks at them.
+    let face = if s.doing == .Walk { s.turn } else if s.doing == .Held || s.wave > 0.0 || s.role != .Villager || t.zoom > 1.5 { std.f32.atan2(to_eyes.x, to_eyes.z) } else { s.turn }
+    let by = bxr.input.wrap_angle(face - s.yaw)
+    if s.doing != .Tumble { s.yaw = bxr.input.wrap_angle(s.yaw + by * std.f32.min(dt * 9.0, 1.0)) }
+    let loose = s.doing == .Tumble || s.doing == .Back || (s.solid && s.role != .Villager)
+    let rot = if loose { s.rot } else { math.Quat.from_rotation_y(s.yaw) }
+    let pos = s.pos
+    let hop: f32 = 0.0
+    let lift: f32 = 0.0
+    let swing: f32 = 0.0
+    let flap: f32 = 0.0
+    let time = g.clock + s.seed.to_f32() * 0.37
+    if s.doing == .Walk { swing = std.f32.sin(s.phase) * 0.85; hop = std.f32.cos(s.phase * 2.0).abs() * 0.0016 }
+    if s.doing == .Held { swing = std.f32.sin(time * 11.0) * 0.7; lift = 2.7; rot = rot.mul(math.Quat.from_rotation_z(std.f32.sin(time * 4.0) * 0.16)) }
+    if s.doing == .Tumble { swing = std.f32.sin(time * 17.0) * (if s.lain < 1.0 { 0.9 } else { 0.0 }); lift = if s.lain < 1.0 { 2.4 } else { 1.3 } }
+    if s.glad > 0.0 && !loose && s.doing != .Held { hop = std.f32.sin(time * 9.5).abs() * 0.013; lift = 2.75 + 0.2 * std.f32.sin(time * 19.0) }
+    if s.scared > 0.0 && !loose { lift = 2.6; flap = std.f32.sin(time * 24.0) * 0.35 }
+    if s.role == .Raider && !s.down { lift = 0.5 + 0.25 * std.f32.sin(time * 3.0) }
+    pos.y += hop
+    // The head looks up at whoever is there.
+    let level = std.f32.sqrt(to_eyes.x * to_eyes.x + to_eyes.z * to_eyes.z)
+    let nod = if watches && s.doing != .Tumble { std.f32.clamp(std.f32.atan2(to_eyes.y - TALL, level), -0.2, 0.75) } else { 0.0 }
+    let aside = if watches && s.doing != .Tumble { std.f32.clamp(bxr.input.wrap_angle(std.f32.atan2(to_eyes.x, to_eyes.z) - s.yaw), -1.0, 1.0) } else { 0.0 }
+    s.nod += (nod - s.nod) * std.f32.min(dt * 6.0, 1.0)
+    let k = s.size
+    let frame = bxr.input.Pose { pos, rot }
+    let bob: f32 = if s.doing == .Stand { std.f32.sin(time * 2.1) * 0.0004 } else { 0.0 }
+    let trunk = frame.point(v3(0.0, bob * k, 0.0))
+    w.set_pos(g.parts[first], trunk)
+    w.set_rot(g.parts[first], rot)
+    let head = frame.point(v3(0.0, (0.0400 + bob * 2.0) * k, 0.0))
+    let look = rot.mul(math.Quat.from_rotation_y(aside)).mul(math.Quat.from_rotation_x(-s.nod))
+    for p in 1..3u64 { w.set_pos(g.parts[first + p], head); w.set_rot(g.parts[first + p], look) }
+    for side in 0..2u64 {
+        let m: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let up = lift
+        if s.wave > 0.0 && side == 1 && lift == 0.0 { up = 2.5 + 0.45 * std.f32.sin(time * 13.0) }
+        let e = g.parts[first + 3 + side]
+        w.set_pos(e, frame.point(v3(m * 0.0082 * k, (0.0288 + bob) * k, 0.0)))
+        w.set_rot(e, rot.mul(math.Quat.from_rotation_x(if up > 0.0 { flap * m } else { -swing * m * 0.8 })).mul(math.Quat.from_rotation_z(m * (0.22 + up))))
+        let l = g.parts[first + 5 + side]
+        w.set_pos(l, frame.point(v3(m * 0.0048 * k, 0.0138 * k, 0.0)))
+        w.set_rot(l, rot.mul(math.Quat.from_rotation_x(swing * m)))
+    }
+    for p in 0..7u64 { w.set_scale(g.parts[first + p], math.Vec3.splat(k)) }
+    // The shadow stays on what is below.
+    let floor = if s.doing == .Walk || s.doing == .Stand { std.f32.min(s.pos.y, std.f32.max(s.to.y, s.pos.y - 0.012)) } else if s.doing == .Drop { s.to.y } else { s.pos.y }
+    let high = std.f32.max(pos.y - floor, 0.0)
+    let dark = if s.doing == .Tumble || s.doing == .Held || s.doing == .Back { 0.0 } else { std.f32.clamp(1.0 - high * 9.0, 0.0, 1.0) }
+    w.set_pos(g.parts[first + 7], v3(pos.x + 0.004, floor + 0.0009, pos.z - 0.005))
+    w.set_scale(g.parts[first + 7], v3(0.0165 * k * std.f32.max(dark, 0.01), 1.0, 0.0165 * k * std.f32.max(dark, 0.01)))
+    g.all[i].yaw = s.yaw
+    g.all[i].nod = s.nod
+}
