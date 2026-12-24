@@ -51,6 +51,13 @@ select { height: 26px; max-width: 150px; border: 0; border-radius: 6px; backgrou
 .row { display: flex; align-items: center; gap: 8px; }
 .row select { flex: 1; min-width: 0; max-width: none; padding: 0 6px; }
 .row input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: #b3121d; }
+
+.jobs { margin: 0 14px 8px; padding: 0; list-style: none; font-size: 13px; }
+.jobs li { display: flex; align-items: center; gap: 4px; margin: 4px 0 0; padding: 5px 4px 5px 10px; border-radius: 8px; background: #2a2e37; }
+.jobs div { flex: 1; min-width: 0; } .jobs b { font-weight: 600; } .jobs span { display: block; color: #aeb3bd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jobs li.on b::before { content: '● '; color: #ff8a92; }
+.jobs button { flex: none; }
+.of { display: flex; align-items: center; gap: 8px; margin: 0 14px 4px; font-size: 13px; } .of b { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 form { display: flex; gap: 8px; padding: 0 10px 10px; }
 input { flex: 1; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid #3a3f4a; border-radius: 8px; background: #14161a; }
 input::placeholder { color: #9ba1ac; }
@@ -104,6 +111,9 @@ export function createConsole(live) {
   const much = make('select', { ariaLabel: 'How much to show' }, ...LEVELS.map(([value, words]) => make('option', { value, textContent: words, selected: value === live.log.level })));
   const anew = make('button', { type: 'button', textContent: 'New conversation' });
   const show = make('div', { className: 'show', hidden: true }, make('span', { textContent: 'Show' }), much, anew);
+  const jobs = make('ul', { className: 'jobs', hidden: true, ariaLabel: 'In the background' });
+  const name = make('b'), back = make('button', { type: 'button', className: 'x', textContent: 'Back to the conversation' }), of = make('div', { className: 'of', hidden: true }, name, back);
+  const talkLog = make('div', { className: 'log' }, log, latest), jobLog = make('div', { className: 'log', hidden: true });
   const what = make('span'), drop = make('button', { type: 'button', className: 'x', textContent: 'Clear' });
   const chosen = make('div', { className: 'this', hidden: true }, make('b', { textContent: 'This:' }), what, drop);
   const hearing = make('div', { className: 'live', hidden: true, role: 'status' });
@@ -121,7 +131,7 @@ export function createConsole(live) {
     permit.hidden = await live.voice.allow();
     live.dispatchEvent(new CustomEvent('note', { detail: { text: permit.hidden ? 'The microphone is ready, in VR too.' : 'The browser refused the microphone. Allow it for this page next to the address.' } }));
   };
-  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, browsing, show, make('div', { className: 'log' }, log, latest), asking, chosen, hearing, permit, form));
+  root.append(make('style', { textContent: STYLE }), make('section', {}, head, voices, model, freely, browsing, show, of, talkLog, jobLog, jobs, asking, chosen, hearing, permit, form));
   if (live.voice.supported) live.voice.microphone().then((state) => { permit.hidden = state !== 'prompt'; });
 
   // One button at a time: talk while the box is empty, send once it isn't.
@@ -156,6 +166,7 @@ export function createConsole(live) {
   much.onchange = () => { live.log.level = much.value; };
   live.log.addEventListener('change', () => { much.value = live.log.level; });
   anew.onclick = () => live.renew();
+  background(live, { jobs, of, name, back, talkLog, jobLog });
   let listed = '', offered = '', voiced = '';
   const offer = ({ list, model: now, effort: how }) => {
     const text = JSON.stringify([list, now, how]);
@@ -209,6 +220,59 @@ export function createConsole(live) {
     if (detail) what.textContent = detail.name ?? `${detail.mesh}, ${detail.color} (${detail.id})`;
   });
   return host;
+}
+
+/** The list of what goes on in the background, and the steps of one of them in the place of the conversation. */
+function background(live, { jobs, of, name, back, talkLog, jobLog }) {
+  const rows = new Map(), views = new Map();
+  let open = null, clock = 0;
+  const look = (id) => {
+    open = id;
+    of.hidden = jobLog.hidden = id === null;
+    talkLog.hidden = id !== null;
+    if (id === null) return;
+    name.textContent = live.jobs.get(id).title;
+    let view = views.get(id);
+    if (!view) {
+      const list = make('ol', { tabIndex: 0, ariaLabel: 'What it did' }), latest = make('button', { type: 'button', className: 'latest', textContent: 'Latest ↓', hidden: true });
+      const log = live.jobs.log(id);
+      log.level = live.log.level;
+      views.set(id, view = { list, latest, ...conversation(log, list, latest) });
+    }
+    jobLog.replaceChildren(view.list, view.latest);
+    view.down();
+  };
+  back.onclick = () => look(null);
+  live.addEventListener('said', () => look(null));
+  const button = (words, run) => make('button', { type: 'button', className: 'x', textContent: words, onclick: run });
+  const show = () => {
+    const { list } = live.jobs;
+    jobs.hidden = !list.length;
+    for (const [id, row] of rows) if (!live.jobs.get(id)) { row.item.remove(); rows.delete(id); views.delete(id); if (open === id) look(null); }
+    for (const job of list) {
+      let row = rows.get(job.id);
+      if (!row) {
+        const title = make('b'), about = make('span'), item = make('li', {}, make('div', {}, title, about));
+        rows.set(job.id, row = { item, title, about, state: '' });
+        jobs.prepend(item);
+      }
+      const about = live.jobs.about(job), going = live.jobs.going(job), state = `${job.state} ${job.undo}`;
+      row.title.textContent = job.title;
+      row.about.textContent = about;
+      row.about.title = [about, job.result].filter(Boolean).join('\n');
+      if (row.state === state) continue;
+      // Its buttons stay the same ones while somebody may be about to press them.
+      row.state = state;
+      row.item.className = going ? 'on' : '';
+      row.item.replaceChildren(row.item.firstChild, button('Steps', () => look(job.id)),
+        ...(job.state === 'ready' ? [button('Put it in', () => live.jobs.put(job.id))] : []),
+        ...(going ? [button('Stop', () => live.jobs.stop(job.id))] : job.undo ? [button('Take back', () => live.jobs.undo(job.id))] : []));
+    }
+    const running = live.jobs.running.length > 0;
+    if (running && !clock) clock = setInterval(show, 10_000);
+    if (!running) { clearInterval(clock); clock = 0; }
+  };
+  live.jobs.addEventListener('change', show);
 }
 
 /** This near to an end counts as being there. */

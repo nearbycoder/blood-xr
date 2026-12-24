@@ -45,21 +45,37 @@ export class PanelLog {
   /** The tool call that is open: { line, parts, keys, from, picture, note }. */
   #open = null;
 
+  /** What it shows: the conversation, or with `show` what a job did. */
+  #shown; #listens = new WeakSet();
+
   /** `panel` returns the panel, or null. */
   constructor(live, panel) {
     this.#live = live;
     this.#panel = panel;
-    const { log } = live;
+    this.show(live.log);
+    live.addEventListener('heard', ({ detail }) => { this.#hear(detail.text); });
+    live.addEventListener('said', () => this.#hear(''));
+    live.addEventListener('state', () => { if (live.state.talking !== this.#talking) { this.#talking = live.state.talking; this.#stale = true; } });
+  }
+
+  get shown() { return this.#shown; }
+
+  /** Shows another log in place of this one. Its lines replace those that are there. */
+  show(log) {
+    if (this.#shown === log) return;
+    this.#shown = log;
+    this.#stale = true;
+    this.close();
+    if (this.#listens.has(log)) return;
+    this.#listens.add(log);
     log.addEventListener('change', () => {
+      if (log !== this.#shown) return;
       this.#stale = true;
       // It has ended since it was opened, and now there is a result to see.
       if (this.#open && !this.#open.line.parts && this.#open.parts) this.#fetch(this.#open);
     });
     log.addEventListener('coming', () => { this.#coming++; });
     log.addEventListener('opened', ({ detail }) => { if (detail.line === this.#open?.line) this.#fill(); });
-    live.addEventListener('heard', ({ detail }) => { this.#hear(detail.text); });
-    live.addEventListener('said', () => this.#hear(''));
-    live.addEventListener('state', () => { if (live.state.talking !== this.#talking) { this.#talking = live.state.talking; this.#stale = true; } });
   }
 
   #talking = false; #next = 0; #said = 0;
@@ -79,12 +95,14 @@ export class PanelLog {
     this.#stale = false;
     this.#said = this.#coming;
     this.#next = now + COMING;
-    const { log, state } = this.#live;
+    const log = this.#shown, own = log === this.#live.log, { state } = this.#live;
+    // How much to show is chosen for the conversation, and goes for these too.
+    if (!own) log.level = this.#live.log.level;
     const all = log.level === 'all';
     const lines = log.shown.map((line) => ({ key: this.#key(line), rev: line.rev * 2 + (all ? 1 : 0), make: () => this.#line(line, all) }));
     const coming = log.coming.trim();
     if (coming) lines.push({ key: 1, rev: coming.length, make: () => ({ who: WHO.remark, text: coming }) });
-    if (state.talking) lines.push({ key: 2, rev: this.#heard, make: () => ({ who: WHO.you, text: `You: ${this.#words || '…'}` }) });
+    if (own && state.talking) lines.push({ key: 2, rev: this.#heard, make: () => ({ who: WHO.you, text: `You: ${this.#words || '…'}` }) });
     const chat = this.#chat.change(lines);
     const { more } = log;
     if (!chat && more === this.#more) return;
@@ -95,7 +113,7 @@ export class PanelLog {
   /** Lines with a clock, once a second. */
   #tick(panel, now) {
     this.#clock = now;
-    const running = this.#live.log.shown.filter((l) => l.state === 'running');
+    const running = this.#shown.shown.filter((l) => l.state === 'running');
     if (!running.length) { this.#times.clear(); return; }
     const lines = [];
     for (const line of running) {
@@ -126,13 +144,13 @@ export class PanelLog {
 
   #about(line) { return [went(line), line.text].filter(Boolean).join('  ·  '); }
 
-  older() { this.#live.log.older(); }
+  older() { this.#shown.older(); }
 
   // ── Inside a tool call ──
 
   /** Opens the tool call whose line has this key. */
   open(key) {
-    const line = this.#live.log.shown.find((l) => this.#keys.get(l) === key);
+    const line = this.#shown.shown.find((l) => this.#keys.get(l) === key);
     if (!line) return;
     this.#open = { line, parts: null, keys: new Map(), from: new Map(), picture: null, note: 'One moment.' };
     this.#inside.forget();
@@ -144,7 +162,7 @@ export class PanelLog {
 
   #fetch(open) {
     open.parts = null;
-    this.#live.log.open(open.line).then(() => { if (this.#open === open) this.#fill(); }, (e) => {
+    this.#shown.open(open.line).then(() => { if (this.#open === open) this.#fill(); }, (e) => {
       if (this.#open !== open) return;
       open.note = e.message;
       this.#fill();
@@ -155,7 +173,7 @@ export class PanelLog {
   more(key) {
     const open = this.#open, part = open?.from.get(key);
     if (part === undefined || !open.line.parts) return;
-    this.#live.log.further(open.line, part).catch(() => {
+    this.#shown.further(open.line, part).catch(() => {
       // Told anything at all, the panel asks again, and it shouldn't do so in every frame.
       setTimeout(() => { if (this.#open === open) this.#panel()?.tell({ detail: { lines: [] } }); }, AGAIN);
     });

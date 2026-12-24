@@ -55,7 +55,8 @@ export const JOB_INSTRUCTIONS = `${WHERE}
 You work in the background. Another agent talks with the person; they go on with other things and don't wait for you, so take the time to do this well. You were given all that is known about it. Nobody answers questions: where something is open, choose what they would most likely want.
 - Your folder is a copy of the project, made for this. Change files, build and run things here and nowhere else. source_read, source_write and rebuild work in this copy too. When you end your turn, what you changed is merged into the real project, compiled there and put into the running world by itself, with its state carried over: don't copy, commit or publish anything. The experience is a folder of demos/.
 - The world_ tools act at once on the world where the person is, which runs the old code until you are done. Use them for what belongs in this world alone, such as a big model made with world_edit, and to see it as it is. They are changing things there too: work on your own things, and leave the rest alone.
-- See how it really looks and works before you stop, where the project gives you a way to.
+- They see it grow. Within about three minutes, show a first good version: the one or two changes that make the most difference, in small edits to what is there, and not everything written anew. rebuild with "show" puts what you have so far into the world they are in, and "say" tells them in one short sentence what is new. Then go on, and show each further step that they would notice, three or four in all. Each has to work by itself.
+- Be quick on the way. Build and test only the experience you change, by its name, never the whole project, and one test by its name rather than all. Look at one or two pictures for a step, where the project gives you a way to. The copy has no git history. Leave no scripts, pictures or tests behind that were only for your own looking. When it is good, stop.
 - You may get a message while you work, with something they added. It counts as if it had been in the task.
 ${WAYS}
 End with what they should hear when it is done: one short plain sentence, such as "The new car is ready: its panels bend where you hit it." No Markdown, and no account of how you did it.
@@ -82,7 +83,7 @@ The headset stays on and this conversation goes on in the other world; what you 
 const EDITS = ['set', 'paint', 'spawn', 'despawn', 'model', 'scene', 'workshop', 'material', 'env', 'reset'];
 const EDIT_HELP = `Change the running world at once. "operations" are applied in order, all or nothing, as one undo step. Each has an "op":
 - set: "entity" (name or id like "3:1") or "entities"; then any of position, move (added), rotation (degrees [x,y,z] or quaternion), turn (added), scale, grow (multiplied; 1.5 is half as big again), size (metres), color ("#rrggbb", a name, or linear [r,g,b]; what the person will see), opacity, material, shape, mesh, shown, name, parent (or null), param, tint, solid
-- paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
+- paint: entity, point and color (or material): recolours only the surface at that point, such as one wall of a building that is a single mesh, up to its corners. Take "id" and "point" from what the person points at. If that has "stands_on", they point at a pillar or panel of a larger wall or floor: for "that wall" take "entity", "point" and "with" from "stands_on" as they are, which paints the wall and what of it stands out. It takes milliseconds, so use it first for "make this wall blue"; set with color would change the whole thing. The reply's "surface" is an entity of its own from then on
 - spawn: position, and shape (box, rounded box, sphere, cylinder, capsule, cone, plane, torus) or mesh; optional size, color, material, rotation, name, parent, solid
 - "solid" matters where the world has physics, for whole things added here (set, spawn, model): "loose" falls and can be thrown, "fixed" can be stood on, "no". Models and things from pictures choose by their size, plain shapes are "no". What an edit puts somewhere stays there until it is touched
 - scene: build or edit the place around the viewer. Start small! {"op":"scene","size":[10,5,16],"wall":"grey concrete","lamps":[{"at":[2,3,-4],"color":"#ffa060","power":6,"shaft":true}]} makes a room with worn surfaces, haze, occlusion and reflections. Eye [0,1.6,0] faces -z. Default floor y=0. scene_plan returns current data or editable beginnings (preset factory, chapel). Omitted fields stay, arrays replace, replace:true starts over.
@@ -124,11 +125,12 @@ const RUNS_IN_PAGE = (path) => !/\.(blood|json|md|txt)$/i.test(String(path));
  * `before()` resolves when an edit may begin, because drafts of it may be on their way to the world, to what is called after it.
  * `at()` says where the experience's files are, for work in a copy of the project: `{ root, experience, copy, rebuild(name), wrote(name, path, text) }`.
  * `background` starts and steers work that goes on beside the conversation, see agents/jobs.mjs. `here(peer)` throws when what is
- * done in the world would be done in another one than was meant. `away()` is whether this works beside the conversation now.
+ * done in the world would be done in another one than was meant. `by()` is the job that is at work here, if one is: its steps in the
+ * world are signed with that, and undo keeps to them. `away()` is whether this works beside the conversation now.
  * `web.saw()` is called before anything that came off the web is given to it, and `web.goes(address)`
  * resolves true if it may open that address. `web.chooser()` starts something that looks at pictures in its place. `web.read` is whether it has been given any.
  */
-export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {}, away = () => false } = {}) {
+export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => () => {}, use, web, before = async () => () => {}, at = async () => null, background, here = () => {}, by = () => null, away = () => false } = {}) {
   const live = { root: bridge.root, rebuild: (name) => bridge.rebuild(name), wrote: (...file) => bridge.wrote(...file) };
   const place = async () => (await at()) ?? live;
   const said = [];
@@ -159,8 +161,16 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
     })) };
   }
 
+  /** So that undo can tell whose step is whose. */
+  const signed = (request) => {
+    const job = by();
+    if (request.op === 'undo' || request.op === 'redo') return { ...request, by: job ?? '' };
+    return job ? { by: job, do: request } : request;
+  };
+
   /** One request to the world, unwrapped so that the reply is not nested twice. */
   async function world(device, request) {
+    request = signed(request);
     const flat = ({ reply, ...rest }) => ({ ...rest, ...reply });
     const r = await each(device, 'command', { request });
     if (r.devices) return { devices: r.devices.map(flat) };
@@ -290,7 +300,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       }
     }, { destructiveHint: true }),
 
-    tool('world_undo', 'Take back the last edits made with world_edit, or put them back with "redo".', { steps: { type: 'integer', minimum: 1, description: '1 unless given.' }, redo: { type: 'boolean' }, ...DEVICE }, [],
+    tool('world_undo', 'Take back the last edits made with world_edit, or put them back with "redo". What work in the background builds is left alone: background_job takes that back.', { steps: { type: 'integer', minimum: 1, description: '1 unless given.' }, redo: { type: 'boolean' }, ...DEVICE }, [],
       async (a) => [fromWorld(await world(a.device, { op: a.redo ? 'redo' : 'undo', ...(a.steps ? { steps: a.steps } : {}) }))], { destructiveHint: false }),
 
     tool('world_screenshot', 'A picture of what the person sees now. In a headset, the left eye\'s view.', { size: { type: 'integer', minimum: 128, maximum: 2048, description: 'Longest side in pixels; 1024 unless given.' }, ...DEVICE }, [],
@@ -337,8 +347,15 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       return a.rebuild ? [plain(done), ...(await rebuild(name, files))] : [plain(done)];
     }, { destructiveHint: true }),
 
-    tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', EXPERIENCE, [],
-      async (a) => { const files = await place(); return rebuild(running(a, files), files); }, { destructiveHint: false }),
+    tool('rebuild', 'Compile the experience. On success every connected page swaps to the new code between two frames, keeping the running world and the headset session. On failure the old code keeps running and the compiler\'s message is returned.', {
+      show: { type: 'boolean', description: 'For work in the background: also put all that you changed so far into the world they are in, and go on. "say" then tells them what is new.' }, ...SAY, ...EXPERIENCE,
+    }, [], async (a) => {
+      const files = await place();
+      const out = await rebuild(running(a, files), files, a.show && files.copy);
+      // What isn't in yet is nothing to tell them of.
+      if (a.show && files.copy && !out.shown) a.say = '';
+      return out;
+    }, { destructiveHint: false }),
 
     tool('worlds', WORLDS_HELP, {
       do: { type: 'string', enum: ['new', 'save', 'back', 'open', 'copy', 'rename', 'delete', 'restore', 'list'] }, name: { type: 'string', maxLength: 60, description: 'As the person calls it, or a short one you make up.' },
@@ -430,14 +447,14 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
   }, [], async (a) => [plain(use(a))], { destructiveHint: false }));
 
   if (background) list.push(
-    tool('background_start', 'Hand over work that takes more than about 15 seconds: another agent like you does it beside this conversation, in a copy of the project, and what it changed goes into the world by itself when it is finished and compiles. It returns at once. It knows nothing but what you write here, the last of this conversation, and the world and code as you were given them.', {
+    tool('background_start', 'Hand over work that takes more than about 15 seconds: another agent like you does it beside this conversation, in a copy of the project, and what it changed goes into the world by itself, a first version after a few minutes and then step by step. It returns at once. It knows nothing but what you write here, the last of this conversation, and the world and code as you were given them.', {
       say: { ...SAY.say, description: 'Write this first: what to tell the person, one short sentence. They hear it before you have written the rest.' },
       title: { type: 'string', maxLength: 60, description: 'What it is, in two to five plain words: "A more realistic car".' },
       task: { type: 'string', maxLength: 12_000, description: 'What they want and what it has to be like when it is done, in a few sentences. Their own words, the code, the world and what they point at are passed on by themselves.' }, ...DEVICE,
     }, ['say', 'title', 'task'], async (a) => [plain(await background.start(a))], { destructiveHint: false }),
 
-    tool('background_job', 'Steer work that goes on in the background, or did, by its "id" in "background". "tell" passes on something about it, such as a change to what they want: it hears of it while it works, or goes on from where it ended. "stop" ends it and nothing of it goes in. "look" says what it has done so far, when what you were given is not enough. "undo" takes a finished one out of the code again and leaves what changed since.', {
-      job: { type: 'string', maxLength: 20 }, do: { type: 'string', enum: ['tell', 'stop', 'look', 'undo'] }, message: { type: 'string', maxLength: 4000, description: 'For tell.' }, ...SAY,
+    tool('background_job', 'Steer work that goes on in the background, or did, by its "id" in "background". "tell" passes on something about it, such as a change to what they want: it hears of it while it works, or goes on from where it ended. "stop" ends it and nothing of it goes in. "look" says what it has done so far, when what you were given is not enough. "undo" takes a finished one out again and leaves what changed since. "put" is for one that is "ready" but would come in the middle of a round: it goes in at once when they want it now, and by itself when that is over.', {
+      job: { type: 'string', maxLength: 20 }, do: { type: 'string', enum: ['tell', 'stop', 'look', 'undo', 'put'] }, message: { type: 'string', maxLength: 4000, description: 'For tell.' }, ...SAY,
     }, ['job', 'do'], async (a) => {
       if (a.do === 'tell' && !a.message) throw new ToolFault('"message" is required for "tell".');
       const r = await background.steer(a);
@@ -486,10 +503,11 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       }, READ),
   );
 
-  async function rebuild(name, files) {
-    const r = await files.rebuild(name);
+  async function rebuild(name, files, show = false) {
+    const r = await files.rebuild(name, show);
     if (!r.ok) throw new ToolFault(`demos/${name} did not compile, so nothing changed and the old code is still running.\n\n${r.diagnostics}`);
     const { diagnostics, ...result } = r;
+    if (show) return Object.assign([plain({ ms: r.ms, note: r.note })], { shown: r.shown });
     if (files.copy) return [plain({ compiles: true, ms: r.ms, note: 'This is the copy. It goes into the world they are in when you are done.' })];
     const bad = r.devices.filter((d) => d.ok === false);
     if (bad.length && bad.length === r.devices.length) throw new ToolFault(`It compiled, but the new code failed while running, so the old code was put back.\n\n${bad.map((d) => `${d.device}: ${d.error}`).join('\n')}`);
@@ -515,7 +533,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
         result = { content: await t.run(args, { signal, progress, keep: (what) => Object.assign(more, what) }) };
         over(result.content, false, more);
         // It has worked, so they needn't wait for the turn to end to hear so.
-        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say, name) : each(args.device, 'say', { text: args.say }));
+        if (name !== 'say' && args.say?.trim()) await (say ? say(args.say, args.show ? 'show' : name) : each(args.device, 'say', { text: args.say }));
       } catch (e) {
         if (!(e instanceof DeviceFault || e instanceof FileFault || e instanceof KeepFault || e instanceof ToolFault || e instanceof BrowserFault)) { over([plain(String(e?.message ?? e))], true); throw e; }
         // Messages from a page can quote names from its world.

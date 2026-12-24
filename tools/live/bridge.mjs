@@ -465,6 +465,8 @@ export class Bridge extends EventEmitter {
     } else if (m.type === 'mode') {
       peer.mode = mode(m.mode);
       if (peer.mode !== 'flat') this.touch(peer);
+    } else if (m.type === 'back') {
+      this.emit('back', peer);
     } else if (m.type === 'controller') {
       this.emit('controller', clip(m.text, 400), peer);
     } else if (m.type === 'problem') {
