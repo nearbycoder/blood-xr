@@ -1,0 +1,388 @@
+/// Somebody made of numbers stands at the bench with two controllers, or sits before a page, and does what
+/// people do: takes guns, feeds them, fires them at paper, throws them up and catches them.
+namespace dry_fire
+
+const DT: f32 = 1.0 / 72.0
+
+struct Player {
+    w: bxr.World
+    g: Game
+    f: bxr.input.Frame
+    was: [bxr.input.Pose; 2] = [bxr.input.Pose.IDENTITY; 2]
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn player(mode: u32) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(blank)
+    f.mode = mode
+    f.beat = bxr.abi.NO_BEAT
+    f.view_count = 1
+    f.head = still(v3(0.0, 1.6, 0.0))
+    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 200.0) }
+    let first = if mode == bxr.abi.MODE_FLAT { 1u64 } else { 0u64 }
+    for i in first..2u64 {
+        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
+        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    }
+    let p = Player {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 8192, 0.0)
+        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0), env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+    p.put(0, still(v3(-0.4, 1.25, 0.1)))
+    p.put(1, still(v3(0.4, 1.25, 0.1)))
+    p.was = [p.f.hands[0].grip, p.f.hands[1].grip]
+    p.run(3)
+    p
+}
+
+fn Player.put(mut p: Player, i: u64, at: bxr.input.Pose) { p.f.hands[i].grip = at; p.f.hands[i].aim = at }
+
+/// One frame, as `exports.blood` runs it.
+fn Player.frame(mut p: Player) {
+    p.f.dt = DT
+    p.f.time += DT
+    for i in 0..2u64 {
+        let now = p.f.hands[i].grip
+        p.f.hands[i].linear_vel = now.pos.sub(p.was[i].pos).scale(1.0 / DT)
+        p.f.hands[i].angular_vel = turn_between(p.was[i].rot, now.rot).scale(1.0 / DT)
+        p.was[i] = now
+    }
+    let f = p.f
+    p.w.begin()
+    update(mut p.g, mut p.w, f)
+    // Where people stand is the test's business.
+    p.w.rig = bxr.input.Rig {}
+    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+
+fn Player.run(mut p: Player, frames: u64) { for _ in 0..frames { p.frame() } }
+
+/// Moves a hand to `to` in so many frames, gently.
+fn Player.go(mut p: Player, i: u64, to: bxr.input.Pose, frames: u64) {
+    let from = p.f.hands[i].grip
+    for n in 0..frames {
+        let k = (n + 1).to_f32() / frames.to_f32()
+        let e = k * k * (3.0 - 2.0 * k)
+        p.put(i, bxr.input.Pose { pos: from.pos.lerp(to.pos, e), rot: from.rot.slerp(to.rot, e) })
+        p.frame()
+    }
+}
+
+fn Player.press(mut p: Player, i: u64, button: u32) {
+    p.f.hands[i].buttons |= button
+    p.run(2)
+    p.f.hands[i].buttons &= ~button
+    p.run(1)
+}
+
+fn Player.shoot(mut p: Player, i: u64) {
+    for k in 0..5u64 { p.f.hands[i].trigger = (k + 1).to_f32() * 0.2; p.frame() }
+    p.run(2)
+    p.f.hands[i].trigger = 0.0
+    p.run(6)
+}
+
+fn gun_named(g: Game, id: str) -> u64 {
+    for k in 0..g.guns.len() { if g.guns[k].arm.id == id { return k } }
+    assert false
+    0
+}
+
+/// Takes a gun by its grip, wherever it is, and brings it up level in front.
+fn Player.take(mut p: Player, i: u64, k: u64) {
+    let grip = p.g.guns[k].pose.compose(p.g.guns[k].arm.grip)
+    p.go(i, grip, 20)
+    p.f.hands[i].squeeze = 1.0
+    p.run(10)
+    p.go(i, still(v3(if i == 0 { -0.15 } else { 0.15 }, 1.40, -0.30)), 30)
+    p.run(20)
+}
+
+test "a hand takes the pistol off the bench by its grip and it fires" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    assert p.g.guns[0].main == 1
+    assert p.g.guns[0].way == .Grip
+    let had = p.g.guns[0].works.count(p.g.guns[0].arm)
+    p.shoot(1)
+    assert p.g.fired == 1
+    assert p.g.guns[0].works.count(p.g.guns[0].arm) == had - 1
+    // The case is on its way to the floor.
+    let out: u32 = 0
+    for l in p.g.things.loose { if l.there && !l.live { out += 1 } }
+    assert out == 1
+}
+
+test "what the sights cover is where the bullet goes, with every gun" {
+    let p = player(bxr.abi.MODE_VR)
+    for k in 0..p.g.guns.len() {
+        if p.g.guns[k].arm.round.shot > 1 { continue }
+        let far = std.f32.clamp(p.g.guns[k].arm.zero, 5.0, 50.0)
+        p.g.targets.far = far
+        p.g.targets.goal = far
+        p.g.targets.sway = 0.0
+        p.g.targets.sway_speed = 0.0
+        p.g.targets.fresh_paper()
+        p.run(2)
+        let paper = p.g.targets.paper()
+        // The eye looks from the rear sight over the front one at the middle of the paper.
+        let rear = v3(0.1, 1.55, -0.6)
+        let way = paper.pos.sub(rear).normalize_or_zero()
+        let rot = p.g.guns[k].look_along(way)
+        let pose = bxr.input.Pose { pos: rear.sub(rot.mul_vec3(p.g.guns[k].arm.rear)), rot }
+        let muzzle = pose.point(p.g.guns[k].arm.muzzle)
+        let r = p.g.guns[k].arm.round
+        let rng = p.g.rng
+        // Without the scatter that comes with every shot.
+        r.spread = 0.0
+        p.g.flight.bullets.clear()
+        p.g.flight.fire(r, muzzle, pose.rot.mul_vec3(p.g.guns[k].bore()).normalize_or_zero(), math.Vec3.ZERO, 1.0, mut rng)
+        p.run(30)
+        let n = p.g.targets.holes.len()
+        if n != 1 { dbg("${p.g.guns[k].arm.id}: $n holes at $far") }
+        assert n == 1
+        let h = p.g.targets.holes[0]
+        let off = std.f32.hypot(h.x, h.y)
+        if off > 0.03 { dbg("${p.g.guns[k].arm.id}: ${h.x}, ${h.y} at $far") }
+        assert off < 0.03
+    }
+}
+
+test "a gun thrown up turns over and is caught by its grip" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    let at = p.f.hands[1].grip
+    // Down a little, then up with the wrist, and let go.
+    p.go(1, still(at.pos.add(v3(0.0, -0.15, 0.0))), 10)
+    for n in 0..9u64 {
+        let k = (n + 1).to_f32() / 9.0
+        p.put(1, bxr.input.Pose { pos: at.pos.add(v3(0.0, -0.15 + 0.36 * k * k, 0.0)), rot: math.Quat.IDENTITY })
+        p.frame()
+    }
+    p.f.hands[1].squeeze = 0.0
+    // Fingers open a moment after the arm began to slow down.
+    p.put(1, still(at.pos.add(v3(0.0, 0.22, 0.0))))
+    p.frame()
+    assert p.g.guns[0].way == .Loose
+    assert p.g.guns[0].velocity.y > 1.5
+    let high = p.g.guns[0].pose.pos.y
+    p.go(1, at, 12)
+    let top = high
+    let caught = false
+    for _ in 0..90u64 {
+        p.frame()
+        top = std.f32.max(top, p.g.guns[0].pose.pos.y)
+        // The hand follows it down with open fingers, and closes when it is there.
+        let grip = p.g.guns[0].pose.point(p.g.guns[0].arm.grip.pos)
+        if p.g.guns[0].velocity.y < 0.0 && grip.y < at.pos.y + 0.10 {
+            p.put(1, still(grip))
+            p.f.hands[1].squeeze = 1.0
+            p.run(3)
+            caught = true
+            break
+        }
+    }
+    assert caught
+    assert top > high + 0.10
+    assert p.g.guns[0].main == 1
+    assert p.g.caught == 1
+}
+
+test "a gun let go of falls, lies still, and the bell brings it home" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 1)
+    p.go(1, still(v3(0.3, 1.2, 0.5)), 30)
+    p.run(20)
+    p.f.hands[1].squeeze = 0.0
+    p.go(1, still(v3(0.6, 1.3, 0.5)), 10)
+    p.run(200)
+    assert p.g.guns[1].way == .Loose
+    assert p.g.guns[1].pose.pos.y < 0.12
+    assert p.g.guns[1].pose.pos.y > 0.0
+    p.go(1, still(BELL), 30)
+    p.f.hands[1].squeeze = 1.0
+    p.run(80)
+    assert p.g.guns[1].pose.pos.distance(p.g.guns[1].home.pos) < 0.02
+}
+
+test "a magazine drops out by its own weight, and a hand puts the next one in" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    let first = p.g.guns[0].magazine
+    assert first != NOBODY
+    p.press(1, bxr.abi.BTN_PRIMARY)
+    p.run(40)
+    assert p.g.guns[0].magazine == NOBODY
+    assert !p.g.guns[0].works.loaded
+    assert !p.g.things.all[first.to_u64()].inside
+    // The nearest spare, with the left hand.
+    let next: u64 = 99
+    for t in 0..p.g.things.all.len() { if p.g.things.all[t].gun == 0 && p.g.things.all[t].kind == .Magazine && t.to_u32() != first && !p.g.things.all[t].inside { next = t; break } }
+    assert next != 99
+    p.go(0, still(p.g.things.all[next].pose.point(p.g.things.all[next].mid)), 30)
+    p.f.hands[0].squeeze = 1.0
+    p.run(20)
+    assert p.g.hands[0].has == .Thing
+    assert p.g.things.all[next].hand == 0
+    // Under the well, then up along it.
+    let well = p.g.guns[0].pose.compose(p.g.guns[0].arm.magwell)
+    let own = p.g.things.all[next].off
+    let hand = math.Quat.IDENTITY
+    let low = well.point(v3(0.0, -0.20, 0.0)).sub(own.pos)
+    p.go(0, bxr.input.Pose { pos: low, rot: hand }, 30)
+    assert p.g.guns[0].magazine == NOBODY
+    p.go(0, bxr.input.Pose { pos: well.pos.sub(own.pos).add(v3(0.0, 0.012, 0.0)), rot: hand }, 24)
+    p.run(4)
+    assert p.g.guns[0].magazine == next.to_u32()
+    assert p.g.guns[0].works.loaded
+    assert p.g.seated == 1
+}
+
+test "the slide is pulled by hand, and throws the round out that was in the chamber" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    let had = p.g.guns[0].works.count(p.g.guns[0].arm)
+    let hold = p.g.guns[0].pose.point(p.g.guns[0].hold_of(BOLT))
+    p.go(0, bxr.input.Pose { pos: hold.sub(v3(-PINCH_AT.x, PINCH_AT.y, PINCH_AT.z)), rot: math.Quat.IDENTITY }, 24)
+    p.f.hands[0].squeeze = 1.0
+    p.run(3)
+    assert p.g.hands[0].has == .Part
+    assert p.g.hands[0].role == BOLT
+    let at = p.f.hands[0].grip
+    p.go(0, bxr.input.Pose { pos: at.pos.add(v3(0.0, 0.0, 0.06)), rot: at.rot }, 14)
+    let open = p.g.guns[0].works.at[BOLT]
+    assert open > p.g.guns[0].arm.to(BOLT) * 0.95
+    p.f.hands[0].squeeze = 0.0
+    p.run(20)
+    assert p.g.guns[0].works.at[BOLT] < 0.001
+    assert p.g.guns[0].works.count(p.g.guns[0].arm) == had - 1
+    let live: u32 = 0
+    for l in p.g.things.loose { if l.there && l.live { live += 1 } }
+    assert live == 1
+}
+
+test "a revolver goes round on the finger and comes back into the palm" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 1)
+    p.f.hands[1].touches = bxr.abi.BTN_TRIGGER
+    p.f.hands[1].squeeze = 0.0
+    p.run(2)
+    assert p.g.guns[1].way == .Twirl
+    // A flick of the wrist, down and up again.
+    let at = p.f.hands[1].grip.pos
+    for round in 0..4u64 {
+        for n in 0..7u64 { p.put(1, bxr.input.Pose { pos: at, rot: math.Quat.from_rotation_x(n.to_f32() * 0.14) }); p.frame() }
+        for n in 0..14u64 { p.put(1, bxr.input.Pose { pos: at, rot: math.Quat.from_rotation_x((14 - n).to_f32() * 0.07) }); p.frame() }
+    }
+    assert p.g.twirls >= 1
+    p.f.hands[1].squeeze = 1.0
+    p.run(120)
+    assert p.g.guns[1].way == .Grip
+    assert p.g.guns[1].main == 1
+}
+
+test "the pump is worked by the other hand" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 2)
+    let hold = p.g.guns[2].pose.point(p.g.guns[2].hold_of(WORK))
+    p.go(0, still(hold), 24)
+    p.f.hands[0].squeeze = 1.0
+    p.run(4)
+    assert p.g.hands[0].has == .Support
+    p.shoot(1)
+    assert p.g.fired == 1
+    // One arm's length back, and forward.
+    let at = p.f.hands[0].grip
+    p.go(0, still(at.pos.add(v3(0.0, 0.0, 0.12))), 12)
+    assert p.g.guns[2].works.at[WORK] > p.g.guns[2].arm.to(WORK) * 0.9
+    p.go(0, still(at.pos.add(v3(0.0, 0.0, -0.02))), 12)
+    p.run(4)
+    assert p.g.guns[2].works.at[WORK] < 0.002
+    p.shoot(1)
+    assert p.g.fired == 2
+}
+
+test "on a page a click takes a gun, a click fires it and R fills it" {
+    let p = player(bxr.abi.MODE_FLAT)
+    let mid = p.g.guns[0].pose.point(p.g.guns[0].mid)
+    p.point(mid)
+    p.run(2)
+    p.f.hands[1].trigger = 1.0
+    p.run(3)
+    p.f.hands[1].trigger = 0.0
+    p.run(40)
+    assert p.g.guns[0].main == 1
+    p.point(p.g.targets.paper().pos)
+    p.run(20)
+    // Until it is empty and it loads itself.
+    for _ in 0..30u64 { p.shoot(1); if p.g.guns[0].auto.on { break } }
+    assert p.g.fired > 6
+    assert p.g.targets.holes.len() > 3
+    p.run(250)
+    assert !p.g.guns[0].auto.on
+    let had = p.g.fired
+    p.shoot(1)
+    assert p.g.fired == had + 1
+    p.f.desktop.keys = bxr.abi.KEY_R
+    p.run(2)
+    p.f.desktop.keys = 0
+    p.run(250)
+    assert p.g.guns[0].works.count(p.g.guns[0].arm) >= p.g.guns[0].arm.holds
+}
+
+/// The pointer on a page, at a place in the world.
+fn Player.point(mut p: Player, at: math.Vec3) {
+    let d = at.sub(p.f.head.pos)
+    p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
+    let pose = bxr.input.Pose { pos: p.f.head.pos, rot: bxr.anim.look_rotation(d, math.Vec3.Y) }
+    p.f.hands[1].aim = pose
+    p.f.hands[1].grip = pose
+}
+
+test "warm frames allocate nothing, whatever is fired" {
+    let p = player(bxr.abi.MODE_VR)
+    p.take(1, 0)
+    for _ in 0..4u64 { p.shoot(1) }
+    p.g.tidy(false)
+    p.run(120)
+    for _ in 0..10u64 { p.shoot(1); p.run(5) }
+    p.g.refill(0)
+    p.g.guns[0].fill()
+    p.run(200)
+    let before = std.perf.heap_allocs()
+    for _ in 0..6u64 { p.shoot(1); p.run(20) }
+    p.run(100)
+    let now = std.perf.heap_allocs()
+    if now != before { dbg("${now - before} allocations") }
+    assert now == before
+}
+
+/// Three clicks for each of these guns, with time between them for the other hand.
+fn clicks_alone(from: u64, to: u64) {
+    let p = player(bxr.abi.MODE_FLAT)
+    for k in from..to {
+        p.g.bring_gun(k)
+        p.run(1)
+        let had = p.g.fired
+        p.g.take_grip(mut p.w, 1, k.to_u32())
+        p.run(9)
+        p.point(p.g.targets.paper().pos)
+        for _ in 0..3u64 { p.shoot(1); p.run(75) }
+        if p.g.fired < had + 1 { dbg("${p.g.guns[k].arm.id}: ${p.g.fired - had} shots, then ${words_for(p.g.guns[k].arm, next_step(p.g.guns[k].arm, p.g.guns[k].works, false))}") }
+        assert p.g.fired >= had + (if p.g.guns[k].arm.action == .Flint { 1 } else { 2 })
+        p.g.send_home(k)
+        p.run(52)
+    }
+}
+
+test "on a page pistols and shotguns go on firing by clicks alone" { clicks_alone(0, 6) }
+
+test "on a page rifles and the flintlock go on firing by clicks alone" { clicks_alone(6, 12) }
