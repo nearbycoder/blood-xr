@@ -151,8 +151,8 @@ def grid(p, part, round_, up=None, keep=None):
     tri.append(np.concatenate([np.c_[k, k + 1, k + n + 1], np.c_[k, k + n + 1, k + n]]))
 
 
-far = 1.7 * 1.115 ** np.arange(38)
-for part, x0, x1, step in (('ground', -62.0, 62.0, 2.0), ('side', -160.0, -62.0, 2.8), ('side', 62.0, 115.0, 3.0)):
+far = 1.7 * 1.175 ** np.arange(26)
+for part, x0, x1, step in (('ground', -62.0, 62.0, 3.1), ('side', -160.0, -62.0, 4.2), ('side', 62.0, 115.0, 4.2)):
     n = int(round((x1 - x0) / step))
     a = x0 + (x1 - x0) * np.arange(n + 1) / n
     # The two sides lie next to each other in the picture. Half a dot in, or each shows a little of the other.
@@ -172,7 +172,7 @@ into = np.array([-0.25, 0.10, 0.45, 0.9, 1.4, 2.0, 2.6, 3.2, 3.8, 4.4, 5.0, 5.6,
 for a, b, back, deep in (((-13, 0, land.BANK), (13, 0, land.BANK), (0, 0, -1), 5.0), ((9, 0, land.BANK - 2), (9, 0, -4), (1, 0, 0), 3.4), ((-9, 0, -12), (-9, 0, land.BANK - 2), (-1, 0, 0), 3.4)):
     a, b, back = (np.array(v, float) for v in (a, b, back))
     long = np.linalg.norm(b - a)
-    n = int(np.ceil(long / 0.75))
+    n = int(np.ceil(long / 1.0))
     p = a + (b - a) * (np.arange(n + 1) / n)[None, :, None] + back * (into * deep / 5.0)[:, None, None]
     p[..., 1] = land.height(p[..., 0], p[..., 2])
     p[0, :, 1] -= 0.06
