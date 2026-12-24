@@ -55,14 +55,15 @@ class AudioEngine {
 
   /**
    * Plays a sound at a place in the world; leave the place out for one inside the head. Before
-   * `resume`, or while suspended, it is dropped, not queued. Returns whether it plays.
+   * `resume`, or while suspended, it is dropped, not queued. Returns whether it plays. Within `carry`
+   * metres it is as loud as it gets: 1 for what a hand does, more for what should be heard from afar.
    */
-  play(id, gain = 1, pitch = 1, x, y, z) {
+  play(id, gain = 1, pitch = 1, x, y, z, carry = 1) {
     if (!this.running || !(gain > 0) || !(pitch > 0)) return false;
     if (x !== undefined && !Number.isFinite(x + y + z)) return false;
     const buffer = this.#pick(id);
     if (!buffer) return false;
-    return this.#mixer.play(id, buffer, Math.min(gain, 4), Math.min(Math.max(pitch, 0.1), 8), x, y, z);
+    return this.#mixer.play(id, buffer, Math.min(gain, 4), Math.min(Math.max(pitch, 0.1), 8), x, y, z, carry > 0 && carry < Infinity ? carry : 1);
   }
 
   /** Keeps a sound file, given as its bytes or a URL, under an id from `SND_USER` up. Works before `resume`. */

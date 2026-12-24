@@ -239,7 +239,7 @@ export class Menu {
       const a = x.events[at + 1];
       switch (x.events[at]) {
         case abi.EVENT_SOUND:
-          does.play(a, f[at + 2], f[at + 3], tx + cos * f[at + 4] + sin * f[at + 6], ty + f[at + 5], tz - sin * f[at + 4] + cos * f[at + 6]);
+          does.play(a, f[at + 2], f[at + 3], tx + cos * f[at + 4] + sin * f[at + 6], ty + f[at + 5], tz - sin * f[at + 4] + cos * f[at + 6], f[at + 7]);
           break;
         case abi.EVENT_HAPTIC:
           does.pulse(a, f[at + 2], f[at + 3]);

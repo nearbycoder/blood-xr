@@ -119,12 +119,15 @@ export class Mixer {
     ear.upZ.setTargetAtTime(uz, now, ease);
   }
 
-  /** Plays a buffer at a place, or in the listener's head if `x` is undefined. False if dropped. */
-  play(id, buffer, gain, pitch, x, y, z) {
+  /**
+   * Plays a buffer at a place, or in the listener's head if `x` is undefined. False if dropped. Within `carry`
+   * metres it is as loud as it gets, and it falls with distance from there.
+   */
+  play(id, buffer, gain, pitch, x, y, z, carry = 1) {
     const now = this.#ctx.currentTime;
     if (this.#crowded(id, now)) return false;
     const spatial = x !== undefined;
-    const reach = spatial ? this.#face(x, y, z) : 1;
+    const reach = spatial ? this.#face(x, y, z, carry) : 1;
     const strength = gain * reach;
     const voice = this.#take(now, strength, spatial);
     if (!voice) return false;
@@ -137,6 +140,7 @@ export class Mixer {
     voice.send.gain.setValueAtTime(ROOM_SEND * Math.sqrt(reach), now);
     if (spatial) {
       voice.x = this.#way[0]; voice.y = this.#way[1]; voice.z = this.#way[2];
+      voice.panner.refDistance = carry;
       voice.panner.positionX.setValueAtTime(x, now);
       voice.panner.positionY.setValueAtTime(y, now);
       voice.panner.positionZ.setValueAtTime(z, now);
@@ -159,7 +163,7 @@ export class Mixer {
   }
 
   // Leaves the direction from the head in `#way`, in head space, and returns the distance gain.
-  #face(px, py, pz) {
+  #face(px, py, pz, carry) {
     const head = this.#head;
     const way = this.#way;
     const known = !Number.isNaN(head[0]);
@@ -176,7 +180,7 @@ export class Mixer {
     way[0] = (x + qw * tx + qy * tz - qz * ty) / d;
     way[1] = (y + qw * ty + qz * tx - qx * tz) / d;
     way[2] = (z + qw * tz + qx * ty - qy * tx) / d;
-    return 1 / Math.max(d, 1);
+    return carry / Math.max(d, carry);
   }
 
   // Chrome's HRTF panner crossfades from wherever it last played to its new direction over some

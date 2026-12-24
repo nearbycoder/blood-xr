@@ -130,6 +130,32 @@ test('audio: a short sound comes from where it is, whatever its voice did before
   assert.ok(sides[5][0] < sides[4][0] - 12, 'distance quietens');
 });
 
+test('audio: a sound that carries is heard from afar, and the others as before', async (t) => {
+  const { page } = await stage(t);
+  const levels = await page.evaluate(async () => {
+    const { render, energy, head, toBuffer, synthesize, abi } = window.lab;
+    const click = toBuffer([synthesize(abi.SND_CLICK, 0)]);
+    // [metres to the right, metres it carries], each in a render of its own: a voice used twice starts from its last place.
+    const cases = [[1], [1, 1], [16], [16, 1], [16, 4], [16, 16], [2, 16]];
+    const out = [];
+    for (const [x, carry] of cases) {
+      const [, r] = await render(0.4, [[0, (mixer) => {
+        mixer.listen(head(), 0);
+        mixer.play(1, click, 1, 1, x, 1.6, 0, carry);
+      }]]);
+      out.push(energy(r, 0, 0.1));
+    }
+    return out;
+  });
+  const [near, nearToo, far, farToo, some, all, inside] = levels;
+  console.log(`  ${levels.map((v) => v.toFixed(1))} dB`);
+  assert.equal(near, nearToo);
+  assert.equal(far, farToo);
+  // The room answers a far sound less faintly than the way to the ear alone would have it, or it would be 12 dB.
+  assert.ok(some - far > 6 && some - far < 12.5, 'carrying four times as far is much louder');
+  assert.ok(Math.abs(all - near) < 1 && Math.abs(inside - near) < 1, 'within the distance it is as loud as beside the ear');
+});
+
 test('audio: stealing a voice does not click', async (t) => {
   const { page } = await stage(t);
   const step = await page.evaluate(async () => {
