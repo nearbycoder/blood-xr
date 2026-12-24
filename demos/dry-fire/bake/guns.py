@@ -3,6 +3,7 @@
 # <sources> holds what take.py wrote, and a folder of pictures for each model. CREDITS.md says where each comes
 # from. A recipe says which loose pieces of a model belong to which part, adds what the model hasn't got inside,
 # takes off makers' marks, and says how each part moves.
+import glob
 from forge import *
 
 
@@ -23,7 +24,8 @@ class Gun:
         self.round_ = dict()
 
     def wears(self, skin, colour, shape, orm, ao=None, size=None):
-        f = lambda n: n and f'{self.sources}/{n}'
+        # The ending may be left out: a file says for itself what it is.
+        f = lambda n: n and (f'{self.sources}/{n}' if '.' in n.split('/')[-1] else sorted(glob.glob(f'{self.sources}/{n}.*'))[0])
         self.pictures[skin] = Pictures(f(colour), f(shape), f(orm), f(ao), size)
         return self.pictures[skin]
 
@@ -80,6 +82,7 @@ class Gun:
         about['sockets'] = {**about.get('sockets', {}), **self.sockets}
         if self.stack:
             about['stack'] = self.stack
+        about['solid'], about['center'] = boxes(np.concatenate([c.tri for c in self.chunks.values()]))
 
         def short(v):
             if isinstance(v, dict):
@@ -98,6 +101,40 @@ class Gun:
             else:
                 rows.append(f'  "{k}": {short(v)}')
         open(path, 'w').write('{\n' + ',\n'.join(rows) + '\n}\n')
+
+
+def boxes(tri, count=5, bins=72):
+    """A few boxes one behind the other that hold a gun, for lying on a table and knocking against things. Also
+    where it balances, as if it were as thick everywhere."""
+    at = tri[:, :, AT]
+    low, high = at[:, :, 2].min(), at[:, :, 2].max()
+    edges = np.linspace(low, high, bins + 1)
+    size = np.zeros((bins, 2, 2))
+    for i in range(bins):
+        inside = at[(at[:, :, 2].min(1) < edges[i + 1]) & (at[:, :, 2].max(1) > edges[i])]
+        # Long triangles are only partly in here.
+        a, b = inside, np.roll(inside, -1, 1)
+        points = [a[(a[:, :, 2] >= edges[i]) & (a[:, :, 2] <= edges[i + 1])]]
+        for e in edges[i:i + 2]:
+            d = b[:, :, 2] - a[:, :, 2]
+            t = (e - a[:, :, 2]) / np.where(np.abs(d) < 1e-9, 1e9, d)
+            hit = (t > 0) & (t < 1)
+            points.append((a + (b - a) * t[:, :, None])[hit])
+        points = np.concatenate(points)
+        size[i] = points[:, :2].min(0), points[:, :2].max(0)
+    cost = lambda i, j: float((size[i:j, 1].max(0) - size[i:j, 0].min(0))[1]) * (j - i)
+    best = [[(cost(0, j), [0]) for j in range(1, bins + 1)]]
+    for _ in range(count - 1):
+        last = best[-1]
+        best.append([min([(last[j - 1][0], last[j - 1][1])] + [(last[i - 1][0] + cost(i, j), last[i - 1][1] + [i]) for i in range(1, j)]) for j in range(1, bins + 1)])
+    cuts = best[-1][-1][1] + [bins]
+    out = []
+    for i, j in zip(cuts, cuts[1:]):
+        a, b = np.array([*size[i:j, 0].min(0), edges[i]]), np.array([*size[i:j, 1].max(0), edges[j]])
+        out.append(dict(box=[round(float(v), 4) for v in b - a], at=[round(float(v), 4) for v in (a + b) / 2], look='steel'))
+    area = np.linalg.norm(np.cross(at[:, 1] - at[:, 0], at[:, 2] - at[:, 0]), axis=1)
+    middle = (at.mean(1) * area[:, None]).sum(0) / area.sum()
+    return out, [0, round(float(middle[1]), 3), round(float(middle[2]), 3)]
 
 
 def revolver(g):
@@ -265,6 +302,7 @@ def pump(g):
     s = Source(g.sources, 'pump-20', (0, 1, 0), (0, 0, 1), 0.118, (0, -1.62, 0.6124))
     t = 'pump-20/'
     p = g.wears(t + 'R870', t + '5.png', t + '8.png', t + '6.png', t + '6.png')
+    p.tone(colour=lambda c: c * 1.35 + 5)
     p.heal(*[[v / 1024 for v in box] for box in ((136, 425, 153, 488), (132, 518, 156, 682), (560, 344, 586, 446), (600, 462, 622, 588), (912, 470, 958, 584))])
     g.part('frame', s[0, 1, 3, 4, 5, 6, 10, 13, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 32, 33, 34, 35, 36, 37, 39])
     g.part('pump', s[2, 9, 14], 'slide', (0, 0, 1), None, 0, 0.094)
@@ -280,7 +318,140 @@ def pump(g):
                      sight_front=[0, 0.0208, -0.757], sight_rear=[0, 0.0208, -0.03], butt=0.362)
 
 
-RECIPES = {f.__name__: f for f in (rounds, pistol, revolver, pump)}
+def marks(p, boxes, side=1024):
+    """Takes writing off a picture."""
+    p.heal(*[[v / side for v in box] for box in boxes])
+
+
+def red(p):
+    """Where a picture is wood that came out too red."""
+    c = p.colour
+    return (c[:, :, 0] > c[:, :, 2] * 1.7) & (p.finish[:, :, 2] < 128)
+
+
+def walnut(c):
+    """The same grain in the brown of oiled walnut."""
+    light = c @ np.array([0.5, 0.35, 0.15], np.float32)
+    return light[:, None] * np.array([0.86, 0.52, 0.32], np.float32) + 4
+
+
+def classic(g):
+    """A steel frame, a hammer, eight fat rounds. The model has it twice, shut and open, and the second says
+    exactly how far everything goes and about what."""
+    s = Source(g.sources, 'classic-03', (0, 1, 0), (0, 0, 1), 1, (0, 0.160, 0.1158))
+    t = 'classic-03/'
+    p = g.wears(t + 'set1', t + '0', t + '2', t + '1', t + '1')
+    marks(p, ((502, 296, 538, 706), (576, 258, 616, 364), (846, 702, 906, 762)))
+    p = g.wears(t + 'set2', t + '3', t + '5', t + '4', t + '4')
+    marks(p, ((355, 296, 384, 394),))
+    # The insides of the housing and the grip safety are the back of the well.
+    g.part('frame', s[0, 11, 13, 15, 21, 37, 38, 39, 40, 50, 54, 55] + s[15, 21].lining())
+    g.part('slide', s[2, 19, 23, 25, 31, 33, 35, 45, 52, 63, 65], 'slide', (0, 0, 1), None, 0, 0.0476)
+    g.part('barrel', s[4], 'turn', (1, 0, 0), (0, -0.0165, -0.1287), 0, 2)
+    g.part('hammer', s[9], 'turn', (1, 0, 0), (0, -0.0177, 0.0170), 0, 63)
+    pivot = (0, -0.0222, 0.0265)
+    g.part('safety', s[17].turned((1, 0, 0), -11, pivot), 'turn', (1, 0, 0), pivot, 0, 11)
+    g.part('trigger', s[29], 'slide', (0, 0, 1), None, 0, 0.004)
+    g.part('slide_stop', s[27], 'turn', (-1, 0, 0), (0, -0.0173, -0.0557), 0, 8.4)
+    g.part('mag_release', s[58], 'slide', (1, 0, 0), None, 0, 0.0015)
+    g.part('magazine', s[6, 46, 60], 'free')
+    g.mass = 1.1
+    g.about = {}
+    g.stack = dict(at=[0, -0.0145, 0.026], turn=[6, 0, 0], step=[0, -0.0124, 0.0031], zig=0, count=8)
+    g.sockets = dict(grip=[0, -0.066, 0.014], support=[0, -0.07, -0.002], guard=[0, -0.038, -0.05], muzzle=[0, 0, -0.163], chamber=[0, 0, -0.041],
+                     eject=dict(at=[0.010, 0.007, -0.046], turn=[40, -95, 0]), magwell=dict(at=[0, -0.06, 0.012], turn=[-14, 0, 0]),
+                     gate=[0, 0.006, -0.036], sight_front=[0, 0.0141, -0.153], sight_rear=[0, 0.0146, 0.003])
+
+
+def frontier(g):
+    """The old single action: one chamber at a time through a gate in its side."""
+    s = Source(g.sources, 'frontier-12', (0, -1, 0), (0, 0, 1), 0.069, (0, 1.0, 0.1946))
+    t = 'frontier-12/'
+    p = g.wears(t + 'other', t + '0', t + '2', t + '1', t + '1')
+    marks(p, ((90, 46, 120, 344),))
+    # Blued, against a frame that is not.
+    p.tone(colour=lambda c: c * (0.46, 0.49, 0.55), rough=lambda r: r * 0.85)
+    p = g.wears(t + 'body', t + '3', t + '5', t + '4', t + '4')
+    marks(p, ((3, 346, 72, 408), (752, 412, 802, 574), (956, 152, 992, 222), (420, 690, 446, 750)))
+    p.tone(colour=walnut, where=red)
+    g.part('frame', s[0, 2, 3, 4, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 29, 30, 31, 32, 34, 35])
+    g.part('cylinder', s[1, 26, 33], 'turn', (0, 0, 1), (0, -0.01343, 0), 0, 360)
+    g.part('gate', s[8], 'turn', (0, 0, -1), (0.0140, -0.0305, 0), 0, 80)
+    g.part('ejector', s[9], 'slide', (0, 0, 1), None, 0, 0.045)
+    g.part('hammer', s[5, 28], 'turn', (1, 0, 0), (0, -0.0366, -0.0292), 0, 50)
+    g.part('trigger', s[27], 'turn', (-1, 0, 0), (0, -0.0441, -0.0439), 0, 14)
+    g.mass = 1.05
+    g.about = {}
+    g.sockets = dict(grip=[0, -0.068, 0.018], support=[0, -0.07, 0.004], guard=[0, -0.066, -0.036], muzzle=[0, 0, -0.279], chamber=[0, 0, -0.0483],
+                     eject=[0.0116, -0.0067, -0.0483], gate=[0.0116, -0.0067, -0.0483], sight_front=[0, 0.0131, -0.262], sight_rear=[0, 0.0128, -0.034])
+
+
+def double(g):
+    """Two barrels side by side, which fall open about a pin in front of the action."""
+    # The bores run down a little towards the breech, so the model is tipped until they are level.
+    s = Source(g.sources, 'double-22', (0, -1, 0.00491), (0, 0.00491, 1), 0.001, (0, 95, 55.7))
+    t = 'double-22/'
+    for m in ('Double_barrel_Izh_54', 'Double_barrel_Izh_54_2'):
+        p = g.wears(t + m, t + '0', t + '2', t + '1', t + '1')
+        # Rainbows, where only a shut gun was meant to be seen.
+        p.tone(colour=lambda c: np.repeat(np.clip(c.mean(1), 74, 96)[:, None], 3, 1),
+               where=lambda p: (np.ptp(p.colour, 2) > 12) & (p.colour[:, :, 0] < p.colour[:, :, 1:].max(2) + 4))
+    g.part('frame', s[0, 2, 11, 12, 14, 15, 16, 19] + block((-0.0022, -0.0087, -0.1462), (0.0022, -0.0045, -0.1390), 'steel', 0.0003))
+    g.part('barrels', s[1, 3, 5, 8, 9, 10, 13, 17, 18, 20], 'turn', (-1, 0, 0), (0, -0.024, -0.196), 0, 42)
+    # What lifts the shells sits between the chambers and follows both.
+    lift = block((-0.0030, -0.0125, -0.1470), (0.0030, -0.0045, -0.1411), 'steel', 0.0003)
+    for x in (-1, 1):
+        for k in range(6):
+            line = [(x * (0.0139 + r * math.cos(a)), r * math.sin(a)) for r, a in ((r, math.radians(155 + (k + i) * 17)) for r, i in ((0.0105, 0), (0.0105, 1), (0.0128, 1), (0.0128, 0)))]
+            lift += prism(line if x < 0 else line[::-1], -0.1470, -0.1410, 'steel', 0.0002)
+    g.part('extractor', lift, 'slide', (0, 0, 1), None, 0, 0.008, 'barrels')
+    g.part('latch', s[4], 'turn', (0, -1, 0), (0, 0.012, -0.113), 0, 32)
+    # The model has one trigger. Two barrels have two, the one in front for the right.
+    g.part('trigger', s[6].moved((0.0024, 0, -0.010)), 'turn', (-1, 0, 0), (0, -0.050, -0.100), 0, 16)
+    g.part('trigger_2', s[6].moved((-0.0024, 0, 0.012)), 'turn', (-1, 0, 0), (0, -0.050, -0.078), 0, 16)
+    g.part('safety', s[7], 'slide', (0, 0, 1), None, 0, 0.007)
+    g.mass = 3.2
+    g.about = {}
+    g.sockets = dict(grip=[0, -0.066, 0.012], support=[0, -0.034, -0.31], guard=[0, -0.066, -0.082], muzzle=[0.0112, 0, -0.871], muzzle_2=[-0.0112, 0, -0.871],
+                     chamber=[0.0138, 0, -0.1412], chamber_2=[-0.0138, 0, -0.1412], eject=dict(at=[0, 0.004, -0.141], turn=[40, 180, 0]),
+                     gate=[0, 0.004, -0.137], butt=0.277, sight_front=[0, 0.0166, -0.865], sight_rear=[0, 0.0166, -0.15])
+
+
+def lever(g):
+    """Brass and walnut. The hand that shoots throws the lever, which moves everything."""
+    s = Source(g.sources, 'lever-15', (1, 0, 0), (0, 0, 1), 0.5, (-0.47, -0.001, 0.1377))
+    t = 'lever-15/'
+    p = g.wears(t + 'M_Trims', t + '0', t + '2', t + '1', t + '1')
+    # The model never moved, and where its parts touched it is as dark as night.
+    p.finish[:, :, 0] = np.maximum(p.finish[:, :, 0], 110)
+    p = g.wears(t + 'M_Brass', t + '6', t + '8', t + '7', t + '7')
+    night = p.colour.mean(2) < 8
+    p.tone(colour=lambda c: c * 0 + (112, 98, 58), rough=lambda r: r * 0 + 110, metal=230, where=lambda _: night)
+    p.finish[:, :, 0][night] = 80
+    p = g.wears(t + 'M_Walnut', t + '3', t + '5', t + '4', t + '4')
+    p.tone(colour=lambda c: c * (1.35, 1.12, 0.92))
+    g.wears(t + 'M_Steel', t + '9', t + '11', t + '10', t + '10')
+    # Its long range sight stood up in the way of the other. A plain blade with a bead goes in front.
+    sight = s[5].without((-1, 0.0152, -0.3085), (1, 1, -0.2965))
+    sight += block((-0.0073, 0.0145, -0.3072), (0.0073, 0.0163, -0.3005), 'steel-dark', 0.0003)
+    blade = block((-0.0009, 0.0165, -0.7155), (0.0009, 0.0236, -0.7045), 'steel-dark', 0.0003) + tube(0.0013, -0.7150, -0.7040, 'brass', 16, 0.0003).moved((0, 0.0236, 0))
+    g.part('frame', s[0, 1, 3, 4, 6, 7, 10, 11, 12] + sight + blade)
+    g.part('bolt', tube(0.0078, -0.2125, -0.150, 'steel', 32, 0.0006) + block((-0.0022, 0.0050, -0.2132), (0.0022, 0.0086, -0.172), 'steel-dark', 0.0004), 'slide', (0, 0, 1), None, 0, 0.052)
+    g.part('lever', s[2], 'turn', (1, 0, 0), (0, -0.040, -0.130), 0, 58)
+    g.part('hammer', s[8], 'turn', (1, 0, 0), (0, -0.030, -0.050), 0, 56)
+    g.part('trigger', s[9], 'turn', (-1, 0, 0), (0, -0.045, -0.080), 0, 18)
+    r = 0.0060
+    line = [(0.1534 - r * math.cos(x), r * math.sin(x)) for x in np.linspace(math.pi / 2, -math.pi / 2, 11)] + [(0.1800, -r), (0.1800, r)]
+    gate = prism(line, 0.0104, 0.0120, 'steel', 0.0004).turned((0, 1, 0), 90).moved((0, -0.0225, 0))
+    g.part('gate', gate, 'turn', (0, 1, 0), (0.0112, -0.0225, -0.1480), 0, 14)
+    g.mass = 3.4
+    g.about = {'round': '45-long'}
+    g.sockets = dict(grip=[0, -0.050, 0.004], support=[0, -0.030, -0.34], guard=[0, -0.066, -0.095], muzzle=[0, 0, -0.735], chamber=[0, 0, -0.2130],
+                     eject=dict(at=[0, 0.012, -0.19], turn=[70, -60, 0]), gate=dict(at=[0.0125, -0.0225, -0.165], turn=[0, 18, 0]),
+                     butt=0.265, sight_front=[0, 0.0249, -0.710], sight_rear=[0, 0.0236, -0.268])
+
+
+RECIPES = {f.__name__: f for f in (rounds, pistol, revolver, pump, classic, frontier, double, lever)}
 
 if __name__ == '__main__':
     if '--whole' in sys.argv:
