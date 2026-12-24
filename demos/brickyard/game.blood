@@ -18,6 +18,10 @@ pub struct Game {
     motes: Motes
     pub smash: Smash
     pub model: Model
+    pub folk: Folk
+    pub battle: Battle
+    sign: Sign
+    sounds: Sounds
     /// The big red button, and what is written before it.
     base: bxr.Entity
     cap: bxr.Entity
@@ -40,6 +44,21 @@ pub struct Game {
     /// Plans that were finished once, as bits.
     pub done: u32 = 0
     cheered: bool = false
+    /// The table has something on it that isn't anybody's own: a plan or a battle. Their own waits in `own`.
+    pub guest: bool = false
+    /// The first visit: the castle's heart lacks two bricks. 1 while it builds itself, 2 while it asks for them.
+    pub lesson: u32 = 0
+    /// Seconds a plan has been built for, and whether somebody let it place bricks for them.
+    pub clock: f32 = 0.0
+    helped: bool = false
+    /// Seconds left of slow motion.
+    slow: f32 = 0.0
+    /// How long the button that takes back has been down, by hand. Below 0 it did its work already.
+    asked: [f32; 2] = [0.0; 2]
+    neighbours: u64 = 0
+    greet: bool = false
+    /// What the sign last counted.
+    signed: u32 = 0
     /// Where to go once everything has flown back.
     after: Option<Mode> = .None
     save_in: f32 = 0.0
@@ -52,7 +71,7 @@ pub struct Game {
     aspect: f32 = 0.0
     resumed: bool = false
     recalled: bool = false
-    told: [u32; 11] = [99; 11]
+    told: [u32; 14] = [99; 14]
 }
 
 const BUTTON: math.Vec3 = math.Vec3 { x: 0.495, y: 0.0, z: 0.215 }
@@ -72,7 +91,10 @@ pub fn setup(mut w: bxr.World) -> Game {
     loco.on_page = false
     loco.teleport.ground.push(bxr.interact.Ground { center: math.Vec3.ZERO, half: v2(2.9, 2.9) })
     loco.teleport.walls.push(around(FIRST.pose()))
-    let smash = Smash.new(mut w, mut t)
+    let sounds = Sounds.load(mut w)
+    let smash = Smash.new(mut w, mut t, sounds)
+    let folk = Folk.new(mut w, t)
+    let sign = Sign.new(mut w, t, kit)
     let model = Model.new(mut w, t)
     let motes = Motes.new(mut w, t)
     let gloves = Gloves.new(mut w, t.look)
@@ -84,7 +106,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let ink = bxr.ui.TextStyle { size: 0.0135, color: 0x6d0716, align: .Center, anchor: .Baseline }
     let plaque = bxr.ui.Text.new(mut w, kit, "Bring it down", bxr.input.Pose.IDENTITY, ink)
 
-    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, bench, gloves, motes, smash, model, base, cap, plaque, stand: FIRST.pose() }
+    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, bench, gloves, motes, smash, model, folk, battle: Battle {}, sign, sounds, base, cap, plaque, stand: FIRST.pose() }
     g.t.place(mut w, g.stand)
     w.saves_late()
     g
@@ -94,16 +116,63 @@ pub fn setup(mut w: bxr.World) -> Game {
 priv fn recall(mut g: Game, w: bxr.World) {
     g.recalled = true
     g.done = number(w.saved("done") ?? "0")
+    for i in 0..PLANS { if ((g.done >> i.to_u32()) & 1) == 1 { let _ = g.battle.earn(i, 1) } }
+    if w.saved("stars") is .Some(s) { g.battle.read(s) }
+    g.battle.held = number(w.saved("held") ?? "0")
     for i in 0..4u64 { g.smash.best[i] = number(w.saved("best${i.to_u32()}") ?? "0") }
     // Another build of this world has already said what is on the table.
     if g.resumed { return }
     if w.saved("build") is .Some(was) {
         let _ = g.t.load(was, 0.5, 0.002)
     } else {
-        // The first visit: a castle builds itself, for somebody to go on with or to knock down.
-        let _ = g.t.load(CASTLE, 0.55, 0.009)
+        // The first visit: a castle builds itself, all but its heart, which somebody else has to put in.
+        let _ = g.t.load(without_heart(), 0.55, 0.009)
+        g.lesson = 1
     }
     g.t.forget()
+}
+
+/// The two bricks at the top of the castle's heart.
+priv fn heart() -> [bxr.bricks.Brick; 2] { [bxr.bricks.Brick.new(bxr.bricks.BRICK_3X2, 0, 0, 13, 21, 9), bxr.bricks.Brick.new(bxr.bricks.BRICK_3X2, 0, 0, 16, 21, 9)] }
+
+/// The castle as far as it builds itself: what stands on those two has to wait as well.
+priv fn without_heart() -> str {
+    let b = bxr.bricks.Build.new(32, 20)
+    let _ = b.read(CASTLE)
+    let two = heart()
+    for i in 0..b.bricks.len() { if b.part[i] == 0 && (b.bricks[i] == two[0] || b.bricks[i] == two[1] || (b.bricks[i].y == 24 && b.bricks[i].kind == bxr.bricks.SLOPE_1)) { b.remove(i.to_u32()) } }
+    b.text()
+}
+
+/// Asks for the heart's bricks, or finishes it once they are there.
+priv fn teach(mut g: Game, mut w: bxr.World) {
+    if g.lesson == 0 || g.guest || g.smash.on || g.t.stage != .Building { return }
+    let two = heart()
+    g.t.wanted.clear()
+    g.t.wanted_on = 0
+    for q in two { if g.t.b.free_for(0, q) { g.t.wanted.push(q) } }
+    if g.t.wanted.len() == 1 { g.sign.say(mut w, "One more!", "Right beside it") }
+    if g.t.wanted.len() > 0 { return }
+    g.lesson = 0
+    crown(mut g)
+    g.save_in = 0.4
+    g.sign.say(mut w, "It is yours!", "Build on. Stand inside. Or press the red button.", 9.0)
+    w.sound(g.sounds.won, g.t.out(math.Vec3.ZERO), 0.7, 1.0)
+    cheer(mut g, mut w)
+}
+
+/// The slopes that round the heart off.
+priv fn crown(mut g: Game) {
+    for i in 0..4i32 { let _ = g.t.put(bxr.bricks.Brick.new(bxr.bricks.SLOPE_1, 0, if i < 2 { 3 } else { 1 }, if i < 2 { 13 } else { 17 }, 24, 9 + i % 2)) }
+}
+
+/// Whoever goes off to do something else gets the heart for nothing.
+priv fn skip_lesson(mut g: Game) {
+    if g.lesson == 0 { return }
+    g.lesson = 0
+    g.t.wanted.clear()
+    if g.t.stage == .Building && !g.guest { for q in heart() { let _ = g.t.put(q) }; crown(mut g) }
+    g.sign.hush()
 }
 
 /// A turned solid, lit all over.
@@ -134,22 +203,41 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let flat = f.mode == bxr.abi.MODE_FLAT
     let holds: [bool; 2] = [false; 2]
     for i in 0..2u64 { holds[i] = g.t.hold[i].part != bxr.bricks.NONE || g.t.hold[i].swing != bxr.bricks.NONE || g.smash.has == i }
+    for i in 0..2u64 { if g.folk.has[i] < SOULS { holds[i] = true } }
     let free: [bool; 2] = [!holds[0], !holds[1]]
     let (busy, wish) = g.menu.step(mut w, mut g.tracker, f, free)
     if wish is .Some(d) { act(mut g, mut w, f, d) }
     press_button(mut g, mut w, f, mut busy, holds)
     walk_about(mut g, mut w, f, busy, holds)
 
-    for i in 0..2u64 { g.t.mute[i] = busy[i] || g.smash.on || g.turning }
+    take_back(mut g, mut w, f)
+    // A hand that has somebody, or is over them, leaves bricks alone.
+    let picks: [bool; 2] = [false; 2]
+    for i in 0..2u64 {
+        if flat && i == 0 { continue }
+        let empty = g.t.hold[i].part == bxr.bricks.NONE && g.t.hold[i].swing == bxr.bricks.NONE
+        picks[i] = g.folk.handle(mut w, mut g.t, g.tracker, i, empty && !busy[i] && !g.smash.on && !g.turning, g.sounds)
+    }
+    for i in 0..2u64 { g.t.mute[i] = busy[i] || picks[i] || g.smash.on || g.turning }
+    g.slow = std.f32.max(g.slow - f.dt, 0.0)
+    g.t.pace = if g.slow > 0.35 { 0.20 } else if g.slow > 0.0 { 1.0 - 0.80 * g.slow / 0.35 } else { 1.0 }
     let was = g.t.colour
     let news = g.t.step(mut w, g.tracker, f)
     if news.colour && g.t.colour != was { w.sound(bxr.abi.SND_CLICK, g.t.out(v3(0.0, 0.0, 0.3)), 0.35, 1.3) }
+    if news.snapped > 0 { g.folk.notice(news.at) }
     if news.changed { changed(mut g, mut w) }
     if news.rewound { rewound(mut g, mut w) }
 
     let hands: [bool; 2] = [!busy[0] && !g.turning, !busy[1] && !g.turning]
-    g.smash.step(mut w, mut g.t, mut g.motes, g.tracker, hands, flat, f.dt)
-    if g.smash.check(g.t) { cheer(mut g, mut w) }
+    let shots = g.smash.shots
+    g.smash.step(mut w, mut g.t, mut g.motes, mut g.folk, g.tracker, hands, flat, f.dt)
+    if g.battle.on() { fight(mut g, mut w, f.dt, g.smash.shots - shots) } else if g.smash.check(g.t) { g.slow = 1.5; w.sound(g.sounds.slow, g.t.out(math.Vec3.ZERO), 0.7, 1.0); cheer(mut g, mut w) }
+    let eyes = g.t.into(f.head.pos)
+    live(mut g, mut w, f)
+    g.folk.step(mut w, mut g.t, eyes, f.dt * g.t.pace, g.sounds)
+    // At life size it would stand before the sky and the build.
+    if g.life && !g.battle.on() { g.sign.hush() }
+    g.sign.step(mut w, g.t, f.dt)
     g.motes.allow(f.choices.plenty())
     g.motes.step(mut w, f.dt)
     g.model.step_model(mut w, MODEL, f.dt)
@@ -164,8 +252,9 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     ring(mut g, mut w, f.dt)
     speak(mut g, mut w, f)
+    if g.model.at != NOWHERE && g.clock > 0.0 && !g.model.done() { g.clock += f.dt }
     let built = if g.model.steps > 0 { g.model.step.to_f32() / g.model.steps.to_f32() } else { 0.0 }
-    g.menu.tell(mut w, g.t, g.smash, g.model.at, g.done, built, g.model.done(), g.life)
+    g.menu.tell(mut w, g.t, g.smash, g.battle, g.model.at, built, g.model.done(), g.life)
     let leaving = w.must_save()
     if g.save_in > 0.0 {
         g.save_in = if leaving { 0.0 } else { g.save_in - f.dt }
@@ -173,17 +262,184 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     }
 }
 
+/// B and Y take back the last brick with a tap, and bring the table here when they are held.
+priv fn take_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if f.mode == bxr.abi.MODE_FLAT { return }
+    for i in 0..2u64 {
+        let m = g.tracker.hands[i].menu
+        if g.tracker.hands[i].source != .Controller { continue }
+        if m.down { g.asked[i] = 0.0 }
+        if m.held && g.asked[i] >= 0.0 {
+            g.asked[i] += f.dt
+            if g.asked[i] > 0.55 {
+                g.asked[i] = -1.0
+                if g.since > 8 && !g.life { bring_table(mut g, f); w.haptic(i.to_u32(), 0.6, 30.0) }
+            }
+        }
+        if m.up && g.asked[i] >= 0.0 {
+            g.asked[i] = -1.0
+            w.haptic(i.to_u32(), 0.3, 15.0)
+            if g.smash.on { if g.smash.shots > 0 && !g.battle.on() { rewind(mut g, mut w) } } else { act(mut g, mut w, f, .Undo) }
+        }
+    }
+}
+
+priv fn bring_table(mut g: Game, f: bxr.input.Frame) {
+    g.glide = .Some(before(f.head, g.floor))
+    g.on_real = false
+    g.chosen = true
+    g.menu.moved = false
+}
+
+/// Who lives here, by how many stars there are, and the first lesson.
+priv fn live(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let quiet = g.t.stage == .Building && g.recalled
+    let many = std.num.min(3 + (g.battle.total() / 3).to_u64(), VILLAGERS)
+    if g.lesson == 1 && g.t.dressed() {
+        g.lesson = 2
+        teach(mut g, mut w)
+        g.sign.say(mut w, "The heart lacks two bricks", if f.mode == bxr.abi.MODE_FLAT { "Drag them from the trays to where it glows" } else { "Take them from the trays, and let go where it glows" })
+    }
+    if quiet && !g.battle.on() && g.lesson != 1 && g.t.dressed() {
+        if g.neighbours != 0 && many > g.neighbours { g.sign.say(mut w, "Somebody new moved in!", "", 4.0) }
+        g.neighbours = many
+        g.folk.away = false
+        g.folk.settle(mut w, mut g.t, many)
+    }
+    if g.greet && !g.turning && g.life { g.greet = false; g.folk.gather(g.t, 1.6); g.folk.cheer(mut w, g.t, 1.4, g.sounds) }
+}
+
+// ── Battles ────────────────────────────────────────────────────────────────────────────────────
+
+pub fn start_battle(mut g: Game, mut w: bxr.World, i: u32) {
+    if g.t.stage == .Rewinding || i.to_u64() >= BATTLES { return }
+    skip_lesson(mut g)
+    if g.smash.on { g.t.keep_ruins(); g.folk.relax(mut g.t); g.smash.end(mut w, mut g.t) }
+    if g.model.at != NOWHERE { close_plan(mut g, mut w) }
+    if !g.guest { g.own = g.t.text(); g.guest = true; w.save("build", g.own) }
+    g.smash.flank(mut w, false)
+    g.folk.away = true
+    g.folk.settle(mut w, mut g.t, 0)
+    g.folk.dismiss(mut g.t)
+    g.t.wanted.clear()
+    let _ = g.t.load(if i < GUARD { fort(i.to_u64()).text } else { MOUND }, 0.5, 0.012)
+    g.t.forget()
+    g.t.stocked = false
+    g.battle.begin(i)
+    g.menu.open(mut w, .Battles)
+    g.sign.say(mut w, if i < GUARD { fort(i.to_u64()).name } else { "Guard the king" }, if i < GUARD { "Bring every raider down" } else { "Build walls. Cannons will fire from both sides" })
+    w.sound(g.sounds.drum, g.t.out(math.Vec3.ZERO), 0.8, 1.0)
+}
+
+/// One's own build comes back.
+priv fn leave_battle(mut g: Game, mut w: bxr.World) {
+    if !g.battle.on() { return }
+    g.t.keep_ruins()
+    if g.smash.on { g.smash.end(mut w, mut g.t) }
+    g.smash.flank(mut w, false)
+    g.battle.end()
+    g.folk.dismiss(mut g.t)
+    g.sign.hush()
+    go_home(mut g)
+}
+
+priv fn go_home(mut g: Game) {
+    if !g.guest { return }
+    g.guest = false
+    let _ = g.t.load(g.own.clone(), 0.5, 0.004)
+    g.t.forget()
+    g.t.stocked = !g.life
+    g.save_in = 0.6
+}
+
+/// The fort as it was, and all the balls again.
+pub fn battle_again(mut g: Game, mut w: bxr.World) {
+    if !g.battle.on() || g.t.stage == .Rewinding { return }
+    if g.battle.at == GUARD { start_battle(mut g, mut w, GUARD); return }
+    if g.smash.on && g.t.stage == .Breaking && g.smash.shots > 0 { rewind(mut g, mut w) }
+}
+
+priv fn fight(mut g: Game, mut w: bxr.World, dt: f32, shots: u32) {
+    if g.t.stage == .Rewinding { return }
+    let at = g.t.out(v3(0.0, 0.1, 0.0))
+    let guard = g.battle.at == GUARD
+    for _ in 0..(if guard { 0u32 } else { shots }) { g.battle.shot() }
+    let (all, down) = g.folk.count(if guard { .King } else { .Raider })
+    let up = all - down
+    match g.battle.step(up, g.t.restless(), dt) {
+        .Ready => {
+            if guard {
+                let _ = g.folk.post(mut w, g.t, .King, 16, 9)
+                g.smash.flank(mut w, true)
+                g.smash.tool = CANNON
+                g.t.stocked = !g.life
+                w.sound(g.sounds.yay, at, 0.5, 0.8)
+            } else {
+                for p in fort(g.battle.at.to_u64()).raiders { let _ = g.folk.post(mut w, g.t, .Raider, p.0, p.1) }
+                g.smash.tool = CANNON
+                g.smash.begin(mut w, mut g.t)
+                g.folk.brace(mut g.t)
+            }
+        }
+        .Wave => {
+            g.t.let_go()
+            g.smash.begin(mut w, mut g.t)
+            g.smash.flank(mut w, true)
+            g.smash.armed = false
+            g.folk.brace(mut g.t)
+            w.sound(g.sounds.drum, at, 1.0, 1.1)
+        }
+        .Shot(side) => {
+            // At the king, but not quite.
+            let far = 0.030 + 0.012 * std.f32.min(g.battle.wave.to_f32(), 4.0)
+            let k = g.battle.wave.to_i32() * 31 + shots_so_far(g).to_i32()
+            let a = bxr.geo.unit(bxr.geo.hash2(71, k, 1)) - 0.5
+            let b = bxr.geo.unit(bxr.geo.hash2(72, k, 2)) - 0.5
+            let goal = g.folk.king().add(v3(0.0, 0.020 + a * far, b * far))
+            g.smash.volley(mut w, mut g.t, mut g.motes, side.to_u64(), goal, wave_speed(g.battle.wave))
+        }
+        .Held => {
+            g.t.keep_ruins()
+            g.folk.relax(mut g.t)
+            g.smash.end(mut w, mut g.t)
+            g.smash.show_guns(mut w)
+            let _ = g.t.sweep()
+            g.t.forget()
+            g.t.stocked = !g.life
+            g.motes.cheer(mut w, g.t.half())
+            g.folk.cheer(mut w, g.t, 1.6, g.sounds)
+            w.sound(g.sounds.won, at, 0.7, 1.0)
+            if g.battle.record { w.save("held", "${g.battle.held}"); w.save("stars", g.battle.write()) }
+        }
+        .Won => {
+            g.slow = 1.5
+            w.sound(g.sounds.slow, at, 0.7, 1.0)
+            w.sound(g.sounds.won, at, 0.9, 1.0)
+            cheer(mut g, mut w)
+            if g.battle.record { w.save("stars", g.battle.write()) }
+        }
+        .Lost => { w.sound(g.sounds.lost, at, 0.8, 1.0); if guard { g.slow = 1.2 } }
+        .Nothing => {}
+    }
+    g.smash.armed = !guard && g.battle.left > 0 && g.battle.phase == .Fight
+}
+
+priv fn shots_so_far(g: Game) -> u32 { g.smash.shots }
+
 /// What somebody built, wherever it is now.
-pub fn mine(g: Game) -> str { if g.model.at != NOWHERE { g.own.clone() } else { g.t.text() } }
+pub fn mine(g: Game) -> str { if g.guest { g.own.clone() } else { g.t.text() } }
 
 priv fn changed(mut g: Game, mut w: bxr.World) {
     if g.t.stage != .Building || g.smash.on { return }
     if g.model.at != NOWHERE {
+        if g.clock == 0.0 && g.t.b.count > 0 { g.clock = 0.001 }
         if g.model.follow(mut w, mut g.t) {
             if g.model.done() { finished(mut g, mut w) } else { w.sound(bxr.abi.SND_CHIME, g.t.out(MODEL), 0.45, 0.8 + 0.06 * g.model.step.to_f32()) }
         }
         return
     }
+    if g.guest { return }
+    if g.lesson == 2 { teach(mut g, mut w) }
     g.save_in = 0.6
 }
 
@@ -191,8 +447,14 @@ priv fn finished(mut g: Game, mut w: bxr.World) {
     if g.cheered { return }
     g.cheered = true
     cheer(mut g, mut w)
+    w.sound(g.sounds.won, g.t.out(math.Vec3.ZERO), 0.8, 1.0)
     g.done |= 1u32 << g.model.at
     w.save("done", "${g.done}")
+    let (three, two) = par(g.t.b.count)
+    let stars: u32 = if g.helped { 1 } else if g.clock <= three { 3 } else if g.clock <= two { 2 } else { 1 }
+    if g.battle.earn(g.model.at.to_u64(), stars) { w.save("stars", g.battle.write()) }
+    let long = g.clock.to_u32()
+    g.sign.say(mut w, "${starry(stars)} ${g.model.name}", if g.helped { "Done. Place it all yourself for more stars" } else if stars == 3 { "$long seconds. Nobody is faster" } else { "$long seconds. ${(if stars == 2 { three } else { two }).to_u32()} earn one star more" }, 9.0)
     // The car has wheels that turn, so it rolls off the plan.
     if g.model.name == "Car" {
         for i in 0..g.t.b.bricks.len() {
@@ -203,9 +465,10 @@ priv fn finished(mut g: Game, mut w: bxr.World) {
 
 priv fn cheer(mut g: Game, mut w: bxr.World) {
     g.motes.cheer(mut w, g.t.half())
+    g.folk.cheer(mut w, g.t, 2.2, g.sounds)
     g.chimes = 4
     g.chime_in = 0.0
-    if g.smash.on { w.save("best${g.smash.tool}", "${g.smash.best[g.smash.tool.to_u64()]}") }
+    if g.smash.on && !g.battle.on() { w.save("best${g.smash.tool}", "${g.smash.best[g.smash.tool.to_u64()]}") }
 }
 
 /// Four notes going up.
@@ -232,22 +495,28 @@ pub fn act(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, d: Do) {
         .Redo => { if g.t.redo() { w.sound(bxr.abi.SND_WHOOSH, at, 0.25, 1.7) } }
         .Sweep => { if g.t.sweep() > 0 { w.sound(bxr.abi.SND_WHOOSH, at, 0.5, 1.0) } }
         .Clear => { g.t.clear(); w.sound(bxr.abi.SND_WHOOSH, at, 0.6, 0.8) }
-        .Life => { if !g.turning { g.turning = true; g.t.let_go(); w.sound(bxr.abi.SND_WHOOSH, f.head.pos, 0.5, if g.life { 1.3 } else { 0.7 }) } }
+        .Life => { skip_lesson(mut g); if !g.turning { g.turning = true; g.t.let_go(); w.sound(bxr.abi.SND_WHOOSH, f.head.pos, 0.5, if g.life { 1.3 } else { 0.7 }) } }
         .Higher => raise(mut g, 0.05)
         .Lower => raise(mut g, -0.05)
         .Plan(i) => start_plan(mut g, mut w, i)
-        .Help => { if g.model.at != NOWHERE { let _ = g.model.help(mut g.t); w.sound(g.t.snap_sound(), at, 0.7, 1.0) } }
+        .Help => { if g.model.at != NOWHERE { g.helped = true; let _ = g.model.help(mut g.t); w.sound(g.t.snap_sound(), at, 0.7, 1.0) } }
         .Keep => {
             // The plan's build takes the place of what was there before.
             if g.model.at == NOWHERE { return }
             g.own = g.t.text()
+            g.guest = true
             turn_to(mut g, mut w, .Build)
         }
         .Tool(i) => { if g.smash.on { g.smash.pick(mut w, mut g.t, i) } else { g.smash.tool = i } }
+        .Battle(i) => start_battle(mut g, mut w, i)
+        .Again => battle_again(mut g, mut w)
+        .Next => { if g.battle.on() { start_battle(mut g, mut w, std.num.min(g.battle.at + 1, GUARD)) } }
+        .Leave => { leave_battle(mut g, mut w); g.menu.open(mut w, .Battles) }
         .Rewind => rewind(mut g, mut w)
         .Ruins => {
-            if !g.smash.on || g.model.at != NOWHERE { return }
+            if !g.smash.on || g.guest { return }
             g.t.keep_ruins()
+            g.folk.relax(mut g.t)
             g.smash.end(mut w, mut g.t)
             g.menu.open(mut w, .Build)
             g.save_in = 0.2
@@ -267,6 +536,8 @@ pub fn rewind(mut g: Game, mut w: bxr.World) {
     if g.t.stage != .Breaking { return }
     g.smash.clear(mut w, mut g.t)
     g.t.rewind()
+    g.folk.go_back(mut g.t)
+    g.slow = 0.0
     w.sound(bxr.abi.SND_WHOOSH, g.t.out(math.Vec3.ZERO), 0.8, 0.6)
 }
 
@@ -274,30 +545,37 @@ priv fn rewound(mut g: Game, mut w: bxr.World) {
     if !g.smash.on { return }
     if g.after is .Some(m) { g.after = .None; g.smash.end(mut w, mut g.t); turn_to(mut g, mut w, m); return }
     g.smash.begin(mut w, mut g.t)
+    g.folk.brace(mut g.t)
+    if g.battle.on() { g.battle.again() }
 }
 
 /// Goes to a page of the panel, and to what belongs to it.
 pub fn turn_to(mut g: Game, mut w: bxr.World, m: Mode) {
     if g.t.stage == .Rewinding { if m != .Smash { g.after = .Some(m) }; return }
+    if g.battle.on() {
+        if m == .Battles { return }
+        leave_battle(mut g, mut w)
+    }
     if g.smash.on {
         if m == .Smash { return }
         // Nobody loses what they built: it flies back first.
         if g.smash.shots > 0 { g.after = .Some(m); rewind(mut g, mut w); return }
         g.t.keep_ruins()
+        g.folk.relax(mut g.t)
         g.smash.end(mut w, mut g.t)
         g.t.stocked = !g.life
     }
+    if m != .Build { skip_lesson(mut g) }
     g.menu.open(mut w, m)
     match m {
         .Build => {
             if g.model.at != NOWHERE {
                 close_plan(mut g, mut w)
-                let _ = g.t.load(g.own.clone(), 0.5, 0.004)
-                g.t.forget()
-                g.save_in = 0.6
+                go_home(mut g)
             }
         }
         .Plans => { if g.model.at != NOWHERE { let _ = g.model.follow(mut w, mut g.t) } }
+        .Battles => { if g.model.at != NOWHERE { close_plan(mut g, mut w); go_home(mut g) } }
         .Smash => {
             g.t.let_go()
             g.t.wanted.clear()
@@ -306,6 +584,8 @@ pub fn turn_to(mut g: Game, mut w: bxr.World, m: Mode) {
             // An empty table is no fun to knock over.
             if g.t.b.count < 6 && g.model.at == NOWHERE { let _ = g.t.load(CASTLE, 0.0, 0.0) }
             g.smash.begin(mut w, mut g.t)
+            g.folk.brace(mut g.t)
+            w.sound(g.sounds.drum, g.t.out(math.Vec3.ZERO), 0.6, 1.0)
         }
     }
 }
@@ -320,8 +600,12 @@ priv fn close_plan(mut g: Game, mut w: bxr.World) {
 
 pub fn start_plan(mut g: Game, mut w: bxr.World, i: u32) {
     if g.smash.on || i.to_u64() >= PLANS { return }
-    if g.model.at == NOWHERE { g.own = g.t.text(); w.save("build", g.own) }
+    if g.battle.on() { leave_battle(mut g, mut w) }
+    skip_lesson(mut g)
+    if !g.guest { g.own = g.t.text(); g.guest = true; w.save("build", g.own) }
     g.cheered = false
+    g.clock = 0.0
+    g.helped = false
     g.t.calm = true
     let _ = g.t.load("", 0.3, 0.0)
     g.t.forget()
@@ -369,6 +653,10 @@ priv fn press_button(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mut busy
 /// What the red button does.
 pub fn push_it(mut g: Game, mut w: bxr.World) {
     if g.t.stage == .Rewinding { return }
+    if g.battle.on() {
+        if g.battle.phase == .Build { g.battle.hurry() } else if g.battle.phase == .Won && g.battle.at < GUARD { start_battle(mut g, mut w, g.battle.at + 1) } else { battle_again(mut g, mut w) }
+        return
+    }
     if g.smash.on { if g.smash.shots > 0 { rewind(mut g, mut w) } else { turn_to(mut g, mut w, .Build) } } else { turn_to(mut g, mut w, .Smash) }
 }
 
@@ -407,7 +695,7 @@ fn put(mut g: Game, mut w: bxr.World) {
         g.t.stocked = false
     } else {
         g.t.place(mut w, g.stand, 1.0, g.floor)
-        g.t.stocked = !g.smash.on
+        g.t.stocked = !g.smash.on && (!g.battle.on() || g.battle.phase == .Build)
     }
     g.bench.stand(mut w, g.stand, g.floor, !g.life, !g.on_real)
     w.set_shown(g.base, !g.life)
@@ -421,10 +709,14 @@ fn put(mut g: Game, mut w: bxr.World) {
 /// Puts the panel beside the table, or beside whoever is small.
 priv fn put_panel(mut g: Game, f: bxr.input.Frame) {
     if g.menu.moved { return }
-    if g.life && f.mode != bxr.abi.MODE_FLAT { g.menu.holder.bring(f.head); return }
+    if g.life && f.mode != bxr.abi.MODE_FLAT {
+        // To one side and low, so that what somebody came to see is what they see.
+        g.menu.holder.restore(bxr.ui.Place { aside: 0.66, distance: 0.78, drop: 0.34, size: 1.15 }, f.head)
+        return
+    }
     let flat = f.mode == bxr.abi.MODE_FLAT
-    let at = g.stand.point(v3(-0.63, 0.31, 0.02))
-    let size: f32 = 1.12
+    let at = g.stand.point(v3(-0.575, 0.315, -0.13))
+    let size: f32 = 1.42
     if flat {
         // Where there is room for it on a page: beside the build, or above it on a tall screen.
         let p = f.views[0].proj
@@ -435,7 +727,7 @@ priv fn put_panel(mut g: Game, f: bxr.input.Frame) {
         let x = if tall { 0.0 } else { -half.x * far + WIDE * size * 0.5 + 0.03 }
         // The bar stands still when the pages change, so there has to be room for the tallest.
         let most: f32 = 0.0
-        for i in 0..3u64 { most = std.f32.max(most, g.menu.pages[i].panel.extent().y / g.menu.pages[i].panel.zoom()) }
+        for i in 0..4u64 { most = std.f32.max(most, g.menu.pages[i].panel.extent().y / g.menu.pages[i].panel.zoom()) }
         let y = half.y * far - (most - g.menu.rise) * size - (if tall { 0.055 } else { 0.015 })
         // As seen from where a page begins, not from where somebody has walked to.
         at = f.head.point(v3(x, y, -far))
@@ -453,6 +745,8 @@ priv fn settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.turning && g.veil.dark() >= 1.0 {
         g.turning = false
         g.life = !g.life
+        g.greet = g.life
+        g.folk.let_go()
         g.menu.moved = false
         put(mut g, mut w)
         if g.smash.on { g.smash.pick(mut w, mut g.t, if g.life && g.smash.tool == HAMMER { CANNON } else { g.smash.tool }) }
@@ -497,14 +791,9 @@ priv fn settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             if nearest_table(f) is .Some(i) { g.glide = .Some(on_table(f.plane(i), f.head.pos)); g.on_real = true; g.menu.moved = false }
         }
     }
-    // The left palm's menu gesture, or the right hand's button, brings the table here.
+    // The left palm's menu gesture brings the table here. For controllers see `take_back`.
     let left = g.tracker.hands[0].menu.down && f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND
-    if g.since > 8 && (left || g.tracker.hands[1].menu.down) && !g.life {
-        g.glide = .Some(before(f.head, g.floor))
-        g.on_real = false
-        g.chosen = true
-        g.menu.moved = false
-    }
+    if g.since > 8 && left && !g.life { bring_table(mut g, f) }
     if g.glide is .Some(to) {
         let goal = to.pose()
         let k = bxr.anim.damp_factor(7.0, f.dt)
@@ -534,26 +823,73 @@ priv fn speak(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let bare = f.has_joints(0) || f.has_joints(1)
     let flat = f.mode == bxr.abi.MODE_FLAT
     let full = g.t.b.count >= g.t.style.most
-    let all: [u32; 11] = [
+    let b = std.num.min(g.battle.at, 99)
+    if g.battle.on() { tell_battle(mut g, mut w) }
+    let all: [u32; 14] = [
         index(g.menu.mode).to_u32(), if g.life { 1u32 } else { 0 }, if full { 1u32 } else { 0 }, f.mode, if bare { 1u32 } else { 0 }, g.model.at & 15
         g.model.step, g.smash.shots, g.smash.tool, if g.smash.won { 1u32 } else { 0 }, if g.smash.on { if g.t.stage == .Rewinding { 2u32 } else { 1 } } else { 0 }
+        b, phase_of(g.battle), if g.clock > 0.0 { 1u32 } else { 0 }
     ]
     // Words are only put together when they change.
     if all == g.told { return }
     g.told = all
-    let first = if g.smash.on && g.smash.shots > 0 { "Rewind" } else if g.smash.on { "Back to building" } else { "Bring it down" }
+    let guard = g.battle.at == GUARD
+    let first = if g.battle.on() {
+        match g.battle.phase { .Build => "Ready!", .Won => "Next", _ => "Again" }
+    } else if g.smash.on && g.smash.shots > 0 { "Rewind" } else if g.smash.on { "Back to building" } else { "Bring it down" }
     g.plaque.set(mut w, first)
     g.menu.say(mut w, match g.menu.mode {
         .Build => if g.life { "Walk in. What you built is as large as a house now." } else if full { "The table is full. Pull something off to go on." } else if flat {
             "Drag bricks out of the trays. The wheel or R turns them. A right click takes a whole piece."
-        } else if bare { "Pinch one brick, or make a fist for a whole piece. Let go where it glows." } else { "Trigger: one brick. Grip: a whole piece. The stick turns it. Let go where it glows." }
-        .Plans => if g.model.at == NOWHERE { "Choose something to build. Your own build waits for you." } else if g.model.done() {
+        } else if bare { "Pinch one brick, or make a fist for a whole piece. Turn your wrist to turn it." } else { "Trigger takes one brick, grip a whole piece. Tap the other one to leave a copy. B or Y takes back." }
+        .Plans => if g.model.at == NOWHERE { "Choose something to build. The quicker, the more stars. Your own build waits." } else if g.model.done() {
             "The ${std.text.ascii_lower_str(g.model.name)} is done! Keep it, or press the red button."
         } else { "${g.model.name}, step ${g.model.step + 1} of ${g.model.steps}. Put bricks where they glow." }
+        .Battles => if !g.battle.on() { "Bring the raiders down with few balls, or guard the king. Your own build waits." } else if guard {
+            match g.battle.phase { .Build => "Take bricks and build walls to his left and right. The red button starts the wave.", .Lost => "The king fell. Build thicker, and closer to him.", _ => "Here they come!" }
+        } else {
+            match g.battle.phase {
+                .Won => if g.battle.won == 3 { "Every star there is. The red button goes on to the next." } else { "Down! Fewer balls earn more stars." }
+                .Lost => "Some still stand. The red button puts it all back."
+                _ => how(CANNON, flat, bare)
+            }
+        }
         .Smash => if g.t.stage == .Rewinding { "And back it flies." } else if g.smash.won {
             if g.smash.record { "Down in ${g.smash.shots}! Nobody has done it in fewer." } else { "Down in ${g.smash.shots}. The best is ${g.smash.best[g.smash.tool.to_u64()]}." }
         } else if g.smash.shots > 0 { "${g.smash.shots} so far. Bring down most of it." } else { how(g.smash.tool, flat, bare) }
     })
+}
+
+priv fn phase_of(b: Battle) -> u32 { match b.phase { .Rise => 0u32, .Fight => 1, .Build => 2, .Won => 3, .Lost => 4 } }
+
+/// What the sign says during a battle. It is put together anew only when a number on it changes.
+priv fn tell_battle(mut g: Game, mut w: bxr.World) {
+    let b = g.battle.at
+    let guard = b == GUARD
+    let (all, down) = g.folk.count(.Raider)
+    let secs = std.f32.ceil(std.f32.max(g.battle.clock, 0.0)).to_u32()
+    let now = phase_of(g.battle) * 100_000_000 + b * 10_000_000 + (match g.battle.phase { .Build => g.battle.wave * 1000 + secs, .Fight => (all - down) * 1000 + g.battle.left + g.battle.wave * 100, _ => 0 })
+    if now == g.signed { return }
+    let was = g.signed
+    g.signed = now
+    match g.battle.phase {
+        .Rise => {}
+        .Build => {
+            if secs <= 5 && was / 100_000_000 == 2 { w.sound(bxr.abi.SND_CLICK, g.t.out(SIGN), 0.6, 1.2) }
+            let from = if g.battle.wave == 1 { "from the left" } else if g.battle.wave == 2 { "from the right" } else { "from both sides" }
+            g.sign.say(mut w, "Wave ${g.battle.wave} in $secs", "${wave_balls(g.battle.wave)} balls $from")
+        }
+        .Fight => {
+            if guard { g.sign.say(mut w, "Wave ${g.battle.wave}!", "Hold on, king") } else {
+                let left = all - down
+                g.sign.say(mut w, "${g.battle.left} ${if g.battle.left == 1 { "ball" } else { "balls" }} left", "$left ${if left == 1 { "raider stands" } else { "raiders stand" }}")
+            }
+        }
+        .Won => g.sign.say(mut w, "${starry(g.battle.won)} Down!", if g.battle.won == 3 { "Red button: the next one" } else { "${g.battle.three} ${if g.battle.three == 1 { "ball earns" } else { "balls earn" }} three stars" })
+        .Lost => {
+            if guard { let n = g.battle.wave - 1; g.sign.say(mut w, "The king fell", "He stood through $n. Your best is ${g.battle.held}") } else { let left = all - down; g.sign.say(mut w, "So close!", "$left still ${if left == 1 { "stands" } else { "stand" }}. Red button: again") }
+        }
+    }
 }
 
 priv fn how(tool: u32, flat: bool, bare: bool) -> str {
