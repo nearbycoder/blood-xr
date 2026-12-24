@@ -19,11 +19,15 @@ const ROOM = 12;
 const HINT = 12_000;
 /** Seconds the caption keeps what the agent is doing, until it does something else. */
 const DOING = 25;
+/** Milliseconds between looks at whether an open list of jobs is still true. A press takes less. */
+const REFRESH = 2000;
 
 export class Companion {
   #live; #app; #sent = {}; #log; #heard = ''; #hints = 0; #kind = 0; #mode = 0; #next = 0; #passing = null; #meant = null;
   #target = null; #choices = []; #tries = new Map(); #page = 0;
   #open = false; #placed = 0; #world = ''; #places = new Map(); #asked = 0; #asks = true; #busy = false; #doing = false; #talked = false; #before = null;
+  /** The job whose steps are in the place of the conversation, and what the list of jobs last said. */
+  #job = null; #jobs = ''; #listed = 0;
   panel = null;
 
   constructor(live, app) {
@@ -32,6 +36,7 @@ export class Companion {
     this.#log = new PanelLog(live, () => this.panel);
     this.adopt();
     live.log.addEventListener('change', () => this.#show());
+    live.jobs.addEventListener('change', () => { if (this.#job && !live.jobs.get(this.#job)) this.#back(); this.#show(); });
     live.addEventListener('state', () => {
       const { asks } = live.state.agent;
       if (asks !== this.#asks) {
@@ -44,6 +49,7 @@ export class Companion {
     live.addEventListener('heard', ({ detail }) => { this.#heard = detail.text; this.#show(); });
     live.addEventListener('said', ({ detail }) => {
       this.#heard = '';
+      this.#back();
       this.#show();
       this.#caption(detail.text, live.state.agent.id || live.state.agentListening ? `${this.#name} is on it` : 'Sent', DOING);
     });
@@ -130,6 +136,8 @@ export class Companion {
     if (!mode) return;
     if (panel.placed !== this.#placed) this.#keep();
     this.#log.drawn(now);
+    // A list of what goes on is only true for a moment.
+    if (this.#jobs && now > this.#listed && !this.#pressing) this.#again();
     if (panel.open !== this.#open) {
       this.#open = panel.open;
       this.#show();
@@ -222,11 +230,12 @@ export class Companion {
                 : state.agentListening || state.agent.id ? 'Ready when you are' : `Connected. ${name} isn't waiting for you yet.`;
     const mute = !this.#live.voice?.supported;
     const next = {
-      name, model: state.agent.model ?? '', voice: this.#voiceName(state), status, about, change: state.change || 'Nothing has been changed yet.',
+      name: this.#job ? this.#live.jobs.get(this.#job).title : name, model: state.agent.model ?? '', voice: this.#voiceName(state), status, about, change: state.change || 'Nothing has been changed yet.',
       phase: PHASES[state.phase], speech: !mute, button: mute ? 'No speech here' : state.talking ? 'Listening' : 'Hold to talk',
       undo: state.canUndo, redo: state.canRedo, stop: state.agent.working, switch: state.agents.length > 1,
       ask: state.ask && { title: state.ask.title ?? `${name} asks for permission`, text: state.ask.text },
       wrist: this.#wrist(state, name, about, status),
+      jobs: this.#job ? 'Back' : this.#live.jobs.sign,
       mark: state.agent.id && state.agent.asks === false ? 'Approves everything' : '',
       ready: !state.connected ? 'No connection' : state.stopped ? 'Stopped' : state.phase === 'waiting' ? 'Sent' : 'Ready',
     };
@@ -267,7 +276,8 @@ export class Companion {
       case 'stop': live.stop(); break;
       case 'allow': live.decide(true); break;
       case 'refuse': live.decide(false); break;
-      case 'closed': live.decide(false); this.#log.close(); break;
+      case 'closed': live.decide(false); this.#log.close(); this.#back(); this.#jobs = ''; break;
+      case 'jobs': if (this.#job) { this.#back(); this.#show(); } else this.#background(); break;
       case 'opened': if (live.mute && !live.state.ask) this.#commands(); break;
       case 'commands': this.#page = 0; this.#commands(); break;
       case 'switch': this.#agents(); break;
@@ -276,16 +286,66 @@ export class Companion {
       case 'older': this.#log.older(); break;
       case 'open': this.#log.open(n); break;
       case 'more': this.#log.more(n); break;
-      case 'back': this.#log.close(); break;
+      case 'back': this.#log.close(); this.#jobs = ''; break;
       case 'chose': this.#choices[n]?.(); break;
       default:
     }
   }
 
+  // ── In the background ──
+
+  #again = null;
+
+  /** A list that was made again in the middle of a press would lose it. */
+  get #pressing() {
+    const { input } = this.#app.x;
+    return [0, 1].some((i) => input[abi.IN_HANDS + i * abi.HAND_STRIDE + abi.HAND_BUTTONS] !== 0);
+  }
+
+  /** Puts the conversation back where the steps of a job were. */
+  #back() {
+    this.#job = null;
+    this.#log.show(this.#live.log);
+  }
+
+  /** All that goes on or has ended lately, newest first. */
+  #background(again = false) {
+    const { jobs } = this.#live;
+    this.#told('In the background', 'It goes on while you do other things.', [...jobs.list].reverse().slice(0, ROOM).map((j) => [j.title, () => this.#one(j.id), { about: jobs.about(j) }]), again, () => this.#background(true));
+  }
+
+  #one(id, again = false) {
+    const { jobs } = this.#live, job = jobs.get(id);
+    if (!job) { if (!again) this.#background(); return; }
+    const close = (run) => () => { run(); this.#jobs = ''; this.panel.tell({ list: null }); };
+    this.#told(job.title, [jobs.about(job), job.result].filter(Boolean).join('\n'), [
+      ['See its steps', close(() => { this.#job = id; this.#log.show(jobs.log(id)); this.#show(); })],
+      ...(job.state === 'ready' ? [['Put it in now', close(() => jobs.put(id))]] : []),
+      ...(jobs.going(job) ? [['Stop it', close(() => jobs.stop(id))]] : []),
+      ...(job.undo ? [['Take it back', close(() => jobs.undo(id))]] : []),
+      ['All of them', () => this.#background()],
+    ], again, () => this.#one(id, true));
+  }
+
+  /** A list that is told again as long as it is open and what it says has changed. */
+  #told(title, note, entries, again, next) {
+    const now = JSON.stringify([title, note, entries.map(([text, , more]) => [text, more])]);
+    this.#listed = performance.now() + REFRESH;
+    if (again && now === this.#jobs) return;
+    if (again) {
+      this.#choices = entries.map(([, run]) => run);
+      this.panel.tell({ list: { ...asList(title, note, entries), again: true } });
+    } else this.#list(title, note, entries);
+    // Any other list forgets these.
+    this.#jobs = now;
+    this.#again = next;
+  }
+
   /** Entries are `[words, run]`, or `[words, run, { about, chosen }]` for a second line of small text and a mark. */
   #list(title, note, entries) {
     this.#choices = entries.map(([, run]) => run);
-    this.panel.tell({ list: { title, note, items: entries.map(([text, , more]) => (more ? { text, ...more } : text)) } });
+    this.#jobs = '';
+    this.panel.tell({ list: asList(title, note, entries) });
   }
 
   #agents() {
@@ -487,4 +547,5 @@ function range(p = {}) {
   return [low, p.type === 'integer' ? Math.round(middle) : middle, high];
 }
 
+const asList = (title, note, entries) => ({ title, note, items: entries.map(([text, , more]) => (more ? { text, ...more } : text)) });
 const tail = (text, n) => (text.length > n ? `…${text.slice(-n)}` : text);

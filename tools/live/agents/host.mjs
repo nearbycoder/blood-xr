@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { ENGINES, address } from '../browse/browser.mjs';
 import { HOSTED_INSTRUCTIONS, JOB_INSTRUCTIONS, ToolFault, fromWorld } from '../tools.mjs';
 import { APPS, inspect } from './apps.mjs';
-import { Jobs } from './jobs.mjs';
+import { ASKS, Jobs } from './jobs.mjs';
 import { Journal } from './journal.mjs';
 import { Choices, EFFORTS, NOTHING, effortName, findModel } from './models.mjs';
 import { AgentFault } from './process.mjs';
@@ -49,7 +49,7 @@ export class Host extends EventEmitter {
   #main = null; #waking = null; #single = false; #leaving = null; #left = null; #going = null;
   #jobs; #telling = false;
 
-  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll } = {}) {
+  constructor(bridge, { home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), apps = APPS, model, effort, allowAll, asks = ASKS } = {}) {
     super();
     this.#bridge = bridge;
     this.#home = home;
@@ -63,7 +63,7 @@ export class Host extends EventEmitter {
     this.#ways = hash(HOSTED_INSTRUCTIONS, look.definitions);
     look.close();
     this.#jobs = new Jobs(bridge, home, {
-      get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
+      asks, get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
       session: ({ app, ...rest }) => this.#session({ ...rest, app: this.#apps.find((a) => a.id === app), exe: this.#exes.get(app) }),
       settings: (id) => this.#choices.of(id), refuse: (session) => this.#refuse(session), news: () => { this.#tellNews(); if (this.#queue.length && this.#main?.busy) this.#makeRoom(); },
       explain: (e, id) => this.#explain(e, this.#apps.find((a) => a.id === id)).message,
@@ -79,6 +79,7 @@ export class Host extends EventEmitter {
       for (const { message, until } of this.#requests.values()) peer.ws.send(JSON.stringify({ ...message, seconds: Math.max(0, (until - Date.now()) / 1000) }));
       this.#tellNews();
     });
+    for (const back of ['opened', 'back']) bridge.on(back, () => this.#tellNews());
     // Whoever spoke can't be asked any more, and silence means no. A job can wait for them to come back.
     bridge.on('left', (peer) => { if (this.#main && peer === this.#main.speaker) this.#refuse(this.#main); });
   }
@@ -224,7 +225,7 @@ export class Host extends EventEmitter {
     else if (m.do === 'asking' && typeof m.on === 'boolean') this.asking(m.on);
     else if (m.do === 'new') this.forget().catch(() => {});
     else if (m.do === 'answer') this.answer(m.id, m.allow === true);
-    else if (m.do === 'job' && ['stop', 'undo'].includes(m.what)) this.#jobs.steer({ job: m.job, do: m.what }).catch((e) => peer?.ws.send(JSON.stringify({ type: 'note', text: e.message })));
+    else if (m.do === 'job' && ['stop', 'undo', 'put'].includes(m.what)) this.#jobs.steer({ job: m.job, do: m.what }).catch((e) => peer?.ws.send(JSON.stringify({ type: 'note', text: e.message })));
     else if (!peer) return;
     else {
       // The conversation's own lines, or those of a job.
@@ -514,23 +515,46 @@ export class Host extends EventEmitter {
     if (!job) return this.#speak(session.message, text);
     session.line({ who: 'agent', name: session.app.name, text });
     // It asked for nobody's attention when it was handed over. What moved here is still the answer to something they said.
-    if (job.moved) job.says(text, ['source_write', 'rebuild', 'model_keep'].includes(tool));
+    // And what it shows on the way is there to be seen now.
+    if (job.moved || tool === 'show') job.says(text, ['source_write', 'rebuild', 'model_keep'].includes(tool));
     this.#tellNews();
   }
 
-  /** Tells what has finished in the background, when nobody is speaking and somebody is there to hear it. */
+  /** Tells what has finished in the background, when nobody is speaking and somebody is there, in that world, to hear it. */
   async #tellNews() {
     if (this.#telling || this.#closed) return;
     this.#telling = true;
     try {
       while (!this.#running && !this.#queue.length && this.#bridge.peers.length && !this.#closed) {
-        const [job] = this.#jobs.notices;
-        if (!job) return;
+        let job, peer;
+        for (const one of this.#jobs.notices) {
+          const there = this.#bridge.peers.filter((p) => one.at(p)).sort((a, b) => (b.name === one.device) - (a.name === one.device));
+          for (const p of there) if (await this.#awake(p)) { job = one; peer = p; break; }
+          if (job) break;
+        }
+        // They come back to it: `joined`, `opened` and `back` all lead here.
+        if (!job || this.#running || this.#queue.length) return;
         const text = job.notice;
         this.#jobs.heard(job);
-        await this.#speak({ device: job.device }, text, job.web);
+        await this.#speak({ device: peer.name }, text, job.web);
       }
     } finally { this.#telling = false; }
+  }
+
+  /** A headset that lies on the table and a hidden tab are connected, but nobody hears what is said there. */
+  async #awake(peer) { try { return (await this.#bridge.ask(peer, 'here', {}, 3000))?.here !== false; } catch { return false; } }
+
+  /** Resolves true when somebody is there to be asked, and false when `session` no longer needs to know. */
+  async #somebody(session) {
+    while (session.busy && !session.stopping && !this.#closed) {
+      for (const p of this.#bridge.peers) if (await this.#awake(p)) return true;
+      await new Promise((done) => {
+        const over = () => { clearInterval(timer); for (const e of ['joined', 'opened', 'back']) this.#bridge.off(e, over); done(); };
+        const timer = setInterval(() => { if (!session.busy || session.stopping || this.#closed) over(); }, 500);
+        for (const e of ['joined', 'opened', 'back']) this.#bridge.on(e, over);
+      });
+    }
+    return false;
   }
 
   #page(m) { return this.#bridge.peers.find((p) => p.name === m.device); }
@@ -554,7 +578,7 @@ export class Host extends EventEmitter {
       this.emit('allowed', { name: session.app.name, title: visible(title), text: visible(String(text ?? '')) });
       return true;
     }
-    if (!job && !this.#bridge.peers.includes(session.speaker)) return false;
+    if (job) { if (!(await this.#somebody(session))) return false; } else if (!this.#bridge.peers.includes(session.speaker)) return false;
     const shown = visible(String(text ?? '')), details = visible(besides(more, text));
     if (shown.length + details.length > MAX_REQUEST) {
       this.#bridge.tell({ type: 'note', text: `${session.app.name} wanted to do something too long to show here in full, so it was refused.` });

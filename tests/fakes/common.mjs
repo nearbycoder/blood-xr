@@ -69,6 +69,19 @@ export function alone() {
 /** What it was told while it worked. */
 export const told = [];
 
+/** The same, in two steps that the person sees arrive. */
+async function grow(text, { tools, stopped, use }) {
+  const [, path, from, first, last] = /^grow (\S+) (.+?) => (.+?) => (.+)$/m.exec(text);
+  const write = async (find, replace) => { use('source_write'); const r = await tools.call('source_write', { path, edits: [{ find, replace }] }); note({ wrote: r.content[0].text }); };
+  await write(from, first);
+  note({ shown: (await tools.call('rebuild', { show: true, say: 'The first of it is there.' })).content[0].text });
+  let over = false;
+  stopped.then(() => { over = true; });
+  while (!existsSync(join(folder, 'go'))) { if (over) return null; await new Promise((done) => { setTimeout(done, 40); }); }
+  await write(first, last);
+  return 'All of it is there.';
+}
+
 /** Something that takes long: it changes a file, and is done when the test has put `go` in the folder. */
 async function long(text, { tools, say, stopped, use }) {
   const [, path, from, to] = /^long (\S+) (.+?) => (.+)$/m.exec(text) ?? [];
@@ -108,6 +121,7 @@ const has = (all, word, text = /^The person [^\n]*:\n([^]*?)\n\n/.exec(all)?.[1]
 export async function act(text, { tools, use, allowed, say, stopped, write }) {
   if (/^(This can't go into the project yet|It compiled, but failed)/.test(text)) return mend(text, tools);
   if (has(text, 'long')) return long(/^The person [^\n]*:\n([^]*?)\n\n/.exec(text)?.[1] ?? text, { tools, say, stopped, use });
+  if (has(text, 'grow')) return grow(text, { tools, stopped, use });
   if (has(text, 'hand')) {
     const [, title, task] = /^hand (.+?): (.+)$/m.exec(text);
     use('background_start');
@@ -124,6 +138,10 @@ export async function act(text, { tools, use, allowed, say, stopped, write }) {
   if (has(text, 'crash')) { process.stderr.write('Segmentation fault, sorry\n'); process.exit(3); }
   if (has(text, 'limit')) throw new Error(LIMIT);
   if (has(text, 'wait')) { say('Working on it'); await stopped; return null; }
+  if (has(text, 'undo')) {
+    const r = await tools.call('world_undo', {});
+    return r.isError ? r.content[0].text : 'It is as it was.';
+  }
   if (has(text, 'paint')) {
     use('world_edit');
     const r = await tools.call('world_edit', { operations: [{ op: 'set', entities: ['1:2', '2:3'], color: 'blue' }] });

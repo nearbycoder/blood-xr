@@ -18,7 +18,7 @@ export const SPOTS = {
   ...under(TALK), voice: [-0.037, 0.2039], model: [0.0755, 0.2039], switch: [0.181, 0.2039],
   /** The top edge of the conversation, near its two ends, and beside it the top of the bar and the button under that. */
   top: 0.10995, high: [-0.03, 0.09], low: [-0.03, -0.05], bar: [0.192, 0.105], latest: [0.192, -0.053],
-  undo: [-0.1565, -0.1389], redo: [-0.0215, -0.1389], commands: [0.135, -0.1389], talk: [-0.054, -0.2004], stop: [0.17, -0.2004],
+  undo: [-0.1565, -0.1389], redo: [-0.0215, -0.1389], commands: [0.135, -0.1389], jobs: [0.155, -0.0865], talk: [-0.054, -0.2004], stop: [0.17, -0.2004],
 };
 /** Inside a tool call. */
 export const INSIDE = { ...under(DETAIL), back: [0.1775, 0.1743], high: [-0.03, 0.12], low: [-0.03, -0.12] };

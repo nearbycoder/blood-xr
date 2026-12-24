@@ -52,13 +52,17 @@ export class Session {
     this.#tools = createTools(bridge, {
       ask: (request) => on.ask(this, request), say: (text, tool) => this.#aside(text, tool), use: on.settings && ((settings) => on.settings(settings)), background: on.background?.(this),
       before: () => this.#growing.settle(), at: async () => this.#files(await this.place), here: (peer) => this.job?.here(peer), away: () => this.job !== null,
+      by: () => this.job?.id ?? null,
       wrote: (name, path, text, old) => {
         this.#context.wrote(name, path, text);
         const file = `${folderOf(name, this.job?.copy?.root ?? bridge.root)}/${path}`;
         this.unbuilt.set(file, { before: this.unbuilt.has(file) ? this.unbuilt.get(file).before : old, after: text });
       },
       web: { get read() { return session.web; }, saw: () => this.taint(), goes: (to) => on.goes(this, to), chooser: () => this.#agent?.chooser?.() ?? null },
-      watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => this.#stepped(key, { content, failed, more }); },
+      watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => {
+        if (tool === 'world_edit' && !failed && this.job) this.job.built = true;
+        this.#stepped(key, { content, failed, more });
+      }; },
     });
   }
 

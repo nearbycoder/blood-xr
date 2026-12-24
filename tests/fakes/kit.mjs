@@ -48,7 +48,9 @@ export function fakeBridge({ mode = 'flat', root = repo, browse, screenshot = {}
     async ask(_, method, params) {
       if (method === 'say') { said.push(params.text); bridge.emit('spoken', params.text); return { reply: { ok: true } }; }
       if (method === 'screenshot') return screenshot;
+      if (method === 'here') return { here: bridge.here !== false };
       const op = params?.request?.op;
+      if (params?.request?.name === '@busy') return { reply: { ok: true, result: bridge.round ?? '' } };
       if (op === 'describe') return { reply: { ok: true, entities: 2, named: [{ id: '1:2', name: 'cube' }], meshes: [{ mesh: 'box', size: [0.3, 0.3, 0.3], used_by: 2 }], materials: [{ material: 'red', used_by: 2 }] } };
       if (op === 'tools') return { reply: { ok: true, tools: [{ name: 'spin', description: 'Set how fast the ring turns.' }] } };
       edits.push({ method, params });

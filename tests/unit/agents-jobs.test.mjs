@@ -11,7 +11,7 @@ const WAYS = { claude: 'claude', codex: 'codex', opencode: 'opencode', pi: 'pi' 
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 async function until(what, is) { for (let i = 0; i < 400; i++) { const v = await is(); if (v) return v; await sleep(25); } throw new Error(`It never came to this: ${what}.`); }
 
-async function start(t, id, { fakes, set, allowAll = true, browse } = {}) {
+async function start(t, id, { fakes, set, allowAll = true, browse, asks } = {}) {
   fakes ??= install(t, ['claude', 'codex', 'opencode', 'pi', 'blood']);
   if (set) fakes.set({ [id]: set });
   const root = join(fakes.folder, 'root'), file = (name) => join(root, 'demos/hello', name);
@@ -31,7 +31,7 @@ async function start(t, id, { fakes, set, allowAll = true, browse } = {}) {
       return { ok: true, ms: 1, id: 'x', bytes: 1, devices: [this.fails-- > 0 ? { device: 'Quest 3', ok: false, error: 'It trapped.' } : { device: 'Quest 3', ok: true }] };
     },
   });
-  const host = new Host(bridge, { home: fakes.home, allowAll });
+  const host = new Host(bridge, { home: fakes.home, allowAll, ...(asks && { asks }) });
   fakes.ends.push(() => host.close());
   await host.choose(id);
   const jobs = () => bridge.sent.filter((m) => m.type === 'agent_jobs').at(-1)?.jobs ?? [];
@@ -322,4 +322,214 @@ test('a world whose job changed no code has none of its own afterwards', async (
   await w.job(1, 'done');
   assert.equal(w.bridge.own.of('bbbbbbbbbbbb'), null);
   assert.equal(existsSync(join(w.root, 'worlds/quiet')), false);
+});
+
+test('a round is not broken into: what is ready asks once, and goes in by itself when the round is over', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  const ready = await w.job(1, 'ready');
+  assert.match(ready.doing, /^Ready/);
+  await w.heard('The long one is ready. Shall I put it in now, or after the round?');
+  assert.match(w.code(), /body: plain/);
+  // Nothing of it runs while it waits.
+  await until('its app has ended', () => w.host.jobs.list[0].session === null);
+  await w.bridge.say('hello');
+  assert.match(w.code(), /body: plain/);
+  w.bridge.round = '';
+  await w.job(1, 'done');
+  assert.match(w.code(), /body: real/);
+  await w.heard('Body: that is in now.');
+  assert.equal(w.bridge.said.filter((s) => s.includes('Shall I')).length, 1);
+});
+
+test('what is ready goes in at once when they want it, and takes more to do with it first', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  await w.job(1, 'ready');
+  assert.match(await w.bridge.say('job job1 tell long car.blood glass: clear => glass: dark'), /told/);
+  await until('it has seen to that too', () => w.host.jobs.list[0].copy.changes().length && readFileSync(join(w.host.jobs.list[0].copy.root, 'demos/hello/car.blood'), 'utf8').includes('dark'));
+  await w.job(1, 'ready');
+  assert.match(w.code(), /body: plain/);
+  assert.match(await w.bridge.say('job job1 put'), /goes_in/);
+  await w.job(1, 'done');
+  assert.match(w.code(), /body: real\n[^]*glass: dark/);
+});
+
+test('an answer to every name is not a round', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'There is no tool of that name.';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  await w.job(1, 'done');
+});
+
+test('what is ready is put in after a new start of the server, without another turn', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.go();
+  await w.job(1, 'ready');
+  await w.host.close();
+  const turns = w.prompts().length;
+  const again = await start(t, 'claude', { fakes: w.fakes });
+  await again.job(1, 'done');
+  assert.match(again.code(), /body: real/);
+  assert.equal(w.prompts().length, turns);
+});
+
+test('what a job builds in the world is signed, and undo keeps to whoever it is for', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand Tint: long then tint');
+  await w.bridge.say('paint this blue');
+  await w.bridge.say('undo');
+  const requests = () => w.bridge.edits.filter((e) => e.method === 'command').map((e) => e.params.request);
+  assert.deepEqual(requests().find((r) => r.op === 'undo'), { op: 'undo', by: '' });
+  w.go();
+  const job = await w.job(1, 'done');
+  assert.deepEqual([job.files, job.undo], [0, true]);
+  assert.equal(requests().find((r) => r.do)?.by, 'job1');
+  await w.bridge.say('undo');
+  assert.deepEqual(requests().at(-1), { op: 'undo', by: '' }, 'what has finished has its own way back');
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.deepEqual(requests().at(-1), { op: 'undo', by: 'job1', steps: 64 });
+  await w.job(1, 'undone');
+});
+
+test('news waits for a headset to be put on again, and for them to be back in that world', async (t) => {
+  const w = await start(t, 'claude'), [peer] = w.bridge.peers;
+  await w.bridge.say('hand Body: long car.blood body: plain => body: real');
+  w.bridge.here = false;
+  w.go();
+  await w.job(1, 'done');
+  await sleep(200);
+  assert.equal(w.bridge.said.includes('The long one is ready.'), false);
+  w.bridge.here = true;
+  peer.experience = 'atrium';
+  w.bridge.emit('opened', peer);
+  await sleep(200);
+  assert.equal(w.bridge.said.includes('The long one is ready.'), false);
+  peer.experience = 'hello';
+  w.bridge.emit('back', peer);
+  await w.heard('The long one is ready.');
+});
+
+test('a job that needs a permission waits for somebody to be there to be asked', async (t) => {
+  const w = await start(t, 'claude', { allowAll: false });
+  w.bridge.here = false;
+  await w.bridge.say('hand A command: shell');
+  await w.job(1, 'working');
+  await sleep(900);
+  assert.equal(w.bridge.sent.some((m) => m.type === 'agent_request'), false);
+  const request = w.bridge.until((m) => m.type === 'agent_request');
+  w.bridge.here = true;
+  w.bridge.emit('back', w.bridge.peers[0]);
+  w.host.answer((await request).id, true);
+  await w.heard('It ran.');
+});
+
+test('a job shows what there is so far, goes on, and is taken back whole', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  assert.match(w.code(), /body: better/);
+  assert.equal(w.bridge.builds.at(-1), w.code(), 'the running world has it');
+  assert.equal(w.jobs()[0].state, 'working');
+  // By hand meanwhile, in the same file.
+  writeFileSync(w.file('car.blood'), w.code().replace('doors: 2', 'doors: 4'));
+  w.go();
+  const job = await w.job(1, 'done');
+  assert.deepEqual([job.files, job.undo], [1, true]);
+  await w.heard('All of it is there.');
+  assert.match(w.code(), /body: real[^]*doors: 4/);
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(w.code(), /body: plain[^]*doors: 4/);
+  assert.equal(w.bridge.builds.at(-1), w.code());
+});
+
+test('what a job had shown stays when it is stopped, and can be taken back', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  assert.match(await w.bridge.say('job job1 stop'), /stopped/);
+  const job = await w.job(1, 'stopped');
+  assert.deepEqual([job.files, job.undo], [1, true]);
+  assert.match(w.code(), /body: better/);
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(w.code(), /body: plain/);
+  assert.equal((await w.job(1, 'undone')).undo, false);
+});
+
+test('a step that fails in the running world is taken out by itself, and the one before it stays', async (t) => {
+  const w = await start(t, 'claude');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  w.bridge.fails = 1;
+  w.go();
+  await w.job(1, 'done');
+  const at = w.bridge.builds.map((b) => /body: \w+/.exec(b)[0]);
+  assert.deepEqual(at, ['body: better', 'body: real', 'body: better', 'body: real']);
+});
+
+test('nothing is shown in the middle of a round, and nothing is said of it', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.round = 'the round';
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await until('it has heard why', () => w.fakes.log.some((l) => /in the middle of the round/.test(l.shown ?? '')));
+  assert.match(w.code(), /body: plain/);
+  await sleep(200);
+  assert.equal(w.bridge.said.includes('The first of it is there.'), false);
+  w.bridge.round = '';
+  w.go();
+  await w.job(1, 'done');
+  assert.match(w.code(), /body: real/);
+});
+
+test('a job that shows nothing for long is asked for a first version, and one that has is left alone', async (t) => {
+  const w = await start(t, 'claude', { asks: [1500, 60_000] });
+  await w.bridge.say('hand One: grow car.blood body: plain => body: better => body: real');
+  await w.bridge.say('hand Two: long car.blood doors: 2 => doors: 4');
+  await until('the second is asked', () => w.fakes.log.some((l) => l.heard?.some((h) => /sees nothing of this/.test(h))));
+  assert.equal(w.host.jobs.list[0].journal.page().lines.some((l) => /sees nothing/.test(l.text ?? '')), false);
+  assert.equal(w.fakes.log.filter((l) => JSON.stringify(l).includes('sees nothing of this') && l.got).length, 1, 'only that one');
+  w.go();
+  await w.job(1, 'done');
+  await w.job(2, 'done');
+});
+
+test('a job is asked again when nothing new has been seen for long', async (t) => {
+  const w = await start(t, 'claude', { asks: [1000, 1200] });
+  await w.bridge.say('hand One: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  await until('it is asked', () => w.fakes.log.some((l) => l.got && JSON.stringify(l).includes('nothing new of this')));
+  w.go();
+  await w.job(1, 'done');
+  const asked = () => w.fakes.log.filter((l) => l.got && JSON.stringify(l).includes('nothing new of this')).length, then = asked();
+  await sleep(1500);
+  assert.equal(asked(), then, 'and not when it has ended');
+});
+
+test('the first code of a world of theirs can come in steps, and all of it goes back', { skip: !existsSync(join(repo, 'dist/hello.wasm')) && 'needs dist/hello.wasm' }, async (t) => {
+  const w = await start(t, 'claude');
+  const [peer] = w.bridge.peers;
+  peer.world = { id: 'cccccccccccc', name: 'Racetrack' };
+  const rebuilt = [], { rebuild } = w.bridge;
+  w.bridge.rebuild = function (name) { rebuilt.push(name); return rebuild.call(this, name); };
+  const code = () => readFileSync(join(w.root, 'worlds/racetrack/car.blood'), 'utf8');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  assert.match(code(), /body: better/);
+  assert.deepEqual(rebuilt, ['racetrack'], 'the page they are in goes over to it');
+  peer.experience = 'racetrack';
+  w.bridge.emit('opened', peer);
+  w.go();
+  await w.job(1, 'done');
+  await w.heard('All of it is there.');
+  assert.match(code(), /body: real/);
+  assert.match(w.code(), /body: plain/);
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(code(), /body: plain/);
 });
