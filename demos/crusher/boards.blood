@@ -1,0 +1,239 @@
+/// The boards on the mill, the words before and after a shift, and the bales that show how far somebody got.
+namespace crusher
+
+const HOW_PAGE: str = "Click or tap to hit it. Hold a door\nand pull to rip it off. Then drag\nthe car into the rollers."
+const HOW_PAD: str = "Punch it. Grab a door with the trigger\nand pull it off. Then feed the car\nto the rollers with both arms."
+const HOW_HAND: str = "Punch it. Close your hand on a door\nand pull it off. Then feed the car\nto the rollers with both arms."
+const GOLD_INK: u32 = 0xffc25c
+const INK: u32 = 0xf4f1ea
+const HOT_INK: u32 = 0xff6a4d
+const GOOD_INK: u32 = 0x8fe388
+
+/// Words that fly up from where something was earned.
+struct Pop { text: bxr.ui.Text, at: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0 }
+
+struct Bale { e: bxr.Entity, rest: math.Vec3, age: f32 = 99.0, down: bool = true }
+
+pub struct Boards {
+    clock: bxr.ui.Text
+    points: bxr.ui.Text
+    order: bxr.ui.Text
+    state: bxr.ui.Text
+    chain: bxr.ui.Text
+    head: bxr.ui.Text
+    lines: [bxr.ui.Text; 3]
+    plate: bxr.Entity
+    pops: Vec<Pop>
+    bales: Vec<Bale>
+    next: u64 = 0
+    kind: u32 = 9
+    second: u32 = 9999
+    shown: Outcome = .Open
+    left: u32 = 999
+    chained: u32 = 1
+    job: Order = .Door
+    /// Seconds since the state of the order changed.
+    news: f32 = 9.0
+}
+
+const POPS: u64 = 6
+/// Where the numbers are, on the front of the mill.
+const FRONT: f32 = bxr.workshop.ROLL + 1.06
+
+priv fn board(x: f32, y: f32) -> bxr.input.Pose { bxr.input.Pose { pos: math.Vec3.new(x, y, FRONT), rot: math.Quat.IDENTITY } }
+/// Words in front of everything, turned to a player who looks up a little.
+priv fn words(y: f32) -> bxr.input.Pose { bxr.input.Pose { pos: math.Vec3.new(0.0, y, -5.98), rot: math.Quat.IDENTITY } }
+
+@inline(never)
+priv fn label(mut w: bxr.World, pen: bxr.ui.Pen, s: str, pose: bxr.input.Pose, size: f32, color: u32) -> bxr.ui.Text {
+    bxr.ui.Text.written(mut w, pen, s, pose, bxr.ui.TextStyle { size, align: .Center, color })
+}
+@inline(never)
+priv fn write(mut w: bxr.World, mut t: bxr.ui.Text, s: str) { t.set(mut w, s) }
+@inline(never)
+priv fn number(mut w: bxr.World, mut t: bxr.ui.Text, before: str, n: i64) { t.set_int(mut w, before, n) }
+
+pub fn Boards.new(mut w: bxr.World) -> Boards {
+    // Letters are all there is here, so the pen does without the rest of the kit.
+    let pen = bxr.ui.Pen.new(mut w)
+    let quad = w.mesh(bxr.geo.quad(3.5, 1.34))
+    let dark = w.material(bxr.Material { shade: 0, color: math.Vec3.new(0.004, 0.005, 0.007), opacity: 0.86, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE })
+    let plate = w.spawn(quad, dark, math.Vec3.new(0.0, 2.05, -6.04))
+    // The longest of each, so that nothing is allocated during a shift.
+    let long = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let pops: Vec<Pop> = []
+    for _ in 0..POPS {
+        let text = label(mut w, pen, "+000000 000", bxr.input.Pose.IDENTITY, 0.13, GOLD_INK)
+        text.show(mut w, false)
+        pops.push(Pop { text })
+    }
+    let pack = w.mesh(bxr.workshop.bale())
+    let rust = w.material(bxr.Material { roughness: 0.62, metallic: 0.45 })
+    let bales: Vec<Bale> = []
+    for i in 0..LINE.to_u64() {
+        // In a row on top of the mill, where it can be seen how many are still missing.
+        let rest = math.Vec3.new((i.to_f32() - 4.0) * 0.84, 4.585, bxr.workshop.ROLL + 1.0 + 0.05 * std.f32.sin(i.to_f32() * 2.1))
+        let e = w.spawn(pack, rust, rest)
+        w.set_rot(e, math.Quat.from_rotation_y(std.f32.HALF_PI + 0.09 * std.f32.sin(i.to_f32() * 3.7)))
+        w.set_shown(e, false)
+        bales.push(Bale { e, rest })
+    }
+    Boards {
+        clock: label(mut w, pen, "000", board(-1.826, 3.60), 0.33, GOLD_INK)
+        points: label(mut w, pen, "000000", board(1.826, 3.60), 0.33, GOLD_INK)
+        order: label(mut w, pen, long, board(0.0, 4.10), 0.168, INK)
+        state: label(mut w, pen, long, board(0.0, 3.50), 0.13, GOLD_INK)
+        chain: label(mut w, pen, "chain x0", board(1.826, 3.24), 0.15, HOT_INK)
+        head: label(mut w, pen, long, words(2.49), 0.23, INK)
+        lines: [
+            label(mut w, pen, HOW_PAD, words(2.13), 0.125, GOLD_INK)
+            label(mut w, pen, long, words(1.88), 0.125, GOLD_INK)
+            label(mut w, pen, long, words(1.63), 0.125, GOLD_INK)
+        ]
+        plate, pops, bales
+    }
+}
+
+/// A free pop, showing at a place. The caller writes it.
+priv fn Boards.pop(mut b: Boards, mut w: bxr.World, at: math.Vec3, color: u32) -> u64 {
+    let i = b.next
+    b.next = (i + 1) % POPS
+    b.pops[i].text.set_color(mut w, color)
+    b.pops[i].text.show(mut w, true)
+    b.pops[i].at = at
+    b.pops[i].age = 0.0
+    i
+}
+
+priv fn Boards.how(mut b: Boards, mut w: bxr.World, best: u32) {
+    write(mut w, mut b.head, "Break it up")
+    write(mut w, mut b.lines[0], match b.kind { 0 => HOW_PAGE, 1 => HOW_PAD, _ => HOW_HAND })
+    write(mut w, mut b.lines[1], "")
+    if best > 0 { number(mut w, mut b.lines[2], "Your best is ", best.to_i64()) } else { write(mut w, mut b.lines[2], "") }
+}
+
+/// After the machine has moved. `got` is what this frame earned.
+pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: bxr.workshop.Game, snd: Sounds, t: bxr.input.Tracker, f: bxr.input.Frame) {
+    let kind: u32 = if f.mode == bxr.abi.MODE_FLAT { 0 } else if t.hands[0].source == .Hand || t.hands[1].source == .Hand { 2 } else { 1 }
+    if kind != b.kind {
+        b.kind = kind
+        if s.stage == .Waiting { b.how(mut w, s.best) }
+    }
+    if got.began {
+        w.sound_near(snd.horn, 0.7, 1.0)
+        for i in 0..b.bales.len() { w.set_shown(b.bales[i].e, false); b.bales[i].age = 99.0; b.bales[i].down = true }
+    }
+    if got.points > 0 {
+        let high = if got.car { math.Vec3.new(0.0, 2.3, bxr.workshop.ROLL + 2.4) } else { s.seen.at.add(math.Vec3.new(0.0, 0.40, 0.35)) }
+        let i = b.pop(mut w, high, if got.order { GOOD_INK } else if s.chain > 2 { HOT_INK } else { GOLD_INK })
+        number(mut w, mut b.pops[i].text, "+", got.points.to_i64())
+        // A chain climbs a scale.
+        let step = 1.0 + 0.125 * (s.chain - 1).to_f32()
+        if got.order || got.car { w.sound_near(snd.done, 0.75, if got.car { 0.84 } else { 1.0 }) }
+        else if got.part { w.sound_near(snd.point, 0.8, step) }
+    }
+    if got.time > 0.0 {
+        let i = b.pop(mut w, math.Vec3.new(-1.0, 2.75, bxr.workshop.ROLL + 2.4), INK)
+        number(mut w, mut b.pops[i].text, "+", got.time.to_i64())
+    }
+    if got.missed { w.sound_near(snd.miss, 0.6, 1.0) }
+    if got.ended {
+        w.sound_near(snd.horn, 0.9, if s.cleared { 1.26 } else { 0.8 })
+        for i in 0..2u32 { w.haptic(i, 0.5, 160.0) }
+        write(mut w, mut b.head, if s.cleared { "Line cleared!" } else { title(rank(s.points)) })
+        number(mut w, mut b.lines[0], if s.record { "Your best shift yet: " } else { "Points: " }, s.points.to_i64())
+        let short = short_of_next(s.points)
+        if !s.record { number(mut w, mut b.lines[1], "Your best is ", s.best.to_i64()) }
+        else { number(mut w, mut b.lines[1], "Wrecks eaten: ", s.cars.to_i64()) }
+        if short > 0 { number(mut w, mut b.lines[2], NEXT[rank(s.points)], short.to_i64()) } else { write(mut w, mut b.lines[2], "There is no higher rank.") }
+    }
+    // The words cover the rollers, so they go as soon as somebody has begun.
+    let shown = s.stage != .On
+    b.head.show(mut w, shown)
+    for i in 0..3u64 { b.lines[i].show(mut w, shown) }
+    w.set_shown(b.plate, shown)
+    b.count(mut w, s, snd)
+    b.foreman(mut w, s, bay, f.dt)
+    b.stack(mut w, s, got, bay, snd, f.dt)
+    for p in mut b.pops {
+        if p.age > 1.3 { continue }
+        p.age += f.dt
+        let rest = std.f32.max(1.0 - p.age / 1.3, 0.0)
+        let at = p.at.add(math.Vec3.new(0.0, 0.75 * (1.0 - rest * rest), 0.0))
+        // As big to the eye wherever it was earned, and it arrives with a jump.
+        let far = at.distance(f.head.pos)
+        let jump = 1.0 + 0.5 * std.f32.exp(-p.age * 14.0)
+        p.text.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, std.f32.max(far * 0.24, 0.4) * jump)
+        p.text.show(mut w, p.age <= 1.3)
+    }
+}
+
+const NEXT: [str; 7] = [
+    "Short of Greaser by ", "Short of Rigger by ", "Short of Breaker by ", "Short of Crusher by "
+    "Short of Foreman by ", "Short of Iron Eater by ", ""
+]
+
+/// Seconds, points and chain.
+priv fn Boards.count(mut b: Boards, mut w: bxr.World, s: Shift, snd: Sounds) {
+    let second = std.f32.ceil(if s.stage == .Over { 0.0 } else { s.clock }).to_u32()
+    if second != b.second {
+        let late = s.stage == .On && second <= 10
+        b.clock.set_color(mut w, if late { HOT_INK } else { GOLD_INK })
+        if late && second > 0 && second < b.second { w.sound_near(snd.tick, 0.7, if second <= 3 { 1.5 } else { 1.0 }) }
+        b.second = second
+    }
+    number(mut w, mut b.clock, "", second.to_i64())
+    number(mut w, mut b.points, "", s.points.to_i64())
+    b.chain.show(mut w, s.stage == .On && s.chain > 1)
+    if s.chain != b.chained { b.chained = s.chain; number(mut w, mut b.chain, "chain x", s.chain.to_i64()) }
+}
+
+/// The order, how it stands, and what is wrong with the mill when something is.
+priv fn Boards.foreman(mut b: Boards, mut w: bxr.World, s: Shift, bay: bxr.workshop.Game, dt: f32) {
+    b.news += dt
+    if s.state != b.shown { b.shown = s.state; b.news = 0.0; b.left = 999 }
+    if s.job.order != b.job { b.job = s.job.order; b.left = 999 }
+    // What the board says is one number, so that it is only written when it changes.
+    let stuck = bay.jammed()
+    let what: u32 = if bay.stalled() > 0.0 { 800 + std.f32.ceil(bay.stalled()).to_u32() } else if stuck > 0 { 700 + stuck }
+        else { (match s.state { .Open => 100u32, .Done => 200, .Missed => 300 }) + s.left() }
+    if what == b.left { return }
+    b.left = what
+    if what > 800 {
+        write(mut w, mut b.order, "Gas in the mill!")
+        b.order.set_color(mut w, HOT_INK)
+        number(mut w, mut b.state, "Runs again in ", (what - 800).to_i64())
+        return
+    }
+    if what > 700 {
+        write(mut w, mut b.order, "Jammed!\nHit it")
+        b.order.set_color(mut w, HOT_INK)
+        number(mut w, mut b.state, "Blows needed: ", stuck.to_i64())
+        return
+    }
+    write(mut w, mut b.order, s.job.order.words())
+    b.order.set_color(mut w, match s.state { .Open => INK, .Done => GOOD_INK, .Missed => 0x8d8a84 })
+    if s.state == .Done { write(mut w, mut b.state, "Done") }
+    else if s.state == .Missed { write(mut w, mut b.state, "Missed") }
+    else if s.job.order.need() > 1 { number(mut w, mut b.state, "Still to go: ", s.left().to_i64()) }
+    else { number(mut w, mut b.state, "Order: +", AN_ORDER.to_i64()) }
+}
+
+/// Every car that went in comes back as a bale.
+priv fn Boards.stack(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, bay: bxr.workshop.Game, snd: Sounds, dt: f32) {
+    if got.car && s.cars > 0 {
+        let i = std.num.min(s.cars.to_u64(), b.bales.len()) - 1
+        let c = bay.paint()
+        w.set_color(b.bales[i].e, bxr.rgba(0.05 + c.x * 0.8, 0.05 + c.y * 0.8, 0.05 + c.z * 0.8, 1.0))
+        b.bales[i].age = -0.55
+        b.bales[i].down = false
+    }
+    for one in mut b.bales {
+        if one.down { continue }
+        one.age += dt
+        let high = std.f32.max(1.25 - 9.0 * std.f32.max(one.age, 0.0) * one.age, 0.0)
+        w.set_shown(one.e, one.age > 0.0)
+        w.set_pos(one.e, one.rest.add(math.Vec3.new(0.0, high, 0.0)))
+        if high <= 0.0 { one.down = true; w.sound(snd.bale, one.rest, 1.0, 1.0) }
+    }
+}

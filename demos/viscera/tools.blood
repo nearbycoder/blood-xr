@@ -3,8 +3,8 @@ namespace viscera
 
 pub const TOOLS: str = r#"[{
     "name": "round",
-    "description": "Start a round, pause it, go on, end it, or ask how it is going. A round is classic (three misses and it is over), timed (90 seconds) or calm (no end).",
-    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "pause", "resume", "end", "score"]}, "mode": {"type": "string", "enum": ["classic", "timed", "calm"]}}, "required": ["action"]}
+    "description": "Start a round, pause it, go on, end it, or ask how it is going. A round is classic (three misses and it is over), timed (90 seconds), orders (cut only what is called) or calm (no end).",
+    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "pause", "resume", "end", "score"]}, "mode": {"type": "string", "enum": ["classic", "timed", "calm", "orders"]}}, "required": ["action"]}
 }, {
     "name": "blood",
     "description": "Set how much blood there is: light, full or flood. It is remembered.",
@@ -12,7 +12,15 @@ pub const TOOLS: str = r#"[{
 }, {
     "name": "throw",
     "description": "Throw something up in front of the player now, during a round or in the menus.",
-    "params": {"type": "object", "properties": {"what": {"type": "string", "enum": ["heart", "brain", "lungs", "liver", "kidney", "stomach", "eyeball", "gut", "bone", "gallstone", "blood bag", "acid vial", "spiked mine", "beating heart", "arm", "leg"]}, "count": {"type": "number", "description": "How many, 1 to 6."}}, "required": ["what"]}
+    "params": {"type": "object", "properties": {"what": {"type": "string", "enum": ["heart", "brain", "lungs", "liver", "kidney", "stomach", "eyeball", "gut", "bone", "gallstone", "blood bag", "acid vial", "spiked mine", "beating heart", "arm", "leg", "giant"]}, "count": {"type": "number", "description": "How many, 1 to 6."}}, "required": ["what"]}
+}, {
+    "name": "blades",
+    "description": "Put another pair of blades in the player's hands. It is remembered.",
+    "params": {"type": "object", "properties": {"which": {"type": "string", "enum": ["long knives", "cleavers", "bone saws", "reapers"]}}, "required": ["which"]}
+}, {
+    "name": "show",
+    "description": "The blades play by themselves for some seconds of a round, to show how it is done. That round then counts for no best score.",
+    "params": {"type": "object", "properties": {"seconds": {"type": "number", "description": "1 to 90, usually 10."}}}
 }, {
     "name": "fountain",
     "description": "Send up the well, as a big combo does.",
@@ -30,6 +38,18 @@ pub const TOOLS: str = r#"[{
 /// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
 pub fn keep(g: Game) -> str { g.pack() }
 
+/// One order as `tools/site.mjs` gives it: a verb, a space and its arguments.
+pub fn do_order(mut g: Game, mut w: bxr.World, order: str) {
+    let b: [u8] = order
+    for i in 0..b.len() {
+        if b[i] != ' ' { continue }
+        let name = std.text.from_utf8_slice(b[0..i]) catch { std.Malformed { .. } => return }
+        let args = std.text.from_utf8_slice(b[i + 1..b.len()]) catch { std.Malformed { .. } => return }
+        let _ = tool(mut g, mut w, name, args)
+        return
+    }
+}
+
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     match name {
         "round" => {
@@ -39,6 +59,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
                     let mode: Mode = match bxr.live.text_arg(args, "mode") ?? "classic" {
                         "timed" => .Timed
                         "calm" => .Calm
+                        "orders" => .Orders
                         _ => .Classic
                     }
                     g.wish = .Some(mode)
@@ -72,6 +93,14 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         }
         "throw" => {
             let what = bxr.live.text_arg(args, "what") ?? ""
+            if what == "giant" {
+                if g.stage == .Playing {
+                    g.round.summon()
+                    return "Up it comes."
+                }
+                launch(mut g, mut w, Throw { kind: HEART, high: 0.9, big: true }, true)
+                return "Up it comes."
+            }
             let .Some(kind) = kind_named(what) else { return "There is no \"$what\" to throw." }
             let n = std.f32.clamp(bxr.live.number_arg(args, "count") ?? 1.0, 1.0, 6.0).to_u64()
             for i in 0..n {
@@ -80,12 +109,27 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
             }
             "Thrown: $n of $what."
         }
+        "blades" => {
+            let which = bxr.live.text_arg(args, "which") ?? ""
+            let i: u32 = match which { "long knives" => 0, "cleavers" => 1, "bone saws" => 2, "reapers" => 3, _ => return "\"which\" is \"long knives\", \"cleavers\", \"bone saws\" or \"reapers\"." }
+            if g.total < steel_needs(i) { return "Those are theirs after ${steel_needs(i) - g.total} more cuts." }
+            g.set.steel = i
+            keep_settings(mut g, mut w)
+            "The hands hold $which now."
+        }
+        "show" => {
+            if g.stage != .Playing { return "Start a round first." }
+            g.shows = std.f32.clamp(bxr.live.number_arg(args, "seconds") ?? 10.0, 1.0, 90.0)
+            g.shown = true
+            "Watch."
+        }
         "fountain" => {
             g.gore.fountain(1.8)
             "Up it goes."
         }
         "wash" => {
             g.gore.wash()
+            g.crowd.wash()
             "Clean."
         }
         "setting" => {
@@ -110,10 +154,10 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 
 priv fn Game.describe(g: Game) -> str {
     let r = g.round
-    let best = "Best scores: classic ${g.best[0]}, timed ${g.best[1]}, calm ${g.best[2]}."
+    let best = "Best scores: classic ${g.best[0]}, timed ${g.best[1]}, calm ${g.best[2]}, to order ${g.best[3]}."
     if g.stage == .Menu { return "Nobody is playing. $best" }
     let how = match r.mode {
-        .Classic => "${LIVES - std.num.min(r.lost, LIVES)} lives left"
+        .Classic | .Orders => "${LIVES - std.num.min(r.lost, LIVES)} lives left"
         .Timed => "${r.left.to_u32()} seconds left"
         .Calm => "no end"
     }
@@ -129,7 +173,7 @@ priv fn Game.pack(g: Game) -> str {
     let stage: u32 = match g.stage { .Menu => 0, .Playing => 1, .Over => 2 }
     let p = g.home.pos
     let who = "\"mode\":${g.mode},\"blend\":${g.blend},\"eye\":${g.eye},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"turn\":${bxr.input.heading(g.home)}"
-    let what = "\"stage\":$stage,\"game\":${r.mode.index()},\"paused\":${bit(g.paused)},\"score\":${r.score},\"lost\":${r.lost},\"left\":${r.left},\"time\":${r.time},\"cut\":${r.cut},\"missed\":${r.missed},\"critical\":${r.critical},\"longest\":${r.longest}"
+    let what = "\"stage\":$stage,\"game\":${r.mode.index()},\"paused\":${bit(g.paused)},\"score\":${r.score},\"lost\":${r.lost},\"left\":${r.left},\"time\":${r.time},\"cut\":${r.cut},\"missed\":${r.missed},\"critical\":${r.critical},\"longest\":${r.longest},\"act\":${r.act},\"want\":${r.want},\"streak\":${r.streak},\"litres\":${r.litres}"
     "{$who,$what,\"level\":${g.gore.level}}"
 }
 
@@ -146,7 +190,7 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
     dress(mut g, mut w)
     let stage = whole(args, "stage")
     if stage == 1 {
-        let r = Round.new(MODES[std.num.min(whole(args, "game").to_u64(), 2)], g.rounds + 1)
+        let r = Round.new(MODES[std.num.min(whole(args, "game").to_u64(), 3)], g.rounds + 1)
         r.score = whole(args, "score")
         r.lost = std.num.min(whole(args, "lost"), LIVES - 1)
         r.left = number(args, "left")
@@ -155,7 +199,12 @@ priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
         r.missed = whole(args, "missed")
         r.critical = whole(args, "critical")
         r.longest = whole(args, "longest")
-        r.waves = 3
+        r.act = std.num.max(whole(args, "act"), 1)
+        r.streak = whole(args, "streak")
+        r.litres = number(args, "litres")
+        if plain(whole(args, "want")) { r.want = whole(args, "want") }
+        r.together = steel_of(g.set.steel).together
+        r.waves = 7
         g.round = r
         g.stage = .Playing
         settle_place(mut g, mut w)
