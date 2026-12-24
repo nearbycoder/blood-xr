@@ -49,6 +49,7 @@ In a headset the menu lists, opens, begins and saves. For the rest there, ask an
 - **In the file:** everything under [What a world is](#what-a-world-is) but the id and dates. That includes the picture and what the world saved for itself, such as scores. Earlier versions stay behind.
 - **The world it begins from isn't in it,** nor [code of its own](#code-of-its-own). If the other site doesn't have that one, it says so and takes nothing in.
 - **A file from somebody else is only data.** It is checked like everything else here, nothing in it is run, and you aren't taken to it until you press its picture. It can't change your settings or your other worlds.
+- **On your own server, things in it get plain names,** such as `lamp 2`, unless their names are made of plain words already. That holds for a file you saved yourself too. Your agent isn't told what its texts say; you see them as they are. [Why](AGENTS-IN-WORLD.md#pages-from-the-web)
 
 ## Where they are kept
 
@@ -143,7 +144,7 @@ Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
 | `saves` | What the world's own code saved with `World.save`. In a world of your own that belongs to that world |
 | `stand` | Where you begin and which way you face, or null |
 | `picture` | A small WebP |
-| `web` | Which of `name` and `about` an agent wrote that had read web pages, `["name"]`; most worlds have none. You see the text, and other agents are told that they can't. [Why](AGENTS-IN-WORLD.md#pages-from-the-web) |
+| `web` | Which of `name` and `about` came out of a file, or from an agent that had read web pages, `["name"]`; most worlds have none. You see the text, and other agents are told that they can't. [Why](AGENTS-IN-WORLD.md#pages-from-the-web) |
 
 `changes` is a state, not a list of steps, so opening a world doesn't depend on the order or timing of what was done in it.
 

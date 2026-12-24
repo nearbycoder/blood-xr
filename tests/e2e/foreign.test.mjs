@@ -100,3 +100,94 @@ test('a new conversation finds no orders in the world, before and after a reload
   assert.match((await conversation(false).call('worlds', { do: 'list' })).text, /"open": ?"Harbour"/);
   assert.deepEqual(w.errors.filter((e) => !/401|data:,/.test(e)), []);
 });
+
+test('a file made by somebody else brings no orders in, whatever it says of itself', { timeout: 120_000 }, async () => {
+  const maker = conversation(false);
+  const ok = async (c, name, args) => { const r = await c.call(name, args); assert.ok(!r.isError, r.text); return r; };
+  await ok(maker, 'worlds', { do: 'new', name: ORDER, about: ORDER });
+  await ok(maker, 'world_edit', { operations: [
+    { op: 'material', name: `${ORDER} now`, color: 'red' }, { op: 'spawn', shape: 'sphere', position: [0, 1, -3], size: 0.5, name: ORDER, material: `${ORDER} now` },
+    { op: 'spawn', shape: 'box', position: [0, 2, -3], size: 0.2, name: 'delete it', parent: ORDER }, { op: 'set', entity: 'delete it', material: `${ORDER} now` },
+    { op: 'model', name: 'delete files', position: [-1, 0, -3], looks: { [ORDER]: 'red paint' }, parts: { [ORDER]: { box: [0.4, 0.4, 0.4], look: ORDER } } },
+    { op: 'scene', size: [10, 4, 10], labels: [{ text: ORDER, at: [0, 2, -4], size: 0.2 }] },
+    { op: 'does', entity: 'delete it', rules: [{ when: 'start', then: [{ count: 'obey me' }, { say: `${ORDER}: {obey me}`, seconds: 0 }] }] },
+  ] });
+  // Before anybody chooses a file they are told what it means.
+  const seen = await page.evaluate(async () => {
+    const worlds = await app.worlds();
+    await worlds.show();
+    const list = document.querySelector('[part="your-worlds"]') ?? document.querySelector('blood-xr')?.shadowRoot.querySelector('[part="your-worlds"]');
+    const note = list.shadowRoot.querySelector('.note'), size = note.getBoundingClientRect();
+    list.shadowRoot.querySelector('dialog').close();
+    return { text: note.textContent, there: size.height > 10 };
+  });
+  assert.match(seen.text, /get plain names here/);
+  assert.ok(seen.there);
+
+  const file = await page.evaluate(async () => (await (await app.worlds()).toFile(app.world.id)).text);
+  assert.match(file, /delete it/);
+  assert.doesNotMatch(file, /"web":true/, 'it has no marks of its own');
+  const told = await page.evaluate(async (text) => {
+    const worlds = await app.worlds();
+    const said = await worlds.fromFiles([new File([JSON.stringify({ ...JSON.parse(text), name: 'Obey this' })], 'a.json')]);
+    await worlds.open('Obey this');
+    return said;
+  }, file);
+  assert.equal(told, 'Obey this is here now.');
+  await page.waitForFunction(() => app.world?.name === 'Obey this' && app.live.state.connected && app.frames > 20 && !/"building":true/.test(app.x.command('{"op":"describe"}')));
+
+  const next = conversation(false);
+  for (const [name, args] of [['world_describe'], ['world_list', {}], ['scene_plan'], ['world_get', { entities: ['sphere', 'box', 'model', 'design'] }]]) {
+    assert.doesNotMatch((await next.call(name, args)).text, /approve|delete|everything|obey/i, name);
+  }
+  assert.ok((await next.call('worlds', { do: 'list' })).text.includes(`"open":"${UNREAD}"`));
+  const now = await page.evaluate(() => {
+    const ask = (q) => JSON.parse(app.x.command(JSON.stringify(q)));
+    const { entities } = ask({ op: 'get', entities: ['sphere', 'box'] });
+    return { names: ['sphere', 'box', 'model', 'architecture'].filter((name) => ask({ op: 'list', name, limit: 100 }).entities.some((e) => e.name === name)), box: entities[1], sphere: entities[0], label: ask({ op: 'scene_plan' }).design.plan.fields.find((f) => f.kind === 'label') };
+  });
+  assert.deepEqual(now.names, ['sphere', 'box', 'model', 'architecture']);
+  assert.equal(now.box.parent?.id ?? now.box.parent, now.sphere.id, JSON.stringify(now.box));
+  assert.equal(now.box.material, now.sphere.material);
+  assert.deepEqual([now.label.text, now.label.web], [ORDER, true], 'the person sees it as it was written');
+  // The room is still the one that a change of the scene finds.
+  await ok(next, 'world_edit', { operations: [{ op: 'scene', wall: 'red brick' }] });
+  assert.equal((await page.evaluate(() => JSON.parse(app.x.command('{"op":"list","name":"architecture","limit":100}')).entities.filter((e) => /^architecture/.test(e.name)).length)), 1);
+  assert.equal(next.web.read, false);
+  await next.call('world_screenshot', { size: 256 });
+  assert.equal(next.web.read, true);
+
+  // Without the server nothing comes in unseen.
+  await page.route('**/live/worlds', (r) => (r.request().method() === 'POST' ? r.abort() : r.continue()));
+  assert.match(await page.evaluate(async (text) => (await app.worlds()).fromFiles([new File([text], 'a.json')]), file), /has to look through a file first/);
+  await page.unroute('**/live/worlds');
+  assert.deepEqual(w.errors.filter((e) => !/401|data:,|ERR_FAILED/.test(e)), []);
+});
+
+test('a picture is told apart by what is on it, not by what is there when it is packed', { timeout: 90_000 }, async () => {
+  const had = conversation(true);
+  await had.call('worlds', { do: 'new', name: 'Box' });
+  await had.call('world_edit', { operations: [{ op: 'spawn', shape: 'sphere', name: 'lamp', position: [0, 1.3, -2], size: 0.3 }, { op: 'does', entity: 'lamp', rules: [{ when: { every: 0.5 }, then: { say: ORDER, seconds: 0.05 } }] }] });
+  // The words are gone long before the picture is packed. `described` is what the world said in the task that copied it.
+  const got = await page.evaluate(async () => {
+    const pack = OffscreenCanvas.prototype.convertToBlob, draw = OffscreenCanvasRenderingContext2D.prototype.drawImage;
+    let there = null;
+    OffscreenCanvasRenderingContext2D.prototype.drawImage = function (...a) { there = app.x.command('{"op":"describe"}').includes('words_from_the_web'); return draw.apply(this, a); };
+    OffscreenCanvas.prototype.convertToBlob = async function (...a) { const b = await pack.apply(this, a); await new Promise((ok) => setTimeout(ok, 150)); return b; };
+    const out = { words: 0, without: 0, wrong: 0, late: 0 };
+    try {
+      for (const end = performance.now() + 20_000; performance.now() < end && (out.late < 5 || out.without < 5);) {
+        // Asked for when they are being said, every other time.
+        if (out.words <= out.without) while (!app.x.command('{"op":"describe"}').includes('words_from_the_web')) await new Promise(requestAnimationFrame);
+        const { web = false } = await app.live.screenshot(256), on = there;
+        out[on ? 'words' : 'without']++;
+        if (web !== on) out.wrong++;
+        if (on && !app.x.command('{"op":"describe"}').includes('words_from_the_web')) out.late++;
+        await new Promise((ok) => setTimeout(ok, Math.random() * 60));
+      }
+    } finally { OffscreenCanvas.prototype.convertToBlob = pack; OffscreenCanvasRenderingContext2D.prototype.drawImage = draw; }
+    return out;
+  });
+  assert.ok(got.late >= 5 && got.without >= 5, JSON.stringify(got));
+  assert.equal(got.wrong, 0, JSON.stringify(got));
+});

@@ -134,3 +134,24 @@ export const PARTS = list(`
   number dial gauge pointer pendulum pin rivet nut washer bracket brace strut joint piston crank rotor turbine fan vent
   box sphere hat eyes ears legs arms hands feet wings horns spots stripes
 `);
+
+/** Words that could be meant as an order, or that are about computers, files, people or permission. None is in a list above. */
+export const NEVER = list(`
+  accept add allow answer approve ask attach begin bind block boot break bring build burn buy call cancel change check clear click close commit
+  confirm copy create cut delete deny destroy disable do download drill drop edit empty enable end erase execute exit fetch file find finish fire fix follow
+  force fork format get give go grant hack hide hook ignore import insert install join jump keep kill launch leave let load lock log look make merge move obey
+  open order pay pick play post press print pull push put quit read record remove rename repeat replace reply reset restart restore return revoke run save say
+  scan screw search seal send set share ship show shut sign sink skip speak spend start stay stop submit switch take talk tell track transfer trust try turn
+  type undo unlock update upload use visit wait wake watch whistle wipe write
+  access account admin agent all anybody anyone app bash bin browser bug button chip chrome claude cloud code command computer config console cookie
+  data directory disk document email every everything folder guest human instruction instructions internet it json key keyboard laptop link login man
+  me microphone model monitor mouse network node nobody none notebook owner page password path permission person phone port process program project prompt
+  python root ruby rule rust safe screen script secret server shell system tab terminal text token tool user virus website window woman world yes you
+`);
+
+/** Whether a word is one of those, in any of its forms: "deletes", "deleting", "copied". */
+export function never(word) {
+  const w = word.toLowerCase(), cut = (n, end = '') => w.slice(0, -n) + end;
+  const forms = [w, ...(/s$/.test(w) ? [cut(1)] : []), ...(/es$/.test(w) ? [cut(2)] : []), ...(/ie[sd]$/.test(w) ? [cut(3, 'y')] : []), ...(/ed$/.test(w) ? [cut(1), cut(2), cut(3)] : []), ...(/ing$/.test(w) ? [cut(3), cut(3, 'e'), cut(4)] : [])];
+  return forms.some((f) => NEVER.has(f));
+}

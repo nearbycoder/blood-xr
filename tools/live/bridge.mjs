@@ -222,7 +222,7 @@ export class Bridge extends EventEmitter {
     const back = /^\/live\/worlds\/([a-z0-9]{12})\/code$/.exec(path)?.[1];
     if (back) return this.#back(back, req, res);
     if (path === '/live/worlds' || path.startsWith('/live/worlds/')) {
-      const [status, text] = await worldsAnswer(this.worlds, req, path, this.#origin(req));
+      const [status, text] = await worldsAnswer(this.worlds, req, path, this.#origin(req), this.root);
       return void res.writeHead(status, { 'content-type': TYPES['.json'], ...(status === 413 && { connection: 'close' }) }).end(text);
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();

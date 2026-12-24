@@ -10,7 +10,7 @@ import { SPEEDS, VOICES, voiceCalled } from './voices.mjs';
 import { EFFORTS } from './agents/models.mjs';
 import { folderOf } from '../build.mjs';
 import { FileFault, demos, experiences, listFiles, readSource, writeSource } from './files.mjs';
-import { Careful, UNREAD, hidden, resaid, rulesOf, shown, unsaid } from './foreign.mjs';
+import { Careful, UNREAD, hidden, nameIn, resaid, rulesOf, shown, unsaid } from './foreign.mjs';
 import { OwnFault } from './own.mjs';
 
 const WHERE = 'You are working with a person inside a 3D or VR world that is running right now. You can read it, change it and rewrite its code while they stand in it.';
@@ -181,7 +181,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
   const folder = (name, { root } = live) => join(root, folderOf(name, root));
   const called = (name, path, { root } = live) => `${folderOf(name, root)}/${path}`;
   /** What the person is asked about, before anything is made. */
-  const where = (args, files, path) => { const page = own(args, files); return page && !bridge.own.of(page.world.id) ? `${path}, in the code of ${page.world.name}` : called(running(args, files), path, files); };
+  const where = (args, files, path) => { const page = own(args, files); return page && !bridge.own.of(page.world.id) ? `${path}, in the code of ${nameIn(page.world) || 'this world'}` : called(running(args, files), path, files); };
 
   /** Runs `method` on the chosen devices; one answer alone, several by name. */
   async function each(device, method, params, timeout) {
@@ -216,13 +216,18 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
   };
 
   /** The rules in a `world_edit` of somebody who hasn't read the web, with what it wasn't told put back in. */
-  const unmarked = (a) => Promise.all(a.operations.map(async (o) => {
-    if (o.op !== 'does' || !/"(?:web|say)":/.test(JSON.stringify(o.rules ?? null))) return o;
-    const known = JSON.stringify(o.rules).includes(UNREAD) ? await rulesOf(o, asks(a.device)) : [];
-    const rules = resaid(o.rules, known);
-    if (!rules) throw new ToolFault(`What stands as "${UNREAD}" in the rules of a thing can only stay on that thing. Write words of your own.`);
-    return { ...o, rules };
-  }));
+  const unmarked = async (a) => (await Promise.all(a.operations.map(async (o) => {
+    const text = o.op === 'does' ? JSON.stringify(o.rules ?? null) : '';
+    if (!/"(?:web|say)":/.test(text)) return o;
+    if (!text.includes(UNREAD)) return { ...o, rules: resaid(o.rules, []) };
+    // Each thing has words of its own that are hidden, so each gets its own back.
+    const { entity, entities, ...rest } = o, things = [...(entity === undefined ? [] : [entity]), ...(Array.isArray(entities) ? entities : [])];
+    return Promise.all(things.map(async (one) => {
+      const rules = resaid(o.rules, await rulesOf({ entity: one }, asks(a.device)));
+      if (!rules) throw new ToolFault(`What stands as "${UNREAD}" in the rules of a thing can only stay on that thing. Write words of your own.`);
+      return { ...rest, entity: one, rules };
+    }));
+  }))).flat();
 
   /** What `world_edit` does. A scene is worked out here into the edits it is made of. */
   async function edited(a) {
@@ -335,7 +340,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       if (!model?.parts) throw new ToolFault(`"${a.model.slice(0, 60)}" is not a model that was made with world_edit, so there is no description of it to keep.`);
       if (a.in === 'library') {
         const wanted = a.as ?? a.model.split('/').at(-1), name = read() ? free(careful.short(wanted, 'model'), wanted) : wanted;
-        const again = bridge.library.keep(name, a.about ?? '', model, !!a.about && read() && !careful.ours(a.about));
+        const again = bridge.library.keep(name, a.about ?? '', model, !!a.about && read() && !careful.quoted(a.about));
         return [plain({ kept: name, in: 'the library on this computer', ...(again ? { note: 'It took the place of an earlier one of that name.' } : {}) })];
       }
       if (it.part) throw new ToolFault('Only a whole model can go into the source. A part of one can be kept in the library.');
@@ -431,7 +436,7 @@ export function createTools(bridge, { ask, say, wrote = () => {}, watch = () => 
       if (['copy', 'rename'].includes(a.do) && !a.name) throw new ToolFault('Say the new "name".');
       // The person has 45 seconds to say yes.
       if (!read()) return [fromWorld(await each(device, 'worlds', { ...a, hide: true }, 55_000))];
-      const web = ['name', 'about', 'version'].filter((k) => a[k] && !careful.ours(a[k]));
+      const web = ['name', 'about', 'version'].filter((k) => a[k] && !(k === 'name' ? careful.ours(a[k]) : careful.quoted(a[k])));
       return [fromWorld(await each(device, 'worlds', web.length ? { ...a, web } : a, 55_000))];
     }, { destructiveHint: false }),
 

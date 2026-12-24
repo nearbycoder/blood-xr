@@ -1,7 +1,7 @@
 // A world of somebody's own as one file, to move it to another browser or give it to somebody. What is in
 // a file may have been written by anybody. It gets in only as far as `read` in format.js lets it, as a
 // world of its own beside the others, and nobody is taken there until they press its picture.
-import { MOST, WorldFault, begin, line, read } from './format.js';
+import { MOST, WorldFault, begin, line, marked, read } from './format.js';
 
 const KIND = 'blood-xr-world';
 const ENDING = '.world.json';
@@ -23,14 +23,29 @@ export function pack({ v, name, about, start, from, stand, changes, code, saves,
   return JSON.stringify({ kind: KIND, v, name, about, start: from ?? start, stand, changes, code: from ? '' : code, saves, picture, web });
 }
 
-/** The world in the text of a file, as a new one. Throws a `WorldFault`. */
+/** `changes` with a mark on all that things say and on every label, so that no agent takes it for something it is told to do. */
+function doubted(changes) {
+  const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+  const say = (a) => (plain(a) && a.say !== undefined ? { ...a, web: true } : a);
+  const does = changes.does?.map((d) => (Array.isArray(d?.rules) ? { ...d, rules: d.rules.map((r) => (plain(r) && r.then !== undefined ? { ...r, then: Array.isArray(r.then) ? r.then.map(say) : say(r.then) } : r)) } : d));
+  const { workshop } = changes, design = workshop?.plan?.design;
+  const labels = Array.isArray(design?.labels) && design.labels.map((l) => (plain(l) ? { ...l, web: true } : l));
+  return { ...changes, ...(does && { does }), ...(labels && { workshop: { ...workshop, plan: { ...workshop.plan, design: { ...design, labels } } } }) };
+}
+
+/**
+ * The world in the text of a file, as a new one. Throws a `WorldFault`. Anybody can have written it, whatever it says of
+ * itself, so its texts are marked like those of an agent that had read the web.
+ */
 export function unpack(text) {
   let value;
   try { value = JSON.parse(text); } catch { throw new WorldFault('That file isn\'t a world, or part of it is missing.'); }
   if (value?.kind !== KIND) throw new WorldFault('That file isn\'t a world.');
   if (!shallow(value)) throw new WorldFault('What was changed in that world can\'t be read.');
   const { id, made, changed } = begin({ name: '' });
-  return read({ ...value, id, made, changed, named: true, from: undefined, source: undefined });
+  const world = read({ ...value, id, made, changed, named: true, from: undefined, source: undefined });
+  world.changes = doubted(world.changes);
+  return marked(world, { name: true, about: world.about !== '' });
 }
 
 /** What to call the file of a world of that name, on any computer. */
@@ -44,8 +59,8 @@ export function download(name, text) {
   setTimeout(() => URL.revokeObjectURL(href), 60_000);
 }
 
-/** The world in a file, if everything it needs is in the folders at `worldsAt`. Throws a `WorldFault`. */
-async function from(file, worldsAt) {
+/** `{ world, less }` of a file, if everything it needs is in the folders at `worldsAt`. Throws a `WorldFault`. */
+async function from(file, worldsAt, shelf) {
   if (file.size > LARGEST) throw new WorldFault('That file is too big to be a world.');
   const world = unpack(await file.text().catch(() => { throw new WorldFault('That file can\'t be read.'); }));
   // Only a clear no counts. Without a network a world can still be kept for later.
@@ -53,7 +68,7 @@ async function from(file, worldsAt) {
   if (there?.status === 404) throw new WorldFault(`That world begins from "${world.start}", which isn't here.`);
   // Another of the same name is as good as none.
   if (there?.headers.has('x-bxr-own')) throw new WorldFault(`That world needs code called "${world.start}", which a file can't bring along. The world of that name here is one of yours.`);
-  return world;
+  return shelf.plain ? shelf.plain(world) : { world, less: false };
 }
 
 /**
@@ -61,10 +76,10 @@ async function from(file, worldsAt) {
  * what to tell the person. If not even the first can be kept, it fails as `keep` does.
  */
 export async function bring(files, { shelf, worldsAt, keep }) {
-  const names = [], faults = [];
+  const names = [], faults = [], fewer = [];
   for (const file of files) {
-    let world;
-    try { world = await from(file, worldsAt); } catch (error) {
+    let world, less;
+    try { ({ world, less } = await from(file, worldsAt, shelf)); } catch (error) {
       if (!(error instanceof WorldFault)) throw error;
       faults.push(files.length > 1 ? `${line(file.name, 80)}: ${error.message}` : error.message);
       continue;
@@ -77,15 +92,17 @@ export async function bring(files, { shelf, worldsAt, keep }) {
       break;
     }
     names.push(world.name);
+    if (less) fewer.push(`Some of what ${world.name} had kept for itself couldn't be taken over.`);
   }
   const here = names.length ? `${new Intl.ListFormat('en').format(names)} ${names.length > 1 ? 'are' : 'is'} here now.` : '';
-  return [here, ...faults].filter(Boolean).join(' ');
+  return [here, ...fewer, ...faults].filter(Boolean).join(' ');
 }
 
-/** A button that asks for files, and `into` as a place to drop them. Both hand them to `take(files)`. */
-export function chooser(button, into, take) {
+/** A button that asks for files, and `into` as a place to drop them. Both hand them to `take(files)`. `note` is said below the button. */
+export function chooser(button, into, take, note) {
   const input = Object.assign(document.createElement('input'), { type: 'file', accept: '.json,application/json', multiple: true, hidden: true });
   button.after(input);
+  if (note) button.after(Object.assign(document.createElement('p'), { className: 'note', textContent: note }));
   button.addEventListener('click', () => input.click());
   input.addEventListener('change', () => {
     const files = [...input.files];

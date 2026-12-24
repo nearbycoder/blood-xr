@@ -1,13 +1,21 @@
 // What an agent that has read the web leaves in the world for others to read. The page can have told it what to
 // write, and another conversation, which may act without asking, reads the names of things. So its names are made of
-// words from browse/words.mjs or of the person's own, and other text of its own is marked.
+// words from browse/words.mjs or of the person's own, and other text of its own is marked. A world out of a file is
+// held to the same, because anybody can have written that.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { UNREAD } from '../../host/worlds/format.js';
 import { readyParts, wholeThings } from './models.mjs';
-import { BEFORE, PARTS, THINGS, thingIn } from './browse/words.mjs';
+import { BEFORE, NEVER, PARTS, THINGS, never, thingIn } from './browse/words.mjs';
 
-/** Scripts that don't put spaces between words, so that what the person said can only be looked for in all of it. */
-const UNSPACED = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}ー]+$/u;
+/** Letters of scripts that don't put spaces between words. Each is taken for a word of its own, and for how much of one. */
+const UNSPACED = '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Khmer}\\p{Script=Myanmar}ー';
+const WORD = new RegExp(`[${UNSPACED}]|(?:(?![${UNSPACED}])[\\p{L}\\p{M}\\p{N}])+`, 'gu');
+const wordsOf = (text) => String(text).normalize('NFC').toLowerCase().match(WORD) ?? [];
+const length = (words) => words.reduce((n, w) => n + (/^\p{Script=Han}$/u.test(w) ? 0.5 : new RegExp(`^[${UNSPACED}]$`, 'u').test(w) ? 0.2 : 1), 0);
+/** Words of what the person said, one after another, that can be in a name. */
+const RUN = 4;
+/** Words with a space around each, so that one text is in another only as whole words. */
+const spaced = (words) => ` ${words.join(' ')} `;
 const word = (w) => THINGS.has(w) || BEFORE.has(w) || PARTS.has(w);
 const listed = (w) => word(w) || (w.length > 3 && w.endsWith('s') && word(w.slice(0, -1))) || thingIn(w) !== null;
 
@@ -39,6 +47,12 @@ const LOOK_IN = new Set(['look', 'looks', 'color', 'light', 'stuff', 'second', '
 const NAMED_IN = { parts: 'part', change: 'part', define: 'part', looks: 'look', params: 'size', rigs: 'rig' };
 const MATHS = new Set(['sin', 'cos', 'sqrt', 'min', 'max']);
 const SHAPES = new Set(['box', 'rounded box', 'sphere', 'cylinder', 'capsule', 'cone', 'plane', 'torus']);
+/** What scenes.mjs calls the walls it makes, by which it finds them again. */
+const SHELL = 'architecture';
+/** What a room says besides its plan. */
+const WORKSHOP = new Set(['car', 'arms', 'mill', 'rain', 'candles', 'wet', 'chips', 'rust', 'cool', 'warm', 'storage']);
+/** Things of a kind that the engine takes from a saved world. */
+const MOST_KEPT = 1000;
 /** What is counted in a world. A counter's name is only ever read by agents: people see its number. */
 const COUNTED = new Set('score points hits lives level counter count button switch step round turn visits found open total'.split(' '));
 const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -109,7 +123,6 @@ export function resaid(rules, was) {
   return gone ? null : out;
 }
 
-
 // ── Writing ──────────────────────────────────────────────────────────────────────────────────
 
 /** The rules that the things of an operation have now, one after another. */
@@ -125,32 +138,58 @@ export async function rulesOf(op, ask) {
 
 /** For one conversation. `said()` gives all that the person said in it. */
 export class Careful {
-  #said; #kept; #names = new Map(); #parts = new Map(); #counters = new Map(); #there = new Map();
+  #said; #kept; #names = new Map(); #parts = new Map(); #counters = new Map(); #counted = new Set(); #there = new Map(); #last = null;
 
   /** `kept()` gives the names in the person's own library of models. */
   constructor(said, kept = () => []) { this.#said = said; this.#kept = kept; }
 
-  /** Whether each word of a text is in the list or was said by the person. `also` are more words that will do. */
+  /** What the person said, for looking in: each thing they said, and each sentence of it. */
+  #told() {
+    const all = this.#said().join('\n');
+    if (all !== this.#last?.all) {
+      const things = all.split('\n');
+      this.#last = { all, things: things.map((t) => spaced(wordsOf(t))), sentences: things.flatMap((t) => t.split(/[.!?…。！？;]+/)).map((t) => spaced(wordsOf(t))) };
+    }
+    return this.#last;
+  }
+
+  /**
+   * Whether a text can be a name that every agent reads: words of the list, and among them up to four that the
+   * person said one after another in one sentence. A word that could be an order is only taken if the person said the
+   * whole name. Without that, a page could have a sentence put together out of single words of theirs.
+   * `also` are more words that will do.
+   */
   ours(text, also = null) {
+    // Nothing longer is a name, and whoever sends a long one shouldn't keep this computer busy.
+    if (String(text).length > 200) return false;
     const parts = String(text).trim().split(/[ _\-/.,'’()&]+/).filter(Boolean);
-    let all = null, single = 0;
-    const said = () => (all ??= this.#said().join('\n').normalize('NFC').toLowerCase());
-    const heard = (w) => {
-      const low = w.normalize('NFC').toLowerCase();
-      return UNSPACED.test(low) ? said().includes(low) : (said().match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).includes(low);
-    };
-    const fine = (w) => {
-      if (/^\d{1,4}$/.test(w)) return true;
-      const low = w.toLowerCase();
-      // Letters one by one could spell anything.
-      if (low.length === 1) return ++single < 3;
-      return listed(low) || !!also?.has(low);
-    };
-    return parts.length > 0 && parts.every((p) => {
-      if (!/^[\p{L}\p{M}\p{N}]+$/u.test(p)) return false;
-      if (/^[A-Za-z0-9]+$/.test(p) && p.match(/[A-Z]?[a-z]+|[A-Z]+|\d+/g).every(fine)) return true;
-      return heard(p);
+    if (!parts.length || !parts.every((p) => /^[\p{L}\p{M}\p{N}]+$/u.test(p))) return false;
+    // How many letters stand alone in it, because those could spell anything, or null if it has another word.
+    const alone = parts.map((p) => {
+      if (!/^[A-Za-z0-9]+$/.test(p)) return null;
+      const all = p.match(/[A-Z]?[a-z]+|[A-Z]+|\d+/g).map((w) => w.toLowerCase());
+      return all.every((w) => /^\d{1,4}$/.test(w) || /^[a-z]$/.test(w) || listed(w) || also?.has(w)) ? all.filter((w) => /^[a-z]$/.test(w)).length : null;
     });
+    const listedAll = (some) => !some.includes(null) && some.reduce((n, a) => n + a, 0) < 3;
+    if (listedAll(alone)) return true;
+    for (let i = 0; i < parts.length; i++) {
+      const run = [];
+      for (let j = i; j < parts.length; j++) {
+        run.push(...wordsOf(parts[j]));
+        if (length(run) > RUN) break;
+        if (!listedAll([...alone.slice(0, i), ...alone.slice(j + 1)])) continue;
+        if (run.some(never) && (i > 0 || j < parts.length - 1)) continue;
+        if (this.#told().sentences.some((s) => s.includes(spaced(run)))) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Whether all of a text stands in one thing that the person said, word after word. Only then does it need no mark. */
+  quoted(text) {
+    if (!/^[\p{L}\p{M}\p{N}\s.,:;!?'"’‘“”()…–—&%+/-]*$/u.test(text)) return false;
+    const words = wordsOf(text);
+    return !words.length || this.#told().things.some((t) => t.includes(spaced(words)));
   }
 
   /** A name nobody else's thing has, for one that can't be called `name`. `taken(base)` gives those there are. */
@@ -220,23 +259,30 @@ export class Careful {
     for (const k of ['entity', 'entities']) if (op[k] !== undefined) op[k] = Array.isArray(op[k]) ? op[k].map((e) => this.#refer(e)) : this.#refer(op[k]);
     if (!Array.isArray(rules)) return { ...op, rules };
     const there = Object.keys((await ask({ op: 'describe' }))?.counters ?? {});
-    const old = sayings(await rulesOf(op, ask));
+    return { ...op, rules: this.#rules(rules, there, sayings(await rulesOf(op, ask))) };
+  }
+
+  /** `there` are the counters that the world has, and `old` what the thing said until now. */
+  #rules(rules, there = [], old = []) {
     const counter = (text) => {
       const name = text.trim();
       if (there.includes(name) || this.ours(name, COUNTED)) return text;
-      for (let n = 1; !this.#counters.has(name); n++) {
+      for (let n = this.#counters.size + 1; !this.#counters.has(name); n++) {
         const free = n > 1 ? `counter ${n}` : 'counter';
-        if (!there.includes(free) && ![...this.#counters.values()].includes(free)) this.#counters.set(name, free);
+        if (there.includes(free) || this.#counted.has(free)) continue;
+        this.#counters.set(name, free);
+        this.#counted.add(free);
       }
       return this.#counters.get(name);
     };
     const count = (a) => (plain(a) && typeof a.count === 'string' ? { ...a, count: counter(a.count) } : a);
     const counting = rules.map((r) => (plain(r) ? { ...r, when: count(r.when), then: Array.isArray(r.then) ? r.then.map(count) : count(r.then) } : r));
-    return { ...op, rules: saying(counting, ({ web: _, ...a }) => {
+    return saying(counting, ({ web: _, ...a }) => {
       const say = a.say.replace(/\{([^{}]*)\}/g, (_, name) => `{${counter(name)}}`), same = old.find((o) => o.say === say);
-      const web = same ? same.web : !this.ours(say.replace(/[{}:!?]/g, ' '), COUNTED);
+      // A number says nothing.
+      const web = same ? same.web : !this.quoted(say.replace(/\{[^{}]*\}/g, ' '));
       return { ...a, say, ...(web ? { web: true } : {}) };
-    }) };
+    });
   }
 
   #scene({ op, labels, ...plan }, was) {
@@ -245,7 +291,7 @@ export class Careful {
     return { ...out, labels: !Array.isArray(labels) ? labels : labels.map((l) => {
       if (!plain(l)) return l;
       const { web: _, text, ...rest } = l, old = was.labels?.find((o) => o?.text === text);
-      return { ...this.#clean(rest, { there: new Set(), fields: SCENE }), text, ...((old ? old.web : typeof text === 'string' && !this.ours(text)) ? { web: true } : {}) };
+      return { ...this.#clean(rest, { there: new Set(), fields: SCENE }), text, ...((old ? old.web : typeof text === 'string' && !this.quoted(text)) ? { web: true } : {}) };
     }) };
   }
 
@@ -271,7 +317,8 @@ export class Careful {
         return `=${sum.replace(/[^\w\s+\-*/().,]/g, '').replace(/[A-Za-z_]\w*/g, (w) => (MATHS.has(w) ? w : name(w, 'size')))}`;
       }
       if (/^#[0-9a-f]{3,8}$/i.test(s) || s === '' || fine(s) || this.ours(s, LOOKS)) return s;
-      if (LOOK_IN.has(key)) return s.split(/\s+/).filter((w) => this.ours(w, LOOKS)).join(' ') || 'grey';
+      // Only words of the list: one by one, those of the person could be put together to anything.
+      if (LOOK_IN.has(key)) return s.split(/\s+/).filter((w) => /^[A-Za-z]+$/.test(w) && (listed(w.toLowerCase()) || LOOKS.has(w.toLowerCase()))).join(' ') || 'grey';
       return s.includes('/') ? s.split('/').map((p) => name(p, 'part')).join('/') : name(s, 'part');
     };
     const walk = (x, key) => {
@@ -281,6 +328,90 @@ export class Careful {
       return Object.fromEntries(Object.entries(x).map(([k, y]) => [name(k, NAMED_IN[key] ?? 'size'), walk(y, NAMED_IN[key] ? (key === 'looks' ? 'look' : '') : k)]));
     };
     return walk(v, '');
+  }
+
+  /**
+   * What was changed in a world out of a file that anybody can have written, with names of our own words, and each of its
+   * texts marked. Things are told apart by number there, so a name that changes breaks nothing. `code` are the
+   * texts in the code of the world it starts from: nothing new may be called like something there. `build(design)`
+   * works a scene out. Throws if that can't be done.
+   */
+  world({ version, workshop, things, added, painted, does, materials, looks, env }, code, build) {
+    const list = (v) => (Array.isArray(v) ? v.slice(0, MOST_KEPT).filter(plain) : []);
+    const [all, made] = [list(added), list(materials)];
+    const called = this.#caller(new Set([...code, ...all.map((a) => a.name), ...list(things).map((t) => t.set?.name)]));
+    const name = (text, kind) => {
+      // What our own code calls a material, and adds to its name.
+      const [, base, end] = /^(.*?)( \(by hand \d{1,4}\))?$/s.exec(text);
+      return !text || /^live (plain|\d{1,4})$/.test(text) || text === SHELL || code.has(base) || this.ours(base) ? text : called(base, kind) + (end ?? '');
+    };
+    const paint = new Map(made.filter((m) => typeof m.name === 'string').map((m) => [m.name, name(m.name, 'paint')]));
+    const own = (it, kind) => ({
+      ...it, ...(it.name === undefined ? {} : { name: typeof it.name === 'string' ? name(it.name, kind) : null }), ...(paint.has(it.material) ? { material: paint.get(it.material) } : {}),
+    });
+    const out = { version, things: list(things).map((t) => (plain(t.set) ? { ...t, set: own(t.set, 'thing') } : t)) };
+    let shell = new Set();
+    if (plain(workshop)) {
+      const design = workshop.plan?.design;
+      out.workshop = Object.fromEntries(Object.entries(workshop).filter(([k, v]) => (k === 'room' ? ['none', 'factory', 'chapel', 'floor', 'plan'].includes(v) : WORKSHOP.has(k) && !strings(v).size)));
+      // A plan is worked out again, so that what is drawn is what was looked through.
+      if (plain(design)) {
+        if (Object.values(design).some((v) => Array.isArray(v) && v.length > 250)) throw new Error('No scene has lists this long.');
+        const { op: _, ...clean } = this.#scene({ ...design, op: 'scene' }, {});
+        if (Array.isArray(clean.labels)) clean.labels = clean.labels.map((l) => (plain(l) ? { ...l, web: true } : l));
+        const [scene, walls] = build(clean);
+        out.workshop.plan = scene.plan;
+        shell = strings(walls);
+      }
+    }
+    out.added = all.map((a) => {
+      const it = own(a, SHAPES.has(String(a.mesh).slice(6)) ? a.mesh.slice(6) : plain(a.model) ? 'model' : 'thing');
+      return plain(a.model) ? { ...it, model: this.#clean(a.model, { there: a.name === SHELL ? shell : new Set(), fields: known() }) } : it;
+    });
+    out.painted = list(painted).map((p) => own(p, 'thing'));
+    out.does = list(does).map((d) => ({ ...d, rules: Array.isArray(d.rules) ? saying(this.#rules(d.rules), (a) => ({ ...a, web: true })) : [] }));
+    out.materials = made.map((m) => own(m, 'paint'));
+    out.looks = list(looks);
+    return { ...out, ...(plain(env) ? { env } : {}) };
+  }
+
+  /**
+   * What the code of a world saved for itself, out of such a file. Its tools can tell agents what is in there. `code` are
+   * the texts in that code and in the engine. Gives `{ saves, less }`, and `less` is whether something was left out.
+   */
+  saves(all, code) {
+    const words = new Set([...code].flatMap((s) => s.match(/\p{L}+/gu) ?? []));
+    const called = this.#caller(code);
+    const fine = (s) => !/\p{L}/u.test(s) || code.has(s) || /^#[0-9a-f]{3,8}$/i.test(s) || this.ours(s, LOOKS);
+    const text = (s) => (fine(s) ? s : called(s, 'thing'));
+    const walk = (v) => (typeof v === 'string' ? text(v) : Array.isArray(v) ? v.map(walk) : plain(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [text(k), walk(x)])) : v);
+    // Something packed tight, such as a drawing. No code of ours shows it to anybody.
+    const packed = (s) => /^[\w-]{40,}$/.test(s) && ![...NEVER].some((w) => w.length > 5 && s.toLowerCase().includes(w));
+    const saves = {};
+    for (const [key, value] of Object.entries(all)) {
+      if (!(key.match(/\p{L}+/gu) ?? []).every((w) => (words.has(w) || listed(w)) && !never(w))) continue;
+      let v;
+      try { v = JSON.parse(value); } catch { /* it is a text */ }
+      if (typeof v === 'object' && v !== null) saves[key] = JSON.stringify(walk(v));
+      else if (fine(value) || packed(value)) saves[key] = value;
+    }
+    return { saves, less: Object.keys(saves).length < Object.keys(all).length };
+  }
+
+  /** Gives a function `(text, kind)` that calls each text something plain, the same each time, and nothing that is in `taken`. */
+  #caller(taken) {
+    const next = new Map(), names = new Map();
+    return (text, kind) => {
+      const key = `${kind} ${text}`;
+      if (!names.has(key)) {
+        const base = (text.length < 200 && thingIn(text)) || kind;
+        let n = next.get(base) ?? 1;
+        while (taken.has(n > 1 ? `${base} ${n}` : base)) n++;
+        names.set(key, n > 1 ? `${base} ${n}` : base);
+        next.set(base, n + 1);
+      }
+      return names.get(key);
+    };
   }
 
   /**

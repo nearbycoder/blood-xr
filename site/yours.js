@@ -68,7 +68,7 @@ fresh.addEventListener('click', () => act(async () => {
 }));
 chooser(other, part, (files) => act(async () => {
   try { return await bring(files, { shelf, worldsAt: new URL('../demos/', import.meta.url), keep }); } finally { look(); }
-}));
+}), shelf.note);
 
 const look = () => show().catch((error) => console.warn('[blood-xr]', error));
 // Coming back to this page, or to its tab, after building something.

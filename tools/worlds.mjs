@@ -13,6 +13,7 @@ import { OWN, ownWorlds, root as here } from './build.mjs';
 import { Builder } from './live/builder.mjs';
 import { HOME, worldsOf } from './live/bridge.mjs';
 import { demos } from './live/files.mjs';
+import { UNREAD, nameIn } from './live/foreign.mjs';
 import { Own } from './live/own.mjs';
 import { HomeWorlds } from './live/worlds.mjs';
 import { begin, read } from '../host/worlds/format.js';
@@ -20,6 +21,8 @@ import { begin, read } from '../host/worlds/format.js';
 export class Fault extends Error {}
 
 const titled = (name) => name[0].toUpperCase() + name.slice(1).replaceAll('-', ' ');
+/** An agent may have asked, so a name that came off the web isn't printed. */
+const shown = (world) => (nameIn(world) ? `"${world.name}"` : UNREAD);
 /** By the clock of whoever sits here. */
 const when = (at) => new Date(at).toLocaleString('sv-SE');
 
@@ -35,16 +38,16 @@ export async function take({ root, worlds, own, builder }, demo, name = '') {
   if (!demos(root).includes(demo)) throw new Fault(`There is no demos/${demo ?? ''}. There are: ${demos(root).join(', ')}.`);
   const all = worlds.from(demo).filter((w) => !w.gone);
   const found = name ? all.find((w) => w.name.toLowerCase() === name.toLowerCase()) : null;
-  if (!name && all.length) throw new Fault(`Say which name it should have. One that you have saved keeps what is in it: ${all.map((w) => `"${w.name}"`).join(', ')}. Any other makes a new one.`);
+  if (!name && all.length) throw new Fault(`Say which name it should have. One that you have saved keeps what is in it: ${all.map(shown).join(', ')}. Any other makes a new one.`);
   const since = found ? JSON.parse(worlds.get(found.id)).changed : 0;
   const world = found ? read(JSON.parse(worlds.get(found.id))) : begin({ name: name || titled(demo), start: demo });
-  const code = own.begin({ id: world.id, name: world.name, start: demo });
+  const code = own.begin({ id: world.id, name: nameIn(world), start: demo });
   try {
     const built = await builder.build(code);
     if (!built.ok) throw new Fault(`The copy doesn't run, so nothing was taken in.\n\n${built.diagnostics}`);
     const next = { ...world, start: code, from: demo, source: built.id, changed: Math.max(Date.now(), since + 1) };
     if (!worlds.put(world.id, JSON.stringify(next), since)) throw new Fault('A headset changed that world just now. Try again.');
-    return { name: world.name, code, ms: built.ms };
+    return { name: shown(world), code, ms: built.ms };
   } catch (error) {
     own.forget(code);
     throw error;
@@ -68,14 +71,14 @@ async function main([what, ...args]) {
   const t = tools();
   if (what === 'take') {
     const { name, code, ms } = await take(t, args[0], args.slice(1).join(' '));
-    console.log(`"${name}" is one of your worlds now, with code of its own in ${OWN}/${code}. It was built and tried in ${(ms / 1000).toFixed(1)} s.\ndemos/${args[0]} is as it was.`);
+    console.log(`${name} is one of your worlds now, with code of its own in ${OWN}/${code}. It was built and tried in ${(ms / 1000).toFixed(1)} s.\ndemos/${args[0]} is as it was.`);
   } else if (what === 'back') console.log(`${args[0]} is as it was at ${await back(t, args[0], args.slice(1).join(' '))}. What was there is kept too.`);
   else if (what) throw new Fault('Usage: node tools/worlds.mjs [take <demo> [name] | back <code> [when]]');
   else {
     const all = ownWorlds(t.root);
     if (!all.length) console.log('No world has code of its own yet.');
     for (const code of all) {
-      const names = t.worlds.from(code).map((w) => `"${w.name}"${w.gone ? ', thrown away' : ''}`);
+      const names = t.worlds.from(code).map((w) => `${shown(w)}${w.gone ? ', thrown away' : ''}`);
       console.log(`${OWN}/${code}  ${names.join(' and ') || 'no saved world uses it'}`);
       for (const k of t.own.kept(code)) console.log(`  ${when(k.at)}  ${k.first ? 'as it began' : k.good ? 'ran' : 'did not run'}`);
     }
