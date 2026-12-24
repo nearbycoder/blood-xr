@@ -1,6 +1,6 @@
-"""Paints the skin of a wing and writes it into skin.blood: python3 demos/noctule/skin.py
+"""Paints the skin of a wing, and an owl's feathers, and writes them into skin.blood: python3 demos/noctule/skin.py
 
-The left half is the skin between two fingers and the right half the skin of the arm. Across is from
+Of the wing, the left half is the skin between two fingers and the right half the skin of the arm. Across is from
 one bone to the next, and down is from the wrist to the free edge. Needs numpy and Pillow.
 """
 import base64, io, pathlib, sys
@@ -54,16 +54,40 @@ def half(kind):
     b = 0.05 + 0.24 * light ** 2.0
     return np.stack([r, g, b], -1)
 
-image = np.concatenate([half(0), half(1)], 1)
-image = image.reshape(N, FINE, N, FINE, 3).mean((1, 3))
-picture = Image.fromarray((np.clip(image, 0, 1) * 255).astype(np.uint8))
-if len(sys.argv) > 1: picture.save(sys.argv[1])
-out = io.BytesIO()
-picture.save(out, "WEBP", quality=60, method=6)
-url = "data:image/webp;base64," + base64.b64encode(out.getvalue()).decode()
-parts = [url[i:i + 3900] for i in range(0, len(url), 3900)]
-text = "/// Written by skin.py.\nnamespace noctule\n\n/// The skin of a wing, as a picture, in parts because a string holds no more.\n"
-text += "".join(f'const SKIN_{i}: str = "{p}"\n' for i, p in enumerate(parts))
-text += '\nfn skin_picture() -> str { "' + "".join("${SKIN_%d}" % i for i in range(len(parts))) + '" }\n'
+def shrink(image, n):
+    return image.reshape(n, FINE, n, FINE, 3).mean((1, 3))
+
+def plumage():
+    """The owl. The left half is one barred feather, root at the top. Then the body, from its pale
+    belly to its dark back, and last a disc of the face, from its middle at the top to its dark rim."""
+    m = 128 * FINE
+    y, x = np.mgrid[0:m, 0:m].astype(np.float32) / m
+    noise = np.repeat(np.repeat(rng.normal(0, 1, (64, 64)), m // 64, 0), m // 64, 1)
+    pale, tawny, dark = np.array([0.80, 0.70, 0.55]), np.array([0.46, 0.33, 0.21]), np.array([0.13, 0.09, 0.07])
+    def blend(a, b, t): return a + (b - a) * np.clip(t, 0, 1)[..., None]
+    s = x * 2
+    bars = 0.5 + 0.5 * np.sin((y + 0.05 * np.abs(s - 0.5)) * 2 * np.pi * 5.5)
+    feather = blend(blend(tawny, dark, (bars - 0.45) * 5), pale, (np.abs(s - 0.5) - 0.40) * 6 + (y - 0.93) * 8)
+    feather *= (1 - 0.55 * ridge(s - 0.5, 0.03))[..., None]
+    s = (x - 0.5) * 4
+    streak = np.clip(noise * 0.35 + np.sin(y * 2 * np.pi * 9) * 0.35, 0, 1)
+    body = blend(blend(pale, tawny * 0.8, (s - 0.25) * 1.8), dark, streak * (0.35 + 0.65 * s))
+    face = blend(blend(pale * 1.1, tawny * 1.25, (y - 0.25) * 1.4), dark * 0.7, (y - 0.78) * 9)
+    face = blend(face, dark, (0.16 - y) * 14)
+    return shrink(np.where(x[..., None] < 0.5, feather, np.where(x[..., None] < 0.75, body, face)), 128)
+
+def write(name, says, image, quality):
+    picture = Image.fromarray((np.clip(image, 0, 1) * 255).astype(np.uint8))
+    if len(sys.argv) > 1: picture.save(f"{sys.argv[1]}/{name}.png")
+    out = io.BytesIO()
+    picture.save(out, "WEBP", quality=quality, method=6)
+    url = "data:image/webp;base64," + base64.b64encode(out.getvalue()).decode()
+    parts = [url[i:i + 3900] for i in range(0, len(url), 3900)]
+    print(name, len(url))
+    text = f"\n/// {says}\n" + "".join(f'const {name.upper()}_{i}: str = "{p}"\n' for i, p in enumerate(parts))
+    return text + f'\nfn {name}_picture() -> str {{ "' + "".join("${%s_%d}" % (name.upper(), i) for i in range(len(parts))) + '" }\n'
+
+text = "/// Written by skin.py.\nnamespace noctule\n"
+text += write("skin", "The skin of a wing, as a picture, in parts because a string holds no more.", shrink(np.concatenate([half(0), half(1)], 1), N), 60)
+text += write("plumage", "An owl's feathers.", plumage(), 55)
 pathlib.Path(__file__).with_name("skin.blood").write_text(text)
-print(len(url), len(parts))
