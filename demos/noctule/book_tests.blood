@@ -212,3 +212,124 @@ test "smoke lifts, and only over a chimney" {
     for _ in 0..180u64 { f.step(p.land, p.solids, pace(1), Wish {}, 1.0 / 60.0, 6.0) }
     assert f.pos.y > 106.0
 }
+
+/// How high a capital stands in somebody's sight, in degrees.
+fn degrees(p: Player, at: math.Vec3, size: f32) -> f32 { std.f32.atan(size / at.sub(p.w.rig.to_world(p.f.head).pos).length()) * 180.0 / std.f32.PI }
+
+test "in flight the words are large enough, stand on their plates, and leave the way ahead free" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    p.g.prey.run = 3
+    p.g.quiet = 0.0
+    for line in ["Beat your arms to climb", "Through the west gate, 7 of 7\nNew wings: Moonlight", "Through the rings, before the old bat"] {
+        p.g.learnt = ALL_LEARNT
+        p.g.words.tell(mut p.w, 7000 + line.len().to_u32(), line, .Find, 3.0)
+        p.g.prey.run = 3
+        p.g.prey.since = 0.0
+        p.g.quiet = 0.0
+        fly_on(mut p, 40)
+        let eye = p.w.rig.to_world(p.f.head).pos
+        let tip = p.w.pos(p.g.words.advice.face)
+        let board = p.w.pos(p.g.words.board.face)
+        assert p.w.shown(p.g.words.advice.face) && p.w.shown(p.g.words.board.face)
+        assert degrees(p, tip, TIP_SIZE) > 1.0 && degrees(p, board, NOTE_SIZE) > 0.9
+        // Plates are as wide as the words on them, and more.
+        let r = p.w.scale(p.g.words.advice.face).x
+        let half = r * (1.0 + LONG_WORDS * p.w.param(p.g.words.advice.face))
+        assert half > p.g.words.tip.block.width * 0.5 + 0.02 && r > p.g.words.tip.block.height * 0.5 + 0.015
+        // No more than 32 degrees wide, below the way ahead, and clear of each other.
+        assert half < 0.44
+        let far = tip.sub(eye).length()
+        let top = std.f32.asin((tip.y + r - eye.y) / far) * 180.0 / std.f32.PI
+        assert top < -6.0
+        assert tip.y - r > board.y + p.w.scale(p.g.words.board.face).x
+    }
+}
+
+test "on a page of any shape the words fit" {
+    for (wide, touch) in [(16.0f32 / 9.0, false), (2.16f32, true), (0.46f32, true)] {
+        let p = player(bxr.abi.MODE_FLAT, 0)
+        if touch { p.f.device = bxr.abi.DEVICE_PHONE }
+        p.f.views[0].proj = math.Mat4.perspective_rh_no(1.1, wide, 0.05, 1200.0)
+        p.f.desktop.keys = bxr.abi.KEY_SPACE
+        fly_on(mut p, 5)
+        p.f.desktop.keys = 0
+        fly_on(mut p, 40)
+        p.g.words.tell(mut p.w, 7001, "Fall sixty metres in one dive", .Alarm, 3.0)
+        fly_on(mut p, 40)
+        let head = p.w.rig.to_world(p.f.head)
+        let (half, tall) = page_half(p.f)
+        for plate in [p.g.words.advice.face, p.g.words.board.face] {
+            let q = head.rot.inverse().mul_vec3(p.w.pos(plate).sub(head.pos))
+            let r = p.w.scale(plate).x
+            let long = r * (1.0 + LONG_WORDS * p.w.param(plate))
+            if p.w.shown(plate) { assert long < half * -q.z && q.y.abs() + r < tall * -q.z }
+        }
+    }
+}
+
+/// Holds the left stick so that the bat flies at `to`.
+fn stick_to(mut p: Player, to: math.Vec3) {
+    let w = steer(p.g.flight, pace(p.g.set.comfort.to_u64()), to)
+    p.f.hands[0].stick = math.Vec2.new(w.bank, -w.climb)
+    p.f.hands[1].stick = math.Vec2.new(0.0, -w.pace)
+}
+
+test "a whole race against the old bat, with splits on the board and stars at the end" {
+    let p = visitor([("learnt", "15")])
+    begin(mut p.g, mut p.w, .River)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    assert p.g.rival.len() > 100 && p.g.ghosts[1].len() == 0
+    let time: f32 = 0.0
+    let splits: u32 = 0
+    let told: u32 = 0
+    while p.g.stage == .Flying && time < 200.0 {
+        let g = p.g.run.rings[std.num.min(p.g.run.next, p.g.run.rings.len() - 1)]
+        let back = std.f32.clamp(g.at.sub(p.g.flight.pos).dot(g.way), 0.0, 9.0)
+        stick_to(mut p, g.at.sub(g.way.scale(back * 0.8)))
+        fly_on(mut p, 1)
+        time += DT
+        if p.g.words.side_told != told { told = p.g.words.side_told; if told >= 1000 { splits += 1 } }
+    }
+    dbg("river home in ${p.g.run.time} s, ${p.g.run.missed} missed, ${splits} splits, stars ${p.g.book.stars[2]}, best ${p.g.best[2]}")
+    // A thumb turns it less sharply than the steering in the rules' test, so it may miss a few.
+    assert p.g.stage == .Over && p.g.run.over() && p.g.best[2] > 0 && p.g.run.missed <= 3
+    assert splits > 20 && p.g.book.stars[2] >= 1
+    // The next one is against oneself.
+    begin(mut p.g, mut p.w, .River)
+    assert p.g.ghosts[1].len() > 100 && p.g.rival.len() == p.g.ghosts[1].len()
+}
+
+test "a hunt brings hawk moths and a last light, and comes to an end" {
+    for comfort in 0..3u32 {
+        let p = visitor([("learnt", "15"), ("comfort", "$comfort")])
+        begin(mut p.g, mut p.w, .Hunt)
+        fly_on(mut p, 60)
+        beat(mut p, 0.16)
+        let time: f32 = 0.0
+        let hawks: u32 = 0
+        let rush: f32 = 0.0
+        while p.g.stage == .Flying && time < 400.0 {
+            let at = p.g.flight.pos
+            let way = forward(p.g.flight.heading)
+            let to = at.add(way.scale(30.0))
+            let best: f32 = 1e9
+            for m in p.g.prey.moths {
+                if !m.live { continue }
+                let d = m.at.sub(at)
+                let cost = d.length() * (1.6 - way.dot(d.normalize_or_zero()))
+                if cost < best { best = cost; to = m.at }
+            }
+            if p.g.prey.hawk.live { to = p.g.prey.hawk.at }
+            stick_to(mut p, to)
+            fly_on(mut p, 1)
+            time += DT
+            hawks = std.num.max(hawks, p.g.hawks)
+            if p.g.prey.rush { rush += DT }
+        }
+        dbg("comfort ${comfort}: ${time} s, ${p.g.best[0]} points, ${p.g.prey.caught} moths, ${hawks} hawk moths, last light ${rush} s, stars ${p.g.book.stars[0]}")
+        assert p.g.stage == .Over && hawks == 2 && rush > 13.0 && rush < 17.0
+        // Somebody good gets longer, but never a night without end.
+        assert time > HUNT && time < 240.0
+    }
+}

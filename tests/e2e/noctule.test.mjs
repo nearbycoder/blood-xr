@@ -114,6 +114,25 @@ test('a hunt can be flown to its end, and the best is kept', { timeout: 90_000 }
   assert.deepEqual(errors, []);
 });
 
+test('what was kept before there was a night book still counts', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  // Changing a setting shows under which name this world keeps things.
+  await page.evaluate(() => window.ask('setting', { name: 'music', to: 'off' }));
+  await page.waitForFunction(() => window.saved('music') === '0');
+  await page.evaluate(() => {
+    const ours = Object.keys(localStorage).find((k) => k.endsWith(':music')).slice(0, -'music'.length);
+    for (const [key, value] of Object.entries({ hunt: '2600', bells: '1301', owl: '1200', bowls: '7', learnt: '15' })) localStorage.setItem(ours + key, value);
+  });
+  await page.reload();
+  await page.waitForFunction(() => (window.app = document.querySelector('blood-xr')?.app)?.frames > 30);
+  await page.evaluate(() => { window.ask = (name, args = {}) => JSON.parse(window.app.x.command(JSON.stringify({ op: 'tool', name, args }))).result; });
+  const text = await page.evaluate(() => window.ask('flight', { action: 'status' }));
+  assert.match(text, /moth hunt Best 2600 ★★○, the bells Best 2:10\.1 ★○○, the river No flight yet, the owl Outflown ★★★/);
+  // Three bowls and six stars.
+  assert.match(text, /Bowls found: 3 of 9\. Night book: 9 of 44/);
+  assert.deepEqual(errors, []);
+});
+
 test('a finger steers by dragging and beats by tapping', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t);
   const finger = await page.context().newCDPSession(page);
