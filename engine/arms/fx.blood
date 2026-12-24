@@ -21,9 +21,6 @@ priv struct Hole {
     rot: math.Quat = math.Quat.IDENTITY
     size: f32 = 0.05
     tint: u32 = 0xffff_ffff
-    /// Where it is in this frame.
-    now: math.Vec3 = math.Vec3.ZERO
-    now_rot: math.Quat = math.Quat.IDENTITY
 }
 
 @derive(Copy)
@@ -60,11 +57,11 @@ pub struct Fx {
     next_stain: u64 = 0
     puffs: Vec<Puff>
     next_puff: u64 = 0
-    b_holes: bxr.Batch
-    b_flames: bxr.Batch
-    b_drops: bxr.Batch
-    b_stains: bxr.Batch
-    b_puffs: bxr.Batch
+    b_holes: bxr.play.Pool
+    b_flames: bxr.play.Pool
+    b_drops: bxr.play.Pool
+    b_stains: bxr.play.Pool
+    b_puffs: bxr.play.Pool
     rng: bxr.anim.Rng
     /// A case or a clod that landed in this frame, for the sound of it.
     rang: Option<math.Vec3> = .None
@@ -88,28 +85,19 @@ pub fn Fx.new(mut w: bxr.World) -> Fx {
     let glows = bxr.play.Glows.new(mut w, HALOS)
     let sparks = bxr.play.Sparks.new(mut w, BEAMS)
     for (id, name) in [(brass, "brass cases"), (rubble, "chips and holes"), (fire, "muzzle flash"), (sparks.material, "tracers"), (splash, "blood stains")] { w.name_material(id, name) }
-    let (case, flake) = (w.mesh(case_mesh()), w.mesh(bxr.play.flake()))
+    let (case, flake, hole, flame, ball) = (w.mesh(case_mesh()), w.mesh(bxr.play.flake()), w.mesh(hole_mesh()), w.mesh(flame_mesh()), w.mesh(bxr.geo.sphere(1.0, 7, 4)))
     // A case is thin for its length, and lies on its side.
     let cases = bxr.play.Chips.of(mut w, case, brass, CASES, 40.0, 0.24)
     let chips = bxr.play.Chips.of(mut w, flake, rubble, CHIPS)
-    let fx = Fx {
+    Fx {
         flash: bxr.play.Flash.new(), glows, sparks
         cases, chips
         holes: Vec.filled(HOLES, Hole {}), flames: Vec.filled(FLAMES, Flame {}), drops: Vec.filled(DROPS, Drop {}), stains: Vec.filled(STAINS, Stain {}), puffs: Vec.filled(PUFFS, Puff {})
-        b_holes: w.spawn_batch(w.mesh(hole_mesh()), rubble, HOLES)
-        b_flames: w.spawn_batch(w.mesh(flame_mesh()), fire, FLAMES)
-        b_drops: w.spawn_batch(w.mesh(bxr.geo.sphere(1.0, 7, 4)), bead, DROPS), b_stains: w.spawn_batch(square, splash, STAINS)
-        b_puffs: w.spawn_batch(square, mist, PUFFS), rng: bxr.anim.Rng.new(11)
+        b_holes: bxr.play.Pool.new(mut w, hole, rubble, HOLES)
+        b_flames: bxr.play.Pool.new(mut w, flame, fire, FLAMES)
+        b_drops: bxr.play.Pool.new(mut w, ball, bead, DROPS), b_stains: bxr.play.Pool.new(mut w, square, splash, STAINS)
+        b_puffs: bxr.play.Pool.new(mut w, square, mist, PUFFS), rng: bxr.anim.Rng.new(11)
     }
-    for b in fx.batches() {
-        w.show_first(b, 0)
-        for i in 0..b.len() { if w.batch_entity(b, i) is .Some(e) { w.set_pickable(e, false) } }
-    }
-    fx
-}
-
-priv fn Fx.batches(x: Fx) -> [bxr.Batch; 5] {
-    [x.b_holes, x.b_flames, x.b_drops, x.b_stains, x.b_puffs]
 }
 
 priv fn turn_to(i: u64, n: u64) -> u64 { if i + 1 < n { i + 1 } else { 0 } }
@@ -324,66 +312,34 @@ pub fn Fx.step(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32,
 }
 
 priv fn Fx.draw_holes(mut x: Fx, mut w: bxr.World) {
-    // Where a thing is has to be asked before the batch is lent out.
-    let n: u64 = 0
     for i in 0..HOLES {
         let h = x.holes[i]
         if !h.live { continue }
+        let (at, rot) = (h.pos, h.rot)
         if h.on is .Some(e) {
             if !w.alive(e) || !w.shown(e) {
                 x.holes[i].live = false
                 continue
             }
             let turn = w.world_rot(e)
-            x.holes[i].now = w.world_pos(e).add(turn.mul_vec3(h.pos))
-            x.holes[i].now_rot = turn.mul(h.rot)
-        } else {
-            x.holes[i].now = h.pos
-            x.holes[i].now_rot = h.rot
+            at = w.world_pos(e).add(turn.mul_vec3(at))
+            rot = turn.mul(rot)
         }
+        x.b_holes.put(bxr.play.Stamp { at, rot, size: math.Vec3.splat(h.size), tint: h.tint })
     }
-    w.edit_batch(x.b_holes) { mut pos, mut rot, mut size =>
-        for i in 0..HOLES {
-            let h = x.holes[i]
-            if !h.live { continue }
-            pos[n] = h.now
-            rot[n] = h.now_rot
-            size[n] = math.Vec3.splat(h.size)
-            n += 1
-        }
-    }
-    w.show_first(x.b_holes, n)
-    n = 0
-    let tints = w.colors(x.b_holes)
-    for i in 0..HOLES {
-        if !x.holes[i].live { continue }
-        tints[n] = x.holes[i].tint
-        n += 1
-    }
+    x.b_holes.draw(mut w)
 }
 
 priv fn Fx.draw_flames(mut x: Fx, mut w: bxr.World, dt: f32, guns: [bxr.input.Pose; 2]) {
-    let n: u64 = 0
-    for i in 0..FLAMES { x.flames[i].age += dt }
-    w.edit_batch(x.b_flames) { mut pos, mut rot, mut size =>
-        for i in 0..FLAMES {
-            let f = x.flames[i]
-            // Always at least one frame, and never more than three.
-            if f.age > 0.036 + dt { continue }
-            pos[n] = if f.hand < 2 { guns[f.hand].point(f.at) } else { f.at }
-            rot[n] = if f.hand < 2 { guns[f.hand].rot.mul(f.rot) } else { f.rot }
-            size[n] = f.size.scale(if f.age <= dt { 1.0 } else { 0.7 })
-            n += 1
-        }
-    }
-    w.show_first(x.b_flames, n)
-    let heat = w.colors(x.b_flames)
-    n = 0
     for i in 0..FLAMES {
-        if x.flames[i].age > 0.036 + dt { continue }
-        heat[n] = x.flames[i].hue
-        n += 1
+        x.flames[i].age += dt
+        let f = x.flames[i]
+        // Always at least one frame, and never more than three.
+        if f.age > 0.036 + dt { continue }
+        let gun = if f.hand < 2 { guns[f.hand] } else { bxr.input.Pose.IDENTITY }
+        x.b_flames.put(bxr.play.Stamp { at: gun.point(f.at), rot: gun.rot.mul(f.rot), size: f.size.scale(if f.age <= dt { 1.0 } else { 0.7 }), tint: f.hue })
     }
+    x.b_flames.draw(mut w)
 }
 
 priv fn Fx.draw_blood(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32) {
@@ -403,92 +359,45 @@ priv fn Fx.draw_blood(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, d
             }
         } else if d.age > 3.0 { d.live = false }
         x.drops[i] = d
+        if !d.live { continue }
+        let fast = d.vel.length()
+        let long = 1.0 + smaller(fast * 0.55, 3.0)
+        x.b_drops.put(bxr.play.Stamp { at: d.pos, rot: towards(d.vel.scale(1.0 / larger(fast, 0.0001))), size: v3(d.size * 0.75, d.size * 0.75, d.size * long) })
     }
-    let n: u64 = 0
-    w.edit_batch(x.b_drops) { mut pos, mut rot, mut size =>
-        for i in 0..DROPS {
-            let d = x.drops[i]
-            if !d.live { continue }
-            let fast = d.vel.length()
-            let long = 1.0 + smaller(fast * 0.55, 3.0)
-            pos[n] = d.pos
-            rot[n] = towards(d.vel.scale(1.0 / larger(fast, 0.0001)))
-            size[n] = v3(d.size * 0.75, d.size * 0.75, d.size * long)
-            n += 1
-        }
-    }
-    w.show_first(x.b_drops, n)
+    x.b_drops.draw(mut w)
 
-    n = 0
-    for i in 0..STAINS { x.stains[i].age += dt }
-    w.edit_batch(x.b_stains) { mut pos, mut rot, mut size =>
-        for i in 0..STAINS {
-            if !x.stains[i].live { continue }
-            pos[n] = x.stains[i].pos
-            rot[n] = x.stains[i].rot
-            size[n] = x.stains[i].size
-            n += 1
-        }
-    }
-    w.show_first(x.b_stains, n)
-    n = 0
-    let ages = w.params(x.b_stains)
-    for i in 0..STAINS { if x.stains[i].live { ages[n] = x.stains[i].age; n += 1 } }
-    n = 0
-    let tints = w.colors(x.b_stains)
     for i in 0..STAINS {
+        x.stains[i].age += dt
         let s = x.stains[i]
         if !s.live { continue }
         // Those that will be written over next are already going.
         let wait = (i + STAINS - x.next_stain) % STAINS
-        tints[n] = bxr.rgba(s.seed, s.run, unit((s.age - 8.0) / 40.0), smaller((wait.to_f32() + 1.0) / 8.0, 1.0) * 0.95)
-        n += 1
+        x.b_stains.put(bxr.play.Stamp { at: s.pos, rot: s.rot, size: s.size, tint: bxr.rgba(s.seed, s.run, unit((s.age - 8.0) / 40.0), smaller((wait.to_f32() + 1.0) / 8.0, 1.0) * 0.95), param: s.age })
     }
+    x.b_stains.draw(mut w)
 
-    n = 0
-    for i in 0..PUFFS {
-        if x.puffs[i].age >= x.puffs[i].life { continue }
-        x.puffs[i].age += dt
-        x.puffs[i].pos = x.puffs[i].pos.add(x.puffs[i].vel.scale(dt))
-        x.puffs[i].vel = x.puffs[i].vel.scale(1.0 - smaller(3.0 * dt, 1.0))
-    }
-    w.edit_batch(x.b_puffs) { mut pos, mut rot, mut size =>
-        for i in 0..PUFFS {
-            let p = x.puffs[i]
-            if p.age >= p.life { continue }
-            pos[n] = p.pos
-            rot[n] = bxr.ui.facing(p.pos, eye)
-            size[n] = math.Vec3.splat(p.size * (0.5 + 1.2 * std.f32.sqrt(p.age / p.life)))
-            n += 1
-        }
-    }
-    w.show_first(x.b_puffs, n)
-    n = 0
-    let since = w.params(x.b_puffs)
-    for i in 0..PUFFS { if x.puffs[i].age < x.puffs[i].life { since[n] = -1.0 - x.puffs[i].seed * 6.0 - x.puffs[i].age; n += 1 } }
-    n = 0
-    let reds = w.colors(x.b_puffs)
     for i in 0..PUFFS {
         let p = x.puffs[i]
         if p.age >= p.life { continue }
+        p.age += dt
+        p.pos = p.pos.add(p.vel.scale(dt))
+        p.vel = p.vel.scale(1.0 - smaller(3.0 * dt, 1.0))
+        x.puffs[i] = p
+        if p.age >= p.life { continue }
         let u = p.age / p.life
-        reds[n] = bxr.rgba(p.seed, 0.0, 0.0, 0.7 * (1.0 - u) * smaller(u * 14.0, 1.0))
-        n += 1
+        x.b_puffs.put(bxr.play.Stamp { at: p.pos, rot: bxr.ui.facing(p.pos, eye), size: math.Vec3.splat(p.size * (0.5 + 1.2 * std.f32.sqrt(u))), tint: bxr.rgba(p.seed, 0.0, 0.0, 0.7 * (1.0 - u) * smaller(u * 14.0, 1.0)), param: -1.0 - p.seed * 6.0 - p.age })
     }
+    x.b_puffs.draw(mut w)
 }
 
 /// For one frame, shows as much as there will ever be, so that no buffer grows during play.
 priv fn Fx.rehearse(mut x: Fx, mut w: bxr.World, eye: math.Vec3) {
     let on = x.frames == 0
-    for b in x.batches() {
-        w.edit_batch(b) { mut pos, mut _rot, mut size =>
-            for i in 0..pos.len() {
-                pos[i] = eye
-                size[i] = math.Vec3.splat(0.00001)
-            }
-        }
-        w.show_first(b, if on { b.len() } else { 0 })
-    }
+    x.b_holes.rehearse(mut w, eye, on)
+    x.b_flames.rehearse(mut w, eye, on)
+    x.b_drops.rehearse(mut w, eye, on)
+    x.b_stains.rehearse(mut w, eye, on)
+    x.b_puffs.rehearse(mut w, eye, on)
     x.cases.rehearse(mut w, eye, on)
     x.chips.rehearse(mut w, eye, on)
     x.sparks.rehearse(mut w, eye, on)

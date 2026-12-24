@@ -86,10 +86,10 @@ pub struct Gore {
     puffs: Vec<Puff>
     next_puff: u64
     jets: Vec<Jet>
-    beads: bxr.Batch
-    ropes: bxr.Batch
-    marks: bxr.Batch
-    clouds: bxr.Batch
+    beads: bxr.play.Pool
+    ropes: bxr.play.Pool
+    marks: bxr.play.Pool
+    clouds: bxr.play.Pool
     /// The drop behind each one in its rope, this frame.
     behind: Vec<u32>
     rng: bxr.anim.Rng
@@ -122,19 +122,18 @@ pub fn Gore.new(mut w: bxr.World) -> Gore {
     let rope = w.material(bxr.Material { shade: bxr.abi.SHADE_BLOOD, params: math.Vec4.new(1.0, 0.0, 0.0, 0.0) })
     let mark = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1 })
     let cloud = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 4 })
+    let strand = w.mesh(tube_mesh(5, 3))
     let square = w.mesh(bxr.geo.quad(1.0, 1.0))
     w.name_material(blood, "flying blood")
     w.name_material(mark, "splashes")
-    let g = Gore {
+    Gore {
         drops: Vec.filled(DROPS, Drop {}), next: 0, splats: Vec.filled(SPLATS, Splat {}), next_floor: 0, next_wall: 0
         puffs: Vec.filled(PUFFS, Puff {}), next_puff: 0, jets: Vec.filled(JETS, Jet {})
-        beads: w.spawn_batch(bead, blood, DROPS), ropes: w.spawn_batch(w.mesh(tube_mesh(5, 3)), rope, ROPES)
-        marks: w.spawn_batch(square, mark, SPLATS), clouds: w.spawn_batch(square, cloud, PUFFS)
+        beads: bxr.play.Pool.new(mut w, bead, blood, DROPS), ropes: bxr.play.Pool.new(mut w, strand, rope, ROPES)
+        marks: bxr.play.Pool.new(mut w, square, mark, SPLATS), clouds: bxr.play.Pool.new(mut w, square, cloud, PUFFS)
         behind: Vec.filled(DROPS, LOOSE), rng: bxr.anim.Rng.new(5), ground: Ground {}, amount: 1.0, level: 0.0
         gush: 0.0, gush_power: 1.0, gush_last: [LOOSE; 6], gush_owed: 0.0, heard: 0.0, heard_at: math.Vec3.ZERO, near: 0.0, over: [math.Vec3.ZERO; 8], went_over: 0, fresh: 0, time: 0.0
     }
-    for b in [g.beads, g.ropes, g.marks, g.clouds] { w.show_first(b, 0) }
-    g
 }
 
 /// A round tube along +Z, 1 long and 1 in radius, open at both ends because beads cover them.
@@ -420,60 +419,36 @@ priv fn Gore.draw_flying(mut g: Gore, mut w: bxr.World, eye: math.Vec3) {
         let d = g.drops[i]
         if d.live && d.held { g.behind[d.link.to_u64()] = i.to_u32() }
     }
-    let beads: u64 = 0
-    w.edit_batch(g.beads) { mut pos, mut rot, mut size =>
-        for i in 0..DROPS {
-            let d = g.drops[i]
-            if !d.live || d.pos.distance_sq(eye) < clear { continue }
-            let fast = d.vel.length()
-            let roped = d.held || g.behind[i] != LOOSE
-            // Inside a rope that runs straight the two tubes meet, and need nothing over the joint.
-            if d.held && g.behind[i] != LOOSE {
-                let ahead = g.drops[d.link.to_u64()].pos.sub(d.pos)
-                let back = d.pos.sub(g.drops[g.behind[i].to_u64()].pos)
-                let along = ahead.dot(back)
-                if along > 0.0 && along * along > 0.95 * ahead.length_sq() * back.length_sq() { continue }
-            }
-            // Faster ones are longer and thinner. In a rope they are as thin as it is there.
-            let free = if roped { 0.0 } else { 1.0 }
-            let long = d.thick * (1.0 + smaller(fast * 0.40, 2.0) * free)
-            let thin = d.thick / (1.0 + 0.45 * free)
-            pos[beads] = d.pos
-            rot[beads] = if fast > 0.05 { towards(d.vel.scale(1.0 / fast)) } else { math.Quat.IDENTITY }
-            size[beads] = v3(d.size * thin, d.size * thin, d.size * long)
-            beads += 1
-        }
-    }
-    w.show_first(g.beads, beads)
-    let ropes: u64 = 0
-    w.edit_batch(g.ropes) { mut pos, mut rot, mut size =>
-        for i in 0..DROPS {
-            let d = g.drops[i]
-            if ropes >= ROPES { break }
-            if !d.live || !d.held || d.pos.distance_sq(eye) < clear { continue }
-            let o = g.drops[d.link.to_u64()]
-            let far = larger(o.pos.distance(d.pos), 0.0005)
-            pos[ropes] = d.pos
-            rot[ropes] = towards(o.pos.sub(d.pos).scale(1.0 / far))
-            size[ropes] = v3(d.size * d.thick, o.size * o.thick, far)
-            ropes += 1
-        }
-    }
-    w.show_first(g.ropes, ropes)
-    ropes = 0
-    let bends = w.colors(g.ropes)
     for i in 0..DROPS {
         let d = g.drops[i]
-        if ropes >= ROPES { break }
-        if !d.live || !d.held || d.pos.distance_sq(eye) < clear { continue }
-        let k = d.link.to_u64()
-        let far = larger(g.drops[k].pos.distance(d.pos), 0.0005)
-        let turn = towards(g.drops[k].pos.sub(d.pos).scale(1.0 / far))
-        let (ax, ay) = lean(turn, g.runs(i))
-        let (bx, by) = lean(turn, g.runs(k))
-        bends[ropes] = bxr.rgba(ax, ay, bx, by)
-        ropes += 1
+        if !d.live || d.pos.distance_sq(eye) < clear { continue }
+        // Inside a rope that runs straight the two tubes meet, and need nothing over the joint.
+        let straight = false
+        if d.held {
+            let k = d.link.to_u64()
+            let o = g.drops[k]
+            let ahead = o.pos.sub(d.pos)
+            if g.behind[i] != LOOSE {
+                let back = d.pos.sub(g.drops[g.behind[i].to_u64()].pos)
+                let along = ahead.dot(back)
+                straight = along > 0.0 && along * along > 0.95 * ahead.length_sq() * back.length_sq()
+            }
+            let far = larger(ahead.length(), 0.0005)
+            let turn = towards(ahead.scale(1.0 / far))
+            let (ax, ay) = lean(turn, g.runs(i))
+            let (bx, by) = lean(turn, g.runs(k))
+            g.ropes.put(bxr.play.Stamp { at: d.pos, rot: turn, size: v3(d.size * d.thick, o.size * o.thick, far), tint: bxr.rgba(ax, ay, bx, by) })
+        }
+        if straight { continue }
+        // Faster ones are longer and thinner. In a rope they are as thin as it is there.
+        let fast = d.vel.length()
+        let free = if d.held || g.behind[i] != LOOSE { 0.0 } else { 1.0 }
+        let long = d.thick * (1.0 + smaller(fast * 0.40, 2.0) * free)
+        let thin = d.thick / (1.0 + 0.45 * free)
+        g.beads.put(bxr.play.Stamp { at: d.pos, rot: if fast > 0.05 { towards(d.vel.scale(1.0 / fast)) } else { math.Quat.IDENTITY }, size: v3(d.size * thin, d.size * thin, d.size * long) })
     }
+    g.beads.draw(mut w)
+    g.ropes.draw(mut w)
 }
 
 /// The turn that takes +Z to `d`.
@@ -485,77 +460,35 @@ priv fn towards(d: math.Vec3) -> math.Quat {
 }
 
 priv fn Gore.draw_marks(mut g: Gore, mut w: bxr.World, dt: f32) {
-    let n: u64 = 0
-    for i in 0..SPLATS { if g.splats[i].live { g.splats[i].age += dt } }
-
-    w.edit_batch(g.marks) { mut pos, mut rot, mut size =>
-        for i in 0..SPLATS {
-            let s = g.splats[i]
-            if !s.live { continue }
-            pos[n] = s.pos
-            rot[n] = s.rot
-            size[n] = s.size
-            n += 1
-        }
-    }
-    w.show_first(g.marks, n)
-    n = 0
-    let ages = w.params(g.marks)
     for i in 0..SPLATS {
         if !g.splats[i].live { continue }
-        ages[n] = g.splats[i].age
-        n += 1
-    }
-    n = 0
-    let tints = w.colors(g.marks)
-    for i in 0..SPLATS {
+        g.splats[i].age += dt
         let s = g.splats[i]
-        if !s.live { continue }
         // Those that will be written over next are already going.
         let wait = if i < ON_FLOOR { (i + ON_FLOOR - g.next_floor) % ON_FLOOR } else { (i - ON_FLOOR + ON_WALL - g.next_wall) % ON_WALL }
         let shown = smaller((wait.to_f32() + 1.0) / 8.0, 1.0)
-        tints[n] = bxr.rgba(s.seed, s.run, unit((s.age - 7.0) / 45.0), shown * 0.97)
-        n += 1
+        g.marks.put(bxr.play.Stamp { at: s.pos, rot: s.rot, size: s.size, tint: bxr.rgba(s.seed, s.run, unit((s.age - 7.0) / 45.0), shown * 0.97), param: s.age })
     }
+    g.marks.draw(mut w)
 }
 
 priv fn Gore.draw_puffs(mut g: Gore, mut w: bxr.World, eye: math.Vec3, dt: f32) {
-    let n: u64 = 0
-    for i in 0..PUFFS {
-        if g.puffs[i].age >= g.puffs[i].life { continue }
-        g.puffs[i].age += dt
-        g.puffs[i].pos = g.puffs[i].pos.add(g.puffs[i].vel.scale(dt))
-        g.puffs[i].vel = g.puffs[i].vel.scale(1.0 - 3.0 * dt)
-    }
-
-    w.edit_batch(g.clouds) { mut pos, mut rot, mut size =>
-        for i in 0..PUFFS {
-            let p = g.puffs[i]
-            if p.age >= p.life { continue }
-            let u = p.age / p.life
-            pos[n] = p.pos
-            rot[n] = bxr.ui.facing(p.pos, eye)
-            size[n] = math.Vec3.splat(p.size * (0.5 + 1.1 * std.f32.sqrt(u)))
-            n += 1
-        }
-    }
-    w.show_first(g.clouds, n)
-    n = 0
-    let ages = w.params(g.clouds)
-    for i in 0..PUFFS {
-        if g.puffs[i].age >= g.puffs[i].life { continue }
-        ages[n] = if g.puffs[i].sheet { 0.02 + g.puffs[i].age * 0.8 } else { -1.0 - g.puffs[i].seed * 6.0 - g.puffs[i].age }
-        n += 1
-    }
-    n = 0
-    let tints = w.colors(g.clouds)
     for i in 0..PUFFS {
         let p = g.puffs[i]
         if p.age >= p.life { continue }
+        p.age += dt
+        p.pos = p.pos.add(p.vel.scale(dt))
+        p.vel = p.vel.scale(1.0 - 3.0 * dt)
+        g.puffs[i] = p
+        if p.age >= p.life { continue }
         let u = p.age / p.life
-        tints[n] = bxr.rgba(p.seed, 0.0, 0.0, if p.sheet { smaller((1.0 - u) * 2.2, 0.92) } else { 0.62 * (1.0 - u) * smaller(u * 12.0, 1.0) })
-        n += 1
+        g.clouds.put(bxr.play.Stamp {
+            at: p.pos, rot: bxr.ui.facing(p.pos, eye), size: math.Vec3.splat(p.size * (0.5 + 1.1 * std.f32.sqrt(u)))
+            tint: bxr.rgba(p.seed, 0.0, 0.0, if p.sheet { smaller((1.0 - u) * 2.2, 0.92) } else { 0.62 * (1.0 - u) * smaller(u * 12.0, 1.0) })
+            param: if p.sheet { 0.02 + p.age * 0.8 } else { -1.0 - p.seed * 6.0 - p.age }
+        })
     }
+    g.clouds.draw(mut w)
 }
 
 /// Arteries pump: hard and then hardly at all, a little weaker each time.
@@ -616,14 +549,8 @@ priv fn Gore.erupt(mut g: Gore, dt: f32) {
 
 /// Shows as much as it ever will, too small to see, so that no buffer grows during play.
 pub fn Gore.rehearse(mut g: Gore, mut w: bxr.World, at: math.Vec3, on: bool) {
-    let tiny = math.Vec3.splat(0.00001)
-    for b in [g.beads, g.ropes, g.marks, g.clouds] {
-        w.edit_batch(b) { mut pos, mut _rot, mut size =>
-            for i in 0..pos.len() {
-                pos[i] = at
-                size[i] = tiny
-            }
-        }
-        w.show_first(b, if on { b.len() } else { 0 })
-    }
+    g.beads.rehearse(mut w, at, on)
+    g.ropes.rehearse(mut w, at, on)
+    g.marks.rehearse(mut w, at, on)
+    g.clouds.rehearse(mut w, at, on)
 }

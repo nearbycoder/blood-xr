@@ -9,7 +9,7 @@ pub struct Glows {
     pub material: bxr.MaterialId
     /// For people who don't want flashes: `flash` is faint, and slow to come.
     pub calm: bool = false
-    batch: bxr.Batch
+    pool: Pool
     priv all: Vec<Glow>
     priv next: u64 = 0
     /// Those asked for in this frame alone.
@@ -31,19 +31,8 @@ pub fn Glows.new(mut w: bxr.World, most: u64 = 16, round: bool = false) -> Glows
     })
     w.name_material(material, "soft light")
     let mesh = w.mesh(disc(round))
-    Glows { material, batch: pool(mut w, mesh, material, most), all: Vec.filled(most, Glow {}) }
+    Glows { material, pool: Pool.new(mut w, mesh, material, most), all: Vec.filled(most, Glow {}) }
 }
-
-/// A batch that shows nothing yet and that no ray finds.
-fn pool(mut w: bxr.World, mesh: bxr.MeshId, material: bxr.MaterialId, most: u64) -> bxr.Batch {
-    let b = w.spawn_batch(mesh, material, most)
-    w.show_first(b, 0)
-    for i in 0..most { if w.batch_entity(b, i) is .Some(e) { w.set_pickable(e, false) } }
-    b
-}
-
-/// The place of the next one in a pool of `n`.
-fn after(i: u64, n: u64) -> u64 { if i + 1 < n { i + 1 } else { 0 } }
 
 /// A soft light at `at` that drifts with `vel`, grows by `grow` metres and fades over `life`. `color` above 1 is
 /// brighter, and a very dark one is smoke with light on it. It comes in the first `rise` of its life, 0 to 1.
@@ -75,98 +64,61 @@ pub fn Glows.live(g: Glows) -> u64 {
     n
 }
 
-/// What it shows now: its colour, and how bright that is.
-priv fn Glow.light(h: Glow) -> math.Vec3 {
+/// Puts one that is alive where it is now, turned to the eye.
+priv fn Glows.put(mut g: Glows, h: Glow, eye: math.Vec3) {
     let u = h.age / h.life
     let come = if u < h.rise { u / h.rise } else { 1.0 }
-    h.tint.scale((1.0 - u) * (1.0 - u) * come)
+    let c = h.tint.scale((1.0 - u) * (1.0 - u) * come)
+    // A tint goes no higher than 1. The rest of it is its own number.
+    let top = larger(larger(c.x, c.y), larger(c.z, 0.0001))
+    g.pool.put(Stamp { at: h.at, rot: bxr.ui.facing(h.at, eye), size: math.Vec3.splat(h.size + h.grow * std.f32.sqrt(u)), tint: bxr.rgba(c.x / top, c.y / top, c.z / top, 1.0), param: top - 1.0 })
 }
 
 /// Moves and draws them, turned to the eye. Call it once a frame, after what adds to them.
 pub fn Glows.step(mut g: Glows, mut w: bxr.World, eye: math.Vec3, dt: f32) {
-    let most = g.all.len()
-    let spots = std.num.min(g.spotted, most)
-    for i in 0..most {
-        let h = g.all[i]
-        if h.age >= h.life { continue }
-        h.age += dt
-        h.at = h.at.add(h.vel.scale(dt))
-        h.vel = h.vel.scale(1.0 - smaller(2.0 * dt, 1.0))
-        g.all[i] = h
-    }
-    let n: u64 = 0
-    w.edit_batch(g.batch) { mut pos, mut rot, mut size =>
-        for i in 0..spots + most {
-            let h = if i < spots { g.spots[i] } else { g.all[i - spots] }
-            if h.age >= h.life || n >= most { continue }
-            pos[n] = h.at
-            rot[n] = bxr.ui.facing(h.at, eye)
-            size[n] = math.Vec3.splat(h.size + h.grow * std.f32.sqrt(h.age / h.life))
-            n += 1
-        }
-    }
-    w.show_first(g.batch, n)
-    n = 0
-    let hues = w.colors(g.batch)
-    for i in 0..spots + most {
-        let h = if i < spots { g.spots[i] } else { g.all[i - spots] }
-        if h.age >= h.life || n >= most { continue }
-        let c = h.light()
-        let top = larger(larger(c.x, c.y), larger(c.z, 0.0001))
-        hues[n] = bxr.rgba(c.x / top, c.y / top, c.z / top, 1.0)
-        n += 1
-    }
-    n = 0
-    let glares = w.params(g.batch)
-    for i in 0..spots + most {
-        let h = if i < spots { g.spots[i] } else { g.all[i - spots] }
-        if h.age >= h.life || n >= most { continue }
-        let c = h.light()
-        glares[n] = larger(larger(c.x, c.y), larger(c.z, 0.0001)) - 1.0
-        n += 1
-    }
+    let spots = g.spotted
     g.spotted = 0
+    for i in 0..spots + g.all.len() {
+        let h = if i < spots { g.spots[i] } else { g.all[i - spots] }
+        if h.age >= h.life { continue }
+        if i >= spots {
+            h.age += dt
+            h.at = h.at.add(h.vel.scale(dt))
+            h.vel = h.vel.scale(1.0 - smaller(2.0 * dt, 1.0))
+            g.all[i - spots] = h
+            if h.age >= h.life { continue }
+        }
+        g.put(h, eye)
+    }
+    g.pool.draw(mut w)
 }
 
 /// Shows as many as there will ever be at `at`, too small to see, or hides them again. Done once in a world's first
 /// frame, no buffer has to grow during play.
-pub fn Glows.rehearse(g: Glows, mut w: bxr.World, at: math.Vec3, on: bool) { fill(mut w, g.batch, at, on) }
-
-fn fill(mut w: bxr.World, b: bxr.Batch, at: math.Vec3, on: bool) {
-    w.edit_batch(b) { mut pos, mut _rot, mut size =>
-        for i in 0..pos.len() {
-            pos[i] = at
-            size[i] = math.Vec3.splat(0.00001)
-        }
-    }
-    w.show_first(b, if on { b.len() } else { 0 })
-}
+pub fn Glows.rehearse(mut g: Glows, mut w: bxr.World, at: math.Vec3, on: bool) { g.pool.rehearse(mut w, at, on) }
 
 /// A disc of light one metre in radius that fades to nothing at its edge, facing +Z. Its normals are what makes
 /// `SHADE_GLOW` fade.
 @inline(never)
 priv fn disc(round: bool) -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
-    let rings: u64 = 9
-    let sides: u64 = 22
-    let _ = m.vertex(math.Vec3.ZERO, math.Vec3.Z, 0.5, 0.5)
-    for r in 1..rings + 1 {
+    let rings: u32 = 9
+    let sides: u32 = 22
+    for r in 0..rings + 1 {
         let far = r.to_f32() / rings.to_f32()
-        // Falls off so softly that the bright ones show no edge either.
-        let b = if round { std.f32.pow(1.0 - far * far, 1.5) } else { std.f32.pow(1.0 - far, 1.7) - 0.007 * far }
+        // To the power of 1.5, or 1.75: so softly that the bright ones show no edge either. `pow` is large.
+        let left = 1.0 - if round { far * far } else { far }
+        let b = left * std.f32.sqrt(left) * if round { 1.0 } else { std.f32.sqrt(std.f32.sqrt(left)) }
         for s in 0..sides {
             let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
-            let n = math.Vec3.Z.scale(b).add(v3(-sn, cs, 0.0).scale(std.f32.sqrt(1.0 - b * b)))
-            let _ = m.vertex(v3(cs * far, sn * far, 0.0), n, 0.5, 0.5)
+            let away = std.f32.sqrt(1.0 - b * b)
+            let _ = m.vertex(v3(cs * far, sn * far, 0.0), v3(-sn * away, cs * away, b), 0.5, 0.5)
+            if r == 0 { continue }
+            // To the ring inside it, of which the first is all one point.
+            let a = r * sides + s
+            let next = r * sides + (s + 1) % sides
+            for t in [(a - sides, a, next), (a - sides, next, next - sides)] { if r > 1 || t.1 == a { m.triangle(t.0, t.1, t.2) } }
         }
     }
-    let n = sides.to_u32()
-    for s in 0..n { m.triangle(0, 1 + s, 1 + (s + 1) % n) }
-    for r in 0..(rings - 1).to_u32() { for s in 0..n {
-        let a = 1 + r * n + s
-        let b = 1 + r * n + (s + 1) % n
-        m.triangle(a, a + n, b + n)
-        m.triangle(a, b + n, b)
-    } }
     m
 }
