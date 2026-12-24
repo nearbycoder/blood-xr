@@ -14,7 +14,7 @@ const places = [...list.matchAll(/^ *Place \{ name: "([^"]*)", folder: "([^"]*)"
 /** What visitors are offered: the site's list. A world that isn't in it has no door, whatever the hall knows of it. */
 const offered = read(JSON.parse(readFileSync(new URL('../site/worlds.json', demos), 'utf8')));
 /** Worlds that aren't for visitors, and the atrium itself. */
-const NOT_SHOWN = ['atrium', 'bench-world', 'blank', 'graveshift', 'brickyard'];
+const NOT_SHOWN = ['atrium', 'bench-world', 'blank'];
 
 test('every small world in the hall has a name, a place of its own and a kind', () => {
   assert.equal(places.length, Number(/PLACES: \[Place; (\d+)\]/.exec(list)[1]), 'a line that this test can\'t read');
