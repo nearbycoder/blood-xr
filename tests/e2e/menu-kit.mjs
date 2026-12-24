@@ -14,6 +14,8 @@ export const SPOTS = {
   room: [-0.1025, -0.021], leave: [0.1025, -0.021],
   moving: [-0.13665, -0.105], picture: [0, -0.105], things: [0.13665, -0.105], change: [0, 0.112], restore: [0, 0.037], head: [-0.173, 0.19],
   auto: [-0.1025, 0.1], smooth: [0.1025, 0.1], balanced: [-0.1025, 0.004], sharp: [0.1025, 0.004],
+  // On the page of all worlds: what one comes for, a card, and the way to the hall under them.
+  group: (n) => [(n - 1) * 0.13665, TOP - 0.108], world: (n) => [((n % 3) - 1) * 0.13665, TOP - 0.198 - Math.floor(n / 3) * 0.106], hall: [0, TOP - 0.397],
   // On the page of the person's own worlds, from the top of the pool, when there are one or two.
   card: (n) => [(n - 0.5) * 0.205, TOP - 0.147], save: [-0.1025, TOP - 0.314], fresh: [0.1025, TOP - 0.314], turn: (n) => [0.114 + 0.059 * n, 0.19],
   grip: [0.05, -0.315], pin: [-0.19, -0.315],
@@ -167,7 +169,8 @@ export async function travel(page, site = '') {
   const home = async (at) => {
     await button();
     if (!(await page.evaluate(() => me.isOpen()))) throw new Error('☰ opened nothing');
-    await page.evaluate(async (at) => { await me.frames(40); me.ahead(); await me.ray(at); }, at);
+    await page.evaluate(async (at) => { await me.frames(40); me.ahead(); await me.ray(at); await me.frames(30); }, at);
+    await page.evaluate((at) => me.ray(at), SPOTS.hall);
     await arrive('atrium');
   };
   await page.evaluate(() => { window.ridden = app.session; ridden.addEventListener('end', () => { window.ended = true; }); });

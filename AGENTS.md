@@ -52,7 +52,9 @@ prints a package's signatures.
 - Pass arrays read in a hot loop as parameters of their own. Reached through a struct, the compiler
   reloads them each time round, which cost culling 10%.
 - `std.f32.max` and `min` branch for NaN. In a hot loop write `if a > b { a } else { b }`.
-- `sort_unstable` on `u64` adds about 30 KB of wasm.
+- `sort_unstable` on `u64` adds about 30 KB of wasm, and `str.split` 13 KB.
+- What is called in many places is copied into each of them. `@inline(never)` on such a function, and a table in
+  place of thirty calls, took 110 KB off the atrium. Look for the largest with `node tools/live/publish.mjs <id> --symbols`.
 - A package that doesn't compile can fail the build of others in the workspace. `--publish` builds apart.
 - `World.song` plays a file and `Frame.beat` follows it. `tools/songs/chart.mjs` finds the beat of one.
 - `Vec.pop` and `swap_remove` can fail; `truncate` can't.

@@ -5,6 +5,7 @@ import { MOST, VERSION, WorldFault, asOf, begin, card, empty, isId, line, read, 
 import { bring, fileName, pack, unpack } from '../../host/worlds/file.js';
 import { MenuPage } from '../../host/worlds/menu.js';
 import { Shelf } from '../../host/worlds/shelf.js';
+import { here, places, read as listed } from '../../host/places.js';
 import { PICTURE, database, full } from './worlds-kit.mjs';
 
 test('a world comes back as it was', () => {
@@ -203,6 +204,40 @@ test('the headset\'s menu is told of six at a time, and does only what it can as
   assert.deepEqual(last().slice(1, 3), ['0 8 0 0 1', 'Kept as Harbour. You start here next time.']);
   page.show();
   assert.deepEqual([last(), did.at(-1)], [['@worlds', 'open'], 'show']);
+});
+
+test('the site\'s own worlds: what is odd in the list is left out, and the hall itself', () => {
+  assert.deepEqual(listed([{ id: 'kerf', name: 'Kerf', group: 'play', fresh: true, line: 'Cut.' }, { id: 'odd', group: 'elsewhere' }, { id: 'atrium' }, { id: 'aside', hidden: true }, { id: '../../evil' }, null, 7]), [
+    { id: 'kerf', name: 'Kerf', group: 'play', fresh: true, line: 'Cut.' },
+    { id: 'odd', name: 'odd', group: 'play', fresh: false, line: '' },
+  ]);
+  for (const bad of [null, {}, 'kerf']) assert.deepEqual(listed(bad), []);
+});
+
+test('the headset\'s menu shows the site\'s worlds by group, and goes into the one pressed', async (t) => {
+  const all = [...Array.from({ length: 8 }, (_, i) => ({ id: `game-${i}`, name: `Game ${i}`, group: 'play' })), { id: 'pool', name: 'Pool', group: 'wander' }];
+  let asked = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => (String(url).endsWith('site/worlds.json') ? (asked++, Response.json(all)) : new Response(null, { status: 404 })));
+  const said = [], went = [], soon = [];
+  const page = new MenuPage({ app: {
+    menu: { tell: (key, text) => said.push([key, ...text.split('\n')]) },
+    isIn: (id) => id === 'game-1', enterWorld: async (id) => went.push(id), expectWorld: (id) => soon.push(id),
+  } });
+  await page.asked('#worlds/all/0/0');
+  assert.deepEqual(said.at(-1), ['@worlds', '0 8 2 0 0 all', '', ...all.slice(0, 6).map((w) => w.name)]);
+  page.soon('#worlds/enter/3');
+  await page.asked('#worlds/enter/3');
+  // Past the end is the last page.
+  await page.asked('#worlds/all/0/600');
+  assert.deepEqual(said.at(-1), ['@worlds', '6 8 0 0 0 all', '', 'Game 6', 'Game 7']);
+  for (const odd of ['#worlds/enter/2', '#worlds/enter/', '#worlds/enter/game-1', '#worlds/all/3/0', '#worlds/all/0']) await page.asked(odd);
+  await page.asked('#worlds/all/1/0');
+  assert.deepEqual(said.at(-1), ['@worlds', '0 1 0 0 1 all', '', 'Pool']);
+  await page.asked('#worlds/all/2/0');
+  assert.deepEqual(said.at(-1), ['@worlds', '0 0 0 0 2 all', 'Nothing here yet.']);
+  assert.deepEqual([went, soon, asked], [['game-3'], ['game-3'], 1]);
+  assert.equal(await here(), all.map((w) => w.id).join(' '));
+  assert.equal((await places()).length, 9);
 });
 
 test('a name that is taken gets a number', async () => {

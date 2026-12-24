@@ -39,6 +39,9 @@ const isWorld = (href) => href.startsWith(WORLDS) && href.indexOf('/', WORLDS.le
 /** Whether this page is one of the site's own worlds and nothing else, so that another may take its place. */
 export const onWorldPage = () => globalThis.self === globalThis.top && isWorld(location.href);
 
+/** Whether what runs with this base is the hall that leads to all the others. */
+export const isHall = (base) => isWorld(base) && new URL('.', base).href === new URL('atrium/', WORLDS).href;
+
 /** The folder of the world an app runs, or null when it isn't one of the site's own. */
 export const startOf = (app) => (app.base && isWorld(app.base) ? app.base.slice(WORLDS.length).split('/')[0] : null);
 

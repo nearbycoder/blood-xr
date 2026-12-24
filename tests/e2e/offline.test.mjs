@@ -19,7 +19,7 @@ const TYPES = {
 /** A copy of the site as it would be published, under a subfolder, on a server that can be cut off. */
 async function publish(t) {
   const site = mkdtempSync(join(tmpdir(), 'blood-xr-'));
-  for (const part of ['host', 'assets', 'demos/hello', 'dist/hello.wasm', 'dist/menu.wasm']) cpSync(join(root, part), join(site, part), { recursive: true });
+  for (const part of ['host', 'assets', 'demos/hello', 'dist/hello.wasm', 'dist/menu.wasm', 'site/worlds.json']) cpSync(join(root, part), join(site, part), { recursive: true });
   const folder = join(site, 'demos/hello');
   const build = () => makeInstallable({ folder, root: site });
   const asked = [];

@@ -1,4 +1,5 @@
-/// "Your worlds" in the headset: the person's own, six at a time, with their pictures. The list is the
+/// "Your worlds" in the headset: the person's own, six at a time, with their pictures. And "All worlds": those
+/// of the site, in the groups that `host/places.js` names. Both lists are the
 /// host's, in `host/worlds/menu.js`. This asks for things with links that begin with `#worlds/`, such as
 /// `#worlds/open/2`, and is told what to show under the key [`SHELF`]. The pictures are one texture of the
 /// host's, three across and two down.
@@ -21,6 +22,11 @@ const BUTTONS: f32 = 0.314
 const NEWS: f32 = 0.368
 /// A question stands where the pictures were.
 const ASKED: f32 = 0.2
+/// Among all worlds the groups stand above the cards, which are lower for it, and the way to the hall below.
+const GROUP_ROW: f32 = 0.108
+const LOWER: f32 = 0.079
+const HALL_ROW: f32 = 0.397
+const GROUPS: [str; 3] = ["Play", "Wander", "Make"]
 const NAME_SIZE: f32 = 0.0108
 /// How far a name stands in from the edges of the picture above it.
 const INSET: f32 = 0.004
@@ -49,6 +55,11 @@ struct Yours {
     wanted: bool = false
     /// The host has said something since the page was laid out.
     heard: bool = false
+    /// The site has a list of its worlds, so that "All worlds" can show them.
+    doors: bool = false
+    /// The page is that one, and which group it shows.
+    all: bool = false
+    group: u64 = 0
 }
 
 fn Yours.new(mut w: bxr.World, look: Look) -> Yours {
@@ -67,13 +78,14 @@ fn Yours.new(mut w: bxr.World, look: Look) -> Yours {
 }
 
 /// The page has come up: whatever it showed the last time may have changed.
-fn Yours.begin(mut y: Yours, mut w: bxr.World) {
+fn Yours.begin(mut y: Yours, mut w: bxr.World, all: bool) {
     y.wanted = false
+    y.all = all
     y.names = []
     y.first = 0
     y.total = 0
     y.news = ""
-    ask(mut w, .Turn(0))
+    ask(mut w, if all { .All(y.group, 0) } else { .Turn(0) })
 }
 
 /// A flat picture with round corners, that shows all of its texture.
@@ -104,6 +116,7 @@ fn Yours.told(mut y: Yours, key: [u8], value: [u8]) -> bool {
     if k != SHELF { return false }
     let v = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return true }
     if v == "open" { y.wanted = true; return true }
+    if v == "doors" || v == "no doors" { y.doors = v == "doors"; return true }
     let lines = v.split("\n")
     if lines[0] == "ask" {
         if lines.len() < 3 { return true }
@@ -115,16 +128,19 @@ fn Yours.told(mut y: Yours, key: [u8], value: [u8]) -> bool {
     }
     let n = lines[0].split(" ")
     if lines.len() < 2 || n.len() < 5 { return true }
+    // The other list, which was asked for before somebody turned to this one.
+    if y.all != (n.len() == 6 && n[5] == "all") { return true }
+    if y.all { y.group = std.num.min(number(n[4]), 2) }
     y.first = number(n[0])
     y.total = number(n[1])
     y.here = number(n[2])
     y.drawn = number(n[3])
-    y.own = number(n[4]) == 1
+    if !y.all { y.own = number(n[4]) == 1 }
     y.news = lines[1].clone()
     y.names = []
     for i in 2..lines.len() { if y.names.len() < SHOWN { y.names.push(lines[i].clone()) } }
     // The last few of a long list stand where the others stood.
-    y.many = if y.total > SHOWN { SHOWN } else { y.names.len() }
+    if !y.all { y.many = if y.total > SHOWN { SHOWN } else { y.names.len() } }
     y.heard = true
     true
 }
@@ -152,7 +168,12 @@ priv fn card_at(i: u64, many: u64) -> math.Vec2 {
     math.Vec2.new(((i % 3).to_f32() - 1.0) * 0.13665, TALL * 0.5 - FIRST_ROW - (i / 3).to_f32() * NEXT_ROW)
 }
 
-priv fn Yours.grown(y: Yours) -> f32 { if y.many <= 2 { BIG } else { 1.0 } }
+priv fn Yours.grown(y: Yours) -> f32 { if y.many <= 2 && !y.all { BIG } else { 1.0 } }
+
+/// The middle of a card on the page as it is.
+fn Yours.card(y: Yours, i: u64) -> math.Vec2 {
+    if y.all { card_at(i, SHOWN).sub(math.Vec2.new(0.0, LOWER)) } else { card_at(i, y.many) }
+}
 
 /// How much higher the buttons and the news are, because there is only one row of small cards.
 priv fn lift(many: u64) -> f32 { if many == 3 { NEXT_ROW } else { 0.0 } }
@@ -164,6 +185,7 @@ priv fn buttons_at(many: u64) -> f32 { TALL * 0.5 - BUTTONS + lift(many) }
 fn Yours.lay(mut y: Yours, mut p: Pages, mut w: bxr.World, k: Known) {
     y.heard = false
     let leaving = k.has(bxr.abi.MENU_LEAVING)
+    if y.all { y.lay_all(mut p, mut w, leaving); return }
     p.head(mut w, "Your worlds")
     if y.question != "" {
         // Nothing but this, so that a press meant for a world can't be an answer.
@@ -196,6 +218,31 @@ fn Yours.lay(mut y: Yours, mut p: Pages, mut w: bxr.World, k: Known) {
     }
 }
 
+/// The site's worlds: a group, up to six of it, and the hall that has them all.
+priv fn Yours.lay_all(mut y: Yours, mut p: Pages, mut w: bxr.World, leaving: bool) {
+    p.head(mut w, if leaving { "Opening…" } else { "All worlds" })
+    y.said.show(mut w, false)
+    if y.total > SHOWN {
+        p.button(mut w, .Ask(.All(y.group, y.first - std.num.min(y.first, SHOWN))), at(0.114, 0.19), SMALL, able(y.first > 0), "←")
+        p.button(mut w, .Ask(.All(y.group, y.first + SHOWN)), at(0.173, 0.19), SMALL, able(y.first + SHOWN < y.total), "→")
+    }
+    for g in 0..3u64 {
+        p.button(mut w, .Ask(.All(g, 0)), at((g.to_f32() - 1.0) * 0.13665, TALL * 0.5 - GROUP_ROW), THIRD, if y.group == g { .Hot } else { .Plain }, GROUPS[g])
+    }
+    for i in 0..SHOWN {
+        let on = i < y.names.len()
+        if on {
+            p.button(mut w, .Ask(.Enter(i)), y.card(i), CARD, if y.here == i + 1 { .Hot } else { able(!leaving) }, "")
+            y.labels[i].set(mut w, fitted(y.names[i], NAME_SIZE, SHOT.x - INSET * 2.0))
+        }
+        y.labels[i].show(mut w, on)
+        w.set_shown(y.pictures[i], on && (y.drawn >> i.to_u32()) & 1 == 1)
+    }
+    p.button(mut w, .Home, at(0.0, TALL * 0.5 - HALL_ROW), WHOLE, able(!leaving), "Go to the hall")
+    y.asked.set(mut w, y.news)
+    y.asked.show(mut w, y.news != "")
+}
+
 fn Yours.hide(mut y: Yours, mut w: bxr.World) {
     y.said.show(mut w, false)
     y.asked.show(mut w, false)
@@ -209,7 +256,7 @@ fn Yours.hide(mut y: Yours, mut w: bxr.World) {
 fn Yours.place(y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, scale: f32) {
     let grown = y.grown()
     for i in 0..y.names.len() {
-        let c = card_at(i, y.many)
+        let c = y.card(i)
         let sunk = p.sunk_at(c)
         let e = y.pictures[i]
         w.set_pos(e, base.point(math.Vec3.new(c.x, c.y + SHOT_UP * grown, FACE + RISE + 0.0006 - sunk).scale(scale)))
@@ -222,7 +269,7 @@ fn Yours.place(y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, scale
 fn Yours.write(mut y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, size: f32) {
     let grown = y.grown()
     for i in 0..y.names.len() {
-        let c = card_at(i, y.many)
+        let c = y.card(i)
         // In the middle of what the picture leaves of the card.
         let under = (SHOT_UP - (SHOT.y + CARD.y) * 0.5) * 0.5 * grown
         let at = math.Vec3.new(c.x - SHOT.x * 0.5 * grown + INSET, c.y + under, FACE + RISE + 0.0008 - p.sunk_at(c))
@@ -242,6 +289,9 @@ enum Wish {
     Save
     /// To the question.
     Answer(bool)
+    /// A group of the site's worlds, six from there on, and one of those shown.
+    All(u64, u64)
+    Enter(u64)
 }
 
 /// Has a world got ready that a hand rests on.
@@ -249,6 +299,7 @@ fn likely(mut w: bxr.World, wish: Wish) {
     match wish {
         .Open(i) => w.expect("#worlds/open/${i}")
         .New => w.expect("#worlds/new")
+        .Enter(i) => w.expect("#worlds/enter/${i}")
         _ => {}
     }
 }
@@ -259,6 +310,8 @@ fn ask(mut w: bxr.World, wish: Wish) {
         .Open(i) => w.navigate("#worlds/open/${i}")
         .New => w.navigate("#worlds/new")
         .Save => w.navigate("#worlds/save")
+        .All(group, from) => w.navigate("#worlds/all/${group}/${from}")
+        .Enter(i) => w.navigate("#worlds/enter/${i}")
         .Answer(yes) => w.navigate(if yes { "#worlds/yes" } else { "#worlds/no" })
     }
 }

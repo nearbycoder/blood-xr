@@ -15,7 +15,7 @@ export const lacking = ['blood', 'wasm-ld'].find((c) => spawnSync(c, ['--version
 export function copy(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'bxr-tools-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const part of ['engine', 'demos/hello', 'host', 'tools', 'assets', 'templates', 'docs', 'package.json', 'package.lock', 'workspace.blood']) {
+  for (const part of ['engine', 'demos/hello', 'host', 'tools', 'assets', 'templates', 'docs', 'site/worlds.json', 'package.json', 'package.lock', 'workspace.blood']) {
     cpSync(join(root, part), join(dir, part), { recursive: true });
   }
   // The lock names every member, and this copy has fewer.

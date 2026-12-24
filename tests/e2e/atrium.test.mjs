@@ -2,8 +2,11 @@
 // the visitor achieved is read from the frame the page draws: the head's place in the building, and
 // how much there is to draw.
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
+import { IN_VIEWS } from '../../host/abi.js';
+import { read } from '../../host/places.js';
+import { inHall } from '../../tools/site.mjs';
 import { open } from './browser.mjs';
 
 mkdirSync('dist/shots', { recursive: true });
@@ -11,6 +14,23 @@ mkdirSync('dist/shots', { recursive: true });
 const FLAT = { width: 1280, height: 720 };
 /** Middles of the buttons along the bottom of a 1280 by 720 page. */
 const BAR = { court: [465, 696], engine: [552, 696], frame: [640, 696], workshop: [727, 696], headsets: [814, 696] };
+
+/** Where people arrive, which the racks curve about. */
+const HERE = [0, 0, 4.8];
+/** The first arch's small world, the button that shows somebody their own worlds, and the first place of the games. */
+const ARCH = [-7.08, 1.58, -1.8];
+const YOURS = [2.57, 1.0, 3.54];
+const GAME = [-0.911, 1.338, 1.994];
+/** The newest game this build has, which is what stands there. */
+const offered = read(JSON.parse(readFileSync('site/worlds.json', 'utf8'))).map((w) => w.id);
+const newest = inHall().filter((w) => w.group === 'play' && offered.includes(w.id)).at(-1).id;
+
+/** Where a point in the building is on the page. */
+const onPage = (page, at) => page.evaluate(([[x, y, z], view]) => {
+  const m = (o, v) => [0, 1, 2, 3].map((r) => v.reduce((sum, n, c) => sum + app.x.input[o + c * 4 + r] * n, 0));
+  const [a, b, , w] = m(view + 16, m(view, [x, y, z, 1]));
+  return w > 0 ? [(a / w + 1) * innerWidth / 2, (1 - b / w) * innerHeight / 2] : null;
+}, [at, IN_VIEWS]);
 
 /** Waits for a picture, and puts the page's app where the checks below can read it. */
 const ready = (page) => page.waitForFunction(() => {
@@ -50,10 +70,9 @@ const shot = (page, name) => page.screenshot({ path: `dist/shots/atrium-${name}.
 test('the bar walks to each room, and the floor takes a click', async (t) => {
   const { page, errors } = await visit(t);
   await shot(page, 'court');
-  // A place on the floor to the left of the pool.
-  await press(page, [330, 560]);
-  await page.waitForFunction(() => app.x.input[8] < -0.8);
-  assert.ok((await head(page))[2] < 4);
+  // A place on the floor past the racks, before the pool.
+  await press(page, await onPage(page, [-0.7, 0, 1.25]));
+  await arrive(page, -0.7, 1.25);
   // Each room, where one stands in it, and which way one looks.
   for (const [room, x, z, east, south] of [
     ['engine', -4.55, -16, 0, -1], ['frame', -7.4, 3.1, -1, 0], ['workshop', 4.55, -16, 0, -1], ['headsets', 7.9, 3.1, 1, 0], ['court', 0, 4.8, 0, -1],
@@ -68,9 +87,16 @@ test('the bar walks to each room, and the floor takes a click', async (t) => {
   assert.deepEqual(errors, []);
 });
 
-test('beside the pool the page shows somebody their own worlds', async (t) => {
+test('at the end of the racks the page shows somebody their own worlds', async (t) => {
   const { page, errors } = await visit(t);
-  await press(page, [207, 500]);
+  // It is beside the last rack, a little to the right of what one sees at first.
+  await page.mouse.move(640, 300);
+  await page.mouse.down();
+  await page.mouse.move(240, 300, { steps: 10 });
+  await page.mouse.up();
+  await page.waitForTimeout(300);
+  await shot(page, 'yours-stand');
+  await press(page, await onPage(page, YOURS));
   const list = page.locator('blood-xr dialog[aria-labelledby="title"]');
   await list.locator('.said', { hasText: 'None yet' }).waitFor();
   assert.ok((await head(page))[2] > 4.7, 'and nobody went anywhere');
@@ -166,8 +192,33 @@ test('the frame room switches skipping of rooms off and on', async (t) => {
 test('pressing a small world opens it', async (t) => {
   const { page } = await visit(t);
   const left = page.waitForURL('**/demos/hello/', { waitUntil: 'commit' });
-  await press(page, [28, 372]);
+  await press(page, await onPage(page, ARCH));
   await left;
+});
+
+test('the newest game is the first on the left, a press away', async (t) => {
+  const { page } = await visit(t);
+  const left = page.waitForURL(`**/demos/${newest}/`, { waitUntil: 'commit' });
+  await press(page, await onPage(page, GAME));
+  await left;
+});
+
+test('a world that this site doesn\'t have has no door here', async (t) => {
+  const { page, errors } = await visit(t);
+  const links = () => page.evaluate(() => [...document.querySelectorAll('nav a:not([hidden])')].map((a) => a.pathname.split('/').at(-2)).filter((id) => id !== 'atrium'));
+  assert.deepEqual((await links()).sort(), offered.toSorted());
+  // The same hall on a site with three of them, and no game.
+  await page.route('**/site/worlds.json', (route) => route.fulfill({ json: ['hello', 'heart', 'capillary'].map((id) => ({ id, name: id })) }));
+  await page.reload();
+  await ready(page);
+  await page.waitForTimeout(400);
+  await shot(page, 'three');
+  assert.deepEqual((await links()).sort(), ['capillary', 'heart', 'hello']);
+  const before = page.url();
+  await press(page, await onPage(page, GAME));
+  await page.waitForTimeout(700);
+  assert.equal(page.url(), before);
+  assert.deepEqual(errors, []);
 });
 
 test('a phone held upright gets the panel as a sheet, and a finger works it', async (t) => {
@@ -229,13 +280,13 @@ test('controllers teleport, open the list of rooms and choose one', async (t) =>
   const { page, errors } = await wear(t, 'immersive-vr');
   await shot(page, 'vr');
   assert.ok(Math.abs((await head(page))[2] - 4.8) < 0.05);
-  // Over the hint, which must not get in the way of the arc.
-  await aim(page, 'controllers.right', [0.2, 1.3, -0.3], [0.9, 1.2, -1.3]);
+  // Over the hint, which must not get in the way of the arc, and down between the racks.
+  await aim(page, 'controllers.right', [0.1, 1.3, -0.3], [0.06, 1.1, -1.3]);
   await page.evaluate(() => headset.controllers.right.updateAxes('thumbstick', 0, -1));
   await page.waitForTimeout(500);
   await shot(page, 'vr-arc');
   await page.evaluate(() => headset.controllers.right.updateAxes('thumbstick', 0, 0));
-  await page.waitForFunction(() => app.x.input[10] < 4.2);
+  await page.waitForFunction(() => app.x.input[10] < 4.2, null, { timeout: 5000 });
   // Y belongs to the agent, so only B opens the list.
   const draws = () => page.evaluate(() => app.renderer.stats.triangles);
   const shut = await draws();
@@ -256,10 +307,10 @@ test('controllers teleport, open the list of rooms and choose one', async (t) =>
   assert.deepEqual(errors, []);
 });
 
-test('beside the pool the headset\'s menu shows somebody their own worlds', async (t) => {
+test('at the end of the racks the headset\'s menu shows somebody their own worlds', async (t) => {
   const { page, errors } = await wear(t, 'immersive-vr');
   await page.waitForFunction(() => app.menu);
-  await aim(page, 'controllers.right', [0.2, 1.3, -0.2], [-1.95, 0.99, -2.7]);
+  await aim(page, 'controllers.right', [0.2, 1.3, -0.2], YOURS.map((v, i) => v - HERE[i]));
   await page.waitForTimeout(400);
   await shot(page, 'vr-yours-aim');
   assert.ok(!(await page.evaluate(() => app.menu.open)));
@@ -295,11 +346,11 @@ test('a bare hand points at the map and pinches to go there', async (t) => {
 
 test('a small world opens in the headset, and the session goes on', async (t) => {
   const { page, errors } = await wear(t, 'immersive-vr');
-  // The first arch holds hello.
-  await aim(page, 'controllers.right', [0.2, 1.5, -0.3], [-7.08, 1.58, -6.2]);
+  await aim(page, 'controllers.right', [0.2, 1.5, -0.3], GAME.map((v, i) => v - HERE[i]));
   await page.waitForTimeout(300);
+  await shot(page, 'vr-game-aim');
   await button(page, 'right', 'trigger');
-  await page.waitForFunction(() => location.pathname.endsWith('/demos/hello/') && document.title.startsWith('Hello'));
+  await page.waitForFunction((id) => location.pathname.endsWith(`/demos/${id}/`) && app.x && app.base.endsWith(`/demos/${id}/`), newest);
   await page.waitForTimeout(500);
   // Still in the headset, once the new page's own code has loaded.
   await page.waitForFunction(() => document.querySelector('blood-xr').app?.session, null, { timeout: 8000 });

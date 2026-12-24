@@ -43,7 +43,8 @@ your room. If you say no to hands, use controllers.
 To go to another world, change the picture or leave, press **☰** on the left controller. With bare hands, or
 if the browser doesn't report that button, turn the inside of your left wrist to your face, or the back of the
 hand with the left controller, and press the drop that comes out with your other hand. Holding the left stick
-in works too. **All worlds** takes you to the hall without leaving VR.
+in works too. **All worlds** shows them by what you came for: Play, Wander or Make. Press a picture to go straight
+there, or **Go to the hall** under them. You don't leave VR for either.
 
 **Real world** shows you your own room, with the menu still there, and the world waits for you. The headset may
 show the browser for a moment on the way, and may ask to use its cameras the first time. **Leave VR** ends it and
