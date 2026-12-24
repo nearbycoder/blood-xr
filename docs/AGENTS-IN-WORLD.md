@@ -445,6 +445,10 @@ The Playground, the Workbench and people's own new worlds do this. An own world 
 
 What a rule or your own code moves every frame, such as a door, should push loose things and not go through them. Say `w.lead(e, true)` before it starts and `w.lead(e, false)` when it stands again, and set its place as usual. Hands can't take it meanwhile. It isn't stopped by what is in its way.
 
+## Guns and zombies
+
+The engine has them, in a few lines of code: [ARMS.md](ARMS.md).
+
 ## Give your experience its own verbs
 
 Declare them in `game.blood`, and answer them in `tool`:

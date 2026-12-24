@@ -1,0 +1,409 @@
+/// The shapes of the dead: parts on joints, like a puppet. Limbs run along -Z from their root with their
+/// front towards +Y; what stands up faces -Z. All of it is for somebody 1.72 m tall.
+namespace bxr.arms
+
+// The parts, each one mesh and one draw however many of the dead there are.
+pub const P_HEAD: u64 = 0
+pub const P_JAW: u64 = 1
+pub const P_EYES: u64 = 2
+pub const P_TEETH: u64 = 3
+pub const P_CHEST: u64 = 4
+pub const P_RIBS: u64 = 5
+pub const P_HIPS: u64 = 6
+pub const P_UPPER: u64 = 7
+pub const P_FOREARM: u64 = 8
+pub const P_HAND: u64 = 9
+pub const P_THIGH: u64 = 10
+pub const P_SHIN: u64 = 11
+pub const P_BOOT: u64 = 12
+pub const P_HAIR: u64 = 13
+pub const P_HAT: u64 = 14
+pub const P_STUMP: u64 = 15
+pub const P_SHADOW: u64 = 16
+pub const P_LID: u64 = 17
+pub const P_LANTERN: u64 = 18
+pub const P_FLAME: u64 = 19
+pub const P_BELL: u64 = 20
+pub const P_HEART: u64 = 21
+pub const P_LEFT_HAND: u64 = 22
+pub const PARTS: u64 = 23
+
+priv fn bump(d: math.Vec3, at: math.Vec3, wide: f32) -> f32 {
+    let far = d.distance_sq(at.normalize_or_zero()) / (wide * wide)
+    std.f32.exp(-far * 1.6)
+}
+
+/// Pushes the lower edge of cloth up and down, as if it were torn. `edge` is the vertices past which z.
+priv fn tear(mut m: bxr.geo.Mesh, edge: f32, far: f32, seed: u32) {
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        if (edge < 0.0 && p.z > edge) || (edge > 0.0 && p.z < edge) { continue }
+        let k = (std.f32.atan2(p.y, p.x) * 3.2).to_i32()
+        m.set_position(i, v3(p.x, p.y, p.z + (bxr.geo.unit(bxr.geo.hash2(seed, k, 1)) - 0.65) * far * if edge < 0.0 { -1.0 } else { 1.0 }))
+    }
+}
+
+/// Stands a skin whose rings were stacked along Z upright, its front to -Z.
+priv fn upright(m: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    let out = bxr.geo.Mesh.new()
+    out.append(m, put(math.Vec3.ZERO, math.Quat.from_rotation_x(-std.f32.HALF_PI)))
+    out
+}
+
+/// A face that the skin has drawn tight over: sockets, cheekbones, no nose to speak of.
+priv fn head_mesh() -> bxr.geo.Mesh {
+    // More corners in the face than at the back.
+    let ball = bxr.geo.sphere(1.0, 26, 15)
+    for i in 0..ball.vertex_count() {
+        let p = ball.position(i)
+        let r = std.f32.hypot(p.x, p.z)
+        let a = std.f32.atan2(p.x, -p.z)
+        let (s, c) = std.f32.sin_cos(a - 0.42 * std.f32.sin(a))
+        ball.set_position(i, v3(s * r, p.y, -c * r))
+    }
+    let m = bxr.geo.Mesh.new()
+    for i in 0..ball.vertex_count() {
+        let d = ball.position(i).normalize_or_zero()
+        let mirror = v3(d.x.abs(), d.y, d.z)
+        let socket = bump(mirror, v3(0.40, 0.08, -0.91), 0.235)
+        let nose = bump(mirror, v3(0.0, -0.20, -0.98), 0.115)
+        let low = ramp(-0.05, -0.85, d.y)
+        let deep = bxr.geo.fbm3(5, d.scale(5.0), 3) * 0.0035
+        let swell = bump(mirror, v3(0.34, 0.34, -0.88), 0.24) * 0.011 + bump(mirror, v3(0.62, -0.20, -0.75), 0.22) * 0.012 + bump(mirror, v3(0.0, 0.03, -1.0), 0.12) * 0.009
+        let sunk = socket * 0.036 + nose * 0.022 + bump(mirror, v3(0.74, -0.48, -0.46), 0.30) * 0.014 + bump(mirror, v3(0.92, 0.16, -0.36), 0.28) * 0.008
+        let r = 1.0
+        let p = v3(d.x * 0.079 * (1.0 - 0.26 * low), d.y * 0.112, d.z * if d.z > 0.0 { 0.104 } else { 0.096 * (1.0 - 0.10 * low) }).scale(r).add(d.scale(swell - sunk + deep))
+        let open = 1.0 - 0.97 * unit(socket * 1.7) - 0.85 * unit(nose * 1.3) - 0.55 * bump(mirror, v3(0.74, -0.48, -0.46), 0.30)
+        // It ends at the upper teeth. The jaw hangs below, and between them is the dark.
+        if p.y < -0.060 {
+            let over = -0.060 - p.y
+            p = v3(p.x * (1.0 - over * 1.5), -0.060 - over * 0.12, p.z)
+            open = smaller(open, 0.22)
+        }
+        let _ = m.vertex(p, d, unit(open), 0.0)
+    }
+    for i in ball.indices { m.indices.push(i) }
+    // Normals from the shape itself, whose light and grain have to be put back.
+    let uvs: Vec<math.Vec2> = []
+    for i in 0..m.vertex_count() { uvs.push(m.uv(i)) }
+    let sums: Vec<math.Vec3> = Vec.filled(m.vertex_count(), math.Vec3.ZERO)
+    for t in 0..m.triangle_count() {
+        let a = m.indices[t * 3].to_u64()
+        let b = m.indices[t * 3 + 1].to_u64()
+        let c = m.indices[t * 3 + 2].to_u64()
+        let n = m.position(b).sub(m.position(a)).cross(m.position(c).sub(m.position(a)))
+        for k in [a, b, c] { sums[k] = sums[k].add(n) }
+    }
+    // The sphere may repeat a corner, so corners in one place share a normal.
+    for i in 0..m.vertex_count() {
+        let n = math.Vec3.ZERO
+        for k in 0..m.vertex_count() { if m.position(k).distance_sq(m.position(i)) < 1.0e-9 { n = n.add(sums[k]) } }
+        m.set_normal(i, n.normalize_or_zero())
+        m.set_uv(i, uvs[i])
+    }
+    // The neck, which goes with the head.
+    m.append(upright(skin([
+        Ring { z: -0.170, y: -0.028, wide: 0.050, high: 0.048, open: 0.4 }, Ring { z: -0.130, y: -0.024, wide: 0.043, high: 0.042, open: 0.8 }
+        Ring { z: -0.085, y: -0.022, wide: 0.041, high: 0.042, open: 0.5 }, Ring { z: -0.040, y: -0.026, wide: 0.045, high: 0.048, open: 0.1 }
+    ], Skin { sides: 8, rough: 0.004, fine: 34.0, shut: false })))
+    m
+}
+
+priv fn teeth_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..9u64 {
+        // Not all of them are left.
+        if i == 2 || i == 7 { continue }
+        let a = (i.to_f32() - 4.0) * 0.27
+        let (s, c) = std.f32.sin_cos(a)
+        let long = 0.014 + 0.006 * bxr.geo.unit(bxr.geo.hash2(2, i.to_i32(), 0))
+        m.append(plain(bxr.geo.cuboid(v3(0.0098, long, 0.006)), 0.9), put(v3(s * 0.046, -0.062 - long * 0.4, -0.036 - c * 0.047), math.Quat.from_rotation_y(-a)))
+    }
+    m
+}
+
+priv fn jaw_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    pipe(mut m, [
+        v3(0.060, -0.030, 0.012), v3(0.057, -0.068, -0.006), v3(0.044, -0.094, -0.044), v3(0.021, -0.104, -0.078), v3(0.0, -0.107, -0.086)
+        v3(-0.021, -0.104, -0.078), v3(-0.044, -0.094, -0.044), v3(-0.057, -0.068, -0.006), v3(-0.060, -0.030, 0.012)
+    ], 0.0135, 0.0135, 5, 0.95)
+    // The floor of the mouth.
+    m.append(skin([Ring { z: -0.080, y: -0.106, wide: 0.022, high: 0.008, open: 0.3 }, Ring { z: -0.040, y: -0.100, wide: 0.044, high: 0.010, open: 0.3 }, Ring { z: 0.010, y: -0.090, wide: 0.040, high: 0.014, open: 0.3 }], Skin { sides: 8 }))
+    m
+}
+
+/// A burial coat that has been in the ground. Its origin is where the neck begins.
+priv fn chest_mesh() -> bxr.geo.Mesh {
+    let coat = skin([
+        Ring { z: -0.560, wide: 0.120, high: 0.080, open: 0.0 }, Ring { z: -0.770, wide: 0.206, high: 0.150, open: 0.05 }, Ring { z: -0.780, wide: 0.218, high: 0.162, open: 0.8 }
+        Ring { z: -0.660, y: 0.002, wide: 0.202, high: 0.146, open: 0.9 }, Ring { z: -0.540, y: 0.003, wide: 0.180, high: 0.124 }, Ring { z: -0.420, wide: 0.146, high: 0.098 }
+        Ring { z: -0.340, y: 0.004, wide: 0.146, high: 0.099 }, Ring { z: -0.250, y: 0.006, wide: 0.163, high: 0.110 }, Ring { z: -0.160, y: 0.000, wide: 0.186, high: 0.119 }
+        Ring { z: -0.090, y: -0.010, wide: 0.204, high: 0.112 }, Ring { z: -0.042, y: -0.018, wide: 0.202, high: 0.092 }, Ring { z: -0.010, y: -0.022, wide: 0.150, high: 0.074 }
+        Ring { z: 0.018, y: -0.022, wide: 0.070, high: 0.066 }, Ring { z: 0.050, y: -0.018, wide: 0.072, high: 0.070 }, Ring { z: 0.046, y: -0.018, wide: 0.058, high: 0.056, open: 0.3 }, Ring { z: 0.010, y: -0.018, wide: 0.044, high: 0.044, open: 0.05 }
+    ], Skin { sides: 16, rough: 0.0085, fine: 13.0, seed: 3, axis: 0.0 })
+    for i in 0..coat.vertex_count() {
+        let p = coat.position(i)
+        // The hem is in rags.
+        if p.z < -0.70 {
+            let k = (std.f32.atan2(p.y, p.x) * 3.2).to_i32()
+            // Cut away in front, as such coats were, with the tails behind.
+            let front = ramp(0.02, 0.14, p.y) * (1.0 - ramp(0.09, 0.20, p.x.abs()))
+            coat.set_position(i, v3(p.x, p.y, p.z + (bxr.geo.unit(bxr.geo.hash2(8, k, 1)) - 0.35) * 0.17 + 0.20 * front))
+        }
+        // It hangs open over the breastbone, where it is dark.
+        if p.y > 0.04 && p.x.abs() < 0.062 && p.z > -0.40 && p.z < -0.05 {
+            let k = 1.0 - (p.x.abs() / 0.062)
+            coat.set_position(i, v3(p.x, p.y - 0.034 * k, p.z))
+            coat.set_uv(i, math.Vec2.new(0.18, 0.0))
+        }
+    }
+    let m = upright(coat)
+    // The edges where it hangs open.
+    for s in [-1.0f32, 1.0] {
+        pipe(mut m, [v3(s * 0.050, 0.020, -0.050), v3(s * 0.066, -0.060, -0.108), v3(s * 0.064, -0.160, -0.121), v3(s * 0.052, -0.280, -0.113), v3(s * 0.034, -0.400, -0.103)], 0.0090, 0.0050, 5)
+    }
+    m
+}
+
+/// What is left behind the coat.
+priv fn ribs_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    pipe(mut m, [v3(0.0, -0.050, -0.090), v3(0.0, -0.150, -0.106), v3(0.0, -0.250, -0.098)], 0.0115, 0.0080, 5)
+    for i in 0..5u64 {
+        let y = -0.070 - i.to_f32() * 0.047
+        for s in [-1.0f32, 1.0] { pipe(mut m, [v3(0.0, y + 0.010, -0.102), v3(s * 0.034, y, -0.112), v3(s * 0.064, y - 0.012, -0.096), v3(s * 0.088, y - 0.022, -0.060)], 0.0074, 0.0052, 4, 0.95) }
+    }
+    m
+}
+
+priv fn hips_mesh() -> bxr.geo.Mesh {
+    upright(skin([
+        Ring { z: -0.120, wide: 0.150, high: 0.098, open: 0.4 }, Ring { z: -0.070, wide: 0.168, high: 0.112 }, Ring { z: 0.000, wide: 0.160, high: 0.108 }, Ring { z: 0.070, wide: 0.142, high: 0.096 }, Ring { z: 0.090, wide: 0.130, high: 0.088, open: 0.3 }
+    ], Skin { sides: 16, rough: 0.006, fine: 16.0, seed: 5, axis: 0.0 }))
+}
+
+priv fn sleeve(rings: [Ring], edge: f32, far: f32, seed: u32, sides: u64) -> bxr.geo.Mesh {
+    let m = skin(rings, Skin { sides, rough: 0.0055, fine: 19.0, seed })
+    tear(mut m, edge, far, seed)
+    m
+}
+
+priv fn hand_mesh() -> bxr.geo.Mesh {
+    let m = skin([
+        Ring { z: 0.010, wide: 0.021, high: 0.017 }, Ring { z: -0.020, wide: 0.029, high: 0.015 }, Ring { z: -0.060, wide: 0.036, high: 0.014 }, Ring { z: -0.080, wide: 0.032, high: 0.011 }
+    ], Skin { sides: 8, rough: 0.002, fine: 50.0 })
+    // Long fingers, bent like claws.
+    for i in 0..4u64 {
+        let x = -0.027 + i.to_f32() * 0.018
+        let long = 0.9 + 0.12 * (1.5 - (i.to_f32() - 1.5).abs())
+        let out = (i.to_f32() - 1.5) * 0.010
+        pipe(mut m, [v3(x, 0.002, -0.072), v3(x + out, 0.010, -0.072 - 0.040 * long), v3(x + out * 1.7, -0.006, -0.072 - 0.072 * long), v3(x + out * 1.9, -0.030, -0.072 - 0.090 * long)], 0.0088, 0.0042, 4)
+    }
+    pipe(mut m, [v3(-0.024, -0.002, -0.022), v3(-0.050, -0.010, -0.050), v3(-0.052, -0.026, -0.080)], 0.0098, 0.0050, 4)
+    m
+}
+
+/// The same shape for the other side.
+fn mirrored(m: bxr.geo.Mesh) -> bxr.geo.Mesh {
+    let out = bxr.geo.Mesh.new()
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let uv = m.uv(i)
+        let _ = out.vertex(v3(-p.x, p.y, p.z), v3(-n.x, n.y, n.z), uv.x, uv.y)
+    }
+    for t in 0..m.triangle_count() { out.triangle(m.indices[t * 3], m.indices[t * 3 + 2], m.indices[t * 3 + 1]) }
+    out
+}
+
+priv fn boot_mesh() -> bxr.geo.Mesh {
+    let m = skin([
+        Ring { z: 0.070, y: -0.040, wide: 0.030, high: 0.026 }, Ring { z: 0.050, y: -0.034, wide: 0.041, high: 0.038 }, Ring { z: 0.000, y: -0.030, wide: 0.044, high: 0.044 }
+        Ring { z: -0.060, y: -0.042, wide: 0.044, high: 0.034 }, Ring { z: -0.120, y: -0.050, wide: 0.049, high: 0.027 }, Ring { z: -0.165, y: -0.052, wide: 0.043, high: 0.023 }, Ring { z: -0.185, y: -0.054, wide: 0.024, high: 0.015 }
+    ], Skin { sides: 9, boxy: 0.3, rough: 0.003, fine: 26.0 })
+    m.append(upright(skin([Ring { z: -0.030, wide: 0.044, high: 0.046, y: -0.008 }, Ring { z: 0.050, wide: 0.047, high: 0.050 }, Ring { z: 0.090, wide: 0.055, high: 0.058 }, Ring { z: 0.088, wide: 0.044, high: 0.046, open: 0.1 }], Skin { sides: 9, rough: 0.003, fine: 26.0, shut: false })))
+    m
+}
+
+priv fn hair_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..10u64 {
+        let u = bxr.geo.unit(bxr.geo.hash2(31, i.to_i32(), 0))
+        let turn = (i.to_f32() / 10.0 - 0.5) * 5.0 + u * 0.3 + std.f32.PI
+        let (s, c) = std.f32.sin_cos(turn)
+        let long = 0.10 + 0.13 * bxr.geo.unit(bxr.geo.hash2(31, i.to_i32(), 1))
+        // From the crown, over the side of the skull, and down.
+        pipe(mut m, [v3(s * 0.020, 0.112, -c * 0.026 + 0.012), v3(s * 0.066, 0.082, -c * 0.080 + 0.008), v3(s * 0.090, 0.020, -c * 0.106 + 0.010), v3(s * 0.094, 0.020 - long, -c * 0.108 + 0.016)], 0.0190, 0.0030, 4, 0.9)
+    }
+    m
+}
+
+/// A tall hat that was slept on.
+priv fn hat_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([
+        math.Vec2.new(0.0, 0.0), math.Vec2.new(0.140, 0.000), math.Vec2.new(0.146, 0.006), math.Vec2.new(0.138, 0.012), math.Vec2.new(0.092, 0.010)
+        math.Vec2.new(0.088, 0.060), math.Vec2.new(0.092, 0.120), math.Vec2.new(0.101, 0.168), math.Vec2.new(0.096, 0.176), math.Vec2.new(0.0, 0.180)
+    ], 14)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let up = p.y / 0.18
+        // Bent over to one side, with a dent, and a brim that droops before and behind.
+        let brim = larger(std.f32.hypot(p.x, p.z) - 0.10, 0.0)
+        m.set_position(i, v3(p.x + 0.032 * up * up, p.y - brim * p.z.abs() * 3.0 - 0.018 * up * larger(p.x * 9.0, 0.0), p.z + 0.012 * up * std.f32.sin(p.x * 40.0)))
+    }
+    plain(move m, 1.0)
+}
+
+/// Where something came off: torn, with the end of a bone. Points along -Z, about 5 cm in radius.
+priv fn stump_mesh() -> bxr.geo.Mesh {
+    let m = skin([
+        Ring { z: 0.020, wide: 0.046, high: 0.046 }, Ring { z: -0.012, wide: 0.053, high: 0.050 }, Ring { z: -0.030, wide: 0.040, high: 0.037 }, Ring { z: -0.036, wide: 0.022, high: 0.020, open: 0.5 }
+    ], Skin { sides: 11, rough: 0.013, fine: 40.0, seed: 6 })
+    pipe(mut m, [v3(0.004, 0.003, -0.020), v3(0.006, 0.004, -0.050), v3(0.010, 0.002, -0.066)], 0.0125, 0.0080, 7)
+    m
+}
+
+priv fn lid_mesh() -> bxr.geo.Mesh {
+    // Six corners, a raised panel, a rim and a cross.
+    let outline = [math.Vec2.new(-0.17, -0.82), math.Vec2.new(0.17, -0.82), math.Vec2.new(0.29, 0.42), math.Vec2.new(0.19, 0.80), math.Vec2.new(-0.19, 0.80), math.Vec2.new(-0.29, 0.42)]
+    let m = bxr.geo.Mesh.new()
+    m.append(plain(bxr.geo.extrude(outline, 0.032), 1.0), math.Transform.IDENTITY)
+    let inner: Vec<math.Vec2> = []
+    for p in outline { inner.push(math.Vec2.new(p.x * 0.80, p.y * 0.90)) }
+    m.append(plain(bxr.geo.extrude(inner, 0.018), 1.0), moved(v3(0.0, 0.0, -0.025)))
+    block(mut m, v3(0.050, 0.62, 0.016), v3(0.0, 0.18, -0.040), 0.004, math.Quat.IDENTITY, 1.0, 0.0)
+    block(mut m, v3(0.250, 0.050, 0.016), v3(0.0, 0.30, -0.041), 0.004, math.Quat.IDENTITY, 1.0, 1.0)
+    for y in [-0.45f32, -0.10, 0.55] { block(mut m, v3(0.40, 0.045, 0.020), v3(0.0, y, 0.026), 0.004, math.Quat.IDENTITY, 0.7, 1.0) }
+    m
+}
+
+/// A storm lantern without its light, hung by its ring at the origin.
+priv fn lantern_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    m.append(plain(bxr.geo.lathe([math.Vec2.new(0.0, -0.30), math.Vec2.new(0.075, -0.30), math.Vec2.new(0.082, -0.285), math.Vec2.new(0.074, -0.262), math.Vec2.new(0.052, -0.252), math.Vec2.new(0.0, -0.250)], 16)))
+    m.append(plain(bxr.geo.lathe([math.Vec2.new(0.0, -0.105), math.Vec2.new(0.066, -0.105), math.Vec2.new(0.070, -0.095), math.Vec2.new(0.036, -0.066), math.Vec2.new(0.026, -0.040), math.Vec2.new(0.0, -0.036)], 16)))
+    for i in 0..5u64 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / 5.0)
+        pipe(mut m, [v3(s * 0.062, -0.262, c * 0.062), v3(s * 0.070, -0.180, c * 0.070), v3(s * 0.060, -0.100, c * 0.060)], 0.0045, 0.0045, 5)
+    }
+    pipe(mut m, [v3(0.060, -0.100, 0.0), v3(0.052, -0.030, 0.0), v3(0.0, 0.004, 0.0), v3(-0.052, -0.030, 0.0), v3(-0.060, -0.100, 0.0)], 0.0045, 0.0045, 6)
+    m
+}
+
+/// A church bell with its yoke, hung by its top at the origin, a little over half a metre high.
+priv fn bell_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let bell = bxr.geo.lathe([
+        math.Vec2.new(0.0, -0.56), math.Vec2.new(0.225, -0.60), math.Vec2.new(0.262, -0.645), math.Vec2.new(0.284, -0.640), math.Vec2.new(0.268, -0.585), math.Vec2.new(0.222, -0.480)
+        math.Vec2.new(0.222, -0.466), math.Vec2.new(0.210, -0.460), math.Vec2.new(0.188, -0.330), math.Vec2.new(0.192, -0.318), math.Vec2.new(0.182, -0.306), math.Vec2.new(0.170, -0.180), math.Vec2.new(0.120, -0.100), math.Vec2.new(0.0, -0.085)
+    ], 36)
+    m.append(plain(move bell))
+    for i in 0..m.vertex_count() { if m.position(i).y < -0.55 && std.f32.hypot(m.position(i).x, m.position(i).z) < 0.24 { m.set_uv(i, math.Vec2.new(0.08, 0.0)) } }
+    for s in [-1.0f32, 1.0] { pipe(mut m, [v3(s * 0.020, -0.090, 0.0), v3(s * 0.062, -0.050, 0.0), v3(s * 0.040, -0.004, 0.0), v3(0.0, 0.010, 0.0)], 0.014, 0.014, 7) }
+    pipe(mut m, [v3(-0.30, 0.0, 0.0), v3(0.0, 0.012, 0.0), v3(0.30, 0.0, 0.0)], 0.026, 0.026, 10)
+    // The clapper.
+    pipe(mut m, [v3(0.0, -0.50, 0.0), v3(0.0, -0.66, 0.0)], 0.014, 0.014, 6, 0.5)
+    m.append(plain(bxr.geo.sphere(0.048, 12, 8), 0.8), moved(v3(0.0, -0.68, 0.0)))
+    m
+}
+
+priv fn heart_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.icosphere(1.0, 3)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let wide = 0.060 + 0.016 * p.y - 0.010 * bump(p, v3(0.0, 1.0, -0.4), 0.5)
+        m.set_position(i, v3(p.x * wide, p.y * 0.078, p.z * 0.050).add(p.scale(0.004 * bxr.geo.simplex3(3, p.scale(3.0)))))
+    }
+    m
+}
+
+fn part_mesh(k: u64) -> bxr.geo.Mesh {
+    match k {
+        P_HEAD => head_mesh()
+        P_JAW => jaw_mesh()
+        P_EYES => {
+            let m = bxr.geo.Mesh.new()
+            for s in [-1.0f32, 1.0] { m.append(bxr.geo.sphere(0.0092, 6, 4), moved(v3(s * 0.0335, 0.009, -0.0690))) }
+            m
+        }
+        P_TEETH => teeth_mesh()
+        P_CHEST => chest_mesh()
+        P_RIBS => ribs_mesh()
+        P_HIPS => hips_mesh()
+        P_UPPER => sleeve([
+            Ring { z: 0.044, wide: 0.030, high: 0.034, open: 0.6 }, Ring { z: 0.020, wide: 0.058, high: 0.062 }, Ring { z: -0.060, wide: 0.060, high: 0.063 }, Ring { z: -0.170, wide: 0.050, high: 0.052 }
+            Ring { z: -0.285, wide: 0.052, high: 0.054 }, Ring { z: -0.360, wide: 0.059, high: 0.060 }, Ring { z: -0.355, wide: 0.048, high: 0.049, open: 0.15 }, Ring { z: -0.300, wide: 0.036, high: 0.036, open: 0.0 }
+        ], -0.33, 0.09, 12, 11)
+        P_FOREARM => skin([
+            Ring { z: 0.030, wide: 0.026, high: 0.027, open: 0.4 }, Ring { z: -0.010, wide: 0.034, high: 0.034, open: 0.6 }, Ring { z: -0.070, wide: 0.036, high: 0.034 }, Ring { z: -0.150, wide: 0.027, high: 0.024 }, Ring { z: -0.220, wide: 0.021, high: 0.018 }, Ring { z: -0.262, wide: 0.023, high: 0.018 }
+        ], Skin { sides: 10, rough: 0.0045, fine: 26.0, seed: 9 })
+        P_HAND => hand_mesh()
+        P_LEFT_HAND => mirrored(hand_mesh())
+        P_THIGH => sleeve([
+            Ring { z: 0.050, wide: 0.070, high: 0.078, open: 0.3 }, Ring { z: 0.000, wide: 0.088, high: 0.096 }, Ring { z: -0.110, wide: 0.082, high: 0.086 }, Ring { z: -0.270, wide: 0.066, high: 0.068 }, Ring { z: -0.400, wide: 0.060, high: 0.064, y: 0.004 }, Ring { z: -0.460, wide: 0.056, high: 0.056, open: 0.5 }
+        ], -9.0, 0.0, 14, 12)
+        P_SHIN => sleeve([
+            Ring { z: 0.050, wide: 0.054, high: 0.058, open: 0.5 }, Ring { z: 0.000, wide: 0.061, high: 0.064, y: 0.004 }, Ring { z: -0.100, wide: 0.060, high: 0.064, y: -0.008 }, Ring { z: -0.230, wide: 0.055, high: 0.057, y: -0.004 }
+            Ring { z: -0.350, wide: 0.066, high: 0.069 }, Ring { z: -0.390, wide: 0.071, high: 0.074 }, Ring { z: -0.385, wide: 0.058, high: 0.061, open: 0.15 }, Ring { z: -0.320, wide: 0.036, high: 0.036, open: 0.0 }
+        ], -0.37, 0.10, 15, 12)
+        P_BOOT => boot_mesh()
+        P_HAIR => hair_mesh()
+        P_HAT => hat_mesh()
+        P_STUMP => stump_mesh()
+        P_SHADOW => {
+            // Drawn as shade by pattern 16: dark in the middle, and nothing at the rim.
+            let m = bxr.geo.disc(1.0, 20)
+            for i in 0..m.vertex_count() {
+                let p = m.position(i)
+                m.set_uv(i, math.Vec2.new(if p.length_sq() < 0.01 { 0.25 } else { 1.0 }, 0.0))
+            }
+            m
+        }
+        P_LID => lid_mesh()
+        P_LANTERN => lantern_mesh()
+        P_FLAME => {
+            let m = bxr.geo.sphere(0.066, 14, 10)
+            for i in 0..m.vertex_count() { m.set_position(i, m.position(i).add(v3(0.0, -0.182, 0.0))) }
+            m
+        }
+        P_BELL => bell_mesh()
+        _ => heart_mesh()
+    }
+}
+
+/// How each part looks. The tint of an instance is its cloth, its skin, its hair.
+fn part_material(k: u64) -> bxr.Material {
+    let made = bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, roughness: 0.9 }
+    match k {
+        P_TEETH | P_RIBS => bxr.Material { roughness: 0.5, color: v3(0.62, 0.52, 0.35), emissive: v3(0.30, 0.20, 0.11), params: math.Vec4.new(0.2, 12.0, 0.02, 0.7), ..made }
+        P_EYES => bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.42, 0.10), emissive: math.Vec3.splat(3.4), params: math.Vec4.new(-0.2, 1.0, 0.0, 0.0) }
+        P_CHEST | P_HIPS | P_UPPER | P_THIGH | P_SHIN => bxr.Material { emissive: v3(0.34, 0.25, 0.20), params: math.Vec4.new(0.0, 12.0, 0.15, 0.95), ..made }
+        P_HAIR => bxr.Material { roughness: 0.7, emissive: v3(0.4, 0.4, 0.4), params: math.Vec4.new(0.0, 11.0, 0.02, 0.8), ..made }
+        P_HAT => bxr.Material { roughness: 0.75, color: v3(0.030, 0.028, 0.032), emissive: v3(0.012, 0.012, 0.013), params: math.Vec4.new(0.12, 12.0, 0.05, 0.6), ..made }
+        P_BOOT => bxr.Material { roughness: 0.55, color: v3(0.050, 0.032, 0.022), emissive: v3(0.09, 0.075, 0.055), params: math.Vec4.new(0.15, 12.0, 0.05, 0.8), ..made }
+        P_STUMP => bxr.Material { roughness: 0.22, color: v3(0.30, 0.012, 0.010), emissive: v3(0.11, 0.004, 0.004), params: math.Vec4.new(0.9, 12.0, 0.018, 0.8), ..made }
+        P_SHADOW => bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, color: math.Vec3.ZERO, params: math.Vec4.new(0.0, 16.0, 1.0, 0.0) }
+        P_LID => bxr.Material { roughness: 0.7, color: v3(0.105, 0.060, 0.034), emissive: v3(0.040, 0.022, 0.013), params: math.Vec4.new(0.12, 2.0, 0.09, 0.9), ..made }
+        P_LANTERN => bxr.Material { roughness: 0.5, metallic: 0.7, color: v3(0.09, 0.085, 0.08), emissive: v3(0.15, 0.07, 0.03), params: math.Vec4.new(0.1, 12.0, 0.04, 0.6), ..made }
+        P_FLAME => bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.50, 0.14), emissive: math.Vec3.splat(3.0), params: math.Vec4.new(-0.3, 1.0, 0.0, 0.0) }
+        P_BELL => bxr.Material { roughness: 0.38, metallic: 0.9, color: v3(0.52, 0.33, 0.14), emissive: v3(0.12, 0.27, 0.20), params: math.Vec4.new(0.2, 12.0, 0.11, 0.55), ..made }
+        P_HEART => bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.055, 0.03), emissive: math.Vec3.splat(3.0), params: math.Vec4.new(0.9, 2.0, 0.0, 0.0) }
+        _ => bxr.Material { roughness: 0.58, emissive: v3(0.44, 0.17, 0.13), params: math.Vec4.new(0.18, 12.0, 0.065, 0.85), ..made }
+    }
+}
+
+/// The parts that share a material use that of the first of them.
+fn same_look(k: u64) -> u64 {
+    match k {
+        P_JAW | P_FOREARM | P_HAND | P_LEFT_HAND => P_HEAD
+        P_RIBS => P_TEETH
+        P_HIPS | P_UPPER | P_THIGH | P_SHIN => P_CHEST
+        _ => k
+    }
+}
+
+const PART_NAMES: [str; 23] = ["head", "jaw", "eyes", "teeth", "coat", "ribs", "hips", "sleeve", "forearm", "hand", "thigh", "shin", "boot", "hair", "hat", "stump", "shadow", "coffin lid", "lantern", "lantern light", "bell", "heart", "left hand"]
+
+/// How many of each part one of the dead has.
+const PART_EACH: [u64; 23] = [1, 1, 1, 2, 1, 1, 1, 2, 2, 1, 2, 2, 2, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1]

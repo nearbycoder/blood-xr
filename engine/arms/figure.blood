@@ -1,0 +1,484 @@
+/// One of the dead: fifteen joints. While it walks they are posed so that a foot on the ground stays where
+/// it is; when it is shot they are let go, and fall as they are pushed.
+namespace bxr.arms
+
+@derive(Copy, Eq)
+pub enum Kind { Walker, Limper, Runner, Crawler, Bearer, Lantern, Ringer }
+
+/// What sets one kind apart. Metres, seconds, and shots of 1.
+@derive(Copy)
+pub struct Traits {
+    pub speed: f32 = 0.75
+    pub health: f32 = 2.0
+    /// Metres in two steps.
+    pub stride: f32 = 0.95
+    /// How far the chest leans forward, in radians.
+    pub lean: f32 = 0.22
+    pub crouch: f32 = 0.03
+    pub sway: f32 = 0.035
+    pub lift: f32 = 0.09
+    /// 0 arms hang, 1 arms reach.
+    pub reach: f32 = 0.8
+    pub tall: f32 = 1.0
+    /// What the lid takes before it breaks.
+    pub shield: f32 = 0.0
+    /// Seconds from raising its arms to the blow.
+    pub windup: f32 = 0.75
+}
+
+pub fn Kind.traits(k: Kind) -> Traits {
+    match k {
+        .Walker => Traits {}
+        .Limper => Traits { speed: 0.55, health: 2.6, stride: 0.80, lean: 0.30, sway: 0.075, reach: 0.45 }
+        .Runner => Traits { speed: 2.5, health: 1.1, stride: 1.85, lean: 0.48, crouch: 0.07, sway: 0.03, lift: 0.22, reach: 0.25, tall: 0.95, windup: 0.5 }
+        .Crawler => Traits { speed: 0.85, health: 1.4, stride: 0.75, reach: 1.0, windup: 0.6 }
+        .Bearer => Traits { speed: 0.55, health: 2.4, stride: 0.80, lean: 0.10, reach: 0.0, tall: 1.06, shield: 5.0 }
+        .Lantern => Traits { speed: 0.80, health: 2.0, lean: 0.16, reach: 0.1 }
+        .Ringer => Traits { speed: 0.42, health: 34.0, stride: 1.15, lean: 0.12, crouch: 0.05, sway: 0.06, lift: 0.12, reach: 0.0, tall: 1.72, windup: 1.2 }
+    }
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Walker => "walker", .Limper => "limper", .Runner => "runner", .Crawler => "crawler", .Bearer => "coffin bearer", .Lantern => "lantern bearer", .Ringer => "bell-ringer" }
+}
+
+pub fn kind_named(s: str) -> Option<Kind> {
+    for k in [Kind.Walker, Kind.Limper, Kind.Runner, Kind.Crawler, Kind.Bearer, Kind.Lantern, Kind.Ringer] { if k.name() == s { return .Some(k) } }
+    .None
+}
+
+// Joints.
+pub const HEAD: u64 = 0
+pub const NECK: u64 = 1
+pub const PELVIS: u64 = 2
+pub const SHOULDER: u64 = 3
+pub const ELBOW: u64 = 5
+pub const WRIST: u64 = 7
+pub const HIP: u64 = 9
+pub const KNEE: u64 = 11
+pub const ANKLE: u64 = 13
+const JOINTS: u64 = 15
+
+// What can be hit; the `part` of a `Body` and of a `Hit`. Left, then right.
+pub const AT_HEAD: u32 = 0
+pub const AT_CHEST: u32 = 1
+pub const AT_BELLY: u32 = 2
+pub const AT_UPPER: u32 = 3
+pub const AT_FOREARM: u32 = 5
+pub const AT_THIGH: u32 = 7
+pub const AT_SHIN: u32 = 9
+pub const AT_LID: u32 = 11
+pub const AT_LANTERN: u32 = 12
+pub const AT_BELL: u32 = 13
+pub const AT_HEART: u32 = 14
+
+const SPINE: f32 = 0.47
+const THIGH: f32 = 0.43
+const SHIN: f32 = 0.42
+const ARM: f32 = 0.285
+const FOREARM: f32 = 0.262
+const HIP_UP: f32 = 0.945
+
+@derive(Copy, Eq)
+pub enum State { Gone, Rising, Coming, Striking, Fallen }
+
+@derive(Copy)
+pub struct Dead {
+    pub kind: Kind = .Walker
+    pub state: State = .Gone
+    /// Seconds in this state.
+    pub t: f32 = 0.0
+    /// On the ground, and which way it goes.
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub face: f32 = 0.0
+    pub health: f32 = 2.0
+    /// What has come off, a bit for every `AT_*`.
+    pub lost: u32 = 0
+    /// How much of its speed it has now.
+    pub pace: f32 = 1.0
+    pub tall: f32 = 1.0
+    /// Counts the times this place was used, so that an old number isn't taken for a new body.
+    pub life: u32 = 0
+    /// 0 to 1: raises what it carries over its head.
+    pub raise: f32 = 0.0
+    /// Its heart shows and can be hit.
+    pub open: bool = false
+    pub shield: f32 = 0.0
+    /// Seconds it is still stunned.
+    pub stun: f32 = 0.0
+    /// What each arm and each leg still takes before it comes off.
+    limbs: [f32; 4] = [0.0; 4]
+    phase: f32 = 0.0
+    seed: f32 = 0.0
+    wide: f32 = 1.0
+    skin: u32 = 0xffff_ffff
+    cloth: u32 = 0xffff_ffff
+    trousers: u32 = 0xffff_ffff
+    hair: u32 = 0xffff_ffff
+    /// 0 hair, 1 a hat, 2 bald.
+    top: u32 = 0
+    ribs: bool = false
+    /// Knocked back, in metres a second.
+    push: math.Vec3 = math.Vec3.ZERO
+    /// How the chest and the head are thrown by hits, as axis times angle in the world.
+    bend: bxr.anim.Spring3 = bxr.anim.Spring3 { feel: bxr.anim.Feel { hz: 1.9, damping: 0.42 } }
+    whip: bxr.anim.Spring3 = bxr.anim.Spring3 { feel: bxr.anim.Feel { hz: 2.6, damping: 0.34 } }
+    pub joints: [math.Vec3; 15] = [math.Vec3.ZERO; 15]
+    old: [math.Vec3; 15] = [math.Vec3.ZERO; 15]
+    /// The turn of the head against the chest.
+    nod: math.Quat = math.Quat.IDENTITY
+    feet: [f32; 2] = [0.0; 2]
+    jaw: f32 = 0.2
+    /// Seconds of the last step before a fall.
+    step: f32 = 0.0111
+    /// How far the ground has taken it back.
+    sunk: f32 = 0.0
+    /// Set for a crawler, and for anybody without a leg.
+    low: f32 = 0.0
+    groan: f32 = 1.0
+    /// The blow of this strike has landed.
+    struck: bool = false
+}
+
+pub fn Dead.has(d: Dead, part: u32) -> bool { (d.lost & (1u32 << part)) == 0 }
+/// Up and about, or on its way up.
+pub fn Dead.stands(d: Dead) -> bool { d.state != .Gone && d.state != .Fallen }
+
+/// How it carries itself: which way its chest, its hips and its head face.
+@derive(Copy)
+pub struct Carriage { pub chest: math.Quat, pub hips: math.Quat, pub head: math.Quat, pub fwd: math.Vec3, pub up: math.Vec3, pub right: math.Vec3 }
+
+pub fn Dead.carriage(d: Dead) -> Carriage {
+    let j = d.joints
+    let up = j[NECK].sub(j[PELVIS]).try_normalize() ?? math.Vec3.Y
+    let right = j[SHOULDER + 1].sub(j[SHOULDER]).normalize_or_zero()
+    let fwd = up.cross(right).try_normalize() ?? math.Vec3.NEG_Z
+    let across = j[HIP + 1].sub(j[HIP]).normalize_or_zero()
+    let ahead = up.cross(across).try_normalize() ?? fwd
+    let chest = bxr.anim.look_rotation(fwd, up)
+    Carriage { chest, hips: bxr.anim.look_rotation(ahead, up), head: chest.mul(d.nod), fwd, up, right }
+}
+
+/// Where a foot is in its step: metres ahead of the hip and above the ground, and how it is tipped. A foot
+/// on the ground goes back exactly as fast as the body goes on.
+priv fn step_of(u: f32, stride: f32, lift: f32) -> (f32, f32, f32) {
+    let on: f32 = 0.58
+    let p = u - std.f32.floor(u)
+    let half = stride * on * 0.5
+    if p < on {
+        let k = p / on
+        // Rolls onto the toes at the end.
+        return (half - stride * p, 0.0, -0.75 * ramp(0.72, 1.0, k))
+    }
+    let k = (p - on) / (1.0 - on)
+    let s = k * k * (3.0 - 2.0 * k)
+    (-half + 2.0 * half * s, lift * std.f32.sin(k * std.f32.PI), -0.75 * (1.0 - ramp(0.0, 0.5, k)) + 0.30 * ramp(0.5, 0.9, k) * (1.0 - ramp(0.9, 1.0, k)))
+}
+
+priv fn turned(v: math.Vec3) -> math.Quat {
+    let a = v.length()
+    if a < 0.0001 { return math.Quat.IDENTITY }
+    math.Quat.from_axis_angle(v.scale(1.0 / a), a)
+}
+
+/// Poses the joints of somebody who is not down. `eye` is what it looks at.
+fn Dead.pose(mut d: Dead, land: Land, eye: math.Vec3) {
+    let k = d.kind.traits()
+    let s = d.tall
+    let (sy, cy) = std.f32.sin_cos(d.face)
+    let fwd = v3(-sy, 0.0, -cy)
+    let right = v3(cy, 0.0, -sy)
+    let up = math.Vec3.Y
+    let flinch = turned(d.bend.value)
+    let base = d.pos
+    let up_from_grave = if d.state == .Rising { ramp(0.0, 1.0, d.t / RISE) } else { 1.0 }
+    let under = (1.0 - up_from_grave) * -1.95 * s
+    let p = d.phase
+    let wave = std.f32.sin(p * std.f32.TAU)
+    let twice = std.f32.cos(p * 2.0 * std.f32.TAU)
+    let uneasy = d.seed * 7.0 + d.t * 1.3
+    let low = d.low
+    let striking = if d.state == .Striking { d.t / k.windup } else { 0.0 }
+    let wind = ramp(0.0, 0.8, striking) * (1.0 - ramp(1.0, 1.5, striking))
+    let blow = ramp(0.86, 1.05, striking) * (1.0 - ramp(1.25, 1.9, striking))
+
+    // Hips.
+    let stand = (HIP_UP - k.crouch - 0.016 * twice) * s
+    let limp = if d.kind == .Limper { 0.055 * larger(wave, 0.0) } else { 0.0 }
+    let high = (stand - limp * s) * (1.0 - low) + 0.17 * s * low
+    let pelvis = base.add(up.scale(high + under)).add(right.scale(k.sway * s * wave)).add(fwd.scale(0.03 * s * wind))
+    // Spine: leans on, sways the other way, and is thrown about by hits.
+    let lean = k.lean * (1.0 - low) + 1.16 * low - 0.35 * wind + 0.55 * blow + 0.05 * std.f32.sin(uneasy)
+    let (sl, cl) = std.f32.sin_cos(lean)
+    let roll = -k.sway * 1.6 * wave + 0.05 * std.f32.sin(uneasy * 0.7)
+    let spine = flinch.mul_vec3(up.scale(cl).add(fwd.scale(sl)).add(right.scale(roll))).normalize_or_zero()
+    let twist = (0.15 - 0.05 * low) * wave * if d.kind == .Runner { 2.2 } else { 1.0 }
+    let (st, ct) = std.f32.sin_cos(twist)
+    let across = flinch.mul_vec3(right.scale(ct).add(fwd.scale(st)))
+    across = across.sub(spine.scale(across.dot(spine))).normalize_or_zero()
+    let chest_fwd = spine.cross(across).normalize_or_zero()
+    let neck = pelvis.add(spine.scale(SPINE * s))
+    d.joints[PELVIS] = pelvis
+    d.joints[NECK] = neck
+
+    // Head: looks at you, a little late and a little askew.
+    let chest = bxr.anim.look_rotation(chest_fwd, spine)
+    let look = bxr.anim.look_at(chest, neck.add(spine.scale(0.17 * s)), eye, 1.1, 1.25)
+    let askew = math.Quat.from_rotation_z(0.20 * std.f32.sin(d.seed * 40.0) + 0.09 * std.f32.sin(uneasy * 1.7))
+    let head = turned(d.whip.value).mul(look).mul(askew)
+    d.nod = chest.conjugate().mul(head)
+    d.joints[HEAD] = neck.add(spine.scale(0.075 * s)).add(head.mul_vec3(v3(0.0, 0.105 * s, -0.030 * s)))
+
+    // Legs.
+    let hips = right.scale(ct).sub(fwd.scale(st * 0.6)).normalize_or_zero()
+    for i in 0..2u64 {
+        let side = bxr.input.side(i)
+        let hip = pelvis.add(hips.scale(side * 0.095 * s)).sub(up.scale(0.035 * s * (1.0 - low)))
+        let drags = d.kind == .Limper && i == 1
+        let (ahead, lift, tip) = step_of(p + i.to_f32() * 0.5 + 0.29, k.stride, if drags { 0.012 } else { k.lift })
+        let slack = ramp(0.0, 0.5, d.pace)
+        // On its feet a leg goes from the hip to a place on the ground. A crawler's trail behind it.
+        let there = base.add(fwd.scale((ahead * slack - if drags { 0.10 } else { 0.02 }) * s)).add(right.scale(side * 0.105 * s))
+        let floor = land.at(there.x, there.z)
+        let foot = v3(there.x, floor + under + (0.085 + lift * slack + 0.055 * larger(-tip, 0.0)) * s, there.z)
+        let drag = pelvis.sub(fwd.scale(0.78 * s)).add(right.scale(side * (0.13 + 0.05 * wave * side) * s))
+        foot = foot.lerp(v3(drag.x, land.at(drag.x, drag.z) + 0.07 * s, drag.z), low)
+        let bend = fwd.scale(1.0 - low).add(right.scale(side * (0.10 + 0.6 * low)))
+        let leg = bxr.anim.two_bone(hip, foot, bend, THIGH * s, SHIN * s)
+        d.joints[HIP + i] = hip
+        d.joints[KNEE + i] = leg.joint
+        d.joints[ANKLE + i] = leg.end
+        d.feet[i] = tip * (1.0 - low) - 1.35 * low
+    }
+
+    // Arms.
+    for i in 0..2u64 {
+        let side = bxr.input.side(i)
+        let shoulder = neck.add(across.scale(side * 0.186 * s)).sub(spine.scale(0.048 * s))
+        let swing = wave * side
+        let hang = shoulder.add(up.scale(-0.46 * s)).add(fwd.scale((0.12 + 0.13 * swing) * s)).add(right.scale(side * 0.08 * s))
+        let grope = shoulder.add(fwd.scale((0.44 + 0.05 * std.f32.sin(uneasy * 1.1 + side)) * s)).add(up.scale((0.02 + 0.09 * std.f32.sin(uneasy + side * 1.7)) * s)).sub(right.scale(side * 0.05 * s))
+        // One arm of a groping walker often hangs.
+        let much = k.reach * if d.seed * 10.0 - std.f32.floor(d.seed * 10.0) > 0.55 && i == 0 { 0.25 } else { 1.0 }
+        let hand = hang.lerp(grope, much)
+        if d.kind == .Runner {
+            // Pumps bent arms.
+            hand = shoulder.add(fwd.scale((0.22 + 0.26 * swing) * s)).add(up.scale((-0.20 + 0.16 * swing) * s))
+        }
+        match d.kind {
+            .Bearer => if d.shield > 0.0 { hand = neck.add(chest_fwd.scale(0.36 * s)).add(across.scale(side * 0.19 * s)).sub(spine.scale(0.26 * s)) }
+            .Lantern => if i == 0 { hand = shoulder.add(fwd.scale(0.36 * s)).add(right.scale(-0.10 * s)).add(up.scale((-0.06 + 0.03 * wave) * s)) }
+            .Ringer => {
+                let before = neck.add(chest_fwd.scale(0.30 * s)).add(across.scale(side * 0.17 * s)).add(spine.scale(0.00 * s))
+                let over = neck.add(up.scale(0.44 * s)).add(chest_fwd.scale(0.16 * s)).add(across.scale(side * 0.17 * s))
+                hand = before.lerp(over, d.raise)
+            }
+            _ => {}
+        }
+        if low > 0.0 {
+            // Reaches ahead along the ground and pulls itself up to its hand.
+            let (ahead, lift, _) = step_of(p + i.to_f32() * 0.5, k.stride, 0.14)
+            let there = shoulder.add(fwd.scale((0.18 + ahead * 0.8) * s)).add(right.scale(side * 0.10 * s))
+            hand = hand.lerp(v3(there.x, land.at(there.x, there.z) + (0.045 + lift) * s, there.z), low)
+        }
+        if d.state == .Rising {
+            // The arms come out of the ground first.
+            let claw = shoulder.add(up.scale((0.50 + 0.05 * std.f32.sin(d.t * 9.0 + side)) * s)).add(right.scale(side * 0.10 * s)).add(fwd.scale(0.08 * s))
+            let pushes = v3(shoulder.x + right.x * side * 0.24 * s, base.y + 0.03, shoulder.z + right.z * side * 0.24 * s)
+            let q = d.t / RISE
+            hand = claw.lerp(pushes, ramp(0.30, 0.50, q)).lerp(hand, ramp(0.78, 1.0, q))
+        }
+        if d.kind != .Ringer && wind + blow > 0.0 {
+            let raised = shoulder.add(up.scale(0.34 * s)).add(fwd.scale(0.22 * s)).add(right.scale(side * 0.06 * s))
+            let down = shoulder.add(fwd.scale(0.50 * s)).sub(up.scale(0.10 * s))
+            hand = hand.lerp(raised, wind).lerp(down, blow)
+        }
+        let bend = up.scale(-0.8).add(right.scale(side * 0.7)).sub(fwd.scale(0.4)).lerp(right.scale(side).add(up.scale(0.6)), low)
+        let arm = bxr.anim.two_bone(shoulder, hand, bend, ARM * s, FOREARM * s)
+        d.joints[SHOULDER + i] = shoulder
+        d.joints[ELBOW + i] = arm.joint
+        d.joints[WRIST + i] = arm.end
+    }
+    d.jaw = 0.16 + 0.10 * std.f32.sin(uneasy * 2.3) + 0.55 * wind + 0.5 * larger(1.0 - d.groan * 1.6, 0.0) * if d.groan < 0.6 { 1.0 } else { 0.0 }
+}
+
+/// Seconds to climb out of a grave.
+pub const RISE: f32 = 2.1
+
+// ── Falling ────────────────────────────────────────────────────────────────────────────────────
+
+/// Joints that stay as far apart as they are on somebody who stands.
+const TIES: [(u64, u64); 26] = [
+    (1u64, 2u64), (1, 0), (1, 3), (1, 4), (3, 4), (2, 9), (2, 10), (9, 10), (3, 5), (4, 6), (5, 7), (6, 8), (9, 11), (10, 12), (11, 13), (12, 14)
+    (3, 9), (4, 10), (3, 10), (4, 9), (1, 9), (1, 10), (0, 3), (0, 4), (3, 2), (4, 2)
+]
+/// Joints that never come closer than this, so that nobody folds up like paper.
+const APART: [(u64, u64, f32); 9] = [(0u64, 2u64, 0.52f32), (9, 13, 0.40), (10, 14, 0.40), (3, 7, 0.22), (4, 8, 0.22), (11, 12, 0.12), (13, 14, 0.12), (0, 11, 0.42), (0, 12, 0.42)]
+
+/// The joints of somebody 1.72 m tall who stands at rest, facing -Z.
+fn at_rest() -> [math.Vec3; 15] {
+    let j = [math.Vec3.ZERO; 15]
+    j[PELVIS] = v3(0.0, HIP_UP, 0.0)
+    j[NECK] = v3(0.0, HIP_UP + SPINE, 0.0)
+    j[HEAD] = v3(0.0, HIP_UP + SPINE + 0.18, -0.030)
+    for i in 0..2u64 {
+        let s = bxr.input.side(i)
+        j[SHOULDER + i] = v3(s * 0.186, HIP_UP + SPINE - 0.048, 0.0)
+        j[ELBOW + i] = j[SHOULDER + i].sub(v3(0.0, ARM, 0.0))
+        j[WRIST + i] = j[ELBOW + i].sub(v3(0.0, FOREARM, 0.0))
+        j[HIP + i] = v3(s * 0.095, HIP_UP - 0.035, 0.0)
+        j[KNEE + i] = j[HIP + i].sub(v3(0.0, THIGH, 0.0))
+        j[ANKLE + i] = j[KNEE + i].sub(v3(0.0, SHIN, 0.0))
+    }
+    j
+}
+
+/// Lets go of the joints. They keep the way they were moving.
+fn Dead.let_go(mut d: Dead, way: math.Vec3) {
+    let v = way.scale(d.step)
+    for i in 0..JOINTS { d.old[i] = d.joints[i].sub(v) }
+    d.state = .Fallen
+    d.t = 0.0
+}
+
+/// Pushes the part of a fallen body near `at`, in metres a second.
+fn Dead.shove(mut d: Dead, at: math.Vec3, way: math.Vec3) {
+    for i in 0..JOINTS {
+        let k = std.f32.exp(-d.joints[i].distance_sq(at) * 9.0)
+        d.old[i] = d.old[i].sub(way.scale(k * d.step))
+    }
+}
+
+/// Moves a fallen body. `rest` is `at_rest()`.
+fn Dead.fall(mut d: Dead, land: Land, rest: [math.Vec3; 15], frame: f32) {
+    if d.t > 4.5 { return }
+    let dt = smaller(larger(frame, 0.001), 0.034)
+    let k = dt / d.step
+    d.step = dt
+    let calm = 1.0 - 0.55 * dt
+    for i in 0..JOINTS {
+        let p = d.joints[i]
+        let v = p.sub(d.old[i]).scale(k * calm)
+        // Nothing is thrown faster than a joint could follow.
+        let far = v.length()
+        if far > 0.16 { v = v.scale(0.16 / far) }
+        d.old[i] = p
+        d.joints[i] = v3(p.x + v.x, p.y + v.y - 9.8 * dt * dt, p.z + v.z)
+    }
+    for _ in 0..6u64 {
+        for (a, b) in TIES {
+            let want = rest[a].distance(rest[b]) * d.tall
+            let way = d.joints[b].sub(d.joints[a])
+            let is = larger(way.length(), 0.0001)
+            let fix = way.scale(0.5 * (is - want) / is)
+            d.joints[a] = d.joints[a].add(fix)
+            d.joints[b] = d.joints[b].sub(fix)
+        }
+        for (a, b, least) in APART {
+            let way = d.joints[b].sub(d.joints[a])
+            let is = larger(way.length(), 0.0001)
+            let want = least * d.tall
+            if is >= want { continue }
+            let fix = way.scale(0.5 * (is - want) / is)
+            d.joints[a] = d.joints[a].add(fix)
+            d.joints[b] = d.joints[b].sub(fix)
+        }
+        for i in 0..JOINTS {
+            let p = d.joints[i]
+            let r = (if i == HEAD { 0.10 } else if i == PELVIS || i == NECK { 0.11 } else { 0.06 }) * d.tall
+            let floor = land.at(p.x, p.z) + r
+            if p.y < floor {
+                d.joints[i] = v3(p.x, floor, p.z)
+                let o = d.old[i]
+                // The ground holds on to what lies on it.
+                d.old[i] = v3(o.x + (p.x - o.x) * 0.35, o.y + (floor - o.y) * 0.7, o.z + (p.z - o.z) * 0.35)
+            }
+        }
+    }
+}
+
+// ── What can be hit ────────────────────────────────────────────────────────────────────────────
+
+/// Adds what can be shot of it to a list. What looks like a hit has to be one, so each capsule holds all
+/// that is drawn of its part.
+pub fn Dead.bodies(d: Dead, id: u32, mut out: Vec<Body>) {
+    if !d.stands() { return }
+    let s = d.tall
+    let j = d.joints
+    let c = d.carriage()
+    if d.has(AT_HEAD) {
+        let up = c.head.mul_vec3(math.Vec3.Y)
+        let ahead = c.head.mul_vec3(math.Vec3.NEG_Z)
+        let on = j[HEAD].add(ahead.scale(0.004 * s))
+        out.push(Body { a: on.sub(up.scale(0.030 * s)), b: on.add(up.scale((if d.top == 1 { 0.11 } else { 0.030 }) * s)), r: 0.108 * s, id, part: AT_HEAD })
+    }
+    out.push(Body { a: j[NECK].sub(c.up.scale(0.10 * s)), b: j[NECK].sub(c.up.scale(0.30 * s)), r: 0.192 * s, id, part: AT_CHEST })
+    out.push(Body { a: j[PELVIS].add(c.up.scale(0.09 * s)), b: j[PELVIS].sub(c.up.scale(0.04 * s)), r: 0.180 * s, id, part: AT_BELLY })
+    for i in 0..2u64 {
+        let n = i.to_u32()
+        if d.has(AT_UPPER + n) {
+            out.push(Body { a: j[SHOULDER + i], b: j[ELBOW + i], r: 0.076 * s, id, part: AT_UPPER + n })
+            if d.has(AT_FOREARM + n) {
+                let way = j[WRIST + i].sub(j[ELBOW + i]).normalize_or_zero()
+                out.push(Body { a: j[ELBOW + i], b: j[WRIST + i].add(way.scale(0.09 * s)), r: 0.066 * s, id, part: AT_FOREARM + n })
+            }
+        }
+        if d.has(AT_THIGH + n) {
+            out.push(Body { a: j[HIP + i], b: j[KNEE + i], r: 0.100 * s, id, part: AT_THIGH + n })
+            if d.has(AT_SHIN + n) {
+                let toe = d.boot(i).mul_vec3(math.Vec3.NEG_Z)
+                out.push(Body { a: j[KNEE + i], b: j[ANKLE + i], r: 0.086 * s, id, part: AT_SHIN + n })
+                out.push(Body { a: j[ANKLE + i].add(toe.scale(-0.02 * s)), b: j[ANKLE + i].add(toe.scale(0.13 * s)), r: 0.092 * s, id, part: AT_SHIN + n })
+            }
+        }
+    }
+    if d.shield > 0.0 && d.kind == .Bearer {
+        let l = d.lid()
+        for x in [-0.12f32, 0.12] { out.push(Body { a: l.point(v3(x * s, 0.66 * s, 0.05)), b: l.point(v3(x * 0.7 * s, -0.68 * s, 0.05)), r: 0.155 * s, id, part: AT_LID, hard: true }) }
+    }
+    if d.kind == .Lantern && d.has(AT_LANTERN) && d.has(AT_FOREARM) && d.has(AT_UPPER) {
+        let at = j[WRIST].sub(v3(0.0, 0.19 * s, 0.0))
+        out.push(Body { a: at.add(v3(0.0, 0.07, 0.0)), b: at.sub(v3(0.0, 0.07, 0.0)), r: 0.110 * s, id, part: AT_LANTERN, hard: true })
+    }
+    if d.kind == .Ringer && d.has(AT_BELL) {
+        let b = d.bell()
+        out.push(Body { a: b.point(v3(0.0, -0.24 * s, 0.0)), b: b.point(v3(0.0, -0.44 * s, 0.0)), r: 0.235 * s, id, part: AT_BELL, hard: true })
+        if d.open {
+            let heart = d.heart()
+            out.push(Body { a: heart, b: heart.add(v3(0.0, 0.01, 0.0)), r: 0.175 * s, id, part: AT_HEART })
+        }
+    }
+}
+
+/// How a boot is turned.
+fn Dead.boot(d: Dead, i: u64) -> math.Quat {
+    let c = d.carriage()
+    let shin = d.joints[ANKLE + i].sub(d.joints[KNEE + i]).normalize_or_zero()
+    if d.state == .Fallen || d.low > 0.5 {
+        // Square to the shin, which points down.
+        return bxr.anim.look_rotation(c.fwd.sub(shin.scale(c.fwd.dot(shin))), shin.neg())
+    }
+    bxr.anim.look_rotation(v3(-std.f32.sin(d.face), 0.0, -std.f32.cos(d.face)), math.Vec3.Y).mul(math.Quat.from_rotation_x(d.feet[i]))
+}
+
+/// The coffin lid it holds before it.
+fn Dead.lid(d: Dead) -> bxr.input.Pose {
+    let c = d.carriage()
+    let mid = d.joints[WRIST].lerp(d.joints[WRIST + 1], 0.5)
+    bxr.input.Pose { pos: mid.add(c.fwd.scale(0.10 * d.tall)).sub(math.Vec3.Y.scale(0.10 * d.tall)), rot: bxr.anim.look_rotation(v3(c.fwd.x, c.fwd.y * 0.3 + 0.06, c.fwd.z), math.Vec3.Y) }
+}
+
+/// The bell in both its hands, by the yoke.
+pub fn Dead.bell(d: Dead) -> bxr.input.Pose {
+    let l = d.joints[WRIST]
+    let r = d.joints[WRIST + 1]
+    let across = r.sub(l).normalize_or_zero()
+    let fwd = math.Vec3.Y.cross(across).normalize_or_zero()
+    let swing = math.Quat.from_rotation_x(std.f32.sin(d.t * 5.2) * 0.55 * d.raise * d.raise)
+    bxr.input.Pose { pos: l.lerp(r, 0.5).add(fwd.scale(0.06)), rot: bxr.anim.look_rotation(fwd, math.Vec3.Y).mul(swing) }
+}
+
+pub fn Dead.heart(d: Dead) -> math.Vec3 {
+    let c = d.carriage()
+    d.joints[NECK].sub(c.up.scale(0.19 * d.tall)).add(c.fwd.scale(0.075 * d.tall)).sub(c.right.scale(0.02 * d.tall))
+}
