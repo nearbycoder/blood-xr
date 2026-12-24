@@ -53,6 +53,8 @@ fn choice(g: Game) -> Option<Foe> {
         let cost = match foe.kind {
             .Lantern => if g.lanterns.all[foe.group].lit { continue } else { 5.0 }
             .Diver => 2.0 + far
+            .Thief => 3.0 + far
+            .Stone => 4.0 + far
             .Seal => 6.0 + far
             .Bat => 8.0 + far
             .Cloak => continue
@@ -95,7 +97,7 @@ fn shoot(mut s: Sim, pull: f32, rest: f32, shake: f32) {
 /// Plays until the night is over. Returns the seconds it took.
 fn play(mut s: Sim, pull: f32, rest: f32, shake: f32) -> f32 {
     let t0 = s.f.time
-    while s.g.night.phase == .Night && s.f.time - t0 < 240.0 { shoot(mut s, pull, rest, shake) }
+    while s.g.night.phase == .Night && s.f.time - t0 < 400.0 { shoot(mut s, pull, rest, shake) }
     s.f.time - t0
 }
 
@@ -195,21 +197,27 @@ test "a careful player with a mouse holds the castle, and the best score is kept
     light_first(mut s)
     let took = play(mut s, 0.5, 0.7, 0.06)
     assert s.g.night.phase == .Dawn
-    assert took > 170.0 && took < 190.0
+    assert (took - LONG[0]).abs() < 6.0
     assert s.g.lanterns.lit() >= 3
-    assert s.g.night.score > 2000
-    assert s.g.night.best == s.g.night.score
+    assert s.g.night.score > 600
+    assert s.g.book.best[0] == s.g.night.score
+    assert (s.g.book.stars[0] & STAR_DAWN) != 0
+    assert s.g.outcome.stars == s.g.book.stars[0]
     // A night fits the budget.
-    assert s.most_draws < 150
+    assert s.most_draws < 100
     assert s.most_triangles < 200000
-    // The castle waits for another night, and the best stays.
+    // The results stay up in the sun, the best stays, and the lantern begins the night after.
     run(mut s, 10.0)
     assert s.g.night.phase == .Waiting
-    let best = s.g.night.best
+    assert s.g.menu.screen == .Results
+    assert s.g.night.day > 0.8
+    let best = s.g.book.best[0]
     shoot(mut s, 0.5, 1.0, 0.0)
     assert s.g.night.phase == .Night
+    assert s.g.night.which == 1
+    assert !s.g.menu.up()
     assert s.g.night.score < 100
-    assert s.g.night.best == best
+    assert s.g.book.best[0] == best
 }
 
 test "a player who does nothing loses, but not at once" {
@@ -218,8 +226,10 @@ test "a player who does nothing loses, but not at once" {
     let t: f32 = 0.0
     while s.g.night.phase == .Night && t < 200.0 { run(mut s, 0.5); t += 0.5 }
     assert s.g.night.phase == .Dark
-    assert t > 35.0 && t < 110.0
+    assert t > 30.0 && t < LONG[0] - 2.0
     assert s.g.lanterns.lit() == 0
+    assert s.g.book.stars[0] == 0
+    assert !s.g.book.opened(1)
 }
 
 test "a slow and shaky hand still gets a good part of the night" {
@@ -243,16 +253,17 @@ test "relighting one lantern in time saves the night" {
     assert s.g.night.phase == .Night
 }
 
-test "nothing comes near the face, and everything comes from the front" (seed: u64) {
+/// Runs through one night with lanterns that never go out for long, so that all of it gets its turn, and
+/// returns the nearest a creature came and the farthest round.
+fn whole_night(which: u64, seed: u64) -> (f32, f32) {
     let s = start(bxr.abi.MODE_VR, 0, seed)
     controller(mut s, 0, math.Vec3.new(-0.2, 1.3, -0.4), math.Quat.IDENTITY, false)
     for _ in 0..seed + 1 { tick(mut s) }
-    s.g.kindle(mut s.w, MIDDLE, 1.0)
-    s.g.begin(mut s.w)
+    s.g.night.which = which
+    s.g.start(mut s.w)
     let closest: f32 = 100.0
     let widest: f32 = 0.0
-    for n in 0..(NIGHT * HZ).to_u64() {
-        // The lanterns never go out for long, so everything in the script gets its turn.
+    for n in 0..(LONG[which] * HZ).to_u64() {
         if n % 200 == 0 { for i in 0..LANTERNS { s.g.lanterns.all[i].kindle() } }
         // Lean and step about.
         s.f.head.pos = math.Vec3.new(0.35 * std.f32.sin(s.f.time * 0.4), 1.6, 0.3 * std.f32.cos(s.f.time * 0.3))
@@ -265,62 +276,437 @@ test "nothing comes near the face, and everything comes from the front" (seed: u
             if turn > widest { widest = turn }
         }
     }
+    (closest, widest)
+}
+
+test "nothing comes near the face, and everything comes from the front" (seed: u64) {
+    let (closest, widest) = whole_night(seed % NIGHTS, seed)
     assert closest > 1.0
     assert widest < 1.33
+    let s = start(bxr.abi.MODE_VR, 0, seed)
+    tick(mut s)
     for k in 0..ENTRIES {
         let p = s.g.stage.entry(k)
         assert std.f32.atan2(p.x.abs(), -p.z) < 1.222
     }
 }
 
-test "the Count only falls when his three stones are broken" {
+/// An arrow at full strength from `off` straight at `to`.
+fn aimed(mut s: Sim, to: math.Vec3, off: math.Vec3, point: Point, power: f32 = 1.0) {
+    s.g.arrows.loose(to.add(off), off.neg().normalize_or_zero().scale(60.0), point, power, false)
+}
+
+/// The first night, with nothing more to come.
+fn quiet_night(which: u64 = 0) -> Sim {
     let s = start(bxr.abi.MODE_FLAT, 0)
-    light_first(mut s)
-    s.g.night.skip_to(74.5)
-    run(mut s, 13.0)
+    run(mut s, 0.5)
+    s.g.night.which = which
+    s.g.start(mut s.w)
+    run(mut s, 0.1)
+    s.g.night.next = CUES
+    s.g.night.rate = 0.1
+    s
+}
+
+test "the Count only falls when his three stones are broken" {
+    let s = quiet_night(4)
+    assert tool(mut s.g, mut s.w, "send", "{\"what\":\"count\"}") == "On its way."
+    run(mut s, 12.0)
     assert s.g.creatures.count.doing == .Gliding
+    assert s.g.creatures.count.left() == 3
     let c = s.g.creatures.count
     // Arrows in his cloak stay there and do nothing.
-    s.g.arrows.loose(c.heart(s.g.stage).add(math.Vec3.new(0.0, 0.0, 4.0)), math.Vec3.new(0.0, 0.5, -30.0), false, false)
+    s.g.arrows.loose(c.heart(s.g.stage).add(math.Vec3.new(0.0, 0.0, 4.0)), math.Vec3.new(0.0, 0.5, -30.0), .Plain, 1.0, false)
     run(mut s, 0.4)
     assert s.g.creatures.count.left() == 3
     let stuck = false
     for a in s.g.arrows.all { if a.on && !a.flying && a.host == .Cloak { stuck = true } }
     assert stuck
-    for i in 0..SEALS {
+    for i in 0..3u64 {
         assert s.g.creatures.count.doing != .Away
-        let at = s.g.creatures.count.seal_at[i]
-        s.g.arrows.loose(at.add(math.Vec3.new(0.0, 0.0, 1.2)), math.Vec3.new(0.0, 0.0, -60.0), false, false)
+        aimed(mut s, s.g.creatures.count.seal_at[i], math.Vec3.new(0.0, 0.0, 1.2), .Plain)
         run(mut s, 0.1)
         assert s.g.creatures.count.left() == 2 - i
     }
     assert s.g.creatures.count.doing == .Away
     assert s.g.night.score >= COUNT
+    // Time holds its breath for it, and then goes on.
+    run(mut s, 0.2)
+    assert s.g.pace < 0.4
+    run(mut s, 2.0)
+    assert s.g.pace > 0.95
 }
 
-test "six hits in a row light an arrow, and it bursts among them" {
-    let s = start(bxr.abi.MODE_FLAT, 0)
-    light_first(mut s)
+test "on the long night he has five stones" {
+    let s = quiet_night(6)
+    s.g.lord = true
+    assert s.g.send_swarm(18, 1, true)
+    run(mut s, 12.0)
+    assert s.g.creatures.count.doing == .Gliding
+    assert s.g.creatures.count.left() == 5
+}
+
+test "six hits in a row win a burning arrow, and it bursts among them" {
+    let s = quiet_night()
     for _ in 0..EMBER_AT { s.g.award(mut s.w, BAT, math.Vec3.new(0.0, 2.0, -8.0), false) }
-    assert s.g.night.ember
+    assert s.g.quiver.stock[0] == 1
+    // The first of its kind goes on the string by itself.
+    assert s.g.quiver.on == .Ember
     assert s.g.night.multiplier() == 2
-    let k: u64 = 0
-    let t: f32 = 0.0
-    while s.g.creatures.swarms[k].doing != .Coming && t < 6.0 { run(mut s, 0.2); t += 0.2; k = (k + 1) % SWARMS }
-    run(mut s, 2.0)
+    let _ = s.g.send_swarm(14, 1, false)
+    run(mut s, 4.0)
+    let k: u64 = if s.g.creatures.swarms[0].doing == .Coming { 0 } else { 1 }
     let before = s.g.creatures.swarms[k].left
     assert before > 5
-    let at = s.g.creatures.swarms[k].center
-    s.g.arrows.loose(at.add(math.Vec3.new(0.0, 0.0, 6.0)), math.Vec3.new(0.0, 0.0, -44.0), true, false)
+    let streak = s.g.night.streak
+    aimed(mut s, s.g.creatures.swarms[k].center, math.Vec3.new(0.0, 0.0, 6.0), .Ember)
     run(mut s, 0.5)
     assert s.g.creatures.swarms[k].left + 2 < before
+    // However many it takes, it is one arrow in a row.
+    assert s.g.night.streak == streak + 1
+}
+
+test "a diver that is hit in its fall wins a silver arrow, and one that only hovers doesn't" {
+    let s = quiet_night()
+    assert s.g.send_diver(1)
+    let t: f32 = 0.0
+    while s.g.creatures.divers[0].doing != .Hovering && t < 10.0 { tick(mut s); t += s.f.dt }
+    run(mut s, 0.1)
+    aimed(mut s, s.g.creatures.divers[0].pos, math.Vec3.new(0.0, 0.0, 1.0), .Plain)
+    run(mut s, 0.1)
+    assert s.g.creatures.divers[0].doing == .Away
+    assert s.g.night.score == DIVER
+    assert s.g.quiver.stock[1] == 0
+    assert s.g.send_diver(1)
+    t = 0.0
+    while s.g.creatures.divers[0].doing != .Diving && t < 14.0 { tick(mut s); t += s.f.dt }
+    aimed(mut s, s.g.creatures.divers[0].pos, math.Vec3.new(0.0, 0.0, 1.0), .Plain)
+    run(mut s, 0.1)
+    assert s.g.creatures.divers[0].doing == .Away
+    assert s.g.night.score == DIVER * 2 + CAUGHT
+    assert s.g.quiver.stock[1] == 1
+}
+
+test "a thief takes the flame away, and a hit brings it home" {
+    let s = quiet_night(2)
+    run(mut s, 3.0)
+    assert s.g.lanterns.lit() == LANTERNS
+    assert s.g.send_thief(1)
+    let t: f32 = 0.0
+    while s.g.creatures.thieves[0].doing != .Fleeing && t < 12.0 { tick(mut s); t += s.f.dt }
+    run(mut s, 0.8)
+    assert s.g.lanterns.lit() == LANTERNS - 1
+    assert !s.g.lanterns.all[s.g.creatures.thieves[0].goal].lit
+    aimed(mut s, s.g.creatures.thieves[0].pos, math.Vec3.new(0.0, 0.0, 1.0), .Plain)
+    run(mut s, 0.1)
+    assert s.g.creatures.thieves[0].doing == .Homing
+    assert s.g.night.score == THIEF + RESCUED
+    run(mut s, 1.2)
+    assert s.g.lanterns.lit() == LANTERNS
+    // Left alone, it gets away with it.
+    assert s.g.send_thief(1)
+    run(mut s, 14.0)
+    assert s.g.creatures.thieves[0].doing == .Away
+    assert s.g.lanterns.lit() == LANTERNS - 1
+}
+
+test "stone only cracks from all of the bow, and silver goes through it" {
+    let s = quiet_night(3)
+    assert s.g.send_stone(1)
+    run(mut s, 5.0)
+    let near = math.Vec3.new(0.0, 0.0, 2.0)
+    s.g.night.streak = 3
+    aimed(mut s, s.g.creatures.stones[0].pos, near, .Plain, 0.7)
+    run(mut s, 0.2)
+    assert s.g.creatures.stones[0].cracks == 0
+    assert s.g.night.score == 0
+    aimed(mut s, s.g.creatures.stones[0].pos, near, .Plain, 1.0)
+    run(mut s, 0.2)
+    assert s.g.creatures.stones[0].cracks == 1
+    assert s.g.creatures.stones[0].doing != .Away
+    aimed(mut s, s.g.creatures.stones[0].pos, near, .Plain, 1.0)
+    run(mut s, 0.2)
+    assert s.g.creatures.stones[0].doing == .Away
+    assert s.g.send_stone(1)
+    run(mut s, 5.0)
+    aimed(mut s, s.g.creatures.stones[0].pos, near, .Silver, 0.5)
+    run(mut s, 0.1)
+    assert s.g.creatures.stones[0].doing == .Away
+    let on = false
+    for a in s.g.arrows.all { if a.flying && a.point == .Silver { on = true } }
+    assert on
+}
+
+test "a stone one that is left alone puts out three lanterns, and a blow in time stops it" {
+    let s = quiet_night(3)
+    run(mut s, 3.0)
+    let goal = MIDDLE
+    s.g.creatures.stones[0].send(s.g.stage.entry(1), 1, goal)
+    let t: f32 = 0.0
+    while s.g.creatures.stones[0].doing != .Rearing && t < 25.0 { tick(mut s); t += s.f.dt }
+    run(mut s, 0.5)
+    aimed(mut s, s.g.creatures.stones[0].pos, math.Vec3.new(0.0, 0.0, 1.5), .Plain)
+    run(mut s, 2.0)
+    assert s.g.creatures.stones[0].doing == .Coming
+    assert s.g.lanterns.lit() == LANTERNS
+    t = 0.0
+    while s.g.creatures.stones[0].doing != .Leaving && t < 25.0 { tick(mut s); t += s.f.dt }
+    assert s.g.lanterns.lit() == LANTERNS - 3
+}
+
+test "each more with one arrow is worth as much again" {
+    let s = quiet_night()
+    assert s.g.send_diver(0)
+    run(mut s, 0.5)
+    assert s.g.send_diver(2)
+    run(mut s, 3.0)
+    // Two of them, one behind the other.
+    let p = s.g.creatures.divers[0].pos
+    s.g.creatures.divers[1].pos = p.sub(math.Vec3.Z.scale(1.5))
+    let a = Arrow { on: true, flying: true, hits: 1 }
+    let first = Foe { kind: .Diver, group: 0, was: p, pos: p, radius: 0.7 }
+    let had = s.g.night.score
+    assert s.g.hit(mut s.w, first, a)
+    let diving: i64 = s.g.night.score - had
+    assert diving == DIVER * 2 || diving == (DIVER + CAUGHT) * 2
+}
+
+// ── Nights, stars and what is kept ─────────────────────────────────────────────────────────────
+
+test "a dawn opens the next night, and all lanterns and enough points are a star each" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    assert s.g.earned(true) == STAR_DAWN | STAR_LIT
+    s.g.night.score = evening_of(0).goal
+    assert s.g.earned(true) == STAR_DAWN | STAR_LIT | STAR_POINTS
+    s.g.put_out(mut s.w, 0, math.Vec3.ZERO)
+    assert s.g.earned(true) == STAR_DAWN | STAR_POINTS
+    assert s.g.earned(false) == 0
+    assert s.g.book.opened(0) && !s.g.book.opened(1)
+    s.g.finish(mut s.w, true)
+    assert s.g.book.opened(1) && !s.g.book.opened(2) && !s.g.book.opened(ENDLESS)
+    s.g.book.stars[2] = STAR_DAWN
+    assert s.g.book.opened(3) && s.g.book.opened(ENDLESS)
+}
+
+test "what was earned is there on the next visit, also from when there was one night" {
+    let s = quiet_night()
+    run(mut s, 3.0)
+    s.g.night.score = 1234
+    s.g.finish(mut s.w, true)
+    s.g.set.line = true
+    s.g.set.bow = 1
+    s.g.write_settings(mut s.w)
+    let b = start(bxr.abi.MODE_FLAT, 0)
+    b.w.restore("book", s.w.saved("book") ?? "")
+    b.w.restore("best", s.w.saved("best") ?? "")
+    b.w.restore("settings", s.w.saved("settings") ?? "")
+    tick(mut b)
+    assert b.g.book.best[0] == s.g.night.score && b.g.book.best[0] > 1234
+    assert b.g.book.stars[0] == s.g.book.stars[0]
+    assert b.g.night.which == 1
+    assert b.g.set.line && b.g.bow.hand == 1 && b.g.set.heart
+    // An older save knows only one number.
+    let c = start(bxr.abi.MODE_FLAT, 0)
+    c.w.restore("best", "2310")
+    tick(mut c)
+    assert c.g.book.opened(4) && c.g.book.opened(ENDLESS) && !c.g.book.opened(5)
+    assert c.g.book.best[0] == 0
+    // And one that is broken is no more than a new start.
+    let e = start(bxr.abi.MODE_FLAT, 0)
+    e.w.restore("book", "3,x,,-")
+    e.w.restore("settings", "nonsense")
+    tick(mut e)
+    assert e.g.book.opened(0) && !e.g.book.opened(1)
+}
+
+test "the watch without a dawn ends by itself, and its stars are for time" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 0.5)
+    s.g.night.which = ENDLESS
+    s.g.start(mut s.w)
+    let t: f32 = 0.0
+    while s.g.night.phase == .Night && t < 200.0 { run(mut s, 0.5); t += 0.5 }
+    assert s.g.night.phase == .Dark
+    assert t > 25.0 && t < 150.0
+    s.g.night.phase = .Night
+    s.g.night.time = ENDURED.x + 1.0
+    assert s.g.earned(false) == STAR_DAWN
+    s.g.night.time = ENDURED.y + 1.0
+    assert s.g.earned(false) == STAR_DAWN | STAR_LIT
+}
+
+test "the script is in order, and each night is as long as its last cue needs" {
+    for i in 1..CUES { assert SCRIPT[i].night > SCRIPT[i - 1].night || (SCRIPT[i].night == SCRIPT[i - 1].night && SCRIPT[i].at >= SCRIPT[i - 1].at) }
+    for n in 0..NIGHTS {
+        let some: u64 = 0
+        for i in 0..CUES { if SCRIPT[i].night == n { some += 1; assert SCRIPT[i].at < LONG[n] - 6.0 } }
+        assert some > 8
+        // Each asks more than the one before.
+        if n > 0 { assert evening_of(n).goal >= evening_of(n - 1).goal || n == 2 }
+    }
+}
+
+// ── Pauses and the quiver ──────────────────────────────────────────────────────────────────────
+
+test "a pause stops the night, and it goes on after a count" {
+    let s = quiet_night()
+    let _ = s.g.send_swarm(12, 1, false)
+    run(mut s, 3.0)
+    s.f.desktop.keys = bxr.abi.KEY_ESCAPE
+    tick(mut s)
+    s.f.desktop.keys = 0
+    assert s.g.paused && s.g.menu.screen == .Pause
+    let (time, at) = (s.g.night.time, s.g.creatures.swarms[0].center)
+    run(mut s, 2.0)
+    assert s.g.night.time == time && s.g.creatures.swarms[0].center == at
+    // Nothing is shot at a menu.
+    shoot(mut s, 0.5, 0.1, 0.0)
+    for a in s.g.arrows.all { assert !a.flying }
+    s.f.desktop.keys = bxr.abi.KEY_ESCAPE
+    tick(mut s)
+    s.f.desktop.keys = 0
+    assert !s.g.paused && !s.g.menu.up()
+    run(mut s, 1.0)
+    assert s.g.night.time == time
+    run(mut s, 2.0)
+    assert s.g.night.time > time
+}
+
+test "the headset's own menu pauses, and leaves the night paused" {
+    let s = quiet_night()
+    s.f.menu_open = true
+    run(mut s, 0.2)
+    s.f.menu_open = false
+    run(mut s, 0.2)
+    assert s.g.paused && s.g.menu.screen == .Pause
+}
+
+test "either hand can reach for another arrow, and X pauses only for a hand that doesn't draw" {
+    for side in 0..2u64 {
+        let s = start(bxr.abi.MODE_VR, 0)
+        s.g.set.bow = side
+        s.g.use_settings()
+        let x: f32 = if side == 0 { -0.06 } else { 0.06 }
+        controller(mut s, side, math.Vec3.new(x, 1.48, -0.52), math.Quat.IDENTITY, false)
+        let puller = 1 - side
+        controller(mut s, puller, math.Vec3.new(-x * 4.0, 1.2, -0.2), math.Quat.IDENTITY, false)
+        run(mut s, 1.0)
+        s.g.start(mut s.w)
+        s.g.quiver.stock = [2, 1]
+        run(mut s, 0.5)
+        assert s.g.bow.hold == .Two
+        // It hangs on the side of the hand that draws.
+        assert (s.g.quiver.pos.x - s.g.eye.x) * x < 0.0
+        controller(mut s, puller, s.w.rig.point_to_room(s.g.quiver.mouth()), math.Quat.IDENTITY, false)
+        run(mut s, 0.1)
+        controller(mut s, puller, s.w.rig.point_to_room(s.g.quiver.mouth()), math.Quat.IDENTITY, true)
+        run(mut s, 0.1)
+        assert s.g.quiver.on == .Ember && s.g.bow.point == .Ember
+        controller(mut s, puller, math.Vec3.new(-x * 4.0, 1.2, -0.2), math.Quat.IDENTITY, false)
+        run(mut s, 0.1)
+        s.f.hands[puller].buttons = bxr.abi.BTN_PRIMARY
+        run(mut s, 0.1)
+        assert s.g.quiver.on == .Silver
+        assert !s.g.paused
+        s.f.hands[puller].buttons = 0
+        run(mut s, 0.1)
+        s.f.hands[0].buttons = bxr.abi.BTN_PRIMARY
+        run(mut s, 0.1)
+        assert s.g.paused == (side == 0)
+    }
+}
+
+test "an arrow from the quiver is used up, and a plain one follows" {
+    let s = quiet_night()
+    s.g.quiver.stock = [0, 1]
+    s.f.desktop.keys = bxr.abi.KEY_E
+    tick(mut s)
+    s.f.desktop.keys = 0
+    run(mut s, 0.5)
+    assert s.g.bow.point == .Silver
+    cursor(mut s, 0.0, 0.3, true)
+    run(mut s, 1.2)
+    cursor(mut s, 0.0, 0.3, false)
+    run(mut s, 0.05)
+    let flies = false
+    for a in s.g.arrows.all { if a.flying && a.point == .Silver { flies = true } }
+    assert flies
+    assert s.g.quiver.stock[1] == 0
+    assert s.g.quiver.on == .Plain && s.g.bow.point == .Plain
+}
+
+test "a page's panel can be pressed without drawing the bow, and the lantern above it still begins" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    run(mut s, 1.0)
+    // Down the middle of the panel until a press begins a night by its button.
+    let y: f32 = -0.40
+    while s.g.night.phase == .Waiting && y > -0.95 {
+        cursor(mut s, 0.0, y, false)
+        run(mut s, 0.1)
+        cursor(mut s, 0.0, y, true)
+        run(mut s, 0.1)
+        assert !s.g.bow.drawing
+        cursor(mut s, 0.0, y, false)
+        run(mut s, 0.1)
+        y -= 0.04
+    }
+    assert s.g.night.phase == .Night
+    for a in s.g.arrows.all { assert !a.on || a.ghost }
+}
+
+// ── What is heard ──────────────────────────────────────────────────────────────────────────────
+
+/// Counts the sounds of `id` to the left and right of the player in a second, and how loud the loudest is.
+fn heard(mut s: Sim, id: u32, seconds: f32) -> (u64, u64, f32) {
+    let left: u64 = 0
+    let right: u64 = 0
+    let most: f32 = 0.0
+    for _ in 0..(seconds * HZ).to_u64() {
+        tick(mut s)
+        for i in 0..s.out[bxr.abi.OUT_EVENTS].to_u64() {
+            let k = i * bxr.abi.EVENT_STRIDE
+            if s.events[k] != bxr.abi.EVENT_SOUND || s.events[k + 1] != id { continue }
+            let at = math.Vec3.new(f32.from_bits(s.events[k + 4]), f32.from_bits(s.events[k + 5]), f32.from_bits(s.events[k + 6])).sub(s.g.eye)
+            if at.x > 0.5 { right += 1 } else if at.x < -0.5 { left += 1 }
+            most = std.f32.max(most, f32.from_bits(s.events[k + 2]) / std.f32.max(at.length(), 1.0))
+        }
+    }
+    (left, right, most)
+}
+
+test "whatever comes from one side goes on being heard from there" {
+    for side in 0..2u64 {
+        let s = start(bxr.abi.MODE_VR, 0)
+        controller(mut s, 0, math.Vec3.new(-0.2, 1.3, -0.4), math.Quat.IDENTITY, false)
+        run(mut s, 0.5)
+        s.g.start(mut s.w)
+        run(mut s, 0.1)
+        s.g.night.next = CUES
+        let door: u64 = side * 2
+        let thief = s.g.snd.chatter
+        let diver = s.g.snd.wing
+        assert s.g.send_diver(door)
+        run(mut s, 1.0)
+        let (l, r, loud) = heard(mut s, diver, 2.0)
+        assert (if side == 0 { l } else { r }) >= 3
+        assert (if side == 0 { r } else { l }) == 0
+        // At the distance they really are nothing would be left of it.
+        assert loud > 0.12
+        s.g.clear_sky()
+        assert s.g.send_thief(door)
+        run(mut s, 0.6)
+        let (a, b, loud2) = heard(mut s, thief, 1.4)
+        assert (if side == 0 { a } else { b }) >= 2
+        assert loud2 > 0.08
+    }
 }
 
 test "an arrow that hits nothing ends the streak" {
     let s = start(bxr.abi.MODE_FLAT, 0)
     light_first(mut s)
     s.g.night.streak = 9
-    s.g.arrows.loose(math.Vec3.new(0.0, 1.6, -1.0), math.Vec3.new(0.0, -4.0, -30.0), false, false)
+    s.g.arrows.loose(math.Vec3.new(0.0, 1.6, -1.0), math.Vec3.new(0.0, -4.0, -30.0), .Plain, 1.0, false)
     run(mut s, 3.0)
     assert s.g.night.streak == 0
 }
@@ -335,11 +721,16 @@ test "an agent can begin, send, set the hour, and carry a night over" {
     assert tool(mut s.g, mut s.w, "@busy", "{}") == "the night"
     assert tool(mut s.g, mut s.w, "send", "{\"what\":\"diver\",\"from\":\"left\"}") == "On its way."
     assert tool(mut s.g, mut s.w, "send", "{\"what\":\"ghost\"}").contains("swarm")
+    assert tool(mut s.g, mut s.w, "send", "{\"what\":\"thief\"}") == "On its way."
+    assert tool(mut s.g, mut s.w, "send", "{\"what\":\"stone\"}") == "On its way."
+    assert tool(mut s.g, mut s.w, "arrows", "{\"ember\":2,\"silver\":9}") == "In the quiver: 2 ember and 3 silver."
     let _ = tool(mut s.g, mut s.w, "hour", "{\"share\":0.5}")
-    assert (s.g.night.time - NIGHT * 0.5).abs() < 0.1
+    assert (s.g.night.time - LONG[0] * 0.5).abs() < 0.1
     run(mut s, 3.0)
     s.g.night.score = 340
     s.g.lanterns.all[0].douse()
+    s.g.book.best[3] = 777
+    s.g.book.stars[3] = 5
     let kept = keep(s.g)
     let time = s.g.night.time
     let b = start(bxr.abi.MODE_FLAT, 0)
@@ -350,6 +741,17 @@ test "an agent can begin, send, set the hour, and carry a night over" {
     assert (b.g.night.time - time).abs() < 0.3
     assert b.g.lanterns.lit() == s.g.lanterns.lit()
     assert !b.g.lanterns.all[0].lit
+    assert b.g.quiver.stock[0] == 2 && b.g.quiver.stock[1] == 3
+    assert b.g.book.best[3] == 777 && b.g.book.stars[3] == 5
+    // From a build of before there were nights.
+    let c = start(bxr.abi.MODE_FLAT, 0)
+    let _ = tool(mut c.g, mut c.w, "@load", "{\"night\":true,\"time\":40.0,\"score\":120,\"best\":900,\"rate\":1.0,\"lit\":31}")
+    assert c.g.night.phase == .Night && c.g.night.score == 120 && c.g.lanterns.lit() == LANTERNS && c.g.book.opened(1)
+    // The site asks in the same words.
+    let e = start(bxr.abi.MODE_FLAT, 0)
+    e.w.restore("@do", "begin {\"night\":5}")
+    tick(mut e)
+    assert e.g.night.phase == .Night && e.g.night.which == 4
 }
 
 // ── The bow ────────────────────────────────────────────────────────────────────────────────────
@@ -466,26 +868,55 @@ test "on clear lenses the night stays in the middle of the view" {
 
 test "no warm frame allocates, on a page" {
     let s = start(bxr.abi.MODE_FLAT, 0)
-    // Saving a new best makes a string. No other frame may.
-    s.g.night.best = 999999
+    // Saving a new best makes a string, and so do the few long lines of the results. No other frame may.
+    s.g.book.best = [999999; 8]
+    s.g.book.stars = [7; 8]
     light_first(mut s)
     let _ = play(mut s, 0.5, 0.7, 0.06)
     run(mut s, 10.0)
+    s.g.night.which = 0
     let before = std.perf.heap_allocs()
     light_first(mut s)
     let _ = play(mut s, 0.5, 0.7, 0.06)
+    while s.g.night.phase == .Dawn {
+        assert std.perf.heap_allocs() == before
+        tick(mut s)
+    }
+    let shown = std.perf.heap_allocs()
+    assert s.g.menu.screen == .Results
+    assert shown <= before + 4
     run(mut s, 10.0)
+    assert std.perf.heap_allocs() == shown
+}
+
+test "no warm frame allocates, with everything a night can send" {
+    let s = start(bxr.abi.MODE_FLAT, 0)
+    s.g.book.best = [999999; 8]
+    s.g.book.stars = [7; 8]
+    run(mut s, 0.5)
+    let before: u64 = 0
+    for round in 0..2u64 {
+        if round == 1 { before = std.perf.heap_allocs() }
+        s.g.night.which = 6
+        s.g.start(mut s.w)
+        s.g.night.skip_to(60.0)
+        for i in 0..36u64 {
+            if i % 6 == 0 { s.g.win(mut s.w, .Silver, "words"); s.g.win(mut s.w, .Ember, "words"); let _ = s.g.quiver.turn() }
+            shoot(mut s, 0.5, 0.4, 0.05)
+        }
+    }
     assert std.perf.heap_allocs() == before
 }
 
 test "no warm frame allocates, in a room with bare hands" {
     let s = start(bxr.abi.MODE_AR, bxr.abi.BLEND_ALPHA)
-    s.g.night.best = 999999
+    s.g.book.best = [999999; 8]
+    s.g.book.stars = [7; 8]
     put_wall(mut s, 0, math.Vec3.new(0.0, 1.3, -2.4), 0.0, math.Vec2.new(2.4, 1.3))
     let before: u64 = 0
     for round in 0..3u64 {
         if round == 1 { before = std.perf.heap_allocs() }
-        if round != 1 { s.g.kindle(mut s.w, MIDDLE, 1.0); s.g.begin(mut s.w); s.g.night.skip_to(70.0) }
+        if round != 1 { s.g.night.which = 4; s.g.start(mut s.w); s.g.night.skip_to(12.0) }
         for _ in 0..30u64 { draw_and_loose(mut s, true) }
     }
     assert std.perf.heap_allocs() == before

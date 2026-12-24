@@ -17,6 +17,10 @@ const night = (page) => page.evaluate(() => {
 /** Where the middle lantern hangs in a page of this size: straight ahead and a little up. */
 const lantern = ({ width, height }) => [width * 0.51, height * 0.48];
 
+/** What the world tells an agent, so that a test needn't wait minutes for a dawn. */
+const tool = (page, name, args = {}) => page.evaluate(([name, args]) =>
+  JSON.parse(document.querySelector('blood-xr').app.x.command(JSON.stringify({ op: 'tool', name, args }))).result, [name, args]);
+
 async function until(what, seconds, step) {
   const end = Date.now() + seconds * 1000;
   while (Date.now() < end) {
@@ -79,17 +83,58 @@ test('nightwatch: a thumb on a phone begins the night', async (t) => {
   assert.deepEqual(errors, []);
 });
 
-for (const kind of ['controllers', 'hands']) {
-  test(`nightwatch: in a headset, both ${kind} draw the bow`, async (t) => {
+test('nightwatch: Escape stops the night, and Escape again goes on with it', async (t) => {
+  const { page, errors, close } = await open('/demos/nightwatch/');
+  t.after(close);
+  await ready(page);
+  await tool(page, 'begin', { night: 1 });
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(400);
+  const { time, paused } = await night(page);
+  assert.equal(paused, true);
+  await page.waitForTimeout(900);
+  await page.screenshot({ path: 'dist/shots/nightwatch-pause.png' });
+  assert.equal((await night(page)).time, time, 'the night went on behind the menu');
+  await page.keyboard.press('Escape');
+  await until(async () => (await night(page)).time > time, 8, () => page.waitForTimeout(100));
+  assert.equal((await night(page)).paused, false);
+  assert.deepEqual(errors, []);
+});
+
+test('nightwatch: a night that was held is still held on the next visit', async (t) => {
+  const { page, errors, close } = await open('/demos/nightwatch/');
+  t.after(close);
+  await ready(page);
+  const before = (await night(page)).book;
+  await tool(page, 'begin', { night: 1 });
+  await page.waitForTimeout(500);
+  await tool(page, 'hour', { share: 0.985 });
+  await until(async () => !(await night(page)).night, 20, () => page.waitForTimeout(200));
+  const { book } = await night(page);
+  assert.notEqual(book, before);
+  await page.waitForTimeout(3000);
+  await page.screenshot({ path: 'dist/shots/nightwatch-dawn.png' });
+  await page.reload();
+  await ready(page);
+  await page.waitForTimeout(500);
+  assert.equal((await night(page)).book, book);
+  assert.deepEqual(errors, []);
+});
+
+for (const [kind, holds] of [['controllers', 'left'], ['hands', 'left'], ['controllers', 'right'], ['hands', 'right']]) {
+  test(`nightwatch: in a headset, both ${kind} draw the bow, held in the ${holds}`, async (t) => {
     const { page, errors, close } = await open('/demos/nightwatch/', { headset: true });
     t.after(close);
     await ready(page);
-    await page.evaluate((kind) => {
+    await page.evaluate(([kind, holds]) => {
       const { headset } = window;
       if (kind === 'hands') headset.primaryInputMode = 'hand';
-      const bow = [-0.08, 1.45, -0.5];
-      const put = (side, at, pressed) => {
-        const device = headset[kind][side];
+      const side = holds === 'left' ? 1 : -1;
+      const draws = holds === 'left' ? 'right' : 'left';
+      const bow = [-0.08 * side, 1.45, -0.5];
+      const put = (which, at, pressed) => {
+        const device = headset[kind][which];
         device.position.set(...at);
         if (kind === 'hands') device.updatePinchValue(pressed ? 1 : 0);
         else device.updateButtonValue('trigger', pressed ? 1 : 0);
@@ -98,14 +143,27 @@ for (const kind of ['controllers', 'hands']) {
       window.pull = (aim, back, pressed) => {
         const way = aim.map((v, i) => v - bow[i]);
         const long = Math.hypot(...way);
-        put('right', bow.map((v, i) => v - (way[i] / long) * back), pressed);
+        put(draws, bow.map((v, i) => v - (way[i] / long) * back), pressed);
       };
-      put('left', bow, false);
-      put('right', [0.15, 1.2, -0.25], false);
-    }, kind);
+      put(holds, bow, false);
+      put(draws, [0.15 * side, 1.2, -0.25], false);
+    }, [kind, holds]);
     await page.getByRole('button', { name: 'Enter VR' }).click();
     await page.waitForFunction(() => document.querySelector('blood-xr').app.session);
     await page.waitForTimeout(1500);
+    if (holds === 'right') {
+      // The empty hand takes the bow: a squeeze, or a fist while the other is open.
+      const take = (on) => page.evaluate(([kind, on]) => {
+        const { headset } = window;
+        if (kind === 'controllers') return headset.controllers.right.updateButtonValue('squeeze', on ? 1 : 0);
+        headset.hands.left.poseId = 'open';
+        headset.hands.right.poseId = on ? 'fist' : 'default';
+      }, [kind, on]);
+      await take(true);
+      await page.waitForTimeout(700);
+      await take(false);
+      await page.waitForTimeout(400);
+    }
     const pull = async (back, pressed, ms) => {
       await page.evaluate((a) => window.pull([0.14, 2, -5.2], ...a), [back, pressed]);
       await page.waitForTimeout(ms);
@@ -117,7 +175,7 @@ for (const kind of ['controllers', 'hands']) {
       await pull(0.64, true, 120);
       await pull(0.64, false, 500);
     });
-    await page.screenshot({ path: `dist/shots/nightwatch-${kind}.png` });
+    await page.screenshot({ path: `dist/shots/nightwatch-${kind}-${holds}.png` });
     assert.deepEqual(errors, []);
   });
 }

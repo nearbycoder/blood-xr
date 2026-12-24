@@ -31,6 +31,14 @@ const said = (page) => page.evaluate(() => window.said());
 const ask = (page, name, args) => page.evaluate(([name, args]) => window.ask(name, args), [name, args]);
 const until = (page, words, timeout = 12_000) => page.waitForFunction((words) => window.said().includes(words), words, { timeout });
 
+async function click(page, x, y) {
+  await page.mouse.move(WIDTH * x, HEIGHT * y);
+  await page.waitForTimeout(100);
+  await page.mouse.down();
+  await page.waitForTimeout(80);
+  await page.mouse.up();
+}
+
 async function enter(page, mode) {
   await page.locator(`blood-xr button[data-mode="${mode}"]`).click();
   await page.waitForFunction(() => window.app.session && window.app.frames > 60);
@@ -200,12 +208,13 @@ test('on a page the mouse pulls back and lets go', { timeout: 60_000 }, async (t
   await page.waitForTimeout(700);
   await shot(page, 'menu');
   // Play is the red button, beside the giant.
-  await page.mouse.move(WIDTH * 0.27, HEIGHT * 0.446);
-  await page.waitForTimeout(100);
-  await page.mouse.down();
-  await page.waitForTimeout(80);
-  await page.mouse.up();
+  // The row under it is the round after midnight, which is shut until somebody has played one by day.
+  await click(page, 0.27, 0.48);
+  await page.waitForTimeout(400);
+  assert.match(await said(page), /practice green/);
+  await click(page, 0.27, 0.4125);
   await until(page, 'On hole 1');
+  assert.doesNotMatch(await said(page), /midnight/);
   await page.waitForTimeout(900);
   const pull = async (dx, dy) => {
     await page.mouse.move(WIDTH * 0.55, HEIGHT * 0.6);
@@ -240,6 +249,31 @@ test('on a page the mouse pulls back and lets go', { timeout: 60_000 }, async (t
   await page.keyboard.press('Enter');
   await until(page, 'On hole 2');
   assert.equal(await page.evaluate(() => window.saved('card')), '1 0 0 0 0 0 0 0 0');
+  assert.deepEqual(errors, []);
+});
+
+test('after a full round there is one after midnight, with a card of its own', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  await page.evaluate(() => {
+    for (const [k, v] of Object.entries({ card: '2 2 2 0 0 0 0 0 0', 'best round': '21', buttons: '5' })) localStorage.setItem(`bxr:/dist/nine-pints.wasm:${k}`, v);
+  });
+  await page.reload();
+  await page.waitForFunction(() => { window.app = document.querySelector('blood-xr').app; return window.app?.frames > 40; });
+  await page.evaluate(() => {
+    const { x } = window.app;
+    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
+    window.said = () => window.ask('round', { action: 'score' });
+  });
+  assert.match(await said(page), /3 of 9 holes in 6 strokes.*Best round 21.*Buttons found: 2 of 9/);
+  await page.waitForTimeout(500);
+  await click(page, 0.27, 0.48);
+  await until(page, 'After midnight');
+  await until(page, 'On hole 1');
+  assert.match(await said(page), /0 of 9 holes/);
+  await page.waitForTimeout(1500);
+  await shot(page, 'midnight');
+  // The round by day waits where it was left.
+  assert.equal(await page.evaluate(() => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(':card'))[1]), '2 2 2 0 0 0 0 0 0');
   assert.deepEqual(errors, []);
 });
 
