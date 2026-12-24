@@ -21,6 +21,8 @@ pub struct Game {
     pub count: f32
     /// Asked for by an agent, and done in the next frame, which knows where the player is: endless or not.
     wish: Option<bool>
+    /// The hour that night begins with.
+    from: u32
     /// Guns an agent gave in the same breath, for the night that is about to start.
     gift: [Option<bxr.arms.Gun>; 2]
     /// Who an agent sends besides.
@@ -62,7 +64,30 @@ pub struct Game {
     chose: [bool; 2]
     ringer: Option<u64>
     ring_t: f32
-    tolled: u32
+    /// How many parts of the ringer are beaten, all he can take, and what he had when this peal began.
+    part: u32
+    whole: f32
+    peal: f32
+    bones: Bones
+    /// What the hands will feel in a moment.
+    pulses: [Pulse; 8]
+    /// Seconds for which time catches on a hit that mattered.
+    snag: f32
+    /// Light at the left and the right edge of the view, from whoever is near and out of sight.
+    dread: [f32; 2]
+    steps: f32
+    /// Orders filled on all nights, one bit each, and how many were put down in all.
+    orders: u32
+    buried: u32
+    fresh: u32
+    /// Orders were filled that no later visit would know of yet.
+    unsaved: bool
+    next_order: f32
+    /// Whether somebody has loaded by hand yet, and how often they were told in this night.
+    handy: bool
+    told_load: u32
+    silver: [bool; 2]
+    was_blazing: bool
 
     score: bxr.ui.Text
     times: bxr.ui.Text
@@ -82,6 +107,12 @@ pub struct Game {
     rng: bxr.anim.Rng
 }
 
+/// A buzz that waits for its moment: right after a shot it would be lost in the kick.
+@derive(Copy)
+priv struct Pulse { wait: f32 = -1.0, hand: u32 = 0, strength: f32 = 0.0, ms: f32 = 0.0 }
+
+/// What an order is worth when it is filled.
+const FILLED: u32 = 1000
 const COUNT: f32 = 3.0
 const NOTHING: u32 = 0xffff_ffff
 /// Where a page's visitor stands: a step back, so that the tomb and its candles are in the picture.
@@ -105,6 +136,8 @@ pub fn setup(mut w: bxr.World) -> Game {
     let place = Place.new(mut w, mut arms)
     horde.scores = false
     arms.space = true
+    arms.by_hand = 1.7
+    let bones = Bones.new(mut w)
     let menu = Menu.new(mut w)
     let ui = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
     let here = bxr.input.Pose.IDENTITY
@@ -133,9 +166,10 @@ pub fn setup(mut w: bxr.World) -> Game {
     for t in TREES { horde.posts.push(bxr.arms.Post { x: t.x, z: t.z, r: 0.4 }) }
     horde.posts.push(bxr.arms.Post { x: 11.5, z: -14.5, r: 2.4 })
     Game {
-        stage: .Menu, night: Night.new(false, false, 1), best: [0; 4], set: Settings {}, paused: false, count: 0.0, wish: .None, gift: [.None; 2], wanted: [], nights: 0, pace: 1.0, ending: 0.0
+        stage: .Menu, night: Night.new(false, false, 1), best: [0; 4], set: Settings {}, paused: false, count: 0.0, wish: .None, from: 1, gift: [.None; 2], wanted: [], nights: 0, pace: 1.0, ending: 0.0
         tracker: bxr.input.Tracker.new(), loco, arms, horde, place, menu, mode: 99, blend: 0, keys: 0, buttons: 0, home: here, eye: 1.6, placed: false, frames: 0, time: 0.0
-        hurt: bxr.interact.Shade.new(mut w), sore: 0.0, mercy: 0.0, used: [9999; 8], next_used: 0, idle: 0.2, phase: .Break, chose: [false; 2], ringer: .None, ring_t: 0.0, tolled: 0
+        hurt: bxr.interact.Shade.new(mut w), sore: 0.0, mercy: 0.0, used: [9999; 8], next_used: 0, idle: 0.2, phase: .Break, chose: [false; 2], ringer: .None, ring_t: 0.0
+        part: 0, whole: 1.0, peal: 0.0, bones, pulses: [Pulse {}; 8], snag: 0.0, dread: [0.0; 2], steps: 0.0, orders: 0, buried: 0, fresh: 0, unsaved: false, next_order: 0.0, handy: false, told_load: 0, silver: [false; 2], was_blazing: false
         score, times, big, title, line, said: 0.0, told: (NOTHING, 0), told_big: NOTHING, swell: 0.0, shown_score: 0.0, bar, tune: 99, heart: 0.0, rng: bxr.anim.Rng.new(11)
     }
 }
@@ -156,6 +190,10 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.wish is .Some(endless) {
         g.wish = .None
         play(mut g, mut w, f, endless)
+        if g.from > 1 {
+            g.night.hour = g.from
+            say(mut g, mut w, hour_name(g.from), hour_news(g.from), 2.6)
+        }
         for i in 0..2u64 { if g.gift[i] is .Some(gun) { g.arms.give(i, gun) } }
     }
     g.gift = [.None; 2]
@@ -178,27 +216,39 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let goal: f32 = if slow { 0.18 } else if g.stage == .Over || g.night.phase == .Lost { 0.5 } else { 1.0 }
     g.pace += (goal - g.pace) * (1.0 - std.f32.exp(-dt * if slow { 16.0 } else { 5.0 }))
     if g.paused || g.count > 0.0 { still = true }
-    let now = if still { 0.0 } else { dt * g.pace }
-    g.arms.pace = if still { 0.0 } else { g.pace }
+    g.snag = larger(g.snag - dt, 0.0)
+    let pace = g.pace * if g.snag > 0.0 { 0.10 } else { 1.0 }
+    let now = if still { 0.0 } else { dt * pace }
+    g.arms.pace = if still { 0.0 } else { pace }
 
     if g.stage == .Playing && !still { run(mut g, mut w, f, dt, now) } else if g.stage == .Menu { wander(mut g, dt) }
     let eye = if g.stage == .Menu { home_at(g, v3(15.0, 1.6, -11.0)) } else { f.head.pos }
+    let burning = g.stage == .Playing && g.night.blaze > 0.0 && !g.night.over()
+    g.arms.bursts = if burning { 1.5 } else { 0.0 }
     g.horde.step(mut w, mut g.arms, eye, now)
+    let caught = g.bones.step(mut w, mut g.arms, mut g.horde, f.head.pos, if g.night.gentle { 7.0 } else { 4.4 }, if g.night.gentle { 1.45 } else { 1.0 }, now)
     if g.stage == .Menu { for i in 0..g.horde.dead.len() {
         // Out of sight in the mist by the vault.
         let d = g.horde.dead[i]
         if d.stands() && std.f32.hypot(d.pos.x - eye.x, d.pos.z - eye.z) < 3.0 { g.horde.dead[i].state = .Gone }
     } }
     if g.stage == .Playing && !still {
-        listen(mut g, mut w, f)
-        ring(mut g, mut w, now)
+        listen(mut g, mut w, f, caught)
+        ring(mut g, mut w, f, now)
         coffins(mut g, mut w)
+        burn(mut g, mut w)
+        teach(mut g, mut w, f)
+        fill_orders(mut g, mut w)
+        if g.night.phase != .Hour { keep_orders(mut g, mut w) }
     }
+    buzz(mut g, mut w, dt)
+    dread(mut g, mut w, f, if still { 0.0 } else { dt })
 
     g.place.hour += (g.night.passed() * (if g.stage == .Menu { 0.0f32 } else { 1.0 }) - g.place.hour) * (1.0 - std.f32.exp(-dt * 0.5))
     let day: f32 = if g.stage != .Menu && g.night.phase == .Dawn { 1.0 } else { 0.0 }
     g.place.dawn += std.f32.clamp(day - g.place.dawn, -dt * 0.8, dt * 0.24)
     let lives = if g.stage == .Menu { LIVES } else { g.night.lives }
+    g.place.feel(if g.stage == .Menu { mood(1) } else { mood(g.night.hour) }, if burning { 1.0 } else { 0.0 }, dt)
     g.arms.fx.lamp = g.place.step(mut w, f.head.pos, g.home, lives, dt)
     g.arms.draw(mut w, f)
     draw_words(mut g, mut w, f, dt)
@@ -303,6 +353,10 @@ const KEYS: [str; 4] = ["night", "gentle night", "endless", "gentle endless"]
 
 fn recall(mut g: Game, mut w: bxr.World) {
     for i in 0..4u64 { g.best[i] = saved(w, KEYS[i], 0) }
+    g.orders = saved(w, "orders", 0) & 0xfff
+    g.buried = saved(w, "buried", 0)
+    g.handy = saved(w, "loads by hand", 0) == 1
+    gild(g, mut w)
     g.set.blood = std.num.min(saved(w, "blood", 1), 2)
     g.set.gentle = saved(w, "gentle", 0) == 1
     g.set.calm = saved(w, "calm light", 0) == 1
@@ -312,6 +366,18 @@ fn recall(mut g: Game, mut w: bxr.World) {
     g.set.music = saved(w, "music", 1) == 1
     apply_settings(mut g)
     g.menu.show_bests(mut w, g.best)
+    g.menu.show_orders(mut w, g.orders, 0, g.buried)
+}
+
+/// Whoever has filled every order carries gold.
+priv fn gild(g: Game, mut w: bxr.World) {
+    if filled(g.orders).to_u64() < ORDERS { return }
+    if w.find_material("gun metal") is .Some(id) {
+        let m = w.material_at(id)
+        m.color = v3(0.86, 0.52, 0.16)
+        m.roughness = 0.26
+        w.update_material(id, m)
+    }
 }
 
 priv fn saved(w: bxr.World, key: str, usual: u32) -> u32 {
@@ -367,6 +433,9 @@ fn to_menu(mut g: Game, mut w: bxr.World) {
     g.pace = 1.0
     g.said = 0.0
     g.mercy = 0.0
+    g.fresh = 0
+    g.bones.clear()
+    g.menu.show_orders(mut w, g.orders, 0, g.buried)
     g.big.show(mut w, false)
     g.line.show(mut w, false)
     g.horde.clear()
@@ -384,9 +453,15 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, endless: bool) {
     g.nights += 1
     // Different every time, also after the page is opened again.
     g.night = Night.new(endless, g.set.gentle, g.nights * 7919 + (g.time * 1000.0).to_u64())
+    let have = filled(g.orders)
+    g.night.early = if have >= 7 { 2 } else if have >= 3 { 1 } else { 0 }
     start(mut g, mut w)
     stand_here(mut g, mut w, f)
-    say(mut g, mut w, hour_name(1), hour_news(1), 2.6)
+    if g.night.early > 0 {
+        offer(mut g, mut w)
+        g.night.rest = 7.0
+    }
+    say(mut g, mut w, hour_name(1), if g.night.early > 0 { "Shoot a coffin to take its gun" } else { hour_news(1) }, 2.6)
     toll(mut g, mut w, 1.0)
 }
 
@@ -403,6 +478,11 @@ fn start(mut g: Game, mut w: bxr.World) {
     g.ringer = .None
     g.shown_score = g.night.score.to_f32()
     g.place.dawn = 0.0
+    g.fresh = 0
+    g.told_load = 0
+    g.silver = [false; 2]
+    g.was_blazing = false
+    g.bones.clear()
     g.horde.clear()
     g.horde.haste = if g.night.gentle { 0.62 } else { 1.0 }
     g.arms.fx.clean()
@@ -422,6 +502,7 @@ pub fn set_paused(mut g: Game, mut w: bxr.World, on: bool) {
     if on {
         g.paused = true
         g.count = 0.0
+        keep_orders(mut g, mut w)
         g.big.show(mut w, false)
         g.line.show(mut w, false)
         g.menu.open(mut w, .Pause)
@@ -453,7 +534,12 @@ fn finish(mut g: Game, mut w: bxr.World) {
     g.said = 0.0
     g.big.show(mut w, false)
     g.line.show(mut w, false)
-    let share = if g.arms.shots == 0 { 0 } else { g.arms.struck * 100 / g.arms.shots }
+    let share = if g.arms.shots == 0 { 0 } else { std.num.min(g.arms.struck * 100 / g.arms.shots, 100) }
+    g.buried = std.num.min(g.buried + g.night.kills, 99_999_999)
+    w.save("buried", "${g.buried}")
+    keep_orders(mut g, mut w)
+    g.bones.clear()
+    g.menu.show_orders(mut w, g.orders, g.fresh, g.buried)
     g.menu.show_result(mut w, g.night, g.best[best_of(g.night)], better, share)
     g.menu.open(mut w, .Results)
     play_music(mut g, mut w)
@@ -567,7 +653,7 @@ priv fn bring(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, kind: bxr.arms.
     }
     let half = if g.mode == bxr.abi.MODE_FLAT { let (x, _) = page_half(f); std.f32.atan2(x * 0.86, 1.0) } else if g.night.hour == 1 { 0.62 } else { 1.30 }
     // Never on a page, never early and never quietly.
-    if g.mode == bxr.abi.MODE_VR && g.night.hour > 3 && !g.night.gentle && (kind == .Walker || kind == .Limper) && g.rng.unit() < 0.10 {
+    if g.mode == bxr.abi.MODE_VR && (kind == .Walker || kind == .Limper) && g.rng.unit() < crowd(g.night.hour, g.night.endless, g.night.gentle).behind {
         let side: f32 = if g.rng.unit() < 0.5 { -1.0 } else { 1.0 }
         let x = side * g.rng.range(5.0, 6.5)
         let z = g.rng.range(3.5, 5.0)
@@ -603,9 +689,13 @@ priv fn bring(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, kind: bxr.arms.
 priv fn crown(mut g: Game, mut w: bxr.World, who: Option<u64>) {
     g.ringer = who
     g.ring_t = -2.0
-    g.tolled = 0
+    g.part = 0
     // No room for him just now: he comes with the next frame.
-    if who is .None { g.night.ringer = true; g.night.ringing = false; return }
+    let i = who ?? { g.night.ringer = true; g.night.ringing = false; return }
+    g.whole = g.night.ringer_takes()
+    g.peal = g.whole
+    g.horde.dead[i].health = g.whole
+    g.horde.dead[i].floor = g.whole * (PARTS - 1).to_f32() / PARTS.to_f32()
     toll(mut g, mut w, 0.8)
 }
 
@@ -622,17 +712,43 @@ priv fn wander(mut g: Game, dt: f32) {
 }
 
 /// What the horde reports becomes points, noise and light.
-priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, caught: Caught) {
     let lost = false
+    if caught.shot is .Some(at) {
+        let points = g.night.catch_bone()
+        g.arms.points.count(mut w, at, "Smashed ", points, 0.9, 0xb8f0c8)
+        g.swell = larger(g.swell, 0.6)
+        w.sound(bxr.abi.SND_CHIME, at, 0.34 * g.arms.volume, 1.5)
+        pulse(mut g, 0.08, caught.hand, 0.8, 35.0)
+    }
+    if caught.struck && g.mercy <= 0.0 { lost = true }
+    if !g.bones.known { if g.bones.first() is .Some(at) {
+        g.bones.known = true
+        g.arms.points.leap(mut w, at.add(v3(0.0, 0.4, 0.0)), "Shoot it", 1.3, 0xb8f0c8)
+    } }
+    let felt = [false; 2]
+    let burst = false
+    let along: u32 = 0
     for i in 0..g.horde.news.len() {
         let n = g.horde.news[i]
         match n.what {
             .Killed => {
                 let head = n.part == bxr.arms.AT_HEAD
                 let gain = g.night.kill(n.kind, head, n.far)
+                count_kill(mut g, n)
+                if burst { along += 1 }
                 let big = 0.95 + 0.11 * gain.times.to_f32() + if head { 0.45 } else { 0.0 }
                 let tone = if n.kind == .Ringer { AMBER } else if head { RED } else if gain.times >= 3 { AMBER } else { BONE_WHITE }
-                g.arms.points.count(mut w, n.at.add(v3(0.0, 0.25, 0.0)), if head { "Headshot " } else { "" }, gain.points, if n.kind == .Ringer { 3.2 } else { big }, tone)
+                g.arms.points.count(mut w, n.at.add(v3(0.0, 0.25, 0.0)), if head { "Headshot " } else if n.torn { "In pieces " } else { "" }, gain.points, if n.kind == .Ringer { 3.2 } else { big + if n.torn { 0.3 } else { 0.0 } }, tone)
+                // Time catches on what mattered, and the hand feels it after the kick.
+                if head || n.torn { g.snag = larger(g.snag, 0.055) }
+                if n.hand < 2 {
+                    pulse(mut g, 0.085, n.hand, 1.0, 45.0)
+                    if head || n.torn { pulse(mut g, 0.165, n.hand, 0.8, 35.0) }
+                    felt[n.hand] = true
+                }
+                w.sound(bxr.abi.SND_IMPACT, n.at, (if head || n.torn { 0.75 } else { 0.45 }) * g.arms.volume, if head { 0.62 } else { 0.5 })
+                if gain.blaze { kindle(mut g, mut w) }
                 g.swell = 1.0
                 // Every kill in a chain sounds a step higher.
                 let step = smaller(gain.chain.to_f32() - 1.0, 14.0)
@@ -647,10 +763,148 @@ priv fn listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
                 g.swell = larger(g.swell, 0.4)
             }
             .Struck => { if g.mercy <= 0.0 { lost = true } }
+            .Hurt | .Blocked => {
+                if n.hand < 2 && !felt[n.hand] {
+                    felt[n.hand] = true
+                    if n.gun == .Machine { pulse(mut g, 0.036, n.hand, 0.9, 22.0) } else { pulse(mut g, 0.085, n.hand, 0.5, 26.0) }
+                }
+            }
+            .Burst => { burst = true }
             _ => {}
         }
     }
+    g.night.tally.lantern = std.num.max(g.night.tally.lantern, along)
     if lost { blow(mut g, mut w, f) }
+}
+
+/// What the orders want to know about somebody who is down.
+priv fn count_kill(mut g: Game, n: bxr.arms.News) {
+    if n.hand < 2 {
+        g.night.tally.guns[n.gun.index()] += 1
+        if g.arms.held[n.hand].bright { g.night.tally.silver += 1 }
+    }
+    if n.torn { g.night.tally.torn += 1 }
+    if g.home.rot.conjugate().mul_vec3(n.at.sub(g.home.pos)).z > 0.5 { g.night.tally.behind += 1 }
+}
+
+/// Buzzes a hand a little later.
+priv fn pulse(mut g: Game, wait: f32, hand: u64, strength: f32, ms: f32) {
+    if g.mode == bxr.abi.MODE_FLAT || hand > 1 { return }
+    for i in 0..8u64 {
+        if g.pulses[i].wait >= 0.0 { continue }
+        g.pulses[i] = Pulse { wait, hand: hand.to_u32(), strength, ms }
+        return
+    }
+}
+
+priv fn buzz(mut g: Game, mut w: bxr.World, dt: f32) {
+    for i in 0..8u64 {
+        if g.pulses[i].wait < 0.0 { continue }
+        g.pulses[i].wait -= dt
+        if g.pulses[i].wait < 0.0 { w.haptic(g.pulses[i].hand, g.pulses[i].strength, g.pulses[i].ms) }
+    }
+}
+
+/// A long chain sets the guns on fire: for a few seconds they never run out, and every shot bursts.
+priv fn kindle(mut g: Game, mut w: bxr.World) {
+    say(mut g, mut w, "Hellfire", "Every shot bursts", 1.8)
+    for i in 0..5u64 { g.arms.fx.sparks(home_at(g, wick(i)), math.Vec3.Y, 12, 4.2, v3(1.0, 0.42, 0.10)) }
+    g.arms.fx.light(home_at(g, v3(0.0, 1.6, -2.2)), v3(12.0, 4.0, 0.9).scale(if g.set.calm { 0.25 } else { 1.0 }), 16.0)
+    w.sound(bxr.abi.SND_BURST, home_at(g, v3(0.0, 1.4, -1.6)), 0.9 * g.arms.volume, 0.42)
+    w.sound(bxr.abi.SND_WHOOSH, home_at(g, v3(0.0, 1.4, -1.0)), 1.0 * g.arms.volume, 0.5)
+    for i in 0..2u64 { pulse(mut g, 0.20, i, 1.0, 260.0) }
+}
+
+priv fn burn(mut g: Game, mut w: bxr.World) {
+    let on = g.night.blaze > 0.0
+    if on {
+        for i in 0..2u64 {
+            let h = g.arms.held[i]
+            h.rounds = h.gun.kind().holds
+            h.loading = 0.0
+            g.arms.held[i] = h
+            // The barrels themselves burn.
+            if g.rng.unit() < 0.35 { g.arms.fx.glow(g.arms.muzzle(i), v3(g.rng.range(-0.1, 0.1), 0.8, 0.0), 0.026, 0.02, 0.24, v3(0.85, 0.26, 0.05)) }
+        }
+    } else if g.was_blazing { w.sound(bxr.abi.SND_FAIL, home_at(g, v3(0.0, 1.4, -1.0)), 0.35 * g.arms.volume, 1.3) }
+    g.was_blazing = on
+}
+
+/// Tells somebody who waits for a gun to load itself that a hand does it better, until they have done it.
+priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    for i in 0..2u64 {
+        let h = g.arms.held[i]
+        let silver = h.silver > 0
+        if silver && !g.silver[i] && !g.handy {
+            g.handy = true
+            g.unsaved = true
+            g.arms.points.leap(mut w, g.arms.muzzle(i).add(f.head.forward().scale(0.5)), "Silver", 0.9, 0xbfe0ff)
+        }
+        g.silver[i] = silver
+        if g.handy || g.told_load >= 4 || h.rounds > 0 || h.loading <= 0.0 || h.loading < h.load_for - 0.02 { continue }
+        g.told_load += 1
+        let at = g.arms.grips[i].at.add(f.head.forward().scale(0.55)).add(v3(0.0, 0.10, 0.0))
+        g.arms.points.leap(mut w, at, if f.mode == bxr.abi.MODE_FLAT { "R loads silver" } else { "Flick it up" }, 1.1, 0xbfe0ff)
+    }
+}
+
+/// Writes down the orders that were filled, and that loading by hand is known, when there is time for it.
+priv fn keep_orders(mut g: Game, mut w: bxr.World) {
+    if !g.unsaved { return }
+    g.unsaved = false
+    w.save("orders", "${g.orders}")
+    if g.handy { w.save("loads by hand", "1") }
+}
+
+/// Orders are filled the moment they are.
+priv fn fill_orders(mut g: Game, mut w: bxr.World) {
+    // One after the other, or nobody could read them.
+    if g.time < g.next_order { return }
+    for o in open_orders(g.orders | g.fresh) {
+        let i = o ?? continue
+        if !g.night.filled(i) { continue }
+        g.fresh |= 1u32 << i.to_u32()
+        g.orders |= 1u32 << i.to_u32()
+        g.unsaved = true
+        g.next_order = g.time + 1.6
+        g.night.score += FILLED
+        g.arms.points.count(mut w, home_at(g, v3(-1.5, 2.1, -3.4)), "Order filled ", FILLED, 1.7, 0xbfe0ff)
+        w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.6, -2.0)), 0.6 * g.arms.volume, 1.33)
+        w.sound(bxr.abi.SND_CHIME, home_at(g, v3(0.0, 1.6, -2.0)), 0.5 * g.arms.volume, 1.68)
+        if filled(g.orders).to_u64() == ORDERS { gild(g, mut w) }
+        return
+    }
+}
+
+/// Whoever is near and out of sight reddens that edge of the view, and is heard walking.
+priv fn dread(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    let goal = [0.0f32; 2]
+    let near: f32 = 99.0
+    let who: Option<u64> = .None
+    if g.stage == .Playing && !g.night.over() && f.mode != bxr.abi.MODE_FLAT {
+        for i in 0..g.horde.dead.len() {
+            let d = g.horde.dead[i]
+            if !d.stands() { continue }
+            let to = f.head.rot.conjugate().mul_vec3(d.joints[bxr.arms.NECK].sub(f.head.pos))
+            let far = to.length()
+            // Within about 50 degrees of straight ahead it is seen.
+            if far > 7.0 || -to.z * 1.2 > to.x.abs() { continue }
+            let much = if d.state == .Striking { 1.0 } else { 0.35 + 0.65 * unit((5.5 - far) / 3.5) }
+            let s: u64 = if to.x < 0.0 { 0 } else { 1 }
+            goal[s] = larger(goal[s], much)
+            if far < near { near = far; who = .Some(i) }
+        }
+    }
+    let beat = 0.80 + 0.20 * std.f32.sin(g.time * 9.0)
+    for s in 0..2u64 { g.dread[s] = bxr.anim.damp(g.dread[s], goal[s], if goal[s] > g.dread[s] { 8.0 } else { 4.0 }, dt) }
+    g.place.warn(mut w, f.head, [g.dread[0] * beat, g.dread[1] * beat])
+    g.steps -= dt
+    if who is .Some(i) { if g.steps <= 0.0 && dt > 0.0 {
+        g.steps = if near < 3.0 { 0.34 } else { 0.52 }
+        let d = g.horde.dead[i]
+        g.arms.say(mut w, bxr.arms.S_FALL, d.pos.add(v3(0.0, 0.2, 0.0)), 1.0, 1.7)
+        if g.rng.unit() < 0.35 { g.arms.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 1.0, 0.9) }
+    } }
 }
 
 /// Great chains are told to the whole hill.
@@ -669,6 +923,7 @@ priv fn blow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let over = g.night.blow()
     g.mercy = 2.2
     g.sore = 1.0
+    g.night.blaze = 0.0
     let at = home_at(g, wick(std.num.min(g.night.lives, 4).to_u64()))
     w.sound(bxr.abi.SND_FAIL, at, 0.8 * g.arms.volume, if over { 0.5 } else { 0.8 })
     w.sound(bxr.abi.SND_IMPACT, f.head.pos.add(v3(0.0, -0.3, 0.0)), 0.9 * g.arms.volume, 0.55)
@@ -688,13 +943,18 @@ priv fn blow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 /// He walks behind his bell. Now and then he stops and rings it over his head, which wakes others and
 /// leaves his heart in the open.
-priv fn ring(mut g: Game, mut w: bxr.World, dt: f32) {
+priv fn ring(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     let i = g.ringer ?? return
     let d = g.horde.dead[i]
     if d.kind != .Ringer || !d.stands() { g.ringer = .None; return }
     if d.state == .Rising { return }
+    if g.part + 1 < PARTS && d.health <= d.floor + 0.001 {
+        break_part(mut g, mut w, i)
+        return
+    }
     let before = g.ring_t
     g.ring_t += dt
+    if before <= WALKS && g.ring_t > WALKS { g.peal = d.health }
     let ringing = g.ring_t > WALKS
     let goal: f32 = if ringing && g.ring_t < WALKS + RINGS - 0.4 { 1.0 } else { 0.0 }
     d.raise = bxr.anim.damp(d.raise, goal, 5.5, dt)
@@ -710,9 +970,38 @@ priv fn ring(mut g: Game, mut w: bxr.World, dt: f32) {
             g.arms.fx.glow(bell, math.Vec3.ZERO, 0.4, 5.0, 0.7, v3(0.30, 0.22, 0.08))
             for h in 0..2u32 { w.haptic(h, 0.4, 90.0) }
             if n < 2 && g.horde.standing() < 9 { g.night.call(if g.night.gentle { 1 } else { 2 }) }
+            // A peal that nobody spoils takes a light.
+            if n == 2 && g.peal - d.health < g.night.ringer_asks() && g.mercy <= 0.0 {
+                blow(mut g, mut w, f)
+                if !g.night.over() { say(mut g, mut w, "He rang it out", "Hit his heart before the third toll", 2.6) }
+                return
+            }
         }
     }
-    if g.ring_t > WALKS + RINGS { g.ring_t = 0.0 }
+    // The more of him is beaten, the sooner he rings again.
+    if g.ring_t > WALKS + RINGS { g.ring_t = 1.4 * g.part.to_f32() }
+}
+
+/// A third of him is beaten: he drops the bell to his chest, and calls others than before.
+priv fn break_part(mut g: Game, mut w: bxr.World, i: u64) {
+    g.part += 1
+    g.ring_t = -1.2
+    let d = g.horde.dead[i]
+    d.floor = if g.part + 1 >= PARTS { -1.0e9 } else { g.whole * (PARTS - 1 - g.part).to_f32() / PARTS.to_f32() }
+    d.stun = 1.6
+    d.open = false
+    d.raise = 0.0
+    g.horde.dead[i] = d
+    let at = d.heart()
+    g.arms.explode(mut w, at, 1.6)
+    g.arms.fx.bleed(w, g.arms.cover, at, v3(0.0, 0.3, 1.0), 2.8)
+    g.arms.fx.spurt(at, v3(0.0, 0.5, 0.9), 2.8)
+    g.arms.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 1.6, 0.42)
+    g.snag = 0.09
+    for h in 0..2u64 { pulse(mut g, 0.10, h, 1.0, 180.0) }
+    let more: u64 = if g.night.gentle { 1 } else { 3 }
+    if g.part == 1 { for _ in 0..more { g.wanted.push(.Runner) } } else { for _ in 0..(more + 1) / 2 { g.wanted.push(.Lantern) }; g.wanted.push(.Bearer) }
+    say(mut g, mut w, if g.part == 1 { "He bleeds" } else { "Once more" }, "", 1.8)
 }
 
 /// He is down, and with him everybody he woke.
@@ -765,7 +1054,7 @@ priv fn coffins(mut g: Game, mut w: bxr.World) {
     }
     for n in 0..g.arms.hits.len() {
         let hit = g.arms.hits[n]
-        if hit.id < COFFIN || hit.id == bxr.arms.NOBODY { continue }
+        if hit.id < COFFIN || hit.id >= COFFIN + 3 { continue }
         let i = (hit.id - COFFIN).to_u64()
         let gun = bxr.arms.GUNS[i]
         // On a page nobody can say which hand it is, so the second shot is for the other one.
@@ -802,6 +1091,7 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if f.mode == bxr.abi.MODE_FLAT {
         let (half, tall) = page_half(f)
         let size = g.menu.extent()
+        g.menu.wide = half > 0.70
         let far = larger(larger(size.x * 0.55 / half, size.y * 0.54 / tall), 1.0)
         g.menu.place(bxr.input.Pose { pos: f.head.pos.add(f.head.forward().scale(far)), rot: f.head.rot })
         let d: f32 = 1.2
@@ -809,6 +1099,7 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         g.menu.set_corner(mut w, g.stage == .Playing && !g.paused && !g.night.over(), bxr.input.Pose { pos: f.head.point(corner), rot: f.head.rot })
         return
     }
+    g.menu.wide = true
     let at = v3(0.0, g.eye - 0.08, -1.12)
     // It stays where it was hung while somebody reads it.
     if !g.menu.up() || g.menu.since == 0.0 || g.menu.pose.pos.y < -10.0 {
@@ -860,7 +1151,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     if up {
         let kick = 1.0 + 0.28 * g.swell
         // How much of the chain is left makes its number small.
-        let left = 0.7 + 0.5 * unit(g.night.left / CHAIN)
+        let left = 0.7 + 0.5 * unit(g.night.left / g.night.patience())
         if flat {
             let d: f32 = 1.4
             let size = smaller(half * 2.0, 1.4) * d * 0.62
@@ -893,7 +1184,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
             let out = unit(g.said * 5.0)
             let d: f32 = if flat { 2.2 } else { 4.6 }
             let fit = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.big.block.width, 0.3), 2.6) } else { 4.4 }
-            let at = if flat { f.head.point(v3(0.0, tall * d * 0.42, -d)) } else { home_at(g, v3(0.0, g.eye + 2.15, -d)) }
+            let at = if flat { f.head.point(v3(0.0, tall * d * 0.42, -d)) } else { home_at(g, v3(0.0, g.eye + 2.85, -d)) }
             let rot = if flat { f.head.rot } else { bxr.ui.facing(at, eye) }
             let small = if flat { smaller(half * 2.0 * d * 0.86 / larger(g.line.block.width, 0.3), 2.2) } else { 4.0 }
             let beat = if g.count > 0.0 { 1.0 + 0.5 * (g.count - std.f32.floor(g.count)) } else { 1.0 }
@@ -907,7 +1198,7 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     for e in g.bar { if w.shown(e) != boss { w.set_shown(e, boss) } }
     if boss { if g.ringer is .Some(i) {
         let d = g.horde.dead[i]
-        let part = unit(d.health / bxr.arms.Kind.Ringer.traits().health)
+        let part = unit(d.health / g.whole)
         let at = d.joints[bxr.arms.HEAD].add(v3(0.0, 0.75 + 0.7 * d.raise, 0.0))
         let rot = bxr.ui.facing(at, eye)
         let zoom = 0.10 * larger(at.distance(eye), 3.0)
