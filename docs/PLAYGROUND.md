@@ -1,6 +1,6 @@
 # Playground
 
-An empty plain, and things that are asked for: cars to drive, tracks to drive them on, aircraft, creatures, towers, machines. Everything is data sent to the running world, so nothing is built again and nobody waits for a compiler.
+An open plain, and things that are asked for: cars to drive, tracks to drive them on, aircraft, creatures, towers, machines. A first visit starts with a kart, a helicopter and something to blow up; **Clear everything** in the menu empties the plain, and it stays empty. Everything is data sent to the running world, so nothing is built again and nobody waits for a compiler.
 
 ```sh
 node tools/dev.mjs playground
@@ -8,7 +8,7 @@ node tools/dev.mjs playground
 
 ## Driving
 
-Ask for "a fast oval and my car", or open the menu and choose **Oval track**. Then get in. It is a clear morning; ask for dusk, noon or night, or move the slider in the menu.
+Ask for "a fast oval and my car", or open the menu and choose **Lay an oval track** on its World page. Then get in. It is a clear morning; ask for dusk, noon or night, or move the slider in the menu.
 
 | To | In a headset | With bare hands | On a page |
 |---|---|---|---|
@@ -29,6 +29,10 @@ Choose **Race**, or ask for one. On a bare plain it lays a kart track and gives 
 
 Rivals look for a way past, bump, back out of a jam, and ease off a little when they are far ahead. Hit one with the blaster and its tyre is flat for a few seconds. `world {"blaster": true}` gives you the blaster outside of a race too; then it fires with the trigger.
 
+### Challenges
+
+The menu's Play page has a race, a time trial, a big jump, a demolition, a ring flight and an air race. Each has medals, and your best is kept. What you had built is put away meanwhile and comes back afterwards.
+
 ### Flying and sailing
 
 A helicopter takes the left stick for up, down and turning, and the right one for where to go. Let go and it hovers. Get out in the air and a parachute opens; the left stick steers it down.
@@ -37,13 +41,14 @@ A boat brings its own water where the plain is dry and has no track. `world {"wa
 
 ## What an agent sends
 
-The world has five tools. An agent is told about them before its first word.
+The world has six tools. An agent is told about them before its first word.
 
 | Tool | For |
 |---|---|
 | `build` | A thing: ready-made, changed, or made of parts |
 | `track` | A racetrack |
 | `change` | Parts, colours, size and place of what is there |
+| `play` | Starting or stopping a challenge, and what the best results are |
 | `things` | What is there, and the blueprint of one of them |
 | `world` | Getting in and out, removing, undoing, time of day, gravity, wind, water |
 
@@ -66,6 +71,8 @@ A part has a shape or a job (wheel, rotor, wing, jet, seat, gun, lamp, rope ...)
 `S180` is 180 m straight. `L90/40` is a left bend of 90 degrees with a radius of 40 m, and `R` a right one. `^4` climbs 4 m, `~10` banks by 10 degrees, and `J1.2` is a jump 1.2 m high. The track closes itself: straights are stretched until its ends meet. The answer gives the path, so a corner is changed by sending it back with one number different.
 
 Tarmac, kerb, grass and gravel hold differently. From 20 m/s the simulated car stops in 19.8, 21.5, 37.2 and 45.6 m.
+
+`powder barrel` and `wreck` are ready-made too: a barrel goes off when it is hit hard or shot, and takes its neighbours along.
 
 ## A car of your own
 

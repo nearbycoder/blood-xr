@@ -117,6 +117,21 @@ const SOUNDS = {
       voice(out, { at: 0.19, length: 0.18, hz: (t) => 160 - 420 * t, gain: 0.7, overtones: [0.8, 0.35, 0.2] });
     },
   },
+  ROLL: {
+    says: 'A grain of a glass ball rolling over felt. One after another they are the whole of it.', rate: 6000, length: 0.17, level: -24,
+    make(out, random) {
+      noise(out, random, { gain: 0.9, hump: 0.16, from: 420, to: 520, sweep: 0.14, q: 1.1, flutter: 0.8 });
+      noise(out, random, { gain: 0.25, hump: 0.15, from: 1500, to: 1300, sweep: 0.12, q: 1.6 });
+    },
+  },
+  BUTTON: {
+    says: 'A brass button jumps up and rings: two notes, a fifth apart.', rate: 9500, length: 0.31, level: -17,
+    make(out, random) {
+      modes(out, [[1568, 0.7, 0.06], [3920, 0.25, 0.02]], { attack: 0.0005 });
+      modes(out, [[2349, 0.9, 0.085], [4300, 0.2, 0.02]], { at: 0.075, attack: 0.0005 });
+      noise(out, random, { gain: 0.15, attack: 0.0004, decay: 0.005, from: 4000, to: 2500, q: 0.9 });
+    },
+  },
   LUB: {
     says: 'The first half of a heartbeat, heard through a chest.', rate: 4000, length: 0.3, level: -17,
     make(out, random) {

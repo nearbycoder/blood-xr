@@ -23,10 +23,11 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       // Crusher was 811 KB before it had a word in it. The font and its layout are about 32 KB of what its shift added.
       // Tearing parts off, nine wrecks, orders and a mill that chews took it to 877 KB.
       // Graveshift has guns and a horde in it, Brickyard its bricks, their physics and eight plans, Red Line nine scenes.
+      // Nightwatch is seven nights and an endless one, with skies, enemies, arrows and a menu: 1029 KB, where one night was 743.
       // Apothecary has 38 wonders that each do something to the whole room, and is nearly all code.
       // Nine Pints is nine holes with a shape and a rule of its own each: 1095 KB, and 1815 KB to change.
       // Dry Fire has the works, parts and sounds of twelve guns.
-      const most = { playground: [1856, 2464], crusher: [912, 1744], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'nine-pints': [1200, 1984], apothecary: [1472, 2352], 'dry-fire': [1376, 2208] }[name] ?? [832, 1696];
+      const most = { playground: [1856, 2464], crusher: [912, 1744], nightwatch: [1056, 1808], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'nine-pints': [1200, 1984], apothecary: [1472, 2352], 'dry-fire': [1376, 2208] }[name] ?? [832, 1696];
       assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
