@@ -1,0 +1,148 @@
+/// The ground: a river between two banks, a hill for the cathedral, a crag for the ruin, and mountains
+/// all round. North is -Z.
+namespace noctule
+
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// How far `now` gets toward `goal` in `dt`, at `rate` a second. The same at any frame rate.
+fn ease_to(now: f32, goal: f32, rate: f32, dt: f32) -> f32 { goal + (now - goal) * std.f32.exp(-rate * dt) }
+
+/// Nobody flies farther than this from the middle of the town, in metres.
+pub const EDGE: f32 = 335.0
+/// Nor higher.
+pub const CEILING: f32 = 135.0
+/// The river's own half width, up to its quays.
+pub const RIVER_HALF: f32 = 16.0
+pub const HILL: math.Vec3 = math.Vec3 { x: 100.0, y: 46.0, z: -8.0 }
+pub const CRAG: math.Vec3 = math.Vec3 { x: -138.0, y: 52.0, z: -158.0 }
+pub const MARKET: math.Vec3 = math.Vec3 { x: -92.0, y: 7.0, z: 34.0 }
+
+/// Where the middle of the river is, `z` metres south.
+pub fn river(z: f32) -> f32 { 30.0 * std.f32.sin(z * 0.0105 + 0.4) + 12.0 * std.f32.sin(z * 0.023 + 1.0) - 14.0 }
+
+/// 1 at the middle of a hill, flat for `top` metres and gone at `foot`.
+priv fn bell(x: f32, z: f32, at: math.Vec3, top: f32, foot: f32) -> f32 {
+    1.0 - std.f32.smoothstep(top, foot, std.f32.hypot(x - at.x, z - at.z))
+}
+
+/// How high the ground lies, before it is cut into a grid. [`Land.ground`] is what is drawn and flown over.
+fn raw_height(x: f32, z: f32) -> f32 {
+    let off = (x - river(z)).abs()
+    if off <= RIVER_HALF { return -2.5 }
+    let far = std.f32.hypot(x, z)
+    let bank = std.f32.smoothstep(30.0, 90.0, off)
+    let y: f32 = 3.0
+    // The quays are level, and the hills begin behind the first houses.
+    let rise = std.f32.smoothstep(24.0, 82.0, off)
+    y += (HILL.y - 3.0) * bell(x, z, HILL, 30.0, 150.0) * rise
+    y += (CRAG.y - 3.0) * bell(x, z, CRAG, 17.0, 78.0)
+    if x < river(z) { y += 17.0 * std.f32.smoothstep(40.0, 230.0, off) } else { y += 13.0 * std.f32.smoothstep(150.0, 300.0, off) }
+    y += bxr.geo.fbm2(17, x * 0.012, z * 0.012, 3) * 5.0 * bank
+    // The gorge the river came by stays open through the mountains.
+    let peaks = std.f32.smoothstep(300.0, 640.0, far) * std.f32.smoothstep(20.0, 150.0, off)
+    if peaks > 0.0 { y += peaks * (90.0 + 190.0 * bxr.geo.ridged2(5, x * 0.0042, z * 0.0042, 4)) }
+    y
+}
+
+/// Metres from the river's middle where the grid has a column: close together by the quays.
+const COLUMNS: [f32; 57] = [
+    -900.0, -760.0, -650.0, -560.0, -490.0, -430.0, -380.0, -340.0, -310.0, -285.0, -260.0, -238.0, -218.0, -200.0, -183.0,
+    -167.0, -152.0, -138.0, -124.0, -110.0, -97.0, -84.0, -71.0, -58.0, -45.0, -33.0, -22.0, -16.5, -16.0,
+    16.0, 16.5, 22.0, 33.0, 45.0, 58.0, 71.0, 84.0, 97.0, 110.0, 124.0, 138.0, 152.0, 167.0, 183.0, 200.0, 218.0, 238.0,
+    260.0, 285.0, 310.0, 340.0, 380.0, 430.0, 490.0, 560.0, 650.0, 760.0
+]
+const WIDE: u64 = 57
+const LONG: u64 = 112
+const STEP: f32 = 13.0
+const NORTH: f32 = -721.5
+
+/// The ground as a grid that bends with the river, so that its quays stay straight cuts.
+pub struct Land { priv heights: Vec<f32> }
+
+pub fn Land.new() -> Land {
+    let heights: Vec<f32> = Vec.with_capacity(WIDE * LONG)
+    for i in 0..LONG {
+        let z = row_z(i)
+        let mid = river(z)
+        for off in COLUMNS { heights.push(raw_height(mid + off, z)) }
+    }
+    Land { heights }
+}
+
+priv fn row_z(i: u64) -> f32 { NORTH + i.to_f32() * STEP }
+
+/// How high the ground is, as it is drawn.
+pub fn Land.ground(l: Land, x: f32, z: f32) -> f32 {
+    let along = std.f32.clamp((z - NORTH) / STEP, 0.0, (LONG - 1).to_f32() - 0.001)
+    let i = along.to_u64()
+    let t = along - i.to_f32()
+    let off = std.f32.clamp(x - mix(river(row_z(i)), river(row_z(i + 1)), t), COLUMNS[0], COLUMNS[WIDE - 1] - 0.01)
+    let lo: u64 = 0
+    let hi: u64 = WIDE - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if COLUMNS[mid] <= off { lo = mid } else { hi = mid }
+    }
+    let s = (off - COLUMNS[lo]) / (COLUMNS[lo + 1] - COLUMNS[lo])
+    let at = i * WIDE + lo
+    mix(mix(l.heights[at], l.heights[at + 1], s), mix(l.heights[at + WIDE], l.heights[at + WIDE + 1], s), t)
+}
+
+/// The same, but never lower than the water.
+pub fn Land.floor(l: Land, x: f32, z: f32) -> f32 { larger(l.ground(x, z), 0.0) }
+
+pub fn Land.normal(l: Land, x: f32, z: f32) -> math.Vec3 {
+    let e: f32 = 1.5
+    v3(l.floor(x - e, z) - l.floor(x + e, z), 2.0 * e, l.floor(x, z - e) - l.floor(x, z + e)).normalize_or_zero()
+}
+
+/// How much of a place is paved, 0 to 1. The town is, and the slopes above it aren't.
+fn paved(x: f32, z: f32) -> f32 {
+    let off = (x - river(z)).abs()
+    if off < 34.0 && std.f32.hypot(x, z) < 330.0 { return 1.0 }
+    unit(bell(x, z, HILL, 140.0, 200.0) + bell(x, z, MARKET, 105.0, 155.0) + bell(x, z, v3(river(150.0), 0.0, 150.0), 70.0, 118.0))
+}
+
+/// The ground for `SHADE_TOWN`: u is the kind, v how paved it is.
+pub fn Land.mesh(l: Land) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..LONG {
+        let z = row_z(i)
+        let mid = river(z)
+        for j in 0..WIDE {
+            let x = mid + COLUMNS[j]
+            let e: f32 = 4.0
+            let n = v3(l.ground(x - e, z) - l.ground(x + e, z), 2.0 * e, l.ground(x, z - e) - l.ground(x, z + e)).normalize_or_zero()
+            let _ = m.vertex(v3(x, l.heights[i * WIDE + j], z), n, 24.0, paved(x, z) - std.f32.smoothstep(95.0, 190.0, l.heights[i * WIDE + j] + 30.0 * (n.y - 0.6)))
+        }
+    }
+    for i in 0..(LONG - 1).to_u32() {
+        for j in 0..(WIDE - 1).to_u32() {
+            let a = i * WIDE.to_u32() + j
+            let b = a + WIDE.to_u32()
+            m.triangle(a, b, a + 1)
+            m.triangle(a + 1, b, b + 1)
+        }
+    }
+    m
+}
+
+/// The water, as a ribbon along the river.
+pub fn water_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..LONG {
+        let z = row_z(i)
+        let mid = river(z)
+        let _ = m.vertex(v3(mid - RIVER_HALF - 0.3, 0.0, z), math.Vec3.Y, 31.0, 0.0)
+        let _ = m.vertex(v3(mid + RIVER_HALF + 0.3, 0.0, z), math.Vec3.Y, 33.0, 0.0)
+        if i > 0 {
+            let k = (i * 2).to_u32()
+            m.triangle(k - 2, k, k - 1)
+            m.triangle(k - 1, k, k + 1)
+        }
+    }
+    m
+}

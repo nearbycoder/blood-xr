@@ -5,6 +5,7 @@ export const SURFACES = /* wgsl */ `
 @group(1) @binding(3) var noise: texture_2d<f32>;
 
 const WORN = 80u;
+const TOWN = 90u;
 const STONE = 8u;
 const WATER = 9u;
 const BEAM = 10u;
@@ -262,5 +263,135 @@ fn inlay(tint: vec3f, uv: vec2f, world: vec3f, n: vec3f, v: vec3f) -> vec4f {
   // A dark seam where the metal meets the stone.
   c *= smoothstep(0.42, 0.54, edge);
   return vec4f(c, smoothstep(0.42 - w, 0.42 + w, edge));
+}
+
+fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: vec3f, dist: f32) -> vec3f {
+  let side = floor((uv + 4.0) / 8.0);
+  let q = uv - side * 8.0;
+  let kind = i32(side.x + 0.5);
+  let one = side.y / 7.0;
+  let t = view.lamp_color.w;
+  let tint = wall / max(material.color.rgb, vec3f(1e-4));
+  // How far apart two pixels are, on this side and in metres.
+  let qx = dpdx(q);
+  let qy = dpdy(q);
+  let px = max(vec2f(length(vec2f(qx.x, qy.x)), length(vec2f(qx.y, qy.y))), vec2f(1e-6));
+  let metre = max(length(vec2f(length(dpdx(world)), length(dpdy(world)))) * 0.7, 1e-5);
+  let near = 1.0 - smoothstep(0.06, 0.22, metre);
+  let cloud = pattern(flatten_out(world) * 0.021);
+  let fine = pattern(flatten_out(world) * 0.19 + 0.31);
+  let ripple = pattern(world.xz * 0.043 + vec2f(0.011, 0.006) * t).ba + pattern(world.zx * 0.117 - vec2f(0.014, 0.009) * t).ab - 1.0;
+  let quay = pattern(vec2f(world.z * 0.031, 0.37)).g;
+  let level = world.y * 0.5;
+  let step_px = max(fwidth(level), 1e-5);
+  let lit = material.emissive;
+  var n = normal;
+  var light = mix(view.below.rgb, view.above.rgb, n.y * 0.5 + 0.5);
+  let moon = max(dot(n, view.to_sun), 0.0);
+  let half_way = normalize(view.to_sun + v);
+  var c = wall * (0.72 + 0.5 * one);
+  var own = vec3f(0.0);
+  var shine = 0.0;
+  // The lines a passing sound draws: where the side ends, unless it is too small to have an inside.
+  let rim = (1.0 - abs(q)) / px;
+  let wide = max(1.1, 0.035 / metre);
+  var line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, min(rim.x, rim.y))) * (1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
+  let grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
+
+  if (kind <= 1) {
+    // Courses of stone, or rows of slate that each hang over the one below.
+    let along = normalize(vec3f(n.z, 0.0, -n.x) + vec3f(1e-4, 0.0, 0.0));
+    let at = vec2f(dot(world, along), dot(world, cross(n, along)));
+    var cell = select(at / vec2f(0.42, 0.34), at / vec2f(0.95, 0.46), kind == 0);
+    let row = floor(cell.y);
+    cell.x += 0.5 * (row - 2.0 * floor(row * 0.5));
+    let f = fract(cell);
+    let seed = fract(sin(dot(floor(cell), vec2f(12.9898, 78.233))) * 43758.5);
+    if (kind == 0) {
+      let gap = (0.5 - abs(f - 0.5)) * vec2f(0.95, 0.46);
+      let joint = 1.0 - smoothstep(0.008, 0.03, min(gap.x, gap.y));
+      c *= mix(1.0, (0.80 + 0.40 * seed) * (1.0 - 0.55 * joint), near);
+    } else {
+      c = material.params.xyz * tint * (0.75 + 0.5 * one) * mix(1.0, (0.65 + 0.55 * seed) * (0.55 + 0.6 * f.y), near);
+      shine = pow(max(dot(n, half_way), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
+    }
+    c *= grain;
+  } else if (kind == 2) {
+    // A pointed arch with a bar up the middle and one across.
+    let x = abs(q.x);
+    let up = max(q.y - 0.1, 0.0) * 1.92;
+    let arch = 2.0 - length(vec2f(x + 1.0, up));
+    let soft = max(px.x, px.y);
+    var glass = smoothstep(0.10, 0.10 + soft + 0.03, min(arch, q.y + 1.0));
+    let bars = max(1.0 - smoothstep(0.045, 0.06 + soft, x), 1.0 - smoothstep(0.03, 0.045 + soft, abs(q.y + 0.12)));
+    glass *= 1.0 - bars * (1.0 - smoothstep(0.12, 0.4, soft));
+    // Whoever lives there has a lamp somewhere low in the room, not a sheet of light.
+    let lamp_x = q.x - 0.5 * sin(one * 40.0);
+    let room = 0.42 + 0.75 * exp(-2.2 * lamp_x * lamp_x - 1.6 * (q.y + 0.35) * (q.y + 0.35));
+    own = lit * mix(vec3f(1.0, 0.55, 0.32), vec3f(1.0), one) * one * 1.7 * room * glass;
+    c = mix(c * 0.55, vec3f(0.012, 0.016, 0.026), glass);
+    shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, half_way), 0.0), 60.0) * 1.5;
+  } else if (kind == 3) {
+    let paved = clamp(q.y * 1.3 - 0.15 + (cloud.g - 0.5) * 0.5, 0.0, 1.0);
+    let row = floor(world.x * 0.7);
+    let stone = abs(fract(world.xz * 0.7 + vec2f(0.0, 0.5 * (row - 2.0 * floor(row * 0.5)))) - 0.5);
+    c = mix(material.params.xyz * grain, wall * (0.7 + 0.5 * fine.g) * mix(1.0, (1.0 - smoothstep(0.40, 0.5, max(stone.x, stone.y))) * 0.5 + 0.5, near), paved);
+    own = lit * c * paved * smoothstep(0.42, 0.72, cloud.g) * 1.1;
+    c = mix(c, vec3f(0.42, 0.45, 0.50), smoothstep(0.25, 0.6, -q.y + 0.7 * (cloud.g - 0.5)));
+    // Heights, drawn as a map draws them.
+    line = (1.0 - smoothstep(0.8, 2.0, (0.5 - abs(fract(level) - 0.5)) / step_px)) * (1.0 - smoothstep(0.1, 0.5, step_px));
+  } else if (kind == 4) {
+    let slope = ripple * 0.34 / (1.0 + 0.012 * dist);
+    n = normalize(vec3f(-slope.x, 1.0, -slope.y));
+    let r = reflect(-v, n);
+    var past = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+    past = 0.03 + 0.85 * past * past * past;
+    own = mix(wall * 0.5, vec3f(sky(real(abs(r.y)), 0.15)), past);
+    // The moon's road, and lamps on the quays that reach down into it.
+    own += view.sun_color * pow(max(dot(r, view.to_sun), 0.0), 90.0) * 0.8;
+    own += lit * past * smoothstep(0.55, 0.78, quay) * smoothstep(0.30, 0.95, abs(q.x)) * 0.35 * (0.6 + 2.0 * slope.x);
+    c = vec3f(0.0);
+    line = 0.0;
+  } else {
+    c = wall * (0.45 + 1.1 * fine.g);
+    line = smoothstep(0.55, 0.75, fine.g) * 0.7;
+  }
+
+  let up = max(local.y, 0.0);
+  var street = 0.0;
+  if (material.metallic > 0.0) { street = exp(-up / material.metallic); }
+  // Deep between houses there is less sky and more lamplight.
+  light *= 1.0 - 0.55 * street;
+  light += view.sun_color * moon * (1.0 - 0.75 * street);
+  if (kind < 3) { light += lit * street * (0.10 + 0.95 * smoothstep(0.38, 0.75, cloud.g)); }
+  c = c * light + view.sun_color * shine * 0.5 + own;
+
+  // Mist lies low. How much of it is between here and the eye.
+  let a = (world.y + v.y * dist) / material.roughness;
+  let b = world.y / material.roughness;
+  let gap = b - a;
+  var mean = exp(-a);
+  if (abs(gap) >= 1e-3) { mean = (exp(-a) - exp(-b)) / gap; }
+  let mist = 1.0 - exp(-min(material.params.w * max(mean, 0.0) * dist, 20.0));
+  c = mix(c, view.sky_horizon * (0.75 + 0.5 * cloud.g) + lit * 0.02 * street, mist);
+  // Far away it all fades into the sky behind it, more brightly toward the moon.
+  var haze = material.params.w * 0.16 * dist;
+  haze = 1.0 - exp(-haze * sqrt(haze));
+  let toward = max(dot(-v, view.to_sun), 0.0);
+  c = mix(c, vec3f(sky(real(max(-v.y, 0.0)), 0.0)) + view.sun_color * 0.05 * toward * toward * toward * toward, haze);
+
+  let far = distance(world, view.lamp.xyz);
+  let behind = inverseSqrt(view.lamp.w) - far;
+  if (behind > 0.0 && view.lamp.w < 1e9) {
+    let since = min(behind, 300.0);
+    let front = exp(-since * 0.55);
+    let trail = exp(-since * 0.030);
+    // Rings left standing where the sound went, closest together just behind it.
+    var ring = 0.5 + 0.5 * cos(fract(far / 2.4) * 6.2832);
+    ring = ring * ring * ring * (1.0 - smoothstep(0.3, 0.9, metre)) * exp(-since * 0.085);
+    c *= 1.0 - 0.72 * trail * step(0.02, dot(view.lamp_color.rgb, vec3f(1.0)));
+    c += view.lamp_color.rgb * (1.0 - 0.6 * mist) * (front * (0.30 + 0.35 * fine.g) + line * trail * 1.15 + ring * 0.20);
+  }
+  return c;
 }
 `;

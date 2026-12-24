@@ -1,0 +1,148 @@
+/// The moon, the stars and the light they give.
+namespace noctule
+
+/// Where the moon stands, seen from anywhere: over the far side of the town from where the night begins.
+pub const MOON: math.Vec3 = math.Vec3 { x: -0.62, y: 0.44, z: -0.65 }
+/// What a GLOW surface seen face on shows of its light.
+const FACE: f32 = 0.45
+
+/// A normal that a GLOW surface facing `toward` shows at brightness `b`, 0 to 1. `lean` is any direction
+/// across it.
+pub fn painted(toward: math.Vec3, lean: math.Vec3, b: f32) -> math.Vec3 {
+    let k = std.f32.clamp(b, -0.1, 1.0)
+    let side = lean.sub(toward.scale(lean.dot(toward))).try_normalize() ?? toward.cross(v3(0.3, 0.9, 0.2)).normalize_or_zero()
+    toward.scale(k).add(side.scale(std.f32.sqrt(1.0 - k * k))).normalize_or_zero()
+}
+
+/// Light added to what is behind it, painted with normals.
+pub fn soft_light(mut w: bxr.World, light: f32) -> bxr.MaterialId {
+    w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED
+        emissive: math.Vec3.splat(light / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0)
+    })
+}
+
+/// A disc one metre in radius, facing +Z, that fades from its middle to nothing at its edge. `hard` is
+/// how much of it is evenly bright first.
+pub fn soft_disc(hard: f32, power: f32, rings: u64, sides: u64) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let _ = m.vertex(math.Vec3.ZERO, math.Vec3.Z, 0.5, 0.5)
+    for r in 1..=rings {
+        let far = r.to_f32() / rings.to_f32()
+        let fade = std.f32.pow(unit((1.0 - far) / (1.0 - hard)), power)
+        for s in 0..sides {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+            let _ = m.vertex(v3(cs * far, sn * far, 0.0), painted(math.Vec3.Z, v3(-sn, cs, 0.0), fade - 0.007 * far), 0.5, 0.5)
+            let a = (1 + (r - 1) * sides + s).to_u32()
+            let b = (1 + (r - 1) * sides + (s + 1) % sides).to_u32()
+            if r == 1 { m.triangle(0, a, b); continue }
+            let n = sides.to_u32()
+            m.triangle(a - n, a, b)
+            m.triangle(a - n, b, b - n)
+        }
+    }
+    m
+}
+
+/// The moon's face, with its seas.
+priv fn moon_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rings: u64 = 22
+    let sides: u64 = 56
+    for r in 0..=rings {
+        let far = r.to_f32() / rings.to_f32()
+        for s in 0..=sides {
+            let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+            let p = v3(cs * far, sn * far, 0.0)
+            let seas = std.f32.smoothstep(-0.05, 0.30, bxr.geo.fbm2(41, p.x * 1.7 + 3.0, p.y * 1.7, 4))
+            let craters = bxr.geo.fbm2(7, p.x * 7.0, p.y * 7.0, 3)
+            let b = (0.86 - 0.42 * seas + 0.13 * craters) * (1.0 - 0.28 * far * far * far)
+            let _ = m.vertex(p, painted(math.Vec3.Z, v3(-sn, cs, 0.0), b), 0.5, 0.5)
+            if r < rings && s < sides {
+                let a = (r * (sides + 1) + s).to_u32()
+                let c = a + sides.to_u32() + 1
+                m.triangle(a, c, c + 1)
+                m.triangle(a, c + 1, a + 1)
+            }
+        }
+    }
+    m
+}
+
+/// Every star, on a ball one metre in radius, with a river of small ones across it.
+priv fn stars_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let r = bxr.anim.Rng.new(2210)
+    let across = v3(0.42, 0.55, 0.72).normalize_or_zero()
+    let n: u64 = 0
+    while n < 1300 {
+        let d = r.unit_vec3()
+        if n % 2 == 1 {
+            // Half of them keep to the river.
+            let off = d.dot(across)
+            d = d.sub(across.scale(off * r.range(0.72, 1.0))).normalize_or_zero()
+        }
+        n += 1
+        if d.y < 0.03 { continue }
+        let b = std.f32.pow(r.unit(), 5.0)
+        let size = 0.0011 + 0.0021 * b
+        let bright = 0.16 + 0.84 * b
+        let side = d.cross(v3(0.1, 0.9, 0.3)).normalize_or_zero()
+        let up = side.cross(d).normalize_or_zero()
+        let look = painted(d.neg(), side, bright)
+        let first = m.vertex_count().to_u32()
+        // A diamond.
+        for q in [side.scale(size), up.scale(size), side.scale(-size), up.scale(-size)] { let _ = m.vertex(d.add(q), look, 0.5, 0.5) }
+        m.triangle(first, first + 1, first + 2)
+        m.triangle(first, first + 2, first + 3)
+    }
+    m
+}
+
+pub struct Sky { stars: bxr.Entity, moon: bxr.Entity, halo: bxr.Entity, glow: bxr.Entity }
+
+/// Nearer than what the eye can see at all, and beyond the mountains.
+const FAR: f32 = 880.0
+
+pub fn Sky.new(mut w: bxr.World) -> Sky {
+    w.env.sun_dir = MOON.neg()
+    w.env.sun_color = v3(0.62, 0.78, 1.25)
+    w.env.exposure = 1.0
+    w.env.sky_top = v3(0.006, 0.012, 0.042)
+    w.env.sky_horizon = v3(0.052, 0.076, 0.165)
+    w.env.sky_ground = v3(0.016, 0.018, 0.032)
+    let soft = soft_light(mut w, 3.0)
+    let face = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, emissive: v3(6.5, 6.1, 5.2).scale(1.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0)
+    })
+    let disc = w.mesh(soft_disc(0.0, 2.4, 9, 32))
+    let away = math.Vec3.ZERO
+    let sky = Sky {
+        stars: w.spawn(w.mesh(stars_mesh()), soft_light(mut w, 1.5), away)
+        moon: w.spawn(w.mesh(moon_mesh()), face, away)
+        halo: w.spawn(disc, soft, away)
+        glow: w.spawn(disc, soft, away)
+    }
+    let turn = bxr.anim.look_rotation(MOON, math.Vec3.Y)
+    for e in [sky.stars, sky.moon, sky.halo, sky.glow] {
+        w.set_pickable(e, false)
+        if e != sky.stars { w.set_rot(e, turn) }
+    }
+    w.set_scale(sky.stars, math.Vec3.splat(FAR))
+    w.set_scale(sky.moon, math.Vec3.splat(FAR * 0.052))
+    w.set_scale(sky.halo, math.Vec3.splat(FAR * 0.13))
+    w.set_scale(sky.glow, math.Vec3.splat(FAR * 0.40))
+    w.set_color(sky.halo, bxr.rgba(0.075, 0.09, 0.13, 1.0))
+    w.set_color(sky.glow, bxr.rgba(0.012, 0.018, 0.036, 1.0))
+    w.set_name(sky.moon, "moon")
+    sky
+}
+
+/// Stays as far off as the sky is, wherever `eye` goes.
+pub fn Sky.step(s: Sky, mut w: bxr.World, eye: math.Vec3) {
+    let d = MOON.normalize_or_zero()
+    w.set_pos(s.stars, eye)
+    w.set_pos(s.moon, eye.add(d.scale(FAR * 0.985)))
+    w.set_pos(s.halo, eye.add(d.scale(FAR * 0.99)))
+    w.set_pos(s.glow, eye.add(d.scale(FAR * 0.995)))
+}

@@ -1,0 +1,286 @@
+/// Your own wings: skin stretched from the shoulder to the wrist and over four long fingers, bones you
+/// can see through it, and the dark fur of your body below. They are drawn again each frame, from where
+/// your hands are.
+namespace noctule
+
+const FINGERS: u64 = 4
+/// Quads across and along one patch of skin.
+const ACROSS: u64 = 5
+const ALONG: u64 = 8
+const PATCHES: u64 = 5
+const SKIN_VERTS: u64 = 540
+const SKIN_INDICES: u64 = 2400
+const BONES: u64 = 7
+const JOINTS: u64 = 5
+const SIDES: u64 = 5
+const BONE_VERTS: u64 = 420
+const BONE_INDICES: u64 = 1680
+
+pub struct Wings {
+    skin: bxr.MeshId
+    bone: bxr.MeshId
+    body: bxr.Entity
+    parts: [bxr.Entity; 2]
+    /// Where each fingertip is, following the hand with a little delay.
+    tips: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    fresh: bool = true
+    pub glow: f32 = 0.0
+}
+
+/// Fur is a dark thing with moonlight along its edge.
+priv fn fur() -> bxr.Material {
+    bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(0.020, 0.012, 0.014), emissive: math.Vec3.ONE, params: math.Vec4.new(1.5, 2.6, 0.0, 0.0) }
+}
+
+pub fn Wings.new(mut w: bxr.World) -> Wings {
+    let skin_mesh = w.stream_mesh(SKIN_VERTS, SKIN_INDICES, 3.4)
+    let bone_mesh = w.stream_mesh(BONE_VERTS, BONE_INDICES, 3.4)
+    // The picture holds the light that comes through, and bones, veins and folds as shade in it.
+    let skin_look = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_TWO_SIDED, texture: w.load_texture(skin_picture())
+        emissive: math.Vec3.ONE, params: math.Vec4.new(0.55, 3.0, 0.0, 0.0)
+    })
+    let bone_look = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, color: v3(0.040, 0.016, 0.018), emissive: math.Vec3.ONE, params: math.Vec4.new(2.4, 2.6, 0.0, 0.0)
+    })
+    let parts = [w.spawn(skin_mesh, skin_look, math.Vec3.ZERO), w.spawn(bone_mesh, bone_look, math.Vec3.ZERO)]
+    let body = w.spawn(w.mesh(body_mesh()), w.material(fur()), math.Vec3.ZERO)
+    for e in [parts[0], parts[1], body] { w.set_pickable(e, false) }
+    w.set_name(parts[0], "wings")
+    w.set_name(body, "body")
+    Wings { skin: skin_mesh, bone: bone_mesh, body, parts }
+}
+
+/// Chest, belly and small folded feet, hanging from the head at the origin.
+priv fn body_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([
+        math.Vec2.new(0.0, -1.02), math.Vec2.new(0.055, -1.0), math.Vec2.new(0.105, -0.90), math.Vec2.new(0.150, -0.74), math.Vec2.new(0.178, -0.58)
+        math.Vec2.new(0.172, -0.44), math.Vec2.new(0.128, -0.34), math.Vec2.new(0.075, -0.29), math.Vec2.new(0.0, -0.275)
+    ], 20)
+    // Tufts, so that its outline isn't a pot's.
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let ruffle = 1.0 + 0.10 * bxr.geo.fbm2(5, p.x * 22.0 + p.y * 9.0, p.z * 22.0, 2)
+        m.set_position(i, v3(p.x * ruffle, p.y, p.z * ruffle * 0.86))
+    }
+    for side in [-1.0f32, 1.0] {
+        let foot = bxr.geo.tube([v3(side * 0.05, -0.96, 0.0), v3(side * 0.075, -1.08, 0.05), v3(side * 0.07, -1.15, 0.0)], 0.014, 6)
+        m.append(foot)
+        for k in 0..3u64 {
+            let x = side * 0.07 + (k.to_f32() - 1.0) * 0.018
+            m.append(bxr.geo.tube([v3(x, -1.14, 0.0), v3(x * 1.05, -1.17, -0.035), v3(x * 1.05, -1.205, -0.045)], 0.006, 5))
+        }
+    }
+    m
+}
+
+/// How long each finger is, and how far it leans forward (1) or back (-1) from straight out.
+const LONG_FINGER: [f32; 4] = [1.18, 1.30, 1.10, 0.92]
+const LEAN: [f32; 4] = [0.86, 0.36, -0.22, -0.78]
+
+/// Places the wings at `eye`, with the body turned by `yaw`.
+pub fn Wings.step(mut s: Wings, mut w: bxr.World, a: Arms, eye: math.Vec3, yaw: f32, lean: f32, glow: f32, dt: f32) {
+    for e in s.parts { w.set_pos(e, eye) }
+    let turn = math.Quat.from_rotation_y(yaw)
+    for e in s.parts { w.set_rot(e, turn) }
+    w.set_pos(s.body, eye.add(turned(v3(0.0, -0.02, 0.13), yaw)))
+    // It trails behind, as something that flies does, and hangs straight when it perches.
+    w.set_rot(s.body, turn.mul(math.Quat.from_euler(.Yxz, 0.0, 0.35 + 0.5 * lean, -0.16 * a.wish.bank)))
+    s.glow = ease_to(s.glow, glow, if glow > s.glow { 30.0 } else { 2.2 }, dt)
+    // Moonlight comes through them on the way toward it, and lies on them on the way back. A call
+    // runs through the skin as a flash of its own colour.
+    let moonward = 0.5 + 0.5 * forward(yaw).dot(MOON)
+    let g = s.glow
+    w.set_color(s.parts[0], bxr.rgba(mix(0.42, 0.95, moonward), mix(0.40, 0.62, moonward) + 0.38 * g, mix(0.62, 0.66, moonward) + 0.34 * g, 1.0))
+    w.set_param(s.parts[0], 0.15 + 1.6 * g)
+
+    let joints: [math.Vec3; 70] = [math.Vec3.ZERO; 70]
+    let wide = a.spread
+    for i in 0..2u64 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let limb = a.limbs[i]
+        let shoulder = v3(side * 0.16, -0.30, 0.10)
+        let wrist = limb.wrist
+        let arm = wrist.sub(shoulder)
+        let long = larger(arm.length(), 0.05)
+        // An elbow that gives: lower and farther back the nearer the hand comes.
+        let slack = larger(0.72 - long, 0.0)
+        let elbow = shoulder.lerp(wrist, 0.48).add(v3(side * 0.05 * slack, -0.30 * slack - 0.02, 0.42 * slack + 0.05))
+        // The hand's own twist shows, within reason.
+        let out = v3(side, 0.0, 0.0).lerp(arm.scale(1.0 / long), 0.55).normalize_or_zero()
+        let back = math.Vec3.Z.add(limb.back.scale(0.55))
+        back = back.sub(out.scale(back.dot(out))).normalize_or_zero()
+        let up = if side > 0.0 { back.cross(out) } else { out.cross(back) }
+        // Hands held close leave the view open: the fingers point out and down, not across it.
+        let open = std.f32.smoothstep(0.20, 0.56, side * wrist.x)
+        for k in 0..FINGERS {
+            // Folded, every finger lies back along the arm.
+            let ahead = mix(-1.7 - 0.05 * k.to_f32(), LEAN[k] - 0.75 * (1.0 - open), wide)
+            let (sn, cs) = std.f32.sin_cos(ahead)
+            let far = LONG_FINGER[k] * mix(0.50, 0.72 + 0.28 * open, wide)
+            // Air holds the tips back when the arm beats.
+            let tip = wrist.add(out.scale(cs * far)).add(back.scale(-sn * far)).add(up.scale(-limb.beat * 0.10 + 0.05 - 0.42 * (1.0 - open) * wide))
+            let n = i * FINGERS + k
+            let old = s.tips[n]
+            s.tips[n] = if s.fresh { tip } else { old.lerp(tip, 1.0 - std.f32.exp(-26.0 * dt)) }
+        }
+        let base = i * 35
+        put_bone(mut joints, base, shoulder, elbow, up, 0.03)
+        put_bone(mut joints, base + 5, elbow, wrist, up, 0.03)
+        for k in 0..FINGERS { put_bone(mut joints, base + 10 + k * 5, wrist, s.tips[i * FINGERS + k], up, 0.10 - 0.03 * k.to_f32()) }
+        // The thumb, a small claw at the wrist that points ahead.
+        put_bone(mut joints, base + 30, wrist, wrist.add(out.scale(0.03)).add(back.scale(-0.11)).add(up.scale(0.05)), up, 0.022)
+    }
+    s.fresh = false
+    let t = joints
+    w.write_stream(s.skin) { mut verts, mut indices => write_skin(mut verts, mut indices, t, wide) }
+    w.write_stream(s.bone) { mut verts, mut indices => write_bones(mut verts, mut indices, t) }
+}
+
+/// Five joints of a bone from `a` to `b` that arches by `rise`.
+priv fn put_bone(mut out: [math.Vec3; 70], at: u64, a: math.Vec3, b: math.Vec3, up: math.Vec3, rise: f32) {
+    for k in 0..JOINTS {
+        let t = k.to_f32() / 4.0
+        out[at + k] = a.lerp(b, t).add(up.scale(rise * 4.0 * t * (1.0 - t)))
+    }
+}
+
+/// A place along a bone's joints, `t` from 0 to 1.
+priv fn along(j: [math.Vec3; 70], at: u64, t: f32) -> math.Vec3 {
+    let x = std.f32.clamp(t, 0.0, 0.9999) * 4.0
+    let k = x.to_u64()
+    j[at + k].lerp(j[at + k + 1], x - k.to_f32())
+}
+
+priv fn put(mut verts: [f32], at: u64, p: math.Vec3, n: math.Vec3, u: f32, v: f32) {
+    let o = at * bxr.abi.VERTEX_STRIDE
+    verts[o] = p.x
+    verts[o + 1] = p.y
+    verts[o + 2] = p.z
+    verts[o + 3] = n.x
+    verts[o + 4] = n.y
+    verts[o + 5] = n.z
+    verts[o + 6] = u
+    verts[o + 7] = v
+}
+
+/// The skin between one edge and the next, sagging a little and cut in a curve at its free end.
+priv fn write_skin(mut verts: [f32], mut indices: [u32], j: [math.Vec3; 70], wide: f32) -> (u64, u64) {
+    let nv: u64 = 0
+    let ni: u64 = 0
+    for i in 0..2u64 {
+        let b = i * 35
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let hip = v3(side * 0.11, -0.92, 0.42)
+        let shoulder = j[b]
+        for p in 0..PATCHES {
+            let first = nv.to_u32()
+            for y in 0..=ALONG {
+                let t = y.to_f32() / ALONG.to_f32()
+                // Three patches between the fingers, one from the last finger to the body, and the fold
+                // of skin in front of the elbow.
+                let (from, to) = match p {
+                    0 | 1 | 2 => (along(j, b + 10 + p * 5, t), along(j, b + 15 + p * 5, t))
+                    3 => (j[b + 9].lerp(j[b + 5], 0.0).lerp(j[b + 29], t), body_edge(j, b, shoulder, hip, t))
+                    _ => (if t < 0.5 { along(j, b, t * 2.0) } else { along(j, b + 5, t * 2.0 - 1.0) }, shoulder.lerp(j[b + 31], t).add(v3(0.0, 0.01, -0.05 * 4.0 * t * (1.0 - t))))
+                }
+                let cut: f32 = match p { 0 | 1 | 2 => 0.17, 3 => 0.13, _ => 0.0 }
+                for x in 0..=ACROSS {
+                    let s = x.to_f32() / ACROSS.to_f32()
+                    let bow = 4.0 * s * (1.0 - s)
+                    let q = from.lerp(to, s)
+                    // The free edge hangs in a curve between the tips.
+                    let root = if p == 3 { j[b + 9].lerp(shoulder, s) } else { j[b + 9] }
+                    q = q.lerp(root, cut * bow * t * t)
+                    q.y += (0.045 * bow * t) * wide
+                    put(mut verts, nv, q, math.Vec3.Y, (if p < 3 { 0.004 } else { 0.504 }) + s * 0.492, 0.01 + 0.98 * t)
+                    nv += 1
+                }
+            }
+            for y in 0..ALONG {
+                for x in 0..ACROSS {
+                    let a = first + (y * (ACROSS + 1) + x).to_u32()
+                    let c = a + ACROSS.to_u32() + 1
+                    indices[ni] = a
+                    indices[ni + 1] = a + 1
+                    indices[ni + 2] = c + 1
+                    indices[ni + 3] = a
+                    indices[ni + 4] = c + 1
+                    indices[ni + 5] = c
+                    ni += 6
+                }
+            }
+            smooth(mut verts, first.to_u64(), side)
+        }
+    }
+    (nv, ni)
+}
+
+/// The edge of the last patch: down the upper arm to the shoulder, then the flank.
+priv fn body_edge(j: [math.Vec3; 70], b: u64, shoulder: math.Vec3, hip: math.Vec3, t: f32) -> math.Vec3 {
+    if t < 0.4 { along(j, b + 5, 1.0 - t / 0.4).lerp(along(j, b, 1.0 - t / 0.4), unit(t / 0.4)) } else { shoulder.lerp(hip, (t - 0.4) / 0.6) }
+}
+
+/// Normals for one patch, from its neighbours in the grid.
+priv fn smooth(mut verts: [f32], first: u64, side: f32) {
+    let row = ACROSS + 1
+    for y in 0..=ALONG {
+        for x in 0..=ACROSS {
+            let l = place(verts, first + y * row + if x > 0 { x - 1 } else { x })
+            let r = place(verts, first + y * row + if x < ACROSS { x + 1 } else { x })
+            let d = place(verts, first + (if y > 0 { y - 1 } else { y }) * row + x)
+            let u = place(verts, first + (if y < ALONG { y + 1 } else { y }) * row + x)
+            let n = u.sub(d).cross(r.sub(l)).normalize_or_zero()
+            if n.y < 0.0 { n = n.neg() }
+            let o = (first + y * row + x) * bxr.abi.VERTEX_STRIDE
+            verts[o + 3] = n.x
+            verts[o + 4] = n.y
+            verts[o + 5] = n.z
+        }
+    }
+    let _ = side
+}
+
+priv fn place(verts: [f32], i: u64) -> math.Vec3 { v3(verts[i * 8], verts[i * 8 + 1], verts[i * 8 + 2]) }
+
+/// Every bone as a thin tube that tapers.
+priv fn write_bones(mut verts: [f32], mut indices: [u32], j: [math.Vec3; 70]) -> (u64, u64) {
+    let nv: u64 = 0
+    let ni: u64 = 0
+    for i in 0..2u64 {
+        for b in 0..BONES {
+            let at = i * 35 + b * 5
+            let (r0, r1) = match b { 0 => (0.030f32, 0.021f32), 1 => (0.021f32, 0.016f32), 6 => (0.015f32, 0.002f32), _ => (0.0115f32, 0.0035f32) }
+            let first = nv.to_u32()
+            for k in 0..JOINTS {
+                let ahead = j[at + if k < JOINTS - 1 { k + 1 } else { k }].sub(j[at + if k > 0 { k - 1 } else { k }]).normalize_or_zero()
+                let u = ahead.cross(v3(0.21, 0.93, 0.30)).normalize_or_zero()
+                let v = ahead.cross(u)
+                let t = k.to_f32() / 4.0
+                // Knuckles.
+                let r = mix(r0, r1, t) * if k == 2 && b >= 2 { 1.35 } else { 1.0 }
+                for s in 0..SIDES {
+                    let (sn, cs) = std.f32.sin_cos(s.to_f32() / SIDES.to_f32() * std.f32.TAU)
+                    let n = u.scale(cs).add(v.scale(sn))
+                    put(mut verts, nv, j[at + k].add(n.scale(r)), n, 0.5, 0.5)
+                    nv += 1
+                }
+            }
+            let n = SIDES.to_u32()
+            for k in 0..(JOINTS - 1).to_u32() {
+                for s in 0..n {
+                    let a = first + k * n + s
+                    let c = first + k * n + (s + 1) % n
+                    indices[ni] = a
+                    indices[ni + 1] = c
+                    indices[ni + 2] = c + n
+                    indices[ni + 3] = a
+                    indices[ni + 4] = c + n
+                    indices[ni + 5] = a + n
+                    ni += 6
+                }
+            }
+        }
+    }
+    (nv, ni)
+}

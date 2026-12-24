@@ -1,0 +1,175 @@
+/// What an agent may ask of the game, and what is carried into rebuilt code. See `bxr.live`.
+namespace noctule
+
+pub const TOOLS: str = r#"[{
+    "name": "flight",
+    "description": "Start something, rest, go on, or ask how it is going. A start puts the player on the cathedral's ledge, and their first wing beat begins it. free has no goal, hunt is 90 seconds of moths, bells and river are flights through rings, owl is staying ahead of an owl.",
+    "params": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "launch", "perch", "pause", "resume", "end", "status"]}, "mode": {"type": "string", "enum": ["free", "hunt", "bells", "river", "owl"]}}, "required": ["action"]}
+}, {
+    "name": "visit",
+    "description": "Put the player somewhere over the town, in a blink of darkness, still flying if they were.",
+    "params": {"type": "object", "properties": {"place": {"type": "string", "enum": ["cathedral", "market", "old bridge", "viaduct", "castle", "north gate", "river"]}}, "required": ["place"]}
+}, {
+    "name": "call",
+    "description": "Send out a call: a ring of sound that lights up every edge it passes and shows what there is to catch.",
+    "params": {"type": "object", "properties": {}}
+}, {
+    "name": "setting",
+    "description": "Change how flying feels. comfort is calm, easy or free; the others are on or off. It is remembered.",
+    "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["comfort", "sitting", "thumbsticks", "sounds", "music"]}, "to": {"type": "string", "enum": ["calm", "easy", "free", "on", "off"]}}, "required": ["name", "to"]}
+}]"#
+
+/// What a rebuild, or the build that can be changed by hand, needs to go on from here. `@load` reads it.
+pub fn keep(g: Game) -> str { g.pack() }
+
+fn mode_named(s: str) -> Mode { match s { "hunt" => .Hunt, "bells" => .Bells, "river" => .River, "owl" => .Owl, _ => .Free } }
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    match name {
+        "flight" => {
+            match bxr.live.text_arg(args, "action") ?? "" {
+                "start" => {
+                    let mode = mode_named(bxr.live.text_arg(args, "mode") ?? "free")
+                    g.wish = .Some(mode)
+                    "${mode.name()} starts from the ledge with the first beat."
+                }
+                "launch" => {
+                    if g.stage != .Flying { g.wish = .Some(.Free); return "On the ledge. Ask again to let go." }
+                    launch(mut g, mut w)
+                    "Off it goes."
+                }
+                "perch" => {
+                    if g.stage != .Flying { return "Nobody is flying." }
+                    perch(mut g, mut w)
+                    "It hangs on the nearest roof until the next beat."
+                }
+                "pause" => { if g.stage != .Flying { return "Nobody is flying." }; set_paused(mut g, mut w, true); "Paused." }
+                "resume" => { set_paused(mut g, mut w, false); "It flies on." }
+                "end" => { if g.stage != .Flying { return "Nobody is flying." }; finish(mut g, mut w); "It is over. ${g.describe()}" }
+                "status" => g.describe()
+                _ => "\"action\" is \"start\", \"launch\", \"perch\", \"pause\", \"resume\", \"end\" or \"status\"."
+            }
+        }
+        "visit" => {
+            let (at, to) = match bxr.live.text_arg(args, "place") ?? "" {
+                "cathedral" => (HILL.add(v3(-90.0, 34.0, 34.0)), HILL.add(v3(0.0, 40.0, 0.0)))
+                "market" => (MARKET.add(v3(46.0, 30.0, 40.0)), MARKET.add(v3(0.0, 26.0, 0.0)))
+                "old bridge" => (v3(river(75.0), 24.0, 75.0), v3(river(18.0), 10.0, 18.0))
+                "viaduct" => (v3(river(110.0) + 6.0, 34.0, 112.0), v3(river(VIADUCT_Z), 18.0, VIADUCT_Z))
+                "castle" => (CRAG.add(v3(52.0, 24.0, 58.0)), CRAG.add(v3(0.0, 10.0, 0.0)))
+                "north gate" => (g.plan.gaps[GAP_GATE + 1].at.add(v3(30.0, 14.0, 26.0)), g.plan.gaps[GAP_GATE + 1].at)
+                "river" => (v3(river(-150.0), 14.0, -150.0), v3(river(-80.0), 10.0, -80.0))
+                _ => return "\"place\" is \"cathedral\", \"market\", \"old bridge\", \"viaduct\", \"castle\", \"north gate\" or \"river\"."
+            }
+            let q = at
+            let _ = g.plan.solids.push_out(g.plan.land, mut q, 3.0)
+            g.leap = .Some(Perch { at: q, yaw: std.f32.atan2(q.x - to.x, q.z - to.z) })
+            // They look about first. Lessons can wait.
+            g.lesson = -7.0
+            "There."
+        }
+        "call" => {
+            let at = g.flight.pos
+            g.echo.age = 9.0
+            call(mut g, mut w, at)
+            "It rings over the town."
+        }
+        "setting" => {
+            let to = bxr.live.text_arg(args, "to") ?? ""
+            let on = to == "on"
+            match bxr.live.text_arg(args, "name") ?? "" {
+                "comfort" => { g.set.comfort = match to { "calm" => 0, "easy" => 1, "free" => 2, _ => return "comfort is \"calm\", \"easy\" or \"free\"." } }
+                "sitting" => { g.set.sitting = on }
+                "thumbsticks" => { g.set.thumbs = on }
+                "sounds" => { g.set.sounds = on }
+                "music" => { g.set.music = on }
+                _ => return "\"name\" is \"comfort\", \"sitting\", \"thumbsticks\", \"sounds\" or \"music\"."
+            }
+            keep_settings(mut g, mut w)
+            "Done."
+        }
+        "@busy" => if g.stage == .Flying && g.mode != .Free { "the flight" } else { "" }
+        "@load" => {
+            unpack(mut g, mut w, args)
+            "loaded"
+        }
+        _ => ""
+    }
+}
+
+/// An order in one line: a tool's name, a space, and what it is given.
+fn do_as_told(mut g: Game, mut w: bxr.World, order: str) {
+    let b: [u8] = order
+    for i in 0..b.len() {
+        if b[i] != ' ' { continue }
+        let name = std.text.from_utf8_slice(b[0..i]) catch { std.Malformed { .. } => return }
+        let args = std.text.from_utf8_slice(b[i + 1..b.len()]) catch { std.Malformed { .. } => return }
+        let _ = tool(mut g, mut w, name, args)
+        return
+    }
+}
+
+pub fn Game.describe(g: Game) -> str {
+    let best = "Best: moth hunt ${says_best(0, g.best[0])}, the bells ${says_best(1, g.best[1])}, the river ${says_best(2, g.best[2])}, the owl ${says_best(3, g.best[3])}. Bowls found: ${g.bowls.count()} of ${g.plan.bowls.len()}."
+    let p = g.flight.pos
+    if g.stage == .Ledge { return "In the menu, on the ledge. At ${p.x.to_i32()}, ${p.y.to_i32()}, ${p.z.to_i32()}. $best" }
+    let state = if g.stage == .Over { "Over" } else if g.paused { "Paused" } else if g.perched { "Perched" } else { "Flying" }
+    let how = match g.mode {
+        .Free => "${g.prey.caught} moths"
+        .Hunt => "${g.prey.points} points, ${larger(g.clock, 0.0).to_u32()} seconds left"
+        .Owl => "${g.clock.to_u32()} seconds, struck ${g.owl.strikes} times"
+        _ => "ring ${g.run.next} of ${g.run.rings.len()}, ${g.run.time.to_u32()} seconds"
+    }
+    "$state (${g.mode.name()}): $how. At ${p.x.to_i32()}, ${p.y.to_i32()}, ${p.z.to_i32()}, ${g.flight.speed.to_u32()} metres a second. $best"
+}
+
+priv fn bit(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+/// Enough to fly on after the code was rebuilt.
+priv fn Game.pack(g: Game) -> str {
+    let stage: u32 = match g.stage { .Ledge => 0, .Flying => 1, .Over => 0 }
+    let p = g.flight.pos
+    let who = "\"device\":${g.device},\"blend\":${g.blend},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"yaw\":${g.flight.heading}"
+    let what = "\"stage\":$stage,\"mode\":${g.mode.index()},\"paused\":${bit(g.paused)},\"perched\":${bit(g.perched)},\"begun\":${bit(g.begun)},\"clock\":${g.clock}"
+    let had = "\"points\":${g.prey.points},\"caught\":${g.prey.caught},\"longest\":${g.prey.longest},\"next\":${g.run.next},\"time\":${g.run.time},\"missed\":${g.run.missed},\"strikes\":${g.owl.strikes}"
+    "{$who,$what,$had}"
+}
+
+priv fn number(args: str, key: str) -> f32 { bxr.live.number_arg(args, key) ?? 0.0 }
+priv fn whole(args: str, key: str) -> u32 { larger(number(args, key), 0.0).to_u32() }
+
+priv fn unpack(mut g: Game, mut w: bxr.World, args: str) {
+    g.device = whole(args, "device")
+    g.blend = whole(args, "blend")
+    recall(mut g, mut w)
+    let here = Perch { at: v3(number(args, "x"), number(args, "y"), number(args, "z")), yaw: number(args, "yaw") }
+    // Placed in the first frame, which knows where the player's head is.
+    g.placed = false
+    g.leap = .None
+    if whole(args, "stage") != 1 {
+        to_ledge(mut g, mut w)
+        g.leap = .None
+        return
+    }
+    let mode = MODES[std.num.min(whole(args, "mode").to_u64(), 4)]
+    begin(mut g, mut w, mode)
+    g.leap = .None
+    g.flight.place(here.at, here.yaw)
+    g.perched = whole(args, "perched") == 1
+    g.begun = whole(args, "begun") == 1
+    g.clock = number(args, "clock")
+    g.prey.points = whole(args, "points")
+    g.prey.caught = whole(args, "caught")
+    g.prey.longest = whole(args, "longest")
+    if mode == .Bells || mode == .River {
+        g.run.next = std.num.min(whole(args, "next").to_u64(), g.run.rings.len() - 1)
+        g.run.time = number(args, "time")
+        g.run.missed = whole(args, "missed")
+        g.run.flying = g.run.next > 0
+    }
+    if mode == .Owl && g.begun {
+        g.owl.wake(here.at, forward(here.yaw))
+        g.owl.strikes = std.num.min(whole(args, "strikes"), LIVES - 1)
+    }
+    set_paused(mut g, mut w, whole(args, "paused") == 1)
+}

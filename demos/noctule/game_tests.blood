@@ -1,0 +1,345 @@
+namespace noctule
+
+const DT: f32 = 1.0 / 72.0
+
+/// A player made of numbers: a head and two hands in a room, or a mouse and keys at a page.
+struct Player {
+    w: bxr.World
+    g: Game
+    f: bxr.input.Frame
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+}
+
+fn player(mode: u32, kind: u32) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(blank)
+    f.mode = mode
+    f.beat = bxr.abi.NO_BEAT
+    f.view_count = 1
+    f.head = bxr.input.Pose { pos: v3(0.2, 1.6, 0.1), rot: math.Quat.IDENTITY }
+    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 1200.0) }
+    for i in 0..2u64 {
+        f.hands[i].kind = kind
+        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    }
+    let p = Player {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 8192, 0.0)
+        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+    arms(mut p, 0.62, 0.0, 0.0)
+    fly_on(mut p, 60)
+    p
+}
+
+/// One frame, as `exports.blood` runs it.
+fn frame(mut p: Player) {
+    p.f.time += p.f.dt
+    let f = p.f
+    p.w.rig.apply(mut f)
+    p.w.begin()
+    update(mut p.g, mut p.w, f)
+    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+
+fn fly_on(mut p: Player, frames: u64) {
+    p.f.dt = DT
+    for _ in 0..frames { frame(mut p) }
+}
+
+/// Holds both arms out by `wide`, lifted by `up`, the left one higher than the right by `tilt`.
+fn arms(mut p: Player, wide: f32, up: f32, tilt: f32) {
+    for i in 0..2u64 {
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let at = p.f.head.pos.add(v3(side * wide, -0.22 + up - side * tilt * 0.5, -0.25))
+        p.f.hands[i].grip = bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY }
+        p.f.hands[i].aim = p.f.hands[i].grip
+    }
+}
+
+/// One easy beat: the hands go down by `deep` metres and up again.
+fn beat(mut p: Player, deep: f32) {
+    for i in 0..15u64 { arms(mut p, 0.62, -deep * i.to_f32() / 14.0, 0.0); fly_on(mut p, 1) }
+    for i in 0..25u64 { arms(mut p, 0.62, -deep * (1.0 - i.to_f32() / 24.0), 0.0); fly_on(mut p, 1) }
+}
+
+fn launched(kind: u32) -> Player {
+    let p = player(bxr.abi.MODE_VR, kind)
+    begin(mut p.g, mut p.w, .Free)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    p
+}
+
+test "two beats of the arms leave the menu and fly" {
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    assert p.g.stage == .Ledge && p.g.menu.screen == .Main && p.g.perched
+    // The head is where the ledge is, whatever the player's room looks like.
+    assert p.w.rig.to_world(p.f.head).pos.sub(p.g.plan.perches[0].at).length() < 0.05
+    beat(mut p, 0.16)
+    beat(mut p, 0.16)
+    assert p.g.stage == .Flying && !p.g.perched && !p.g.menu.up()
+    let from = p.g.flight.pos
+    fly_on(mut p, 72 * 3)
+    assert p.g.flight.pos.sub(from).length() > 15.0
+}
+
+test "arms that are tilted turn, together dive, and at rest glide on" {
+    for kind in [bxr.abi.HAND_CONTROLLER, bxr.abi.HAND_TRACKED_HAND] {
+        let p = launched(kind)
+        assert !p.g.perched
+        // The left arm higher is a turn to the right.
+        let was = p.g.flight.heading
+        arms(mut p, 0.62, 0.0, 0.5)
+        fly_on(mut p, 60)
+        assert p.g.arms.wish.bank > 0.5 && wrap(p.g.flight.heading - was) < -0.1
+        arms(mut p, 0.62, 0.0, 0.0)
+        fly_on(mut p, 40)
+        assert p.g.arms.wish.bank == 0.0
+        // Hands at the chest.
+        arms(mut p, 0.07, -0.10, 0.0)
+        fly_on(mut p, 40)
+        assert p.g.arms.wish.tuck > 0.8 && p.g.flight.climb < -2.0
+        // In the lap: no dive, no turn, even when they lie unevenly.
+        arms(mut p, 0.12, -0.50, 0.08)
+        fly_on(mut p, 150)
+        assert p.g.arms.wish.tuck < 0.05 && p.g.arms.wish.bank.abs() < 0.12
+        // Out of sight of the cameras it glides straight on.
+        for i in 0..2u64 { p.f.hands[i].tracked = 0 }
+        fly_on(mut p, 100)
+        assert p.g.arms.wish.tuck == 0.0 && p.g.arms.wish.bank == 0.0 && p.g.arms.wish.flap == 0.0
+    }
+}
+
+test "a small beat is enough, and hands that only shake beat nothing" {
+    let p = launched(bxr.abi.HAND_TRACKED_HAND)
+    let n = p.g.arms.beats
+    beat(mut p, 0.12)
+    assert p.g.arms.beats > n
+    let m = p.g.arms.beats
+    for i in 0..400u64 { arms(mut p, 0.62, 0.012 * std.f32.sin(i.to_f32() * 0.9), 0.0); fly_on(mut p, 1) }
+    assert p.g.arms.beats == m
+}
+
+test "sticks fly by themselves" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let was = p.g.flight.heading
+    p.f.hands[0].stick = math.Vec2.new(1.0, -1.0)
+    fly_on(mut p, 100)
+    assert p.g.arms.wish.bank > 0.75 && p.g.arms.wish.climb > 0.75
+    assert wrap(p.g.flight.heading - was) < -0.3 && p.g.flight.climb > 2.0
+}
+
+test "the player's head and the bat are one, and nothing jumps" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let was = p.w.rig.to_world(p.f.head).pos
+    for i in 0..72 * 12u64 {
+        // They look about and sway while they fly.
+        let t = i.to_f32() * DT
+        p.f.head.pos = v3(0.2 + 0.06 * std.f32.sin(t * 1.3), 1.6 + 0.03 * std.f32.sin(t * 2.1), 0.1)
+        p.f.head.rot = math.Quat.from_rotation_y(0.7 * std.f32.sin(t * 0.8))
+        arms(mut p, 0.62, 0.0, 0.3 * std.f32.sin(t * 0.5))
+        fly_on(mut p, 1)
+        let now = p.w.rig.to_world(p.f.head).pos
+        assert now.sub(was).length() < 0.5
+        assert p.g.plan.solids.clear(p.g.plan.land, now).far > 0.3
+        was = now
+    }
+}
+
+test "it can rest and go on, and pausing holds it still" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    fly_on(mut p, 200)
+    p.f.hands[1].buttons = bxr.abi.BTN_PRIMARY
+    fly_on(mut p, 1)
+    p.f.hands[1].buttons = 0
+    fly_on(mut p, 72)
+    assert p.g.perched
+    let at = p.g.flight.pos
+    let near: f32 = 1e9
+    for q in p.g.plan.perches { near = smaller(near, q.at.sub(at).length()) }
+    assert near < 0.1
+    fly_on(mut p, 100)
+    assert p.g.flight.pos.sub(at).length() < 0.05
+    beat(mut p, 0.16)
+    fly_on(mut p, 100)
+    assert !p.g.perched && p.g.flight.pos.sub(at).length() > 3.0
+    // The headset's own menu: time stands still, and afterwards the pause is up.
+    p.f.menu_open = true
+    p.f.dt = 0.0
+    for _ in 0..30u64 { frame(mut p) }
+    p.f.menu_open = false
+    fly_on(mut p, 90)
+    assert p.g.paused && p.g.menu.screen == .Pause
+    let here = p.g.flight.pos
+    fly_on(mut p, 60)
+    assert p.g.flight.pos.sub(here).length() < 0.02
+    set_paused(mut p.g, mut p.w, false)
+    fly_on(mut p, 90)
+    assert !p.g.paused && p.g.flight.pos.sub(here).length() > 1.0
+}
+
+test "a hunt ends by itself, and its best is kept" {
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    begin(mut p.g, mut p.w, .Hunt)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    assert p.g.begun && p.g.clock < HUNT
+    p.g.prey.points = 370
+    p.g.clock = 0.5
+    fly_on(mut p, 100)
+    assert p.g.stage == .Over && p.g.menu.screen == .Results && p.g.best[0] >= 370
+    // A worse one changes nothing.
+    let best = p.g.best[0]
+    begin(mut p.g, mut p.w, .Hunt)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    p.g.prey.points = 20
+    p.g.clock = 0.1
+    fly_on(mut p, 60)
+    assert p.g.stage == .Over && p.g.best[0] == best
+}
+
+test "a rebuild carries the flight on" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    begin(mut p.g, mut p.w, .Bells)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    fly_on(mut p, 72 * 6)
+    p.g.run.next = 5
+    p.g.run.time = 31.5
+    let said = keep(p.g)
+    let at = p.g.flight.pos
+    let q = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    assert tool(mut q.g, mut q.w, "@load", said) == "loaded"
+    fly_on(mut q, 2)
+    assert q.g.stage == .Flying && q.g.mode == .Bells && q.g.begun && q.g.run.next == 5 && !q.g.menu.up()
+    assert (q.g.run.time - 31.5).abs() < 0.2
+    assert q.g.flight.pos.sub(at).length() < 1.0
+}
+
+test "tools answer, whatever they are asked" {
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    for name in ["flight", "visit", "call", "setting", "nonsense"] {
+        for args in ["{}", "{\"action\":\"perch\"}", "{\"action\":\"start\",\"mode\":\"owl\"}", "{\"place\":\"castle\"}", "{\"name\":\"comfort\",\"to\":\"calm\"}", "{\"action\":\"launch\"}"] {
+            let _ = tool(mut p.g, mut p.w, name, args)
+            fly_on(mut p, 30)
+        }
+    }
+    assert p.g.set.comfort == 0
+    assert tool(mut p.g, mut p.w, "flight", "{\"action\":\"status\"}").len() > 20
+}
+
+test "warm frames take no memory, and it stays within what a headset can draw" {
+    let p = launched(bxr.abi.HAND_CONTROLLER)
+    let most: (u32, u32) = (0u32, 0u32)
+    let taken: u64 = 0
+    for i in 0..72 * 40u64 {
+        let t = i.to_f32() * DT
+        arms(mut p, 0.62, 0.0, 0.35 * std.f32.sin(t * 0.4))
+        if i % 300 == 200 { p.f.hands[0].squeeze = 1.0; p.f.hands[0].buttons = bxr.abi.BTN_SQUEEZE } else { p.f.hands[0].squeeze = 0.0; p.f.hands[0].buttons = 0 }
+        p.f.hands[0].stick = math.Vec2.new(0.0, if p.g.flight.pos.y < 40.0 { -1.0 } else { 0.0 })
+        p.f.dt = DT
+        p.f.time += DT
+        let f = p.f
+        p.w.rig.apply(mut f)
+        let before = std.perf.heap_allocs()
+        p.w.begin()
+        update(mut p.g, mut p.w, f)
+        p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+        let n = std.perf.heap_allocs() - before
+        // A score that changes writes its digits, which are text.
+        if i > 72 * 5 && n > 0 { taken += 1 }
+        most = (std.num.max(most.0, p.out[bxr.abi.OUT_DRAWS]), std.num.max(most.1, p.out[bxr.abi.OUT_TRIANGLES]))
+    }
+    dbg("at most ${most.0} draws and ${most.1} triangles, ${taken} frames took memory")
+    assert most.0 < 150 && most.1 < 300000
+    assert taken < 40
+}
+
+test "a page flies with mouse and keys" {
+    let p = player(bxr.abi.MODE_FLAT, 0)
+    p.f.desktop.keys = bxr.abi.KEY_SPACE
+    fly_on(mut p, 5)
+    p.f.desktop.keys = 0
+    fly_on(mut p, 10)
+    assert p.g.stage == .Flying && !p.g.perched
+    let was = p.g.flight.heading
+    p.f.desktop.cursor = math.Vec2.new(0.9, 0.0)
+    fly_on(mut p, 100)
+    assert wrap(p.g.flight.heading - was) < -0.4
+    p.f.desktop.cursor = math.Vec2.ZERO
+    p.f.desktop.keys = bxr.abi.KEY_SHIFT
+    fly_on(mut p, 60)
+    assert p.g.flight.climb < -2.0
+    p.f.desktop.keys = bxr.abi.KEY_P
+    fly_on(mut p, 60)
+    assert p.g.perched
+}
+
+test "a race that is broken off leaves no best time" {
+    let p = player(bxr.abi.MODE_VR, bxr.abi.HAND_CONTROLLER)
+    begin(mut p.g, mut p.w, .River)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    p.g.run.next = 4
+    p.g.run.flying = true
+    p.g.run.time = 12.0
+    finish(mut p.g, mut p.w)
+    fly_on(mut p, 60)
+    assert p.g.stage == .Over && p.g.best[2] == 0 && p.g.ghosts[1].len() == 0
+    // Flown home, it does, and the ghost with it.
+    begin(mut p.g, mut p.w, .River)
+    fly_on(mut p, 60)
+    beat(mut p, 0.16)
+    p.g.run.flying = true
+    p.g.run.time = 80.0
+    for _ in 0..50u64 { p.g.run.trace.push(p.g.flight.pos) }
+    p.g.run.next = p.g.run.rings.len()
+    finish(mut p.g, mut p.w)
+    assert p.g.best[2] == 800 && p.g.ghosts[1].len() >= 50
+}
+
+test "the tap that presses a button beats no wings" {
+    let p = player(bxr.abi.MODE_FLAT, bxr.abi.HAND_CONTROLLER)
+    p.f.device = bxr.abi.DEVICE_PHONE
+    let hang = p.g.menu.panels[0].pose()
+    let r = p.g.menu.panels[0].rect(p.g.menu.wires[0].id)
+    let d = hang.point(v3(r.x, r.y, 0.0)).sub(p.w.rig.to_world(p.f.head).pos)
+    // The button as the page shows it: the same way up as the head that sees it.
+    let q = p.w.rig.to_world(p.f.head).rot.inverse().mul_vec3(d)
+    p.f.desktop.cursor = math.Vec2.new(q.x / -q.z * p.f.views[0].proj.x_axis.x, q.y / -q.z * p.f.views[0].proj.y_axis.y)
+    fly_on(mut p, 5)
+    trigger(mut p, true)
+    fly_on(mut p, 6)
+    trigger(mut p, false)
+    fly_on(mut p, 40)
+    assert p.g.stage == .Flying && p.g.perched && !p.g.begun
+    // The next one does.
+    trigger(mut p, true)
+    fly_on(mut p, 6)
+    trigger(mut p, false)
+    fly_on(mut p, 6)
+    assert !p.g.perched
+}
+
+fn trigger(mut p: Player, on: bool) {
+    p.f.hands[1].trigger = if on { 1.0 } else { 0.0 }
+    p.f.hands[1].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+test "the page around it can give orders" {
+    let p = player(bxr.abi.MODE_FLAT, 0)
+    p.w.restore("@do", "flight {\"action\":\"start\",\"mode\":\"free\"}")
+    fly_on(mut p, 60)
+    p.w.restore("@do", "flight {\"action\":\"launch\"}")
+    fly_on(mut p, 5)
+    assert p.g.stage == .Flying && !p.g.perched && p.w.saved("@do") == .Some("")
+}

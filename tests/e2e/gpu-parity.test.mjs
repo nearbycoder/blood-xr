@@ -26,7 +26,7 @@ async function picture(t, blend, path, create, scene) {
   return { page, png };
 }
 
-for (const [name, blend, scene = ''] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2], ['of flesh and blood', 0, '?gore'], ['of models', 0, '?made'], ['of the moving lamp', 0, '?lamp']]) {
+for (const [name, blend, scene = ''] of [['in VR', 0], ['over the room', 1], ['through clear lenses', 2], ['of flesh and blood', 0, '?gore'], ['of models', 0, '?made'], ['of the moving lamp', 0, '?lamp'], ['of a town at night', 0, '?town']]) {
   test(`WebGL2 and WebGPU draw the same picture ${name}`, async (t) => {
     const gl = await picture(t, blend, '/host/gl/renderer.js', 'createGLRenderer', scene);
     if (!gl.png) return t.skip('the WebGL2 renderer has no ready() yet');
