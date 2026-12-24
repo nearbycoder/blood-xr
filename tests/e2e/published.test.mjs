@@ -21,8 +21,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       // build that can be changed takes 38 KB of each. Look at what brought in the rest.
       // The playground carries a builder of anything, its physics and what is ready-made, with hands and legs that walk.
       // Crusher was 811 KB before it had a word in it. The font and its layout are about 32 KB of what its shift added.
-      // Graveshift has guns and a horde in it, Brickyard its bricks, their physics and eight plans, Red Line nine scenes.
-      const most = { playground: [1856, 2464], crusher: [880, 1712], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048] }[name] ?? [832, 1696];
+      // Graveshift has guns and a horde in it, Brickyard its bricks, their physics and eight plans, Red Line nine scenes,
+      // Dry Fire the works, parts and sounds of twelve guns.
+      const most = { playground: [1856, 2464], crusher: [880, 1712], graveshift: [1200, 1984], brickyard: [1200, 1984], 'red-line': [1200, 2048], 'dry-fire': [1376, 2208] }[name] ?? [832, 1696];
       assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
