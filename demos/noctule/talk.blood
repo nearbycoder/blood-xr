@@ -1,0 +1,171 @@
+/// What is said when: the board of each game, the four lessons of a first flight, and afterwards, when nothing
+/// has happened for a while, something to look for.
+namespace noctule
+
+const LESSONS: u32 = 4
+const ALL_LEARNT: u32 = 15
+/// Seconds of peace after which something is suggested, and between two suggestions.
+const PEACE: f32 = 16.0
+const NEXT: f32 = 50.0
+
+/// Metres in front of the eyes at which the words of a page hang.
+const PAGE: f32 = 1.4
+
+fn talk(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, facing: f32, dt: f32) {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    g.quiet += dt
+    g.still += dt
+    g.hud = wrap(g.hud + wrap(facing - g.hud) * (1.0 - std.f32.exp(-9.0 * dt)))
+    let on = g.stage == .Flying && !g.paused && g.leap is .None
+    let board = on && !g.perched && keep_score(mut g, mut w)
+    if on && g.perched {
+        let touch = f.device == bxr.abi.DEVICE_PHONE
+        let id: u32 = if flat { if touch { 51 } else { 52 } } else { 50 }
+        g.words.tell(mut w, id, if flat { if touch { "Tap to let go" } else { "Click to let go" } } else { "Beat your arms to let go" }, .Lesson, 0.3)
+        g.words.shows = if flat { .Nothing } else { .Beat }
+    } else { teach(mut g, mut w, f, on, dt) }
+
+    // Lower than the way it flies, so that they cover the roofs and never what is ahead. They turn with the body
+    // and not with the head, which leaves something still to hold on to.
+    let (line, low, seat, size) = if flat {
+        let (half, tall) = page_half(f)
+        let size = smaller(if f.device == bxr.abi.DEVICE_PHONE { 1.45 } else { 1.0 }, half * PAGE * 1.9 / 0.92)
+        let at = on_page(f, tall * PAGE * 0.60)
+        (at, on_page(f, 0.115 * size - tall * PAGE), on_page(f, 0.245 * size - tall * PAGE), size)
+    } else {
+        (ahead_of(f, g.hud, v3(0.0, -0.30, -1.50)), ahead_of(f, g.hud, v3(0.0, -0.58, -1.36)), ahead_of(f, g.hud, v3(0.0, -0.455, -1.38)), 1.0f32)
+    }
+    g.words.step(mut w, line, low, size, !on, board, dt)
+
+    // Which way to the next ring, to the one that flees, or to what is after you.
+    let to: Option<math.Vec3> = .None
+    let alarm = false
+    if on && !g.perched {
+        if g.racing() && !g.run.over() { to = .Some(g.run.rings[g.run.next].at) }
+        if g.prey.hawk.live { to = .Some(g.prey.hawk.at) }
+        if g.mode == .Owl && (g.owl.hunts() || g.owl.mood == .Passing) { to = .Some(g.owl.at); alarm = true }
+    }
+    g.show.point(mut w, seat.pos, to, 0.052 * size, alarm)
+}
+
+priv fn on_page(f: bxr.input.Frame, up: f32) -> bxr.input.Pose { bxr.input.Pose { pos: f.head.point(v3(0.0, up, -PAGE)), rot: f.head.rot } }
+
+priv fn ahead_of(f: bxr.input.Frame, yaw: f32, at: math.Vec3) -> bxr.input.Pose {
+    bxr.input.Pose { pos: f.head.pos.add(turned(at, yaw)), rot: math.Quat.from_rotation_y(yaw).mul(bxr.ui.facing(at, math.Vec3.ZERO)) }
+}
+
+pub fn Game.racing(g: Game) -> bool { g.stage == .Flying && (g.mode == .Bells || g.mode == .River) }
+
+/// Writes the board of the game that is on. False when there is nothing on it.
+priv fn keep_score(mut g: Game, mut w: bxr.World) -> bool {
+    match g.mode {
+        .Free => {
+            g.words.score(mut w, g.prey.run)
+            g.words.times(mut w, if g.prey.warm > 0.0 { 2 } else { 0 })
+            g.words.under(mut w, 1, "In a row. Best: ", g.prey.longest)
+            g.prey.run > 1 && g.quiet < 4.0
+        }
+        .Hunt => {
+            g.words.score(mut w, g.prey.points)
+            let times = g.prey.times()
+            g.words.times(mut w, if times > 1 && g.prey.run > 0 { times } else { 0 })
+            g.words.under(mut w, 2, "Seconds left: ", larger(std.f32.ceil(g.clock), 0.0).to_u32())
+            true
+        }
+        .Bells | .River => {
+            g.words.score(mut w, g.run.time.to_u32())
+            if g.quiet > 3.5 { g.words.beside(mut w, 0, "") }
+            g.words.under(mut w, 3, "Rings to go: ", (g.run.rings.len() - g.run.next).to_u32())
+            true
+        }
+        .Owl => {
+            g.words.score(mut w, g.clock.to_u32())
+            g.words.beside(mut w, 1 + std.num.min(g.owl.strikes, 2), match g.owl.strikes { 0 => "●●●", 1 => "●●○", _ => "●○○" })
+            g.words.under(mut w, 4, "Until dawn: ", larger(std.f32.ceil(DAWN - g.clock), 0.0).to_u32())
+            true
+        }
+    }
+}
+
+/// The first flight teaches by asking for one thing at a time, with a bat that shows it and a string of moths that
+/// is caught by doing it. It stops as soon as it is done.
+priv fn teach(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: bool, dt: f32) {
+    if !on || (g.mode != .Free && g.mode != .Hunt) {
+        // What the last game was teaching doesn't belong in this one.
+        if g.words.shows != .Nothing { g.words.hush(.Lesson); g.words.shows = .Nothing }
+        return
+    }
+    if g.learnt >= ALL_LEARNT { suggest(mut g, mut w); return }
+    let step = first_unlearnt(g.learnt)
+    let wish = g.arms.wish
+    g.lesson += dt
+    if g.lesson < 0.0 { return }
+    let done = match step {
+        0 => wish.flap > 0.0 && g.lesson > 0.8
+        1 => wish.bank.abs() > 0.22 && g.lesson > 0.8
+        2 => false
+        _ => wish.tuck > 0.6 || wish.climb < -0.6
+    }
+    // Whoever doesn't take a lesson is left in peace.
+    if done || g.lesson > 15.0 { learn(mut g, mut w, step, done); return }
+    if g.taught != step && g.lesson > 0.3 {
+        g.taught = step
+        let way = forward(g.flight.heading)
+        let mouth = g.flight.pos
+        let t = 1 + step.to_u64() * 2
+        match step {
+            0 => { g.prey.lead(g.plan, t, mouth, way, 0.0, 0.30) }
+            1 => { g.prey.lead(g.plan, t, mouth, way, -0.20, 0.0) }
+            3 => { g.prey.lead(g.plan, t, mouth, way, 0.0, -0.42) }
+            _ => {}
+        }
+    }
+    if g.lesson > 10.0 { return }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let touch = f.device == bxr.abi.DEVICE_PHONE
+    let bare = g.tracker.hands[1].source == .Hand
+    let says = if flat && touch {
+        match step { 0 => "Tap to beat your wings", 1 => "Drag to steer", 2 => "Press Call to cry out", _ => "Drag down to dive" }
+    } else if flat {
+        match step { 0 => "Click to beat your wings", 1 => "Steer with the mouse", 2 => "Press E to cry out", _ => "Hold Shift to dive" }
+    } else {
+        match step {
+            0 => "Beat your arms to climb"
+            1 => "Tilt your arms to turn"
+            2 => if bare { "Pinch to cry out" } else { "Squeeze the grip to cry out" }
+            _ => "Hands to your chest to dive"
+        }
+    }
+    g.words.tell(mut w, 1 + step + if flat { 10 } else if bare { 20 } else { 0 }, says, .Lesson, 0.4)
+    g.words.shows = if flat { .Nothing } else { match step { 0 => .Beat, 1 => .Tilt, 2 => .Call, _ => .Dive } }
+}
+
+priv fn first_unlearnt(learnt: u32) -> u32 {
+    for i in 0..LESSONS { if (learnt >> i) & 1 == 0 { return i } }
+    LESSONS
+}
+
+/// One lesson is over, and `done` if it was taken.
+fn learn(mut g: Game, mut w: bxr.World, step: u32, done: bool) {
+    if (g.learnt >> step) & 1 != 0 { return }
+    g.learnt = g.learnt | (1u32 << step)
+    // Never sooner than was promised: somebody who was just put down somewhere looks about first.
+    g.lesson = smaller(g.lesson, if done { -0.6 } else { 0.0 })
+    g.words.hush(.Lesson)
+    if done && g.set.sounds { w.sound_near(g.sounds[S_CHIME], 0.3, 1.5) }
+    if g.learnt < ALL_LEARNT { return }
+    w.save("learnt", "${ALL_LEARNT}")
+    if g.mode == .Free && done { g.words.tell(mut w, 60, "The town is yours", .Find, 3.5) }
+    g.still = 0.0
+    g.hinted = NEXT - PEACE
+}
+
+/// Something that is still to be found, for somebody who only flies about.
+priv fn suggest(mut g: Game, mut w: bxr.World) {
+    if g.mode != .Free { return }
+    // Nobody is told what to do while they are doing something.
+    if g.quiet < 4.0 || g.still < PEACE || g.time - g.hinted < NEXT { return }
+    g.hinted = g.time
+    g.hints += 1
+    if g.book.next(g.bowls.count(), g.hints) is .Some(s) { g.words.tell(mut w, 200 + g.hints, s, .Lesson, 7.0) }
+}

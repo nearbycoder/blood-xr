@@ -78,6 +78,8 @@ The order in `update` matters: tracker, `arms.step`, `horde.step`, `arms.draw`.
 
 `gun_named("uzi")` finds a gun by what people call it. `arms.take(0)` empties the left hand. They reload by themselves; a flick of the wrist or a hand dropped to the hip does it in half the time, and with `arms.auto_load = false` only that does. On a page it is the R key.
 
+Two ways to make shots stronger for a while: `arms.by_hand = 1.7` lets rounds that were loaded by such a movement hit 1.7 times as hard, and shine silver. `arms.bursts = 1.5` lets every shot at a body burst there, 1.5 m wide; set it back to 0 when it is over.
+
 ## The dead
 
 `horde.wave(n)` sends `n` of them from all round, 7 to 11 metres off, most of them walkers, and `horde.waved()` says when all are down. `horde.raise(kind, at, toward)` brings one where you say.
@@ -92,7 +94,7 @@ The order in `update` matters: tracker, `arms.step`, `horde.step`, `arms.draw`.
 | `.Lantern` | shoot the lantern, and it takes along whoever is near |
 | `.Ringer` | a giant with a bell. His heart shows when he rings |
 
-`horde.news` says what happened in this frame: `.Killed`, `.Lost` a limb, `.Struck` you. `horde.score` and `horde.kills` count. For a scoring of your own, set `horde.scores = false` and use `arms.points.count(mut w, at, "+", 100, 1.5)`. `horde.haste` is their speed, and 0.6 is a gentle one. `horde.posts` are round things they walk about.
+`horde.news` says what happened in this frame: `.Killed`, `.Lost` a limb, `.Struck` you. `torn` is true for a kill by a whole load of shot from near by, which takes the body apart. `horde.score` and `horde.kills` count. For a scoring of your own, set `horde.scores = false` and use `arms.points.count(mut w, at, "+", 100, 1.5)`. `horde.haste` is their speed, and 0.6 is a gentle one. `horde.posts` are round things they walk about. `horde.dead[i].floor` is how low the health of one can go: set it for somebody who is beaten in stages, and lower it when a stage is over.
 
 ## Shooting at anything else
 

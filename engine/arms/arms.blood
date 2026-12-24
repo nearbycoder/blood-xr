@@ -32,6 +32,9 @@ pub struct Hit {
     pub entity: Option<bxr.Entity> = .None
 }
 
+/// The light of rounds that were loaded by hand.
+pub const SILVER: math.Vec3 = math.Vec3 { x: 0.50, y: 0.72, z: 1.0 }
+
 pub const NOBODY: u32 = 0xffff_ffff
 
 // Places in `Arms.sounds`, for `Arms.say`.
@@ -78,6 +81,10 @@ pub struct Arms {
     pub struck: u32 = 0
     /// Loads by itself when it is empty. Otherwise only a movement or the R key does.
     pub auto_load: bool = true
+    /// How much harder rounds hit that were loaded by a movement of the hand. Above 1 they shine, too.
+    pub by_hand: f32 = 1.0
+    /// Above 0, every shot at a body bursts there, over this many metres.
+    pub bursts: f32 = 0.0
     /// The guns don't fire: a menu is open.
     pub safe: bool = false
     /// The space bar fires on a page, as the mouse does.
@@ -198,6 +205,10 @@ pub fn Arms.step(mut a: Arms, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.inp
         let pull = a.held[i].step(g.down && !a.safe, g.held && !a.safe, f.dt)
         if begun && a.held[i].loading <= 0.0 {
             a.say(mut w, S_SHUT, g.at, 0.8)
+            if a.by_hand > 1.0 && a.held[i].silver > 0 {
+                w.sound(bxr.abi.SND_CHIME, g.at, 0.30 * a.volume, 2.0)
+                a.fx.glow(a.posed(i).point(v3(0.0, 0.05, -0.08)), math.Vec3.ZERO, 0.05, 0.16, 0.22, SILVER.scale(0.6))
+            }
             a.kicks[i].back.velocity += 0.5
             if !g.page { w.haptic(i.to_u32(), 0.6, 35.0) }
         }
@@ -251,6 +262,9 @@ priv fn Arms.fire(mut a: Arms, mut w: bxr.World, i: u64, g: Grip) {
     let mouth = pose.point(gun.muzzle())
     // The barrel is a hand's width above the hand, and the shot leaves from there.
     let from = if g.page { g.from } else { g.from.add(g.rot.mul_vec3(v3(0.0, gun.muzzle().y, 0.0))) }
+    let bright = a.by_hand > 1.0 && a.held[i].bright
+    let warm = if a.bursts > 0.0 { v3(1.0, 0.24, 0.05) } else if bright { SILVER } else { USUAL }
+    let hard = if bright { a.by_hand } else { 1.0 }
     a.shots += 1
     let met = false
     let wall: Option<Struck> = .None
@@ -275,7 +289,7 @@ priv fn Arms.fire(mut a: Arms, mut w: bxr.World, i: u64, g: Grip) {
             met = true
             // Far away a spread of shot does less.
             let far = if k.pellets > 1 { unit(1.35 - m.distance * 0.045) } else { 1.0 }
-            a.hits.push(Hit { id: b.id, part: b.part, at: m.at, normal: m.normal, dir, harm: k.harm * far, shove: k.shove * far, hand: i, gun, hard: b.hard, distance: m.distance })
+            a.hits.push(Hit { id: b.id, part: b.part, at: m.at, normal: m.normal, dir, harm: k.harm * far * hard, shove: k.shove * far * if bright { 1.25 } else { 1.0 }, hand: i, gun, hard: b.hard, distance: m.distance })
             if b.hard {
                 a.fx.sparks(m.at, m.normal, 6, 3.4, v3(1.0, 0.65, 0.25))
                 a.fx.glow(m.at, math.Vec3.ZERO, 0.22, 0.0, 0.09, v3(0.9, 0.6, 0.25))
@@ -285,12 +299,12 @@ priv fn Arms.fire(mut a: Arms, mut w: bxr.World, i: u64, g: Grip) {
             if n == 0 { wall = stop }
             a.hits.push(Hit { id: NOBODY, part: 0, at: s.at, normal: s.normal, dir, harm: k.harm, shove: k.shove, hand: i, gun, distance: s.distance, entity: s.entity })
         }
-        if n % 2 == 0 { a.fx.tracer(mouth, to) }
+        if n % 2 == 0 { a.fx.tracer(mouth, to, warm, if warm == USUAL { 0.008 } else { 0.014 }) }
     }
     if met { a.struck += 1 }
     if wall is .Some(s) { if !met && s.stuff != .Earth { a.say(mut w, S_CHIP, s.at, 0.55, a.rng.range(0.8, 1.25)) } }
 
-    a.fx.muzzle(mouth, pose.rot, pose.rot.mul_vec3(math.Vec3.NEG_Z), k.flash)
+    a.fx.muzzle(mouth, pose.rot, pose.rot.mul_vec3(math.Vec3.NEG_Z), k.flash * if a.bursts > 0.0 { 1.25 } else { 1.0 }, warm)
     a.say(mut w, S_SHOT + gun.index(), mouth, if gun == .Machine { 0.75 } else { 1.0 })
     w.sound(bxr.abi.SND_SHOOT, mouth, 0.22 * a.volume, if gun == .Shotgun { 0.6 } else { 1.1 })
     if !g.page { w.haptic(i.to_u32(), if gun == .Machine { 0.55 } else { 1.0 }, match gun { .Revolver => 65.0, .Shotgun => 120.0, .Machine => 32.0 }) }
@@ -355,10 +369,11 @@ priv fn Arms.show_count(mut a: Arms, mut w: bxr.World, i: u64, on: bool, eye: ma
     a.left[i].show(mut w, on)
     if !on { return }
     let n = a.held[i].rounds
-    if n != a.told[i] {
-        a.told[i] = n
+    let silver = a.by_hand > 1.0 && a.held[i].silver > 0
+    if n != a.told[i] % 1000 || silver != (a.told[i] >= 1000) {
+        a.told[i] = n + if silver { 1000 } else { 0 }
         a.left[i].set_int(mut w, "", n.to_i64())
-        a.left[i].set_color(mut w, if n * 4 <= a.held[i].gun.kind().holds { 0xff4a2c } else { 0xffc46a })
+        a.left[i].set_color(mut w, if n * 4 <= a.held[i].gun.kind().holds { 0xff4a2c } else if silver { 0xbfe0ff } else { 0xffc46a })
     }
     let at = a.posed(i).point(v3(-0.070 * bxr.input.side(i), 0.058, -0.03))
     a.left[i].place(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) })
@@ -407,6 +422,15 @@ priv fn Arms.point(mut a: Arms, mut w: bxr.World, f: bxr.input.Frame, i: u64, g:
     let at = if met is .Some(m) { m.at } else { from.add(g.dir.scale(far - 0.04)) }
     let size = 0.012 + 0.0075 * f.head.pos.distance(at)
     a.fx.spot(at.add(f.head.pos.sub(at).normalize_or_zero().scale(0.10)), size * if a.over[i] { 1.5 } else { 1.0 }, if a.over[i] { v3(1.6, 0.16, 0.08) } else { v3(0.55, 0.34, 0.14) })
+}
+
+/// A small one, such as a burning round makes: `Arms.bursts`.
+pub fn Arms.pop(mut a: Arms, mut w: bxr.World, at: math.Vec3, reach: f32) {
+    a.fx.glow(at, math.Vec3.ZERO, reach * 0.22, reach * 0.5, 0.14, v3(2.0, 0.80, 0.20).scale(if a.fx.calm { 0.3 } else { 1.0 }))
+    a.fx.glow(at, v3(0.0, 1.4, 0.0), reach * 0.13, reach * 0.22, 0.36, v3(0.60, 0.18, 0.04))
+    a.fx.sparks(at, math.Vec3.Y, 9, 5.0, v3(1.0, 0.5, 0.14))
+    a.fx.light(at, v3(9.0, 3.8, 1.1), reach * 5.0)
+    w.sound(bxr.abi.SND_BURST, at, 0.55 * a.volume, a.rng.range(0.75, 0.95))
 }
 
 /// The flash and the noise of something that goes up, and a push for whoever takes `reach` as a measure.

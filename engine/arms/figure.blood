@@ -92,6 +92,8 @@ pub struct Dead {
     pub pos: math.Vec3 = math.Vec3.ZERO
     pub face: f32 = 0.0
     pub health: f32 = 2.0
+    /// It can't be brought lower than this, for somebody who is beaten in stages.
+    pub floor: f32 = -1.0e9
     /// What has come off, a bit for every `AT_*`.
     pub lost: u32 = 0
     /// How much of its speed it has now.
@@ -138,7 +140,16 @@ pub struct Dead {
     groan: f32 = 1.0
     /// The blow of this strike has landed.
     struck: bool = false
+    /// Where it was hit. The oldest makes room.
+    wounds: [Wound; 6] = [Wound {}; 6]
+    hurts: u64 = 0
+    /// How much blood its clothes have taken up, 0 to 1.
+    soaked: f32 = 0.0
 }
+
+/// A hole in one of the dead, in the space of the part it is in, for somebody 1.72 m tall.
+@derive(Copy)
+struct Wound { part: u32 = 99, pos: math.Vec3 = math.Vec3.ZERO, out: math.Vec3 = math.Vec3.NEG_Z, size: f32 = 1.0 }
 
 pub fn Dead.has(d: Dead, part: u32) -> bool { (d.lost & (1u32 << part)) == 0 }
 /// Up and about, or on its way up.
@@ -198,6 +209,8 @@ fn Dead.pose(mut d: Dead, land: Land, eye: math.Vec3) {
     let twice = std.f32.cos(p * 2.0 * std.f32.TAU)
     let uneasy = d.seed * 7.0 + d.t * 1.3
     let low = d.low
+    // A hit goes through all of it: the arms fly out and the knees give.
+    let shock = smaller(d.bend.value.length() * 1.9, 1.0) * (1.0 - low)
     let striking = if d.state == .Striking { d.t / k.windup } else { 0.0 }
     let wind = ramp(0.0, 0.8, striking) * (1.0 - ramp(1.0, 1.5, striking))
     let blow = ramp(0.86, 1.05, striking) * (1.0 - ramp(1.25, 1.9, striking))
@@ -206,7 +219,7 @@ fn Dead.pose(mut d: Dead, land: Land, eye: math.Vec3) {
     let stand = (HIP_UP - k.crouch - 0.016 * twice) * s
     let limp = if d.kind == .Limper { 0.055 * larger(wave, 0.0) } else { 0.0 }
     let high = (stand - limp * s) * (1.0 - low) + 0.17 * s * low
-    let pelvis = base.add(up.scale(high + under)).add(right.scale(k.sway * s * wave)).add(fwd.scale(0.03 * s * wind))
+    let pelvis = base.add(up.scale(high + under - 0.10 * s * shock)).add(right.scale(k.sway * s * wave)).add(fwd.scale(0.03 * s * wind))
     // Spine: leans on, sways the other way, and is thrown about by hits.
     let lean = k.lean * (1.0 - low) + 1.16 * low - 0.35 * wind + 0.55 * blow + 0.05 * std.f32.sin(uneasy)
     let (sl, cl) = std.f32.sin_cos(lean)
@@ -236,7 +249,7 @@ fn Dead.pose(mut d: Dead, land: Land, eye: math.Vec3) {
         let hip = pelvis.add(hips.scale(side * 0.095 * s)).sub(up.scale(0.035 * s * (1.0 - low)))
         let drags = d.kind == .Limper && i == 1
         let (ahead, lift, tip) = step_of(p + i.to_f32() * 0.5 + 0.29, k.stride, if drags { 0.012 } else { k.lift })
-        let slack = ramp(0.0, 0.5, d.pace)
+        let slack = ramp(0.0, 0.5, larger(d.pace, d.push.length() * 0.7))
         // On its feet a leg goes from the hip to a place on the ground. A crawler's trail behind it.
         let there = base.add(fwd.scale((ahead * slack - if drags { 0.10 } else { 0.02 }) * s)).add(right.scale(side * 0.105 * s))
         let floor = land.at(there.x, there.z)
@@ -293,6 +306,10 @@ fn Dead.pose(mut d: Dead, land: Land, eye: math.Vec3) {
             let down = shoulder.add(fwd.scale(0.50 * s)).sub(up.scale(0.10 * s))
             hand = hand.lerp(raised, wind).lerp(down, blow)
         }
+        if shock > 0.0 && d.state != .Rising {
+            let flung = shoulder.add(right.scale(side * 0.40 * s)).add(up.scale((0.10 + 0.16 * std.f32.sin(d.seed * 30.0 + side * 2.0)) * s)).add(fwd.scale(0.16 * s))
+            hand = hand.lerp(flung, shock * if d.kind == .Ringer || d.shield > 0.0 { 0.12 } else { 0.85 })
+        }
         let bend = up.scale(-0.8).add(right.scale(side * 0.7)).sub(fwd.scale(0.4)).lerp(right.scale(side).add(up.scale(0.6)), low)
         let arm = bxr.anim.two_bone(shoulder, hand, bend, ARM * s, FOREARM * s)
         d.joints[SHOULDER + i] = shoulder
@@ -340,6 +357,9 @@ fn Dead.let_go(mut d: Dead, way: math.Vec3) {
     d.state = .Fallen
     d.t = 0.0
 }
+
+/// Throws all of a fallen body, in metres a second.
+fn Dead.toss(mut d: Dead, way: math.Vec3) { for i in 0..JOINTS { d.old[i] = d.old[i].sub(way.scale(d.step)) } }
 
 /// Pushes the part of a fallen body near `at`, in metres a second.
 fn Dead.shove(mut d: Dead, at: math.Vec3, way: math.Vec3) {
@@ -448,6 +468,49 @@ pub fn Dead.bodies(d: Dead, id: u32, mut out: Vec<Body>) {
             out.push(Body { a: heart, b: heart.add(v3(0.0, 0.01, 0.0)), r: 0.175 * s, id, part: AT_HEART })
         }
     }
+}
+
+/// Where a part is and how it is turned, as it is drawn.
+fn Dead.frame(d: Dead, part: u32) -> bxr.input.Pose {
+    let c = d.carriage()
+    let j = d.joints
+    match part {
+        AT_HEAD => return bxr.input.Pose { pos: j[HEAD], rot: c.head }
+        AT_CHEST | AT_HEART => return bxr.input.Pose { pos: j[NECK], rot: c.chest }
+        AT_BELLY => return bxr.input.Pose { pos: j[PELVIS], rot: c.hips }
+        _ => {}
+    }
+    let i = ((part - AT_UPPER) % 2).to_u64()
+    let hint = c.up.scale(0.62).add(c.fwd.scale(0.38))
+    if part >= AT_SHIN { d.bone(KNEE + i, ANKLE + i, c.fwd) } else if part >= AT_THIGH { d.bone(HIP + i, KNEE + i, c.fwd) } else if part >= AT_FOREARM { d.bone(ELBOW + i, WRIST + i, hint) } else { d.bone(SHOULDER + i, ELBOW + i, hint) }
+}
+
+/// Remembers a hit at a place in the world. What can be hit is wider than what is drawn, so the place is
+/// moved onto the skin.
+fn Dead.wound(mut d: Dead, part: u32, at: math.Vec3, size: f32) {
+    if part >= AT_LID && part != AT_HEART { return }
+    let f = d.frame(part)
+    let p = f.rot.conjugate().mul_vec3(at.sub(f.pos)).scale(1.0 / d.tall)
+    // Half as wide, half as deep, and from where to where along it.
+    let (wide, deep, from, to): (f32, f32, f32, f32) = match part {
+        AT_HEAD => (0.070f32, 0.088f32, -0.05f32, 0.07f32)
+        AT_CHEST | AT_HEART => (0.170, 0.106, -0.36, -0.08)
+        AT_BELLY => (0.160, 0.108, -0.10, 0.06)
+        3 | 4 => (0.052, 0.054, -0.24, -0.02)
+        5 | 6 => (0.026, 0.024, -0.22, -0.02)
+        7 | 8 => (0.070, 0.074, -0.36, -0.04)
+        _ => (0.054, 0.056, -0.32, -0.04)
+    }
+    let stands = part < AT_UPPER || part == AT_HEART
+    let along = std.f32.clamp(if stands { p.y } else { p.z }, from, to)
+    let a = p.x / wide
+    let b = (if stands { p.z } else { p.y }) / deep
+    let far = larger(std.f32.hypot(a, b), 0.001)
+    let x = p.x / far
+    let y = (if stands { p.z } else { p.y }) / far
+    let out = v3(a / wide, b / deep, 0.0).try_normalize() ?? math.Vec3.X
+    d.wounds[d.hurts % 6] = if stands { Wound { part, pos: v3(x, along, y), out: v3(out.x, 0.0, out.y), size } } else { Wound { part, pos: v3(x, y, along), out, size } }
+    d.hurts += 1
 }
 
 /// How a boot is turned.

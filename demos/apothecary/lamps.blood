@@ -1,0 +1,116 @@
+/// A string of small lamps under the upper shelf, one for each thing there is to find. Whatever is found
+/// flies out of the pot as a light and stays in its lamp, so that the room itself keeps count.
+namespace apothecary
+
+pub struct Lamps {
+    bulbs: bxr.Batch
+    halos: bxr.Batch
+    /// How bright each is: 1 for lit, and more for a moment when its light arrives.
+    pub lit: [f32; 38] = [0.0; 38]
+    /// How far each light is on its way, from 0 to 1, or below 0, and where it set out.
+    way: [f32; 38] = [-1.0; 38]
+    from: [math.Vec3; 38] = [math.Vec3.ZERO; 38]
+    /// The colour of each, and whether it has been painted dark.
+    own: [math.Vec3; 38] = [math.Vec3.ONE; 38]
+    out: [bool; 38] = [false; 38]
+    /// Seconds that they still run along the string.
+    pub dance: f32 = 0.0
+    /// Seconds that all of them are lit, whatever has been found.
+    pub feast: f32 = 0.0
+}
+
+/// Seconds that a light is on its way.
+pub const FLIGHT: f32 = 1.25
+const SWAGS: f32 = 6.0
+
+/// Where the string is, `t` from 0 at its left end to 1.
+priv fn cord(t: f32) -> math.Vec3 {
+    let k = (t * SWAGS).fract() * 2.0 - 1.0
+    v3((t * 2.0 - 1.0) * (SHELF_HALF - 0.05), TOP + SHELF_HIGH - 0.014 - 0.030 * (1.0 - k * k), SHELF_Z + SHELF_DEEP + 0.013)
+}
+
+pub fn lamp_at(i: u64) -> math.Vec3 { cord((i.to_f32() + 0.5) / FINDINGS.to_f32()).add(v3(0.0, -0.013, 0.0)) }
+
+/// The string itself, for the bench's own mesh.
+pub fn hang_cord(mut p: Pile) {
+    for s in 0..6u64 {
+        let path: Vec<math.Vec3> = []
+        // Just short of the next one, or its end would be the other's beginning.
+        for i in 0..7u64 { path.push(cord((s.to_f32() + std.f32.min(i.to_f32() / 6.0, 0.9999)) / SWAGS)) }
+        p.add(bxr.geo.tube(path, 0.0013, 4), at(math.Vec3.ZERO), 0.0, 0.7, 0.7)
+    }
+}
+
+pub fn Lamps.new(mut w: bxr.World, l: Look) -> Lamps {
+    let bulb = bxr.geo.lathe([v2(0.0, -0.0095), v2(0.0060, -0.0075), v2(0.0082, -0.0010), v2(0.0050, 0.0060), v2(0.0034, 0.0105), v2(0.0, 0.0110)], 10, 1.3)
+    let shine = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, emissive: math.Vec3.ONE, params: math.Vec4.new(0.25, 1.2, 0.0, 0.0) })
+    let bulbs = w.spawn_batch(w.mesh(opened(move bulb, 0.0, 1.0, 1.0)), shine, FINDINGS)
+    let halos = w.spawn_batch(l.bead, l.soft, FINDINGS)
+    for i in 0..FINDINGS { place(mut w, bulbs, i, lamp_at(i), math.Quat.IDENTITY, math.Vec3.ONE) }
+    w.show_first(halos, 0)
+    let lamps = Lamps { bulbs, halos }
+    for i in 0..FINDINGS { lamps.own[i] = lamp_color(i) }
+    lamps
+}
+
+/// The colour of what makes finding `i`: both of its ingredients together.
+pub fn lamp_color(i: u64) -> math.Vec3 {
+    if i == GREAT_WORK { return v3(1.0, 0.80, 0.36) }
+    let c = hex(STUFFS[bearer(ALL[i].a)].color).add(hex(STUFFS[bearer(ALL[i].b)].color)).add(math.Vec3.splat(0.04))
+    c.scale(1.0 / std.f32.max(std.f32.max(c.x, c.y), c.z))
+}
+
+/// They are as they were left, all at once.
+pub fn Lamps.settle(mut l: Lamps, found: Found) {
+    for i in 0..FINDINGS { l.lit[i] = if found.has(i) { 1.0 } else { 0.0 }; l.way[i] = -1.0 }
+}
+
+/// Sends a light from where something was found to its lamp.
+pub fn Lamps.send(mut l: Lamps, i: u64, from: math.Vec3) { l.way[i] = 0.0; l.from[i] = from }
+
+pub fn Lamps.step(mut l: Lamps, mut w: bxr.World, mut x: Fx, snd: Sounds, found: Found, time: f32, voice: f32, dt: f32) {
+    l.dance = std.f32.max(l.dance - dt, 0.0)
+    l.feast = std.f32.max(l.feast - dt, 0.0)
+    let n: u64 = 0
+    for i in 0..FINDINGS {
+        // Most of them are dark for most of the time, and those cost nothing.
+        let lights = found.has(i) || l.feast > 0.0
+        let going = lights || l.way[i] >= 0.0 || l.lit[i] > 0.01
+        if !going && l.out[i] { continue }
+        l.out[i] = !going
+        let c = l.own[i]
+        let home = lamp_at(i)
+        if l.way[i] >= 0.0 {
+            l.way[i] += dt / FLIGHT
+            let t = std.f32.min(l.way[i], 1.0)
+            let k = t * t * (3.0 - 2.0 * t)
+            // Up out of the pot, round the front, and home.
+            let q = l.from[i].lerp(home, k).add(v3(std.f32.sin(t * 9.0) * 0.10 * (1.0 - t), std.f32.sin(t * std.f32.PI) * 0.30, std.f32.sin(t * std.f32.PI) * 0.22))
+            place(mut w, l.halos, n, q, math.Quat.IDENTITY, math.Vec3.splat(0.045 + 0.020 * std.f32.sin(time * 20.0)))
+            dye(mut w, l.halos, n, glow_tint(c.scale(1.6).add(math.Vec3.splat(0.4))))
+            n += 1
+            if dt > 0.0 { x.glint(q, c.scale(1.3).add(math.Vec3.splat(0.1)), 1, 0.012, 0.008, 0.05, 0.7) }
+            if l.way[i] >= 1.0 {
+                l.way[i] = -1.0
+                l.lit[i] = 3.2
+                w.sound(snd.ding, home, 0.7, (1.0 + (i % 5).to_f32() * 0.25) * voice)
+                x.glint(home, c.scale(1.5), 10, 0.01, 0.008, 0.25, 0.8)
+            }
+        }
+        let on = lights && l.way[i] < 0.0
+        l.lit[i] = bxr.anim.damp(l.lit[i], if on { 1.0 } else { 0.0 }, 3.0, dt)
+        // On a good day they run along the string.
+        let run = if l.dance > 0.0 { 0.35 + 1.3 * std.f32.max(std.f32.sin(time * 7.0 - i.to_f32() * 0.66), 0.0) } else { 0.93 + 0.07 * std.f32.sin(time * 1.3 + i.to_f32() * 1.9) }
+        let much = l.lit[i] * run
+        dye(mut w, l.bulbs, i, glow_tint(c.scale(0.95 * much).add(v3(0.030, 0.034, 0.036)).add(math.Vec3.splat(0.12 * much))))
+        // In the moment that a light arrives there is one more than there are lamps.
+        if much > 0.05 && n < FINDINGS {
+            place(mut w, l.halos, n, home, math.Quat.IDENTITY, math.Vec3.splat(0.022 + 0.012 * std.f32.min(much, 3.0)))
+            dye(mut w, l.halos, n, glow_tint(c.scale(0.55 * std.f32.min(much, 2.5))))
+            n += 1
+        }
+    }
+    w.show_first(l.halos, std.num.min(n, FINDINGS))
+}
+
+pub fn Lamps.show(l: Lamps, mut w: bxr.World, on: bool) { w.show_first(l.bulbs, if on { FINDINGS } else { 0 }); if !on { w.show_first(l.halos, 0) } }
