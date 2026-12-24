@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import test, { before } from 'node:test';
 import { checkSite } from '../../.github/check-site.mjs';
@@ -11,9 +11,25 @@ const SITE = 'dist/site';
 const PAGES = ['', 'demos/', 'start/', 'agents/'];
 const page = (path) => readFileSync(join(SITE, path, 'index.html'), 'utf8');
 
+/** `tools/test.mjs` runs parts of this file side by side. The first puts the site together, and the others wait for it. */
+async function once(make) {
+  const run = process.env.BXR_RUN;
+  if (!run) return make();
+  const lock = `dist/site-${run}`;
+  try { mkdirSync(lock); } catch {
+    while (!existsSync(`${lock}/done`)) {
+      // The other says why it failed. This one may have more luck, or say the same.
+      if (existsSync(`${lock}/failed`)) return make();
+      await new Promise((again) => setTimeout(again, 200));
+    }
+    return;
+  }
+  try { await make(); writeFileSync(`${lock}/done`, ''); } catch (error) { writeFileSync(`${lock}/failed`, ''); throw error; }
+}
+
 before(async () => {
   mkdirSync('dist/shots', { recursive: true });
-  await assemble();
+  await once(assemble);
   // Twenty builds take longer than a test may on a busy computer.
 }, { timeout: 240_000 });
 

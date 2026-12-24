@@ -4,7 +4,7 @@
 //                   can't run that way are listed as skipped
 //   --build         only build what the browser tests need
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, globSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, loadavg } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,7 @@ import { toolEnv } from './build.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 // A few Blood tests play minutes of a world, and Blood gives each case 30 s. A small machine needs more,
 // and the crowd in engine/anim takes a minute and a half on a fast one that is busy.
-const env = { BLOOD_TEST_TIMEOUT_MS: '300000', ...toolEnv() };
+const env = { BLOOD_TEST_TIMEOUT_MS: '300000', ...toolEnv(), BXR_RUN: String(process.pid) };
 const logs = join(root, 'dist/test-logs');
 const LONGEST = 900_000; // milliseconds for one suite
 
@@ -211,6 +211,8 @@ async function main() {
   }
 
   mkdirSync(logs, { recursive: true });
+  // What earlier runs told their parts, see tests/e2e/site.test.mjs.
+  for (const f of readdirSync(join(root, 'dist'))) if (/^site-\d+$/.test(f)) rmSync(join(root, 'dist', f), { recursive: true });
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
       stopping = true;
