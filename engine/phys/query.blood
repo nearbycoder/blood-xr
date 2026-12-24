@@ -21,13 +21,54 @@ pub fn Physics.raycast(p: Physics, origin: math.Vec3, dir: math.Vec3, reach: f32
 pub fn Physics.raycast_layers(
     p: Physics, origin: math.Vec3, dir: math.Vec3, reach: f32, layers: u32,
 ) -> Option<RayHit> {
+    let found = first_slot(p, origin, dir, reach, layers, NO_SLOT)?
+    .Some(found.1)
+}
+
+/// The surface that a ray meets first, as far as it is level.
+@derive(Copy)
+pub struct Face {
+    pub point: math.Vec3
+    pub normal: math.Vec3
+    /// The middle of the surface, and what leads from there to its edges. For a plane, which has none, both
+    /// are zero.
+    pub middle: math.Vec3
+    pub u: math.Vec3
+    pub v: math.Vec3
+}
+
+/// The flat surface that a ray meets, seen through body `but`. Nothing if what it meets first is round.
+pub fn Physics.face(p: Physics, origin: math.Vec3, dir: math.Vec3, reach: f32, layers: u32, but: BodyId) -> Option<Face> {
+    let (i, hit) = first_slot(p, origin, dir, reach, layers, but.slot)?
+    let s = p.solid[i]
+    let f = Face { point: hit.point, normal: hit.normal, middle: math.Vec3.ZERO, u: math.Vec3.ZERO, v: math.Vec3.ZERO }
+    if s.kind == PLANE { return .Some(f) }
+    if s.kind != BOX { return .None }
+    let r = p.basis[i]
+    let n = into(r, hit.normal)
+    let a = n.abs()
+    let x = r.x_axis.scale(s.half.x)
+    let y = r.y_axis.scale(s.half.y)
+    let z = r.z_axis.scale(s.half.z)
+    let up = z
+    f.u = x
+    f.v = y
+    if a.x > a.y && a.x > a.z { up = x; f.u = y; f.v = z } else if a.y > a.z { up = y; f.v = z }
+    f.middle = p.pos[i].add(up.scale(if n.dot(math.Vec3.ONE) < 0.0 { -1.0 } else { 1.0 }))
+    .Some(f)
+}
+
+/// The slot that a ray meets first, leaving out those of body `but`.
+priv fn first_slot(
+    p: Physics, origin: math.Vec3, dir: math.Vec3, reach: f32, layers: u32, but: u32,
+) -> Option<(u64, RayHit)> {
     let .Some(unit) = dir.try_normalize() else { return .None }
     if !origin.is_finite() || !(reach > 0.0) { return .None }
     let go = unit.scale(std.f32.min(reach, 1.0e6))
     let first: f32 = 1.0
-    let best: Option<RayHit> = .None
+    let best: Option<(u64, RayHit)> = .None
     for i in 0..p.live.len() {
-        if !p.live[i] || (p.traits[i].layer & layers) == 0 || p.solid[i].kind == NOTHING { continue }
+        if !p.live[i] || (p.traits[i].layer & layers) == 0 || p.solid[i].kind == NOTHING || p.owner[i] == but { continue }
         if p.solid[i].kind != PLANE {
             // The sphere around it rules most bodies out.
             let to = p.pos[i].sub(origin)
@@ -38,12 +79,12 @@ pub fn Physics.raycast_layers(
         }
         if ray_solid(p.solid[i], p.pos[i], p.basis[i], origin, go, first) is .Some(hit) {
             first = hit.t
-            best = .Some(RayHit {
+            best = .Some((i, RayHit {
                 body: owner_id(p, i)
                 point: origin.add(go.scale(hit.t))
                 normal: hit.normal
                 distance: go.length() * hit.t
-            })
+            }))
         }
     }
     best
@@ -139,7 +180,7 @@ fn ray_solid(s: Solid, pos: math.Vec3, r: math.Mat3, from: math.Vec3, go: math.V
     let nearest = most
     let best: Option<Crossing> = .None
     let core = math.Vec3.new(0.0, std.f32.max(-s.half.y, std.f32.min(a.y, s.half.y)), 0.0)
-    if a.distance_sq(core) <= s.radius * s.radius { return .None }
+    if a.distance_sq(core) <= s.radius * s.radius && (!s.open || core.y == a.y) { return .None }
     let qa = b.x * b.x + b.z * b.z
     if qa > 1.0e-12 {
         let qb = a.x * b.x + a.z * b.z
@@ -155,6 +196,7 @@ fn ray_solid(s: Solid, pos: math.Vec3, r: math.Mat3, from: math.Vec3, go: math.V
             }
         }
     }
+    if s.open { return best }
     for i in 0..2u64 {
         let end = math.Vec3.new(0.0, if i == 0 { s.half.y } else { -s.half.y }, 0.0)
         if ray_ball(a.sub(end), b, s.radius, nearest) is .Some(hit) {
