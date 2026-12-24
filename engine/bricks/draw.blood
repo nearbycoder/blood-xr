@@ -260,26 +260,41 @@ fn Table.show_aim(mut t: Table, mut w: bxr.World) {
             w.set_pos(t.lines[i], r.ray.pos.add(r.ray.forward().scale(from)))
             w.set_rot(t.lines[i], r.ray.rot)
             w.set_scale(t.lines[i], v3(k, k, far - from))
+            w.set_color(t.lines[i], tinted(if t.bright { 0xffffff } else { t.style.rim }))
         }
         let kind = NONE
         let at = bxr.input.Pose.IDENTITY
         let size: f32 = 1.0
+        let hue: u32 = 0
         if held == NONE && r.live && t.stage == .Building {
-            if o.slot != NONE && t.b.alive(o.slot) { let s = o.slot.to_u64(); kind = t.seen[s].kind; at = t.seen[s].at; size = t.seen[s].size }
-            if o.item != NONE && !o.bare { let s = o.item.to_u64(); kind = t.tray[s].kind; at = bxr.input.Pose { pos: w.pos(t.tray[s].body), rot: w.rot(t.tray[s].body) }; size = w.scale(t.tray[s].body).x }
+            if o.slot != NONE && t.b.alive(o.slot) { let s = o.slot.to_u64(); kind = t.seen[s].kind; hue = t.b.bricks[s].colour; at = t.seen[s].at; size = t.seen[s].size }
+            if o.item != NONE && !o.bare { let s = o.item.to_u64(); kind = t.tray[s].kind; hue = if t.tray[s].colour != NONE { t.tray[s].colour } else { t.offered(kind) }; at = bxr.input.Pose { pos: w.pos(t.tray[s].body), rot: w.rot(t.tray[s].body) }; size = w.scale(t.tray[s].body).x }
         }
-        w.set_shown(t.rims[i], kind != NONE)
-        if kind == NONE { continue }
-        let s = spec(kind)
-        let round = s.form == .Round || s.form == .Dome || s.form == .Cone || s.form == .Horn
-        let mesh = t.look.hull[if round { 1u64 } else { 0 }]
-        if w.mesh_of(t.rims[i]) != mesh { w.set_mesh(t.rims[i], mesh) }
+        let on = kind != NONE
+        if on != t.rimmed[i] { t.rimmed[i] = on; for k in 0..12u64 { w.set_shown(t.rims[i * 12 + k], on) } }
+        if !on { continue }
         // As thick to the eye on a small one as on a large one.
-        let edge = 0.0022 * std.f32.max(1.0, 0.35 * t.zoom)
-        w.set_pos(t.rims[i], at.pos)
-        w.set_rot(t.rims[i], at.rot)
-        w.set_scale(t.rims[i], v3(s.w.to_f32() * STUD * size + edge * 2.0, s.h.to_f32() * LAYER * size + edge * 2.0, s.d.to_f32() * STUD * size + edge * 2.0))
-        w.set_color(t.rims[i], tinted(t.style.rim))
+        let edge = 0.0026 * std.f32.max(1.0, 0.35 * t.zoom)
+        let s = spec(kind)
+        let half = v3(s.w.to_f32() * STUD, s.h.to_f32() * LAYER, s.d.to_f32() * STUD).scale(size * 0.5)
+        // Dark around what is light, and light around what is dark. Glasses that add light can't show dark at all.
+        let hex = COLOURS[hue.to_u64() % 16]
+        let light = ((hex >> 16) & 255) * 3 + ((hex >> 8) & 255) * 6 + (hex & 255)
+        let ink = tinted(if t.bright || light < 620 { 0xffffff } else { t.style.rim })
+        for k in 0..12u64 {
+            let a: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+            let b: f32 = if k % 4 < 2 { -1.0 } else { 1.0 }
+            let (mid, long) = match k / 4 {
+                0 => (v3(0.0, a * half.y, b * half.z), v3(half.x * 2.0, 0.0, 0.0))
+                1 => (v3(a * half.x, 0.0, b * half.z), v3(0.0, half.y * 2.0, 0.0))
+                _ => (v3(a * half.x, b * half.y, 0.0), v3(0.0, 0.0, half.z * 2.0))
+            }
+            let e = t.rims[i * 12 + k]
+            w.set_pos(e, at.point(mid))
+            w.set_rot(e, at.rot)
+            w.set_scale(e, long.add(math.Vec3.splat(edge)))
+            w.set_color(e, ink)
+        }
     }
 }
 
@@ -290,8 +305,8 @@ fn line_mesh() -> bxr.geo.Mesh {
     for i in 0..n {
         let (sin, cos) = std.f32.sin_cos(i.to_f32() / n.to_f32() * std.f32.TAU)
         let out = v3(cos, sin, 0.0)
-        let _ = m.vertex(out.scale(0.0016), out, 1.0, 0.0)
-        let _ = m.vertex(out.scale(0.0008).add(v3(0.0, 0.0, -1.0)), out, 1.0, 0.0)
+        let _ = m.vertex(out.scale(0.0021), out, 1.0, 0.0)
+        let _ = m.vertex(out.scale(0.0015).add(v3(0.0, 0.0, -1.0)), out, 1.0, 0.0)
     }
     for i in 0..n {
         let a = i * 2
@@ -299,13 +314,6 @@ fn line_mesh() -> bxr.geo.Mesh {
         m.triangle(a, b, b + 1)
         m.triangle(a, b + 1, a + 1)
     }
-    m
-}
-
-/// A shape turned inside out, so that only what stands out behind something can be seen of it: an edge.
-fn inside_out(move m: bxr.geo.Mesh) -> bxr.geo.Mesh {
-    let i: u64 = 0
-    while i + 2 < m.indices.len() { let k = m.indices[i]; m.indices[i] = m.indices[i + 1]; m.indices[i + 1] = k; i += 3 }
     m
 }
 

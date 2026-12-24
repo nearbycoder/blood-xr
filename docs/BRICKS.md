@@ -42,7 +42,7 @@ It draws the board, the trays, the colours, the shadows on the board and the gho
 | Bare hand | pinch | fist | the wrist |
 | Mouse or touch | drag, or click twice | right click, or Shift | wheel, R or E |
 
-A hand takes what it touches, with a white edge around it, or else what it points at. What was pointed at then rides along the ray, so a table can be built on from a chair, without reaching over it. Pointing at the bare board shows one more of the kind that was last taken, and a press takes it. While a controller holds something with one button, a tap on the other leaves a copy where it glows; on a page that is the space bar.
+A hand takes what it touches, or else what it points at. The edge of that brick is drawn around it, dark on a light brick and light on a dark one; `Style.rim` is the dark. What was pointed at then rides along the ray, so a table can be built on from a chair, without reaching over it. Pointing at the bare board shows one more of the kind that was last taken, and a press takes it. While a controller holds something with one button, a tap on the other leaves a copy where it glows; on a page that is the space bar.
 
 Letting go over a tray, or dropping something on the floor, puts it back. Two hands can hold two halves of something and snap them together in the air.
 
