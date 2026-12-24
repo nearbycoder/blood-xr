@@ -148,9 +148,24 @@ priv fn Game.ring(mut g: Game, mut w: bxr.World, at: math.Vec3, radius: f32, col
     }
 }
 
-priv fn Game.draw_hints(mut g: Game, mut w: bxr.World) {
+/// Puts the words above a gun, on their card.
+priv fn Game.lift_words(mut g: Game, mut w: bxr.World, at: math.Vec3) {
+    let pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, g.head.pos) }
+    g.words.place(mut w, pose)
+    w.set_pos(g.card, pose.point(v3(0.0, 0.0, -0.0025)))
+    w.set_rot(g.card, pose.rot)
+}
+
+priv fn Game.draw_hints(mut g: Game, mut w: bxr.World, dt: f32) {
     let beat = 0.5 + 0.5 * std.f32.sin(g.time * 6.0)
     let told = (99u32, 99u32)
+    if g.say_for > 0.0 {
+        g.say_for -= dt
+        if g.guns[g.say_gun].main == NOBODY { g.say_for = 0.0 }
+        let up = g.guns[g.say_gun].pose.pos.add(v3(0.0, 0.125, 0.0))
+        g.lift_words(mut w, up)
+        told = (98, 98)
+    }
     if !g.flat {
         // What a hand would take now.
         for i in 0..2u64 {
@@ -163,21 +178,28 @@ priv fn Game.draw_hints(mut g: Game, mut w: bxr.World) {
                 let k = g.hands[i].gun.to_u64()
                 if g.guns[k].way != .Grip { continue }
                 let s = next_step(g.guns[k].arm, g.guns[k].works, false)
-                if s == .Fire { continue }
+                if s == .Fire { if g.asks.0 == k.to_u32() { g.asks = (99, 99) }; continue }
+                let ask = (k.to_u32(), step_number(s))
+                if told.0 == 99 {
+                    if ask != g.asks { g.asks = ask; g.asks_for = 0.0 } else { g.asks_for += dt }
+                    if g.asks_for < ASKS { continue }
+                } else if told.0 != 98 { continue }
                 let at = g.guns[k].pose.point(g.guns[k].place_of(s))
                 g.ring(mut w, at, 0.020 + 0.008 * beat, bxr.rgba(1.0, 0.62, 0.16, 0.5 + 0.5 * beat), -g.time * 0.7)
                 if told.0 == 99 {
                     told = (k.to_u32(), step_number(s))
-                    let up = g.guns[k].pose.pos.add(v3(0.0, 0.115, 0.0))
-                    g.words.place(mut w, bxr.input.Pose { pos: up, rot: bxr.ui.facing(up, g.head.pos) })
-                    if told != g.said { g.words.set(mut w, words_for(g.guns[k].arm, s)) }
+                    g.lift_words(mut w, g.guns[k].pose.pos.add(v3(0.0, 0.125, 0.0)))
+                    if told != g.said { g.put_words(mut w, words_for(g.guns[k].arm, s)) }
                 }
             }
         }
     }
-    if (told.0 == 99) != (g.said.0 == 99) { g.words.show(mut w, told.0 != 99) }
+    if (told.0 == 99) != (g.said.0 == 99) { g.words.show(mut w, told.0 != 99); w.set_shown(g.card, told.0 != 99) }
     g.said = told
 }
+
+/// Seconds that a step has to be needed before anybody is told of it.
+const ASKS: f32 = 0.35
 
 priv fn step_number(s: Step) -> u32 {
     match s { .Fire => 0, .Safety => 1, .TakeOut => 2, .PutIn => 3, .Rack => 4, .Slide => 5, .Open => 6, .Empty => 7, .Load => 8, .Turn => 9, .Shut => 10, .Work => 11, .Cock => 12, .Powder => 13, .Ram => 14, .Prime => 15 }
@@ -224,12 +246,16 @@ pub fn Game.draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     for i in 0..2u64 {
         if g.hands[i].has == .Rod { g.things.satin.put(mut w, g.rod.pos, g.rod.rot, v3(0.008, ROD, 0.008), tint(0x4a2c18), 0.003) }
     }
-    g.draw_hints(mut w)
+    g.draw_hints(mut w, dt)
+    g.pops.step(mut w, f.head.pos, dt)
     g.shadows(mut w)
     g.things.done(mut w)
     g.gloves.done(mut w)
     g.show.step(mut w, f.head.pos, g.targets.gongs, dt)
-    g.board.write(mut w, g.drill, g.targets, g.guns[0].ready() && g.guns[1].ready() && g.guns[2].ready())
+    let open = g.guns[0].ready() && g.guns[1].ready() && g.guns[2].ready()
+    // One thing at a time for somebody who is here for the first time.
+    let talk: Talk = if !g.held_one { if open { .Take } else { .Closed } } else if g.fired < 4 { .Try } else if !g.drill.begun && g.drill.course_best == 0 && g.fired < 40 { .Sign } else if g.talk == .Closed { .Streak } else { g.talk }
+    g.board.write(mut w, g.drill, g.targets, talk, g.streak, g.longest)
     g.range.arrive(mut w)
     g.write_line(mut w, f)
     // Fifteen hundred letters are only there for somebody who comes to read them.

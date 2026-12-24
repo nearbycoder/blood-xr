@@ -3,9 +3,15 @@
 namespace dry_fire
 
 @derive(Copy)
-priv struct Flame { at: bxr.input.Pose, age: f32, size: f32, turn: f32 }
+priv struct Flame { at: bxr.input.Pose, age: f32, size: f32, turn: f32, life: f32 }
 @derive(Copy)
-priv struct Puff { pos: math.Vec3, vel: math.Vec3, age: f32, life: f32, size: f32, grow: f32, turn: f32, dark: f32, hue: u32 }
+priv struct Puff { pos: math.Vec3, vel: math.Vec3, age: f32, life: f32, size: f32, grow: f32, turn: f32, dark: f32, hue: u32, hot: f32 }
+/// A firework on its way up: it opens when its time is over.
+@derive(Copy)
+priv struct Rocket { at: math.Vec3, wait: f32, hue: u32, size: f32 }
+/// One that has just opened, for whoever makes the noise.
+@derive(Copy)
+pub struct Bang { pub at: math.Vec3, pub size: f32 }
 
 @derive(Copy, Eq)
 pub enum Crumb { Spark, Dust, Splinter, Shard, Flesh, Paper }
@@ -26,10 +32,13 @@ pub struct Show {
     puffs: Vec<Puff> = []
     flies: Vec<Fly> = []
     splashes: Vec<Splash> = []
+    rockets: Vec<Rocket> = []
+    pub bangs: Vec<Bang> = []
     marks: Vec<bxr.Entity> = []
     mark: u64 = 0
     fire: Pen
     smoke: Pen
+    blaze: Pen
     hot: Pen
     chips: Pen
     lead: Pen
@@ -42,13 +51,17 @@ pub struct Show {
     /// Light that the last shot threw on the room.
     lit: f32 = 0.0
     lit_at: math.Vec3 = math.Vec3.ZERO
+    lit_reach: f32 = 5.0
+    lit_fade: f32 = 26.0
+    lit_hue: math.Vec3 = math.Vec3.ZERO
 }
 
 pub fn Show.new(mut w: bxr.World, l: Look) -> Show {
     let s = Show {
-        fire: Pen.new(mut w, l.card, l.flame, 24), smoke: Pen.new(mut w, l.card, l.smoke, PUFFS), hot: Pen.new(mut w, l.stick, w.material(bxr.Material {
-            shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_ROUND, color: v3(1.0, 1.0, 1.0)
-        }), 120)
+        fire: Pen.new(mut w, l.card, l.flame, 24), smoke: Pen.new(mut w, l.card, l.smoke, PUFFS), blaze: Pen.new(mut w, l.card, l.blaze, 24), hot: Pen.new(mut w, l.stick, w.material(bxr.Material {
+            // A tint can't be brighter than white, so what glows gets its strength here.
+            shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_ROUND, color: math.Vec3.splat(4.0)
+        }), 190)
         chips: Pen.new(mut w, l.box, l.dull, FLIES), lead: Pen.new(mut w, l.sheet, l.hole, 40), shade: Pen.new(mut w, l.sheet, l.shade, 90)
         hint: Pen.new(mut w, l.stick, l.glow_soft, 40), rng: bxr.anim.Rng.new(4021)
     }
@@ -62,12 +75,15 @@ pub fn Show.new(mut w: bxr.World, l: Look) -> Show {
     s.puffs.reserve(PUFFS)
     s.flies.reserve(FLIES)
     s.splashes.reserve(40)
+    s.rockets.reserve(12)
+    s.bangs.reserve(12)
     s
 }
 
 fn Show.any(mut s: Show) -> math.Vec3 { v3(s.rng.range(-1.0, 1.0), s.rng.range(-1.0, 1.0), s.rng.range(-1.0, 1.0)) }
 
-pub fn Show.puff(mut s: Show, pos: math.Vec3, vel: math.Vec3, life: f32, size: f32, grow: f32, dark: f32, hue: u32 = 0xd8cfc2) {
+/// `hot` is for one that burns first: 2 burns for half its life, 3 for a third.
+pub fn Show.puff(mut s: Show, pos: math.Vec3, vel: math.Vec3, life: f32, size: f32, grow: f32, dark: f32, hue: u32 = 0xd8cfc2, hot: f32 = 0.0) {
     if s.puffs.len() >= PUFFS {
         // The oldest is nearly gone anyway.
         let k: u64 = 0
@@ -75,7 +91,7 @@ pub fn Show.puff(mut s: Show, pos: math.Vec3, vel: math.Vec3, life: f32, size: f
         s.puffs[k] = s.puffs[s.puffs.len() - 1]
         s.puffs.truncate(PUFFS - 1)
     }
-    s.puffs.push(Puff { pos, vel, age: 0.0, life, size, grow, turn: s.rng.unit() * std.f32.TAU, dark, hue })
+    s.puffs.push(Puff { pos, vel, age: 0.0, life, size, grow, turn: s.rng.unit() * std.f32.TAU, dark, hue, hot })
 }
 
 pub fn Show.fling(mut s: Show, kind: Crumb, pos: math.Vec3, vel: math.Vec3, life: f32, size: math.Vec3, color: u32) {
@@ -88,9 +104,8 @@ pub fn Show.fling(mut s: Show, kind: Crumb, pos: math.Vec3, vel: math.Vec3, life
 /// Fire and smoke at a muzzle that points along `at`'s -Z.
 pub fn Show.muzzle(mut s: Show, at: bxr.input.Pose, r: Round, share: f32, carry: math.Vec3) {
     let big = std.f32.clamp(std.f32.sqrt(r.powder / 0.0016) * 1.2, 0.55, 1.9) * share
-    if s.flames.len() < 8 { s.flames.push(Flame { at, age: 0.0, size: big, turn: s.rng.unit() * 6.0 }) }
-    s.lit = 1.0
-    s.lit_at = at.point(v3(0.0, 0.05, -0.25))
+    if s.flames.len() < 8 { s.flames.push(Flame { at, age: 0.0, size: big, turn: s.rng.unit() * 6.0, life: 0.060 }) }
+    s.shine(at.point(v3(0.0, 0.05, -0.25)), 1.0, 5.0, 26.0, v3(7.0, 4.2, 1.9))
     let way = at.forward()
     let n = if r.case < 0.002 { 9u64 } else { 3u64 }
     for i in 0..n {
@@ -99,7 +114,69 @@ pub fn Show.muzzle(mut s: Show, at: bxr.input.Pose, r: Round, share: f32, carry:
         s.puff(at.point(v3(0.0, 0.0, -0.05 * k * big)), out, 0.9 + 0.5 * k * 0.3 + (if n > 3 { 1.6 } else { 0.0 }), 0.06 * big, 0.42 * big, if n > 3 { 0.55 } else { 0.30 })
     }
     for _ in 0..(5.0 * big * s.plenty).to_u64() {
-        s.fling(.Spark, at.pos, way.scale(s.rng.range(6.0, 15.0)).add(s.any().scale(2.4)), s.rng.range(0.04, 0.12), v3(0.0022, 0.030, 0.0022), bxr.rgba(9.0, 4.2, 1.2, 1.0))
+        s.fling(.Spark, at.pos, way.scale(s.rng.range(6.0, 15.0)).add(s.any().scale(2.4)), s.rng.range(0.04, 0.12), v3(0.0022, 0.030, 0.0022), bxr.rgba(1.0, 0.42, 0.10, 1.0))
+    }
+}
+
+/// Throws light on everything for a moment. What is brighter now stays.
+priv fn Show.shine(mut s: Show, at: math.Vec3, strength: f32, reach: f32, fade: f32, hue: math.Vec3) {
+    if s.lit > strength && s.lit_reach > reach { return }
+    s.lit = strength
+    s.lit_at = at
+    s.lit_reach = reach
+    s.lit_fade = fade
+    s.lit_hue = hue
+}
+
+/// A barrel goes up: a ball of fire, sparks in every direction, its lid through the air, and a column of smoke.
+pub fn Show.blast(mut s: Show, at: math.Vec3) {
+    let up = v3(0.0, 1.0, 0.0)
+    if s.flames.len() < 8 { s.flames.push(Flame { at: bxr.input.Pose { pos: at.add(v3(0.0, 0.5, 0.0)), rot: math.Quat.from_rotation_x(std.f32.HALF_PI) }, age: 0.0, size: 12.0, turn: s.rng.unit() * 6.0, life: 0.24 }) }
+    s.shine(at.add(v3(0.0, 1.2, 1.0)), 1.0, 17.0, 6.0, v3(30.0, 15.0, 5.0))
+    for i in 0..(12.0 * s.plenty).to_u64() {
+        let d = s.any()
+        s.puff(at.add(d.scale(0.25)), v3(d.x * 7.0, 1.5 + 0.9 * i.to_f32() + d.y, d.z * 5.0), s.rng.range(1.1, 2.2), 0.6, s.rng.range(1.4, 2.6), 0.9, 0x3a322d, s.rng.range(1.8, 3.0))
+    }
+    for i in 0..5u64 { let d = s.any(); s.puff(at.add(up.scale(0.4)), v3(d.x * 1.6, 3.5 + 2.8 * i.to_f32(), d.z * 1.6), 4.2, 0.6, 2.8, 0.85, 0x3a322d) }
+    for _ in 0..(70.0 * s.plenty).to_u64() {
+        let d = s.any()
+        s.fling(.Spark, at, v3(d.x * 9.0, 3.0 + d.y * 6.0 + 4.0 * s.rng.unit(), d.z * 9.0), s.rng.range(0.3, 1.1), v3(0.016, 0.14, 0.016), bxr.rgba(1.0, 0.36, 0.07, 1.0))
+    }
+    for i in 0..14u64 {
+        let d = s.any()
+        let lid = i == 0
+        s.fling(.Shard, at.add(up.scale(0.3)), if lid { v3(d.x, 11.0, 2.5) } else { v3(d.x * 6.0, 5.0 + d.y * 3.0, d.z * 6.0) }, s.rng.range(2.0, 3.0), if lid { v3(0.30, 0.025, 0.30) } else { v3(s.rng.range(0.05, 0.16), 0.008, s.rng.range(0.05, 0.14)) }, tint(if i % 3 == 1 { 0x2a2522 } else { 0xb02217 }))
+    }
+}
+
+/// Sends a firework up over the bank. `wait` is when it opens.
+pub fn Show.rocket(mut s: Show, wait: f32, hue: u32, size: f32 = 1.0) {
+    if s.rockets.len() >= 12 { return }
+    s.rockets.push(Rocket { at: v3(s.rng.range(-13.0, 12.0), s.rng.range(10.0, 15.5), -33.0), wait, hue, size })
+}
+
+priv fn Show.launch(mut s: Show, dt: f32) {
+    s.bangs.clear()
+    let i: u64 = 0
+    while i < s.rockets.len() {
+        s.rockets[i].wait -= dt
+        let r = s.rockets[i]
+        if r.wait > 0.0 {
+            // Its tail on the way up.
+            if r.wait < 0.9 { let y = r.at.y * (1.0 - r.wait * r.wait * 1.1); s.fling(.Spark, v3(r.at.x, y, r.at.z), v3(0.0, 6.0, 0.0), 0.22, v3(0.13, 0.9, 0.13), bxr.rgba(0.8, 0.42, 0.14, 1.0)) }
+            i += 1
+            continue
+        }
+        let c = linear(r.hue).scale(0.75)
+        for k in 0..(46.0 * s.plenty).to_u64() {
+            let d = s.any().normalize_or_zero()
+            let white = k % 5 == 0
+            s.fling(.Spark, r.at, d.scale((if white { 13.0 } else { 27.0 }) * r.size), s.rng.range(1.2, 2.2), v3(0.21, 1.5, 0.21), if white { bxr.rgba(0.9, 0.75, 0.5, 1.0) } else { bxr.rgba(c.x, c.y, c.z, 1.0) })
+        }
+        if s.flames.len() < 8 { s.flames.push(Flame { at: bxr.input.Pose { pos: r.at, rot: math.Quat.IDENTITY }, age: 0.0, size: 22.0 * r.size, turn: s.rng.unit() * 6.0, life: 0.22 }) }
+        s.bangs.push(Bang { at: r.at, size: r.size })
+        s.rockets[i] = s.rockets[s.rockets.len() - 1]
+        s.rockets.truncate(s.rockets.len() - 1)
     }
 }
 
@@ -123,7 +200,7 @@ pub fn Show.impact(mut s: Show, mut w: bxr.World, h: Hit, gongs: [Gong]) {
     let n = (std.f32.clamp(h.mass * h.speed * 3.0, 3.0, 12.0) * s.plenty * (if far > 30.0 { 0.5 } else { 1.0 })).to_u64()
     match h.stuff {
         .Steel => {
-            for _ in 0..n { s.fling(.Spark, h.at, back.scale(s.rng.range(1.0, 7.0)).add(s.any().scale(4.0)), s.rng.range(0.08, 0.30), v3(0.004, 0.05, 0.004), bxr.rgba(8.0, 4.6, 1.6, 1.0)) }
+            for _ in 0..n { s.fling(.Spark, h.at, back.scale(s.rng.range(1.0, 7.0)).add(s.any().scale(4.0)), s.rng.range(0.08, 0.30), v3(0.004, 0.05, 0.004), bxr.rgba(0.9, 0.46, 0.13, 1.0)) }
             s.puff(h.at, out.scale(0.6), 0.5, 0.06, 0.4, 0.5, 0x9a9a9c)
             if h.met == .Gong {
                 let g: view Gong = gongs[h.index]
@@ -190,10 +267,11 @@ pub fn Show.shadow(mut s: Show, mut w: bxr.World, at: math.Vec3, way: math.Vec3,
 }
 
 pub fn Show.step(mut s: Show, mut w: bxr.World, eye: math.Vec3, gongs: [Gong], dt: f32) {
+    s.launch(dt)
     let i: u64 = 0
     while i < s.flames.len() {
         let f = s.flames[i]
-        let k = f.age / 0.055
+        let k = f.age / f.life
         if k >= 1.0 { s.flames[i] = s.flames[s.flames.len() - 1]; s.flames.truncate(s.flames.len() - 1); continue }
         let a = 1.0 - k
         let c = bxr.rgba(1.0, 1.0, 1.0, a)
@@ -211,8 +289,8 @@ pub fn Show.step(mut s: Show, mut w: bxr.World, eye: math.Vec3, gongs: [Gong], d
     }
     s.fire.done(mut w)
     // The room lights up with it.
-    w.env.lamp = if s.lit > 0.02 { bxr.Lamp { pos: s.lit_at, reach: 5.0, color: v3(7.0, 4.2, 1.9).scale(s.lit) } } else { bxr.Lamp {} }
-    s.lit = if s.lit > 0.02 { s.lit * std.f32.max(1.0 - dt * 26.0, 0.0) } else { 0.0 }
+    w.env.lamp = if s.lit > 0.02 { bxr.Lamp { pos: s.lit_at, reach: s.lit_reach, color: s.lit_hue.scale(s.lit) } } else { bxr.Lamp {} }
+    s.lit = if s.lit > 0.02 { s.lit * std.f32.max(1.0 - dt * s.lit_fade, 0.0) } else { 0.0 }
 
     i = 0
     while i < s.puffs.len() {
@@ -228,10 +306,16 @@ pub fn Show.step(mut s: Show, mut w: bxr.World, eye: math.Vec3, gongs: [Gong], d
         let there = std.f32.min(k * 9.0, 1.0) * (1.0 - k) * (1.0 - k) * p.dark
         let c = linear(p.hue)
         let q = frame(eye.sub(p.pos).normalize_or_zero(), math.Vec3.Y).mul(math.Quat.from_rotation_z(p.turn + k * 0.7))
+        if p.hot > 0.0 {
+            let e = std.f32.max(1.0 - k * p.hot, 0.0)
+            if e > 0.0 { s.blaze.put(mut w, p.pos, q, v3(size, size, 1.0), bxr.rgba(0.30 + 0.70 * e, 0.08 + 0.92 * e * e, e * e, std.f32.min(k * 40.0, 1.0) * std.f32.sqrt(e)), 0.0) }
+            there = (1.0 - e) * (1.0 - k) * p.dark
+        }
         s.smoke.put(mut w, p.pos, q, v3(size, size, 1.0), bxr.rgba(c.x, c.y, c.z, there), 0.0)
         i += 1
     }
     s.smoke.done(mut w)
+    s.blaze.done(mut w)
 
     i = 0
     while i < s.flies.len() {

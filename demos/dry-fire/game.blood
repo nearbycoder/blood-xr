@@ -9,8 +9,8 @@ pub const WANTS: u32 = 5
 
 pub const TOOLS: str = r#"[{
     "name": "drill",
-    "description": "Start a drill, or \"course\" for all four in a row, or \"free\" to stop. A buzzer starts the clock after a few seconds.",
-    "params": {"type": "object", "properties": {"which": {"type": "string", "enum": ["course", "plates", "reload", "table", "paper", "free"]}}, "required": ["which"]}
+    "description": "Start a drill, or \"course\" for the first four in a row, or \"free\" to stop. In \"rush\" plates pop up faster and faster until three got away. A buzzer starts the clock after a few seconds.",
+    "params": {"type": "object", "properties": {"which": {"type": "string", "enum": ["course", "plates", "reload", "table", "paper", "rush", "free"]}}, "required": ["which"]}
 }, {
     "name": "bring_gun",
     "description": "Put a gun on the bench in front of the person, loaded, with its ammunition.",
@@ -58,6 +58,7 @@ pub struct Game {
     pub board: Board
     pub panel: Panel
     pub page: Page
+    pub pops: Pops
     pub tracker: bxr.input.Tracker
     pub loco: bxr.interact.Locomotion
     pub rng: bxr.anim.Rng
@@ -79,6 +80,25 @@ pub struct Game {
     pub caught: u32 = 0
     pub twirls: u32 = 0
     pub turned: f32 = 0.0
+    /// Shots in a row that hit something, the longest there ever was, and the last shot that did.
+    pub streak: u32 = 0
+    /// Seconds until a new longest is written down: not in the thick of it.
+    note_in: f32 = 0.0
+    pub longest: u32 = 0
+    hit_shot: u32 = 0
+    /// What the board is about while nothing is timed.
+    talk: Talk = .Closed
+    held_one: bool = false
+    /// Most turns in the air before it was caught.
+    pub best_trick: u32 = 0
+    /// Words above a gun for a moment: seconds left, and which gun.
+    say_for: f32 = 0.0
+    say_gun: u64 = 0
+    /// How long the held gun has needed the same next step. While a slide cycles it needs many, for a moment each.
+    asks: (u32, u32)
+    asks_for: f32 = 0.0
+    /// Dark behind the words above a gun, or the sky would swallow them.
+    card: bxr.Entity
     kit_gun: u32 = NOBODY
     bell: Vec<bxr.Entity> = []
     words: bxr.ui.Text
@@ -166,13 +186,14 @@ pub fn setup(mut w: bxr.World) -> Game {
         things.add_crate(mut w, look, ink, v3(x, BENCH_TOP + up, z), i.to_u32(), guns[i].arm.round, if i == 3 { "" } else { ["9 mm", "38", "12 gauge", ""][i] })
     }
 
-    let targets = Targets.new(mut w, mut phys, look)
+    let targets = Targets.new(mut w, mut phys, look, kit)
     let show = Show.new(mut w, look)
     let noise = Noise.new(mut w)
     let gloves = Hands.new(mut w, look)
     let board = Board.new(mut w, look, ink)
     let panel = Panel.new(mut w, kit, guns)
     let page = Page.new(mut w, kit)
+    let pops = Pops.new(mut w, look, kit)
     let loco = bxr.interact.Locomotion.new(mut w, bxr.interact.Look.new(mut w))
     // The hall and the yard outside the roller door. The bench and the wall behind it stop everybody.
     loco.teleport.ground.push(bxr.interact.Ground { center: v3(0.0, 0.0, 2.35), half: math.Vec2.new(3.85, 2.60) })
@@ -211,12 +232,17 @@ pub fn setup(mut w: bxr.World) -> Game {
     let thanks = bxr.ui.Text.new(mut w, ink, says, bxr.input.Pose { pos: THANKS.add(v3(0.55, 0.0, -0.008)), rot: math.Quat.from_rotation_y(std.f32.PI) }
         bxr.ui.TextStyle { size: 0.0185, color: 0x2c2620, align: .Left, anchor: .Middle, wrap: 1.16, line_height: 1.75 })
 
-    let words = bxr.ui.Text.new(mut w, kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.011, color: 0xffd58a, align: .Center, anchor: .Middle })
+    let words = bxr.ui.Text.new(mut w, kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0115, color: 0xffd58a, align: .Center, anchor: .Middle })
     words.show(mut w, false)
+    let card = w.spawn(look.box, look.dull, math.Vec3.ZERO)
+    w.set_color(card, tint(0x14201c, 0.5))
+    w.set_param(card, 0.0009)
+    w.set_pickable(card, false)
+    w.set_shown(card, false)
     let bell = make_bell(mut w, look)
     let g = Game {
-        look, range, phys, rounds, guns, things, targets, flight: Flight.new(), show, noise, gloves, hands: [Hand {}, Hand {}], board, panel, page
-        tracker: bxr.input.Tracker.new(), loco, rng: bxr.anim.Rng.new(90125), words, bell, names, thanks, rod: bxr.input.Pose.IDENTITY, said: (99, 99)
+        look, range, phys, rounds, guns, things, targets, flight: Flight.new(), show, noise, gloves, hands: [Hand {}, Hand {}], board, panel, page, pops, card
+        tracker: bxr.input.Tracker.new(), loco, rng: bxr.anim.Rng.new(90125), words, bell, names, thanks, rod: bxr.input.Pose.IDENTITY, said: (99, 99), asks: (99, 99)
     }
     g.settle_down()
     g
@@ -226,7 +252,7 @@ pub fn setup(mut w: bxr.World) -> Game {
 priv fn paintwork() -> bxr.ui.Theme {
     bxr.ui.Theme {
         surface: 0x16231f, rim: 0x8a7448, ink: 0xf3ead6, muted: 0xb9b49b, raised: 0x2c4039, hover: 0x46635a, edge: 0x0a110f, edge_hover: 0xe0bf7a
-        track: 0x74806f, fill: 0xd99a3a, thumb: 0xf3ead6, primary: 0xb4731c, primary_hover: 0xcf8a2b
+        track: 0x74806f, fill: 0xd99a3a, thumb: 0xf3ead6, primary: 0x9c5a10, primary_hover: 0xcf8a2b
         ..bxr.ui.Theme {}
     }
 }
@@ -370,7 +396,7 @@ pub fn Game.tidy(mut g: Game, all: bool) {
         g.things.all[t].fly = HOMING
     }
     for i in 0..g.things.loose.len() { if g.things.loose[i].there { g.things.pick_up(mut g.phys, i) } }
-    g.targets.raise()
+    if g.drill.task != .Rush { g.targets.raise() }
 }
 
 priv fn Game.refill_spares(mut g: Game, k: u64) {
@@ -447,8 +473,12 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 priv fn Game.arrive(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.mode == 99 {
         g.drill.read(w)
-        if w.saved("hints") is .Some(s) { g.hints = s != "0"; g.panel.panel.set_on(g.panel.hints, g.hints) }
-        if w.saved("easy") is .Some(s) { g.easy = s == "1"; g.panel.panel.set_on(g.panel.easy, g.easy) }
+        if w.saved("hints") is .Some(s) { g.hints = s != "0" }
+        if w.saved("easy") is .Some(s) { g.easy = s == "1" }
+        if w.saved("streak") is .Some(s) { g.longest = (std.num.parse_i64(s) ?? 0).to_u32() }
+        if w.saved("trick") is .Some(s) { g.best_trick = (std.num.parse_i64(s) ?? 0).to_u32() }
+        g.panel.set_helpers(g.hints, g.easy)
+        g.panel.tell_drills(mut w, g.drill)
     }
     for i in 0..2u64 { if g.hands[i].has != .Nothing { g.let_go(mut w, i) } }
     g.mode = f.mode
@@ -606,16 +636,42 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
         let rng = g.rng
         g.flight.step(g.range, g.targets, g.phys, mut rng, dt)
         g.rng = rng
+        // All the pellets on paper make one number.
+        let points: u32 = 0
+        let on_paper: Option<math.Vec3> = .None
+        let timed = g.drill.phase == .Run
         for i in 0..g.flight.hits.len() {
             let h = g.flight.hits[i]
             g.show.impact(mut w, h, g.targets.gongs)
+            g.count(mut w, h)
             let small: f32 = if h.mass < 0.0025 { 0.45 } else { 1.0 }
             let quiet = i > 5
             match h.met {
-                .Paper => { if !quiet { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.5 * small) } }
-                .Gong => { if !quiet { g.noise.play(mut w, g.noise.ear.gong, h.at, 0.95 * small, 0.20 / std.f32.max(g.targets.gongs[h.index].radius, 0.1) * 0.95) } }
-                .Plate => { if !quiet { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.9 * small) } }
+                .Paper => { if !quiet { g.noise.play(mut w, g.noise.ear.paper, h.at, 0.5 * small) }; on_paper = .Some(h.at) }
+                .Gong => {
+                    if !quiet { g.noise.play(mut w, g.noise.ear.gong, h.at, 0.95 * small, 0.20 / std.f32.max(g.targets.gongs[h.index].radius, 0.1) * 0.95) }
+                    if g.targets.gongs[h.index].flash < 0.8 { g.pops.say(mut w, "${(-g.targets.gongs[h.index].at.z).to_u32()} m", g.targets.gongs[h.index].at.add(v3(0.0, 0.16, 0.0)), 0xffd45a) }
+                }
+                .Plate => {
+                    if !quiet { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.9 * small) }
+                    let at = g.targets.plates[h.index].at.add(v3(0.0, 0.48, 0.0))
+                    let counts = g.targets.plates[h.index].speed <= 0.0
+                    if timed && counts && g.drill.task == .Rush {
+                        g.drill.down += 1
+                        // It climbs with every plate, and rings at each ten.
+                        g.noise.soon(g.noise.ear.bell, 0.22, 0.85 + 0.03 * std.num.min(g.drill.down, 40).to_f32(), 0.03)
+                        if g.drill.down % 10 == 0 { g.pops.say(mut w, "${g.drill.down}. Faster!", at, 0xffb43a, 1.35); g.noise.soon(g.noise.ear.bell, 0.6, 1.5, 0.10) } else { g.pops.say(mut w, "${g.drill.down}", at, 0xfff3d6) }
+                    } else if timed && counts && (g.drill.task == .Plates || g.drill.task == .Reload) {
+                        let n = (g.split() * 100.0).to_u32()
+                        g.pops.say(mut w, "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}", at, if n < 60 { 0xffd45a } else { 0xfff3d6 })
+                    }
+                }
                 .Prop => {}
+                .Sign => {
+                    g.noise.play(mut w, g.noise.ear.gong, h.at, 1.0, 0.8)
+                    if g.targets.sign.offered { g.go_again(mut w) }
+                }
+                .Barrel => { g.blow(mut w, h.index) }
                 .Block => {
                     if !quiet {
                         let id = match h.stuff { .Wood => g.noise.ear.wood, .Steel => g.noise.ear.plate, _ => g.noise.ear.earth }
@@ -624,25 +680,111 @@ priv fn Game.downrange(mut g: Game, mut w: bxr.World, dt: f32) {
                     if h.glanced && h.left > 0.3 && !quiet { g.noise.play(mut w, g.noise.ear.whine, h.at, 0.7) }
                 }
             }
-            let _ = g.targets.take(mut g.phys, h)
+            points += g.targets.take(mut g.phys, h)
             if h.met == .Prop && !g.targets.props[h.index].gone {
-                let kind = g.targets.props[h.index].kind
-                if kind != .Can {
-                    let hue = g.targets.props[h.index].hue
-                    let (at, _) = g.phys.pose(g.targets.props[h.index].body)
-                    g.show.burst(at, h.way, kind, hue)
-                    g.noise.play(mut w, if kind == .Bottle { g.noise.ear.glass } else { g.noise.ear.fruit }, at, 1.0)
-                    g.targets.burst(mut w, mut g.phys, h.index)
-                } else { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.5, 1.7) }
+                if g.targets.props[h.index].kind != .Can { g.shatter(mut w, h.index, h.way) } else { g.noise.play(mut w, g.noise.ear.plate, h.at, 0.5, 1.7) }
             }
         }
+        if on_paper is .Some(at) { g.pops.say(mut w, "$points", at.add(v3(PAPER.x + 0.16, 0.0, 0.05)), if points >= 10 { 0xffd45a } else { 0xfff3d6 }, if points >= 10 { 1.3 } else { 1.0 }) }
     }
+    for i in 0..g.targets.barrels.len() { if g.targets.barrels[i].step(mut w, dt) { g.blow(mut w, i) } }
+    g.targets.sign.offered = g.drill.over()
+    g.targets.sign.step(mut w, g.drill.again != .Free || (g.drill.begun && g.drill.over()), dt)
+    for i in 0..g.show.bangs.len() { let b = g.show.bangs[i]; g.noise.blast(b.at, 0.55 * b.size) }
     // The table is laid again some time after the last bottle.
     if g.drill.task != .Table && g.targets.standing() == 0 { g.rail += dt; if g.rail > 4.0 { g.rail = 0.0; g.targets.lay_table(mut w, mut g.phys) } }
-    if g.drill.phase == .Idle && g.targets.plates_up() == 0 && g.targets.plates[0].speed == 0.0 && !g.targets.plates[0].rising { g.targets.raise() }
+    if g.note_in > 0.0 { g.note_in -= dt; if g.note_in <= 0.0 { w.save("streak", "${g.longest}") } }
+    if g.drill.over() && g.targets.plates_up() == 0 && g.targets.plates[0].speed == 0.0 && !g.targets.plates[0].rising { g.targets.raise() }
     let pace = g.targets.step(mut w, g.phys, dt)
     g.motor -= dt
     if pace > 0.3 && g.motor <= 0.0 { g.motor = 0.42; w.sound(g.noise.ear.motor, v3(0.0, 2.3, -std.f32.min(g.targets.far, 8.0)), 0.5, 0.85 + pace * 0.04) }
+}
+
+/// A bottle or a melon in pieces.
+priv fn Game.shatter(mut g: Game, mut w: bxr.World, i: u64, way: math.Vec3) {
+    let kind = g.targets.props[i].kind
+    let (at, _) = g.phys.pose(g.targets.props[i].body)
+    g.show.burst(at, way, kind, g.targets.props[i].hue)
+    g.noise.play(mut w, if kind == .Bottle { g.noise.ear.glass } else { g.noise.ear.fruit }, at, 1.0)
+    g.targets.burst(mut w, mut g.phys, i)
+}
+
+/// A barrel goes up, and takes along what stands near it.
+priv fn Game.blow(mut g: Game, mut w: bxr.World, i: u64) {
+    if !g.targets.barrels[i].there() { return }
+    let at = g.targets.barrels[i].middle()
+    g.targets.barrels[i].burst(mut w)
+    g.show.blast(at)
+    g.noise.blast(at, 1.5)
+    // Felt through the floor.
+    let near = std.f32.clamp(14.0 / at.distance(g.head.pos), 0.3, 1.0)
+    for h in 0..2u32 { w.haptic(h, near, 240.0) }
+    for k in 0..g.targets.props.len() {
+        if g.targets.props[k].gone { continue }
+        let (pos, _) = g.phys.pose(g.targets.props[k].body)
+        let off = pos.sub(at)
+        let far = off.length()
+        if far > BLAST { continue }
+        let way = off.scale(1.0 / std.f32.max(far, 0.1))
+        if far < BLAST * 0.75 && g.targets.props[k].kind != .Can { g.shatter(mut w, k, way) }
+        else { g.phys.impulse_at(g.targets.props[k].body, way.add(v3(0.0, 0.7, 0.0)).scale((if g.targets.props[k].kind == .Can { 0.5 } else { 3.0 }) * (1.3 - far / BLAST)), pos.add(v3(0.0, 0.02, 0.0))) }
+    }
+    for k in 0..g.targets.gongs.len() {
+        let far = g.targets.gongs[k].at.distance(at)
+        if far < 13.0 { g.targets.gongs[k].speed -= 9.0 / (1.0 + far) }
+    }
+    for k in 0..g.targets.barrels.len() { if k != i && g.targets.barrels[k].there() && g.targets.barrels[k].middle().distance(at) < BLAST { g.targets.barrels[k].fuse = 0.18 } }
+}
+
+/// Shots in a row that found something. Pellets of one shell count once, and only a bullet can miss.
+priv fn Game.count(mut g: Game, mut w: bxr.World, h: Hit) {
+    if h.met == .Block {
+        if h.shot > g.hit_shot && h.mass >= 0.0025 && !h.glanced && g.streak > 0 { g.streak = 0; g.hit_shot = h.shot }
+        return
+    }
+    if h.shot <= g.hit_shot { return }
+    g.hit_shot = h.shot
+    g.streak += 1
+    g.talk = if h.met == .Paper { .Paper } else { .Streak }
+    if g.streak > g.longest {
+        g.longest = g.streak
+        g.note_in = 3.0
+    }
+    if g.streak % 5 == 0 && g.drill.phase != .Run {
+        g.talk = .Streak
+        g.pops.say(mut w, "${g.streak} in a row", h.at.add(v3(0.0, 0.35, 0.0)), 0xffb43a, 1.25)
+        let up = std.f32.min(g.streak.to_f32() * 0.03, 0.9)
+        g.noise.soon(g.noise.ear.bell, 0.45, 1.0 + up, 0.05)
+        g.noise.soon(g.noise.ear.bell, 0.45, 1.26 + up, 0.15)
+        if g.streak % 10 == 0 { g.cheer(mut w, 1 + g.streak / 10) }
+    }
+}
+
+/// Words above a gun, for something that somebody just did with it.
+pub fn Game.say(mut g: Game, mut w: bxr.World, k: u64, words: str) {
+    g.say_for = 1.8
+    g.say_gun = k
+    g.said = (98, 98)
+    g.put_words(mut w, words)
+    g.words.show(mut w, true)
+    w.set_shown(g.card, true)
+}
+
+pub fn Game.put_words(mut g: Game, mut w: bxr.World, words: str) {
+    g.words.set(mut w, words)
+    w.set_scale(g.card, v3(g.words.block.width + 0.020, 0.0245, 0.002))
+}
+
+/// A gun is back in a hand after it turned over in the air or on a finger.
+pub fn Game.trick(mut g: Game, mut w: bxr.World, k: u64, thrown: bool) {
+    let turns = (g.guns[k].flips / std.f32.TAU + 0.2).to_u32()
+    g.guns[k].flips = 0.0
+    if !thrown && turns < 2 { return }
+    if turns == 0 { g.say(mut w, k, "Caught!"); g.noise.soon(g.noise.ear.bell, 0.3, 1.0, 0.04); return }
+    let best = thrown && !g.flat && turns > g.best_trick
+    g.say(mut w, k, if !thrown { "$turns spins" } else if best { "Caught! $turns ${if turns == 1 { "turn" } else { "turns" }}, your best" } else { "Caught! $turns ${if turns == 1 { "turn" } else { "turns" }}" })
+    for n in 0..std.num.min(turns, 4) { g.noise.soon(g.noise.ear.bell, 0.35, 1.0 + 0.25 * n.to_f32(), 0.04 + 0.09 * n.to_f32()) }
+    if best { g.best_trick = turns; w.save("trick", "$turns") }
 }
 
 // ── For the agent, and for a rebuild ───────────────────────────────────────────────────────────
@@ -655,8 +797,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     if name == "drill" {
         let which = bxr.live.text_arg(args, "which") ?? ""
         if which == "course" { g.begin_course(mut w); return "The course begins: plates, reload, table, paper." }
-        let task: Task = if which == "plates" { .Plates } else if which == "reload" { .Reload } else if which == "table" { .Table } else if which == "paper" { .Paper } else if which == "free" { .Free } else { return "\"which\" is course, plates, reload, table, paper or free." }
-        g.drill.course = false
+        let task: Task = if which == "plates" { .Plates } else if which == "reload" { .Reload } else if which == "table" { .Table } else if which == "paper" { .Paper } else if which == "rush" { .Rush } else if which == "free" { .Free } else { return "\"which\" is course, plates, reload, table, paper, rush or free." }
         g.begin(mut w, task)
         return "${task.name()} it is."
     }
@@ -680,8 +821,9 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
     }
     if name == "helpers" {
         let v = std.json.Value.parse(args) catch { std.json.Bad { .. } => return "That isn't JSON." }
-        if v.get_view("hints") is .Some(h) { g.hints = h.as_bool() ?? g.hints; g.panel.panel.set_on(g.panel.hints, g.hints) }
-        if v.get_view("easy") is .Some(e) { g.easy = e.as_bool() ?? g.easy; g.panel.panel.set_on(g.panel.easy, g.easy) }
+        if v.get_view("hints") is .Some(h) { g.hints = h.as_bool() ?? g.hints }
+        if v.get_view("easy") is .Some(e) { g.easy = e.as_bool() ?? g.easy }
+        g.panel.set_helpers(g.hints, g.easy)
         return "Hints ${if g.hints { "on" } else { "off" }}, easy hands ${if g.easy { "on" } else { "off" }}."
     }
     if name == "tidy" { g.tidy(false); g.targets.lay_table(mut w, mut g.phys); return "Everything is on its way back." }
@@ -692,7 +834,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
             if !held && g.guns[k].shots == 0 { continue }
             out = "${out}${g.guns[k].arm.name}: ${if held { "in the hand" } else { "put down" }}, ${g.guns[k].works.count(g.guns[k].arm)} rounds, ${words_for(g.guns[k].arm, next_step(g.guns[k].arm, g.guns[k].works, false))}. "
         }
-        return "${out}Paper at ${g.targets.far} m with ${g.targets.holes.len()} holes, ${g.targets.score} points. Drill: ${g.drill.task.name()}. Best course ${g.drill.course_best} of 400."
+        return "${out}Paper at ${g.targets.far} m with ${g.targets.holes.len()} holes, ${g.targets.score} points. Drill: ${g.drill.task.name()}. Best rush ${g.drill.best[5].to_u32()} plates. Best course ${g.drill.course_best} of 400, longest streak ${g.longest}."
     }
     if name == "where" { return g.where() }
     if name == "@busy" { return if g.drill.phase == .Run || g.drill.phase == .Wait { "a drill" } else { "" } }
@@ -700,8 +842,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
         g.hints = !args.contains("\"hints\":false")
         g.easy = args.contains("\"easy\":true")
         g.targets.goal = bxr.live.number_arg(args, "far") ?? 15.0
-        g.panel.panel.set_on(g.panel.hints, g.hints)
-        g.panel.panel.set_on(g.panel.easy, g.easy)
+        g.panel.set_helpers(g.hints, g.easy)
         return "loaded"
     }
     ""
