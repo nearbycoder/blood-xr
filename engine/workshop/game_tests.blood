@@ -1,6 +1,23 @@
 namespace bxr.workshop
 
-test "grip, hoist and drive a car to the mill without allocating" {
+/// A driver with two hands, or a cursor.
+struct Driver {
+    w: bxr.World
+    g: Game
+    f: bxr.input.Frame
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+    ticks: u64 = 0
+    /// Most of each at once, and what was allocated in frames after the first few.
+    drawn: u32 = 0
+    triangles: u32 = 0
+    allocated: u64 = 0
+}
+
+fn driver(mode: u32) -> Driver {
     let w=bxr.World.new()
     let spec = std.json.Value.parse(r#"{"detail":0.29,"parts":{"shoe":{"use":"wheel","r":0.375,"w":0.25}}}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
     let job = bxr.model.Job.new(spec, [])
@@ -8,98 +25,372 @@ test "grip, hoist and drive a car to the mill without allocating" {
     let g = setup(mut w, bxr.model.fixed(job.recipe()), [])
     let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS,0.0)
     let f=bxr.input.Frame.decode(blank)
-    f.mode=bxr.abi.MODE_FLAT
+    f.mode=mode
     f.dt=1.0/90.0
     f.view_count=1
+    f.head=bxr.input.Pose { pos:v(0.0,1.6,0.0), rot:I }
     f.views[0]=bxr.input.View { view:math.Mat4.IDENTITY, proj:math.Mat4.perspective_rh_no(1.45,1.33,0.05,200.0) }
-    let out: Vec<u32> = Vec.filled(bxr.abi.OUT_WORDS,0)
-    let inst: Vec<f32> = Vec.filled(bxr.abi.INSTANCE_STRIDE*4096,0.0)
-    let draws: Vec<u32> = Vec.filled(bxr.abi.DRAW_STRIDE*512,0)
-    let events: Vec<u32> = Vec.filled(bxr.abi.EVENT_STRIDE*bxr.MAX_EVENTS,0)
-    let env: Vec<f32> = Vec.filled(bxr.abi.ENV_WORDS,0.0)
-    for i in 0..350u64 {
-        if i==30 { f.desktop.buttons=1 }
-        if i==100 { assert g.phys.held(g.body) && g.wreck[0].glass.broken; f.desktop.cursor.y=0.41 }
-        if i==160 { let (p,_)=g.phys.pose(g.body); assert p.y>0.63; f.desktop.move_z= -1.0 }
+    if mode==bxr.abi.MODE_VR {
+        for i in 0..2u64 {
+            f.hands[i].kind=bxr.abi.HAND_CONTROLLER
+            f.hands[i].tracked=bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+            f.hands[i].grip=bxr.input.Pose { pos:v(SIDES[i]*0.3,1.4,-0.2), rot:I }
+            f.hands[i].aim=f.hands[i].grip
+        }
+    }
+    Driver { w,g,f
+        out:Vec.filled(bxr.abi.OUT_WORDS,0), inst:Vec.filled(bxr.abi.INSTANCE_STRIDE*4096,0.0)
+        draws:Vec.filled(bxr.abi.DRAW_STRIDE*512,0), events:Vec.filled(bxr.abi.EVENT_STRIDE*bxr.MAX_EVENTS,0)
+        env:Vec.filled(bxr.abi.ENV_WORDS,0.0) }
+}
+
+fn Driver.run(mut d: Driver,n: u64) {
+    for _ in 0..n {
         let before=std.perf.heap_allocs()
-        w.begin()
-        update(mut g,mut w,f)
-        w.finish(f,mut out,mut inst,mut draws,mut events,mut env)
-        assert out[bxr.abi.OUT_TRIANGLES]<200000
-        assert out[bxr.abi.OUT_DRAWS]<120
-        if i>5 { assert before==std.perf.heap_allocs() }
+        d.w.begin()
+        update(mut d.g,mut d.w,d.f)
+        d.w.finish(d.f,mut d.out,mut d.inst,mut d.draws,mut d.events,mut d.env)
+        if d.ticks>5 { d.allocated+=std.perf.heap_allocs()-before }
+        d.ticks+=1
+        if d.out[bxr.abi.OUT_DRAWS]>d.drawn { d.drawn=d.out[bxr.abi.OUT_DRAWS] }
+        if d.out[bxr.abi.OUT_TRIANGLES]>d.triangles { d.triangles=d.out[bxr.abi.OUT_TRIANGLES] }
     }
-    let (end,_)=g.phys.pose(g.body)
-    assert end.z < -8.0 && g.feed>0.0
-    // Each grip counted as a blow; nothing the mill does counts until it has eaten the car.
-    assert g.tally.blows==2 && g.tally.torn<=2 && g.tally.crushed==0
-    f.desktop.buttons=0
-    f.desktop.move_z=0.0
+}
+
+/// A hand held so that its claw closes on a place, and whether it is closed.
+fn Driver.hand(mut d: Driver,i: u64,to: math.Vec3,close: bool) {
+    let wrist=to.sub(v(-SIDES[i]*0.32,0.0,-0.68).scale(CLAW))
+    let far= -wrist.z
+    let ahead=if far>0.36*13.2 { (far+0.36*7.0)/20.2 } else { far/13.2 }
+    d.f.hands[i].grip.pos=d.f.head.pos.add(v(wrist.x/6.7,(wrist.y-1.9)/4.6,-ahead))
+    d.f.hands[i].aim=d.f.hands[i].grip
+    d.f.hands[i].buttons=if close { bxr.abi.BTN_TRIGGER } else { 0 }
+    d.f.hands[i].trigger=if close { 1.0 } else { 0.0 }
+}
+
+/// Where a part of the car is, and which way is out from it.
+fn Driver.part(d: Driver,k: u64) -> (math.Vec3,math.Vec3) {
+    let (at,rot)=d.g.stand()
+    let (p,_)=d.g.wreck[0].pieces[k].pose(at.sub(rot.mul_vec3(center())),rot,d.g.wreck[0].make.size,0.0)
+    (p,rot.mul_vec3(d.g.wreck[0].pieces[k].out))
+}
+
+/// Points at a place on the page.
+fn Driver.point(mut d: Driver,at: math.Vec3) {
+    let p=at.sub(d.f.head.pos)
+    let lens=d.f.views[0].proj
+    d.f.desktop.cursor.x=p.x/ -p.z*lens.x_axis.x
+    d.f.desktop.cursor.y=p.y/ -p.z*lens.y_axis.y
+}
+
+/// Takes the car by both flanks, over the roof's edges, and puts it into the rollers.
+fn Driver.feed(mut d: Driver) {
+    let (p,rot)=d.g.stand()
+    let by=[rot.mul_vec3(v(-0.62,0.55,-0.25)),rot.mul_vec3(v(0.62,0.55,-0.25))]
+    // Down from above and no faster than a hand would, or it is a blow.
+    for k in 0..80u64 {
+        let up=std.f32.clamp(1.7-k.to_f32()*0.03,0.0,1.1)
+        for i in 0..2u64 { d.hand(i,p.add(by[i]).add(v(0.0,up,0.0)),false) }
+        d.run(1)
+    }
+    d.run(15)
+    for i in 0..2u64 { d.hand(i,p.add(by[i]),true) }
+    d.run(35)
+    for k in 0..90u64 {
+        let t=k.to_f32()/90.0
+        for i in 0..2u64 { d.hand(i,p.add(by[i]).add(v(0.0,0.9*std.f32.min(t*2.0,1.0),-5.0*t)),true) }
+        d.run(1)
+        if d.g.milling() { break }
+    }
+}
+
+test "two claws take a wreck to the mill, and the next one comes down" {
+    let d=driver(bxr.abi.MODE_VR)
+    d.run(10)
+    d.feed()
+    assert d.g.milling()
+    // The two grips counted as blows, which is what starts a shift.
+    assert d.g.tally.blows==2 && d.g.tally.crushed==0
+    let was: f32=0.0
+    let ticks: u64=0
+    while d.g.milling() && ticks<900 {
+        d.run(1)
+        ticks+=1
+        assert !d.g.milling() || d.g.eaten()>=was
+        was=std.f32.max(was,d.g.eaten())
+    }
+    // Long enough to watch, and not so long that anybody waits for it.
+    assert ticks>270 && ticks<480
+    assert d.g.tally.crushed==1 && d.g.tally.torn==0 && d.g.tally.fed==0
+    for i in 0..2u64 { d.hand(i,v(SIDES[i]*2.6,1.9,-3.4),false) }
     let landed=false
-    for _ in 0..330u64 {
-        w.begin()
-        update(mut g,mut w,f)
-        w.finish(f,mut out,mut inst,mut draws,mut events,mut env)
-        if g.tally.crushed==0 { assert g.wreck[0].off(BONNET) && g.wreck[0].off(0) && g.wreck[0].off(1) }
-        if g.tally.crushed==1 && !g.falling { landed=true }
-    }
-    assert g.tally.crushed==1 && landed
-    let (fresh,_)=g.phys.pose(g.body)
-    assert fresh.distance(start().add(center()))<0.3
-    g.reload(mut w)
-    assert !g.wreck[0].off(0)
-    assert !g.wreck[0].off(BONNET)
-    assert !g.wreck[0].glass.broken && !g.phys.held(g.body)
+    for _ in 0..500u64 { d.run(1); if d.g.standing() && !d.g.falling { landed=true; break } }
+    assert landed
+    d.run(120)
+    assert d.g.car_at().distance(start().add(center()))<0.4
+    for k in 0..7u64 { assert d.g.has(k) == (k!=GAS) }
+    for whole in d.g.wreck[0].whole { assert whole }
+    assert d.allocated==0
+    assert d.drawn<100 && d.triangles<200000
+}
 
-    f.mode = bxr.abi.MODE_VR
-    f.head = bxr.input.Pose { pos: v(0.0, 1.6, 0.0), rot: I }
+test "a claw on a door pulls it off, and either hand can" {
     for i in 0..2u64 {
-        let side = SIDES[i]
-        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
-        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
-        f.hands[i].grip = bxr.input.Pose { pos: v(side*0.196, 1.22, -0.345-side*0.043), rot: I }
-        f.hands[i].aim = f.hands[i].grip
+        let d=driver(bxr.abi.MODE_VR)
+        d.run(10)
+        let (p,out)=d.part(i)
+        d.hand(i,p.add(out.scale(0.12)),false)
+        d.run(60)
+        d.hand(i,p.add(out.scale(0.12)),true)
+        d.run(30)
+        assert d.g.arms[i].holds_fixed() && d.g.tally.torn==0
+        // Holding on isn't pulling.
+        d.run(90)
+        assert d.g.tally.torn==0
+        d.hand(i,p.add(out),true)
+        let ticks: u64=0
+        while d.g.tally.torn==0 && ticks<200 { d.run(1); ticks+=1 }
+        assert ticks>12 && ticks<110
+        assert d.g.tally.torn==1 && d.g.tally.torn_of[DOOR]==1 && d.g.carries()
+        // It comes along in the claw, and drops when that opens.
+        d.hand(i,v(SIDES[i]*1.4,2.3,-4.6),true)
+        d.run(60)
+        let held=d.g.piece_at(DOOR) ?? { assert false; return }
+        d.hand(i,v(SIDES[i]*1.4,2.3,-4.6),false)
+        d.run(3)
+        assert !d.g.carries()
+        assert d.allocated==0
     }
-    for tick in 0..190u64 {
-        let grip = tick >= 30 && tick < 165
-        for i in 0..2u64 {
-            f.hands[i].buttons = if grip { bxr.abi.BTN_TRIGGER } else { 0 }
-            f.hands[i].trigger = if grip { 1.0 } else { 0.0 }
-            if tick == 100 { f.hands[i].grip.pos.y = 1.48 }
-        }
-        w.begin()
-        update(mut g, mut w, f)
-        w.finish(f, mut out, mut inst, mut draws, mut events, mut env)
-        if tick == 95 { assert g.arms[0].latched && g.arms[1].latched }
-        if tick == 160 {
-            let (p, _) = g.phys.pose(g.body)
-            assert p.y > 0.63
-        }
-    }
-    assert !g.phys.held(g.body)
+}
 
-    // A closed fist that comes fast dents the car, stops at the metal and doesn't grip.
-    g.reload(mut w)
-    let deepest: f32 = 0.0
-    for tick in 0..150u64 {
-        let thrust = tick >= 70 && (tick / 20) % 2 == 1
-        for i in 0..2u64 {
-            f.hands[i].buttons = if tick < 50 { 0 } else { bxr.abi.BTN_TRIGGER }
-            f.hands[i].trigger = if tick < 50 { 0.0 } else { 1.0 }
-            f.hands[i].grip.pos = v(SIDES[i]*0.12, 1.18, if thrust { -0.42 } else { -0.15 })
-        }
-        w.begin()
-        update(mut g, mut w, f)
-        w.finish(f, mut out, mut inst, mut draws, mut events, mut env)
-        if tick < 70 { continue }
-        let (p, q) = g.phys.pose(g.body)
-        for a in g.arms {
-            assert !a.latched
-            if way_out(q.conjugate().mul_vec3(a.point.sub(p)), 0.0) is .Some((_, far)) { deepest = std.f32.max(deepest, far) }
+/// Leads one hand to a part from outside, closes it and pulls until the part comes.
+fn Driver.rip(mut d: Driver,i: u64,k: u64) -> u64 {
+    let (p,out)=d.part(k)
+    for t in 0..60u64 { d.hand(i,p.add(out.scale(std.f32.max(1.0-t.to_f32()*0.025,0.05))),false); d.run(1) }
+    d.run(20)
+    d.hand(i,p.add(out.scale(0.05)),true)
+    d.run(25)
+    let had=d.g.tally.torn
+    d.hand(i,p.add(out.scale(1.3)),true)
+    let ticks: u64=0
+    while d.g.tally.torn==had && ticks<400 { d.run(1); ticks+=1 }
+    ticks
+}
+
+test "every part comes off by hand, and the engine only once the bonnet has" {
+    let d=driver(bxr.abi.MODE_VR)
+    d.g.next=Make { gas:true }
+    d.g.reload(mut d.w)
+    d.run(10)
+    let soonest: u64=999
+    for k in 0..PIECES {
+        // Only from where a claw gets to it.
+        if k==5 || k==7 || k==8 { continue }
+        if k==MOTOR { assert !d.g.wreck[0].pieces[LID].lit && d.g.wreck[0].reachable(MOTOR) } else if k==0 { assert !d.g.wreck[0].reachable(MOTOR) }
+        let i: u64=k%2
+        let ticks=d.rip(i,k)
+        assert ticks<400 && d.g.wreck[0].pieces[k].at==.Held && d.g.arms[i].holds(k)
+        // The light sheets give sooner than the engine.
+        if k==MOTOR { assert ticks>soonest } else if ticks<soonest { soonest=ticks }
+        // Laid aside.
+        d.hand(i,v(SIDES[i]*3.0,1.8,-3.4),true)
+        d.run(50)
+        d.hand(i,v(SIDES[i]*3.0,1.8,-3.4),false)
+        d.run(40)
+        assert !d.g.carries()
+    }
+    assert d.g.tally.torn==9 && d.g.tally.blasts==0
+    assert d.g.tally.torn_of[WHEEL]==2 && d.g.tally.torn_of[ENGINE]==1 && d.g.tally.torn_of[GAS]==1
+    assert d.allocated==0
+    assert d.drawn<105 && d.triangles<200000
+}
+
+/// Somebody at the page: moves there, presses for a while and lets go.
+fn Driver.click(mut d: Driver,at: math.Vec3,ticks: u64) {
+    d.point(at)
+    d.run(4)
+    d.f.desktop.buttons=1
+    d.run(ticks)
+    d.f.desktop.buttons=0
+    d.run(12)
+}
+
+test "on a page a click is a blow, a part is dragged off, and the car is dragged in" {
+    let d=driver(bxr.abi.MODE_FLAT)
+    d.run(10)
+    let p=d.g.car_at()
+    d.click(p.add(v(0.0,0.5,0.0)),6)
+    assert d.g.tally.blows==1 && d.g.tally.torn==0
+    // Holding a wheel and pulling away from the car.
+    let (wheel,_)=d.part(FLAPS+1)
+    d.point(wheel)
+    d.run(4)
+    d.f.desktop.buttons=1
+    d.run(24)
+    d.point(wheel.add(v(0.9,0.5,0.5)))
+    d.run(150)
+    assert d.g.tally.torn==1 && d.g.carries()
+    // Pointing at the rollers and letting go throws it in.
+    d.point(v(0.0,NIP+0.2,ROLL+0.6))
+    d.run(90)
+    d.f.desktop.buttons=0
+    d.run(90)
+    assert d.g.tally.fed==1 && d.g.tally.fed_of[WHEEL]==1
+    // The body, up the page.
+    let roof=d.g.car_at().add(v(0.0,0.45,0.0))
+    d.point(roof)
+    d.run(4)
+    d.f.desktop.buttons=1
+    d.run(40)
+    d.point(v(0.0,NIP+0.2,ROLL+0.6))
+    let ticks: u64=0
+    while !d.g.milling() && ticks<400 { d.run(1); ticks+=1 }
+    assert ticks<220
+    d.f.desktop.buttons=0
+    // Clicks at what hangs out hurry it.
+    let was=d.g.eaten()
+    d.run(20)
+    d.click(v(0.0,NIP,ROLL+2.0),6)
+    assert d.g.eaten()>was
+    d.run(500)
+    assert d.g.tally.crushed==1
+    assert d.allocated==0
+}
+
+test "a finger is as good as a mouse" {
+    let d=driver(bxr.abi.MODE_FLAT)
+    d.run(10)
+    d.point(d.g.car_at().add(v(0.0,0.5,0.0)))
+    d.run(2)
+    // A tap is a single frame of the page's hand.
+    d.f.hands[1].buttons=bxr.abi.BTN_TRIGGER
+    d.run(1)
+    d.f.hands[1].buttons=0
+    d.run(12)
+    assert d.g.tally.blows==1 && d.g.tally.torn==0
+}
+
+test "gas that is struck beside the car takes everything off it" {
+    let d=driver(bxr.abi.MODE_FLAT)
+    d.g.next=Make { gas:true }
+    d.g.reload(mut d.w)
+    d.run(10)
+    let (gas,_)=d.part(BOTTLE)
+    d.click(gas,6)
+    // It hisses first, so there is time to see what is coming.
+    assert d.g.wreck[0].fuse>0.4 && d.g.tally.blasts==0
+    d.run(120)
+    assert d.g.tally.blasts==1 && d.g.tally.mishaps==0 && d.g.stalled()==0.0
+    assert d.g.tally.torn_of[DOOR]==2 && d.g.tally.torn_of[WHEEL]==4 && d.g.tally.torn_of[BONNET]==1
+    assert !d.g.has(GAS) && d.g.has(ENGINE) && d.g.tally.panes>=4
+    d.run(300)
+    // Nothing leaves the bay.
+    for p in d.g.wreck[0].pieces {
+        if p.at!=.Loose { continue }
+        let (at,_)=d.g.phys.pose(p.body)
+        assert at.x.abs()<5.6 && at.z<-0.8 && at.z>ROLL-0.6 && at.y>FLOOR-0.1
+    }
+    assert d.allocated==0
+}
+
+test "gas left on the car stops the mill for a while" {
+    let d=driver(bxr.abi.MODE_FLAT)
+    d.g.next=Make { gas:true }
+    d.g.reload(mut d.w)
+    d.run(10)
+    d.g.take_car(mut d.w,v(0.0,0.6,-5.4),turn())
+    let ticks: u64=0
+    while d.g.tally.blasts==0 && ticks<900 { d.run(1); ticks+=1 }
+    assert d.g.tally.mishaps==1 && d.g.stalled()>4.0 && d.g.milling()
+    let had=d.g.eaten()
+    d.run(200)
+    assert d.g.eaten()<had+0.08
+    d.run(900)
+    assert d.g.tally.crushed==1
+}
+
+test "an engine jams the mill until it is beaten free, or for a long time" {
+    for helped in [true,false] {
+        for out in [true,false] {
+            let d=driver(bxr.abi.MODE_FLAT)
+            d.g.next=Make { jams:true }
+            d.g.reload(mut d.w)
+            d.run(10)
+            if out { d.g.wreck[0].pieces[MOTOR].at=.Gone }
+            d.g.take_car(mut d.w,v(0.0,0.6,-5.4),turn())
+            let stuck: u64=0
+            let ticks: u64=0
+            while d.g.tally.crushed==0 && ticks<2000 {
+                if d.g.jammed()>0 { stuck+=1; if helped && stuck>40 { d.click(v(0.0,NIP,ROLL+2.3),5) } }
+                d.run(1)
+                ticks+=1
+            }
+            assert d.g.tally.crushed==1
+            if out { assert stuck==0 && d.g.tally.jams==0; continue }
+            assert d.g.tally.jams==1
+            assert d.g.tally.freed==(if helped { 1 } else { 0 })
+            if helped { assert stuck<80 } else { assert stuck>560 }
         }
     }
-    assert g.wreck[0].hits >= 2 && deepest < 0.2
-    assert g.tally.blows >= 4
+}
+
+test "every size of car is eaten whole and leaves nothing behind" {
+    for (size,tough) in [(v(0.8,0.86,0.72),0.8f32),(v(1.12,1.1,1.16),1.6)] {
+        let d=driver(bxr.abi.MODE_VR)
+        d.g.next=Make { size,tough }
+        d.g.reload(mut d.w)
+        d.run(10)
+        d.rip(0,0)
+        d.hand(0,v(-3.0,1.8,-3.4),true)
+        d.run(50)
+        d.feed()
+        assert d.g.milling()
+        for i in 0..2u64 { d.hand(i,v(SIDES[i]*2.6,1.9,-3.4),false) }
+        while d.g.tally.crushed==0 && d.ticks<2500 { d.run(1) }
+        assert d.g.tally.crushed==1
+        d.run(400)
+        assert d.g.standing() && d.g.wreck[0].pieces[0].at==.On
+        assert d.g.tally.fed+d.g.tally.swept>=1
+        assert d.allocated==0
+    }
+}
+
+test "a car can be given to the rollers without anybody carrying it, one at a time" {
+    let d=driver(bxr.abi.MODE_FLAT)
+    d.run(20)
+    assert d.g.standing() && d.g.feed(mut d.w) && d.g.milling()
+    // It is on its way in, so there is none to give.
+    assert !d.g.feed(mut d.w)
+    d.run(480)
+    assert d.g.tally.crushed==1 && !d.g.milling()
+}
+
+test "fists that come fast dent the car, stop at the metal and don't grip" {
+    for i in 0..2u64 {
+        let d=driver(bxr.abi.MODE_VR)
+        d.run(20)
+        let deepest: f32=0.0
+        let (p,_)=d.g.stand()
+        for tick in 0..160u64 {
+            let thrust=(tick/20)%2==1
+            d.hand(i,p.add(v(0.0,0.1,if thrust { 0.6 } else { 3.0 })),true)
+            d.run(1)
+            let (p,q)=d.g.phys.pose(d.g.body)
+            assert d.g.arms[i].grip==.Nothing
+            if way_out(q.conjugate().mul_vec3(d.g.arms[i].point.sub(p)),0.0) is .Some((_,far)) { deepest=std.f32.max(deepest,far) }
+        }
+        assert d.g.tally.blows>=3 && deepest<0.2
+        assert d.allocated==0
+    }
+}
+
+test "the arms are heard while they work and quiet at rest" {
+    let d=driver(bxr.abi.MODE_VR)
+    for i in 0..2u64 { d.hand(i,v(SIDES[i]*2.0,1.6,-3.6),false) }
+    d.run(200)
+    assert d.g.effort(0)<0.05 && d.g.effort(1)<0.05
+    for t in 0..60u64 { d.hand(1,v(2.0-t.to_f32()*0.02,1.6,-3.6-t.to_f32()*0.03),false); d.run(1) }
+    assert d.g.effort(1)>0.06 && d.g.effort(0)<0.05
 }
 
 test "a glove sits on a controller the way a hand does" {

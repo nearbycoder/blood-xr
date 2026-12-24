@@ -1,0 +1,473 @@
+/// One frame at the machine: where the claws go, what they hit, hold and pull at, and what gives.
+namespace bxr.workshop
+
+fn Arm.holds(a: Arm,i: u64) -> bool { match a.grip { .Fixed(k) => k==i, .Prize(k) => k==i, _ => false } }
+fn Arm.holds_fixed(a: Arm) -> bool { a.grip is .Fixed(_) }
+/// It has hold of the car itself, or of a part that is still on it.
+fn Arm.on_car(a: Arm) -> bool { a.grip==.Body || a.holds_fixed() }
+
+/// From a hand to a claw. The first third of a metre reaches the car. The rest goes further for each
+/// centimetre, so that nobody has to stretch to feed the rollers.
+fn reach_of(p: math.Vec3) -> math.Vec3 {
+    let ahead= -p.z
+    let far=ahead*13.2+std.f32.max(ahead-0.36,0.0)*7.0
+    v(std.f32.clamp(p.x*6.7,-3.6,3.6),std.f32.clamp(1.9+p.y*4.6,-0.55,4.0),std.f32.clamp(-far,ROLL+0.7,-1.92))
+}
+
+pub fn update(mut g: Game,mut w: bxr.World,f: bxr.input.Frame) {
+    if g.active.arms { w.walks() }
+    g.tracker.update(f)
+    w.env.lamp.color=w.env.lamp.color.scale(std.f32.exp(-f.dt*(if g.mill.stage==.Chewing { 6.0 } else { 15.0 })))
+    let actors=bxr.interact.actors(g.tracker,f)
+    let page=f.mode==bxr.abi.MODE_FLAT
+    let has_car=g.active.car && g.wreck.len()>0
+    let r=page && (f.desktop.keys&bxr.abi.KEY_R)!=0
+    if has_car && (g.reset || (r && !g.was_reset)) { g.reload(mut w) }
+    g.was_reset=r
+    if has_car && (g.mill.stage==.Sweeping || g.mill.stage==.Leaving) {
+        g.mill.wait-=f.dt
+        if g.mill.stage==.Leaving {
+            let (_,q)=g.phys.pose(g.body)
+            let up=1.1-g.mill.wait
+            g.phys.hold(g.body,start().add(center()).add(v(0.0,5.2*up*up,0.0)),q,0.9)
+        }
+        if g.mill.wait<=0.0 {
+            g.reload(mut w)
+            // The next one is let go from the hoist, so that nobody misses it.
+            g.phys.teleport(g.body,start().add(center()).add(v(0.0,2.3,0.0)),turn())
+            g.falling=true
+            say(mut w,g.voice.fall,start().add(v(0.0,2.6,0.0)),0.8,0.5)
+        }
+    }
+    g.turn_rollers(mut w,f.dt)
+    let (at,rot)=g.stand()
+    let origin=at.sub(rot.mul_vec3(center()))
+    let to=[(O,false),(O,false)]
+    if page && g.active.arms && g.arms.len()==2 { to=g.steer(mut w,f) }
+    let pushed=false
+    let lit: [u64; 2]=[PIECES,PIECES]
+    for i in 0..g.arms.len() {
+        if !g.active.arms { break }
+        let side=SIDES[i]
+        let hand=actors[i]
+        let high=height(side)
+        let target=rest(side)
+        let q=facing(side)
+        let close=hand.active && (hand.grab.held || hand.select.held)
+        let glove=v(side*0.249,1.151+high*0.025,-0.473)
+        let angle=ry(side*0.53).mul(rx(0.66+high*0.39)).mul(rz(-side*0.48))
+        if page {
+            let (spot,shut)=to[i]
+            close=shut
+            // The claw's fingers go there, not its wrist.
+            q=ry(side*0.84).mul(rx(-0.42))
+            target=spot.sub(q.mul_vec3(v(-side*0.32,0.0,-0.68).scale(CLAW)))
+            if spot.distance(rest(side))<0.01 { target=spot; q=facing(side) }
+            let lean=spot.sub(rest(side))
+            glove=glove.add(v(lean.x*0.025,lean.y*0.03,std.f32.clamp(lean.z*0.02,-0.12,0.05)))
+            angle=angle.mul(rx(-0.3))
+        } else if hand.active {
+            let p=hand.grip.pos.sub(f.head.pos)
+            angle=if f.has_joints(i) { f.joint(i,bxr.input.JOINT_WRIST).rot } else { hand.grip.rot.mul(worn(side)) }
+            // The handle lies in the palm, not in the middle of the hand.
+            glove=hand.grip.pos.add(angle.mul_vec3(v(0.0,0.022,0.01)))
+            target=reach_of(p)
+            q=hand.aim.rot
+        }
+        let both=g.arms[1-i].on_car()
+        let load: f32=match g.arms[i].grip {
+            .Nothing => 0.0
+            .Fixed(_) => if both { 0.75 } else { 0.55 }
+            .Body => if both { 0.75 } else { 1.0 }
+            .Prize(k) => if k==MOTOR { 0.8 } else { 0.25 }
+        }
+        g.arms[i].want=target
+        g.arms[i].glove.place(mut w,glove,angle)
+        g.arms[i].draw(mut w,side,target,q,close,load,f.dt)
+        let knuckles = v(0.0,0.0,-0.059*GLOVE)
+        let curl = angle.mul(rx(-0.94*g.arms[i].machine.grip.value))
+        let pivot = glove.add(angle.mul_vec3(knuckles)).sub(curl.mul_vec3(knuckles))
+        g.arms[i].digits.place(mut w,pivot,curl)
+        g.arms[i].work(mut w,g.voice,i,close,f.dt)
+        if !has_car { continue }
+        let point=g.arms[i].point
+        if !close {
+            if g.arms[i].grip is .Prize(k) { g.throw(i,k) }
+            g.arms[i].grip=.Nothing
+            g.arms[i].fist=false
+        }
+        if page { continue }
+        let size=g.wreck[0].make.size
+        let local=rot.conjugate().mul_vec3(point.sub(at))
+        // Everything about the car's outline is said for the first make.
+        let even=local.div(size)
+        let there=g.mill.stage==.Waiting || g.mill.stage==.Chewing
+        if there && g.arms[i].grip==.Nothing {
+            // The hand has to come back as well. One that stays in the car leans on it, and that isn't a blow.
+            let meant=rot.conjugate().mul_vec3(point.add(target.sub(g.arms[i].machine.wrist.value)).sub(at)).div(size)
+            if way_out(even,0.26).is_none() && way_out(meant,0.12).is_none() { g.arms[i].ready=true }
+            if way_out(even,0.10) is .Some((out,far)) {
+                let n=rot.mul_vec3(out)
+                let speed= -g.arms[i].machine.wrist.velocity.sub(g.phys.velocity(g.body)).dot(n)
+                // One that glances off is still a fist.
+                if g.arms[i].ready && close && g.arms[i].machine.wrist.velocity.length()>BLOW { g.arms[i].fist=true }
+                if g.arms[i].ready && speed>BLOW {
+                    let force=std.f32.clamp(speed*0.035,0.12,0.36)
+                    if g.mill.stage==.Chewing { g.shove(mut w,point) } else {
+                        g.blow(mut w,origin,rot,point,local.add(center()),out.neg(),force)
+                        g.phys.impulse_at(g.body,n.scale(-57.0*std.f32.min(speed,10.0)),point)
+                    }
+                    buzz(mut w,i.to_u32(),std.f32.min(0.35+force*1.8,1.0),90.0)
+                }
+                g.arms[i].ready=false
+                let arm=g.arms[i].machine.wrist
+                g.arms[i].machine.wrist.value=arm.value.add(n.scale(far))
+                g.arms[i].machine.wrist.velocity=arm.velocity.sub(n.scale(std.f32.min(arm.velocity.dot(n),0.0)))
+                if g.mill.stage==.Chewing && target.z<point.z-0.15 { pushed=true }
+            }
+        }
+        if g.arms[i].grip!=.Nothing { continue }
+        // The grip reaches further than the metal, so one on its way to a blow has to wait.
+        let swinging=g.arms[i].machine.wrist.velocity.length()>BLOW
+        let on=g.within(point,local,even)
+        if on is .Fixed(k) { lit[i]=k }
+        if on is .Prize(k) { lit[i]=k }
+        if close && on!=.Nothing && g.arms[i].machine.grip.value>0.39 && !g.arms[i].fist {
+            if swinging { g.arms[i].fist=true } else { g.grasp(mut w,i,on,point) }
+        }
+    }
+    if !has_car { return }
+    if page { match g.mouse.on { .Fixed(k) => { lit[0]=k }, .Prize(k) => { lit[0]=k }, _ => {} } }
+    for k in 0..PIECES {
+        let on=(k==lit[0] || k==lit[1]) && (g.wreck[0].pieces[k].at==.Loose || g.wreck[0].pieces[k].at==.On)
+        if on!=g.wreck[0].pieces[k].lit { g.wreck[0].pieces[k].lit=on; g.wreck[0].tint(mut w,k,on) }
+    }
+    if g.mill.stage==.Chewing { g.chew(mut w,pushed,f.dt) }
+    else if g.mill.stage==.Waiting { g.haul(mut w,at,rot,page,f.dt) }
+    g.carry()
+    g.swallow_pieces(mut w,f.dt)
+    if g.wreck[0].fuse>=0.0 { g.sizzle(mut w,f.dt) }
+    let drop=g.phys.velocity(g.body).y
+    g.phys.step(f.dt)
+    if g.mill.stage==.Waiting && drop< -2.6 && g.phys.velocity(g.body).y>drop*0.5 {
+        let hard=std.f32.min(drop/-6.0,1.0)
+        say(mut w,g.voice.land,g.car_at(),0.6+0.4*hard,1.0)
+        g.wreck[0].sparks.burst(v(at.x,FLOOR+0.1,at.z),math.Vec3.Y,26,bxr.anim.Burst { spread:0.9,radius:0.9,speed:4.0,life:0.5,size:0.9 })
+        for i in 0..2u32 { buzz(mut w,i,0.4+0.5*hard,90.0) }
+        g.falling=false
+    }
+    g.listen(mut w,f.dt)
+    g.show(mut w,f.dt)
+}
+
+/// What a claw at a place would close on.
+fn Game.within(g: Game,point: math.Vec3,local: math.Vec3,even: math.Vec3) -> Grip {
+    if g.wreck[0].loose_at(g.phys,point,REACH+0.08) is .Some(k) { return .Prize(k) }
+    if g.mill.stage!=.Waiting { return .Nothing }
+    if g.wreck[0].piece_at(local.add(center()),REACH) is .Some(k) { return .Fixed(k) }
+    if way_out(even,0.235).is_some() { .Body } else { .Nothing }
+}
+
+/// A claw closes on something.
+fn Game.grasp(mut g: Game,mut w: bxr.World,i: u64,on: Grip,point: math.Vec3) {
+    let (at,rot)=g.stand()
+    g.arms[i].grip=on
+    let hand=g.arms[i].machine.turn.value
+    match on {
+        .Prize(k) => {
+            g.wreck[0].pieces[k].at=.Held
+            g.wreck[0].pieces[k].milled=false
+            for j in 0..g.arms.len() { if j!=i && g.arms[j].holds(k) { g.arms[j].grip=.Nothing; g.arms[j].fist=true } }
+            let (p,q)=g.phys.pose(g.wreck[0].pieces[k].body)
+            g.arms[i].turned=hand.conjugate().mul(q)
+            let from=hand.conjugate().mul_vec3(p.sub(g.arms[i].point))
+            // What was taken by its rim still hangs in the claw.
+            g.arms[i].anchor=from.scale(std.f32.min(1.0,0.75/std.f32.max(from.length(),0.01)))
+        }
+        .Nothing => {}
+        _ => {
+            g.arms[i].anchor=rot.conjugate().mul_vec3(point.sub(at))
+            let local=g.arms[i].anchor.add(center())
+            g.blow(mut w,at.sub(rot.mul_vec3(center())),rot,point,local,inward(local),0.16)
+            // That may have been the last it took.
+            if on is .Fixed(k) { if g.wreck[0].pieces[k].at==.Loose { g.grasp(mut w,i,.Prize(k),point); return } }
+        }
+    }
+    say(mut w,g.voice.grab,point,0.8,0.9)
+    buzz(mut w,i.to_u32(),0.67,65.0)
+}
+
+/// Hydraulics that are heard, and felt while they hold something.
+fn Arm.work(mut a: Arm,mut w: bxr.World,voice: Voices,i: u64,close: bool,dt: f32) {
+    let speed=a.machine.wrist.velocity.length()
+    let lag=a.want.distance(a.machine.wrist.value)
+    let holding=a.grip!=.Nothing
+    let to=std.f32.clamp(speed*0.045+(if holding { 0.16+lag*0.42 } else { 0.0 }),0.0,1.0)
+    a.effort+=(to-a.effort)*std.f32.min(dt*9.0,1.0)
+    a.hum-=dt
+    if a.hum<=0.0 && a.effort>0.07 && voice.hum!=0 {
+        a.hum=0.19
+        say(mut w,voice.hum,a.machine.base.add(v(0.0,0.0,-0.6)),std.f32.min(0.10+a.effort*0.75,0.85),0.72+std.f32.min(speed*0.035,0.45)+a.effort*0.25)
+    }
+    a.buzz-=dt
+    if a.buzz<=0.0 && holding && close {
+        a.buzz=0.055
+        buzz(mut w,i.to_u32(),std.f32.min(0.06+a.effort*0.42,0.5),40.0)
+    }
+}
+
+/// Claws on the car lift it, turn it and pull at it. Claws that move together carry it, claws that part tear it.
+fn Game.haul(mut g: Game,mut w: bxr.World,at: math.Vec3,rot: math.Quat,page: bool,dt: f32) {
+    let n: u64=0
+    let gap=[O,O]
+    let pull=[O,O]
+    for i in 0..g.arms.len() {
+        if !g.arms[i].on_car() { continue }
+        n+=1
+        let hold=at.add(rot.mul_vec3(g.arms[i].anchor))
+        gap[i]=g.arms[i].point.sub(hold)
+        pull[i]=gap[i].add(g.arms[i].want.sub(g.arms[i].machine.wrist.value))
+    }
+    for k in 0..PIECES {
+        if g.wreck[0].pieces[k].at!=.On { continue }
+        let first=g.arms.len()>0 && g.arms[0].holds(k)
+        let second=g.arms.len()>1 && g.arms[1].holds(k)
+        if !first && !second {
+            g.wreck[0].pieces[k].pull*=std.f32.exp(-dt*12.0)
+            g.wreck[0].pieces[k].work=std.f32.max(g.wreck[0].pieces[k].work-dt,0.0)
+            continue
+        }
+        let i: u64=if first { 0 } else { 1 }
+        let out=rot.mul_vec3(g.wreck[0].pieces[k].out)
+        // The other claw holds the car still, so it counts for as much as this one.
+        let by=if first && second { pull[0].add(pull[1]).scale(0.5) } else if n==2 { pull[i].sub(pull[1-i]) } else { pull[i] }
+        let much=if page { by.length()*1.25 } else { std.f32.max(by.dot(out),0.0) }
+        let before=g.wreck[0].pieces[k].work
+        let torn=g.wreck[0].pieces[k].strain(much,g.wreck[0].make.tough,dt)
+        let work=g.wreck[0].pieces[k].work
+        g.arms[i].groan-=dt
+        if work>before && g.arms[i].groan<=0.0 {
+            g.arms[i].groan=0.21
+            say(mut w,g.voice.groan,g.arms[i].point,0.45+0.5*work,0.7+0.6*work)
+        }
+        if work>0.05 {
+            for h in 0..2u64 { if g.arms[h].holds(k) && g.arms[h].buzz>0.05 { buzz(mut w,h.to_u32(),std.f32.min(0.25+0.75*work,1.0),45.0) } }
+        }
+        if torn { g.tear(mut w,k,at,rot,if first && second { 2 } else { i }) ; return }
+        // Up to a point it gives with the claw. The rest of the pull is the machine's.
+        if n==1 {
+            let more=gap[i].dot(out)
+            if more>0.0 { gap[i]=gap[i].sub(out.scale(more)) }
+        }
+    }
+    let rolls=ROLL+0.95
+    let (long,_)=g.wreck[0].span(rot)
+    if g.active.mill && g.mill.stall<=0.0 && at.z-long<rolls+0.25 && at.x.abs()<2.6 && at.y>0.22 && at.y<2.9 { g.take_car(mut w,at,rot); return }
+    if n>0 {
+        let sum=gap[0].add(gap[1]).scale(1.0/n.to_f32())
+        let ahead=rot.mul_vec3(math.Vec3.Z)
+        let yaw=std.f32.atan2(ahead.x,ahead.z)
+        let level=ry(yaw)
+        let strength: f32=0.55
+        if n==2 {
+            // Two claws turn it as they turn about each other.
+            let mine=g.arms[1].anchor.sub(g.arms[0].anchor)
+            let theirs=g.arms[1].point.sub(g.arms[0].point)
+            let a=rot.mul_vec3(mine)
+            if a.x*a.x+a.z*a.z>0.35 {
+                let twist=std.f32.atan2(a.z*theirs.x-a.x*theirs.z,a.x*theirs.x+a.z*theirs.z)
+                level=ry(yaw+std.f32.clamp(twist,-0.5,0.5))
+                let flat=std.f32.hypot(theirs.x,theirs.z)
+                let side=v(theirs.x/std.f32.max(flat,0.1),0.0,theirs.z/std.f32.max(flat,0.1))
+                level=math.Quat.from_axis_angle(side.cross(math.Vec3.Y),std.f32.clamp(theirs.y-a.y,-0.7,0.7)*0.4).mul(level)
+            }
+        } else {
+            // One claw drags it, and it hangs from there.
+            strength=0.20
+            let i: u64=if g.arms[0].on_car() { 0 } else { 1 }
+            let arm=rot.mul_vec3(v(g.arms[i].anchor.x,0.0,g.arms[i].anchor.z))
+            let flat=arm.normalize_or_zero()
+            let high=std.f32.clamp((at.y-FLOOR-0.735)*0.8,0.0,0.34)
+            level=math.Quat.from_axis_angle(flat.cross(math.Vec3.Y),high).mul(level)
+            sum=v(sum.x*0.7,sum.y,sum.z*0.7)
+        }
+        let goal=at.add(sum)
+        goal.y=std.f32.max(goal.y,FLOOR+0.735)
+        g.phys.hold(g.body,goal,level,strength)
+        // Metal in the claws stays there, however far ahead the hands are.
+        for i in 0..g.arms.len() {
+            if !g.arms[i].on_car() { continue }
+            let far=g.arms[i].point.sub(at.add(rot.mul_vec3(g.arms[i].anchor)))
+            let slack: f32=0.30
+            let long=far.length()
+            if long>slack { g.arms[i].machine.wrist.value=g.arms[i].machine.wrist.value.sub(far.scale(1.0-slack/long)) }
+        }
+    } else if g.phys.held(g.body) {
+        let speed=g.phys.velocity(g.body)
+        g.phys.release(g.body,speed.scale(9.0/std.f32.max(speed.length(),9.0)),O)
+    }
+    // Knocked out of reach, it comes back as it is, dents and all.
+    let astray=n==0 && (at.x.abs()>3.7 || at.z<ROLL+1.2 || !at.is_finite())
+    g.lost=if astray { g.lost+dt } else { 0.0 }
+    if g.lost>2.5 {
+        g.phys.teleport(g.body,start().add(center()),turn())
+        g.phys.set_velocity(g.body,O,O)
+        g.lost=0.0
+    }
+}
+
+/// The seam gives, and the claw has the piece. `arm` is 2 if both pulled.
+fn Game.tear(mut g: Game,mut w: bxr.World,k: u64,at: math.Vec3,rot: math.Quat,arm: u64) {
+    let i=if arm==2 { 0u64 } else { arm }
+    let origin=at.sub(rot.mul_vec3(center()))
+    let point=g.arms[i].point
+    g.wreck[0].free(k,mut g.phys,origin,rot,O,O)
+    g.tally.torn+=1
+    g.tally.torn_of[g.wreck[0].pieces[k].kind]+=1
+    g.tally.at=point
+    for j in 0..g.arms.len() { if g.arms[j].holds(k) { g.arms[j].grip=.Nothing; if j!=i { g.arms[j].fist=true } } }
+    g.grasp(mut w,i,.Prize(k),point)
+    let out=rot.mul_vec3(g.wreck[0].pieces[k].out)
+    g.wreck[0].sparks.burst(point,out,46,bxr.anim.Burst { spread:0.7,radius:0.3,speed:6.0,life:0.6,size:1.2 })
+    w.env.lamp=bxr.Lamp { pos:point.add(v(0.0,0.2,0.3)), reach:3.0, color:v(4.5,1.1,0.15) }
+    say(mut w,g.voice.rip,point,1.0,if g.wreck[0].pieces[k].kind==ENGINE { 0.7 } else { 1.0 })
+    for h in 0..2u64 { if h==i || arm==2 { buzz(mut w,h.to_u32(),1.0,130.0) } }
+    // The car drops back from it, and the arm jumps.
+    if !g.arms[0].on_car() && !g.arms[1].on_car() {
+        let speed=g.phys.velocity(g.body)
+        g.phys.release(g.body,speed.scale(1.2/std.f32.max(speed.length(),1.2)),O)
+    }
+    g.phys.impulse_at(g.body,out.scale(-900.0).add(v(0.0,350.0,0.0)),point)
+    g.arms[i].machine.wrist.velocity=g.arms[i].machine.wrist.velocity.add(out.scale(3.0))
+}
+
+/// Loose pieces in the claws.
+fn Game.carry(mut g: Game) {
+    for i in 0..g.arms.len() {
+        let .Prize(k)=g.arms[i].grip else { continue }
+        let q=g.arms[i].machine.turn.value
+        let spot=g.arms[i].point.add(q.mul_vec3(g.arms[i].anchor))
+        spot.y=std.f32.max(spot.y,FLOOR+0.12)
+        g.phys.hold(g.wreck[0].pieces[k].body,spot,q.mul(g.arms[i].turned),if k==MOTOR { 0.5 } else { 0.9 })
+    }
+}
+
+/// Let go, with the arm's speed. One that was meant for the rollers finds them.
+fn Game.throw(mut g: Game,i: u64,k: u64) {
+    let body=g.wreck[0].pieces[k].body
+    g.wreck[0].pieces[k].at=.Loose
+    let speed=g.arms[i].machine.wrist.velocity
+    speed=speed.scale(1.1*std.f32.min(1.0,13.0/std.f32.max(speed.length()*1.1,0.1)))
+    let (p,_)=g.phys.pose(body)
+    if speed.z< -2.5 && g.active.mill && g.mill.stall<=0.0 {
+        let to=v(std.f32.clamp(p.x+speed.x*0.25,-1.9,1.9),NIP+0.35,ROLL+1.0).sub(p)
+        let flat=std.f32.hypot(to.x,to.z)*std.f32.hypot(speed.x,speed.z)
+        if to.x*speed.x+to.z*speed.z>0.86*flat {
+            let t=std.f32.clamp(-to.z/std.f32.max(-speed.z,5.0),0.12,0.9)
+            speed=v(to.x/t,to.y/t+4.9*t,to.z/t)
+        }
+    }
+    g.phys.release(body,speed,v(speed.z*0.5,1.5,-speed.x*0.5))
+}
+
+/// Gas that has begun to come out, wherever its bottle is.
+fn Game.sizzle(mut g: Game,mut w: bxr.World,dt: f32) {
+    g.wreck[0].fuse-=dt
+    let there=g.piece_at(GAS) ?? { g.wreck[0].fuse= -1.0; return }
+    g.wreck[0].sparks.burst(there,v(0.6,0.8,0.5),2,bxr.anim.Burst { spread:0.35,speed:5.0,life:0.35,size:0.9 })
+    if g.wreck[0].fuse>0.0 { return }
+    let whole=g.count_off()
+    let before=g.wreck[0].off
+    for a in mut g.arms { if a.holds(BOTTLE) { a.grip=.Nothing; a.fist=true } }
+    g.wreck[0].pieces[BOTTLE].at=.Gone
+    g.wreck[0].show_piece(mut w,BOTTLE,false)
+    let panes=g.wreck[0].broken
+    g.explode(mut w,there,false)
+    // Whoever set it off did all of that.
+    g.tally.torn+=g.count_off()-whole
+    for k in 0..8u64 { g.tally.torn_of[k]+=g.wreck[0].off[k]-before[k] }
+    g.tally.panes+=g.wreck[0].broken-panes
+}
+
+fn Game.count_off(g: Game) -> u32 {
+    let n: u32=0
+    for k in g.wreck[0].off { n+=k }
+    n
+}
+
+/// Things that land are heard, and a bottle of gas that lands hard goes off.
+fn Game.listen(mut g: Game,mut w: bxr.World,dt: f32) {
+    g.knocks=std.f32.max(g.knocks-dt,0.0)
+    let bang=false
+    for t in g.phys.contacts_begun() {
+        if t.speed<1.6 { continue }
+        for k in 0..PIECES {
+            if g.wreck[0].pieces[k].at!=.Loose || (t.a!=g.wreck[0].pieces[k].body && t.b!=g.wreck[0].pieces[k].body) { continue }
+            if k==BOTTLE && t.speed>8.5 { bang=true }
+            if g.knocks<=0.0 {
+                g.knocks=0.05
+                say(mut w,g.voice.drop,t.point,std.f32.min(0.18+t.speed*0.10,1.0),if k==MOTOR { 0.6 } else if k>=FLAPS { 0.8 } else { 1.05+0.05*k.to_f32() })
+            }
+        }
+    }
+    if bang { g.wreck[0].fuse=0.0 }
+}
+
+/// Puts everything where it is now.
+fn Game.show(mut g: Game,mut w: bxr.World,dt: f32) {
+    g.burn(mut w,dt)
+    let (p,q)=g.stand()
+    let size=g.wreck[0].make.size
+    let crush=math.Vec3.ONE
+    let from=p.sub(q.mul_vec3(center()))
+    if g.mill.stage==.Chewing {
+        // Squeezed towards the gap, more the further it is in.
+        crush=v(1.0+0.05*g.mill.share,1.0-0.34*ease(g.mill.share*1.25),1.0)
+        from=p.sub(q.mul_vec3(center().mul(crush)))
+    }
+    let (base,turn)=g.wreck[0].stand(from,q,dt)
+    g.car.place(mut w,base,turn)
+    g.car.size(mut w,size.mul(crush))
+    let shake=std.f32.sin(g.phase*90.0)
+    g.wreck[0].show(mut w,g.phys,base,turn,crush,shake,dt)
+    let .Some(shadow) = g.shadow else { return }
+    w.set_pos(shadow,v(p.x,FLOOR+0.003,p.z))
+    let ahead=q.mul_vec3(math.Vec3.Z)
+    w.set_rot(shadow,ry(std.f32.atan2(ahead.x,ahead.z)))
+    w.set_scale(shadow,v(size.x,1.0,size.z))
+    w.set_color(shadow,bxr.rgba(1.0,1.0,1.0,1.0/(1.0+std.f32.max(0.0,p.y)*3.0)))
+}
+
+/// A blow by hand, which counts.
+fn Game.blow(mut g: Game,mut w: bxr.World,origin: math.Vec3,rot: math.Quat,point: math.Vec3,local: math.Vec3,dir: math.Vec3,force: f32) {
+    let whole=g.count_off()
+    let before=g.wreck[0].off
+    let panes=g.wreck[0].broken
+    g.wreck[0].strike(mut w,mut g.phys,g.voice,origin,rot,local,dir,force)
+    g.tally.blows+=1
+    g.tally.torn+=g.count_off()-whole
+    for k in 0..8u64 { g.tally.torn_of[k]+=g.wreck[0].off[k]-before[k] }
+    g.tally.panes+=g.wreck[0].broken-panes
+    g.tally.at=point
+    g.tally.force=force
+    // A claw can't hold on to the car by a part that has gone.
+    for a in mut g.arms { if a.grip is .Fixed(k) { if g.wreck[0].pieces[k].at!=.On { a.grip=.Nothing } } }
+}
+
+fn Game.reload(mut g: Game,mut w: bxr.World) {
+    g.phys.release(g.body,O,O)
+    g.phys.teleport(g.body,start().add(center()),turn())
+    g.reset=false
+    g.falling=false
+    let spin=g.mill.spin
+    g.mill=Mill { spin, stall:g.mill.stall }
+    g.mouse=Mouse { down:g.mouse.down }
+    g.wreck[0].renew(mut w,g.next)
+    g.car.show(mut w,true)
+    if g.shadow is .Some(e) { w.set_shown(e,true) }
+    g.lost=0.0
+    for i in 0..g.arms.len() {
+        g.arms[i].grip=.Nothing
+        g.arms[i].fist=false
+    }
+}

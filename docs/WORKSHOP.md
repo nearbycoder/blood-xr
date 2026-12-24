@@ -149,24 +149,34 @@ Keep using `bxr.model.place` for a model the agent changes at runtime.
 ## Play Breaker 09
 
 Build with `node tools/build.mjs crusher` and open `/demos/crusher/`.
-In VR, reach down to the bodywork and squeeze or pinch. Lift, then push toward the rollers.
-On the page, hold the mouse button near the middle of the car and drag up. W feeds the mill,
-S pulls back, A and D move across. Space also closes the claws. Hold Shift to use the right
-claw alone. R brings a fresh car. The agent can call `fresh_car` or `finish` with wet, chips or rust.
+In VR your hands are the ends of two powered arms. A fast hit is a blow. Reach in slowly and squeeze or
+pinch, and the claw takes the part that lights up; pull it away from the car until it tears off. Two claws
+on the body lift the car, and the rollers take it from there. Throw loose parts after it.
 
-In VR a fast hit dents the car instead, and stops at the metal. To grip, reach in slowly and squeeze.
+On the page a click or a tap is a blow. Hold a part and drag to rip it off, hold the body and drag it up
+the page to feed it to the mill. W and S push and pull what is held. R brings another car.
 
-The first blow or grip starts a shift of ninety seconds. A blow pays 5 to 70 points, more the deeper it
-goes, a part knocked off by hand 150, and a car through the mill 500. A car that is in the rollers when the
-time is up still counts. The boards on the mill show the seconds and the points, the best shift is kept on
-the device, and hitting the next car starts another. The rules are in `demos/crusher/shift.blood`; they read
-`bxr.workshop.Game.tally`, which any world with the machine can.
+Whatever is done first, a blow or a door torn off, starts a shift with sixty seconds on the clock. Every car that goes through buys more, less
+each time, and so does an order that is done: the board over the mouth says what the foreman wants with
+this one. Nine cars clear the line. Parts pay when they come off and again when they are fed, more the
+quicker they follow each other. A car that is in the rollers when the time is up still counts. The best
+shift is kept on the device. The rules are in `demos/crusher/shift.blood` and the wrecks in
+`orders.blood`; they read `bxr.workshop.Game.tally`, which any world with the machine can.
 
-The car uses a single box for physics. Dents change the rendered shell and its trim. The doors, bonnet,
-boot and bumpers have breakable seams, and each window breaks by itself. A car knocked out of reach
-comes back with its dents. After the rollers take hold the mill drives the car and compresses its visible
-parts. The next car drops from the hoist. A rebuild
-keeps the roller phase and the best, and starts a fresh car.
+- An engine that was left in some cars jams the rollers. Three blows free it, or seven seconds.
+- Gas that goes off beside a car takes everything off it. In the mill it stops the rollers for five seconds.
+- Hitting a car that hangs out of the rollers drives it in.
+
+The agent can call `shift` to see how things stand, `wreck` with a number from 1 to 9, `feed`, `fresh_car`,
+`height`, and `finish` with wet, chips or rust.
+
+`bxr.workshop.Game.next` is the `Make` of the next car: its size, colour, how hard its seams are, and
+whether it carries gas or jams the mill. `Game.voice` holds the sounds, so a world can bring its own;
+Breaker 09 makes its own with `demos/crusher/sounds.mjs`.
+
+The car uses a single box for physics and each part that has come off has one of its own. Dents change the
+rendered shell and its trim. A car knocked out of reach comes back with its dents. A rebuild keeps the
+roller phase and the best, and starts a fresh car.
 
 
 ## Measure a plan

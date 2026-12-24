@@ -1,0 +1,181 @@
+/// What a car comes apart into. Sheets are bolted on by a seam, wheels, engine and gas by what holds them, and all
+/// of them can be beaten off, pulled off, thrown and eaten.
+namespace bxr.workshop
+
+/// Kinds of pieces, as `Tally.torn_of` and `Tally.fed_of` count them.
+pub const DOOR: u64 = 0
+pub const BONNET: u64 = 1
+pub const BOOT: u64 = 2
+pub const BUMPER: u64 = 3
+pub const WHEEL: u64 = 4
+pub const ENGINE: u64 = 5
+pub const GAS: u64 = 6
+
+// Where they are in the list of a car.
+const LID: u64 = 2
+const FLAPS: u64 = 6
+const MOTOR: u64 = 10
+const BOTTLE: u64 = 11
+const PIECES: u64 = 12
+
+/// What one wreck is like. The sheets are always the same ones, so a new make costs nothing to put down.
+@derive(Copy)
+pub struct Make {
+    /// How long, wide and high it is beside the one it was drawn as.
+    pub size: math.Vec3 = math.Vec3.ONE
+    pub paint: math.Vec3 = math.Vec3 { x: 0.61, y: 0.027, z: 0.018 }
+    /// How hard its seams are to break.
+    pub tough: f32 = 1.0
+    /// Carries a bottle of gas.
+    pub gas: bool = false
+    /// Its engine stops the rollers, unless it was taken out.
+    pub jams: bool = false
+}
+
+@derive(Copy, Eq)
+enum At { On, Held, Loose, Eaten, Swept, Gone }
+
+struct Piece {
+    kind: u64
+    body: bxr.phys.BodyId
+    mount: math.Vec3
+    half: math.Vec3
+    /// The way it comes off, from the car.
+    out: math.Vec3
+    /// How far a claw has to pull, in metres.
+    hold: f32
+    hinge: math.Vec3 = math.Vec3.ZERO
+    axis: math.Vec3 = math.Vec3.Y
+    turned: math.Quat = math.Quat.IDENTITY
+    at: At = .On
+    /// How far open it swings, how far it is being pulled and how much of its hold is left to break.
+    angle: f32 = 0.0
+    pull: f32 = 0.0
+    work: f32 = 0.0
+    /// Blows it has taken, for what doesn't fold.
+    beaten: f32 = 0.0
+    /// Seconds on its way into the rollers, and where from.
+    clock: f32 = 0.0
+    from: math.Vec3 = math.Vec3.ZERO
+    lit: bool = false
+    /// The mill tore it off, so nobody is thanked for it.
+    milled: bool = false
+}
+
+/// Where a piece is while it is still on the car.
+fn Piece.pose(p: Piece,at: math.Vec3,q: math.Quat,scale: math.Vec3,shake: f32) -> (math.Vec3, math.Quat) {
+    let swing = math.Quat.from_axis_angle(p.axis,p.angle)
+    let give = p.out.scale(std.f32.min(p.pull,0.5)*0.32+shake*p.work*0.035)
+    let offset = p.mount.add(p.hinge).add(give).mul(scale).sub(swing.mul_vec3(p.hinge.mul(scale)))
+    (at.add(q.mul_vec3(offset)),q.mul(swing).mul(p.turned))
+}
+
+/// Everything a car has, with bodies that wait outside until they are needed.
+fn pieces(mut phys: bxr.phys.Physics,park: math.Vec3) -> Vec<Piece> {
+    let all: Vec<Piece> = []
+    for i in 0..PIECES {
+        let side = SIDES[i%2]
+        let axle = AXLES[(i/2)%2]
+        let (kind,mount,half,out,hold,mass): (u64,math.Vec3,math.Vec3,math.Vec3,f32,f32) = match i {
+            0 | 1 => (DOOR,door_mount(side),v(0.07,0.33,0.695),v(side,0.0,0.0),0.55,24.0)
+            2 => (BONNET,v(0.0,0.93,1.51),v(DECK,0.05,0.545),v(0.0,1.0,0.0),0.50,16.0)
+            3 => (BOOT,v(0.0,0.95,-1.74),v(DECK,0.05,0.315),v(0.0,1.0,0.0),0.50,12.0)
+            4 => (BUMPER,v(0.0,0.462,2.155),v(0.95,0.08,0.13),v(0.0,0.0,1.0),0.45,11.0)
+            5 => (BUMPER,v(0.0,0.462,-2.155),v(0.95,0.08,0.11),v(0.0,0.0,-1.0),0.45,11.0)
+            6 | 7 | 8 | 9 => (WHEEL,v(side*0.815,HUB,axle),v(0.13,0.375,0.375),v(side,0.0,0.0),0.60,17.0)
+            10 => (ENGINE,ENGINE_AT,v(0.36,0.22,0.42),v(0.0,1.0,0.0),0.85,90.0)
+            _ => (GAS,v(0.0,1.66,-0.24),v(0.62,0.215,0.215),v(0.0,1.0,0.0),0.40,20.0)
+        }
+        let shape: bxr.phys.Shape = if kind==WHEEL { .Sphere { radius:0.36 } } else { .Box { half } }
+        let body=phys.add(bxr.phys.Body { shape,mass,pos:park.add(v(0.0,0.0,3.0*i.to_f32())),layer:4,hits:1,angular_damping:1.8,restitution:if kind==WHEEL { 0.45 } else { 0.12 } })
+        let p=Piece { kind,body,mount,half,out,hold }
+        if kind==DOOR { p.hinge=v(0.0,0.0,0.695); p.axis=v(0.0,-side,0.0) }
+        if kind==BONNET { p.hinge=v(0.0,0.0,-0.545); p.axis=v(-1.0,0.0,0.0) }
+        if kind==BOOT { p.hinge=v(0.0,0.0,0.315); p.axis=v(1.0,0.0,0.0) }
+        if kind==WHEEL && side<0.0 { p.turned=ry(std.f32.PI) }
+        all.push(p)
+    }
+    all
+}
+
+/// Whether it can be got at. The engine is under the bonnet.
+fn Wreck.reachable(d: Wreck,i: u64) -> bool {
+    d.pieces[i].at==.On && (i!=MOTOR || d.pieces[LID].at!=.On) && (i!=BOTTLE || d.make.gas)
+}
+
+/// The piece of the car at a place in its own space, if a claw there would close on one.
+fn Wreck.piece_at(d: Wreck,local: math.Vec3,reach: f32) -> Option<u64> {
+    let best: f32=reach
+    let found: Option<u64> = .None
+    for i in 0..PIECES {
+        if !d.reachable(i) { continue }
+        let away=local.sub(d.pieces[i].mount.mul(d.make.size)).abs().sub(d.pieces[i].half.mul(d.make.size)).max(O).length()
+        // What is on top of something else is what was meant.
+        let far=away-(if i>=FLAPS { 0.05 } else { 0.0 })
+        if far<best { best=far; found=.Some(i) }
+    }
+    found
+}
+
+/// The piece lying about that is nearest to a claw.
+fn Wreck.loose_at(d: Wreck,phys: bxr.phys.Physics,point: math.Vec3,reach: f32) -> Option<u64> {
+    let best=reach
+    let found: Option<u64> = .None
+    for i in 0..PIECES {
+        if d.pieces[i].at!=.Loose { continue }
+        let (p,q)=phys.pose(d.pieces[i].body)
+        let far=q.conjugate().mul_vec3(point.sub(p)).abs().sub(d.pieces[i].half).max(O).length()
+        if far<best { best=far; found=.Some(i) }
+    }
+    found
+}
+
+/// It comes off, and flies.
+fn Wreck.free(mut d: Wreck,i: u64,mut phys: bxr.phys.Physics,at: math.Vec3,q: math.Quat,speed: math.Vec3,spin: math.Vec3) {
+    let (p,r)=d.pieces[i].pose(at,q,d.make.size,0.0)
+    d.pieces[i].at=.Loose
+    d.pieces[i].pull=0.0
+    d.pieces[i].work=0.0
+    if i<FLAPS { d.flaps[i].torn=true }
+    d.off[d.pieces[i].kind]+=1
+    phys.teleport(d.pieces[i].body,p,r)
+    phys.set_velocity(d.pieces[i].body,speed,spin)
+}
+
+/// Pulled at by a claw: more every moment, until it gives. Says whether it did.
+fn Piece.strain(mut p: Piece,pull: f32,tough: f32,dt: f32) -> bool {
+    let share=pull/(p.hold*tough)
+    p.pull+=(std.f32.min(share,1.6)*p.hold-p.pull)*std.f32.min(dt*18.0,1.0)
+    if share>0.45 { p.work+=dt*2.3*share } else { p.work=std.f32.max(p.work-dt*1.4,0.0) }
+    let swing: f32=if p.kind==DOOR { 1.15 } else if p.kind==BONNET || p.kind==BOOT { 0.75 } else { 0.0 }
+    p.angle=std.f32.max(p.angle,swing*std.f32.min(p.work+share*0.25,1.0))
+    p.work>=1.0
+}
+
+/// Shows a piece's own shapes, which are sheets or solid things.
+fn Wreck.show_piece(d: Wreck,mut w: bxr.World,i: u64,shown: bool) {
+    if i<FLAPS { w.set_shown(d.flaps[i].entity,shown); return }
+    d.solid[i-FLAPS].show(mut w,shown)
+}
+
+fn Wreck.tint(d: Wreck,mut w: bxr.World,i: u64,lit: bool) {
+    let c=if i<4 { d.make.paint } else { math.Vec3.ONE }
+    // Warm and light, whatever colour it has.
+    let on=if i<4 { c.scale(1.25).add(v(0.20,0.13,0.04)) } else { v(1.0,0.72,0.34) }
+    let k=if lit { on } else { c }
+    let tint=bxr.rgba(k.x,k.y,k.z,1.0)
+    if i<FLAPS { w.set_color(d.flaps[i].entity,tint); return }
+    for e in d.solid[i-FLAPS].parts { w.set_color(e,tint) }
+}
+
+fn Wreck.place_piece(d: Wreck,mut w: bxr.World,i: u64,pos: math.Vec3,rot: math.Quat,scale: math.Vec3) {
+    if i<FLAPS { place_at(mut w,d.flaps[i].entity,pos,rot,scale); return }
+    let round=if d.pieces[i].kind==WHEEL { math.Vec3.splat(scale.y) } else { scale }
+    for e in d.solid[i-FLAPS].parts { place_at(mut w,e,pos,rot,round) }
+}
+
+// Both are called from many places, and would be copied into each of them.
+@inline(never)
+fn say(mut w: bxr.World,sound: u32,at: math.Vec3,gain: f32,pitch: f32) { w.sound(sound,at,gain,pitch) }
+@inline(never)
+fn buzz(mut w: bxr.World,hand: u32,strength: f32,ms: f32) { w.haptic(hand,strength,ms) }

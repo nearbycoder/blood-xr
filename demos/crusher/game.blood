@@ -4,17 +4,23 @@ pub const WANTS: u32 = 7
 pub const TOOLS: str = r#"[
     {"name":"finish","description":"Adjust the mill floor wetness, yellow arm paint chips and car rust from 0 to 1. Keeps the light bake.","params":{"type":"object","properties":{"wet":{"type":"number"},"chips":{"type":"number"},"rust":{"type":"number"}}}},
     {"name":"height","description":"How far the person in a headset is lifted above their real height, in metres, from -0.5 to 1. 0.2 at the start.","params":{"type":"object","properties":{"lift":{"type":"number"}},"required":["lift"]}},
-    {"name":"fresh_car","description":"Return a fresh intact car and retract the machine.","params":{"type":"object","properties":{}}}
+    {"name":"fresh_car","description":"Return a fresh intact car and retract the machine.","params":{"type":"object","properties":{}}},
+    {"name":"feed","description":"Feed the car that is standing there to the rollers, as if both arms had carried it.","params":{"type":"object","properties":{}}},
+    {"name":"shift","description":"How the shift stands: stage, seconds left, points, cars, chain, the order and whether it is done, and where the car, the claws and the parts are, in metres.","params":{"type":"object","properties":{}}},
+    {"name":"wreck","description":"Put down one of the nine wrecks of a shift by its number, 1 to 9, with its order.","params":{"type":"object","properties":{"number":{"type":"integer"}},"required":["number"]}}
 ]"#
 
 /// `lift` raises somebody in a headset, in metres: seated, the rail and the arms are high.
-pub struct Game { bay: bxr.workshop.Game, lift: f32, pub shift: Shift, boards: Boards, tracker: bxr.input.Tracker, asked: bool }
+pub struct Game { bay: bxr.workshop.Game, lift: f32, pub shift: Shift, boards: Boards, sounds: Sounds, tracker: bxr.input.Tracker, asked: bool }
 
 pub fn setup(mut w: bxr.World) -> Game {
-    Game {
-        bay: bxr.workshop.setup(mut w, bxr.model.fixed(WHEEL), bxr.model.fixed(MOTOR)), lift: 0.2
-        shift: Shift {}, boards: Boards.new(mut w), tracker: bxr.input.Tracker.new(), asked: false
+    let bay = bxr.workshop.setup(mut w, bxr.model.fixed(WHEEL), bxr.model.fixed(MOTOR))
+    let s = Sounds.load(mut w)
+    bay.voice = bxr.workshop.Voices {
+        blow: s.blow, rip: s.rip, glass: s.glass, grab: s.grab, groan: s.groan, hum: s.hum, roll: s.roll, bite: s.bite
+        jam: s.jam, drop: s.drop, land: s.land, hiss: s.hiss, boom: s.boom, fall: s.fall
     }
+    Game { bay, lift: 0.2, shift: Shift {}, boards: Boards.new(mut w), sounds: s, tracker: bxr.input.Tracker.new(), asked: false }
 }
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
@@ -27,26 +33,59 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
             if old > g.shift.best { g.shift.best = old }
         }
     }
+    // A page can ask for it too, as the picture on the site does.
+    if g.shift.stage != .On && w.saved("@do") == .Some("feed {}") { w.restore("@do", ""); let _ = g.bay.feed(mut w) }
+    g.bay.next = g.shift.job.make
     bxr.workshop.update(mut g.bay, mut w, f)
     g.tracker.update(f)
-    let got = g.shift.step(g.bay.tally, g.bay.milling(), f.dt)
-    if got.ended && g.shift.record { w.save("best", "${g.shift.best}") }
-    g.boards.step(mut w, g.shift, got, g.bay.milling(), g.tracker, f)
+    let got = g.shift.step(g.bay.tally, g.bay.milling(), g.bay.standing(), f.dt)
+    if got.ended {
+        if g.shift.record { w.save("best", "${g.shift.best}") }
+        // The next shift begins with its own first car.
+        g.bay.next = g.shift.job.make
+        g.bay.hoist(mut w)
+    }
+    g.boards.step(mut w, g.shift, got, g.bay, g.sounds, g.tracker, f)
 }
 
-pub fn keep(g: Game) -> str { 
-    "{\"phase\":${g.bay.phase},\"lift\":${g.lift},\"best\":${g.shift.best}}"
- }
-pub fn tool(mut g: Game,mut w: bxr.World,name: str,args: str) -> str {
-    if name=="@load" { g.bay.phase=bxr.live.number_arg(args,"phase") ?? 0.0; g.lift=bxr.live.number_arg(args,"lift") ?? g.lift
-        g.shift.best=(bxr.live.number_arg(args,"best") ?? 0.0).to_u32()
-        return "loaded" }
-    if name=="height" {
-        g.lift=std.f32.clamp(bxr.live.number_arg(args,"lift") ?? return "\"lift\" is a number of metres; it is ${g.lift} now.", -0.5, 1.0)
+pub fn keep(g: Game) -> str { "{\"phase\":${g.bay.phase},\"lift\":${g.lift},\"best\":${g.shift.best}}" }
+
+priv fn place(p: math.Vec3) -> str { "[${p.x},${p.y},${p.z}]" }
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "@load" {
+        g.bay.phase = bxr.live.number_arg(args, "phase") ?? 0.0
+        g.lift = bxr.live.number_arg(args, "lift") ?? g.lift
+        g.shift.best = (bxr.live.number_arg(args, "best") ?? 0.0).to_u32()
+        return "loaded"
+    }
+    if name == "height" {
+        g.lift = std.f32.clamp(bxr.live.number_arg(args, "lift") ?? return "\"lift\" is a number of metres; it is ${g.lift} now.", -0.5, 1.0)
         return "Lifted by ${g.lift} metres."
     }
-    if name=="fresh_car" { g.bay.reset=true; return "A fresh car is coming." }
-    if name!="finish" { return "" }
-    g.bay.finish(mut w, bxr.live.number_arg(args,"wet"), bxr.live.number_arg(args,"chips"), bxr.live.number_arg(args,"rust"))
+    if name == "fresh_car" { g.bay.reset = true; return "A fresh car is coming." }
+    if name == "feed" { return if g.bay.feed(mut w) { "The rollers have it." } else { "There is no car standing there." } }
+    if name == "wreck" {
+        let n = std.f32.clamp(bxr.live.number_arg(args, "number") ?? return "\"number\" is one of the nine wrecks.", 1.0, 9.0).to_u32()
+        g.shift.job = job(n - 1, 4)
+        g.shift.state = .Open
+        g.shift.begin_car()
+        g.bay.next = g.shift.job.make
+        g.bay.reset = true
+        return "Wreck $n is coming."
+    }
+    if name == "shift" {
+        let s = g.shift
+        let t = g.bay.tally
+        let parts = "\"car\":${place(g.bay.car_at())},\"claws\":[${place(g.bay.claw(0))},${place(g.bay.claw(1))}]"
+        for (kind, k) in [("door", bxr.workshop.DOOR), ("bonnet", bxr.workshop.BONNET), ("bumper", bxr.workshop.BUMPER), ("wheel", bxr.workshop.WHEEL), ("engine", bxr.workshop.ENGINE), ("gas", bxr.workshop.GAS)] {
+            if g.bay.piece_at(k) is .Some(p) { parts = "$parts,\"$kind\":${place(p)}" }
+        }
+        let stage = match s.stage { .Waiting => "waiting", .On => "on", .Over => "over" }
+        let state = match s.state { .Open => "open", .Done => "done", .Missed => "missed" }
+        return "{\"stage\":\"$stage\",\"clock\":${s.clock},\"points\":${s.points},\"best\":${s.best},\"cars\":${s.cars},\"orders\":${s.orders},\"chain\":${s.chain},\"order\":\"$state\",\"left\":${s.left()},\"standing\":${g.bay.standing()},\"milling\":${g.bay.milling()},\"jammed\":${g.bay.jammed()},\"stalled\":${g.bay.stalled()},\"carries\":${g.bay.carries()},\"blows\":${t.blows},\"torn\":${t.torn},\"fed\":${t.fed},\"panes\":${t.panes},\"blasts\":${t.blasts},$parts}"
+    }
+    if name != "finish" { return "" }
+    g.bay.finish(mut w, bxr.live.number_arg(args, "wet"), bxr.live.number_arg(args, "chips"), bxr.live.number_arg(args, "rust"))
     "Updated the finishes."
 }
