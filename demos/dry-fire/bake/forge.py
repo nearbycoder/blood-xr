@@ -93,6 +93,12 @@ class Chunk:
         out.tri[:, :, HAND] *= -1
         return out
 
+    def lining(self, thick=0.0006):
+        """The inside of a thin wall whose outside this is."""
+        out = self.copy()
+        out.tri[:, :, AT] -= unit(out.tri[:, :, NORMAL]) * thick
+        return out.flipped()
+
     def where(self, test):
         """Those whose middle passes a test of x, y, z."""
         x, y, z = self.tri[:, :, AT].mean(1).T
@@ -601,8 +607,11 @@ def fill(picture, x0, y0, x1, y1, grain=()):
     h, w = y1 - y0, x1 - x0
     # Straight from each side to the one opposite, the nearer one counting more.
     smooth = lambda line: np.stack([np.convolve(np.pad(line[:, c], 4, 'edge'), np.ones(9) / 9, 'valid') for c in range(3)], 1)
-    left, right = smooth(picture[y0:y1, x0 - 6:x0].mean(1)), smooth(picture[y0:y1, x1:x1 + 6].mean(1))
-    top, bottom = smooth(picture[y0 - 6:y0, x0:x1].mean(0)), smooth(picture[y1:y1 + 6, x0:x1].mean(0))
+    left, right, top, bottom = (smooth(p.mean(k)) if p.size else None for p, k in (
+        (picture[y0:y1, max(x0 - 6, 0):x0], 1), (picture[y0:y1, x1:x1 + 6], 1), (picture[max(y0 - 6, 0):y0, x0:x1], 0), (picture[y1:y1 + 6, x0:x1], 0)))
+    # At the edge of the picture there is one side only.
+    left, right = right if left is None else left, left if right is None else right
+    top, bottom = bottom if top is None else top, top if bottom is None else bottom
     x, y = (np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h
     across = left[:, None] * (1 - x)[None, :, None] + right[:, None] * x[None, :, None]
     down = top[None] * (1 - y)[:, None, None] + bottom[None] * y[:, None, None]
