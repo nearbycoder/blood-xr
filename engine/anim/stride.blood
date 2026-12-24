@@ -1,0 +1,232 @@
+/// Legs that walk. A creature is moved by its world, by a rule or by a hand, and this swings its limbs as
+/// far as it really went, so that its feet stay where they are put.
+///
+/// ```blood
+/// let cat = bxr.model.place(mut w, CAT, at)              // "use": "cat", "walks": true
+/// stride: bxr.anim.Stride.new(w, cat.root)
+/// w.set_pos(cat.root, next)                              // however it moves
+/// g.stride.step(mut w, f.dt)                             // after that, every frame
+/// ```
+///
+/// Limbs are found by a word in their names: leg, shin, arm, wing, tail and head, as in "cat/leg front left".
+/// The creature faces +z, as models do, and stands on its origin.
+namespace bxr.anim
+
+@derive(Copy, Eq)
+priv enum Part { Leg, Shin, Arm, Wing, Tail, Head }
+
+/// `rest` and `rot` are where it hangs while the creature stands. `on` is the leg that a shin belongs to.
+@derive(Copy)
+priv struct Swung { e: bxr.Entity, part: Part, rest: math.Vec3, rot: math.Quat, from: math.Vec3, phase: f32 = 0.0, on: u64 = 999 }
+
+const NO_LEG: u64 = 999
+/// Faster than this it was put somewhere else, and didn't walk there.
+const LEAP: f32 = 25.0
+
+pub struct Stride {
+    pub root: bxr.Entity
+    /// Metres from hip to ground. Give one to a creature without legs of its own, and it hops along.
+    pub long: f32 = 0.5
+    /// How fast it goes now, in metres a second, and 0 to 1 for how much of a walk that is.
+    pub speed: f32 = 0.0
+    pub pace: f32 = 0.0
+    /// Metres that its body is above or below where it stands, and radians that it leans to the side. The
+    /// one who places the creature adds them, as the rules do; without them it only glides more.
+    pub bob: f32 = 0.0
+    pub roll: f32 = 0.0
+    /// Goes up by one with every second step, for the sound of feet.
+    pub steps: u32 = 0
+    priv limbs: Vec<Swung> = []
+    priv legs: u64 = 0
+    priv turn: f32 = 0.0
+    priv clock: f32 = 0.0
+    priv angle: f32 = 0.0
+    priv was: Option<math.Vec3> = .None
+}
+
+pub fn Stride.new(w: bxr.World, root: bxr.Entity) -> Stride {
+    let s = Stride { root }
+    s.learn(w)
+    s
+}
+
+/// Whether it has legs to walk on.
+pub fn Stride.has_legs(s: Stride) -> bool { s.legs > 0 }
+
+/// The limb that the last piece of a name speaks of: "bob/arm left" has an arm, "armour" none.
+priv fn part_in(name: str) -> Option<Part> {
+    let last = 0u64
+    let b: [u8] = name
+    for i in 0..b.len { if b[i] == 47 { last = i + 1 } }
+    let piece = name[last..b.len].clone()
+    for word in piece.split(" ") {
+        match word.clone() {
+            "leg" | "thigh" => return .Some(.Leg)
+            "shin" => return .Some(.Shin)
+            "arm" => return .Some(.Arm)
+            "wing" => return .Some(.Wing)
+            "tail" => return .Some(.Tail)
+            "head" => return .Some(.Head)
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn below(w: bxr.World, e: bxr.Entity, root: bxr.Entity) -> bool {
+    let at = e
+    for _ in 0..8u64 {
+        let .Some(p) = w.parent_of(at) else { return false }
+        if p == root { return true }
+        at = p
+    }
+    false
+}
+
+/// Finds its limbs anew, which have to be at rest: after its model has changed.
+pub fn Stride.learn(mut s: Stride, w: bxr.World) {
+    s.limbs.clear()
+    s.legs = 0
+    if !w.alive(s.root) { return }
+    let back = w.world_rot(s.root).conjugate()
+    let origin = w.world_pos(s.root)
+    let tall: f32 = 0.0
+    for i in 0..w.slots() {
+        let e = w.entity_at(i) ?? continue
+        if !below(w, e, s.root) { continue }
+        let part = part_in(w.name(e)) ?? continue
+        let from = back.mul_vec3(w.world_pos(e).sub(origin))
+        s.limbs.push(Swung { e, part, rest: w.pos(e), rot: w.rot(e), from })
+        if part == .Leg { s.legs += 1; tall += from.y }
+    }
+    if s.legs > 0 { s.long = std.f32.max(tall / s.legs.to_f32(), 0.02) }
+    for i in 0..s.limbs.len() {
+        let l = s.limbs[i]
+        let right = l.from.x > 0.0
+        match l.part {
+            .Leg => {
+                // Legs take turns along each side and across, so four trot and six go three by three.
+                let ahead: u64 = 0
+                for o in s.limbs { if o.part == .Leg && (o.from.x > 0.0) == right && o.from.z > l.from.z + 0.001 { ahead += 1 } }
+                s.limbs[i].phase = if (ahead + if right { 1 } else { 0 }) % 2 == 0 { 0.0 } else { 0.5 }
+            }
+            // An arm goes with the leg on the other side.
+            .Arm => { s.limbs[i].phase = if right { 0.0 } else { 0.5 } }
+            _ => {}
+        }
+    }
+    for i in 0..s.limbs.len() {
+        if s.limbs[i].part != .Shin { continue }
+        let near = std.f32.INFINITY
+        for k in 0..s.limbs.len() {
+            if s.limbs[k].part != .Leg || (s.limbs[k].from.x > 0.0) != (s.limbs[i].from.x > 0.0) { continue }
+            let far = s.limbs[k].from.distance(s.limbs[i].from)
+            if far < near { near = far; s.limbs[i].on = k; s.limbs[i].phase = s.limbs[k].phase }
+        }
+    }
+}
+
+/// Puts every limb where it hangs when the creature stands.
+pub fn Stride.rest(s: Stride, mut w: bxr.World) {
+    for l in s.limbs { if w.alive(l.e) { w.set_pos(l.e, l.rest); w.set_rot(l.e, l.rot) } }
+}
+
+/// How far forward a leg is, 1 to -1, and how far its knee is bent, 0 to 1. The first half of a step is on the
+/// ground, where the foot goes back as evenly as the body goes on.
+priv fn swing(phase: f32) -> (f32, f32) {
+    let p = phase - std.f32.floor(phase)
+    if p < 0.5 { return (1.0 - 4.0 * p, 0.0) }
+    let u = (p - 0.5) * 2.0
+    // The knee is straight again well before the foot comes down, or the foot would dip into the ground.
+    (-std.f32.cos(u * std.f32.PI), 6.75 * u * (1.0 - u) * (1.0 - u))
+}
+
+/// Looks how far the creature came since the last frame, and walks that far. `face` turns it to where it is
+/// going. `dt` of 0 leaves everything as it is.
+pub fn Stride.step(mut s: Stride, mut w: bxr.World, dt: f32, face: bool = true) {
+    if dt <= 0.0 || !w.alive(s.root) { return }
+    let at = w.world_pos(s.root)
+    let by = math.Vec3.new(0.0, 0.0, 0.0)
+    if s.was is .Some(p) { by = math.Vec3.new(at.x - p.x, 0.0, at.z - p.z) }
+    s.was = .Some(at)
+    if by.length() > LEAP * dt { by = math.Vec3.ZERO }
+    if face && by.length() > 0.02 * dt && w.parent_of(s.root) is .None {
+        w.set_rot(s.root, turned_to(w.rot(s.root), by, damp_factor(9.0, dt)))
+    }
+    s.walk(mut w, by, w.world_rot(s.root), dt)
+}
+
+/// `rot` turned about the upright, `share` of the way to where +z looks along `way`.
+pub fn turned_to(rot: math.Quat, way: math.Vec3, share: f32) -> math.Quat {
+    let now = rot.mul_vec3(math.Vec3.Z)
+    let off = std.f32.atan2(way.x, way.z) - std.f32.atan2(now.x, now.z)
+    if off > std.f32.PI { off -= std.f32.TAU }
+    if off < -std.f32.PI { off += std.f32.TAU }
+    math.Quat.from_rotation_y(off * share).mul(rot).normalize_or_identity()
+}
+
+/// The same for somebody who knows how far it went, in metres along the world, and which way it faces.
+pub fn Stride.walk(mut s: Stride, mut w: bxr.World, by: math.Vec3, rot: math.Quat, dt: f32) {
+    if dt <= 0.0 { return }
+    let far = by.length()
+    s.clock += dt
+    s.speed = damp(s.speed, far / dt, 10.0, dt)
+    let goes = s.speed > 0.03
+    s.pace = damp(s.pace, if goes { 1.0 } else { 0.0 }, if goes { 12.0 } else { 7.0 }, dt)
+    // Longer steps when it is fast for its size.
+    let wide = std.f32.min(0.26 + 0.24 * s.speed / std.f32.sqrt(9.8 * s.long), 0.66)
+    let ahead = rot.mul_vec3(math.Vec3.Z).dot(by) >= -far * 0.4
+    let before = s.turn
+    s.turn += far / (4.0 * s.long * std.f32.sin(wide)) * if ahead { 1.0 } else { -1.0 }
+    if std.f32.floor(before) != std.f32.floor(s.turn) { s.steps = if s.steps == 0xffff_ffff { 0 } else { s.steps + 1 } }
+    s.turn -= std.f32.floor(s.turn / 64.0) * 64.0
+    let angle = wide * s.pace
+    s.angle = angle
+    let (one, up) = swing(s.turn)
+    let side = std.f32.sin(s.turn * std.f32.TAU)
+    if s.legs > 0 {
+        // A leg that leans is lower. The one on the ground carries.
+        let carries = if up == 0.0 { one } else { swing(s.turn + 0.5).0 }
+        s.bob = s.long * (std.f32.cos(carries * angle) - 1.0)
+        s.roll = side * 0.02 * s.pace
+    } else {
+        s.bob = s.long * 0.16 * side.abs() * s.pace
+        s.roll = side * 0.09 * s.pace
+    }
+    s.pose(mut w, angle)
+}
+
+/// Puts the limbs where the last step had them, after `rest`.
+pub fn Stride.hold(s: Stride, mut w: bxr.World) { s.pose(mut w, s.angle) }
+
+priv fn Stride.pose(s: Stride, mut w: bxr.World, angle: f32) {
+    for l in s.limbs {
+        if !w.alive(l.e) { continue }
+        let (fore, up) = swing(s.turn + l.phase)
+        match l.part {
+            .Leg => {
+                w.set_rot(l.e, about_x(-fore * angle).mul(l.rot))
+                w.set_pos(l.e, l.rest.add(math.Vec3.new(0.0, up * s.pace * 0.05 * l.rest.y, 0.0)))
+            }
+            .Shin => {
+                let bend = about_x(up * s.pace * (0.55 + angle))
+                if l.on == NO_LEG { w.set_rot(l.e, bend.mul(l.rot)); continue }
+                let hip = s.limbs[l.on]
+                // One that hangs on its leg is carried by it.
+                if w.parent_of(l.e) == .Some(hip.e) { w.set_rot(l.e, bend.mul(l.rot)); continue }
+                let q = about_x(-fore * angle)
+                w.set_pos(l.e, w.pos(hip.e).add(q.mul_vec3(l.rest.sub(hip.rest))))
+                w.set_rot(l.e, q.mul(bend).mul(l.rot))
+            }
+            .Arm => w.set_rot(l.e, about_x(-fore * angle * 0.75).mul(l.rot))
+            .Wing => {
+                let beat = std.f32.sin(s.clock * (7.0 + s.speed)) * (0.10 + 0.55 * s.pace)
+                w.set_rot(l.e, math.Quat.from_rotation_z(if l.from.x > 0.0 { beat } else { -beat }).mul(l.rot))
+            }
+            .Tail => w.set_rot(l.e, math.Quat.from_rotation_y(std.f32.sin(s.clock * (1.7 + 3.0 * s.pace)) * (0.16 + 0.10 * s.pace)).mul(l.rot))
+            .Head => w.set_rot(l.e, about_x(std.f32.sin(s.turn * std.f32.TAU * 2.0) * 0.05 * s.pace).mul(l.rot))
+        }
+    }
+}
+
+priv fn about_x(a: f32) -> math.Quat { math.Quat.from_rotation_x(a) }

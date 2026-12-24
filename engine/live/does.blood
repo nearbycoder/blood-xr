@@ -28,6 +28,10 @@ enum Deed { Go, Turn, Open, Show, Sound, Count, Say }
 @derive(Copy, Eq)
 enum Way { Once, Back, Round }
 
+/// Whether what goes somewhere walks there: when it has legs, always, or never.
+@derive(Copy, Eq)
+enum Gait { Legs, Yes, No }
+
 @derive(Copy, Eq)
 enum Veil { Not, Hidden, Shown }
 
@@ -65,6 +69,7 @@ struct Act {
     first: u64 = 0
     many: u64 = 0
     speed: f32 = 0.0
+    walk: Gait = .Legs
     word: u64 = 0
     counter: u32 = NONE
     by: i64 = 1
@@ -132,6 +137,9 @@ struct Does {
     going: Going = Going {}
     turning: Turning = Turning {}
     opening: Opening = Opening {}
+    /// Its legs, once it has gone somewhere on them, and how far they have turned it to where it goes.
+    stride: Vec<bxr.anim.Stride> = []
+    swerve: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
     /// What it says now, for how long, and whether that is for good.
     says: u64 = NOWHERE
     says_for: f32 = 0.0
@@ -248,7 +256,7 @@ fn read_turn(v: std.json.Value, mut a: Act) fails { Fault } {
 
 /// What each action may say besides its own name.
 const FIELDS: [(str, str); 7] = [
-    ("go", "go way seconds"), ("open", "open seconds"), ("turn", "turn at round seconds"), ("show", "show")
+    ("go", "go way seconds walk"), ("open", "open seconds"), ("turn", "turn at round seconds"), ("show", "show")
     ("sound", "sound volume pitch"), ("count", "count by"), ("say", "say seconds web")
 ]
 
@@ -262,7 +270,11 @@ fn read_act(v: std.json.Value, mut d: Does) fails { Fault } {
     let a = Act {}
     a.seconds = given(v, "seconds", if which == 6 { 0.0 } else { 0.05 }, 3600.0, match which { 0 => 3.0, 6 => 4.0, _ => 1.0 })?
     match which {
-        0 => { a.deed = .Go; read_way(own, v.get_view("way"), mut a, mut d)? }
+        0 => {
+            a.deed = .Go
+            read_way(own, v.get_view("way"), mut a, mut d)?
+            if v.get_view("walk") is .Some(b) { a.walk = if flag(b, "walk")? { .Yes } else { .No } }
+        }
         1 => {
             a.deed = .Open
             just(own, "\"open\"", "move turn at")?
@@ -407,7 +419,23 @@ fn Live.does(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -
         let after = l.give(mut w, e, rules)?
         if before != after { step.changes.push(Change.Does { e, before, after }) }
     }
-    rows_reply(w, all, if rules.len() == 0 { "" } else { "Its rules run from now on. They start afresh on each visit, and what they do isn't saved." })
+    let note = if rules.len() == 0 { "" } else { "Its rules run from now on. They start afresh on each visit, and what they do isn't saved." }
+    for e in all {
+        if l.glides(w, e) { note.push(" It glides: none of its parts is called leg. If it is alive, give the library's creature \"walks\":true, or add \"walk\":true beside \"go\"."); break }
+    }
+    rows_reply(w, all, note)
+}
+
+/// Whether a rule takes it along the ground with nothing that says how.
+fn Live.glides(l: Live, w: bxr.World, e: bxr.Entity) -> bool {
+    let i = l.rules_at(e)
+    if i == NOWHERE || l.modelled(e) is .None { return false }
+    let along = false
+    for a in l.playing.does[i].acts {
+        if a.deed != .Go || a.walk != .Legs { continue }
+        for p in l.playing.does[i].points[a.first..a.first + a.many] { if math.Vec2.new(p.x, p.z).length() > 0.3 && p.y.abs() < 0.3 { along = true } }
+    }
+    along && !bxr.anim.Stride.new(w, e).has_legs()
 }
 
 /// Returns the rules as they were kept.
@@ -441,6 +469,7 @@ fn Live.place_rules(mut l: Live, mut w: bxr.World, move d: Does) {
     if i != NOWHERE {
         let old = l.playing.does.swap_remove(i) ?? Does { e: d.e, source: "" }
         lay(mut w, mut old)
+        for s in old.stride { s.rest(mut w) }
         lead(mut w, mut old, false)
         l.refit = true
         while !old.text.is_empty() { let t = old.text.pop() catch { std.NotFound => break }; t.despawn(mut w) }
@@ -625,12 +654,53 @@ fn lift(mut w: bxr.World, mut d: Does) -> bool {
         to.pos = to.pos.add(d.rest.rot.mul_vec3(by))
         to.rot = d.rest.rot.mul(q).normalize_or_identity()
     }
+    if !d.stride.is_empty() {
+        to.rot = d.swerve.mul(to.rot).mul(math.Quat.from_rotation_z(d.stride[0].roll)).normalize_or_identity()
+        to.pos.y += d.stride[0].bob
+    }
     match d.veil { .Not => {}, .Hidden => { to.shown = false }, .Shown => { to.shown = true } }
     let now = place_of(w, d.e)
     settle_at(mut w, d.e, now, to)
     d.drawn = place_of(w, d.e)
     d.away = to.pos != d.rest.pos || to.rot != d.rest.rot || to.shown != d.rest.shown
     now.shown != to.shown
+}
+
+/// Walks as far as its rule has just taken it, `by`, if it is one that walks. Returns whether it still has a
+/// foot in the air.
+fn Live.stroll(mut l: Live, mut w: bxr.World, i: u64, by: math.Vec3, dt: f32) -> bool {
+    let act = l.playing.does[i].going.act
+    let gait: Gait = if act == NOWHERE { .No } else { l.playing.does[i].acts[act].walk }
+    if gait == .No { return false }
+    if l.playing.does[i].stride.is_empty() {
+        if !l.playing.does[i].going.on { return false }
+        let e = l.playing.does[i].e
+        let s = bxr.anim.Stride.new(w, e)
+        if !s.has_legs() {
+            let (lo, hi) = l.box_of(w, e)
+            s.long = std.f32.max((hi.y - lo.y) * w.world_scale(e).y.abs() * 0.5, 0.02)
+        }
+        l.playing.does[i].stride.push(s)
+    }
+    let legs = l.playing.does[i].stride[0].has_legs()
+    if gait == .Legs && !legs { return false }
+    let level = math.Vec3.new(by.x, 0.0, by.z)
+    let rest = l.playing.does[i].rest.rot
+    let faces = l.playing.does[i].swerve.mul(rest)
+    if level.length() > 0.02 * dt {
+        faces = bxr.anim.turned_to(faces, level, bxr.anim.damp_factor(9.0, dt))
+        l.playing.does[i].swerve = faces.mul(rest.conjugate()).normalize_or_identity()
+    }
+    l.playing.does[i].stride[0].walk(mut w, level, faces, dt)
+    l.playing.does[i].stride[0].pace > 0.01
+}
+
+/// Its model has other parts now.
+fn Live.new_legs(mut l: Live, mut w: bxr.World, e: bxr.Entity) {
+    let i = l.rules_at(e)
+    if i == NOWHERE || l.playing.does[i].stride.is_empty() { return }
+    l.playing.does[i].stride[0].rest(mut w)
+    l.playing.does[i].stride[0].learn(w)
 }
 
 /// Something solid that a rule moves pushes what is in its way, if the world has physics. Only while it is under
@@ -643,7 +713,10 @@ fn lead(mut w: bxr.World, mut d: Does, on: bool) {
 
 /// Before an edit, or before the world is written down.
 fn Live.lay_all(mut l: Live, mut w: bxr.World) {
-    for i in 0..l.playing.does.len() { lay(mut w, mut l.playing.does[i]) }
+    for i in 0..l.playing.does.len() {
+        lay(mut w, mut l.playing.does[i])
+        for s in l.playing.does[i].stride { s.rest(mut w) }
+    }
 }
 
 /// And after it. An edit of a thing that its rules had hidden or moved has changed where it rests.
@@ -651,6 +724,7 @@ fn Live.lift_all(mut l: Live, mut w: bxr.World) {
     for i in 0..l.playing.does.len() {
         if !w.alive(l.playing.does[i].e) { continue }
         learn_rest(w, mut l.playing.does[i])
+        for s in mut l.playing.does[i].stride { s.learn(w); s.hold(mut w) }
         let _ = lift(mut w, mut l.playing.does[i])
     }
 }
@@ -682,6 +756,9 @@ fn forget(mut w: bxr.World, mut d: Does) {
     d.going = Going {}
     d.turning = Turning {}
     d.opening = Opening {}
+    for s in d.stride { s.rest(mut w) }
+    d.stride.clear()
+    d.swerve = math.Quat.IDENTITY
     d.says = NOWHERE
     for t in mut d.text { t.show(mut w, false) }
     for i in 0..d.rules.len() {
@@ -711,7 +788,9 @@ pub fn Live.play(mut l: Live, mut w: bxr.World, f: bxr.input.Frame) {
         if !w.alive(l.playing.does[i].e) { continue }
         l.playing.runs = true
         learn_rest(w, mut l.playing.does[i])
+        let was = l.playing.does[i].going.at
         let moving = dt > 0.0 && advance(mut l.playing.does[i], dt)
+        if dt > 0.0 && l.stroll(mut w, i, l.playing.does[i].going.at.sub(was), dt) { moving = true }
         lead(mut w, mut l.playing.does[i], moving)
         if lift(mut w, mut l.playing.does[i]) && l.playing.does[i].added { l.refit = true }
     }
