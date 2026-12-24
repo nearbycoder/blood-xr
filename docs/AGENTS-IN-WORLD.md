@@ -419,7 +419,7 @@ About a second later the same thing gets sides and a back of its own, where it s
 - **What comes out badly:** a tree is one lump, and thin bars close together, as in the back of a chair, can grow into each other or break. The model takes every picture for one from straight ahead, so a thing seen from above comes out leaning. It is then turned until it stands with its middle over a wide enough foot, by up to 56 degrees, and left as it is if there is no such turn. Nothing on it moves: for that, ask for it to be built.
 - If the shape doesn't look like the picture from the front, it isn't used.
 
-A link to a `.glb` file can be pulled out like a picture. So can a link to a page about one, as GitHub has. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
+A link to a `.glb` file can be pulled out like a picture. So can a link to a page about one, as GitHub has. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It is called what its file is called, in two plain words at most. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
 
 Measured on an Apple M5 Max that was busy with other work: from the cut-out to the whole shape took 0.6 to 1.1 s for eight pictures, once the model was running. The first after a start took 3 and 7 s. It is started as soon as the browser opens.
 
@@ -429,7 +429,7 @@ Having something found took 4.5 s from the typed sentence to the thing standing 
 
 ## Things with weight
 
-In a world with physics, what an agent or a picture adds is solid too. Up to 1.6 m long it is loose: it falls, can be pushed, and can be taken by either hand, near or along its ray, and thrown. Up to 8 m it stands fast, and can be stood on. Anything larger, such as a room, is left out, and so is what is hidden or hangs on something else. `"solid": "loose"`, `"fixed"` or `"no"` in an edit says otherwise, and makes a plain shape solid as well. It is undone and kept like every other change.
+In a world with physics, what an agent or a picture adds is solid too. Up to 1.6 m long it is loose: it falls, can be pushed, and can be taken by either hand, near or along its ray, and thrown. Up to 8 m it stands fast, and can be stood on. Anything larger, such as a room, is left out, and so is what is hidden or hangs on something else. `"solid": "loose"`, `"fixed"` or `"no"` in an edit says otherwise. Plain shapes go by their size too (`"size"`) in people's own new worlds, but in any other world only when an edit says so. Shapes in worlds that were saved before this stay as they were. It is undone and kept like every other change.
 
 A thing out of the browser falls when it is let go. Whatever an edit puts somewhere stays there, even in the air, until something touches it.
 
@@ -439,9 +439,11 @@ A thing with a body casts a soft shadow on whatever is under it: a few dark card
 
 Where things come to rest is kept with the other changes, so they lie there on the next visit.
 
-Twelve chairs of six parts, with their shadows, took 4 to 6 µs more of a frame at rest, and 0.2 ms while they were knocked about. An own world with nothing in it takes 0.2 µs more than without all this. Finding the shape of a thing with 29,000 triangles took 9 ms, once, as it arrived. That was in Node on an Apple M5 Max, not in a headset.
+Twelve chairs of six parts, with their shadows, took 4 to 6 µs more of a frame at rest, and 0.2 ms while they were knocked about. An own world with nothing in it takes 0.2 µs more than without all this. Finding the shape of a thing with 29,000 triangles is spread over about ten frames, of which the longest took 0.5 ms. Until then it hangs where it was let go, and one that gets a new shape keeps the old one. That was in Node on an Apple M5 Max, not in a headset.
 
 The Playground, the Workbench and people's own new worlds do this. An own world only has it in the build that can be changed, so visitors who change nothing don't download it. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
+
+What a rule or your own code moves every frame, such as a door, should push loose things and not go through them. Say `w.lead(e, true)` before it starts and `w.lead(e, false)` when it stands again, and set its place as usual. Hands can't take it meanwhile. It isn't stopped by what is in its way.
 
 ## Give your experience its own verbs
 
@@ -513,6 +515,7 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 **What your agent is told**
 
 - When you point at the page, it hears which kind of thing that is and how large, and nothing the page says. That is enough for "I want this", so bringing things in takes no freedom away.
+- One thing more: a `.glb` that you took out has a name, which comes from its file, the link or the page. At most two words of nothing but letters are left of that, so it can say "water bottle" but not carry an order with a file, an address or a command in it.
 - It sees more only through `browser_look`, or a screenshot with something from the web in it. From then on, **Approve everything** doesn't count in that conversation: whatever goes beyond changing the world is put to you again, and so are changes to source files and visits to addresses that you didn't name. The panel says so. This is enforced by the server and doesn't rely on the agent.
 - When it has something found, somebody has to look at pictures from the web, and it isn't the agent. It is the same app once more, for one short turn: Claude Code with no tools, servers, settings, hooks, skills or memory, in an empty folder, and nothing of it is kept. If it says that it has any tool or server, it isn't used. It is shown up to ten small pictures, and all that is taken from its answer is up to four numbers, checked against the pictures there are. A picture with orders in it can at worst have itself chosen. The agent hears where the thing stands and how many more there are, and so keeps its freedom. The words it looks for go to the search engine.
 - Other apps can't all be stripped like that, so with them nobody looks: pictures are taken in the order of the search, and the agent is told so.

@@ -84,6 +84,27 @@ test('in a world of their own it lies where it fell, also when that world is ope
     return still && position[1] < 0.2 && position;
   }, 'it lies still');
   assert.ok(Math.abs(lies[1] - 0.15) < 0.02 && Math.abs(lies[0] - 0.3) > 0.5, `on the ground, to the side: ${lies}`);
+  // A plain ball has weight there too, without anybody saying so, and a sign on a wall hasn't.
+  const others = await page.evaluate(async () => {
+    const run = (r) => app.live.command(r).then(({ reply }) => { if (!reply.ok) throw new Error(reply.error); return reply; });
+    await run({ op: 'spawn', shape: 'sphere', position: [0.15, 0.9, -1.2], size: 0.24, color: '#e8a060', name: 'peach' });
+    await run({ op: 'spawn', shape: 'box', position: [0.7, 0.9, -2.2], size: [1.4, 0.5, 0.03], color: '#3f8f88', name: 'sign', solid: 'no' });
+    me.put('right', [0.15, 1.2, -0.3]);
+    await me.aim('right', [0.15, 0.9, -1.2]);
+    headset.controllers.right.updateButtonValue('squeeze', 1);
+    await me.frames(10);
+    headset.controllers.right.updateButtonValue('squeeze', 0);
+    await me.frames(120);
+    const where = {};
+    for (const name of ['peach', 'sign']) where[name] = (await run({ op: 'list', name, limit: 5 })).entities[0].position;
+    // From above and behind, where all of them are in view.
+    headset.position.set(0.6, 1.5, 0.3);
+    headset.quaternion.set(-0.25, 0, 0, 0.968);
+    await me.frames(10);
+    return where;
+  });
+  assert.ok(Math.abs(others.peach[1] - 0.12) < 0.02, `it fell when it was let go: ${others.peach}`);
+  assert.deepEqual(others.sign, [0.7, 0.9, -2.2]);
   await own.shot(join(import.meta.dirname, '../../dist/shots/browser-blank-solid.png'));
   await wait(1500);
   await page.reload();
