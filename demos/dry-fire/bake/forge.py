@@ -139,6 +139,32 @@ class Chunk:
         r.tri[:, :, ALONG] = unit(r.tri[:, :, ALONG])
         return r
 
+    def shut(self, point, normal, finish='steel', shade=0.0):
+        """The same with flat lids where cut() has opened it. Each hole must be about round."""
+        n = unit(normal)
+        on = np.abs((self.tri[:, :, AT] - np.asarray(point, float)) @ n) < 2e-7
+        rim = []
+        for a in range(3):
+            b = (a + 1) % 3
+            k = on[:, a] & on[:, b]
+            rim.append(np.stack([self.tri[k, a, AT], self.tri[k, b, AT]], 1))
+        rim = np.concatenate(rim)
+        # Edges that share a corner go round the same hole.
+        hole = np.arange(len(rim))
+        ends = np.round(rim / 2e-6).astype(np.int64)
+        seen = {}
+        for i, pair in enumerate(ends):
+            for corner in map(tuple, pair):
+                hole[hole == hole[i]] = hole[seen.setdefault(corner, i)]
+        out = self
+        for i, (a, b) in enumerate(rim):
+            middle = rim[hole == hole[i]].mean((0, 1))
+            if np.dot(np.cross(a - middle, b - middle), n) > 0:
+                a, b = b, a
+            if np.linalg.norm(np.cross(a - middle, b - middle)) > 1e-10:
+                out = out + quad(middle, a, b, middle, finish, (shade,) * 4).take(slice(0, 1))
+        return out
+
     def box(self, low, high):
         """What lies in a box, cut at its sides. None leaves a side open."""
         out = self
@@ -583,7 +609,7 @@ class Pictures:
         elif ao != orm:
             self.finish[:, :, 0] = fit(load(ao))[:, :, 0]
 
-    def heal(self, *boxes, flat=True, lean=True):
+    def heal(self, *boxes, lean=True):
         """Fills boxes (left, top, right, bottom, from 0 to 1) from what is round them, with their grain, or with
         that at a place given after them."""
         for l, t, r, b, *grain in boxes:

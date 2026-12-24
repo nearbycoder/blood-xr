@@ -317,10 +317,10 @@ vec3 fine(vec3 tint, vec3 flat_n, vec4 tangent, vec3 v) {
   highp vec3 axis = abs(cross(dFdx(v_local), dFdy(v_local)));
   highp vec2 q = (axis.y > max(axis.x, axis.z) ? v_local.xz : axis.x > axis.z ? v_local.zy : v_local.xy) / m_params.z;
   vec4 grain = texture(u_noise, q);
-  float smear = texture(u_noise, q * 0.11 + 0.37).g - 0.5;
-  slope += (grain.ba - 0.5) * m_params.w * mix(0.55, 0.22, metal);
+  float smear = texture(u_noise, q * 0.035 + 0.37).g - 0.5;
+  slope += (grain.ba - 0.5) * m_params.w * mix(0.09, 0.04, metal);
   // Metal shows where it was touched. The rest is only a little uneven.
-  float rough = finish.g * m_info.w + ((grain.g - 0.5) * 0.30 + smear * mix(0.10, 0.34, metal)) * m_params.w * finish.g;
+  float rough = finish.g * m_info.w + ((grain.g - 0.5) * 0.18 + smear * mix(0.10, 0.34, metal)) * m_params.w * finish.g;
   rough = clamp(rough, 0.10, 1.0);
   base *= 1.0 + (grain.g - 0.5) * 0.35 * m_params.w * (1.0 - metal);
 

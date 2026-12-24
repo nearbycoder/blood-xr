@@ -119,7 +119,7 @@ export async function assemble({ keep = false } = {}) {
   copy('LICENSE');
   copy('site', (path) => !/\.html$|worlds\.json$/.test(path) && !PAGES.includes(path.slice('site/'.length)));
   for (const w of worlds) {
-    copy(`demos/${w.id}`, (path) => !/\.(blood|mjs|lock|md)$/.test(path));
+    copy(`demos/${w.id}`, (path) => !/\.(blood|mjs|lock|md|py)$|\/bake$|\/look\.html$/.test(path));
   }
 
   // The site's own folders move up one level.
