@@ -19,6 +19,10 @@ pub struct Mouse {
     over: f32 = 0.0
     into: u64 = 99
     side: f32 = 1.0
+    /// Doses asked for on top of the first.
+    more: f32 = 0.0
+    /// Sent off again as soon as it is home.
+    again: u64 = 9999
     pub hover: u64 = 9999
     was: math.Vec3 = math.Vec3.ZERO
     vel: math.Vec3 = math.Vec3.ZERO
@@ -71,14 +75,20 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
     let far: f32 = 7.0
     if hit is .Some(h) { far = h.distance; w.point_at(h.distance) }
     let busy = g.menu.up() || g.menu.over_corner(from, dir) || w.rig.size < 0.5
+    // Whatever is behind the book can't be reached through it.
+    let reading = g.book.lifted
     let over = NOBODY
     if hit is .Some(h) { over = g.things.of(h.body) }
     if over == NOBODY && !busy { over = nearest(g, from, dir, far) }
     let flying = over != NOBODY && g.things.all[over].fly >= 0.0
-    g.mouse.hover = if busy || flying { NOBODY } else { over }
+    g.mouse.hover = if busy || flying || reading { NOBODY } else { over }
 
     if a.grab.down && !busy && g.mouse.thing == NOBODY {
         g.calm = 0.0
+        if g.book.lifted {
+            if g.book.hit(from, dir) is .None { g.book.lifted = false; w.sound(g.snd.page, BOOK, 0.5, 1.1) } else { click_on(mut g, mut w, from, dir, hit) }
+            return
+        }
         if g.wonders.prick(from, dir) { return }
         if over != NOBODY && !flying {
             g.mouse.thing = over
@@ -86,7 +96,10 @@ fn use_mouse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, a: bxr.interact.
             g.mouse.since = 0.0
             g.mouse.dir = dir
             if hit is .Some(h) { g.mouse.hit = h.point }
-        } else if over == NOBODY { click_on(mut g, mut w, from, dir, hit) }
+        } else if flying {
+            // Clicked again on its way: a second dose while it is there.
+            if g.things.all[over].what == .Glass { if g.things.all[over].fly < 5.0 { g.mouse.more += 1.0 } else { g.mouse.again = over }; w.sound(bxr.abi.SND_CLICK, from.add(dir), 0.3, 1.9) }
+        } else { click_on(mut g, mut w, from, dir, hit) }
     }
     let i = g.mouse.thing
     if i == NOBODY { return }
@@ -155,7 +168,7 @@ priv fn carry(mut g: Game, f: bxr.input.Frame, i: u64, hit: Option<bxr.phys.RayH
     let pours = own && into != NONE && g.mouse.over > 0.45
     let dips = what == .Glass && !own && into == POT_IS
     // Tips as far as it takes to run, and then a little further as it empties.
-    let need = if own { pour_angle(g, i) } else { 1.9f32 }
+    let need = if own { pour_angle(g, i, g.mouse.side) + std.f32.clamp((g.mouse.over - 1.2) * 0.12, 0.0, 0.4) } else { 1.9f32 }
     let want = if key || pours { need } else { g.mouse.wheel }
     g.mouse.tilt = bxr.anim.damp(g.mouse.tilt, want, if want > g.mouse.tilt { 5.0 } else { 9.0 }, dt)
     let rot = g.mouse.rot
@@ -202,13 +215,13 @@ priv fn pouring(tall: f32, mouth: f32, tilt: f32, side: f32) -> bxr.input.Pose {
 }
 
 /// How far glass `i` has to lean for its liquid to just run.
-priv fn pour_angle(g: Game, i: u64) -> f32 {
+priv fn pour_angle(g: Game, i: u64, side: f32) -> f32 {
     let v = g.things.all[i].index
     let f = g.things.forms[g.things.vessels[v].form]
     let share = g.things.vessels[v].full(g.things.forms)
     let a: f32 = 0.3
     while a < 2.6 {
-        let up = v3(std.f32.sin(a), std.f32.cos(a), 0.0)
+        let up = v3(side * std.f32.sin(a), std.f32.cos(a), 0.0)
         if f.level(up, share) - f.lip(up).dot(up) > 0.008 { return a }
         a += 0.08
     }
@@ -230,7 +243,12 @@ priv fn mill_pose(g: Game, a: f32) -> bxr.input.Pose {
 
 /// A click on something that isn't loose.
 priv fn click_on(mut g: Game, mut w: bxr.World, from: math.Vec3, dir: math.Vec3, hit: Option<bxr.phys.RayHit>) {
-    if book_hit(from, dir) is .Some(q) { if hit is .Some(h) && h.distance < q.1 - 0.08 {} else { g.book.turn(mut w, g.snd, q.0 == 1); return } }
+    // The first click holds the book up to be read, the next ones turn its pages, and one beside it puts it back.
+    if g.book.hit(from, dir) is .Some(q) {
+        if g.book.lifted { g.book.turn(mut w, g.snd, q.0 == 1); return }
+        let behind = if hit is .Some(h) { h.distance < q.1 - 0.08 } else { false }
+        if !behind { g.book.lifted = true; w.sound(g.snd.page, BOOK, 0.6, 0.8); return }
+    }
     if near_ray(from, dir, BELL.add(v3(0.0, 0.14, 0.0)), 0.06) { ring(mut g, mut w, 1.0); return }
     if near_ray(from, dir, g.cat.face(), 0.07) || near_ray(from, dir, cat_pose().point(v3(0.0, 0.12, 0.0)), 0.10) { g.pet = 1.4; return }
     if near_ray(from, dir, SKULL.add(v3(0.0, 0.07, 0.0)), 0.09) { g.tools.speak(0.5); for i in 0..3u64 { w.sound(g.snd.clack, SKULL, 0.5, 0.8 + 0.2 * i.to_f32()) }; return }
@@ -259,6 +277,7 @@ fn send(mut g: Game, mut w: bxr.World, i: u64) {
     g.things.all[i].fly = 0.0
     g.things.all[i].from = g.things.all[i].pose
     g.things.all[i].hand = 2
+    if what == .Solid && g.things.all[i].fresh { g.things.all[i].fresh = false; g.things.restock(g.things.all[i].index) }
     if what == .Glass { g.things.all[i].mood = g.things.vessels[g.things.all[i].index].mix.volume }
 }
 
@@ -283,7 +302,7 @@ fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
                 let to = over.add(v3(0.0, 0.06, 0.0))
                 let q = from.pos.lerp(to, k).add(v3(0.0, std.f32.sin(k * std.f32.PI) * (0.12 + from.pos.distance(to) * 0.22), 0.0))
                 hold_thing(mut g, i, bxr.input.Pose { pos: q, rot: from.rot.mul(math.Quat.from_rotation_x(k * 5.0)) })
-                if k >= 1.0 { g.things.all[i].fly = -1.0; g.things.all[i].fresh = false; g.things.restock(g.things.all[i].index); let_go(mut g, i, v3(0.0, -1.0, 0.0), v3(4.0, 0.0, 0.0)) }
+                if k >= 1.0 { g.things.all[i].fly = -1.0; let_go(mut g, i, v3(0.0, -1.0, 0.0), v3(4.0, 0.0, 0.0)) }
             }
             .Glass => {
                 let v = g.things.all[i].index
@@ -305,8 +324,9 @@ fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
                 }
                 // Pours one dose of a bottle, or all of a glass.
                 let dose = if g.things.vessels[v].stock != NONE { form.litres * 0.74 / DOSES } else { 9.0 }
-                let done = g.things.all[i].mood - volume >= dose || volume < 0.003 || t > 4.5
-                if t >= 0.5 && !done { g.things.all[i].fly = std.f32.max(t, 0.5); g.things.all[i].lean = bxr.anim.damp(g.things.all[i].lean, pour_angle(g, v) + 0.05, 9.0, f.dt) }
+                if t < 0.05 { g.mouse.more = 0.0 }
+                let done = g.things.all[i].mood - volume >= dose * (1.0 + g.mouse.more) || volume < 0.003 || t > 4.5 + g.mouse.more * 0.4
+                if t >= 0.5 && !done { g.things.all[i].fly = std.f32.max(t, 0.5); g.things.all[i].lean = bxr.anim.damp(g.things.all[i].lean, pour_angle(g, v, side) + 0.05 + std.f32.max(t - 1.0, 0.0) * 0.12, 9.0, f.dt) }
                 if t < 0.5 { g.things.all[i].lean = 0.0 }
                 if done && g.things.all[i].fly < 5.0 { g.things.all[i].fly = 5.0 }
                 let back = g.things.all[i].fly - 5.0
@@ -314,7 +334,12 @@ fn fly(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
                 let pose = pouring(form.tall, form.mouth, g.things.all[i].lean, side)
                 let q = if t < 0.5 { arch_to(from.pos, rest, k) } else if back < 0.0 { rest.lerp(over.add(v3(side * 0.05, 0.05, 0.0)).sub(pose.pos), smooth_step(g.things.all[i].lean * 1.5)) } else { arch_to(rest, from.pos.add(v3(0.0, 0.004, 0.0)), smooth_step((back - 0.12) / 0.5)) }
                 hold_thing(mut g, i, bxr.input.Pose { pos: q, rot: pose.rot })
-                if back > 0.66 { g.things.all[i].fly = -1.0; g.things.all[i].lean = 0.0; let_go(mut g, i, math.Vec3.ZERO, math.Vec3.ZERO) }
+                if back > 0.66 {
+                    g.things.all[i].fly = -1.0
+                    g.things.all[i].lean = 0.0
+                    let_go(mut g, i, math.Vec3.ZERO, math.Vec3.ZERO)
+                    if g.mouse.again == i { g.mouse.again = NOBODY; send(mut g, mut w, i); g.things.all[i].from = from }
+                }
             }
             .Rod => {
                 let there = stir_pose(t * 7.0)

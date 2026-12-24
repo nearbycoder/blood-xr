@@ -1,0 +1,388 @@
+/// Whole visits, with frames made up as a page or a headset would send them.
+namespace apothecary
+
+struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32> }
+
+fn start(mode: u32, blend: u32 = 0) -> Sim {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.mode = mode
+    f.blend = blend
+    f.dt = 1.0 / 90.0
+    f.head = if mode == bxr.abi.MODE_FLAT { bxr.input.Pose { pos: v3(0.0, 1.5, 0.3), rot: math.Quat.from_rotation_x(-0.46) } } else { still(v3(0.0, 1.6, 0.0)) }
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.IDENTITY }
+    f.views[0].proj.x_axis.x = 0.9
+    f.views[0].proj.y_axis.y = 1.6
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    Sim {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn tick(mut s: Sim) {
+    s.f.time += s.f.dt
+    let f = s.f
+    s.w.rig.apply(mut f)
+    s.w.begin()
+    update(mut s.g, mut s.w, f)
+    s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+}
+
+fn run(mut s: Sim, seconds: f32) { for _ in 0..(seconds / s.f.dt).to_u64() { tick(mut s) } }
+
+/// Where the page's camera is in the world, which stands back on a tall screen.
+fn cursor(mut s: Sim, at: math.Vec3) {
+    let head = s.w.rig.to_world(s.f.head)
+    let l = head.rot.conjugate().mul_vec3(at.sub(head.pos))
+    s.f.desktop.cursor = math.Vec2.new(l.x / -l.z * 0.9, l.y / -l.z * 1.6)
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = 3
+}
+
+fn button(mut s: Sim, down: bool) {
+    s.f.hands[1].trigger = if down { 1.0 } else { 0.0 }
+    s.f.hands[1].buttons = if down { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+fn click(mut s: Sim, at: math.Vec3) {
+    cursor(mut s, at); button(mut s, false); tick(mut s); tick(mut s)
+    button(mut s, true); tick(mut s); tick(mut s)
+    button(mut s, false); tick(mut s)
+}
+
+fn place_of(s: Sim, i: u64) -> math.Vec3 { s.g.things.all[i].pose.pos }
+
+/// The piece of an ingredient that lies ready in its dish.
+fn ready(s: Sim, kind: u64) -> u64 {
+    for i in 0..s.g.things.all.len() {
+        if s.g.things.all[i].what == .Solid && s.g.things.all[i].index == kind && s.g.things.all[i].here { return i }
+        if s.g.things.all[i].what == .Glass && s.g.things.vessels[s.g.things.all[i].index].stock == kind && s.g.things.all[i].here { return i }
+    }
+    assert false
+    0
+}
+
+fn tool_at(s: Sim, what: What) -> u64 {
+    for i in 0..s.g.things.all.len() { if s.g.things.all[i].what == what { return i } }
+    assert false
+    0
+}
+
+/// Holds a controller so that what it grips is at `at`, turned by `rot`.
+fn hold(mut s: Sim, hand: u64, at: math.Vec3, rot: math.Quat, squeeze: bool) {
+    // The gloved fingers are ahead of the grip and under it.
+    let local = s.w.rig.to_room(bxr.input.Pose { pos: at.add(rot.mul_vec3(v3(0.0, 0.044, 0.052))), rot })
+    let k = s.f.hands[hand].aim.pos
+    s.f.hands[hand].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[hand].tracked = 3
+    s.f.hands[hand].linear_vel = local.pos.sub(k).scale(1.0 / s.f.dt)
+    s.f.hands[hand].aim = local
+    s.f.hands[hand].grip = local
+    s.f.hands[hand].squeeze = if squeeze { 1.0 } else { 0.0 }
+    s.f.hands[hand].buttons = if squeeze { bxr.abi.BTN_SQUEEZE } else { 0 }
+}
+
+fn glide(mut s: Sim, hand: u64, a: math.Vec3, b: math.Vec3, seconds: f32, squeeze: bool) {
+    let n = (seconds * 90.0).to_u64()
+    for i in 0..n { hold(mut s, hand, a.lerp(b, (i + 1).to_f32() / n.to_f32()), math.Quat.IDENTITY, squeeze); tick(mut s) }
+}
+
+const ALL_MODES: [u32; 3] = [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR, bxr.abi.MODE_AR]
+
+test "left alone, everything keeps still where it was put" {
+    for mode in ALL_MODES {
+        let s = start(mode)
+        s.g.wishes.naughty = false
+        run(mut s, 6.0)
+        for i in 0..s.g.things.all.len() {
+            if !s.g.things.all[i].here { continue }
+            let d = place_of(s, i).distance(s.g.things.all[i].home.pos)
+            if d > 0.03 { let what = s.g.things.all[i].index; let p = place_of(s, i); let h = s.g.things.all[i].home.pos; dbg("mode $mode thing $i of $what is $d away: ${p.x} ${p.y} ${p.z} from ${h.x} ${h.y} ${h.z}") }
+            assert d < 0.03
+        }
+        assert s.g.broken == 0
+        assert s.g.found.count() == 0
+    }
+}
+
+test "every ingredient, clicked twice on a page, does its own wonder" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.4)
+    s.f.dt = 1.0 / 45.0
+    for kind in 0..KINDS {
+        s.g.found.bits = 0
+        s.g.bell_wait = 0.0
+        ring(mut s.g, mut s.w, 1.0)
+        run(mut s, 0.6)
+        for _ in 0..2u64 {
+            let i = ready(s, kind)
+            click(mut s, place_of(s, i))
+            run(mut s, 2.6)
+        }
+        run(mut s, 4.5)
+        let n = s.g.found.count()
+        if n < 1 { let m = s.g.pot.mix; let q = m.strength(); dbg("$kind found nothing: strength $q") }
+        assert n >= 1
+    }
+}
+
+test "a controller carries a frog to the pot, and a bottle pours into it" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.2)
+    let k = ready(s, FROG)
+    let at = place_of(s, k)
+    glide(mut s, 1, at.add(v3(0.0, 0.0, 0.3)), at, 0.5, false)
+    glide(mut s, 1, at, at, 0.15, true)
+    assert s.g.held[1] == k
+    glide(mut s, 1, at, at.add(v3(0.0, 0.25, 0.0)), 0.4, true)
+    glide(mut s, 1, at.add(v3(0.0, 0.25, 0.0)), POT.add(v3(0.0, 0.42, 0.0)), 0.5, true)
+    glide(mut s, 1, POT.add(v3(0.0, 0.42, 0.0)), POT.add(v3(0.0, 0.42, 0.0)), 0.15, false)
+    run(mut s, 0.6)
+    assert s.g.held[1] == NOBODY
+    assert s.g.pot.mix.doses[HOP] > 0.5
+
+    // A bottle, tipped further and further over it.
+    let b = ready(s, INK)
+    let q = place_of(s, b)
+    glide(mut s, 1, q.add(v3(0.0, 0.0, 0.3)), q, 0.5, false)
+    glide(mut s, 1, q, q, 0.15, true)
+    assert s.g.held[1] == b
+    let up = q.add(v3(0.0, 0.30, 0.1))
+    glide(mut s, 1, q, up, 0.4, true)
+    let over = POT.add(v3(0.10, 0.44, 0.0))
+    glide(mut s, 1, up, over, 0.5, true)
+    let before = s.g.pot.mix.volume
+    for i in 0..220u64 { hold(mut s, 1, over, math.Quat.from_rotation_z(std.f32.min(i.to_f32() * 0.02, 2.4)), true); tick(mut s) }
+    assert s.g.pot.mix.volume > before
+    let had = s.g.things.vessels[s.g.things.all[b].index].mix.volume
+    assert had < 0.2 * s.g.things.forms[s.g.things.vessels[s.g.things.all[b].index].form].litres
+}
+
+test "an open hand picks things up too" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.2)
+    let k = ready(s, COIN)
+    let at = place_of(s, k)
+    for i in 0..60u64 { pinch(mut s, 1, at.add(v3(0.0, 0.10 - i.to_f32() * 0.0016, 0.0)), false); tick(mut s) }
+    for i in 0..60u64 { pinch(mut s, 1, at.add(v3(0.0, i.to_f32() * 0.004, 0.0)), true); tick(mut s) }
+    assert s.g.held[1] == k
+    assert place_of(s, k).y > at.y + 0.12
+}
+
+fn put_joint(mut s: Sim, hand: u64, joint: u64, at: math.Vec3) {
+    let k = (hand * bxr.abi.JOINT_COUNT + joint) * bxr.abi.JOINT_STRIDE
+    s.f.joint_words[k] = at.x
+    s.f.joint_words[k + 1] = at.y
+    s.f.joint_words[k + 2] = at.z
+    s.f.joint_words[k + 6] = 1.0
+    s.f.joint_words[k + 7] = 0.008
+}
+
+/// An open hand that points away from the person, its index fingertip at `there`.
+fn pinch(mut s: Sim, hand: u64, there: math.Vec3, closed: bool) {
+    let at = s.w.rig.to_room(still(there)).pos
+    s.f.hands[hand].kind = bxr.abi.HAND_TRACKED_HAND
+    s.f.hands[hand].tracked = 7
+    let wrist = at.add(v3(0.02, 0.0, 0.185))
+    s.f.hands[hand].grip = still(wrist)
+    s.f.hands[hand].aim = still(at)
+    put_joint(mut s, hand, 0, wrist)
+    for i in 0..4u64 {
+        let zs: [f32; 5] = [-0.03, -0.095, -0.14, -0.165, -0.185]
+        for k in 0..5u64 { put_joint(mut s, hand, 5 + i * 5 + k, wrist.add(v3(-0.02 + i.to_f32() * 0.02, 0.0, zs[k]))) }
+    }
+    let base = wrist.add(v3(-0.03, -0.01, -0.02))
+    let end = at.add(if closed { v3(0.0, -0.008, 0.0) } else { v3(-0.06, 0.0, 0.06) })
+    for k in 0..4u64 { put_joint(mut s, hand, 1 + k, base.lerp(end, k.to_f32() / 3.0)) }
+}
+
+test "a thrown glass breaks where it lands, and what was in it lies there" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.2)
+    let k = ready(s, SOAP)
+    let at = place_of(s, k)
+    glide(mut s, 1, at.add(v3(0.0, 0.0, 0.3)), at, 0.5, false)
+    glide(mut s, 1, at, at, 0.15, true)
+    glide(mut s, 1, at, v3(0.5, 1.5, 0.1), 0.5, true)
+    glide(mut s, 1, v3(0.5, 1.5, 0.1), v3(0.9, 1.7, 0.5), 0.12, true)
+    hold(mut s, 1, v3(0.9, 1.7, 0.5), math.Quat.IDENTITY, false)
+    run(mut s, 2.0)
+    assert s.g.broken == 1
+    assert !s.g.things.all[k].here
+    let wet: f32 = 0.0
+    for q in s.g.puddles.all { wet += q.mix.volume }
+    assert wet > 0.02
+    // A new one takes its place, and the bell takes the puddle.
+    ring(mut s.g, mut s.w, 1.0)
+    run(mut s, 1.0)
+    assert s.g.things.all[k].here && s.g.things.all[k].home.pos.distance(place_of(s, k)) < 0.03
+}
+
+test "the first wonders run their course, and the room is itself again after the bell" { runs_its_course(0, 10) }
+test "the next wonders run their course too" { runs_its_course(10, 20) }
+test "and the ones after that" { runs_its_course(20, 30) }
+test "and the last, up to the great work" { runs_its_course(30, FINDINGS) }
+
+fn runs_its_course(first: u64, end: u64) {
+    let base = afternoon()
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.2)
+    // Fewer frames than a headset would show, so that all of them fit in a test.
+    s.f.dt = 1.0 / 45.0
+    for i in first..end {
+        assert tool(mut s.g, mut s.w, "wonder", "{\"number\":$i}") == ALL[i].name
+        run(mut s, 2.0)
+        assert s.out[bxr.abi.OUT_DRAWS] < 150
+        assert s.out[bxr.abi.OUT_TRIANGLES] < 300_000
+        for k in 0..s.g.things.all.len() { let q = place_of(s, k); assert q.length() < 200.0 }
+        s.g.bell_wait = 0.0
+        ring(mut s.g, mut s.w, 1.0)
+        run(mut s, 2.6)
+        if (s.g.gravity - 1.0).abs() > 0.01 { let v = s.g.gravity; dbg("$i left gravity at $v") }
+        assert (s.g.gravity - 1.0).abs() < 0.01 && s.g.size == 1.0
+        if (s.w.env.exposure - base.exposure).abs() > 0.05 { let v = s.w.env.exposure; dbg("$i left exposure at $v") }
+        assert (s.w.env.exposure - base.exposure).abs() < 0.05
+    }
+}
+
+test "somebody turned small stands on the bench, walks there, and comes back to where they were" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    let before = s.w.rig.to_world(s.f.head).pos
+    let _ = tool(mut s.g, mut s.w, "wonder", "{\"number\":13}")
+    run(mut s, 1.5)
+    assert s.g.size < 0.2
+    let eye = s.w.rig.to_world(s.f.head).pos
+    assert eye.y > TOP + 0.08 && eye.y < TOP + 0.26
+    s.f.hands[0].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[0].tracked = 3
+    s.f.hands[0].stick = v2(0.0, 1.0)
+    run(mut s, 1.0)
+    let walked = s.w.rig.to_world(s.f.head).pos.distance(eye)
+    s.f.hands[0].stick = v2(0.0, 0.0)
+    assert walked > 0.05
+    s.g.bell_wait = 0.0
+    ring(mut s.g, mut s.w, 1.0)
+    run(mut s, 2.0)
+    assert s.g.size == 1.0
+    assert s.w.rig.to_world(s.f.head).pos.distance(before) < 0.15
+}
+
+test "with the menu open nothing goes on" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    s.g.menu.open(mut s.w, .Main)
+    s.g.pot.mix.season(MOSS, 1.0)
+    s.g.pot.mix.season(MOSS, 1.0)
+    run(mut s, 8.0)
+    assert s.g.found.count() == 0
+    s.g.menu.open(mut s.w, .None)
+    run(mut s, 8.0)
+    assert s.g.found.has(VINES)
+}
+
+test "no frame allocates once warm: tossing, stirring and pouring on a page" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.5)
+    // Finding something new writes in the book, which may.
+    s.g.found.bits = (1u64 << FINDINGS) - 1
+    let before: u64 = 0
+    for round in 0..4u64 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        for kind in [MOSS, FROG, INK, SNOW] {
+            let i = ready(s, kind)
+            click(mut s, place_of(s, i))
+            run(mut s, 1.0)
+        }
+        let r = tool_at(s, .Rod)
+        click(mut s, place_of(s, r))
+        run(mut s, 14.0)
+    }
+    let made = std.perf.heap_allocs() - before
+    if made > 0 { dbg("$made allocations") }
+    assert made == 0
+}
+
+test "no frame allocates once warm: hands, the first wonders and the bell" { stays_warm(0, 13) }
+test "no frame allocates once warm: hands, more wonders and the bell" { stays_warm(13, 26) }
+test "no frame allocates once warm: hands, the last wonders and the bell" { stays_warm(26, FINDINGS) }
+
+fn stays_warm(first: u64, end: u64) {
+    let s = start(bxr.abi.MODE_VR)
+    s.g.found.bits = (1u64 << FINDINGS) - 1
+    let before: u64 = 0
+    for round in 0..3u64 {
+        for i in first..end {
+            s.g.last = s.g.pot.mix
+            s.g.found.bits = (1u64 << FINDINGS) - 1
+            let made: u64 = 0
+            wonder(mut s.g, mut s.w, i, 1.0, s.g.pot.surface())
+            for k in 0..110u64 {
+                let t = k.to_f32() / 90.0
+                hold(mut s, 0, v3(std.f32.sin(t * 1.9) * 0.5 - 0.3, 1.05, -0.5 + std.f32.cos(t * 2.3) * 0.25), math.Quat.IDENTITY, k % 60 > 30)
+                hold(mut s, 1, v3(std.f32.cos(t * 2.1) * 0.6, 1.02, -0.5 + std.f32.sin(t * 2.9) * 0.25), math.Quat.IDENTITY, k % 50 > 20)
+                let written = s.g.tag.written
+                before = std.perf.heap_allocs()
+                tick(mut s)
+                // Words are strings, so a frame that writes a new tag may make some. No other may.
+                if s.g.tag.written == written { let more = std.perf.heap_allocs() - before; made += more; if round == 2 && more > 0 { let h = s.g.held[0]; let j = s.g.held[1]; dbg("wonder $i frame $k: $more, holding $h $j") } }
+            }
+            if round == 2 && made > 0 { dbg("$i: $made allocations") }
+            if round == 2 { assert made == 0 }
+        }
+        s.g.bell_wait = 0.0
+        ring(mut s.g, mut s.w, 1.0)
+        run(mut s, 1.0)
+    }
+}
+
+test "new code takes over a room as it is" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    let _ = s.g.found.add(VINES)
+    s.g.pot.mix.season(HONEY, 1.0)
+    s.g.wishes.naughty = false
+    let kept = keep(s.g)
+    let n = start(bxr.abi.MODE_VR)
+    assert tool(mut n.g, mut n.w, "@load", kept) == "loaded"
+    assert n.g.found.has(VINES) && n.g.found.count() == 1
+    assert (n.g.pot.mix.doses[STICKY] - s.g.pot.mix.doses[STICKY]).abs() < 0.001
+    assert !n.g.wishes.naughty && n.g.wishes.sizes
+    run(mut n, 0.5)
+}
+
+test "an agent mixes, asks and tidies, and is told what it got wrong" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    assert tool(mut s.g, mut s.w, "mix", "{\"ingredients\":\"moss, moss\"}").starts_with("In went moss, moss")
+    run(mut s, 8.0)
+    assert s.g.found.has(VINES)
+    assert tool(mut s.g, mut s.w, "mix", "{\"ingredients\":\"gravel\"}").starts_with("None of those")
+    assert tool(mut s.g, mut s.w, "wonder", "{\"number\":99}").starts_with("\"number\"")
+    assert tool(mut s.g, mut s.w, "found", "{}").starts_with("1 of 38")
+    assert tool(mut s.g, mut s.w, "tidy", "{}") == "The room is in order."
+    assert tool(mut s.g, mut s.w, "dance", "{}") == ""
+}
+
+test "every drawing in the book is its own" {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let _ = g
+    let seen: Vec<u64> = []
+    for i in 0..FINDINGS {
+        let p = Pen {}
+        p.draw(i)
+        let n = p.verts.len()
+        assert n > 20
+        let same: u64 = 0
+        for k in seen { if k == n { same += 1 } }
+        assert same < 4
+        seen.push(n)
+    }
+}
