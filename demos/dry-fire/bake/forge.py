@@ -6,7 +6,7 @@ import io, json, math, os, struct, sys
 
 sys.path.append(os.path.expanduser('~/Library/Python/3.9/lib/python/site-packages'))
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 # Apple's matrix code sets flags for nothing.
 np.seterr(all='ignore')
@@ -617,6 +617,32 @@ class Pictures:
             x0, y0, x1, y1 = int(l * n), int(t * n), math.ceil(r * n), math.ceil(b * n)
             for picture in (self.colour, self.finish) + ((self.shape,) if lean else ()):
                 fill(picture, x0, y0, x1, y1, [int(g * n) for g in grain])
+
+    def rub(self, *lines):
+        """Takes writing out of wood that has a figure of its own. Each line (x, y, x, y, how far round it, and the way
+        to a clean place, all from 0 to 1) is covered with what is at that place, soft at its edge."""
+        was = [np.array(p) for p in (self.colour, self.finish, self.shape)]
+        v, u = np.mgrid[:self.size, :self.size].astype(np.float32) / self.size
+        for x0, y0, x1, y1, wide, dx, dy in lines:
+            along = np.array([x1 - x0, y1 - y0])
+            t = np.clip(((u - x0) * along[0] + (v - y0) * along[1]) / max(along @ along, 1e-12), 0, 1)
+            far = np.hypot(u - x0 - t * along[0], v - y0 - t * along[1]) / wide
+            some = np.nonzero(far < 1.3)
+            clean = some[0] + round(dy * self.size), some[1] + round(dx * self.size)
+            much = np.clip((1.3 - far[some]) / 0.3, 0, 1)
+            much = (much * much * (3 - 2 * much))[:, None]
+            edge = far[some] > 1
+            for picture, old in zip((self.colour, self.finish, self.shape), was):
+                new = old[clean] + (old[some][edge].mean(0) - old[clean][edge].mean(0))
+                picture[some] = np.clip(picture[some] * (1 - much) + new * much, 0, 255)
+
+    def under(self, chunk, spare=3):
+        """Which of its dots some triangles wear, and a few round them."""
+        mask = Image.new('L', (self.size, self.size))
+        pen = ImageDraw.Draw(mask)
+        for corners in chunk.tri[:, :, 6:8] % 1 * self.size:
+            pen.polygon([tuple(c) for c in corners], fill=255)
+        return np.asarray(mask.filter(ImageFilter.MaxFilter(2 * spare + 1))) > 0
 
     def tone(self, colour=None, rough=None, metal=None, where=None):
         """Changes with functions of the whole picture's values."""

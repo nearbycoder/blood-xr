@@ -85,7 +85,8 @@ the origin. `rounds.json` has a line for each, and its order is their number.
 All parts of a gun share one material, `SHADE_FINE`, and three pictures: `colour.avif`, `shape.avif` (which way the
 surface leans, x and y in red and green) and `finish.avif` (how much light reaches a place, how rough it is and
 whether it is metal). Colour is in the pictures only, so tint nothing. `whole.glb` is the assembled gun in about
-4,500 triangles with the same pictures, for guns further than about two metres. `solid` is five boxes round it for
+4,500 triangles with the same pictures, for one that lies shut further than half a metre from the eyes, and `far.glb`
+the same in 1,500, from two metres on. A magazine, a round, a case and the loader have a `-light.glb` each. `solid` is five boxes round it for
 physics, and `center` is where it balances. `Skin` and `Ammo` in `skin.blood` load all this.
 
 `look.html` shows them by themselves, in either renderer, with a slider for each part; `node
@@ -100,8 +101,9 @@ The meshes and pictures are made by the scripts in `../bake`, from models that a
    numbers its loose pieces. Its pictures go into `<sources>/<name>/`.
 2. Write a recipe in `bake/guns.py`: which pieces are which part, how each moves, what is missing inside, and which
    marks come off. Then `python3 bake/guns.py <sources> guns <id>`. It keeps the keys of gun.json that it doesn't set.
-3. `blender -b --factory-startup --python bake/thin.py -- <sources> 4500 <id>` and `python3 bake/guns.py <sources>
-   guns --whole <id>` make the light one.
+3. `blender -b --factory-startup --python bake/thin.py -- <sources> 4500 whole <id>` and `python3 bake/guns.py --thin
+   whole <sources> guns <id>` make the light one, `1500 far <id>` the lightest, and `520 light <id>/magazine` a light
+   magazine.
 4. `node guns.mjs` packs every gun.json into `guns.blood`.
 
 `bake/peek.py` takes pictures with Blender, and with `"back": 1` it paints pink what a headset would show as a hole.
