@@ -124,9 +124,12 @@ pub struct Sounds {
 ${names.map((n) => `    pub ${n}: u32`).join('\n')}
 }
 
+@inline(never)
+priv fn one(mut w: bxr.World, file: str) -> u32 { w.load_sound(file) }
+
 pub fn Sounds.load(mut w: bxr.World) -> Sounds {
     Sounds {
-${names.map((n) => `        ${n}: w.load_sound("sounds/${n}.ogg")`).join('\n')}
+${names.map((n) => `        ${n}: one(mut w, "sounds/${n}.ogg")`).join('\n')}
     }
 }
 `);
