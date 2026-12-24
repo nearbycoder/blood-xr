@@ -114,7 +114,7 @@ names.forEach((name, i) => {
   // Bit for bit the same each time, so that only a sound that was changed shows up as changed.
   const file = execFileSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '64k', '-fflags', '+bitexact', '-flags:a', '+bitexact', '-map_metadata', '-1', '-f', 'ogg', 'pipe:1'], { input: wav(halve(finish(out, level)), RATE / 2) });
   total += file.length;
-  writeFileSync(new URL(`${name}.ogg`, here), file);
+  writeFileSync(new URL(`mill-${name}.ogg`, here), file);
 });
 writeFileSync(new URL('./sounds.blood', import.meta.url), `/// Written by sounds.mjs, with the files in sounds/.
 namespace crusher
@@ -129,7 +129,7 @@ priv fn one(mut w: bxr.World, file: str) -> u32 { w.load_sound(file) }
 
 pub fn Sounds.load(mut w: bxr.World) -> Sounds {
     Sounds {
-${names.map((n) => `        ${n}: one(mut w, "sounds/${n}.ogg")`).join('\n')}
+${names.map((n) => `        ${n}: one(mut w, "sounds/mill-${n}.ogg")`).join('\n')}
     }
 }
 `);
