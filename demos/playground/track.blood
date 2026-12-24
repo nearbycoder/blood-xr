@@ -398,44 +398,63 @@ priv fn stations_of(want: Wanted) -> bxr.phys.Road {
 
 // ── Building it ────────────────────────────────────────────────────────────────────────────────
 
-/// Joins a strip across every station `on` accepts, from `a` to `b` metres to the right of the middle.
-priv fn strip(mut m: bxr.geo.Mesh, r: bxr.phys.Road, a: |u64| -> math.Vec3, b: |u64| -> math.Vec3, on: |u64| -> bool, tile: f32) {
+/// A line along the road: so many half widths and metres to the right of the middle, with or without the kerb, or
+/// the end of the verge.
+@derive(Copy)
+struct Edge { half: f32 = 0.0, off: f32 = 0.0, kerb: f32 = 0.0, lift: f32 = 0.0, hem: bool = false }
+
+/// Which stations a strip covers.
+@derive(Copy)
+enum Where { All, Dash, Stripe { odd: u64 }, Verge { kind: u32 } }
+
+priv fn edge(s: bxr.phys.Station, e: Edge, way: f32) -> math.Vec3 {
+    if e.hem { return hem(s, way) }
+    side(s, e.half * s.half + e.off + e.kerb * (if way > 0.0 { s.kerbs.y } else { s.kerbs.x }), e.lift)
+}
+
+/// Joins a strip across the stations it is for, from one line to another right of it. One function for all of
+/// them: with a closure for each line there would be a copy for each strip.
+@inline(never)
+priv fn strip(mut m: bxr.geo.Mesh, r: bxr.phys.Road, way: f32, a: Edge, b: Edge, on: Where, tile: f32) {
     let n = r.stations.len()
+    let at: u64 = if way > 0.0 { 1 } else { 0 }
     for i in 0..n {
-        if !on(i) { continue }
         let k = (i + 1) % n
-        let (a0, b0, a1, b1) = (a(i), b(i), a(k), b(k))
-        let normal = b0.sub(a0).cross(a1.sub(a0)).normalize_or_zero()
-        let next = b1.sub(a1).cross(a1.sub(a0)).normalize_or_zero()
+        let here = r.stations[i]
+        let next = r.stations[k]
+        let covers = match on {
+            .All => true
+            .Dash => i % 4 == 2
+            .Stripe(odd) => i % 2 == odd && (if way > 0.0 { here.kerbs.y } else { here.kerbs.x }) > 0.05
+            .Verge(kind) => here.verge > 0.0 && next.verge > 0.0 && here.beside[at] == kind
+        }
+        if !covers { continue }
+        let (a0, b0, a1, b1) = (edge(here, a, way), edge(here, b, way), edge(next, a, way), edge(next, b, way))
+        let up = b0.sub(a0).cross(a1.sub(a0)).normalize_or_zero()
+        let later = b1.sub(a1).cross(a1.sub(a0)).normalize_or_zero()
         let wide = a0.distance(b0)
-        let v0 = r.stations[i].at / tile
+        let v0 = here.at / tile
         let v1 = v0 + a0.distance(a1) / tile
-        let p = m.vertex(a0, normal, 0.0, v0)
-        let q = m.vertex(b0, normal, wide / tile, v0)
-        let s = m.vertex(a1, next, 0.0, v1)
-        let t = m.vertex(b1, next, wide / tile, v1)
+        let p = m.vertex(a0, up, 0.0, v0)
+        let q = m.vertex(b0, up, wide / tile, v0)
+        let s = m.vertex(a1, later, 0.0, v1)
+        let t = m.vertex(b1, later, wide / tile, v1)
         m.triangle(p, q, t)
         m.triangle(p, t, s)
     }
 }
 
+@inline(never)
 priv fn side(s: bxr.phys.Station, aside: f32, lift: f32) -> math.Vec3 { s.pos.add(s.right.scale(aside)).add(s.up.scale(lift)) }
 
 /// The outer edge of the verge, down on the ground.
+@inline(never)
 priv fn hem(s: bxr.phys.Station, way: f32) -> math.Vec3 {
     let kerb = if way > 0.0 { s.kerbs.y } else { s.kerbs.x }
     let e = side(s, way * (s.half + kerb), 0.0)
     let flat = math.Vec3.new(s.right.x, 0.0, s.right.z).normalize_or_zero()
     let p = e.add(flat.scale(way * s.verge))
     if s.verge > 0.0 { math.Vec3.new(p.x, 0.012, p.z) } else { p }
-}
-
-/// The ground beside a road, wherever it is of one kind.
-priv fn verge(mut m: bxr.geo.Mesh, r: bxr.phys.Road, way: f32, kind: u32, tile: f32) {
-    let st = r.stations.clone()
-    let n = st.len()
-    if way > 0.0 { strip(mut m, r, |i| side(st[i], st[i].half + st[i].kerbs.y, 0.0), |i| hem(st[i], 1.0), |i| st[i].verge > 0.0 && st[(i + 1) % n].verge > 0.0 && st[i].beside[1] == kind, tile) }
-    else { strip(mut m, r, |i| hem(st[i], -1.0), |i| side(st[i], -st[i].half - st[i].kerbs.x, 0.0), |i| st[i].verge > 0.0 && st[(i + 1) % n].verge > 0.0 && st[i].beside[0] == kind, tile) }
 }
 
 /// Whether a wall stands on the left or the right of a station.
@@ -449,15 +468,18 @@ priv fn walled(r: bxr.phys.Road, i: u64, way: f32, all: bool) -> bool {
 const WALL_HIGH: f32 = 0.85
 
 /// Walls stand at the end of the verge, or right on the edge where a road is banked high above it.
+@inline(never)
 priv fn wall_foot(s: bxr.phys.Station, way: f32) -> math.Vec3 {
     let edge = side(s, way * (s.half + (if way > 0.0 { s.kerbs.y } else { s.kerbs.x }) + 0.12), 0.0)
     if edge.y > 0.6 { edge } else { hem(s, way) }
 }
 
+@inline(never)
 priv fn block(mut m: bxr.geo.Mesh, at: math.Vec3, rot: math.Quat, size: math.Vec3) {
     m.append(bxr.geo.cuboid(size), math.Transform.from_rotation_translation(rot, at))
 }
 
+@inline(never)
 priv fn turned_to(s: bxr.phys.Station) -> math.Quat { bxr.craft.frame_along(s.ahead.neg(), s.up) }
 
 fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wanted) {
@@ -478,31 +500,30 @@ fn Track.build(mut t: Track, mut w: bxr.World, mut p: bxr.phys.Physics, want: Wa
     let fir = bxr.geo.Mesh.new()
     let leaf = bxr.geo.Mesh.new()
     let st = r.stations.clone()
-    let always = true
-    strip(mut tar, r, |i| side(st[i], -st[i].half, 0.0), |i| side(st[i], 0.0, 0.0), |i| always || i == 0, 4.0)
-    strip(mut tar, r, |i| side(st[i], 0.0, 0.0), |i| side(st[i], st[i].half, 0.0), |i| always || i == 0, 4.0)
+    let mid = Edge {}
+    strip(mut tar, r, 1.0, Edge { half: -1.0 }, mid, .All, 4.0)
+    strip(mut tar, r, 1.0, mid, Edge { half: 1.0 }, .All, 4.0)
     // Dashes down the middle, which show how fast it goes by.
-    strip(mut bone, r, |i| side(st[i], -0.06, 0.006), |i| side(st[i], 0.06, 0.006), |i| i % 4 == 2, 4.0)
+    strip(mut bone, r, 1.0, Edge { off: -0.06, lift: 0.006 }, Edge { off: 0.06, lift: 0.006 }, .Dash, 4.0)
     for way in [-1.0f32, 1.0] {
         let h = way
+        // Strips run from left to right, so on the left the outer line comes first.
+        let near = Edge { half: h, off: -0.34 * h, lift: 0.006 }
+        let far = Edge { half: h, off: -0.20 * h, lift: 0.006 }
         // A line along the edge.
-        if h > 0.0 { strip(mut bone, r, |i| side(st[i], st[i].half - 0.34, 0.006), |i| side(st[i], st[i].half - 0.20, 0.006), |i| always || i == 0, 4.0) }
-        else { strip(mut bone, r, |i| side(st[i], 0.20 - st[i].half, 0.006), |i| side(st[i], 0.34 - st[i].half, 0.006), |i| always || i == 0, 4.0) }
+        if h > 0.0 { strip(mut bone, r, h, near, far, .All, 4.0) } else { strip(mut bone, r, h, far, near, .All, 4.0) }
         // Kerbs, in stripes that are as long as a stride.
-        for stripe in 0..2u64 {
-            let which = stripe
-            if h > 0.0 {
-                if which == 0 { strip(mut red, r, |i| side(st[i], st[i].half, 0.004), |i| side(st[i], st[i].half + st[i].kerbs.y, 0.03), |i| i % 2 == 0 && st[i].kerbs.y > 0.05, 4.0) }
-                else { strip(mut bone, r, |i| side(st[i], st[i].half, 0.004), |i| side(st[i], st[i].half + st[i].kerbs.y, 0.03), |i| i % 2 == 1 && st[i].kerbs.y > 0.05, 4.0) }
-            } else {
-                if which == 0 { strip(mut red, r, |i| side(st[i], -st[i].half - st[i].kerbs.x, 0.03), |i| side(st[i], -st[i].half, 0.004), |i| i % 2 == 0 && st[i].kerbs.x > 0.05, 4.0) }
-                else { strip(mut bone, r, |i| side(st[i], -st[i].half - st[i].kerbs.x, 0.03), |i| side(st[i], -st[i].half, 0.004), |i| i % 2 == 1 && st[i].kerbs.x > 0.05, 4.0) }
-            }
-        }
+        let low = Edge { half: h, lift: 0.004 }
+        let high = Edge { half: h, kerb: h, lift: 0.03 }
+        let (from, to) = if h > 0.0 { (low, high) } else { (high, low) }
+        strip(mut red, r, h, from, to, .Stripe { odd: 0 }, 4.0)
+        strip(mut bone, r, h, from, to, .Stripe { odd: 1 }, 4.0)
         // Grass, and gravel outside the bends.
-        for kind in [bxr.phys.ON_GRASS, bxr.phys.ON_GRAVEL] {
-            if kind == bxr.phys.ON_GRASS { verge(mut grass, r, h, kind, 3.0) } else { verge(mut gravel, r, h, kind, 2.0) }
-        }
+        let kerb = Edge { half: h, kerb: h }
+        let end = Edge { hem: true }
+        let (one, two) = if h > 0.0 { (kerb, end) } else { (end, kerb) }
+        strip(mut grass, r, h, one, two, .Verge { kind: bxr.phys.ON_GRASS }, 3.0)
+        strip(mut gravel, r, h, one, two, .Verge { kind: bxr.phys.ON_GRAVEL }, 2.0)
         // Walls: bone, with a red top.
         for i in 0..n {
             let j = (i + 1) % n
@@ -744,6 +765,7 @@ fn Track.haunt(mut t: Track, mut w: bxr.World, y: bxr.craft.Yard, i: u64) {
 }
 
 /// Minutes, seconds and hundredths.
+@inline(never)
 fn lap_time(t: f32) -> str {
     let c = std.f32.round(t * 100.0).to_u64()
     let s = (c / 100) % 60
@@ -764,6 +786,8 @@ fn Game.lay(mut g: Game, mut w: bxr.World, v: std.json.Value) -> str {
         g.clear_track(mut w)
         return "The track is gone. Undo brings it back."
     }
+    g.end_trial(mut w)
+    g.fold_welcome(mut w)
     // What isn't said stays as it was.
     let order = parse_order(if g.track.source == "" { "{}" } else { g.track.source })
     let fresh = v.get_view("path").is_some() || v.get_view("points").is_some() || v.get_view("shape").is_some()
