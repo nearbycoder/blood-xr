@@ -399,7 +399,7 @@ export class BrowseService {
       const got = await this.#browser.take(x, y, thing);
       // Where in the picture they point, for one that shows several things.
       const at = got.rect && got.from === 'original' ? [(x - got.rect.x) / got.rect.w, (y - got.rect.y) / got.rect.h] : null;
-      await this.#plucker.make(id, { ...got, at, called: this.#asked, taken: Date.now() - t }, (m) => { say(m); if (m.stage === 'solid') this.#offer(); });
+      await this.#plucker.make(id, { ...got, at, called: this.#asked, title: this.#browser.page.title, taken: Date.now() - t }, (m) => { say(m); if (m.stage === 'solid') this.#offer(); });
     } catch (e) {
       say({ error: e instanceof BrowserFault ? e.message : 'That picture could not be taken out.' });
       if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: String(e.stack ?? e), device: peer.name });

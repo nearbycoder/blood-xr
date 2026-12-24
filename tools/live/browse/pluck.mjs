@@ -20,6 +20,24 @@ export function nameOf(called, labels = []) {
   return labels.find((l) => !VAGUE.test(l))?.replaceAll('_', ' ') ?? 'picture';
 }
 
+/** What says nothing about the thing itself in the name of a model's file. */
+const EMPTY = /^(glb|gltf|the|and|for|with|from|free|download|downloads|models?|scenes?|mesh|meshes|assets?|objects?|files?|untitled|unnamed|default|export|exported|final|new|copy|test|sample|low|high|poly|lowpoly|highpoly|lod|draco|quantized|embedded|binary|meshopt|textured?|pbr|web|viewer|index|main|raw)$/;
+
+/**
+ * A name for a model out of its file's name, or else out of the link or the page. All of that is a stranger's
+ * text, and an agent reads the names of things. So it is at most two words of nothing but letters: enough
+ * to call a thing by, and too little to tell anybody what to do.
+ */
+export function modelName({ sources = [], label = '', title = '' }) {
+  const files = sources.map((url) => { try { return decodeURIComponent(new URL(url).pathname.split('/').pop()).replace(/\.gl(b|tf)$/i, ''); } catch { return ''; } });
+  for (const text of [files[0], label, title]) {
+    const words = String(text ?? '').slice(0, 200).replace(/(\p{Ll})(?=\p{Lu})/gu, '$1 ').toLowerCase().match(/\p{L}+/gu) ?? [];
+    const told = words.filter((w) => w.length > 2 && w.length < 15 && !EMPTY.test(w)).slice(0, 2);
+    if (told.length) return told.join(' ');
+  }
+  return null;
+}
+
 /** A figure file, see engine/live/figures.blood. Here only for a thin board with the picture on it. */
 export function board(look, wide, high) {
   const name = Buffer.from(look), n = 12 + Math.ceil(name.length / 4) * 4, k = 24 / Math.max(wide, high);
@@ -63,9 +81,8 @@ export class Plucker {
       const { shape, triangles, sheet } = await unpack(original, folder);
       if (sheet) await this.#cutter.sheet(folder, sheet);
       renameSync(join(folder, 'next.figure'), join(folder, 'now.figure'));
-      // Its file's name is the page's text, which the agent would read in a list of things, so it isn't used.
       // It hangs in the hand as large as its link was, and that says nothing about it: hence `least`.
-      return say({ stage: 'solid', name: nameOf(got.called, ['model']), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
+      return say({ stage: 'solid', name: modelName(got) ?? nameOf(got.called, ['model']), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
     }
     let cut = null;
     if (this.#cutter.available) cut = await this.#cutter.cut(original, folder, got.at).catch(() => null);
