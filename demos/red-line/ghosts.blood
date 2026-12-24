@@ -1,0 +1,86 @@
+/// Ghosts in sheets, from the size of a hand to that of a door. Rooms ask for theirs again each frame.
+namespace red_line
+
+const GHOSTS: u64 = 30
+
+pub struct Ghosts { sheets: bxr.Batch, faces: bxr.Batch, light: bxr.Batch, used: u64, before: u64 }
+
+/// A sheet with nobody in it, one metre tall, its hem at the origin.
+priv fn sheet_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let around: u64 = 28
+    let rows: u64 = 12
+    for j in 0..=rows {
+        let v = j.to_f32() / rows.to_f32()
+        for i in 0..=around {
+            let a = i.to_f32() / around.to_f32() * std.f32.TAU
+            // A round head, shoulders, and folds that open downwards.
+            let dome = std.f32.sin(clamp01(v / 0.30) * std.f32.HALF_PI)
+            let r = 0.205 * dome + 0.11 * ramp(0.28, 1.0, v)
+            let fold = 1.0 + 0.20 * ramp(0.35, 1.0, v) * std.f32.sin(a * 6.0 + 0.6 * std.f32.sin(a))
+            let y = 1.0 - 0.21 * (1.0 - std.f32.cos(clamp01(v / 0.30) * std.f32.HALF_PI)) - 0.75 * larger(v - 0.22, 0.0) / 0.78 + 0.035 * ramp(0.7, 1.0, v) * std.f32.cos(a * 6.0)
+            let _ = m.vertex(v3(r * fold * std.f32.sin(a), y, -r * fold * std.f32.cos(a)), v3(std.f32.sin(a), 0.3, -std.f32.cos(a)), 0.0, 0.0)
+        }
+    }
+    let row = around.to_u32() + 1
+    for j in 0..rows.to_u32() { for i in 0..around.to_u32() {
+        let k = j * row + i
+        m.triangle(k, k + row + 1, k + 1)
+        m.triangle(k, k + row, k + row + 1)
+    } }
+    // Two stubs for arms.
+    for side in [-1.0f32, 1.0] { m.append(bxr.geo.sphere(0.07, 10, 7), math.Transform.from_scale_rotation_translation(v3(1.5, 0.8, 0.8), math.Quat.from_rotation_z(-side * 0.5), v3(side * 0.25, 0.56, -0.05))) }
+    m.recompute_normals(2.6)
+    stage_light(mut m) { p, _ => 0.55 + 0.45 * ramp(0.1, 0.6, p.y) }
+    m
+}
+
+priv fn face_of_sheet() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in [-1.0f32, 1.0] { m.append(bxr.geo.sphere(0.034, 12, 8), math.Transform.from_scale_rotation_translation(v3(0.8, 1.35, 0.45), math.Quat.from_rotation_y(-side * 0.35), v3(side * 0.073, 0.845, -0.176))) }
+    m.append(bxr.geo.sphere(0.030, 12, 8), math.Transform.from_scale_rotation_translation(v3(0.85, 1.1, 0.45), math.Quat.IDENTITY, v3(0.0, 0.755, -0.198)))
+    stage_light(mut m) { _, _ => 0.6 }
+    m
+}
+
+pub fn Ghosts.new(mut w: bxr.World, paints: Paints) -> Ghosts {
+    let look = w.material_at(paints.all[LINEN])
+    look.flags = bxr.abi.MATF_TWO_SIDED
+    look.color = v3(0.92, 0.94, 1.0)
+    let sheet = w.material(look)
+    w.name_material(sheet, "bed sheets")
+    let soft = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 2, color: v3(0.45, 0.62, 1.0), emissive: math.Vec3.splat(0.22), params: math.Vec4.new(0.0, 1.0, 5.0, 0.0) })
+    let (a, b, c) = (w.mesh(sheet_mesh()), w.mesh(face_of_sheet()), w.mesh(bxr.geo.icosphere(1.0, 2)))
+    let g = Ghosts { sheets: w.spawn_batch(a, sheet, GHOSTS), faces: w.spawn_batch(b, paints.all[DARK], GHOSTS), light: w.spawn_batch(c, soft, GHOSTS), used: 0, before: 1 }
+    g.end(mut w)
+    g
+}
+
+/// One ghost, `size` metres tall, that looks along its -Z. `lit` from 0, when it can't be seen, to 1.
+pub fn Ghosts.put(mut g: Ghosts, mut w: bxr.World, at: bxr.input.Pose, size: f32, lit: f32, glow: f32 = 0.0, stretch: f32 = 1.0) {
+    if g.used >= GHOSTS || size <= 0.0 { return }
+    let i = g.used
+    g.used += 1
+    for b in [g.sheets, g.faces] {
+        let p = w.positions(b)
+        p[i] = at.pos
+        let r = w.rotations(b)
+        r[i] = at.rot
+        let s = w.scales(b)
+        s[i] = v3(size / std.f32.sqrt(stretch), size * stretch, size / std.f32.sqrt(stretch))
+        let q = w.params(b)
+        q[i] = clamp01(lit) - 1.0
+    }
+    let p = w.positions(g.light)
+    p[i] = at.point(v3(0.0, size * 0.6, 0.0))
+    let s = w.scales(g.light)
+    s[i] = math.Vec3.splat(if glow > 0.0 { size * 1.05 } else { 0.0 })
+    let q = w.params(g.light)
+    q[i] = glow - 1.0
+}
+
+pub fn Ghosts.begin(mut g: Ghosts) { g.used = 0 }
+pub fn Ghosts.end(mut g: Ghosts, mut w: bxr.World) {
+    if g.used != g.before { for b in [g.sheets, g.faces, g.light] { w.show_first(b, g.used) } }
+    g.before = g.used
+}

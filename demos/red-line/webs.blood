@@ -1,0 +1,85 @@
+/// Cobwebs that hang by the line and tear when a hand goes through them.
+namespace red_line
+
+const WEBS: u64 = 16
+
+@derive(Copy)
+priv struct Web { at: math.Vec3, rot: math.Quat, size: f32, torn: f32, there: bool }
+
+pub struct Webs { batch: bxr.Batch, all: Vec<Web>, shown: bool }
+
+priv fn web_mesh() -> bxr.geo.Mesh {
+    // A corner's web: threads fan out from the origin over a quarter turn, with sagging ones across.
+    let m = bxr.geo.Mesh.new()
+    let spokes: u64 = 6
+    for i in 0..spokes {
+        let (a, long) = spoke(i)
+        m.append(bxr.geo.tube([math.Vec3.ZERO, v3(long * std.f32.cos(a), -long * std.f32.sin(a), 0.0)], 0.0022, 3))
+    }
+    for k in 1..7u64 {
+        let u = k.to_f32() / 6.4
+        for i in 0..spokes - 1 {
+            let (a, la) = spoke(i)
+            let (b, lb) = spoke(i + 1)
+            let p = v3(la * u * std.f32.cos(a), -la * u * std.f32.sin(a), 0.0)
+            let q = v3(lb * u * std.f32.cos(b), -lb * u * std.f32.sin(b), 0.0)
+            let mid = p.add(q).scale(0.5 * 0.90)
+            m.append(bxr.geo.tube([p, mid.add(v3(0.0, 0.0, 0.006)), q], 0.0016, 3))
+        }
+    }
+    stage_light(mut m) { _, _ => 1.0 }
+    m
+}
+
+priv fn spoke(i: u64) -> (f32, f32) { (i.to_f32() / 5.0 * std.f32.HALF_PI, 0.62 + 0.30 * std.f32.sin(i.to_f32() * 2.3 + 0.8)) }
+
+pub fn Webs.new(mut w: bxr.World, paints: Paints) -> Webs {
+    let look = w.material(bxr.Material { shade: bxr.abi.SHADE_WORN, flags: bxr.abi.MATF_TWO_SIDED, color: v3(0.62, 0.60, 0.60), roughness: 0.9, params: math.Vec4.ZERO })
+    w.name_material(look, "cobweb")
+    let m = w.mesh(web_mesh())
+    let batch = w.spawn_batch(m, look, WEBS)
+    w.show_first(batch, 0)
+    Webs { batch, all: [], shown: false }
+}
+
+/// Hangs one by its corner.
+pub fn Webs.hang(mut s: Webs, at: math.Vec3, rot: math.Quat, size: f32) { if s.all.len() < WEBS { s.all.push(Web { at, rot, size, torn: 0.0, there: false }) } }
+
+/// Puts them all up again.
+pub fn Webs.mend(mut s: Webs) { for i in 0..s.all.len() { s.all[i].torn = 0.0 } }
+
+/// Where web `i` is best touched.
+pub fn Webs.middle(s: Webs, i: u64) -> math.Vec3 { let a = s.all[i]; a.at.add(a.rot.mul_vec3(v3(0.34, -0.34, 0.0).scale(a.size))) }
+pub fn Webs.whole(s: Webs, i: u64) -> bool { s.all[i].torn == 0.0 }
+pub fn Webs.tear(mut s: Webs, i: u64) { if s.all[i].torn == 0.0 { s.all[i].torn = 0.001 } }
+
+/// Tears what a hand goes through and lets the rest hang in the draught. Says which one tore, and by which hand.
+pub fn Webs.step(mut s: Webs, mut w: bxr.World, n: Now) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    let k: u64 = 0
+    for i in 0..s.all.len() {
+        let near = s.all[i].at.distance(n.eye) < 14.0
+        if !near { continue }
+        let mid = s.middle(i)
+        for h in 0..2u64 {
+            if s.all[i].torn == 0.0 && n.hands[h].distance(mid) < 0.27 * s.all[i].size { s.tear(i); out = .Some((i, h)) }
+        }
+        if s.all[i].torn > 0.0 { s.all[i].torn += n.dt }
+        let a = s.all[i]
+        if a.torn > 1.6 { continue }
+        // Torn, it swings down on the threads that are left, and shrivels.
+        let fall = clamp01(a.torn / 1.1)
+        let sway = std.f32.sin(n.time * 1.3 + i.to_f32()) * 0.05
+        let p = w.positions(s.batch)
+        p[k] = a.at.add(v3(0.0, -a.torn * a.torn * 0.9, 0.0))
+        let r = w.rotations(s.batch)
+        r[k] = a.rot.mul(math.Quat.from_rotation_z(-fall * 1.2 + sway * 0.3)).mul(math.Quat.from_rotation_y(sway + fall * 1.4))
+        let c = w.scales(s.batch)
+        c[k] = v3(a.size * (1.0 - fall * 0.55), a.size * (1.0 + 0.25 * fall), a.size)
+        let q = w.params(s.batch)
+        q[k] = -0.72
+        k += 1
+    }
+    w.show_first(s.batch, k)
+    out
+}

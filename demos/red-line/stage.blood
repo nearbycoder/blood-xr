@@ -1,0 +1,219 @@
+/// What all the rooms share: what they are told each frame, turning a room's light up and down, candle
+/// flames, and the swing doors between them.
+namespace red_line
+
+/// What a room is told each frame. Everything is in the world's space.
+@derive(Copy)
+pub struct Now {
+    pub time: f32
+    pub dt: f32
+    /// Metres along the line, and metres a second.
+    pub at: f32
+    pub speed: f32
+    pub eye: math.Vec3
+    pub look: math.Vec3
+    pub car: bxr.input.Pose
+    /// The rider's hands, or far away.
+    pub hands: [math.Vec3; 2]
+    /// The bell on the carriage was rung just now.
+    pub rung: bool
+    /// Where the lantern is, which way it shines and how strongly. Not at all on its hook.
+    pub beam_from: math.Vec3
+    pub beam_way: math.Vec3
+    pub beam: f32
+    pub gentle: bool
+    /// How many rides have been finished before this one.
+    pub rides: u32
+    /// 0.35 to 1: how much of what is only for show there is room for.
+    pub plenty: f32
+    /// Seconds since the carriage came to stand at each hold, still counting after it has gone on. 0 before.
+    pub stay: [f32; 4]
+}
+
+/// How much the lantern shines on something, from 0 to 1.
+pub fn Now.shines(n: Now, at: math.Vec3) -> f32 {
+    if n.beam <= 0.0 { return 0.0 }
+    let d = at.sub(n.beam_from)
+    let far = d.length()
+    if far > 11.0 { return 0.0 }
+    ramp(0.90, 0.972, d.dot(n.beam_way) / larger(far, 0.01)) * ramp(11.0, 7.5, far) * n.beam
+}
+
+/// What stands in a room, and how brightly it is lit.
+pub struct Room { pub parts: Vec<bxr.Entity>, pub level: f32 = 1.0, pub shown: bool = true, set: f32 = 9.0, pub job: u64 = 0 }
+
+pub fn Room.show(mut r: Room, mut w: bxr.World, on: bool) {
+    if on != r.shown { for e in r.parts { w.set_shown(e, on) } }
+    r.shown = on
+    if on && r.level != r.set {
+        r.set = r.level
+        for e in r.parts { w.set_param(e, clamp01(r.level) - 1.0) }
+    }
+}
+
+/// A light that never quite holds still, around 1.
+pub fn flicker(time: f32, i: u64) -> f32 {
+    let k = i.to_f32() * 1.7
+    0.90 + 0.07 * std.f32.sin(time * 7.3 + k * 3.1) + 0.05 * std.f32.sin(time * 17.9 + k * 5.3)
+}
+
+/// Candle flames, all of them one draw. Rooms ask for theirs again each frame.
+pub struct Flames { batch: bxr.Batch, glow: bxr.Batch, used: u64 = 0, room: u64, before: u64 = 0 }
+
+pub fn Flames.new(mut w: bxr.World, room: u64) -> Flames {
+    let m = bxr.geo.lathe([math.Vec2.new(0.0, 0.0), math.Vec2.new(0.34, 0.16), math.Vec2.new(0.42, 0.34), math.Vec2.new(0.24, 0.66), math.Vec2.new(0.0, 1.0)], 7, 2.0)
+    let look = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.56, 0.16), emissive: math.Vec3.splat(3.4), params: math.Vec4.new(0.0, 1.0, 0.0, 0.0) })
+    let soft = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 2, color: v3(1.0, 0.42, 0.11), emissive: math.Vec3.splat(0.30), params: math.Vec4.new(0.0, 1.0, 6.0, 0.0) })
+    let ball = bxr.geo.icosphere(1.0, 2)
+    let mesh = w.mesh(m)
+    let round = w.mesh(ball)
+    let f = Flames { batch: w.spawn_batch(mesh, look, room), glow: w.spawn_batch(round, soft, room), room }
+    w.show_first(f.batch, 0)
+    w.show_first(f.glow, 0)
+    f
+}
+
+/// One flame, `size` metres tall. `halo` is the size of the light round it, or 0.
+pub fn Flames.burn(mut f: Flames, mut w: bxr.World, at: math.Vec3, size: f32, bright: f32, halo: f32 = 0.0) {
+    if f.used >= f.room || bright <= 0.01 { return }
+    let i = f.used
+    f.used += 1
+    let p = w.positions(f.batch)
+    p[i] = at
+    let s = w.scales(f.batch)
+    s[i] = v3(size * 0.5, size * (0.8 + 0.2 * bright), size * 0.5)
+    let q = w.params(f.batch)
+    q[i] = bright - 1.0
+    let p2 = w.positions(f.glow)
+    p2[i] = at.add(v3(0.0, size * 0.45, 0.0))
+    let s2 = w.scales(f.glow)
+    s2[i] = math.Vec3.splat(halo)
+    let q2 = w.params(f.glow)
+    q2[i] = bright - 1.0
+}
+
+/// The same light again, long and shaking, in dark water whose surface is at `level`.
+pub fn Flames.mirror(mut f: Flames, mut w: bxr.World, at: math.Vec3, level: f32, bright: f32, time: f32) {
+    if f.used >= f.room { return }
+    let i = f.used
+    f.used += 1
+    let s = w.scales(f.batch)
+    s[i] = math.Vec3.ZERO
+    let p = w.positions(f.glow)
+    p[i] = v3(at.x + 0.012 * std.f32.sin(time * 3.1 + at.z), 2.0 * level - at.y, at.z)
+    let g = w.scales(f.glow)
+    g[i] = v3(0.10, 0.62 + 0.10 * std.f32.sin(time * 4.7 + at.x), 0.10)
+    let q = w.params(f.glow)
+    q[i] = bright * 1.5 - 1.0
+}
+
+pub fn Flames.begin(mut f: Flames) { f.used = 0 }
+pub fn Flames.end(mut f: Flames, mut w: bxr.World) {
+    if f.used != f.before { w.show_first(f.batch, f.used); w.show_first(f.glow, f.used) }
+    f.before = f.used
+}
+
+// ── Doors ──────────────────────────────────────────────────────────────────────────────────────
+
+pub const DOORS: u64 = 12
+pub const DOOR_AT: [f32; 12] = [12.0, 44.0, 68.0, 80.0, 104.0, 118.0, 146.0, 158.0, 182.0, 192.0, 218.0, 314.0]
+priv const PAIRS: u64 = 3
+/// How far ahead of the rider the carriage's nose is.
+pub const NOSE: f32 = 1.32
+
+@derive(Copy)
+priv struct Pair { which: u64, leaves: [bxr.Entity; 6], angle: f32, spin: f32, hit: bool }
+
+/// Three pairs of doors, hung wherever the carriage comes to next.
+pub struct Doors { pairs: Vec<Pair> }
+
+priv fn leaf() -> [bxr.geo.Mesh; 3] {
+    // Hinged at the origin and reaching along +X. Quilted velvet on both sides, with a round window.
+    let red = bxr.geo.Mesh.new()
+    let brass = bxr.geo.Mesh.new()
+    let wood = bxr.geo.Mesh.new()
+    let long = DOOR_HALF - 0.01
+    let high = DOOR_HIGH - 0.06
+    for (x, wide) in [(0.055f32, 0.11f32), (long - 0.055, 0.11)] { wood.append(bxr.geo.rounded_box(v3(wide, high, 0.055), 0.008, 1), math.Transform.from_translation(v3(x, high * 0.5, 0.0))) }
+    for (y, tall) in [(0.09f32, 0.18f32), (high - 0.06, 0.12)] { wood.append(bxr.geo.rounded_box(v3(long - 0.2, tall, 0.055), 0.008, 1), math.Transform.from_translation(v3(long * 0.5, y, 0.0))) }
+    let cols: u64 = 5
+    let rows: u64 = 13
+    let cw = (long - 0.22) / cols.to_f32()
+    let ch = (high - 0.30) / rows.to_f32()
+    for i in 0..cols { for j in 0..rows {
+        let at = v3(0.11 + (i.to_f32() + 0.5) * cw, 0.18 + (j.to_f32() + 0.5) * ch, 0.0)
+        let off = math.Vec2.new(at.x - long * 0.5, at.y - 1.62)
+        if off.length() < 0.21 { continue }
+        red.append(bxr.geo.rounded_box(v3(cw * 1.02, ch * 1.02, 0.060), 0.028, 2), math.Transform.from_translation(at))
+        if i > 0 && j > 0 && math.Vec2.new(at.x - cw * 0.5 - long * 0.5, at.y - ch * 0.5 - 1.62).length() > 0.25 {
+            for z in [-0.028f32, 0.028] { brass.append(bxr.geo.sphere(0.011, 7, 4), math.Transform.from_translation(v3(at.x - cw * 0.5, at.y - ch * 0.5, z))) }
+        }
+    } }
+    brass.append(bxr.geo.torus(0.205, 0.024, 28, 8), math.Transform.from_rotation_translation(math.Quat.from_rotation_x(std.f32.HALF_PI), v3(long * 0.5, 1.62, 0.0)))
+    for up in [-std.f32.HALF_PI, std.f32.HALF_PI] {
+        red.append(bxr.geo.ring(0.20, 0.335, 28), math.Transform.from_rotation_translation(math.Quat.from_rotation_x(up), v3(long * 0.5, 1.62, if up > 0.0 { 0.027 } else { -0.027 })))
+    }
+    for z in [-0.036f32, 0.036] { brass.append(bxr.geo.rounded_box(v3(0.62, 0.26, 0.006), 0.003, 1), math.Transform.from_translation(v3(long * 0.5, 0.34, z))) }
+    stage_light(mut red) { p, _ => 0.7 + 0.3 * ramp(0.0, 0.5, p.y) }
+    stage_light(mut brass) { _, _ => 1.0 }
+    stage_light(mut wood) { p, _ => 0.7 + 0.3 * ramp(0.0, 0.5, p.y) }
+    [red, brass, wood]
+}
+
+pub fn Doors.new(mut w: bxr.World, paints: Paints) -> Doors {
+    let m = leaf()
+    let ids = [w.mesh(m[0].clone()), w.mesh(m[1].clone()), w.mesh(m[2].clone())]
+    let looks = [paints.all[RED], paints.all[BRASS], paints.all[WOOD]]
+    let pairs: Vec<Pair> = []
+    let o = math.Vec3.ZERO
+    for _ in 0..PAIRS {
+        let p = Pair { which: 99, leaves: [w.spawn(ids[0], looks[0], o); 6], angle: 0.0, spin: 0.0, hit: false }
+        for i in 1..6u64 { p.leaves[i] = w.spawn(ids[i % 3], looks[i % 3], o) }
+        for e in p.leaves { w.set_name(e, "swing door"); w.set_shown(e, false) }
+        pairs.push(p)
+    }
+    Doors { pairs }
+}
+
+/// Swings them, and says how hard a pair was just knocked open, or 0. `lit` is the light on them, and the
+/// pairs from `but` on aren't there at all.
+pub fn Doors.step(mut d: Doors, mut w: bxr.World, t: Track, n: Now, lit: f32, but: u64) -> f32 {
+    // The one behind, the one ahead and the next.
+    let first: u64 = 0
+    while first < DOORS && DOOR_AT[first] < n.at - 5.0 { first += 1 }
+    let knock: f32 = 0.0
+    for k in 0..PAIRS {
+        let which = first + k
+        let slot = which % PAIRS
+        let p = d.pairs[slot]
+        let there = which < DOORS && which < but && DOOR_AT[which] - n.at < 42.0
+        if p.which != which || !there {
+            for e in p.leaves { w.set_shown(e, there) }
+            p = Pair { which: if there { which } else { 99 }, leaves: p.leaves, angle: 0.0, spin: 0.0, hit: false }
+        }
+        if there {
+            let ahead = DOOR_AT[which] - n.at - NOSE
+            // The nose pushes them open and holds them until the seat is through.
+            let goal = if ahead > -2.1 { ramp(0.22, -0.72, ahead) * 1.72 } else { 0.0 }
+            if ahead > -2.1 {
+                if goal > p.angle { p.spin = larger((goal - p.angle) / larger(n.dt, 0.004), 0.0) * 0.5; p.angle = goal }
+                if goal > 0.02 && !p.hit { p.hit = true; knock = clamp01(0.35 + n.speed * 0.12) }
+            }
+            if ahead > 0.3 || ahead < -2.1 || p.angle > goal {
+                let pull = if ahead > -2.1 && ahead < 0.3 { goal } else { 0.0 }
+                p.spin += ((pull - p.angle) * 22.0 - p.spin * 2.6) * n.dt
+                p.angle += p.spin * n.dt
+            }
+            let f = t.frame(DOOR_AT[which])
+            for i in 0..6u64 {
+                let left = i < 3
+                let turn = if left { math.Quat.from_rotation_y(p.angle) } else { math.Quat.from_rotation_y(std.f32.PI - p.angle) }
+                w.set_pos(p.leaves[i], f.point(v3(if left { -DOOR_HALF } else { DOOR_HALF }, 0.02, 0.0)))
+                w.set_rot(p.leaves[i], f.rot.mul(turn))
+                w.set_param(p.leaves[i], clamp01(lit) - 1.0)
+            }
+        }
+        d.pairs[slot] = p
+    }
+    knock
+}

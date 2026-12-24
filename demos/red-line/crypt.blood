@@ -1,0 +1,313 @@
+/// The crypt, which is under water. Lights go by beneath the surface, and then what they belong to comes
+/// up to see who is ringing.
+namespace red_line
+
+const SCALES: u64 = 34
+const EYES_SEEN: u64 = 4
+const RINGS: u64 = 10
+/// Height of the water below the rails.
+priv const WATER: f32 = -0.30
+
+@derive(Copy)
+priv struct Ring { at: math.Vec3, age: f32 }
+
+pub struct Crypt {
+    pub room: Room
+    water: bxr.Entity
+    body: bxr.Batch
+    fins: bxr.Batch
+    skull: bxr.Entity
+    jaw: bxr.Entity
+    balls: bxr.Batch
+    pupils: bxr.Batch
+    glows: bxr.Batch
+    ring: bxr.Batch
+    rings: [Ring; 10]
+    ring_next: u64
+    frame: bxr.input.Pose
+    candles: Vec<math.Vec3>
+    lids: [bxr.Entity; 2]
+    heard: u32
+    /// How long ago it heard the bell.
+    called: f32
+    drip: f32
+    face: math.Vec3
+    gape: f32
+}
+
+/// The beast's head from the neck at the origin, looking along -Z: a fairground dragon that has been wet a
+/// long time.
+priv fn beast_mesh(lower: bool) -> bxr.geo.Mesh {
+    let m = bxr.geo.icosphere(1.0, 4)
+    for i in 0..m.vertex_count() {
+        let d = m.position(i)
+        let u = -d.z * 0.5 + 0.5
+        // Wide at the back, a long snout, and flared at the nose.
+        let wide = between(0.20, 0.125, ramp(0.15, 0.62, u)) + 0.022 * ramp(0.72, 0.92, u)
+        let high = between(0.17, 0.075, ramp(0.10, 0.66, u)) + 0.018 * ramp(0.76, 0.9, u)
+        let p = v3(d.x * wide * 1.15, d.y * high * 1.2, -0.56 * u + 0.06)
+        if lower {
+            p.y = if d.y > 0.0 { p.y * 0.12 } else { p.y * 0.62 }
+        } else {
+            p.y = if d.y < 0.0 { p.y * 0.18 } else { p.y }
+            // Brows over the eyes, and nostrils.
+            let brow = 1.0 - ramp(0.0, 0.09, v3(p.x.abs() - 0.105, p.y - 0.125, p.z + 0.155).length())
+            p.y += 0.060 * brow
+            let nose = 1.0 - ramp(0.0, 0.05, v3(p.x.abs() - 0.055, p.y - 0.075, p.z + 0.455).length())
+            p.y += 0.030 * nose
+        }
+        m.set_position(i, p)
+    }
+    m.recompute_normals(1.6)
+    if !lower {
+        // Horns, ears like fins, and whiskers.
+        for side in [-1.0f32, 1.0] {
+            m.append(bxr.geo.tube(smoothed([v3(side * 0.10, 0.15, 0.0), v3(side * 0.15, 0.25, 0.06), v3(side * 0.14, 0.33, 0.16), v3(side * 0.19, 0.39, 0.21)]), 0.020, 8))
+            m.append(bxr.geo.tube(smoothed([v3(side * 0.10, 0.02, -0.46), v3(side * 0.22, -0.02, -0.50), v3(side * 0.31, -0.16, -0.44), v3(side * 0.36, -0.20, -0.34)]), 0.009, 6))
+            for k in 0..4u64 { m.append(bxr.geo.cone(0.030, 0.26 - k.to_f32() * 0.03, 5), math.Transform.from_rotation_translation(math.Quat.from_rotation_z(-side * (1.0 + 0.34 * k.to_f32())), v3(side * (0.20 + 0.03 * k.to_f32()), 0.07 - 0.05 * k.to_f32(), 0.02))) }
+        }
+        for k in 0..5u64 { m.append(bxr.geo.cone(0.035, 0.13, 6), math.Transform.from_rotation_translation(math.Quat.from_rotation_x(0.5), v3(0.0, 0.22 - 0.012 * k.to_f32() * k.to_f32() * 0.4, 0.10 - k.to_f32() * 0.075))) }
+    }
+    stage_light(mut m) { p, _ => 0.6 + 0.4 * ramp(-0.05, 0.10, p.y.abs()) }
+    m
+}
+
+pub fn Crypt.new(mut w: bxr.World, paints: Paints, t: Track, mut bakery: Bakery) -> Crypt {
+    let s = Set.new(t.frame(CRYPT))
+    s.above = v3(0.006, 0.018, 0.020)
+    s.below = v3(0.004, 0.022, 0.020)
+    s.room(STONE, STONE, STONE, v3(-5.4, -3.6, -27.9), v3(5.4, 4.7, -0.1), 0.75)
+    s.rails(t, CRYPT, CLIMB)
+    // The trestle that carries the rails.
+    for x in [-0.36f32, 0.36] { s.box(WOOD, v3(x, -0.15, -14.0), v3(0.10, 0.12, 27.8)) }
+    for i in 0..10u64 { for x in [-0.42f32, 0.42] { s.put(WOOD, bxr.geo.cylinder(0.07, 0.9, 8), v3(x, -0.6, -1.4 - i.to_f32() * 2.8)) } }
+    let candles: Vec<math.Vec3> = []
+    let shaft = bxr.geo.lathe([math.Vec2.new(0.46, 0.0), math.Vec2.new(0.44, 0.9), math.Vec2.new(0.34, 1.0), math.Vec2.new(0.27, 1.06), math.Vec2.new(0.24, 2.4), math.Vec2.new(0.27, 3.1), math.Vec2.new(0.40, 3.36), math.Vec2.new(0.42, 3.50), math.Vec2.new(0.0, 3.52)], 12, 0.7)
+    for i in 0..6u64 {
+        let z = -2.5 - i.to_f32() * 4.6
+        for side in [-1.0f32, 1.0] {
+            s.put(STONE, shaft, v3(side * 2.45, -1.0, z))
+            s.put(STONE, bxr.geo.sphere(0.12, 9, 7), v3(side * 2.45, 2.46, z + 0.36))
+            // Ribs over the line, over the aisle and along it.
+            for (a, b, up) in [(v3(side * 2.45, 2.45, z), v3(-side * 0.02, 2.45, z), 2.05f32), (v3(side * 2.45, 2.45, z), v3(side * 5.4, 2.45, z), 1.7), (v3(side * 2.45, 2.45, z), v3(side * 2.45, 2.45, z - 4.6), 1.6)] {
+                let arc: Vec<math.Vec3> = []
+                for k in 0..=9u64 {
+                    let u = k.to_f32() / 9.0
+                    let y = if up == 2.05 { std.f32.sin(u * std.f32.HALF_PI) } else { std.f32.sin(u * std.f32.PI) }
+                    arc.push(a.lerp(b, u).add(v3(0.0, up * y, 0.0)))
+                }
+                if i == 5 && up == 1.6 { continue }
+                s.parts[STONE].append(bxr.geo.tube(arc, 0.12, 6))
+            }
+            if (i + (if side > 0.0 { 1u64 } else { 0 })) % 2 == 0 {
+                let wall = bxr.input.Pose { pos: v3(side * 2.20, 1.30, z), rot: math.Quat.from_rotation_y(side * std.f32.HALF_PI) }
+                let f = sconce(mut s, wall)
+                candles.push(s.frame.point(f))
+                s.lamp(f.add(v3(-side * 0.05, 0.05, 0.0)), CANDLE.scale(2.6), 5.0)
+            }
+        }
+    }
+    // Tombs along the walls, half under water, and what light comes through the water.
+    for i in 0..5u64 { for side in [-1.0f32, 1.0] {
+        let at = v3(side * 4.1, -0.45, -4.8 - i.to_f32() * 4.6)
+        s.block(STONE, at, v3(1.0, 1.0, 2.0), 0.04)
+        if !(i == 1 && side > 0.0) && !(i == 3 && side < 0.0) { s.block(STONE, at.add(v3(0.0, 0.58, 0.0)), v3(1.16, 0.18, 2.16), 0.05) }
+        s.put(STONE, bxr.geo.capsule(0.16, 1.2, 10), at.add(v3(0.0, 0.70, 0.0)), math.Quat.from_rotation_x(std.f32.HALF_PI), v3(1.2, 1.0, 0.7))
+    } }
+    for (x, z, k) in [(-3.4f32, -6.0f32, 1.0f32), (3.4, -10.5, 1.2), (-3.4, -16.0, 1.3), (3.4, -20.5, 1.1), (0.0, -26.0, 0.8)] { s.lamp(v3(x, 0.05, z), v3(0.30, 2.6, 2.2).scale(k), 5.5) }
+
+    // It is drawn without depth, so that what is mirrored in it can be drawn over it, from below.
+    let water = w.material(bxr.Material { shade: bxr.abi.SHADE_WATER, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, color: v3(0.0004, 0.004, 0.005), emissive: v3(0.002, 0.016, 0.015), params: math.Vec4.new(0.17, 2.6, 0.30, 0.0) })
+    w.name_material(water, "black water")
+    let ripple = w.material(bxr.Material { shade: bxr.abi.SHADE_WATER, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1, color: v3(0.002, 0.012, 0.012), emissive: v3(0.02, 0.12, 0.10), params: math.Vec4.new(0.34, 1.9, 0.8, 0.0) })
+    let deep = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 2, color: v3(0.55, 1.0, 0.25), emissive: math.Vec3.splat(0.9), params: math.Vec4.new(0.0, 1.0, 2.6, 0.0) })
+    let scale = bxr.geo.icosphere(1.0, 2)
+    stage_light(mut scale) { p, _ => 0.5 + 0.5 * ramp(-0.6, 0.6, p.y) }
+    let fin = bxr.geo.cone(1.0, 1.0, 6).transformed(math.Transform.from_scale(v3(0.35, 1.0, 1.0)))
+    stage_light(mut fin) { _, _ => 1.0 }
+    let ball = bxr.geo.icosphere(1.0, 3)
+    stage_light(mut ball) { _, _ => 1.0 }
+    let ball_mesh = w.mesh(ball)
+    let o = math.Vec3.ZERO
+    let skin = w.material(worn_wet(v3(0.045, 0.23, 0.13)))
+    w.name_material(skin, "wet scales")
+    let white = w.material(worn_wet(v3(0.95, 0.86, 0.42)))
+    let lid = bxr.geo.rounded_box(v3(1.16, 0.18, 2.16), 0.05, 1)
+    stage_light(mut lid) { _, _ => 0.8 }
+    let lid_mesh = w.mesh(lid)
+    let quad = w.mesh(bxr.geo.plane(1.0, 1.0))
+    let frame = s.frame
+    let c = Crypt {
+        room: s.finish(mut w, paints, mut bakery, "crypt")
+        water: w.spawn(w.mesh(bxr.geo.plane(10.8, 27.8)), water, frame.point(v3(0.0, WATER, -14.0)))
+        body: w.spawn_batch(w.mesh(scale), skin, SCALES), fins: w.spawn_batch(w.mesh(fin), paints.all[RED], SCALES)
+        skull: w.spawn(w.mesh(beast_mesh(false)), skin, o), jaw: w.spawn(w.mesh(beast_mesh(true)), skin, o)
+        balls: w.spawn_batch(ball_mesh, white, 2), pupils: w.spawn_batch(ball_mesh, paints.all[DARK], 2)
+        glows: w.spawn_batch(ball_mesh, deep, EYES_SEEN * 2), ring: w.spawn_batch(quad, ripple, RINGS), rings: [Ring { at: o, age: 9.0 }; 10], ring_next: 0
+        frame, candles, lids: [w.spawn(lid_mesh, paints.all[STONE], frame.point(v3(4.1, 0.13, -9.4))), w.spawn(lid_mesh, paints.all[STONE], frame.point(v3(-4.1, 0.13, -18.6)))]
+        heard: 0, called: 99.0, drip: 0.0, face: o, gape: 0.0
+    }
+    w.set_rot(c.water, c.frame.rot)
+    w.set_param(c.water, -1.0)
+    w.set_name(c.skull, "something under the water")
+    c
+}
+
+priv fn worn_wet(color: math.Vec3) -> bxr.Material { bxr.Material { shade: bxr.abi.SHADE_WORN, color, roughness: 0.30, params: math.Vec4.new(0.0, 0.0, 0.25, 0.75), emissive: v3(0.0, 0.0, 0.0) } }
+
+pub fn Crypt.again(mut c: Crypt) { c.heard = 0; c.called = 99.0 }
+priv fn Crypt.once(mut c: Crypt, k: u32) -> bool { let bit = 1u32 << k; if (c.heard & bit) != 0 { return false }; c.heard |= bit; true }
+priv fn Crypt.ripple(mut c: Crypt, at: math.Vec3) { c.rings[c.ring_next] = Ring { at, age: 0.0 }; c.ring_next = (c.ring_next + 1) % RINGS }
+
+/// Says whether it bumped the carriage just now.
+pub fn Crypt.step(mut c: Crypt, mut w: bxr.World, n: Now, snd: Sounds, mut flames: Flames, on: bool) -> bool {
+    c.room.show(mut w, on)
+    for e in [c.water, c.lids[0], c.lids[1]] { w.set_shown(e, on) }
+    if !on {
+        for b in [c.body, c.fins, c.balls, c.pupils, c.glows, c.ring] { w.show_first(b, 0) }
+        for e in [c.skull, c.jaw] { w.set_shown(e, false) }
+        return false
+    }
+    for i in 0..c.candles.len() { flames.burn(mut w, c.candles[i], 0.050, flicker(n.time, i), 0.17); flames.mirror(mut w, c.candles[i], c.frame.pos.y + WATER, flicker(n.time, i), n.time) }
+    c.drip -= n.dt
+    if c.drip < 0.0 {
+        c.drip = 0.7 + 1.1 * (0.5 + 0.5 * std.f32.sin(n.time * 37.0))
+        let at = c.frame.point(v3(3.0 * std.f32.sin(n.time * 5.1), WATER + 0.004, -(n.at - CRYPT) - 3.0 - 3.0 * std.f32.cos(n.time * 3.3)))
+        c.ripple(at)
+        w.sound(snd.drip, at, 0.8, 0.8 + 0.5 * std.f32.fract(n.time * 3.7))
+    }
+    let u = n.at - CRYPT
+    // Two lids move as you pass. A look, no more.
+    for i in 0..2u64 {
+        let there: f32 = if i == 0 { 9.4 } else { 18.6 }
+        let open = ramp(there - 5.0, there - 2.2, u) * ramp(there + 3.0, there + 1.0, u) * (0.75 + 0.25 * std.f32.sin(n.time * 11.0))
+        let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+        w.set_pos(c.lids[i], c.frame.point(v3(side * (4.1 + 0.02 * open), 0.13 + 0.13 * open, -there)))
+        w.set_rot(c.lids[i], c.frame.rot.mul(math.Quat.from_rotation_z(-side * 0.30 * open)))
+        w.set_param(c.lids[i], -0.55)
+        if open > 0.2 && c.once(i.to_u32() + 8) { w.sound(snd.creak, c.frame.point(v3(side * 4.1, 0.2, -there)), 1.0, 0.6) }
+    }
+    // Pairs of lights under the surface: some hurry off when the lantern finds them, all of them look.
+    w.show_first(c.glows, EYES_SEEN * 2)
+    for i in 0..EYES_SEEN {
+        let k = i.to_f32()
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let ahead = 3.2 + k * 1.3 + 0.9 * std.f32.sin(n.time * 0.5 + k * 2.0)
+        let at = c.frame.point(v3(side * (1.35 + 0.30 * k + 0.35 * std.f32.sin(n.time * 0.7 + k)), WATER + 0.012, -(u + ahead)))
+        let there = ramp(1.0 + k, 3.0 + k, u) * ramp(13.0, 11.5, u)
+        let shut = if std.f32.fract(n.time * 0.23 + k * 0.31) < 0.045 { 0.05f32 } else { 1.0 }
+        for e in 0..2u64 {
+            let p = w.positions(c.glows)
+            p[i * 2 + e] = at.add(c.frame.rot.mul_vec3(v3(if e == 0 { -0.11 } else { 0.11 }, 0.0, 0.03 * std.f32.sin(n.time * 2.0 + k))))
+            let s = w.scales(c.glows)
+            s[i * 2 + e] = v3(0.085, 0.004, 0.060 * shut)
+            let q = w.params(c.glows)
+            q[i * 2 + e] = there * shut - 1.0
+        }
+    }
+
+    // The beast. First its back goes under the line from left to right, then its head comes up ahead.
+    if n.rung && u > 1.0 { c.called = 0.0 }
+    let was = c.called
+    c.called += n.dt
+    let answered = was < 1.0 && c.called >= 1.0
+    let rise = ramp(12.6, 15.0, u) * ramp(23.6, 22.2, u)
+    if rise > 0.05 && c.once(0) {
+        w.sound(snd.splash, c.face, 1.2, 0.7)
+        for k in 0..4u64 { c.ripple(c.frame.point(v3(-1.5 + 0.3 * k.to_f32(), WATER + 0.005, -(u + 3.6)))) }
+    }
+    if rise > 0.7 && c.once(1) { w.sound(snd.gulp, c.face, 1.3, 0.9) }
+    if u > 22.6 && c.once(2) { w.sound(snd.splash, c.face, 1.4, 0.6); for k in 0..4u64 { c.ripple(c.frame.point(v3(-1.0 + 0.4 * k.to_f32(), WATER + 0.005, -(u + 2.6)))) } }
+    let sway = v3(0.18 * std.f32.sin(n.time * 0.9), 0.08 * std.f32.sin(n.time * 1.7), 0.10 * std.f32.cos(n.time * 1.1))
+    // It keeps ahead of the carriage and to the left, then leans in to look.
+    let near = ramp(15.5, 19.0, u) * ramp(22.4, 21.4, u)
+    let pull = smaller(u, 21.0)
+    let head = v3(between(-1.55, -0.95, near), between(-0.95, 1.45 + 0.12 * near, rise), -(pull + between(3.3, 2.05, near))).add(sway.scale(rise))
+    let to_eye = c.frame.rot.conjugate().mul_vec3(n.eye.sub(c.frame.pos)).sub(head)
+    let look = bxr.anim.look_rotation(to_eye.normalize_or_zero(), math.Vec3.Y)
+    let tilt = math.Quat.from_rotation_z(0.18 * std.f32.sin(n.time * 1.3) + 0.35 * ramp(0.2, 0.8, c.called) * ramp(2.6, 1.8, c.called))
+    let dazzled = n.shines(c.face)
+    let turn = c.frame.rot.mul(look).mul(math.Quat.from_rotation_y(-0.45 * dazzled)).mul(tilt)
+    let at = c.frame.point(head)
+    c.face = at
+    let up = head.y > -0.9
+    for e in [c.skull, c.jaw] { w.set_shown(e, up); w.set_pos(e, at); w.set_param(e, -0.45) }
+    // Rung at, it answers: the bell's two notes, an octave and more below.
+    let say = ramp(1.0, 1.15, c.called) * ramp(2.3, 1.9, c.called)
+    if answered { w.sound(snd.gulp, if rise > 0.3 { at } else { c.frame.point(v3(-1.4, WATER, -(u + 3.0))) }, 1.3, 1.5); w.sound(snd.bell, at, 0.5, 0.25) }
+    c.gape = bxr.anim.damp(c.gape, 0.12 + 0.62 * say + 0.30 * near * (0.5 + 0.5 * std.f32.sin(n.time * 2.2)), 9.0, n.dt)
+    w.set_rot(c.skull, turn.mul(math.Quat.from_rotation_x(c.gape * 0.35)))
+    w.set_rot(c.jaw, turn.mul(math.Quat.from_rotation_x(-c.gape)))
+    w.show_first(c.balls, if up { 2 } else { 0 })
+    w.show_first(c.pupils, if up { 2 } else { 0 })
+    let brow = turn.mul(math.Quat.from_rotation_x(c.gape * 0.35))
+    let blink = if std.f32.fract(n.time * 0.31) < 0.03 || dazzled > 0.6 { 0.35f32 } else { 1.0 }
+    for e in 0..2u64 {
+        let side: f32 = if e == 0 { -1.0 } else { 1.0 }
+        let ball = at.add(brow.mul_vec3(v3(side * 0.110, 0.128, -0.155)))
+        let toward = n.eye.sub(ball).normalize_or_zero()
+        let p = w.positions(c.balls)
+        p[e] = ball
+        let s = w.scales(c.balls)
+        s[e] = v3(0.056, 0.056 * blink, 0.056)
+        let r = w.rotations(c.balls)
+        r[e] = brow
+        let pp = w.positions(c.pupils)
+        pp[e] = ball.add(toward.scale(0.041))
+        let pr = w.rotations(c.pupils)
+        pr[e] = math.Quat.from_rotation_arc(math.Vec3.Z, toward)
+        let ps = w.scales(c.pupils)
+        ps[e] = v3(0.010, 0.034 * blink, 0.020)
+    }
+    // Its body: a neck from the water up to the head, and humps behind.
+    let there = ramp(4.0, 6.0, u) * ramp(25.0, 23.8, u)
+    w.show_first(c.body, if there > 0.0 { SCALES } else { 0 })
+    w.show_first(c.fins, if there > 0.0 { SCALES } else { 0 })
+    if there > 0.0 {
+        let neck: u64 = 12
+        let root = v3(head.x - 0.55, WATER - 0.55, head.z - 1.25)
+        for i in 0..SCALES {
+            let k = i.to_f32()
+            let (p, thick) = if i < neck {
+                let v = (k + 0.4) / neck.to_f32()
+                let a = head.add(look.mul_vec3(v3(0.0, -0.04, 0.10)))
+                let b = head.add(v3(-0.10, -0.55 * rise, -0.75))
+                let q = a.lerp(b, v).lerp(b.lerp(root, v), v)
+                (q, 0.135 + 0.075 * v)
+            } else {
+                let back = (k - neck.to_f32()) * 0.21
+                // Humps that go along with the carriage, on the other side of it.
+                (v3(1.5 + 0.7 * std.f32.sin(back * 0.5 + 0.3 * n.time), WATER - 0.12 + 0.36 * there * std.f32.sin(back * 1.9 - n.time * 2.4), -(u * 0.92 + 1.0 + back)), 0.20 - 0.004 * (k - neck.to_f32()))
+            }
+            let bp = w.positions(c.body)
+            bp[i] = c.frame.point(p)
+            let bs = w.scales(c.body)
+            bs[i] = v3(thick, thick * 0.95, thick * 1.15)
+            let bq = w.params(c.body)
+            bq[i] = -0.45
+            let fp = w.positions(c.fins)
+            let lift = if i < neck { v3(0.0, thick * 0.55, -thick * 0.85) } else { v3(0.0, thick * 1.1, 0.0) }
+            fp[i] = c.frame.point(p.add(lift))
+            let fs = w.scales(c.fins)
+            fs[i] = if i % 2 == 0 { math.Vec3.splat(thick * 0.75) } else { math.Vec3.ZERO }
+            let fr = w.rotations(c.fins)
+            fr[i] = if i < neck { c.frame.rot.mul(math.Quat.from_rotation_x(-0.9)) } else { c.frame.rot }
+            let fq = w.params(c.fins)
+            fq[i] = -0.5
+        }
+    }
+    w.show_first(c.ring, RINGS)
+    for i in 0..RINGS {
+        c.rings[i].age += n.dt
+        let a = clamp01(c.rings[i].age / 2.0)
+        let p = w.positions(c.ring)
+        p[i] = c.rings[i].at
+        let s = w.scales(c.ring)
+        s[i] = math.Vec3.splat(if a < 1.0 { 1.9 } else { 0.0 })
+        let q = w.params(c.ring)
+        q[i] = a
+    }
+    let bump = u > 23.9 && c.once(3)
+    if bump { w.sound(snd.slam, n.car.point(v3(0.0, 0.0, -0.4)), 1.0, 0.7) }
+    bump
+}

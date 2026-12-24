@@ -1,0 +1,265 @@
+/// The great organ, and the many hands that play it. Each pipe lights up with its note.
+namespace red_line
+
+const PIPES: u64 = 44
+const LOWEST: u32 = 43
+const PLAYERS: u64 = 12
+priv const PLACE: math.Vec3 = math.Vec3 { x: -3.55, y: 0.0, z: -14.2 }
+
+pub struct Organ {
+    pub room: Room
+    pipes: bxr.Batch
+    glows: bxr.Batch
+    beams: bxr.Batch
+    hands: Vec<bxr.Entity>
+    cuffs: bxr.Batch
+    roses: [bxr.Entity; 2]
+    /// The console's own space: the keys are along its X, and it faces whoever listens, along +Z.
+    desk: bxr.input.Pose
+    feet: Vec<math.Vec3>
+    tops: Vec<f32>
+    sung: [f32; 44]
+    /// Where each hand is, where it is going, and how long ago it pressed.
+    at: [math.Vec3; 12]
+    goal: [math.Vec3; 12]
+    since: [f32; 12]
+    turn: u64
+    music: Player
+    candles: Vec<math.Vec3>
+    heard: u32
+    pub loud: f32
+}
+
+/// Where pipe `i` stands along the front: the long ones in the two towers and the middle.
+priv fn stand(i: u64) -> (f32, f32) {
+    let k = i.to_f32()
+    let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+    let n = std.f32.floor(k * 0.5)
+    // The lowest pairs in the towers at the ends, then from the middle outwards.
+    let x = if i < 14 { side * (2.52 - n * 0.135) } else { side * (0.075 + (n - 7.0) * 0.102) }
+    (x, if i < 14 { 3.5 - 0.23 * n } else { 2.9 - 0.115 * (n - 7.0) })
+}
+
+pub fn Organ.new(mut w: bxr.World, paints: Paints, t: Track, bones: Bones, mut bakery: Bakery) -> Organ {
+    let s = Set.new(t.frame(ORGAN))
+    s.above = v3(0.018, 0.010, 0.014)
+    s.room(STONE, RED, DARK, v3(-7.6, -0.08, -25.9), v3(3.4, 7.4, -0.1), 0.8)
+    s.rails(t, ORGAN, LIFT)
+    let turn = math.Quat.from_rotation_y(0.50)
+    let desk = bxr.input.Pose { pos: PLACE, rot: turn }
+    // The case, in steps, with scrolls and the pipes' wind chest.
+    s.put(WOOD, bxr.geo.rounded_box(v3(5.5, 0.95, 1.0), 0.03, 1), desk.point(v3(0.0, 0.40, -0.45)), turn)
+    s.put(WOOD, bxr.geo.rounded_box(v3(2.1, 1.02, 0.75), 0.03, 1), desk.point(v3(0.0, 0.43, 0.22)), turn)
+    s.put(GOLD, bxr.geo.rounded_box(v3(5.6, 0.07, 1.06), 0.02, 1), desk.point(v3(0.0, 0.90, -0.45)), turn)
+    s.put(WOOD, bxr.geo.rounded_box(v3(5.4, 5.6, 0.22), 0.03, 1), desk.point(v3(0.0, 2.7, -1.15)), turn)
+    for i in 0..9u64 { s.put(RED, bxr.geo.rounded_box(v3(0.44, 0.62, 0.05), 0.02, 1), desk.point(v3((i.to_f32() - 4.0) * 0.59, 0.42, 0.05 - (if i > 2 && i < 6 { -0.55f32 } else { 0.0 }))), turn) }
+    for x in [-2.78f32, 2.78, -1.42, 1.42] {
+        s.put(WOOD, post(if x.abs() > 2.0 { 5.3 } else { 4.6 }, 0.07), desk.point(v3(x, -0.08, -0.72)), turn)
+        s.put(GOLD, bxr.geo.sphere(0.15, 16, 10), desk.point(v3(x, if x.abs() > 2.0 { 5.36 } else { 4.66 }, -0.72)))
+        s.put(BONE, bones_skull(), desk.point(v3(x, if x.abs() > 2.0 { 5.50 } else { 4.80 }, -0.72)), turn.mul(math.Quat.from_rotation_y(std.f32.PI)), math.Vec3.splat(1.9))
+    }
+    // Three manuals, in steps, and a music stand.
+    for m in 0..3u64 {
+        let k = m.to_f32()
+        s.put(WOOD, bxr.geo.rounded_box(v3(1.95, 0.05, 0.30), 0.012, 1), desk.point(v3(0.0, 0.925 + k * 0.11, 0.46 - k * 0.24)), turn)
+        for i in 0..36u64 {
+            let x = (i.to_f32() - 17.5) * 0.051
+            s.put(BONE, bxr.geo.cuboid(v3(0.047, 0.022, 0.20)), desk.point(v3(x, 0.962 + k * 0.11, 0.49 - k * 0.24)), turn)
+            if i % 7 != 2 && i % 7 != 6 { s.put(DARK, bxr.geo.cuboid(v3(0.026, 0.024, 0.12)), desk.point(v3(x + 0.0255, 0.980 + k * 0.11, 0.455 - k * 0.24)), turn) }
+        }
+    }
+    for i in 0..10u64 { for x in [-1.15f32, 1.15] { s.put(BONE, bxr.geo.cylinder(0.022, 0.07, 10), desk.point(v3(x + 0.07 * (i % 2).to_f32(), 0.98 + 0.07 * (i / 2).to_f32(), 0.38)), turn.mul(math.Quat.from_rotation_x(std.f32.HALF_PI))) } }
+    // Pillars, hangings and light: warm from below, red from the sides.
+    for i in 0..5u64 {
+        let z = -2.4 - i.to_f32() * 5.2
+        for x in [-7.5f32, 3.3] {
+            s.block(STONE, v3(x, 3.6, z), v3(0.5, 7.4, 0.6), 0.05)
+            s.block(GOLD, v3(x, 5.9, z), v3(0.7, 0.24, 0.8), 0.04)
+        }
+        if i < 4 { s.put(RED, curtain(v3(3.2, 6.0, z - 0.5), v3(3.2, 6.0, z - 4.7), 6.0, 10.0, 0.08), math.Vec3.ZERO) }
+    }
+    let candles: Vec<math.Vec3> = []
+    for x in [-1.45f32, 1.45] {
+        for k in 0..3u64 {
+            let p = desk.point(v3(x + (k.to_f32() - 1.0) * 0.16, 0.93, 0.02 + (if k == 1 { 0.08f32 } else { 0.0 })))
+            s.put(BRASS, bxr.geo.lathe([math.Vec2.new(0.0, 0.0), math.Vec2.new(0.055, 0.0), math.Vec2.new(0.014, 0.03), math.Vec2.new(0.014, 0.18), math.Vec2.new(0.045, 0.21), math.Vec2.new(0.0, 0.20)], 12, 0.8), p)
+            s.put(LINEN, bxr.geo.cylinder(0.018, 0.18, 9), p.add(v3(0.0, 0.29, 0.0)))
+            candles.push(s.frame.point(p.add(v3(0.0, 0.385, 0.0))))
+        }
+        s.lamp(desk.point(v3(x, 1.42, 0.35)), CANDLE.scale(4.6), 6.5)
+    }
+    for (x, y, z, l) in [(-0.6f32, 1.1f32, 1.2f32, v3(7.0, 2.6, 0.9)), (0.0, 4.9, 1.6, v3(9.0, 3.0, 2.4))] { s.lamp(desk.point(v3(x, y, z)), l, 7.5) }
+    s.lamp(v3(1.8, 3.4, -4.0), v3(5.0, 1.0, 0.9), 7.0)
+    s.lamp(v3(1.6, 3.4, -20.5), v3(5.0, 1.0, 0.9), 7.0)
+
+    let pipe = bxr.geo.lathe([math.Vec2.new(0.0, 0.0), math.Vec2.new(0.16, 0.0), math.Vec2.new(0.50, 0.10), math.Vec2.new(0.50, 0.125), math.Vec2.new(0.44, 0.128), math.Vec2.new(0.44, 0.165), math.Vec2.new(0.50, 0.168), math.Vec2.new(0.50, 0.965), math.Vec2.new(0.55, 0.975), math.Vec2.new(0.55, 1.0), math.Vec2.new(0.44, 1.0), math.Vec2.new(0.40, 0.90), math.Vec2.new(0.0, 0.90)], 14, 0.7)
+    stage_light(mut pipe) { p, _ => if p.y > 0.12 && p.y < 0.167 { 0.25 } else { 1.0 } }
+    let own = w.material_at(paints.all[GOLD])
+    own.roughness = 0.24
+    let gold = w.material(own)
+    w.name_material(gold, "organ pipes")
+    let glow = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 2, color: v3(1.0, 0.50, 0.12), emissive: math.Vec3.splat(0.55), params: math.Vec4.new(0.0, 1.0, 5.0, 0.0) })
+    let beam = w.material(bxr.Material { shade: bxr.abi.SHADE_BEAM, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 3, color: v3(0.60, 0.27, 0.07), params: math.Vec4.new(0.03, 0.8, 0.3, 0.2) })
+    let rose = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.16, 0.05), emissive: math.Vec3.splat(2.4), params: math.Vec4.new(0.2, 2.0, 0.0, 0.0) })
+    let cuff = bxr.geo.lathe([math.Vec2.new(0.026, 0.0), math.Vec2.new(0.040, 0.004), math.Vec2.new(0.052, 0.07), math.Vec2.new(0.046, 0.072), math.Vec2.new(0.024, 0.01)], 14, 0.8)
+    stage_light(mut cuff) { _, _ => 1.0 }
+    let disc = bxr.geo.Mesh.new()
+    for k in 0..8u64 { disc.append(bxr.geo.sphere(0.10, 12, 8), math.Transform.from_scale_rotation_translation(v3(0.75, 1.35, 0.3), math.Quat.from_rotation_z(k.to_f32() / 8.0 * std.f32.TAU), v3(-std.f32.sin(k.to_f32() / 8.0 * std.f32.TAU) * 0.20, std.f32.cos(k.to_f32() / 8.0 * std.f32.TAU) * 0.20, 0.0))) }
+    disc.append(bxr.geo.sphere(0.075, 12, 8))
+    let o = math.Vec3.ZERO
+    let there = bxr.input.Pose { pos: s.frame.point(desk.pos), rot: s.frame.rot.mul(turn) }
+    let frame = s.frame
+    let eye = w.mesh(disc)
+    for x in [-0.72f32, 0.72] {
+        s.put(GOLD, bxr.geo.torus(0.40, 0.045, 32, 8), desk.point(v3(x, 4.35, -0.95)), turn.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+        s.put(DARK, bxr.geo.cylinder(0.40, 0.05, 28), desk.point(v3(x, 4.35, -1.02)), turn.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+    }
+    let g = Organ {
+        room: s.finish(mut w, paints, mut bakery, "organ loft"), pipes: w.spawn_batch(w.mesh(pipe), gold, PIPES), glows: w.spawn_batch(w.mesh(bxr.geo.icosphere(1.0, 2)), glow, PIPES), beams: w.spawn_batch(w.mesh(bxr.geo.quad(1.0, 1.0)), beam, PIPES)
+        hands: [], cuffs: w.spawn_batch(w.mesh(cuff), bones.cloth, PLAYERS), roses: [w.spawn(eye, rose, o), w.spawn(eye, rose, o)], desk: there, feet: [], tops: [], sung: [0.0; 44]
+        at: [o; 12], goal: [o; 12], since: [9.0; 12], turn: 0, music: Player {}, candles, heard: 0, loud: 0.0
+    }
+    for i in 0..PIPES {
+        let (x, high) = stand(i)
+        // They stand in two ranks, the towers rounded.
+        let z = if i < 14 { -0.30 + 0.22 * std.f32.sin(clamp01((2.52 - x.abs()) / 0.81) * std.f32.PI) - 0.22 } else { -0.52 }
+        let foot = there.point(v3(x, 0.93, z))
+        g.feet.push(foot)
+        g.tops.push(high)
+        let wide = if i < 14 { 0.128f32 } else { 0.096 }
+        let p = w.positions(g.pipes)
+        p[i] = foot
+        let sc = w.scales(g.pipes)
+        sc[i] = v3(wide, high, wide)
+        let q = w.positions(g.glows)
+        q[i] = foot.add(there.rot.mul_vec3(v3(0.0, high * 0.145, 0.05)))
+        let r = w.positions(g.beams)
+        r[i] = foot.add(v3(0.0, high * 0.99, 0.0))
+    }
+    for i in 0..PLAYERS {
+        g.hands.push(w.spawn(bones.hand[i % 2], bones.cloth, o))
+        g.goal[i] = v3((i.to_f32() - 5.5) * 0.15, 1.2 + 0.11 * (i % 3).to_f32(), 0.62 - 0.24 * (i % 3).to_f32())
+        g.at[i] = g.goal[i]
+        w.set_name(g.hands[i], "a hand of the organist")
+    }
+    for k in 0..2u64 { w.set_pos(g.roses[k], there.point(v3(if k == 0 { -0.72 } else { 0.72 }, 4.35, -0.95))); w.set_rot(g.roses[k], there.rot) }
+    g
+}
+
+/// A small skull, for ornament only.
+priv fn bones_skull() -> bxr.geo.Mesh {
+    let m = bxr.geo.sphere(0.075, 12, 9)
+    m.append(bxr.geo.rounded_box(v3(0.066, 0.05, 0.05), 0.015, 1), math.Transform.from_translation(v3(0.0, -0.075, -0.035)))
+    m
+}
+
+pub fn Organ.again(mut g: Organ) { g.heard = 0; g.music.on = false }
+
+pub fn Organ.step(mut g: Organ, mut w: bxr.World, n: Now, bones: Bones, snd: Sounds, mut flames: Flames, on: bool) {
+    g.room.show(mut w, on)
+    for (b, c) in [(g.pipes, PIPES), (g.glows, PIPES), (g.beams, PIPES), (g.cuffs, PLAYERS)] { w.show_first(b, if on { c } else { 0 }) }
+    for e in g.hands { w.set_shown(e, on) }
+    if !on { for e in g.roses { w.set_shown(e, false) }; g.music.on = false; return }
+    let t = n.stay[1]
+    for i in 0..g.candles.len() { flames.burn(mut w, g.candles[i], 0.062, flicker(n.time, i), 0.24) }
+    // Quietly at first, with one hand; and then it gets away from them.
+    let build = ramp(1.5, 10.5, t)
+    let last = t > 13.0
+    if n.at > ORGAN - 0.5 && t < 13.0 && !g.music.on { g.music.start() }
+    if last { g.music.on = false }
+    let struck = g.music.step(n.dt * between(1.7, 4.1, build))
+    for i in 0..struck.count {
+        let key = struck.keys[i]
+        let tune = i == 0 && struck.tune != 0
+        g.press(key, tune || build > 0.25)
+        if key < 56 { w.sound(snd.pedal, g.feet[0], 0.35 + 0.30 * build, pitch(key - 12, 36)) } else { w.sound(snd.pipe, g.feet[(key - LOWEST).to_u64() % PIPES], if tune { 0.62 } else { 0.22 + 0.16 * build }, pitch(key, 60)) }
+        // Later on, an octave higher too.
+        if tune && build > 0.45 && key + 12 < 87 { g.press(key + 12, true); w.sound(snd.pipe, g.feet[20], 0.40 * build, pitch(key + 12, 60)) }
+    }
+    if last && (g.heard & 1) == 0 {
+        // All of it at once.
+        g.heard |= 1
+        for (k, l) in [(38u32, 0.9f32), (50, 0.6)] { w.sound(snd.pedal, g.feet[0], l, pitch(k, 36)) }
+        for k in [62u32, 65, 69, 74, 77, 81] { w.sound(snd.pipe, g.feet[k.to_u64() % PIPES], 0.6, pitch(k, 60)) }
+        for i in 0..PIPES { g.sung[i] = 1.6 }
+        for i in 0..PLAYERS { g.since[i] = 0.0 }
+    }
+    if t > 14.4 && (g.heard & 2) == 0 { g.heard |= 2; w.sound(snd.chuckle, g.desk.pos.add(v3(0.0, 4.0, 0.0)), 1.2, 0.55) }
+    let sum: f32 = 0.0
+    for i in 0..PIPES {
+        g.sung[i] = larger(g.sung[i] - n.dt * (if last { 0.55f32 } else { 1.7 }), 0.0)
+        let v = smaller(g.sung[i], 1.0)
+        sum += v
+        let c = w.colors(g.pipes)
+        c[i] = bxr.rgba(0.42 + 0.58 * v, 0.40 + 0.55 * v, 0.42 + 0.35 * v, 1.0)
+        let s = w.scales(g.glows)
+        s[i] = math.Vec3.splat(0.06 + 0.26 * v)
+        let q = w.params(g.glows)
+        q[i] = v * 1.4 - 1.0
+        let b = w.scales(g.beams)
+        b[i] = v3(0.09, 0.4 + 2.2 * v, 0.26 + 0.16 * v)
+        let bc = w.colors(g.beams)
+        bc[i] = bxr.rgba(v, v, v, 1.0)
+    }
+    g.loud = bxr.anim.damp(g.loud, clamp01(sum / 7.0), 7.0, n.dt)
+    g.room.level = 0.40 + 0.20 * build + 0.40 * g.loud
+    let open = ramp(12.9, 13.3, t)
+    for k in 0..2u64 {
+        w.set_shown(g.roses[k], open > 0.0)
+        w.set_scale(g.roses[k], v3(1.0, larger(open, 0.05) * (if std.f32.fract(n.time * 0.4) < 0.04 { 0.1f32 } else { 1.0 }), 1.0))
+        w.set_param(g.roses[k], open - 1.0)
+    }
+    // Hands. Two of them have come over to the carriage: one beats time on it, and the other waits its turn.
+    for i in 0..PLAYERS {
+        g.since[i] += n.dt
+        let k = i.to_f32()
+        let idle = v3(0.02 * std.f32.sin(n.time * 1.3 + k), 0.09 + 0.02 * std.f32.sin(n.time * 1.9 + k * 2.0), 0.0)
+        let press = ramp(0.0, 0.07, g.since[i]) * ramp(0.45, 0.16, g.since[i])
+        let joy = if last { ramp(13.2, 13.6, t) } else { 0.0 }
+        let want = g.goal[i].add(idle.scale(1.0 - press)).add(v3(0.0, 0.75 + 0.10 * std.f32.sin(n.time * 9.0 + k), 0.2).scale(joy))
+        g.at[i] = bxr.anim.damp_vec3(g.at[i], want, 16.0, n.dt)
+        let pose = bxr.input.Pose { pos: g.desk.point(g.at[i]), rot: g.desk.rot.mul(math.Quat.from_rotation_y(0.25 * std.f32.sin(k * 2.0))).mul(math.Quat.from_rotation_x(-0.35 + 0.45 * press + 1.5 * joy + 0.3 * joy * std.f32.sin(n.time * 11.0 + k))) }
+        let size: f32 = 1.5
+        if i >= PLAYERS - 2 && n.at > ORGAN + 5.0 {
+            let side: f32 = if i == PLAYERS - 1 { 1.0 } else { -1.0 }
+            let beat = std.f32.fract(g.music.beat)
+            let come = ramp(ORGAN + 5.0, ORGAN + 7.0, n.at) * ramp(ORGAN + 14.0, ORGAN + 12.5, n.at)
+            let tap = (if side > 0.0 { std.f32.sin(beat * std.f32.PI).abs() } else { 0.4 + 0.4 * std.f32.sin(n.time * 2.0) }) * (if last { 0.0f32 } else { 1.0 })
+            // At the end it is held out to be shaken.
+            let rest = n.car.point(v3(side * 0.55, 0.985 + 0.030 * tap, -0.34 + 0.10 * side)).add(n.car.rot.mul_vec3(v3(-side * 0.06, 0.16, 0.06)).scale(joy))
+            pose.pos = pose.pos.lerp(rest, come)
+            pose.rot = pose.rot.slerp(n.car.rot.mul(math.Quat.from_rotation_y(-side * 0.9)).mul(math.Quat.from_rotation_x(0.18 * tap + 0.5 * joy * std.f32.sin(n.time * 10.0))), come)
+            size = 1.5 - 0.35 * come
+        }
+        w.set_pos(g.hands[i], pose.pos)
+        w.set_rot(g.hands[i], pose.rot)
+        w.set_scale(g.hands[i], v3(1.25, 1.35, 1.0).scale(size))
+        w.set_param(g.hands[i], -0.12)
+        let p = w.positions(g.cuffs)
+        p[i] = pose.pos
+        let r = w.rotations(g.cuffs)
+        r[i] = pose.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI))
+        let s = w.scales(g.cuffs)
+        s[i] = math.Vec3.splat(size * 0.92)
+        let c = w.colors(g.cuffs)
+        c[i] = if i % 2 == 0 { 0xff28_20a0 } else { 0xff38_6828 }
+    }
+}
+
+/// Lights a pipe and sends the next hand to its key.
+priv fn Organ.press(mut g: Organ, key: u32, hand: bool) {
+    if key < LOWEST { return }
+    let i = (key - LOWEST).to_u64()
+    if i < PIPES {
+        g.sung[i] = 1.15
+        // Its neighbours in the front, which are two away in the scale, catch some of the light.
+        if i > 1 { g.sung[i - 2] = larger(g.sung[i - 2], 0.42) }
+        if i + 2 < PIPES { g.sung[i + 2] = larger(g.sung[i + 2], 0.42) }
+    }
+    if !hand { return }
+    let k = g.turn % (PLAYERS - 2)
+    g.turn += 1
+    let row = k % 3
+    g.goal[k] = v3((i.to_f32() - 21.5) * 0.042, 0.985 + 0.11 * row.to_f32(), 0.66 - 0.24 * row.to_f32())
+    g.since[k] = 0.0
+}

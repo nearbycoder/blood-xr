@@ -207,54 +207,120 @@ fn keep_light(mut m: bxr.geo.Mesh, i: u64, light: math.Vec3, open: f32) {
     m.set_uv(i, math.Vec2.new(rgb.to_f32(), std.f32.floor(clamp01(open) * 255.0) * 256.0))
 }
 
-/// Works the light out and puts the room in the world, one entity to a paint.
-pub fn Set.finish(move s: Set, mut w: bxr.World, paints: Paints, name: str) -> Vec<bxr.Entity> {
+/// Rooms whose light is still being worked out, in the order the line comes to them.
+///
+/// Doing it all at the start would keep people waiting for seconds, so only the station is lit then. The
+/// others are lit a little each frame, long before the carriage gets there.
+pub struct Bakery { jobs: Vec<Bake>, next: u64 }
+
+priv struct Bake {
+    parts: Vec<bxr.geo.Mesh>
+    ids: Vec<bxr.MeshId>
+    lamps: Vec<Lamp>
+    above: math.Vec3
+    below: math.Vec3
+    shade: bxr.geo.Bvh
+    k: u64
+    i: u64
+}
+
+pub fn Bakery.new() -> Bakery { Bakery { jobs: [], next: 0 } }
+pub fn Bakery.done(b: Bakery) -> bool { b.next >= b.jobs.len() }
+
+/// Casts about `rays` rays for whichever room is next.
+pub fn Bakery.step(mut b: Bakery, mut w: bxr.World, rays: u64) {
+    let left = rays
+    while b.next < b.jobs.len() {
+        let k = b.next
+        left = b.jobs[k].work(mut w, left)
+        if left == 0 { return }
+        // What it was made from isn't needed again.
+        b.jobs[k].parts = []
+        b.jobs[k].shade = bxr.geo.Bvh.build(bxr.geo.Mesh.new())
+        b.next += 1
+    }
+}
+
+/// Finishes room `job` now, because somebody is there already.
+pub fn Bakery.hurry(mut b: Bakery, mut w: bxr.World, job: u64) { if job >= b.next { let _ = b.jobs[job].work(mut w, 0xffff_ffff_ffff) } }
+
+/// Gives back how many rays are left over, which is none unless the room is done.
+priv fn Bake.work(mut b: Bake, mut w: bxr.World, rays: u64) -> u64 {
+    let left = rays
+    while b.k < b.parts.len() {
+        let k = b.k
+        let n = b.parts[k].vertex_count()
+        let i = b.i
+        while i < n {
+            let used = light_corner(mut b.parts[k], i, b.lamps, b.above, b.below, b.shade)
+            i += 1
+            if used >= left { b.i = i; return 0 }
+            left -= used
+        }
+        w.update_mesh(b.ids[k], b.parts[k].clone())
+        b.k += 1
+        b.i = 0
+    }
+    left
+}
+
+priv fn light_corner(mut m: bxr.geo.Mesh, i: u64, lamps: [Lamp], above: math.Vec3, below: math.Vec3, shade: bxr.geo.Bvh) -> u64 {
+    let used: u64 = 3
+    let p = m.position(i)
+    let nor = m.normal(i)
+    let from = p.add(nor.scale(0.015))
+    // Corners are darker: a few short looks around.
+    let help = if nor.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let u = help.cross(nor).normalize_or_zero()
+    let v = nor.cross(u)
+    let open: f32 = 1.0
+    for (a, b) in [(0.8f32, 0.0f32), (-0.4, 0.7), (-0.4, -0.7)] {
+        let dir = nor.scale(0.55).add(u.scale(a)).add(v.scale(b))
+        if shade.raycast(math.Ray.new(from, dir), 0.55) is .Some(h) { open -= 0.24 * (1.0 - h.t / 0.55) }
+    }
+    let c = below.lerp(above, nor.y * 0.5 + 0.5)
+    for l in lamps {
+        let d = l.at.sub(p)
+        let sq = d.length_sq()
+        let reach = l.reach * l.reach
+        if sq >= reach { continue }
+        let far = std.f32.sqrt(sq)
+        let dir = d.scale(1.0 / larger(far, 0.001))
+        // A little wraps round, as light does in dusty air.
+        let facing = larger(nor.dot(dir) * 0.88 + 0.12, 0.0)
+        let fall = 1.0 - sq / reach
+        let much = facing * fall * fall / (sq + 0.10)
+        if much * larger(l.light.x, l.light.z) < 0.004 { continue }
+        used += 1
+        // Lamps have a size, and stand in something: what is nearly there doesn't count.
+        let reaches = if far < 0.3 { 1.0 } else if shade.raycast(math.Ray.new(from, dir), far - 0.22) is .Some(_) { 0.10f32 } else { 1.0 }
+        c = c.add(l.light.scale(much * reaches))
+    }
+    keep_light(mut m, i, c, open)
+    used
+}
+
+/// Puts the room in the world, one entity to a paint, and leaves its light to `bakery`.
+pub fn Set.finish(move s: Set, mut w: bxr.World, paints: Paints, mut bakery: Bakery, name: str) -> Room {
     let whole = bxr.geo.Mesh.new()
     for m in s.parts { whole.append(m) }
     let shade = bxr.geo.Bvh.build(whole)
     let out: Vec<bxr.Entity> = []
+    let parts: Vec<bxr.geo.Mesh> = []
+    let ids: Vec<bxr.MeshId> = []
     for k in 0..PAINTS {
-        let n = s.parts[k].vertex_count()
-        if n == 0 { continue }
-        for i in 0..n {
-            let p = s.parts[k].position(i)
-            let nor = s.parts[k].normal(i)
-            let from = p.add(nor.scale(0.015))
-            // Corners are darker: a few short looks around.
-            let help = if nor.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
-            let u = help.cross(nor).normalize_or_zero()
-            let v = nor.cross(u)
-            let open: f32 = 1.0
-            for (a, b) in [(0.8f32, 0.0f32), (-0.4, 0.7), (-0.4, -0.7)] {
-                let dir = nor.scale(0.55).add(u.scale(a)).add(v.scale(b))
-                if shade.raycast(math.Ray.new(from, dir), 0.55) is .Some(h) { open -= 0.24 * (1.0 - h.t / 0.55) }
-            }
-            let c = s.below.lerp(s.above, nor.y * 0.5 + 0.5)
-            for l in s.lamps {
-                let d = l.at.sub(p)
-                let sq = d.length_sq()
-                let reach = l.reach * l.reach
-                if sq >= reach { continue }
-                let far = std.f32.sqrt(sq)
-                let dir = d.scale(1.0 / larger(far, 0.001))
-                // A little wraps round, as light does in dusty air.
-                let facing = larger(nor.dot(dir) * 0.88 + 0.12, 0.0)
-                let fall = 1.0 - sq / reach
-                let much = facing * fall * fall / (sq + 0.10)
-                if much * larger(l.light.x, l.light.z) < 0.004 { continue }
-                // Lamps have a size, and stand in something: what is nearly there doesn't count.
-                let reaches = if far < 0.3 { 1.0 } else if shade.raycast(math.Ray.new(from, dir), far - 0.22) is .Some(_) { 0.10f32 } else { 1.0 }
-                c = c.add(l.light.scale(much * reaches))
-            }
-            keep_light(mut s.parts[k], i, c, open)
-        }
+        if s.parts[k].vertex_count() == 0 { continue }
+        parts.push(s.parts[k].clone())
         let id = w.mesh(s.parts[k].clone())
+        ids.push(id)
         let e = w.spawn(id, paints.all[k], s.frame.pos)
         w.set_rot(e, s.frame.rot)
         w.set_name(e, "$name ${NAMES[k]}")
         out.push(e)
     }
-    out
+    let job = bakery.jobs.len()
+    bakery.jobs.push(Bake { parts, ids, lamps: s.lamps.clone(), above: s.above, below: s.below, shade, k: 0, i: 0 })
+    Room { parts: out, job }
 }
 
 priv const NAMES: [str; 13] = ["velvet", "wood", "brass", "plaster", "stone", "black", "bone", "green", "gold", "linen", "violet", "stripes", "iron"]

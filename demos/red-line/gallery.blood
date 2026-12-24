@@ -1,0 +1,304 @@
+/// The gallery: a passage full of ancestors. Their eyes follow you, then their heads do, and one that is
+/// looked at with the lantern goes behind its canvas until you have gone.
+namespace red_line
+
+const PORTRAITS: u64 = 9
+const BATS: u64 = 9
+
+@derive(Copy)
+priv struct Portrait { at: f32, side: f32, frame: bxr.input.Pose, size: math.Vec3, hat: u32, tall: f32, coat: u32, skin: u32, hidden: f32, shy: f32, turn: f32 }
+
+pub struct Gallery {
+    pub room: Room
+    faces: bxr.Batch
+    busts: bxr.Batch
+    eyes: bxr.Batch
+    pupils: bxr.Batch
+    whiskers: bxr.Batch
+    hats: Vec<bxr.Entity>
+    all: Vec<Portrait>
+    candles: Vec<math.Vec3>
+    wings: bxr.Batch
+    bodies: bxr.Batch
+    strings: bxr.Batch
+    bats: [math.Vec3; 9]
+    woke: f32
+    blink: f32
+}
+
+/// Somebody's face in relief, looking along -Z, about as large as life and half as deep.
+priv fn face_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.icosphere(1.0, 3)
+    for i in 0..m.vertex_count() {
+        let d = m.position(i)
+        let p = d.mul(v3(0.082, 0.118, 0.085))
+        let front = ramp(0.1, 0.8, -d.z)
+        let low = ramp(0.0, -0.9, d.y)
+        p.x *= 1.0 - 0.30 * low
+        let side = d.x.abs()
+        let away = v3(side, d.y, d.z)
+        // Nose, brows, cheeks, lips and chin.
+        let nose = (1.0 - ramp(0.0, 0.17, side)) * ramp(0.30, 0.02, d.y) * ramp(-0.34, -0.20, d.y) * front
+        p.z -= 0.030 * nose * (0.55 + 0.75 * ramp(0.20, -0.18, d.y))
+        p.z += 0.013 * (1.0 - ramp(0.10, 0.26, away.distance(v3(0.36, 0.14, -0.91))))
+        p.z -= 0.006 * (1.0 - ramp(0.05, 0.13, (d.y - 0.34).abs())) * front * ramp(0.6, 0.3, side)
+        p = p.add(d.scale(0.009 * (1.0 - ramp(0.1, 0.34, away.distance(v3(0.55, -0.22, -0.80))))))
+        p.z -= 0.008 * (1.0 - ramp(0.03, 0.09, (d.y + 0.50).abs())) * ramp(0.30, 0.10, side) * front
+        p.z += 0.007 * (1.0 - ramp(0.0, 0.035, (d.y + 0.50).abs())) * ramp(0.30, 0.18, side) * front
+        p.z -= 0.010 * (1.0 - ramp(0.1, 0.3, away.distance(v3(0.0, -0.85, -0.52))))
+        m.set_position(i, p)
+    }
+    m.recompute_normals(1.6)
+    for side in [-1.0f32, 1.0] {
+        m.append(bxr.geo.sphere(0.022, 10, 7), math.Transform.from_scale_rotation_translation(v3(0.45, 1.35, 0.8), math.Quat.IDENTITY, v3(side * 0.082, 0.004, 0.004)))
+    }
+    m.append(bxr.geo.cylinder(0.044, 0.12, 14), math.Transform.from_translation(v3(0.0, -0.13, 0.016)))
+    stage_light(mut m) { p, _ => 0.55 + 0.45 * ramp(0.010, 0.030, math.Vec2.new(p.x.abs() - 0.030, p.y - 0.016).length()) }
+    m
+}
+
+/// Shoulders in a coat, with a ruff round the neck.
+priv fn bust_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([math.Vec2.new(0.0, -0.40), math.Vec2.new(0.215, -0.40), math.Vec2.new(0.225, -0.30), math.Vec2.new(0.205, -0.22), math.Vec2.new(0.13, -0.165), math.Vec2.new(0.06, -0.14), math.Vec2.new(0.0, -0.13)], 26, 1.2).transformed(math.Transform.from_scale(v3(1.0, 1.0, 0.42)))
+    for i in 0..4u64 { m.append(bxr.geo.sphere(0.011, 8, 5), math.Transform.from_translation(v3(0.0, -0.21 - i.to_f32() * 0.05, -0.085 - i.to_f32() * 0.003))) }
+    let path: Vec<math.Vec3> = []
+    for i in 0..=60u64 {
+        let a = i.to_f32() / 60.0 * std.f32.TAU
+        let r = 0.082 + 0.018 * std.f32.sin(a * 12.0)
+        path.push(v3(r * std.f32.cos(a), -0.128 + 0.008 * std.f32.cos(a * 12.0), r * 0.7 * std.f32.sin(a)))
+    }
+    m.append(bxr.geo.tube(path, 0.013, 5))
+    stage_light(mut m) { _, _ => 0.9 }
+    m
+}
+
+priv fn whisker_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for side in [-1.0f32, 1.0] {
+        m.append(bxr.geo.tube(smoothed([v3(0.0, -0.050, -0.098), v3(side * 0.026, -0.054, -0.096), v3(side * 0.054, -0.050, -0.080), v3(side * 0.076, -0.028, -0.066), v3(side * 0.066, -0.012, -0.064)]), 0.0075, 6))
+    }
+    stage_light(mut m) { _, _ => 1.0 }
+    m
+}
+
+priv fn wing_mesh() -> bxr.geo.Mesh {
+    // One wing, cut out of card, reaching along +X.
+    let p: Vec<math.Vec2> = [math.Vec2.new(0.02, 0.05), math.Vec2.new(0.0, -0.05), math.Vec2.new(0.07, -0.02), math.Vec2.new(0.12, -0.07), math.Vec2.new(0.17, -0.02), math.Vec2.new(0.24, -0.06), math.Vec2.new(0.27, 0.00), math.Vec2.new(0.33, 0.01), math.Vec2.new(0.24, 0.09), math.Vec2.new(0.13, 0.055)]
+    let m = bxr.geo.extrude(p, 0.004).transformed(math.Transform.from_rotation_x(-std.f32.HALF_PI))
+    stage_light(mut m) { _, _ => 1.0 }
+    m
+}
+
+priv fn bat_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.icosphere(0.04, 2).transformed(math.Transform.from_scale(v3(0.85, 0.85, 1.5)))
+    m.append(bxr.geo.icosphere(0.034, 2), math.Transform.from_translation(v3(0.0, 0.022, -0.066)))
+    for side in [-1.0f32, 1.0] { m.append(bxr.geo.cone(0.014, 0.040, 6), math.Transform.from_translation(v3(side * 0.019, 0.060, -0.066))) }
+    stage_light(mut m) { _, _ => 1.0 }
+    m
+}
+
+/// A gold frame round an opening `wide` by `high`, standing in the XY plane and facing -Z, by what it is made of.
+fn picture_frame(mut s: Set, at: bxr.input.Pose, wide: f32, high: f32, thick: f32) {
+    for side in [-1.0f32, 1.0] {
+        s.put(GOLD, bxr.geo.rounded_box(v3(thick, high + thick * 1.6, thick * 0.8), thick * 0.3, 2), at.point(v3(side * (wide + thick) * 0.5, 0.0, 0.0)), at.rot)
+        s.put(GOLD, bxr.geo.rounded_box(v3(wide + thick * 1.6, thick, thick * 0.8), thick * 0.3, 2), at.point(v3(0.0, side * (high + thick) * 0.5, 0.0)), at.rot)
+        for up in [-1.0f32, 1.0] {
+            let c = at.point(v3(side * (wide + thick) * 0.5, up * (high + thick) * 0.5, -thick * 0.35))
+            s.put(GOLD, bxr.geo.sphere(thick * 0.62, 12, 8), c)
+            for k in [-1.0f32, 1.0] { s.put(GOLD, bxr.geo.sphere(thick * 0.38, 9, 6), c.add(at.rot.mul_vec3(if k > 0.0 { v3(-side * thick * 1.1, 0.0, 0.0) } else { v3(0.0, -up * thick * 1.1, 0.0) }))) }
+        }
+    }
+    s.put(GOLD, bxr.geo.sphere(thick * 0.8, 12, 8), at.point(v3(0.0, (high + thick) * 0.5 + thick * 0.5, -thick * 0.2)))
+}
+
+/// A candle on an arm from the wall. Gives back where its flame is.
+fn sconce(mut s: Set, wall: bxr.input.Pose) -> math.Vec3 {
+    s.put(BRASS, bxr.geo.sphere(0.05, 12, 8), wall.point(v3(0.0, 0.0, -0.01)), math.Quat.IDENTITY, v3(1.0, 1.4, 1.0))
+    let path: Vec<math.Vec3> = []
+    for p in smoothed([v3(0.0, 0.0, -0.02), v3(0.0, -0.07, -0.08), v3(0.0, -0.05, -0.16), v3(0.0, 0.03, -0.17)]) { path.push(wall.point(p)) }
+    s.parts[BRASS].append(bxr.geo.tube(path, 0.010, 6))
+    s.put(BRASS, bxr.geo.lathe([math.Vec2.new(0.0, 0.0), math.Vec2.new(0.024, 0.0), math.Vec2.new(0.042, 0.022), math.Vec2.new(0.036, 0.024), math.Vec2.new(0.0, 0.012)], 14, 0.9), wall.point(v3(0.0, 0.03, -0.17)))
+    s.put(LINEN, bxr.geo.cylinder(0.015, 0.11, 10), wall.point(v3(0.0, 0.095, -0.17)))
+    wall.point(v3(0.0, 0.153, -0.17))
+}
+
+pub fn Gallery.new(mut w: bxr.World, paints: Paints, t: Track, bones: Bones, mut webs: Webs, mut bakery: Bakery) -> Gallery {
+    let s = Set.new(t.frame(GALLERY))
+    let half: f32 = 1.72
+    s.tunnel(t, VIOLET, STONE, GALLERY + 0.1, BANQUET - 0.1, half, 3.4, 0.5)
+    s.rails(t, GALLERY, BANQUET)
+    s.doorway(VIOLET, v3(-half, -0.08, 0.0), v3(half, 3.5, 0.0), -0.12, -1.0, 0.5)
+    let candles: Vec<math.Vec3> = []
+    let all: Vec<Portrait> = []
+    let coats: [u32; 9] = [0xff20_1868, 0xff20_4a28, 0xff58_2038, 0xff18_2c60, 0xff30_3030, 0xff18_1878, 0xff50_3c18, 0xff28_1850, 0xff20_4a28]
+    let skins: [u32; 9] = [0xff8c_b4e0, 0xffa0_c8d8, 0xff80_a8d0, 0xffa8_d0c0, 0xff90_b8e8, 0xffa0_c0d0, 0xff88_b0dc, 0xffb0_d0c8, 0xff90_b4e0]
+    let hats: [u32; 9] = [0, TOPPER, 0, CROWN, BOWLER, 0, FEZ, 0, TOPPER]
+    for i in 0..PORTRAITS {
+        let at = GALLERY + 4.2 + i.to_f32() * 3.05
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let f = t.frame(at)
+        // On the wall, looking at the line and a little back along it, at those who come.
+        let rot = f.rot.mul(math.Quat.from_rotation_y(side * (std.f32.HALF_PI + 0.42)))
+        let pose = bxr.input.Pose { pos: f.point(v3(side * (half - 0.17), 1.60, 0.0)), rot }
+        let local = bxr.input.Pose { pos: to_local(s.frame, pose.pos), rot: s.frame.rot.conjugate().mul(rot) }
+        picture_frame(mut s, local, 0.60, 0.80, 0.055)
+        s.put(DARK, bxr.geo.cuboid(v3(0.62, 0.82, 0.012)), local.point(v3(0.0, 0.0, 0.03)), local.rot)
+        s.put(WOOD, bxr.geo.cuboid(v3(0.66, 0.86, 0.10)), local.point(v3(0.0, 0.0, 0.095)), local.rot)
+        s.block(BRASS, local.point(v3(0.0, -0.52, 0.0)), v3(0.05, 0.05, 0.05), 0.01)
+        s.lamp(local.point(v3(0.0, 0.62, -0.42)), CANDLE.scale(0.62), 1.5)
+        let grow = 0.94 + 0.16 * std.f32.sin(i.to_f32() * 2.7)
+        all.push(Portrait { at, side, frame: pose, size: v3(1.0 + 0.16 * std.f32.sin(i.to_f32() * 1.9 + 1.0), grow, 1.0), hat: hats[i], tall: 0.0, coat: coats[i], skin: skins[i], hidden: 0.0, shy: 0.0, turn: 0.0 })
+        // Between the pictures, candles.
+        let g = t.frame(at + 1.5)
+        let wall = bxr.input.Pose { pos: to_local(s.frame, g.point(v3(-side * (half - 0.03), 1.75, 0.0))), rot: s.frame.rot.conjugate().mul(g.rot).mul(math.Quat.from_rotation_y(-side * std.f32.HALF_PI)) }
+        let flame = sconce(mut s, wall)
+        s.lamp(flame.add(v3(0.0, 0.05, 0.0)), CANDLE.scale(1.5), 4.2)
+        candles.push(s.frame.point(flame))
+    }
+    // A skirting, a rail and a runner along the floor.
+    for side in [-1.0f32, 1.0] {
+        for (y, thick, paint) in [(0.95f32, 0.035f32, GOLD), (0.02, 0.07, WOOD), (1.87, 0.030, WOOD)] {
+            let path: Vec<math.Vec3> = []
+            for k in 0..=40u64 { path.push(to_local(s.frame, t.frame(between(GALLERY + 0.15, BANQUET - 0.15, k.to_f32() / 40.0)).point(v3(side * (half - 0.01), y, 0.0)))) }
+            s.parts[paint].append(bxr.geo.tube(path, thick, 6))
+        }
+    }
+    for (at, side, tall) in [(16.0f32, 1.0f32, 2.25f32), (20.2, -1.0, 2.3), (25.0, 1.0, 2.2), (29.4, -1.0, 2.3), (34.2, 1.0, 2.3), (38.5, -1.0, 2.25)] {
+        let f = t.frame(at)
+        webs.hang(f.point(v3(side * 1.52, tall, 0.0)), f.rot.mul(math.Quat.from_rotation_y(if side > 0.0 { std.f32.PI } else { 0.0 })), 1.15)
+    }
+    let face = w.mesh(face_mesh())
+    let bust = w.mesh(bust_mesh())
+    let ball = bxr.geo.icosphere(1.0, 2)
+    stage_light(mut ball) { _, _ => 1.0 }
+    let round = w.mesh(ball)
+    let hat_things: Vec<bxr.Entity> = []
+    for p in all { let k = (if p.hat == 0 { 1u32 } else { p.hat } - 1).to_u64(); hat_things.push(w.spawn(bones.hats[k], bones.hat_looks[k], math.Vec3.ZERO)) }
+    let wing = w.mesh(wing_mesh())
+    let bat = w.mesh(bat_mesh())
+    let string = w.mesh(bxr.geo.cylinder(1.0, 1.0, 4))
+    let bats = [math.Vec3.ZERO; 9]
+    for i in 0..BATS { bats[i] = t.frame(33.5 + i.to_f32() * 0.95).point(v3(0.95 * std.f32.sin(i.to_f32() * 2.4), 2.92 - 0.1 * std.f32.cos(i.to_f32() * 1.7), 0.0)) }
+    let whisker = w.mesh(whisker_mesh())
+    let g = Gallery {
+        room: s.finish(mut w, paints, mut bakery, "gallery")
+        faces: w.spawn_batch(face, bones.cloth, PORTRAITS), busts: w.spawn_batch(bust, bones.cloth, PORTRAITS), eyes: w.spawn_batch(round, bones.cloth, PORTRAITS * 2)
+        pupils: w.spawn_batch(round, paints.all[DARK], PORTRAITS * 2), whiskers: w.spawn_batch(whisker, paints.all[WOOD], PORTRAITS), hats: hat_things
+        all, candles, wings: w.spawn_batch(wing, paints.all[DARK], BATS * 2), bodies: w.spawn_batch(bat, paints.all[DARK], BATS), strings: w.spawn_batch(string, paints.all[IRON], BATS), bats, woke: 0.0, blink: 0.0
+    }
+    let c = w.colors(g.faces)
+    for i in 0..PORTRAITS { c[i] = g.all[i].skin }
+    let b = w.colors(g.busts)
+    for i in 0..PORTRAITS { b[i] = g.all[i].coat }
+    g
+}
+
+pub fn Gallery.again(mut g: Gallery) { g.woke = 0.0; for i in 0..PORTRAITS { g.all[i].hidden = 0.0; g.all[i].shy = 0.0 } }
+
+pub fn Gallery.step(mut g: Gallery, mut w: bxr.World, n: Now, snd: Sounds, mut flames: Flames, on: bool) {
+    g.room.show(mut w, on)
+    let count = if on { PORTRAITS } else { 0u64 }
+    for b in [g.faces, g.busts, g.whiskers] { w.show_first(b, count) }
+    for b in [g.eyes, g.pupils] { w.show_first(b, count * 2) }
+    w.show_first(g.bodies, if on { BATS } else { 0 })
+    w.show_first(g.strings, if on { BATS } else { 0 })
+    w.show_first(g.wings, if on { BATS * 2 } else { 0 })
+    for i in 0..PORTRAITS { w.set_shown(g.hats[i], on && g.all[i].hat != 0) }
+    if !on { return }
+    if n.rung { g.blink = 0.35 }
+    g.blink = larger(g.blink - n.dt, 0.0)
+    for i in 0..g.candles.len() { flames.burn(mut w, g.candles[i], 0.050, flicker(n.time, i), 0.17) }
+    for i in 0..PORTRAITS {
+        let p = g.all[i]
+        let light = n.shines(p.frame.pos)
+        // It bears the light for a moment, wide-eyed, and then it is off.
+        if light > 0.5 {
+            if p.shy == 0.0 { w.sound(snd.gasp, p.frame.pos, 0.5, 1.1 + 0.12 * std.f32.sin(i.to_f32() * 3.0)) }
+            p.shy = smaller(p.shy + n.dt, 1.0)
+        } else { p.shy = larger(p.shy - n.dt * 0.18, 0.0) }
+        let hide: f32 = if p.shy > 0.32 { 1.0 } else { 0.0 }
+        p.hidden = bxr.anim.damp(p.hidden, hide, if hide > 0.5 { 7.0 } else { 2.0 }, n.dt)
+        let d = p.frame.rot.conjugate().mul_vec3(n.eye.sub(p.frame.point(v3(0.0, 0.10, -0.05))))
+        let yaw = std.f32.clamp(std.f32.atan2(-d.x, -d.z), -1.15, 1.15)
+        let pitch = std.f32.clamp(d.y / larger(d.length(), 0.2), -0.5, 0.5)
+        // From the fourth on their heads come round as well.
+        let much: f32 = if i < 3 || (n.at - p.at).abs() > 4.6 { 0.0 } else { 0.75 }
+        p.turn = bxr.anim.damp(p.turn, yaw * much, 3.0, n.dt)
+        let head = bxr.input.Pose { pos: p.frame.point(v3(0.0, 0.10 - 0.05 * p.hidden, -0.012 + 0.32 * p.hidden)), rot: p.frame.rot.mul(math.Quat.from_rotation_y(p.turn)).mul(math.Quat.from_rotation_x(pitch * much * 0.6)) }
+        let size = p.size
+        let at = w.positions(g.faces)
+        at[i] = head.pos
+        let r = w.rotations(g.faces)
+        r[i] = head.rot
+        let k = w.scales(g.faces)
+        k[i] = v3(size.x, size.y, 0.85)
+        let bp = w.positions(g.busts)
+        bp[i] = p.frame.point(v3(0.0, 0.10 - 0.05 * p.hidden, -0.012 + 0.32 * p.hidden))
+        let br = w.rotations(g.busts)
+        br[i] = p.frame.rot
+        let bs = w.scales(g.busts)
+        bs[i] = v3(1.12, size.y, 0.8)
+        let wp = w.positions(g.whiskers)
+        wp[i] = head.pos
+        let wr = w.rotations(g.whiskers)
+        wr[i] = head.rot
+        let ws = w.scales(g.whiskers)
+        ws[i] = if i % 3 == 0 || i == 4 { v3(size.x, size.y, 0.88) } else { math.Vec3.ZERO }
+        // The eyes go last. For a moment there is nothing else on the canvas.
+        let stay = clamp01((p.hidden - 0.55) * 2.6)
+        let wide = 1.0 + 0.45 * clamp01(p.shy * 5.0)
+        let shut = if g.blink > 0.0 || std.f32.fract(n.time * 0.21 + i.to_f32() * 0.37) < 0.025 { 0.12f32 } else { 1.0 }
+        for e in 0..2u64 {
+            let side: f32 = if e == 0 { -1.0 } else { 1.0 }
+            let there = head.pos.lerp(p.frame.point(v3(0.0, 0.10, -0.012 + 0.30 * stay)), ramp(0.0, 0.3, p.hidden))
+            let socket = there.add(head.rot.mul_vec3(v3(side * 0.030 * size.x, 0.016 * size.y, -0.062)))
+            let look = p.frame.rot.mul(math.Quat.from_rotation_y(yaw)).mul(math.Quat.from_rotation_x(pitch)).mul_vec3(math.Vec3.NEG_Z)
+            let ep = w.positions(g.eyes)
+            ep[i * 2 + e] = socket
+            let es = w.scales(g.eyes)
+            es[i * 2 + e] = v3(0.0165, 0.0135 * wide * shut, 0.0165)
+            let er = w.rotations(g.eyes)
+            er[i * 2 + e] = head.rot
+            let pp = w.positions(g.pupils)
+            pp[i * 2 + e] = socket.add(look.scale(0.0118))
+            let ps = w.scales(g.pupils)
+            ps[i * 2 + e] = math.Vec3.splat(0.0074 * shut)
+        }
+        if p.hat != 0 {
+            let e = g.hats[i]
+            let top: f32 = if p.hat == FEZ { 0.088 } else { 0.068 }
+            w.set_pos(e, head.point(v3(0.0, top * size.y, 0.004)))
+            w.set_rot(e, head.rot.mul(math.Quat.from_rotation_x(-0.06)))
+            w.set_scale(e, v3(1.02 * size.x, 1.0, 0.9))
+        }
+        g.all[i] = p
+    }
+    // Card bats on strings. They come down with a clatter as the carriage goes under.
+    let was = g.woke
+    if n.at > 30.8 || g.woke > 0.0 { g.woke += n.dt }
+    if was == 0.0 && g.woke > 0.0 { w.sound(snd.flap, g.bats[2], 1.0, 1.0); w.sound(snd.flap, g.bats[5], 0.9, 1.25) }
+    for i in 0..BATS {
+        let late = g.woke - i.to_f32() * 0.16
+        let down = if late > 0.0 { 0.52 * (1.0 - std.f32.exp(-late * 2.2) * std.f32.cos(late * 5.0)) } else { 0.0 }
+        let busy = clamp01(late * 2.0)
+        let home = g.bats[i]
+        let a = n.time * 1.3 + i.to_f32()
+        let at = home.add(v3(0.10 * busy * std.f32.sin(a), -down + 0.05 * busy * std.f32.sin(n.time * 9.0 + i.to_f32()), 0.12 * busy * std.f32.cos(a * 1.2)))
+        let q = math.Quat.from_rotation_y(n.car.rot.mul_vec3(math.Vec3.Z).x + 0.5 * std.f32.sin(a) * busy)
+        let p = w.positions(g.bodies)
+        p[i] = at
+        let r = w.rotations(g.bodies)
+        r[i] = q
+        let sp = w.positions(g.strings)
+        sp[i] = at.add(v3(0.0, 0.45 + 0.04, 0.0))
+        let ss = w.scales(g.strings)
+        ss[i] = v3(0.0025, 0.9, 0.0025)
+        let beat = between(-1.25, 0.65 * std.f32.sin(n.time * (17.0 + i.to_f32() * 0.7) + i.to_f32()), busy)
+        let wp = w.positions(g.wings)
+        wp[i * 2] = at
+        wp[i * 2 + 1] = at
+        let wr = w.rotations(g.wings)
+        wr[i * 2] = q.mul(math.Quat.from_rotation_z(beat))
+        wr[i * 2 + 1] = q.mul(math.Quat.from_rotation_y(std.f32.PI)).mul(math.Quat.from_rotation_z(beat))
+    }
+}

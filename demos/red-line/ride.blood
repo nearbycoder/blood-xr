@@ -1,0 +1,124 @@
+/// The rider and the carriage: where they are, how fast they go, and what hands do to the things in reach.
+namespace red_line
+
+/// How the carriage gathers speed and loses it, in metres a second each second.
+pub const GATHER: f32 = 0.55
+pub const BRAKE: f32 = 1.2
+pub const HARD_BRAKE: f32 = 2.4
+/// Sideways pull a curve may have at most, in metres a second squared.
+pub const SIDEWAYS: f32 = 0.40
+
+@derive(Copy)
+pub struct Hold { pub at: f32, pub done: bool = false }
+
+/// What moves the carriage along the line.
+pub struct Ride {
+    pub at: f32
+    pub speed: f32
+    /// The lever says go.
+    pub go: bool
+    /// Rooms that keep the carriage a while: which one it waits for, and for how long it has.
+    pub holds: [Hold; 4]
+    pub waiting: f32
+    /// It has come home, and the lever does nothing until it starts again.
+    pub home: bool
+    pub gentle: bool
+}
+
+pub fn Ride.new() -> Ride {
+    Ride { at: STOP, speed: 0.0, go: false, holds: [Hold { at: TOAST }, Hold { at: TOCCATA }, Hold { at: BRINK }, Hold { at: ALTAR }], waiting: 0.0, home: true, gentle: false }
+}
+
+pub fn Ride.start(mut r: Ride) {
+    r.at = STOP
+    r.speed = 0.0
+    r.go = true
+    r.home = false
+    r.waiting = 0.0
+    for i in 0..4u64 { r.holds[i].done = false }
+}
+
+/// Puts the carriage somewhere on the line, with everything before that over.
+pub fn Ride.jump(mut r: Ride, at: f32) {
+    r.at = at
+    r.speed = 0.0
+    r.home = false
+    r.waiting = 0.0
+    for i in 0..4u64 { r.holds[i].done = r.holds[i].at < at - 0.2 }
+}
+
+/// Which hold the carriage stands at, waiting to be let go.
+pub fn Ride.held(r: Ride) -> Option<u64> {
+    for i in 0..4u64 { if !r.holds[i].done && (r.holds[i].at - r.at).abs() < 0.06 && r.speed < 0.05 { return .Some(i) } }
+    .None
+}
+
+pub fn Ride.step(mut r: Ride, t: Track, dt: f32) {
+    if r.home { r.speed = 0.0; return }
+    let want = if r.gentle { gentle_wish(r.at) } else { wish(r.at) }
+    // Look a little ahead, so that it is slow enough before a curve gets tight.
+    for k in 0..6u64 {
+        let ahead = k.to_f32() * 0.9
+        let bend = t.at(r.at + ahead).bend.abs()
+        let most = SIDEWAYS * (if r.at > DROP { 2.2f32 } else { 1.0 })
+        if bend > 0.001 { want = smaller(want, std.f32.sqrt(most / bend + 1.2 * ahead)) }
+    }
+    let stop = END
+    for h in r.holds { if !h.done && h.at > r.at - 0.1 { stop = smaller(stop, h.at) } }
+    want = smaller(want, may_go(r.at, stop, BRAKE * 0.55))
+    // The last hand's breadth is crept, or it would never arrive.
+    if stop - r.at > 0.02 { want = larger(want, 0.10) }
+    if !r.go { want = 0.0 }
+    let brake = if r.speed > 2.5 { HARD_BRAKE } else { BRAKE }
+    let gather = if r.at > DROP - 1.0 && r.at < NAVE { GATHER * 2.6 } else { GATHER }
+    if r.speed < want { r.speed = smaller(r.speed + gather * dt, want) } else { r.speed = larger(r.speed - brake * dt, want) }
+    r.at += r.speed * dt
+    if stop - r.at < 0.02 && r.go { r.at = larger(r.at, smaller(stop, r.at + 0.02)); if stop - r.at <= 0.001 { r.speed = 0.0 } }
+    if r.at >= END - 0.03 {
+        // Home, and at the very same place as the beginning. Nobody can tell.
+        r.at = STOP
+        r.speed = 0.0
+        r.home = true
+        r.go = false
+    }
+}
+
+/// Where the rider's head is in their own room when they sit as they mean to sit.
+pub struct Seat { pub head: math.Vec3, pub yaw: f32, pub set: bool, mode: u32, wait: f32 }
+
+pub fn Seat.new() -> Seat { Seat { head: v3(0.0, 1.6, 0.0), yaw: 0.0, set: false, mode: 99, wait: 0.0 } }
+
+/// Fits the seat to whoever is in it. At once when a visit begins, and slowly afterwards while `free`: the
+/// carriage comes to the rider, and only while it stands in the station.
+pub fn Seat.step(mut s: Seat, f: bxr.input.Frame, free: bool, now: bool) {
+    let head = f.rig.to_room(f.head)
+    if f.mode != s.mode { s.mode = f.mode; s.set = false; s.wait = 0.0 }
+    if f.mode == bxr.abi.MODE_FLAT { s.head = v3(0.0, head.pos.y, 0.0); s.yaw = 0.0; s.set = true; return }
+    s.wait += f.dt
+    if head.pos.y.abs() < 0.05 && head.pos.x == 0.0 { return }
+    if !s.set || now {
+        s.head = head.pos
+        s.yaw = bxr.input.heading(head)
+        // The first moments of a session can be before the headset knows where it is.
+        s.set = s.wait > 0.35
+        return
+    }
+    if !free { return }
+    let off = head.pos.sub(s.head)
+    let flat = math.Vec2.new(off.x, off.z).length()
+    if off.y.abs() > 0.05 { s.head.y += (off.y - std.f32.signum(off.y) * 0.02) * bxr.anim.damp_factor(1.2, f.dt) }
+    if flat > 0.12 { s.head.x += off.x * bxr.anim.damp_factor(1.2, f.dt); s.head.z += off.z * bxr.anim.damp_factor(1.2, f.dt) }
+}
+
+/// The rig that puts the seat at a place on the line.
+pub fn Seat.rig(s: Seat, t: Track, at: f32) -> bxr.input.Rig {
+    let p = t.at(at)
+    let yaw = p.heading - s.yaw
+    let q = math.Quat.from_rotation_y(yaw)
+    bxr.input.Rig { pos: p.pos.add(v3(0.0, EYES, 0.0)).sub(q.mul_vec3(s.head)), yaw }
+}
+
+/// Where the carriage stands under that rig: always the same place for the rider, whatever the world does.
+pub fn Seat.car(s: Seat, rig: bxr.input.Rig) -> bxr.input.Pose {
+    bxr.input.Pose { pos: rig.point_to_world(s.head).sub(v3(0.0, EYES, 0.0)), rot: math.Quat.from_rotation_y(rig.yaw + s.yaw) }
+}
