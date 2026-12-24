@@ -4,7 +4,9 @@ namespace apothecary
 pub struct Fx {
     pub drops: bxr.anim.Particles
     pub sparks: bxr.anim.Particles
-    pub smoke: bxr.anim.Particles
+    smoke: bxr.Batch
+    puffs: Vec<Puff>
+    next: u64 = 0
     pub glints: bxr.anim.Particles
     pub rng: bxr.anim.Rng
     arcs: bxr.Batch
@@ -18,6 +20,11 @@ pub struct Fx {
     flash_color: math.Vec3 = math.Vec3 { x: 1.0, y: 0.8, z: 0.5 }
 }
 
+/// Smoke is flat and soft and always faces the eye.
+@derive(Copy)
+priv struct Puff { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, color: math.Vec3 = math.Vec3.ZERO, a: f32 = 0.0, size: f32 = 0.0, rise: f32 = 0.0, age: f32 = 1.0, aging: f32 = 0.0, roll: f32 = 0.0 }
+
+const SMOKES: u64 = 72
 const ARCS_MAX: u64 = 6
 const JOINTS: u64 = 7
 
@@ -27,13 +34,15 @@ pub fn Fx.new(mut w: bxr.World, l: Look) -> Fx {
     })
     let arcs = w.spawn_batch(l.pipe, bolt, ARCS_MAX * JOINTS)
     w.show_first(arcs, 0)
+    let smoke = w.spawn_batch(l.quad, l.smoke, SMOKES)
+    w.show_first(smoke, 0)
     let glare = w.spawn(l.ball, l.soft, math.Vec3.ZERO)
     w.set_shown(glare, false)
     w.set_pickable(glare, false)
     Fx {
         drops: bxr.anim.Particles.new(mut w, l.bead, l.drop, 170, 3)
         sparks: bxr.anim.Particles.new(mut w, l.bead, l.ember, 260, 5)
-        smoke: bxr.anim.Particles.new(mut w, l.ball, l.smoke, 80, 7)
+        smoke, puffs: Vec.filled(SMOKES, Puff {})
         glints: bxr.anim.Particles.new(mut w, l.bead, l.soft, 120, 9)
         rng: bxr.anim.Rng.new(11), arcs, glare
         arc_time: [0.0; 6], arc_from: [math.Vec3.ZERO; 6], arc_to: [math.Vec3.ZERO; 6]
@@ -56,9 +65,14 @@ pub fn Fx.spark(mut x: Fx, at: math.Vec3, c: math.Vec3, n: u64, speed: f32, life
 }
 
 pub fn Fx.puff(mut x: Fx, at: math.Vec3, c: math.Vec3, n: u64, size: f32, speed: f32 = 0.25, life: f32 = 1.6, rise: f32 = 0.35, a: f32 = 0.6) {
-    x.smoke.burst(at, math.Vec3.Y, n, bxr.anim.Burst {
-        speed, spread: 0.7, radius: size * 0.5, life, size: size * 0.35, size_end: size * 1.6, color: rgb(c, a), color_end: rgb(c, 0.0), gravity: -rise, drag: 1.8
-    })
+    for _ in 0..n {
+        let way = x.rng.in_sphere()
+        x.puffs[x.next] = Puff {
+            at: at.add(way.scale(size * 0.5)), vel: way.scale(speed * 0.8).add(v3(0.0, speed * 0.6, 0.0)), color: c.scale(0.8 + 0.4 * x.rng.unit()), a, size: size * (0.8 + 0.5 * x.rng.unit())
+            rise, age: 0.0, aging: 1.0 / (life * (0.7 + 0.5 * x.rng.unit())), roll: x.rng.unit() * std.f32.TAU
+        }
+        x.next = (x.next + 1) % SMOKES
+    }
 }
 
 /// Soft lights that drift up and go out.
@@ -82,10 +96,28 @@ pub fn Fx.light(mut x: Fx, mut w: bxr.World, at: math.Vec3, c: math.Vec3, streng
     w.set_pos(x.glare, at)
 }
 
-pub fn Fx.step(mut x: Fx, mut w: bxr.World, dt: f32) {
+priv fn Fx.drift(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+    let k: u64 = 0
+    for i in 0..SMOKES {
+        let p = x.puffs[i]
+        if p.age >= 1.0 { continue }
+        p.age += p.aging * dt
+        p.vel = p.vel.scale(1.0 / (1.0 + 1.8 * dt)).add(v3(0.0, p.rise * dt, 0.0))
+        p.at = p.at.add(p.vel.scale(dt))
+        x.puffs[i] = p
+        let grown = std.f32.sqrt(std.f32.min(p.age, 1.0))
+        place(mut w, x.smoke, k, p.at, bxr.ui.facing(p.at, eye).mul(math.Quat.from_rotation_z(p.roll + p.age * 0.5)), math.Vec3.splat(p.size * (1.0 + 3.2 * grown)))
+        dye(mut w, x.smoke, k, bxr.rgba(p.color.x, p.color.y, p.color.z, p.a * (1.0 - p.age) * std.f32.min(p.age * 14.0, 1.0)))
+        k += 1
+    }
+    w.show_first(x.smoke, k)
+}
+
+/// `eye` is what smoke turns to.
+pub fn Fx.step(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     x.drops.step(mut w, dt)
     x.sparks.step(mut w, dt)
-    x.smoke.step(mut w, dt)
+    x.drift(mut w, eye, dt)
     x.glints.step(mut w, dt)
     let n: u64 = 0
     for i in 0..ARCS_MAX {
