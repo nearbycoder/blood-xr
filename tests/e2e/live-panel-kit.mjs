@@ -167,7 +167,8 @@ export const person = () => {
         if (draws[d] < 256) continue;
         for (let i = draws[d + 2]; i < draws[d + 2] + draws[d + 3]; i++) {
           const v = Array.from(inst.subarray(i * 12, i * 12 + 12));
-          if (v[8] * v[9] > area && (!width || Math.abs(v[8] - width) < 0.002)) { area = v[8] * v[9]; best = { pos: v.slice(0, 3), rot: v.slice(4, 8), size: v.slice(8, 11) }; }
+          // A hand around a controller is as large as it was made: its scale is one each way.
+          if (v[10] < 0.1 && v[8] * v[9] > area && (!width || Math.abs(v[8] - width) < 0.002)) { area = v[8] * v[9]; best = { pos: v.slice(0, 3), rot: v.slice(4, 8), size: v.slice(8, 11) }; }
         }
       }
       if (!best) return null;

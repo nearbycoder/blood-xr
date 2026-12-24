@@ -1,0 +1,90 @@
+namespace bxr.anim
+
+/// A creature of empty limbs: hips at 0.5, knees at 0.25.
+priv fn creature(mut w: bxr.World, legs: [(str, f32, f32)]) -> bxr.Entity {
+    let mesh = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.1)))
+    let m = w.material(bxr.Material {})
+    let root = w.spawn(mesh, m, math.Vec3.ZERO)
+    w.set_name(root, "beast")
+    for l in legs {
+        for (word, y) in [("leg", 0.5f32), ("shin", 0.25)] {
+            let e = w.spawn(mesh, m, math.Vec3.new(l.1, y, l.2))
+            w.set_parent(e, .Some(root))
+            w.set_name(e, "beast/$word ${l.0}")
+        }
+    }
+    root
+}
+
+/// Where a foot is in the world: at the end of a shin.
+priv fn foot(w: bxr.World, name: str) -> math.Vec3 {
+    let .Some(e) = w.find(name) else { assert false; return math.Vec3.ZERO }
+    w.world_pos(e).add(w.world_rot(e).mul_vec3(math.Vec3.new(0.0, -0.25, 0.0)))
+}
+
+test "a foot on the ground stays where it is while the body goes on" {
+    let w = bxr.World.new()
+    let root = creature(mut w, [("left", -0.1, 0.0), ("right", 0.1, 0.0)])
+    let s = Stride.new(w, root)
+    assert s.has_legs() && (s.long - 0.5).abs() < 0.001
+    let dt: f32 = 1.0 / 72.0
+    let slid: f32 = 0.0
+    let most: f32 = 0.0
+    let low: f32 = 0.0
+    let was = [math.Vec3.ZERO; 2]
+    for i in 0..400u64 {
+        w.set_pos(root, math.Vec3.new(0.0, 0.0, i.to_f32() * dt * 1.0))
+        s.step(mut w, dt)
+        let now = [foot(w, "beast/shin left"), foot(w, "beast/shin right")]
+        if i > 100 {
+            slid += std.f32.min((now[0].z - was[0].z).abs(), (now[1].z - was[1].z).abs())
+            // With the bob, the carrying foot is on the ground, and the other never under it.
+            low = std.f32.max(low, (std.f32.min(now[0].y, now[1].y) + s.bob).abs())
+            most = std.f32.max(most, std.f32.max(now[0].y, now[1].y) + s.bob)
+        }
+        was = now
+    }
+    // It went 4.1 m. Dragged along, a foot would have slid as far.
+    assert slid < 0.2
+    assert low < 0.012
+    assert most > 0.04
+    assert s.steps > 3
+}
+
+test "four legs go two and two across, and all hang still again when it stands" {
+    let w = bxr.World.new()
+    let root = creature(mut w, [("front left", -0.1, 0.3), ("front right", 0.1, 0.3), ("back left", -0.1, -0.3), ("back right", 0.1, -0.3)])
+    let s = Stride.new(w, root)
+    let dt: f32 = 1.0 / 72.0
+    for i in 0..60u64 { w.set_pos(root, math.Vec3.new(0.0, 0.0, i.to_f32() * dt)); s.step(mut w, dt) }
+    let tilt = [0.0f32, 0.0, 0.0, 0.0]
+    let names = ["beast/leg front left", "beast/leg front right", "beast/leg back left", "beast/leg back right"]
+    for i in 0..4u64 { let .Some(e) = w.find(names[i]) else { assert false; return }; tilt[i] = w.rot(e).x }
+    assert (tilt[0] - tilt[3]).abs() < 0.0001 && (tilt[1] - tilt[2]).abs() < 0.0001 && (tilt[0] - tilt[1]).abs() > 0.02
+    for _ in 0..200u64 { s.step(mut w, dt) }
+    for n in names { let .Some(e) = w.find(n) else { assert false; return }; assert w.rot(e).x.abs() < 0.001 }
+    assert s.pace < 0.001 && s.bob.abs() < 0.001
+}
+
+test "it turns to where it goes, by the shorter way" {
+    let w = bxr.World.new()
+    let root = creature(mut w, [("left", -0.1, 0.0), ("right", 0.1, 0.0)])
+    let s = Stride.new(w, root)
+    for i in 0..100u64 { w.set_pos(root, math.Vec3.new(-0.02 * i.to_f32(), 0.0, 0.0)); s.step(mut w, 0.0139) }
+    assert w.rot(root).mul_vec3(math.Vec3.Z).distance(math.Vec3.NEG_X) < 0.02
+    // Put somewhere else, it doesn't run there.
+    let before = s.turn
+    w.set_pos(root, math.Vec3.new(50.0, 0.0, 0.0))
+    s.step(mut w, 0.0139)
+    assert s.turn == before
+}
+
+test "names count by whole words, and frames don't allocate" {
+    assert part_in("bob/arm left") == .Some(Part.Arm) && part_in("armour") is .None && part_in("leg/hat") is .None
+    let w = bxr.World.new()
+    let root = creature(mut w, [("left", -0.1, 0.0), ("right", 0.1, 0.0)])
+    let s = Stride.new(w, root)
+    let before = std.perf.heap_allocs()
+    for i in 0..100u64 { w.set_pos(root, math.Vec3.new(0.0, 0.0, i.to_f32() * 0.01)); s.step(mut w, 0.0139) }
+    assert std.perf.heap_allocs() == before
+}

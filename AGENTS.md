@@ -63,6 +63,9 @@ prints a package's signatures.
   `bxr.ui.light(hex, exposure)` for an exact screen colour.
 - `World.finish` is what empties the event queue, so a test loop without it grows.
 - Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
+- In VR nobody sees their hands unless the world draws them: keep a `bxr.interact.Hands`. For a hand with a gun or
+  tool in it, set `hands.tool[i] = true`. `w.offer(hand, metres)` draws a ray to what a press would use.
+- Creatures walk with `bxr.anim.Stride`, which finds parts called leg, shin, arm, wing, tail and head.
 - Put a floating panel on a `bxr.ui.Holder`, and people can move, pin and resize it: `docs/PANELS.md`.
 - What an earlier visit saved arrives after `setup`, so call `World.saved` in the first frame. A test hands it
   over with `w.restore(key, value)`.

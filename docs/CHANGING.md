@@ -96,6 +96,8 @@ Sizes in KB, as they are and compressed with gzip. "Before" is the same world wi
 | slicer | 646 / 267 | 684 / 284 | 1448 / 584 |
 | workbench | 607 / 240 | 642 / 256 | 1428 / 558 |
 
+`hello` has grown since: its cubes now answer a hit, and it is 188 / 78, or 1146 / 452 when changing things.
+
 What a world's `keep` function returns goes with it, and so does all the code that makes it, so keep that small.
 
 Measured in Node on an Apple M5 Max, without drawing, in the Atrium with its 7,134 things: a frame takes 0.09 ms in either build, with 40 changes or with none, and 0.15 ms while the mode is on. Handing the world over takes about 12 ms, once, and saving 40 changes 0.1 ms. In `hello` the second build adds 0.5 µs to a frame. None of this has been measured in a headset.

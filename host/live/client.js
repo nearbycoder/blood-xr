@@ -11,6 +11,7 @@ import { Log } from './log.js';
 import { Reloader } from '../edit/reload.js';
 import { copyView, encode } from '../picture.js';
 import { Stats } from './stats.js';
+import { placed, whereabouts } from './where.js';
 
 /** The bridge speaks every 5 seconds, so this much silence means the line is dead. */
 const SILENCE = 12_000;
@@ -213,6 +214,7 @@ export class Client extends EventTarget {
     if (own && start) await (await app.worlds()).before(own);
     const undo = start && start !== this.experience ? app.codeAt(new URL(`${start}.wasm`, app.url), new URL(`../${start}/`, app.base).href) : () => {};
     let result;
+    const had = new Set(this.#named().map((e) => e.name));
     try { result = await this.#reloader.load(url); } catch (error) { undo(); throw error; }
     if (result.ok) {
       app.build = build;
@@ -230,6 +232,10 @@ export class Client extends EventTarget {
     this.#recall();
     this.#clicked = null;
     this.#note(result.ok ? 'New code is running.' : `The new code failed.\n${result.error}`);
+    if (result.ok) {
+      const { for_the_person: added, note_where } = whereabouts(this.#person(), this.#named().filter((e) => !had.has(e.name)));
+      if (added) return { ...result, added: { for_the_person: added, ...(note_where && { note_where }) } };
+    }
     return result;
   }
 
@@ -254,6 +260,7 @@ export class Client extends EventTarget {
     if (reply.ok && building(reply)) reply = await this.#build(request, reply);
     if (edits && reply.ok) this.#changed(request, reply, by);
     if (!edits || !reply.ok) return { reply };
+    reply = { ...reply, ...whereabouts(this.#person(), placed(request)) };
     // Give the experience two frames to write over the edit, then see whether it did.
     if (!(await this.#frames(2))) return { reply };
     const { overwritten } = this.#run({ op: 'settled' });
@@ -494,6 +501,19 @@ export class Client extends EventTarget {
     this.#emit('picked', null);
   }
 
+  /** Where the head is, which way it faces and what is to its right. */
+  #person() {
+    const head = Array.from(this.#app.x.input.subarray(abi.IN_HEAD, abi.IN_HEAD + 7));
+    return { position: head.slice(0, 3).map(short), facing: turn(head, 0, 0, -1), right: turn(head, 1, 0, 0) };
+  }
+
+  /** Things with a name of their own near the person, for telling what new code has added. */
+  #named() {
+    if (!this.#reloader.editable || this.stopped) return [];
+    const { entities = [] } = this.#run({ op: 'list', near: this.#person().position, limit: 100 });
+    return entities.filter((e) => e.name && !e.name.includes('/') && e.shown !== false).map((e) => ({ name: e.name, position: e.world_position ?? e.position }));
+  }
+
   /** Where the person is, and what each hand and their gaze point at. */
   pointing() {
     const { input } = this.#app.x;
@@ -511,7 +531,7 @@ export class Client extends EventTarget {
         if (aim[3] || aim[4] || aim[5] || aim[6]) ask[hand] = aim;
       }
     }
-    const out = { mode: MODES[this.#mode], person: { position: head.slice(0, 3).map(short), facing: turn(head, 0, 0, -1), right: turn(head, 1, 0, 0) } };
+    const out = { mode: MODES[this.#mode], person: this.#person() };
     // The bridge knows what is under the pointer in the page, and says so to the agent.
     if (this.browse.caught(0) || this.browse.caught(1)) out.browser = true;
     if (!this.#reloader.editable || this.stopped) return out;

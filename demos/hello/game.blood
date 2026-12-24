@@ -1,4 +1,4 @@
-/// The smallest experience: a ring of cubes that turn, and one that follows your right hand.
+/// The smallest experience: a ring of cubes that turn, and one in each hand. Hit them, or point and press.
 namespace hello
 
 pub const WANTS: u32 = 7
@@ -13,6 +13,16 @@ pub const TOOLS: str = r#"[{
 pub struct Game {
     ring: Vec<bxr.Entity>
     hand: bxr.Entity
+    /// The other hand's, and the splinters, made when they are first needed.
+    left: Option<bxr.Entity> = .None
+    bits: Vec<bxr.anim.Particles> = []
+    tracker: bxr.input.Tracker = bxr.input.Tracker.new()
+    /// How far each has spun from being hit, and how fast it still does. A hit only turns a cube: where it is
+    /// and how big belong to whoever changes this world.
+    spun: [f32; 12] = [0.0; 12]
+    wild: [f32; 12] = [0.0; 12]
+    /// Hit since they last all were.
+    hit: [bool; 12] = [false; 12]
     spin: f32
     turned: f32
 }
@@ -52,13 +62,69 @@ pub fn setup(mut w: bxr.World) -> Game {
     Game { ring, hand, spin: 1.0, turned: 0.0 }
 }
 
+fn Game.splinters(mut g: Game, mut w: bxr.World, at: math.Vec3, count: u64, how: bxr.anim.Burst) {
+    if g.bits.is_empty() {
+        let bit = w.mesh(bxr.geo.cuboid(math.Vec3.splat(0.04)))
+        let look = w.material_of(g.hand)
+        g.bits.push(bxr.anim.Particles.new(mut w, bit, look, 160, 3))
+    }
+    g.bits[0].burst(at, math.Vec3.Y, count, how)
+}
+
+/// The cube in one of the hands.
+fn Game.cube(mut g: Game, mut w: bxr.World, hand: u32) -> bxr.Entity {
+    if hand == 1 { return g.hand }
+    if g.left is .Some(e) { return e }
+    let e = w.spawn(w.mesh_of(g.hand), w.material_of(g.hand), math.Vec3.ZERO)
+    w.set_scale(e, math.Vec3.splat(0.2))
+    g.left = .Some(e)
+    e
+}
+
+/// Splinters fly and it spins, a note higher for each that has been hit. The last one sets off them all.
+fn Game.strike(mut g: Game, mut w: bxr.World, i: u64, hand: u32) {
+    let at = w.pos(g.ring[i])
+    g.wild[i] = 26.0
+    g.hit[i] = true
+    g.splinters(mut w, at, 28, bxr.anim.Burst { speed: 3.2, spread: 0.85, radius: 0.12, life: 0.9 })
+    let done: f32 = 0.0
+    for h in g.hit { if h { done += 1.0 } }
+    w.sound(bxr.abi.SND_BURST, at, 0.9, 0.7 + done * 0.05)
+    w.haptic(hand, 0.8, 60.0)
+    if done < 12.0 { return }
+    w.sound(bxr.abi.SND_CHIME, at, 1.0, 1.0)
+    for k in 0..12u64 {
+        g.wild[k] = 40.0
+        let from = w.pos(g.ring[k])
+        g.splinters(mut w, from, 12, bxr.anim.Burst { speed: 5.0, spread: 0.5, life: 1.2 })
+    }
+    g.hit = [false; 12]
+}
+
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     g.turned += f.dt * g.spin
     for i in 0..g.ring.len() {
-        w.set_rot(g.ring[i], math.Quat.from_euler(.Yxz, g.turned + i.to_f32(), g.turned * 0.7, 0.0))
+        g.spun[i] += g.wild[i] * f.dt
+        g.wild[i] = if g.wild[i] < 0.02 { 0.0 } else { g.wild[i] * std.f32.exp(-f.dt * 1.8) }
+        w.set_rot(g.ring[i], math.Quat.from_euler(.Yxz, g.turned + i.to_f32() + g.spun[i], g.turned * 0.7, 0.0))
     }
-    if f.hands[1].kind != bxr.abi.HAND_NONE {
-        w.set_pos(g.hand, f.hands[1].grip.pos)
-        w.set_rot(g.hand, f.hands[1].grip.rot)
+    g.tracker.update(f)
+    for a in bxr.interact.actors(g.tracker, f) {
+        if !a.active { continue }
+        if f.mode != bxr.abi.MODE_FLAT {
+            let mine = g.cube(mut w, a.hand)
+            w.set_pos(mine, a.grip.pos)
+            w.set_rot(mine, a.grip.rot)
+        }
+        for i in 0..g.ring.len() {
+            // Once a swing, not every frame that a hand is inside.
+            if f.mode == bxr.abi.MODE_FLAT || g.wild[i] > 12.0 || !w.shown(g.ring[i]) { continue }
+            if w.pos(g.ring[i]).distance(a.grip.pos) < 0.2 { g.strike(mut w, i, a.hand) }
+        }
+        if !a.select.down { continue }
+        if w.pick(a.aim.pos.add(a.aim.forward().scale(0.1)), a.aim.forward(), 20.0) is .Some(hit) {
+            for i in 0..g.ring.len() { if g.ring[i] == hit.entity { g.strike(mut w, i, a.hand) } }
+        }
     }
+    for bits in mut g.bits { bits.step(mut w, f.dt) }
 }

@@ -1,0 +1,186 @@
+/// A shift at the mill: ninety seconds, points for blows, parts and cars, and the best one yet.
+namespace crusher
+
+pub const LONG: f32 = 90.0
+const A_PART: u32 = 150
+const A_CAR: u32 = 500
+
+@derive(Copy, Eq)
+pub enum Stage { Waiting, On, Over }
+
+/// The rules, apart from anything that is drawn.
+@derive(Copy)
+pub struct Shift {
+    pub stage: Stage = .Waiting
+    /// Seconds left, or since the end once it is over.
+    pub clock: f32 = LONG
+    pub points: u32 = 0
+    pub cars: u32 = 0
+    pub best: u32 = 0
+    pub record: bool = false
+    /// What has been counted already.
+    pub seen: bxr.workshop.Tally = bxr.workshop.Tally {}
+}
+
+/// What a frame earned, for the words that fly up.
+@derive(Copy)
+pub struct Earned { pub points: u32 = 0, pub part: bool = false, pub car: bool = false, pub began: bool = false, pub ended: bool = false }
+
+/// A blow is worth more the deeper it goes, in fives.
+pub fn worth(force: f32) -> u32 { std.f32.round(std.f32.clamp(force, 0.0, 1.0) * 40.0).to_u32() * 5 }
+
+/// `milling` keeps the last car's place: one that is in the rollers when the time is up still counts.
+pub fn Shift.step(mut s: Shift, now: bxr.workshop.Tally, milling: bool, dt: f32) -> Earned {
+    let got = Earned {}
+    let hit = now.blows > s.seen.blows
+    // Long enough to read the end, and to let go of what they were holding.
+    if hit && (s.stage == .Waiting || (s.stage == .Over && s.clock > 2.5)) {
+        s = Shift { stage: .On, best: s.best, seen: s.seen }
+        got.began = true
+    }
+    if s.stage == .On {
+        if hit { got.points += worth(now.force) * (now.blows - s.seen.blows) }
+        if now.torn > s.seen.torn { got.points += A_PART * (now.torn - s.seen.torn); got.part = true }
+        if now.crushed > s.seen.crushed { got.points += A_CAR; got.car = true; s.cars += 1 }
+        s.points += got.points
+        s.clock = std.f32.max(s.clock - dt, 0.0)
+        if s.clock <= 0.0 && !milling {
+            s.stage = .Over
+            s.record = s.points > s.best
+            s.best = if s.points > s.best { s.points } else { s.best }
+            got.ended = true
+        }
+    } else if s.stage == .Over {
+        s.clock += dt
+    }
+    s.seen = now
+    got
+}
+
+pub fn read_best(s: str) -> u32 {
+    let bytes: [u8] = s
+    if bytes.len() > 7 { return 0 }
+    let n: u32 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] < 48 || bytes[i] > 57 { return 0 }
+        n = n * 10 + (bytes[i] - 48).to_u32()
+    }
+    n
+}
+
+const HOW_MOUSE: str = "Hold the mouse button to grab it.\nW pushes it in, S pulls it back."
+const HOW_PAD: str = "Reach out and grab it with the triggers.\nOr punch it."
+const HOW_HAND: str = "Reach out and close your hands to grab it.\nOr punch it."
+const FEED: str = "Now feed it to the rollers"
+const GOLD_INK: u32 = 0xffc25c
+const INK: u32 = 0xf4f1ea
+const HOT_INK: u32 = 0xff6a4d
+
+/// Points that fly up from where they were earned.
+struct Pop { text: bxr.ui.Text, at: math.Vec3, age: f32 }
+
+/// The boards on the mill, and the words in front of it.
+pub struct Boards {
+    clock: bxr.ui.Text
+    points: bxr.ui.Text
+    head: bxr.ui.Text
+    line: bxr.ui.Text
+    plate: bxr.Entity
+    pops: Vec<Pop>
+    next: u64 = 0
+    kind: u32 = 9
+    second: u32 = 0
+    /// Seconds since the first grip of a visit, for telling about the rollers.
+    held: f32 = 0.0
+}
+
+const POPS: u64 = 4
+
+priv fn board(x: f32) -> bxr.input.Pose { bxr.input.Pose { pos: math.Vec3.new(x, 3.60, -9.84), rot: math.Quat.IDENTITY } }
+priv fn words(y: f32) -> bxr.input.Pose { bxr.input.Pose { pos: math.Vec3.new(0.0, y, -7.9), rot: math.Quat.IDENTITY } }
+
+pub fn Boards.new(mut w: bxr.World) -> Boards {
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let big = bxr.ui.TextStyle { size: 0.29, align: .Center, color: GOLD_INK }
+    let quad = w.mesh(bxr.geo.quad(4.9, 1.50))
+    let dark = w.material(bxr.Material { shade: 0, color: math.Vec3.new(0.004, 0.005, 0.007), opacity: 0.80, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE })
+    let plate = w.spawn(quad, dark, math.Vec3.new(0.0, 1.76, -7.96))
+    let clock = bxr.ui.Text.new(mut w, kit, "90", board(-1.826), big)
+    let points = bxr.ui.Text.new(mut w, kit, "000000", board(1.826), big)
+    // The longest of each, so that nothing is allocated during a shift.
+    let head = bxr.ui.Text.new(mut w, kit, "00 cars, 000000 points", words(2.03), bxr.ui.TextStyle { size: 0.25, align: .Center, color: INK })
+    let line = bxr.ui.Text.new(mut w, kit, HOW_MOUSE, words(1.62), bxr.ui.TextStyle { size: 0.135, align: .Center, color: GOLD_INK })
+    let pops: Vec<Pop> = []
+    for _ in 0..POPS {
+        let text = bxr.ui.Text.new(mut w, kit, "+000000", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.13, align: .Center, color: GOLD_INK })
+        text.show(mut w, false)
+        pops.push(Pop { text, at: math.Vec3.ZERO, age: 9.0 })
+    }
+    Boards { clock, points, head, line, plate, pops }
+}
+
+priv fn Boards.fly(mut b: Boards, mut w: bxr.World, points: u32, at: math.Vec3) {
+    let i = b.next
+    b.next = (i + 1) % POPS
+    b.pops[i].text.set_int(mut w, "+", points.to_i64())
+    b.pops[i].text.show(mut w, true)
+    b.pops[i].at = at
+    b.pops[i].age = 0.0
+}
+
+priv fn Boards.tell(mut b: Boards, mut w: bxr.World, head: str, line: str) {
+    b.head.set(mut w, head)
+    b.line.set(mut w, line)
+}
+
+/// After the machine has moved. `got` is what this frame earned.
+pub fn Boards.step(mut b: Boards, mut w: bxr.World, s: Shift, got: Earned, milling: bool, t: bxr.input.Tracker, f: bxr.input.Frame) {
+    let kind: u32 = if f.mode == bxr.abi.MODE_FLAT { 0 } else if t.hands[0].source == .Hand || t.hands[1].source == .Hand { 2 } else { 1 }
+    let how = if kind == 0 { HOW_MOUSE } else if kind == 1 { HOW_PAD } else { HOW_HAND }
+    if kind != b.kind {
+        b.kind = kind
+        if s.stage == .Waiting { b.tell(mut w, "Break it up", how) }
+    }
+    if got.began {
+        b.held = 0.0
+        b.tell(mut w, FEED, if s.best > 0 { "Cars pay most. Parts that you\nknock off first pay extra." } else { "You have ninety seconds. Parts that\nyou knock off first pay extra." })
+    }
+    if s.stage == .On { b.held += f.dt }
+    if got.points > 0 {
+        let high = if got.car { math.Vec3.new(0.0, 1.6, -8.2) } else { s.seen.at.add(math.Vec3.new(0.0, 0.45, 0.35)) }
+        b.fly(mut w, got.points, high)
+        if got.car { w.sound(bxr.abi.SND_CHIME, high, 1.0, 0.8 + 0.06 * std.f32.min(s.cars.to_f32(), 8.0)) }
+        else if got.part { w.sound(bxr.abi.SND_CHIME, high, 0.5, 1.5) }
+    }
+    if got.ended {
+        w.sound_near(if s.record { bxr.abi.SND_CHIME } else { bxr.abi.SND_BEAT }, 1.0, 0.6)
+        for i in 0..2u32 { w.haptic(i, 0.5, 160.0) }
+        let cars = if s.cars == 1 { "1 car" } else { "${s.cars} cars" }
+        b.tell(mut w, "$cars, ${s.points} points", if s.record { "The best shift yet.\nHit the next car to go again." } else { "The best is ${s.best}.\nHit the next car to go again." })
+    }
+    // The words stand in front of the rollers, so they go once somebody knows what those are for,
+    // and while there is something to see behind them.
+    let shown = !milling && (s.stage != .On || (b.held < 7.0 && s.cars == 0))
+    b.head.show(mut w, shown)
+    b.line.show(mut w, shown)
+    w.set_shown(b.plate, shown)
+    let second = std.f32.ceil(if s.stage == .Over { 0.0 } else { s.clock }).to_u32()
+    if second != b.second {
+        let late = s.stage == .On && second <= 10
+        b.clock.set_color(mut w, if late { HOT_INK } else { GOLD_INK })
+        if late && second > 0 { w.sound_near(bxr.abi.SND_CLICK, 0.6, if second <= 3 { 1.5 } else { 1.0 }) }
+        b.second = second
+    }
+    b.clock.set_int(mut w, "", second.to_i64())
+    b.points.set_int(mut w, "", s.points.to_i64())
+    for p in mut b.pops {
+        if p.age > 1.1 { continue }
+        p.age += f.dt
+        let rest = std.f32.max(1.0 - p.age / 1.1, 0.0)
+        let at = p.at.add(math.Vec3.new(0.0, 0.75 * (1.0 - rest * rest), 0.0))
+        // As big to the eye wherever it was earned.
+        let far = at.distance(f.head.pos)
+        p.text.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, std.f32.max(far * 0.2, 0.4))
+        p.text.show(mut w, p.age <= 1.1)
+    }
+}
