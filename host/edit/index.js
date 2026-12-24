@@ -237,6 +237,15 @@ export class Edit {
     this.#calm = this.#proof = 0;
   }
 
+  /** Starts the rules of things again, as on a new visit. What is kept stays as it is. */
+  afresh() {
+    if (!this.#can) return;
+    try { this.#app.x.command('{"op":"again"}'); } catch (error) {
+      if (this.#app.live) this.#app.live.trapped(error);
+      else if (!this.trapped(error)) throw error;
+    }
+  }
+
   /** Puts everything back, here and in what is kept. */
   reset() {
     if (this.#can) {

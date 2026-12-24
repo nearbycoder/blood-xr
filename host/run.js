@@ -519,6 +519,7 @@ class App extends EventTarget {
 
   /** What the menu or the experience asks for in `EVENT_EDIT`. */
   #change(how) {
+    if (how === 3) { this.#changing().then((edit) => edit.afresh()); return; }
     this.#fetching = abi.MENU_FETCHING;
     const done = how === 2 ? this.resetChanges() : this.edit(how === 1);
     done.then(() => { this.#fetching = 0; }, (error) => {
