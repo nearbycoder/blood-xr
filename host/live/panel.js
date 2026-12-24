@@ -50,6 +50,9 @@ export class Panel {
     this.#table = new Float32Array(e.memory.buffer, table, MATERIALS * abi.MATERIAL_STRIDE).slice();
     for (const [name, words] of Object.entries(SIZE)) this.#at[name] = this.#alloc(words);
     this.#readMeshes();
+    // Setting up leaves freed memory behind. `AGAIN` is only written when a rig moves, so a number left there
+    // would keep the panel shut for good.
+    for (const name in SIZE) new Uint32Array(e.memory.buffer, this.#at[name], SIZE[name]).fill(0);
     this.#view();
   }
 
