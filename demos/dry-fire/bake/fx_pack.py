@@ -69,7 +69,6 @@ for i, f in enumerate(sorted((shots / 'boom').glob('*.exr'))):
     # Thin air is nothing, and what is left of the smoke is handed over to the tufts by the end.
     k2 = np.clip((k - 0.03) / 0.97, 0, 1) * smooth(24.5, 17, i)
     rgb = rgb / np.maximum(k, 0.03)[..., None]
-    # The last glow at its edges isn't black.
     put(i % 6 * BIG, i // 6 * BIG, BIG, rgb, k2, edge=22)
 
 # ── Fire at a muzzle ───────────────────────────────────────────────────────────────────────────
@@ -138,13 +137,13 @@ def spray(seed, times, scale, foot, throw, fall, tone, many, fine, drag=2.2, haz
             (solid if c else dens)[j0:j1, i0:i1] += e * k * min(1.0, (q / 0.010) ** 2)
         puffy = 0.35 + 1.3 * cloudy(X * 3.2 + seed, Y * 3.2 + t * 1.5, seed + t * 0.8, 5)
         dens = dens * puffy ** 1.6
-        a_ = 1 - np.exp(-dens * 1.25)
+        a_ = 1 - np.exp(-dens * 1.9)
         b = 1 - np.exp(-solid * 1.6)
         # The sun from the left only gets so far in, and what stands before it glows at its edge.
         deep = np.cumsum(dens, 1) * (2 / SMALL) * 5
         lit = np.exp(-deep) * 1.15 + 0.35
-        rgb = np.array(tone)[None, None] * (np.array([2.9, 1.75, 0.90]) * lit[..., None] + np.array([0.52, 0.46, 0.46]))
-        dark = np.array(tone)[None, None] * np.array([1.0, 0.78, 0.62]) * 0.75
+        rgb = np.array(tone)[None, None] * (np.array([4.7, 2.95, 1.6]) * lit[..., None] + np.array([0.55, 0.48, 0.48]))
+        dark = np.array(tone)[None, None] * np.array([1.0, 0.78, 0.62]) * 0.42
         k = a_ + b * (1 - a_ * 0.6)
         rgb = (rgb * a_[..., None] + dark * (b * (1 - a_ * 0.6))[..., None]) / np.maximum(k, 1e-3)[..., None]
         out.append((rgb, k * smooth(-foot - 0.10, -foot + 0.03, Y)))
@@ -152,7 +151,7 @@ def spray(seed, times, scale, foot, throw, fall, tone, many, fine, drag=2.2, haz
 
 
 # Earth, twelve moments; then what comes off concrete and wood, six; then lead bursting on steel, six.
-for n, (rgb, a) in enumerate(spray(3, [0.02, 0.05, 0.09, 0.14, 0.20, 0.28, 0.37, 0.48, 0.62, 0.80, 1.02, 1.3], 1.25, 0.92, 7.0, 9.8, (0.36, 0.245, 0.14), 1500, 1.0)):
+for n, (rgb, a) in enumerate(spray(3, [0.02, 0.05, 0.09, 0.14, 0.20, 0.28, 0.37, 0.48, 0.62, 0.80, 1.02, 1.3], 1.25, 0.92, 7.0, 9.8, (0.46, 0.335, 0.215), 1500, 1.15)):
     put(*cell(12 + n), SMALL, rgb, a * smooth(1.42, 0.7, [0.02, 0.05, 0.09, 0.14, 0.20, 0.28, 0.37, 0.48, 0.62, 0.80, 1.02, 1.3][n]))
 for n, (rgb, a) in enumerate(spray(11, [0.02, 0.06, 0.12, 0.22, 0.38, 0.62], 0.80, 0.92, 4.6, 9.8, (0.56, 0.50, 0.42), 700, 0.70, haze=0.8)):
     put(*cell(24 + n), SMALL, rgb, a * [1, 1, 0.95, 0.75, 0.45, 0.18][n])
