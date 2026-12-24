@@ -127,7 +127,7 @@ const ready = async (page) => {
 // Where the first ball of the practice green lies, and that of a hole: see `home` in park.blood.
 const GREEN = [[0, 0.1, 1.5], [0, 0, -1]];
 const tee = (n) => {
-  const a = 0.5236 + 0.6545 * (n - 1);
+  const a = 0.6616 + 0.62 * (n - 1);
   const way = [Math.sin(a), 0, -Math.cos(a)];
   return [[way[0] * 6.35, n === 1 ? 1.02 : 0.02, way[2] * 6.35], way];
 };
