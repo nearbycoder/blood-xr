@@ -89,9 +89,11 @@ test('with the mouse: things clicked into the pot, one carried there, the book, 
     await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 10 });
     await page.mouse.move(b.x, b.y, { steps: 10 });
     await page.waitForTimeout(900);
+    await page.screenshot({ path: `dist/shots/apothecary-carried-${i}.png` });
     await page.mouse.up();
     await page.waitForTimeout(1600);
   }
+  await page.screenshot({ path: 'dist/shots/apothecary-coins.png' });
   await until(page, async () => await found(page) === 2, 'the coins do something');
 
   // The book comes up to be read, and goes back.
