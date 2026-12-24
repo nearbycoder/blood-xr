@@ -19,7 +19,7 @@ pub struct Settings {
 
 /// Words that rise and fade.
 @derive(Copy)
-priv struct Pop { age: f32 = 9.0, life: f32 = 1.4, at: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.05 }
+priv struct Pop { age: f32 = 9.0, life: f32 = 1.4, at: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.05, under: f32 = 0.0 }
 
 /// The last putt, as it went.
 pub struct Tape {
@@ -68,6 +68,23 @@ pub struct Game {
     made: bool
     better: bool
     better_round: bool
+    /// The round after midnight, when everything on the holes hurries, and the best there has been in the other kind.
+    pub night: bool
+    other: Card
+    /// The buttons that were found, a bit for each hole.
+    pub buttons_found: u32
+    pub tally: Tally
+    /// Metres it rolled since the last grain of its sound.
+    grain: f32
+    spin_was: math.Vec3
+    /// Syllables he still mumbles, and seconds to the next.
+    mumbles: u32
+    next_mumble: f32
+    /// Seconds his words still stand at his mouth.
+    speaks: f32
+    voice: bxr.ui.Text
+    /// Somebody in a headset has looked at the ball.
+    looked: bool
     panel_due: f32
     /// Seconds the giant goes on celebrating after the ninth pint.
     pub finale: f32
@@ -144,7 +161,7 @@ pub struct Game {
     frames: u32
     pub time: f32
 
-    sounds: [u32; 16]
+    sounds: [u32; 18]
     turn: u64
     hush: f32
     snore: f32
@@ -178,6 +195,8 @@ const N_DUB: u64 = 12
 const N_HA: u64 = 13
 const N_SNORE: u64 = 14
 const N_PIPE: u64 = 15
+const N_ROLL: u64 = 16
+const N_BUTTON: u64 = 17
 
 /// Low in the west behind the giant's left shoulder.
 const SUN: math.Vec3 = math.Vec3 { x: 0.52, y: -0.62, z: -0.59 }
@@ -196,12 +215,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     }
     let giant = Giant.new(mut w, p, SUN.neg().normalize_or_zero())
     let park = Park.new(mut w, p, l, organs)
-    w.env.sun_dir = SUN
-    w.env.sun_color = v3(3.2, 1.95, 1.12)
-    w.env.exposure = 1.05
-    w.env.sky_top = v3(0.010, 0.115, 0.22)
-    w.env.sky_horizon = v3(1.05, 0.31, 0.16)
-    w.env.sky_ground = v3(0.22, 0.09, 0.09)
+    evening(mut w, false)
     w.env.fog_start = 26.0
     w.env.fog_end = 90.0
 
@@ -222,10 +236,12 @@ pub fn setup(mut w: bxr.World) -> Game {
     }
     let hint = bxr.ui.Text.new(mut w, kit, "Pinch, point your hand down, and swing", here, bxr.ui.TextStyle { size: 0.024, ..style })
     hint.show(mut w, false)
+    let voice = bxr.ui.Text.new(mut w, kit, "Is somebody playing golf in here?", here, style)
+    voice.show(mut w, false)
     let sounds = [
         w.load_sound(TOCK), w.load_sound(KNOCK), w.load_sound(RATTLE), w.load_sound(BONE_NOTE), w.load_sound(BOUNCE), w.load_sound(CLACK), w.load_sound(ZAP)
         w.load_sound(SIZZLE), w.load_sound(GUSH), w.load_sound(SPLAT), w.load_sound(GULP), w.load_sound(LUB), w.load_sound(DUB), w.load_sound(HA), w.load_sound(SNORE)
-        w.load_sound(PIPE)
+        w.load_sound(PIPE), w.load_sound(ROLL), w.load_sound(BUTTON)
     ]
     let look = bxr.interact.Look.new(mut w)
     let loco = bxr.interact.Locomotion.new(mut w, look)
@@ -235,7 +251,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     let met: Vec<(u64, Bump)> = []
     met.reserve(MET)
     Game {
-        at: PALM, table: Table.new(PALM), card: Card {}, strokes: 0, set: Settings {}, paused: false, over: -1.0, made: false, better: false, better_round: false, panel_due: 2.0
+        at: PALM, table: Table.new(PALM), card: Card {}, strokes: 0, set: Settings {}, paused: false, over: -1.0, made: false, better: false, better_round: false, night: false, other: Card {}, buttons_found: 0, tally: Tally {}, grain: 0.0, spin_was: math.Vec3.ZERO, mumbles: 0, next_mumble: 0.0, speaks: 0.0, voice, looked: false, panel_due: 2.0
         finale: 0.0, pints: 0.0, owing: 0.0, joy: 0.0, next_rocket: 0.0, papered: 0, seen: math.Vec3.ZERO, next_ha: 0.0, has: 0, was: .Still, wish: .None, wish_hole: .None
         tracker: bxr.input.Tracker.new(), loco, club: Club {}, hand: 1, holding: false, pull: Pull {}, dir: math.Vec3.NEG_Z, aim: 0.0
         swung: 9.0, swing_way: math.Vec3.NEG_Z, swing_from: math.Vec3.ZERO, tape: Tape { at: Vec.filled(SAMPLES, math.Vec3.ZERO), met }
@@ -244,6 +260,25 @@ pub fn setup(mut w: bxr.World) -> Game {
         keys: 0, buttons: [0; 2], mode: 99, blend: 0, frames: 0, time: 0.0, sounds, turn: 0, hush: 0.0, snore: 3.0, tune: 0.0, noted: 999
     }
 }
+
+/// The light of a round: the last of the sun, or the moon once it is past midnight.
+fn evening(mut w: bxr.World, night: bool) {
+    w.env.sun_dir = SUN
+    w.env.exposure = 1.05
+    if night {
+        w.env.sun_color = v3(0.95, 1.20, 2.10)
+        w.env.sky_top = v3(0.004, 0.010, 0.050)
+        w.env.sky_horizon = v3(0.10, 0.11, 0.42)
+        w.env.sky_ground = v3(0.10, 0.05, 0.13)
+    } else {
+        w.env.sun_color = v3(3.2, 1.95, 1.12)
+        w.env.sky_top = v3(0.010, 0.115, 0.22)
+        w.env.sky_horizon = v3(1.05, 0.31, 0.16)
+        w.env.sky_ground = v3(0.22, 0.09, 0.09)
+    }
+}
+/// How much faster everything on a hole goes after midnight.
+pub const HURRY: f32 = 1.4
 
 /// Where people may walk and land: the whole fairground but the giant, and the deck of the first tee.
 priv fn grounds(mut l: bxr.interact.Locomotion) {
@@ -301,12 +336,12 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     // Only the place one is at is drawn with all there is to it.
     let close = g.closest(f.head.pos)
     for i in 0..PLACES {
-        let clock = if i == g.at { g.table.clock } else { std.f32.rem_euclid(g.time, g.organs[i].round) }
+        let clock = if i == g.at { g.table.clock } else { std.f32.rem_euclid(g.time * g.table.rate, g.organs[i].round) }
         g.organs[i].look(mut w, i == close)
         g.organs[i].move_to(mut w, clock, g.time, now)
     }
     if !table {
-        g.giant.step(mut w, g.paints, g.pints, g.time, now)
+        g.giant.step(mut w, g.paints, g.pints, g.spot.point(v3(0.0, 0.0, -2.5)), count_bits(g.buttons_found), g.time, now)
         g.park.step(mut w, g.time, g.at, joy, g.set.calm)
     }
     g.gore.amount = (if g.set.little { 0.3 } else { 1.0 }) * smaller(f.choices.plenty(), 1.2)
@@ -471,11 +506,14 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
         if g.mode == bxr.abi.MODE_AR { g.organs[g.at].put(mut w, home(g.at), false) }
         g.at = id
         g.table = Table.new(id)
+        g.table.rate = if g.night { HURRY } else { 1.0 }
         if g.mode == bxr.abi.MODE_AR { g.spot.k = 0.0 } else { g.spot = home(id) }
     } else { g.table.tee() }
     // It begins the same way every time, so that what somebody learned about it holds.
     g.table.set_clock(0.0)
     g.things.wipe()
+    g.things.throw_flag(false)
+    g.speaks = 0.0
     g.strokes = 0
     g.over = -1.0
     g.made = false
@@ -499,15 +537,23 @@ pub fn go_to(mut g: Game, mut w: bxr.World, id: u64) {
 fn Game.tell(mut g: Game, mut w: bxr.World) {
     g.menu.write_card(mut w, g.card, g.at, g.strokes)
     g.menu.enable_card(mut w, g.tape.used > 0)
+    g.menu.write_extras(mut w, g.card, g.night, g.unlocked(), count_bits(g.buttons_found))
 }
 
 // ── What is kept ───────────────────────────────────────────────────────────────────────────────
 
 fn recall(mut g: Game, mut w: bxr.World) {
     g.card.took = unpack_nine(w.saved("card") ?? "")
-    g.card.best = unpack_nine(w.saved("bests") ?? "")
-    g.card.best_round = saved(w, "best round", 0)
-    g.card.aces = saved(w, "holes in one", 0)
+    let day = Card { best: unpack_nine(w.saved("bests") ?? ""), best_round: saved(w, "best round", 0), aces: saved(w, "holes in one", 0) }
+    let dark = Card { best: unpack_nine(w.saved("midnight bests") ?? ""), best_round: saved(w, "best midnight round", 0), aces: day.aces }
+    g.night = saved(w, "midnight", 0) == 1 && day.best_round > 0
+    let took = g.card.took
+    g.card = Card { took, ..if g.night { dark } else { day } }
+    g.other = if g.night { day } else { dark }
+    g.buttons_found = saved(w, "buttons", 0) & 511
+    g.gild()
+    evening(mut w, g.night)
+    g.table.rate = if g.night { HURRY } else { 1.0 }
     g.set = Settings {
         left: saved(w, "left-handed", 0) == 1, little: saved(w, "little blood", 0) == 1, calm: saved(w, "calm light", 0) == 1
         sounds: saved(w, "sounds", 1) == 1, music: saved(w, "music", 1) == 1
@@ -537,10 +583,31 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
 
 priv fn keep_card(g: Game, mut w: bxr.World) {
     w.save("card", g.card.pack())
-    w.save("bests", Card { took: g.card.best, ..g.card }.pack())
-    w.save("best round", "${g.card.best_round}")
+    let (day, dark) = if g.night { (g.other, g.card) } else { (g.card, g.other) }
+    w.save("bests", Card { took: day.best, ..day }.pack())
+    w.save("best round", "${day.best_round}")
+    w.save("midnight", if g.night { "1" } else { "0" })
+    if dark.best_round > 0 || dark.best != [0; 9] {
+        w.save("midnight bests", Card { took: dark.best, ..dark }.pack())
+        w.save("best midnight round", "${dark.best_round}")
+    }
     w.save("holes in one", "${g.card.aces}")
 }
+
+/// Goes over to the other kind of round. Each has records of its own.
+fn Game.turn_night(mut g: Game, mut w: bxr.World, night: bool) {
+    if g.night != night {
+        let c = g.card
+        g.card = Card { took: c.took, aces: c.aces, ..g.other }
+        g.other = c
+        g.night = night
+    }
+    g.table.rate = if night { HURRY } else { 1.0 }
+    evening(mut w, night)
+}
+
+/// With all nine buttons the ball is of gold.
+priv fn Game.gild(mut g: Game) { g.things.gold = g.buttons_found == 511 }
 
 // ── Buttons ────────────────────────────────────────────────────────────────────────────────────
 
@@ -548,7 +615,16 @@ fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
     match act {
         .Nothing => {}
         .Play => { let id = g.card.next(PALM) ?? 0; go_to(mut g, mut w, id) }
-        .NewRound => { g.card.took = [0; 9]; g.pints = 0.0; keep_card(g, mut w); go_to(mut g, mut w, 0) }
+        .NewRound => { g.card.took = [0; 9]; g.pints = 0.0; g.turn_night(mut w, false); keep_card(g, mut w); go_to(mut g, mut w, 0) }
+        .Midnight => {
+            if !g.unlocked() { return }
+            g.card.took = [0; 9]
+            g.pints = 0.0
+            g.turn_night(mut w, true)
+            keep_card(g, mut w)
+            go_to(mut g, mut w, 0)
+            g.say(mut w, N_LUB, g.spot.point(g.table.ball.pos), 0.9, 0.7)
+        }
         .Course => { g.menu.write_course(mut w, g.card); g.open(mut w, .Course) }
         .Settings => { g.open(mut w, .Settings) }
         .Help => { g.open(mut w, .Help) }
@@ -590,7 +666,7 @@ priv fn pressed(mut g: Game, f: bxr.input.Frame) -> Act {
     }
     if hit[1] || (fresh & bxr.abi.KEY_ENTER) != 0 {
         if g.tape.now >= 0.0 { g.stop_tape(); return .Nothing }
-        return match g.menu.screen { .None => if g.over >= 0.0 && g.at < HOLES { .Next } else { .ToBall }, .Main => .Play, .Done => .Next, .Result => .NewRound, _ => .Close }
+        return match g.menu.screen { .None => if g.over >= 0.0 && g.at < HOLES { .Next } else { .ToBall }, .Main => .Play, .Done => .Next, .Result => if g.night { .NewRound } else { .Midnight }, _ => .Close }
     }
     if (fresh & bxr.abi.KEY_R) != 0 && !g.menu.up() { return .Restart }
     .Nothing
@@ -629,7 +705,7 @@ priv fn hang(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let size = g.menu.extent()
         let far = larger(larger(size.x * 0.54 / half, size.y * 0.55 / tall), 1.0)
         // The first screen leaves room for the giant beside it.
-        let aside = if g.menu.screen == .Main && half > 0.85 { -0.46 * half * far } else { 0.0 }
+        let aside = if (g.menu.screen == .Main || g.menu.screen == .Done && g.beholds()) && half > 0.85 { -0.46 * half * far } else { 0.0 }
         g.menu.place(bxr.input.Pose { pos: f.head.point(v3(aside, 0.0, -far)), rot: f.head.rot })
         let d: f32 = 1.2
         // At the top left, a fifth of the page wide, or half of it on a phone.
@@ -671,6 +747,13 @@ priv fn hang(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 // ── The club ───────────────────────────────────────────────────────────────────────────────────
 
+/// In a headset, whether the ball lies out of reach and waits.
+priv fn Game.apart(g: Game, f: bxr.input.Frame) -> bool {
+    if f.mode != bxr.abi.MODE_VR || !g.ready() || g.menu.up() { return false }
+    let p = g.spot.point(g.table.ball.pos)
+    std.f32.hypot(p.x - f.head.pos.x, p.z - f.head.pos.z) > 1.7
+}
+
 /// Whether a stroke would count now.
 fn Game.ready(g: Game) -> bool { g.table.state == .Still && !g.paused && g.over < 0.0 && g.tape.now < 0.0 && g.finale == 0.0 }
 
@@ -693,6 +776,10 @@ priv fn swing_club(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [b
             w.sound(bxr.abi.SND_GRAB, s.grip.pos, 0.25 * g.volume(), 1.1)
         }
     }
+    // A trigger, or a pinch, goes to a ball that is out of reach: nobody should have to look for a button.
+    if g.apart(f) && !g.loco.going() { for i in 0..2u64 {
+        if g.tracker.hands[i].live && g.tracker.hands[i].select.down && !g.menu.over[i] && !g.loco.busy[i] { obey(mut g, mut w, f, .ToBall); break }
+    } }
     let s = g.tracker.hands[g.hand]
     if !s.live { g.holding = false } else if s.source == .Hand { if !s.select.held { g.holding = false } } else { g.holding = true }
     let hold: Option<Hold> = if g.holding { hold_of(s, f, g.hand) } else { .None }
@@ -772,10 +859,13 @@ priv fn pull_back(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bx
     g.pull = Pull {}
     // Let go where it was taken up: nothing meant.
     if u.power <= 0.015 { return }
-    let fast = 0.35 + (PAGE_FAST - 0.35) * std.f32.pow(u.power, 1.35)
+    let fast = page_speed(u.power)
     g.strike(mut w, g.spot.turn(u.way.scale(fast)), math.Vec3.ZERO)
     if !flat { w.haptic(u.hand.to_u32(), 0.7, 40.0) }
 }
+
+/// How fast a ball goes that is pulled back this far, in metres a second.
+fn page_speed(power: f32) -> f32 { 0.35 + (PAGE_FAST - 0.35) * std.f32.pow(power, 1.35) }
 
 /// Where a hand is, level and in the hole's own directions, as far as pulling goes: a page is about one across,
 /// and a table wants 14 cm for all there is.
@@ -806,6 +896,9 @@ pub fn Game.strike(mut g: Game, mut w: bxr.World, vel: math.Vec3, spin: math.Vec
     g.swing_way = ball.vel.normalize_or_zero()
     g.swing_from = ball.pos
     g.swung = 0.0
+    let cup = g.table.hole.nearest_cup(ball.pos).at
+    g.tally = Tally { from: std.f32.hypot(cup.x - ball.pos.x, cup.z - ball.pos.z) }
+    g.grain = 0.0
     g.table.strike(ball)
     g.things.lift(v3(ball.pos.x, ball.pos.y - BALL, ball.pos.z))
     g.was = .Rolling
@@ -866,7 +959,7 @@ priv fn Game.replay(mut g: Game, mut w: bxr.World, dt: f32) {
         }
         return
     }
-    g.table.set_clock(g.tape.clock + g.tape.now)
+    g.table.set_clock(g.tape.clock + g.tape.now * g.table.rate)
     let p = g.tape.at[i].lerp(g.tape.at[i + 1], unit(g.tape.now / SAMPLE - i.to_f32()))
     let v = g.tape.at[i + 1].sub(g.tape.at[i]).scale(1.0 / SAMPLE)
     g.table.ball = bxr.phys.Roller { pos: p, vel: v, spin: v3(v.z / BALL, 0.0, -v.x / BALL) }
@@ -879,9 +972,83 @@ priv fn Game.replay(mut g: Game, mut w: bxr.World, dt: f32) {
 
 /// What the ball met in this frame.
 priv fn Game.meet(mut g: Game, mut w: bxr.World) {
-    for i in 0..g.table.bumped { let b = g.table.bumps[i]; g.knock(mut w, b) }
+    for i in 0..g.table.bumped {
+        let b = g.table.bumps[i]
+        g.knock(mut w, b)
+        match b.kind {
+            0 | 3 | 4 => { g.tally.walls += 1 }
+            1 => { if b.which < 6 { g.tally.ribs += 1 } else { g.tally.walls += 1 } }
+            2 => { if b.which != NOBODY || g.at == BRAIN { g.tally.soft += 1 } }
+            10 => { g.tally.rims += 1 }
+            12 => { g.tally.nerve = true }
+            _ => {}
+        }
+    }
     let p = g.table.ball.pos
-    if g.table.state == .Rolling && g.table.on != ON_GROUND { g.things.roll(v3(p.x, p.y - BALL, p.z)) }
+    if g.table.state == .Rolling && g.table.on != ON_GROUND {
+        g.things.roll(v3(p.x, p.y - BALL, p.z))
+        g.rumble(mut w)
+        g.nearly(mut w)
+        g.finds(mut w)
+    }
+    g.spin_was = p
+}
+
+/// A ball is heard as it rolls: a soft grain every so many centimetres, that hurries and rises with it.
+priv fn Game.rumble(mut g: Game, mut w: bxr.World) {
+    let fast = g.table.ball.vel.length()
+    let p = g.table.ball.pos
+    g.grain += smaller(p.distance(g.spin_was), 0.2)
+    // Never more than some fourteen a second, which is where they run into each other.
+    if g.grain < larger(0.055, fast * 0.072) || fast < 0.05 { return }
+    g.grain = 0.0
+    let (loud, pitch) = match g.table.on { 1 => (0.34f32, 0.62f32), 2 => (0.30f32, 1.35f32), _ => (0.20f32, 0.95f32) }
+    g.say(mut w, N_ROLL, g.spot.point(p), loud * unit(0.25 + fast * 0.42), pitch * (0.80 + 0.17 * fast))
+}
+
+/// So close, and past it. Said once, as the ball leaves.
+priv fn Game.nearly(mut g: Game, mut w: bxr.World) {
+    let p = g.table.ball.pos
+    let c = g.table.hole.nearest_cup(p).at
+    let far = std.f32.hypot(p.x - c.x, p.z - c.z)
+    if far < g.tally.near { g.tally.near = far }
+    if g.tally.told || g.tally.near > 0.115 || far < g.tally.near + 0.10 { return }
+    g.tally.told = true
+    g.groan(mut w, if g.tally.rims > 0 { "It lipped out!" } else { "So close!" })
+}
+
+/// Words over the cup and a groan from the giant, for a ball that nearly went in.
+priv fn Game.groan(mut g: Game, mut w: bxr.World, words: str) {
+    let c = g.spot.point(g.table.hole.nearest_cup(g.table.ball.pos).at)
+    let k = larger(g.spot.k, 0.35)
+    g.pop(mut w, c.add(v3(0.0, 0.34 * k, 0.0)), words, 0.034 * k, 1.5)
+    w.sound(g.sounds[N_HA], if g.mode == bxr.abi.MODE_AR { c } else { mouth_at() }, 0.7 * g.volume(), 0.58)
+    w.sound_near(g.sounds[N_HA], 0.10 * g.volume(), 0.58)
+    if g.mode != bxr.abi.MODE_FLAT { w.haptic(g.hand.to_u32(), 0.30, 60.0) }
+}
+
+/// A ball that rolls over a button takes it along, for good.
+priv fn Game.finds(mut g: Game, mut w: bxr.World) {
+    if g.at >= HOLES || (g.buttons_found >> g.at.to_u32()) & 1 == 1 { return }
+    let .Some(b) = button_at(g.at) else { return }
+    let to = v2(g.table.ball.pos.x, g.table.ball.pos.z)
+    let from = v2(g.spin_was.x, g.spin_was.z)
+    let d = to.sub(from)
+    let u = unit(b.sub(from).dot(d) / larger(d.length_sq(), 0.000001))
+    if from.add(d.scale(u)).distance(b) > TAKES || d.length() > 0.5 { return }
+    g.buttons_found = g.buttons_found | (1u32 << g.at.to_u32())
+    w.save("buttons", "${g.buttons_found}")
+    let n = count_bits(g.buttons_found)
+    let at = g.spot.point(v3(b.x, height(g.at, b.x, b.y, g.table.clock) + 0.06, b.y))
+    let k = larger(g.spot.k, 0.35)
+    g.pop(mut w, at.add(v3(0.0, 0.26 * k, 0.0)), if n == 9 { "All nine! A golden ball!" } else { "Button $n of 9!" }, 0.045 * k, 2.6)
+    w.sound(g.sounds[N_BUTTON], at, 0.9 * g.volume(), 1.0)
+    w.sound_near(g.sounds[N_BUTTON], 0.25 * g.volume(), if n == 9 { 0.75 } else { 1.0 })
+    for i in 0..26u64 { let e = g.gore.rng.in_sphere(); g.gore.sparkle(at, e.add(v3(0.0, 0.8, 0.0)).scale(1.5 * std.f32.sqrt(g.spot.k)), 0.8, 0.012 + 0.002 * (i % 4).to_f32(), v3(1.0, 0.62, 0.16)) }
+    g.gore.flash(at, 0.5, v3(1.0, 0.7, 0.25), 1.0, 0.3)
+    if g.mode != bxr.abi.MODE_FLAT { w.haptic(g.hand.to_u32(), 0.5, 70.0) }
+    if n == 9 { g.joy = 5.0; g.next_rocket = 0.0; g.has = 6; g.next_ha = 0.5; g.giant.laugh = 3.5 }
+    g.gild()
 }
 
 /// Notes a rib can ring, in halves of a tone from C: a scale in which nothing sounds wrong.
@@ -936,7 +1103,14 @@ priv fn Game.judge(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
                     g.tell(mut w)
                 }
             }
-            .Still => { g.dir = g.onward(); g.tell(mut w); g.spent(mut w) }
+            .Still => {
+                // Within a hand of the cup, and no more than that.
+                let c = g.table.hole.nearest_cup(p).at
+                if !g.tally.told && std.f32.hypot(p.x - c.x, p.z - c.z) < 0.24 && g.tally.from > 0.6 { g.tally.told = true; g.groan(mut w, "Right on the lip!") }
+                g.dir = g.onward()
+                g.tell(mut w)
+                g.spent(mut w)
+            }
             .Rolling => {}
         }
     }
@@ -953,6 +1127,7 @@ priv fn Game.judge(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     if g.at == PALM && s == .In && g.table.since > 1.5 {
         g.table.tee()
         g.things.lift(math.Vec3.ZERO)
+        g.things.throw_flag(false)
         g.was = .Still
         g.dir = math.Vec3.NEG_Z
         g.strokes = 0
@@ -962,7 +1137,7 @@ priv fn Game.judge(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     let before = g.over
     g.over += dt
     if before < g.panel_due && g.over >= g.panel_due && g.at < HOLES && !g.menu.up() && g.tape.now < 0.0 {
-        g.menu.write_done(mut w, g.card, g.at, g.card.took[g.at], g.better, g.made, g.card.next(g.at))
+        g.menu.write_done(mut w, g.card, g.at, g.card.took[g.at], g.better, g.made, g.card.next(g.at), (g.buttons_found >> g.at.to_u32()) & 1 == 1)
         g.menu.open(mut w, .Done)
         w.sound_near(bxr.abi.SND_CHIME, 0.3 * g.volume(), 1.0)
     }
@@ -995,6 +1170,7 @@ priv fn Game.holed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let up = v3(0.0, 1.0, 0.0)
     g.say(mut w, N_RATTLE, at, 0.95, 1.0)
     g.say(mut w, N_GUSH, at, 0.8, 1.0)
+    g.things.throw_flag(true)
     if g.mode == bxr.abi.MODE_VR { w.haptic(g.hand.to_u32(), 0.6, 120.0) }
     if g.at == PALM {
         g.gore.jet(at, up, 3.4, 0.012, 0.7)
@@ -1022,6 +1198,11 @@ priv fn Game.holed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let far = at.distance(f.head.pos)
     let size = larger(if ace { 0.15 } else { 0.085 }, (if g.mode == bxr.abi.MODE_VR { 0.042f32 } else { 0.020 }) * if ace { far } else { far * 0.6 } / larger(k, 0.30))
     g.pop(mut w, at.add(v3(0.0, (if ace { 1.1 } else { 0.75 }) * larger(k, 0.32), 0.0)), words, size * larger(k, 0.30), if ace { 5.0 } else { 2.4 })
+    if g.tally.praise() is .Some(s) {
+        let i = g.next_pop
+        g.pop(mut w, at.add(v3(0.0, (if ace { 1.1 } else { 0.75 }) * larger(k, 0.32), 0.0)), s, size * 0.55 * larger(k, 0.30), if ace { 5.0 } else { 2.4 })
+        g.popped[i].under = size * 1.75 * larger(k, 0.30)
+    }
     w.sound(bxr.abi.SND_CHIME, at, 0.55 * g.volume(), if ace { 1.5 } else if good { 1.2 } else { 0.9 })
     if ace {
         g.joy = 6.0
@@ -1032,7 +1213,7 @@ priv fn Game.holed(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         w.sound_near(bxr.abi.SND_BURST, 0.6 * g.volume(), 0.7)
     } else if good { g.joy = 1.4 }
     g.close_hole(mut w, true)
-    g.panel_due = if ace { 5.0 } else { 2.3 }
+    g.panel_due = if ace { 4.4 } else { 1.9 }
 }
 
 /// The ninth pint: he wakes up.
@@ -1062,7 +1243,14 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
         if g.gore.arrived > 0 || g.owing > 2.4 || table {
             g.owing = 0.0
             g.pints = g.card.played().to_f32()
-            if !table { g.say(mut w, N_GULP, spout(), 1.0, 0.9); w.sound_near(g.sounds[N_GULP], 0.25 * g.volume(), 0.85) }
+            if !table {
+                g.say(mut w, N_GULP, spout(), 1.0, 0.9)
+                w.sound_near(g.sounds[N_GULP], 0.25 * g.volume(), 0.85)
+                g.giant.swallowed = 0.0
+                g.gore.burst(spout(), v3(0.0, 1.0, 0.3), 2.2, 0.6, 24, 0.022)
+                // He says something in his sleep. The ninth he keeps for when he is awake.
+                if g.card.played() < 9 { g.speaks_up(mut w, g.card.played(), 4.6) }
+            }
         }
     }
     let big = g.joy > 2.0 || g.finale > 0.0 && g.joy > 0.5
@@ -1084,6 +1272,16 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
         }
         if g.finale > 0.0 && g.gore.rng.unit() < dt * 2.5 { g.gore.jet(v3(g.gore.rng.range(-4.0, 4.0), 0.0, g.gore.rng.range(-4.6, -1.0)), v3(0.0, 1.0, 0.0), 6.5, 0.020, 1.2) }
     }
+    if g.mumbles > 0 {
+        g.next_mumble -= dt
+        if g.next_mumble <= 0.0 {
+            g.mumbles -= 1
+            g.next_mumble = 0.15 + 0.08 * g.gore.rng.unit()
+            let bend = 0.62 + 0.03 * g.pints + 0.16 * g.gore.rng.unit()
+            w.sound(g.sounds[N_HA], mouth_at(), 0.75 * g.volume(), bend)
+            w.sound_near(g.sounds[N_HA], 0.07 * g.volume(), bend)
+        }
+    }
     if g.has > 0 {
         g.next_ha -= dt
         if g.next_ha <= 0.0 {
@@ -1096,9 +1294,25 @@ priv fn Game.celebrate(mut g: Game, mut w: bxr.World, dt: f32) {
     if g.finale > 0.0 {
         let before = g.finale
         g.finale += dt
+        if before < 2.6 && g.finale >= 2.6 { g.speaks_up(mut w, 9, 5.0) }
         if before < 6.0 && g.finale >= 6.0 { g.menu.open(mut w, .Result) }
     }
 }
+
+/// He says his words over a pint: at his mouth to be read, and as sound to be heard.
+priv fn Game.speaks_up(mut g: Game, mut w: bxr.World, pints: u32, seconds: f32) {
+    if g.mode == bxr.abi.MODE_AR { return }
+    g.voice.set(mut w, mumbled(pints))
+    g.speaks = seconds
+    g.mumbles = 4 + pints % 3
+    g.next_mumble = 0.55
+}
+
+/// A page looks up at the giant while he swallows.
+fn Game.beholds(g: Game) -> bool { g.mode == bxr.abi.MODE_FLAT && g.at < HOLES && g.made && g.tape.now < 0.0 && g.finale == 0.0 && g.over > (if g.strokes == 1 { 3.2 } else { 0.9 }) }
+
+/// There is a round after midnight once somebody has played one before.
+pub fn Game.unlocked(g: Game) -> bool { g.night || g.card.best_round > 0 }
 
 // ── Drawing ────────────────────────────────────────────────────────────────────────────────────
 
@@ -1127,8 +1341,26 @@ priv fn Game.draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     g.things.draw_hands(mut w, g.tracker, f)
     if !g.paused { g.swung += dt }
 
+    g.things.draw_flags(mut w, g.table, g.spot, f.mode == bxr.abi.MODE_AR, g.time, if g.paused { 0.0 } else { dt })
+    let lies: Option<math.Vec3> = if g.at < HOLES && (g.buttons_found >> g.at.to_u32()) & 1 == 0 { if button_at(g.at) is .Some(b) { .Some(v3(b.x, height(g.at, b.x, b.y, g.table.clock), b.y)) } else { .None } } else { .None }
+    g.things.draw_button(mut w, lies, g.spot, g.time)
+    if g.speaks > 0.0 {
+        g.speaks -= dt
+        let on = g.speaks > 0.0 && f.mode != bxr.abi.MODE_AR && !g.greets()
+        g.voice.show(mut w, on)
+        if on {
+            // To the right of his face, as whoever looks at him has it.
+            let to = v3(mouth_at().x - f.head.pos.x, 0.0, mouth_at().z - f.head.pos.z).normalize_or_zero()
+            let at = mouth_at().add(v3(-to.z, 0.0, to.x).scale(1.7 + 0.17 * mouth_at().distance(f.head.pos))).add(v3(0.0, 0.55, 0.0))
+            let grow = smaller((4.6 - smaller(g.speaks, 4.6)) * 4.0, 1.0) * ramp(0.0, 0.25, g.speaks)
+            // A little over a degree high from wherever the player is.
+            g.voice.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, larger(at.distance(f.head.pos) * 0.021 / 0.05 * grow, 0.001))
+        }
+    } else { g.voice.show(mut w, false) }
+
     let ready = g.ready()
     let way = g.dir
+    let power: f32 = 0.0
     let strong: f32 = 0.0
     let long: f32 = 1.5
     if vr && g.holding {
@@ -1144,7 +1376,10 @@ priv fn Game.draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         let breath = 0.10 + 0.012 * std.f32.sin(g.time * 2.4)
         let c = if g.swung < 0.55 { g.posed(g.swing_from, g.swing_way, if g.swung < 0.10 { 0.02 - 3.2 * g.swung } else { -0.30 }) } else if g.pull.on {
             way = g.pull.way
-            long = 0.5 + 2.9 * std.f32.pow(g.pull.power, 1.2)
+            // As far as it would roll on the level.
+            let v = page_speed(g.pull.power)
+            long = smaller(v * v / 0.92, 4.6)
+            power = larger(g.pull.power, 0.01)
             strong = if g.pull.power > 0.015 { 1.0 } else { 0.35 }
             g.posed(b.pos, way, 0.03 + 0.50 * g.pull.power)
         } else {
@@ -1159,14 +1394,15 @@ priv fn Game.draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     }
     g.aim += (strong - g.aim) * (1.0 - std.f32.exp(-dt * 14.0))
     if !ready { g.aim = 0.0 }
-    g.things.draw_aim(mut w, g.table, g.spot, way, long, if vr { 1.0 } else { 1.7 }, g.aim, g.time)
+    g.things.draw_aim(mut w, g.table, g.spot, way, long, if vr { 1.0 } else { 1.7 }, g.aim, g.time, power)
     g.draw_hint(mut w, f, ready)
     for i in 0..POPS {
         let p = g.popped[i]
         if p.age >= p.life { continue }
         p.age += dt
         g.popped[i] = p
-        if p.age >= p.life { g.pops[i].show(mut w, false); continue }
+        // Nor over the cup once a page has turned to the giant.
+        if p.age >= p.life || g.beholds() { p.age = 9.0; g.popped[i] = p; g.pops[i].show(mut w, false); continue }
         // Up with a bounce, and away at the end.
         let u = p.age / p.life
         let grow = smaller(p.age * 7.0, 1.0)
@@ -1174,7 +1410,7 @@ priv fn Game.draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         // Whatever is far away is written larger.
         let far = p.at.distance(f.head.pos)
         let near = larger(far / 2.6, 1.0)
-        let at = p.at.add(v3(0.0, 0.16 * u * near * larger(g.spot.k, 0.35), 0.0))
+        let at = p.at.add(v3(0.0, 0.16 * u * near * larger(g.spot.k, 0.35) - p.under * near, 0.0))
         g.pops[i].place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, larger(size * near / 0.05, 0.001))
     }
 }
@@ -1197,23 +1433,29 @@ priv fn Game.draw_hint(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, ready:
     let which: u32 = if !ready || g.view != 0 || g.menu.up() && g.menu.screen != .Main { 0 } else if vr {
         if far > 1.7 && g.jumps < 2 && g.putts > 0 { if bare { 5 } else { 4 } } else if g.putts == 0 && far < 1.7 { if bare { if g.holding { 1 } else { 2 } } else { 1 } } else { 0 }
     } else if g.putts < 2 && !g.pull.on && !(g.menu.up() && f.mode == bxr.abi.MODE_FLAT) { 3 } else { 0 }
+    // Nobody looks at their feet by themselves, so the first words float ahead until they do.
+    if vr && g.putts == 0 && !g.looked && f.head.forward().y < -0.50 && far < 1.7 { g.looked = true; g.hinting = 77 }
+    let ahead = vr && !g.looked && which == 1
     if which != g.hinting {
         g.hinting = which
         g.hint.show(mut w, which > 0)
         if which > 0 {
             g.hint.set(mut w, match which {
-                1 => "Swing at it"
+                1 => if g.looked { "Swing at it" } else { "Your ball is at your feet. Swing!" }
                 2 => "Pinch, point your hand down, and swing"
                 3 => if f.mode == bxr.abi.MODE_FLAT { "Press, pull back, let go" } else { "Pinch, pull back, let go" }
-                4 => "A: to your ball"
-                _ => "To your ball: look at your wrist"
+                4 => "Trigger: to your ball"
+                _ => "Pinch: to your ball"
             })
         }
     }
     if which == 0 { return }
     let k = larger(g.spot.k, 0.45)
-    let at = if which >= 4 { f.head.pos.add(v3(p.x - f.head.pos.x, 0.0, p.z - f.head.pos.z).scale(1.1 / larger(far, 0.1))).sub(v3(0.0, 0.38, 0.0)) } else { p.add(v3(0.0, (if f.mode == bxr.abi.MODE_FLAT { 0.26 } else { 0.17 }) * k + 0.02, 0.0)).add(g.spot.turn(g.dir).scale(0.22 * k)) }
-    g.hint.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, if which >= 4 { 1.1 } else if f.mode == bxr.abi.MODE_FLAT { 2.0 } else { 1.7 * k })
+    let at = if ahead {
+        let way = v3(p.x - f.head.pos.x, 0.0, p.z - f.head.pos.z).normalize_or_zero().add(v3(f.head.forward().x, 0.0, f.head.forward().z)).normalize_or_zero()
+        f.head.pos.add(way.scale(1.25)).sub(v3(0.0, 0.42, 0.0))
+    } else if which >= 4 { f.head.pos.add(v3(p.x - f.head.pos.x, 0.0, p.z - f.head.pos.z).scale(1.1 / larger(far, 0.1))).sub(v3(0.0, 0.38, 0.0)) } else { p.add(v3(0.0, (if f.mode == bxr.abi.MODE_FLAT { 0.26 } else { 0.17 }) * k + 0.02, 0.0)).add(g.spot.turn(g.dir).scale(0.22 * k)) }
+    g.hint.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, if ahead || which >= 4 { 1.1 } else if f.mode == bxr.abi.MODE_FLAT { 2.0 } else { 1.7 * k })
 }
 
 /// A page begins with a look at the giant, and at the ball only once somebody wants to play.
@@ -1231,7 +1473,7 @@ priv fn Game.follow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     let low = if p.y < 0.0 { 0.0 } else { p.y }
     let at = g.spot.point(v3(p.x, low, p.z)).sub(d.scale(FROM_BALL))
     let high = at.y + CAM_HIGH
-    if g.greets() { at = v3(-0.8, 0.0, 9.2); high = 4.9; yaw = 0.36 } else if g.finale > 0.0 || g.view == 2 { at = v3(0.6, 0.0, 9.6); high = 4.9; yaw = 0.05 } else if g.view == 1 { at = v3(-3.0, 0.0, 13.0); high = 5.6; yaw = -0.16 }
+    if g.greets() { at = v3(-0.8, 0.0, 9.2); high = 4.9; yaw = 0.36 } else if g.finale > 0.0 || g.view == 2 { at = v3(0.6, 0.0, 9.6); high = 4.9; yaw = 0.05 } else if g.beholds() { at = v3(0.9, 0.0, 2.4); high = 7.6; yaw = 0.0 } else if g.view == 1 { at = v3(-3.0, 0.0, 13.0); high = 5.6; yaw = -0.16 }
     let to = v3(at.x, high, at.z)
     if !g.cam_set {
         g.cam_set = true
@@ -1284,16 +1526,16 @@ priv fn Game.listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     if g.at == HEART && g.table.clock < 1.9 {
         let u = g.table.clock
         let at = g.spot.point(v3(0.0, 0.3, -3.2))
-        if u >= 0.02 && u - dt < 0.02 { g.say(mut w, N_LUB, at, 1.0, 1.0) }
-        if u >= 1.22 && u - dt < 1.22 { g.say(mut w, N_DUB, at, 0.9, 1.0) }
+        if u >= 0.02 && u - dt * g.table.rate < 0.02 { g.say(mut w, N_LUB, at, 1.0, 1.0) }
+        if u >= 1.22 && u - dt * g.table.rate < 1.22 { g.say(mut w, N_DUB, at, 0.9, 1.0) }
     }
-    if g.mode != bxr.abi.MODE_AR && g.giant.awake < 0.3 && g.giant.laugh == 0.0 {
+    if g.mode != bxr.abi.MODE_AR && g.giant.awake < 0.3 && g.giant.laugh == 0.0 && g.speaks <= 0.0 && g.giant.level < 5.5 {
         g.snore -= dt
         if g.snore <= 0.0 { g.snore = 5.7; g.say(mut w, N_SNORE, mouth_at(), 0.8, 0.9) }
     }
     if !g.set.music { return }
     // Awake, he claps along, and the band hurries.
-    g.tune += dt * PACE * if g.joy > 0.0 { 1.25 } else { 1.0 }
+    g.tune += dt * PACE * if g.joy > 0.0 || g.night { 1.25 } else { 1.0 }
     if g.tune >= 192.0 { g.tune -= 192.0 }
     let beat = g.tune.to_u32()
     if beat == g.noted { return }
@@ -1307,7 +1549,11 @@ priv fn Game.listen(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
         w.sound_near(g.sounds[N_PIPE], loud * 0.45, halves(a))
         w.sound_near(g.sounds[N_PIPE], loud * 0.45, halves(b))
     }
-    if !quiet && WALTZ[i] != HUSHED { w.sound_near(g.sounds[N_PIPE], loud, halves(WALTZ[i])) }
+    if !quiet && WALTZ[i] != HUSHED {
+        w.sound_near(g.sounds[N_PIPE], loud, halves(WALTZ[i]))
+        // With most of his blood back he hums along in his sleep.
+        if g.mode != bxr.abi.MODE_AR && g.giant.level > 5.5 && g.speaks <= 0.0 && g.giant.laugh == 0.0 { w.sound(g.sounds[N_HA], mouth_at(), 0.45 * g.volume(), 1.12 * halves(WALTZ[i] - 7)) }
+    }
     let _ = f
 }
 
@@ -1319,6 +1565,7 @@ priv fn Game.rehearse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: boo
     g.things.rehearse(mut w, ahead, on)
     for i in 0..POPS { g.pops[i].show(mut w, on) }
     g.hint.show(mut w, on)
+    g.voice.show(mut w, on)
     g.hinting = 77
     // A volume of 0 is never played.
     if on { for _ in 0..40u64 { w.sound(bxr.abi.SND_CLICK, ahead, 0.0, 1.0) } }
