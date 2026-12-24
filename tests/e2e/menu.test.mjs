@@ -592,6 +592,40 @@ test('things are changed by hand from the menu, and all put back', { timeout: 60
   assert.deepEqual(errors, []);
 });
 
+test('a world whose things have rules starts again from the menu, and nobody is moved', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  const ask = (request) => page.evaluate((r) => JSON.parse(app.x.command(JSON.stringify(r))), request);
+  const now = () => page.evaluate(({ HEAD, CHANGES }) => {
+    const { counters } = JSON.parse(app.x.command('{"op":"describe"}')), { out } = app.x;
+    return { pushed: counters.pushed, lift: JSON.parse(app.x.command('{"op":"outline","entity":"lift"}')).center[1], stand: [...app.x.input.slice(HEAD, HEAD + 7)], kept: app.x.command('{"op":"changes"}'), revision: out[CHANGES], changes: app.changes };
+  }, { HEAD: abi.IN_HEAD, CHANGES: abi.OUT_CHANGES });
+  // Whoever has stepped aside finds the wrist elsewhere.
+  const open = () => page.evaluate(async () => { app.menu.show(); me.ahead(); await me.frames(40); return me.isOpen(); });
+  const made = await ask([{ op: 'spawn', shape: 'box', name: 'lift', position: [0, 3, -4], size: 0.3 },
+    { op: 'does', entity: 'lift', rules: [{ when: 'start', then: { count: 'pushed' } }, { when: { every: 0.5 }, then: [{ count: 'pushed' }, { go: [0, 1, 0], seconds: 0.2 }] }] }]);
+  assert.equal(made.ok, true, JSON.stringify(made));
+  await page.evaluate(async () => { headset.position.x += 0.4; await me.frames(5); });
+  await page.waitForFunction(() => app.changes > 0 && JSON.parse(app.x.command('{"op":"describe"}')).counters.pushed > 2);
+  assert.equal(await open(), true);
+  await shot(page, 'start-again');
+  const before = await now();
+  assert.ok(Math.abs(before.lift - 4) < 0.001);
+  await page.evaluate((at) => me.ray(at), SPOTS.again);
+  assert.equal(await page.evaluate(() => me.isOpen()), false);
+  const after = await now();
+  assert.ok(after.pushed < before.pushed, `${after.pushed} after ${before.pushed}`);
+  assert.deepEqual([after.kept, after.revision, after.changes], [before.kept, before.revision, before.changes]);
+  assert.ok(after.stand.every((v, i) => Math.abs(v - before.stand[i]) < 0.02), 'they stand where they stood');
+  // "Carry on" next to it only goes on.
+  await page.waitForFunction(() => JSON.parse(app.x.command('{"op":"describe"}')).counters.pushed > 1);
+  assert.equal(await open(), true);
+  const { pushed } = await now();
+  await page.evaluate((at) => me.ray(at), SPOTS.goOn);
+  assert.equal(await page.evaluate(() => me.isOpen()), false);
+  assert.ok((await now()).pushed >= pushed);
+  assert.deepEqual(errors, []);
+});
+
 test('the open menu counts as reading, whatever else is being read', async (t) => {
   const { page } = await visit(t, '/demos/hello/');
   const reading = () => page.evaluate(async () => { await me.frames(3); return [app.reading, app.quality.reading]; });

@@ -335,6 +335,8 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   `World.go_home`.
 - **Things.** "Change things" turns on [changing by hand](CHANGING.md), and the menu goes away once that is
   ready. "Put everything back" takes two presses.
+- **Start again.** Where things have [rules](WORLDS.md#things-that-do-something), this stands next to "Carry on". It
+  begins the rules as on a new visit, and nobody is moved. `OUT_RULES` says that there are some.
 - **Your worlds.** The menu asks for [people's own worlds](WORLDS.md) with `EVENT_NAVIGATE` and an address
   that starts with `#worlds/`, and `host/worlds/menu.js` answers with `bxr_restore` under `@worlds`: how many
   there are, up to six names, and which of them have a picture. The pictures go to the renderer as one

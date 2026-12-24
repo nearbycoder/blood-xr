@@ -85,6 +85,7 @@ export class Menu {
     this.#once = 0;
     x.input[abi.IN_MENU + abi.MENU_STATE] = state | once | (this.#new ? abi.MENU_NEW : 0);
     x.input[abi.IN_MENU + abi.MENU_FPS] = fps;
+    x.input[abi.IN_MENU + abi.MENU_RULES] = world.out[abi.OUT_RULES];
     x.input.set(this.#stood, abi.IN_MENU + abi.MENU_RIG);
     wait.write(x);
     x.frame();

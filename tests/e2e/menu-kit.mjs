@@ -6,7 +6,9 @@ import { open } from './browser.mjs';
 /** Where things are on the pool, in metres from its middle. Mirrors engine/menu/pages.blood. */
 const TOP = 0.235;
 export const SPOTS = {
-  carryOn: [0.1, 0.118], 
+  carryOn: [0.1, 0.118],
+  // Where things have rules, these two share that row.
+  goOn: [-0.1025, 0.118], again: [0.1025, 0.118],
   // These share a row, as halves or thirds of it, and each of these places is on its button either way.
   back: [-0.13665, 0.063], home: [-0.03, 0.063], yours: [0.13665, 0.063],
   room: [-0.1025, -0.021], leave: [0.1025, -0.021],
