@@ -34,9 +34,9 @@ export async function open(path, { headset = false, device = 'metaQuest3', multi
   if (headset) {
     await page.addInitScript({
       content: `${iwer};
-        // The emulator doesn't know ☰, which newer browsers report last.
+        // The emulator doesn't know ☰. A real Quest 3 lists it thirteenth, after five that have no name.
         const { buttons } = IWER.${device}.controllerConfig.layout.left.gamepad;
-        if (buttons.length === 7) buttons.push({ id: 'menu', type: 'binary' });
+        if (buttons.length === 7) for (const id of ['7', '8', '9', '10', '11', 'menu']) buttons.push({ id, type: 'binary' });
         window.headset = new IWER.XRDevice(IWER.${device});
         window.headset.installRuntime({ forceInstall: true });
         window.headset.position.set(0, 1.6, 0);`,

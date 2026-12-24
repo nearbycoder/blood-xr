@@ -27,26 +27,26 @@ export const PLANE_LABELS = {
 // Where each control sits in an `xr-standard` gamepad, from the W3C input profiles registry. Quest
 // Touch Plus and the Galaxy XR controllers have the same layout. -1 is a control that isn't there.
 const TOUCH = { stick: 3, axis: 2, primary: 4, secondary: 5, menu: -1 };
-const TOUCH_MENU = { ...TOUCH, menu: 7 };
 const TOUCHPAD = { stick: 2, axis: 0, primary: -1, secondary: -1, menu: -1 };
 // A hand's extra buttons are gestures, such as Quest's menu pinch on 4 and thumb swipes from 5.
 const HAND = { stick: -1, axis: -1, primary: -1, secondary: -1, menu: -1 };
 // Button 5 is how hard the tip presses.
 const PEN = { stick: -1, axis: -1, primary: 4, secondary: -1, menu: -1 };
-// ☰ is the eighth button of these, on the left. Older browsers don't report it, and list seven.
-const WITH_MENU = new Set(['meta-quest-touch-plus-v2', 'meta-quest-touch-plus', 'oculus-touch-v3', 'samsung-galaxyxr']);
-/** Whether a left controller's button 7 is ☰. Some versions of the Touch Pro list more, in another order. */
-function hasMenu({ handedness, profiles, gamepad }) {
-  if (handedness !== 'left' || !gamepad) return false;
-  if (profiles.includes('meta-quest-touch-pro')) return gamepad.buttons.length === 8;
-  return profiles.some((name) => WITH_MENU.has(name));
+const WITH_MENU = /^(meta-quest-touch|oculus-touch|samsung-galaxyxr)/;
+/**
+ * Which button of a left controller is ☰, or -1. The registry puts it eighth. A real Quest 3 lists
+ * thirteen on the left and twelve on the right, and ☰ is the one more. Older browsers list seven, without it.
+ */
+function menuOf({ handedness, profiles, gamepad }) {
+  if (handedness !== 'left' || !gamepad || !profiles.some((name) => WITH_MENU.test(name))) return -1;
+  return { 8: 7, 13: 12 }[gamepad.buttons.length] ?? -1;
 }
 
 function layoutOf(source, isHand) {
   if (isHand) return HAND;
   if (source.profiles.includes('logitech-mx-ink')) return PEN;
   if (source.gamepad?.axes.length < 4) return TOUCHPAD;
-  return hasMenu(source) ? TOUCH_MENU : TOUCH;
+  return { ...TOUCH, menu: menuOf(source) };
 }
 
 const BLENDS = { opaque: abi.BLEND_OPAQUE, 'alpha-blend': abi.BLEND_ALPHA, additive: abi.BLEND_ADDITIVE };

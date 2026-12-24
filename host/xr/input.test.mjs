@@ -195,13 +195,19 @@ test('velocity is the browser\'s, or exactly zero', () => {
   assert.deepEqual([...input.subarray(at, at + 7)], [1, 2, 3, 0, 4, 5, 6]);
 });
 
-test('☰ is button 7 on the left, on the controllers that are known to have it there', () => {
+test('☰ is the last button on the left, 7 in the registry and 12 on a real Quest 3', () => {
   const down = (...at) => Array.from({ length: Math.max(8, ...at.map((i) => i + 1)) }, (_, i) => Number(at.includes(i)));
   const pressed = (source, hand = LEFT) => { const { input, step } = setup([source]); step(); return input[hand + abi.HAND_BUTTONS]; };
   const quest3 = ['meta-quest-touch-plus-v2', 'meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick'];
   assert.equal(pressed(controller('left', pad(down(7)), quest3)), abi.BTN_MENU);
   assert.equal(pressed(controller('left', pad(down(7, 5)), ['oculus-touch-v3'])), abi.BTN_MENU | abi.BTN_SECONDARY);
   assert.equal(pressed(controller('right', pad(down(7)), quest3), RIGHT), 0);
+  // What a Quest 3 said on 23 December 2026.
+  const real = ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch-v2', 'oculus-touch', 'generic-trigger-squeeze-thumbstick'];
+  assert.equal(pressed(controller('left', pad(down(12)), real)), abi.BTN_MENU);
+  assert.equal(pressed(controller('left', pad([...down(7), 0, 0, 0, 0, 0]), real)), 0, 'and 7 is something else there');
+  assert.equal(pressed(controller('right', pad([...down(7), 0, 0, 0, 0]), real), RIGHT), 0);
+  assert.equal(pressed(controller('left', pad(down(12)), ['oculus-touch-v2', 'oculus-touch'])), abi.BTN_MENU);
   assert.equal(pressed(controller('left', pad(down(7)), ['generic-trigger-squeeze-thumbstick'])), 0);
   assert.equal(pressed(controller('left', pad(down(7)), ['meta-quest-touch-pro', 'oculus-touch-v3'])), abi.BTN_MENU);
   assert.equal(pressed(controller('left', pad([...down(7), 0, 0, 0, 0]), ['meta-quest-touch-pro', 'oculus-touch-v3'])), 0, 'one that lists twelve');

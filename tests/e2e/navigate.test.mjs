@@ -252,6 +252,6 @@ test('the same on the live server, where every world is built as it is asked for
   await page.evaluate(() => app.x.command('{"op":"tool","name":"round","args":{"action":"start"}}'));
   await page.waitForTimeout(1000);
   await travel(page);
-  assert.ok(lines.includes('left controller: button 7 was pressed. It opens the menu.'), lines.join('\n'));
+  assert.ok(lines.includes('left controller: button 12 was pressed. It opens the menu.'), lines.join('\n'));
   assert.deepEqual(errors, []);
 });
