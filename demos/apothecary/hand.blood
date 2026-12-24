@@ -1,0 +1,341 @@
+/// The alchemist's hands, in oxblood gloves. One smooth skin is wrapped around a skeleton once, at the
+/// start, and then follows it: the wearer's own joints, or a skeleton worked out from a controller. It is
+/// the way the basin's hands are made, with what this world does to hands on top.
+namespace apothecary
+
+/// Joints of a hand, numbered as WebXR does. See `bxr.input`.
+const HAND_JOINTS: u64 = 25
+/// A grid point of the block a hand is carved from, in metres.
+const GRAIN: f32 = 0.0042
+const GX: u64 = 60
+const GY: u64 = 30
+const GZ: u64 = 72
+/// The most vertices and indices a hand comes out with.
+const SKIN_VERTS: u64 = 4400
+/// Sticks a hand is made of: fingers, then the palm.
+const STICKS: u64 = 19
+
+/// Every joint's place and turn. -Z runs towards the fingertip and +Y out of the back of the hand.
+@derive(Copy)
+pub struct Bones { pub at: [bxr.input.Pose; 25] }
+
+pub fn Bones.pos(b: Bones, joint: u64) -> math.Vec3 { b.at[joint].pos }
+
+/// The middle of the palm, on its skin.
+pub fn Bones.palm(b: Bones) -> math.Vec3 {
+    let mid = b.at[10].pos.lerp(b.at[11].pos, 0.62)
+    mid.add(b.at[10].rot.mul_vec3(v3(0.0, -0.016, 0.0)))
+}
+
+/// How a made-up hand is held, each from 0 for open to 1 for closed.
+@derive(Copy)
+pub struct Hold {
+    pub index: f32 = 0.12
+    pub rest: f32 = 0.16
+    pub thumb: f32 = 0.15
+    /// Fingers apart, in radians from one to the next.
+    pub spread: f32 = 0.05
+}
+
+/// A skeleton for `side` (-1 left, 1 right) whose palm is at `palm`, fingers along its -Z.
+pub fn made_up(palm: bxr.input.Pose, side: f32, h: Hold) -> Bones {
+    let b = Bones { at: [bxr.input.Pose.IDENTITY; 25] }
+    b.at[0] = palm.compose(bxr.input.Pose { pos: v3(0.0, 0.002, 0.066), rot: math.Quat.IDENTITY })
+    // Thumb, from its root by the wrist.
+    let t = std.f32.clamp(h.thumb, 0.0, 1.0)
+    let out = math.Quat.from_rotation_y(side * (0.95 - 0.35 * t)).mul(math.Quat.from_rotation_x(-0.30 - 0.35 * t))
+    chain(mut b, palm, 1, v3(-side * 0.022, -0.006, 0.044), out.mul(math.Quat.from_rotation_z(side * 0.9))
+        [0.046, 0.034, 0.026, 0.0], [0.1 + 0.3 * t, 0.12 + 0.75 * t, 0.0])
+    let across = [-0.0235f32, -0.0020, 0.0185, 0.0375]
+    let long = [0.060f32, 0.060, 0.055, 0.049]
+    let one = [0.042f32, 0.047, 0.043, 0.034]
+    let two = [0.025f32, 0.029, 0.027, 0.020]
+    let tip = [0.021f32, 0.022, 0.022, 0.019]
+    for i in 0..4u64 {
+        let c = std.f32.clamp(if i == 0 { h.index } else { h.rest + (i.to_f32() - 2.0) * 0.04 }, 0.0, 1.0)
+        // The palm's bones fan out from the wrist.
+        let fan = -side * across[i] * 4.2
+        let turn = math.Quat.from_rotation_y(fan * 0.55)
+        let root = v3(side * across[i] * 0.55, 0.002 - (i.to_f32() - 1.2).abs() * 0.0018, 0.036)
+        chain(mut b, palm, 5 + i * 5, root, turn, [long[i], one[i], two[i], tip[i]], [c * 1.45, c * 1.75, c * 1.05])
+        // Spread at the knuckle, about the palm's own up.
+        let k = 6 + i * 5
+        let up = palm.rot.mul_vec3(math.Vec3.Y)
+        let swing = math.Quat.from_axis_angle(up, -side * (i.to_f32() - 1.3) * h.spread * (1.0 - c))
+        let pivot = b.at[k].pos
+        for j in k..k + 4 {
+            b.at[j].pos = pivot.add(swing.mul_vec3(b.at[j].pos.sub(pivot)))
+            b.at[j].rot = swing.mul(b.at[j].rot)
+        }
+    }
+    b
+}
+
+/// Lays joints end to end from `root`, bending down by `bends` at each after the first.
+priv fn chain(mut b: Bones, palm: bxr.input.Pose, first: u64, root: math.Vec3, turn: math.Quat, long: [f32; 4], bends: [f32; 3]) {
+    let at = palm.point(root)
+    let rot = palm.rot.mul(turn)
+    let last: u64 = if first == 1 { 3 } else { 4 }
+    for j in 0..last + 1 {
+        b.at[first + j] = bxr.input.Pose { pos: at, rot }
+        if j == last { break }
+        at = at.add(rot.mul_vec3(v3(0.0, 0.0, -long[j])))
+        if j + 1 < last { rot = rot.mul(math.Quat.from_rotation_x(-bends[j])) }
+    }
+}
+
+/// The hand as it really is.
+pub fn tracked(f: bxr.input.Frame, hand: u64) -> Bones {
+    let b = Bones { at: [bxr.input.Pose.IDENTITY; 25] }
+    for j in 0..HAND_JOINTS { b.at[j] = f.joint(hand, j) }
+    b
+}
+
+/// A piece of the hand between two joints.
+@derive(Copy)
+struct Limb { from: u64, to: u64, a: f32, b: f32 }
+
+/// Fingers first, three limbs each and two for the thumb, then the palm.
+fn limb_of(i: u64) -> Limb {
+    if i == 0 { return Limb { from: 2, to: 3, a: 0.0118, b: 0.0102 } }
+    if i == 1 { return Limb { from: 3, to: 4, a: 0.0100, b: 0.0082 } }
+    if i < 14 {
+        let k = (i - 2) / 3
+        let j = (i - 2) % 3
+        let thick = [1.0f32, 1.03, 0.97, 0.84]
+        let radii = [0.0098f32, 0.0086, 0.0079, 0.0066]
+        return Limb { from: 6 + k * 5 + j, to: 7 + k * 5 + j, a: radii[j] * thick[k], b: radii[j + 1] * thick[k] }
+    }
+    if i == 14 { return Limb { from: 1, to: 2, a: 0.0170, b: 0.0125 } }
+    let k = i - 15
+    let ends = [0.0126f32, 0.0128, 0.0122, 0.0110]
+    Limb { from: 5 + k * 5, to: 6 + k * 5, a: 0.0150, b: ends[k] }
+}
+
+/// Which finger a limb belongs to, 0 to 4, or 5 for the palm.
+priv fn finger_of(i: u64) -> u64 { if i < 2 { 0 } else if i < 14 { 1 + (i - 2) / 3 } else { 5 } }
+
+/// Distance to a stick that is thicker at one end.
+priv fn to_limb(p: math.Vec3, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32) -> f32 {
+    let ab = b.sub(a)
+    let t = std.f32.clamp(p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 0.000001), 0.0, 1.0)
+    p.distance(a.add(ab.scale(t))) - (ra + (rb - ra) * t)
+}
+
+/// The smaller of two distances, with the corner between them filled in over `k`.
+priv fn blend(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - (a - b).abs(), 0.0) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+priv fn carved(b: Bones, p: math.Vec3) -> f32 {
+    let parts: [f32; 6] = [1.0; 6]
+    for i in 0..STICKS {
+        let l = limb_of(i)
+        let d = to_limb(p, b.pos(l.from), b.pos(l.to), l.a, l.b)
+        let k = finger_of(i)
+        parts[k] = blend(parts[k], d, if k == 5 { 0.018 } else { 0.004 })
+    }
+    // The heel of the hand, and a wrist to end on.
+    let w = b.at[0]
+    let heel = to_limb(p, w.pos, w.point(v3(0.0, 0.0, 0.049)), 0.0215, 0.0205)
+    let flat = b.at[0].rot.conjugate().mul_vec3(p.sub(w.pos))
+    heel = std.f32.max(heel, flat.y.abs() - 0.0175)
+    let palm = blend(parts[5], heel, 0.022)
+    let d: f32 = 1.0
+    for k in 0..5u64 { d = std.f32.min(d, blend(parts[k], palm, 0.011)) }
+    d
+}
+
+/// How a vertex hangs on up to two joints.
+@derive(Copy)
+priv struct Tie { j: u32, k: u32, w: f32, pj: math.Vec3, nj: math.Vec3, pk: math.Vec3, nk: math.Vec3 }
+
+pub struct Hand {
+    ties: Vec<Tie>
+    indices: Vec<u32>
+    pub mesh: bxr.MeshId
+    pub skin: bxr.Entity
+    pub cuff: bxr.Entity
+    pub bones: Bones
+    /// The size of this hand's palm over the one that was carved.
+    size: f32 = 1.0
+    /// Bones, for when they show.
+    bones_seen: bxr.Batch
+    pub shown: bool = false
+}
+
+/// How long the palm is, wrist to middle knuckle, in a made-up hand.
+const PALM_LONG: f32 = 0.0902
+
+pub fn Hand.new(mut w: bxr.World, side: f32, glove: bxr.MaterialId, cuff: bxr.MeshId, brass: bxr.MaterialId, l: Look) -> Hand {
+    let rest = made_up(bxr.input.Pose.IDENTITY, side, Hold { index: 0.06, rest: 0.06, thumb: 0.10, spread: 0.13 })
+    let lo = v3(-0.5 * GX.to_f32() * GRAIN, -0.068, -0.158)
+    let field: Vec<f32> = Vec.with_capacity(GX * GY * GZ)
+    for z in 0..GZ { for y in 0..GY { for x in 0..GX {
+        field.push(carved(rest, lo.add(v3(x.to_f32(), y.to_f32(), z.to_f32()).scale(GRAIN))))
+    } } }
+    // Surface nets: a vertex in every cell the skin passes through, a quad across every edge.
+    let at: Vec<u32> = Vec.with_capacity(GX * GY * GZ)
+    for _ in 0..GX * GY * GZ { at.push(0) }
+    let ties: Vec<Tie> = []
+    let indices: Vec<u32> = []
+    let steps = [1u64, GX, GX * GY]
+    for z in 0..GZ - 1 { for y in 0..GY - 1 { for x in 0..GX - 1 {
+        let c = (z * GY + y) * GX + x
+        let sum = math.Vec3.ZERO
+        let n: f32 = 0.0
+        for e in 0..12u64 {
+            let axis = e / 4
+            let u = (axis + 1) % 3
+            let v = (axis + 2) % 3
+            let corner = [0u64, 0, 0]
+            corner[u] = e & 1
+            corner[v] = (e >> 1) & 1
+            let i = c + corner[0] + corner[1] * GX + corner[2] * GX * GY
+            let a = field[i]
+            let b = field[i + steps[axis]]
+            if (a < 0.0) == (b < 0.0) { continue }
+            let p = [corner[0].to_f32(), corner[1].to_f32(), corner[2].to_f32()]
+            p[axis] = a / (a - b)
+            sum = sum.add(v3(p[0], p[1], p[2]))
+            n += 1.0
+        }
+        if n == 0.0 { continue }
+        let p = lo.add(v3(x.to_f32(), y.to_f32(), z.to_f32()).add(sum.scale(1.0 / n)).scale(GRAIN))
+        // One step onto the true surface takes the grid's steps out.
+        let normal = tip_of(rest, p)
+        let q = p.sub(normal.scale(carved(rest, p)))
+        at[c] = ties.len().to_u32() + 1
+        ties.push(tie(rest, q, tip_of(rest, q)))
+    } } }
+    for z in 1..GZ - 1 { for y in 1..GY - 1 { for x in 1..GX - 1 {
+        let c = (z * GY + y) * GX + x
+        for axis in 0..3u64 {
+            let inside = field[c] < 0.0
+            if inside == (field[c + steps[axis]] < 0.0) { continue }
+            let u = steps[(axis + 1) % 3]
+            let v = steps[(axis + 2) % 3]
+            let q = [at[c - u - v], at[c - v], at[c], at[c - u]]
+            if q[0] == 0 || q[1] == 0 || q[2] == 0 || q[3] == 0 { continue }
+            let order = if inside { [0u64, 1, 2, 0, 2, 3] } else { [0u64, 2, 1, 0, 3, 2] }
+            for k in order { indices.push(q[k] - 1) }
+        }
+    } } }
+    assert ties.len() <= SKIN_VERTS
+    let mesh = w.stream_mesh(ties.len(), indices.len(), 40.0)
+    let skin = w.spawn(mesh, glove, math.Vec3.ZERO)
+    w.set_pickable(skin, false)
+    w.set_shown(skin, false)
+    let ring = w.spawn(cuff, brass, math.Vec3.ZERO)
+    w.set_pickable(ring, false)
+    w.set_shown(ring, false)
+    let bones_seen = w.spawn_batch(w.mesh(knuckled()), l.bone, STICKS)
+    w.show_first(bones_seen, 0)
+    Hand { ties, indices, mesh, skin, cuff: ring, bones: rest, bones_seen }
+}
+
+/// Which way the surface faces.
+priv fn tip_of(b: Bones, p: math.Vec3) -> math.Vec3 {
+    let e: f32 = 0.0012
+    v3(
+        carved(b, p.add(v3(e, 0.0, 0.0))) - carved(b, p.sub(v3(e, 0.0, 0.0)))
+        carved(b, p.add(v3(0.0, e, 0.0))) - carved(b, p.sub(v3(0.0, e, 0.0)))
+        carved(b, p.add(v3(0.0, 0.0, e))) - carved(b, p.sub(v3(0.0, 0.0, e))),
+    ).normalize_or_zero()
+}
+
+/// Hangs a vertex on the two joints whose limbs are nearest.
+priv fn tie(b: Bones, p: math.Vec3, n: math.Vec3) -> Tie {
+    let near: f32 = 1.0
+    let next: f32 = 1.0
+    let j: u64 = 0
+    let k: u64 = 0
+    for i in 0..STICKS + 1 {
+        // The wrist's own piece, then every limb.
+        let l = if i == STICKS { Limb { from: 0, to: 0, a: 0.021, b: 0.021 } } else { limb_of(i) }
+        let d = to_limb(p, b.pos(l.from), b.pos(l.to), l.a, l.b)
+        if d < near {
+            next = near
+            k = j
+            near = d
+            j = l.from
+        } else if d < next {
+            next = d
+            k = l.from
+        }
+    }
+    // Within a few millimetres of both, a vertex belongs half to each.
+    let w = 0.5 + 0.5 * std.f32.clamp((next - near) / 0.0065, 0.0, 1.0)
+    let a = b.at[j]
+    let c = b.at[k]
+    Tie {
+        j: j.to_u32(), k: k.to_u32(), w
+        pj: a.rot.conjugate().mul_vec3(p.sub(a.pos)), nj: a.rot.conjugate().mul_vec3(n)
+        pk: c.rot.conjugate().mul_vec3(p.sub(c.pos)), nk: c.rot.conjugate().mul_vec3(n)
+    }
+}
+
+/// Puts the hand's skin on its bones, or shows the bones by themselves.
+pub fn Hand.draw(mut h: Hand, mut w: bxr.World, bare: bool) {
+    w.set_shown(h.skin, h.shown && !bare)
+    w.set_shown(h.cuff, h.shown)
+    w.show_first(h.bones_seen, if h.shown && bare { STICKS } else { 0 })
+    if !h.shown { return }
+    h.size = h.bones.pos(0).distance(h.bones.pos(11)) / PALM_LONG
+    let wrist = h.bones.at[0]
+    w.set_pos(h.cuff, wrist.point(v3(0.0, 0.0, 0.036 * h.size)))
+    w.set_rot(h.cuff, wrist.rot)
+    w.set_scale(h.cuff, math.Vec3.splat(h.size))
+    if bare {
+        for i in 0..STICKS {
+            let l = limb_of(i)
+            let a = h.bones.pos(l.from)
+            let b = h.bones.pos(l.to)
+            let axis = b.sub(a)
+            let r = (l.a + l.b) * 0.30 * h.size
+            place(mut w, h.bones_seen, i, a.lerp(b, 0.5), math.Quat.from_rotation_arc(math.Vec3.Y, axis.normalize_or_zero()), v3(r, axis.length() * 0.96, r))
+        }
+        return
+    }
+    let turns: [math.Mat3; 25] = [math.Mat3.IDENTITY; 25]
+    for j in 0..HAND_JOINTS { turns[j] = math.Mat3.from_quat(h.bones.at[j].rot) }
+    let mesh = h.mesh
+    w.write_stream(mesh) { mut verts, mut indices =>
+        drape(h.ties, h.bones, turns, h.size, mut verts)
+        for i in 0..h.indices.len() { indices[i] = h.indices[i] }
+        (h.ties.len(), h.indices.len())
+    }
+}
+
+/// A bone, one metre long and one thick at its ends.
+priv fn knuckled() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([
+        v2(0.0, -0.5), v2(0.7, -0.49), v2(1.0, -0.43), v2(0.95, -0.36), v2(0.60, -0.26), v2(0.50, 0.0), v2(0.55, 0.24), v2(0.88, 0.37), v2(0.92, 0.43), v2(0.65, 0.49), v2(0.0, 0.5)
+    ], 10, 1.4)
+    opened(move m, 0.0, 1.0, 1.0)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn drape(ties: [Tie], b: Bones, turns: [math.Mat3; 25], size: f32, mut verts: [f32]) {
+    for i in 0..ties.len {
+        let t = ties[i]
+        let j = t.j.to_u64()
+        let k = t.k.to_u64()
+        let v = 1.0 - t.w
+        let p = b.at[j].pos.add(turns[j].mul_vec3(t.pj.scale(size))).scale(t.w)
+            .add(b.at[k].pos.add(turns[k].mul_vec3(t.pk.scale(size))).scale(v))
+        let n = turns[j].mul_vec3(t.nj).scale(t.w).add(turns[k].mul_vec3(t.nk).scale(v))
+        let o = i * bxr.abi.VERTEX_STRIDE
+        verts[o] = p.x
+        verts[o + 1] = p.y
+        verts[o + 2] = p.z
+        verts[o + 3] = n.x
+        verts[o + 4] = n.y
+        verts[o + 5] = n.z
+        verts[o + 6] = 1.0
+        verts[o + 7] = 2.0
+    }
+}
+

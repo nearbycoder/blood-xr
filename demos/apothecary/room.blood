@@ -1,0 +1,598 @@
+/// The room at the top of a crooked tower: lumpy plaster, leaning beams, one big leaded window with the
+/// afternoon in it, and too many plants. Everything that never moves is a few large meshes.
+namespace apothecary
+
+/// Where the light goes: from the window over the bench, down into the room and a little to the right.
+pub const SUN: math.Vec3 = math.Vec3 { x: 0.42, y: -0.62, z: 0.66 }
+
+pub fn afternoon() -> bxr.Env {
+    bxr.Env {
+        sun_dir: SUN, sun_color: v3(3.7, 2.55, 1.35), exposure: 1.0
+        sky_top: v3(0.40, 0.44, 0.46), sky_horizon: v3(0.92, 0.66, 0.36), sky_ground: v3(0.26, 0.17, 0.09)
+    }
+}
+
+/// The window: half its width, where it begins, where its arch begins, and which way it is from the middle.
+const WIN_HALF: f32 = 0.98
+const WIN_SILL: f32 = 1.12
+const WIN_SPRING: f32 = 2.05
+
+priv fn arch(x: f32) -> f32 { WIN_SPRING + std.f32.sqrt(std.f32.max(1.0 - x * x / (WIN_HALF * WIN_HALF), 0.0)) * 0.62 }
+
+/// A place on the wall: `a` is metres along it to the right of the window's middle. The tower leans, and
+/// no two masons agreed.
+priv fn wall_at(a: f32, y: f32, out: f32 = 0.0) -> math.Vec3 {
+    let angle = a / ROOM
+    let lump = bxr.geo.fbm2(7, a * 0.9, y * 0.9, 3) * 0.07
+    let r = ROOM + lump + out - y * 0.03
+    v3(MIDDLE.x + std.f32.sin(angle) * r + lean(y).x, y, MIDDLE.z - std.f32.cos(angle) * r + lean(y).z)
+}
+
+priv fn lean(y: f32) -> math.Vec3 {
+    let k = std.f32.max(y - 1.0, 0.0)
+    v3(k * 0.055 + std.f32.sin(y * 1.7) * 0.02, 0.0, k * 0.03)
+}
+
+/// How much of the afternoon gets to a place in the room.
+pub fn lightness(p: math.Vec3) -> f32 {
+    let window = v3(0.0, 1.9, MIDDLE.z - ROOM + 0.3)
+    let d = p.distance(window)
+    let near = 1.0 / (1.0 + d * d * 0.10)
+    // Corners, and the dark up under the roof.
+    let foot = std.f32.clamp(p.y / 0.5, 0.0, 1.0) * 0.35 + 0.65
+    let roof = 1.0 - std.f32.clamp((p.y - 2.5) / 2.4, 0.0, 1.0) * 0.72
+    std.f32.clamp((0.30 + 0.95 * near) * foot * roof, 0.06, 1.0)
+}
+
+priv fn facing_in(p: math.Vec3) -> math.Vec3 { v3(MIDDLE.x - p.x, 0.0, MIDDLE.z - p.z).normalize_or_zero() }
+
+/// A patch of wall between two edges, `n` across and `m` up. `low` and `high` give its height at a place.
+priv fn patch(mut m: bxr.geo.Mesh, from: f32, to: f32, n: u64, rows: u64, low: |f32| -> f32, high: |f32| -> f32) {
+    let first = m.vertex_count().to_u32()
+    for j in 0..rows + 1 { for i in 0..n + 1 {
+        let a = from + (to - from) * i.to_f32() / n.to_f32()
+        let lo = low(a)
+        let y = lo + (high(a) - lo) * j.to_f32() / rows.to_f32()
+        let p = wall_at(a, y)
+        let _ = m.vertex(p, facing_in(p), 1.0, 0.0)
+    } }
+    let wide = n.to_u32() + 1
+    for j in 0..rows.to_u32() { for i in 0..n.to_u32() {
+        let a = first + j * wide + i
+        m.triangle(a, a + 1, a + wide + 1)
+        m.triangle(a, a + wide + 1, a + wide)
+    } }
+}
+
+pub struct Room {
+    pub parts: Vec<bxr.Entity>
+    /// Light in the air and on the floor, dimmed when the afternoon is.
+    pub rays: bxr.Batch
+    pub patches: bxr.Batch
+    pub panes: bxr.Batch
+    pub leaves: bxr.Batch
+    pub motes: bxr.Batch
+    pub sun: bxr.Entity
+    priv mote_at: Vec<math.Vec3>
+}
+
+const RAYS: u64 = 5
+const PATCHES: u64 = 9
+const PANES: u64 = 120
+const LEAVES: u64 = 320
+const MOTES: u64 = 46
+
+pub fn build_room(mut w: bxr.World, l: Look) -> Room {
+    let parts: Vec<bxr.Entity> = []
+    parts.push(walls(mut w, l))
+    parts.push(floor(mut w, l))
+    parts.push(timber(mut w, l))
+    parts.push(stones(mut w, l))
+    parts.push(lead(mut w, l))
+    outside(mut w, l, mut parts)
+    furniture(mut w, l, mut parts)
+
+    // The sun's shafts and the patches they make.
+    let shaft = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_BEAM, color: v3(0.075, 0.046, 0.019), params: math.Vec4.new(0.06, 0.55, 0.8, 0.5)
+        flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, layer: 6
+    })
+    let rays = w.spawn_batch(l.quad, shaft, RAYS)
+    let down = SUN.normalize_or_zero()
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, down)
+    for i in 0..RAYS {
+        let k = i.to_f32() - 2.0
+        let from = v3(k * 0.42 - 0.12, 2.15 - k.abs() * 0.12, -2.05)
+        place(mut w, rays, i, from, turn, v3(0.30, 3.5, 0.52))
+    }
+    let patches = w.spawn_batch(l.sheet, l.sun, PATCHES)
+    for i in 0..PATCHES {
+        let from = v3(((i % 3).to_f32() - 1.0) * 0.60, 1.38 + (i / 3).to_f32() * 0.46, -2.1)
+        let hit = from.add(down.scale(from.y / -down.y))
+        let across = 1.0 + (i / 3).to_f32() * 0.06
+        place(mut w, patches, i, v3(hit.x, 0.012 + i.to_f32() * 0.0004, hit.z), math.Quat.from_rotation_y(0.05), v3(0.54 * across, 1.0, 0.52))
+    }
+    let speck = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: ADD, emissive: v3(1.6, 1.0, 0.45), params: math.Vec4.new(0.0, 1.0, 1.5, 0.0), layer: 6 })
+    let motes = w.spawn_batch(l.bead, speck, MOTES)
+    let mote_at: Vec<math.Vec3> = []
+    for i in 0..MOTES {
+        let p = v3((vary(i) - 0.5) * 3.4, 0.4 + vary(i + 99) * 2.0, -1.7 + vary(i + 199) * 2.6)
+        mote_at.push(p)
+        place(mut w, motes, i, p, math.Quat.IDENTITY, math.Vec3.splat(0.0016 + vary(i + 300) * 0.0018))
+    }
+    let leaves = w.spawn_batch(l.leaf_mesh, l.leaf, LEAVES)
+    ivy(mut w, leaves)
+    let sun = w.spawn(l.bead, l.soft, v3(-3.4, 9.2, -13.0))
+    w.set_scale(sun, math.Vec3.splat(3.2))
+    w.set_color(sun, bxr.rgba(1.0, 0.8, 0.45, 1.0))
+    w.set_param(sun, 2.0)
+    Room { parts, rays, patches, panes: glass_panes(mut w, l), leaves, motes, sun, mote_at }
+}
+
+/// Sets one of a batch.
+pub fn place(mut w: bxr.World, b: bxr.Batch, i: u64, pos: math.Vec3, rot: math.Quat, scale: math.Vec3) {
+    let p = w.positions(b)
+    p[i] = pos
+    let r = w.rotations(b)
+    r[i] = rot
+    let s = w.scales(b)
+    s[i] = scale
+}
+
+pub fn dye(mut w: bxr.World, b: bxr.Batch, i: u64, color: u32) { let c = w.colors(b); c[i] = color }
+
+pub fn Room.show(r: Room, mut w: bxr.World, on: bool) {
+    for e in r.parts { w.set_shown(e, on) }
+    w.show_first(r.rays, if on { RAYS } else { 0 })
+    w.show_first(r.patches, if on { PATCHES } else { 0 })
+    w.show_first(r.panes, if on { PANES } else { 0 })
+    w.show_first(r.leaves, if on { LEAVES } else { 0 })
+    w.set_shown(r.sun, on)
+}
+
+/// Dust in the light drifts. `day` is 1 in the afternoon and 0 at night.
+pub fn Room.step(mut r: Room, mut w: bxr.World, time: f32, day: f32) {
+    let p = w.positions(r.motes)
+    for i in 0..MOTES {
+        let k = i.to_f32()
+        let from = r.mote_at[i]
+        p[i] = v3(
+            from.x + std.f32.sin(time * 0.11 + k) * 0.22, from.y + std.f32.sin(time * 0.07 + k * 1.7) * 0.25
+            from.z + std.f32.cos(time * 0.09 + k * 2.3) * 0.22,
+        )
+    }
+    let c = w.colors(r.motes)
+    for i in 0..MOTES {
+        let on = 0.35 + 0.65 * std.f32.sin(time * (0.4 + vary(i) * 0.5) + i.to_f32() * 3.0).abs()
+        c[i] = glow_tint(math.Vec3.splat(on * day))
+    }
+    let c = w.colors(r.rays)
+    for i in 0..RAYS { c[i] = glow_tint(math.Vec3.splat(day * (0.75 + 0.25 * std.f32.sin(time * 0.2 + i.to_f32() * 2.0)))) }
+    let c = w.colors(r.patches)
+    for i in 0..PATCHES { c[i] = glow_tint(math.Vec3.splat(day)) }
+}
+
+priv fn walls(mut w: bxr.World, l: Look) -> bxr.Entity {
+    let m = bxr.geo.Mesh.new()
+    let half = std.f32.PI * ROOM
+    patch(mut m, WIN_HALF, half * 2.0 - WIN_HALF, 74, 16, { _a => 0.0 }, { _a => WALL_HIGH })
+    patch(mut m, -WIN_HALF, WIN_HALF, 16, 6, { _a => 0.0 }, { _a => WIN_SILL })
+    patch(mut m, -WIN_HALF, WIN_HALF, 16, 4, { a => arch(a) }, { _a => WALL_HIGH })
+    m.recompute_normals(3.0)
+    let p = Pile { mesh: m }
+    p.light { q => lightness(q) }
+    // The splay of the window, deep as the wall is thick.
+    let deep = bxr.geo.Mesh.new()
+    let rim: Vec<math.Vec2> = []
+    rim.push(v2(-WIN_HALF, WIN_SILL))
+    for i in 0..17u64 { let x = -WIN_HALF + i.to_f32() * WIN_HALF / 8.0; rim.push(v2(x, arch(x))) }
+    rim.push(v2(WIN_HALF, WIN_SILL))
+    rim.push(v2(-WIN_HALF, WIN_SILL))
+    for i in 0..rim.len() - 1 {
+        let a = rim[i]
+        let b = rim[i + 1]
+        let centre = v3(0.0, 1.7, wall_at(0.0, 1.7).z)
+        let q = [wall_at(a.x, a.y), wall_at(b.x, b.y), wall_at(b.x * 0.94, b.y, 0.34), wall_at(a.x * 0.94, a.y, 0.34)]
+        let n = q[1].sub(q[0]).cross(q[3].sub(q[0])).normalize_or_zero()
+        let flip = n.dot(centre.sub(q[0])) < 0.0
+        let nn = if flip { n.neg() } else { n }
+        let ids = [0u32, 0, 0, 0]
+        for k in 0..4u64 { ids[k] = deep.vertex(q[k], nn, if k < 2 { 0.9 } else { 1.0 }, 0.0) }
+        if flip { deep.triangle(ids[0], ids[2], ids[1]); deep.triangle(ids[0], ids[3], ids[2]) } else { deep.triangle(ids[0], ids[1], ids[2]); deep.triangle(ids[0], ids[2], ids[3]) }
+    }
+    p.mesh.append(deep)
+    p.done(mut w, l.plaster)
+}
+
+priv fn floor(mut w: bxr.World, l: Look) -> bxr.Entity {
+    let m = bxr.geo.Mesh.new()
+    let n: u32 = 40
+    let _ = m.vertex(MIDDLE, math.Vec3.Y, 1.0, 0.0)
+    for j in 1..7u32 { for i in 0..n {
+        let a = i.to_f32() * std.f32.TAU / n.to_f32()
+        let r = (ROOM + 0.1) * j.to_f32() / 6.0
+        let _ = m.vertex(MIDDLE.add(v3(std.f32.sin(a) * r, 0.0, -std.f32.cos(a) * r)), math.Vec3.Y, 1.0, 0.0)
+    } }
+    for i in 0..n {
+        m.triangle(0, 1 + (i + 1) % n, 1 + i)
+        for j in 0..5u32 {
+            let a = 1 + j * n + i
+            let b = 1 + j * n + (i + 1) % n
+            m.triangle(a, b, b + n)
+            m.triangle(a, b + n, a + n)
+        }
+    }
+    let p = Pile { mesh: m }
+    p.light { q =>
+        let under = std.f32.clamp(1.0 - std.f32.max(q.x.abs() - HALF_LONG, 0.0) * 4.0, 0.0, 1.0) * std.f32.clamp(1.0 - std.f32.max((q.z - BENCH.z).abs() - HALF_DEEP, 0.0) * 4.0, 0.0, 1.0)
+        let edge = std.f32.clamp((ROOM - v2(q.x - MIDDLE.x, q.z - MIDDLE.z).length()) * 2.0 + 0.35, 0.3, 1.0)
+        lightness(v3(q.x, 0.6, q.z)) * edge * (1.0 - 0.75 * under)
+    }
+    p.done(mut w, l.flags)
+}
+
+/// Beams that nobody measured, rafters up to the point of the roof, and the boards over them.
+priv fn timber(mut w: bxr.World, l: Look) -> bxr.Entity {
+    let p = Pile {}
+    // Ties across, each a little wrong.
+    let ties = [v3(-0.9, 2.72, 0.10), v3(0.85, 2.86, -0.16), v3(0.05, 3.02, 0.22)]
+    for i in 0..3u64 {
+        let t = ties[i]
+        let long = std.f32.sqrt(ROOM * ROOM - t.x * t.x) * 2.0
+        let rot = math.Quat.from_rotation_y(t.z).mul(math.Quat.from_rotation_x((vary(i) - 0.5) * 0.12)).mul(math.Quat.from_rotation_z((vary(i + 5) - 0.5) * 0.3))
+        p.add(bent(v3(0.17, 0.20, long), i), at(v3(t.x, t.y, MIDDLE.z), rot), 2.0, 0.55, 1.0)
+    }
+    p.add(bent(v3(ROOM * 1.92, 0.19, 0.18), 9), at(v3(0.05, 2.62, -0.95), math.Quat.from_rotation_y(0.06).mul(math.Quat.from_rotation_z(-0.045))), 1.0, 0.6, 1.0)
+    // Posts in the wall.
+    for i in 0..9u64 {
+        let a = WIN_HALF + 0.22 + i.to_f32() * (std.f32.TAU * ROOM - 2.0 * WIN_HALF - 0.44) / 8.0
+        let foot = wall_at(a, 0.0, -0.01)
+        let head = wall_at(a + (vary(i + 40) - 0.5) * 0.24, WALL_HIGH, -0.03)
+        let axis = head.sub(foot)
+        let rot = math.Quat.from_rotation_arc(math.Vec3.Y, axis.normalize_or_zero()).mul(math.Quat.from_rotation_y(-a / ROOM))
+        p.add(bent(v3(0.15, axis.length(), 0.12), i + 20), at(foot.lerp(head, 0.5), rot), 0.0, 0.8, 0.8)
+    }
+    // The ring on top of the wall, and rafters to a point that isn't over the middle.
+    let peak = v3(0.38, 5.0, 0.60)
+    for i in 0..12u64 {
+        let a = (i.to_f32() + 0.5) * std.f32.TAU * ROOM / 12.0
+        let foot = wall_at(a, WALL_HIGH - 0.03, 0.05)
+        let axis = peak.sub(foot)
+        let rot = math.Quat.from_rotation_arc(math.Vec3.Y, axis.normalize_or_zero()).mul(math.Quat.from_rotation_y(-a / ROOM))
+        p.add(bent(v3(0.10, axis.length(), 0.12), i + 60), at(foot.lerp(peak, 0.5), rot), 0.0, 1.0, 1.0)
+        let next = wall_at(a + std.f32.TAU * ROOM / 12.0, WALL_HIGH - 0.03, 0.05)
+        let run = next.sub(foot)
+        p.block(foot.lerp(next, 0.5), v3(0.16, 0.14, run.length() + 0.05), 2.0, 0.9, math.Quat.from_rotation_arc(math.Vec3.Z, run.normalize_or_zero()))
+        // Boards.
+        let q = [foot.add(v3(0.0, 0.1, 0.0)), next.add(v3(0.0, 0.1, 0.0)), peak.add(v3(0.0, 0.14, 0.0))]
+        for j in 0..6u64 {
+            let lo = j.to_f32() / 6.0
+            let hi = lo + 0.18
+            let a0 = q[0].lerp(q[2], lo)
+            let b0 = q[1].lerp(q[2], lo)
+            let b1 = q[1].lerp(q[2], hi)
+            let a1 = q[0].lerp(q[2], hi)
+            let n = b0.sub(a0).cross(a1.sub(a0)).normalize_or_zero()
+            let inward = if n.dot(MIDDLE.add(v3(0.0, 1.0, 0.0)).sub(a0)) > 0.0 { n } else { n.neg() }
+            let lift = inward.scale(-0.03 * vary(i * 7 + j))
+            let ids = [0u32, 0, 0, 0]
+            let pts = [a0, b0, b1, a1]
+            for k in 0..4u64 { ids[k] = p.mesh.vertex(pts[k].add(lift), inward, if k < 2 { 0.95 } else { 0.55 }, 2.0) }
+            if inward.dot(n) > 0.0 {
+                p.mesh.triangle(ids[0], ids[1], ids[2])
+                p.mesh.triangle(ids[0], ids[2], ids[3])
+            } else {
+                p.mesh.triangle(ids[0], ids[2], ids[1])
+                p.mesh.triangle(ids[0], ids[3], ids[2])
+            }
+        }
+    }
+    // The sill, thick enough for pots.
+    p.block(v3(0.0, WIN_SILL - 0.03, wall_at(0.0, WIN_SILL).z + 0.02), v3(WIN_HALF * 2.0 + 0.16, 0.06, 0.40), 1.0, 0.9)
+    p.light { q => lightness(q) }
+    p.done(mut w, l.dark)
+}
+
+/// A beam with a bend and a wander in it.
+priv fn bent(size: math.Vec3, seed: u64) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let axis: u64 = if size.x > size.y && size.x > size.z { 0 } else if size.y > size.z { 1 } else { 2 }
+    let long = [size.x, size.y, size.z][axis]
+    let u = [v3(0.0, size.y, 0.0), v3(size.x, 0.0, 0.0), v3(size.x, 0.0, 0.0)][axis]
+    let v = [v3(0.0, 0.0, size.z), v3(0.0, 0.0, size.z), v3(0.0, size.y, 0.0)][axis]
+    let dir = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z][axis]
+    let n: u32 = 7
+    let ring: u32 = 8
+    for j in 0..n {
+        let t = j.to_f32() / (n - 1).to_f32() - 0.5
+        let s = seed.to_f32() * 3.1
+        let mid = dir.scale(t * long).add(u.scale(std.f32.sin(t * 4.0 + s) * 0.16)).add(v.scale(std.f32.cos(t * 5.0 + s * 1.3) * 0.12))
+        let k = 1.0 + 0.10 * std.f32.sin(t * 11.0 + s)
+        for i in 0..ring {
+            // Eight corners make a hewn section.
+            let a = (i.to_f32() + 0.5) * std.f32.TAU / 8.0
+            let x = std.f32.clamp(std.f32.cos(a) * 0.62, -0.5, 0.5)
+            let y = std.f32.clamp(std.f32.sin(a) * 0.62, -0.5, 0.5)
+            let _ = m.vertex(mid.add(u.scale(x * k)).add(v.scale(y * k)), u.normalize_or_zero().scale(x).add(v.normalize_or_zero().scale(y)).normalize_or_zero(), 1.0, 0.0)
+        }
+    }
+    let flip = u.cross(v).dot(dir) < 0.0
+    for j in 0..n - 1 { for i in 0..ring {
+        let a = j * ring + i
+        let b = j * ring + (i + 1) % ring
+        if flip { m.triangle(a, b + ring, b); m.triangle(a, a + ring, b + ring) } else { m.triangle(a, b, b + ring); m.triangle(a, b + ring, a + ring) }
+    } }
+    m.recompute_normals(0.5)
+    m
+}
+
+/// Blocks round the window and a hearthstone's worth of rubble at the foot of the wall.
+priv fn stones(mut w: bxr.World, l: Look) -> bxr.Entity {
+    let p = Pile {}
+    for i in 0..13u64 {
+        let t = i.to_f32() / 12.0 * std.f32.PI
+        let x = -std.f32.cos(t) * (WIN_HALF + 0.09)
+        let y = WIN_SPRING + std.f32.sin(t) * 0.72
+        let k = 0.9 + vary(i) * 0.25
+        p.add(bxr.geo.rounded_box(v3(0.19 * k, 0.24, 0.12 + vary(i + 9) * 0.05), 0.02, 1), at(wall_at(x, y, -0.03), math.Quat.from_rotation_y(-x / ROOM).mul(math.Quat.from_rotation_z(std.f32.HALF_PI - t))), 0.0, 0.85, 1.0)
+    }
+    for i in 0..8u64 {
+        let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let x = side * (WIN_HALF + 0.10 + vary(i + 30) * 0.05)
+        let y = WIN_SILL + 0.10 + (i / 2).to_f32() * 0.225
+        p.add(bxr.geo.rounded_box(v3(0.22 + vary(i + 50) * 0.07, 0.21, 0.13), 0.02, 1), at(wall_at(x, y, -0.03), math.Quat.from_rotation_y(-x / ROOM)), 0.0, 0.85, 1.0)
+    }
+    for i in 0..26u64 {
+        let a = WIN_HALF + 0.3 + vary(i + 70) * (std.f32.TAU * ROOM - 2.6)
+        let q = wall_at(a, 0.08 + vary(i + 80) * 0.25, 0.02)
+        p.add(bxr.geo.rounded_box(v3(0.24 + vary(i + 90) * 0.2, 0.14 + vary(i + 95) * 0.08, 0.10), 0.03, 1), at(q, math.Quat.from_rotation_y(-a / ROOM)), 0.0, 0.7, 1.0)
+    }
+    p.light { q => lightness(q) }
+    let e = p.done(mut w, l.plaster, tint(0xc9b08c))
+    e
+}
+
+/// The bars of the window.
+priv fn lead(mut w: bxr.World, l: Look) -> bxr.Entity {
+    let p = Pile {}
+    for d in 0..2u64 {
+        let s: f32 = if d == 0 { 1.0 } else { -1.0 }
+        for i in 0..23u64 {
+            // Every line of the lattice, cut where it leaves the arch.
+            let c = (i.to_f32() - 11.0) * 0.21
+            let from: Option<math.Vec2> = .None
+            let to = v2(0.0, 0.0)
+            for k in 0..61u64 {
+                let y = WIN_SILL + k.to_f32() * 0.0262
+                let x = c + s * (y - 1.8) * 0.72
+                let inside = x.abs() < WIN_HALF * 0.95 && y < arch(x / 0.95)
+                if inside { if from is .None { from = .Some(v2(x, y)) }; to = v2(x, y) }
+            }
+            if from is .Some(a) { strut(mut p, a, to, 0.011) }
+        }
+    }
+    // Two mullions, and a bar across.
+    for i in 0..2u64 { let x = (i.to_f32() - 0.5) * 0.66; strut(mut p, v2(x, WIN_SILL), v2(x, arch(x)), 0.034) }
+    strut(mut p, v2(-WIN_HALF, WIN_SPRING - 0.02), v2(WIN_HALF, WIN_SPRING - 0.02), 0.034)
+    p.done(mut w, l.iron)
+}
+
+/// The pane's plane, a little in from the outside of the wall.
+priv fn pane_at(q: math.Vec2) -> math.Vec3 { v3(q.x + lean(q.y).x, q.y, MIDDLE.z - ROOM - 0.16) }
+
+priv fn strut(mut p: Pile, a: math.Vec2, b: math.Vec2, thick: f32) {
+    let from = pane_at(a)
+    let to = pane_at(b)
+    let axis = to.sub(from)
+    p.add(bxr.geo.cuboid(v3(thick, axis.length(), thick)), at(from.lerp(to, 0.5), math.Quat.from_rotation_arc(math.Vec3.Y, axis.normalize_or_zero())), 0.0, 0.8, 0.8)
+}
+
+/// A pane in every diamond, most of them nearly clear.
+priv fn glass_panes(mut w: bxr.World, l: Look) -> bxr.Batch {
+    let m = bxr.geo.Mesh.new()
+    let c = [v3(0.0, -0.146, 0.0), v3(0.105, 0.0, 0.0), v3(0.0, 0.146, 0.0), v3(-0.105, 0.0, 0.0)]
+    for i in 0..4u64 { let _ = m.vertex(c[i], math.Vec3.Z, 1.0, 0.0) }
+    m.triangle(0, 1, 2)
+    m.triangle(0, 2, 3)
+    let mesh = w.mesh(move m)
+    let glass = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, emissive: math.Vec3.splat(1.7), opacity: 1.0, layer: 0
+    })
+    let b = w.spawn_batch(mesh, glass, PANES)
+    let n: u64 = 0
+    let tints: [u32; 6] = [0xffe2a8, 0xffd27a, 0xe8563a, 0x4fae8a, 0xe9a23a, 0x6f9fc0]
+    for j in 0..12u64 { for i in 0..19u64 {
+        if (i + j) % 2 == 1 || n >= PANES { continue }
+        let x = (i.to_f32() - 9.0) * 0.105
+        let y = 1.8 + (j.to_f32() - 4.0) * 0.146
+        if x.abs() > WIN_HALF * 0.97 || y > arch(x * 0.98) + 0.04 || y < WIN_SILL - 0.02 { continue }
+        let v = vary(i * 31 + j * 7)
+        let bold = v > 0.70
+        let c = if bold { tints[2 + ((v * 977.0).to_u64() % 4)] } else { tints[(v * 77.0).to_u64() % 2] }
+        place(mut w, b, n, pane_at(v2(x, y)), math.Quat.IDENTITY, math.Vec3.ONE)
+        dye(mut w, b, n, tint(c, 1.0, if bold { 0.62 } else { 0.10 + v * 0.16 }))
+        n += 1
+    } }
+    for k in n..PANES { place(mut w, b, k, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)) }
+    b
+}
+
+/// Hills, a river's worth of mist, and other people's crooked towers.
+priv fn outside(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
+    let flat = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT })
+    let shades = [v3(1.55, 0.95, 0.52), v3(0.80, 0.62, 0.42), v3(0.36, 0.40, 0.28), v3(0.13, 0.19, 0.12)]
+    for k in 0..4u64 {
+        let far = 40.0 - k.to_f32() * 9.0
+        let m = bxr.geo.Mesh.new()
+        for i in 0..41u32 {
+            let x = (i.to_f32() - 20.0) * far * 0.09
+            let y = 1.5 + far * (0.135 - 0.05 * k.to_f32()) + bxr.geo.fbm2(k.to_u32() + 3, i.to_f32() * 0.16, 0.0, 3) * far * 0.05
+            let _ = m.vertex(v3(x, -8.0, -far), math.Vec3.Z, 1.0, 0.0)
+            let _ = m.vertex(v3(x, y, -far), math.Vec3.Z, 1.0, 0.0)
+        }
+        for i in 0..40u32 { let a = i * 2; m.triangle(a, a + 2, a + 3); m.triangle(a, a + 3, a + 1) }
+        // Roofs on the nearer hills.
+        if k == 2 || k == 1 {
+            for i in 0..5u64 {
+                let x = (vary(i + k * 10) - 0.5) * far * 0.9
+                let h = far * (0.05 + vary(i + k * 20) * 0.06)
+                let foot = 1.2 + far * (0.12 - 0.05 * k.to_f32())
+                let wide = far * 0.014
+                m.append(bxr.geo.cylinder(wide, h, 6), at(v3(x, foot + h * 0.5, -far + 0.4)))
+                m.append(bxr.geo.cone(wide * 1.7, h * 0.7, 6), at(v3(x, foot + h * 1.35, -far + 0.4), math.Quat.from_rotation_z((vary(i) - 0.5) * 0.3)))
+            }
+        }
+        let e = w.spawn(w.mesh(move m), flat, math.Vec3.ZERO)
+        w.set_color(e, glow_tint(shades[k].scale(0.6)))
+        w.set_pickable(e, false)
+        parts.push(e)
+    }
+}
+
+/// Books, jars, drawers, herbs hung to dry, a rug. The things round the edges that make it somebody's.
+priv fn furniture(mut w: bxr.World, l: Look, mut parts: Vec<bxr.Entity>) {
+    let wood = Pile {}
+    let paper = Pile {}
+    // Bookcases on both sides, following the wall.
+    for side in 0..2u64 { for shelf in 0..4u64 {
+        let a = if side == 0 { 3.05f32 } else { -3.1 }
+        let y = 0.42 + shelf.to_f32() * 0.44
+        for k in 0..3u64 {
+            let b = a + (k.to_f32() - 1.0) * 0.52
+            let q = wall_at(b, y, -0.16)
+            let turn = math.Quat.from_rotation_y(-b / ROOM).mul(math.Quat.from_rotation_z((vary(shelf + side * 5) - 0.5) * 0.06))
+            wood.block(q, v3(0.56, 0.035, 0.27), 1.0, 0.7, turn)
+            // What stands on it.
+            let x: f32 = -0.24
+            let n = side * 100 + shelf * 13 + k * 31
+            while x < 0.22 {
+                let v = vary(n + ((x + 1.0) * 200.0).to_u64())
+                let thick = 0.026 + v * 0.03
+                let tall = 0.21 + v * 0.13
+                let tilt = if v > 0.86 { 0.22f32 } else { 0.0 }
+                if v < 0.88 { paper.block(q.add(turn.mul_vec3(v3(x + thick * 0.5, tall * 0.5 + 0.018, 0.01 + v * 0.02))), v3(thick * 0.92, tall, 0.17), 0.0, 0.55, turn.mul(math.Quat.from_rotation_z(tilt))) }
+                x += thick + (if v > 0.8 { 0.05 } else { 0.0 })
+            }
+        }
+    }
+    for k in 0..4u64 {
+        let b = (if side == 0 { 3.05f32 } else { -3.1 }) + (k.to_f32() - 1.5) * 0.54
+        wood.block(wall_at(b, 0.95, -0.16), v3(0.04, 1.9, 0.27), 0.0, 0.5, math.Quat.from_rotation_y(-b / ROOM))
+    } }
+    // A chest with more drawers than anybody has labels for, behind and to the left.
+    let chest = wall_at(-5.1, 0.55, -0.30)
+    let round = math.Quat.from_rotation_y(5.1 / ROOM)
+    wood.block(chest, v3(1.25, 1.10, 0.44), 1.0, 0.5, round)
+    for i in 0..15u64 {
+        let q = v3(((i % 5).to_f32() - 2.0) * 0.235, ((i / 5).to_f32() - 1.0) * 0.31, 0.225)
+        wood.block(chest.add(round.mul_vec3(q)), v3(0.215, 0.27, 0.03), 1.0, 0.85, round)
+    }
+    // A door, behind and to the right.
+    let door = wall_at(5.2, 1.0, -0.05)
+    let ajar = math.Quat.from_rotation_y(-5.2 / ROOM)
+    for i in 0..5u64 { wood.block(door.add(ajar.mul_vec3(v3((i.to_f32() - 2.0) * 0.18, (vary(i + 3) - 0.5) * 0.04, 0.0))), v3(0.172, 1.98, 0.06), 0.0, 0.7, ajar) }
+    for i in 0..2u64 { wood.block(door.add(ajar.mul_vec3(v3(0.0, i.to_f32() * 1.2 - 0.6, 0.045))), v3(0.92, 0.14, 0.03), 1.0, 0.9, ajar) }
+    wood.light { q => lightness(q) }
+    paper.light { q => lightness(q) }
+    parts.push(wood.done(mut w, l.oak, tint(0xc89a6c)))
+    parts.push(books(mut w, l, move paper))
+
+    let metal = Pile {}
+    // Pans and a lantern on the crooked beam.
+    for i in 0..4u64 {
+        let x = [-1.62f32, -1.30, 1.38, 1.70][i]
+        let r = 0.11 - vary(i) * 0.03
+        let hang = v3(x, 2.50 - (x * 0.045), -0.93)
+        metal.add(bxr.geo.capsule(0.006, 0.22, 6), at(hang.sub(v3(0.0, 0.12, 0.0))), 0.0, 1.0, 1.0)
+        let pan = bxr.geo.lathe([v2(0.0, 0.0), v2(r * 0.8, 0.004), v2(r, 0.05), v2(r + 0.006, 0.052), v2(r * 0.84, -0.006), v2(0.0, -0.01)], 20, 0.6)
+        metal.add(pan, at(hang.sub(v3(0.0, 0.32, 0.0)), math.Quat.from_rotation_x(std.f32.HALF_PI).mul(math.Quat.from_rotation_z(0.4))), 0.0, 1.0, 1.0)
+    }
+    // A still in the corner, because every tower has one.
+    let still_at = wall_at(1.75, 0.0, -0.36)
+    metal.add(bxr.geo.lathe([v2(0.0, 0.42), v2(0.16, 0.44), v2(0.235, 0.56), v2(0.22, 0.74), v2(0.10, 0.90), v2(0.075, 1.0), v2(0.12, 1.08), v2(0.10, 1.18), v2(0.0, 1.24)], 28, 1.2), at(still_at), 0.0, 0.7, 1.0)
+    metal.add(bxr.geo.tube([still_at.add(v3(0.0, 1.20, 0.0)), still_at.add(v3(0.06, 1.42, 0.03)), still_at.add(v3(0.24, 1.44, 0.10)), still_at.add(v3(0.36, 1.10, 0.16)), still_at.add(v3(0.38, 0.72, 0.17))], 0.026, 10), at(math.Vec3.ZERO), 0.0, 1.0, 1.0)
+    metal.light { q => std.f32.max(lightness(q), 0.35) }
+    parts.push(metal.done(mut w, l.copper))
+
+    // Bundles hung up to dry.
+    let herbs = Pile {}
+    for i in 0..9u64 {
+        let x = -1.05 + i.to_f32() * 0.27 + (vary(i) - 0.5) * 0.1
+        let top = v3(x, 2.53 - x * 0.045, -0.95 + (vary(i + 8) - 0.5) * 0.1)
+        let long = 0.24 + vary(i + 4) * 0.16
+        for k in 0..9u64 {
+            let a = k.to_f32() * 2.4
+            let r = 0.018 + vary(i * 9 + k) * 0.055
+            let tip = top.add(v3(std.f32.cos(a) * r, -long * (0.75 + 0.35 * vary(k + i)), std.f32.sin(a) * r))
+            let axis = tip.sub(top)
+            herbs.add(bxr.geo.cone(0.016, axis.length(), 5), at(top.lerp(tip, 0.5), math.Quat.from_rotation_arc(math.Vec3.NEG_Y, axis.normalize_or_zero())), 0.0, 0.7, 0.9)
+        }
+    }
+    parts.push(herbs.done(mut w, l.matt, tint(0x7c8a4a)))
+
+    // A rug to stand on.
+    let rug = Pile {}
+    let m = bxr.geo.disc(0.72, 40)
+    for i in 0..m.vertex_count() { let q = m.position(i); m.set_position(i, v3(q.x * 1.3, 0.008, q.z * 0.85)) }
+    rug.mesh.append(opened(move m, 0.0, 0.9, 0.9))
+    let e = rug.done(mut w, l.matt, tint(0x8a2a26))
+    w.set_pos(e, v3(0.05, 0.0, 0.36))
+    parts.push(e)
+    let border = w.spawn(w.mesh(opened(bxr.geo.ring(0.60, 0.65, 40), 0.0, 0.95, 0.95)), l.matt, v3(0.05, 0.0105, 0.36))
+    w.set_scale(border, v3(1.3, 1.0, 0.85))
+    w.set_color(border, tint(0xd8a850))
+    parts.push(border)
+
+    // Pots on the sill.
+    let clay = Pile {}
+    for i in 0..4u64 {
+        let x = [-0.84f32, -0.60, 0.62, 0.86][i]
+        let k = 0.8 + vary(i + 60) * 0.5
+        let pot = bxr.geo.lathe([v2(0.0, 0.0), v2(0.05, 0.0), v2(0.066, 0.10), v2(0.078, 0.10), v2(0.078, 0.125), v2(0.066, 0.125), v2(0.058, 0.105), v2(0.0, 0.10)], 18, 0.6)
+        clay.add(pot, at(v3(x, WIN_SILL, MIDDLE.z - ROOM + 0.02), math.Quat.IDENTITY, math.Vec3.splat(k)), 0.0, 0.8, 1.0)
+    }
+    parts.push(clay.done(mut w, l.glaze, tint(0xb4603a)))
+}
+
+/// Books are one mesh, with the colour of each in the second colour's place. Leather enough.
+priv fn books(mut w: bxr.World, l: Look, move p: Pile) -> bxr.Entity {
+    p.done(mut w, l.matt, tint(0x9a4a34))
+}
+
+/// Ivy round the window and over the beam, ferns in the pots.
+priv fn ivy(mut w: bxr.World, b: bxr.Batch) {
+    for i in 0..LEAVES {
+        let v = vary(i + 500)
+        let u = vary(i + 900)
+        let t = vary(i + 1300)
+        let size = 0.055 + 0.06 * t
+        let (pos, out) = if i < 60 {
+            // Four pots.
+            let k = i % 4
+            let foot = v3([-0.84f32, -0.60, 0.62, 0.86][k], WIN_SILL + 0.11, MIDDLE.z - ROOM + 0.02)
+            let a = v * std.f32.TAU
+            (foot.add(v3(std.f32.cos(a) * 0.03, u * 0.05, std.f32.sin(a) * 0.03)), v3(std.f32.cos(a), 0.5 + 1.6 * u, std.f32.sin(a) * 0.7 + 0.2))
+        } else if i < 190 {
+            // Round the arch, thicker on the left.
+            let s = v * v * 1.25 - 0.05
+            let x = -std.f32.cos(s * std.f32.PI) * (WIN_HALF + 0.05 + u * 0.16)
+            let y = if s < 0.12 { WIN_SPRING - (0.12 - s) * 6.0 } else { WIN_SPRING + std.f32.sin(std.f32.min(s, 1.0) * std.f32.PI) * (0.68 + u * 0.12) }
+            let p = wall_at(x, y, -0.10 - t * 0.05)
+            (p, facing_in(p).add(v3((u - 0.5) * 1.6, -0.9 * v, 0.0)))
+        } else if i < 270 {
+            // Hanging off the front beam's ends.
+            let end: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+            let strand = (i % 10).to_f32() * 0.075
+            let p = v3(end * (1.25 + strand * 0.9), 2.58 - u * (0.35 + 0.65 * vary(i % 10 + 77)), -0.90 + (t - 0.5) * 0.14)
+            (p, v3((v - 0.5) * 1.8, -0.8, t + 0.2))
+        } else {
+            // Something large in a pot on the chest.
+            let p = wall_at(-5.1, 1.16, -0.30)
+            let a = v * std.f32.TAU
+            size *= 2.0
+            (p.add(v3(std.f32.cos(a) * 0.05, u * 0.1, std.f32.sin(a) * 0.05)), v3(std.f32.cos(a), 0.4 + 1.8 * u, std.f32.sin(a)))
+        }
+        place(mut w, b, i, pos, bxr.anim.look_rotation(out.neg(), math.Vec3.Y), math.Vec3.splat(size))
+        dye(mut w, b, i, bxr.rgba(0.65 + v * 0.35, 0.75 + u * 0.25, 0.45 + t * 0.3, 1.0))
+    }
+}
