@@ -154,7 +154,7 @@ You never wait for something that takes long.
 - The agent you talk to always knows what goes on there. So "make it red as well", "stop that" and "how far are you?" reach the right work. A finished job can be gone on with, or taken out of the code again.
 - Two jobs can be handed over at once, and one more can move there. Others wait for their turn. An app that can't run twice says so, and then what you say waits, as many as ten things.
 
-A job changes files in a copy of the project, in `~/.blood-xr/live/jobs`, with everything that is on the disk, whether git knows of it or not. The world you are in stays as it is until there is something to see. You see the work grow: a first good version, then a few further steps, each with a sentence about what is new. For every step, and at the end:
+A job changes files in a copy of the project, in `~/.blood-xr/live/jobs`, with everything that is on the disk, whether git knows of it or not. The world you are in stays as it is until there is something to see. You see the work grow: a first good version, then a few further steps, each with a sentence about what is new. When nothing new has come for five minutes, the server asks the job for what it has. For every step, and at the end:
 
 1. What changed in the project meanwhile, by you or another job, is merged into the copy, line by line. Where both changed the same lines, the job sees both and puts it right.
 2. The copy is compiled. If that fails, the job goes on.
