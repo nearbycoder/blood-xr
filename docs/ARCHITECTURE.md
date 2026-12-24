@@ -38,6 +38,23 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
 6. **Measure on the device.** Numbers from a laptop only compare one build with another, and are
    never published as headset numbers.
 
+### Fewer draws and triangles
+
+- **`World.join(pieces)`** makes one mesh of still things in different materials, and nothing looks different: each vertex
+  names its material. Things of one shade join, and for `SHADE_MADE` of one pattern. Colours can still be changed with
+  `update_material`. A pixel costs a little more than with one material, so join what would be many draws, not two.
+- **`World.set_far(near, far, metres)`** draws a thing as something plainer from a distance on, for `spawn_batch` with
+  `set_batch_far`. The entities stay what they were, so hiding, moving and picking them works as before.
+- **`Mesh.coarse(cell)`** makes such a shape. **`Mesh.seen_from(eyes)`** takes out triangles that turn their back on
+  everywhere a player can be, and **`Mesh.leave_out`** any others.
+- **`bxr.halo(light, power)`** on a `bxr.geo.soft_disc(0.5)` is a soft light of 8 triangles that faces the eye.
+- **`Material.see_through()`** for smoke, panes and shadows. `MATF_BLEND` alone hides what is drawn after it behind it.
+
+```blood
+for p in w.join(pieces) { let e = w.spawn(w.mesh(p.mesh.clone()), p.material, at) }
+w.set_far([tree], [bxr.Shape { mesh: w.mesh(m.coarse(0.2)), material: bark }], 12.0)
+```
+
 ## The bridge between headsets
 
 | | Quest 3, Quest 2 | Galaxy XR | XREAL Aura | Original Quest |
@@ -212,8 +229,9 @@ yet, so it is an opt-in until it has been measured on a headset. A canvas can't 
 browser refuses a WebGPU session, start again with WebGL2 on a new canvas.
 
 A texture's first row is at v = 0, as in glTF. `GLOW` is `1 + param` times as bright as its colour,
-because `param` starts at 0. Its third parameter fades it where it turns away from
-the eye, so with `MATF_ADDITIVE` a sphere becomes a soft light without an edge. `TEXT` and `GRID` always blend and never write depth.
+because `param` starts at 0. With `MATF_SOFT` its uv says how bright each point is, so a soft light is a flat
+piece of a few triangles, and `MATF_CARD` turns that to the eye. Without it the third parameter fades it where it turns
+away from the eye. `TEXT` and `GRID` always blend and never write depth.
 
 Shades from 8 on are for rooms with light and depth. Each is one function in `host/gl/surfaces.js` and
 its twin in `host/gpu/surfaces.js`; `abi.blood` lists their numbers.
