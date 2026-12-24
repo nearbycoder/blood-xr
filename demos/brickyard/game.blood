@@ -1,0 +1,561 @@
+/// A table in the sun to build on with bricks that snap together, and then to knock it all down.
+///
+/// The bricks, the trays and the hands are `bxr.bricks`. Here is what surrounds them: plans to follow, what
+/// brings a build down, standing inside it at life size, and the country it all stands in.
+namespace brickyard
+
+pub const WANTS: u32 = 47
+
+pub struct Game {
+    pub t: bxr.bricks.Table
+    tracker: bxr.input.Tracker = bxr.input.Tracker.new()
+    loco: bxr.interact.Locomotion
+    veil: bxr.interact.Shade
+    menu: Menu
+    scene: Scene
+    bench: Bench
+    gloves: Gloves
+    motes: Motes
+    pub smash: Smash
+    pub model: Model
+    /// The big red button, and what is written before it.
+    base: bxr.Entity
+    cap: bxr.Entity
+    plaque: bxr.ui.Text
+    sunk: f32 = 0.0
+    over: [bool; 2] = [false; 2]
+
+    /// Where the table is, and whether that is a real one.
+    pub stand: bxr.input.Pose
+    glide: Option<Spot> = .None
+    on_real: bool = false
+    chosen: bool = false
+    floor: f32 = 0.0
+    /// Standing inside the build. `turning` says that it is getting dark to change that.
+    pub life: bool = false
+    turning: bool = false
+
+    /// What somebody built themselves, for as long as a plan has the table.
+    pub own: str = ""
+    /// Plans that were finished once, as bits.
+    pub done: u32 = 0
+    cheered: bool = false
+    /// Where to go once everything has flown back.
+    after: Option<Mode> = .None
+    save_in: f32 = 0.0
+    chimes: u32 = 0
+    chime_in: f32 = 0.0
+
+    mode: u32 = 99
+    blend: u32 = 99
+    since: u32 = 0
+    aspect: f32 = 0.0
+    resumed: bool = false
+    recalled: bool = false
+    told: [u32; 11] = [99; 11]
+}
+
+const BUTTON: math.Vec3 = math.Vec3 { x: 0.495, y: 0.0, z: 0.215 }
+const MODEL: math.Vec3 = math.Vec3 { x: -0.490, y: 0.0, z: 0.060 }
+
+pub fn setup(mut w: bxr.World) -> Game {
+    w.env = daylight()
+    let t = bxr.bricks.Table.new(mut w, bxr.bricks.Style { board: 0xf3e7cc, rack: 0xfbf3e2, top: TOP, top_z: TOP_Z, sun: SUN, tips: false })
+    t.warm(mut w, 240)
+    let scene = Scene.new(mut w, t.look)
+    let bench = Bench.new(mut w, t)
+    let kit = bxr.ui.Kit.with_themes(mut w, paper(), bxr.ui.Theme.additive())
+    let menu = Menu.new(mut w, kit)
+    let ui_look = bxr.interact.Look.new(mut w)
+    let loco = bxr.interact.Locomotion.new(mut w, ui_look)
+    loco.hint.on = false
+    loco.on_page = false
+    loco.teleport.ground.push(bxr.interact.Ground { center: math.Vec3.ZERO, half: v2(2.9, 2.9) })
+    loco.teleport.walls.push(around(FIRST.pose()))
+    let smash = Smash.new(mut w, mut t)
+    let model = Model.new(mut w, t)
+    let motes = Motes.new(mut w, t)
+    let gloves = Gloves.new(mut w, t.look)
+
+    let base = unseen(mut w, w.mesh(turned([v2(0.0, 0.0), v2(0.036, 0.0), v2(0.036, 0.008), v2(0.033, 0.012), v2(0.0, 0.012)])), t.look.gloss, 0x2b2d34)
+    let cap = unseen(mut w, w.mesh(turned([v2(0.0, -0.010), v2(0.026, -0.010), v2(0.0275, 0.004), v2(0.024, 0.0115), v2(0.015, 0.0155), v2(0.0, 0.0170)])), t.look.gloss, 0xe01525)
+    for e in [base, cap] { w.set_parent(e, .Some(t.root)); w.set_pos(e, BUTTON); w.set_shown(e, true) }
+    w.set_name(cap, "red button")
+    let ink = bxr.ui.TextStyle { size: 0.0135, color: 0x6d0716, align: .Center, anchor: .Baseline }
+    let plaque = bxr.ui.Text.new(mut w, kit, "Bring it down", bxr.input.Pose.IDENTITY, ink)
+
+    let g = Game { t, loco, veil: bxr.interact.Shade.new(mut w), menu, scene, bench, gloves, motes, smash, model, base, cap, plaque, stand: FIRST.pose() }
+    g.t.place(mut w, g.stand)
+    w.saves_late()
+    g
+}
+
+/// What was there on the last visit. The host hands that over after `setup`, just before the first frame.
+priv fn recall(mut g: Game, w: bxr.World) {
+    g.recalled = true
+    g.done = number(w.saved("done") ?? "0")
+    for i in 0..4u64 { g.smash.best[i] = number(w.saved("best${i.to_u32()}") ?? "0") }
+    // Another build of this world has already said what is on the table.
+    if g.resumed { return }
+    if w.saved("build") is .Some(was) {
+        let _ = g.t.load(was, 0.5, 0.002)
+    } else {
+        // The first visit: a castle builds itself, for somebody to go on with or to knock down.
+        let _ = g.t.load(CASTLE, 0.55, 0.009)
+    }
+    g.t.forget()
+}
+
+/// A turned solid, lit all over.
+priv fn turned(outline: [math.Vec2]) -> bxr.geo.Mesh { bright(bxr.geo.lathe(outline, 32, 0.6)) }
+
+priv fn number(s: str) -> u32 {
+    let n: u32 = 0
+    let t: [u8] = s
+    for c in t { if c >= 48u8 && c <= 57u8 && n < 100_000_000 { n = n * 10 + (c - 48u8).to_u32() } }
+    n
+}
+
+/// What nobody walks through.
+priv fn around(at: bxr.input.Pose) -> math.Aabb {
+    let x = at.rot.mul_vec3(math.Vec3.X)
+    let mid = at.point(v3(0.0, 0.0, TOP_Z))
+    let half = v3(x.x.abs() * TOP.x + x.z.abs() * TOP.y + 0.03, 1.0, x.z.abs() * TOP.x + x.x.abs() * TOP.y + 0.03)
+    math.Aabb.new(v3(mid.x, at.pos.y - 0.95, mid.z).sub(half), v3(mid.x, at.pos.y - 0.95, mid.z).add(half))
+}
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if !g.recalled { recall(mut g, w) }
+    if g.mode != f.mode || g.blend != f.blend { change_place(mut g, mut w, f) }
+    settle(mut g, mut w, f)
+    g.tracker.update(f)
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let holds: [bool; 2] = [false; 2]
+    for i in 0..2u64 { holds[i] = g.t.hold[i].part != bxr.bricks.NONE || g.t.hold[i].swing != bxr.bricks.NONE || g.smash.has == i }
+    let free: [bool; 2] = [!holds[0], !holds[1]]
+    let (busy, wish) = g.menu.step(mut w, mut g.tracker, f, free)
+    if wish is .Some(d) { act(mut g, mut w, f, d) }
+    press_button(mut g, mut w, f, mut busy, holds)
+    walk_about(mut g, mut w, f, busy, holds)
+
+    for i in 0..2u64 { g.t.mute[i] = busy[i] || g.smash.on || g.turning }
+    let was = g.t.colour
+    let news = g.t.step(mut w, g.tracker, f)
+    if news.colour && g.t.colour != was { w.sound(bxr.abi.SND_CLICK, g.t.out(v3(0.0, 0.0, 0.3)), 0.35, 1.3) }
+    if news.changed { changed(mut g, mut w) }
+    if news.rewound { rewound(mut g, mut w) }
+
+    let hands: [bool; 2] = [!busy[0] && !g.turning, !busy[1] && !g.turning]
+    g.smash.step(mut w, mut g.t, mut g.motes, g.tracker, hands, flat, f.dt)
+    if g.smash.check(g.t) { cheer(mut g, mut w) }
+    g.motes.allow(f.choices.plenty())
+    g.motes.step(mut w, f.dt)
+    g.model.step_model(mut w, MODEL, f.dt)
+    let tool = g.smash.on && g.smash.tool == HAMMER
+    g.gloves.step(mut w, f, g.tracker, f.mode == bxr.abi.MODE_VR || (f.mode == bxr.abi.MODE_AR && !f.has_joints(0) && !f.has_joints(1)), [tool, tool])
+    if f.mode != bxr.abi.MODE_AR { g.scene.step(mut w, f.dt) }
+
+    ring(mut g, mut w, f.dt)
+    speak(mut g, mut w, f)
+    let built = if g.model.steps > 0 { g.model.step.to_f32() / g.model.steps.to_f32() } else { 0.0 }
+    g.menu.tell(mut w, g.t, g.smash, g.model.at, g.done, built, g.model.done(), g.life)
+    let leaving = w.must_save()
+    if g.save_in > 0.0 {
+        g.save_in = if leaving { 0.0 } else { g.save_in - f.dt }
+        if g.save_in <= 0.0 { w.save("build", mine(g)) }
+    }
+}
+
+/// What somebody built, wherever it is now.
+pub fn mine(g: Game) -> str { if g.model.at != NOWHERE { g.own.clone() } else { g.t.text() } }
+
+priv fn changed(mut g: Game, mut w: bxr.World) {
+    if g.t.stage != .Building || g.smash.on { return }
+    if g.model.at != NOWHERE {
+        if g.model.follow(mut w, mut g.t) {
+            if g.model.done() { finished(mut g, mut w) } else { w.sound(bxr.abi.SND_CHIME, g.t.out(MODEL), 0.45, 0.8 + 0.06 * g.model.step.to_f32()) }
+        }
+        return
+    }
+    g.save_in = 0.6
+}
+
+priv fn finished(mut g: Game, mut w: bxr.World) {
+    if g.cheered { return }
+    g.cheered = true
+    cheer(mut g, mut w)
+    g.done |= 1u32 << g.model.at
+    w.save("done", "${g.done}")
+    // The car has wheels that turn, so it rolls off the plan.
+    if g.model.name == "Car" {
+        for i in 0..g.t.b.bricks.len() {
+            if g.t.b.part[i] != bxr.bricks.NONE && g.t.b.bricks[i].kind == bxr.bricks.AXLE { let _ = g.t.push(i.to_u32(), v3(-0.34, 0.0, 0.0)); break }
+        }
+    }
+}
+
+priv fn cheer(mut g: Game, mut w: bxr.World) {
+    g.motes.cheer(mut w, g.t.half())
+    g.chimes = 4
+    g.chime_in = 0.0
+    if g.smash.on { w.save("best${g.smash.tool}", "${g.smash.best[g.smash.tool.to_u64()]}") }
+}
+
+/// Four notes going up.
+priv fn ring(mut g: Game, mut w: bxr.World, dt: f32) {
+    if g.chimes == 0 { return }
+    g.chime_in -= dt
+    if g.chime_in > 0.0 { return }
+    let notes: [f32; 4] = [1.5f32, 1.26, 1.0, 0.75]
+    g.chimes -= 1
+    w.sound(bxr.abi.SND_CHIME, g.t.out(math.Vec3.ZERO), 0.7, notes[g.chimes.to_u64()])
+    for i in 0..2u32 { w.haptic(i, 0.4, 30.0) }
+    g.chime_in = 0.13
+}
+
+// ── What people ask for ────────────────────────────────────────────────────────────────────────
+
+pub fn act(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, d: Do) {
+    let at = g.t.out(math.Vec3.ZERO)
+    match d {
+        .Open(m) => turn_to(mut g, mut w, m)
+        .Mirror(on) => { g.t.mirror = on }
+        .Whole(on) => { g.t.whole = on }
+        .Undo => { if g.t.undo() { w.sound(bxr.abi.SND_WHOOSH, at, 0.25, 1.5) } }
+        .Redo => { if g.t.redo() { w.sound(bxr.abi.SND_WHOOSH, at, 0.25, 1.7) } }
+        .Sweep => { if g.t.sweep() > 0 { w.sound(bxr.abi.SND_WHOOSH, at, 0.5, 1.0) } }
+        .Clear => { g.t.clear(); w.sound(bxr.abi.SND_WHOOSH, at, 0.6, 0.8) }
+        .Life => { if !g.turning { g.turning = true; g.t.let_go(); w.sound(bxr.abi.SND_WHOOSH, f.head.pos, 0.5, if g.life { 1.3 } else { 0.7 }) } }
+        .Higher => raise(mut g, 0.05)
+        .Lower => raise(mut g, -0.05)
+        .Plan(i) => start_plan(mut g, mut w, i)
+        .Help => { if g.model.at != NOWHERE { let _ = g.model.help(mut g.t); w.sound(g.t.snap_sound(), at, 0.7, 1.0) } }
+        .Keep => {
+            // The plan's build takes the place of what was there before.
+            if g.model.at == NOWHERE { return }
+            g.own = g.t.text()
+            turn_to(mut g, mut w, .Build)
+        }
+        .Tool(i) => { if g.smash.on { g.smash.pick(mut w, mut g.t, i) } else { g.smash.tool = i } }
+        .Rewind => rewind(mut g, mut w)
+        .Ruins => {
+            if !g.smash.on || g.model.at != NOWHERE { return }
+            g.t.keep_ruins()
+            g.smash.end(mut w, mut g.t)
+            g.menu.open(mut w, .Build)
+            g.save_in = 0.2
+        }
+    }
+}
+
+priv fn raise(mut g: Game, by: f32) {
+    let ahead = g.stand.rot.mul_vec3(math.Vec3.Z)
+    let from = if g.glide is .Some(s) { s.pos } else { g.stand.pos }
+    g.glide = .Some(Spot { pos: v3(from.x, std.f32.clamp(from.y + by, g.floor + 0.40, g.floor + 1.25), from.z), yaw: std.f32.atan2(ahead.x, ahead.z) })
+    g.chosen = true
+    g.on_real = false
+}
+
+pub fn rewind(mut g: Game, mut w: bxr.World) {
+    if g.t.stage != .Breaking { return }
+    g.smash.clear(mut w, mut g.t)
+    g.t.rewind()
+    w.sound(bxr.abi.SND_WHOOSH, g.t.out(math.Vec3.ZERO), 0.8, 0.6)
+}
+
+priv fn rewound(mut g: Game, mut w: bxr.World) {
+    if !g.smash.on { return }
+    if g.after is .Some(m) { g.after = .None; g.smash.end(mut w, mut g.t); turn_to(mut g, mut w, m); return }
+    g.smash.begin(mut w, mut g.t)
+}
+
+/// Goes to a page of the panel, and to what belongs to it.
+pub fn turn_to(mut g: Game, mut w: bxr.World, m: Mode) {
+    if g.t.stage == .Rewinding { if m != .Smash { g.after = .Some(m) }; return }
+    if g.smash.on {
+        if m == .Smash { return }
+        // Nobody loses what they built: it flies back first.
+        if g.smash.shots > 0 { g.after = .Some(m); rewind(mut g, mut w); return }
+        g.t.keep_ruins()
+        g.smash.end(mut w, mut g.t)
+        g.t.stocked = !g.life
+    }
+    g.menu.open(mut w, m)
+    match m {
+        .Build => {
+            if g.model.at != NOWHERE {
+                close_plan(mut g, mut w)
+                let _ = g.t.load(g.own.clone(), 0.5, 0.004)
+                g.t.forget()
+                g.save_in = 0.6
+            }
+        }
+        .Plans => { if g.model.at != NOWHERE { let _ = g.model.follow(mut w, mut g.t) } }
+        .Smash => {
+            g.t.let_go()
+            g.t.wanted.clear()
+            g.t.fussy = false
+            g.t.calm = false
+            // An empty table is no fun to knock over.
+            if g.t.b.count < 6 && g.model.at == NOWHERE { let _ = g.t.load(CASTLE, 0.0, 0.0) }
+            g.smash.begin(mut w, mut g.t)
+        }
+    }
+}
+
+priv fn close_plan(mut g: Game, mut w: bxr.World) {
+    g.model.open(mut w, g.t, NOWHERE)
+    g.t.wanted.clear()
+    g.t.wanted_on = 0
+    g.t.fussy = false
+    g.t.calm = false
+}
+
+pub fn start_plan(mut g: Game, mut w: bxr.World, i: u32) {
+    if g.smash.on || i.to_u64() >= PLANS { return }
+    if g.model.at == NOWHERE { g.own = g.t.text(); w.save("build", g.own) }
+    g.cheered = false
+    g.t.calm = true
+    let _ = g.t.load("", 0.3, 0.0)
+    g.t.forget()
+    g.model.open(mut w, g.t, i)
+    let _ = g.model.follow(mut w, mut g.t)
+    w.sound(bxr.abi.SND_CHIME, g.t.out(MODEL), 0.5, 0.75)
+}
+
+/// The red button brings it down, and then back.
+priv fn press_button(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mut busy: [bool; 2], holds: [bool; 2]) {
+    if g.life { return }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let press = false
+    let deep: f32 = 0.0
+    for i in 0..2u64 {
+        let h = g.tracker.hands[i]
+        if (flat && i == 0) || holds[i] || busy[i] || (!h.live && !flat) { g.over[i] = false; continue }
+        let mid = BUTTON.add(v3(0.0, 0.012, 0.0))
+        if !flat {
+            let tip = g.t.into(if f.has_joints(i) { f.joint_pos(i, 9) } else { h.aim.point(v3(0.0, 0.0, -0.05)) })
+            let d = tip.sub(mid)
+            let on = std.f32.sqrt(d.x * d.x + d.z * d.z) < 0.034
+            if on && d.y < 0.10 && d.y > -0.05 { busy[i] = true }
+            if on && d.y > 0.004 && d.y < 0.12 { g.over[i] = true }
+            if on && d.y < 0.016 { deep = std.f32.clamp(0.016 - d.y, 0.0, 0.010) }
+            if on && d.y < -0.001 && g.over[i] { g.over[i] = false; press = true; w.haptic(i.to_u32(), 1.0, 40.0) }
+            if !on { g.over[i] = false }
+        }
+        let ray = if flat { bxr.bricks.sight(f) } else { h.aim }
+        let from = g.t.into(ray.pos)
+        let way = g.t.into_way(ray.forward())
+        let d = mid.sub(from)
+        let along = d.dot(way)
+        if along > 0.0 && d.sub(way.scale(along)).length() < 0.030 {
+            busy[i] = true
+            if h.select.held { deep = 0.009 }
+            if h.select.down { press = true; if !flat { w.haptic(i.to_u32(), 0.8, 30.0) } }
+        }
+    }
+    if press { g.sunk = 0.012; w.sound(bxr.abi.SND_CLICK, g.t.out(BUTTON), 1.0, 0.6); push_it(mut g, mut w) }
+    g.sunk = std.f32.max(g.sunk - f.dt * 0.06, deep)
+    w.set_pos(g.cap, BUTTON.add(v3(0.0, 0.012 - g.sunk, 0.0)))
+}
+
+/// What the red button does.
+pub fn push_it(mut g: Game, mut w: bxr.World) {
+    if g.t.stage == .Rewinding { return }
+    if g.smash.on { if g.smash.shots > 0 { rewind(mut g, mut w) } else { turn_to(mut g, mut w, .Build) } } else { turn_to(mut g, mut w, .Smash) }
+}
+
+// ── Places ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The page, a headset or passthrough began, or one ended.
+priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.mode != 99 && g.mode != f.mode { g.t.let_go() }
+    g.mode = f.mode
+    g.blend = f.blend
+    if !g.resumed {
+        g.since = 0
+        g.chosen = false
+        g.on_real = false
+        g.life = false
+        g.stand = FIRST.pose()
+        w.rig = bxr.input.Rig {}
+        g.menu.moved = false
+    }
+    g.resumed = false
+    g.turning = false
+    g.glide = .None
+    g.floor = 0.0
+    put(mut g, mut w)
+}
+
+/// Puts the table where it belongs, with everything that goes with it.
+fn put(mut g: Game, mut w: bxr.World) {
+    let real = g.mode == bxr.abi.MODE_AR
+    g.scene.show(mut w, !real, !g.life)
+    if g.life {
+        let at = bxr.input.Pose { pos: v3(g.stand.pos.x, g.floor, g.stand.pos.z), rot: g.stand.rot }
+        // Whoever stands there is at the front edge of the board.
+        if real { at.pos = at.point(v3(0.0, 0.0, -3.1)) } else { at = still(math.Vec3.ZERO) }
+        g.t.place(mut w, at, LIFE, g.floor - 0.2)
+        g.t.stocked = false
+    } else {
+        g.t.place(mut w, g.stand, 1.0, g.floor)
+        g.t.stocked = !g.smash.on
+    }
+    g.bench.stand(mut w, g.stand, g.floor, !g.life, !g.on_real)
+    w.set_shown(g.base, !g.life)
+    w.set_shown(g.cap, !g.life)
+    g.plaque.show(mut w, !g.life)
+    g.plaque.place(mut w, g.stand.compose(bxr.input.Pose { pos: BUTTON.add(v3(0.0, 0.0012, 0.062)), rot: math.Quat.from_rotation_x(-std.f32.HALF_PI) }))
+    g.loco.teleport.walls[0] = if g.life { math.Aabb.new(v3(0.0, -90.0, 0.0), v3(0.1, -89.0, 0.1)) } else { around(g.stand) }
+    g.loco.teleport.ground[0] = bxr.interact.Ground { center: math.Vec3.ZERO, half: if g.life { v2(7.0, 6.0) } else { v2(2.9, 2.9) } }
+}
+
+/// Puts the panel beside the table, or beside whoever is small.
+priv fn put_panel(mut g: Game, f: bxr.input.Frame) {
+    if g.menu.moved { return }
+    if g.life && f.mode != bxr.abi.MODE_FLAT { g.menu.holder.bring(f.head); return }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let at = g.stand.point(v3(-0.63, 0.31, 0.02))
+    let size: f32 = 1.12
+    if flat {
+        // Where there is room for it on a page: beside the build, or above it on a tall screen.
+        let p = f.views[0].proj
+        let half = v2(1.0 / std.f32.max(p.x_axis.x, 0.01), 1.0 / std.f32.max(p.y_axis.y, 0.01))
+        let tall = half.x < 0.52
+        let far: f32 = 0.86
+        size = if tall { std.f32.min(half.x * far * 1.8 / WIDE, 1.2) } else { 1.12 }
+        let x = if tall { 0.0 } else { -half.x * far + WIDE * size * 0.5 + 0.03 }
+        // The bar stands still when the pages change, so there has to be room for the tallest.
+        let most: f32 = 0.0
+        for i in 0..3u64 { most = std.f32.max(most, g.menu.pages[i].panel.extent().y / g.menu.pages[i].panel.zoom()) }
+        let y = half.y * far - (most - g.menu.rise) * size - (if tall { 0.055 } else { 0.015 })
+        // As seen from where a page begins, not from where somebody has walked to.
+        at = f.head.point(v3(x, y, -far))
+        g.menu.holder.pin_at(bxr.input.Pose { pos: at, rot: f.head.rot }, size)
+        return
+    }
+    g.menu.holder.pin_at(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) }, size)
+}
+
+priv fn settle(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.since < 1000 { g.since += 1 }
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    // Into the build, and out again, in the dark.
+    g.veil.step(mut w, f.head, 0.0, g.turning, f.dt)
+    if g.turning && g.veil.dark() >= 1.0 {
+        g.turning = false
+        g.life = !g.life
+        g.menu.moved = false
+        put(mut g, mut w)
+        if g.smash.on { g.smash.pick(mut w, mut g.t, if g.life && g.smash.tool == HAMMER { CANNON } else { g.smash.tool }) }
+        let rig = w.rig
+        if f.mode == bxr.abi.MODE_AR { rig = bxr.input.Rig {} } else { rig.stand(f.head, if g.life { v3(0.0, 0.0, if flat { 5.6 } else { 4.2 }) } else { math.Vec3.ZERO }, 0.0) }
+        rig.pos.y = if g.life && flat { 1.3 } else { 0.0 }
+        w.rig = rig
+        g.since = 5
+        g.aspect = 0.0
+    }
+    if g.since == 7 || (flat && g.since == 3) { put_panel(mut g, f) }
+    if flat {
+        let aspect = f.views[0].proj.y_axis.y / std.f32.max(f.views[0].proj.x_axis.x, 0.01)
+        if !g.life && (aspect - g.aspect).abs() > 0.01 {
+            // A tall screen sees less to each side, so it stands further back.
+            g.aspect = aspect
+            let back = std.f32.clamp(1.25 - aspect, 0.0, 0.85)
+            w.rig = bxr.input.Rig { pos: v3(0.0, back * 0.55, back * 1.05) }
+            g.since = 0
+        }
+        // Nobody walks through the table, or off the end of the world.
+        let to = if g.life { v3(std.f32.clamp(f.head.pos.x, -8.0, 8.0), 0.0, std.f32.clamp(f.head.pos.z, -9.0, 9.0)) } else {
+            v3(std.f32.clamp(f.head.pos.x, -1.5, 1.5), 0.0, std.f32.clamp(f.head.pos.z, -0.10, 2.4))
+        }
+        w.rig.pos = w.rig.pos.add(v3(to.x - f.head.pos.x, 0.0, to.z - f.head.pos.z))
+        return
+    }
+    if g.since == 4 {
+        if f.mode == bxr.abi.MODE_VR {
+            let rig = w.rig
+            rig.stand(f.head, math.Vec3.ZERO, 0.0)
+            w.rig = rig
+            g.stand = Spot { pos: v3(FIRST.pos.x, working_height(f.head.pos.y), FIRST.pos.z), yaw: 0.0 }.pose()
+        } else {
+            g.stand = before(f.head, g.floor).pose()
+        }
+        put(mut g, mut w)
+    }
+    if f.mode == bxr.abi.MODE_AR {
+        if floor_of(f) is .Some(y) { if (y - g.floor).abs() > 0.01 { g.floor = y; put(mut g, mut w) } }
+        if !g.chosen && !g.on_real && g.since > 4 && !g.life {
+            if nearest_table(f) is .Some(i) { g.glide = .Some(on_table(f.plane(i), f.head.pos)); g.on_real = true; g.menu.moved = false }
+        }
+    }
+    // The left palm's menu gesture, or the right hand's button, brings the table here.
+    let left = g.tracker.hands[0].menu.down && f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND
+    if g.since > 8 && (left || g.tracker.hands[1].menu.down) && !g.life {
+        g.glide = .Some(before(f.head, g.floor))
+        g.on_real = false
+        g.chosen = true
+        g.menu.moved = false
+    }
+    if g.glide is .Some(to) {
+        let goal = to.pose()
+        let k = bxr.anim.damp_factor(7.0, f.dt)
+        let next = bxr.input.Pose { pos: g.stand.pos.lerp(goal.pos, k), rot: g.stand.rot.nlerp(goal.rot, k) }
+        if next.pos.distance(goal.pos) < 0.001 && next.rot.dot(goal.rot).abs() > 0.99999 { next = goal; g.glide = .None }
+        g.stand = next
+        if !g.life { put(mut g, mut w); put_panel(mut g, f) }
+    }
+}
+
+priv fn walk_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, busy: [bool; 2], holds: [bool; 2]) {
+    if f.mode == bxr.abi.MODE_FLAT || g.turning { return }
+    for i in 0..2u64 {
+        let h = g.tracker.hands[i]
+        let at = g.t.into(h.pinch_point)
+        let near = !g.life && at.x.abs() < TOP.x + 0.1 && at.z.abs() < 0.62 && at.y > -0.2 && at.y < 0.6
+        // A pinch or a trigger near the table is for bricks, and a held one is for the brick.
+        g.loco.mute[i] = busy[i] || holds[i] || (near && h.source == .Hand) || (g.smash.on && h.source == .Hand)
+    }
+    let _ = g.loco.step(mut w, g.tracker, f)
+}
+
+// ── Words ──────────────────────────────────────────────────────────────────────────────────────
+
+/// The line at the top of the panel, and the one before the red button.
+priv fn speak(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let bare = f.has_joints(0) || f.has_joints(1)
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let full = g.t.b.count >= g.t.style.most
+    let all: [u32; 11] = [
+        index(g.menu.mode).to_u32(), if g.life { 1u32 } else { 0 }, if full { 1u32 } else { 0 }, f.mode, if bare { 1u32 } else { 0 }, g.model.at & 15
+        g.model.step, g.smash.shots, g.smash.tool, if g.smash.won { 1u32 } else { 0 }, if g.smash.on { if g.t.stage == .Rewinding { 2u32 } else { 1 } } else { 0 }
+    ]
+    // Words are only put together when they change.
+    if all == g.told { return }
+    g.told = all
+    let first = if g.smash.on && g.smash.shots > 0 { "Rewind" } else if g.smash.on { "Back to building" } else { "Bring it down" }
+    g.plaque.set(mut w, first)
+    g.menu.say(mut w, match g.menu.mode {
+        .Build => if g.life { "Walk in. What you built is as large as a house now." } else if full { "The table is full. Pull something off to go on." } else if flat {
+            "Drag bricks out of the trays. The wheel or R turns them. A right click takes a whole piece."
+        } else if bare { "Pinch one brick, or make a fist for a whole piece. Let go where it glows." } else { "Trigger: one brick. Grip: a whole piece. The stick turns it. Let go where it glows." }
+        .Plans => if g.model.at == NOWHERE { "Choose something to build. Your own build waits for you." } else if g.model.done() {
+            "The ${std.text.ascii_lower_str(g.model.name)} is done! Keep it, or press the red button."
+        } else { "${g.model.name}, step ${g.model.step + 1} of ${g.model.steps}. Put bricks where they glow." }
+        .Smash => if g.t.stage == .Rewinding { "And back it flies." } else if g.smash.won {
+            if g.smash.record { "Down in ${g.smash.shots}! Nobody has done it in fewer." } else { "Down in ${g.smash.shots}. The best is ${g.smash.best[g.smash.tool.to_u64()]}." }
+        } else if g.smash.shots > 0 { "${g.smash.shots} so far. Bring down most of it." } else { how(g.smash.tool, flat, bare) }
+    })
+}
+
+priv fn how(tool: u32, flat: bool, bare: bool) -> str {
+    match tool {
+        0 => if flat { "Click where the hammer should land." } else { "You have a hammer in each hand. Swing!" }
+        1 => if flat { "Click where to shoot." } else if bare { "Point and pinch. Each hand has a cannon." } else { "Point and pull the trigger. Each hand has a cannon." }
+        2 => if flat { "Click where a bomb should go." } else { "Point and shoot. These go off when they land." }
+        _ => if flat { "Drag the ball back and let it go." } else { "Take the ball, pull it back and let it go." }
+    }
+}

@@ -1,0 +1,255 @@
+/// A night's work: who comes and when, what a kill is worth, and when it is over. Only numbers here.
+namespace graveshift
+
+pub const LIVES: u32 = 5
+/// Hours of an ordinary night. The bell-ringer comes in the last.
+pub const HOURS: u32 = 7
+/// Seconds within which the next kill keeps a chain going.
+pub const CHAIN: f32 = 3.2
+/// Seconds between two hours, when the coffins stand open.
+pub const BREAK: f32 = 11.0
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Nobody comes, and guns can be changed.
+    Break
+    /// They come.
+    Hour
+    /// Everybody is down, and time goes slowly for a moment.
+    Last
+    Dawn
+    Lost
+}
+
+/// How many come in an hour, how many may be up at once and how soon after each other they come.
+@derive(Copy)
+pub struct Crowd {
+    pub count: u32
+    pub most: u32
+    pub gap: f32
+    /// Shares of walkers, limpers, runners, crawlers, bearers and lanterns.
+    pub mix: [f32; 6]
+    pub boss: bool = false
+}
+
+/// The crowd of an hour, counted from 1. After the seventh, for as long as somebody holds out, there are
+/// more every time, and every fifth hour the ringer is among them.
+pub fn crowd(hour: u32, endless: bool, gentle: bool) -> Crowd {
+    let c = match hour {
+        0 | 1 => Crowd { count: 10, most: 4, gap: 1.7, mix: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+        2 => Crowd { count: 18, most: 6, gap: 1.6, mix: [0.62, 0.22, 0.0, 0.16, 0.0, 0.0] }
+        3 => Crowd { count: 23, most: 7, gap: 1.35, mix: [0.44, 0.16, 0.28, 0.12, 0.0, 0.0] }
+        4 => Crowd { count: 26, most: 8, gap: 1.3, mix: [0.38, 0.14, 0.18, 0.08, 0.22, 0.0] }
+        5 => Crowd { count: 33, most: 11, gap: 1.0, mix: [0.46, 0.12, 0.12, 0.08, 0.06, 0.16] }
+        6 => Crowd { count: 42, most: 13, gap: 0.85, mix: [0.38, 0.12, 0.20, 0.10, 0.10, 0.10] }
+        7 => Crowd { count: 0, most: 7, gap: 2.4, mix: [0.60, 0.20, 0.12, 0.08, 0.0, 0.0], boss: true }
+        _ => {
+            let n = hour - 7
+            Crowd { count: std.num.min(38 + n * 4, 90), most: std.num.min(12 + n, 16), gap: larger(0.85 - n.to_f32() * 0.05, 0.45), mix: [0.32, 0.10, 0.24, 0.10, 0.12, 0.12] }
+        }
+    }
+    if endless && hour > 7 && hour % 5 == 2 { c.boss = true }
+    if gentle {
+        c.count = (c.count * 7 + 9) / 10
+        c.most = std.num.max(c.most * 6 / 10, 3)
+        c.gap *= 1.45
+    }
+    c
+}
+
+pub fn hour_name(hour: u32) -> str {
+    match hour { 0 | 1 => "Midnight", 2 => "One o'clock", 3 => "Two o'clock", 4 => "Three o'clock", 5 => "Four o'clock", 6 => "Five o'clock", 7 => "The bell-ringer", _ => "Another hour" }
+}
+
+/// What the player hears about an hour before it starts.
+pub fn hour_news(hour: u32) -> str {
+    match hour { 0 | 1 => "Here they come", 2 => "Crawlers keep low", 3 => "Runners", 4 => "Shoot the lids, or round them", 5 => "Lanterns burst", 6 => "All of them", 7 => "Aim for the heart when he rings", _ => "More of them" }
+}
+
+/// What a kill or a limb was worth.
+@derive(Copy)
+pub struct Gain { pub points: u32 = 0, pub head: bool = false, pub chain: u32 = 0, pub times: u32 = 1, pub up: bool = false }
+
+pub struct Night {
+    pub endless: bool
+    pub gentle: bool
+    pub hour: u32 = 1
+    pub phase: Phase = .Break
+    /// Seconds in this phase.
+    pub t: f32 = 0.0
+    /// Seconds of play in all.
+    pub time: f32 = 0.0
+    pub score: u32 = 0
+    pub lives: u32 = LIVES
+    pub kills: u32 = 0
+    pub heads: u32 = 0
+    /// Kills so far without a pause, and the most there were.
+    pub chain: u32 = 0
+    pub longest: u32 = 0
+    /// Seconds left to add another.
+    pub left: f32 = 0.0
+    /// Who still has to come in this hour.
+    pub owed: u32 = 0
+    /// The ringer has still to come.
+    pub ringer: bool = false
+    /// The ringer is up, so his people keep coming.
+    pub ringing: bool = false
+    pub hurt: u32 = 0
+    /// Hits taken in this hour.
+    hurt_now: u32 = 0
+    wait: f32 = 0.0
+    first: u32 = 0
+    /// How long this break lasts.
+    pub rest: f32 = BREAK
+    rng: bxr.anim.Rng
+}
+
+pub fn Night.new(endless: bool, gentle: bool, seed: u64) -> Night {
+    // The first break is only long enough to see where one is.
+    Night { endless, gentle, rest: 1.2, rng: bxr.anim.Rng.new(seed) }
+}
+
+/// What the points are multiplied by: one more for every three kills in a chain, up to eight.
+pub fn Night.times(n: Night) -> u32 { std.num.min(1 + n.chain / 3, 8) }
+
+pub fn Night.over(n: Night) -> bool { n.phase == .Dawn || n.phase == .Lost }
+
+/// How far the night has gone, 0 to 1.
+pub fn Night.passed(n: Night) -> f32 { smaller((n.hour - 1).to_f32() / (HOURS - 1).to_f32(), 1.0) }
+
+priv fn Night.enter(mut n: Night, p: Phase) {
+    n.phase = p
+    n.t = 0.0
+}
+
+/// Moves time on. `dt` is in the time of the dead, `real` in the player's. `up` is how many are on their
+/// feet. Returns who comes now.
+pub fn Night.step(mut n: Night, up: u64, room: u64, dt: f32, real: f32) -> Option<bxr.arms.Kind> {
+    n.t += real
+    n.time += real
+    if n.phase == .Hour {
+        n.left -= dt
+        if n.left <= 0.0 { n.chain = 0 }
+    }
+    match n.phase {
+        .Break => { if n.t >= n.rest { n.begin() }; .None }
+        .Hour => {
+            let c = crowd(n.hour, n.endless, n.gentle)
+            if n.owed == 0 && !n.ringer && !n.ringing && up == 0 { n.enter(.Last); return .None }
+            n.wait -= dt
+            if n.wait > 0.0 { return .None }
+            if n.ringer {
+                n.ringer = false
+                n.ringing = true
+                n.wait = 5.0
+                return .Some(.Ringer)
+            }
+            let most = std.num.min(c.most.to_u64(), room)
+            if n.owed == 0 || up >= most { return .None }
+            n.owed -= 1
+            n.first += 1
+            // The first three come up together, right in front, and later ones in twos and threes.
+            n.wait = if n.hour == 1 && n.first < 3 { 0.35 } else if n.rng.unit() < 0.22 { 0.25 } else { c.gap * n.rng.range(0.65, 1.35) }
+            // Nobody waits long for the next one when all are down.
+            if up <= 1 { n.wait = smaller(n.wait, 0.5) }
+            .Some(n.pick(c))
+        }
+        .Last => {
+            if n.t > 1.6 {
+                if n.hour >= HOURS && !n.endless { n.enter(.Dawn) } else {
+                    n.hour += 1
+                    n.rest = BREAK
+                    n.enter(.Break)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Starts the hour that comes after the break.
+pub fn Night.begin(mut n: Night) {
+    let c = crowd(n.hour, n.endless, n.gentle)
+    n.owed = c.count
+    n.ringer = c.boss
+    n.ringing = false
+    n.first = 0
+    n.wait = 0.0
+    n.hurt_now = 0
+    n.enter(.Hour)
+}
+
+priv fn Night.pick(mut n: Night, c: Crowd) -> bxr.arms.Kind {
+    // Something new is the first to come in its hour.
+    if n.first == 2 {
+        match n.hour { 2 => return .Crawler, 3 => return .Runner, 4 => return .Bearer, 5 => return .Lantern, _ => {} }
+    }
+    let u = n.rng.unit()
+    let kinds = [bxr.arms.Kind.Walker, bxr.arms.Kind.Limper, bxr.arms.Kind.Runner, bxr.arms.Kind.Crawler, bxr.arms.Kind.Bearer, bxr.arms.Kind.Lantern]
+    for i in 0..6u64 {
+        u -= c.mix[i]
+        if u < 0.0 { return kinds[i] }
+    }
+    .Walker
+}
+
+/// The ringer calls for more.
+pub fn Night.call(mut n: Night, more: u32) {
+    n.owed += more
+    n.wait = 0.0
+}
+
+/// One of them is down for good.
+pub fn Night.kill(mut n: Night, kind: bxr.arms.Kind, head: bool, far: f32) -> Gain {
+    let before = n.times()
+    n.chain = if n.left > 0.0 { n.chain + 1 } else { 1 }
+    n.left = CHAIN
+    n.longest = std.num.max(n.longest, n.chain)
+    n.kills += 1
+    if head { n.heads += 1 }
+    if kind == .Ringer { n.ringing = false; n.owed = 0 }
+    let worth: u32 = match kind { .Walker => 100, .Limper => 120, .Runner => 180, .Crawler => 140, .Bearer => 200, .Lantern => 160, .Ringer => 5000 }
+    // Over eight metres away is worth more, up to double.
+    let long = 1.0 + unit((far - 8.0) / 14.0)
+    let times = n.times()
+    let points = ((worth + if head { 150 } else { 0 }).to_f32() * long / 10.0).to_u32() * 10 * times
+    n.score += points
+    Gain { points, head, chain: n.chain, times, up: times > before }
+}
+
+/// A limb came off. It keeps a chain alive.
+pub fn Night.limb(mut n: Night) -> u32 {
+    if n.chain > 0 { n.left = larger(n.left, CHAIN * 0.6) }
+    let points = 20 * n.times()
+    n.score += points
+    points
+}
+
+/// A blow landed: one candle goes out. True if it was the last.
+pub fn Night.blow(mut n: Night) -> bool {
+    if n.over() || n.lives == 0 { return false }
+    n.lives -= 1
+    n.hurt += 1
+    n.hurt_now += 1
+    n.chain = 0
+    n.left = 0.0
+    if n.lives > 0 { return false }
+    n.enter(.Lost)
+    true
+}
+
+/// Points for an hour that is over, and a candle lit again. An hour without a blow is worth twice as much.
+pub fn Night.reward(mut n: Night) -> (u32, bool) {
+    let clean = n.hurt_now == 0
+    let points = 500 * n.hour * if clean { 2 } else { 1 }
+    n.score += points
+    if n.lives < LIVES { n.lives += 1 }
+    n.chain = 0
+    (points, clean)
+}
+
+/// Whether a gun may be had yet: the shotgun after the first hour, the machine pistols after the third.
+pub fn Night.has(n: Night, gun: bxr.arms.Gun) -> bool {
+    match gun { .Revolver => true, .Shotgun => n.hour > 1, .Machine => n.hour > 3 }
+}

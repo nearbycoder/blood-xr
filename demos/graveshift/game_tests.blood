@@ -1,0 +1,302 @@
+namespace graveshift
+
+const DT: f32 = 1.0 / 90.0
+
+/// A player made of numbers: a head and two controllers, or a mouse. It sees only where things are.
+struct Player {
+    w: bxr.World
+    g: Game
+    f: bxr.input.Frame
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+    ticks: u64
+}
+
+fn player(mode: u32, eye: f32) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0f32)
+    let f = bxr.input.Frame.decode(blank)
+    f.mode = mode
+    f.beat = bxr.abi.NO_BEAT
+    f.view_count = 1
+    f.head = bxr.input.Pose { pos: v3(0.0, eye, 0.0), rot: math.Quat.IDENTITY }
+    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 300.0) }
+    for i in 0..2u64 {
+        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
+        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+    }
+    let p = Player {
+        w, g, f, out: Vec.filled(bxr.abi.OUT_WORDS, 0u32), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 8192, 0.0f32)
+        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0u32), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0u32)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0f32), ticks: 0
+    }
+    for i in 0..2u64 { point(mut p, i, v3(if i == 0 { -0.3 } else { 0.3 }, eye - 0.5, -2.5)) }
+    for _ in 0..40u64 { frame(mut p) }
+    p
+}
+
+/// One frame, as `exports.blood` runs it.
+fn frame(mut p: Player) {
+    p.f.dt = DT
+    p.f.time += DT
+    p.ticks += 1
+    let f = p.f
+    p.w.rig.apply(mut f)
+    p.w.begin()
+    update(mut p.g, mut p.w, f)
+    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+
+/// Points hand `i`, or the mouse, at a place in the world.
+fn point(mut p: Player, i: u64, place: math.Vec3) {
+    let at = p.w.rig.point_to_room(place)
+    if p.f.mode == bxr.abi.MODE_FLAT {
+        let d = at.sub(p.f.head.pos)
+        p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
+        return
+    }
+    let hand = v3(if i == 0 { -0.18 } else { 0.18 }, p.f.head.pos.y - 0.32, -0.32)
+    // The barrel is above the hand.
+    let rot = bxr.anim.look_rotation(at.sub(hand.add(v3(0.0, 0.07, 0.0))).normalize_or_zero(), math.Vec3.Y)
+    p.f.hands[i].aim = bxr.input.Pose { pos: hand, rot }
+    p.f.hands[i].grip = p.f.hands[i].aim
+}
+
+fn trigger(mut p: Player, i: u64, on: bool) {
+    p.f.hands[i].trigger = if on { 1.0 } else { 0.0 }
+    p.f.hands[i].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+
+/// Where a button is, in the world.
+fn button(p: Player, act: Act) -> math.Vec3 {
+    for wire in p.g.menu.wires {
+        if wire.screen != p.g.menu.screen || wire.act != act { continue }
+        let panel = p.g.menu.panels[index(wire.screen)]
+        let r = panel.rect(wire.id)
+        return panel.pose().point(v3(r.x, r.y, 0.0))
+    }
+    assert false
+    math.Vec3.ZERO
+}
+
+/// Waits a moment, points at a button and presses it as anyone would.
+fn press(mut p: Player, act: Act) {
+    trigger(mut p, 0, false)
+    trigger(mut p, 1, false)
+    for _ in 0..45u64 { frame(mut p) }
+    let at = button(p, act)
+    for _ in 0..14u64 {
+        // A menu is pressed along the hand, not along the barrel.
+        let from = if p.f.mode == bxr.abi.MODE_FLAT { at } else { at.add(v3(0.0, 0.07, 0.0)) }
+        point(mut p, 1, from)
+        frame(mut p)
+    }
+    trigger(mut p, 1, true)
+    for _ in 0..6u64 { frame(mut p) }
+    trigger(mut p, 1, false)
+    for _ in 0..4u64 { frame(mut p) }
+}
+
+/// Shoots at whoever is nearest, a hand each, about as fast as a person: a third of the time at the head.
+/// `skill` is how many frames pass between two shots of a hand.
+fn fight(mut p: Player, skill: u64) {
+    let flat = p.f.mode == bxr.abi.MODE_FLAT
+    let eye = v3(0.0, 1.6, 0.0)
+    for i in 0..2u64 {
+        if flat && i == 0 { continue }
+        let best: Option<math.Vec3> = .None
+        let least: f32 = 99.0
+        for d in p.g.horde.dead {
+            if !d.stands() || (d.state == .Rising && d.t < 1.0) { continue }
+            let far = d.joints[bxr.arms.NECK].distance(eye) + if !flat && (d.pos.x < 0.0) != (i == 0) { 3.0 } else { 0.0 }
+            if far >= least { continue }
+            least = far
+            let chest = d.joints[bxr.arms.NECK].lerp(d.joints[bxr.arms.PELVIS], 0.4)
+            best = .Some(if d.kind == .Ringer { d.heart() } else if d.kind == .Bearer || p.ticks / 90 % 3 == 0 { d.joints[bxr.arms.HEAD] } else { chest })
+        }
+        for k in 0..3u64 { if p.g.night.phase == .Break && p.g.place.offers(k) && p.g.arms.held[i].gun != bxr.arms.GUNS[k] && k > p.g.arms.held[i].gun.index() { best = .Some(gun_place(k)) } }
+        let at = best ?? { trigger(mut p, i, false); continue }
+        let beat = (p.ticks + i * skill / 2) % skill
+        // Nobody hits every time: two shots in five go wide.
+        let wide = p.g.night.phase == .Hour && (p.ticks + i * skill / 2) / skill % 5 < 2
+        point(mut p, i, if wide { at.add(v3(0.9, 0.5, 0.0)) } else { at })
+        let machine = p.g.arms.held[i].gun == .Machine
+        trigger(mut p, i, if machine { beat < skill * 2 / 3 } else { beat < 5 })
+    }
+}
+
+test "somebody who can shoot sees the dawn, and the score is kept" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    assert p.g.stage == .Playing && !p.g.menu.up()
+    assert tool(mut p.g, mut p.w, "@busy", "{}") == "the night"
+    let first: f32 = 0.0
+    let both = false
+    for _ in 0..90 * 700u64 {
+        fight(mut p, 62)
+        frame(mut p)
+        if first == 0.0 && p.g.night.kills > 0 { first = p.g.night.time }
+        if p.g.arms.held[0].gun != .Revolver && p.g.arms.held[1].gun != .Revolver { both = true }
+        if p.g.stage == .Over { break }
+    }
+    let n = p.g.night
+    let _ = dbg((n.time, n.hour, n.score, n.lives))
+    let _ = dbg((n.kills, n.heads, n.longest, first))
+    assert n.phase == .Dawn && p.g.menu.screen == .Results
+    // The first of them is down within ten seconds.
+    assert first < 10.0
+    assert both
+    assert n.time > 240.0 && n.time < 520.0
+    assert p.g.best[0] == n.score && p.w.saved("night") is .Some(_)
+}
+
+test "somebody who does nothing loses, and can start again" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    for _ in 0..90 * 200u64 {
+        frame(mut p)
+        if p.g.stage == .Over { break }
+    }
+    let _ = dbg((p.g.night.time, p.g.night.kills))
+    assert p.g.stage == .Over && p.g.night.phase == .Lost && p.g.menu.screen == .Results
+    assert p.g.night.time > 20.0
+    press(mut p, .Again)
+    assert p.g.stage == .Playing && p.g.night.lives == LIVES && p.g.horde.standing() <= 3
+}
+
+test "a page can be played with a mouse alone" {
+    let p = player(bxr.abi.MODE_FLAT, 1.6)
+    press(mut p, .PlayNight)
+    assert p.g.stage == .Playing
+    for _ in 0..90 * 70u64 {
+        fight(mut p, 26)
+        frame(mut p)
+        // Nobody comes from where a page can't look.
+        for d in p.g.horde.dead { if d.stands() { assert std.f32.atan2(d.pos.x, PAGE_BACK - d.pos.z).abs() < 0.95 } }
+    }
+    let _ = dbg((p.g.night.hour, p.g.night.kills, p.g.night.lives))
+    assert p.g.night.hour >= 2 && p.g.night.lives >= 3
+}
+
+test "nothing moves while it is paused, and a count comes before it goes on" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    for _ in 0..500u64 { frame(mut p) }
+    assert p.g.horde.standing() > 0
+    // The headset's own menu.
+    p.f.menu_open = true
+    frame(mut p)
+    p.f.menu_open = false
+    assert p.g.paused && p.g.menu.screen == .Pause
+    let who: u64 = 0
+    for i in 0..p.g.horde.dead.len() { if p.g.horde.dead[i].stands() { who = i } }
+    let at = p.g.horde.dead[who].pos
+    let time = p.g.night.time
+    for _ in 0..100u64 { frame(mut p) }
+    assert p.g.horde.dead[who].pos == at && p.g.night.time == time
+    press(mut p, .Resume)
+    assert !p.g.paused && p.g.count > 0.0
+    for _ in 0..90 * 3u64 { frame(mut p) }
+    assert p.g.count == 0.0 && p.g.night.time > time
+}
+
+test "a menu never takes the shot that was still being fired" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    trigger(mut p, 1, true)
+    for _ in 0..30u64 { frame(mut p) }
+    set_paused(mut p.g, mut p.w, true)
+    for _ in 0..5u64 { frame(mut p) }
+    let at = button(p, .Resume).add(v3(0.0, 0.07, 0.0))
+    for _ in 0..60u64 { point(mut p, 1, at); frame(mut p) }
+    trigger(mut p, 1, false)
+    for _ in 0..10u64 { frame(mut p) }
+    assert p.g.paused
+    let shots = p.g.arms.shots
+    trigger(mut p, 1, true)
+    for _ in 0..4u64 { frame(mut p) }
+    trigger(mut p, 1, false)
+    for _ in 0..4u64 { frame(mut p) }
+    assert !p.g.paused && p.g.arms.shots == shots
+}
+
+test "in a room there is only the tomb, and the dead come from the floor" {
+    let p = player(bxr.abi.MODE_AR, 1.5)
+    press(mut p, .PlayNight)
+    for _ in 0..90 * 9u64 { frame(mut p) }
+    let up = p.g.horde.standing()
+    assert up > 0
+    for d in p.g.horde.dead { if d.stands() { assert std.f32.hypot(d.pos.x, d.pos.z) < 4.6 && d.pos.y == 0.0 } }
+    assert !p.w.shown(p.g.place.scenery[0]) && p.w.shown(p.g.place.tomb)
+}
+
+test "a rebuild goes on with the same hour, score and guns" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .PlayNight)
+    p.g.night.hour = 4
+    p.g.night.score = 12_340
+    p.g.night.lives = 2
+    let _ = tool(mut p.g, mut p.w, "guns", "{\"gun\":\"shotgun\",\"hand\":\"left\"}")
+    let packed = keep(p.g)
+    let q = player(bxr.abi.MODE_VR, 1.6)
+    assert tool(mut q.g, mut q.w, "@load", packed) == "loaded"
+    for _ in 0..200u64 { frame(mut q) }
+    assert q.g.stage == .Playing && q.g.night.hour == 4 && q.g.night.score >= 12_340 && q.g.night.lives == 2
+    assert q.g.arms.held[0].gun == .Shotgun && q.g.arms.held[1].gun == .Revolver
+}
+
+test "an agent can send the dead, hand out guns and change settings" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    assert tool(mut p.g, mut p.w, "raise", "{\"kind\":\"runner\"}").contains("Nobody is playing")
+    let _ = tool(mut p.g, mut p.w, "night", "{\"action\":\"start\",\"endless\":true}")
+    // In the same breath, before the night has begun.
+    assert tool(mut p.g, mut p.w, "guns", "{\"gun\":\"machine pistol\",\"hand\":\"right\"}").contains("There")
+    assert tool(mut p.g, mut p.w, "raise", "{\"kind\":\"crawler\"}").contains("on the way")
+    frame(mut p)
+    assert p.g.stage == .Playing && p.g.night.endless
+    assert p.g.arms.held[0].gun == .Revolver && p.g.arms.held[1].gun == .Machine
+    let _ = tool(mut p.g, mut p.w, "raise", "{\"kind\":\"bell-ringer\",\"count\":1}")
+    for _ in 0..90 * 12u64 { frame(mut p) }
+    assert p.g.ringer is .Some(_)
+    // He has rung by now, and his heart shows while he does.
+    let seen = false
+    for _ in 0..90 * 6u64 { frame(mut p); if p.g.ringer is .Some(i) { if p.g.horde.dead[i].open { seen = true } } }
+    assert seen
+    let _ = tool(mut p.g, mut p.w, "blood", "{\"amount\":\"little\"}")
+    assert p.g.set.blood == 0 && p.w.saved("blood") == .Some("0")
+    let _ = tool(mut p.g, mut p.w, "setting", "{\"name\":\"gentle\",\"to\":\"on\"}")
+    assert p.g.set.gentle
+    assert tool(mut p.g, mut p.w, "night", "{\"action\":\"score\"}").contains("endless night")
+}
+
+test "a crowded hour allocates nothing once it is warm, and stays inside the budget" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    p.g.set.blood = 2
+    press(mut p, .PlayNight)
+    p.g.night.hour = 6
+    p.g.night.begin()
+    p.g.arms.give(0, .Machine)
+    p.g.arms.give(1, .Shotgun)
+    for _ in 0..900u64 { fight(mut p, 24); p.g.night.lives = 5; frame(mut p) }
+    let before = std.perf.heap_allocs()
+    let draws: u32 = 0
+    let triangles: u32 = 0
+    let crowd: u64 = 0
+    for i in 0..3000u64 {
+        // Lets them gather, then shoots.
+        if i % 900 < 500 { trigger(mut p, 0, false); trigger(mut p, 1, false) } else { fight(mut p, 24) }
+        p.g.night.lives = 5
+        p.g.night.owed = 20
+        frame(mut p)
+        draws = std.num.max(draws, p.out[bxr.abi.OUT_DRAWS])
+        triangles = std.num.max(triangles, p.out[bxr.abi.OUT_TRIANGLES])
+        crowd = std.num.max(crowd, p.g.horde.shown())
+    }
+    let _ = dbg((draws, triangles, crowd, std.perf.heap_allocs() - before))
+    assert std.perf.heap_allocs() == before
+    assert draws < 150 && triangles < 300_000
+}
