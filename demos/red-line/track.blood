@@ -1,0 +1,214 @@
+/// The line: where the rails run, how they bend and climb, and how fast the carriage goes on them.
+///
+/// It is a list of stretches. Each eases into its bend and its slope and out again, so nothing about the
+/// ride ever changes with a jerk, and a test can hold it to that.
+namespace red_line
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn clamp01(t: f32) -> f32 { if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t } }
+/// 0 below `a`, 1 above `b`, and smooth between them.
+fn ramp(a: f32, b: f32, t: f32) -> f32 { let k = clamp01((t - a) / (b - a)); k * k * (3.0 - 2.0 * k) }
+
+/// `turn` is in radians to the left, `rise` in metres.
+@derive(Copy)
+priv struct Stretch { long: f32, turn: f32, rise: f32 }
+priv fn go(long: f32, turn: f32, rise: f32) -> Stretch { Stretch { long, turn, rise } }
+
+// Metres along the line at which each room begins. A set of doors hangs at every one of them.
+pub const GALLERY: f32 = 12.0
+pub const BANQUET: f32 = 44.0
+pub const BEND: f32 = 68.0
+pub const MIRRORS: f32 = 80.0
+pub const RAMP: f32 = 104.0
+pub const CRYPT: f32 = 118.0
+pub const CLIMB: f32 = 146.0
+pub const WEB: f32 = 158.0
+pub const PASSAGE: f32 = 182.0
+pub const ORGAN: f32 = 192.0
+pub const LIFT: f32 = 218.0
+pub const DROP: f32 = 238.0
+pub const NAVE: f32 = 314.0
+pub const WAYOUT: f32 = 376.0
+/// The line ends where it began: the carriage stands at `STOP` from the start of the station, and at the end
+/// it stands as far into the same station, which has been put there meanwhile.
+pub const HOME: f32 = 400.0
+pub const STOP: f32 = 6.0
+pub const END: f32 = 406.0
+
+/// Where the carriage waits by itself, while something is played for it.
+pub const TOAST: f32 = 56.5
+pub const TOCCATA: f32 = 201.0
+pub const BRINK: f32 = 233.5
+pub const ALTAR: f32 = 363.0
+
+priv const STRETCHES: u64 = 18
+priv const LINE: [Stretch; 18] = [
+    go(12.0, 0.0, 0.0)
+    // The gallery, there and back again.
+    go(16.0, 0.75, 0.0)
+    go(16.0, -0.35, 0.0)
+    go(24.0, 0.0, 0.0)
+    go(12.0, -0.80, 0.0)
+    go(24.0, 0.0, 0.0)
+    go(14.0, 0.70, -1.5)
+    go(28.0, 0.0, 0.0)
+    go(12.0, -0.65, 1.5)
+    go(24.0, 0.0, 0.0)
+    go(10.0, 0.45, 0.0)
+    go(26.0, 0.0, 0.0)
+    // Up in the dark, and over.
+    go(12.0, 0.0, 3.0)
+    go(8.0, 0.0, 0.0)
+    go(30.0, 0.0, -6.6)
+    go(46.0, 0.85, 0.0)
+    go(62.0, 0.0, 0.0)
+    go(40.0, -0.5, 0.0),
+]
+
+/// Metres between the places that are worked out beforehand.
+priv const STEP: f32 = 0.25
+
+@derive(Copy)
+priv struct Place { pos: math.Vec3, heading: f32, slope: f32, bend: f32 }
+
+pub struct Track { priv places: Vec<Place> }
+
+/// Where something on the line is, and how the line runs there.
+@derive(Copy)
+pub struct Spot {
+    pub pos: math.Vec3
+    /// A turn about +Y, 0 along -Z.
+    pub heading: f32
+    /// Metres up for each metre along.
+    pub slope: f32
+    /// Radians to the left for each metre.
+    pub bend: f32
+}
+
+pub fn Track.new() -> Track {
+    let places: Vec<Place> = []
+    let at = math.Vec3.ZERO
+    let heading: f32 = 0.0
+    for i in 0..STRETCHES {
+        let s = LINE[i]
+        let n = (s.long / STEP + 0.5).to_u64()
+        for k in 0..n {
+            let u = (k.to_f32() + 0.5) / n.to_f32()
+            // A bend that grows from nothing and dies away again.
+            let ease = 1.0 - std.f32.cos(u * std.f32.TAU)
+            let bend = s.turn / s.long * ease
+            let slope = s.rise / s.long * ease
+            places.push(Place { pos: at, heading, slope, bend })
+            let (sn, cs) = std.f32.sin_cos(heading + bend * STEP * 0.5)
+            at = at.add(v3(-sn * STEP, slope * STEP, -cs * STEP))
+            heading += bend * STEP
+        }
+    }
+    places.push(Place { pos: at, heading, slope: 0.0, bend: 0.0 })
+    Track { places }
+}
+
+pub fn Track.at(t: Track, metres: f32) -> Spot {
+    let last = t.places.len() - 1
+    let x = metres / STEP
+    if x < 0.0 {
+        let p = t.places[0]
+        return Spot { pos: p.pos.add(v3(0.0, 0.0, -metres)), heading: 0.0, slope: 0.0, bend: 0.0 }
+    }
+    let i = std.num.min(x.to_u64(), last - 1)
+    let u = x - i.to_f32()
+    let a = t.places[i]
+    let b = t.places[i + 1]
+    if u > 1.0 {
+        let on = math.Quat.from_rotation_y(b.heading).mul_vec3(math.Vec3.NEG_Z)
+        return Spot { pos: b.pos.add(on.scale((u - 1.0) * STEP)), heading: b.heading, slope: 0.0, bend: 0.0 }
+    }
+    Spot { pos: a.pos.lerp(b.pos, u), heading: between(a.heading, b.heading, u), slope: between(a.slope, b.slope, u), bend: between(a.bend, b.bend, u) }
+}
+
+/// A level frame on the line: +X to the right of the rails, -Z along them.
+pub fn Track.frame(t: Track, metres: f32) -> bxr.input.Pose {
+    let s = t.at(metres)
+    bxr.input.Pose { pos: s.pos, rot: math.Quat.from_rotation_y(s.heading) }
+}
+
+@derive(Copy)
+priv struct Pace { at: f32, speed: f32 }
+priv fn pace(at: f32, speed: f32) -> Pace { Pace { at, speed } }
+
+priv const PACES: u64 = 24
+/// Metres a second along the line. Between two of these the speed is between them too.
+priv const SPEEDS: [Pace; 24] = [
+    pace(0.0, 1.15)
+    pace(14.0, 1.35)
+    pace(20.0, 1.7)
+    pace(42.0, 1.7)
+    pace(48.0, 1.35)
+    pace(66.0, 1.6)
+    pace(78.0, 1.7)
+    pace(83.0, 1.25)
+    pace(101.0, 1.25)
+    pace(108.0, 1.9)
+    pace(118.0, 1.5)
+    pace(142.0, 1.5)
+    pace(150.0, 1.8)
+    pace(162.0, 1.15)
+    pace(180.0, 1.25)
+    pace(190.0, 1.7)
+    pace(219.0, 1.5)
+    pace(237.0, 1.35)
+    pace(248.0, 4.2)
+    pace(262.0, 7.2)
+    pace(306.0, 7.0)
+    pace(318.0, 5.4)
+    pace(340.0, 1.9)
+    pace(406.0, 1.35),
+]
+
+/// What the line asks for at a place, before anybody has a say in it.
+pub fn wish(metres: f32) -> f32 {
+    let i: u64 = 1
+    while i < PACES - 1 && SPEEDS[i].at < metres { i += 1 }
+    let a = SPEEDS[i - 1]
+    let b = SPEEDS[i]
+    between(a.speed, b.speed, clamp01((metres - a.at) / (b.at - a.at)))
+}
+
+/// The gentle ride takes the edge off the fast run and leaves the rest nearly as it is.
+pub fn gentle_wish(metres: f32) -> f32 { let v = wish(metres); if v <= 1.4 { v } else { 1.4 + (v - 1.4) * 0.42 } }
+
+/// How fast one can be here and still stop at `stop` without anybody feeling a jolt.
+pub fn may_go(metres: f32, stop: f32, brake: f32) -> f32 {
+    let left = stop - metres
+    if left <= 0.0 { 0.0 } else { std.f32.sqrt(2.0 * brake * left) }
+}
+
+/// The rails and what they lie on, from one place to another, in the world. The sleepers are apart from the
+/// rails, because they are painted differently.
+pub fn Track.rails(t: Track, from: f32, to: f32, back: bxr.input.Pose) -> (bxr.geo.Mesh, bxr.geo.Mesh) {
+    let iron = bxr.geo.Mesh.new()
+    for side in [-0.36f32, 0.36] {
+        let path: Vec<math.Vec3> = []
+        let n = std.num.max(((to - from) / 0.6).to_u64(), 1)
+        for i in 0..=n {
+            let f = t.frame(between(from, to, i.to_f32() / n.to_f32()))
+            path.push(to_local(back, f.point(v3(side, 0.03, 0.0))))
+        }
+        iron.append(bxr.geo.tube(path, 0.032, 6))
+    }
+    let wood = bxr.geo.Mesh.new()
+    let plank = bxr.geo.cuboid(v3(1.15, 0.07, 0.17))
+    let k = std.f32.ceil(from / 0.62)
+    while k * 0.62 < to {
+        let s = t.at(k * 0.62)
+        let turn = math.Quat.from_rotation_y(s.heading).mul(math.Quat.from_rotation_x(std.f32.atan(s.slope)))
+        wood.append(plank, math.Transform.from_rotation_translation(back.rot.conjugate().mul(turn), to_local(back, s.pos.add(v3(0.0, -0.04, 0.0)))))
+        k += 1.0
+    }
+    (iron, wood)
+}
+
+fn to_local(f: bxr.input.Pose, p: math.Vec3) -> math.Vec3 { f.rot.conjugate().mul_vec3(p.sub(f.pos)) }
