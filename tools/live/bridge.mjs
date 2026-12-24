@@ -430,7 +430,7 @@ export class Bridge extends EventEmitter {
   #runs(peer, { experience, build, world }) {
     peer.experience = experience;
     peer.build = clip(build, 40);
-    peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300) } : null;
+    peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300), web: Array.isArray(world.web) ? world.web.filter((k) => k === 'name' || k === 'about') : [] } : null;
   }
 
   /** It may have missed a rebuild while it was away, or elsewhere. */

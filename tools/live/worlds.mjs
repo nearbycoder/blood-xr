@@ -114,7 +114,7 @@ export class HomeWorlds {
     if (value.gone) this.#write(file, { id: which, at: value.at, name: '', gone: true });
     else {
       const { changes, code, saves, stand } = checked({ ...value, v: 1, start: 'blank' });
-      this.#write(file, { id: which, name: line(value.name, MOST.name), at: value.at, changes, code, saves, stand });
+      this.#write(file, { id: which, name: line(value.name, MOST.name), at: value.at, ...(value.web === true && { web: true }), changes, code, saves, stand });
     }
     // The oldest make room, as they do on the device.
     const all = this.versions(id).sort((a, b) => b.at - a.at);

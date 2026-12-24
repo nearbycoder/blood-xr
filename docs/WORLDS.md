@@ -84,6 +84,7 @@ Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
 | `saves` | What the world's own code saved with `World.save`. In a world of your own that belongs to that world |
 | `stand` | Where you begin and which way you face, or null |
 | `picture` | A small WebP |
+| `web` | Which of `name` and `about` an agent wrote that had read web pages, `["name"]`; most worlds have none. You see the text, and other agents are told that they can't. [Why](AGENTS-IN-WORLD.md#pages-from-the-web) |
 
 `changes` is a state, not a list of steps, so opening a world doesn't depend on the order or timing of what was done in it.
 

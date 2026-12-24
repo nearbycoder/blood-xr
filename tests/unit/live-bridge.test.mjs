@@ -197,7 +197,8 @@ test('a page that goes on to a world of the person\'s own stays the same page', 
   const opened = once('opened');
   socket.write(frame(JSON.stringify({ type: 'opened', experience: 'hello', build: '', world: { id: 'a'.repeat(90), name: 'n'.repeat(90), about: 7, more: 'x' } })));
   assert.equal(await opened, peer);
-  assert.deepEqual([peer.world.id.length, peer.world.name.length, Object.keys(peer.world)], [40, 60, ['id', 'name', 'about']]);
+  assert.deepEqual([peer.world.id.length, peer.world.name.length, Object.keys(peer.world)], [40, 60, ['id', 'name', 'about', 'web']]);
+  assert.deepEqual(peer.world.web, []);
   assert.deepEqual([bridge.peers.length, left], [1, 0]);
 });
 

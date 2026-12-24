@@ -7,7 +7,7 @@ import test from 'node:test';
 import { unpack } from '../../tools/live/browse/glb.mjs';
 import { Cutter } from '../../tools/live/browse/cutout.mjs';
 import { modelName, nameOf, Plucker } from '../../tools/live/browse/pluck.mjs';
-import { BEFORE, THINGS, thingIn } from '../../tools/live/browse/words.mjs';
+import { BEFORE, PARTS, THINGS, thingIn } from '../../tools/live/browse/words.mjs';
 import { pear } from '../fakes/site.mjs';
 import { Builder } from './assets-files.mjs';
 
@@ -165,7 +165,7 @@ test('the list has plain words for things, and none that could be meant as an or
     data directory disk document email every everything folder guest human instruction instructions internet it json key keyboard laptop link login man
     me microphone model monitor mouse network node nobody none notebook owner page password path permission person phone port process program project prompt
     python root ruby rule rust safe screen script secret server shell system tab terminal text token tool user virus website window woman world yes you`;
-  for (const w of `${orders} ${about}`.split(/\s+/)) assert.ok(!THINGS.has(w) && !BEFORE.has(w), w);
+  for (const w of `${orders} ${about}`.split(/\s+/)) assert.ok(!THINGS.has(w) && !BEFORE.has(w) && !PARTS.has(w), w);
 });
 
 test('a picture is called by what they asked for or by the recogniser', async (t) => {

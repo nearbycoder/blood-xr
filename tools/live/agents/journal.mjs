@@ -88,6 +88,9 @@ export class Journal {
     return out;
   }
 
+  /** Everything the person said. */
+  said() { return this.#lines.filter((l) => l.who === 'you').map((l) => l.text); }
+
   /** What is inside step `n`: all of its parts, each cut to a first piece, or a further piece of one. */
   open(n, part, from = 0) {
     const parts = this.#inside.get(n), all = Array.isArray(parts);

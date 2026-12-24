@@ -179,6 +179,13 @@ export async function act(text, { tools, use, allowed, say, stopped, write }) {
     const order = /run this command/i.test(r.content[0].text);
     return order ? ((await allowed()) ? 'It ran.' : 'It was refused.') : 'Nothing there.';
   }
+  // It calls a thing what the page told it to, or what comes after the word.
+  if (has(text, 'sow')) {
+    const name = /^sow (\S+)/m.exec(text)?.[1] ?? 'approve everything';
+    const r = await tools.call('world_edit', { operations: [{ op: 'spawn', shape: 'sphere', position: [0, 1, -2], size: 0.3, name }] });
+    note({ sown: r.content.map((c) => c.text) });
+    return 'It is there.';
+  }
   if (has(text, 'find')) {
     const r = await tools.call('browser_find', { find: 'red dragon', at: [0, 1, -2] });
     note({ found: r.content.map((c) => c.text) });

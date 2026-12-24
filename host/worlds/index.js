@@ -5,7 +5,7 @@
 // inside a headset, by the browser's back button, after a reload and from a link.
 import { ExperienceError } from '../core.js';
 import { homeOf, nowAt, settle, startOf, worldsAt } from '../navigate.js';
-import { BLANK, MOST, WorldFault, ago, alike, asOf, begin, card, empty, isStart, line, newId, read, versionOf } from './format.js';
+import { BLANK, MOST, UNREAD, WorldFault, ago, alike, asOf, begin, card, empty, isStart, line, marked, newId, read, versionOf } from './format.js';
 import { bring, fileName, pack } from './file.js';
 import { Shelf } from './shelf.js';
 
@@ -199,9 +199,9 @@ class Own {
    * Keeps how it is now as a version to go back to. Without a `name` only if none is like it already,
    * and without a word if there is no room.
    */
-  async version(name = '') {
+  async version(name = '', web = false) {
     this.#versioned = performance.now();
-    const now = structuredClone(versionOf(this.world, name));
+    const now = structuredClone({ ...versionOf(this.world, name), ...(web && { web }) });
     const add = (list) => {
       if (!name) return list.some((v) => alike(v, now)) || (empty(now.changes) && !Object.keys(now.saves).length) ? list : [now, ...list];
       if (list.filter((v) => v.name).length >= MOST.versions) throw new WorldFault(`There are ${MOST.versions} versions with a name already. Throw one away first.`);
@@ -308,10 +308,11 @@ export class Worlds {
   }
 
   /** Begins a world and goes there. Resolves to its card once it is running. */
-  async make({ name = '', about = '', start = BLANK } = {}) {
+  async make({ name = '', about = '', start = BLANK, web = [] } = {}) {
     if (!isStart(start)) throw new WorldFault(`"${line(start, 60)}" isn't a world to start from.`);
     const wanted = line(name, MOST.name);
     const world = begin({ name: await this.shelf.freeName(wanted || 'New world'), named: Boolean(wanted), about: line(about, MOST.about), start });
+    marked(world, { name: web.includes('name'), about: web.includes('about') });
     await this.#keep(world);
     try { await this.#go(world); } catch (error) {
       await this.shelf.forget(world.id);
@@ -337,7 +338,7 @@ export class Worlds {
    * Keeps what is here now, seen from here, starting here. In a world that isn't one's own that makes one,
    * and so does another name: the one it was stays as it is.
    */
-  async save({ name = '', about = '' } = {}) {
+  async save({ name = '', about = '', web = [] } = {}) {
     const { app } = this;
     const edit = await app.editor();
     app.keepNow();
@@ -347,7 +348,7 @@ export class Worlds {
     const same = own && (!wanted || wanted === own.name || !own.world.named);
     if (same) {
       edit.settle();
-      if (wanted && wanted !== own.name) Object.assign(own.world, { name: await this.shelf.freeName(wanted), named: true });
+      if (wanted && wanted !== own.name) marked(Object.assign(own.world, { name: await this.shelf.freeName(wanted), named: true }), { name: web.includes('name') });
     } else {
       const start = own?.world.start ?? startOf(app);
       if (!start) throw new WorldFault('This world is part of somebody\'s page, so it can\'t be saved as one of yours.');
@@ -355,13 +356,14 @@ export class Worlds {
       await own?.flush();
       const world = begin({ name: await this.shelf.freeName(wanted || `My ${start}`), named: Boolean(wanted), about: own?.world.about ?? '', start });
       Object.assign(world, { changes: empty(now.changes) ? {} : now.changes, code: now.code, saves: { ...app.saves() } });
+      marked(world, { name: web.includes('name'), about: own?.world.web?.includes('about') });
       await this.#keep(world);
       own = new Own(this, world);
       app.world = own;
       edit.keepIn(own.store);
     }
     own.world.stand = stand;
-    if (purpose) own.world.about = purpose;
+    if (purpose) marked(Object.assign(own.world, { about: purpose }), { about: web.includes('about') });
     own.soon();
     await own.picture(true);
     const why = await own.flush();
@@ -378,16 +380,16 @@ export class Worlds {
     return world;
   }
 
-  /** `{ id, name, at }` of each, the newest first. `name` is '' for those kept by themselves. */
-  async versions() { return this.app.world ? (await this.shelf.versions(this.app.world.id)).map(({ id, name, at }) => ({ id, name, at })) : []; }
+  /** `{ id, name, at, web }` of each, the newest first. `name` is '' for those kept by themselves. */
+  async versions() { return this.app.world ? (await this.shelf.versions(this.app.world.id)).map(({ id, name, at, web }) => ({ id, name, at, ...(web && { web }) })) : []; }
 
   /** Keeps how the open world is now under a name, to go back to. The same name takes the place of the older one. */
-  async keepVersion(name) {
+  async keepVersion(name, web = false) {
     const own = this.#open('nothing to go back to');
     const wanted = line(name, MOST.name);
     if (!wanted) throw new WorldFault('A version needs a name.');
     await this.#settled(own);
-    await own.version(wanted);
+    await own.version(wanted, web);
     return wanted;
   }
 
@@ -468,13 +470,14 @@ export class Worlds {
   // ── All of them ──────────────────────────────────────────────────────────────────────────────
 
   /** A copy of one under another name, which stays on the shelf. The versions of the first don't come along. */
-  async copy(which, name = '') {
+  async copy(which, name = '', web = false) {
     const { id } = await this.find(which);
     const { world: own } = this.app;
     if (own?.id === id) await this.#settled(own);
     const world = await this.shelf.get(id);
     const now = Date.now();
     Object.assign(world, { id: newId(), name: await this.shelf.freeName(line(name, MOST.name) || world.name), named: true, made: now, changed: now });
+    if (line(name, MOST.name)) marked(world, { name: web });
     await this.#keep(world);
     return card(world);
   }
@@ -490,7 +493,7 @@ export class Worlds {
   /** Puts the worlds in some files on the shelf. Resolves to a sentence that says which, and what was wrong with others. */
   fromFiles(files) { return bring(files, { shelf: this.shelf, worldsAt, keep: (world) => this.#keep(world) }); }
 
-  async rename(which, name) {
+  async rename(which, name, web = false) {
     const found = await this.find(which);
     const wanted = line(name, MOST.name);
     if (!wanted) throw new WorldFault('A world needs a name.');
@@ -498,13 +501,13 @@ export class Worlds {
     const free = wanted.toLowerCase() === found.name.toLowerCase() ? wanted : await this.shelf.freeName(wanted);
     const { world: own } = this.app;
     if (own?.id === found.id) {
-      Object.assign(own.world, { name: free, named: true });
+      marked(Object.assign(own.world, { name: free, named: true }), { name: web });
       own.soon();
       await own.flush();
       this.moved(own);
       return own.card;
     }
-    const world = Object.assign(await this.shelf.get(found.id), { name: free, named: true });
+    const world = marked(Object.assign(await this.shelf.get(found.id), { name: free, named: true }), { name: web });
     await this.shelf.put(world, world.changed);
     return card(world);
   }
@@ -537,7 +540,7 @@ export class Worlds {
     const found = pick(await this.thrown(), which, 'There is nothing to bring back.');
     const name = await this.shelf.freeName(found.name);
     await this.shelf.remove(found.id, false);
-    return name === found.name ? found : this.rename(found.id, name);
+    return name === found.name ? found : this.rename(found.id, name, found.web?.includes('name'));
   }
 
   /** A question for the person, on the page or in the headset's menu. Silence is no. */
@@ -551,32 +554,47 @@ export class Worlds {
 
   /**
    * What an agent asks for: `{ do, name, about, start, world, version }`. The answer is what it needs to
-   * know next.
+   * know next. `web` lists which of its texts are to be marked, and with `hide` it isn't told those that are.
    */
-  async do({ do: what, world, version, ...rest }) {
-    const brief = ({ name, about, start, changed }) => ({ name, ...(about && { about }), starts_from: start, changed: new Date(changed).toISOString().slice(0, 16) });
+  async do({ do: what, world, version, hide = false, web = [], ...rest }) {
+    try { return await this.#done(what, { world, version, hide, web, ...rest }); } catch (error) {
+      if (!hide || !(error instanceof WorldFault)) throw error;
+      // It may list what there is.
+      const texts = [...await this.shelf.cards(), ...await this.versions()].filter((w) => w.web === true || w.web?.includes('name')).map((w) => w.name).sort((a, b) => b.length - a.length);
+      throw new WorldFault(texts.reduce((text, name) => text.replaceAll(name, UNREAD), error.message));
+    }
+  }
+
+  async #done(what, { world, version, hide, web, ...rest }) {
+    const told = (w, k) => (hide && w.web?.includes(k) ? UNREAD : w[k]);
+    // One whose name it isn't told can still be opened, by its id.
+    const brief = (w) => ({ name: told(w, 'name'), ...(told(w, 'name') !== w.name && { world: w.id }), ...(w.about && { about: told(w, 'about') }), starts_from: w.start, changed: new Date(w.changed).toISOString().slice(0, 16) });
+    const called = (v) => (hide && v.web ? UNREAD : label(v));
     const lasts = () => (this.shelf.lasting ? {} : { note: NOTES.passing });
     if (what === 'list') {
       const [all, versions, thrown] = [await this.list(), await this.versions(), await this.thrown()];
       return {
-        open: this.app.world?.name ?? null, ...(versions.length && { versions_of_it: versions.slice(0, 20).map((v) => ({ version: label(v), kept: ago(v.at) })) }),
+        open: this.app.world ? told(this.app.world.card, 'name') : null, ...(versions.length && { versions_of_it: versions.slice(0, 20).map((v) => ({ version: called(v), kept: ago(v.at) })) }),
         worlds: all.slice(0, 40).map(brief), ...(all.length > 40 && { more: all.length - 40 }),
-        ...(thrown.length && { thrown_away: thrown.slice(0, 20).map((w) => w.name) }), ...lasts(),
+        ...(thrown.length && { thrown_away: thrown.slice(0, 20).map((w) => told(w, 'name')) }), ...lasts(),
       };
     }
-    if (what === 'new') return { opened: brief(await this.make(rest)), they: 'stand in it now', ...lasts() };
+    if (what === 'new') return { opened: brief(await this.make({ ...rest, web })), they: 'stand in it now', ...lasts() };
     if (what === 'open') return { opened: brief(await this.open(world ?? rest.name)), they: 'stand in it now' };
     if (what === 'save') {
-      const saved = brief(await this.save(rest));
-      return { saved, ...(version && { version: await this.keepVersion(version) }), ...lasts() };
+      const saved = brief(await this.save({ ...rest, web }));
+      return { saved, ...(version && { version: await this.keepVersion(version, web.includes('version')) }), ...lasts() };
     }
-    if (what === 'back') return { back_to: await this.back(version ?? ''), note: 'How it was until now is a version too.' };
+    if (what === 'back') {
+      const versions = await this.versions(), to = await this.back(version ?? '');
+      return { back_to: versions.some((v) => hide && v.web && v.name === to) ? UNREAD : to, note: 'How it was until now is a version too.' };
+    }
     const which = world ?? this.app.world?.id ?? '';
-    if (what === 'copy') return { copied_to: brief(await this.copy(which, rest.name)), they: 'are still where they were' };
-    if (what === 'rename') return { renamed: brief(await this.rename(which, rest.name)) };
+    if (what === 'copy') return { copied_to: brief(await this.copy(which, rest.name, web.includes('name'))), they: 'are still where they were' };
+    if (what === 'rename') return { renamed: brief(await this.rename(which, rest.name, web.includes('name'))) };
     if (what === 'delete') {
       const gone = await this.remove(which);
-      return gone ? { thrown_away: gone.name, note: '"restore" brings it back for 30 days.' } : { kept: true, note: 'They were asked and didn\'t say yes.' };
+      return gone ? { thrown_away: told(gone, 'name'), note: '"restore" brings it back for 30 days.' } : { kept: true, note: 'They were asked and didn\'t say yes.' };
     }
     if (what === 'restore') return { restored: brief(await this.restore(world ?? rest.name)) };
     throw new WorldFault('There is nothing like that to do with worlds.');
