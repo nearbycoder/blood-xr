@@ -42,6 +42,8 @@ It draws the board, the trays, the colours, the shadows on the board and the gho
 | Bare hand | pinch | fist | the wrist |
 | Mouse or touch | drag, or click twice | right click, or Shift | wheel, R or E |
 
+A hand takes what it touches, or else what it points at. The edge of that brick is drawn around it, dark on a light brick and light on a dark one; `Style.rim` is the dark. What was pointed at then rides along the ray, so a table can be built on from a chair, without reaching over it. Pointing at the bare board shows one more of the kind that was last taken, and a press takes it. While a controller holds something with one button, a tap on the other leaves a copy where it glows; on a page that is the space bar.
+
 Letting go over a tray, or dropping something on the floor, puts it back. Two hands can hold two halves of something and snap them together in the air.
 
 ## What else it can do
@@ -49,7 +51,7 @@ Letting go over a tray, or dropping something on the floor, puts it back. Two ha
 - **`news.busy[i]`** says that a hand has something to do here. Don't let it walk or press buttons too. `table.mute[i] = true` is the other way round: this hand is busy elsewhere.
 - **`undo()`, `redo()`, `clear()`, `sweep()`, `mirror`, `whole`, `colour`** are what a panel would offer. `sweep` takes away what lies about loose.
 - **`load(text)`** builds from text, and bricks fly to their places. **`put(brick)`** adds one. The text is `board kind,colour,turn,x,y,z …`, with x and z in studs from the back left corner, and y in plates. The kinds and colours are in [kinds.blood](../engine/bricks/kinds.blood) and [mesh.blood](../engine/bricks/mesh.blood).
-- **`wanted`** is a list of bricks to put on next. They glow, and draw the right brick to them. With `fussy` only those are in the trays. With `calm` nothing falls meanwhile. That is all a plan with steps needs.
+- **`wanted`** is a list of bricks to put on next. They glow, and draw the right brick to them, also when it is only pointed near them. The trays raise their kinds. With `fussy` only those are in the trays. With `calm` nothing falls meanwhile. That is all a plan with steps needs.
 - **`shoot(w, from, way)` and `blast(w, at, radius)`** break what they hit, in the world's own space, so any gun works on bricks:
 
   ```blood
@@ -58,6 +60,7 @@ Letting go over a tray, or dropping something on the floor, puts it back. Two ha
 
   What they do can be undone.
 - **`break_up()`** starts a demolition that is remembered. `knock`, `plough` (something heavy on its way through), `shoot` and `blast` do the breaking, pieces that land hard break again, `fallen()` is how much is down, and **`rewind()`** flies every brick back the way it came.
+- **`pace`** is how fast time goes for what falls. 0.25 is slow motion.
 - **`place(w, pose, zoom)`** makes it any size. At 16 a brick is as high as somebody's knee, and one can walk into what one built.
 
 ## What it costs

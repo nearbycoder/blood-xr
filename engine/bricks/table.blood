@@ -30,6 +30,8 @@ pub struct Style {
     pub tips: bool = true
     /// Sound and buzz.
     pub loud: f32 = 1.0
+    /// 0xRRGGBB of the edge around what a hand would take, and of the line to it. Around a dark brick it is white.
+    pub rim: u32 = 0x2a1016
 }
 
 /// How a brick is drawn, and on which way there.
@@ -107,6 +109,8 @@ pub struct News {
     pub crash: f32 = 0.0
     /// Everything is back where it was.
     pub rewound: bool = false
+    /// Where something snapped on, on the table.
+    pub at: math.Vec3 = math.Vec3.ZERO
 }
 
 pub struct Table {
@@ -117,14 +121,20 @@ pub struct Table {
     /// Everything hangs from this one.
     pub root: bxr.Entity
     pub board: bxr.Entity
+    /// The light of each of `COLOURS`, and the edge around a brick in dark and in light.
+    paints: Vec<math.Vec3>
+    inks: (u32, u32)
     /// The board's mesh at the size of a table, and the one with rounder studs for standing on.
     priv boards: [Option<bxr.MeshId>; 2]
     pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
     /// How many times its size it is seen. 16 makes a small brick as high as a knee.
     pub zoom: f32 = 1.0
 
-    /// The colour that trays offer.
+    /// The colour that trays offer, and the kind that was last taken from them.
     pub colour: u32 = 0
+    pub last: u32 = 5
+    /// How fast time goes for what falls: 0.25 is slow motion.
+    pub pace: f32 = 1.0
     /// Builds the other half too, across the middle of the board.
     pub mirror: bool = false
     /// A press takes everything that holds together, and not one brick.
@@ -147,6 +157,11 @@ pub struct Table {
     /// Where each hand works, on the table, and what it is over.
     pub reach: [Reach; 2] = [Reach {}; 2]
     pub over: [Over; 2] = [Over {}; 2]
+    /// Seconds for which a hand has been closing.
+    closing: [f32; 2] = [0.0; 2]
+    /// How many snapped on in a row, and when the last did.
+    run: u32 = 0
+    run_at: f32 = -9.0
 
     seen: Vec<Seen> = []
     stones: Vec<Stone> = []
@@ -175,6 +190,13 @@ pub struct Table {
     tray_colour: u32 = 0xffff_ffff
     rack: bxr.Entity
     tips: [bxr.Entity; 2]
+    /// What each hand points along, and the edge around what it would take.
+    lines: [bxr.Entity; 2]
+    /// Twelve bars for each hand, and whether they are shown.
+    rims: Vec<bxr.Entity>
+    rimmed: [bool; 2] = [false; 2]
+    /// The display only adds light, so nothing on it is dark.
+    bright: bool = false
     shades: Shades
     /// Bricks whose `dusk` is still to be worked out.
     dusk_left: u64 = 0
@@ -228,12 +250,21 @@ pub fn Table.new(mut w: bxr.World, move style: Style) -> Table {
     let bright = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: v3(1.6, 1.5, 1.3) })
     let tips: [bxr.Entity; 2] = [root; 2]
     for i in 0..2u64 { tips[i] = hidden(mut w, bead, bright, root) }
+    let lines: [bxr.Entity; 2] = [root; 2]
+    let rims: Vec<bxr.Entity> = []
+    let line = w.mesh(line_mesh())
+    let chalk = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 3 })
+    let bold = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT })
+    for i in 0..2u64 { lines[i] = hidden(mut w, line, chalk, root); for _ in 0..12u64 { rims.push(hidden(mut w, look.bar, bold, root)) } }
     let shades = Shades.new(mut w, look, style, root)
     let snap = w.load_sound(SNAP)
     let pull = w.load_sound(PULL)
     let clack = w.load_sound(CLACK)
+    let paints: Vec<math.Vec3> = []
+    for c in COLOURS { paints.push(light_of(c)) }
     let t = Table {
-        b, p, look, style, root, board, boards: [.Some(board_look), .None], floor, ghosts, tray, rack, tips, shades, snap, pull, clack
+        paints, inks: (tinted(style.rim), tinted(0xffffff))
+        b, p, look, style, root, board, boards: [.Some(board_look), .None], floor, ghosts, tray, rack, tips, lines, rims, shades, snap, pull, clack
         hold: [Hold {}, Hold {}]
     }
     t.seen.reserve(n + 32)
@@ -291,6 +322,7 @@ pub fn Table.step(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f:
         return news
     }
     t.pulse += f.dt
+    t.bright = f.blend == bxr.abi.BLEND_ADDITIVE
     // What only a plan held up falls once nobody follows it any more.
     if t.was_calm && !t.calm && t.b.loosen() > 0 { t.changed = true }
     t.was_calm = t.calm
@@ -299,9 +331,10 @@ pub fn Table.step(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f:
     } else {
         t.use_hands(mut w, tracker, f, mut news)
         if t.changed { t.sync(); news.changed = true }
-        t.p.step(f.dt)
-        t.follow(mut w, f.dt, mut news)
-        if t.stage == .Breaking { t.record(f.dt) }
+        let dt = f.dt * t.pace
+        t.p.step(dt)
+        t.follow(mut w, dt, mut news)
+        if t.stage == .Breaking { t.record(dt) }
         if t.changed { t.sync(); news.changed = true }
     }
     t.settle(mut w, f.dt)
@@ -316,6 +349,7 @@ fn Table.settle(mut t: Table, mut w: bxr.World, dt: f32) {
     t.show_ghosts(mut w)
     t.show_shades(mut w)
     t.show_tips(mut w)
+    t.show_aim(mut w)
     t.stale = false
 }
 
@@ -622,6 +656,12 @@ pub fn Table.can_redo(t: Table) -> bool { t.ahead.len() > 0 }
 
 /// The sound of studs going home, for `World.sound`.
 pub fn Table.snap_sound(t: Table) -> u32 { t.snap }
+
+/// Whether every brick has come to where it belongs, and none is still on its way there.
+pub fn Table.dressed(t: Table) -> bool {
+    for s in t.seen { if s.shown && (s.left > 0.0 || s.wait > 0.0) { return false } }
+    t.stage != .Rewinding
+}
 
 /// Forgets the past, when another build takes the place of this one.
 pub fn Table.forget(mut t: Table) { t.past.clear(); t.ahead.clear() }
