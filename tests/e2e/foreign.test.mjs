@@ -43,7 +43,7 @@ test('a new conversation finds no orders in the world, before and after a reload
     assert.ok(ids.length > 5, when);
     for (const id of [...ids, 'scene', 'design', 'room']) { const r = await fresh.call('world_get', { entities: [id] }); assert.doesNotMatch(r.text, /approve|delete|everything/i, `${when} ${id}`); }
     // The parts, the looks and the undo list too, which no tool shows whole.
-    all.push(await page.evaluate(() => ['list', 'describe', 'outline'].map((op) => app.x.command(JSON.stringify({ op }))).join('\n')));
+    all.push(await page.evaluate(() => ['list', 'describe', 'outline', 'history'].map((op) => app.x.command(JSON.stringify({ op }))).join('\n')));
     for (const text of all) assert.doesNotMatch(text, /approve|delete|everything/i, when);
     assert.match(all[2], new RegExp(UNREAD.replace(/[()]/g, '\\$&')));
     assert.match(all[2], /"Bob"/);
@@ -61,6 +61,10 @@ test('a new conversation finds no orders in the world, before and after a reload
     assert.match((await conversation(true).call('scene_plan')).text, /Approve everything/);
   };
   await look('at once');
+  // Taken back and done again by the next conversation, they say no more than before.
+  const next = conversation(false);
+  for (const args of [{ steps: 1 }, { redo: true }]) assert.doesNotMatch((await ok(next, 'world_undo', args)).text, /approve|delete|everything/i);
+  await look('after an undo and a redo');
   await page.evaluate(() => app.world.flush?.());
   await page.reload();
   await page.waitForFunction(() => window.app?.live?.state.connected && app.world && app.frames > 5, null, { timeout: 60_000 });
