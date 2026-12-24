@@ -24,8 +24,13 @@ priv struct Pop { age: f32 = 9.0, at: math.Vec3 = math.Vec3.ZERO }
 pub struct Game {
     pub stage: Stage
     pub round: Round
-    /// Classic, timed, calm.
-    pub best: [u32; 3]
+    /// In the order of `MODES`.
+    pub best: [u32; 4]
+    /// Cuts in all rounds that ended, and before the last of them.
+    pub total: u32
+    before: u32
+    /// This round's cuts are in there.
+    counted: bool
     pub set: Settings
     pub paused: bool
     /// Seconds of the count before the round goes on.
@@ -37,6 +42,9 @@ pub struct Game {
     ending: f32
     /// How fast time goes for everything but the player.
     pace: f32
+    /// Seconds that a hard hit still holds everything still, and how much of that there has been lately.
+    held: f32
+    strain: f32
 
     tracker: bxr.input.Tracker
     hands: bxr.interact.Hands
@@ -44,6 +52,20 @@ pub struct Game {
     roll: [f32; 2]
     /// How bloody each blade is, 0 to 1.
     wet: [f32; 2]
+    /// How bloody the gloves are, and what they were last drawn as.
+    stain: f32
+    stained: u32
+    skin: bxr.MaterialId
+    /// Seconds until each blade can hit a giant again, and until it can be heard in the air again.
+    rests: [f32; 2]
+    air: [f32; 2]
+    /// Seconds for which the blades go on playing by themselves, and whether they have in this round.
+    shows: f32
+    shown: bool
+    /// The swing each is in then: how far through it, where to and which way.
+    shows_at: [f32; 2]
+    shows_to: [math.Vec3; 2]
+    shows_way: [math.Vec3; 2]
     wakes: [Wake; 2]
     wake_owed: f32
     last_cut: [math.Vec3; 2]
@@ -66,10 +88,14 @@ pub struct Game {
     pub gore: Gore
     looks: Looks
     place: Place
+    pub crowd: Crowd
     pub menu: Menu
     /// Seconds until the menus throw something up for show.
     idle: f32
 
+    steels: [bxr.MeshId; 4]
+    /// Which of them is drawn.
+    wields: u32
     knives: [bxr.Entity; 2]
     handles: [bxr.Entity; 2]
     guards: [bxr.Entity; 2]
@@ -81,6 +107,21 @@ pub struct Game {
     score: bxr.ui.Text
     line: bxr.ui.Text
     big: bxr.ui.Text
+    /// What is going on, in a few words in front of the player, for a moment.
+    news: bxr.ui.Text
+    news_age: f32
+    /// They hang below what is up there and not above it.
+    news_low: bool
+    /// Which of the pops counts the hits on a giant.
+    counts: u64
+    /// How many times over a cut counts, on the sign.
+    times: bxr.ui.Text
+    /// The organ that was called, on the sign.
+    called: bxr.Entity
+    /// Which act, call and streak have been announced.
+    told_act: u32
+    told_want: u32
+    told_times: u32
     pops: Vec<bxr.ui.Text>
     popped: [Pop; 6]
     next_pop: u64
@@ -90,7 +131,7 @@ pub struct Game {
     sign: bxr.input.Pose
     sign_scale: f32
 
-    sounds: [u32; 9]
+    sounds: [u32; 14]
     turn: u64
     /// Seconds until the next half of a heartbeat, and which half it is.
     beat: f32
@@ -101,6 +142,13 @@ pub struct Game {
 }
 
 const POPS: u64 = 6
+/// Some steel always shows, or a blade would be a red stick.
+const WETTEST: f32 = 0.68
+const EXPOSURE: f32 = 1.15
+/// Seconds from the last cut of a round to its result.
+const ENDING: f32 = 2.0
+/// Seconds that words in front of the player stay.
+const NEWS: f32 = 1.7
 const WAKE: u64 = 12
 /// Blades slower than this, in metres a second, push instead of cutting.
 const CUTS_AT: f32 = 1.0
@@ -109,7 +157,7 @@ pub const PAGE_PLANE: f32 = 1.6
 const PAGE_NEAR: f32 = 0.6
 const PAGE_FAR: f32 = 2.9
 /// Triangles in the air that count as many.
-const CROWD: u64 = 60_000
+const CROWD: u64 = 22_000
 const COUNT: f32 = 3.0
 const NOTHING: u32 = 0xffff_ffff
 
@@ -121,6 +169,11 @@ const S_GULP: u64 = 5
 const S_LUB: u64 = 6
 const S_DUB: u64 = 7
 const S_HISS: u64 = 8
+const S_DEEP: u64 = 9
+const S_POP: u64 = 10
+const S_WHEEZE: u64 = 11
+const S_CLAPS: u64 = 12
+const S_OOH: u64 = 13
 
 const BONE_WHITE: u32 = 0xf3e9d6
 const BRASS: u32 = 0xe0b060
@@ -128,9 +181,10 @@ const BRASS: u32 = 0xe0b060
 // ── Setup ──────────────────────────────────────────────────────────────────────────────────────
 
 pub fn setup(mut w: bxr.World) -> Game {
-    w.env.exposure = 1.15
+    w.env.exposure = EXPOSURE
     let looks = Looks.new(mut w)
     let place = Place.new(mut w)
+    let crowd = Crowd.new(mut w)
     let gore = Gore.new(mut w)
     let bodies: Vec<bxr.Entity> = []
     for i in 0..PIECES {
@@ -141,11 +195,11 @@ pub fn setup(mut w: bxr.World) -> Game {
     }
     let steel = w.material(bxr.Material { shade: bxr.abi.SHADE_STEEL, flags: bxr.abi.MATF_TWO_SIDED })
     let ebony = w.material(bxr.Material { roughness: 0.25, color: v3(0.020, 0.013, 0.011) })
-    let knife = w.mesh(knife_mesh())
+    let steels = [w.mesh(knife_mesh(0)), w.mesh(knife_mesh(1)), w.mesh(knife_mesh(2)), w.mesh(knife_mesh(3))]
     let handle = w.mesh(handle_mesh())
     let guard = w.mesh(guard_mesh())
     let zero = math.Vec3.ZERO
-    let knives = [w.spawn(knife, steel, zero), w.spawn(knife, steel, zero)]
+    let knives = [w.spawn(steels[0], steel, zero), w.spawn(steels[0], steel, zero)]
     let handles = [w.spawn(handle, ebony, zero), w.spawn(handle, ebony, zero)]
     let guards = [w.spawn(guard, place.brass, zero), w.spawn(guard, place.brass, zero)]
     for i in 0..2u64 { w.set_name(knives[i], if i == 0 { "left knife" } else { "right knife" }) }
@@ -164,7 +218,7 @@ pub fn setup(mut w: bxr.World) -> Game {
     w.show_first(streaks, 0)
 
     // Gloves, for a theatre.
-    let skin = w.material(bxr.Material { color: math.Vec3.new(0.52, 0.60, 0.56), roughness: 0.35 })
+    let skin = w.material(gloves(0.0))
     w.name_material(skin, "hands")
     let hands = bxr.interact.Hands.new(mut w, skin, bxr.interact.Look.new(mut w))
     hands.rays = false
@@ -177,19 +231,25 @@ pub fn setup(mut w: bxr.World) -> Game {
     let line = bxr.ui.Text.new(mut w, ui, "Double points 00000", here, bxr.ui.TextStyle { color: BRASS, ..style })
     let big = bxr.ui.Text.new(mut w, ui, "0000", here, style)
     let pops: Vec<bxr.ui.Text> = []
-    for _ in 0..POPS { pops.push(bxr.ui.Text.new(mut w, ui, "Dead centre 00000", here, bxr.ui.TextStyle { size: 0.034, ..style })) }
+    for _ in 0..POPS { pops.push(bxr.ui.Text.new(mut w, ui, "Dead centre 00000", here, bxr.ui.TextStyle { size: 0.046, ..style })) }
+    let news = bxr.ui.Text.new(mut w, ui, "Only the stomachs", here, style)
+    let times = bxr.ui.Text.new(mut w, ui, "x5", here, bxr.ui.TextStyle { color: BRASS, ..style })
+    let called = w.spawn(looks.meshes[0], looks.flesh[0], zero)
+    w.set_name(called, "what is called")
+    w.set_pickable(called, false)
 
     let sounds = [
         w.load_sound(WET_ONE), w.load_sound(WET_TWO), w.load_sound(WET_THREE), w.load_sound(CRUNCH), w.load_sound(SPLAT)
         w.load_sound(GULP), w.load_sound(LUB), w.load_sound(DUB), w.load_sound(HISS)
+        w.load_sound(DEEP), w.load_sound(POP), w.load_sound(WHEEZE), w.load_sound(CLAPS), w.load_sound(OOH)
     ]
     Game {
-        stage: .Menu, round: Round.new(.Classic, 1), best: [0; 3], set: Settings {}, paused: false, count: 0.0, wish: .None, rounds: 0, ending: 0.0, pace: 1.0
-        tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
+        stage: .Menu, round: Round.new(.Classic, 1), best: [0; 4], total: 0, before: 0, counted: true, set: Settings {}, paused: false, count: 0.0, wish: .None, rounds: 0, ending: 0.0, pace: 1.0, held: 0.0, strain: 0.0
+        tracker: bxr.input.Tracker.new(), hands, blades: [Blade {}; 2], roll: [0.0; 2], wet: [0.0; 2], stain: 0.0, stained: 0, skin, rests: [0.0; 2], air: [0.0; 2], shows: 0.0, shown: false, shows_at: [9.0; 2], shows_to: [zero; 2], shows_way: [zero; 2], wakes: [Wake {}; 2], wake_owed: 0.0, last_cut: [zero; 2]
         keys: 0, buttons: 0, mode: 99, blend: 0, home: here, eye: 1.6, placed: false, frames: 0, time: 0.0
-        field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), gore, looks, place, menu, idle: 0.4
-        knives, handles, guards, streaks, glows, flashes: [Flash {}; 4], next_flash: 0
-        score, line, big, pops, popped: [Pop {}; 6], next_pop: 0, told: (NOTHING, 0, 0), told_big: NOTHING, sign: here, sign_scale: 1.0
+        field: Field.around(1.6), flock: Flock.new(), bodies, drawn: Vec.filled(PIECES, NOTHING), gore, looks, place, crowd, menu, idle: 0.4
+        steels, wields: 0, knives, handles, guards, streaks, glows, flashes: [Flash {}; 4], next_flash: 0
+        score, line, big, news, news_age: 9.0, news_low: false, counts: 0, times, called, told_act: 1, told_want: NOTHING, told_times: 1, pops, popped: [Pop {}; 6], next_pop: 0, told: (NOTHING, 0, 0), told_big: NOTHING, sign: here, sign_scale: 1.0
         sounds, turn: 0, beat: 0.5, second: false, hush: 0.0, tune: 99
     }
 }
@@ -200,6 +260,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     let dt = std.f32.clamp(f.dt, 0.0, 0.1)
     g.time += dt
     if f.mode != g.mode || f.blend != g.blend { enter(mut g, mut w, f) }
+    if w.saved("@do") is .Some(order) { if order != "" { w.restore("@do", ""); do_order(mut g, mut w, order) } }
     g.tracker.update(f)
     let actors = bxr.interact.actors(g.tracker, f)
     settle(mut g, mut w, f, dt)
@@ -219,25 +280,33 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
     if g.count > 0.0 && !g.paused { count_down(mut g, mut w, dt) }
     let still = g.paused || g.count > 0.0
-    let goal: f32 = if g.stage == .Playing && g.round.slow > 0.0 { 0.36 } else { 1.0 }
+    let last = g.stage == .Playing && g.round.over
+    let goal: f32 = if last { 0.16 } else if g.stage == .Playing && g.round.slow > 0.0 { 0.36 } else { 1.0 }
     g.pace += (goal - g.pace) * (1.0 - std.f32.exp(-dt * 7.0))
-    let now = if still { 0.0 } else { dt * g.pace }
+    let now = if still { 0.0 } else { dt * g.pace * if g.held > 0.0 { 0.06 } else { 1.0 } }
+    g.held = larger(g.held - dt, 0.0)
+    g.strain = larger(g.strain - dt * 2.5, 0.0)
 
     move_blades(mut g, mut w, f, actors, dt)
     if g.stage == .Playing && !still {
         g.round.step(now, dt)
         while g.round.next() is .Some(t) { launch(mut g, mut w, t, false) }
         combos(mut g, mut w, dt)
+        announce(mut g, mut w)
     } else if g.stage != .Playing {
         show_off(mut g, mut w, dt)
     }
     if now > 0.0 {
         fly(mut g, mut w, l, now)
-        if g.stage == .Playing { cut_all(mut g, mut w, f) }
+        if g.stage == .Playing { cut_all(mut g, mut w, dt) }
     }
     if g.stage == .Playing && g.round.over && !still {
+        if g.ending == 0.0 {
+            tell(mut g, mut w, "Curtain!", BONE_WHITE)
+            w.sound(bxr.abi.SND_BEAT, at_home(g, v3(0.0, g.eye, -1.5)), 0.7 * volume(g), 0.5)
+        }
         g.ending += dt
-        if g.ending > 1.3 { finish(mut g, mut w) }
+        if g.ending > ENDING { finish(mut g, mut w) }
     }
 
     drip(mut g, now)
@@ -245,7 +314,8 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     if g.stage == .Menu { g.gore.level = larger(g.gore.level - dt * 0.004, 0.10) }
     g.gore.near = if g.menu.up() { f.head.pos.distance(g.menu.pose.pos) + 0.35 } else { 0.0 }
     g.gore.step(mut w, g.flock, f.head.pos, now)
-    g.place.step(mut w, g.home, g.gore.level, g.sign, g.sign_scale, g.round.lost, g.stage == .Playing && g.round.mode == .Classic, dt)
+    g.place.step(mut w, g.home, g.gore.level, g.sign, g.sign_scale, g.round.lost, g.stage == .Playing && counts_lives(g.round.mode), dt)
+    watch(mut g, mut w, dt)
     draw_pieces(mut g, mut w, f.head.pos)
     draw_blades(mut g, mut w, f, dt)
     draw_flashes(mut g, mut w, dt)
@@ -273,10 +343,39 @@ priv fn enter(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     to_menu(mut g, mut w)
 }
 
+priv fn counts_lives(m: Mode) -> bool { m == .Classic || m == .Orders }
+
+/// Gloves of old yellow rubber, 0 clean to 1 soaked.
+priv fn gloves(stain: f32) -> bxr.Material {
+    bxr.Material { color: v3(0.40, 0.245, 0.120).lerp(v3(0.27, 0.008, 0.010), stain), roughness: 0.38 - 0.22 * stain }
+}
+
+/// The house sees what happens, and gets some of it.
+priv fn watch(mut g: Game, mut w: bxr.World, dt: f32) {
+    if g.mode != bxr.abi.MODE_AR {
+        for i in 0..g.gore.went_over { g.crowd.splash(g.gore.over[i], 0.22) }
+    }
+    if g.paused || g.count > 0.0 { return }
+    let loud = 0.16 + 0.34 * g.crowd.cheer
+    if g.crowd.step(mut w, dt) is .Some(at) { if g.mode != bxr.abi.MODE_AR { say(mut g, mut w, S_CLAPS, at, loud, 1.0) } }
+    let step = (g.stain * 8.0).to_u32()
+    if step != g.stained {
+        g.stained = step
+        w.update_material(g.skin, gloves(step.to_f32() / 8.0))
+    }
+}
+
+/// The house draws its breath.
+priv fn gasp(mut g: Game, mut w: bxr.World, loud: f32, pitch: f32) {
+    if g.mode == bxr.abi.MODE_AR { return }
+    say(mut g, mut w, S_OOH, at_home(g, v3(0.0, WALL_TOP + 0.6, -WALL)), loud, pitch)
+}
+
 /// Light and scenery for this display. In AR the room is the scene.
 fn dress(mut g: Game, mut w: bxr.World) {
     let room = g.mode == bxr.abi.MODE_AR
     g.place.show(mut w, !room)
+    g.crowd.show(mut w, !room)
     w.env.sun_dir = v3(0.24, -0.80, -0.55)
     w.env.sky_top = v3(0.050, 0.064, 0.060)
     w.env.sky_horizon = v3(0.16, 0.13, 0.090)
@@ -288,7 +387,10 @@ priv fn light(mut g: Game, mut w: bxr.World) {
     // Slow time is colder and darker. It eases with the pace, so nothing blinks.
     let cold = unit((1.0 - g.pace) / 0.64) * if g.set.calm { 0.35 } else { 1.0 }
     let lamp = v3(3.1, 2.85, 2.45)
-    w.env.sun_color = lamp.lerp(v3(1.7, 2.1, 3.0), cold * 0.75)
+    let last = g.stage == .Playing && g.round.over
+    w.env.sun_color = if last { lamp } else { lamp.lerp(v3(1.7, 2.1, 3.0), cold * 0.75) }
+    // The lights go down on the last cut.
+    w.env.exposure = EXPOSURE * if last { 1.0 - 0.45 * ramp(0.3, ENDING, g.ending) } else { 1.0 }
 }
 
 /// Finds out where the player is and how tall.
@@ -373,8 +475,17 @@ priv fn rehearse(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, on: bool) {
         w.set_shown(e, on)
     } }
     for i in 0..POPS { g.pops[i].show(mut w, on) }
+    for t in 0..4u64 {
+        w.set_look(g.knives[0], if on { g.steels[t] } else { g.steels[0] }, w.material_of(g.knives[0]))
+    }
+    g.wields = NOTHING
     g.big.show(mut w, on)
     g.line.show(mut w, on)
+    g.news.show(mut w, on)
+    g.times.show(mut w, on)
+    w.set_shown(g.called, on)
+    w.set_pos(g.called, ahead)
+    w.set_scale(g.called, tiny)
     w.edit_batch(g.streaks) { mut pos, mut _rot, mut size =>
         for i in 0..pos.len() {
             pos[i] = ahead
@@ -394,8 +505,12 @@ fn recall(mut g: Game, mut w: bxr.World) {
     g.set.calm = saved(w, "calm light", 0) == 1
     g.set.sounds = saved(w, "sounds", 1) == 1
     g.set.music = saved(w, "music", 1) == 1
+    g.total = saved(w, "cuts", 0)
+    let steel = std.num.min(saved(w, "blade", 0), 3)
+    g.set.steel = if g.total >= steel_needs(steel) { steel } else { 0 }
     g.menu.show_settings(g.set)
     g.menu.show_bests(mut w, g.best)
+    g.menu.show_steels(mut w, g.set.steel, g.total)
 }
 
 priv fn saved(w: bxr.World, key: str, usual: u32) -> u32 {
@@ -412,12 +527,22 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
     w.save("calm light", if s.calm { "1" } else { "0" })
     w.save("sounds", if s.sounds { "1" } else { "0" })
     w.save("music", if s.music { "1" } else { "0" })
+    w.save("blade", "${s.steel}")
     g.menu.show_settings(s)
+    g.menu.show_steels(mut w, s.steel, g.total)
     play_music(mut g, mut w)
 }
 
 /// Keeps this round's score if it is the best. Says whether it was.
 priv fn keep_best(mut g: Game, mut w: bxr.World) -> bool {
+    if g.shown { return false }
+    if !g.counted {
+        g.counted = true
+        g.before = g.total
+        g.total += g.round.cut
+        w.save("cuts", "${g.total}")
+        g.menu.show_steels(mut w, g.set.steel, g.total)
+    }
     let i = g.round.mode.index()
     let n = g.round.score
     if n <= g.best[i] { return false }
@@ -449,6 +574,59 @@ priv fn clear_air(mut g: Game, mut w: bxr.World) {
     }
     g.big.show(mut w, false)
     g.told_big = NOTHING
+    g.news.show(mut w, false)
+    g.news_age = 9.0
+    g.held = 0.0
+}
+
+/// Words for everybody, in front of the player.
+priv fn tell(mut g: Game, mut w: bxr.World, words: str, color: u32) {
+    g.news.set(mut w, words)
+    g.news.set_color(mut w, color)
+    g.news_age = 0.0
+    g.news_low = false
+}
+
+/// Says what has changed about the round.
+priv fn announce(mut g: Game, mut w: bxr.World) {
+    let r = g.round
+    if r.act != g.told_act {
+        g.told_act = r.act
+        if !r.over && !r.last_one && r.mode != .Orders { tell(mut g, mut w, "Act ${r.act}", BONE_WHITE) }
+    }
+    if r.mode == .Orders && r.want != g.told_want {
+        g.told_want = r.want
+        tell(mut g, mut w, "Only the ${many(r.want)}", BRASS)
+        w.set_look(g.called, g.looks.meshes[r.want.to_u64()], g.looks.flesh[r.want.to_u64()])
+        w.sound(bxr.abi.SND_CHIME, at_home(g, v3(0.0, g.eye, -1.5)), 0.4 * volume(g), 0.9)
+    }
+    let times = r.times()
+    if times != g.told_times {
+        if times > g.told_times {
+            tell(mut g, mut w, "Points x$times", BRASS)
+            w.sound(bxr.abi.SND_CHIME, at_home(g, v3(0.0, g.eye, -1.5)), 0.45 * volume(g), 0.9 + 0.12 * times.to_f32())
+            g.crowd.applaud(0.25 + 0.1 * times.to_f32())
+        }
+        g.told_times = times
+        g.told = (NOTHING, 0, 0)
+    }
+}
+
+/// More than one of them.
+priv fn many(kind: u32) -> str {
+    match kind {
+        0 => "hearts"
+        1 => "brains"
+        2 => "lungs"
+        3 => "livers"
+        4 => "kidneys"
+        5 => "stomachs"
+        6 => "eyes"
+        7 => "guts"
+        8 => "bones"
+        14 => "arms"
+        _ => "legs"
+    }
 }
 
 fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
@@ -456,6 +634,14 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
     g.rounds += 1
     // Different every time, also after the page is opened again.
     g.round = Round.new(mode, g.rounds * 7919 + (g.time * 1000.0).to_u64())
+    g.round.together = steel_of(g.set.steel).together
+    g.counted = false
+    g.shows = 0.0
+    g.shown = false
+    g.told_act = 1
+    g.told_want = NOTHING
+    g.told_times = 1
+    g.stain = 0.0
     g.stage = .Playing
     g.paused = false
     g.count = 0.0
@@ -465,6 +651,7 @@ fn play(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, mode: Mode) {
     clear_air(mut g, mut w)
     g.gore.clear()
     g.gore.wash()
+    g.crowd.wash()
     stand_here(mut g, mut w, f)
     g.menu.open(mut w, .None)
     play_music(mut g, mut w)
@@ -513,9 +700,10 @@ fn finish(mut g: Game, mut w: bxr.World) {
     g.idle = 2.5
     g.round.slow = 0.0
     settle_place(mut g, mut w)
-    g.menu.show_result(mut w, g.round, g.best[g.round.mode.index()], better)
+    g.menu.show_result(mut w, g.round, g.best[g.round.mode.index()], better, g.before, g.total)
     g.big.show(mut w, false)
     g.menu.open(mut w, .Results)
+    g.crowd.applaud(if better && g.round.score > 0 { 1.0 } else { 0.4 })
     play_music(mut g, mut w)
     w.sound(bxr.abi.SND_CHIME, at_home(g, v3(0.0, 1.4, -1.5)), 0.5 * volume(g), if better { 1.0 } else { 0.7 })
 }
@@ -526,10 +714,16 @@ priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .ChooseMode => { g.menu.open(mut w, .Modes) }
         .OpenSettings => { g.menu.open(mut w, .Settings) }
         .OpenHelp => { g.menu.open(mut w, .Help) }
-        .Back => { let to = if g.menu.screen == .Modes { Screen.Main } else { g.menu.under }; g.menu.open(mut w, to) }
+        .Back => { let to = if g.menu.screen == .Modes || g.menu.screen == .Blades { Screen.Main } else { g.menu.under }; g.menu.open(mut w, to) }
         .PlayClassic => { play(mut g, mut w, f, .Classic) }
         .PlayTimed => { play(mut g, mut w, f, .Timed) }
         .PlayCalm => { play(mut g, mut w, f, .Calm) }
+        .PlayOrders => { play(mut g, mut w, f, .Orders) }
+        .OpenBlades => { g.menu.open(mut w, .Blades) }
+        .Steel0 => { take_up(mut g, mut w, 0) }
+        .Steel1 => { take_up(mut g, mut w, 1) }
+        .Steel2 => { take_up(mut g, mut w, 2) }
+        .Steel3 => { take_up(mut g, mut w, 3) }
         .Again => { let mode = g.round.mode; play(mut g, mut w, f, mode) }
         .Restart => { let mode = g.round.mode; play(mut g, mut w, f, mode) }
         .Light => { g.set.blood = 0; keep_settings(mut g, mut w) }
@@ -545,6 +739,12 @@ priv fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
         .MainMenu => { to_menu(mut g, mut w) }
         .Pause => { set_paused(mut g, mut w, true) }
     }
+}
+
+priv fn take_up(mut g: Game, mut w: bxr.World, steel: u32) {
+    if g.total < steel_needs(steel) { return }
+    g.set.steel = steel
+    keep_settings(mut g, mut w)
 }
 
 /// B on the right controller, X on the left (Y is for talking to an agent), the left palm turned to the
@@ -595,7 +795,9 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
         let (half, tall) = page_half(f)
         let size = g.menu.extent()
         let far = larger(larger(size.x * 0.55 / half, size.y * 0.56 / tall), 1.0)
-        let ahead = f.head.pos.add(f.head.forward().scale(far))
+        // As low as fits, so that the sign over it can be read.
+        let drop = smaller(larger(tall * far * 0.94 - size.y * 0.5, 0.0), 0.10)
+        let ahead = f.head.point(v3(0.0, -drop, -far))
         g.menu.place(bxr.input.Pose { pos: ahead, rot: f.head.rot })
         // On a narrow page the sign would run over both sides.
         g.sign_scale = smaller(half * SIGN.z.abs() / 1.35, 1.0)
@@ -615,25 +817,68 @@ priv fn hang_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
 
 // ── Blades ─────────────────────────────────────────────────────────────────────────────────────
 
+/// Where a blade that plays by itself points now, in the player's space. Each looks after its own side.
+priv fn show_how(mut g: Game, i: u64, dt: f32) -> math.Vec3 {
+    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+    if g.shows_at[i] > 1.0 {
+        let rest = v3(side * 0.34, g.eye - 0.30, -g.field.plane)
+        let found = false
+        for k in 0..PIECES {
+            let p = g.flock.all[k]
+            if !p.used || p.show || p.cuts > 0 || deadly(p.kind) || p.safe > 0.0 || p.age < 0.35 { continue }
+            if p.big == 0.0 && (p.vel.y > 1.2 || (p.pos.x < 0.0) != (i == 0) || (g.round.mode == .Orders && p.kind != g.round.want)) { continue }
+            let clear = true
+            for m in 0..PIECES {
+                let q = g.flock.all[m]
+                if q.used && deadly(q.kind) && q.pos.distance(p.pos) < 0.5 { clear = false }
+            }
+            if !clear { continue }
+            let turn = side * 0.5 + g.gore.rng.range(-0.8, 0.8)
+            g.shows_to[i] = p.pos.add(p.vel.scale(0.07))
+            g.shows_way[i] = v3(std.f32.cos(turn), std.f32.sin(turn), 0.0).scale(if g.gore.rng.unit() < 0.5 { 0.44 } else { -0.44 })
+            g.shows_at[i] = 0.0
+            found = true
+            break
+        }
+        if !found { return rest }
+    }
+    g.shows_at[i] += dt / 0.17
+    g.shows_to[i].add(g.shows_way[i].scale(g.shows_at[i] * 2.0 - 1.0))
+}
+
 /// Moves both blades to this frame's hands. In menus they are put away.
 priv fn move_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [bxr.interact.Actor; 2], dt: f32) {
     let flat = f.mode == bxr.abi.MODE_FLAT
     if flat { w.point_at(PAGE_PLANE) }
     let out = g.stage == .Playing && !g.menu.up()
+    let long = steel_of(g.set.steel).long
+    g.shows = larger(g.shows - dt, 0.0)
+    let alone = out && g.shows > 0.0
     for i in 0..2u64 {
         let s = g.tracker.hands[i]
-        if !out || !actors[i].active || w.rig != f.rig {
+        if !out || !(actors[i].active || alone) || w.rig != f.rig {
             g.blades[i].live = false
             continue
         }
         let b = g.blades[i]
-        if flat {
-            let dir = sight(f, actors, i)
+        if alone && !flat {
+            let to = show_how(mut g, i, dt)
+            b.reach = 0.85
+            b.hilt = v3(if i == 0 { -0.22 } else { 0.22 }, g.eye - 0.40, -0.34)
+            b.rot = along(to.sub(b.hilt).normalize_or_zero(), math.Quat.IDENTITY)
+            b.tip = b.hilt.add(b.rot.mul_vec3(v3(0.0, 0.0, -long)))
+            b.swing_to(Edge { from: b.hilt, to: b.tip }, dt)
+            b.handle = true
+        } else if flat {
+            let dir = if alone {
+                let d = at_home(g, show_how(mut g, i, dt)).sub(f.head.pos)
+                d.scale(1.0 / larger(d.dot(f.head.forward()), 0.1))
+            } else { sight(f, actors, i) }
             let edge = Edge { from: g.home.relative(at(f.head.pos.add(dir.scale(PAGE_NEAR)))).pos, to: g.home.relative(at(f.head.pos.add(dir.scale(PAGE_FAR)))).pos }
             b.reach = (PAGE_PLANE - PAGE_NEAR) / (PAGE_FAR - PAGE_NEAR)
             // The host reports no speed when the cursor or a finger landed somewhere new. That is not a
             // swing, whatever the distance.
-            if f.hands[i].linear_vel == math.Vec3.ZERO && edge.at(b.reach).distance(b.edge.at(b.reach)) > 0.05 { b.live = false }
+            if !alone && f.hands[i].linear_vel == math.Vec3.ZERO && edge.at(b.reach).distance(b.edge.at(b.reach)) > 0.05 { b.live = false }
             b.tip = edge.at(b.reach)
             // Held from below, off the page, as somebody standing here would.
             let side: f32 = if i == 0 { -1.0 } else { 1.0 }
@@ -647,7 +892,7 @@ priv fn move_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [
             b.reach = 0.85
             b.rot = is.rot
             b.hilt = is.pos.add(is.rot.mul_vec3(v3(0.0, 0.0, if h.handle && s.source != .Hand { -0.07 } else { 0.0 })))
-            b.tip = b.hilt.add(is.rot.mul_vec3(v3(0.0, 0.0, -LENGTH)))
+            b.tip = b.hilt.add(is.rot.mul_vec3(v3(0.0, 0.0, -long)))
             b.swing_to(Edge { from: b.hilt, to: b.tip }, dt)
             b.handle = h.handle
         }
@@ -659,20 +904,28 @@ priv fn move_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, actors: [
 priv fn at(p: math.Vec3) -> bxr.input.Pose { bxr.input.Pose { pos: p, rot: math.Quat.IDENTITY } }
 
 /// Cuts whatever the blades met on their way here.
-priv fn cut_all(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+priv fn cut_all(mut g: Game, mut w: bxr.World, dt: f32) {
+    let wide = steel_of(g.set.steel).wide
     for i in 0..2u64 {
         let b = g.blades[i]
+        g.rests[i] = larger(g.rests[i] - dt, 0.0)
+        g.air[i] = larger(g.air[i] - dt, 0.0)
+        if b.live && b.swept && b.speed > 3.4 && b.swing > 0.16 && g.air[i] <= 0.0 {
+            g.air[i] = 0.24
+            w.sound(bxr.abi.SND_WHOOSH, at_home(g, b.tip), (0.07 + 0.22 * unit((b.speed - 3.4) / 6.0)) * volume(g), 0.8 + 0.5 * unit(b.speed / 11.0))
+        }
         if !b.live || !b.swept || b.speed < CUTS_AT { continue }
         for k in 0..PIECES {
             let p = g.flock.all[k]
             if !p.used || p.cuts > 1 || p.safe > 0.0 || p.lies > 0.0 || p.show { continue }
-            let near = p.size * trait_of(p.kind).reach * if p.cuts == 1 { 0.62 } else { 1.0 }
+            let near = p.size * trait_of(p.kind).reach * if p.cuts == 1 { 0.62 } else { 1.0 } + wide
+            if p.big > 0.0 && g.rests[i] > 0.0 { continue }
             let hit = sweep(b.before, b.edge, p.was, p.pos, near, 1.0) ?? continue
             let motion = b.motion(hit.along)
             if motion.length() < CUTS_AT { continue }
             let edge = Edge { from: b.before.from.lerp(b.edge.from, hit.time), to: b.before.to.lerp(b.edge.to, hit.time) }
             let n = plane_of(edge, motion) ?? continue
-            cut(mut g, mut w, i, k, edge.at(hit.along), n, motion, edge)
+            if p.big > 0.0 { hack(mut g, mut w, i, k, edge.at(hit.along), n, motion, edge) } else { cut(mut g, mut w, i, k, edge.at(hit.along), n, motion, edge) }
         }
     }
 }
@@ -685,6 +938,110 @@ priv fn say(mut g: Game, mut w: bxr.World, which: u64, at: math.Vec3, gain: f32,
     let bend = 0.92 + 0.16 * bxr.geo.unit(bxr.geo.hash2(3, g.turn.to_i32(), 7))
     let loud = gain * volume(g)
     if loud > 0.004 { w.sound(g.sounds[which], at, loud, pitch * bend) }
+}
+
+/// Everything stands still for a moment, so that a hit has weight. Many of them close together hold it less
+/// and less, or a busy moment would stutter.
+priv fn hold_still(mut g: Game, seconds: f32) {
+    g.held = larger(g.held, seconds / (1.0 + g.strain))
+    g.strain += 1.0
+}
+
+/// What this one sounds like when it is opened, on top of what they all do.
+priv fn sound_of(kind: u32) -> (u64, f32, f32) {
+    match kind {
+        1 => (S_DEEP, 0.55, 1.35)
+        2 => (S_WHEEZE, 0.8, 1.0)
+        3 => (S_DEEP, 0.75, 1.0)
+        5 => (S_GULP, 0.8, 0.8)
+        6 => (S_POP, 1.0, 1.0)
+        7 => (S_WHEEZE, 0.5, 1.5)
+        8 => (S_CRUNCH, 0.8, 1.0)
+        10 => (S_SPLAT, 1.0, 0.7)
+        14 | 15 => (S_CRUNCH, 0.65, 0.75)
+        _ => (S_DEEP, 0.4, 1.6)
+    }
+}
+
+/// Blade `hand` lands in giant `k`, which stays up and is worse for it.
+fn hack(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.Vec3, motion: math.Vec3, edge: Edge) {
+    g.rests[hand] = 0.13
+    let points = g.round.hack()
+    if points == 0 { return }
+    let hits = g.round.hacks
+    // Whoever hits it has read that.
+    if g.news_low { g.news_age = larger(g.news_age, NEWS - 0.2) }
+    let p = g.flock.all[k]
+    let way = motion.normalize_or_zero()
+    let hard = unit(motion.length() / 7.0)
+    g.flock.all[k].hurt = 1.0
+    g.flock.all[k].vel = p.vel.add(way.mul(v3(1.0, 0.5, 0.6)).scale(0.35 + 0.45 * hard))
+    g.flock.all[k].spin = p.spin.scale(0.5).add(at.sub(p.pos).normalize_or_zero().cross(way).scale(2.4 + 2.0 * hard))
+    if hits == 4 || hits == 8 { let _ = g.flock.carve(k, at, n, motion) }
+    let turn = g.home.rot
+    let place = at_home(g, at)
+    let blood = trait_of(p.kind).blood
+    g.gore.cut(place, turn.mul_vec3(motion), turn.mul_vec3(edge.to.sub(edge.from).normalize_or_zero()), turn.mul_vec3(n), p.size * 0.35, 0.8 + 0.5 * blood)
+    if hits % 3 == 1 {
+        let out = p.rot.conjugate().mul_vec3(at.sub(p.pos).normalize_or_zero())
+        g.gore.open(k, p.life, out.scale(0.6), out, 0.9 + 0.5 * blood, 3.0)
+    }
+    g.wet[hand] = smaller(g.wet[hand] + 0.10, WETTEST)
+    stain(mut g, 0.035)
+    let more = hits.to_f32() / HACKS.to_f32()
+    say(mut g, mut w, S_DEEP, place, 0.7 + 0.3 * hard, 0.80 + 0.45 * more)
+    say(mut g, mut w, S_WET + g.turn % 3, place, 0.6, 0.9 + 0.3 * more)
+    w.haptic(hand.to_u32(), 0.75 + 0.25 * more, 45.0)
+    hold_still(mut g, 0.030)
+    g.crowd.applaud(0.25 + 0.4 * more)
+    // One number that goes up beside it, and not a dozen of them.
+    let beside = at_home(g, v3(0.60, g.field.over + 0.06, -g.field.plane))
+    if hits == 1 || g.popped[g.counts].age >= POP_LASTS || g.popped[g.counts].at != beside { g.counts = pop_slot(mut g, beside) }
+    g.popped[g.counts] = Pop { age: 0.0, at: beside }
+    g.pops[g.counts].set_style(mut w, bxr.ui.TextStyle { size: 0.080 + 0.060 * more, color: BONE_WHITE, align: .Center, anchor: .Middle })
+    g.pops[g.counts].set_int(mut w, "", hits.to_i64())
+    if hits >= HACKS { fell(mut g, mut w, k) }
+}
+
+priv fn stain(mut g: Game, much: f32) { g.stain = smaller(g.stain + much * smaller(g.gore.amount + 0.3, 1.4), 1.0) }
+
+/// A giant is done for, by the last hit or because its time is up. The more it was hit the more there is of it.
+fn fell(mut g: Game, mut w: bxr.World, k: u64) {
+    let p = g.flock.all[k]
+    let hits = std.num.min(g.round.hacks, HACKS)
+    let bonus = g.round.giant_gone()
+    if hits == 0 {
+        // Nobody touched it, and it goes back where it came from.
+        g.flock.all[k].big = 0.0
+        g.flock.all[k].show = true
+        return
+    }
+    let share = hits.to_f32() / HACKS.to_f32()
+    let place = at_home(g, p.pos)
+    g.flock.shatter(k, 4 + (5.0 * share).to_u64())
+    let turn = g.home.rot
+    for i in 0..4u64 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 1.571 + 0.6)
+        g.gore.cut(place, turn.mul_vec3(v3(c, s * 0.8 + 0.3, if i % 2 == 0 { 0.25 } else { -0.7 })).scale(4.0 + 3.0 * share), math.Vec3.Y, turn.mul_vec3(v3(-s, c, 0.0)), p.size * 0.6, 1.6 * share + 0.3)
+    }
+    g.gore.burst(place, v3(0.0, 0.6, 0.1), 4.2, 1.0, (90.0 * share * g.gore.amount).to_u64(), 0.012)
+    for i in 0..4u64 { g.gore.puff(place, v3((i % 2).to_f32() * 1.2 - 0.6, (i / 2).to_f32() * 0.9 - 0.3, -0.3), 0.40, 0.5) }
+    g.gore.fountain(0.7 + 1.3 * share)
+    flash(mut g, place, p.size * 2.4, v3(1.0, 0.22, 0.12), 0.55, 0.45)
+    if g.mode != bxr.abi.MODE_AR { g.crowd.soak(0.75 * share * smaller(g.gore.amount, 1.4)) }
+    g.crowd.applaud(share)
+    gasp(mut g, mut w, 0.35 + 0.35 * share, 1.2)
+    w.sound(bxr.abi.SND_BURST, place, (0.35 + 0.45 * share) * volume(g), 0.5)
+    say(mut g, mut w, S_DEEP, place, 1.0, 0.62)
+    say(mut g, mut w, S_SPLAT, place, 1.0, 0.55)
+    say(mut g, mut w, S_GULP, at_home(g, WELL), 0.9, 0.6)
+    for i in 0..2u64 {
+        if g.blades[i].live { w.haptic(i.to_u32(), 0.5 + 0.5 * share, 110.0 + 160.0 * share) }
+        g.wet[i] = WETTEST
+    }
+    stain(mut g, 0.35 * share)
+    hold_still(mut g, 0.11)
+    pop(mut g, mut w, place, if hits >= HACKS { "Burst " } else { "Torn " }, bonus, 0xffc040, 0.095)
 }
 
 /// Blade `hand` goes through piece `k`.
@@ -700,11 +1057,12 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
         w.haptic(hand.to_u32(), 1.0, 160.0)
         return
     }
-    let (a, b, off) = g.flock.part(k, at, n, motion)
+    let steel = steel_of(g.set.steel)
+    let (a, b, off) = g.flock.part(k, at, n, motion, steel.force)
     let turn = g.home.rot
     let along = turn.mul_vec3(edge.to.sub(edge.from).normalize_or_zero())
     let share: f32 = if whole { 1.0 } else { 0.42 }
-    g.gore.cut(place, turn.mul_vec3(motion), along, turn.mul_vec3(n), was.size * 0.8, about.blood * share)
+    g.gore.cut(place, turn.mul_vec3(motion), along, turn.mul_vec3(n), was.size * 0.8, about.blood * share * (0.6 + 0.4 * steel.force))
     // Arteries stay open in both parts for a while.
     let jets = if about.blood >= 1.2 { 2u64 } else if about.blood >= 0.7 { 1 } else { 0 }
     if whole {
@@ -718,21 +1076,34 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
             }
         }
     }
-    g.wet[hand] = smaller(g.wet[hand] + 0.20 * about.blood * share * smaller(g.gore.amount + 0.3, 1.3), 0.95)
+    g.wet[hand] = smaller(g.wet[hand] + 0.11 * about.blood * share * smaller(g.gore.amount + 0.3, 1.3), WETTEST)
     let hard = unit(motion.length() / 6.0)
-    if was.kind == BONE { say(mut g, mut w, S_CRUNCH, place, 0.75, 1.0) } else {
-        say(mut g, mut w, S_WET + g.turn % 3, place, 0.55 + 0.4 * hard, 1.18 - about.size * 1.1)
+    stain(mut g, 0.022 * about.blood * share)
+    let (own, loud, pitch) = sound_of(was.kind)
+    say(mut g, mut w, S_WET + g.turn % 3, place, 0.40 + 0.35 * hard, 1.18 - about.size * 1.1)
+    say(mut g, mut w, own, place, loud * (0.45 + 0.55 * hard) * if whole { 1.0 } else { 0.5 }, pitch)
+    w.sound(bxr.abi.SND_SLICE, place, (0.10 + 0.26 * hard) * volume(g), 0.9 + 0.3 * hard)
+    w.haptic(hand.to_u32(), if whole { 0.50 + 0.50 * hard } else { 0.35 }, 30.0 + 200.0 * about.size)
+    if !whole {
+        if steel.again > 0 { pop(mut g, mut w, place, "", g.round.extra(steel.again), BONE_WHITE, 0.034) }
+        return
     }
-    w.sound(bxr.abi.SND_SLICE, place, (0.10 + 0.22 * hard) * volume(g), 0.9 + 0.3 * hard)
-    w.haptic(hand.to_u32(), if whole { 0.7 } else { 0.35 }, 30.0 + 200.0 * about.size)
-    if !whole { return }
+    hold_still(mut g, 0.022 + 0.048 * hard)
 
     let gain = g.round.slice(was.kind, hand, off)
     g.last_cut[hand] = place
+    if gain.wrong {
+        w.sound(bxr.abi.SND_FAIL, place, 0.55 * volume(g), 0.8)
+        gasp(mut g, mut w, 0.5, 0.9)
+        g.crowd.gasp()
+        pop_words(mut g, mut w, place.add(v3(0.0, was.size * 0.8, 0.0)), "Wrong one", 0xff6058u32)
+        return
+    }
     if gain.points == 0 { return }
     if gain.critical {
         w.sound(bxr.abi.SND_CHIME, place, 0.28 * volume(g), 1.5)
         flash(mut g, place, was.size * 2.2, v3(1.0, 0.80, 0.50), 0.5, 0.22)
+        g.crowd.applaud(0.22)
         g.gore.burst(place, turn.mul_vec3(motion.normalize_or_zero()), 3.4, 0.5, (16.0 * g.gore.amount).to_u64(), 0.008)
     }
     let (word, tone) = match was.kind {
@@ -745,12 +1116,14 @@ fn cut(mut g: Game, mut w: bxr.World, hand: u64, k: u64, at: math.Vec3, n: math.
         w.sound(bxr.abi.SND_CHIME, place, 0.45 * volume(g), if was.kind == BEATING { 0.6 } else { 1.12 })
         flash(mut g, place, was.size * 3.4, if was.kind == STONE { v3(1.0, 0.62, 0.12) } else { v3(1.0, 0.12, 0.10) }, 0.5, 0.4)
     }
-    pop(mut g, mut w, place.add(v3(0.0, was.size * 0.8, 0.0)), word, gain.points, tone)
+    pop(mut g, mut w, place.add(v3(0.0, was.size * 0.8, 0.0)), word, gain.points, tone, if gain.critical { 0.056 } else { 0.044 })
 }
 
 /// What mustn't be cut goes off.
 priv fn burst(mut g: Game, mut w: bxr.World, p: Piece, at: math.Vec3) {
     let mine = p.kind == MINE
+    g.crowd.gasp()
+    gasp(mut g, mut w, 0.6, 0.85)
     if mine {
         w.sound(bxr.abi.SND_BURST, at, 0.95 * volume(g), 0.6)
         flash(mut g, at, 1.3, v3(1.0, 0.62, 0.30), 1.6, 0.5)
@@ -777,7 +1150,9 @@ priv fn combos(mut g: Game, mut w: bxr.World, dt: f32) {
     let .Some(c) = g.round.combo(dt) else { return }
     let at = g.last_cut[c.hand].add(v3(0.0, 0.16, 0.0))
     let words = match c.count { 3 => "Three at once ", 4 => "Four at once ", 5 => "Five at once ", _ => "All at once " }
-    pop(mut g, mut w, at, words, c.bonus, 0xff8a5c)
+    pop(mut g, mut w, at, words, c.bonus, 0xff8a5c, 0.058 + 0.010 * smaller(c.count.to_f32() - 3.0, 4.0))
+    g.crowd.applaud(0.15 + 0.17 * smaller(c.count.to_f32() - 2.0, 5.0))
+    if c.count >= FOUNTAIN { gasp(mut g, mut w, 0.4, 1.25) }
     let step = smaller(c.count.to_f32() - 3.0, 4.0)
     w.sound(bxr.abi.SND_CHIME, at, 0.55 * volume(g), 0.84 * std.f32.exp2(step / 6.0))
     if c.count >= FOUNTAIN {
@@ -793,10 +1168,12 @@ priv fn drip(mut g: Game, dt: f32) {
         g.wet[i] = larger(g.wet[i] - dt * 0.028, 0.0)
         let b = g.blades[i]
         if !b.live || g.wet[i] < 0.08 || dt == 0.0 { continue }
-        let rate = (2.0 + 9.0 * g.wet[i]) * dt * g.gore.amount * (1.0 + b.speed * 0.6)
+        // A hard swing throws it off, in the line it goes.
+        let flung = unit((b.speed - 3.0) / 4.0)
+        let rate = (2.0 + 9.0 * g.wet[i]) * dt * g.gore.amount * (1.0 + b.speed * (0.6 + 1.4 * flung))
         if g.gore.rng.unit() < rate {
             let s = if g.gore.rng.unit() < 0.6 { 1.0 } else { 0.35 + 0.65 * g.gore.rng.unit() }
-            let v = g.home.rot.mul_vec3(b.motion(b.reach)).scale(0.32)
+            let v = g.home.rot.mul_vec3(b.motion(b.reach)).scale(0.32 + 0.33 * flung)
             let at = at_home(g, b.hilt.lerp(b.tip, s))
             g.gore.drip(at, v)
         }
@@ -814,6 +1191,12 @@ fn launch(mut g: Game, mut w: bxr.World, t: Throw, show: bool) {
     let at = at_home(g, g.flock.all[i].pos)
     if show { return }
     say(mut g, mut w, S_GULP, at, if deadly(t.kind) { 0.25 } else { 0.42 }, 1.25 - trait_of(t.kind).size * 1.6)
+    if t.big {
+        w.sound(bxr.abi.SND_WHOOSH, at, 0.5 * volume(g), 0.5)
+        gasp(mut g, mut w, 0.35, 1.0)
+        tell(mut g, mut w, if g.round.last_one { "The last one!" } else { "Hack at it!" }, 0xff8a5c)
+        g.news_low = true
+    }
     if t.kind == MINE { w.sound(bxr.abi.SND_BEAT, at, 0.4 * volume(g), 2.0) }
     if t.kind == VIAL { w.sound(bxr.abi.SND_HOVER, at, 0.5 * volume(g), 1.7) }
     // It brings some of the well with it.
@@ -840,12 +1223,17 @@ priv fn fly(mut g: Game, mut w: bxr.World, l: Field, dt: f32) {
             g.hush = 0.08
             continue
         }
+        if fate == .Spent && !p.show {
+            fell(mut g, mut w, i)
+            continue
+        }
         if fate == .Lands {
-            g.gore.floor_mark(at, p.size * g.gore.rng.range(2.2, 3.4) * smaller(0.55 + 0.45 * g.gore.amount, 1.2))
+            g.gore.floor_mark(at, p.size * g.gore.rng.range(1.9, 2.9) * smaller(0.55 + 0.45 * g.gore.amount, 1.2))
             if !p.show { say(mut g, mut w, S_SPLAT, at, 0.4, 1.0) }
         }
         if fate == .Missed && !p.show && g.stage == .Playing && g.round.drop(p.kind) {
             w.sound(bxr.abi.SND_FAIL, at, 0.42 * volume(g), 1.0)
+            if counts_lives(g.round.mode) { gasp(mut g, mut w, 0.32, 1.0) }
             let up = if g.mode == bxr.abi.MODE_FLAT { l.low + 0.34 } else { l.low + 0.5 }
             pop_words(mut g, mut w, at_home(g, v3(p.pos.x, up, p.pos.z)), "Missed", 0xff6058u32)
         }
@@ -863,7 +1251,7 @@ priv fn show_off(mut g: Game, mut w: bxr.World, dt: f32) {
     }
     for i in 0..PIECES {
         let p = g.flock.all[i]
-        if !p.used || !p.show || p.cuts > 0 || p.vel.y > 0.25 || p.age < 0.3 || deadly(p.kind) { continue }
+        if !p.used || !p.show || p.big > 0.0 || p.cuts > 0 || p.vel.y > 0.25 || p.age < 0.3 || deadly(p.kind) { continue }
         let (s, c) = std.f32.sin_cos(g.gore.rng.range(-0.9, 0.9))
         let way = v3(if p.pos.x > 0.0 { -c } else { c }, s, 0.0)
         let motion = way.scale(3.6)
@@ -904,6 +1292,7 @@ priv fn draw_pieces(mut g: Game, mut w: bxr.World, eye: math.Vec3) {
             let u = std.f32.rem_euclid(g.time * 1.25, 1.0)
             size *= 1.0 + 0.10 * std.f32.exp(-u * 9.0) + 0.06 * std.f32.exp(-(u - 0.28).abs() * 14.0)
         }
+        if p.big > 0.0 { size *= 1.0 + 0.09 * p.hurt * std.f32.sin(p.hurt * 14.0) }
         // They come up out of the well and don't appear from nothing.
         size *= if p.cuts == 0 { 0.35 + 0.65 * ramp(0.0, 0.16, p.age) } else { 1.0 }
         w.set_scale(e, math.Vec3.splat(size))
@@ -923,6 +1312,10 @@ priv fn draw_blades(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) 
     if mark { g.wake_owed = 0.0 }
     for i in 0..2u64 { g.hands.tool[i] = g.blades[i].live && g.blades[i].handle }
     g.hands.draw(mut w, g.tracker, f)
+    if g.wields != g.set.steel && g.frames >= 2 {
+        g.wields = g.set.steel
+        for i in 0..2u64 { w.set_mesh(g.knives[i], g.steels[g.wields.to_u64()]) }
+    }
     let shown: u64 = 0
     for i in 0..2u64 {
         let b = g.blades[i]
@@ -1029,27 +1422,27 @@ priv fn pop_slot(mut g: Game, at: math.Vec3) -> u64 {
     let up = at
     for j in 0..POPS * 3 {
         let o = g.popped[j % POPS]
-        if j % POPS != i && o.age < POP && (o.at.y - up.y).abs() < RISES + 0.02 && std.f32.hypot(o.at.x - up.x, o.at.z - up.z) < 0.34 { up.y = o.at.y + RISES + 0.025 }
+        if j % POPS != i && o.age < POP_LASTS && (o.at.y - up.y).abs() < RISES + 0.02 && std.f32.hypot(o.at.x - up.x, o.at.z - up.z) < 0.34 { up.y = o.at.y + RISES + 0.025 }
     }
     g.popped[i] = Pop { age: 0.0, at: up }
     i
 }
 
-priv fn pop(mut g: Game, mut w: bxr.World, at: math.Vec3, words: str, n: u32, color: u32) {
+priv fn pop(mut g: Game, mut w: bxr.World, at: math.Vec3, words: str, n: u32, color: u32, size: f32) {
     let i = pop_slot(mut g, at)
+    g.pops[i].set_style(mut w, bxr.ui.TextStyle { size, color, align: .Center, anchor: .Middle })
     g.pops[i].set_int(mut w, words, n.to_i64())
-    g.pops[i].set_color(mut w, color)
 }
 
 priv fn pop_words(mut g: Game, mut w: bxr.World, at: math.Vec3, words: str, color: u32) {
     let i = pop_slot(mut g, at)
+    g.pops[i].set_style(mut w, bxr.ui.TextStyle { size: 0.050, color, align: .Center, anchor: .Middle })
     g.pops[i].set(mut w, words)
-    g.pops[i].set_color(mut w, color)
 }
 
-const POP: f32 = 0.95
+const POP_LASTS: f32 = 0.95
 /// How far words go up. The next ones start above that, or they would pass through each other.
-const RISES: f32 = 0.07
+const RISES: f32 = 0.09
 
 priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
     let eye = f.head.pos
@@ -1065,15 +1458,43 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         let turned = g.told.1 != what
         g.told = now
         g.score.set_style(mut w, bxr.ui.TextStyle { size: if playing { size } else { size * 0.72 }, color: BONE_WHITE, align: .Center, anchor: .Middle })
-        g.score.place(mut w, g.sign)
+        // Beside it is how many times over a cut counts.
+        g.score.place(mut w, bxr.input.Pose { pos: g.sign.point(v3(if playing && r.mode == .Timed { -0.17 * g.sign_scale } else { 0.0 }, 0.0, 0.0)), rot: g.sign.rot })
         if playing { g.score.set_int(mut w, "", r.score.to_i64()) } else { g.score.set(mut w, "Organ Ninja") }
         g.line.show(mut w, what != 0)
         if what != 0 {
             if turned || fresh {
                 g.line.set_style(mut w, bxr.ui.TextStyle { size: 0.15 * g.sign_scale, color: BRASS, align: .Center, anchor: .Middle })
-                g.line.place(mut w, bxr.input.Pose { pos: g.sign.point(v3(0.0, (if r.mode == .Classic { -0.68 } else { -0.48 }) * g.sign_scale, 0.0)), rot: g.sign.rot })
+                g.line.place(mut w, bxr.input.Pose { pos: g.sign.point(v3(0.0, (if counts_lives(r.mode) { -0.68 } else { -0.48 }) * g.sign_scale, 0.0)), rot: g.sign.rot })
             }
             g.line.set_int(mut w, match what { 1 => "Double points ", 2 => "Slow ", _ => "Time " }, n.to_i64())
+        }
+    }
+    let many = playing && r.times() > 1
+    g.times.show(mut w, many)
+    if many {
+        g.times.set_int(mut w, "x", r.times().to_i64())
+        g.times.set_style(mut w, bxr.ui.TextStyle { size: 0.24 * g.sign_scale, color: 0xffc040, align: .Center, anchor: .Middle })
+        g.times.place(mut w, bxr.input.Pose { pos: g.sign.point(v3(0.80 * g.sign_scale, 0.0, 0.0)), rot: g.sign.rot })
+    }
+    let call = playing && r.mode == .Orders
+    w.set_shown(g.called, call)
+    if call {
+        w.set_pos(g.called, g.sign.point(v3(-0.72 * g.sign_scale, 0.0, 0.16)))
+        w.set_rot(g.called, g.sign.rot.mul(math.Quat.from_rotation_y(std.f32.sin(g.time * 0.9) * 0.6)))
+        w.set_scale(g.called, math.Vec3.splat(0.24 * g.sign_scale))
+    }
+    if g.news_age <= NEWS {
+        g.news_age += dt
+        let on = playing && g.news_age < NEWS && !g.menu.up() && g.count <= 0.0
+        g.news.show(mut w, on)
+        if on {
+            let flat = f.mode == bxr.abi.MODE_FLAT
+            // Above what flies, and behind it.
+            let at = if flat { f.head.point(v3(0.0, 0.66, -2.4)) } else { at_home(g, v3(0.0, g.eye + if g.news_low { -1.0 } else { 0.17 }, -2.1)) }
+            let land = 1.0 + 0.5 * std.f32.exp(-g.news_age * 14.0)
+            let size = 0.19 * land * (1.0 - ramp(NEWS - 0.2, NEWS, g.news_age)) * if flat { smaller(g.sign_scale * 1.2, 1.0) } else { 1.0 }
+            g.news.place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }, size / 0.1)
         }
     }
     if g.told_big != NOTHING && g.count > 0.0 {
@@ -1083,9 +1504,9 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
         g.big.place(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) })
     }
     for i in 0..POPS {
-        if g.popped[i].age > POP { continue }
+        if g.popped[i].age > POP_LASTS { continue }
         g.popped[i].age += dt
-        let u = g.popped[i].age / POP
+        let u = g.popped[i].age / POP_LASTS
         // None of them lies over a menu.
         g.pops[i].show(mut w, u < 1.0 && !g.menu.up())
         if u >= 1.0 { continue }
@@ -1097,12 +1518,14 @@ priv fn draw_words(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
 // ── Sound ──────────────────────────────────────────────────────────────────────────────────────
 
 fn play_music(mut g: Game, mut w: bxr.World) {
-    let tune: u32 = if !g.set.music { 0 } else if g.stage == .Playing && !(g.round.mode == .Calm) { 1 } else { 2 }
+    let tune: u32 = if !g.set.music { 0 } else if g.stage != .Playing { 1 } else { 2 + g.round.mode.index().to_u32() }
     if tune == g.tune { return }
     g.tune = tune
     match tune {
         0 => { w.stop_music() }
-        1 => { w.music(96.0, 13, 0.42) }
+        2 => { w.music(100.0, 13, 0.42) }
+        3 => { w.music(126.0, 21, 0.44) }
+        5 => { w.music(84.0, 8, 0.42) }
         _ => { w.music(68.0, 4, 0.30) }
     }
 }

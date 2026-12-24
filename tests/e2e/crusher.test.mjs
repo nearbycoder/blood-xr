@@ -22,7 +22,7 @@ for (const gpu of [false, true]) {
     await page.waitForFunction(() => (window.app = document.querySelector('blood-xr').app)?.frames > 15
       && !app.renderer.stats.compiling);
     const stats = await page.evaluate(() => app.renderer.stats);
-    assert.ok(stats.draws > 0 && stats.draws < 120);
+    assert.ok(stats.draws > 0 && stats.draws < 100);
     assert.ok(stats.triangles > 100000 && stats.triangles < 200000);
     await page.screenshot({ path: `dist/shots/crusher-${backend}.png` });
     await page.mouse.move(480, 360);

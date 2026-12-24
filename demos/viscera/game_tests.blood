@@ -207,7 +207,7 @@ test "one mouse plays too" {
 
 test "a swinging hand presses nothing, with the trigger or without it" {
     let p = player(bxr.abi.MODE_VR, 1.6)
-    for screen in [Screen.Main, Screen.Pause, Screen.Results] {
+    for screen in [Screen.Main, Screen.Modes, Screen.Blades, Screen.Pause, Screen.Results] {
         p.g.menu.open(mut p.w, screen)
         for i in 0..700u64 {
             let a = std.f32.sin(i.to_f32() * 0.17)
@@ -388,4 +388,163 @@ test "the bloodiest round stays inside the budget" {
     dbg(draws)
     dbg(triangles)
     assert draws <= 60 && triangles <= 150_000
+}
+
+test "a round to order goes from the menu to its own best score" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayOrders)
+    for _ in 0..30u64 { frame(mut p) }
+    // The sign shows it and words say it, before anything is up.
+    assert p.w.shown(p.g.called) && p.g.told_want == p.g.round.want && p.g.flock.whole() == 0
+    let _ = p.g.round.slice(p.g.round.want, 0, 0.3)
+    let score = p.g.round.score
+    let n: u64 = 0
+    while p.g.stage == .Playing && n < 9000 {
+        frame(mut p)
+        n += 1
+    }
+    assert p.g.stage == .Over && p.g.best[3] == score && (p.w.saved("best orders") ?? "") == "$score"
+    assert !p.w.shown(p.g.called)
+}
+
+/// Puts a giant up and waits until it hangs there. Returns its place.
+fn giant(mut p: Player) -> u64 {
+    assert tool(mut p.g, mut p.w, "throw", "{\"what\":\"giant\"}") == "Up it comes."
+    let n: u64 = 0
+    while n < 600 {
+        frame(mut p)
+        n += 1
+        for i in 0..PIECES { if p.g.flock.all[i].used && p.g.flock.all[i].big > 0.0 && p.g.flock.all[i].age > 0.9 { return i } }
+    }
+    assert false
+    0
+}
+
+test "two hands hack a giant to pieces, and the house gets its share" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayCalm)
+    let _ = giant(mut p)
+    let n: u64 = 0
+    while p.g.round.act == 1 && n < 500 {
+        let t = n.to_f32() * DT
+        for i in 0..2u64 { point(mut p, i, v3(0.6 * std.f32.sin(t * 14.0 + i.to_f32()), p.g.eye - 0.12 + 0.2 * std.f32.cos(t * 5.0), -1.38)) }
+        frame(mut p)
+        n += 1
+    }
+    assert p.g.round.hacks == HACKS && p.g.round.act == 2 && p.g.round.score >= 200 && p.g.round.cut == 0
+    assert p.g.crowd.wet() > 15 && p.g.crowd.cheer > 0.5
+    for _ in 0..30u64 { frame(mut p) }
+    // The next round starts with clean coats and gloves.
+    assert p.g.stained > 0
+    tool(mut p.g, mut p.w, "round", "{\"action\":\"start\",\"mode\":\"calm\"}")
+    frame(mut p)
+    frame(mut p)
+    assert p.g.crowd.wet() == 0 && p.g.stained == 0
+}
+
+test "a giant that nobody touches costs no life" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayClassic)
+    let _ = giant(mut p)
+    let n: u64 = 0
+    while p.g.round.act == 1 && n < 700 {
+        frame(mut p)
+        n += 1
+    }
+    let lost = p.g.round.lost
+    for _ in 0..80u64 { frame(mut p) }
+    assert p.g.round.act == 2 && p.g.round.lost == lost && p.g.round.score == 0
+}
+
+test "a hard cut holds the world still for an instant, and a lot of them hold it hardly longer" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    start(mut p, .PlayTimed)
+    let most: f32 = 0.0
+    let real: f32 = 0.0
+    let from = p.g.round.time
+    for _ in 0..1500u64 {
+        swing(mut p)
+        frame(mut p)
+        if p.g.round.slow == 0.0 { real += DT } else { p.g.round.slow = 0.0 }
+        most = larger(most, p.g.held)
+    }
+    assert most > 0.03 && most <= 0.12
+    // The player never waits for the game.
+    assert p.g.round.cut > 15 && (p.g.round.time - from) / real > 0.70
+}
+
+test "blades are earned by cutting, and what is held is kept" {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    press(mut p, .OpenBlades)
+    press(mut p, .Steel1)
+    assert p.g.set.steel == 0 && p.g.menu.screen == .Blades
+    press(mut p, .Back)
+    assert p.g.menu.screen == .Main
+    start(mut p, .PlayCalm)
+    for _ in 0..steel_needs(1) { let _ = p.g.round.slice(HEART, 0, 0.3) }
+    set_paused(mut p.g, mut p.w, true)
+    press(mut p, .AskEnd)
+    press(mut p, .End)
+    assert p.g.total == steel_needs(1) && (p.w.saved("cuts") ?? "") == "120"
+    press(mut p, .MainMenu)
+    press(mut p, .OpenBlades)
+    press(mut p, .Steel1)
+    assert p.g.set.steel == 1 && (p.w.saved("blade") ?? "") == "1"
+    press(mut p, .Steel2)
+    assert p.g.set.steel == 1
+}
+
+/// The first frame of a visit by somebody who has been here before.
+fn back(saved: [(str, str)]) -> Player {
+    let p = player(bxr.abi.MODE_VR, 1.6)
+    for (key, value) in saved { p.w.restore(key, value) }
+    recall(mut p.g, mut p.w)
+    p
+}
+
+test "what was saved before there were blades is all still there" {
+    let old = back([("best classic", "812"), ("best timed", "1500"), ("best calm", "44"), ("blood", "2"), ("calm light", "1"), ("sounds", "0"), ("music", "0")])
+    assert old.g.best == [812u32, 1500, 44, 0] && old.g.set.blood == 2 && old.g.set.calm && !old.g.set.sounds && !old.g.set.music
+    assert old.g.set.steel == 0 && old.g.total == 0
+    // Nor does a blade come back that isn't theirs, or one there has never been.
+    assert back([("cuts", "300"), ("blade", "3")]).g.set.steel == 0
+    assert back([("cuts", "5000"), ("blade", "77")]).g.set.steel == 3
+    assert back([("cuts", "5000"), ("blade", "2")]).g.set.steel == 2
+}
+
+test "every pair of blades cuts" {
+    for steel in 0..STEELS.to_u32() {
+        let p = player(bxr.abi.MODE_VR, 1.6)
+        p.g.set.steel = steel
+        start(mut p, .PlayCalm)
+        for _ in 0..1100u64 {
+            swing(mut p)
+            frame(mut p)
+        }
+        assert p.g.wields == steel && p.g.round.cut >= 8
+    }
+}
+
+test "in the player's own room there is no house, and it isn't heard" {
+    let p = player(bxr.abi.MODE_AR, 1.6)
+    start(mut p, .PlayCalm)
+    let _ = giant(mut p)
+    p.g.round.hacks = HACKS
+    for i in 0..PIECES { if p.g.flock.all[i].big > 0.0 { fell(mut p.g, mut p.w, i) } }
+    assert p.g.crowd.wet() == 0 && !p.g.crowd.on
+}
+
+test "the blades can show how it is done, on a page and in a headset, and that counts for nothing" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let p = player(mode, 1.6)
+        // As the site asks for its pictures.
+        p.w.restore("@do", "round {\"action\":\"start\",\"mode\":\"classic\"}")
+        for _ in 0..4u64 { frame(mut p) }
+        p.w.restore("@do", "show {\"seconds\":20}")
+        for _ in 0..1700u64 { frame(mut p) }
+        assert p.g.stage == .Playing && p.g.round.cut >= 12 && p.g.round.lost < LIVES
+        finish(mut p.g, mut p.w)
+        assert p.g.best[0] == 0 && p.g.total == 0 && p.w.saved("best classic").is_none()
+        assert tool(mut p.g, mut p.w, "show", "{}") == "Start a round first."
+    }
 }
