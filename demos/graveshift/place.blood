@@ -4,8 +4,6 @@ namespace graveshift
 
 const MIST: u64 = 15
 pub const CANDLES: u64 = 5
-/// How much of itself `SHADE_GLOW` shows face on.
-const FACE: f32 = 0.45
 
 /// One open coffin that stands up out of the ground with a gun in it.
 @derive(Copy)
@@ -99,30 +97,6 @@ pub fn Place.warn(mut p: Place, mut w: bxr.World, head: bxr.input.Pose, much: [f
     for i in 0..2u64 { shines[i] = -1.0 + 0.20 * much[i] }
 }
 
-/// A normal that a GLOW surface facing `toward` shows at brightness `b`, 0 to 1.
-priv fn painted(toward: math.Vec3, lean: math.Vec3, b: f32) -> math.Vec3 {
-    let k = std.f32.clamp(b, -0.1, 1.0)
-    let side = lean.sub(toward.scale(lean.dot(toward))).try_normalize() ?? toward.cross(v3(0.3, 0.9, 0.2)).normalize_or_zero()
-    toward.scale(k).add(side.scale(std.f32.sqrt(1.0 - k * k))).normalize_or_zero()
-}
-
-/// A disc one metre in radius facing +Z, as bright at each place as `light` says.
-priv fn disc_of(rings: u64, sides: u64, light: |f32, f32| -> f32) -> bxr.geo.Mesh {
-    let m = bxr.geo.Mesh.new()
-    for r in 0..=rings { for s in 0..=sides {
-        let far = r.to_f32() / rings.to_f32()
-        let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
-        let _ = m.vertex(v3(cs * far, sn * far, 0.0), painted(math.Vec3.Z, v3(-sn, cs, 0.0), light(cs * far, sn * far)), 0.5, 0.5)
-    } }
-    let row = (sides + 1).to_u32()
-    for r in 0..rings.to_u32() { for s in 0..sides.to_u32() {
-        let a = r * row + s
-        if r > 0 { m.triangle(a, a + row + 1, a + 1) }
-        m.triangle(a, a + row, a + row + 1)
-    } }
-    m
-}
-
 /// Old ivory with grey seas, a few craters, and a darker rim, so that it reads as a ball.
 priv fn moonlight(x: f32, y: f32) -> f32 {
     let far = std.f32.hypot(x, y)
@@ -134,6 +108,24 @@ priv fn moonlight(x: f32, y: f32) -> f32 {
         if d < 2.4 { b += 0.22 * std.f32.exp(-(d - 1.0) * (d - 1.0) * 8.0) - 0.15 * std.f32.exp(-d * d * 2.4) }
     }
     std.f32.clamp(b * (1.0 - 0.42 * std.f32.pow(far, 5.0)), 0.06, 1.0)
+}
+
+/// A disc one metre in radius facing +Z, with that painted on it.
+priv fn moon_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let (rings, sides) = (25u32, 64u32)
+    for r in 0..=rings { for s in 0..=sides {
+        let far = r.to_f32() / rings.to_f32()
+        let (sn, cs) = std.f32.sin_cos(s.to_f32() / sides.to_f32() * std.f32.TAU)
+        let _ = m.vertex(v3(cs * far, sn * far, 0.0), math.Vec3.Z, 1.0 - moonlight(cs * far, sn * far), 0.0)
+    } }
+    let row = sides + 1
+    for r in 0..rings { for s in 0..sides {
+        let a = r * row + s
+        if r > 0 { m.triangle(a, a + row + 1, a + 1) }
+        m.triangle(a, a + row, a + row + 1)
+    } }
+    m
 }
 
 /// Where the moon stands, to the left of straight ahead, and how high at midnight, in radians.
@@ -166,7 +158,7 @@ priv fn clouds_mesh() -> bxr.geo.Mesh {
         let (se, ce) = std.f32.sin_cos(e)
         let (sa, ca) = std.f32.sin_cos(a)
         let p = v3(sa * ce, se, -ca * ce).scale(250.0)
-        let _ = m.vertex(p, painted(p.normalize_or_zero().neg(), math.Vec3.Y, much[much.len() - 1] - 0.004), 0.5, 0.5)
+        let _ = m.vertex(p, p.normalize_or_zero().neg(), 1.0 - much[much.len() - 1], 0.0)
     } }
     let row = cols + 1
     for r in 0..rows { for c in 0..cols {
@@ -191,11 +183,11 @@ priv fn stars_mesh() -> bxr.geo.Mesh {
         let size = 0.28 + 0.55 * r.unit() * r.unit()
         let q = bxr.anim.look_rotation(p, math.Vec3.Y)
         let at = p.scale(280.0)
-        let first = m.vertex(at, p.neg(), 0.5, 0.5)
+        let first = m.vertex(at, p.neg(), 0.0, 0.0)
         for k in 0..5u64 {
             let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / 5.0)
             let out = q.mul_vec3(v3(c, s, 0.0))
-            let _ = m.vertex(at.add(out.scale(size)), painted(p.neg(), out, 0.0), 0.5, 0.5)
+            let _ = m.vertex(at.add(out.scale(size)), p.neg(), c, s)
         }
         for k in 0..5u32 { m.triangle(first, first + 1 + (k + 1) % 5, first + 1 + k); m.triangle(first, first + 1 + k, first + 1 + (k + 1) % 5) }
     }
@@ -214,14 +206,16 @@ priv fn hills_mesh(far: f32, high: f32, seed: u32, top: f32) -> bxr.geo.Mesh {
         let tooth = if i % 2 == 0 { 0.0 } else { (0.6 + bxr.geo.unit(bxr.geo.hash2(seed, (i % n).to_i32(), 0))) * far * 0.016 * wood }
         let ridge = high * (0.62 + 0.75 * bxr.geo.fbm2(seed, s * 2.1 + 5.0, c * 2.1, 4))
         let toward = v3(-s, 0.0, c)
-        for (y, b) in [(-26.0f32, 1.0f32), (-5.0, 1.0), (-5.0 + (ridge + 5.0) * 0.55, top + (1.0 - top) * 0.30), (ridge + tooth, top)] {
-            let _ = m.vertex(v3(s * far, y, -c * far), painted(toward, math.Vec3.Y, b), 0.5, 0.5)
+        let half = top + (1.0 - top) * 0.30
+        // Bright for a while and then quickly less, as mist is.
+        for (y, b) in [(-26.0f32, 1.0f32), (-5.0, 1.0), (-5.0 + (ridge + 5.0) * 0.275, std.f32.sqrt(0.5 + 0.5 * half)), (-5.0 + (ridge + 5.0) * 0.55, half), (ridge + tooth, top)] {
+            let _ = m.vertex(v3(s * far, y, -c * far), toward, 1.0 - b, 0.0)
         }
     }
-    for i in 0..n { for r in 0..3u32 {
-        let a = i * 4 + r
-        m.triangle(a, a + 4, a + 5)
-        m.triangle(a, a + 5, a + 1)
+    for i in 0..n { for r in 0..4u32 {
+        let a = i * 5 + r
+        m.triangle(a, a + 5, a + 6)
+        m.triangle(a, a + 6, a + 1)
     } }
     m
 }
@@ -305,16 +299,18 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
     let straw = w.material(bxr.Material { flags: bxr.abi.MATF_LAMP | bxr.abi.MATF_TWO_SIDED, color: v3(0.115, 0.125, 0.075), ..made })
     let oak = w.material(bxr.Material { roughness: 0.6, color: v3(0.140, 0.070, 0.034), emissive: v3(0.048, 0.022, 0.011), params: math.Vec4.new(0.3, 2.0, 0.07, 0.9), ..made })
     let velvet = w.material(bxr.Material { roughness: 0.75, color: v3(0.34, 0.012, 0.018), params: math.Vec4.new(0.15, 0.0, 0.1, 0.0), ..made })
-    let shade = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, color: math.Vec3.ZERO, params: math.Vec4.new(0.0, 16.0, 1.0, 0.0) })
-    let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_FAR, emissive: math.Vec3.splat(1.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0) }
+    let shade = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, color: math.Vec3.ZERO, params: math.Vec4.new(0.0, 16.0, 1.0, 0.0) }.see_through())
+    let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_SOFT | bxr.abi.MATF_FAR, emissive: math.Vec3.ONE }
     let face = w.material(glow)
-    // Squared by its last number: see `Fx.new`, whose lights are near the eyes as well.
-    let soft = w.material(bxr.Material { flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, layer: 2, params: math.Vec4.new(-FACE, 1.0, 1.0, 0.0), ..glow })
-    let sky = w.material(bxr.Material { flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_FAR, layer: 1, ..glow })
+    let added = bxr.abi.MATF_SOFT | bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE
+    let soft = w.material(bxr.Material { flags: added, layer: 2, params: math.Vec4.new(0.0, 0.0, 2.0, 0.0), ..glow })
+    let halo = w.material(bxr.halo(math.Vec3.ONE, 4.0, 0.0))
+    let sky = w.material(bxr.Material { flags: added | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_FAR, layer: 1, ..glow })
+    let round = w.material(bxr.Material { flags: added | bxr.abi.MATF_CARD | bxr.abi.MATF_FAR, layer: 1, params: math.Vec4.new(0.0, 0.0, 3.0, 0.0), ..glow })
     // Wax lets the light of its own flame through, so it is lit from inside.
     let tallow = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(0.95, 0.60, 0.30), emissive: math.Vec3.splat(1.0), params: math.Vec4.new(-0.30, 1.2, 0.0, 0.0) })
     let flame = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.56, 0.17), emissive: math.Vec3.splat(5.5), params: math.Vec4.new(-0.35, 1.0, 0.0, 0.0) })
-    for (id, name) in [(pale, "pale stone"), (dark, "dark stone"), (masonry, "chapel"), (marble, "tomb"), (earth, "ground"), (dug, "graves"), (bark, "trees"), (iron, "railings"), (oak, "coffins"), (velvet, "velvet"), (soft, "mist and halos"), (flame, "candle flames")] { w.name_material(id, name) }
+    for (id, name) in [(pale, "pale stone"), (dark, "dark stone"), (masonry, "chapel"), (marble, "tomb"), (earth, "ground"), (dug, "graves"), (bark, "trees"), (iron, "railings"), (oak, "coffins"), (velvet, "velvet"), (soft, "mist"), (halo, "halos"), (flame, "candle flames")] { w.name_material(id, name) }
 
     let all = graves()
     let m_pale = bxr.geo.Mesh.new()
@@ -361,7 +357,12 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
     let i: u64 = 0
     for (m, look, name) in things {
         // The hill, stones, graves, walls, trees, railings: solid, and they stay where they are.
-        let e = w.spawn(if i < 7 { w.mesh(seen(m)) } else { w.mesh(m.clone()) }, look, zero)
+        let m = m.clone()
+        if i < 7 {
+            m.leave_out { a, b, c => deep(a) && deep(b) && deep(c) }
+            m.seen_from(STAND)
+        }
+        let e = w.spawn(w.mesh(m), look, zero)
         w.set_name(e, name)
         w.set_pickable(e, false)
         scenery.push(e)
@@ -369,16 +370,12 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
     }
     w.set_color(scenery[9], bxr.rgba(0.026, 0.058, 0.064, 1.0))
     w.set_color(scenery[10], bxr.rgba(0.013, 0.031, 0.034, 1.0))
-    let moon = w.spawn(w.mesh(disc_of(25, 64) { x, y => moonlight(x, y) }), face, zero)
-    let halo = w.spawn(w.mesh(disc_of(12, 40) { x, y => { let k = 1.0 - std.f32.hypot(x, y); k * k * k - 0.007 } }), sky, zero)
+    let moon = w.spawn(w.mesh(moon_mesh()), face, zero)
+    let moon_halo = w.spawn(w.mesh(bxr.geo.soft_disc()), round, zero)
     let clouds = w.spawn(w.mesh(clouds_mesh()), sky, zero)
-    let bank = disc_of(6, 20) { x, y => {
-        let k = larger(1.0 - std.f32.hypot(x, y), 0.0)
-        k * std.f32.sqrt(0.8 + 0.3 * bxr.geo.simplex2(4, x * 2.2, y * 3.0)) - 0.007
-    } }
-    let mist = w.spawn_batch(w.mesh(bank), soft, MIST + 2)
+    let mist = w.spawn_batch(w.mesh(bxr.geo.soft_disc()), soft, MIST + 2)
     let stone_tomb = w.spawn(w.mesh(tomb), marble, zero)
-    for (e, name) in [(moon, "moon"), (halo, "moon halo"), (clouds, "clouds"), (stone_tomb, "the player's tomb")] { w.set_name(e, name); w.set_pickable(e, false) }
+    for (e, name) in [(moon, "moon"), (moon_halo, "moon halo"), (clouds, "clouds"), (stone_tomb, "the player's tomb")] { w.set_name(e, name); w.set_pickable(e, false) }
     let stump = bxr.geo.lathe([v2(0.0, 0.0), v2(0.040, 0.0), v2(0.045, 0.008), v2(0.030, 0.022), v2(0.026, 0.40), v2(0.027, 0.90), v2(0.023, 0.99), v2(0.012, 0.955), v2(0.0, 0.95)], 14)
     for i in 0..stump.vertex_count() { stump.set_uv(i, v2(0.5 + 0.5 * stump.position(i).y, 0.0)) }
     let wax = w.spawn_batch(w.mesh(stump), tallow, CANDLES)
@@ -391,8 +388,7 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
         tear.set_position(i, v3(q.x * wide, 0.004 + 0.070 * up * (0.45 + 0.55 * up), q.z * wide))
     }
     let flames = w.spawn_batch(w.mesh(tear), flame, CANDLES)
-    let halo_of = w.mesh(disc_of(7, 20) { x, y => { let k = 1.0 - std.f32.hypot(x, y); k * k - 0.006 } })
-    let glows = w.spawn_batch(halo_of, soft, CANDLES + 3)
+    let glows = w.spawn_batch(w.mesh(bxr.geo.soft_disc()), halo, CANDLES + 3)
 
     let (box, cloth) = coffin_mesh()
     let m_box = w.mesh(box)
@@ -409,7 +405,7 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
         coffins.push(c)
     }
     Place {
-        scenery, moon, halo, clouds, mist, tomb: stone_tomb, wax, flames, glows, coffins: [coffins[0], coffins[1], coffins[2]], lit: [1.0; 5]
+        scenery, moon, halo: moon_halo, clouds, mist, tomb: stone_tomb, wax, flames, glows, coffins: [coffins[0], coffins[1], coffins[2]], lit: [1.0; 5]
         graves: all, hour: 0.0, dawn: 0.0, room: false, time: 0.0, mood: Mood {}, blaze: 0.0, bolt: 0.0, opened: [false; 3], warned: false
     }
 }
@@ -479,7 +475,6 @@ pub fn Place.step(mut p: Place, mut w: bxr.World, eye: math.Vec3, home: bxr.inpu
         w.set_color(p.moon, rgba_of(if sun > 0.0 { v3(1.0, 0.78, 0.42) } else { mix(v3(1.0, 0.80 - 0.26 * low, 0.52 - 0.32 * low), v3(0.95, 0.075, 0.03), red) }))
         w.set_param(p.moon, if sun > 0.0 { 60.0 } else { larger(-0.85 + 1.60 * smaller(bright, 1.0), -0.80) })
         w.set_pos(p.halo, way.scale(205.0))
-        w.set_rot(p.halo, turn)
         w.set_scale(p.halo, math.Vec3.splat(118.0 + 40.0 * sun))
         w.set_color(p.halo, rgba_of(if sun > 0.0 { v3(1.0, 0.56, 0.24) } else { mix(v3(0.62, 0.60 - 0.14 * low, 0.44 - 0.20 * low), v3(0.80, 0.10, 0.05), red) }))
         w.set_param(p.halo, if sun > 0.0 { -1.0 + 0.42 * sun } else { -1.0 + 0.40 * smaller(bright, 1.1) * (1.0 - ramp(0.0, 0.30, day)) })
@@ -535,14 +530,12 @@ pub fn Place.step(mut p: Place, mut w: bxr.World, eye: math.Vec3, home: bxr.inpu
             let at = home.point(wick(i).add(v3(0.0, 0.03, 0.0)))
             // In front of the wax, or that would cut a piece out of it.
             pos[i] = at.add(eye.sub(at).normalize_or_zero().scale(0.045))
-            rot[i] = bxr.ui.facing(at, eye)
             size[i] = math.Vec3.splat(larger(0.22 * lit[i] * std.f32.sqrt(hot), 0.001))
         }
         // The light in a coffin, behind the gun.
         for i in 0..3u64 {
             let k = unit(p.coffins[i].lid_at)
             pos[CANDLES + i] = home.point(gun_place(i)).add(home.rot.mul_vec3(v3(0.0, 0.0, 0.02)))
-            rot[CANDLES + i] = bxr.ui.facing(pos[CANDLES + i], eye)
             size[CANDLES + i] = math.Vec3.splat(larger(0.62 * k * p.coffins[i].up, 0.001))
         }
     }
