@@ -6,7 +6,7 @@ pub const WANTS: u32 = bxr.abi.WANT_VR | bxr.abi.WANT_HANDS
 pub const TOOLS: str = r#"[
 {"name": "ride", "description": "Pull the lever: start the ride, or go on after a stop.", "params": {"type": "object", "properties": {}}},
 {"name": "stop", "description": "Pull the lever back, so that the carriage stops where it is.", "params": {"type": "object", "properties": {}}},
-{"name": "scene", "description": "Take the carriage to a room: station, gallery, banquet, mirrors, crypt, spider, organ, brink, run, cathedral or photograph.", "params": {"type": "object", "properties": {"name": {"type": "string"}, "metres": {"type": "number"}}}},
+{"name": "scene", "description": "Take the carriage to a room: station, gallery, banquet, mirrors, crypt, spider, organ, brink, run, cathedral or photograph. Or give the metres along the line, 0 to 406.", "params": {"type": "object", "properties": {"name": {"type": "string"}, "metres": {"type": "number"}}}},
 {"name": "gentle", "description": "Turn the gentle ride on or off: slower on the fast run, and nothing jumps out.", "params": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]}}
 ]"#
 
@@ -14,10 +14,12 @@ pub struct Game {
     paints: Paints
     track: Track
     tracker: bxr.input.Tracker
-    kit: bxr.ui.Kit
     ride: Ride
     seat: Seat
     car: Carriage
+    reach: Reach
+    menu: Menu
+    shade: bxr.interact.Shade
     gloves: Gloves
     doors: Doors
     flames: Flames
@@ -34,12 +36,31 @@ pub struct Game {
     brink: Brink
     run: Run
     nave: Nave
+    wayout: Wayout
+    photo: Photo
+    strays: Strays
     double: Double
     webs: Webs
     bakery: Bakery
     snd: Sounds
+    waltz: Player
     stay: [f32; 4]
     time: f32
+    /// Seconds since the carriage came home, or since the visit began.
+    rested: f32
+    /// Seconds it has stood still because somebody pulled the lever.
+    stopped: f32
+    /// Works like the power of a real ghost train: with the lever back, the figures come to rest.
+    power: f32
+    /// Going back to the station through the dark.
+    fading: f32
+    rides: u32
+    best: u32
+    pulled: math.Vec2
+    joint: f32
+    rolling: f32
+    windy: f32
+    blow: f32
 }
 
 /// Seconds the carriage stands at each hold.
@@ -49,9 +70,10 @@ pub fn setup(mut w: bxr.World) -> Game {
     let paints = Paints.new(mut w)
     let track = Track.new()
     let kit = bxr.ui.Kit.new(mut w, theme())
-    w.env.sky_top = v3(0.020, 0.012, 0.030)
-    w.env.sky_horizon = v3(0.050, 0.022, 0.030)
-    w.env.sky_ground = v3(0.010, 0.006, 0.008)
+    // Past the end of a room there is only dark.
+    w.env.sky_top = v3(0.004, 0.002, 0.004)
+    w.env.sky_horizon = v3(0.006, 0.003, 0.004)
+    w.env.sky_ground = v3(0.004, 0.002, 0.003)
     w.env.sun_color = math.Vec3.ZERO
     w.env.exposure = 1.15
     let bakery = Bakery.new()
@@ -61,11 +83,11 @@ pub fn setup(mut w: bxr.World) -> Game {
     let flames = Flames.new(mut w, 180)
     let bones = Bones.new(mut w, paints)
     let station = Station.new(mut w, paints, track, kit, mut bakery)
-    // The rest can wait until people have something to look at.
-    bakery.step(mut w, 0xffff_ffff_ffff)
     let snd = Sounds.load(mut w)
     let webs = Webs.new(mut w, paints)
     let gallery = Gallery.new(mut w, paints, track, bones, mut webs, mut bakery)
+    // The rest can wait until people have something to look at.
+    bakery.step(mut w, 0xffff_ffff_ffff)
     let banquet = Banquet.new(mut w, paints, track, mut bakery)
     let mirrors = Mirrors.new(mut w, paints, track, mut bakery)
     let passages = Passages.new(mut w, paints, track, mut bakery)
@@ -76,10 +98,33 @@ pub fn setup(mut w: bxr.World) -> Game {
     let brink = Brink.new(mut w, paints, track, bones, mut bakery)
     let run = Run.new(mut w, paints, track, mut bakery)
     let nave = Nave.new(mut w, paints, track, mut bakery)
+    let wayout = Wayout.new(mut w, paints, track, mut bakery)
+    let photo = Photo.new(mut w, paints, kit, mut bakery)
     let double = Double.new(mut w, paints, car, bones, 2)
     let seat = Seat.new()
+    let reach = Reach.new(mut w, bones)
+    let menu = Menu.new(mut w, kit)
+    let shade = bxr.interact.Shade.new(mut w)
+    let strays = Strays.new(track)
     w.rig = seat.rig(track, STOP)
-    Game { paints, track, tracker: bxr.input.Tracker.new(), kit, ride: Ride.new(), seat, car, gloves, doors, flames, bones, station, gallery, banquet, mirrors, passages, crypt, spider, organ, ghosts, brink, run, nave, double, webs, bakery, snd, stay: [0.0; 4], time: 0.0 }
+    let g = Game {
+        paints, track, tracker: bxr.input.Tracker.new(), ride: Ride.new(), seat, car, reach, menu, shade, gloves, doors, flames, bones, station, gallery, banquet, mirrors, passages, crypt, spider, organ, ghosts, brink, run, nave, wayout, photo, strays, double, webs, bakery, snd
+        waltz: Player {}, stay: [0.0; 4], time: 0.0, rested: 0.0, stopped: 0.0, power: 1.0, fading: 0.0, rides: saved(w, "rides"), best: std.num.min(saved(w, "strays"), 5), pulled: math.Vec2.ZERO, joint: 0.0, rolling: 0.0, windy: 0.0, blow: 0.0
+    }
+    g.ride.gentle = saved(w, "gentle") == 1
+    g.reach.wear(saved(w, "hat"))
+    g.menu.set_gentle(g.ride.gentle)
+    g.menu.tell(mut w, 0, g.best, g.rides)
+    g.strays.hide(g.track, g.rides)
+    g
+}
+
+priv fn saved(w: bxr.World, key: str) -> u32 {
+    if w.saved(key) is .Some(s) {
+        let n = std.num.parse_u64(s) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        return std.num.min(n, 99_999).to_u32()
+    }
+    0
 }
 
 /// Bone and brass on oxblood.
@@ -87,86 +132,348 @@ fn theme() -> bxr.ui.Theme {
     bxr.ui.Theme {
         surface: 0x1a0709, rim: 0xb58a3c, ink: 0xf7ead2, muted: 0xc9ab86, raised: 0x351013, hover: 0x5c1a1e, edge: 0x0c0304, edge_hover: 0xd9a94e
         track: 0x7c4a3a, fill: 0xc9952f, thumb: 0xf7ead2, primary: 0x9e1620, primary_hover: 0xc6232f, primary_edge: 0x3a070b
-        title: 0.030, body: 0.0185, note: 0.0150, radius: 0.026, control_radius: 0.014, control: 0.070
+        title: 0.044, body: 0.027, note: 0.0215, radius: 0.030, control_radius: 0.017, control: 0.088
     }
 }
 
-pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+/// Sets everything along the line back to how it waits for a rider, and sends the carriage off.
+fn begin_ride(mut g: Game, mut w: bxr.World) {
+    g.ride.start()
+    ready(mut g)
+    g.rested = 0.0
+    g.menu.open(mut w, .None)
+}
+
+priv fn ready(mut g: Game) {
+    g.stay = [0.0; 4]
+    g.gallery.again()
+    g.banquet.again()
+    g.mirrors.again()
+    g.crypt.again()
+    g.spider.again()
+    g.organ.again()
+    g.brink.again()
+    g.run.again()
+    g.nave.again()
+    g.webs.mend()
+    g.strays.hide(g.track, g.rides)
+}
+
+/// The carriage has come home by itself, at the end of a ride.
+priv fn come_home(mut g: Game, mut w: bxr.World) {
+    g.reach.go = false
+    g.rested = 0.0
+    g.rides += 1
+    let found = g.strays.count()
+    g.best = std.num.max(g.best, found)
+    w.save("rides", "${g.rides}")
+    w.save("strays", "${g.best}")
+    w.save("hat", "${g.reach.worn()}")
+    g.menu.tell(mut w, found, g.best, g.rides)
+}
+
+/// Back to the platform without the rest of the ride.
+priv fn give_up(mut g: Game) {
+    g.ride.jump(STOP)
+    g.ride.home = true
+    g.ride.go = false
+    g.reach.go = false
+    g.rested = 9.0
+    ready(mut g)
+}
+
+priv fn set_gentle(mut g: Game, mut w: bxr.World, on: bool) {
+    g.ride.gentle = on
+    w.save("gentle", if on { "1" } else { "0" })
+    g.menu.set_gentle(on)
+}
+
+/// The station's space: at the start of the line, or at the end of it, where the carriage will stand just as
+/// it stood at the beginning.
+priv fn station_frame(g: Game) -> bxr.input.Pose {
+    if g.ride.at < 360.0 { return g.track.frame(0.0) }
+    let end = g.track.frame(END)
+    bxr.input.Pose { pos: end.point(v3(0.0, 0.0, STOP)), rot: end.rot }
+}
+
+/// How much of the light in a room falls on the carriage and whoever sits in it.
+priv fn light_on_you(g: Game) -> f32 {
+    let at = g.ride.at
+    let dark = ramp(LIFT + 9.0, LIFT + 15.0, at) * ramp(DROP + 5.0, DROP, at)
+    let run = ramp(DROP, DROP + 5.0, at) * ramp(NAVE + 12.0, NAVE + 2.0, at)
+    larger(1.0 - 0.90 * dark - 0.45 * run, g.brink.flash)
+}
+
+pub fn update(mut g: Game, mut w: bxr.World, frame: bxr.input.Frame) {
     w.walks()
+    let f = frame
+    // With the headset's menu open nothing goes on, but everything stays where it is.
+    if f.menu_open { f.dt = 0.0 }
     let dt = f.dt
+    let flat = f.mode == bxr.abi.MODE_FLAT
     g.time += dt
+    g.rested += dt
     g.tracker.update(f)
+    let hands = g.tracker.hands
     let rig = f.rig
     let car = g.seat.car(rig)
     let here = g.track.at(g.ride.at)
+    let place = station_frame(g)
+    let in_station = g.ride.at < 20.0 || g.ride.at > 379.0
+
+    // The hands and what they do.
+    let grips = [of_rider(f, hands[0], 0, car), of_rider(f, hands[1], 1, car)]
+    if flat && grips[1].live { let by = g.reach.shift(grips[1].at[9]); for j in 0..JOINTS { grips[1].at[j] = grips[1].at[j].add(by) } }
+    let busy = [false; 2]
+    for i in 0..2u64 { busy[i] = hands[i].live && g.menu.meets(hands[i].aim.pos, hands[i].aim.forward()) }
+    let went = g.reach.go
+    let did = g.reach.step(mut w, mut g.car, f, hands, grips, car, place, in_station, g.ride.home, busy, g.snd, g.pulled)
+    if g.reach.go && !went { if g.ride.home { begin_ride(mut g, mut w) }; g.menu.open(mut w, .None) }
+    g.ride.go = g.reach.go
+
+    let still = !g.ride.home && !g.reach.go
+    g.power = clamp01(g.power + (if still && g.ride.speed < 0.4 { -dt / 0.5 } else { dt / 0.4 }))
     let n = Now {
-        time: g.time, dt, at: g.ride.at, speed: g.ride.speed, eye: f.head.pos, look: f.head.forward(), car, hands: [v3(0.0, -99.0, 0.0); 2], rung: false
+        time: g.time, dt: dt * g.power, at: g.ride.at, speed: g.ride.speed, eye: f.head.pos, look: f.head.forward(), car, hands: [v3(0.0, -99.0, 0.0); 2], rung: did.rung
         beam_from: g.car.light_at, beam_way: g.car.light_way, beam: if g.car.holder < 2 { g.car.glow } else { 0.0 }
-        gentle: g.ride.gentle, rides: 0, plenty: f.choices.plenty(), stay: g.stay
+        gentle: g.ride.gentle, rides: g.rides, plenty: smaller(f.choices.plenty(), 1.0), stay: g.stay
     }
-    g.car.lantern_at = bxr.input.Pose { pos: car.point(HOOK), rot: car.rot }
-    g.car.push = if g.ride.go { 1.0 } else { 0.0 }
-    g.car.draw(mut w, car, here.slope, g.ride.speed, 1.0, g.time, dt)
-    for i in 0..2u64 { g.gloves.draw(mut w, i, of_rider(f, g.tracker.hands[i], i, car), 1.0, 1.0) }
-    let _ = g.doors.step(mut w, g.track, n, 1.0, if Mirrors.closed(g.ride.at) { 4 } else { 99 })
-    g.station.put(mut w, if g.ride.at > 360.0 { g.track.frame(HOME) } else { g.track.frame(0.0) })
+    if !flat { for i in 0..2u64 { if grips[i].live { n.hands[i] = grips[i].at[9] } } }
+    let lit = light_on_you(g)
+    g.car.glow = lantern_left(g.ride.at)
+    g.car.draw(mut w, car, here.slope, g.ride.speed, lit, g.time, dt)
+    for i in 0..2u64 { g.gloves.draw(mut w, i, grips[i], 1.0, larger(lit, 0.35)) }
+
+    // The rooms.
+    let knock = g.doors.step(mut w, g.track, n, larger(lit, 0.3), if Mirrors.closed(g.ride.at) { 4 } else { 99 })
+    if knock > 0.0 {
+        w.sound(g.snd.slam, car.point(v3(0.0, 1.4, -1.4)), 0.5 + 0.5 * knock, 1.0)
+        w.sound(g.snd.creak, car.point(v3(-0.6, 1.4, -1.4)), 0.7, 0.8 + 0.3 * std.f32.fract(g.ride.at * 0.137))
+        for h in 0..2u32 { w.haptic(h, 0.45 * knock, 60.0) }
+    }
+    g.station.put(mut w, place)
     g.flames.begin()
     g.ghosts.begin()
-    g.station.step(mut w, n, g.ride.at < 20.0 || g.ride.at > 380.0)
+    g.station.step(mut w, n, in_station)
+    if in_station { conductor(mut g, mut w, n, place) }
     g.gallery.step(mut w, n, g.snd, mut g.flames, g.ride.at > 9.0 && g.ride.at < BANQUET + 1.6)
     g.banquet.step(mut w, n, g.snd, mut g.flames, mut g.bones, g.ride.at > BANQUET - 2.6 && g.ride.at < BEND + 2.0)
     g.passages.step(mut w, n, mut g.flames)
-    let _ = g.crypt.step(mut w, n, g.snd, mut g.flames, g.ride.at > CRYPT - 2.6 && g.ride.at < CLIMB + 1.6)
+    if g.crypt.step(mut w, n, g.snd, mut g.flames, g.ride.at > CRYPT - 2.6 && g.ride.at < CLIMB + 1.6) { for h in 0..2u32 { w.haptic(h, 0.9, 120.0) }; g.pulled.x += 6.0 }
     g.spider.step(mut w, n, g.bones, g.snd, mut g.flames, g.ride.at > WEB - 2.6 && g.ride.at < PASSAGE + 1.6)
     g.organ.step(mut w, n, g.bones, g.snd, mut g.flames, g.ride.at > ORGAN - 2.6 && g.ride.at < LIFT + 1.6)
-    let _ = g.brink.step(mut w, n, g.snd, g.ride.at > LIFT - 2.6 && g.ride.at < DROP + 6.0)
-    g.run.step(mut w, g.track, n, g.snd, mut g.ghosts, g.ride.at > LIFT + 14.0 && g.ride.at < NAVE + 1.6)
+    let snap = g.brink.step(mut w, n, g.snd, g.ride.at > LIFT - 2.6 && g.ride.at < DROP + 6.0)
+    g.run.step(mut w, g.track, n, g.snd, mut g.ghosts, g.ride.at > LIFT - 1.0 && g.ride.at < NAVE + 1.6)
     g.nave.step(mut w, n, g.snd, mut g.ghosts, mut g.bones, g.ride.at > NAVE - 3.6 && g.ride.at < WAYOUT + 1.6)
-    if stowaway(g.nave, n, car.point(v3(-0.30, 1.02, -0.80))) is .Some((p, lit)) { g.ghosts.put(mut w, p, 0.26, 0.3 + 0.7 * lit, 0.7) }
-    let me = me_now(g, f, car)
+    g.wayout.step(mut w, n, g.ride.at > ALTAR + 1.0)
+    if stowaway(g.nave, n, car.point(v3(-0.13, 1.02, -0.90))) is .Some((p, seen)) { g.ghosts.put(mut w, p, 0.26, 0.3 + 0.7 * seen, 0.7) }
+    let me = me_now(g, f, car, grips)
+    if snap { g.photo.snap(mut w, me, g.ride.gentle, g.rides + 1) }
     g.mirrors.step(mut w, n, me, g.snd, mut g.flames, mut g.bones, mut g.double, mut g.gloves, g.ride.at > MIRRORS - 2.6 && g.ride.at < RAMP + 1.6)
-    let _ = g.webs.step(mut w, n)
+    let hung = g.ride.at > HOME - 7.0 || g.ride.home && g.rested < 600.0
+    let _ = g.photo.step(mut w, n, hung, place, g.bones, g.snd, mut g.double, mut g.gloves, mut g.ghosts, mut g.brink, g.strays)
+    if g.strays.step(mut w, n, g.snd, mut g.ghosts) > 0 { g.pulled.y += 1.0 }
+
+    // What hands do to the rooms.
+    let glass = g.banquet.offered(n)
+    if glass is .Some(at) {
+        for i in 0..2u64 { if n.hands[i].distance(at) < 0.15 { g.banquet.clink(mut w, n, g.snd); w.haptic(i.to_u32(), 0.6, 40.0) } }
+    }
+    if g.webs.step(mut w, n) is .Some((web, hand)) { w.sound(g.snd.rip, g.webs.middle(web), 0.8, 0.9 + 0.05 * (web % 5).to_f32()); w.haptic(hand.to_u32(), 0.35, 50.0) }
+    if did.click { clicked(mut g, mut w, n, did) }
+
     g.flames.end(mut w)
     g.ghosts.end(mut w)
-    w.env.exposure = 1.15 * (1.0 + 4.0 * g.brink.flash * g.brink.flash)
-    g.car.glow = lantern_left(g.ride.at)
     g.bones.end(mut w)
-    for i in 0..4u64 {
-        if g.ride.held() == .Some(i) || g.stay[i] > 0.0 && g.ride.at >= g.ride.holds[i].at - 0.1 { g.stay[i] += dt }
-        if g.stay[i] > STAYS[i] { g.ride.holds[i].done = true }
-    }
+    w.env.exposure = 1.15 * (1.0 + 2.4 * g.brink.flash * g.brink.flash)
     let floor = here.pos.y - 0.08
     w.env.rooms[0] = bxr.Room { center: v3(0.0, floor, 0.0), half: math.Vec3.ZERO }
 
+    menus(mut g, mut w, f, car, still)
+    travel(mut g, mut w, f, car)
+}
+
+/// The rails under you: the ride's own time, the sounds of the wheels, and where the rider is next frame.
+priv fn travel(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, car: bxr.input.Pose) {
+    let dt = f.dt
+    for i in 0..4u64 {
+        if g.ride.held() == .Some(i) || g.stay[i] > 0.0 && g.ride.at >= g.ride.holds[i].at - 0.1 { g.stay[i] += dt * g.power }
+        if g.stay[i] > STAYS[i] { g.ride.holds[i].done = true }
+    }
     g.bakery.step(mut w, 500)
+    let before = g.ride.speed
+    let was_home = g.ride.home
     g.ride.step(g.track, dt)
+    if g.ride.home && !was_home { come_home(mut g, mut w) }
+    let speed = g.ride.speed
+    let bend = g.track.at(g.ride.at).bend
+    if dt > 0.0 { g.pulled = math.Vec2.new(bend * speed * speed, (speed - before) / dt * -1.0) }
+    g.car.down = clamp01(g.car.down + (if g.ride.home { -dt } else { dt }) / 0.9)
+
+    g.joint += speed * dt
+    if g.joint > 2.4 { g.joint -= 2.4; w.sound(g.snd.clack, car.point(v3(0.0, 0.1, -0.5)), 0.32 + 0.09 * speed, 0.94 + 0.02 * speed) }
+    g.rolling -= dt
+    if g.rolling < 0.0 && speed > 0.25 { g.rolling = 0.62; w.sound(g.snd.roll, car.point(v3(0.0, 0.1, 0.0)), smaller(0.18 + 0.13 * speed, 0.95), 0.72 + 0.075 * speed) }
+    g.windy -= dt
+    if g.windy < 0.0 && speed > 3.2 { g.windy = 0.55; w.sound(g.snd.wind, car.point(v3(if g.ride.at.to_i64() % 2 == 0 { 0.5 } else { -0.5 }, 1.6, -0.6)), smaller(0.16 * (speed - 2.6), 0.8), 0.7 + 0.08 * speed) }
+
+    // The calliope on the platform.
+    if (g.ride.home || g.ride.at > HOME - 14.0) && !g.waltz.on && dt > 0.0 { g.waltz.start() }
+    if !g.ride.home && g.ride.at > 17.0 && g.ride.at < HOME - 16.0 { g.waltz.on = false }
+    let struck = g.waltz.step(dt * 2.3)
+    let pipe = station_frame(g).point(v3(-2.45, 2.2, -10.0))
+    for i in 0..struck.count { let tune = i == 0 && struck.tune != 0; w.sound(g.snd.calliope, pipe, if tune { 0.62 } else { 0.22 }, pitch(struck.keys[i], 72)) }
+
+    // Back to the platform in the dark, when asked to.
+    if g.fading > 0.0 {
+        g.fading += dt
+        if g.fading > 0.30 && g.fading - dt <= 0.30 { give_up(mut g) }
+        if g.fading > 0.45 { g.fading = 0.0 }
+    }
+    let fast = if f.choices.darken && !g.ride.gentle && f.mode != bxr.abi.MODE_FLAT { ramp(3.2, 6.2, speed) * 0.62 } else { 0.0 }
+    g.shade.step(mut w, f.head, fast, g.fading > 0.0 && g.fading < 0.36, dt)
     g.seat.step(f, g.ride.home, false)
     w.rig = g.seat.rig(g.track, g.ride.at)
 }
 
-/// How the rider sits, for mirrors.
-priv fn me_now(g: Game, f: bxr.input.Frame, car: bxr.input.Pose) -> Me {
-    let m = Me { head: car.relative(f.head), push: g.car.push, lantern: car.relative(g.car.lantern_at), glow: g.car.glow, hat: TOPPER }
+priv fn menus(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, car: bxr.input.Pose, still: bool) {
+    let stood = still && g.ride.speed < 0.05
+    g.stopped = if stood { g.stopped + f.dt } else { 0.0 }
+    if g.menu.screen != .Help {
+        if g.ride.home {
+            if !g.menu.up() && !g.reach.go && g.rested > (if g.photo.taken && g.rested < 9.0 { 2.4f32 } else { 0.5 }) { g.menu.open(mut w, if g.photo.taken && g.rested < 9.0 { .Results } else { .Main }) }
+        } else if g.stopped > 0.5 && g.fading == 0.0 { g.menu.open(mut w, .Stopped) } else if !stood { g.menu.open(mut w, .None) }
+    }
+    let at = car.point(v3(0.74, EYES + 0.10, -1.22))
+    let to = f.rig.point_to_world(g.seat.head).sub(at)
+    // Its height and turn are the seat's, not the head's, so that it holds still.
+    g.menu.place(bxr.input.Pose { pos: at, rot: math.Quat.from_rotation_y(std.f32.atan2(to.x, to.z)) })
+    match g.menu.step(mut w, g.tracker.hands, f.head.pos, f.blend, f.mode == bxr.abi.MODE_FLAT, f.dt) {
+        .Ride => { pull_lever(mut g, mut w, true) }
+        .Gentle => { let on = !g.ride.gentle; set_gentle(mut g, mut w, on) }
+        .Help => { g.menu.open(mut w, .Help) }
+        .Back => { if g.menu.screen == .Results { g.menu.open(mut w, .Main) } else { g.menu.back(mut w) } }
+        .Seat => { g.seat.step(f, true, true); w.sound(g.snd.lever, car.point(v3(0.0, 0.6, 0.0)), 0.7, 1.2) }
+        .Home => { if g.fading == 0.0 { g.fading = 0.001; g.menu.open(mut w, .None) } }
+        _ => {}
+    }
+}
+
+/// The same as moving the lever by hand.
+fn pull_lever(mut g: Game, mut w: bxr.World, go: bool) {
+    if g.reach.go == go { return }
+    g.reach.go = go
+    w.sound(g.snd.lever, g.car.lantern_at.pos, 1.0, if go { 1.0 } else { 0.85 })
+    if go { if g.ride.home { begin_ride(mut g, mut w) }; g.menu.open(mut w, .None) }
+    g.ride.go = go
+}
+
+/// A click on a page that met nothing on the carriage: a cobweb perhaps, or the glass held out to you.
+priv fn clicked(mut g: Game, mut w: bxr.World, n: Now, did: Did) {
+    if g.banquet.offered(n) is .Some(at) {
+        if aimed(did.from, did.way, at, 0.13) < 1.0 { g.banquet.clink(mut w, n, g.snd); g.reach.send(at); return }
+    }
+    let best: f32 = 1.0
+    let pick: Option<u64> = .None
+    for i in 0..g.webs.count() {
+        let at = g.webs.middle(i)
+        if !g.webs.whole(i) || at.distance(n.eye) > 3.4 { continue }
+        let a = aimed(did.from, did.way, at, 0.24)
+        if a < best { best = a; pick = .Some(i) }
+    }
+    if pick is .Some(i) {
+        g.webs.tear(i)
+        let at = g.webs.middle(i)
+        w.sound(g.snd.rip, at, 0.8, 1.0)
+        // As far as the arm reaches.
+        g.reach.send(n.eye.add(at.sub(n.eye).normalize_or_zero().scale(smaller(at.distance(n.eye), 0.85))))
+    }
+}
+
+/// Whoever runs all this: up on the platform in a red coat, with a hat to lift.
+priv fn conductor(mut g: Game, mut w: bxr.World, n: Now, place: bxr.input.Pose) {
+    if g.ride.at > ALTAR && g.ride.at < WAYOUT + 5.0 { return }
+    let at = bxr.input.Pose { pos: place.point(v3(-1.72, 0.36 + 0.86, -9.15)), rot: place.rot.mul(math.Quat.from_rotation_y(std.f32.PI + 0.45)) }
+    let (yaw, nod) = facing(at, n.eye)
+    let home = g.ride.home
+    // The hat goes up when you come, now and then while you sit there, and as you leave.
+    let turn = std.f32.fract(n.time / 11.0) * 11.0
+    let lift = if home { ramp(1.0, 1.4, turn) * ramp(2.9, 2.4, turn) } else { ramp(6.6, 7.4, g.ride.at) * ramp(11.5, 10.8, g.ride.at) + ramp(HOME - 2.0, HOME, g.ride.at) }
+    let p = Pose { at, sits: false, coat: 0xff1c_1ca8, hat: BOWLER, eyes: 0.8, bow: 0.10 + 0.32 * lift, turn: yaw, nod: nod + 0.2 * lift, tilt: 0.12 * std.f32.sin(n.time * 0.8) }
+    p.tip = 0.15 * lift
+    let beat = g.waltz.beat * std.f32.TAU / 3.0
+    p.right = v3(0.24, 0.10, -0.24).lerp(v3(0.13, 0.74, -0.14), lift)
+    // The other hand beats time.
+    p.left = v3(-0.26 + 0.05 * std.f32.sin(beat), 0.30 + 0.06 * std.f32.cos(beat * 2.0), -0.30)
+    p.jaw = 0.04 + 0.22 * lift
+    p.lean = 0.05 * std.f32.sin(beat)
+    g.bones.pose(mut w, 11, p)
+}
+
+/// How the rider sits, for mirrors and the photograph.
+priv fn me_now(g: Game, f: bxr.input.Frame, car: bxr.input.Pose, grips: [Grip; 2]) -> Me {
+    let m = Me { head: car.relative(f.head), push: g.car.push, lantern: car.relative(g.car.lantern_at), glow: g.car.glow, hat: g.reach.worn() }
     for i in 0..2u64 {
-        let h = of_rider(f, g.tracker.hands[i], i, car)
-        m.hands[i].live = h.live
-        for j in 0..JOINTS { m.hands[i].at[j] = to_local(car, h.at[j]) }
+        m.hands[i].live = grips[i].live
+        for j in 0..JOINTS { m.hands[i].at[j] = to_local(car, grips[i].at[j]) }
     }
     m
 }
 
-pub fn keep(g: Game) -> str { "{\"at\":${g.ride.at},\"speed\":${g.ride.speed}}" }
+// ── From outside ───────────────────────────────────────────────────────────────────────────────
+
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+pub fn keep(g: Game) -> str {
+    "{\"at\":${g.ride.at},\"home\":${flag(g.ride.home)},\"go\":${flag(g.reach.go)},\"hat\":${g.reach.worn()},\"lantern\":${g.car.holder},\"found\":${g.strays.mask()},\"stay0\":${g.stay[0]},\"stay1\":${g.stay[1]},\"stay2\":${g.stay[2]},\"stay3\":${g.stay[3]},\"rides\":${g.rides},\"best\":${g.best},\"gentle\":${flag(g.ride.gentle)}}"
+}
+
+priv const SCENES: [(str, f32); 12] = [("station", 6.0), ("gallery", 20.0), ("banquet", 50.0), ("mirrors", 84.0), ("crypt", 124.0), ("spider", 163.0), ("organ", 196.0), ("brink", 230.0), ("run", 239.0), ("cathedral", 318.0), ("photograph", 390.0), ("lift", 220.0)]
 
 pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
-    if name == "ride" { if g.ride.home { g.ride.start() }; g.ride.go = true; return "Off it goes." }
-    if name == "stop" { g.ride.go = false; return "It stops." }
+    if name == "ride" { pull_lever(mut g, mut w, true); return "Off it goes." }
+    if name == "stop" { if g.ride.home { return "It stands in the station already." }; pull_lever(mut g, mut w, false); return "It stops." }
+    if name == "gentle" { let on = !args.replace(" ", "").contains("\"on\":false"); set_gentle(mut g, mut w, on); return if on { "A gentle ride." } else { "The whole ride." } }
+    if name == "@busy" { return if g.ride.home { "" } else { "the ride" } }
+    if name == "@load" {
+        load(mut g, mut w, args)
+        return "loaded"
+    }
     if name == "scene" {
-        let at = bxr.live.number_arg(args, "metres") ?? 0.0
-        g.ride.jump(at)
-        g.stay = [0.0; 4]
+        let at = bxr.live.number_arg(args, "metres") ?? -1.0
+        if at < 0.0 {
+            let asked = bxr.live.text_arg(args, "name") ?? ""
+            for s in SCENES { let (called, metres) = s; if called == asked { at = metres } }
+        }
+        if at < 0.0 { return "There is no such room." }
+        let go = g.reach.go
+        ready(mut g)
+        g.ride.jump(std.f32.clamp(at, 0.0, END - 0.1))
+        if at == STOP { g.ride.home = true }
+        g.reach.go = go && !g.ride.home
         g.bakery.step(mut w, 0xffff_ffff_ffff)
         if bxr.live.number_arg(args, "stay") is .Some(t) { for i in 0..4u64 { if (g.ride.holds[i].at - at).abs() < 0.1 { g.stay[i] = t } } }
         return "At $at metres."
     }
     ""
+}
+
+/// Goes on where another build of this left off.
+priv fn load(mut g: Game, mut w: bxr.World, args: str) {
+    let at = bxr.live.number_arg(args, "at") ?? STOP
+    ready(mut g)
+    g.ride.jump(at)
+    g.ride.home = (bxr.live.number_arg(args, "home") ?? 1.0) > 0.5
+    g.reach.go = (bxr.live.number_arg(args, "go") ?? 0.0) > 0.5
+    g.ride.go = g.reach.go
+    g.rides = (bxr.live.number_arg(args, "rides") ?? 0.0).to_u32()
+    g.best = (bxr.live.number_arg(args, "best") ?? 0.0).to_u32()
+    g.ride.gentle = (bxr.live.number_arg(args, "gentle") ?? 0.0) > 0.5
+    g.reach.wear((bxr.live.number_arg(args, "hat") ?? 0.0).to_u32())
+    g.strays.hide(g.track, g.rides)
+    g.strays.recall((bxr.live.number_arg(args, "found") ?? 0.0).to_u32())
+    g.stay = [bxr.live.number_arg(args, "stay0") ?? 0.0, bxr.live.number_arg(args, "stay1") ?? 0.0, bxr.live.number_arg(args, "stay2") ?? 0.0, bxr.live.number_arg(args, "stay3") ?? 0.0]
+    g.menu.set_gentle(g.ride.gentle)
+    g.menu.tell(mut w, g.strays.count(), g.best, g.rides)
+    w.rig = g.seat.rig(g.track, g.ride.at)
 }

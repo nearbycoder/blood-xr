@@ -1,0 +1,319 @@
+/// Everything within reach: the lever, the bell, the lantern and the hats. Hands take hold of them, push
+/// them or knock against them, and on a page a click does, with the glove going there to do it.
+namespace red_line
+
+/// How near a hand has to be to take hold of something, in metres.
+priv const NEAR: f32 = 0.15
+/// The rail the hats sit on, in the station's space.
+pub const RAIL: math.Vec3 = math.Vec3 { x: -0.80, y: 1.30, z: -6.35 }
+priv const RAIL_STEP: f32 = 0.36
+priv const NOBODY: u64 = 2
+
+@derive(Copy, Eq)
+priv enum Where { Rail, Hand, Head, Flying }
+
+@derive(Copy)
+priv struct Hat { kind: u32, e: bxr.Entity, place: Where, hand: u64, at: bxr.input.Pose, from: bxr.input.Pose, since: f32 }
+
+/// What a page's pointer is over.
+@derive(Copy, Eq)
+pub enum Over { Nothing, Lever, Bell, Lantern, Hat(u64) }
+
+/// What hands did this frame.
+@derive(Copy)
+pub struct Did {
+    pub rung: bool = false
+    /// A click on a page that met nothing on the carriage: from where, and which way.
+    pub click: bool = false
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub way: math.Vec3 = math.Vec3.NEG_Z
+}
+
+pub struct Reach {
+    /// The lever says go.
+    pub go: bool = false
+    lever_by: u64 = NOBODY
+    before: [math.Vec3; 2] = [math.Vec3 { x: 0.0, y: -9.0, z: 0.0 }; 2]
+    /// How fast each fingertip moves against the carriage, in metres a second.
+    quick: [f32; 2] = [0.0; 2]
+    /// The lantern stays in the hand after a short press, until the next one.
+    stays: bool = false
+    lantern_for: f32 = 0.0
+    rested: f32 = 9.0
+    pub taken_once: bool = false
+    lean: math.Vec2 = math.Vec2.ZERO
+    leaning: math.Vec2 = math.Vec2.ZERO
+    hats: Vec<Hat>
+    hint: bxr.Entity
+    /// The page's glove on its way to what was clicked.
+    goes: f32 = 0.0
+    goes_to: math.Vec3 = math.Vec3.ZERO
+    pub over: Over = Over.Nothing
+}
+
+pub fn Reach.new(mut w: bxr.World, bones: Bones) -> Reach {
+    let look = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 4, color: v3(1.0, 0.62, 0.22), emissive: math.Vec3.splat(0.5), params: math.Vec4.new(0.0, 1.0, 5.0, 0.0) })
+    let hint = w.spawn(w.mesh(bxr.geo.icosphere(1.0, 3)), look, math.Vec3.ZERO)
+    w.set_pickable(hint, false)
+    w.set_shown(hint, false)
+    let hats: Vec<Hat> = []
+    let away = bxr.input.Pose { pos: v3(0.0, -50.0, 0.0), rot: math.Quat.IDENTITY }
+    for k in [TOPPER, FEZ, BOWLER, CROWN] {
+        let h = (k - 1).to_u64()
+        let e = w.spawn(bones.hats[h], bones.hat_looks[h], away.pos)
+        w.set_name(e, "hat to put on")
+        hats.push(Hat { kind: k, e, place: .Rail, hand: NOBODY, at: away, from: away, since: 0.0 })
+    }
+    Reach { hats, hint }
+}
+
+/// Which hat the rider wears, or 0.
+pub fn Reach.worn(r: Reach) -> u32 { for h in r.hats { if h.place == .Head { return h.kind } }; 0 }
+/// Puts one on them, as after a rebuild.
+pub fn Reach.wear(mut r: Reach, kind: u32) {
+    for i in 0..r.hats.len() {
+        let h = r.hats[i]
+        h.place = if h.kind == kind { .Head } else { .Rail }
+        r.hats[i] = h
+    }
+}
+
+priv fn upright(p: bxr.input.Pose) -> math.Quat { math.Quat.from_rotation_y(bxr.input.heading(p)) }
+
+priv fn nearest(own: [math.Vec3; 3], p: math.Vec3) -> f32 { smaller(own[0].distance(p), smaller(own[1].distance(p), own[2].distance(p))) }
+
+/// How far a point is from a ray, against how large it is to be taken. Under 1 is a hit.
+fn aimed(from: math.Vec3, way: math.Vec3, at: math.Vec3, size: f32) -> f32 {
+    let d = at.sub(from)
+    let along = d.dot(way)
+    if along < 0.05 { return 99.0 }
+    d.sub(way.scale(along)).length() / (size + 0.012 * along)
+}
+
+/// How far the page's glove is moved this frame, on its way to what it does.
+pub fn Reach.shift(r: Reach, own: math.Vec3) -> math.Vec3 {
+    if r.goes <= 0.0 { return math.Vec3.ZERO }
+    r.goes_to.sub(own).scale(std.f32.sin(clamp01(r.goes / 0.42) * std.f32.PI))
+}
+
+/// Sends the page's glove somewhere for a moment.
+pub fn Reach.send(mut r: Reach, at: math.Vec3) { r.goes = 0.42; r.goes_to = at }
+
+priv fn Reach.lever(mut r: Reach, mut w: bxr.World, snd: Sounds, at: math.Vec3, go: bool, hand: u32) {
+    if r.go == go { return }
+    r.go = go
+    w.sound(snd.lever, at, 1.0, if go { 1.0 } else { 0.85 })
+    if hand < 2 { w.haptic(hand, 0.8, 60.0) }
+}
+
+/// `grips` are the hands as drawn, `station` the space of the hats, `home` whether the carriage stands in it.
+/// A hand that is `busy` points at a menu and takes nothing.
+pub fn Reach.step(mut r: Reach, mut w: bxr.World, mut c: Carriage, f: bxr.input.Frame, hands: [bxr.input.HandState; 2], grips: [Grip; 2], car: bxr.input.Pose, station: bxr.input.Pose, near: bool, home: bool, busy: [bool; 2], snd: Sounds, pull: math.Vec2) -> Did {
+    let did = Did {}
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let dt = f.dt
+    r.goes = larger(r.goes - dt, 0.0)
+    r.over = .Nothing
+    r.rested += dt
+    let want: Over = .Nothing
+
+    for i in 0..2u64 {
+        let h = hands[i]
+        let hand = i.to_u32()
+        if flat {
+            if i == 0 {
+                // W and S, or the arrows, are the lever too.
+                if h.stick.y < -0.5 { r.lever(mut w, snd, car.point(LEVER), true, 2) }
+                if h.stick.y > 0.5 { r.lever(mut w, snd, car.point(LEVER), false, 2) }
+                continue
+            }
+            if busy[i] || !h.live { continue }
+            let from = h.aim.pos
+            let way = h.aim.forward()
+            let best: f32 = 1.0
+            for (what, at, size) in [(Over.Lever, car.point(knob_at(c.push)), 0.085f32), (Over.Lever, car.point(LEVER.lerp(knob_at(c.push), 0.5)), 0.05), (Over.Bell, car.point(BELL.add(v3(0.0, 0.03, 0.0))), 0.075), (Over.Lantern, car.point(HOOK.add(v3(0.0, -0.17, 0.0))), 0.12)] {
+                let a = aimed(from, way, at, size)
+                if a < best { best = a; want = what; r.goes_to = at }
+            }
+            if near { for k in 0..r.hats.len() {
+                let at = r.hats[k].at.pos.add(v3(0.0, 0.07, 0.0))
+                let a = if r.hats[k].place == .Rail { aimed(from, way, at, 0.11) } else { 99.0 }
+                if a < best { best = a; want = .Hat(k); r.goes_to = at }
+            } }
+            if !h.select.down { continue }
+            if want != .Nothing { r.goes = 0.42 }
+            match want {
+                .Lever => { r.lever(mut w, snd, r.goes_to, !r.go, 2) }
+                .Bell => { did.rung = true }
+                .Lantern => {
+                    c.holder = if c.holder == NOBODY { 1 } else { NOBODY }
+                    r.taken_once = true
+                    w.sound(snd.tick, r.goes_to, 0.9, if c.holder == 1 { 1.2 } else { 0.9 })
+                }
+                .Hat(k) => {
+                    for j in 0..r.hats.len() { if r.hats[j].place == .Head { r.hats[j].place = .Flying; r.hats[j].since = 0.0; r.hats[j].from = f.head } }
+                    r.hats[k].place = .Head
+                    w.sound(snd.pop, r.goes_to, 0.8, 1.1)
+                }
+                .Nothing => { did.click = true; did.from = from; did.way = way }
+            }
+            continue
+        }
+
+        if !h.live || !grips[i].live {
+            // A hand that is lost holds on to nothing.
+            if r.lever_by == i { r.lever_by = NOBODY }
+            r.before[i] = v3(0.0, -9.0, 0.0)
+            continue
+        }
+        let tip = to_local(car, grips[i].at[9])
+        let palm = to_local(car, h.grip.pos)
+        let pinch = to_local(car, h.pinch_point)
+        let last = r.before[i]
+        let fresh = last.y < -5.0
+        r.quick[i] = if fresh || dt <= 0.0 { 0.0 } else { tip.sub(last).length() / dt }
+        r.before[i] = tip
+        let own = [palm, pinch, tip]
+        let taking = (h.grab.down || h.select.down) && !busy[i]
+        let holding = h.grab.held || h.select.held
+        let has = c.holder == i
+
+        // The lever: taken hold of, or simply pushed.
+        let knob = knob_at(c.push)
+        let to_knob = nearest(own, knob)
+        if r.lever_by == i {
+            let p = push_for(palm.lerp(pinch, 0.5))
+            let step = (p * 8.0).to_u32() != (c.push * 8.0).to_u32()
+            c.push = p
+            if step { w.haptic(hand, 0.35, 12.0); w.sound(snd.tick, car.point(knob), 0.5, 0.8 + 0.4 * p) }
+            if p > 0.62 { r.lever(mut w, snd, car.point(knob), true, hand) }
+            if p < 0.38 { r.lever(mut w, snd, car.point(knob), false, hand) }
+            if !holding { r.lever_by = NOBODY; r.lever(mut w, snd, car.point(knob), c.push > 0.5, hand) }
+        } else if taking && !has && to_knob < NEAR && nearest(own, HOOK.add(v3(0.0, -0.15, 0.0))) > to_knob {
+            r.lever_by = i
+            w.haptic(hand, 0.5, 25.0)
+            continue
+        } else if !has && !fresh && r.lever_by == NOBODY && tip.distance(knob) < 0.10 && r.quick[i] > 0.12 {
+            // A palm or a finger against the knob takes it along.
+            let ahead = tip.z - last.z
+            if ahead < -0.0008 && !r.go { r.lever(mut w, snd, car.point(knob), true, hand) }
+            if ahead > 0.0008 && r.go && r.quick[i] > 0.35 { r.lever(mut w, snd, car.point(knob), false, hand) }
+        }
+
+        // The bell: any knock will do.
+        let bell = BELL.add(v3(0.0, 0.035, 0.0))
+        let struck = !fresh && tip.distance(bell) < 0.085 && last.distance(bell) >= 0.085 && r.quick[i] > 0.25
+        if struck || taking && !has && nearest(own, bell) < 0.09 && r.lever_by != i { did.rung = true; w.haptic(hand, 0.7, 35.0) }
+
+        // The lantern.
+        if has {
+            r.lantern_for += dt
+            let hook = nearest(own, HOOK) < 0.17
+            if r.stays && taking && (hook || h.grab.down) || !r.stays && !holding {
+                if !r.stays && r.lantern_for < 0.35 { r.stays = true } else {
+                    c.holder = NOBODY
+                    r.rested = 0.0
+                    w.haptic(hand, 0.4, 25.0)
+                    w.sound(snd.tick, car.point(HOOK), 0.9, 0.9)
+                }
+            }
+        } else if taking && r.lever_by != i {
+            let far = smaller(nearest(own, HOOK.add(v3(0.0, -0.04, 0.0))), nearest(own, HOOK.add(v3(0.0, -0.18, 0.0))))
+            let from_other = c.holder != NOBODY && nearest(own, to_local(car, c.lantern_at.pos)) < NEAR
+            if c.holder == NOBODY && far < NEAR + 0.03 || from_other {
+                c.holder = i
+                r.stays = false
+                r.taken_once = true
+                r.lantern_for = 0.0
+                w.haptic(hand, 0.6, 30.0)
+                w.sound(snd.tick, car.point(HOOK), 0.9, 1.2)
+                continue
+            }
+        }
+
+        // Hats, from the rail or off your own head.
+        if taking && c.holder != i && r.lever_by != i {
+            let best: f32 = 0.24
+            let pick: Option<u64> = .None
+            for k in 0..r.hats.len() {
+                let a = r.hats[k]
+                let at = if a.place == .Head { f.head.point(v3(0.0, 0.14, 0.05)) } else if near { a.at.pos.add(v3(0.0, 0.05, 0.0)) } else { continue }
+                let d = smaller(h.grip.pos.distance(at), h.pinch_point.distance(at))
+                if a.place != .Hand && d < best { best = d; pick = .Some(k) }
+            }
+            if pick is .Some(k) {
+                r.hats[k].place = .Hand
+                r.hats[k].hand = i
+                w.haptic(hand, 0.5, 25.0)
+                w.sound(snd.flap, h.grip.pos, 0.6, 1.3)
+            }
+        }
+        for k in 0..r.hats.len() {
+            if r.hats[k].place != .Hand || r.hats[k].hand != i || holding { continue }
+            r.hats[k].since = 0.0
+            r.hats[k].from = r.hats[k].at
+            if h.grip.pos.distance(f.head.point(v3(0.0, 0.10, 0.05))) < 0.34 {
+                for j in 0..r.hats.len() { if r.hats[j].place == .Head { r.hats[j].place = .Flying; r.hats[j].since = 0.0; r.hats[j].from = f.head } }
+                r.hats[k].place = .Head
+                w.sound(snd.pop, f.head.pos, 0.7, 1.0)
+                w.haptic(hand, 0.8, 45.0)
+            } else { r.hats[k].place = .Flying }
+        }
+    }
+    r.over = want
+    if did.rung { w.sound(snd.bell, car.point(BELL), 1.0, 1.0); c.ring() }
+
+    // The lever glides to where it was sent, when nobody has it.
+    if r.lever_by == NOBODY { c.push += ((if r.go { 1.0f32 } else { 0.0 }) - c.push) * bxr.anim.damp_factor(13.0, dt) }
+
+    // The lantern hangs plumb, and sways when it or the carriage is moved.
+    if dt > 0.0 {
+        let push = pull
+        if c.holder < NOBODY { let v = car.rot.conjugate().mul_vec3(hands[c.holder].velocity); push = push.add(math.Vec2.new(v.x, v.z).scale(1.6)) }
+        r.leaning = r.leaning.add(push.scale(-1.0).sub(r.lean.scale(46.0)).sub(r.leaning.scale(3.2)).scale(dt))
+        r.lean = r.lean.add(r.leaning.scale(dt))
+        r.lean = math.Vec2.new(std.f32.clamp(r.lean.x, -0.5, 0.5), std.f32.clamp(r.lean.y, -0.5, 0.5))
+    }
+    let sway = math.Quat.from_rotation_z(-r.lean.x).mul(math.Quat.from_rotation_x(r.lean.y))
+    if c.holder < NOBODY {
+        let h = hands[c.holder]
+        let own = if flat { grips[1].at[11].lerp(grips[1].at[0], 0.35).add(v3(0.0, -0.02, 0.0)) } else { h.grip.pos.add(v3(0.0, -0.01, 0.0)) }
+        c.lantern_at = bxr.input.Pose { pos: own, rot: upright(h.aim).mul(sway) }
+        c.light_way = h.aim.forward()
+    } else {
+        let hook = car.point(HOOK)
+        // Back to the hook in a short swing, not in no time.
+        let k = ramp(0.0, 0.22, r.rested)
+        c.lantern_at = bxr.input.Pose { pos: c.lantern_at.pos.lerp(hook, if k < 1.0 { larger(k, 0.2) } else { 1.0 }), rot: car.rot.mul(sway) }
+    }
+
+    for k in 0..r.hats.len() {
+        let a = r.hats[k]
+        a.since += dt
+        let rail = bxr.input.Pose { pos: station.point(RAIL.add(v3(0.0, 0.012, -k.to_f32() * RAIL_STEP))), rot: station.rot.mul(math.Quat.from_rotation_y(0.4)) }
+        a.at = match a.place {
+            .Rail => rail
+            .Hand => { let g = hands[a.hand].grip; bxr.input.Pose { pos: g.pos.add(v3(0.0, 0.02, 0.0)), rot: upright(g) } }
+            .Head => f.head
+            .Flying => {
+                let u = clamp01(a.since / 0.45)
+                if u >= 1.0 || !near { a.place = .Rail }
+                bxr.input.Pose { pos: a.from.pos.lerp(rail.pos, u).add(v3(0.0, 0.25 * std.f32.sin(u * std.f32.PI), 0.0)), rot: a.from.rot.slerp(rail.rot, u) }
+            }
+        }
+        // You don't see the one you wear, but the mirrors do.
+        w.set_shown(a.e, if a.place == .Rail { near } else { a.place != .Head })
+        w.set_pos(a.e, a.at.pos)
+        w.set_rot(a.e, a.at.rot)
+        r.hats[k] = a
+    }
+
+    // A light round the lever's knob until it has been used, and round whatever a pointer is over.
+    let pulse = 0.5 + 0.5 * std.f32.sin(f.time * 4.0)
+    let (show, at, size) = if r.over != .Nothing { (0.85f32, r.goes_to, if r.over == .Lantern { 0.17f32 } else { 0.10 }) } else if home && !r.go { (0.25 + 0.75 * pulse, car.point(knob_at(c.push)), 0.075 + 0.030 * pulse) } else { (0.0f32, math.Vec3.ZERO, 0.1f32) }
+    w.set_shown(r.hint, show > 0.0)
+    w.set_pos(r.hint, at)
+    w.set_scale(r.hint, math.Vec3.splat(size))
+    w.set_param(r.hint, show - 1.0)
+    did
+}
