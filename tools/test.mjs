@@ -5,7 +5,7 @@
 //   --build         only build what the browser tests need
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, globSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { availableParallelism } from 'node:os';
+import { availableParallelism, loadavg } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -223,8 +223,9 @@ async function main() {
   const broken = [];
   const times = lastTimes();
   const queue = [...chosen].sort((a, b) => (times[b.name] ?? 99) - (times[a.name] ?? 99));
-  // Without a GPU a browser may stall for a second in a test that watches the clock. So there a failed
-  // browser suite runs once more with the machine to itself, and the output says that it did.
+  // Without a GPU, or with more to do than the machine has cores, a browser may stall for a second in a test
+  // that watches the clock. So a browser suite that failed then runs once more without the others, and the
+  // output says that it did.
   const again = [];
   const lane = async () => {
     for (let suite; !stopping && (suite = queue.shift());) {
@@ -256,7 +257,7 @@ async function main() {
         ok = false;
         text += '\nno test ran\n';
       }
-      const retry = !ok && software && suite.browser && !second;
+      const retry = !ok && (software || loadavg()[0] > availableParallelism()) && suite.browser && !second;
       if (!retry) for (const key of Object.keys(total)) total[key] += n[key];
       const seconds = ((performance.now() - start) / 1000).toFixed(1);
       times[suite.name] = Number(seconds);
@@ -276,6 +277,8 @@ async function main() {
 
   const seconds = ((performance.now() - began) / 1000).toFixed(1);
   console.log(`\n${total.pass} passed, ${total.fail} failed, ${total.skipped} skipped in ${seconds} s. Logs: dist/test-logs`);
+  const saved = again.filter((s) => !broken.includes(s.name)).map((s) => s.name);
+  if (saved.length) console.log(`Passed only on a second try, without the others: ${saved.join(', ')}`);
   if (broken.length) {
     console.log(`Failed: ${broken.join(', ')}`);
     process.exitCode = 1;
