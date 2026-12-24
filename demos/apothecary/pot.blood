@@ -1,11 +1,15 @@
-/// The cauldron's liquid: one round sheet whose waves are worked out anew each frame, with whatever is
-/// going on in it on top.
+/// The cauldron's liquid: one round sheet whose waves are worked out anew each frame, darker where it is
+/// deep, with bubbles that rise through it and burst and a scum of small ones that a stir draws into arms.
 namespace apothecary
 
 const RINGS: u64 = 13
 const AROUND: u64 = 44
 const RIPPLES: u64 = 7
-const FROTH: u64 = 90
+const FROTH: u64 = 150
+/// Of those, the ones that lie along the copper or trail behind the stirring whatever else goes on.
+const SCUM: u64 = 64
+/// And large ones that come up from below.
+const RISERS: u64 = 9
 
 @derive(Copy)
 priv struct Ripple { at: math.Vec2 = math.Vec2.ZERO, age: f32 = 9.0, strong: f32 = 0.0 }
@@ -56,7 +60,7 @@ pub fn Pot.new(mut w: bxr.World, l: Look, s: Shapes) -> Pot {
     let glow = w.spawn(l.ball, l.soft, POT)
     w.set_shown(glow, false)
     w.set_pickable(glow, false)
-    let froth = w.spawn_batch(l.bead, l.drop, FROTH)
+    let froth = w.spawn_batch(w.mesh(dome()), l.drop, FROTH)
     w.show_first(froth, 0)
     let eyes: Vec<bxr.Entity> = []
     for _ in 0..3u64 {
@@ -74,7 +78,7 @@ pub fn Pot.new(mut w: bxr.World, l: Look, s: Shapes) -> Pot {
 priv fn sheet_look(c: math.Vec3, streak: math.Vec3, gold: f32, dull: f32) -> bxr.Material {
     bxr.Material {
         shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, color: c.scale(1.2), emissive: streak, roughness: 0.07 + dull * 0.6, metallic: gold * 0.85
-        params: math.Vec4.new(1.0 - dull, 4.0, 0.13, 0.55)
+        params: math.Vec4.new(1.0 - dull, 4.0, 0.10, 0.75)
     }
 }
 
@@ -169,8 +173,8 @@ priv fn Pot.draw(mut p: Pot, mut w: bxr.World, boil: f32, time: f32, dt: f32) {
     let gold = p.mix.shows(GOLD)
     let glow = std.f32.max(std.f32.max(p.mix.shows(GLOW), p.mix.shows(HOT) * 0.55), p.eager * p.eager * 1.15)
     p.shine = glow
-    let streak = c.scale(1.9).add(math.Vec3.splat(0.03)).lerp(v3(0.75, 0.90, 1.0), p.ice * 0.8)
-    let body = c.scale(1.0 + glow * 1.3).lerp(v3(0.55, 0.72, 0.85), p.ice * 0.75).lerp(v3(0.75, 0.5, 0.12), gold * 0.5)
+    let streak = c.scale(1.7).add(math.Vec3.splat(0.02)).lerp(v3(0.75, 0.90, 1.0), p.ice * 0.8)
+    let body = c.scale(0.55 + glow * 1.7).lerp(v3(0.55, 0.72, 0.85), p.ice * 0.75).lerp(v3(0.75, 0.5, 0.12), gold * 0.5)
     w.update_material(p.material, sheet_look(body, streak, gold, p.ice * 0.5 + p.mix.shows(BONE) * 0.3))
     w.set_shown(p.glow, glow > 0.1)
     let at = p.surface()
@@ -218,9 +222,11 @@ priv fn Pot.draw(mut p: Pot, mut w: bxr.World, boil: f32, time: f32, dt: f32) {
     w.set_rot(p.sheet, math.Quat.from_rotation_y(p.turn))
 
     // Froth: bubbles that come up, grow and go, crowding together as there is more of it.
-    let some = (FROTH.to_f32() * std.f32.max(p.head, boil * 0.35)).to_u64()
+    let lift = std.f32.max(p.head, boil * 0.35)
+    let some = SCUM + RISERS + ((FROTH - SCUM - RISERS).to_f32() * lift).to_u64()
     let pale = c.scale(0.5).add(math.Vec3.splat(0.34)).lerp(math.Vec3.ONE, 0.25)
-    for i in 0..FROTH {
+    p.simmer(mut w, r1, boil, time, dt)
+    for i in SCUM + RISERS..FROTH {
         let q = p.froth_at[i]
         if q.z >= 1.0 {
             if i >= some { place(mut w, p.froth, i, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)); continue }
@@ -235,7 +241,74 @@ priv fn Pot.draw(mut p: Pot, mut w: bxr.World, boil: f32, time: f32, dt: f32) {
         dye(mut w, p.froth, i, glow_tint(pale))
         p.froth_at[i] = q
     }
-    w.show_first(p.froth, if some > 0 || p.head > 0.02 { FROTH } else { 0 })
+    w.show_first(p.froth, if lift > 0.01 { FROTH } else { SCUM + RISERS })
+}
+
+/// The scum and the large bubbles, which are there even when nothing much is happening.
+priv fn Pot.simmer(mut p: Pot, mut w: bxr.World, r1: f32, boil: f32, time: f32, dt: f32) {
+    let c = p.mix.color
+    let at = p.surface()
+    let thaw = 1.0 - p.ice
+    let spin = std.f32.clamp(p.swirl.abs() * 1.4, 0.0, 1.0)
+    let foam = glow_tint(c.scale(0.55).add(math.Vec3.splat(0.16)))
+    let climb = std.f32.clamp(p.swirl.abs(), 0.0, 2.5) * 0.020
+    for i in 0..SCUM {
+        // Still, it lies in clumps along the copper. Stirred, it lets go and winds inwards in two arms.
+        let v = vary(i + 610)
+        let clump = (vary(i / 6 + 640) + (vary(i + 670) - 0.5) * 0.10) * std.f32.TAU
+        let out = r1 - 0.007 - 0.012 * v * v
+        let t = (i / 2).to_f32() / (SCUM / 2).to_f32()
+        let arm = (i % 2).to_f32() * std.f32.PI - t * 4.4 * (if p.swirl < 0.0 { -1.0 } else { 1.0 }) + (v - 0.5) * 0.35
+        let r = out + (0.022 + t * (r1 - 0.034) - out) * spin
+        let a = clump + (arm - clump) * spin - p.turn * (0.35 + 0.65 * spin)
+        let size = (0.0022 + 0.0042 * vary(i + 700)) * (0.85 + 0.15 * std.f32.sin(time * 1.3 + i.to_f32() * 2.0)) * thaw + 0.0001
+        let k = r / r1
+        place(mut w, p.froth, i, at.add(v3(std.f32.cos(a) * r, climb * (k * k - 0.5), std.f32.sin(a) * r)), math.Quat.IDENTITY, v3(size, size * 0.75, size))
+        dye(mut w, p.froth, i, foam)
+    }
+    // One at a time they swell, thin out and burst, sooner the hotter it is.
+    let skin = glow_tint(c.scale(1.25).add(math.Vec3.splat(0.05)))
+    for k in 0..RISERS {
+        let i = SCUM + k
+        let q = p.froth_at[i]
+        q.z += dt * (0.16 + 1.1 * p.heat + 0.8 * p.eager + 0.35 * spin) * (0.7 + 0.6 * vary(k + 730)) * thaw
+        if q.z >= 1.0 {
+            let n = k * 91 + (time * 17.0).to_u64()
+            if dt > 0.0 && q.w > 0.0 { p.ripple(at.add(v3(std.f32.cos(q.x) * q.y, 0.0, std.f32.sin(q.x) * q.y)), 0.25 + q.w * 26.0) }
+            q = math.Vec4.new(vary(n) * std.f32.TAU, std.f32.sqrt(vary(n + 1)) * (r1 - 0.030), 0.0 - 0.8 * vary(n + 2), 0.007 + 0.013 * vary(n + 3) * (0.5 + 0.5 * p.heat + 0.5 * p.eager))
+        }
+        q.x -= p.swirl * std.f32.TAU * dt
+        let up = std.f32.clamp(q.z, 0.0, 1.0)
+        let grow = std.f32.sqrt(up) * (1.0 + 0.10 * std.f32.max(up - 0.85, 0.0) * 6.0)
+        let r = q.w * grow + 0.0001
+        place(mut w, p.froth, i, at.add(v3(std.f32.cos(q.x) * q.y, -0.001 + climb * (q.y * q.y / (r1 * r1) - 0.5), std.f32.sin(q.x) * q.y)), math.Quat.IDENTITY, v3(r, r * (0.45 + 0.35 * up), r))
+        dye(mut w, p.froth, i, skin)
+        p.froth_at[i] = q
+    }
+    let _ = boil
+}
+
+/// Half a bubble, open below, where nobody sees it.
+priv fn dome() -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n: u32 = 10
+    let _ = m.vertex(math.Vec3.Y, math.Vec3.Y, 1.0, 0.0)
+    for j in 0..3u64 { for i in 0..n {
+        let a = i.to_f32() * std.f32.TAU / n.to_f32()
+        let up = [0.98f32, 0.50, -0.10][j]
+        let q = v3(std.f32.cos(a) * std.f32.cos(up), std.f32.sin(up), std.f32.sin(a) * std.f32.cos(up))
+        let _ = m.vertex(q, q, [1.0f32, 0.9, 0.55][j], 0.0)
+    } }
+    for i in 0..n {
+        let k = (i + 1) % n
+        m.triangle(0, 1 + k, 1 + i)
+        for j in 0..2u32 {
+            let a = 1 + j * n
+            m.triangle(a + i, a + k, a + n + k)
+            m.triangle(a + i, a + n + k, a + n + i)
+        }
+    }
+    m
 }
 
 /// Heights and slopes of the surface, seen from a frame that turns with it.
@@ -297,7 +370,8 @@ priv fn fill(waves: [Ripple; 7], time: f32, boil: f32, spin: f32, still: f32, r1
         out[o + 3] = (nx * cosine - nz * sine) * n * still
         out[o + 4] = n + (1.0 - still) * (1.0 - n)
         out[o + 5] = (nz * cosine + nx * sine) * n * still
-        out[o + 6] = 0.86 + 0.14 * (1.0 - t)
+        // Deep in the middle, and in the shadow of the rim at the very edge.
+        out[o + 6] = (0.30 + 0.55 * t * t) * (if t > 0.95 { 0.45 } else { 1.0 }) + std.f32.clamp(h * 26.0, -0.25, 0.25)
         out[o + 7] = 0.0
     }
 }

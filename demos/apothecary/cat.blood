@@ -25,6 +25,15 @@ pub struct Cat {
     pub idle: f32 = 0.0
     pushed: bool = false
     rng: bxr.anim.Rng = bxr.anim.Rng.new(5)
+    /// Seconds into a stretch and a yawn, or below 0, and seconds until the next.
+    yawn: f32 = -1.0
+    dozy: f32 = 9.0
+    /// What is under all that.
+    bones: Vec<bxr.Entity>
+    /// Her head with its skin and without, and what each is of.
+    heads: [bxr.MeshId; 2]
+    coats: [bxr.MaterialId; 2]
+    bare: bool = false
     pub touched: f32 = 9.0
 }
 
@@ -49,8 +58,13 @@ pub fn Cat.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look) -> Cat {
         limbs.push(Round { a: v3(s * 0.0235, 0.013, 0.086), b: v3(s * 0.0240, 0.012, 0.104), ra: 0.0140, rb: 0.0132 })
     }
     let at_seat = cat_pose()
-    let skin = smooth(limbs, 0.014, 0.0056)
+    let skin = smooth(limbs, 0.014, 0.0076)
     for i in 0..skin.vertex_count() { let q = skin.position(i); skin.set_uv(i, v2(std.f32.clamp(0.45 + q.y * 3.0 + q.z * 1.6, 0.4, 1.0), 0.0)) }
+    // Hair stands off her outline, longest on the chest and lying down and back everywhere else.
+    tufts(mut skin, 3) { q =>
+        let chest = std.f32.clamp((q.z - 0.050) * 22.0, 0.0, 1.0) * std.f32.clamp((q.y - 0.09) * 14.0, 0.0, 1.0)
+        if q.y < 0.030 { 0.0 } else { 0.0085 + 0.0085 * chest }
+    }
     let body = w.spawn(w.mesh(move skin), l.fur, at_seat.pos)
     w.set_rot(body, at_seat.rot)
     let face: Vec<Round> = [
@@ -59,8 +73,10 @@ pub fn Cat.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look) -> Cat {
         Round { a: v3(-0.0065, -0.0145, 0.036), b: v3(0.0065, -0.0145, 0.036), ra: 0.0118, rb: 0.0118 }
         Round { a: v3(0.0, -0.022, 0.029), b: v3(0.0, -0.023, 0.033), ra: 0.0085, rb: 0.0080 }
     ]
-    let m = smooth(face, 0.014, 0.0040)
+    let m = smooth(face, 0.014, 0.0050)
     for i in 0..m.vertex_count() { let q = m.position(i); m.set_uv(i, v2(std.f32.clamp(0.75 + q.y * 6.0, 0.55, 1.0), 0.0)) }
+    // Cheeks, and nothing in front of her eyes.
+    tufts(mut m, 3) { q => if q.z > 0.014 && q.y > -0.020 { 0.0 } else { 0.0055 + 0.0060 * std.f32.clamp(q.x.abs() * 30.0 - 0.7, 0.0, 1.0) * std.f32.clamp(0.4 - q.y * 40.0, 0.0, 1.0) } }
     let head = w.spawn(w.mesh(move m), l.fur, math.Vec3.ZERO)
     let parts: Vec<bxr.Entity> = [body, head]
 
@@ -113,8 +129,13 @@ pub fn Cat.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look) -> Cat {
     let batch = w.spawn_batch(l.pipe, tube, LIMBS)
     // Something for a glass to bounce off.
     let _ = p.add(bxr.phys.Body { shape: .Capsule { radius: 0.070, half: 0.075 }, kind: .Static, pos: at_seat.point(v3(0.0, 0.140, 0.0)), layer: FIXED, restitution: 0.4 })
+    let bones: Vec<bxr.Entity> = [ribs().done(mut w, l.bone)]
+    w.set_pos(bones[0], at_seat.pos)
+    w.set_rot(bones[0], at_seat.rot)
+    for e in bones { w.set_shown(e, false) }
     let gaze = v3(0.0, 1.2, 0.0)
-    Cat { body, head, eyes, ears, limbs: batch, parts, gaze, glance: gaze }
+    let heads = [w.mesh_of(head), w.mesh(taken(skull_of_hers()))]
+    Cat { bones, heads, coats: [l.fur, l.bone], body, head, eyes, ears, limbs: batch, parts, gaze, glance: gaze }
 }
 
 /// Something loud, or worse. `hard` is 0 to 1.
@@ -177,24 +198,30 @@ pub fn Cat.step(mut c: Cat, mut w: bxr.World, snd: Sounds, watch: Option<math.Ve
     c.hop_speed -= 9.0 * dt
     c.hop = std.f32.max(c.hop + c.hop_speed * dt, 0.0)
     if c.hop <= 0.0 { c.hop_speed = 0.0 }
+    // With nothing to look at she stretches, and yawns with her eyes shut.
+    c.dozy = if watch is .Some(_) || c.fright > 0.05 || c.naughty >= 0.0 { std.f32.max(c.dozy, 5.0) } else { c.dozy - dt }
+    if c.dozy <= 0.0 { c.dozy = 14.0 + 12.0 * c.rng.unit(); c.yawn = 0.0; w.sound(snd.purr, seat.pos, 0.25, 0.7 * voice) }
+    if c.yawn >= 0.0 { c.yawn += dt; if c.yawn > 2.8 || c.fright > 0.3 || watch is .Some(_) { c.yawn = -1.0 } }
+    let long = if c.yawn < 0.0 { 0.0f32 } else { std.f32.smoothstep(0.0, 0.9, c.yawn) * (1.0 - std.f32.smoothstep(1.9, 2.8, c.yawn)) }
     let breath = std.f32.sin(n.time * (1.7 + c.fright * 6.0))
     let puff = 1.0 + 0.16 * c.fright
     let lift = v3(0.0, c.hop, 0.0)
     w.set_pos(c.body, seat.pos.add(lift))
-    w.set_scale(c.body, v3((1.0 + 0.010 * breath) * puff, (1.0 + 0.006 * breath) * (1.0 + 0.05 * c.fright), (1.0 + 0.012 * breath) * puff))
+    w.set_scale(c.body, v3((1.0 + 0.022 * breath) * puff * (1.0 - 0.07 * long), (1.0 + 0.008 * breath) * (1.0 + 0.05 * c.fright + 0.15 * long), (1.0 + 0.020 * breath) * puff * (1.0 - 0.05 * long)))
+    if c.bare { w.set_pos(c.bones[0], seat.pos.add(lift)) }
 
     // The head turns as far as a cat's does. Stroked, it pushes back.
-    let at = seat.point(HEAD_AT.add(lift))
+    let at = seat.point(v3(HEAD_AT.x, HEAD_AT.y * (1.0 + 0.008 * breath + 0.05 * c.fright + 0.15 * long), HEAD_AT.z + 0.006 * long).add(lift))
     let to = seat.rot.conjugate().mul_vec3(c.gaze.sub(at))
     let yaw = std.f32.clamp(std.f32.atan2(to.x, to.z), -1.35, 1.35)
     let pitch = std.f32.clamp(-std.f32.atan2(to.y, v2(to.x, to.z).length()), -0.8, 0.7)
     let nuzzle = c.happy * std.f32.sin(n.time * 2.6)
-    let turn = seat.rot.mul(math.Quat.from_rotation_y(yaw)).mul(math.Quat.from_rotation_x(pitch - 0.18 * c.happy)).mul(math.Quat.from_rotation_z(nuzzle * 0.16))
+    let turn = seat.rot.mul(math.Quat.from_rotation_y(yaw)).mul(math.Quat.from_rotation_x(pitch - 0.18 * c.happy - 0.55 * long)).mul(math.Quat.from_rotation_z(nuzzle * 0.16))
     w.set_pos(c.head, at)
     w.set_rot(c.head, w.rot(c.head).nlerp(turn, bxr.anim.damp_factor(10.0, dt)))
     c.blink -= dt
     if c.blink < -0.13 { c.blink = 2.0 + 3.0 * c.rng.unit() }
-    let open = (if c.blink < 0.0 { 0.08 } else { 1.0 }) * (1.0 - 0.72 * c.happy) + 0.18 * c.fright
+    let open = (if c.blink < 0.0 { 0.08 } else { 1.0 }) * (1.0 - 0.72 * c.happy) * (1.0 - 0.92 * long) + 0.18 * c.fright
     for i in 0..2u64 {
         let s: f32 = if i == 0 { -1.0 } else { 1.0 }
         w.set_scale(c.eyes[i], v3(1.0, std.f32.max(open, 0.08), 1.0))
@@ -233,4 +260,92 @@ pub fn Cat.step(mut c: Cat, mut w: bxr.World, snd: Sounds, watch: Option<math.Ve
 pub fn Cat.show(c: Cat, mut w: bxr.World, on: bool) {
     for e in c.parts { w.set_shown(e, on) }
     w.show_first(c.limbs, if on { LIMBS } else { 0 })
+}
+
+/// Takes the skin off her, and puts it back. She keeps her eyes, and goes on watching.
+pub fn Cat.undress(mut c: Cat, mut w: bxr.World, bare: bool) {
+    if bare == c.bare { return }
+    c.bare = bare
+    c.show(mut w, !bare)
+    for e in c.bones { w.set_shown(e, bare) }
+    // Everything on her head hangs from it, so that stays and changes its shape.
+    let k: u64 = if bare { 1 } else { 0 }
+    w.set_shown(c.head, true)
+    w.set_mesh(c.head, c.heads[k])
+    w.set_material(c.head, c.coats[k])
+    for e in c.eyes { w.set_shown(e, true) }
+}
+
+/// Adds hairs to a skin: one at every `every`th place on it, as long as `long` says for that place.
+priv fn tufts(mut m: bxr.geo.Mesh, every: u64, long: |math.Vec3| -> f32) {
+    let n = m.vertex_count()
+    let i: u64 = 0
+    while i < n {
+        let q = m.position(i)
+        let up = m.normal(i)
+        let open = m.uv(i).x
+        let reach = long(q) * (0.7 + 0.6 * vary(i))
+        i += every
+        if reach <= 0.0 { continue }
+        // Down and to the back, but off the skin.
+        let lie = v3((vary(i + 3) - 0.5) * 0.8, -0.9, -0.45 + (vary(i + 5) - 0.5) * 0.6)
+        let way = lie.sub(up.scale(lie.dot(up))).normalize_or_zero().add(up.scale(0.62)).normalize_or_zero()
+        let side = way.cross(up).normalize_or_zero().scale(0.0026)
+        let root = q.sub(up.scale(0.0010))
+        let tip = root.add(way.scale(reach))
+        let a = m.vertex(root.add(side), up, open * 0.8, 0.0)
+        let b = m.vertex(root.sub(side), up, open * 0.8, 0.0)
+        let c = m.vertex(root.add(up.scale(0.0022)), up, open, 0.0)
+        let d = m.vertex(tip, way.add(up).normalize_or_zero(), std.f32.min(open * 1.25, 1.0), 0.0)
+        m.triangle(a, d, c)
+        m.triangle(c, d, b)
+        m.triangle(a, b, d)
+        m.triangle(a, c, d)
+        m.triangle(c, b, d)
+    }
+}
+
+/// Her skeleton, sitting as she sits, tail and all.
+priv fn ribs() -> Pile {
+    let p = Pile {}
+    let spine = [v3(0.0, 0.026, -0.104), v3(0.0, 0.070, -0.106), v3(0.0, 0.125, -0.080), v3(0.0, 0.175, -0.034), v3(0.0, 0.212, 0.012), v3(0.0, 0.245, 0.048)]
+    p.add(bxr.geo.tube(spine, 0.0048, 6), at(math.Vec3.ZERO), 0.0, 0.7, 1.0)
+    for i in 0..11u64 {
+        let t = i.to_f32() / 10.0 * 4.98
+        let k = std.num.min(t.to_u64(), 4)
+        p.add(bxr.geo.icosphere(0.0085, 1), at(spine[k].lerp(spine[k + 1], t - k.to_f32()), math.Quat.IDENTITY, v3(1.25, 0.72, 1.0)), 0.0, 0.8, 1.0)
+    }
+    for i in 0..6u64 {
+        let t = i.to_f32() / 5.0
+        let c = v3(0.0, 0.112, -0.052).lerp(v3(0.0, 0.198, 0.020), t)
+        p.add(bxr.geo.torus(0.047 - 0.016 * t, 0.0030, 18, 5), at(c, math.Quat.from_rotation_x(0.55), v3(1.0, 1.0, 0.95)), 0.0, 0.7, 1.0)
+    }
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        p.add(bxr.geo.tube([v3(s * 0.030, 0.190, 0.026), v3(s * 0.033, 0.120, 0.044), v3(s * 0.026, 0.068, 0.074), v3(s * 0.024, 0.014, 0.086), v3(s * 0.024, 0.008, 0.106)], 0.0044, 6), at(math.Vec3.ZERO), 0.0, 0.7, 1.0)
+        p.add(bxr.geo.tube([v3(s * 0.022, 0.048, -0.086), v3(s * 0.064, 0.056, -0.006), v3(s * 0.066, 0.046, 0.036), v3(s * 0.062, 0.020, -0.028), v3(s * 0.063, 0.009, 0.040), v3(s * 0.064, 0.008, 0.080)], 0.0050, 6), at(math.Vec3.ZERO), 0.0, 0.7, 1.0)
+        p.add(bxr.geo.icosphere(0.017, 1), at(v3(s * 0.020, 0.048, -0.088), math.Quat.IDENTITY, v3(0.8, 1.1, 0.7)), 0.0, 0.7, 1.0)
+        for k in 0..3u64 { p.add(bxr.geo.icosphere(0.0052, 1), at(v3(s * 0.024 + (k.to_f32() - 1.0) * 0.008, 0.006, 0.108)), 0.0, 0.7, 1.0) }
+    }
+    for i in 0..12u64 {
+        let t = (i + 1).to_f32() / 12.0
+        let a = 0.4 + t * 2.1
+        p.add(bxr.geo.icosphere(0.0085 - 0.0042 * t, 1), at(v3(std.f32.sin(a) * 0.116, 0.012, -std.f32.cos(a) * 0.110), math.Quat.from_rotation_y(-a), v3(1.35, 0.8, 0.8)), 0.0, 0.8, 1.0)
+    }
+    p
+}
+
+priv fn skull_of_hers() -> Pile {
+    let p = Pile {}
+    p.add(bxr.geo.icosphere(0.0315, 3), at(v3(0.0, 0.010, -0.010), math.Quat.IDENTITY, v3(0.98, 0.86, 1.0)), 0.0, 0.5, 1.0)
+    p.add(bxr.geo.icosphere(0.0165, 2), at(v3(0.0, -0.010, 0.026), math.Quat.IDENTITY, v3(0.85, 0.72, 1.15)), 0.0, 0.4, 1.0)
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        // A ring for each eye to look out of, a cheekbone, a jaw and a tooth.
+        p.add(bxr.geo.torus(0.0115, 0.0032, 16, 6), at(v3(s * 0.0168, 0.0045, 0.0265), math.Quat.from_rotation_y(s * 0.35).mul(math.Quat.from_rotation_x(std.f32.HALF_PI))), 0.0, 1.0, 1.0)
+        p.add(bxr.geo.tube([v3(s * 0.022, -0.008, 0.024), v3(s * 0.032, -0.008, 0.004), v3(s * 0.026, -0.004, -0.014)], 0.0030, 5), at(math.Vec3.ZERO), 0.0, 0.9, 1.0)
+        p.add(bxr.geo.tube([v3(s * 0.026, -0.012, -0.010), v3(s * 0.020, -0.027, 0.006), v3(s * 0.005, -0.028, 0.034)], 0.0032, 5), at(math.Vec3.ZERO), 0.0, 0.8, 1.0)
+        p.add(bxr.geo.cone(0.0024, 0.0095, 5), at(v3(s * 0.0070, -0.022, 0.038), math.Quat.from_rotation_x(std.f32.PI)), 0.0, 1.0, 1.0)
+    }
+    p
 }
