@@ -111,7 +111,7 @@ priv fn raised(plan: Plan, p: math.Vec3, room: f32) -> math.Vec3 {
 }
 
 @derive(Copy, Eq)
-pub enum Passed { No, Through, Missed, Home }
+pub enum Passed { No, Through, Clean, Missed, Home }
 
 /// One flight along a route.
 pub struct Run {
@@ -123,7 +123,12 @@ pub struct Run {
     pub flying: bool = false
     /// Where it was every so often.
     pub trace: Vec<math.Vec3>
+    /// Rings in a row taken through the middle.
+    pub clean: u32 = 0
 }
+
+/// How much of a ring counts as its middle.
+const MIDDLE: f32 = 0.45
 
 pub fn Run.new(plan: Plan, route: Route) -> Run {
     Run { route, rings: rings(plan, route), trace: Vec.with_capacity<math.Vec3>(MEMORY) }
@@ -142,7 +147,7 @@ pub fn Run.step(mut r: Run, was: math.Vec3, now: math.Vec3, dt: f32) -> Passed {
     let done: Passed = .No
     let on: u64 = 1
     if crosses(at, was, now) is .Some(far) {
-        if far < at.wide * 1.15 { done = .Through } else if far < 26.0 && r.flying { done = .Missed }
+        if far < at.wide * MIDDLE { done = .Clean } else if far < at.wide * 1.15 { done = .Through } else if far < 26.0 && r.flying { done = .Missed }
     }
     // A later ring taken first: those before it are missed, and the flight goes on.
     for k in 1..3u64 {
@@ -157,6 +162,7 @@ pub fn Run.step(mut r: Run, was: math.Vec3, now: math.Vec3, dt: f32) -> Passed {
         r.time += MISSED * n.to_f32()
         r.missed += n
     }
+    r.clean = if done == .Clean { r.clean + 1 } else { 0 }
     r.next += on
     if r.over() { .Home } else { done }
 }
@@ -175,6 +181,53 @@ pub fn ghost_at(trace: [math.Vec3], time: f32) -> Option<math.Vec3> {
     if trace.len() < 2 || t < 0.0 || t >= (trace.len() - 1).to_f32() { return .None }
     let i = t.to_u64()
     .Some(trace[i].lerp(trace[i + 1], t - i.to_f32()))
+}
+
+/// How far a flight along `rings` is, from the first to the last.
+pub fn length_of(rings: [Ring]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..rings.len() { sum += rings[i].at.sub(rings[i - 1].at).length() }
+    sum
+}
+
+/// Shares of the time that an even glide along the rings takes: for one star, two and three.
+const STAR_TIMES: [f32; 3] = [1.45, 1.12, 0.92]
+
+/// Seconds in which a route has to be flown for star `star`, 1 to 3, by somebody who glides at `cruise`.
+pub fn par(rings: [Ring], cruise: f32, star: u32) -> f32 { length_of(rings) / cruise * STAR_TIMES[star.to_u64() - 1] }
+
+/// The way of an old bat who takes `time` seconds and never hurries: a ghost for those who have none yet.
+pub fn old_bat(rings: [Ring], time: f32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(MEMORY)
+    let step = length_of(rings) * BEAT / larger(time, 1.0)
+    let i: u64 = 1
+    let gone: f32 = 0.0
+    while i < rings.len() && out.len() < MEMORY {
+        let (a, b) = (rings[i - 1], rings[i])
+        let long = b.at.sub(a.at).length()
+        if gone > long { gone -= long; i += 1; continue }
+        // A curve that leaves one ring and comes to the next along their ways.
+        let t = gone / larger(long, 0.01)
+        let (t2, t3) = (t * t, t * t * t)
+        let bow = smaller(long, 40.0) * 0.8
+        out.push(a.at.scale(2.0 * t3 - 3.0 * t2 + 1.0).add(a.way.scale((t3 - 2.0 * t2 + t) * bow)).add(b.at.scale(3.0 * t2 - 2.0 * t3)).add(b.way.scale((t3 - t2) * bow)))
+        gone += step
+    }
+    out
+}
+
+/// When the ghost was at `at`, in seconds.
+pub fn ghost_time(trace: [math.Vec3], at: math.Vec3) -> Option<f32> {
+    let best: f32 = 30.0
+    let when: Option<f32> = .None
+    for i in 1..trace.len() {
+        let d = trace[i].sub(trace[i - 1])
+        let long = larger(d.dot(d), 0.0001)
+        let t = unit(at.sub(trace[i - 1]).dot(d) / long)
+        let far = trace[i - 1].add(d.scale(t)).sub(at).length()
+        if far < best { best = far; when = .Some(((i - 1).to_f32() + t) * BEAT) }
+    }
+    when
 }
 
 /// A trace as text: two characters a number, quarter metres from -512, so that it fits what a device

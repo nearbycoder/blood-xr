@@ -52,7 +52,7 @@ test('on a page the mouse, the keys and the menu fly it', { timeout: 120_000 }, 
   await page.waitForTimeout(900);
   await shot(page, 'menu');
   assert.match(await said(page), /^In the menu/);
-  await press(page, 0.5, 0.448); // Fly
+  await press(page, 0.5, 0.41); // Fly
   await until(page, 'Perched (Free flight)');
   const ledge = await at(page);
   await page.keyboard.press('Space', { delay: 60 });
@@ -119,7 +119,7 @@ test('a finger steers by dragging and beats by tapping', { timeout: 60_000 }, as
   const finger = await page.context().newCDPSession(page);
   const touch = (type, x, y) => finger.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: x * WIDTH, y: y * HEIGHT, id: 0 }] });
   await page.waitForTimeout(700);
-  await touch('touchStart', 0.45, 0.448); // Fly
+  await touch('touchStart', 0.45, 0.41); // Fly
   await page.waitForTimeout(100);
   await touch('touchEnd');
   await until(page, 'Perched (Free flight)');
