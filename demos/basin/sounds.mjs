@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { wav16 } from '../../tools/sounds.mjs';
 
 const RATE = 32000;
 const TAU = 2 * Math.PI;
@@ -89,13 +90,7 @@ const sounds = {
 const room = mkdtempSync(join(tmpdir(), 'basin-'));
 for (const [name, samples] of Object.entries(sounds)) {
   const wav = join(room, `${name}.wav`);
-  const data = Buffer.alloc(44 + samples.length * 2);
-  data.write('RIFF', 0); data.writeUInt32LE(36 + samples.length * 2, 4); data.write('WAVEfmt ', 8);
-  data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22); data.writeUInt32LE(RATE, 24);
-  data.writeUInt32LE(RATE * 2, 28); data.writeUInt16LE(2, 32); data.writeUInt16LE(16, 34); data.write('data', 36);
-  data.writeUInt32LE(samples.length * 2, 40);
-  samples.forEach((v, i) => data.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32000), 44 + i * 2));
-  writeFileSync(wav, data);
+  writeFileSync(wav, wav16(samples, RATE, 32000));
   const mp3 = fileURLToPath(new URL(`./${name}.mp3`, import.meta.url));
   execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', wav, '-map_metadata', '-1', '-b:a', '56k', mp3]);
   console.log(`${name}.mp3: ${(statSync(mp3).size / 1024).toFixed(1)} KB, peak ${Math.max(...samples.map(Math.abs)).toFixed(2)}`);

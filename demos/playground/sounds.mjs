@@ -2,9 +2,8 @@
 // data URLs: node demos/playground/sounds.mjs
 // Every one is a grain: it swells and fades, so that grains laid over each other sound without end
 // while each has the pitch the revs had when it began.
-import { writeFileSync } from 'node:fs';
-import { finish, noise, RATE, seconds, seeded } from '../../host/audio/dsp.js';
-import { thin } from '../../tools/thin.mjs';
+import { noise, RATE } from '../../host/audio/dsp.js';
+import { bakeText } from '../../tools/sounds.mjs';
 
 /** Fades in over the first half and out over the second, so that two halves add up to one. */
 const swell = (out) => out.forEach((v, i) => { out[i] = v * Math.sin((Math.PI * (i + 0.5)) / out.length) ** 2; });
@@ -85,23 +84,4 @@ const SOUNDS = {
   },
 };
 
-function wav(x, rate) {
-  const b = Buffer.alloc(44 + x.length);
-  b.write('RIFF', 0); b.writeUInt32LE(36 + x.length, 4); b.write('WAVEfmt ', 8);
-  b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
-  b.writeUInt32LE(rate, 24); b.writeUInt32LE(rate, 28); b.writeUInt16LE(1, 32); b.writeUInt16LE(8, 34);
-  b.write('data', 36); b.writeUInt32LE(x.length, 40);
-  x.forEach((v, i) => b.writeUInt8(Math.max(0, Math.min(255, Math.round(128 + v * 127))), 44 + i));
-  return b;
-}
-
-let text = '/// Written by sounds.mjs.\nnamespace playground\n';
-for (const [name, { says, rate, length, level, once, make }] of Object.entries(SOUNDS)) {
-  const out = seconds(length);
-  make(out, seeded(name.length * 7919 + name.charCodeAt(0)));
-  if (!once) swell(out);
-  const url = `data:audio/wav;base64,${wav(thin(finish(out, level), RATE / rate), rate).toString('base64')}`;
-  text += `\n/// ${says}\nconst ${name}: str = "${url}"\n`;
-  console.log(name, url.length);
-}
-writeFileSync(new URL('./sounds.blood', import.meta.url), text);
+bakeText(import.meta.url, 'playground', SOUNDS, { limit: Infinity, before(out, { once }) { if (!once) swell(out); } });

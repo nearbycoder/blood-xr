@@ -1,5 +1,6 @@
 // Makes the two heart sounds and writes them into sounds.blood as data URLs: node demos/heart/sounds.mjs
 import { writeFileSync } from 'node:fs';
+import { riff } from '../../tools/sounds.mjs';
 
 const RATE = 8000;
 
@@ -19,16 +20,12 @@ function knock(seconds, tones, murmur) {
     wave[i] += low * murmur * Math.exp(-t / 0.03) * (1 - Math.exp(-t / 0.008));
   }
   const top = wave.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
-  const bytes = Buffer.alloc(44 + n);
-  bytes.write('RIFF', 0); bytes.writeUInt32LE(36 + n, 4); bytes.write('WAVEfmt ', 8);
-  bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);
-  bytes.writeUInt32LE(RATE, 24); bytes.writeUInt32LE(RATE, 28); bytes.writeUInt16LE(1, 32); bytes.writeUInt16LE(8, 34);
-  bytes.write('data', 36); bytes.writeUInt32LE(n, 40);
+  const bytes = Buffer.alloc(n);
   for (let i = 0; i < n; i++) {
     const fade = Math.min(1, (n - i) / (0.03 * RATE));
-    bytes[44 + i] = Math.round(128 + 126 * fade * wave[i] / top);
+    bytes[i] = Math.round(128 + 126 * fade * wave[i] / top);
   }
-  return `data:audio/wav;base64,${bytes.toString('base64')}`;
+  return `data:audio/wav;base64,${riff(bytes, RATE, 8).toString('base64')}`;
 }
 
 // The first is lower and longer than the second. The upper tones are for speakers without any bass.
