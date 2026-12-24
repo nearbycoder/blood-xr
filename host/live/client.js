@@ -311,7 +311,8 @@ export class Client extends EventTarget {
    */
   #recall(what) {
     let steps = [[], []];
-    if (this.#reloader.editable && !this.stopped) try { ({ steps } = JSON.parse(this.#app.x.command('{"op":"history"}'))); } catch { /* It says so elsewhere. */ }
+    // Between two worlds there is none to ask.
+    if (this.#app.x && this.#reloader.editable && !this.stopped) try { ({ steps } = JSON.parse(this.#app.x.command('{"op":"history"}'))); } catch { /* It says so elsewhere. */ }
     const [done, undone] = steps, known = new Set([...this.#done, ...this.#undone].map((s) => s.n));
     // Numbers begin again with a world that did.
     if (!done.length && !undone.length) this.#words.clear();
