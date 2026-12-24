@@ -156,7 +156,7 @@ on the body lift the car, and the rollers take it from there. Throw loose parts 
 On the page a click or a tap is a blow. Hold a part and drag to rip it off, hold the body and drag it up
 the page to feed it to the mill. W and S push and pull what is held. R brings another car.
 
-The first blow starts a shift with sixty seconds on the clock. Every car that goes through buys more, less
+Whatever is done first, a blow or a door torn off, starts a shift with sixty seconds on the clock. Every car that goes through buys more, less
 each time, and so does an order that is done: the board over the mouth says what the foreman wants with
 this one. Nine cars clear the line. Parts pay when they come off and again when they are fed, more the
 quicker they follow each other. A car that is in the rollers when the time is up still counts. The best
@@ -167,7 +167,7 @@ shift is kept on the device. The rules are in `demos/crusher/shift.blood` and th
 - Gas that goes off beside a car takes everything off it. In the mill it stops the rollers for five seconds.
 - Hitting a car that hangs out of the rollers drives it in.
 
-The agent can call `shift` to see how things stand, `wreck` with a number from 1 to 9, `fresh_car`,
+The agent can call `shift` to see how things stand, `wreck` with a number from 1 to 9, `feed`, `fresh_car`,
 `height`, and `finish` with wet, chips or rust.
 
 `bxr.workshop.Game.next` is the `Make` of the next car: its size, colour, how hard its seams are, and
