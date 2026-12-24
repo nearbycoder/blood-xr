@@ -237,6 +237,7 @@ def rounds(g):
         '45-long': cartridge(*mm(6.1, 32.6, 40.6, 5.7), finish='lead', rimmed=True, flat=0.0026),
         '30-lever': cartridge(*mm(5.35, 51.8, 64.8, 3.9), rimmed=True, neck=0.0042, flat=0.0014),
         '30-rifle': cartridge(*mm(5.95, 63.3, 84.8, 3.9), neck=0.0043),
+        '30-rimmed': cartridge(*mm(6.2, 53.7, 77.0, 3.95), rimmed=True, neck=0.0043),
         '22-rifle': cartridge(*mm(4.8, 44.7, 57.4, 2.85), neck=0.0032),
         '12-gauge': shell(),
     }
@@ -451,7 +452,142 @@ def lever(g):
                      butt=0.265, sight_front=[0, 0.0249, -0.710], sight_rear=[0, 0.0236, -0.268])
 
 
-RECIPES = {f.__name__: f for f in (rounds, pistol, revolver, pump, classic, frontier, double, lever)}
+def flintlock(g):
+    """A horse pistol. The model was cocked, with its pan open; here it rests, with its pan shut."""
+    s = Source(g.sources, 'flintlock-07', (0.99188, -0.0344, 0.12714), (-0.12714, 0, 0.99188), 0.01, (-18.64, -2.874, 0.695))
+    t = 'flintlock-07/'
+    g.wears(t + 'Metal_Mat.001', t + '0', t + '2', t + '1')
+    g.wears(t + 'Wood_Mat', t + '3', t + '5', t + '4')
+    cock, steel = (0.032, -0.0104, -0.0790), (0.0253, -0.0029, -0.1318)
+    g.part('frame', s[0, 4, 5, 7, 9, 10, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 32]
+           + block((0.0135, -0.0045, -0.1200), (0.0150, 0.0035, -0.1090), 'steel-in', 0.0002, 0.7) + tube(0.0047, -0.0280, -0.0150, 'steel-dark', 20).turned((0, 1, 0), -90).moved((0, *steel[1:])))
+    g.part('hammer', s[1, 2, 6, 8, 16, 18, 24].turned((-1, 0, 0), 38, cock), 'turn', (1, 0, 0), cock, 0, 46)
+    g.part('frizzen', s[3].turned((1, 0, 0), 80, steel), 'turn', (-1, 0, 0), steel, 0, 80)
+    g.part('trigger', s[14], 'turn', (-1, 0, 0), (0, -0.0322, -0.0709), 0, 14)
+    g.part('ramrod', s[12], 'free')
+    g.mass = 1.2
+    g.about = {}
+    g.sockets = dict(grip=[0, -0.052, 0.012], support=[0, -0.028, -0.20], guard=[0, -0.050, -0.075], muzzle=[0, 0, -0.4288], chamber=[0, 0, -0.125],
+                     eject=[0, 0, -0.125], gate=dict(at=[0, 0, -0.4288], turn=[0, 180, 0]), sight_front=[0, 0.0165, -0.353], sight_rear=[0, 0.0150, -0.118])
+
+
+def battle(g):
+    """Eight in a clip that goes in whole from above, and jumps out after the last."""
+    s = Source(g.sources, 'battle-09', (0, 1, 0), (0, 0, 1), 0.5515, (-0.015, -0.55, 0.0285))
+    t = 'battle-09/'
+    p = g.wears(t + 'M1_Garand', t + '3', t + '5', t + '4', t + '4')
+    marks(p, ((821, 537, 834, 572, 786, 550), (835, 539, 844, 571, 787, 545), (844, 539, 852, 571, 787, 552)))
+    wood = p.colour[:, :, 0] > p.colour[:, :, 2] * 1.6
+    p.tone(colour=lambda c: c * 1.45, where=lambda _: wood)
+    p.tone(colour=lambda c: c * 1.3, where=lambda _: ~wood)
+    g.wears(t + 'Bullets', t + '0', t + '2', t + '1', t + '1')
+    g.part('frame', s[0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 15, 16, 17, 18, 27, 28, 29, 31, 32, 33, 35, 36, 38, 39, 40, 41, 42, 43, 45, 8]
+           + pocket((-0.0145, -0.0560, -0.2410), (0.0145, -0.0060, -0.1350), 'steel-in', ('+y', '+z'), (0.35, 0.95))
+           + pocket((-0.0145, -0.0350, -0.1352), (0.0145, -0.0060, -0.1000), 'steel-in', ('+y', '-z'), (0.35, 0.95))
+           + block((-0.0045, 0.0150, -0.1086), (0.0045, 0.0218, -0.1078), 'steel-in', 0.0004, 0.5)
+           + tube(0.0045, -0.8155, -0.8145, 'steel-in', 20, 0.0002, 0.5).moved((0, 0.0182, 0)))
+    g.part('bolt', s[9, 44], 'slide', (0, 0, 1), None, 0, 0.098)
+    g.part('charging', s[34], 'slide', (0, 0, 1), None, 0, 0.098, 'bolt')
+    g.part('trigger', s[30], 'turn', (-1, 0, 0), (0, -0.0520, -0.0960), 0, 12)
+    g.part('safety', s[37], 'turn', (-1, 0, 0), (0, -0.0580, -0.1090), 0, 14)
+    g.part('clip', s[14].moved((0.0, -0.1290, 0.0077)), 'free')
+    g.mass = 4.3
+    g.about = {}
+    g.stack = dict(at=[0, -0.0139, -0.1465], turn=[0, 0, 0], step=[0, -0.0058, 0], zig=-0.0052, count=8)
+    g.sockets = dict(grip=[0, -0.060, 0.004], support=[0, -0.046, -0.39], guard=[0, -0.070, -0.088], muzzle=[0, 0, -0.8548], chamber=[0, 0, -0.2375],
+                     eject=dict(at=[0.010, 0.012, -0.20], turn=[50, -70, 0]), gate=dict(at=[0, 0.004, -0.190], turn=[-90, 0, 0]),
+                     magwell=dict(at=[0, -0.030, -0.160], turn=[180, 0, 0]), butt=0.248)
+
+
+def smg(g):
+    """Fires from an open bolt. The model's stock was out, and so it is here."""
+    s = Source(g.sources, 'smg-38', (1, 0, 0), (0, 0, 1), 0.982, (0.004, 0, 0.0998))
+    t = 'smg-38/'
+    g.wears(t + 'MP40', t + '0', t + '2', t + '1')
+    stock, end = (0, -0.0380, 0.0140), (0, -0.0380, 0.2400)
+    g.part('frame', s[0, 1, 2, 3, 5, 6, 7, 12, 13, 14, 16, 17, 19, 22, 23, 24, 26, 28, 29, 33, 34, 35, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 52])
+    g.part('bolt', s[10, 38], 'slide', (0, 0, 1), None, 0, 0.1)
+    g.part('charging', s[9, 20], 'slide', (0, 0, 1), None, 0, 0.1, 'bolt')
+    g.part('trigger', s[31], 'turn', (-1, 0, 0), (0, -0.0520, -0.0620), 0, 14)
+    g.part('mag_release', s[21], 'slide', (1, 0, 0), None, 0, 0.003)
+    g.part('stock', s[8, 11], 'turn', (1, 0, 0), stock, 0, 178)
+    g.part('butt', s[4], 'turn', (1, 0, 0), end, 0, 90, 'stock')
+    g.part('magazine', s[15, 27, 30, 32, 50, 51], 'free')
+    g.mass = 4.0
+    g.about = {}
+    g.stack = dict(at=[0, -0.0118, -0.2815], turn=[0, 0, 0], step=[0, -0.0087, 0], zig=0.0023, count=25)
+    g.sockets = dict(grip=[0, -0.092, 0.006], support=[0, -0.052, -0.205], guard=[0, -0.070, -0.046], muzzle=[0, 0, -0.5713], chamber=[0, 0, -0.3195],
+                     eject=dict(at=[0.017, 0.006, -0.305], turn=[35, -80, 0]), magwell=[0, -0.100, -0.2965], gate=[0.016, 0.004, -0.305], butt=0.262,
+                     sight_front=[0, 0.0297, -0.543], sight_rear=[0, 0.0297, -0.166])
+
+
+def bolt(g):
+    """A long rifle with a stock of thin layers. Without its telescope and the cloth around its butt."""
+    s = Source(g.sources, 'bolt_action_rifle_7_62', (1, 0, 0), (0, 0, 1), 1, (-0.37, 0, 0.051))
+    t = 'bolt_action_rifle_7_62/'
+    n = t + 'bolt_action_rifle_7_62'
+    p = g.wears(n, n + '_diff_4k', n + '_nor_gl_4k', n + '_arm_4k', n + '_arm_4k', 2048)
+    marks(p, ((816, 684, 918, 760),))
+    g.part('frame', s[1, 5, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 27, 28, 29, 30, 31, 32, 33, 37, 40, 41, 44, 47, 48]
+           + pocket((-0.0100, -0.0440, -0.2120), (0.0100, -0.0120, -0.1270), 'steel-in', ('+y', '-y'), (0.5, 0.9)))
+    g.part('bolt', s[4], 'slide', (0, 0, 1), None, 0, 0.105)
+    g.part('handle', s[2], 'turn', (0, 0, 1), (0, 0, 0), 0, 90, 'bolt')
+    g.part('trigger', s[21], 'turn', (-1, 0, 0), (0, -0.0430, -0.0850), 0, 12)
+    g.mass = 4.0
+    g.about = {'round': '30-rimmed'}
+    g.stack = dict(at=[0, -0.0150, -0.1320], turn=[0, 0, 0], step=[0, -0.0125, 0], zig=0.0, count=5)
+    # Its top is closed, so a strip of rounds goes in aslant, through the window.
+    g.sockets = dict(grip=[0, -0.056, 0.004], support=[0, -0.044, -0.36], guard=[0, -0.068, -0.078], muzzle=[0, 0, -0.966], chamber=[0, 0, -0.2165],
+                     eject=dict(at=[0.012, 0.008, -0.17], turn=[45, -80, 0]), gate=dict(at=[0.008, 0.004, -0.17], turn=[-50, 90, -90]), butt=0.265,
+                     sight_front=[0, 0.0205, -0.925], sight_rear=[0, 0.0190, -0.338])
+
+
+def carbine(g):
+    """Thirty small rounds and a stock that slides. The model wore a telescope, a radio and a strap."""
+    s = Source(g.sources, 'carbine-00', (0, 1, 0), (0, 0, 1), 0.1235, (-0.007, -0.65, -0.018))
+    t = 'carbine-00/'
+    p = g.wears(t + 'ar15_1', t + '0', t + '2', t + '1', t + '1')
+    # A maker's label and rubbed copper where there should be steel.
+    marks(p, ((508, 584, 536, 660), (757, 759, 784, 829, 787, 759), (736, 765, 757, 822, 790, 765), (716, 765, 736, 822, 790, 765)))
+    c = p.colour
+    p.tone(colour=lambda c: np.repeat(c.mean(1)[:, None] * 0.62, 3, 1), metal=250, where=lambda _: c[:, :, 0] > c[:, :, 2] * 1.12 + 6)
+    p.tone(colour=lambda c: np.repeat(c.mean(1)[:, None], 3, 1), where=lambda _: np.ptp(c, 2) > 14)
+    p.tone(colour=lambda c: np.minimum(c * 1.35, 105))
+    p = g.wears(t + 'ar_15_2', t + '3', t + '5', t + '4', t + '4')
+    p.tone(colour=lambda c: c * 0 + (58, 46, 30), rough=lambda r: r * 0 + 60, where=lambda p: p.colour.min(2) > 105)
+    p.tone(colour=lambda c: c * 1.15)
+    z, y = lambda v: -(v + 0.65) * 0.1235, lambda v: (v + 0.018) * 0.1235
+    # A small sight to look through, behind.
+    rear, high = -0.012, 0.0681
+    sight = block((-0.0115, 0.0360, rear - 0.012), (0.0115, 0.0450, rear + 0.010), 'phosphate', 0.0010)
+    for x in (-1, 1):
+        a, b = sorted((x * 0.0112, x * 0.0090))
+        sight += block((a, 0.0440, rear - 0.0060), (b, 0.0740, rear + 0.0060), 'phosphate', 0.0007)
+    leaf = lathe([(0.0022, rear - 0.0012), (0.0060, rear - 0.0012), (0.0064, rear - 0.0008), (0.0064, rear + 0.0008), (0.0060, rear + 0.0012), (0.0022, rear + 0.0012), (0.0022, rear - 0.0012)], 'phosphate', 28)
+    sight += leaf.moved((0, high, 0)) + block((-0.0042, 0.0440, rear - 0.0011), (0.0042, high - 0.0050, rear + 0.0011), 'phosphate', 0.0003)
+    # What the open port shows: a dark box, open below for the magazine, and the end of the barrel.
+    inside = pocket((-0.0075, -0.0145, -0.2095), (0.0145, 0.0150, -0.1130), 'steel-in', ('+x', '-y'), (0.35, 0.9), 0)
+    inside += lathe([(0.0128, -0.2110), (0.0126, -0.2085), (0.0062, -0.2085), (0.0052, -0.2110), (0.0050, -0.2350), (0, -0.2350)][::-1], 'steel', 28)
+    g.part('frame', inside + s[1, 6, 8, 10, 11, 13, 14, 22, 23, 24, 27, 30, 38, 39, 44, 45, 59, 67, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 83, 84, 85, 86, 104, 105, 106, 107, 108, 109] + sight)
+    g.part('bolt', s[12], 'slide', (0, 0, 1), None, 0, 0.095)
+    hinge = (0.0183, y(-0.046), 0)
+    g.part('cover', s[5, 68, 69, 70].turned((0, 0, 1), 172, hinge), 'turn', (0, 0, -1), hinge, 0, 172)
+    g.part('charging', s[32, 64], 'slide', (0, 0, 1), None, 0, 0.080)
+    g.part('trigger', s[57], 'turn', (-1, 0, 0), (0, y(-0.53), z(0.0)), 0, 14)
+    g.part('safety', s[58, 82], 'turn', (-1, 0, 0), (0, y(-0.376), z(-0.395)), 0, 90)
+    g.part('mag_release', s[66], 'slide', (-1, 0, 0), None, 0, 0.0020)
+    g.part('slide_stop', s[56], 'turn', (0, 0, 1), (-0.0164, y(-0.19), 0), 0, 8)
+    g.part('stock', s[7, 50, 55], 'slide', (0, 0, -1), None, 0, 0.052)
+    g.part('magazine', s[0, 112, 113], 'free')
+    g.mass = 3.0
+    g.about = {}
+    g.stack = dict(at=[0.0004, -0.0190, -0.1250], turn=[3, 0, 0], step=[0, -0.0055, -0.0009], zig=0.0043, count=30)
+    g.sockets = dict(grip=[0, -0.100, 0.006], support=[0, -0.022, -0.34], guard=[0, -0.078, -0.084], muzzle=[0, 0, -0.5513], chamber=[0, 0, -0.2070],
+                     eject=dict(at=[0.018, 0.006, -0.16], turn=[25, -70, 0]), magwell=[0, -0.072, -0.155], gate=[0.016, 0.004, -0.16], butt=0.285,
+                     sight_front=[0, 0.0681, -0.473], sight_rear=[0, 0.0681, rear])
+
+
+RECIPES = {f.__name__: f for f in (rounds, pistol, revolver, pump, classic, frontier, double, lever, flintlock, battle, smg, bolt, carbine)}
 
 if __name__ == '__main__':
     if '--whole' in sys.argv:
