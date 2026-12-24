@@ -48,7 +48,7 @@ test('asked by voice, done by an agent, and taken back on the panel', { timeout:
   await shot('answer');
 
   // Nothing of the panel is in the world the agent works in.
-  assert.equal((await agent.call('world_describe')).data.entities, 14);
+  assert.equal((await agent.call('world_describe')).data.entities, 15);
   await agent.call('world_screenshot').then(({ image }) => writeFileSync('dist/shots/live-panel-agent-view.jpg', Buffer.from(image.data, 'base64')));
 
   await press(SPOTS.undo);
@@ -66,7 +66,7 @@ test('asked by voice, done by an agent, and taken back on the panel', { timeout:
 test('a hand on the panel is not in the world, and a closed panel takes nothing', { timeout: 90_000 }, async (t) => {
   const { page, errors, press, tapY } = await visit(t);
   // The experience's own cube follows the right hand, so it tells what the experience is given.
-  const id = await page.evaluate(() => JSON.parse(app.x.command('{"op":"list"}')).entities.at(-1).id);
+  const id = await page.evaluate(() => JSON.parse(app.x.command('{"op":"list"}')).entities[13].id);
   const follows = async (to) => page.evaluate(async ([e, p]) => {
     const at = () => JSON.parse(app.x.command(JSON.stringify({ op: 'get', entities: [e] }))).entities[0].position;
     const a = at();
