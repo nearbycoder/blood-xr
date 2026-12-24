@@ -22,9 +22,10 @@ export function install(t, names = Object.keys(SPEAKS)) {
   const before = { PATH: process.env.PATH, FAKE_FOLDER: process.env.FAKE_FOLDER };
   process.env.PATH = `${bin}:/usr/bin:/bin`;
   process.env.FAKE_FOLDER = folder;
-  // Hooks run in the order they were added, and what uses the folder has to end before it goes.
+  // Hooks run in the order they were added, and what uses the folder has to end before it goes. An agent that was
+  // told to end may still write its last line, so the folder is tried again for a second.
   const ends = [];
-  const undo = async () => { for (const end of ends.reverse()) await end(); process.env.PATH = before.PATH; if (before.FAKE_FOLDER === undefined) delete process.env.FAKE_FOLDER; else process.env.FAKE_FOLDER = before.FAKE_FOLDER; rmSync(folder, { recursive: true, force: true }); };
+  const undo = async () => { for (const end of ends.reverse()) await end(); process.env.PATH = before.PATH; if (before.FAKE_FOLDER === undefined) delete process.env.FAKE_FOLDER; else process.env.FAKE_FOLDER = before.FAKE_FOLDER; rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); };
   t.after(undo);
   return {
     ends, folder, bin, home: join(folder, 'home'),
