@@ -307,21 +307,20 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
   highp float t = e_lamp_color.w;
   vec3 tint = wall / max(m_color.rgb, vec3(1e-4));
   // How far apart two pixels are, on this side and in metres.
-  highp vec2 px = max(vec2(length(vec2(dFdx(q.x), dFdy(q.x))), length(vec2(dFdx(q.y), dFdy(q.y)))), vec2(1e-6));
-  highp float metre = max(length(vec2(length(dFdx(v_world)), length(dFdy(v_world)))) * 0.7, 1e-5);
+  highp vec2 qx = dFdx(q), qy = dFdy(q);
+  highp vec2 px = sqrt(max(qx * qx + qy * qy, vec2(1e-12)));
+  highp vec3 wx = dFdx(v_world), wy = dFdy(v_world);
+  highp float metre = max(sqrt(dot(wx, wx) + dot(wy, wy)) * 0.7, 1e-5);
   float near = float(1.0 - smoothstep(0.06, 0.22, metre));
   vec4 cloud = texture(u_noise, flatten_out(v_world) * 0.021);
   vec4 fine = texture(u_noise, flatten_out(v_world) * 0.19 + 0.31);
   vec3 light = mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
   float moon = max(dot(n, e_sun.xyz), 0.0);
-  vec3 half_way = normalize(e_sun.xyz + v);
   vec3 c = wall * (0.72 + 0.5 * one);
   vec3 own = vec3(0.0);
   float shine = 0.0;
-  // The lines a passing sound draws: where the side ends, unless it is too small to have an inside.
-  highp vec2 rim = (1.0 - abs(q)) / px;
-  float wide = max(1.1, 0.035 / float(metre));
-  float line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, float(min(rim.x, rim.y)))) * float(1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
+  // Below 0 until it is known. Most of the time no light sweeps by, and nobody asks.
+  float line = -1.0;
   float grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
 
   if (kind <= 1) {
@@ -339,7 +338,7 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
       c *= mix(1.0, (0.80 + 0.40 * seed) * (1.0 - 0.55 * joint), near);
     } else {
       c = m_params.xyz * tint * (0.75 + 0.5 * one) * mix(1.0, (0.65 + 0.55 * seed) * (0.55 + 0.6 * float(f.y)), near);
-      shine = pow(max(dot(n, half_way), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
+      shine = pow(max(dot(n, normalize(e_sun.xyz + v)), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
     }
     c *= grain;
   } else if (kind == 2) {
@@ -355,7 +354,7 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
     float room = 0.42 + 0.75 * exp(-2.2 * (q.x - 0.5 * sin(one * 40.0)) * (q.x - 0.5 * sin(one * 40.0)) - 1.6 * (q.y + 0.35) * (q.y + 0.35));
     own = m_emissive.rgb * mix(vec3(1.0, 0.55, 0.32), vec3(1.0, 1.0, 1.0), one) * one * 1.7 * room * glass;
     c = mix(c * 0.55, vec3(0.012, 0.016, 0.026), glass);
-    shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, half_way), 0.0), 60.0) * 1.5;
+    shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, normalize(e_sun.xyz + v)), 0.0), 60.0) * 1.5;
   } else if (kind == 3) {
     float paved = clamp(float(q.y) * 1.3 - 0.15 + (cloud.g - 0.5) * 0.5, 0.0, 1.0);
     vec2 stone = abs(fract(v_world.xz * 0.7 + vec2(0.0, 0.5 * mod(floor(v_world.x * 0.7), 2.0))) - 0.5);
@@ -402,11 +401,18 @@ vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
   float haze = m_params.w * 0.16 * float(dist);
   haze = 1.0 - exp(-haze * sqrt(haze));
   float toward = max(dot(-v, e_sun.xyz), 0.0);
-  c = mix(c, sky(max(-v.y, 0.0), 0.0) + e_sun_color.rgb * 0.05 * toward * toward * toward * toward, haze);
+  float low = 1.0 - max(-v.y, 0.0);
+  c = mix(c, mix(e_top.rgb, e_horizon.rgb, low * low * low) + e_sun_color.rgb * 0.05 * toward * toward * toward * toward, haze);
 
   highp float far = distance(v_world, e_lamp.xyz);
   highp float behind = inversesqrt(e_lamp.w) - far;
   if (behind > 0.0 && e_lamp.w < 1e9) {
+    // The lines a passing sound draws: where the side ends, unless it is too small to have an inside.
+    if (line < 0.0) {
+      highp vec2 rim = (1.0 - abs(q)) / px;
+      float wide = max(1.1, 0.035 / float(metre));
+      line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, float(min(rim.x, rim.y)))) * float(1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
+    }
     float since = float(min(behind, 300.0));
     float front = exp(-since * 0.55);
     float trail = exp(-since * 0.030);
