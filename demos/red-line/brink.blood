@@ -1,11 +1,21 @@
 /// The lift in the dark, and what waits at the top of it. The one real scare of the ride is here, or, on
-/// the gentle ride, a surprise with confetti.
+/// the gentle ride, a surprise with confetti. Whoever rides turns the handle themselves: nobody else is to blame.
 namespace red_line
 
 /// Seconds after the carriage has stopped at the brink.
 priv const LIGHT_UP: f32 = 1.3
 priv const TURNS: f32 = 1.9
 priv const SILENT: f32 = 6.6
+/// The tune in the box: where it begins in the waltz, and how many beats it has. It is three turns of the handle.
+priv const OPENS: f32 = 35.99
+priv const BEATS: f32 = 8.9
+priv const BEATS_A_TURN: f32 = 2.99
+/// How long the box waits for a hand before it goes on by itself, at first and when it was left half way.
+priv const PATIENCE: f32 = 4.5
+priv const HALF_WAY: f32 = 2.2
+/// The handles are this far to either side of the box, and turn on this radius.
+priv const HANDLE_X: f32 = 0.325
+priv const HANDLE_R: f32 = 0.115
 priv const LID: f32 = 8.3
 pub const SCARE: f32 = 10.1
 /// The photograph is taken a breath after that, when people look their best.
@@ -33,6 +43,21 @@ pub struct Brink {
     pub flash: f32
     clank: f32
     pub frame: bxr.input.Pose
+    /// Which hand has a handle, or 2, and where that hand was round the axle a frame ago.
+    pub by: u64
+    round: f32
+    /// Beats that hands have wound and the tune hasn't played yet.
+    wound: f32
+    /// Which way they turn it, 1 over the top and away: whichever they like, but no other after that.
+    dir: f32
+    left_alone: f32
+    turned: bool
+    ratchet: f32
+    /// How quickly the clock of this place goes: it waits while the box does.
+    pub pace: f32
+    /// Where the axle is, while a hand may turn it.
+    pub axle: math.Vec3
+    pub open: bool
 }
 
 /// A tube that gets thinner along its way, and is a little creased.
@@ -121,8 +146,11 @@ pub fn Brink.new(mut w: bxr.World, paints: Paints, t: Track, bones: Bones, mut b
     } }
     let lid = bxr.geo.rounded_box(v3(0.45, 0.045, 0.45), 0.012, 1).transformed(math.Transform.from_translation(v3(0.0, 0.022, 0.21)))
     let crank = bxr.geo.Mesh.new()
-    crank.append(bxr.geo.tube([v3(0.0, 0.0, 0.0), v3(0.09, 0.0, 0.0), v3(0.09, 0.12, 0.0), v3(0.17, 0.12, 0.0)], 0.012, 7))
-    crank.append(bxr.geo.capsule(0.024, 0.09, 10), math.Transform.from_rotation_translation(math.Quat.from_rotation_z(std.f32.HALF_PI), v3(0.18, 0.12, 0.0)))
+    // A handle on either side, so that either hand can turn it.
+    for side in [-1.0f32, 1.0] {
+        crank.append(bxr.geo.tube([v3(side * 0.205, 0.0, 0.0), v3(side * 0.260, 0.0, 0.0), v3(side * 0.260, HANDLE_R, 0.0), v3(side * 0.375, HANDLE_R, 0.0)], 0.012, 7))
+        crank.append(bxr.geo.capsule(0.026, 0.075, 10), math.Transform.from_rotation_translation(math.Quat.from_rotation_z(std.f32.HALF_PI), v3(side * HANDLE_X, HANDLE_R, 0.0)))
+    }
     let path: Vec<math.Vec3> = []
     for i in 0..=90u64 { let a = i.to_f32() * 0.42; path.push(v3(0.10 * std.f32.cos(a), i.to_f32() / 90.0, 0.10 * std.f32.sin(a))) }
     let spring = bxr.geo.tube(path, 0.011, 5)
@@ -153,7 +181,8 @@ pub fn Brink.new(mut w: bxr.World, paints: Paints, t: Track, bones: Bones, mut b
         skull: w.spawn(bones.skull, bones.bone, o), jaw: w.spawn(bones.jaw, bones.bone, o), eyes: w.spawn(bones.eye, bones.ember, o)
         cap: [w.spawn(w.mesh(c[0].clone()), paints.all[RED], o), w.spawn(w.mesh(c[1].clone()), paints.all[GREEN], o), w.spawn(w.mesh(c[2].clone()), paints.all[GOLD], o)]
         spring: w.spawn(w.mesh(spring), paints.all[IRON], o), flag: w.spawn(w.mesh(flag), paints.all[LINEN], o)
-        bits: bxr.anim.Particles.new(mut w, bit, paper, 260, 11), lamps: w.spawn_batch(ball, red, lamp_at.len()), lamp_at, music: Player {}, heard: 0, flash: 0.0, clank: 0.0, frame
+        bits: bxr.anim.Particles.new(mut w, bit, paper, 260, 11), lamps: w.spawn_batch(ball, red, lamp_at.len()), lamp_at, music: Player { beat: OPENS }, heard: 0, flash: 0.0, clank: 0.0, frame
+        by: 2, round: 0.0, wound: 0.0, dir: 1.0, left_alone: 0.0, turned: false, ratchet: 0.0, pace: 1.0, axle: o, open: false
     }
     w.set_name(b.chest[0], "jack in the box")
     let p = w.positions(b.lamps)
@@ -172,8 +201,54 @@ pub fn Brink.pose_head(b: Brink, mut w: bxr.World, p: Placed) {
     w.set_param(b.jaw, 0.0)
 }
 
-pub fn Brink.again(mut b: Brink) { b.heard = 0; b.flash = 0.0; b.music.on = false }
+pub fn Brink.again(mut b: Brink) { b.heard = 0; b.flash = 0.0; b.music = Player { beat: OPENS }; b.by = 2; b.wound = 0.0; b.dir = 1.0; b.left_alone = 0.0; b.turned = false; b.pace = 1.0; b.open = false }
+
+/// Where the grips of the two handles are, in the world.
+priv fn Brink.handle(b: Brink, car: bxr.input.Pose, i: u64) -> math.Vec3 { b.axle.add(car.rot.mul_vec3(math.Quat.from_rotation_x(-b.angle()).mul_vec3(v3(if i == 0 { -HANDLE_X } else { HANDLE_X }, HANDLE_R, 0.0)))) }
+priv fn Brink.angle(b: Brink) -> f32 { b.dir * (b.music.beat - OPENS) * std.f32.TAU / BEATS_A_TURN }
+
+/// Lets hands turn the box. Says which of them are at it, and take hold of nothing else meanwhile.
+pub fn Brink.wind(mut b: Brink, mut w: bxr.World, car: bxr.input.Pose, hands: [bxr.input.HandState; 2], carries: u64) -> [bool; 2] {
+    let out = [false; 2]
+    if !b.open { b.by = 2; return out }
+    for i in 0..2u64 {
+        let h = hands[i]
+        if !h.live || carries == i { if b.by == i { b.by = 2 }; continue }
+        let at = h.grip.pos.lerp(h.pinch_point, 0.5)
+        let near = smaller(at.distance(b.handle(car, 0)), at.distance(b.handle(car, 1)))
+        let l = to_local(car, at).sub(to_local(car, b.axle))
+        // The angle of the hand round the axle, from straight up and ahead over the top.
+        let angle = std.f32.atan2(-l.z, l.y)
+        if b.by == i {
+            if !(h.grab.held || h.select.held) || math.Vec2.new(l.y, l.z).length() > 0.42 { b.by = 2; continue }
+            out[i] = true
+            let on = bxr.input.wrap_angle(angle - b.round)
+            if !b.turned && on.abs() > 0.02 { b.dir = std.f32.signum(on) }
+            on *= b.dir
+            if math.Vec2.new(l.y, l.z).length() > 0.03 { b.round = angle; if on > 0.0 { b.wound += smaller(on, 1.2) / std.f32.TAU * BEATS_A_TURN } }
+        } else if near < 0.17 {
+            out[i] = true
+            if (h.grab.down || h.select.down) && b.by == 2 { b.by = i; b.round = angle; w.haptic(i.to_u32(), 0.5, 25.0) }
+        }
+    }
+    out
+}
+
+/// Half a turn and a little, as from a click on a page.
+pub fn Brink.push(mut b: Brink) { b.wound = smaller(b.wound + BEATS_A_TURN * 0.7, BEATS) }
+
+/// Whether a line of sight meets the box while it wants turning.
+pub fn Brink.aimed_at(b: Brink, from: math.Vec3, way: math.Vec3) -> bool { b.open && aimed(from, way, b.axle, 0.36) < 1.0 }
 priv fn Brink.once(mut b: Brink, k: u32) -> bool { let bit = 1u32 << k; if (b.heard & bit) != 0 { return false }; b.heard |= bit; true }
+
+/// `count` bits of paper in five colours, thrown along `way`.
+pub fn Brink.confetti(mut b: Brink, at: math.Vec3, way: math.Vec3, count: u64) {
+    for k in 0..5u64 {
+        let c = [math.Vec4.new(1.0, 0.25, 0.2, 1.0), math.Vec4.new(1.0, 0.8, 0.25, 1.0), math.Vec4.new(0.35, 0.9, 0.55, 1.0), math.Vec4.new(0.5, 0.6, 1.0, 1.0), math.Vec4.new(1.0, 0.95, 0.85, 1.0)][k]
+        let side = v3(way.z, 0.0, -way.x).normalize_or_zero().scale((k.to_f32() - 2.0) * 0.18)
+        b.bits.burst(at, way.add(side).normalize_or_zero(), std.num.min(count / 5, 50), bxr.anim.Burst { speed: 3.0, speed_vary: 0.6, spread: 0.5, life: 3.2, size: 1.0, size_end: 0.8, color: c, color_end: c, gravity: 1.6, drag: 1.6 })
+    }
+}
 
 /// How well the lantern burns: it goes out on the way up and comes back with the cathedral.
 pub fn lantern_left(at: f32) -> f32 {
@@ -200,6 +275,8 @@ pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool)
     for e in b.cap { w.set_shown(e, out) }
     w.set_shown(b.flag, waved)
     w.set_shown(b.beam, up && t > LIGHT_UP)
+    b.pace = 1.0
+    b.open = false
     if !on { b.music.on = false; return false }
     let q = w.params(b.lamps)
     // The red lamps go out behind one another as you pass them.
@@ -213,7 +290,9 @@ pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool)
     // The box comes down on its chain, plays, and is drawn up again at the end.
     let down = 1.0 - (1.0 - ramp(0.4, 1.7, t)) - ramp(SCARE + 1.7, SCARE + 2.5, t)
     let shake = if t > SILENT + 0.7 && t < LID { 0.012 * std.f32.sin(t * 61.0) * ramp(SILENT + 0.7, LID, t) } else { 0.0 }
-    let own = v3(shake, 1.06 + (1.0 - down) * 2.3, -1.72)
+    // Within reach while there is something to turn. Then it draws back from you, all by itself.
+    let back = ramp(SILENT + 0.05, SILENT + 1.1, t)
+    let own = v3(shake, between(1.36, 1.10, back) + (1.0 - down) * 2.3, between(-0.87, -1.62, back))
     let at = n.car.point(own)
     let turn = n.car.rot.mul(math.Quat.from_rotation_y(0.05 * std.f32.sin(t * 1.4)))
     let lit = larger(ramp(LIGHT_UP, LIGHT_UP + 0.25, t) * 0.95, b.flash)
@@ -225,9 +304,12 @@ pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool)
     let swing = if t > SCARE { 1.9 + 0.25 * std.f32.exp(-(t - SCARE) * 3.0) * std.f32.sin((t - SCARE) * 24.0) } else { crack + shake * 3.0 }
     w.set_rot(b.lid, turn.mul(math.Quat.from_rotation_x(-swing)))
     w.set_param(b.lid, lit - 1.0)
-    w.set_pos(b.crank, at.add(turn.mul_vec3(v3(0.215, -0.02, 0.0))))
-    w.set_rot(b.crank, turn.mul(math.Quat.from_rotation_x(-b.music.beat * 2.1)))
-    w.set_param(b.crank, lit - 1.0)
+    b.axle = at.add(turn.mul_vec3(v3(0.0, -0.02, 0.0)))
+    w.set_pos(b.crank, b.axle)
+    w.set_rot(b.crank, turn.mul(math.Quat.from_rotation_x(-b.angle())))
+    // The handles gleam until somebody has one.
+    let gleam = if t > TURNS && t < SILENT && !b.turned { 0.5 + 0.5 * std.f32.sin(n.time * 5.0) } else { 0.0 }
+    w.set_param(b.crank, lit - 1.0 + 1.1 * gleam)
     w.set_pos(b.chain, at.add(v3(0.0, 0.2, 0.0)))
     w.set_scale(b.chain, v3(1.0, 2.4, 1.0))
     w.set_param(b.chain, lit * 0.5 - 1.0)
@@ -240,11 +322,31 @@ pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool)
     w.set_color(b.beam, bxr.rgba(lit, lit, lit, 1.0))
     if t > LIGHT_UP && b.once(0) { w.sound(snd.lever, top, 0.8, 1.3) }
 
-    // The end of the waltz, slower and slower, without its last note.
-    if t > TURNS && t < SILENT && !b.music.on && b.once(1) { b.music.start(35.99) }
+    // The end of the waltz, without its last note. It plays as fast as somebody turns the handle. If nobody
+    // does, it begins to turn by itself after a while.
+    if t > TURNS && t < SILENT && !b.music.on && b.once(1) { b.music.start(OPENS); b.wound = 0.0; b.left_alone = 0.0; b.turned = false }
     if b.music.on {
-        let s = b.music.step(n.dt * between(2.7, 1.55, ramp(TURNS, SILENT, t)))
-        if b.music.beat > 44.9 || b.music.beat < 30.0 { b.music.on = false } else if s.tune != 0 { w.sound(snd.box, at, 0.95, pitch(s.tune + 12, 84)) }
+        b.open = true
+        let done = (b.music.beat - OPENS) / BEATS
+        let beats = smaller(b.wound, n.dt * 9.0)
+        b.wound -= beats
+        if beats > 0.0 { b.left_alone = 0.0; b.turned = true } else { b.left_alone += n.dt }
+        if b.left_alone > (if b.turned { HALF_WAY } else { PATIENCE }) && b.by == 2 { beats = n.dt * between(2.7, 1.55, done) }
+        b.ratchet += beats
+        if b.ratchet > BEATS_A_TURN / 12.0 { b.ratchet = 0.0; w.sound(snd.tick, b.axle, 0.35, 0.8 + 0.3 * done); if b.by < 2 { w.haptic(b.by.to_u32(), 0.30 + 0.35 * done, 14.0) } }
+        let s = b.music.step(beats)
+        if b.music.beat > OPENS + BEATS || b.music.beat < 30.0 {
+            // It catches, hard, one note too soon.
+            b.music.on = false
+            b.open = false
+            b.music.beat = OPENS + BEATS
+            w.sound(snd.clack, b.axle, 1.4, 0.8)
+            if b.by < 2 { w.haptic(b.by.to_u32(), 1.0, 90.0) }
+            b.by = 2
+        } else if s.tune != 0 { w.sound(snd.box, at, 0.95, pitch(s.tune + 12, 84)) }
+        if n.dt > 0.0 { b.pace = beats / n.dt / BEATS * (SILENT - TURNS) }
+        // The clock waits short of the silence until the tune is through.
+        if t > SILENT - 0.1 && b.music.on { b.pace = 0.0 }
     }
     if t > LID && b.once(2) {
         // A lid that creeps open, and then only a flag.
@@ -261,10 +363,7 @@ pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool)
         if n.gentle {
             w.sound(snd.honk, at, 1.0, 1.0)
             w.sound(snd.pop, at, 1.0, 0.9)
-            for k in 0..5u64 {
-                let c = [math.Vec4.new(1.0, 0.25, 0.2, 1.0), math.Vec4.new(1.0, 0.8, 0.25, 1.0), math.Vec4.new(0.35, 0.9, 0.55, 1.0), math.Vec4.new(0.5, 0.6, 1.0, 1.0), math.Vec4.new(1.0, 0.95, 0.85, 1.0)][k]
-                b.bits.burst(at.add(v3(0.0, 0.25, 0.0)), n.car.rot.mul_vec3(v3((k.to_f32() - 2.0) * 0.18, 1.0, 0.35)).normalize_or_zero(), 44, bxr.anim.Burst { speed: 3.0, speed_vary: 0.6, spread: 0.5, life: 3.2, size: 1.0, size_end: 0.8, color: c, color_end: c, gravity: 1.6, drag: 1.6 })
-            }
+            b.confetti(at.add(v3(0.0, 0.25, 0.0)), n.car.rot.mul_vec3(v3(0.0, 1.0, 0.35)), 220)
         } else {
             // From out of the box and into your face, or nearly: it stops at arm's length.
             w.sound(snd.sting, n.car.point(v3(0.0, 1.5, -0.9)), 1.0, 1.0)
@@ -276,14 +375,17 @@ pub fn Brink.step(mut b: Brink, mut w: bxr.World, n: Now, snd: Sounds, on: bool)
         let since = t - SCARE
         let leap = 1.0 + 0.22 * std.f32.exp(-since * 4.0) * std.f32.sin(since * 23.0) * (if since > 0.09 { 1.0f32 } else { 0.0 })
         let there = clamp01(since / 0.09) * leap * ramp(1.75, 1.25, since)
-        let mouth = at.add(turn.mul_vec3(v3(0.0, 0.18, 0.0)))
+        // The first time it is in the box. Those who come again have learned to watch the box.
+        let where = n.rides % 3
+        let mouth = if where == 1 { n.car.point(v3(0.10, 3.10, -0.95)) } else if where == 2 { n.car.point(v3(-1.35, 0.55, -1.25)) } else { at.add(turn.mul_vec3(v3(0.0, 0.18, 0.0))) }
         let l = n.car.rot.conjugate().mul_vec3(n.eye.sub(n.car.pos))
         let goal = n.car.point(v3(l.x * 0.7, l.y - 0.10, l.z - 0.80))
         let head = mouth.lerp(goal, there)
         let toward = n.eye.sub(head).normalize_or_zero()
-        let face = bxr.anim.look_rotation(toward, math.Vec3.Y).mul(math.Quat.from_rotation_z(0.22 * std.f32.sin(since * 14.0) * std.f32.exp(-since * 1.4) + 0.12))
+        let face = bxr.anim.look_rotation(toward, math.Vec3.Y).mul(math.Quat.from_rotation_z(0.22 * std.f32.sin(since * 14.0) * std.f32.exp(-since * 1.4) + (if where == 1 { 2.85f32 } else if where == 2 { 0.45 } else { 0.12 })))
         let size: f32 = 1.75
         let place = Placed { at: bxr.input.Pose { pos: head.sub(face.mul_vec3(v3(0.0, 0.16, 0.0))), rot: face }, size }
+        if where != 0 && b.once(7) { w.sound(snd.whoosh, mouth, 0.8, 1.6) }
         for e in [b.skull, b.eyes, b.cap[0], b.cap[1], b.cap[2]] { w.set_pos(e, place.at.pos); w.set_rot(e, face); w.set_scale(e, math.Vec3.splat(size)); w.set_param(e, larger(lit, 0.8) - 1.0) }
         w.set_param(b.eyes, 1.4)
         w.set_color(b.eyes, bxr.rgba(1.0, 0.35, 0.05, 1.0))

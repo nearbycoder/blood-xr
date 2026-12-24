@@ -106,14 +106,26 @@ test('red-line: a thumb on a phone looks about and starts the ride', async (t) =
   await page.waitForTimeout(600);
   const cdp = await page.context().newCDPSession(page);
   const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
-  // The panel is off to the right on a page this narrow, so look there.
-  await touch('touchStart', 300, 420);
-  for (let i = 1; i <= 10; i++) { await touch('touchMove', 300 - i * 22, 420); await page.waitForTimeout(16); }
-  await touch('touchEnd');
-  await page.waitForTimeout(200);
-  assert.equal((await ride(page)).go, 0);
+  // A page this narrow shows little to the sides, so the menu has come in to where it is seen at once.
+  const button = await page.evaluate((V) => {
+    const wide = 0.95 / document.querySelector('blood-xr').app.x.input[V + 16];
+    return [Math.min(Math.max(1.22 * wide - 0.33, 0), 0.74), 1.84, Math.min(-1.22, -0.33 / wide)];
+  }, abi.IN_VIEWS);
+  const seen = async () => { const [x, y] = await onPage(page, button); return x > 60 && x < 330 && y > 120 && y < 780; };
+  assert.ok(await seen(), 'the button is on the page before anybody looks about');
   await page.screenshot({ path: 'dist/shots/red-line-phone.png' });
-  const [x, y] = await onPage(page, RIDE);
+  // A thumb that drags looks about, there and back, and presses nothing.
+  const drag = async (from, by) => {
+    await touch('touchStart', from, 640);
+    for (let i = 1; i <= 10; i++) { await touch('touchMove', from + i * by, 640); await page.waitForTimeout(16); }
+    await touch('touchEnd');
+    await page.waitForTimeout(200);
+  };
+  await drag(300, -22);
+  assert.ok(!await seen(), 'looking to the side takes it out of the middle');
+  await drag(80, 22);
+  assert.equal((await ride(page)).go, 0);
+  const [x, y] = await onPage(page, button);
   assert.ok(x > 10 && x < 380, `the button is on the page, at ${x}`);
   await touch('touchStart', x, y);
   await page.waitForTimeout(60);
@@ -161,6 +173,55 @@ for (const kind of ['controllers', 'hands']) {
     const { at } = await ride(page);
     await page.waitForTimeout(300);
     assert.equal((await ride(page)).at, at);
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const kind of ['controllers', 'hands']) {
+  test(`red-line: in a headset, ${kind} wind the box and catch rings`, async (t) => {
+    const { page, errors, close } = await open('/demos/red-line/', { headset: true });
+    t.after(close);
+    await ready(page);
+    await page.evaluate((kind) => {
+      const { headset } = window;
+      if (kind === 'hands') headset.primaryInputMode = 'hand';
+      window.put = (side, [x, y, z], pressed) => {
+        const device = headset[kind][side];
+        device.position.set(x, y + 0.02, z);
+        if (kind === 'hands') device.updatePinchValue(pressed ? 1 : 0);
+        else device.updateButtonValue('squeeze', pressed ? 1 : 0);
+      };
+      window.put('left', [-0.3, 1.0, -0.3], false);
+      window.put('right', [0.3, 1.0, -0.3], false);
+    }, kind);
+    await page.getByRole('button', { name: 'Enter VR' }).click();
+    await page.waitForFunction(() => document.querySelector('blood-xr').app.session);
+    await page.waitForTimeout(1200);
+    // The left hand has the handle on its side, as the right one would.
+    await tool(page, 'ride');
+    await tool(page, 'scene', { metres: 233.5, stay: 1.95 });
+    await tool(page, 'ride');
+    await page.waitForTimeout(500);
+    const stay = async () => (await ride(page)).stay2;
+    const wind = (a, pressed) => page.evaluate(([a, pressed]) => window.put('left', [-0.325, 1.34 + 0.115 * Math.cos(a), -0.87 - 0.115 * Math.sin(a)], pressed), [a, pressed]);
+    await wind(0, false);
+    await page.waitForTimeout(250);
+    await wind(0, true);
+    await page.waitForTimeout(150);
+    const from = Date.now();
+    for (let a = 0; await stay() < 6.7 && Date.now() - from < 20_000; a += 0.22) { await wind(a, true); await page.waitForTimeout(20); }
+    // By itself it would have waited 4.5 seconds before it so much as began.
+    assert.ok(Date.now() - from < 9000, 'the box plays as fast as it is wound');
+    await wind(0, false);
+
+    // Then both hands out at the sides, all the way down.
+    await tool(page, 'scene', { metres: 250 });
+    await tool(page, 'ride');
+    await page.evaluate(() => { window.put('left', [-0.62, 1.42, -0.35], false); window.put('right', [0.62, 1.42, -0.35], false); });
+    await until(async () => (await ride(page)).at > 304, 20, 'the run is over');
+    const bits = (await ride(page)).rings.toString(2).replaceAll('0', '').length;
+    assert.ok(bits >= 6, `${bits} rings`);
+    await page.screenshot({ path: `dist/shots/red-line-rings-${kind}.png` });
     assert.deepEqual(errors, []);
   });
 }

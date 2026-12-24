@@ -28,6 +28,11 @@ pub struct Organ {
     candles: Vec<math.Vec3>
     heard: u32
     pub loud: f32
+    /// Where the two hands on the carriage are while they are held out, and for how long they are still shaken.
+    pub out: [math.Vec3; 2]
+    shaken: [f32; 2]
+    /// Until the lantern strikes the next pipe.
+    struck: f32
 }
 
 /// Where pipe `i` stands along the front: the long ones in the two towers and the middle.
@@ -117,7 +122,7 @@ pub fn Organ.new(mut w: bxr.World, paints: Paints, t: Track, bones: Bones, mut b
     let g = Organ {
         room: s.finish(mut w, paints, mut bakery, "organ loft"), pipes: w.spawn_batch(w.mesh(pipe), gold, PIPES), glows: w.spawn_batch(w.mesh(bxr.geo.icosphere(1.0, 2)), glow, PIPES), beams: w.spawn_batch(w.mesh(bxr.geo.quad(1.0, 1.0)), beam, PIPES)
         hands: [], cuffs: w.spawn_batch(w.mesh(cuff), bones.cloth, PLAYERS), roses: [w.spawn(eye, rose, o), w.spawn(eye, rose, o)], desk: there, feet: [], tops: [], sung: [0.0; 44]
-        at: [o; 12], goal: [o; 12], since: [9.0; 12], turn: 0, music: Player {}, candles, heard: 0, loud: 0.0
+        at: [o; 12], goal: [o; 12], since: [9.0; 12], turn: 0, music: Player {}, candles, heard: 0, loud: 0.0, out: [v3(0.0, -99.0, 0.0); 2], shaken: [0.0; 2], struck: 0.0
     }
     for i in 0..PIPES {
         let (x, high) = stand(i)
@@ -153,13 +158,46 @@ priv fn bones_skull() -> bxr.geo.Mesh {
     m
 }
 
-pub fn Organ.again(mut g: Organ) { g.heard = 0; g.music.on = false }
+pub fn Organ.again(mut g: Organ) { g.heard = 0; g.music.on = false; g.out = [v3(0.0, -99.0, 0.0); 2]; g.shaken = [0.0; 2] }
 
-pub fn Organ.step(mut g: Organ, mut w: bxr.World, n: Now, bones: Bones, snd: Sounds, mut flames: Flames, on: bool) {
+/// Shakes the hand held out on the left, 0, or on the right, 1.
+pub fn Organ.shake(mut g: Organ, mut w: bxr.World, k: u64, snd: Sounds) {
+    if g.shaken[k] > 0.0 { return }
+    g.shaken[k] = 1.5
+    w.sound(snd.rattle, g.out[k], 0.9, 1.7)
+    w.sound(snd.chuckle, g.desk.pos.add(v3(0.0, 3.0, 0.0)), 0.7, 1.35)
+    w.sound(snd.pipe, g.feet[20], 0.6, pitch(86, 60))
+}
+
+/// Plays the pipe that the lantern shines on, or the nearest one that suits what is being played.
+priv fn Organ.lantern(mut g: Organ, mut w: bxr.World, n: Now, snd: Sounds) {
+    g.struck -= n.dt
+    if g.struck > 0.0 || n.beam < 0.3 { return }
+    let best: f32 = 0.55
+    let pick: Option<u64> = .None
+    for i in 0..PIPES { let l = n.shines(g.feet[i].add(v3(0.0, g.tops[i] * 0.42, 0.0))); if l > best { best = l; pick = .Some(i) } }
+    if pick is .Some(i) {
+        g.struck = 0.27
+        let chord = CHORDS[std.num.min((g.music.beat / 3.0).to_u64(), 15)]
+        let key = LOWEST + i.to_u32()
+        for k in 0..6u32 {
+            let suits = false
+            for c in chord { if (key + k) % 12 == c % 12 { suits = true } }
+            if suits { key += k; break }
+        }
+        while key >= LOWEST + PIPES.to_u32() { key -= 12 }
+        g.press(key, false)
+        w.sound(snd.pipe, g.feet[(key - LOWEST).to_u64()], 0.75, pitch(key, 60))
+    }
+}
+
+pub fn Organ.step(mut g: Organ, mut w: bxr.World, n: Now, bones: Bones, snd: Sounds, mut flames: Flames, on: bool) -> Option<u64> {
+    let shook: Option<u64> = .None
+    g.out = [v3(0.0, -99.0, 0.0); 2]
     g.room.show(mut w, on)
     for (b, c) in [(g.pipes, PIPES), (g.glows, PIPES), (g.beams, PIPES), (g.cuffs, PLAYERS)] { w.show_first(b, if on { c } else { 0 }) }
     for e in g.hands { w.set_shown(e, on) }
-    if !on { for e in g.roses { w.set_shown(e, false) }; g.music.on = false; return }
+    if !on { for e in g.roses { w.set_shown(e, false) }; g.music.on = false; return .None }
     let t = n.stay[1]
     for i in 0..g.candles.len() { flames.burn(mut w, g.candles[i], 0.062, flicker(n.time, i), 0.24) }
     // Quietly at first, with one hand; and then it gets away from them.
@@ -167,6 +205,7 @@ pub fn Organ.step(mut g: Organ, mut w: bxr.World, n: Now, bones: Bones, snd: Sou
     let last = t > 13.0
     if n.at > ORGAN - 0.5 && t < 13.0 && !g.music.on { g.music.start() }
     if last { g.music.on = false }
+    if !last { g.lantern(mut w, n, snd) }
     let struck = g.music.step(n.dt * between(1.7, 4.1, build))
     for i in 0..struck.count {
         let key = struck.keys[i]
@@ -230,6 +269,16 @@ pub fn Organ.step(mut g: Organ, mut w: bxr.World, n: Now, bones: Bones, snd: Sou
             pose.pos = pose.pos.lerp(rest, come)
             pose.rot = pose.rot.slerp(n.car.rot.mul(math.Quat.from_rotation_y(-side * 0.9)).mul(math.Quat.from_rotation_x(0.18 * tap + 0.5 * joy * std.f32.sin(n.time * 10.0))), come)
             size = 1.5 - 0.35 * come
+            let own: u64 = if side > 0.0 { 1 } else { 0 }
+            if joy > 0.6 && come > 0.6 {
+                g.out[own] = pose.pos
+                for h in 0..2u64 { if smaller(n.hands[h].distance(pose.pos), n.palms[h].distance(pose.pos)) < 0.18 && g.shaken[own] <= 0.0 { g.shake(mut w, own, snd); shook = .Some(h) } }
+            }
+            if g.shaken[own] > 0.0 {
+                // Heartily.
+                g.shaken[own] -= n.dt
+                pose.pos = pose.pos.add(v3(0.0, 0.055 * std.f32.sin(g.shaken[own] * 19.0) * ramp(0.0, 0.3, g.shaken[own]), 0.0))
+            }
         }
         w.set_pos(g.hands[i], pose.pos)
         w.set_rot(g.hands[i], pose.rot)
@@ -244,6 +293,7 @@ pub fn Organ.step(mut g: Organ, mut w: bxr.World, n: Now, bones: Bones, snd: Sou
         let c = w.colors(g.cuffs)
         c[i] = if i % 2 == 0 { 0xff28_20a0 } else { 0xff38_6828 }
     }
+    shook
 }
 
 /// Lights a pipe and sends the next hand to its key.
