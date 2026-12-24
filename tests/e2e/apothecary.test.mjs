@@ -14,7 +14,7 @@ const COIN = [0.80, 1.51, -0.97];
 const BELL = [-0.60, 1.06, -0.43];
 const BOOK = [0.86, 1.10, -0.50];
 const SOAP = [0.24, 1.27, -0.97];
-const HOURGLASS = [-0.515, 1.0, -0.8];
+const HOURGLASS = [-0.665, 0.998, -0.835];
 const OVER_POT = [0, 1.36, -0.62];
 
 async function visit(options) {
@@ -161,6 +161,129 @@ test('on a phone the whole bench is in view, and a finger tosses things in', { t
     await page.waitForTimeout(2400);
   }
   await until(page, async () => await found(page) >= 1, 'the moss does something');
+  assert.deepEqual(errors, []);
+});
+
+// What an earlier visit found: moss, coins, snow, glowcaps and shells, each twice. None of it has to be poured.
+const KNOWN = 2 ** 6 + 2 ** 11 + 2 ** 1 + 2 ** 7 + 2 ** 4;
+const AT = { moss: MOSS, coin: COIN, snow: [0.66, 1.25, -0.97], glowcap: [0.36, 1.53, -0.97], shell: [-0.58, 1.53, -0.97] };
+
+async function comeBack(page) {
+  await page.waitForFunction(() => window.app?.frames > 5);
+  await page.evaluate((n) => localStorage.setItem(`bxr:${new URL(window.app.url).pathname}:apothecary.found`, `${n}`), KNOWN);
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 30);
+  assert.equal(await found(page), 5);
+}
+
+/** Which thing is ordered, twice. Asking turns the hourglass over, so it has to be running. */
+async function ordered(page) {
+  const said = await verb(page, 'shop');
+  const seconds = Number(/(\d+) seconds left, 0 served/.exec(said)?.[1]);
+  assert.ok(seconds < 59, `the sand runs already: ${said}`);
+  const [, one, other] = /That is (\w+) \+ (\w+)\./.exec(said);
+  assert.ok(one === other && AT[one], said);
+  return AT[one];
+}
+
+const served = (page) => until(page, async () => / 1 served/.test(await verb(page, 'shop')), 'the order is served');
+
+test('with a finger: the hourglass turned over, and what is ordered made', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit({ viewport: { width: 390, height: 780 } });
+  t.after(close);
+  await comeBack(page);
+  const cdp = await page.context().newCDPSession(page);
+  const tap = async (at) => {
+    const p = await onPage(page, at);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [p] });
+    await page.waitForTimeout(90);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  };
+  await tap(HOURGLASS);
+  await page.waitForTimeout(2500);
+  const at = await ordered(page);
+  await page.screenshot({ path: 'dist/shots/apothecary-phone-orders.png' });
+  for (let i = 0; i < 2; i++) { await tap(at); await page.waitForTimeout(2200); }
+  await served(page);
+  assert.deepEqual(errors, []);
+});
+
+/** Moves a bare hand until its fingertips are round `to`, as somebody does who watches them, and closes or
+ *  opens them on the way. The emulator's hand would close in one frame, and its fingertips jump aside. */
+async function fingers(page, to, closed, ms = 600) {
+  await page.evaluate(async ([to, closed, ms, words]) => {
+    const h = window.headset.hands.right;
+    const was = window.pinched ?? 0;
+    const start = performance.now();
+    // Joints are told in the room, and the head in the world.
+    const { input } = window.app.x;
+    const head = window.headset.position;
+    const room = [head.x, head.y, head.z].map((v, i) => input[words.head + i] - v);
+    const tip = (joint, i) => window.app.x.input[words.hand + joint * words.stride + i] + room[i];
+    while (performance.now() < start + ms) {
+      const k = Math.min((performance.now() - start) / 400, 1);
+      window.pinched = was + ((closed ? 1 : 0) - was) * k;
+      h.updatePinchValue(window.pinched);
+      const by = to.map((v, i) => (v - (tip(4, i) + tip(9, i)) / 2) * 0.2);
+      const far = Math.min(1, 0.03 / Math.hypot(...by));
+      h.position.set(h.position.x + by[0] * far, h.position.y + by[1] * far, h.position.z + by[2] * far);
+      await new Promise((done) => requestAnimationFrame(done));
+    }
+  }, [to, closed, ms, { hand: abi.IN_HANDS + abi.HAND_STRIDE + abi.HAND_JOINTS, stride: abi.JOINT_STRIDE, head: abi.IN_HEAD }]);
+}
+
+test('with bare hands: the hourglass turned over, what is ordered made, and a walk the size of a mouse', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit({ headset: true });
+  t.after(close);
+  await comeBack(page);
+  await page.evaluate(() => {
+    window.headset.primaryInputMode = 'hand';
+    window.headset.quaternion.set(-0.2, 0, 0, 0.98);
+    window.headset.hands.left.position.set(-0.3, 0.8, 0.1);
+    window.headset.hands.right.position.set(0.25, 1.3, -0.25);
+  });
+  await page.getByRole('button', { name: 'Enter VR' }).click();
+  await page.waitForFunction(() => window.app?.session && window.app.frames > 60);
+  const take = async (at) => {
+    await fingers(page, [at[0], at[1], at[2] + 0.14], false, 900);
+    await fingers(page, at, false, 600);
+    await fingers(page, at, true, 550);
+  };
+  await take(HOURGLASS);
+  await fingers(page, [-0.4, 1.35, -0.4], false, 2800);
+  const at = await ordered(page);
+  await page.screenshot({ path: 'dist/shots/apothecary-hands-orders.png' });
+  for (let i = 0; i < 2; i++) {
+    await take(at);
+    await fingers(page, [at[0] * 0.6, 1.42, -0.72], true, 600);
+    await fingers(page, OVER_POT, true, 900);
+    await fingers(page, OVER_POT, false, 700);
+  }
+  await served(page);
+
+  // Small, and along the bench by pulling at the air.
+  await verb(page, 'tidy');
+  await page.waitForTimeout(1200);
+  await verb(page, 'wonder', { number: 13 });
+  await page.waitForTimeout(2500);
+  const stands = () => page.evaluate((at) => [0, 2].map((i) => window.app.x.input[at + i]), abi.IN_HEAD);
+  const reach = (z, closed) => page.evaluate(async ([z, closed]) => {
+    const h = window.headset.hands.right;
+    h.updatePinchValue(closed ? 1 : 0);
+    const from = h.position.z;
+    for (let k = 0; k < 1; k += 0.04) {
+      h.position.set(0.2, 1.3, from + (z - from) * k);
+      await new Promise((done) => requestAnimationFrame(done));
+    }
+  }, [z, closed]);
+  const before = await stands();
+  await reach(-0.6, false);
+  await reach(-0.6, true);
+  await reach(-0.15, true);
+  await reach(-0.15, false);
+  const after = await stands();
+  assert.ok(Math.hypot(after[0] - before[0], after[1] - before[1]) > 0.05, `from ${before} to ${after}`);
+  await page.screenshot({ path: 'dist/shots/apothecary-hands-mouse.png' });
   assert.deepEqual(errors, []);
 });
 

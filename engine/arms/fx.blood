@@ -6,7 +6,7 @@ const CASES: u64 = 84
 const CHIPS: u64 = 110
 const HOLES: u64 = 72
 const BEAMS: u64 = 90
-const FLAMES: u64 = 6
+const FLAMES: u64 = 8
 const HALOS: u64 = 44
 const DROPS: u64 = 380
 const STAINS: u64 = 110
@@ -45,7 +45,7 @@ priv struct Hole {
 priv struct Streak { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, long: f32 = 0.1, wide: f32 = 0.004, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE, falls: f32 = 0.0 }
 
 @derive(Copy)
-priv struct Flame { at: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, size: f32 = 0.3, age: f32 = 9.0, hue: u32 = 0xffff_ffff }
+priv struct Flame { at: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ZERO, age: f32 = 9.0, hue: u32 = 0xffff_ffff, hand: u64 = 9 }
 
 @derive(Copy)
 priv struct Halo { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.1, grow: f32 = 0.0, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE }
@@ -121,7 +121,7 @@ pub fn Fx.new(mut w: bxr.World) -> Fx {
     // the edge of it would show.
     let light = w.material(bxr.Material { flags: added | bxr.abi.MATF_TWO_SIDED, params: math.Vec4.new(-FACE, 1.0, 1.0, 0.0), ..glow })
     // Dimmer than the other lights, and softer at its edges, or all of a flame would be one flat white.
-    let fire = w.material(bxr.Material { emissive: math.Vec3.splat(2.4 / FACE), params: math.Vec4.new(-FACE, 1.0, 1.2, 0.0), ..glow })
+    let fire = w.material(bxr.Material { emissive: math.Vec3.splat(1.5 / FACE), params: math.Vec4.new(-FACE, 1.0, 1.7, 0.0), ..glow })
     let ray = w.material(bxr.Material { shade: bxr.abi.SHADE_BEAM, flags: added, layer: 5, color: math.Vec3.splat(5.0), params: math.Vec4.new(0.06, 0.55, 0.0, 0.05) })
     let bead = w.material(bxr.Material { shade: bxr.abi.SHADE_BLOOD })
     let splash = w.material(bxr.Material { shade: bxr.abi.SHADE_SPLASH, flags: blended, layer: 1 })
@@ -204,13 +204,32 @@ pub fn Fx.spot(mut x: Fx, at: math.Vec3, size: f32, color: math.Vec3) {
 /// The colour of burning powder.
 pub const USUAL: math.Vec3 = math.Vec3 { x: 1.0, y: 0.52, z: 0.16 }
 
-/// The flame, light and smoke of a shot.
-pub fn Fx.muzzle(mut x: Fx, at: math.Vec3, rot: math.Quat, dir: math.Vec3, size: f32, warm: math.Vec3 = USUAL) {
+/// One tongue of flame along the -Z of `rot`, for a frame or two: `size` is how wide, how high and how long.
+pub fn Fx.lick(mut x: Fx, at: math.Vec3, rot: math.Quat, size: math.Vec3, warm: math.Vec3 = USUAL) {
     let i = x.next_flame
     x.next_flame = turn_to(i, FLAMES)
     let small: f32 = if x.calm { 0.35 } else { 1.0 }
-    x.flames[i] = Flame { at, rot: rot.mul(math.Quat.from_rotation_z(x.rng.unit() * 6.28)), size: size * small * x.rng.range(0.85, 1.2), age: 0.0, hue: bxr.rgba(warm.x, smaller(warm.y * 1.27, 1.0), smaller(warm.z * 1.6, 1.0), 1.0) }
-    x.glow(at.add(dir.scale(size * 0.2)), math.Vec3.ZERO, size * 0.80 * small, 0.0, 0.055, warm.scale(if x.calm { 0.20 } else { 0.60 }))
+    x.flames[i] = Flame { at, rot: rot.mul(math.Quat.from_rotation_z(x.rng.unit() * 6.28)), size: size.scale(small * x.rng.range(0.85, 1.2)), age: 0.0, hue: bxr.rgba(warm.x, smaller(warm.y * 1.10, 1.0), smaller(warm.z * 1.25, 1.0), 1.0) }
+}
+
+/// Ties the flames of this moment to the gun in a hand, or the kick would tear them off its muzzle.
+fn Fx.tie(mut x: Fx, hand: u64, gun: bxr.input.Pose) {
+    let back = gun.rot.conjugate()
+    for i in 0..FLAMES {
+        let f = x.flames[i]
+        if f.age > 0.0 || f.hand < 2 { continue }
+        f.hand = hand
+        f.at = back.mul_vec3(f.at.sub(gun.pos))
+        f.rot = back.mul(f.rot)
+        x.flames[i] = f
+    }
+}
+
+/// The flame, light and smoke of a shot. `wide` is how wide the flame is against its length.
+pub fn Fx.muzzle(mut x: Fx, at: math.Vec3, rot: math.Quat, dir: math.Vec3, size: f32, warm: math.Vec3 = USUAL, wide: f32 = 1.0) {
+    let small: f32 = if x.calm { 0.35 } else { 1.0 }
+    x.lick(at, rot, v3(size * wide, size * wide, size), warm)
+    x.glow(at.add(dir.scale(size * 0.2)), math.Vec3.ZERO, size * 0.80 * small, 0.0, 0.055, warm.scale(if x.calm { 0.20 } else { 0.26 }))
     // Shots that follow each other fast add up, so each of those smokes less.
     let smoke = v3(0.012, 0.011, 0.010).scale(if size < 0.3 { 0.35 } else { 1.0 })
     for _ in 0..(if size < 0.3 { 1u64 } else { 2 }) {
@@ -356,8 +375,9 @@ pub fn Fx.stain(mut x: Fx, at: math.Vec3, normal: math.Vec3, size: f32) {
 
 // ── Every frame ────────────────────────────────────────────────────────────────────────────────
 
-/// Moves and draws all of it. `eye` is what flat lights turn to. Call it once a frame, last.
-pub fn Fx.step(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32) {
+/// Moves and draws all of it. `eye` is what flat lights turn to, and `guns` is where the guns in both hands are,
+/// for their flames. Call it once a frame, last.
+pub fn Fx.step(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32, guns: [bxr.input.Pose; 2]) {
     x.rang = .None
     x.flash = larger(x.flash - dt * 11.0, 0.0)
     if x.flash > 0.0 && !x.calm {
@@ -378,7 +398,7 @@ pub fn Fx.step(mut x: Fx, mut w: bxr.World, land: Land, eye: math.Vec3, dt: f32)
     shown = tumble(mut x.chips, land, dt, 1.5, 0.5)
     draw_bits(mut w, x.b_chips, x.chips, shown, 1.5)
     x.draw_holes(mut w)
-    x.draw_light(mut w, eye, dt)
+    x.draw_light(mut w, eye, dt, guns)
     x.draw_blood(mut w, land, eye, dt)
 }
 
@@ -488,7 +508,7 @@ priv fn split(c: math.Vec3) -> (u32, f32) {
     (bxr.rgba(c.x / top, c.y / top, c.z / top, 1.0), top - 1.0)
 }
 
-priv fn Fx.draw_light(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+priv fn Fx.draw_light(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32, guns: [bxr.input.Pose; 2]) {
     let n: u64 = 0
     for i in 0..BEAMS {
         if x.streaks[i].age >= x.streaks[i].life { continue }
@@ -527,9 +547,9 @@ priv fn Fx.draw_light(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32) {
             let f = x.flames[i]
             // Always at least one frame, and never more than three.
             if f.age > 0.036 + dt { continue }
-            pos[n] = f.at
-            rot[n] = f.rot
-            size[n] = math.Vec3.splat(f.size * if f.age <= dt { 1.0 } else { 0.7 })
+            pos[n] = if f.hand < 2 { guns[f.hand].point(f.at) } else { f.at }
+            rot[n] = if f.hand < 2 { guns[f.hand].rot.mul(f.rot) } else { f.rot }
+            size[n] = f.size.scale(if f.age <= dt { 1.0 } else { 0.7 })
             n += 1
         }
     }
