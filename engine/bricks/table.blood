@@ -135,6 +135,8 @@ pub struct Table {
     pub stocked: bool = true
     /// Bricks somebody is meant to put on next, shown as a pulse of light. What is held goes there first.
     pub wanted: Vec<Brick> = []
+    /// The part they go on: 0 is the board, and [`Build.flap_of`] finds a flap.
+    pub wanted_on: u32 = 0
     /// Only the kinds in `wanted` are offered.
     pub fussy: bool = false
 
@@ -158,6 +160,7 @@ pub struct Table {
     pieces: Vec<bxr.phys.Piece> = []
     kicks: Vec<Kick> = []
     changed: bool = true
+    was_calm: bool = false
     /// Everything has to be drawn again.
     stale: bool = true
     floor: bxr.phys.BodyId
@@ -280,6 +283,9 @@ pub fn Table.step(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f:
         return news
     }
     t.pulse += f.dt
+    // What only a plan held up falls once nobody follows it any more.
+    if t.was_calm && !t.calm && t.b.loosen() > 0 { t.changed = true }
+    t.was_calm = t.calm
     if t.stage == .Rewinding {
         t.play_back(mut w, f.dt, mut news)
     } else {
@@ -338,7 +344,8 @@ fn Table.sync(mut t: Table) {
     // Bricks of the board stand still, one body each.
     while t.stones.len() < t.b.bricks.len() { t.stones.push(Stone {}) }
     for i in 0..t.stones.len() {
-        let part = t.b.part[i]
+        // A smaller build may have taken the place of a larger one.
+        let part = if i < t.b.part.len() { t.b.part[i] } else { NONE }
         let fixed = part != NONE && t.boss[part.to_u64()] == 0
         let s = t.stones[i]
         let angle = if fixed { t.b.parts[part.to_u64()].angle } else { 0.0 }
@@ -605,6 +612,26 @@ fn Table.note(mut t: Table, move before: str) {
 pub fn Table.can_undo(t: Table) -> bool { t.past.len() > 0 }
 pub fn Table.can_redo(t: Table) -> bool { t.ahead.len() > 0 }
 
+/// The sound of studs going home, for `World.sound`.
+pub fn Table.snap_sound(t: Table) -> u32 { t.snap }
+
+/// Forgets the past, when another build takes the place of this one.
+pub fn Table.forget(mut t: Table) { t.past.clear(); t.ahead.clear() }
+
+/// Sets a loose piece going, by one of its bricks: a car that is done rolls off. `way` is in metres a second,
+/// on the table. False if that brick is on the board, or in a hand.
+pub fn Table.push(mut t: Table, slot: u32, way: math.Vec3) -> bool {
+    if !t.b.alive(slot) { return false }
+    if !t.calm && t.b.loosen() > 0 { t.changed = true }
+    if t.changed { t.sync() }
+    let on = t.b.carrier(t.b.part[slot.to_u64()]).to_u64()
+    if on == 0 || !t.loose[on].has { return false }
+    let id = t.loose[on].body
+    t.p.wake(id)
+    t.p.set_velocity(id, way, math.Vec3.ZERO)
+    true
+}
+
 /// Takes back the last thing anybody did here.
 pub fn Table.undo(mut t: Table) -> bool {
     if t.stage != .Building { return false }
@@ -717,9 +744,10 @@ fn Table.send(mut t: Table, slot: u32, time: f32, wait: f32, hop: f32) {
 }
 
 /// Adds one brick to the board, if there is room and something for it to hold on to. For agents and for plans.
-pub fn Table.put(mut t: Table, q: Brick) -> bool {
-    if t.b.count >= t.style.most || !t.b.free_for(0, q) { return false }
-    let slot = t.b.add(0, q)
+/// `on` is another part to add it to, such as a flap.
+pub fn Table.put(mut t: Table, q: Brick, on: u32 = 0) -> bool {
+    if t.b.count >= t.style.most || !t.b.free_for(on, q) { return false }
+    let slot = t.b.add(on, q)
     if !t.calm && !t.held(slot) { t.b.remove(slot); return false }
     t.settle_in(slot)
     true
