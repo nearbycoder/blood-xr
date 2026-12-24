@@ -1,5 +1,9 @@
 /// Nothing but ground, a pale sky and your hands: where worlds of people's own begin. What is built here
 /// is made with live editing and kept by host/worlds, so there is as little of its own as can be.
+///
+/// What comes from a picture or a model has weight: it can be stood on, carried and thrown, and where it
+/// comes to rest is kept with the world. Until there is something like that, nothing here runs for it. What
+/// visitors download first can't hold anything, so it leaves out the lines between `//+live` and `//-live`.
 namespace blank
 
 pub const WANTS: u32 = bxr.abi.WANT_VR | bxr.abi.WANT_AR | bxr.abi.WANT_HANDS
@@ -15,11 +19,25 @@ pub struct Game {
     pub loco: bxr.interact.Locomotion
     hands: Hands
     pub ground: bxr.Entity
+    //+live
+    pub phys: bxr.phys.Physics
+    pub guests: bxr.solid.Guests
+    /// Hands that hold one of them.
+    held: [bool; 2] = [false; 2]
+    /// They stand on something.
+    raised: bool = false
+    //-live
     mode: u32 = 99
 }
 
+//+live
+/// How high somebody steps up, and how fast they sink to what is lower, in metres and metres per second.
+const STEP_UP: f32 = 1.0
+const SINK: f32 = 6.0
+//-live
+
 pub fn setup(mut w: bxr.World) -> Game {
-    w.env.sun_dir = math.Vec3.new(-0.45, 0.8, 0.4).normalize_or_zero()
+    w.env.sun_dir = math.Vec3.new(0.45, -0.8, -0.4).normalize_or_zero()
     w.env.sun_color = math.Vec3.new(3.4, 3.0, 2.5)
     w.env.sky_top = math.Vec3.new(0.34, 0.62, 1.05)
     w.env.sky_horizon = math.Vec3.new(2.7, 2.35, 1.95)
@@ -38,7 +56,19 @@ pub fn setup(mut w: bxr.World) -> Game {
     let loco = bxr.interact.Locomotion.new(mut w, look)
     let half = FAR * 0.6
     loco.teleport.ground.push(bxr.interact.Ground { center: math.Vec3.ZERO, half: math.Vec2.new(half, half) })
-    Game { tracker: bxr.input.Tracker.new(), loco, hands: Hands.new(mut w, skin), ground }
+    //+live
+    // The ground is level and has no end, also where somebody has hidden it.
+    let phys = bxr.phys.Physics.new()
+    let _ = phys.add(bxr.phys.Body { shape: .Plane, kind: .Static, friction: 0.9 })
+    let guests = bxr.solid.Guests { shades: bxr.solid.Shades.new(mut w) }
+    w.saves_late()
+    //-live
+    Game {
+        //+live
+        phys, guests,
+        //-live
+        tracker: bxr.input.Tracker.new(), loco, hands: Hands.new(mut w, skin), ground
+    }
 }
 
 /// Everything here is in the world itself, which is carried over anyway.
@@ -49,11 +79,56 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str { "" }
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     w.walks()
     g.tracker.update(f)
+    //+live
+    for h in 0..2u64 { g.loco.mute[h] = g.held[h] }
+    //-live
     let _ = g.loco.step(mut w, g.tracker, f)
     g.hands.draw(mut w, g.tracker, f)
+    //+live
+    g.move_guests(mut w, f)
+    //-live
     // Somebody's own floor does in their own room. Only on the way in, so that hiding the ground lasts.
     if f.mode != g.mode {
+        //+live
+        if f.mode == bxr.abi.MODE_AR && g.raised { g.rise(mut w, 0.0) }
+        //-live
         if f.mode == bxr.abi.MODE_AR || g.mode == bxr.abi.MODE_AR { w.set_shown(g.ground, f.mode != bxr.abi.MODE_AR) }
         g.mode = f.mode
     }
 }
+
+//+live
+/// Everything with weight, for one frame.
+priv fn Game.move_guests(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    // Somebody may be leaving while something still rolls.
+    if w.must_save() { g.guests.lie(mut w) }
+    if w.guests.is_empty() && g.guests.count() == 0 {
+        if g.raised { g.stand_on(mut w, f) }
+        return
+    }
+    g.guests.follow(mut w, mut g.phys, [])
+    let busy = g.loco.busy
+    g.held = g.guests.carry(mut w, mut g.phys, bxr.interact.actors(g.tracker, f), busy, f.dt)
+    g.phys.step(f.dt)
+    g.guests.show(mut w, g.phys)
+    g.guests.shade(mut w, g.phys)
+    g.stand_on(mut w, f)
+}
+
+/// Keeps their feet on whatever is under them, and on the ground again once that is gone.
+priv fn Game.stand_on(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if f.mode == bxr.abi.MODE_AR { return }
+    let feet = w.rig.pos.y
+    let floor = bxr.solid.floor_under(g.phys, math.Vec3.new(f.head.pos.x, feet + STEP_UP, f.head.pos.z))
+    if floor == feet { return }
+    let to = if floor > feet { feet + (floor - feet) * (1.0 - std.f32.exp(-f.dt * 14.0)) } else { std.f32.max(floor, feet - SINK * f.dt) }
+    g.rise(mut w, if (to - floor).abs() < 0.002 { floor } else { to })
+}
+
+priv fn Game.rise(mut g: Game, mut w: bxr.World, to: f32) {
+    let rig = w.rig
+    rig.pos.y = to
+    w.rig = rig
+    g.raised = to != 0.0
+}
+//-live

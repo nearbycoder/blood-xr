@@ -1,0 +1,246 @@
+/// The soft dark under what edits put in. Each larger box of a body is flattened along the sunlight onto the
+/// level surface it falls on, and drawn as one card. One that would reach over the edge of a table is drawn
+/// smaller, since nothing could hold it there.
+///
+/// Set `Guests.shades` to have them, and call `Guests.shade` after `show`.
+namespace bxr.solid
+
+/// Cards for one thing.
+const CASTS: u64 = 6
+/// A thing that lies still is looked at again in every so many frames, in case the ground went.
+const AGAIN: u32 = 32
+/// Metres above the surface, so that it isn't cut by it from afar.
+const ABOVE: f32 = 0.008
+
+/// A box or a ball that throws a shadow, in the frame of its thing.
+@derive(Copy)
+struct Cast { pos: math.Vec3, rot: math.Quat, half: math.Vec3, ball: bool, card: bxr.Entity }
+
+const NO_CARD: bxr.Entity = bxr.Entity { slot: 0xffff_ffff, gen: 0 }
+
+const NO_CAST: Cast = Cast {
+    pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    half: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, ball: false, card: bxr.Entity { slot: 0, gen: 0 }
+}
+
+@derive(Copy)
+struct Shadow {
+    casts: [Cast; 6] = [NO_CAST; 6]
+    count: u64 = 0
+    /// Where the thing and the sun were when the cards were laid.
+    pos: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    sun: math.Vec3 = math.Vec3.ZERO
+    /// The place on a road that it was over, which makes that quick to find again.
+    road: u32 = 0xffff_ffff
+    /// The soft shadow that a model brings along, put away while it can roll about.
+    own: Option<bxr.Entity> = .None
+}
+
+/// What the cards are made of.
+pub struct Shades {
+    on: bool = false
+    square: bxr.MeshId = bxr.MeshId { raw: 0 }
+    disc: bxr.MeshId = bxr.MeshId { raw: 0 }
+    look: bxr.MaterialId = bxr.MaterialId { raw: 0 }
+    free: Vec<bxr.Entity> = []
+}
+
+pub fn Shades.new(mut w: bxr.World) -> Shades {
+    let square = w.mesh(card(5.0))
+    let disc = w.mesh(card(2.0))
+    // Black, and as dark as the mesh's `u` says.
+    let look = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_MADE, color: math.Vec3.ZERO, roughness: 1.0, params: math.Vec4.new(0.0, 16.0, 1.0, 1.0)
+        flags: bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE, layer: 1
+    })
+    w.name_mesh(square, "shadow of a box")
+    w.name_mesh(disc, "shadow of a ball")
+    w.name_material(look, "shadow")
+    Shades { on: true, square, disc, look }
+}
+
+/// A card a metre across whose edge melts away. It is round for a `power` of 2, and more of a square above.
+priv fn card(power: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let turns: u32 = 20
+    let rings: [(f32, f32); 5] = [(0.55f32, 1.0f32), (0.68, 0.84), (0.78, 0.5), (0.88, 0.16), (1.0, 0.0)]
+    let _ = m.vertex(math.Vec3.ZERO, math.Vec3.Y, 0.0, 0.0)
+    for (far, dark) in rings { for i in 0..turns {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / turns.to_f32() * std.f32.TAU)
+        let r = 0.5 * far / std.f32.pow(std.f32.pow(sin.abs(), power) + std.f32.pow(cos.abs(), power), 1.0 / power)
+        let _ = m.vertex(math.Vec3.new(cos * r, 0.0, sin * r), math.Vec3.Y, 1.0 - dark, 0.0)
+    } }
+    for i in 0..turns {
+        let j = (i + 1) % turns
+        m.triangle(0, 1 + j, 1 + i)
+        for k in 0..4u32 {
+            let a = 1 + k * turns
+            m.triangle(a + i, a + j, a + turns + i)
+            m.triangle(a + j, a + turns + j, a + turns + i)
+        }
+    }
+    m
+}
+
+/// Gives cards to a thing made of `pieces`.
+fn Shades.lend(mut s: Shades, mut w: bxr.World, pieces: [bxr.phys.Piece], round: Option<Round>, own: Option<bxr.Entity>, loose: bool) -> Shadow {
+    let out = Shadow {}
+    if own is .Some(e) && loose { if w.shown(e) { w.set_shown(e, false); out.own = own } }
+    if round is .Some(r) {
+        let half = if r.half == 0.0 { math.Vec3.splat(r.radius) } else { math.Vec3.new(r.radius, r.half, r.radius) }
+        out.casts[0] = Cast { pos: r.at, rot: r.rot, half, ball: r.half == 0.0, card: s.take(mut w, r.half == 0.0) }
+        out.count = 1
+        return out
+    }
+    let taken: Vec<bool> = Vec.filled(pieces.len(), false)
+    let first: f32 = 0.0
+    while out.count < CASTS {
+        let best = pieces.len()
+        let most = first * 0.05
+        for i in 0..pieces.len() {
+            let .Box { half } = pieces[i].shape else { continue }
+            let area = half.x * half.y + half.y * half.z + half.z * half.x
+            if !taken[i] && area > most { most = area; best = i }
+        }
+        if best == pieces.len() { break }
+        if first == 0.0 { first = most }
+        taken[best] = true
+        let .Box { half } = pieces[best].shape else { break }
+        out.casts[out.count] = Cast { pos: pieces[best].pos, rot: pieces[best].rot, half, ball: false, card: s.take(mut w, false) }
+        out.count += 1
+    }
+    out
+}
+
+priv fn Shades.take(mut s: Shades, mut w: bxr.World, ball: bool) -> bxr.Entity {
+    let mesh = if ball { s.disc } else { s.square }
+    let e = s.free.pop() ?? NO_CARD
+    if e != NO_CARD { w.set_mesh(e, mesh); return e }
+    e = w.spawn(mesh, s.look, math.Vec3.ZERO)
+    w.set_shown(e, false)
+    w.set_pickable(e, false)
+    e
+}
+
+/// Takes the cards back.
+fn Shades.back(mut s: Shades, mut w: bxr.World, h: Shadow) {
+    for i in 0..h.count { w.set_shown(h.casts[i].card, false); s.free.push(h.casts[i].card) }
+    if h.own is .Some(e) { if w.alive(e) { w.set_shown(e, true) } }
+}
+
+/// Puts the shadows where the light throws them. Things that lie still cost a comparison.
+pub fn Guests.shade(mut g: Guests, mut w: bxr.World, p: bxr.phys.Physics) {
+    if g.stands.is_empty() || !g.shades.on { return }
+    g.count_frame()
+    let tick = g.tick
+    let sun = w.env.sun_dir
+    for i in 0..g.stands.len() {
+        if g.stands[i].shadow.count == 0 || !w.alive(g.stands[i].e) { continue }
+        let turn = (tick + i.to_u32()) % AGAIN
+        let k = g.stands[i].shadow
+        let moved = k.pos != g.stands[i].pos || k.rot != g.stands[i].rot || k.sun != sun
+        if !moved && turn != 0 { continue }
+        g.stands[i].shadow.pos = g.stands[i].pos
+        g.stands[i].shadow.rot = g.stands[i].rot
+        g.stands[i].shadow.sun = sun
+        g.stands[i].shadow.road = cast_on(mut w, p, g.stands[i], g.base, g.seen, sun, turn % 8 == 0)
+    }
+}
+
+@overflow(wrap)
+priv fn Guests.count_frame(mut g: Guests) { g.tick += 1 }
+
+/// Where the shadow of something falls: a point of a level surface, which way that faces, and its edges.
+/// `u` and `v` are zero where it has none near.
+@derive(Copy)
+struct Screen { at: math.Vec3, up: math.Vec3, mid: math.Vec3, u: math.Vec3, v: math.Vec3, dim: f32 }
+
+/// The slide of `a` along the light onto a surface through nothing.
+@inline
+priv fn flat(a: math.Vec3, light: math.Vec3, up: math.Vec3) -> math.Vec3 { a.sub(light.scale(a.dot(up) / light.dot(up))) }
+
+/// Lays the cards of one thing. Returns where on a road it is.
+priv fn cast_on(mut w: bxr.World, p: bxr.phys.Physics, s: Stand, base: bxr.input.Pose, seen: u32, sun: math.Vec3, search: bool) -> u32 {
+    // A low sun would draw them out to the horizon.
+    let steep = 1.0 / std.f32.max(-sun.y, 0.55)
+    let light = math.Vec3.new(sun.x * steep, -1.0, sun.z * steep)
+    let road = s.shadow.road
+    for i in 0..s.shadow.count {
+        let c = s.shadow.casts[i]
+        let rot = s.rot.mul(c.rot)
+        let at = s.pos.add(s.rot.mul_vec3(c.pos))
+        let .Some(k) = screen(p, at, light, base, seen, s.id, search, mut road) else { w.set_shown(c.card, false); continue }
+        let a = rot.mul_vec3(math.Vec3.X.scale(c.half.x))
+        let b = rot.mul_vec3(math.Vec3.Y.scale(c.half.y))
+        let e = rot.mul_vec3(math.Vec3.Z.scale(c.half.z))
+        let high = at.sub(k.at).dot(k.up)
+        let tall = if c.ball { c.half.x } else { a.dot(k.up).abs() + b.dot(k.up).abs() + e.dot(k.up).abs() }
+        let gap = std.f32.max(high - tall, 0.0)
+        // The longest way it is drawn out, and the one across.
+        let long = flat(k.up, light, k.up)
+        let wide: f32 = 0.0
+        let deep: f32 = 0.0
+        if c.ball {
+            wide = c.half.x * std.f32.sqrt(1.0 + long.length_sq())
+            deep = c.half.x
+        } else {
+            let fa = flat(a, light, k.up)
+            let fb = flat(b, light, k.up)
+            let fe = flat(e, light, k.up)
+            long = fa
+            if fb.length_sq() > long.length_sq() { long = fb }
+            if fe.length_sq() > long.length_sq() { long = fe }
+            let d = long.normalize_or_zero()
+            let q = k.up.cross(d)
+            wide = fa.dot(d).abs() + fb.dot(d).abs() + fe.dot(d).abs()
+            deep = fa.dot(q).abs() + fb.dot(q).abs() + fe.dot(q).abs()
+        }
+        let d = long.try_normalize() ?? math.Quat.from_rotation_arc(math.Vec3.Y, k.up).mul_vec3(math.Vec3.X)
+        let q = k.up.cross(d)
+        let soft = 0.01 + gap * 0.22
+        wide = wide * 1.24 + soft
+        deep = deep * 1.24 + soft
+        let to = at.sub(light.scale(high / light.dot(k.up)))
+        let fit = std.f32.min(fits(k, to, k.u, d.scale(wide), q.scale(deep)), fits(k, to, k.v, d.scale(wide), q.scale(deep)))
+        let dark = 0.62 * k.dim * std.f32.min(fit * 2.0, 1.0) / (1.0 + gap * 0.9 / std.f32.max(c.half.length(), 0.3))
+        let on = dark > 0.02 && fit > 0.05 && high > -0.5 * tall
+        w.set_shown(c.card, on)
+        if !on { continue }
+        let tilt = math.Quat.from_rotation_arc(math.Vec3.Y, k.up)
+        let way = tilt.conjugate().mul_vec3(d)
+        w.set_pos(c.card, to.add(k.up.scale(ABOVE + 0.0004 * i.to_f32())))
+        w.set_rot(c.card, tilt.mul(math.Quat.from_rotation_y(std.f32.atan2(-way.z, way.x))))
+        w.set_scale(c.card, math.Vec3.new(2.0 * wide * fit, 1.0, 2.0 * deep * fit))
+        w.set_color(c.card, bxr.rgba(1.0, 1.0, 1.0, dark))
+    }
+    road
+}
+
+/// How much of a card there is room for on a surface, along one of the ways to its edges.
+priv fn fits(k: Screen, at: math.Vec3, way: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let half = way.length()
+    if half == 0.0 { return 1.0 }
+    let d = way.scale(1.0 / half)
+    std.f32.clamp((half - at.sub(k.mid).dot(d).abs()) / std.f32.max(a.dot(d).abs() + b.dot(d).abs(), 0.0001), 0.0, 1.0)
+}
+
+priv fn screen(
+    p: bxr.phys.Physics, at: math.Vec3, light: math.Vec3, base: bxr.input.Pose, seen: u32, but: bxr.phys.BodyId, search: bool, mut road: u32,
+) -> Option<Screen> {
+    let from = base.relative(bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY }).pos
+    let f = p.face(from, base.rot.conjugate().mul_vec3(light), 60.0, seen, but)?
+    if f.normal.y < 0.3 { return .None }
+    let k = Screen { at: f.point, up: f.normal, mid: f.middle, u: f.u, v: f.v, dim: 1.0 }
+    if f.u == math.Vec3.ZERO && !p.roads.is_empty() && (search || road != 0xffff_ffff) {
+        let on = p.roads[0].find(from, road)
+        if on is .None && road != 0xffff_ffff { road = 0xffff_ffff }
+        if on is .Some(o) { road = o.station; if o.point.y > k.at.y { k.at = o.point; k.up = o.normal } }
+    }
+    // On water that it sticks out of, it lies on the water.
+    for l in p.waters { if l.at.y > k.at.y && from.y > l.at.y { k = Screen { at: math.Vec3.new(k.at.x, l.at.y, k.at.z), up: math.Vec3.Y, mid: l.at, u: math.Vec3.ZERO, v: math.Vec3.ZERO, dim: 0.6 } } }
+    .Some(Screen {
+        at: base.point(k.at), up: base.rot.mul_vec3(k.up), mid: base.point(k.mid)
+        u: base.rot.mul_vec3(k.u), v: base.rot.mul_vec3(k.v), dim: k.dim
+    })
+}

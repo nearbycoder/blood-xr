@@ -109,7 +109,8 @@ because a workspace refuses two definitions with the same full name. `exports.bl
 every experience apart from its namespace line. Exported symbols such as `bxr_frame` may repeat. Marks in
 it make three builds of one world: a developer's has all of it; the one that can be changed by hand
 leaves out what is between `//+agent` and `//-agent`; and what visitors download first also leaves out
-what is between `//+live` and `//-live`, which is most of it.
+what is between `//+live` and `//-live`, which is most of it. An experience's other files can have such marks too, as
+`demos/blank/game.blood` does for the physics that only added things need.
 
 ## Getting about
 

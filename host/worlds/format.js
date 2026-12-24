@@ -41,13 +41,23 @@ export function begin({ name, named = true, about = '', start = BLANK, now = Dat
   return { v: VERSION, id: newId(), name, named, about, start, made: now, changed: now, stand: null, changes: {}, code: '', saves: {}, picture: '' };
 }
 
+/**
+ * The sun of `blank` used to shine from below. A direction that somebody chose since is only taken over if
+ * the world still starts from the one it says it differs from, so that is turned round with it.
+ */
+function upright(start, changes) {
+  const sun = changes.env?.sun_direction;
+  if (start !== BLANK || !Array.isArray(sun) || sun.length !== 6 || !(sun[4] > 0.79 && sun[4] < 0.81)) return changes;
+  return { ...changes, env: { ...changes.env, sun_direction: [...sun.slice(0, 3), ...sun.slice(3).map((n) => -n)] } };
+}
+
 /** `value` as a world with nothing in it that doesn't belong. Throws a `WorldFault`. */
 export function read(value) {
   if (!plain(value)) throw new WorldFault('That isn\'t a world.');
   if (!Number.isInteger(value.v) || value.v < 1) throw new WorldFault('That isn\'t a world.');
   if (value.v > VERSION) throw new WorldFault('That world was saved by a newer version of Blood XR.');
   if (!isStart(value.start)) throw new WorldFault('That world doesn\'t say what it starts from.');
-  const changes = plain(value.changes) ? value.changes : {};
+  const changes = plain(value.changes) ? upright(value.start, value.changes) : {};
   if (LISTS.some((name) => changes[name] !== undefined && !Array.isArray(changes[name]))) throw new WorldFault('What was changed in that world can\'t be read.');
   const time = (t) => (Number.isFinite(t) && t > 0 && t < 8.6e15 ? t : Date.now());
   const saves = {};

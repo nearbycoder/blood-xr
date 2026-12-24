@@ -21,13 +21,13 @@ fn Place.put(mut s: Place, move m: bxr.geo.Mesh, at: math.Vec3, firm: bxr.Firm, 
 }
 
 fn Place.run(mut s: Place, frames: u64) {
-    for _ in 0..frames { s.g.follow(s.w, mut s.p, []); s.p.step(1.0 / 72.0); s.g.show(mut s.w, s.p) }
+    for _ in 0..frames { s.g.follow(mut s.w, mut s.p, []); s.p.step(1.0 / 72.0); s.g.show(mut s.w, s.p); s.g.shade(mut s.w, s.p) }
 }
 
 fn Place.hold(mut s: Place, a: bxr.interact.Actor, frames: u64) -> bool {
     let has = false
     for _ in 0..frames {
-        s.g.follow(s.w, mut s.p, [])
+        s.g.follow(mut s.w, mut s.p, [])
         has = s.g.carry(mut s.w, mut s.p, [bxr.interact.Actor.new(0), a], [false; 2], 1.0 / 72.0)[1]
         s.p.step(1.0 / 72.0)
         s.g.show(mut s.w, s.p)
@@ -80,16 +80,124 @@ test "a fixed one is stood on, and keeps the room below its top" {
     assert s.p.raycast(v3(-3.0, 0.3, -2.0), math.Vec3.X, 6.0) is .None
 }
 
-test "a ball is few boxes and a table no more than it needs" {
+test "a table is no more boxes than it needs" {
     let s = place()
-    let ball = s.put(bxr.geo.sphere(0.3, 24, 16), math.Vec3.ZERO, .Loose)
     let desk = s.put(table(), math.Vec3.ZERO, .Fixed)
-    let b = boxes(s.w, ball, true, FEW)
     let t = boxes(s.w, desk, false, MORE)
-    dbg("ball ${b.len()} table ${t.len()}")
-    assert b.len() > 0 && b.len() <= FEW
     assert t.len() >= 5 && t.len() <= MORE
     for q in t { if q.shape is .Box { half } { assert half.x <= 0.601 && q.pos.y + half.y <= 0.7451 } }
+}
+
+fn Place.roundness(mut s: Place, move m: bxr.geo.Mesh, rot: math.Quat = math.Quat.IDENTITY) -> Option<Round> {
+    let turned = m.transformed(math.Transform.from_scale_rotation_translation(math.Vec3.ONE, rot, v3(0.1, 0.2, -0.1)))
+    let e = s.put(move turned, math.Vec3.ZERO, .Loose)
+    round(skin_of(s.w, e))
+}
+
+/// Pushes every corner in or out a little, as a shape made from a picture has them.
+fn rough(move m: bxr.geo.Mesh, by: f32) -> bxr.geo.Mesh {
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        m.set_position(i, p.scale(1.0 + by * std.f32.sin(p.x * 61.0 + p.y * 37.0) * std.f32.cos(p.z * 53.0)))
+    }
+    m
+}
+
+test "a ball and a cylinder are known, whichever way they lie" {
+    let s = place()
+    for m in [bxr.geo.sphere(0.3, 24, 16), bxr.geo.icosphere(0.3, 1), rough(bxr.geo.sphere(0.3, 32, 24), 0.08)] {
+        let .Some(r) = s.roundness(m.clone()) else { assert false; return }
+        assert r.half == 0.0 && (r.radius - 0.3).abs() < 0.02 && r.at.distance(v3(0.1, 0.2, -0.1)) < 0.03
+    }
+    // A can, a coin, an eight-sided post, a wheel that looks somewhere between two axes, and a pencil.
+    for (radius, high, sides, turn) in [
+        (0.033f32, 0.12f32, 24u64, 0.0f32), (0.4, 0.03, 32, 1.2), (0.1, 0.9, 8, 0.4), (0.3, 0.2, 32, 0.7), (0.004, 0.18, 12, 0.5)
+    ] {
+        let rot = math.Quat.from_rotation_y(turn).mul(math.Quat.from_rotation_x(turn))
+        let .Some(r) = s.roundness(bxr.geo.cylinder(radius, high, sides), rot) else { assert false; return }
+        assert (r.radius - radius).abs() < radius * 0.05 && (r.half - high * 0.5).abs() < high * 0.03
+        assert r.rot.mul_vec3(math.Vec3.Y).dot(rot.mul_vec3(math.Vec3.Y)).abs() > 0.998
+    }
+}
+
+test "what isn't round is boxes" {
+    let s = place()
+    let mug = bxr.geo.cylinder(0.04, 0.1, 24)
+    mug.append(bxr.geo.cuboid(v3(0.05, 0.06, 0.01)), math.Transform.from_translation(v3(0.05, 0.0, 0.0)))
+    let bottle = bxr.geo.cylinder(0.04, 0.16, 24)
+    bottle.append(bxr.geo.cylinder(0.013, 0.08, 16), math.Transform.from_translation(v3(0.0, 0.12, 0.0)))
+    for m in [bxr.geo.cuboid(math.Vec3.splat(0.3)), bxr.geo.cuboid(v3(0.1, 0.5, 0.1)), table(), mug, bottle, bxr.geo.sphere(0.3, 24, 16).transformed(math.Transform.from_scale(v3(1.0, 1.4, 1.0)))] {
+        assert s.roundness(m.clone()) is .None
+    }
+}
+
+test "a ball rolls on where a box would slide to a stop, and comes to rest" {
+    let s = place()
+    let ball = s.put(bxr.geo.sphere(0.12, 24, 16), v3(0.0, 0.12, -1.0), .Loose)
+    let can = s.put(bxr.geo.cylinder(0.12, 0.2, 24), v3(0.0, 0.12, -3.0), .Loose)
+    let crate = s.put(bxr.geo.cuboid(math.Vec3.splat(0.24)), v3(0.0, 0.12, -5.0), .Loose)
+    s.w.set_rot(can, math.Quat.from_rotation_x(std.f32.HALF_PI))
+    s.run(1)
+    for e in [ball, can, crate] { if s.g.body(e) is .Some(id) { s.p.set_velocity(id, v3(1.5, 0.0, 0.0), math.Vec3.ZERO) } }
+    s.run(60)
+    let far = [s.w.pos(ball).x, s.w.pos(can).x, s.w.pos(crate).x]
+    assert far[0] > 0.6 && far[1] > 0.6 && far[2] < 0.4
+    s.run(1200)
+    assert s.p.awake_count() == 0
+    assert s.w.pos(ball).x < 6.0 && (s.w.pos(ball).y - 0.12).abs() < 0.01 && (s.w.pos(can).y - 0.12).abs() < 0.01
+}
+
+test "it is said once when they have come to rest somewhere else" {
+    let s = place()
+    let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 0.5, -1.0), .Loose, true)
+    s.run(60)
+    assert s.w.guests_rev == 0
+    if s.g.body(e) is .Some(id) { s.p.wake(id) }
+    s.run(10)
+    assert s.w.guests_rev == 0
+    s.run(200)
+    assert s.w.guests_rev == 1
+    s.run(200)
+    assert s.w.guests_rev == 1
+}
+
+/// The cards that show: where they are, and how large.
+fn Place.cards(s: Place) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = []
+    for i in 0..s.w.slots() {
+        let .Some(e) = s.w.entity_at(i) else { continue }
+        if s.w.material_of(e) == s.g.shades.look && s.w.shown(e) { out.push((s.w.pos(e), s.w.scale(e))) }
+    }
+    out
+}
+
+test "a shadow lies on what is below, away from the sun, and never reaches over an edge" {
+    let s = place()
+    s.g.shades = Shades.new(mut s.w)
+    s.w.env.sun_dir = v3(0.5, -1.0, 0.0)
+    let low = s.put(bxr.geo.sphere(0.2, 24, 16), v3(0.0, 1.2, 0.0), .Loose, true)
+    s.run(2)
+    let c = s.cards()
+    assert c.len() == 1 && c[0].0.distance(v3(0.6, ABOVE, 0.0)) < 0.01 && c[0].1.x > c[0].1.z && c[0].1.z > 0.4
+    s.w.set_pos(low, v3(0.0, 0.2, 0.0))
+    s.run(2)
+    let near = s.cards()
+    assert near[0].0.distance(v3(0.1, ABOVE, 0.0)) < 0.01 && near[0].1.z < c[0].1.z
+    // Now a stand comes under it, with little room.
+    let _ = s.put(bxr.geo.cuboid(v3(0.5, 0.4, 0.5)), v3(3.0, 0.2, 0.0), .Fixed)
+    s.w.set_pos(low, v3(3.05, 0.6, 0.0))
+    s.run(2)
+    let on = false
+    for q in s.cards() {
+        if q.0.y < 0.4 { continue }
+        on = true
+        assert q.0.x + q.1.x * 0.5 <= 3.2501 && q.1.x > 0.05
+    }
+    assert on
+    s.w.despawn(low)
+    s.w.guests.clear()
+    s.run(2)
+    assert s.cards().is_empty()
 }
 
 test "a hand takes it and throws it" {
@@ -150,21 +258,24 @@ test "a new shape goes on falling as the old one did" {
 test "one that the experience moves gets no body" {
     let s = place()
     let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 1.0, -1.0), .Loose)
-    s.g.follow(s.w, mut s.p, [])
+    s.g.follow(mut s.w, mut s.p, [])
     assert s.g.count() == 1
-    s.g.follow(s.w, mut s.p, [e])
+    s.g.follow(mut s.w, mut s.p, [e])
     assert s.g.count() == 0
 }
 
 test "nothing is allocated in a warm frame, with some or with none" {
     let s = place()
+    s.g.shades = Shades.new(mut s.w)
     s.run(3)
     let none = std.perf.heap_allocs()
     s.run(20)
     assert std.perf.heap_allocs() == none
     let e = s.put(bxr.geo.cuboid(math.Vec3.splat(0.2)), v3(0.0, 1.0, -1.0), .Loose)
     let _ = s.put(table(), v3(0.0, 0.0, -1.0), .Fixed)
+    let ball = s.put(bxr.geo.sphere(0.1, 24, 16), v3(1.0, 0.1, -1.0), .Loose)
     s.run(200)
+    if s.g.body(ball) is .Some(id) { s.p.set_velocity(id, v3(0.0, 0.0, 1.0), math.Vec3.ZERO) }
     let some = std.perf.heap_allocs()
     s.run(50)
     assert std.perf.heap_allocs() == some

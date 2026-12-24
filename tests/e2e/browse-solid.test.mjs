@@ -54,3 +54,41 @@ test('it falls from the hand to the ground, and is thrown', { skip }, async () =
   await until(async () => (await pear()).position[1] < 0.3, 'it is down again');
   assert.deepEqual(w.errors.filter((e) => !/401|data:,/.test(e)), []);
 });
+
+test('in a world of their own it lies where it fell, also when that world is opened again', { skip }, async (t) => {
+  const own = await startWorld({ experience: 'blank' }), { page } = own;
+  t.after(own.close);
+  const at = () => page.evaluate(async () => (await app.live.command({ op: 'list', name: 'melon', limit: 5 })).reply.entities[0]);
+  await page.evaluate(async () => {
+    await (await app.worlds()).make({ name: 'Yard' });
+    await app.live.command({ op: 'model', name: 'melon', position: [0.3, 1.1, -1.2], parts: { it: { ball: 0.3 } } });
+  });
+  await until(async () => (await at())?.position, 'it is made');
+  await page.waitForFunction(() => document.querySelector('blood-xr').app.xr && app.x.input[3] === 1);
+  // Thrown to the side, it falls, rolls and stops.
+  await page.evaluate(async () => {
+    me.watch();
+    me.put('right', [0.3, 1.2, -0.3]);
+    await me.aim('right', [0.3, 1.1, -1.2]);
+    headset.controllers.right.updateButtonValue('squeeze', 1);
+    await me.frames(20);
+    for (let i = 1; i <= 12; i++) { await me.aim('right', [0.3 + i * 0.05, 1.1, -1.2]); await me.frames(1); }
+    headset.controllers.right.updateButtonValue('squeeze', 0);
+    await me.frames(5);
+  });
+  let last;
+  const lies = await until(async () => {
+    const { position } = await at(), still = last && Math.hypot(...position.map((v, i) => v - last[i])) < 0.0005;
+    last = position;
+    await wait(250);
+    return still && position[1] < 0.2 && position;
+  }, 'it lies still');
+  assert.ok(Math.abs(lies[1] - 0.15) < 0.02 && Math.abs(lies[0] - 0.3) > 0.5, `on the ground, to the side: ${lies}`);
+  await own.shot(join(import.meta.dirname, '../../dist/shots/browser-blank-solid.png'));
+  await wait(1500);
+  await page.reload();
+  await page.waitForFunction(() => window.app?.live?.state.connected && app.world?.name === 'Yard', null, { timeout: 60_000 });
+  const again = await until(async () => (await at())?.position, 'it is there again');
+  assert.ok(Math.hypot(...again.map((v, i) => v - lies[i])) < 0.002, `${again} is not ${lies}`);
+  assert.deepEqual(own.errors.filter((e) => !/401|data:,/.test(e)), []);
+});

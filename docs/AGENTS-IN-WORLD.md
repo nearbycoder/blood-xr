@@ -409,7 +409,7 @@ About a second later the same thing gets sides and a back of its own, where it s
 - **What comes out badly:** a tree is one lump, and thin bars close together, as in the back of a chair, can grow into each other or break. The model takes every picture for one from straight ahead, so a thing seen from above comes out leaning. It is then turned until it stands with its middle over a wide enough foot, by up to 56 degrees, and left as it is if there is no such turn. Nothing on it moves: for that, ask for it to be built.
 - If the shape doesn't look like the picture from the front, it isn't used.
 
-A link to a `.glb` file can be pulled out like a picture. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
+A link to a `.glb` file can be pulled out like a picture. So can a link to a page about one, as GitHub has. The model comes as it is, still, with its own colours in one picture of at most 2048 by 2048, and with at most 200,000 triangles. It needs none of the above, and works on any computer unless the model has several pictures: joining those needs macOS.
 
 Measured on an Apple M5 Max that was busy with other work: from the cut-out to the whole shape took 0.6 to 1.1 s for eight pictures, once the model was running. The first after a start took 3 and 7 s. It is started as soon as the browser opens.
 
@@ -423,9 +423,15 @@ In a world with physics, what an agent or a picture adds is solid too. Up to 1.6
 
 A thing out of the browser falls when it is let go. Whatever an edit puts somewhere stays there, even in the air, until something touches it.
 
-Its shape is a few boxes, up to 12 for a loose thing and 28 for a fixed one, on a grid of at most 8 cells along its longest side. So a table keeps the room between its legs, but a ball doesn't roll like one. At most 48 things have a body. In the Playground, twelve chairs of six parts took 3 µs more of a frame at rest, and 0.2 ms at worst while they were knocked about. That was in Node on an Apple M5 Max, not in a headset.
+A thing close enough to a ball or a cylinder is one, and rolls. Any other is a few boxes, up to 12 for a loose thing and 28 for a fixed one, on a grid of at most 8 cells along its longest side. So a table keeps the room between its legs, but a cone or a bottle stands on corners. At most 48 things have a body.
 
-The Playground and the Workbench do this. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
+A thing with a body casts a soft shadow on whatever is under it: a few dark cards made from the same boxes, not a true shadow of its outline. It fades as the thing rises.
+
+Where things come to rest is kept with the other changes, so they lie there on the next visit.
+
+In the Playground, twelve chairs of six parts took 3 µs more of a frame at rest, and 0.2 ms at worst while they were knocked about. That was in Node on an Apple M5 Max, not in a headset.
+
+The Playground, the Workbench and people's own new worlds do this. An own world only has it in the build that can be changed, so visitors who change nothing don't download it. An experience with a `bxr.phys.Physics` of its own needs four lines, which are at the top of [guests.blood](../engine/solid/guests.blood). Without physics nothing changes, and nothing runs.
 
 ## Give your experience its own verbs
 

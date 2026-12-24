@@ -37,6 +37,8 @@ The headset stays on from one world to the next, and a talk with an agent goes o
 - **A world you throw away can be brought back for 30 days**, under **Thrown away** or by asking an agent. After that it is deleted the next time your worlds are listed.
 - **An agent can't throw one away.** It can only have the question put to you, by the page or by the headset's menu, whatever you let it do without asking. No answer in 45 seconds means no.
 
+What you add to a world of your own has weight: it falls, can be held, thrown and stood on, and round things roll. It lies where you left it when you come back. See [Things with weight](AGENTS-IN-WORLD.md#things-with-weight).
+
 In a headset the menu lists, opens, begins and saves. For the rest there, ask an agent.
 
 ## As a file

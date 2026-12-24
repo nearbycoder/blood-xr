@@ -2,10 +2,11 @@
 /// physics keeps one of these beside its `Physics`:
 ///
 /// ```blood
-/// g.guests.follow(w, mut g.phys, [])
+/// g.guests.follow(mut w, mut g.phys, [])
 /// let busy = g.guests.carry(mut w, mut g.phys, actors, [false; 2], f.dt)
 /// g.phys.step(f.dt)
 /// g.guests.show(mut w, g.phys)
+/// g.guests.shade(mut w, g.phys)       // with `shades: bxr.solid.Shades.new(mut w)`
 /// ```
 ///
 /// With nothing put in, each of these returns at once.
@@ -31,6 +32,7 @@ struct Stand {
     pos: math.Vec3
     rot: math.Quat
     scale: math.Vec3
+    shadow: Shadow
 }
 
 @derive(Copy)
@@ -56,6 +58,11 @@ pub struct Guests {
     pub base: bxr.input.Pose = bxr.input.Pose.IDENTITY
     /// Knocks are heard. False where the experience does that for every body.
     pub knocks: bool = true
+    /// Things here throw shadows. Leave it out where the experience has a way of its own.
+    pub shades: Shades = Shades {}
+    tick: u32 = 0
+    /// Something was moved since all of them lay still.
+    stirred: bool = false
     /// `base` as it was at the last step.
     was: bxr.input.Pose = bxr.input.Pose.IDENTITY
 }
@@ -72,7 +79,7 @@ pub fn Guests.body(g: Guests, e: bxr.Entity) -> Option<bxr.phys.BodyId> {
 
 /// Makes bodies for what came, takes away those of what went, and moves those of what was moved by an edit.
 /// Whatever the experience moves by itself is in `taken`, and gets none.
-pub fn Guests.follow(mut g: Guests, w: bxr.World, mut p: bxr.phys.Physics, taken: [bxr.Entity]) {
+pub fn Guests.follow(mut g: Guests, mut w: bxr.World, mut p: bxr.phys.Physics, taken: [bxr.Entity]) {
     if w.guests.is_empty() && g.stands.is_empty() { return }
     let i: u64 = 0
     while i < g.stands.len() {
@@ -81,20 +88,23 @@ pub fn Guests.follow(mut g: Guests, w: bxr.World, mut p: bxr.phys.Physics, taken
         let s = g.stands[i]
         let was: Option<(math.Vec3, math.Vec3, bool)> = if p.alive(s.id) { .Some((p.velocity(s.id), p.angular_velocity(s.id), p.asleep(s.id))) } else { .None }
         if p.alive(s.id) { p.remove(s.id) }
+        g.shades.back(mut w, s.shadow)
         let last = g.stands.len() - 1
         g.stands[i] = g.stands[last].clone()
         g.stands.truncate(last)
         if !w.alive(s.e) || contains(taken, s.e) { continue }
         for k in 0..w.guests.len() {
             if w.guests[k].e != s.e { continue }
-            g.make(w, mut p, w.guests[k])
+            let q = w.guests[k]
+            g.make(mut w, mut p, q)
             if was is .Some(v) && w.guests[k].firm == .Loose && !v.2 { if g.body(s.e) is .Some(id) { p.set_velocity(id, v.0, v.1) } }
         }
     }
     for k in 0..w.guests.len() {
         let e = w.guests[k].e
         if g.stands.len() >= MOST || !w.alive(e) || contains(taken, e) || g.body(e) is .Some(_) { continue }
-        g.make(w, mut p, w.guests[k])
+        let q = w.guests[k]
+        g.make(mut w, mut p, q)
     }
     let shifted = g.base.pos != g.was.pos || g.base.rot != g.was.rot
     g.was = g.base
@@ -125,21 +135,34 @@ priv fn Guests.wanted(g: Guests, w: bxr.World, i: u64, taken: [bxr.Entity]) -> b
     false
 }
 
-priv fn Guests.make(mut g: Guests, w: bxr.World, mut p: bxr.phys.Physics, q: bxr.Guest) {
+priv fn Guests.make(mut g: Guests, mut w: bxr.World, mut p: bxr.phys.Physics, q: bxr.Guest) {
     let loose = q.firm == .Loose
-    let pieces = boxes(w, q.e, loose, if loose { FEW } else { MORE })
+    let skin = skin_of(w, q.e)
+    // What stands doesn't roll, and may be hollow.
+    let rolls = if loose { round(skin) } else { Option<Round>.None }
+    let pieces = if rolls is .Some(r) { r.pieces() } else { boxed(skin, loose, if loose { FEW } else { MORE }) }
     if pieces.is_empty() { return }
     let room: f32 = 0.0
     for k in pieces { if k.shape is .Box { half } { room += 8.0 * half.x * half.y * half.z } }
+    let ball = false
+    if rolls is .Some(r) { room = r.room(); ball = r.half == 0.0 }
     let pose = bxr.input.Pose { pos: w.pos(q.e), rot: w.rot(q.e) }
     let at = g.base.relative(pose)
     let id = p.add_pieces(bxr.phys.Body {
         shape: .Nothing, kind: if loose { .Dynamic } else { .Static }, pos: at.pos, rot: at.rot
-        mass: std.f32.clamp(room * DENSITY, 0.1, 400.0), friction: 0.7, restitution: 0.1, angular_damping: 0.5
+        mass: std.f32.clamp(room * DENSITY, 0.1, 400.0), friction: 0.7, restitution: if ball { 0.35 } else { 0.1 }
+        // On a level floor a ball would roll out of sight.
+        angular_damping: if rolls is .Some(_) { 1.2 } else { 0.5 }
         layer: g.layer, hits: g.hits
     }, pieces)
     if q.rests { p.lull(id) }
-    g.stands.push(Stand { e: q.e, id, firm: q.firm, rev: q.rev, pos: pose.pos, rot: pose.rot, scale: w.scale(q.e) })
+    let shadow = Shadow {}
+    if g.shades.on {
+        // Rooms are dark inside.
+        let dark = if loose { pieces } else { boxed(skin, true, FEW) }
+        shadow = g.shades.lend(mut w, dark, rolls, skin.shadow, loose)
+    }
+    g.stands.push(Stand { e: q.e, id, firm: q.firm, rev: q.rev, pos: pose.pos, rot: pose.rot, scale: w.scale(q.e), shadow })
 }
 
 /// Lets hands take the loose ones, near or by their ray, and throw them. A hand in `busy` takes nothing.
@@ -212,6 +235,20 @@ priv fn turned(from: math.Quat, to: math.Quat) -> math.Vec3 {
     math.Vec3.new(q.x, q.y, q.z).scale(if q.w < 0.0 { -2.0 } else { 2.0 })
 }
 
+/// Whether one of them moves, or is held.
+priv fn Guests.moving(g: Guests, p: bxr.phys.Physics) -> bool {
+    for s in g.stands { if s.firm == .Loose && !p.asleep(s.id) { return true } }
+    false
+}
+
+/// Has where they are now kept, if they have moved. That happens by itself once all of them lie still, so an
+/// experience only needs it before somebody leaves. See `World.must_save`.
+pub fn Guests.lie(mut g: Guests, mut w: bxr.World) {
+    if !g.stirred { return }
+    g.stirred = false
+    w.guests_lie()
+}
+
 /// Puts what is drawn where the bodies are. Call after `step`.
 pub fn Guests.show(mut g: Guests, mut w: bxr.World, p: bxr.phys.Physics) {
     if g.stands.is_empty() { return }
@@ -225,7 +262,9 @@ pub fn Guests.show(mut g: Guests, mut w: bxr.World, p: bxr.phys.Physics) {
         w.set_rot(s.e, at.rot)
         s.pos = w.pos(s.e)
         s.rot = w.rot(s.e)
+        g.stirred = true
     }
+    if g.stirred && !g.moving(p) { g.lie(mut w) }
     if !g.knocks { return }
     let loud: u64 = 0
     for t in p.contacts_begun() {
@@ -233,4 +272,16 @@ pub fn Guests.show(mut g: Guests, mut w: bxr.World, p: bxr.phys.Physics) {
         loud += 1
         w.sound(bxr.abi.SND_DROP, g.base.point(t.point), std.f32.clamp(t.speed * 0.14, 0.05, 0.7), 0.9)
     }
+}
+
+/// How high the floor is under a point: what stands still there, or nothing at 0. Nobody stands on something
+/// that rolls away.
+pub fn floor_under(p: bxr.phys.Physics, from: math.Vec3) -> f32 {
+    let at = from
+    for _ in 0..6u64 {
+        let .Some(hit) = p.raycast(at, math.Vec3.NEG_Y, 3000.0) else { return 0.0 }
+        if p.mass(hit.body) <= 0.0 && hit.normal.y > 0.5 { return hit.point.y }
+        at = hit.point.add(math.Vec3.NEG_Y.scale(0.02))
+    }
+    0.0
 }
