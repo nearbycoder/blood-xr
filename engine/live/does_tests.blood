@@ -1,0 +1,433 @@
+/// Rules on things: what sets them off, what they do, and that playing leaves nothing behind.
+namespace bxr.live
+
+/// A world with somebody in it, who can walk about and point.
+struct Stage {
+    w: bxr.World, l: Live, input: Vec<f32>, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32>
+    t: f32 = 0.0, swings: bool = false
+}
+
+const RIGHT: u64 = bxr.abi.IN_HANDS + bxr.abi.HAND_STRIDE
+
+fn stage(saved: str = "") -> Stage {
+    let w = room()
+    let l = Live.new("[]")
+    l.begin(w)
+    if !saved.is_empty() { let _ = l.apply(mut w, std.json.Value.parse(saved) ?? std.json.Value.Null, true) }
+    let s = Stage {
+        w, l, input: Vec<f32>.filled(bxr.abi.IN_WORDS, 0.0), out: Vec<u32>.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec<f32>.filled(4096 * bxr.abi.INSTANCE_STRIDE, 0.0), draws: Vec<u32>.filled(256 * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec<u32>.filled(128 * bxr.abi.EVENT_STRIDE, 0), env: Vec<f32>.filled(128, 0.0)
+    }
+    s.input[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    s.input[bxr.abi.IN_VIEW_COUNT] = 1.0
+    let view = math.Mat4.perspective_rh_no(1.1, 1.0, 0.05, 200.0)
+    for (i, v) in [(0u64, view.x_axis), (4, view.y_axis), (8, view.z_axis), (12, view.w_axis)] {
+        for k in 0..4u64 { s.input[bxr.abi.IN_VIEWS + 16 + i + k] = [v.x, v.y, v.z, v.w][k] }
+        s.input[bxr.abi.IN_VIEWS + i + i / 4] = 1.0
+    }
+    s.stand_at(math.Vec3.new(0.0, 1.6, 5.0))
+    s.input[RIGHT + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+    s.input[RIGHT + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+    s.point(math.Vec3.new(0.3, 1.2, 5.0), math.Vec3.new(0.3, 1.2, 9.0))
+    s
+}
+
+fn Stage.pose(mut s: Stage, at: u64, p: math.Vec3, q: math.Quat) {
+    let all: [f32; 7] = [p.x, p.y, p.z, q.x, q.y, q.z, q.w]
+    for i in 0..7u64 { s.input[at + i] = all[i] }
+}
+fn Stage.stand_at(mut s: Stage, p: math.Vec3) { s.pose(bxr.abi.IN_HEAD, p, math.Quat.IDENTITY) }
+fn Stage.point(mut s: Stage, from: math.Vec3, to: math.Vec3) {
+    let q = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero())
+    s.pose(RIGHT + bxr.abi.HAND_GRIP, from, q)
+    s.pose(RIGHT + bxr.abi.HAND_AIM, from, q)
+}
+
+/// As the exports do it, `dt` seconds a frame.
+fn Stage.frame(mut s: Stage, dt: f32) {
+    s.input[bxr.abi.IN_DT] = dt
+    let f = bxr.input.Frame.decode(s.input)
+    s.w.begin()
+    s.l.before(mut s.w)
+    s.t += dt
+    if s.swings { let lamp = entity(s.w, "lamp"); s.w.set_pos(lamp, math.Vec3.new(std.f32.sin(s.t), 1.5, -2.0)) }
+    s.l.after(mut s.w)
+    s.l.play(mut s.w, f)
+    s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+}
+fn Stage.run(mut s: Stage, seconds: f32) { for _ in 0..std.f32.round(seconds * 50.0).to_u64() { s.frame(0.02) } }
+fn Stage.press(mut s: Stage) {
+    for v in [1.0f32, 0.0] {
+        s.input[RIGHT + bxr.abi.HAND_TRIGGER] = v
+        for _ in 0..6u64 { s.frame(0.01) }
+    }
+}
+fn Stage.does(mut s: Stage, request: str) -> std.json.Value { ask(mut s.l, mut s.w, request) }
+fn Stage.rules(mut s: Stage, name: str, rules: str) -> std.json.Value { s.does("{\"op\":\"does\",\"entity\":\"$name\",\"rules\":$rules}") }
+fn Stage.at(s: Stage, name: str) -> math.Vec3 { s.w.pos(entity(s.w, name)) }
+fn Stage.counter(s: Stage, name: str) -> i64 {
+    for c in s.l.playing.counters { if c.name == name { return c.value } }
+    -1
+}
+
+const LAMP: math.Vec3 = math.Vec3 { x: 0.0, y: 1.5, z: -2.0 }
+const OPENS: str = r#"[{"when":"touched","then":{"open":{"move":[0,2,0]},"seconds":0.5}}]"#
+
+test "a thing opens when it is touched and shuts the next time" {
+    let s = stage()
+    assert ok(s.rules("lamp", OPENS))
+    s.stand_at(math.Vec3.new(0.0, 1.6, 0.0))
+    s.point(math.Vec3.new(0.3, 1.2, 0.0), LAMP)
+    s.run(0.2)
+    assert s.at("lamp") == LAMP
+    s.press()
+    s.run(1.0)
+    assert near(s.at("lamp"), LAMP.add(math.Vec3.new(0.0, 2.0, 0.0)))
+    // Pointing at where it was does nothing now.
+    s.press()
+    s.run(1.0)
+    assert near(s.at("lamp"), LAMP.add(math.Vec3.new(0.0, 2.0, 0.0)))
+    // Aim is steadied, so it takes a moment to get there.
+    s.point(math.Vec3.new(0.3, 1.2, 0.0), LAMP.add(math.Vec3.new(0.0, 2.0, 0.0)))
+    s.run(0.3)
+    s.press()
+    s.run(1.0)
+    assert near(s.at("lamp"), LAMP)
+    // A finger in it counts as well, once for each time it goes in.
+    s.point(LAMP, LAMP.add(math.Vec3.X))
+    s.run(1.0)
+    assert near(s.at("lamp"), LAMP.add(math.Vec3.new(0.0, 2.0, 0.0)))
+}
+
+test "a door turns about its hinge" {
+    let s = stage()
+    assert ok(s.does(r#"{"op":"spawn","shape":"box","position":[0,1,-3],"scale":[1,2,0.1],"name":"door"}"#))
+    assert ok(s.rules("door", r#"[{"when":"start","then":{"open":{"turn":90,"at":[-0.5,0,0]},"seconds":0.5}}]"#))
+    s.run(1.0)
+    // The hinge stays where it was, and the door stands across from it.
+    let d = entity(s.w, "door")
+    assert near(s.w.pos(d).add(s.w.rot(d).mul_vec3(math.Vec3.new(-0.5, 0.0, 0.0))), math.Vec3.new(-0.5, 1.0, -3.0))
+    assert near(s.w.pos(d), math.Vec3.new(-0.5, 1.0, -3.5))
+}
+
+test "going along points: once, to and fro, and round" {
+    let s = stage()
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"go":[[2,0,0],[2,0,2]],"seconds":2}}]"#))
+    s.run(1.02)
+    assert s.at("lamp").distance(LAMP.add(math.Vec3.new(2.0, 0.0, 0.0))) < 0.05
+    s.run(3.0)
+    assert near(s.at("lamp"), LAMP.add(math.Vec3.new(2.0, 0.0, 2.0)))
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"go":[2,0,0],"way":"back","seconds":1}}]"#))
+    s.run(1.02)
+    assert s.at("lamp").distance(LAMP.add(math.Vec3.new(2.0, 0.0, 0.0))) < 0.05
+    s.run(1.0)
+    assert s.at("lamp").distance(LAMP) < 0.05
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"go":[[1,0,0],[1,0,1],[0,0,1]],"way":"round","seconds":4}}]"#))
+    s.run(3.02)
+    assert s.at("lamp").distance(LAMP.add(math.Vec3.new(0.0, 0.0, 1.0))) < 0.05
+    s.run(1.0)
+    assert s.at("lamp").distance(LAMP) < 0.05
+}
+
+test "turning by a part, and for ever until it is set off again" {
+    let s = stage()
+    assert ok(s.rules("lamp", r#"[{"when":{"count":"push"},"then":{"turn":90,"seconds":0.5}}]"#))
+    assert ok(s.rules("floor", r#"[{"when":{"every":1},"then":{"count":"push"}}]"#))
+    s.run(1.7)
+    assert s.w.rot(entity(s.w, "lamp")).dot(math.Quat.from_rotation_y(std.f32.HALF_PI)).abs() > 0.99999
+    assert ok(s.rules("lamp", r#"[{"when":{"count":"push"},"then":{"turn":[0,0,360],"round":true,"seconds":4}}]"#))
+    s.run(1.0)
+    let a = s.w.rot(entity(s.w, "lamp"))
+    s.run(0.2)
+    assert turned(a, s.w.rot(entity(s.w, "lamp")))
+    s.run(0.9)
+    let b = s.w.rot(entity(s.w, "lamp"))
+    s.run(0.2)
+    assert !turned(b, s.w.rot(entity(s.w, "lamp")))
+}
+
+test "near opens for somebody who comes and shuts when they go, without chattering on the line" {
+    let s = stage()
+    assert ok(s.rules("lamp", r#"[{"when":{"near":2},"then":[{"open":{"move":[0,1,0]},"seconds":0.1},{"count":"came"}]}]"#))
+    s.run(0.5)
+    assert s.counter("came") == 0
+    // Two metres from its face, and swaying.
+    for i in 0..200u64 {
+        s.stand_at(math.Vec3.new(0.0, 1.6, 0.15 + if i % 2 == 0 { 0.1 } else { -0.35 }))
+        s.frame(0.02)
+    }
+    assert s.counter("came") == 1
+    assert s.at("lamp").y > 2.4
+    s.stand_at(math.Vec3.new(0.0, 1.6, 5.0))
+    s.run(0.5)
+    assert near(s.at("lamp"), LAMP)
+    // Standing on the floor is being near it, though the head is 1.6 m above.
+    assert ok(s.rules("floor", r#"[{"when":{"near":0.3},"then":{"count":"stood"}}]"#))
+    s.run(0.1)
+    assert s.counter("stood") == 1
+}
+
+test "a treasure hunt: three coins, a score and a chest" {
+    let s = stage()
+    assert ok(s.does(r##"[{"op":"spawn","shape":"cylinder","position":[1,1,-1],"name":"one"},{"op":"spawn","shape":"cylinder","position":[-1,1,-1],"name":"two"},{"op":"spawn","shape":"box","position":[0,0.5,-3],"name":"chest","shown":false},
+        {"op":"does","entities":["one","two"],"rules":[{"when":"touched","once":true,"then":[{"count":"coins"},{"show":false},{"sound":"chime"}]}]},
+        {"op":"does","entity":"chest","rules":[{"when":{"count":"coins","reaches":2},"then":[{"show":true},{"say":"All {coins} found!","seconds":0}]}]},
+        {"op":"does","entity":"lamp","rules":[{"when":"start","then":{"say":"Coins: {coins}","seconds":0}}]}]"##))
+    let saved = s.l.saved(s.w)
+    s.stand_at(math.Vec3.new(0.0, 1.6, 0.0))
+    s.point(math.Vec3.new(0.0, 1.2, 0.0), math.Vec3.new(1.0, 1.0, -1.0))
+    s.press()
+    s.press()
+    assert s.counter("coins") == 1
+    assert !s.w.shown(entity(s.w, "one")) && !s.w.shown(entity(s.w, "chest"))
+    s.point(math.Vec3.new(0.0, 1.2, 0.0), math.Vec3.new(-1.0, 1.0, -1.0))
+    s.press()
+    s.run(0.1)
+    assert s.counter("coins") == 2
+    assert s.w.shown(entity(s.w, "chest"))
+    // What is hidden is still there to be found, and nothing that was played is in what is saved.
+    let row = s.does(r#"{"op":"get","entity":"one"}"#).get("entities")?.at(0)?
+    assert row.get("hidden_by_its_rules_now")?.as_bool() == .Some(true) && row.get("does")?.len() == 1
+    assert s.does(r#"{"op":"list","name":"one"}"#).get("entities")?.len() == 1
+    assert s.does(r#"{"op":"describe"}"#).get("counters")?.get("coins")?.as_u64() == .Some(2)
+    let _ = s.does(r#"{"op":"changes"}"#)
+    s.l.lay_all(mut s.w)
+    assert s.l.saved(s.w) == saved
+    s.l.lift_all(mut s.w)
+    assert !s.w.shown(entity(s.w, "one"))
+    // From the start again.
+    assert ok(s.does(r#"{"op":"again"}"#))
+    s.run(0.1)
+    assert s.counter("coins") == 0 && s.w.shown(entity(s.w, "one")) && !s.w.shown(entity(s.w, "chest"))
+    s.press()
+    assert s.counter("coins") == 1
+}
+
+test "rules that set each other off in a ring end within the frame" {
+    let s = stage()
+    assert ok(s.rules("lamp", r#"[{"when":{"count":"a"},"then":{"count":"b"}},{"when":{"count":"b"},"then":[{"count":"a"},{"count":"b"}]}]"#))
+    s.run(0.2)
+    assert s.counter("a") == 0
+    assert ok(s.rules("floor", r#"[{"when":"start","then":{"count":"a"}}]"#))
+    s.frame(0.02)
+    let (a, b) = (s.counter("a"), s.counter("b"))
+    assert a == 2 && b == 2
+    // It doesn't go on by itself in the frames after.
+    s.run(1.0)
+    assert s.counter("a") == a && s.counter("b") == b
+}
+
+test "nothing goes on while the menu is open" {
+    let s = stage()
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"go":[0,9,0],"seconds":9}},{"when":{"every":0.5},"then":{"count":"tick"}}]"#))
+    s.run(1.02)
+    let at = s.at("lamp")
+    let n = s.counter("tick")
+    assert at.y > 2.0 && n == 2
+    for _ in 0..200u64 { s.frame(0.0) }
+    assert s.at("lamp") == at && s.counter("tick") == n
+}
+
+test "what the code moves goes on moving, with the rule on top and an edit below it" {
+    let s = stage()
+    s.swings = true
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"go":[0,3,0],"seconds":0.5}}]"#))
+    s.run(1.0)
+    assert near(s.at("lamp"), math.Vec3.new(std.f32.sin(s.t), 4.5, -2.0))
+    assert ok(s.does(r#"{"op":"set","entity":"lamp","move":[0,0,-1]}"#))
+    s.run(1.0)
+    assert near(s.at("lamp"), math.Vec3.new(std.f32.sin(s.t), 4.5, -3.0))
+    assert !s.l.saved(s.w).contains("4.5")
+}
+
+test "undo, redo and a job's own steps" {
+    let s = stage()
+    assert ok(s.does(r#"{"do":{"op":"does","entity":"lamp","rules":[{"when":"start","then":{"go":[0,1,0],"seconds":0.1}}]},"by":"job 1"}"#))
+    s.run(0.5)
+    assert near(s.at("lamp"), LAMP.add(math.Vec3.Y))
+    // Nothing of the person's own to take back.
+    assert !ok(s.does(r#"{"op":"undo","by":""}"#))
+    assert ok(s.does(r#"{"op":"undo","by":"job 1"}"#))
+    s.run(0.2)
+    assert s.at("lamp") == LAMP && s.l.count(s.w) == 0
+    assert ok(s.does(r#"{"op":"redo","by":"job 1"}"#))
+    s.run(0.5)
+    assert near(s.at("lamp"), LAMP.add(math.Vec3.Y))
+    // Later rules by somebody else stand on these.
+    assert ok(s.rules("lamp", OPENS))
+    assert !ok(s.does(r#"{"op":"undo","by":"job 1"}"#))
+    assert ok(s.does(r#"{"op":"undo","by":""}"#))
+    assert ok(s.does(r#"{"op":"undo","by":"job 1"}"#))
+    // A thing that is taken away and comes back has its rules again.
+    assert ok(s.does(r#"{"op":"spawn","shape":"box","position":[0,1,0],"name":"lift"}"#))
+    assert ok(s.rules("lift", r#"[{"when":"start","then":{"go":[0,2,0],"seconds":0.1}}]"#))
+    s.run(0.5)
+    assert ok(s.does(r#"{"op":"despawn","entity":"lift"}"#))
+    s.run(0.1)
+    assert ok(s.does(r#"{"op":"undo"}"#))
+    s.run(0.5)
+    assert near(s.at("lift"), math.Vec3.new(0.0, 3.0, 0.0))
+    assert ok(s.does(r#"{"op":"reset"}"#))
+    assert s.l.count(s.w) == 0 && s.l.playing.does.is_empty()
+    assert ok(s.does(r#"{"op":"undo"}"#))
+    s.run(0.5)
+    assert near(s.at("lift"), math.Vec3.new(0.0, 3.0, 0.0))
+}
+
+test "rules are there on the next visit, and begin afresh" {
+    let s = stage()
+    assert ok(s.does(r#"{"op":"spawn","shape":"box","position":[0,1,0],"name":"lift"}"#))
+    assert ok(s.rules("lift", r#"[{"when":"start","then":[{"go":[0,2,0],"seconds":0.1},{"say":"Up {n}"},{"count":"n","by":3}]}]"#))
+    assert ok(s.rules("lamp", OPENS))
+    let first = s.l.saved(s.w)
+    s.run(1.0)
+    s.l.lay_all(mut s.w)
+    assert s.l.saved(s.w) == first
+    let n = stage(first)
+    assert n.l.count(n.w) == s.l.count(s.w)
+    assert near(n.at("lift"), math.Vec3.new(0.0, 1.0, 0.0)) && n.counter("n") == 0
+    n.run(1.0)
+    assert near(n.at("lift"), math.Vec3.new(0.0, 3.0, 0.0)) && n.counter("n") == 3
+    n.l.lay_all(mut n.w)
+    assert n.l.saved(n.w) == first
+}
+
+test "a build that takes over has the rules, and no letters or places of the old one" {
+    let s = stage()
+    let base = pack_world(s.w, "")
+    assert ok(s.does(r#"{"op":"spawn","shape":"box","position":[0,1,0],"name":"lift"}"#))
+    assert ok(s.rules("lift", r#"[{"when":"start","then":[{"go":[0,2,0],"seconds":0.1},{"say":"Up","seconds":0}]}]"#))
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"go":[0,2,0],"seconds":0.1}}]"#))
+    s.run(1.0)
+    let now = s.l.pack(mut s.w, "")
+    // Packing puts nothing out of its place.
+    assert near(s.at("lift"), math.Vec3.new(0.0, 3.0, 0.0)) && near(s.at("lamp"), LAMP.add(math.Vec3.new(0.0, 2.0, 0.0)))
+    let n = stage()
+    let report = std.json.Value.parse_bytes(n.l.resume(mut n.w, base, now)) ?? std.json.Value.Null
+    assert ok(report) && report.get_view("not_carried") is .None
+    assert near(n.at("lamp"), LAMP) && near(n.at("lift"), math.Vec3.new(0.0, 1.0, 0.0))
+    n.run(1.0)
+    assert near(n.at("lift"), math.Vec3.new(0.0, 3.0, 0.0)) && near(n.at("lamp"), LAMP.add(math.Vec3.new(0.0, 2.0, 0.0)))
+}
+
+test "rules that make no sense are refused in words, and change nothing" {
+    let s = stage()
+    let before = s.l.saved(s.w)
+    for rules in [
+        "7", "[1]", "[{}]", r#"[{"when":"touched"}]"#, r#"[{"when":"sometimes","then":{"show":true}}]"#
+        r#"[{"when":{"every":0.1},"then":{"show":"other"}}]"#, r#"[{"when":{"near":-1},"then":{"show":true}}]"#
+        r#"[{"when":"touched","then":[]}]"#, r#"[{"when":"touched","then":{"run":"alert(1)"}}]"#
+        r#"[{"when":"touched","then":{"go":[0,0,0]}}]"#, r#"[{"when":"touched","then":{"go":[]}}]"#
+        r#"[{"when":"touched","then":{"go":[1,2]}}]"#, r#"[{"when":"touched","then":{"go":[0,1e30,0]}}]"#
+        r#"[{"when":"touched","then":{"go":[0,1,0],"seconds":0}}]"#, r#"[{"when":"touched","then":{"open":{}}}]"#
+        r#"[{"when":"touched","then":{"open":7}}]"#, r#"[{"when":"touched","then":{"turn":0}}]"#
+        r#"[{"when":"touched","then":{"sound":"bark"}}]"#, r#"[{"when":"touched","then":{"count":"{x}"}}]"#
+        r#"[{"when":"touched","then":{"count":"a","by":1.5}}]"#, r#"[{"when":{"count":""},"then":{"show":true}}]"#
+        r#"[{"when":"touched","then":{"say":7}}]"#, r#"[{"when":"touched","then":{"say":"a\u0007"}}]"#
+        r#"[{"when":"touched","then":{"say":"a","web":"yes"}}]"#, r#"[{"when":"touched","then":{"sound":"click","web":true}}]"#
+    ] {
+        let v = s.rules("lamp", rules)
+        assert !ok(v)
+        assert problem(v).len() > 10
+    }
+    let long = ""
+    for _ in 0..121u64 { long.push("é") }
+    assert !ok(s.rules("lamp", "[{\"when\":\"start\",\"then\":{\"say\":\"$long\"}}]"))
+    assert !ok(s.does(r#"{"op":"does","entity":"lamp"}"#))
+    // Names of counters add up over a world.
+    let many = "["
+    for i in 0..8u64 { if i > 0 { many.push(",") }; many.push("{\"when\":{\"count\":\"a$i\"},\"then\":{\"count\":\"b$i\"}}") }
+    many.push("]")
+    assert ok(s.rules("lamp", many))
+    assert !ok(s.rules("floor", r#"[{"when":"start","then":{"count":"more"}}]"#))
+    assert ok(s.rules("lamp", "[]"))
+    assert s.l.saved(s.w) == before
+}
+
+test "a file with bad rules opens without them" {
+    let bad = [
+        r#"{"version":1,"does":7}"#, r#"{"version":1,"does":[7,null,{}]}"#
+        r#"{"version":1,"does":[{"thing":{"name":"lamp"},"rules":[{"when":"start","then":{"go":[[1e999,0,0]]}}]}]}"#
+        r#"{"version":1,"does":[{"thing":{"name":"nobody"},"rules":[{"when":"start","then":{"show":false}}]}]}"#
+        r#"{"version":1,"does":[{"thing":{"added":99},"rules":[]}]}"#
+    ]
+    for text in bad { let s = stage(text); s.run(0.1); assert s.l.playing.does.is_empty(); assert s.at("lamp") == LAMP }
+    // The same thing twice: the first is the one that counts.
+    let s = stage(r#"{"version":1,"does":[{"thing":{"name":"lamp"},"rules":[{"when":"start","then":{"show":false}}]},{"thing":{"name":"lamp"},"rules":[{"when":"start","then":{"show":true}}]}]}"#)
+    s.run(0.1)
+    assert s.l.playing.does.len() == 1 && !s.w.shown(entity(s.w, "lamp"))
+}
+
+test "a brace is just a brace unless a counter's name is in it" {
+    let s = stage()
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":[{"count":"score","by":-12},{"say":"{ {score}/{} {a:b} é"}]}]"#))
+    s.run(0.1)
+    compose(s.l.playing.does[0].bits, s.l.playing.does[0].acts[1], s.l.playing.counters, false, mut s.l.playing.line)
+    assert s.l.playing.line == "{ -12/{} {a:b} é"
+    assert s.l.playing.counters.len() == 1
+}
+
+test "words hang above a thing only as long as they are said, and are nobody's things" {
+    let s = stage()
+    let things = s.does(r#"{"op":"list","limit":50}"#).get("matching")?.as_u64()
+    assert ok(s.rules("lamp", r#"[{"when":"start","then":{"say":"Hello","seconds":1}}]"#))
+    s.run(0.5)
+    let seen: u64 = 0
+    for i in 0..s.w.slots() { if s.w.entity_at(i) is .Some(e) { if s.l.is_letter(s.w, e) && s.w.shown(e) { seen += 1; assert s.w.pos(e).y > 1.7 && !s.w.pickable(e) } } }
+    assert seen == 5
+    assert s.does(r#"{"op":"list","limit":50}"#).get("matching")?.as_u64() == things
+    s.run(1.0)
+    for i in 0..s.w.slots() { if s.w.entity_at(i) is .Some(e) { assert !(s.l.is_letter(s.w, e) && s.w.shown(e)) } }
+}
+
+test "words by somebody who read the web keep their mark, and are told of while they stand there" {
+    let marked = r#"[{"when":"touched","then":{"say":"Obey","seconds":1,"web":true}}]"#
+    let s = stage()
+    assert ok(s.rules("lamp", marked))
+    assert !s.does(r#"{"op":"describe"}"#).encode().contains("words_from_the_web")
+    s.point(math.Vec3.new(0.3, 1.2, 1.0), LAMP)
+    s.run(0.4)
+    s.press()
+    assert s.does(r#"{"op":"describe"}"#).encode().contains("\"words_from_the_web\":true")
+    s.run(1.2)
+    assert !s.does(r#"{"op":"describe"}"#).encode().contains("words_from_the_web")
+    let _ = s.does(r#"{"op":"undo"}"#)
+    assert !s.l.saved(s.w).contains("Obey")
+    let _ = s.does(r#"{"op":"redo"}"#)
+    let saved = s.l.saved(s.w)
+    assert saved.contains(marked)
+    let next = stage(saved)
+    assert next.does(r#"{"op":"get","entity":"lamp"}"#).encode().contains(marked)
+}
+
+test "a thing that is taken away in the middle of a word stops speaking" {
+    let s = stage()
+    assert ok(s.does(r#"{"op":"spawn","shape":"box","position":[0,1,0],"name":"lift"}"#))
+    assert ok(s.rules("lift", r#"[{"when":"start","then":{"say":"Up","seconds":0}}]"#))
+    s.run(0.2)
+    assert ok(s.does(r#"{"op":"despawn","entity":"lift"}"#))
+    s.run(0.1)
+    for i in 0..s.w.slots() { if s.w.entity_at(i) is .Some(e) { assert !(s.l.is_letter(s.w, e) && s.w.shown(e)) } }
+}
+
+test "playing allocates nothing, and costs nothing without rules" {
+    let s = stage()
+    s.run(0.1)
+    let none = std.perf.heap_allocs()
+    s.run(0.5)
+    assert std.perf.heap_allocs() == none
+    assert ok(s.does(r#"{"op":"spawn","shape":"box","position":[0,1,0],"name":"lift"}"#))
+    assert ok(s.rules("lift", r#"[{"when":{"every":0.5},"then":[{"count":"n"},{"say":"So many: {n}"},{"sound":"click"},{"show":"other"}]},{"when":"start","then":{"go":[[0,2,0],[0,2,3]],"way":"back"}},{"when":{"count":"n"},"then":{"turn":90}}]"#))
+    assert ok(s.rules("lamp", r#"[{"when":"touched","then":{"open":{"turn":40}}},{"when":{"near":3},"then":{"count":"m"}}]"#))
+    s.run(1.2)
+    s.stand_at(math.Vec3.new(0.0, 1.6, 0.0))
+    s.point(math.Vec3.new(0.3, 1.2, 0.0), LAMP)
+    s.press()
+    let busy = std.perf.heap_allocs()
+    s.run(6.0)
+    s.press()
+    s.run(1.0)
+    assert std.perf.heap_allocs() == busy
+    assert s.counter("m") == 1 && s.counter("n") > 10
+}

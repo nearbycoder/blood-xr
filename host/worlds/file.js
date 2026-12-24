@@ -19,8 +19,8 @@ function shallow(value, left = DEEPEST) {
  * `world` as the text of a file. Not when it was made or its id, which are of no use elsewhere, nor its versions.
  * Nor code of its own: that would be somebody's program. What was built in it goes along, in the world it began from.
  */
-export function pack({ v, name, about, start, from, stand, changes, code, saves, picture }) {
-  return JSON.stringify({ kind: KIND, v, name, about, start: from ?? start, stand, changes, code: from ? '' : code, saves, picture });
+export function pack({ v, name, about, start, from, stand, changes, code, saves, picture, web }) {
+  return JSON.stringify({ kind: KIND, v, name, about, start: from ?? start, stand, changes, code: from ? '' : code, saves, picture, web });
 }
 
 /** The world in the text of a file, as a new one. Throws a `WorldFault`. */

@@ -68,3 +68,58 @@ test "in somebody's own room the ground is gone, and hiding it lasts" {
     p.wait(0.1)
     assert p.world.shown(p.game.ground)
 }
+
+fn asked(mut l: bxr.live.Live, mut w: bxr.World, request: str) -> str { std.text.from_utf8_lossy(l.handle(mut w, std.bytes.of_str(request))) }
+
+/// As `Player.wait`, with the edits that `bxr_frame` runs around the game.
+fn Player.wait_with(mut p: Player, mut l: bxr.live.Live, seconds: f32) {
+    for _ in 0..(seconds / STEP).to_u64() {
+        p.input[bxr.abi.IN_TIME] += STEP
+        let f = bxr.input.Frame.decode(p.input)
+        p.world.rig.apply(mut f)
+        p.world.begin()
+        l.before(mut p.world)
+        update(mut p.game, mut p.world, f)
+        l.after(mut p.world)
+        l.play(mut p.world, f)
+        p.world.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+    }
+}
+
+test "a door that a rule opens pushes what lies in its way, and rests where it was" {
+    let p = Player.new()
+    let l = bxr.live.Live.new("[]")
+    l.begin(p.world)
+    let made = asked(mut l, mut p.world, r#"[{"op":"spawn","shape":"box","name":"door","position":[-1,0.55,-3],"size":[0.1,1,1],"solid":"fixed"},
+        {"op":"spawn","shape":"box","name":"crate","position":[0,0.16,-3],"size":0.3,"solid":"loose"},
+        {"op":"does","entity":"door","rules":[{"when":{"every":2},"then":{"open":{"move":[1.5,0,0]},"seconds":1},"once":true}]}]"#)
+    assert made.contains("\"ok\":true")
+    let .Some(door) = p.world.find("door") else { assert false; return }
+    let .Some(crate) = p.world.find("crate") else { assert false; return }
+    p.wait_with(mut l, 1.5)
+    assert !p.world.led(door) && p.world.pos(crate).x.abs() < 0.01
+    p.wait_with(mut l, 1.2)
+    assert p.world.led(door) && p.world.pos(crate).x > 0.05
+    // Nothing goes on while the menu is open, so nothing is led either.
+    p.input[bxr.abi.IN_DT] = 0.0
+    p.wait_with(mut l, 0.1)
+    assert !p.world.led(door)
+    p.input[bxr.abi.IN_DT] = STEP
+    p.wait_with(mut l, 1.0)
+    assert (p.world.pos(door).x - 0.5).abs() < 0.001 && !p.world.led(door)
+    let pushed = p.world.pos(crate).x
+    assert pushed > 0.65
+    // It lies there. The door is still said to be where it rests, and that is what is kept.
+    p.wait_with(mut l, 6.0)
+    assert (p.world.pos(crate).x - pushed).abs() < 0.3 && p.game.phys.awake_count() == 0
+    assert asked(mut l, mut p.world, r#"{"op":"get","entities":["door"]}"#).contains("\"position\":[-1.0,0.55,-3.0]")
+    assert (p.world.pos(door).x - 0.5).abs() < 0.001
+    let kept = asked(mut l, mut p.world, r#"{"op":"changes"}"#)
+    assert kept.contains("[-1.0,0.55,-3.0]") && !kept.contains("0.5,0.55")
+    // Taken back in the middle of opening, it is nobody's to lead any more.
+    let _ = asked(mut l, mut p.world, r#"{"op":"again"}"#)
+    p.wait_with(mut l, 2.5)
+    assert p.world.led(door)
+    let _ = asked(mut l, mut p.world, r#"{"op":"undo"}"#)
+    assert !p.world.led(door)
+}

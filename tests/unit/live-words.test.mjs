@@ -20,6 +20,8 @@ test('an edit is told in a few words', () => {
   assert.equal(summary({ op: 'paint' }, { ok: true, surface: '9:9', entities: [{ id: '9:9', color: '#2263eb' }] }), 'painted a surface blue');
   assert.equal(summary([{ op: 'spawn' }, { op: 'despawn' }, { op: 'env', exposure: 2 }], { ok: true, results: [{ entities: [lamp] }, { removed: ['4:4'] }, {}] }), 'added lamp; took away something and 1 more');
   assert.equal(summary({ op: 'env' }, { ok: true }), '');
+  assert.equal(summary({ op: 'does', rules: [{}] }, { ok: true, entities: [lamp] }), 'lamp: what happens with it');
+  assert.equal(summary({ op: 'does', rules: [] }, { ok: true, entities: [lamp] }), 'lamp: no rules any more');
 });
 
 test('a tool gets a button only if its arguments can be guessed', () => {

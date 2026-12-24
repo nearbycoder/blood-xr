@@ -140,7 +140,8 @@ pub fn Live.count(l: Live, w: bxr.World) -> u64 {
     //+agent
     if !l.workshop_text.is_empty() { n += 1 }
     //-agent
-    n + l.asleep_paint.len()
+    for d in l.playing.does { if w.alive(d.e) { n += 1 } }
+    n + l.asleep_paint.len() + l.asleep_rules.len()
 }
 
 /// Whether the next visit can tell which thing this is.
@@ -248,6 +249,25 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
         o.end_object()
     }
     for s in l.asleep_paint { put_raw(mut o, s) }
+    o.end_array()
+
+    o.key("does")
+    o.begin_array()
+    for d in l.playing.does {
+        let there = w.alive(d.e)
+        //+agent
+        // Undo may bring a thing back that has gone, and then it does what it did.
+        if running && !there { there = l.recalls(d.e) }
+        //-agent
+        if !there { continue }
+        o.begin_object()
+        o.key("thing")
+        let _ = l.put_ref(mut o, w, d.e)
+        o.key("rules")
+        put_raw(mut o, d.source)
+        o.end_object()
+    }
+    for s in l.asleep_rules { put_raw(mut o, s) }
     o.end_array()
 
     o.key("materials")
@@ -567,6 +587,13 @@ fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
         t.skipped += 1
         if l.asleep_paint.len() < MAX_SAVED { l.asleep_paint.push(a.encode()) }
     }
+    for i in 0..items(v, "does") {
+        let .Some(a) = item(v, "does", i) else { continue }
+        let fits = try { l.apply_rules(mut w, a, added)? } catch { Fault { .. } => false }
+        if fits { t.done += 1; continue }
+        t.skipped += 1
+        if l.asleep_rules.len() < MAX_SAVED { l.asleep_rules.push(a.encode()) }
+    }
     if v.get_view("env") is .Some(e) { l.apply_env(mut w, e, same_code, mut t) }
     //+agent
     if l.bridge is .Some(_) { if v.get_view("past") is .Some(p) { l.recall(mut w, p, added, t) } }
@@ -694,6 +721,16 @@ fn Live.apply_thing(
         if (far & SCALE) != 0 { l.kept[i].by.grow = by.grow }
         l.kept[i].freed = freed & l.kept[i].mask
     }
+    true
+}
+
+/// Rules are read as strictly as when somebody asks for them.
+fn Live.apply_rules(mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added]) -> bool fails { Fault } {
+    let e = l.thing(w, v.get_view("thing") ?? fail Fault { text: "no thing" }, added) ?? return false
+    if l.rules_at(e) != NOWHERE { return false }
+    let rules = v.get_view("rules") ?? fail Fault { text: "no rules" }
+    // What has gone counts for no limit, so it can't take the place of what is there.
+    if l.bridge is .Some(_) { l.give_text(mut w, e, rules.encode()) } else { let _ = l.give(mut w, e, rules)? }
     true
 }
 

@@ -19,11 +19,11 @@ export class Library {
 
   #file(name) { return join(this.#folder, `${name.toLowerCase().replaceAll(' ', '-')}.json`); }
 
-  /** `{ name, about }` of each. */
+  /** `{ name, about }` of each, and `web` if an agent that had read the web wrote what it is about. */
   list() {
     if (!existsSync(this.#folder)) return [];
     return readdirSync(this.#folder).filter((f) => f.endsWith('.json')).sort().flatMap((f) => {
-      try { const { name, about } = JSON.parse(readFileSync(join(this.#folder, f), 'utf8')); return NAME.test(name) ? [{ name, about: String(about ?? '').slice(0, 200) }] : []; } catch { return []; }
+      try { const { name, about, web } = JSON.parse(readFileSync(join(this.#folder, f), 'utf8')); return NAME.test(name) ? [{ name, about: String(about ?? '').slice(0, 200), ...(web && { web }) }] : []; } catch { return []; }
     });
   }
 
@@ -33,10 +33,10 @@ export class Library {
     try { return JSON.parse(readFileSync(this.#file(name), 'utf8')).model ?? null; } catch { return null; }
   }
 
-  keep(name, about, model) {
+  keep(name, about, model, web = false) {
     if (!NAME.test(name)) throw new KeepFault('A name in the library is up to 40 letters, digits, spaces and hyphens.');
     if ([...readyParts(), ...wholeThings()].includes(name.toLowerCase())) throw new KeepFault(`"${name}" is already in the engine's own library. Give it another name with "as".`);
-    const text = JSON.stringify({ name, about, model }, null, 1);
+    const text = JSON.stringify({ name, about, ...(web && { web }), model }, null, 1);
     if (text.length > MAX_BYTES) throw new KeepFault('That model is too large to keep.');
     const again = this.get(name) !== null;
     mkdirSync(this.#folder, { recursive: true });

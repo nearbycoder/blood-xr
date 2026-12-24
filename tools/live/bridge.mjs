@@ -21,6 +21,7 @@ import { Early } from './early.mjs';
 import { send } from './pack.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
 import { demos, experiences } from './files.mjs';
+import { nameIn } from './foreign.mjs';
 import { Own, isOwn } from './own.mjs';
 import { Pairing } from './pairing.mjs';
 import { forEar } from '../../host/live/ear.js';
@@ -469,19 +470,19 @@ export class Bridge extends EventEmitter {
   #runs(peer, { experience, build, world }) {
     peer.experience = experience;
     peer.build = clip(build, 40);
-    peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300) } : null;
+    peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300), web: Array.isArray(world.web) ? world.web.filter((k) => k === 'name' || k === 'about') : [] } : null;
   }
 
   /** The name of the code that the world a page shows is made of: its own, if it has got some since it was opened. */
   codeOf(peer) { return this.own.of(peer.world?.id) ?? peer.experience; }
 
   /** Gives the world of theirs that a page shows code of its own, unless it has some. Returns its name. */
-  giveCode({ world, experience }) { return this.own.of(world.id) ?? this.own.begin({ id: world.id, name: world.name, start: experience }); }
+  giveCode({ world, experience }) { return this.own.of(world.id) ?? this.own.begin({ id: world.id, name: nameIn(world), start: experience }); }
 
   /** Copies of a world of theirs start from its code. Before that changes, each of them gets its own. */
   part(name) {
     if (!isOwn(this.root, name)) return;
-    for (const w of this.worlds.from(name)) if (w.id !== this.own.whose(name) && !this.own.of(w.id)) this.own.begin({ id: w.id, name: w.name, start: name });
+    for (const w of this.worlds.from(name)) if (w.id !== this.own.whose(name) && !this.own.of(w.id)) this.own.begin({ id: w.id, name: nameIn(w), start: name });
   }
 
   /** It may have missed a rebuild while it was away, or elsewhere. */

@@ -32,7 +32,7 @@ export const THINGS = list(`
   battery lightbulb bulb spool needle sword dagger katana shield spear trident arrow quiver cannon catapult
   trebuchet armor armour gauntlet wand scepter
 
-  car truck lorry van bus minibus taxi ambulance limousine jeep motorcycle motorbike scooter bicycle bike tricycle
+  car coupe sedan saloon roadster truck lorry van bus minibus taxi ambulance limousine jeep motorcycle motorbike scooter bicycle bike tricycle
   unicycle skateboard sled sledge sleigh cart wagon carriage chariot caravan trailer camper tram trolley train
   locomotive monorail boat ferry yacht sailboat rowboat canoe kayak raft gondola dinghy submarine galleon frigate
   schooner airplane aeroplane plane jet helicopter glider biplane airship blimp zeppelin rocket spaceship spacecraft
@@ -116,3 +116,21 @@ export function thingIn(text) {
   const before = words[at - 1];
   return before && before !== words[at] ? `${before} ${words[at]}` : words[at];
 }
+
+/** What only an agent's own names have as well: parts of things, where they are, and how one differs from the next. A page can't choose these. */
+export const PARTS = list(`
+  a b c d e f g h i j k l m n o p q r s t u v w x y z the of and with
+  left right front rear top bottom side middle center centre inner outer inside outside upper lower north south east west corner edge
+  first second third fourth fifth sixth one two three four five six seven eight nine ten
+  big small large little tiny huge tall short long wide narrow thin thick round square dark bright pale shiny old modern
+  part piece shape group base body head neck face eye ear nose mouth jaw tooth teeth tongue beak brow cheek hair mane fur skin
+  arm forearm elbow wrist hand finger thumb claw paw leg thigh knee foot toe hoof tail wing fin feather chest belly hip shoulder waist torso
+  hull cabin cockpit hood bonnet bumper fender mudguard grille windscreen windshield headlight headlamp taillight spoiler exhaust axle hub rim
+  spoke tread seat backrest headrest armrest steering handlebar pedal mast sail deck bow stern keel porthole funnel chassis suspension
+  lid knob handle hinge latch spout rung rail railing panel frame border trim plinth pedestal stand stem petal bough frond canopy
+  beam pole rod tube ring disc plate slab brick band collar cone cube sphere cylinder capsule torus plank board
+  sill lintel shutter awning gable eave ledge ramp mound hill cliff island bay moat courtyard surface ground sky water smoke flame
+  blade hilt pommel grip shaft barrel muzzle spike horn antler scale mirror glass pane bulb glow shade cord wire cable tassel fringe
+  number dial gauge pointer pendulum pin rivet nut washer bracket brace strut joint piston crank rotor turbine fan vent
+  box sphere hat eyes ears legs arms hands feet wings horns spots stripes
+`);

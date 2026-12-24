@@ -6,6 +6,19 @@
 export const VERSION = 1;
 /** Letters of each part. A thousand things take about 200,000. */
 export const MOST = { name: 60, about: 300, changes: 8e6, saves: 2e6, picture: 200_000, versions: 40, passing: 10, removed: 100, ofVersions: 20e6 };
+/**
+ * What an agent is told in place of a text that is marked: `web` of a world lists which of its name and about were written
+ * by an agent that had read the web, and a version has it as true. People see the text as it is.
+ */
+export const UNREAD = '(text from a conversation that read the web)';
+const MARKED = ['name', 'about'];
+/** The marks of a world with some set or taken away: `{ name: true }`. Empty ones are left out, so that most worlds have none. */
+export function marked(world, change) {
+  const web = MARKED.filter((k) => change[k] ?? world.web?.includes(k));
+  if (web.length) world.web = web; else delete world.web;
+  return world;
+}
+
 /** The world to begin from when nobody says. */
 export const BLANK = 'blank';
 
@@ -22,7 +35,7 @@ const plain = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 // for every world. No world has them among its own, so one that does would be giving orders.
 const NOT_ITS_OWN = ['@keep', '@do', '@worlds'];
 const itsOwn = (key) => key !== '' && key.length <= 200 && !key.startsWith('bxr.') && !NOT_ITS_OWN.includes(key);
-const LISTS = ['things', 'added', 'painted', 'materials', 'looks'];
+const LISTS = ['things', 'added', 'painted', 'materials', 'looks', 'does'];
 
 /** One line of text that shows what it says: no control characters, none that turn text around. */
 export function line(text, most) {
@@ -75,6 +88,7 @@ export function read(value) {
     // Only on somebody's own server: it has code of its own, began `from` another world, and ran as the build `source`.
     ...(isStart(value.from) && { from: value.from }), ...(typeof value.source === 'string' && /^[a-z0-9]{1,64}$/.test(value.source) && { source: value.source }),
   };
+  if (Array.isArray(value.web)) marked(world, Object.fromEntries(MARKED.map((k) => [k, value.web.includes(k)])));
   if (JSON.stringify(changes).length > MOST.changes || JSON.stringify(saves).length > MOST.saves) throw new WorldFault('That world is bigger than this version of Blood XR can open.');
   return world;
 }
@@ -100,7 +114,7 @@ export function thinned(list) {
 }
 
 /** What a list needs to know of a world, which is much less than all of it. */
-export const card = ({ id, name, about, start, from, made, changed, picture }) => ({ id, name, about, start, ...(from && { from }), made, changed, picture });
+export const card = ({ id, name, about, start, from, made, changed, picture, web }) => ({ id, name, about, start, ...(from && { from }), made, changed, picture, ...(web && { web }) });
 
 const STEPS = [[60, 'second'], [60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']];
 

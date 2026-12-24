@@ -1,0 +1,999 @@
+/// Simple behaviour without code: a thing gets rules, "when this happens, do that". Data like any other
+/// change, so it can be undone, saved, and opened on the site.
+///
+/// Playing never changes what is saved. Where a thing *rests* is where edits and the world's code have it;
+/// its rules move it away from there, and before anything reads or changes the world for an edit, it is back
+/// there for a moment. Rules start afresh on every visit, after editing by hand and after `again`.
+namespace bxr.live
+
+/// So that a file from somewhere else can't make a world heavy.
+const MAX_RULES: u64 = 8
+const MAX_ALL_RULES: u64 = 256
+const MAX_ACTS: u64 = 4
+const MAX_POINTS: u64 = 16
+const MAX_COUNTS: u64 = 16
+const MAX_SAY: u64 = 120
+const MAX_SPEAKERS: u64 = 16
+const MOST_COUNTED: i64 = 999_999_999
+/// Metres a hand and a mouse point.
+const HAND_REACH: f32 = 6.0
+const MOUSE_REACH: f32 = 12.0
+const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+enum When { Touched, Near, Every, Start, Counted }
+
+@derive(Copy, Eq)
+enum Deed { Go, Turn, Open, Show, Sound, Count, Say }
+
+@derive(Copy, Eq)
+enum Way { Once, Back, Round }
+
+@derive(Copy, Eq)
+enum Veil { Not, Hidden, Shown }
+
+/// `word` is a place in the thing's `words`, and `counter` the one in the world that has that name.
+@derive(Copy)
+struct Rule {
+    when: When = .Touched
+    /// Metres for `Near`, seconds for `Every`.
+    far: f32 = 0.0
+    word: u64 = 0
+    counter: u32 = NONE
+    /// The number a counter has to reach. Without one, every change counts.
+    reaches: Option<i64> = .None
+    once: bool = false
+    first: u64 = 0
+    many: u64 = 0
+    done: bool = false
+    inside: bool = false
+    clock: f32 = 0.0
+    seen: i64 = 0
+    /// Each rule fires once in a frame at most, which ends a ring of rules that set each other off.
+    fired: bool = false
+}
+
+@derive(Copy)
+struct Act {
+    deed: Deed = .Show
+    shift: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    axis: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    angle: f32 = 0.0
+    /// What it turns about, in metres from its middle along its own axes.
+    at: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    seconds: f32 = 1.0
+    way: Way = .Once
+    first: u64 = 0
+    many: u64 = 0
+    speed: f32 = 0.0
+    word: u64 = 0
+    counter: u32 = NONE
+    by: i64 = 1
+    sound: u32 = 0
+    gain: f32 = 0.7
+    pitch: f32 = 1.0
+    /// `Show`: 0 hides, 1 shows, 2 does the other one.
+    show: u32 = 1
+    /// `Say`: an agent wrote the words that had read the web. People see them, and other agents are told that they can't.
+    web: bool = false
+}
+
+/// A piece of what a thing says: words, or the counter that they name.
+struct Bit { words: str, number: bool, counter: u32 = NONE }
+
+/// Along the points, at one speed.
+@derive(Copy)
+struct Going {
+    on: bool = false
+    act: u64 = NOWHERE
+    at: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    next: u64 = 1
+    back: bool = false
+}
+
+/// `left` radians to go. The turn so far is kept, so that another rule can go on from there.
+@derive(Copy)
+struct Turning {
+    on: bool = false
+    act: u64 = NOWHERE
+    left: f32 = 0.0
+    so_far: math.Quat = math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    shift: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@derive(Copy)
+struct Opening { act: u64 = NOWHERE, t: f32 = 0.0, goal: f32 = 0.0 }
+
+@derive(Copy)
+struct Place { pos: math.Vec3, rot: math.Quat, shown: bool }
+
+const NO_PLACE: Place = Place {
+    pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rot: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }, shown: true
+}
+
+/// One thing and its rules.
+struct Does {
+    e: bxr.Entity
+    /// The rules as they were given.
+    source: str
+    rules: Vec<Rule> = []
+    acts: Vec<Act> = []
+    points: Vec<math.Vec3> = []
+    bits: Vec<Bit> = []
+    words: Vec<str> = []
+    /// An edit added it, so no code writes where it is, though physics may.
+    added: bool = false
+    begun: bool = false
+    /// Where it is without its rules, and where they last put it, if they did.
+    rest: Place = NO_PLACE
+    drawn: Place = NO_PLACE
+    away: bool = false
+    led: bool = false
+    veil: Veil = .Not
+    going: Going = Going {}
+    turning: Turning = Turning {}
+    opening: Opening = Opening {}
+    /// What it says now, for how long, and whether that is for good.
+    says: u64 = NOWHERE
+    says_for: f32 = 0.0
+    /// Its letters, if it can say something: one text at most.
+    text: Vec<bxr.ui.Text> = []
+}
+
+struct Counter { name: str, value: i64 }
+
+struct Playing {
+    does: Vec<Does> = []
+    counters: Vec<Counter> = []
+    /// Moves when a counter does.
+    told: u32 = 0
+    written: u32 = 0
+    /// Once something can speak.
+    pen: Option<bxr.ui.Pen> = .None
+    hands: bxr.input.Tracker
+    /// Which thing each fingertip is in.
+    poked: [u64; 2] = [NOWHERE; 2]
+    line: str = ""
+}
+
+fn Playing.new() -> Playing { Playing { hands: bxr.input.Tracker.new() } }
+
+// ── Reading rules ──────────────────────────────────────────────────────────────────────────────
+
+const WHENS: str = "\"when\" is \"touched\", \"start\", {\"near\":metres}, {\"every\":seconds} or {\"count\":name,\"reaches\":number}."
+const THENS: str = "\"then\" is one of go, turn, open, show, sound, count or say, or a list of up to 4 of them."
+
+fn read_rules(e: bxr.Entity, v: std.json.Value) -> Does fails { Fault } {
+    if !v.is_array() { fail Fault { text: "\"rules\" is a list of {\"when\":…,\"then\":…}; an empty one takes them away." } }
+    if v.len() > MAX_RULES { fail Fault { text: "A thing has at most $MAX_RULES rules." } }
+    let d = Does { e, source: v.encode() }
+    for i in 0..v.len() {
+        let .Some(r) = v.at_view(i) else { break }
+        just(r, "a rule", "when then once")?
+        let rule = read_when(r.get_view("when") ?? fail Fault { text: WHENS }, mut d)?
+        if r.get_view("once") is .Some(b) { rule.once = flag(b, "once")? }
+        rule.first = d.acts.len()
+        let then = r.get_view("then") ?? fail Fault { text: THENS }
+        if then.is_array() {
+            if then.len() == 0 || then.len() > MAX_ACTS { fail Fault { text: THENS } }
+            for k in 0..then.len() { if then.at_view(k) is .Some(a) { read_act(a, mut d)? } }
+        } else { read_act(then, mut d)? }
+        rule.many = d.acts.len() - rule.first
+        d.rules.push(rule)
+    }
+    d
+}
+
+fn read_when(v: std.json.Value, mut d: Does) -> Rule fails { Fault } {
+    if v.as_str() is .Some(s) {
+        if s == "touched" { return Rule {} }
+        if s == "start" { return Rule { when: .Start } }
+        fail Fault { text: WHENS }
+    }
+    just(v, "\"when\"", "near every count reaches")?
+    if v.get_view("near") is .Some(n) { return Rule { when: .Near, far: number_in(n, "near", 0.2, 100.0)? } }
+    if v.get_view("every") is .Some(n) { return Rule { when: .Every, far: number_in(n, "every", 0.5, 86400.0)? } }
+    let name = v.get_view("count") ?? fail Fault { text: WHENS }
+    let rule = Rule { when: .Counted, word: counter_name(name, mut d)? }
+    if v.get_view("reaches") is .Some(n) { rule.reaches = .Some(counted(n, "reaches")?) }
+    rule
+}
+
+fn counted(v: std.json.Value, what: str) -> i64 fails { Fault } {
+    let n = v.as_f64() ?? fail Fault { text: "\"$what\" is a whole number." }
+    if !(n >= -1_000_000.0 && n <= 1_000_000.0) || n != std.f64.floor(n) { fail Fault { text: "\"$what\" is a whole number of at most a million." } }
+    n.to_i64()
+}
+
+/// Counters are known by name, which people see in what things say.
+fn counter_name(v: std.json.Value, mut d: Does) -> u64 fails { Fault } {
+    let name = std.text.trim(words(v, "count")?)
+    if !plain_name(name) { fail Fault { text: "A counter's name is 1 to 24 letters, digits, spaces, dashes or underscores." } }
+    d.words.push(name)
+    d.words.len() - 1
+}
+
+fn plain_name(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0 || bytes.len() > 24 { return false }
+    for b in bytes {
+        // Letters beyond ASCII are all above 127.
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 32 || b == 45 || b == 95 || b > 127) { return false }
+    }
+    true
+}
+
+fn given(v: std.json.Value, key: str, lo: f32, hi: f32, base: f32) -> f32 fails { Fault } {
+    match v.get_view(key) { .Some(n) => number_in(n, key, lo, hi)?, .None => base }
+}
+
+fn point_of(v: std.json.Value, key: str) -> math.Vec3 fails { Fault } {
+    match v.get_view(key) { .Some(p) => vec3(p, key)?, .None => math.Vec3.ZERO }
+}
+
+/// As [`only`], with the fields in one string: a list at each place is several kilobytes to download.
+fn just(v: std.json.Value, op: str, fields: str) fails { Fault } { only(v, op, fields.split(" "))? }
+
+/// Degrees about its upright axis, or about x, y and z at once: the direction is the axis, the length how
+/// far. "at" is what it turns about.
+fn read_turn(v: std.json.Value, mut a: Act) fails { Fault } {
+    a.at = point_of(v, "at")?
+    let t = v.get_view("turn") ?? return
+    let r = if t.is_number() { math.Vec3.new(0.0, number(t, "turn")?, 0.0) } else { vec3(t, "turn")? }
+    if r.length() > 3600.0 { fail Fault { text: "\"turn\" is at most 3600 degrees." } }
+    a.angle = r.length() * std.f32.PI / 180.0
+    a.axis = r.try_normalize() ?? math.Vec3.Y
+}
+
+/// What each action may say besides its own name.
+const FIELDS: [(str, str); 7] = [
+    ("go", "go way seconds"), ("open", "open seconds"), ("turn", "turn at round seconds"), ("show", "show")
+    ("sound", "sound volume pitch"), ("count", "count by"), ("say", "say seconds web")
+]
+
+fn read_act(v: std.json.Value, mut d: Does) fails { Fault } {
+    let which: u64 = 0
+    while which < 7 && v.get_view(FIELDS[which].0) is .None { which += 1 }
+    if which == 7 { fail Fault { text: THENS } }
+    let key = FIELDS[which].0
+    just(v, key, FIELDS[which].1)?
+    let own = v.get_view(key) ?? fail Fault { text: THENS }
+    let a = Act {}
+    a.seconds = given(v, "seconds", if which == 6 { 0.0 } else { 0.05 }, 3600.0, match which { 0 => 3.0, 6 => 4.0, _ => 1.0 })?
+    match which {
+        0 => { a.deed = .Go; read_way(own, v.get_view("way"), mut a, mut d)? }
+        1 => {
+            a.deed = .Open
+            just(own, "\"open\"", "move turn at")?
+            a.shift = point_of(own, "move")?
+            read_turn(own, mut a)?
+            if a.shift.length() < 0.001 && a.angle < 0.001 { fail Fault { text: "\"open\" says how it stands open: {\"move\":[x,y,z]}, {\"turn\":degrees,\"at\":[x,y,z] its hinge}, or both." } }
+        }
+        2 => {
+            a.deed = .Turn
+            read_turn(v, mut a)?
+            if a.angle < 0.001 { fail Fault { text: "\"turn\" is degrees about its upright axis, or [x,y,z]." } }
+            if v.get_view("round") is .Some(b) { if flag(b, "round")? { a.way = .Round } }
+        }
+        3 => {
+            a.show = if own.as_bool() is .Some(b) { if b { 1 } else { 0 } } else if own.as_str() == .Some("other") { 2 } else {
+                fail Fault { text: "\"show\" is true, false, or \"other\" to hide what is seen and show what is hidden." }
+            }
+        }
+        4 => {
+            a.deed = .Sound
+            a.sound = sound_of(own.as_str() ?? "") ?? fail Fault { text: "\"sound\" is one of $SOUNDS." }
+            a.gain = given(v, "volume", 0.0, 1.0, a.gain)?
+            a.pitch = given(v, "pitch", 0.25, 4.0, a.pitch)?
+        }
+        5 => {
+            a.deed = .Count
+            a.word = counter_name(own, mut d)?
+            if v.get_view("by") is .Some(n) { a.by = counted(n, "by")? }
+        }
+        _ => {
+            a.deed = .Say
+            a.first = d.bits.len()
+            read_bits(words(own, "say")?, mut d)?
+            a.many = d.bits.len() - a.first
+            if v.get_view("web") is .Some(b) { a.web = flag(b, "web")? }
+        }
+    }
+    d.acts.push(a)
+}
+
+fn read_way(list: std.json.Value, way: Option<view std.json.Value>, mut a: Act, mut d: Does) fails { Fault } {
+    if way is .Some(w) {
+        a.way = match (w.as_str() ?? "") {
+            "once" => .Once
+            "back" => .Back
+            "round" => .Round
+            _ => fail Fault { text: "\"way\" is \"once\", \"back\" (to and fro for ever) or \"round\" (in a ring for ever)." }
+        }
+    }
+    a.first = d.points.len()
+    // One point alone is as good as a list with one.
+    let one = if list.is_array() { list.at_view(0) is .Some(x) && x.is_number() } else { true }
+    let n = if one { 1 } else { list.len() }
+    if n == 0 || n > MAX_POINTS { fail Fault { text: "\"go\" is a list of 1 to $MAX_POINTS points, in metres from where the thing rests." } }
+    let long: f32 = 0.0
+    let from = math.Vec3.ZERO
+    for i in 0..n {
+        let to = if one { vec3(list, "go")? } else { vec3(list.at_view(i) ?? break, "go")? }
+        long += to.distance(from)
+        from = to
+        d.points.push(to)
+    }
+    a.many = n
+    if a.way == .Round { long += from.length() }
+    if long < 0.001 { fail Fault { text: "\"go\" needs a point away from where the thing rests: points are metres from there." } }
+    a.speed = long / a.seconds
+}
+
+const SOUNDS: str = "click, hover, grab, drop, impact, slice, shoot, burst, chime, fail or whoosh"
+
+fn sound_of(s: str) -> Option<u32> {
+    match s {
+        "click" => .Some(bxr.abi.SND_CLICK)
+        "hover" => .Some(bxr.abi.SND_HOVER)
+        "grab" => .Some(bxr.abi.SND_GRAB)
+        "drop" => .Some(bxr.abi.SND_DROP)
+        "impact" => .Some(bxr.abi.SND_IMPACT)
+        "slice" => .Some(bxr.abi.SND_SLICE)
+        "shoot" => .Some(bxr.abi.SND_SHOOT)
+        "burst" => .Some(bxr.abi.SND_BURST)
+        "chime" => .Some(bxr.abi.SND_CHIME)
+        "fail" => .Some(bxr.abi.SND_FAIL)
+        "whoosh" => .Some(bxr.abi.SND_WHOOSH)
+        _ => .None
+    }
+}
+
+/// "Score: {score}" is words, a number and nothing more. A brace around anything else is just a brace.
+fn read_bits(s: str, mut d: Does) fails { Fault } {
+    let bytes: [u8] = s
+    let letters: u64 = 0
+    for b in bytes {
+        if b < 32 && b != 10 || b == 127 { fail Fault { text: "What a thing says can't hold control characters." } }
+        if (b & 0xc0) != 0x80 { letters += 1 }
+    }
+    if letters > MAX_SAY { fail Fault { text: "A thing says at most $MAX_SAY letters at a time; this is $letters." } }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 123 {
+            let end = i + 1
+            while end < bytes.len() && bytes[end] != 125 && end - i <= 25 { end += 1 }
+            if end < bytes.len() && bytes[end] == 125 && plain_name(s[i + 1..end].clone()) {
+                if i > from { d.bits.push(Bit { words: s[from..i].clone(), number: false }) }
+                d.bits.push(Bit { words: std.text.trim(s[i + 1..end].clone()), number: true })
+                from = end + 1
+                i = end
+            }
+        }
+        i += 1
+    }
+    if from < bytes.len() { d.bits.push(Bit { words: s[from..bytes.len()].clone(), number: false }) }
+}
+
+// ── Giving a thing rules ───────────────────────────────────────────────────────────────────────
+
+fn Live.rules_at(l: Live, e: bxr.Entity) -> u64 {
+    for i in 0..l.playing.does.len() { if l.playing.does[i].e == e { return i } }
+    NOWHERE
+}
+
+fn Live.with_rules(l: Live) -> Vec<bxr.Entity> {
+    let out: Vec<bxr.Entity> = []
+    for d in l.playing.does { out.push(d.e) }
+    out
+}
+
+/// The rules of a thing as text, "" if it has none.
+fn Live.rules_of(l: Live, e: bxr.Entity) -> str {
+    let i = l.rules_at(e)
+    if i == NOWHERE { "" } else { l.playing.does[i].source.clone() }
+}
+
+/// `does`: the rules of a thing, in the place of those it had.
+fn Live.does(mut l: Live, mut w: bxr.World, v: std.json.Value, mut step: Step) -> str fails { Fault } {
+    just(v, "does", "entity entities rules")?
+    let rules = v.get_view("rules") ?? fail Fault { text: "does needs \"rules\", a list of {\"when\":…,\"then\":…}; an empty one takes them away." }
+    let all = l.targets(w, v)?
+    for e in all {
+        if !l.lasts(e) || l.patch_of(e) { fail Fault { text: "${id_text(e)} can't have rules: it is a part of something, or the world's code made it while running. Give them to the whole thing." } }
+        let before = l.rules_of(e)
+        let after = l.give(mut w, e, rules)?
+        if before != after { step.changes.push(Change.Does { e, before, after }) }
+    }
+    rows_reply(w, all, if rules.len() == 0 { "" } else { "Its rules run from now on. They start afresh on each visit, and what they do isn't saved." })
+}
+
+/// Returns the rules as they were kept.
+fn Live.give(mut l: Live, mut w: bxr.World, e: bxr.Entity, rules: std.json.Value) -> str fails { Fault } {
+    let d = read_rules(e, rules)?
+    let n = d.rules.len()
+    let speakers: u64 = if d.bits.is_empty() { 0 } else { 1 }
+    for o in l.playing.does {
+        if o.e == e || !w.alive(o.e) { continue }
+        n += o.rules.len()
+        if !o.bits.is_empty() { speakers += 1 }
+    }
+    if n > MAX_ALL_RULES { fail Fault { text: "A world has at most $MAX_ALL_RULES rules." } }
+    if speakers > MAX_SPEAKERS { fail Fault { text: "At most $MAX_SPEAKERS things in a world can say something." } }
+    if l.counters_with(d) > MAX_COUNTS { fail Fault { text: "A world has at most $MAX_COUNTS counters." } }
+    if w.count() + 2 * MAX_SAY + 64 > bxr.MAX_INSTANCES && speakers > 0 { fail Fault { text: "The world is too full for more text." } }
+    let source = if d.rules.is_empty() { "" } else { d.source.clone() }
+    l.place_rules(mut w, move d)
+    source
+}
+
+/// For undo, redo and a build that takes over. The text has been read before.
+fn Live.give_text(mut l: Live, mut w: bxr.World, e: bxr.Entity, source: str) {
+    let v = if source.is_empty() { std.json.Value.Null } else { std.json.Value.parse(source) ?? std.json.Value.Null }
+    let d = try { read_rules(e, v)? } catch { Fault { .. } => Does { e, source: "" } }
+    l.place_rules(mut w, move d)
+}
+
+fn Live.place_rules(mut l: Live, mut w: bxr.World, move d: Does) {
+    let i = l.rules_at(d.e)
+    if i != NOWHERE {
+        let old = l.playing.does.swap_remove(i) ?? Does { e: d.e, source: "" }
+        lay(mut w, mut old)
+        lead(mut w, mut old, false)
+        l.refit = true
+        while !old.text.is_empty() { let t = old.text.pop() catch { std.NotFound => break }; t.despawn(mut w) }
+    }
+    // Fingers are in things by their number.
+    l.playing.poked = [NOWHERE; 2]
+    if d.rules.is_empty() { l.number_counters(); return }
+    d.added = l.owned.contains(d.e)
+    l.playing.does.push(d)
+    l.number_counters()
+    let at = l.playing.does.len() - 1
+    for r in mut l.playing.does[at].rules { if r.when == .Counted { r.seen = l.playing.counters[r.counter.to_u64()].value } }
+    if !l.playing.does[at].bits.is_empty() { l.give_voice(mut w, at) }
+}
+
+fn Live.counters_with(l: Live, d: Does) -> u64 {
+    let names: Vec<str> = []
+    gather(d, mut names)
+    for o in l.playing.does { if o.e != d.e { gather(o, mut names) } }
+    names.len()
+}
+
+fn gather(d: Does, mut names: Vec<str>) {
+    for s in d.words { if !names.contains(s) { names.push(s.clone()) } }
+    for b in d.bits { if b.number && !names.contains(b.words) { names.push(b.words.clone()) } }
+}
+
+/// Finds the counters the rules name. One that was there keeps its number.
+fn Live.number_counters(mut l: Live) {
+    let names: Vec<str> = []
+    for d in l.playing.does { gather(d, mut names) }
+    let counters: Vec<Counter> = []
+    for s in names {
+        let value: i64 = 0
+        for c in l.playing.counters { if c.name == s { value = c.value } }
+        counters.push(Counter { name: s.clone(), value })
+    }
+    for i in 0..l.playing.does.len() { number_one(mut l.playing.does[i], counters) }
+    l.playing.counters = counters
+    l.playing.told = next(l.playing.told)
+}
+
+fn number_one(mut d: Does, counters: [Counter]) {
+    for i in 0..d.rules.len() { if d.rules[i].when == .Counted { let c = numbered_as(counters, d.words[d.rules[i].word]); d.rules[i].counter = c } }
+    for i in 0..d.acts.len() { if d.acts[i].deed == .Count { let c = numbered_as(counters, d.words[d.acts[i].word]); d.acts[i].counter = c } }
+    for i in 0..d.bits.len() { if d.bits[i].number { let c = numbered_as(counters, d.bits[i].words); d.bits[i].counter = c } }
+}
+
+fn numbered_as(counters: [Counter], name: str) -> u32 {
+    for i in 0..counters.len() { if counters[i].name == name { return i.to_u32() } }
+    NONE
+}
+
+@overflow(wrap)
+fn next(n: u32) -> u32 { n + 1 }
+
+// ── Words above a thing ────────────────────────────────────────────────────────────────────────
+
+/// Makes all the letters it can need, hidden, so that speaking doesn't allocate in the middle of a frame.
+fn Live.give_voice(mut l: Live, mut w: bxr.World, i: u64) {
+    if l.playing.pen is .None { l.playing.pen = .Some(bxr.ui.Pen.new(mut w)) }
+    let .Some(pen) = l.playing.pen else { return }
+    let style = bxr.ui.TextStyle { size: 0.05, align: .Center, anchor: .Middle, wrap: 1.6 }
+    let t = bxr.ui.Text.written(mut w, pen, "", bxr.input.Pose.IDENTITY, style)
+    for k in 0..l.playing.does[i].acts.len() {
+        let a = l.playing.does[i].acts[k]
+        if a.deed != .Say { continue }
+        compose(l.playing.does[i].bits, a, l.playing.counters, true, mut l.playing.line)
+        t.set(mut w, l.playing.line)
+    }
+    t.show(mut w, false)
+    let letters = pen.quad
+    for s in 0..w.slots() { if w.entity_at(s) is .Some(e) { if w.mesh_of(e) == letters { w.set_pickable(e, false) } } }
+    l.playing.does[i].text.push(t)
+}
+
+/// Letters of what things say, which are nobody's to edit or keep.
+fn Live.is_letter(l: Live, w: bxr.World, e: bxr.Entity) -> bool {
+    match l.playing.pen { .Some(p) => w.mesh_of(e) == p.quad, .None => false }
+}
+
+/// `widest` puts the longest number there is in the place of each counter.
+fn compose(bits: [Bit], a: Act, counters: [Counter], widest: bool, mut out: str) {
+    out.clear()
+    for i in a.first..a.first + a.many {
+        if !bits[i].number { out.push(bits[i].words); continue }
+        put_whole(mut out, if widest { -888_888_888 } else if bits[i].counter == NONE { 0 } else { counters[bits[i].counter.to_u64()].value })
+    }
+}
+
+fn put_whole(mut out: str, n: i64) {
+    let figures = "0123456789"
+    let left = if n < 0 { out.push("-"); -n } else { n }
+    let power: i64 = 1
+    while left / power >= 10 { power = power * 10 }
+    while power > 0 {
+        let digit = (left / power % 10).to_u64()
+        out.push(figures[digit..digit + 1])
+        power = power / 10
+    }
+}
+
+/// Above the thing, turned to the reader, and as large from anywhere in a room.
+fn speak(mut d: Does, mut w: bxr.World, box: (math.Vec3, math.Vec3), counters: [Counter], fresh: bool, head: bxr.input.Pose, dt: f32, mut line: str) {
+    let on = d.says != NOWHERE && visible(w, d.e)
+    if d.says != NOWHERE && d.acts[d.says].seconds > 0.0 {
+        d.says_for -= dt
+        if d.says_for <= 0.0 { d.says = NOWHERE; on = false }
+    }
+    d.text[0].show(mut w, on)
+    if !on { return }
+    if fresh { compose(d.bits, d.acts[d.says], counters, false, mut line); d.text[0].set(mut w, line) }
+    let (lo, hi) = box
+    let mid = w.world_pos(d.e)
+    let rot = w.world_rot(d.e)
+    let scale = w.world_scale(d.e)
+    let to = math.Vec3.new(head.pos.x - mid.x, 0.0, head.pos.z - mid.z)
+    let far = to.length()
+    to = to.normalize_or_zero()
+    let top: f32 = 0.0
+    let front: f32 = 0.0
+    for i in 0..8u64 {
+        let c = math.Vec3.new(if i % 2 == 0 { lo.x } else { hi.x }, if i / 2 % 2 == 0 { lo.y } else { hi.y }, if i / 4 == 0 { lo.z } else { hi.z })
+        let at = rot.mul_vec3(c.mul(scale))
+        top = std.f32.max(top, at.y)
+        front = std.f32.max(front, at.dot(to))
+    }
+    // Over the side that faces the reader, or its own edge hides the words from below. Not in their face,
+    // when they stand on it or in it.
+    let at = mid.add(to.scale(std.f32.max(std.f32.min(front, far - 0.6), 0.0)))
+    at.y += top
+    // 1.3 degrees of what one sees.
+    let size = std.f32.clamp(at.distance(head.pos) * 0.0227, 0.012, 0.16)
+    let zoom = size / 0.05
+    at.y += 0.06 + d.text[0].block.height * zoom * 0.5
+    d.text[0].place_at(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, head.pos) }, zoom)
+}
+
+// ── Where things are ───────────────────────────────────────────────────────────────────────────
+
+fn place_of(w: bxr.World, e: bxr.Entity) -> Place { Place { pos: w.pos(e), rot: w.rot(e), shown: w.shown(e) } }
+
+fn settle_at(mut w: bxr.World, e: bxr.Entity, from: Place, to: Place) {
+    if from.pos != to.pos { w.set_pos(e, to.pos) }
+    if from.rot != to.rot { w.set_rot(e, to.rot) }
+    if from.shown != to.shown { w.set_shown(e, to.shown) }
+}
+
+/// Learns where a thing rests. The world's code writes that itself; what edits added may have been pushed or
+/// carried off while its rules had it elsewhere, and then its rest has moved by as much.
+fn learn_rest(w: bxr.World, mut d: Does) {
+    let now = place_of(w, d.e)
+    if !d.away { d.rest = now; return }
+    if now.pos != d.drawn.pos { d.rest.pos = d.rest.pos.add(now.pos.sub(d.drawn.pos)) }
+    if now.rot != d.drawn.rot { d.rest.rot = now.rot.mul(d.drawn.rot.conjugate()).mul(d.rest.rot).normalize_or_identity() }
+    if now.shown != d.drawn.shown { d.rest.shown = now.shown }
+}
+
+/// Puts a thing back where it rests.
+fn lay(mut w: bxr.World, mut d: Does) {
+    if !d.away || !w.alive(d.e) { d.away = false; return }
+    learn_rest(w, mut d)
+    settle_at(mut w, d.e, place_of(w, d.e), d.rest)
+    d.away = false
+}
+
+/// Draws a thing where its rules have it. Returns whether it was hidden or shown by that.
+fn lift(mut w: bxr.World, mut d: Does) -> bool {
+    let to = d.rest
+    to.pos = to.pos.add(d.going.at)
+    let q = d.turning.so_far
+    let by = d.turning.shift
+    if d.opening.act != NOWHERE && d.opening.t > 0.0 {
+        let a = d.acts[d.opening.act]
+        let k = d.opening.t * d.opening.t * (3.0 - 2.0 * d.opening.t)
+        let o = math.Quat.from_axis_angle(a.axis, a.angle * k)
+        to.pos = to.pos.add(a.shift.scale(k))
+        by = a.at.add(o.mul_vec3(by.sub(a.at)))
+        q = o.mul(q)
+    }
+    if q != math.Quat.IDENTITY {
+        to.pos = to.pos.add(d.rest.rot.mul_vec3(by))
+        to.rot = d.rest.rot.mul(q).normalize_or_identity()
+    }
+    match d.veil { .Not => {}, .Hidden => { to.shown = false }, .Shown => { to.shown = true } }
+    let now = place_of(w, d.e)
+    settle_at(mut w, d.e, now, to)
+    d.drawn = place_of(w, d.e)
+    d.away = to.pos != d.rest.pos || to.rot != d.rest.rot || to.shown != d.rest.shown
+    now.shown != to.shown
+}
+
+/// Something solid that a rule moves pushes what is in its way, if the world has physics. Only while it is under
+/// way, because nothing that touches it can sleep before. The world's own things are led by its code.
+fn lead(mut w: bxr.World, mut d: Does, on: bool) {
+    if !d.added || d.led == on || !w.alive(d.e) { return }
+    d.led = on
+    w.lead(d.e, on)
+}
+
+/// Before an edit, or before the world is written down.
+fn Live.lay_all(mut l: Live, mut w: bxr.World) {
+    for i in 0..l.playing.does.len() { lay(mut w, mut l.playing.does[i]) }
+}
+
+/// And after it. An edit of a thing that its rules had hidden or moved has changed where it rests.
+fn Live.lift_all(mut l: Live, mut w: bxr.World) {
+    for i in 0..l.playing.does.len() {
+        if !w.alive(l.playing.does[i].e) { continue }
+        learn_rest(w, mut l.playing.does[i])
+        let _ = lift(mut w, mut l.playing.does[i])
+    }
+}
+
+/// Before the world's code runs, it gets its own things back where it had them.
+fn Live.lay_for_code(mut l: Live, mut w: bxr.World) {
+    for i in 0..l.playing.does.len() { if !l.playing.does[i].added { lay(mut w, mut l.playing.does[i]) } }
+}
+
+/// As at the start of a visit.
+fn Live.afresh(mut l: Live, mut w: bxr.World) {
+    if l.playing.does.is_empty() { return }
+    for i in 0..l.playing.does.len() {
+        if !l.playing.does[i].begun { continue }
+        lay(mut w, mut l.playing.does[i])
+        lead(mut w, mut l.playing.does[i], false)
+        forget(mut w, mut l.playing.does[i])
+        l.refit = true
+    }
+    for c in mut l.playing.counters { c.value = 0 }
+    l.playing.told = next(l.playing.told)
+    l.playing.poked = [NOWHERE; 2]
+}
+
+fn forget(mut w: bxr.World, mut d: Does) {
+    d.begun = false
+    d.veil = .Not
+    d.going = Going {}
+    d.turning = Turning {}
+    d.opening = Opening {}
+    d.says = NOWHERE
+    for t in mut d.text { t.show(mut w, false) }
+    for i in 0..d.rules.len() {
+        d.rules[i].done = false
+        d.rules[i].inside = false
+        d.rules[i].clock = 0.0
+        d.rules[i].seen = 0
+    }
+}
+
+/// `again`: everything that rules did is as at the start of a visit. Nothing that is saved changes.
+fn Live.again(mut l: Live, mut w: bxr.World, v: std.json.Value) -> str fails { Fault } {
+    only(v, "again", [])?
+    l.afresh(mut w)
+    if l.playing.does.is_empty() { "{\"ok\":true,\"note\":\"Nothing here has rules.\"}" } else { "{\"ok\":true}" }
+}
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+/// Runs the rules, after the world's code and [`Live.after`]. Free when there are none, and it never
+/// allocates. While the headset's menu is open nothing goes on.
+pub fn Live.play(mut l: Live, mut w: bxr.World, f: bxr.input.Frame) {
+    if l.playing.does.is_empty() { return }
+    let dt = std.f32.clamp(f.dt, 0.0, 0.1)
+    for i in 0..l.playing.does.len() {
+        if !w.alive(l.playing.does[i].e) { continue }
+        learn_rest(w, mut l.playing.does[i])
+        let moving = dt > 0.0 && advance(mut l.playing.does[i], dt)
+        lead(mut w, mut l.playing.does[i], moving)
+        if lift(mut w, mut l.playing.does[i]) && l.playing.does[i].added { l.refit = true }
+    }
+    if dt <= 0.0 { return }
+    l.notice(mut w, f, dt)
+    l.count_on(mut w)
+    let fresh = l.playing.written != l.playing.told
+    l.playing.written = l.playing.told
+    for i in 0..l.playing.does.len() {
+        if l.playing.does[i].text.is_empty() { continue }
+        // Taken away in the middle of a word.
+        if !w.alive(l.playing.does[i].e) { l.playing.does[i].text[0].show(mut w, false); continue }
+        let box = l.box_of(w, l.playing.does[i].e)
+        speak(mut l.playing.does[i], mut w, box, l.playing.counters, fresh, f.head, dt, mut l.playing.line)
+    }
+}
+
+/// Returns whether it is under way.
+fn advance(mut d: Does, dt: f32) -> bool {
+    let moving = false
+    if d.going.on {
+        let a = d.acts[d.going.act]
+        travel(d.points[a.first..a.first + a.many], a.way, a.speed * dt, mut d.going)
+        moving = true
+    }
+    if d.turning.on {
+        let a = d.acts[d.turning.act]
+        let by = a.angle / a.seconds * dt
+        if a.way != .Round {
+            by = std.f32.min(by, d.turning.left)
+            d.turning.left -= by
+            if d.turning.left <= 0.00001 { d.turning.on = false }
+        }
+        let q = math.Quat.from_axis_angle(a.axis, by)
+        d.turning.so_far = q.mul(d.turning.so_far).normalize_or_identity()
+        d.turning.shift = a.at.add(q.mul_vec3(d.turning.shift.sub(a.at)))
+        moving = true
+    }
+    if d.opening.act != NOWHERE && d.opening.t != d.opening.goal {
+        let by = dt / d.acts[d.opening.act].seconds
+        d.opening.t = if d.opening.goal > d.opening.t { std.f32.min(d.opening.t + by, 1.0) } else { std.f32.max(d.opening.t - by, 0.0) }
+        moving = true
+    }
+    moving
+}
+
+/// Along the points, the first of which is where the thing rests.
+fn travel(points: [math.Vec3], way: Way, far: f32, mut g: Going) {
+    let left = far
+    for _ in 0..2 * MAX_POINTS + 2 {
+        let to = if g.next == 0 { math.Vec3.ZERO } else { points[g.next - 1] }
+        let away = to.sub(g.at)
+        let long = away.length()
+        if long > left { g.at = g.at.add(away.scale(left / long)); return }
+        g.at = to
+        left -= long
+        match way {
+            .Once => { if g.next >= points.len { g.on = false; return }; g.next += 1 }
+            .Round => { g.next = (g.next + 1) % (points.len + 1) }
+            .Back => {
+                if g.back { if g.next == 0 { g.back = false; g.next = 1 } else { g.next -= 1 } }
+                else if g.next >= points.len { g.back = true; g.next -= 1 }
+                else { g.next += 1 }
+            }
+        }
+    }
+}
+
+/// What a thing fills, in its own coordinates.
+fn Live.box_of(l: Live, w: bxr.World, e: bxr.Entity) -> (math.Vec3, math.Vec3) {
+    match l.modelled(e) { .Some(i) => (l.models[i].standing.low, l.models[i].standing.high), .None => w.mesh_bounds(w.mesh_of(e)) }
+}
+
+/// Metres from a standing person to the nearest part of a thing: from the head down to the feet, so that
+/// a plate on the floor is as near as a lamp.
+fn away_from(w: bxr.World, e: bxr.Entity, box: (math.Vec3, math.Vec3), head: math.Vec3) -> f32 {
+    let (lo, hi) = box
+    let pos = w.world_pos(e)
+    let rot = w.world_rot(e)
+    let scale = w.world_scale(e)
+    let middle = pos.add(rot.mul_vec3(lo.add(hi).scale(0.5).mul(scale)))
+    let from = math.Vec3.new(head.x, std.f32.clamp(middle.y, head.y - 1.7, head.y), head.z)
+    let half = hi.sub(lo).mul(scale).abs().scale(0.5)
+    let p = rot.conjugate().mul_vec3(from.sub(middle)).abs().sub(half)
+    p.max(math.Vec3.ZERO).length()
+}
+
+/// Everything but counters.
+fn Live.notice(mut l: Live, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    l.playing.hands.update(f)
+    let hands = bxr.interact.actors(l.playing.hands, f)
+    let touched: [u64; 4] = [NOWHERE; 4]
+    for h in 0..2u64 {
+        let a = hands[h]
+        let mouse = l.playing.hands.hands[h].source == .Pointer
+        if !a.active { l.playing.poked[h] = NOWHERE; continue }
+        if a.select.down {
+            touched[h] = l.aimed_at(w, Ray { from: a.aim.pos, dir: a.aim.rot.mul_vec3(math.Vec3.NEG_Z) }, if mouse { MOUSE_REACH } else { HAND_REACH })
+        }
+        if mouse { continue }
+        let in_it = l.finger_in(w, a.tip)
+        if in_it != l.playing.poked[h] { l.playing.poked[h] = in_it; if in_it != touched[h] { touched[h + 2] = in_it } }
+    }
+    for i in 0..l.playing.does.len() {
+        if !w.alive(l.playing.does[i].e) { continue }
+        let away = away_from(w, l.playing.does[i].e, l.box_of(w, l.playing.does[i].e), f.head.pos)
+        let now = due(mut l.playing.does[i], touched[0] == i || touched[1] == i || touched[2] == i || touched[3] == i, away, dt)
+        for r in 0..MAX_RULES { if (now >> r.to_u32() & 1) != 0 { l.fire(mut w, i, r) } }
+    }
+}
+
+/// Which of a thing's rules are set off now, a bit for each.
+fn due(mut d: Does, touched: bool, away: f32, dt: f32) -> u32 {
+    let out: u32 = 0
+    for r in 0..d.rules.len() {
+        let rule = d.rules[r]
+        rule.fired = false
+        let now = match rule.when {
+            .Start => !d.begun
+            .Touched => touched
+            .Every => {
+                rule.clock += dt
+                let full = rule.clock >= rule.far
+                if full { rule.clock -= rule.far }
+                full
+            }
+            .Near => {
+                // Farther to leave than to come, so that somebody on the line doesn't set it off all the time.
+                let was = rule.inside
+                rule.inside = away < if was { rule.far * 1.25 + 0.25 } else { rule.far }
+                if was && !rule.inside && !rule.once { close(mut d, rule) }
+                rule.inside && !was
+            }
+            .Counted => false
+        }
+        if now { out = out | 1u32 << r.to_u32() }
+        d.rules[r] = rule
+    }
+    d.begun = true
+    out
+}
+
+/// What a door opened when somebody came shuts when they go.
+fn close(mut d: Does, rule: Rule) {
+    if d.opening.act >= rule.first && d.opening.act < rule.first + rule.many { d.opening.goal = 0.0 }
+}
+
+/// The nearest thing with a rule for touching.
+fn Live.aimed_at(l: Live, w: bxr.World, r: Ray, limit: f32) -> u64 {
+    let near = limit
+    let best = NOWHERE
+    for i in 0..l.playing.does.len() {
+        let (local, box) = l.seen_from(w, i, r) ?? continue
+        if box_hit(local, box.0, box.1) is .Some(t) { if t < near { near = t; best = i } }
+    }
+    best
+}
+
+fn Live.finger_in(l: Live, w: bxr.World, tip: math.Vec3) -> u64 {
+    for i in 0..l.playing.does.len() {
+        let (local, box) = l.seen_from(w, i, Ray { from: tip, dir: math.Vec3.Y }) ?? continue
+        if within(local.from, box.0, box.1) { return i }
+    }
+    NOWHERE
+}
+
+/// A ray in the coordinates of a thing that can be touched, and what the thing fills there.
+fn Live.seen_from(l: Live, w: bxr.World, i: u64, r: Ray) -> Option<(Ray, (math.Vec3, math.Vec3))> {
+    let e = l.playing.does[i].e
+    let any = false
+    for rule in l.playing.does[i].rules { if rule.when == .Touched { any = true } }
+    if !any || !w.alive(e) || !visible(w, e) { return .None }
+    let box = l.box_of(w, e)
+    let s = w.world_scale(e)
+    if box.0 == box.1 || s.x.abs() < 0.000001 || s.y.abs() < 0.000001 || s.z.abs() < 0.000001 { return .None }
+    let back = w.world_rot(e).conjugate()
+    // A centimetre more on each side, because a thin plate has no inside to put a finger in.
+    let pad = math.Vec3.splat(0.01).div(s.abs())
+    .Some((Ray { from: back.mul_vec3(r.from.sub(w.world_pos(e))).div(s), dir: back.mul_vec3(r.dir).div(s) }, (box.0.sub(pad), box.1.add(pad))))
+}
+
+/// Rules that wait for a counter, until none is left to set off.
+fn Live.count_on(mut l: Live, mut w: bxr.World) {
+    let more = true
+    while more {
+        more = false
+        for i in 0..l.playing.does.len() {
+            if !w.alive(l.playing.does[i].e) { continue }
+            for r in 0..l.playing.does[i].rules.len() {
+                let rule = l.playing.does[i].rules[r]
+                if rule.when != .Counted || rule.fired { continue }
+                let value = l.playing.counters[rule.counter.to_u64()].value
+                if value == rule.seen { continue }
+                l.playing.does[i].rules[r].seen = value
+                let now = match rule.reaches { .Some(n) => rule.seen < n && value >= n || rule.seen > n && value <= n, .None => true }
+                if now { l.fire(mut w, i, r); more = true }
+            }
+        }
+    }
+    // What a ring of rules still added isn't news in the next frame.
+    for i in 0..l.playing.does.len() {
+        for r in 0..l.playing.does[i].rules.len() {
+            let rule = l.playing.does[i].rules[r]
+            if rule.fired && rule.when == .Counted { l.playing.does[i].rules[r].seen = l.playing.counters[rule.counter.to_u64()].value }
+        }
+    }
+}
+
+fn Live.fire(mut l: Live, mut w: bxr.World, i: u64, r: u64) {
+    let rule = l.playing.does[i].rules[r]
+    if rule.done { return }
+    l.playing.does[i].rules[r].fired = true
+    if rule.once { l.playing.does[i].rules[r].done = true }
+    for k in rule.first..rule.first + rule.many {
+        let a = l.playing.does[i].acts[k]
+        match a.deed {
+            .Count => {
+                let c = a.counter.to_u64()
+                l.playing.counters[c].value = std.num.clamp(l.playing.counters[c].value + a.by, -MOST_COUNTED, MOST_COUNTED)
+                l.playing.told = next(l.playing.told)
+            }
+            .Sound => w.sound(a.sound, w.world_pos(l.playing.does[i].e), a.gain, a.pitch)
+            .Say => {
+                l.playing.does[i].says = k
+                l.playing.does[i].says_for = a.seconds
+                l.playing.told = next(l.playing.told)
+            }
+            .Go | .Turn | .Open | .Show => do_it(mut l.playing.does[i], a, k, rule.when == .Near)
+        }
+    }
+}
+
+fn do_it(mut d: Does, a: Act, k: u64, comes: bool) {
+    match a.deed {
+        .Go => {
+            // What goes for ever stops when it is set off again, and goes on after that.
+            if d.going.act == k && a.way != .Once { d.going.on = !d.going.on; return }
+            if d.going.act == k && d.going.on { return }
+            d.going = Going { on: true, act: k, at: d.going.at }
+        }
+        .Turn => {
+            if a.way == .Round {
+                d.turning.on = d.turning.act != k || !d.turning.on
+                d.turning.left = 0.0
+            } else {
+                let left = if d.turning.act == k { d.turning.left } else { 0.0 }
+                d.turning.left = std.f32.min(left + a.angle, a.angle * 4.0)
+                d.turning.on = true
+            }
+            d.turning.act = k
+        }
+        .Open => {
+            // Another way of opening waits until it is shut.
+            if d.opening.act != k && d.opening.t == 0.0 { d.opening = Opening { act: k } }
+            d.opening.goal = if comes { 1.0 } else { 1.0 - d.opening.goal }
+        }
+        .Show => {
+            let seen = match d.veil { .Not => d.rest.shown, .Hidden => false, .Shown => true }
+            d.veil = if a.show == 1 || a.show == 2 && !seen { .Shown } else { .Hidden }
+        }
+        .Sound | .Count | .Say => {}
+    }
+}
+
+// ── For whoever asks ───────────────────────────────────────────────────────────────────────────
+
+/// The rules in what `get` and `list` tell about a thing.
+fn Live.put_rules(l: Live, mut o: std.json.Writer, e: bxr.Entity, whole: bool) {
+    let i = l.rules_at(e)
+    if i == NOWHERE { return }
+    if whole { o.key("does"); put_raw(mut o, l.playing.does[i].source) } else { o.field_u64("rules", l.playing.does[i].rules.len()) }
+    if l.playing.does[i].veil == .Hidden { o.field_bool("hidden_by_its_rules_now", true) }
+    if l.playing.does[i].veil == .Shown && !l.playing.does[i].rest.shown { o.field_bool("shown_by_its_rules_now", true) }
+}
+
+/// In `describe`: how many things have rules, and the counters as they stand.
+fn Live.put_play(l: Live, mut o: std.json.Writer, w: bxr.World) {
+    let n: u64 = 0
+    for d in l.playing.does { if w.alive(d.e) { n += 1 } }
+    if n == 0 { return }
+    o.field_u64("things_with_rules", n)
+    // A picture of the world has it on it, so whoever asks for one has to know.
+    for d in l.playing.does { if d.says != NOWHERE && d.acts[d.says].web { o.field_bool("words_from_the_web", true); break } }
+    if l.playing.counters.is_empty() { return }
+    o.key("counters")
+    o.begin_object()
+    for c in l.playing.counters { let text = ""; put_whole(mut text, c.value); o.key(c.name); put_raw(mut o, text) }
+    o.end_object()
+}

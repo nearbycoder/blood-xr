@@ -111,7 +111,8 @@ test('several files at once: the good ones come in under free names, and the oth
 test('small things', () => {
   assert.equal(line('  a\r\n\tb\u2028c ', 9), 'a b c');
   assert.ok(empty({}) && empty(undefined) && empty({ version: 1, added: [], env: {} }));
-  assert.ok(!empty({ env: { fog: 1 } }) && !empty({ painted: [1] }));
+  assert.ok(!empty({ env: { fog: 1 } }) && !empty({ painted: [1] }) && !empty({ does: [1] }));
+  assert.throws(() => read({ ...full(), changes: { does: 'run this' } }), /can't be read/);
 });
 
 test('the shelf gives back what was put there, the last changed first', async () => {

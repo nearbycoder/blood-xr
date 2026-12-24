@@ -52,7 +52,7 @@ export class HomeWorlds {
     renameSync(making, file);
   }
 
-  #card(id) { return this.#brief(this.#file(id), ({ changed, gone, name, start, source }) => ({ id, changed, ...(gone && { gone }), name, start, source })); }
+  #card(id) { return this.#brief(this.#file(id), ({ changed, gone, name, web, start, source }) => ({ id, changed, ...(gone && { gone }), name, web, start, source })); }
 
   /** `{ id, changed, gone }` of each. `gone` is when it was thrown away. */
   list() {
@@ -69,7 +69,7 @@ export class HomeWorlds {
   /** `{ id, name, gone, sources }` of each that starts from `start`. `sources` are the builds it and its versions had. */
   from(start) {
     return this.list().map(({ id }) => this.#card(id)).filter((w) => w.start === start)
-      .map(({ id, name, gone, source }) => ({ id, name, gone, sources: [source ?? '', ...this.#sources(id)] }));
+      .map(({ id, name, web, gone, source }) => ({ id, name, web, gone, sources: [source ?? '', ...this.#sources(id)] }));
   }
 
   /** The text of one, or null. */
@@ -125,7 +125,7 @@ export class HomeWorlds {
     if (value.gone) this.#write(file, { id: which, at: value.at, name: '', gone: true });
     else {
       const { changes, code, saves, stand, source } = checked({ ...value, v: 1, start: 'blank' });
-      this.#write(file, { id: which, name: line(value.name, MOST.name), at: value.at, changes, code, saves, stand, source });
+      this.#write(file, { id: which, name: line(value.name, MOST.name), at: value.at, ...(value.web === true && { web: true }), changes, code, saves, stand, source });
     }
     // The oldest make room, as they do on the device.
     const all = this.versions(id).sort((a, b) => b.at - a.at);

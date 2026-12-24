@@ -446,6 +446,11 @@ export class Client extends EventTarget {
     return (panel?.shown ? panel : this.browse.shown ? this.browse : null)?.own.draws;
   }
 
+  /** Whether a label stands here, or a thing says something, that an agent wrote after it had read the web, see tools/live/foreign.mjs. */
+  get #marked() {
+    try { return /"web":true/.test(this.#app.x.command('{"op":"scene_plan"}')) || /"words_from_the_web":true/.test(this.#app.x.command('{"op":"describe"}')); } catch { return false; }
+  }
+
   #shoot() {
     const { renderer, x } = this.#app;
     const inside = this.#mode !== 0;
@@ -455,7 +460,7 @@ export class Client extends EventTarget {
         image: url.slice(url.indexOf(',') + 1), type: 'image/jpeg', width: copy.width, height: copy.height, mode: MODES[this.#mode],
         // It could have words of a stranger's on it, and whoever reads this should know. The conversation
         // on the panel counts too: it can show what the agent once read, after the agent has forgotten it.
-        ...(this.figures.any || (withPanel || !inside) && this.browse.shown || withPanel && this.log.lines.some((l) => l.web) ? { web: true } : {}),
+        ...(this.figures.any || (withPanel || !inside) && this.browse.shown || this.#marked || withPanel && this.log.lines.some((l) => l.web) ? { web: true } : {}),
         ...(this.#mode === 2 ? { note: 'The room itself is missing: a page is not allowed to see the cameras.' } : {}),
       }), fail);
     }
