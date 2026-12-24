@@ -115,6 +115,45 @@ final class Cutter {
         return inside > 0.01 && inside < 0.97 ? (m, "drawn") : nil
     }
 
+    /// The recogniser often opens a gap between two bars only halfway. What a gap reaches that has the plain
+    /// background's own colour is background too. It starts at gaps, never at the outline: there a white
+    /// thing on a white ground would be eaten away.
+    func open(_ m: inout [Float], _ p: Picture) {
+        let n = p.w * p.h, whole = CGRect(x: 0, y: 0, width: p.w, height: p.h)
+        let tw = max(8, p.w / 8), th = max(8, p.h / 8)
+        let ground = fill(p, inner(m.map { 1 - $0 }, p.w, p.h, max(1, max(p.w, p.h) / 300)), whole, tw, th)
+        func off(_ i: Int) -> Float {
+            let j = (min(i / p.w * th / p.h, th - 1) * tw + min(i % p.w * tw / p.w, tw - 1)) * 3
+            return max(abs(p.px[i * 4] - ground[j]), abs(p.px[i * 4 + 1] - ground[j + 1]), abs(p.px[i * 4 + 2] - ground[j + 2]))
+        }
+        // Plain, or its colour says nothing.
+        let clear = stride(from: 0, to: n, by: 7).filter { m[$0] < 0.02 }.map(off).sorted()
+        guard clear.count > 200, clear[clear.count * 9 / 10] < 12 else { return }
+        let near = max(12, clear[clear.count * 9 / 10] * 2)
+
+        var seen = m.map { $0 >= 0.5 }, gaps: [Int] = []
+        for i in 0..<n where !seen[i] {
+            var part = [i], at = 0, edge = false
+            seen[i] = true
+            while at < part.count {
+                let x = part[at] % p.w, y = part[at] / p.w
+                at += 1
+                if x == 0 || y == 0 || x == p.w - 1 || y == p.h - 1 { edge = true }
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] where nx >= 0 && ny >= 0 && nx < p.w && ny < p.h && !seen[ny * p.w + nx] {
+                    seen[ny * p.w + nx] = true; part.append(ny * p.w + nx)
+                }
+            }
+            if !edge { gaps += part }
+        }
+        var gone = [Bool](repeating: false, count: n), count = 0
+        while let i = gaps.popLast() {
+            guard i % p.w > 0 && i % p.w < p.w - 1 && i >= p.w && i < n - p.w else { continue }
+            for j in [i - 1, i + 1, i - p.w, i + p.w] where m[j] >= 0.5 && !gone[j] && off(j) < near { gone[j] = true; count += 1; gaps.append(j) }
+        }
+        guard count * 5 < m.filter({ $0 >= 0.5 }).count * 2 else { return }
+        for i in 0..<n where gone[i] { m[i] = 0 }
+    }
+
     /// How near each place of a part of the picture is. Larger is nearer; only the order means anything.
     func depths(_ image: CGImage, _ box: CGRect) -> (w: Int, h: Int, v: [Float])? {
         guard let depth, let part = image.cropping(to: box), let input = depth.modelDescription.inputDescriptionsByName.first,
@@ -159,7 +198,8 @@ final class Cutter {
         let t0 = now()
         let p = try Picture(ask.file)
         let t1 = now()
-        let (m, how) = mask(p, at: ask.at)
+        var (m, how) = mask(p, at: ask.at)
+        if how == "found" { open(&m, p) }
         let t2 = now()
 
         var x0 = p.w, y0 = p.h, x1 = -1, y1 = -1, area = 0.0

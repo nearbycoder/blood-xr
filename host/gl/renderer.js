@@ -248,6 +248,9 @@ export class GLRenderer {
     if (isSurface(abi, shade)) this.textures.needNoise();
   }
 
+  /** Makes what any world may turn out to need, at a moment when no frame waits for it. */
+  stock() { this.textures.needNoise(); }
+
   setTexture(id, source) {
     this.#texture = null;
     this.textures.set(id, source);

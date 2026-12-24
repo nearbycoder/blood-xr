@@ -68,6 +68,22 @@ test('the bar walks to each room, and the floor takes a click', async (t) => {
   assert.deepEqual(errors, []);
 });
 
+test('beside the pool the page shows somebody their own worlds', async (t) => {
+  const { page, errors } = await visit(t);
+  await press(page, [207, 500]);
+  const list = page.locator('blood-xr dialog[aria-labelledby="title"]');
+  await list.locator('.said', { hasText: 'None yet' }).waitFor();
+  assert.ok((await head(page))[2] > 4.7, 'and nobody went anywhere');
+  await shot(page, 'yours');
+  await list.getByRole('button', { name: 'Close' }).click();
+  // The same for a keyboard and a screen reader.
+  await page.getByRole('link', { name: 'Your worlds' }).focus();
+  await page.keyboard.press('Enter');
+  await list.waitFor();
+  assert.equal(new URL(page.url()).hash, '');
+  assert.deepEqual(errors, []);
+});
+
 test('W walks, a drag turns, and walls hold', async (t) => {
   const { page, errors } = await visit(t);
   const [, , , fx] = await head(page);
@@ -237,6 +253,21 @@ test('controllers teleport, open the list of rooms and choose one', async (t) =>
   await arrive(page, 4.55, -16);
   await page.waitForTimeout(700);
   await shot(page, 'vr-workshop');
+  assert.deepEqual(errors, []);
+});
+
+test('beside the pool the headset\'s menu shows somebody their own worlds', async (t) => {
+  const { page, errors } = await wear(t, 'immersive-vr');
+  await page.waitForFunction(() => app.menu);
+  await aim(page, 'controllers.right', [0.2, 1.3, -0.2], [-1.95, 0.99, -2.7]);
+  await page.waitForTimeout(400);
+  await shot(page, 'vr-yours-aim');
+  assert.ok(!(await page.evaluate(() => app.menu.open)));
+  await button(page, 'right', 'trigger');
+  await page.waitForFunction(() => app.menu.open);
+  await page.waitForTimeout(700);
+  await shot(page, 'vr-yours');
+  assert.ok(await page.evaluate(() => Boolean(app.xr) && location.hash === ''));
   assert.deepEqual(errors, []);
 });
 

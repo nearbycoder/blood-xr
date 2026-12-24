@@ -17,12 +17,15 @@ import { fileURLToPath } from 'node:url';
 import { BROWSER, MENU } from '../build.mjs';
 import { BrowseService } from './browse/service.mjs';
 import { Builder } from './builder.mjs';
+import { Early } from './early.mjs';
+import { send } from './pack.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
 import { experiences } from './files.mjs';
 import { Pairing } from './pairing.mjs';
 import { forEar } from '../../host/live/ear.js';
 import { LONGEST, Voice } from './voice.mjs';
 import { Choices, LIST, VOICES } from './voices.mjs';
+import { HomeWorlds, answer as worldsAnswer } from './worlds.mjs';
 import { accept } from './ws.mjs';
 
 export const LOOPBACK_PORT = 8091;
@@ -50,9 +53,9 @@ export class Bridge extends EventEmitter {
     return bridge;
   }
 
-  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map(); #choices; #speaking = new Map(); #excuse = '';
+  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map(); #choices; #speaking = new Map(); #excuse = ''; #early = null;
 
-  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true, voice, browse } = {}) {
+  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true, ahead = false, voice, browse } = {}) {
     super();
     this.root = realpathSync(root);
     this.wifi = wifi;
@@ -61,6 +64,8 @@ export class Bridge extends EventEmitter {
     this.builder = new Builder(this.root);
     this.voice = new Voice(home);
     this.library = new Library(home);
+    // Worlds are the person's, not live editing's, so they are where somebody would look for them.
+    this.worlds = new HomeWorlds(home === join(homedir(), '.blood-xr', 'live') ? join(home, '..', 'worlds') : join(home, 'worlds'));
     this.browse = new BrowseService(this, home, browse);
     this.voice.speaker.on('news', (text) => this.emit('voice', text));
     this.voice.speaker.on('state', () => this.#voicesChanged());
@@ -74,6 +79,7 @@ export class Bridge extends EventEmitter {
     if (experience && !known.includes(experience)) throw new Error(`There is no experience "${experience}". Found: ${known.join(', ')}.`);
     this.experience = experience ?? (known.includes('hello') ? 'hello' : known[0]);
     if (watch) for (const folder of ['demos', 'engine']) this.#stops.push(this.builder.watch(folder, (f, p) => this.#saved(f, p)));
+    if (ahead) this.#early = new Early(this.builder, () => experiences(this.root));
   }
 
   // ── Listening ──
@@ -163,6 +169,7 @@ export class Bridge extends EventEmitter {
     this.browse.close();
     for (const t of this.#timers) clearInterval(t);
     for (const stop of this.#stops) stop();
+    this.#early?.stop();
     this.voice.close();
     for (const ws of this.#sockets) ws.close(1001);
     this.#front.close();
@@ -202,12 +209,16 @@ export class Bridge extends EventEmitter {
       return void res.writeHead(401, { 'content-type': TYPES['.html'], 'content-security-policy': PAIR_POLICY }).end(PAIR_PAGE);
     }
     if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res, device);
+    if (path === '/live/worlds' || path.startsWith('/live/worlds/')) {
+      const [status, text] = await worldsAnswer(this.worlds, req, path, this.#origin(req));
+      return void res.writeHead(status, { 'content-type': TYPES['.json'], ...(status === 413 && { connection: 'close' }) }).end(text);
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') return void res.writeHead(405).end();
     if (path === '/live/me') return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ name: device.name }));
     // Compiling holds a world's file back for as long as it takes. The page that waits says so meanwhile.
     if (path.startsWith('/live/building/')) {
       const name = path.slice('/live/building/'.length);
-      return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ building: experiences(this.root).includes(name) && !this.builder.good.has(name) }));
+      return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ building: experiences(this.root).includes(name) && !this.builder.ready(name) }));
     }
     if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
     if (path.startsWith('/live/plucked/')) return this.#plucked(path, res);
@@ -336,12 +347,13 @@ export class Bridge extends EventEmitter {
     const missing = () => void res.writeHead(404).end('Not found');
     if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
     const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
-    let body;
+    let body, tag;
     if (wasm === MENU || wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
       const build = await this.builder.current(wasm);
       if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
       res.setHeader('x-bxr-build', build.id);
       body = build.bytes;
+      tag = build.id;
     } else {
       try {
         let file = realpathSync(join(this.root, path));
@@ -356,7 +368,7 @@ export class Bridge extends EventEmitter {
       } catch { return missing(); }
       if (extname(path) === '.html') body = withLive(body.toString('utf8'), this.hosting, [this.voice.available && 'hear', this.voice.speaks && 'speak'].filter(Boolean).join(' '));
     }
-    res.writeHead(200, { 'content-type': TYPES[extname(path)] }).end(req.method === 'HEAD' ? undefined : body);
+    return send(req, res, body, { path, type: TYPES[extname(path)], tag });
   }
 
   // ── Pages ──
@@ -524,8 +536,11 @@ export class Bridge extends EventEmitter {
       try { if (readFileSync(join(this.root, file), 'utf8') === this.#written.get(file)) return; } catch { return; }
       this.#written.delete(file);
     }
-    if (folder === 'engine') this.builder.good.delete(BROWSER);
     const name = folder === 'demos' ? path.split(sep)[0] : null;
+    if (file.endsWith('.blood')) {
+      this.builder.changed(name);
+      this.#early?.soon();
+    }
     const running = new Set(this.peers.map((p) => p.experience).filter((e) => !name || e === name));
     if (!file.endsWith('.blood')) {
       for (const p of this.peers) if (running.has(p.experience) && name) p.ws.send(JSON.stringify({ type: 'note', text: `${path.split(sep).slice(1).join('/')} changed. Reload the page to see it.` }));

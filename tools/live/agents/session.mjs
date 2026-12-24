@@ -50,7 +50,7 @@ export class Session {
     const session = this;
     this.#tools = createTools(bridge, {
       ask: (request) => on.ask(this, request), say: (text, tool) => this.#aside(text, tool), use: on.settings && ((settings) => on.settings(settings)), background: on.background?.(this),
-      before: () => this.#growing.settle(), at: async () => this.#files(await this.place), here: (peer) => this.job?.here(peer),
+      before: () => this.#growing.settle(), at: async () => this.#files(await this.place), here: (peer) => this.job?.here(peer), away: () => this.job !== null,
       by: () => this.job?.id ?? null,
       wrote: (name, path, text, old) => {
         this.#context.wrote(name, path, text);

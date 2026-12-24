@@ -3,7 +3,7 @@
 // others changed meanwhile can be told apart, file by file. Where the disk can share the files between
 // copies, as on a Mac, this takes half a second and no room.
 import { execFile } from 'node:child_process';
-import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { cp, mkdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 
@@ -50,7 +50,12 @@ function differences(a, b, but) {
 /** Puts `bytes` at `path`, or takes the file away for null. In one step, so that nobody reads half of it. */
 function place(root, path, bytes, mode) {
   const file = join(root, path);
-  if (bytes === null) return rmSync(file, { force: true });
+  if (bytes === null) {
+    rmSync(file, { force: true });
+    // A folder that was made for it goes with it: a world is told by its folder.
+    try { for (let at = dirname(file); at.startsWith(`${root}${sep}`); at = dirname(at)) rmdirSync(at); } catch { /* there is more in it, or it has gone */ }
+    return;
+  }
   mkdirSync(dirname(file), { recursive: true });
   // A folder can be a link to somewhere else.
   if (!`${realpathSync(dirname(file))}${sep}`.startsWith(`${realpathSync(root)}${sep}`)) throw new CopyFault(`${path} leads out of the project.`);

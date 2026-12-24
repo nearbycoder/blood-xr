@@ -1,6 +1,6 @@
 // Keeping a model: as text in the code of an experience, and in the person's own library.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -79,4 +79,23 @@ test('a scene is edited like the rest: after the drafts, and with the models of 
   order.length = 0;
   assert.ok((await call('world_edit', { operations: [{ op: 'scene', preset: 'factory' }] })).isError);
   assert.deepEqual(order, ['settled', 'edit', 'after'], 'also when it goes wrong');
+});
+
+test('work in the background takes nobody to another world, and conversations do', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'bxr-away-'));
+  try {
+    mkdirSync(join(root, 'demos'));
+    let away = true;
+    const did = [];
+    const bridge = { root, on() {}, peers: [], choose: () => [{ name: 'page' }], async ask(_peer, method, params) { did.push(params.do); return { ok: true }; } };
+    const { call } = createTools(bridge, { away: () => away });
+    const worlds = async (args) => { const r = await call('worlds', args); return r.isError ? 'no' : 'yes'; };
+    const every = [{ do: 'new' }, { do: 'open', world: 'a' }, { do: 'back', version: 'b' }, { do: 'rename', name: 'c' }, { do: 'delete' }, { do: 'restore', world: 'd' }, { do: 'save', name: 'e' }];
+    for (const args of every) assert.equal(await worlds(args), 'no', args.do);
+    for (const args of [{ do: 'list' }, { do: 'save', version: 'before' }, { do: 'copy', name: 'f' }]) assert.equal(await worlds(args), 'yes', args.do);
+    assert.deepEqual(did, ['list', 'save', 'copy']);
+    // What began as a conversation can go on in the background, and the other way round.
+    away = false;
+    for (const args of every) assert.equal(await worlds(args), 'yes', args.do);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

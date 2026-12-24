@@ -82,14 +82,17 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `engine/menu` | `bxr.menu` | The menu in every headset session. Built by itself, to `dist/menu.wasm` |
 | `engine/model` | `bxr.model` | Detailed objects from a description in JSON, made a little each frame: [MODELS.md](MODELS.md) |
 | `engine/live` | `bxr.live` | Lets an agent read, change and undo things in a running world |
+| `engine/solid` | `bxr.solid` | Bodies in an experience's own physics for what edits added: [Things with weight](AGENTS-IN-WORLD.md#things-with-weight) |
 | `engine/sculpt` | `bxr.sculpt` | Makes a thing for a headset of a block of numbers that says how solid each place is. The live server runs it, see [Whole things](AGENTS-IN-WORLD.md#whole-things) |
 | `engine/browse` | `bxr.browse` | The web browser that stands in a world. An instance of its own beside the experience, see [Bring things in from the web](AGENTS-IN-WORLD.md#bring-things-in-from-the-web) |
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
-| `host/worlds` | | Worlds that somebody made for themselves, and the browser storage they are in, see [Worlds of your own](WORLDS.md) |
+| `host/worlds` | | Worlds that somebody made for themselves, and the browser storage they are in, see [Worlds of your own](WORLDS.md). `host/live/home.js` and `tools/live/worlds.mjs` keep them on a person's own server too |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/start.js`, `host/start-worker.js` | | Sets a world up in a worker, away from the page's thread |
-| `host/wait.js` | `engine/menu/wait.blood` | The room between worlds |
+| `host/modules.js`, `host/ahead.js` | `World.expect` | Compiled worlds that are kept, and worlds got ready before anybody goes there |
+| `host/wait.js`, `host/title.js` | `engine/menu/wait.blood` | The room between worlds, and the picture of a name in it |
+| `tools/live/early.mjs`, `tools/live/pack.mjs` | | The live server's builds ahead of time, and how it packs what it sends |
 | `host/gl`, `host/gpu` | | Renderers |
 | `host/xr` | | Sessions, device profiles, input |
 | `host/flat`, `host/audio`, `host/assets` | | Page controls, sound, loading |
@@ -97,7 +100,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/menu.js`, `host/settings.js`, `host/choices.js` | | The menu's other half, what people chose, and the same choices on a page |
 
 Engine packages depend on `math`, `bxr.abi`, `bxr.geo`, `bxr.input` and `bxr`, and never on each
-other beyond that. The exceptions are `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
+other beyond that. The exceptions are `bxr.solid`, which lets hands use what is in `bxr.phys`, `bxr.live`, whose panel uses `bxr.ui` and whose model operation uses
 `bxr.model`, `bxr.menu`, whose pages are made with `bxr.ui`, and `bxr.browse` and `bxr.sculpt`. No experience
 contains the last three.
 
@@ -216,11 +219,12 @@ the next frame. What it bounces onto its neighbours, and its reflection, change 
 `host/run.js` puts these together, and is all a page needs:
 
 ```js
-const app = await run(canvas, wasmUrl, { renderer, font, controls, home, menu, onError, onLeave, onNavigate });
+const app = await run(canvas, wasmUrl, { renderer, font, controls, home, menu, onOpening, onError, onLeave, onNavigate });
 app.enter('immersive-vr' | 'immersive-ar')      // straight from a click; rejects with a SessionError
 app.leave()
 await app.see(true)                             // the person's own room, with the menu; false brings the world back
 app.open(wasmUrl)                               // swap the experience, keeping any headset session
+app.expect(url)                                 // gets the world on that page ready, while in a headset
 app.travel(name, look)                          // the same by way of the room between worlds; `look` finds out what to open
 app.back(), app.goHome()                        // to the last experience, or the one that leads to them all
 app.dispose()
@@ -255,7 +259,7 @@ room into the world in place, and running it twice on the same poses would move 
 A headset replaces a page that sends no frames with its own waiting place, and setting a world up can take
 longer than that. So in a session there is always a frame, and the page's thread never sets a world up.
 
-- **Starting.** `start(response)` in `host/start.js` compiles the module, and a worker makes an instance of
+- **Starting.** `startModule(module)` in `host/start.js` sets a compiled module up: a worker makes an instance of
   it, runs `bxr_boot` and sends its memory over in 1 MB pieces. The page makes a second instance and writes
   them in; nothing runs twice. This works because a world keeps nothing outside its memory: it imports
   nothing, its stack pointer is back where it began between calls, and its function table never changes.
@@ -263,14 +267,29 @@ longer than that. So in a session there is always a frame, and the page's thread
   moment there are two copies of the new world's memory, and the old world's.
 - **The room.** `host/wait.js` says how dark it is and what is going on, in `IN_WAIT`, and the menu's instance
   draws it over whatever else there is. The old world goes dark in 0.22 s. After 0.35 s the room shows the
-  new one's name and what is happening, with sizes only where the server gave them. Meanwhile the renderers
-  are given a stand-in without a world in it (`x.blank`). In AR the person's own room stays in sight.
-- **Arriving.** Behind the dark the new world runs one frame of no time, hands over its meshes for 4 ms of
-  each frame (`x.syncSome`), waits for its shaders (`renderer.prepare(x)` says how many are left) and for
-  what it can show of its files, and is drawn three times. Then the dark clears, and the address changes.
+  new one's name and what is happening, with sizes only where the server gave them. A world that is ready
+  sooner opens from a blink of 0.05 s and no room (`wait.hurry`). Meanwhile the renderers are given a stand-in
+  without a world in it (`x.blank`), lit by the light the menu sets in its own `env`. In AR there is no pool,
+  since there is a floor to see. The name is a picture the browser draws, so it can be in any script. Texture
+  numbers from `TEX_OVERLAY` up are the host's own, and stay when a world leaves.
+- **Arriving.** Behind the dark the new world runs one frame of no time, hands over its meshes for 6 ms of
+  each frame (`x.syncSome`), or 11 ms while there is nothing but the dark to see, waits for its shaders
+  (`renderer.prepare(x)` says how many are left) and for what it can show of its files. The room goes, the
+  world is drawn twice, and then the dark clears. The address has changed.
+- **Before anybody goes.** A world that knows where somebody is likely to go says so with
+  `w.expect("../heart/")`, as the Atrium does for the way they point at or stand before, and the menu does for
+  its buttons. The host then fetches and compiles that world and sets it up in the worker, one at a time, and
+  keeps it for a minute. Nothing of it touches the page's thread until they go. The last 6 compiled worlds are
+  kept for as long as the page is open, and used again if the server says they are still the same.
+- **Entering while the page loads.** "Enter VR" works from the first moment, and leads into the room. AR waits
+  for the world, because what to ask the headset for is up to that. `onOpening` in the options of `run` is when
+  the app can be entered.
 - **Going back.** The old world is kept as it stands until then. If the new one can't be had, or stops
   before it has been seen, the room says why, with "Return" and "Try again". ☰ offers to return at any
   time, and after 12 s the menu comes up by itself. No time has passed in the old world.
+- **The live server.** It sends code packed with Brotli and an `ETag`, so what a headset has already isn't sent
+  again. After it starts, and 6 s after the last save, it builds every world that has changed, one at a time and
+  at low priority, so that few have to be waited for.
 
 ## The menu
 
@@ -314,6 +333,10 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   `World.go_home`.
 - **Things.** "Change things" turns on [changing by hand](CHANGING.md), and the menu goes away once that is
   ready. "Put everything back" takes two presses.
+- **Your worlds.** The menu asks for [people's own worlds](WORLDS.md) with `EVENT_NAVIGATE` and an address
+  that starts with `#worlds/`, and `host/worlds/menu.js` answers with `bxr_restore` under `@worlds`: how many
+  there are, up to six names, and which of them have a picture. The pictures go to the renderer as one
+  texture, `TEX_CARDS`, which the host keeps when the world's own textures go. Names are only ever drawn.
 - **Words stay sharp.** While it is open `app.reading` is true, which holds foveation to one step at any
   level of picture. The agent's panel sets `app.reading` for itself, and neither undoes the other.
 - **Out of the way.** `WANT_MENU_RIGHT` puts the drop on the right hand, for a world with something on

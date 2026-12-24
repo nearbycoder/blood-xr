@@ -53,6 +53,7 @@ pub struct Menu {
     world: bxr.World
     tracker: bxr.input.Tracker
     pages: Pages
+    yours: Yours
     hands: Hands
     reach: [Reach; 2] = [Reach {}; 2]
     wrist: Wrist = Wrist {}
@@ -84,6 +85,10 @@ pub struct Menu {
     /// B or Y was down in the last frame.
     second: bool = false
     rated: f32 = 0.0
+    /// The way out that a hand points at, one of `bxr.abi.SOON_*`, or from `OWN` on a world of the person's own. 0
+    /// for none. And for how long.
+    way: u32 = 0
+    way_for: f32 = 0.0
 }
 
 pub fn Menu.new() -> Menu {
@@ -116,11 +121,12 @@ pub fn Menu.new() -> Menu {
     pool_wet.dim(mut w, 0.5)
     let veil = hidden(mut w, ball, look.veil)
     let pages = Pages.new(mut w, look)
+    let yours = Yours.new(mut w, look)
     let hands = Hands.new(mut w, look)
     let wait = Wait.new(mut w, look)
     drop_name.set(mut w, "Menu")
     let holder = bxr.ui.Holder.new(mut w, look.kit, bxr.ui.HolderStyle { width: WIDE, rise: HANGS, control: 0.044, space: .Room, follow: FOLLOW })
-    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, hands, drop, drop_name, pool: pool_wet, veil, hint, wait, told, holder }
+    Menu { world: w, tracker: bxr.input.Tracker.new(), pages, yours, hands, drop, drop_name, pool: pool_wet, veil, hint, wait, told, holder }
 }
 
 pub fn Menu.is_open(m: Menu) -> bool { m.open }
@@ -155,12 +161,14 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
     let f = bxr.input.Frame.decode(input)
     m.tracker.update(f)
     m.know(f, state)
+    if m.open && m.yours.heard && m.pages.page == .Yours { m.lay_out() }
     if m.wait.offers() && !m.open { m.turn(f, input, true) }
     if m.open && m.pages.page == .Waiting { if !m.wait.on() { m.turn(f, input, false) } else if news { m.lay_out() } }
     if asked { m.turn(f, input, !m.open) }
     if (state & bxr.abi.MENU_OPEN) != 0 {
         // The room may have begun somewhere else since it was opened.
         if m.open { m.arrive(f, input) } else { m.turn(f, input, true) }
+        if m.yours.wanted && !m.wait.on() { m.go(.Yours) }
     }
     if (state & bxr.abi.MENU_CLOSE) != 0 && m.open { m.turn(f, input, false) }
     // There is nothing to change while the menu is in the way. Until then it says how that is going.
@@ -170,6 +178,7 @@ pub fn Menu.step(mut m: Menu, input: [f32]) -> (u32, bool) {
         m.carry(f, input)
         m.pages.slide.fresh = std.f32.max(m.pages.slide.fresh - dt, 0.0)
         for i in 0..2u64 { m.serve(f, input, i, hand) }
+        m.look_ahead(dt)
     } else {
         for i in 0..2u64 { m.wait_at_wrist(f, input, i, hand) }
     }
@@ -209,6 +218,7 @@ priv fn Menu.know(mut m: Menu, f: bxr.input.Frame, state: u32) {
 
 priv fn Menu.lay_out(mut m: Menu) {
     if m.pages.page == .Waiting { m.pages.waiting(mut m.world, m.wait, m.known.ar) } else { m.pages.fill(mut m.world, m.known) }
+    if m.pages.page == .Yours { m.yours.lay(mut m.pages, mut m.world, m.known) } else { m.yours.hide(mut m.world) }
     m.rated = 0.0
     m.stirred = true
     m.written = false
@@ -264,6 +274,7 @@ priv fn Menu.stand_at(mut m: Menu, pose: bxr.input.Pose, size: f32) {
 
 priv fn Menu.put_away(mut m: Menu) {
     m.pages.hide(mut m.world)
+    m.yours.hide(mut m.world)
     m.pool.show(mut m.world, false)
     m.holder.show(mut m.world, false)
 }
@@ -277,6 +288,7 @@ priv fn Menu.turn(mut m: Menu, f: bxr.input.Frame, input: [f32], open: bool) {
     for i in 0..2u64 { m.reach[i].over = NOTHING; m.reach[i].armed = NOTHING }
     if open {
         m.pages.page = if m.wait.on() { .Waiting } else { .Root }
+        if m.yours.wanted && !m.wait.on() { m.pages.page = .Yours; m.yours.begin(mut m.world) }
         m.pages.forget()
         m.pool.show(mut m.world, true)
         m.lay_out()
@@ -297,6 +309,7 @@ priv fn Menu.second_button(mut m: Menu, f: bxr.input.Frame, input: [f32]) {
 
 priv fn Menu.go(mut m: Menu, page: Page) {
     m.pages.page = page
+    if page == .Yours { m.yours.begin(mut m.world) }
     m.pages.forget()
     m.lay_out()
 }
@@ -460,6 +473,28 @@ priv fn Menu.serve(mut m: Menu, f: bxr.input.Frame, input: [f32], i: u64, wearer
     if m.pages.page != page { m.reach[i].armed = NOTHING }
 }
 
+/// Seconds a hand rests on a way out before what is behind it is got ready.
+const LINGERS: f32 = 0.12
+const OWN: u32 = 16
+
+priv fn Menu.look_ahead(mut m: Menu, dt: f32) {
+    let way: u32 = 0
+    for i in 0..2u64 {
+        match m.pages.act_of(m.reach[i].over) {
+            .Back => { way = bxr.abi.SOON_BACK }
+            .Home => { way = bxr.abi.SOON_HOME }
+            .Ask(.New) => { way = OWN }
+            .Ask(.Open(n)) => { way = OWN + 1 + n.to_u32() }
+            _ => {}
+        }
+    }
+    let before = if way == m.way { m.way_for } else { 0.0 }
+    m.way = way
+    m.way_for = before + dt
+    if way == 0 || before >= LINGERS || m.way_for < LINGERS { return }
+    if way < OWN { m.world.expect_way(way) } else { likely(mut m.world, if way == OWN { .New } else { .Open((way - OWN - 1).to_u64()) }) }
+}
+
 priv fn Menu.act(mut m: Menu, f: bxr.input.Frame, input: [f32], a: Act) {
     match a {
         .Nothing | .Slide => {}
@@ -470,6 +505,7 @@ priv fn Menu.act(mut m: Menu, f: bxr.input.Frame, input: [f32], a: Act) {
         .Room => m.world.see_room(true)
         .World => m.world.see_room(false)
         .Open(page) => m.go(page)
+        .Ask(wish) => ask(mut m.world, wish)
         .Choose(choice, value) => m.world.choose(choice, value.to_f32())
         .Edit => {
             let on = m.known.has(bxr.abi.MENU_EDITING)
@@ -550,9 +586,12 @@ priv fn Menu.draw(mut m: Menu, f: bxr.input.Frame, input: [f32], dt: f32, wearer
     let scale = m.size * (if m.grown >= 1.0 { 1.0 } else { 1.0 - g * g * g * 0.6 + std.f32.sin(m.grown * std.f32.PI) * 0.05 })
     m.pool.place(mut m.world, m.base, math.Vec3.splat(scale))
     m.pages.place(mut m.world, m.base, scale)
+    if m.pages.page == .Yours { m.yours.place(m.pages, mut m.world, m.base, scale) }
     if m.written { return }
     m.written = m.grown >= 1.0
-    m.pages.write(mut m.world, if m.written { m.base } else { away(f.head) }, m.size)
+    let base = if m.written { m.base } else { away(f.head) }
+    m.pages.write(mut m.world, base, m.size)
+    if m.pages.page == .Yours { m.yours.write(m.pages, mut m.world, base, m.size) }
 }
 
 /// Where words wait until the pool has grown: behind the person.

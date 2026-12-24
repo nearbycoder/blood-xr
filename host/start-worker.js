@@ -9,6 +9,7 @@ const AHEAD = 3;
 
 let spare = [];
 let returned = null;
+let wanted = null;
 
 /** An empty piece, once there is one. */
 async function piece() {
@@ -22,11 +23,13 @@ const empty = (bytes) => {
   return true;
 };
 
-async function start({ module, saved, snapshot, only }) {
+async function start({ module, saved, snapshot, only, later }) {
   const x = Experience.of(module);
   for (const [key, value] of saved) x.restore(key, value);
   const first = snapshot && typeof x.e.bxr_snapshot === 'function' ? x.snapshot() : null;
   if (only) return void postMessage({ done: true, first }, first ? [first.buffer] : []);
+  // Set up ahead of time, it stays here until somebody goes there.
+  if (later) await new Promise((done) => { wanted = done; postMessage({ ready: true }); });
   // Growing in between would move everything, and nothing grows it from here on.
   const { buffer } = x.e.memory;
   postMessage({ booted: x.booted, bytes: buffer.byteLength });
@@ -45,6 +48,7 @@ async function start({ module, saved, snapshot, only }) {
 }
 
 onmessage = ({ data }) => {
+  if (data.wanted) return void wanted?.();
   if (data.piece) {
     spare.push(data.piece);
     returned?.();

@@ -306,12 +306,9 @@ class GPURenderer {
       this.materials[i] = undefined;
       for (const set of this.pipelineSets) set.byMaterial[i] = null;
     }
-    this.textures.forEach((texture, id) => id !== abi.TEX_FONT && texture.destroy());
-    for (const list of [this.textures, this.#sources]) {
-      const font = list[abi.TEX_FONT];
-      list.length = 0;
-      if (font) list[abi.TEX_FONT] = font;
-    }
+    const shared = (id) => id === abi.TEX_FONT || id >= abi.TEX_OVERLAY;
+    this.textures.forEach((texture, id) => shared(id) || texture.destroy());
+    for (const list of [this.textures, this.#sources]) list.forEach((_, id) => { if (!shared(id)) delete list[id]; });
     this.drawCount = 0;
     this.epoch++;
   }
@@ -420,6 +417,9 @@ class GPURenderer {
     const at = base * MATERIAL_BYTES;
     this.device.queue.writeBuffer(this.materialBuffer, at, data, at / 4, (count * MATERIAL_BYTES) / 4);
   }
+
+  /** Makes what any world may turn out to need, at a moment when no frame waits for it. */
+  stock() { this.#needNoise(); }
 
   /** Makes the pattern that surfaces share, the first time a material asks for it. */
   #needNoise() {

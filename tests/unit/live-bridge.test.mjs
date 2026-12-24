@@ -130,6 +130,26 @@ test('a paired device still gets no hidden files, nothing outside, and cannot wr
   assert.equal((await get('/%zz')).status, 400);
 });
 
+test('people\'s own worlds go to paired devices only, and come from our own pages only', async (t) => {
+  const { bridge, cookie, host } = await start(t);
+  const id = 'abcdefabcdef', path = `/live/worlds/${id}`;
+  const world = JSON.stringify({ v: 1, id, name: 'Harbour', start: 'blank', changed: 5, made: 5 });
+  const send = (method, headers, body, to = path) => ask(bridge, to, { method, headers, body });
+  const ours = { cookie, origin: `http://${host}`, 'content-type': 'application/json' };
+  assert.equal((await send('PUT', { ...ours, cookie: '' }, world)).status, 401);
+  assert.equal((await send('GET', {}, undefined, '/live/worlds')).status, 401);
+  for (const origin of ['http://evil.example', 'null', '']) assert.equal((await send('PUT', { ...ours, origin }, world)).status, 403);
+  assert.equal((await send('GET', { cookie }, undefined, '/live/worlds')).text, '[]');
+  assert.equal((await send('PUT', ours, world)).status, 200);
+  assert.equal((await send('GET', { cookie }, undefined, '/live/worlds')).text, `[{"id":"${id}","changed":5}]`);
+  const got = await send('GET', { cookie });
+  assert.equal(JSON.parse(got.text).name, 'Harbour');
+  assert.deepEqual([got.headers['content-type'], got.headers['x-content-type-options'], got.headers['cache-control']], ['application/json', 'nosniff', 'no-store']);
+  assert.equal((await send('PUT', ours, world, '/live/worlds/..%2f..%2fdevices')).status, 404);
+  assert.equal((await send('DELETE', { ...ours, origin: 'http://evil.example' }, undefined, `${path}?since=5`)).status, 403);
+  assert.ok(bridge.worlds.get(id));
+});
+
 test('a socket that breaks the rules is closed with the reason', async (t) => {
   const { bridge, cookie, host } = await start(t);
   const open = async () => (await ask(bridge, '/live/socket', upgrade(`http://${host}`, { cookie }))).socket;

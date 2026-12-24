@@ -15,7 +15,11 @@ export function copyView(renderer, x, canvas, { size, draws, shape, inside = x.i
     canvas.height = Math.round(canvas.width / aspect);
     const all = x.out[abi.OUT_DRAWS];
     if (draws !== undefined) x.out[abi.OUT_DRAWS] = draws;
+    // Nor is the menu part of the world.
+    const { overlay } = renderer;
+    renderer.overlay = null;
     renderer.drawFlat(x);
+    renderer.overlay = overlay;
     x.out[abi.OUT_DRAWS] = all;
   }
   let [w, h] = [canvas.width, canvas.height];

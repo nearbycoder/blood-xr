@@ -33,6 +33,10 @@ const HALT = Symbol('halt');
 
 export class JobFault extends Error {}
 
+/** Where the code of a world is in the project, and whose code a file is, if it is one world's. */
+const folderOf = (name) => `demos/${name}`;
+const ownerOf = (file) => /^demos\/([^/]+)\//.exec(file)?.[1];
+
 const clip = (text, n) => { const s = visible(String(text ?? '')).replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s; };
 /** Its first sentence, for a list or for the ear. */
 const sentence = (text, n = 140) => clip(/^[^]*?[.!?](?=\s|$)/.exec(String(text ?? '').trim())?.[0] ?? text, n);
@@ -353,7 +357,7 @@ export class Jobs {
       const names = job.names = this.#touched(files, job);
       for (const name of names) {
         const built = await job.builder.build(name);
-        if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, demos/${name} does not compile.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there. ${then}`;
+        if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, ${folderOf(name)} does not compile.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there. ${then}`;
       }
       if (job.stopping) return HALT;
       if (!job.now && await this.#busy(job)) return LATER;
@@ -381,7 +385,7 @@ export class Jobs {
   /** The experiences whose code these files are part of. */
   #touched(files, job) {
     const all = experiences(job.copy.root), code = files.filter((f) => f.endsWith('.blood'));
-    const own = code.map((f) => /^demos\/([^/]+)\//.exec(f)?.[1]).filter(Boolean);
+    const own = code.map(ownerOf).filter(Boolean);
     const shared = code.some((f) => f.startsWith('engine/')) ? [job.experience, ...this.#bridge.peers.map((p) => p.experience)] : [];
     return [...new Set([...own, ...shared])].filter((n) => all.includes(n));
   }
@@ -452,7 +456,7 @@ export class Jobs {
       const left = job.built ? await this.#unbuild(job) : '';
       let files = [];
       if (job.files.length) try { files = await this.#copy(job).takeBack((file, text) => { if (file.endsWith('.blood')) this.#bridge.wroteFile(file, text); }); } catch (e) { throw e instanceof CopyFault ? new ToolFault(e.message) : e; }
-      const open = new Set(this.#bridge.peers.map((p) => p.experience)), names = new Set(files.map((f) => /^demos\/([^/]+)\//.exec(f)?.[1]));
+      const open = new Set(this.#bridge.peers.map((p) => p.experience)), names = new Set(files.map(ownerOf));
       const failed = [];
       for (const name of open) if (names.has(name) || files.some((f) => f.startsWith('engine/'))) { const r = await this.#bridge.rebuild(name); if (!r.ok) failed.push(r.diagnostics); }
       job.set('undone');
@@ -541,7 +545,7 @@ export class Jobs {
 /** The first turn of a job: the task, then all that the agent it comes from was given. */
 function jobPrompt(job, { pointing, world, code }) {
   const said = job.message.text === job.task ? '' : `What they said themselves:\n${job.message.text}\n\n`;
-  return `The person wants this done in the background, "${job.title}":\n${job.task}\n\n${said}${job.before ? `The end of the conversation it comes from:\n${job.before}\n\n` : ''}${code ? `${code}\n\n` : ''}Where they were and what they pointed at, from the running world:\n${fromWorld({ experience: `demos/${job.experience}`, ...(world ? { world } : {}), pointing: pointing ?? job.message.pointing }).text}
+  return `The person wants this done in the background, "${job.title}":\n${job.task}\n\n${said}${job.before ? `The end of the conversation it comes from:\n${job.before}\n\n` : ''}${code ? `${code}\n\n` : ''}Where they were and what they pointed at, from the running world:\n${fromWorld({ experience: folderOf(job.experience), ...(world ? { world } : {}), pointing: pointing ?? job.message.pointing }).text}
 
 Unless all of it is done by then, begin with a first version that they see in about three minutes. Read only what that needs. Change numbers, shapes and materials in the code that is there, some 60 lines at most, and write no whole file again before it is in: rebuild with "show" and "say". The large parts come after that, one at a time, each shown when it works.`;
 }

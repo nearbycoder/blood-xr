@@ -32,9 +32,9 @@ export function serve(port = 0) {
         path = join(path, 'index.html');
       }
       const file = join(root, path);
-      const { size } = await stat(file);
+      const { size, mtimeMs } = await stat(file);
       const type = TYPES[extname(path)] ?? 'application/octet-stream';
-      res.writeHead(200, { 'content-type': type, 'content-length': size, 'cache-control': 'no-store' });
+      res.writeHead(200, { 'content-type': type, 'content-length': size, 'cache-control': 'no-store', etag: `"${mtimeMs.toString(36)}-${size}"` });
       if (req.method === 'HEAD') res.end();
       else createReadStream(file).on('error', () => res.destroy()).pipe(res);
     } catch {

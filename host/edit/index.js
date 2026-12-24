@@ -66,6 +66,13 @@ export class Edit {
     }
   }
 
+  /** The same build, only downloaded and compiled, for host/ahead.js: `{ module, build }`. */
+  async ahead(url, on) {
+    const { module, code } = await download(url);
+    on.compiled?.();
+    return { module, build: code };
+  }
+
   /** `host/run.js` calls this with a world that is about to run. Returns the one that should. */
   opened(x) {
     const app = this.#app;

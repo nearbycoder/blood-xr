@@ -1,0 +1,240 @@
+/// "Your worlds" in the headset: the person's own, six at a time, with their pictures. The list is the
+/// host's, in `host/worlds/menu.js`. This asks for things with links that begin with `#worlds/`, such as
+/// `#worlds/open/2`, and is told what to show under the key [`SHELF`]. The pictures are one texture of the
+/// host's, three across and two down.
+namespace bxr.menu
+
+const SHELF: str = "@worlds"
+const SHOWN: u64 = 6
+const CARD: math.Vec2 = math.Vec2 { x: 0.1267, y: 0.1 }
+/// A picture on its card, and how far above the card's middle it sits.
+const SHOT: math.Vec2 = math.Vec2 { x: 0.1147, y: 0.0645 }
+const SHOT_UP: f32 = 0.0115
+/// Rows of cards, buttons and words, from the top of the pool.
+const FIRST_ROW: f32 = 0.119
+const NEXT_ROW: f32 = 0.106
+const BUTTONS: f32 = 0.314
+const NEWS: f32 = 0.368
+/// A question stands where the pictures were.
+const ASKED: f32 = 0.2
+const NAME_SIZE: f32 = 0.0108
+
+struct Yours {
+    pictures: Vec<bxr.Entity>
+    labels: Vec<bxr.ui.Text>
+    said: bxr.ui.Text
+    asked: bxr.ui.Text
+    names: Vec<str>
+    /// Which of those shown have a picture, by bits.
+    drawn: u64 = 0
+    /// How many there are before these and in all, and which of these the person is in, from 1.
+    first: u64 = 0
+    total: u64 = 0
+    here: u64 = 0
+    /// The world they are in is one of theirs already.
+    own: bool = false
+    news: str = ""
+    /// A question that has to be answered first, and what its yes is called. '' for none.
+    question: str = ""
+    yes: str = ""
+    /// The page is to come up when the menu opens.
+    wanted: bool = false
+    /// The host has said something since the page was laid out.
+    heard: bool = false
+}
+
+fn Yours.new(mut w: bxr.World, look: Look) -> Yours {
+    let pictures: Vec<bxr.Entity> = []
+    let labels: Vec<bxr.ui.Text> = []
+    for i in 0..SHOWN {
+        labels.push(plain(look, mut w, NAME_SIZE, .Left, BONE))
+        let e = hidden(mut w, w.mesh(shot(i)), look.shots)
+        pictures.push(e)
+    }
+    let said = bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0118, color: FAINT, anchor: .Middle, wrap: 0.4, line_height: 1.7 })
+    said.show(mut w, false)
+    let asked = bxr.ui.Text.new(mut w, look.kit, "", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0175, color: BONE, anchor: .Middle, wrap: 0.4, line_height: 1.6 })
+    asked.show(mut w, false)
+    Yours { pictures, labels, said, asked, names: [] }
+}
+
+/// The page has come up: whatever it showed the last time may have changed.
+fn Yours.begin(mut y: Yours, mut w: bxr.World) {
+    y.wanted = false
+    y.names = []
+    y.first = 0
+    y.total = 0
+    y.news = ""
+    ask(mut w, .Turn(0))
+}
+
+/// A flat picture with round corners, that shows all of its texture.
+fn pane(size: math.Vec2, round: f32) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let edge = outline(size.x, size.y, round, [])
+    for p in edge { let _ = m.vertex(p.extend(0.0), math.Vec3.Z, p.x / size.x + 0.5, 0.5 - p.y / size.y) }
+    for i in bxr.geo.triangulate(edge) { m.indices.push(i) }
+    m
+}
+
+/// The same for a card, which shows its own part of the texture.
+priv fn shot(i: u64) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let edge = outline(SHOT.x, SHOT.y, 0.008, [])
+    for p in edge {
+        let u = ((i % 3).to_f32() + p.x / SHOT.x + 0.5) / 3.0
+        let v = ((i / 3).to_f32() + 0.5 - p.y / SHOT.y) / 2.0
+        let _ = m.vertex(p.extend(0.0), math.Vec3.Z, u, v)
+    }
+    for i in bxr.geo.triangulate(edge) { m.indices.push(i) }
+    m
+}
+
+/// Takes what the host says, if it is about this: a line of numbers, a line of news, and a line for each name.
+fn Yours.told(mut y: Yours, key: [u8], value: [u8]) -> bool {
+    let k = std.text.from_utf8_slice(key) catch { std.Malformed { .. } => return false }
+    if k != SHELF { return false }
+    let v = std.text.from_utf8_slice(value) catch { std.Malformed { .. } => return true }
+    if v == "open" { y.wanted = true; return true }
+    let lines = v.split("\n")
+    if lines[0] == "ask" {
+        if lines.len() < 3 { return true }
+        y.question = lines[1].clone()
+        y.yes = lines[2].clone()
+        y.wanted = y.question != ""
+        y.heard = true
+        return true
+    }
+    let n = lines[0].split(" ")
+    if lines.len() < 2 || n.len() < 5 { return true }
+    y.first = number(n[0])
+    y.total = number(n[1])
+    y.here = number(n[2])
+    y.drawn = number(n[3])
+    y.own = number(n[4]) == 1
+    y.news = lines[1].clone()
+    y.names = []
+    for i in 2..lines.len() { if y.names.len() < SHOWN { y.names.push(lines[i].clone()) } }
+    y.heard = true
+    true
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) catch { std.Malformed { .. } => 0, std.Overflow => 0 } }
+
+/// As much of `s` as fits in `width` metres.
+fn fitted(s: str, size: f32, width: f32) -> str {
+    if bxr.ui.measure(s, size) <= width { return s.clone() }
+    let out = ""
+    let room = width - bxr.ui.measure("…", size)
+    for c in s.chars() {
+        let longer = out.clone()
+        longer.push_scalar(c)
+        if bxr.ui.measure(longer, size) > room { break }
+        out = longer
+    }
+    out.push("…")
+    out
+}
+
+priv fn card_at(i: u64) -> math.Vec2 {
+    math.Vec2.new(((i % 3).to_f32() - 1.0) * 0.13665, TALL * 0.5 - FIRST_ROW - (i / 3).to_f32() * NEXT_ROW)
+}
+
+/// Lays the page out. The cards are the first buttons, so their words can be found again.
+fn Yours.lay(mut y: Yours, mut p: Pages, mut w: bxr.World, k: Known) {
+    y.heard = false
+    let leaving = k.has(bxr.abi.MENU_LEAVING)
+    p.head(mut w, "Your worlds")
+    if y.question != "" {
+        // Nothing but this, so that a press meant for a world can't be an answer.
+        y.hide(mut w)
+        y.names = []
+        p.button(mut w, .Ask(.Answer(false)), at(-0.1025, TALL * 0.5 - BUTTONS), HALF, .Hot, "Keep it")
+        p.button(mut w, .Ask(.Answer(true)), at(0.1025, TALL * 0.5 - BUTTONS), HALF, .Plain, y.yes)
+        y.asked.set(mut w, y.question)
+        y.asked.show(mut w, true)
+        return
+    }
+    y.asked.show(mut w, false)
+    if y.total > SHOWN {
+        p.button(mut w, .Ask(.Turn(y.first - std.num.min(y.first, SHOWN))), at(0.114, 0.19), SMALL, able(y.first > 0), "←")
+        p.button(mut w, .Ask(.Turn(y.first + SHOWN)), at(0.173, 0.19), SMALL, able(y.first + SHOWN < y.total), "→")
+    }
+    for i in 0..y.names.len() {
+        let c = card_at(i)
+        p.button(mut w, .Ask(.Open(i)), c, CARD, if y.here == i + 1 { .Hot } else { able(!leaving) }, "")
+        y.labels[i].set(mut w, fitted(y.names[i], NAME_SIZE, SHOT.x))
+    }
+    p.button(mut w, .Ask(.Save), at(-0.1025, TALL * 0.5 - BUTTONS), HALF, able(!leaving), if y.own { "Save" } else { "Keep this world" })
+    p.button(mut w, .Ask(.New), at(0.1025, TALL * 0.5 - BUTTONS), HALF, able(!leaving), "New world")
+    y.said.set(mut w, if leaving { "Opening…" } else if y.news == "" && y.total > SHOWN { "${y.first + 1} to ${y.first + y.names.len()} of ${y.total}" } else { y.news })
+    y.said.show(mut w, true)
+    for i in 0..SHOWN {
+        let on = i < y.names.len()
+        y.labels[i].show(mut w, on)
+        w.set_shown(y.pictures[i], on && (y.drawn >> i.to_u32()) & 1 == 1)
+    }
+}
+
+fn Yours.hide(mut y: Yours, mut w: bxr.World) {
+    y.said.show(mut w, false)
+    y.asked.show(mut w, false)
+    for i in 0..SHOWN {
+        y.labels[i].show(mut w, false)
+        w.set_shown(y.pictures[i], false)
+    }
+}
+
+/// Puts the pictures on their cards, which a finger can push in.
+fn Yours.place(y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, scale: f32) {
+    for i in 0..y.names.len() {
+        let c = card_at(i)
+        let sunk = p.sunk_at(c)
+        let e = y.pictures[i]
+        w.set_pos(e, base.point(math.Vec3.new(c.x, c.y + SHOT_UP, FACE + RISE + 0.0006 - sunk).scale(scale)))
+        w.set_rot(e, base.rot)
+        w.set_scale(e, math.Vec3.splat(scale))
+    }
+}
+
+/// Its words, which are placed when the pool stands still.
+fn Yours.write(mut y: Yours, p: Pages, mut w: bxr.World, base: bxr.input.Pose, size: f32) {
+    for i in 0..y.names.len() {
+        let c = card_at(i)
+        let at = math.Vec3.new(c.x - SHOT.x * 0.5, c.y - CARD.y * 0.5 + 0.0135, FACE + RISE + 0.0008 - p.sunk_at(c))
+        y.labels[i].place_at(mut w, bxr.input.Pose { pos: base.point(at.scale(size)), rot: base.rot }, size)
+    }
+    y.said.place_at(mut w, bxr.input.Pose { pos: base.point(math.Vec3.new(LEFT, TALL * 0.5 - NEWS, FACE + 0.0008).scale(size)), rot: base.rot }, size)
+    y.asked.place_at(mut w, bxr.input.Pose { pos: base.point(math.Vec3.new(LEFT, TALL * 0.5 - ASKED, FACE + 0.0008).scale(size)), rot: base.rot }, size)
+}
+
+/// What can be asked of the host.
+@derive(Copy, Eq)
+enum Wish {
+    /// Six from there on.
+    Turn(u64)
+    Open(u64)
+    New
+    Save
+    /// To the question.
+    Answer(bool)
+}
+
+/// Has a world got ready that a hand rests on.
+fn likely(mut w: bxr.World, wish: Wish) {
+    match wish {
+        .Open(i) => w.expect("#worlds/open/${i}")
+        .New => w.expect("#worlds/new")
+        _ => {}
+    }
+}
+
+fn ask(mut w: bxr.World, wish: Wish) {
+    match wish {
+        .Turn(from) => w.navigate("#worlds/list/${from}")
+        .Open(i) => w.navigate("#worlds/open/${i}")
+        .New => w.navigate("#worlds/new")
+        .Save => w.navigate("#worlds/save")
+        .Answer(yes) => w.navigate(if yes { "#worlds/yes" } else { "#worlds/no" })
+    }
+}

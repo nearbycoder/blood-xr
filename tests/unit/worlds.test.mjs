@@ -1,14 +1,11 @@
 // Worlds of somebody's own as data, and the shelf they are kept on, without a browser.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MOST, VERSION, WorldFault, begin, card, empty, isId, line, read } from '../../host/worlds/format.js';
+import { MOST, VERSION, WorldFault, asOf, begin, card, empty, isId, line, read, thinned, versionOf } from '../../host/worlds/format.js';
+import { bring, fileName, pack, unpack } from '../../host/worlds/file.js';
+import { MenuPage } from '../../host/worlds/menu.js';
 import { Shelf } from '../../host/worlds/shelf.js';
-
-const PICTURE = 'data:image/webp;base64,UklGRg==';
-const full = () => ({
-  ...begin({ name: 'Harbour', about: 'A foggy harbour at night' }), stand: { at: [1, 0, -2], turn: 90 }, code: 'c0de', saves: { score: '12' }, picture: PICTURE,
-  changes: { version: 1, added: [{ is: 'lamp', position: [0, 1, 0] }], env: { fog: 0.5 } },
-});
+import { PICTURE, database, full } from './worlds-kit.mjs';
 
 test('a world comes back as it was', () => {
   const world = full();
@@ -52,40 +49,57 @@ test('saved text named like a part of every object is only text', () => {
   assert.equal(world.saves.constructor, 'y');
 });
 
+test('as a file and back it is the same world, but a new one', () => {
+  const world = full();
+  const back = unpack(pack(world));
+  assert.notEqual(back.id, world.id);
+  for (const part of ['name', 'about', 'start', 'stand', 'changes', 'code', 'saves', 'picture']) assert.deepEqual(back[part], world[part], part);
+  assert.ok(!pack(world).includes(world.id));
+  assert.equal(fileName('Harbour'), 'Harbour.world.json');
+  assert.equal(fileName('../a\\b: "c"?\u202E'), 'a b c.world.json');
+  assert.equal(fileName('...'), 'World.world.json');
+});
+
+test('a file that is broken, too new or meant to do harm', () => {
+  const file = (more) => JSON.stringify({ ...JSON.parse(pack(full())), ...more });
+  const text = pack(full());
+  for (const bad of ['', 'x', 'null', '7', '[]', '{}', text.slice(0, -9), JSON.stringify(full()), file({ kind: 'other' }), file({ start: '../../evil' }), file({ changes: { added: 'all' } })]) {
+    assert.throws(() => unpack(bad), WorldFault, bad.slice(0, 60));
+  }
+  assert.throws(() => unpack(file({ v: VERSION + 1 })), /newer version/);
+  // Deep enough to end whatever reads it by calling itself.
+  for (const deep of [100, 200_000]) assert.throws(() => unpack(file({}).replace('0.5', '['.repeat(deep) + ']'.repeat(deep))), WorldFault);
+  // It can't choose its id and so take the place of another, nor give orders to the page or the engine.
+  const got = unpack(file({ id: 'aaaaaaaaaaaa', changed: 8e15, saves: { score: '1', '@playground': '{}', '@do': 'clear', '@keep': 'now', '@worlds': 'open', 'bxr.turn': '9' } }));
+  assert.notEqual(got.id, 'aaaaaaaaaaaa');
+  assert.ok(got.changed <= Date.now());
+  assert.deepEqual(got.saves, { score: '1', '@playground': '{}' });
+});
+
+test('several files at once: the good ones come in under free names, and the others are named', async (t) => {
+  const asked = [];
+  t.mock.method(globalThis, 'fetch', async (url) => { asked.push(url.href); return { status: url.href.includes('gone') ? 404 : 200 }; });
+  const kept = [];
+  const shelf = { freeName: async (name) => (kept.some((w) => w.name === name) ? `${name} 2` : name) };
+  const to = { shelf, worldsAt: new URL('https://a.example/demos/'), keep: async (world) => { if (kept.length === 2) throw new Error('full'); kept.push(world); } };
+  const file = (name, text) => new File([text], name);
+  const good = pack(full()), gone = pack({ ...full(), start: 'gone' });
+  assert.equal(await bring([file('gone.json', gone)], to), 'That world begins from "gone", which isn\'t here.');
+  assert.equal(await bring([file('a.json', good), file('b.json', 'x'), file('c.json', good), file('d.json', good)], to),
+    'Harbour and Harbour 2 are here now. b.json: That file isn\'t a world, or part of it is missing. There was no room for Harbour.');
+  assert.deepEqual([...new Set(asked)], ['https://a.example/demos/gone/', 'https://a.example/demos/blank/']);
+  await assert.rejects(bring([file('d.json', good)], to), /full/);
+  assert.match(await bring([{ size: 1e9, name: 'big' }], to), /too big/);
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('offline'); });
+  kept.length = 0;
+  assert.equal(await bring([file('gone.json', gone)], to), 'Harbour is here now.');
+});
+
 test('small things', () => {
   assert.equal(line('  a\r\n\tb\u2028c ', 9), 'a b c');
   assert.ok(empty({}) && empty(undefined) && empty({ version: 1, added: [], env: {} }));
   assert.ok(!empty({ env: { fog: 1 } }) && !empty({ painted: [1] }));
 });
-
-/** An IndexedDB with as much in it as the shelf uses. `fault` may refuse a write. */
-function database() {
-  const kept = { cards: new Map(), worlds: new Map() };
-  const state = { fault: null, kept };
-  const answer = (result) => { const r = { result }; setTimeout(() => r.onsuccess?.()); return r; };
-  const db = {
-    createObjectStore() {},
-    transaction(names, mode) {
-      const copy = Object.fromEntries(names.map((n) => [n, new Map(kept[n])]));
-      const all = {
-        objectStore: (n) => ({
-          getAll: () => answer([...copy[n].values()]), get: (id) => answer(structuredClone(copy[n].get(id))),
-          put: (v) => { copy[n].set(v.id, structuredClone(v)); }, delete: (id) => { copy[n].delete(id); },
-        }),
-        abort() { this.over = true; },
-      };
-      setTimeout(() => {
-        if (all.over) return;
-        if (mode === 'readwrite' && state.fault) { all.error = state.fault; all.onabort?.(); return; }
-        Object.assign(kept, copy);
-        all.oncomplete?.();
-      }, 15);
-      return all;
-    },
-  };
-  state.open = () => { const r = { result: db }; setTimeout(() => { r.onupgradeneeded?.(); r.onsuccess?.(); }); return r; };
-  return state;
-}
 
 test('the shelf gives back what was put there, the last changed first', async () => {
   const shelf = new Shelf(database);
@@ -129,4 +143,101 @@ test('a browser that keeps nothing still has them until the page closes, and say
     assert.deepEqual(await shelf.get(world.id), world);
     assert.equal((await shelf.list()).length, 1);
   }
+});
+
+test('the headset\'s menu is told of six at a time, and does only what it can ask for', async () => {
+  const cards = Array.from({ length: 8 }, (_, i) => ({ id: `id${i}`, name: `World ${i}`, picture: '' }));
+  const said = [], did = [];
+  const page = new MenuPage({
+    app: { world: { id: 'id7' }, menu: { tell: (key, text) => said.push([key, ...text.split('\n')]), show: () => did.push('show') } },
+    shelf: { lasting: true }, list: async () => cards,
+    open: async (id) => { did.push(id); if (id === 'id7') throw new Error('It is\ngone.'); }, make: async () => did.push('new'), save: async () => ({ name: 'Harbour' }),
+  });
+  const last = () => said.at(-1);
+  await page.asked('#worlds/list/0');
+  assert.deepEqual(last(), ['@worlds', '0 8 0 0 1', '', ...cards.slice(0, 6).map((w) => w.name)]);
+  await page.asked('#worlds/list/900');
+  assert.deepEqual(last(), ['@worlds', '6 8 2 0 1', '', 'World 6', 'World 7']);
+  await page.asked('#worlds/open/0');
+  // There is no sixth card on that page, and only the menu's own links are heard.
+  for (const odd of ['#worlds/open/5', '#worlds/open/', '#worlds/open/-1', '#worlds/open/id1', '#worlds/remove/1', '#worlds/list/1/2', 'https://evil.example/#worlds/new']) await page.asked(odd);
+  assert.deepEqual(did, ['id6']);
+  await page.asked('#worlds/open/1');
+  assert.equal(last()[2], 'It is gone.');
+  await page.asked('#worlds/save');
+  assert.deepEqual(last().slice(1, 3), ['0 8 0 0 1', 'Kept as Harbour. You start here next time.']);
+  page.show();
+  assert.deepEqual([last(), did.at(-1)], [['@worlds', 'open'], 'show']);
+});
+
+test('a name that is taken gets a number', async () => {
+  const shelf = new Shelf(() => { throw new Error('none'); });
+  assert.equal(await shelf.freeName('Harbour'), 'Harbour');
+  for (const name of ['Harbour', 'harbour 2']) await shelf.put(begin({ name }));
+  assert.equal(await shelf.freeName('Harbour'), 'Harbour 3');
+  await shelf.put(begin({ name: 'x'.repeat(MOST.name) }));
+  assert.equal(await shelf.freeName('X'.repeat(MOST.name)), `${'X'.repeat(MOST.name - 5)} 2`);
+});
+
+test('versions: named ones stay, those kept by themselves make room, and one can be gone back to', async () => {
+  const world = full();
+  const old = versionOf(world, 'before the storm', 1000);
+  const now = { ...world, name: 'Renamed', changes: { added: [] }, saves: {}, stand: null };
+  assert.deepEqual(asOf(now, old), { ...world, name: 'Renamed' });
+  assert.throws(() => asOf(now, { ...old, changes: { added: 7 } }), WorldFault);
+  const many = [old, ...Array.from({ length: 30 }, (_, i) => versionOf(world, '', 2000 + i))];
+  const left = thinned(many);
+  assert.equal(left.length, MOST.passing + 1);
+  assert.deepEqual([left[0].at, left.at(-1).name], [2029, 'before the storm']);
+  const large = versionOf({ ...world, saves: { x: 'x'.repeat(MOST.ofVersions) } }, '', 5000);
+  assert.ok(!thinned([large, old]).includes(large));
+
+  const db = database();
+  const shelf = new Shelf(() => db);
+  await shelf.changeVersions(world.id, () => many);
+  assert.equal((await shelf.versions(world.id)).length, MOST.passing + 1);
+  assert.deepEqual(await shelf.versions('abcdefabcdef'), []);
+});
+
+test('what is thrown away is out of sight, comes back whole, and goes after a month', async () => {
+  const db = database();
+  const shelf = new Shelf(() => db);
+  const world = { ...full(), changed: 1000 };
+  await shelf.put(world);
+  await shelf.changeVersions(world.id, () => [versionOf(world, 'one')]);
+  await shelf.remove(world.id);
+  assert.deepEqual([(await shelf.list()).length, await shelf.get(world.id), (await shelf.thrown()).length], [0, null, 1]);
+  // A tab that still has it open doesn't bring it back by writing.
+  assert.equal(await shelf.put({ ...world, changed: Date.now() + 5 }, 1000), false);
+  await shelf.remove(world.id, false);
+  const again = await shelf.get(world.id);
+  assert.deepEqual({ ...again, changed: 1000 }, world);
+  // Whoever opens it now goes on in it, not in a copy.
+  assert.equal(await shelf.put({ ...again, changed: Date.now() + 9 }, again.changed), true);
+  assert.equal((await shelf.list()).length, 1);
+  await shelf.remove(world.id);
+  db.kept.cards.get(world.id).gone -= 31 * 24 * 3600_000;
+  assert.deepEqual(await shelf.thrown(), []);
+  await new Promise((done) => setTimeout(done, 60));
+  assert.deepEqual([db.kept.worlds.size, db.kept.versions.size, db.kept.cards.size], [0, 0, 0]);
+});
+
+test('a question in the menu is answered there, and by nothing else', async () => {
+  const told = [];
+  const app = { xr: {}, menu: { open: false, tell: (_, text) => told.push(text), show() { this.open = true; } } };
+  const page = new MenuPage({ app, shelf: { lasting: true }, list: async () => [] });
+  const ask = page.confirm('Throw away\nHarbour?', 'Throw away');
+  assert.equal(told[0], 'ask\nThrow away Harbour?\nThrow away');
+  await page.asked('#worlds/yes');
+  assert.equal(await ask, true);
+  assert.equal(told.at(-1), 'ask\n\n');
+  // Too late, or never asked.
+  await page.asked('#worlds/yes');
+  const no = page.confirm('?', 'Yes');
+  await page.asked('#worlds/no');
+  assert.equal(await no, false);
+  const closing = page.confirm('?', 'Yes');
+  setTimeout(() => { app.menu.open = false; }, 300);
+  assert.equal(await closing, false);
+  assert.equal(await page.confirm('?', 'Yes', 100), false);
 });

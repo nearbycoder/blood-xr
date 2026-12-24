@@ -84,6 +84,16 @@ test('it can be taken back, and later changes stay', async (t) => {
   await assert.rejects(copy.takeBack(), CopyFault, 'once');
 });
 
+test('a new folder goes again when it is taken back, and one with more in it stays', async (t) => {
+  const { root, live, work, copy } = await project(t);
+  work.write('worlds/mine/src/game.blood', 'x\n');
+  work.write('demos/car/doors.blood', 'open\n');
+  assert.deepEqual(copy.put(), ['demos/car/doors.blood', 'worlds/mine/src/game.blood'], 'whatever git thinks of it');
+  await copy.takeBack();
+  assert.equal(existsSync(join(root, 'worlds')), false);
+  assert.equal(live.read('demos/car/wheel.blood'), 'round\n');
+});
+
 test('it is not taken back from under a later change to the same line', async (t) => {
   const { live, work, copy } = await project(t);
   work.write('demos/car/game.blood', text({ 2: 'better 2' }));
