@@ -1,0 +1,176 @@
+namespace nine_pints
+
+/// Follows the ball until it lies still, is in, or is lost.
+fn play_out(mut t: Table) -> Lie {
+    let n: u64 = 0
+    while t.state == .Rolling && n < 24000 {
+        t.step()
+        n += 1
+    }
+    t.state
+}
+
+fn named(s: Lie) -> str { match s { .Still => "still", .In => "in", .Sunk => "sunk", .Out => "out", .Rolling => "rolling" } }
+
+// ── A player made of numbers ───────────────────────────────────────────────────────────────────
+
+/// A stroke: when, which way and how hard.
+@derive(Copy)
+struct Stroke { wait: f32, turn: f32, speed: f32 }
+
+@derive(Copy)
+struct Mark { x: f32, z: f32, clock: f32 }
+
+fn mark(t: Table) -> Mark { Mark { x: t.ball.pos.x, z: t.ball.pos.z, clock: t.clock } }
+fn return_to(mut t: Table, m: Mark) {
+    t.set_clock(m.clock)
+    t.put(m.x, m.z)
+}
+
+fn wander(mut seed: u32) -> f32 {
+    seed = bxr.geo.hash2(seed, 17, 91)
+    bxr.geo.unit(seed)
+}
+
+/// Roughly how many more strokes a ball at rest here needs.
+fn left(t: Table) -> f32 {
+    let p = t.ball.pos
+    let c = t.hole.nearest_cup(p)
+    let far = std.f32.hypot(p.x - c.at.x, p.z - c.at.z)
+    let more: f32 = 0.0
+    let id = t.hole.id
+    if id == GUT && p.z > DECK_END { more = 1.0 }
+    if id == STOMACH && p.z > SHORE { more = 1.0 }
+    if id == RIBS && p.z > -4.7 { more = 0.6 }
+    if id == HEART { more = if p.z > VALVE_ONE { 1.0 } else if p.z > VALVE_TWO { 0.6 } else { 0.0 } }
+    if id == TEETH { more = if p.z > BITE_ONE { 0.9 } else if p.z > BITE_TWO { 0.5 } else { 0.0 } }
+    if id == EAR && t.on != ON_TRACK { more = 0.8 }
+    if id == BRAIN { more = if p.z > -2.7 { 0.8 } else if p.z > -4.5 { 0.5 } else { 0.0 } }
+    1.0 + more + 0.28 * far
+}
+
+fn swing(mut t: Table, s: Stroke) -> f32 {
+    t.set_clock(t.clock + s.wait)
+    // On a floor that breathes, the ball has moved with it.
+    let p = t.ball.pos
+    t.put(p.x, p.z)
+    t.putt(s.turn, s.speed)
+    match play_out(mut t) {
+        .In => 0.0
+        .Still => left(t)
+        _ => 3.5
+    }
+}
+
+/// The best of `tries` strokes it can think of, judged with a hand as unsteady as `shaky`.
+fn think(mut t: Table, tries: u64, shaky: f32, mut seed: u32) -> Stroke {
+    let m = mark(t)
+    let best = 99.0f32
+    let out = Stroke { wait: 0.0, turn: 0.0, speed: 1.5 }
+    let c = t.hole.nearest_cup(t.ball.pos)
+    let home = std.f32.atan2(-(c.at.x - m.x), -(c.at.z - m.z))
+    let far = std.f32.hypot(c.at.x - m.x, c.at.z - m.z)
+    let times: u64 = if shaky > 0.0 { 3 } else { 1 }
+    for i in 0..tries {
+        // First at the cup, then further and further from the obvious.
+        let wide = if i % 4 == 0 { 3.1f32 } else if i % 4 == 1 { 0.9 } else { 0.25 }
+        let s = Stroke {
+            wait: wander(mut seed) * smaller(t.hole.cycle, 9.0)
+            turn: home + (wander(mut seed) * 2.0 - 1.0) * wide
+            speed: larger(std.f32.sqrt(2.0 * 0.46 * far) * (0.85 + 0.9 * wander(mut seed)) * 1.18, 0.35)
+        }
+        let sum: f32 = 0.0
+        for _ in 0..times {
+            return_to(mut t, m)
+            sum += swing(mut t, shake(s, shaky, mut seed))
+        }
+        let worth = sum / times.to_f32()
+        if worth < best { best = worth; out = s }
+        if best == 0.0 { break }
+    }
+    return_to(mut t, m)
+    out
+}
+
+fn shake(s: Stroke, shaky: f32, mut seed: u32) -> Stroke {
+    let a = wander(mut seed) + wander(mut seed) - 1.0
+    let b = wander(mut seed) + wander(mut seed) - 1.0
+    let c = wander(mut seed) + wander(mut seed) - 1.0
+    Stroke { wait: larger(s.wait + 0.35 * shaky * a, 0.0), turn: s.turn + 0.055 * shaky * b, speed: s.speed * (1.0 + 0.16 * shaky * c) }
+}
+
+/// Plays one hole and says how many strokes it took. What is lost costs one more, as it does for people.
+fn round(mut t: Table, tries: u64, shaky: f32, mut seed: u32) -> u32 {
+    t.tee()
+    let n: u32 = 0
+    while n < 12 {
+        let s = shake(think(mut t, tries, shaky, mut seed), shaky, mut seed)
+        n += 1
+        let _ = swing(mut t, s)
+        if t.state == .In { return n }
+        if t.state != .Still {
+            n += 1
+            t.give_back()
+        }
+    }
+    n
+}
+
+/// How a hole plays: for someone who never misses, and for someone like us.
+fn plays(id: u64) {
+    let t = Table.new(id)
+    let seed: u32 = 5
+    let n = round(mut t, 300, 0.0, mut seed)
+    let sum: u32 = 0
+    let aces: u32 = 0
+    for _ in 0..12u64 {
+        let r = round(mut t, 40, 1.0, mut seed)
+        sum += r
+        if r == 1 { aces += 1 }
+    }
+    dbg("${about(id).name}: par ${about(id).par} steady $n shaky ${sum.to_f32() / 12.0} aces $aces")
+    assert n <= about(id).par
+}
+test "par on gut" { plays(GUT) }
+test "par on stomach" { plays(STOMACH) }
+test "par on ribs" { plays(RIBS) }
+test "par on heart" { plays(HEART) }
+test "par on lung" { plays(LUNG) }
+test "par on teeth" { plays(TEETH) }
+test "par on ear" { plays(EAR) }
+test "par on eye" { plays(EYE) }
+test "par on brain" { plays(BRAIN) }
+/// Strokes nobody would play, one after another, from wherever the last one ended.
+fn never_lost(id: u64, seed: u32) {
+    let t = Table.new(id)
+    let gone: u32 = 0
+    let long: f32 = 0.0
+    for i in 0..90u32 {
+        let s = bxr.geo.hash2(seed, i.to_i32(), 5)
+        t.set_clock(wander(mut s) * t.hole.cycle)
+        let p = t.ball.pos
+        t.put(p.x, p.z)
+        t.putt((wander(mut s) - 0.5) * std.f32.TAU, 0.3 + 8.0 * wander(mut s) * wander(mut s))
+        let end = play_out(mut t)
+        long = larger(long, t.took)
+        // It always comes to an end, and the next stroke has a ball to hit.
+        assert end != .Rolling
+        assert t.ball.pos.is_finite()
+        if end == .Out { gone += 1 }
+        if end == .In && i % 9 == 0 { t.tee() } else if end != .Still { t.give_back() }
+        assert t.state == .Still && (t.on == ON_GREEN || t.on == ON_TRACK)
+        assert t.hole.inside(t.ball.pos.x, t.ball.pos.z) || t.on == ON_TRACK
+    }
+    dbg("${about(id).name}: left the hole $gone of 90, longest $long s")
+    assert gone < 12
+}
+test "no ball is lost on gut" (seed: u64) { never_lost(GUT, seed.to_u32()) }
+test "no ball is lost on stomach" (seed: u64) { never_lost(STOMACH, seed.to_u32()) }
+test "no ball is lost on ribs" (seed: u64) { never_lost(RIBS, seed.to_u32()) }
+test "no ball is lost on heart" (seed: u64) { never_lost(HEART, seed.to_u32()) }
+test "no ball is lost on lung" (seed: u64) { never_lost(LUNG, seed.to_u32()) }
+test "no ball is lost on teeth" (seed: u64) { never_lost(TEETH, seed.to_u32()) }
+test "no ball is lost on ear" (seed: u64) { never_lost(EAR, seed.to_u32()) }
+test "no ball is lost on eye" (seed: u64) { never_lost(EYE, seed.to_u32()) }
+test "no ball is lost on brain" (seed: u64) { never_lost(BRAIN, seed.to_u32()) }
+test "no ball is lost on palm" (seed: u64) { never_lost(PALM, seed.to_u32()) }

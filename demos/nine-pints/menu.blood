@@ -1,0 +1,378 @@
+/// The menus, which hang in the air like painted boards, and the score card on the wrist.
+namespace nine_pints
+
+@derive(Copy, Eq)
+pub enum Screen { None, Main, Course, Settings, Help, Pause, Done, Result }
+const SCREENS: u64 = 7
+
+/// What a button asks for.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    /// Begins a round, or goes on with the one there is.
+    Play
+    NewRound
+    Course
+    Settings
+    Help
+    Back
+    Close
+    Hole { id: u64 }
+    Next
+    ToBall
+    Replay
+    Restart
+    Pause
+    LeftHanded
+    LittleBlood
+    CalmLight
+    Sounds
+    Music
+}
+
+@derive(Copy)
+priv struct Wire { screen: Screen, id: bxr.ui.Id, act: Act }
+
+/// Where a hand points.
+@derive(Copy)
+pub struct Ray {
+    pub live: bool = false
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub dir: math.Vec3 = math.Vec3.NEG_Z
+    pub pressed: bool = false
+    /// The end of a finger or of a controller, which can touch.
+    pub tip: Option<math.Vec3> = .None
+    /// Metres a second. A hand that swings presses nothing.
+    pub speed: f32 = 0.0
+}
+
+const SWINGING: f32 = 1.2
+/// A screen that has just opened ignores presses for this long.
+const HUSH: f32 = 0.30
+
+pub struct Menu {
+    pub screen: Screen
+    under: Screen
+    pub since: f32
+    armed: [bool; 2]
+    panels: Vec<bxr.ui.Panel>
+    wires: Vec<Wire>
+    play: bxr.ui.Id
+    best: bxr.ui.Id
+    course: [bxr.ui.Id; 9]
+    switches: [bxr.ui.Id; 5]
+    done: [bxr.ui.Id; 4]
+    result: [bxr.ui.Id; 4]
+    /// The card: name, par and stroke, nine scores, and three buttons.
+    card: bxr.ui.Panel
+    name: bxr.ui.Id
+    line: bxr.ui.Id
+    scores: [bxr.ui.Id; 9]
+    keys: [bxr.ui.Id; 4]
+    card_up: bool
+    lines: [bxr.interact.Beam; 2]
+    look: bxr.interact.Look
+    pub pose: bxr.input.Pose
+    /// Hands whose ray lies on something here, so that they do nothing else.
+    pub over: [bool; 2]
+}
+
+/// Cream and gilt on dark teal enamel.
+fn theme() -> bxr.ui.Theme {
+    bxr.ui.Theme {
+        surface: 0x12323a, rim: 0xe0a23a, ink: 0xfbeecb, muted: 0xc9c3a4, raised: 0x1f4c56, hover: 0x2d6875, edge: 0x081a1f, edge_hover: 0xf0b850
+        track: 0x8fa79a, fill: 0xc81e22, thumb: 0xfbeecb, primary: 0xb81a1f, primary_hover: 0xd9282c, primary_edge: 0x45070a
+        title: 0.030, body: 0.0185, note: 0.0145, radius: 0.028, control_radius: 0.016, control: 0.066
+    }
+}
+
+priv fn centre(mut p: bxr.ui.Panel, id: bxr.ui.Id) { p.align(id, .Center) }
+
+pub fn Menu.new(mut w: bxr.World) -> Menu {
+    let kit = bxr.ui.Kit.new(mut w, theme())
+    let style = bxr.ui.PanelStyle { width: 0.60, padding: 0.038, gap: 0.016 }
+    let panels: Vec<bxr.ui.Panel> = []
+    let wires: Vec<Wire> = []
+
+    let p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.54, ..style })
+    centre(mut p, p.title("Nine Pints"))
+    centre(mut p, p.note("He gave too much blood."))
+    centre(mut p, p.note("Every hole you finish gives him a pint back."))
+    let play = p.primary("Go on at hole 9")
+    wires.push(Wire { screen: .Main, id: play, act: .Play })
+    wires.push(Wire { screen: .Main, id: p.button("Choose a hole"), act: .Course })
+    wires.push(Wire { screen: .Main, id: p.button("How to play"), act: .Help })
+    wires.push(Wire { screen: .Main, id: p.button("Settings"), act: .Settings })
+    let best = p.note("Best round 000 strokes, 00 under par")
+    centre(mut p, best)
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.66, gap: 0.011, ..style })
+    let _ = p.title("Choose a hole")
+    let course: Vec<bxr.ui.Id> = []
+    for i in 0..HOLES {
+        let a = about(i)
+        let id = p.button("${i + 1}  ${a.name}   par ${a.par}   best 00")
+        course.push(id)
+        wires.push(Wire { screen: .Course, id, act: .Hole { id: i } })
+    }
+    wires.push(Wire { screen: .Course, id: p.button("Practice green"), act: .Hole { id: PALM } })
+    wires.push(Wire { screen: .Course, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, style)
+    let _ = p.title("Settings")
+    let left = p.toggle("Left-handed", false)
+    let little = p.toggle("Little blood", false)
+    let calm = p.toggle("Calm light, without flashes", false)
+    let sounds = p.toggle("Sounds", true)
+    let music = p.toggle("Music", true)
+    for x in [(left, Act.LeftHanded), (little, Act.LittleBlood), (calm, Act.CalmLight), (sounds, Act.Sounds), (music, Act.Music)] { wires.push(Wire { screen: .Settings, id: x.0, act: x.1 }) }
+    wires.push(Wire { screen: .Settings, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.80, gap: 0.013, ..style })
+    let _ = p.title("How to play")
+    for s in [
+        "Swing the club at the ball. It fits your height by itself."
+        "Bare hands: pinch, point the hand down, and swing."
+        "On a page: press, pull back, let go."
+        "On a table: pinch, pull back, let go."
+        "The dots show where the face of the club looks."
+        "Acid or off the hole: one stroke more, and the ball comes back."
+        "Lost sight of the ball? A or X, or the card on your wrist."
+        "Squeeze the other hand to take the club in it."
+    ] { let _ = p.note(s) }
+    wires.push(Wire { screen: .Help, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.54, ..style })
+    centre(mut p, p.title("Paused"))
+    for x in [("Go on", Act.Close), ("Restart this hole", Act.Restart), ("Choose a hole", Act.Course), ("Settings", Act.Settings), ("How to play", Act.Help), ("New round", Act.NewRound)] {
+        let id = if x.1 == .Close { p.primary(x.0) } else { p.button(x.0) }
+        wires.push(Wire { screen: .Pause, id, act: x.1 })
+    }
+    panels.push(p)
+
+    // After a hole. Made with the longest words these lines will hold.
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.60, ..style })
+    let how = p.title("Out of this world!")
+    let count = p.label("8 strokes, par 3, a new best")
+    let sum = p.note("Round: 9 of 9 holes, 00 strokes, 00 under")
+    for id in [how, count, sum] { centre(mut p, id) }
+    let next = p.primary("Next: The Long Gut again")
+    wires.push(Wire { screen: .Done, id: next, act: .Next })
+    wires.push(Wire { screen: .Done, id: p.button("See that putt again"), act: .Replay })
+    wires.push(Wire { screen: .Done, id: p.button("Play this hole again"), act: .Restart })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, style)
+    centre(mut p, p.note("Nine holes, nine pints. He is awake!"))
+    let total = p.title("000 strokes")
+    let over = p.label("00 under par, a new best round")
+    let was = p.note("Best round 000   Holes in one, ever: 0000")
+    for id in [total, over, was] { centre(mut p, id) }
+    wires.push(Wire { screen: .Result, id: p.primary("Play another round"), act: .NewRound })
+    wires.push(Wire { screen: .Result, id: p.button("See that putt again"), act: .Replay })
+    wires.push(Wire { screen: .Result, id: p.button("Look around"), act: .Close })
+    panels.push(p)
+
+    // The card.
+    let small = bxr.ui.Kit.new(mut w, bxr.ui.Theme { title: 0.0125, body: 0.0085, note: 0.0072, control: 0.030, radius: 0.012, control_radius: 0.008, ..theme() })
+    let card = bxr.ui.Panel.new(small, bxr.ui.PanelStyle { width: 0.250, padding: 0.013, gap: 0.0065 })
+    let name = card.label("The Big Blink again")
+    centre(mut card, name)
+    let line = card.note("Par 3   Stroke 0   Round 000, 00 under")
+    centre(mut card, line)
+    let _ = card.row(bxr.ui.Flow { gap: 0.002 })
+    let scores: Vec<bxr.ui.Id> = []
+    for i in 0..HOLES {
+        let _ = card.column(bxr.ui.Flow { gap: 0.004 })
+        let n = card.note("${i + 1}")
+        let s = card.label("00")
+        for id in [n, s] { card.align(id, .Center); card.size(id, .Grow, .Fit) }
+        scores.push(s)
+        card.end()
+    }
+    card.end()
+    let _ = card.row(bxr.ui.Flow { gap: 0.006 })
+    let to_ball = card.primary("To my ball")
+    let again = card.button("Last putt")
+    card.end()
+    let _ = card.row(bxr.ui.Flow { gap: 0.006 })
+    let restart = card.button("Restart hole")
+    let menu = card.button("Menu")
+    for id in [to_ball, again, restart, menu] { card.size(id, .Grow, .Fit) }
+    card.end()
+
+    let away = bxr.input.Pose { pos: v3(0.0, -50.0, 0.0), rot: math.Quat.IDENTITY }
+    for i in 0..panels.len() { panels[i].build(mut w, away); panels[i].show(mut w, false) }
+    card.build(mut w, away)
+    card.show(mut w, false)
+    let look = bxr.interact.Look { idle: 0xffff_e8c0, active: 0xff50_60ff, ..bxr.interact.Look.new(mut w) }
+    let c = [course[0]; 9]
+    let s = [scores[0]; 9]
+    for i in 1..HOLES { c[i] = course[i]; s[i] = scores[i] }
+    Menu {
+        screen: .None, under: .Main, since: 0.0, armed: [false; 2], panels, wires, play, best, course: c, switches: [left, little, calm, sounds, music], done: [how, count, sum, next]
+        result: [total, over, was, was], card, name, line, scores: s, keys: [to_ball, again, restart, menu], card_up: false
+        lines: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)], look, pose: away, over: [false; 2]
+    }
+}
+
+priv fn index(s: Screen) -> u64 { match s { .None => SCREENS, .Main => 0, .Course => 1, .Settings => 2, .Help => 3, .Pause => 4, .Done => 5, .Result => 6 } }
+
+pub fn Menu.up(m: Menu) -> bool { m.screen != .None }
+
+pub fn Menu.open(mut m: Menu, mut w: bxr.World, s: Screen) {
+    if m.up() { m.panels[index(m.screen)].show(mut w, false) }
+    let deeper = s == .Course || s == .Settings || s == .Help
+    if deeper && (m.screen == .Main || m.screen == .Pause || m.screen == .None) { m.under = if m.screen == .None { .Pause } else { m.screen } }
+    m.screen = s
+    m.since = 0.0
+    m.armed = [false; 2]
+    if m.up() { m.panels[index(s)].place(m.pose); m.panels[index(s)].show(mut w, true) } else { for i in 0..2u64 { m.lines[i].hide(mut w) } }
+}
+pub fn Menu.back(mut m: Menu, mut w: bxr.World) { let s = m.under; m.open(mut w, s) }
+
+pub fn Menu.extent(m: Menu) -> math.Vec2 { if m.up() { m.panels[index(m.screen)].extent() } else { math.Vec2.ZERO } }
+pub fn Menu.place(mut m: Menu, pose: bxr.input.Pose) {
+    if m.pose.pos == pose.pos && m.pose.rot == pose.rot { return }
+    m.pose = pose
+    if m.up() { m.panels[index(m.screen)].place(pose) }
+}
+
+pub fn Menu.set_card(mut m: Menu, mut w: bxr.World, on: bool) {
+    if m.card_up != on { m.card.show(mut w, on) }
+    m.card_up = on
+}
+pub fn Menu.card_shown(m: Menu) -> bool { m.card_up }
+
+/// Where a pressed button of the menu that is up lies in the world. For tests and for an agent.
+pub fn Menu.find(m: Menu, act: Act) -> Option<math.Vec3> {
+    for wire in m.wires { if wire.screen == m.screen && wire.act == act {
+        let r = m.panels[index(m.screen)].rect(wire.id)
+        return .Some(m.panels[index(m.screen)].point(v3(r.x, r.y, 0.0)))
+    } }
+    .None
+}
+
+// ── What they say ──────────────────────────────────────────────────────────────────────────────
+
+pub fn Menu.write_settings(mut m: Menu, s: Settings) {
+    let on = [s.left, s.little, s.calm, s.sounds, s.music]
+    for i in 0..5u64 { m.panels[index(.Settings)].set_on(m.switches[i], on[i]) }
+}
+
+pub fn Menu.write_card(mut m: Menu, mut w: bxr.World, c: Card, hole: u64, strokes: u32) {
+    let a = about(hole)
+    m.card.set_text(mut w, m.name, if hole < HOLES { "${hole + 1}  ${a.name}" } else { "Practice" })
+    let round = if c.played() == 0 { "" } else { "   Round ${c.total()}, ${against(c.over())}" }
+    m.card.set_text(mut w, m.line, if hole < HOLES { "Par ${a.par}   Stroke ${strokes + 1}$round" } else { "Three cups, no score" })
+    for i in 0..HOLES {
+        let s = if i == hole && c.took[i] == 0 && strokes > 0 { "${strokes}" } else if c.took[i] == 0 { "-" } else { "${c.took[i]}" }
+        m.card.set_text(mut w, m.scores[i], s)
+    }
+    let main = index(.Main)
+    let to = c.next(PALM) ?? 0
+    m.panels[main].set_text(mut w, m.play, if c.played() == 0 { "Play nine holes" } else { "Go on at hole ${to + 1}" })
+    m.panels[main].set_text(mut w, m.best, if c.best_round == 0 { "Par for the round is ${course_par()}" } else { "Best round ${c.best_round} strokes, ${against(c.best_round.to_i64() - course_par().to_i64())} par" })
+}
+
+pub fn Menu.write_course(mut m: Menu, mut w: bxr.World, c: Card) {
+    for i in 0..HOLES {
+        let a = about(i)
+        let best = if c.best[i] == 0 { "" } else { "   best ${c.best[i]}" }
+        m.panels[index(.Course)].set_text(mut w, m.course[i], "${i + 1}  ${a.name}   par ${a.par}$best")
+    }
+}
+
+pub fn Menu.write_done(mut m: Menu, mut w: bxr.World, c: Card, hole: u64, strokes: u32, better: bool, made: bool, next: Option<u64>) {
+    let p = index(.Done)
+    let par = about(hole).par
+    m.panels[p].set_text(mut w, m.done[0], if made { called(strokes, par) } else { "Enough of that" })
+    let s = if strokes == 1 { "1 stroke" } else { "$strokes strokes" }
+    m.panels[p].set_text(mut w, m.done[1], if better && strokes > 1 { "$s, par $par, a new best" } else { "$s, par $par" })
+    m.panels[p].set_text(mut w, m.done[2], "Round: ${c.played()} of 9 holes, ${c.total()} strokes, ${against(c.over())}")
+    m.panels[p].set_text(mut w, m.done[3], if next is .Some(n) { "Next: ${about(n).name}" } else { "See how you did" })
+}
+
+pub fn Menu.write_result(mut m: Menu, mut w: bxr.World, c: Card, better: bool) {
+    let p = index(.Result)
+    m.panels[p].set_text(mut w, m.result[0], "${c.total()} strokes")
+    let o = against(c.over())
+    m.panels[p].set_text(mut w, m.result[1], if better { "$o par, a new best round" } else { "$o par" })
+    m.panels[p].set_text(mut w, m.result[2], "Best round ${c.best_round}   Holes in one, ever: ${c.aces}")
+}
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+/// Whether hand `i` may press now. Also remembers that it was let go.
+priv fn Menu.trigger(mut m: Menu, i: u64, r: Ray) -> bool {
+    if !r.pressed {
+        if m.since >= HUSH { m.armed[i] = true }
+        return false
+    }
+    m.armed[i]
+}
+
+priv fn chosen(e: bxr.ui.Event) -> Option<bxr.ui.Id> { match e { .Click(id) => .Some(id), .Toggle { id, .. } => .Some(id), _ => .None } }
+
+/// Feeds both hands to whatever is on show, and says what was pressed. `beams` draws a line from a hand that
+/// points at something here. `wearer` is the hand the card is on, which can't use it.
+pub fn Menu.step(mut m: Menu, mut w: bxr.World, rays: [Ray; 2], eye: math.Vec3, blend: u32, beams: bool, wearer: u64, dt: f32) -> Act {
+    m.since += dt
+    m.over = [false; 2]
+    let out: Act = .Nothing
+    let ends: [Option<f32>; 2] = [.None; 2]
+    for i in 0..2u64 {
+        let r = rays[i]
+        let swinging = r.speed > SWINGING
+        let hand: u32 = if beams { i.to_u32() } else { 9 }
+        let used: Option<f32> = .None
+        if m.card_up && (i != wearer || !beams) {
+            let back = m.card.pose().rot.mul_vec3(math.Vec3.Z)
+            let e = m.card.pointer_from(i, r.from, if r.live && !swinging { r.dir } else { back }, r.live && r.pressed)
+            if r.tip is .Some(t) { if r.live { if m.card.poke_from(i, t) is .Some(x) { e = .Some(x) } } }
+            if e is .Some(it) {
+                m.card.feedback(mut w, it, hand)
+                if chosen(it) is .Some(id) { for k in 0..4u64 { if m.keys[k] == id { out = [Act.ToBall, Act.Replay, Act.Restart, Act.Pause][k] } } }
+            }
+            if r.live && used is .None { used = m.card.hit(r.from, r.dir) }
+        }
+        if m.up() {
+            let k = index(m.screen)
+            let pressed = m.trigger(i, r) && !swinging
+            if swinging && r.pressed { m.armed[i] = false }
+            // A swinging hand points nowhere, so letting go in the middle of a swing presses nothing.
+            let dir = if swinging || !r.live { m.pose.rot.mul_vec3(math.Vec3.Z) } else { r.dir }
+            let e = m.panels[k].pointer_from(i, r.from, dir, pressed && r.live)
+            if r.tip is .Some(t) { if r.live && m.since > HUSH { if m.panels[k].poke_from(i, t) is .Some(x) { e = .Some(x) } } }
+            if e is .Some(it) {
+                m.panels[k].feedback(mut w, it, hand)
+                if chosen(it) is .Some(id) { for wire in m.wires { if wire.screen == m.screen && wire.id == id { out = wire.act } } }
+            }
+            if r.live && used is .None { used = m.panels[k].hit(r.from, r.dir) }
+        }
+        ends[i] = used
+        m.over[i] = used.is_some()
+    }
+    for i in 0..2u64 {
+        let r = rays[i]
+        if !beams || !r.live || ends[i] is .None { m.lines[i].hide(mut w); continue }
+        let to = r.from.add(r.dir.scale(ends[i] ?? 1.0))
+        m.lines[i].show(mut w, eye, r.from.add(r.dir.scale(0.06)), to, r.dir.neg(), if r.pressed { m.look.active } else { m.look.idle }, r.pressed)
+        w.point_at(ends[i] ?? 1.0)
+    }
+    if m.card_up { m.card.update(mut w, dt, blend) }
+    if m.up() { m.panels[index(m.screen)].update(mut w, dt, blend) }
+    out
+}
+
+/// Puts the card on a wrist, on a controller, or anywhere else.
+pub fn Menu.wear(mut m: Menu, pose: bxr.input.Pose) { m.card.place(pose) }
+pub fn Menu.wear_wrist(mut m: Menu, wrist: bxr.input.Pose, hand: u32) { m.card.wrist(wrist, hand) }
+pub fn Menu.size_card(mut m: Menu, zoom: f32) { m.card.resize(zoom) }
+pub fn Menu.card_faces(m: Menu, eye: math.Vec3) -> bool { m.card.faces(eye) }
+pub fn Menu.card_extent(m: Menu) -> math.Vec2 { m.card.extent() }
+pub fn Menu.enable_card(mut m: Menu, mut w: bxr.World, replay: bool) { m.card.enable(mut w, m.keys[1], replay) }

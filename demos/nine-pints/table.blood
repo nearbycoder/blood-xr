@@ -1,0 +1,422 @@
+/// One hole with a ball on it: what happens after a stroke, step by step. No drawing and no player, so a test
+/// can play a thousand rounds with it.
+namespace nine_pints
+
+@derive(Copy, Eq)
+pub enum Lie {
+    /// At rest, and waiting to be struck.
+    Still
+    Rolling
+    /// In a cup.
+    In
+    /// In the acid.
+    Sunk
+    /// Off the hole.
+    Out
+}
+
+/// What the ball met, for sound, blood and things that shake.
+@derive(Copy)
+pub struct Bump {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    /// Metres a second into it.
+    pub hard: f32 = 0.0
+    /// `WOOD` and so on, `RIM`, or `LANDS`.
+    pub kind: u32 = 0
+    /// Which mover, or `NOBODY`.
+    pub which: u64 = NOBODY
+}
+pub const RIM: u32 = 10
+pub const LANDS: u32 = 11
+pub const NOBODY: u64 = 99
+
+pub const STEP: f32 = 1.0 / 480.0
+/// Nothing on a mini golf course goes faster.
+pub const FASTEST: f32 = 6.5
+/// Slower than this for `CALM` seconds is at rest.
+const SLOW: f32 = 0.016
+const CALM: f32 = 0.28
+/// After this long the ball is taken to be going round and round, and is picked up where it is.
+const LONGEST: f32 = 45.0
+const BUMPS: u64 = 6
+
+pub struct Table {
+    pub hole: Hole
+    /// The hole's own clock, from 0 to `hole.cycle`.
+    pub clock: f32
+    pub ball: bxr.phys.Roller
+    pub state: Lie
+    /// Which cup it is in.
+    pub cup: u64
+    /// Seconds since the state changed, and since it last moved.
+    pub since: f32
+    calm: f32
+    /// Metres it has come since the stroke, and how long that took.
+    pub went: f32
+    pub took: f32
+    /// Where the ball goes back to if it is lost.
+    pub spot: math.Vec3
+    pub on: u32
+    /// The nerve that carries it, or `NOBODY`.
+    pub riding: u64
+    hint: u64
+    now: [Mover; 12]
+    before: [Mover; 12]
+    pub count: u64
+    /// What it met in the last `advance`.
+    pub bumps: [Bump; 6]
+    pub bumped: u64
+    owed: f32
+    /// Metres the ball can go before it could meet a kerb, so that most steps needn't look at them.
+    clear: f32
+}
+
+pub fn Table.new(id: u64) -> Table {
+    let hole = Hole.new(id)
+    let t = Table {
+        hole: move hole, clock: 0.0, ball: bxr.phys.Roller {}, state: .Still, cup: 0, since: 0.0, calm: 0.0, went: 0.0, took: 0.0, spot: math.Vec3.ZERO, on: ON_GREEN
+        riding: NOBODY, hint: NOWHERE, now: [Mover {}; 12], before: [Mover {}; 12], count: 0, bumps: [Bump {}; 6], bumped: 0, owed: 0.0, clear: 0.0
+    }
+    t.tee()
+    t.set_clock(0.0)
+    move t
+}
+
+/// Puts the ball on the tee.
+pub fn Table.tee(mut t: Table) { t.put(0.0, 0.0) }
+
+/// Puts the ball down somewhere, at rest.
+pub fn Table.put(mut t: Table, x: f32, z: f32) {
+    t.hint = NOWHERE
+    let f = t.hole.floor(x, z, t.clock, mut t.hint)
+    t.ball = bxr.phys.Roller { pos: v3(x, f.y + BALL * std.f32.sqrt(1.0 + f.sx * f.sx + f.sz * f.sz), z) }
+    t.spot = t.ball.pos
+    t.on = f.on
+    t.riding = NOBODY
+    t.calm = 0.0
+    t.clear = 0.0
+    t.turn_to(.Still)
+}
+
+priv fn Table.turn_to(mut t: Table, s: Lie) {
+    t.state = s
+    t.since = 0.0
+}
+
+pub fn Table.set_clock(mut t: Table, at: f32) {
+    t.clock = std.f32.rem_euclid(at, t.hole.cycle)
+    t.count = movers(t.hole.id, t.clock, mut t.now)
+    t.before = t.now
+}
+
+/// Sends the ball off.
+pub fn Table.strike(mut t: Table, ball: bxr.phys.Roller) {
+    t.spot = t.ball.pos
+    t.ball = ball
+    let fast = ball.vel.length()
+    if fast > FASTEST { t.ball.vel = ball.vel.scale(FASTEST / fast) }
+    t.calm = 0.0
+    t.went = 0.0
+    t.took = 0.0
+    t.riding = NOBODY
+    t.turn_to(.Rolling)
+}
+
+/// A level stroke, `turn` radians to the left of straight up the hole.
+pub fn Table.putt(mut t: Table, turn: f32, speed: f32) {
+    let (s, c) = std.f32.sin_cos(turn)
+    t.strike(bxr.phys.Roller { pos: t.ball.pos, vel: v3(-s * speed, 0.0, -c * speed) })
+}
+
+/// Back to where it was struck from, after it was lost.
+pub fn Table.give_back(mut t: Table) { let s = t.spot; t.put(s.x, s.z) }
+
+/// Lets `dt` seconds pass.
+pub fn Table.advance(mut t: Table, dt: f32) {
+    t.bumped = 0
+    t.owed += dt
+    let n: u64 = 0
+    while t.owed >= STEP && n < 60 {
+        t.owed -= STEP
+        t.step()
+        n += 1
+    }
+    if n == 60 { t.owed = 0.0 }
+}
+
+priv fn Table.bump(mut t: Table, at: math.Vec3, hard: f32, kind: u32, which: u64) {
+    if hard < 0.10 { return }
+    // The same thing again in one frame is one hit.
+    for i in 0..t.bumped {
+        if t.bumps[i].kind == kind && t.bumps[i].which == which {
+            if hard > t.bumps[i].hard { t.bumps[i].hard = hard }
+            return
+        }
+    }
+    if t.bumped < BUMPS {
+        t.bumps[t.bumped] = Bump { at, hard, kind, which }
+        t.bumped += 1
+    }
+}
+
+pub fn Table.step(mut t: Table) {
+    let h = STEP
+    t.since += h
+    t.clock += h
+    if t.clock >= t.hole.cycle { t.clock -= t.hole.cycle }
+    if t.count > 0 {
+        t.before = t.now
+        t.count = movers(t.hole.id, t.clock, mut t.now)
+    }
+    if t.state == .Still {
+        // It lies on a floor that may breathe.
+        if t.hole.id == LUNG { t.ball.pos.y = height(LUNG, t.ball.pos.x, t.ball.pos.z, t.clock) + BALL }
+        return
+    }
+    if t.state != .Rolling {
+        if t.state == .In && t.since < 2.0 {
+            t.ball.fall(h)
+            let _ = t.hole.cups[t.cup].touch(mut t.ball, h)
+        }
+        if t.state == .Sunk { t.ball.pos.y -= h * 0.10 }
+        return
+    }
+    t.took += h
+    let from = t.ball.pos
+    // Near a cup, four times as often: the rim is a hard edge.
+    let c = t.hole.nearest_cup(from)
+    let close = std.f32.hypot(from.x - c.at.x, from.z - c.at.z) < 0.11
+    let parts: u64 = if close { 4 } else { 1 }
+    let dt = h / parts.to_f32()
+    for _ in 0..parts {
+        t.ball.fall(dt)
+        if t.ground(c, close, dt) { return }
+    }
+    t.clear -= t.ball.pos.distance(from)
+    if t.clear <= 0.0 { t.push_from_rails() }
+    t.push_from_movers()
+    if t.hole.id == EYE { t.push_from_iris() }
+    if t.on == ON_TRACK { t.keep_in_gutter() }
+    if t.hole.nerves.len() > 0 { t.nerves(h) }
+
+    let step = t.ball.pos.sub(from)
+    t.went += step.length()
+    let under = if t.on == ON_RAFT { v3(0.0, 0.0, (raft_z(t.clock) - raft_z(t.clock - h)) / h) } else { math.Vec3.ZERO }
+    if t.ball.vel.sub(under).length() < SLOW + (if t.hole.id == LUNG { 0.05 } else { 0.0 }) && t.on != ON_RAFT && t.on != ON_GROUND {
+        t.calm += h
+        if t.calm > CALM { t.settle(); return }
+    } else { t.calm = 0.0 }
+    if t.took > LONGEST { t.settle() }
+}
+
+priv fn Table.settle(mut t: Table) {
+    // Whatever it was leaning on is not where a ball can be struck from.
+    if t.on == ON_GROUND || t.on == ON_ACID || t.on == ON_RAFT { t.turn_to(.Out); return }
+    t.ball.vel = math.Vec3.ZERO
+    t.ball.spin = math.Vec3.ZERO
+    t.riding = NOBODY
+    t.turn_to(.Still)
+}
+
+pub fn Hole.nearest_cup(h: Hole, p: math.Vec3) -> bxr.phys.Cup {
+    let best: u64 = 0
+    for i in 1..h.cups.len() { if h.cups[i].at.distance_sq(p) < h.cups[best].at.distance_sq(p) { best = i } }
+    h.cups[best]
+}
+
+/// The floor and the cup. True if that ended it.
+priv fn Table.ground(mut t: Table, c: bxr.phys.Cup, close: bool, dt: f32) -> bool {
+    let b = t.ball
+    if close && (c.open(b.pos) || b.pos.y < c.at.y - 0.004 && std.f32.hypot(b.pos.x - c.at.x, b.pos.z - c.at.z) < c.radius + 0.004) {
+        let hard = c.touch(mut t.ball, dt)
+        if hard > 0.0 { t.bump(t.ball.pos, hard, RIM, NOBODY) }
+        if c.holds(t.ball) {
+            for i in 0..t.hole.cups.len() { if t.hole.cups[i].at == c.at { t.cup = i } }
+            t.riding = NOBODY
+            t.turn_to(.In)
+            return true
+        }
+        return false
+    }
+    let f = t.hole.floor(b.pos.x, b.pos.z, t.clock, mut t.hint)
+    // The ball touches a slope to one side of straight below its middle.
+    let long = std.f32.sqrt(1.0 + f.sx * f.sx + f.sz * f.sz)
+    let n = v3(-f.sx / long, 1.0 / long, -f.sz / long)
+    if f.on == ON_TRACK && (f.sx.abs() > 0.1 || f.sz.abs() > 0.1) {
+        let x = b.pos.x - n.x * BALL
+        let z = b.pos.z - n.z * BALL
+        let g = t.hole.floor(x, z, t.clock, mut t.hint)
+        if g.on == ON_TRACK {
+            let wide = std.f32.sqrt(1.0 + g.sx * g.sx + g.sz * g.sz)
+            n = v3(-g.sx / wide, 1.0 / wide, -g.sz / wide)
+            // The plane that touches it there, straight below the ball.
+            f = Floor { y: g.y + g.sx * (b.pos.x - x) + g.sz * (b.pos.z - z), ..g }
+        }
+    }
+    t.on = f.on
+    if f.on == ON_ACID {
+        if b.pos.y < -0.045 {
+            t.turn_to(.Sunk)
+            t.riding = NOBODY
+            return true
+        }
+        return false
+    }
+    let depth = BALL - (b.pos.y - f.y) * n.y
+    if depth < 0.0 { return false }
+    let hard = t.ball.touch(n, depth, f.vel, f.skin)
+    if hard > 0.35 { t.bump(t.ball.pos, hard, LANDS, NOBODY) }
+    t.ball.slow(n, f.vel, f.skin, dt)
+    if f.on == ON_GROUND {
+        if t.hole.id != GUT || t.hint == NOWHERE { t.turn_to(.Out); return true }
+    }
+    false
+}
+
+/// Pushes the ball out of something round-cornered that is `gap` metres from its middle along `away`, and whose
+/// top is at `top`. Returns how hard it hit.
+priv fn Table.push(mut t: Table, away: math.Vec2, gap: f32, top: f32, vel: math.Vec3, kind: u32) -> f32 {
+    let p = t.ball.pos
+    if p.y <= top {
+        let depth = BALL - gap
+        if depth < 0.0 { return 0.0 }
+        return t.ball.touch(v3(away.x, 0.0, away.y), depth, vel, skin_of(kind))
+    }
+    // Over its top edge.
+    let up = p.y - top
+    if up >= BALL { return 0.0 }
+    let out = larger(gap, 0.0)
+    let far = std.f32.hypot(out, up)
+    if far >= BALL || far < 0.00001 { return 0.0 }
+    t.ball.touch(v3(away.x * out / far, up / far, away.y * out / far), BALL - far, vel, skin_of(kind))
+}
+
+priv fn Table.push_from_rails(mut t: Table) {
+    let nearest: f32 = 1.0
+    for i in 0..t.hole.rails.len() {
+        let r = t.hole.rails[i]
+        let reach = r.half + BALL
+        let d = r.b.sub(r.a)
+        let p = v2(t.ball.pos.x, t.ball.pos.z)
+        let u = unit(p.sub(r.a).dot(d) / larger(d.length_sq(), 0.000001))
+        let o = p.sub(r.a.add(d.scale(u)))
+        let far = o.length()
+        nearest = smaller(nearest, far - reach)
+        if far > reach || far < 0.000001 { continue }
+        let hard = t.push(o.scale(1.0 / far), far - r.half, r.top, math.Vec3.ZERO, r.kind)
+        if hard > 0.0 { t.bump(t.ball.pos, hard, r.kind, NOBODY) }
+    }
+    t.clear = nearest
+}
+
+priv fn Table.push_from_movers(mut t: Table) {
+    for i in 0..t.count {
+        let m = t.now[i]
+        let p = t.ball.pos
+        if p.y + BALL * 0.6 < m.lo || p.y - BALL > m.hi { continue }
+        let o = v2(p.x - m.at.x, p.z - m.at.y)
+        let most = m.hx + m.hz + m.round + BALL
+        if o.length_sq() > most * most { continue }
+        let (s, c) = std.f32.sin_cos(m.yaw)
+        // Its own x runs along (c, -s), and its z along (s, c).
+        let lx = o.x * c - o.y * s
+        let lz = o.x * s + o.y * c
+        let dx = lx - std.f32.clamp(lx, -m.hx, m.hx)
+        let dz = lz - std.f32.clamp(lz, -m.hz, m.hz)
+        let far = std.f32.hypot(dx, dz)
+        let (nx, nz, gap) = if far > 0.00001 { (dx / far, dz / far, far - m.round) } else {
+            // Right on its middle: out by the shorter way.
+            if m.hz <= m.hx { (0.0f32, std.f32.copysign(1.0, lz), -m.round) } else { (std.f32.copysign(1.0, lx), 0.0f32, -m.round) }
+        }
+        if gap > BALL { continue }
+        let away = v2(nx * c + nz * s, -nx * s + nz * c)
+        // How fast its skin moves here, from where this point of it was one step ago.
+        let was = t.before[i]
+        let turn = (m.yaw - was.yaw) / STEP
+        let vel = v3((m.at.x - was.at.x) / STEP + turn * o.y, 0.0, (m.at.y - was.at.y) / STEP - turn * o.x)
+        vel = vel.add(v3(away.x, 0.0, away.y).scale((m.round - was.round) / STEP))
+        let hard = t.push(away, gap, m.hi, vel, m.kind)
+        if hard > 0.0 { t.bump(t.ball.pos, hard, m.kind, i) }
+    }
+}
+
+/// How high the iris stands out of the floor.
+pub fn iris_top(t: f32) -> f32 { -0.02 + 0.075 * iris(t) }
+
+priv fn Table.push_from_iris(mut t: Table) {
+    let top = iris_top(t.clock)
+    if top < -0.012 { return }
+    let o = v2(t.ball.pos.x - PUPIL.x, t.ball.pos.z - PUPIL.y)
+    let r = o.length()
+    if (r - IRIS).abs() > IRIS_THICK + BALL { return }
+    let out: f32 = if r > IRIS { 1.0 } else { -1.0 }
+    let floor = height(EYE, t.ball.pos.x, t.ball.pos.z, 0.0)
+    // A ring with a round back: coming up under a ball, it rolls it off to one side.
+    let y = floor + top - IRIS_THICK
+    let flat = (r - IRIS) * out
+    let up = larger(t.ball.pos.y - y, 0.0)
+    let far = std.f32.hypot(flat, up)
+    let depth = IRIS_THICK + BALL - far
+    if depth < 0.0 || far < 0.00001 { return }
+    let way = o.scale(out / larger(r, 0.001))
+    let rise = (iris_top(t.clock) - iris_top(t.clock - STEP)) / STEP
+    let hard = t.ball.touch(v3(way.x * flat / far, up / far, way.y * flat / far), depth, v3(0.0, smaller(rise, 0.3), 0.0), skin_of(FLAP))
+    if hard > 0.0 { t.bump(t.ball.pos, hard, FLAP, 0) }
+}
+
+/// The gutters are closed at the sides, by glass that lets one look in.
+priv fn Table.keep_in_gutter(mut t: Table) {
+    let k = t.hole.track.near(t.ball.pos.x, t.ball.pos.z, t.hint)
+    if t.hole.id == EAR {
+        let o = v2(t.ball.pos.x - SHELL.x, t.ball.pos.z - SHELL.y)
+        let r = o.length()
+        if r < BASIN + 0.03 && k.s > t.hole.track.length() - 0.45 {
+            // The basin has a wall all round but for where the gutter comes in, and none towards its middle.
+            if r > BASIN - BALL {
+                let hard = t.ball.touch(v3(-o.x / r, 0.0, -o.y / r), r - BASIN + BALL, math.Vec3.ZERO, skin_of(WOOD))
+                if hard > 0.0 { t.bump(t.ball.pos, hard * 0.6, SOFT, NOBODY) }
+            }
+            return
+        }
+    }
+    let over = k.aside.abs() - (t.hole.track.half - BALL)
+    if over < 0.0 || k.past > 0.0 { return }
+    let side: f32 = if k.aside > 0.0 { -1.0 } else { 1.0 }
+    // `aside` grows along (-dir.y, dir.x).
+    let hard = t.ball.touch(v3(-k.dir.y * side, 0.0, k.dir.x * side), over, math.Vec3.ZERO, skin_of(WOOD))
+    if hard > 0.0 { t.bump(t.ball.pos, hard * 0.6, SOFT, NOBODY) }
+}
+
+/// How fast a nerve carries a ball, and what it lets it go with.
+const NERVE_FAST: f32 = 1.45
+const NERVE_ENDS: f32 = 0.85
+
+/// A lit nerve takes hold of a ball that touches it, and doesn't let go before its end.
+priv fn Table.nerves(mut t: Table, dt: f32) {
+    if t.riding == NOBODY {
+        for i in 0..t.hole.nerves.len() {
+            if lit(i, t.clock) < 0.5 { continue }
+            let n = t.hole.nerves[i].near(t.ball.pos.x, t.ball.pos.z, NOWHERE)
+            // Its last stretch only lets go of balls.
+            if n.aside.abs() < 0.06 && n.past == 0.0 && n.s < t.hole.nerves[i].length() - 0.5 {
+                t.riding = i
+                t.bump(t.ball.pos, 0.9, SPARKS, i)
+                break
+            }
+        }
+        if t.riding == NOBODY { return }
+    }
+    let i = t.riding
+    let n = t.hole.nerves[i].near(t.ball.pos.x, t.ball.pos.z, NOWHERE)
+    let left = t.hole.nerves[i].length() - n.s
+    if left < 0.05 || n.past > 0.0 && n.s > 0.1 { t.riding = NOBODY; return }
+    let want = NERVE_ENDS + (NERVE_FAST - NERVE_ENDS) * unit(left / 1.0)
+    // Towards the middle of it, and on.
+    let aim = v2(n.dir.x + n.dir.y * n.aside * 5.0, n.dir.y - n.dir.x * n.aside * 5.0).normalize_or_zero().scale(want)
+    let pull = 1.0 - std.f32.exp(-dt * 14.0)
+    t.ball.vel.x += (aim.x - t.ball.vel.x) * pull
+    t.ball.vel.z += (aim.y - t.ball.vel.z) * pull
+    // It rolls all the while.
+    t.ball.spin = v3(t.ball.vel.z / BALL, 0.0, -t.ball.vel.x / BALL)
+}
+pub const SPARKS: u32 = 12

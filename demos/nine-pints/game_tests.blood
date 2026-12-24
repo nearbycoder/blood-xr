@@ -1,0 +1,369 @@
+namespace nine_pints
+
+const TICK: f32 = 1.0 / 72.0
+
+/// Somebody made of numbers: a head and two controllers, or a mouse.
+struct Player {
+    w: bxr.World
+    g: Game
+    f: bxr.input.Frame
+    out: Vec<u32>
+    inst: Vec<f32>
+    draws: Vec<u32>
+    events: Vec<u32>
+    env: Vec<f32>
+    /// Where each hand was, in the world.
+    was: [math.Vec3; 2]
+}
+
+fn player(mode: u32) -> Player {
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    let blank: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(blank)
+    f.mode = mode
+    f.beat = bxr.abi.NO_BEAT
+    f.view_count = 1
+    f.head = bxr.input.Pose { pos: v3(0.0, 1.6, 0.0), rot: if mode == bxr.abi.MODE_FLAT { math.Quat.from_rotation_x(-0.33) } else { math.Quat.IDENTITY } }
+    f.views[0] = bxr.input.View { view: math.Mat4.from_translation(f.head.pos.neg()), proj: math.Mat4.perspective_rh_no(1.1, 16.0 / 9.0, 0.05, 200.0) }
+    for i in 0..2u64 {
+        f.hands[i].kind = bxr.abi.HAND_CONTROLLER
+        f.hands[i].tracked = bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM
+        f.hands[i].grip = bxr.input.Pose { pos: v3(if i == 0 { -0.25 } else { 0.25 }, 0.95, -0.15), rot: math.Quat.from_rotation_x(-0.9) }
+        f.hands[i].aim = f.hands[i].grip
+    }
+    let p = Player {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0), inst: Vec.filled(bxr.abi.INSTANCE_STRIDE * 8192, 0.0)
+        draws: Vec.filled(bxr.abi.DRAW_STRIDE * 512, 0), events: Vec.filled(bxr.abi.EVENT_STRIDE * bxr.MAX_EVENTS, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0), was: [math.Vec3.ZERO; 2]
+    }
+    for _ in 0..30u64 { p.tick() }
+    p
+}
+
+/// One frame, as `exports.blood` runs it.
+fn Player.tick(mut p: Player) {
+    p.f.dt = TICK
+    p.f.time += TICK
+    let f = p.f
+    p.w.rig.apply(mut f)
+    p.w.begin()
+    update(mut p.g, mut p.w, f)
+    p.w.finish(f, mut p.out, mut p.inst, mut p.draws, mut p.events, mut p.env)
+}
+fn Player.wait(mut p: Player, seconds: f32) { for _ in 0..(seconds / TICK).to_u64() { p.tick() } }
+
+/// Puts a hand somewhere in the world, its shaft along `dir` and its palm's side along `face`.
+fn Player.put_hand(mut p: Player, i: u64, at: math.Vec3, dir: math.Vec3, face: math.Vec3) {
+    let first = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, dir)
+    let is = first.mul_vec3(math.Vec3.X)
+    let q = math.Quat.from_axis_angle(dir, std.f32.atan2(is.cross(face).dot(dir), is.dot(face))).mul(first).normalize_or_identity()
+    let room = p.w.rig.to_room(bxr.input.Pose { pos: at, rot: q })
+    p.f.hands[i].linear_vel = room.pos.sub(p.was[i]).scale(1.0 / TICK)
+    p.was[i] = room.pos
+    p.f.hands[i].grip = room
+    p.f.hands[i].aim = room
+}
+
+/// A pendulum of a swing at the ball, `turn` radians to the left of straight ahead. `back` says how far.
+fn Player.swing_at(mut p: Player, i: u64, turn: f32, back: f32) {
+    let way = p.g.spot.turn(math.Quat.from_rotation_y(turn).mul_vec3(p.g.dir))
+    let hub = p.g.spot.point(p.g.table.ball.pos).add(v3(0.0, 1.25, 0.0))
+    let t: f32 = -0.7
+    while t < 0.9 {
+        let a = if t < 0.0 { -0.06 } else if t < 0.4 { -0.06 - (back - 0.06) * ramp(0.0, 0.4, t) } else { -back * std.f32.cos((t - 0.4) / 0.36 * std.f32.HALF_PI) }
+        let (s, c) = std.f32.sin_cos(a)
+        let dir = way.scale(s).sub(v3(0.0, c, 0.0))
+        p.put_hand(i, hub.add(dir.scale(0.42)), dir, way.scale(c).add(v3(0.0, s, 0.0)))
+        p.tick()
+        t += TICK
+    }
+}
+
+fn Player.trigger(mut p: Player, i: u64, on: bool) {
+    p.f.hands[i].trigger = if on { 1.0 } else { 0.0 }
+    p.f.hands[i].buttons = if on { bxr.abi.BTN_TRIGGER } else { 0 }
+}
+fn Player.tap(mut p: Player, i: u64, button: u32) {
+    p.f.hands[i].buttons = button
+    p.tick()
+    p.f.hands[i].buttons = 0
+    p.tick()
+}
+
+/// Points at a button of the menu that is up and presses it as anyone would.
+fn Player.press(mut p: Player, act: Act) {
+    p.wait(0.5)
+    if p.f.mode == bxr.abi.MODE_FLAT {
+        for _ in 0..8u64 { p.point_page(p.g.menu.find(act)); p.tick() }
+    } else {
+        let .Some(at) = p.g.menu.find(act) else { assert false; return }
+        for _ in 0..20u64 {
+            let head = p.w.rig.to_world(p.f.head).pos
+            let hand = head.add(v3(0.0, -0.4, 0.0)).add(at.sub(head).scale(0.25))
+            let dir = at.sub(hand).normalize_or_zero()
+            p.put_hand(1, hand, dir, dir.cross(math.Vec3.Y).normalize_or_zero())
+            p.tick()
+        }
+    }
+    p.trigger(1, true)
+    for _ in 0..6u64 { p.tick() }
+    p.trigger(1, false)
+    for _ in 0..4u64 { p.tick() }
+}
+fn Player.point_page(mut p: Player, to: Option<math.Vec3>) {
+    let .Some(at) = to else { assert false; return }
+    let d = p.f.head.rot.conjugate().mul_vec3(p.w.rig.to_room(bxr.input.Pose { pos: at, rot: math.Quat.IDENTITY }).pos.sub(p.f.head.pos))
+    p.f.desktop.cursor = math.Vec2.new(d.x / -d.z * p.f.views[0].proj.x_axis.x, d.y / -d.z * p.f.views[0].proj.y_axis.y)
+}
+
+test "a swing in a headset strikes the first ball, straight away, with either hand" {
+    for hand in [1u64, 0] {
+        let p = player(bxr.abi.MODE_VR)
+        assert p.g.at == PALM && p.g.menu.screen == .Main && p.g.table.state == .Still
+        // Within reach, and where it can be seen.
+        let head = p.w.rig.to_world(p.f.head).pos
+        let ball = p.g.spot.point(p.g.table.ball.pos)
+        assert std.f32.hypot(head.x - ball.x, head.z - ball.z) < 0.8
+        if hand == 0 { p.f.hands[0].squeeze = 1.0; p.f.hands[0].buttons = bxr.abi.BTN_SQUEEZE; p.tick(); p.tick(); p.f.hands[0].squeeze = 0.0; p.f.hands[0].buttons = 0; p.tick() }
+        assert p.g.hand == hand
+        p.swing_at(hand, 0.0, 0.45)
+        assert p.g.putts == 1 && p.g.tape.used > 5
+        assert p.g.table.ball.pos.z < -0.05 && p.g.table.ball.pos.x.abs() < 0.3
+        assert !p.g.menu.up()
+    }
+}
+
+test "a round goes from the menu to the first hole, and a stroke counts once" {
+    let p = player(bxr.abi.MODE_VR)
+    p.press(.Play)
+    assert p.g.at == GUT && !p.g.menu.up()
+    p.wait(1.2)
+    let head = p.w.rig.to_world(p.f.head).pos
+    let ball = p.g.spot.point(p.g.table.ball.pos)
+    assert std.f32.hypot(head.x - ball.x, head.z - ball.z) < 0.8
+    assert (head.y - ball.y - 1.6).abs() < 0.12
+    p.swing_at(1, 0.0, 0.5)
+    assert p.g.strokes == 1 && p.g.table.state == .Rolling
+    assert tool(mut p.g, mut p.w, "@busy", "{}") == "the hole"
+}
+
+test "a hole that is finished is written down, shown again and followed by the next" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, TEETH)
+    p.wait(1.0)
+    // Right before the cup, so that one putt does it.
+    p.g.table.put(0.0, -4.6)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.9)), math.Vec3.ZERO)
+    p.wait(0.8)
+    assert p.g.table.state == .In && p.g.card.took[TEETH] == 1 && p.g.card.aces == 1
+    assert p.w.saved("card") is .Some(_)
+    p.wait(5.4)
+    assert p.g.menu.screen == .Done
+    assert p.g.pints > 0.9
+    p.press(.Replay)
+    assert p.g.tape.now >= 0.0 && !p.g.menu.up()
+    p.wait(3.5)
+    assert p.g.tape.now < 0.0 && p.g.menu.screen == .Done
+    p.wait(0.4)
+    p.tap(1, bxr.abi.BTN_PRIMARY)
+    assert p.g.at == EAR && p.g.strokes == 0 && !p.g.menu.up()
+}
+
+test "acid costs a stroke and gives the ball back" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, STOMACH)
+    p.wait(0.8)
+    let from = p.g.table.ball.pos
+    p.g.strike(mut p.w, p.g.spot.turn(v3(-0.9, 0.0, -2.6)), math.Vec3.ZERO)
+    for _ in 0..900u64 { p.tick(); if p.g.table.state == .Still { break } }
+    assert p.g.table.state == .Still
+    assert p.g.strokes == 2 && p.g.table.ball.pos.distance(from) < 0.01
+}
+
+test "nobody has to go on for ever" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, TEETH)
+    p.wait(0.8)
+    for _ in 0..20u64 {
+        if p.g.over >= 0.0 { break }
+        p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.2)), math.Vec3.ZERO)
+        p.wait(2.0)
+    }
+    assert p.g.card.took[TEETH] == LIMIT
+    p.wait(1.0)
+    assert p.g.menu.screen == .Done
+}
+
+test "the ninth pint wakes him, and the round is kept" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.card.took = [2, 3, 2, 3, 3, 3, 2, 3, 0]
+    go_to(mut p.g, mut p.w, BRAIN)
+    p.wait(0.8)
+    p.g.table.put(0.0, -5.8)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -0.6)), math.Vec3.ZERO)
+    p.wait(7.0)
+    assert p.g.card.full() && p.g.card.best_round == 22
+    p.tap(1, bxr.abi.BTN_PRIMARY)
+    assert p.g.finale > 0.0
+    p.wait(7.0)
+    assert p.g.menu.screen == .Result && p.g.giant.awake > 0.9
+    p.press(.NewRound)
+    assert p.g.at == GUT && p.g.card.played() == 0 && p.g.card.best_round == 22
+}
+
+test "the menu stops everything, and so does the headset's own" {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, HEART)
+    p.wait(0.8)
+    p.g.strike(mut p.w, p.g.spot.turn(v3(0.0, 0.0, -1.5)), math.Vec3.ZERO)
+    p.wait(0.2)
+    p.tap(1, bxr.abi.BTN_SECONDARY)
+    assert p.g.paused && p.g.menu.screen == .Pause
+    let at = p.g.table.ball.pos
+    p.wait(1.0)
+    assert p.g.table.ball.pos == at
+    p.press(.Close)
+    assert !p.g.paused && !p.g.menu.up()
+    p.wait(0.1)
+    assert p.g.table.ball.pos != at
+    p.f.menu_open = true
+    p.tick()
+    assert p.g.paused
+}
+
+test "on a page the ball goes away from where the mouse was pulled" {
+    let p = player(bxr.abi.MODE_FLAT)
+    p.press(.Play)
+    assert p.g.at == GUT && !p.g.menu.up()
+    p.wait(0.6)
+    // Straight back is straight ahead, and nothing moves before it is let go.
+    p.f.desktop.cursor = v2(0.0, -0.1)
+    p.tick()
+    p.trigger(1, true)
+    for i in 0..30u64 { p.f.desktop.cursor = v2(0.0, -0.1 - 0.015 * smaller(i.to_f32(), 20.0)); p.tick() }
+    assert p.g.pull.on && p.g.pull.power > 0.3 && p.g.strokes == 0
+    p.trigger(1, false)
+    for _ in 0..4u64 { p.tick() }
+    assert p.g.strokes == 1
+    let v = p.g.table.ball.vel
+    assert v.z < -0.8 && v.x.abs() < 0.05
+    // The camera comes along.
+    p.wait(2.0)
+    let head = p.w.rig.to_world(p.f.head).pos
+    let ball = p.g.spot.point(p.g.table.ball.pos)
+    assert std.f32.hypot(head.x - ball.x, head.z - ball.z) < 3.5
+}
+
+test "a press without a pull means nothing, and the space bar putts too" {
+    let p = player(bxr.abi.MODE_FLAT)
+    go_to(mut p.g, mut p.w, RIBS)
+    p.wait(1.0)
+    p.f.desktop.cursor = v2(0.3, -0.5)
+    p.tick()
+    p.trigger(1, true)
+    for _ in 0..8u64 { p.tick() }
+    p.trigger(1, false)
+    for _ in 0..8u64 { p.tick() }
+    assert p.g.strokes == 0
+    p.f.desktop.keys = bxr.abi.KEY_SPACE
+    p.wait(0.6)
+    p.f.desktop.keys = 0
+    for _ in 0..3u64 { p.tick() }
+    assert p.g.strokes == 1 && p.g.table.ball.vel.z < -0.5
+}
+
+test "a hole stands on a table, and a pinch pulls the club back" {
+    let p = player(bxr.abi.MODE_AR)
+    go_to(mut p.g, mut p.w, EYE)
+    p.wait(0.5)
+    assert p.g.spot.k < 0.3 && p.w.shown(p.g.organs[EYE].still.all[0]) && !p.w.shown(p.g.organs[HEART].still.all[0])
+    // In front of the player and below their eyes.
+    let ball = p.g.spot.point(p.g.table.ball.pos)
+    assert ball.z < -0.3 && ball.z > -1.2 && ball.y < 1.3 && ball.y > 0.5
+    let hand = ball.add(v3(0.1, 0.15, 0.1))
+    let down = v3(0.0, -1.0, 0.0)
+    for _ in 0..5u64 { p.put_hand(1, hand, down, math.Vec3.X); p.tick() }
+    p.trigger(1, true)
+    for i in 0..40u64 { p.put_hand(1, hand.add(v3(0.0, 0.0, 0.0025 * i.to_f32())), down, math.Vec3.X); p.tick() }
+    assert p.g.pull.on && p.g.pull.power > 0.4
+    p.trigger(1, false)
+    for _ in 0..4u64 { p.tick() }
+    assert p.g.strokes == 1 && p.g.table.ball.vel.z < -1.0
+    // It stays on its table.
+    p.wait(1.0)
+    assert p.g.spot.point(p.g.table.ball.pos).distance(ball) < 1.3
+}
+
+test "it goes on where it was after the code was rebuilt" {
+    let p = player(bxr.abi.MODE_VR)
+    p.g.card.took = [2, 0, 4, 0, 0, 0, 0, 0, 0]
+    go_to(mut p.g, mut p.w, LUNG)
+    p.wait(0.5)
+    p.g.table.put(0.3, -2.0)
+    p.g.strokes = 2
+    let kept = keep(p.g)
+    let q = player(bxr.abi.MODE_VR)
+    assert tool(mut q.g, mut q.w, "@load", kept) == "loaded"
+    q.wait(0.3)
+    assert q.g.at == LUNG && q.g.strokes == 2 && q.g.card.took[2] == 4
+    assert (q.g.table.ball.pos.x - 0.3).abs() < 0.01 && (q.g.table.ball.pos.z + 2.0).abs() < 0.01
+}
+
+/// Strikes whenever it can. Returns how often it asked for memory in frames in which nothing was being won.
+fn play_on(mut p: Player, seconds: f32) -> u64 {
+    let asked: u64 = 0
+    for i in 0..(seconds / TICK).to_u64() {
+        if p.g.table.state == .Still && i % 40 == 0 {
+            let a = 0.5 * std.f32.sin(i.to_f32())
+            p.g.strike(mut p.w, p.g.spot.turn(math.Quat.from_rotation_y(a).mul_vec3(p.g.dir)).scale(1.0 + 2.0 * unit(a.abs() * 2.0)), math.Vec3.ZERO)
+            p.g.strokes = 1
+            p.g.over = -1.0
+        }
+        let had = std.perf.heap_allocs()
+        p.tick()
+        // Writing a card and opening a menu may.
+        if p.g.over < 0.0 { asked += std.perf.heap_allocs() - had }
+    }
+    asked
+}
+
+fn stays_warm(id: u64) {
+    let p = player(bxr.abi.MODE_VR)
+    go_to(mut p.g, mut p.w, id)
+    let _ = play_on(mut p, 9.0)
+    assert play_on(mut p, 14.0) == 0
+}
+test "a warm frame allocates nothing on stomach" { stays_warm(STOMACH) }
+test "a warm frame allocates nothing on brain" { stays_warm(BRAIN) }
+
+/// The most draws and triangles on the way round at a hole, in the wide view of a headset, while rockets go up.
+fn heaviest(mut p: Player, id: u64) -> (u32, u32) {
+    go_to(mut p.g, mut p.w, id)
+    p.wait(0.3)
+    let _ = tool(mut p.g, mut p.w, "party", "{}")
+    let most: u32 = 0
+    let triangles: u32 = 0
+    for k in 0..48u64 {
+        let q = math.Quat.from_rotation_y(k.to_f32() * std.f32.TAU / 16.0)
+        p.f.head.rot = q
+        p.f.views[0].view = math.Mat4.from_quat(q.conjugate()).mul(math.Mat4.from_translation(p.f.head.pos.neg()))
+        for _ in 0..3u64 { p.tick() }
+        most = std.num.max(most, p.out[bxr.abi.OUT_DRAWS])
+        triangles = std.num.max(triangles, p.out[bxr.abi.OUT_TRIANGLES])
+    }
+    p.f.head.rot = math.Quat.IDENTITY
+    (most, triangles)
+}
+fn stays_light(from: u64, to: u64) {
+    let p = player(bxr.abi.MODE_VR)
+    p.f.views[0].proj = math.Mat4.perspective_rh_no(1.65, 1.12, 0.05, 200.0)
+    for id in from..to {
+        let (most, triangles) = heaviest(mut p, id)
+        dbg("${about(id).name}: $most draws, $triangles triangles")
+        assert most < 150 && triangles < 300_000
+    }
+}
+test "the loudest party stays inside the budget, whichever way somebody looks" { stays_light(0, 5) }
+test "it stays inside the budget at the other half of the course too" { stays_light(5, PLACES) }

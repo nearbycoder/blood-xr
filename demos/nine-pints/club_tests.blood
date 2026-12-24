@@ -1,0 +1,123 @@
+namespace nine_pints
+
+const FRAME: f32 = 1.0 / 72.0
+
+/// Somebody whose hand is `tall` above the floor swings as a pendulum about a point above it.
+struct Golfer { club: Club, hub: math.Vec3, arm: f32, side: f32 }
+
+fn golfer(tall: f32, side: f32) -> Golfer { Golfer { club: Club {}, hub: v3(0.0, tall + 0.45, 0.0), arm: 0.45, side } }
+
+/// The hands at `a` radians of the swing, which goes towards -Z.
+fn Golfer.at(g: Golfer, a: f32, speed: f32) -> Hold {
+    let (s, c) = std.f32.sin_cos(a)
+    let dir = v3(0.0, -c, -s)
+    Hold { top: g.hub.add(dir.scale(g.arm)), dir, face: v3(0.0, s, -c).scale(g.side), speed }
+}
+
+/// Stands ready, draws back and swings through. Returns the ball and how many times it was hit.
+fn Golfer.swing(mut g: Golfer, ball: math.Vec3, back: f32, time: f32, frame: f32) -> (Option<bxr.phys.Roller>, u32) {
+    let out: Option<bxr.phys.Roller> = .None
+    let hits: u32 = 0
+    for _ in 0..90u64 { g.club.take(g.at(-0.05, 0.0), 0.0, frame); let _ = g.club.strike(ball, frame) }
+    let t: f32 = 0.0
+    while t < time * 3.0 {
+        // Back slowly, and through like a pendulum.
+        let a = if t < time { -0.05 - (back - 0.05) * ramp(0.0, time, t) } else { -back * std.f32.cos((t - time) / time * std.f32.HALF_PI) }
+        let was = g.club.at
+        g.club.take(g.at(a, 1.0), 0.0, frame)
+        assert g.club.at.y >= 0.0 && g.club.at.distance(was) < 0.4
+        // The ball stays where it is, so a club that could strike twice would.
+        if g.club.strike(ball, frame) is .Some(b) { if hits == 0 { out = .Some(b) }; hits += 1 }
+        t += frame
+    }
+    (out, hits)
+}
+
+const REST: math.Vec3 = math.Vec3 { x: 0.0, y: 0.02135, z: 0.0 }
+
+test "it is as long as whoever holds it needs" {
+    for tall in [0.45f32, 0.62, 0.80, 1.0] {
+        let g = golfer(tall, 1.0)
+        for _ in 0..90u64 { g.club.take(g.at(0.0, 0.0), 0.0, FRAME) }
+        assert (g.club.long - (tall - 0.026)).abs() < 0.01
+        assert (g.club.at.y - 0.026).abs() < 0.003
+    }
+}
+
+test "a swing strikes once and sends the ball where it faces, for either hand" {
+    for side in [-1.0f32, 1.0] { for tall in [0.6f32, 0.8, 1.0] { for back in [0.15f32, 0.3, 0.6] {
+        let g = golfer(tall, side)
+        let (hit, n) = g.swing(REST, back, 0.35, FRAME)
+        let .Some(b) = hit else { assert false; return }
+        assert n == 1 && b.vel.z < -0.3 && b.vel.x.abs() < 0.02 * -b.vel.z && b.vel.y.abs() < 0.001
+    } } }
+}
+
+test "the faster it swings the further the ball goes, whatever the headset's rate" {
+    let last: f32 = 0.0
+    for back in [0.1f32, 0.2, 0.3, 0.45, 0.6, 0.8] {
+        let low: f32 = 99.0
+        let high: f32 = 0.0
+        for rate in [60.0f32, 72.0, 90.0, 120.0] {
+            let g = golfer(0.8, 1.0)
+            let (hit, _) = g.swing(REST, back, 0.35, 1.0 / rate)
+            let .Some(b) = hit else { assert false; return }
+            low = smaller(low, -b.vel.z)
+            high = larger(high, -b.vel.z)
+        }
+        assert low > last && high < low * 1.10
+        last = high
+    }
+}
+
+test "nothing swings through a ball, however fast" (seed: u64) {
+    let s = (seed & 0xffff).to_u32() + 5
+    for i in 0..30i32 {
+        let back = 0.2 + 1.2 * bxr.geo.unit(bxr.geo.hash2(s, i, 1))
+        let time = 0.09 + 0.3 * bxr.geo.unit(bxr.geo.hash2(s, i, 2))
+        let g = golfer(0.8, 1.0)
+        let (hit, _) = g.swing(REST, back, time, FRAME)
+        assert hit.is_some()
+    }
+}
+
+test "aiming doesn't move the ball" {
+    let g = golfer(0.8, 1.0)
+    for i in 0..600u64 {
+        // Hovering behind the ball, trembling, and now and then touching it.
+        let t = i.to_f32() * FRAME
+        let a = -0.030 + 0.012 * std.f32.sin(t * 2.0) + 0.0015 * std.f32.sin(t * 40.0)
+        g.club.take(g.at(a, 0.05), 0.0, FRAME)
+        assert g.club.strike(REST, FRAME) is .None
+    }
+}
+
+test "drawing back through the ball doesn't count as a stroke" {
+    let g = golfer(0.8, 1.0)
+    // The head was put down on the wrong side of the ball, and goes back over it.
+    for _ in 0..60u64 { g.club.take(g.at(0.0, 0.0), 0.0, FRAME); assert g.club.strike(REST, FRAME) is .None }
+    for i in 0..40u64 {
+        g.club.take(g.at(-0.3 * i.to_f32() / 40.0, 0.6), 0.0, FRAME)
+        assert g.club.strike(REST, FRAME) is .None
+    }
+    // From there it strikes.
+    let hit = false
+    for i in 0..40u64 {
+        g.club.take(g.at(-0.3 + 0.6 * i.to_f32() / 40.0, 0.9), 0.0, FRAME)
+        if g.club.strike(REST, FRAME) is .Some(_) { hit = true; break }
+    }
+    assert hit
+}
+
+test "a hand that leaps hits nothing" {
+    let g = golfer(0.8, 1.0)
+    for _ in 0..60u64 { g.club.take(g.at(-0.4, 0.0), 0.0, FRAME); let _ = g.club.strike(REST, FRAME) }
+    let h = g.at(0.5, 0.0)
+    h.top = h.top.add(v3(0.0, 0.0, -0.8))
+    g.club.take(h, 0.0, FRAME)
+    assert g.club.strike(REST, FRAME) is .None
+    // Nor does one that let go and took it again.
+    g.club.drop()
+    g.club.take(g.at(0.4, 0.0), 0.0, FRAME)
+    assert g.club.strike(REST, FRAME) is .None
+}
