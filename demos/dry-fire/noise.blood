@@ -14,7 +14,20 @@ pub struct Noise {
     rng: bxr.anim.Rng
     /// Sounds begun this frame. A shotgun's pellets don't need one each.
     pub now: u32 = 0
+    /// Seconds since a shot last filled the hall, and since the last loud thing of any kind.
+    filled: f32 = 9.0
+    pub quiet: f32 = 9.0
+    /// Seconds to the next stretch of evening, and to the next bird.
+    evening: f32 = 0.5
+    bird: f32 = 7.0
 }
+
+/// One stretch of evening.ogg is 13 seconds long and overlaps the next by 2.
+priv const EVENING: f32 = 11.0
+
+/// What something fell on.
+@derive(Copy, Eq)
+pub enum Under { Boards, Cloth, Stone, Ground }
 
 const SPEED_OF_SOUND: f32 = 343.0
 
@@ -36,6 +49,7 @@ pub fn Noise.play(mut n: Noise, mut w: bxr.World, id: u32, at: math.Vec3, gain: 
 pub fn Noise.step(mut n: Noise, mut w: bxr.World, head: math.Vec3, dt: f32) {
     n.head = head
     n.now = 0
+    n.outside(mut w, dt)
     let into = std.f32.min(std.f32.min(head.x - LEFT, RIGHT - head.x), std.f32.min(head.z - FRONT, BACK - head.z))
     n.roof = std.f32.clamp(0.5 + into * 0.8, 0.0, 1.0)
     let i: u64 = 0
@@ -59,23 +73,61 @@ pub fn Noise.soon(mut n: Noise, id: u32, gain: f32, pitch: f32, wait: f32) {
 pub fn Noise.blast(mut n: Noise, at: math.Vec3, big: f32) {
     let wait = at.distance(n.head) / SPEED_OF_SOUND
     let less = big / (1.0 + at.distance(n.head) * 0.012)
-    n.soon(n.ear.deep, std.f32.min(less, 1.0), 0.62, wait)
-    n.soon(n.ear.deep, std.f32.min(less * 0.8, 1.0), 0.45, wait + 0.03)
-    n.soon(n.ear.crack, 0.6 * less, 0.55, wait)
-    n.soon(n.ear.field, 0.9 * less, 0.7, wait + 0.05)
-    n.soon(n.ear.field, 0.5 * less, 0.55, wait + 0.45)
+    n.soon(n.ear.boom, std.f32.min(less * 0.95, 1.3), if big > 1.0 { 1.0 } else { 1.24 }, wait)
+    n.quiet = 0.0
 }
 
-/// A shot: crack, push and tail, by what was fired and where one stands.
-pub fn Noise.report(mut n: Noise, mut w: bxr.World, r: Round, at: math.Vec3, share: f32) {
+/// A shot of the gun with number `gun` on the wall: its own report, and what the hall and the range make of it.
+pub fn Noise.report(mut n: Noise, mut w: bxr.World, gun: u64, r: Round, at: math.Vec3, share: f32) {
     let joules = 0.5 * r.mass * r.speed * r.speed
     // From a pistol's 450 joules to a rifle's 3000.
     let big = std.f32.clamp(std.f32.sqrt(joules / 2600.0), 0.3, 1.2) * share
-    let fast: f32 = if r.speed > 345.0 { 1.0 } else { 0.62 }
-    w.sound(n.ear.crack, at, std.f32.min((0.55 + 0.4 * big) * fast, 1.0), (1.18 - 0.32 * big) * (0.98 + 0.04 * n.rng.unit()))
-    if r.deep > 0.4 || big > 0.85 { w.sound(n.ear.deep, at, 0.65 + 0.35 * big, (1.22 - 0.25 * r.deep) * (0.97 + 0.05 * n.rng.unit())) }
-    w.sound(n.ear.body, at, 0.5 + 0.45 * big, (1.3 - 0.45 * big) * (0.97 + 0.05 * n.rng.unit()))
+    w.sound(n.ear.shots[gun], at, std.f32.min(0.72 + 0.3 * big, 1.0), (1.06 - 0.06 * share) * (0.985 + 0.03 * n.rng.unit()))
+    n.quiet = 0.0
+    // Shots that follow each other this fast fill the hall once, or their tails would use up every voice.
+    let full = n.filled < 0.13
+    if full { return }
+    n.filled = 0.0
     // A tail comes from everywhere, so it has no place.
-    if n.roof > 0.05 { w.sound_near(n.ear.room, (0.45 + 0.4 * big) * n.roof, 1.12 - 0.22 * big) }
-    w.sound_near(n.ear.field, (0.30 + 0.45 * big) * (1.0 - 0.55 * n.roof), 1.15 - 0.25 * big)
+    let vary = 0.97 + 0.06 * n.rng.unit()
+    if n.roof > 0.05 { w.sound_near(if big > 0.62 { n.ear.hall_big } else { n.ear.hall }, (0.55 + 0.35 * big) * n.roof, vary) }
+    let tail = if r.deep >= 0.8 { n.ear.range_deep } else if r.speed > 500.0 { n.ear.range_big } else { n.ear.range }
+    // One stands behind walls, so less of the open comes in than one hears outside.
+    w.sound_near(tail, (0.50 + 0.40 * big) * (1.0 - 0.4 * n.roof), vary)
+}
+
+/// The evening goes on by itself. Birds keep quiet for a while after a shot, crickets don't mind.
+priv fn Noise.outside(mut n: Noise, mut w: bxr.World, dt: f32) {
+    n.filled += dt
+    n.quiet += dt
+    n.evening -= dt
+    if n.evening <= 0.0 { n.evening = EVENING; w.sound_near(n.ear.evening, 1.0 - 0.35 * n.roof, 1.0) }
+    n.bird -= dt
+    if n.bird > 0.0 { return }
+    n.bird = 5.0 + 13.0 * n.rng.unit()
+    if n.quiet < 9.0 { return }
+    let a = (n.rng.unit() - 0.5) * 2.2
+    w.sound(n.ear.bird, n.head.add(v3(std.f32.sin(a) * 7.0, 2.2, -std.f32.cos(a) * 7.0)), 0.5 + 0.7 * n.rng.unit(), 0.9 + 0.25 * n.rng.unit())
+}
+
+/// What an empty case, a shell or a ball says when it lands on something at `loud`.
+pub fn Noise.fallen(mut n: Noise, mut w: bxr.World, r: Round, at: math.Vec3, loud: f32, on: Under, last: bool) {
+    // Small cases sing higher.
+    let high = std.f32.clamp(1.0 + (0.024 - r.case) * 12.0, 0.66, 1.15)
+    match on {
+        .Boards => {
+            if r.shot > 1 { n.play(mut w, n.ear.hull_wood, at, loud * 0.75) }
+            else if r.case < 0.002 { n.play(mut w, n.ear.tap, at, loud * 0.5, 1.5) }
+            else { n.play(mut w, n.ear.brass_wood, at, loud * 0.85, high) }
+        }
+        // Cloth and earth swallow the ring.
+        .Cloth | .Ground => n.play(mut w, n.ear.tap, at, loud * (if on == .Cloth { 0.32 } else { 0.22 }), 1.35 * high)
+        .Stone => {
+            if r.shot > 1 { n.play(mut w, n.ear.hull, at, loud * 0.8); return }
+            if r.case < 0.002 { n.play(mut w, n.ear.tap, at, loud * 0.8, 1.8); return }
+            if last { n.play(mut w, n.ear.brass_roll, at, 0.35 + loud * 0.4, high); return }
+            let one = n.rng.unit()
+            n.play(mut w, if one < 0.34 { n.ear.brass_1 } else if one < 0.67 { n.ear.brass_2 } else { n.ear.brass_3 }, at, loud, high)
+        }
+    }
 }
