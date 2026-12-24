@@ -1,0 +1,147 @@
+/// What things fall on and shots stop at.
+namespace bxr.arms
+
+/// The height of the ground: level, or sampled once from a hill.
+pub struct Land {
+    /// Metres, for level ground, and past the edge of the samples.
+    pub level: f32 = 0.0
+    priv half: f32 = 0.0
+    priv across: u64 = 0
+    priv up: Vec<f32> = []
+}
+
+pub fn Land.flat(level: f32) -> Land { Land { level } }
+
+/// Samples `height` over a square of `half` metres each way about the origin.
+pub fn Land.hill(half: f32, across: u64, height: |f32, f32| -> f32) -> Land {
+    let l = Land { level: 0.0, half, across, up: Vec.with_capacity<f32>(across * across) }
+    for z in 0..across { for x in 0..across {
+        let step = half * 2.0 / (across - 1).to_f32()
+        l.up.push(height(x.to_f32() * step - half, z.to_f32() * step - half))
+    } }
+    l
+}
+
+pub fn Land.at(l: Land, x: f32, z: f32) -> f32 {
+    if l.across < 2 { return l.level }
+    let k = (l.across - 1).to_f32() / (l.half * 2.0)
+    let u = (x + l.half) * k
+    let v = (z + l.half) * k
+    let last = (l.across - 1).to_f32() - 0.001
+    if !(u >= 0.0 && v >= 0.0 && u <= last && v <= last) { return l.level }
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = u - i.to_f32()
+    let b = v - j.to_f32()
+    let row = j * l.across + i
+    let near = l.up[row] * (1.0 - a) + l.up[row + 1] * a
+    let far = l.up[row + l.across] * (1.0 - a) + l.up[row + l.across + 1] * a
+    near * (1.0 - b) + far * b
+}
+
+fn Land.normal(l: Land, x: f32, z: f32) -> math.Vec3 {
+    if l.across < 2 { return math.Vec3.Y }
+    let e: f32 = 0.2
+    v3(l.at(x - e, z) - l.at(x + e, z), 2.0 * e, l.at(x, z - e) - l.at(x, z + e)).normalize_or_zero()
+}
+
+/// What a surface is made of, which decides the colour of its chips and the sound.
+@derive(Copy, Eq)
+pub enum Stuff { Stone, Wood, Metal, Earth }
+
+/// Where a shot met something solid.
+@derive(Copy)
+pub struct Struck {
+    pub distance: f32
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    pub stuff: Stuff
+    /// The thing of the world that was hit, for shots at ordinary things.
+    pub entity: Option<bxr.Entity>
+}
+
+/// Something solid that stays where it is, as a mesh in the world's own space.
+priv struct Wall { tree: bxr.geo.Bvh, stuff: Stuff }
+
+pub struct Cover {
+    pub land: Land = Land {}
+    /// Whether shots also stop at the world's other things, as `World.pick` sees them.
+    pub things: bool = true
+    /// Whether they stop at what was given to `add`. Off in somebody's own room, where none of it is.
+    pub solid: bool = true
+    priv walls: Vec<Wall> = []
+}
+
+/// Makes a mesh stop shots, exactly to its triangles. A rough copy of what is drawn is enough.
+pub fn Cover.add(mut c: Cover, m: bxr.geo.Mesh, stuff: Stuff) { c.walls.push(Wall { tree: bxr.geo.Bvh.build(m), stuff }) }
+
+pub fn Cover.clear(mut c: Cover) { c.walls.clear() }
+
+/// The first solid thing along a ray, within `reach` metres.
+pub fn Cover.strike(c: Cover, w: bxr.World, from: math.Vec3, dir: math.Vec3, reach: f32) -> Option<Struck> {
+    let best: Option<Struck> = .None
+    let least = reach
+    let walls = if c.solid { c.walls.len() } else { 0 }
+    for i in 0..walls {
+        if c.walls[i].tree.raycast(math.Ray { origin: from, dir }, least) is .Some(h) {
+            least = h.t
+            let n = if h.normal.dot(dir) > 0.0 { h.normal.neg() } else { h.normal }
+            best = .Some(Struck { distance: h.t, at: from.add(dir.scale(h.t)), normal: n, stuff: c.walls[i].stuff, entity: .None })
+        }
+    }
+    if c.things {
+        if w.pick(from, dir, least) is .Some(h) {
+            least = h.distance
+            let at = from.add(dir.scale(h.distance))
+            best = .Some(Struck { distance: h.distance, at, normal: box_normal(w, h.entity, at, dir), stuff: .Stone, entity: .Some(h.entity) })
+        }
+    }
+    if ground(c.land, from, dir, least) is .Some(t) {
+        let at = from.add(dir.scale(t))
+        best = .Some(Struck { distance: t, at, normal: c.land.normal(at.x, at.z), stuff: .Earth, entity: .None })
+    }
+    best
+}
+
+priv fn ground(l: Land, from: math.Vec3, dir: math.Vec3, reach: f32) -> Option<f32> {
+    if l.across < 2 {
+        if dir.y > -0.0001 { return .None }
+        let t = (l.level - from.y) / dir.y
+        return if t > 0.0 && t < reach { .Some(t) } else { .None }
+    }
+    let far = smaller(reach, 90.0)
+    let before: f32 = 0.0
+    let t: f32 = 0.0
+    while t < far {
+        t = smaller(t + 0.25 + t * 0.03, far)
+        let p = from.add(dir.scale(t))
+        if p.y < l.at(p.x, p.z) {
+            let lo = before
+            let hi = t
+            for _ in 0..8u64 {
+                let m = (lo + hi) * 0.5
+                let q = from.add(dir.scale(m))
+                if q.y < l.at(q.x, q.z) { hi = m } else { lo = m }
+            }
+            return .Some(hi)
+        }
+        before = t
+    }
+    .None
+}
+
+/// `World.pick` tests boxes, so the side of the box that was hit says which way the surface faces.
+priv fn box_normal(w: bxr.World, e: bxr.Entity, at: math.Vec3, dir: math.Vec3) -> math.Vec3 {
+    let (lo, hi) = w.mesh_bounds(w.mesh_of(e))
+    let rot = w.world_rot(e)
+    let size = w.world_scale(e)
+    let p = rot.conjugate().mul_vec3(at.sub(w.world_pos(e)))
+    let mid = lo.add(hi).scale(0.5)
+    let half = hi.sub(lo).scale(0.5)
+    let x = (p.x - mid.x * size.x) / larger((half.x * size.x).abs(), 0.0001)
+    let y = (p.y - mid.y * size.y) / larger((half.y * size.y).abs(), 0.0001)
+    let z = (p.z - mid.z * size.z) / larger((half.z * size.z).abs(), 0.0001)
+    let n = if x.abs() > y.abs() && x.abs() > z.abs() { v3(if x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0) } else if y.abs() > z.abs() { v3(0.0, if y > 0.0 { 1.0 } else { -1.0 }, 0.0) } else { v3(0.0, 0.0, if z > 0.0 { 1.0 } else { -1.0 }) }
+    let out = rot.mul_vec3(n)
+    if out.dot(dir) > 0.0 { out.neg() } else { out }
+}

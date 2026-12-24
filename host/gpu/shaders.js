@@ -67,6 +67,8 @@ override TEXTURED: bool = false;
 override TUBE: bool = false;
 override CUT: bool = false;
 override ROUND: bool = false;
+// The moving lamp falls on it, see MATF_LAMP.
+override LAMPLIT: bool = false;
 // SHADE_MADE is LIT with more to it, and draws one of these patterns.
 override MADE: bool = false;
 override PATTERN: u32 = 0;
@@ -76,6 +78,8 @@ const LIT = 1u;
 const GLOW = 2u;
 const TEXT = 3u;
 const GRID = 4u;
+// A material's flag: beyond the air of the place, see MATF_FAR.
+const FAR = 16384u;
 const WET = 20u;
 const LIQUID = 6u;
 
@@ -433,6 +437,21 @@ fn relief(at: vec3f) -> vec4f {
   return vec4f(c * c.yzx - s * s.zxy, dot(s, c.yzx));
 }
 
+// What the moving lamp adds. It falls off as it does in surfaces.js.
+fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
+  if (!LAMPLIT || CUT) { return real3(0.0); }
+  let to = view.lamp.xyz - at;
+  let d2 = dot(to, to);
+  if (d2 * view.lamp.w >= 1.0) { return real3(0.0); }
+  let left = 1.0 - d2 * view.lamp.w;
+  let fall = real(left * left / (d2 + 0.12));
+  let l = real3(to * inverseSqrt(d2 + 1e-4));
+  let smooth_ = 1.0 - real(material.roughness);
+  let along = max(dot(reflect(-v, n), l), 0.0);
+  let shine = pow(along, 4.0 + 60.0 * smooth_ * smooth_) * smooth_;
+  return real3(view.lamp_color.rgb) * fall * (base * (1.0 - 0.7 * metal) * max(dot(n, l) * 0.85 + 0.15, 0.0) + mix(real3(0.12), base, metal) * shine);
+}
+
 @fragment fn fragment(in: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
   let away = length(in.to_eye);
   let v = real3(in.to_eye / away);
@@ -542,13 +561,14 @@ fn relief(at: vec3f) -> vec4f {
       let slope = (dpdx(rise) * r1 + dpdy(rise) * r2) * sign(det);
       bumped = normalize(n + real3(clamp(slope / max(abs(det), 1e-12), vec3f(-1.2), vec3f(1.2))));
     }
-    c = made_lit(c, bumped, n, v, rough, real(material.metallic), real(material.params.x), real(in.skin.w));
+    let near = lamplight(c, bumped, v, in.world, real(material.metallic)) * (0.1 + 0.9 * real(in.skin.w));
+    c = made_lit(c, bumped, n, v, rough, real(material.metallic), real(material.params.x), real(in.skin.w)) + near;
     if (BLEND) {
       // Glass shows more of what it mirrors, and less of what is behind, towards its edges.
       let rim = 1.0 - saturate(dot(n, v));
       alpha = mix(alpha, 1.0, rim * rim * rim * 0.85);
     }
-  } else if (SHADE == LIT) { c = lit(c, n, v, in.skin.xyz, in.rotation); }
+  } else if (SHADE == LIT) { c = lit(c, n, v, in.skin.xyz, in.rotation) + lamplight(c, n, v, in.world, real(material.metallic)); }
   if (SHADE == WET) {
     let across = fwidth(in.skin.xyz);
     // Bumps smaller than a pixel would only sparkle, so they flatten out first.
@@ -559,7 +579,7 @@ fn relief(at: vec3f) -> vec4f {
     let small = relief(in.skin.xyz * 2.7 - vec3f(0.4 * flow, 1.7 * flow, 0.0));
     let rise = real3(big.xyz) / (1.0 + px * px) + real3(small.xyz) * 0.5 / (1.0 + 8.0 * px * px);
     n = normalize(n - real(material.params.x) * (rise - n * dot(rise, n)));
-    c = lit(c, n, v, in.skin.xyz, in.rotation);
+    c = lit(c, n, v, in.skin.xyz, in.rotation) + lamplight(c, n, v, in.world, real(material.metallic));
     if (material.params.z > 0.0) {
       let wide = real(material.params.z) + 1.5 * px;
       let vein = 1.0 - smoothstep(0.0, wide, abs(real(big.w + 0.3 * small.w)));
@@ -586,7 +606,7 @@ fn finish(linear: real3, cover: real, away: f32, v: real3) -> vec4f {
   var alpha = cover;
   if (!BLEND) { alpha = 1.0; }
   // A branch on a uniform, so turning fog on never compiles a pipeline.
-  if (view.fog_rate > 0.0 && SHADE != GRID) {
+  if (view.fog_rate > 0.0 && SHADE != GRID && (u32(material.flags) & FAR) == 0u) {
     let fog = real(smoothstep(0.0, 1.0, (away - view.fog_start) * view.fog_rate));
     if (ADDITIVE || view.dissolve > 0.0) { alpha *= 1.0 - fog; } else { c = mix(c, sky(max(-v.y, 0.0), 0.0), fog); }
   }

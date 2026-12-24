@@ -1,0 +1,331 @@
+/// Whole visits, with frames made up as a page or a headset would send them.
+namespace brickyard
+
+struct Sim { w: bxr.World, g: Game, f: bxr.input.Frame, out: Vec<u32>, inst: Vec<f32>, draws: Vec<u32>, events: Vec<u32>, env: Vec<f32> }
+
+fn start(mode: u32) -> Sim {
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    let f = bxr.input.Frame.decode(b)
+    f.mode = mode
+    f.dt = 1.0 / 90.0
+    f.head = if mode == bxr.abi.MODE_FLAT { bxr.input.Pose { pos: v3(0.0, 1.44, 0.07), rot: math.Quat.from_rotation_x(-0.57) } } else { still(v3(0.0, 1.6, 0.0)) }
+    f.views[0] = bxr.input.View { view: math.Mat4.IDENTITY, proj: math.Mat4.IDENTITY }
+    f.views[0].proj.x_axis.x = 0.9
+    f.views[0].proj.y_axis.y = 1.6
+    let w = bxr.World.new()
+    let g = setup(mut w)
+    Sim {
+        w, g, f
+        out: Vec.filled(bxr.abi.OUT_WORDS, 0)
+        inst: Vec.filled(bxr.MAX_INSTANCES * bxr.abi.INSTANCE_STRIDE, 0.0)
+        draws: Vec.filled(bxr.MAX_DRAWS * bxr.abi.DRAW_STRIDE, 0)
+        events: Vec.filled(bxr.MAX_EVENTS * bxr.abi.EVENT_STRIDE, 0)
+        env: Vec.filled(bxr.abi.ENV_WORDS, 0.0)
+    }
+}
+
+fn tick(mut s: Sim) {
+    s.f.time += s.f.dt
+    let f = s.f
+    s.w.rig.apply(mut f)
+    s.w.begin()
+    update(mut s.g, mut s.w, f)
+    s.w.finish(f, mut s.out, mut s.inst, mut s.draws, mut s.events, mut s.env)
+}
+
+fn run(mut s: Sim, seconds: f32) { for _ in 0..(seconds * 90.0).to_u64() { tick(mut s) } }
+
+/// Puts the page's cursor on a point of the world, for the head as the rig has it.
+fn cursor(mut s: Sim, at: math.Vec3, down: bool) {
+    let head = s.w.rig.to_world(s.f.head)
+    let l = head.rot.conjugate().mul_vec3(at.sub(head.pos))
+    s.f.desktop.cursor = v2(l.x / -l.z * 0.9, l.y / -l.z * 1.6)
+    s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[1].tracked = 3
+    // As the host has it: from beside the head, towards something far behind the cursor.
+    let from = s.f.head.point(v3(0.18, -0.20, -0.25))
+    let to = s.f.head.point(l.scale(2.5 / l.length()))
+    s.f.hands[1].aim = bxr.input.Pose { pos: from, rot: math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero()) }
+    s.f.hands[1].grip = s.f.hands[1].aim
+    s.f.hands[1].trigger = if down { 1.0 } else { 0.0 }
+    s.f.hands[1].buttons = if down { bxr.abi.BTN_TRIGGER } else { 0u32 }
+}
+
+fn click(mut s: Sim, at: math.Vec3) {
+    for _ in 0..3u64 { cursor(mut s, at, false); tick(mut s) }
+    for _ in 0..4u64 { cursor(mut s, at, true); tick(mut s) }
+    for _ in 0..3u64 { cursor(mut s, at, false); tick(mut s) }
+}
+
+/// Clicks a control of the page that is open.
+fn press(mut s: Sim, id: bxr.ui.Id) {
+    let i = index(s.g.menu.mode)
+    let r = s.g.menu.pages[i].panel.rect(id)
+    click(mut s, s.g.menu.pages[i].panel.point(v3(r.x, r.y, 0.0)))
+}
+
+fn hold_tool(mut s: Sim, hand: u64, pose: bxr.input.Pose, trigger: bool) {
+    s.f.hands[hand].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[hand].tracked = 3
+    s.f.hands[hand].linear_vel = pose.pos.sub(s.f.hands[hand].aim.pos).scale(1.0 / s.f.dt)
+    s.f.hands[hand].aim = pose
+    s.f.hands[hand].grip = pose
+    s.f.hands[hand].trigger = if trigger { 1.0 } else { 0.0 }
+    s.f.hands[hand].buttons = if trigger { bxr.abi.BTN_TRIGGER } else { 0u32 }
+}
+
+test "the first visit has a castle that stands, and the next one what was built" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 3.0)
+    let all = s.g.t.b.count
+    assert all > 100
+    assert s.g.t.standing() == all
+    assert !s.g.t.restless()
+    // One more brick makes it somebody's own, and that is saved.
+    assert s.g.t.put(bxr.bricks.Brick.new(bxr.bricks.CUBE, 3, 0, 0, 0, 0))
+    run(mut s, 1.5)
+    let .Some(was) = s.w.saved("build") else { assert false; return }
+    assert was == s.g.t.text()
+}
+
+test "every plan can be read, stands when it is done, and is done step by step" {
+    for i in 0..PLANS {
+        let p = plan(i)
+        let b = bxr.bricks.Build.new(32, 20)
+        let (made, left) = b.read(p.text)
+        assert left == 0
+        let sum: u32 = 0
+        for n in p.steps { sum += n }
+        assert sum == made
+        if p.name != "Car" { assert b.loosen() == 0 }
+    }
+    let castle = bxr.bricks.Build.new(32, 20)
+    let (_, left) = castle.read(CASTLE)
+    assert left == 0
+    assert castle.loosen() == 0
+}
+
+test "following a plan to its end marks it, and one's own build comes back" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 3.0)
+    let own = s.g.t.text()
+    for i in 0..PLANS {
+        press(mut s, s.g.menu.pages[index(s.g.menu.mode)].tabs[1])
+        assert s.g.menu.mode == .Plans
+        press(mut s, s.g.menu.plans[i])
+        assert s.g.model.at == i.to_u32()
+        run(mut s, 0.4)
+        let steps = s.g.model.steps
+        for k in 0..steps {
+            assert s.g.model.step == k
+            assert s.g.t.wanted.len() > 0
+            press(mut s, s.g.menu.help)
+            run(mut s, 0.3)
+        }
+        assert s.g.model.done()
+        assert (s.g.done >> i.to_u32()) & 1 == 1
+        run(mut s, 0.5)
+    }
+    press(mut s, s.g.menu.pages[1].tabs[0])
+    run(mut s, 1.0)
+    assert s.g.model.at == NOWHERE
+    assert s.g.t.text() == own
+}
+
+test "the car rolls off its plan" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 2.6)
+    start_plan(mut s.g, mut s.w, 3)
+    run(mut s, 0.4)
+    for _ in 0..s.g.model.steps { let _ = s.g.model.help(mut s.g.t); run(mut s, 0.3) }
+    assert s.g.model.done()
+    let body = s.g.t.b.parts.len() - 1
+    let far: f32 = 0.0
+    for p in 1..s.g.t.b.parts.len() { if s.g.t.b.parts[p].live && s.g.t.b.parts[p].count > 20 { body = p } }
+    let from = s.g.t.b.parts[body].pose.pos
+    run(mut s, 0.5)
+    far = s.g.t.b.parts[body].pose.pos.distance(from)
+    assert far > 0.03
+}
+
+test "the red button, cannons, and back again" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 3.0)
+    let before = s.g.t.text()
+    click(mut s, s.g.t.out(BUTTON.add(v3(0.0, 0.012, 0.0))))
+    assert s.g.smash.on
+    assert s.g.t.stage == .Breaking
+    run(mut s, 0.3)
+    let goals = [v3(-0.21, 0.05, 0.0), v3(0.22, 0.05, 0.0), v3(0.0, 0.05, 0.0), v3(-0.1, 0.05, 0.0), v3(0.1, 0.05, 0.0), v3(-0.21, 0.02, 0.0), v3(0.22, 0.02, 0.0), v3(-0.05, 0.03, 0.0), v3(0.05, 0.02, 0.0), v3(0.12, 0.02, 0.0), v3(-0.12, 0.02, 0.0), v3(0.0, 0.02, 0.0)]
+    for g in goals { click(mut s, s.g.t.out(g)); run(mut s, 0.35) }
+    run(mut s, 1.0)
+    assert s.g.smash.won
+    assert s.g.smash.best[1] > 0
+    click(mut s, s.g.t.out(BUTTON.add(v3(0.0, 0.012, 0.0))))
+    assert s.g.t.stage == .Rewinding
+    run(mut s, 4.0)
+    assert s.g.smash.on
+    assert s.g.smash.shots == 0
+    press(mut s, s.g.menu.pages[2].tabs[0])
+    assert !s.g.smash.on
+    run(mut s, 0.5)
+    assert s.g.t.text() == before
+}
+
+test "a hammer in the hand, bombs, and a ball on a rope each bring something down" {
+    for tool in 0..4u32 {
+        if tool == CANNON { continue }
+        let s = start(bxr.abi.MODE_VR)
+        run(mut s, 3.0)
+        s.g.smash.tool = tool
+        turn_to(mut s.g, mut s.w, .Smash)
+        run(mut s, 0.2)
+        let mid = s.g.t.out(v3(0.0, 0.10, 0.0))
+        if tool == HAMMER {
+            // Down on the wall from over it, as fast as somebody would.
+            for k in 0..24u64 {
+                let a = 1.3 - k.to_f32() * 0.12
+                hold_tool(mut s, 1, bxr.input.Pose { pos: mid.add(v3(0.0, 0.05, 0.14)), rot: math.Quat.from_rotation_x(a) }, false)
+                tick(mut s)
+            }
+        } else if tool == BOMB {
+            let from = v3(0.1, 1.3, -0.1)
+            let rot = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, mid.sub(from).normalize_or_zero())
+            for k in 0..60u64 { hold_tool(mut s, 1, bxr.input.Pose { pos: from, rot }, k > 10 && k < 14); tick(mut s) }
+        } else {
+            let ball = s.g.t.out(ready())
+            hold_tool(mut s, 1, bxr.input.Pose { pos: ball.add(v3(0.0, 0.0, 0.045)), rot: math.Quat.IDENTITY }, false)
+            for _ in 0..5u64 { tick(mut s) }
+            for k in 0..12u64 { hold_tool(mut s, 1, bxr.input.Pose { pos: ball.add(v3(0.0, 0.0, 0.045)), rot: math.Quat.IDENTITY }, k < 8); tick(mut s) }
+            run(mut s, 1.2)
+        }
+        run(mut s, 0.6)
+        assert s.g.smash.shots >= 1
+        assert s.g.t.fallen() > 0.08
+    }
+}
+
+test "standing inside what one built, on a page and in a headset, and going back" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR, bxr.abi.MODE_AR] {
+        let s = start(mode)
+        run(mut s, 2.6)
+        if mode == bxr.abi.MODE_FLAT { press(mut s, s.g.menu.life[0]) } else { act(mut s.g, mut s.w, s.f, .Life) }
+        run(mut s, 1.0)
+        assert s.g.life
+        assert s.g.t.zoom == LIFE
+        // Shots come out of the hand here.
+        turn_to(mut s.g, mut s.w, .Smash)
+        run(mut s, 0.3)
+        let from = s.w.rig.to_world(s.f.head).pos
+        let goal = s.g.t.out(v3(-0.20, 0.08, 0.0))
+        if mode == bxr.abi.MODE_FLAT { click(mut s, goal) } else {
+            let at = still(s.f.head.pos)
+            let aim = s.w.rig.to_room(bxr.input.Pose { pos: from, rot: math.Quat.from_rotation_arc(math.Vec3.NEG_Z, goal.sub(from).normalize_or_zero()) })
+            for k in 0..30u64 { hold_tool(mut s, 1, bxr.input.Pose { pos: at.pos, rot: aim.rot }, k > 10 && k < 14); tick(mut s) }
+        }
+        run(mut s, 2.0)
+        assert s.g.smash.shots == 1
+        assert s.g.t.fallen() > 0.0
+        act(mut s.g, mut s.w, s.f, .Life)
+        run(mut s, 0.6)
+        assert !s.g.life
+        assert s.g.t.zoom == 1.0
+        rewind(mut s.g, mut s.w)
+        run(mut s, 4.0)
+        assert s.g.t.standing() == s.g.t.b.count
+    }
+}
+
+test "in a real room it lies on the person's own table" {
+    let s = start(bxr.abi.MODE_AR)
+    s.f.plane_count = 1
+    let at = bxr.abi.IN_WORDS
+    let _ = at
+    run(mut s, 0.5)
+    // Without a table it stands before them, at the height of their hands.
+    assert (s.g.stand.pos.y - 0.94).abs() < 0.03
+    let p = bxr.input.Plane { id: 3, label: LABEL_TABLE, pose: bxr.input.Pose { pos: v3(0.2, 0.74, -1.1), rot: math.Quat.from_rotation_y(0.3) }, half: v2(0.8, 0.45) }
+    let spot = on_table(p, v3(0.0, 1.6, 0.0))
+    assert (spot.pos.y - 0.74 - LIE).abs() < 0.001
+    let q = p.pose.relative(spot.pose()).pos
+    assert q.z + TOP_Z + TOP.y <= 0.451
+}
+
+test "while the headset's menu is open everything holds still" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 3.0)
+    s.g.smash.tool = WRECKER
+    turn_to(mut s.g, mut s.w, .Smash)
+    run(mut s, 0.4)
+    s.f.dt = 0.0
+    let (was, _) = s.g.t.p.pose(s.g.smash.heavy_id)
+    for _ in 0..40u64 { tick(mut s) }
+    let (now, _) = s.g.t.p.pose(s.g.smash.heavy_id)
+    assert was == now
+}
+
+test "new code finds the build, the plan and the place again" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 3.0)
+    start_plan(mut s.g, mut s.w, 0)
+    run(mut s, 0.4)
+    let _ = s.g.model.help(mut s.g.t)
+    run(mut s, 0.4)
+    let kept = keep(s.g)
+    let now = s.g.t.text()
+    let own = s.g.own.clone()
+    let t = start(bxr.abi.MODE_VR)
+    assert tool(mut t.g, mut t.w, "@load", kept) == "loaded"
+    run(mut t, 0.5)
+    assert t.g.t.text() == now
+    assert t.g.own == own
+    assert t.g.model.at == 0
+    assert t.g.model.step == 1
+}
+
+test "an agent builds, reads and knocks down" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 3.0)
+    assert tool(mut s.g, mut s.w, "build", "{\"bricks\":\"5,0,0,10,0,8 3,2,0,11,3,8\"}").starts_with("2 bricks")
+    run(mut s, 1.0)
+    assert tool(mut s.g, mut s.w, "read_build", "{}") == "board 5,0,0,10,0,8 3,2,0,11,3,8"
+    assert tool(mut s.g, mut s.w, "build", "{\"bricks\":\"0,1,0,0,0,0\",\"add\":true}").starts_with("3 bricks")
+    run(mut s, 1.0)
+    assert tool(mut s.g, mut s.w, "bring_down", "{\"with\":\"hammer\"}").starts_with("Ready")
+    assert s.g.smash.on
+    assert tool(mut s.g, mut s.w, "plan", "{\"name\":\"dragon\"}").starts_with("The build")
+    let v = std.json.Value.parse(TOOLS) catch { std.json.Bad { .. } => { assert false; return } }
+    assert v.len() == 6
+}
+
+test "a warm frame allocates nothing, building and breaking" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 3.5)
+    let near = s.g.t.out(v3(0.1, 0.2, 0.1))
+    for k in 0..30u64 { hold_tool(mut s, 1, still(near.add(v3(k.to_f32() * 0.002, 0.0, 0.0))), false); tick(mut s) }
+    let a = std.perf.heap_allocs()
+    for k in 0..60u64 { hold_tool(mut s, 1, still(near.add(v3(k.to_f32() * 0.002, 0.0, 0.0))), false); tick(mut s) }
+    assert std.perf.heap_allocs() - a == 0
+}
+
+test "a later visit finds what was built, and the best score" {
+    let s = start(bxr.abi.MODE_FLAT)
+    // As the host does it: after setup, before the first frame.
+    s.w.restore("build", "board 3,0,0,10,0,10; board 3,2,0,10,3,10")
+    s.w.restore("best1", "4")
+    s.w.restore("done", "5")
+    run(mut s, 1.0)
+    assert s.g.t.b.bricks.len() == 2
+    assert s.g.smash.best[1] == 4
+    assert s.g.done == 5
+}
+
+test "whoever leaves at once keeps the brick they just put down" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 1.5)
+    assert s.g.t.put(bxr.bricks.Brick { kind: 3, colour: 0, turn: 0, x: 22, y: 1, z: 15 })
+    s.g.save_in = 0.6
+    s.w.restore("@keep", "now")
+    tick(mut s)
+    assert (s.w.saved("build") ?? "") == s.g.t.text()
+}

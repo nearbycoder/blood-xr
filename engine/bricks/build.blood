@@ -1,0 +1,716 @@
+/// What is built: bricks on grids, and which stud holds which. Only the rules are here: no drawing, no
+/// physics and no hands.
+///
+/// Bricks that hold each other make a part, with a grid of its own that can stand anywhere at any turn.
+/// Part 0 is the board everything is built on, and never moves. A flap on a hinge is a part too, which goes
+/// where its hinge goes.
+namespace bxr.bricks
+
+pub const NONE: u32 = 0xffff_ffff
+
+/// Two bricks that hold each other, by how many studs. 0 studs is a wheel on its axle.
+@derive(Copy)
+pub struct Bond { pub low: u32, pub high: u32, pub studs: u32 }
+
+/// Room that a part takes, one row of bits along x for each layer and depth.
+struct Rows {
+    x: i32 = 0
+    y: i32 = 0
+    z: i32 = 0
+    h: i32 = 0
+    d: i32 = 0
+    solid: Vec<u64> = []
+    /// Studs that reach into a layer from below, and sockets open at the bottom of it.
+    studs: Vec<u64> = []
+    sockets: Vec<u64> = []
+    /// Too long for a row of bits, so nothing can be joined to it.
+    vast: bool = false
+}
+
+pub struct Part {
+    pub live: bool = false
+    /// Where its grid's corner is, on the table.
+    pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    pub count: u32 = 0
+    /// The hinge brick this swings on, or `NONE`, and how far it is open: 0 is flat.
+    pub hinge: u32 = 0xffff_ffff
+    pub angle: f32 = 0.0
+    /// Moves whenever a brick comes or goes.
+    pub rev: u32 = 0
+    rows: Rows = Rows {}
+    rows_rev: u32 = 0xffff_ffff
+}
+
+/// Where a part would go on another: how it turns, and how far it moves after that.
+@derive(Copy, Eq)
+pub struct Fit { pub turn: u32, pub x: i32, pub y: i32, pub z: i32 }
+
+pub struct Build {
+    /// Cells of the board, whose corner is at the corner of its grid.
+    pub wide: i32
+    pub deep: i32
+    /// By slot. An empty slot has `NONE` in `part`.
+    pub bricks: Vec<Brick> = []
+    pub part: Vec<u32> = []
+    /// Never used again, so a brick can be told from the one that had its slot before.
+    pub uid: Vec<u32> = []
+    pub bonds: Vec<Bond> = []
+    pub parts: Vec<Part> = []
+    pub count: u32 = 0
+    next: u32 = 1
+    free: Vec<u32> = []
+    free_parts: Vec<u32> = []
+    root: Vec<u32> = []
+    home: Vec<u32> = []
+    first: Vec<bool> = []
+    /// The part last held up to something, as it lies once turned.
+    spun: Turned = Turned {}
+    spun_part: u32 = 0xffff_ffff
+    spun_rev: u32 = 0
+    spun_turn: u32 = 9
+    /// What `loosen` found: the parts that came to be.
+    pub fresh: Vec<u32> = []
+}
+
+/// How far past the edge of the board people may build.
+const OVER: i32 = 16
+/// As high as a tower gets, in layers.
+pub const HIGHEST: i32 = 150
+
+pub fn Build.new(wide: i32, deep: i32) -> Build {
+    assert wide > 0 && deep > 0 && wide <= 32 && deep <= 32
+    let b = Build { wide, deep }
+    b.parts.push(Part { live: true })
+    b
+}
+
+/// Makes room for this many bricks, so that later ones don't stop a frame.
+pub fn Build.reserve(mut b: Build, n: u64) {
+    b.bricks.reserve(n)
+    b.part.reserve(n)
+    b.uid.reserve(n)
+    b.free.reserve(n)
+    b.bonds.reserve(n * 4)
+    b.parts.reserve(n)
+    b.free_parts.reserve(n)
+    b.root.reserve(n)
+    b.home.reserve(n)
+    b.first.reserve(n)
+    b.fresh.reserve(n)
+}
+
+pub fn Build.alive(b: Build, slot: u32) -> bool { slot.to_u64() < b.part.len() && b.part[slot.to_u64()] != NONE }
+
+pub fn Build.clear(mut b: Build) {
+    b.bricks.clear()
+    b.part.clear()
+    b.uid.clear()
+    b.free.clear()
+    b.bonds.clear()
+    b.free_parts.clear()
+    b.count = 0
+    b.parts.truncate(1)
+    b.parts[0].count = 0
+    b.parts[0].rev += 1
+}
+
+// ── Parts ──────────────────────────────────────────────────────────────────────────────────────
+
+/// An empty part somewhere on the table.
+pub fn Build.new_part(mut b: Build, pose: bxr.input.Pose) -> u32 {
+    let at = b.free_parts.pop() ?? NONE
+    if at == NONE {
+        at = b.parts.len().to_u32()
+        b.parts.push(Part {})
+    }
+    let i = at.to_u64()
+    b.parts[i].live = true
+    b.parts[i].pose = pose
+    b.parts[i].count = 0
+    b.parts[i].hinge = NONE
+    b.parts[i].angle = 0.0
+    b.parts[i].rev += 1
+    at
+}
+
+/// Gives up a part with nothing left in it. The board stays.
+pub fn Build.drop_empty(mut b: Build, part: u32) {
+    let i = part.to_u64()
+    if part == 0 || !b.parts[i].live || b.parts[i].count > 0 { return }
+    b.parts[i].live = false
+    b.parts[i].hinge = NONE
+    b.free_parts.push(part)
+}
+
+/// The part that carries a part: itself, or for a flap whatever its hinge is on.
+pub fn Build.carrier(b: Build, part: u32) -> u32 {
+    let at = part
+    for _ in 0..32u64 {
+        let hinge = b.parts[at.to_u64()].hinge
+        if hinge == NONE || !b.alive(hinge) { return at }
+        at = b.part[hinge.to_u64()]
+    }
+    at
+}
+
+/// Where a flap stands on the hinge that holds it, seen from the hinge's own grid.
+pub fn flap_pose(hinge: Brick, angle: f32) -> bxr.input.Pose {
+    // The rod runs along the hinge's front edge, in the middle of its height. The flap's own rod runs along
+    // the back edge of its grid.
+    let h = hinge.pose()
+    let rod = h.point(math.Vec3.new(0.0, 0.0, STUD * 0.5))
+    let turn = h.rot.mul(math.Quat.from_rotation_x(-angle))
+    bxr.input.Pose { pos: rod.sub(turn.mul_vec3(math.Vec3.new(STUD, LAYER * 0.5, 0.0))), rot: turn }
+}
+
+/// Where a part's grid is on the table, with every hinge on the way.
+pub fn Build.pose_of(b: Build, part: u32) -> bxr.input.Pose {
+    let i = part.to_u64()
+    let hinge = b.parts[i].hinge
+    if hinge == NONE || !b.alive(hinge) { return b.parts[i].pose }
+    let on = flap_pose(b.bricks[hinge.to_u64()], b.parts[i].angle)
+    b.pose_of(b.part[hinge.to_u64()]).compose(on)
+}
+
+/// Where a brick is on the table.
+pub fn Build.brick_pose(b: Build, slot: u32) -> bxr.input.Pose {
+    b.pose_of(b.part[slot.to_u64()]).compose(b.bricks[slot.to_u64()].pose())
+}
+
+/// The flap on a hinge.
+pub fn Build.flap_of(b: Build, hinge: u32) -> u32 {
+    for i in 1..b.parts.len() { if b.parts[i].live && b.parts[i].hinge == hinge { return i.to_u32() } }
+    NONE
+}
+
+// ── Bricks ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn Build.slot(mut b: Build, brick: Brick, part: u32) -> u32 {
+    let slot = b.free.pop() ?? NONE
+    if slot == NONE {
+        slot = b.bricks.len().to_u32()
+        b.bricks.push(brick)
+        b.part.push(part)
+        b.uid.push(b.next)
+    } else {
+        b.bricks[slot.to_u64()] = brick
+        b.part[slot.to_u64()] = part
+        b.uid[slot.to_u64()] = b.next
+    }
+    b.next += 1
+    b.count += 1
+    let i = part.to_u64()
+    b.parts[i].count += 1
+    b.parts[i].rev += 1
+    slot
+}
+
+/// Adds a brick to a part and ties it to what it touches there. Whether it fits is for the caller to know:
+/// see [`Build.free_for`]. A hinge brings its flap.
+pub fn Build.add(mut b: Build, part: u32, brick: Brick) -> u32 {
+    let slot = b.slot(brick, part)
+    b.tie(slot)
+    if brick.kind == HINGE {
+        let flap = b.new_part(bxr.input.Pose.IDENTITY)
+        b.parts[flap.to_u64()].hinge = slot
+        let _ = b.slot(Brick { kind: FLAP, colour: brick.colour }, flap)
+    }
+    slot
+}
+
+/// Ties a brick to its neighbours in its part.
+priv fn Build.tie(mut b: Build, slot: u32) {
+    let me = b.bricks[slot.to_u64()]
+    let part = b.part[slot.to_u64()]
+    for k in 0..b.bricks.len() {
+        if b.part[k] != part || k.to_u32() == slot { continue }
+        if hold_each_other(b.bricks[k], me) is .Some(studs) {
+            let below = b.bricks[k].y < me.y
+            b.bonds.push(Bond { low: if below { k.to_u32() } else { slot }, high: if below { slot } else { k.to_u32() }, studs })
+        }
+    }
+}
+
+/// How many studs two bricks of one grid hold each other by. 0 is a wheel, and nothing is nothing.
+pub fn hold_each_other(a: Brick, b: Brick) -> Option<u32> {
+    let n = studs_between(a, b) + studs_between(b, a)
+    if n > 0 { return .Some(n) }
+    if pinned(a, b) { return .Some(0) }
+    .None
+}
+
+priv fn Build.untie(mut b: Build, slot: u32) {
+    let i: u64 = 0
+    while i < b.bonds.len() {
+        if b.bonds[i].low == slot || b.bonds[i].high == slot {
+            let last = b.bonds.len() - 1
+            b.bonds[i] = b.bonds[last]
+            b.bonds.truncate(last)
+        } else { i += 1 }
+    }
+}
+
+/// Takes a brick out of the world. A flap goes with its hinge, and what was on it is left in a part of its own.
+pub fn Build.remove(mut b: Build, slot: u32) {
+    if !b.alive(slot) { return }
+    if b.bricks[slot.to_u64()].kind == HINGE {
+        let flap = b.flap_of(slot)
+        if flap != NONE {
+            // Held still where it is before the hinge goes.
+            let at = b.pose_of(flap)
+            b.parts[flap.to_u64()].hinge = NONE
+            b.parts[flap.to_u64()].pose = at
+            for k in 0..b.bricks.len() {
+                if b.part[k] == flap && b.bricks[k].kind == FLAP { b.remove(k.to_u32()); break }
+            }
+            b.drop_empty(flap)
+        }
+    }
+    b.untie(slot)
+    let i = slot.to_u64()
+    let part = b.part[i].to_u64()
+    b.part[i] = NONE
+    b.free.push(slot)
+    b.count -= 1
+    b.parts[part].count -= 1
+    b.parts[part].rev += 1
+}
+
+/// Moves a brick to another part, tied to nothing yet.
+priv fn Build.rehome(mut b: Build, slot: u32, part: u32) {
+    let i = slot.to_u64()
+    let old = b.part[i].to_u64()
+    b.parts[old].count -= 1
+    b.parts[old].rev += 1
+    b.part[i] = part
+    b.parts[part.to_u64()].count += 1
+    b.parts[part.to_u64()].rev += 1
+}
+
+/// Takes one brick off whatever it is on, into a part of its own that stands where it stood.
+pub fn Build.lift_one(mut b: Build, slot: u32) -> u32 {
+    let from = b.part[slot.to_u64()]
+    if from != 0 && b.parts[from.to_u64()].count == 1 && b.parts[from.to_u64()].hinge == NONE { return from }
+    let at = b.pose_of(from)
+    let part = b.new_part(at)
+    b.untie(slot)
+    b.rehome(slot, part)
+    b.recentre(part)
+    b.drop_empty(from)
+    part
+}
+
+/// Takes a brick with everything that holds on to it. From the board, that is without the board.
+pub fn Build.lift_whole(mut b: Build, slot: u32) -> u32 {
+    let from = b.part[slot.to_u64()]
+    if from != 0 && b.parts[from.to_u64()].hinge == NONE { return from }
+    b.flood()
+    let root = b.root_of(slot)
+    let part = b.new_part(b.pose_of(from))
+    for k in 0..b.bricks.len() {
+        let s = k.to_u32()
+        // The flap itself stays on its rod.
+        if b.part[k] == from && b.root_of(s) == root && b.bricks[k].kind != FLAP { b.rehome(s, part) }
+    }
+    if b.parts[from.to_u64()].hinge != NONE { b.cut_across() }
+    b.recentre(part)
+    b.drop_empty(from)
+    part
+}
+
+/// Lets go of ties between bricks that aren't in one part any more.
+priv fn Build.cut_across(mut b: Build) {
+    let i: u64 = 0
+    while i < b.bonds.len() {
+        if b.part[b.bonds[i].low.to_u64()] != b.part[b.bonds[i].high.to_u64()] {
+            let last = b.bonds.len() - 1
+            b.bonds[i] = b.bonds[last]
+            b.bonds.truncate(last)
+        } else { i += 1 }
+    }
+}
+
+/// Moves a part's grid so that its bricks start at 0, without moving a brick.
+priv fn Build.recentre(mut b: Build, part: u32) {
+    let (lo, _) = b.span(part)
+    if lo == (0, 0, 0) { return }
+    for k in 0..b.bricks.len() { if b.part[k] == part { b.bricks[k] = b.bricks[k].moved(-lo.0, -lo.1, -lo.2) } }
+    let by = math.Vec3.new(lo.0.to_f32() * STUD, lo.1.to_f32() * LAYER, lo.2.to_f32() * STUD)
+    let i = part.to_u64()
+    b.parts[i].pose = bxr.input.Pose { pos: b.parts[i].pose.point(by), rot: b.parts[i].pose.rot }
+    b.parts[i].rev += 1
+}
+
+/// The lowest and the highest corner of a part, in cells and layers.
+pub fn Build.span(b: Build, part: u32) -> ((i32, i32, i32), (i32, i32, i32)) {
+    let lo: (i32, i32, i32) = (0, 0, 0)
+    let hi: (i32, i32, i32) = (0, 0, 0)
+    let any = false
+    for k in 0..b.bricks.len() {
+        if b.part[k] != part { continue }
+        let q = b.bricks[k]
+        let end = (q.x + q.wide(), q.y + q.tall(), q.z + q.deep())
+        if !any { lo = (q.x, q.y, q.z); hi = end; any = true; continue }
+        lo = (std.num.min(lo.0, q.x), std.num.min(lo.1, q.y), std.num.min(lo.2, q.z))
+        hi = (std.num.max(hi.0, end.0), std.num.max(hi.1, end.1), std.num.max(hi.2, end.2))
+    }
+    (lo, hi)
+}
+
+// ── What holds what up ─────────────────────────────────────────────────────────────────────────
+
+priv fn Build.root_of(mut b: Build, slot: u32) -> u32 {
+    let at = slot.to_u64()
+    while b.root[at] != at.to_u32() {
+        b.root[at] = b.root[b.root[at].to_u64()]
+        at = b.root[at].to_u64()
+    }
+    at.to_u32()
+}
+
+/// Joins every two bricks that hold each other, so that `root_of` names the piece a brick belongs to.
+priv fn Build.flood(mut b: Build) {
+    b.root.clear()
+    for i in 0..b.bricks.len() { b.root.push(i.to_u32()) }
+    for k in 0..b.bonds.len() {
+        let x = b.root_of(b.bonds[k].low)
+        let y = b.root_of(b.bonds[k].high)
+        if x < y { b.root[y.to_u64()] = x } else { b.root[x.to_u64()] = y }
+    }
+}
+
+/// Whether a brick of the board has its own studs under it.
+pub fn Build.grounded(b: Build, slot: u32) -> bool {
+    let q = b.bricks[slot.to_u64()]
+    if b.part[slot.to_u64()] != 0 || q.y != 0 { return false }
+    for x in q.x..q.x + q.wide() {
+        for z in q.z..q.z + q.deep() {
+            if x < 0 || z < 0 || x >= b.wide || z >= b.deep { continue }
+            let (ux, uz) = unturned(q.kind, q.turn, x - q.x, z - q.z)
+            if has_socket(q.kind, ux, uz) { return true }
+        }
+    }
+    false
+}
+
+/// Lets fall what nothing holds: every piece of the board that has no way down to it, and every piece of a
+/// flap that isn't on the flap. A part that came apart becomes several. `fresh` lists the parts that came to
+/// be, and the return is how many.
+pub fn Build.loosen(mut b: Build) -> u64 {
+    b.fresh.clear()
+    b.flood()
+    let n = b.bricks.len()
+    // By the root of a piece: `NONE` until it is known to be held, and then the part it is in.
+    b.home.clear()
+    for _ in 0..n { b.home.push(NONE) }
+    b.first.clear()
+    for _ in 0..b.parts.len() { b.first.push(false) }
+    for i in 0..n {
+        let part = b.part[i]
+        if part == NONE { continue }
+        let p = part.to_u64()
+        // A part that floats free keeps its first piece, and the others leave it.
+        let held = if p == 0 { b.grounded(i.to_u32()) } else if b.parts[p].hinge != NONE { b.bricks[i].kind == FLAP } else { !b.first[p] }
+        if !held { continue }
+        b.first[p] = true
+        let root = b.root_of(i.to_u32())
+        b.home[root.to_u64()] = part
+    }
+    for i in 0..n {
+        if b.part[i] == NONE { continue }
+        let root = b.root_of(i.to_u32()).to_u64()
+        if b.home[root] == NONE {
+            let part = b.new_part(b.pose_of(b.part[i]))
+            b.home[root] = part
+            b.fresh.push(part)
+        }
+        if b.home[root] != b.part[i] { b.rehome(i.to_u32(), b.home[root]) }
+    }
+    for i in 0..b.fresh.len() { b.recentre(b.fresh[i]) }
+    b.fresh.len()
+}
+
+/// Breaks every tie of a brick, and leaves it alone in a part of its own.
+pub fn Build.single_out(mut b: Build, slot: u32) -> u32 {
+    let from = b.part[slot.to_u64()]
+    if from != 0 && b.parts[from.to_u64()].count == 1 { return from }
+    b.lift_one(slot)
+}
+
+// ── Joining ────────────────────────────────────────────────────────────────────────────────────
+
+/// Whether a brick fits in a part: nothing in the way, and nothing through the board.
+pub fn Build.free_for(b: Build, part: u32, q: Brick) -> bool {
+    if part == 0 {
+        if q.y < 0 || q.y + q.tall() > HIGHEST { return false }
+        if q.x < -OVER || q.z < -OVER || q.x + q.wide() > b.wide + OVER || q.z + q.deep() > b.deep + OVER { return false }
+    }
+    for k in 0..b.bricks.len() { if b.part[k] == part && overlap(b.bricks[k], q) { return false } }
+    true
+}
+
+/// Whether two bricks of one grid are partly in the same place.
+pub fn overlap(a: Brick, b: Brick) -> bool {
+    let x0 = std.num.max(a.x, b.x)
+    let x1 = std.num.min(a.x + a.wide(), b.x + b.wide())
+    let y0 = std.num.max(a.y, b.y)
+    let y1 = std.num.min(a.y + a.tall(), b.y + b.tall())
+    let z0 = std.num.max(a.z, b.z)
+    let z1 = std.num.min(a.z + a.deep(), b.z + b.deep())
+    if x0 >= x1 || y0 >= y1 || z0 >= z1 { return false }
+    if a.kind != ARCH && b.kind != ARCH { return true }
+    for x in x0..x1 { for y in y0..y1 { for z in z0..z1 {
+        if fills_at(a, x, y, z) && fills_at(b, x, y, z) { return true }
+    } } }
+    false
+}
+
+priv fn fills_at(q: Brick, x: i32, y: i32, z: i32) -> bool {
+    let (ux, uz) = unturned(q.kind, q.turn, x - q.x, z - q.z)
+    fills(q.kind, ux, y - q.y, uz)
+}
+
+/// Makes the rows of bits of a part, if it has changed.
+priv fn Build.fill_rows(mut b: Build, part: u32) {
+    let p = part.to_u64()
+    if b.parts[p].rows_rev == b.parts[p].rev { return }
+    b.parts[p].rows_rev = b.parts[p].rev
+    let (lo, hi) = b.span(part)
+    // One layer more, for the studs on top. The board has its own under everything.
+    if part == 0 {
+        lo = (-OVER, 0, -OVER)
+        hi = (b.wide + OVER, hi.1, b.deep + OVER)
+    }
+    let r = Rows { x: lo.0, y: lo.1, z: lo.2, h: hi.1 - lo.1 + 1, d: hi.2 - lo.2, vast: hi.0 - lo.0 > 64 || hi.2 - lo.2 > 64 }
+    if r.vast { b.parts[p].rows = move r; return }
+    let n = (r.h * r.d).to_u64()
+    r.solid = Vec.filled(n, 0u64)
+    r.studs = Vec.filled(n, 0u64)
+    r.sockets = Vec.filled(n, 0u64)
+    if part == 0 {
+        for z in 0..b.deep { for x in 0..b.wide { mark(mut r.studs, (z - r.z).to_u64(), x - r.x) } }
+    }
+    for k in 0..b.bricks.len() { if b.part[k] == part { stamp(mut r, b.bricks[k]) } }
+    b.parts[p].rows = move r
+}
+
+priv fn mark(mut rows: Vec<u64>, i: u64, bit: i32) { rows[i] = rows[i] | (1u64 << bit.to_u64()) }
+
+priv fn stamp(mut r: Rows, q: Brick) {
+    for dx in 0..q.wide() {
+        for dz in 0..q.deep() {
+            let (ux, uz) = unturned(q.kind, q.turn, dx, dz)
+            let x = q.x + dx - r.x
+            let z = q.z + dz - r.z
+            for dy in 0..q.tall() {
+                if fills(q.kind, ux, dy, uz) { mark(mut r.solid, ((q.y + dy - r.y) * r.d + z).to_u64(), x) }
+            }
+            if has_stud(q.kind, ux, uz) { mark(mut r.studs, ((q.y + q.tall() - r.y) * r.d + z).to_u64(), x) }
+            if has_socket(q.kind, ux, uz) { mark(mut r.sockets, ((q.y - r.y) * r.d + z).to_u64(), x) }
+        }
+    }
+}
+
+/// How far sideways, up and down a held part is drawn to a place, in metres.
+const DRAWN: f32 = 0.022
+const FROM_ABOVE: f32 = 0.075
+const FROM_BELOW: f32 = 0.026
+/// How far from upright, as the cosine.
+const UPRIGHT: f32 = 0.55
+
+/// The nearest place where a part held at `pose` snaps on to another part. `grip` is the point of it that
+/// counts, on its own grid, which is the brick in the hand. The number is how far it is off.
+pub fn Build.fit(mut b: Build, held: u32, on: u32, grip: math.Vec3) -> Option<(Fit, f32)> {
+    b.fit_at(held, on, b.pose_of(on).relative(b.parts[held.to_u64()].pose), grip)
+}
+
+/// The same for a place on the other part's own grid.
+pub fn Build.fit_at(mut b: Build, held: u32, on: u32, at: bxr.input.Pose, grip: math.Vec3) -> Option<(Fit, f32)> {
+    let up = at.rot.mul_vec3(math.Vec3.Y)
+    if up.y < UPRIGHT { return .None }
+    b.fill_rows(held)
+    b.fill_rows(on)
+    if b.parts[held.to_u64()].rows.vast || b.parts[on.to_u64()].rows.vast { return .None }
+    let ahead = at.rot.mul_vec3(math.Vec3.Z)
+    let yaw = std.f32.atan2(ahead.x, ahead.z)
+    let turn = (std.f32.round(yaw / std.f32.HALF_PI).to_i32() + 4).to_u32() & 3
+    let want = at.point(grip)
+    // Where the grip would be if the part only turned.
+    let here = quarter(turn).mul_vec3(grip)
+    let off = want.sub(here)
+    let fx = off.x / STUD
+    let fy = off.y / LAYER
+    let fz = off.z / STUD
+    let x0 = std.f32.floor(fx).to_i32()
+    let z0 = std.f32.floor(fz).to_i32()
+    let best: Option<(Fit, f32)> = .None
+    let least = std.f32.INFINITY
+    let low = std.f32.floor(fy - FROM_ABOVE / LAYER).to_i32()
+    let high = std.f32.ceil(fy + FROM_BELOW / LAYER).to_i32()
+    // Holding something over the board asks this every frame, so the answer that takes memory is kept.
+    let rev = b.parts[held.to_u64()].rev
+    if b.spun_part != held || b.spun_rev != rev || b.spun_turn != turn {
+        b.spun = Turned.of(b.parts[held.to_u64()].rows, turn)
+        b.spun_part = held
+        b.spun_rev = rev
+        b.spun_turn = turn
+    }
+    let pins = b.has_pins(held)
+    for ix in x0 - 1..x0 + 3 {
+        for iz in z0 - 1..z0 + 3 {
+            let ax = (fx - ix.to_f32()) * STUD
+            let az = (fz - iz.to_f32()) * STUD
+            let flat = ax * ax + az * az
+            if flat > DRAWN * DRAWN { continue }
+            for iy in low..high + 1 {
+                let ay = (fy - iy.to_f32()) * LAYER
+                // Coming down on to a place is how people build, so that counts for less.
+                let k: f32 = if ay > 0.0 { 0.30 } else { 0.8 }
+                let cost = flat + ay * ay * k * k
+                if cost >= least { continue }
+                let f = Fit { turn, x: ix, y: iy, z: iz }
+                if on == 0 && iy + b.spun.y < 0 { continue }
+                let meets = touches(b.spun, b.parts[on.to_u64()].rows, f)
+                if !meets && pins { meets = b.pins_meet(held, on, f) }
+                if !meets || blocked(b.spun, b.parts[on.to_u64()].rows, f) { continue }
+                if on == 0 && !b.spun.within(b.wide, b.deep, f) { continue }
+                least = cost
+                best = .Some((f, std.f32.sqrt(cost)))
+            }
+        }
+    }
+    best
+}
+
+/// A part's rows as they lie after a quarter turn.
+struct Turned {
+    x: i32 = 0
+    y: i32 = 0
+    z: i32 = 0
+    h: i32 = 0
+    d: i32 = 0
+    w: i32 = 0
+    solid: Vec<u64> = []
+    studs: Vec<u64> = []
+    sockets: Vec<u64> = []
+}
+
+priv fn Turned.of(r: Rows, turn: u32) -> Turned {
+    // The width of a row isn't kept, so it is found: the highest bit in use.
+    let all: u64 = 0
+    for v in r.solid { all = all | v }
+    let w: i32 = 0
+    for i in 0..64i32 { if (all >> i.to_u64()) & 1 == 1 { w = i + 1 } }
+    let odd = (turn & 1) == 1
+    let tw = if odd { r.d } else { w }
+    let td = if odd { w } else { r.d }
+    let (x, z) = match turn & 3 {
+        0 => (r.x, r.z)
+        1 => (r.z, -r.x - w)
+        2 => (-r.x - w, -r.z - r.d)
+        _ => (-r.z - r.d, r.x)
+    }
+    let n = (r.h * td).to_u64()
+    let t = Turned { x, y: r.y, z, h: r.h, d: td, w: tw, solid: Vec.filled(n, 0u64), studs: Vec.filled(n, 0u64), sockets: Vec.filled(n, 0u64) }
+    for y in 0..r.h {
+        for oz in 0..r.d {
+            let from = (y * r.d + oz).to_u64()
+            if (r.solid[from] | r.studs[from] | r.sockets[from]) == 0 { continue }
+            for ox in 0..w {
+                let bit = 1u64 << ox.to_u64()
+                let (nx, nz) = match turn & 3 {
+                    0 => (ox, oz)
+                    1 => (oz, w - 1 - ox)
+                    2 => (w - 1 - ox, r.d - 1 - oz)
+                    _ => (r.d - 1 - oz, ox)
+                }
+                let to = (y * td + nz).to_u64()
+                if (r.solid[from] & bit) != 0 { mark(mut t.solid, to, nx) }
+                if (r.studs[from] & bit) != 0 { mark(mut t.studs, to, nx) }
+                if (r.sockets[from] & bit) != 0 { mark(mut t.sockets, to, nx) }
+            }
+        }
+    }
+    t
+}
+
+/// Whether all of a part stays near enough to the board.
+priv fn Turned.within(t: Turned, wide: i32, deep: i32, f: Fit) -> bool {
+    t.x + f.x >= -OVER && t.z + f.z >= -OVER && t.x + f.x + t.w <= wide + OVER && t.z + f.z + t.d <= deep + OVER
+        && t.y + f.y + t.h <= HIGHEST
+}
+
+/// A row of bits moved along to where it lies in another's.
+@inline @overflow(wrap)
+priv fn along(row: u64, by: i32) -> u64 {
+    if by >= 64 || by <= -64 { return 0 }
+    if by >= 0 { row << by.to_u64() } else { row >> (-by).to_u64() }
+}
+
+priv fn blocked(t: Turned, r: Rows, f: Fit) -> bool { any(t, r, f, t.solid, r.solid) }
+
+priv fn touches(t: Turned, r: Rows, f: Fit) -> bool { any(t, r, f, t.sockets, r.studs) || any(t, r, f, t.studs, r.sockets) }
+
+priv fn any(t: Turned, r: Rows, f: Fit, mine: [u64], theirs: [u64]) -> bool {
+    let shift = t.x + f.x - r.x
+    for y in 0..t.h {
+        let ry = y + t.y + f.y - r.y
+        if ry < 0 || ry >= r.h { continue }
+        for z in 0..t.d {
+            let rz = z + t.z + f.z - r.z
+            if rz < 0 || rz >= r.d { continue }
+            let row = mine[(y * t.d + z).to_u64()]
+            if row != 0 && (along(row, shift) & theirs[(ry * r.d + rz).to_u64()]) != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn Build.has_pins(b: Build, part: u32) -> bool {
+    for k in 0..b.bricks.len() {
+        if b.part[k] == part { if b.bricks[k].pin() is .Some(_) { return true } }
+    }
+    false
+}
+
+priv fn Build.pins_meet(b: Build, held: u32, on: u32, f: Fit) -> bool {
+    for k in 0..b.bricks.len() {
+        if b.part[k] != held { continue }
+        if b.bricks[k].pin() is .None { continue }
+        let q = b.bricks[k].turned(f.turn).moved(f.x, f.y, f.z)
+        for m in 0..b.bricks.len() { if b.part[m] == on && pinned(q, b.bricks[m]) { return true } }
+    }
+    false
+}
+
+/// Joins a part to another where it fits. Its bricks keep their slots, and the part itself is gone.
+pub fn Build.join(mut b: Build, held: u32, on: u32, f: Fit) {
+    let n = b.bricks.len()
+    b.root.clear()
+    for k in 0..n {
+        if b.part[k] != held { continue }
+        b.bricks[k] = b.bricks[k].turned(f.turn).moved(f.x, f.y, f.z)
+        b.root.push(k.to_u32())
+    }
+    for i in 0..b.root.len() {
+        let slot = b.root[i]
+        let me = b.bricks[slot.to_u64()]
+        for k in 0..n {
+            if b.part[k] != on { continue }
+            if hold_each_other(b.bricks[k], me) is .Some(studs) {
+                let below = b.bricks[k].y < me.y
+                b.bonds.push(Bond { low: if below { k.to_u32() } else { slot }, high: if below { slot } else { k.to_u32() }, studs })
+            }
+        }
+    }
+    for i in 0..b.root.len() { b.rehome(b.root[i], on) }
+    b.drop_empty(held)
+}
+
+/// Whether other bricks sit on every stud of a brick, so that none of them can be seen.
+pub fn Build.covered(b: Build, slot: u32) -> bool {
+    let n: u32 = 0
+    for k in 0..b.bonds.len() { if b.bonds[k].low == slot { n += b.bonds[k].studs } }
+    let q = b.bricks[slot.to_u64()]
+    n > 0 && n >= stud_count(q.kind) && spec(q.kind).form != .Slope
+}

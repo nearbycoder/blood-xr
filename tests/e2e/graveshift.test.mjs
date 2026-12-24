@@ -1,0 +1,244 @@
+// Plays demos/graveshift the way a visitor would: with a mouse, with a finger on a phone, with two controllers
+// and with bare hands. The player here sees only what is drawn: it finds the dead by their eyes, among the
+// instances the page hands to the GPU.
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import test from 'node:test';
+import * as abi from '../../host/abi.js';
+import { open } from './browser.mjs';
+
+mkdirSync('dist/shots', { recursive: true });
+
+const shot = (page, name) => page.screenshot({ path: `dist/shots/graveshift-${name}.png` });
+
+/** Opens the page. `heads()` lists the dead in sight: where from the player's own floor, and where on the page. */
+async function visit(t, options = {}) {
+  const { page, errors, close } = await open('/demos/graveshift/', { viewport: { width: 1280, height: 720 }, ...options });
+  t.after(close);
+  await page.waitForFunction(() => {
+    window.app = document.querySelector('blood-xr').app;
+    return window.app?.frames > 30;
+  });
+  await page.evaluate((abi) => {
+    const { x } = window.app;
+    window.heads = () => {
+      const seen = [];
+      const v = x.input.subarray(abi.IN_VIEWS, abi.IN_VIEWS + 32);
+      for (let d = 0; d < x.out[abi.OUT_DRAWS]; d++) {
+        const at = d * abi.DRAW_STRIDE;
+        const m = x.draws[at + abi.DRAW_MATERIAL] * abi.MATERIAL_STRIDE;
+        // Two lights the colour of embers are what every one of them has in its head.
+        if (x.materials[m + abi.MAT_SHADE] !== abi.SHADE_GLOW || Math.abs(x.materials[m + abi.MAT_COLOR + 1] - 0.42) > 0.001) continue;
+        const first = x.draws[at + abi.DRAW_FIRST];
+        for (let i = first; i < first + x.draws[at + abi.DRAW_COUNT]; i++) {
+          const p = [...x.inst.subarray(i * abi.INSTANCE_STRIDE, i * abi.INSTANCE_STRIDE + 3)];
+          const eye = [0, 1, 2].map((r) => v[r] * p[0] + v[4 + r] * p[1] + v[8 + r] * p[2] + v[12 + r]);
+          // The headset stands at the middle of its own space, 1.6 m up, and looks straight ahead.
+          seen.push({ p: [eye[0], eye[1] + 1.6, eye[2]], far: Math.hypot(...eye), x: 0.5 + (0.5 * eye[0] * v[16]) / -eye[2], y: 0.5 - (0.5 * eye[1] * v[21]) / -eye[2] });
+        }
+      }
+      return seen.filter((o) => o.p[1] > 0.9 && o.p[2] < -0.3 && o.x > 0.02 && o.x < 0.98).sort((a, b) => a.far - b.far);
+    };
+    window.ask = (name, args = {}) => JSON.parse(x.command(JSON.stringify({ op: 'tool', name, args }))).result;
+    window.said = () => window.ask('night', { action: 'score' });
+    window.saved = (key) => Object.entries({ ...localStorage }).find(([k]) => k.endsWith(`:${key}`))?.[1];
+  }, { ...abi });
+  return { page, errors };
+}
+
+const said = (page) => page.evaluate(() => window.said());
+const until = (page, words, timeout = 15_000) => page.waitForFunction((words) => window.said().includes(words), words, { timeout });
+const downs = (text) => Number(text.match(/put down (\d+)/)?.[1] ?? 0);
+
+/** Shoots the nearest until `n` are down. `at(head)` points, and `pull()` fires. */
+async function shootUntil(page, n, at, pull, limit = 45_000) {
+  const from = Date.now();
+  while (Date.now() - from < limit) {
+    const [next] = await page.evaluate(() => window.heads());
+    if (next) { await at(next); await pull(); } else await page.waitForTimeout(40);
+    if (downs(await said(page)) >= n) return;
+  }
+  assert.fail(`${n} should be down by now: ${await said(page)}`);
+}
+
+/** Points something held at a place, all in the player's space. */
+const aim = (page, device, from, to) => page.evaluate(([device, from, to]) => {
+  const [kind, side] = device.split('.');
+  const held = window.headset[kind][side];
+  held.position.set(...from);
+  const d = to.map((v, i) => v - from[i]);
+  const long = Math.hypot(...d);
+  const [yaw, pitch] = [Math.atan2(-d[0], -d[2]) / 2, Math.asin(d[1] / long) / 2];
+  held.quaternion.set(Math.cos(yaw) * Math.sin(pitch), Math.sin(yaw) * Math.cos(pitch), -Math.sin(yaw) * Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+}, [device, from, to]);
+
+/** Turns a bare hand until the barrel of its gun, which goes by the finger, points at `to`. */
+async function aimBarrel(page, side, from, to) {
+  await aim(page, `hands.${side}`, from, to);
+  for (let i = 0; i < 2; i++) {
+    await page.waitForTimeout(150);
+    await page.evaluate(([side, to]) => {
+      const { x } = window.app;
+      const gun = JSON.parse(x.command(JSON.stringify({ op: 'list', name: `${side} revolver`, limit: 1 }))).entities[0];
+      const unit = (v) => v.map((n) => n / Math.hypot(...v));
+      const [pitch, yaw] = gun.rotation.map((n) => (n * Math.PI) / 180);
+      const is = [-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+      const hand = window.headset.hands[side];
+      const want = unit(to.map((n, k) => n - [hand.position.x, hand.position.y, hand.position.z][k]));
+      const [ax, ay, az] = [is[1] * want[2] - is[2] * want[1], is[2] * want[0] - is[0] * want[2], is[0] * want[1] - is[1] * want[0]];
+      const aw = 1 + is[0] * want[0] + is[1] * want[1] + is[2] * want[2];
+      const long = Math.hypot(ax, ay, az, aw);
+      const [a, b, c, d] = [ax / long, ay / long, az / long, aw / long];
+      const q = hand.quaternion;
+      hand.quaternion.set(d * q.x + a * q.w + b * q.z - c * q.y, d * q.y - a * q.z + b * q.w + c * q.x, d * q.z + a * q.y - b * q.x + c * q.w, d * q.w - a * q.x - b * q.y - c * q.z);
+    }, [side, to]);
+  }
+}
+
+async function enter(page, mode) {
+  await page.locator(`blood-xr button[data-mode="${mode}"]`).click();
+  await page.waitForFunction(() => window.app.session && window.app.frames > 60);
+  await page.waitForTimeout(700);
+}
+
+/** Sets a value to 1 for a moment, as a finger does. */
+async function squeeze(page, set, down = 70, up = 70) {
+  await page.evaluate(set, 1);
+  await page.waitForTimeout(down);
+  await page.evaluate(set, 0);
+  await page.waitForTimeout(up);
+}
+
+const HANDS = { left: [-0.2, 1.3, -0.35], right: [0.2, 1.3, -0.35] };
+// The first button of the menu, 1.12 m in front of eyes 1.6 m up.
+const START = [0, 1.625, -1.12];
+
+test('a visitor starts a night with the mouse, shoots, pauses and keeps the score', { timeout: 120_000 }, async (t) => {
+  const { page, errors } = await visit(t);
+  await page.waitForTimeout(1500);
+  await shot(page, 'menu');
+  const click = async (x, y) => {
+    await page.mouse.move(x, y);
+    await page.waitForTimeout(40);
+    await page.mouse.down();
+    await page.waitForTimeout(50);
+    await page.mouse.up();
+    await page.waitForTimeout(90);
+  };
+  await click(640, 292);
+  await until(page, 'Playing (night, hour 1');
+
+  // What is pointed at is hit: the first four take at most twelve shots at the head.
+  let shots = 0;
+  await shootUntil(page, 4, () => {}, async () => {
+    const [next] = await page.evaluate(() => window.heads());
+    if (next) { shots += 1; await click(next.x * 1280, next.y * 720); }
+  });
+  const played = await said(page);
+  t.diagnostic(`${played} ${shots} shots`);
+  await shot(page, 'play');
+  assert.ok(shots <= 16, `${shots} shots for four`);
+  assert.match(played, /headshots [1-9]/);
+
+  // Nothing moves during a pause, and it goes on after a count.
+  await page.keyboard.press('Escape');
+  await until(page, 'Paused');
+  await page.waitForTimeout(500);
+  const still = await page.evaluate(() => window.heads());
+  await page.waitForTimeout(500);
+  assert.deepEqual(await page.evaluate(() => window.heads()), still);
+  await shot(page, 'pause');
+  await page.keyboard.press('Escape');
+  await until(page, 'Playing');
+
+  // Left alone, the candles go out one by one.
+  await until(page, 'The night is over', 60_000);
+  await page.waitForTimeout(900);
+  await shot(page, 'result');
+  assert.ok(Number(await page.evaluate(() => window.saved('night'))) > 400, 'the best score is kept');
+  assert.deepEqual(errors, []);
+});
+
+test('a finger on a phone is enough', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { viewport: { width: 390, height: 780 } });
+  const finger = await page.context().newCDPSession(page);
+  const touch = (type, points) => finger.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+  await shot(page, 'phone-menu');
+  await page.evaluate(() => window.ask('night', { action: 'start' }));
+  await until(page, 'Playing');
+  await shootUntil(page, 2, () => {}, async () => {
+    const [next] = await page.evaluate(() => window.heads());
+    if (!next) return;
+    await touch('touchStart', [{ x: next.x * 390, y: next.y * 780, id: 1 }]);
+    await page.waitForTimeout(60);
+    await touch('touchEnd', []);
+    await page.waitForTimeout(100);
+  });
+  await shot(page, 'phone');
+  assert.deepEqual(errors, []);
+});
+
+test('in a headset each controller is a gun, and B pauses', { timeout: 90_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await aim(page, 'controllers.left', HANDS.left, [-0.6, 0.6, -1.2]);
+  await aim(page, 'controllers.right', HANDS.right, START);
+  await enter(page, 'vr');
+  await page.waitForTimeout(500);
+  await shot(page, 'xr-menu');
+  await squeeze(page, (v) => window.headset.controllers.right.updateButtonValue('trigger', v), 150, 400);
+  await until(page, 'Playing (night, hour 1');
+
+  let side = 'left';
+  await shootUntil(page, 5, async (head) => {
+    side = side === 'left' ? 'right' : 'left';
+    await aim(page, `controllers.${side}`, HANDS[side], head.p);
+    await page.waitForTimeout(60);
+  }, () => (side === 'left'
+    ? squeeze(page, (v) => window.headset.controllers.left.updateButtonValue('trigger', v))
+    : squeeze(page, (v) => window.headset.controllers.right.updateButtonValue('trigger', v))));
+  t.diagnostic(await said(page));
+  await shot(page, 'xr');
+
+  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 1));
+  await until(page, 'Paused');
+  await page.evaluate(() => window.headset.controllers.right.updateButtonValue('b-button', 0));
+  await page.waitForTimeout(400);
+  await shot(page, 'xr-pause');
+  assert.deepEqual(errors, []);
+});
+
+test('bare hands point and pinch, with a gun in each', { timeout: 90_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await page.evaluate(() => { window.headset.primaryInputMode = 'hand'; });
+  await aim(page, 'hands.left', HANDS.left, [-0.6, 0.6, -1.2]);
+  await aim(page, 'hands.right', HANDS.right, START);
+  await enter(page, 'vr');
+  await page.evaluate(() => window.ask('night', { action: 'start' }));
+  await until(page, 'Playing');
+  let side = 'left';
+  await shootUntil(page, 3, async (head) => {
+    side = side === 'left' ? 'right' : 'left';
+    await aimBarrel(page, side, HANDS[side], head.p);
+    await page.waitForTimeout(200);
+  }, () => (side === 'left'
+    ? squeeze(page, (v) => window.headset.hands.left.updatePinchValue(v), 130, 130)
+    : squeeze(page, (v) => window.headset.hands.right.updatePinchValue(v), 130, 130)));
+  t.diagnostic(await said(page));
+  await shot(page, 'hands');
+  assert.deepEqual(errors, []);
+});
+
+test('in the player’s own room they come out of the floor', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, { headset: true });
+  await aim(page, 'controllers.left', HANDS.left, [-0.6, 0.6, -1.2]);
+  await aim(page, 'controllers.right', HANDS.right, [0.4, 1.2, -2]);
+  await enter(page, 'ar');
+  await page.evaluate(() => { window.ask('night', { action: 'start' }); window.ask('guns', { gun: 'shotgun' }); });
+  await until(page, 'Playing');
+  await shootUntil(page, 2, async (head) => {
+    await aim(page, 'controllers.right', HANDS.right, head.p);
+    await page.waitForTimeout(60);
+  }, () => squeeze(page, (v) => window.headset.controllers.right.updateButtonValue('trigger', v)));
+  await shot(page, 'ar');
+  assert.deepEqual(errors, []);
+});

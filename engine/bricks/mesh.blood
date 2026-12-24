@@ -1,0 +1,464 @@
+/// What the bricks look like: their shapes, colours and materials.
+///
+/// Every kind is one mesh around the middle of its box, with how much light gets into its corners kept in
+/// the first texture coordinate, so a wall shows its joints without any shadow being drawn. Everything
+/// opaque is one material tinted by brick, so hundreds of bricks take a draw for each kind.
+namespace bxr.bricks
+
+fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The colours a tray offers, as 0xRRGGBB. The first is blood red.
+pub const COLOURS: [u32; 16] = [
+    0xc4101f, 0x6d0716, 0xf26a12, 0xf9bd12, 0x86c232, 0x12813c, 0x0f9d99, 0x4db3ea
+    0x1a47b0, 0x7340a8, 0xf285ae, 0xf8f3e6, 0x98a0a6, 0x25262b, 0x74401f, 0xd6b47a,
+]
+pub const COLOUR_NAMES: [str; 16] = [
+    "blood red", "dark red", "orange", "yellow", "lime", "green", "teal", "sky blue"
+    "blue", "violet", "pink", "white", "grey", "black", "brown", "sand",
+]
+
+/// Room between two bricks, on each side.
+const GAP: f32 = 0.00018
+const EDGE: f32 = 0.0011
+/// A stud: a round button with a dimple, like a red blood cell.
+const STUD_WIDE: f32 = 0.0078
+pub const STUD_HIGH: f32 = 0.0034
+
+/// 0xRRGGBB as linear light.
+pub fn light_of(hex: u32) -> math.Vec3 { v3(channel(hex >> 16), channel(hex >> 8), channel(hex)) }
+
+priv fn channel(bits: u32) -> f32 {
+    let s = (bits & 255).to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// A tint. `k` darkens it below 1, and above 1 lights it up.
+pub fn tinted(hex: u32, k: f32 = 1.0, alpha: f32 = 1.0) -> u32 {
+    let c = light_of(hex)
+    // Tints stop at 1, so what is lit up also goes towards white.
+    let w = std.f32.clamp(k - 1.0, 0.0, 1.0) * 0.45
+    bxr.rgba(c.x * k + w, c.y * k + w, c.z * k + w, alpha)
+}
+
+@derive(Copy)
+pub struct Look {
+    /// Glossy, and tinted by brick.
+    pub gloss: bxr.MaterialId
+    pub rubber: bxr.MaterialId
+    pub glass: bxr.MaterialId
+    /// For a place where a brick would go.
+    pub ghost: bxr.MaterialId
+    /// Only the dark, for shadows.
+    pub shade: bxr.MaterialId
+    /// By kind, and without studs, for a brick that has others on all of them.
+    pub mesh: [bxr.MeshId; 27]
+    pub bare: [bxr.MeshId; 27]
+    /// Panes and tyres, which aren't the colour of their brick. The same as `mesh` for a kind without any.
+    pub extra: [bxr.MeshId; 27]
+}
+
+/// Whether a kind has a second mesh of another material: a window's pane or a wheel's tyre.
+pub fn has_extra(kind: u32) -> bool { let f = spec(kind).form; f == .Window || f == .Wheel }
+
+pub fn Look.new(mut w: bxr.World) -> Look {
+    let soft = bxr.abi.MATF_BLEND | bxr.abi.MATF_NO_DEPTH_WRITE
+    let gloss = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, roughness: 0.34, params: math.Vec4.new(0.55, 0.0, 1.0, 0.0) })
+    let rubber = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, roughness: 0.85, color: v3(0.022, 0.022, 0.026), params: math.Vec4.new(0.05, 0.0, 1.0, 0.0) })
+    let glass = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_MADE, flags: soft, roughness: 0.12, color: v3(0.45, 0.75, 0.95), opacity: 0.28, params: math.Vec4.new(1.0, 0.0, 1.0, 0.0)
+    })
+    let ghost = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_BLEND, roughness: 0.4, emissive: v3(0.0, 0.0, 0.0), params: math.Vec4.new(0.6, 0.0, 1.0, 0.0), layer: 1 })
+    let shade = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: soft, color: math.Vec3.ZERO, params: math.Vec4.new(0.0, 16.0, 1.0, 0.0) })
+    let first = w.mesh(made(0, true))
+    let mesh: [bxr.MeshId; 27] = [first; 27]
+    let bare: [bxr.MeshId; 27] = [first; 27]
+    let extra: [bxr.MeshId; 27] = [first; 27]
+    for i in 0..ALL_KINDS {
+        let k = i.to_u64()
+        if i > 0 { mesh[k] = w.mesh(made(i, true)) }
+        extra[k] = mesh[k]
+        bare[k] = if stud_count(i) > 0 { w.mesh(made(i, false)) } else { mesh[k] }
+        if has_extra(i) { extra[k] = w.mesh(extra_mesh(i)) }
+    }
+    Look { gloss, rubber, glass, ghost, shade, mesh, bare, extra }
+}
+
+/// The material of a kind's second mesh.
+pub fn Look.extra_material(l: Look, kind: u32) -> bxr.MaterialId { if spec(kind).form == .Wheel { l.rubber } else { l.glass } }
+
+// ── Shapes ─────────────────────────────────────────────────────────────────────────────────────
+
+/// Marks how much light reaches each vertex added since `first`: less near `foot`, and least in the
+/// rounded edges, which are where one brick meets the next.
+priv fn lit(mut m: bxr.geo.Mesh, first: u64, foot: f32, tall: f32) {
+    for i in first..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let up = std.f32.clamp((p.y - foot) / tall, 0.0, 1.0)
+        let most = std.f32.max(n.x.abs(), std.f32.max(n.y.abs(), n.z.abs()))
+        let open = 0.80 + 0.20 * up
+        if n.y < -0.8 { open = 0.45 }
+        // Bends face two ways at once.
+        if most < 0.97 && tall > 0.0 { open *= 0.62 + 0.30 * up }
+        m.set_uv(i, v2(open, 0.0))
+    }
+}
+
+/// Adds a rounded box between two corners.
+priv fn slab(mut m: bxr.geo.Mesh, lo: math.Vec3, hi: math.Vec3, edge: f32) {
+    let first = m.vertex_count()
+    m.append(bxr.geo.rounded_box(hi.sub(lo), edge), math.Transform.from_translation(lo.add(hi).scale(0.5)))
+    lit(mut m, first, lo.y, hi.y - lo.y)
+}
+
+/// One stud, standing at `at`.
+pub fn add_stud(mut m: bxr.geo.Mesh, at: math.Vec3, segments: u64 = 10) {
+    let first = m.vertex_count()
+    m.append(bxr.geo.lathe([
+        v2(STUD_WIDE, 0.0), v2(STUD_WIDE, STUD_HIGH - 0.0010), v2(STUD_WIDE - 0.0010, STUD_HIGH)
+        v2(STUD_WIDE * 0.62, STUD_HIGH), v2(0.0, STUD_HIGH - 0.0013),
+    ], segments, 0.9), math.Transform.from_translation(at))
+    for i in first..m.vertex_count() {
+        let p = m.position(i).sub(at)
+        let out = std.f32.sqrt(p.x * p.x + p.z * p.z)
+        // Dark at the foot and in the dimple.
+        m.set_uv(i, v2(if p.y < 0.0004 { 0.5 } else if out < 0.001 { 0.66 } else { 1.0 }, 0.0))
+    }
+}
+
+/// The hollow under a brick, as a dark patch just under its foot.
+priv fn hollow(mut m: bxr.geo.Mesh, half_x: f32, half_z: f32, y: f32) {
+    let r: f32 = 0.0024
+    let at = y - 0.00006
+    let a = m.vertex(v3(-half_x + r, at, -half_z + r), math.Vec3.NEG_Y, 0.10, 0.0)
+    let b = m.vertex(v3(half_x - r, at, -half_z + r), math.Vec3.NEG_Y, 0.10, 0.0)
+    let c = m.vertex(v3(half_x - r, at, half_z - r), math.Vec3.NEG_Y, 0.10, 0.0)
+    let d = m.vertex(v3(-half_x + r, at, half_z - r), math.Vec3.NEG_Y, 0.10, 0.0)
+    m.triangle(a, b, c)
+    m.triangle(a, c, d)
+}
+
+/// A drawn outline made `wide` along x, with its edges taken off. The outline is x along the brick's z, and
+/// y up, winding counter-clockwise.
+priv fn bevelled(line: [math.Vec2], wide: f32, edge: f32, smooth: f32 = 0.6) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n = line.len
+    let faces = bxr.geo.triangulate(line)
+    let inner: Vec<math.Vec2> = []
+    for i in 0..n {
+        let a = side(line, (i + n - 1) % n)
+        let b = side(line, i)
+        let mid = a.add(b).normalize_or_zero()
+        let k = std.f32.max(mid.dot(b), 0.5)
+        inner.push(line[i].sub(mid.scale(edge / k)))
+    }
+    let far = wide * 0.5
+    for s in 0..2u64 {
+        let x: f32 = if s == 0 { far } else { -far }
+        let first = m.vertex_count().to_u32()
+        for p in inner { let _ = m.vertex(v3(x, p.y, p.x), v3(if s == 0 { 1.0 } else { -1.0 }, 0.0, 0.0), 0.0, 0.0) }
+        for t in 0..faces.len() / 3 {
+            let (a, b, c) = (faces[t * 3], faces[t * 3 + 1], faces[t * 3 + 2])
+            // z runs to the left when seen from +x.
+            if s == 0 { m.triangle(first + a, first + c, first + b) } else { m.triangle(first + a, first + b, first + c) }
+        }
+    }
+    let limit = std.f32.cos(smooth)
+    for i in 0..n {
+        let here = side(line, i)
+        let before = side(line, (i + n - 1) % n)
+        let after = side(line, (i + 1) % n)
+        let np = if here.dot(before) > limit { here.add(before).normalize_or_zero() } else { here }
+        let nq = if here.dot(after) > limit { here.add(after).normalize_or_zero() } else { here }
+        let j = (i + 1) % n
+        let near = far - edge
+        let strips: [(f32, bool); 4] = [(-far, true), (-near, false), (near, false), (far, true)]
+        let base = m.vertex_count().to_u32()
+        for k in 0..4u64 {
+            let (x, cut) = strips[k]
+            let p = if cut { inner[i] } else { line[i] }
+            let q = if cut { inner[j] } else { line[j] }
+            let lean: f32 = if cut { std.f32.signum(x) } else { 0.0 }
+            let _ = m.vertex(v3(x, p.y, p.x), v3(lean, np.y, np.x).normalize_or_zero(), 0.0, 0.0)
+            let _ = m.vertex(v3(x, q.y, q.x), v3(lean, nq.y, nq.x).normalize_or_zero(), 0.0, 0.0)
+        }
+        for k in 0..3u32 {
+            let a = base + k * 2
+            m.triangle(a, a + 2, a + 3)
+            m.triangle(a, a + 3, a + 1)
+        }
+    }
+    m
+}
+
+/// The outward normal of side `i` of a counter-clockwise outline.
+priv fn side(line: [math.Vec2], i: u64) -> math.Vec2 {
+    let d = line[(i + 1) % line.len].sub(line[i])
+    v2(d.y, -d.x).normalize_or_zero()
+}
+
+/// The mesh of a kind, around the middle of its box.
+pub fn made(kind: u32, studs: bool, segments: u64 = 10) -> bxr.geo.Mesh {
+    let s = spec(kind)
+    let m = bxr.geo.Mesh.new()
+    let x = s.w.to_f32() * STUD * 0.5 - GAP
+    let y = s.h.to_f32() * LAYER * 0.5
+    let z = s.d.to_f32() * STUD * 0.5 - GAP
+    match s.form {
+        .Block => { slab(mut m, v3(-x, -y, -z), v3(x, y - GAP, z), EDGE); hollow(mut m, x, z, -y) }
+        .Tile => { slab(mut m, v3(-x, -y, -z), v3(x, y - GAP, z), 0.0016); hollow(mut m, x, z, -y) }
+        .Slope => {
+            // Down towards +z, from the edge of the stud to a lip.
+            let lip = -y + 0.0032
+            shaped(mut m, [v2(-z, -y), v2(z, -y), v2(z, lip), v2(0.0, y - GAP), v2(-z, y - GAP)], x)
+            hollow(mut m, x, z, -y)
+        }
+        .Lean => { shaped(mut m, [v2(-z, -y), v2(0.0, -y), v2(z, y - 0.0034), v2(z, y - GAP), v2(-z, y - GAP)], x) }
+        .Round => {
+            let n: u64 = if s.w == 1 { 16 } else { 28 }
+            turned_on(mut m, [
+                v2(0.0, -y), v2(x - EDGE, -y), v2(x, -y + EDGE), v2(x, y - EDGE - GAP), v2(x - EDGE, y - GAP), v2(0.0, y - GAP),
+            ], n, y)
+        }
+        .Dome => {
+            let line: Vec<math.Vec2> = [v2(0.0, -y), v2(x - EDGE, -y), v2(x, -y + EDGE)]
+            for i in 0..8u64 {
+                let (a, b) = std.f32.sin_cos(i.to_f32() / 7.0 * std.f32.HALF_PI)
+                line.push(v2(if i == 7 { 0.0 } else { x * b }, -y + 0.004 + a * (2.0 * y - 0.004)))
+            }
+            turned_on(mut m, line, 28, y)
+        }
+        .Cone => {
+            turned_on(mut m, [
+                v2(0.0, -y), v2(x - EDGE, -y), v2(x, -y + EDGE), v2(x, -y + 0.005), v2(x * 0.30, y - 0.0045)
+                v2(x * 0.22, y - 0.0012), v2(x * 0.10, y - GAP), v2(0.0, y - GAP),
+            ], 28, y)
+        }
+        .Horn => { horn(mut m, x, y) }
+        .Arch => {
+            // Drawn along x, then turned to face along z.
+            let line: Vec<math.Vec2> = [v2(-x, y - GAP), v2(-x, -y), v2(-x + STUD, -y)]
+            let rise = 4.0 * LAYER
+            let wide = STUD + GAP
+            for i in 0..9u64 {
+                let (a, b) = std.f32.sin_cos(i.to_f32() / 8.0 * std.f32.PI)
+                line.push(v2(-wide * b, -y + rise - 0.021 + a * 0.021))
+            }
+            line.push(v2(x - STUD, -y))
+            line.push(v2(x, -y))
+            line.push(v2(x, y - GAP))
+            let first = m.vertex_count()
+            m.append(bevelled(line, z * 2.0, EDGE), turned_by(math.Quat.from_rotation_y(std.f32.HALF_PI)))
+            lit(mut m, first, -y, 2.0 * y)
+        }
+        .Window => {
+            let bar: f32 = 0.0045
+            slab(mut m, v3(-x, -y, -z), v3(x, -y + bar + 0.003, z), EDGE)
+            slab(mut m, v3(-x, y - bar - 0.003, -z), v3(x, y - GAP, z), EDGE)
+            slab(mut m, v3(-x, -y + bar, -z), v3(-x + bar, y - bar, z), EDGE)
+            slab(mut m, v3(x - bar, -y + bar, -z), v3(x, y - bar, z), EDGE)
+            slab(mut m, v3(-0.0012, -y + bar, -0.002), v3(0.0012, y - bar, 0.002), 0.0006)
+            slab(mut m, v3(-x + bar, 0.0032, -0.002), v3(x - bar, 0.0056, 0.002), 0.0006)
+            hollow(mut m, x, z, -y)
+        }
+        .Axle => {
+            slab(mut m, v3(-x, -y, -z), v3(x, y - GAP, z), EDGE)
+            hollow(mut m, x, z, -y)
+            for side in 0..2u64 {
+                let k: f32 = if side == 0 { 1.0 } else { -1.0 }
+                let first = m.vertex_count()
+                let turn = math.Quat.from_rotation_z(-k * std.f32.HALF_PI)
+                m.append(
+                    bxr.geo.lathe([v2(0.0044, 0.0), v2(0.0044, 0.0075), v2(0.0034, 0.0085), v2(0.0, 0.0085)], 12)
+                    placed(v3(k * x, 0.0, 0.0), turn, math.Vec3.ONE),
+                )
+                for i in first..m.vertex_count() { m.set_uv(i, v2(0.8, 0.0)) }
+            }
+        }
+        .Wheel => { hub(mut m, y) }
+        .Hinge => {
+            slab(mut m, v3(-x, -y, -z), v3(x, y - GAP, z - 0.005), EDGE)
+            hollow(mut m, x, z - 0.003, -y)
+            for i in 0..2u64 { knuckle(mut m, if i == 0 { -x } else { STUD * 0.45 }, if i == 0 { -STUD * 0.45 } else { x }, z + GAP, 0.0) }
+        }
+        .Flap => {
+            // Its rod runs along the back.
+            slab(mut m, v3(-x, -y, -z + 0.005), v3(x, y - GAP, z), EDGE)
+            hollow(mut m, x, z - 0.003, -y)
+            knuckle(mut m, -STUD * 0.42, STUD * 0.42, -z - GAP, 0.0)
+        }
+    }
+    if studs {
+        for cx in 0..s.w { for cz in 0..s.d {
+            if !has_stud(kind, cx, cz) { continue }
+            add_stud(mut m, v3((cx.to_f32() + 0.5) * STUD - s.w.to_f32() * STUD * 0.5, y - GAP, (cz.to_f32() + 0.5) * STUD - s.d.to_f32() * STUD * 0.5), segments)
+        } }
+    }
+    m
+}
+
+priv fn shaped(mut m: bxr.geo.Mesh, line: [math.Vec2], half: f32) {
+    let first = m.vertex_count()
+    m.append(bevelled(line, half * 2.0, EDGE))
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    for p in line { lo = std.f32.min(lo, p.y); hi = std.f32.max(hi, p.y) }
+    lit(mut m, first, lo, hi - lo)
+    // The long face lies between two ways, and isn't an edge.
+    for i in first..m.vertex_count() {
+        let n = m.normal(i)
+        if n.x.abs() < 0.01 { m.set_uv(i, v2(std.f32.max(m.uv(i).x, if n.y < -0.1 { 0.55 } else { 0.86 }), 0.0)) }
+    }
+}
+
+priv fn turned_on(mut m: bxr.geo.Mesh, line: [math.Vec2], n: u64, y: f32) {
+    let first = m.vertex_count()
+    m.append(bxr.geo.lathe(line, n, 0.6))
+    for i in first..m.vertex_count() {
+        let p = m.position(i)
+        let up = (p.y + y) / (2.0 * y)
+        let open = 0.74 + 0.26 * up
+        if m.normal(i).y < -0.8 { open = 0.25 }
+        m.set_uv(i, v2(open, 0.0))
+    }
+}
+
+/// A claw that leans towards +z.
+priv fn horn(mut m: bxr.geo.Mesh, x: f32, y: f32) {
+    let first = m.vertex_count().to_u32()
+    let n: u32 = 14
+    let rings: u32 = 9
+    for i in 0..rings {
+        let t = i.to_f32() / (rings - 1).to_f32()
+        let r = x * (1.0 - std.f32.pow(t, 1.5)) * 0.98 + 0.0004
+        let lean = t * t * x * 0.75
+        for k in 0..n {
+            let (sin, cos) = std.f32.sin_cos(k.to_f32() / n.to_f32() * std.f32.TAU)
+            let rise = 0.18 + 0.5 * t
+            let _ = m.vertex(v3(cos * r, -y + t * (2.0 * y - GAP), sin * r + lean), v3(cos, rise, sin).normalize_or_zero(), 0.70 + 0.30 * t, 0.0)
+        }
+    }
+    for i in 0..rings - 1 {
+        for k in 0..n {
+            let a = first + i * n + k
+            let b = first + i * n + (k + 1) % n
+            m.triangle(a, a + n, b + n)
+            m.triangle(a, b + n, b)
+        }
+    }
+    let middle = m.vertex(v3(0.0, -y, 0.0), math.Vec3.NEG_Y, 0.15, 0.0)
+    let foot = m.vertex_count().to_u32()
+    for k in 0..n {
+        let (sin, cos) = std.f32.sin_cos(k.to_f32() / n.to_f32() * std.f32.TAU)
+        let _ = m.vertex(v3(cos * x * 0.98, -y, sin * x * 0.98), math.Vec3.NEG_Y, 0.4, 0.0)
+    }
+    for k in 0..n { m.triangle(middle, foot + k, foot + (k + 1) % n) }
+}
+
+/// A piece of a hinge's rod, along x from `from` to `to`.
+priv fn knuckle(mut m: bxr.geo.Mesh, from: f32, to: f32, z: f32, y: f32) {
+    let first = m.vertex_count()
+    let r: f32 = 0.0040
+    let half = (to - from) * 0.5
+    m.append(
+        bxr.geo.lathe([v2(0.0, -half), v2(r - 0.0006, -half), v2(r, -half + 0.0006), v2(r, half - 0.0006), v2(r - 0.0006, half), v2(0.0, half)], 14)
+        placed(v3((from + to) * 0.5, y, z), math.Quat.from_rotation_z(std.f32.HALF_PI), math.Vec3.ONE),
+    )
+    for i in first..m.vertex_count() { m.set_uv(i, v2(0.85, 0.0)) }
+    slab(mut m, v3(from, y - 0.0034, if z > 0.0 { z - 0.008 } else { z }), v3(to, y + 0.0034, if z > 0.0 { z } else { z + 0.008 }), 0.0008)
+}
+
+/// The coloured middle of a wheel, which turns about x: a dish with a dimple and six holes.
+priv fn hub(mut m: bxr.geo.Mesh, radius: f32) {
+    let r = radius * 0.60
+    let half = STUD * 0.40
+    let first = m.vertex_count()
+    m.append(bxr.geo.lathe([
+        v2(0.0, -half + 0.003), v2(r * 0.22, -half + 0.0015), v2(r * 0.36, -half + 0.0055), v2(r * 0.78, -half + 0.0045), v2(r * 0.90, -half), v2(r, -half + 0.0008)
+        v2(r, half - 0.0008), v2(r * 0.90, half), v2(r * 0.78, half - 0.0045), v2(r * 0.36, half - 0.0055), v2(r * 0.22, half - 0.0015), v2(0.0, half - 0.003),
+    ], 24, 0.5))
+    for i in first..m.vertex_count() {
+        let p = m.position(i)
+        let out = std.f32.sqrt(p.x * p.x + p.z * p.z) / r
+        m.set_uv(i, v2(if out > 0.3 && out < 0.8 { 0.6 } else { 1.0 }, 0.0))
+    }
+    // Spokes, so that people can see it turn.
+    for i in 0..6u64 {
+        for s in 0..2u64 {
+            let at = m.vertex_count()
+            let k: f32 = if s == 0 { 1.0 } else { -1.0 }
+            let turn = math.Quat.from_rotation_y(i.to_f32() * std.f32.TAU / 6.0)
+            m.append(
+                bxr.geo.cuboid(v3(r * 0.56, 0.005, r * 0.17))
+                placed(turn.mul_vec3(v3(r * 0.56, k * (half - 0.0035), 0.0)), turn, math.Vec3.ONE),
+            )
+            for j in at..m.vertex_count() { m.set_uv(j, v2(if m.normal(j).y * k > 0.8 { 1.0 } else { 0.7 }, 0.0)) }
+        }
+    }
+    let turn = turned_by(math.Quat.from_rotation_z(std.f32.HALF_PI))
+    m = m.transformed(turn)
+}
+
+/// A window's pane or a wheel's tyre.
+pub fn extra_mesh(kind: u32) -> bxr.geo.Mesh {
+    let s = spec(kind)
+    let m = bxr.geo.Mesh.new()
+    if s.form == .Window {
+        let x = STUD - 0.0045
+        let y = 3.0 * LAYER - 0.0045
+        slab(mut m, v3(-x, -y, -0.0006), v3(x, y, 0.0006), 0.0003)
+        for i in 0..m.vertex_count() { m.set_uv(i, v2(1.0, 0.0)) }
+        return move m
+    }
+    let r = s.h.to_f32() * LAYER * 0.5
+    let half = STUD * 0.42
+    let rim = r * 0.61
+    m.append(bxr.geo.lathe([
+        v2(rim, -half + 0.001), v2(r * 0.72, -half), v2(r * 0.90, -half + 0.0012), v2(r * 0.985, -half + 0.0050), v2(r, -half + 0.0085)
+        v2(r, -0.0012), v2(r - 0.0015, -0.0006), v2(r - 0.0015, 0.0006), v2(r, 0.0012)
+        v2(r, half - 0.0085), v2(r * 0.985, half - 0.0050), v2(r * 0.90, half - 0.0012), v2(r * 0.72, half), v2(rim, half - 0.001),
+    ], 32, 0.7))
+    for i in 0..m.vertex_count() { m.set_uv(i, v2(1.0, 0.0)) }
+    m.transformed(turned_by(math.Quat.from_rotation_z(std.f32.HALF_PI)))
+}
+
+/// A board of studs with its top at y 0, around its middle. Its studs are simpler, as there are hundreds,
+/// with `sides` each.
+pub fn board_mesh(wide: i32, deep: i32, thick: f32, sides: u64 = 8) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let x = wide.to_f32() * STUD * 0.5
+    let z = deep.to_f32() * STUD * 0.5
+    slab(mut m, v3(-x, -thick, -z), v3(x, 0.0, z), 0.0016)
+    for i in 0..m.vertex_count() { if m.normal(i).y > 0.8 { m.set_uv(i, v2(0.92, 0.0)) } }
+    let n = sides
+    for i in 0..wide { for k in 0..deep {
+        let at = v3((i.to_f32() + 0.5) * STUD - x, 0.0, (k.to_f32() + 0.5) * STUD - z)
+        let first = m.vertex_count().to_u32()
+        // Four rings: foot, shoulder, rim and the dimple.
+        for j in 0..n {
+            let (sin, cos) = std.f32.sin_cos(j.to_f32() / n.to_f32() * std.f32.TAU)
+            let out = v3(cos, 0.0, sin)
+            let _ = m.vertex(at.add(out.scale(STUD_WIDE)), out, 0.45, 0.0)
+            let _ = m.vertex(at.add(v3(cos * STUD_WIDE, STUD_HIGH - 0.0006, sin * STUD_WIDE)), v3(cos, 0.7, sin).normalize_or_zero(), 0.95, 0.0)
+            let _ = m.vertex(at.add(v3(cos * STUD_WIDE * 0.72, STUD_HIGH, sin * STUD_WIDE * 0.72)), v3(-cos * 0.12, 1.0, -sin * 0.12).normalize_or_zero(), 1.0, 0.0)
+        }
+        let middle = m.vertex(at.add(v3(0.0, STUD_HIGH - 0.0013, 0.0)), math.Vec3.Y, 0.66, 0.0)
+        for j in 0..n.to_u32() {
+            let a = first + j * 3
+            let b = first + (j + 1) % n.to_u32() * 3
+            m.triangle(a, a + 1, b + 1)
+            m.triangle(a, b + 1, b)
+            m.triangle(a + 1, a + 2, b + 2)
+            m.triangle(a + 1, b + 2, b + 1)
+            m.triangle(a + 2, middle, b + 2)
+        }
+    } }
+    m
+}
+
+priv fn turned_by(rot: math.Quat) -> math.Transform { placed(math.Vec3.ZERO, rot, math.Vec3.ONE) }
+
+priv fn placed(at: math.Vec3, rot: math.Quat, scale: math.Vec3) -> math.Transform {
+    math.Transform.from_scale_rotation_translation(scale, rot, at)
+}

@@ -1,0 +1,193 @@
+/// What the shapes here are made with: skins drawn over rings, and how much light reaches into them.
+///
+/// Everything is made for `bxr.abi.SHADE_MADE`, so a vertex's u is how much light gets there and its v the
+/// axis of the grain: 0 for y, 1 for x, 2 for z. Things that are held point along -Z, and so do bones.
+namespace bxr.arms
+
+@inline(always)
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+@inline(always)
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// One ring of a skin: its middle, half its width and height, and how much light gets there.
+@derive(Copy)
+pub struct Ring { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub wide: f32 = 0.05, pub high: f32 = 0.05, pub open: f32 = 1.0 }
+
+/// How a skin is made: points round a ring, how boxy it is from 0 to 1, how uneven in metres, and whether its
+/// ends are closed.
+@derive(Copy)
+pub struct Skin { pub sides: u64 = 10, pub boxy: f32 = 0.0, pub rough: f32 = 0.0, pub fine: f32 = 22.0, pub seed: u32 = 1, pub shut: bool = true, pub axis: f32 = 2.0 }
+
+/// A triangle that faces the way its corners do.
+fn face(mut m: bxr.geo.Mesh, a: u32, b: u32, c: u32) {
+    let pa = m.position(a.to_u64())
+    let n = m.position(b.to_u64()).sub(pa).cross(m.position(c.to_u64()).sub(pa))
+    let want = m.normal(a.to_u64()).add(m.normal(b.to_u64())).add(m.normal(c.to_u64()))
+    if n.length_sq() < 1.0e-16 { return }
+    if n.dot(want) >= 0.0 { m.triangle(a, b, c) } else { m.triangle(a, c, b) }
+}
+
+/// A skin over rings that lie across Z.
+pub fn skin(rings: [Ring], s: Skin) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let rows = rings.len()
+    let at: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(rows * s.sides)
+    let power = 2.0 / (1.0 - 0.82 * s.boxy)
+    for r in rings {
+        for k in 0..s.sides {
+            let (sn, cs) = std.f32.sin_cos((k.to_f32() + 0.5) / s.sides.to_f32() * std.f32.TAU)
+            let far = std.f32.pow(std.f32.pow(cs.abs(), power) + std.f32.pow(sn.abs(), power), -1.0 / power)
+            let p = v3(r.x + cs * far * r.wide, r.y + sn * far * r.high, r.z)
+            if s.rough > 0.0 {
+                let bump = bxr.geo.fbm3(s.seed, p.scale(s.fine), 2) * s.rough
+                p = p.add(v3(cs, sn, 0.35 * bxr.geo.simplex3(s.seed + 9, p.scale(s.fine))).scale(bump))
+            }
+            at.push(p)
+        }
+    }
+    for i in 0..rows {
+        let up = std.num.min(i + 1, rows - 1)
+        let down = if i > 0 { i - 1 } else { 0 }
+        let middle = v3(rings[i].x, rings[i].y, rings[i].z)
+        for k in 0..=s.sides {
+            let j = k % s.sides
+            let p = at[i * s.sides + j]
+            let round = at[i * s.sides + (j + 1) % s.sides].sub(at[i * s.sides + (j + s.sides - 1) % s.sides])
+            let along = at[up * s.sides + j].sub(at[down * s.sides + j])
+            let n = round.cross(along).normalize_or_zero()
+            if n.dot(p.sub(middle)) < 0.0 { n = n.neg() }
+            let _ = m.vertex(p, n, rings[i].open, s.axis)
+        }
+    }
+    let wide = (s.sides + 1).to_u32()
+    for i in 0..(rows - 1).to_u32() {
+        for k in 0..s.sides.to_u32() {
+            let a = i * wide + k
+            face(mut m, a, a + 1, a + wide + 1)
+            face(mut m, a, a + wide + 1, a + wide)
+        }
+    }
+    if s.shut {
+        for end in [0u64, rows - 1] {
+            let out: f32 = if rings[end].z < rings[if end == 0 { 1 } else { rows - 2 }].z { -1.0 } else { 1.0 }
+            let r = rings[end]
+            let middle = m.vertex(v3(r.x, r.y, r.z), v3(0.0, 0.0, out), r.open, s.axis)
+            let first = m.vertex_count().to_u32()
+            for k in 0..s.sides {
+                let _ = m.vertex(at[end * s.sides + k], v3(0.0, 0.0, out), r.open, s.axis)
+            }
+            for k in 0..s.sides.to_u32() { face(mut m, middle, first + k, first + (k + 1) % s.sides.to_u32()) }
+        }
+    }
+    m
+}
+
+/// Gives a mesh from `bxr.geo` its light and grain.
+pub fn plain(move m: bxr.geo.Mesh, open: f32 = 1.0, axis: f32 = 0.0) -> bxr.geo.Mesh {
+    for i in 0..m.vertex_count() { m.set_uv(i, math.Vec2.new(open, axis)) }
+    m
+}
+
+fn moved(at: math.Vec3) -> math.Transform { math.Transform.from_rotation_translation(math.Quat.IDENTITY, at) }
+fn put(at: math.Vec3, rot: math.Quat) -> math.Transform { math.Transform.from_rotation_translation(rot, at) }
+
+/// A block with rounded edges, `size` across, in the middle of `at`.
+pub fn block(mut m: bxr.geo.Mesh, size: math.Vec3, at: math.Vec3, round: f32 = 0.002, rot: math.Quat = math.Quat.IDENTITY, open: f32 = 1.0, axis: f32 = 2.0) {
+    m.append(plain(bxr.geo.rounded_box(size, round), open, axis), put(at, rot))
+}
+
+/// A rod along Z, from `at` towards -Z.
+pub fn rod(mut m: bxr.geo.Mesh, radius: f32, long: f32, at: math.Vec3, sides: u64 = 14, open: f32 = 1.0) {
+    let c = smaller(radius * 0.18, 0.0014)
+    let half = long * 0.5
+    let body = bxr.geo.lathe([
+        math.Vec2.new(0.0, -half), math.Vec2.new(radius - c, -half), math.Vec2.new(radius, -half + c)
+        math.Vec2.new(radius, half - c), math.Vec2.new(radius - c, half), math.Vec2.new(0.0, half)
+    ], sides)
+    m.append(plain(move body, open, 2.0), put(at.add(v3(0.0, 0.0, -half)), math.Quat.from_rotation_x(-std.f32.HALF_PI)))
+}
+
+/// The dark inside a barrel: a disc just in front of its end, facing -Z.
+fn bore(mut m: bxr.geo.Mesh, radius: f32, at: math.Vec3) {
+    let first = m.vertex(at, math.Vec3.NEG_Z, 0.0, 2.0)
+    for k in 0..12u64 {
+        let (s, c) = std.f32.sin_cos(k.to_f32() / 12.0 * std.f32.TAU)
+        let _ = m.vertex(at.add(v3(c * radius, s * radius, 0.0)), math.Vec3.NEG_Z, 0.0, 2.0)
+    }
+    for k in 0..12u32 { face(mut m, first, first + 1 + k, first + 1 + (k + 1) % 12) }
+}
+
+/// Darkens a mesh where it shuts itself in, by sending a few rays from every corner. For small things only:
+/// it takes as many rays as there are vertices, times twelve.
+pub fn shut_in(mut m: bxr.geo.Mesh, reach: f32) {
+    let tree = bxr.geo.Bvh.build(m)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        let n = m.normal(i)
+        let help = if n.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+        let u = help.cross(n).normalize_or_zero()
+        let v = n.cross(u)
+        let light: f32 = 0.0
+        for k in 0..12u64 {
+            let (s, c) = std.f32.sin_cos(k.to_f32() * 2.399)
+            let up = (k.to_f32() + 0.5) / 12.0
+            let out = std.f32.sqrt(1.0 - up * up)
+            let d = n.scale(up).add(u.scale(c * out)).add(v.scale(s * out))
+            let ray = math.Ray { origin: p.add(n.scale(0.0006)), dir: d }
+            light += match tree.raycast(ray, reach) { .Some(h) => 0.75 * h.t / reach, .None => 1.0 }
+        }
+        let uv = m.uv(i)
+        m.set_uv(i, math.Vec2.new(uv.x * light / 12.0, uv.y))
+    }
+}
+
+/// A round pipe through points, thinning from `r0` to `r1`, with rounded ends: a finger, a branch, a root.
+pub fn pipe(mut m: bxr.geo.Mesh, path: [math.Vec3], r0: f32, r1: f32, sides: u64 = 8, open: f32 = 1.0) {
+    let n = path.len()
+    // Two rings more at each end round it off, or one on a thin pipe of few sides.
+    let caps: u64 = if sides > 5 { 2 } else { 1 }
+    let rows = n + caps * 2
+    let first = m.vertex_count().to_u32()
+    let ahead = path[1].sub(path[0]).normalize_or_zero()
+    let side = (if ahead.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }).cross(ahead).normalize_or_zero()
+    for i in 0..rows {
+        let k = if i < caps { 0u64 } else if i >= n + caps { n - 1 } else { i - caps }
+        let way = if k == 0 { ahead } else if k == n - 1 { path[k].sub(path[k - 1]).normalize_or_zero() } else { path[k + 1].sub(path[k - 1]).normalize_or_zero() }
+        side = side.sub(way.scale(side.dot(way))).normalize_or_zero()
+        let up = way.cross(side)
+        let r = r0 + (r1 - r0) * k.to_f32() / (n - 1).to_f32()
+        let end: f32 = if i < caps { -1.0 } else if i >= n + caps { 1.0 } else { 0.0 }
+        let back = end * if i == 0 || i == rows - 1 { 0.98 } else { 0.7 }
+        let out = std.f32.sqrt(1.0 - back * back)
+        for j in 0..sides {
+            let (s, c) = std.f32.sin_cos(j.to_f32() / sides.to_f32() * std.f32.TAU)
+            let round = side.scale(c).add(up.scale(s))
+            let nrm = round.scale(out).add(way.scale(back)).normalize_or_zero()
+            let _ = m.vertex(path[k].add(round.scale(r * out)).add(way.scale(r * back)), nrm, open, 2.0)
+        }
+    }
+    let s = sides.to_u32()
+    for i in 0..(rows - 1).to_u32() {
+        for j in 0..s {
+            let a = first + i * s + j
+            let b = first + i * s + (j + 1) % s
+            face(mut m, a, b, b + s)
+            face(mut m, a, b + s, a + s)
+        }
+    }
+}
+
+/// The turn that takes +Z to `d`.
+fn towards(d: math.Vec3) -> math.Quat {
+    if d.z < -0.9999 { return math.Quat.from_xyzw(1.0, 0.0, 0.0, 0.0) }
+    let k = 1.0 / std.f32.sqrt(2.0 * (1.0 + d.z))
+    math.Quat.from_xyzw(-d.y * k, d.x * k, 0.0, (1.0 + d.z) * k)
+}

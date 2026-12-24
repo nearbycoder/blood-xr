@@ -28,6 +28,8 @@ export const KEY_MORPH = 1024;
 export const KEY_CUT = 2048;
 /** Rounds edges by a radius in metres, see `MATF_ROUND`. */
 export const KEY_ROUND = 65536;
+/** The moving lamp falls on it, see `MATF_LAMP`. */
+export const KEY_LAMP = 1 << 17;
 /** `SHADE_MADE`, which is `SHADE_LIT` with more to it, and above this bit the pattern it draws. */
 export const KEY_MADE = 1 << 19;
 export const PATTERN_SHIFT = 20;
@@ -112,6 +114,9 @@ flat out highp float v_clock;
 #ifdef CUT
 out highp float v_past;
 #endif
+#ifdef LAMPLIT
+out highp vec3 v_lamp;
+#endif
 #ifdef MADE
 out highp vec4 v_made;     // a place on the model in metres, and how much light reaches it
 out mediump vec4 v_facing; // where it faces there, and the axis of the grain
@@ -155,6 +160,9 @@ void main() {
 #endif
   gl_Position = VIEW.viewproj * vec4(world, 1.0);
   v_color = m_color * i_tint;
+#ifdef LAMPLIT
+  v_lamp = e_lamp.xyz - world;
+#endif
 #if SHADE == WET
   v_skin = a_pos * i_scale.xyz * m_params.y;
   v_clock = i_scale.w;
@@ -257,6 +265,9 @@ flat in highp float v_clock;
 #ifdef CUT
 in highp float v_past;
 #endif
+#ifdef LAMPLIT
+in highp vec3 v_lamp;
+#endif
 #ifdef MADE
 in highp vec4 v_made;
 in mediump vec4 v_facing;
@@ -279,6 +290,20 @@ float softness(highp vec2 uv) { return clamp((length(dFdx(uv)) + length(dFdy(uv)
 in mediump vec4 v_tangent;
 #endif
 /*SURFACE*/
+#ifdef LAMPLIT
+// What the moving lamp adds. It falls off as it does in surfaces.js.
+vec3 lamplight(vec3 base, vec3 n, vec3 v, float metal) {
+  highp float d2 = dot(v_lamp, v_lamp);
+  if (d2 * e_lamp.w >= 1.0) return vec3(0.0);
+  float fall = 1.0 - d2 * e_lamp.w;
+  fall = fall * fall / (d2 + 0.12);
+  vec3 l = v_lamp * inversesqrt(d2 + 1e-4);
+  float smooth_ = 1.0 - m_info.w;
+  float along = max(dot(reflect(-v, n), l), 0.0);
+  float shine = pow(along, 4.0 + 60.0 * smooth_ * smooth_) * smooth_;
+  return e_lamp_color.rgb * fall * (base * (1.0 - 0.7 * metal) * max(dot(n, l) * 0.85 + 0.15, 0.0) + mix(vec3(0.12), base, metal) * shine);
+}
+#endif
 
 #if SHADE == LIQUID
 // What is seen from the surface along a direction.
@@ -646,14 +671,25 @@ void main() {
   highp float size = abs(det);
   bumped = normalize(n + vec3(clamp(slope / max(size, 1e-12), -1.2, 1.2)));
 #endif
+#ifdef LAMPLIT
+  vec3 near = lamplight(c, bumped, v, m_emissive.w) * (0.1 + 0.9 * v_made.w);
+#endif
   c = made_lit(c, bumped, n, v, rough, m_emissive.w, m_params.x, v_made.w);
+#ifdef LAMPLIT
+  c += near;
+#endif
 #ifdef BLEND
   // Glass shows more of what it mirrors, and less of what is behind, towards its edges.
   float rim = 1.0 - clamp(dot(n, v), 0.0, 1.0);
   alpha = mix(alpha, 1.0, rim * rim * rim * 0.85);
 #endif
 #elif SHADE == LIT
+#ifdef LAMPLIT
+  vec3 near = lamplight(c, n, v, m_emissive.w);
+  c = lit(c, n, v) + m_emissive.rgb + near;
+#else
   c = lit(c, n, v) + m_emissive.rgb;
+#endif
 #elif SHADE == WET
   highp vec3 across = fwidth(v_skin);
   // Bumps smaller than a pixel would only sparkle, so they flatten out first.
@@ -663,7 +699,12 @@ void main() {
   highp vec4 small = relief(v_skin * 2.7 - vec3(0.4 * flow, 1.7 * flow, 0.0));
   vec3 rise = big.xyz / (1.0 + px * px) + small.xyz * 0.5 / (1.0 + 8.0 * px * px);
   n = normalize(n - m_params.x * (rise - n * dot(rise, n)));
+#ifdef LAMPLIT
+  vec3 near = lamplight(c, n, v, m_emissive.w);
+  c = lit(c, n, v) + near;
+#else
   c = lit(c, n, v);
+#endif
   if (m_params.z > 0.0) {
     float wide = m_params.z + 1.5 * px;
     float vein = 1.0 - smoothstep(0.0, wide, abs(big.w + 0.3 * small.w));
@@ -700,6 +741,8 @@ void main() {
 #endif
 #ifdef FOG
   float fog = smoothstep(0.0, 1.0, (dist - e_sun_color.w) * e_top.w);
+  // What is beyond the air, see MATF_FAR.
+  if ((int(m_info.y) & FAR) != 0) fog = 0.0;
 #ifdef DISSOLVE
   alpha *= 1.0 - fog;
 #else
@@ -737,7 +780,8 @@ export function normalizeKey(key) {
   if (shade === SHADE_SKY) return key & (KEY_SHADE | KEY_MULTIVIEW);
   if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_THIN && shade !== abi.SHADE_WORN) key &= ~KEY_TWO_SIDED;
   if (shade !== abi.SHADE_LIT) key &= ~KEY_CUT;
-  if (key & KEY_CUT) key &= ~KEY_TWO_SIDED;
+  if (key & KEY_CUT) key &= ~(KEY_TWO_SIDED | KEY_LAMP);
+  if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_WET) key &= ~KEY_LAMP;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
   if (shade === abi.SHADE_FINE) key |= KEY_TEXTURE;
   if (shade === abi.SHADE_GRID) key = (key & ~(KEY_TEXTURE | KEY_FOG)) | KEY_BLEND;
@@ -755,7 +799,7 @@ export function programSource(key) {
   const made = on(KEY_MADE);
   const defines = [
     `#define WORN ${abi.SHADE_WORN}`, `#define FINE ${abi.SHADE_FINE}`,
-    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
+    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`, `#define FAR ${abi.MATF_FAR}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
     `#define LIQUID ${abi.SHADE_LIQUID}`, `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`, `#define WET ${abi.SHADE_WET}`,
@@ -778,6 +822,7 @@ export function programSource(key) {
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
   if (on(KEY_ROUND)) defines.push('#define ROUND');
+  if (on(KEY_LAMP)) defines.push('#define LAMPLIT');
   if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
   const top = [...head, ...defines].join('\n');
   const views = multiview

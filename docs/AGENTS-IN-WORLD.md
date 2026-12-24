@@ -445,6 +445,10 @@ The Playground, the Workbench and people's own new worlds do this. An own world 
 
 What a rule or your own code moves every frame, such as a door, should push loose things and not go through them. Say `w.lead(e, true)` before it starts and `w.lead(e, false)` when it stands again, and set its place as usual. Hands can't take it meanwhile. It isn't stopped by what is in its way.
 
+## Guns and zombies
+
+The engine has them, in a few lines of code: [ARMS.md](ARMS.md).
+
 ## Give your experience its own verbs
 
 Declare them in `game.blood`, and answer them in `tool`:
@@ -472,6 +476,7 @@ pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
 - The world survives new code by itself, but your `Game` struct starts afresh. Return what matters from `keep`, as text, and read it back in `tool` under the name `@load`.
 - If your world has rounds, answer `@busy` with what is going on, such as `"the round"`, and with `""` when nothing is. New code from the background waits for the end of it. It must begin with "the".
 - Name the things people will talk about with `w.set_name(e, "lamp")`. A name is also the surest way to find a thing again after a rebuild or on the next visit. [How things are found](CHANGING.md#when-the-worlds-code-changes) says what happens to those without one.
+- Asked for bricks that snap together, use `bxr.bricks`: a table with trays, snapping, falling and shooting to pieces takes ten lines. See [BRICKS.md](BRICKS.md).
 - The package needs `bxr.live` among its `deps`. Copy `exports.blood` from `demos/hello` and change its namespace.
 
 ## Publishing

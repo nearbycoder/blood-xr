@@ -1,0 +1,421 @@
+/// A gun in each hand. Make one `Arms`, give it guns, and call two functions a frame:
+///
+///     let arms = bxr.arms.Arms.new(mut w)          // once
+///     arms.give(0, .Machine)
+///     arms.give(1, .Machine)
+///     ...
+///     arms.step(mut w, tracker, f)                 // every frame, after tracker.update(f)
+///     for hit in arms.hits { ... }                 // what was shot in this frame
+///     arms.draw(mut w, f)                          // last
+///
+/// `Horde` stands between the two and brings the dead. See docs/ARMS.md.
+namespace bxr.arms
+
+/// One pellet that met something.
+@derive(Copy)
+pub struct Hit {
+    /// Which body it was, by its own numbers; `NOBODY` for a wall, the ground or a thing of the world.
+    pub id: u32
+    pub part: u32
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    pub dir: math.Vec3
+    pub harm: f32
+    /// Metres a second.
+    pub shove: f32
+    pub hand: u64
+    pub gun: Gun
+    pub hard: bool = false
+    /// Metres from the muzzle.
+    pub distance: f32
+    /// The thing of the world that was hit, if it was one.
+    pub entity: Option<bxr.Entity> = .None
+}
+
+pub const NOBODY: u32 = 0xffff_ffff
+
+// Places in `Arms.sounds`, for `Arms.say`.
+pub const S_SHOT: u64 = 0
+pub const S_OPEN: u64 = 3
+pub const S_SHUT: u64 = 4
+pub const S_DRY: u64 = 5
+pub const S_TINKLE: u64 = 6
+pub const S_FLESH: u64 = 7
+pub const S_SKULL: u64 = 8
+pub const S_CHIP: u64 = 9
+pub const S_EARTH: u64 = 10
+pub const S_MOAN: u64 = 11
+pub const S_GROWL: u64 = 12
+pub const S_SHRIEK: u64 = 13
+pub const S_FALL: u64 = 14
+
+/// How a hand and its gun move.
+@derive(Copy)
+priv struct Kick {
+    back: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 6.5, damping: 0.75 } }
+    rise: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 4.2, damping: 0.62 } }
+    /// How far the drum has turned.
+    drum: bxr.anim.Spring = bxr.anim.Spring { feel: bxr.anim.Feel { hz: 7.0, damping: 0.8 } }
+    turned: f32 = 0.0
+    dumped: bool = true
+}
+
+pub struct Arms {
+    pub held: [Held; 2] = [Held {}; 2]
+    /// Whether each hand has a gun.
+    pub has: [bool; 2] = [false; 2]
+    pub grips: [Grip; 2] = [Grip {}; 2]
+    pub soft: Soft = Soft {}
+    pub cover: Cover = Cover {}
+    pub fx: Fx
+    pub points: Leaps
+    /// What can be shot. Put yours here every frame, or let a `Horde` do it.
+    pub bodies: Vec<Body> = []
+    /// What was hit in this frame.
+    pub hits: Vec<Hit> = []
+    /// Trigger pulls that went off, and those that hit a body, for a share of hits.
+    pub shots: u32 = 0
+    pub struck: u32 = 0
+    /// Loads by itself when it is empty. Otherwise only a movement or the R key does.
+    pub auto_load: bool = true
+    /// The guns don't fire: a menu is open.
+    pub safe: bool = false
+    /// The space bar fires on a page, as the mouse does.
+    pub space: bool = false
+    /// A small light where each gun points.
+    pub dot: bool = true
+    /// The rounds left, in small figures beside each gun.
+    pub count: bool = true
+    /// Times the usual loudness.
+    pub volume: f32 = 1.0
+    /// How fast time goes for what flies and falls. The guns always keep up with the hands.
+    pub pace: f32 = 1.0
+    pub shown: bool = true
+    /// Where each gun points now: how far, and at whom.
+    pub aimed: [f32; 2] = [8.0; 2]
+    pub over: [bool; 2] = [false; 2]
+    priv hold: Hold = Hold {}
+    priv turn: u64 = 1
+    priv kicks: [Kick; 2] = [Kick {}; 2]
+    priv steel: [[bxr.Entity; 3]; 2]
+    priv wood: [[bxr.Entity; 3]; 2]
+    priv part: [[bxr.Entity; 3]; 2]
+    priv gloves: [bxr.Entity; 2]
+    priv left: [bxr.ui.Text; 2]
+    priv told: [u32; 2] = [999; 2]
+    pub sounds: [u32; 15]
+    pub rng: bxr.anim.Rng = bxr.anim.Rng.new(3)
+    /// Seconds until another case may be heard.
+    priv quiet: f32 = 0.0
+}
+
+pub fn Arms.new(mut w: bxr.World) -> Arms {
+    let lit = bxr.abi.MATF_LAMP
+    let made = bxr.abi.SHADE_MADE
+    let blued = w.material(bxr.Material { shade: made, flags: lit, roughness: 0.34, metallic: 0.92, color: v3(0.20, 0.215, 0.24), emissive: v3(0.34, 0.25, 0.17), params: math.Vec4.new(0.25, 12.0, 0.05, 0.35) })
+    let walnut = w.material(bxr.Material { shade: made, flags: lit, roughness: 0.42, color: v3(0.20, 0.075, 0.030), emissive: v3(0.065, 0.022, 0.010), params: math.Vec4.new(0.7, 2.0, 0.030, 0.9) })
+    let leather = w.material(bxr.Material { shade: made, flags: lit, roughness: 0.62, color: v3(0.115, 0.066, 0.042), emissive: v3(0.050, 0.028, 0.018), params: math.Vec4.new(0.18, 8.0, 0.014, 0.18) })
+    w.name_material(blued, "gun metal")
+    w.name_material(walnut, "gun wood")
+    w.name_material(leather, "gloves")
+    let away = v3(0.0, -50.0, 0.0)
+    let blank = bxr.Entity { slot: 0, gen: 0 }
+    let steel = [[blank; 3]; 2]
+    let wood = [[blank; 3]; 2]
+    let part = [[blank; 3]; 2]
+    let gloves = [blank; 2]
+    for g in GUNS {
+        let (a, b, c) = gun_meshes(g)
+        let ma = w.mesh(a)
+        let mb = w.mesh(b)
+        let mc = w.mesh(c)
+        for i in 0..2u64 {
+            steel[i][g.index()] = w.spawn(ma, blued, away)
+            wood[i][g.index()] = w.spawn(mb, walnut, away)
+            part[i][g.index()] = w.spawn(mc, blued, away)
+            w.set_name(steel[i][g.index()], if i == 0 { "left ${g.name()}" } else { "right ${g.name()}" })
+            for e in [steel[i][g.index()], wood[i][g.index()], part[i][g.index()]] {
+                w.set_pickable(e, false)
+                w.set_shown(e, false)
+            }
+        }
+    }
+    for i in 0..2u64 {
+        gloves[i] = w.spawn(w.mesh(glove_mesh(bxr.input.side(i))), leather, away)
+        w.set_pickable(gloves[i], false)
+        w.set_shown(gloves[i], false)
+        w.set_name(gloves[i], if i == 0 { "left glove" } else { "right glove" })
+    }
+    let sounds = [
+        w.load_sound(REVOLVER), w.load_sound(BLAST), w.load_sound(RATTLE), w.load_sound(OPEN), w.load_sound(SHUT), w.load_sound(DRY), w.load_sound(TINKLE), w.load_sound(FLESH)
+        w.load_sound(SKULL), w.load_sound(CHIP), w.load_sound(EARTH), w.load_sound(MOAN), w.load_sound(GROWL), w.load_sound(SHRIEK), w.load_sound(FALL)
+    ]
+    let kit = bxr.ui.Kit.new(mut w, bxr.ui.Theme {})
+    let style = bxr.ui.TextStyle { size: 0.017, color: 0xffc46a, align: .Center, anchor: .Middle }
+    let left = [bxr.ui.Text.new(mut w, kit, "88", bxr.input.Pose.IDENTITY, style), bxr.ui.Text.new(mut w, kit, "88", bxr.input.Pose.IDENTITY, style)]
+    for i in 0..2u64 { left[i].let_through(mut w) }
+    let a = Arms { fx: Fx.new(mut w), points: Leaps.new(mut w), steel, wood, part, gloves, left, sounds }
+    a.bodies.reserve(512)
+    a.hits.reserve(64)
+    a
+}
+
+/// Puts a loaded gun in a hand: 0 for the left, 1 for the right.
+pub fn Arms.give(mut a: Arms, hand: u64, gun: Gun) {
+    a.held[hand] = Held.new(gun)
+    a.has[hand] = true
+    a.kicks[hand] = Kick {}
+}
+
+/// The three things a gun is made of, whose meshes and materials can be used to show one elsewhere, and
+/// where the third belongs.
+pub fn Arms.made_of(a: Arms, gun: Gun) -> ([bxr.Entity; 3], math.Vec3) { ([a.steel[1][gun.index()], a.wood[1][gun.index()], a.part[1][gun.index()]], gun.joint()) }
+
+pub fn Arms.take(mut a: Arms, hand: u64) { a.has[hand] = false }
+
+/// Plays one of the sounds, a little different every time.
+pub fn Arms.say(mut a: Arms, mut w: bxr.World, sound: u64, at: math.Vec3, gain: f32, pitch: f32 = 1.0) {
+    if a.volume > 0.0 { w.sound(a.sounds[sound], at, gain * a.volume, pitch * a.rng.range(0.93, 1.07)) }
+}
+
+/// Reads the hands, fires, and leaves what was hit in `hits`.
+pub fn Arms.step(mut a: Arms, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.input.Frame) {
+    a.hits.clear()
+    a.quiet -= f.dt
+    let grips = a.hold.read(t, f, a.space)
+    if grips[0].page { a.share(mut grips) }
+    a.grips = grips
+    for i in 0..2u64 {
+        let g = grips[i]
+        if !a.has[i] || !g.live { continue }
+        let empty = a.held[i].rounds == 0
+        let begun = a.held[i].loading > 0.0
+        if (g.loads || (a.auto_load && empty && a.held[i].since > 0.16)) && a.held[i].load(g.loads) {
+            a.kicks[i].dumped = false
+            a.say(mut w, S_OPEN, g.at, 0.6)
+            if !g.page { w.haptic(i.to_u32(), 0.35, 25.0) }
+        }
+        let pull = a.held[i].step(g.down && !a.safe, g.held && !a.safe, f.dt)
+        if begun && a.held[i].loading <= 0.0 {
+            a.say(mut w, S_SHUT, g.at, 0.8)
+            a.kicks[i].back.velocity += 0.5
+            if !g.page { w.haptic(i.to_u32(), 0.6, 35.0) }
+        }
+        match pull {
+            .Fire => a.fire(mut w, i, g)
+            .Dry => {
+                a.say(mut w, S_DRY, g.at, 0.7)
+                if !g.page { w.haptic(i.to_u32(), 0.25, 15.0) }
+            }
+            .Nothing => {}
+        }
+    }
+}
+
+/// A page has one trigger for two guns, so they take turns. Automatic ones both go on.
+priv fn Arms.share(mut a: Arms, mut g: [Grip; 2]) {
+    let down = g[0].down
+    if down && a.has[0] && a.has[1] {
+        a.turn = 1 - a.turn
+        let h = a.held[a.turn]
+        if h.loading > 0.0 || h.rounds == 0 || h.cool > 0.05 { a.turn = 1 - a.turn }
+    } else if down { a.turn = if a.has[0] { 0 } else { 1 } }
+    g[1 - a.turn].down = false
+    for i in 0..2u64 {
+        // The second of a pair comes in between the shots of the first.
+        if i != a.turn && a.held[i].gun.kind().automatic && g[i].held && a.held[a.turn].since > 0.05 { continue }
+        if i != a.turn { g[i].held = false }
+    }
+}
+
+/// The pose of a gun as it is drawn, with its kick and what it does while it is loaded.
+priv fn Arms.posed(a: Arms, i: u64) -> bxr.input.Pose {
+    let g = a.grips[i]
+    let k = a.kicks[i]
+    let p = a.held[i].loaded()
+    // Up and over to the side, and back at the end.
+    let tilt = if p >= 1.0 { 0.0 } else { ramp(0.0, 0.22, p) * (1.0 - ramp(0.72, 1.0, p)) }
+    let side = bxr.input.side(i)
+    let (up, over): (f32, f32) = match a.held[i].gun { .Revolver => (0.55f32, 0.85f32), .Shotgun => (0.35f32, 0.35f32), .Machine => (0.75f32, 0.55f32) }
+    let turn = math.Quat.from_rotation_x(k.rise.value + tilt * up).mul(math.Quat.from_rotation_z(-side * tilt * over))
+    bxr.input.Pose { pos: g.at.add(g.rot.mul_vec3(v3(0.0, k.rise.value * 0.03, k.back.value))), rot: g.rot.mul(turn) }
+}
+
+/// Where the end of a gun's barrel is now, as it is drawn.
+pub fn Arms.muzzle(a: Arms, i: u64) -> math.Vec3 { a.posed(i).point(a.held[i].gun.muzzle()) }
+
+priv fn Arms.fire(mut a: Arms, mut w: bxr.World, i: u64, g: Grip) {
+    let gun = a.held[i].gun
+    let k = gun.kind()
+    let pose = a.posed(i)
+    let mouth = pose.point(gun.muzzle())
+    // The barrel is a hand's width above the hand, and the shot leaves from there.
+    let from = if g.page { g.from } else { g.from.add(g.rot.mul_vec3(v3(0.0, gun.muzzle().y, 0.0))) }
+    a.shots += 1
+    let met = false
+    let wall: Option<Struck> = .None
+    let side = g.dir.cross(if g.dir.y.abs() < 0.95 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero()
+    let up = side.cross(g.dir)
+    for n in 0..k.pellets {
+        let dir = g.dir
+        if k.spread > 0.0 && (n > 0 || k.automatic) {
+            // Round the middle in rings, so that a shot is never empty in the middle or all to one side.
+            let r = k.spread * std.f32.sqrt((n.to_f32() + a.rng.unit()) / k.pellets.to_f32())
+            let (s, c) = std.f32.sin_cos(n.to_f32() * 2.4 + a.rng.unit() * 0.9 + a.shots.to_f32())
+            dir = dir.add(side.scale(c * r)).add(up.scale(s * r)).normalize_or_zero()
+        }
+        // Only the first of many is helped.
+        let soft = if n == 0 { a.soft } else { Soft { near: 0.012, cone: 0.004 } }
+        let stop = a.cover.strike(w, from, dir, 120.0)
+        let reach = if stop is .Some(s) { s.distance } else { 120.0 }
+        let to = from.add(dir.scale(smaller(reach, 60.0)))
+        if aim(a.bodies, from, dir, soft, reach) is .Some(m) {
+            let b = a.bodies[m.body]
+            to = m.at
+            met = true
+            // Far away a spread of shot does less.
+            let far = if k.pellets > 1 { unit(1.35 - m.distance * 0.045) } else { 1.0 }
+            a.hits.push(Hit { id: b.id, part: b.part, at: m.at, normal: m.normal, dir, harm: k.harm * far, shove: k.shove * far, hand: i, gun, hard: b.hard, distance: m.distance })
+            if b.hard {
+                a.fx.sparks(m.at, m.normal, 6, 3.4, v3(1.0, 0.65, 0.25))
+                a.fx.glow(m.at, math.Vec3.ZERO, 0.22, 0.0, 0.09, v3(0.9, 0.6, 0.25))
+            }
+        } else if stop is .Some(s) {
+            if n < 5 { a.fx.strike(w, s, if gun == .Shotgun { 0.75 } else if gun == .Machine { 0.8 } else { 1.1 }) }
+            if n == 0 { wall = stop }
+            a.hits.push(Hit { id: NOBODY, part: 0, at: s.at, normal: s.normal, dir, harm: k.harm, shove: k.shove, hand: i, gun, distance: s.distance, entity: s.entity })
+        }
+        if n % 2 == 0 { a.fx.tracer(mouth, to) }
+    }
+    if met { a.struck += 1 }
+    if wall is .Some(s) { if !met && s.stuff != .Earth { a.say(mut w, S_CHIP, s.at, 0.55, a.rng.range(0.8, 1.25)) } }
+
+    a.fx.muzzle(mouth, pose.rot, pose.rot.mul_vec3(math.Vec3.NEG_Z), k.flash)
+    a.say(mut w, S_SHOT + gun.index(), mouth, if gun == .Machine { 0.75 } else { 1.0 })
+    w.sound(bxr.abi.SND_SHOOT, mouth, 0.22 * a.volume, if gun == .Shotgun { 0.6 } else { 1.1 })
+    if !g.page { w.haptic(i.to_u32(), if gun == .Machine { 0.55 } else { 1.0 }, match gun { .Revolver => 65.0, .Shotgun => 120.0, .Machine => 32.0 }) }
+    let kick = a.kicks[i]
+    kick.back.velocity += k.kick * 60.0
+    kick.rise.velocity += k.rise * 42.0
+    kick.turned += std.f32.PI / 3.0
+    a.kicks[i] = kick
+    if gun == .Machine {
+        let out = pose.rot.mul_vec3(v3(1.7 * a.rng.range(0.8, 1.3), 1.5, 0.5))
+        a.fx.brass(pose.point(gun.port()), out, pose.rot, gun)
+    }
+}
+
+/// Moves and draws the guns, the points and everything in the air. Call it last.
+pub fn Arms.draw(mut a: Arms, mut w: bxr.World, f: bxr.input.Frame) {
+    // The world's list of sounds grows to fit the loudest frame so far, and that should be this one.
+    if a.fx.frames == 0 { for _ in 0..40u64 { w.sound(bxr.abi.SND_CLICK, f.head.pos, 0.0, 1.0) } }
+    for i in 0..2u64 {
+        let k = a.kicks[i]
+        let _ = k.back.step(0.0, f.dt)
+        let _ = k.rise.step(0.0, f.dt)
+        let _ = k.drum.step(k.turned, f.dt)
+        a.kicks[i] = k
+        let g = a.grips[i]
+        let there = a.shown && a.has[i] && g.live
+        let gun = a.held[i].gun
+        for n in 0..3u64 {
+            let on = there && n == gun.index()
+            for e in [a.steel[i][n], a.wood[i][n], a.part[i][n]] { if w.shown(e) != on { w.set_shown(e, on) } }
+        }
+        // An empty hand is still a hand.
+        a.show_count(mut w, i, there && a.count, f.head.pos)
+        let glove = a.shown && g.live
+        if w.shown(a.gloves[i]) != glove { w.set_shown(a.gloves[i], glove) }
+        if !glove { continue }
+        let pose = a.posed(i)
+        w.set_pos(a.gloves[i], pose.pos)
+        w.set_rot(a.gloves[i], pose.rot)
+        if !there { continue }
+        let n = gun.index()
+        w.set_pos(a.steel[i][n], pose.pos)
+        w.set_rot(a.steel[i][n], pose.rot)
+        w.set_pos(a.wood[i][n], pose.pos)
+        w.set_rot(a.wood[i][n], pose.rot)
+        let (at, turn) = a.moving(i, gun)
+        w.set_pos(a.part[i][n], pose.point(at))
+        w.set_rot(a.part[i][n], pose.rot.mul(turn))
+        a.dump(i, gun, pose)
+        a.point(mut w, f, i, g)
+    }
+    a.points.step(mut w, mut a.fx, f.head.pos, f.dt)
+    a.fx.step(mut w, a.cover.land, f.head.pos, f.dt * a.pace)
+    if a.fx.rang is .Some(at) { if a.quiet <= 0.0 {
+        a.quiet = 0.045
+        a.say(mut w, S_TINKLE, at, 0.35, a.rng.range(0.8, 1.2))
+    } }
+}
+
+/// The rounds left stand on the inner side of a gun, where the other hand's gun isn't in the way.
+priv fn Arms.show_count(mut a: Arms, mut w: bxr.World, i: u64, on: bool, eye: math.Vec3) {
+    a.left[i].show(mut w, on)
+    if !on { return }
+    let n = a.held[i].rounds
+    if n != a.told[i] {
+        a.told[i] = n
+        a.left[i].set_int(mut w, "", n.to_i64())
+        a.left[i].set_color(mut w, if n * 4 <= a.held[i].gun.kind().holds { 0xff4a2c } else { 0xffc46a })
+    }
+    let at = a.posed(i).point(v3(-0.070 * bxr.input.side(i), 0.058, -0.03))
+    a.left[i].place(mut w, bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) })
+}
+
+/// Where the part that moves is, against its gun.
+priv fn Arms.moving(a: Arms, i: u64, gun: Gun) -> (math.Vec3, math.Quat) {
+    let p = a.held[i].loaded()
+    let open = if p >= 1.0 { 0.0 } else { ramp(0.06, 0.24, p) * (1.0 - ramp(0.80, 0.94, p)) }
+    let o = gun.joint()
+    match gun {
+        .Revolver => (o.add(v3(-0.034 * open, -0.006 * open, 0.0)), math.Quat.from_rotation_z(a.kicks[i].drum.value + open * 5.0))
+        .Shotgun => (o, math.Quat.from_rotation_x(-0.72 * open))
+        .Machine => {
+            let back = larger(1.0 - a.held[i].since * 26.0, 0.0)
+            (o.add(v3(0.0, 0.0, 0.045 * larger(back, larger(open, if a.held[i].rounds == 0 { 1.0 } else { 0.0 })))), math.Quat.IDENTITY)
+        }
+    }
+}
+
+/// Lets the empty cases fall once the gun is open.
+priv fn Arms.dump(mut a: Arms, i: u64, gun: Gun, pose: bxr.input.Pose) {
+    if a.kicks[i].dumped || a.held[i].loaded() < 0.24 { return }
+    a.kicks[i].dumped = true
+    let n: u64 = match gun { .Revolver => 6, .Shotgun => 2, .Machine => 0 }
+    let side = bxr.input.side(i)
+    for k in 0..n {
+        let v = pose.rot.mul_vec3(v3(-0.25 * side, 0.4, if gun == .Shotgun { 1.8 } else { 1.0 }))
+        a.fx.brass(pose.point(gun.port().add(v3((k % 3).to_f32() * 0.012 - 0.012, 0.0, 0.03))), v3(v.x, v.y * 0.5 - 0.1, v.z), pose.rot, gun)
+    }
+}
+
+/// Finds out where a gun points, and lights the place.
+priv fn Arms.point(mut a: Arms, mut w: bxr.World, f: bxr.input.Frame, i: u64, g: Grip) {
+    if a.safe { a.over[i] = false; return }
+    if g.page && i == 0 { return }
+    let from = if g.page { g.from } else { g.from.add(g.rot.mul_vec3(v3(0.0, a.held[i].gun.muzzle().y, 0.0))) }
+    let stop = a.cover.strike(w, from, g.dir, 60.0)
+    let reach = if stop is .Some(s) { s.distance } else { 60.0 }
+    let met = aim(a.bodies, from, g.dir, a.soft, reach)
+    a.over[i] = met is .Some(_)
+    let far = if met is .Some(m) { m.distance } else { smaller(reach, 30.0) }
+    a.aimed[i] = far
+    a.hold.far = far
+    if !a.dot || (stop is .None && met is .None) { return }
+    let at = if met is .Some(m) { m.at } else { from.add(g.dir.scale(far - 0.04)) }
+    let size = 0.012 + 0.0075 * f.head.pos.distance(at)
+    a.fx.spot(at.add(f.head.pos.sub(at).normalize_or_zero().scale(0.10)), size * if a.over[i] { 1.5 } else { 1.0 }, if a.over[i] { v3(1.6, 0.16, 0.08) } else { v3(0.55, 0.34, 0.14) })
+}
+
+/// The flash and the noise of something that goes up, and a push for whoever takes `reach` as a measure.
+pub fn Arms.explode(mut a: Arms, mut w: bxr.World, at: math.Vec3, reach: f32) {
+    a.fx.light(at, v3(14.0, 7.0, 2.4), reach * 5.0)
+    a.fx.glow(at, math.Vec3.ZERO, reach * 0.5, reach * 0.9, 0.22, v3(2.2, 1.1, 0.35).scale(if a.fx.calm { 0.3 } else { 1.0 }))
+    for _ in 0..6u64 { a.fx.glow(at.add(a.rng.in_sphere().scale(reach * 0.2)), a.rng.in_sphere().scale(reach).add(v3(0.0, 1.2, 0.0)), reach * 0.2, reach * 0.4, a.rng.range(0.3, 0.7), v3(0.7, 0.26, 0.06)) }
+    a.fx.sparks(at, math.Vec3.Y, 26, 6.0, v3(1.0, 0.6, 0.2))
+    a.fx.chips(at, math.Vec3.Y, 14, 4.0, 0.03, v3(0.06, 0.045, 0.03))
+    a.say(mut w, S_SHOT + 1, at, 1.0, 0.7)
+    w.sound(bxr.abi.SND_BURST, at, 0.8 * a.volume, 0.6)
+}
