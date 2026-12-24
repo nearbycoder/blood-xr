@@ -6,10 +6,11 @@ const here = (path) => new URL(path, import.meta.url);
 const IDS = ['pistol', 'revolver', 'pump', 'classic', 'frontier', 'double', 'lever', 'bolt', 'carbine', 'battle', 'smg', 'flintlock'];
 
 const pack = (path) => JSON.stringify(JSON.parse(readFileSync(here(path), 'utf8')));
-/** Who made the model, as CC BY asks: from the table in CREDITS.md, which has the links in full. */
+/** Who made the model, as CC BY asks: from the table in CREDITS.md, which has the links in full and spells the names as
+ * their owners do. The font has no n with an acute. */
 const makers = new Map(readFileSync(here('CREDITS.md'), 'utf8').split('\n').map((line) => line.split('|').map((cell) => cell.trim())).filter((cells) => /^`\w+`$/.test(cells[1] ?? '')).map(([, id, from, by, licence]) => {
   const [, address] = from.match(/\((.*?)\)/);
-  return [id.slice(1, -1), `Changed from a model by ${by}, ${licence.match(/\[(.*?)\]/)[1]}. ${address.replace('https://', '')}`];
+  return [id.slice(1, -1), `Changed from a model by ${by}, ${licence.match(/\[(.*?)\]/)[1]}.\n${address.replace('https://', '')}`.replaceAll('ń', 'n')];
 }));
 const credit = (id) => makers.get(id) ?? (() => { throw new Error(`CREDITS.md has no line for ${id}`); })();
 

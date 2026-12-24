@@ -88,11 +88,18 @@ pub struct Menu {
     endless: bxr.ui.Id
     radio: [bxr.ui.Id; 3]
     switches: [bxr.ui.Id; 6]
-    result: [bxr.ui.Id; 6]
+    result: [bxr.ui.Id; 7]
+    /// The orders of tonight, on a sheet of their own beside the main menu and the results.
+    sheet: bxr.ui.Panel
+    sheet_shown: bool
+    /// There is room for it: not on a narrow page.
+    pub wide: bool
+    asked: [bxr.ui.Id; 6]
     lines: [bxr.interact.Beam; 2]
     look: bxr.interact.Look
     /// Where the screens hang, in the world.
     pose: bxr.input.Pose
+    moved: bool
 }
 
 /// Slate and old brass, with one red button.
@@ -146,7 +153,8 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
         "Kill after kill without a pause multiplies the points."
         "Each blow puts out a candle. When the last is out, so are you."
         "Between the hours, shoot a coffin to take its gun into that hand."
-        "Load at once: flick a gun up, or drop it to your hip. On a page, R; the space bar shoots too."
+        "Flick a gun up, or drop it to your hip: it loads at once, and with silver, which hits harder. On a page, R."
+        "12 kills without a pause, and your guns burn. Shoot flying bones, or step aside."
         "Bare hands: point and pinch, or point and drop your thumb."
         "Pause: B or X, the left palm towards your face, or Esc."
     ] { let _ = p.note(s) }
@@ -176,11 +184,15 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
     let best_line = p.label("A new best of all nights")
     let kills = p.note("Put down 0000   Headshots 0000")
     let aim = p.note("Shots that hit 100%   Longest chain 0000")
-    for id in [head, line, score, best_line, kills, aim] { centre(mut p, id) }
+    let rank_line = p.note("Gravedigger's mate. 000000 more for Night warden")
+    for id in [head, line, score, best_line, kills, aim, rank_line] { centre(mut p, id) }
     wires.push(Wire { screen: .Results, id: p.primary("Again"), act: .Again })
     wires.push(Wire { screen: .Results, id: p.button("Main menu"), act: .MainMenu })
     panels.push(p)
 
+    let sheet = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.46, gap: 0.016, ..style })
+    let sheet_title = sheet.label("Tonight's orders")
+    let asked = [sheet_title, sheet.note("Shoot 5 bones out of the air  done"), sheet.note("Tear 5 apart with the sawn-off  done"), sheet.note("An hour without a scratch  done"), sheet.note("00 of 12 filled. At 00: so does a machine pistol waits"), sheet.note("00000000 put to rest so far")]
     let corner = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.105, padding: 0.010 })
     let _ = corner.button("⏸")
     let away = bxr.input.Pose { pos: v3(0.0, -50.0, 0.0), rot: math.Quat.IDENTITY }
@@ -188,12 +200,14 @@ pub fn Menu.new(mut w: bxr.World) -> Menu {
         panels[i].build(mut w, away)
         panels[i].show(mut w, false)
     }
+    sheet.build(mut w, away)
+    sheet.show(mut w, false)
     corner.build(mut w, away)
     corner.show(mut w, false)
     let look = bxr.interact.Look { idle: 0xff6a_b4e8, active: 0xff40_60ff, ..bxr.interact.Look.new(mut w) }
     Menu {
         screen: .None, under: .Main, since: 0.0, armed: [false; 2], panels, wires, corner, corner_shown: false, best, endless, radio, switches
-        result: [head, line, score, best_line, kills, aim], lines: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)], look, pose: away
+        result: [head, line, score, best_line, kills, aim, rank_line], sheet, sheet_shown: false, wide: true, asked, lines: [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)], look, pose: away, moved: false
     }
 }
 
@@ -218,6 +232,17 @@ pub fn Menu.open(mut m: Menu, mut w: bxr.World, s: Screen) {
     } else {
         for i in 0..2u64 { m.lines[i].hide(mut w) }
     }
+    m.lay_sheet(mut w)
+}
+
+/// Shows the orders beside the screens they belong to, turned a little to the reader.
+priv fn Menu.lay_sheet(mut m: Menu, mut w: bxr.World) {
+    let on = m.wide && (m.screen == .Main || m.screen == .Results)
+    if on != m.sheet_shown { m.sheet.show(mut w, on) }
+    m.sheet_shown = on
+    if !on { return }
+    let half = (m.extent().x + m.sheet.extent().x) * 0.5 + 0.03
+    m.sheet.place(bxr.input.Pose { pos: m.pose.point(v3(half, 0.0, 0.07)), rot: m.pose.rot.mul(math.Quat.from_rotation_y(-0.34)) })
 }
 
 /// Size of the screen that is up, in metres.
@@ -227,6 +252,29 @@ pub fn Menu.place(mut m: Menu, pose: bxr.input.Pose) {
     if m.pose.pos == pose.pos && m.pose.rot == pose.rot { return }
     m.pose = pose
     if m.up() { m.panels[index(m.screen)].place(pose) }
+    m.moved = true
+}
+
+/// What is asked for tonight, or, after a night in which some were filled, those first.
+pub fn Menu.show_orders(mut m: Menu, mut w: bxr.World, set: u32, fresh: u32, buried: u32) {
+    let at: u64 = 1
+    for i in 0..ORDERS {
+        if at > 3 || (fresh >> i.to_u32()) & 1 == 0 { continue }
+        m.sheet.set_text(mut w, m.asked[at], "${order(i)}  done")
+        at += 1
+    }
+    for o in open_orders(set) {
+        if at > 3 { break }
+        let i = o ?? break
+        m.sheet.set_text(mut w, m.asked[at], order(i))
+        at += 1
+    }
+    while at <= 3 { m.sheet.set_text(mut w, m.asked[at], ""); at += 1 }
+    let have = filled(set)
+    let (need, what) = prize(have)
+    m.sheet.set_text(mut w, m.asked[0], if fresh != 0 { "Orders filled" } else { "Tonight's orders" })
+    m.sheet.set_text(mut w, m.asked[4], if need == 0 { "All 12 filled. The gold is yours" } else { "$have of 12 filled. At $need, $what" })
+    m.sheet.set_text(mut w, m.asked[5], if buried == 0 { "Nobody put to rest yet" } else { "$buried put to rest so far" })
 }
 
 pub fn Menu.set_corner(mut m: Menu, mut w: bxr.World, on: bool, pose: bxr.input.Pose) {
@@ -263,6 +311,8 @@ pub fn Menu.show_result(mut m: Menu, mut w: bxr.World, n: Night, best: u32, bett
     m.panels[p].set_text(mut w, m.result[3], if better { "A new best" } else { "Best $best" })
     m.panels[p].set_text(mut w, m.result[4], "Put down ${n.kills}   Headshots ${n.heads}")
     m.panels[p].set_text(mut w, m.result[5], "Shots that hit $share%   Longest chain ${n.longest}")
+    let (is, next) = rank(n.score)
+    m.panels[p].set_text(mut w, m.result[6], if next == 0 { "$is. There is no higher rank" } else { "$is. ${next - n.score} more for ${next_rank(n.score)}" })
 }
 
 /// Whether hand `i` may press now. Also remembers that its trigger was let go.
@@ -280,6 +330,8 @@ pub fn Menu.over_corner(m: Menu, from: math.Vec3, dir: math.Vec3) -> bool { m.co
 /// Feeds both hands to whatever is on show, and says what was pressed. `beams` draws a line from each hand.
 pub fn Menu.step(mut m: Menu, mut w: bxr.World, rays: [Ray; 2], eye: math.Vec3, blend: u32, beams: bool, dt: f32) -> Act {
     m.since += dt
+    if m.moved || m.sheet_shown != (m.wide && (m.screen == .Main || m.screen == .Results)) { m.lay_sheet(mut w); m.moved = false }
+    if m.sheet_shown { m.sheet.update(mut w, dt, blend) }
     let out: Act = .Nothing
     if m.corner_shown {
         for i in 0..2u64 {

@@ -1,0 +1,176 @@
+/// The bones that limpers throw: they come in a high arc at where the player's head was, and can be shot down,
+/// or stepped away from.
+namespace graveshift
+
+const BONES: u64 = 3
+/// Numbers of the bones among what can be shot.
+const BONE: u32 = 1100
+/// How near a bone has to pass to a head to count, in metres.
+const NEAR: f32 = 0.30
+
+@derive(Copy)
+priv struct Bone {
+    live: bool = false
+    /// It has missed, and only falls.
+    past: bool = false
+    from: math.Vec3 = math.Vec3.ZERO
+    to: math.Vec3 = math.Vec3.ZERO
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    t: f32 = 0.0
+    life: f32 = 1.0
+    turn: f32 = 0.0
+    smoke: f32 = 0.0
+}
+
+/// What became of the bones in a frame.
+@derive(Copy)
+pub struct Caught { pub shot: Option<math.Vec3> = .None, pub hand: u64 = 0, pub struck: bool = false }
+
+pub struct Bones {
+    all: [Bone; 3]
+    batch: bxr.Batch
+    /// Who swings, and hasn't let go yet.
+    swings: Option<(u64, u32)>
+    /// Seconds until somebody may throw again.
+    pub wait: f32
+    /// One has been thrown since the page was opened.
+    pub known: bool
+}
+
+priv fn bone_mesh() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([v2(0.0, -0.19), v2(0.030, -0.185), v2(0.040, -0.160), v2(0.030, -0.130), v2(0.017, -0.105), v2(0.014, 0.0), v2(0.017, 0.105), v2(0.032, 0.130), v2(0.042, 0.160), v2(0.030, 0.188), v2(0.0, 0.19)], 9)
+    for i in 0..m.vertex_count() {
+        let p = m.position(i)
+        // Two knuckles at each end.
+        let end = ramp(0.10, 0.17, p.y.abs())
+        m.set_position(i, v3(p.x * (1.0 + 0.45 * end), p.y - 0.022 * end * (1.0 - unit(p.x.abs() * 40.0)) * if p.y > 0.0 { 1.0 } else { -1.0 }, p.z * (1.0 - 0.15 * end)))
+        m.set_uv(i, v2(1.0, 0.0))
+    }
+    m
+}
+
+pub fn Bones.new(mut w: bxr.World) -> Bones {
+    let ivory = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, roughness: 0.5, color: v3(0.78, 0.68, 0.46), emissive: v3(0.34, 0.24, 0.13), params: math.Vec4.new(0.2, 12.0, 0.03, 0.6) })
+    w.name_material(ivory, "thrown bones")
+    let batch = w.spawn_batch(w.mesh(bone_mesh()), ivory, BONES)
+    w.show_first(batch, 0)
+    for i in 0..BONES { if w.batch_entity(batch, i) is .Some(e) { w.set_pickable(e, false) } }
+    Bones { all: [Bone {}; 3], batch, swings: .None, wait: 3.0, known: false }
+}
+
+pub fn Bones.clear(mut b: Bones) {
+    for i in 0..BONES { b.all[i].live = false }
+    b.swings = .None
+    b.wait = 3.0
+}
+
+pub fn Bones.flying(b: Bones) -> u64 {
+    let n: u64 = 0
+    for i in 0..BONES { if b.all[i].live && !b.all[i].past { n += 1 } }
+    n
+}
+
+/// Where the first of them is that still comes, for whoever aims by numbers.
+pub fn Bones.first(b: Bones) -> Option<math.Vec3> {
+    for i in 0..BONES { if b.all[i].live && !b.all[i].past { return .Some(b.all[i].pos) } }
+    .None
+}
+
+/// Picks a limper who stands far enough off and lets it swing.
+priv fn Bones.pick(mut b: Bones, mut h: bxr.arms.Horde, eye: math.Vec3) {
+    for i in 0..h.dead.len() {
+        let d = h.dead[i]
+        if d.kind != .Limper || d.state != .Coming || d.t < 0.8 || d.low > 0.3 || d.stun > 0.0 || !d.has(bxr.arms.AT_FOREARM + 1) { continue }
+        let far = std.f32.hypot(d.pos.x - eye.x, d.pos.z - eye.z)
+        // Not from where nobody looks: a bone has to be seen coming.
+        if far < 3.6 || far > 13.0 || d.pos.z > eye.z - 1.0 { continue }
+        h.dead[i].state = .Striking
+        h.dead[i].t = 0.0
+        b.swings = .Some((i, d.life))
+        return
+    }
+}
+
+priv fn Bones.throw(mut b: Bones, from: math.Vec3, eye: math.Vec3, slow: f32) {
+    for i in 0..BONES {
+        if b.all[i].live { continue }
+        b.all[i] = Bone { live: true, from, to: eye.sub(v3(0.0, 0.10, 0.0)), pos: from, life: std.f32.clamp(from.distance(eye) / 5.2, 1.15, 1.9) * slow }
+        return
+    }
+}
+
+/// Moves them, and says what was hit. `every` is how many seconds lie between two throws.
+pub fn Bones.step(mut b: Bones, mut w: bxr.World, mut a: bxr.arms.Arms, mut h: bxr.arms.Horde, eye: math.Vec3, every: f32, slow: f32, dt: f32) -> Caught {
+    let out = Caught {}
+    b.wait -= dt
+    if b.wait <= 0.0 && b.swings is .None && b.flying() == 0 {
+        b.pick(mut h, eye)
+        if b.swings is .Some(_) { b.wait = every }
+    }
+    if b.swings is .Some((i, life)) {
+        let d = h.dead[i]
+        if d.life != life || d.state != .Striking || !d.has(bxr.arms.AT_FOREARM + 1) { b.swings = .None } else if d.t > 0.70 {
+            b.swings = .None
+            b.throw(d.joints[bxr.arms.WRIST + 1], eye, slow)
+            w.sound(bxr.abi.SND_WHOOSH, d.joints[bxr.arms.WRIST + 1], 0.9 * a.volume, 0.7)
+            a.say(mut w, bxr.arms.S_GROWL, d.joints[bxr.arms.HEAD], 0.8, 1.25)
+        }
+    }
+    for n in 0..a.hits.len() {
+        let hit = a.hits[n]
+        if hit.id < BONE || hit.id >= BONE + 3 { continue }
+        let i = (hit.id - BONE).to_u64()
+        if !b.all[i].live || b.all[i].past { continue }
+        b.all[i].live = false
+        let at = b.all[i].pos
+        a.fx.chips(at, hit.dir.scale(0.4), 9, 3.2, 0.030, v3(0.62, 0.52, 0.34))
+        a.fx.sparks(at, math.Vec3.Y, 10, 3.4, v3(1.0, 0.72, 0.34))
+        a.say(mut w, bxr.arms.S_SKULL, at, 0.9, 1.45)
+        out.shot = .Some(at)
+        out.hand = hit.hand
+    }
+    for i in 0..BONES {
+        let p = b.all[i]
+        if !p.live { continue }
+        let before = p.pos
+        p.t += dt
+        p.turn += dt * 13.0
+        if p.past {
+            p.vel = v3(p.vel.x, p.vel.y - 9.8 * dt, p.vel.z)
+            p.pos = p.pos.add(p.vel.scale(dt))
+            if p.pos.y < a.cover.land.at(p.pos.x, p.pos.z) || p.t > p.life + 2.0 { p.live = false }
+        } else {
+            let u = p.t / p.life
+            p.pos = p.from.lerp(p.to, u).add(v3(0.0, 0.22 * p.from.distance(p.to) * 4.0 * u * (1.0 - u) * 0.5, 0.0))
+            if dt > 0.0 { p.vel = p.pos.sub(before).scale(1.0 / dt) }
+            p.smoke -= dt
+            if p.smoke <= 0.0 && dt > 0.0 && p.pos.distance(eye) > 1.8 {
+                p.smoke = 0.035
+                a.fx.glow(p.pos, math.Vec3.ZERO, 0.11, 0.05, 0.28, v3(0.10, 0.42, 0.26))
+            }
+            // A light of its own, or nobody sees it against the dark hill.
+            // Close by it needs none, and round the eye itself it would fill the view.
+            let near = ramp(0.7, 2.0, p.pos.distance(eye))
+            if !p.past && near > 0.0 { a.fx.spot(p.pos, 0.24 * near, v3(0.24, 0.62, 0.34).scale(near)) }
+            if u >= 1.0 {
+                p.past = true
+                if p.pos.distance(eye.sub(v3(0.0, 0.10, 0.0))) < NEAR { out.struck = true; p.live = false } else { w.sound(bxr.abi.SND_WHOOSH, p.pos, 0.8 * a.volume, 1.3) }
+            } else { a.bodies.push(bxr.arms.Body { a: p.pos, b: p.pos.add(v3(0.0, 0.01, 0.0)), r: 0.15, id: BONE + i.to_u32() }) }
+        }
+        b.all[i] = p
+    }
+    let n: u64 = 0
+    let all = b.all
+    w.edit_batch(b.batch) { mut pos, mut rot, mut size =>
+        for i in 0..BONES {
+            if !all[i].live { continue }
+            pos[n] = all[i].pos
+            rot[n] = math.Quat.from_rotation_x(-all[i].turn).mul(math.Quat.from_rotation_z(0.6))
+            size[n] = math.Vec3.splat(1.15)
+            n += 1
+        }
+    }
+    w.show_first(b.batch, n)
+    out
+}

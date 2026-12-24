@@ -14,6 +14,7 @@ const COIN = [0.80, 1.51, -0.97];
 const BELL = [-0.60, 1.06, -0.43];
 const BOOK = [0.86, 1.10, -0.50];
 const SOAP = [0.24, 1.27, -0.97];
+const HOURGLASS = [-0.515, 1.0, -0.8];
 const OVER_POT = [0, 1.36, -0.62];
 
 async function visit(options) {
@@ -112,6 +113,34 @@ test('with the mouse: things clicked into the pot, one carried there, the book, 
   await page.reload();
   await page.waitForFunction(() => window.app?.frames > 30);
   assert.equal(await found(page), known, 'what was found is remembered');
+  assert.deepEqual(errors, []);
+});
+
+test('somebody who has found a few things turns the hourglass over, and makes what is ordered', { timeout: 110_000 }, async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  await page.waitForFunction(() => window.app?.frames > 5);
+  const press = async () => { const p = await onPage(page, HOURGLASS); await page.mouse.move(p.x, p.y); await page.waitForTimeout(80); await page.mouse.click(p.x, p.y); await page.waitForTimeout(900); };
+  // To begin with there is nobody to sell to.
+  await press();
+  assert.match(await verb(page, 'shop'), /^Nobody orders/);
+  // Six pairs that an earlier visit found: snow, feather, blood, shell, honey and moss, each twice.
+  await page.evaluate(() => localStorage.setItem(`bxr:${new URL(window.app.url).pathname}:apothecary.found`, '126'));
+  await page.reload();
+  await page.waitForFunction(() => window.app?.frames > 30);
+  assert.equal(await found(page), 6);
+  await press();
+  // Asking turns it over too, so it has to have run by then.
+  await page.waitForTimeout(2500);
+  const said = await verb(page, 'shop');
+  const seconds = Number(/(\d+) seconds left, 0 served/.exec(said)?.[1]);
+  assert.ok(seconds > 40 && seconds < 59, `the sand runs: ${said}`);
+  await page.screenshot({ path: 'dist/shots/apothecary-orders.png' });
+  const [, one, other] = /That is (\w+) \+ (\w+)\./.exec(said);
+  await verb(page, 'mix', { ingredients: `${one}, ${other}` });
+  await until(page, async () => / 1 served/.test(await verb(page, 'shop')), 'the order is served');
+  await page.screenshot({ path: 'dist/shots/apothecary-served.png' });
+  light(await small(page));
   assert.deepEqual(errors, []);
 });
 

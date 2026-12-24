@@ -1,0 +1,229 @@
+/// What answers a shot with more than a hole: the orange sign that starts a drill, barrels that blow up, and
+/// numbers that jump off whatever was hit.
+namespace dry_fire
+
+// ── The sign ───────────────────────────────────────────────────────────────────────────────────
+
+/// A steel sign on a post. Hands are full in a shooting game, so the way into a drill is to shoot at it. It
+/// falls over when it is hit, and stands up again when there is something to start.
+pub struct Sign {
+    /// 0 stands, 1 lies on its back.
+    pub down: f32 = 0.0
+    speed: f32 = 0.0
+    /// There is something to start, so it stands.
+    pub offered: bool = true
+    board: bxr.Entity
+    words: bxr.ui.Text
+    again: bool = false
+    shown: bool = true
+}
+
+pub const SIGN: math.Vec3 = math.Vec3 { x: -1.55, y: 1.86, z: -8.0 }
+const SIGN_HALF: math.Vec2 = math.Vec2 { x: 0.62, y: 0.31 }
+
+pub fn Sign.new(mut w: bxr.World, l: Look, kit: bxr.ui.Kit) -> Sign {
+    let board = w.spawn(l.box, l.dull, SIGN)
+    w.set_scale(board, v3(SIGN_HALF.x * 2.0, SIGN_HALF.y * 2.0, 0.016))
+    w.set_param(board, 0.006)
+    w.set_color(board, tint(0xff7d1f))
+    w.set_name(board, "sign that starts a drill")
+    let foot = SIGN.y - SIGN_HALF.y
+    for x in [-0.42f32, 0.42] {
+        let post = w.spawn(l.box, l.metal, v3(SIGN.x + x, foot * 0.5 - 0.1, SIGN.z - 0.02))
+        w.set_scale(post, v3(0.05, foot + 0.2, 0.05))
+        w.set_param(post, 0.005)
+        w.set_color(post, tint(0x3c4046))
+    }
+    let words = bxr.ui.Text.new(mut w, kit, "Shoot here\nto start", still(SIGN), bxr.ui.TextStyle { size: 0.132, color: 0xfff6e6, align: .Center, anchor: .Middle, line_height: 1.75 })
+    let s = Sign { board, words }
+    s.lay(mut w)
+    s
+}
+
+pub fn Sign.hit(s: Sign, from: math.Vec3, way: math.Vec3, reach: f32) -> Option<f32> {
+    if s.down > 0.25 || way.z.abs() < 0.01 { return .None }
+    let far = (SIGN.z - from.z) / way.z
+    if far < 0.0 || far >= reach { return .None }
+    let p = from.add(way.scale(far))
+    if (p.x - SIGN.x).abs() > SIGN_HALF.x || (p.y - SIGN.y).abs() > SIGN_HALF.y { return .None }
+    .Some(far)
+}
+
+/// `again` once a drill was shot: then it offers the same one.
+pub fn Sign.step(mut s: Sign, mut w: bxr.World, again: bool, dt: f32) {
+    if again != s.again {
+        s.again = again
+        s.words.set(mut w, if again { "Shoot here\nto go again" } else { "Shoot here\nto start" })
+    }
+    let was = s.down
+    if !s.offered {
+        s.speed += (9.0 + 14.0 * s.down) * dt
+        s.down = s.down + s.speed * dt
+        // It bounces once on its stop.
+        if s.down >= 1.0 { s.down = 1.0; s.speed = if s.speed > 2.5 { -s.speed * 0.22 } else { 0.0 } }
+    } else {
+        s.speed = 0.0
+        s.down = std.f32.max(s.down - dt * 2.6, 0.0)
+    }
+    if s.down != was { s.lay(mut w) }
+}
+
+pub fn Sign.knock(mut s: Sign) { s.offered = false; s.speed = 5.0 }
+
+priv fn Sign.lay(mut s: Sign, mut w: bxr.World) {
+    let foot = v3(SIGN.x, SIGN.y - SIGN_HALF.y, SIGN.z)
+    let tilt = math.Quat.from_rotation_x(-s.down * 1.5)
+    w.set_pos(s.board, foot.add(tilt.mul_vec3(v3(0.0, SIGN_HALF.y, 0.0))))
+    w.set_rot(s.board, tilt)
+    s.words.place(mut w, bxr.input.Pose { pos: foot.add(tilt.mul_vec3(v3(0.0, SIGN_HALF.y, 0.011))), rot: tilt })
+    // Lying down it shows its edge, and letters seen so flat are only a flicker.
+    let show = s.down < 0.8
+    if show != s.shown { s.shown = show; s.words.show(mut w, show) }
+}
+
+// ── Barrels ────────────────────────────────────────────────────────────────────────────────────
+
+/// Red, and full of something that shouldn't be shot at.
+pub struct Barrel {
+    pub at: math.Vec3
+    /// Seconds until the next one stands here. 0 is there.
+    pub gone: f32 = 0.0
+    /// Out of the way for as long as a drill is about something close by.
+    pub away: bool = false
+    /// Another one went off beside it: seconds until it follows.
+    pub fuse: f32 = 0.0
+    /// How far it has come up out of the ground, 0 to 1.
+    up: f32 = 1.0
+    bits: Vec<bxr.Entity>
+}
+
+const WIDE: f32 = 0.19
+const TALL: f32 = 0.62
+/// Metres within which everything is thrown about.
+pub const BLAST: f32 = 3.4
+const SOON: f32 = 9.0
+
+pub fn barrels(mut w: bxr.World, l: Look) -> Vec<Barrel> {
+    let out: Vec<Barrel> = []
+    for at in [v3(4.35, 0.0, -7.0), v3(-3.6, 0.0, -17.5), v3(2.7, 0.0, -24.0), v3(-2.6, 0.0, -36.0)] {
+        let bits: Vec<bxr.Entity> = []
+        for i in 0..5u64 {
+            let e = w.spawn(l.rod, if i == 0 || i == 4 { l.satin } else { l.metal }, at)
+            w.set_scale(e, if i == 0 { v3(WIDE * 2.0, TALL, WIDE * 2.0) } else if i == 4 { v3(WIDE * 2.012, 0.15, WIDE * 2.012) } else { v3(WIDE * 2.08, 0.026, WIDE * 2.08) })
+            w.set_param(e, if i == 4 { 0.001 } else { 0.010 })
+            w.set_color(e, tint(if i == 0 { 0xc02317 } else if i == 4 { 0xf0c02c } else { 0x8a1a12 }, 1.1))
+            w.set_name(e, "barrel")
+            bits.push(e)
+        }
+        let b = Barrel { at, bits }
+        b.stand(mut w)
+        out.push(b)
+    }
+    out
+}
+
+pub fn Barrel.there(b: Barrel) -> bool { b.gone == 0.0 && !b.away && b.up > 0.6 }
+pub fn Barrel.middle(b: Barrel) -> math.Vec3 { b.at.add(v3(0.0, TALL * 0.5, 0.0)) }
+
+pub fn Barrel.hit(b: Barrel, from: math.Vec3, way: math.Vec3, reach: f32) -> Option<f32> {
+    if !b.there() { return .None }
+    // Nearest to its axis, seen from above.
+    let flat = way.x * way.x + way.z * way.z
+    if flat < 0.0001 { return .None }
+    let x = b.at.x - from.x
+    let z = b.at.z - from.z
+    let mid = (x * way.x + z * way.z) / flat
+    let off = math.Vec2.new(from.x + way.x * mid - b.at.x, from.z + way.z * mid - b.at.z).length()
+    if off >= WIDE { return .None }
+    let far = mid - std.f32.sqrt((WIDE * WIDE - off * off) / flat)
+    let y = from.y + way.y * far
+    if far < 0.0 || far >= reach || y < 0.0 || y > TALL { return .None }
+    .Some(far)
+}
+
+/// Returns whether its fuse ran out now.
+pub fn Barrel.step(mut b: Barrel, mut w: bxr.World, dt: f32) -> bool {
+    let out = false
+    if b.fuse > 0.0 { b.fuse -= dt; if b.fuse <= 0.0 { b.fuse = 0.0; out = b.there() } }
+    if b.gone > 0.0 { b.gone = std.f32.max(b.gone - dt, 0.0) }
+    let to: f32 = if b.gone > 0.0 || b.away { 0.0 } else { 1.0 }
+    if b.up != to { b.up = if to > b.up { std.f32.min(b.up + dt * 2.0, to) } else { std.f32.max(b.up - dt * 3.0, to) }; b.stand(mut w) }
+    out
+}
+
+pub fn Barrel.burst(mut b: Barrel, mut w: bxr.World) {
+    b.gone = SOON
+    b.fuse = 0.0
+    b.up = 0.0
+    b.stand(mut w)
+}
+
+priv fn Barrel.stand(b: Barrel, mut w: bxr.World) {
+    let e = b.up * b.up * (3.0 - 2.0 * b.up)
+    let foot = b.at.y - (TALL + 0.03) * (1.0 - e)
+    let high: [f32; 5] = [TALL * 0.5, 0.015, TALL * 0.33, TALL - 0.013, TALL * 0.60]
+    for i in 0..5u64 { w.set_shown(b.bits[i], b.up > 0.0); w.set_pos(b.bits[i], v3(b.at.x, foot + high[i], b.at.z)) }
+}
+
+// ── Numbers that jump off what was hit ─────────────────────────────────────────────────────────
+
+struct Pop { words: bxr.ui.Text, card: bxr.Entity, at: math.Vec3, age: f32, big: f32, on: bool }
+
+pub struct Pops { all: Vec<Pop>, next: u64 = 0 }
+
+const POP: f32 = 1.05
+
+pub fn Pops.new(mut w: bxr.World, l: Look, kit: bxr.ui.Kit) -> Pops {
+    let all: Vec<Pop> = []
+    for _ in 0..5u64 {
+        // One letter high at one metre; `place_at` does the rest. The words it starts with are its longest.
+        let words = bxr.ui.Text.new(mut w, kit, "New best 00.00", bxr.input.Pose.IDENTITY, bxr.ui.TextStyle { size: 0.0225, color: 0xfff3d6, align: .Center, anchor: .Middle })
+        words.let_through(mut w)
+        words.show(mut w, false)
+        // Trees, sky and sand are all behind them at one time or another, so they bring their own dark.
+        let card = w.spawn(l.box, l.dull, math.Vec3.ZERO)
+        w.set_color(card, tint(0x14201c, 0.5))
+        w.set_pickable(card, false)
+        w.set_shown(card, false)
+        all.push(Pop { words, card, at: math.Vec3.ZERO, age: 0.0, big: 1.0, on: false })
+    }
+    Pops { all }
+}
+
+/// `big` is 1 for something worth a glance. They look the same size however far away it was.
+pub fn Pops.say(mut p: Pops, mut w: bxr.World, s: str, at: math.Vec3, color: u32, big: f32 = 1.0) {
+    // One that hangs in the same place makes room.
+    for k in 0..p.all.len() { if p.all[k].on && p.all[k].at.distance(at) < 1.1 { p.all[k].age = std.f32.max(p.all[k].age, POP * 0.96) } }
+    let i = p.next
+    p.next = (p.next + 1) % p.all.len()
+    p.all[i].words.set(mut w, s)
+    p.all[i].words.set_color(mut w, color)
+    p.all[i].at = at
+    p.all[i].age = 0.0
+    p.all[i].big = big
+    if !p.all[i].on { p.all[i].on = true; p.all[i].words.show(mut w, true); w.set_shown(p.all[i].card, true) }
+}
+
+pub fn Pops.step(mut p: Pops, mut w: bxr.World, eye: math.Vec3, dt: f32) {
+    for i in 0..p.all.len() {
+        if !p.all[i].on { continue }
+        p.all[i].age += dt
+        let k = p.all[i].age / POP
+        if k >= 1.0 { p.all[i].on = false; p.all[i].words.show(mut w, false); w.set_shown(p.all[i].card, false); continue }
+        // Out with a jump, then up a little, and gone.
+        let grow = if k < 0.10 { 0.4 + 8.5 * k } else { std.f32.max(1.25 - (k - 0.10) * 1.6, 1.0) }
+        let end = std.f32.min((1.0 - k) * 6.0, 1.0)
+        // On the way to where it belongs, but never beyond the frames and the sign, which would hide it.
+        let long = std.f32.max(p.all[i].at.distance(eye), 0.4)
+        let far = std.f32.min(long, 6.0)
+        let there = eye.lerp(p.all[i].at, far / long)
+        let at = there.add(v3(0.0, far * 0.028 * (1.0 - (1.0 - k) * (1.0 - k)), 0.0))
+        let size = far * grow * end * p.all[i].big
+        let pose = bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, eye) }
+        p.all[i].words.place_at(mut w, pose, size)
+        w.set_pos(p.all[i].card, pose.point(v3(0.0, 0.0, -0.004 * size)))
+        w.set_rot(p.all[i].card, pose.rot)
+        w.set_scale(p.all[i].card, v3(p.all[i].words.block.width + 0.030, 0.043, 0.003).scale(size))
+        w.set_param(p.all[i].card, 0.0014 * size)
+    }
+}
