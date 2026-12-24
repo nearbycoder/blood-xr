@@ -1,0 +1,327 @@
+/// Everything loose: ingredients, glasses, tools and corks. Each is a body in the physics and an entity
+/// that a hand can take, with its parts hanging from it.
+namespace apothecary
+
+@derive(Copy, Eq)
+pub enum What { Solid, Glass, Rod, Pestle, Pipette, Cork }
+
+/// Copies of each solid ingredient: one in its dish, and more on their way when it is taken.
+pub const COPIES: u64 = 3
+const PARK: f32 = -60.0
+
+pub struct Thing {
+    pub what: What
+    /// The ingredient, or the number of the vessel, or which cork.
+    pub index: u64
+    pub body: bxr.phys.BodyId
+    pub entity: bxr.Entity
+    pub parts: Vec<bxr.Entity>
+    /// What each part is made of, for when it isn't gold.
+    pub plain: Vec<bxr.MaterialId> = []
+    pub home: bxr.input.Pose
+    pub half: math.Vec3
+    /// In the world. A thing that isn't is waiting far below, and `wait` is how long still, or below 0 for
+    /// one that waits to be asked for.
+    pub here: bool = true
+    pub wait: f32 = 0.0
+    /// The hand that holds it, or 2 for the mouse, or 9.
+    pub hand: u64 = 9
+    /// It hasn't been touched since it was put in its dish.
+    pub fresh: bool = true
+    /// Grows from nothing when it appears.
+    pub size: f32 = 1.0
+    /// Seconds until a frog hops, or since an eye moved.
+    pub mood: f32 = 1.0
+    pub look: math.Quat = math.Quat.IDENTITY
+    /// What colour a frog came out of the pot with.
+    pub stain: u32 = 0xffff_ffff
+    /// Seconds a frog is left alone by the pot after a bath.
+    pub bath: f32 = 0.0
+    /// Touched by golden hands.
+    pub gilded: bool = false
+    gold_shown: bool = false
+    /// Seconds since it was last held, for whose fault a crash was.
+    pub thrown: f32 = 99.0
+    /// Frames it has been kept from the hand that holds it.
+    pub stuck: u32 = 0
+    pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    /// Flying by itself: from where, and how far along. Below 0 it isn't.
+    pub fly: f32 = -1.0
+    pub from: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    pub lean: f32 = 0.0
+    /// Which corked vessel it sits in, or `NONE`.
+    pub plugs: u64 = 99
+}
+
+pub struct Things {
+    pub all: Vec<Thing>
+    /// Which thing a body's slot is.
+    at: Vec<u32>
+    pub vessels: Vec<Vessel>
+    pub forms: Vec<Form>
+    pub shadows: bxr.Batch
+}
+
+pub const NOBODY: u64 = 9999
+
+priv fn spread(mut w: bxr.World, parts: [Part], shown: bool) -> (bxr.Entity, Vec<bxr.Entity>) {
+    let first = w.spawn(w_mesh(parts, 0), parts[0].material, v3(0.0, PARK, 0.0))
+    w.set_color(first, parts[0].color)
+    w.set_shown(first, shown)
+    let rest: Vec<bxr.Entity> = []
+    for i in 1..parts.len() {
+        let e = w.spawn(parts[i].mesh, parts[i].material, math.Vec3.ZERO)
+        w.set_color(e, parts[i].color)
+        w.set_shown(e, shown)
+        w.set_pickable(e, false)
+        w.attach(e, .Some(first))
+        rest.push(e)
+    }
+    (first, rest)
+}
+
+priv fn w_mesh(parts: [Part], i: u64) -> bxr.MeshId { parts[i].mesh }
+
+/// The glasses that start empty, by form, then the bottles, then the mortar.
+const EMPTY: [u64; 4] = [FLASK, FLASK, CONE, BEAKER]
+pub const GLASSES_N: u64 = 4
+pub const FIRST_BOTTLE: u64 = 4
+pub const MORTAR_AT: u64 = 9
+pub const VESSELS: u64 = 10
+
+pub fn Things.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, s: Shapes) -> Things {
+    let t = Things { all: [], at: [], vessels: [], forms: forms(mut w), shadows: w.spawn_batch(l.sheet, l.shade, 0 + 72) }
+    let _ = p.add(bxr.phys.Body { shape: .Box { half: v3(40.0, 1.0, 4.0) }, kind: .Static, pos: v3(0.0, PARK - 1.2, 0.0), layer: FIXED })
+    for i in 0..VESSELS {
+        let form = if i < GLASSES_N { EMPTY[i] } else if i < MORTAR_AT { BOTTLE } else { BOWL }
+        let stock = if i >= FIRST_BOTTLE && i < MORTAR_AT { i - FIRST_BOTTLE } else { NONE }
+        t.vessels.push(Vessel.new(mut w, l, t.forms, form, stock))
+        let f = t.forms[form]
+        let place = if i < GLASSES_N { glass_home(i) } else if i < MORTAR_AT { home(i - FIRST_BOTTLE) } else { MORTAR }
+        let at = place.add(v3(0.0, f.tall + 0.001, 0.0))
+        let color = if form == BOWL { tint(0xe8ddc8) } else if form == BOTTLE { [tint(0xf0d8d0), tint(0xd8d8f0), tint(0xf0e6c8), tint(0xd8f0ec), tint(0xdce6ff)][i - FIRST_BOTTLE] } else { 0xffff_ffff }
+        let material = if form == BOWL { l.bone } else { l.glass }
+        let half = v3(f.wide, f.tall, f.wide)
+        let (e, rest) = spread(mut w, [Part { mesh: f.glass, material, color }], true)
+        let k = f.wide * 0.70
+        let body = if form == FLASK {
+            p.add_pieces(bxr.phys.Body { shape: .Nothing, pos: at, mass: 0.22, friction: 0.5, restitution: 0.1, layer: LOOSE, angular_damping: 0.6 }, [
+                bxr.phys.Piece { shape: .Box { half: v3(0.031, 0.010, 0.031) }, pos: v3(0.0, -f.tall + 0.010, 0.0), density: 2600.0 }
+                bxr.phys.Piece { shape: .Sphere { radius: 0.0595 }, pos: v3(0.0, -f.tall + 0.0605, 0.0) }
+                bxr.phys.Piece { shape: .Capsule { radius: 0.021, half: 0.026 }, pos: v3(0.0, f.tall - 0.047, 0.0), density: 300.0 }
+            ])
+        } else {
+            p.add_pieces(bxr.phys.Body { shape: .Nothing, pos: at, mass: if form == BOWL { 0.7 } else { 0.25 }, friction: 0.5, restitution: 0.08, layer: LOOSE, angular_damping: 0.6 }, [
+                bxr.phys.Piece { shape: .Box { half: v3(k, f.tall * 0.62, k) }, pos: v3(0.0, -f.tall * 0.38, 0.0), density: 1600.0 }
+                bxr.phys.Piece { shape: .Box { half: v3(if form == CONE || form == BOTTLE { 0.018 } else { k }, f.tall * 0.20, if form == CONE || form == BOTTLE { 0.018 } else { k }) }, pos: v3(0.0, f.tall * 0.79, 0.0), density: 300.0 }
+            ])
+        }
+        t.add(w, Thing { what: .Glass, index: i, body, entity: e, parts: rest, home: still(at), half })
+    }
+    for k in BOTTLES..KINDS { for c in 0..COPIES {
+        let half = size_of(k)
+        let at = still(home(k).add(v3(0.0, 0.0075 + half.y, 0.0)))
+        if k == FEATHER { at.pos.y += 0.045 }
+        if k == WHISKER || k == KNUCKLE { at.rot = math.Quat.from_rotation_y(0.9) }
+        if k == FROG { at.rot = math.Quat.from_rotation_y(2.6) }
+        let (e, rest) = spread(mut w, s.solids[k], c == 0)
+        let body = p.add(bxr.phys.Body {
+            shape: if round(k) { .Sphere { radius: half.x } } else { .Box { half } }
+            pos: if c == 0 { at.pos } else { v3(k.to_f32() * 0.4 - 4.0, PARK + 0.2, c.to_f32() * 0.4) }, rot: at.rot
+            mass: if k == FEATHER { 0.03 } else { 0.08 }, friction: 0.7, restitution: if k == EYE { 0.62 } else if k == FROG { 0.2 } else { 0.12 }
+            gravity: if k == FEATHER { -0.035 } else { 1.0 }, linear_damping: if k == FEATHER { 1.6 } else { 0.05 }
+            angular_damping: if k == FEATHER { 2.0 } else { 0.8 }, layer: LOOSE
+        })
+        t.add(w, Thing { what: .Solid, index: k, body, entity: e, parts: rest, home: at, half, here: c == 0, wait: if c == 0 { 0.0 } else { -1.0 } })
+    } }
+    let flat = math.Quat.from_rotation_z(std.f32.HALF_PI)
+    t.tool(mut w, mut p, .Rod, 0, s.rod, ROD, flat, v3(0.0095, 0.158, 0.0095), 0.16)
+    t.tool(mut w, mut p, .Pestle, 0, s.pestle, PESTLE, flat, v3(0.017, 0.080, 0.017), 0.25)
+    t.tool(mut w, mut p, .Pipette, 0, s.pipette, PIPETTE, flat, v3(0.012, 0.092, 0.012), 0.08)
+    for i in 0..2u64 { t.tool(mut w, mut p, .Cork, i, s.cork, CORKS.add(v3(i.to_f32() * 0.055, 0.001, 0.0)), math.Quat.IDENTITY, v3(0.0155, 0.0160, 0.0155), 0.02) }
+    t
+}
+
+priv fn Things.tool(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, what: What, index: u64, parts: [Part], at: math.Vec3, rot: math.Quat, half: math.Vec3, mass: f32) {
+    let (e, rest) = spread(mut w, parts, true)
+    let body = p.add(bxr.phys.Body { shape: .Box { half }, pos: at, rot, mass, friction: 0.6, restitution: 0.1, layer: LOOSE, angular_damping: 1.0 })
+    t.add(w, Thing { what, index, body, entity: e, parts: rest, home: bxr.input.Pose { pos: at, rot }, half })
+}
+
+priv fn Things.add(mut t: Things, w: bxr.World, move x: Thing) {
+    x.plain.push(w.material_of(x.entity))
+    for e in x.parts { x.plain.push(w.material_of(e)) }
+    let slot = x.body.slot.to_u64()
+    while t.at.len() <= slot { t.at.push(0xffff_ffff) }
+    t.at[slot] = t.all.len().to_u32()
+    x.pose = x.home
+    t.all.push(x)
+}
+
+/// Which thing a body is, or `NOBODY`.
+pub fn Things.of(t: Things, b: bxr.phys.BodyId) -> u64 {
+    let s = b.slot.to_u64()
+    if s >= t.at.len() || t.at[s] == 0xffff_ffff { NOBODY } else { t.at[s].to_u64() }
+}
+
+pub fn Things.of_entity(t: Things, e: Option<bxr.Entity>) -> u64 {
+    if e is .Some(x) { for i in 0..t.all.len() { if t.all[i].entity == x { return i } } }
+    NOBODY
+}
+
+/// What a hand can take hold of.
+pub fn Thing.grabbable(t: Thing) -> bxr.interact.Grabbable {
+    bxr.interact.Grabbable { entity: t.entity, shape: .Box { half: t.half }, moves: false, two_handed: false, min_scale: 1.0, max_scale: 1.0 }
+}
+
+priv fn show(mut w: bxr.World, t: Thing, on: bool) {
+    w.set_shown(t.entity, on)
+    for e in t.parts { w.set_shown(e, on) }
+}
+
+/// Takes thing `i` out of the world. It comes back to its home in `wait` seconds, or never if that is below 0.
+pub fn Things.vanish(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, i: u64, wait: f32) {
+    if !t.all[i].here { return }
+    t.all[i].here = false
+    t.all[i].wait = wait
+    t.all[i].hand = 9
+    t.all[i].fly = -1.0
+    t.all[i].plugs = NONE
+    p.release(t.all[i].body, math.Vec3.ZERO, math.Vec3.ZERO)
+    p.teleport(t.all[i].body, v3((i % 40).to_f32() * 0.4 - 8.0, PARK + 0.2, (i / 40).to_f32() * 0.5 - 1.0), math.Quat.IDENTITY)
+    show(mut w, t.all[i], false)
+}
+
+/// Puts thing `i` back where it belongs, new.
+pub fn Things.appear(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, i: u64) {
+    let home = t.all[i].home
+    t.all[i].here = true
+    t.all[i].fresh = true
+    t.all[i].wait = 0.0
+    t.all[i].size = 0.05
+    t.all[i].stain = 0xffff_ffff
+    t.all[i].plugs = NONE
+    t.all[i].gilded = false
+    t.all[i].bath = 0.0
+    t.all[i].hand = 9
+    t.all[i].fly = -1.0
+    t.all[i].pose = home
+    p.teleport(t.all[i].body, home.pos, home.rot)
+    p.set_velocity(t.all[i].body, math.Vec3.ZERO, math.Vec3.ZERO)
+    let glass = t.all[i].what == .Glass
+    let k = t.all[i].index
+    show(mut w, t.all[i], true)
+    if glass { t.vessels[k].gone = 0.0; t.vessels[k].cork = false; t.vessels[k].refill(t.forms); t.vessels[k].was = home.pos }
+}
+
+/// Turns thing `i` to gold, or back into what it is.
+pub fn Things.gild(mut t: Things, mut w: bxr.World, i: u64, on: bool, gold: bxr.MaterialId) {
+    t.all[i].gold_shown = on
+    if !on { t.all[i].gilded = false }
+    w.set_material(t.all[i].entity, if on { gold } else { t.all[i].plain[0] })
+    for k in 0..t.all[i].parts.len() { w.set_material(t.all[i].parts[k], if on { gold } else { t.all[i].plain[k + 1] }) }
+}
+
+/// Keeps every dish supplied: when its ingredient has left, another grows there.
+pub fn Things.supply(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, dt: f32) {
+    for i in 0..t.all.len() {
+        if t.all[i].here {
+            let far = t.all[i].pose.pos.distance(t.all[i].home.pos)
+            if t.all[i].what == .Solid && t.all[i].fresh && far > 0.13 { t.all[i].fresh = false; t.restock(t.all[i].index) }
+            continue
+        }
+        if t.all[i].wait > 0.0 {
+            t.all[i].wait -= dt
+            if t.all[i].wait <= 0.0 && t.clear_at(i) { t.appear(mut w, mut p, i) } else if t.all[i].wait <= 0.0 { t.all[i].wait = 0.6 }
+        }
+    }
+}
+
+/// Asks for another of ingredient `k`. With none to spare, the one longest out of anybody's hands goes home.
+pub fn Things.restock(mut t: Things, k: u64) {
+    let oldest = NOBODY
+    for i in 0..t.all.len() {
+        if t.all[i].what != .Solid || t.all[i].index != k { continue }
+        if !t.all[i].here { if t.all[i].wait <= 0.0 { t.all[i].wait = 0.7 }; return }
+        if t.all[i].hand == 9 && !t.all[i].fresh && (oldest == NOBODY || t.all[i].thrown > t.all[oldest].thrown) { oldest = i }
+    }
+    if oldest != NOBODY { t.all[oldest].wait = -7.0 }
+}
+
+/// Nothing stands where thing `i` belongs.
+priv fn Things.clear_at(t: Things, i: u64) -> bool {
+    for k in 0..t.all.len() {
+        if k != i && t.all[k].here && t.all[k].pose.pos.distance(t.all[i].home.pos) < t.all[i].half.x + 0.03 { return false }
+    }
+    true
+}
+
+/// Draws all of it where the physics has it.
+pub fn Things.draw(mut t: Things, mut w: bxr.World, p: bxr.phys.Physics, time: f32, dt: f32, plain: bool) {
+    let n: u64 = 0
+    for i in 0..t.all.len() {
+        if !t.all[i].here { continue }
+        let (pos, rot) = p.pose(t.all[i].body)
+        t.all[i].pose = bxr.input.Pose { pos, rot }
+        t.all[i].size = std.f32.min(t.all[i].size + dt * 3.2, 1.0)
+        t.all[i].thrown += dt
+        let turn = if t.all[i].what == .Solid && t.all[i].index == EYE { t.all[i].look } else { rot }
+        w.set_pos(t.all[i].entity, pos)
+        w.set_rot(t.all[i].entity, turn)
+        // A little too large for a moment, the way things are that have just popped up.
+        let k = if t.all[i].size < 1.0 { std.f32.sin(t.all[i].size * 2.0) * 1.1 } else { 1.0 }
+        w.set_scale(t.all[i].entity, math.Vec3.splat(std.f32.max(k, 0.01)))
+        if plain && n < 60 {
+            // A soft shadow on the bench, a shelf or the floor, whichever is below.
+            let under = ground_below(pos)
+            let slide = (pos.y - under) * 0.45
+            // What falls past the edge falls on the floor.
+            let ground = std.f32.min(ground_below(v3(pos.x + SUN.x * slide, pos.y, std.f32.min(pos.z + SUN.z * slide + 0.02, 9.0))), under)
+            let high = pos.y - ground
+            if high < 0.55 {
+                let ax = rot.mul_vec3(v3(0.0, 1.0, 0.0))
+                let spread = t.all[i].half.x * (1.0 - ax.y.abs()) * 0.3 + t.all[i].half.x
+                let long = std.f32.max(t.all[i].half.y * v2(ax.x, ax.z).length(), std.f32.max(t.all[i].half.x, t.all[i].half.z))
+                let soft = 1.25 + high * 2.2
+                let yaw = if v2(ax.x, ax.z).length() > 0.3 { std.f32.atan2(ax.x, ax.z) } else { std.f32.atan2(rot.mul_vec3(math.Vec3.Z).x, rot.mul_vec3(math.Vec3.Z).z) }
+                place(mut w, t.shadows, n, v3(pos.x + SUN.x * high * 0.45, ground + 0.0012 + n.to_f32() * 0.00002, pos.z + SUN.z * high * 0.45), math.Quat.from_rotation_y(yaw), v3(spread * 2.0 * soft, 1.0, long * 2.0 * soft))
+                dye(mut w, t.shadows, n, bxr.rgba(1.0, 1.0, 1.0, 0.72 / (1.0 + high * 6.0)))
+                n += 1
+            }
+        }
+    }
+    if plain {
+        // What never moves lies in its own shadow too.
+        for s in STILL {
+            place(mut w, t.shadows, n, s.at, math.Quat.from_rotation_y(s.yaw), v3(s.x, 1.0, s.z))
+            dye(mut w, t.shadows, n, bxr.rgba(1.0, 1.0, 1.0, s.a))
+            n += 1
+        }
+    }
+    w.show_first(t.shadows, n)
+    let _ = time
+}
+
+@derive(Copy)
+priv struct Still { at: math.Vec3, yaw: f32 = 0.0, x: f32, z: f32, a: f32 }
+const STILL: [Still; 10] = [
+    Still { at: math.Vec3 { x: 0.0, y: 0.004, z: -0.62 }, x: 2.9, z: 1.25, a: 0.62 }
+    Still { at: math.Vec3 { x: 0.0, y: 0.2392, z: -0.66 }, x: 2.3, z: 0.62, a: 0.45 }
+    Still { at: math.Vec3 { x: 0.02, y: 0.9218, z: -0.59 }, x: 0.66, z: 0.62, a: 0.62 }
+    Still { at: math.Vec3 { x: -0.88, y: 0.9220, z: -0.59 }, yaw: 0.62, x: 0.52, z: 0.46, a: 0.62 }
+    Still { at: math.Vec3 { x: 0.88, y: 0.9222, z: -0.46 }, yaw: -0.62, x: 0.62, z: 0.44, a: 0.60 }
+    Still { at: math.Vec3 { x: -0.33, y: 0.9224, z: -0.58 }, x: 0.34, z: 0.22, a: 0.55 }
+    Still { at: math.Vec3 { x: -0.59, y: 0.9226, z: -0.46 }, x: 0.15, z: 0.17, a: 0.55 }
+    Still { at: math.Vec3 { x: 0.34, y: 0.9228, z: -0.78 }, x: 0.20, z: 0.20, a: 0.55 }
+    Still { at: math.Vec3 { x: 0.63, y: 0.9230, z: -0.78 }, x: 0.20, z: 0.18, a: 0.50 }
+    Still { at: math.Vec3 { x: 0.0, y: 1.5015, z: -0.965 }, x: 0.20, z: 0.15, a: 0.50 }
+]
+
+/// The highest thing under a point that doesn't move.
+pub fn ground_below(p: math.Vec3) -> f32 {
+    let on_shelf = p.x.abs() < SHELF_HALF && (p.z - SHELF_Z).abs() < SHELF_DEEP + 0.01
+    if on_shelf && p.y > TOP + SHELF_HIGH - 0.01 { return TOP + SHELF_HIGH }
+    if on_shelf && p.y > TOP + SHELF_LOW - 0.01 { return TOP + SHELF_LOW }
+    if p.x.abs() < HALF_LONG && (p.z - BENCH.z).abs() < HALF_DEEP && p.y > TOP - 0.02 { return TOP }
+    0.0
+}

@@ -1,0 +1,384 @@
+/// What there is to read: the grimoire on its lectern, the slate over the shelves, and the paper tag that
+/// says what is in one's hand.
+namespace apothecary
+
+pub fn book_pose() -> bxr.input.Pose {
+    bxr.input.Pose { pos: BOOK, rot: math.Quat.from_rotation_y(BOOK_YAW).mul(math.Quat.from_rotation_x(BOOK_LEAN)) }
+}
+
+const PAGE_WIDE: f32 = 0.222
+const PAGE_TALL: f32 = 0.306
+const ROWS: u64 = 3
+const PER_SPREAD: u64 = 6
+pub const SPREADS: u64 = 7
+/// How far the paper is above the lectern's board.
+const PAPER_UP: f32 = 0.018
+const TURN_TIME: f32 = 0.42
+
+pub struct Book {
+    pub spread: u64 = 0
+    names: Vec<bxr.ui.Text>
+    notes: Vec<bxr.ui.Text>
+    numbers: Vec<bxr.ui.Text>
+    pen: Pen
+    ink: bxr.MeshId
+    drawn: bxr.Entity
+    sheet: bxr.Entity
+    /// The two halves, for hands and rays to turn.
+    pub pages: [bxr.Entity; 2]
+    parts: Vec<bxr.Entity>
+    /// Seconds into a turn, or below 0, and which way.
+    turning: f32 = -1.0
+    back: bool = false
+    to: u64 = 0
+    stale: bool = true
+    pub glow: f32 = 0.0
+    lamp: bxr.Entity
+    pub wait: f32 = 0.0
+    /// Held up to be read, on a page, where nobody can lean over it. And how far it has come.
+    pub lifted: bool = false
+    up: f32 = 0.0
+    pose: bxr.input.Pose
+}
+
+pub fn Book.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Book {
+    let at_desk = book_pose()
+    let parts: Vec<bxr.Entity> = []
+    let cover = Pile {}
+    cover.block(v3(0.0, -0.001, 0.0), v3(PAGE_WIDE * 2.0 + 0.026, 0.007, PAGE_TALL + 0.022), 1.0, 0.9)
+    for i in 0..4u64 {
+        let s: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let t: f32 = if i < 2 { -1.0 } else { 1.0 }
+        cover.block(v3(s * PAGE_WIDE, 0.0015, t * PAGE_TALL * 0.5), v3(0.034, 0.008, 0.034), 1.0, 1.0)
+    }
+    parts.push(cover.done(mut w, l.matt, tint(0x6e1c1a)))
+    // Many pages, a few not quite in line.
+    let paper = Pile {}
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        for k in 0..4u64 {
+            let y = 0.0040 + k.to_f32() * 0.0034
+            paper.block(v3(s * (PAGE_WIDE * 0.5 + 0.0006 * k.to_f32()), y, (vary(k + i * 9) - 0.5) * 0.002), v3(PAGE_WIDE - 0.0025 * k.to_f32(), 0.0032, PAGE_TALL - 0.002 * k.to_f32()), 1.0, 0.8)
+        }
+    }
+    parts.push(paper.done(mut w, l.paper, tint(0xf2e2bc)))
+    for e in parts { w.set_pos(e, at_desk.pos); w.set_rot(e, at_desk.rot) }
+
+    let pages: [bxr.Entity; 2] = [parts[0]; 2]
+    let half = w.mesh(opened(bxr.geo.rounded_box(v3(PAGE_WIDE - 0.012, 0.0016, PAGE_TALL - 0.012), 0.0006, 1), 1.0, 1.0, 1.0))
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let e = w.spawn(half, l.paper, at_desk.point(v3(s * PAGE_WIDE * 0.5, PAPER_UP - 0.0012, 0.0)))
+        w.set_rot(e, at_desk.rot)
+        w.set_color(e, tint(0xf8ebc9))
+        pages[i] = e
+    }
+    // The sheet that goes over.
+    let m = bxr.geo.Mesh.new()
+    for side in 0..2u32 { for i in 0..9u32 { for k in 0..2u32 {
+        let t = i.to_f32() / 8.0
+        let _ = m.vertex(v3(t * (PAGE_WIDE - 0.006), std.f32.sin(t * std.f32.PI) * 0.020 + (if side == 0 { 0.0003 } else { -0.0003 }), (k.to_f32() - 0.5) * (PAGE_TALL - 0.012)), v3(0.0, if side == 0 { 1.0 } else { -1.0 }, 0.0), 1.0, 1.0)
+    } } }
+    for side in 0..2u32 { for i in 0..8u32 {
+        let a = side * 18 + i * 2
+        if side == 0 { m.triangle(a, a + 1, a + 3); m.triangle(a, a + 3, a + 2) } else { m.triangle(a, a + 3, a + 1); m.triangle(a, a + 2, a + 3) }
+    } }
+    let sheet = w.spawn(w.mesh(move m), l.paper, at_desk.pos)
+    w.set_color(sheet, tint(0xf6e8c4))
+    w.set_shown(sheet, false)
+    w.set_pickable(sheet, false)
+
+    let ink_look = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, color: v3(0.035, 0.012, 0.010) })
+    let ink = w.stream_mesh(PEN_VERTS, PEN_VERTS * 3, 0.4)
+    let drawn = w.spawn(ink, ink_look, at_desk.point(v3(0.0, PAPER_UP + 0.0004, 0.0)))
+    w.set_rot(drawn, at_desk.rot)
+    w.set_pickable(drawn, false)
+    let names: Vec<bxr.ui.Text> = []
+    let notes: Vec<bxr.ui.Text> = []
+    for i in 0..PER_SPREAD {
+        names.push(bxr.ui.Text.new(mut w, kit, " ", place_of_name(at_desk, i), bxr.ui.TextStyle { size: 0.0118, color: 0x7a1a14, wrap: 0.136, line_height: 1.3 }))
+        notes.push(bxr.ui.Text.new(mut w, kit, " ", place_of_note(at_desk, i), bxr.ui.TextStyle { size: 0.0090, color: 0x2c1a10, wrap: 0.136, line_height: 1.5 }))
+    }
+    let numbers: Vec<bxr.ui.Text> = []
+    for i in 0..2u64 {
+        numbers.push(bxr.ui.Text.new(mut w, kit, "0", place_of_number(at_desk, i), bxr.ui.TextStyle { size: 0.0062, color: 0x8a6a48, align: .Center }))
+    }
+    let lamp = w.spawn(l.ball, l.glare, at_desk.pos)
+    w.set_shown(lamp, false)
+    w.set_pickable(lamp, false)
+    let pen = Pen {}
+    pen.verts.reserve(PEN_VERTS * 8)
+    pen.indices.reserve(PEN_VERTS * 3)
+    Book { names, notes, numbers, pen, ink, drawn, sheet, pages, parts, lamp, pose: at_desk }
+}
+
+priv fn on_paper(p: bxr.input.Pose, x: f32, y: f32) -> bxr.input.Pose {
+    bxr.input.Pose { pos: p.point(v3(x, PAPER_UP + 0.0006, y)), rot: p.rot.mul(math.Quat.from_rotation_x(-std.f32.HALF_PI)) }
+}
+priv fn place_of_name(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { let q = corner_of(i); on_paper(p, q.x + 0.074, q.y + 0.018) }
+priv fn place_of_note(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { let q = corner_of(i); on_paper(p, q.x + 0.074, q.y + 0.047) }
+priv fn place_of_number(p: bxr.input.Pose, i: u64) -> bxr.input.Pose { on_paper(p, (if i == 0 { -1.0f32 } else { 1.0 }) * (PAGE_WIDE - 0.020), PAGE_TALL * 0.5 - 0.012) }
+
+/// Moves the whole book.
+priv fn Book.carry(mut b: Book, mut w: bxr.World, to: bxr.input.Pose) {
+    if b.pose.pos == to.pos && b.pose.rot == to.rot { return }
+    b.pose = to
+    for i in 0..2u64 { w.set_pos(b.parts[i], to.pos); w.set_rot(b.parts[i], to.rot) }
+    for i in 0..2u64 {
+        w.set_pos(b.pages[i], to.point(v3((if i == 0 { -0.5f32 } else { 0.5 }) * PAGE_WIDE, PAPER_UP - 0.0012, 0.0)))
+        w.set_rot(b.pages[i], to.rot)
+        b.numbers[i].place_at(mut w, place_of_number(to, i), 1.0)
+    }
+    w.set_pos(b.drawn, to.point(v3(0.0, PAPER_UP + 0.0004, 0.0)))
+    w.set_rot(b.drawn, to.rot)
+    for i in 0..PER_SPREAD { b.names[i].place_at(mut w, place_of_name(to, i), 1.0); b.notes[i].place_at(mut w, place_of_note(to, i), 1.0) }
+}
+
+/// The top left corner of an entry, on the spread.
+priv fn corner_of(i: u64) -> math.Vec2 {
+    let page = i / ROWS
+    v2(if page == 0 { -PAGE_WIDE + 0.004 } else { 0.010 }, -PAGE_TALL * 0.5 + 0.010 + (i % ROWS).to_f32() * 0.095)
+}
+
+/// Starts turning a page, `on` for forwards.
+pub fn Book.turn(mut b: Book, mut w: bxr.World, snd: Sounds, on: bool) {
+    let n = if on { (b.spread + 1) % SPREADS } else { (b.spread + SPREADS - 1) % SPREADS }
+    b.go(mut w, snd, n)
+}
+
+/// Turns to the spread that finding `i` is on.
+pub fn Book.find(mut b: Book, mut w: bxr.World, snd: Sounds, i: u64) {
+    let n = i / PER_SPREAD
+    if n == b.spread { b.stale = true } else { b.go(mut w, snd, n) }
+}
+
+priv fn Book.go(mut b: Book, mut w: bxr.World, snd: Sounds, n: u64) {
+    if b.turning >= 0.0 && b.turning < TURN_TIME * 0.5 { b.to = n; return }
+    b.back = n < b.spread && !(b.spread == SPREADS - 1 && n == 0)
+    if b.spread == 0 && n == SPREADS - 1 { b.back = true }
+    b.to = n
+    b.turning = 0.0
+    w.sound(snd.page, BOOK, 0.6, 0.95)
+}
+
+pub fn Book.refresh(mut b: Book) { b.stale = true }
+
+/// `reading` is where the book goes when it is held up.
+pub fn Book.step(mut b: Book, mut w: bxr.World, found: Found, reading: bxr.input.Pose, dt: f32) {
+    b.wait = std.f32.max(b.wait - dt, 0.0)
+    b.up = std.f32.clamp(b.up + dt * (if b.lifted { 3.2 } else { -3.6 }), 0.0, 1.0)
+    let k = std.f32.smoothstep(0.0, 1.0, b.up)
+    let desk = book_pose()
+    b.carry(mut w, bxr.input.Pose { pos: desk.pos.lerp(reading.pos, k), rot: desk.rot.nlerp(reading.rot, k) })
+    let at_desk = b.pose
+    if b.turning >= 0.0 {
+        let was = b.turning
+        b.turning += dt
+        if was < TURN_TIME * 0.4 && b.turning >= TURN_TIME * 0.4 { b.spread = b.to; b.stale = true }
+        let t = std.f32.smoothstep(0.0, 1.0, std.f32.clamp(b.turning / TURN_TIME, 0.0, 1.0))
+        let a = if b.back { 1.0 - t } else { t }
+        w.set_shown(b.sheet, true)
+        w.set_pos(b.sheet, at_desk.point(v3(0.0, PAPER_UP + 0.001, 0.0)))
+        w.set_rot(b.sheet, at_desk.rot.mul(math.Quat.from_rotation_z(a * std.f32.PI)))
+        if b.turning > TURN_TIME { b.turning = -1.0; w.set_shown(b.sheet, false) }
+    }
+    b.glow = std.f32.max(b.glow - dt * 0.35, 0.0)
+    w.set_shown(b.lamp, b.glow > 0.01)
+    if b.glow > 0.01 {
+        w.set_pos(b.lamp, at_desk.point(v3(0.0, 0.03, 0.0)))
+        w.set_scale(b.lamp, v3(0.42, 0.24, 0.34))
+        w.set_color(b.lamp, glow_tint(v3(0.26, 0.15, 0.045).scale(b.glow)))
+        w.set_param(b.lamp, 0.3)
+    }
+    if b.stale { b.stale = false; b.write(mut w, found) }
+}
+
+priv fn Book.write(mut b: Book, mut w: bxr.World, found: Found) {
+    b.pen.verts.clear()
+    b.pen.indices.clear()
+    for i in 0..PER_SPREAD {
+        let k = b.spread * PER_SPREAD + i
+        let q = corner_of(i)
+        b.pen.mid = v2(q.x + 0.038, q.y + 0.043)
+        b.pen.unit = 0.0066
+        b.pen.width = 0.00125
+        b.pen.seed = k * 100
+        if k >= FINDINGS {
+            b.names[i].set(mut w, if k == FINDINGS { "Room for more" } else { " " })
+            b.notes[i].set(mut w, if k == FINDINGS { "Everything mixes with everything. Not all of it is written down." } else { " " })
+            continue
+        }
+        if found.has(k) {
+            b.pen.draw(k)
+            b.names[i].set(mut w, ALL[k].name)
+            b.notes[i].set(mut w, ALL[k].says)
+        } else {
+            b.pen.width = 0.0010
+            b.pen.unit = 0.0050
+            b.pen.unknown()
+            b.names[i].set(mut w, "Not found yet")
+            b.notes[i].set(mut w, ALL[k].hint)
+        }
+        b.names[i].set_color(mut w, if found.has(k) { 0x7a1a14 } else { 0x806040 })
+        b.notes[i].set_color(mut w, if found.has(k) { 0x3a2418 } else { 0x4a3420 })
+    }
+    b.numbers[0].set_int(mut w, "", (b.spread * 2 + 1).to_i64())
+    b.numbers[1].set_int(mut w, "", (b.spread * 2 + 2).to_i64())
+    let mesh = b.ink
+    w.write_stream(mesh) { mut verts, mut indices =>
+        for i in 0..b.pen.verts.len() { verts[i] = b.pen.verts[i] }
+        for i in 0..b.pen.indices.len() { indices[i] = b.pen.indices[i] }
+        (b.pen.verts.len() / 8, b.pen.indices.len())
+    }
+}
+
+/// Which page a ray meets, 0 or 1, and how far off, when it meets the book at all.
+pub fn Book.hit(b: Book, from: math.Vec3, dir: math.Vec3) -> Option<(u64, f32)> {
+    let desk = b.pose
+    let back = desk.rot.conjugate()
+    let o = back.mul_vec3(from.sub(desk.pos))
+    let d = back.mul_vec3(dir)
+    if d.y > -0.05 { return .None }
+    let t = (PAPER_UP - o.y) / d.y
+    let q = o.add(d.scale(t))
+    if t < 0.0 || q.x.abs() > PAGE_WIDE || q.z.abs() > PAGE_TALL * 0.5 { return .None }
+    .Some((if q.x < 0.0 { 0u64 } else { 1 }, t))
+}
+
+/// Which page a fingertip rests on.
+pub fn book_touch(p: math.Vec3) -> Option<u64> {
+    let desk = book_pose()
+    let q = desk.rot.conjugate().mul_vec3(p.sub(desk.pos))
+    if q.x.abs() > PAGE_WIDE || q.z.abs() > PAGE_TALL * 0.5 || q.y > PAPER_UP + 0.012 || q.y < -0.05 { return .None }
+    .Some(if q.x < 0.0 { 0 } else { 1 })
+}
+
+// ── The slate ──────────────────────────────────────────────────────────────────────────────────
+
+pub struct Slate {
+    head: bxr.ui.Text
+    says: bxr.ui.Text
+    count: bxr.ui.Text
+    pub parts: Vec<bxr.Entity>
+    /// Seconds until it goes back to a hint.
+    pub fresh: f32 = 0.0
+    hinting: u64 = 999
+    pub bump: f32 = 0.0
+    /// How many times it has been written on.
+    pub written: u64 = 0
+}
+
+const SLATE_WIDE: f32 = 0.78
+const SLATE_TALL: f32 = 0.250
+
+pub fn Slate.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Slate {
+    let board = Pile {}
+    board.block(SLATE, v3(SLATE_WIDE, SLATE_TALL, 0.014), 1.0, 0.95)
+    let frame = Pile {}
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        frame.block(SLATE.add(v3(0.0, s * (SLATE_TALL * 0.5 + 0.008), 0.002)), v3(SLATE_WIDE + 0.056, 0.028, 0.026), 1.0, 0.9)
+        frame.block(SLATE.add(v3(s * (SLATE_WIDE * 0.5 + 0.010), 0.0, 0.002)), v3(0.028, SLATE_TALL + 0.02, 0.024), 0.0, 0.9)
+        frame.add(bxr.geo.capsule(0.004, 0.50, 6), at(SLATE.add(v3(s * 0.34, 0.36, 0.0)), math.Quat.from_rotation_z(s * 0.04)), 0.0, 0.9, 1.0)
+    }
+    let parts: Vec<bxr.Entity> = [board.done(mut w, l.matt, tint(0x2a3230)), frame.done(mut w, l.oak, tint(0xd0a070))]
+    let z: f32 = 0.0085
+    let chalk = bxr.ui.TextStyle { size: 0.034, color: 0xf8f0dc, align: .Center }
+    let head = bxr.ui.Text.new(mut w, kit, " ", still(SLATE.add(v3(0.0, 0.058, z))), chalk)
+    let says = bxr.ui.Text.new(mut w, kit, " ", still(SLATE.add(v3(0.0, -0.004, z))), bxr.ui.TextStyle { size: 0.0205, color: 0xe8e0c8, align: .Center, wrap: 0.72, line_height: 1.35 })
+    let count = bxr.ui.Text.new(mut w, kit, "0", still(SLATE.add(v3(0.0, -0.096, z))), bxr.ui.TextStyle { size: 0.0165, color: 0xf0b058, align: .Center })
+    Slate { head, says, count, parts }
+}
+
+pub fn Slate.say(mut s: Slate, mut w: bxr.World, head: str, says: str, seconds: f32) {
+    s.written += 1
+    s.head.set(mut w, head)
+    s.says.set(mut w, says)
+    s.fresh = seconds
+    s.hinting = 999
+}
+
+pub fn Slate.tally(mut s: Slate, mut w: bxr.World, found: Found) {
+    let n = found.count()
+    s.count.set(mut w, if n == FINDINGS { "All $n found. The room is yours." } else { "$n of $FINDINGS found" })
+    s.hinting = 999
+}
+
+/// Goes back to hinting at what is missing when there is nothing newer to say.
+pub fn Slate.step(mut s: Slate, mut w: bxr.World, found: Found, seed: u64, dt: f32) {
+    s.fresh -= dt
+    if s.fresh > 0.0 { return }
+    if s.hinting != 999 && s.fresh > -24.0 { return }
+    s.fresh = 0.0
+    if found.count() == 0 {
+        s.hinting = 0
+        s.say(mut w, "Two of anything in the pot", "Throw them in or pour them in, and give it a stir.", 0.0)
+        s.hinting = 0
+        return
+    }
+    let i = found.missing(seed % FINDINGS) ?? return
+    s.say(mut w, "Not found yet", ALL[i].hint, 0.0)
+    s.hinting = i
+}
+
+pub fn Slate.show(mut s: Slate, mut w: bxr.World, on: bool) {
+    for e in s.parts { w.set_shown(e, on) }
+    s.head.show(mut w, on)
+    s.says.show(mut w, on)
+    s.count.show(mut w, on)
+}
+
+// ── The tag ────────────────────────────────────────────────────────────────────────────────────
+
+/// A paper label on a thread, for whatever is held or pointed at.
+pub struct Tag {
+    name: bxr.ui.Text
+    says: bxr.ui.Text
+    card: bxr.Entity
+    pub what: u64 = 9999
+    seen: f32 = 0.0
+    wide: f32 = 0.1
+    at: math.Vec3 = math.Vec3.ZERO
+    /// How many tags have been written.
+    pub written: u64 = 0
+}
+
+pub fn Tag.new(mut w: bxr.World, kit: bxr.ui.Kit, l: Look) -> Tag {
+    let ink = bxr.ui.TextStyle { size: 0.0125, color: 0x5a1410, align: .Center }
+    let name = bxr.ui.Text.new(mut w, kit, " ", still(math.Vec3.ZERO), ink)
+    let says = bxr.ui.Text.new(mut w, kit, " ", still(math.Vec3.ZERO), bxr.ui.TextStyle { size: 0.0082, color: 0x46301e, align: .Center })
+    let card = w.spawn(w.mesh(opened(bxr.geo.rounded_box(v3(1.0, 1.0, 0.03), 0.012, 1), 2.0, 1.0, 1.0)), l.paper, math.Vec3.ZERO)
+    w.set_color(card, tint(0xf4e4bc, 1.25))
+    w.set_pickable(card, false)
+    w.set_shown(card, false)
+    Tag { name, says, card }
+}
+
+/// Writes the tag for a new thing.
+pub fn Tag.write(mut t: Tag, mut w: bxr.World, what: u64, name: str, says: str) {
+    t.what = what
+    t.written += 1
+    t.seen = 0.0
+    t.name.set(mut w, name)
+    t.says.set(mut w, says)
+    t.wide = std.f32.max(bxr.ui.measure(name, 0.0125), bxr.ui.measure(says, 0.0082)) + 0.022
+}
+
+/// Hangs it over `at`, turned by `rot` to the eye. Not `on`, it goes away.
+pub fn Tag.step(mut t: Tag, mut w: bxr.World, on: bool, at: math.Vec3, eye: math.Vec3, rot: math.Quat, dt: f32) {
+    t.seen = bxr.anim.damp(t.seen, if on { 1.0 } else { 0.0 }, 14.0, dt)
+    let there = t.seen > 0.03
+    w.set_shown(t.card, there)
+    t.name.show(mut w, there)
+    t.says.show(mut w, there)
+    if !there { t.what = 9999; return }
+    if on { t.at = at }
+    // Text far off is written larger, so that it is as easy to read.
+    let k = t.seen * std.f32.clamp(t.at.distance(eye) / 0.62, 0.8, 2.2)
+    let pose = bxr.input.Pose { pos: t.at.add(rot.mul_vec3(v3(0.0, 0.0, 0.012 * k))), rot }
+    w.set_pos(t.card, t.at)
+    w.set_rot(t.card, rot)
+    w.set_scale(t.card, v3(t.wide * k, 0.042 * k, 0.06 * k))
+    t.name.place_at(mut w, bxr.input.Pose { pos: pose.point(v3(0.0, 0.0012 * k, -0.0080 * k)), rot }, k)
+    t.says.place_at(mut w, bxr.input.Pose { pos: pose.point(v3(0.0, -0.0140 * k, -0.0080 * k)), rot }, k)
+}

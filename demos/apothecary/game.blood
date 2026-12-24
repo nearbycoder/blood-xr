@@ -1,0 +1,810 @@
+/// Apothecary: a toy laboratory in a crooked tower. Mix anything with anything, and see what the room does.
+namespace apothecary
+
+pub const WANTS: u32 = 47
+
+pub struct Game {
+    look: Look
+    pub p: bxr.phys.Physics
+    room: Room
+    bench: Bench
+    pub things: Things
+    pub pot: Pot
+    fx: Fx
+    streams: Streams
+    pub puddles: Puddles
+    shards: Shards
+    pub tools: Tools
+    pub cat: Cat
+    pub wonders: Wonders
+    pub book: Book
+    slate: Slate
+    tag: Tag
+    pub menu: Menu
+    snd: Sounds
+    hands: Vec<Hand>
+    gloves: [bxr.MaterialId; 3]
+    paws: Vec<bxr.Entity>
+    push: Vec<bxr.phys.BodyId>
+
+    tracker: bxr.input.Tracker = bxr.input.Tracker.new()
+    grabber: bxr.interact.Grabber
+    pub loco: bxr.interact.Locomotion
+    mouse: Mouse = Mouse {}
+    /// What each hand holds: a thing's number, one of `HOLD_*`, or `NOBODY`.
+    pub held: [u64; 2] = [9999; 2]
+    tip_was: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    dropped: Option<bxr.Entity> = .None
+
+    pub found: Found = Found {}
+    pub wishes: Wishes = Wishes {}
+    /// What the pipette holds, and where it was last dipped.
+    drop: Mix = Mix {}
+    drop_from: u64 = 99
+    mill: f32 = 0.0
+    mill_was: math.Vec3 = math.Vec3.ZERO
+    stir_was: Option<math.Vec2> = .None
+    stir_wait: f32 = 0.0
+    pour_wait: f32 = 0.0
+    cork_wait: f32 = 0.0
+    bell_wait: f32 = 0.0
+    voices: f32 = 6.0
+    buzz: [f32; 2] = [0.0; 2]
+    /// How much longer each hand still counts as swiping.
+    shoving: [f32; 2] = [0.0; 2]
+    /// Seconds since anybody did anything.
+    pub calm: f32 = 0.0
+    first_done: bool = false
+    pub broken: u64 = 0
+    stroke: f32 = 0.0
+    pet: f32 = 0.0
+    /// How high everything sounds, how fast time goes, and how much of its weight a thing has.
+    voice: f32 = 1.0
+    slow: f32 = 1.0
+    gravity: f32 = 1.0
+    /// How large the person is, how large they will be, and where they stood before that.
+    pub size: f32 = 1.0
+    goal: f32 = 1.0
+    stood: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    fade: f32 = 0.0
+    last: Mix = Mix {}
+
+    pub mode: u32 = 99
+    since: u32 = 0
+    aspect: f32 = 0.0
+    esc: bool = false
+    resumed: bool = false
+    remembered: bool = false
+    menu_at: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    seed: u64 = 3
+    counted: u64 = 99
+}
+
+/// Where the found things are kept between visits.
+const MEMORY: str = "apothecary.found"
+const WISHED: str = "apothecary.wishes"
+
+pub fn setup(mut w: bxr.World) -> Game {
+    let look = Look.new(mut w)
+    let ray = bxr.interact.Look.new(mut w)
+    ray.idle = 0xffa0_d8ff
+    w.env = afternoon()
+    let kit = bxr.ui.Kit.new(mut w, page_theme())
+    let p = bxr.phys.Physics.new()
+    p.substeps = 5
+    let room = build_room(mut w, look)
+    let _ = p.add(bxr.phys.Body { shape: .Plane, kind: .Static, layer: FIXED, friction: 0.8 })
+    // A ceiling, for whatever falls up.
+    let _ = p.add(bxr.phys.Body { shape: .Box { half: v3(3.0, 0.2, 3.0) }, kind: .Static, pos: v3(0.0, WALL_HIGH + 0.02, 0.0), layer: FIXED, friction: 0.8 })
+    for i in 0..14u64 {
+        let a = i.to_f32() * std.f32.TAU / 14.0
+        let out = v3(std.f32.sin(a), 0.0, std.f32.cos(a))
+        let _ = p.add(bxr.phys.Body { shape: .Box { half: v3(0.62, 1.7, 0.08) }, kind: .Static, pos: MIDDLE.add(out.scale(ROOM + 0.02)).add(v3(0.0, 1.6, 0.0)), rot: math.Quat.from_rotation_y(a), layer: FIXED })
+    }
+    let bench = build_bench(mut w, mut p, look)
+    let s = shapes(mut w, look)
+    let things = Things.new(mut w, mut p, look, s)
+    let tools = Tools.new(mut w, mut p, look, bench.bell)
+    let cat = Cat.new(mut w, mut p, look)
+    let pot = Pot.new(mut w, look, s)
+
+    let ox = w.material(made(0x7a1c1c, 0x3d0b0e, 0.46, 0.0, 0.35, 8.0, 0.010, 0.28))
+    let gold = w.material(made(0xffc83c, 0xb07818, 0.16, 1.0, 0.2, 0.0, 1.0, 0.0))
+    let black = w.material(made(0x201c1a, 0x0a0808, 0.8, 0.0, 0.0, 3.0, 0.02, 0.6))
+    let cuff = w.mesh(opened(bxr.geo.torus(0.0305, 0.0062, 30, 10), 0.0, 1.0, 1.0))
+    let hands: Vec<Hand> = [Hand.new(mut w, -1.0, ox, cuff, look.brass, look), Hand.new(mut w, 1.0, ox, cuff, look.brass, look)]
+    let paws: Vec<bxr.Entity> = []
+    for _ in 0..2u64 { for q in s.frog {
+        let e = w.spawn(q.mesh, q.material, math.Vec3.ZERO)
+        w.set_color(e, q.color)
+        w.set_shown(e, false)
+        w.set_pickable(e, false)
+        paws.push(e)
+    } }
+    // A fist that knocks things over: a fingertip and a palm for each hand.
+    let push: Vec<bxr.phys.BodyId> = []
+    for i in 0..4u64 {
+        push.push(p.add(bxr.phys.Body { shape: .Sphere { radius: if i % 2 == 0 { 0.010 } else { 0.030 } }, kind: .Kinematic, pos: parked(i), friction: 0.7, layer: HAND, hits: LOOSE }))
+    }
+
+    let grabber = bxr.interact.Grabber.new(mut w, ray)
+    grabber.cues = bxr.interact.Cues.OFF
+    let loco = bxr.interact.Locomotion.new(mut w, ray)
+    loco.teleport.ground.push(bxr.interact.Ground { center: v3(MIDDLE.x, 0.0, 0.62), half: v2(1.55, 1.15) })
+    loco.teleport.walls.push(math.Aabb.new(v3(-HALF_LONG - 0.02, 0.0, -1.2), v3(HALF_LONG + 0.02, 1.4, BENCH.z + HALF_DEEP + 0.03)))
+    // Whoever stands at the bench came for what is on it, and the lesson would hang in the way.
+    loco.hint.on = false
+    loco.on_page = false
+
+    let g = Game {
+        room, bench, things, tools, cat, pot, p, hands, paws, push, grabber, loco, gloves: [ox, gold, black]
+        fx: Fx.new(mut w, look), streams: Streams.new(mut w, look), puddles: Puddles.new(mut w, look), shards: Shards.new(mut w)
+        wonders: Wonders.new(mut w, look, s), book: Book.new(mut w, kit, look), slate: Slate.new(mut w, kit, look), tag: Tag.new(mut w, kit, look)
+        menu: Menu.new(mut w, kit, ray), snd: Sounds.new(mut w), look
+    }
+    add_grips(mut g, w)
+    // Buzzes that nobody feels make room for a busy frame's worth of sounds.
+    for _ in 0..128u64 { w.haptic(0, 0.0, 0.0) }
+    w.set_name(g.bench.pot, "cauldron")
+    w.set_name(g.bench.bell, "bell")
+    w.set_name(g.cat.head, "cat")
+    w.set_name(g.tools.skull, "skull")
+    for i in 0..g.things.all.len() {
+        if g.things.all[i].what == .Solid && g.things.all[i].here { w.set_name(g.things.all[i].entity, STUFFS[g.things.all[i].index].name) }
+        if g.things.all[i].what == .Glass && g.things.vessels[g.things.all[i].index].stock != NONE { w.set_name(g.things.all[i].entity, STUFFS[g.things.vessels[g.things.all[i].index].stock].name) }
+    }
+    g
+}
+
+/// What an earlier visit left. It arrives after `setup`, before the first frame.
+priv fn remember(mut g: Game, w: bxr.World) {
+    g.remembered = true
+    if w.saved(MEMORY) is .Some(s) { g.found = found_from(s) }
+    if w.saved(WISHED) is .Some(s) {
+        let b: [u8] = s
+        if b.len() == 3 { g.wishes = Wishes { sizes: b[0] == 49, flashes: b[1] == 49, naughty: b[2] == 49 } }
+    }
+    g.book.refresh()
+    g.counted = 99
+}
+
+priv fn parked(i: u64) -> math.Vec3 { v3(i.to_f32() * 0.5 + 9.0, PARK + 3.0, 3.0) }
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if !g.remembered { remember(mut g, w) }
+    if g.mode != f.mode { change_place(mut g, mut w, f) }
+    settle_in(mut g, mut w, f)
+    g.tracker.update(f)
+    let hands = bxr.interact.actors(g.tracker, f)
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    if flat { hands[1].aim = sight(f) }
+    use_menu(mut g, mut w, f, hands)
+    for i in 0..2u64 { hands[i] = able(hands[i]) }
+    move_about(mut g, mut w, f, hands)
+
+    let dt = std.f32.min(f.dt, 0.05)
+    let paused = g.menu.up() || f.dt <= 0.0
+    let step = if paused { 0.0f32 } else { dt }
+    let t = f
+    t.dt = step
+    g.calm += step
+    g.cork_wait = std.f32.max(g.cork_wait - step, 0.0)
+    g.bell_wait = std.f32.max(g.bell_wait - step, 0.0)
+    g.pet = std.f32.max(g.pet - step, 0.0)
+
+    feel(mut g, step)
+    if flat { use_mouse(mut g, mut w, t, hands[1]) } else { use_hands(mut g, mut w, t, hands) }
+    fly(mut g, mut w, t)
+    let now = the_moment(mut g, mut w, t, hands)
+    if step > 0.0 {
+        pull_and_shove(mut g, mut w, t, hands)
+        g.p.step(step * g.slow)
+        hear(mut g, mut w, t)
+    }
+    g.things.draw(mut w, g.p, t.time, step, f.blend != bxr.abi.BLEND_ADDITIVE)
+    keep_corks(mut g)
+    swallow(mut g, mut w, t)
+    g.things.supply(mut w, mut g.p, step)
+    live(mut g, mut w, t)
+    flow(mut g, mut w, t)
+    let there = [now.touch[0], now.touch[1]]
+    use_tools(mut g, mut w, t, there, [now.touching[0], now.touching[1]])
+    brew(mut g, mut w, t)
+    after_grips(mut g, mut w, t)
+
+    g.wonders.step(mut w, mut g.fx, g.snd, mut g.pot, now)
+    g.pot.step(mut w, mut g.fx, g.snd, f.head.pos, t.time, step)
+    if step > 0.0 { g.bench.burn(mut w, g.pot.heat, t.time) }
+    let air = g.tools.step(mut w, mut g.fx, g.snd, g.wonders, g.held[0] == HOLD_BELLOWS || g.held[1] == HOLD_BELLOWS, weigh(mut g), g.voice, now)
+    if air > 0.0 {
+        g.pot.heat = std.f32.min(g.pot.heat + air * 0.24, 1.0)
+        if g.pour_wait <= 0.0 && air > 0.02 { g.pour_wait = 0.45; w.sound(g.snd.breath, BELLOWS, 0.6, (0.9 + 0.3 * g.pot.heat) * g.voice) }
+    }
+    g.pot.heat = std.f32.max(g.pot.heat - step * 0.022, 0.12)
+    g.fx.step(mut w, f.head.pos, step)
+    g.shards.step(mut w, g.gravity, step * g.slow)
+    watch(mut g, mut w, now)
+    read(mut g, mut w, t, hands, step)
+    g.room.step(mut w, t.time, g.wonders.day())
+    g.room.rise(mut w, g.wonders.lift)
+    w.env = g.wonders.mood(afternoon(), if g.wishes.flashes { std.f32.min(g.fx.flash, 1.0) } else { g.fx.flash * 0.15 })
+}
+
+/// How time, weight and voices are just now.
+priv fn feel(mut g: Game, dt: f32) {
+    let o = g.wonders.k
+    g.voice = 1.0 + 1.1 * o[SQUEAK] - 0.42 * o[SLOW] - 0.3 * o[AMBER]
+    g.slow = if g.wonders.on(AMBER) { 0.0 } else if g.wonders.on(SLOW) { 1.0 - 0.80 * std.f32.min(g.wonders.power[SLOW] + 0.3, 1.0) } else { 1.0 }
+    let want = if g.wonders.on(WEIGHTLESS) { if g.wonders.power[WEIGHTLESS] < 0.5 { 0.22 } else { -0.004 } } else if g.wonders.on(CEILING) { -0.16 } else { 1.0 }
+    // It comes back gently, so that most of the glass survives it.
+    g.gravity = if want < g.gravity { bxr.anim.damp(g.gravity, want, 4.0, dt) } else { std.f32.min(g.gravity + dt * (if g.gravity < 0.12 { 0.20 } else { 0.5 }), want) }
+    g.p.gravity = v3(0.0, -9.81 * g.gravity, 0.0)
+    if (g.gravity - want).abs() > 0.001 || g.gravity < 0.99 { for i in 0..g.things.all.len() { if g.things.all[i].here { g.p.wake(g.things.all[i].body) } } }
+}
+
+priv fn the_moment(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) -> Now {
+    let n = Now {
+        time: f.time, dt: f.dt, head: f.head.pos, plenty: f.choices.plenty()
+        touch: [math.Vec3.splat(-40.0); 4], touching: [false; 4]
+    }
+    let vr = f.mode == bxr.abi.MODE_VR
+    for i in 0..2u64 {
+        let a = hands[i]
+        let there = a.active && f.mode != bxr.abi.MODE_FLAT
+        n.touching[i] = there
+        n.touching[i + 2] = there
+        n.touch[i] = a.tip
+        n.touch[i + 2] = a.pinch
+        // The gloves, on whatever these hands are by now.
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let bare = f.has_joints(i) && a.kind == bxr.abi.HAND_TRACKED_HAND
+        g.hands[i].shown = there && vr && !g.wonders.on(FROG_HANDS)
+        if there {
+            g.hands[i].bones = if bare { tracked(f, i) } else { from_controller(a, side, g.held[i] < NOBODY, f.rig.size) }
+        }
+        let skin = if g.wonders.on(MIDAS) { g.gloves[1] } else if g.wonders.soot > 0.35 { g.gloves[2] } else { g.gloves[0] }
+        w.set_material(g.hands[i].skin, skin)
+        g.hands[i].draw(mut w, g.wonders.on(XRAY))
+        // Two frogs, where the hands were.
+        let frogs = there && g.wonders.on(FROG_HANDS)
+        for k in 0..3u64 {
+            let e = g.paws[i * 3 + k]
+            w.set_shown(e, frogs)
+            if !frogs { continue }
+            let palm = if bare { bxr.input.Pose { pos: f.joint_pos(i, 10).lerp(f.joint_pos(i, 11), 0.6), rot: f.joint(i, 10).rot } } else { palm_of(a) }
+            let gulp = 1.0 + 0.10 * a.grab.value + 0.02 * std.f32.sin(f.time * 7.0)
+            w.set_pos(e, palm.point(v3(0.0, 0.004, -0.015)))
+            w.set_rot(e, palm.rot)
+            w.set_scale(e, v3(2.25 * gulp, 2.25 / gulp, 2.35).scale(f.rig.size))
+        }
+        if frogs && a.grab.down { w.sound(g.snd.croak, a.pinch, 0.9, (0.9 + 0.3 * i.to_f32()) * g.voice) }
+    }
+    n
+}
+
+/// The skeleton of a hand that has no joints, from its controller.
+priv fn from_controller(a: bxr.interact.Actor, side: f32, holding: bool, size: f32) -> Bones {
+    let squeeze = if holding { 0.42 } else { a.grab.value * 0.75 }
+    let palm = palm_of(a)
+    let b = made_up(palm, side, Hold {
+        index: 0.10 + std.f32.max(a.select.value * 0.7, squeeze * 0.8), rest: 0.14 + squeeze, thumb: 0.15 + squeeze * 0.7
+        spread: 0.05 * (1.0 - squeeze)
+    })
+    // As large as whoever they belong to.
+    if size != 1.0 { for j in 0..b.at.len() { b.at[j].pos = palm.pos.lerp(b.at[j].pos, size) } }
+    b
+}
+
+/// Hands knock things over, magnetic ones pull, and the restless bench does as it likes.
+priv fn pull_and_shove(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    for i in 0..2u64 {
+        let a = hands[i]
+        // Only a swipe, or it would knock over the very thing it reaches for.
+        if g.shoving[i] > 0.0 { g.shoving[i] -= f.dt }
+        if a.linear_vel.length() > 0.85 { g.shoving[i] = 0.12 }
+        let shoves = g.shoving[i] > 0.0 && a.active && f.mode != bxr.abi.MODE_FLAT && g.held[i] == NOBODY && std.f32.max(a.grab.value, a.select.value) < 0.35 && w.rig.size > 0.5 && g.grabber.hovered(i.to_u32()) is .None
+        for k in 0..2u64 {
+            let id = g.push[i * 2 + k]
+            let to = if k == 0 { a.tip } else { a.pinch.add(a.aim.rot.mul_vec3(v3(0.0, 0.030, 0.050))) }
+            let (was, _) = g.p.pose(id)
+            if !shoves { if was.y > PARK + 10.0 { g.p.teleport(id, parked(i * 2 + k), math.Quat.IDENTITY) }; continue }
+            if was.distance(to) > 0.4 { g.p.teleport(id, to, math.Quat.IDENTITY) } else { g.p.move_to(id, to, math.Quat.IDENTITY) }
+        }
+    }
+    let o = g.wonders.k
+    let pull = o[MAGNET]
+    let hop = g.wonders.on(HOPPING) || (g.wonders.on(GREAT_WORK) && g.wonders.age[GREAT_WORK] < 3.0)
+    let float = g.wonders.on(WEIGHTLESS)
+    if pull < 0.05 && !hop && !float { return }
+    for i in 0..g.things.all.len() {
+        if !g.things.all[i].here || g.things.all[i].hand != 9 || g.things.all[i].plugs != NONE { continue }
+        let id = g.things.all[i].body
+        let at = g.things.all[i].pose.pos
+        let m = g.p.mass(id)
+        if pull > 0.05 {
+            for h in 0..2u64 {
+                if f.mode == bxr.abi.MODE_FLAT && h == 0 { continue }
+                if !hands[h].active || g.held[h] != NOBODY { continue }
+                let to = if f.mode == bxr.abi.MODE_FLAT { v3(0.0, 1.32, -0.42) } else { hands[h].pinch }
+                let d = to.sub(at)
+                let r = d.length()
+                if r > 1.1 || r < 0.02 { continue }
+                g.p.push(id, d.scale(1.0 / r).scale(m * pull * 13.0 * std.f32.clamp(0.35 / (r + 0.1), 0.3, 2.0)).sub(g.p.velocity(id).scale(m * 2.6)), at)
+                g.things.all[i].fresh = g.things.all[i].fresh && at.distance(g.things.all[i].home.pos) < 0.05
+            }
+        }
+        if float && g.wonders.age[WEIGHTLESS] < 1.2 && g.fx.rng.unit() < f.dt * 2.5 {
+            g.p.set_velocity(id, v3(g.fx.rng.range(-0.09, 0.09), 0.10 + 0.22 * g.fx.rng.unit(), g.fx.rng.range(-0.03, 0.14)), g.fx.rng.unit_vec3().scale(0.9))
+        }
+        if hop && g.p.velocity(id).length() < 0.2 && g.fx.rng.unit() < f.dt * 1.6 {
+            let k = if g.wonders.on(HOPPING) { std.f32.min(g.wonders.power[HOPPING], 1.0) } else { 0.5 }
+            // Half a wonder hops on the spot, and breaks nothing that nobody touched.
+            let home = g.things.all[i].home.pos.sub(at)
+            let away = if k < 0.72 { capped(v3(home.x, 0.0, home.z).scale(1.5), 0.3) } else { v3(g.fx.rng.range(-0.22, 0.22), 0.0, g.fx.rng.range(-0.05, 0.24)) }
+            g.p.set_velocity(id, away.add(v3(0.0, (1.0 + 0.7 * g.fx.rng.unit()) * k, 0.0)), g.fx.rng.unit_vec3().scale(if k < 0.72 { 0.4 } else { 1.6 }))
+            if g.fx.rng.unit() < 0.4 { w.sound(g.snd.pop, at, 0.4, (0.8 + g.fx.rng.unit()) * g.voice) }
+        }
+    }
+    if pull > 0.3 && f.mode != bxr.abi.MODE_FLAT && g.fx.rng.unit() < f.dt * 6.0 && hands[0].active && hands[1].active {
+        let a = hands[0].pinch
+        let b = hands[1].pinch
+        if a.distance(b) < 0.7 { g.fx.bolt(a, b); w.sound(g.snd.crackle, a, 0.25, 1.2) }
+    }
+}
+
+/// What the scales hold, as a share of the most they show.
+priv fn weigh(mut g: Game) -> f32 {
+    let on = NOBODY
+    for i in 0..g.things.all.len() {
+        if !g.things.all[i].here || g.things.all[i].hand != 9 { continue }
+        let q = g.things.all[i].pose.pos
+        if v2(q.x - PAN.x, q.z - PAN.z).length() < PAN_WIDE && q.y > PAN.y - 0.01 && q.y < PAN.y + 0.16 { on = i }
+    }
+    g.tools.weighing = on
+    if on == NOBODY { 0.0 } else if g.things.all[on].what == .Solid && g.things.all[on].index == FEATHER { -0.5 } else { 0.8 }
+}
+
+// ── Mixtures at work ───────────────────────────────────────────────────────────────────────────
+
+/// Lets everything that was mixed make up its mind.
+priv fn brew(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = f.dt
+    if dt <= 0.0 { return }
+    let slow = std.f32.max(g.slow, 0.15) * dt
+    if g.pot.heat > 0.60 { g.pot.mix.doses[HOT] += dt * 0.030 * (g.pot.heat - 0.5); if g.pot.mix.strength() > 0.6 && g.pot.mix.doses[HOT] > 0.4 && g.pot.mix.doses[HOT] < 0.41 { g.pot.mix.spent = false } }
+    if g.pot.mix.spent {
+        // What is left over goes flat.
+        let k = std.f32.exp(-dt * 0.022)
+        for i in 0..QUALITIES { g.pot.mix.doses[i] *= k }
+        g.pot.mix.dye *= std.f32.exp(-dt * 0.02)
+        g.pot.mix.color = g.pot.mix.color.lerp(WATER, 1.0 - std.f32.exp(-dt * 0.020))
+    }
+    if g.pot.mix.brew(g.pot.heat, std.f32.min(g.pot.swirl.abs() * 0.7, 1.2), slow) {
+        let d = g.pot.mix.does()
+        let at = g.pot.surface()
+        g.last = g.pot.mix
+        g.pot.mix.spend(d)
+        g.pot.hop_speed = 0.55
+        happen(mut g, mut w, d, at, 1.0)
+    }
+    for v in 0..VESSELS {
+        if !g.things.all[v].here || g.things.vessels[v].mix.volume < 0.003 { continue }
+        let at = g.things.all[v].pose.pos
+        let hot = v2(at.x - BURNER.x, at.z - BURNER.z).length() < 0.045 && at.y < TOP + TRIVET + 0.12
+        if hot {
+            if g.things.vessels[v].mix.doses[HOT] < 1.4 { g.things.vessels[v].mix.doses[HOT] += dt * 0.11 }
+            if g.things.vessels[v].mix.doses[HOT] > 0.8 && g.things.vessels[v].mix.doses[HOT] < 0.8 + dt * 0.2 && g.things.vessels[v].stock == NONE { g.things.vessels[v].mix.spent = false }
+            if g.fx.rng.unit() < dt * 5.0 { g.fx.puff(mouth_of(g, v), v3(0.6, 0.55, 0.5), 1, 0.030, 0.12, 0.9, 0.4, 0.22) }
+        }
+        let corked = g.things.vessels[v].cork
+        if corked && hot { g.things.vessels[v].shaken = std.f32.max(g.things.vessels[v].shaken, 0.6) }
+        if g.things.vessels[v].mix.brew(if hot { 1.0 } else { 0.1 }, g.things.vessels[v].shaken * (if corked { 1.4 } else { 0.9 }), if corked && g.things.vessels[v].shaken < 0.2 { slow * 0.10 } else { slow }) {
+            let d = g.things.vessels[v].mix.does()
+            let top = mouth_of(g, v)
+            g.last = g.things.vessels[v].mix
+            g.things.vessels[v].mix.spend(d)
+            if corked { for i in 0..g.things.all.len() { if g.things.all[i].plugs == v { uncork(mut g, mut w, i, true) } } }
+            g.fx.splash(top, g.things.vessels[v].mix.color, 8, 1.2)
+            happen(mut g, mut w, d, top, if corked { 1.35 } else { 0.9 })
+        }
+    }
+    if g.puddles.step(mut w, dt) is .Some(i) {
+        let d = g.puddles.all[i].mix.does()
+        g.last = g.puddles.all[i].mix
+        g.puddles.all[i].mix.spend(d)
+        happen(mut g, mut w, d, g.puddles.all[i].at.add(v3(0.0, 0.02, 0.0)), 0.85)
+    }
+    // Lift goes up while the tower flies, and comes down again.
+    let t = g.wonders.age[GREAT_WORK]
+    let whole = ALL[GREAT_WORK].long
+    let want = if g.wonders.on(GREAT_WORK) { std.f32.smoothstep(1.5, 12.0, t) * (1.0 - std.f32.smoothstep(whole - 11.0, whole - 1.0, t)) } else { 0.0 }
+    g.wonders.lift = bxr.anim.damp(g.wonders.lift, want * 46.0, 3.0, dt)
+}
+
+/// A mixture has made up its mind.
+pub fn happen(mut g: Game, mut w: bxr.World, d: Does, at: math.Vec3, k: f32) {
+    let c = g.last.color
+    g.calm = 0.0
+    match d {
+        .Nothing => { g.fx.puff(at, v3(0.5, 0.5, 0.48), 3, 0.06); w.sound(g.snd.plop, at, 0.5, 0.6 * g.voice) }
+        .Bits { a, b, strength } => {
+            g.fx.puff(at, c.scale(1.2).add(math.Vec3.splat(0.1)), 7, 0.10, 0.6)
+            g.fx.glint(at, c.scale(1.5).add(math.Vec3.splat(0.2)), 10, 0.06)
+            w.sound(g.snd.fizz, at, 0.7, 1.1 * g.voice)
+            w.sound(g.snd.pop, at, 0.7, 0.7 * g.voice)
+            g.wonders.hint_of(a, 0.40 * k, at)
+            if b != a { g.wonders.hint_of(b, 0.34 * k, at) }
+            let one = QUALITY_NAMES[a]
+            let two = QUALITY_NAMES[b]
+            // Say what it nearly was.
+            let near = nearly(g.last, a, b)
+            g.slate.say(mut w, if a == b { "A little $one" } else { "A little $one, a little $two" }, near, 9.0)
+            let _ = strength
+        }
+        .Wonder { which, strength } => { wonder(mut g, mut w, which, strength * k, at) }
+    }
+}
+
+/// What would have made more of a mixture that did only a little of each.
+priv fn nearly(m: Mix, a: u64, b: u64) -> str {
+    let best = FINDINGS
+    let most: f32 = 0.0
+    for i in 0..GREAT_WORK {
+        let has_a = ALL[i].a == a || ALL[i].b == a
+        let has_b = ALL[i].a == b || ALL[i].b == b
+        if !has_a && !has_b { continue }
+        let score = (if has_a { 1.0f32 } else { 0.0 }) + (if has_b { 0.8 } else { 0.0 }) + m.doses[ALL[i].a] + m.doses[ALL[i].b] * 0.9
+        if score > most { most = score; best = i }
+    }
+    if best == FINDINGS { return "It wants something else." }
+    let x = ALL[best].a
+    let y = ALL[best].b
+    if x == y { let n = QUALITY_NAMES[x]; return "More of what is $n, and it might mean it." }
+    let n = QUALITY_NAMES[if m.doses[x] < m.doses[y] { x } else { y }]
+    "It could do with something more $n."
+}
+
+/// Starts a wonder: what it does at once. What goes on afterwards is in `Wonders`.
+pub fn wonder(mut g: Game, mut w: bxr.World, which: u64, k: f32, at: math.Vec3) {
+    let c = g.last.color
+    let v = g.voice
+    g.wonders.begin(which, k, at)
+    g.fx.glint(at, c.scale(1.4).add(v3(0.3, 0.25, 0.15)), 24, 0.10, 0.012, 0.5, 1.6)
+    g.fx.puff(at, c.scale(1.3).add(math.Vec3.splat(0.08)), 8, 0.12, 0.7)
+    g.fx.splash(at, c, 14, 1.6)
+    g.fx.light(mut w, at, c.add(v3(0.3, 0.25, 0.15)), 0.55)
+    w.sound(g.snd.wonder, at, 0.8, v)
+    for h in 0..2u32 { w.haptic(h, 0.5, 60.0) }
+    let loud: f32 = 0.35
+    match which {
+        MISTAKE => { explode(mut g, mut w, at, k); loud = 1.0 }
+        CHIMNEY => { w.sound(g.snd.breath, at, 1.0, 0.5 * v); w.sound(g.snd.boom, at, 0.5, 1.6 * v); loud = 0.8 }
+        WINTER => { w.sound(g.snd.ding, at, 0.6, 2.0 * v); w.sound(g.snd.crackle, at, 0.5, 1.6 * v) }
+        VINES => { w.sound(g.snd.grow, at, 1.0, 0.9 * v) }
+        LAMPS => { w.sound(g.snd.grow, at, 0.9, 1.2 * v) }
+        MONEY => { w.sound(g.snd.grow, at, 0.8, 1.1 * v); w.sound(g.snd.ding, at, 0.5, 1.5 * v) }
+        WEIGHTLESS => { w.sound(g.snd.hum, at, 0.8, 0.7 * v) }
+        CEILING => { w.sound(g.snd.hum, at, 0.8, 0.5 * v) }
+        THUNDER => { w.sound(g.snd.thunder, at, 1.0, 0.8 * v); loud = 0.7 }
+        VOLCANO => { w.sound(g.snd.boom, at, 0.6, 1.3 * v); w.sound(g.snd.fizz, at, 1.0, 0.7 * v); loud = 0.7 }
+        DARK => { w.sound(g.snd.hum, at, 0.9, 0.4 * v) }
+        GHOST => { w.sound(g.snd.aah, v3(1.6, 1.4, -1.4), 0.6, 0.6 * v) }
+        FROG_HANDS => { w.sound(g.snd.croak, at, 1.0, 0.9 * v) }
+        MIDAS => { for i in 0..4u64 { w.sound(g.snd.ding, at, 0.4, [1.0f32, 1.25, 1.5, 2.0][i] * v) } }
+        SQUEAK => { w.sound(g.snd.pop, at, 1.0, 2.6); w.sound(g.snd.meow, CAT, 0.8, 2.2) }
+        BUTTERFLIES => { w.sound(g.snd.ding, at, 0.5, 1.5 * v) }
+        GREAT_WORK => { w.sound(g.snd.boom, POT, 1.0, 0.6); w.sound(g.snd.bell, at, 1.0, 0.75); g.pot.mix = fresh_pot(); loud = 0.5 }
+        AMBER => { w.sound(g.snd.bell, at, 0.8, 0.4) }
+        _ => {}
+    }
+    g.cat.startle(mut w, g.snd, loud, v)
+    let new = g.found.add(which)
+    g.slate.say(mut w, ALL[which].name, ALL[which].says, if new { 13.0 } else { 9.0 })
+    g.slate.bump = 1.0
+    if new {
+        w.sound(g.snd.ding, BOOK, 0.6, 1.5)
+        g.book.glow = 1.0
+        g.book.find(mut w, g.snd, which)
+        w.save(MEMORY, g.found.text())
+        g.fx.glint(BOOK.add(v3(0.0, 0.05, 0.0)), v3(1.2, 0.8, 0.3), 18, 0.14, 0.010, 0.3, 1.8)
+    }
+}
+
+priv fn explode(mut g: Game, mut w: bxr.World, at: math.Vec3, k: f32) {
+    w.sound(g.snd.boom, at, 1.0, 0.85)
+    w.sound(g.snd.thunder, at, 0.6, 1.3)
+    g.fx.light(mut w, at, v3(1.5, 0.8, 0.3), 1.4)
+    g.fx.spark(at, v3(1.6, 0.7, 0.15), 90, 3.2 * k, 1.2, 3.0, 0.008)
+    // Smoke first and the fire on top of it, white in the middle and red as it goes out.
+    g.fx.puff(at.add(v3(0.0, 0.1, 0.0)), v3(0.026, 0.020, 0.017), 20, 0.17, 1.3, 3.2, 0.35, 0.72)
+    g.fx.fire(at.add(v3(0.0, 0.12, 0.0)), if g.wishes.flashes { 24 } else { 7 }, 0.24 * k, 1.5 * k, 0.85)
+    g.p.explode(at, 1.5, 0.30 * k)
+    g.wonders.soot = 1.0
+    for h in 0..2u32 { w.haptic(h, 1.0, 220.0) }
+    // Whatever stood very close doesn't stand it.
+    for v in 0..VESSELS {
+        if v == MORTAR_AT || !g.things.all[v].here || g.things.all[v].hand != 9 { continue }
+        if g.things.all[v].pose.pos.distance(at) < 0.30 && g.fx.rng.unit() < 0.6 { let q = g.things.all[v].pose.pos; smash(mut g, mut w, v, q) }
+    }
+}
+
+// ── The person ─────────────────────────────────────────────────────────────────────────────────
+
+/// The page, a headset or passthrough began, or one ended.
+priv fn change_place(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.mode != 99 {
+        let nobody = [bxr.interact.Actor.new(0), bxr.interact.Actor.new(1)]
+        let _ = g.grabber.update(mut w, nobody, f.head.pos, f.dt)
+        for i in 0..g.things.all.len() { if g.things.all[i].hand != 9 { let_go(mut g, i, math.Vec3.ZERO, math.Vec3.ZERO) } }
+        g.mouse = Mouse {}
+        g.held = [NOBODY; 2]
+    }
+    g.mode = f.mode
+    g.since = 0
+    if !g.resumed {
+        w.rig = bxr.input.Rig {}
+        g.size = 1.0
+    }
+    let here = f.mode != bxr.abi.MODE_AR
+    g.room.show(mut w, here)
+    g.slate.show(mut w, true)
+    g.menu.open(mut w, .None)
+}
+
+/// The first few frames in a headset, once the head is where it really is.
+priv fn settle_in(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.since < 1000 { g.since += 1 }
+    if g.resumed { if g.since > 5 { g.resumed = false }; return }
+    if f.mode == bxr.abi.MODE_FLAT {
+        // A tall screen sees less to each side, so it stands further back.
+        let aspect = f.views[0].proj.y_axis.y / std.f32.max(f.views[0].proj.x_axis.x, 0.01)
+        if (aspect - g.aspect).abs() > 0.01 || g.since == 1 {
+            g.aspect = aspect
+            let back = std.f32.clamp(1.40 - aspect, 0.0, 0.95)
+            if g.size == 1.0 { w.rig = bxr.input.Rig { pos: v3(0.0, back * 0.42, back * 0.92) } }
+        }
+        return
+    }
+    if g.since == 4 { stand_at_bench(mut g, mut w, f) }
+}
+
+/// Puts the person in front of the bench, the right height for it: somebody who sits or is small is lifted.
+priv fn stand_at_bench(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let rig = w.rig
+    let tall = f.rig.to_room(f.head).pos.y
+    let lift = std.f32.clamp(1.52 - tall, -0.12, 0.75)
+    // In a real room the floor is where it is, unless the bench would be over somebody's head.
+    if f.mode == bxr.abi.MODE_AR && tall > 1.30 { lift = 0.0 }
+    rig.stand(f.head, v3(0.0, lift, if f.mode == bxr.abi.MODE_AR { 0.16 } else { 0.06 }), 0.0)
+    rig.pos = v3(rig.pos.x, lift, rig.pos.z)
+    w.rig = rig
+    g.grabber.jumped()
+}
+
+/// Walks and turns, and changes the size of whoever is here, in the dark.
+priv fn move_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    let small = g.wonders.on(MOUSE) && g.wonders.power[MOUSE] > 0.5
+    let large = g.wonders.on(GIANT)
+    g.goal = if !g.wishes.sizes { 1.0 } else if small { 0.105 } else if large { 1.62 } else { 1.0 }
+    if g.goal != g.size || g.fade > 0.0 {
+        g.loco.shade.step(mut w, f.head, 0.0, g.goal != g.size, f.dt)
+        g.fade = g.loco.shade.dark()
+        if g.goal != g.size && g.fade >= 0.999 { resize(mut g, mut w, f, g.goal) }
+        return
+    }
+    if g.size < 0.5 {
+        // About as fast for a mouse as walking is for a person.
+        let push = v2(hands[0].stick.x + hands[1].stick.x * 0.0 + f.desktop.move_x, hands[0].stick.y - f.desktop.move_z)
+        if f.mode == bxr.abi.MODE_FLAT { push = math.Vec2.ZERO }
+        if push.length() > 0.2 {
+            let go = math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul_vec3(v3(push.x, 0.0, -push.y)).scale(0.16 * f.dt)
+            let to = f.head.pos.add(go)
+            let ok = to.x.abs() < 1.02 && to.z > -0.94 && to.z < -0.28 && v2(to.x - POT.x, to.z - POT.z).length() > 0.215
+            if ok { let rig = w.rig; rig.pos = rig.pos.add(go); w.rig = rig }
+        }
+        return
+    }
+    for i in 0..2u64 {
+        let q = hands[i].pinch
+        let near = q.z < 0.05 && q.x.abs() < 1.4
+        g.loco.mute[i] = g.held[i] != NOBODY || g.menu.up() || (hands[i].kind == bxr.abi.HAND_TRACKED_HAND && near)
+    }
+    if g.loco.step(mut w, g.tracker, f).jumped { g.grabber.jumped() }
+}
+
+priv fn resize(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, size: f32) {
+    let rig = w.rig
+    if g.size == 1.0 { g.stood = f.head.pos }
+    let head = rig.to_room(f.head)
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let facing = bxr.input.heading(f.head)
+    rig.size = size
+    let there = rig.to_world(head)
+    let to = if size < 0.5 { v3(0.315, TOP, -0.302) } else { v3(g.stood.x, 0.0, std.f32.max(g.stood.z, 0.05)) }
+    if size < 0.5 { rig.stand(there, to, 1.30) } else if size > 1.2 { rig.stand(there, v3(g.stood.x * 0.5, 0.0, 0.42), facing) } else { rig.stand(there, to, facing) }
+    if size == 1.0 && flat {
+        let back = std.f32.clamp(1.40 - g.aspect, 0.0, 0.95)
+        rig = bxr.input.Rig { pos: v3(0.0, back * 0.42, back * 0.92) }
+    }
+    if size == 1.0 && !flat { let lift = std.f32.clamp(1.52 - head.pos.y, -0.12, 0.75); rig.pos.y = if f.mode == bxr.abi.MODE_AR && head.pos.y > 1.30 { 0.0 } else { lift } }
+    if size < 0.5 && !flat { rig.pos.y = TOP }
+    w.rig = rig
+    g.size = size
+    g.grabber.jumped()
+    w.sound_near(g.snd.wonder, 0.6, if size < 0.5 { 1.9 } else if size > 1.2 { 0.55 } else { 1.2 })
+}
+
+// ── What there is to read, and who watches ─────────────────────────────────────────────────────
+
+priv fn use_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    let flat = f.mode == bxr.abi.MODE_FLAT
+    let esc = (f.desktop.keys & (bxr.abi.KEY_ESCAPE | bxr.abi.KEY_P)) != 0
+    let left = g.tracker.hands[0].menu.down && f.hands[0].kind == bxr.abi.HAND_TRACKED_HAND
+    let asked = (esc && !g.esc) || left || g.tracker.hands[1].menu.down
+    g.esc = esc
+    if g.mode != f.mode { return }
+    if asked && g.since > 4 { toggle_menu(mut g, mut w, f) }
+    if flat {
+        // Bottom right of the page, a little in from the corner.
+        let p = f.views[0].proj
+        let d: f32 = 0.95
+        let corner = v3((1.0 / std.f32.max(p.x_axis.x, 0.01)) * d - 0.066, -(1.0 / std.f32.max(p.y_axis.y, 0.01)) * d + 0.062, -d)
+        let s = f.rig.size
+        g.menu.set_corner(mut w, !g.menu.up() && s == 1.0, bxr.input.Pose { pos: f.head.point(corner), rot: f.head.rot })
+        if g.menu.up() {
+            let e = g.menu.extent()
+            let far = std.f32.max(e.y * 0.62 * p.y_axis.y, e.x * 0.58 * p.x_axis.x)
+            g.menu.place(bxr.input.Pose { pos: f.head.point(v3(0.0, 0.0, -std.f32.max(far, 0.45) * s)), rot: f.head.rot })
+        }
+    } else { g.menu.set_corner(mut w, false, still(math.Vec3.ZERO)) }
+    let act = g.menu.step(mut w, hands, f.head.pos, f.blend, !flat, f.dt)
+    match act {
+        .Nothing => {}
+        .Corner => { toggle_menu(mut g, mut w, f) }
+        .Resume => { g.menu.open(mut w, .None) }
+        .Tidy => { g.menu.open(mut w, .None); g.bell_wait = 0.0; ring(mut g, mut w, 1.0) }
+        .Help => { g.menu.open(mut w, .Help) }
+        .Settings => { g.menu.open(mut w, .Settings) }
+        .Back => { g.menu.open(mut w, if g.menu.screen == .Confirm { .Settings } else { .Main }) }
+        .AskEmpty => { g.menu.open(mut w, .Confirm) }
+        .Empty => { g.found = Found {}; w.save(MEMORY, "0"); g.book.refresh(); g.counted = 99; g.menu.open(mut w, .Main) }
+        .Bring => { g.menu.open(mut w, .None); if !flat && g.size == 1.0 { stand_at_bench(mut g, mut w, f) } }
+        .Sizes => { g.wishes.sizes = !g.wishes.sizes }
+        .Flashes => { g.wishes.flashes = !g.wishes.flashes }
+        .Naughty => { g.wishes.naughty = !g.wishes.naughty }
+    }
+    if act == .Sizes || act == .Flashes || act == .Naughty {
+        let a = if g.wishes.sizes { "1" } else { "0" }
+        let b = if g.wishes.flashes { "1" } else { "0" }
+        let c = if g.wishes.naughty { "1" } else { "0" }
+        w.save(WISHED, "$a$b$c")
+    }
+    if act != .Nothing { g.menu.show_state(mut w, g.wishes, g.found) }
+}
+
+priv fn toggle_menu(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if g.menu.up() { g.menu.open(mut w, .None); return }
+    if f.mode != bxr.abi.MODE_FLAT {
+        let yaw = math.Quat.from_rotation_y(bxr.input.heading(f.head))
+        let s = f.rig.size
+        let at = f.head.pos.add(yaw.mul_vec3(v3(0.0, -0.03 * s, -0.54 * s)))
+        g.menu.place(bxr.input.Pose { pos: at, rot: bxr.ui.facing(at, f.head.pos) })
+    }
+    g.menu.show_state(mut w, g.wishes, g.found)
+    g.menu.open(mut w, .Main)
+}
+
+/// The cat's afternoon.
+priv fn watch(mut g: Game, mut w: bxr.World, n: Now) {
+    let busy: Option<math.Vec3> = g.wonders.quarry(n.time)
+    if busy is .None {
+        for i in 0..g.things.all.len() {
+            if !g.things.all[i].here { continue }
+            if g.things.all[i].hand != 9 || g.things.all[i].fly >= 0.0 { busy = .Some(g.things.all[i].pose.pos) } else if busy is .None && g.p.velocity(g.things.all[i].body).length() > 0.5 { busy = .Some(g.things.all[i].pose.pos) }
+        }
+    }
+    if g.calm < 20.0 && g.cat.naughty < 0.0 { g.cat.idle = std.f32.min(g.cat.idle, 20.0) }
+    let glass: Option<math.Vec3> = .None
+    let at = g.things.all[3].pose.pos
+    if g.wishes.naughty && g.things.all[3].here && g.things.all[3].hand == 9 && at.distance(glass_home(3).add(v3(0.0, 0.06, 0.0))) < 0.07 { glass = .Some(at) }
+    let stroke = std.f32.max(g.stroke, if g.pet > 0.0 { 0.5 } else { 0.0 })
+    if g.cat.step(mut w, g.snd, busy, glass, stroke, g.voice, n) {
+        // Off it goes.
+        g.p.set_velocity(g.things.all[3].body, v3(0.05, 0.35, 0.95), v3(3.0, 0.0, 0.5))
+        g.things.all[3].thrown = 0.0
+        w.sound(bxr.abi.SND_CLICK, at, 0.5, 1.8)
+    }
+}
+
+/// Things that golden hands have touched, and what the grabber still has to be told.
+priv fn after_grips(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let _ = f
+    for i in 0..g.things.all.len() {
+        let on = g.things.all[i].gilded && g.wonders.on(MIDAS)
+        if on == g.things.all[i].gold_shown { continue }
+        g.things.gild(mut w, i, on, g.gloves[1])
+    }
+    if g.dropped is .Some(e) {
+        // A cork that has gone into a bottle is no longer in the hand.
+        g.grabber.remove(e)
+        let k = g.things.of_entity(.Some(e))
+        if k != NOBODY { g.grabber.add(w, g.things.all[k].grabbable()) }
+        if g.mouse.thing == k { g.mouse.thing = NOBODY; g.mouse.carrying = false }
+        g.dropped = .None
+    }
+}
+
+/// The tag, the slate and the book.
+priv fn read(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2], dt: f32) {
+    let k = NOBODY
+    if f.mode == bxr.abi.MODE_FLAT { k = if g.mouse.carrying { g.mouse.thing } else { g.mouse.hover } } else if w.rig.size > 0.5 {
+        for i in 0..2u64 {
+            let held = g.held[1 - i]
+            if held < NOBODY { k = held } else if k == NOBODY && hands[1 - i].active { let h = held_as(g, g.grabber.hovered((1 - i).to_u32())); if h < NOBODY { k = h } }
+        }
+    }
+    if k == NOBODY && g.tools.weighing != NOBODY { k = g.tools.weighing }
+    if g.menu.up() { k = NOBODY }
+    if k != NOBODY {
+        // A glass says what is in it, which changes.
+        let glass = g.things.all[k].what == .Glass
+        let code = if glass { k + 1000 * (1 + sort_of(g.things.vessels[k])) } else if k == g.tools.weighing { k + 500_000 } else { k }
+        if g.tag.what != code { let (a, b) = words(g, k); g.tag.write(mut w, code, a, b) }
+        let q = g.things.all[k].pose.pos
+        let up = std.f32.max(g.things.all[k].half.y, 0.02) + 0.050
+        let to = f.head.pos.sub(q).normalize_or_zero()
+        // On a page it lies flat on the screen, wherever the thing is.
+        let there = q.add(v3(to.x * 0.04, up, to.z * 0.04))
+        let rot = if f.mode == bxr.abi.MODE_FLAT { f.head.rot } else { bxr.ui.facing(there, f.head.pos) }
+        g.tag.step(mut w, true, there, f.head.pos, rot, f.dt)
+    } else { g.tag.step(mut w, false, math.Vec3.ZERO, f.head.pos, f.head.rot, f.dt) }
+
+    let n = g.found.count()
+    if n != g.counted { g.counted = n; g.slate.tally(mut w, g.found) }
+    if g.slate.fresh <= -24.0 { g.seed += 7 }
+    g.slate.step(mut w, g.found, g.seed, dt)
+    let p = f.views[0].proj
+    if f.mode != bxr.abi.MODE_FLAT || g.menu.up() || g.size != 1.0 { g.book.lifted = false }
+    let far = std.f32.max(0.185 * p.y_axis.y, 0.250 * p.x_axis.x)
+    let tilt = f.head.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI))
+    g.book.step(mut w, g.found, bxr.input.Pose { pos: f.head.point(v3(0.0, 0.0, -std.f32.clamp(far, 0.25, 0.9))), rot: tilt }, dt)
+}
+
+/// A number that changes when the words about a glass should.
+priv fn sort_of(v: Vessel) -> u64 {
+    if v.mix.volume < 0.002 { return 0 }
+    let a = v.mix.strongest() ?? return 1
+    let b = v.mix.strongest(a) ?? a
+    2 + a * 20 + b
+}
+
+/// What the tag says about a thing.
+priv fn words(g: Game, k: u64) -> (str, str) {
+    match g.things.all[k].what {
+        .Solid => {
+            let kind = g.things.all[k].index
+            let q = QUALITY_NAMES[STUFFS[kind].main]
+            if k == g.tools.weighing { return (STUFFS[kind].name, "The scales say: $q.") }
+            (STUFFS[kind].name, STUFFS[kind].says)
+        }
+        .Glass => {
+            let v = g.things.vessels[k]
+            if v.mix.volume < 0.002 {
+                if k == MORTAR_AT { return ("Mortar", "Two of anything, out of one. Grind it.") }
+                return ("An empty glass", "Dip it in the pot, or pour into it.")
+            }
+            let a = v.mix.strongest() ?? return ("Water", "Mostly.")
+            let b = v.mix.strongest(a) ?? a
+            if v.stock != NONE && STUFFS[v.stock].main == a && !v.altered(g.things.forms) { return (STUFFS[v.stock].name, STUFFS[v.stock].says) }
+            let one = QUALITY_NAMES[a]
+            let two = QUALITY_NAMES[b]
+            (if a == b { "Something $one" } else { "Something $one and $two" }, if v.cork { "Shake it. Or don't." } else if v.mix.spent { "It has done what it could." } else { "It is thinking about it." })
+        }
+        .Rod => ("Stirring rod", "What is stirred doesn't have to think so long.")
+        .Pestle => ("Pestle", "Goes round and round in the mortar.")
+        .Pipette => ("Pipette", "One dose, from here to there.")
+        .Cork => ("Cork", "Keeps it in. For a while.")
+    }
+}
