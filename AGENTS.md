@@ -17,6 +17,7 @@ node tools/build.mjs hello --publish   # as visitors get it: small, without live
 npm test                               # JavaScript unit tests
 npm run e2e                            # Chrome with an emulated headset
 node tools/serve.mjs                   # http://localhost:8080
+node tools/worlds.mjs                  # people's own worlds with code, in worlds/: private, git-ignored
 ```
 
 `blood guide`, `blood guide std` and `blood guide traps` work offline. `blood map --sig 'math.*'`
