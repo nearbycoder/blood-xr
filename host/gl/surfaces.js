@@ -284,14 +284,135 @@ vec4 inlay(vec3 tint, vec3 n, vec3 v) {
   return vec4(c, smoothstep(0.42 - w, 0.42 + w, edge));
 }`;
 
+const TOWN = `
+vec3 town(vec3 wall, vec3 n, vec3 v, highp float dist) {
+  highp vec2 side = floor((v_uv + 4.0) / 8.0);
+  highp vec2 q = v_uv - side * 8.0;
+  int kind = int(side.x + 0.5);
+  float one = float(side.y) / 7.0;
+  highp float t = e_lamp_color.w;
+  vec3 tint = wall / max(m_color.rgb, vec3(1e-4));
+  // How far apart two pixels are, on this side and in metres.
+  highp vec2 px = max(vec2(length(vec2(dFdx(q.x), dFdy(q.x))), length(vec2(dFdx(q.y), dFdy(q.y)))), vec2(1e-6));
+  highp float metre = max(length(vec2(length(dFdx(v_world)), length(dFdy(v_world)))) * 0.7, 1e-5);
+  float near = float(1.0 - smoothstep(0.06, 0.22, metre));
+  vec4 cloud = texture(u_noise, flatten_out(v_world) * 0.021);
+  vec4 fine = texture(u_noise, flatten_out(v_world) * 0.19 + 0.31);
+  vec3 light = mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
+  float moon = max(dot(n, e_sun.xyz), 0.0);
+  vec3 half_way = normalize(e_sun.xyz + v);
+  vec3 c = wall * (0.72 + 0.5 * one);
+  vec3 own = vec3(0.0);
+  float shine = 0.0;
+  // The lines a passing sound draws: where the side ends, unless it is too small to have an inside.
+  highp vec2 rim = (1.0 - abs(q)) / px;
+  float wide = max(1.1, 0.035 / float(metre));
+  float line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, float(min(rim.x, rim.y)))) * float(1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
+  float grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
+
+  if (kind <= 1) {
+    // Courses of stone, or rows of slate that each hang over the one below.
+    highp vec3 along = normalize(vec3(n.z, 0.0, -n.x) + vec3(1e-4, 0.0, 0.0));
+    highp vec2 at = vec2(dot(v_world, along), dot(v_world, cross(n, along)));
+    highp vec2 cell = kind == 0 ? at / vec2(0.95, 0.46) : at / vec2(0.42, 0.34);
+    highp float row = floor(cell.y);
+    cell.x += 0.5 * mod(row, 2.0);
+    highp vec2 f = fract(cell);
+    float seed = fract(sin(dot(floor(cell), vec2(12.9898, 78.233))) * 43758.5);
+    if (kind == 0) {
+      highp vec2 gap = (0.5 - abs(f - 0.5)) * vec2(0.95, 0.46);
+      float joint = 1.0 - smoothstep(0.008, 0.03, float(min(gap.x, gap.y)));
+      c *= mix(1.0, (0.80 + 0.40 * seed) * (1.0 - 0.55 * joint), near);
+    } else {
+      c = m_params.xyz * tint * (0.75 + 0.5 * one) * mix(1.0, (0.65 + 0.55 * seed) * (0.55 + 0.6 * float(f.y)), near);
+      shine = pow(max(dot(n, half_way), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
+    }
+    c *= grain;
+  } else if (kind == 2) {
+    // A pointed arch with a bar up the middle and one across.
+    float x = abs(float(q.x));
+    float up = max(float(q.y) - 0.1, 0.0) * 1.92;
+    float arch = 2.0 - length(vec2(x + 1.0, up));
+    float soft = float(max(px.x, px.y));
+    float glass = smoothstep(0.10, 0.10 + soft + 0.03, min(arch, float(q.y) + 1.0));
+    float bars = max(1.0 - smoothstep(0.045, 0.06 + soft, x), 1.0 - smoothstep(0.03, 0.045 + soft, abs(float(q.y) + 0.12)));
+    glass *= 1.0 - bars * float(1.0 - smoothstep(0.12, 0.4, max(px.x, px.y)));
+    // Whoever lives there has a lamp somewhere low in the room, not a sheet of light.
+    float room = 0.42 + 0.75 * exp(-2.2 * (q.x - 0.5 * sin(one * 40.0)) * (q.x - 0.5 * sin(one * 40.0)) - 1.6 * (q.y + 0.35) * (q.y + 0.35));
+    own = m_emissive.rgb * mix(vec3(1.0, 0.55, 0.32), vec3(1.0, 1.0, 1.0), one) * one * 1.7 * room * glass;
+    c = mix(c * 0.55, vec3(0.012, 0.016, 0.026), glass);
+    shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, half_way), 0.0), 60.0) * 1.5;
+  } else if (kind == 3) {
+    float paved = clamp(float(q.y) * 1.3 - 0.15 + (cloud.g - 0.5) * 0.5, 0.0, 1.0);
+    vec2 stone = abs(fract(v_world.xz * 0.7 + vec2(0.0, 0.5 * mod(floor(v_world.x * 0.7), 2.0))) - 0.5);
+    c = mix(m_params.xyz * grain, wall * (0.7 + 0.5 * fine.g) * mix(1.0, (1.0 - smoothstep(0.40, 0.5, max(stone.x, stone.y))) * 0.5 + 0.5, near), paved);
+    own = m_emissive.rgb * c * paved * smoothstep(0.42, 0.72, cloud.g) * 1.1;
+    c = mix(c, vec3(0.42, 0.45, 0.50), smoothstep(0.25, 0.6, float(-q.y) + 0.7 * (cloud.g - 0.5)));
+    // Heights, drawn as a map draws them.
+    highp float level = v_world.y * 0.5;
+    highp float step_px = max(fwidth(level), 1e-5);
+    line = float(1.0 - smoothstep(0.8, 2.0, (0.5 - abs(fract(level) - 0.5)) / step_px)) * float(1.0 - smoothstep(0.1, 0.5, step_px));
+  } else if (kind == 4) {
+    vec2 slope = (texture(u_noise, v_world.xz * 0.043 + vec2(0.011, 0.006) * t).ba + texture(u_noise, v_world.zx * 0.117 - vec2(0.014, 0.009) * t).ab - 1.0);
+    slope *= 0.34 / (1.0 + 0.012 * float(dist));
+    n = normalize(vec3(-slope.x, 1.0, -slope.y));
+    vec3 r = reflect(-v, n);
+    float past = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+    past = 0.03 + 0.85 * past * past * past;
+    own = mix(wall * 0.5, sky(abs(r.y), 0.15), past);
+    // The moon's road, and lamps on the quays that reach down into it.
+    own += e_sun_color.rgb * pow(max(dot(r, e_sun.xyz), 0.0), 90.0) * 0.8;
+    own += m_emissive.rgb * past * smoothstep(0.55, 0.78, texture(u_noise, vec2(v_world.z * 0.031, 0.37)).g) * smoothstep(0.30, 0.95, abs(float(q.x))) * 0.35 * (0.6 + 2.0 * slope.x);
+    c = vec3(0.0);
+    line = 0.0;
+  } else {
+    c = wall * (0.45 + 1.1 * fine.g);
+    line = smoothstep(0.55, 0.75, fine.g) * 0.7;
+  }
+
+  float up = max(v_local.y, 0.0);
+  float street = m_emissive.w > 0.0 ? exp(-up / m_emissive.w) : 0.0;
+  // Deep between houses there is less sky and more lamplight.
+  light *= 1.0 - 0.55 * street;
+  light += e_sun_color.rgb * moon * (1.0 - 0.75 * street);
+  if (kind < 3) light += m_emissive.rgb * street * (0.10 + 0.95 * smoothstep(0.38, 0.75, cloud.g));
+  c = c * light + e_sun_color.rgb * shine * 0.5 + own;
+
+  // Mist lies low. How much of it is between here and the eye.
+  highp float a = (v_world.y + v.y * dist) / m_info.w, b = v_world.y / m_info.w;
+  highp float gap = b - a;
+  highp float mean = abs(gap) < 1e-3 ? exp(-a) : (exp(-a) - exp(-b)) / gap;
+  float mist = float(1.0 - exp(-min(m_params.w * max(mean, 0.0) * dist, 20.0)));
+  c = mix(c, e_horizon.rgb * (0.75 + 0.5 * cloud.g) + m_emissive.rgb * 0.02 * street, mist);
+  // Far away it all fades into the sky behind it, more brightly toward the moon.
+  float haze = m_params.w * 0.16 * float(dist);
+  haze = 1.0 - exp(-haze * sqrt(haze));
+  float toward = max(dot(-v, e_sun.xyz), 0.0);
+  c = mix(c, sky(max(-v.y, 0.0), 0.0) + e_sun_color.rgb * 0.05 * toward * toward * toward * toward, haze);
+
+  highp float far = distance(v_world, e_lamp.xyz);
+  highp float behind = inversesqrt(e_lamp.w) - far;
+  if (behind > 0.0 && e_lamp.w < 1e9) {
+    float since = float(min(behind, 300.0));
+    float front = exp(-since * 0.55);
+    float trail = exp(-since * 0.030);
+    // Rings left standing where the sound went, closest together just behind it.
+    float ring = 0.5 + 0.5 * cos(float(fract(far / 2.4)) * 6.2832);
+    ring = ring * ring * ring * float(1.0 - smoothstep(0.3, 0.9, metre)) * exp(-since * 0.085);
+    c *= 1.0 - 0.72 * trail * step(0.02, dot(e_lamp_color.rgb, vec3(1.0)));
+    c += e_lamp_color.rgb * (1.0 - 0.6 * mist) * (front * (0.30 + 0.35 * fine.g) + line * trail * 1.15 + ring * 0.20);
+  }
+  return c;
+}`;
+
 /** The functions one shade needs, for the top of its fragment stage. */
 export function surfaceSource(abi, shade) {
-  const parts = { [abi.SHADE_WORN]: WORN, [abi.SHADE_STONE]: STONE, [abi.SHADE_WATER]: WATER, [abi.SHADE_BEAM]: BEAM, [abi.SHADE_THIN]: THIN, [abi.SHADE_INLAY]: INLAY };
+  const parts = { [abi.SHADE_WORN]: WORN, [abi.SHADE_STONE]: STONE, [abi.SHADE_WATER]: WATER, [abi.SHADE_BEAM]: BEAM, [abi.SHADE_THIN]: THIN, [abi.SHADE_INLAY]: INLAY, [abi.SHADE_TOWN]: TOWN };
   const body = parts[shade];
   if (!body) return '';
-  const looks = shade !== abi.SHADE_BEAM && shade !== abi.SHADE_INLAY;
+  const looks = shade !== abi.SHADE_BEAM && shade !== abi.SHADE_INLAY && shade !== abi.SHADE_TOWN;
   return `${looks ? `#ifdef TEXTURED${ROOM}\n#else${OUTSIDE}\n#endif` : ''}${LAMP}${FLATTEN}${body}`;
 }
 
 /** Shades from here on have their functions in this file. */
-export const isSurface = (abi, shade) => shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;
+export const isSurface = (abi, shade) => shade === abi.SHADE_WORN || shade === abi.SHADE_TOWN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;

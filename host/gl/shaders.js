@@ -556,6 +556,8 @@ void main() {
 #else
   c = stone(c, mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5) + e_sun_color.rgb * max(dot(n, e_sun.xyz), 0.0), n, v);
 #endif
+#elif SHADE == TOWN
+  c = town(c, n, v, dist);
 #elif SHADE == WATER
   vec4 wet = water(v);
   c = wet.rgb;
@@ -740,7 +742,7 @@ export function programSource(key) {
   if (multiview) head.push('#extension GL_OVR_multiview2 : require');
   const made = on(KEY_MADE);
   const defines = [
-    `#define WORN ${abi.SHADE_WORN}`,
+    `#define WORN ${abi.SHADE_WORN}`, `#define TOWN ${abi.SHADE_TOWN}`,
     `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
@@ -754,7 +756,7 @@ export function programSource(key) {
   const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || shade === abi.SHADE_LIQUID || gore;
   if (lit) defines.push('#define NEEDS_NORMAL');
   if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_WORN || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
+  if (on(KEY_TEXTURE) || shade === abi.SHADE_WORN || shade === abi.SHADE_TOWN || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || gore) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_TUBE)) defines.push('#define TUBE');
