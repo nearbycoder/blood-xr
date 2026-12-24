@@ -16,6 +16,8 @@ pub struct Thing {
     pub body: bxr.phys.BodyId
     pub entity: bxr.Entity
     pub parts: Vec<bxr.Entity>
+    /// What each part is made of, for when it isn't gold.
+    pub plain: Vec<bxr.MaterialId> = []
     pub home: bxr.input.Pose
     pub half: math.Vec3
     /// In the world. A thing that isn't is waiting far below, and `wait` is how long still, or below 0 for
@@ -33,12 +35,18 @@ pub struct Thing {
     pub look: math.Quat = math.Quat.IDENTITY
     /// What colour a frog came out of the pot with.
     pub stain: u32 = 0xffff_ffff
+    /// Seconds a frog is left alone by the pot after a bath.
+    pub bath: f32 = 0.0
+    /// Touched by golden hands.
+    pub gilded: bool = false
+    gold_shown: bool = false
     /// Seconds since it was last held, for whose fault a crash was.
     pub thrown: f32 = 99.0
     pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
     /// Flying by itself: from where, and how far along. Below 0 it isn't.
     pub fly: f32 = -1.0
     pub from: bxr.input.Pose = bxr.input.Pose.IDENTITY
+    pub lean: f32 = 0.0
     /// Which corked vessel it sits in, or `NONE`.
     pub plugs: u64 = 99
 }
@@ -106,7 +114,7 @@ pub fn Things.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, s: Shapes)
                 bxr.phys.Piece { shape: .Box { half: v3(if form == CONE || form == BOTTLE { 0.018 } else { k }, f.tall * 0.20, if form == CONE || form == BOTTLE { 0.018 } else { k }) }, pos: v3(0.0, f.tall * 0.79, 0.0), density: 300.0 }
             ])
         }
-        t.add(Thing { what: .Glass, index: i, body, entity: e, parts: rest, home: still(at), half })
+        t.add(w, Thing { what: .Glass, index: i, body, entity: e, parts: rest, home: still(at), half })
     }
     for k in BOTTLES..KINDS { for c in 0..COPIES {
         let half = size_of(k)
@@ -122,7 +130,7 @@ pub fn Things.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, s: Shapes)
             gravity: if k == FEATHER { -0.035 } else { 1.0 }, linear_damping: if k == FEATHER { 1.6 } else { 0.05 }
             angular_damping: if k == FEATHER { 2.0 } else { 0.8 }, layer: LOOSE
         })
-        t.add(Thing { what: .Solid, index: k, body, entity: e, parts: rest, home: at, half, here: c == 0, wait: if c == 0 { 0.0 } else { -1.0 } })
+        t.add(w, Thing { what: .Solid, index: k, body, entity: e, parts: rest, home: at, half, here: c == 0, wait: if c == 0 { 0.0 } else { -1.0 } })
     } }
     let flat = math.Quat.from_rotation_z(std.f32.HALF_PI)
     t.tool(mut w, mut p, .Rod, 0, s.rod, ROD, flat, v3(0.0095, 0.158, 0.0095), 0.16)
@@ -135,10 +143,12 @@ pub fn Things.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, s: Shapes)
 priv fn Things.tool(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, what: What, index: u64, parts: [Part], at: math.Vec3, rot: math.Quat, half: math.Vec3, mass: f32) {
     let (e, rest) = spread(mut w, parts, true)
     let body = p.add(bxr.phys.Body { shape: .Box { half }, pos: at, rot, mass, friction: 0.6, restitution: 0.1, layer: LOOSE, angular_damping: 1.0 })
-    t.add(Thing { what, index, body, entity: e, parts: rest, home: bxr.input.Pose { pos: at, rot }, half })
+    t.add(w, Thing { what, index, body, entity: e, parts: rest, home: bxr.input.Pose { pos: at, rot }, half })
 }
 
-priv fn Things.add(mut t: Things, move x: Thing) {
+priv fn Things.add(mut t: Things, w: bxr.World, move x: Thing) {
+    x.plain.push(w.material_of(x.entity))
+    for e in x.parts { x.plain.push(w.material_of(e)) }
     let slot = x.body.slot.to_u64()
     while t.at.len() <= slot { t.at.push(0xffff_ffff) }
     t.at[slot] = t.all.len().to_u32()
@@ -189,6 +199,10 @@ pub fn Things.appear(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, i
     t.all[i].size = 0.05
     t.all[i].stain = 0xffff_ffff
     t.all[i].plugs = NONE
+    t.all[i].gilded = false
+    t.all[i].bath = 0.0
+    t.all[i].hand = 9
+    t.all[i].fly = -1.0
     t.all[i].pose = home
     p.teleport(t.all[i].body, home.pos, home.rot)
     p.set_velocity(t.all[i].body, math.Vec3.ZERO, math.Vec3.ZERO)
@@ -196,6 +210,14 @@ pub fn Things.appear(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, i
     let k = t.all[i].index
     show(mut w, t.all[i], true)
     if glass { t.vessels[k].gone = 0.0; t.vessels[k].cork = false; t.vessels[k].refill(t.forms); t.vessels[k].was = home.pos }
+}
+
+/// Turns thing `i` to gold, or back into what it is.
+pub fn Things.gild(mut t: Things, mut w: bxr.World, i: u64, on: bool, gold: bxr.MaterialId) {
+    t.all[i].gold_shown = on
+    if !on { t.all[i].gilded = false }
+    w.set_material(t.all[i].entity, if on { gold } else { t.all[i].plain[0] })
+    for k in 0..t.all[i].parts.len() { w.set_material(t.all[i].parts[k], if on { gold } else { t.all[i].plain[k + 1] }) }
 }
 
 /// Keeps every dish supplied: when its ingredient has left, another grows there.
@@ -214,7 +236,7 @@ pub fn Things.supply(mut t: Things, mut w: bxr.World, mut p: bxr.phys.Physics, d
 }
 
 /// Asks for another of ingredient `k`. With none to spare, the one longest out of anybody's hands goes home.
-priv fn Things.restock(mut t: Things, k: u64) {
+pub fn Things.restock(mut t: Things, k: u64) {
     let oldest = NOBODY
     for i in 0..t.all.len() {
         if t.all[i].what != .Solid || t.all[i].index != k { continue }

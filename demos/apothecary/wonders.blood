@@ -1,0 +1,850 @@
+/// What the mixtures do to the room. Every finding has a clock of its own, and `k` says how much of it there
+/// is now, from 0 to 1. Several can be under way at once and mostly don't mind each other.
+namespace apothecary
+
+/// What the wonders need to know of the moment.
+@derive(Copy)
+pub struct Now {
+    pub time: f32
+    pub dt: f32
+    pub head: math.Vec3
+    /// Fingertips and palms that can touch things: left tip, right tip, left palm, right palm.
+    pub touch: [math.Vec3; 4]
+    pub touching: [bool; 4]
+    /// How much detail the headset can afford, 0 to 1.
+    pub plenty: f32
+}
+
+@derive(Copy)
+priv struct Bubble { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, r: f32 = 0.0, life: f32 = 0.0 }
+
+@derive(Copy)
+priv struct Hopper { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, yaw: f32 = 0.0, life: f32 = 0.0, wait: f32 = 0.0, down: bool = false }
+
+pub struct Wonders {
+    /// Seconds each still goes on for.
+    pub left: [f32; 38] = [0.0; 38]
+    pub age: [f32; 38] = [99.0; 38]
+    pub power: [f32; 38] = [0.0; 38]
+    pub k: [f32; 38] = [0.0; 38]
+    pub at: [math.Vec3; 38] = [math.Vec3.ZERO; 38]
+    rng: bxr.anim.Rng
+    /// Snow that lies, and soot that sticks. Both go away slowly.
+    pub snow: f32 = 0.0
+    pub soot: f32 = 0.0
+    flakes: bxr.Batch
+    heaps: bxr.Batch
+    heap_at: Vec<math.Vec3>
+    smuts: bxr.Batch
+    ice: bxr.Batch
+    bubbles: bxr.Batch
+    bubble: Vec<Bubble>
+    fish: bxr.Batch
+    wings: bxr.Batch
+    flies: bxr.Batch
+    frogs: Vec<bxr.Batch>
+    hopper: Vec<Hopper>
+    planets: bxr.Batch
+    ring: bxr.Entity
+    leaves: bxr.Batch
+    stems: bxr.Batch
+    node: Vec<math.Vec3>
+    coins: bxr.Batch
+    caps: Vec<bxr.Batch>
+    eyes: Vec<bxr.Batch>
+    eye_at: Vec<math.Vec3>
+    bow: bxr.Batch
+    cloud: bxr.Batch
+    ghost: Vec<bxr.Entity>
+    stars: bxr.Batch
+    foam: bxr.Batch
+    orb: bxr.Entity
+    tick: f32 = 0.0
+    beat: f32 = 0.0
+    note: u64 = 0
+    /// Bubbles popped, ever.
+    pub popped: u64 = 0
+    /// How far the tower has gone up, in metres.
+    pub lift: f32 = 0.0
+}
+
+const FLAKES: u64 = 220
+const HEAPS: u64 = 84
+const SMUTS: u64 = 40
+const ICE: u64 = 54
+const BUBBLE_N: u64 = 34
+const FISHES: u64 = 13
+const FLUTTERS: u64 = 16
+const GLOWFLIES: u64 = 30
+const HOPPERS: u64 = 14
+const VINE_N: u64 = 11
+const NODES: u64 = 13
+const VINE_LEAVES: u64 = 396
+const COINS: u64 = 40
+const CAPS: u64 = 34
+const EYE_N: u64 = 30
+const BANDS: u64 = 6
+const BOW: u64 = 15
+const PUFFS: u64 = 14
+const STARS: u64 = 110
+const FOAMS: u64 = 90
+
+priv fn away(mut w: bxr.World, b: bxr.Batch) { w.show_first(b, 0) }
+
+pub fn Wonders.new(mut w: bxr.World, l: Look, s: Shapes) -> Wonders {
+    let crumb = w.mesh(opened(bxr.geo.icosphere(1.0, 0), 0.0, 1.0, 1.0))
+    let white = w.material(bxr.Material { color: v3(0.86, 0.90, 0.98), roughness: 0.9, emissive: v3(0.10, 0.12, 0.17) })
+    let frost = w.material(made(0xcfeaff, 0xffffff, 0.12, 0.0, 1.0, 0.0, 1.0, 0.0))
+    let cone = w.mesh(opened(bxr.geo.cone(1.0, 1.0, 7), 0.0, 1.0, 1.0))
+    let arch = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: ADD | bxr.abi.MATF_TUBE, emissive: math.Vec3.splat(0.55), params: math.Vec4.new(0.0, 1.0, 0.8, 0.0), layer: 5
+    })
+    let pale = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: ADD, emissive: v3(0.16, 0.30, 0.38), params: math.Vec4.new(3.5, 1.6, 0.0, 0.0), layer: 5
+    })
+    let heap_at: Vec<math.Vec3> = []
+    for i in 0..HEAPS { heap_at.push(ledge(i)) }
+    let node: Vec<math.Vec3> = []
+    for v in 0..VINE_N { for j in 0..NODES { node.push(creep(v, j)) } }
+    let eye_at: Vec<math.Vec3> = []
+    for i in 0..EYE_N { eye_at.push(perch(i)) }
+    let frogs: Vec<bxr.Batch> = []
+    for q in s.frog { frogs.push(w.spawn_batch(q.mesh, q.material, HOPPERS)) }
+    let caps: Vec<bxr.Batch> = []
+    for q in s.cap { caps.push(w.spawn_batch(q.mesh, q.material, CAPS)) }
+    let eyes: Vec<bxr.Batch> = []
+    for k in 0..3u64 { eyes.push(w.spawn_batch(s.eye[k].mesh, s.eye[k].material, EYE_N)) }
+    let ring = w.spawn(w.mesh(opened(bxr.geo.ring(1.35, 2.1, 40), 0.0, 1.0, 1.0)), l.glaze, math.Vec3.ZERO)
+    w.set_color(ring, tint(0xe8c890))
+    w.set_pickable(ring, false)
+    let orb = w.spawn(l.ball, l.soft, math.Vec3.ZERO)
+    w.set_pickable(orb, false)
+    let ghost: Vec<bxr.Entity> = []
+    for m in [w.mesh(robe()), w.mesh(bxr.geo.lathe([v2(0.0, -0.13), v2(0.055, -0.10), v2(0.088, -0.02), v2(0.092, 0.05), v2(0.066, 0.12), v2(0.0, 0.145)], 20, 1.2)), l.ball, l.ball] {
+        let e = w.spawn(m, pale, math.Vec3.ZERO)
+        w.set_pickable(e, false)
+        w.set_shown(e, false)
+        ghost.push(e)
+    }
+    let o = Wonders {
+        rng: bxr.anim.Rng.new(77)
+        flakes: w.spawn_batch(crumb, white, FLAKES), heaps: w.spawn_batch(l.bead, white, HEAPS), heap_at
+        smuts: w.spawn_batch(l.sheet, l.shade, SMUTS), ice: w.spawn_batch(cone, frost, ICE)
+        bubbles: w.spawn_batch(l.ball, l.bubble, BUBBLE_N), bubble: Vec.filled(BUBBLE_N, Bubble {})
+        fish: w.spawn_batch(w.mesh(fish_mesh()), l.drop, FISHES), wings: w.spawn_batch(l.leaf_mesh, l.leaf, FLUTTERS * 2)
+        flies: w.spawn_batch(l.bead, l.soft, GLOWFLIES), frogs, hopper: Vec.filled(HOPPERS, Hopper {})
+        planets: w.spawn_batch(l.ball, l.glaze, 7), ring
+        leaves: w.spawn_batch(l.leaf_mesh, l.leaf, VINE_LEAVES), stems: w.spawn_batch(l.pipe, w.material(bxr.Material { flags: bxr.abi.MATF_TUBE, color: v3(0.10, 0.17, 0.04), roughness: 0.8 }), VINE_N * NODES), node
+        coins: w.spawn_batch(s.coin.mesh, s.coin.material, COINS), caps, eyes, eye_at
+        bow: w.spawn_batch(l.pipe, arch, BANDS * BOW), cloud: w.spawn_batch(l.ball, w.material(bxr.Material { color: v3(0.16, 0.17, 0.22), roughness: 1.0, emissive: v3(0.015, 0.016, 0.022) }), PUFFS), ghost
+        stars: w.spawn_batch(crumb, l.ember, STARS), foam: w.spawn_batch(l.bead, l.drop, FOAMS), orb
+    }
+    for b in [o.flakes, o.heaps, o.smuts, o.ice, o.bubbles, o.fish, o.wings, o.flies, o.planets, o.leaves, o.stems, o.coins, o.bow, o.cloud, o.stars, o.foam] { away(mut w, b) }
+    for b in o.frogs { away(mut w, b) }
+    for b in o.caps { away(mut w, b) }
+    for b in o.eyes { away(mut w, b) }
+    w.set_shown(ring, false)
+    w.set_shown(orb, false)
+    o
+}
+
+// ── Shapes and places ──────────────────────────────────────────────────────────────────────────
+
+priv fn robe() -> bxr.geo.Mesh {
+    let m = bxr.geo.lathe([v2(0.0, 1.48), v2(0.075, 1.46), v2(0.17, 1.38), v2(0.20, 1.20), v2(0.165, 0.98), v2(0.21, 0.70), v2(0.29, 0.30), v2(0.36, 0.02), v2(0.0, 0.0)], 30, 1.2)
+    for i in 0..m.vertex_count() {
+        let q = m.position(i)
+        let a = std.f32.atan2(q.z, q.x)
+        let fold = 1.0 + 0.10 * std.f32.sin(a * 9.0) * std.f32.clamp(1.0 - q.y, 0.0, 1.0)
+        m.set_position(i, v3(q.x * fold, q.y, q.z * fold * 0.72))
+    }
+    m.recompute_normals(1.6)
+    m
+}
+
+/// Swims along -Z.
+priv fn fish_mesh() -> bxr.geo.Mesh {
+    let p = Pile {}
+    let body = bxr.geo.lathe([v2(0.0, -0.030), v2(0.004, -0.024), v2(0.0095, -0.006), v2(0.0115, 0.008), v2(0.009, 0.020), v2(0.0045, 0.028), v2(0.0, 0.031)], 14, 1.4)
+    p.add(body, at(math.Vec3.ZERO, math.Quat.from_rotation_x(-std.f32.HALF_PI), v3(0.62, 1.0, 1.25)), 0.0, 0.8, 1.0)
+    for k in 0..2u64 {
+        let up: f32 = if k == 0 { 1.0 } else { -1.0 }
+        p.add(bxr.geo.sphere(0.010, 8, 6), at(v3(0.0, up * 0.0075, 0.036), math.Quat.from_rotation_x(-up * 0.75), v3(0.13, 0.55, 1.25)), 0.0, 1.0, 1.0)
+    }
+    p.add(bxr.geo.sphere(0.009, 8, 6), at(v3(0.0, 0.013, 0.0), math.Quat.from_rotation_x(0.5), v3(0.12, 0.6, 1.2)), 0.0, 1.0, 1.0)
+    let Pile { mesh } = move p
+    mesh
+}
+
+/// Somewhere that snow would lie.
+priv fn ledge(i: u64) -> math.Vec3 {
+    let a = vary(i + 40)
+    let b = vary(i + 140)
+    if i < 34 { return v3((a * 2.0 - 1.0) * (HALF_LONG - 0.03), TOP, BENCH.z + (b * 2.0 - 1.0) * (HALF_DEEP - 0.02)) }
+    if i < 46 { return v3((a * 2.0 - 1.0) * SHELF_HALF, TOP + SHELF_LOW + 0.012, SHELF_Z + 0.075) }
+    if i < 58 { return v3((a * 2.0 - 1.0) * SHELF_HALF, TOP + SHELF_HIGH + 0.012, SHELF_Z + 0.075) }
+    if i < 62 { return CAT.add(v3((a - 0.5) * 0.3, 0.0, 0.12)) }
+    v3((a * 2.0 - 1.0) * 1.7, 0.01, -0.1 + b * 1.7)
+}
+
+/// A vine's way: out from under the cauldron, over the bench, and up the shelves or down the front.
+priv fn creep(v: u64, j: u64) -> math.Vec3 {
+    let a = v.to_f32() / VINE_N.to_f32() * std.f32.TAU + 0.2
+    let t = j.to_f32() / (NODES - 1).to_f32()
+    let out = v3(std.f32.cos(a), 0.0, std.f32.sin(a))
+    let far = 0.20 + t * 1.25
+    let bend = std.f32.sin(t * 7.0 + v.to_f32() * 2.0) * 0.07
+    let q = v3(POT.x + out.x * far * 1.15 - out.z * bend, TOP + 0.006, POT.z + out.z * far + out.x * bend)
+    let edge = BENCH.z + HALF_DEEP + 0.012
+    if q.z > edge { let over = q.z - edge; return v3(q.x, TOP - over * 0.9, edge + 0.01 + std.f32.sin(t * 9.0) * 0.015) }
+    let back = SHELF_Z + SHELF_DEEP + 0.012
+    if q.z < back { let over = back - q.z; return v3(q.x, TOP + over * 1.1, back + std.f32.sin(over * 14.0) * 0.012) }
+    if q.x.abs() > HALF_LONG + 0.01 {
+        let over = q.x.abs() - HALF_LONG
+        return v3(std.f32.copysign(HALF_LONG + 0.012, q.x), TOP - over * 0.9, q.z)
+    }
+    q
+}
+
+/// Places an eye can open. The first ten follow the jars.
+priv fn perch(i: u64) -> math.Vec3 {
+    let a = vary(i + 640)
+    let b = vary(i + 740)
+    if i < 16 { return v3((a * 2.0 - 1.0) * 1.0, TOP + (if i % 2 == 0 { SHELF_LOW } else { SHELF_HIGH }) + 0.003, SHELF_Z + SHELF_DEEP + 0.008) }
+    if i < 22 { return v3((a * 2.0 - 1.0) * 1.05, TOP - 0.045, BENCH.z + HALF_DEEP + 0.005) }
+    v3((a * 2.0 - 1.0) * 1.5, 2.52 - a * 0.05 + (b - 0.5) * 0.05, -0.84)
+}
+
+// ── Beginning ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn Wonders.on(o: Wonders, i: u64) -> bool { o.left[i] > 0.0 }
+
+pub fn Wonders.begin(mut o: Wonders, i: u64, strength: f32, at: math.Vec3) {
+    // Which way is down, how large one is and what one's hands are can only be one thing at a time.
+    let one: [[u64; 4]; 3] = [[WEIGHTLESS, CEILING, AMBER, SLOW], [MOUSE, GIANT, MOUSE, GIANT], [MIDAS, XRAY, FROG_HANDS, MAGNET]]
+    for set in one { if set[0] == i || set[1] == i || set[2] == i || set[3] == i { for q in set { if q != i { o.left[q] = 0.0 } } } }
+    if i == DARK { o.left[SUNSET] = 0.0 }
+    if i == SUNSET { o.left[DARK] = 0.0 }
+    o.left[i] = finding(i).long * (0.70 + 0.30 * strength)
+    o.age[i] = 0.0
+    o.power[i] = strength
+    o.at[i] = at
+}
+
+/// A little of one quality by itself, for a few seconds.
+pub fn Wonders.hint_of(mut o: Wonders, q: u64, strength: f32, at: math.Vec3) {
+    // One's own size isn't changed by half measures.
+    if q == SMALL || o.left[q] > 0.0 { return }
+    o.begin(q, strength, at)
+    o.left[q] = 6.5
+}
+
+pub fn Wonders.stop(mut o: Wonders) {
+    for i in 0..FINDINGS { o.left[i] = std.f32.min(o.left[i], 0.05) }
+    o.snow = std.f32.min(o.snow, 0.25)
+    o.soot = 0.0
+}
+
+// ── Every frame ────────────────────────────────────────────────────────────────────────────────
+
+/// The light of the moment.
+pub fn Wonders.mood(o: Wonders, base: bxr.Env, flash: f32) -> bxr.Env {
+    let e = base
+    let dark = o.k[DARK] * std.f32.min(o.power[DARK] + 0.2, 1.0)
+    let dim = 1.0 - std.f32.max(dark * 0.90, std.f32.max(o.k[THUNDER] * 0.42, std.f32.max(o.k[ORRERY] * 0.72, o.k[GHOST] * 0.60)))
+    let warm = o.k[SUNSET]
+    e.sun_color = e.sun_color.scale(dim).lerp(v3(4.2, 1.05, 0.55), warm * 0.8)
+    let night = v3(0.035, 0.055, 0.14)
+    let n = 1.0 - dim
+    e.sky_top = e.sky_top.lerp(night, n).lerp(v3(0.34, 0.12, 0.34), warm * 0.8)
+    e.sky_horizon = e.sky_horizon.lerp(night.scale(1.5), n).lerp(v3(1.15, 0.36, 0.16), warm * 0.8)
+    e.sky_ground = e.sky_ground.lerp(night.scale(0.35), n)
+    let cold = std.f32.max(o.k[WINTER], o.k[SNOWFALL] * 0.8)
+    e.sun_color = e.sun_color.lerp(v3(2.1, 2.35, 2.7).scale(dim), cold * 0.7)
+    e.sky_top = e.sky_top.lerp(v3(0.42, 0.52, 0.66).scale(dim), cold * 0.7)
+    e.sky_horizon = e.sky_horizon.lerp(v3(0.62, 0.70, 0.80).scale(dim), cold * 0.7)
+    let amber = o.k[AMBER] * 0.85 + o.k[SLOW] * 0.40
+    e.sun_color = e.sun_color.lerp(v3(4.0, 2.1, 0.35), amber)
+    e.sky_top = e.sky_top.lerp(v3(0.80, 0.42, 0.06), amber)
+    e.sky_ground = e.sky_ground.lerp(v3(0.42, 0.20, 0.02), amber)
+    let fog = o.k[FOG]
+    if fog > 0.01 { e.fog_start = 0.6 + (1.0 - fog) * 4.0; e.fog_end = 2.6 + (1.0 - fog) * 14.0 }
+    let up = o.k[GREAT_WORK]
+    e.sun_color = e.sun_color.lerp(v3(4.6, 3.5, 2.2), up)
+    let hit = flash * 0.9
+    e.sky_top = e.sky_top.add(math.Vec3.splat(hit))
+    e.sky_horizon = e.sky_horizon.add(math.Vec3.splat(hit))
+    e
+}
+
+/// 1 in the afternoon, 0 at night.
+pub fn Wonders.day(o: Wonders) -> f32 {
+    let n = std.f32.max(o.k[DARK] * o.power[DARK], std.f32.max(o.k[ORRERY] * 0.85, std.f32.max(o.k[THUNDER] * 0.7, o.k[GHOST] * 0.8)))
+    std.f32.clamp(1.0 - n, 0.0, 1.0) * (1.0 - o.k[SNOWFALL] * 0.5) * (1.0 - o.k[FOG] * 0.6)
+}
+
+pub fn Wonders.step(mut o: Wonders, mut w: bxr.World, mut x: Fx, snd: Sounds, mut pot: Pot, n: Now) {
+    let dt = n.dt
+    for i in 0..FINDINGS {
+        o.age[i] += dt
+        o.left[i] = std.f32.max(o.left[i] - dt, 0.0)
+        o.k[i] = bxr.anim.damp(o.k[i], if o.left[i] > 0.0 { 1.0 } else { 0.0 }, 2.2, dt)
+        if o.k[i] < 0.004 && o.left[i] <= 0.0 { o.k[i] = 0.0 }
+    }
+    let falling = o.k[SNOWFALL]
+    o.snow = std.f32.clamp(o.snow + dt * (if o.on(SNOWFALL) { 0.055 } else if o.on(WINTER) { 0.04 * o.power[WINTER] } else { -0.030 }), 0.0, 1.0)
+    o.soot = std.f32.max(o.soot - dt * 0.012, 0.0)
+    pot.chill = o.k[WINTER]
+    o.tick -= dt
+    let tick = o.tick <= 0.0 && dt > 0.0
+    if tick { o.tick = 0.1 }
+    o.beat -= dt
+
+    o.show_weather(mut w, falling, n)
+    if tick { o.make_noise(mut w, mut x, snd, mut pot, n) }
+    o.show_bubbles(mut w, mut x, snd, n)
+    o.show_animals(mut w, n)
+    o.show_frogs(mut w, snd, n)
+    o.show_plants(mut w, n)
+    o.show_eyes(mut w, n)
+    o.show_sky(mut w, mut x, snd, n)
+    o.show_ghost(mut w, n)
+}
+
+priv fn Wonders.show_weather(mut o: Wonders, mut w: bxr.World, falling: f32, n: Now) {
+    let many = if falling > 0.01 { (FLAKES.to_f32() * falling * (0.5 + 0.5 * n.plenty)).to_u64() } else { 0 }
+    for i in 0..many {
+        let a = vary(i) * std.f32.TAU
+        let r = 2.1 * std.f32.sqrt(vary(i + 300))
+        let speed = 0.28 + vary(i + 600) * 0.22
+        let y = 2.95 - ((n.time * speed + vary(i + 900) * 2.95) % 2.95)
+        let q = v3(MIDDLE.x + std.f32.cos(a) * r + std.f32.sin(n.time * 0.9 + i.to_f32()) * 0.07, y, MIDDLE.z - 0.5 + std.f32.sin(a) * r * 0.8 + std.f32.cos(n.time * 0.7 + i.to_f32()) * 0.07)
+        let size = if y < ground_below(q) + 0.004 { 0.0001f32 } else { 0.0028 + vary(i + 50) * 0.0034 }
+        place(mut w, o.flakes, i, q, math.Quat.from_rotation_y(n.time + i.to_f32()), math.Vec3.splat(size))
+    }
+    w.show_first(o.flakes, many)
+    let lies = o.snow > 0.01
+    if lies {
+        for i in 0..HEAPS {
+            let grow = std.f32.clamp(o.snow * 2.4 - vary(i + 7) * 1.4, 0.0, 1.0)
+            let r = (0.05 + vary(i + 17) * 0.075) * grow + 0.0001
+            let flat = if i >= 34 && i < 58 { v3(r * 1.3, r * 0.20, 0.022 * grow + 0.0001) } else { v3(r * 1.2, r * 0.22, r) }
+            place(mut w, o.heaps, i, o.heap_at[i], math.Quat.from_rotation_y(if i >= 34 && i < 58 { 0.0 } else { i.to_f32() }), flat)
+        }
+    }
+    w.show_first(o.heaps, if lies { HEAPS } else { 0 })
+    let dirty = o.soot > 0.01
+    if dirty {
+        for i in 0..SMUTS {
+            let a = i.to_f32() * 2.4
+            let r = 0.18 + 0.95 * std.f32.sqrt(vary(i + 11))
+            let q = o.at[MISTAKE].add(v3(std.f32.cos(a) * r, 0.0, std.f32.sin(a) * r * 0.7))
+            q.y = ground_below(v3(q.x, TOP + 0.05, q.z)) + 0.0025 + i.to_f32() * 0.00003
+            let big = 0.16 + vary(i + 70) * 0.38
+            place(mut w, o.smuts, i, q, math.Quat.from_rotation_y(i.to_f32() * 1.3), v3(big, 1.0, big * (0.6 + 0.4 * vary(i))))
+            dye(mut w, o.smuts, i, bxr.rgba(1.0, 1.0, 1.0, std.f32.min(o.soot * 1.6, 0.95)))
+        }
+    }
+    w.show_first(o.smuts, if dirty { SMUTS } else { 0 })
+    // Icicles along the shelves and the beam, and spikes round the cauldron.
+    let ice = o.k[WINTER] * std.f32.min(o.power[WINTER] + 0.2, 1.0)
+    if ice > 0.01 {
+        for i in 0..ICE {
+            let grow = std.f32.clamp(ice * 1.6 - vary(i + 25) * 0.6, 0.0, 1.0)
+            let long = (0.03 + 0.11 * vary(i + 35) * vary(i + 36)) * grow + 0.0001
+            let wide = 0.0032 + long * 0.055
+            if i < 36 {
+                let y = TOP + (if i % 2 == 0 { SHELF_LOW } else { SHELF_HIGH }) - 0.026
+                let q = v3(((i.to_f32() + vary(i)) / 36.0 * 2.0 - 1.0) * SHELF_HALF, y - long * 0.5, SHELF_Z + SHELF_DEEP)
+                place(mut w, o.ice, i, q, math.Quat.from_rotation_x(std.f32.PI), v3(wide, long, wide))
+            } else {
+                let a = i.to_f32() * std.f32.TAU / 18.0
+                let out = v3(std.f32.cos(a), 0.0, std.f32.sin(a))
+                let tip = out.scale(0.7).add(v3(0.0, 0.8, 0.0)).normalize_or_zero()
+                let base = POT.add(out.scale(0.170)).add(v3(0.0, 0.258, 0.0))
+                place(mut w, o.ice, i, base.add(tip.scale(long * 0.35)), math.Quat.from_rotation_arc(math.Vec3.Y, tip), v3(wide * 1.7, long * 0.8, wide * 1.7))
+            }
+        }
+    }
+    w.show_first(o.ice, if ice > 0.01 { ICE } else { 0 })
+}
+
+/// Sparks, bolts, bursts and foam: ten times a second.
+priv fn Wonders.make_noise(mut o: Wonders, mut w: bxr.World, mut x: Fx, snd: Sounds, mut pot: Pot, n: Now) {
+    let mouth = pot.surface()
+    if o.on(CHIMNEY) {
+        let k = o.power[CHIMNEY]
+        let q = o.at[CHIMNEY]
+        x.spark(q, v3(1.0, 0.42, 0.10), (6.0 * k + 1.0).to_u64(), 1.9 * k + 0.4, 0.9, -1.6, 0.010)
+        x.puff(q.add(v3(0.0, 0.25 * k, 0.0)), v3(1.4, 0.45, 0.08), 2, 0.10 + 0.06 * k, 0.8 * k + 0.2, 0.55, 2.4, 0.5)
+        x.light(mut w, q.add(v3(0.0, 0.2, 0.0)), v3(1.0, 0.42, 0.1), 0.45 * k)
+        if o.rng.unit() < 0.25 { w.sound(snd.breath, q, 0.5 * k, 0.6 + 0.3 * o.rng.unit()) }
+    }
+    if o.on(ARCS) || (o.on(MISTAKE) && o.age[MISTAKE] < 0.6) {
+        let k = o.power[ARCS]
+        if o.rng.unit() < 0.35 + 0.5 * k {
+            let a = metal(o.rng.below(9))
+            let b = metal(o.rng.below(9))
+            if a.distance(b) > 0.1 && a.distance(b) < 1.7 {
+                x.bolt(a, b)
+                x.spark(b, v3(0.6, 0.8, 1.6), 4, 0.8, 0.4)
+                x.light(mut w, a.lerp(b, 0.5), v3(0.5, 0.7, 1.4), 0.25 * k)
+                w.sound(snd.crackle, b, 0.35 * k, 0.8 + 0.5 * o.rng.unit())
+            }
+        }
+    }
+    if o.on(THUNDER) {
+        x.drops.burst(o.over_pot_cloud(), v3(0.0, -1.0, 0.0), 4, bxr.anim.Burst {
+            speed: 0.6, spread: 0.05, radius: 0.13, life: 0.5, size: 0.0035, size_end: 0.0035, color: math.Vec4.new(0.5, 0.7, 0.9, 1.0), color_end: math.Vec4.new(0.5, 0.7, 0.9, 1.0), gravity: 6.0, drag: 0.0
+        })
+        pot.ripple(mouth.add(v3(o.rng.range(-0.1, 0.1), 0.0, o.rng.range(-0.1, 0.1))), 0.5)
+        if o.rng.unit() < 0.09 {
+            x.bolt(o.over_pot_cloud(), mouth)
+            x.light(mut w, mouth.add(v3(0.0, 0.3, 0.0)), v3(0.6, 0.75, 1.3), 0.8)
+            x.splash(mouth, pot.mix.color, 6, 1.2)
+            w.sound(snd.thunder, mouth, 0.8, 0.9 + 0.3 * o.rng.unit())
+        }
+    }
+    if o.on(FIREWORKS) && o.beat <= 0.0 {
+        o.beat = 0.22 + 0.30 * o.rng.unit()
+        let q = o.at[FIREWORKS].add(v3(o.rng.range(-0.65, 0.65), o.rng.range(0.40, 1.05), o.rng.range(-0.15, 0.35)))
+        let c = [v3(1.6, 0.25, 0.15), v3(1.5, 1.0, 0.2), v3(0.3, 1.4, 0.5), v3(0.35, 0.6, 1.8), v3(1.4, 0.35, 1.3)][o.rng.below(5).to_u64()]
+        x.sparks.burst(q, math.Vec3.Y, 30, bxr.anim.Burst { speed: 0.85, spread: 1.0, radius: 0.004, life: 1.0, size: 0.0075, size_end: 0.0, color: rgb(c, 1.0), color_end: rgb(c.scale(0.5), 1.0), gravity: 0.7, drag: 1.7 })
+        x.light(mut w, q, c, 0.30)
+        w.sound(snd.pop, q, 0.8, 0.45 + 0.4 * o.rng.unit())
+        w.sound(snd.crackle, q, 0.3, 1.3)
+    }
+    if o.on(VOLCANO) {
+        let k = o.power[VOLCANO]
+        x.splash(mouth, pot.mix.color, (5.0 * k).to_u64() + 1, 1.7 * k)
+        x.puff(mouth, v3(0.9, 0.9, 0.95), 1, 0.10, 0.5, 1.2, 0.5, 0.25)
+        pot.ripple(mouth, 1.0)
+        if o.rng.unit() < 0.35 { w.sound(snd.fizz, mouth, 0.6, 0.7 + 0.5 * o.rng.unit()) }
+    }
+    if o.on(FOG) {
+        for _ in 0..2u64 { x.puff(v3(o.rng.range(-1.0, 1.0), TOP + 0.05, o.rng.range(-0.9, -0.3)), v3(0.55, 0.57, 0.62), 1, 0.17, 0.10, 2.6, 0.05, 0.20) }
+        if o.age[FOG] < 2.0 { w.sound(snd.fizz, mouth, 0.5, 0.6) }
+    }
+    if o.on(SUNSET) { x.glint(o.orb_at(n), v3(1.0, 0.45, 0.15), 1, 0.10, 0.006, 0.05, 2.0) }
+    if o.on(GREAT_WORK) {
+        x.glint(v3(o.rng.range(-1.0, 1.0), TOP + 0.1, o.rng.range(-0.95, -0.3)), v3(1.2, 0.85, 0.35), 3, 0.10, 0.008, 0.35, 2.2)
+        if o.beat <= 0.0 {
+            o.beat = 0.42
+            let tune = [1.0f32, 1.5, 2.0, 1.875, 1.5, 1.25, 1.5, 1.0, 1.125, 1.5, 2.25, 2.0, 1.5, 1.6875, 1.5, 1.0]
+            let k = tune[o.note % 16]
+            w.sound(snd.ding, SKULL, 0.35, k * 0.5)
+            if o.note % 4 == 0 { w.sound(snd.aah, SKULL, 0.35, k); w.sound(snd.hum, POT, 0.4, k) }
+            o.note += 1
+        }
+    }
+    if o.on(CHORD) && o.beat <= 0.0 {
+        o.beat = 0.30
+        let i = o.note % 5
+        // Two chords, turn and turn about.
+        let k = (if (o.note / 10) % 2 == 0 { [1.0f32, 1.25, 1.5, 2.0, 2.5] } else { [0.8909f32, 1.1225, 1.3348, 1.7818, 2.2449] })[i]
+        let q = home(i).add(v3(0.0, 0.16, 0.0))
+        w.sound(snd.ding, q, 0.45, k * 0.5)
+        w.sound(snd.hum, q, 0.28, k)
+        x.glint(q, hex(stuff(i).color).scale(1.8).add(math.Vec3.splat(0.15)), 4, 0.02, 0.012, 0.35, 1.2)
+        o.note += 1
+    }
+}
+
+/// Copper and iron that a spark would jump to.
+priv fn metal(i: u32) -> math.Vec3 {
+    [
+        POT.add(v3(-0.176, 0.262, 0.0)), POT.add(v3(0.176, 0.262, 0.0)), POT.add(v3(0.0, 0.262, 0.176)), BELL.add(v3(0.0, 0.19, 0.0)), BURNER.add(v3(0.0, 0.118, 0.04))
+        SCALES.add(v3(0.0, 0.22, 0.0)), SKULL.add(v3(0.0, 0.14, 0.05)), v3(-1.30, 2.24, -0.93), v3(1.38, 2.24, -0.93)
+    ][i.to_u64()]
+}
+
+priv fn Wonders.over_pot_cloud(o: Wonders) -> math.Vec3 { let _ = o; v3(POT.x, 1.60, POT.z + 0.02) }
+
+priv fn Wonders.show_bubbles(mut o: Wonders, mut w: bxr.World, mut x: Fx, snd: Sounds, n: Now) {
+    let dt = n.dt
+    let any = false
+    for i in 0..BUBBLE_N {
+        let b = o.bubble[i]
+        if b.life <= 0.0 {
+            if o.on(BUBBLES) && dt > 0.0 && o.rng.unit() < dt * 0.55 * (o.power[BUBBLES] + 0.3) {
+                b.r = 0.016 + 0.050 * o.rng.unit() * o.rng.unit()
+                b.at = o.at[BUBBLES].add(v3(o.rng.range(-0.10, 0.10), 0.02, o.rng.range(-0.10, 0.10)))
+                b.vel = v3(o.rng.range(-0.30, 0.30), 0.35 + 0.2 * o.rng.unit(), o.rng.range(-0.10, 0.40))
+                b.life = 8.0 + 9.0 * o.rng.unit()
+            } else { place(mut w, o.bubbles, i, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)); o.bubble[i] = b; continue }
+        }
+        any = true
+        b.life -= dt
+        let drift = v3(bxr.anim.noise(n.time * 0.35, i.to_u32()), bxr.anim.noise(n.time * 0.30, i.to_u32() + 40) * 0.6 + 0.10, bxr.anim.noise(n.time * 0.33, i.to_u32() + 80)).scale(0.13)
+        b.vel = b.vel.lerp(drift, bxr.anim.damp_factor(1.1, dt))
+        b.at = b.at.add(b.vel.scale(dt))
+        if b.at.y > 2.3 { b.vel.y -= dt * 0.5 }
+        let burst = b.life <= 0.0
+        for k in 0..4u64 { if n.touching[k] && b.at.distance(n.touch[k]) < b.r + 0.018 { burst = true; o.popped += 1; if k < 2 { w.haptic(k.to_u32(), 0.35, 14.0) } } }
+        if burst {
+            b.life = 0.0
+            w.sound(snd.pop, b.at, 0.7, std.f32.clamp(0.045 / b.r, 0.6, 2.4))
+            x.glint(b.at, v3(0.7, 0.8, 1.0), 6, b.r * 0.8, 0.006, 0.25, 0.5)
+        }
+        let wob = 1.0 + 0.05 * std.f32.sin(n.time * 5.0 + i.to_f32())
+        place(mut w, o.bubbles, i, b.at, math.Quat.IDENTITY, v3(b.r * wob, b.r / wob, b.r * wob))
+        dye(mut w, o.bubbles, i, glow_tint([v3(1.0, 0.85, 1.0), v3(0.8, 1.0, 1.0), v3(1.0, 1.0, 0.8)][i % 3]))
+        o.bubble[i] = b
+    }
+    w.show_first(o.bubbles, if any { BUBBLE_N } else { 0 })
+}
+
+/// Pops what a ray meets, for a page. True if there was something.
+pub fn Wonders.prick(mut o: Wonders, from: math.Vec3, dir: math.Vec3) -> bool {
+    for i in 0..BUBBLE_N {
+        let b = o.bubble[i]
+        if b.life <= 0.05 { continue }
+        let q = b.at.sub(from)
+        let t = q.dot(dir)
+        if t > 0.0 && q.sub(dir.scale(t)).length() < b.r + 0.006 { o.bubble[i].life = 0.0001; o.popped += 1; return true }
+    }
+    false
+}
+
+/// Something in the air for the cat to look at.
+pub fn Wonders.quarry(o: Wonders, time: f32) -> Option<math.Vec3> {
+    if o.k[FISH] > 0.3 { return .Some(o.fish_at(0, time)) }
+    if o.k[BUTTERFLIES] > 0.3 { return .Some(o.flutter_at(1, time)) }
+    if o.k[BUBBLES] > 0.3 { for b in o.bubble { if b.life > 0.0 { return .Some(b.at) } } }
+    if o.k[FIREFLIES] > 0.3 { return .Some(o.fly_at(3, time)) }
+    if o.k[ORRERY] > 0.3 { return .Some(o.planet_at(2, time)) }
+    .None
+}
+
+priv fn Wonders.fish_at(o: Wonders, i: u64, time: f32) -> math.Vec3 {
+    let s = i.to_f32()
+    let a = time * (0.42 + 0.10 * vary(i)) * (if i % 3 == 0 { -1.0 } else { 1.0 }) + s * 1.7
+    let r = 0.35 + 0.65 * vary(i + 30)
+    let q = v3(std.f32.cos(a) * r * 1.35, 1.36 + 0.38 * vary(i + 60) + 0.09 * std.f32.sin(a * 2.0 + s), -0.52 + std.f32.sin(a) * r * 0.42)
+    // They come up out of whatever they were in.
+    o.at[FISH].lerp(q, std.f32.smoothstep(0.0, 1.0, std.f32.clamp(o.age[FISH] * 0.5 - vary(i + 5) * 0.8, 0.0, 1.0)))
+}
+
+priv fn Wonders.flutter_at(o: Wonders, i: u64, time: f32) -> math.Vec3 {
+    let l = i.to_u32() + 200
+    let q = v3(bxr.anim.noise(time * 0.22, l) * 1.5, 1.45 + bxr.anim.noise(time * 0.31, l + 50) * 0.55, -0.50 + bxr.anim.noise(time * 0.25, l + 100) * 0.6)
+    let bob = v3(0.0, std.f32.sin(time * 5.0 + i.to_f32()) * 0.02, 0.0)
+    o.at[BUTTERFLIES].lerp(q, std.f32.smoothstep(0.0, 1.0, std.f32.clamp(o.age[BUTTERFLIES] * 0.5 - vary(i + 5) * 0.6, 0.0, 1.0))).add(bob)
+}
+
+priv fn Wonders.fly_at(o: Wonders, i: u64, time: f32) -> math.Vec3 {
+    let l = i.to_u32() + 400
+    let q = v3(bxr.anim.noise(time * 0.12, l) * 2.0, 1.30 + bxr.anim.noise(time * 0.16, l + 50) * 0.8, -0.35 + bxr.anim.noise(time * 0.14, l + 100) * 1.0)
+    o.at[FIREFLIES].lerp(q, std.f32.clamp(o.age[FIREFLIES] * 0.6 - vary(i + 5) * 0.6, 0.0, 1.0))
+}
+
+priv fn Wonders.planet_at(o: Wonders, i: u64, time: f32) -> math.Vec3 {
+    let r = 0.20 + i.to_f32() * 0.105
+    let a = time * 0.9 / (1.0 + i.to_f32() * 0.42) + i.to_f32() * 1.9
+    let mid = v3(0.0, 1.72, -0.42)
+    let grown = std.f32.clamp(o.age[ORRERY] * 0.5, 0.0, 1.0)
+    mid.add(v3(std.f32.cos(a) * r, std.f32.sin(a) * r * 0.16, std.f32.sin(a) * r * 0.62).scale(grown))
+}
+
+priv fn Wonders.show_animals(mut o: Wonders, mut w: bxr.World, n: Now) {
+    let k = o.k[FISH]
+    if k > 0.01 {
+        for i in 0..FISHES {
+            let q = o.fish_at(i, n.time)
+            let ahead = o.fish_at(i, n.time + 0.05).sub(q)
+            let turn = bxr.anim.look_rotation(ahead, math.Vec3.Y).mul(math.Quat.from_rotation_y(std.f32.sin(n.time * 13.0 + i.to_f32()) * 0.28))
+            place(mut w, o.fish, i, q, turn, math.Vec3.splat(k * (0.9 + 0.8 * vary(i + 3))))
+            dye(mut w, o.fish, i, glow_tint(v3(0.75 + 0.2 * vary(i), 0.03 + 0.12 * vary(i + 9), 0.02)))
+        }
+    }
+    w.show_first(o.fish, if k > 0.01 { FISHES } else { 0 })
+    let k = o.k[BUTTERFLIES]
+    if k > 0.01 {
+        for i in 0..FLUTTERS {
+            let q = o.flutter_at(i, n.time)
+            let ahead = o.flutter_at(i, n.time + 0.08).sub(q)
+            let turn = bxr.anim.look_rotation(v3(ahead.x, ahead.y * 0.3, ahead.z), math.Vec3.Y)
+            let flap = std.f32.sin(n.time * 17.0 + i.to_f32() * 2.0) * 0.95 + 0.25
+            for s in 0..2u64 {
+                let side: f32 = if s == 0 { -1.0 } else { 1.0 }
+                // A wing is a leaf that grows out to the side.
+                let r = turn.mul(math.Quat.from_rotation_z(side * flap)).mul(math.Quat.from_rotation_y(side * 1.35))
+                let size = k * (0.028 + 0.018 * vary(i + 13))
+                place(mut w, o.wings, i * 2 + s, q, r, v3(size * 1.5, size, size))
+                dye(mut w, o.wings, i * 2 + s, glow_tint([v3(1.0, 0.25, 0.15), v3(1.0, 0.65, 0.1), v3(0.4, 0.45, 1.0), v3(1.0, 0.95, 0.85)][i % 4].scale(1.5)))
+            }
+        }
+    }
+    w.show_first(o.wings, if k > 0.01 { FLUTTERS * 2 } else { 0 })
+    let k = o.k[FIREFLIES]
+    if k > 0.01 {
+        let p = w.params(o.flies)
+        for i in 0..GLOWFLIES { p[i] = 1.2 }
+        for i in 0..GLOWFLIES {
+            let on = std.f32.max(std.f32.sin(n.time * (1.2 + vary(i)) + i.to_f32() * 2.0), 0.0) * 0.9 + 0.1
+            place(mut w, o.flies, i, o.fly_at(i, n.time), math.Quat.IDENTITY, math.Vec3.splat(0.013 * k))
+            dye(mut w, o.flies, i, glow_tint(v3(0.75, 1.0, 0.25).scale(on * k)))
+        }
+    }
+    w.show_first(o.flies, if k > 0.01 { GLOWFLIES } else { 0 })
+}
+
+priv fn Wonders.show_frogs(mut o: Wonders, mut w: bxr.World, snd: Sounds, n: Now) {
+    let any = false
+    for i in 0..HOPPERS {
+        let h = o.hopper[i]
+        if h.life <= 0.0 {
+            if o.on(FROG_RAIN) && n.dt > 0.0 && o.rng.unit() < n.dt * 0.8 {
+                h = Hopper { at: v3(o.rng.range(-1.0, 1.0), 2.9, o.rng.range(-0.85, 0.25)), vel: v3(0.0, -0.5, 0.0), yaw: o.rng.unit() * 6.0, life: 9.0, wait: 0.5 }
+            } else {
+                for b in o.frogs { place(mut w, b, i, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)) }
+                o.hopper[i] = h
+                continue
+            }
+        }
+        any = true
+        h.life -= n.dt
+        let floor = ground_below(h.at.add(v3(0.0, 0.03, 0.0))) + 0.020
+        if h.down {
+            h.wait -= n.dt
+            if h.wait <= 0.0 {
+                h.down = false
+                h.yaw += o.rng.range(-0.8, 0.8)
+                let go = math.Quat.from_rotation_y(h.yaw).mul_vec3(v3(0.0, 0.0, -0.55))
+                h.vel = v3(go.x, 1.7 + 0.8 * o.rng.unit(), go.z)
+                if o.rng.unit() < 0.5 { w.sound(snd.croak, h.at, 0.35, 0.8 + 0.7 * o.rng.unit()) }
+            }
+        } else {
+            h.vel.y -= 7.0 * n.dt
+            h.at = h.at.add(h.vel.scale(n.dt))
+            if h.at.y < floor && h.vel.y < 0.0 {
+                h.at.y = floor
+                h.down = true
+                h.wait = 0.3 + 1.2 * o.rng.unit()
+                w.sound(snd.splat, h.at, 0.35, 1.0 + 0.5 * o.rng.unit())
+            }
+        }
+        let squash = if h.down { 0.92 + 0.08 * std.f32.min(n.time.fract() + 0.3, 1.0) } else { 1.12 }
+        let grow = std.f32.clamp(h.life * 1.5, 0.0, 1.0)
+        for b in o.frogs { place(mut w, b, i, h.at, math.Quat.from_rotation_y(h.yaw).mul(math.Quat.from_rotation_x(if h.down { 0.0 } else { std.f32.clamp(h.vel.y * 0.2, -0.5, 0.6) })), v3(1.0 / squash, squash, 1.0).scale(grow)) }
+        dye(mut w, o.frogs[0], i, tint([0x6fae2cu32, 0x3f9a6a, 0xb07a2c, 0x4a70b0][i % 4]))
+        dye(mut w, o.frogs[1], i, tint(0xe8c04a))
+        dye(mut w, o.frogs[2], i, tint(0x14100c))
+        o.hopper[i] = h
+    }
+    for b in o.frogs { w.show_first(b, if any { HOPPERS } else { 0 }) }
+}
+
+priv fn Wonders.show_plants(mut o: Wonders, mut w: bxr.World, n: Now) {
+    let money = o.k[MONEY]
+    let lamps = o.k[LAMPS]
+    let vines = o.k[VINES] * std.f32.min(o.power[VINES] + 0.1, 1.0)
+    let all = std.f32.max(vines, std.f32.max(money * 0.62, lamps * 0.40))
+    // Grows from the cauldron outwards, and shrinks the same way.
+    let reach = all * NODES.to_f32() * 1.02
+    if all > 0.01 {
+        for v in 0..VINE_N { for j in 0..NODES {
+            let i = v * NODES + j
+            let grown = std.f32.clamp(reach - j.to_f32(), 0.0, 1.0)
+            if j + 1 >= NODES || grown <= 0.0 { place(mut w, o.stems, i, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)); continue }
+            let a = o.node[i]
+            let run = o.node[i + 1].sub(a)
+            let thick = 0.0058 * (1.0 - 0.75 * j.to_f32() / NODES.to_f32()) * grown
+            place(mut w, o.stems, i, a, math.Quat.from_rotation_arc(math.Vec3.Z, run.normalize_or_zero()), v3(thick, thick * 0.92, run.length() * grown * 1.03))
+        } }
+        for i in 0..VINE_LEAVES {
+            let v = i % VINE_N
+            let t = (i / VINE_N).to_f32() / (VINE_LEAVES / VINE_N).to_f32() * (NODES - 1).to_f32()
+            let j = t.to_u64()
+            let k = std.f32.clamp((reach - t) * 0.7, 0.0, 1.0)
+            if k <= 0.0 { place(mut w, o.leaves, i, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)); continue }
+            let a = o.node[v * NODES + j]
+            let b = o.node[v * NODES + std.num.min(j + 1, NODES - 1)]
+            let run = b.sub(a).normalize_or_zero()
+            let side = run.cross(math.Vec3.Y).scale(if i % 2 == 0 { 1.0 } else { -1.0 })
+            let sway = std.f32.sin(n.time * 1.4 + i.to_f32()) * 0.12
+            let out = side.scale(0.8).add(v3(vary(i) - 0.5, 0.55 + sway + 0.5 * vary(i + 5), vary(i + 9) - 0.2)).add(run.scale(0.4))
+            let size = (0.030 + 0.042 * vary(i + 77)) * k
+            place(mut w, o.leaves, i, a.lerp(b, t.fract()), bxr.anim.look_rotation(out.neg(), math.Vec3.Y), math.Vec3.splat(size))
+            dye(mut w, o.leaves, i, bxr.rgba(0.45 + 0.4 * vary(i + 1), 0.75 + 0.25 * vary(i + 2), 0.35, 1.0))
+        }
+    }
+    w.show_first(o.stems, if all > 0.01 { VINE_N * NODES } else { 0 })
+    w.show_first(o.leaves, if all > 0.01 { VINE_LEAVES } else { 0 })
+    if money > 0.01 {
+        for i in 0..COINS {
+            let q = o.node[(i % VINE_N) * NODES + 1 + (i / VINE_N) * 2]
+            let k = std.f32.clamp(money * 2.2 - vary(i) * 1.2, 0.0, 1.0)
+            let swing = std.f32.sin(n.time * 2.0 + i.to_f32() * 1.3) * 0.5
+            let hang = q.add(v3((vary(i + 3) - 0.5) * 0.08, 0.045 + 0.05 * vary(i + 6), (vary(i + 8) - 0.5) * 0.08))
+            place(mut w, o.coins, i, hang, math.Quat.from_rotation_y(n.time * 0.6 + i.to_f32()).mul(math.Quat.from_rotation_x(std.f32.HALF_PI + swing * 0.3)), math.Vec3.splat(k * 0.8 + 0.001))
+            dye(mut w, o.coins, i, tint(0xffd24a))
+        }
+    }
+    w.show_first(o.coins, if money > 0.01 { COINS } else { 0 })
+    if lamps > 0.01 {
+        for i in 0..CAPS {
+            let q = o.heap_at[i * 2]
+            let k = std.f32.clamp(lamps * 2.0 - vary(i + 4), 0.0, 1.0)
+            let size = k * (0.8 + 1.5 * vary(i + 14)) + 0.001
+            let lean = math.Quat.from_rotation_y(i.to_f32()).mul(math.Quat.from_rotation_z((vary(i + 2) - 0.5) * 0.5))
+            for b in o.caps { place(mut w, b, i, q.add(v3(0.0, 0.030 * size, 0.0)), lean, math.Vec3.splat(size)) }
+            let beat = 0.75 + 0.25 * std.f32.sin(n.time * 1.8 + i.to_f32())
+            dye(mut w, o.caps[0], i, glow_tint([v3(1.0, 1.0, 1.0), v3(2.4, 0.55, 0.6), v3(1.6, 0.5, 2.4)][i % 3].scale(beat)))
+            dye(mut w, o.caps[1], i, tint(0xe8f4e0))
+        }
+    }
+    for b in o.caps { w.show_first(b, if lamps > 0.01 { CAPS } else { 0 }) }
+}
+
+priv fn Wonders.show_eyes(mut o: Wonders, mut w: bxr.World, n: Now) {
+    let k = o.k[EYES]
+    let many = if k > 0.01 { std.num.min((EYE_N.to_f32() * std.f32.min(o.power[EYES] + 0.1, 1.0)).to_u64(), EYE_N) } else { 0 }
+    for i in 0..many {
+        // Out of step, or it would look like one large animal.
+        let blink = ((n.time + vary(i) * 9.0) % (3.0 + vary(i + 3) * 3.0)) < 0.13
+        let open = std.f32.clamp(k * 2.0 - vary(i + 8), 0.0, 1.0) * (if blink { 0.08 } else { 1.0 })
+        let size = 0.55 + 0.55 * vary(i + 21)
+        let turn = bxr.anim.look_rotation(n.head.sub(o.eye_at[i]), math.Vec3.Y)
+        for b in o.eyes { place(mut w, b, i, o.eye_at[i], turn, v3(size, size * open + 0.001, size)) }
+        dye(mut w, o.eyes[0], i, tint(0xf6efe2))
+        dye(mut w, o.eyes[1], i, tint([0x2f8f86u32, 0xb8862c, 0x7a3a2a, 0x4a6fb0][i % 4]))
+        dye(mut w, o.eyes[2], i, tint(0x0c0a0a))
+    }
+    for b in o.eyes { w.show_first(b, many) }
+}
+
+priv fn Wonders.orb_at(o: Wonders, n: Now) -> math.Vec3 {
+    let whole = finding(SUNSET).long
+    let t = std.f32.clamp(o.age[SUNSET] / whole, 0.0, 1.0)
+    let _ = n
+    v3(-0.55 + t * 0.55, 1.95 - t * t * 0.95, -0.72 + t * 0.10)
+}
+
+priv fn Wonders.show_sky(mut o: Wonders, mut w: bxr.World, mut x: Fx, snd: Sounds, n: Now) {
+    let k = o.k[SUNSET]
+    let sun = o.k[ORRERY]
+    w.set_shown(o.orb, k > 0.01 || sun > 0.01)
+    if k > 0.01 {
+        w.set_pos(o.orb, o.orb_at(n))
+        w.set_scale(o.orb, math.Vec3.splat(0.17 * k))
+        w.set_color(o.orb, glow_tint(v3(1.0, 0.42, 0.12)))
+        w.set_param(o.orb, 1.5)
+    } else if sun > 0.01 {
+        w.set_pos(o.orb, v3(0.0, 1.72, -0.42))
+        w.set_scale(o.orb, math.Vec3.splat(0.13 * sun))
+        w.set_color(o.orb, glow_tint(v3(1.0, 0.72, 0.25)))
+        w.set_param(o.orb, 1.4)
+    }
+    if sun > 0.01 {
+        for i in 0..7u64 {
+            let r = [0.014f32, 0.020, 0.022, 0.017, 0.046, 0.036, 0.026][i] * sun
+            place(mut w, o.planets, i, o.planet_at(i, n.time), math.Quat.from_rotation_y(n.time), math.Vec3.splat(r))
+            dye(mut w, o.planets, i, tint([0xb8a088u32, 0xe8c078, 0x4a90c8, 0xd05a30, 0xd8a878, 0xe8d0a0, 0x78c0c8][i], 1.6))
+        }
+        w.set_pos(o.ring, o.planet_at(5, n.time))
+        w.set_rot(o.ring, math.Quat.from_rotation_z(0.42))
+        w.set_scale(o.ring, math.Vec3.splat(0.036 * sun))
+    }
+    w.set_shown(o.ring, sun > 0.01)
+    w.show_first(o.planets, if sun > 0.01 { 7 } else { 0 })
+
+    let dark = std.f32.max(o.k[DARK] * std.f32.min(o.power[DARK] + 0.1, 1.0), std.f32.max(sun, o.k[GREAT_WORK] * 0.8))
+    if dark > 0.05 {
+        for i in 0..STARS {
+            let a = vary(i + 71) * std.f32.TAU
+            let up = 0.10 + 0.88 * vary(i + 171)
+            let r = std.f32.sqrt(1.0 - up * up) * 2.15
+            let q = v3(MIDDLE.x + std.f32.cos(a) * r, 1.35 + up * 1.45, MIDDLE.z - 0.35 + std.f32.sin(a) * r)
+            let on = 0.55 + 0.45 * std.f32.sin(n.time * (1.0 + 2.0 * vary(i)) + i.to_f32())
+            place(mut w, o.stars, i, q, math.Quat.IDENTITY, math.Vec3.splat((0.0022 + 0.0040 * vary(i + 5) * vary(i + 6)) * dark))
+            dye(mut w, o.stars, i, glow_tint(v3(0.75 + 0.25 * vary(i + 30), 0.82, 0.85 + 0.15 * vary(i + 31)).scale(on)))
+        }
+    }
+    w.show_first(o.stars, if dark > 0.05 { STARS } else { 0 })
+
+    let k = o.k[RAINBOW]
+    if k > 0.01 {
+        let hues = [v3(1.0, 0.10, 0.06), v3(1.0, 0.42, 0.04), v3(0.95, 0.85, 0.08), v3(0.12, 0.85, 0.18), v3(0.10, 0.40, 1.0), v3(0.52, 0.16, 0.95)]
+        let grown = std.f32.clamp(o.age[RAINBOW] * 0.7, 0.0, 1.0)
+        for b in 0..BANDS { for i in 0..BOW {
+            let k0 = i.to_f32() / BOW.to_f32()
+            let j = b * BOW + i
+            if k0 > grown { place(mut w, o.bow, j, v3(0.0, -50.0, 0.0), math.Quat.IDENTITY, math.Vec3.splat(0.001)); continue }
+            let q = bow_at(b, k0)
+            let run = bow_at(b, (i + 1).to_f32() / BOW.to_f32()).sub(q)
+            place(mut w, o.bow, j, q, math.Quat.from_rotation_arc(math.Vec3.Z, run.normalize_or_zero()), v3(0.0125, 0.0125, run.length() * 1.02))
+            dye(mut w, o.bow, j, glow_tint(hues[b].scale(k)))
+        } }
+    }
+    w.show_first(o.bow, if k > 0.01 { BANDS * BOW } else { 0 })
+
+    let k = o.k[THUNDER]
+    if k > 0.01 {
+        for i in 0..PUFFS {
+            let a = i.to_f32() * 2.4
+            let r = 0.035 * std.f32.sqrt(i.to_f32())
+            let size = (0.115 - r * 0.42) * k * (1.0 + 0.05 * std.f32.sin(n.time * 1.3 + i.to_f32()))
+            place(mut w, o.cloud, i, o.over_pot_cloud().add(v3(std.f32.cos(a) * r * 1.9, 0.09 + 0.025 * vary(i), std.f32.sin(a) * r * 1.1)), math.Quat.IDENTITY, v3(size, size * 0.72, size))
+            let lit = 1.0 + x.flash * 5.0
+            dye(mut w, o.cloud, i, glow_tint(math.Vec3.splat(lit)))
+        }
+    }
+    w.show_first(o.cloud, if k > 0.01 { PUFFS } else { 0 })
+
+    // Foam that comes over the rim, crosses the bench and drops off the edge.
+    let k = o.k[VOLCANO]
+    if k > 0.01 {
+        for i in 0..FOAMS {
+            let a = i.to_f32() * 2.39996
+            let t = ((n.time * 0.30 + vary(i + 60)) % 1.0)
+            let out = v3(std.f32.cos(a), 0.0, std.f32.sin(a))
+            let r = 0.150 + t * (0.42 + 0.35 * vary(i + 2))
+            let q = POT.add(out.scale(r))
+            let over = std.f32.clamp((r - 0.172) / 0.05, 0.0, 1.0)
+            q.y = TOP + 0.27 * (1.0 - over * over) + 0.012
+            if q.z > BENCH.z + HALF_DEEP { let d = q.z - BENCH.z - HALF_DEEP; q.y = TOP - d * d * 22.0; q.z = BENCH.z + HALF_DEEP + 0.02 }
+            let size = (0.014 + 0.020 * vary(i + 90)) * k * std.f32.min((1.0 - t) * 4.0, 1.0) + 0.0001
+            place(mut w, o.foam, i, q, math.Quat.IDENTITY, v3(size, size * 0.82, size))
+            dye(mut w, o.foam, i, glow_tint(v3(0.62, 0.58, 0.60)))
+        }
+    }
+    w.show_first(o.foam, if k > 0.01 { FOAMS } else { 0 })
+    let _ = snd
+}
+
+/// Both ends of it are in this room.
+priv fn bow_at(band: u64, t: f32) -> math.Vec3 {
+    let a = v3(POT.x, POT.y + 0.22, POT.z)
+    let b = v3(1.55, 0.02, -0.10)
+    let mid = a.lerp(b, 0.5)
+    let wide = a.distance(b) * 0.5 - band.to_f32() * 0.023
+    let along = b.sub(a).normalize_or_zero()
+    let up = v3(0.10, 1.0, 0.0).normalize_or_zero()
+    let s = std.f32.PI * t
+    mid.sub(along.scale(std.f32.cos(s) * wide)).add(up.scale(std.f32.sin(s) * wide * 1.15))
+}
+
+/// She comes along behind the bench, bends over the pot, and nods.
+priv fn Wonders.show_ghost(mut o: Wonders, mut w: bxr.World, n: Now) {
+    let k = o.k[GHOST]
+    for e in o.ghost { w.set_shown(e, k > 0.01) }
+    if k <= 0.01 { return }
+    let t = o.age[GHOST]
+    let come = std.f32.smoothstep(0.0, 1.0, std.f32.clamp((t - 0.5) / 7.0, 0.0, 1.0))
+    let go = std.f32.smoothstep(0.0, 1.0, std.f32.clamp((t - 17.0) / 6.0, 0.0, 1.0))
+    let x = 1.9 - 1.72 * come - 2.0 * go
+    let at_pot = come * (1.0 - go)
+    let bob = std.f32.sin(n.time * 1.1) * 0.02
+    let foot = v3(x, 0.05 + bob, -1.42)
+    let bow = at_pot * (0.16 + 0.10 * std.f32.max(std.f32.sin((t - 8.0) * 2.2), 0.0) * (if t > 9.0 && t < 13.0 { 1.0 } else { 0.0 }))
+    let turn = math.Quat.from_rotation_y((1.0 - at_pot) * (if go > 0.0 { -1.0 } else { -1.2 })).mul(math.Quat.from_rotation_x(bow))
+    let see = std.f32.min(k, 1.0)
+    let parts = [v3(0.0, 0.0, 0.0), v3(0.0, 1.60, 0.03), v3(-0.20, 1.14, 0.22), v3(0.20, 1.14, 0.22)]
+    for i in 0..4u64 {
+        w.set_pos(o.ghost[i], foot.add(turn.mul_vec3(parts[i])))
+        w.set_rot(o.ghost[i], turn)
+        w.set_scale(o.ghost[i], if i < 2 { math.Vec3.ONE } else { v3(0.036, 0.022, 0.060) })
+        w.set_color(o.ghost[i], glow_tint(math.Vec3.splat(see)))
+    }
+}

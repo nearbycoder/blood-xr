@@ -1,0 +1,193 @@
+/// The menu: ordinary panels, pointed at and pressed, or poked. A press counts when the trigger comes up over
+/// the button it went down on, and not from a trigger that was already down when the screen came.
+namespace apothecary
+
+@derive(Copy, Eq)
+pub enum Screen { None, Main, Help, Settings, Confirm }
+
+@derive(Copy, Eq)
+pub enum Act { Nothing, Resume, Tidy, Help, Settings, Back, AskEmpty, Empty, Bring, Sizes, Flashes, Naughty, Corner }
+
+const SCREENS: u64 = 4
+/// Nothing is pressed this soon after a screen changes, in seconds.
+const HUSH: f32 = 0.25
+
+/// What the settings screen shows.
+@derive(Copy)
+pub struct Wishes {
+    /// The size of the person may change.
+    pub sizes: bool = true
+    /// Flashes of light at full strength.
+    pub flashes: bool = true
+    /// The cat may push things off the bench.
+    pub naughty: bool = true
+}
+
+@derive(Copy)
+priv struct Wire { screen: Screen, id: bxr.ui.Id, act: Act }
+
+pub struct Menu {
+    pub screen: Screen = .None
+    since: f32 = 0.0
+    armed: [bool; 2] = [false; 2]
+    panels: Vec<bxr.ui.Panel>
+    wires: Vec<Wire>
+    corner: bxr.ui.Panel
+    corner_shown: bool = false
+    corner_id: bxr.ui.Id
+    count: bxr.ui.Id
+    wishes: [bxr.ui.Id; 3]
+    lines: Vec<bxr.interact.Beam>
+    pose: bxr.input.Pose
+}
+
+/// Cream on tea-brown, with brass edges.
+pub fn page_theme() -> bxr.ui.Theme {
+    bxr.ui.Theme {
+        surface: 0x2a1a12, rim: 0xb88a44, ink: 0xf8ecd2, muted: 0xd0bc98, raised: 0x4a2f20, hover: 0x6e4730, edge: 0x140b07, edge_hover: 0xe0b060
+        track: 0x8c7a52, fill: 0xb3402a, thumb: 0xf8ecd2, primary: 0x9e2a20, primary_hover: 0xc63e2c, primary_edge: 0x3a0f0b
+        title: 0.030, body: 0.0190, note: 0.0150, radius: 0.022, control_radius: 0.014, control: 0.070
+    }
+}
+
+pub fn Menu.new(mut w: bxr.World, kit: bxr.ui.Kit, look: bxr.interact.Look) -> Menu {
+    let style = bxr.ui.PanelStyle { width: 0.56, padding: 0.038, gap: 0.017 }
+    let panels: Vec<bxr.ui.Panel> = []
+    let wires: Vec<Wire> = []
+
+    let p = bxr.ui.Panel.new(kit, style)
+    p.align(p.title("Apothecary"), .Center)
+    let count = p.note("00 of 00 found so far, and more")
+    p.align(count, .Center)
+    wires.push(Wire { screen: .Main, id: p.primary("Back to the bench"), act: .Resume })
+    wires.push(Wire { screen: .Main, id: p.button("Put the room in order"), act: .Tidy })
+    wires.push(Wire { screen: .Main, id: p.button("How it works"), act: .Help })
+    wires.push(Wire { screen: .Main, id: p.button("Settings"), act: .Settings })
+    wires.push(Wire { screen: .Main, id: p.button("Bring the bench here"), act: .Bring })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.82, gap: 0.013, ..style })
+    let _ = p.title("How it works")
+    for s in [
+        "Drop or pour anything into the pot, or a glass, or on the floor."
+        "Two of a kind do something. Two different things do something else."
+        "Stir it, warm it or shake it, and it won't take so long."
+        "The mortar makes two of one. A cork keeps it in, for a while."
+        "Dip a glass in the pot to take some along. Throw it, if you like."
+        "The bell puts the room in order. The book remembers the rest."
+        "On a page: drag things, click to toss them in, R or the wheel tilts."
+    ] { let _ = p.note(s) }
+    wires.push(Wire { screen: .Help, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, style)
+    let _ = p.title("Settings")
+    let sizes = p.toggle("Potions may change my size", true)
+    let flashes = p.toggle("Bright flashes", true)
+    let naughty = p.toggle("The cat may push things off", true)
+    wires.push(Wire { screen: .Settings, id: sizes, act: .Sizes })
+    wires.push(Wire { screen: .Settings, id: flashes, act: .Flashes })
+    wires.push(Wire { screen: .Settings, id: naughty, act: .Naughty })
+    wires.push(Wire { screen: .Settings, id: p.button("Forget everything found"), act: .AskEmpty })
+    wires.push(Wire { screen: .Settings, id: p.primary("Back"), act: .Back })
+    panels.push(p)
+
+    p = bxr.ui.Panel.new(kit, style)
+    p.align(p.title("Empty the book?"), .Center)
+    p.align(p.note("Every drawing in it goes."), .Center)
+    wires.push(Wire { screen: .Confirm, id: p.primary("Keep it"), act: .Back })
+    wires.push(Wire { screen: .Confirm, id: p.button("Empty it"), act: .Empty })
+    panels.push(p)
+
+    let corner = bxr.ui.Panel.new(kit, bxr.ui.PanelStyle { width: 0.105, padding: 0.010 })
+    let corner_id = corner.button("☰")
+    let away = still(v3(0.0, -50.0, 0.0))
+    for i in 0..panels.len() { panels[i].build(mut w, away); panels[i].show(mut w, false) }
+    corner.build(mut w, away)
+    corner.show(mut w, false)
+    let lines: Vec<bxr.interact.Beam> = [bxr.interact.Beam.new(mut w, look), bxr.interact.Beam.new(mut w, look)]
+    Menu { panels, wires, corner, corner_id, count, wishes: [sizes, flashes, naughty], lines, pose: away }
+}
+
+priv fn index(s: Screen) -> u64 { match s { .None => SCREENS, .Main => 0, .Help => 1, .Settings => 2, .Confirm => 3 } }
+
+pub fn Menu.up(m: Menu) -> bool { m.screen != .None }
+
+pub fn Menu.open(mut m: Menu, mut w: bxr.World, s: Screen) {
+    if m.up() { m.panels[index(m.screen)].show(mut w, false) }
+    m.screen = s
+    m.since = 0.0
+    m.armed = [false; 2]
+    if m.up() {
+        m.panels[index(s)].place(m.pose)
+        m.panels[index(s)].show(mut w, true)
+    } else { for i in 0..2u64 { m.lines[i].hide(mut w) } }
+}
+
+pub fn Menu.extent(m: Menu) -> math.Vec2 { if m.up() { m.panels[index(m.screen)].extent() } else { math.Vec2.ZERO } }
+
+pub fn Menu.place(mut m: Menu, pose: bxr.input.Pose) {
+    if m.pose.pos == pose.pos && m.pose.rot == pose.rot { return }
+    m.pose = pose
+    if m.up() { m.panels[index(m.screen)].place(pose) }
+}
+
+pub fn Menu.set_corner(mut m: Menu, mut w: bxr.World, on: bool, pose: bxr.input.Pose) {
+    if on { m.corner.place(pose) }
+    if m.corner_shown != on { m.corner.show(mut w, on) }
+    m.corner_shown = on
+}
+
+pub fn Menu.show_state(mut m: Menu, mut w: bxr.World, s: Wishes, found: Found) {
+    m.panels[2].set_on(m.wishes[0], s.sizes)
+    m.panels[2].set_on(m.wishes[1], s.flashes)
+    m.panels[2].set_on(m.wishes[2], s.naughty)
+    let n = found.count()
+    m.panels[0].set_text(mut w, m.count, "$n of $FINDINGS found")
+}
+
+/// Whether a ray meets the corner button.
+pub fn Menu.over_corner(m: Menu, from: math.Vec3, dir: math.Vec3) -> bool { m.corner_shown && m.corner.hit(from, dir).is_some() }
+
+/// Feeds both hands to whatever is on show, and says what was pressed.
+pub fn Menu.step(mut m: Menu, mut w: bxr.World, actors: [bxr.interact.Actor; 2], eye: math.Vec3, blend: u32, beams: bool, dt: f32) -> Act {
+    m.since += dt
+    let out: Act = .Nothing
+    if m.corner_shown {
+        for i in 0..2u64 {
+            let a = actors[i]
+            if !a.active { continue }
+            if m.corner.pointer_from(i, a.aim.pos, a.aim.forward(), a.select.held) is .Some(e) {
+                m.corner.feedback(mut w, e, 9)
+                if e is .Click(_) { out = .Corner }
+            }
+        }
+        m.corner.update(mut w, dt, blend)
+    }
+    if !m.up() { return out }
+    let k = index(m.screen)
+    for i in 0..2u64 {
+        let a = actors[i]
+        if !a.active {
+            let _ = m.panels[k].pointer_from(i, a.aim.pos, m.pose.rot.mul_vec3(math.Vec3.Z), false)
+            m.lines[i].hide(mut w)
+            continue
+        }
+        if !a.select.held && m.since > HUSH { m.armed[i] = true }
+        let pressed = a.select.held && m.armed[i]
+        let event = m.panels[k].pointer_from(i, a.aim.pos, a.aim.forward(), pressed)
+        if beams && event is .None { event = m.panels[k].poke_from(i, a.tip) }
+        if event is .Some(e) {
+            m.panels[k].feedback(mut w, e, if beams { i.to_u32() } else { 9 })
+            let hit: Option<bxr.ui.Id> = match e { .Click(id) => .Some(id), .Toggle { id, .. } => .Some(id), _ => .None }
+            if hit is .Some(id) { for wire in m.wires { if wire.screen == m.screen && wire.id == id { out = wire.act } } }
+        }
+        if beams {
+            let far = m.panels[k].hit(a.aim.pos, a.aim.forward())
+            let end = a.aim.pos.add(a.aim.forward().scale(far ?? 0.7))
+            m.lines[i].show(mut w, eye, a.aim.point(v3(0.0, 0.0, -0.05)), end, m.pose.rot.mul_vec3(math.Vec3.Z), 0xffb0_dcff, pressed)
+        }
+    }
+    m.panels[k].update(mut w, dt, blend)
+    out
+}

@@ -1,0 +1,81 @@
+/// Soft bodies out of tapered limbs that run into each other, for whatever is alive.
+namespace apothecary
+
+/// From `a` to `b`, this thick at each end.
+@derive(Copy)
+pub struct Round { pub a: math.Vec3, pub b: math.Vec3, pub ra: f32, pub rb: f32 }
+
+priv fn blend_of(all: [Round], p: math.Vec3, soft: f32) -> f32 {
+    let d: f32 = 9.0
+    for l in all {
+        let ab = l.b.sub(l.a)
+        let n = ab.dot(ab)
+        let t = if n < 0.0000001 { 0.0 } else { std.f32.clamp(p.sub(l.a).dot(ab) / n, 0.0, 1.0) }
+        let e = p.sub(l.a.add(ab.scale(t))).length() - (l.ra + (l.rb - l.ra) * t)
+        let h = std.f32.max(soft - (d - e).abs(), 0.0) / soft
+        d = std.f32.min(d, e) - h * h * soft * 0.25
+    }
+    d
+}
+
+/// One closed skin round all of them. `grain` is the size of its cells.
+pub fn smooth(all: [Round], soft: f32, grain: f32) -> bxr.geo.Mesh {
+    let lo = math.Vec3.splat(9.0)
+    let hi = math.Vec3.splat(-9.0)
+    for l in all {
+        let r = math.Vec3.splat(std.f32.max(l.ra, l.rb) + grain * 3.0)
+        lo = lo.min(l.a.sub(r)).min(l.b.sub(r))
+        hi = hi.max(l.a.add(r)).max(l.b.add(r))
+    }
+    let nx = ((hi.x - lo.x) / grain).to_u64() + 2
+    let ny = ((hi.y - lo.y) / grain).to_u64() + 2
+    let nz = ((hi.z - lo.z) / grain).to_u64() + 2
+    let field: Vec<f32> = Vec.with_capacity(nx * ny * nz)
+    for z in 0..nz { for y in 0..ny { for x in 0..nx {
+        field.push(blend_of(all, lo.add(v3(x.to_f32(), y.to_f32(), z.to_f32()).scale(grain)), soft))
+    } } }
+    let at: Vec<u32> = Vec.filled(nx * ny * nz, 0u32)
+    let m = bxr.geo.Mesh.new()
+    let steps = [1u64, nx, nx * ny]
+    let e = grain * 0.3
+    for z in 0..nz - 1 { for y in 0..ny - 1 { for x in 0..nx - 1 {
+        let c = (z * ny + y) * nx + x
+        let sum = math.Vec3.ZERO
+        let n: f32 = 0.0
+        for k in 0..12u64 {
+            let axis = k / 4
+            let corner = [0u64, 0, 0]
+            corner[(axis + 1) % 3] = k & 1
+            corner[(axis + 2) % 3] = (k >> 1) & 1
+            let i = c + corner[0] + corner[1] * nx + corner[2] * nx * ny
+            let a = field[i]
+            let b = field[i + steps[axis]]
+            if (a < 0.0) == (b < 0.0) { continue }
+            let p = [corner[0].to_f32(), corner[1].to_f32(), corner[2].to_f32()]
+            p[axis] = a / (a - b)
+            sum = sum.add(v3(p[0], p[1], p[2]))
+            n += 1.0
+        }
+        if n == 0.0 { continue }
+        let p = lo.add(v3(x.to_f32(), y.to_f32(), z.to_f32()).add(sum.scale(1.0 / n)).scale(grain))
+        let out = v3(
+            blend_of(all, p.add(v3(e, 0.0, 0.0)), soft) - blend_of(all, p.sub(v3(e, 0.0, 0.0)), soft)
+            blend_of(all, p.add(v3(0.0, e, 0.0)), soft) - blend_of(all, p.sub(v3(0.0, e, 0.0)), soft)
+            blend_of(all, p.add(v3(0.0, 0.0, e)), soft) - blend_of(all, p.sub(v3(0.0, 0.0, e)), soft),
+        ).normalize_or_zero()
+        at[c] = m.vertex(p.sub(out.scale(blend_of(all, p, soft))), out, 1.0, 0.0) + 1
+    } } }
+    for z in 1..nz - 1 { for y in 1..ny - 1 { for x in 1..nx - 1 {
+        let c = (z * ny + y) * nx + x
+        for axis in 0..3u64 {
+            let inside = field[c] < 0.0
+            if inside == (field[c + steps[axis]] < 0.0) { continue }
+            let u = steps[(axis + 1) % 3]
+            let v = steps[(axis + 2) % 3]
+            let q = [at[c - u - v], at[c - v], at[c], at[c - u]]
+            if q[0] == 0 || q[1] == 0 || q[2] == 0 || q[3] == 0 { continue }
+            if inside { m.triangle(q[0] - 1, q[1] - 1, q[2] - 1); m.triangle(q[0] - 1, q[2] - 1, q[3] - 1) } else { m.triangle(q[0] - 1, q[2] - 1, q[1] - 1); m.triangle(q[0] - 1, q[3] - 1, q[2] - 1) }
+        }
+    } } }
+    m
+}

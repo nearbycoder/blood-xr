@@ -1,0 +1,706 @@
+/// What hands do to things, and what things do to each other: grabbing, throwing, pouring, dipping, grinding,
+/// corking and breaking.
+namespace apothecary
+
+/// Faster than this, in metres a second, glass breaks on what it hits.
+const BREAKS_AT: f32 = 2.5
+/// How fast a mouth fills when it is held under, in litres a second.
+const DIP_RATE: f32 = 0.45
+
+fn capped(v: math.Vec3, most: f32) -> math.Vec3 {
+    let n = v.length()
+    if n > most { v.scale(most / n) } else { v }
+}
+
+/// A trigger grabs as well as the grip does: people try either. A controller holds things in the glove's
+/// curled fingers.
+priv fn able(a: bxr.interact.Actor) -> bxr.interact.Actor {
+    if a.kind != bxr.abi.HAND_CONTROLLER { return a }
+    let b = a
+    if !(a.grab.held || a.grab.up) { b.grab = a.select }
+    b.grab.value = std.f32.max(a.grab.value, a.select.value)
+    let palm = palm_of(a)
+    b.pinch = palm.point(v3(0.0, -0.034, -0.052))
+    b.tip = palm.point(v3(0.0, -0.010, -0.110))
+    b
+}
+
+/// Where the glove's palm is for a controller.
+fn palm_of(a: bxr.interact.Actor) -> bxr.input.Pose { bxr.input.Pose { pos: a.grip.point(v3(0.0, -0.01, 0.0)), rot: a.aim.rot } }
+
+/// The first four things a hand can take that aren't in `Things`.
+const HOLD_BELLOWS: u64 = 10_000
+const HOLD_BELL: u64 = 10_001
+const HOLD_PAGE: u64 = 10_002
+const HOLD_BACK: u64 = 10_003
+const HOLD_CAT: u64 = 10_004
+
+fn held_as(g: Game, e: Option<bxr.Entity>) -> u64 {
+    if e is .Some(x) {
+        if x == g.tools.lid { return HOLD_BELLOWS }
+        if x == g.tools.bell { return HOLD_BELL }
+        if x == g.book.pages[0] { return HOLD_BACK }
+        if x == g.book.pages[1] { return HOLD_PAGE }
+        if x == g.cat.head { return HOLD_CAT }
+    }
+    g.things.of_entity(e)
+}
+
+fn add_grips(mut g: Game, w: bxr.World) {
+    for i in 0..g.things.all.len() { g.grabber.add(w, g.things.all[i].grabbable()) }
+    g.grabber.add(w, bxr.interact.Grabbable { entity: g.tools.lid, shape: .Box { half: v3(0.10, 0.03, 0.05) }, moves: false, two_handed: false, min_scale: 1.0, max_scale: 1.0 })
+    g.grabber.add(w, bxr.interact.Grabbable { entity: g.tools.bell, shape: .Box { half: v3(0.035, 0.065, 0.035) }, moves: false, two_handed: false, min_scale: 1.0, max_scale: 1.0 })
+    for e in g.book.pages { g.grabber.add(w, bxr.interact.Grabbable { entity: e, shape: .Box { half: v3(0.10, 0.004, 0.145) }, moves: false, two_handed: false, min_scale: 1.0, max_scale: 1.0 }) }
+    g.grabber.add(w, bxr.interact.Grabbable { entity: g.cat.head, shape: .Box { half: v3(0.045, 0.05, 0.045) }, moves: false, two_handed: false, far: false, min_scale: 1.0, max_scale: 1.0 })
+}
+
+// ── Hands ──────────────────────────────────────────────────────────────────────────────────────
+
+fn use_hands(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    let small = w.rig.size < 0.5
+    let bare = hands[0].kind == bxr.abi.HAND_TRACKED_HAND || hands[1].kind == bxr.abi.HAND_TRACKED_HAND
+    g.grabber.near = if bare { 0.030 } else { 0.042 }
+    let near = false
+    for i in 0..2u64 {
+        let q = hands[i].pinch
+        if hands[i].active && q.x.abs() < HALF_LONG + 0.1 && q.y > 0.7 && q.y < 1.8 && q.z < -0.12 && q.z > -1.15 { near = true }
+        g.grabber.mute[i] = g.menu.up() || g.loco.busy[i] || small || g.fade > 0.0
+    }
+    // From the middle of the room, and for what has rolled away, things come along the ray.
+    g.grabber.far = if near { 0.0 } else { 4.5 }
+    let what = g.grabber.update(mut w, hands, f.head.pos, f.dt)
+    for i in 0..2u64 {
+        if what.grabbed[i] is .Some(e) {
+            let k = held_as(g, .Some(e))
+            w.haptic(i.to_u32(), 0.45, 18.0)
+            g.calm = 0.0
+            taken_up(mut g, mut w, k, hands[i].pinch)
+            if k < NOBODY { g.things.all[k].hand = i; g.things.all[k].fly = -1.0 }
+            if k == HOLD_BELL { ring(mut g, mut w, 1.0) }
+            if k == HOLD_PAGE { g.book.turn(mut w, g.snd, true) }
+            if k == HOLD_BACK { g.book.turn(mut w, g.snd, false) }
+        }
+        if what.released[i] is .Some(t) {
+            let k = held_as(g, .Some(t.entity))
+            if k >= NOBODY { continue }
+            let go = t.linear_vel
+            let spin = t.angular_vel
+            // Hands tremble. Something set down gently is set down, not thrown.
+            if go.length() < 0.25 { go = math.Vec3.ZERO; spin = math.Vec3.ZERO }
+            // A throw goes a little further than the arm that made it.
+            let_go(mut g, k, capped(go.scale(1.15), 11.0), capped(spin, 25.0))
+        }
+    }
+    for i in 0..2u64 {
+        let k = held_as(g, g.grabber.held(i.to_u32()))
+        g.held[i] = k
+        if k == NOBODY { continue }
+        g.calm = 0.0
+        if k == HOLD_BELLOWS { g.tools.pull_to(hands[i].pinch); continue }
+        if k > NOBODY { continue }
+        if g.grabber.target(g.things.all[k].entity) is .Some(t) {
+            let pose = t.pose
+            if g.things.all[k].what == .Solid && g.things.all[k].index == EYE { g.things.all[k].look = eye_turn(g.things.all[k].pose.pos, f.head.pos) }
+            hold_thing(mut g, k, pose)
+        }
+    }
+    // Fingertips turn pages, ring the bell, press the bellows and stroke the cat.
+    g.stroke = 0.0
+    for i in 0..2u64 {
+        let a = hands[i]
+        if !a.active || small { continue }
+        if g.tools.push(a.tip, f.dt) || g.held[i] == NOBODY && g.tools.push(a.pinch, f.dt) { g.calm = 0.0; if f.dt > 0.0 && g.buzz[i] <= 0.0 { g.buzz[i] = 0.05; w.haptic(i.to_u32(), 0.18, 12.0) } }
+        let fast = a.tip.sub(g.tip_was[i]).length() / std.f32.max(f.dt, 0.005)
+        if a.tip.distance(BELL.add(v3(0.0, 0.14, 0.0))) < 0.055 && fast > 0.25 && g.bell_wait <= 0.0 { ring(mut g, mut w, std.f32.min(fast, 1.5)) }
+        if g.book.wait <= 0.0 && g.held[i] == NOBODY && book_touch(a.tip) is .Some(page) {
+            g.book.wait = 0.9
+            w.haptic(i.to_u32(), 0.25, 14.0)
+            g.book.turn(mut w, g.snd, page == 1)
+        }
+        let back = cat_pose().point(v3(0.0, 0.17, 0.0))
+        for q in [a.tip, a.pinch] {
+            let d = std.f32.min(q.distance(back), std.f32.min(q.distance(g.cat.face()), q.distance(cat_pose().point(v3(0.0, 0.08, -0.03)))))
+            if d < 0.115 {
+                g.stroke = std.f32.max(g.stroke, std.f32.min(fast, 1.0))
+                if fast > 0.05 && g.buzz[i] <= 0.0 { g.buzz[i] = 0.07; w.haptic(i.to_u32(), 0.10 + 0.12 * g.cat.happy, 20.0) }
+            }
+        }
+        g.tip_was[i] = a.tip
+    }
+}
+
+fn eye_turn(at: math.Vec3, eye: math.Vec3) -> math.Quat {
+    // Sulking: it looks a little past you.
+    bxr.anim.look_rotation(eye.sub(at).add(v3(0.10, 0.03, 0.0)), math.Vec3.Y)
+}
+
+/// Sounds and words for something that was just picked up.
+fn taken_up(mut g: Game, mut w: bxr.World, k: u64, at: math.Vec3) {
+    if k >= NOBODY { w.sound(bxr.abi.SND_GRAB, at, 0.25, 1.0); return }
+    let what = g.things.all[k].what
+    let kind = g.things.all[k].index
+    if g.wonders.on(MIDAS) { g.things.all[k].gilded = true }
+    let v = g.voice
+    match what {
+        .Glass => { w.sound(bxr.abi.SND_CLICK, at, 0.3, 1.7 * v) }
+        .Cork => {
+            let p = g.things.all[k].plugs
+            if p != NONE { uncork(mut g, mut w, k, false) }
+            w.sound(bxr.abi.SND_GRAB, at, 0.3, 1.4 * v)
+        }
+        .Solid => {
+            if kind == FROG { w.sound(g.snd.croak, at, 0.5, 1.1 * v) } else if kind == EYE { w.sound(g.snd.splat, at, 0.25, 1.7 * v) } else if kind == SHELL { w.sound(g.snd.hum, at, 0.4, 1.5 * v) } else if kind == COIN { w.sound(g.snd.ding, at, 0.25, 1.9 * v) } else { w.sound(bxr.abi.SND_GRAB, at, 0.3, 1.2 * v) }
+        }
+        _ => { w.sound(bxr.abi.SND_GRAB, at, 0.3, 1.0 * v) }
+    }
+    if g.wonders.k[SQUEAK] > 0.3 { w.sound(g.snd.pop, at, 0.5, 2.3) }
+}
+
+/// Moves a held thing to where its hand wants it.
+fn hold_thing(mut g: Game, k: u64, pose: bxr.input.Pose) {
+    g.things.all[k].thrown = 0.0
+    if g.slow > 0.2 { g.p.hold(g.things.all[k].body, pose.pos, pose.rot, 1.0) } else {
+        // Time is stopped for everything but the hand.
+        g.p.teleport(g.things.all[k].body, pose.pos, pose.rot)
+    }
+}
+
+fn let_go(mut g: Game, k: u64, vel: math.Vec3, spin: math.Vec3) {
+    g.things.all[k].hand = 9
+    g.things.all[k].thrown = 0.0
+    g.p.release(g.things.all[k].body, vel, spin)
+}
+
+// ── The bell ───────────────────────────────────────────────────────────────────────────────────
+
+fn ring(mut g: Game, mut w: bxr.World, hard: f32) {
+    if g.bell_wait > 0.0 { return }
+    g.bell_wait = 0.8
+    g.tools.strike(hard)
+    w.sound(g.snd.bell, BELL.add(v3(0.0, 0.15, 0.0)), 0.9, 1.0 * g.voice)
+    tidy(mut g, mut w)
+}
+
+/// Everything goes home, clean, and whatever was going on is over.
+fn tidy(mut g: Game, mut w: bxr.World) {
+    g.wonders.stop()
+    g.puddles.clear()
+    g.pot.mix = fresh_pot()
+    g.pot.heat = 0.12
+    g.drop = Mix {}
+    g.calm = 0.0
+    for i in 0..g.things.all.len() {
+        let home = g.things.all[i].home.pos
+        let lost = !g.things.all[i].here || g.things.all[i].pose.pos.distance(home) > 0.02
+        let used = g.things.all[i].what == .Glass && g.things.vessels[g.things.all[i].index].altered(g.things.forms)
+        if !lost && !used && !g.things.all[i].gilded { continue }
+        if g.things.all[i].hand != 9 { continue }
+        if g.things.all[i].what == .Solid {
+            // One of each kind goes in its dish.
+            let first = i == 0 || g.things.all[i - 1].what != .Solid || g.things.all[i - 1].index != g.things.all[i].index
+            if g.things.all[i].here { g.fx.glint(g.things.all[i].pose.pos, v3(1.0, 0.75, 0.35), 3, 0.02) }
+            g.things.vanish(mut w, mut g.p, i, -1.0)
+            if first { g.things.appear(mut w, mut g.p, i) }
+            continue
+        }
+        if g.things.all[i].here { g.fx.glint(g.things.all[i].pose.pos, v3(1.0, 0.75, 0.35), 4, 0.03) }
+        g.things.vanish(mut w, mut g.p, i, -1.0)
+        g.things.appear(mut w, mut g.p, i)
+        g.fx.glint(home, v3(1.0, 0.75, 0.35), 4, 0.03)
+    }
+}
+
+// ── Liquids ────────────────────────────────────────────────────────────────────────────────────
+
+/// Where a mouth is and how wide. `POT_IS` stands for the cauldron.
+const POT_IS: u64 = 100
+
+fn mouth_of(g: Game, v: u64) -> math.Vec3 {
+    if v == POT_IS { return g.pot.surface() }
+    let f = g.things.vessels[v].form
+    g.things.all[v].pose.point(v3(0.0, g.things.forms[f].tall, 0.0))
+}
+
+/// Whether something can be poured into vessel `v`.
+fn open_up(g: Game, v: u64) -> bool {
+    g.things.all[v].here && !g.things.vessels[v].cork && g.things.all[v].pose.rot.mul_vec3(math.Vec3.Y).y > 0.7
+}
+
+/// Moves every liquid, lets what runs over run, and fills what is held under.
+fn flow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.streams.begin()
+    let dt = f.dt
+    g.pour_wait -= dt
+    let normal = g.gravity > 0.5
+    for v in 0..VESSELS {
+        let pose = g.things.all[v].pose
+        g.things.vessels[v].step(mut w, g.things.forms, pose, g.things.all[v].here, f.time, dt)
+        if !g.things.all[v].here || dt <= 0.0 { continue }
+        let form = g.things.vessels[v].form
+        let mouth = mouth_of(g, v)
+        // Held under in the cauldron, it fills.
+        let deep = g.pot.surface().y - mouth.y
+        if deep > -0.004 && over_pot(mouth) && pose.pos.y > POT.y {
+            let room = g.things.forms[form].litres * 0.9 - g.things.vessels[v].mix.volume
+            if room > 0.0 && !g.things.vessels[v].cork && g.pot.mix.volume > 1.0 {
+                let take = std.f32.min(DIP_RATE * dt, room)
+                // Something that reaches into a cauldron takes more than its share of what matters.
+                let part = g.pot.mix.take(take / g.pot.mix.volume)
+                part.spent = g.pot.mix.spent
+                g.things.vessels[v].mix.join(part)
+                g.things.vessels[v].mix.spent = g.things.vessels[v].mix.spent && part.spent
+                if g.pour_wait <= 0.0 { g.pour_wait = 0.22; w.sound(g.snd.pour, mouth, 0.5, 0.8 * g.voice); g.pot.ripple(mouth, 0.5); if g.things.all[v].hand < 2 { w.haptic(g.things.all[v].hand.to_u32(), 0.2, 20.0) } }
+            }
+            continue
+        }
+        let over = g.things.vessels[v].over
+        if over <= 0.0005 || g.things.vessels[v].cork || g.things.vessels[v].mix.volume < 0.0015 { continue }
+        pour(mut g, mut w, v, over, normal, f)
+    }
+    g.streams.finish(mut w)
+}
+
+priv fn pour(mut g: Game, mut w: bxr.World, v: u64, over: f32, normal: bool, f: bxr.input.Frame) {
+    let pose = g.things.all[v].pose
+    let form = g.things.vessels[v].form
+    let up = pose.rot.conjugate().mul_vec3(math.Vec3.Y)
+    let lip = pose.point(g.things.forms[form].lip(up))
+    let thick = 1.0 + g.things.vessels[v].mix.shows(STICKY) * 1.5
+    let rate = std.f32.clamp(over * 7.0, 0.018, 0.17) / thick
+    let out = lip.sub(pose.point(v3(0.0, g.things.forms[form].tall, 0.0)))
+    let vel = v3(out.x, 0.0, out.z).normalize_or_zero().scale(0.12 + rate * 1.6)
+    let c = g.things.vessels[v].mix.color
+    let volume = g.things.vessels[v].mix.volume
+    let share = std.f32.min(rate * f.dt / volume, 1.0)
+    let part = g.things.vessels[v].mix.take(share)
+    if g.things.vessels[v].stock != NONE { part.spent = false }
+    g.calm = 0.0
+    if g.things.all[v].hand < 2 && g.buzz[g.things.all[v].hand] <= 0.0 { g.buzz[g.things.all[v].hand] = 0.06; w.haptic(g.things.all[v].hand.to_u32(), 0.10, 14.0) }
+    if !normal {
+        // With nowhere to fall to, it leaves in beads.
+        if g.fx.rng.unit() < f.dt * 24.0 { g.fx.splash(lip, c, 1, 0.25, -1.0) }
+        return
+    }
+    // The nearest mouth under the lip, with some help for a hand that is nearly there.
+    let into = NONE
+    let best: f32 = -9.0
+    for k in 0..VESSELS + 1 {
+        let q = if k == VESSELS { POT_IS } else { k }
+        if q == v || (q != POT_IS && !open_up(g, q)) { continue }
+        let m = mouth_of(g, q)
+        if m.y > lip.y - 0.004 || m.y < best { continue }
+        let wide = if q == POT_IS { POT_MOUTH } else { g.things.forms[g.things.vessels[q].form].mouth + 0.030 }
+        let t = lands(lip, vel, m.y)
+        let land = falls(lip, vel, t)
+        if v2(land.x - m.x, land.z - m.z).length() < wide { into = q; best = m.y }
+    }
+    let loud = 0.25 + rate * 3.0
+    if into != NONE {
+        let m = mouth_of(g, into)
+        let t = std.f32.max(lands(lip, v3(0.0, 0.0, 0.0), m.y), 0.02)
+        if into != POT_IS { vel = v3((m.x - lip.x) / t, 0.0, (m.z - lip.z) / t) } else { t = lands(lip, vel, m.y) }
+        g.streams.draw(mut w, lip, vel, t, 0.0030 + rate * 0.022, c, f.time)
+        if into == POT_IS {
+            let land = falls(lip, vel, t)
+            add_to_pot(mut g, mut w, part, land)
+            if g.pour_wait <= 0.0 { g.pot.ripple(land, 0.5 + rate * 3.0); g.fx.splash(land, c, 2, 0.6) }
+        } else {
+            g.things.vessels[into].mix.join(part)
+            let full = g.things.vessels[into].full(g.things.forms)
+            if full > 1.0 {
+                let extra = g.things.vessels[into].mix.take(1.0 - 1.0 / full)
+                g.puddles.spill(on_ground(g.things.all[into].pose.pos.add(v3(0.0, 0.0, 0.05))), extra)
+            }
+        }
+    } else {
+        let y = ground_below(lip.add(vel.scale(0.12)))
+        let t = lands(lip, vel, y)
+        let land = falls(lip, vel, t)
+        if ground_below(land.add(v3(0.0, 0.03, 0.0))) < y - 0.01 { y = 0.0; t = lands(lip, vel, y); land = falls(lip, vel, t) }
+        g.streams.draw(mut w, lip, vel, t, 0.0030 + rate * 0.022, c, f.time)
+        g.puddles.spill(v3(land.x, y, land.z), part)
+        if g.pour_wait <= 0.0 { g.fx.splash(v3(land.x, y + 0.01, land.z), c, 3, 0.7) }
+        if land.distance(cat_pose().pos) < 0.2 { g.cat.startle(mut w, g.snd, 0.8, g.voice) }
+    }
+    if g.pour_wait <= 0.0 {
+        g.pour_wait = 0.20
+        w.sound(g.snd.pour, lip, loud * 0.8, (1.35 - volume) * g.voice)
+    }
+}
+
+fn on_ground(p: math.Vec3) -> math.Vec3 { v3(p.x, ground_below(p.add(v3(0.0, 0.02, 0.0))), p.z) }
+
+fn add_to_pot(mut g: Game, mut w: bxr.World, part: Mix, at: math.Vec3) {
+    g.pot.mix.join(part)
+    if g.pot.mix.volume > POT_LITRES * 1.02 {
+        let extra = g.pot.mix.take(1.0 - POT_LITRES * 1.02 / g.pot.mix.volume)
+        g.puddles.spill(on_ground(v3(POT.x + 0.05, TOP + 0.05, POT.z + 0.24)), extra)
+        if g.fx.rng.unit() < 0.1 { g.fx.splash(v3(at.x, POT.y + POT_RIM, at.z + 0.05), g.pot.mix.color, 2, 0.6) }
+    }
+    let _ = w
+}
+
+// ── Things that go into other things ───────────────────────────────────────────────────────────
+
+/// Lets loose things fall into the pot and into open glasses, floats what shouldn't sink, and fits corks.
+fn swallow(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    if f.dt <= 0.0 { return }
+    let top = g.pot.surface()
+    for i in 0..g.things.all.len() {
+        if !g.things.all[i].here { continue }
+        let what = g.things.all[i].what
+        let pos = g.things.all[i].pose.pos
+        let free = g.things.all[i].hand == 9 && g.things.all[i].fly < 0.0
+        let vel = g.p.velocity(g.things.all[i].body)
+        if what == .Glass || what == .Cork && g.things.all[i].plugs != NONE { if what == .Cork { continue } }
+        // What is in the cauldron.
+        if over_pot(pos) && pos.y < top.y + 0.02 && pos.y > POT.y {
+            if what == .Solid && free { drop_in(mut g, mut w, i, vel); continue }
+            if what == .Glass && free && g.things.all[i].thrown > 0.12 && i != MORTAR_AT { smash(mut g, mut w, i, pos); continue }
+            if free {
+                // Wood and brass float here. It is that kind of a pot.
+                let m = g.p.mass(g.things.all[i].body)
+                g.p.push(g.things.all[i].body, v3(0.0, m * 9.81 * std.f32.clamp((top.y - pos.y) * 30.0, 0.0, 2.2), 0.0).sub(vel.scale(m * 6.0)), pos)
+            }
+        }
+        if what == .Solid && free && !g.things.all[i].fresh && g.things.all[i].thrown > 0.03 {
+            for v in 0..VESSELS {
+                if !open_up(g, v) || g.things.all[v].fly >= 0.0 { continue }
+                let form = g.things.vessels[v].form
+                let m = mouth_of(g, v)
+                let wide = g.things.forms[form].mouth + (if form == BOWL { 0.014 } else { 0.030 })
+                let low = if form == BOWL { -0.10f32 } else { -0.05 }
+                if v2(pos.x - m.x, pos.z - m.z).length() < wide && pos.y < m.y + 0.055 && pos.y > m.y + low { put_in(mut g, mut w, i, v); break }
+            }
+        }
+        if what == .Cork && g.things.all[i].plugs == NONE {
+            for v in 0..VESSELS {
+                if g.things.vessels[v].cork || !g.things.all[v].here || g.things.vessels[v].form == BOWL || g.things.vessels[v].form == BEAKER { continue }
+                if pos.distance(mouth_of(g, v)) < (if free { 0.030 } else { 0.020 }) && g.cork_wait <= 0.0 { cork(mut g, mut w, i, v); break }
+            }
+        }
+    }
+}
+
+/// A solid goes into the cauldron.
+priv fn drop_in(mut g: Game, mut w: bxr.World, i: u64, vel: math.Vec3) {
+    let kind = g.things.all[i].index
+    let at = g.things.all[i].pose.pos
+    let top = v3(at.x, g.pot.surface().y, at.z)
+    let hard = std.f32.clamp(vel.length() * 0.35, 0.3, 1.6)
+    let c = g.pot.mix.color
+    if g.things.all[i].bath > 0.0 { return }
+    g.pot.mix.season(kind, 1.0)
+    g.pot.mix.volume += 0.03
+    g.calm = 0.0
+    g.first_done = true
+    g.fx.splash(top, c.lerp(hex(STUFFS[kind].color), 0.5), (8.0 * hard).to_u64() + 5, 0.9 + hard * 0.8)
+    g.pot.ripple(top, 0.8 + hard)
+    w.sound(g.snd.plop, top, 0.9, (1.25 - 0.3 * hard) * g.voice)
+    for h in 0..2u32 { w.haptic(h, 0.25, 30.0) }
+    greet(mut g, mut w, kind, top)
+    if kind == FROG {
+        // It has somewhere else to be.
+        g.things.all[i].stain = glow_tint(g.pot.mix.color.scale(1.6).add(math.Vec3.splat(0.05)))
+        g.things.all[i].bath = 1.5
+        g.things.all[i].fresh = false
+        let side = if g.fx.rng.unit() < 0.5 { -1.0f32 } else { 1.0 }
+        let go = v3(side * (0.7 + 0.3 * g.fx.rng.unit()), 2.7, 0.75)
+        g.p.teleport(g.things.all[i].body, v3(POT.x, POT.y + POT_RIM + 0.03, POT.z), math.Quat.from_rotation_y(std.f32.atan2(-go.x, -go.z)))
+        g.p.set_velocity(g.things.all[i].body, go, math.Vec3.ZERO)
+        w.sound(g.snd.croak, top, 0.8, 1.25 * g.voice)
+        return
+    }
+    let was_fresh = g.things.all[i].fresh
+    g.things.vanish(mut w, mut g.p, i, -1.0)
+    if was_fresh { g.things.restock(kind) }
+}
+
+/// Each ingredient has a word to say when it goes in.
+priv fn greet(mut g: Game, mut w: bxr.World, kind: u64, at: math.Vec3) {
+    let q = STUFFS[kind].main
+    let c = hex(STUFFS[kind].color)
+    if q == HOT { g.fx.spark(at, v3(1.2, 0.45, 0.1), 16, 1.5, 0.8, -0.8); w.sound(g.snd.fizz, at, 0.6, 0.8 * g.voice) }
+    if q == COLD { g.fx.puff(at, v3(0.8, 0.9, 1.0), 5, 0.09, 0.3, 1.4, -0.2, 0.4); w.sound(g.snd.ding, at, 0.25, 2.2 * g.voice) }
+    if q == LIFT { g.fx.glint(at, v3(0.8, 0.7, 1.0), 10, 0.08, 0.010, 0.5) }
+    if q == LOUD { w.sound(g.snd.hum, at, 0.8, 1.0 * g.voice); w.sound(g.snd.hum, at, 0.5, 1.5 * g.voice) }
+    if q == GROWTH { w.sound(g.snd.grow, at, 0.4, 1.3 * g.voice); g.fx.glint(at, v3(0.3, 0.9, 0.2), 8, 0.08) }
+    if q == GLOW { g.fx.glint(at, c.scale(1.8), 14, 0.10, 0.014, 0.3); w.sound(g.snd.ding, at, 0.3, 1.0 * g.voice) }
+    if q == BONE { w.sound(g.snd.clack, at, 0.8, 0.9 * g.voice) }
+    if q == GOLD { w.sound(g.snd.ding, at, 0.5, 1.5 * g.voice); g.fx.spark(at, v3(1.2, 0.85, 0.25), 14, 1.2, 0.8) }
+    if q == SMALL { w.sound(g.snd.pop, at, 0.5, 2.4 * g.voice) }
+    if q == SIGHT { w.sound(g.snd.splat, at, 0.4, 1.4 * g.voice) }
+}
+
+/// A solid goes into a glass, or into the mortar.
+priv fn put_in(mut g: Game, mut w: bxr.World, i: u64, v: u64) {
+    let kind = g.things.all[i].index
+    let at = mouth_of(g, v)
+    if g.things.vessels[v].mix.volume < 0.004 { g.things.vessels[v].mix.dry = true }
+    g.things.vessels[v].mix.season(kind, 1.0)
+    g.things.vessels[v].mix.volume = std.f32.min(g.things.vessels[v].mix.volume + (if v == MORTAR_AT { 0.045 } else { 0.022 }), g.things.forms[g.things.vessels[v].form].litres * 0.95)
+    g.things.vessels[v].lump = kind
+    g.things.vessels[v].blows = 0.0
+    g.calm = 0.0
+    if g.things.vessels[v].mix.dry { w.sound(bxr.abi.SND_CLICK, at, 0.5, 0.8 * g.voice) } else { w.sound(g.snd.plop, at, 0.6, 1.6 * g.voice); g.fx.splash(at, g.things.vessels[v].mix.color, 4, 0.7) }
+    let was_fresh = g.things.all[i].fresh
+    g.things.vanish(mut w, mut g.p, i, -1.0)
+    if was_fresh { g.things.restock(kind) }
+}
+
+// ── Corks ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn cork(mut g: Game, mut w: bxr.World, i: u64, v: u64) {
+    g.things.vessels[v].cork = true
+    g.things.all[i].plugs = v
+    let e = g.things.all[i].entity
+    // The hand lets go of it, or it would stay in between.
+    g.things.all[i].hand = 9
+    g.dropped = .Some(e)
+    w.sound(g.snd.cork, mouth_of(g, v), 0.35, 0.7 * g.voice)
+}
+
+/// Takes a cork out, or shoots it.
+fn uncork(mut g: Game, mut w: bxr.World, i: u64, pop: bool) {
+    let v = g.things.all[i].plugs
+    if v == NONE { return }
+    g.things.all[i].plugs = NONE
+    g.things.vessels[v].cork = false
+    g.cork_wait = 0.5
+    let at = mouth_of(g, v)
+    w.sound(g.snd.cork, at, if pop { 1.0 } else { 0.5 }, (if pop { 1.0 } else { 1.3 }) * g.voice)
+    if pop {
+        let up = g.things.all[v].pose.rot.mul_vec3(math.Vec3.Y)
+        g.p.release(g.things.all[i].body, up.scale(4.6).add(v3(g.fx.rng.range(-0.5, 0.5), 0.0, g.fx.rng.range(0.0, 0.6))), v3(7.0, 3.0, 0.0))
+        g.fx.splash(at, g.things.vessels[v].mix.color, 12, 1.8)
+    }
+}
+
+/// Corks stay in the mouths they were put in.
+fn keep_corks(mut g: Game) {
+    for i in 0..g.things.all.len() {
+        let v = g.things.all[i].plugs
+        if v == NONE || !g.things.all[i].here { continue }
+        if !g.things.all[v].here { g.things.all[i].plugs = NONE; continue }
+        let pose = bxr.input.Pose { pos: g.things.all[v].pose.point(v3(0.0, g.things.forms[g.things.vessels[v].form].tall + 0.003, 0.0)), rot: g.things.all[v].pose.rot }
+        g.p.teleport(g.things.all[i].body, pose.pos, pose.rot)
+        g.things.all[i].pose = pose
+    }
+}
+
+// ── Mortar, rod and pipette ────────────────────────────────────────────────────────────────────
+
+/// Both ends of a long tool.
+priv fn ends(t: Thing) -> [math.Vec3; 2] { [t.pose.point(v3(0.0, t.half.y, 0.0)), t.pose.point(v3(0.0, -t.half.y, 0.0))] }
+
+fn use_tools(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, tips: [math.Vec3; 2], bare: [bool; 2]) {
+    let dt = f.dt
+    if dt <= 0.0 { return }
+    let top = g.pot.surface()
+    let stirs = false
+    for i in 0..g.things.all.len() {
+        if !g.things.all[i].here || (g.things.all[i].hand == 9 && g.things.all[i].fly < 0.0) { continue }
+        let what = g.things.all[i].what
+        if what == .Rod || what == .Pestle {
+            for q in ends(g.things.all[i]) { if over_pot(q) && q.y < top.y + 0.006 && q.y > POT.y { stir(mut g, mut w, q, dt); stirs = true } }
+        }
+        if what == .Pestle {
+            let bowl = g.things.all[MORTAR_AT].pose
+            for q in ends(g.things.all[i]) {
+                let local = bowl.rot.conjugate().mul_vec3(q.sub(bowl.pos))
+                if v2(local.x, local.z).length() < 0.066 && local.y < 0.050 && local.y > -0.09 {
+                    let fast = q.sub(g.mill_was).length() / dt
+                    g.mill_was = q
+                    if fast > 0.10 && fast < 6.0 { grind(mut g, mut w, std.f32.min(fast, 0.9) * dt, i) }
+                }
+            }
+        }
+        if what == .Pipette { suck(mut g, mut w, i) }
+        if what == .Glass { shake(mut g, mut w, i) }
+    }
+    // A bare fingertip will do as well.
+    for i in 0..2u64 { if bare[i] && over_pot(tips[i]) && tips[i].y < top.y + 0.004 && tips[i].y > POT.y + 0.03 { stir(mut g, mut w, tips[i], dt); stirs = true } }
+    if !stirs { g.stir_was = .None }
+}
+
+priv fn stir(mut g: Game, mut w: bxr.World, at: math.Vec3, dt: f32) {
+    let q = v2(at.x - POT.x, at.z - POT.z)
+    if g.stir_was is .Some(was) {
+        let d = q.sub(was)
+        // How far round it went. A stroke straight across stirs a little too.
+        let round = (q.y * d.x - q.x * d.y) / std.f32.max(q.length_sq(), 0.0012)
+        let r = std.f32.clamp(q.length() / 0.09, 0.3, 1.2)
+        g.pot.swirl = std.f32.clamp(g.pot.swirl + round * 0.30 * r + std.f32.copysign(d.length() * 0.5, if g.pot.swirl == 0.0 { 1.0 } else { g.pot.swirl }), -2.4, 2.4)
+        let fast = d.length() / dt
+        g.stir_wait -= dt
+        if fast > 0.12 && g.stir_wait <= 0.0 {
+            g.stir_wait = 0.20
+            g.calm = 0.0
+            g.pot.ripple(at, std.f32.clamp(fast * 0.8, 0.3, 1.2))
+            w.sound(g.snd.pour, at, std.f32.clamp(fast * 0.5, 0.1, 0.45), 0.62 * g.voice)
+            for i in 0..2u64 { if g.held[i] < NOBODY && (g.things.all[g.held[i]].what == .Rod || g.things.all[g.held[i]].what == .Pestle) { w.haptic(i.to_u32(), 0.16, 16.0) } }
+        }
+    }
+    g.stir_was = .Some(q)
+}
+
+/// The harder and longer it is ground, the more there is of it: twice as much, in the end.
+priv fn grind(mut g: Game, mut w: bxr.World, way: f32, i: u64) {
+    let kind = g.things.vessels[MORTAR_AT].lump
+    g.mill += way
+    if g.mill < 0.055 { return }
+    g.mill = 0.0
+    g.calm = 0.0
+    let at = g.things.all[MORTAR_AT].pose.pos
+    let empty = kind == NONE || g.things.vessels[MORTAR_AT].blows >= 4.0
+    w.sound(g.snd.grind, at, if empty { 0.18 } else { 0.7 }, (0.9 + 0.25 * g.fx.rng.unit()) * g.voice)
+    if g.things.all[i].hand < 2 { w.haptic(g.things.all[i].hand.to_u32(), if empty { 0.12 } else { 0.5 }, 22.0) }
+    if empty { return }
+    g.things.vessels[MORTAR_AT].blows += 1.0
+    g.things.vessels[MORTAR_AT].mix.season(kind, 0.25)
+    g.fx.puff(at.add(v3(0.0, 0.03, 0.0)), hex(STUFFS[kind].color).scale(0.8), 2, 0.035, 0.12, 0.8, 0.1, 0.4)
+    if g.things.vessels[MORTAR_AT].blows >= 4.0 { w.sound(g.snd.ding, at, 0.4, 1.33 * g.voice); g.fx.glint(at, hex(STUFFS[kind].color).scale(1.6), 8, 0.05) }
+}
+
+/// The pipette fills where it is dipped and gives it back where it is dipped next, or lets it fall.
+priv fn suck(mut g: Game, mut w: bxr.World, i: u64) {
+    let tip = g.things.all[i].pose.point(v3(0.0, -g.things.all[i].half.y, 0.0))
+    let over = NONE
+    if over_pot(tip) && tip.y < g.pot.surface().y + 0.005 { over = POT_IS } else {
+        for v in 0..VESSELS {
+            if !open_up(g, v) { continue }
+            let m = mouth_of(g, v)
+            if v2(tip.x - m.x, tip.z - m.z).length() < g.things.forms[g.things.vessels[v].form].mouth + 0.015 && tip.y < m.y + 0.020 && tip.y > m.y - 0.16 { over = v }
+        }
+    }
+    if over == g.drop_from { return }
+    let was = g.drop_from
+    g.drop_from = over
+    if over == NONE { return }
+    let _ = was
+    if g.drop.volume <= 0.0 {
+        let there = if over == POT_IS { g.pot.mix } else { g.things.vessels[over].mix }
+        if there.volume < 0.004 { return }
+        // One dose of the strongest stuff, however little it is.
+        let share = std.f32.clamp(1.0 / std.f32.max(there.strength(), 1.0), 0.02, 0.5)
+        g.drop = if over == POT_IS { g.pot.mix.take(share) } else { g.things.vessels[over].mix.take(share) }
+        g.drop.volume = std.f32.min(g.drop.volume, 0.05)
+        g.drop.spent = false
+        w.sound(g.snd.plop, tip, 0.3, 2.0 * g.voice)
+    } else {
+        let part = g.drop
+        g.drop = Mix {}
+        if over == POT_IS { add_to_pot(mut g, mut w, part, tip) } else { g.things.vessels[over].mix.join(part) }
+        g.fx.splash(tip, part.color, 3, 0.4)
+        w.sound(g.snd.plop, tip, 0.5, 1.7 * g.voice)
+    }
+    g.calm = 0.0
+}
+
+/// Shaking hurries a glass along, and a corked one most of all.
+priv fn shake(mut g: Game, mut w: bxr.World, i: u64) {
+    if g.things.vessels[i].shaken > 0.5 && g.things.vessels[i].mix.volume > 0.004 && g.pour_wait <= 0.0 {
+        g.pour_wait = 0.24
+        w.sound(g.snd.pour, g.things.all[i].pose.pos, 0.35, 1.5 * g.voice)
+    }
+}
+
+// ── Breaking ───────────────────────────────────────────────────────────────────────────────────
+
+fn smash(mut g: Game, mut w: bxr.World, i: u64, at: math.Vec3) {
+    let v = g.things.all[i].index
+    let mix = g.things.vessels[v].mix
+    if g.things.vessels[v].stock != NONE { mix.spent = false }
+    let c = mix.color
+    for k in 0..g.things.all.len() { if g.things.all[k].plugs == v { g.things.all[k].plugs = NONE; g.p.release(g.things.all[k].body, v3(0.0, 1.5, 0.0), math.Vec3.ZERO) } }
+    let vel = g.p.velocity(g.things.all[i].body)
+    g.things.vanish(mut w, mut g.p, i, 5.0)
+    w.sound(g.snd.smash, at, 1.0, (0.95 + 0.15 * g.fx.rng.unit()) * g.voice)
+    g.shards.shatter(mut g.fx.rng, at, vel.scale(0.35), 22)
+    g.fx.glint(at, v3(0.8, 0.95, 1.0), 14, 0.05, 0.006, 1.1, 0.6)
+    if mix.volume > 0.003 {
+        g.fx.splash(at, c, 26, 2.2)
+        w.sound(g.snd.splat, at, 0.7, 0.9 * g.voice)
+        if over_pot(at) && at.y < POT.y + POT_RIM + 0.03 { add_to_pot(mut g, mut w, mix, at) } else { g.puddles.spill(on_ground(at.add(v3(0.0, 0.03, 0.0))), mix) }
+    }
+    for h in 0..2u32 { w.haptic(h, 0.3, 40.0) }
+    g.cat.startle(mut w, g.snd, if at.distance(CAT) < 1.0 { 0.75 } else { 0.5 }, g.voice)
+    g.broken += 1
+}
+
+/// Sounds and breakages of everything that has just touched something.
+fn hear(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    g.voices = std.f32.min(g.voices + f.dt * 30.0, 6.0)
+    let n = g.p.contacts_begun().len()
+    let fall = NOBODY
+    let fall_at = math.Vec3.ZERO
+    for c in 0..n {
+        let t = g.p.contacts_begun()[c]
+        let a = g.things.of(t.a)
+        let b = g.things.of(t.b)
+        let k = if a != NOBODY { a } else { b }
+        if k == NOBODY || t.point.y < -20.0 { continue }
+        for h in 0..2u64 {
+            if (g.held[h] == a || g.held[h] == b) && g.held[h] < NOBODY && t.speed > 0.10 && g.buzz[h] <= 0.0 { g.buzz[h] = 0.05; w.haptic(h.to_u32(), std.f32.clamp(t.speed * 0.4, 0.1, 0.9), 16.0) }
+        }
+        for q in [a, b] {
+            if q == NOBODY || q == MORTAR_AT || g.things.all[q].what != .Glass || g.things.all[q].size < 1.0 { continue }
+            // What a hand holds breaks only if it is meant.
+            let limit = if g.things.all[q].hand != 9 { BREAKS_AT * 1.7 } else { BREAKS_AT }
+            if t.speed > limit { fall = q; fall_at = t.point }
+        }
+        if t.speed < 0.14 || g.voices < 1.0 { continue }
+        g.voices -= 1.0
+        let loud = std.f32.clamp(t.speed * 0.30, 0.04, 0.8)
+        let v = g.voice * (0.92 + 0.16 * g.fx.rng.unit())
+        if g.wonders.k[SQUEAK] > 0.3 { w.sound(g.snd.pop, t.point, loud, 2.0 + g.fx.rng.unit()); continue }
+        match g.things.all[k].what {
+            .Glass => { w.sound(bxr.abi.SND_CLICK, t.point, loud, 1.9 * v); if b != NOBODY && a != NOBODY && g.things.all[b].what == .Glass { w.sound(g.snd.ding, t.point, loud * 0.4, 2.4 * v) } }
+            .Solid => {
+                let kind = g.things.all[k].index
+                if kind == COIN { w.sound(g.snd.ding, t.point, loud * 0.7, 2.1 * v) } else if kind == KNUCKLE { w.sound(g.snd.clack, t.point, loud, 1.2 * v) } else if kind == EYE || kind == FROG { w.sound(g.snd.splat, t.point, loud * 0.8, 1.5 * v) } else if kind != FEATHER { w.sound(bxr.abi.SND_CLICK, t.point, loud * 0.7, 0.8 * v) }
+            }
+            _ => { w.sound(bxr.abi.SND_CLICK, t.point, loud, 1.1 * v) }
+        }
+    }
+    if fall != NOBODY { smash(mut g, mut w, fall, fall_at) }
+    for i in 0..2u64 { g.buzz[i] = std.f32.max(g.buzz[i] - f.dt, 0.0) }
+}
+
+// ── Things with a life of their own ────────────────────────────────────────────────────────────
+
+fn live(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    let dt = f.dt
+    for i in 0..g.things.all.len() {
+        if !g.things.all[i].here { continue }
+        g.things.all[i].bath = std.f32.max(g.things.all[i].bath - dt, 0.0)
+        // Lost for good ones come back by themselves.
+        let q = g.things.all[i].pose.pos
+        let lost = q.y < -0.5 || q.sub(MIDDLE).length() > 6.0
+        if lost && g.things.all[i].hand == 9 {
+            g.things.vanish(mut w, mut g.p, i, if g.things.all[i].what == .Solid { -1.0 } else { 1.0 })
+            continue
+        }
+        if g.things.all[i].wait < -5.0 && g.things.all[i].hand == 9 && g.things.all[i].fly < 0.0 {
+            // Its dish is empty and there are no more, so this one goes.
+            g.fx.glint(q, v3(1.0, 0.8, 0.4), 4, 0.02)
+            g.things.vanish(mut w, mut g.p, i, 0.8)
+            continue
+        }
+        if g.things.all[i].what != .Solid || g.things.all[i].hand != 9 { continue }
+        let kind = g.things.all[i].index
+        if kind == EYE { g.things.all[i].look = g.things.all[i].look.nlerp(eye_turn(q, f.head.pos), bxr.anim.damp_factor(3.0, dt)) }
+        if kind == FROG && !g.things.all[i].fresh && g.things.all[i].fly < 0.0 {
+            g.things.all[i].mood -= dt
+            if g.things.all[i].mood <= 0.0 && dt > 0.0 && g.p.velocity(g.things.all[i].body).length() < 0.15 {
+                g.things.all[i].mood = 2.0 + 3.0 * g.fx.rng.unit()
+                let a = g.fx.rng.unit() * std.f32.TAU
+                g.p.set_velocity(g.things.all[i].body, v3(std.f32.sin(a) * 0.45, 1.5, std.f32.cos(a) * 0.45), v3(0.0, g.fx.rng.range(-2.0, 2.0), 0.0))
+                w.sound(g.snd.croak, q, 0.35, (0.9 + 0.3 * g.fx.rng.unit()) * g.voice)
+            }
+            // Always the right way up. Frogs are.
+            let up = g.things.all[i].pose.rot.mul_vec3(math.Vec3.Y)
+            g.p.twist(g.things.all[i].body, up.cross(math.Vec3.Y).scale(0.006))
+        }
+    }
+}
