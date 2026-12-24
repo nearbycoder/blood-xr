@@ -128,31 +128,44 @@ priv fn moonlight(x: f32, y: f32) -> f32 {
     std.f32.clamp(b * (1.0 - 0.42 * std.f32.pow(far, 5.0)), 0.06, 1.0)
 }
 
-/// Long thin clouds low in the sky, one of them across the moon.
+/// Where the moon stands, to the left of straight ahead, and how high at midnight, in radians.
+const MOON_WAY: f32 = -0.33
+const MOON_HIGH: f32 = 0.245
+
+/// Broken cloud over the front half of the sky, thicker towards the ground and bright round the moon. Only
+/// where there is some, because every pixel of it is drawn twice.
 priv fn clouds_mesh() -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
-    let bands = [(-0.10f32, 0.215f32, 0.62f32, 0.030f32), (0.42, 0.30, 0.50, 0.040), (-0.75, 0.34, 0.55, 0.050), (0.15, 0.42, 0.70, 0.035), (1.2, 0.24, 0.45, 0.035), (-1.45, 0.25, 0.42, 0.030), (0.95, 0.50, 0.45, 0.050)]
-    for n in 0..7u64 {
-        let band = bands[n]
-        let first = m.vertex_count().to_u32()
-        for r in 0..5u64 { for c in 0..=26u64 {
-            let u = c.to_f32() / 26.0 * 2.0 - 1.0
-            let a = band.0 + u * band.2
-            let wisp = 1.0 + 0.8 * bxr.geo.simplex2(n.to_u32() + 40, u * 3.0, 0.0)
-            let e = band.1 + (r.to_f32() / 4.0 - 0.5) * 2.0 * band.3 * wisp + 0.012 * bxr.geo.simplex2(n.to_u32() + 50, u * 5.0, 1.0)
-            let (se, ce) = std.f32.sin_cos(e)
-            let (sa, ca) = std.f32.sin_cos(a)
-            let p = v3(sa * ce, se, -ca * ce).scale(250.0)
-            let v = r.to_f32() / 4.0
-            let b = (1.0 - (v * 2.0 - 1.0) * (v * 2.0 - 1.0)) * (1.0 - u * u) * (0.55 + 0.45 * bxr.geo.simplex2(n.to_u32() + 60, u * 7.0, v * 2.0))
-            let _ = m.vertex(p, painted(p.normalize_or_zero().neg(), math.Vec3.Y, larger(b, 0.0) - 0.004), 0.5, 0.5)
-        } }
-        for r in 0..4u32 { for c in 0..26u32 {
-            let a = first + r * 27 + c
-            m.triangle(a, a + 1, a + 28)
-            m.triangle(a, a + 28, a + 27)
-        } }
-    }
+    let cols: u64 = 132
+    let rows: u64 = 26
+    let much: Vec<f32> = []
+    for r in 0..=rows { for c in 0..=cols {
+        let u = c.to_f32() / cols.to_f32() * 2.0 - 1.0
+        let v = r.to_f32() / rows.to_f32()
+        let a = u * 2.05
+        let e = 0.10 + 0.78 * v * (0.55 + 0.45 * v)
+        // Drawn out along the wind, which comes a little from below.
+        let x = a * 1.5 - e * 0.9
+        let y = e * 4.6 + a * 0.35
+        let bend = bxr.geo.simplex2(40, x * 0.5, y * 0.4)
+        let body = bxr.geo.simplex2(41, x + 0.4 * bend, y + 0.5 * bend) * 0.5 + 0.5 + 0.16 * bxr.geo.simplex2(47, x * 2.3 + bend, y * 1.8)
+        // Squared, because the eye sees the first little light best and would find the edges of the mesh.
+        let k = ramp(0.30, 1.05, body) * (1.0 - u * u * u * u) * ramp(0.0, 0.16, v) * (1.0 - ramp(0.62, 1.0, v))
+        let far = std.f32.hypot(a - MOON_WAY, (e - MOON_HIGH) * 1.3)
+        much.push(k * k * 1.5 * (0.30 + 0.70 * std.f32.exp(-far * far * 3.2)))
+        let (se, ce) = std.f32.sin_cos(e)
+        let (sa, ca) = std.f32.sin_cos(a)
+        let p = v3(sa * ce, se, -ca * ce).scale(250.0)
+        let _ = m.vertex(p, painted(p.normalize_or_zero().neg(), math.Vec3.Y, much[much.len() - 1] - 0.004), 0.5, 0.5)
+    } }
+    let row = cols + 1
+    for r in 0..rows { for c in 0..cols {
+        let a = r * row + c
+        if much[a] + much[a + 1] + much[a + row] + much[a + row + 1] < 0.02 { continue }
+        let (i, up) = (a.to_u32(), row.to_u32())
+        m.triangle(i, i + 1, i + up + 1)
+        m.triangle(i, i + up + 1, i + up)
+    } }
     m
 }
 
@@ -179,24 +192,27 @@ priv fn stars_mesh() -> bxr.geo.Mesh {
     m
 }
 
-/// Hills beyond the fence, cut out of dark paper, in two rows.
-priv fn hills_mesh(far: f32, high: f32, seed: u32) -> bxr.geo.Mesh {
+/// Hills beyond the fence with firs on the ridge. Mist stands at their feet, so they fade into it there:
+/// `top` is how bright the ridge is against that.
+priv fn hills_mesh(far: f32, high: f32, seed: u32, top: f32) -> bxr.geo.Mesh {
     let m = bxr.geo.Mesh.new()
-    let n: u32 = 72
+    let n: u32 = 150
     for i in 0..=n {
         let a = i.to_f32() / n.to_f32() * std.f32.TAU
         let (s, c) = std.f32.sin_cos(a)
-        // Firs on the ridge, as small teeth.
-        let tooth = 0.10 * high * bxr.geo.unit(bxr.geo.hash2(seed, (i % n).to_i32(), 0))
-        let top = high * (0.62 + 0.5 * bxr.geo.fbm2(seed, s * 2.1 + 5.0, c * 2.1, 4)) + tooth
-        let _ = m.vertex(v3(s * far, -26.0, -c * far), v3(-s, 0.0, c), 0.5, 0.5)
-        let _ = m.vertex(v3(s * far, top, -c * far), v3(-s, 0.0, c), 0.5, 0.5)
+        let wood = ramp(-0.1, 0.35, bxr.geo.simplex2(seed + 3, s * 3.0, c * 3.0 + 9.0))
+        let tooth = if i % 2 == 0 { 0.0 } else { (0.6 + bxr.geo.unit(bxr.geo.hash2(seed, (i % n).to_i32(), 0))) * far * 0.016 * wood }
+        let ridge = high * (0.62 + 0.75 * bxr.geo.fbm2(seed, s * 2.1 + 5.0, c * 2.1, 4))
+        let toward = v3(-s, 0.0, c)
+        for (y, b) in [(-26.0f32, 1.0f32), (-5.0, 1.0), (-5.0 + (ridge + 5.0) * 0.55, top + (1.0 - top) * 0.30), (ridge + tooth, top)] {
+            let _ = m.vertex(v3(s * far, y, -c * far), painted(toward, math.Vec3.Y, b), 0.5, 0.5)
+        }
     }
-    for i in 0..n {
-        let a = i * 2
-        m.triangle(a, a + 2, a + 3)
-        m.triangle(a, a + 3, a + 1)
-    }
+    for i in 0..n { for r in 0..3u32 {
+        let a = i * 4 + r
+        m.triangle(a, a + 4, a + 5)
+        m.triangle(a, a + 5, a + 1)
+    } }
     m
 }
 
@@ -270,7 +286,6 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
     // Squared by its last number: see `Fx.new`, whose lights are near the eyes as well.
     let soft = w.material(bxr.Material { flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, layer: 2, params: math.Vec4.new(-FACE, 1.0, 1.0, 0.0), ..glow })
     let sky = w.material(bxr.Material { flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED | bxr.abi.MATF_FAR, layer: 1, ..glow })
-    let paper = w.material(bxr.Material { shade: bxr.abi.SHADE_UNLIT, flags: bxr.abi.MATF_FAR })
     // Wax lets the light of its own flame through, so it is lit from inside.
     let tallow = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(0.95, 0.60, 0.30), emissive: math.Vec3.splat(1.0), params: math.Vec4.new(-0.30, 1.2, 0.0, 0.0) })
     let flame = w.material(bxr.Material { shade: bxr.abi.SHADE_GLOW, color: v3(1.0, 0.56, 0.17), emissive: math.Vec3.splat(5.5), params: math.Vec4.new(-0.35, 1.0, 0.0, 0.0) })
@@ -316,7 +331,7 @@ pub fn Place.new(mut w: bxr.World, mut a: bxr.arms.Arms) -> Place {
     let things = [
         (ground_mesh(), earth, "hill"), (m_pale, pale, "pale stones"), (m_dark, dark, "dark stones"), (m_dug, dug, "graves"), (chapel, masonry, "chapel"),
         (trees, bark, "trees"), (fence_mesh(), iron, "railings"), (grass_mesh(), straw, "dead grass"), (m_shade, shade, "moon shadows")
-        (hills_mesh(150.0, 13.0, 3), paper, "far hills"), (hills_mesh(105.0, 4.5, 8), paper, "near hills"), (stars_mesh(), sky, "stars")
+        (hills_mesh(150.0, 15.0, 3, 0.42), face, "far hills"), (hills_mesh(105.0, 5.5, 8, 0.13), face, "near hills"), (stars_mesh(), sky, "stars")
     ]
     let i: u64 = 0
     for (m, look, name) in things {
@@ -412,9 +427,9 @@ pub fn Place.step(mut p: Place, mut w: bxr.World, eye: math.Vec3, home: bxr.inpu
         w.env.sky_ground = mix(mix(v3(0.012, 0.020, 0.020), v3(0.028, 0.010, 0.008), red).scale(0.45 + 0.55 * bright), v3(0.10, 0.065, 0.055), day)
         w.env.fog_start = 6.0
         w.env.fog_end = 105.0
-        let sink = 0.245 - 0.16 * p.hour - 0.10 * day
+        let sink = MOON_HIGH - 0.16 * p.hour - 0.10 * day
         let (se, ce) = std.f32.sin_cos(sink)
-        let (sa, ca) = std.f32.sin_cos(-0.33f32)
+        let (sa, ca) = std.f32.sin_cos(MOON_WAY)
         let way = v3(sa * ce, se, -ca * ce)
         let at = way.scale(200.0)
         let turn = bxr.ui.facing(at, math.Vec3.ZERO)
@@ -435,8 +450,8 @@ pub fn Place.step(mut p: Place, mut w: bxr.World, eye: math.Vec3, home: bxr.inpu
         w.set_param(p.clouds, -1.0 + 0.26 * (0.4 + 0.6 * bright) + 0.22 * day)
         w.set_color(p.scenery[11], bxr.rgba(0.8, 0.95, 1.0, 1.0))
         w.set_param(p.scenery[11], -0.55 - 0.45 * day)
-        w.set_color(p.scenery[9], rgba_of(mix(mix(v3(0.026, 0.058, 0.064), v3(0.085, 0.016, 0.014), red).scale(0.45 + 0.55 * smaller(bright, 1.0)), v3(0.42, 0.24, 0.20), day)))
-        w.set_color(p.scenery[10], rgba_of(mix(mix(v3(0.013, 0.031, 0.034), v3(0.038, 0.008, 0.008), red).scale(0.45 + 0.55 * smaller(bright, 1.0)), v3(0.17, 0.105, 0.10), day)))
+        w.set_color(p.scenery[9], rgba_of(mix(mix(v3(0.066, 0.150, 0.158), v3(0.230, 0.040, 0.032), red).scale(0.45 + 0.55 * smaller(bright, 1.0)), v3(0.80, 0.44, 0.32), day)))
+        w.set_color(p.scenery[10], rgba_of(mix(mix(v3(0.082, 0.185, 0.190), v3(0.260, 0.045, 0.036), red).scale(0.45 + 0.55 * smaller(bright, 1.0)), v3(0.86, 0.50, 0.36), day)))
         p.drift(mut w, eye, t, day)
     } else {
         w.env.fog_end = 0.0
