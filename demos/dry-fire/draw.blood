@@ -1,0 +1,247 @@
+/// Puts everything that moved where it is now: guns part by part, gloves around what they hold, rounds, soft
+/// shadows, and the glow that says where to go next.
+namespace dry_fire
+
+/// How a hand lies on a handle that leans back.
+priv fn grip_pose(a: Arm) -> bxr.input.Pose {
+    bxr.input.Pose { pos: a.grip.pos, rot: a.grip.rot.mul(math.Quat.from_rotation_x(if a.long { -0.42 } else { -0.24 })) }
+}
+
+/// A hand under a fore-end, for the left or the right one.
+priv fn under_pose(at: math.Vec3, i: u64) -> bxr.input.Pose {
+    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+    bxr.input.Pose { pos: at.add(v3(0.0, -0.006, 0.0)), rot: frame(v3(side, 0.10, 0.12).normalize_or_zero(), v3(0.0, 0.1, -1.0)) }
+}
+
+/// The other hand around the first, on a pistol.
+priv fn round_pose(a: Arm, i: u64) -> bxr.input.Pose {
+    let m: f32 = if i == 0 { -1.0 } else { 1.0 }
+    let g = grip_pose(a)
+    g.compose(bxr.input.Pose { pos: v3(m * 0.010, -0.016, -0.014), rot: math.Quat.from_rotation_y(-m * 0.55) })
+}
+
+/// Closes a fist with the first finger along the guard, or on the trigger.
+priv fn shooting(trigger: f32, finger: bool) -> Grasp {
+    let g = FIST
+    g.curl[1] = if finger { 0.40 + trigger * 0.22 } else { 0.10 }
+    g.curl[0] = 0.72
+    g
+}
+
+priv fn Game.draw_hand(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, i: u64, dt: f32) {
+    let h = g.hands[i].now
+    let m: f32 = if i == 0 { -1.0 } else { 1.0 }
+    if !h.live { return }
+    let has = g.hands[i].has
+    let palm = g.hands[i].pose()
+    let pinch = v3(PINCH_AT.x * m, PINCH_AT.y, PINCH_AT.z)
+    let at = palm
+    let to = OPEN
+    match has {
+        .Gun => {
+            let k = g.hands[i].gun.to_u64()
+            if g.guns[k].way == .Twirl {
+                to = Grasp { curl: [0.20, 0.55, 0.12, 0.10, 0.10] }
+                at = palm.compose(bxr.input.Pose { pos: math.Vec3.ZERO, rot: grip_pose(g.guns[k].arm).rot })
+            } else {
+                let own = grip_pose(g.guns[k].arm)
+                let on = if g.guns[k].arm.action == .Lever { g.guns[k].part(WORK).compose(own) } else { own }
+                let home = g.guns[k].pose.compose(on)
+                let e = g.guns[k].feel.closed
+                // Until it has closed, the hand is still where it is.
+                at = bxr.input.Pose { pos: palm.pos.lerp(home.pos, e), rot: palm.rot.slerp(home.rot, e) }
+                to = shooting(h.trigger, h.finger)
+            }
+        }
+        .Hold => { to = WRAP }
+        .Support => {
+            let k = g.hands[i].gun.to_u64()
+            if g.guns[k].arm.long {
+                let p = g.guns[k].support_at
+                let on = under_pose(p, i)
+                if g.guns[k].arm.action == .Pump { on.pos.z += g.guns[k].works.at[WORK] }
+                if g.guns[k].arm.action == .Break { on = g.guns[k].part(BARREL).compose(on) }
+                at = g.guns[k].pose.compose(on)
+                to = WRAP
+            } else { at = g.guns[k].pose.compose(round_pose(g.guns[k].arm, i)); to = Grasp { curl: [0.75, 0.72, 0.74, 0.76, 0.78] } }
+        }
+        .Part => {
+            let k = g.hands[i].gun.to_u64()
+            let on = g.guns[k].pose.point(g.guns[k].hold_of(g.hands[i].role))
+            to = PINCH
+            at.pos = on.sub(palm.rot.mul_vec3(pinch))
+        }
+        .Thing => {
+            let t = g.hands[i].thing.to_u64()
+            let small = g.things.all[t].kind == .Loader || g.things.all[t].kind == .Strip
+            to = if small { PINCH } else { Grasp { curl: [0.55, 0.64, 0.66, 0.68, 0.70] } }
+            // On its way into a gun the thing leads, and the hand is on it.
+            let off = g.things.all[t].off
+            let back = off.rot.conjugate()
+            let own = g.things.all[t].pose.compose(bxr.input.Pose { pos: back.mul_vec3(off.pos).neg(), rot: back })
+            if g.hands[i].settle >= 1.0 { at = own }
+        }
+        .Rounds => {
+            to = PINCH
+            let r = g.rounds[g.hands[i].kind.to_u64()]
+            let ahead = palm.rot.mul_vec3(v3(-0.25 * m, 0.10, -1.0))
+            if g.hands[i].rounds > 0 || g.hands[i].mark == 1.0 {
+                let q = along(ahead)
+                g.things.draw_round(mut w, r, bxr.input.Pose { pos: palm.point(pinch).add(ahead.normalize_or_zero().scale(r.case * 0.35)), rot: q }, g.hands[i].mark == 0.0)
+                // The rest wait in the palm.
+                for n in 1..g.hands[i].rounds {
+                    let y = 0.016 - n.to_f32() * (r.wide * 2.05)
+                    g.things.draw_round(mut w, r, bxr.input.Pose { pos: palm.point(v3(-0.006 * m, y, -0.004)), rot: along(palm.rot.mul_vec3(v3(-1.0 * m, 0.0, -0.35))) }, true)
+                }
+            }
+        }
+        .Rod => { to = Grasp { curl: [0.72, 0.80, 0.80, 0.80, 0.80] }; at = bxr.input.Pose { pos: g.rod.point(v3(0.0, ROD * 0.5, 0.0)), rot: palm.rot } }
+        .Bell | .Nothing => {
+            if h.bare && f.has_joints(i) { g.gloves.draw_bare(mut w, f, i); return }
+            // Fingers follow what the controller feels.
+            let raw = f.hands[i]
+            let c = raw.squeeze
+            to = Grasp { curl: [0.25 + 0.45 * std.f32.max(c, raw.trigger), 0.16 + 0.55 * raw.trigger, 0.20 + 0.62 * c, 0.24 + 0.60 * c, 0.30 + 0.55 * c] }
+        }
+    }
+    g.gloves.draw(mut w, i, at, to, dt)
+}
+
+/// A page has no left hand of its own. It helps where help is needed.
+priv fn Game.draw_helper(mut g: Game, mut w: bxr.World, dt: f32) {
+    if g.hands[1].has != .Gun { return }
+    let k = g.hands[1].gun.to_u64()
+    if g.guns[k].way == .Twirl { return }
+    let long = g.guns[k].arm.long
+    let rest = if long { under_pose(g.guns[k].arm.support, 0) } else { round_pose(g.guns[k].arm, 0) }
+    if g.guns[k].arm.action == .Pump { rest.pos.z += g.guns[k].works.at[WORK] }
+    if g.guns[k].arm.action == .Break { rest = g.guns[k].part(BARREL).compose(rest) }
+    let to = if long { WRAP } else { Grasp { curl: [0.75, 0.72, 0.74, 0.76, 0.78] } }
+    let step = g.guns[k].auto.step
+    let busy = g.guns[k].auto.on && step != .Work && step != .Fire && !(step == .TakeOut)
+    if busy {
+        let on = g.guns[k].place_of(step)
+        if step == .PutIn { on = on.add(g.guns[k].arm.magwell.rot.mul_vec3(v3(0.0, -g.guns[k].out - 0.05, 0.0))) }
+        rest = bxr.input.Pose { pos: on.add(v3(-0.030, -0.045, 0.045)), rot: math.Quat.from_rotation_y(-0.5) }
+        to = PINCH
+    }
+    g.help = bxr.anim.damp(g.help, if busy { 1.0 } else { 0.0 }, 16.0, dt)
+    let want = g.guns[k].pose.compose(rest)
+    let last = g.gloves.at[0]
+    let q = if last.pos.distance(want.pos) > 1.0 { 1.0 } else { bxr.anim.damp_factor(if busy || g.help > 0.05 { 20.0 } else { 90.0 }, dt) }
+    g.gloves.draw(mut w, 0, bxr.input.Pose { pos: last.pos.lerp(want.pos, q), rot: last.rot.slerp(want.rot, q) }, to, dt)
+}
+
+/// A ring of light round a place, looking at the eye.
+priv fn Game.ring(mut g: Game, mut w: bxr.World, at: math.Vec3, radius: f32, color: u32, turn: f32) {
+    let q = frame(g.head.pos.sub(at).normalize_or_zero(), math.Vec3.Y)
+    let n: u64 = 8
+    for i in 0..n {
+        let a = turn + i.to_f32() * std.f32.TAU / n.to_f32()
+        let out = q.mul_vec3(v3(std.f32.cos(a), std.f32.sin(a), 0.0))
+        let way = q.mul_vec3(v3(-std.f32.sin(a), std.f32.cos(a), 0.0))
+        g.show.hint.put(mut w, at.add(out.scale(radius)), along(way), v3(0.0026, radius * 0.42, 0.0026), color, 0.0012)
+    }
+}
+
+priv fn Game.draw_hints(mut g: Game, mut w: bxr.World) {
+    let beat = 0.5 + 0.5 * std.f32.sin(g.time * 6.0)
+    let told = (99u32, 99u32)
+    if !g.flat {
+        // What a hand would take now.
+        for i in 0..2u64 {
+            let n = g.hands[i].near
+            if n.has != .Nothing && n.score < 1.0 { g.ring(mut w, n.at, 0.016, bxr.rgba(0.35, 0.8, 1.0, 0.55), g.time) }
+        }
+        if g.hints {
+            for i in 0..2u64 {
+                if g.hands[i].has != .Gun { continue }
+                let k = g.hands[i].gun.to_u64()
+                if g.guns[k].way != .Grip { continue }
+                let s = next_step(g.guns[k].arm, g.guns[k].works, false)
+                if s == .Fire { continue }
+                let at = g.guns[k].pose.point(g.guns[k].place_of(s))
+                g.ring(mut w, at, 0.020 + 0.008 * beat, bxr.rgba(1.0, 0.62, 0.16, 0.5 + 0.5 * beat), -g.time * 0.7)
+                if told.0 == 99 {
+                    told = (k.to_u32(), step_number(s))
+                    let up = g.guns[k].pose.pos.add(v3(0.0, 0.115, 0.0))
+                    g.words.place(mut w, bxr.input.Pose { pos: up, rot: bxr.ui.facing(up, g.head.pos) })
+                    if told != g.said { g.words.set(mut w, words_for(g.guns[k].arm, s)) }
+                }
+            }
+        }
+    }
+    if (told.0 == 99) != (g.said.0 == 99) { g.words.show(mut w, told.0 != 99) }
+    g.said = told
+}
+
+priv fn step_number(s: Step) -> u32 {
+    match s { .Fire => 0, .Safety => 1, .TakeOut => 2, .PutIn => 3, .Rack => 4, .Slide => 5, .Open => 6, .Empty => 7, .Load => 8, .Turn => 9, .Shut => 10, .Work => 11, .Cock => 12, .Powder => 13, .Ram => 14, .Prime => 15 }
+}
+
+pub fn Game.draw(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, dt: f32) {
+    for k in 0..g.guns.len() {
+        let same = g.guns[k].way == .Loose && g.guns[k].fly == 0.0 && g.guns[k].alone > 1.5 && g.phys.asleep(g.guns[k].body)
+        if same && g.guns[k].settled > 2 {} else {
+            g.guns[k].settled = if same { g.guns[k].settled + 1 } else { 0 }
+            g.guns[k].draw(mut w, g.guns[k].rod_out)
+        }
+        // Rounds that can be seen in it: in open chambers, on the bolt's face, a ball in the muzzle.
+        let a: view Arm = g.guns[k].arm
+        let far = g.guns[k].pose.pos.distance(f.head.pos) > 2.2
+        if far { continue }
+        if a.feed == .Cylinder || a.feed == .Barrels {
+            for i in 0..a.chambers.to_u64() {
+                let c = g.guns[k].works.chamber[i]
+                if c == EMPTY { continue }
+                let at = g.guns[k].pose.compose(g.guns[k].chamber_at(i))
+                let ahead = at.rot.mul_vec3(math.Vec3.Z.neg())
+                g.things.draw_round(mut w, a.round, bxr.input.Pose { pos: at.pos.add(ahead.scale(a.round.case * 0.5)), rot: along(ahead) }, c == LIVE)
+            }
+        } else if g.guns[k].works.face != EMPTY && a.has(BOLT) {
+            let at = g.guns[k].pose.point(a.chamber.add(v3(0.0, 0.0, g.guns[k].works.at[BOLT])))
+            let ahead = g.guns[k].pose.forward()
+            g.things.draw_round(mut w, a.round, bxr.input.Pose { pos: at.add(ahead.scale(a.round.case * 0.5)), rot: along(ahead) }, g.guns[k].works.face == LIVE)
+        } else if a.action == .Flint && g.guns[k].works.ball > 0.0 && g.guns[k].works.ball < 0.12 {
+            g.things.draw_round(mut w, a.round, still(g.guns[k].pose.point(a.muzzle)), true)
+        }
+    }
+    for i in 0..g.things.all.len() { g.things.draw(mut w, i, g.guns) }
+    g.things.draw_rounds(mut w, g.phys, g.guns, g.rounds)
+    g.things.draw_crates(mut w, g.rounds)
+    for i in 0..2u64 { g.draw_hand(mut w, f, i, dt) }
+    if g.flat { g.draw_helper(mut w, dt) }
+    for i in 0..2u64 {
+        if g.hands[i].has == .Rod { g.things.satin.put(mut w, g.rod.pos, g.rod.rot, v3(0.008, ROD, 0.008), tint(0x4a2c18), 0.003) }
+    }
+    g.draw_hints(mut w)
+    g.shadows(mut w)
+    g.things.done(mut w)
+    g.gloves.done(mut w)
+    g.show.step(mut w, f.head.pos, g.targets.gongs, dt)
+    g.board.write(mut w, g.drill, g.targets)
+    g.write_line(mut w, f)
+}
+
+priv fn Game.shadows(mut g: Game, mut w: bxr.World) {
+    for k in 0..g.guns.len() {
+        let p = g.guns[k].pose
+        if p.pos.x > 4.0 && g.guns[k].way == .Loose { continue }
+        let mid = p.point(g.guns[k].mid)
+        g.show.shadow(mut w, mid, p.rot.mul_vec3(math.Vec3.Z), g.guns[k].half.y + 0.012, g.guns[k].half.z * 2.0)
+    }
+    for t in 0..g.things.all.len() {
+        if g.things.all[t].away || g.things.all[t].inside { continue }
+        let p = g.things.all[t].pose
+        g.show.shadow(mut w, p.point(g.things.all[t].mid), p.rot.mul_vec3(if g.things.all[t].half.y > g.things.all[t].half.z { math.Vec3.Y } else { math.Vec3.Z }), g.things.all[t].half.x * 2.0 + 0.008, std.f32.max(g.things.all[t].half.y, g.things.all[t].half.z) * 2.0)
+    }
+    for c in g.things.crates { g.show.shadow(mut w, c.at, math.Vec3.X, 0.14, 0.19) }
+    g.show.shadow(mut w, v3(BELL.x, BENCH_TOP + 0.004, BELL.z), math.Vec3.X, 0.12, 0.12)
+    let n: u32 = 0
+    for i in 0..g.things.loose.len() {
+        if !g.things.loose[i].there || n > 24 { continue }
+        let (pos, rot) = g.phys.pose(g.things.loose[i].body)
+        n += 1
+        g.show.shadow(mut w, pos, rot.mul_vec3(math.Vec3.Y), 0.008, 0.02)
+    }
+}

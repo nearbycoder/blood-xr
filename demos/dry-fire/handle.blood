@@ -1,0 +1,664 @@
+/// What hands do with what they have, frame by frame: point it, pull its trigger, work its parts, feed it, spin
+/// it on a finger. The mechanism answers with events, and those are heard, felt and seen here.
+namespace dry_fire
+
+const DOWN: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+
+/// Closing and opening, and all that a hand decides by itself.
+pub fn Game.decide(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
+    let h = g.hands[i].now
+    let has = g.hands[i].has
+    g.hands[i].near = Near2 {}
+    g.hands[i].rest = std.f32.max(g.hands[i].rest - dt, 0.0)
+    if !h.live {
+        if has != .Nothing && !g.flat { g.let_go(mut w, i) }
+        g.hands[i].closed = false
+        return
+    }
+    if has == .Gun {
+        let k = g.hands[i].gun.to_u64()
+        let short = !g.guns[k].arm.long
+        if g.guns[k].way == .Twirl {
+            if h.grip { g.guns[k].feel.waiting = true } else {
+                g.guns[k].feel.waiting = false
+                g.hands[i].mark = if h.finger { 9.0 } else { std.f32.min(g.hands[i].mark, 0.12) - dt }
+                // A finger that straightens lets it fly.
+                if g.hands[i].mark <= 0.0 { g.let_go(mut w, i) }
+            }
+        } else if !h.grip {
+            if short && h.finger && g.guns[k].other == NOBODY && h.palm.velocity.length() < 1.8 {
+                g.guns[k].way = .Twirl
+                g.guns[k].feel.round = 0.0
+                g.guns[k].feel.round_speed = turn_of(h)
+                g.guns[k].feel.waiting = false
+                g.tap(mut w, i, 0.2, 10.0)
+            } else { g.let_go(mut w, i) }
+        }
+        g.hands[i].closed = h.grip
+        return
+    }
+    let closing = h.grip || h.pinch
+    let edge = closing && !g.hands[i].closed
+    g.hands[i].closed = closing
+    if has != .Nothing {
+        if !closing { g.let_go(mut w, i) }
+        return
+    }
+    g.hands[i].since = if edge { 0.0 } else { g.hands[i].since + dt }
+    let n = g.reach(i)
+    // Fingers alone take small things; a gun needs the whole hand.
+    if !h.grip && h.pinch && (n.has == .Gun || n.has == .Hold || n.has == .Support) { n = Near2 {} }
+    if n.score < 1.0 && n.has != .Nothing {
+        g.hands[i].near = n
+        let air = (n.has == .Gun || n.has == .Hold) && g.guns[n.gun.to_u64()].velocity.length() > 1.0
+        if edge || (closing && g.hands[i].since < (if air { 0.22 } else { 0.06 })) { g.take(mut w, i, n) }
+    }
+    if g.hands[i].has == .Nothing { g.press(mut w, i) }
+}
+
+/// Radians per second at which a wrist turns a level gun muzzle up.
+priv fn turn_of(h: HandIn) -> f32 { h.palm.rot.conjugate().mul_vec3(h.palm.spin).x }
+
+/// A fingertip on a button of the gun in the other hand.
+priv fn Game.press(mut g: Game, mut w: bxr.World, i: u64) {
+    let me = i.to_u32()
+    let tip = g.hands[i].now.tip
+    let near: f32 = 9.0
+    for k in 0..g.guns.len() {
+        if g.guns[k].main == NOBODY || g.guns[k].main == me { continue }
+        for role in [SAFETY, CATCH, RELEASE] {
+            if !g.guns[k].can_take(role) { continue }
+            let d = g.guns[k].pose.point(g.guns[k].hold_of(role)).distance(tip)
+            near = std.f32.min(near, d)
+            if d > 0.017 || !g.hands[i].armed { continue }
+            g.hands[i].armed = false
+            if role == SAFETY { g.guns[k].touch.safety = true } else if role == CATCH { g.guns[k].touch.stop = true } else { g.guns[k].touch.release = true }
+            g.tap(mut w, i, 0.4, 12.0)
+        }
+    }
+    if near > 0.034 { g.hands[i].armed = true }
+}
+
+/// Trigger, thumb and the other hand's work, as the mechanism wants to hear them.
+pub fn Game.work_hands(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
+    let h = g.hands[i].now
+    match g.hands[i].has {
+        .Gun => {
+            let k = g.hands[i].gun.to_u64()
+            if g.guns[k].way != .Grip { return }
+            // The finger that took it from the bench may still be bent from before.
+            if h.trigger < 0.15 { g.hands[i].mark = 0.0 }
+            if g.hands[i].mark == 0.0 || g.flat { g.guns[k].touch.trigger = h.trigger }
+            if h.stick { g.guns[k].touch.safety = true }
+            if h.a { g.thumb_low(k) }
+            if h.b { g.thumb_high(k) }
+            // Easy hands start when a pull finds nothing to fire.
+            g.lever_wrist(i, k)
+        }
+        .Support => {
+            let k = g.hands[i].gun.to_u64()
+            let palm = g.guns[k].pose.relative(still(h.palm.pos)).pos
+            if g.guns[k].arm.action == .Pump { g.guns[k].touch.held[WORK] = true; g.guns[k].touch.to[WORK] = g.guns[k].slip + palm.z }
+            if g.guns[k].arm.action == .Break {
+                let at = along_part(g.guns[k], BARREL, palm)
+                if g.guns[k].works.free { g.guns[k].touch.held[BARREL] = true; g.guns[k].touch.to[BARREL] = g.guns[k].slip + at } else { g.guns[k].slip = g.guns[k].works.at[BARREL] - at }
+            }
+        }
+        .Part => {
+            let k = g.hands[i].gun.to_u64()
+            let role = g.hands[i].role
+            let palm = g.guns[k].pose.relative(still(h.palm.pos)).pos
+            if g.guns[k].main == NOBODY { g.hands[i].has = .Nothing; return }
+            if role == CYLINDER {
+                if g.guns[k].arm.has(CRANE) {
+                    g.guns[k].touch.held[CRANE] = true
+                    g.guns[k].touch.to[CRANE] = g.hands[i].slip_2 + along_part(g.guns[k], CRANE, palm)
+                } else if dt > 0.0 {
+                    g.guns[k].touch.held[CYLINDER] = true
+                    g.guns[k].touch.to[CYLINDER] = (g.hands[i].slip - palm.x) / dt / 0.02
+                    g.hands[i].slip = palm.x
+                }
+                return
+            }
+            g.guns[k].touch.held[role] = true
+            g.guns[k].touch.to[role] = g.hands[i].slip + along_part(g.guns[k], role, palm)
+            if role == HANDLE { g.guns[k].touch.held[BOLT] = true; g.guns[k].touch.to[BOLT] = g.hands[i].slip_2 + palm.z }
+            // The ratchet of a moving part, felt as it goes.
+            let at = g.guns[k].works.at[role]
+            if (at - g.hands[i].last_tick).abs() > g.guns[k].arm.to(role).abs() * 0.16 { g.hands[i].last_tick = at; g.tap(mut w, i, 0.12, 6.0) }
+        }
+        _ => {}
+    }
+}
+
+/// The lower button: what lets go.
+priv fn Game.thumb_low(mut g: Game, k: u64) {
+    if g.guns[k].arm.action == .Pump { g.guns[k].touch.stop = true } else { g.guns[k].touch.release = true }
+}
+
+/// The upper button: what holds, and with easy hands all that comes next.
+priv fn Game.thumb_high(mut g: Game, k: u64) {
+    if g.easy && next_step(g.guns[k].arm, g.guns[k].works, false) != .Fire { g.guns[k].auto = Auto { on: true }; return }
+    if g.guns[k].works.caught || g.guns[k].works.at[GATE] > 0.3 { g.guns[k].touch.stop = true; return }
+    if g.guns[k].arm.hammer { g.guns[k].touch.thumb = true } else { g.guns[k].touch.stop = true }
+}
+
+/// A lever is worked by the hand in it: bend the wrist down and forward while the other hand holds the gun.
+priv fn Game.lever_wrist(mut g: Game, i: u64, k: u64) {
+    if g.guns[k].arm.action != .Lever || g.guns[k].auto.on { return }
+    if g.guns[k].other == NOBODY { return }
+    let q = g.guns[k].pose.rot.conjugate().mul(g.hands[i].now.palm.rot.mul(g.guns[k].arm.grip.rot.conjugate()))
+    let f = q.mul_vec3(math.Vec3.Z.neg())
+    let bent = std.f32.atan2(f.y, -f.z)
+    let end = g.guns[k].arm.to(WORK)
+    let to = std.f32.clamp((bent - 0.20) * 1.35, 0.0, end)
+    g.guns[k].touch.held[WORK] = to > 0.0 || g.guns[k].works.at[WORK] > 0.0
+    g.guns[k].touch.to[WORK] = to
+}
+
+/// Moves a gun to where its hands want it, and works out what its inside feels of that.
+pub fn Game.pose_gun(mut g: Game, mut w: bxr.World, k: u64, dt: f32) {
+    let last = g.guns[k].pose
+    if g.guns[k].way == .Loose {
+        if g.guns[k].fly > 0.0 {
+            g.guns[k].fly = std.f32.max(g.guns[k].fly - dt, 0.0)
+            g.guns[k].pose = homing(g.guns[k].from, g.guns[k].home, 1.0 - g.guns[k].fly / HOMING)
+            if g.guns[k].fly == 0.0 {
+                g.phys.teleport(g.guns[k].body, g.guns[k].home.pos, g.guns[k].home.rot)
+                g.phys.lull(g.guns[k].body)
+                g.guns[k].velocity = math.Vec3.ZERO
+                g.guns[k].fill()
+                g.refill(k)
+            }
+        } else {
+            let (pos, rot) = g.phys.pose(g.guns[k].body)
+            g.guns[k].pose = bxr.input.Pose { pos, rot }
+            g.guns[k].alone += dt
+        }
+    } else {
+        let i = g.guns[k].main.to_u64()
+        let h = g.hands[i].now
+        let two = g.guns[k].other != NOBODY || g.flat || (g.guns[k].magazine != NOBODY && g.things.all[g.guns[k].magazine.to_u64()].hand != NOBODY)
+        match g.guns[k].way {
+            .Grip => {
+                let support: Option<math.Vec3> = .None
+                let at = g.guns[k].support_at
+                if g.guns[k].other != NOBODY && !(g.guns[k].arm.action == .Break && g.guns[k].works.free) {
+                    support = .Some(g.hands[g.guns[k].other.to_u64()].now.palm.pos)
+                    if g.guns[k].arm.action == .Pump { at.z += g.guns[k].works.at[WORK] }
+                }
+                let grip_at = if g.guns[k].arm.action == .Lever { g.guns[k].part(WORK).point(g.guns[k].arm.grip.pos) } else { g.guns[k].arm.grip.pos }
+                let want = wanted(g.guns[k].arm, h.palm, support, at, grip_at)
+                if g.guns[k].arm.butt > 0.0 {
+                    let butt = want.point(g.guns[k].arm.grip.pos.add(v3(0.0, 0.0, g.guns[k].arm.butt)))
+                    g.guns[k].feel.shouldered = two && (g.flat || butt.distance(g.head.pos.add(v3(0.0, -0.17, 0.0))) < 0.30)
+                }
+                g.guns[k].follow(want, two, dt)
+            }
+            .Twirl => {
+                let pull = DOWN.sub(g.accel[i])
+                let caught = g.guns[k].swing(h.palm, pull, turn_of(h), dt)
+                g.guns[k].pose = hanging(g.guns[k].arm, h.palm, g.guns[k].feel.round)
+                // Each time round is felt on the finger.
+                let speed = g.guns[k].feel.round_speed.abs()
+                g.turned += speed * dt
+                if g.turned > std.f32.TAU { g.turned -= std.f32.TAU; g.twirls += 1; g.tap(mut w, i, std.f32.clamp(speed * 0.03, 0.1, 0.6), 12.0); g.noise.play(mut w, g.noise.ear.tick, g.guns[k].pose.pos, 0.10 + std.f32.min(speed * 0.008, 0.2), 0.6) }
+                if caught {
+                    let from = g.guns[k].pose
+                    g.guns[k].way = .Grip
+                    g.guns[k].feel.begin(from)
+                    g.hands[i].mark = 9.0
+                    g.tap(mut w, i, 0.7, 30.0)
+                    g.noise.play(mut w, g.noise.ear.wood, from.pos, 0.35, 1.7)
+                }
+            }
+            _ => { g.guns[k].pose = g.hands[i].pose().compose(g.guns[k].off) }
+        }
+        g.phys.hold(g.guns[k].body, g.guns[k].pose.pos, g.guns[k].pose.rot, 1.0)
+    }
+    if dt <= 0.0 { return }
+    // What swings inside it feels gravity less its own acceleration.
+    let now = g.guns[k].pose
+    let mid = g.guns[k].arm.center
+    let vel = now.point(mid).sub(last.point(mid)).scale(1.0 / dt)
+    let turn = turn_between(last.rot, now.rot).scale(1.0 / dt)
+    let acc = vel.sub(g.guns[k].velocity).scale(1.0 / dt)
+    let most = 70.0
+    if acc.length() > most { acc = acc.scale(most / acc.length()) }
+    let spin = turn.sub(g.guns[k].spin).scale(1.0 / dt)
+    if spin.length() > 500.0 { spin = spin.scale(500.0 / spin.length()) }
+    g.guns[k].velocity = vel
+    g.guns[k].spin = turn
+    let back = now.rot.conjugate()
+    let soft = bxr.anim.damp_factor(40.0, dt)
+    g.guns[k].fall = g.guns[k].fall.lerp(back.mul_vec3(DOWN.sub(acc)), soft)
+    g.guns[k].swirl = g.guns[k].swirl.lerp(back.mul_vec3(spin), soft)
+    g.guns[k].touch.fall = g.guns[k].fall
+    g.guns[k].touch.swirl = g.guns[k].swirl
+}
+
+/// An arc home, up and over whatever is in the way.
+pub fn homing(from: bxr.input.Pose, to: bxr.input.Pose, k: f32) -> bxr.input.Pose {
+    let e = k * k * (3.0 - 2.0 * k)
+    bxr.input.Pose { pos: from.pos.lerp(to.pos, e).add(v3(0.0, 0.35 * std.f32.sin(e * std.f32.PI), 0.0)), rot: from.rot.slerp(to.rot, e) }
+}
+
+// ── Magazines ──────────────────────────────────────────────────────────────────────────────────
+
+/// Where the magazine well of a gun is in the world.
+priv fn Gun.well(g: Gun) -> bxr.input.Pose { g.pose.compose(g.arm.magwell) }
+
+/// Lets go of the magazine in a gun, which then goes wherever it falls.
+priv fn Game.unlatch(mut g: Game, mut w: bxr.World, k: u64) {
+    let m = g.guns[k].magazine
+    if m == NOBODY || !g.guns[k].works.loaded { return }
+    let n = g.guns[k].works.unseat()
+    g.things.all[m.to_u64()].count = n
+    g.guns[k].out = 0.0005
+    g.guns[k].out_speed = if g.guns[k].arm.feed == .Clip { 2.6 } else { 0.30 }
+    g.noise.play(mut w, g.noise.ear.slip, g.guns[k].well().pos, 0.7)
+}
+
+pub fn Game.move_magazine(mut g: Game, mut w: bxr.World, k: u64, dt: f32) {
+    let m = g.guns[k].magazine
+    if m == NOBODY { return }
+    let t = m.to_u64()
+    let well = g.guns[k].well()
+    if !g.guns[k].works.loaded {
+        let long = g.things.all[t].half.y * 2.0
+        let hand = g.things.all[t].hand
+        if hand != NOBODY {
+            let at = well.relative(g.hands[hand.to_u64()].pose().compose(g.things.all[t].off)).pos
+            let out = -at.y
+            if std.f32.hypot(at.x, at.z) > 0.075 || out > long + 0.02 {
+                g.guns[k].magazine = NOBODY
+                g.guns[k].out = 0.0
+                g.things.all[t].inside = false
+                return
+            }
+            let speed = if dt > 0.0 { (g.guns[k].out - out) / dt } else { 0.0 }
+            g.guns[k].out = std.f32.max(out, 0.0)
+            if out < 0.004 && speed > -0.05 && g.fits(k) { g.seat(mut w, k, t, std.f32.clamp(speed, 0.2, 2.0)) }
+        } else if g.guns[k].auto.on && g.guns[k].auto.step == .PutIn {
+            g.guns[k].out -= dt * 0.55
+            if g.guns[k].out <= 0.0 { g.guns[k].out = 0.0; g.seat(mut w, k, t, 1.0) }
+        } else {
+            let along = g.guns[k].arm.magwell.rot.mul_vec3(math.Vec3.Y).neg()
+            let pull = g.guns[k].fall.dot(along)
+            g.guns[k].out_speed += pull * 0.85 * dt
+            g.guns[k].out += g.guns[k].out_speed * dt
+            if g.guns[k].out <= 0.0 { g.guns[k].out = 0.0; g.guns[k].out_speed = 0.0 }
+            if g.guns[k].out > long * 0.8 {
+                g.things.all[t].pose = well.compose(still(v3(0.0, -g.guns[k].out, 0.0)))
+                let vel = g.guns[k].velocity.add(well.rot.mul_vec3(math.Vec3.Y).scale(-g.guns[k].out_speed))
+                let spin = g.guns[k].spin
+                g.guns[k].magazine = NOBODY
+                g.guns[k].out = 0.0
+                g.drop_thing(t, vel, spin)
+                return
+            }
+        }
+    }
+    g.things.all[t].pose = well.compose(still(v3(0.0, -g.guns[k].out, 0.0)))
+}
+
+priv fn Game.fits(g: Game, k: u64) -> bool { g.guns[k].works.takes_magazine(g.guns[k].arm) }
+
+priv fn Game.seat(mut g: Game, mut w: bxr.World, k: u64, t: u64, hard: f32) {
+    let n = g.things.all[t].count
+    g.guns[k].seat(n)
+    g.guns[k].out = 0.0
+    g.guns[k].out_speed = 0.0
+    g.seated += 1
+    let at = g.guns[k].well().pos
+    g.noise.play(mut w, g.noise.ear.seat, at, std.f32.clamp(0.4 + hard * 0.35, 0.4, 1.0), if g.guns[k].arm.long { 0.88 } else { 1.05 })
+    if g.guns[k].main != NOBODY { w.haptic(g.guns[k].main, 0.6, 25.0) }
+    if g.things.all[t].hand != NOBODY { w.haptic(g.things.all[t].hand, 0.7, 28.0) }
+}
+
+/// A thing in a hand: it follows, and finds its place in a gun when it is brought there.
+pub fn Game.carry(mut g: Game, mut w: bxr.World, i: u64, dt: f32) {
+    let t = g.hands[i].thing.to_u64()
+    let h = g.hands[i].now
+    let palm = g.hands[i].pose()
+    let to = palm.compose(g.things.all[t].off)
+    if g.hands[i].settle < 1.0 {
+        g.hands[i].settle = std.f32.min(g.hands[i].settle + dt * 9.0, 1.0)
+        let from = palm.compose(g.hands[i].from)
+        let e = g.hands[i].settle * g.hands[i].settle * (3.0 - 2.0 * g.hands[i].settle)
+        to = bxr.input.Pose { pos: from.pos.lerp(to.pos, e), rot: from.rot.slerp(to.rot, e) }
+    }
+    if g.things.all[t].inside { return }
+    g.things.all[t].pose = to
+    g.phys.hold(g.things.all[t].body, to.pos, to.rot, 1.0)
+    let k = g.things.all[t].gun.to_u64()
+    let loose: f32 = if g.easy { 1.7 } else { 1.0 }
+    match g.things.all[t].kind {
+        .Magazine => {
+            if g.guns[k].magazine != NOBODY || !g.fits(k) || g.guns[k].fly > 0.0 { return }
+            let rel = g.guns[k].well().relative(to)
+            let long = g.things.all[t].half.y * 2.0
+            let out = -rel.pos.y
+            if out < -0.015 || out > long + 0.012 || std.f32.hypot(rel.pos.x, rel.pos.z) > 0.034 * loose { return }
+            if rel.rot.mul_vec3(math.Vec3.Y).y < (if g.easy { 0.45 } else { 0.72 }) || rel.rot.mul_vec3(math.Vec3.Z).z < 0.2 { return }
+            g.guns[k].magazine = t.to_u32()
+            g.guns[k].out = std.f32.clamp(out, 0.0, long)
+            g.guns[k].out_speed = 0.0
+            g.things.all[t].inside = true
+            // Off the hand's own line and into the well's.
+            g.phys.release(g.things.all[t].body, math.Vec3.ZERO, math.Vec3.ZERO)
+            g.park(t)
+            g.tap(mut w, i, 0.3, 12.0)
+            g.noise.play(mut w, g.noise.ear.slip, to.pos, 0.35, 1.25)
+        }
+        .Loader => {
+            if g.things.all[t].count == 0 || !g.guns[k].works.chambers_open(g.guns[k].arm) { return }
+            let c = g.guns[k].pose.compose(g.guns[k].part(CYLINDER))
+            let axis = c.point(v3(g.guns[k].arm.parts[CYLINDER].pivot.x, g.guns[k].arm.parts[CYLINDER].pivot.y, g.guns[k].arm.chamber.z))
+            let ahead = c.rot.mul_vec3(math.Vec3.Z.neg())
+            let tips = to.point(v3(0.0, 0.026, 0.0))
+            if tips.distance(axis) > 0.045 * loose || to.rot.mul_vec3(math.Vec3.Y).dot(ahead) < (if g.easy { 0.3 } else { 0.7 }) { return }
+            for q in 0..6u64 { if g.guns[k].works.chamber[q] != EMPTY { return } }
+            for q in 0..6u64 { let _ = g.guns[k].push_in(q) }
+            g.things.all[t].count = 0
+            g.tap(mut w, i, 0.8, 40.0)
+            if g.guns[k].main != NOBODY { w.haptic(g.guns[k].main, 0.5, 25.0) }
+            g.noise.play(mut w, g.noise.ear.seat, axis, 0.8, 1.25)
+            g.noise.play(mut w, g.noise.ear.round, axis, 0.7)
+        }
+        .Strip => {
+            // It stands in its guide; the thumb's way down pushes the rounds in.
+            if g.things.all[t].count == 0 || !g.guns[k].works.breech_open(g.guns[k].arm) { g.hands[i].slip = 0.0; return }
+            let gate = g.guns[k].pose.compose(g.guns[k].arm.gate)
+            let foot = to.point(v3(0.0, -g.things.all[t].half.y, 0.0))
+            if foot.distance(gate.pos) > 0.075 * loose { g.hands[i].slip = 0.0; return }
+            let up = g.guns[k].pose.rot.mul_vec3(math.Vec3.Y)
+            let high = h.palm.pos.sub(gate.pos).dot(up)
+            if g.hands[i].slip == 0.0 { g.hands[i].slip = 1.0; g.hands[i].mark = high; g.tap(mut w, i, 0.4, 14.0); g.noise.play(mut w, g.noise.ear.tick, gate.pos, 0.5) }
+            g.hands[i].mark = std.f32.max(g.hands[i].mark, high)
+            // Held upright in the guide for as long as it is there.
+            g.things.all[t].pose = g.guns[k].pose.compose(bxr.input.Pose { pos: g.guns[k].arm.gate.pos.add(v3(0.0, g.things.all[t].half.y + 0.002, -0.02)), rot: math.Quat.from_rotation_y(std.f32.PI) })
+            if g.hands[i].mark - high > 0.011 && g.guns[k].push_in(0) {
+                g.hands[i].mark -= 0.011
+                g.things.all[t].count -= 1
+                g.tap(mut w, i, 0.45, 12.0)
+                g.noise.play(mut w, g.noise.ear.round, gate.pos, 0.7, 0.9)
+            }
+        }
+        .Flask => {
+            let spout = to.point(v3(0.0, 0.085, 0.0))
+            let down = to.rot.mul_vec3(math.Vec3.Y).y
+            if down > -0.35 { return }
+            g.hands[i].rest = if g.hands[i].rest <= 0.0 { 0.13 } else { g.hands[i].rest }
+            if g.hands[i].rest == 0.13 { g.noise.play(mut w, g.noise.ear.pour, spout, 0.25, 1.5) }
+            g.show.fling(.Dust, spout, v3(0.0, -0.5, 0.0).add(g.show.any().scale(0.08)), 0.4, v3(0.0016, 0.0016, 0.0016), tint(0x1a1816))
+            let muzzle = g.guns[k].pose.point(g.guns[k].arm.muzzle)
+            let bore = g.guns[k].pose.forward()
+            if muzzle.distance(spout) < 0.07 * loose && bore.y > 0.3 && g.guns[k].works.ball == 0.0 {
+                let was = g.guns[k].works.powder
+                g.guns[k].works.powder = std.f32.min(was + dt * 0.9, 1.4)
+                if was < 1.0 && g.guns[k].works.powder >= 1.0 { g.tap(mut w, i, 0.6, 25.0); g.noise.play(mut w, g.noise.ear.tick, muzzle, 0.5) }
+            }
+            if g.guns[k].works.at[FRIZZEN] > 0.4 && g.guns[k].pose.point(g.guns[k].pan()).distance(spout) < 0.06 * loose && !g.guns[k].works.primed {
+                g.guns[k].works.primed = true
+                g.tap(mut w, i, 0.4, 16.0)
+            }
+        }
+    }
+}
+
+/// Puts a body that is only drawn somewhere out of the way.
+pub fn Game.park(mut g: Game, t: u64) {
+    g.phys.teleport(g.things.all[t].body, v3(t.to_f32() * 0.5 - 6.0, -35.0, 50.0), math.Quat.IDENTITY)
+    g.phys.lull(g.things.all[t].body)
+}
+
+// ── Loose rounds ───────────────────────────────────────────────────────────────────────────────
+
+/// Pushes the round between two fingers in, if there is somewhere for it.
+pub fn Game.feed_round(mut g: Game, mut w: bxr.World, i: u64) {
+    if g.hands[i].rounds == 0 { if g.hands[i].mark == 0.0 && g.hands[i].has == .Rounds { g.hands[i].has = .Nothing }; return }
+    let tip = g.hands[i].now.tip
+    let kind = g.hands[i].kind
+    let reach: f32 = if g.easy { 0.050 } else { 0.030 }
+    let near: f32 = 9.0
+    let into: Option<(u64, bool)> = .None
+    for k in 0..g.guns.len() {
+        if g.guns[k].arm.round.kind != kind || g.guns[k].pose.pos.distance(tip) > 1.4 { continue }
+        let d = g.guns[k].pose.point(g.guns[k].mouth()).distance(tip)
+        if d < near { near = d; into = .Some((k, true)) }
+    }
+    for k in 0..g.things.all.len() {
+        let t: view Thing = g.things.all[k]
+        if t.away || t.kind == .Flask || t.count >= t.holds || g.guns[t.gun.to_u64()].arm.round.kind != kind { continue }
+        if t.inside && !(t.hand != NOBODY) { continue }
+        let at = if t.kind == .Magazine { t.lips(g.guns[t.gun.to_u64()].arm, g.guns[t.gun.to_u64()].arm.round).pos } else { t.seat_of(g.guns[t.gun.to_u64()].arm.round, t.count).pos }
+        let d = t.pose.point(at).distance(tip)
+        if d < near { near = d; into = .Some((k, false)) }
+    }
+    if near > reach + 0.016 { g.hands[i].armed = true }
+    if near > reach || (!g.hands[i].armed && !(g.easy && g.hands[i].rest <= 0.0)) { return }
+    let .Some((k, gun)) = into else { return }
+    if gun {
+        let place = g.guns[k].place()
+        if !g.guns[k].push_in(place) { return }
+        if g.guns[k].main != NOBODY { w.haptic(g.guns[k].main, 0.3, 12.0) }
+        g.noise.play(mut w, g.noise.ear.round, tip, 0.8, if g.guns[k].arm.round.shot > 1 { 0.72 } else { 1.0 })
+        if g.guns[k].arm.feed == .Tube { g.noise.play(mut w, g.noise.ear.tick, tip, 0.5, 0.7) }
+    } else {
+        g.things.all[k].count += 1
+        if g.things.all[k].hand != NOBODY { w.haptic(g.things.all[k].hand, 0.25, 10.0) }
+        g.noise.play(mut w, g.noise.ear.round, tip, 0.7)
+    }
+    g.tap(mut w, i, 0.55, 16.0)
+    g.hands[i].rounds -= 1
+    g.hands[i].armed = false
+    g.hands[i].rest = 0.24
+}
+
+/// Length of a ramrod, from the hand to its tip.
+pub const ROD: f32 = 0.24
+
+/// The ramrod in a hand: down the barrel, if that is where it is.
+pub fn Game.ram(mut g: Game, mut w: bxr.World, i: u64) -> bxr.input.Pose {
+    let k = g.hands[i].gun.to_u64()
+    let palm = g.hands[i].pose()
+    let tip = palm.point(v3(0.0, -ROD, 0.0))
+    let muzzle = g.guns[k].pose.point(g.guns[k].arm.muzzle)
+    let bore = g.guns[k].pose.forward()
+    let from = palm.pos.sub(muzzle)
+    let out = from.dot(bore)
+    let side = from.sub(bore.scale(out)).length()
+    let deep = ROD - out
+    if g.hands[i].slip == 1.0 { if out < -0.02 || out > ROD + 0.03 || side > 0.12 { g.hands[i].slip = 0.0 } }
+    else if tip.distance(muzzle) < (if g.easy { 0.075 } else { 0.045 }) { g.hands[i].slip = 1.0; g.tap(mut w, i, 0.35, 12.0); g.noise.play(mut w, g.noise.ear.tick, muzzle, 0.4, 0.8) }
+    if g.hands[i].slip != 1.0 { return bxr.input.Pose { pos: palm.point(v3(0.0, -ROD * 0.5, 0.0)), rot: palm.rot } }
+    let share = std.f32.clamp(deep / (ROD - 0.03), 0.0, 1.0)
+    let was = g.guns[k].works.ball
+    if was > 0.0 && share > was {
+        g.guns[k].works.ball = if share > 0.95 { 1.0 } else { share }
+        if g.guns[k].works.ball == 1.0 && was < 1.0 { g.tap(mut w, i, 0.8, 35.0); g.noise.play(mut w, g.noise.ear.seat, muzzle, 0.6, 1.3) }
+        else if (share * 12.0).to_u32() != (was * 12.0).to_u32() { g.tap(mut w, i, 0.2, 8.0) }
+    }
+    bxr.input.Pose { pos: muzzle.add(bore.scale(std.f32.clamp(out, 0.0, ROD) - ROD * 0.5)), rot: along(bore) }
+}
+
+// ── What the mechanism says ────────────────────────────────────────────────────────────────────
+
+/// Works a gun for a frame, and lets everybody hear, feel and see what came of it.
+pub fn Game.run_gun(mut g: Game, mut w: bxr.World, k: u64, dt: f32) {
+    if g.guns[k].auto.on && g.guns[k].main != NOBODY {
+        let place = g.guns[k].place()
+        let pushed = g.guns[k].help(place, dt)
+        if pushed { g.noise.play(mut w, g.noise.ear.round, g.guns[k].pose.point(g.guns[k].mouth()), 0.8, if g.guns[k].arm.round.shot > 1 { 0.72 } else { 1.0 }) }
+        if g.guns[k].auto.on && g.guns[k].auto.step == .PutIn && g.guns[k].magazine == NOBODY { g.find_magazine(k) }
+    }
+    if g.guns[k].touch.release || g.guns[k].works.at[RELEASE] > g.guns[k].arm.to(RELEASE) * 0.6 && g.guns[k].arm.feed == .Box && g.guns[k].touch.held[RELEASE] {
+        if g.guns[k].arm.feed == .Box || (g.guns[k].arm.feed == .Clip && g.guns[k].works.at[BOLT] > g.guns[k].arm.to(BOLT) * 0.8) { g.unlatch(mut w, k) }
+    }
+    let held = g.guns[k].touch
+    g.guns[k].run(held, dt)
+    let n = g.guns[k].works.news.len()
+    for i in 0..n { let e = g.guns[k].works.news[i]; g.tell(mut w, k, e) }
+    g.guns[k].touch = Touch { fall: g.guns[k].fall, swirl: g.guns[k].swirl }
+    g.guns[k].heat = std.f32.max(g.guns[k].heat - dt * 0.05, 0.0)
+}
+
+/// The nearest spare magazine flies into the hand, so to speak.
+priv fn Game.find_magazine(mut g: Game, k: u64) {
+    let best: Option<u64> = .None
+    let most: u32 = 0
+    for t in 0..g.things.all.len() {
+        let m: view Thing = g.things.all[t]
+        if m.gun != k.to_u32() || m.kind != .Magazine || m.inside || m.hand != NOBODY { continue }
+        if best is .None || m.count > most { best = .Some(t); most = m.count }
+    }
+    let .Some(t) = best else { return }
+    if most == 0 { g.things.all[t].count = g.things.all[t].holds }
+    g.things.all[t].inside = true
+    g.things.all[t].away = false
+    g.things.all[t].fly = 0.0
+    g.guns[k].magazine = t.to_u32()
+    g.guns[k].out = std.f32.min(g.things.all[t].half.y * 1.6, 0.13)
+    g.park(t)
+}
+
+priv fn Game.tell(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
+    let pose = g.guns[k].pose
+    let main = g.guns[k].main
+    let at = if e.role < ROLES && g.guns[k].arm.has(e.role) { pose.point(g.guns[k].hold_of(e.role)) } else { pose.pos }
+    let long = g.guns[k].arm.long
+    let low: f32 = if long { 0.86 } else { 1.0 }
+    match e.what {
+        .Shot => g.shoot(mut w, k, e)
+        .Click => {
+            g.noise.play(mut w, if g.guns[k].arm.action == .Flint { g.noise.ear.wood } else { g.noise.ear.fall }, at, 0.65, low * 1.05)
+            if main != NOBODY { w.haptic(main, 0.45, 14.0) }
+            if g.guns[k].arm.action == .Flint {
+                let pan = pose.point(g.guns[k].pan())
+                if e.n == 1 { for _ in 0..9u64 { let v = g.show.any().add(math.Vec3.Y); g.show.fling(.Spark, pan, v.scale(1.3), 0.16, v3(0.0016, 0.012, 0.0016), bxr.rgba(9.0, 5.0, 1.6, 1.0)) } }
+            } else { g.empty_click(k) }
+        }
+        .Stop => {
+            // A shot moves the slide faster than one can hear apart from it.
+            let fired = g.guns[k].works.since < 0.07
+            let loud = std.f32.clamp(e.hard * 0.30, 0.12, 0.9)
+            match e.role {
+                1 => if !(g.guns[k].arm.action == .Pump || g.guns[k].arm.action == .Lever) {
+                    g.noise.play(mut w, if e.n == 1 { g.noise.ear.back } else { g.noise.ear.shut }, at, if fired { loud * 0.3 } else { loud }, low)
+                }
+                13 => g.noise.play(mut w, g.noise.ear.pump, at, std.f32.clamp(e.hard * (if g.guns[k].arm.action == .Lever { 0.06 } else { 0.4 }) + 0.2, 0.3, 0.95), (if e.n == 1 { 0.93 } else { 1.12 }) * (if g.guns[k].arm.action == .Lever { 1.25 } else { 1.0 }))
+                2 | 10 => g.noise.play(mut w, if e.n == 1 { g.noise.ear.back } else { g.noise.ear.shut }, at, std.f32.clamp(e.hard * 0.12, 0.2, 0.9), if long { 0.78 } else { 1.2 })
+                14 => g.noise.play(mut w, g.noise.ear.back, at, 0.4, 1.2)
+                4 => {}
+                _ => g.noise.play(mut w, g.noise.ear.tick, at, 0.35, 0.9)
+            }
+            if main != NOBODY { w.haptic(main, std.f32.clamp(loud, 0.15, 0.6), 14.0) }
+            g.feel_part(mut w, k, e.role, 0.6)
+        }
+        .Notch => {
+            let loud: f32 = if e.role == TRIGGER { 0.12 } else if e.role == CYLINDER { 0.18 + e.hard * 0.2 } else { 0.42 * e.hard }
+            g.noise.play(mut w, g.noise.ear.tick, at, loud, if e.role == HAMMER { 0.82 } else { 1.05 } * low)
+            // The break of the trigger, which one feels before the shot.
+            if main != NOBODY { w.haptic(main, if e.role == TRIGGER { 0.5 } else { 0.28 }, if e.role == TRIGGER { 9.0 } else { 11.0 }) }
+            g.feel_part(mut w, k, e.role, 0.4)
+        }
+        .Reset => { if main != NOBODY { w.haptic(main, 0.16, 6.0) }; g.noise.play(mut w, g.noise.ear.tick, at, 0.08, 1.4) }
+        .Feed => { if g.guns[k].works.since > 0.2 { g.noise.play(mut w, g.noise.ear.round, at, 0.35, 0.8) } }
+        .Eject => g.throw_case(k, e)
+        .Drop => {
+            // A clip rings on its way out, and everybody knows what that means.
+            let m = g.guns[k].magazine
+            if m != NOBODY {
+                let t = m.to_u64()
+                let well = g.guns[k].well()
+                g.things.all[t].count = 0
+                g.things.all[t].pose = well.compose(still(v3(0.0, -0.05, 0.0)))
+                g.guns[k].magazine = NOBODY
+                let up = pose.rot.mul_vec3(v3(0.35, 2.6, 0.25))
+                g.drop_thing(t, g.guns[k].velocity.add(up), v3(6.0, 3.0, 9.0))
+            }
+            g.noise.play(mut w, g.noise.ear.bell, at, 0.8, 1.75)
+        }
+        .Flash => {
+            let pan = pose.point(g.guns[k].pan())
+            g.noise.play(mut w, g.noise.ear.hiss, pan, 0.8)
+            g.show.muzzle(bxr.input.Pose { pos: pan, rot: pose.rot.mul(math.Quat.from_rotation_x(std.f32.HALF_PI)) }, Round { powder: 0.0004 }, 0.6, math.Vec3.ZERO)
+            for _ in 0..3u64 { let v = g.show.any().scale(0.15).add(v3(0.0, 0.5, 0.0)); g.show.puff(pan, v, 1.6, 0.04, 0.35, 0.5) }
+        }
+    }
+}
+
+/// The hand that works a part feels its stops.
+priv fn Game.feel_part(g: Game, mut w: bxr.World, k: u64, role: u64, strength: f32) {
+    for i in 0..2u64 {
+        let h: view Hand = g.hands[i]
+        if h.gun != k.to_u32() { continue }
+        if (h.has == .Part && (h.role == role || h.role == HANDLE)) || (h.has == .Support && role == WORK) { w.haptic(i.to_u32(), strength, 16.0) }
+    }
+}
+
+/// What a pull on nothing means to somebody who has easy hands, or a page.
+priv fn Game.empty_click(mut g: Game, k: u64) {
+    if (g.flat || g.easy) && !g.guns[k].auto.on { g.guns[k].auto = Auto { on: true, fill: g.flat } }
+}
+
+priv fn Game.shoot(mut g: Game, mut w: bxr.World, k: u64, e: Event) {
+    let pose = g.guns[k].pose
+    let r = g.guns[k].arm.round
+    let share = if g.guns[k].arm.action == .Flint { std.f32.clamp(e.hard, 0.2, 1.4) } else { 1.0 }
+    let from = if e.n == 1 && g.guns[k].arm.chambers == 2 { g.guns[k].arm.muzzle_2 } else { g.guns[k].arm.muzzle }
+    let muzzle = pose.point(from)
+    let way = pose.rot.mul_vec3(g.guns[k].bore()).normalize_or_zero()
+    let carry = g.guns[k].velocity
+    let blank = g.guns[k].arm.action == .Flint && e.n == 1
+    if !blank {
+        let rng = g.rng
+        g.flight.fire(r, muzzle, way, math.Vec3.ZERO, share, mut rng)
+        g.rng = rng
+        g.fired += 1
+        g.guns[k].shots += 1
+        g.drill.shot()
+    }
+    g.show.muzzle(bxr.input.Pose { pos: muzzle, rot: pose.rot }, r, share, carry)
+    g.noise.report(mut w, r, muzzle, share)
+    let two = g.guns[k].other != NOBODY || g.flat
+    let luck = math.Vec2.new(g.rng.range(-1.0, 1.0), g.rng.range(-1.0, 1.0))
+    g.guns[k].kick(two, luck, if blank { 0.2 } else { share })
+    g.guns[k].heat = std.f32.min(g.guns[k].heat + 0.05, 1.0)
+    let push = std.f32.clamp(push_of(r) / 9.0, 0.45, 1.0)
+    if g.guns[k].main != NOBODY { w.haptic(g.guns[k].main, push, 40.0 + push_of(r) * 7.0) }
+    if g.guns[k].other != NOBODY { w.haptic(g.guns[k].other, push * 0.7, 30.0 + push_of(r) * 5.0) }
+    // A hot barrel goes on smoking.
+    if g.guns[k].heat > 0.3 { g.show.puff(muzzle, v3(0.0, 0.25, 0.0), 1.6, 0.02, 0.22, 0.25) }
+}
+
+priv fn Game.throw_case(mut g: Game, k: u64, e: Event) {
+    let pose = g.guns[k].pose
+    let r = g.guns[k].arm.round
+    let live = e.n % 16 == LIVE.to_u32()
+    let which = (e.n / 16).to_u64()
+    if r.case < 0.002 { return }
+    let luck = g.show.any()
+    if e.role == BOLT {
+        let port = pose.compose(g.guns[k].arm.eject)
+        let vel = port.forward().scale(0.7 + e.hard * 0.55).add(g.guns[k].velocity).add(luck.scale(0.25))
+        g.things.throw(mut g.phys, r, live, bxr.input.Pose { pos: port.pos, rot: along(pose.forward()) }, vel, pose.rot.mul_vec3(v3(luck.x * 9.0, 14.0 + luck.y * 8.0, luck.z * 9.0)))
+        return
+    }
+    let c = pose.compose(g.guns[k].chamber_at(which))
+    let back = c.rot.mul_vec3(math.Vec3.Z)
+    let vel = back.scale(0.35 + e.hard * 0.6).add(g.guns[k].velocity).add(luck.scale(0.12))
+    if e.role == BARREL { vel = vel.add(pose.rot.mul_vec3(v3(0.0, 0.9, 0.0))) }
+    g.things.throw(mut g.phys, r, live, bxr.input.Pose { pos: c.pos.add(back.scale(0.012)), rot: along(back.neg()) }, vel, luck.scale(9.0))
+}
+
+/// The turn from `a` to `b` as an axis as long as its angle, the short way round.
+priv fn turn_between(a: math.Quat, b: math.Quat) -> math.Vec3 {
+    let d = b.mul(a.conjugate())
+    if d.w < 0.0 { d = d.neg() }
+    let v = v3(d.x, d.y, d.z)
+    let s = v.length()
+    if s < 0.000001 { return v.scale(2.0) }
+    v.scale(2.0 * std.f32.atan2(s, d.w) / s)
+}
