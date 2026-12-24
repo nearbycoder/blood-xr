@@ -19,8 +19,10 @@ async function start(t, id, { fakes, set, allowAll = true, browse, asks } = {}) 
     cpSync(join(repo, 'demos/hello'), join(root, 'demos/hello'), { recursive: true });
     writeFileSync(file('car.blood'), 'wheels: 4\n\n\nbody: plain\n\n\ndoors: 2\n\n\nglass: clear\n');
     mkdirSync(join(root, 'dist'));
+    mkdirSync(join(root, 'engine'));
+    for (const f of ['workspace.blood', 'package.lock']) cpSync(join(repo, f), join(root, f));
   }
-  const bridge = Object.assign(fakeBridge({ root, browse }), {
+  const bridge = Object.assign(fakeBridge({ root, browse, kept: join(fakes.folder, 'kept') }), {
     wrote() {}, wroteFile() {}, builds: [], fails: 0,
     async rebuild(name) {
       const text = readFileSync(file('car.blood'), 'utf8');
@@ -310,6 +312,36 @@ test('what a turn says with a change is heard although it has moved away', async
   assert.deepEqual(w.bridge.said, ['Hello there.', 'It is tinted.'], 'once, and nothing after it');
 });
 
+test('in a world of theirs a job changes the code of that world alone, and gives it some if it has none', { skip: !existsSync(join(repo, 'dist/hello.wasm')) && 'needs dist/hello.wasm' }, async (t) => {
+  const w = await start(t, 'claude');
+  const [peer] = w.bridge.peers, own = (id) => w.bridge.own.of(id);
+  peer.world = { id: 'aaaaaaaaaaaa', name: 'Racetrack' };
+  const code = (name) => readFileSync(join(w.root, 'worlds', name, 'car.blood'), 'utf8');
+  assert.equal(await w.bridge.say('hand A real car: long car.blood body: plain => body: real'), 'I am on it.');
+  await until('the job has begun', () => w.fakes.log.some((l) => l.cwd?.includes('/jobs/')));
+  assert.equal(own('aaaaaaaaaaaa'), 'racetrack');
+  assert.match(code('racetrack'), /body: plain/);
+  // Once the page has gone over, it is there that it runs.
+  peer.experience = 'racetrack';
+  w.go();
+  await w.job(1, 'done');
+  assert.match(code('racetrack'), /body: real/);
+  assert.match(w.code(), /body: plain/, 'what it began from stays as it was');
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(code('racetrack'), /body: plain/);
+});
+
+test('a world whose job changed no code has none of its own afterwards', async (t) => {
+  const w = await start(t, 'claude');
+  w.bridge.peers[0].world = { id: 'bbbbbbbbbbbb', name: 'Quiet' };
+  assert.equal(await w.bridge.say('hand Think: long'), 'I am on it.');
+  await until('it has a folder', () => w.bridge.own.of('bbbbbbbbbbbb'));
+  w.go();
+  await w.job(1, 'done');
+  assert.equal(w.bridge.own.of('bbbbbbbbbbbb'), null);
+  assert.equal(existsSync(join(w.root, 'worlds/quiet')), false);
+});
+
 test('a round is not broken into: what is ready asks once, and goes in by itself when the round is over', async (t) => {
   const w = await start(t, 'claude');
   w.bridge.round = 'the round';
@@ -496,4 +528,26 @@ test('a job is asked again when nothing new has been seen for long', async (t) =
   const asked = () => w.fakes.log.filter((l) => l.got && JSON.stringify(l).includes('nothing new of this')).length, then = asked();
   await sleep(1500);
   assert.equal(asked(), then, 'and not when it has ended');
+});
+
+test('the first code of a world of theirs can come in steps, and all of it goes back', { skip: !existsSync(join(repo, 'dist/hello.wasm')) && 'needs dist/hello.wasm' }, async (t) => {
+  const w = await start(t, 'claude');
+  const [peer] = w.bridge.peers;
+  peer.world = { id: 'cccccccccccc', name: 'Racetrack' };
+  const rebuilt = [], { rebuild } = w.bridge;
+  w.bridge.rebuild = function (name) { rebuilt.push(name); return rebuild.call(this, name); };
+  const code = () => readFileSync(join(w.root, 'worlds/racetrack/car.blood'), 'utf8');
+  await w.bridge.say('hand A real car: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  assert.match(code(), /body: better/);
+  assert.deepEqual(rebuilt, ['racetrack'], 'the page they are in goes over to it');
+  peer.experience = 'racetrack';
+  w.bridge.emit('opened', peer);
+  w.go();
+  await w.job(1, 'done');
+  await w.heard('All of it is there.');
+  assert.match(code(), /body: real/);
+  assert.match(w.code(), /body: plain/);
+  assert.match(await w.bridge.say('job job1 undo'), /taken_back/);
+  assert.match(code(), /body: plain/);
 });

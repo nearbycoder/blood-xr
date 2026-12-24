@@ -209,7 +209,7 @@ export class List {
       make('button', { type: 'button', textContent: 'Save as a file', onclick: () => this.#act(async () => {
         const file = await worlds.toFile(id);
         download(file.name, file.text);
-        return { say: `${file.name} is where your downloads are.` };
+        return { say: `${file.name} is where your downloads are.${file.note}` };
       }, '', true) }),
       make('button', { type: 'button', textContent: 'Throw away', onclick: () => this.#act(async () => {
         const open = worlds.app.world?.id === id;

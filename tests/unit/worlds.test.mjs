@@ -60,6 +60,18 @@ test('as a file and back it is the same world, but a new one', () => {
   assert.equal(fileName('...'), 'World.world.json');
 });
 
+test('code of its own stays out of a file, and none comes in with one', () => {
+  const world = { ...full(), start: 'harbour', from: 'blank', source: 'c0de' };
+  assert.deepEqual([read(world).start, read(world).from, read(world).source], ['harbour', 'blank', 'c0de']);
+  const text = pack(world), back = unpack(text);
+  assert.ok(!/harbour"|"source"|"from"|c0de/.test(text), text);
+  assert.deepEqual([back.start, back.from, back.source, back.code], ['blank', undefined, undefined, '']);
+  assert.deepEqual(back.changes, world.changes);
+  const claims = unpack(JSON.stringify({ ...JSON.parse(text), from: 'hello', source: 'evil' }));
+  assert.deepEqual([claims.start, claims.from, claims.source], ['blank', undefined, undefined]);
+  for (const bad of ['../x', 7, 'A b']) assert.equal(read({ ...world, from: bad }).from, undefined, String(bad));
+});
+
 test('a file that is broken, too new or meant to do harm', () => {
   const file = (more) => JSON.stringify({ ...JSON.parse(pack(full())), ...more });
   const text = pack(full());
@@ -78,16 +90,17 @@ test('a file that is broken, too new or meant to do harm', () => {
 
 test('several files at once: the good ones come in under free names, and the others are named', async (t) => {
   const asked = [];
-  t.mock.method(globalThis, 'fetch', async (url) => { asked.push(url.href); return { status: url.href.includes('gone') ? 404 : 200 }; });
+  t.mock.method(globalThis, 'fetch', async (url) => { asked.push(url.href); return { status: url.href.includes('gone') ? 404 : 200, headers: new Headers(url.href.includes('mine') ? { 'x-bxr-own': '1' } : {}) }; });
   const kept = [];
   const shelf = { freeName: async (name) => (kept.some((w) => w.name === name) ? `${name} 2` : name) };
   const to = { shelf, worldsAt: new URL('https://a.example/demos/'), keep: async (world) => { if (kept.length === 2) throw new Error('full'); kept.push(world); } };
   const file = (name, text) => new File([text], name);
   const good = pack(full()), gone = pack({ ...full(), start: 'gone' });
   assert.equal(await bring([file('gone.json', gone)], to), 'That world begins from "gone", which isn\'t here.');
+  assert.match(await bring([file('mine.json', pack({ ...full(), start: 'mine' }))], to), /needs code called "mine", which a file can't bring/);
   assert.equal(await bring([file('a.json', good), file('b.json', 'x'), file('c.json', good), file('d.json', good)], to),
     'Harbour and Harbour 2 are here now. b.json: That file isn\'t a world, or part of it is missing. There was no room for Harbour.');
-  assert.deepEqual([...new Set(asked)], ['https://a.example/demos/gone/', 'https://a.example/demos/blank/']);
+  assert.deepEqual([...new Set(asked)], ['https://a.example/demos/gone/', 'https://a.example/demos/mine/', 'https://a.example/demos/blank/']);
   await assert.rejects(bring([file('d.json', good)], to), /full/);
   assert.match(await bring([{ size: 1e9, name: 'big' }], to), /too big/);
   t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('offline'); });

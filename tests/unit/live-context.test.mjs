@@ -30,6 +30,8 @@ function world(t, files) {
   for (const [name, text] of Object.entries(files)) write(name, text);
   const describe = { ok: true, entities: 1, named: [], meshes: [{ mesh: 'wall', size: [2, 3, 0.1], used_by: 1 }], materials: [] };
   const bridge = { root, lastBuild: null, asked: 0, async ask(_, __, { request }) { this.asked++; if (this.gone) throw new Error('gone'); return { reply: request.op === 'describe' ? describe : { ok: true, tools: [] } }; } };
+  bridge.own = { of: () => null, from: (name) => name };
+  bridge.codeOf = (peer) => bridge.own.of(peer.world?.id) ?? peer.experience;
   return { bridge, write, describe, context: new Context(bridge), peer: { name: 'Quest 3', experience: 'place' } };
 }
 const said = (text) => ({ text, pointing: { best: '1:1', cursor: { id: '1:1', mesh: 'wall', scale: [1, 1, 1] } } });

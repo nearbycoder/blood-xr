@@ -6,7 +6,7 @@
 // nothing else. No request over the network can read source, write source or start a build: only
 // the agent, on this process's standard input, can.
 import { EventEmitter } from 'node:events';
-import { existsSync, realpathSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, readFileSync, statSync } from 'node:fs';
 import { createServer as createHttp } from 'node:http';
 import { createServer as createHttps } from 'node:https';
 import { createServer as createNet } from 'node:net';
@@ -14,13 +14,14 @@ import { homedir } from 'node:os';
 import { Library } from './keep.mjs';
 import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BROWSER, MENU } from '../build.mjs';
+import { BROWSER, MENU, OWN, folderOf } from '../build.mjs';
 import { BrowseService } from './browse/service.mjs';
 import { Builder } from './builder.mjs';
 import { Early } from './early.mjs';
 import { send } from './pack.mjs';
 import { certificate, isLocalNetwork, lanAddresses, localName } from './cert.mjs';
-import { experiences } from './files.mjs';
+import { demos, experiences } from './files.mjs';
+import { Own, isOwn } from './own.mjs';
 import { Pairing } from './pairing.mjs';
 import { forEar } from '../../host/live/ear.js';
 import { LONGEST, Voice } from './voice.mjs';
@@ -30,6 +31,9 @@ import { accept } from './ws.mjs';
 
 export const LOOPBACK_PORT = 8091;
 export const WIFI_PORT = 8443;
+/** Where everything of live editing is, and where the worlds of the person are that uses it. */
+export const HOME = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live');
+export const worldsOf = (home) => (home === join(homedir(), '.blood-xr', 'live') ? join(home, '..', 'worlds') : join(home, 'worlds'));
 const COOKIE = 'bxr_live';
 const BEAT = 5000;
 const MAX_PEERS = 16;
@@ -53,19 +57,23 @@ export class Bridge extends EventEmitter {
     return bridge;
   }
 
-  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map(); #choices; #speaking = new Map(); #excuse = ''; #early = null;
+  #home; #timers = []; #server; #front; #names = []; #hosts = new Set(); #secret; #stops = []; #written = new Map(); #sockets = new Set(); #plain; #serial = 0; #pushes = new Map(); #choices; #speaking = new Map(); #excuse = ''; #early = null; #explained = new Map(); #told = [];
 
-  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = process.env.BXR_LIVE_HOME ?? join(homedir(), '.blood-xr', 'live'), forget = false, experience, watch = true, ahead = false, voice, browse } = {}) {
+  constructor({ root = fileURLToPath(new URL('../..', import.meta.url)), wifi = false, home = HOME, forget = false, experience, watch = true, ahead = false, voice, browse } = {}) {
     super();
     this.root = realpathSync(root);
     this.wifi = wifi;
     this.#home = home;
     this.pairing = new Pairing(home, { forget });
-    this.builder = new Builder(this.root);
     this.voice = new Voice(home);
     this.library = new Library(home);
     // Worlds are the person's, not live editing's, so they are where somebody would look for them.
-    this.worlds = new HomeWorlds(home === join(homedir(), '.blood-xr', 'live') ? join(home, '..', 'worlds') : join(home, 'worlds'));
+    const worlds = worldsOf(home);
+    this.worlds = new HomeWorlds(worlds);
+    /** The code that some of those have of their own. */
+    this.own = new Own(this.root, join(worlds, 'code'));
+    this.own.needed = (name) => this.worlds.from(name).flatMap((w) => w.sources);
+    this.builder = new Builder(this.root, { own: this.own });
     this.browse = new BrowseService(this, home, browse);
     this.voice.speaker.on('news', (text) => this.emit('voice', text));
     this.voice.speaker.on('state', () => this.#voicesChanged());
@@ -78,7 +86,8 @@ export class Bridge extends EventEmitter {
     const known = experiences(this.root);
     if (experience && !known.includes(experience)) throw new Error(`There is no experience "${experience}". Found: ${known.join(', ')}.`);
     this.experience = experience ?? (known.includes('hello') ? 'hello' : known[0]);
-    if (watch) for (const folder of ['demos', 'engine']) this.#stops.push(this.builder.watch(folder, (f, p) => this.#saved(f, p)));
+    if (watch) mkdirSync(join(this.root, OWN), { recursive: true });
+    if (watch) for (const folder of ['demos', OWN, 'engine']) this.#stops.push(this.builder.watch(folder, (f, p) => this.#saved(f, p)));
     if (ahead) this.#early = new Early(this.builder, () => experiences(this.root));
   }
 
@@ -209,6 +218,8 @@ export class Bridge extends EventEmitter {
       return void res.writeHead(401, { 'content-type': TYPES['.html'], 'content-security-policy': PAIR_POLICY }).end(PAIR_PAGE);
     }
     if (req.method === 'POST' && (path === '/live/hear' || path === '/live/speak')) return this.#voice(path, req, res, device);
+    const back = /^\/live\/worlds\/([a-z0-9]{12})\/code$/.exec(path)?.[1];
+    if (back) return this.#back(back, req, res);
     if (path === '/live/worlds' || path.startsWith('/live/worlds/')) {
       const [status, text] = await worldsAnswer(this.worlds, req, path, this.#origin(req));
       return void res.writeHead(status, { 'content-type': TYPES['.json'], ...(status === 413 && { connection: 'close' }) }).end(text);
@@ -218,11 +229,29 @@ export class Bridge extends EventEmitter {
     // Compiling holds a world's file back for as long as it takes. The page that waits says so meanwhile.
     if (path.startsWith('/live/building/')) {
       const name = path.slice('/live/building/'.length);
+      this.own.revive(name);
       return void res.writeHead(200, { 'content-type': TYPES['.json'] }).end(JSON.stringify({ building: experiences(this.root).includes(name) && !this.builder.ready(name) }));
     }
     if (path === '/') return void res.writeHead(200, { 'content-type': TYPES['.html'] }).end(this.#index());
     if (path.startsWith('/live/plucked/')) return this.#plucked(path, res);
     return this.#file(path, req, res);
+  }
+
+  /**
+   * Puts back the code that a world of theirs had before. No request can write source, and this is no way to: it
+   * only chooses among what ran on this computer already.
+   */
+  async #back(id, req, res) {
+    if (req.method !== 'POST') return void res.writeHead(405).end();
+    if (!this.#origin(req)) return void res.writeHead(403).end();
+    const source = new URL(req.url, 'http://x').searchParams.get('source') ?? '', name = this.own.of(id);
+    const kept = name && this.own.find(name, source);
+    if (!kept) return void res.writeHead(404).end();
+    this.own.restore(name, kept, (path, text) => this.wroteFile(`${OWN}/${name}/${path}`, text));
+    this.builder.changed(name);
+    const build = await this.builder.back(name, kept);
+    // The page that asked opens the world again. Others that show it are brought along then.
+    res.writeHead(build ? 200 : 409, { 'content-type': TYPES['.json'] }).end(build ? JSON.stringify({ source: build.id }) : '');
   }
 
   /** A picture or model taken out of a web page. They stay on this computer, outside of the repository. */
@@ -339,7 +368,8 @@ export class Bridge extends EventEmitter {
   }
 
   #index() {
-    const links = experiences(this.root).filter((n) => existsSync(join(this.root, 'demos', n, 'index.html'))).map((n) => `<a href="/demos/${n}/">${n}</a>`).join('');
+    // Their own worlds are opened from their list, where they have a name, a picture and what was built in them.
+    const links = demos(this.root).filter((n) => !isOwn(this.root, n)).filter((n) => existsSync(join(this.root, 'demos', n, 'index.html'))).map((n) => `<a href="/demos/${n}/">${n}</a>`).join('');
     return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Blood XR</title><style>body{margin:0;padding:48px;background:#14161a;color:#e8e9ec;font:600 28px system-ui}a{display:block;max-width:560px;margin:0 0 16px;padding:28px 32px;border-radius:12px;background:#23262d;color:#fff;text-decoration:none}a:hover{background:#b3121d}</style>${links}`;
   }
 
@@ -347,10 +377,18 @@ export class Bridge extends EventEmitter {
     const missing = () => void res.writeHead(404).end('Not found');
     if (path.includes('\0') || path.split('/').some((p) => p.startsWith('.') || p === 'node_modules')) return missing();
     const wasm = /^\/dist\/([^/]+)\.wasm$/.exec(path)?.[1];
+    const world = wasm ?? /^\/demos\/([^/]+)\//.exec(path)?.[1];
+    if (world) this.own.revive(world);
+    // At the address of any other world, so that links to it and what is kept for it stay as they are.
+    if (world && !wasm && isOwn(this.root, world)) {
+      path = `/${OWN}/${path.slice('/demos/'.length)}`;
+      res.setHeader('x-bxr-own', '1');
+    }
     let body, tag;
     if (wasm === MENU || wasm === BROWSER || (wasm && experiences(this.root).includes(wasm))) {
       const build = await this.builder.current(wasm);
       if (!build) return void res.writeHead(503).end('The experience does not compile yet.');
+      this.#explain(wasm);
       res.setHeader('x-bxr-build', build.id);
       body = build.bytes;
       tag = build.id;
@@ -423,7 +461,8 @@ export class Bridge extends EventEmitter {
     peer.ws.send(JSON.stringify({ type: 'welcome', name: peer.name, listening: this.listening, browser: this.browse.available, browser_window: this.browse.window, shapes: this.browse.shapes, ...this.#voices(peer) }));
     this.#apologise();
     this.emit('joined', peer);
-    this.#catchUp(peer);
+    this.#catchUp(peer).catch(() => {});
+    this.#tellOf(peer);
   }
 
   /** What a page says it runs. `world` is the person's own world, if it is one of those. */
@@ -433,10 +472,39 @@ export class Bridge extends EventEmitter {
     peer.world = world && typeof world === 'object' ? { id: clip(world.id, 40), name: clip(world.name, 60), about: clip(world.about, 300) } : null;
   }
 
+  /** The name of the code that the world a page shows is made of: its own, if it has got some since it was opened. */
+  codeOf(peer) { return this.own.of(peer.world?.id) ?? peer.experience; }
+
+  /** Gives the world of theirs that a page shows code of its own, unless it has some. Returns its name. */
+  giveCode({ world, experience }) { return this.own.of(world.id) ?? this.own.begin({ id: world.id, name: world.name, start: experience }); }
+
+  /** Copies of a world of theirs start from its code. Before that changes, each of them gets its own. */
+  part(name) {
+    if (!isOwn(this.root, name)) return;
+    for (const w of this.worlds.from(name)) if (w.id !== this.own.whose(name) && !this.own.of(w.id)) this.own.begin({ id: w.id, name: w.name, start: name });
+  }
+
   /** It may have missed a rebuild while it was away, or elsewhere. */
-  #catchUp(peer) {
-    const good = this.builder.good.get(peer.experience);
-    if (good && peer.build && peer.build !== good.id) this.#push(peer, good.id).catch(() => {});
+  async #catchUp(peer) {
+    const name = this.codeOf(peer);
+    const good = name === peer.experience ? this.builder.good.get(name) : await this.builder.current(name);
+    if (good && peer.build && !(peer.build === good.id && peer.experience === name) && this.peers.includes(peer) && this.codeOf(peer) === name) await this.#push(peer, name, good.id);
+  }
+
+  /** Says once why a world of theirs runs code from before, if it does. */
+  #explain(name) {
+    const why = this.builder.why.get(name);
+    if (!why || this.#explained.get(name) === why) return;
+    this.#explained.set(name, why);
+    this.#told.push({ type: 'note', text: `The newest code of this world doesn't work, so it runs the last that did. Nothing is lost.\n${clip(why, 1500)}`, for: name });
+  }
+
+  /** Tells a page that has just opened a world what there is to know about it. */
+  #tellOf(peer) {
+    for (const note of this.#told.filter((n) => n.for === this.codeOf(peer))) {
+      this.#told.splice(this.#told.indexOf(note), 1);
+      peer.ws.send(JSON.stringify({ type: note.type, text: note.text }));
+    }
   }
 
   #heard(peer, m) {
@@ -454,7 +522,13 @@ export class Bridge extends EventEmitter {
       const before = `${peer.experience} ${peer.world?.id}`;
       this.#runs(peer, m);
       if (before !== `${peer.experience} ${peer.world?.id}`) this.emit('opened', peer);
-      this.#catchUp(peer);
+      // And others that show the same world, whose code may be another by now.
+      const code = this.codeOf(peer);
+      for (const p of this.peers) if (this.codeOf(p) === code) this.#catchUp(p).catch(() => {});
+      this.#tellOf(peer);
+    } else if (m.type === 'fell') {
+      // It ran at first and stopped soon after, so whoever comes next had better get what ran before.
+      this.builder.refuse(this.codeOf(peer), clip(m.build, 40), clip(m.text, 1000)).catch(() => {});
     } else if (m.type === 'browse') {
       this.touch(peer);
       this.browse.heard(m, peer);
@@ -525,7 +599,7 @@ export class Bridge extends EventEmitter {
   // ── Building ──
 
   /** Source the agent just wrote: its save should not also set off a build. */
-  wrote(name, path, text) { this.wroteFile(`demos/${name}/${path}`, text); }
+  wrote(name, path, text) { this.wroteFile(`${folderOf(name, this.root)}/${path}`, text); }
 
   /** The same for any file of the project. `text` is null for one that was deleted. */
   wroteFile(file, text) { this.#written.set(file, text); }
@@ -536,14 +610,16 @@ export class Bridge extends EventEmitter {
       try { if (readFileSync(join(this.root, file), 'utf8') === this.#written.get(file)) return; } catch { return; }
       this.#written.delete(file);
     }
-    const name = folder === 'demos' ? path.split(sep)[0] : null;
+    const name = folder === 'engine' ? null : path.split(sep)[0];
+    // Written by apart.mjs while it builds, and never by anybody else.
+    if (folder === OWN && (path.endsWith(`${sep}exports.blood`) || name.endsWith('.tmp'))) return;
     if (file.endsWith('.blood')) {
       this.builder.changed(name);
       this.#early?.soon();
     }
-    const running = new Set(this.peers.map((p) => p.experience).filter((e) => !name || e === name));
+    const running = new Set(this.peers.map((p) => this.codeOf(p)).filter((e) => !name || e === name));
     if (!file.endsWith('.blood')) {
-      for (const p of this.peers) if (running.has(p.experience) && name) p.ws.send(JSON.stringify({ type: 'note', text: `${path.split(sep).slice(1).join('/')} changed. Reload the page to see it.` }));
+      for (const p of this.peers) if (running.has(this.codeOf(p)) && name) p.ws.send(JSON.stringify({ type: 'note', text: `${path.split(sep).slice(1).join('/')} changed. Reload the page to see it.` }));
       return;
     }
     for (const e of running) this.rebuild(e).then((r) => this.emit('built', e, r), () => {});
@@ -553,23 +629,26 @@ export class Bridge extends EventEmitter {
   async rebuild(name) {
     const built = await this.builder.build(name);
     this.lastBuild = { experience: name, ok: built.ok, at: new Date().toISOString(), ...(built.ok ? {} : { diagnostics: built.diagnostics }) };
-    const pages = this.peers.filter((p) => p.experience === name);
+    const pages = this.peers.filter((p) => this.codeOf(p) === name);
     if (!built.ok) {
-      for (const p of pages) p.ws.send(JSON.stringify({ type: 'build_failed', text: clip(built.diagnostics, 4000) }));
+      for (const p of pages) p.ws.send(JSON.stringify({ type: 'build_failed', compiled: built.compiled, text: clip(built.diagnostics, 4000) }));
       return { ...built, devices: [] };
     }
     const devices = await Promise.all(pages.map(async (p) => {
-      try { return { device: p.name, ...(await this.#push(p, built.id)) }; } catch (e) { return { device: p.name, ok: false, error: e.message }; }
+      try { return { device: p.name, ...(await this.#push(p, name, built.id)) }; } catch (e) { return { device: p.name, ok: false, error: e.message }; }
     }));
+    const fell = devices.find((d) => d.fell);
+    if (fell) await this.builder.refuse(name, built.id, fell.error);
     return { ...built, devices };
   }
 
-  async #push(peer, id) {
+  async #push(peer, name, id) {
     const before = this.#pushes.get(peer) ?? Promise.resolve();
     const run = before.catch(() => {}).then(async () => {
       // Asked only now: a save the system reports twice makes the same code twice, close together.
-      if (peer.build === id) return { ok: true, note: 'Already running this code.' };
-      const result = await this.ask(peer, 'reload', { build: id, url: `/dist/${peer.experience}.wasm?build=${id}` }, 30_000);
+      if (peer.build === id && peer.experience === name) return { ok: true, note: 'Already running this code.' };
+      const own = isOwn(this.root, name) && { start: name, from: this.own.from(name), ...(peer.world && { world: peer.world.id }) };
+      const result = await this.ask(peer, 'reload', { build: id, url: `/dist/${name}.wasm?build=${id}`, ...own }, 30_000);
       if (result?.ok) peer.build = id;
       return result;
     });

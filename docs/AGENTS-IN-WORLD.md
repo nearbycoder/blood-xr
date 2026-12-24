@@ -235,7 +235,7 @@ Then start the agent in this folder and tell it: "Start live editing for hello a
 | `world_undo` | Takes edits back, or puts them back again |
 | `world_screenshot` | A picture of what you see |
 | `experience_tools`, `experience_call` | Verbs the experience offers, such as starting a wave |
-| `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world |
+| `source_read`, `source_write`, `rebuild` | The experience's own files, and new code in the running world. In a world of your own the first change gives it [code of its own](WORLDS.md#code-of-its-own), so the one it began from stays as it is |
 | `background_start`, `background_job` | Hand over [long work](#long-work), and tell it something, stop it, look at it or take it back, for an agent that Blood XR starts |
 | `frame_stats` | Frame times, what is drawn, and recent errors |
 | `voice` | Another [voice](#the-voices) for its answers, a faster or slower one, or none |

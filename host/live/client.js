@@ -176,7 +176,7 @@ export class Client extends EventTarget {
     }
     else if (m.type === 'voice') { this.spoke ||= m.hear === true; this.#voices(m); }
     else if (m.type === 'note') this.#note(m.text);
-    else if (m.type === 'build_failed') this.#note(`The code didn't compile, so nothing changed.\n${m.text}`);
+    else if (m.type === 'build_failed') this.#note(`${m.compiled ? 'The new code doesn\'t run' : 'The code didn\'t compile'}, so nothing changed.\n${m.text}`);
     else if (m.type === 'ask') {
       this.#answer(m.method, m.params ?? {}).then(
         (value) => this.send({ type: 'result', id: m.id, value }),
@@ -199,19 +199,38 @@ export class Client extends EventTarget {
     if (method === 'say') return this.#reply(params);
     if (method === 'here') { this.#missed ||= !this.#here; return { here: this.#here }; }
     if (method === 'worlds') return (await this.#app.worlds()).do(params);
-    if (method === 'reload') {
-      const result = await this.#reloader.load(params.url);
-      if (result.ok) {
-        this.#app.build = params.build;
-        this.#companion.adopt();
-        this.#set({ stopped: null });
-      }
-      this.#recall();
-      this.#clicked = null;
-      this.#note(result.ok ? 'New code is running.' : `The new code failed.\n${result.error}`);
-      return result;
-    }
+    if (method === 'reload') return this.#renew(params);
     throw new Error(`This page doesn't know how to "${method}".`);
+  }
+
+  /**
+   * Runs rebuilt code. `start` and `from` come with that of a world of the person's own that has code to itself, and
+   * `world` is its id: it may not have had any until now.
+   */
+  async #renew({ url, build, start, from, world }) {
+    const app = this.#app, own = app.world, was = app.build;
+    if (world !== undefined && own?.id !== world) throw new Error('The person is in another world now.');
+    if (own && start) await (await app.worlds()).before(own);
+    const undo = start && start !== this.experience ? app.codeAt(new URL(`${start}.wasm`, app.url), new URL(`../${start}/`, app.base).href) : () => {};
+    let result;
+    try { result = await this.#reloader.load(url); } catch (error) { undo(); throw error; }
+    if (result.ok) {
+      app.build = build;
+      this.#companion.adopt();
+      this.#set({ stopped: null });
+      const x = app.x;
+      this.#reloader.proved.then((why) => {
+        if (why) {
+          if (app.build === build) app.build = was;
+          undo();
+          this.send({ type: 'fell', build, text: why });
+        } else if (own && start && app.world === own && app.x === x) own.runs({ start, from, source: build });
+      });
+    } else undo();
+    this.#recall();
+    this.#clicked = null;
+    this.#note(result.ok ? 'New code is running.' : `The new code failed.\n${result.error}`);
+    return result;
   }
 
   // ── The world ──

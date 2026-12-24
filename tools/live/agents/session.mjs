@@ -1,6 +1,7 @@
 // One session of an agent app: the process, its way to our tools, and what it does with each turn it is
 // given. The person's conversation is one, and so is each thing done in the background. Who gets a turn
 // and who is told of what comes of it is for host.mjs and jobs.mjs.
+import { folderOf } from '../../build.mjs';
 import { createServer } from '../mcp.mjs';
 import { Context } from '../context.mjs';
 import { createTools } from '../tools.mjs';
@@ -54,7 +55,7 @@ export class Session {
       by: () => this.job?.id ?? null,
       wrote: (name, path, text, old) => {
         this.#context.wrote(name, path, text);
-        const file = `demos/${name}/${path}`;
+        const file = `${folderOf(name, this.job?.copy?.root ?? bridge.root)}/${path}`;
         this.unbuilt.set(file, { before: this.unbuilt.has(file) ? this.unbuilt.get(file).before : old, after: text });
       },
       web: { get read() { return session.web; }, saw: () => this.taint(), goes: (to) => on.goes(this, to), chooser: () => this.#agent?.chooser?.() ?? null },
@@ -78,7 +79,7 @@ export class Session {
     if (place) return place;
     const { root } = this.#bridge;
     return {
-      root, wrote: (...file) => this.#bridge.wrote(...file),
+      root, wrote: (...file) => this.#bridge.wrote(...file), peer: () => (this.#bridge.peers.includes(this.speaker) ? this.speaker : this.#bridge.peers[0]),
       rebuild: async (name) => {
         const result = await this.#bridge.rebuild(name);
         if (result.ok) this.unbuilt.clear();
@@ -127,7 +128,7 @@ export class Session {
   /** What there is to tell about the world for the one thing they said, as `prompt` takes it. */
   async about(m) {
     this.speaker = this.#bridge.peers.find((p) => p.name === m.device) ?? null;
-    return this.speaker ? this.#context.about(m, this.speaker) : {};
+    return this.speaker ? this.#context.about(m, this.speaker, await this.place) : {};
   }
 
   /** One turn. `text()` makes the words, once it is known that they are needed. Resolves to `{ text, stopped, session, answered }`. */

@@ -8,7 +8,7 @@ import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
 import { Menu } from './menu.js';
 import { moduleAt } from './modules.js';
-import { backOf, canGoBack, expect, follow, goBack, homeOf, isLeaving, onWorldPage, ownWorldIn, startOf } from './navigate.js';
+import { backOf, canGoBack, expect, follow, goBack, homeOf, isLeaving, onWorldPage, ownWorldIn, placeOf, startOf } from './navigate.js';
 import { Room } from './room.js';
 import { clip, nameOf, titleOf, Wait } from './wait.js';
 import { settings } from './settings.js';
@@ -576,6 +576,20 @@ class App extends EventTarget {
 
   /** What changes things here, for host/worlds. */
   editor() { return this.#changing(); }
+
+  /**
+   * What runs is the world at `url` from now on, whose files are at `base`: it has got code of its own, which is
+   * about to take over. Returns what takes that back.
+   */
+  codeAt(url, base) {
+    const was = { url: this.url, base: this.base };
+    const move = (to) => {
+      if (this.#room?.url === this.url) this.#room.url = to.url;
+      Object.assign(this, to);
+    };
+    move({ url, base });
+    return () => { if (this.url === url) move(was); };
+  }
 
   /** Says which world of their own this is now, and `note` to the person. */
   tellWorld(note = '') {
@@ -1456,6 +1470,12 @@ export async function run(canvas, wasmUrl, options = {}) {
       await opening;
     } catch (error) {
       if (error.code !== 'world') throw error;
+      // It got code of its own since somebody kept this address.
+      const now = error.start && onWorldPage() ? placeOf(options.world, error.start) : null;
+      if (now && now.pathname !== location.pathname && (await fetch(now)).ok) {
+        location.replace(now);
+        await new Promise(() => {});
+      }
       await app.open(wasmUrl, where);
       app.tellWorld(error.message);
     }

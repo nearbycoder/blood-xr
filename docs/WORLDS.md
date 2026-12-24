@@ -47,7 +47,7 @@ In a headset the menu lists, opens, begins and saves. For the rest there, ask an
 
 - **It is a world of its own there**, beside what you have. A name that is taken gets a number, and nothing is replaced.
 - **In the file:** everything under [What a world is](#what-a-world-is) but the id and dates. That includes the picture and what the world saved for itself, such as scores. Earlier versions stay behind.
-- **The world it begins from isn't in it.** If the other site doesn't have that one, it says so and takes nothing in.
+- **The world it begins from isn't in it,** nor [code of its own](#code-of-its-own). If the other site doesn't have that one, it says so and takes nothing in.
 - **A file from somebody else is only data.** It is checked like everything else here, nothing in it is run, and you aren't taken to it until you press its picture. It can't change your settings or your other worlds.
 
 ## Where they are kept
@@ -59,7 +59,7 @@ On the published site: in your own browser, in IndexedDB, and nowhere else. Anot
 - If one world is changed in two tabs, or on two devices, the second goes on as a copy, so neither loses anything.
 - What changes in a page's very last moment goes into `localStorage`, because a closing page can't wait for IndexedDB. The next opening takes it over.
 
-Each has the address of the world it began from, with `#world=` and an id behind it. That works for the back button, a reload and a bookmark, but only where the world is kept. Anywhere else the world it began from opens, with a sentence saying why.
+Each has the address of the world it began from, with `#world=` and an id behind it. An older address goes on working after a world gets code of its own. That works for the back button, a reload and a bookmark, but only where the world is kept. Anywhere else the world it began from opens, with a sentence saying why.
 
 ## On your own server
 
@@ -71,6 +71,31 @@ A page from [your own server](AGENTS-IN-WORLD.md) keeps worlds on that computer 
 - **Throwing away** counts for all devices, unless one of them had changed the world in the meantime. Versions are shared too.
 - **Any paired device can read and change them.** They aren't in the project's folder, so publishing doesn't include them. Each is a folder with a `world.json`, readable only by you, and up to 1,000 fit.
 
+## Code of its own
+
+Some wishes need code: "the tide comes in every five minutes", "a treasure hunt with a score". On your own server an agent writes it while you stand in the world. The world gets a folder with its own copy of the code it began from, everything built in it stays, and the headset stays on. No other world changes.
+
+- **The code is in `worlds/<name>/`** in the project, laid out like a folder of `demos/`. Edit it like one, and an open page follows. `<name>` is never one that `demos/` has; it gets a number instead.
+- **Git leaves `worlds/` out**, and no site is built from it. To publish such a world, copy its folder to `demos/`, delete `own.json` and put the new name in `package.blood`, in `index.html` and on the `namespace` lines.
+- **Everything that compiled and ran is kept** in `~/.blood-xr/worlds/code/<name>/`: the last 30, how it began, the last that ran, and whatever a version of the world goes back to. If `worlds/` is lost, opening the world brings its folder back from there.
+- **Each is built apart,** in `dist/own`. Code that doesn't compile there can't stop any other world.
+
+**A mistake can't lock you out.** New code has to compile and then run for a moment by itself, before it reaches you. If it stops later, in the world, the code from before comes back with everything as it was. You are told what was wrong, and so is the agent. When an update of the engine breaks a world's code, its last build goes on running if it still fits, and you are told why.
+
+**Going back** works as for everything else: "go back to how it was before the tide" brings back the code of that version too. From a terminal:
+
+```sh
+node tools/worlds.mjs                       # which worlds have code, and what is kept of each
+node tools/worlds.mjs back harbour          # the code before this one, or add a time from that list
+node tools/worlds.mjs take my-game "Name"   # takes demos/my-game in as a world of your own
+```
+
+`take` copies the folder, builds the copy and tries it. If anything is wrong, nothing is taken in. `demos/my-game` stays as it is either way. With the name of a world you saved in `my-game`, that world gets the code and keeps what you built in it. With any other name it is a new one.
+
+- **A copy of such a world shares its code** until one of the two is changed. Then each has its own.
+- **A file never holds code,** because code from somebody else is somebody else's program. **Save as a file** says so, and what you built is in it, in the world yours began from.
+- **[Work in the background](AGENTS-IN-WORLD.md)** changes the code of such a world too, and can be taken back alone.
+
 ## What a world is
 
 Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
@@ -79,7 +104,8 @@ Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
 |---|---|
 | `v` | The version of this format, 1. A newer one is refused in words, not guessed at |
 | `id`, `name`, `about`, `made`, `changed` | `named` is false until the person has given it a name |
-| `start` | The world it begins from: a folder of `demos/` |
+| `start` | The world it begins from: a folder of `demos/`, or of `worlds/` once it has [code of its own](#code-of-its-own) |
+| `from`, `source` | Only with code of its own: the folder of `demos/` it began from, and the build it runs |
 | `changes`, `code` | What is different from that, and in which build it was said. [Changing things](CHANGING.md#what-is-remembered) has the rules, also for when the code has changed since |
 | `saves` | What the world's own code saved with `World.save`. In a world of your own that belongs to that world |
 | `stand` | Where you begin and which way you face, or null |
@@ -112,7 +138,7 @@ app.addEventListener('world', ({ detail }) => { /* world, note */ });
 
 A link to `#worlds` shows the list too: `<a href="#worlds">` on a world's page, that ending on its address, or `w.navigate("#worlds")` in a world's code.
 
-Each rejects with a sentence for people. A world can only begin from one in this site's `demos/` folder. For a world to be a good start, everything in it that people build has to be in the [changes](CHANGING.md) or saved with `World.save`.
+Each rejects with a sentence for people. A new world can only begin from one in this site's `demos/` folder. For a world to be a good start, everything in it that people build has to be in the [changes](CHANGING.md) or saved with `World.save`.
 
 On a page with more on it than one world, going to another loads its page when no headset is on.
 

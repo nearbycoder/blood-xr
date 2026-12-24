@@ -3,12 +3,14 @@
 // began last, and the other fails.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, utimesSync, watch } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, renameSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { folderOf, readable, toolEnv } from '../build.mjs';
+import { stage } from '../apart.mjs';
+import { OWN, folderOf, readable, toolEnv } from '../build.mjs';
 import { lower } from './agents/process.mjs';
 import { newest } from './early.mjs';
+import { tries } from './tries.mjs';
 
 const TIMEOUT = 180_000;
 /** What `blood` says when somebody else began to compile the same source, such as an agent in a terminal. */
@@ -41,11 +43,22 @@ export class Builder {
   #making = new Map();
   /** The one that is compiled ahead: `{ name, stop, over }`. */
   #early = null;
+  #own;
+  /** The good build before the one there is, of worlds with code of their own: they may have to go back to it. */
+  #before = new Map();
+  /** Builds of those that stopped in the world as it was, with what they said. */
+  #fell = new Map();
+  /** Why the newest code of one of those doesn't run, by name, while an older one does. */
+  why = new Map();
   /** The last good build of each experience: { id, bytes }. */
   good = new Map();
 
-  /** With `calm`, builds give way to everything else on the computer. */
-  constructor(root, { calm = false } = {}) {
+  /**
+   * With `calm`, builds give way to everything else on the computer. `own`, an `Own`, keeps the sources of the
+   * worlds that have code of their own. Those are built apart, and tried before anybody gets them.
+   */
+  constructor(root, { calm = false, own = null } = {}) {
+    this.#own = own;
     this.#root = root;
     this.#calm = calm;
     this.#out = join(root, 'dist', 'live');
@@ -74,7 +87,8 @@ export class Builder {
   async current(name) {
     if (!this.ready(name) && !this.#fromDisk(name)) {
       const making = this.#stale.has(name) ? null : await this.#making.get(name);
-      if (!making || making.stopped) await this.build(name);
+      const built = making && !making.stopped ? making : await this.build(name);
+      if (!built.ok) await this.#rescue(name);
     }
     return this.good.get(name) ?? null;
   }
@@ -107,7 +121,7 @@ export class Builder {
     if (this.good.has(name) || this.#making.has(name)) return false;
     try {
       const file = join(this.#out, `${name}.wasm`);
-      if (statSync(file).mtimeMs <= newest(this.#root, folderOf(name))) return false;
+      if (statSync(file).mtimeMs <= newest(this.#root, folderOf(name, this.#root))) return false;
       const bytes = readFileSync(file);
       this.good.set(name, { id: codeId(bytes), bytes });
       return true;
@@ -123,15 +137,22 @@ export class Builder {
   /** With `stopping`, a signal, it is compiled quietly. */
   async #run(name, stopping) {
     const started = performance.now(), begun = new Date();
-    const last = join(this.#out, `${name}.wasm`), file = stopping ? join(this.#out, `${name}.early`) : last;
+    const folder = folderOf(name, this.#root), own = folder.startsWith(`${OWN}/`);
+    const last = join(this.#out, `${name}.wasm`), file = stopping ? join(this.#out, `${name}.early`) : own ? join(this.#out, `${name}.next`) : last;
     this.#stale.delete(name);
-    // --symbols keeps function names, so a trap names the function it happened in.
-    const args = ['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', '-o', file];
-    let code, text;
-    for (let i = 0; i < (stopping ? 1 : TRIES); i++) {
-      ({ code, text } = await this.#blood(args, stopping));
-      if (code === 0 || !TAKEN.test(text)) break;
-    }
+    let code, text, fault = '';
+    let place = null;
+    try {
+      if (own) place = await stage(this.#root, name);
+      ({ code, text } = await this.#build(folder, file, place?.cwd, stopping));
+      if (own && code === 0) {
+        fault = this.#fell.get(codeId(readFileSync(file))) ?? (await tries(file, { calm: this.#calm || Boolean(stopping) }));
+        if (!fault) this.#own?.keep(name, place.source, codeId(readFileSync(file)), file);
+      }
+    } catch (error) {
+      if (!own) throw error;
+      ({ code, text } = { code: -1, text: error.message });
+    } finally { place?.done(); }
     const ms = Math.round(performance.now() - started);
     const stopped = stopping && (stopping.aborted || TAKEN.test(text));
     // The build there is, if any, is still of what the source was before.
@@ -139,23 +160,106 @@ export class Builder {
       this.#stale.add(name);
       return { ok: false, stopped: true, ms, diagnostics: 'Something else had to be compiled first.' };
     }
-    if (code !== 0) return { ok: false, ms, diagnostics: readable(stripVTControlCharacters(text)) || `blood exited with ${code}` };
+    if (code !== 0 || fault) {
+      const diagnostics = fault ? `It stopped as it began. ${fault}` : readable(stripVTControlCharacters(text)) || `blood exited with ${code}`;
+      if (own) this.why.set(name, diagnostics);
+      return { ok: false, ms, diagnostics, ...(fault && { compiled: true }) };
+    }
+    this.why.delete(name);
     // Saved while it compiled counts as saved afterwards.
     utimesSync(file, begun, begun);
-    if (stopping) renameSync(file, last);
+    if (file !== last) renameSync(file, last);
     const bytes = readFileSync(last);
     const id = codeId(bytes);
+    if (own && this.good.has(name) && this.good.get(name).id !== id) this.#before.set(name, this.good.get(name));
     this.good.set(name, { id, bytes });
     return { ok: true, id, ms, bytes: bytes.length };
   }
 
+  /** Compiles `folder` into `file`: `{ code, text }`. */
+  async #build(folder, file, cwd = this.#root, stopping = null) {
+    // --symbols keeps function names, so a trap names the function it happened in.
+    const args = ['build', folder, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '--symbols', '-o', file];
+    let result;
+    for (let i = 0; i < (stopping ? 1 : TRIES); i++) {
+      result = await this.#blood(args, cwd, stopping);
+      if (result.code === 0 || !TAKEN.test(result.text)) break;
+    }
+    return result;
+  }
+
+  // ── Worlds with code of their own ────────────────────────────────────────────────────────────
+
+  /**
+   * A new build of one ran by itself, but stopped with `why` in the world as it was. Whoever comes next gets the
+   * one before, until its source is another.
+   */
+  async refuse(name, id, why) {
+    if (!this.#own || !folderOf(name, this.#root).startsWith(`${OWN}/`) || this.good.get(name)?.id !== id) return;
+    this.#fell.set(id, why);
+    this.#own.bad(name, id);
+    this.why.set(name, `It stopped soon after it began. ${why}`);
+    const before = this.#before.get(name);
+    this.good.delete(name);
+    if (before) this.#serve(name, before.bytes);
+    else await this.#rescue(name);
+  }
+
+  #serve(name, bytes) {
+    const file = join(this.#out, `${name}.back`);
+    writeFileSync(file, bytes);
+    // The next start of this server finds it here, and takes it for a build of the source as it is.
+    renameSync(file, join(this.#out, `${name}.wasm`));
+    this.good.set(name, { id: codeId(bytes), bytes });
+  }
+
+  /**
+   * Finds something to run for a world whose code as it is doesn't: the newest of the sources that were kept, or
+   * of those in `from`, that runs with the engine and the host of today, as it was compiled then or compiled now.
+   * Whether there was one.
+   */
+  async #rescue(name, from = null) {
+    if (!this.#own || !folderOf(name, this.#root).startsWith(`${OWN}/`)) return false;
+    const file = join(this.#out, `${name}.back`);
+    // What ran a moment ago may be from before the engine or the host changed.
+    if (!from && this.good.has(name) && !(await tries(join(this.#out, `${name}.wasm`)))) return true;
+    from ??= this.#own.good(name).slice(0, 4);
+    for (const kept of from) {
+      const wasm = this.#own.compiled(name, kept);
+      if (!wasm || await tries(wasm)) continue;
+      copyFileSync(wasm, file);
+      this.#serve(name, readFileSync(file));
+      return true;
+    }
+    for (const kept of from) {
+      const place = await stage(this.#root, name, { source: this.#own.source(name, kept) });
+      try {
+        if ((await this.#build(place.folder, file, place.cwd)).code !== 0 || await tries(file)) continue;
+      } finally { place.done(); }
+      this.#serve(name, readFileSync(file));
+      return true;
+    }
+    return false;
+  }
+
+  /** Has a world run a source that was kept, which is its source by now. Resolves to its build, or null if it can't. */
+  async back(name, kept) {
+    const was = this.good.get(name);
+    const built = await this.build(name);
+    if (built.ok) return this.good.get(name);
+    this.good.delete(name);
+    if (await this.#rescue(name, [kept])) return this.good.get(name);
+    if (was) this.#serve(name, was.bytes);
+    return null;
+  }
+
   /** Runs the compiler to its end, or until `stopping`: `{ code, text }`. */
-  #blood(args, stopping) {
+  #blood(args, cwd, stopping) {
     return new Promise((done) => {
       let text = '';
       const quiet = stopping && process.platform !== 'win32';
       // The quiet one is a group of its own, so that the linker it started stops with it.
-      const child = spawn('blood', args, { cwd: this.#root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT, detached: Boolean(quiet) });
+      const child = spawn('blood', args, { cwd, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'], timeout: TIMEOUT, detached: Boolean(quiet) });
       const stop = () => { try { if (quiet) process.kill(-child.pid, 'SIGTERM'); else child.kill(); } catch { /* It has ended. */ } };
       if (stopping?.aborted) stop();
       stopping?.addEventListener('abort', stop, { once: true });

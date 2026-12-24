@@ -72,19 +72,21 @@ export function read(value) {
     v: VERSION, id: isId(value.id) ? value.id : newId(), name: line(value.name, MOST.name) || 'A world without a name', named: value.named !== false,
     about: line(value.about, MOST.about), start: value.start, made: time(value.made), changed: time(value.changed), stand, changes,
     code: typeof value.code === 'string' ? value.code.slice(0, 64) : '', saves, picture,
+    // Only on somebody's own server: it has code of its own, began `from` another world, and ran as the build `source`.
+    ...(isStart(value.from) && { from: value.from }), ...(typeof value.source === 'string' && /^[a-z0-9]{1,64}$/.test(value.source) && { source: value.source }),
   };
   if (JSON.stringify(changes).length > MOST.changes || JSON.stringify(saves).length > MOST.saves) throw new WorldFault('That world is bigger than this version of Blood XR can open.');
   return world;
 }
 
 /** How `world` is now, to go back to. Without a `name` it is one that was kept by itself, and makes room for others. */
-export const versionOf = ({ changes, code, saves, stand }, name = '', at = Date.now()) => ({ id: newId(), name, at, changes, code, saves, stand });
+export const versionOf = ({ changes, code, saves, stand, source }, name = '', at = Date.now()) => ({ id: newId(), name, at, changes, code, saves, stand, ...(source && { source }) });
 
 /** `world` as it was at `version`, or a `WorldFault` if that can't be read. It keeps its name and all else. */
-export const asOf = (world, { changes, code, saves, stand }) => read({ ...world, changes, code, saves, stand });
+export const asOf = (world, { changes, code, saves, stand, source = '' }) => read({ ...world, changes, code, saves, stand, source });
 
 /** Whether going from one to the other would change anything but where somebody stands. */
-export const alike = (a, b) => JSON.stringify([a.changes, a.saves]) === JSON.stringify([b.changes, b.saves]);
+export const alike = (a, b) => [a, b].map(({ changes, saves, source = '' }) => JSON.stringify([changes, saves, source])).every((v, _, all) => v === all[0]);
 
 /** `list`, newest first, without those kept by themselves that there is no room for. Named ones always stay. */
 export function thinned(list) {
@@ -98,7 +100,7 @@ export function thinned(list) {
 }
 
 /** What a list needs to know of a world, which is much less than all of it. */
-export const card = ({ id, name, about, start, made, changed, picture }) => ({ id, name, about, start, made, changed, picture });
+export const card = ({ id, name, about, start, from, made, changed, picture }) => ({ id, name, about, start, ...(from && { from }), made, changed, picture });
 
 const STEPS = [[60, 'second'], [60, 'minute'], [24, 'hour'], [30, 'day'], [12, 'month'], [Infinity, 'year']];
 

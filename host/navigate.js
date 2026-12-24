@@ -45,6 +45,9 @@ export const startOf = (app) => (app.base && isWorld(app.base) ? app.base.slice(
 /** The id of the person's own world that an address asks for, or null. It means nothing in another browser. */
 export const ownWorldIn = (url) => /^#world=([a-z0-9]{12})$/.exec(url?.hash ?? '')?.[1] ?? null;
 
+/** The address of a world of their own that starts from `start`. */
+export const placeOf = (id, start) => new URL(`${start}/#world=${id}`, WORLDS);
+
 /**
  * Whether the address asks for the list of the person's own worlds, by ending in `#worlds`. It asks once:
  * from then on it is the address of the world that runs again, so that a reload leads there.
@@ -136,10 +139,14 @@ async function look(url) {
 async function swap(app, url, anyway = false, passing = true, name = null) {
   let gone = false;
   const find = async () => {
-    const found = await (app.ahead.page(url) ?? look(url));
+    let found = await (app.ahead.page(url) ?? look(url));
     let world = ownWorldIn(found?.page);
-    gone = Boolean(world) && passing && !(await (await app.worlds()).has(world));
-    if (gone) world = null;
+    if (world && passing) {
+      const place = await (await app.worlds()).placeOf(world), now = place && placeOf(world, place);
+      gone = !place;
+      if (gone) world = null;
+      else if (isWorld(found.page.href) && now.pathname !== found.page.pathname) found = await look(now);
+    }
     return found && {
       ...found, home: found.home ?? null, world, name: world && name ? name : found.title ? titleOf(found.title) : nameOf(url),
     };
@@ -262,11 +269,11 @@ export async function settle(app, url, { replace = false, name = null } = {}) {
   }
 }
 
-/** What runs here has another address or name from now on. */
-export function nowAt(url, title) {
-  if (new URL('.', location.href).href !== new URL('.', url).href) return;
+/** What runs here has another address or name from now on. With `moved` its folder is another too. */
+export function nowAt(url, title, moved = false) {
+  if (moved ? !isWorld(location.href) : new URL('.', location.href).href !== new URL('.', url).href) return;
   document.title = title;
-  history.replaceState(history.state, '', url.hash);
+  history.replaceState(history.state, '', moved ? url : url.hash);
 }
 
 /** Back and forward between pages reached in a headset. */

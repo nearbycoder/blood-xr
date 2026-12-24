@@ -2,6 +2,7 @@
 // around first: what the thing they point at is, what is in the world, and where that is in the code.
 // Each question it doesn't have to ask is a second or two that the person doesn't stand waiting.
 import { join } from 'node:path';
+import { folderOf } from '../build.mjs';
 import { listFiles, readSource } from './files.mjs';
 
 /** A world whose code is no longer than this is sent whole; it costs less than one more question. */
@@ -99,9 +100,9 @@ export class Context {
 
   /**
    * What goes with one thing the person said: `pointing` filled in, `world` if it hasn't been told
-   * or is another one now, and `code`, text for the agent. Any of it may be missing; the agent has tools for the rest.
+   * or is another one now, and `code`, text for the agent; from `place`, `{ root, experience }`, if it works in a copy. Any of it may be missing; the agent has tools for the rest.
    */
-  async about(m, peer) {
+  async about(m, peer, place = null) {
     const { pointing, pointing_at_start: before } = m;
     const out = { pointing, pointing_at_start: before };
     const ask = async (op) => {
@@ -119,7 +120,7 @@ export class Context {
       out.pointing = measured(pointing, meshes, materials);
       out.pointing_at_start = measured(before, meshes, materials);
       // What moves or was just made isn't news. Another page, other code or another set of things is.
-      const own = peer.world && { name: peer.world.name, ...(peer.world.about && { about: peer.world.about }), starts_from: peer.experience };
+      const own = peer.world && { name: peer.world.name, ...(peer.world.about && { about: peer.world.about }), starts_from: this.#bridge.own.from(peer.experience), ...(this.#bridge.own.of(peer.world.id) && { has_its_own_code: true }) };
       const models = this.#bridge.library?.list().map((m) => m.name) ?? [];
       const is = JSON.stringify([models, peer.experience, peer.name, this.#bridge.lastBuild?.at ?? '', tools, peer.world?.id, own]);
       if (is !== this.#world) out.world = fit({ ...(own && { their_own_world: own }), ...world, tools, ...(models.length ? { their_own_models: models } : {}) }, MAX_WORLD);
@@ -127,12 +128,12 @@ export class Context {
       const at = [pointing, before].flatMap((p) => Object.values(p ?? {})).filter((h) => h?.id && h.id === pointing?.best);
       names = at.map((h) => [h.name, h.mesh, h.material].filter((n) => n && !/^(mesh|material):\d+$/.test(n)).join(' ')).join(' ');
     } catch { /* A page that is busy or stopped. The words are enough to begin with. */ }
-    try { out.code = this.#where(peer.experience, `${m.text} ${names}`); } catch { /* No such folder here: the page runs something else. */ }
+    try { out.code = this.#where(place?.root ?? this.#bridge.root, place?.experience ?? this.#bridge.codeOf(peer), `${m.text} ${names}`); } catch { /* No such folder here: the page runs something else. */ }
     return out;
   }
 
-  #where(name, text) {
-    const files = sources(join(this.#bridge.root, 'demos', name));
+  #where(root, name, text) {
+    const at = folderOf(name, root), files = sources(join(root, at));
     const total = files.reduce((n, f) => n + f.text.length, 0);
     const whole = total <= WHOLE;
     const parts = [];
@@ -141,10 +142,10 @@ export class Context {
       this.#code.set(key, body);
       parts.push(`${title}\n${body}`);
     };
-    if (whole) for (const f of files) tell(`${name}/${f.path}`, f.text, `demos/${name}/${f.path}, all of it as it is now:`);
+    if (whole) for (const f of files) tell(`${name}/${f.path}`, f.text, `${at}/${f.path}, all of it as it is now:`);
     else {
-      tell(`${name}/`, map(files), `The code of this world, in demos/${name}. Each file with what it is for, and the line where each thing begins:`);
-      for (const p of find(files, text)) tell(`${name}/${p.path}:${p.head}`, p.text, `Perhaps what they mean, demos/${name}/${p.path} from line ${p.line}:`);
+      tell(`${name}/`, map(files), `The code of this world, in ${at}. Each file with what it is for, and the line where each thing begins:`);
+      for (const p of find(files, text)) tell(`${name}/${p.path}:${p.head}`, p.text, `Perhaps what they mean, ${at}/${p.path} from line ${p.line}:`);
     }
     return parts.join('\n\n');
   }
