@@ -156,10 +156,17 @@ claw alone. R brings a fresh car. The agent can call `fresh_car` or `finish` wit
 
 In VR a fast hit dents the car instead, and stops at the metal. To grip, reach in slowly and squeeze.
 
+The first blow or grip starts a shift of ninety seconds. A blow pays 5 to 70 points, more the deeper it
+goes, a part knocked off by hand 150, and a car through the mill 500. A car that is in the rollers when the
+time is up still counts. The boards on the mill show the seconds and the points, the best shift is kept on
+the device, and hitting the next car starts another. The rules are in `demos/crusher/shift.blood`; they read
+`bxr.workshop.Game.tally`, which any world with the machine can.
+
 The car uses a single box for physics. Dents change the rendered shell and its trim. The doors, bonnet,
 boot and bumpers have breakable seams, and each window breaks by itself. A car knocked out of reach
 comes back with its dents. After the rollers take hold the mill drives the car and compresses its visible
-parts. A rebuild keeps the roller phase and starts a fresh car.
+parts. The next car drops from the hoist. A rebuild
+keeps the roller phase and the best, and starts a fresh car.
 
 
 ## Measure a plan
