@@ -68,6 +68,9 @@ pub struct Game {
     pub size: f32 = 1.0
     goal: f32 = 1.0
     stood: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Hands that pull somebody small along, and where in the room they were.
+    hauling: [bool; 2] = [false; 2]
+    haul_from: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
     fade: f32 = 0.0
     last: Mix = Mix {}
     /// Notes still to be rung for something new, and seconds until the next.
@@ -250,7 +253,7 @@ pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
     read(mut g, mut w, t, hands, step)
     let bright = if g.wishes.flashes { std.f32.min(g.fx.flash, 1.0) } else { g.fx.flash * 0.15 }
     let lamp = firelight(g, t.time, bright)
-    g.room.step(mut w, t.time, g.wonders.day(), g.wonders.hearth(v3(0.30, 0.070, 0.010)).scale(0.55 + 1.3 * g.pot.heat + 0.15 * std.f32.sin(t.time * 5.3)))
+    g.room.step(mut w, t.time, g.wonders.day(), g.wonders.hearth(v3(0.24, 0.042, 0.005)).scale(0.50 + 1.1 * g.pot.heat + 0.15 * std.f32.sin(t.time * 5.3)))
     g.room.rise(mut w, g.wonders.lift)
     w.env = g.wonders.mood(if f.mode == bxr.abi.MODE_AR { indoors() } else { dusk() }, bright)
     w.env.lamp = lamp
@@ -793,22 +796,51 @@ priv fn move_about(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bx
     }
     if g.size < 0.5 {
         // About as fast for a mouse as walking is for a person.
-        let push = v2(hands[0].stick.x + hands[1].stick.x * 0.0 + f.desktop.move_x, hands[0].stick.y - f.desktop.move_z)
-        if f.mode == bxr.abi.MODE_FLAT { push = math.Vec2.ZERO }
-        if push.length() > 0.2 {
-            let go = math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul_vec3(v3(push.x, 0.0, -push.y)).scale(0.16 * f.dt)
-            let to = f.head.pos.add(go)
-            let ok = to.x.abs() < 1.02 && to.z > -0.94 && to.z < -0.28 && v2(to.x - POT.x, to.z - POT.z).length() > 0.215
-            if ok { let rig = w.rig; rig.pos = rig.pos.add(go); w.rig = rig }
-        }
+        let push = v2(hands[0].stick.x + f.desktop.move_x, hands[0].stick.y - f.desktop.move_z)
+        if f.mode == bxr.abi.MODE_FLAT { return }
+        if push.length() > 0.2 { scurry(mut w, f, math.Quat.from_rotation_y(bxr.input.heading(f.head)).mul_vec3(v3(push.x, 0.0, -push.y)).scale(0.16 * f.dt)) }
+        haul(mut g, mut w, f, hands)
         return
     }
+    g.hauling = [false; 2]
     for i in 0..2u64 {
         let q = hands[i].pinch
         let near = q.z < 0.05 && q.x.abs() < 1.4
         g.loco.mute[i] = g.held[i] != NOBODY || g.menu.up() || (hands[i].kind == bxr.abi.HAND_TRACKED_HAND && near)
     }
     if g.loco.step(mut w, g.tracker, f).jumped { g.grabber.jumped() }
+}
+
+/// Bare hands have no stick. Whoever is small takes hold of the air and pulls, and the bench goes past.
+priv fn haul(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, hands: [bxr.interact.Actor; 2]) {
+    for i in 0..2u64 {
+        let a = hands[i]
+        // Where the hand is in the room, which walking doesn't change.
+        let at = f.rig.point_to_room(a.pinch)
+        let holds = a.active && !g.menu.up() && (if g.hauling[i] { a.grab.held } else { a.grab.down })
+        if holds && !g.hauling[i] { g.hauling[1 - i] = false; w.haptic(i.to_u32(), 0.3, 14.0); w.sound(g.snd.clack, a.pinch, 0.25, 1.8) }
+        if holds && g.hauling[i] {
+            // An arm's length is a few steps, or it would take all day.
+            let by = f.rig.rot().mul_vec3(g.haul_from[i].sub(at)).scale(f.rig.size * 2.5)
+            scurry(mut w, f, v3(by.x, 0.0, by.z))
+        }
+        g.hauling[i] = holds
+        g.haul_from[i] = at
+    }
+}
+
+/// Moves whoever is small along the bench: not off it, not into the pot, and along whatever is in the way.
+priv fn scurry(mut w: bxr.World, f: bxr.input.Frame, go: math.Vec3) {
+    let ways: [math.Vec3; 3] = [go, v3(go.x, 0.0, 0.0), v3(0.0, 0.0, go.z)]
+    for by in ways {
+        let to = f.head.pos.add(by)
+        if to.x.abs() < 1.02 && to.z > -0.94 && to.z < -0.28 && v2(to.x - POT.x, to.z - POT.z).length() > 0.215 {
+            let rig = w.rig
+            rig.pos = rig.pos.add(by)
+            w.rig = rig
+            return
+        }
+    }
 }
 
 priv fn resize(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, size: f32) {
@@ -831,7 +863,7 @@ priv fn resize(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, size: f32) {
     w.rig = rig
     g.size = size
     g.grabber.jumped()
-    if size < 0.5 && !g.rush.on { g.slate.say(mut w, "The size of a mouse", "The bell undoes it. The cat has seen you.", 60.0); w.sound(g.snd.meow, CAT, 0.8, 0.6) }
+    if size < 0.5 && !g.rush.on { g.slate.say(mut w, "The size of a mouse", if f.mode == bxr.abi.MODE_FLAT { "The bell undoes it. The cat has seen you." } else { "Grip the air and pull to walk. The bell undoes it." }, 60.0); w.sound(g.snd.meow, CAT, 0.8, 0.6) }
     w.sound_near(g.snd.wonder, 0.6, if size < 0.5 { 1.9 } else if size > 1.2 { 0.55 } else { 1.2 })
 }
 

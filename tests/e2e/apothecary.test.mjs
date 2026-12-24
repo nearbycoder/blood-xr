@@ -14,7 +14,7 @@ const COIN = [0.80, 1.51, -0.97];
 const BELL = [-0.60, 1.06, -0.43];
 const BOOK = [0.86, 1.10, -0.50];
 const SOAP = [0.24, 1.27, -0.97];
-const HOURGLASS = [-0.515, 1.0, -0.8];
+const HOURGLASS = [-0.665, 0.998, -0.835];
 const OVER_POT = [0, 1.36, -0.62];
 
 async function visit(options) {
