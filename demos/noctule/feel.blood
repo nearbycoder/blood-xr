@@ -1,0 +1,112 @@
+/// What flying feels like beyond where it leads: specks in the air that stream by, wind that rises with the speed,
+/// stone that whispers past on one side, water that sprays, and pressure in the hands.
+namespace noctule
+
+const SPECKS: u64 = 56
+/// Half the box about the eye that they fill, in metres.
+const AROUND_EYE: f32 = 10.0
+/// Closer than this to anything, at speed, is skimming.
+pub const SKIM: f32 = 2.5
+/// Seconds of skimming until it counts, and again each time after.
+pub const SKIM_BEAT: f32 = 0.8
+
+pub struct Feel {
+    specks: bxr.Batch
+    spots: [math.Vec3; 56]
+    /// Seconds spent close to things without a pause, and how long the pause has been.
+    pub close: f32 = 0.0
+    apart: f32 = 9.0
+    /// Seconds over the river close enough to spray, beside the train, in warm smoke, and in one dive.
+    pub wet: f32 = 0.0
+    pub race: f32 = 0.0
+    pub warm: f32 = 0.0
+    pub fall: f32 = 0.0
+    /// How near the last thing was, and seconds until the next may be heard going by.
+    was: f32 = 9.0
+    rest: f32 = 0.0
+    // Seconds until each of these is due again.
+    wind: f32 = 0.0
+    hiss: f32 = 0.0
+    buzz: f32 = 0.0
+    spray: f32 = 0.0
+}
+
+pub fn Feel.new(mut w: bxr.World) -> Feel {
+    // A splinter one metre long along Z.
+    let m = bxr.geo.Mesh.new()
+    for p in [v3(0.0, 0.0, -0.5), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, -1.0, 0.0), v3(0.0, 0.0, 0.5)] { let _ = m.vertex(p, math.Vec3.Y, 0.5, 0.5) }
+    for k in 0..4u32 { m.triangle(0, 1 + (k + 1) % 4, 1 + k); m.triangle(5, 1 + k, 1 + (k + 1) % 4) }
+    let look = w.material(bxr.Material {
+        shade: bxr.abi.SHADE_GLOW, flags: bxr.abi.MATF_ADDITIVE | bxr.abi.MATF_NO_DEPTH_WRITE | bxr.abi.MATF_TWO_SIDED, emissive: v3(0.85, 1.05, 1.45), params: math.Vec4.new(0.45, 0.0, 0.0, 0.0)
+    })
+    let specks = w.spawn_batch(w.mesh(m), look, SPECKS)
+    let r = bxr.anim.Rng.new(404)
+    let spots: [math.Vec3; 56] = [math.Vec3.ZERO; 56]
+    for i in 0..SPECKS { spots[i] = v3(r.unit(), r.unit(), r.unit()).scale(AROUND_EYE * 2.0) }
+    Feel { specks, spots }
+}
+
+/// Down and feathers that hang in the night. They keep their places, so that whoever flies sees how fast. `much` is
+/// how many there are, 0 to 1.
+pub fn Feel.specks(f: Feel, mut w: bxr.World, eye: math.Vec3, v: math.Vec3, much: f32) {
+    let speed = v.length()
+    let turn = if speed > 0.5 { bxr.anim.look_rotation(v, math.Vec3.Y) } else { math.Quat.IDENTITY }
+    // As long as an eye would smear them.
+    let long = 0.03 + smaller(speed, 28.0) * 0.034
+    let shown = (SPECKS.to_f32() * unit(much)).to_u64()
+    let turns = w.rotations(f.specks)
+    for i in 0..SPECKS { turns[i] = turn }
+    let box = AROUND_EYE * 2.0
+    let sizes = w.scales(f.specks)
+    let spots = f.spots
+    for i in 0..SPECKS {
+        let d = around(spots[i], eye, box)
+        // They fade in at the edge of the box, and keep off the face.
+        let far = d.length()
+        let r = if i < shown { 0.0105 * std.f32.smoothstep(1.2, 3.2, far) * (1.0 - std.f32.smoothstep(AROUND_EYE * 0.72, AROUND_EYE, far)) } else { 0.0 }
+        sizes[i] = if r > 0.0 { v3(r, r, long) } else { math.Vec3.ZERO }
+    }
+    let at = w.positions(f.specks)
+    for i in 0..SPECKS { at[i] = eye.add(around(spots[i], eye, box)) }
+}
+
+/// Where a speck is from the eye: the nearest of its copies in a world that repeats every `box` metres.
+priv fn around(p: math.Vec3, eye: math.Vec3, box: f32) -> math.Vec3 {
+    let d = p.sub(eye)
+    v3(d.x - box * std.f32.round(d.x / box), d.y - box * std.f32.round(d.y / box), d.z - box * std.f32.round(d.z / box))
+}
+
+/// What a step of skimming came to.
+@derive(Copy, Eq)
+pub enum Brush { No, On, Counts }
+
+/// Counts how long somebody stays close to things without touching them.
+pub fn Feel.skim(mut f: Feel, near: f32, held: bool, fast: bool, dt: f32) -> Brush {
+    let on = near < SKIM && fast && !held
+    if !on {
+        f.apart += dt
+        if f.apart > 0.7 || held { f.close = 0.0 }
+        return .No
+    }
+    f.apart = 0.0
+    let before = (f.close / SKIM_BEAT).to_u32()
+    f.close += dt
+    if (f.close / SKIM_BEAT).to_u32() != before { .Counts } else { .On }
+}
+
+/// Whether something has just gone by at its closest. It is heard once, on its own side.
+pub fn Feel.gone_by(mut f: Feel, near: f32, speed: f32, dt: f32) -> bool {
+    f.rest = larger(f.rest - dt, 0.0)
+    let past = near > f.was + 0.004 && f.was < 3.0 && speed > 6.0 && f.rest == 0.0
+    f.was = near
+    if past { f.rest = 0.55 }
+    past
+}
+
+/// Whether a thing that comes every `every` seconds is due.
+fn due(mut left: f32, every: f32, dt: f32) -> bool {
+    left -= dt
+    if left > 0.0 { return false }
+    left = every
+    true
+}

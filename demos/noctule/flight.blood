@@ -75,8 +75,11 @@ pub struct Flight {
     pub strain: f32 = 0.0
     /// Seconds for which something was in the way.
     pub blocked: f32 = 0.0
-    /// How near the nearest thing is, up to [`SIGHT`].
+    /// How near the nearest thing is, up to [`SIGHT`], and which way leads away from it.
     pub near: f32 = 6.0
+    pub aside: math.Vec3 = math.Vec3.Y
+    /// Speed won by beating hard, by rings and by flying close to things, 0 to 1. It fades.
+    pub surge: f32 = 0.0
     /// Metres to the ground or roof below, as last looked at.
     pub below: f32 = 20.0
     /// The wind at the edge of the world, 0 to 1.
@@ -104,6 +107,7 @@ pub fn Flight.place(mut f: Flight, at: math.Vec3, heading: f32) {
     f.climb = 0.0
     f.turning = 0.0
     f.lift = 0.0
+    f.surge = 0.0
     f.slip = math.Vec3.ZERO
     f.velocity = math.Vec3.ZERO
     f.strain = 0.0
@@ -111,15 +115,19 @@ pub fn Flight.place(mut f: Flight, at: math.Vec3, heading: f32) {
     f.flying = false
 }
 
-/// Flies for `dt` seconds. The caller moves the person by what `pos` and `heading` changed.
-pub fn Flight.step(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish, dt: f32) {
+/// Gives it speed that fades again, as a share of what a dive would.
+pub fn Flight.urge(mut f: Flight, share: f32) { f.surge = smaller(f.surge + share, 1.0) }
+
+/// Flies for `dt` seconds. The caller moves the person by what `pos` and `heading` changed. `warm` is how fast
+/// the air about it rises, in metres a second.
+pub fn Flight.step(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish, dt: f32, warm: f32 = 0.0) {
     if dt <= 0.0 { return }
     let left = smaller(dt, 0.1)
     f.flap(k, w.flap)
     // A slow frame is flown in several steps, so that nothing thin is ever jumped.
     while left > 0.0001 {
         let d = smaller(left, 1.0 / 50.0)
-        f.part(land, solids, k, w, d)
+        f.part(land, solids, k, w, d, warm)
         left -= d
     }
 }
@@ -128,9 +136,11 @@ priv fn Flight.flap(mut f: Flight, k: Pace, power: f32) {
     if power <= 0.0 { return }
     // Small beats are nearly as good as large ones, and beating faster doesn't lift faster for long.
     f.lift = smaller(f.lift + k.climb * (0.35 + 0.4 * smaller(power, 1.5)), k.climb * 1.15)
+    // Skin that pushes air down pushes it back as well.
+    f.surge = larger(f.surge, smaller(f.surge + 0.13 * power, 0.45))
 }
 
-priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish, dt: f32) {
+priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish, dt: f32, warm: f32) {
     let goal: f32 = if f.flying { 1.0 } else { 0.0 }
     f.hold = toward(f.hold, goal, dt / EASE)
     if f.hold <= 0.0 {
@@ -139,6 +149,7 @@ priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish,
         f.speed = 0.0
         f.climb = 0.0
         f.lift = 0.0
+        f.surge = 0.0
         f.strain = ease_to(f.strain, 0.0, 3.0, dt)
         return
     }
@@ -160,9 +171,12 @@ priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish,
     // Up and down. Beats add lift that fades, and speed left over from a dive becomes height again.
     f.lift *= std.f32.exp(-0.75 * dt)
     let stick = std.f32.clamp(w.climb, -1.0, 1.0)
-    let spare = larger(f.speed - k.cruise * 1.08, 0.0) * (1.0 - tuck) * (1.0 - larger(-stick, 0.0)) * 0.8
+    f.surge *= std.f32.exp(-0.5 * dt)
+    let more = f.surge * (k.dive - k.cruise) * 0.7
+    let spare = larger(f.speed - more - k.cruise * 1.08, 0.0) * (1.0 - tuck) * (1.0 - larger(-stick, 0.0)) * 0.8
     let up = f.lift * (1.0 - tuck) + spare - k.sink - tuck * k.plunge
     up += if stick > 0.0 { stick * k.climb } else { stick * k.plunge * 0.75 }
+    up += warm * (1.0 - tuck)
     f.below = solids.below(land, f.pos, 14.0)
     // The air under its wings bears more near a roof or the ground.
     if up < 0.0 { up *= std.f32.smoothstep(ROOM + 0.25, 3.0 + f.speed * 0.22, f.below) }
@@ -171,7 +185,7 @@ priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish,
 
     let dive = larger(tuck, larger(-stick, 0.0) * 0.6)
     let wanted = mix(k.cruise, k.dive, dive) + (if w.pace > 0.0 { w.pace * (k.dive - k.cruise) * 0.45 } else { w.pace * k.cruise * 0.45 })
-    wanted = larger(wanted, k.cruise * 0.5)
+    wanted = smaller(larger(wanted, k.cruise * 0.5) + more, larger(wanted, k.dive * 1.1))
 
     // Walls ahead lean on it before it gets there.
     let ahead = forward(f.heading)
@@ -180,7 +194,7 @@ priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish,
     for i in 0..3u64 {
         let t = 0.05 + 0.32 * i.to_f32()
         let c = solids.clear(land, f.pos.add(f.velocity.scale(t)))
-        if i == 0 { f.near = c.far }
+        if i == 0 { f.near = c.far; f.aside = c.way }
         if c.far < FEEL { lean = lean.add(c.way.scale(smaller((FEEL - c.far) / FEEL, 1.3) * (1.0 - 0.25 * i.to_f32()))) }
     }
     if f.blocked > 0.25 {
@@ -231,6 +245,6 @@ priv fn Flight.part(mut f: Flight, land: Land, solids: Solids, k: Pace, w: Wish,
     } else { f.blocked = larger(f.blocked - 2.0 * dt, 0.0) }
 
     let jolt = f.velocity.sub(before).length() / dt
-    let hard = unit(jolt / 14.0) * 0.55 + unit(f.turning.abs() / 1.25) * 0.75 + unit(larger(f.velocity.length() - 11.0, 0.0) / 22.0) * 0.4
+    let hard = unit(jolt / 14.0) * 0.55 + unit(f.turning.abs() / 0.95) * 0.75 + unit(larger(f.velocity.length() - 11.0, 0.0) / 22.0) * 0.4
     f.strain = ease_to(f.strain, unit(hard), if hard > f.strain { 8.0 } else { 2.5 }, dt)
 }
