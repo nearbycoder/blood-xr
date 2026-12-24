@@ -19,10 +19,16 @@ const bytesOf = (url) => new Blob([Uint8Array.from(atob(url.slice(url.indexOf(',
 /** A place to draw them. */
 export const sheetOf = (width, height) => new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
 
-/** Draws one on `sheet`. Rejects if it is no picture. */
+/**
+ * Draws one on `sheet`: a `data:` address, or a file, of which as much is shown as has the right shape. Rejects if it
+ * is no picture.
+ */
 export async function draw(sheet, picture, x, y, width, height) {
-  const image = await createImageBitmap(bytesOf(picture), { resizeWidth: width, resizeHeight: height, resizeQuality: 'medium' });
-  sheet.drawImage(image, x, y);
+  const own = typeof picture === 'string';
+  const image = await createImageBitmap(own ? bytesOf(picture) : picture, own ? { resizeWidth: width, resizeHeight: height, resizeQuality: 'medium' } : {});
+  const k = Math.min(image.width / width, image.height / height);
+  sheet.imageSmoothingQuality = 'high';
+  sheet.drawImage(image, (image.width - width * k) / 2, (image.height - height * k) / 2, width * k, height * k, x, y, width, height);
   image.close();
   const pixels = sheet.getImageData(x, y, width, height);
   const { data } = pixels;

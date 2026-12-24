@@ -1,6 +1,6 @@
 // The menu that is there in every headset session, and the same choices on the page.
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as abi from '../../host/abi.js';
 import { PROFILES } from '../../host/xr/profiles.js';
@@ -167,6 +167,9 @@ test('goes to all the worlds, back again and out, all with the headset on', asyn
   await shot(page, 'root');
   // Nothing to go back to yet, so there is only All worlds.
   await page.evaluate((at) => me.ray(at), SPOTS.home);
+  await page.waitForTimeout(700);
+  await shot(page, 'all-worlds');
+  await page.evaluate((at) => me.ray(at), SPOTS.hall);
   await arrive('/demos/atrium/');
   assert.ok(await page.evaluate(() => app.session === before));
   await page.evaluate(() => me.openByRay());
@@ -181,6 +184,31 @@ test('goes to all the worlds, back again and out, all with the headset on', asyn
   await page.evaluate((at) => me.ray(at), SPOTS.leave);
   await page.waitForFunction(() => !app.session && !app.renderer.overlay);
   assert.equal(await page.evaluate(() => app.x.input[1] > 0 && document.querySelector('blood-xr').state), 'running');
+  assert.deepEqual(errors, []);
+});
+
+test('from one world straight into another, past the hall', { timeout: 60_000 }, async (t) => {
+  const { page, errors } = await visit(t, '/demos/hello/');
+  const listed = JSON.parse(readFileSync('site/worlds.json', 'utf8')).filter((w) => !w.hidden && w.id !== 'atrium');
+  // The tabs, from left to right, and what the menu was told is on each.
+  await page.evaluate(() => { window.before = app.session; window.told = []; const { menu } = app, tell = menu.tell.bind(menu); menu.tell = (key, text) => { if (key === '@worlds') told.push(text.split('\n')); return tell(key, text); }; return me.openByRay(); });
+  await page.evaluate((at) => me.ray(at), SPOTS.home);
+  const drawn = (group) => page.waitForFunction((g) => { const [head, , ...names] = told.at(-1) ?? ['']; const n = head.split(' '); return Number(n[3]) > 0 && n[4] === g && names; }, String(group)).then((it) => it.jsonValue());
+  assert.deepEqual(await drawn(0), listed.filter((w) => w.group === 'play').slice(0, 6).map((w) => w.name));
+  await shot(page, 'worlds-play');
+  await page.evaluate((at) => me.ray(at), SPOTS.group(2));
+  const make = listed.filter((w) => w.group === 'make');
+  assert.deepEqual(await drawn(2), make.slice(0, 6).map((w) => w.name));
+  await page.evaluate(() => me.frames(30));
+  await shot(page, 'worlds-make');
+  await page.evaluate((at) => me.ray(at), SPOTS.world(1));
+  await page.waitForFunction((id) => app.x && !app.menu.open && app.base.endsWith(`/demos/${id}/`), make[1].id, { timeout: 30_000 });
+  await page.evaluate(() => me.frames(20));
+  assert.ok(await page.evaluate(() => app.session === before));
+  // And back to where it began, by the same menu.
+  await page.evaluate(() => me.openByRay());
+  await page.evaluate((at) => me.ray(at), SPOTS.back);
+  await page.waitForFunction(() => app.x && app.base.endsWith('/demos/hello/') && !app.menu.open);
   assert.deepEqual(errors, []);
 });
 
@@ -247,7 +275,7 @@ test('a finger on the button isn\'t a press to the browser, so the menu asks for
 test('from the room to all the worlds, and off with the headset there', { timeout: 60_000 }, async (t) => {
   const { page, errors } = await visit(t, '/demos/hello/');
   await page.evaluate(() => { Object.defineProperty(navigator, 'userActivation', { configurable: true, get: () => ({ isActive: true }) }); return me.openByRay(); });
-  await page.evaluate((at) => me.ray(at), SPOTS.home);
+  await page.evaluate(async ([home, hall]) => { await me.ray(home); await me.frames(30); await me.ray(hall); }, [SPOTS.home, SPOTS.hall]);
   await page.waitForFunction(() => app.x && app.base.endsWith('/demos/atrium/') && !app.menu.open);
   // The address has moved on. The session that did that ends here, and the page must not be loaded again for it.
   await page.evaluate(async () => { await me.frames(20); window.kept = true; app.menu.show(); await me.frames(10); await app.see(true); me.watch(); await me.frames(40); });

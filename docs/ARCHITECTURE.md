@@ -317,6 +317,13 @@ draw it last, as an overlay in the nearest 2% of the depth range, so that no wal
   and Back is `history.back()`. "All worlds" goes to the page's `home`, or, for a page in `demos/`, to
   `demos/atrium/`. A button that leads nowhere isn't shown. What can't open in the running session, such as
   a page without a world, ends it. The menu says "Opens in the browser…" for 1.8 s first.
+- **All worlds.** Where that home is the hall and `site/worlds.json` can be read, "All worlds" opens a page
+  with the site's worlds instead: Play, Wander or Make, six pictures at a time, and the hall below them. It is
+  the page of "Your worlds" with another list, answered by `host/worlds/menu.js`. `host/places.js` reads the
+  list. It also tells the hall which worlds there are, as the saved value `bxr.worlds`, before its first
+  frame. A world the list lacks has no door there. A new world needs a line in `demos/atrium/worlds.blood`
+  with its group, a link in `demos/atrium/index.html`, an entry in `site/worlds.json` and a poster, of which
+  `node tools/site.mjs --small` makes the small one. `tests/unit/atrium-worlds.test.mjs` says what is missing.
 - **The real world.** "Real world" is `app.see(true)`: the person's own room through the cameras, with only
   the menu in it, while the world waits undrawn and unrun (`host/room.js`). "Back into the world" is
   `app.see(false)`. The cameras need an `immersive-ar` session and a page can have only one session, so

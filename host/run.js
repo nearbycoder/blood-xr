@@ -8,7 +8,8 @@ import { createFlatControls } from './flat/controls.js';
 import { createGLRenderer } from './gl/renderer.js';
 import { Menu } from './menu.js';
 import { moduleAt } from './modules.js';
-import { backOf, canGoBack, expect, follow, goBack, homeOf, isLeaving, onWorldPage, ownWorldIn, placeOf, startOf } from './navigate.js';
+import { here, HERE, places } from './places.js';
+import { backOf, canGoBack, expect, follow, goBack, homeOf, isHall, isLeaving, onWorldPage, ownWorldIn, placeOf, startOf, worldsAt } from './navigate.js';
 import { Room } from './room.js';
 import { clip, nameOf, titleOf, Wait } from './wait.js';
 import { settings } from './settings.js';
@@ -115,6 +116,8 @@ class App extends EventTarget {
   #files = new Map();
   #kept = new Map();
   #prefix = '';
+  /** Which worlds this site has, if it is the hall that runs. See `here` in places.js. */
+  #doors = null;
   #last = 0;
   #music = null;
   #tune = '';
@@ -390,8 +393,10 @@ class App extends EventTarget {
   #asEdited(from, own) { return Boolean(own || hasChanges(from)) && !document.querySelector('meta[name="bxr-live"]'); }
 
   /** Fetches and starts a world: `{ x, build, own }`. The room, if somebody waits there, says how it goes. */
-  async #fetch({ src, world }, wait = null) {
+  async #fetch({ src, base, world }, wait = null) {
     const from = new URL(src);
+    // The hall is told which worlds this site has, so that it opens no door to one it lacks.
+    const doors = isHall(base) ? here() : null;
     const own = world ? await (await this.worlds()).take(world, from) : null;
     if (own && wait) {
       wait.called(clip(own.name));
@@ -420,11 +425,11 @@ class App extends EventTarget {
       next = { x: await startModule(module), build };
     }
     if (own || next.x.changeable) await changing();
-    return { ...next, own };
+    return { ...next, own, doors: await doors };
   }
 
   /** Puts a started experience in place of what `#leaveBehind` took away. */
-  #move({ x: next, build, own }, { src, base, home, name }) {
+  #move({ x: next, build, own, doors }, { src, base, home, name }) {
     const from = new URL(src);
     this.#last = 0;
     this.world = own;
@@ -436,6 +441,7 @@ class App extends EventTarget {
     this.#presses.fill(~0);
     this.#hushed = true;
     this.#prefix = `bxr:${from.pathname}:`;
+    this.#doors = doors;
     this.restoreSaved(next);
     // It says itself where to stand, and that is counted from the middle of the room.
     if (own) { this.controls.place(0, 1.6, 0); this.controls.lookAt(0, 1.6, -1); }
@@ -447,6 +453,7 @@ class App extends EventTarget {
     this.arrived();
     this.live?.opened();
     this.tellWorld();
+    this.#tellDoors();
   }
 
   #adopt(next) {
@@ -506,7 +513,7 @@ class App extends EventTarget {
       worlds: async (link) => {
         const worlds = await this.worlds();
         // Anything but looking happens in the world, so whoever is in their own room goes there first.
-        if (/^#worlds\/(list|yes|no)\b/.test(link) || await this.#inWorld()) worlds.asked(link);
+        if (/^#worlds\/(list|yes|no|all)\b/.test(link) || await this.#inWorld()) worlds.asked(link);
       },
       wait: (how) => this.#chose(how),
       soon: async (where, link) => (link.startsWith('#worlds/') ? (await this.worlds()).soon(link) : this.#soon(where, link)),
@@ -515,7 +522,24 @@ class App extends EventTarget {
     });
     this.menu = await this.#making;
     this.#making = null;
+    this.#tellDoors();
   }
+
+  /** Tells the menu whether it can show all worlds itself. Without a list of them it leads to `homeOf`, as it does elsewhere. */
+  async #tellDoors() {
+    const home = homeOf(this);
+    const listed = home && isHall(home.href) && (await places()).length > 0;
+    this.menu?.tell('@worlds', listed ? 'doors' : 'no doors');
+  }
+
+  /** Whether the site's world `id` is the one that runs, as it was made. */
+  isIn(id) { return !this.world && startOf(this) === id; }
+
+  /** Goes to another world of the site. */
+  async enterWorld(id) { if (!this.isIn(id) && await this.#inWorld()) this.#follow(new URL(`${id}/`, worldsAt)); }
+
+  /** Gets one ready that somebody seems about to go to. */
+  expectWorld(id) { if (!this.isIn(id)) this.expect(new URL(`${id}/`, worldsAt)); }
 
   /** What the menu or the experience asks for in `EVENT_EDIT`. */
   #change(how) {
@@ -674,7 +698,7 @@ class App extends EventTarget {
     this.#behind = this.x && {
       world: this.world, late: this.#late,
       x: this.x, error: this.error, url: this.url, base: this.base, home: this.home, build: this.build,
-      name: this.#name, prefix: this.#prefix, played: this.#played, beat: this.#held[1],
+      name: this.#name, prefix: this.#prefix, doors: this.#doors, played: this.#played, beat: this.#held[1],
     };
     this.#clear();
   }
@@ -715,10 +739,11 @@ class App extends EventTarget {
     if (!this.error) this.x?.free();
     this.#clear();
     this.#behind = null;
-    const { x, name, prefix, played, beat, late, ...was } = old;
+    const { x, name, prefix, doors, played, beat, late, ...was } = old;
     Object.assign(this, was);
     this.#name = name;
     this.#prefix = prefix;
+    this.#doors = doors;
     this.#late = late;
     // What it loaded has to be fetched again: the renderer was emptied for the other world.
     x.meshRevs.length = 0;
@@ -1434,6 +1459,7 @@ class App extends EventTarget {
         if (key.startsWith(OURS)) pairs.push([key, localStorage.getItem(key)]);
       }
     } catch { /* see above */ }
+    if (this.#doors) pairs.push([HERE, this.#doors]);
     return pairs;
   }
 
