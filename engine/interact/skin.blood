@@ -1,0 +1,229 @@
+/// One smooth skin around a skeleton. It is carved once, at the start, and then follows the bones: the
+/// wearer's own joints, or a skeleton worked out from a controller.
+namespace bxr.interact
+
+/// Metres between the grid points a hand is carved from. Coarser is lighter: 0.0042 gives about 4,300
+/// vertices, and this about 2,100.
+pub const GRAIN: f32 = 0.006
+/// The block it is carved out of.
+const BLOCK: math.Vec3 = math.Vec3 { x: 0.252, y: 0.126, z: 0.302 }
+/// Grid cells to a lump, which is left out whole when the hand is nowhere near.
+const LUMP: u64 = 4
+
+/// How a vertex hangs on up to two joints.
+@derive(Copy)
+priv struct Tie { j: u32, k: u32, w: f32, pj: math.Vec3, nj: math.Vec3, pk: math.Vec3, nk: math.Vec3 }
+
+/// How long the palm is, wrist to middle knuckle, in a made-up hand.
+const PALM_LONG: f32 = 0.0902
+
+pub struct Skin {
+    priv ties: Vec<Tie>
+    priv indices: Vec<u32>
+    pub mesh: bxr.MeshId
+    pub entity: bxr.Entity
+    /// The size of this hand's palm over the one that was carved.
+    pub size: f32 = 1.0
+}
+
+/// A left and a right hand in this material, hidden, and never what a ray finds. The left one is the
+/// right one in a mirror.
+pub fn skins(mut w: bxr.World, material: bxr.MaterialId, grain: f32 = GRAIN) -> (Skin, Skin) {
+    let (ties, indices) = carve(grain)
+    let other: Vec<Tie> = Vec.with_capacity(ties.len())
+    for t in ties { other.push(Tie { pj: flip(t.pj), nj: flip(t.nj), pk: flip(t.pk), nk: flip(t.nk), ..t }) }
+    let turned: Vec<u32> = Vec.with_capacity(indices.len())
+    for i in 0..indices.len() / 3 { for k in [0u64, 2, 1] { turned.push(indices[i * 3 + k]) } }
+    (Skin.new(mut w, material, move other, move turned), Skin.new(mut w, material, move ties, move indices))
+}
+
+priv fn flip(v: math.Vec3) -> math.Vec3 { math.Vec3.new(-v.x, v.y, v.z) }
+
+priv fn Skin.new(mut w: bxr.World, material: bxr.MaterialId, move ties: Vec<Tie>, move indices: Vec<u32>) -> Skin {
+    let mesh = w.stream_mesh(ties.len(), indices.len(), 40.0)
+    let entity = w.spawn(mesh, material, math.Vec3.ZERO)
+    w.set_pickable(entity, false)
+    w.set_shown(entity, false)
+    // The triangles stay as they are. Only what they hang on moves.
+    w.write_stream(mesh) { mut verts, mut to =>
+        for i in 0..indices.len() { to[i] = indices[i] }
+        (ties.len(), indices.len())
+    }
+    Skin { ties, indices, mesh, entity }
+}
+
+pub fn Skin.vertex_count(s: Skin) -> u64 { s.ties.len() }
+
+/// Puts the skin on `bones`, which are in the space of `at`. `stain` is a number for each joint that the
+/// material finds in the texture's u, from 0 to 1, and may shade as blood or dirt.
+pub fn Skin.wear(mut s: Skin, mut w: bxr.World, bones: Bones, at: bxr.input.Pose, stain: [f32; 25] = [0.0; 25]) {
+    s.size = std.f32.clamp(bones.pos(0).distance(bones.pos(11)) / PALM_LONG, 0.6, 1.4)
+    let turns: [math.Mat3; 25] = [math.Mat3.IDENTITY; 25]
+    for j in 0..JOINTS { turns[j] = math.Mat3.from_quat(bones.at[j].rot) }
+    let mesh = s.mesh
+    w.write_stream(mesh) { mut verts, mut _ =>
+        drape(s.ties, bones, turns, stain, s.size, mut verts)
+        (s.ties.len(), s.indices.len())
+    }
+    w.set_pos(s.entity, at.pos)
+    w.set_rot(s.entity, at.rot)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn drape(ties: [Tie], b: Bones, turns: [math.Mat3; 25], stain: [f32; 25], size: f32, mut verts: [f32]) {
+    for i in 0..ties.len {
+        let t = ties[i]
+        let j = t.j.to_u64()
+        let k = t.k.to_u64()
+        let v = 1.0 - t.w
+        let p = b.at[j].pos.add(turns[j].mul_vec3(t.pj.scale(size))).scale(t.w)
+            .add(b.at[k].pos.add(turns[k].mul_vec3(t.pk.scale(size))).scale(v))
+        let n = turns[j].mul_vec3(t.nj).scale(t.w).add(turns[k].mul_vec3(t.nk).scale(v))
+        let o = i * bxr.abi.VERTEX_STRIDE
+        verts[o] = p.x
+        verts[o + 1] = p.y
+        verts[o + 2] = p.z
+        verts[o + 3] = n.x
+        verts[o + 4] = n.y
+        verts[o + 5] = n.z
+        verts[o + 6] = 0.02 + 0.96 * (stain[j] * t.w + stain[k] * v)
+        verts[o + 7] = 0.5
+    }
+}
+
+// ── Carving ────────────────────────────────────────────────────────────────────────────────────
+
+/// The skin of a right hand at rest.
+priv fn carve(grain: f32) -> (Vec<Tie>, Vec<u32>) {
+    let rest = made_up(bxr.input.Pose.IDENTITY, 1.0, Curl { index: 0.06, rest: 0.06, thumb: 0.10, spread: 0.13 })
+    let nx = (BLOCK.x / grain).to_u64()
+    let ny = (BLOCK.y / grain).to_u64()
+    let nz = (BLOCK.z / grain).to_u64()
+    let lo = math.Vec3.new(-0.5 * nx.to_f32() * grain, -0.068, -0.158)
+    let field: Vec<f32> = Vec.filled(nx * ny * nz, 1.0)
+    let far = grain * LUMP.to_f32() * 0.87 + 0.008
+    for c in 0..(nz + LUMP - 1) / LUMP { for b in 0..(ny + LUMP - 1) / LUMP { for a in 0..(nx + LUMP - 1) / LUMP {
+        let first = [a * LUMP, b * LUMP, c * LUMP]
+        let mid = lo.add(math.Vec3.new(first[0].to_f32(), first[1].to_f32(), first[2].to_f32()).add(math.Vec3.splat((LUMP - 1).to_f32() * 0.5)).scale(grain))
+        let d = carved(rest, mid)
+        // Deep inside is as empty of skin as far outside.
+        if d.abs() > far { if d > 0.0 { continue } }
+        for z in first[2]..std.num.min(first[2] + LUMP, nz) { for y in first[1]..std.num.min(first[1] + LUMP, ny) { for x in first[0]..std.num.min(first[0] + LUMP, nx) {
+            field[(z * ny + y) * nx + x] = carved(rest, lo.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).scale(grain)))
+        } } }
+    } } }
+    // Surface nets: a vertex in every cell the skin passes through, a quad across every edge.
+    let at: Vec<u32> = Vec.filled(nx * ny * nz, 0)
+    let ties: Vec<Tie> = []
+    let indices: Vec<u32> = []
+    let steps = [1u64, nx, nx * ny]
+    for z in 0..nz - 1 { for y in 0..ny - 1 { for x in 0..nx - 1 {
+        let c = (z * ny + y) * nx + x
+        let sum = math.Vec3.ZERO
+        let n: f32 = 0.0
+        for e in 0..12u64 {
+            let axis = e / 4
+            let u = (axis + 1) % 3
+            let v = (axis + 2) % 3
+            let corner = [0u64, 0, 0]
+            corner[u] = e & 1
+            corner[v] = (e >> 1) & 1
+            let i = c + corner[0] + corner[1] * nx + corner[2] * nx * ny
+            let a = field[i]
+            let b = field[i + steps[axis]]
+            if (a < 0.0) == (b < 0.0) { continue }
+            let p = [corner[0].to_f32(), corner[1].to_f32(), corner[2].to_f32()]
+            p[axis] = a / (a - b)
+            sum = sum.add(math.Vec3.new(p[0], p[1], p[2]))
+            n += 1.0
+        }
+        if n == 0.0 { continue }
+        let p = lo.add(math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32()).add(sum.scale(1.0 / n)).scale(grain))
+        // One step onto the true surface takes the grid's steps out.
+        let normal = lean(rest, p)
+        let q = p.sub(normal.scale(carved(rest, p)))
+        at[c] = ties.len().to_u32() + 1
+        ties.push(tie(rest, q, lean(rest, q)))
+    } } }
+    for z in 1..nz - 1 { for y in 1..ny - 1 { for x in 1..nx - 1 {
+        let c = (z * ny + y) * nx + x
+        for axis in 0..3u64 {
+            let inside = field[c] < 0.0
+            if inside == (field[c + steps[axis]] < 0.0) { continue }
+            let u = steps[(axis + 1) % 3]
+            let v = steps[(axis + 2) % 3]
+            let q = [at[c - u - v], at[c - v], at[c], at[c - u]]
+            if q[0] == 0 || q[1] == 0 || q[2] == 0 || q[3] == 0 { continue }
+            let order = if inside { [0u64, 1, 2, 0, 2, 3] } else { [0u64, 2, 1, 0, 3, 2] }
+            for k in order { indices.push(q[k] - 1) }
+        }
+    } } }
+    (ties, indices)
+}
+
+/// The smaller of two distances, with the corner between them filled in over `k`.
+priv fn blend(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - (a - b).abs(), 0.0) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+priv fn carved(b: Bones, p: math.Vec3) -> f32 {
+    let parts: [f32; 6] = [1.0; 6]
+    for i in 0..HAND_STICKS {
+        let l = limb(i)
+        let d = to_limb(p, b.pos(l.from), b.pos(l.to), l.a, l.b)
+        let k = finger_of(i)
+        parts[k] = blend(parts[k], d, if k == 5 { 0.018 } else { 0.004 })
+    }
+    // The heel of the hand, and a wrist to end on.
+    let w = b.at[0]
+    let heel = to_limb(p, w.pos, w.point(math.Vec3.new(0.0, 0.0, 0.049)), 0.0215, 0.0205)
+    let flat = b.at[0].rot.conjugate().mul_vec3(p.sub(w.pos))
+    heel = std.f32.max(heel, flat.y.abs() - 0.0175)
+    let palm = blend(parts[5], heel, 0.022)
+    let d: f32 = 1.0
+    for k in 0..5u64 { d = std.f32.min(d, blend(parts[k], palm, 0.011)) }
+    d
+}
+
+/// Which way the surface faces.
+priv fn lean(b: Bones, p: math.Vec3) -> math.Vec3 {
+    let e: f32 = 0.0012
+    math.Vec3.new(
+        carved(b, p.add(math.Vec3.new(e, 0.0, 0.0))) - carved(b, p.sub(math.Vec3.new(e, 0.0, 0.0)))
+        carved(b, p.add(math.Vec3.new(0.0, e, 0.0))) - carved(b, p.sub(math.Vec3.new(0.0, e, 0.0)))
+        carved(b, p.add(math.Vec3.new(0.0, 0.0, e))) - carved(b, p.sub(math.Vec3.new(0.0, 0.0, e))),
+    ).normalize_or_zero()
+}
+
+/// Hangs a vertex on the two joints whose limbs are nearest.
+priv fn tie(b: Bones, p: math.Vec3, n: math.Vec3) -> Tie {
+    let near: f32 = 1.0
+    let next: f32 = 1.0
+    let j: u64 = 0
+    let k: u64 = 0
+    for i in 0..HAND_STICKS + 1 {
+        // The wrist's own piece, then every limb.
+        let l = if i == HAND_STICKS { Limb { from: 0, to: 0, a: 0.021, b: 0.021 } } else { limb(i) }
+        let d = to_limb(p, b.pos(l.from), b.pos(l.to), l.a, l.b)
+        if d < near {
+            next = near
+            k = j
+            near = d
+            j = l.from
+        } else if d < next {
+            next = d
+            k = l.from
+        }
+    }
+    // Within a few millimetres of both, a vertex belongs half to each.
+    let w = 0.5 + 0.5 * std.f32.clamp((next - near) / 0.0065, 0.0, 1.0)
+    let a = b.at[j]
+    let c = b.at[k]
+    Tie {
+        j: j.to_u32(), k: k.to_u32(), w
+        pj: a.rot.conjugate().mul_vec3(p.sub(a.pos)), nj: a.rot.conjugate().mul_vec3(n)
+        pk: c.rot.conjugate().mul_vec3(p.sub(c.pos)), nk: c.rot.conjugate().mul_vec3(n)
+    }
+}

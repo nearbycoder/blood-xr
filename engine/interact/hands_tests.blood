@@ -1,0 +1,124 @@
+namespace bxr.interact
+
+/// Both hands in VR with controllers, a little in front.
+priv fn held(mut b: Vec<f32>, trigger: f32, squeeze: f32) {
+    b[bxr.abi.IN_MODE] = bxr.abi.MODE_VR.to_f32()
+    b[bxr.abi.IN_DT] = 1.0 / 72.0
+    b[bxr.abi.IN_HEAD + 1] = 1.6
+    b[bxr.abi.IN_HEAD + 6] = 1.0
+    for i in 0..2u64 {
+        let h = bxr.abi.IN_HANDS + i * bxr.abi.HAND_STRIDE
+        b[h + bxr.abi.HAND_KIND] = bxr.abi.HAND_CONTROLLER.to_f32()
+        b[h + bxr.abi.HAND_TRACKED] = (bxr.abi.TRACKED_GRIP | bxr.abi.TRACKED_AIM).to_f32()
+        for at in [bxr.abi.HAND_GRIP, bxr.abi.HAND_AIM] {
+            b[h + at] = bxr.input.side(i) * 0.2
+            b[h + at + 1] = 1.2
+            b[h + at + 2] = -0.4
+            b[h + at + 6] = 1.0
+        }
+        b[h + bxr.abi.HAND_TRIGGER] = trigger
+        b[h + bxr.abi.HAND_SQUEEZE] = squeeze
+    }
+}
+
+struct Wearer { w: bxr.World, h: Hands, t: bxr.input.Tracker, b: Vec<f32> }
+
+priv fn Wearer.new() -> Wearer {
+    let w = bxr.World.new()
+    let skin = w.material(bxr.Material {})
+    let look = Look.new(mut w)
+    let h = Hands.new(mut w, skin, look)
+    let b: Vec<f32> = Vec.filled(bxr.abi.IN_WORDS, 0.0)
+    held(mut b, 0.0, 0.0)
+    Wearer { w, h, t: bxr.input.Tracker.new(), b }
+}
+
+priv fn Wearer.go(mut p: Wearer, frames: u64, offer: f32 = 0.0) {
+    for _ in 0..frames {
+        let f = bxr.input.Frame.decode(p.b)
+        p.w.begin()
+        p.t.update(f)
+        p.h.draw(mut p.w, p.t, f)
+        if offer > 0.0 { p.w.offer(1, offer) }
+    }
+}
+
+/// How far the tip of a first finger is from the wrist, in the hand it is drawn on now.
+priv fn reach_of(h: Hands, i: u64) -> f32 {
+    let b = made_up(bxr.input.Pose.IDENTITY, bxr.input.side(i), h.curl[i])
+    b.pos(9).distance(b.pos(0))
+}
+
+test "a hand is one closed skin, and the left one is the right one in a mirror" {
+    let w = bxr.World.new()
+    let m = w.material(bxr.Material {})
+    let (l, r) = skins(mut w, m)
+    assert l.vertex_count() == r.vertex_count() && l.vertex_count() > 1400 && l.vertex_count() < 2800
+    assert l.indices.len() == r.indices.len() && l.indices.len() > 8000
+    let n = r.ties.len()
+    for s in [l.indices.clone(), r.indices.clone()] {
+        // Every edge of a closed skin is walked once each way.
+        let edges: Vec<u64> = []
+        for t in 0..s.len() / 3 { for k in 0..3u64 { edges.push(s[t * 3 + k].to_u64() * n + s[t * 3 + (k + 1) % 3].to_u64()) } }
+        edges.sort_unstable()
+        for e in edges { let _ = edges.binary_search(e % n * n + e / n)? }
+    }
+    for i in 0..l.ties.len() { assert l.ties[i].pj.x == -r.ties[i].pj.x && l.ties[i].pj.y == r.ties[i].pj.y }
+}
+
+test "somebody with controllers sees both hands, and on a page there are none" {
+    let p = Wearer.new()
+    p.go(4)
+    assert p.h.shown(0) && p.h.shown(1)
+    assert p.w.shown(p.h.skins.0.entity) && p.w.shown(p.h.cuffs[1])
+    // Where the controller is.
+    assert p.w.pos(p.h.skins.1.entity).distance(math.Vec3.new(0.2, 1.2, -0.4)) < 0.03
+    p.b[bxr.abi.IN_MODE] = bxr.abi.MODE_AR.to_f32()
+    p.go(2)
+    assert !p.w.shown(p.h.skins.0.entity)
+    p.b[bxr.abi.IN_MODE] = bxr.abi.MODE_FLAT.to_f32()
+    p.go(2)
+    assert !p.w.shown(p.h.skins.1.entity)
+}
+
+test "fingers follow the buttons, and close around a tool" {
+    let p = Wearer.new()
+    p.go(40)
+    let open = reach_of(p.h, 1)
+    held(mut p.b, 1.0, 1.0)
+    p.go(40)
+    let fist = reach_of(p.h, 1)
+    assert fist < open - 0.03
+    held(mut p.b, 0.0, 0.0)
+    p.h.tool[1] = true
+    p.go(40)
+    assert p.h.shown(1) && p.h.curl[1].rest > 0.8 && p.h.curl[0].rest < 0.5
+}
+
+test "a ray shows what a press would use, and only then" {
+    let p = Wearer.new()
+    p.go(4)
+    assert !p.h.beams[1].shown
+    p.go(4, 3.0)
+    assert p.h.beams[1].shown && !p.h.beams[0].shown
+    assert p.w.pos(p.h.beams[1].reticle).distance(math.Vec3.new(0.2, 1.2, -3.4)) < 0.05
+    assert p.w.shown(p.h.beams[1].parts[0])
+    // A gun shows where it points by itself.
+    p.h.tool[1] = true
+    p.go(2, 3.0)
+    assert !p.w.shown(p.h.beams[1].parts[0]) && p.w.shown(p.h.beams[1].reticle)
+    p.go(3)
+    assert !p.h.beams[1].shown && !p.w.shown(p.h.beams[1].reticle)
+}
+
+test "hands don't allocate" {
+    let p = Wearer.new()
+    p.go(30, 3.0)
+    held(mut p.b, 0.7, 0.3)
+    let f = bxr.input.Frame.decode(p.b)
+    p.w.begin()
+    p.t.update(f)
+    let before = std.perf.heap_allocs()
+    for _ in 0..30u64 { p.h.draw(mut p.w, p.t, f) }
+    assert std.perf.heap_allocs() == before
+}

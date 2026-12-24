@@ -1,0 +1,139 @@
+/// The skeleton of a hand: the wearer's own joints, or one made up from what a controller's buttons say.
+namespace bxr.interact
+
+/// Joints of a hand, numbered as WebXR does. See `bxr.input`.
+const JOINTS: u64 = bxr.abi.JOINT_COUNT
+/// Sticks a hand is made of: fingers, then the palm.
+pub const HAND_STICKS: u64 = 19
+
+/// Every joint's place and turn. -Z runs towards the fingertip and +Y out of the back of the hand.
+@derive(Copy)
+pub struct Bones { pub at: [bxr.input.Pose; 25] = [bxr.input.Pose.IDENTITY; 25] }
+
+pub fn Bones.pos(b: Bones, joint: u64) -> math.Vec3 { b.at[joint].pos }
+
+/// The middle of the palm, on its skin.
+pub fn Bones.palm(b: Bones) -> math.Vec3 {
+    let mid = b.at[10].pos.lerp(b.at[11].pos, 0.62)
+    mid.add(b.at[10].rot.mul_vec3(math.Vec3.new(0.0, -0.016, 0.0)))
+}
+
+/// How a made-up hand is held, each from 0 for open to 1 for closed.
+@derive(Copy)
+pub struct Curl {
+    pub index: f32 = 0.12
+    pub rest: f32 = 0.16
+    pub thumb: f32 = 0.15
+    /// Fingers apart, in radians from one to the next.
+    pub spread: f32 = 0.05
+}
+
+/// A skeleton for `side` (-1 left, 1 right) whose palm is at `palm`, fingers along its -Z.
+pub fn made_up(palm: bxr.input.Pose, side: f32, h: Curl) -> Bones {
+    let b = Bones {}
+    b.at[0] = palm.compose(bxr.input.Pose { pos: math.Vec3.new(0.0, 0.002, 0.066), rot: math.Quat.IDENTITY })
+    // Thumb, from its root by the wrist.
+    let t = std.f32.clamp(h.thumb, 0.0, 1.0)
+    let out = math.Quat.from_rotation_y(side * (0.95 - 0.35 * t)).mul(math.Quat.from_rotation_x(-0.30 - 0.35 * t))
+    chain(mut b, palm, 1, math.Vec3.new(-side * 0.022, -0.006, 0.044), out.mul(math.Quat.from_rotation_z(side * 0.9))
+        [0.046, 0.034, 0.026, 0.0], [0.1 + 0.3 * t, 0.12 + 0.75 * t, 0.0])
+    let across = [-0.0235f32, -0.0020, 0.0185, 0.0375]
+    let long = [0.060f32, 0.060, 0.055, 0.049]
+    let one = [0.042f32, 0.047, 0.043, 0.034]
+    let two = [0.025f32, 0.029, 0.027, 0.020]
+    let tip = [0.021f32, 0.022, 0.022, 0.019]
+    for i in 0..4u64 {
+        let c = std.f32.clamp(if i == 0 { h.index } else { h.rest + (i.to_f32() - 2.0) * 0.04 }, 0.0, 1.0)
+        // The palm's bones fan out from the wrist.
+        let fan = -side * across[i] * 4.2
+        let turn = math.Quat.from_rotation_y(fan * 0.55)
+        let root = math.Vec3.new(side * across[i] * 0.55, 0.002 - (i.to_f32() - 1.2).abs() * 0.0018, 0.036)
+        chain(mut b, palm, 5 + i * 5, root, turn, [long[i], one[i], two[i], tip[i]], [c * 1.45, c * 1.75, c * 1.05])
+        // Spread at the knuckle, about the palm's own up.
+        let k = 6 + i * 5
+        let up = palm.rot.mul_vec3(math.Vec3.Y)
+        let swing = math.Quat.from_axis_angle(up, -side * (i.to_f32() - 1.3) * h.spread * (1.0 - c))
+        let pivot = b.at[k].pos
+        for j in k..k + 4 {
+            b.at[j].pos = pivot.add(swing.mul_vec3(b.at[j].pos.sub(pivot)))
+            b.at[j].rot = swing.mul(b.at[j].rot)
+        }
+    }
+    b
+}
+
+/// Lays joints end to end from `root`, bending down by `bends` at each after the first.
+priv fn chain(mut b: Bones, palm: bxr.input.Pose, first: u64, root: math.Vec3, turn: math.Quat, long: [f32; 4], bends: [f32; 3]) {
+    let at = palm.point(root)
+    let rot = palm.rot.mul(turn)
+    let last: u64 = if first == 1 { 3 } else { 4 }
+    for j in 0..last + 1 {
+        b.at[first + j] = bxr.input.Pose { pos: at, rot }
+        if j == last { break }
+        at = at.add(rot.mul_vec3(math.Vec3.new(0.0, 0.0, -long[j])))
+        if j + 1 < last { rot = rot.mul(math.Quat.from_rotation_x(-bends[j])) }
+    }
+}
+
+/// The hand as it really is.
+pub fn tracked(f: bxr.input.Frame, hand: u64) -> Bones {
+    let b = Bones {}
+    for j in 0..JOINTS { b.at[j] = f.joint(hand, j) }
+    b
+}
+
+/// How far the fingers curl: 0 for a flat hand, above 1 for a fist.
+pub fn Bones.curl(b: Bones) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..3u64 {
+        let first = 10 + k * 5
+        let palm = b.pos(first + 1).sub(b.pos(first)).normalize_or_zero()
+        sum += 1.0 - b.pos(first + 4).sub(b.pos(first + 1)).normalize_or_zero().dot(palm)
+    }
+    sum / 3.0
+}
+
+/// A piece of the hand between two joints, for carving and for the liquid.
+@derive(Copy)
+struct Limb { from: u64, to: u64, a: f32, b: f32 }
+
+/// Fingers first, three limbs each and two for the thumb, then the palm.
+fn limb(i: u64) -> Limb {
+    if i == 0 { return Limb { from: 2, to: 3, a: 0.0118, b: 0.0102 } }
+    if i == 1 { return Limb { from: 3, to: 4, a: 0.0100, b: 0.0082 } }
+    if i < 14 {
+        let k = (i - 2) / 3
+        let j = (i - 2) % 3
+        let thick = [1.0f32, 1.03, 0.97, 0.84]
+        let radii = [0.0098f32, 0.0086, 0.0079, 0.0066]
+        return Limb { from: 6 + k * 5 + j, to: 7 + k * 5 + j, a: radii[j] * thick[k], b: radii[j + 1] * thick[k] }
+    }
+    if i == 14 { return Limb { from: 1, to: 2, a: 0.0170, b: 0.0125 } }
+    let k = i - 15
+    let ends = [0.0126f32, 0.0128, 0.0122, 0.0110]
+    Limb { from: 5 + k * 5, to: 6 + k * 5, a: 0.0150, b: ends[k] }
+}
+
+/// Which finger a limb belongs to, 0 to 4, or 5 for the palm.
+fn finger_of(i: u64) -> u64 { if i < 2 { 0 } else if i < 14 { 1 + (i - 2) / 3 } else { 5 } }
+
+/// Distance to a stick that is thicker at one end.
+fn to_limb(p: math.Vec3, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32) -> f32 {
+    let ab = b.sub(a)
+    let t = std.f32.clamp(p.sub(a).dot(ab) / std.f32.max(ab.dot(ab), 0.000001), 0.0, 1.0)
+    p.distance(a.add(ab.scale(t))) - (ra + (rb - ra) * t)
+}
+
+/// One of the sticks, both ends and a radius, for physics or a liquid to feel. `size` is `Skin.size`.
+pub fn Bones.stick(b: Bones, i: u64, size: f32 = 1.0) -> (math.Vec3, math.Vec3, f32) {
+    let l = limb(i)
+    (b.pos(l.from), b.pos(l.to), (l.a + l.b) * 0.5 * size)
+}
+
+/// The joint at the far end of a stick.
+pub fn stick_joint(i: u64) -> u64 { limb(i).to }
+
+/// A hand around a controller: its palm where the controller is held, along the way it points.
+pub fn around_controller(grip: bxr.input.Pose, aim: bxr.input.Pose, side: f32, h: Curl) -> Bones {
+    made_up(bxr.input.Pose { pos: grip.point(math.Vec3.new(0.0, -0.01, 0.0)), rot: aim.rot }, side, h)
+}

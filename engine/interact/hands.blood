@@ -1,0 +1,155 @@
+/// The visitor's hands, in any world: a smooth hand that follows the fingers of a bare one, or holds the
+/// controller and closes with its buttons. A ray comes out of it when a press would do something.
+///
+/// ```blood
+/// hands: bxr.interact.Hands.new(mut w, skin, look)
+/// g.hands.draw(mut w, g.tracker, f)          // every frame, after the tracker
+/// g.hands.tool[1] = true                     // the right hand holds something of yours
+/// ```
+///
+/// Nobody can see their own hands in VR unless the world draws them, so keep this when hands get tools: a
+/// tool is held in a hand. In AR the real ones are in view, and a page has none.
+namespace bxr.interact
+
+/// Metres from where the hand starts to where its cuff sits.
+const CUFF_AT: f32 = 0.034
+/// How fast made-up fingers follow the buttons, per second.
+const FOLLOW: f32 = 26.0
+/// Under this there is no room for a ray: the thing is at the fingers.
+const AT_HAND: f32 = 0.08
+const IDLE: u32 = 0xffff_ffff
+const ACTIVE: u32 = 0xffff_d080
+
+pub struct Hands {
+    /// Whether a hand is drawn at all. Take one out only if something else shows where it is.
+    pub on: [bool; 2] = [true; 2]
+    /// Hands that hold a tool, such as a gun. The fingers close around it at the grip, the trigger is the
+    /// tool's, and there is a ring where a press would do something but no ray.
+    pub tool: [bool; 2] = [false; 2]
+    /// Rays and rings to what can be used. See `World.offer`.
+    pub rays: bool = true
+    pub cues: Cues = Cues {}
+    priv skins: (Skin, Skin)
+    priv cuffs: [bxr.Entity; 2]
+    priv beams: Vec<Beam>
+    priv curl: [Curl; 2] = [Curl {}; 2]
+    /// The fingers that the skin was last put on, for hands that are made up.
+    priv worn: [Curl; 2] = [Curl { index: -1.0 }; 2]
+    priv lit: [bool; 2] = [false; 2]
+    priv seen: [bool; 2] = [false; 2]
+}
+
+/// `skin` is what they are made of. Name that material "hands", and people can have them in another colour.
+pub fn Hands.new(mut w: bxr.World, skin: bxr.MaterialId, look: Look, grain: f32 = GRAIN) -> Hands {
+    let brass = w.material(bxr.Material { color: math.Vec3.new(0.92, 0.58, 0.25), roughness: 0.28, metallic: 1.0 })
+    let cuff = w.mesh(cuff_mesh())
+    let beams: Vec<Beam> = []
+    let cuffs = [spawn_hidden(mut w, cuff, brass), spawn_hidden(mut w, cuff, brass)]
+    for i in 0..2u64 {
+        w.set_pickable(cuffs[i], false)
+        let b = Beam.new(mut w, look)
+        for e in b.parts { w.set_pickable(e, false) }
+        w.set_pickable(b.reticle, false)
+        beams.push(b)
+    }
+    Hands { skins: skins(mut w, skin, grain), cuffs, beams }
+}
+
+/// A band to end the wrist on, along Z.
+priv fn cuff_mesh() -> bxr.geo.Mesh {
+    bxr.geo.lathe([
+        math.Vec2.new(0.0246, -0.006), math.Vec2.new(0.0268, -0.0045), math.Vec2.new(0.0256, -0.002), math.Vec2.new(0.0256, 0.002)
+        math.Vec2.new(0.0268, 0.0045), math.Vec2.new(0.0246, 0.006), math.Vec2.new(0.0, 0.006), math.Vec2.new(0.0, -0.006), math.Vec2.new(0.0246, -0.006)
+    ], 26).transformed(math.Transform.from_scale_rotation_translation(math.Vec3.ONE, math.Quat.from_rotation_x(std.f32.HALF_PI), math.Vec3.ZERO))
+}
+
+/// Whether a hand is drawn now.
+pub fn Hands.shown(h: Hands, hand: u64) -> bool { h.seen[hand] }
+
+/// How a hand that holds a controller has its fingers, in this frame.
+priv fn wanted(s: bxr.input.HandState, tool: bool, points: bool) -> Curl {
+    let pull = std.f32.clamp(s.select.value, 0.0, 1.0)
+    let squeeze = std.f32.clamp(s.grab.value, 0.0, 1.0)
+    if tool { return Curl { index: 0.42 + 0.30 * pull, rest: 0.86, thumb: 0.75, spread: 0.0 } }
+    // The first finger is straight when there is something to press.
+    let index = if points { 0.03 } else { 0.24 }
+    Curl { index: index + (0.80 - index) * pull, rest: 0.36 + 0.50 * squeeze, thumb: 0.28 + 0.50 * std.f32.max(squeeze, pull * 0.7), spread: 0.04 * (1.0 - squeeze) }
+}
+
+priv fn Curl.toward(a: Curl, b: Curl, k: f32) -> Curl {
+    Curl {
+        index: a.index + (b.index - a.index) * k, rest: a.rest + (b.rest - a.rest) * k
+        thumb: a.thumb + (b.thumb - a.thumb) * k, spread: a.spread + (b.spread - a.spread) * k
+    }
+}
+
+priv fn Curl.far(a: Curl, b: Curl) -> f32 {
+    std.f32.max(std.f32.max((a.index - b.index).abs(), (a.rest - b.rest).abs()), std.f32.max((a.thumb - b.thumb).abs(), (a.spread - b.spread).abs()))
+}
+
+pub fn Hands.draw(mut h: Hands, mut w: bxr.World, t: bxr.input.Tracker, f: bxr.input.Frame) {
+    for i in 0..2u64 {
+        let s = t.hands[i]
+        let far = if s.live && h.rays && f.dt > 0.0 { w.offer_of(i) } else { 0.0 }
+        let bare = s.source == .Hand && f.has_joints(i)
+        let show = f.mode == bxr.abi.MODE_VR && s.live && h.on[i] && (bare || s.source == .Controller)
+        let entity = if i == 0 { h.skins.0.entity } else { h.skins.1.entity }
+        if show != h.seen[i] {
+            h.seen[i] = show
+            w.set_shown(entity, show)
+            w.set_shown(h.cuffs[i], show)
+        }
+        if show { h.pose(mut w, s, f, i, bare, far > 0.0) }
+        h.point(mut w, s, f, i, far)
+    }
+}
+
+priv fn Hands.pose(mut h: Hands, mut w: bxr.World, s: bxr.input.HandState, f: bxr.input.Frame, i: u64, bare: bool, points: bool) {
+    let size: f32 = 1.0
+    let wrist = bxr.input.Pose.IDENTITY
+    if bare {
+        // In the hand's own space, so that a rounding far from the middle of a world can't shake the fingers.
+        let at = bxr.input.Pose { pos: f.joint_pos(i, 0), rot: math.Quat.IDENTITY }
+        let b = tracked(f, i)
+        for j in 0..JOINTS { b.at[j].pos = b.at[j].pos.sub(at.pos) }
+        if i == 0 { h.skins.0.wear(mut w, b, at); size = h.skins.0.size } else { h.skins.1.wear(mut w, b, at); size = h.skins.1.size }
+        wrist = f.joint(i, 0)
+        h.worn[i].index = -1.0
+    } else {
+        let k = 1.0 - std.f32.exp(-FOLLOW * std.f32.min(f.dt, 0.1))
+        h.curl[i] = h.curl[i].toward(wanted(s, h.tool[i], points), k)
+        let side = bxr.input.side(i)
+        let palm = bxr.input.Pose { pos: s.grip.point(math.Vec3.new(0.0, -0.01, 0.0)), rot: s.aim.rot }
+        let entity = if i == 0 { h.skins.0.entity } else { h.skins.1.entity }
+        // A hand that is only carried about needs no new skin.
+        if h.curl[i].far(h.worn[i]) > 0.004 {
+            h.worn[i] = h.curl[i]
+            let b = made_up(bxr.input.Pose.IDENTITY, side, h.curl[i])
+            if i == 0 { h.skins.0.wear(mut w, b, palm) } else { h.skins.1.wear(mut w, b, palm) }
+        }
+        w.set_pos(entity, palm.pos)
+        w.set_rot(entity, palm.rot)
+        wrist = palm.compose(bxr.input.Pose { pos: math.Vec3.new(0.0, 0.002, 0.066), rot: math.Quat.IDENTITY })
+    }
+    w.set_pos(h.cuffs[i], wrist.point(math.Vec3.new(0.0, 0.0, CUFF_AT * size)))
+    w.set_rot(h.cuffs[i], wrist.rot)
+    w.set_scale(h.cuffs[i], math.Vec3.new(size, size * 0.84, size))
+}
+
+/// The way to what a press would use.
+priv fn Hands.point(mut h: Hands, mut w: bxr.World, s: bxr.input.HandState, f: bxr.input.Frame, i: u64, far: f32) {
+    let lit = far > 0.0
+    if lit && !h.lit[i] { h.cues.play(mut w, .Hover, i.to_u32(), s.aim.point(math.Vec3.new(0.0, 0.0, -far))) }
+    h.lit[i] = lit
+    if far < AT_HAND || s.source == .Pointer { h.beams[i].hide(mut w); return }
+    let dir = s.aim.forward()
+    let to = s.aim.pos.add(dir.scale(far))
+    let color = if s.select.held || s.grab.held { ACTIVE } else { IDLE }
+    if s.source == .Mouse || h.tool[i] {
+        for e in h.beams[i].parts { w.set_shown(e, false) }
+        h.beams[i].mark(mut w, f.head.pos, to, f.head.pos.sub(to).normalize_or_zero(), color, s.select.held)
+        h.beams[i].shown = true
+    } else {
+        h.beams[i].show(mut w, f.head.pos, s.aim.pos.lerp(to, std.f32.min(0.06 / far, 0.5)), to, dir.neg(), color, s.select.held)
+    }
+}
