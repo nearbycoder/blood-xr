@@ -87,7 +87,7 @@ pub fn Feel.step(mut f: Feel, a: Arm, want: bxr.input.Pose, two: bool, dt: f32) 
     let far = pos.sub(to.pos)
     if far.length() > 0.05 { pos = to.pos.add(far.scale(0.05 / far.length())); f.at.value = pos }
 
-    f.recover(two, dt)
+    f.recover(a.mass, two, dt)
     let held = bxr.input.Pose { pos, rot }
     let held = tip(a, held, f.kick.x, f.kick.y, f.kick.z)
     held.pos = held.pos.add(held.rot.mul_vec3(math.Vec3.Z).scale(f.back))
@@ -108,17 +108,27 @@ priv fn tip(a: Arm, p: bxr.input.Pose, up: f32, left: f32 = 0.0, roll: f32 = 0.0
     bxr.input.Pose { pos: p.point(wrist).sub(rot.mul_vec3(wrist)), rot }
 }
 
-/// Springs back from a shot.
-priv fn Feel.recover(mut f: Feel, two: bool, dt: f32) {
-    let hz: f32 = if f.shouldered { 4.2 } else if two { 4.6 } else { 3.1 }
-    let k = hz * std.f32.TAU
+/// How fast somebody finds the sights again, in radians a second.
+const EYES: f32 = 0.16
+
+/// Springs back from a shot. It jumps up as fast as the shot throws it, and comes down as fast as somebody
+/// brings it: slowly with one hand, and more slowly the heavier it is. So quick shots climb, and a second hand
+/// is worth having.
+fn Feel.recover(mut f: Feel, mass: f32, two: bool, dt: f32) {
+    let up: f32 = if f.shouldered { 4.2 } else if two { 4.6 } else { 3.1 }
+    let down = (if f.shouldered { 3.8 } else if two { 3.4 } else { 2.3 }) / std.f32.sqrt(0.65 + 0.4 * mass)
     let n: u64 = 4
     let h = dt / n.to_f32()
     for _ in 0..n {
-        f.kick_speed = f.kick_speed.add(f.kick.scale(-k * k * h)).scale(1.0 - 2.0 * 0.62 * k * h)
+        let rising = f.kick_speed.x > 0.0
+        let k = (if rising { up } else { down }) * std.f32.TAU
+        f.kick_speed = f.kick_speed.add(f.kick.scale(-k * k * h)).scale(1.0 - 2.0 * (if rising { 0.62 } else { 0.80 }) * k * h)
         f.kick = f.kick.add(f.kick_speed.scale(h))
-        f.back_speed += -f.back * k * k * 1.6 * h
-        f.back_speed *= 1.0 - 2.0 * 0.8 * k * h
+        // Eyes bring the last of it back to the sights, sooner than a spring would creep there.
+        if !rising { f.kick = f.kick.scale(1.0 - std.f32.min(EYES * h / std.f32.max(f.kick.length(), 0.0001), 1.0)) }
+        let b = (up + down) * 0.5 * std.f32.TAU
+        f.back_speed += -f.back * b * b * 1.6 * h
+        f.back_speed *= 1.0 - 2.0 * 0.8 * b * h
         f.back += f.back_speed * h
     }
 }
@@ -129,11 +139,16 @@ pub fn push_of(r: Round) -> f32 { r.mass * r.speed + r.powder * 1250.0 }
 /// The push of a shot. `luck` is from -1 to 1 twice over: no two are alike.
 pub fn Feel.shoot(mut f: Feel, a: Arm, two: bool, luck: math.Vec2, strength: f32) {
     let p = push_of(a.round) * (1.0 - a.soft) * strength
-    let over = a.muzzle.y - a.grip.pos.y
+    // A tall grip is not all lever: the hand sits high on it.
+    let over = std.f32.min(a.muzzle.y - a.grip.pos.y, 0.08)
     let arm = a.center.sub(a.grip.pos).length()
     // What turns with it: the gun, and as much of the hands and shoulder as hold it.
     let stiff = a.mass * (arm * arm + 0.016) + (if f.shouldered { 0.34 } else if two { 0.021 } else { 0.0125 })
-    let turn = std.f32.min(p * over / stiff, 17.0)
+    // A long gun levers against whoever holds it away from the shoulder.
+    let lever: f32 = if !a.long { 1.0 } else if f.shouldered { 1.85 } else if two { 1.7 } else { 2.6 }
+    let turn = std.f32.min(p * over / stiff * lever, 17.0)
+    // However fast one shoots, wrists only bend so far.
+    if f.kick.x > 0.55 { turn *= 0.2 }
     f.kick_speed = f.kick_speed.add(v3(turn, turn * 0.22 * luck.x + turn * 0.05, turn * 0.16 * luck.y))
     f.back_speed += p / (a.mass + (if f.shouldered { 4.5 } else if two { 2.6 } else { 1.7 }))
 }
