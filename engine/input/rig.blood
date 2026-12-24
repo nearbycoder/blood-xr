@@ -8,59 +8,75 @@ pub struct Rig {
     pub pos: math.Vec3 = math.Vec3.ZERO
     /// Turn about +Y in radians, counter-clockwise seen from above.
     pub yaw: f32 = 0.0
+    /// World metres to one of the room's. At 0.1 the player is a tenth of their size: their eyes are closer
+    /// together, and a step takes them a tenth as far. Change it in the dark, never in view.
+    pub size: f32 = 1.0
 }
 
 pub fn Rig.rot(r: Rig) -> math.Quat { math.Quat.from_rotation_y(r.yaw) }
 
-pub fn Rig.point_to_world(r: Rig, p: math.Vec3) -> math.Vec3 { r.pos.add(r.rot().mul_vec3(p)) }
-pub fn Rig.point_to_room(r: Rig, p: math.Vec3) -> math.Vec3 { r.rot().conjugate().mul_vec3(p.sub(r.pos)) }
+pub fn Rig.point_to_world(r: Rig, p: math.Vec3) -> math.Vec3 { r.pos.add(r.rot().mul_vec3(p.scale(r.size))) }
+pub fn Rig.point_to_room(r: Rig, p: math.Vec3) -> math.Vec3 { r.rot().conjugate().mul_vec3(p.sub(r.pos)).scale(1.0 / r.size) }
 
 /// A tracked pose in world space.
 pub fn Rig.to_world(r: Rig, p: Pose) -> Pose {
-    Pose { pos: r.pos, rot: r.rot() }.compose(p)
+    Pose { pos: r.pos, rot: r.rot() }.compose(Pose { pos: p.pos.scale(r.size), rot: p.rot })
 }
 
 /// A world pose as the headset would have tracked it.
 pub fn Rig.to_room(r: Rig, p: Pose) -> Pose {
-    Pose { pos: r.pos, rot: r.rot() }.relative(p)
+    let at = Pose { pos: r.pos, rot: r.rot() }.relative(p)
+    Pose { pos: at.pos.scale(1.0 / r.size), rot: at.rot }
 }
 
-/// A view matrix of the room as one of the world.
+/// A view matrix of the room as one of the world. It only turns and moves, whatever the rig's size: what
+/// changes with size is where the eye stands.
 pub fn Rig.view_to_world(r: Rig, view: math.Mat4) -> math.Mat4 {
-    view.mul(r.rot().conjugate().to_mat4().mul(math.Mat4.from_translation(r.pos.neg())))
+    pushed(view, r.size).mul(r.rot().conjugate().to_mat4().mul(math.Mat4.from_translation(r.pos.neg())))
 }
 
 /// A view matrix of the world as one of the room.
 pub fn Rig.view_to_room(r: Rig, view: math.Mat4) -> math.Mat4 {
-    view.mul(math.Mat4.from_rotation_translation(r.rot(), r.pos))
+    pushed(view.mul(math.Mat4.from_rotation_translation(r.rot(), r.pos)), 1.0 / r.size)
+}
+
+/// A matrix that moves `k` times as far.
+priv fn pushed(m: math.Mat4, k: f32) -> math.Mat4 {
+    let out = m
+    out.w_axis = math.Vec4.new(m.w_axis.x * k, m.w_axis.y * k, m.w_axis.z * k, 1.0)
+    out
 }
 
 /// Rewrites a decoded frame so everything in it is in world space. The host's exports do this once
 /// per frame, before the experience sees the frame.
 pub fn Rig.apply(r: Rig, mut f: Frame) {
     f.rig = r
-    if r.pos == math.Vec3.ZERO && r.yaw == 0.0 { return }
+    if r.pos == math.Vec3.ZERO && r.yaw == 0.0 && r.size == 1.0 { return }
     let q = r.rot()
     f.head = r.to_world(f.head)
     for i in 0..2u64 {
         f.views[i].view = r.view_to_world(f.views[i].view)
+        // The near and far planes come closer with the eye, or a small player couldn't see their own hands.
+        f.views[i].proj.w_axis.z *= r.size
         f.pointers[i].pose = r.to_world(f.pointers[i].pose)
         if f.has_joints(i) {
             for j in 0..bxr.abi.JOINT_COUNT {
                 let joint = r.to_world(f.joint(i, j))
                 put_pose(mut f.joint_words, joint_word(i, j), joint)
+                f.joint_words[joint_word(i, j) + 7] *= r.size
             }
         }
         let h = f.hands[i]
         h.grip = r.to_world(h.grip)
         h.aim = r.to_world(h.aim)
-        h.linear_vel = q.mul_vec3(h.linear_vel)
+        h.linear_vel = q.mul_vec3(h.linear_vel).scale(r.size)
         h.angular_vel = q.mul_vec3(h.angular_vel)
         f.hands[i] = h
     }
     for i in 0..f.plane_count {
         let plane = r.to_world(f.plane(i).pose)
         put_pose(mut f.plane_words, i * bxr.abi.PLANE_STRIDE, plane)
+        for k in 7..9u64 { f.plane_words[i * bxr.abi.PLANE_STRIDE + k] *= r.size }
     }
     f.light.dir = q.mul_vec3(f.light.dir)
 }
@@ -89,6 +105,8 @@ pub fn write_views(f: Frame, mut out: [f32]) {
         put_column(mut out, to + 4, v.y_axis)
         put_column(mut out, to + 8, v.z_axis)
         put_column(mut out, to + 12, v.w_axis)
+        // The one part of the projection that a rig's size changes.
+        out[to + 16 + 14] = f.views[i].proj.w_axis.z
     }
 }
 
