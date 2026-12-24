@@ -39,7 +39,7 @@ const ROOT_Z: [f32; 5] = [0.040, -0.016, -0.019, -0.016, -0.010]
 pub struct Hands {
     /// Straight lengths of finger, those that bend, and the ends.
     priv fingers: Vec<Pen>
-    /// For each hand: the glove without its fingers, and the sleeve.
+    /// For each hand: the glove without its fingers, and the sleeve below and above the elbow.
     priv solid: Vec<bxr.Entity>
     /// The first of the pictures they wear, and whether those have come. Without them all this is white.
     priv pictures: u32
@@ -48,6 +48,8 @@ pub struct Hands {
     /// Where each hand was drawn.
     pub at: [bxr.input.Pose; 2] = [bxr.input.Pose.IDENTITY; 2]
     priv seen: [bool; 2] = [false; 2]
+    /// Every straight bit of the hands that were drawn, with how thick it is: what shades the bench.
+    pub bones: Vec<(math.Vec3, math.Vec3, f32)> = []
     /// Where the eyes are, from which the shoulders follow.
     pub head: bxr.input.Pose = bxr.input.Pose.IDENTITY
 }
@@ -65,7 +67,7 @@ pub fn Hands.new(mut w: bxr.World, room: u32) -> Hands {
     w.name_material(still, "gloves")
     let solid: Vec<bxr.Entity> = []
     for side in ["left", "right"] {
-        for name in ["glove", "sleeve"] {
+        for name in ["glove", "sleeve", "sleeve"] {
             let e = w.spawn(w.load_mesh("wear/${name}-${side}.glb"), still, math.Vec3.ZERO)
             w.set_shown(e, false)
             w.set_pickable(e, false)
@@ -74,13 +76,19 @@ pub fn Hands.new(mut w: bxr.World, room: u32) -> Hands {
     }
     let fingers: Vec<Pen> = []
     for (name, count) in [("bone", 30u64), ("joint", 30), ("tip", 10)] { fingers.push(Pen.new(mut w, w.load_mesh("wear/${name}.glb"), bent, count)) }
-    Hands { fingers, solid, pictures: first }
+    let h = Hands { fingers, solid, pictures: first }
+    h.bones.reserve(80)
+    h
 }
 
 /// One length of a finger from `p` along `d`, bending by `bend` towards `inner`. Returns where it ends.
 priv fn Hands.length(mut h: Hands, mut w: bxr.World, kind: u64, pose: bxr.input.Pose, p: math.Vec3, d: math.Vec3, inner: math.Vec3, r0: f32, r1: f32, long: f32, bend: f32) -> math.Vec3 {
     h.fingers[kind].put(mut w, pose.point(p), pose.rot.mul(frame(d, inner)), v3(r0, r1, long), WHITE, bend)
-    if bend.abs() < 0.0001 { return p.add(d.scale(long)) }
+    if bend.abs() < 0.0001 {
+        let end = p.add(d.scale(long))
+        h.bones.push((pose.point(p), pose.point(end), r0))
+        return end
+    }
     let r = long / bend
     p.add(d.scale(std.f32.sin(bend) * r)).add(inner.scale((1.0 - std.f32.cos(bend)) * r))
 }
@@ -133,8 +141,8 @@ pub fn Hands.draw(mut h: Hands, mut w: bxr.World, i: u64, pose: bxr.input.Pose, 
 const UPPER: f32 = 0.29
 const FORE: f32 = 0.27
 
-/// Where the elbow must be for a wrist to be here: both bones have their length, and it hangs down and out.
-fn elbow(head: bxr.input.Pose, wrist: math.Vec3, m: f32) -> math.Vec3 {
+/// Where the elbow must be for a wrist to be here, and the shoulder: both bones have their length, and it hangs down and out.
+fn elbow(head: bxr.input.Pose, wrist: math.Vec3, m: f32) -> (math.Vec3, math.Vec3) {
     let ahead = head.rot.mul_vec3(math.Vec3.Z.neg())
     let ahead = v3(ahead.x, 0.0, ahead.z).normalize_or_zero()
     let right = v3(-ahead.z, 0.0, ahead.x)
@@ -146,7 +154,7 @@ fn elbow(head: bxr.input.Pose, wrist: math.Vec3, m: f32) -> math.Vec3 {
     let d = reach.normalize_or_zero()
     let hang = v3(0.0, -1.0, 0.0).add(right.scale(0.55 * m))
     let hang = hang.sub(d.scale(hang.dot(d))).normalize_or_zero()
-    shoulder.add(d.scale(along)).add(hang.scale(aside))
+    (shoulder.add(d.scale(along)).add(hang.scale(aside)), shoulder)
 }
 
 /// The parts that don't bend, and the sleeve.
@@ -157,14 +165,22 @@ priv fn Hands.dress(mut h: Hands, mut w: bxr.World, i: u64, pose: bxr.input.Pose
     let joint = v3(0.0318 * m, -0.0098, 0.1205)
     let wrist = pose.point(joint)
     let back = pose.rot.mul_vec3(math.Vec3.Z)
-    let way = elbow(h.head, wrist, m).sub(wrist).normalize_or_zero()
+    let (bends, shoulder) = elbow(h.head, wrist, m)
+    let way = bends.sub(wrist).normalize_or_zero()
     let turn = std.f32.acos(std.f32.clamp(back.dot(way), -1.0, 1.0))
     let axis = back.cross(way)
     let rot = if axis.length_sq() < 0.000001 { pose.rot } else { math.Quat.from_axis_angle(axis.normalize_or_zero(), std.f32.min(turn, 0.95)).mul(pose.rot) }
     let arm = bxr.input.Pose { pos: wrist.sub(rot.mul_vec3(joint)), rot }
-    for k in 0..2u64 {
-        let e = h.solid[i * 2 + k]
-        let at = if k == 1 { arm } else { pose }
+    h.bones.push((wrist, wrist.add(rot.mul_vec3(v3(0.0, 0.0, 0.24))), 0.034))
+    h.bones.push((pose.point(v3(0.031 * m, 0.016, 0.0)), wrist, 0.020))
+    h.bones.push((pose.point(v3(0.031 * m, -0.022, 0.0)), wrist, 0.020))
+    // The same cloth again from where that ends up to the shoulder, turned so that its folds aren't the same.
+    let bends = wrist.add(rot.mul_vec3(math.Vec3.Z).scale(FORE - 0.012))
+    let up = frame(shoulder.sub(bends), rot.mul_vec3(math.Vec3.Y.neg()))
+    let above = bxr.input.Pose { pos: bends.sub(up.mul_vec3(joint)), rot: up }
+    for k in 0..3u64 {
+        let e = h.solid[i * 3 + k]
+        let at = if k == 0 { pose } else if k == 1 { arm } else { above }
         w.set_pos(e, at.pos)
         w.set_rot(e, at.rot)
         if !w.shown(e) { w.set_shown(e, true) }
@@ -212,8 +228,9 @@ pub fn Hands.draw_bare(mut h: Hands, mut w: bxr.World, f: bxr.input.Frame, i: u6
 
 pub fn Hands.done(mut h: Hands, mut w: bxr.World) {
     for k in 0..h.fingers.len() { h.fingers[k].done(mut w) }
+    h.bones.clear()
     for i in 0..2u64 {
-        if !h.seen[i] { for k in 0..2u64 { let e = h.solid[i * 2 + k]; if w.shown(e) { w.set_shown(e, false) } } }
+        if !h.seen[i] { for k in 0..3u64 { let e = h.solid[i * 3 + k]; if w.shown(e) { w.set_shown(e, false) } } }
         h.seen[i] = false
     }
 }

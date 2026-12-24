@@ -3,50 +3,10 @@
 # Everything here is a tube: so many points around, so many along. Each is worked out finely, and then drawn with
 # few triangles and pictures that hold the rest. sleeve.py lets the cloth fall; the glove is drawn up below.
 import sys
-from forge import *
+from surfaces import *
 
 W, H = 1536, 1024
-rng = np.random.default_rng(11)
-colour = np.zeros((H, W, 3))
-shape = np.full((H, W, 3), 128.0)
-shape[:, :, 2] = 255
-finish = np.zeros((H, W, 3))
-
-
-def smooth(a, b, x):
-    t = np.clip((x - a) / (b - a), 0, 1)
-    return t * t * (3 - 2 * t)
-
-
-def grow(field, h, w):
-    """A field of numbers made larger, or smaller, smoothly."""
-    return np.asarray(Image.fromarray(np.asarray(field, np.float32)).resize((w, h), Image.BICUBIC), np.float64)
-
-
-def cloud(h, w, *layers, round_=True):
-    """Noise that joins up from top to bottom, with (cells down, cells across, how much) for each layer."""
-    out = np.zeros((h, w))
-    for down, across, much in layers:
-        cells = rng.normal(size=(down, across + 3))
-        cells = np.concatenate([cells[-3:], cells, cells[:3]]) if round_ else np.pad(cells, ((3, 3), (0, 0)), 'reflect')
-        big = grow(cells, int(round(h / down * (down + 6))), int(round(w / across * (across + 3))))
-        y0, x0 = int(round(h / down * 3)), int(round(w / across * 1.5))
-        out += big[y0:y0 + h, x0:x0 + w] * much
-    return out
-
-
-def soft(field, r, wrap=True):
-    """Blurred by about r dots, joined from top to bottom."""
-    pad = int(r * 3) + 1
-    f = np.concatenate([field[-pad:], field, field[:pad]]) if wrap else np.pad(field, ((pad, pad), (0, 0)), 'edge')
-    f = np.pad(f, ((0, 0), (pad, pad)), 'edge')
-    k = np.exp(-0.5 * (np.arange(-pad, pad + 1) / r) ** 2)
-    k /= k.sum()
-    n = f.shape
-    size = [n[0] + 2 * pad, n[1] + 2 * pad]
-    y = np.fft.irfft(np.fft.rfft(f, size[0], 0) * np.fft.rfft(k, size[0])[:, None], size[0], 0)[pad:pad + n[0]]
-    y = np.fft.irfft(np.fft.rfft(y, size[1], 1) * np.fft.rfft(k, size[1])[None], size[1], 1)[:, pad:pad + n[1]]
-    return y[pad:-pad, pad:-pad]
+sheet = Sheet(W, H)
 
 
 def normals(at, wrap=True):
@@ -99,16 +59,7 @@ def wear(at, relief, box, rows, cols, look, bends=False):
     lean = np.stack([(high * t).sum(2), (high * b).sum(2)], 2)
     lean *= look.get('flat', 1)
     lean *= np.minimum(1, 0.94 / np.maximum(np.linalg.norm(lean, axis=2, keepdims=True), 1e-6))
-    shape[y0:y0 + h, x0:x0 + w, :2] = 128 + lean * 127
-    colour[y0:y0 + h, x0:x0 + w] = np.clip(srgb(np.maximum(look['colour'], 0)), 0, 255)
-    finish[y0:y0 + h, x0:x0 + w, 0] = np.clip(look['open'], 0.03, 1) * 255
-    finish[y0:y0 + h, x0:x0 + w, 1] = np.clip(look['rough'], 0.1, 1) * 255
-    finish[y0:y0 + h, x0:x0 + w, 2] = 0
-    # Round the patch lies more of the same, or its edge would show as a line from afar.
-    for l in (colour, shape, finish):
-        patch = l[y0:y0 + h, x0:x0 + w]
-        l[y0 - 8:y0, x0:x0 + w], l[y0 + h:y0 + h + 8, x0:x0 + w] = patch[-8:].copy(), patch[:8].copy()
-        l[y0 - 8:y0 + h + 8, x0 - 6:x0], l[y0 - 8:y0 + h + 8, x0 + w:x0 + w + 6] = l[y0 - 8:y0 + h + 8, x0:x0 + 1], l[y0 - 8:y0 + h + 8, x0 + w - 1:x0 + w]
+    sheet.put(box, lean, look['colour'], look['open'], look['rough'])
     uv = np.stack(np.meshgrid((x0 + 0.5 + ci) / W, (y0 + ri) / H), 2)
     v = np.concatenate([P, N, uv, T, np.ones(P.shape[:2] + (1,))], 2)
     a, b, c, d = v[:-1, :-1], v[:-1, 1:], v[1:, 1:], v[1:, :-1]
@@ -118,20 +69,6 @@ def wear(at, relief, box, rows, cols, look, bends=False):
     wrong = (f * tri[:, :, NORMAL].mean(1)).sum(1) < 0
     tri[wrong] = tri[wrong][:, ::-1]
     return tri[np.linalg.norm(f, axis=1) > 1e-10]
-
-
-def hollows(relief, *layers):
-    """How open each dot is, from how far it lies below what is round it: (dots, how much a millimetre counts)."""
-    out = np.ones(relief.shape)
-    for r, much in layers:
-        out *= np.exp(-np.maximum(soft(relief, r) - relief, 0) * 1000 * much)
-    return out
-
-
-def stitches(along, across, pitch, wide):
-    """A row of stitches: dots `across` metres from a line, `along` it."""
-    k = np.abs((along / pitch) % 1 - 0.5)
-    return np.exp(-(across / wide) ** 2) * smooth(0.46, 0.30, k)
 
 
 # ── The sleeve ──────────────────────────────────────────────────────────────────────────────────
@@ -490,5 +427,5 @@ if __name__ == '__main__':
             print(name, side, write_glb(f'{folder}/{name}-{side}.glb', t))
     for kind in ('bone', 'joint', 'tip'):
         print(kind, write_glb(f'{folder}/{kind}.glb', finger(kind)))
-    write_pictures(folder, (colour, shape, finish), (66, 74, 62))
+    sheet.write(folder, (66, 74, 62))
     print([(f, os.path.getsize(f'{folder}/{f}') // 1024) for f in sorted(os.listdir(folder))])
