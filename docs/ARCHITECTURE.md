@@ -32,7 +32,8 @@ A headset at 90 Hz gives 11.1 ms for everything, and 13.9 ms at 72 Hz. The brows
    `std.perf.heap_allocs()`. In JavaScript: no closures, spreads, array literals, destructured
    iterables or `for...of` on hot paths. Make pools in `setup` with `World.spawn_hidden`: the world's own buffers are
    as large as it needs from the first frame, however much is shown at once. What is hidden, or has a scale of zero,
-   is neither moved with its parent nor drawn.
+   is neither moved with its parent nor drawn. A few things of a batch are quickest set with `World.put(batch, i, pos,
+   rot, scale)`; for hundreds, borrow `World.positions` and the other slices once before the loop.
 2. **One draw per mesh and material**, instanced. Entities stay sorted, so a frame is one pass.
 3. **Both eyes in one pass** where multiview exists. Cull once against both eyes.
 4. **Render straight to the headset's buffer.** An intermediate target loses MSAA and foveation.
