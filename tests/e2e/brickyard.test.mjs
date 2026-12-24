@@ -53,9 +53,10 @@ async function press(page, { x, y }) {
   await page.waitForTimeout(120);
 }
 
-const light = async (page, most = 150) => {
-  const s = await page.evaluate(() => window.app.renderer.stats);
-  assert.ok(s.draws < most && s.triangles < 300000, JSON.stringify(s));
+/** What the world asks to have drawn for each eye. */
+const light = async (page) => {
+  const s = await page.evaluate(([draws, triangles]) => ({ draws: window.app.x.out[draws], triangles: window.app.x.out[triangles], both: { ...window.app.renderer.stats } }), [abi.OUT_DRAWS, abi.OUT_TRIANGLES]);
+  assert.ok(s.draws < 150 && s.triangles < 300000, JSON.stringify(s));
   return s;
 };
 
@@ -76,6 +77,14 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
   await page.screenshot({ path: 'dist/shots/brickyard-ghost.png' });
   await page.mouse.up();
   await until(page, 'build', PUT);
+
+  // Into the castle and out again, with the panel's red button.
+  const table = await light(page);
+  await press(page, { x: 84, y: 205 });
+  await page.waitForTimeout(1500);
+  await page.screenshot({ path: 'dist/shots/brickyard-inside.png' });
+  const inside = await light(page);
+  assert.ok(inside.triangles < table.triangles - 5000, `there are no trays inside: ${JSON.stringify([table, inside])}`);
 
   await page.reload();
   await settled(page);
@@ -128,7 +137,7 @@ async function place(page, at = HERE) {
 
 const lookDown = (page) => page.evaluate(() => window.headset.quaternion.set(-0.27, 0, 0, 0.963));
 
-test('in VR: a brick out of the trays, a swing with the hammer, and inside the castle', async (t) => {
+test('in VR: a brick out of the trays, a finger on the red button, a cannon in each hand', async (t) => {
   const { page, errors, close } = await visit({ headset: true });
   t.after(close);
   await lookDown(page);
