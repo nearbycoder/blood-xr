@@ -11,17 +11,21 @@ Dep { name: "bxr.bricks", source: .Path { path: "../../engine/bricks" } }
 Then this is all of it:
 
 ```blood
-pub struct Game { tracker: bxr.input.Tracker, table: bxr.bricks.Table }
+pub struct Game { tracker: bxr.input.Tracker, table: bxr.bricks.Table, begun: bool = false }
 
 pub fn setup(mut w: bxr.World) -> Game {
     let table = bxr.bricks.Table.new(mut w, bxr.bricks.Style {})
     // The middle of the board, 90 cm up and an arm's length ahead. +z of the pose is where the builder stands.
     table.place(mut w, bxr.input.Pose { pos: math.Vec3.new(0.0, 0.9, -0.65), rot: math.Quat.IDENTITY })
-    if w.saved("bricks") is .Some(was) { let _ = table.load(was, 0.0, 0.0) }
     Game { tracker: bxr.input.Tracker.new(), table }
 }
 
 pub fn update(mut g: Game, mut w: bxr.World, f: bxr.input.Frame) {
+    // What an earlier visit saved arrives after `setup`, so ask for it in the first frame.
+    if !g.begun {
+        g.begun = true
+        if w.saved("bricks") is .Some(was) { let _ = g.table.load(was, 0.0, 0.0) }
+    }
     g.tracker.update(f)
     let news = g.table.step(mut w, g.tracker, f)
     if news.changed { w.save("bricks", g.table.text()) }

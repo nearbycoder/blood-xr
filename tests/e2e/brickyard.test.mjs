@@ -84,10 +84,19 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
   await page.waitForTimeout(1500);
   await page.screenshot({ path: 'dist/shots/brickyard-inside.png' });
   const inside = await light(page);
-  assert.ok(inside.triangles < table.triangles - 5000, `there are no trays inside: ${JSON.stringify([table, inside])}`);
+  assert.ok(inside.draws < table.draws - 15, `there are no trays inside: ${JSON.stringify([table, inside])}`);
 
   await page.reload();
   await settled(page);
+  // The brick is really there: another one dropped at the same place lands on top of it.
+  await page.mouse.move(a.x, a.y);
+  await page.waitForTimeout(80);
+  await page.mouse.down();
+  await page.mouse.move(b.x, b.y - 12, { steps: 12 });
+  await page.waitForTimeout(350);
+  await page.mouse.up();
+  await until(page, 'build', /(^| )3,0,\d,\d+,4,\d+( |;|$)/);
+  assert.match(await saved(page, 'build'), PUT);
   await press(page, await onPage(page, BUTTON));
   await page.waitForTimeout(250);
   for (const [x, y] of [[-0.2, 0.05], [0.24, 0.05], [0, 0.05], [-0.1, 0.05], [0.1, 0.05], [-0.2, 0.02], [0.24, 0.02], [-0.05, 0.03], [0.05, 0.02], [0.12, 0.02], [-0.12, 0.02], [0, 0.02], [0.2, 0.02], [-0.16, 0.02]]) {
@@ -152,25 +161,32 @@ test('in VR: a brick out of the trays, a finger on the red button, a cannon in e
   await reach(page, 'right', [BUTTON[0], 0.08, BUTTON[2]], false);
   await reach(page, 'right', [BUTTON[0], -0.005, BUTTON[2]], false, 200);
   await reach(page, 'right', [BUTTON[0], 0.15, BUTTON[2]], false, 200);
-  // The cannons follow the hands. Both fire.
-  await page.evaluate(async () => {
-    for (const [hand, x, to] of [['left', -0.25, -0.2], ['right', 0.25, 0.24]]) {
-      const c = window.headset.controllers[hand];
-      c.position.set(x, 1.3, -0.15);
-      const d = [to - x, 1.03 - 1.3, -0.70 + 0.15];
-      const pitch = Math.atan2(d[1], Math.hypot(d[0], d[2]));
-      const yaw = Math.atan2(-d[0], -d[2]);
-      const [sy, cy, sp, cp] = [Math.sin(yaw / 2), Math.cos(yaw / 2), Math.sin(pitch / 2), Math.cos(pitch / 2)];
-      c.quaternion.set(cy * sp, sy * cp, -sy * sp, cy * cp);
-    }
-    const wait = (ms) => new Promise((done) => setTimeout(done, ms));
-    await wait(300);
-    for (const hand of ['left', 'right']) window.headset.controllers[hand].updateButtonValue('trigger', 1);
-    await wait(160);
+  // The cannons follow the hands. Both fire, at one part of the castle after another.
+  await page.evaluate(() => {
+    window.fire = async (left, right, y) => {
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      for (const [hand, x, to] of [['left', -0.25, left], ['right', 0.25, right]]) {
+        const c = window.headset.controllers[hand];
+        c.position.set(x, 1.3, -0.15);
+        const d = [to - x, y - 1.3, -0.70 + 0.15];
+        const pitch = Math.atan2(d[1], Math.hypot(d[0], d[2]));
+        const yaw = Math.atan2(-d[0], -d[2]);
+        const [sy, cy, sp, cp] = [Math.sin(yaw / 2), Math.cos(yaw / 2), Math.sin(pitch / 2), Math.cos(pitch / 2)];
+        c.quaternion.set(cy * sp, sy * cp, -sy * sp, cy * cp);
+      }
+      const pull = (v) => { for (const hand of ['left', 'right']) window.headset.controllers[hand].updateButtonValue('trigger', v); };
+      await wait(300);
+      pull(1);
+      await wait(160);
+      pull(0);
+    };
   });
+  await page.evaluate(() => window.fire(-0.2, 0.24, 1.03));
   await page.screenshot({ path: 'dist/shots/brickyard-vr-cannons.png' });
-  await page.waitForTimeout(1500);
-  await page.evaluate(() => { for (const hand of ['left', 'right']) window.headset.controllers[hand].updateButtonValue('trigger', 0); });
+  for (const [a, b] of [[-0.2, 0.24], [-0.05, 0.05], [-0.12, 0.12], [-0.2, 0.24], [0, 0], [-0.1, 0.16], [-0.16, 0.1]]) {
+    await page.evaluate(([a, b]) => window.fire(a, b, 0.97), [a, b]);
+    await page.waitForTimeout(250);
+  }
   await until(page, 'best1', /^\d+$/);
   await light(page);
   await page.screenshot({ path: 'dist/shots/brickyard-vr-down.png' });
