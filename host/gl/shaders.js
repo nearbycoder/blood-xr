@@ -30,6 +30,12 @@ export const KEY_CUT = 2048;
 export const KEY_ROUND = 65536;
 /** The moving lamp falls on it, see `MATF_LAMP`. */
 export const KEY_LAMP = 1 << 17;
+/** Every vertex names its material, see `MATF_LOOKS`. */
+export const KEY_LOOKS = 1 << 18;
+/** The uv says how bright a glow is, see `MATF_SOFT`. */
+export const KEY_SOFT = 1 << 25;
+/** Turns to the eye, see `MATF_CARD`. */
+export const KEY_CARD = 1 << 26;
 /** `SHADE_MADE`, which is `SHADE_LIT` with more to it, and above this bit the pattern it draws. */
 export const KEY_MADE = 1 << 19;
 export const PATTERN_SHIFT = 20;
@@ -58,12 +64,21 @@ layout(std140) uniform Env {
   highp vec4 e_lamp_color; // rgb, seconds
   highp vec4 e_rooms[16];  // the middle of a room, then half its size
 };
+#ifdef LOOKS
+// All of them, and "which" is where the one of this vertex or pixel starts.
+layout(std140) uniform Material { highp vec4 m_all[${abi.MAX_MATERIALS * 4}]; };
+#define m_info m_all[which]
+#define m_color m_all[which + 1]
+#define m_emissive m_all[which + 2]
+#define m_params m_all[which + 3]
+#else
 layout(std140) uniform Material {
   highp vec4 m_info;       // shade, flags, texture, roughness
   highp vec4 m_color;
   highp vec4 m_emissive;   // rgb, metallic
   highp vec4 m_params;
-};`;
+};
+#endif`;
 
 const VIEWS = `
 struct View { highp mat4 viewproj; highp vec4 eye; highp vec4 ray; highp vec4 ray_x; highp vec4 ray_y; };
@@ -83,6 +98,9 @@ layout(location=8) in vec4 b_normal;
 #endif
 
 flat out mediump vec4 v_color;
+#ifdef LOOKS
+flat out highp int which;
+#endif
 #ifdef NEEDS_VIEW
 out highp vec3 v_view;
 #endif
@@ -128,6 +146,12 @@ ${GORE_VERTEX_OUT}
 vec3 turn(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
 
 void main() {
+  highp vec2 uv = a_uv;
+#ifdef LOOKS
+  highp float number = floor(uv.y / LOOK_STEP);
+  uv.y -= number * LOOK_STEP;
+  which = int(number) * 4;
+#endif
 #ifdef MORPH
   vec3 local = mix(a_pos, b_pos, i_scale.w);
   vec3 facing = mix(a_normal.xyz, b_normal.xyz, i_scale.w);
@@ -153,6 +177,14 @@ void main() {
 #if SHADE == BEAM
   world = beam(i_pos, turn(i_rot, vec3(0.0, 1.0, 0.0)), VIEW.eye.xyz, i_scale.xyz, a_uv);
 #endif
+#ifdef CARD
+  highp vec3 toward = normalize(VIEW.eye.xyz - i_pos + vec3(0.0, 0.0, 1e-6));
+  highp vec3 right = vec3(toward.z, 0.0, -toward.x);
+  // Seen from straight above there is no up, and any side will do.
+  right = dot(right, right) > 1e-6 ? normalize(right) : vec3(1.0, 0.0, 0.0);
+  highp mat3 card = mat3(right, cross(toward, right), toward);
+  world = i_pos + card * (world - i_pos);
+#endif
 #ifdef SURFACE
   v_world = world;
   v_local = a_pos;
@@ -168,8 +200,8 @@ void main() {
   v_clock = i_scale.w;
 #endif
 #ifdef MADE
-  v_made = vec4(a_pos, a_uv.x);
-  v_facing = vec4(a_normal.xyz, a_uv.y);
+  v_made = vec4(a_pos, uv.x);
+  v_facing = vec4(a_normal.xyz, uv.y);
 #endif
 #if SHADE == GLOW
   v_color.rgb *= m_emissive.rgb * (1.0 + i_scale.w);
@@ -199,6 +231,9 @@ void main() {
   vec3 n = facing * s.yzx * s.zxy * sign(s.x * s.y * s.z + 1e-30);
 #endif
   v_normal = turn(i_rot, n / max(length(n), 1e-30));
+#ifdef CARD
+  v_normal = card * v_normal;
+#endif
 #endif
 #if SHADE == FINE
   vec4 along = tangent_of(a_normal.xyz, a_uv);
@@ -211,12 +246,12 @@ void main() {
 #elif SHADE == GRID
   v_uv = world.xz / m_params.x;
 #elif SHADE == WORN
-  highp uint rgb = uint(a_uv.x);
+  highp uint rgb = uint(uv.x);
   vec3 light = vec3(uvec3(rgb, rgb >> 8, rgb >> 16) & 255u) / 127.5;
   v_light = light * light;
-  v_uv = vec2(floor(a_uv.y / 256.0), mod(a_uv.y, 256.0)) / 255.0;
+  v_uv = vec2(floor(uv.y / 256.0), mod(uv.y, 256.0)) / 255.0;
 #elif defined(NEEDS_UV)
-  v_uv = a_uv;
+  v_uv = uv;
 #endif
 #ifdef GORE
 ${GORE_VERTEX_MAIN}
@@ -242,6 +277,9 @@ vec3 encode(vec3 c) {
 
 const FRAGMENT = `
 flat in mediump vec4 v_color;
+#ifdef LOOKS
+flat in highp int which;
+#endif
 #ifdef NEEDS_VIEW
 in highp vec3 v_view;
 #endif
@@ -726,6 +764,8 @@ void main() {
   c = steel(gl_FrontFacing ? n : -n, v, v_uv);
 #elif SHADE == BLOOD
   c = blood(n, v);
+#elif SHADE == GLOW && defined(SOFT)
+  c *= pow(clamp((1.0 - length(v_uv)) / (1.0 - m_params.x), 0.0, 1.0), m_params.z);
 #elif SHADE == GLOW
   float facing = clamp(dot(n, v), 0.001, 1.0);
   c *= (0.45 + m_params.x * pow(1.0 - facing, m_params.y)) * pow(facing, m_params.z);
@@ -776,6 +816,12 @@ void main() {
   color = vec4(encode(sky(normalize(v_ray).y, 0.0)) + (noise - 0.5) / 255.0, 1.0);
 }`;
 
+/** Whether the shade of a key can take its numbers from a vertex. Where v is a place on a picture there is no room for it. */
+export function takesLooks(key) {
+  const shade = shadeOf(key);
+  return shade === abi.SHADE_WORN || !(key & KEY_TEXTURE) && (shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_UNLIT);
+}
+
 /** Clears bits that would compile to the same program. */
 export function normalizeKey(key) {
   const shade = shadeOf(key);
@@ -786,6 +832,9 @@ export function normalizeKey(key) {
   if (shade !== abi.SHADE_LIT && shade !== abi.SHADE_WET) key &= ~KEY_LAMP;
   if (shade === abi.SHADE_TEXT || shade === abi.SHADE_INLAY) key |= KEY_TEXTURE | KEY_BLEND;
   if (shade === abi.SHADE_FINE) key |= KEY_TEXTURE;
+  if (shade !== abi.SHADE_GLOW) key &= ~KEY_SOFT;
+  if (!takesLooks(key)) key &= ~KEY_LOOKS;
+  if (key & (KEY_TUBE | KEY_ROUND) || shade === abi.SHADE_BEAM) key &= ~KEY_CARD;
   if (shade === abi.SHADE_GRID) key = (key & ~(KEY_TEXTURE | KEY_FOG)) | KEY_BLEND;
   if (!(key & KEY_FOG)) key &= ~KEY_DISSOLVE;
   return key;
@@ -812,9 +861,9 @@ export function programSource(key) {
   const surface = isSurface(abi, shade);
   if (surface) defines.push('#define SURFACE');
   const lit = surface || shade === abi.SHADE_LIT || shade === abi.SHADE_GLOW || shade === abi.SHADE_WET || shade === abi.SHADE_LIQUID || gore;
-  if (lit) defines.push('#define NEEDS_NORMAL');
-  if (lit || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
-  if (on(KEY_TEXTURE) || shade === abi.SHADE_WORN || shade === abi.SHADE_TOWN || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || shade === abi.SHADE_WATER && on(KEY_BLEND) || gore) defines.push('#define NEEDS_UV');
+  if (lit && !on(KEY_SOFT)) defines.push('#define NEEDS_NORMAL');
+  if (lit && !on(KEY_SOFT) || shade === abi.SHADE_GRID || on(KEY_FOG)) defines.push('#define NEEDS_VIEW');
+  if (on(KEY_TEXTURE) || on(KEY_SOFT) || shade === abi.SHADE_WORN || shade === abi.SHADE_TOWN || shade === abi.SHADE_GRID || shade === abi.SHADE_BEAM || shade === abi.SHADE_LIQUID || shade === abi.SHADE_WATER && on(KEY_BLEND) || gore) defines.push('#define NEEDS_UV');
   if (on(KEY_TEXTURE)) defines.push('#define TEXTURED');
   if (on(KEY_TWO_SIDED)) defines.push('#define TWO_SIDED');
   if (on(KEY_TUBE)) defines.push('#define TUBE');
@@ -824,6 +873,9 @@ export function programSource(key) {
   if (on(KEY_MORPH)) defines.push('#define MORPH');
   if (on(KEY_CUT)) defines.push('#define CUT');
   if (on(KEY_ROUND)) defines.push('#define ROUND');
+  if (on(KEY_LOOKS)) defines.push('#define LOOKS', `#define LOOK_STEP ${abi.LOOK_STEP.toFixed(1)}`);
+  if (on(KEY_SOFT)) defines.push('#define SOFT');
+  if (on(KEY_CARD)) defines.push('#define CARD');
   if (on(KEY_LAMP)) defines.push('#define LAMPLIT');
   if (made) defines.push('#define MADE', `#define PATTERN ${(key >> PATTERN_SHIFT) & PATTERNS}`);
   const top = [...head, ...defines].join('\n');

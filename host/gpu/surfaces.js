@@ -285,27 +285,22 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
   // How far apart two pixels are, on this side and in metres.
   let qx = dpdx(q);
   let qy = dpdy(q);
-  let px = max(vec2f(length(vec2f(qx.x, qy.x)), length(vec2f(qx.y, qy.y))), vec2f(1e-6));
-  let metre = max(length(vec2f(length(dpdx(world)), length(dpdy(world)))) * 0.7, 1e-5);
+  let px = sqrt(max(qx * qx + qy * qy, vec2f(1e-12)));
+  let wx = dpdx(world);
+  let wy = dpdy(world);
+  let metre = max(sqrt(dot(wx, wx) + dot(wy, wy)) * 0.7, 1e-5);
   let near = 1.0 - smoothstep(0.06, 0.22, metre);
   let cloud = pattern(flatten_out(world) * 0.021);
   let fine = pattern(flatten_out(world) * 0.19 + 0.31);
-  let ripple = pattern(world.xz * 0.043 + vec2f(0.011, 0.006) * t).ba + pattern(world.zx * 0.117 - vec2f(0.014, 0.009) * t).ab - 1.0;
-  let quay = pattern(vec2f(world.z * 0.031, 0.37)).g;
-  let level = world.y * 0.5;
-  let step_px = max(fwidth(level), 1e-5);
   let lit = material.emissive;
   var n = normal;
   var light = mix(view.below.rgb, view.above.rgb, n.y * 0.5 + 0.5);
   let moon = max(dot(n, view.to_sun), 0.0);
-  let half_way = normalize(view.to_sun + v);
   var c = wall * (0.72 + 0.5 * one);
   var own = vec3f(0.0);
   var shine = 0.0;
-  // The lines a passing sound draws: where the side ends, unless it is too small to have an inside.
-  let rim = (1.0 - abs(q)) / px;
-  let wide = max(1.1, 0.035 / metre);
-  var line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, min(rim.x, rim.y))) * (1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
+  // Below 0 until it is known. Most of the time no light sweeps by, and nobody asks.
+  var line = -1.0;
   let grain = 0.55 + 0.6 * cloud.g + 0.35 * (fine.g - 0.5);
 
   if (kind <= 1) {
@@ -323,7 +318,7 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
       c *= mix(1.0, (0.80 + 0.40 * seed) * (1.0 - 0.55 * joint), near);
     } else {
       c = material.params.xyz * tint * (0.75 + 0.5 * one) * mix(1.0, (0.65 + 0.55 * seed) * (0.55 + 0.6 * f.y), near);
-      shine = pow(max(dot(n, half_way), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
+      shine = pow(max(dot(n, normalize(view.to_sun + v)), 0.0), 34.0) * mix(0.16, 0.15 + 0.75 * fine.g, near);
     }
     c *= grain;
   } else if (kind == 2) {
@@ -340,7 +335,7 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
     let room = 0.42 + 0.75 * exp(-2.2 * lamp_x * lamp_x - 1.6 * (q.y + 0.35) * (q.y + 0.35));
     own = lit * mix(vec3f(1.0, 0.55, 0.32), vec3f(1.0), one) * one * 1.7 * room * glass;
     c = mix(c * 0.55, vec3f(0.012, 0.016, 0.026), glass);
-    shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, half_way), 0.0), 60.0) * 1.5;
+    shine = glass * (1.0 - step(0.01, one)) * pow(max(dot(n, normalize(view.to_sun + v)), 0.0), 60.0) * 1.5;
   } else if (kind == 3) {
     let paved = clamp(q.y * 1.3 - 0.15 + (cloud.g - 0.5) * 0.5, 0.0, 1.0);
     let row = floor(world.x * 0.7);
@@ -349,8 +344,14 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
     own = lit * c * paved * smoothstep(0.42, 0.72, cloud.g) * 1.1;
     c = mix(c, vec3f(0.42, 0.45, 0.50), smoothstep(0.25, 0.6, -q.y + 0.7 * (cloud.g - 0.5)));
     // Heights, drawn as a map draws them.
+    let level = world.y * 0.5;
+    let step_px = max(0.5 * (abs(wx.y) + abs(wy.y)), 1e-5);
     line = (1.0 - smoothstep(0.8, 2.0, (0.5 - abs(fract(level) - 0.5)) / step_px)) * (1.0 - smoothstep(0.1, 0.5, step_px));
   } else if (kind == 4) {
+    // Only water reads these, so with slopes of their own: WebGPU works none out inside a branch.
+    let ripple = textureSampleGrad(noise, tex_sampler, world.xz * 0.043 + vec2f(0.011, 0.006) * t, wx.xz * 0.043, wy.xz * 0.043).ba
+      + textureSampleGrad(noise, tex_sampler, world.zx * 0.117 - vec2f(0.014, 0.009) * t, wx.zx * 0.117, wy.zx * 0.117).ab - 1.0;
+    let quay = textureSampleGrad(noise, tex_sampler, vec2f(world.z * 0.031, 0.37), vec2f(wx.z * 0.031, 0.0), vec2f(wy.z * 0.031, 0.0)).g;
     let slope = ripple * 0.34 / (1.0 + 0.012 * dist);
     n = normalize(vec3f(-slope.x, 1.0, -slope.y));
     let r = reflect(-v, n);
@@ -388,11 +389,18 @@ fn town(wall: vec3f, uv: vec2f, local: vec3f, world: vec3f, normal: vec3f, v: ve
   var haze = material.params.w * 0.16 * dist;
   haze = 1.0 - exp(-haze * sqrt(haze));
   let toward = max(dot(-v, view.to_sun), 0.0);
-  c = mix(c, vec3f(sky(real(max(-v.y, 0.0)), 0.0)) + view.sun_color * 0.05 * toward * toward * toward * toward, haze);
+  let low = 1.0 - max(-v.y, 0.0);
+  c = mix(c, mix(view.sky_top, view.sky_horizon, low * low * low) + view.sun_color * 0.05 * toward * toward * toward * toward, haze);
 
   let far = distance(world, view.lamp.xyz);
   let behind = inverseSqrt(view.lamp.w) - far;
   if (behind > 0.0 && view.lamp.w < 1e9) {
+    // The lines a passing sound draws: where the side ends, unless it is too small to have an inside.
+    if (line < 0.0) {
+      let rim = (1.0 - abs(q)) / px;
+      let wide = max(1.1, 0.035 / metre);
+      line = (1.0 - smoothstep(wide * 0.5, wide * 1.6, min(rim.x, rim.y))) * (1.0 - smoothstep(0.18, 0.6, max(px.x, px.y)));
+    }
     let since = min(behind, 300.0);
     let front = exp(-since * 0.55);
     let trail = exp(-since * 0.030);
