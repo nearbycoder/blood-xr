@@ -45,7 +45,7 @@ priv struct Hole {
 priv struct Streak { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, long: f32 = 0.1, wide: f32 = 0.004, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE, falls: f32 = 0.0 }
 
 @derive(Copy)
-priv struct Flame { at: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, size: f32 = 0.3, age: f32 = 9.0 }
+priv struct Flame { at: math.Vec3 = math.Vec3.ZERO, rot: math.Quat = math.Quat.IDENTITY, size: f32 = 0.3, age: f32 = 9.0, hue: u32 = 0xffff_ffff }
 
 @derive(Copy)
 priv struct Halo { at: math.Vec3 = math.Vec3.ZERO, vel: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.1, grow: f32 = 0.0, age: f32 = 9.0, life: f32 = 0.1, tint: math.Vec3 = math.Vec3.ONE }
@@ -117,7 +117,9 @@ pub fn Fx.new(mut w: bxr.World) -> Fx {
     let brass = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, roughness: 0.32, metallic: 1.0, color: math.Vec3.ONE, params: math.Vec4.new(0.1, 0.0, 0.1, 0.0) })
     let rubble = w.material(bxr.Material { shade: bxr.abi.SHADE_MADE, flags: bxr.abi.MATF_LAMP, roughness: 0.95 })
     let glow = bxr.Material { shade: bxr.abi.SHADE_GLOW, flags: added, layer: 5, emissive: math.Vec3.splat(4.0 / FACE), params: math.Vec4.new(-FACE, 1.0, 0.0, 0.0) }
-    let light = w.material(bxr.Material { flags: added | bxr.abi.MATF_TWO_SIDED, ..glow })
+    // Squared by its last number: the other eye sees a near disc a little from the side, and without that
+    // the edge of it would show.
+    let light = w.material(bxr.Material { flags: added | bxr.abi.MATF_TWO_SIDED, params: math.Vec4.new(-FACE, 1.0, 1.0, 0.0), ..glow })
     let fire = w.material(glow)
     let ray = w.material(bxr.Material { shade: bxr.abi.SHADE_BEAM, flags: added, layer: 5, color: math.Vec3.splat(5.0), params: math.Vec4.new(0.06, 0.55, 0.0, 0.05) })
     let bead = w.material(bxr.Material { shade: bxr.abi.SHADE_BLOOD })
@@ -198,13 +200,15 @@ pub fn Fx.spot(mut x: Fx, at: math.Vec3, size: f32, color: math.Vec3) {
     x.spot_count += 1
 }
 
+/// The colour of burning powder.
+pub const USUAL: math.Vec3 = math.Vec3 { x: 1.0, y: 0.52, z: 0.16 }
+
 /// The flame, light and smoke of a shot.
-pub fn Fx.muzzle(mut x: Fx, at: math.Vec3, rot: math.Quat, dir: math.Vec3, size: f32) {
+pub fn Fx.muzzle(mut x: Fx, at: math.Vec3, rot: math.Quat, dir: math.Vec3, size: f32, warm: math.Vec3 = USUAL) {
     let i = x.next_flame
     x.next_flame = turn_to(i, FLAMES)
     let small: f32 = if x.calm { 0.35 } else { 1.0 }
-    x.flames[i] = Flame { at, rot: rot.mul(math.Quat.from_rotation_z(x.rng.unit() * 6.28)), size: size * small * x.rng.range(0.85, 1.2), age: 0.0 }
-    let warm = v3(1.0, 0.52, 0.16)
+    x.flames[i] = Flame { at, rot: rot.mul(math.Quat.from_rotation_z(x.rng.unit() * 6.28)), size: size * small * x.rng.range(0.85, 1.2), age: 0.0, hue: bxr.rgba(warm.x, smaller(warm.y * 1.27, 1.0), smaller(warm.z * 1.6, 1.0), 1.0) }
     x.glow(at.add(dir.scale(size * 0.2)), math.Vec3.ZERO, size * 0.80 * small, 0.0, 0.055, warm.scale(if x.calm { 0.20 } else { 0.60 }))
     // Shots that follow each other fast add up, so each of those smokes less.
     let smoke = v3(0.012, 0.011, 0.010).scale(if size < 0.3 { 0.35 } else { 1.0 })
@@ -213,18 +217,18 @@ pub fn Fx.muzzle(mut x: Fx, at: math.Vec3, rot: math.Quat, dir: math.Vec3, size:
     }
     let sparks = (size * 14.0).to_u64()
     for _ in 0..sparks { x.spark(at, dir.scale(x.rng.range(3.0, 9.0)).add(x.rng.in_sphere().scale(2.2)), x.rng.range(0.06, 0.16), v3(1.0, 0.55, 0.18)) }
-    if !x.calm { x.light(at.add(dir.scale(0.12)), v3(9.0, 5.4, 2.3).scale(0.6 + size), 11.0 + size * 8.0) }
+    if !x.calm { x.light(at.add(dir.scale(0.12)), v3(9.0 * warm.x, 10.4 * warm.y, 14.4 * warm.z).scale(0.6 + size), 11.0 + size * 8.0) }
 }
 
 /// A line of light from the muzzle to where the shot went.
-pub fn Fx.tracer(mut x: Fx, from: math.Vec3, to: math.Vec3) {
+pub fn Fx.tracer(mut x: Fx, from: math.Vec3, to: math.Vec3, warm: math.Vec3 = USUAL, wide: f32 = 0.008) {
     let way = to.sub(from)
     let far = way.length()
     if far < 0.6 { return }
     let dir = way.scale(1.0 / far)
     let i = x.next_streak
     x.next_streak = turn_to(i, BEAMS)
-    x.streaks[i] = Streak { at: from.add(dir.scale(0.3)), vel: dir.scale(0.001), long: far - 0.3, wide: 0.008, age: 0.0, life: 0.055, tint: v3(1.0, 0.72, 0.36).scale(if x.calm { 0.18 } else { 0.5 }) }
+    x.streaks[i] = Streak { at: from.add(dir.scale(0.3)), vel: dir.scale(0.001), long: far - 0.3, wide, age: 0.0, life: 0.055, tint: v3(warm.x, 0.2 + warm.y, 0.2 + warm.z).scale(if x.calm { 0.18 } else { 0.5 }) }
 }
 
 pub fn Fx.spark(mut x: Fx, at: math.Vec3, vel: math.Vec3, life: f32, color: math.Vec3) {
@@ -306,7 +310,8 @@ pub fn Fx.bleed(mut x: Fx, w: bxr.World, c: Cover, at: math.Vec3, way: math.Vec3
         let v = way.scale(x.rng.range(0.6, 4.4)).add(x.rng.in_sphere().scale(1.9)).add(v3(0.0, x.rng.range(0.2, 1.8), 0.0)).scale(0.7 + 0.3 * strong)
         x.drops[i] = Drop { pos: at, vel: v, size: 0.006 + 0.017 * u * u, age: 0.0, live: true }
     }
-    let mist = std.num.min(x.many(1.8 * strong), 5)
+    // The rest of it comes out in front: `Fx.spurt`.
+    let mist = std.num.min(x.many(1.0 * strong), 3)
     for _ in 0..mist {
         let i = x.next_puff
         x.next_puff = turn_to(i, PUFFS)
@@ -316,6 +321,24 @@ pub fn Fx.bleed(mut x: Fx, w: bxr.World, c: Cover, at: math.Vec3, way: math.Vec3
     if x.rng.unit() < 0.9 * x.blood {
         let on = way.add(x.rng.in_sphere().scale(0.25)).add(v3(0.0, -0.12, 0.0)).normalize_or_zero()
         if c.strike(w, at, on, 3.2) is .Some(s) { if s.entity is .None { x.stain(s.at, s.normal, x.rng.range(0.30, 0.75) * smaller(strong, 1.6)) } }
+    }
+}
+
+/// What comes back out towards whoever fired, along `out`.
+pub fn Fx.spurt(mut x: Fx, at: math.Vec3, out: math.Vec3, strong: f32) {
+    if x.blood <= 0.0 { return }
+    let n = std.num.min(x.many(12.0 * strong), 28)
+    for _ in 0..n {
+        let i = x.next_drop
+        x.next_drop = turn_to(i, DROPS)
+        let u = x.rng.unit()
+        let v = out.scale(x.rng.range(0.5, 3.0)).add(x.rng.in_sphere().scale(1.3)).add(v3(0.0, x.rng.range(0.3, 2.0), 0.0))
+        x.drops[i] = Drop { pos: at.add(out.scale(0.03)), vel: v, size: 0.007 + 0.016 * u * u, age: 0.0, live: true }
+    }
+    for _ in 0..std.num.min(x.many(0.8 * strong), 2) {
+        let i = x.next_puff
+        x.next_puff = turn_to(i, PUFFS)
+        x.puffs[i] = Puff { pos: at.add(out.scale(0.10)), vel: out.scale(x.rng.range(0.4, 1.1)).add(x.rng.in_sphere().scale(0.35)), age: 0.0, life: x.rng.range(0.20, 0.36), size: x.rng.range(0.13, 0.21) * (0.7 + 0.35 * strong), seed: x.rng.unit() }
     }
 }
 
@@ -511,7 +534,12 @@ priv fn Fx.draw_light(mut x: Fx, mut w: bxr.World, eye: math.Vec3, dt: f32) {
     }
     w.show_first(x.b_flames, n)
     let heat = w.colors(x.b_flames)
-    for i in 0..n { heat[i] = bxr.rgba(1.0, 0.66, 0.26, 1.0) }
+    n = 0
+    for i in 0..FLAMES {
+        if x.flames[i].age > 0.036 + dt { continue }
+        heat[n] = x.flames[i].hue
+        n += 1
+    }
 
     n = 0
     for i in 0..HALOS {
