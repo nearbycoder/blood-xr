@@ -1,0 +1,218 @@
+/// One ball that rolls exactly: a golf ball, a marble, a coin's worth of pinball.
+///
+/// `Physics` is for many bodies that push each other. A ball that has to roll true for eight metres, take a
+/// slope, come off a wall with its spin and drop into a hole needs neither solver nor contact cache, but it
+/// does need short steps and a floor without seams. So the floor is whatever its owner says it is at a place:
+/// a height and a normal. Take 400 steps a second or more.
+///
+/// Speeds are metres a second, spins axis times radians a second, and an impulse is per unit of mass.
+namespace bxr.phys
+
+const PULL: f32 = 9.81
+/// A solid ball's surface gives way to a push along it as if it weighed two sevenths.
+const GIVES: f32 = 2.0 / 7.0
+/// Slower than this into a surface, a ball lies down on it instead of bouncing.
+const LIES_DOWN: f32 = 0.12
+
+@derive(Copy)
+pub struct Roller {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.02135
+}
+
+/// What a surface does to a ball that touches it.
+@derive(Copy)
+pub struct Skin {
+    /// Share of the speed it gives back.
+    pub bounce: f32 = 0.0
+    pub grip: f32 = 0.5
+    /// What rolling costs, in metres a second every second, and that part of it which grows with speed.
+    pub drag: f32 = 0.0
+    pub thick: f32 = 0.0
+}
+
+/// How fast the ball's surface slides over something that moves at `under`, where it touches along `n`.
+pub fn Roller.slip(b: Roller, n: math.Vec3, under: math.Vec3) -> math.Vec3 {
+    let v = b.vel.add(b.spin.cross(n.scale(-b.radius))).sub(under)
+    v.sub(n.scale(v.dot(n)))
+}
+
+/// Falls for `dt` seconds. Call it once a step, before the touches.
+pub fn Roller.fall(mut b: Roller, dt: f32) {
+    b.vel.y -= PULL * dt
+    b.pos = b.pos.add(b.vel.scale(dt))
+}
+
+/// Pushes the ball out of what it is `depth` metres into. `n` points at the ball and `under` is how fast that
+/// thing moves there. Returns how hard they met, in metres a second, or 0 if they were parting.
+pub fn Roller.touch(mut b: Roller, n: math.Vec3, depth: f32, under: math.Vec3, s: Skin) -> f32 {
+    if depth < 0.0 { return 0.0 }
+    b.pos = b.pos.add(n.scale(depth))
+    let into = -b.vel.sub(under).dot(n)
+    if into <= 0.0 { return 0.0 }
+    let push = into * if into > LIES_DOWN { 1.0 + s.bounce } else { 1.0 }
+    b.vel = b.vel.add(n.scale(push))
+    b.rub(n, under, s.grip * push)
+    into
+}
+
+/// Friction: takes up to `most` off how fast the ball's surface slides along `n`'s plane, and turns the ball
+/// with it.
+pub fn Roller.rub(mut b: Roller, n: math.Vec3, under: math.Vec3, most: f32) {
+    let slip = b.slip(n, under)
+    let fast = slip.length()
+    if fast < 0.000001 { return }
+    let need = GIVES * fast
+    let j = slip.scale(-(if need < most { need } else { most }) / fast)
+    b.vel = b.vel.add(j)
+    // The moment of a push at the surface, over 2/5 r².
+    b.spin = b.spin.add(n.scale(-1.0).cross(j).scale(2.5 / b.radius))
+}
+
+/// What rolling on a surface costs in `dt` seconds. It stops a slow ball for good, as long as the slope pulls
+/// less than `drag`.
+pub fn Roller.slow(mut b: Roller, n: math.Vec3, under: math.Vec3, s: Skin, dt: f32) {
+    let v = b.vel.sub(under)
+    let along = v.sub(n.scale(v.dot(n)))
+    let fast = along.length()
+    let loss = (s.drag + s.thick * fast) * dt
+    let keep = if fast <= loss { 0.0 } else { 1.0 - loss / fast }
+    b.vel = under.add(n.scale(v.dot(n))).add(along.scale(keep))
+    // The turn about the normal, like a top's, dies away by itself.
+    let top = n.scale(b.spin.dot(n))
+    b.spin = b.spin.sub(top).scale(keep).add(top.scale(1.0 - (if dt < 0.25 { dt * 3.0 } else { 0.75 })))
+}
+
+/// A round hole in a floor. The floor's own `touch` has to stop where the hole begins: ask `open`.
+@derive(Copy)
+pub struct Cup {
+    /// The middle of its mouth.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.Y
+    pub radius: f32 = 0.054
+    pub depth: f32 = 0.10
+}
+
+/// The rim is a hard edge of turf over plastic, and the inside is plastic.
+const RIM: Skin = Skin { bounce: 0.55, grip: 0.35 }
+const LINER: Skin = Skin { bounce: 0.42, grip: 0.22 }
+const BOTTOM: Skin = Skin { bounce: 0.25, grip: 0.6, drag: 3.0, thick: 4.0 }
+
+/// Whether there is hole instead of floor under the ball's middle.
+pub fn Cup.open(c: Cup, p: math.Vec3) -> bool {
+    let d = p.sub(c.at)
+    let high = d.dot(c.normal)
+    d.length_sq() - high * high < c.radius * c.radius
+}
+
+/// Lets the rim, the liner and the bottom push the ball. A ball that comes too fast drops too little on its way
+/// over, meets the far rim with its underside and goes on. One that comes off-centre swings round the rim and may
+/// be thrown out of it. Returns how hard it was hit.
+pub fn Cup.touch(c: Cup, mut b: Roller, dt: f32) -> f32 {
+    let d = b.pos.sub(c.at)
+    let high = d.dot(c.normal)
+    if high > b.radius || high < -c.depth - b.radius { return 0.0 }
+    let flat = d.sub(c.normal.scale(high))
+    let out = flat.length()
+    if out > c.radius + b.radius { return 0.0 }
+    let way = if out > 0.00001 { flat.scale(1.0 / out) } else { math.Vec3.ZERO }
+    let hit: f32 = 0.0
+    if high < 0.0 {
+        if out > c.radius - b.radius && way != math.Vec3.ZERO && out < c.radius { hit = b.touch(way.neg(), out - c.radius + b.radius, math.Vec3.ZERO, LINER) }
+        let above = high + c.depth
+        if above < b.radius {
+            hit = std.f32.max(hit, b.touch(c.normal, b.radius - above, math.Vec3.ZERO, BOTTOM))
+            b.slow(c.normal, math.Vec3.ZERO, BOTTOM, dt)
+        }
+    } else if out < c.radius && way != math.Vec3.ZERO {
+        // Over the hole, only its edge can hold the ball.
+        let edge = c.at.add(way.scale(c.radius))
+        let from = b.pos.sub(edge)
+        let far = from.length()
+        if far < b.radius && far > 0.00001 { hit = b.touch(from.scale(1.0 / far), b.radius - far, math.Vec3.ZERO, RIM) }
+    }
+    hit
+}
+
+/// In the hole for good: its top is below the mouth.
+pub fn Cup.holds(c: Cup, b: Roller) -> bool { c.open(b.pos) && b.pos.sub(c.at).dot(c.normal) < -b.radius }
+
+/// Where a moving box met a ball.
+@derive(Copy)
+pub struct Strike {
+    /// Share of the way from the first pose to the second.
+    pub time: f32
+    /// On the box, in the box's own space, and out of it there.
+    pub place: math.Vec3
+    pub normal: math.Vec3
+}
+
+/// How far `p` is from a box, and which way out that is, both in the box's own space. Negative inside.
+pub fn box_gap(half: math.Vec3, p: math.Vec3) -> (f32, math.Vec3) {
+    let near = p.clamp(half.neg(), half)
+    let d = p.sub(near)
+    let far = d.length()
+    if far > 0.000001 { return (far, d.scale(1.0 / far)) }
+    // Inside: the nearest side.
+    let x = half.x - p.x.abs()
+    let y = half.y - p.y.abs()
+    let z = half.z - p.z.abs()
+    if x <= y && x <= z { return (-x, math.Vec3.new(std.f32.copysign(1.0, p.x), 0.0, 0.0)) }
+    if z <= y { return (-z, math.Vec3.new(0.0, 0.0, std.f32.copysign(1.0, p.z))) }
+    (-y, math.Vec3.new(0.0, std.f32.copysign(1.0, p.y), 0.0))
+}
+
+const MOST_STEPS: u64 = 40
+/// Metres at which they count as touching.
+const TOUCHING: f32 = 0.0002
+
+/// The first moment at which a box that goes from one pose to another meets a ball that goes from `ball` to
+/// `ball_to` meanwhile. However fast it swings, it can't pass through: this never steps further than the gap
+/// that is left. `None` if they don't meet, or are only parting.
+pub fn sweep_box(
+    half: math.Vec3, from: math.Vec3, from_rot: math.Quat, to: math.Vec3, to_rot: math.Quat,
+    ball: math.Vec3, ball_to: math.Vec3, radius: f32,
+) -> Option<Strike> {
+    // No point of the box or the ball goes further than this in the whole time.
+    let turn = 2.0 * std.f32.acos(std.f32.clamp(from_rot.dot(to_rot).abs(), 0.0, 1.0))
+    let most = to.sub(from).sub(ball_to.sub(ball)).length() + turn * (half.length() + radius) + 0.000001
+    let t: f32 = 0.0
+    let last: f32 = std.f32.INFINITY
+    for _ in 0..MOST_STEPS {
+        let rot = from_rot.slerp(to_rot, t)
+        let p = rot.conjugate().mul_vec3(ball.lerp(ball_to, t).sub(from.lerp(to, t)))
+        let (gap, n) = box_gap(half, p)
+        let left = gap - radius
+        if left <= TOUCHING {
+            // Touching from the start and moving off isn't a strike.
+            if t == 0.0 {
+                let q = from_rot.slerp(to_rot, 0.05).conjugate().mul_vec3(ball.lerp(ball_to, 0.05).sub(from.lerp(to, 0.05)))
+                let (then, _) = box_gap(half, q)
+                if then >= gap { return .None }
+            }
+            return .Some(Strike { time: t, place: p.sub(n.scale(gap)), normal: n })
+        }
+        last = left
+        t += left / most
+        if t > 1.0 { return .None }
+    }
+    // Grazing along it: near enough.
+    if last < 0.001 {
+        let rot = from_rot.slerp(to_rot, t)
+        let (gap, n) = box_gap(half, rot.conjugate().mul_vec3(ball.lerp(ball_to, t).sub(from.lerp(to, t))))
+        return .Some(Strike { time: t, place: n.scale(-gap), normal: n })
+    }
+    .None
+}
+
+/// Strikes the ball with something much heavier that isn't held stiffly, such as a club's head of `mass` balls.
+/// `n` points from it to the ball and `v` is how fast it goes there.
+pub fn Roller.strike(mut b: Roller, n: math.Vec3, v: math.Vec3, mass: f32, s: Skin) {
+    let into = v.sub(b.vel).dot(n)
+    if into <= 0.0 { return }
+    let push = into * (1.0 + s.bounce) * mass / (1.0 + mass)
+    b.vel = b.vel.add(n.scale(push))
+    b.rub(n, v, s.grip * push)
+}

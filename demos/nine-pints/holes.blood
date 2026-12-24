@@ -1,0 +1,723 @@
+/// The nine holes and the practice green, as the ball feels them: where the floor is, what stands on it and
+/// what moves. `greens.blood` draws the same numbers, so what is seen is what is played.
+///
+/// Every hole has a space of its own: the tee is at x = 0, z = 0, play goes towards -Z, y = 0 is the ground
+/// the player stands on. What moves is a pure function of the hole's clock, which runs round in `cycle`
+/// seconds. That is what makes a replay, and a test, the same as the first time.
+namespace nine_pints
+
+pub const GUT: u64 = 0
+pub const STOMACH: u64 = 1
+pub const RIBS: u64 = 2
+pub const HEART: u64 = 3
+pub const LUNG: u64 = 4
+pub const TEETH: u64 = 5
+pub const EAR: u64 = 6
+pub const EYE: u64 = 7
+pub const BRAIN: u64 = 8
+/// The practice green, in the giant's palm.
+pub const PALM: u64 = 9
+pub const HOLES: u64 = 9
+pub const PLACES: u64 = 10
+
+pub const BALL: f32 = 0.02135
+
+pub fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+pub fn v2(x: f32, y: f32) -> math.Vec2 { math.Vec2.new(x, y) }
+pub fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+/// 0 before `a`, 1 after `b`, and smooth between. `b` may be the smaller.
+pub fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub struct About { pub name: str, pub par: u32, pub tip: str }
+
+/// What the signs say.
+pub fn about(id: u64) -> About {
+    match id {
+        0 => About { name: "The Long Gut", par: 2, tip: "Into the mouth of it, and wait." }
+        1 => About { name: "Stomach Ferry", par: 3, tip: "The cracker sails when it likes." }
+        2 => About { name: "Rib Tickler", par: 2, tip: "Straight is blocked. Play a tune." }
+        3 => About { name: "Two Valves", par: 3, tip: "They open on the beat. Never both." }
+        4 => About { name: "Deep Breath", par: 3, tip: "It leans when it breathes." }
+        5 => About { name: "The Chatterer", par: 3, tip: "It has to stop for air." }
+        6 => About { name: "Cochlea", par: 2, tip: "Up, past the hammer, and round." }
+        7 => About { name: "The Big Blink", par: 3, tip: "Roll in while it is dark." }
+        8 => About { name: "Brainstorm", par: 3, tip: "Only a lit nerve carries you." }
+        _ => About { name: "Practice", par: 0, tip: "Three cups, no score." }
+    }
+}
+
+// ── What a hole is made of ─────────────────────────────────────────────────────────────────────
+
+/// What something is made of, for the sound and the look of a hit.
+pub const WOOD: u32 = 0
+pub const BONE: u32 = 1
+pub const SOFT: u32 = 2
+pub const TOOTH: u32 = 3
+pub const FLAP: u32 = 4
+
+pub fn skin_of(kind: u32) -> bxr.phys.Skin {
+    match kind {
+        1 => bxr.phys.Skin { bounce: 0.90, grip: 0.12 }
+        2 => bxr.phys.Skin { bounce: 0.86, grip: 0.20 }
+        3 => bxr.phys.Skin { bounce: 0.55, grip: 0.20 }
+        4 => bxr.phys.Skin { bounce: 0.45, grip: 0.25 }
+        _ => bxr.phys.Skin { bounce: 0.68, grip: 0.20 }
+    }
+}
+
+/// A kerb: a straight line, thick and as high as `top`, with rounded ends.
+@derive(Copy)
+pub struct Rail {
+    pub a: math.Vec2
+    pub b: math.Vec2
+    pub half: f32 = 0.035
+    pub top: f32 = 0.09
+    pub kind: u32 = 0
+}
+
+/// Something that moves, seen from above: a rectangle with round corners, or a disc if both halves are 0,
+/// between two heights.
+@derive(Copy)
+pub struct Mover {
+    pub at: math.Vec2 = math.Vec2.ZERO
+    pub yaw: f32 = 0.0
+    pub hx: f32 = 0.0
+    pub hz: f32 = 0.0
+    pub round: f32 = 0.02
+    pub lo: f32 = 0.0
+    pub hi: f32 = 0.2
+    pub kind: u32 = 0
+}
+
+/// A curved gutter, or a nerve: a line with a height, and how far along each point is.
+pub struct Track {
+    pub pts: Vec<math.Vec3> = []
+    pub along: Vec<f32> = []
+    /// Half its width, and the radius of its round bottom.
+    pub half: f32 = 0.13
+    pub bowl: f32 = 0.13
+}
+
+/// A place on a track.
+@derive(Copy)
+pub struct Near {
+    pub i: u64
+    pub s: f32
+    /// Metres to the right of the middle.
+    pub aside: f32
+    pub y: f32
+    /// Level, and along the track.
+    pub dir: math.Vec2
+    pub rise: f32
+    /// Metres past either end.
+    pub past: f32
+}
+
+pub fn Track.push(mut k: Track, p: math.Vec3) {
+    let n = k.pts.len()
+    k.along.push(if n == 0 { 0.0 } else { k.along[n - 1] + std.f32.hypot(p.x - k.pts[n - 1].x, p.z - k.pts[n - 1].z) })
+    k.pts.push(p)
+}
+
+pub fn Track.length(k: Track) -> f32 { if k.pts.is_empty() { 0.0 } else { k.along[k.along.len() - 1] } }
+
+/// Makes it fall evenly from one height to another.
+priv fn Track.fall(mut k: Track, from: f32, to: f32) {
+    let all = k.length()
+    for i in 0..k.pts.len() { k.pts[i].y = from + (to - from) * k.along[i] / all }
+}
+
+/// The nearest place to `p`. `hint` is where it was a moment ago; the search stays near there, which is
+/// quicker, and right where a track passes close to itself. `NOWHERE` looks everywhere.
+pub fn Track.near(k: Track, x: f32, z: f32, hint: u64) -> Near {
+    let n = k.pts.len() - 1
+    let lo: u64 = if hint == NOWHERE || hint < 4 { 0 } else { hint - 4 }
+    let hi: u64 = if hint == NOWHERE { n } else { std.num.min(hint + 5, n) }
+    let best = std.f32.INFINITY
+    let out = Near { i: 0, s: 0.0, aside: 0.0, y: 0.0, dir: math.Vec2.ZERO, rise: 0.0, past: 0.0 }
+    for i in lo..hi {
+        let a = k.pts[i]
+        let b = k.pts[i + 1]
+        let dx = b.x - a.x
+        let dz = b.z - a.z
+        let long = k.along[i + 1] - k.along[i]
+        let t = ((x - a.x) * dx + (z - a.z) * dz) / (long * long)
+        let u = unit(t)
+        let ox = x - a.x - dx * u
+        let oz = z - a.z - dz * u
+        let d = ox * ox + oz * oz
+        if d >= best { continue }
+        best = d
+        let dir = v2(dx / long, dz / long)
+        out = Near {
+            i, s: k.along[i] + long * u, aside: -ox * dir.y + oz * dir.x, y: a.y + (b.y - a.y) * u, dir, rise: (b.y - a.y) / long
+            past: if i == 0 && t < 0.0 { -t * long } else if i + 1 == n && t > 1.0 { (t - 1.0) * long } else { 0.0 }
+        }
+    }
+    out
+}
+
+pub const NOWHERE: u64 = 0xffff
+
+pub fn Track.at(k: Track, s: f32) -> math.Vec3 {
+    let i: u64 = 0
+    while i + 2 < k.pts.len() && k.along[i + 1] < s { i += 1 }
+    k.pts[i].lerp(k.pts[i + 1], unit((s - k.along[i]) / (k.along[i + 1] - k.along[i])))
+}
+
+pub struct Hole {
+    pub id: u64
+    pub cups: Vec<bxr.phys.Cup>
+    /// The edges of its greens.
+    pub greens: Vec<Vec<math.Vec2>>
+    pub rails: Vec<Rail>
+    pub track: Track
+    pub nerves: Vec<Track>
+    /// Seconds after which everything that moves is where it was.
+    pub cycle: f32
+    /// A box around all of it, from above.
+    pub low: math.Vec2
+    pub high: math.Vec2
+}
+
+/// What is under a place.
+@derive(Copy)
+pub struct Floor {
+    pub y: f32 = 0.0
+    /// How it rises along x and z.
+    pub sx: f32 = 0.0
+    pub sz: f32 = 0.0
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub skin: bxr.phys.Skin = TURF
+    /// What is there: `ON_*`.
+    pub on: u32 = 0
+}
+
+pub const ON_GREEN: u32 = 0
+pub const ON_TRACK: u32 = 1
+pub const ON_RAFT: u32 = 2
+pub const ON_ACID: u32 = 3
+/// The park, where no ball belongs.
+pub const ON_GROUND: u32 = 4
+
+/// A ball that rolls at 1.8 m/s goes 3.5 m on it: a quick carpet.
+pub const TURF: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.32, grip: 0.45, drag: 0.46 }
+const SLIME: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.25, grip: 0.40, drag: 0.10, thick: 0.13 }
+const SNAIL: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.25, grip: 0.40, drag: 0.03, thick: 0.09 }
+const DRUM: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.25, grip: 0.45, drag: 0.24 }
+const CRACKER: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.25, grip: 0.45, drag: 0.30 }
+const GRASS: bxr.phys.Skin = bxr.phys.Skin { bounce: 0.30, grip: 0.60, drag: 1.2 }
+
+// ── Making them ────────────────────────────────────────────────────────────────────────────────
+
+pub fn Hole.new(id: u64) -> Hole {
+    let h = Hole { id, cups: [], greens: [], rails: [], track: Track {}, nerves: [], cycle: 1.0, low: math.Vec2.ZERO, high: math.Vec2.ZERO }
+    match id {
+        0 => h.gut()
+        1 => h.stomach()
+        2 => h.ribs()
+        3 => h.heart()
+        4 => h.lung()
+        5 => h.teeth()
+        6 => h.ear()
+        7 => h.eye()
+        8 => h.brain()
+        _ => h.palm()
+    }
+    h.low = v2(9.0, 9.0)
+    h.high = v2(-9.0, -9.0)
+    for g in h.greens { for p in g {
+        h.low = h.low.min(p)
+        h.high = h.high.max(p)
+    } }
+    for p in h.track.pts {
+        h.low = h.low.min(v2(p.x - 0.16, p.z - 0.16))
+        h.high = h.high.max(v2(p.x + 0.16, p.z + 0.16))
+    }
+    move h
+}
+
+/// A green with a kerb all round but along the edges in `open`. The edge `i` goes from point `i` to the next.
+priv fn Hole.green(mut h: Hole, pts: [math.Vec2], open: [u64], rail: Rail) {
+    let all: Vec<math.Vec2> = []
+    for p in pts { all.push(p) }
+    for i in 0..pts.len {
+        let skip = false
+        for o in open { if o == i { skip = true } }
+        if !skip { h.wall(pts[i], pts[(i + 1) % pts.len], rail) }
+    }
+    h.greens.push(move all)
+}
+
+/// `rail.top` is how far it stands out of the floor.
+priv fn Hole.wall(mut h: Hole, a: math.Vec2, b: math.Vec2, rail: Rail) {
+    h.rails.push(Rail { a, b, top: larger(height(h.id, a.x, a.y, 0.0), height(h.id, b.x, b.y, 0.0)) + rail.top, ..rail })
+}
+
+priv fn Hole.cup(mut h: Hole, x: f32, z: f32) {
+    let y = height(h.id, x, z, 0.0)
+    let d: f32 = 0.05
+    let sx = (height(h.id, x + d, z, 0.0) - height(h.id, x - d, z, 0.0)) / (2.0 * d)
+    let sz = (height(h.id, x, z + d, 0.0) - height(h.id, x, z - d, 0.0)) / (2.0 * d)
+    h.cups.push(bxr.phys.Cup { at: v3(x, y, z), normal: v3(-sx, 1.0, -sz).normalize_or_zero() })
+}
+
+const PLAIN: Rail = Rail { a: math.Vec2 { x: 0.0, y: 0.0 }, b: math.Vec2 { x: 0.0, y: 0.0 } }
+
+/// How high the first tee is, so that there is somewhere to run down from.
+pub const DECK: f32 = 1.0
+const DECK_END: f32 = -2.3
+/// Between two rows of the gut, and how far they go to each side.
+const ROW: f32 = 0.42
+const REACH: f32 = 0.85
+
+priv fn Hole.gut(mut h: Hole) {
+    h.green([v2(-0.65, 0.45), v2(-0.65, -1.65), v2(-0.15, DECK_END), v2(0.15, DECK_END), v2(0.65, -1.65), v2(0.65, 0.45)], [2], PLAIN)
+    let k = Track { half: 0.13, bowl: 0.13 }
+    k.push(v3(0.0, 0.0, DECK_END))
+    k.push(v3(0.0, 0.0, DECK_END - 0.12))
+    arc(mut k, v2(0.26, DECK_END - 0.12), 0.26, std.f32.PI, -std.f32.HALF_PI, 6)
+    let z = DECK_END - 0.38
+    let to: f32 = 1.0
+    for _ in 0..4u64 {
+        let last = k.pts[k.pts.len() - 1].x
+        for i in 1..=8u64 {
+            k.push(v3(last + (to * REACH - last) * i.to_f32() / 8.0, 0.0, z))
+        }
+        arc(mut k, v2(to * REACH, z - ROW * 0.5), ROW * 0.5, -std.f32.HALF_PI, to * std.f32.PI, 10)
+        z -= ROW
+        to = -to
+    }
+    for i in 1..=6u64 { k.push(v3(-REACH + (REACH - 0.24) * i.to_f32() / 6.0, 0.0, z)) }
+    arc(mut k, v2(-0.24, z - 0.24), 0.24, -std.f32.HALF_PI, std.f32.HALF_PI, 6)
+    k.push(v3(0.0, 0.0, -4.95))
+    k.fall(DECK - 0.047, 0.03)
+    h.track = move k
+    h.green([v2(-0.15, -4.9), v2(-0.75, -4.95), v2(-1.05, -5.4), v2(-1.05, -6.7), v2(-0.7, -7.15), v2(0.7, -7.15), v2(1.05, -6.7), v2(1.05, -5.4), v2(0.75, -4.95), v2(0.15, -4.9)], [9], PLAIN)
+    h.cup(-0.35, -5.65)
+    h.cycle = 4.0
+}
+
+/// Points along a circle, seen from above. Angles go from +X towards +Z being negative, as on paper with -Z up.
+priv fn arc(mut k: Track, c: math.Vec2, r: f32, from: f32, sweep: f32, n: u64) {
+    for i in 1..=n {
+        let (s, co) = std.f32.sin_cos(from + sweep * i.to_f32() / n.to_f32())
+        k.push(v3(c.x + r * co, 0.0, c.y - r * s))
+    }
+}
+
+/// The stomach: where the acid is, and the cracker on it.
+pub const SHORE: f32 = -2.2
+pub const SHORE_TOO: f32 = -4.2
+pub const RAFT: f32 = 0.42
+
+priv fn Hole.stomach(mut h: Hole) {
+    h.green([
+        v2(-0.6, 0.45), v2(-0.62, -0.9), v2(-0.95, -1.7), v2(-1.15, -2.6), v2(-1.15, -3.9), v2(-1.0, -5.0), v2(-0.85, -6.0), v2(-0.45, -6.55)
+        v2(0.45, -6.55), v2(0.85, -6.0), v2(1.0, -5.0), v2(1.15, -3.9), v2(1.15, -2.6), v2(0.95, -1.7), v2(0.62, -0.9), v2(0.6, 0.45)
+    ], [], PLAIN)
+    h.cup(0.22, -5.55)
+    h.cycle = 9.0
+}
+
+/// Where the cracker is, 0 at the near shore and 1 at the far one.
+pub fn ferry(t: f32) -> f32 { ramp(2.4, 4.4, t) - ramp(6.9, 8.9, t) }
+pub fn raft_z(t: f32) -> f32 { SHORE - RAFT + (SHORE_TOO - SHORE + 2.0 * RAFT) * ferry(t) }
+/// How far it leans to let the ball off.
+pub fn raft_lean(t: f32) -> f32 { 0.085 * (ramp(4.4, 5.2, t) - ramp(6.2, 6.8, t)) }
+
+/// The ribs' roots along the green. They pair up, but not opposite each other.
+pub const RIB_Z: [f32; 6] = [-1.25, -1.85, -2.55, -3.15, -3.85, -4.35]
+pub const RIB_LONG: f32 = 0.42
+
+priv fn Hole.ribs(mut h: Hole) {
+    h.green([v2(-0.8, 0.45), v2(-0.8, -5.6), v2(-0.45, -6.05), v2(0.45, -6.05), v2(0.8, -5.6), v2(0.8, 0.45)], [], PLAIN)
+    // The breastbone, right in the way.
+    h.wall(v2(-0.20, -4.72), v2(0.20, -4.72), Rail { half: 0.07, top: 0.16, kind: BONE, ..PLAIN })
+    h.cup(0.0, -5.35)
+    h.cycle = 5.0
+}
+
+pub const VALVE_ONE: f32 = -2.1
+pub const VALVE_TWO: f32 = -4.3
+/// How far to the right the second one is.
+pub const VALVE_SHIFT: f32 = 0.22
+pub const VALVE_HALF: f32 = 0.27
+pub const BEAT: f32 = 2.4
+
+priv fn Hole.heart(mut h: Hole) {
+    h.green([
+        v2(-0.55, 0.45), v2(-0.75, -0.6), v2(-0.75, -2.1), v2(-0.95, -2.5), v2(-1.05, -3.3), v2(-0.85, -4.3), v2(-0.7, -5.4), v2(-0.35, -6.0)
+        v2(0.35, -6.0), v2(0.7, -5.4), v2(0.85, -4.3), v2(1.05, -3.3), v2(0.95, -2.5), v2(0.75, -2.1), v2(0.75, -0.6), v2(0.55, 0.45)
+    ], [], PLAIN)
+    let thick = Rail { half: 0.05, top: 0.13, ..PLAIN }
+    h.wall(v2(-0.80, VALVE_ONE), v2(-VALVE_HALF - 0.05, VALVE_ONE), thick)
+    h.wall(v2(VALVE_HALF + 0.05, VALVE_ONE), v2(0.80, VALVE_ONE), thick)
+    h.wall(v2(-0.88, VALVE_TWO), v2(VALVE_SHIFT - VALVE_HALF - 0.05, VALVE_TWO), thick)
+    h.wall(v2(VALVE_SHIFT + VALVE_HALF + 0.05, VALVE_TWO), v2(0.88, VALVE_TWO), thick)
+    h.cup(0.05, -5.3)
+    h.cycle = BEAT
+}
+
+/// How far a valve is open, 0 to 1. The second opens as the first shuts.
+pub fn valve(which: u64, t: f32) -> f32 {
+    let u = t / BEAT
+    if which == 0 { ramp(0.02, 0.09, u) - ramp(0.47, 0.54, u) } else { ramp(0.52, 0.59, u) + 1.0 - ramp(-0.03, 0.04, u) }
+}
+
+/// Little domes of the lung, soft as rubber.
+pub const DOMES: [math.Vec3; 5] = [
+    math.Vec3 { x: -0.45, y: 0.13, z: -1.75 }, math.Vec3 { x: 0.55, y: 0.15, z: -2.35 }, math.Vec3 { x: -0.12, y: 0.12, z: -3.05 }
+    math.Vec3 { x: -0.72, y: 0.15, z: -3.75 }, math.Vec3 { x: 0.42, y: 0.13, z: -4.05 }
+]
+
+priv fn Hole.lung(mut h: Hole) {
+    h.green([
+        v2(-0.5, 0.45), v2(-0.6, -0.4), v2(-1.0, -1.2), v2(-1.22, -2.3), v2(-1.25, -3.6), v2(-1.05, -4.8), v2(-0.65, -5.6), v2(-0.3, -5.85)
+        v2(0.3, -5.85), v2(0.65, -5.6), v2(1.05, -4.8), v2(1.25, -3.6), v2(1.22, -2.3), v2(1.0, -1.2), v2(0.6, -0.4), v2(0.5, 0.45)
+    ], [], Rail { top: 0.13, ..PLAIN })
+    h.cup(0.0, -5.2)
+    h.cycle = 7.0
+}
+
+/// How full it is, 0 to 1. In more quickly than out.
+pub fn breath(t: f32) -> f32 { ramp(0.0, 2.6, t) - ramp(3.1, 6.6, t) }
+
+pub const BITE_ONE: f32 = -2.45
+pub const BITE_TWO: f32 = -3.75
+pub const TEETH_WIDE: f32 = 0.225
+
+priv fn Hole.teeth(mut h: Hole) {
+    h.green([v2(-0.5, 0.45), v2(-0.7, -0.7), v2(-0.7, -4.6), v2(-0.4, -5.55), v2(0.4, -5.55), v2(0.7, -4.6), v2(0.7, -0.7), v2(0.5, 0.45)], [], PLAIN)
+    h.cup(0.0, -4.95)
+    h.cycle = 4.2
+}
+
+/// How far a row of teeth is up, in metres. It chatters, and then it has to breathe.
+pub fn bite(which: u64, t: f32) -> f32 {
+    let u = std.f32.rem_euclid(t - if which == 0 { 0.0 } else { 0.55 }, 4.2)
+    let open = ramp(2.0, 2.25, u) - ramp(3.95, 4.15, u)
+    let s = std.f32.sin(u * std.f32.TAU * 2.5)
+    0.004 + 0.045 * s * s * (1.0 - open) + 0.21 * open
+}
+
+pub const SHELL: math.Vec2 = math.Vec2 { x: -1.05, y: -3.05 }
+pub const SHELL_IN: f32 = 0.27
+pub const BASIN: f32 = 0.43
+pub const SHELL_TOP: f32 = 0.14
+pub const HAMMER: f32 = -2.35
+
+priv fn Hole.ear(mut h: Hole) {
+    h.green([v2(-0.42, 0.45), v2(-0.42, -1.7), v2(-0.17, -2.75), v2(0.17, -2.75), v2(0.42, -1.7), v2(0.42, 0.45)], [2], PLAIN)
+    let k = Track { half: 0.16, bowl: 0.26 }
+    k.push(v3(0.0, 0.0, -2.75))
+    k.push(v3(0.0, 0.0, -2.9))
+    let steps: u64 = 72
+    let turns: f32 = 1.72
+    for i in 0..=steps {
+        let u = i.to_f32() / steps.to_f32()
+        let (s, c) = std.f32.sin_cos(u * turns * std.f32.TAU)
+        let r = 1.05 + (SHELL_IN - 1.05) * u
+        k.push(v3(SHELL.x + r * c, 0.0, SHELL.y - r * s))
+    }
+    k.fall(SHELL_TOP - 0.008, 0.045)
+    h.track = move k
+    h.cups.push(bxr.phys.Cup { at: v3(SHELL.x, 0.015, SHELL.y) })
+    h.cycle = 3.0
+}
+
+pub const PUPIL: math.Vec2 = math.Vec2 { x: 0.0, y: -3.7 }
+pub const EYE_WIDE: f32 = 1.45
+/// The iris is a kerb in a ring that comes up out of the floor.
+pub const IRIS: f32 = 0.40
+pub const IRIS_THICK: f32 = 0.03
+
+priv fn Hole.eye(mut h: Hole) {
+    let pts: Vec<math.Vec2> = [v2(0.45, 0.45), v2(-0.45, 0.45)]
+    // Round from where the way in joins on its left to where it does on its right.
+    let from = std.f32.asin(0.45 / EYE_WIDE)
+    for i in 0..=26u64 {
+        let a = from + (std.f32.TAU - 2.0 * from) * i.to_f32() / 26.0
+        let (s, c) = std.f32.sin_cos(a)
+        pts.push(v2(PUPIL.x - EYE_WIDE * s, PUPIL.y + EYE_WIDE * c))
+    }
+    h.green(pts, [], PLAIN)
+    h.cup(PUPIL.x, PUPIL.y)
+    h.cycle = 5.0
+}
+
+/// How far the iris is shut, 0 to 1.
+pub fn iris(t: f32) -> f32 { 1.0 - (ramp(0.3, 0.8, t) - ramp(3.0, 3.6, t)) }
+
+pub const SPARK: math.Vec2 = math.Vec2 { x: 0.0, y: -1.45 }
+
+priv fn Hole.brain(mut h: Hole) {
+    h.green([
+        v2(-0.55, 0.45), v2(-0.75, -0.5), v2(-1.25, -1.2), v2(-1.5, -2.4), v2(-1.5, -4.2), v2(-1.25, -5.6), v2(-0.7, -6.5), v2(-0.25, -6.75)
+        v2(0.25, -6.75), v2(0.7, -6.5), v2(1.25, -5.6), v2(1.5, -4.2), v2(1.5, -2.4), v2(1.25, -1.2), v2(0.75, -0.5), v2(0.55, 0.45)
+    ], [], PLAIN)
+    let fold = Rail { half: 0.075, top: 0.12, kind: SOFT, ..PLAIN }
+    // Folds with a gap wherever a nerve goes through.
+    h.wall(v2(-0.35, -2.75), v2(0.0, -2.62), fold)
+    h.wall(v2(0.0, -2.62), v2(0.6, -2.85), fold)
+    h.wall(v2(-1.5, -2.55), v2(-1.15, -2.65), fold)
+    h.wall(v2(1.2, -2.9), v2(1.5, -2.75), fold)
+    h.wall(v2(-0.25, -4.5), v2(0.25, -4.35), fold)
+    h.wall(v2(0.25, -4.35), v2(0.62, -4.5), fold)
+    h.wall(v2(-1.5, -4.35), v2(-0.95, -4.55), fold)
+    h.wall(v2(1.25, -4.55), v2(1.5, -4.45), fold)
+    h.cup(0.0, -5.95)
+    // One home, one nearly, and one back where you came from.
+    h.nerve([SPARK, v2(-0.35, -1.9), v2(-0.75, -2.65), v2(-0.88, -3.5), v2(-0.72, -4.3), v2(-0.42, -4.95)])
+    h.nerve([SPARK, v2(0.45, -1.9), v2(0.9, -2.7), v2(1.05, -3.6), v2(0.92, -4.5), v2(0.75, -5.1)])
+    h.nerve([SPARK, v2(0.25, -2.1), v2(0.6, -2.25), v2(1.0, -1.95), v2(1.05, -1.45), v2(0.75, -0.95)])
+    h.cycle = 7.5
+}
+
+/// A smooth line through some points.
+priv fn Hole.nerve(mut h: Hole, pts: [math.Vec2]) {
+    let k = Track { half: 0.12 }
+    let n = pts.len
+    for i in 0..n - 1 {
+        let a = pts[if i == 0 { 0 } else { i - 1 }]
+        let b = pts[i]
+        let c = pts[i + 1]
+        let d = pts[std.num.min(i + 2, n - 1)]
+        for j in 0..6u64 {
+            let p = curve(a, b, c, d, j.to_f32() / 6.0)
+            k.push(v3(p.x, height(BRAIN, p.x, p.y, 0.0), p.y))
+        }
+    }
+    let e = pts[n - 1]
+    k.push(v3(e.x, height(BRAIN, e.x, e.y, 0.0), e.y))
+    h.nerves.push(move k)
+}
+
+/// Between `b` and `c`, on the smooth line through all four.
+pub fn curve(a: math.Vec2, b: math.Vec2, c: math.Vec2, d: math.Vec2, t: f32) -> math.Vec2 {
+    let t2 = t * t
+    let t3 = t2 * t
+    a.scale(-0.5 * t3 + t2 - 0.5 * t).add(b.scale(1.5 * t3 - 2.5 * t2 + 1.0)).add(c.scale(-1.5 * t3 + 2.0 * t2 + 0.5 * t)).add(d.scale(0.5 * t3 - 0.5 * t2))
+}
+
+/// How bright a nerve is, 0 to 1. One at a time, with a moment of dark between.
+pub fn lit(which: u64, t: f32) -> f32 {
+    let u = std.f32.rem_euclid(t, 7.5) - which.to_f32() * 2.5
+    if u < 0.0 || u > 2.5 { return 0.0 }
+    ramp(0.0, 0.12, u) - ramp(1.95, 2.15, u)
+}
+
+priv fn Hole.palm(mut h: Hole) {
+    let pts: Vec<math.Vec2> = []
+    for i in 0..28u64 {
+        let a = -i.to_f32() / 28.0 * std.f32.TAU
+        let (s, c) = std.f32.sin_cos(a)
+        // A palm: a little longer than wide, and flatter at the wrist.
+        pts.push(v2(1.45 * c * (1.0 + 0.08 * s), -1.55 - 1.95 * s * if s < 0.0 { 1.02 } else { 0.96 }))
+    }
+    h.green(pts, [], PLAIN)
+    h.cup(-0.65, -1.9)
+    h.cup(0.05, -2.9)
+    h.cup(0.75, -2.2)
+}
+
+// ── What moves ─────────────────────────────────────────────────────────────────────────────────
+
+pub const MOVERS: u64 = 12
+
+pub fn movers(id: u64, t: f32, mut out: [Mover; 12]) -> u64 {
+    match id {
+        0 => {
+            // The end of the gut waggles, and nobody can say which way it will point.
+            for i in 0..2u64 { out[i] = Mover { at: v2(LIPS_X + wag(t) + if i == 0 { -LIPS } else { LIPS }, LIPS_Z), round: 0.055, hi: 0.14, kind: SOFT } }
+            2
+        }
+        1 => {
+            // The cracker's rails, and the gate at each end that is shut while it sails.
+            let z = raft_z(t)
+            let far = ferry(t)
+            let y = 0.0
+            let gate = Mover { hx: RAFT, hz: 0.004, round: 0.014, hi: y + 0.075, kind: WOOD }
+            out[0] = Mover { at: v2(-RAFT, z), hx: 0.004, hz: RAFT, lo: y - 0.2, ..gate }
+            out[1] = Mover { at: v2(RAFT, z), ..out[0] }
+            out[2] = Mover { at: v2(0.0, z + RAFT - 0.016), hi: y - 0.03 + 0.105 * ramp(0.0, 0.03, far), lo: y - 0.2, ..gate }
+            out[3] = Mover { at: v2(0.0, z - RAFT + 0.016), hi: y - 0.03 + 0.105 * ramp(1.0, 0.97, far), lo: y - 0.2, ..gate }
+            4
+        }
+        2 => {
+            for i in 0..6u64 {
+                let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+                let a = rib_turn(i, t)
+                let (s, c) = std.f32.sin_cos(a)
+                // From its root at the kerb inwards, and leaning down the green.
+                out[i] = Mover { at: v2(side * (0.80 - 0.5 * RIB_LONG * c), RIB_Z[i] - 0.5 * RIB_LONG * s), yaw: -side * a, hx: RIB_LONG * 0.5, hz: 0.004, round: 0.034, hi: 0.13, kind: BONE }
+            }
+            6
+        }
+        3 => {
+            for k in 0..2u64 {
+                let open = valve(k, t) * 1.35
+                let (s, c) = std.f32.sin_cos(open)
+                let x = if k == 0 { 0.0 } else { VALVE_SHIFT }
+                let z = if k == 0 { VALVE_ONE } else { VALVE_TWO }
+                for i in 0..2u64 {
+                    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+                    let long = VALVE_HALF * 0.5
+                    out[k * 2 + i] = Mover { at: v2(x + side * (VALVE_HALF - long * c), z - long * s), yaw: -side * open, hx: long - 0.012, hz: 0.004, round: 0.016, hi: 0.12, kind: FLAP }
+                }
+            }
+            4
+        }
+        4 => {
+            for i in 0..5u64 { out[i] = Mover { at: v2(DOMES[i].x, DOMES[i].z), round: DOMES[i].y * (0.86 + 0.14 * breath(t)), hi: 0.2, kind: SOFT } }
+            5
+        }
+        5 => {
+            for k in 0..2u64 {
+                let y = bite(k, t)
+                let z = if k == 0 { BITE_ONE } else { BITE_TWO }
+                for i in 0..6u64 {
+                    // The incisors come down a hair further, as they do.
+                    let x = (i.to_f32() - 2.5) * TEETH_WIDE
+                    out[k * 6 + i] = Mover { at: v2(x, z), hx: TEETH_WIDE * 0.5 - 0.022, hz: 0.028, round: 0.018, lo: y, hi: y + 0.4, kind: TOOTH }
+                }
+            }
+            12
+        }
+        6 => {
+            out[0] = Mover { at: v2(hammer(t), HAMMER), round: 0.075, lo: SHELL_TOP - 0.02, hi: SHELL_TOP + 0.3, kind: BONE }
+            1
+        }
+        _ => 0
+    }
+}
+
+pub const LIPS_X: f32 = -0.045
+pub const LIPS_Z: f32 = -5.12
+/// From the middle of the end of the gut to the middle of each lip.
+pub const LIPS: f32 = 0.135
+pub fn wag(t: f32) -> f32 { 0.10 * std.f32.sin(t / 4.0 * std.f32.TAU) }
+
+/// The turn of a rib about its root. They open and close a little, as if something breathed in there.
+pub fn rib_turn(i: u64, t: f32) -> f32 { 0.62 + 0.16 * std.f32.sin((t / 5.0 + i.to_f32() * 0.17) * std.f32.TAU) }
+
+/// Where the hammer of the ear hangs, from side to side.
+pub fn hammer(t: f32) -> f32 { 0.30 * std.f32.sin(t / 3.0 * std.f32.TAU) }
+
+// ── The floor ──────────────────────────────────────────────────────────────────────────────────
+
+/// How high a green is at a place and a time. Smooth, and only for places on it.
+pub fn height(id: u64, x: f32, z: f32, t: f32) -> f32 {
+    match id {
+        // A little downhill to the mouth, so that nobody is left standing on its lip.
+        0 => if z > -4.0 { DECK - 0.045 * ramp(-0.2, DECK_END, z) } else {
+            0.05 * ramp(-5.9, -7.2, z) + 0.05 * ramp(0.45, 1.05, x.abs())
+        }
+        // Each shore goes on under the acid as it is, so that its edge has no slope of its own.
+        1 => if z > 0.5 * (SHORE + SHORE_TOO) {
+            // It rises towards the shore, so a weak ball comes back.
+            0.03 * (ramp(-0.8, -1.9, z) - ramp(-1.9, SHORE, z))
+        } else { 0.055 * ramp(0.25, 1.0, (x - 0.22).abs()) + 0.04 * ramp(-5.7, -6.5, z) }
+        4 => {
+            let b = breath(t)
+            let there = ramp(-0.7, -1.7, z) - ramp(-4.0, -4.95, z)
+            let lean = 0.057 * std.f32.sin(t / 7.0 * std.f32.TAU + 0.6)
+            let d = (x * x) / 0.55 + (z + 2.9) * (z + 2.9) / 0.9
+            there * (lean * x + 0.060 * b * std.f32.exp(-d))
+        }
+        5 => {
+            // The tongue: up, over, and down past its tip, with a furrow along the middle.
+            let hump = ramp(-0.6, -1.25, z) - ramp(-1.25, -2.1, z)
+            0.085 * hump * (1.0 - 0.38 * std.f32.exp(-x * x / 0.02))
+        }
+        6 => SHELL_TOP * ramp(-0.75, -1.85, z)
+        7 => {
+            let r = std.f32.hypot(x - PUPIL.x, z - PUPIL.y)
+            // A dish that is level again where the way in begins.
+            0.085 * ramp(0.05, EYE_WIDE, r) * ramp(-0.6, -2.3, z)
+        }
+        8 => {
+            let edge = ramp(-0.4, -1.1, z) * ramp(-6.4, -5.75, z)
+            0.013 * edge * (std.f32.sin(x * 4.3 + 1.6 * std.f32.sin(z * 1.7)) + std.f32.sin(z * 3.9 + 1.3 * std.f32.sin(x * 2.3 + 0.7)))
+        }
+        9 => {
+            let r = std.f32.hypot(x * 1.1, z + 1.6)
+            0.05 * ramp(1.0, 1.9, r) * ramp(-0.2, -1.0, z) + 0.018 * std.f32.sin(x * 1.9 + 0.4) * ramp(-0.8, -2.0, z)
+        }
+        _ => 0.0
+    }
+}
+
+/// The floor under a place. `hint` is where on the track the ball was, and is kept up to date.
+pub fn Hole.floor(h: Hole, x: f32, z: f32, t: f32, mut hint: u64) -> Floor {
+    if h.id == GUT && z < DECK_END + 0.001 && z > -4.95 { return h.gutter(x, z, mut hint, SLIME) }
+    if h.id == EAR && z < -2.75 || h.id == EAR && x < -0.42 { return h.gutter(x, z, mut hint, SNAIL) }
+    if h.id == STOMACH && z < SHORE && z > SHORE_TOO {
+        let on = z - raft_z(t)
+        if x.abs() < RAFT && on.abs() < RAFT {
+            let lean = raft_lean(t)
+            // It leans about its middle, and its far edge stays level with the shore.
+            return Floor { y: lean * (on + RAFT), sz: lean, vel: v3(0.0, 0.0, (raft_z(t + 0.01) - raft_z(t)) * 100.0), skin: CRACKER, on: ON_RAFT }
+        }
+        return Floor { y: -0.3, skin: GRASS, on: ON_ACID }
+    }
+    if !h.inside(x, z) { return Floor { y: -0.02, skin: GRASS, on: ON_GROUND } }
+    let d: f32 = 0.004
+    let y = height(h.id, x, z, t)
+    let f = Floor { y, sx: (height(h.id, x + d, z, t) - height(h.id, x - d, z, t)) / (2.0 * d), sz: (height(h.id, x, z + d, t) - height(h.id, x, z - d, t)) / (2.0 * d) }
+    if h.id == LUNG { f.vel = v3(0.0, (height(LUNG, x, z, t + 0.01) - y) * 100.0, 0.0) }
+    f
+}
+
+priv fn Hole.gutter(h: Hole, x: f32, z: f32, mut hint: u64, skin: bxr.phys.Skin) -> Floor {
+    let n = h.track.near(x, z, hint)
+    hint = n.i
+    if h.id == EAR {
+        // It ends in a round basin, whose floor is a wide, flat funnel.
+        let dx = x - SHELL.x
+        let dz = z - SHELL.y
+        let r = std.f32.hypot(dx, dz)
+        if r < BASIN && (n.past > 0.0 || r < 0.15 || n.aside.abs() > h.track.half) {
+            let s: f32 = 0.10
+            return Floor { y: 0.015 + s * larger(r - 0.054, 0.0), sx: s * dx / larger(r, 0.001), sz: s * dz / larger(r, 0.001), skin: DRUM, on: ON_TRACK }
+        }
+    }
+    if n.aside.abs() > h.track.half + 0.05 {
+        hint = NOWHERE
+        return Floor { y: -0.02, skin: GRASS, on: ON_GROUND }
+    }
+    let side = std.f32.clamp(n.aside, -h.track.half, h.track.half)
+    let tilt = side / h.track.bowl
+    Floor {
+        y: n.y + 0.5 * side * tilt
+        // `aside` grows along (-dir.y, dir.x).
+        sx: n.rise * n.dir.x - tilt * n.dir.y
+        sz: n.rise * n.dir.y + tilt * n.dir.x
+        // Its last stretch is as slow as the basin, or a ball would go round in there for ever.
+        skin: if h.id == EAR && n.s > h.track.length() - 0.8 { DRUM } else { skin }
+        on: ON_TRACK
+    }
+}
+
+/// On one of its greens.
+pub fn Hole.inside(h: Hole, x: f32, z: f32) -> bool {
+    for g in h.greens { if within(g, x, z) { return true } }
+    false
+}
+
+pub fn within(g: [math.Vec2], x: f32, z: f32) -> bool {
+    let in = false
+    let j = g.len - 1
+    for i in 0..g.len {
+        let a = g[i]
+        let b = g[j]
+        if (a.y > z) != (b.y > z) && x < (b.x - a.x) * (z - a.y) / (b.y - a.y) + a.x { in = !in }
+        j = i
+    }
+    in
+}

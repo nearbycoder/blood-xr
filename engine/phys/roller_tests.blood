@@ -1,0 +1,150 @@
+namespace bxr.phys
+
+const DT: f32 = 1.0 / 480.0
+const TURF: Skin = Skin { bounce: 0.3, grip: 0.4, drag: 0.55 }
+const FELT: Skin = Skin { bounce: 0.3, grip: 0.4 }
+
+/// A step on a plane through the origin.
+fn on_plane(mut b: Roller, n: math.Vec3, s: Skin) {
+    b.fall(DT)
+    let depth = b.radius - b.pos.dot(n)
+    if depth < 0.0 { return }
+    let _ = b.touch(n, depth, math.Vec3.ZERO, s)
+    b.slow(n, math.Vec3.ZERO, s, DT)
+}
+
+fn seated(at: math.Vec3, vel: math.Vec3) -> Roller { let r = Roller {}; Roller { pos: at.add(math.Vec3.new(0.0, r.radius, 0.0)), vel, ..r } }
+fn vec(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+test "a struck ball skids, then rolls at five sevenths of its speed" {
+    let b = seated(math.Vec3.ZERO, vec(0.0, 0.0, -2.0))
+    for _ in 0..480u64 { on_plane(mut b, math.Vec3.Y, FELT) }
+    assert (b.vel.z + 2.0 * 5.0 / 7.0).abs() < 0.02
+    assert b.slip(math.Vec3.Y, math.Vec3.ZERO).length() < 0.005
+    assert (b.spin.length() * b.radius - b.vel.length()).abs() < 0.01
+}
+
+test "rolling costs the same every second, so twice the speed goes four times as far" {
+    let far: [f32; 2] = [0.0; 2]
+    for i in 0..2u64 {
+        let v = 0.8 * (i + 1).to_f32()
+        let b = seated(math.Vec3.ZERO, vec(0.0, 0.0, -v))
+        b.spin = vec(-v / b.radius, 0.0, 0.0)
+        for _ in 0..4800u64 { on_plane(mut b, math.Vec3.Y, TURF) }
+        assert b.vel.length() < 0.001
+        far[i] = -b.pos.z
+        assert (far[i] - v * v / (2.0 * 0.55)).abs() < 0.03
+    }
+    assert (far[1] / far[0] - 4.0).abs() < 0.1
+}
+
+test "a slope pulls a rolling ball at five sevenths of a slide" {
+    let lean: f32 = 0.10
+    let n = vec(std.f32.sin(lean), std.f32.cos(lean), 0.0)
+    let b = Roller { pos: n.scale(0.02135) }
+    for _ in 0..480u64 { on_plane(mut b, n, FELT) }
+    let want = 9.81 * std.f32.sin(lean) * 5.0 / 7.0
+    assert (b.vel.length() - want).abs() < 0.02
+    assert b.vel.x > 0.0
+}
+
+test "a ball stays on a slope that pulls less than rolling costs" {
+    let n = vec(std.f32.sin(0.05), std.f32.cos(0.05), 0.0)
+    let b = Roller { pos: n.scale(0.02135) }
+    for _ in 0..2400u64 { on_plane(mut b, n, TURF) }
+    let crept = b.pos.distance(n.scale(0.02135))
+    dbg(crept)
+    assert crept < 0.01
+}
+
+test "a wall gives back its share, and turns a rolling ball" {
+    let b = Roller { pos: vec(0.0, 0.02, 0.0), vel: vec(1.0, 0.0, -1.0) }
+    let hit = b.touch(vec(-1.0, 0.0, 0.0), 0.0, math.Vec3.ZERO, Skin { bounce: 0.7, grip: 0.2 })
+    assert (hit - 1.0).abs() < 0.0001
+    assert (b.vel.x + 0.7).abs() < 0.0001
+    assert b.vel.z > -1.0 && b.vel.z < -0.6
+    assert b.spin.y != 0.0
+}
+
+test "sliding never gains speed" (seed: u64) {
+    let a = seed.to_f32()
+    let b = Roller { vel: vec(std.f32.sin(a), -0.5, std.f32.cos(a * 1.7)).scale(3.0), spin: vec(a % 7.0, -a % 11.0, a % 5.0).scale(20.0) }
+    let before = b.vel.length_sq() + 0.4 * b.radius * b.radius * b.spin.length_sq()
+    let _ = b.touch(math.Vec3.Y, 0.001, math.Vec3.ZERO, Skin { bounce: 0.6, grip: 0.7 })
+    assert b.vel.length_sq() + 0.4 * b.radius * b.radius * b.spin.length_sq() <= before + 0.0001
+}
+
+/// Rolls a ball at a cup on level ground, `aside` metres off its middle. True if it stays in.
+fn putts(fast: f32, aside: f32) -> (bool, Roller) {
+    let c = Cup {}
+    let b = seated(vec(aside, 0.0, 0.2), vec(0.0, 0.0, -fast))
+    b.spin = vec(-fast / b.radius, 0.0, 0.0)
+    for _ in 0..4000u64 {
+        let dt = DT * 0.25
+        b.fall(dt)
+        if c.open(b.pos) || b.pos.y < 0.0 { let _ = c.touch(mut b, dt) } else {
+            let depth = b.radius - b.pos.y
+            if depth >= 0.0 {
+                let _ = b.touch(math.Vec3.Y, depth, math.Vec3.ZERO, FELT)
+                b.slow(math.Vec3.Y, math.Vec3.ZERO, FELT, dt)
+            }
+        }
+        if c.holds(b) { return (true, b) }
+        if b.pos.length() > 0.6 { break }
+    }
+    (false, b)
+}
+
+test "a cup takes a ball through its middle up to about 1.6 metres a second" {
+    for v in [0.2f32, 0.5, 0.9, 1.4] { assert putts(v, 0.0).0 }
+    for v in [1.8f32, 2.6, 4.0] { assert !putts(v, 0.0).0 }
+}
+
+test "the further off the middle, the slower it has to be, and there are lip-outs" {
+    let fastest: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let v: f32 = 0.1
+        while v < 3.0 && putts(v, 0.014 * i.to_f32()).0 { v += 0.05 }
+        fastest[i] = v
+    }
+    assert fastest[0] > fastest[1] - 0.1 && fastest[1] > fastest[2] && fastest[2] > fastest[3]
+    // One that catches the edge comes away in another direction.
+    let turned = false
+    for i in 0..12u64 {
+        let (inside, b) = putts(1.0, 0.036 + 0.0015 * i.to_f32())
+        if !inside && b.vel.x.abs() > 0.25 { turned = true }
+    }
+    assert turned
+}
+
+test "no swing passes through the ball, at any speed or angle" (seed: u64) {
+    let half = vec(0.013, 0.014, 0.055)
+    let k = seed.to_f32()
+    let yaw = k * 0.7
+    let rot = math.Quat.from_rotation_y(yaw)
+    let ahead = rot.mul_vec3(vec(1.0, 0.0, 0.0))
+    for fast in [0.3f32, 1.0, 3.0, 9.0, 30.0] {
+        // Where the ball lies on the face, and how much of the frame is spent before it.
+        let step = fast / 72.0
+        let ball = rot.mul_vec3(vec(0.013 + 0.02135 + step * 0.4, 0.0, std.f32.sin(k) * 0.05))
+        let to = math.Quat.from_rotation_y(yaw + 0.3 * std.f32.cos(k * 3.0))
+        let .Some(s) = sweep_box(half, math.Vec3.ZERO, rot, ahead.scale(step), rot, ball, ball, 0.02135) else { assert false; return }
+        assert (s.time - 0.4).abs() < 0.08
+        assert (s.normal.x - 1.0).abs() < 0.001
+        // Turning as well, as long as the turn doesn't take the face away from the ball.
+        assert fast < 3.0 || sweep_box(half, math.Vec3.ZERO, rot, ahead.scale(step), to, ball, ball, 0.02135).is_some()
+        // The same swing backwards never meets it.
+        assert sweep_box(half, ahead.scale(-0.001), rot, ahead.scale(-step), rot, ball, ball, 0.02135).is_none()
+    }
+}
+
+test "a heavy head sends a ball off along its face, faster than it goes itself" {
+    let b = seated(math.Vec3.ZERO, math.Vec3.ZERO)
+    // An open face, 6 degrees off the way the club goes.
+    let n = vec(std.f32.sin(0.1), 0.0, -std.f32.cos(0.1))
+    b.strike(n, vec(0.0, 0.0, -1.5), 7.5, Skin { bounce: 0.78, grip: 0.3 })
+    let went = std.f32.atan2(b.vel.x, -b.vel.z)
+    assert b.vel.length() > 2.2 && b.vel.length() < 2.5
+    // Real balls start at about five sixths of the face's angle.
+    assert went > 0.1 * 0.7 && went < 0.1
+}
