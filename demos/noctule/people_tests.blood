@@ -1,0 +1,147 @@
+/// People rather than machines: they see late, aim beside, hold a stick unsteadily and look away now and then.
+/// What a flight is worth in stars is judged by what they manage.
+namespace noctule
+
+/// How somebody flies.
+struct Knack {
+    /// Seconds until the thumb does what the eyes ask for, up to 0.5.
+    late: f32
+    /// Radians by which the aim wanders, and the share of a full stick by which the thumb does.
+    wander: f32
+    shaky: f32
+    /// Holds the right stick forward on the straights, and beats the wings there.
+    eager: bool
+    /// Seconds between two moments of looking at something else.
+    dreams: f32
+    /// How often an attack of the owl isn't understood in time, as a share.
+    numb: f32
+}
+
+/// First time in a headset, after some evenings, and somebody who knows the way.
+fn knack(who: u64) -> Knack {
+    match who {
+        0 => Knack { late: 0.42, wander: 0.13, shaky: 0.22, eager: false, dreams: 9.0, numb: 0.6 }
+        1 => Knack { late: 0.28, wander: 0.07, shaky: 0.12, eager: false, dreams: 25.0, numb: 0.3 }
+        _ => Knack { late: 0.2, wander: 0.035, shaky: 0.06, eager: true, dreams: 1e6, numb: 0.08 }
+    }
+}
+
+struct Person { knack: Knack, asked: [Wish; 32] = [Wish {}; 32], tick: u64 = 0, seed: bxr.anim.Rng, away: f32 = 0.0, hunted: bool = false, lost: bool = false }
+
+/// A frame of flying and of the rules, without all that is only looked at and listened to.
+fn bare_frame(mut p: Player) {
+    p.f.time += DT
+    p.f.dt = DT
+    let f = p.f
+    p.w.rig.apply(mut f)
+    p.w.begin()
+    p.g.tracker.update(f)
+    p.g.arms.update(p.g.tracker, f, DT)
+    let was = f.head.pos
+    let _ = fly(mut p.g, mut p.w, f, DT)
+    play(mut p.g, mut p.w, was, p.g.flight.pos, DT)
+}
+
+/// Something that wanders between -1 and 1 and never repeats soon.
+fn wander(t: f32, k: f32) -> f32 { 0.6 * std.f32.sin(t * 0.83 + k) + 0.4 * std.f32.sin(t * 2.17 + k * 2.3) }
+
+/// One frame of flying at `to`.
+fn Person.fly(mut h: Person, mut p: Player, to: math.Vec3) {
+    let t = h.tick.to_f32() * DT
+    let k = pace(p.g.set.comfort.to_u64())
+    let d = to.sub(p.g.flight.pos)
+    let aim = turned(d, h.knack.wander * wander(t, 1.0)).add(v3(0.0, d.length() * h.knack.wander * 0.6 * wander(t, 4.0), 0.0))
+    let w = steer(p.g.flight, k, p.g.flight.pos.add(aim))
+    let off = wrap(std.f32.atan2(-d.x, -d.z) - p.g.flight.heading).abs()
+    if h.knack.eager && off < 0.35 && d.length() > 22.0 { w.pace = 1.0 }
+    // Only who knows how thinks of braking.
+    if !h.knack.eager { w.pace = 0.0 }
+    h.asked[h.tick % 32] = w
+    let behind = (h.knack.late / DT).to_u64()
+    let now = if h.tick >= behind { h.asked[(h.tick - behind) % 32] } else { Wish {} }
+    if h.tick % 60 == 0 && h.seed.unit() * h.knack.dreams < 1.0 { h.away = h.seed.range(0.4, 1.1) }
+    h.away = larger(h.away - DT, 0.0)
+    if h.away == 0.0 {
+        p.f.hands[0].stick = math.Vec2.new(std.f32.clamp(now.bank + h.knack.shaky * wander(t * 2.0, 7.0), -1.0, 1.0), std.f32.clamp(-now.climb + h.knack.shaky * wander(t * 2.0, 9.0), -1.0, 1.0))
+        p.f.hands[1].stick = math.Vec2.new(0.0, -now.pace)
+        trigger(mut p, h.knack.eager && now.pace > 0.5 && d.y > -4.0)
+    }
+    h.tick += 1
+    bare_frame(mut p)
+}
+
+/// A flight of one kind: what it brought, its stars, and rings missed or the longest run of moths.
+fn evening(mut p: Player, mode: Mode, who: u64, seed: u64) -> (u32, u32, u32) {
+    begin(mut p.g, mut p.w, mode)
+    p.g.leap = .None
+    p.g.perched = false
+    p.g.begun = true
+    let f = p.f
+    p.w.rig.apply(mut f)
+    bring(mut p.g, mut p.w, f, p.g.plan.perches[0])
+    p.g.best = [0; 4]
+    p.g.book.stars = [0; 4]
+    if mode == .Owl { p.g.owl.wake(p.g.flight.pos, forward(p.g.flight.heading)) }
+    let h = Person { knack: knack(who), seed: bxr.anim.Rng.new(seed) }
+    let time: f32 = 0.0
+    while p.g.stage == .Flying && time < 400.0 {
+        let at = p.g.flight.pos
+        let to = at.add(forward(p.g.flight.heading).scale(30.0))
+        match mode {
+            .Hunt => {
+                let best: f32 = 1e9
+                let way = forward(p.g.flight.heading)
+                // Whoever has gone round a moth twice looks for another one.
+                if p.g.prey.since > 7.0 && h.tick % 720 > 500 { h.fly(mut p, at.add(way.scale(20.0)).add(v3(0.0, if at.y > 50.0 { -8.0 } else { 0.0 }, 0.0))); time += DT; continue }
+                for m in p.g.prey.moths {
+                    if !m.live { continue }
+                    let d = m.at.sub(at)
+                    let cost = d.length() * (1.6 - way.dot(d.normalize_or_zero()))
+                    if cost < best { best = cost; to = m.at }
+                }
+                if p.g.prey.hawk.live { to = p.g.prey.hawk.at }
+            }
+            .Owl => {
+                // Turns away when it comes, some sooner than others.
+                let far = p.g.owl.at.sub(at).length()
+                let hunted = p.g.owl.hunts()
+                if hunted && !h.hunted { h.lost = h.seed.unit() < h.knack.numb }
+                h.hunted = hunted
+                if hunted && !h.lost && far < 36.0 { to = at.add(turned(forward(p.g.flight.heading), 1.4).scale(20.0)).add(v3(0.0, if at.y > 45.0 { -9.0 } else { 3.0 }, 0.0)) }
+                else if std.f32.hypot(at.x, at.z) > 160.0 { to = v3(0.0, 55.0, 0.0) }
+            }
+            _ => {
+                let g = p.g.run.rings[std.num.min(p.g.run.next, p.g.run.rings.len() - 1)]
+                let back = std.f32.clamp(g.at.sub(at).dot(g.way), 0.0, 9.0)
+                to = g.at.sub(g.way.scale(back * 0.6))
+            }
+        }
+        h.fly(mut p, to)
+        time += DT
+    }
+    let i = mode.index()
+    let missed = if mode == .Bells || mode == .River { p.g.run.missed } else if mode == .Owl { p.g.owl.strikes } else { p.g.prey.longest }
+    (p.g.best[i], p.g.book.stars[i], missed)
+}
+
+fn evenings(mode: Mode) {
+    for comfort in 0..3u32 {
+        let line = ""
+        let p = visitor([("learnt", "15"), ("comfort", "$comfort")])
+        for who in 0..3u64 {
+            let e = evening(mut p, mode, who, comfort.to_u64() + 1)
+            line = "$line  ${e.0}/${e.1}*/${e.2}"
+            // Everybody goes home with something. Only who knows the way gets all of it.
+            assert e.1 >= 1
+            if mode != .Owl { assert if who == 0 { e.1 <= 2 } else if who == 2 { e.1 >= 2 } else { true } }
+            // And no race is mostly missed by who has flown a few.
+            if mode == .Bells || mode == .River { assert e.2 <= [14u32, 6, 8][who] }
+        }
+        let _ = dbg("${mode.name()} comfort ${comfort}: $line")
+    }
+}
+
+test "stars suit people in a hunt" { evenings(.Hunt) }
+test "stars suit people among the bells" { evenings(.Bells) }
+test "stars suit people along the river" { evenings(.River) }
+test "stars suit people before the owl" { evenings(.Owl) }
