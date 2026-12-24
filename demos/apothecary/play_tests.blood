@@ -365,11 +365,168 @@ test "somebody turned small stands on the bench, walks there, and comes back to 
     let walked = s.w.rig.to_world(s.f.head).pos.distance(eye)
     s.f.hands[0].stick = v2(0.0, 0.0)
     assert walked > 0.05
+    // What there is to read has shrunk along with whoever reads it, and is within sight.
+    assert s.g.slate.zoom == s.g.size
+    assert s.g.slate.pose.pos.distance(s.w.rig.to_world(s.f.head).pos) < 0.2
+    let ahead = bxr.input.heading(s.w.rig.to_world(s.f.head))
+    assert ahead.abs() > 0.5
     s.g.bell_wait = 0.0
     ring(mut s.g, mut s.w, 1.0)
     run(mut s, 2.0)
     assert s.g.size == 1.0
     assert s.w.rig.to_world(s.f.head).pos.distance(before) < 0.15
+    // And they face the bench again.
+    assert bxr.input.heading(s.w.rig.to_world(s.f.head)).abs() < 0.05
+    assert s.g.slate.zoom == 1.0
+}
+
+test "the menu is as large as whoever opens it" {
+    for mode in [bxr.abi.MODE_FLAT, bxr.abi.MODE_VR] {
+        let s = start(mode)
+        run(mut s, 0.3)
+        let _ = tool(mut s.g, mut s.w, "wonder", "{\"number\":13}")
+        run(mut s, 1.5)
+        s.f.desktop.keys = bxr.abi.KEY_ESCAPE
+        s.f.hands[1].kind = bxr.abi.HAND_CONTROLLER
+        s.f.hands[1].tracked = 3
+        s.f.hands[1].buttons = bxr.abi.BTN_MENU
+        tick(mut s)
+        s.f.desktop.keys = 0
+        s.f.hands[1].buttons = 0
+        run(mut s, 0.2)
+        assert s.g.menu.up()
+        let e = s.g.menu.extent()
+        let head = s.w.rig.to_world(s.f.head)
+        let far = s.g.menu.pose.pos.distance(head.pos)
+        assert e.y > 0.01 && e.y < 0.10
+        // All of it is on the page, and in a headset it takes up less than 60 degrees.
+        assert if mode == bxr.abi.MODE_FLAT { e.y * 0.5 * 1.6 / far < 1.0 } else { e.y * 0.5 / far < 0.577 }
+    }
+}
+
+test "eyes, stems and lids go wherever what they belong to goes" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    let checked: u64 = 0
+    for i in 0..s.g.things.all.len() {
+        if !s.g.things.all[i].here { continue }
+        s.g.p.teleport(s.g.things.all[i].body, v3(1.5, 1.2, 1.5), math.Quat.IDENTITY)
+        tick(mut s)
+        let at = s.w.world_pos(s.g.things.all[i].entity)
+        assert at.distance(v3(1.5, 1.2, 1.5)) < 0.30
+        for e in s.g.things.all[i].parts { assert s.w.world_pos(e).distance(at) < 0.15; checked += 1 }
+        s.g.p.teleport(s.g.things.all[i].body, v3(0.0, -20.0 - i.to_f32(), 0.0), math.Quat.IDENTITY)
+    }
+    assert checked > 10
+    for e in s.g.cat.eyes { assert s.w.world_pos(e).distance(s.w.world_pos(s.g.cat.head)) < 0.12 }
+}
+
+/// A visit by somebody who has found these before.
+fn knows(mode: u32, list: [u64]) -> Sim {
+    let s = start(mode)
+    let had = Found {}
+    for i in list { let _ = had.add(i) }
+    s.w.restore(MEMORY, had.text())
+    run(mut s, 0.5)
+    s
+}
+
+test "nobody orders anything until enough has been found" {
+    let s = knows(bxr.abi.MODE_FLAT, [VINES, SNOWFALL, MOUSE, GIANT, CEILING])
+    click(mut s, hourglass())
+    run(mut s, 1.0)
+    // Three of these can't be sold.
+    assert !s.g.rush.on && s.g.rush.left == 0.0
+    let t = knows(bxr.abi.MODE_FLAT, [VINES, SNOWFALL, BUBBLES, RAINBOW, GOLD])
+    click(mut t, hourglass())
+    run(mut t, 1.0)
+    assert t.g.rush.on && t.g.found.has(t.g.rush.want)
+}
+
+test "either hand turns the hourglass over" {
+    for hand in 0..2u64 {
+        let s = knows(bxr.abi.MODE_VR, [VINES, SNOWFALL, BUBBLES, RAINBOW, GOLD])
+        let at = hourglass()
+        glide(mut s, hand, at.add(v3(0.0, 0.10, 0.35)), at.add(v3(0.0, 0.10, 0.05)), 0.4, false)
+        glide(mut s, hand, at.add(v3(0.0, 0.10, 0.05)), at, 0.2, false)
+        for _ in 0..12u64 { hold(mut s, hand, at, math.Quat.IDENTITY, true); tick(mut s) }
+        assert s.g.rush.on
+    }
+}
+
+test "an order made in time buys time, and the count is kept for the next visit" {
+    let s = knows(bxr.abi.MODE_VR, [VINES, SNOWFALL, BUBBLES, RAINBOW, GOLD, FOG])
+    turn_over(mut s.g, mut s.w)
+    run(mut s, 2.0)
+    let left = s.g.rush.left
+    assert left < OPENING - 1.0 && left > OPENING - 2.5
+    // What nobody ordered counts for nothing.
+    let want = s.g.rush.want
+    let other = if want == VINES { SNOWFALL } else { VINES }
+    wonder(mut s.g, mut s.w, other, 1.0, s.g.pot.surface())
+    assert s.g.rush.served == 0 && s.g.rush.want == want && s.g.rush.left == left
+    for n in 0..3u64 {
+        let next = s.g.rush.want
+        let was = s.g.rush.left
+        wonder(mut s.g, mut s.w, next, 1.0, s.g.pot.surface())
+        assert s.g.rush.served == n + 1 && s.g.rush.want != next && s.g.rush.left > was && s.g.rush.left <= MOST
+        run(mut s, 0.2)
+    }
+    s.g.rush.left = 0.05
+    run(mut s, 0.5)
+    assert !s.g.rush.on && s.g.rush.best == 3
+    assert s.g.found.count() == 6
+    if s.w.saved(SOLD) is .Some(n) { assert n == "3" }
+    // Fewer than that another day changes nothing.
+    turn_over(mut s.g, mut s.w)
+    run(mut s, 1.0)
+    s.g.rush.left = 0.05
+    run(mut s, 0.5)
+    assert !s.g.rush.on && s.g.rush.best == 3
+}
+
+test "nobody waits at the door while the menu is open" {
+    let s = knows(bxr.abi.MODE_VR, [VINES, SNOWFALL, BUBBLES, RAINBOW, GOLD])
+    turn_over(mut s.g, mut s.w)
+    run(mut s, 1.0)
+    s.g.menu.open(mut s.w, .Main)
+    tick(mut s)
+    let left = s.g.rush.left
+    run(mut s, 3.0)
+    assert s.g.rush.left == left
+}
+
+test "what is found lights its lamp, and the bell doesn't put it out" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    for i in 0..FINDINGS { assert s.g.lamps.lit[i] < 0.01 }
+    s.g.pot.mix.season(MOSS, 1.0)
+    s.g.pot.mix.season(MOSS, 1.0)
+    let peak: f32 = 0.0
+    for _ in 0..900u64 { if s.g.found.count() == 0 { tick(mut s); if s.g.pot.eager > peak { peak = s.g.pot.eager } } }
+    // It is seen and heard coming.
+    assert s.g.found.has(VINES) && peak > 0.6
+    // The light has to get there first.
+    assert s.g.lamps.lit[VINES] < 0.01
+    run(mut s, FLIGHT + 1.5)
+    s.g.bell_wait = 0.0
+    ring(mut s.g, mut s.w, 1.0)
+    run(mut s, 1.0)
+    for i in 0..FINDINGS { assert (s.g.lamps.lit[i] > 0.9) == (i == VINES) }
+}
+
+test "the day the book is full is a day to remember, once" {
+    let s = start(bxr.abi.MODE_VR)
+    s.w.restore(MEMORY, "${(1u64 << FINDINGS) - 1 - (1u64 << VINES)}")
+    run(mut s, 0.5)
+    assert s.g.finale == 0.0
+    wonder(mut s.g, mut s.w, VINES, 1.0, s.g.pot.surface())
+    assert s.g.finale > 0.0
+    run(mut s, 4.0)
+    assert s.g.wonders.on(FIREWORKS) && s.g.wonders.on(RAINBOW)
+    s.g.finale = 0.0
+    wonder(mut s.g, mut s.w, VINES, 1.0, s.g.pot.surface())
+    assert s.g.finale == 0.0
 }
 
 test "after the bell there is one of everything, in its place" {

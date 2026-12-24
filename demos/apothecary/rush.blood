@@ -1,0 +1,172 @@
+/// The hourglass. Turned over, it opens the shop: people order what has been found before, and each order that
+/// comes out of the pot in time buys a little more of it.
+namespace apothecary
+
+/// Where it stands, and how tall it is.
+pub const HOURGLASS: math.Vec3 = math.Vec3 { x: -0.515, y: 0.92, z: -0.800 }
+pub const HOURGLASS_HIGH: f32 = 0.156
+/// Things one has to have found before anybody orders any of them.
+pub const ENOUGH: u64 = 5
+/// Seconds to begin with, and the most there can be.
+pub const OPENING: f32 = 60.0
+pub const MOST: f32 = 75.0
+/// How long it takes to go over.
+const TURNING: f32 = 0.55
+
+pub struct Rush {
+    pub on: bool = false
+    pub left: f32 = 0.0
+    pub served: u64 = 0
+    pub best: u64 = 0
+    /// What is ordered, by whom, and what was ordered lately.
+    pub want: u64 = 0
+    who: u64 = 0
+    lately: [u64; 4] = [99; 4]
+    /// Seconds into its turn, or below 0.
+    turn: f32 = -1.0
+    /// The whole second that is written on the slate.
+    shown: u64 = 999
+    /// The words are out of date.
+    pub stale: bool = false
+    frame: bxr.Entity
+    sand: bxr.Batch
+}
+
+const CUSTOMERS: [str; 12] = [
+    "the baker", "a knight, who is in a hurry", "somebody's aunt", "the lighthouse keeper", "two small dragons", "the mayor's hat"
+    "a ghost, for a friend", "the tax man", "whoever lives under the stairs", "a very old child", "the moon, by letter", "the other apothecary"
+]
+
+pub fn Rush.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look) -> Rush {
+    let wood = Pile {}
+    for i in 0..2u64 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        wood.add(bxr.geo.lathe([v2(0.0, -0.007), v2(0.034, -0.007), v2(0.038, -0.002), v2(0.036, 0.007), v2(0.0, 0.007)], 24, 0.8), at(v3(0.0, s * 0.071, 0.0)), 0.0, 0.9, 1.0)
+    }
+    for i in 0..3u64 {
+        let a = i.to_f32() * std.f32.TAU / 3.0 + 0.5
+        wood.add(bxr.geo.capsule(0.0036, 0.134, 8), at(v3(std.f32.cos(a) * 0.030, 0.0, std.f32.sin(a) * 0.030)), 0.0, 0.8, 1.0)
+    }
+    // The glass itself is only its edges, six wires of light round the sand.
+    for i in 0..6u64 {
+        let turn = math.Quat.from_rotation_y(i.to_f32() * std.f32.TAU / 6.0)
+        wood.add(bxr.geo.tube([v3(0.024, -0.064, 0.0), v3(0.0265, -0.046, 0.0), v3(0.020, -0.022, 0.0), v3(0.0052, 0.0, 0.0), v3(0.020, 0.022, 0.0), v3(0.0265, 0.046, 0.0), v3(0.024, 0.064, 0.0)], 0.0009, 4), at(math.Vec3.ZERO, turn), 0.0, 1.0, 1.0)
+    }
+    wood.add(bxr.geo.torus(0.0056, 0.0016, 14, 5), at(math.Vec3.ZERO), 0.0, 1.0, 1.0)
+    let frame = wood.done(mut w, l.brass)
+    let sand = w.spawn_batch(w.mesh(opened(bxr.geo.lathe([v2(0.0, 0.0), v2(0.92, 0.0), v2(1.0, 0.12), v2(0.86, 0.38), v2(0.0, 1.0)], 14, 0.9), 0.0, 0.8, 1.0)), l.matt, 3)
+    for i in 0..3u64 { dye(mut w, sand, i, tint(0xf2b04a, 1.5)) }
+    wall(mut p, HOURGLASS.add(v3(0.0, HOURGLASS_HIGH * 0.5, 0.0)), v3(0.028, HOURGLASS_HIGH * 0.5, 0.028))
+    Rush { frame, sand }
+}
+
+/// The middle of it, to be touched.
+pub fn hourglass() -> math.Vec3 { HOURGLASS.add(v3(0.0, HOURGLASS_HIGH * 0.5, 0.0)) }
+
+pub fn Rush.entity(r: Rush) -> bxr.Entity { r.frame }
+
+/// Whether anybody would order this. Not what makes one too small or too large to work, or puts the shelves
+/// out of reach.
+pub fn sells(i: u64) -> bool { i != MOUSE && i != GIANT && i != CEILING && i != GREAT_WORK && i < FINDINGS }
+
+/// How many different things could be ordered.
+pub fn on_sale(found: Found) -> u64 {
+    let n: u64 = 0
+    for i in 0..FINDINGS { if found.has(i) && sells(i) { n += 1 } }
+    n
+}
+
+/// Somebody else comes in: `luck` is any number.
+pub fn Rush.next(mut r: Rush, found: Found, luck: u64) {
+    let i = luck % FINDINGS
+    for _ in 0..FINDINGS * 2 {
+        i = (i + 1) % FINDINGS
+        if !found.has(i) || !sells(i) { continue }
+        if r.lately[0] == i || r.lately[1] == i || r.lately[2] == i || r.lately[3] == i { continue }
+        break
+    }
+    r.want = i
+    r.lately = [i, r.lately[0], r.lately[1], r.lately[2]]
+    r.who = (r.who + 1 + (luck / 64) % 4) % 12
+    r.stale = true
+}
+
+/// Seconds that the next order buys: fewer and fewer.
+pub fn Rush.worth(r: Rush) -> f32 { std.f32.max(12.0 - 0.6 * r.served.to_f32(), 5.0) }
+
+/// Turns it over and opens. False if there is nothing to sell yet, or it is open already.
+pub fn Rush.open(mut r: Rush, found: Found, luck: u64) -> bool {
+    if r.on || r.turn >= 0.0 { return false }
+    r.turn = 0.0
+    if on_sale(found) < ENOUGH { return false }
+    r.on = true
+    r.left = OPENING
+    r.served = 0
+    r.shown = 999
+    r.lately = [99; 4]
+    r.next(found, luck)
+    true
+}
+
+/// What came out of the pot. True if it is what was ordered.
+pub fn Rush.serve(mut r: Rush, which: u64, found: Found, luck: u64) -> bool {
+    if !r.on || which != r.want { return false }
+    r.left = std.f32.min(r.left + r.worth(), MOST)
+    r.served += 1
+    r.next(found, luck)
+    true
+}
+
+/// How well that went, in the slate's words.
+pub fn verdict(served: u64) -> str {
+    if served == 0 { return "They went to the other apothecary." }
+    if served < 4 { return "Word gets about, slowly." }
+    if served < 8 { return "They are talking about it in the bakery." }
+    if served < 13 { return "The queue goes all the way down the stairs." }
+    "The king would like to know what you put in it."
+}
+
+/// For the slate: what, for whom, and at first how.
+pub fn Rush.words(r: Rush) -> str {
+    let who = CUSTOMERS[r.who]
+    // The book knows the rest, and so does whoever found it.
+    if r.served < 3 { return "For $who.\n${recipe(r.want)}" }
+    "For $who.\n${ALL[r.want].hint}"
+}
+
+/// Lets the sand run. True in the frame that the last of it does.
+pub fn Rush.step(mut r: Rush, mut w: bxr.World, mut s: Slate, snd: Sounds, voice: f32, dt: f32) -> bool {
+    let done = false
+    if r.turn >= 0.0 { r.turn += dt; if r.turn > TURNING { r.turn = -1.0 } }
+    if r.on && r.turn < 0.0 && dt > 0.0 {
+        r.left -= dt
+        if r.left <= 0.0 { r.left = 0.0; r.on = false; done = true }
+    }
+    if r.on {
+        if r.stale { r.stale = false; s.say(mut w, ALL[r.want].name, r.words(), 5.0) }
+        // It stays up for as long as they wait.
+        s.fresh = 5.0
+        let now = std.f32.ceil(r.left).to_u64()
+        if now != r.shown {
+            r.shown = now
+            let n = r.served
+            s.note(mut w, "$now seconds left, $n served", if now <= 10 { 0xff7a4a } else { 0xf0b058 })
+            if now <= 10 { w.sound(snd.clack, hourglass(), 0.7, (1.0 + (10 - now).to_f32() * 0.06) * voice) }
+        }
+    }
+    // All of it lies at the bottom when it stands, so what is at the bottom goes up as it turns.
+    let going = r.turn >= 0.0
+    let t = if going { std.f32.smoothstep(0.0, TURNING, r.turn) } else { 0.0 }
+    let mid = hourglass().add(v3(0.0, std.f32.sin(t * std.f32.PI) * 0.10, 0.0))
+    let rot = math.Quat.from_rotation_z(t * std.f32.PI)
+    w.set_pos(r.frame, mid)
+    w.set_rot(r.frame, rot)
+    let up = if going { 0.0 } else { std.f32.clamp(r.left / OPENING, 0.0, 1.0) }
+    // What has run through heaps up, and what hasn't is a cone on its point.
+    let a = std.f32.cbrt(1.0 - up)
+    let b = std.f32.cbrt(up)
+    place(mut w, r.sand, 0, mid.add(rot.mul_vec3(v3(0.0, -0.063, 0.0))), rot, v3(0.0235 * a, 0.042 * a, 0.0235 * a).add(math.Vec3.splat(0.0001)))
+    place(mut w, r.sand, 1, mid.add(v3(0.0, 0.002 + 0.050 * b, 0.0)), math.Quat.from_rotation_x(std.f32.PI), v3(0.0225 * b, 0.050 * b, 0.0225 * b).add(math.Vec3.splat(0.0001)))
+    place(mut w, r.sand, 2, mid.add(v3(0.0, -0.062, 0.0)), math.Quat.IDENTITY, if up > 0.0 { v3(0.0010, 0.066, 0.0010) } else { math.Vec3.splat(0.0001) })
+    done
+}
