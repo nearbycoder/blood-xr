@@ -100,7 +100,7 @@ export function look(x, y, most = 0) {
     if (el.localName === 'model-viewer' && el.getAttribute('src')) return answer('model', el, [el.getAttribute('src')]);
     const a = el.closest?.('a[href]');
     // Places that keep code, such as GitHub, link to a page about the file, and have the file itself beside that.
-    if (a && /\.glb$/i.test((() => { try { return new URL(a.href).pathname; } catch { return ''; } })())) return answer('model', a, [a.href, ...(a.href.includes('/blob/') ? ['/raw/', '/resolve/'].map((to) => a.href.replace('/blob/', to)) : [])]);
+    if (a && /\.glb$/i.test((() => { try { return new URL(a.href).pathname; } catch { return ''; } })())) return answer('model', a, [a.href, ...(a.href.includes('/blob/') ? ['/raw/', '/resolve/'].map((to) => a.href.replace('/blob/', to)) : [])], { label: short(a.innerText || a.getAttribute('aria-label')) });
   }
   // A picture may have a clear sheet or a caption over it, so look below what is on top.
   for (const el of here.slice(0, 12)) {

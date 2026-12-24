@@ -49,7 +49,7 @@ const PAIR_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src '
 
 export class DeviceFault extends Error {}
 
-/** Events: `joined`, `left`, `opened` (a page has gone on to another world), `controller` (what one reports, as a line), `said`, `agent`, `problem`, `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
+/** Events: `joined`, `left`, `opened` (a page has gone on to another world), `controller` (what one reports, as a line), `said`, `agent`, `problem` (agents hear its `text`, and only the terminal its `detail`), `paired`, `address`, `built`, `voice` (news of the voices, as a line). */
 export class Bridge extends EventEmitter {
   static async start(options = {}) {
     const bridge = new Bridge(options);

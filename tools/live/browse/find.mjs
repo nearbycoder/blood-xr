@@ -175,7 +175,8 @@ export class Finder {
       let figure;
       try { figure = await this.#made(found, one); } catch (e) {
         found.list.shift();
-        if (!found.list.length) throw e;
+        // The agent hears why, and another kind of error could quote a file from the web.
+        if (!found.list.length) throw e instanceof BrowserFault ? e : Object.assign(new BrowserFault('None of the pictures could be made into a thing.'), { cause: e });
         continue;
       }
       one.stood = true;

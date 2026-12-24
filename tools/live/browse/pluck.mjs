@@ -7,17 +7,29 @@ import { copyFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cutter } from './cutout.mjs';
 import { unpack } from './glb.mjs';
+import { thingIn } from './words.mjs';
 
 const FILE = 0x46525842, RELIEF = 1;
 
 /** What the recogniser says of nearly everything, so none of it is a name. */
 const VAGUE = /^(machine|vehicle|land|outdoor|people|adult|child|art|illustrations?|structure|wood_processed|material|textile|sky|blue_sky|cloudy|cord|plant|animal|mammal|food|drawing|document|screenshot|printed_page|text|toy|automobile|interior_room|conveyance|consumer_electronics|decoration|grass|night_sky)$/;
 
+/** What the person looked for, if it's short enough to be a name and no address, or null. */
+function asked(called) {
+  const words = String(called ?? '').toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim();
+  return words && words.length <= 30 && words.split(/\s+/).length <= 3 && !/^https?:|\w\.\w/.test(called) ? words : null;
+}
+
 /** A short plain name: what the person looked for, or else what the recogniser sees. Never the page's words. */
 export function nameOf(called, labels = []) {
-  const asked = String(called ?? '').toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim();
-  if (asked && asked.length <= 30 && asked.split(/\s+/).length <= 3 && !/^https?:|\w\.\w/.test(called)) return asked;
-  return labels.find((l) => !VAGUE.test(l))?.replaceAll('_', ' ') ?? 'picture';
+  return asked(called) ?? labels.find((l) => !VAGUE.test(l))?.replaceAll('_', ' ') ?? 'picture';
+}
+
+/** For a model, which nobody recognises: what they looked for, or else the word of ours that its file, its link or the page names. */
+export function modelName({ called, sources = [], label = '', title = '' }) {
+  let file = '';
+  try { file = decodeURIComponent(new URL(sources[0]).pathname.split('/').pop()).replace(/\.gl(b|tf)$/i, ''); } catch { /* the others may say it */ }
+  return asked(called) ?? thingIn(file) ?? thingIn(label) ?? thingIn(title) ?? 'model';
 }
 
 /** A figure file, see engine/live/figures.blood. Here only for a thin board with the picture on it. */
@@ -63,9 +75,8 @@ export class Plucker {
       const { shape, triangles, sheet } = await unpack(original, folder);
       if (sheet) await this.#cutter.sheet(folder, sheet);
       renameSync(join(folder, 'next.figure'), join(folder, 'now.figure'));
-      // Its file's name is the page's text, which the agent would read in a list of things, so it isn't used.
       // It hangs in the hand as large as its link was, and that says nothing about it: hence `least`.
-      return say({ stage: 'solid', name: nameOf(got.called, ['model']), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
+      return say({ stage: 'solid', name: modelName(got), subject: [0, 0, 1, 1], shape, least: 0.4, triangles });
     }
     let cut = null;
     if (this.#cutter.available) cut = await this.#cutter.cut(original, folder, got.at).catch(() => null);

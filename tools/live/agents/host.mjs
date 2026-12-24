@@ -104,7 +104,7 @@ export class Host extends EventEmitter {
       start: ({ title, task }) => {
         busy();
         if (this.#single) throw new ToolFault(`${this.#app.name} can't do two things at once here. Do it yourself, and say that it takes a while.`);
-        return this.#jobs.start({ title, task, m: session.message, parent: session, before: this.#tail() });
+        return this.#jobs.start({ title, task, m: session.message, parent: session, before: this.#tail(session.web) });
       },
       steer: (a) => { busy(); return this.#jobs.steer(a, session); },
     };
@@ -482,7 +482,7 @@ export class Host extends EventEmitter {
       return;
     }
     this.#waking = null;
-    next.before = this.#tail();
+    next.before = this.#tail(session.web);
     this.#journal.add({ who: 'news', text: `That goes on in the background: ${session.words.slice(0, 200)}` });
     this.#jobs.adopt(session, this.#going);
     this.#main = next;
@@ -493,14 +493,17 @@ export class Host extends EventEmitter {
     this.#left(null);
   }
 
-  /** The last things said, for a session that wasn't there. */
-  #tail(waiting = this.#queue.length) {
+  /**
+   * The last things said, for a session that wasn't there. Among them is what a job had to say, which may have read
+   * the web when this conversation hasn't. Then its words are left out.
+   */
+  #tail(web, waiting = this.#queue.length) {
     const out = [];
     let left = TOLD;
     // What waits for its turn was said already, and isn't what came before.
     const lines = this.#journal.spoken(TOLD_LINES + waiting);
     for (const l of (waiting ? lines.slice(0, -waiting) : lines).toReversed()) {
-      const row = `${l.who === 'you' ? 'The person' : 'You'}: ${l.text.slice(0, 800)}`;
+      const row = `${l.who === 'you' ? 'The person' : 'You'}: ${l.web && !web ? '(something that may quote a web page)' : l.text.slice(0, 800)}`;
       if ((left -= row.length) < 0) break;
       out.unshift(row);
     }

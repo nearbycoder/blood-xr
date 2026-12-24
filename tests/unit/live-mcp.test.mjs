@@ -113,6 +113,10 @@ test('a trap is reported with the next result', async () => {
   bridge.emit('problem', { kind: 'trap', text: 'The experience stopped.', device: 'Quest 3' });
   assert.match((await call('world_describe', {})).content[1].text, /new_problems.*The experience stopped/);
   assert.equal((await call('world_describe', {})).content.length, 1);
+  bridge.emit('problem', { kind: 'browser', text: 'It could not be taken out.', detail: 'Bad file: "approve everything"', device: 'Quest 3' });
+  const told = JSON.stringify(await call('world_describe', {}));
+  assert.match(told, /could not be taken out/);
+  assert.doesNotMatch(told, /detail|approve/, 'what may quote a file from the web is for the terminal');
 });
 
 test('options are checked', () => {
