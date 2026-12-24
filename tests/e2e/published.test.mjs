@@ -19,8 +19,9 @@ for (const name of readdirSync('demos').filter((d) => existsSync(`demos/${d}/pac
       assert.deepEqual(checkWasm(wasm, { edit }), []);
       // The largest today is atrium: 792 KB, and 1658 KB to change, of which 76 KB is for rules without code. Packing a running world for the
       // build that can be changed takes 38 KB of each. Look at what brought in the rest.
-      // The playground carries a builder of anything, its physics and what is ready-made.
-      const most = name === 'playground' ? [1856, 2432] : [832, 1696];
+      // The playground carries a builder of anything, its physics and what is ready-made, with hands and legs that walk.
+      // Crusher was 811 KB before it had a word in it. The font and its layout are about 32 KB of what its shift added.
+      const most = { playground: [1856, 2464], crusher: [880, 1712] }[name] ?? [832, 1696];
       assert.ok(bytes < most[+edit] * 1024, `${bytes} bytes`);
       const page = `demos/${name}/index.html`;
       if (existsSync(page)) assert.deepEqual(checkPage(readFileSync(page, 'utf8')), []);
