@@ -457,7 +457,7 @@ test('nothing is shown in the middle of a round, and nothing is said of it', asy
 });
 
 test('a job that shows nothing for long is asked for a first version, and one that has is left alone', async (t) => {
-  const w = await start(t, 'claude', { asks: [1500] });
+  const w = await start(t, 'claude', { asks: [1500, 60_000] });
   await w.bridge.say('hand One: grow car.blood body: plain => body: better => body: real');
   await w.bridge.say('hand Two: long car.blood doors: 2 => doors: 4');
   await until('the second is asked', () => w.fakes.log.some((l) => l.heard?.some((h) => /sees nothing of this/.test(h))));
@@ -466,4 +466,16 @@ test('a job that shows nothing for long is asked for a first version, and one th
   w.go();
   await w.job(1, 'done');
   await w.job(2, 'done');
+});
+
+test('a job is asked again when nothing new has been seen for long', async (t) => {
+  const w = await start(t, 'claude', { asks: [1000, 1200] });
+  await w.bridge.say('hand One: grow car.blood body: plain => body: better => body: real');
+  await w.heard('The first of it is there.');
+  await until('it is asked', () => w.fakes.log.some((l) => l.got && JSON.stringify(l).includes('nothing new of this')));
+  w.go();
+  await w.job(1, 'done');
+  const asked = () => w.fakes.log.filter((l) => l.got && JSON.stringify(l).includes('nothing new of this')).length, then = asked();
+  await sleep(1500);
+  assert.equal(asked(), then, 'and not when it has ended');
 });

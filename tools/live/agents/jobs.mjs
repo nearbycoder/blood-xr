@@ -18,14 +18,16 @@ const MOST = 3, HANDED = 2;
 const ROUNDS = 4;
 /** Finished ones that are remembered, and can be taken back. */
 const KEPT = 8;
+/** Letters of what is said when one has finished. The rest of it is in the list. */
+const SPOKEN = 300;
 /** More than the history of a world holds. */
 const STEPS = 64;
 const LIVE = ['waiting', 'working', 'joining', 'ready'];
 const WORDS = { waiting: 'Waiting for its turn', joining: 'Putting it into the world', ready: 'Ready. It goes in when you are done with what you play' };
 /** Milliseconds between looks at whether a round is over. */
 const LOOK = 2000;
-/** Milliseconds after which a job that has shown nothing yet is asked for what it has. An app can lose itself in making all of it new. */
-export const FIRST = [120_000, 240_000];
+/** Milliseconds without anything to see after which a job is asked for what it has: at first, and from then on. An app can lose itself in making all of it new. */
+export const ASKS = [120_000, 300_000];
 /** What `#join` returns when now is a bad moment. */
 const LATER = Symbol('later');
 /** And when the job is to stop. */
@@ -102,7 +104,7 @@ export class Jobs {
 
   /**
    * `host` has: `app`, `nameOf(app)`, `ready(app)`, `session(options)` for a new one, `settings(app)` to open it with, `refuse(session)`, `explain(e, app)`,
-   * `news()` when there is something to say to the person, `asks` for when to ask for a first version, and `ways`, which changes with what jobs are told.
+   * `news()` when there is something to say to the person, `asks` for when to ask for something to see, and `ways`, which changes with what jobs are told.
    */
   constructor(bridge, home, host) {
     this.#bridge = bridge;
@@ -190,12 +192,12 @@ export class Jobs {
 
   /** Puts in what there is so far, and the job goes on. */
   async #show(job) {
-    job.shown = true;
     const started = Date.now(), why = await this.#alone(() => this.#join(job, 'Then show it again.'));
     this.changed(true);
     if (why === LATER) return { ok: true, ms: Date.now() - started, note: `They are in the middle of ${job.busy}, so it isn't in yet and they haven't heard of it. Go on. It goes in with your next step, or when you are done.` };
     if (why === HALT) throw new ToolFault('This was stopped.');
     if (why !== null) throw new ToolFault(why);
+    job.seen = Date.now();
     return { ok: true, ms: Date.now() - started, shown: true, note: job.names.some((n) => this.#bridge.peers.some((p) => p.experience === n)) ? 'They see it now. Your copy has what others changed meanwhile too. Go on.' : 'It is in the project now. Nobody is in that world at the moment. Go on.' };
   }
 
@@ -243,7 +245,7 @@ export class Jobs {
     job.stopping = false;
     job.ended = null;
     job.set('working');
-    const asks = this.#host.asks.map((ms) => setTimeout(() => this.#ask(job, ms), ms));
+    this.#watch(job);
     try {
       let answer = await first();
       for (let round = 0; ; round++) {
@@ -269,7 +271,7 @@ export class Jobs {
       if (this.#closed) return;
       this.#end(job, job.stopping ? 'stopped' : 'failed', job.stopping ? '' : e instanceof JobFault || e instanceof CopyFault ? e.message : this.#host.explain(e, job.app));
     } finally {
-      asks.forEach(clearTimeout);
+      clearTimeout(job.watch);
       const { session } = job;
       job.session = null;
       if (session) { this.#host.refuse(session); await session.close(); }
@@ -277,11 +279,23 @@ export class Jobs {
     }
   }
 
-  /** For something to see, when there has been nothing. */
-  #ask(job, ms) {
-    if (job.shown || job.built || job.stopping || job.state !== 'working') return;
-    const minutes = Math.round(ms / 60_000);
-    job.session?.tell(`${minutes} minutes have gone by and the person still sees nothing of this. Don't begin anything new. Take the smallest part of it that already makes a difference, make that compile, and put it in with rebuild and "show": true. Leave out or put back what isn't ready. After that you go on with the rest.`, { only: true });
+  /** Asks for something to see whenever there has been nothing new for long. */
+  #watch(job) {
+    const [first, later] = this.#host.asks;
+    let since = Date.now(), wait = first;
+    job.seen = 0;
+    const look = () => {
+      if (job.seen > since) { since = job.seen; wait = later; }
+      if (Date.now() >= since + wait) { this.#ask(job); since = Date.now(); wait = later; }
+      job.watch = setTimeout(look, since + wait - Date.now());
+    };
+    look();
+  }
+
+  #ask(job) {
+    if (job.built || job.stopping || job.state !== 'working') return;
+    const minutes = Math.max(2, Math.round((Date.now() - (job.seen || job.began)) / 60_000));
+    job.session?.tell(job.seen ? `The person has seen nothing new of this for ${minutes} minutes. If something you made since then works, put it in now with rebuild and "show": true, and go on after that. If it is good enough by now, stop.` : `${minutes} minutes have gone by and the person still sees nothing of this. Don't begin anything new. Take the smallest part of it that already makes a difference, make that compile, and put it in with rebuild and "show": true. Leave out or put back what isn't ready. After that you go on with the rest.`, { only: true });
   }
 
   /**
@@ -292,7 +306,7 @@ export class Jobs {
     const { session } = job;
     job.session = null;
     job.result = job.offered = clip(words, 600);
-    if (!job.asked) job.notice = [job.notice, `${job.result} Shall I put it in now, or after ${job.busy}?`].filter(Boolean).join(' ');
+    if (!job.asked) job.notice = [job.notice, `${sentence(words, SPOKEN)} Shall I put it in now, or after ${job.busy}?`].filter(Boolean).join(' ');
     job.asked = true;
     job.set('ready');
     this.#host.news();
@@ -328,7 +342,7 @@ export class Jobs {
     job.result = clip(text, 600);
     // They have heard already that it was ready, and now only that it is in.
     const known = state === 'done' && job.asked && clip(text, 600) === job.offered;
-    const news = known ? (job.now ? '' : `${job.title.replace(/[.!?…]+$/, '')}: that is in now.`) : state === 'failed' ? `${job.title.replace(/[.!?…]+$/, '')}: that didn't work. ${text}` : text;
+    const news = known ? (job.now ? '' : `${job.title.replace(/[.!?…]+$/, '')}: that is in now.`) : state === 'failed' ? `${job.title.replace(/[.!?…]+$/, '')}: that didn't work. ${text}` : sentence(text, SPOKEN);
     if (news) job.notice = [job.notice, news].filter(Boolean).join(' ');
     if (text && text !== job.said) job.journal.add({ who: 'agent', name: this.#host.nameOf(job.app), text, ...(job.web ? { web: true } : {}) });
     if (state === 'stopped' && !job.files.length) job.copy?.remove(); else job.copy?.tidy({ work: state === 'failed' });
