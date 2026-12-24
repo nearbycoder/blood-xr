@@ -14,6 +14,10 @@ const BUTTON = [0.495, 0.02, 0.215];
 /** Where the trays have a 2x2 brick, and a place on the castle's pond for it. */
 const TRAY = [-0.1755, 0.022, 0.306];
 const POND = [0.168, 0.008, 0.144];
+/** Where the trays have a 3x2 brick, and the two places in the castle's heart that wait for one. */
+const HEART_TRAY = [-0.117, 0.022, 0.306];
+const HEART = [[-0.036, 0.18, 0], [0.036, 0.18, 0]];
+const WHOLE = /(?=.*(^| )4,0,\d,13,21,9( |;|$))(?=.*(^| )4,0,\d,16,21,9( |;|$))(?=.*(^| )12,0,\d,13,24,9( |;|$))/;
 const PUT = /(^| )3,0,\d,22,1,15( |;|$)/;
 
 async function visit(options) {
@@ -53,6 +57,17 @@ async function press(page, { x, y }) {
   await page.waitForTimeout(120);
 }
 
+async function drag(page, a, b) {
+  await page.mouse.move(a.x, a.y);
+  await page.waitForTimeout(80);
+  await page.mouse.down();
+  await page.mouse.move((a.x + b.x) / 2, (a.y + b.y) / 2, { steps: 8 });
+  await page.mouse.move(b.x, b.y, { steps: 8 });
+  await page.waitForTimeout(350);
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+}
+
 /** What the world asks to have drawn for each eye. */
 const light = async (page) => {
   const s = await page.evaluate(([draws, triangles]) => ({ draws: window.app.x.out[draws], triangles: window.app.x.out[triangles], both: { ...window.app.renderer.stats } }), [abi.OUT_DRAWS, abi.OUT_TRIANGLES]);
@@ -80,7 +95,7 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
 
   // Into the castle and out again, with the panel's red button.
   const table = await light(page);
-  await press(page, { x: 84, y: 205 });
+  await press(page, { x: 84, y: 227 });
   await page.waitForTimeout(1500);
   await page.screenshot({ path: 'dist/shots/brickyard-inside.png' });
   const inside = await light(page);
@@ -110,6 +125,37 @@ test('with a mouse: a brick snaps on, is there again next time, and cannons brin
   await page.waitForTimeout(3800);
   await page.screenshot({ path: 'dist/shots/brickyard-rewound.png' });
   assert.match(await saved(page, 'build'), PUT, 'a demolition changes nothing that was built');
+  assert.deepEqual(errors, []);
+});
+
+test('the first visit: two bricks make the heart whole, and a first fort comes down for stars', async (t) => {
+  const { page, errors, close } = await visit();
+  t.after(close);
+  await settled(page);
+  assert.doesNotMatch(await saved(page, 'build'), WHOLE, 'the heart waits for whoever comes');
+  // Aimed as roughly as people aim: a finger's width over the place that glows.
+  for (const at of HEART) {
+    const to = await onPage(page, at);
+    await drag(page, await onPage(page, HEART_TRAY), { x: to.x, y: to.y - 14 });
+  }
+  await until(page, 'build', WHOLE);
+  await page.screenshot({ path: 'dist/shots/brickyard-heart.png' });
+  const mine = await saved(page, 'build');
+  // Battles, and the first fort.
+  await press(page, { x: 175, y: 88 });
+  await page.waitForTimeout(250);
+  await press(page, { x: 64, y: 101 });
+  await page.waitForTimeout(2600);
+  await light(page);
+  await page.screenshot({ path: 'dist/shots/brickyard-fort.png' });
+  const raider = await onPage(page, [0.012, 0.15, 0]);
+  for (let i = 0; i < 4 && !await saved(page, 'stars'); i++) {
+    await press(page, raider);
+    await page.waitForTimeout(1500);
+  }
+  await until(page, 'stars', /[1-3]/);
+  await page.screenshot({ path: 'dist/shots/brickyard-stars.png' });
+  assert.equal(await saved(page, 'build'), mine, 'a battle leaves alone what was built');
   assert.deepEqual(errors, []);
 });
 

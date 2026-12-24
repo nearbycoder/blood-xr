@@ -390,3 +390,230 @@ test "every room is lit before the carriage gets there" {
     }
     assert s.g.bakery.done()
 }
+
+/// Goes on along the line from `metres` until `to`, with hand `i` where `at` puts it, in the carriage's space.
+fn along(mut s: Sim, i: u64, metres: f32, to: f32, at: |Game| -> math.Vec3) {
+    let _ = call(mut s, "scene", "{\"metres\":$metres}")
+    let _ = call(mut s, "ride", "{}")
+    for _ in 0..(60.0 / s.f.dt).to_u64() {
+        if s.g.ride.at >= to { return }
+        hold(mut s, i, at(s.g), 0.0)
+        tick(mut s)
+    }
+    assert false
+}
+
+/// Where a hand goes that wants the next ring on side `side`, or on either side if that is 0.
+fn next_ring(g: Game, side: f32) -> math.Vec3 {
+    for i in 0..HELD_OUT {
+        let (m, x, y) = PLACES[i]
+        if DROP + m - g.ride.at < 0.30 || side != 0.0 && x * side < -0.1 { continue }
+        return v3(x * 0.95, y, -0.35)
+    }
+    v3(0.2, 1.0, -0.3)
+}
+
+test "rings go to whichever hand is there, and none to hands in the lap" {
+    for i in 0..2u64 {
+        let s = start(bxr.abi.MODE_VR)
+        run(mut s, 0.5)
+        along(mut s, i, 236.0, 305.0) { _ => v3(0.2, 0.95, -0.2) }
+        assert s.g.rings.count == 0
+        // One hand on its own side has seven, and across the seat it can have nearly all.
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        along(mut s, i, 236.0, 307.0) { g => next_ring(g, side) }
+        assert s.g.rings.count == 7
+        assert s.g.rings.since[GOLDEN] >= 0.0
+        along(mut s, i, 236.0, 307.0) { g => next_ring(g, 0.0) }
+        assert s.g.rings.count >= 10
+    }
+}
+
+test "the most rings are kept, and visits from before there were any still open" {
+    let s = visit(bxr.abi.MODE_VR, [("rides", "3"), ("strays", "4"), ("hat", "2")])
+    run(mut s, 0.5)
+    assert s.g.rides == 3 && s.g.best == 4 && s.g.most == 0 && s.g.reach.worn() == BOWLER
+    along(mut s, 1, 236.0, 307.0) { g => next_ring(g, 1.0) }
+    let kept = keep(s.g)
+    let n = start(bxr.abi.MODE_VR)
+    let _ = call(mut n, "@load", kept)
+    assert n.g.rings.count == 7 && n.g.rings.mask() == s.g.rings.mask()
+    s.g.ride.jump(404.0)
+    run(mut s, 6.0)
+    assert s.g.ride.home && s.g.most == 7
+    assert (s.w.saved("rings") ?? "") == "7"
+    depart(mut s)
+    assert s.g.rings.count == 0 && s.g.most == 7
+}
+
+/// Turns the box's handle `turns` a second with hand `i`, and says how long the box took to spring.
+fn cranking(mode: u32, gentle: bool, i: u64, turns: f32) -> f32 {
+    let s = start(mode)
+    run(mut s, 0.3)
+    if gentle { let _ = call(mut s, "gentle", "{\"on\":true}") }
+    let _ = call(mut s, "scene", "{\"metres\":233.5}")
+    let _ = call(mut s, "ride", "{}")
+    let t: f32 = 0.0
+    let a: f32 = 0.0
+    while s.g.stay[2] < SCARE && t < 60.0 {
+        if turns != 0.0 {
+            let axle = to_local(s.g.seat.car(s.w.rig), s.g.brink.axle)
+            let at = axle.add(v3(if i == 0 { -HANDLE_X } else { HANDLE_X }, 0.115 * std.f32.cos(a), -0.115 * std.f32.sin(a)))
+            let open = s.g.brink.open
+            hold(mut s, i, at, if open { 1.0 } else { 0.0 })
+            if s.g.brink.by == i { a += turns * std.f32.TAU * s.f.dt }
+        }
+        tick(mut s)
+        t += s.f.dt
+    }
+    assert s.g.brink.turned == (turns != 0.0)
+    // Whatever was done to it, the ride goes on, and the lever was never touched.
+    assert s.g.reach.go
+    t
+}
+
+test "the box is wound by either hand, either way round, and by itself if nobody does" {
+    let alone = cranking(bxr.abi.MODE_VR, false, 0, 0.0)
+    assert alone > 14.0 && alone < 22.0
+    for i in 0..2u64 {
+        let there = cranking(bxr.abi.MODE_VR, false, i, 0.8)
+        let back = cranking(bxr.abi.MODE_VR, false, i, -0.8)
+        assert there < alone - 3.0 && (there - back).abs() < 0.5
+        // Slowly is allowed too: it waits.
+        assert cranking(bxr.abi.MODE_VR, false, i, 0.25) > there + 4.0
+    }
+    assert cranking(bxr.abi.MODE_VR, true, 1, 0.8) < alone
+    assert cranking(bxr.abi.MODE_FLAT, false, 1, 0.0) < 22.0
+}
+
+test "what lives here can be touched: the beast, the organist, the bats and a small spider" {
+    for i in 0..2u64 {
+        let s = start(bxr.abi.MODE_VR)
+        run(mut s, 0.5)
+        let most: f32 = 0.0
+        let _ = call(mut s, "scene", "{\"metres\":133}")
+        let _ = call(mut s, "ride", "{}")
+        while s.g.ride.at < 142.0 {
+            let nose = to_local(s.g.seat.car(s.w.rig), s.g.crypt.nose)
+            hold(mut s, i, if nose.y > 0.0 { nose.add(v3(0.0, 0.0, 0.14)) } else { v3(0.0, 1.0, -0.3) }, 0.0)
+            tick(mut s)
+            most = larger(most, s.g.crypt.stroked)
+        }
+        assert most > 0.5
+
+        let _ = call(mut s, "scene", "{\"metres\":201,\"stay\":13}")
+        let _ = call(mut s, "ride", "{}")
+        most = 0.0
+        while s.g.stay[1] < 16.0 {
+            let out = to_local(s.g.seat.car(s.w.rig), s.g.organ.out[i])
+            hold(mut s, i, if out.y > 0.0 { out } else { v3(0.0, 1.5, -0.3) }, 0.0)
+            tick(mut s)
+            most = larger(most, s.g.organ.shaken[i])
+        }
+        assert most > 1.0
+
+        let _ = call(mut s, "scene", "{\"metres\":38}")
+        let _ = call(mut s, "ride", "{}")
+        most = 0.0
+        while s.g.ride.at < 42.5 {
+            let c = s.g.seat.car(s.w.rig)
+            let at = v3(0.0, 1.0, -0.3)
+            for b in 0..BATS { let l = to_local(c, s.g.gallery.now[b]); if l.y < 2.2 && l.z.abs() < 0.8 { at = l } }
+            hold(mut s, i, at, 0.0)
+            tick(mut s)
+            for b in 0..BATS { most = larger(most, s.g.gallery.fast[b].length()) }
+        }
+        assert most > 2.0
+
+        let _ = call(mut s, "scene", "{\"metres\":160}")
+        let _ = call(mut s, "ride", "{}")
+        while s.g.ride.at < 162.6 { tick(mut s) }
+        assert s.g.spider.fright == 0.0
+        let little = to_local(s.g.seat.car(s.w.rig), s.g.spider.little)
+        assert little.length() < 2.0
+        hold(mut s, i, little, 0.0)
+        run(mut s, 0.4)
+        assert s.g.spider.fright > 0.5
+    }
+}
+
+test "candles that were blown out burn again in the lantern's light" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.5)
+    let there = HOOK.add(v3(0.0, -0.05, 0.0))
+    hold(mut s, 0, there, 0.0)
+    run(mut s, 0.1)
+    hold(mut s, 0, there, 1.0)
+    run(mut s, 0.1)
+    for shine in [false, true] {
+        let _ = call(mut s, "scene", "{\"metres\":105}")
+        let _ = call(mut s, "ride", "{}")
+        let lit: u32 = 0
+        while s.g.ride.at < 115.0 {
+            let car = s.g.seat.car(s.w.rig)
+            let from = car.point(v3(-0.25, 1.35, -0.45))
+            let way = math.Vec3.NEG_Y
+            if shine { for k in 0..4u64 { let c = s.g.passages.candles[s.g.passages.count[0] + k]; if s.g.passages.out[k] > 0.0 && to_local(car, c).z < -0.8 { way = c.sub(from).normalize_or_zero(); break } } }
+            hold(mut s, 0, v3(-0.25, 1.35, -0.45), 1.0)
+            s.f.hands[0].aim = s.w.rig.to_room(bxr.input.Pose { pos: from, rot: bxr.input.look_along(way) })
+            tick(mut s)
+        }
+        for k in 0..4u64 { assert s.g.passages.gone[k]; if s.g.passages.out[k] <= 0.0 { lit += 1 } }
+        assert if shine { lit >= 2 } else { lit == 0 }
+    }
+}
+
+test "the second ride knows you: your picture hangs in the gallery, and strays hide elsewhere" {
+    let first = start(bxr.abi.MODE_VR)
+    let again = visit(bxr.abi.MODE_VR, [("rides", "1"), ("hat", "3")])
+    run(mut first, 0.3)
+    run(mut again, 0.3)
+    for i in 0..STRAYS { assert (first.g.strays.along[i] - again.g.strays.along[i]).abs() > 3.0 }
+    let _ = call(mut first, "scene", "{\"metres\":22}")
+    let _ = call(mut again, "scene", "{\"metres\":22}")
+    run(mut first, 0.2)
+    run(mut again, 0.2)
+    assert !first.w.shown(first.g.double.head) && again.w.shown(again.g.double.head)
+    assert again.w.shown(again.g.double.hat) && !again.w.shown(again.g.double.body[0])
+    let _ = call(mut again, "scene", "{\"metres\":50}")
+    run(mut again, 0.2)
+    assert !again.w.shown(again.g.double.head)
+}
+
+test "a page: clicks take rings, wind the box and stroke the beast" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.5)
+    let _ = call(mut s, "scene", "{\"metres\":250}")
+    run(mut s, 0.1)
+    let ring = s.g.rings.at[0].pos
+    click(mut s, ring)
+    assert s.g.rings.count == 1
+    let _ = call(mut s, "scene", "{\"metres\":233.5,\"stay\":3}")
+    let _ = call(mut s, "ride", "{}")
+    run(mut s, 0.2)
+    let axle = s.g.brink.axle
+    click(mut s, axle)
+    assert s.g.brink.turned
+    let _ = call(mut s, "scene", "{\"metres\":137}")
+    run(mut s, 0.3)
+    let nose = s.g.crypt.nose
+    click(mut s, nose)
+    assert s.g.crypt.stroked > 1.0
+}
+
+test "a page can ask for a room before its picture is taken" {
+    let s = start(bxr.abi.MODE_FLAT)
+    run(mut s, 0.3)
+    s.w.restore("@do", "catch")
+    tick(mut s)
+    assert (s.g.ride.at - 271.9).abs() < 0.1 && s.w.saved("@do") == .Some("")
+}
+
+test "the menu comes into sight on a narrow page" {
+    let s = start(bxr.abi.MODE_FLAT)
+    s.f.views[0].proj = math.Mat4.perspective_rh_no(1.05, 0.46, 0.05, 200.0)
+    run(mut s, 1.0)
+    let half = 1.0 / s.f.views[0].proj.x_axis.x
+    let p = to_local(s.g.seat.car(s.w.rig), s.g.menu.pose.pos)
+    assert (p.x.abs() + 0.30) / -p.z < half
+}

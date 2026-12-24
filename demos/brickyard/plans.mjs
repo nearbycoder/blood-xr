@@ -152,6 +152,43 @@ function castle() {
   return out;
 }
 
+/**
+ * Forts to bring down with as few balls as one can. `raiders` are the studs they stand on, `balls` how many there
+ * are, and `stars` the most shots for three stars and for two.
+ */
+const course = (kind, colour, turn, spots, y) => spots.map(([x, z]) => b(kind, colour, turn, x, y, z));
+const column = (x, z, high, colours = [SAND, GREY], from = 0) => Array.from({ length: high }, (_, i) => b(B22, colours[i % colours.length], 0, x, from + i * 3, z));
+const FORTS = [
+  { name: 'Gate', balls: 4, stars: [1, 2], raiders: [[16, 9]], bricks: [
+    ...column(13, 9, 4, [GREY, WHITE]), ...column(17, 9, 4, [GREY, WHITE]), b(P42, BROWN, 0, 14, 12, 9), b(B42, RED, 0, 14, 13, 9),
+  ] },
+  { name: 'Twins', balls: 5, stars: [2, 3], raiders: [[8, 9], [23, 9]], bricks: [
+    ...column(8, 9, 6, [ORANGE, YELLOW]), ...column(23, 9, 6, [YELLOW, ORANGE]), b(P44, SAND, 0, 7, 18, 8), b(P44, SAND, 0, 22, 18, 8),
+  ] },
+  { name: 'Bridge', balls: 5, stars: [2, 3], raiders: [[12, 9], [16, 9], [20, 9]], bricks: [
+    ...[7, 15, 23].flatMap((x) => column(x, 9, 5, [TEAL, WHITE])),
+    b(P44, BROWN, 0, 6, 15, 8), b(P44, BROWN, 0, 10, 15, 8), b(P44, BROWN, 0, 14, 15, 8), b(P44, BROWN, 0, 18, 15, 8), b(P44, BROWN, 0, 22, 15, 8),
+    ...[8, 12, 16, 20].map((x) => b(P42, SAND, 0, x, 16, 9)),
+  ] },
+  { name: 'Needle', balls: 5, stars: [1, 3], raiders: [[16, 9], [16, 5]], bricks: [
+    b(P44, BLACK, 0, 14, 0, 8), ...column(15, 9, 11, [VIOLET, BLACK], 1), b(P44, BLACK, 0, 14, 34, 8),
+    b(B42, GREY, 0, 14, 0, 4), b(B42, GREY, 0, 14, 0, 6), b(P44, VIOLET, 0, 14, 3, 4),
+  ] },
+  { name: 'Wall', balls: 6, stars: [3, 4], raiders: [[11, 10], [16, 10], [21, 10], [16, 5]], bricks: [
+    ...Array.from({ length: 6 }, (_, i) => (i % 2 ? [[8, B22], [10, B42], [14, B42], [18, B42], [22, B22]] : [[8, B42], [12, B42], [16, B42], [20, B42]]).map(([x, k]) => b(k, i % 3 ? GREY : BLUE, 0, x, i * 3, 9))).flat(),
+    ...course(CUBE, WHITE, 0, [[8, 9], [8, 10], [23, 9], [23, 10], [13, 9], [13, 10], [18, 9], [18, 10]], 18),
+    ...column(15, 5, 2, [BLUE, GREY]),
+  ] },
+  { name: 'Keep', balls: 8, stars: [4, 6], raiders: [[9, 7], [22, 7], [9, 13], [22, 13], [16, 10]], bricks: [
+    ...[[9, 7], [21, 7], [9, 12], [21, 12]].flatMap(([x, z]) => [...column(x, z, 5, [DARK, RED]), b(P44, SAND, 0, x - 1, 15, z - 1)]),
+    ...[7, 12].flatMap((z) => [b(B42, SAND, 0, 11, 0, z), b(B42, SAND, 0, 17, 0, z), b(B42, SAND, 0, 13, 3, z), b(B42, SAND, 0, 15, 6, z), b(B22, SAND, 0, 17, 3, z), b(B22, SAND, 0, 15, 0, z), b(B22, SAND, 0, 11, 3, z), b(B22, SAND, 0, 19, 3, z)]),
+    ...column(15, 9, 8, [RED, DARK]), ...column(15, 10 + 1, 1, [RED]), b(P44, WHITE, 0, 14, 24, 8),
+  ] },
+];
+
+/** What the king stands on when he is to be guarded. */
+const MOUND = [b(B42, DARK, 0, 14, 0, 7), b(B42, DARK, 0, 14, 0, 9), b(B42, RED, 1, 14, 3, 7), b(B42, RED, 1, 16, 3, 7), b(P44, YELLOW, 0, 14, 6, 7)];
+
 const brick = (v) => v.join(',');
 let text = `/// Written by plans.mjs: what people can build step by step, and the castle of the first visit.
 namespace brickyard
@@ -173,5 +210,21 @@ Object.values(PLANS).forEach(({ name, steps, flaps = [] }, i, all) => {
   console.log(name, counts.reduce((a, c) => a + c, 0), 'bricks in', counts.length, 'steps');
 });
 text += `    }\n}\n\npub const CASTLE: str = "board ${castle().map(brick).join(' ')}"\n`;
-console.log('castle', castle().length);
+text += `
+/// A fort with raiders on it, each on a stud. \`balls\` is how many shots there are, and the two in \`stars\` are the
+/// most for three stars and for two.
+pub struct Fort { pub name: str, pub text: str, pub raiders: Vec<(i32, i32)>, pub balls: u32, pub stars: (u32, u32) }
+
+pub const FORTS: u64 = ${FORTS.length}
+
+pub fn fort(i: u64) -> Fort {
+    match i {
+${FORTS.map(({ name, balls, stars, raiders, bricks }, i, all) => `        ${i === all.length - 1 ? '_' : i} => Fort { name: "${name}", text: "board ${bricks.map(brick).join(' ')}", raiders: [${raiders.map(([x, z]) => `(${x}, ${z})`).join(', ')}], balls: ${balls}, stars: (${stars.join(', ')}) }`).join('\n')}
+    }
+}
+
+/// What the king stands on when he is to be guarded.
+pub const MOUND: str = "board ${MOUND.map(brick).join(' ')}"
+`;
+console.log('castle', castle().length, 'forts', FORTS.map((f) => f.bricks.length).join(' '));
 writeFileSync(new URL('./plans.blood', import.meta.url), text);
