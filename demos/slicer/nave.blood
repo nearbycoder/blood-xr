@@ -1,0 +1,790 @@
+/// The cathedral itself: stone laid block by block, and the light that falls on it.
+///
+/// The light doesn't move, so it is worked out once for every corner and kept in the mesh, as
+/// `SHADE_WORN` reads it: a cold moon that comes over the left wall and through its windows, the red of
+/// the great window at the end, candles at the foot of the piers, and what the sky and the flood give back.
+namespace slicer
+
+const BAYS: u64 = 9
+const BAY: f32 = 7.0
+/// Piers stand this far to each side, and the walls this far.
+const AISLE: f32 = 5.0
+const WALL: f32 = 9.0
+/// Where arches start.
+const PIER: f32 = 11.0
+const SPRING: f32 = 3.6
+/// The far wall, with the round window that frames the eclipse.
+const END: f32 = -58.0
+const ROSE: f32 = 11.4
+/// Where the eclipse is seen through the far wall.
+const EYELET: f32 = 14.9
+const CLEAR: f32 = 7.3
+
+/// Half a window's width, the height of its sill, of the straight part, and of the arch.
+const GLASS: f32 = 1.38
+const SILL: f32 = 3.3
+const STRAIGHT: f32 = 5.4
+const ARCH: f32 = 2.7
+/// How far an arch turns on each side before the two sides meet.
+const TURN: f32 = 1.3509
+/// How much wider a window is where the wall begins, and how thick the wall is there.
+const SPLAY: f32 = 1.30
+const DEEP: f32 = 0.50
+
+/// The way to the moon, for each metre to the left.
+const MOONWARD: math.Vec3 = math.Vec3 { x: -1.0, y: 1.0, z: 0.45 }
+const MOONLIGHT: math.Vec3 = math.Vec3 { x: 1.15, y: 1.75, z: 2.75 }
+
+fn pier_z(i: u64) -> f32 { 1.5 - i.to_f32() * BAY }
+
+/// A place at the foot of a pier where candles stand. They always burn, and the stone knows it.
+pub fn stand(i: u64) -> math.Vec3 {
+    let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+    let k = i / 2
+    math.Vec3.new(side * (AISLE - 0.98), 0.50, pier_z(k + 1) + if (k + i) % 2 == 0 { 0.42 } else { -0.38 })
+}
+pub const STANDS: u64 = 14
+/// The candles on one: across, along and how high.
+pub const TRIO: [(f32, f32, f32); 3] = [(0.0, 0.0, 0.34), (0.11, 0.05, 0.22), (-0.06, 0.11, 0.15)]
+
+/// Half the width of a pointed arch, as a share of its foot, at a share of its height.
+@inline(never)
+priv fn arch_half(up: f32) -> f32 {
+    if up <= 0.0 { return 1.0 }
+    if up >= 1.0 { return 0.0 }
+    let u = std.f32.asin(up * std.f32.sin(TURN))
+    1.0 - (1.0 - std.f32.cos(u)) / (1.0 - std.f32.cos(TURN))
+}
+
+/// The point of an arch at `u`: from -1, the foot on one side, by way of 0, the top, to 1.
+@inline(never)
+priv fn arch_point(u: f32) -> (f32, f32) {
+    let a = (1.0 - u.abs()) * TURN
+    let x = 1.0 - (1.0 - std.f32.cos(a)) / (1.0 - std.f32.cos(TURN))
+    (if u < 0.0 { -x } else { x }, std.f32.sin(a) / std.f32.sin(TURN))
+}
+
+/// Which stretch between two piers a place is in.
+priv fn bay_of(z: f32) -> i32 { std.f32.floor((pier_z(0) + 2.0 * BAY - z) / BAY).to_i32() }
+priv fn bay_middle(b: i32) -> f32 { pier_z(0) + 2.0 * BAY - (b.to_f32() + 0.5) * BAY }
+
+/// Two stretches of the arcade have come down, one on each side.
+priv fn fallen(b: i32, side: f32) -> bool { (b == 4 && side > 0.0) || (b == 7 && side < 0.0) }
+
+/// How high the walls still stand. They lost their roof, and the top is uneven.
+@inline(never)
+priv fn wall_top(z: f32, side: f32) -> f32 { 14.6 + 2.4 * (bxr.geo.value2(7, z * 0.21 + side * 9.0, 0.5) - 0.3) + 0.9 * bxr.geo.value2(9, z * 0.9, side) }
+priv fn arcade_top(z: f32, side: f32) -> f32 { 16.2 + 1.6 * (bxr.geo.value2(3, z * 0.17 + side * 5.0, 0.5) - 0.2) + 0.8 * bxr.geo.value2(4, z * 0.8, side) }
+
+/// Whether moonlight gets past the row of piers on one side.
+@inline(never)
+priv fn past_arcade(y: f32, z: f32, side: f32) -> bool {
+    let b = bay_of(z)
+    let off = (z - bay_middle(b)).abs()
+    if fallen(b, side) { return off < 2.5 || y > PIER }
+    if y > arcade_top(z, side) { return true }
+    if off > BAY * 0.5 - 0.75 { return false }
+    y < PIER || off < arch_half((y - PIER) / SPRING) * (BAY * 0.5 - 0.75)
+}
+
+/// What the moon sends to a place, before it is asked which way that faces.
+priv fn moon_at(p: math.Vec3) -> f32 {
+    if p.x > AISLE + 0.4 {
+        let t = p.x - AISLE
+        if !past_arcade(p.y + t, p.z + 0.45 * t, 1.0) { return 0.0 }
+    }
+    if p.x > -AISLE + 0.4 {
+        let t = p.x + AISLE
+        if !past_arcade(p.y + t, p.z + 0.45 * t, -1.0) { return 0.0 }
+    }
+    let t = p.x + WALL
+    let (y, z) = (p.y + t, p.z + 0.45 * t)
+    if y > wall_top(z, -1.0) { return 1.0 }
+    let off = (z - bay_middle(bay_of(z))).abs()
+    if y > SILL && off < GLASS * arch_half((y - SILL - STRAIGHT) / ARCH) { return 0.35 }
+    0.0
+}
+
+/// All the light that falls on `p`, which faces `n`.
+@inline(never)
+priv fn light_at(p: math.Vec3, n: math.Vec3) -> math.Vec3 {
+    let side: f32 = if p.x < 0.0 { -1.0 } else { 1.0 }
+    let out = p.x.abs()
+    // The night, from above and more of it high up.
+    let high = std.f32.clamp(0.30 + p.y / 15.0, 0.2, 1.2)
+    let c = math.Vec3.new(0.034, 0.070, 0.155).scale((0.62 + 0.38 * n.y) * high)
+    // The flood gives a little red back to whatever stands in it.
+    c = c.add(math.Vec3.new(0.26, 0.010, 0.012).scale((0.75 - 0.45 * n.y) * std.f32.exp(-std.f32.max(p.y, 0.0) * 0.42)))
+    let faces = n.dot(MOONWARD.normalize_or_zero())
+    if faces > 0.0 { c = c.add(MOONLIGHT.scale(faces * moon_at(p))) }
+    // The great window.
+    let to = math.Vec3.new(0.0, 13.0, END + 1.5).sub(p)
+    let far = to.length()
+    let red = std.f32.max(n.dot(to) / far, 0.0) * (if out > AISLE + 1.5 { 0.45f32 } else { 1.0 }) / (1.0 + far * far / 620.0)
+    c = c.add(math.Vec3.new(2.5, 0.42, 0.20).scale(red))
+    // What comes through the nearest window on this side, on to the stone round it.
+    let pane = math.Vec3.new(side * (WALL + 0.1), 7.0, bay_middle(bay_of(p.z))).sub(p)
+    let near = pane.length_sq()
+    if near < 60.0 && out > AISLE - 2.0 {
+        let glow = std.f32.max(n.dot(pane) / std.f32.sqrt(near + 0.01) + 0.15, 0.0) / (1.0 + near / 5.0)
+        c = c.add((if side < 0.0 { math.Vec3.new(0.80, 0.85, 1.9) } else { math.Vec3.new(1.0, 0.24, 0.42) }).scale(glow))
+    }
+    for i in 0..STANDS {
+        let s = stand(i)
+        if (s.z - p.z).abs() > 6.0 || s.x * p.x < 0.0 { continue }
+        let to = s.add(math.Vec3.new(-0.30 * side, 0.55, 0.0)).sub(p)
+        let sq = to.length_sq() + 0.16
+        c = c.add(math.Vec3.new(1.55, 0.72, 0.24).scale(std.f32.max(n.dot(to) / std.f32.sqrt(sq) + 0.12, 0.0) / sq / (1.0 + sq / 16.0)))
+    }
+    c
+}
+
+/// Light and shelter as `SHADE_WORN` unpacks them. `open` is how much of the surroundings reach there.
+@inline(never)
+fn packed(c: math.Vec3, open: f32) -> math.Vec2 {
+    let rgb = channel(c.x) + channel(c.y) * 256.0 + channel(c.z) * 65536.0
+    math.Vec2.new(rgb, std.f32.floor(std.f32.clamp(open, 0.0, 1.0) * 255.0) * 256.0)
+}
+priv fn channel(x: f32) -> f32 { std.f32.floor(std.f32.sqrt(std.f32.clamp(x, 0.0, 4.0)) * 127.5 + 0.5) }
+
+// ── Laying it ──────────────────────────────────────────────────────────────────────────────────
+
+/// Builds one mesh. Seen in the flood, it can be plainer.
+priv struct Mason { m: bxr.geo.Mesh, fine: bool, rng: bxr.anim.Rng }
+
+priv fn Mason.corner(mut s: Mason, p: math.Vec3, n: math.Vec3, tone: f32, open: f32) -> u32 {
+    let uv = packed(light_at(p, n).scale(tone), open)
+    s.m.vertex(p, n, uv.x, uv.y)
+}
+
+/// Four corners in order round it, seen from where `n` points.
+@inline(never)
+priv fn Mason.face(mut s: Mason, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, n: math.Vec3, tone: f32, open: f32) {
+    let i = s.corner(a, n, tone, open)
+    let _ = s.corner(b, n, tone, open)
+    let _ = s.corner(c, n, tone, open)
+    let _ = s.corner(d, n, tone, open)
+    if b.sub(a).cross(c.sub(a)).dot(n) >= 0.0 {
+        s.m.triangle(i, i + 1, i + 2)
+        s.m.triangle(i, i + 2, i + 3)
+    } else {
+        s.m.triangle(i, i + 2, i + 1)
+        s.m.triangle(i, i + 3, i + 2)
+    }
+}
+
+/// Something made elsewhere, lit where it stands.
+@inline(never)
+priv fn Mason.put(mut s: Mason, m: bxr.geo.Mesh, open: f32) {
+    let first = s.m.vertex_count().to_u32()
+    for i in 0..m.vertex_count() { let _ = s.corner(m.position(i), m.normal(i), 1.0, open) }
+    for t in 0..m.triangle_count() { s.m.triangle(first + m.indices[t * 3], first + m.indices[t * 3 + 1], first + m.indices[t * 3 + 2]) }
+}
+
+/// One block in a wall that stands along Z at `x` and looks along X. Near ones have worn edges.
+priv fn Mason.block(mut s: Mason, x: f32, look: f32, z0: f32, z1: f32, y0: f32, y1: f32, near: bool) {
+    let n = math.Vec3.new(look, 0.0, 0.0)
+    let tone = s.rng.range(0.66, 1.12)
+    if !near {
+        s.face(math.Vec3.new(x, y0, z0), math.Vec3.new(x, y0, z1), math.Vec3.new(x, y1, z1), math.Vec3.new(x, y1, z0), n, tone, 0.92)
+        return
+    }
+    let stands = x + look * s.rng.range(0.012, 0.055)
+    let e = s.rng.range(0.028, 0.050)
+    let back = [math.Vec3.new(x, y0, z0), math.Vec3.new(x, y0, z1), math.Vec3.new(x, y1, z1), math.Vec3.new(x, y1, z0)]
+    let front = [math.Vec3.new(stands, y0 + e, z0 + e), math.Vec3.new(stands, y0 + e, z1 - e), math.Vec3.new(stands, y1 - e, z1 - e), math.Vec3.new(stands, y1 - e, z0 + e)]
+    let ways = [math.Vec3.new(0.0, -1.0, 0.0), math.Vec3.new(0.0, 0.0, 1.0), math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.new(0.0, 0.0, -1.0)]
+    s.face(front[0], front[1], front[2], front[3], n, tone, 1.0)
+    for k in 0..4u64 {
+        let j = (k + 1) % 4
+        let slope = n.add(ways[k].scale(0.9)).normalize_or_zero()
+        s.face(back[k], back[j], front[j], front[k], slope, tone * 0.8, 0.45)
+    }
+}
+
+/// A row of blocks from `z0` up to `z1`, with joints that miss those of the row below.
+@inline(never)
+priv fn Mason.course(mut s: Mason, x: f32, look: f32, z0: f32, z1: f32, y0: f32, y1: f32, odd: bool, near: bool) {
+    let far = !s.fine || z0 < -27.0 || z0 > 6.0
+    let long = z1 - z0
+    if long < 0.08 { return }
+    let n = std.f32.max(std.f32.round(long / if far { 1.9f32 } else { 0.92 }), 1.0)
+    let step = long / n
+    let at = z0
+    let first = if odd && n > 1.0 { step * 0.5 } else { step }
+    while at < z1 - 0.01 {
+        let wide = (if at == z0 { first } else { step }) * s.rng.range(0.92, 1.08)
+        let to = if at + wide > z1 - step * 0.35 { z1 } else { at + wide }
+        s.block(x, look, at, to, y0, y1, near)
+        at = to
+    }
+}
+
+const COURSE: f32 = 0.60
+
+/// The outer wall between two piers, with its window.
+priv fn Mason.bay(mut s: Mason, b: i32, side: f32) {
+    let mid = bay_middle(b)
+    let look = -side
+    let x = side * (WALL - DEEP + 0.12)
+    let near = s.fine && mid < 7.0 && mid > -11.0
+    let (from, to) = (mid - BAY * 0.5, mid + BAY * 0.5)
+    let half = GLASS * SPLAY
+    let foot = SILL - 0.35
+    let head = SILL + STRAIGHT
+    let y: f32 = 2.62
+    let row: i32 = 0
+    // Plain below, where little arches stand in front of it.
+    s.face(math.Vec3.new(x + side * 0.22, -0.6, from), math.Vec3.new(x + side * 0.22, -0.6, to), math.Vec3.new(x + side * 0.22, 2.62, to), math.Vec3.new(x + side * 0.22, 2.62, from), math.Vec3.new(look, 0.0, 0.0), 0.8, 0.62)
+    while y < 19.0 {
+        let up = y + COURSE
+        let middle = y + COURSE * 0.5
+        let odd = row % 2 == 1
+        if middle > foot && middle < head + ARCH * SPLAY {
+            let open = half * arch_half((middle - head) / (ARCH * SPLAY))
+            if middle < wall_top(from + 1.0, side) { s.course(x, look, from, mid - open, y, up, odd, near && y < 8.0) }
+            if middle < wall_top(to - 1.0, side) { s.course(x, look, mid + open, to, y, up, !odd, near && y < 8.0) }
+        } else {
+            // The top came down in steps.
+            let z = from
+            let start = from
+            while z < to - 0.01 {
+                let next = std.f32.min(z + 1.4, to)
+                let stands = middle < wall_top((z + next) * 0.5, side)
+                if !stands {
+                    s.course(x, look, start, z, y, up, odd, false)
+                    start = next
+                }
+                z = next
+            }
+            s.course(x, look, start, to, y, up, odd, near && y < 8.0)
+        }
+        y = up
+        row += 1
+    }
+    s.reveal(mid, side, near)
+    // Two lines of moulding tie the bays together.
+    for (at, deep, tall) in [(2.62f32, 0.20f32, 0.20f32), (SILL - 0.30, 0.16, 0.15)] { s.ledge(x, look, from, to, at, deep, tall) }
+    // The shaft between two windows.
+    let shaft = math.Vec3.new(x, 0.0, from)
+    let turns: u64 = if near { 7 } else { 4 }
+    for k in 0..turns {
+        let (sa, ca) = std.f32.sin_cos(std.f32.PI * k.to_f32() / turns.to_f32())
+        let (sb, cb) = std.f32.sin_cos(std.f32.PI * (k + 1).to_f32() / turns.to_f32())
+        let (na, nb) = (math.Vec3.new(look * sa, 0.0, ca), math.Vec3.new(look * sb, 0.0, cb))
+        let ys = [-0.6f32, 1.6, 3.4, 5.6, 8.0, 10.4, 12.8]
+        for j in 0..6u64 {
+            let (a, b) = (shaft.add(na.scale(0.24)), shaft.add(nb.scale(0.24)))
+            let (low, high) = (math.Vec3.new(0.0, ys[j], 0.0), math.Vec3.new(0.0, ys[j + 1], 0.0))
+            s.strip(a.add(low), b.add(low), b.add(high), a.add(high), na, nb, 1.0, 0.9)
+        }
+    }
+    if s.fine && mid > -32.0 && mid < 10.0 { s.little_arches(x, side, from, near) }
+}
+
+/// Four corners whose normal turns from one side to the other.
+priv fn Mason.strip(mut s: Mason, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, na: math.Vec3, nb: math.Vec3, tone: f32, open: f32) {
+    let i = s.corner(a, na, tone, open)
+    let _ = s.corner(b, nb, tone, open)
+    let _ = s.corner(c, nb, tone, open)
+    let _ = s.corner(d, na, tone, open)
+    if b.sub(a).cross(c.sub(a)).dot(na.add(nb)) >= 0.0 {
+        s.m.triangle(i, i + 1, i + 2)
+        s.m.triangle(i, i + 2, i + 3)
+    } else {
+        s.m.triangle(i, i + 2, i + 1)
+        s.m.triangle(i, i + 3, i + 2)
+    }
+}
+
+/// A moulding along a wall: a slope on top and a hollow underneath.
+priv fn Mason.ledge(mut s: Mason, x: f32, look: f32, z0: f32, z1: f32, y: f32, deep: f32, tall: f32) {
+    let (wall, out) = (x, x + look * deep)
+    let p = [math.Vec2.new(wall, y - tall), math.Vec2.new(out, y - tall * 0.35), math.Vec2.new(out, y), math.Vec2.new(wall, y + tall * 0.5)]
+    for k in 0..3u64 {
+        let d = p[k + 1].sub(p[k])
+        let n = math.Vec3.new(d.y.abs() * look, if k == 0 { -deep } else if k == 2 { deep } else { 0.0 }, 0.0).normalize_or_zero()
+        s.face(math.Vec3.new(p[k].x, p[k].y, z0), math.Vec3.new(p[k].x, p[k].y, z1), math.Vec3.new(p[k + 1].x, p[k + 1].y, z1), math.Vec3.new(p[k + 1].x, p[k + 1].y, z0), n, 1.0, if k == 0 { 0.5 } else { 0.95 })
+    }
+}
+
+/// The way in to a window: the wall is thick, and slopes towards the glass.
+priv fn Mason.reveal(mut s: Mason, mid: f32, side: f32, near: bool) {
+    let face = side * (WALL - DEEP + 0.12)
+    let pane = side * (WALL + 0.14)
+    let n: u64 = if near { 14 } else { 8 }
+    let rim: Vec<math.Vec2> = []
+    rim.push(math.Vec2.new(-1.0, 0.0))
+    rim.push(math.Vec2.new(-1.0, 0.5))
+    for i in 0..=n {
+        let (x, y) = arch_point(i.to_f32() / n.to_f32() * 2.0 - 1.0)
+        rim.push(math.Vec2.new(x, 1.0 + y))
+    }
+    rim.push(math.Vec2.new(1.0, 0.5))
+    rim.push(math.Vec2.new(1.0, 0.0))
+    let edge: Vec<math.Vec3> = []
+    for i in 0..rim.len() - 1 {
+        let (a, b) = (rim[i], rim[i + 1])
+        let inner = [window_point(a, 1.0, pane, mid), window_point(b, 1.0, pane, mid)]
+        let outer = [window_point(a, SPLAY, face, mid), window_point(b, SPLAY, face, mid)]
+        let d = inner[1].sub(inner[0])
+        let slope = outer[0].sub(inner[0])
+        let normal = d.cross(slope).normalize_or_zero()
+        let to_middle = math.Vec3.new(pane, SILL + STRAIGHT * 0.6, mid).sub(inner[0])
+        if normal.dot(to_middle) < 0.0 { normal = normal.neg() }
+        s.face(inner[0], inner[1], outer[1], outer[0], normal, 1.0, 0.8)
+        // A flat band round it on the wall.
+        let wide = [window_point(a, SPLAY + 0.17, face, mid).add(math.Vec3.new(-side * 0.09, 0.0, 0.0)), window_point(b, SPLAY + 0.17, face, mid).add(math.Vec3.new(-side * 0.09, 0.0, 0.0))]
+        let lip = [outer[0].add(math.Vec3.new(-side * 0.09, 0.0, 0.0)), outer[1].add(math.Vec3.new(-side * 0.09, 0.0, 0.0))]
+        s.face(lip[0], lip[1], wide[1], wide[0], math.Vec3.new(-side, 0.0, 0.0), if i % 2 == 0 { 1.08 } else { 0.90 }, 1.0)
+        s.face(outer[0], outer[1], lip[1], lip[0], normal, 0.9, 0.7)
+        if i == 0 { edge.push(outer[0]) }
+        edge.push(outer[1])
+    }
+    // The sill slopes down into the church.
+    let (a, b) = (GLASS, GLASS * SPLAY)
+    s.face(math.Vec3.new(pane, SILL, mid - a), math.Vec3.new(pane, SILL, mid + a), math.Vec3.new(face, SILL - 0.30, mid + b), math.Vec3.new(face, SILL - 0.30, mid - b), math.Vec3.new(-side * 0.4, 0.9, 0.0).normalize_or_zero(), 1.0, 0.9)
+    if near { s.put(bxr.geo.tube(edge, 0.065, 5), 0.95) }
+    // The stone lace that holds the glass.
+    let bar = side * (WALL + 0.04)
+    for dz in [-0.46f32, 0.46] { s.put(bxr.geo.tube([math.Vec3.new(bar, SILL - 0.05, mid + dz), math.Vec3.new(bar, SILL + STRAIGHT + 0.9, mid + dz)], 0.055, if near { 5 } else { 3 }), 0.8) }
+    if near {
+        for k in 0..3u64 {
+            let c = (k.to_f32() - 1.0) * 0.92
+            let little: Vec<math.Vec3> = []
+            for i in 0..=8u64 {
+                let (x, y) = arch_point(i.to_f32() / 4.0 - 1.0)
+                little.push(math.Vec3.new(bar, SILL + STRAIGHT - 0.12 + 0.72 * y, mid + c + 0.46 * x))
+            }
+            s.put(bxr.geo.tube(little, 0.05, 4), 0.8)
+        }
+        let eye: Vec<math.Vec3> = []
+        for i in 0..=12u64 {
+            let (sin, cos) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / 12.0)
+            eye.push(math.Vec3.new(bar, SILL + STRAIGHT + 1.22 + 0.50 * sin, mid + 0.50 * cos))
+        }
+        s.put(bxr.geo.tube(eye, 0.05, 4), 0.8)
+    }
+}
+
+/// A point on the outline of a window: across it, and 0 at the sill, 1 where the arch starts, 2 at its top.
+@inline(never)
+priv fn window_point(p: math.Vec2, grown: f32, x: f32, mid: f32) -> math.Vec3 {
+    let y = if p.y <= 1.0 { SILL + STRAIGHT * p.y } else { SILL + STRAIGHT + (p.y - 1.0) * ARCH * grown }
+    math.Vec3.new(x, if p.y <= 0.0 && grown > 1.0 { y - 0.30 } else { y }, mid + p.x * GLASS * grown)
+}
+
+/// A row of small blind arches along the foot of the wall.
+priv fn Mason.little_arches(mut s: Mason, x: f32, side: f32, from: f32, near: bool) {
+    let wide = (BAY - 0.5) / 5.0
+    for k in 0..5u64 {
+        let c = from + 0.25 + (k.to_f32() + 0.5) * wide
+        let path: Vec<math.Vec3> = []
+        let n: u64 = if near { 10 } else { 6 }
+        path.push(math.Vec3.new(x, -0.5, c - wide * 0.5))
+        for i in 0..=n {
+            let (across, y) = arch_point(i.to_f32() / n.to_f32() * 2.0 - 1.0)
+            path.push(math.Vec3.new(x, 1.35 + 0.85 * y, c + across * wide * 0.5))
+        }
+        if k == 4 { path.push(math.Vec3.new(x, -0.5, c + wide * 0.5)) }
+        s.put(bxr.geo.tube(path, 0.085, if near { 5 } else { 3 }), 0.92)
+    }
+}
+
+/// Rows of a pier from the bottom: height, width, how much it is a plain eight-sided block, and whether
+/// one that is far away can do without it.
+const PROFILE: [(f32, f32, f32, bool); 25] = [
+    (-0.65, 1.72, 1.0, false), (0.40, 1.72, 1.0, false), (0.49, 1.64, 1.0, true), (0.50, 1.42, 1.0, false), (0.60, 1.50, 0.7, true), (0.72, 1.42, 0.5, true)
+    (0.80, 1.14, 0.15, false), (0.90, 1.02, 0.0, true), (1.50, 1.0, 0.0, true), (2.40, 1.0, 0.0, false), (3.9, 1.0, 0.0, true), (5.50, 1.0, 0.0, false)
+    (5.58, 1.15, 0.0, true), (5.80, 1.15, 0.0, true), (5.88, 1.0, 0.0, true), (7.4, 1.0, 0.0, false), (9.0, 1.0, 0.0, true), (9.72, 1.0, 0.0, false)
+    (9.80, 1.14, 0.0, true), (9.94, 1.02, 0.0, false), (10.30, 1.16, 0.15, true), (10.62, 1.46, 0.5, false), (10.70, 1.62, 0.9, true), (10.74, 1.70, 1.0, false), (11.02, 1.70, 1.0, false)
+]
+
+/// How far out a pier reaches at an angle: eight round shafts against a core.
+priv fn bundle(a: f32, plain: f32) -> f32 {
+    let eighth = std.f32.TAU / 8.0
+    let off = std.f32.rem_euclid(a + eighth * 0.5, eighth) - eighth * 0.5
+    let sin = std.f32.sin(off)
+    let left = 0.17 * 0.17 - 0.50 * 0.50 * sin * sin
+    let shaft = if left > 0.0 { 0.50 * std.f32.cos(off) + std.f32.sqrt(left) } else { 0.0 }
+    let round = std.f32.max(shaft, 0.52)
+    let turned = std.f32.rem_euclid(a, eighth) - eighth * 0.5
+    let block = 0.62 / std.f32.cos(turned)
+    round + (block - round) * plain
+}
+
+priv fn Mason.pier(mut s: Mason, x: f32, z: f32, turns: u64, all: bool) {
+    let rows: Vec<u64> = []
+    for i in 0..PROFILE.len { if all || !PROFILE[i].3 { rows.push(i) } }
+    let first = s.m.vertex_count().to_u32()
+    for k in 0..rows.len() {
+        let (y, wide, plain, _) = PROFILE[rows[k]]
+        let before = PROFILE[rows[if k > 0 { k - 1 } else { 0 }]]
+        let after = PROFILE[rows[std.num.min(k + 1, rows.len() - 1)]]
+        let lean = std.f32.clamp(-(after.1 - before.1) * 0.6 / std.f32.max(after.0 - before.0, 0.05), -1.4, 1.4)
+        for j in 0..=turns {
+            let a = std.f32.TAU * j.to_f32() / turns.to_f32()
+            let r = bundle(a, plain)
+            let slope = (bundle(a + 0.04, plain) - bundle(a - 0.04, plain)) / 0.08
+            let (sin, cos) = std.f32.sin_cos(a)
+            let n = math.Vec3.new(cos * r + sin * slope, lean * r, sin * r - cos * slope).normalize_or_zero()
+            // Between two shafts it is dark.
+            let open = std.f32.clamp((r - 0.44) / 0.18, 0.45, 1.0)
+            let _ = s.corner(math.Vec3.new(x + cos * r * wide, y, z + sin * r * wide), n, 1.0, open)
+        }
+    }
+    let row = (turns + 1).to_u32()
+    for i in 0..(rows.len() - 1).to_u32() {
+        for j in 0..turns.to_u32() {
+            let a = first + i * row + j
+            s.m.triangle(a, a + row, a + row + 1)
+            s.m.triangle(a, a + row + 1, a + 1)
+        }
+    }
+}
+
+/// From pier to pier: an arch, and the wall it carries.
+priv fn Mason.arcade(mut s: Mason, b: i32, side: f32) {
+    let mid = bay_middle(b)
+    let near = s.fine && mid < 7.0 && mid > -11.0
+    let look = -side
+    let x = side * (AISLE - 0.42)
+    let half = BAY * 0.5 - 0.62
+    let n: u64 = if near { 16 } else { 8 }
+    let down = fallen(b, side)
+    let edge: Vec<math.Vec3> = []
+    for i in 0..n {
+        let (u, v) = (i.to_f32() / n.to_f32() * 2.0 - 1.0, (i + 1).to_f32() / n.to_f32() * 2.0 - 1.0)
+        // Of the arch that fell, the feet are left.
+        if down && u.abs() < 0.62 { continue }
+        let (ax, ay) = arch_point(u)
+        let (bx, by) = arch_point(v)
+        let (a, c) = (math.Vec3.new(x, PIER + SPRING * ay, mid + half * ax), math.Vec3.new(x, PIER + SPRING * by, mid + half * bx))
+        let (ao, co) = (math.Vec3.new(x, PIER + (SPRING + 0.45) * ay, mid + (half + 0.42) * ax), math.Vec3.new(x, PIER + (SPRING + 0.45) * by, mid + (half + 0.42) * bx))
+        s.face(a, c, co, ao, math.Vec3.new(look, 0.0, 0.0), if i % 2 == 0 { 1.1 } else { 0.86 }, 1.0)
+        let under = c.sub(a).cross(math.Vec3.X).normalize_or_zero()
+        if under.y > 0.0 { under = under.neg() }
+        let deep = math.Vec3.new(side * 0.84, 0.0, 0.0)
+        s.face(a, c, c.add(deep), a.add(deep), under, 1.0, 0.75)
+        if edge.len() == 0 { edge.push(a) }
+        edge.push(c)
+    }
+    if !down && near { s.put(bxr.geo.tube(edge, 0.10, 6), 0.95) }
+    if down { return }
+    let wall = x + side * 0.06
+    let y = PIER
+    let row: i32 = 0
+    while y < 19.5 {
+        let up = y + COURSE
+        let middle = y + COURSE * 0.5
+        let open = (half + 0.36) * arch_half((middle - PIER) / (SPRING + 0.40))
+        for part in 0..2u64 {
+            let (from, to) = if part == 0 { (mid - BAY * 0.5, mid - open) } else { (mid + open, mid + BAY * 0.5) }
+            if middle < arcade_top((from + to) * 0.5, side) { s.course(wall, look, from, to, y, up, (row + part.to_i32()) % 2 == 1, false) }
+        }
+        y = up
+        row += 1
+    }
+}
+
+/// One side of a pointed arch, from its springing to its point. `share` of it still stands.
+@inline(never)
+priv fn rib(from: math.Vec3, to: math.Vec3, thick: f32, share: f32, sides: u64) -> bxr.geo.Mesh {
+    let path: Vec<math.Vec3> = []
+    for i in 0..=9u64 {
+        // Rises steeply and leans over late.
+        let u = i.to_f32() / 9.0 * share * TURN
+        let a = (1.0 - std.f32.cos(u)) / (1.0 - std.f32.cos(TURN))
+        let up = std.f32.sin(u) / std.f32.sin(TURN)
+        path.push(math.Vec3.new(from.x + (to.x - from.x) * a, from.y + (to.y - from.y) * up, from.z + (to.z - from.z) * a))
+    }
+    bxr.geo.tube(path, thick, sides)
+}
+
+/// Everything that stands, in one mesh. `fine` is for the one that is looked at, and not for its image.
+pub fn nave(fine: bool) -> bxr.geo.Mesh {
+    let s = Mason { m: bxr.geo.Mesh.new(), fine, rng: bxr.anim.Rng.new(5) }
+    for i in 0..BAYS + 2 {
+        // Two pairs stand behind the player.
+        let z = pier_z(i) + BAY * 2.0
+        for side in [-1.0f32, 1.0] {
+            let (turns, all): (u64, bool) = if !fine { (if z > -30.0 { 16u64 } else { 8 }, false) } else if z < 2.0 && z > -14.0 { (40, true) } else if z > -30.0 && z < 2.0 { (24, false) } else { (16, false) }
+            s.pier(side * AISLE, z, turns, all)
+            // Ribs across the nave. Some have come down.
+            // None is left at the far end, where they would cross the score.
+            let end: f32 = if i > 6 { 0.28 } else if i != 3 && i != 6 { 1.0 } else if side > 0.0 { 0.42 } else { 0.62 }
+            s.put(rib(math.Vec3.new(side * (AISLE - 0.5), PIER, z), math.Vec3.new(0.0, PIER + 6.4, z), 0.20, end, if fine && z > -20.0 { 6 } else { 4 }), 0.95)
+        }
+    }
+    for b in 0..(BAYS + 1).to_i32() {
+        for side in [-1.0f32, 1.0] {
+            s.bay(b, side)
+            s.arcade(b, side)
+        }
+    }
+    if fine {
+        // What came down lies where it fell.
+        for k in 0..16u64 {
+            let side: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+            let mid = bay_middle(if side > 0.0 { 4 } else { 7 })
+            let size = math.Vec3.new(s.rng.range(0.5, 1.1), s.rng.range(0.4, 0.7), s.rng.range(0.5, 1.2))
+            let at = math.Vec3.new(side * s.rng.range(3.4, 6.4), s.rng.range(-0.42, 0.10), mid + s.rng.range(-2.6, 2.6))
+            let turn = math.Quat.from_rotation_y(s.rng.range(0.0, 3.0)).mul(math.Quat.from_rotation_x(s.rng.range(-0.7, 0.7)))
+            s.put(bxr.geo.cuboid(size).transformed(math.Transform.from_rotation_translation(turn, at)), 0.9)
+        }
+    }
+    if fine {
+        // What the player stands on.
+        s.put(bxr.geo.lathe([
+            math.Vec2.new(1.62, -1.2), math.Vec2.new(1.62, -0.17), math.Vec2.new(1.58, -0.14), math.Vec2.new(1.34, -0.14)
+            math.Vec2.new(1.34, -0.03), math.Vec2.new(1.31, 0.0), math.Vec2.new(1.10, 0.0), math.Vec2.new(1.085, -0.012), math.Vec2.new(1.04, -0.012), math.Vec2.new(1.025, 0.0), math.Vec2.new(0.5, 0.0), math.Vec2.new(0.0, 0.0)
+        ], 8, 0.3), 1.0)
+        // Three candles to a stand, brighter towards the flame.
+        for i in 0..STANDS {
+            for c in TRIO {
+                let wax = bxr.geo.cylinder(0.036, c.2, 8)
+                let first = s.m.vertex_count().to_u32()
+                for v in 0..wax.vertex_count() {
+                    let p = wax.position(v)
+                    let uv = packed(math.Vec3.new(1.9, 1.05, 0.50).scale(0.25 + 0.95 * std.f32.clamp(p.y / c.2 + 0.5, 0.0, 1.0)), 1.0)
+                    let _ = s.m.vertex(p.add(stand(i)).add(math.Vec3.new(c.0, c.2 * 0.5, c.1)), wax.normal(v), uv.x, uv.y)
+                }
+                for t in 0..wax.triangle_count() { s.m.triangle(first + wax.indices[t * 3], first + wax.indices[t * 3 + 1], first + wax.indices[t * 3 + 2]) }
+            }
+        }
+    }
+    s.far_wall()
+    s.m
+}
+
+/// The outline of the far wall in the direction `a` from the middle of the window: walls to each side,
+/// and two slopes.
+priv fn gable(c: math.Vec3, a: f32) -> math.Vec3 {
+    let (sin, cos) = std.f32.sin_cos(a)
+    let far: f32 = 60.0
+    if cos.abs() > 0.0001 { far = std.f32.min(far, 15.5 / cos.abs()) }
+    if sin < -0.0001 { far = std.f32.min(far, (c.y + 1.0) / -sin) }
+    if sin > 0.0 { far = std.f32.min(far, 21.0 / (sin + 0.75 * cos.abs())) }
+    c.add(math.Vec3.new(cos * far, sin * far, 0.0))
+}
+
+/// A gable with a round hole in it, and stone lace in the hole.
+priv fn Mason.far_wall(mut s: Mason) {
+    let c = math.Vec3.new(0.0, EYELET, END)
+    let n: u64 = 48
+    let front = math.Vec3.Z
+    for i in 0..n {
+        let a = std.f32.TAU * i.to_f32() / n.to_f32()
+        let b = std.f32.TAU * (i + 1).to_f32() / n.to_f32()
+        let ia = on_circle(c, ROSE, a)
+        let ib = on_circle(c, ROSE, b)
+        let (ga, gb) = (gable(c, a), gable(c, b))
+        // In its own shade, because the words of a song hang before it.
+        s.face(ia, ga, gb, ib, front, 0.30, 0.9)
+        let back = math.Vec3.new(0.0, 0.0, -1.2)
+        s.face(ia, ib, ib.add(back), ia.add(back), c.sub(ia).normalize_or_zero(), 1.0, 0.9)
+    }
+    // Its glass. The paint of the stone darkens everything in this mesh, so it is made that much brighter.
+    let rng = bxr.anim.Rng.new(9)
+    let rose = rose_of_panes(mut rng)
+    let first = s.m.vertex_count().to_u32()
+    for i in 0..rose.vertex_count() {
+        let uv = packed(unpacked(rose.uv(i).x).scale(2.4), 1.0)
+        let _ = s.m.vertex(rose.position(i).add(c).add(math.Vec3.new(0.0, 0.0, -0.3)), rose.normal(i), uv.x, uv.y)
+    }
+    for i in rose.indices { s.m.indices.push(first + i) }
+    s.put(hoop(c, ROSE - 0.1, 0.34, 48), 1.0)
+    s.put(hoop(c, CLEAR, 0.20, 40), 1.0)
+    for i in 0..12u64 {
+        let a = std.f32.TAU * i.to_f32() / 12.0
+        s.put(bxr.geo.tube([on_circle(c, CLEAR, a), on_circle(c, ROSE, a)], 0.13, 4), 0.9)
+        if s.fine { s.put(hoop(on_circle(c, 9.75, a + std.f32.PI / 12.0), 1.18, 0.09, 14), 0.9) }
+    }
+}
+
+@inline(never)
+priv fn on_circle(c: math.Vec3, r: f32, a: f32) -> math.Vec3 {
+    let (sin, cos) = std.f32.sin_cos(a)
+    c.add(math.Vec3.new(cos * r, sin * r, 0.0))
+}
+
+@inline(never)
+priv fn hoop(c: math.Vec3, r: f32, thick: f32, n: u64) -> bxr.geo.Mesh {
+    bxr.geo.torus(r, thick, n, 4).transformed(math.Transform.from_rotation_translation(math.Quat.from_rotation_x(std.f32.HALF_PI), c))
+}
+
+// ── Glass ──────────────────────────────────────────────────────────────────────────────────────
+
+/// The colours of old glass. Every pane is one of these, and it is a flat colour with its own light in it.
+const GLASSES: [math.Vec3; 6] = [
+    math.Vec3 { x: 0.030, y: 0.13, z: 1.10 }, math.Vec3 { x: 1.10, y: 0.020, z: 0.030 }, math.Vec3 { x: 1.35, y: 0.55, z: 0.050 }
+    math.Vec3 { x: 0.020, y: 0.42, z: 0.62 }, math.Vec3 { x: 0.40, y: 0.030, z: 0.72 }, math.Vec3 { x: 1.1, y: 1.0, z: 0.8 }
+]
+
+/// A pane, drawn in from the lead round it. It is not quite flat, so that each catches the eye differently.
+@inline(never)
+priv fn pane(mut m: bxr.geo.Mesh, ring: [math.Vec3], which: u64, mut rng: bxr.anim.Rng) {
+    let middle = math.Vec3.ZERO
+    for p in ring { middle = middle.add(p) }
+    middle = middle.scale(1.0 / ring.len.to_f32())
+    let n = math.Vec3.new(rng.range(-0.30, 0.30), rng.range(-0.2, 0.2), 1.0).normalize_or_zero()
+    let c = GLASSES[which].scale(rng.range(0.55, 1.25))
+    let first = m.vertex_count().to_u32()
+    for p in ring {
+        let uv = packed(c.scale(rng.range(0.75, 1.25)), 1.0)
+        let at = p.lerp(middle, 0.075)
+        let _ = m.vertex(at, n, uv.x, uv.y)
+    }
+    let round: f32 = 0.0
+    for k in 0..ring.len { let (a, b) = (ring[k], ring[(k + 1) % ring.len]); round += a.x * b.y - b.x * a.y }
+    for k in 2..ring.len {
+        let (b, c) = (first + k.to_u32() - 1, first + k.to_u32())
+        if round > 0.0 { m.triangle(first, b, c) } else { m.triangle(first, c, b) }
+    }
+}
+
+/// Two rows of a window's glass, 1 high.
+pub fn two_rows(mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    for i in 0..2u64 {
+        let half = math.Transform.from_scale_rotation_translation(math.Vec3.new(1.0, 0.5, 1.0), math.Quat.IDENTITY, math.Vec3.new(0.0, 0.5 * i.to_f32(), 0.0))
+        m.append(row_of_panes(mut rng, i), half)
+    }
+    m
+}
+
+/// One row of a window's glass, 1 high: three lights, each a medallion in a ground of blue.
+priv fn row_of_panes(mut rng: bxr.anim.Rng, turn: u64) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let wide = GLASS * 2.0 / 3.0
+    for i in 0..3u64 {
+        let c = (i.to_f32() - 1.0) * wide
+        let (x, h) = (wide * 0.5, 0.5f32)
+        let heart: u64 = if (i + turn) % 2 == 0 { 1 } else { 2 }
+        pane(mut m, [leaf(c, x, h, 0.0, -0.78), leaf(c, x, h, 0.62, 0.0), leaf(c, x, h, 0.0, 0.78), leaf(c, x, h, -0.62, 0.0)], heart, mut rng)
+        let ground: u64 = if (i + turn) % 3 == 0 { 3 } else { 0 }
+        for (sx, sy) in [(1.0f32, 1.0f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+            pane(mut m, [leaf(c, x, h, 0.0, sy * 0.78), leaf(c, x, h, sx * 0.62, 0.0), leaf(c, x, h, sx, 0.0), leaf(c, x, h, sx, sy), leaf(c, x, h, 0.0, sy)], if (i + turn) % 2 == 1 && sy > 0.0 { 4 } else { ground }, mut rng)
+        }
+    }
+    m
+}
+
+priv fn leaf(c: f32, x: f32, h: f32, u: f32, v: f32) -> math.Vec3 { math.Vec3.new(c + u * x, 0.5 + v * h, 0.0) }
+
+/// The pointed arch over a window's glass, 1 high.
+pub fn arch_of_panes(mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let hub = math.Vec3.new(0.0, 0.46, 0.0)
+    let r: f32 = 0.42
+    let eye: Vec<math.Vec3> = []
+    for i in 0..8u64 {
+        let (sin, cos) = std.f32.sin_cos(std.f32.TAU * i.to_f32() / 8.0)
+        eye.push(hub.add(math.Vec3.new(cos * r * 1.1, sin * r * 0.55, 0.0)))
+    }
+    for i in 0..8u64 { pane(mut m, [hub, eye[i], eye[(i + 1) % 8]], if i % 2 == 0 { 2 } else { 1 }, mut rng) }
+    let rim: Vec<math.Vec3> = []
+    for i in 0..13u64 {
+        let (x, y) = arch_point(1.0 - i.to_f32() / 6.0)
+        rim.push(math.Vec3.new(x * GLASS, y, 0.0))
+    }
+    for i in 0..12u64 {
+        // From the rim to the nearest side of the eye.
+        let a = nearest(eye, rim[i])
+        let b = nearest(eye, rim[i + 1])
+        if a == b { pane(mut m, [eye[a], rim[i], rim[i + 1]], if i % 3 == 0 { 3 } else { 0 }, mut rng) } else { pane(mut m, [eye[a], rim[i], rim[i + 1], eye[b]], 0, mut rng) }
+    }
+    pane(mut m, [eye[nearest(eye, rim[12])], rim[12], rim[0], eye[nearest(eye, rim[0])]], 4, mut rng)
+    m
+}
+
+/// The glass over a screen: its outline is an arch `high` over a base 1 wide.
+pub fn lunette(outline: [math.Vec3], mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n: u64 = 16
+    let step = (outline.len - 1) / n
+    let hub = math.Vec3.new(0.0, 0.03, 0.0)
+    for i in 0..n {
+        let (a, b) = (outline[i * step], outline[(i + 1) * step])
+        let (p, q) = (hub.lerp(a, 0.55), hub.lerp(b, 0.55))
+        // The flat of the base is as far down as it goes.
+        pane(mut m, [p, a, b, q], if i % 4 == 0 { 2 } else if i % 2 == 1 { 0 } else { 1 }, mut rng)
+        pane(mut m, [hub, p, q], if i % 2 == 0 { 4 } else { 1 }, mut rng)
+    }
+    m
+}
+
+priv fn nearest(all: Vec<math.Vec3>, p: math.Vec3) -> u64 {
+    let best: u64 = 0
+    for i in 0..all.len() { if all[i].distance_sq(p) < all[best].distance_sq(p) { best = i } }
+    best
+}
+
+/// The great window: petals of glass round the eclipse.
+priv fn rose_of_panes(mut rng: bxr.anim.Rng) -> bxr.geo.Mesh {
+    let m = bxr.geo.Mesh.new()
+    let n: u64 = 24
+    for i in 0..n {
+        let a = std.f32.TAU * i.to_f32() / n.to_f32()
+        let b = std.f32.TAU * (i + 1).to_f32() / n.to_f32()
+        let mid = (a + b) * 0.5
+        pane(mut m, [petal(CLEAR, a), petal(8.3, a), petal(8.6, mid), petal(8.3, b), petal(CLEAR, b)], if i % 2 == 0 { 2 } else { 1 }, mut rng)
+        pane(mut m, [petal(8.3, a), petal(10.3, a), petal(10.7, mid), petal(8.6, mid)], if i % 4 < 2 { 0 } else { 4 }, mut rng)
+        pane(mut m, [petal(8.6, mid), petal(10.7, mid), petal(10.3, b), petal(8.3, b)], if i % 4 < 2 { 1 } else { 0 }, mut rng)
+        pane(mut m, [petal(10.3, a), petal(ROSE, a), petal(ROSE, mid), petal(10.7, mid)], 3, mut rng)
+        pane(mut m, [petal(10.7, mid), petal(ROSE, mid), petal(ROSE, b), petal(10.3, b)], 0, mut rng)
+    }
+    m
+}
+
+priv fn petal(r: f32, a: f32) -> math.Vec3 { on_circle(math.Vec3.ZERO, r, a) }
+
+/// What the moon makes of a window on the flood: its colours, run together by the mist, slid down their
+/// own rays until they lie flat. `glass` holds the parts of a window, each with how far up it starts and
+/// how tall it is.
+pub fn cast_of(glass: [(bxr.geo.Mesh, f32, f32)]) -> bxr.geo.Mesh {
+    let spots: Vec<(math.Vec2, math.Vec3)> = []
+    for part in glass {
+        for t in 0..part.0.triangle_count() {
+            let (a, b, c) = (part.0.indices[t * 3].to_u64(), part.0.indices[t * 3 + 1].to_u64(), part.0.indices[t * 3 + 2].to_u64())
+            let middle = part.0.position(a).add(part.0.position(b)).add(part.0.position(c)).scale(1.0 / 3.0)
+            spots.push((math.Vec2.new(middle.x, part.1 + middle.y * part.2), unpacked(part.0.uv(a).x)))
+        }
+    }
+    let out = bxr.geo.Mesh.new()
+    let (wide, long) = (9u64, 22u64)
+    for j in 0..=long {
+        let up = j.to_f32() / long.to_f32() * (STRAIGHT + ARCH)
+        for i in 0..=wide {
+            let u = (i.to_f32() / wide.to_f32() * 2.0 - 1.0) * 1.12
+            let x = u * GLASS
+            let (sum, all) = (math.Vec3.ZERO, 0.0f32)
+            for s in spots {
+                let near = std.f32.exp(-s.0.distance_sq(math.Vec2.new(x, up)) * 14.0)
+                sum = sum.add(s.1.scale(near))
+                all += near
+            }
+            // It fades over a hand's width at the edge of the window.
+            let half = arch_half((up - STRAIGHT) / ARCH)
+            let edge = std.f32.clamp((half * 1.1 - u.abs()) * 3.2, 0.0, 1.0) * std.f32.clamp(up * 1.1, 0.0, 1.0)
+            let uv = packed(sum.scale(edge * edge * (3.0 - 2.0 * edge) / (all + 0.0001)), 1.0)
+            let y = SILL + up + 0.3
+            let _ = out.vertex(math.Vec3.new(-WALL + y, 0.0, -x - 0.45 * y), math.Vec3.Y, uv.x, uv.y)
+        }
+    }
+    let row = (wide + 1).to_u32()
+    for j in 0..long.to_u32() {
+        for i in 0..wide.to_u32() {
+            let a = j * row + i
+            out.triangle(a, a + 1, a + row + 1)
+            out.triangle(a, a + row + 1, a + row)
+        }
+    }
+    out
+}
+
+priv fn unpacked(x: f32) -> math.Vec3 {
+    let n = x.to_u32()
+    math.Vec3.new(level(n & 255), level((n >> 8) & 255), level(n >> 16))
+}
+priv fn level(n: u32) -> f32 { let c = n.to_f32() / 127.5; c * c }
