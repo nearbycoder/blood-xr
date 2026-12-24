@@ -4,6 +4,7 @@
 // while each has the pitch the revs had when it began.
 import { writeFileSync } from 'node:fs';
 import { finish, noise, RATE, seconds, seeded } from '../../host/audio/dsp.js';
+import { thin } from '../../tools/thin.mjs';
 
 /** Fades in over the first half and out over the second, so that two halves add up to one. */
 const swell = (out) => out.forEach((v, i) => { out[i] = v * Math.sin((Math.PI * (i + 0.5)) / out.length) ** 2; });
@@ -74,21 +75,6 @@ const SOUNDS = {
     },
   },
 };
-
-/** Keeps one sample in every `by`, after taking out what the lower rate can't hold. */
-function thin(x, by) {
-  const half = by * 12;
-  const taps = Array.from({ length: half * 2 + 1 }, (_, i) => {
-    const d = i - half;
-    const sinc = d ? Math.sin((Math.PI * d * 0.92) / by) / (Math.PI * d) : 0.92 / by;
-    return sinc * (0.5 + 0.5 * Math.cos((Math.PI * d) / (half + 1)));
-  });
-  return Float32Array.from({ length: Math.floor(x.length / by) }, (_, i) => {
-    let sum = 0;
-    for (let k = -half; k <= half; k++) sum += (x[i * by + k] ?? 0) * taps[k + half];
-    return sum;
-  });
-}
 
 function wav(x, rate) {
   const b = Buffer.alloc(44 + x.length);
