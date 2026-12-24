@@ -1,0 +1,447 @@
+/// Who is still about at this hour: people with lanterns, stallholders round the clock tower, boats on the river, cats on
+/// the ridges, and what they left out: carts, barrels and washing. Nobody down there expects a bat.
+namespace noctule
+
+const WALKERS: u64 = 64
+const BOATS: u64 = 9
+const CATS: u64 = 26
+const LINES: u64 = 30
+const CARTS: u64 = 22
+/// How close a bat has to pass to somebody's head, in metres.
+const TOO_CLOSE: f32 = 5.0
+
+/// Someone going up and down a street, which is part of a ring about `mid`, or with `r` 0 a part of the quay `off` metres
+/// from the river's middle.
+@derive(Copy)
+priv struct Walker {
+    mid: math.Vec2
+    r: f32
+    off: f32
+    from: f32
+    long: f32
+    pace: f32
+    at: f32
+    way: f32 = 1.0
+    yaw: f32 = 0.0
+    step: f32 = 0.0
+    tall: f32
+    /// Seconds they still cower, and since their hat flew off.
+    scare: f32 = 0.0
+    lost: f32 = 99.0
+    here: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct Folk {
+    walkers: Vec<Walker>
+    /// Men, and women in long skirts.
+    bodies: [bxr.Batch; 2]
+    legs: bxr.Batch
+    hats: bxr.Batch
+    lights: bxr.Batch
+    boats: bxr.Batch
+    boat_lights: bxr.Batch
+    washing: bxr.Batch
+    lines: Vec<math.Vec4>
+    line_turn: Vec<f32>
+    turn: u64
+    /// Hats that flew because of the player.
+    pub hats_off: u32
+}
+
+/// Where along a street somebody is, without its height.
+priv fn Walker.place(a: Walker, s: f32) -> math.Vec2 {
+    if a.r > 0.0 {
+        let (sn, cs) = std.f32.sin_cos((a.from + s) / a.r)
+        return math.Vec2.new(a.mid.x + sn * a.r, a.mid.y + cs * a.r)
+    }
+    math.Vec2.new(river(a.from + s) + a.off, a.from + s)
+}
+
+/// Whether someone could stand there.
+priv fn Plan.free(p: Plan, at: math.Vec2, room: f32) -> bool {
+    let y = p.land.ground(at.x, at.y)
+    y > 1.0 && p.solids.clear(p.land, v3(at.x, y + 1.4, at.y)).far > room
+}
+
+/// Finds a stretch of free street, or `None`.
+priv fn Plan.stroll(p: Plan, mut r: bxr.anim.Rng) -> Option<Walker> {
+    let kind = r.below(10)
+    let a = Walker { mid: math.Vec2.new(MARKET.x, MARKET.z), r: 0.0, off: 0.0, from: 0.0, long: 0.0, pace: r.range(0.75, 1.35), at: 0.0, tall: r.range(0.90, 1.08) }
+    if kind < 5 {
+        a.r = 28.0 + 15.5 * r.below(6).to_f32() + r.range(5.6, 9.0)
+        if r.unit() < 0.35 { a.r = r.range(8.0, 22.0) }
+    } else if kind < 8 {
+        a.mid = math.Vec2.new(HILL.x, HILL.z)
+        a.r = 48.0 + 15.5 * r.below(6).to_f32() + r.range(5.6, 9.0)
+    } else {
+        a.off = (if r.unit() < 0.5 { -1.0f32 } else { 1.0 }) * (RIVER_HALF + r.range(1.2, 4.2))
+    }
+    a.from = if a.r > 0.0 { r.unit() * std.f32.TAU * a.r } else { r.range(-190.0, 190.0) }
+    if !p.free(a.place(0.0), 0.5) { return .None }
+    // Only where it is paved.
+    let first = a.place(0.0)
+    if paved(first.x, first.y) < 0.5 { return .None }
+    let back: f32 = 0.0
+    while back < 24.0 && p.free(a.place(-back - 0.8), 0.5) { back += 0.8 }
+    let on: f32 = 0.0
+    while on < 24.0 && p.free(a.place(on + 0.8), 0.5) { on += 0.8 }
+    a.from -= back
+    a.long = back + on
+    if a.long < 9.0 { return .None }
+    a.at = r.unit() * a.long
+    .Some(a)
+}
+
+priv fn person_mesh(skirt: bool) -> bxr.geo.Mesh {
+    let b = Mason.new(2)
+    if skirt {
+        b.drum(v3(0.0, 0.04, 0.0), 0.40, 0.17, 0.98, 8, PLAIN, 2.0)
+        b.drum(v3(0.0, 0.95, 0.0), 0.28, 0.13, 0.46, 7, PLAIN, 0.0)
+    } else {
+        b.drum(v3(0.0, 0.62, 0.0), 0.27, 0.19, 0.42, 7, PLAIN, 1.0)
+        b.drum(v3(0.0, 1.03, 0.0), 0.19, 0.23, 0.30, 7, PLAIN, 1.0)
+        b.drum(v3(0.0, 1.33, 0.0), 0.23, 0.08, 0.12, 7, PLAIN, 1.0)
+    }
+    for e in [-1.0f32, 1.0] { b.box(v3(e * 0.26 - 0.055, 0.74, -0.07), v3(e * 0.26 + 0.055, 1.36, 0.06), PLAIN, 0.0) }
+    b.drum(v3(0.0, 1.42, 0.0), 0.07, 0.115, 0.12, 7, PLAIN, 6.0)
+    b.drum(v3(0.0, 1.54, 0.0), 0.115, 0.07, 0.16, 7, PLAIN, 6.0)
+    b.lid(v3(0.0, 1.70, 0.0), 0.07, 7, 0.0)
+    b.m
+}
+
+priv fn leg_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(2)
+    b.box(v3(-0.07, -0.72, -0.07), v3(0.07, 0.0, 0.07), PLAIN, 0.0)
+    b.box(v3(-0.07, -0.74, -0.19), v3(0.07, -0.64, 0.07), PLAIN, 0.0)
+    b.m
+}
+
+/// About its own brim.
+priv fn hat_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(2)
+    b.drum(v3(0.0, 0.0, 0.0), 0.21, 0.13, 0.03, 8, PLAIN, 0.0)
+    b.drum(v3(0.0, -0.01, 0.0), 0.0, 0.21, 0.01, 8, PLAIN, 0.0)
+    b.drum(v3(0.0, 0.03, 0.0), 0.12, 0.13, 0.20, 8, PLAIN, 0.0)
+    b.drum(v3(0.0, 0.23, 0.0), 0.13, 0.0, 0.01, 8, PLAIN, 1.0)
+    b.m
+}
+
+/// A stall with a striped roof, its table to the front, which is -Z, and what is for sale.
+pub fn stall_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(6)
+    for x in [-1.45f32, 1.45] {
+        b.box(v3(x - 0.05, 0.0, -1.0), v3(x + 0.05, 2.35, -0.9), PLAIN, 1.0)
+        b.box(v3(x - 0.05, 0.0, 0.9), v3(x + 0.05, 2.75, 1.0), PLAIN, 1.0)
+    }
+    for i in 0..8u64 {
+        let x = -1.6 + 0.4 * i.to_f32()
+        let shade: f32 = if i % 2 == 0 { 3.0 } else { 7.0 }
+        b.side([v3(x + 0.4, 2.25, -1.35), v3(x, 2.25, -1.35), v3(x, 2.95, 1.1), v3(x + 0.4, 2.95, 1.1)], PLAIN, shade)
+        b.side([v3(x, 2.23, -1.35), v3(x + 0.4, 2.23, -1.35), v3(x + 0.4, 2.93, 1.1), v3(x, 2.93, 1.1)], PLAIN, 1.0)
+        // Its hem hangs in points.
+        b.gable(v3(x + 0.4, 2.25, -1.36), v3(x, 2.25, -1.36), v3(x + 0.2, 2.0, -1.38), PLAIN, shade)
+    }
+    b.box(v3(-1.4, 0.0, -0.95), v3(1.4, 0.85, -0.25), PLAIN, 0.0)
+    b.box(v3(-1.5, 0.85, -1.05), v3(1.5, 0.92, -0.15), PLAIN, 3.0)
+    for i in 0..9u64 {
+        let (x, z) = (-1.25 + 0.31 * i.to_f32(), -0.78 + 0.28 * (i % 2).to_f32())
+        let shade = [6.0f32, 3.0, 5.0, 7.0, 2.0][i % 5]
+        if i % 3 == 0 { b.box(v3(x - 0.13, 0.92, z - 0.12), v3(x + 0.13, 1.10, z + 0.12), PLAIN, shade) } else { b.drum(v3(x, 0.92, z), 0.12, 0.07, 0.17, 6, PLAIN, shade) }
+    }
+    b.m
+}
+
+/// A cart on two wheels with sacks in it, and barrels beside it.
+priv fn cart_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(6)
+    b.box(v3(-0.75, 0.62, -1.2), v3(0.75, 0.74, 1.1), PLAIN, 2.0)
+    for x in [-0.75f32, 0.70] { b.box(v3(x, 0.74, -1.2), v3(x + 0.06, 1.12, 1.1), PLAIN, 2.0) }
+    for x in [-0.55f32, 0.5] { b.side([v3(x + 0.07, 0.62, 1.1), v3(x + 0.07, 0.25, 2.7), v3(x, 0.25, 2.7), v3(x, 0.62, 1.1)], PLAIN, 3.0) }
+    for i in 0..3u64 { b.drum(v3(-0.3 + 0.32 * i.to_f32(), 0.74, -0.7 + 0.6 * (i % 2).to_f32() + 0.2 * i.to_f32()), 0.33, 0.16, 0.62, 7, PLAIN, 5.0 + i.to_f32()) }
+    for e in [-1.0f32, 1.0] {
+        // Wheels: a rim and four bars across it.
+        for k in 0..10u64 {
+            let (s0, c0) = std.f32.sin_cos(k.to_f32() / 10.0 * std.f32.TAU)
+            let (s1, c1) = std.f32.sin_cos((k + 1).to_f32() / 10.0 * std.f32.TAU)
+            let x = e * 0.88
+            for t in [1.0f32, -1.0] { b.side([v3(x, 0.55 + c0 * 0.55, s0 * 0.55 * t), v3(x, 0.55 + c1 * 0.55, s1 * 0.55 * t), v3(x, 0.55 + c1 * 0.45, s1 * 0.45 * t), v3(x, 0.55 + c0 * 0.45, s0 * 0.45 * t)], PLAIN, 1.0) }
+        }
+        for q in [v3(0.0, 0.5, 0.035), v3(0.0, 0.035, 0.5)] { b.box(v3(e * 0.88 - 0.03, 0.55 - q.y, -q.z), v3(e * 0.88 + 0.03, 0.55 + q.y, q.z), PLAIN, 1.0) }
+    }
+    for i in 0..3u64 {
+        let (x, z, y) = ([1.75f32, 1.85, 1.8][i], [-0.6f32, 0.15, -0.2][i], if i == 2 { 0.86f32 } else { 0.0 })
+        b.drum(v3(x, y, z), 0.27, 0.35, 0.43, 8, PLAIN, 2.0)
+        b.drum(v3(x, y + 0.43, z), 0.35, 0.27, 0.43, 8, PLAIN, 2.0)
+        b.lid(v3(x, y + 0.85, z), 0.27, 8, 3.0)
+    }
+    b.m
+}
+
+/// A boat, its lantern on a pole at the bow, which is -Z, and whoever rows it.
+priv fn boat_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(6)
+    let ribs = [math.Vec3.new(0.06, 0.95, -3.1), math.Vec3.new(0.72, 0.62, -1.9), math.Vec3.new(0.95, 0.52, 0.0), math.Vec3.new(0.80, 0.58, 1.8), math.Vec3.new(0.35, 0.80, 2.8)]
+    for i in 0..4u64 {
+        let (a, c) = (ribs[i], ribs[i + 1])
+        for e in [1.0f32, -1.0] {
+            let out = [v3(e * a.x * 0.7, -0.25, a.z), v3(e * c.x * 0.7, -0.25, c.z), v3(e * c.x, c.y, c.z), v3(e * a.x, a.y, a.z)]
+            let inside = [out[1], out[0], out[3], out[2]]
+            b.side(if e < 0.0 { out } else { inside }, PLAIN, 3.0)
+            b.side(if e < 0.0 { inside } else { out }, PLAIN, 1.0)
+        }
+        b.side([v3(-a.x * 0.8, 0.12, a.z), v3(-c.x * 0.8, 0.12, c.z), v3(c.x * 0.8, 0.12, c.z), v3(a.x * 0.8, 0.12, a.z)], PLAIN, 1.0)
+    }
+    for z in [-1.0f32, 0.9] { b.box(v3(-0.85, 0.38, z - 0.14), v3(0.85, 0.46, z + 0.14), PLAIN, 3.0) }
+    b.box(v3(-0.03, 0.5, -2.75), v3(0.03, 2.0, -2.69), PLAIN, 1.0)
+    // Seated, with an oar out to either side.
+    b.drum(v3(0.0, 0.46, 0.9), 0.30, 0.22, 0.62, 7, PLAIN, 1.0)
+    b.drum(v3(0.0, 1.08, 0.9), 0.22, 0.08, 0.14, 7, PLAIN, 1.0)
+    b.drum(v3(0.0, 1.20, 0.9), 0.08, 0.12, 0.13, 7, PLAIN, 6.0)
+    b.drum(v3(0.0, 1.33, 0.9), 0.24, 0.05, 0.17, 7, PLAIN, 0.0)
+    for e in [1.0f32, -1.0] {
+        let bar = [v3(e * 0.3, 0.85, 0.5), v3(e * 2.4, 0.02, 0.1), v3(e * 2.4, 0.09, 0.1), v3(e * 0.3, 0.92, 0.5)]
+        b.side(bar, PLAIN, 3.0)
+        b.side([bar[1], bar[0], bar[3], bar[2]], PLAIN, 3.0)
+    }
+    b.m
+}
+
+/// Shirts and sheets on a line one metre long, along X, that is made as long as the street is wide.
+priv fn washing_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(6)
+    for e in [1.0f32, -1.0] {
+        b.side([v3(-0.5 * e, -0.02, 0.0), v3(0.5 * e, -0.02, 0.0), v3(0.5 * e, 0.0, 0.0), v3(-0.5 * e, 0.0, 0.0)], PLAIN, 0.0)
+        for i in 0..5u64 {
+            let x = -0.36 + 0.18 * i.to_f32()
+            let (wide, long) = ([0.06f32, 0.075, 0.045, 0.07, 0.055][i], [0.9f32, 1.35, 0.7, 1.1, 0.85][i])
+            let (a, c) = (x - wide * e, x + wide * e)
+            let shade = [7.0f32, 6.0, 3.0, 7.0, 5.0][i]
+            b.side([v3(a * 1.01, -long, 0.03), v3(c * 0.99, -long, 0.03), v3(c, 0.0, 0.0), v3(a, 0.0, 0.0)], PLAIN, shade)
+            // Sleeves.
+            if i % 2 == 0 { b.side([v3(a - 0.03 * e, -0.42, 0.01), v3(c + 0.03 * e, -0.42, 0.01), v3(c, -0.03, 0.0), v3(a, -0.03, 0.0)], PLAIN, shade) }
+        }
+    }
+    b.m
+}
+
+/// A cat that sits and looks along -Z, with the lamps in its eyes.
+priv fn cat_mesh() -> bxr.geo.Mesh {
+    let b = Mason.new(6)
+    b.drum(v3(0.0, 0.0, 0.05), 0.15, 0.13, 0.16, 7, PLAIN, 0.0)
+    b.drum(v3(0.0, 0.16, 0.03), 0.13, 0.06, 0.20, 7, PLAIN, 0.0)
+    b.drum(v3(0.0, 0.33, -0.03), 0.07, 0.085, 0.07, 7, PLAIN, 1.0)
+    b.drum(v3(0.0, 0.40, -0.03), 0.085, 0.04, 0.06, 7, PLAIN, 1.0)
+    for e in [-1.0f32, 1.0] {
+        b.drum(v3(e * 0.05, 0.43, -0.03), 0.032, 0.0, 0.075, 4, PLAIN, 0.0)
+        b.side([v3(e * 0.035 + 0.02, 0.385, -0.118), v3(e * 0.035 - 0.02, 0.385, -0.118), v3(e * 0.035 - 0.02, 0.42, -0.112), v3(e * 0.035 + 0.02, 0.42, -0.112)], WINDOW, 7.0)
+    }
+    for k in 0..4u64 {
+        let y = 0.02 - 0.12 * k.to_f32()
+        b.box(v3(0.10, y - 0.12, 0.14 + 0.02 * k.to_f32()), v3(0.14, y, 0.18 + 0.02 * k.to_f32()), PLAIN, 0.0)
+    }
+    b.m
+}
+
+pub fn Folk.new(mut w: bxr.World, p: Plan, plan: u32, flame: bxr.MaterialId, ball: bxr.MeshId) -> Folk {
+    let look = town_look(plan, v3(0.17, 0.12, 0.10), v3(0.42, 0.33, 0.25))
+    let cloth = w.material(look)
+    let r = bxr.anim.Rng.new(77)
+    let walkers: Vec<Walker> = []
+    // One behind each stall, looking over its table.
+    for s in p.stalls {
+        let at = s.at.add(math.Quat.from_rotation_y(s.yaw).mul_vec3(v3(0.0, 0.0, 0.45)))
+        walkers.push(Walker { mid: math.Vec2.new(at.x, at.z), r: 0.001, off: 0.0, from: 0.0, long: 0.0, pace: 0.0, at: 0.0, yaw: s.yaw, tall: r.range(0.92, 1.04) })
+    }
+    for _ in 0..900u64 {
+        if walkers.len() >= WALKERS { break }
+        if p.stroll(mut r) is .Some(a) { walkers.push(a) }
+    }
+    while walkers.len() < WALKERS { walkers.push(walkers[0]) }
+    let bodies = [w.spawn_batch(w.mesh(person_mesh(false)), cloth, WALKERS / 2), w.spawn_batch(w.mesh(person_mesh(true)), cloth, WALKERS / 2)]
+    let legs = w.spawn_batch(w.mesh(leg_mesh()), cloth, WALKERS)
+    let hats = w.spawn_batch(w.mesh(hat_mesh()), cloth, WALKERS)
+    let lights = w.spawn_batch(ball, flame, WALKERS)
+    for h in 0..2u64 {
+        let tint = w.colors(bodies[h])
+        for i in 0..WALKERS / 2 {
+            let (a, b) = (std.f32.fract(i.to_f32() * 0.618 + 0.3 * h.to_f32()), std.f32.fract(i.to_f32() * 0.37))
+            tint[i] = bxr.rgba(0.45 + 0.55 * a, 0.42 + 0.45 * b, 0.45 + 0.55 * (1.0 - a), 1.0)
+        }
+    }
+    let dark = w.colors(hats)
+    for i in 0..WALKERS { dark[i] = bxr.rgba(0.35, 0.32, 0.36 + 0.3 * std.f32.fract(i.to_f32() * 0.29), 1.0) }
+    let boats = w.spawn_batch(w.mesh(boat_mesh()), cloth, BOATS)
+    let boat_lights = w.spawn_batch(ball, flame, BOATS)
+    let big = w.scales(boat_lights)
+    for i in 0..BOATS { big[i] = math.Vec3.splat(0.34) }
+
+    // What stands still. Carts are beside walls, across from nobody's door.
+    let stalls = w.spawn_batch(w.mesh(stall_mesh()), cloth, p.stalls.len())
+    w.edit_batch(stalls, { mut at, mut rot, mut _size => for i in 0..p.stalls.len() { at[i] = p.stalls[i].at; rot[i] = math.Quat.from_rotation_y(p.stalls[i].yaw) } })
+    let awning = w.colors(stalls)
+    for i in 0..p.stalls.len() { awning[i] = [bxr.rgba(1.0, 0.45, 0.40, 1.0), bxr.rgba(0.55, 0.75, 1.0, 1.0), bxr.rgba(0.65, 0.9, 0.55, 1.0), bxr.rgba(1.0, 0.8, 0.45, 1.0)][i % 4] }
+    let carts: Vec<math.Vec4> = []
+    for _ in 0..600u64 {
+        if carts.len() >= CARTS { break }
+        if p.stroll(mut r) is .Some(a) {
+            let q = a.place(a.at)
+            let c = p.solids.clear(p.land, v3(q.x, p.land.ground(q.x, q.y) + 1.2, q.y))
+            if c.far < 1.3 || c.far > 2.4 || c.way.y.abs() > 0.4 { continue }
+            carts.push(math.Vec4.new(q.x, p.land.ground(q.x, q.y), q.y, std.f32.atan2(c.way.x, c.way.z) + std.f32.HALF_PI))
+        }
+    }
+    let parked = w.spawn_batch(w.mesh(cart_mesh()), cloth, carts.len())
+    w.edit_batch(parked, { mut at, mut rot, mut _size => for i in 0..carts.len() { at[i] = v3(carts[i].x, carts[i].y, carts[i].z); rot[i] = math.Quat.from_rotation_y(carts[i].w) } })
+    // Cats, each on the end of a ridge.
+    let cats = w.spawn_batch(w.mesh(cat_mesh()), cloth, CATS)
+    let houses: [House] = p.houses
+    let every = houses.len() / CATS
+    w.edit_batch(cats, { mut at, mut rot, mut size =>
+        for i in 0..CATS {
+            let h = houses[i * every + i % 5]
+            let s = style(h.style)
+            let e: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+            at[i] = h.at.add(math.Quat.from_rotation_y(h.turn).mul_vec3(v3(e * (s.half.x - 0.1), s.top - 0.03, 0.0)))
+            rot[i] = math.Quat.from_rotation_y(h.turn - e * std.f32.HALF_PI + 0.5 * std.f32.sin(i.to_f32() * 2.0))
+            size[i] = math.Vec3.splat(1.45)
+        }
+    })
+    let fur = w.colors(cats)
+    for i in 0..CATS { let k = 0.25 + 0.75 * std.f32.fract(i.to_f32() * 0.44); fur[i] = bxr.rgba(k, k * 0.85, k * 0.75, 1.0) }
+
+    // Washing hangs from wall to wall, above whoever walks there and below the eaves.
+    let lines: Vec<math.Vec4> = []
+    let line_turn: Vec<f32> = []
+    for _ in 0..900u64 {
+        if lines.len() >= LINES { break }
+        if p.stroll(mut r) is .Some(a) {
+            let q = a.place(a.at)
+            let y = p.land.ground(q.x, q.y) + r.range(5.2, 6.4)
+            let out = math.Vec2.new(q.x - a.mid.x, q.y - a.mid.y).try_normalize() ?? math.Vec2.X
+            if a.r < 0.5 { continue }
+            let ends: [f32; 2] = [0.0, 0.0]
+            for e in 0..2u64 {
+                let way: f32 = if e == 0 { -1.0 } else { 1.0 }
+                while ends[e] < 6.0 && p.solids.clear(p.land, v3(q.x + out.x * way * ends[e], y, q.y + out.y * way * ends[e])).far > 0.0 { ends[e] += 0.1 }
+            }
+            let wide = ends[0] + ends[1]
+            if wide < 3.0 || wide > 8.5 || ends[0] >= 6.0 || ends[1] >= 6.0 { continue }
+            let mid = (ends[1] - ends[0]) * 0.5
+            lines.push(math.Vec4.new(q.x + out.x * mid, y, q.y + out.y * mid, wide))
+            line_turn.push(std.f32.atan2(-out.y, out.x))
+        }
+    }
+    let washing = w.spawn_batch(w.mesh(washing_mesh()), cloth, lines.len())
+    w.edit_batch(washing, { mut at, mut rot, mut size => for i in 0..lines.len() { at[i] = v3(lines[i].x, lines[i].y, lines[i].z); rot[i] = math.Quat.from_rotation_y(line_turn[i]); size[i] = v3(lines[i].w, 1.0, 1.0) } })
+    Folk { walkers, bodies, legs, hats, lights, boats, boat_lights, washing, lines, line_turn, turn: 0, hats_off: 0 }
+}
+
+/// Everybody goes on with their night. `bat` is where the player is, and `speed` how fast they fly. Returns where somebody
+/// was given a fright, if anybody was.
+pub fn Folk.step(mut k: Folk, mut w: bxr.World, l: Land, bat: math.Vec3, speed: f32, time: f32, dt: f32) -> Option<math.Vec3> {
+    let shout: Option<math.Vec3> = .None
+    k.turn += 1
+    for i in 0..WALKERS {
+        let far = k.walkers[i].here.sub(bat)
+        let near = far.x * far.x + far.z * far.z
+        // From far off nobody sees them take a step.
+        if near > 8000.0 && (k.turn + i) % 4 != 0 { continue }
+        let dt = if near > 8000.0 { dt * 4.0 } else { dt }
+        k.walkers[i].go(l, dt)
+        if speed > 5.0 && k.walkers[i].scare <= 0.0 && k.walkers[i].here.add(v3(0.0, 1.6, 0.0)).sub(bat).length() < TOO_CLOSE {
+            k.walkers[i].scare = 2.6
+            if k.walkers[i].lost > 6.0 { k.walkers[i].lost = 0.0; k.hats_off += 1 }
+            shout = .Some(k.walkers[i].here.add(v3(0.0, 1.6, 0.0)))
+        }
+    }
+    let list: [Walker] = k.walkers
+    for h in 0..2u64 {
+        w.edit_batch(k.bodies[h], { mut at, mut rot, mut size =>
+            for i in 0..WALKERS / 2 {
+                let a = list[i * 2 + h]
+                let low = cower(a.scare)
+                at[i] = a.here.add(v3(0.0, 0.025 * std.f32.sin(a.step * 2.0).abs(), 0.0))
+                rot[i] = math.Quat.from_rotation_y(a.yaw).mul(math.Quat.from_rotation_z(0.05 * std.f32.sin(a.step)))
+                size[i] = v3(1.0 + 0.2 * low, a.tall * (1.0 - 0.38 * low), 1.0 + 0.2 * low)
+            }
+        })
+    }
+    w.edit_batch(k.legs, { mut at, mut rot, mut size =>
+        for i in 0..WALKERS {
+            // Only the men's are seen.
+            let a = list[i / 2 * 2]
+            let e: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+            let (sn, cs) = std.f32.sin_cos(a.yaw)
+            let up = a.tall * (1.0 - 0.38 * cower(a.scare))
+            at[i] = a.here.add(v3(cs * 0.1 * e, 0.74 * up, -sn * 0.1 * e))
+            rot[i] = math.Quat.from_rotation_y(a.yaw).mul(math.Quat.from_rotation_x(if a.long > 0.0 { 0.52 * e * std.f32.sin(a.step) } else { 0.0 }))
+            size[i] = v3(1.0, up, 1.0)
+        }
+    })
+    w.edit_batch(k.hats, { mut at, mut rot, mut _size =>
+        for i in 0..WALKERS {
+            let a = list[i]
+            let head = 1.64 * a.tall * (1.0 - 0.38 * cower(a.scare))
+            let t = a.lost
+            // Up, over and down again, and then it is picked up.
+            let y = if t < 2.4 { larger(5.6 * t - 4.2 * t * t, -head + 0.02) } else if t < 5.0 { -head + 0.02 } else { 0.0 }
+            let off = if t < 5.0 { smaller(t, 1.6) * 0.9 } else { 0.0 }
+            at[i] = a.here.add(v3(off, head + y, off * 0.6))
+            rot[i] = math.Quat.from_rotation_y(a.yaw).mul(math.Quat.from_rotation_x(if t < 1.6 { t * 7.85 } else { 0.0 }))
+        }
+    })
+    w.edit_batch(k.lights, { mut at, mut _rot, mut size =>
+        for i in 0..WALKERS {
+            let a = list[i]
+            let (sn, cs) = std.f32.sin_cos(a.yaw)
+            at[i] = a.here.add(v3(cs * 0.34 - sn * 0.14, 0.72 - 0.1 * cower(a.scare), -sn * 0.34 - cs * 0.14))
+            size[i] = math.Vec3.splat(if a.long > 0.0 && i % 3 != 1 { 0.17 } else { 0.0 })
+        }
+    })
+    let bow: [math.Vec3; 9] = [math.Vec3.ZERO; 9]
+    w.edit_batch(k.boats, { mut at, mut rot, mut _size =>
+        for i in 0..BOATS {
+            let n = i.to_f32()
+            // Every third is moored, and the others row up and down the river, under its bridges.
+            let moored = i % 3 == 2
+            let s = time * (0.010 + 0.0016 * n) + n * 0.37
+            let back = std.f32.fract(s) > 0.5
+            let z = if moored { -130.0 + 45.0 * n } else { 170.0 - 340.0 * (std.f32.fract(s) * 2.0 - 1.0).abs() }
+            let bend = (river(z + 1.0) - river(z - 1.0)) * 0.5
+            let side: f32 = if moored { RIVER_HALF - 1.6 } else if back { 1.9 } else { -1.9 }
+            let q = v3(river(z) + side, 0.05 + 0.05 * std.f32.sin(time * 1.3 + n * 2.0), z)
+            let yaw = std.f32.atan2(-bend, -1.0) + std.f32.PI + if back || moored { 0.0 } else { std.f32.PI }
+            at[i] = q
+            rot[i] = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_z(0.035 * std.f32.sin(time * 1.1 + n)))
+            bow[i] = q.add(turned(v3(0.0, 1.95, -2.72), yaw))
+        }
+    })
+    let lit = w.positions(k.boat_lights)
+    for i in 0..BOATS { lit[i] = bow[i] }
+    let ways: [f32] = k.line_turn
+    let blown = w.rotations(k.washing)
+    for i in 0..ways.len() { blown[i] = math.Quat.from_rotation_y(ways[i]).mul(math.Quat.from_rotation_x(0.16 + 0.13 * std.f32.sin(time * 1.5 + i.to_f32()) + 0.05 * std.f32.sin(time * 3.7 + 2.0 * i.to_f32()))) }
+    shout
+}
+
+/// How low somebody crouches who has `left` seconds of fright in them, 0 to 1.
+priv fn cower(left: f32) -> f32 { smaller(unit((2.6 - left) * 7.0), unit(left * 1.6)) }
+
+priv fn Walker.go(mut a: Walker, l: Land, dt: f32) {
+    a.lost += dt
+    a.scare = larger(a.scare - dt, 0.0)
+    if a.scare <= 0.0 && a.long > 0.0 {
+        a.at += a.way * a.pace * dt
+        a.step += a.pace * dt * 4.4
+        if a.at > a.long { a.at = a.long; a.way = -1.0 }
+        if a.at < 0.0 { a.at = 0.0; a.way = 1.0 }
+    }
+    let q = a.place(a.at)
+    if a.long > 0.0 {
+        let on = a.place(a.at + 0.3 * a.way)
+        // They turn round, not in one frame.
+        let goal = std.f32.atan2(q.x - on.x, q.y - on.y)
+        a.yaw += wrap(goal - a.yaw) * unit(dt * 5.0)
+    }
+    a.here = v3(q.x, l.ground(q.x, q.y), q.y)
+}
