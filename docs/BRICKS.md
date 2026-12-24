@@ -51,7 +51,7 @@ Letting go over a tray, or dropping something on the floor, puts it back. Two ha
 - **`news.busy[i]`** says that a hand has something to do here. Don't let it walk or press buttons too. `table.mute[i] = true` is the other way round: this hand is busy elsewhere.
 - **`undo()`, `redo()`, `clear()`, `sweep()`, `mirror`, `whole`, `colour`** are what a panel would offer. `sweep` takes away what lies about loose.
 - **`load(text)`** builds from text, and bricks fly to their places. **`put(brick)`** adds one. The text is `board kind,colour,turn,x,y,z …`, with x and z in studs from the back left corner, and y in plates. The kinds and colours are in [kinds.blood](../engine/bricks/kinds.blood) and [mesh.blood](../engine/bricks/mesh.blood).
-- **`wanted`** is a list of bricks to put on next. They glow, and draw the right brick to them. With `fussy` only those are in the trays. With `calm` nothing falls meanwhile. That is all a plan with steps needs.
+- **`wanted`** is a list of bricks to put on next. They glow, and draw the right brick to them, also when it is only pointed near them. The trays raise their kinds. With `fussy` only those are in the trays. With `calm` nothing falls meanwhile. That is all a plan with steps needs.
 - **`shoot(w, from, way)` and `blast(w, at, radius)`** break what they hit, in the world's own space, so any gun works on bricks:
 
   ```blood
