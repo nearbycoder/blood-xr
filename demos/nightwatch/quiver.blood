@@ -1,0 +1,206 @@
+/// The arrows that are worth keeping: at the waist on the side of the string hand, where a glance finds
+/// them, or in the lower corner of a page.
+namespace nightwatch
+
+@derive(Copy, Eq)
+pub enum Point {
+    Plain
+    /// Bursts where it lands, and lights lanterns.
+    Ember
+    /// Fast and flat, and nothing stops it but a wall.
+    Silver
+}
+
+/// The most of one kind that can be carried.
+pub const FULL: u32 = 3
+const POINTS: [Point; 3] = [Point.Plain, .Ember, .Silver]
+
+pub fn Point.index(p: Point) -> u64 { match p { .Plain => 0, .Ember => 1, .Silver => 2 } }
+
+pub struct Quiver {
+    /// Ember and silver.
+    pub stock: [u32; 2] = [0; 2]
+    /// What is on the string, or will be next.
+    pub on: Point = Point.Plain
+    /// Kinds that have been explained this night.
+    pub told: [bool; 2] = [false; 2]
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    scale: f32 = 1.0
+    heading: f32 = 0.0
+    placed: bool = false
+    /// Grows for a moment when something is put in or taken.
+    swell: f32 = 0.0
+    held: [bool; 2] = [false; 2]
+    keys: u32 = 0
+    buttons: [u32; 2] = [0; 2]
+    priv tube: bxr.Entity
+    priv shafts: Vec<bxr.Entity> = []
+    priv coals: Vec<bxr.Entity> = []
+    priv mark: bxr.Entity
+}
+
+pub fn Quiver.new(mut w: bxr.World, looks: Looks, shaft: bxr.MeshId, coal: bxr.MeshId) -> Quiver {
+    let o = math.Vec3.ZERO
+    let q = Quiver { tube: w.spawn(w.mesh(quiver_tube()), looks.hide, o), mark: w.spawn(w.mesh(soft_ring(0.16)), looks.soft, o) }
+    w.set_name(q.tube, "the quiver")
+    for i in 0..(FULL * 2).to_u64() {
+        q.shafts.push(w.spawn(shaft, if i < FULL.to_u64() { looks.bone } else { looks.silver }, o))
+        q.coals.push(w.spawn(coal, looks.soft, o))
+    }
+    q
+}
+
+/// An open case along Y, as long as the arrows in it need.
+priv fn quiver_tube() -> bxr.geo.Mesh {
+    let line: [math.Vec2; 9] = [
+        math.Vec2.new(0.0, -0.50), math.Vec2.new(0.040, -0.49), math.Vec2.new(0.046, -0.44), math.Vec2.new(0.052, -0.05), math.Vec2.new(0.062, -0.045)
+        math.Vec2.new(0.062, 0.0), math.Vec2.new(0.052, 0.0), math.Vec2.new(0.046, -0.08), math.Vec2.new(0.0, -0.09)
+    ]
+    let m = bxr.geo.lathe(line, 12, 0.6)
+    let belt = bxr.geo.torus(0.0505, 0.007, 12, 5)
+    m.append(belt, at(math.Vec3.new(0.0, -0.16, 0.0)))
+    m.append(belt, sized(math.Vec3.new(0.96, 1.0, 0.96), math.Quat.IDENTITY, math.Vec3.new(0.0, -0.38, 0.0)))
+    m
+}
+
+pub fn Quiver.has(q: Quiver, p: Point) -> bool { p == .Plain || q.stock[p.index() - 1] > 0 }
+
+/// Puts one in. It goes straight on the string the first time in a night, and when there is no room left:
+/// nothing that was won is thrown away, and nobody has to know about the quiver to use it.
+pub fn Quiver.add(mut q: Quiver, p: Point) -> bool {
+    if p == .Plain { return false }
+    let i = p.index() - 1
+    let first = !q.told[i]
+    q.told[i] = true
+    let full = q.stock[i] >= FULL
+    if !full { q.stock[i] += 1 }
+    q.swell = 1.0
+    if first || full { q.on = p }
+    first
+}
+
+/// The arrow on the string is gone. What comes next is a plain one.
+pub fn Quiver.spend(mut q: Quiver) -> Point {
+    let p = if q.has(q.on) { q.on } else { Point.Plain }
+    if p != .Plain { q.stock[p.index() - 1] -= 1 }
+    q.on = .Plain
+    p
+}
+
+/// The next kind there is one of.
+pub fn Quiver.turn(mut q: Quiver) -> bool {
+    let was = q.on
+    for k in 1..=2u64 {
+        let p = POINTS[(was.index() + k) % 3]
+        if q.has(p) { q.on = p; break }
+    }
+    if q.on == was { return false }
+    q.swell = 1.0
+    true
+}
+
+/// Reads the hands and keys. True if another arrow goes on the string. `free` is whether the string hand has
+/// nothing else to do.
+pub fn Quiver.step(mut q: Quiver, f: bxr.input.Frame, a: [bxr.interact.Actor; 2], puller: u64, free: bool, near_corner: bool, dt: f32) -> bool {
+    q.swell = std.f32.max(q.swell - dt * 3.0, 0.0)
+    let keys = f.desktop.keys & (q.keys ^ 0xffff_ffff)
+    q.keys = f.desktop.keys
+    let want = (keys & bxr.abi.KEY_E) != 0
+    if f.mode == bxr.abi.MODE_FLAT { return (want || near_corner) && q.turn() }
+    for i in 0..2u64 {
+        let down = if f.hands[i].kind == bxr.abi.HAND_CONTROLLER { f.hands[i].buttons } else { 0 }
+        // A on the right. X on the left is the pause of every world here, unless that hand draws.
+        if (down & (q.buttons[i] ^ 0xffff_ffff) & bxr.abi.BTN_PRIMARY) != 0 && i == puller { want = true }
+        q.buttons[i] = down
+    }
+    let hand = a[puller]
+    let closed = hand.active && (hand.select.held || hand.grab.held)
+    if closed && !q.held[puller] && free && hand.pinch.distance(q.mouth()) < 0.15 { want = true }
+    q.held[puller] = closed
+    q.held[1 - puller] = false
+    want && q.turn()
+}
+
+/// Where the arrows stand out of it.
+pub fn Quiver.mouth(q: Quiver) -> math.Vec3 { q.pos.add(q.rot.mul_vec3(math.Vec3.new(0.0, 0.08 * q.scale, 0.0))) }
+
+/// Hangs it at the waist, a step behind wherever the player turns, or in the corner of a page.
+pub fn Quiver.hang(mut q: Quiver, f: bxr.input.Frame, puller: u64, dt: f32) {
+    let side: f32 = if puller == 1 { 1.0 } else { -1.0 }
+    if f.mode == bxr.abi.MODE_FLAT {
+        let p = f.views[0].proj
+        let (half, tall) = (1.0 / std.f32.max(p.x_axis.x, 0.1), 1.0 / std.f32.max(p.y_axis.y, 0.1))
+        q.scale = 0.5
+        let d: f32 = 1.0
+        q.pos = f.head.point(math.Vec3.new((std.f32.min(0.13, half * 0.3) - half) * side * d, (0.20 - tall) * d, -d))
+        q.rot = f.head.rot.mul(math.Quat.from_rotation_z(-0.28 * side))
+        q.placed = false
+        return
+    }
+    q.scale = 1.0
+    let turn = bxr.input.heading(f.head)
+    if !q.placed { q.heading = turn; q.placed = true }
+    let off = std.f32.rem_euclid(turn - q.heading + std.f32.PI, std.f32.TAU) - std.f32.PI
+    // It stays put while somebody only looks about.
+    if off.abs() > 0.5 { q.heading += (off - std.f32.copysign(0.5, off)) * (1.0 - std.f32.exp(-dt * 5.0)) }
+    let body = math.Quat.from_rotation_y(q.heading)
+    let to = f.head.pos.add(body.mul_vec3(math.Vec3.new(0.30 * side, -0.56, -0.30)))
+    q.pos = if q.pos.distance(to) > 0.8 { to } else { bxr.anim.damp_vec3(q.pos, to, 14.0, dt) }
+    q.rot = body.mul(math.Quat.from_rotation_z(-0.22 * side)).mul(math.Quat.from_rotation_x(-0.30))
+}
+
+pub fn Quiver.draw(mut q: Quiver, mut w: bxr.World, eye: math.Vec3, shown: bool, drawing: bool, time: f32) {
+    let some = q.stock[0] + q.stock[1] > 0
+    let on = shown && some
+    w.set_shown(q.tube, on)
+    // Which kind is on the string: its ring is bright.
+    w.set_shown(q.mark, on && !drawing && q.on != .Plain)
+    let grown = 1.0 + 0.14 * bxr.anim.ease(.OutCubic, q.swell)
+    let k = q.scale * grown
+    w.set_pos(q.tube, q.pos)
+    w.set_rot(q.tube, q.rot)
+    w.set_scale(q.tube, math.Vec3.splat(k))
+    for i in 0..q.shafts.len() {
+        let kind = i / FULL.to_u64()
+        let nth = i % FULL.to_u64()
+        // The one on the string isn't here as well.
+        let out: u32 = if q.on != .Plain && q.on.index() - 1 == kind { 1 } else { 0 }
+        let here = on && nth.to_u32() + out < q.stock[kind]
+        w.set_shown(q.shafts[i], here)
+        w.set_shown(q.coals[i], here)
+        if !here { continue }
+        // Points up, so that a glance tells them apart.
+        let (sn, cs) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / 6.0 + 0.4)
+        let lean = math.Quat.from_rotation_z(-sn * 0.10).mul(math.Quat.from_rotation_x(cs * 0.10))
+        let top = math.Vec3.new(sn * 0.044, 0.17 + 0.012 * nth.to_f32(), cs * 0.044).scale(k)
+        let p = q.pos.add(q.rot.mul_vec3(top))
+        w.set_pos(q.shafts[i], p)
+        w.set_rot(q.shafts[i], q.rot.mul(lean).mul(math.Quat.from_rotation_x(std.f32.HALF_PI)))
+        w.set_scale(q.shafts[i], math.Vec3.splat(k * 0.8))
+        w.set_param(q.shafts[i], 0.3)
+        w.set_pos(q.coals[i], p)
+        w.set_rot(q.coals[i], bxr.ui.facing(p, eye))
+        // Three of them add up, and they are close.
+        glint(mut w, q.coals[i], if kind == 0 { .Ember } else { .Silver }, k * 0.62, time + i.to_f32(), 0.30)
+    }
+    if on && q.on != .Plain {
+        let at = q.mouth()
+        w.set_pos(q.mark, at)
+        w.set_rot(q.mark, bxr.ui.facing(at, eye))
+        w.set_scale(q.mark, math.Vec3.splat(0.105 * k))
+        w.set_color(q.mark, tint(q.on.shine().scale(0.5)))
+    }
+}
+
+/// The colour of its light.
+pub fn Point.shine(p: Point) -> math.Vec3 {
+    match p { .Plain => math.Vec3.new(0.16, 0.105, 0.085), .Ember => math.Vec3.new(0.62, 0.25, 0.06), .Silver => math.Vec3.new(0.20, 0.30, 0.52) }
+}
+
+/// Dresses the light on a point that is held near.
+pub fn glint(mut w: bxr.World, e: bxr.Entity, p: Point, size: f32, time: f32, much_light: f32 = 1.0) {
+    let much = if p == .Ember { 0.12 + 0.012 * std.f32.sin(time * 17.0) } else { 0.085 + 0.008 * std.f32.sin(time * 3.0) }
+    w.set_scale(e, math.Vec3.splat(much * size))
+    w.set_color(e, tint(p.shine().scale(much_light)))
+}

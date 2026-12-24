@@ -1,0 +1,286 @@
+/// Two that ask for another way to shoot. A thief carries a flame off, and has to be led. One of stone comes
+/// slowly, and only an arrow with all of the bow behind it does anything to it.
+namespace nightwatch
+
+pub const THIEVES: u64 = 3
+pub const STONES: u64 = 2
+
+// ── Thieves ────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum ThiefDoing {
+    Away
+    Coming
+    /// With the flame, back over the roofs.
+    Fleeing
+    /// Only the flame is left, on its way home.
+    Homing
+}
+
+@derive(Copy)
+pub struct Thief {
+    pub doing: ThiefDoing = ThiefDoing.Away
+    pub time: f32 = 0.0
+    pub door: u64 = 0
+    /// The lantern it is after, or whose flame it has.
+    pub goal: u64 = 0
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    pub side: f32 = 1.0
+    from: math.Vec3 = math.Vec3.ZERO
+    /// It is at the lantern. The night reads and clears these.
+    pub took: bool = false
+    pub gone: bool = false
+    pub home: bool = false
+    seen: bool = false
+    beat: f32 = 0.0
+    grown: f32 = 0.0
+}
+
+/// Seconds it takes to get away with a flame, and for a flame to come home.
+pub const FLIGHT: f32 = 5.4
+const HOMING: f32 = 0.75
+
+pub fn Thief.send(mut t: Thief, from: math.Vec3, door: u64, goal: u64, side: f32) {
+    t = Thief { doing: .Coming, door, goal, side, was: from, pos: from, from, beat: t.beat }
+}
+
+pub fn Thief.step(mut t: Thief, stage: Stage, eye: math.Vec3, target: math.Vec3, dt: f32) {
+    if t.doing == .Away { return }
+    t.time += dt
+    t.was = t.pos
+    t.grown = std.f32.min(t.grown + dt * 1.6, 1.0)
+    let k = stage.size
+    let next = t.pos
+    let out = target.sub(eye).mul(math.Vec3.new(1.0, 0.0, 1.0)).normalize_or_zero()
+    let across = out.cross(math.Vec3.Y).scale(t.side)
+    match t.doing {
+        .Coming => {
+            let long = std.f32.max(t.from.distance(target) / (9.5 * stage.pace), 1.6)
+            let u = std.f32.min(t.time / long, 1.0)
+            // Low over the roofs and up at the end, weaving less the nearer it gets.
+            let low = target.lerp(t.from, 0.35).sub(math.Vec3.Y.scale(1.5 * k)).add(across.scale(3.0 * k))
+            let weave = std.f32.sin(t.time * 3.3) * 1.5 * (1.0 - u) * std.f32.min(t.time, 1.0)
+            next = curve(t.from, low, target, u).add(across.scale(weave * k))
+            if u >= 1.0 { t.took = true; t.from = target; t.doing = .Fleeing; t.time = 0.0 }
+        }
+        .Fleeing => {
+            let u = t.time / FLIGHT
+            // A moment to turn round with it, then away. It swerves, and holds each course for a second.
+            let far = 1.2 * t.time + 0.95 * t.time * t.time
+            let swerve = bxr.anim.ease(.InOutSine, (std.f32.fract(t.time * 0.42) * 2.0 - 1.0).abs()) * 2.0 - 1.0
+            next = t.from.add(out.scale(far * k)).add(across.scale((swerve + 1.0) * 1.9 * std.f32.min(t.time * 1.5, 1.0) * k)).add(math.Vec3.Y.scale((0.7 * t.time + 0.14 * t.time * t.time) * k))
+            if u >= 1.0 { t.gone = true; t.doing = .Away }
+        }
+        .Homing => {
+            let u = bxr.anim.ease(.InOutSine, std.f32.min(t.time / HOMING, 1.0))
+            next = t.from.lerp(target, u).add(math.Vec3.Y.scale(std.f32.sin(u * std.f32.PI) * 1.2 * k))
+            if t.time >= HOMING { t.home = true; t.doing = .Away }
+        }
+        .Away => {}
+    }
+    t.pos = if t.doing == .Homing { next } else { keep_off(stage.keep_ahead(next, eye), eye) }
+    t.vel = t.pos.sub(t.was).scale(1.0 / std.f32.max(dt, 0.002))
+    if t.vel.length_sq() > 0.01 {
+        let want = bxr.anim.look_rotation(t.vel, math.Vec3.Y).mul(math.Quat.from_rotation_x(0.35))
+        t.rot = bxr.anim.damp_quat(t.rot, want, 10.0, dt)
+    }
+}
+
+/// It is hit. What it carried goes back by itself.
+pub fn Thief.drop(mut t: Thief) -> bool {
+    let had = t.doing == .Fleeing
+    t.doing = if had { .Homing } else { .Away }
+    t.time = 0.0
+    t.from = t.pos
+    had
+}
+
+pub fn Thief.foe(t: Thief, group: u64, stage: Stage, mut out: Vec<Foe>) {
+    if !t.preys() || !t.seen || t.grown < 0.4 { return }
+    out.push(Foe { kind: .Thief, group, was: t.was, pos: t.pos, vel: t.vel, radius: 0.60 * stage.size })
+}
+
+/// Whether there is something to hit.
+pub fn Thief.preys(t: Thief) -> bool { t.doing == .Coming || t.doing == .Fleeing }
+
+// ── Stone ones ─────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum StoneDoing { Away, Coming, Rearing, Sweeping, Leaving }
+
+@derive(Copy)
+pub struct Stone {
+    pub doing: StoneDoing = StoneDoing.Away
+    pub time: f32 = 0.0
+    pub door: u64 = 0
+    pub goal: u64 = 0
+    /// Two and it is rubble.
+    pub cracks: u32 = 0
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+    from: math.Vec3 = math.Vec3.ZERO
+    /// How far it has come, 0 to 1. A crack throws it back.
+    way: f32 = 0.0
+    /// Lanterns it has put out in this sweep.
+    pub swept: u64 = 0
+    /// The next one is due. The night reads and clears it.
+    pub reaches: bool = false
+    /// A wing beat has just come down.
+    pub thumps: bool = false
+    /// It has just reared up.
+    pub growls: bool = false
+    flinch: f32 = 0.0
+    seen: bool = false
+    beat: f32 = 0.0
+    grown: f32 = 0.0
+}
+
+/// Seconds it takes to reach the lanterns, unhurt, and how long it rears up before it strikes.
+pub const TRUDGE: f32 = 13.0
+pub const REAR: f32 = 1.7
+/// With less than this of a full draw an arrow only rings on it.
+pub const HARD: f32 = 0.93
+
+pub fn Stone.send(mut s: Stone, from: math.Vec3, door: u64, goal: u64) {
+    s = Stone { doing: .Coming, door, goal, was: from, pos: from, from, beat: s.beat }
+}
+
+/// `target` is the lantern it wants.
+pub fn Stone.step(mut s: Stone, stage: Stage, eye: math.Vec3, target: math.Vec3, dt: f32) {
+    if s.doing == .Away { return }
+    let k = stage.size
+    s.time += dt
+    s.was = s.pos
+    s.grown = std.f32.min(s.grown + dt, 1.0)
+    s.flinch = bxr.anim.damp(s.flinch, 0.0, 2.6, dt)
+    let before = std.f32.fract(s.beat)
+    s.beat += dt * (if s.doing == .Rearing { 0.45 } else if s.flinch > 0.3 { 1.9 } else { 1.05 })
+    let now = std.f32.fract(s.beat)
+    s.thumps = before < 0.55 && now >= 0.55
+    let out = target.sub(eye).mul(math.Vec3.new(1.0, 0.0, 1.0)).normalize_or_zero()
+    let front = target.add(out.scale(2.6 * k)).add(math.Vec3.Y.scale(0.5 * k))
+    // Each beat lifts it, and it sinks between them.
+    let heave = math.Vec3.Y.scale((0.22 * std.f32.sin((s.beat + 0.2) * std.f32.TAU) + 0.0) * k)
+    let back = out.scale(s.flinch * 1.6 * k)
+    let next = s.pos
+    match s.doing {
+        .Coming => {
+            if s.flinch < 0.25 { s.way = std.f32.min(s.way + dt / TRUDGE, 1.0) }
+            next = curve(s.from, s.from.lerp(front, 0.5).add(math.Vec3.Y.scale(2.0 * k)), front, 1.0 - (1.0 - s.way) * (1.0 - 0.35 * s.way)).add(heave).add(back)
+            if s.way >= 1.0 { s.doing = .Rearing; s.time = 0.0; s.growls = true }
+        }
+        .Rearing => {
+            let u = std.f32.min(s.time / REAR, 1.0)
+            next = front.add(math.Vec3.Y.scale(0.9 * k * bxr.anim.ease(.OutCubic, u))).add(back)
+            if u >= 1.0 { s.doing = .Sweeping; s.time = 0.0; s.swept = 0 }
+        }
+        .Sweeping => {
+            let u = std.f32.min(s.time / 1.1, 1.0)
+            next = front.lerp(target.add(out.scale(0.8 * k)), std.f32.sin(u * std.f32.PI)).add(back)
+            // Its wings come round: one lantern, then the ones beside it.
+            if s.swept < 3 && s.time > 0.35 + 0.22 * s.swept.to_f32() { s.reaches = true }
+            if u >= 1.0 { s.doing = .Leaving; s.time = 0.0; s.from = next }
+        }
+        .Leaving => {
+            let u = std.f32.min(s.time / 5.0, 1.0)
+            next = s.from.add(out.scale(7.0 * k * bxr.anim.ease(.InOutSine, u))).add(math.Vec3.Y.scale(2.4 * k * u)).add(heave).add(back)
+            // And it comes again.
+            if u >= 1.0 { s.doing = .Coming; s.time = 0.0; s.from = s.pos; s.way = 0.35 }
+        }
+        .Away => {}
+    }
+    s.pos = keep_off(stage.keep_ahead(next, eye), eye)
+    s.vel = s.pos.sub(s.was).scale(1.0 / std.f32.max(dt, 0.002))
+    let look = if s.doing == .Leaving { s.vel } else { eye.sub(s.pos) }
+    let rear = if s.doing == .Rearing { 1.25 } else if s.doing == .Sweeping { 0.5 } else { 0.95 }
+    let want = bxr.anim.look_rotation(look, math.Vec3.Y).mul(math.Quat.from_rotation_x(rear + 0.5 * s.flinch))
+    s.rot = bxr.anim.damp_quat(s.rot, want, 4.5, dt)
+}
+
+/// An arrow with everything behind it. True if it falls apart.
+pub fn Stone.crack(mut s: Stone, by: u32) -> bool {
+    s.cracks += by
+    s.flinch = 1.0
+    // A blow in time stops the stroke.
+    if s.doing == .Rearing || s.doing == .Sweeping { s.doing = .Coming; s.time = 0.0; s.way = 0.72 }
+    if s.cracks < 2 { return false }
+    s.doing = .Away
+    true
+}
+
+pub fn Stone.foe(s: Stone, group: u64, stage: Stage, mut out: Vec<Foe>) {
+    if s.doing == .Away || !s.seen || s.grown < 0.4 { return }
+    out.push(Foe { kind: .Stone, group, was: s.was, pos: s.pos, vel: s.vel, radius: 0.78 * stage.size })
+}
+
+// ── What falls ─────────────────────────────────────────────────────────────────────────────────
+
+const FALLERS: u64 = 10
+
+/// Something that was hit, on its way down over the roofs. Bigger ones have a diver's body.
+@derive(Copy)
+priv struct Faller {
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    rot: math.Quat = math.Quat.IDENTITY
+    axis: math.Vec3 = math.Vec3.X
+    turn: f32 = 0.0
+    size: f32 = 1.0
+    age: f32 = 9.0
+    big: bool = false
+}
+
+pub struct Fallen {
+    priv all: Vec<Faller> = []
+    priv small: Vec<Puppet> = []
+    priv large: Vec<Puppet> = []
+    priv next: u64 = 0
+    priv rng: bxr.anim.Rng
+}
+
+pub fn Fallen.new(mut w: bxr.World, looks: Looks, wings: Wings, big: Wings) -> Fallen {
+    let f = Fallen { rng: bxr.anim.Rng.new(17) }
+    for _ in 0..FALLERS {
+        f.all.push(Faller {})
+        f.small.push(Puppet.new(mut w, looks, wings))
+        f.large.push(Puppet.new(mut w, looks, big))
+    }
+    f
+}
+
+/// `push` is how the arrow was going, and `vel` how the creature was.
+pub fn Fallen.add(mut f: Fallen, at: math.Vec3, rot: math.Quat, vel: math.Vec3, push: math.Vec3, size: f32, big: bool) {
+    let i = f.next
+    f.next = (i + 1) % FALLERS
+    let kick = push.scale(if big { 0.10 } else { 0.17 })
+    f.all[i] = Faller {
+        pos: at, vel: vel.scale(0.45 * std.f32.min(1.0, 7.0 / std.f32.max(vel.length(), 0.1))).add(kick).add(math.Vec3.Y.scale(1.6)), rot, axis: f.rng.unit_vec3()
+        turn: f.rng.range(5.0, 11.0) * (if big { 0.55 } else { 1.0 }), size, age: 0.0, big
+    }
+}
+
+pub fn Fallen.step(mut f: Fallen, mut w: bxr.World, stage: Stage, dt: f32) {
+    for i in 0..FALLERS {
+        let x = f.all[i]
+        x.age += dt
+        let on = x.age < 2.6
+        f.small[i].show(mut w, on && !x.big)
+        f.large[i].show(mut w, on && x.big)
+        if on {
+            x.vel = x.vel.add(math.Vec3.Y.scale(-GRAVITY * stage.size * dt)).scale(1.0 / (1.0 + 0.35 * dt))
+            x.pos = x.pos.add(x.vel.scale(dt))
+            x.rot = math.Quat.from_axis_angle(x.axis, x.turn * dt).mul(x.rot)
+            // Its wings trail after it, loose.
+            let limp = 0.55 + 0.25 * std.f32.sin(x.age * 19.0)
+            let size = x.size * std.f32.min((2.6 - x.age) * 2.0, 1.0)
+            let p = if x.big { f.large[i] } else { f.small[i] }
+            p.pose(mut w, x.pos, x.rot, size, 1.1, limp, 0.05, 0.0)
+        }
+        f.all[i] = x
+    }
+}
