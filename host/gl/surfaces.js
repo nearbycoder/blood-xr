@@ -14,6 +14,18 @@ out highp vec3 v_world;
 out highp vec3 v_local;
 flat out highp float v_param;`;
 
+/** Unpacks the tangent that a mesh for SHADE_FINE keeps in the last bits of its uvs. */
+export const TANGENT_VERTEX = `
+vec4 tangent_of(vec3 n, vec2 uv) {
+  vec2 last = fract(uv * 32768.0);
+  n = normalize(n);
+  float s = n.z >= 0.0 ? 1.0 : -1.0;
+  float a = -1.0 / (s + n.z);
+  float b = n.x * n.y * a;
+  float turn = last.x * 6.2831853;
+  return vec4(vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x) * cos(turn) + vec3(b, s + n.y * n.y * a, -n.y) * sin(turn), last.y < 0.5 ? 1.0 : -1.0);
+}`;
+
 /** Turns a unit quad towards the eye around its own Y axis. Gives the point in the world. */
 export const BEAM_VERTEX = `
 vec3 beam(vec3 at, vec3 axis, vec3 eye, vec3 size, vec2 corner) {
@@ -284,14 +296,91 @@ vec4 inlay(vec3 tint, vec3 n, vec3 v) {
   return vec4(c, smoothstep(0.42 - w, 0.42 + w, edge));
 }`;
 
+const FINE = `
+uniform mediump sampler2D u_shape;
+uniform mediump sampler2D u_finish;
+float bright(vec3 n, vec3 h, float lh, float a) {
+  vec3 nxh = cross(n, h);
+  float nh = max(dot(n, h), 0.0);
+  float d = a / (dot(nxh, nxh) + nh * nh * a * a);
+  return min(d * d / (max(lh * lh, 0.1) * (a * 4.0 + 2.0)), 100.0);
+}
+vec3 fine(vec3 tint, vec3 flat_n, vec4 tangent, vec3 v) {
+  vec3 base = tint * texture(u_texture, v_uv).rgb;
+  vec4 lean = texture(u_shape, v_uv);
+  vec3 finish = texture(u_finish, v_uv).rgb;
+  vec2 slope = textureSize(u_shape, 0).x > 1 ? (lean.ra * 255.0 - 128.0) / 127.0 : vec2(0.0);
+  float open = finish.r;
+  float metal = finish.b;
+
+  // The grain that shows when it is held up to the eye, laid on from the side it faces most.
+  highp vec3 axis = abs(cross(dFdx(v_local), dFdy(v_local)));
+  highp vec2 q = (axis.y > max(axis.x, axis.z) ? v_local.xz : axis.x > axis.z ? v_local.zy : v_local.xy) / m_params.z;
+  vec4 grain = texture(u_noise, q);
+  float smear = texture(u_noise, q * 0.11 + 0.37).g - 0.5;
+  slope += (grain.ba - 0.5) * m_params.w * mix(0.55, 0.22, metal);
+  // Metal shows where it was touched. The rest is only a little uneven.
+  float rough = finish.g * m_info.w + ((grain.g - 0.5) * 0.30 + smear * mix(0.10, 0.34, metal)) * m_params.w * finish.g;
+  rough = clamp(rough, 0.10, 1.0);
+  base *= 1.0 + (grain.g - 0.5) * 0.35 * m_params.w * (1.0 - metal);
+
+  vec3 t = normalize(tangent.xyz - flat_n * dot(flat_n, tangent.xyz));
+  vec3 b = cross(flat_n, t) * tangent.w;
+  vec3 n = normalize(t * slope.x + b * slope.y + flat_n * sqrt(max(1.0 - dot(slope, slope), 0.04)));
+
+  // Widen the highlight where the normal turns quickly inside a pixel, or it shimmers in a headset.
+  highp vec3 dx = dFdx(vec3(n)), dy = dFdy(vec3(n));
+  float turning = float(min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18));
+  float a = sqrt(min(rough * rough * rough * rough + turning, 1.0));
+  rough = sqrt(a);
+
+  vec3 f0 = mix(vec3(0.04), base, metal);
+  vec3 diffuse = base * (1.0 - metal);
+  float nv = clamp(dot(n, v), 0.0, 1.0);
+  int room = int(m_params.y) - 1;
+  vec3 r = reflect(-v, n);
+  vec3 around, mirror;
+  if (room < 0) {
+    around = mix(e_below.rgb, e_above.rgb, n.y * 0.5 + 0.5);
+    mirror = mix(sky(r.y, rough), mix(e_below.rgb, e_above.rgb, r.y * 0.5 + 0.5), rough * rough);
+  } else {
+    around = look(room, v_world, n, 1.0);
+    mirror = look(room, v_world, r, rough);
+  }
+  // Light goes round between bright surfaces, so they darken less.
+  vec3 c = diffuse * around * open / (1.0 - (1.0 - open) * diffuse * 0.8);
+  // Karis's fit of the environment BRDF, and Lagarde's of how much of a mirror a hollow leaves open.
+  vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+  float edge = min(k.x * k.x, exp2(-9.28 * nv)) * k.x + k.y;
+  float shine = clamp(pow(nv + open, exp2(-14.0 * rough - 1.0)) - 1.0 + open, 0.0, 1.0);
+  c += mirror * (f0 * (k.z - 1.04 * edge) + (k.w + 1.04 * edge)) * shine;
+
+  // The sun, and the lamp that moves.
+  float hollow = smoothstep(0.08, 0.5, open);
+  vec3 h = normalize(e_sun.xyz + v);
+  c += (diffuse + f0 * bright(n, h, max(dot(e_sun.xyz, h), 0.0), a)) * e_sun_color.rgb * max(dot(n, e_sun.xyz), 0.0) * hollow;
+  highp vec3 to = e_lamp.xyz - v_world;
+  highp float d2 = dot(to, to);
+  if (d2 * e_lamp.w < 1.0) {
+    float fall = float(1.0 - d2 * e_lamp.w);
+    fall = fall * fall / float(d2 + 0.12);
+    vec3 l = vec3(to * inversesqrt(d2 + 1e-6));
+    h = normalize(l + v);
+    c += (diffuse + f0 * bright(n, h, max(dot(l, h), 0.0), a)) * e_lamp_color.rgb * fall * max(dot(n, l), 0.0) * hollow;
+  }
+  return c;
+}`;
+
 /** The functions one shade needs, for the top of its fragment stage. */
 export function surfaceSource(abi, shade) {
-  const parts = { [abi.SHADE_WORN]: WORN, [abi.SHADE_STONE]: STONE, [abi.SHADE_WATER]: WATER, [abi.SHADE_BEAM]: BEAM, [abi.SHADE_THIN]: THIN, [abi.SHADE_INLAY]: INLAY };
+  const parts = { [abi.SHADE_WORN]: WORN, [abi.SHADE_STONE]: STONE, [abi.SHADE_WATER]: WATER, [abi.SHADE_BEAM]: BEAM, [abi.SHADE_THIN]: THIN, [abi.SHADE_INLAY]: INLAY, [abi.SHADE_FINE]: FINE };
   const body = parts[shade];
   if (!body) return '';
+  // Its picture of the room isn't the texture on it.
+  if (shade === abi.SHADE_FINE) return `uniform mediump sampler2D u_room;${ROOM.replaceAll('u_texture', 'u_room')}${body}`;
   const looks = shade !== abi.SHADE_BEAM && shade !== abi.SHADE_INLAY;
   return `${looks ? `#ifdef TEXTURED${ROOM}\n#else${OUTSIDE}\n#endif` : ''}${LAMP}${FLATTEN}${body}`;
 }
 
 /** Shades from here on have their functions in this file. */
-export const isSurface = (abi, shade) => shade === abi.SHADE_WORN || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;
+export const isSurface = (abi, shade) => shade === abi.SHADE_WORN || shade === abi.SHADE_FINE || shade >= abi.SHADE_STONE && shade <= abi.SHADE_INLAY;

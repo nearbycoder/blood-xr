@@ -3,6 +3,8 @@
 import { BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, programSource } from './shaders.js';
 
 const BLOCKS = [['Views', BLOCK_VIEWS], ['Env', BLOCK_ENV], ['Material', BLOCK_MATERIAL]];
+/** The texture unit each picture is bound to. The first is what a sampler starts with. */
+const UNITS = [null, 'u_noise', 'u_shape', 'u_finish', 'u_room'];
 
 export class Programs {
   constructor(gl) {
@@ -65,11 +67,12 @@ export class Programs {
         const index = gl.getUniformBlockIndex(program, name);
         if (index !== gl.INVALID_INDEX) gl.uniformBlockBinding(program, index, binding);
       }
-      const noise = gl.getUniformLocation(program, 'u_noise');
-      if (noise) {
+      UNITS.forEach((name, unit) => {
+        const sampler = name && gl.getUniformLocation(program, name);
+        if (!sampler) return;
         gl.useProgram(program);
-        gl.uniform1i(noise, 1);
-      }
+        gl.uniform1i(sampler, unit);
+      });
       entry.ready = program;
     } else if (!gl.isContextLost()) {
       const log = [vertex, fragment].map((s) => gl.getShaderInfoLog(s)).concat(gl.getProgramInfoLog(program));

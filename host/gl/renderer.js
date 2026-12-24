@@ -9,7 +9,7 @@ import { Mesh, StreamMesh, pointInstances } from './meshes.js';
 import { Programs } from './programs.js';
 import {
   BLOCK_ENV, BLOCK_MATERIAL, BLOCK_VIEWS, ENV_FLOATS, KEY_BLEND, KEY_CUT, KEY_DISSOLVE, KEY_FOG, KEY_MADE, KEY_MORPH, KEY_MULTIVIEW,
-  KEY_ROUND, KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey,
+  KEY_ROUND, KEY_TEXTURE, KEY_TUBE, KEY_TWO_SIDED, PATTERNS, PATTERN_SHIFT, SHADE_SKY, VIEW_FLOATS, normalizeKey, shadeKey, shadeOf,
 } from './shaders.js';
 import { isSurface } from './surfaces.js';
 import { createTarget, multiviewSupport } from './targets.js';
@@ -91,6 +91,8 @@ export class GLRenderer {
     this.blends = new Uint8Array(SLOTS);
     this.flags = new Uint8Array(SLOTS);
     this.textureIds = new Int32Array(SLOTS);
+    /** What the units from 2 on are bound to. */
+    this.fine = [null, null, null];
     this.frameData = new Float32Array(FRAME_FLOATS);
     this.clear = new Float32Array(3);
     this.textures = new Textures(gl, options.font ?? new URL('../../assets/font/atlas.png', import.meta.url).href);
@@ -253,6 +255,7 @@ export class GLRenderer {
 
   setTexture(id, source) {
     this.#texture = null;
+    this.fine.fill(null);
     this.textures.set(id, source);
   }
 
@@ -418,6 +421,7 @@ export class GLRenderer {
     const { gl, stats, clear } = this;
     this.#program = this.#vao = this.#texture = this.#cull = null;
     this.#blend = this.#material = -1;
+    this.fine.fill(null);
     stats.draws = stats.triangles = stats.programSwitches = 0;
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
@@ -531,10 +535,26 @@ export class GLRenderer {
         gl.bindTexture(gl.TEXTURE_2D, texture);
       }
     }
+    if (shadeOf(this.keys[i]) === abi.SHADE_FINE) this.#useFine(i);
     const flags = this.flags[i];
     const cull = (flags & abi.MATF_TWO_SIDED) === 0 && !(this.keys[i] & KEY_CUT);
     this.#setState(this.blends[i], cull, (flags & abi.MATF_NO_DEPTH_WRITE) === 0);
     return true;
+  }
+
+  /** Binds the other pictures of `SHADE_FINE`, each to a unit of its own. */
+  #useFine(i) {
+    const { gl, textures, fine } = this;
+    const id = this.textureIds[i];
+    const room = this.table[i * MATERIAL_FLOATS + abi.MAT_PARAMS];
+    for (let k = 0; k < 3; k++) {
+      const texture = textures.get(k === 2 ? room : id + 1 + k);
+      if (fine[k] === texture) continue;
+      fine[k] = texture;
+      gl.activeTexture(gl.TEXTURE2 + k);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.activeTexture(gl.TEXTURE0);
+    }
   }
 
   // A model that somebody watches being made gets materials all the time. Until its own program is

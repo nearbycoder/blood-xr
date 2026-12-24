@@ -97,6 +97,8 @@ struct Surface {
   @location(9) @interpolate(flat, either) rotation: vec4f,
   // Where a model faces before it is turned, and the axis of its grain.
   @location(10) facing: vec4f,
+  // Along the pictures on a fine thing, and which way their v runs.
+  @location(11) tangent: vec4f,
 }
 
 // How far a pixel reaches in the distances of the letters' picture, from how its place there changes.
@@ -165,6 +167,10 @@ fn surface(position: vec3f, normal: vec3f, uv: vec2f, at: vec3f, tint: vec4f, ro
   if (MADE) {
     out.skin = vec4f(position, uv.x);
     out.facing = vec4f(normal, uv.y);
+  }
+  if (SHADE == FINE) {
+    let along = tangent_of(normal, uv);
+    out.tangent = vec4f(turn(rotation, along.xyz * s), along.w);
   }
   if (SHADE == LIQUID) { out.skin = vec4f(position * scale.xyz - material.params.xyz, 0.0); out.rotation = rotation; }
   if (SHADE == TEXT || SHADE == INLAY) {
@@ -437,6 +443,8 @@ fn relief(at: vec3f) -> vec4f {
 
   if (SHADE == WORN) {
     c = real3(worn(in.color.rgb, in.skin.xyz, in.uv, in.local, in.world, in.param, vec3f(n), vec3f(v)));
+  } else if (SHADE == FINE) {
+    c = real3(fine(in.color.rgb, in.uv, in.local, in.world, vec3f(n), in.tangent, vec3f(v)) + material.emissive);
   } else if (SHADE >= STONE && SHADE <= INLAY) {
     let nf = vec3f(n);
     let vf = vec3f(v);
