@@ -7,7 +7,8 @@ import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { folderOf, MENU, toolEnv } from '../build.mjs';
+import { workspaceWith } from '../apart.mjs';
+import { folderOf, MENU, OWN, toolEnv } from '../build.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -39,7 +40,7 @@ export function publish(name, out = join(root, 'dist', `${name}.publish.wasm`), 
   try {
     const folder = folderOf(name);
     for (const file of ['engine', 'package.lock', ...(name === MENU ? [] : [folder])]) cpSync(join(root, file), join(work, file), { recursive: true });
-    writeFileSync(join(work, 'workspace.blood'), readFileSync(join(root, 'workspace.blood')));
+    writeFileSync(join(work, 'workspace.blood'), folder.startsWith(`${OWN}/`) ? workspaceWith(root, folder) : readFileSync(join(root, 'workspace.blood')));
     const exports = join(work, folder, 'exports.blood');
     writeFileSync(exports, (edit ? withoutAgent : withoutLive)(readFileSync(exports, 'utf8')));
     for (const file of globSync(['engine/live/*.blood', `${folder}/*.blood`], { cwd: work })) {

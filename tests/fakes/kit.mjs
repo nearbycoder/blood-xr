@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Own } from '../../tools/live/own.mjs';
 
 const SPEAKS = { claude: 'claude', codex: 'codex', pi: 'pi', agy: 'acp', opencode: 'acp', 'cursor-agent': 'acp', grok: 'acp', 'my-agent': 'acp' };
 export const repo = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '');
@@ -33,7 +34,7 @@ export function install(t, names = Object.keys(SPEAKS)) {
 }
 
 /** A bridge with one page, which keeps what it was sent. */
-export function fakeBridge({ mode = 'flat', root = repo, browse, screenshot = {} } = {}) {
+export function fakeBridge({ mode = 'flat', root = repo, browse, screenshot = {}, kept = join(tmpdir(), 'bxr-no-code') } = {}) {
   const sent = [], said = [], edits = [];
   const keep = (m) => { sent.push(m); bridge.emit('sent', m); };
   const peer = { name: 'Quest 3', experience: 'hello', mode, problems: [], ws: { send: (text) => keep(JSON.parse(text)) } };
@@ -41,6 +42,9 @@ export function fakeBridge({ mode = 'flat', root = repo, browse, screenshot = {}
     root, browse, peers: [peer], speaker: peer, experience: 'hello', hearing: false, wifi: false, addresses: ['http://localhost:1'],
     pairing: { code: () => ({ code: '123456', seconds: 300 }), link: () => 'link', paired: [] },
     choose: () => [peer], speakSoon() {}, tell: keep, sent, said, edits,
+    // Worlds of theirs with code of their own: the folders are real, and nobody has a copy of one.
+    own: new Own(root, kept), worlds: { from: () => [] }, part() {},
+    codeOf: (p) => bridge.own.of(p.world?.id) ?? p.experience,
     async ask(_, method, params) {
       if (method === 'say') { said.push(params.text); bridge.emit('spoken', params.text); return { reply: { ok: true } }; }
       if (method === 'screenshot') return screenshot;

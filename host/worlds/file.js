@@ -15,9 +15,12 @@ function shallow(value, left = DEEPEST) {
   return left > 0 && Object.values(value).every((v) => shallow(v, left - 1));
 }
 
-/** `world` as the text of a file. Not when it was made or its id, which are of no use elsewhere, nor its versions. */
-export function pack({ v, name, about, start, stand, changes, code, saves, picture }) {
-  return JSON.stringify({ kind: KIND, v, name, about, start, stand, changes, code, saves, picture });
+/**
+ * `world` as the text of a file. Not when it was made or its id, which are of no use elsewhere, nor its versions.
+ * Nor code of its own: that would be somebody's program. What was built in it goes along, in the world it began from.
+ */
+export function pack({ v, name, about, start, from, stand, changes, code, saves, picture }) {
+  return JSON.stringify({ kind: KIND, v, name, about, start: from ?? start, stand, changes, code: from ? '' : code, saves, picture });
 }
 
 /** The world in the text of a file, as a new one. Throws a `WorldFault`. */
@@ -27,7 +30,7 @@ export function unpack(text) {
   if (value?.kind !== KIND) throw new WorldFault('That file isn\'t a world.');
   if (!shallow(value)) throw new WorldFault('What was changed in that world can\'t be read.');
   const { id, made, changed } = begin({ name: '' });
-  return read({ ...value, id, made, changed, named: true });
+  return read({ ...value, id, made, changed, named: true, from: undefined, source: undefined });
 }
 
 /** What to call the file of a world of that name, on any computer. */
@@ -48,6 +51,8 @@ async function from(file, worldsAt) {
   // Only a clear no counts. Without a network a world can still be kept for later.
   const there = await fetch(new URL(`${world.start}/`, worldsAt), { method: 'HEAD' }).catch(() => null);
   if (there?.status === 404) throw new WorldFault(`That world begins from "${world.start}", which isn't here.`);
+  // Another of the same name is as good as none.
+  if (there?.headers.has('x-bxr-own')) throw new WorldFault(`That world needs code called "${world.start}", which a file can't bring along. The world of that name here is one of yours.`);
   return world;
 }
 

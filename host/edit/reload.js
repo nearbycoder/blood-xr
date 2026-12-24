@@ -30,8 +30,8 @@ export function explain(x, error) {
   for (const line of String(error.stack).split('\n')) {
     const name = /\.tmp\.(\S+)/.exec(line)?.[1] ?? /\bat (\S+) \(wasm:/.exec(line)?.[1];
     if (!name || /^_*blood_trap|^__/.test(name)) continue;
-    // `blood$hello_hello.update$<hash>` is `hello.update`.
-    stack.push(name.replace(/^blood\$[^_$]*_/, '').replace(/^blood\$/, '').replace(/\$[0-9a-f]{8,}$/, ''));
+    // `blood$hello_hello.update$<hash>` is `hello.update`. A package can have such a line in its name.
+    stack.push(name.replace(/^blood\$(.+?)_(?=\1\.)/, '').replace(/^blood\$[^_$.]*_/, '').replace(/^blood\$/, '').replace(/\$[0-9a-f]{8,}$/, ''));
   }
   return `The experience stopped: ${why || error.message}${stack.length ? `, in ${stack.slice(0, 5).join(', called by ')}` : ''}.`;
 }
@@ -52,6 +52,9 @@ export class Reloader {
   #previous = null;
   #left = 0;
   #settle = null;
+  /** Whether the newest code got through its first frames: resolves to why it didn't, or ''. */
+  proved = Promise.resolve('');
+  #prove = null;
   /** Counts the builds that were to take over: only the newest may. */
   #taking = 0;
   #falls = [];
@@ -81,9 +84,11 @@ export class Reloader {
   /** Loads rebuilt code and carries the world over. Resolves once it has drawn, or has failed. */
   async load(url) {
     const started = performance.now();
+    const { url: at } = this.#app;
     const response = await fetch(url);
     if (!response.ok) throw new Error(`The rebuilt code could not be fetched (${response.status}).`);
     const module = await WebAssembly.compileStreaming(response);
+    if (this.#app.url !== at) throw new Error('Another world was opened.');
     return this.take(module, started);
   }
 
@@ -124,6 +129,8 @@ export class Reloader {
     this.#safe = null;
     this.#trial = 0;
     this.#left = PROBATION;
+    this.#prove?.('');
+    this.proved = new Promise((done) => { this.#prove = done; });
     const swapped = performance.now();
     const drawn = await new Promise((done) => {
       this.#settle = done;
@@ -144,7 +151,7 @@ export class Reloader {
     if (this.#trial > 0 && --this.#trial === 0) this.#safe = this.#app.x.snapshot();
     if (this.#left === 0) return;
     if (this.#left === PROBATION - 1) this.#settle?.({ ok: true });
-    if (--this.#left === 0) this.#drop();
+    if (--this.#left === 0) { this.#drop(); this.#prove?.(''); }
   }
 
   /** The experience trapped. Returns what was done about it, or null when nothing could be. */
@@ -157,7 +164,8 @@ export class Reloader {
       this.#left = 0;
       this.#app.swap(old);
       this.#base = base;
-      this.#settle?.({ ok: false, error: `${text} The rebuilt code was put aside and the earlier code is running again.` });
+      this.#settle?.({ ok: false, fell: true, error: `${text} The rebuilt code was put aside and the earlier code is running again.` });
+      this.#prove?.(text);
       return `${text} The rebuilt code was put aside and the earlier code is running again.`;
     }
     // The same code trapped. Start it again from before the last edit, but not for ever.

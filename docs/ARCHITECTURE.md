@@ -88,6 +88,7 @@ right-hand record from the mouse, so an experience works without a headset and w
 | `host/live`, `tools/live` | | The page and computer sides of that, see [Agents in your world](AGENTS-IN-WORLD.md) |
 | `host/edit` | | "Change things" on a page, and what a visitor's own browser remembers of it, see [Changing things](CHANGING.md) |
 | `host/worlds` | | Worlds that somebody made for themselves, and the browser storage they are in, see [Worlds of your own](WORLDS.md). `host/live/home.js` and `tools/live/worlds.mjs` keep them on a person's own server too |
+| `worlds/`, `tools/apart.mjs`, `tools/live/own.mjs` | | Those that have [code of their own](WORLDS.md#code-of-its-own): private, left out by git, each built in a workspace of its own under `dist/own`. `folderOf(name)` in `tools/build.mjs` says where a world's code is |
 | `host/core.js` | | Runs the module; no DOM, no GPU |
 | `host/start.js`, `host/start-worker.js` | | Sets a world up in a worker, away from the page's thread |
 | `host/modules.js`, `host/ahead.js` | `World.expect` | Compiled worlds that are kept, and worlds got ready before anybody goes there |

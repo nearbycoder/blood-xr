@@ -48,7 +48,9 @@ test('the check notices what must not be published', () => {
   try {
     mkdirSync(join(site, 'x.mlmodelc'));
     for (const file of ['a.gguf', 'a.gguf.neutts-sme', 'amelia.mtv', 'x.mlmodelc/w.bin', 'speak.py']) writeFileSync(join(site, file), '');
+    writeFileSync(join(site, 'own.json'), '{}');
     assert.equal(checkSite(site).problems.filter((p) => p.includes('belongs to the voices')).length, 5);
+    assert.ok(checkSite(site).problems.some((p) => p.startsWith('own.json says that this folder is somebody\'s own world')));
   } finally { rmSync(site, { recursive: true, force: true }); }
 });
 

@@ -1,18 +1,22 @@
 // Reads and writes text files inside one experience's folder, and nowhere else.
 import { constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, relative, sep } from 'node:path';
+import { ownWorlds } from '../build.mjs';
 
 const TEXT = new Set(['.blood', '.html', '.css', '.js', '.mjs', '.json', '.md', '.txt', '.svg', '.webmanifest']);
 const MAX_BYTES = 1 << 20;
 
 export class FileFault extends Error {}
 
-/** Experiences are the folders of demos/ that hold a package.blood. */
-export function experiences(root) {
+/** The folders of demos/ that hold a package.blood. */
+export function demos(root) {
   return readdirSync(join(root, 'demos'), { withFileTypes: true })
     .filter((d) => d.isDirectory() && /^[a-z0-9][a-z0-9_-]*$/i.test(d.name) && existsSync(join(root, 'demos', d.name, 'package.blood')))
     .map((d) => d.name).sort();
 }
+
+/** Everything that can be run: those, and people's own worlds that have code of their own. */
+export const experiences = (root) => [...new Set([...demos(root), ...ownWorlds(root)])];
 
 /** The absolute path for `path` inside the folder, having refused every way out of it. */
 function inside(folder, path) {

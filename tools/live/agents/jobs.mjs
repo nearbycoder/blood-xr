@@ -5,10 +5,12 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { folderOf } from '../../build.mjs';
 import { Builder } from '../builder.mjs';
 import { Copy, CopyFault } from '../copy.mjs';
 import { experiences } from '../files.mjs';
 import { JOB_INSTRUCTIONS, ToolFault, fromWorld } from '../tools.mjs';
+import { OwnFault } from '../own.mjs';
 import { Journal } from './journal.mjs';
 import { visible } from './words.mjs';
 
@@ -18,6 +20,8 @@ const MOST = 3, HANDED = 2;
 const ROUNDS = 4;
 /** Finished ones that are remembered, and can be taken back. */
 const KEPT = 8;
+/** The world whose code a file of the project is, or undefined. */
+const worldOf = (file) => /^(?:demos|worlds)\/([^/]+)\//.exec(file)?.[1];
 const LIVE = ['waiting', 'working', 'joining'];
 const WORDS = { waiting: 'Waiting for its turn', joining: 'Putting it into the world' };
 
@@ -40,7 +44,7 @@ class Job {
 
   /** It was asked for in one world. Somewhere else the same edit would hit something else. */
   here(peer) {
-    if (peer.experience === this.experience && (peer.world?.id ?? null) === this.world) return;
+    if ((peer.world?.id ?? null) === this.world && (this.world || peer.experience === this.experience)) return;
     throw new ToolFault('The person is in another world now, so nothing was done there. Go on with what you can do in the files, and end your turn when that is done.');
   }
 
@@ -73,8 +77,8 @@ class Job {
 
   /** What outlives this process. */
   get kept() {
-    const { id, title, words, task, message, device, experience, world, app, state, files, result, notice, began, ended, web, conversation, ways, moved } = this;
-    return { id, title, words, task, message, device, experience, world, app, state, files, result, notice, began, ended, web, conversation, ways, moved };
+    const { id, title, words, task, message, device, experience, world, gave, app, state, files, result, notice, began, ended, web, conversation, ways, moved } = this;
+    return { id, title, words, task, message, device, experience, world, gave, app, state, files, result, notice, began, ended, web, conversation, ways, moved };
   }
 }
 
@@ -121,7 +125,7 @@ export class Jobs {
     const peer = this.#bridge.peers.find((p) => p.name === m.device);
     const job = new Job(this, {
       id: `job${this.#next++}`, title, task, words, message: m, before, device: m.device, web, moved, began: Date.now(), ways: this.#host.ways,
-      experience: peer?.experience ?? this.#bridge.experience, world: peer?.world?.id ?? null, app: this.#host.app.id,
+      experience: peer ? this.#bridge.codeOf(peer) : this.#bridge.experience, world: peer?.world?.id ?? null, called: peer?.world?.name ?? '', app: this.#host.app.id,
     });
     job.journal = this.#journal(job);
     this.#jobs.push(job);
@@ -161,6 +165,14 @@ export class Jobs {
 
   /** A copy to work in: a new one, or with `keep` the one there is. */
   async #prepare(job, keep = false) {
+    // What it changes in the code of a world of theirs is for that world alone, so it needs some of its own. It
+    // gets it in the project, so that whoever else works on it meanwhile works on the same.
+    if (job.world) {
+      const { own } = this.#bridge, has = own.of(job.world);
+      job.gave ||= !has;
+      job.experience = has ?? own.begin({ id: job.world, name: job.called || job.title, start: job.experience });
+      this.#bridge.part(job.experience);
+    }
     job.copy = this.#copy(job);
     if (!keep || !job.copy.made) await job.copy.make();
     job.builder = new Builder(job.copy.root, { calm: true });
@@ -228,7 +240,7 @@ export class Jobs {
       }
     } catch (e) {
       if (this.#closed) return;
-      this.#end(job, job.stopping ? 'stopped' : 'failed', job.stopping ? '' : e instanceof JobFault || e instanceof CopyFault ? e.message : this.#host.explain(e, job.app));
+      this.#end(job, job.stopping ? 'stopped' : 'failed', job.stopping ? '' : e instanceof JobFault || e instanceof CopyFault || e instanceof OwnFault ? e.message : this.#host.explain(e, job.app));
     } finally {
       const { session } = job;
       job.session = null;
@@ -244,8 +256,18 @@ export class Jobs {
     return text || job.said || `${job.title.replace(/[.!?…]+$/, '')}: that is ready.`;
   }
 
+  /** Takes the code away again that a world was given for a job that didn't touch it. */
+  #neverMind(job) {
+    const { own, worlds } = this.#bridge, name = job.experience;
+    if (!job.gave || own.of(job.world) !== name || !own.pristine(name) || worlds.from(name).length) return;
+    if (this.#jobs.some((j) => j !== job && j.live && j.experience === name)) return;
+    job.experience = own.from(name);
+    own.forget(name);
+  }
+
   #end(job, state, text) {
     if (this.#closed) return;
+    this.#neverMind(job);
     job.result = clip(text, 600);
     const news = state === 'failed' ? `${job.title.replace(/[.!?…]+$/, '')}: that didn't work. ${text}` : text;
     if (news) job.notice = [job.notice, news].filter(Boolean).join(' ');
@@ -276,12 +298,12 @@ export class Jobs {
       const names = this.#touched(files, job);
       for (const name of names) {
         const built = await job.builder.build(name);
-        if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, demos/${name} does not compile.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there, rebuild, and end your turn with the sentence for the person.`;
+        if (!built.ok) return `This can't go into the project yet: with what changed there meanwhile, ${folderOf(name, copy.root)} ${built.compiled ? 'does not run' : 'does not compile'}.\n\n${built.diagnostics}\n\nYour copy has everything of the project as it is now. Put it right there, rebuild, and end your turn with the sentence for the person.`;
       }
       if (job.stopping) return null;
       if (!copy.put(writing)) continue;
       job.files = files;
-      const open = new Set(this.#bridge.peers.map((p) => p.experience));
+      const open = new Set(this.#bridge.peers.map((p) => this.#bridge.codeOf(p)));
       const fell = [];
       for (const name of names.filter((n) => open.has(n))) {
         const built = await this.#bridge.rebuild(name), bad = built.ok ? built.devices.filter((d) => d.ok === false && !d.gone) : [];
@@ -303,8 +325,8 @@ export class Jobs {
   /** The experiences whose code these files are part of. */
   #touched(files, job) {
     const all = experiences(job.copy.root), code = files.filter((f) => f.endsWith('.blood'));
-    const own = code.map((f) => /^demos\/([^/]+)\//.exec(f)?.[1]).filter(Boolean);
-    const shared = code.some((f) => f.startsWith('engine/')) ? [job.experience, ...this.#bridge.peers.map((p) => p.experience)] : [];
+    const own = code.map(worldOf).filter(Boolean);
+    const shared = code.some((f) => f.startsWith('engine/')) ? [job.experience, ...this.#bridge.peers.map((p) => this.#bridge.codeOf(p))] : [];
     return [...new Set([...own, ...shared])].filter((n) => all.includes(n));
   }
 
@@ -362,7 +384,7 @@ export class Jobs {
     return this.#alone(async () => {
       let files;
       try { files = await this.#copy(job).takeBack((file, text) => { if (file.endsWith('.blood')) this.#bridge.wroteFile(file, text); }); } catch (e) { throw e instanceof CopyFault ? new ToolFault(e.message) : e; }
-      const open = new Set(this.#bridge.peers.map((p) => p.experience)), names = new Set(files.map((f) => /^demos\/([^/]+)\//.exec(f)?.[1]));
+      const open = new Set(this.#bridge.peers.map((p) => this.#bridge.codeOf(p))), names = new Set(files.map(worldOf));
       const failed = [];
       for (const name of open) if (names.has(name) || files.some((f) => f.startsWith('engine/'))) { const r = await this.#bridge.rebuild(name); if (!r.ok) failed.push(r.diagnostics); }
       job.set('undone');
@@ -433,6 +455,6 @@ export class Jobs {
 /** The first turn of a job: the task, then all that the agent it comes from was given. */
 function jobPrompt(job, { pointing, world, code }) {
   const said = job.message.text === job.task ? '' : `What they said themselves:\n${job.message.text}\n\n`;
-  return `The person wants this done in the background, "${job.title}":\n${job.task}\n\n${said}${job.before ? `The end of the conversation it comes from:\n${job.before}\n\n` : ''}${code ? `${code}\n\n` : ''}Where they were and what they pointed at, from the running world:\n${fromWorld({ experience: `demos/${job.experience}`, ...(world ? { world } : {}), pointing: pointing ?? job.message.pointing }).text}`;
+  return `The person wants this done in the background, "${job.title}":\n${job.task}\n\n${said}${job.before ? `The end of the conversation it comes from:\n${job.before}\n\n` : ''}${code ? `${code}\n\n` : ''}Where they were and what they pointed at, from the running world:\n${fromWorld({ experience: folderOf(job.experience, job.copy.root), ...(world ? { world } : {}), pointing: pointing ?? job.message.pointing }).text}`;
 }
 

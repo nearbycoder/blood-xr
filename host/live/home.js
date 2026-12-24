@@ -63,6 +63,15 @@ export class HomeShelf extends Shelf {
     if (card?.step) await ask(`/${id}?since=${card.step}`, { method: 'DELETE' }).catch(() => {});
   }
 
+  /**
+   * Has the server put back the code that one had as the build `source`, '' for before it had any of its own.
+   * Resolves to the build that it is now, or null if that can't be done.
+   */
+  async code(id, source) {
+    const r = await ask(`/${id}/code?source=${encodeURIComponent(source)}`, { method: 'POST', body: '{}', signal: AbortSignal.timeout(180_000) }).catch(() => null);
+    return r?.ok ? (await r.json()).source : null;
+  }
+
   async versions(id) {
     await this.#versions(id).catch((error) => this.#away(error));
     return super.versions(id);

@@ -52,17 +52,24 @@ export class HomeWorlds {
     renameSync(making, file);
   }
 
-  #card(id) { return this.#brief(this.#file(id), ({ changed, gone }) => ({ id, changed, ...(gone && { gone }) })); }
+  #card(id) { return this.#brief(this.#file(id), ({ changed, gone, name, start, source }) => ({ id, changed, ...(gone && { gone }), name, start, source })); }
 
   /** `{ id, changed, gone }` of each. `gone` is when it was thrown away. */
   list() {
     return this.#names(this.#folder).filter(isId).flatMap((id) => {
       const card = this.#card(id);
       if (!card) return [];
-      if (!(card.gone < Date.now() - REMEMBERED)) return [card];
+      const { changed, gone } = card;
+      if (!(gone < Date.now() - REMEMBERED)) return [{ id, changed, ...(gone && { gone }) }];
       this.#delete(id);
       return [];
     });
+  }
+
+  /** `{ id, name, gone, sources }` of each that starts from `start`. `sources` are the builds it and its versions had. */
+  from(start) {
+    return this.list().map(({ id }) => this.#card(id)).filter((w) => w.start === start)
+      .map(({ id, name, gone, source }) => ({ id, name, gone, sources: [source ?? '', ...this.#sources(id)] }));
   }
 
   /** The text of one, or null. */
@@ -98,11 +105,15 @@ export class HomeWorlds {
   // ── Versions of one ──────────────────────────────────────────────────────────────────────────
 
   /** `{ id, name, at, gone }` of each. Those that are `gone` were removed, and only say so. */
-  versions(id) {
+  versions(id) { return this.#versionFiles(id).map(({ source: _, ...v }) => v); }
+
+  #versionFiles(id) {
     const folder = this.#versions(id);
     return this.#names(folder).filter((f) => f.endsWith('.json') && isId(f.slice(0, -5)))
-      .flatMap((f) => this.#brief(join(folder, f), ({ name, at, gone }) => ({ id: f.slice(0, -5), name, at, ...(gone && { gone: true }) })) ?? []);
+      .flatMap((f) => this.#brief(join(folder, f), ({ name, at, gone, source }) => ({ id: f.slice(0, -5), name, at, ...(gone && { gone: true }), source })) ?? []);
   }
+
+  #sources(id) { return this.#versionFiles(id).map(({ source }) => source ?? ''); }
 
   version(id, which) { try { return readFileSync(join(this.#versions(id), `${which}.json`), 'utf8'); } catch { return null; } }
 
@@ -113,8 +124,8 @@ export class HomeWorlds {
     const file = join(this.#versions(id), `${which}.json`);
     if (value.gone) this.#write(file, { id: which, at: value.at, name: '', gone: true });
     else {
-      const { changes, code, saves, stand } = checked({ ...value, v: 1, start: 'blank' });
-      this.#write(file, { id: which, name: line(value.name, MOST.name), at: value.at, changes, code, saves, stand });
+      const { changes, code, saves, stand, source } = checked({ ...value, v: 1, start: 'blank' });
+      this.#write(file, { id: which, name: line(value.name, MOST.name), at: value.at, changes, code, saves, stand, source });
     }
     // The oldest make room, as they do on the device.
     const all = this.versions(id).sort((a, b) => b.at - a.at);

@@ -4,7 +4,7 @@
 // A world is a page of this site with `#world=` and its id behind it, so it is gone to like any other:
 // inside a headset, by the browser's back button, after a reload and from a link.
 import { ExperienceError } from '../core.js';
-import { homeOf, nowAt, settle, startOf, worldsAt } from '../navigate.js';
+import { homeOf, nowAt, placeOf, settle, startOf, worldsAt } from '../navigate.js';
 import { BLANK, MOST, WorldFault, ago, alike, asOf, begin, card, empty, isStart, line, newId, read, versionOf } from './format.js';
 import { bring, fileName, pack } from './file.js';
 import { Shelf } from './shelf.js';
@@ -35,8 +35,8 @@ function lastOf(world) {
   try {
     const text = localStorage.getItem(key);
     if (!text) return null;
-    const { since, changes, code, saves } = JSON.parse(text);
-    if (since.includes(world.changed)) return read({ ...world, changes, code, saves });
+    const { since, changes, code, saves, start, from, source } = JSON.parse(text);
+    if (since.includes(world.changed)) return read({ ...world, changes, code, saves, ...(source && { start, from, source }) });
   } catch { /* it is no use */ }
   forget(key);
   return null;
@@ -60,6 +60,17 @@ class Own {
   get name() { return this.world.name; }
   /** What it is called and for, without its contents. */
   get card() { const { picture, ...rest } = card(this.world); return rest; }
+
+  /** It runs the build `source` of code of its own from now on, called `start`. It began from the world `from`. */
+  runs({ start, from, source }) {
+    const { world } = this;
+    if (world.start === start && world.source === source) return;
+    const moved = world.start !== start;
+    Object.assign(world, { start, from, source });
+    this.#built = true;
+    this.soon();
+    if (moved) this.#worlds.moved(this, '', true);
+  }
 
   // ── What host/edit keeps, in the shape of its own `Store` ────────────────────────────────────
 
@@ -131,8 +142,8 @@ class Own {
    * also put where that takes no waiting. `take` finds it there.
    */
   #jot() {
-    const { changes, code, saves, changed } = this.world;
-    try { localStorage.setItem(late(this.id), JSON.stringify({ since: [this.#since, changed], changes, code, saves })); } catch { /* the other way may still do */ }
+    const { changes, code, saves, changed, start, from, source } = this.world;
+    try { localStorage.setItem(late(this.id), JSON.stringify({ since: [this.#since, changed], changes, code, saves, start, from, source })); } catch { /* the other way may still do */ }
   }
 
   /** Writes what isn't written yet, both ways, since the page may be going. */
@@ -203,7 +214,7 @@ class Own {
     this.#versioned = performance.now();
     const now = structuredClone(versionOf(this.world, name));
     const add = (list) => {
-      if (!name) return list.some((v) => alike(v, now)) || (empty(now.changes) && !Object.keys(now.saves).length) ? list : [now, ...list];
+      if (!name) return list.some((v) => alike(v, now)) || (empty(now.changes) && !Object.keys(now.saves).length && !now.source) ? list : [now, ...list];
       if (list.filter((v) => v.name).length >= MOST.versions) throw new WorldFault(`There are ${MOST.versions} versions with a name already. Throw one away first.`);
       return [now, ...list.filter((v) => v.name.toLowerCase() !== name.toLowerCase())];
     };
@@ -228,8 +239,8 @@ class Own {
   }
 }
 
-/** What a version is called: its name, or when it was, to the minute. */
-export const label = ({ name, at }) => name || new Date(at).toISOString().slice(0, 16);
+/** What a version is called: its name, or when it was. To the second, because new code can come twice in a minute. */
+export const label = ({ name, at }) => name || new Date(at).toISOString().slice(0, 19);
 
 /** The one of `all` that `which` means: its id, its name, or part of it that only one has. */
 function pick(all, which, none) {
@@ -277,9 +288,9 @@ export class Worlds {
     let world;
     await this.shelf.sync();
     try { world = await this.shelf.get(id); } catch (error) { throw new ExperienceError('world', error.message, error); }
-    if (!world || !from.pathname.endsWith(`/${world.start}.wasm`)) throw new ExperienceError('world', 'That world isn\'t kept in this browser.');
+    const last = world && lastOf(world), start = (last ?? world)?.start;
+    if (!world || !from.pathname.endsWith(`/${start}.wasm`)) throw Object.assign(new ExperienceError('world', 'That world isn\'t kept in this browser.'), { start });
     const own = new Own(this, world);
-    const last = lastOf(world);
     if (last) {
       own.world = last;
       own.soon();
@@ -354,7 +365,8 @@ export class Worlds {
       const now = edit.now() ?? own?.store.read() ?? { changes: {}, code: '' };
       await own?.flush();
       const world = begin({ name: await this.shelf.freeName(wanted || `My ${start}`), named: Boolean(wanted), about: own?.world.about ?? '', start });
-      Object.assign(world, { changes: empty(now.changes) ? {} : now.changes, code: now.code, saves: { ...app.saves() } });
+      const { from, source } = own?.world ?? {};
+      Object.assign(world, { changes: empty(now.changes) ? {} : now.changes, code: now.code, saves: { ...app.saves() }, ...(from && { from, source }) });
       await this.#keep(world);
       own = new Own(this, world);
       app.world = own;
@@ -393,6 +405,14 @@ export class Worlds {
 
   async dropVersion(id) { await this.shelf.changeVersions(this.#open('no version').id, (list) => list.filter((v) => v.id !== id)); }
 
+  /** Keeps how the open world is now as a version, because its code is about to be another. */
+  async before(own) {
+    const edit = await this.app.editor();
+    this.app.keepNow();
+    edit.settle();
+    await own.version();
+  }
+
   /** Has everything that was changed until now in `own.world`, and written. */
   async #settled(own) {
     const edit = await this.app.editor();
@@ -405,7 +425,7 @@ export class Worlds {
 
   /**
    * Makes the open world what it was at a version, by its id, its name, part of it, or when it was. How it
-   * is now is kept as a version first, so this can be undone the same way. Resolves to the version's label.
+   * is now is kept as a version first, so this can be undone the same way. Resolves to `{ to, until }`, the labels of both.
    */
   async back(which) {
     const own = this.#open('nothing to go back to');
@@ -417,7 +437,14 @@ export class Worlds {
     if (!found) throw new WorldFault(`Say which: ${(near.length ? near : all).slice(0, 12).map((v) => `"${label(v)}"`).join(', ')}.`);
     await this.#settled(own);
     await own.version();
+    const until = (await this.shelf.versions(own.id)).find((v) => alike(v, own.world));
     const next = asOf(own.world, found);
+    // Its code first. If that can't be had any more, nothing has changed.
+    if ((own.world.source ?? '') !== (next.source ?? '') && own.world.from) {
+      const now = await this.shelf.code?.(own.id, next.source ?? '');
+      if (!now) throw new WorldFault('The code this world had then can\'t be brought back, so it stays as it is.');
+      next.source = now;
+    }
     own.shut();
     try {
       const since = own.world.changed;
@@ -428,7 +455,7 @@ export class Worlds {
       throw error;
     }
     await this.#again(own, true);
-    return label(found);
+    return { to: label(found), until: until ? label(until) : null };
   }
 
   /** Opens the open world once more, as it is on the shelf. If that fails, what is here counts if it is `ours`. */
@@ -436,8 +463,12 @@ export class Worlds {
     const { app } = this;
     own.shut();
     try {
-      const { name } = (await this.shelf.cards()).find((w) => w.id === own.id) ?? own;
-      if (!(await app.open(app.url, { base: app.base, name, world: own.id }))) throw new WorldFault('Another world was opened in the meantime.');
+      const { name, start } = (await this.shelf.cards()).find((w) => w.id === own.id) ?? own.world;
+      // On another device it may have got code of its own.
+      const moved = start !== startOf(app);
+      const [url, base] = moved ? [new URL(`${start}.wasm`, app.url), new URL(`${start}/`, worldsAt).href] : [app.url, app.base];
+      if (!(await app.open(url, { base, name, world: own.id }))) throw new WorldFault('Another world was opened in the meantime.');
+      if (moved) this.moved(app.world, '', true);
     } catch (error) {
       if (app.world === own) own.reopen(ours);
       throw error;
@@ -484,7 +515,7 @@ export class Worlds {
     const { id } = await this.find(which);
     if (this.app.world?.id === id) await this.#settled(this.app.world);
     const world = await this.shelf.get(id);
-    return { name: fileName(world.name), text: pack(world) };
+    return { name: fileName(world.name), text: pack(world), note: world.from ? ' It holds what was built, but not the code of its own that this world has, which stays on your computer.' : '' };
   }
 
   /** Puts the worlds in some files on the shelf. Resolves to a sentence that says which, and what was wrong with others. */
@@ -524,8 +555,9 @@ export class Worlds {
     own?.shut();
     await this.shelf.remove(found.id);
     if (own) {
-      const to = own.world.start === BLANK ? homeOf(app) : new URL(`${own.world.start}/`, worldsAt);
-      await settle(app, to ?? new URL(`${own.world.start}/`, worldsAt), { replace: true });
+      const start = own.world.from ?? own.world.start;
+      const to = start === BLANK ? homeOf(app) : null;
+      await settle(app, to ?? new URL(`${start}/`, worldsAt), { replace: true });
     }
     return found;
   }
@@ -554,7 +586,7 @@ export class Worlds {
    * know next.
    */
   async do({ do: what, world, version, ...rest }) {
-    const brief = ({ name, about, start, changed }) => ({ name, ...(about && { about }), starts_from: start, changed: new Date(changed).toISOString().slice(0, 16) });
+    const brief = ({ name, about, start, from, changed }) => ({ name, ...(about && { about }), starts_from: from ?? start, ...(from && { has_its_own_code: true }), changed: new Date(changed).toISOString().slice(0, 16) });
     const lasts = () => (this.shelf.lasting ? {} : { note: NOTES.passing });
     if (what === 'list') {
       const [all, versions, thrown] = [await this.list(), await this.versions(), await this.thrown()];
@@ -570,7 +602,10 @@ export class Worlds {
       const saved = brief(await this.save(rest));
       return { saved, ...(version && { version: await this.keepVersion(version) }), ...lasts() };
     }
-    if (what === 'back') return { back_to: await this.back(version ?? ''), note: 'How it was until now is a version too.' };
+    if (what === 'back') {
+      const { to, until } = await this.back(version ?? '');
+      return { back_to: to, ...(until && { until_now: until, note: 'How it was until now is that version, to go back to.' }) };
+    }
     const which = world ?? this.app.world?.id ?? '';
     if (what === 'copy') return { copied_to: brief(await this.copy(which, rest.name)), they: 'are still where they were' };
     if (what === 'rename') return { renamed: brief(await this.rename(which, rest.name)) };
@@ -588,8 +623,18 @@ export class Worlds {
     return (await this.shelf.cards()).some((w) => w.id === id && !w.gone);
   }
 
+  /**
+   * The folder that a world starts from now, or null if it is gone. An address that somebody kept, or goes back
+   * to, may be from before it had code of its own.
+   */
+  async placeOf(id) {
+    if (!(await this.has(id))) return null;
+    const world = await this.shelf.get(id).catch(() => null);
+    return world && (lastOf(world) ?? world).start;
+  }
+
   /** Gets one ready that somebody in a headset seems about to go to. Without an `id` it is one that is yet to be made. */
-  expect({ start, id }) { this.app.expect(new URL(id ? `${start}/#world=${id}` : `${start}/`, worldsAt), true); }
+  expect({ start, id }) { this.app.expect(id ? placeOf(id, start) : new URL(`${start}/`, worldsAt), true); }
 
   /** What the headset's menu says somebody points at. */
   async soon(link) { (await this.#inMenu()).soon(link); }
@@ -632,13 +677,13 @@ export class Worlds {
   }
 
   async #go({ id, start, name }) {
-    if (!(await settle(this.app, new URL(`${start}/#world=${id}`, worldsAt), { name }))) throw new WorldFault('They turned back on the way there.');
+    if (!(await settle(this.app, placeOf(id, start), { name }))) throw new WorldFault('They turned back on the way there.');
   }
 
-  /** The world on the page has another id or name now. */
-  moved(own, note = '') {
+  /** The world on the page has another id or name now. With `folder` it starts from another world too. */
+  moved(own, note = '', folder = false) {
     if (this.app.world !== own) return;
-    nowAt(new URL(`${own.world.start}/#world=${own.id}`, worldsAt), own.name);
+    nowAt(placeOf(own.id, own.world.start), own.name, folder);
     this.app.tellWorld(note);
   }
 

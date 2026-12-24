@@ -2,7 +2,7 @@
 import { cpSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { blood, readable, root } from './build.mjs';
+import { APART, blood, ownWorlds, readable, root } from './build.mjs';
 
 const folder = join(root, 'templates');
 
@@ -12,13 +12,21 @@ export const templates = () => readdirSync(folder, { withFileTypes: true }).filt
 const TAKEN = new Set(`bxr break const continue else ensures enum false fn for if let loop match math move mut namespace priv region
   requires return self std struct template test true while`.split(/\s+/));
 
-/** Why `name` can't be used, or null. */
-export function refuse(name) {
-  if (!name) return 'Give it a name: node tools/new.mjs apple-cart';
+/** Why nothing can be called `name`, or null. */
+export function refused(name) {
   if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(name) || name.length > 40) {
     return `"${name}" won't work as a name. Use up to 40 lowercase letters, digits and single dashes, starting with a letter: apple-cart`;
   }
-  if (TAKEN.has(name)) return `"${name}" already means something in Blood. Pick another name.`;
+  if (TAKEN.has(name) || APART.includes(name)) return `"${name}" already means something in Blood. Pick another name.`;
+  return null;
+}
+
+/** Why `name` can't be used for a new experience, or null. */
+export function refuse(name) {
+  if (!name) return 'Give it a name: node tools/new.mjs apple-cart';
+  const no = refused(name);
+  if (no) return no;
+  if (ownWorlds().includes(name)) return `worlds/${name} is somebody's own world already.`;
   if (existsSync(join(root, 'demos', name))) return `demos/${name} already exists.`;
   return null;
 }

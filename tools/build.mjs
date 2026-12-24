@@ -37,16 +37,27 @@ export const BROWSER = 'browse';
 
 /** Makes a thing of a guess at its shape. It runs beside the live server and not in a page. */
 export const SCULPT = 'sculpt';
-const APART = [MENU, BROWSER, SCULPT];
+export const APART = [MENU, BROWSER, SCULPT];
 
-/** The folder that a name is built from. */
-export const folderOf = (name) => (APART.includes(name) ? `engine/${name}` : `demos/${name}`);
+/**
+ * Where people's own worlds are that have code of their own, each in a folder like those of demos/. Git leaves
+ * them out, no website gets them, and they are built apart: see apart.mjs and docs/WORLDS.md.
+ */
+export const OWN = 'worlds';
 
-async function run(command, args) {
+/** The names of those. */
+export function ownWorlds(at = root) {
+  try { return readdirSync(join(at, OWN)).filter((d) => existsSync(join(at, OWN, d, 'package.blood'))).sort(); } catch { return []; }
+}
+
+/** The folder that a name is built from, in the project or the copy of it at `at`. */
+export const folderOf = (name, at = root) => (APART.includes(name) ? `engine/${name}` : existsSync(join(at, OWN, name, 'package.blood')) ? `${OWN}/${name}` : `demos/${name}`);
+
+async function run(command, args, cwd = root) {
   let result;
   // Of several compilers that start together, one is sometimes told that another has taken over.
   for (let tries = 0; tries < 4; tries++) {
-    result = await once(command, args);
+    result = await once(command, args, cwd);
     // The packages that all projects on a computer share are away for a moment while another one fetches them.
     if (/cannot read safe package tree/.test(result.text)) await once('blood', ['pkg', 'fetch']);
     else if (!/superseded by a newer owner/.test(result.text)) break;
@@ -54,10 +65,10 @@ async function run(command, args) {
   return result;
 }
 
-function once(command, args) {
+function once(command, args, cwd = root) {
   return new Promise((done) => {
     let text = '';
-    const child = spawn(command, args, { cwd: root, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd, env: { ...toolEnv(), NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.on('data', (d) => (text += d));
     child.stderr.on('data', (d) => (text += d));
     child.on('error', (e) => done({ ok: false, missing: e.code === 'ENOENT', text: e.message }));
@@ -66,8 +77,8 @@ function once(command, args) {
 }
 
 /** Runs the `blood` command. Resolves to `{ ok, missing, text }`. */
-export async function blood(args) {
-  const result = await run('blood', args);
+export async function blood(args, cwd = root) {
+  const result = await run('blood', args, cwd);
   if (result.missing) result.text = 'The `blood` compiler was not found. README.md says how to install it.';
   return result;
 }
@@ -136,9 +147,10 @@ export async function build(name, { out = join(root, 'dist', `${name}.wasm`), pu
   const fresh = `${out}.fresh`;
   const names = symbols ? ['--symbols'] : [];
   // publish.mjs compiles a copy of the source and waits for it, so it gets a process of its own.
+  const apart = !publish && folderOf(name).startsWith(`${OWN}/`) ? await (await import('./apart.mjs')).stage(root, name) : null;
   const { ok, text } = publish
     ? await run(process.execPath, [join(root, 'tools/live/publish.mjs'), name, fresh, ...(edit ? ['--edit'] : []), ...names])
-    : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh]);
+    : await blood(['build', folderOf(name), '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...names, '-o', fresh], apart?.cwd).finally(() => apart?.done());
   const ms = () => Math.round(performance.now() - started);
   // Under a compiler error, publish.mjs adds where in itself it stopped.
   if (!ok) return { ok, name, ms: ms(), diagnostics: readable(text.split(/\n(?:file|node):/)[0]) };
@@ -228,7 +240,7 @@ async function main(args) {
   }
   if (options.jobs !== undefined && !(Number.isInteger(options.jobs) && options.jobs > 0)) return '--jobs takes a whole number above 0.';
   const all = experiences();
-  const unknown = names.filter((n) => !APART.includes(n) && !all.includes(n));
+  const unknown = names.filter((n) => !APART.includes(n) && !all.includes(n) && !ownWorlds().includes(n));
   if (unknown.length) return `There is no demos/${unknown[0]}. Experiences: ${all.join(', ')}.`;
   const wanted = [...new Set([...(names.length ? names : all), MENU])];
   const wide = Math.max(...wanted.map((n) => n.length)) + (options.publish ? ', to change by hand'.length : 0);
