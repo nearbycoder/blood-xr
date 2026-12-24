@@ -3,7 +3,7 @@
 // The town from straight above, north at the top, for the shade that lights it (SHADE_TOWN in
 // engine/abi/abi.blood). Red is the light of lamps and windows on the ground, green how much of the moon
 // and the sky gets down there, and blue how paved it is. The game itself says what is where: see
-// bake.blood. Run it again after moving a house, a lamp or a fir, which a test in tests.blood notices.
+// bake.blood. Run it again after moving a house, a lamp or a fir, which a test in folk_tests.blood notices.
 // It needs cwebp, and takes under a minute on a laptop.
 import { execFileSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
