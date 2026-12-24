@@ -75,6 +75,14 @@ async function press(page, x, y) {
   await page.waitForTimeout(500);
 }
 
+/** How near `o` comes to the way from one place to another, in heights of the page. */
+function nearness(o, from, to) {
+  const wide = WIDTH / HEIGHT, [ax, ay, bx, by, px, py] = [from.x * wide, from.y, to.x * wide, to.y, o.x * wide, o.y];
+  const long = (bx - ax) ** 2 + (by - ay) ** 2;
+  const u = long ? Math.min(1, Math.max(0, ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / long)) : 0;
+  return Math.hypot(ax + u * (bx - ax) - px, ay + u * (by - ay) - py);
+}
+
 /** One quick swing through an organ. */
 async function swingAt(page, o) {
   await page.mouse.move((o.x - 0.07) * WIDTH, (o.y + 0.02) * HEIGHT);
@@ -143,11 +151,13 @@ test('a visitor plays a classic round with the mouse, from the menu to the resul
   await until(page, 'Playing (Classic, 3 lives left)');
 
   const from = Date.now();
+  // The blade cuts wherever the mouse goes, so a mine on the way to an organ ends the round as well.
+  let blade = { x: 0.5, y: 0.296 };
   while (Date.now() - from < 14_000) {
     const seen = await page.evaluate(() => window.look());
     const bad = seen.filter((o) => o.bad);
-    const next = seen.find((o) => !o.bad && o.y > 0.05 && o.y < 0.62 && o.x > 0.05 && o.x < 0.95 && !bad.some((b) => Math.abs(b.x - o.x) < 0.17 && Math.abs(b.y - o.y) < 0.2));
-    if (next) await swingAt(page, next); else await page.waitForTimeout(12);
+    const next = seen.find((o) => !o.bad && o.y > 0.05 && o.y < 0.62 && o.x > 0.05 && o.x < 0.95 && !bad.some((b) => (Math.abs(b.x - o.x) < 0.17 && Math.abs(b.y - o.y) < 0.2) || nearness(b, blade, o) < 0.2));
+    if (next) { await swingAt(page, next); blade = { x: next.x + 0.08, y: next.y - 0.024 }; } else await page.waitForTimeout(12);
   }
   const played = await said(page);
   t.diagnostic(played);

@@ -182,7 +182,7 @@ export class Reloader {
       this.#left = 0;
       const when = !safe ? 'from the beginning' : this.#trial > 0 ? 'as it was before the last edits' : 'as it was soon after the last edit';
       this.#trial = 0;
-      return `${text} It was started again ${when}. Undo history starts afresh.`;
+      return `${text} It was started again ${when}.`;
     } catch {
       return null;
     }

@@ -1,0 +1,443 @@
+/// Takes undo and redo along into new code.
+///
+/// A step names things by their handles, and holds values of the code it was made in. Neither means
+/// anything in another build. So each thing is written down as what it was at the start, like the changes
+/// themselves (see same.blood), and a value that was the code's own is written down as just that. Undoing
+/// it then leads to what the new code has there, and not to what the old one had.
+///
+/// Things that edits made and that are gone again are in some step too, or undo couldn't bring them back.
+/// Those are made once more, so that their steps have something to name, and taken away before anybody
+/// sees them.
+namespace bxr.live
+
+/// A step that new code left nothing of. Who made it is told when they next go back or forward.
+struct Dropped { by: str, label: str }
+
+/// Fields in which a value of the new code stands, instead of what somebody had changed there.
+@derive(Copy)
+struct Left { e: bxr.Entity, mask: u32 }
+
+@derive(Copy)
+struct LeftMaterial { id: bxr.MaterialId, mask: u32 }
+
+/// Fields of the light that differ, as bits.
+fn env_changes(a: bxr.Env, b: bxr.Env) -> u32 {
+    let m: u32 = 0
+    for i in 0..ENV_FIELDS { if env_field(a, i) != env_field(b, i) { m = m | 1u32 << i.to_u32() } }
+    m
+}
+
+/// What became of steps that new code left nothing of, once for whoever made them. "" when there are none.
+fn Live.gone_steps(mut l: Live, o: Whose) -> str {
+    //+agent
+    let n: u64 = 0
+    let i = l.dropped.len()
+    while i > 0 {
+        i -= 1
+        let mine = if o.by is .Some(by) { l.dropped[i].by == by } else { true }
+        if mine { n += 1; let _ = l.dropped.remove(i) ?? Dropped { by: "", label: "" } }
+    }
+    if n == 0 { return "" }
+    return "${if n == 1 { "One change" } else { "$n changes" }} from before the new code can't be taken back or done again: what was changed isn't there any more, or the new code has its own value for it."
+    //-agent
+    ""
+}
+
+//+agent
+/// The mesh of what a model hangs on, which is made when the first model is.
+const ROOT: str = "model root"
+
+// ── Writing ────────────────────────────────────────────────────────────────────────────────────
+
+fn Live.has_past(l: Live) -> bool { l.undo.len() + l.redo.len() + l.dropped.len() > 0 }
+
+/// Whether some step is about `e`, or about something on it.
+fn Live.recalls(l: Live, e: bxr.Entity) -> bool {
+    for s in l.undo { if step_names(s, e) { return true } }
+    for s in l.redo { if step_names(s, e) { return true } }
+    false
+}
+
+priv fn step_names(s: Step, one: bxr.Entity) -> bool {
+    for c in s.changes {
+        let hit = match c {
+            .Edited { e, before, after } => e == one || before.parent == .Some(one) || after.parent == .Some(one)
+            .Spawned { e, look } => e == one || look.parent == .Some(one)
+            .Removed { e, look } => e == one || look.parent == .Some(one)
+            .Model { e, .. } => e == one
+            .Does { e, .. } => e == one
+            .Material { .. } | .Env { .. } | .Workshop { .. } => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+fn Live.recalls_material(l: Live, id: bxr.MaterialId) -> bool {
+    for s in l.undo { if step_wears(s, id) { return true } }
+    for s in l.redo { if step_wears(s, id) { return true } }
+    false
+}
+
+priv fn step_wears(s: Step, one: bxr.MaterialId) -> bool {
+    for c in s.changes {
+        let hit = match c {
+            .Edited { before, after, .. } => before.material != after.material && (before.material == one || after.material == one)
+            .Spawned { look, .. } => look.material == one
+            .Removed { look, .. } => look.material == one
+            .Material { id, .. } => id == one
+            .Model { .. } | .Env { .. } | .Workshop { .. } | .Does { .. } => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// How `e` was when it was last there.
+priv fn Live.last_look(l: Live, one: bxr.Entity) -> Option<Look> {
+    let found: Option<Look> = .None
+    for s in l.undo { for c in s.changes { if c is .Removed { e, look } { if e == one { found = .Some(look.clone()) } } } }
+    for s in l.redo { for c in s.changes { if c is .Spawned { e, look } { if e == one { found = .Some(look.clone()) } } } }
+    found
+}
+
+/// What edits made is known by a number: first those of `owned`, then the painted surfaces.
+priv fn Live.put_who(l: Live, mut o: std.json.Writer, e: bxr.Entity) {
+    o.begin_object()
+    let i = l.edit_number(e)
+    if i != NOWHERE { o.field_u64("added", i) } else {
+        let at = l.start_of(e)
+        if at != NOWHERE { put_print(mut o, l.known.prints[at]) }
+    }
+    o.end_object()
+}
+
+fn Live.edit_number(l: Live, e: bxr.Entity) -> u64 {
+    for i in 0..l.owned.len() { if l.owned[i] == e { return i } }
+    for i in 0..l.patches.len() { if l.patches[i].e == e { return l.owned.len() + i } }
+    NOWHERE
+}
+
+/// Things that edits made, that are gone, and that some step can bring back.
+fn Live.put_gone(l: Live, mut o: std.json.Writer, w: bxr.World) {
+    for i in 0..l.owned.len() {
+        let e = l.owned[i]
+        if w.alive(e) || !l.recalls(e) { continue }
+        o.begin_object()
+        o.field_u64("number", i)
+        o.field_bool("gone", true)
+        if l.last_look(e) is .Some(k) {
+            if w.mesh_name(k.mesh) != ROOT { o.field_str("mesh", l.mesh_ref(w, l.whole_mesh(e, k.mesh))) }
+        }
+        o.end_object()
+    }
+}
+
+fn Live.put_gone_patch(l: Live, mut o: std.json.Writer, w: bxr.World, i: u64) {
+    if !l.lasts(l.patches[i].on) || !l.recalls(l.patches[i].e) { return }
+    o.begin_object()
+    l.put_place(mut o, w, i)
+    o.field_u64("number", l.owned.len() + i)
+    o.field_bool("gone", true)
+    o.end_object()
+}
+
+/// Descriptions of models are long, and one step ends with what the next begins with.
+priv fn text_number(mut texts: Vec<str>, s: str) -> u64 {
+    for i in 0..texts.len() { if texts[i] == s { return i } }
+    texts.push(s.clone())
+    texts.len() - 1
+}
+
+fn Live.put_past(l: Live, mut o: std.json.Writer, w: bxr.World) {
+    let texts: Vec<str> = []
+    o.key("past")
+    o.begin_object()
+    o.field_u64("steps_made", l.steps_made)
+    o.key("undo")
+    o.begin_array()
+    for s in l.undo { l.put_step(mut o, w, s, mut texts) }
+    o.end_array()
+    o.key("redo")
+    o.begin_array()
+    for s in l.redo { l.put_step(mut o, w, s, mut texts) }
+    o.end_array()
+    o.key("dropped")
+    o.begin_array()
+    for d in l.dropped { o.begin_object(); o.field_str("by", d.by); o.field_str("label", d.label); o.end_object() }
+    o.end_array()
+    o.key("texts")
+    o.begin_array()
+    for s in texts { o.str(s) }
+    o.end_array()
+    o.end_object()
+}
+
+priv fn Live.put_step(l: Live, mut o: std.json.Writer, w: bxr.World, s: Step, mut texts: Vec<str>) {
+    o.begin_object()
+    o.field_u64("n", s.n)
+    o.field_str("label", s.label)
+    o.field_str("by", s.by)
+    o.field_u64("gone", s.gone)
+    o.key("changes")
+    o.begin_array()
+    for c in s.changes {
+        if idle(c) { continue }
+        o.begin_object()
+        match c {
+            .Edited { e, before, after } => {
+                o.key("edited")
+                l.put_who(mut o, e)
+                let mask = differs(before, after)
+                l.put_side(mut o, w, "was", e, before, mask)
+                l.put_side(mut o, w, "now", e, after, mask)
+            }
+            .Spawned { e, look } => { o.key("spawned"); l.put_who(mut o, e); l.put_whole(mut o, w, e, look) }
+            .Removed { e, look } => { o.key("removed"); l.put_who(mut o, e); l.put_whole(mut o, w, e, look) }
+            .Material { id, before, after } => {
+                o.field_str("material", l.material_ref(w, id))
+                let mask = material_fields(before, after)
+                l.put_material_side(mut o, "was", id, before, mask)
+                l.put_material_side(mut o, "now", id, after, mask)
+            }
+            .Env { before, after } => {
+                o.key("env")
+                o.begin_array()
+                let mask = env_changes(before, after)
+                for i in 0..ENV_FIELDS {
+                    if (mask >> i.to_u32() & 1) == 0 { continue }
+                    o.begin_array()
+                    o.u64(i)
+                    for v in [env_field(before, i), env_field(after, i)] {
+                        o.bool(v.distance(env_field(l.sky, i)) < 0.0001)
+                        put_fine_list(mut o, v)
+                    }
+                    o.end_array()
+                }
+                o.end_array()
+            }
+            .Workshop { before, after } => { o.key("workshop"); put_texts(mut o, mut texts, before, after) }
+            .Model { e, before, after } => {
+                o.key("model")
+                l.put_who(mut o, e)
+                o.key("texts")
+                put_texts(mut o, mut texts, before, after)
+            }
+            .Does { e, before, after } => {
+                o.key("does")
+                l.put_who(mut o, e)
+                o.key("texts")
+                put_texts(mut o, mut texts, before, after)
+            }
+        }
+        o.end_object()
+    }
+    o.end_array()
+    o.end_object()
+}
+
+priv fn put_texts(mut o: std.json.Writer, mut texts: Vec<str>, before: str, after: str) {
+    o.begin_array()
+    o.u64(text_number(mut texts, before))
+    o.u64(text_number(mut texts, after))
+    o.end_array()
+}
+
+/// One side of a change. The fields in "code" were as the code had set them up.
+priv fn Live.put_side(l: Live, mut o: std.json.Writer, w: bxr.World, side: str, e: bxr.Entity, k: Look, mask: u32) {
+    let i = if l.edit_number(e) == NOWHERE { l.start_of(e) } else { NOWHERE }
+    let code = if i == NOWHERE { 0u32 } else { same(k, l.starts[i].look, mask) }
+    let to = k.clone()
+    to.mesh = l.whole_mesh(e, k.mesh)
+    o.key(side)
+    o.begin_object()
+    o.field_u64("code", code.to_u64())
+    l.put_look(mut o, w, to, mask & ~code)
+    o.end_object()
+}
+
+/// All of a thing that comes or goes. A painted surface is cut again, and a model's root is made with it, so
+/// those don't say what they are made of.
+priv fn Live.put_whole(l: Live, mut o: std.json.Writer, w: bxr.World, e: bxr.Entity, k: Look) {
+    let to = k.clone()
+    to.mesh = l.whole_mesh(e, k.mesh)
+    let mask = POS | ROT | SCALE | COLOR | PARAM | SHOWN | MESH | MATERIAL | NAME | FIRM | if k.parent is .Some(_) { PARENT } else { 0u32 }
+    if l.patch_of(e) { mask = mask & ~MESH }
+    if w.mesh_name(k.mesh) == ROOT { mask = mask & ~(MESH | MATERIAL) }
+    o.key("look")
+    o.begin_object()
+    l.put_look(mut o, w, to, mask)
+    o.end_object()
+}
+
+priv fn Live.put_material_side(l: Live, mut o: std.json.Writer, side: str, id: bxr.MaterialId, m: bxr.Material, mask: u32) {
+    let i = id.raw.to_u64()
+    let code = if i < l.materials.len() { mask & ~material_fields(m, l.materials[i]) } else { 0u32 }
+    o.key(side)
+    o.begin_object()
+    o.field_u64("code", code.to_u64())
+    put_material_fields(mut o, m, mask & ~code)
+    o.end_object()
+}
+
+// ── Reading ────────────────────────────────────────────────────────────────────────────────────
+
+/// Makes a thing that is gone, for its steps to name. Returns whether this was one.
+fn Live.apply_gone(mut l: Live, mut w: bxr.World, v: std.json.Value, mut added: Vec<Added>, mut gone: Vec<bxr.Entity>) -> bool {
+    if l.bridge is .None || v.get_view("gone") is .None { return false }
+    let number = match v.get_view("number") { .Some(n) => n.as_u64() ?? NOWHERE, .None => NOWHERE }
+    if w.count() >= bxr.MAX_INSTANCES { return true }
+    let e = if v.get_view("mesh") is .Some(_) {
+        let k = nobody().want.clone()
+        let fits = try { (l.read_look(mut w, v, mut k, added)? & MESH) != 0 } catch { Fault { .. } => false }
+        if !fits { return true }
+        w.spawn(k.mesh, k.material, math.Vec3.ZERO)
+    } else { bxr.model.root(mut w, "", math.Vec3.ZERO) }
+    l.owned.push(e)
+    gone.push(e)
+    added.push(Added { number, e })
+    true
+}
+
+fn Live.apply_gone_patch(mut l: Live, mut w: bxr.World, v: std.json.Value, mut added: Vec<Added>, mut gone: Vec<bxr.Entity>) -> bool {
+    if l.bridge is .None || v.get_view("gone") is .None { return false }
+    let number = match v.get_view("number") { .Some(n) => n.as_u64() ?? NOWHERE, .None => NOWHERE }
+    let cut: Option<bxr.Entity> = try { l.paint_place(mut w, v, added, true)? } catch { Fault { .. } => .None }
+    if cut is .Some(e) { gone.push(e); added.push(Added { number, e }) }
+    true
+}
+
+fn Live.recall(mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added], t: Applied) {
+    l.steps_made = match v.get_view("steps_made") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+    let texts: Vec<str> = []
+    if v.get_view("texts") is .Some(all) { for i in 0..all.len() { texts.push(match all.at_view(i) { .Some(s) => s.as_str() ?? "", .None => "" }) } }
+    for i in 0..items(v, "dropped") {
+        let .Some(d) = item(v, "dropped", i) else { continue }
+        l.dropped.push(Dropped { by: text_of(d, "by"), label: text_of(d, "label") })
+    }
+    for back in [true, false] {
+        let key = if back { "undo" } else { "redo" }
+        for i in 0..std.num.min(items(v, key), MAX_UNDO) {
+            let .Some(s) = item(v, key, i) else { continue }
+            let step = Step { label: text_of(s, "label"), changes: [], by: text_of(s, "by"), n: count_of_step(s, "n"), gone: count_of_step(s, "gone") }
+            let .Some(changes) = s.get_view("changes") else { continue }
+            for k in 0..changes.len() {
+                let .Some(c) = changes.at_view(k) else { continue }
+                let one: Option<Change> = try { l.read_change(mut w, c, texts, added, t, back)? } catch { Fault { .. } => .None }
+                match one { .Some(c) => step.changes.push(c), .None => { step.gone += 1 } }
+            }
+            if step.changes.is_empty() && step.gone > 0 { l.dropped.push(Dropped { by: step.by.clone(), label: step.label.clone() }); continue }
+            if back { l.undo.push(step) } else { l.redo.push(step) }
+        }
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(s) => s.as_str() ?? "", .None => "" } }
+priv fn count_of_step(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(n) => n.as_u64() ?? 0, .None => 0 } }
+
+/// None when nothing is left of the change.
+priv fn Live.read_change(
+    mut l: Live, mut w: bxr.World, v: std.json.Value, texts: [str], added: [Added], t: Applied, back: bool,
+) -> Option<Change> fails { Fault } {
+    if v.get_view("edited") is .Some(who) {
+        let e = l.thing(w, who, added) ?? return .None
+        let before = l.read_side(mut w, v, "was", e, added)?
+        let after = l.read_side(mut w, v, "now", e, added)?
+        for x in t.left { if x.e == e { put(mut before, after, x.mask) } }
+        if differs(before, after) == 0 { return .None }
+        return .Some(Change.Edited { e, before, after })
+    }
+    if v.get_view("spawned") is .Some(who) {
+        let e = l.thing(w, who, added) ?? return .None
+        return .Some(Change.Spawned { e, look: l.read_whole(mut w, v, e, added)? })
+    }
+    if v.get_view("removed") is .Some(who) {
+        let e = l.thing(w, who, added) ?? return .None
+        let k = l.read_whole(mut w, v, e, added)?
+        // The new code has made this again, and all that removing it can still do is hide it.
+        if back && l.edit_number(e) == NOWHERE {
+            let hidden = k.clone()
+            hidden.shown = false
+            if !k.shown { return .None }
+            return .Some(Change.Edited { e, before: k, after: hidden })
+        }
+        return .Some(Change.Removed { e, look: k })
+    }
+    if v.get_view("material") is .Some(m) {
+        let id = l.saved_material(w, words(m, "material")?)?
+        let before = l.read_material_side(w, v, "was", id)?
+        let after = l.read_material_side(w, v, "now", id)?
+        for x in t.left_materials { if x.id == id { before = put_fields(after, before, x.mask) } }
+        if material_fields(before, after) == 0 { return .None }
+        return .Some(Change.Material { id, before, after })
+    }
+    if v.get_view("env") is .Some(list) {
+        let before = l.sky
+        let after = l.sky
+        for k in 0..list.len() {
+            let .Some(f) = list.at_view(k) else { continue }
+            if f.len() != 5 { continue }
+            let i = (f.at_view(0) ?? continue).as_u64() ?? ENV_FIELDS
+            if i >= ENV_FIELDS || (t.left_env >> i.to_u32() & 1) != 0 { continue }
+            if !((f.at_view(1) ?? continue).as_bool() ?? true) { before = with_env_field(before, i, vec3(f.at_view(2) ?? continue, "env")?) }
+            if !((f.at_view(3) ?? continue).as_bool() ?? true) { after = with_env_field(after, i, vec3(f.at_view(4) ?? continue, "env")?) }
+        }
+        if env_changes(before, after) == 0 { return .None }
+        return .Some(Change.Env { before, after })
+    }
+    if v.get_view("workshop") is .Some(two) {
+        return .Some(Change.Workshop { before: text_at(texts, two, 0), after: text_at(texts, two, 1) })
+    }
+    if v.get_view("does") is .Some(who) {
+        let e = l.thing(w, who, added) ?? return .None
+        let two = v.get_view("texts") ?? return .None
+        return .Some(Change.Does { e, before: text_at(texts, two, 0), after: text_at(texts, two, 1) })
+    }
+    let e = l.thing(w, v.get_view("model") ?? return .None, added) ?? return .None
+    let two = v.get_view("texts") ?? return .None
+    .Some(Change.Model { e, before: text_at(texts, two, 0), after: text_at(texts, two, 1) })
+}
+
+priv fn text_at(texts: [str], v: std.json.Value, i: u64) -> str {
+    let at = match v.at_view(i) { .Some(n) => n.as_u64() ?? NOWHERE, .None => NOWHERE }
+    if at < texts.len { texts[at].clone() } else { "" }
+}
+
+priv fn code_fields(v: std.json.Value) -> u32 fails { Fault } {
+    match v.get_view("code") { .Some(n) => whole_in(n, "code", 0xffff)?, .None => 0 }
+}
+
+priv fn Live.read_side(mut l: Live, mut w: bxr.World, v: std.json.Value, side: str, e: bxr.Entity, added: [Added]) -> Look fails { Fault } {
+    let s = v.get_view(side) ?? fail Fault { text: "half a change" }
+    let k = nobody().want.clone()
+    let _ = l.read_look(mut w, s, mut k, added)?
+    let code = code_fields(s)?
+    if code != 0 {
+        let i = l.start_of(e)
+        if i == NOWHERE { fail Fault { text: "not one of the code's" } }
+        put(mut k, l.starts[i].look, code)
+    }
+    k
+}
+
+priv fn Live.read_whole(mut l: Live, mut w: bxr.World, v: std.json.Value, e: bxr.Entity, added: [Added]) -> Look fails { Fault } {
+    let s = v.get_view("look") ?? fail Fault { text: "no look" }
+    let k = nobody().want.clone()
+    let mask = l.read_look(mut w, s, mut k, added)?
+    if (mask & MESH) == 0 { k.mesh = w.mesh_of(e) }
+    if (mask & MATERIAL) == 0 { k.material = w.material_of(e) }
+    k
+}
+
+priv fn Live.read_material_side(l: Live, w: bxr.World, v: std.json.Value, side: str, id: bxr.MaterialId) -> bxr.Material fails { Fault } {
+    let s = v.get_view(side) ?? fail Fault { text: "half a change" }
+    let m = read_material(w, s, bxr.Material {})?
+    let code = code_fields(s)?
+    let i = id.raw.to_u64()
+    if code != 0 {
+        if i >= l.materials.len() { fail Fault { text: "not one of the code's" } }
+        m = put_fields(l.materials[i], m, code)
+    }
+    m
+}
+//-agent

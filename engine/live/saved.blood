@@ -78,6 +78,10 @@ fn Live.put_start(l: Live, mut o: std.json.Writer, w: bxr.World, i: u64) {
     o.field_str("mesh", mesh_label(w, s.mesh))
     o.field_str("material", material_label(w, s.material))
     put_fine3(mut o, "at", s.pos)
+    put_print(mut o, p)
+}
+
+fn put_print(mut o: std.json.Writer, p: Print) {
     o.key("is")
     o.begin_array()
     for n in [p.whole, p.nth, p.of, p.spot, p.spots, p.kind, p.kinds] { o.u64(n) }
@@ -222,23 +226,25 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
         l.put_look(mut o, w, k, POS | ROT | SCALE | COLOR | PARAM | SHOWN | MESH | MATERIAL | NAME | FIRM | hung)
         o.end_object()
     }
+    //+agent
+    if running { l.put_gone(mut o, w) }
+    //-agent
     o.end_array()
 
     o.key("painted")
     o.begin_array()
-    for p in l.patches {
-        if !w.alive(p.e) || !l.lasts(p.on) { continue }
+    for i in 0..l.patches.len() {
+        let e = l.patches[i].e
+        //+agent
+        if running && !w.alive(e) { l.put_gone_patch(mut o, w, i) }
+        //-agent
+        if !w.alive(e) || !l.lasts(l.patches[i].on) { continue }
         o.begin_object()
-        o.key("thing")
-        let _ = l.put_ref(mut o, w, p.on)
-        put_fine3(mut o, "point", p.point)
-        if !p.spots.is_empty() {
-            o.key("pieces")
-            o.begin_array()
-            for s in p.spots { put_fine_list(mut o, s) }
-            o.end_array()
-        }
-        let k = look(w, p.e)
+        l.put_place(mut o, w, i)
+        //+agent
+        if running { o.field_u64("number", l.owned.len() + i) }
+        //-agent
+        let k = look(w, e)
         l.put_look(mut o, w, k, COLOR | MATERIAL | (differs(nobody().want, k) & (POS | ROT | SCALE | SHOWN)))
         o.end_object()
     }
@@ -248,7 +254,12 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
     o.key("does")
     o.begin_array()
     for d in l.playing.does {
-        if !w.alive(d.e) { continue }
+        let there = w.alive(d.e)
+        //+agent
+        // Undo may bring a thing back that has gone, and then it does what it did.
+        if running && !there { there = l.recalls(d.e) }
+        //-agent
+        if !there { continue }
         o.begin_object()
         o.key("thing")
         let _ = l.put_ref(mut o, w, d.e)
@@ -262,7 +273,11 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
     o.key("materials")
     o.begin_array()
     for id in l.made {
-        if !l.in_use(w, id) { continue }
+        let wanted = l.in_use(w, id)
+        //+agent
+        if running && !wanted { wanted = l.recalls_material(id) }
+        //-agent
+        if !wanted { continue }
         o.begin_object()
         o.field_str("name", w.material_name(id))
         put_material_fields(mut o, w.material_at(id), ALL)
@@ -297,8 +312,23 @@ fn Live.written(l: Live, w: bxr.World, running: bool) -> str {
         }
         o.end_object()
     }
+    //+agent
+    if running && l.has_past() { l.put_past(mut o, w) }
+    //-agent
     o.end_object()
     o.finish()
+}
+
+/// Where a painted surface is.
+fn Live.put_place(l: Live, mut o: std.json.Writer, w: bxr.World, i: u64) {
+    o.key("thing")
+    let _ = l.put_ref(mut o, w, l.patches[i].on)
+    put_fine3(mut o, "point", l.patches[i].point)
+    if l.patches[i].spots.is_empty() { return }
+    o.key("pieces")
+    o.begin_array()
+    for s in l.patches[i].spots { put_fine_list(mut o, s) }
+    o.end_array()
 }
 
 fn env_name(i: u64) -> str {
@@ -490,7 +520,15 @@ fn item(v: std.json.Value, key: str, i: u64) -> Option<view std.json.Value> {
     match v.get_view(key) { .Some(list) => list.at_view(i), .None => .None }
 }
 
-struct Applied { done: u64, skipped: u64, newer: u64 }
+/// `left` and the two after it are where the new code's own values stand.
+struct Applied {
+    done: u64 = 0
+    skipped: u64 = 0
+    newer: u64 = 0
+    left: Vec<Left> = []
+    left_materials: Vec<LeftMaterial> = []
+    left_env: u32 = 0
+}
 
 /// Puts saved changes into a world that has just been set up; call [`Live.begin`] first. They aren't
 /// a step to undo. `same_code` says that the world is the very build they were made in. When it isn't,
@@ -501,7 +539,8 @@ pub fn Live.apply(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
 }
 
 fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool, mut added: Vec<Added>) -> Applied {
-    let t = Applied { done: 0, skipped: 0, newer: 0 }
+    let t = Applied {}
+    let gone: Vec<bxr.Entity> = []
     if (match v.get_view("version") { .Some(n) => n.as_u64() ?? 0, .None => 0 }) != SAVED_VERSION { return t }
     //+agent
     if v.get_view("workshop") is .Some(a) {
@@ -525,6 +564,9 @@ fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
     }
     for i in 0..items(v, "added") {
         let .Some(a) = item(v, "added", i) else { continue }
+        //+agent
+        if l.apply_gone(mut w, a, mut added, mut gone) { continue }
+        //-agent
         try { l.apply_added(mut w, a, mut added)?; t.done += 1 } catch { Fault { .. } => t.skipped += 1 }
     }
     for i in 0..items(v, "things") {
@@ -537,12 +579,14 @@ fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
     }
     for i in 0..items(v, "painted") {
         let .Some(a) = item(v, "painted", i) else { continue }
-        let fits = try { l.apply_paint(mut w, a, added)? } catch { Fault { .. } => false }
+        //+agent
+        if l.apply_gone_patch(mut w, a, mut added, mut gone) { continue }
+        //-agent
+        let fits = try { l.apply_paint(mut w, a, mut added)? } catch { Fault { .. } => false }
         if fits { t.done += 1; continue }
         t.skipped += 1
         if l.asleep_paint.len() < MAX_SAVED { l.asleep_paint.push(a.encode()) }
     }
-    l.mend(mut w)
     for i in 0..items(v, "does") {
         let .Some(a) = item(v, "does", i) else { continue }
         let fits = try { l.apply_rules(mut w, a, added)? } catch { Fault { .. } => false }
@@ -551,6 +595,12 @@ fn Live.apply_all(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
         if l.asleep_rules.len() < MAX_SAVED { l.asleep_rules.push(a.encode()) }
     }
     if v.get_view("env") is .Some(e) { l.apply_env(mut w, e, same_code, mut t) }
+    //+agent
+    if l.bridge is .Some(_) { if v.get_view("past") is .Some(p) { l.recall(mut w, p, added, t) } }
+    let i = gone.len()
+    while i > 0 { i -= 1; w.despawn(gone[i]) }
+    //-agent
+    l.mend(mut w)
     l.moved()
     t
 }
@@ -572,7 +622,7 @@ fn Live.apply_material(mut l: Live, mut w: bxr.World, v: std.json.Value, same_co
     if !same_code {
         if v.get_view("was") is .Some(was) {
             let newer = material_fields(l.materials[id.raw.to_u64()], read_material(w, was, l.materials[id.raw.to_u64()])?) & mask
-            if newer != 0 { t.newer += 1; mask = mask & ~newer }
+            if newer != 0 { t.newer += 1; mask = mask & ~newer; t.left_materials.push(LeftMaterial { id, mask: newer }) }
         }
     }
     if mask == 0 { return }
@@ -641,7 +691,7 @@ fn Live.apply_thing(
                 .Some(known) => moved_on(was, opening, mask & known) & ~(lifted & (POS | ROT | SCALE))
                 .None => mask & ~(NAME | PARENT)
             }
-            if newer != 0 { t.newer += 1; mask = mask & ~newer }
+            if newer != 0 { t.newer += 1; mask = mask & ~newer; t.left.push(Left { e, mask: newer }) }
         }
     }
     if (mask & PARENT) != 0 {
@@ -678,25 +728,33 @@ fn Live.apply_thing(
 fn Live.apply_rules(mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added]) -> bool fails { Fault } {
     let e = l.thing(w, v.get_view("thing") ?? fail Fault { text: "no thing" }, added) ?? return false
     if l.rules_at(e) != NOWHERE { return false }
-    let _ = l.give(mut w, e, v.get_view("rules") ?? fail Fault { text: "no rules" })?
+    let rules = v.get_view("rules") ?? fail Fault { text: "no rules" }
+    // What has gone counts for no limit, so it can't take the place of what is there.
+    if l.bridge is .Some(_) { l.give_text(mut w, e, rules.encode()) } else { let _ = l.give(mut w, e, rules)? }
     true
 }
 
 /// Paints the surface that is now where the painted one was.
-fn Live.apply_paint(mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added]) -> bool fails { Fault } {
-    let e = l.thing(w, v.get_view("thing") ?? fail Fault { text: "no thing" }, added) ?? return false
-    let local = vec3(v.get_view("point") ?? fail Fault { text: "no point" }, "point")?
+fn Live.apply_paint(mut l: Live, mut w: bxr.World, v: std.json.Value, mut added: Vec<Added>) -> bool fails { Fault } {
     let to = nobody().want.clone()
     let mask = l.read_look(mut w, v, mut to, added)?
     if (mask & (COLOR | MATERIAL)) != (COLOR | MATERIAL) { return false }
-    let spots: Vec<math.Vec3> = []
-    if v.get_view("pieces") is .Some(list) { for i in 0..list.len() { spots.push(vec3(list.at_view(i) ?? continue, "pieces")?) } }
-    let cut = l.cut_again(mut w, e, local, spots)? ?? return false
+    let cut = l.paint_place(mut w, v, added, false)? ?? return false
     let from = look(w, cut)
     let painted = from.clone()
     put(mut painted, to, mask & (COLOR | MATERIAL | POS | ROT | SCALE | SHOWN))
     dress(mut w, cut, from, painted)
+    if v.get_view("number") is .Some(n) { added.push(Added { number: n.as_u64() ?? NOWHERE, e: cut }) }
     true
+}
+
+/// Cuts out what [`Live.put_place`] wrote down. `alone` pays no heed to what is painted there now.
+fn Live.paint_place(mut l: Live, mut w: bxr.World, v: std.json.Value, added: [Added], alone: bool) -> Option<bxr.Entity> fails { Fault } {
+    let e = l.thing(w, v.get_view("thing") ?? fail Fault { text: "no thing" }, added) ?? return .None
+    let local = vec3(v.get_view("point") ?? fail Fault { text: "no point" }, "point")?
+    let spots: Vec<math.Vec3> = []
+    if v.get_view("pieces") is .Some(list) { for i in 0..list.len() { spots.push(vec3(list.at_view(i) ?? continue, "pieces")?) } }
+    l.cut_again(mut w, e, local, spots, alone)?
 }
 
 fn Live.apply_env(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: bool, mut t: Applied) {
@@ -714,7 +772,7 @@ fn Live.apply_env(mut l: Live, mut w: bxr.World, v: std.json.Value, same_code: b
         let want = math.Vec3.new(n[0], n[1], n[2])
         if i == 0 { match want.try_normalize() { .Some(d) => { want = d }, .None => { good = false } } }
         if !good { t.skipped += 1; continue }
-        if !same_code && env_field(l.sky, i).distance(math.Vec3.new(n[3], n[4], n[5])) > 0.001 { t.newer += 1; continue }
+        if !same_code && env_field(l.sky, i).distance(math.Vec3.new(n[3], n[4], n[5])) > 0.001 { t.newer += 1; t.left_env = t.left_env | 1u32 << i.to_u32(); continue }
         after = with_env_field(after, i, want)
     }
     if after.fog_start > 0.0 && after.fog_end <= after.fog_start { after.fog_end = after.fog_start + 1.0 }
