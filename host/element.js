@@ -335,7 +335,7 @@ export class BloodXR extends HTMLElement {
         world: onWorldPage() ? ownWorldIn(location) : null,
         home: this.getAttribute('home'),
         menu: this.#hasMenu,
-        controls: { twoHands: this.getAttribute('fingers') === 'two' },
+        controls: { twoHands: this.getAttribute('fingers') === 'two', dragLooks: this.getAttribute('drag') === 'look' },
         onOpening: (app) => {
           if (overtaken()) return;
           this.#early = app;

@@ -132,8 +132,10 @@ vec3 worn(vec3 paint, vec3 irradiance, vec2 wear, highp vec3 local, highp vec3 a
   float metal = max(chip, m_emissive.w) * (1.0 - oxide);
   float shine = (0.034 + 0.32 * wet + metal * 0.27 + rim * rim * rim * 0.47) * (1.0 - rough * 0.86);
   vec2 spot = lamp(n, v, 48.0);
-  vec3 diffuse = base * (irradiance + e_lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
-  vec3 spec = (mirror + e_lamp_color.rgb * spot.x) * shine;
+  // Baked lamps can be turned down. The moving one stays.
+  float lit = v_param < 0.0 ? max(1.0 + v_param, 0.0) : 1.0;
+  vec3 diffuse = base * (irradiance * lit + e_lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
+  vec3 spec = (mirror * lit + e_lamp_color.rgb * spot.x) * shine;
   return (diffuse + spec) * (0.25 + 0.75 * wear.x * wear.x) * (1.0 - 0.91 * joint);
 }
 `;

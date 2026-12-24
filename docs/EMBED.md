@@ -20,6 +20,7 @@ Set the size in your own CSS, as above, so that nothing moves when the script ar
 | `home` | The page of the world that leads to all the others, for "All worlds" in the headset's menu. Without it that button is left out. |
 | `menu` | `off` leaves out the headset's menu and the settings button. |
 | `fingers` | `two` gives a finger on each side of a touch screen a hand of its own, instead of looking around with the second. |
+| `drag` | `look` lets one finger or the left mouse button look around by dragging. A click or a tap still presses. |
 | `aria-label` | What the scene is, for screen readers. |
 | `renderer`, `font` | `webgpu` to try WebGPU; another font atlas. |
 

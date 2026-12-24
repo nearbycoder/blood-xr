@@ -118,8 +118,10 @@ fn worn(paint: vec3f, irradiance: vec3f, wear: vec2f, local: vec3f, at: vec3f, p
   var metal = max(chip, material.metallic) * (1.0 - oxide);
   var shine = (0.034 + 0.32 * wet + metal * 0.27 + rim * rim * rim * 0.47) * (1.0 - rough * 0.86);
   var spot = lamp(at, n, v, 48.0);
-  var diffuse = base * (irradiance + view.lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
-  var spec = (mirror + view.lamp_color.rgb * spot.x) * shine;
+  // Baked lamps can be turned down. The moving one stays.
+  let lit = select(1.0, max(1.0 + param, 0.0), param < 0.0);
+  var diffuse = base * (irradiance * lit + view.lamp_color.rgb * spot.y) * (1.0 - wet * 0.53);
+  var spec = (mirror * lit + view.lamp_color.rgb * spot.x) * shine;
   return (diffuse + spec) * (0.25 + 0.75 * wear.x * wear.x) * (1.0 - 0.91 * joint);
 }
 
