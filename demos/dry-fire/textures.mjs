@@ -33,19 +33,8 @@ function png(size, levels, alpha) {
 }
 
 const soft = (t) => { const s = Math.min(1, Math.max(0, t)); return s * s * (3 - 2 * s); };
-const hash = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453; return s - Math.floor(s); };
-const noise = (x, y) => {
-  const ix = Math.floor(x); const iy = Math.floor(y); const fx = soft(x - ix); const fy = soft(y - iy);
-  return (hash(ix, iy) * (1 - fx) + hash(ix + 1, iy) * fx) * (1 - fy) + (hash(ix, iy + 1) * (1 - fx) + hash(ix + 1, iy + 1) * fx) * fy;
-};
 const urls = {
   MELT: ['A soft round spot: a shadow or a glow.', png(48, 48, (x, y) => soft(1 - Math.hypot(x, y)) )],
-  PUFF: ['A tuft of smoke.', png(48, 24, (x, y) => soft(1.15 - Math.hypot(x, y) * 1.25 - 0.5 * noise(x * 3 + 9, y * 3 + 4)) * (0.45 + 0.75 * noise(x * 5 + 2, y * 5 + 7)))],
-  STAR: ['Fire from a muzzle, seen from in front.', png(48, 24, (x, y) => {
-    const r = Math.hypot(x, y); const a = Math.atan2(y, x);
-    const ray = 0.45 + 0.4 * Math.abs(Math.cos(a * 2.5 + 0.4)) ** 3 + 0.15 * noise(a * 3 + 5, 2);
-    return soft(1 - r / ray) + soft(1 - r * 2.6);
-  })],
 };
 for (const [name, [, url]] of Object.entries(urls)) {
   if (url.length > 4096) throw new Error(`${name} is over 4 KB: ${url.length}`);
