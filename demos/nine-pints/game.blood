@@ -547,12 +547,10 @@ fn Game.tell(mut g: Game, mut w: bxr.World) {
 // ── What is kept ───────────────────────────────────────────────────────────────────────────────
 
 fn recall(mut g: Game, mut w: bxr.World) {
-    g.card.took = unpack_nine(w.saved("card") ?? "")
-    let day = Card { best: unpack_nine(w.saved("bests") ?? ""), best_round: saved(w, "best round", 0), aces: saved(w, "holes in one", 0) }
-    let dark = Card { best: unpack_nine(w.saved("midnight bests") ?? ""), best_round: saved(w, "best midnight round", 0), aces: day.aces }
+    let day = Card { took: unfinished(w.saved("card") ?? ""), best: unpack_nine(w.saved("bests") ?? ""), best_round: saved(w, "best round", 0), aces: saved(w, "holes in one", 0) }
+    let dark = Card { took: unfinished(w.saved("midnight card") ?? ""), best: unpack_nine(w.saved("midnight bests") ?? ""), best_round: saved(w, "best midnight round", 0), aces: day.aces }
     g.night = saved(w, "midnight", 0) == 1 && day.best_round > 0
-    let took = g.card.took
-    g.card = Card { took, ..if g.night { dark } else { day } }
+    g.card = if g.night { dark } else { day }
     g.other = if g.night { day } else { dark }
     g.buttons_found = saved(w, "buttons", 0) & 511
     g.gild()
@@ -562,13 +560,17 @@ fn recall(mut g: Game, mut w: bxr.World) {
         left: saved(w, "left-handed", 0) == 1, little: saved(w, "little blood", 0) == 1, calm: saved(w, "calm light", 0) == 1
         sounds: saved(w, "sounds", 1) == 1, music: saved(w, "music", 1) == 1
     }
-    // A round that was finished last time is over.
-    if g.card.full() { g.card.took = [0; 9] }
     g.pints = g.card.played().to_f32()
     g.hand = if g.set.left { 0 } else { 1 }
     g.menu.write_settings(g.set)
     g.tell(mut w)
     g.menu.write_course(mut w, g.card)
+}
+
+/// The strokes on a kept card. A round that was finished last time is over.
+priv fn unfinished(s: str) -> [u32; 9] {
+    let c = Card { took: unpack_nine(s) }
+    if c.full() { [0; 9] } else { c.took }
 }
 
 priv fn saved(w: bxr.World, key: str, usual: u32) -> u32 {
@@ -586,28 +588,29 @@ fn keep_settings(mut g: Game, mut w: bxr.World) {
 }
 
 priv fn keep_card(g: Game, mut w: bxr.World) {
-    w.save("card", g.card.pack())
     let (day, dark) = if g.night { (g.other, g.card) } else { (g.card, g.other) }
+    w.save("card", day.pack())
     w.save("bests", Card { took: day.best, ..day }.pack())
     w.save("best round", "${day.best_round}")
     w.save("midnight", if g.night { "1" } else { "0" })
-    if dark.best_round > 0 || dark.best != [0; 9] {
+    if dark.played() > 0 || dark.best_round > 0 || dark.best != [0; 9] {
+        w.save("midnight card", dark.pack())
         w.save("midnight bests", Card { took: dark.best, ..dark }.pack())
         w.save("best midnight round", "${dark.best_round}")
     }
     w.save("holes in one", "${g.card.aces}")
 }
 
-/// Goes over to the other kind of round. Each has records of its own.
-fn Game.turn_night(mut g: Game, mut w: bxr.World, night: bool) {
-    if g.night != night {
-        let c = g.card
-        g.card = Card { took: c.took, aces: c.aces, ..g.other }
-        g.other = c
-        g.night = night
-    }
-    g.table.rate = if night { HURRY } else { 1.0 }
-    evening(mut w, night)
+/// Goes over to the other kind of round. Each has a card and records of its own, and goes on where it was left.
+fn Game.turn_night(mut g: Game, mut w: bxr.World) {
+    let c = g.card
+    g.card = Card { aces: c.aces, ..g.other }
+    if g.card.full() { g.card.took = [0; 9] }
+    g.other = c
+    g.night = !g.night
+    g.pints = g.card.played().to_f32()
+    g.table.rate = if g.night { HURRY } else { 1.0 }
+    evening(mut w, g.night)
 }
 
 /// With all nine buttons the ball is of gold.
@@ -619,14 +622,13 @@ fn obey(mut g: Game, mut w: bxr.World, f: bxr.input.Frame, act: Act) {
     match act {
         .Nothing => {}
         .Play => { let id = g.card.next(PALM) ?? 0; go_to(mut g, mut w, id) }
-        .NewRound => { g.card.took = [0; 9]; g.pints = 0.0; g.turn_night(mut w, false); keep_card(g, mut w); go_to(mut g, mut w, 0) }
+        .NewRound => { g.card.took = [0; 9]; g.pints = 0.0; keep_card(g, mut w); go_to(mut g, mut w, 0) }
         .Midnight => {
             if !g.unlocked() { return }
-            g.card.took = [0; 9]
-            g.pints = 0.0
-            g.turn_night(mut w, true)
+            g.turn_night(mut w)
             keep_card(g, mut w)
-            go_to(mut g, mut w, 0)
+            let id = g.card.next(PALM) ?? 0
+            go_to(mut g, mut w, id)
             g.say(mut w, N_LUB, g.spot.point(g.table.ball.pos), 0.9, 0.7)
         }
         .Course => { g.menu.write_course(mut w, g.card); g.open(mut w, .Course) }
@@ -670,7 +672,7 @@ priv fn pressed(mut g: Game, f: bxr.input.Frame) -> Act {
     }
     if hit[1] || (fresh & bxr.abi.KEY_ENTER) != 0 {
         if g.tape.now >= 0.0 { g.stop_tape(); return .Nothing }
-        return match g.menu.screen { .None => if g.over >= 0.0 && g.at < HOLES { .Next } else { .ToBall }, .Main => .Play, .Done => .Next, .Result => if g.night { .NewRound } else { .Midnight }, _ => .Close }
+        return match g.menu.screen { .None => if g.over >= 0.0 && g.at < HOLES { .Next } else { .ToBall }, .Main => .Play, .Done => .Next, .Result => .Midnight, _ => .Close }
     }
     if (fresh & bxr.abi.KEY_R) != 0 && !g.menu.up() { return .Restart }
     .Nothing
