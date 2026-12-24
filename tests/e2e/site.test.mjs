@@ -58,11 +58,39 @@ test('Blood shown on the site is copied from code that compiles', () => {
 });
 
 test('only worlds that were built are on the site', () => {
-  const cards = [...page('demos').matchAll(/<article class="world" id="([^"]+)"/g)].map((m) => m[1]);
+  const cards = [...page('demos').matchAll(/<article class="world[^"]*" id="([^"]+)"/g)].map((m) => m[1]);
   const built = readdirSync(join(SITE, 'dist')).filter((file) => file !== 'menu.wasm' && !file.endsWith('.edit.wasm')).map((file) => basename(file, '.wasm'));
   // A new world of one's own begins in `blank`, which is nothing to look at.
   assert.deepEqual([...cards, 'blank'].sort(), built.sort());
   assert.ok(!page('').includes('demos/blank/') && !readFileSync(join(SITE, 'sitemap.xml'), 'utf8').includes('demos/blank/'));
+});
+
+test('all worlds are laid out by what one comes for, and each can be found from the front page', () => {
+  const html = page('demos');
+  const ids = (s) => [...s.matchAll(/<article class="world[^"]*" id="([^"]+)"/g)].map((m) => m[1]);
+  const listed = JSON.parse(readFileSync(join(SITE, 'site/worlds.json'), 'utf8'));
+  // What the headset's menu and the hall are told is what is here, in the same order.
+  assert.deepEqual(listed.map((w) => w.id).sort(), ids(html).sort());
+  const parts = html.split(/<section class="bone kind" id="/).slice(1);
+  assert.deepEqual(parts.map((s) => s.split('"')[0]), ['play', 'wander', 'make']);
+  for (const part of parts) assert.deepEqual(ids(part), listed.filter((w) => w.group === part.split('"')[0]).map((w) => w.id));
+  for (const [path, up] of [['', ''], ['demos', '../']]) {
+    const drops = [...page(path).matchAll(/<a class="drop" href="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(drops.sort(), listed.map((w) => `${up}demos/#${w.id}`).sort(), path);
+  }
+  // The front page shows a few of them large, and none twice.
+  const few = ids(page(''));
+  assert.ok(few.length === 5 && new Set(few).size === 5, few.join());
+});
+
+test('the page of all worlds fetches no large picture before somebody gets to it', async (t) => {
+  const { page: p, close } = await open('/dist/site/demos/');
+  t.after(close);
+  await p.waitForTimeout(1500);
+  const pictures = await p.evaluate(() => performance.getEntriesByType('resource').filter((r) => /\/posters\//.test(r.name)).map((r) => [r.name.split('/posters/')[1], r.encodedBodySize]));
+  const bytes = pictures.reduce((sum, [, size]) => sum + size, 0);
+  assert.ok(pictures.length >= 8, 'the drops have pictures');
+  assert.ok(bytes < 700_000, `${Math.round(bytes / 1024)} KB of pictures: ${pictures.map(([name]) => name).join(', ')}`);
 });
 
 test('sound files are on the site once, and no page fetches one by itself', async (t) => {
@@ -95,7 +123,7 @@ test('the front page runs, wet, and without an error', async (t) => {
 
 /** What can't be read of what is in the window now: words on something too close to their own colour. */
 async function unreadable(p, where) {
-  const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
+  const texts = await p.evaluate(() => [...document.querySelectorAll('main :is(p, h2, h3, dt, dd, .list li, pre, .go, .drop, .drop em):not([data-wet]), footer > :is(p, a)')].flatMap((e) => {
     // Where its letters are: a button's corners are not behind any.
     const range = document.createRange();
     range.selectNodeContents(e);
@@ -152,7 +180,7 @@ test('somebody\'s own worlds: begun on the page, and there with a picture when t
   const { page: p, errors, close } = await open('/dist/site/demos/');
   t.after(close);
   await settled(p);
-  const first = () => p.evaluate(() => document.querySelector('main > .chambers').id);
+  const first = () => p.evaluate(() => document.querySelector('#worlds, #yours').id);
   assert.equal(await first(), 'worlds');
   await p.locator('.top a[href="#yours"]').click();
   await p.locator('#yours').getByRole('button', { name: 'New world' }).click();

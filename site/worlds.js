@@ -153,7 +153,7 @@ export class Gallery {
     for (const w of [last, world]) w?.box.toggleAttribute('data-open', w === world);
     document.documentElement.classList.toggle('inside', Boolean(world));
     // Everything else is out of reach while one world fills the window.
-    for (const e of document.querySelectorAll('header, footer, main > *')) e.inert = Boolean(world) && !e.contains(world.box);
+    for (const e of document.querySelectorAll('header, footer, main > *, #worlds > section')) e.inert = Boolean(world) && !e.contains(world.box);
     for (const w of this.worlds) if (w !== world) w.box.inert = Boolean(world);
     if (last) {
       last.box.querySelector('[data-open]')?.focus({ preventScroll: true });

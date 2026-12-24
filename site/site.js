@@ -108,7 +108,7 @@ class Skin {
     });
     this.#pools = all('[data-pool]').filter(seen).map((e, i) => ({ ...box(e), seed: i * 3.1 }));
     this.#rims = all('.chamber').filter(seen).map((e, i) => ({ ...box(e), seed: i * 1.7 + 0.4 }));
-    this.#rocks = this.#rims.concat(all('.dark .about, .dark h2, .dark p').filter(seen).map((e) => box(e)));
+    this.#rocks = this.#rims.concat(all('.dark .about, .dark h2, .dark p, .dark .vein').filter(seen).map((e) => box(e)));
     this.#edges = [];
     this.#bands = [];
     // With no world to swim through, the page has cells of its own.

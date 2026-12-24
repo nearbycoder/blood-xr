@@ -6,10 +6,11 @@
 //   node tools/site.mjs --keep      use the worlds it built last time
 //   node tools/site.mjs --pictures  retake the posters and the social card first (needs Chrome)
 //   node tools/site.mjs --pictures atrium heart   retake only these posters
+//   node tools/site.mjs --small     only make the small poster of each that has none yet (needs Chrome)
 //
 // Pages are plain HTML that also works straight from the repository, where they show only `hello`.
 // Here, each marked part is written out again for every world in site/worlds.json that was built.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { availableParallelism } from 'node:os';
 import { extname, join, relative } from 'node:path';
@@ -27,27 +28,45 @@ const PAGES = ['demos', 'start', 'agents'];
 
 const text = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 const quoted = (s) => text(s).replace(/"/g, '&quot;');
-const poster = (w) => (existsSync(join(root, `site/posters/${w.id}.webp`)) ? `site/posters/${w.id}.webp` : '');
+const there = (path) => (existsSync(join(root, path)) ? path : '');
+const poster = (w) => there(`site/posters/${w.id}.webp`);
+/** The same, small enough to have eighteen of them on a page. `--small` makes them. */
+const small = (w) => there(`site/posters/small/${w.id}.webp`);
+const SMALL = [640, 400];
 
-const view = (w, up, label, more = '') => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click"${w.fingers ? ` fingers="${w.fingers}"` : ''} aria-label="${quoted(label)}"${more}></blood-xr>${poster(w) && `<img src="${up}${poster(w)}" alt="" loading="lazy" decoding="async">`}`;
+const picture = (w, up, sizes) => {
+  if (!poster(w)) return '';
+  const both = small(w) ? ` srcset="${up}${small(w)} ${SMALL[0]}w, ${up}${poster(w)} 1600w" sizes="${sizes}"` : '';
+  return `<img src="${up}${poster(w)}"${both} alt="" loading="lazy" decoding="async">`;
+};
 
-/** What goes between `<!-- name -->` and `<!-- /name -->`. `up` leads from the page to the root. */
-export const parts = {
-  /** The world behind the front page: the first that is fit to be seen that way. */
-  stage(worlds, up) {
-    const w = worlds.find((w) => w.path) ?? worlds.find((w) => w.behind);
-    if (!w) return '<div class="stage"></div>';
-    return `<div class="stage" data-stage${w.path ? ` data-path="${up}demos/${w.id}/${w.path}"` : ''}>${view(w, up, `${w.name}, behind the page. ${w.line}`)}</div>`;
-  },
-  /** How big the smallest world is, from the file itself, so that the page can't be wrong about it. */
-  size(worlds) {
-    const file = readFileSync(join(out, `dist/${worlds.at(-1).id}.wasm`));
-    return `${Math.round(file.length / 1024)} KB, or ${Math.round(gzipSync(file, { level: 9 }).length / 1024)} KB compressed`;
-  },
-  worlds(worlds, up) {
-    return worlds.map((w) => `<article class="world" id="${w.id}">
+const view = (w, up, label, sizes) => `<blood-xr src="${up}dist/${w.id}.wasm" base="${up}demos/${w.id}/" modes="${w.modes}" activate="click"${w.fingers ? ` fingers="${w.fingers}"` : ''} aria-label="${quoted(label)}"></blood-xr>${picture(w, up, sizes)}`;
+
+/** What one comes for, in the order the page has them, and what it says about each. */
+const GROUPS = {
+  play: ['Play', 'Blades, bows, rollers and teeth. Start here if you came for a game.'],
+  wander: ['Wander', 'Nothing to win. Look around, reach in, and stay as long as you like.'],
+  make: ['Make', 'You get a few things to begin with. What comes of them is yours.'],
+};
+
+/** The worlds in the hall, oldest first. It is laid out by the same groups, so its list says them for both. */
+export const inHall = () => [...readFileSync(join(root, 'demos/atrium/worlds.blood'), 'utf8')
+  .matchAll(/Place \{ name: "([^"]*)", folder: "([^"]*)", mini: \d+, group: (\w+)(, fresh: true)?/g)]
+  .map(([, name, id, group, fresh]) => ({ name, id, group: group.toLowerCase(), fresh: Boolean(fresh) }));
+
+/** The worlds with their groups, the newest first, and the hall itself last. */
+export function sorted(worlds) {
+  const hall = inHall();
+  const age = (w) => (w.id === 'atrium' ? -1 : hall.findIndex((h) => h.id === w.id) + 1 || hall.length + 1);
+  return worlds.map((w) => {
+    const known = hall.find((h) => h.id === w.id);
+    return { ...w, group: GROUPS[w.group] ? w.group : known?.group ?? 'play', fresh: w.fresh ?? known?.fresh ?? false };
+  }).sort((a, b) => age(b) - age(a));
+}
+
+const card = (w, up, first) => `<article class="world${first ? ' first' : ''}" id="${w.id}">
           <div class="chamber">
-            ${view(w, up, `${w.name}. ${w.play}`)}
+            ${view(w, up, `${w.name}. ${w.play}`, first ? '100vw' : '(max-width: 860px) 100vw, 34vw')}
             <button aria-label="Open ${quoted(w.name)}" tabindex="-1"></button>
           </div>
           <div class="about">
@@ -63,7 +82,56 @@ export const parts = {
             </div>
             <p data-note role="status"></p>
           </div>
-        </article>`).join('\n        ');
+        </article>`;
+
+/** What goes between `<!-- name -->` and `<!-- /name -->`. `up` leads from the page to the root. */
+export const parts = {
+  /** The world behind the front page: the first that is fit to be seen that way. */
+  stage(worlds, up) {
+    const w = worlds.find((w) => w.path) ?? worlds.find((w) => w.behind);
+    if (!w) return '<div class="stage"></div>';
+    return `<div class="stage" data-stage${w.path ? ` data-path="${up}demos/${w.id}/${w.path}"` : ''}>${view(w, up, `${w.name}, behind the page. ${w.line}`, '100vw')}</div>`;
+  },
+  /** How big the smallest world is, from the file itself, so that the page can't be wrong about it. */
+  size(worlds) {
+    const [file] = worlds.map((w) => readFileSync(join(out, `dist/${w.id}.wasm`))).sort((a, b) => a.length - b.length);
+    return `${Math.round(file.length / 1024)} KB, or ${Math.round(gzipSync(file, { level: 9 }).length / 1024)} KB compressed`;
+  },
+  many: (worlds) => String(worlds.length),
+  /** A few for the front page: the newest of each group, and two more games. */
+  chosen(worlds, up) {
+    const of = (group) => worlds.filter((w) => w.group === group && w.id !== 'atrium');
+    const [first, second, third] = of('play');
+    return [first, of('make')[0], second, of('wander')[0], third].filter(Boolean).map((w, i) => card(w, up, i === 0)).join('\n        ');
+  },
+  /** Every world as a drop with a picture in it, by group. Each leads to its card on the page of all worlds. */
+  drops(worlds, up) {
+    return Object.entries(GROUPS).map(([group, [name]]) => {
+      const some = worlds.filter((w) => w.group === group);
+      return some.length ? `<div class="vein">
+          <h3>${name}</h3>
+          <ul>
+            ${some.map((w) => `<li><a class="drop" href="${up}site/demos/#${w.id}"><span>${picture(w, up, '160px')}</span>${text(w.name)}${w.fresh ? ' <em>new</em>' : ''}</a></li>`).join('\n            ')}
+          </ul>
+        </div>` : '';
+    }).join('\n        ');
+  },
+  /** All of them, a part of the page for each group. */
+  worlds(worlds, up) {
+    return Object.entries(GROUPS).map(([group, [name, says]]) => {
+      const some = worlds.filter((w) => w.group === group);
+      return some.length ? `<section class="bone kind" id="${group}">
+      <div class="ground"></div>
+      <h2 data-wet="8">${name}</h2>
+      <p>${says}</p>
+    </section>
+    <section class="dark chambers" data-cells>
+      <div class="ground"></div>
+      <div class="worlds">
+        ${some.map((w, i) => card(w, up, i === 0)).join('\n        ')}
+      </div>
+    </section>` : '';
+    }).join('\n    ');
   },
 };
 
@@ -123,10 +191,13 @@ export async function assemble({ keep = false } = {}) {
   }
 
   // The site's own folders move up one level.
+  // For the hall and the headset's menu, which offer only what is here. See host/places.js.
+  const listed = sorted(shown(worlds));
+  writeFileSync(join(out, 'site/worlds.json'), JSON.stringify(listed.map(({ id, name, group, fresh, line }) => ({ id, name, group, fresh, line }))));
   const lift = (html) => html.replace(/(["'])((?:\.\.\/)*)site\/(demos|start|agents)\//g, '$1$2$3/');
-  page('index.html', 'index.html', (html) => lift(fill(html, shown(worlds), '')));
+  page('index.html', 'index.html', (html) => lift(fill(html, listed, '')));
   for (const name of PAGES) {
-    page(`site/${name}/index.html`, `${name}/index.html`, (html) => lift(fill(html, shown(worlds), '../../')).replaceAll('../../', '../'));
+    page(`site/${name}/index.html`, `${name}/index.html`, (html) => lift(fill(html, listed, '../../')).replaceAll('../../', '../'));
   }
   page('site/404.html', '404.html');
 
@@ -156,6 +227,24 @@ export function serveSite(port = 0) {
     try { send(200, path); } catch { send(404, '404.html'); }
   });
   return new Promise((done) => server.listen(port, '127.0.0.1', () => done({ server, port: server.address().port })));
+}
+
+/** Makes the small posters from the large ones: those of `these`, or of every world that has none yet. */
+async function shrink(page, these) {
+  const ids = readdirSync(join(root, 'site/posters')).filter((f) => f.endsWith('.webp')).map((f) => f.slice(0, -5));
+  mkdirSync(join(root, 'site/posters/small'), { recursive: true });
+  for (const id of these ? ids.filter((id) => these.includes(id)) : ids.filter((id) => !small({ id }))) {
+    const url = await page.evaluate(async ([src, [w, h]]) => {
+      const bitmap = await createImageBitmap(await (await fetch(`data:image/webp;base64,${src}`)).blob());
+      const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h });
+      const c = canvas.getContext('2d');
+      c.imageSmoothingQuality = 'high';
+      c.drawImage(bitmap, 0, 0, w, h);
+      return canvas.toDataURL('image/webp', 0.72);
+    }, [readFileSync(join(root, `site/posters/${id}.webp`)).toString('base64'), SMALL]);
+    writeFileSync(join(root, `site/posters/small/${id}.webp`), Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
+    console.log(`site/posters/small/${id}.webp`);
+  }
 }
 
 /** Retakes site/posters and the social card from the worlds themselves. */
@@ -192,6 +281,7 @@ async function pictures(worlds, only) {
     await save(`site/posters/${w.id}.webp`, 'image/webp', 0.8);
     if (w.pictureOf) await page.keyboard.up(w.pictureOf.hold);
   }
+  await shrink(page, only.length ? only : shown(worlds).map((w) => w.id));
   if (only.length) { await browser.close(); server.close(); return; }
   worlds = await assemble({ keep: true });
   await page.setViewportSize({ width: 1200, height: 630 });
@@ -206,6 +296,11 @@ async function pictures(worlds, only) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const wants = (flag) => process.argv.includes(flag);
+  if (wants('--small')) {
+    const browser = await (await import('playwright-core')).chromium.launch({ channel: 'chrome' });
+    try { await shrink(await browser.newPage(), null); } finally { await browser.close(); }
+    process.exit();
+  }
   let worlds = await assemble({ keep: wants('--keep') });
   if (wants('--pictures')) {
     await pictures(worlds, process.argv.slice(process.argv.indexOf('--pictures') + 1).filter((a) => !a.startsWith('--')));
