@@ -28,6 +28,9 @@ its page was gone or its licence had changed, it was left out.
 `rounds` (every cartridge, case, bullet and shell, the speed loader and the stripper clip) was made for this
 demo by `bake/guns.py`.
 
+The jacket and gloves in `wear/` were made for this demo: `bake/sleeve.py` lets the cloth fall and
+`bake/wear.py` draws the rest.
+
 ## What was changed
 
 In all of them: cut into the parts that move, turned and scaled to real sizes, names and marks of makers taken
