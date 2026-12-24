@@ -35,9 +35,11 @@ test('a saved change appears, a mistake is explained, and the page carries on', 
   const good = readFileSync(game, 'utf8');
   const sky = () => page.evaluate((at) => app.x.env[at], abi.ENV_SKY_TOP);
   const next = () => new Promise((done) => bridge.once('built', (_, r) => done(r)));
+  // A build that fails for a reason of its own should say so here.
+  const works = async (build) => { const r = await build; assert.ok(r.ok, JSON.stringify(r).slice(0, 600)); };
   let built = next();
   writeFileSync(game, good.replace('sky_top = math.Vec3.new(0.010', 'sky_top = math.Vec3.new(0.750'));
-  assert.ok((await built).ok);
+  await works(built);
   await page.waitForFunction((at) => app.x.env[at] === 0.75, abi.ENV_SKY_TOP);
 
   built = next();
@@ -50,7 +52,7 @@ test('a saved change appears, a mistake is explained, and the page carries on', 
 
   built = next();
   writeFileSync(game, good);
-  assert.ok((await built).ok);
+  await works(built);
   await page.waitForFunction((at) => app.x.env[at] < 0.02, abi.ENV_SKY_TOP);
 });
 

@@ -44,10 +44,10 @@ export function collectFiles(folder, root, more = []) {
     for (const ref of references(readFileSync(file, 'utf8'), type)) {
       const path = decodeURIComponent(ref.split(/[?#]/)[0]);
       // Links to other pages are left alone; each has a worker of its own.
-      // Live editing only runs on pages that tools/live serves, never on published ones.
-      if (path === './live/index.js') continue;
       if (!path || path.endsWith('/') || path.endsWith('.html')) continue;
       const target = path.startsWith('/') ? join(root, path) : resolve(dirname(file), path);
+      // Live editing only runs on pages that tools/live serves, never on published ones.
+      if (/[\\/]host[\\/]live[\\/]/.test(target)) continue;
       // A module may only seem to name a file, in a comment for example. A page means it.
       if (type === '.html' && !existsSync(target)) throw new Error(`${file} names ${ref}, which is not there.`);
       visit(target);
