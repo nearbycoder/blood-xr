@@ -94,6 +94,8 @@ Two ways to make shots stronger for a while: `arms.by_hand = 1.7` lets rounds th
 | `.Lantern` | shoot the lantern, and it takes along whoever is near |
 | `.Ringer` | a giant with a bell. His heart shows when he rings |
 
+Each kind is dressed so that its outline can be told apart far away: lanterns are carried by diggers in broad hats, bearers wear suits and top hats, runners hardly anything, and some walkers and limpers wear a winding sheet. At a distance their clothes and eyes are drawn a little brighter.
+
 `horde.news` says what happened in this frame: `.Killed`, `.Lost` a limb, `.Struck` you. `torn` is true for a kill by a whole load of shot from near by, which takes the body apart. `horde.score` and `horde.kills` count. For a scoring of your own, set `horde.scores = false` and use `arms.points.count(mut w, at, "+", 100, 1.5)`. `horde.haste` is their speed, and 0.6 is a gentle one. `horde.posts` are round things they walk about. `horde.dead[i].floor` is how low the health of one can go: set it for somebody who is beaten in stages, and lower it when a stage is over.
 
 ## Shooting at anything else
