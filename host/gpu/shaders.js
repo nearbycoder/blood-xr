@@ -78,6 +78,8 @@ const LIT = 1u;
 const GLOW = 2u;
 const TEXT = 3u;
 const GRID = 4u;
+// A material's flag: beyond the air of the place, see MATF_FAR.
+const FAR = 16384u;
 const WET = 20u;
 const LIQUID = 6u;
 
@@ -551,7 +553,7 @@ fn lamplight(base: real3, n: real3, v: real3, at: vec3f, metal: real) -> real3 {
       let slope = (dpdx(rise) * r1 + dpdy(rise) * r2) * sign(det);
       bumped = normalize(n + real3(clamp(slope / max(abs(det), 1e-12), vec3f(-1.2), vec3f(1.2))));
     }
-    let near = lamplight(c, bumped, v, in.world, real(material.metallic)) * (0.3 + 0.7 * real(in.skin.w));
+    let near = lamplight(c, bumped, v, in.world, real(material.metallic)) * (0.1 + 0.9 * real(in.skin.w));
     c = made_lit(c, bumped, n, v, rough, real(material.metallic), real(material.params.x), real(in.skin.w)) + near;
     if (BLEND) {
       // Glass shows more of what it mirrors, and less of what is behind, towards its edges.
@@ -596,7 +598,7 @@ fn finish(linear: real3, cover: real, away: f32, v: real3) -> vec4f {
   var alpha = cover;
   if (!BLEND) { alpha = 1.0; }
   // A branch on a uniform, so turning fog on never compiles a pipeline.
-  if (view.fog_rate > 0.0 && SHADE != GRID) {
+  if (view.fog_rate > 0.0 && SHADE != GRID && (u32(material.flags) & FAR) == 0u) {
     let fog = real(smoothstep(0.0, 1.0, (away - view.fog_start) * view.fog_rate));
     if (ADDITIVE || view.dissolve > 0.0) { alpha *= 1.0 - fog; } else { c = mix(c, sky(max(-v.y, 0.0), 0.0), fog); }
   }

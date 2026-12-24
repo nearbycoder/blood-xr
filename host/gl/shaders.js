@@ -659,7 +659,7 @@ void main() {
   bumped = normalize(n + vec3(clamp(slope / max(size, 1e-12), -1.2, 1.2)));
 #endif
 #ifdef LAMPLIT
-  vec3 near = lamplight(c, bumped, v, m_emissive.w) * (0.3 + 0.7 * v_made.w);
+  vec3 near = lamplight(c, bumped, v, m_emissive.w) * (0.1 + 0.9 * v_made.w);
 #endif
   c = made_lit(c, bumped, n, v, rough, m_emissive.w, m_params.x, v_made.w);
 #ifdef LAMPLIT
@@ -728,6 +728,8 @@ void main() {
 #endif
 #ifdef FOG
   float fog = smoothstep(0.0, 1.0, (dist - e_sun_color.w) * e_top.w);
+  // What is beyond the air, see MATF_FAR.
+  if ((int(m_info.y) & FAR) != 0) fog = 0.0;
 #ifdef DISSOLVE
   alpha *= 1.0 - fog;
 #else
@@ -783,7 +785,7 @@ export function programSource(key) {
   const made = on(KEY_MADE);
   const defines = [
     `#define WORN ${abi.SHADE_WORN}`,
-    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`,
+    `#define UNLIT ${abi.SHADE_UNLIT}`, `#define LIT ${abi.SHADE_LIT}`, `#define GLOW ${abi.SHADE_GLOW}`, `#define FAR ${abi.MATF_FAR}`,
     `#define TEXT ${abi.SHADE_TEXT}`, `#define GRID ${abi.SHADE_GRID}`, `#define SHADE ${shade}`,
     `#define STONE ${abi.SHADE_STONE}`, `#define WATER ${abi.SHADE_WATER}`, `#define BEAM ${abi.SHADE_BEAM}`,
     `#define LIQUID ${abi.SHADE_LIQUID}`, `#define THIN ${abi.SHADE_THIN}`, `#define INLAY ${abi.SHADE_INLAY}`, `#define WET ${abi.SHADE_WET}`,
