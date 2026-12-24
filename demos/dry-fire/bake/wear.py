@@ -144,8 +144,8 @@ def sleeve():
     k = np.clip(0.18 + np.clip(fold * 420, 0, 1) * 0.42 + dirt * 0.10 + slub * 0.05 + ridge * 0.05 + pull * 0.10, 0, 1)[:, :, None]
     c = CLOTH * (1 - k) + FADED * k
     c = c * (1 - thread[:, :, None]) + THREAD * thread[:, :, None]
-    steps = list(np.linspace(0, seat / long, 5)) + list(np.linspace(seat / long, 1, 46)[1:])
-    return wear(at + JOINT, relief, box, np.linspace(0, 1, 37), steps, dict(colour=c, open=open_, rough=np.full((h, w), 0.92), flat=0.70))
+    steps = list(np.linspace(0, seat / long, 4)) + list(np.linspace(seat / long, 1, 31)[1:])
+    return wear(at + JOINT, relief, box, np.linspace(0, 1, 25), steps, dict(colour=c, open=open_, rough=np.full((h, w), 0.92), flat=0.70))
 
 
 def cuff():
@@ -188,7 +188,7 @@ def cuff():
     c = c * (1 - button[:, :, None]) + np.array([0.070, 0.045, 0.028]) * (button * (1 - holes * 0.8))[:, :, None]
     open_ = hollows(relief, (3, 2.2), (8, 0.8)) * (0.30 + 0.70 * smooth(front - 0.004, front + 0.0003, s)) * (0.4 + 0.6 * smooth(rear + 0.002, rear, s))
     steps = [0, run[2] / long, front / long, (front + 0.004) / long, mid / long, (rear - 0.002) / long, (rear + 0.0012) / long, 1]
-    return wear(at + JOINT, relief, box, np.linspace(0, 1, 29), steps, dict(colour=c, open=open_, rough=0.92 - button * 0.52))
+    return wear(at + JOINT, relief, box, np.linspace(0, 1, 25), steps, dict(colour=c, open=open_, rough=0.92 - button * 0.52))
 
 
 # ── The glove ───────────────────────────────────────────────────────────────────────────────────
@@ -327,8 +327,8 @@ def glove():
     open_ = hollows(relief, (3, 1.3), (9, 0.45)) * (1 - 0.55 * leather * crease)
     # Between the thumb's ball and the palm, and in between the bases of the fingers.
     open_ *= 1 - 0.55 * smooth(-0.012, -0.024, z)
-    steps = [0, 0.05] + list(np.linspace(0.11, 0.90, 21)) + [0.93, 0.955, 0.975, 1]
-    return wear(at, relief, box, np.linspace(0, 1, 33), steps, dict(colour=c, open=open_, rough=rough))
+    steps = [0, 0.05] + list(np.linspace(0.11, 0.90, 17)) + [0.93, 0.955, 0.975, 1]
+    return wear(at, relief, box, np.linspace(0, 1, 27), steps, dict(colour=c, open=open_, rough=rough))
 
 
 # ── The fingers ─────────────────────────────────────────────────────────────────────────────────
@@ -403,7 +403,7 @@ def finger(kind):
     # The relief is in metres and this tube is one across.
     steps = [0, 0.30, 0.56, 0.68, 0.79, 0.88, 0.95, 1] if kind == 'tip' else [0, 0.25, 0.5, 0.75, 1] if kind == 'joint' else [0, 1]
     true = at * [R, R, long]
-    tri = wear(true, relief, box, np.linspace(0, 1, 17), steps, dict(colour=c, open=open_, rough=rough), bends=True)
+    tri = wear(true, relief, box, np.linspace(0, 1, 13), steps, dict(colour=c, open=open_, rough=rough), bends=True)
     tri[:, :, AT] /= [R, R, long]
     return tri
 
