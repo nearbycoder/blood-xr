@@ -131,7 +131,8 @@ export class Browser extends EventEmitter {
 
   #listen(chrome) {
     const mine = (name, run) => chrome.on(name, (p, session) => { if (session === this.#session) run(p); });
-    let scrolled = '';
+    // The first picture of a page at its top is no scroll, which would hide what is under the pointer for a moment.
+    let scrolled = '0 0';
     mine('Page.screencastFrame', (p) => {
       this.emit('frame', Buffer.from(p.data, 'base64'), p.sessionId);
       const now = `${p.metadata.scrollOffsetX} ${p.metadata.scrollOffsetY}`;
