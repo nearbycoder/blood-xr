@@ -254,3 +254,11 @@ test('a question in the menu is answered there, and by nothing else', async () =
   assert.equal(await closing, false);
   assert.equal(await page.confirm('?', 'Yes', 100), false);
 });
+
+test('a sun that somebody chose in an empty world lasts, though that world\'s own was turned over', () => {
+  const chosen = [0.1, -0.99, 0.1], was = [-0.44944, 0.799, 0.3995];
+  const world = (start, sun_direction) => read({ ...begin({ name: 'Noon', start }), changes: { env: { sun_direction, exposure: [1, 0, 0, 1, 0, 0] } } }).changes.env;
+  assert.deepEqual(world('blank', [...chosen, ...was]), { sun_direction: [...chosen, 0.44944, -0.799, -0.3995], exposure: [1, 0, 0, 1, 0, 0] });
+  assert.deepEqual(world('blank', [...chosen, 0.44944, -0.799, -0.3995]).sun_direction, [...chosen, 0.44944, -0.799, -0.3995]);
+  assert.deepEqual(world('hello', [...chosen, ...was]).sun_direction, [...chosen, ...was]);
+});

@@ -1,0 +1,189 @@
+/// Whether something is a ball or a cylinder, or near enough to roll like one. Only what is seen from
+/// outside counts, so it may be hollow, or have something inside.
+namespace bxr.solid
+
+/// How uneven the outside may be, against its radius: on the whole, and at the worst place. A cube is at
+/// 0.12 and an eight-sided pillar at 0.03.
+const UNEVEN: f32 = 0.055
+const WORST: f32 = 0.16
+/// Share of the outside that has to be there. A mug's handle and a chair's legs leave most of it empty.
+const CLOSED: f32 = 0.92
+/// Places looked at, at most: round the axis and along it, or on each side of a cube for a ball.
+const ROUND: u64 = 24
+const ALONG: u64 = 8
+const SIDE: u64 = 4
+/// About how many points are looked at, where triangles are large enough to choose.
+const DOTS: f32 = 24000.0
+
+/// The round shape of something, in its own frame. `half` is half the length of a cylinder along local Y of
+/// `rot`, and 0 for a ball.
+@derive(Copy)
+struct Round { at: math.Vec3, rot: math.Quat, radius: f32, half: f32 }
+
+fn round(s: Skin) -> Option<Round> {
+    let size = s.high.sub(s.low)
+    let longest = largest(size)
+    if s.faces.is_empty() || std.f32.min(size.x, std.f32.min(size.y, size.z)) < 0.001 { return .None }
+    // Fine enough for the edge of a coin and the girth of a pole.
+    let gap = std.f32.max(std.f32.min(size.x, std.f32.min(size.y, size.z)) / 12.0, longest / 96.0)
+    gap = std.f32.max(gap, std.f32.sqrt(area(s) * 0.5 / DOTS))
+    let dots = scatter(s, gap)
+    if ball(s, dots) is .Some(r) { return .Some(r) }
+
+    let axes: Vec<math.Vec3> = [math.Vec3.Y, math.Vec3.X, math.Vec3.Z]
+    // A wheel in a picture seldom faces along an axis.
+    let turn = bxr.phys.principal(spread(dots)).0
+    for a in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        let to = turn.mul_vec3(a)
+        if largest(to.abs()) < 0.9995 { axes.push(to) }
+    }
+    let best: Option<Round> = .None
+    let least = UNEVEN
+    for a in axes {
+        let .Some(found) = cylinder(dots, a, gap) else { continue }
+        if found.1 < least { least = found.1; best = .Some(found.0) }
+    }
+    best
+}
+
+@inline
+priv fn largest(v: math.Vec3) -> f32 { std.f32.max(v.x, std.f32.max(v.y, v.z)) }
+
+priv fn area(s: Skin) -> f32 {
+    let all: f32 = 0.0
+    for f in 0..s.faces.len() / 3 {
+        let a = s.at[s.faces[f * 3].to_u64()]
+        all += s.at[s.faces[f * 3 + 1].to_u64()].sub(a).cross(s.at[s.faces[f * 3 + 2].to_u64()].sub(a)).length() * 0.5
+    }
+    all
+}
+
+/// Points all over the surface, about `gap` apart where the triangles are larger than that.
+priv fn scatter(s: Skin, gap: f32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for f in 0..s.faces.len() / 3 {
+        let a = s.at[s.faces[f * 3].to_u64()]
+        let b = s.at[s.faces[f * 3 + 1].to_u64()]
+        let c = s.at[s.faces[f * 3 + 2].to_u64()]
+        let far = std.f32.max(a.distance(b), std.f32.max(b.distance(c), c.distance(a)))
+        let k = std.num.clamp(std.f32.ceil(far / gap).to_u64(), 1, 48)
+        if k == 1 { out.push(a.add(b).add(c).scale(1.0 / 3.0)); continue }
+        for i in 0..k + 1 { for j in 0..k + 1 - i {
+            let u = i.to_f32() / k.to_f32()
+            let v = j.to_f32() / k.to_f32()
+            out.push(a.scale(1.0 - u - v).add(b.scale(u)).add(c.scale(v)))
+        } }
+    }
+    out
+}
+
+/// How the points are spread about their middle, as a symmetric matrix.
+priv fn spread(dots: [math.Vec3]) -> math.Mat3 {
+    let c = math.Vec3.ZERO
+    for p in dots { c = c.add(p) }
+    c = c.scale(1.0 / dots.len().to_f32())
+    let x = math.Vec3.ZERO
+    let y = math.Vec3.ZERO
+    let z = math.Vec3.ZERO
+    for p in dots {
+        let d = p.sub(c)
+        x = x.add(d.scale(d.x))
+        y = y.add(d.scale(d.y))
+        z = z.add(d.scale(d.z))
+    }
+    math.Mat3.from_cols(x, y, z)
+}
+
+/// How far out the places reach, and how unevenly, as a share of that. Nothing if too many are missing.
+priv fn even(far: [f32]) -> Option<(f32, f32)> {
+    let n: f32 = 0.0
+    let sum: f32 = 0.0
+    for r in far { if r > 0.0 { n += 1.0; sum += r } }
+    if n < far.len().to_f32() * CLOSED { return .None }
+    let mean = sum / n
+    let off: f32 = 0.0
+    for r in far {
+        if r <= 0.0 { continue }
+        let d = (r - mean) / mean
+        if d.abs() > WORST { return .None }
+        off += d * d
+    }
+    .Some((mean, std.f32.sqrt(off / n)))
+}
+
+/// Which of `n` steps between -1 and 1 a number is in.
+priv fn slot(x: f32, n: u64) -> u64 { std.num.min(std.f32.max((x + 1.0) * 0.5 * n.to_f32(), 0.0).to_u64(), n - 1) }
+
+priv fn ball(s: Skin, dots: [math.Vec3]) -> Option<Round> {
+    let size = s.high.sub(s.low)
+    if std.f32.min(size.x, std.f32.min(size.y, size.z)) < largest(size) * 0.86 { return .None }
+    let at = s.low.add(s.high).scale(0.5)
+    let far: Vec<f32> = Vec.filled(6 * SIDE * SIDE, 0.0)
+    for p in dots {
+        let d = p.sub(at)
+        let a = d.abs()
+        let most = largest(a)
+        if most < 1.0e-6 { continue }
+        let (face, u, v) = if a.x == most { (if d.x > 0.0 { 0u64 } else { 1 }, d.y, d.z) }
+            else if a.y == most { (if d.y > 0.0 { 2u64 } else { 3 }, d.x, d.z) }
+            else { (if d.z > 0.0 { 4u64 } else { 5 }, d.x, d.y) }
+        let i = (face * SIDE + slot(u / most, SIDE)) * SIDE + slot(v / most, SIDE)
+        let r = d.length()
+        if r > far[i] { far[i] = r }
+    }
+    let (radius, uneven) = even(far)?
+    if uneven > UNEVEN { return .None }
+    .Some(Round { at, rot: math.Quat.IDENTITY, radius, half: 0.0 })
+}
+
+/// The cylinder about `axis` that fits best, and how unevenly its side runs.
+priv fn cylinder(dots: [math.Vec3], axis: math.Vec3, gap: f32) -> Option<(Round, f32)> {
+    let rot = math.Quat.from_rotation_arc(math.Vec3.Y, axis)
+    let u = rot.mul_vec3(math.Vec3.X)
+    let v = rot.mul_vec3(math.Vec3.Z)
+    let low = math.Vec3.splat(1.0e9)
+    let high = math.Vec3.splat(-1.0e9)
+    for p in dots {
+        let q = math.Vec3.new(p.dot(u), p.dot(axis), p.dot(v))
+        low = low.min(q)
+        high = high.max(q)
+    }
+    let size = high.sub(low)
+    if (size.x - size.z).abs() > 0.12 * std.f32.max(size.x, size.z) || size.y < 0.001 { return .None }
+    let mid = low.add(high).scale(0.5)
+    // No more places than have points in them.
+    let along = std.num.clamp((size.y / gap / 1.5).to_u64(), 1, ALONG)
+    let turns = std.num.clamp((size.x / gap * 2.0).to_u64(), ROUND / 2, ROUND)
+    let far: Vec<f32> = Vec.filled(turns * along, 0.0)
+    for p in dots {
+        let x = p.dot(u) - mid.x
+        let z = p.dot(v) - mid.z
+        let r = std.f32.sqrt(x * x + z * z)
+        let i = slot((p.dot(axis) - mid.y) * 2.0 / size.y, along) * turns + slot(std.f32.atan2(z, x) / std.f32.PI, turns)
+        if r > far[i] { far[i] = r }
+    }
+    let (radius, uneven) = even(far)?
+    let at = u.scale(mid.x).add(axis.scale(mid.y)).add(v.scale(mid.z))
+    .Some((Round { at, rot, radius, half: size.y * 0.5 }, uneven))
+}
+
+/// The pieces of a body that rolls: a ball, or the side of a cylinder with boxes for its two ends.
+fn Round.pieces(r: Round) -> Vec<bxr.phys.Piece> {
+    if r.half == 0.0 { return [bxr.phys.Piece { shape: .Sphere { radius: std.f32.max(r.radius, THIN) }, pos: r.at }] }
+    let radius = std.f32.max(r.radius, THIN)
+    let half = std.f32.max(r.half, THIN)
+    let out: Vec<bxr.phys.Piece> = [bxr.phys.Piece { shape: .Tube { radius, half }, pos: r.at, rot: r.rot, mass: 1.0 }]
+    // Twelve corners a little inside the round side, so that only that touches the floor when it rolls.
+    let to = radius * 0.985
+    let end = bxr.phys.Shape.Box { half: math.Vec3.new(to * 0.9659, half, to * 0.2588) }
+    for i in 0..3u64 {
+        out.push(bxr.phys.Piece { shape: end, pos: r.at, rot: r.rot.mul(math.Quat.from_rotation_y(i.to_f32() * std.f32.PI / 3.0)), mass: 0.001 })
+    }
+    out
+}
+
+/// Cubic metres.
+fn Round.room(r: Round) -> f32 {
+    let disc = std.f32.PI * r.radius * r.radius
+    if r.half == 0.0 { disc * r.radius * 4.0 / 3.0 } else { disc * r.half * 2.0 }
+}

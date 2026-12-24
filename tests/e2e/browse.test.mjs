@@ -45,8 +45,11 @@ test('its picture comes when something changes, and waits to be shown', { skip }
   const frames = [];
   const take = (jpeg, n) => frames.push({ jpeg, n });
   browser.on('frame', take);
+  let scrolls = 0;
+  browser.on('scrolled', () => { scrolls++; });
   await browser.watch(true);
   await until(() => frames.length > 0);
+  assert.equal(scrolls, 0, 'its first picture is no scroll');
   const { jpeg } = frames[0];
   assert.equal(jpeg.readUInt16BE(0), 0xffd8);
   for (let shown = 0, quiet = 0; quiet < 12; quiet++) { for (; shown < frames.length; shown++, quiet = 0) browser.shown(frames[shown].n); await new Promise((r) => setTimeout(r, 25)); }
