@@ -1,0 +1,126 @@
+/// The guns: what each holds, how it kicks and what a hit does. No picture and no input here.
+namespace bxr.arms
+
+@derive(Copy, Eq)
+pub enum Gun { Revolver, Shotgun, Machine }
+
+pub const GUNS: [Gun; 3] = [Gun.Revolver, Gun.Shotgun, Gun.Machine]
+
+/// What a gun does. `Gun.kind` gives the usual numbers.
+@derive(Copy)
+pub struct GunKind {
+    /// Shots before it has to be loaded.
+    pub holds: u32 = 6
+    /// Seconds between two shots.
+    pub gap: f32 = 0.2
+    /// Goes on for as long as the trigger is held.
+    pub automatic: bool = false
+    pub pellets: u32 = 1
+    /// How far the pellets fan out, in radians from the middle.
+    pub spread: f32 = 0.0
+    /// What one pellet takes away. A walker has 2, and a head counts three times.
+    pub harm: f32 = 1.0
+    /// How hard what is hit is pushed, in metres a second.
+    pub shove: f32 = 1.0
+    /// How far it jumps back in the hand, in metres, and up, in radians.
+    pub kick: f32 = 0.03
+    pub rise: f32 = 0.2
+    /// Seconds to load it. A movement does it in half the time.
+    pub load: f32 = 1.1
+    /// The size of the flash, in metres.
+    pub flash: f32 = 0.3
+}
+
+pub fn Gun.index(g: Gun) -> u64 { match g { .Revolver => 0, .Shotgun => 1, .Machine => 2 } }
+pub fn Gun.name(g: Gun) -> str { match g { .Revolver => "revolver", .Shotgun => "shotgun", .Machine => "machine pistol" } }
+/// The gun people mean by a name, or none.
+pub fn gun_named(s: str) -> Option<Gun> {
+    match s {
+        "revolver" | "pistol" => .Some(.Revolver)
+        "shotgun" | "sawn-off" | "sawn-off shotgun" => .Some(.Shotgun)
+        "machine" | "machine pistol" | "uzi" | "smg" => .Some(.Machine)
+        _ => .None
+    }
+}
+
+pub fn Gun.kind(g: Gun) -> GunKind {
+    match g {
+        .Revolver => GunKind { holds: 6, gap: 0.17, harm: 1.5, shove: 1.9, kick: 0.045, rise: 0.42, load: 1.1, flash: 0.34 }
+        .Shotgun => GunKind { holds: 2, gap: 0.24, pellets: 9, spread: 0.075, harm: 0.8, shove: 1.0, kick: 0.085, rise: 0.62, load: 1.0, flash: 0.62 }
+        .Machine => GunKind { holds: 32, gap: 0.078, automatic: true, spread: 0.014, harm: 0.62, shove: 0.55, kick: 0.017, rise: 0.055, load: 1.2, flash: 0.25 }
+    }
+}
+
+/// A gun in a hand: what is left in it and what it is busy with.
+@derive(Copy)
+pub struct Held {
+    pub gun: Gun = .Revolver
+    pub rounds: u32 = 6
+    /// Seconds until it can fire again.
+    pub cool: f32 = 0.0
+    /// Seconds of loading left, out of how many.
+    pub loading: f32 = 0.0
+    pub load_for: f32 = 1.0
+    /// Seconds since it fired.
+    pub since: f32 = 9.0
+    /// The trigger came down while it could not fire yet, so it fires as soon as it can.
+    owed: bool = false
+    /// The trigger has to come up first.
+    spent: bool = false
+}
+
+/// What pulling the trigger came to.
+@derive(Copy, Eq)
+pub enum Pull { Nothing, Fire, Dry }
+
+pub fn Held.new(gun: Gun) -> Held { Held { gun, rounds: gun.kind().holds } }
+
+/// How far loading has come, from 0 to 1, and 1 when it isn't loading.
+pub fn Held.loaded(h: Held) -> f32 { if h.loading <= 0.0 { 1.0 } else { 1.0 - h.loading / h.load_for } }
+
+/// Begins to load. By a movement it takes half as long. False if it is full or already at it.
+pub fn Held.load(mut h: Held, by_hand: bool) -> bool {
+    let k = h.gun.kind()
+    if h.loading > 0.0 || h.rounds >= k.holds { return false }
+    h.load_for = k.load * if by_hand { 0.5 } else { 1.0 }
+    h.loading = h.load_for
+    h.owed = false
+    true
+}
+
+/// One frame. `down` is true in the frame the trigger is pulled, `held` for as long as it is.
+/// A shot counts one round, whatever its pellets.
+pub fn Held.step(mut h: Held, down: bool, held: bool, dt: f32) -> Pull {
+    let k = h.gun.kind()
+    h.cool -= dt
+    h.since += dt
+    if !held { h.spent = false }
+    if h.loading > 0.0 {
+        h.loading -= dt
+        if h.loading > 0.0 { return .Nothing }
+        h.loading = 0.0
+        h.rounds = k.holds
+        // A trigger that was held through all of it goes on by itself only in an automatic gun.
+        h.spent = held && !k.automatic
+    }
+    if down { h.owed = true }
+    let wants = h.owed || (k.automatic && held && !h.spent)
+    if !wants { return .Nothing }
+    if h.rounds == 0 {
+        h.owed = false
+        if h.spent { return .Nothing }
+        h.spent = true
+        return .Dry
+    }
+    // A trigger pulled a moment too early counts. One pulled long before doesn't.
+    if h.cool > 0.0 {
+        if h.cool > 0.13 { h.owed = false }
+        return .Nothing
+    }
+    h.owed = false
+    h.rounds -= 1
+    // Keeps the rhythm at any frame rate.
+    h.cool = if h.cool > -dt { h.cool + k.gap } else { k.gap }
+    h.since = 0.0
+    .Fire
+}

@@ -1,0 +1,112 @@
+/// What an agent can do here besides editing the world. See `bxr.live`.
+namespace brickyard
+
+pub const TOOLS: str = r#"[
+{"name": "build", "description": "Put bricks on the board as text, in place of what is there, or added to it. One step of undo. A brick is kind,colour,turn,x,y,z: x 0-31 and z 0-19 are studs from the back left corner, y counts plates up from 0, turn is quarter turns. A brick is 3 plates high, a plate 1. Kinds (studs wide x deep before turning): 0 1x1, 1 2x1, 2 4x1, 3 2x2, 4 3x2, 5 4x2; plates 6 1x1 round, 7 2x1, 8 2x2, 9 4x2, 10 4x4; 11 smooth 2x1; 12 slope 1x1, 13 slope 2x2, 14 upside-down slope 2x2; round 15 1x1, 16 2x2, 17 dome, 18 cone, 19 horn; 20 arch 4x1, 21 window 2x1 6 high. Colours: 0 blood red, 1 dark red, 2 orange, 3 yellow, 4 lime, 5 green, 6 teal, 7 sky blue, 8 blue, 9 violet, 10 pink, 11 white, 12 grey, 13 black, 14 brown, 15 sand. Bricks have to stand on the board (y 0) or on each other's studs, or they fall.",
+ "params": {"type": "object", "properties": {"bricks": {"type": "string", "description": "such as: 5,0,0,10,0,8 3,2,0,11,3,8"}, "add": {"type": "boolean", "description": "keep what is there"}}, "required": ["bricks"]}},
+{"name": "read_build", "description": "What stands on the board now, in the same text.", "params": {"type": "object", "properties": {}}},
+{"name": "plan", "description": "Open one of the plans that people follow step by step.",
+ "params": {"type": "object", "properties": {"name": {"type": "string", "enum": ["heart", "duck", "rocket", "car", "bat", "skull", "chapel", "dragon"]}}, "required": ["name"]}},
+{"name": "bring_down", "description": "Start knocking the build down with a tool, or fly every brick back with rewind.",
+ "params": {"type": "object", "properties": {"with": {"type": "string", "enum": ["hammer", "cannon", "bombs", "wrecking ball", "rewind"]}}, "required": ["with"]}},
+{"name": "life_size", "description": "Let the person stand inside what they built, or bring them back to the table. The view goes dark for a moment.",
+ "params": {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]}},
+{"name": "table_height", "description": "Set how high the table is above the floor, in centimetres, 40 to 125.",
+ "params": {"type": "object", "properties": {"cm": {"type": "number"}}, "required": ["cm"]}}
+]"#
+
+/// What a rebuild, or the next build of the code, needs to go on from here. `@load` reads it.
+pub fn keep(g: Game) -> str {
+    let s = g.stand
+    let ahead = s.rot.mul_vec3(math.Vec3.Z)
+    let plan = if g.model.at == NOWHERE { -1i32 } else { g.model.at.to_i32() }
+    let flags: u32 = (if g.on_real { 1u32 } else { 0 }) | (if g.chosen { 2u32 } else { 0 }) | (if g.life { 4u32 } else { 0 }) | (if g.t.mirror { 8u32 } else { 0 })
+    // In the middle of a demolition, the build as it was: that is what it would fly back to.
+    let now = if g.t.stage == .Building { g.t.text() } else { g.t.before() }
+    "{\"own\":\"${mine(g)}\",\"now\":\"$now\",\"plan\":$plan,\"x\":${s.pos.x},\"y\":${s.pos.y},\"z\":${s.pos.z},\"yaw\":${std.f32.atan2(ahead.x, ahead.z)},\"flags\":$flags,\"tool\":${g.smash.tool},\"colour\":${g.t.colour}}"
+}
+
+pub fn tool(mut g: Game, mut w: bxr.World, name: str, args: str) -> str {
+    if name == "@load" { load(mut g, mut w, args); return "loaded" }
+    if name == "@busy" { return if g.t.stage == .Breaking && g.smash.shots > 0 { "the demolition" } else { "" } }
+    if name == "build" {
+        let text = bxr.live.text_arg(args, "bricks") ?? return "\"bricks\" is a text of bricks."
+        if g.t.stage != .Building { return "The build is being knocked down. Rewind first." }
+        if g.model.at != NOWHERE { turn_to(mut g, mut w, .Build) }
+        let more = flag_arg(args, "add") ?? false
+        let all = if more { "${g.t.text()}; board $text" } else { "board $text" }
+        let (made, left) = g.t.load(all)
+        g.save_in = 0.6
+        return if left > 0 { "$made bricks are on the board. $left had no room, or couldn't be read." } else { "$made bricks are on the board." }
+    }
+    if name == "read_build" { return g.t.text() }
+    if name == "plan" {
+        let what = bxr.live.text_arg(args, "name") ?? ""
+        for i in 0..PLANS {
+            if std.text.ascii_lower_str(plan(i).name) != what { continue }
+            if g.smash.on { return "The build is being knocked down. Rewind first." }
+            turn_to(mut g, mut w, .Plans)
+            start_plan(mut g, mut w, i.to_u32())
+            return "The plan of the $what lies open. It has ${g.model.steps} steps."
+        }
+        return "There is no such plan."
+    }
+    if name == "bring_down" {
+        let with = bxr.live.text_arg(args, "with") ?? ""
+        if with == "rewind" { if g.t.stage != .Breaking { return "Nothing is broken." }; rewind(mut g, mut w); return "Every brick flies back." }
+        let all = ["hammer", "cannon", "bombs", "wrecking ball"]
+        for i in 0..4u64 {
+            if all[i] != with { continue }
+            if !g.smash.on { g.smash.tool = i.to_u32(); turn_to(mut g, mut w, .Smash) } else { g.smash.pick(mut w, mut g.t, i.to_u32()) }
+            return "Ready to bring it down with the $with."
+        }
+        return "\"with\" is hammer, cannon, bombs, wrecking ball or rewind."
+    }
+    if name == "life_size" {
+        let on = flag_arg(args, "on") ?? return "\"on\" is true or false."
+        if on == g.life { return "That is how it is already." }
+        g.turning = true
+        g.t.let_go()
+        return if on { "They are about to stand inside it." } else { "They are on their way back to the table." }
+    }
+    if name == "table_height" {
+        let cm = bxr.live.number_arg(args, "cm") ?? return "\"cm\" is a number, 40 to 125."
+        if cm < 40.0 || cm > 125.0 { return "The table can be 40 to 125 cm high." }
+        raise(mut g, g.floor + cm / 100.0 - g.stand.pos.y)
+        return "The table is moving to $cm cm."
+    }
+    ""
+}
+
+priv fn load(mut g: Game, mut w: bxr.World, args: str) {
+    let y = bxr.live.number_arg(args, "y") ?? return
+    let pos = v3(bxr.live.number_arg(args, "x") ?? 0.0, y, bxr.live.number_arg(args, "z") ?? 0.0)
+    g.stand = Spot { pos, yaw: bxr.live.number_arg(args, "yaw") ?? 0.0 }.pose()
+    let flags = (bxr.live.number_arg(args, "flags") ?? 0.0).to_u32()
+    g.on_real = (flags & 1) != 0
+    g.chosen = (flags & 2) != 0
+    g.life = (flags & 4) != 0
+    g.t.mirror = (flags & 8) != 0
+    g.smash.tool = std.num.min((bxr.live.number_arg(args, "tool") ?? 1.0).to_u32(), 3)
+    g.t.colour = std.num.min((bxr.live.number_arg(args, "colour") ?? 0.0).to_u32(), 15)
+    g.own = bxr.live.text_arg(args, "own") ?? ""
+    let _ = g.t.load(bxr.live.text_arg(args, "now") ?? "", 0.0, 0.0)
+    g.t.forget()
+    let plan = bxr.live.number_arg(args, "plan") ?? -1.0
+    if plan >= 0.0 {
+        g.cheered = true
+        g.menu.open(mut w, .Plans)
+        g.model.open(mut w, g.t, std.num.min(plan.to_u32(), 7))
+        let _ = g.model.follow(mut w, mut g.t)
+        g.cheered = g.model.done()
+    }
+    g.since = 1000
+    g.resumed = true
+    put(mut g, mut w)
+}
+
+/// A true or false from a tool's `args`.
+priv fn flag_arg(args: str, key: str) -> Option<bool> {
+    let v = std.json.Value.parse(args) catch { std.json.Bad { .. } => return .None }
+    v.get_view(key)?.as_bool()
+}

@@ -66,6 +66,8 @@ prints a package's signatures.
 - `World.finish` is what empties the event queue, so a test loop without it grows.
 - Read input through `bxr.input.Tracker` and `bxr.interact.actors(tracker, f)`, not raw hands.
 - Put a floating panel on a `bxr.ui.Holder`, and people can move, pin and resize it: `docs/PANELS.md`.
+- What an earlier visit saved arrives after `setup`, so call `World.saved` in the first frame. A test hands it
+  over with `w.restore(key, value)`.
 - `World.finish` can run twice after one `begin`; the same sounds are written again.
 - Move the player with `bxr.interact.Locomotion.step`, which knows hands, controllers and keys. Setting
   `w.rig` takes effect from the next frame.
