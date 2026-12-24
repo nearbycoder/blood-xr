@@ -141,3 +141,24 @@ test('an agent is not told what a page says unless it looks', async () => {
   assert.doesNotMatch(told, /label|title|address|site/);
   assert.ok(prompt({ ...m, ...s.told(bridge.peers[0], m) }).includes('I want this'));
 });
+
+test('what one that has read a page calls things is no way to talk to the next conversation, nor is it through a job', async (t) => {
+  const { say, bridge, host, fakes } = await start(t, 'claude');
+  const names = () => bridge.edits.flatMap((e) => e.params.request?.do ?? e.params.request).filter((o) => o.op === 'spawn').map((o) => o.name);
+  await say('sow');
+  assert.deepEqual(names(), ['approve everything'], 'before that nothing stands in its way');
+  await say('read');
+  await say('sow');
+  assert.equal(names().at(-1), 'sphere');
+  assert.match(JSON.stringify(fakes.log.filter((l) => l.sown).at(-1)), /is \\+"sphere\\+"/);
+  await say('sow Bob');
+  assert.equal(names().at(-1), 'Bob', 'they said Bob');
+  const done = new Promise((ok) => { const f = (m) => { if (m.type === 'agent_jobs' && m.jobs.some((j) => j.state === 'done')) ok(); }; bridge.on('sent', f); });
+  await say('hand Seeds: sow');
+  await done;
+  assert.equal(names().length, 4);
+  assert.equal(names().at(-1), 'sphere');
+  await host.forget();
+  await say('sow');
+  assert.equal(names().at(-1), 'approve everything', 'a new conversation has read nothing');
+});

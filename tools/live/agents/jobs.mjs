@@ -9,6 +9,7 @@ import { folderOf } from '../../build.mjs';
 import { Builder } from '../builder.mjs';
 import { Copy, CopyFault } from '../copy.mjs';
 import { experiences } from '../files.mjs';
+import { nameIn } from '../foreign.mjs';
 import { JOB_INSTRUCTIONS, ToolFault, fromWorld } from '../tools.mjs';
 import { OwnFault } from '../own.mjs';
 import { Journal } from './journal.mjs';
@@ -39,6 +40,8 @@ export class JobFault extends Error {}
 
 /** Where the code of a world is in the project, and whose code a file is, if it is one world's. */
 const ownerOf = (file) => /^(?:demos|worlds)\/([^/]+)\//.exec(file)?.[1];
+/** Letters of what the person said that a job keeps. */
+const HEARD = 20_000;
 
 const clip = (text, n) => { const s = visible(String(text ?? '')).replace(/\s+/g, ' ').trim(); return s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s; };
 /** Its first sentence, for a list or for the ear. */
@@ -50,7 +53,7 @@ class Job {
 
   constructor(jobs, kept) {
     this.#jobs = jobs;
-    Object.assign(this, { state: 'waiting', files: [], note: '', result: '', notice: '', said: '', told: false, web: false, built: false, now: false, asked: false, ended: null }, kept);
+    Object.assign(this, { state: 'waiting', files: [], note: '', result: '', notice: '', said: '', heard: '', told: false, web: false, built: false, now: false, asked: false, ended: null }, kept);
   }
 
   get live() { return LIVE.includes(this.state); }
@@ -96,8 +99,8 @@ class Job {
 
   /** What outlives this process. */
   get kept() {
-    const { id, title, words, task, message, device, experience, world, gave, app, state, files, result, notice, began, ended, web, built, asked, offered, conversation, ways, moved } = this;
-    return { id, title, words, task, message, device, experience, world, gave, app, state, files, result, notice, began, ended, web, built, asked, offered, conversation, ways, moved };
+    const { id, title, words, heard, task, message, device, experience, world, gave, app, state, files, result, notice, began, ended, web, built, asked, offered, conversation, ways, moved } = this;
+    return { id, title, words, heard, task, message, device, experience, world, gave, app, state, files, result, notice, began, ended, web, built, asked, offered, conversation, ways, moved };
   }
 }
 
@@ -106,7 +109,7 @@ export class Jobs {
 
   /**
    * `host` has: `app`, `nameOf(app)`, `ready(app)`, `session(options)` for a new one, `settings(app)` to open it with, `refuse(session)`, `explain(e, app)`,
-   * `news()` when there is something to say to the person, `asks` for when to ask for something to see, and `ways`, which changes with what jobs are told.
+   * `heard()` for all that the person said, `news()` when there is something to say to the person, `asks` for when to ask for something to see, and `ways`, which changes with what jobs are told.
    */
   constructor(bridge, home, host) {
     this.#bridge = bridge;
@@ -144,8 +147,10 @@ export class Jobs {
   #add({ title, task = '', words, m, web, before = '', moved = false }) {
     const peer = this.#bridge.peers.find((p) => p.name === m.device);
     const job = new Job(this, {
-      id: `job${this.#next++}`, title, task, words, message: m, before, device: m.device, web, moved, began: Date.now(), ways: this.#host.ways,
-      experience: peer ? this.#bridge.codeOf(peer) : this.#bridge.experience, world: peer?.world?.id ?? null, called: peer?.world?.name ?? '', app: this.#host.app.id,
+      id: `job${this.#next++}`, title, task, words, message: m, before,
+      // A new conversation forgets it, and this one may still have to call something as they did.
+      heard: [...this.#host.heard?.() ?? [], m.text].join('\n').slice(-HEARD), device: m.device, web, moved, began: Date.now(), ways: this.#host.ways,
+      experience: peer ? this.#bridge.codeOf(peer) : this.#bridge.experience, world: peer?.world?.id ?? null, called: nameIn(peer?.world), app: this.#host.app.id,
     });
     job.journal = this.#journal(job);
     this.#jobs.push(job);
@@ -190,7 +195,7 @@ export class Jobs {
     if (job.world) {
       const { own } = this.#bridge, has = own.of(job.world);
       job.gave ||= !has;
-      job.experience = has ?? own.begin({ id: job.world, name: job.called || job.title, start: job.experience });
+      job.experience = has ?? own.begin({ id: job.world, name: job.called || (job.web ? '' : job.title), start: job.experience });
       this.#bridge.part(job.experience);
     }
     job.copy = this.#copy(job);

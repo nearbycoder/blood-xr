@@ -63,7 +63,7 @@ export class Host extends EventEmitter {
     this.#ways = hash(HOSTED_INSTRUCTIONS, look.definitions);
     look.close();
     this.#jobs = new Jobs(bridge, home, {
-      asks, get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
+      asks, get app() { return host.#app; }, ways: hash(JOB_INSTRUCTIONS, look.definitions), heard: () => this.#heard(), nameOf: (id) => this.#apps.find((a) => a.id === id)?.name ?? id, ready: (id) => this.#exes.has(id),
       session: ({ app, ...rest }) => this.#session({ ...rest, app: this.#apps.find((a) => a.id === app), exe: this.#exes.get(app) }),
       settings: (id) => this.#choices.of(id), refuse: (session) => this.#refuse(session), news: () => { this.#tellNews(); if (this.#queue.length && this.#main?.busy) this.#makeRoom(); },
       explain: (e, id) => this.#explain(e, this.#apps.find((a) => a.id === id)).message,
@@ -90,13 +90,16 @@ export class Host extends EventEmitter {
       bridge: this.#bridge, app, exe, journal, instructions, web, job,
       on: {
         ask: (session, request) => this.#ask(session, request), say: (session, text, tool) => this.#says(session, text, tool), tell: (m) => this.#bridge.tell(m), turn: () => ++this.#turn,
-        goes: (session, to) => this.#goes(session, to), web: (session) => this.#sawWeb(session),
+        said: (session) => [...this.#heard(), session.job?.heard ?? ''], goes: (session, to) => this.#goes(session, to), web: (session) => this.#sawWeb(session),
         using: (session, u) => { if (session === this.#main) this.#uses(u); },
         began: (session, id) => { if (session.job) session.job.conversation = id; },
         ...(job ? {} : { settings: (settings) => this.#settings(settings), background: (session) => this.#background(session), hands: () => !this.#single }),
       },
     });
   }
+
+  /** All that the person said in this conversation. */
+  #heard() { return this.#journal?.said() ?? []; }
 
   #background(session) {
     const busy = () => { if (session.job) throw new ToolFault('You are in the background already, and nobody waits for you. Do it yourself.'); };

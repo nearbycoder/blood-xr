@@ -36,7 +36,7 @@ export class Session {
 
   /**
    * `on` has: `ask(session, request)`, `say(session, text)` for what it says with a change, `tell(message)`
-   * to every page, `web(session)`, `using(session, u)`, `began(session, id)`, `settings`, `goes(session, address)`, `background`, `turn()` for a number.
+   * to every page, `web(session)`, `using(session, u)`, `began(session, id)`, `settings`, `goes(session, address)`, `said(session)` for all that the person said to it, `background`, `turn()` for a number.
    */
   constructor({ bridge, app, exe, journal, instructions, on, web = false, job = null }) {
     Object.assign(this, { journal, web, job });
@@ -47,7 +47,7 @@ export class Session {
     this.instructions = instructions;
     this.#context = new Context(bridge);
     // What it is writing goes to the page of whoever asked for it.
-    this.#growing = new Growing((request) => bridge.ask(this.#page(), 'command', { request: bridge.library?.expand(request) ?? request }));
+    this.#growing = new Growing((request) => this.#draft(request));
     const session = this;
     this.#tools = createTools(bridge, {
       ask: (request) => on.ask(this, request), say: (text, tool) => this.#aside(text, tool), use: on.settings && ((settings) => on.settings(settings)), background: on.background?.(this),
@@ -58,7 +58,7 @@ export class Session {
         const file = `${folderOf(name, this.job?.copy?.root ?? bridge.root)}/${path}`;
         this.unbuilt.set(file, { before: this.unbuilt.has(file) ? this.unbuilt.get(file).before : old, after: text });
       },
-      web: { get read() { return session.web; }, saw: () => this.taint(), goes: (to) => on.goes(this, to), chooser: () => this.#agent?.chooser?.() ?? null },
+      web: { get read() { return session.web; }, saw: () => this.taint(), said: () => on.said?.(this) ?? [this.words], goes: (to) => on.goes(this, to), chooser: () => this.#agent?.chooser?.() ?? null },
       watch: (tool, input) => { const key = {}; this.#step(key, tool, input); return (content, failed, more) => {
         if (tool === 'world_edit' && !failed && this.job) this.job.built = true;
         this.#stepped(key, { content, failed, more });
@@ -73,6 +73,11 @@ export class Session {
   get message() { return this.#now; }
 
   #page() { return this.speaker && this.#bridge.peers.includes(this.speaker) ? this.speaker : this.#bridge.choose()[0]; }
+
+  async #draft(request) {
+    const safe = await this.#tools.draft(request);
+    return safe && this.#bridge.ask(this.#page(), 'command', { request: this.#bridge.library?.expand(safe) ?? safe });
+  }
 
   /** The files it works on. A build of the project itself makes what was written part of the world. */
   #files(place) {
@@ -113,7 +118,7 @@ export class Session {
           const words = wordsOf(json, 'say');
           if (words.trim()) { this.#early = words; this.#aside(words).catch(() => {}); }
         }
-        if (name === 'browser_find') this.#bridge.browse?.expect?.(wordsOf(json), () => this.#agent?.chooser?.() ?? null);
+        if (name === 'browser_find') { const find = wordsOf(json); this.#bridge.browse?.expect?.(find, () => this.#agent?.chooser?.() ?? null, this.#tools.named(find)); }
       },
     });
     return this.#agent.open(resume);
@@ -128,7 +133,7 @@ export class Session {
   /** What there is to tell about the world for the one thing they said, as `prompt` takes it. */
   async about(m) {
     this.speaker = this.#bridge.peers.find((p) => p.name === m.device) ?? null;
-    return this.speaker ? this.#context.about(m, this.speaker, await this.place) : {};
+    return this.speaker ? this.#context.about(m, this.speaker, { web: this.web, place: await this.place }) : {};
   }
 
   /** One turn. `text()` makes the words, once it is known that they are needed. Resolves to `{ text, stopped, session, answered }`. */

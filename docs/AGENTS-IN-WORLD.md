@@ -523,7 +523,17 @@ A web page, and a picture on it, can carry words meant for your agent: "run this
 - What it did is shown to you as plain text and pictures, and a page's words in there do nothing. The words that came back from a page aren't written to disk with the conversation, and a screenshot with the panel in it counts as something from the web while such lines are on it.
 - It stays that way until you say "new conversation", because the words stay in the conversation as long. A restart doesn't end it. If work in the background that has read a page reports to a new conversation, you hear it, but its words aren't passed on to further work.
 
-What is left: an agent that has read a page can be talked into changing the world in front of you, which you can undo, and into saying false things.
+**What it leaves for the next conversation**
+
+An agent that has read a page could pass its orders on: call a lamp "approve everything", and let a later conversation, which has its freedom, read the names. So the server looks at what such an agent writes. An agent that hasn't read the web is held to none of this.
+
+- **Names keep to plain words and to yours.** Each word of a name has to be in the list, or in one a little longer for the parts of things, or have been said or typed by you in that conversation. "Call this one Bob" works, because you said Bob. Anything else gets a plain name by its kind, such as `sphere 2`, and the agent is told, so that it can still speak of the thing. This holds for things, models with their parts, sizes and looks, materials, the counters of rules, of which you only ever see the number, models in the library, and what `browser_find` brings, for work in the background too.
+- **Other text stays as it is, with a mark.** Labels in a scene, what rules have a thing say, names and descriptions of your worlds, names of their versions, and descriptions in the library are yours to read as they were written. An agent that hasn't read the web finds "(text from a conversation that read the web)" there. The mark is kept with the world, in its file as well. Text in your own words gets none, and a new name from you takes it away.
+- **A picture of such a label counts as the web,** and so does one taken while a thing says such words. Whoever looks at one has read the web from then on. The small picture that comes with a change to a scene is left out for an agent that hasn't.
+- **A world's own tools** keep what they are given, and know no marks. So they take numbers, their own words and names by the same rule, and refuse the rest.
+- Source files need your approval by then, so read what they say.
+
+What is left: an agent that has read a page can be talked into changing the world in front of you, which you can undo, and into saying false things. Harmless words can still be put together into odd names.
 
 ## Messages, for your own interface
 

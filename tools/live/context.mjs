@@ -3,6 +3,7 @@
 // Each question it doesn't have to ask is a second or two that the person doesn't stand waiting.
 import { join } from 'node:path';
 import { folderOf } from '../build.mjs';
+import { UNREAD } from './foreign.mjs';
 import { listFiles, readSource } from './files.mjs';
 
 /** A world whose code is no longer than this is sent whole; it costs less than one more question. */
@@ -101,8 +102,9 @@ export class Context {
   /**
    * What goes with one thing the person said: `pointing` filled in, `world` if it hasn't been told
    * or is another one now, and `code`, text for the agent; from `place`, `{ root, experience }`, if it works in a copy. Any of it may be missing; the agent has tools for the rest.
+   * `web` is whether it has read the web, and may read what another that did wrote.
    */
-  async about(m, peer, place = null) {
+  async about(m, peer, { web = false, place = null } = {}) {
     const { pointing, pointing_at_start: before } = m;
     const out = { pointing, pointing_at_start: before };
     const ask = async (op) => {
@@ -120,7 +122,8 @@ export class Context {
       out.pointing = measured(pointing, meshes, materials);
       out.pointing_at_start = measured(before, meshes, materials);
       // What moves or was just made isn't news. Another page, other code or another set of things is.
-      const own = peer.world && { name: peer.world.name, ...(peer.world.about && { about: peer.world.about }), starts_from: this.#bridge.own.from(peer.experience), ...(this.#bridge.own.of(peer.world.id) && { has_its_own_code: true }) };
+      const told = (k) => (!web && peer.world.web?.includes(k) ? UNREAD : peer.world[k]);
+      const own = peer.world && { name: told('name'), ...(peer.world.about && { about: told('about') }), starts_from: this.#bridge.own.from(peer.experience), ...(this.#bridge.own.of(peer.world.id) && { has_its_own_code: true }) };
       const models = this.#bridge.library?.list().map((m) => m.name) ?? [];
       const is = JSON.stringify([models, peer.experience, peer.name, this.#bridge.lastBuild?.at ?? '', tools, peer.world?.id, own]);
       if (is !== this.#world) out.world = fit({ ...(own && { their_own_world: own }), ...world, tools, ...(models.length ? { their_own_models: models } : {}) }, MAX_WORLD);

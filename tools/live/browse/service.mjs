@@ -17,7 +17,7 @@ import { OFFER, Shaper } from './shaper.mjs';
 const JUST_NOW = 4000;
 
 export class BrowseService {
-  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #chosen = false; #home; #window; #questioned = false; #field = false; #finder; #wondered = null; #early = 0; #shaper; #offered = false; #borrowed = null; #aside = '';
+  #bridge; #browser; #viewer = null; #plucker; #here = null; #at = null; #looking = false; #again = false; #later = null; #asked = ''; #called = ''; #chosen = false; #home; #window; #questioned = false; #field = false; #finder; #wondered = null; #early = 0; #shaper; #offered = false; #borrowed = null; #aside = '';
 
   /** `window` is for this run alone. Without it, what the person chose last counts, and at first there is none. */
   constructor(bridge, home, { exe = process.env.BXR_LIVE_BROWSER === 'off' ? null : findChrome(), also, idle, find, plucker, shaper, window } = {}) {
@@ -103,17 +103,18 @@ export class BrowseService {
     this.#keep({ window });
     this.#bridge.tell?.({ type: 'browse', window });
     if (!this.open) return;
-    const { address } = this.#browser.page, peer = this.#viewer, asked = this.#asked;
+    const { address } = this.#browser.page, peer = this.#viewer, asked = this.#asked, called = this.#called;
     await this.#browser.close('again');
     if (peer) await this.show(peer, /^https?:/.test(address) ? address : '');
     this.#asked = asked;
+    this.#called = called;
   }
 
   /** Its cookies, history, sign-ins and answers, all of it. What was plucked is in worlds now, and stays. */
   async forget(peer) {
     await this.#browser.close('forgot');
     rmSync(profileIn(this.#home), { recursive: true, force: true, maxRetries: 5 });
-    this.#asked = '';
+    this.#asked = this.#called = '';
     this.#chosen = false;
     this.#browser.engine = 'google';
     peer?.ws.send(JSON.stringify({ type: 'note', text: 'The browser has forgotten everything: its history, cookies and sign-ins.' }));
@@ -144,11 +145,15 @@ export class BrowseService {
 
   // ── For the person and for an agent ──
 
-  /** Opens it in front of whoever is on `peer`: at an address, at a search, or where a search begins. */
-  async show(peer, to = '') {
+  /**
+   * Opens it in front of whoever is on `peer`: at an address, at a search, or where a search begins. What is taken out
+   * there is named after `called`, which an agent that has read the web can't choose freely.
+   */
+  async show(peer, to = '', called = to) {
     if (!this.available) throw new BrowserFault('There is no Google Chrome on the computer, and the browser needs one.');
     const was = this.open;
     this.#asked = String(to);
+    this.#called = String(called);
     if (was && this.#viewer === peer) this.#tell({ bring: !to });
     this.#plucker.prepare?.();
     if (!was || to) await this.#browser.start(to);
@@ -238,6 +243,7 @@ export class BrowseService {
   async find(peer, what, chooser = null) {
     if (!this.available) throw new BrowserFault('There is no Google Chrome on the computer, and the browser needs one.');
     this.#asked = what.find;
+    this.#called = what.called ?? what.find;
     this.#plucker.prepare?.();
     // It may have asked already, if this was begun early.
     const wonders = new Promise((ok) => { this.#wondered = () => ok(null); if (this.#questioned) ok(null); });
@@ -262,10 +268,11 @@ export class BrowseService {
    * An agent is about to ask for `find`, or for something it hasn't said yet. Writing down the whole call takes
    * it a second or more, so what is needed for it begins now.
    */
-  expect(find, chooser) {
+  expect(find, chooser, called = find) {
     if (!this.available || this.#finder.busy) return;
     if (!find) { if (!this.#finder.more) this.#browser.wake().catch(() => {}); return; }
     this.#asked = find;
+    this.#called = called;
     this.#plucker.prepare?.();
     this.#finder.look(find, this.#ways(chooser));
     // It may never come to that.
@@ -350,7 +357,7 @@ export class BrowseService {
     if (peer !== this.#viewer) return;
     if (m.do === 'shown') return void this.#browser.shown(Number(m.n));
     if (m.do === 'again') return void this.#browser.again().catch(() => {});
-    if (m.do === 'go') { this.#asked = String(m.to ?? ''); return void this.#browser.go(this.#asked).catch((e) => this.#tell({ note: e.message })); }
+    if (m.do === 'go') { this.#asked = this.#called = String(m.to ?? ''); return void this.#browser.go(this.#asked).catch((e) => this.#tell({ note: e.message })); }
     if (m.do === 'input' && m.input && typeof m.input === 'object') return this.#input(m.input);
     if (m.do === 'dictate' && typeof m.text === 'string') return void this.#browser.dictate(m.text.slice(0, 2000), Number.isFinite(m.x) ? m.x : null, Number.isFinite(m.y) ? m.y : null).catch((e) => this.#tell({ note: e instanceof BrowserFault ? e.message : 'That could not be written there.' }));
     if (m.do === 'take' && /^[\w-]{8,64}$/.test(m.id)) return void this.#take(peer, m.id, Number(m.x), Number(m.y), null);
@@ -399,7 +406,7 @@ export class BrowseService {
       const got = await this.#browser.take(x, y, thing);
       // Where in the picture they point, for one that shows several things.
       const at = got.rect && got.from === 'original' ? [(x - got.rect.x) / got.rect.w, (y - got.rect.y) / got.rect.h] : null;
-      await this.#plucker.make(id, { ...got, at, called: this.#asked, title: this.#browser.page.title, taken: Date.now() - t }, (m) => { say(m); if (m.stage === 'solid') this.#offer(); });
+      await this.#plucker.make(id, { ...got, at, called: this.#called, title: this.#browser.page.title, taken: Date.now() - t }, (m) => { say(m); if (m.stage === 'solid') this.#offer(); });
     } catch (e) {
       say({ error: e instanceof BrowserFault ? e.message : 'That picture could not be taken out.' });
       if (!(e instanceof BrowserFault)) this.#bridge.emit('problem', { kind: 'browser', text: 'Something could not be taken out of the page.', detail: String(e.stack ?? e), device: peer.name });

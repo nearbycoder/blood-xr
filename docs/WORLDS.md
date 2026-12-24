@@ -96,6 +96,7 @@ Much of what makes a world a game needs no code. Say it, and the agent gives a t
 A button that opens a gate counts something, and the gate waits for that. A treasure hunt is coins that count and hide when they are touched, and a chest that appears at three.
 
 - **Playing never changes your world.** What rules moved, hid or counted isn't saved. Every visit begins afresh, and so does the world after you have changed things by hand. "Start again" does it at once.
+- **What rules move pushes what is in its way,** if it is something solid that was added and the world has physics, such as an empty one. Nothing stops it: a door goes on through a wall, and through you. A lift doesn't carry you.
 - **While you build,** a thing counts as being where it rests. The agent still finds what is hidden. Rules can be taken back like any other change.
 - **Something that goes for ever** stops when it is set off again, and then goes on.
 - **Rules that set each other off in a ring** end by themselves: each fires at most once in a frame. While the menu is open, nothing goes on.
@@ -142,6 +143,7 @@ Data. [`host/worlds/format.js`](../host/worlds/format.js) reads and checks it.
 | `saves` | What the world's own code saved with `World.save`. In a world of your own that belongs to that world |
 | `stand` | Where you begin and which way you face, or null |
 | `picture` | A small WebP |
+| `web` | Which of `name` and `about` an agent wrote that had read web pages, `["name"]`; most worlds have none. You see the text, and other agents are told that they can't. [Why](AGENTS-IN-WORLD.md#pages-from-the-web) |
 
 `changes` is a state, not a list of steps, so opening a world doesn't depend on the order or timing of what was done in it.
 
