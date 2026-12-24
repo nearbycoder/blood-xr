@@ -122,12 +122,14 @@ const url = await page.evaluate(() => {
 
   const box = (u, v, r, b) => [u * S, v * S, (r - u) * S, (b - v) * S];
   const inside = ([x, y, w, h], draw) => { g.save(); g.beginPath(); g.rect(x - 2, y - 2, w + 4, h + 4); g.clip(); draw(x, y, w, h); g.restore(); };
-  // Every paint of `paint.blood` in a column of its own, from the dark at the bottom to full light at the top, so
-  // that small things and far ones can share one material. The last is empty.
+  // Every paint of `paint.blood` in a patch of its own, so that small things and far ones can share one material. The
+  // light climbs only through the middle quarter, dark below and full above: whatever is far away is read from a much
+  // smaller copy of this picture, in which a longer climb or a narrower patch would mix with the paints beside it.
   const paints = ['#f6e3bd', '#c81e22', '#0f8f8a', '#f0a81e', '#e2626f', '#a41b24', '#6f1f41', '#ead6aa', '#eebb58', '#9f6f43', '#faf5e8', '#1a0a0e', '#e2a086', '#c587c0', '#1b8f84', '#147067', '#65a740', '#4d8b31', '#e3eeec', '#c3d8dc', '#ffffff', '#2a62b8', '#d19b65', '#af5239'];
   const light = (hex, u) => { const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4) * u); return `rgb(${c.map((v) => Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055))).join(' ')})`; };
   inside(box(0.0010, 0.54, 0.249, 0.788), (x, y, w, h) => {
-    paints.forEach((hex, i) => { for (let k = 0; k < 64; k++) { g.fillStyle = light(hex, 1 - (k + 0.5) / 64); g.fillRect(x + (i * w) / 24 - 0.5, y - 2 + (k * (h + 4)) / 64, w / 24 + 1, (h + 4) / 64 + 1); } });
+    const [pw, ph] = [w / 6, h / 4];
+    paints.forEach((hex, i) => { for (let k = 0; k < Math.ceil(ph) + 2; k++) { g.fillStyle = light(hex, Math.min(Math.max(0.5 - ((k + 0.5) / ph - 0.5) * 4, 0), 1)); g.fillRect(x + (i % 6) * pw - 0.5, y + Math.floor(i / 6) * ph + k, pw + 1, 1.5); } });
     // The rest of the picture is the same as before there were paints here.
     for (let i = 0; i < Math.ceil(w * 0.9); i++) for (let k = 0; k < 6; k++) rand();
   });
