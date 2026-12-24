@@ -347,3 +347,133 @@ test "what only calm held up falls when it ends, and a car can be set going" {
     assert from.x - to.x > 0.05
     assert (from.y - to.y).abs() < 0.02
 }
+
+/// Holds a controller at `from` so that it points at `to`.
+fn aim_from(mut s: Sim, hand: u64, from: math.Vec3, to: math.Vec3, one: bool, all: bool) {
+    let pose = bxr.input.Pose { pos: from, rot: math.Quat.from_rotation_arc(math.Vec3.NEG_Z, to.sub(from).normalize_or_zero()) }
+    s.f.hands[hand].kind = bxr.abi.HAND_CONTROLLER
+    s.f.hands[hand].tracked = 3
+    s.f.hands[hand].aim = pose
+    s.f.hands[hand].grip = pose
+    s.f.hands[hand].trigger = if one { 1.0 } else { 0.0 }
+    s.f.hands[hand].squeeze = if all { 1.0 } else { 0.0 }
+    s.f.hands[hand].buttons = (if one { bxr.abi.BTN_TRIGGER } else { 0u32 }) | (if all { bxr.abi.BTN_SQUEEZE } else { 0u32 })
+}
+
+fn sweep_aim(mut s: Sim, hand: u64, from: math.Vec3, a: math.Vec3, b: math.Vec3, frames: u64, one: bool, all: bool) {
+    for i in 0..frames { aim_from(mut s, hand, from, a.lerp(b, (i + 1).to_f32() / frames.to_f32()), one, all); tick(mut s) }
+}
+
+test "from an arm's length away, what is pointed at rides along the ray and snaps on" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.1)
+    let hand = v3(0.12, 0.42, 0.55)
+    let tray = tray_of(s, BRICK_4X2)
+    sweep_aim(mut s, 1, hand, tray, tray, 5, false, false)
+    assert s.t.over[1].item == BRICK_4X2 && s.t.over[1].by_ray
+    assert s.w.shown(s.t.lines[1]) && s.w.shown(s.t.rims[1])
+    sweep_aim(mut s, 1, hand, tray, tray, 3, true, false)
+    assert s.t.hold[1].part != NONE && s.t.hold[1].afar
+    let goal = middle(s, Brick.new(BRICK_4X2, 0, 0, 10, 0, 2))
+    sweep_aim(mut s, 1, hand, tray, goal, 30, true, false)
+    sweep_aim(mut s, 1, hand, goal, goal, 20, true, false)
+    assert s.t.hold[1].to.is_some()
+    sweep_aim(mut s, 1, hand, goal, goal, 12, false, false)
+    assert s.news.snapped == 1 && s.t.b.count == 1
+    assert (s.t.b.bricks[0].x - 10).abs() <= 1 && (s.t.b.bricks[0].z - 2).abs() <= 1
+    // And off again, from just as far.
+    let at = s.t.seen[0].at.pos
+    sweep_aim(mut s, 1, hand, at, at, 5, false, false)
+    assert s.t.over[1].slot == 0
+    sweep_aim(mut s, 1, hand, at, at, 4, true, false)
+    assert s.news.pulled == 1
+}
+
+test "a press on the bare board finds one more of the last kind" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.1)
+    let hand = v3(0.0, 0.40, 0.50)
+    s.t.last = CONE_2
+    let a = v3(-0.10, 0.0, 0.0)
+    let b = v3(0.10, 0.0, -0.05)
+    for to in [a, b] {
+        sweep_aim(mut s, 1, hand, to, to, 6, false, false)
+        assert s.t.over[1].bare && s.t.ghost_count == 1
+        sweep_aim(mut s, 1, hand, to, to, 14, true, false)
+        sweep_aim(mut s, 1, hand, to, to, 8, false, false)
+    }
+    assert s.t.b.count == 2
+    for q in s.t.b.bricks { assert q.kind == CONE_2 && q.y == 0 }
+    // Past the board there is nothing to find.
+    let off = v3(0.9, 0.0, -0.6)
+    sweep_aim(mut s, 1, hand, off, off, 5, false, false)
+    assert s.t.over[1].item == NONE
+}
+
+test "a tap on the other button leaves copies, and each can be undone" {
+    let s = start(bxr.abi.MODE_VR)
+    run(mut s, 0.1)
+    let to = middle(s, Brick.new(BRICK_2X2, 0, 0, 6, 0, 6))
+    let from = tray_of(s, BRICK_2X2)
+    slide(mut s, 1, from.add(v3(0.0, 0.05, 0.0)), from, 0.1, false, false)
+    slide(mut s, 1, from, from, 0.05, true, false)
+    slide(mut s, 1, from, to, 0.3, true, false)
+    for k in 0..3u64 {
+        let at = to.add(v3(k.to_f32() * STUD * 2.0, 0.004, 0.0))
+        slide(mut s, 1, at, at, 0.08, true, false)
+        slide(mut s, 1, at, at, 0.08, true, true)
+        slide(mut s, 1, at, at, 0.04, true, false)
+        assert s.t.standing() == k.to_u32() + 1
+        assert s.t.hold[1].part != NONE
+    }
+    // Whoever keeps squeezing both leaves nothing more.
+    let far = to.add(v3(0.0, 0.004, 0.10))
+    slide(mut s, 1, far, far, 0.5, true, true)
+    slide(mut s, 1, far, far, 0.1, true, false)
+    assert s.t.standing() == 3
+    let home = tray_of(s, CUBE)
+    slide(mut s, 1, home, home, 0.1, true, false)
+    slide(mut s, 1, home, home, 0.1, false, false)
+    run(mut s, 0.1)
+    assert s.t.b.count == 3
+    for left in [2u32, 1, 0] { assert s.t.undo(); run(mut s, 0.4); assert s.t.b.count == left }
+    assert s.t.redo()
+    run(mut s, 0.4)
+    assert s.t.b.count == 1
+}
+
+fn some(k: u32, i: u64, seed: u64) -> f32 { bxr.geo.unit(bxr.geo.hash2(k, i.to_i32(), (seed % 100000).to_i32())) }
+
+test "a hand that trembles gets the brick it went for" (seed: u64) {
+    let s = start(bxr.abi.MODE_VR)
+    let _ = s.t.load("board 0,1,0,4,0,4 0,2,0,6,0,4 0,3,0,8,0,4 3,4,0,12,0,4 3,5,0,14,0,4 3,6,0,12,3,4 6,3,0,20,0,8 6,4,0,21,0,8 6,5,0,22,0,8", 0.0, 0.0)
+    run(mut s, 0.1)
+    let n: u32 = 0
+    let good: u32 = 0
+    for i in 0..s.t.b.bricks.len() {
+        let at = s.t.seen[i].at.pos.add(v3(0.0, s.t.b.bricks[i].half().y, 0.0))
+        // Six millimetres to any side, and the last bit of the way while the finger closes on the trigger.
+        let off = v3(some(1, i, seed) - 0.5, some(2, i, seed), some(3, i, seed) - 0.5).scale(0.012)
+        slide(mut s, 1, at.add(v3(0.0, 0.10, 0.02)), at.add(off), 0.15, false, false)
+        n += 1
+        if s.t.over[1].slot == i.to_u32() { good += 1 }
+        // A half pressed trigger holds on to it, though the hand sinks.
+        let was = s.t.over[1].slot
+        for k in 0..6u64 { tool_at(mut s, 1, at.add(off).add(v3(0.0015, -0.002, 0.0).scale(k.to_f32())), false, false); s.f.hands[1].trigger = 0.2 + 0.05 * k.to_f32(); tick(mut s) }
+        assert s.t.over[1].slot == was
+        slide(mut s, 1, at.add(v3(0.0, 0.10, 0.02)), at.add(v3(0.0, 0.14, 0.02)), 0.5, false, false)
+    }
+    assert good + 1 >= n
+}
+
+test "slow motion slows what falls, and nothing else" {
+    let far: [f32; 2] = [0.0; 2]
+    for k in 0..2u64 {
+        let s = start(bxr.abi.MODE_VR)
+        let _ = s.t.load("loose 0 4000 0 0 0 0 10000 3,0,0,0,0,0", 0.0, 0.0)
+        s.t.pace = if k == 0 { 1.0 } else { 0.25 }
+        run(mut s, 0.2)
+        far[k] = 0.4 - s.t.seen[0].at.pos.y
+    }
+    assert far[0] > 0.12 && far[1] < far[0] * 0.2
+}

@@ -42,6 +42,8 @@ It draws the board, the trays, the colours, the shadows on the board and the gho
 | Bare hand | pinch | fist | the wrist |
 | Mouse or touch | drag, or click twice | right click, or Shift | wheel, R or E |
 
+A hand takes what it touches, with a white edge around it, or else what it points at. What was pointed at then rides along the ray, so a table can be built on from a chair, without reaching over it. Pointing at the bare board shows one more of the kind that was last taken, and a press takes it. While a controller holds something with one button, a tap on the other leaves a copy where it glows; on a page that is the space bar.
+
 Letting go over a tray, or dropping something on the floor, puts it back. Two hands can hold two halves of something and snap them together in the air.
 
 ## What else it can do
@@ -58,6 +60,7 @@ Letting go over a tray, or dropping something on the floor, puts it back. Two ha
 
   What they do can be undone.
 - **`break_up()`** starts a demolition that is remembered. `knock`, `plough` (something heavy on its way through), `shoot` and `blast` do the breaking, pieces that land hard break again, `fallen()` is how much is down, and **`rewind()`** flies every brick back the way it came.
+- **`pace`** is how fast time goes for what falls. 0.25 is slow motion.
 - **`place(w, pose, zoom)`** makes it any size. At 16 a brick is as high as somebody's knee, and one can walk into what one built.
 
 ## What it costs

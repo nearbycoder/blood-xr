@@ -5,6 +5,10 @@
 /// | Controller | trigger | squeeze | stick sideways, or the wrist |
 /// | Bare hand | pinch | fist | the wrist |
 /// | Mouse, touch | press | right click, or Shift | wheel, R and E |
+///
+/// A hand takes what it touches, or else what it points at, which then rides along what it points at next. On the
+/// bare board it finds one more of the last kind. While one of a controller's two buttons holds something, a tap
+/// on the other leaves a copy where it glows; on a page that is the space bar.
 namespace bxr.bricks
 
 /// One hand, on the table.
@@ -30,7 +34,16 @@ pub struct Reach {
 
 /// What a hand would take.
 @derive(Copy)
-pub struct Over { pub slot: u32 = 0xffff_ffff, pub item: u32 = 0xffff_ffff, pub far: f32 = 9.0 }
+pub struct Over {
+    pub slot: u32 = 0xffff_ffff
+    pub item: u32 = 0xffff_ffff
+    pub far: f32 = 9.0
+    /// It is pointed at, and not touched.
+    pub by_ray: bool = false
+    /// The bare board, at this place: a press there finds one more of the last kind.
+    pub bare: bool = false
+    pub at: math.Vec3 = math.Vec3.ZERO
+}
 
 @derive(Copy)
 pub struct To { pub part: u32, pub fit: Fit }
@@ -53,8 +66,14 @@ pub struct Hold {
     pub swing: u32 = 0xffff_ffff
     /// On a page, a click takes something and the next click puts it down.
     sticks: bool = false
+    /// Taken from afar, so it goes along whatever the hand points at.
+    pub afar: bool = false
+    /// How long the other button has been down, for a tap. Below 0 it isn't.
+    tap: f32 = -1.0
     pressed: math.Vec3 = math.Vec3.ZERO
     flicked: bool = false
+    /// How the wrist lay when it took this.
+    roll: f32 = 0.0
     /// The brick in the fingers, and the sum of what is told apart when a ghost moves.
     slot: u32 = 0xffff_ffff
 }
@@ -104,11 +123,13 @@ fn Table.use_hands(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f
     for i in 0..2u64 {
         let h = tracker.hands[i]
         t.reach[i] = t.feel(h, f, i)
+        let was = t.over[i]
         t.over[i] = Over {}
         if t.hold[i].swing != NONE { t.swing(mut w, i, h) }
         if t.hold[i].part != NONE {
             t.flick(mut w, i, h, f)
             t.carry(mut w, i, f.dt, mut news)
+            t.tapped(mut w, i, h, f, mut news)
             let done = if t.hold[i].sticks { t.reach[i].let_go && t.hold[i].time > 0.0 } else { !(h.select.held || h.grab.held) }
             if done && !t.stays(i) { t.put_down(mut w, i, mut news) }
             news.busy[i] = true
@@ -116,7 +137,12 @@ fn Table.use_hands(mut t: Table, mut w: bxr.World, tracker: bxr.input.Tracker, f
         }
         if t.hold[i].swing != NONE { news.busy[i] = true; continue }
         if !t.reach[i].live || t.mute[i] { continue }
-        let (over, by_ray) = t.find(i)
+        // A finger that closes on the trigger moves the hand, so for a moment it stays with what it was over.
+        let press = std.f32.max(h.select.value, h.grab.value)
+        t.closing[i] = if press > 0.12 && !t.reach[i].flat { t.closing[i] + f.dt } else { 0.0 }
+        let latched = t.closing[i] > 0.0 && t.closing[i] < 0.30 && t.still_there(was)
+        let over = if latched { was } else { t.find(i, was) }
+        let by_ray = over.by_ray
         t.over[i] = over
         if over.slot != NONE || over.item != NONE {
             news.busy[i] = !by_ray || t.reach[i].one || t.reach[i].all
@@ -207,23 +233,29 @@ pub fn Table.nearest(t: Table, p: math.Vec3, reach: f32) -> Option<(u32, f32)> {
 }
 
 /// What a hand would take: something at the fingers, or else what it points at.
-priv fn Table.find(t: Table, i: u64) -> (Over, bool) {
+priv fn Table.find(t: Table, i: u64, was: Over) -> Over {
     let r = t.reach[i]
     let o = Over {}
     if !r.flat {
-        let reach = 0.026 / std.f32.max(t.zoom, 0.5) + 0.004
+        let reach = (if r.tool { 0.036 } else { 0.031 }) / std.f32.max(t.zoom, 0.5) + 0.004
         o.far = reach
         if t.nearest(r.at, reach) is .Some((slot, far)) { o.slot = slot; o.far = far }
+        // It takes a little more than being as near to let go of what one was over.
+        if !was.by_ray && was.slot != NONE && was.slot != o.slot && t.still_there(was) {
+            let far = t.gap(was.slot, r.at)
+            if far < o.far + CLINGS { o.slot = was.slot; o.far = far }
+        }
         for k in 0..t.tray.len() {
             if !t.offers(k) { continue }
             let it = t.tray[k].at
             let half = unturned_half(t.tray[k].kind, t.tray[k].size)
             let far = off_box(it.rot.conjugate().mul_vec3(r.at.sub(it.pos)), half) + r.at.distance(it.pos) * 0.08
+            if !was.by_ray && was.item == k.to_u32() { far -= CLINGS }
             if far < o.far { o.far = far; o.item = k.to_u32(); o.slot = NONE }
         }
-        if o.slot != NONE || o.item != NONE { return (o, false) }
-        // Near the table a hand works by touch, and a ray would take things behind it.
-        if t.zoom < 3.0 && t.near(r.at) { return (Over {}, false) }
+        if o.slot != NONE || o.item != NONE { return o }
+        // Bare fingers that have almost reached a brick mean that one, and not what lies behind it.
+        if !r.tool && t.zoom < 3.0 { if t.nearest(r.at, 0.075) is .Some(_) { return Over {} } }
     }
     o.far = 5.0 / t.zoom + 0.4
     let way = r.ray.forward()
@@ -238,7 +270,33 @@ priv fn Table.find(t: Table, i: u64) -> (Over, bool) {
             if far < o.far { o.far = far; o.item = k.to_u32(); o.slot = NONE }
         }
     }
-    (o, true)
+    o.by_ray = true
+    if o.slot != NONE || o.item != NONE || r.flat || way.y > -0.05 { return o }
+    // The bare board has one more of the last kind.
+    let far = (STUD_HIGH - r.ray.pos.y) / way.y
+    let at = r.ray.pos.add(way.scale(far))
+    let h = t.half()
+    let it = t.handy()
+    if far > 0.0 && at.x.abs() < h.x && at.z.abs() < h.y && t.offers(it.to_u64()) { o.item = it; o.far = far; o.bare = true; o.at = at }
+    o
+}
+
+/// The kind that a press on the bare board finds: what a plan wants, or what was last taken from the trays.
+fn Table.handy(t: Table) -> u32 { if t.wanted.len() > 0 { t.wanted[0].kind } else { t.last } }
+
+/// How much nearer something else has to be, in metres, before a hand goes over to it.
+const CLINGS: f32 = 0.004
+
+/// How far a point is from a brick.
+priv fn Table.gap(t: Table, slot: u32, p: math.Vec3) -> f32 {
+    let at = t.seen[slot.to_u64()].at
+    let d = p.sub(at.pos)
+    off_box(at.rot.conjugate().mul_vec3(d), unturned_half(t.seen[slot.to_u64()].kind, 1.0)) + d.length() * 0.08
+}
+
+priv fn Table.still_there(t: Table, o: Over) -> bool {
+    if o.item != NONE { return t.offers(o.item.to_u64()) }
+    o.slot != NONE && t.b.alive(o.slot) && t.seen[o.slot.to_u64()].shown && !t.held_part(t.b.carrier(t.b.part[o.slot.to_u64()]))
 }
 
 /// Whether a point is where people build.
@@ -281,16 +339,17 @@ priv fn Table.take(mut t: Table, mut w: bxr.World, i: u64, over: Over, by_ray: b
         let kind = t.tray[it].kind
         if t.b.count >= t.style.most { w.sound(bxr.abi.SND_FAIL, t.out(t.tray[it].at.pos), 0.4 * t.style.loud, 1.0); return }
         let before = t.b.text()
-        let at = t.tray[it].at
+        let at = if over.bare { still(over.at) } else { t.tray[it].at }
         let turn = if kind == ARCH || kind == BRICK_4X1 || spec(kind).form == .Wheel { 0u32 } else { 0u32 }
         let q = Brick.new(kind, t.offered(kind), turn, 0, 0, 0)
         for m in t.wanted { if m.kind == kind { q.turn = m.turn } }
         let part = t.b.new_part(bxr.input.Pose { pos: at.pos.sub(q.middle()), rot: math.Quat.IDENTITY })
         let slot = t.b.add(part, q)
         t.tray[it].out = -0.4
+        t.last = kind
         while t.seen.len() < t.b.bricks.len() { t.seen.push(Seen { body: t.root }) }
         t.seen[slot.to_u64()].at = bxr.input.Pose { pos: at.pos, rot: at.rot }
-        t.seen[slot.to_u64()].size = t.tray[it].size
+        t.seen[slot.to_u64()].size = if over.bare { 0.2 } else { t.tray[it].size }
         t.send(slot, 0.10, 0.0, 0.0)
         t.grip(i, part, slot, r, by_ray, move before, true)
         w.sound(t.pull, t.out(at.pos), 0.28 * t.style.loud, 1.35)
@@ -346,10 +405,10 @@ priv fn Table.grip(mut t: Table, i: u64, part: u32, slot: u32, r: Reach, by_ray:
     t.hold[i] = Hold {
         part, grip, slot, before: move before, from_tray
         rot: r.rot.conjugate().mul(stand)
-        off: now.sub(r.at)
-        pressed: r.ray.forward()
+        off: now.sub(r.at), roll: r.rot.mul_vec3(math.Vec3.X).y
+        pressed: r.ray.forward(), afar: by_ray && !r.flat
     }
-    if r.flat { t.hold[i].rot = stand }
+    if r.flat || by_ray { t.hold[i].rot = stand }
     t.changed = true
 }
 
@@ -371,6 +430,11 @@ priv fn Table.flick(mut t: Table, mut w: bxr.World, i: u64, h: bxr.input.HandSta
         on = h.stick.x.abs() > 0.6 || a
         if on && !t.hold[i].flicked { push = if a || h.stick.x < 0.0 { 1 } else { -1 } }
         if h.stick.x.abs() > 0.35 { on = true }
+    } else if t.hold[i].afar {
+        // What hangs on a bare hand's ray turns when the wrist rolls.
+        let roll = t.reach[i].rot.mul_vec3(math.Vec3.X).y - t.hold[i].roll
+        on = roll.abs() > (if t.hold[i].flicked { 0.35 } else { 0.62 })
+        if on && !t.hold[i].flicked { push = if roll > 0.0 { 1 } else { -1 } }
     }
     t.hold[i].flicked = on
     if push == 0 { return }
@@ -393,7 +457,8 @@ priv fn Table.carry(mut t: Table, mut w: bxr.World, i: u64, dt: f32, mut news: N
     let grip = t.hold[i].grip
     let rot = t.hold[i].rot
     let at = r.at
-    if r.flat {
+    let rides = r.flat || t.hold[i].afar
+    if rides {
         at = t.under_cursor(i, part, grip, rot)
     } else {
         rot = r.rot.mul(rot).normalize_or_identity()
@@ -405,10 +470,19 @@ priv fn Table.carry(mut t: Table, mut w: bxr.World, i: u64, dt: f32, mut news: N
         if t.zoom > 3.0 { at = at.add(r.ray.forward().scale(0.028)) }
     }
     let goal = bxr.input.Pose { pos: at.sub(rot.mul_vec3(grip)), rot }
+    let was = t.hold[i].to
     t.hold[i].to = t.best_fit(i, goal, grip)
+    // Each new place it could go to is felt.
+    if t.hold[i].to is .Some(now) {
+        let same = if was is .Some(o) { o.part == now.part && o.fit == now.fit } else { false }
+        if !same && t.hold[i].time > 0.08 {
+            t.buzz(mut w, i, 0.22, 7.0)
+            w.sound(bxr.abi.SND_HOVER, t.out(at), 0.10 * t.style.loud, 1.7)
+        }
+    }
     let shown = rot.mul(math.Quat.from_rotation_y(t.hold[i].late))
     let seen = at.add(t.hold[i].off)
-    if r.flat {
+    if rides {
         // Rides just above the place it would go to.
         let was = t.b.parts[p].pose.point(grip)
         seen = was.lerp(at.add(v3(0.0, 0.011, 0.0)), 1.0 - std.f32.exp(-dt * 24.0))
@@ -425,7 +499,7 @@ priv fn Table.under_cursor(t: Table, i: u64, part: u32, grip: math.Vec3, rot: ma
     let (lo, _) = t.b.span(part)
     let foot = grip.y - lo.1.to_f32() * LAYER
     let h = q.half()
-    let hit = from.add(way.scale(1.2))
+    let hit = from.add(way.scale(if r.flat { 1.2 } else { 0.25 + 0.35 / t.zoom }))
     let up = math.Vec3.Y
     let far: f32 = 9.0
     if way.y < -0.02 {
@@ -451,7 +525,7 @@ priv fn Table.best_fit(mut t: Table, i: u64, at: bxr.input.Pose, grip: math.Vec3
     if one && t.wanted.len() > 0 {
         let q = t.b.bricks[t.hold[i].slot.to_u64()]
         let best: Option<To> = .None
-        let least: f32 = 0.075
+        let least: f32 = if t.hold[i].afar { 0.11 } else { 0.075 }
         for k in 0..t.wanted.len() {
             let want = t.wanted[k]
             if want.kind != q.kind { continue }
@@ -480,7 +554,8 @@ priv fn Table.best_fit(mut t: Table, i: u64, at: bxr.input.Pose, grip: math.Vec3
             let reach = s.w + 0.13
             if home.point(v3(s.x, s.y, s.z)).distance_sq(point) > reach * reach { continue }
         }
-        if t.b.fit_at(part, on, home.relative(at), grip) is .Some((fit, off)) {
+        let keep: Option<Fit> = if t.hold[i].to is .Some(o) { if o.part == on { .Some(o.fit) } else { .None } } else { .None }
+        if t.b.fit_at(part, on, home.relative(at), grip, keep) is .Some((fit, off)) {
             if off < least && !t.in_the_way(part, on, fit) { least = off; best = .Some(To { part: on, fit }) }
         }
     }
@@ -539,11 +614,12 @@ priv fn Table.put_down(mut t: Table, mut w: bxr.World, i: u64, mut news: News) {
     let before = t.hold[i].before.clone()
     let slot = t.hold[i].slot
     let r = t.reach[i]
+    let rides = r.flat || t.hold[i].afar
     let at = t.b.parts[p].pose.point(t.hold[i].grip)
     t.hold[i] = Hold {}
     t.changed = true
     // A click on a page over the trays, before going anywhere, isn't giving it back.
-    if t.over_trays(if r.flat { t.on_table(r) } else { at }) && !(to.is_some() && !r.flat) {
+    if t.over_trays(if rides { t.on_table(r) } else { at }) && !(to.is_some() && !rides) {
         t.bin(part)
         if !from_tray { t.note(move before) }
         news.binned += 1
@@ -553,23 +629,79 @@ priv fn Table.put_down(mut t: Table, mut w: bxr.World, i: u64, mut news: News) {
     t.note(move before)
     let .Some(go) = to else {
         // Hands tremble: what is set down gently isn't thrown.
-        let v = if r.flat { math.Vec3.ZERO } else { r.speed }
+        let v = if rides { math.Vec3.ZERO } else { r.speed }
         if v.length() < 0.2 / t.zoom { v = math.Vec3.ZERO }
         t.kicks.push(Kick { slot, linear: capped(v, 7.0), angular: if v == math.Vec3.ZERO { math.Vec3.ZERO } else { capped(r.spin, 20.0) } })
         w.sound(bxr.abi.SND_DROP, t.out(at), 0.25 * t.style.loud, 1.3)
         return
     }
     let n: u32 = 0
-    for k in 0..t.b.bricks.len() { if t.b.part[k] == part { t.send(k.to_u32(), 0.055, 0.0, 0.0); n += 1 } }
+    for k in 0..t.b.bricks.len() { if t.b.part[k] == part { t.send(k.to_u32(), 0.055, 0.0, 0.0); t.seen[k].glow = FLASH; n += 1 } }
     let first = t.b.bricks[slot.to_u64()]
     t.b.join(part, go.part, go.fit)
     news.snapped += n
     if t.mirror && go.part == 0 { t.add_twins() }
     if !t.calm { let _ = t.b.loosen() }
-    let s = spec(first.kind)
+    t.click(mut w, i, first.kind, n, at, mut news)
+}
+
+/// The sound and the feel of studs going home. One soon after another goes up a little.
+priv fn Table.click(mut t: Table, mut w: bxr.World, i: u64, kind: u32, n: u32, at: math.Vec3, mut news: News) {
+    let s = spec(kind)
     let big = std.f32.min((s.w * s.d * s.h).to_f32() / 24.0 + n.to_f32() * 0.05, 1.0)
-    w.sound(t.snap, t.out(at), (0.7 + 0.3 * big) * t.style.loud, 1.28 - 0.42 * big)
+    t.run = if t.pulse - t.run_at < 2.6 { std.num.min(t.run + 1, 8) } else { 0 }
+    t.run_at = t.pulse
+    w.sound(t.snap, t.out(at), (0.75 + 0.25 * big) * t.style.loud, (1.28 - 0.42 * big) * (1.0 + 0.045 * t.run.to_f32()))
     t.buzz(mut w, i, 0.85, 22.0)
+    news.at = at
+}
+
+/// How bright a brick is as it goes home.
+const FLASH: f32 = 2.3
+
+/// A tap on the other button, or on the space bar of a page, leaves a copy where it glows.
+priv fn Table.tapped(mut t: Table, mut w: bxr.World, i: u64, h: bxr.input.HandState, f: bxr.input.Frame, mut news: News) {
+    let both = false
+    if t.reach[i].flat { both = (f.desktop.keys & bxr.abi.KEY_SPACE) != 0 } else if h.source == .Controller { both = h.select.held && h.grab.held }
+    let was = t.hold[i].tap
+    if both { t.hold[i].tap = if was < 0.0 { 0.0 } else { was + f.dt }; return }
+    t.hold[i].tap = -1.0
+    // Whoever squeezes both at once holds on tightly, and means nothing by it.
+    if was < 0.0 || was > 0.32 || t.hold[i].time < 0.25 || !(h.select.held || h.grab.held || t.hold[i].sticks) { return }
+    let _ = t.stamp(mut w, i, mut news)
+}
+
+/// Leaves a copy of what a hand holds where it would snap on. The hand keeps the rest.
+priv fn Table.stamp(mut t: Table, mut w: bxr.World, i: u64, mut news: News) -> u32 {
+    let .Some(go) = t.hold[i].to else { return 0 }
+    let part = t.hold[i].part
+    if go.part != 0 || t.b.count + t.b.parts[part.to_u64()].count > t.style.most { return 0 }
+    let before = t.hold[i].before.clone()
+    t.note(before.clone())
+    let more = "board"
+    let n: u32 = 0
+    let at = t.b.parts[part.to_u64()].pose.point(t.hold[i].grip)
+    for k in 0..t.b.bricks.len() {
+        if t.b.part[k] != part { continue }
+        let q = t.b.bricks[k].turned(go.fit.turn).moved(go.fit.x, go.fit.y, go.fit.z)
+        if !t.b.free_for(0, q) { continue }
+        let slot = t.b.add(0, q)
+        while t.seen.len() < t.b.bricks.len() { t.seen.push(Seen { body: t.root }) }
+        t.seen[slot.to_u64()].at = t.seen[k].at
+        t.seen[slot.to_u64()].size = 1.0
+        t.send(slot, 0.055, 0.0, 0.0)
+        t.seen[slot.to_u64()].glow = FLASH
+        more = "$more ${q.kind},${q.colour},${q.turn},${q.x},${q.y},${q.z}"
+        n += 1
+    }
+    if n == 0 { return 0 }
+    if t.mirror { t.add_twins() }
+    // What is in the hand goes back to where it was when this is undone, and the copy stays.
+    t.hold[i].before = "$before; $more"
+    t.changed = true
+    news.snapped += n
+    t.click(mut w, i, t.b.bricks[t.hold[i].slot.to_u64()].kind, n, at, mut news)
+    n
 }
 
 /// Where a page's ray meets the table.
