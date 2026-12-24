@@ -31,7 +31,14 @@ pub struct Gun {
     pub arm: Arm
     pub works: Works
     pub body: bxr.phys.BodyId
+    /// Its stand-ins, or the outline it has until its model arrives.
     pub bits: Vec<Bit>
+    /// The model, if its folder has one, part by part, and all of it as one light mesh for seeing it from afar.
+    pub skin: Vec<Skin>
+    pub fine: Vec<Bit>
+    pub whole: bxr.Entity
+    /// 0 the outline, 1 the light mesh, 2 every part.
+    pub detail: u32 = 0
     /// Where it was drawn, which is also where it shoots from.
     pub pose: bxr.input.Pose = bxr.input.Pose.IDENTITY
     pub home: bxr.input.Pose = bxr.input.Pose.IDENTITY
@@ -121,14 +128,35 @@ pub fn Gun.there(g: Gun, role: u64) -> bool {
 
 /// Puts every piece of it where it belongs.
 pub fn Gun.draw(g: Gun, mut w: bxr.World, ramrod_out: bool) {
+    g.lay(mut w, g.bits, ramrod_out, g.detail == 0)
+    g.lay(mut w, g.fine, ramrod_out, g.detail == 2)
+    if g.skin.len() == 0 { return }
+    if w.shown(g.whole) != (g.detail == 1) { w.set_shown(g.whole, g.detail == 1) }
+    if g.detail == 1 { w.set_pos(g.whole, g.pose.pos); w.set_rot(g.whole, g.pose.rot) }
+}
+
+/// Whether its model has arrived. A gun without one is ready at once.
+pub fn Gun.ready(g: Gun) -> bool { g.skin.len() == 0 || g.detail != 0 }
+
+/// Chooses how finely it is drawn. Says whether that changed.
+pub fn Gun.see(mut g: Gun, w: bxr.World, near: bool) -> bool {
+    if g.skin.len() == 0 { return false }
+    let want: u32 = if !g.skin[0].ready(w) { 0 } else if near { 2 } else { 1 }
+    if want == g.detail { return false }
+    g.detail = want
+    true
+}
+
+priv fn Gun.lay(g: Gun, mut w: bxr.World, bits: [Bit], ramrod_out: bool, wanted: bool) {
     let last = NONE
     let at = bxr.input.Pose.IDENTITY
     let shown = true
-    for b in g.bits {
+    for b in bits {
         if b.role != last {
             last = b.role
             at = g.pose.compose(g.part(b.role))
-            shown = g.there(b.role) && !(b.role == RAMROD && ramrod_out)
+            // Magazines are things of their own, in the gun or out of it.
+            shown = wanted && g.there(b.role) && !(b.role == RAMROD && ramrod_out) && (b.role != MAGAZINE || g.arm.feed == .Clip)
         }
         if w.shown(b.entity) != shown { w.set_shown(b.entity, shown) }
         if !shown { continue }
@@ -165,9 +193,21 @@ pub fn pieces(solid: [Lump], mass: f32) -> Vec<bxr.phys.Piece> {
     out
 }
 
-pub fn Gun.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, move arm: Arm, home: bxr.input.Pose) -> Gun {
+pub fn Gun.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, move arm: Arm, home: bxr.input.Pose, room: u32) -> Gun {
     let bits: Vec<Bit> = []
     for role in 0..ROLES { dress(mut w, l, arm.parts[role].lumps, role, mut bits) }
+    let skin: Vec<Skin> = []
+    let fine: Vec<Bit> = []
+    let whole = bxr.Entity { slot: 0, gen: 0 }
+    if arm.parts[FRAME].mesh.len() != 0 {
+        let s = Skin.new(mut w, arm, room)
+        s.dress(mut w, mut fine)
+        for b in fine { w.set_shown(b.entity, false) }
+        whole = w.spawn(s.whole, s.material, home.pos)
+        w.set_shown(whole, false)
+        skin.push(s)
+        if bits.len() == 0 { dress(mut w, l, arm.solid, FRAME, mut bits) }
+    }
     let body = p.add_pieces(bxr.phys.Body {
         shape: .Nothing, pos: home.pos, rot: home.rot, friction: 0.55, restitution: 0.08, angular_damping: 0.35
         layer: LAYER_THING, hits: LAYER_FIXED | LAYER_THING
@@ -184,7 +224,7 @@ pub fn Gun.new(mut w: bxr.World, mut p: bxr.phys.Physics, l: Look, move arm: Arm
     }
     let half = hi.sub(lo).scale(0.5)
     let mid = hi.add(lo).scale(0.5)
-    let g = Gun { arm, works, body, bits, pose: home, home, last: home, half, mid }
+    let g = Gun { arm, works, body, bits, skin, fine, whole, pose: home, home, last: home, half, mid }
     g.zero_in()
     g
 }
