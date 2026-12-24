@@ -121,8 +121,9 @@ test('mirror, undo, wither and a seed do what they say', async (t) => {
   assert.ok(await near(page, 0.27, 0.42) > 3 && await near(page, 0.73, 0.42) > 3, 'both sides have a line');
 
   await tool(page, 'undo');
-  await page.waitForTimeout(3500);
-  assert.equal(await near(page, 0.27, 0.42) + await near(page, 0.73, 0.42), 0, 'undo takes both sides back');
+  const both = async () => await near(page, 0.27, 0.42) + await near(page, 0.73, 0.42);
+  for (let i = 0; i < 40 && await both() > 0; i++) await page.waitForTimeout(500);
+  assert.equal(await both(), 0, 'undo takes both sides back');
 
   await tool(page, 'mirror');
   await tool(page, 'bone');
@@ -130,7 +131,8 @@ test('mirror, undo, wither and a seed do what they say', async (t) => {
   await page.waitForTimeout(500);
   await tool(page, 'wither');
   await drag(page, [[0.24, 0.3], [0.27, 0.42], [0.29, 0.5]]);
-  await page.waitForTimeout(3500);
+  // It takes about three seconds of frames, which a busy computer draws more slowly.
+  for (let i = 0; i < 40 && await near(page, 0.27, 0.42, 0.012) > 0; i++) await page.waitForTimeout(500);
   await page.screenshot({ path: 'dist/shots/capillary-wither.png' });
   assert.equal(await near(page, 0.27, 0.42, 0.012), 0, 'the middle withered');
   assert.ok(await near(page, 0.155, 0.42) > 1, 'the start stayed');
